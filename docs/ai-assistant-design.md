@@ -4,7 +4,7 @@
 
 ## 入口与页面识别
 
-“AI 助手”入口位于管理端顶部导航右侧，点击后打开右侧面板，保留当前工作页面。面板顶部显示页面名称、当前对象及页签，例如“工单明细 · 逻辑规则”。下方显示该页可用的快捷操作，用户也可以直接输入需求。
+“AI 助手”入口位于管理端顶部导航右侧。打开时按工作区宽度使用并排面板或模态抽屉，保留当前页面及表单状态。面板顶部显示页面名称、当前对象及页签，例如“工单明细 · 逻辑规则”。下方显示该页可用的快捷操作，用户也可以直接输入需求。[界面设计](interface-design.md#ai-助手与窄屏行为)
 
 页面使用结构化标识上报租户、页面类型、资源标识、活动页签和当前表单状态。服务端解析当前用户在该租户的成员关系和对象权限，返回页面帮助及适用操作。打开面板即可展示这些信息，收到用户问题后再按任务读取必要资料。用户切换页面、场景、页签或编辑模式时，面板更新上下文，在旧页面生成的操作卡片随之失效。切换租户时重新打开目标租户的对话上下文，丢弃原租户延迟返回的结果。
 
@@ -34,19 +34,18 @@
 
 ## Pi Agent 运行时
 
-管理端 AI 服务在 Node.js 进程中嵌入 Pi 项目的 `@earendil-works/pi-agent-core`，通过 `@earendil-works/pi-ai` 接入平台配置的模型。Pi 的 `Agent` 负责处理消息、调用已注册工具和发出流式事件。平台负责身份和页面上下文解析、业务权限、建议校验及数据访问。依赖在实现时选定兼容的发布版本并写入锁文件，根据所选版本的包清单校验 Node.js 运行环境。[Pi Agent Core 官方文档](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md) · [Pi AI 官方文档](https://github.com/earendil-works/pi/blob/main/packages/ai/README.md)
+独立的 Node.js 服务嵌入 Pi 项目的 `@earendil-works/pi-agent-core`，通过 `@earendil-works/pi-ai` 接入平台配置的对话模型。Pi 的 `Agent` 负责处理消息、调用已注册工具和发出流式事件。Go 服务负责身份与页面上下文解析、业务权限、建议校验、语义检索和数据访问。实现时将兼容的 Pi 版本写入锁文件，根据所选版本的包清单校验 Node.js 环境。[Pi Agent Core 官方文档](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md) · [Pi AI 官方文档](https://github.com/earendil-works/pi/blob/main/packages/ai/README.md)
 
 ```mermaid
 flowchart LR
-    A[管理端右侧面板] --> B[平台 AI 服务]
-    B --> C[Pi Agent]
+    A[React 右侧面板] --> B[Go 业务服务]
+    B --> C[Node.js Pi Agent 服务]
     C --> D[模型]
-    C --> E[已授权的业务工具]
-    E --> F[平台配置和预览服务]
-    C -->|流式事件| B
+    C -->|业务工具调用与流式事件| B
+    B --> E[配置、预览与语义检索]
 ```
 
-页面打开时，由平台直接返回可用操作。用户提交问题后，AI 服务校验租户、成员关系和 `contextId`，向 Pi 提供经过筛选的页面上下文和当前任务可用的工具。模型请求所用凭据由服务端配置。会话按租户、用户及会话标识隔离，每轮在当前页面授权下装载上下文。前端只接收用户可见的文本、操作进度和经过平台校验的变更卡片。后端和页面都使用当前执行标识及 `contextId` 关联结果，防止迟到的响应进入切换后的页面。
+页面打开时，由 Go 直接返回可用操作。用户提交问题后，Go 校验租户、成员关系和 `contextId`，向 Pi 提供经过筛选的页面上下文和当前任务可用的工具。Go 通过 Redis 维护有时效的助手会话状态，按租户、用户及会话标识隔离，每轮按当前页面授权装载。React 通过 Go 接收用户可见的文本、操作进度和经过校验的变更卡片。Go、Pi 和页面使用当前执行标识及 `contextId` 关联结果，丢弃已结束任务的迟到响应。[核心技术选型](technical-design.md#核心技术选型)
 
 ### 注册业务工具
 
@@ -54,10 +53,11 @@ flowchart LR
 | --- | --- |
 | `get_page_metadata` | 按当前页面查询允许读取的数据源、库表、字段类型和枚举，或获得脱敏的连接测试状态 |
 | `get_scene_configuration` | 按当前场景读取获授权的设置、规则和顺序，用于匹配新增或修改需求 |
+| `search_configuration_context` | 提供要查找的业务描述，由 Go 在当前租户及权限范围内通过 PostgreSQL 的 pgvector 扩展查询相关的场景、规则或字段说明。找不到向量资料时可按名称或标签查询 |
 | `propose_configuration_changes` | 接收结构化变更，由平台校验字段、规则及归属，返回建议标识和差异。用户仍通过“应用到表单”和原页面保存完成变更 |
 | `get_preview_summary` | 读取当前用户触发的试跑结果，返回样本状态和脱敏的规则命中摘要，供助手解释 |
 
-使用 Pi 的 `AgentTool` 注册业务工具，以 JSON Schema 定义模型提交的参数。服务端从已校验的请求上下文给工具绑定租户、用户、页面及对象标识，并在每次调用时复查权限。用户主动停止、离开页面或切换租户时，平台调用 `Agent.abort()` 取消关联执行，将取消信号传给业务工具，并丢弃迟到结果。模型或工具调用超时时，平台将错误转换为面板中可处理的状态。[Pi 工具文档](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md#tools) · [Pi 取消接口](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md#control)
+使用 Pi 的 `AgentTool` 注册业务工具，以 JSON Schema 定义模型提交的参数。工具通过受认证的内部接口回调 Go。Go 从已校验的执行上下文绑定租户、用户、页面及对象标识，并在每次调用时复查权限。用户主动停止、离开页面或切换租户时，Go 通知 Pi 服务调用 `Agent.abort()` 取消关联执行，业务工具接收取消信号。模型或工具调用超时时，Go 向面板返回可处理的错误状态。[Pi 工具文档](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md#tools) · [Pi 取消接口](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md#control)
 
 ## 管理端动作与校验
 

@@ -2,6 +2,51 @@
 
 首期通过结构化配置驱动查询、行级逻辑和表格样式。配置管理、应用效果预览和对外接口共用同一套校验与执行流程，服务通过发布版本确定数据范围、规则和返回结构。
 
+## 核心技术选型
+
+| 层级 | 技术 | 职责 |
+| --- | --- | --- |
+| 管理端 | React + TypeScript | 数据源、场景、规则、版本、租户和用户页面，预览表格与右侧 AI 助手。主要页面复用 Bento Grid 栅格和卡片组件。管理端通过 Go 接口加载配置、订阅助手结果和提交变更。[界面设计](interface-design.md) · [React 文档](https://react.dev/learn) |
+| 业务后端 | Go | 管理 API 和对外 API，负责 IAM 集成、租户鉴权、数据源连接、规则执行、试跑、版本发布和审计。[Go 文档](https://go.dev/doc/) |
+| 配置与版本存储 | PostgreSQL | 保存平台用户、租户、权限、数据源登记、配置草稿、发布快照、引用和审计。使用数据库事务提交 IAM 首登初始化及版本发布。[PostgreSQL 事务文档](https://www.postgresql.org/docs/current/tutorial-transactions.html) |
+| 语义检索 | PostgreSQL 的 pgvector 扩展 | 存储场景、规则及字段说明的文本向量，供 AI 助手按租户和权限查找相关资料。[pgvector 官方文档](https://github.com/pgvector/pgvector#pgvector) |
+| 缓存与短时状态 | Redis | 缓存可重建的元数据，保存有时效的助手会话状态及调用限流计数。[Redis 过期机制](https://redis.io/docs/latest/commands/expire/) |
+| AI 运行时 | Node.js + TypeScript + Pi Agent Core | 在独立服务中驱动对话、模型调用及业务工具，使用内部接口访问 Go 提供的能力。[Pi Agent 接入设计](ai-assistant-design.md#pi-agent-运行时) |
+
+### 服务部署与调用关系
+
+```mermaid
+flowchart LR
+    UI[React 管理端] --> GO[Go 业务服务]
+    Client[外部调用方] --> GO
+    GO --> IAM[IAM]
+    GO --> DB[PostgreSQL 与 pgvector]
+    GO --> Cache[Redis]
+    GO --> Source[登记的业务数据源]
+    GO --> Embedding[嵌入模型]
+    GO --> Agent[Node.js Pi Agent 服务]
+    Agent -->|受限业务工具调用| GO
+    Agent --> Model[对话模型]
+```
+
+Go 服务统一提供管理端和对外 API。React 管理端的会话、配置、预览及助手请求都进入 Go 服务。Go 在确认 IAM 身份、租户和页面权限后转发助手任务，并把校验后的进度和结果流式返回页面。Pi Agent 的业务工具通过服务间认证调用 Go 内部接口。Go 根据本轮执行对应的用户和租户重新校验权限，再访问数据库、缓存或登记的数据源。
+
+首期 Go 服务内按身份与租户、数据源、规则、版本及对外服务划分业务模块。平台数据库与业务数据源分别登记和使用。场景查询由 Go 按数据源连接器读取业务数据；PostgreSQL 中保存这些连接的配置和凭据引用。上线前根据部署环境确认 PostgreSQL 与 pgvector 的版本兼容性，并锁定其余运行时和依赖版本。
+
+### 持久化与缓存边界
+
+PostgreSQL 保存权威的配置、发布指针、权限和审计记录。租户归属、对象编码、修订号、版本号和引用关系使用关系字段及约束。条件树、动作和其他随版本保存的结构化配置可用 `jsonb`，写入前由 Go 规则校验器验证。[PostgreSQL JSON 类型文档](https://www.postgresql.org/docs/current/datatype-json.html)
+
+Redis 缓存键包含租户，涉及用户的会话还绑定用户和会话标识。元数据缓存设置有效期并在登记变更后失效。缓存未命中时从 PostgreSQL 重建。发布、租户停用及授权撤销走 PostgreSQL 中的当前状态校验。短时助手会话过期后按当前页面重建。配置、版本和审计以 PostgreSQL 持久记录为准。
+
+### AI 语义检索
+
+Go 调用已配置的嵌入模型，将获准用于检索的场景描述、规则说明和字段字典文本转换为向量。向量记录关联租户、原始对象、来源修订和嵌入模型。登记或发布更新后异步生成向量，索引可按源记录重建。索引输入仅使用允许检索的元数据与说明。
+
+检索时，Go 依据当前租户、对象权限、来源版本和状态选取可用记录，再按向量相似度选取参考资料。取回对象时复查可访问状态，返回脱敏的候选说明。当前表单及场景规则以 Go 读取的已校验草稿或发布版本为准。向量生成失败或索引尚未就绪时，助手可使用当前页面的结构化配置和按名称或标签查找的结果。
+
+首期采用带租户和权限过滤的精确向量检索。嵌入模型、向量维度和匹配指标在实现时一起确定。是否启用近似索引由每租户的数据量、延迟和召回要求决定。[pgvector 索引与过滤](https://github.com/pgvector/pgvector#filtering)
+
 ## 数据模型
 
 | 实体 | 核心字段与关系 |
@@ -83,4 +128,4 @@ flowchart TD
 
 ## 管理端 AI 助手
 
-管理端 AI 服务嵌入 Pi Agent Core，由 Pi 处理对话循环、模型调用和业务工具调度。平台根据租户、用户权限及页面上下文提供可用工具，负责校验配置建议。试跑复用场景应用效果预览，按同一规则顺序、参数和权限执行。用户确认后，助手将通过校验的建议填入当前表单，既有保存入口负责持久化和并发校验。[Pi Agent 接入设计](ai-assistant-design.md#pi-agent-运行时)
+独立的 Pi Agent 服务负责对话循环、模型调用和业务工具调度。Go 根据租户、用户权限及页面上下文提供可用工具，负责语义检索、建议校验和试跑。试跑复用场景应用效果预览，按同一规则顺序、参数和权限执行。用户确认后，React 页面将通过校验的建议填入当前表单，既有 Go 保存接口负责持久化和并发校验。[Pi Agent 接入设计](ai-assistant-design.md#pi-agent-运行时)
