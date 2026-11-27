@@ -1,0 +1,408 @@
+package apiconnection
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const (
+	probeTimeout    = 4 * time.Second
+	maxResponseSize = 1 << 20
+)
+
+var (
+	ErrTargetNotApproved            = errors.New("API connection target is not approved")
+	ErrConnectionFailed             = errors.New("API connection failed")
+	ErrResponseStatus               = errors.New("API returned an unsuccessful status")
+	ErrResponseInvalid              = errors.New("API response does not contain the configured record array")
+	ErrResponseTooLarge             = errors.New("API response exceeds the connection test size limit")
+	ErrUserAuthorizationUnavailable = errors.New("current-user Haier IAM authorization is unavailable")
+)
+
+type Config struct {
+	BaseURL     string  `json:"baseUrl"`
+	AuthType    string  `json:"authType"`
+	AuthHeader  string  `json:"authHeader,omitempty"`
+	AuthPrefix  string  `json:"authPrefix,omitempty"`
+	RecordsPath string  `json:"recordsPath,omitempty"`
+	Options     Options `json:"options,omitzero"`
+}
+
+type Options struct {
+	TestPath string `json:"testPath,omitempty"`
+}
+
+type Credentials struct {
+	Token   string            `json:"token,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string { return e.Message }
+
+func invalid(field, message string) error {
+	return &ValidationError{Field: field, Message: message}
+}
+
+func Normalize(cfg Config) (Config, error) {
+	base, err := parseBaseURL(strings.TrimSpace(cfg.BaseURL))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.BaseURL = base.String()
+	cfg.Options.TestPath, err = normalizeTestPath(cfg.Options.TestPath)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.RecordsPath = strings.TrimSpace(cfg.RecordsPath)
+	if !validRecordsPath(cfg.RecordsPath) {
+		return Config{}, invalid("/recordsPath", "记录路径须使用点分隔的字段名，根数组使用 $")
+	}
+	cfg.AuthType = strings.TrimSpace(cfg.AuthType)
+	switch cfg.AuthType {
+	case "", "none":
+		cfg.AuthType, cfg.AuthHeader, cfg.AuthPrefix = "none", "", ""
+	case "haier_iam":
+		cfg.AuthHeader, cfg.AuthPrefix = "", ""
+	case "standard":
+		cfg.AuthHeader = strings.TrimSpace(cfg.AuthHeader)
+		if cfg.AuthHeader == "" {
+			cfg.AuthHeader = "Authorization"
+		}
+		if !validHeaderName(cfg.AuthHeader) {
+			return Config{}, invalid("/authHeader", "请输入可用的鉴权请求头名称")
+		}
+		cfg.AuthHeader = http.CanonicalHeaderKey(cfg.AuthHeader)
+		cfg.AuthPrefix = strings.TrimSpace(cfg.AuthPrefix)
+		if !validHeaderValue(cfg.AuthPrefix, 128) {
+			return Config{}, invalid("/authPrefix", "鉴权前缀格式无效")
+		}
+	default:
+		return Config{}, invalid("/authType", "请选择支持的鉴权类型")
+	}
+	return cfg, nil
+}
+
+func ValidateCredentials(cfg Config, credentials Credentials) error {
+	token := credentials.Token
+	switch {
+	case cfg.AuthType == "none" && token != "":
+		return invalid("/token", "请先选择适用的鉴权类型")
+	case cfg.AuthType == "haier_iam" && token != "":
+		return invalid("/token", "海尔 IAM 使用当前登录用户授权")
+	case cfg.AuthType == "standard" && (token == "" || strings.TrimSpace(token) != token || !validHeaderValue(token, 4096)):
+		return invalid("/token", "请输入有效的令牌或 API Key")
+	}
+	if len(credentials.Headers) > 32 {
+		return invalid("/headers", "公共请求头最多可配置 32 项")
+	}
+	names := map[string]bool{}
+	totalSize := 0
+	for name, value := range credentials.Headers {
+		canonical := http.CanonicalHeaderKey(name)
+		if !validHeaderName(name) || !validHeaderValue(value, 4096) || names[canonical] || canonical == cfg.AuthHeader {
+			return invalid("/headers", "公共请求头格式无效、名称重复或与鉴权请求头冲突")
+		}
+		if cfg.AuthType == "haier_iam" && canonical == "Authorization" {
+			return invalid("/headers", "海尔 IAM 的 Authorization 请求头由当前登录用户授权提供")
+		}
+		names[canonical] = true
+		totalSize += len(name) + len(value)
+	}
+	if totalSize > 16<<10 {
+		return invalid("/headers", "公共请求头的总大小不可超过 16 KiB")
+	}
+	return nil
+}
+
+func validHeaderName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, char := range name {
+		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", char) {
+			continue
+		}
+		return false
+	}
+	name = strings.ToLower(name)
+	switch name {
+	case "host", "connection", "content-length", "expect", "forwarded", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+		"x-http-method", "x-http-method-override", "x-method-override", "x-original-host", "x-original-method", "x-original-uri",
+		"x-original-url", "x-rewrite-uri", "x-rewrite-url":
+		return false
+	}
+	return !strings.HasPrefix(name, "proxy-") && !strings.HasPrefix(name, "x-forwarded-")
+}
+
+func validHeaderValue(value string, limit int) bool {
+	return len(value) <= limit && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func parseBaseURL(value string) (*url.URL, error) {
+	invalidURL := invalid("/baseUrl", "请输入不含凭据、查询参数或片段的有效 Base URL")
+	if len(value) > 2048 || strings.ContainsAny(value, "?#") {
+		return nil, invalidURL
+	}
+	endpoint, err := url.Parse(value)
+	if err != nil || endpoint.Host == "" || endpoint.User != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") ||
+		strings.HasSuffix(endpoint.Host, ":") || !validURLPath(endpoint.Path) {
+		return nil, invalidURL
+	}
+	host := normalizedHost(endpoint.Hostname())
+	if host == "" {
+		return nil, invalidURL
+	}
+	port := endpoint.Port()
+	if port != "" {
+		number, err := strconv.Atoi(port)
+		if err != nil || number < 1 || number > 65535 {
+			return nil, invalidURL
+		}
+		port = strconv.Itoa(number)
+	}
+	if endpoint.Scheme == "http" && !isLoopback(host) {
+		return nil, invalid("/baseUrl", "非环回地址的 API 连接须使用 HTTPS")
+	}
+	if endpoint.Scheme == "https" && port == "443" || endpoint.Scheme == "http" && port == "80" {
+		port = ""
+	}
+	endpoint.Host = host
+	if port != "" {
+		endpoint.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		endpoint.Host = "[" + host + "]"
+	}
+	endpoint.RawPath = ""
+	return endpoint, nil
+}
+
+func normalizedHost(host string) string {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() == "" {
+			return addr.Unmap().String()
+		}
+		return ""
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if len(host) > 253 {
+		return ""
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+		for _, char := range label {
+			if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-' {
+				continue
+			}
+			return ""
+		}
+	}
+	return host
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func normalizeTestPath(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	u, err := url.Parse(value)
+	if err != nil || len(value) > 1024 || strings.ContainsAny(value, "?#") || u.IsAbs() || u.Host != "" || !validURLPath(u.Path) {
+		return "", invalid("/options/testPath", "测试路径须为 Base URL 下的相对路径")
+	}
+	u.Path = "/" + strings.TrimPrefix(u.Path, "/")
+	u.RawPath = ""
+	return u.EscapedPath(), nil
+}
+
+func validURLPath(path string) bool {
+	if strings.ContainsAny(path, "\\%?#") || strings.Contains(path, "//") || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return false
+	}
+	for part := range strings.SplitSeq(path, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validRecordsPath(path string) bool {
+	if path == "" || path == "$" {
+		return true
+	}
+	if len(path) > 256 || strings.Count(path, ".") > 16 {
+		return false
+	}
+	for part := range strings.SplitSeq(strings.TrimPrefix(path, "$."), ".") {
+		if part == "" || strings.ContainsAny(part, "$[]") || strings.IndexFunc(part, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+type Tester struct {
+	origins map[string]bool
+	client  *http.Client
+}
+
+func NewTester(allowedOrigins string) (*Tester, error) {
+	origins := map[string]bool{}
+	if strings.TrimSpace(allowedOrigins) != "" {
+		for entry := range strings.SplitSeq(allowedOrigins, ",") {
+			u, err := parseBaseURL(strings.TrimSpace(entry))
+			if err != nil || (u.Path != "" && u.Path != "/") {
+				return nil, errors.New("invalid approved API origin")
+			}
+			origins[origin(u)] = true
+		}
+	}
+	dialer := &net.Dialer{Timeout: probeTimeout}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(address)
+				if err != nil || host != "localhost" {
+					return dialer.DialContext(ctx, network, address)
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+				if err == nil || ctx.Err() != nil {
+					return conn, err
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
+			},
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2:      true,
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 64 << 10,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &Tester{origins: origins, client: client}, nil
+}
+
+func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
+
+func (p *Tester) Validate(cfg Config) (Config, error) {
+	cfg, err := Normalize(cfg)
+	if err != nil {
+		return Config{}, err
+	}
+	if _, err := p.approvedTarget(cfg.BaseURL); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (p *Tester) approvedTarget(baseURL string) (*url.URL, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil || !p.origins[origin(u)] {
+		return nil, ErrTargetNotApproved
+	}
+	return u, nil
+}
+
+func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) error {
+	cfg, err := Normalize(cfg)
+	if err != nil {
+		return err
+	}
+	if err := ValidateCredentials(cfg, credentials); err != nil {
+		return err
+	}
+	if cfg.AuthType == "haier_iam" {
+		return ErrUserAuthorizationUnavailable
+	}
+	target, err := p.approvedTarget(cfg.BaseURL)
+	if err != nil {
+		return err
+	}
+	if cfg.Options.TestPath != "" {
+		path, _ := url.PathUnescape(cfg.Options.TestPath)
+		target.Path = strings.TrimSuffix(target.Path, "/") + path
+		target.RawPath = ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return ErrConnectionFailed
+	}
+	req.Header.Set("Accept", "application/json")
+	for name, value := range credentials.Headers {
+		req.Header.Set(name, value)
+	}
+	if credentials.Token != "" {
+		value := credentials.Token
+		if cfg.AuthPrefix != "" {
+			value = cfg.AuthPrefix + " " + value
+		}
+		req.Header.Set(cfg.AuthHeader, value)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrConnectionFailed
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ErrResponseStatus
+	}
+	if cfg.RecordsPath != "" {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(data) > maxResponseSize {
+			return ErrResponseTooLarge
+		}
+		if err != nil || !hasRecordArray(data, cfg.RecordsPath) {
+			return ErrResponseInvalid
+		}
+	}
+	return nil
+}
+
+func hasRecordArray(data []byte, path string) bool {
+	if !json.Valid(data) {
+		return false
+	}
+	if path != "$" {
+		for part := range strings.SplitSeq(strings.TrimPrefix(path, "$."), ".") {
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(data, &object); err != nil {
+				return false
+			}
+			data = object[part]
+		}
+	}
+	return bytes.HasPrefix(bytes.TrimSpace(data), []byte("["))
+}

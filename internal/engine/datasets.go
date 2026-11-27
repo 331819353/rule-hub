@@ -1,0 +1,106 @@
+package engine
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// ForDataset projects one data set to the existing single-table execution model.
+func (cfg Config) ForDataset(id string) (Config, bool) {
+	if cfg.Datasets == nil {
+		return cfg, id == ""
+	}
+	if len(cfg.Datasets) == 0 {
+		return Config{}, false
+	}
+	index := 0
+	if id != "" {
+		index = slices.IndexFunc(cfg.Datasets, func(dataset Dataset) bool { return dataset.DatasetID == id })
+		if index < 0 {
+			return Config{}, false
+		}
+	}
+	dataset := cfg.Datasets[index]
+	if index != 0 || cfg.DataScope.TableID == "" || cfg.DataScope.TableID != dataset.TableID {
+		cfg.DataScope = Scope{}
+		cfg.ParameterBindings = nil
+		cfg.ParameterConstraints = nil
+		cfg.DerivedFields = nil
+		cfg.Columns = nil
+		cfg.LogicRules = nil
+		cfg.StyleRules = nil
+		cfg.defaultDatasetColumns = true
+	}
+	cfg.DataScope.TableID = dataset.TableID
+	cfg.DataScope.FixedFilter = dataset.Filter
+	return cfg, true
+}
+
+const maxAnalysisMarkdownBytes = 256 << 10
+
+func AgentConfigIssues(cfg Config) []Issue {
+	var issues []Issue
+	if len(cfg.AnalysisMarkdown) > maxAnalysisMarkdownBytes {
+		issues = append(issues, issue("/config/analysisMarkdown", "分析文档最多 256 KiB"))
+	}
+	if cfg.Datasets != nil && len(cfg.Datasets) == 0 {
+		issues = append(issues, issue("/config/datasets", "请至少添加一个数据集"))
+	}
+	datasets := make(map[string]bool, len(cfg.Datasets))
+	for i, dataset := range cfg.Datasets {
+		path := fmt.Sprintf("/config/datasets/%d", i)
+		if !configuredID(dataset.DatasetID) || datasets[dataset.DatasetID] {
+			issues = append(issues, issue(path+"/datasetId", "数据集标识须有效且唯一"))
+		}
+		datasets[dataset.DatasetID] = true
+		if !configuredID(dataset.SourceID) {
+			issues = append(issues, issue(path+"/sourceId", "请选择数据源"))
+		}
+		if !configuredID(dataset.TableID) {
+			issues = append(issues, issue(path+"/tableId", "请选择结果表"))
+		}
+	}
+	ruleIDs := make(map[string]bool, len(cfg.LogicRules)+len(cfg.StyleRules)+len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules))
+	for _, group := range [][]Rule{cfg.LogicRules, cfg.StyleRules} {
+		for _, rule := range group {
+			ruleIDs[rule.RuleID] = true
+		}
+	}
+	for _, group := range []struct {
+		path  string
+		types []string
+		rules []AgentRule
+	}{
+		{"/config/agentLogicRules", []string{"number_format", "trend", "actual_vs_plan", "unit", "description", "comparison", "aggregation", "anomaly", "other"}, cfg.AgentLogicRules},
+		{"/config/agentStyleRules", []string{"font", "color", "layout", "typography", "chart", "highlight", "other"}, cfg.AgentStyleRules},
+	} {
+		for i, rule := range group.rules {
+			path := fmt.Sprintf("%s/%d", group.path, i)
+			if !configuredID(rule.RuleID) || ruleIDs[rule.RuleID] {
+				issues = append(issues, issue(path+"/ruleId", "规则标识须有效且唯一"))
+			}
+			ruleIDs[rule.RuleID] = true
+			if strings.TrimSpace(rule.Name) == "" {
+				issues = append(issues, issue(path+"/name", "请填写规则名称"))
+			}
+			if !slices.Contains(group.types, rule.Type) {
+				issues = append(issues, issue(path+"/type", "请选择该类规则支持的类型"))
+			}
+			if rule.DatasetID != "" && !datasets[rule.DatasetID] {
+				issues = append(issues, issue(path+"/datasetId", "规则引用的数据集不存在"))
+			}
+			if rule.Weight < 0 || rule.Weight > 100 {
+				issues = append(issues, issue(path+"/weight", "权重须为 0 至 100 的整数"))
+			}
+			if strings.TrimSpace(rule.Instruction) == "" {
+				issues = append(issues, issue(path+"/instruction", "请填写规则指令"))
+			}
+		}
+	}
+	return issues
+}
+
+func configuredID(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id
+}

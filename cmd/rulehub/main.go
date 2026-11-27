@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"rulehub/internal/apiconnection"
+	"rulehub/internal/dbconnection"
+	"rulehub/internal/fixtures"
+	"rulehub/internal/haieriam"
+	"rulehub/internal/platform"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("rulehub stopped", "error", err)
+		os.Exit(1)
+	}
+}
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" {
+		return errors.New("set RULEHUB_LOCAL_MODE=1 for the local synthetic environment")
+	}
+	dbURL := os.Getenv("RULEHUB_DATABASE_URL")
+	if dbURL == "" {
+		return errors.New("RULEHUB_DATABASE_URL is required")
+	}
+	db, err := pgxpool.New(initCtx, dbURL)
+	if err != nil {
+		return errors.New("invalid platform database configuration")
+	}
+	defer db.Close()
+	source, err := fixtures.Open(os.Getenv("RULEHUB_TICKET_DETAILS_URL"), os.Getenv("RULEHUB_TICKET_DAILY_URL"))
+	if err != nil {
+		return err
+	}
+	prober, err := dbconnection.NewProber(os.Getenv("RULEHUB_DATABASE_TARGETS"))
+	if err != nil {
+		return err
+	}
+	apiTester, err := apiconnection.NewTester(os.Getenv("RULEHUB_ALLOWED_API_ORIGINS"))
+	if err != nil {
+		return err
+	}
+	connectionKey, err := localConnectionKey()
+	if err != nil {
+		return err
+	}
+	port := os.Getenv("RULEHUB_PORT")
+	if port == "" {
+		port = "8080"
+	}
+	iam, err := localHaierIAM(port)
+	if err != nil {
+		return err
+	}
+	api, err := platform.New(initCtx, db, source, prober, apiTester, connectionKey, iam)
+	if err != nil {
+		return err
+	}
+	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
+		return err
+	}
+	addr := net.JoinHostPort("127.0.0.1", port)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	mux := http.NewServeMux()
+	mux.Handle("/api/", api)
+	mux.Handle("/healthz", api)
+	if iam != nil {
+		mux.Handle(platform.HaierCallbackPath, api)
+	}
+	dist := os.Getenv("RULEHUB_FRONTEND_DIST")
+	if dist == "" {
+		dist = "frontend/dist"
+	}
+	static := http.FileServer(http.Dir(dist))
+	mux.Handle("/assets/", static)
+	mux.Handle("/favicon.svg", static)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, filepath.Join(dist, "index.html")) })
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = server.Shutdown(shutdown)
+	}()
+	slog.Info("local ticket workspace ready", "address", addr)
+	err = server.Serve(listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func localHaierIAM(port string) (*haieriam.Client, error) {
+	config := haieriam.Config{
+		Host: os.Getenv("HAIER_IAM_HOST"), ClientID: os.Getenv("HAIER_IAM_CLIENT_ID"),
+		ClientSecret: os.Getenv("HAIER_IAM_CLIENT_SECRET"), RedirectURI: os.Getenv("HAIER_IAM_REDIRECT_URI"),
+		AccountPath: os.Getenv("HAIER_IAM_ACCOUNT_PATH"),
+	}
+	secretFile := os.Getenv("HAIER_IAM_CLIENT_SECRET_FILE")
+	if config.Host == "" && config.ClientID == "" && config.ClientSecret == "" && secretFile == "" {
+		return nil, nil
+	}
+	if config.ClientSecret == "" && secretFile != "" {
+		info, err := os.Lstat(secretFile)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 4096 {
+			return nil, errors.New("HAIER_IAM_CLIENT_SECRET_FILE must be a private regular file")
+		}
+		secret, err := os.ReadFile(secretFile)
+		if err != nil {
+			return nil, errors.New("cannot read the Haier IAM client secret file")
+		}
+		config.ClientSecret = string(secret)
+	}
+	if config.AccountPath == "" {
+		config.AccountPath = "userName"
+	}
+	if config.RedirectURI == "" {
+		config.RedirectURI = "http://" + net.JoinHostPort("127.0.0.1", port) + platform.HaierCallbackPath
+	}
+	callback, err := url.Parse(config.RedirectURI)
+	if err != nil || callback.Path != platform.HaierCallbackPath {
+		return nil, errors.New("HAIER_IAM_REDIRECT_URI must use the /idp/callback path")
+	}
+	return haieriam.New(config)
+}

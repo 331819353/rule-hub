@@ -1,0 +1,135 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"rulehub/internal/apiconnection"
+)
+
+func (p sourceInput) apiFieldsProvided() bool {
+	return p.BaseURL != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
+		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.Options != nil
+}
+
+func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.Config, error) {
+	if p.databaseFieldsProvided() {
+		return settings, invalid("接口数据源使用接口连接配置", "/connectorType")
+	}
+	if settings.AuthType == "haier_iam" {
+		settings.AuthHeader, settings.AuthPrefix = "", ""
+	}
+	settings.BaseURL = fieldValue(p.BaseURL, settings.BaseURL)
+	settings.AuthType = fieldValue(p.AuthType, settings.AuthType)
+	if strings.TrimSpace(settings.AuthType) == "haier_iam" {
+		switch {
+		case strings.TrimSpace(fieldValue(p.AuthHeader, "")) != "":
+			return settings, invalid("海尔 IAM 鉴权请求头由用户授权接入处理", "/authHeader")
+		case strings.TrimSpace(fieldValue(p.AuthPrefix, "")) != "":
+			return settings, invalid("海尔 IAM 鉴权前缀由用户授权接入处理", "/authPrefix")
+		}
+	}
+	settings.AuthHeader = fieldValue(p.AuthHeader, settings.AuthHeader)
+	settings.AuthPrefix = fieldValue(p.AuthPrefix, settings.AuthPrefix)
+	settings.RecordsPath = fieldValue(p.RecordsPath, settings.RecordsPath)
+	settings.Options = fieldValue(p.Options, settings.Options)
+	settings, err := apiconnection.Normalize(settings)
+	return settings, apiValidationProblem(err)
+}
+
+func apiValidationProblem(err error) error {
+	var validation *apiconnection.ValidationError
+	if errors.As(err, &validation) {
+		return invalid(validation.Message, validation.Field)
+	}
+	return err
+}
+
+func (s *Server) putAPICredentials(rq *request, registration *sourceRegistration, credentials apiconnection.Credentials) error {
+	secret, err := json.Marshal(credentials)
+	if err != nil {
+		return err
+	}
+	if err := s.credentials.put(rq.r.Context(), rq.tx, rq.tenant.ID, registration.ID, string(secret)); err != nil {
+		return err
+	}
+	registration.TokenConfigured = credentials.Token != ""
+	registration.HeadersConfigured = len(credentials.Headers) > 0
+	return nil
+}
+
+func (s *Server) getAPICredentials(rq *request, id string) (apiconnection.Credentials, error) {
+	var credentials apiconnection.Credentials
+	secret, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
+	if err != nil || json.Unmarshal([]byte(secret), &credentials) != nil {
+		return apiconnection.Credentials{}, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的接口凭据不可用，请重新设置鉴权和公共请求头", "")
+	}
+	return credentials, nil
+}
+
+func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration, input sourceInput) (bool, error) {
+	previous := *registration.API
+	settings, err := input.apiSettings(previous)
+	if err != nil {
+		return false, err
+	}
+	sameTarget := settings.BaseURL == previous.BaseURL
+	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
+	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
+	var credentials apiconnection.Credentials
+	if keepToken || keepHeaders {
+		credentials, err = s.getAPICredentials(rq, registration.ID)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !keepToken {
+		credentials.Token = fieldValue(input.Token, "")
+	}
+	if !keepHeaders {
+		credentials.Headers = fieldValue(input.Headers, nil)
+	}
+	if err := apiconnection.ValidateCredentials(settings, credentials); err != nil {
+		return false, apiValidationProblem(err)
+	}
+	credentialsChanged := input.Token != nil || input.Headers != nil ||
+		(registration.TokenConfigured && !keepToken) || (registration.HeadersConfigured && !keepHeaders)
+	if credentialsChanged {
+		if err := s.putAPICredentials(rq, registration, credentials); err != nil {
+			return false, err
+		}
+	}
+	registration.API = &settings
+	return settings != previous || credentialsChanged, nil
+}
+
+func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, credentials apiconnection.Credentials) (sourceCheck, error) {
+	if settings.AuthType == "haier_iam" {
+		return s.checkHaierConnection(rq, settings)
+	}
+	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC()}
+	err := s.apiTester.Test(rq.r.Context(), settings, credentials)
+	switch {
+	case err == nil:
+		return check, nil
+	case errors.Is(err, apiconnection.ErrUserAuthorizationUnavailable):
+		return sourceCheck{}, issue(503, "IAM_USER_AUTHORIZATION_UNAVAILABLE", "当前环境尚未接入海尔 IAM 用户授权，暂时无法测试此接口连接", "/authType")
+	case errors.Is(err, apiconnection.ErrTargetNotApproved):
+		p := denied()
+		p.Message, p.Field = "此接口地址尚未在部署环境获准测试", "/baseUrl"
+		p.Details = body{"reason": "TARGET_NOT_APPROVED"}
+		return sourceCheck{}, p
+	case errors.Is(err, context.DeadlineExceeded):
+		check.Status, check.Message = "failed", "接口连接测试超时"
+	case errors.Is(err, apiconnection.ErrResponseTooLarge):
+		check.Status, check.Message = "failed", "接口响应超过 1 MiB，请使用返回数据量更小的测试路径"
+	case errors.Is(err, apiconnection.ErrResponseInvalid):
+		check.Status, check.Message = "failed", "指定记录路径未返回 JSON 数组，请核对接口响应和记录路径"
+	default:
+		check.Status, check.Message = "failed", "接口测试请求失败，请核对接口地址、测试路径及鉴权配置"
+	}
+	return check, nil
+}

@@ -1,0 +1,258 @@
+package platform
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migration.sql
+var migration string
+
+type store struct{ db *pgxpool.Pool }
+
+type tenantState struct {
+	ID                  string                          `json:"tenantId"`
+	Name                string                          `json:"name"`
+	Status              string                          `json:"status"`
+	Members             map[string]string               `json:"members"`
+	MemberDisabled      map[string]bool                 `json:"memberDisabled,omitempty"`
+	Invitations         map[string]*workspaceInvitation `json:"invitations,omitempty"`
+	PreviousStatus      string                          `json:"previousStatus,omitempty"`
+	MemberGrants        map[string]map[string]grant     `json:"memberGrants"`
+	Resources           map[string]map[string]*object   `json:"resources"`
+	Callers             map[string]*caller              `json:"callers"`
+	Tokens              map[string]*tokenRecord         `json:"tokens"`
+	Sources             map[string]sourceRegistration   `json:"sources,omitempty"`
+	ResultRegistrations map[string]resultRegistration   `json:"resultRegistrations,omitempty"`
+	SourceChecks        map[string]sourceCheck          `json:"sourceChecks"`
+	Audit               []auditEntry                    `json:"audit"`
+}
+
+type object struct {
+	Code           string                 `json:"code"`
+	DraftRevision  int                    `json:"draftRevision"`
+	CurrentVersion *int                   `json:"currentVersion"`
+	Config         json.RawMessage        `json:"config"`
+	RestoredFrom   *int                   `json:"restoredFromVersion,omitempty"`
+	Disabled       bool                   `json:"disabled"`
+	DeletedAt      *time.Time             `json:"deletedAt,omitempty"`
+	Versions       map[int]*version       `json:"versions"`
+	Grants         map[string]string      `json:"grants"`
+	Publications   map[string]publication `json:"publications"`
+}
+
+type publication struct {
+	Fingerprint string `json:"fingerprint"`
+	Version     int    `json:"version"`
+}
+
+type version struct {
+	Version    int             `json:"version"`
+	Config     json.RawMessage `json:"config"`
+	ChangeNote string          `json:"changeNote"`
+	By         string          `json:"publishedBy"`
+	At         time.Time       `json:"publishedAt"`
+	Retired    bool            `json:"retired"`
+	Restored   *int            `json:"restoredFromVersion,omitempty"`
+}
+
+type grant struct {
+	Organizations []string `json:"organizationIds"`
+	Usable        []string `json:"usableFieldIds"`
+	Readable      []string `json:"readableFieldIds"`
+}
+
+type caller struct {
+	ID       string           `json:"callerId"`
+	Name     string           `json:"name"`
+	Status   string           `json:"status"`
+	Services map[string][]int `json:"services"`
+	Data     map[string]grant `json:"dataGrants"`
+}
+
+type tokenRecord struct {
+	ID        string     `json:"tokenId"`
+	CallerID  string     `json:"callerId"`
+	CreatedAt time.Time  `json:"createdAt"`
+	ExpiresAt time.Time  `json:"expiresAt"`
+	RevokedAt *time.Time `json:"revokedAt,omitempty"`
+}
+
+type sourceCheck struct {
+	Status   string    `json:"status"`
+	TestedAt time.Time `json:"testedAt"`
+	Message  string    `json:"message,omitempty"`
+}
+
+type auditEntry struct {
+	RequestID string    `json:"requestId"`
+	Actor     string    `json:"actor"`
+	Action    string    `json:"action"`
+	Object    string    `json:"object,omitempty"`
+	At        time.Time `json:"at"`
+}
+
+type session struct {
+	user, tenant, csrf string
+}
+
+func (s store) migrate(ctx context.Context) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(17830402)"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, migration); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s store) cursorKey(ctx context.Context) ([]byte, error) {
+	key := make([]byte, 32)
+	rand.Read(key)
+	if _, err := s.db.Exec(ctx, "INSERT INTO rulehub_local_settings VALUES ('cursor_key', $1) ON CONFLICT DO NOTHING", key); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(ctx, "SELECT value FROM rulehub_local_settings WHERE name='cursor_key'").Scan(&key); err != nil {
+		return nil, err
+	}
+	if len(key) != 32 {
+		return nil, errors.New("invalid local cursor key")
+	}
+	return key, nil
+}
+
+func newTenant(id, name, status, user string, grants map[string]grant) tenantState {
+	return tenantState{
+		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
+		MemberGrants: map[string]map[string]grant{user: grants},
+		Resources:    make(map[string]map[string]*object), Callers: make(map[string]*caller),
+		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{},
+	}
+}
+
+func lockMembership(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(17830403)")
+	return err
+}
+
+func (s store) login(ctx context.Context, subject string, grants map[string]grant) (session, string, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return session{}, "", err
+	}
+	defer tx.Rollback(ctx)
+	if err = lockMembership(ctx, tx); err != nil {
+		return session{}, "", err
+	}
+	const issuer = "rulehub-local"
+	var account session
+	var disabled bool
+	err = tx.QueryRow(ctx, "SELECT user_id, default_tenant_id, disabled FROM rulehub_local_identities WHERE issuer=$1 AND subject=$2", issuer, subject).Scan(&account.user, &account.tenant, &disabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		account.user = "user_support_a"
+		tempID := "tenant_local_a"
+		if subject == "secondary" {
+			account.user, tempID = "user_support_b", "tenant_local_b"
+		}
+		account.tenant = tempID
+		org := syntheticOrg(tempID)
+		tempGrants := make(map[string]grant, len(grants))
+		for id, access := range grants {
+			access.Organizations = []string{org}
+			tempGrants[id] = access
+		}
+		tenants := []tenantState{newTenant(tempID, "个人工单工作区", "temporary", account.user, tempGrants)}
+		if subject == "primary" {
+			account.tenant = "tenant_support_a"
+			tenants = append(tenants, newTenant(account.tenant, "工单运营（本地合成）", "formal", account.user, grants))
+		}
+		for _, tenant := range tenants {
+			data, err := json.Marshal(tenant)
+			if err != nil {
+				return session{}, "", err
+			}
+			if _, err := tx.Exec(ctx, "INSERT INTO rulehub_tenants (tenant_id,state) VALUES ($1,$2)", tenant.ID, data); err != nil {
+				return session{}, "", err
+			}
+		}
+		_, err = tx.Exec(ctx, "INSERT INTO rulehub_local_identities (issuer,subject,user_id,temporary_tenant_id,default_tenant_id) VALUES ($1,$2,$3,$4,$5)", issuer, subject, account.user, tempID, account.tenant)
+	}
+	if err != nil {
+		return session{}, "", err
+	}
+	if disabled {
+		return session{}, "", denied()
+	}
+	account.csrf = randomToken()
+	secret := randomToken()
+	_, err = tx.Exec(ctx, "INSERT INTO rulehub_sessions VALUES ($1,$2,$3,$4,$5)", digest(secret), account.user, account.tenant, account.csrf, time.Now().Add(12*time.Hour))
+	if err != nil {
+		return session{}, "", err
+	}
+	return account, secret, tx.Commit(ctx)
+}
+
+func (s store) session(ctx context.Context, secret string) (session, error) {
+	var v session
+	err := s.db.QueryRow(ctx, "SELECT user_id,active_tenant_id,csrf FROM rulehub_sessions JOIN rulehub_local_identities USING (user_id) WHERE digest=$1 AND expires_at>now() AND NOT disabled", digest(secret)).Scan(&v.user, &v.tenant, &v.csrf)
+	return v, err
+}
+
+func (s store) load(ctx context.Context, tx interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, tenantID string, write bool) (*tenantState, error) {
+	q := "SELECT state FROM rulehub_tenants WHERE tenant_id=$1"
+	if write {
+		q += " FOR UPDATE"
+	}
+	var data []byte
+	if err := tx.QueryRow(ctx, q, tenantID).Scan(&data); err != nil {
+		return nil, err
+	}
+	var tenant tenantState
+	return &tenant, json.Unmarshal(data, &tenant)
+}
+
+func (s store) save(ctx context.Context, tx pgx.Tx, tenant *tenantState) error {
+	data, err := json.Marshal(tenant)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "UPDATE rulehub_tenants SET state=$2 WHERE tenant_id=$1", tenant.ID, data)
+	return err
+}
+
+func randomToken() string {
+	var b [32]byte
+	rand.Read(b[:])
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+func digest(s string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(s)))
+}
+
+func fingerprint(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:])
+}

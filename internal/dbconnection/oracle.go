@@ -1,0 +1,104 @@
+package dbconnection
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"strings"
+
+	goora "github.com/sijms/go-ora/v2"
+)
+
+func validOracleServiceName(name string) bool {
+	// The driver embeds the service name in the Oracle Net connect descriptor.
+	for _, char := range name {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' ||
+			char >= '0' && char <= '9' || strings.ContainsRune("._$#-", char)) {
+			return false
+		}
+	}
+	return name != ""
+}
+
+func oracleSchemaIdentifier(schema string) string {
+	if unquoted, found := strings.CutPrefix(schema, `"`); found {
+		var closed bool
+		schema, closed = strings.CutSuffix(unquoted, `"`)
+		if !closed {
+			return ""
+		}
+	} else {
+		schema = strings.ToUpper(schema)
+	}
+	if !ValidIdentifier(schema) || strings.ContainsRune(schema, '"') {
+		return ""
+	}
+	return `"` + schema + `"`
+}
+
+func checkOracle(ctx context.Context, cfg Config, password string) error {
+	address := networkAddress(cfg.Host, cfg.Port)
+	// Use URL userinfo escaping to preserve separators such as ":" in credentials.
+	dsn := url.URL{Scheme: "oracle", Host: address, Path: "/" + cfg.Database, User: url.UserPassword(cfg.Username, password)}
+	options, err := goora.ParseConfig(dsn.String())
+	if err != nil {
+		return err
+	}
+	options.DBAPrivilege = 0 // The driver otherwise requests SYSDBA for the SYS username.
+	options.Timeout = probeTimeout
+	if tls := verifiedTLS(cfg.Host); tls != nil {
+		options.Protocol = "tcps"
+		options.SSL = true
+		options.TLSConfig = tls
+	}
+
+	dialed := false
+	var cleanup func()
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
+	options.RegisterDial(func(_ context.Context, network, target string) (net.Conn, error) {
+		// Oracle Net listeners can redirect clients. Probe only the approved target.
+		if dialed || network != "tcp" || target != address {
+			return nil, ErrTargetNotApproved
+		}
+		dialed = true
+		dialer := net.Dialer{}
+		var socket net.Conn
+		var err error
+		if cfg.Host == "localhost" {
+			socket, err = dialer.DialContext(ctx, network, networkAddress("127.0.0.1", cfg.Port))
+			if err != nil && ctx.Err() == nil {
+				socket, err = dialer.DialContext(ctx, network, networkAddress("::1", cfg.Port))
+			}
+		} else {
+			socket, err = dialer.DialContext(ctx, network, address)
+		}
+		if err == nil {
+			// Bound the whole probe, including the driver's internal background queries.
+			stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+			cleanup = func() {
+				stop()
+				_ = socket.Close()
+			}
+		}
+		return socket, err
+	})
+
+	conn, err := goora.NewConnection("", options)
+	if err != nil {
+		return err
+	}
+	operation := context.WithoutCancel(ctx) // Socket closure handles cancellation.
+	if err := conn.OpenWithContext(operation); err != nil {
+		return err
+	}
+	defer conn.Close()
+	if cfg.Schema != "" {
+		_, err := conn.ExecContext(operation, "ALTER SESSION SET CURRENT_SCHEMA = "+oracleSchemaIdentifier(cfg.Schema), nil)
+		return err
+	}
+	return conn.Ping(operation)
+}

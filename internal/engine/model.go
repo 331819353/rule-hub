@@ -1,0 +1,244 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+)
+
+type Field struct {
+	ID         string `json:"fieldId"`
+	Alias      string `json:"alias"`
+	ColumnName string `json:"columnName"`
+	Type       string `json:"type"`
+	Nullable   bool   `json:"nullable"`
+	Enum       []any  `json:"enum,omitempty"`
+}
+
+type Table struct {
+	ID                  string   `json:"tableId"`
+	SourceID            string   `json:"sourceId"`
+	Name                string   `json:"name"`
+	Kind                string   `json:"kind"`
+	MetadataRevision    int      `json:"metadataRevision"`
+	Fields              []Field  `json:"fields"`
+	SortKeyFieldIDs     []string `json:"sortKeyFieldIds"`
+	OrganizationFieldID string   `json:"organizationFieldId,omitempty"`
+}
+
+type AnalysisNote struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+type Scope struct {
+	TableID          string     `json:"tableId"`
+	BusinessTimeZone string     `json:"businessTimeZone,omitempty"`
+	FixedFilter      *Condition `json:"fixedFilter,omitempty"`
+}
+
+type Dataset struct {
+	DatasetID string     `json:"datasetId"`
+	Name      string     `json:"name,omitempty"`
+	SourceID  string     `json:"sourceId"`
+	TableID   string     `json:"tableId"`
+	Filter    *Condition `json:"filter,omitempty"`
+}
+
+type Parameter struct {
+	Name         string   `json:"name"`
+	Type         string   `json:"type"`
+	Required     bool     `json:"required"`
+	Default      any      `json:"default,omitempty"`
+	Enum         []any    `json:"enum,omitempty"`
+	Min          any      `json:"min,omitempty"`
+	Max          any      `json:"max,omitempty"`
+	SceneCodes   []string `json:"sceneCodes,omitempty"`
+	SectionCodes []string `json:"sectionCodes,omitempty"`
+}
+
+type ParameterBinding struct {
+	Parameter
+	FieldID   string `json:"fieldId"`
+	Operator  string `json:"operator"`
+	Transform string `json:"transform,omitempty"`
+}
+
+type Constraint struct {
+	Left     string `json:"left"`
+	Operator string `json:"operator"`
+	Right    string `json:"right"`
+}
+
+type Condition struct {
+	All          []Condition `json:"all,omitempty"`
+	Any          []Condition `json:"any,omitempty"`
+	FieldID      string      `json:"fieldId,omitempty"`
+	Operator     string      `json:"operator,omitempty"`
+	Value        any         `json:"value,omitempty"`
+	ValueSource  string      `json:"valueSource,omitempty"`
+	Parameter    string      `json:"parameter,omitempty"`
+	RightFieldID string      `json:"rightFieldId,omitempty"`
+}
+
+type DerivedField struct {
+	FieldID       string   `json:"fieldId"`
+	Alias         string   `json:"alias"`
+	Type          string   `json:"type"`
+	Default       any      `json:"default"`
+	AllowedValues []string `json:"allowedValues,omitempty"`
+}
+
+type ConfigColumn struct {
+	FieldID string `json:"fieldId"`
+	Label   string `json:"label"`
+	Visible bool   `json:"visible"`
+	Format  any    `json:"format,omitempty"`
+}
+
+type Rule struct {
+	RuleID    string    `json:"ruleId"`
+	Name      string    `json:"name"`
+	Enabled   bool      `json:"enabled"`
+	Order     int       `json:"order"`
+	Condition Condition `json:"condition"`
+	Action    Action    `json:"action"`
+}
+
+type AgentRule struct {
+	RuleID      string `json:"ruleId"`
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	DatasetID   string `json:"datasetId,omitempty"`
+	Weight      int    `json:"weight"`
+	Enabled     bool   `json:"enabled"`
+	Instruction string `json:"instruction"`
+	Before      string `json:"before,omitempty"`
+	After       string `json:"after,omitempty"`
+}
+
+type Action struct {
+	Type    string    `json:"type"`
+	FieldID string    `json:"fieldId,omitempty"`
+	Value   any       `json:"value,omitempty"`
+	Style   Highlight `json:"style,omitzero"`
+}
+
+type Config struct {
+	Name                 string             `json:"name"`
+	Description          string             `json:"description"`
+	AnalysisNotes        []AnalysisNote     `json:"analysisNotes"`
+	AnalysisMarkdown     string             `json:"analysisMarkdown,omitempty"`
+	Tags                 []string           `json:"tags"`
+	Datasets             []Dataset          `json:"datasets,omitzero"`
+	DataScope            Scope              `json:"dataScope"`
+	ParameterBindings    []ParameterBinding `json:"parameterBindings"`
+	ParameterConstraints []Constraint       `json:"parameterConstraints,omitempty"`
+	DerivedFields        []DerivedField     `json:"derivedFields"`
+	Columns              []ConfigColumn     `json:"columns"`
+	LogicRules           []Rule             `json:"logicRules"`
+	StyleRules           []Rule             `json:"styleRules"`
+	AgentLogicRules      []AgentRule        `json:"agentLogicRules,omitempty"`
+	AgentStyleRules      []AgentRule        `json:"agentStyleRules,omitempty"`
+
+	defaultDatasetColumns bool
+}
+
+func (cfg Config) Parameters() []Parameter {
+	params := make([]Parameter, 0, len(cfg.ParameterBindings))
+	for _, binding := range cfg.ParameterBindings {
+		params = append(params, binding.Parameter)
+	}
+	return params
+}
+
+func DecodeConfig(raw json.RawMessage) (Config, error) {
+	var cfg Config
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return cfg, errors.New("场景配置应为对象")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return cfg, errors.New("场景配置应为单个对象")
+	}
+	return cfg, nil
+}
+
+type RawRow map[string]any
+
+type Column struct {
+	FieldID string `json:"fieldId,omitempty"`
+	Field   string `json:"field"`
+	Label   string `json:"label"`
+	Type    string `json:"type"`
+	Format  any    `json:"format,omitempty"`
+}
+
+type Highlight struct {
+	Highlight string `json:"highlight,omitempty"`
+}
+
+type RowStyle struct {
+	Row   *Highlight           `json:"row,omitempty"`
+	Cells map[string]Highlight `json:"cells,omitempty"`
+}
+
+type Hit struct {
+	RuleID string `json:"ruleId"`
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+}
+
+type Row struct {
+	Data  map[string]any `json:"data"`
+	Style RowStyle       `json:"style"`
+	Hits  []Hit          `json:"hits,omitempty"`
+}
+
+type Options struct {
+	Limit            int
+	ScanLimit        int
+	After            []any
+	OrganizationIDs  []string
+	UsableFieldIDs   []string
+	ReadableFieldIDs []string
+	PublicFieldIDs   []string
+}
+
+type Result struct {
+	AppliedParams map[string]any `json:"appliedParams"`
+	Columns       []Column       `json:"columns"`
+	Rows          []Row          `json:"rows"`
+	ScanLimited   bool           `json:"scanLimited"`
+	Truncated     bool           `json:"truncated"`
+	LastKey       []any          `json:"-"`
+}
+
+type RulesView struct {
+	Columns       []Column         `json:"columns"`
+	DerivedFields []map[string]any `json:"derivedFields"`
+	LogicRules    []map[string]any `json:"logicRules"`
+	StyleRules    []map[string]any `json:"styleRules"`
+}
+
+type Issue struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Field   string `json:"field,omitempty"`
+}
+
+type Error struct {
+	Code    string
+	Message string
+	Field   string
+	Issues  []Issue
+}
+
+func (err *Error) Error() string { return err.Message }

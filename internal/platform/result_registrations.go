@@ -1,0 +1,365 @@
+package platform
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"rulehub/internal/dbconnection"
+	"rulehub/internal/engine"
+)
+
+type resultRegistration struct {
+	Table         engine.Table             `json:"metadata"`
+	Relation      dbconnection.ResultTable `json:"relation"`
+	Organizations []string                 `json:"organizationIds"`
+	RegisteredAt  time.Time                `json:"registeredAt"`
+}
+
+type resultFieldInput struct {
+	ColumnName string `json:"columnName"`
+	Alias      string `json:"alias"`
+}
+
+func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
+	if !rq.admin() {
+		return nil, 0, denied()
+	}
+	if rq.tenant.Status != "formal" {
+		return nil, 0, formalRequired()
+	}
+	switch {
+	case len(parts) == 1 && rq.r.Method == http.MethodGet:
+		items := make([]body, 0, len(rq.tenant.ResultRegistrations))
+		for _, entry := range rq.tenant.ResultRegistrations {
+			items = append(items, s.resultRegistrationView(rq.tenant, entry))
+		}
+		slices.SortFunc(items, func(a, b body) int { return strings.Compare(a["tableId"].(string), b["tableId"].(string)) })
+		return listing(items), http.StatusOK, nil
+	case len(parts) == 1 && rq.r.Method == http.MethodPost:
+		return s.registerLocalResult(rq)
+	case len(parts) == 2 && parts[1] == "catalog" && rq.r.Method == http.MethodGet:
+		return s.localResultCatalog(rq)
+	}
+	if len(parts) < 2 {
+		return nil, 0, missing()
+	}
+	entry, ok := rq.tenant.ResultRegistrations[parts[1]]
+	if !ok {
+		return nil, 0, missing()
+	}
+	switch {
+	case len(parts) == 2 && rq.r.Method == http.MethodGet:
+		return s.resultRegistrationView(rq.tenant, entry), http.StatusOK, nil
+	case len(parts) == 2 && rq.r.Method == http.MethodDelete:
+		return s.deleteLocalResult(rq, entry)
+	case len(parts) >= 3 && parts[2] == "grants":
+		return s.resultRegistrationGrants(rq, entry, parts[3:])
+	}
+	return nil, 0, missing()
+}
+
+func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration) body {
+	source := t.Sources[entry.Table.SourceID]
+	return body{
+		"tableId": entry.Table.ID, "sourceId": entry.Table.SourceID, "sourceName": source.Name,
+		"name": entry.Table.Name, "schema": entry.Relation.Schema, "table": entry.Relation.Table,
+		"fields": entry.Table.Fields, "sortKeyFieldIds": entry.Table.SortKeyFieldIDs, "organizationFieldId": entry.Table.OrganizationFieldID,
+		"organizationIds": entry.Organizations, "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
+	}
+}
+
+func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Config, string, error) {
+	registration, ok := rq.tenant.Sources[id]
+	if !ok || registration.Connection == nil {
+		return dbconnection.Config{}, "", missing()
+	}
+	settings := *registration.Connection
+	if registration.Disabled {
+		return settings, "", issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
+	}
+	if !dbconnection.LocalResultConnection(settings) {
+		return settings, "", issue(422, "INVALID_CONFIGURATION", "本地结果表登记使用本机 PostgreSQL 连接", "/sourceId")
+	}
+	password, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
+	if err != nil {
+		return settings, "", issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的连接凭据不可用，请重新设置密码", "/sourceId")
+	}
+	return settings, password, nil
+}
+
+func resultSourceError(ctx context.Context, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return issue(504, "SOURCE_TIMEOUT", "读取结果表超时", "")
+	case errors.Is(err, dbconnection.ErrResultTableNotFound):
+		return issue(404, "RESOURCE_NOT_FOUND", "当前连接无法读取所选结果表", "/table")
+	case errors.Is(err, dbconnection.ErrResultTableKey):
+		return badConfig("/table", "结果表须具备可用的主键或非空唯一键")
+	case errors.Is(err, dbconnection.ErrResultTableChanged):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "数据库中的结果表定义已变更，请核对登记", "/table")
+	case errors.Is(err, dbconnection.ErrResultTableScanLimit):
+		return issue(422, "INVALID_CONFIGURATION", "组织范围内的数据超过本地 10000 行查数上限", "/config/dataScope")
+	default:
+		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果表，请检查数据库连接和只读权限", "")
+	}
+}
+
+func (s *Server) localResultCatalog(rq *request) (any, int, error) {
+	q := rq.r.URL.Query()
+	settings, password, err := s.localResultCredentials(rq, q.Get("sourceId"))
+	if err != nil {
+		return nil, 0, err
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), 4*time.Second)
+	defer cancel()
+	relation := dbconnection.Relation{Schema: q.Get("schema"), Table: q.Get("table")}
+	if relation.Schema != "" || relation.Table != "" {
+		if !validRelation(relation) {
+			return nil, 0, invalid("请选择完整的模式和结果表", "/table")
+		}
+		detail, err := dbconnection.DescribeLocalResult(ctx, settings, password, relation)
+		return body{"schema": relation.Schema, "table": relation.Table, "columns": detail.Columns, "sortKeyColumnNames": detail.SortKey},
+			http.StatusOK, resultSourceError(ctx, err)
+	}
+	items, err := dbconnection.CatalogLocalResults(ctx, settings, password, q.Get("name"))
+	return listing(items), http.StatusOK, resultSourceError(ctx, err)
+}
+
+func validRelation(relation dbconnection.Relation) bool {
+	return dbconnection.ValidIdentifier(relation.Schema) && dbconnection.ValidIdentifier(relation.Table)
+}
+
+func (s *Server) registerLocalResult(rq *request) (any, int, error) {
+	var input struct {
+		dbconnection.Relation
+		SourceID           string             `json:"sourceId"`
+		Name               string             `json:"name"`
+		Fields             []resultFieldInput `json:"fields"`
+		OrganizationColumn string             `json:"organizationColumn"`
+		Organizations      []string           `json:"organizationIds"`
+		Isolated           bool               `json:"isolated"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	if !validRelation(input.Relation) {
+		return nil, 0, invalid("请选择完整的模式和结果表", "/table")
+	}
+	name, err := sourceName(input.Name)
+	if err != nil {
+		return nil, 0, err
+	}
+	if input.Isolated && (input.OrganizationColumn != "" || len(input.Organizations) > 0) ||
+		!input.Isolated && (input.OrganizationColumn == "" || len(input.Organizations) == 0) {
+		return nil, 0, invalid("请选择租户独占结果表，或填写组织字段和批准的组织范围", "/organizationColumn")
+	}
+	orgs := make([]string, 0, len(input.Organizations))
+	for _, org := range input.Organizations {
+		org = strings.TrimSpace(org)
+		if org == "" || slices.Contains(orgs, org) {
+			return nil, 0, invalid("组织标识须非空且不能重复", "/organizationIds")
+		}
+		orgs = append(orgs, org)
+	}
+	settings, password, err := s.localResultCredentials(rq, input.SourceID)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, existing := range rq.tenant.ResultRegistrations {
+		if existing.Table.SourceID == input.SourceID && existing.Relation.Relation == input.Relation {
+			return nil, 0, issue(409, "DUPLICATE_CODE", "此连接下的结果表已登记", "/table")
+		}
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), 4*time.Second)
+	defer cancel()
+	descriptor, err := dbconnection.DescribeLocalResult(ctx, settings, password, input.Relation)
+	if err != nil {
+		return nil, 0, resultSourceError(ctx, err)
+	}
+	table, err := registrationMetadata(input.SourceID, name, descriptor, input.Fields, input.OrganizationColumn)
+	if err != nil {
+		return nil, 0, err
+	}
+	entry := resultRegistration{Table: table, Relation: descriptor, Organizations: orgs, RegisteredAt: time.Now().UTC()}
+	if rq.tenant.ResultRegistrations == nil {
+		rq.tenant.ResultRegistrations = make(map[string]resultRegistration)
+	}
+	rq.tenant.ResultRegistrations[table.ID] = entry
+	rq.audit("resultTable.register", table.ID)
+	return s.resultRegistrationView(rq.tenant, entry), http.StatusCreated, nil
+}
+
+func registrationMetadata(sourceID, name string, relation dbconnection.ResultTable, fields []resultFieldInput, orgColumn string) (engine.Table, error) {
+	identity := randomToken()[:16]
+	table := engine.Table{ID: "tbl_local_" + identity, SourceID: sourceID, Name: name, Kind: "table", MetadataRevision: 1}
+	if len(fields) == 0 {
+		for _, column := range relation.Columns {
+			fields = append(fields, resultFieldInput{ColumnName: column.Name})
+		}
+	}
+	ids, aliases := map[string]string{}, map[string]bool{}
+	for i, field := range fields {
+		index := slices.IndexFunc(relation.Columns, func(c dbconnection.ResultColumn) bool { return c.Name == field.ColumnName })
+		if index < 0 || ids[field.ColumnName] != "" {
+			return table, badConfig("/fields", "请选择有效且不重复的结果表字段")
+		}
+		column := relation.Columns[index]
+		alias := strings.TrimSpace(field.Alias)
+		if alias == "" {
+			alias = defaultResultAlias(field.ColumnName)
+		}
+		if alias == "" || aliases[alias] {
+			return table, badConfig("/fields", "结果表字段别名须唯一且非空")
+		}
+		id := "fld_" + identity + "_" + strconv.Itoa(i+1)
+		ids[column.Name], aliases[alias] = id, true
+		table.Fields = append(table.Fields, engine.Field{ID: id, Alias: alias, ColumnName: column.Name, Type: column.Type, Nullable: column.Nullable})
+		if column.Name == orgColumn {
+			if column.Type != "string" || column.Nullable {
+				return table, badConfig("/organizationColumn", "组织字段须为非空文本列")
+			}
+			table.OrganizationFieldID = id
+		}
+	}
+	for _, sortKey := range relation.SortKey {
+		id := ids[sortKey]
+		if id == "" {
+			return table, badConfig("/fields", "登记字段须包含稳定排序键")
+		}
+		table.SortKeyFieldIDs = append(table.SortKeyFieldIDs, id)
+	}
+	if orgColumn != "" && table.OrganizationFieldID == "" {
+		return table, badConfig("/organizationColumn", "登记字段须包含组织列")
+	}
+	return table, nil
+}
+
+func defaultResultAlias(name string) string {
+	parts := strings.Split(name, "_")
+	if len(parts) < 2 {
+		return name
+	}
+	var alias strings.Builder
+	alias.WriteString(parts[0])
+	for _, part := range parts[1:] {
+		for i, c := range part {
+			if i == 0 {
+				c = unicode.ToUpper(c)
+			}
+			alias.WriteRune(c)
+		}
+	}
+	if alias.Len() == 0 {
+		return name
+	}
+	return alias.String()
+}
+
+func (s *Server) deleteLocalResult(rq *request, entry resultRegistration) (any, int, error) {
+	id := entry.Table.ID
+	if codes := sceneReferencesToTable(rq.tenant.Resources["scenes"], id); len(codes) > 0 {
+		p := issue(409, "DEPENDENCY_CONFLICT", "结果表仍被场景草稿或发布版本引用", "")
+		p.Details = body{"sceneCodes": codes}
+		return nil, 0, p
+	}
+	for _, grants := range rq.tenant.MemberGrants {
+		delete(grants, id)
+	}
+	for _, caller := range rq.tenant.Callers {
+		delete(caller.Data, id)
+	}
+	delete(rq.tenant.ResultRegistrations, id)
+	rq.audit("resultTable.delete", id)
+	return body{"tableId": id}, http.StatusOK, nil
+}
+
+func (s *Server) resultRegistrationGrants(rq *request, entry resultRegistration, parts []string) (any, int, error) {
+	id := entry.Table.ID
+	if len(parts) == 0 && rq.r.Method == http.MethodGet {
+		items := []body{}
+		appendGrant := func(kind, subject string, grants map[string]grant) {
+			if g, ok := grants[id]; ok {
+				items = append(items, body{"subjectType": kind, "subjectId": subject, "organizationIds": g.Organizations,
+					"usableFieldIds": g.Usable, "readableFieldIds": g.Readable})
+			}
+		}
+		for user, grants := range rq.tenant.MemberGrants {
+			appendGrant("member", user, grants)
+		}
+		for caller, obj := range rq.tenant.Callers {
+			appendGrant("caller", caller, obj.Data)
+		}
+		return listing(items), http.StatusOK, nil
+	}
+	if len(parts) != 2 || (rq.r.Method != http.MethodPut && rq.r.Method != http.MethodDelete) {
+		return nil, 0, missing()
+	}
+	var grants map[string]grant
+	switch parts[0] {
+	case "member":
+		if memberRole(rq.tenant, parts[1]) == "" {
+			return nil, 0, missing()
+		}
+		grants = rq.tenant.MemberGrants[parts[1]]
+		if grants == nil {
+			grants = make(map[string]grant)
+			rq.tenant.MemberGrants[parts[1]] = grants
+		}
+	case "caller":
+		caller := rq.tenant.Callers[parts[1]]
+		if caller == nil {
+			return nil, 0, missing()
+		}
+		if caller.Data == nil {
+			caller.Data = make(map[string]grant)
+		}
+		grants = caller.Data
+	default:
+		return nil, 0, missing()
+	}
+	return s.dataGrants(rq, []string{id}, grants)
+}
+
+func (s *Server) validateLocalResultAtPublish(rq *request, raw []byte) error {
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), 4*time.Second)
+	defer cancel()
+	checked := map[string]bool{}
+	for _, dataset := range sceneDatasets(cfg) {
+		entry, ok := rq.tenant.ResultRegistrations[dataset.TableID]
+		if !ok || checked[dataset.TableID] {
+			continue
+		}
+		if err := s.validateRegisteredDataset(ctx, rq, entry); err != nil {
+			return err
+		}
+		checked[dataset.TableID] = true
+	}
+	return nil
+}
+
+func (s *Server) validateRegisteredDataset(ctx context.Context, rq *request, entry resultRegistration) error {
+	settings, password, err := s.localResultCredentials(rq, entry.Table.SourceID)
+	if err != nil {
+		return err
+	}
+	current, err := dbconnection.DescribeLocalResult(ctx, settings, password, entry.Relation.Relation)
+	if errors.Is(err, dbconnection.ErrResultTableNotFound) || errors.Is(err, dbconnection.ErrResultTableKey) {
+		return resultSourceError(ctx, dbconnection.ErrResultTableChanged)
+	}
+	if err != nil {
+		return resultSourceError(ctx, err)
+	}
+	return resultSourceError(ctx, dbconnection.ValidateResultDefinition(entry.Relation, current, entry.Table))
+}

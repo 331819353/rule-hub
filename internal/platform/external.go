@@ -1,0 +1,457 @@
+package platform
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"rulehub/internal/engine"
+)
+
+type cursorState struct {
+	Tenant   string
+	Caller   string
+	Service  string
+	Kind     string
+	Version  int
+	Topic    string
+	Section  string
+	Limit    int
+	Expires  time.Time
+	Params   string
+	After    []any
+	Filters  map[string]string
+	LastCode string
+}
+
+func (s *Server) cipher() cipher.AEAD {
+	block, err := aes.NewCipher(s.cursorKey)
+	if err != nil {
+		panic(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(err)
+	}
+	return gcm
+}
+func (s *Server) makeCursor(state cursorState) string {
+	state.Expires = time.Now().Add(time.Hour)
+	gcm := s.cipher()
+	nonce := make([]byte, gcm.NonceSize())
+	rand.Read(nonce)
+	b, _ := json.Marshal(state)
+	return base64.RawURLEncoding.EncodeToString(gcm.Seal(nonce, nonce, b, nil))
+}
+func (s *Server) parseCursor(value string) (cursorState, error) {
+	var state cursorState
+	b, err := base64.RawURLEncoding.DecodeString(value)
+	gcm := s.cipher()
+	if err != nil || len(b) <= gcm.NonceSize() || len(b) > 16384 {
+		return state, invalidCursor()
+	}
+	n := gcm.NonceSize()
+	clear, err := gcm.Open(nil, b[:n], b[n:], nil)
+	if err != nil {
+		return state, invalidCursor()
+	}
+	decoder := json.NewDecoder(bytes.NewReader(clear))
+	decoder.UseNumber()
+	if err := decoder.Decode(&state); err != nil {
+		return state, invalidCursor()
+	}
+	return state, nil
+}
+func invalidCursor() *problem {
+	return issue(400, "INVALID_CURSOR", "游标格式或完整性无效", "page.cursor")
+}
+func cursorMismatch() *problem {
+	return issue(409, "CURSOR_MISMATCH", "游标与当前请求不匹配", "page.cursor")
+}
+func checkExpiry(state *cursorState) error {
+	if state != nil && !time.Now().Before(state.Expires) {
+		return issue(410, "CURSOR_EXPIRED", "游标已过期", "page.cursor")
+	}
+	return nil
+}
+
+func (s *Server) external(rq *request) (result body, resultErr error) {
+	start := time.Now().UTC()
+	ctx := rq.r.Context()
+	bearer := strings.Fields(rq.r.Header.Get("Authorization"))
+	notLoggedIn := issue(401, "UNAUTHENTICATED", "访问令牌无效或已失效", "")
+	if len(bearer) != 2 || !strings.EqualFold(bearer[0], "Bearer") {
+		return nil, notLoggedIn
+	}
+	key := digest(bearer[1])
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	var tenantID string
+	err = tx.QueryRow(ctx, "SELECT tenant_id FROM rulehub_token_lookup WHERE digest=$1", key).Scan(&tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, notLoggedIn
+	}
+	if err != nil {
+		return nil, err
+	}
+	t, err := s.store.load(ctx, tx, tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	token := t.Tokens[key]
+	if token == nil || token.RevokedAt != nil || !time.Now().Before(token.ExpiresAt) {
+		return nil, notLoggedIn
+	}
+	c := t.Callers[token.CallerID]
+	if c == nil || c.Status != "active" || t.Status != "formal" {
+		return nil, denied()
+	}
+	rq.tenant, rq.tx = t, tx
+	parts := strings.Split(strings.TrimPrefix(rq.r.URL.Path, "/api/v1/"), "/")
+	if len(parts) < 3 {
+		return nil, missing()
+	}
+	kind, code := parts[0], parts[1]
+	defer func() {
+		_ = tx.Rollback(ctx)
+		s.logCall(rq, kind, code, c.ID, start, result, resultErr)
+	}()
+	obj := t.Resources[kind][code]
+	if obj == nil || obj.DeletedAt != nil || obj.CurrentVersion == nil || obj.Disabled {
+		return nil, missing()
+	}
+	allowed, ok := c.Services[objectTypes[kind]+"/"+code]
+	if !ok {
+		return nil, denied()
+	}
+	serviceVersion := 0
+	if values, found := rq.r.URL.Query()["serviceVersion"]; found {
+		var valid bool
+		if len(values) == 1 {
+			serviceVersion, valid = positive(values[0])
+		}
+		if !valid {
+			return nil, issue(400, "INVALID_PARAMETERS", "服务版本须为正整数", "serviceVersion")
+		}
+	}
+	switch {
+	case kind == "rule-services" && len(parts) == 3 && parts[2] == "scenes" && rq.r.Method == http.MethodGet:
+		return s.ruleList(rq, c, obj, allowed, serviceVersion)
+	case kind == "rule-services" && len(parts) == 5 && parts[2] == "scenes" && parts[4] == "rules" && rq.r.Method == http.MethodPost:
+		return s.readRules(rq, c, obj, allowed, serviceVersion, parts[3])
+	case kind == "data-services" && len(parts) == 5 && parts[2] == "topics" && parts[4] == "query" && rq.r.Method == http.MethodPost:
+		return s.queryData(rq, c, obj, allowed, serviceVersion, parts[3])
+	}
+	return nil, missing()
+}
+
+func (s *Server) cursorFor(value string, t *tenantState, c *caller, o *object, kind string, explicit int) (*cursorState, error) {
+	if value == "" {
+		return nil, nil
+	}
+	state, err := s.parseCursor(value)
+	if err != nil {
+		return nil, err
+	}
+	if state.Tenant != t.ID || state.Caller != c.ID || state.Service != o.Code || state.Kind != kind || (explicit != 0 && state.Version != explicit) {
+		return nil, cursorMismatch()
+	}
+	return &state, nil
+}
+func serviceSnapshot(o *object, allowed []int, explicit int, cs *cursorState) (*version, error) {
+	if cs != nil {
+		explicit = cs.Version
+	}
+	if explicit == 0 {
+		explicit = *o.CurrentVersion
+	}
+	v := o.Versions[explicit]
+	if v == nil || v.Retired {
+		return nil, missing()
+	}
+	if len(allowed) > 0 && !includes(allowed, explicit) {
+		return nil, denied()
+	}
+	return v, nil
+}
+
+func (s *Server) sceneFor(t *tenantState, c *caller, code string, v int) (engine.Config, engine.Table, engine.Options, error) {
+	return s.sceneForDataset(t, c, code, v, "")
+}
+
+func (s *Server) sceneForDataset(t *tenantState, c *caller, code string, v int, datasetID string) (engine.Config, engine.Table, engine.Options, error) {
+	scene := snapshot(t, "scenes", code, v)
+	if scene == nil {
+		return engine.Config{}, engine.Table{}, engine.Options{}, missing()
+	}
+	cfg, err := engine.DecodeConfig(scene.Config)
+	if err != nil {
+		return cfg, engine.Table{}, engine.Options{}, err
+	}
+	cfg, selected := cfg.ForDataset(datasetID)
+	if !selected {
+		return cfg, engine.Table{}, engine.Options{}, missing()
+	}
+	binding, ok := s.resolveTable(t, cfg.DataScope.TableID)
+	table := binding.Table
+	if !ok || binding.Disabled {
+		return cfg, table, engine.Options{}, issue(409, "CONFIGURATION_UNAVAILABLE", "公开场景的结果表不可用", "")
+	}
+	g, ok := c.Data[table.ID]
+	if !ok || (table.OrganizationFieldID != "" && len(g.Organizations) == 0) {
+		return cfg, table, engine.Options{}, denied()
+	}
+	return cfg, table, engine.Options{OrganizationIDs: g.Organizations, UsableFieldIDs: g.Usable, ReadableFieldIDs: g.Readable}, nil
+}
+
+func (s *Server) ruleList(rq *request, c *caller, o *object, allowed []int, explicit int) (body, error) {
+	q := rq.r.URL.Query()
+	cs, err := s.cursorFor(q.Get("cursor"), rq.tenant, c, o, "rules", explicit)
+	if err != nil {
+		return nil, err
+	}
+	v, err := serviceSnapshot(o, allowed, explicit, cs)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkExpiry(cs); err != nil {
+		return nil, err
+	}
+	cfg, err := configDecode[serviceConfig](v.Config)
+	if err != nil {
+		return nil, err
+	}
+	limit := 20
+	if cs != nil {
+		limit = cs.Limit
+	}
+	if q.Has("limit") {
+		parsed, ok := positive(q.Get("limit"))
+		if !ok || parsed > 100 {
+			return nil, issue(400, "INVALID_PARAMETERS", "分页大小须在 1 至 100 之间", "limit")
+		}
+		if cs != nil && parsed != limit {
+			return nil, cursorMismatch()
+		}
+		limit = parsed
+	}
+	filters := map[string]string{}
+	for _, key := range []string{"sceneCode", "name", "tag"} {
+		if cs != nil {
+			filters[key] = cs.Filters[key]
+			if q.Has(key) && q.Get(key) != filters[key] {
+				return nil, cursorMismatch()
+			}
+		} else {
+			filters[key] = q.Get(key)
+		}
+	}
+	slices.SortFunc(cfg.Scenes, func(a, b ruleBinding) int { return strings.Compare(a.Scene, b.Scene) })
+	items := []body{}
+	var next any
+	var last string
+	for _, ref := range cfg.Scenes {
+		if (filters["sceneCode"] != "" && filters["sceneCode"] != ref.Scene) || (cs != nil && ref.Scene <= cs.LastCode) {
+			continue
+		}
+		scene, _, _, err := s.sceneFor(rq.tenant, c, ref.Scene, ref.Version)
+		if err != nil {
+			continue
+		}
+		if !strings.Contains(scene.Name, filters["name"]) || (filters["tag"] != "" && !includes(scene.Tags, filters["tag"])) {
+			continue
+		}
+		if len(items) == limit {
+			next = s.makeCursor(cursorState{Tenant: rq.tenant.ID, Caller: c.ID, Service: o.Code, Kind: "rules", Version: v.Version, Limit: limit, Filters: filters, LastCode: last})
+			break
+		}
+		items = append(items, body{"sceneCode": ref.Scene, "sceneVersion": ref.Version, "name": scene.Name, "tags": scene.Tags})
+		last = ref.Scene
+	}
+	return body{"serviceVersion": v.Version, "items": items, "nextCursor": next}, nil
+}
+
+func (s *Server) readRules(rq *request, c *caller, o *object, allowed []int, explicit int, code string) (body, error) {
+	v, err := serviceSnapshot(o, allowed, explicit, nil)
+	if err != nil {
+		return nil, err
+	}
+	service, err := configDecode[serviceConfig](v.Config)
+	if err != nil {
+		return nil, err
+	}
+	idx := slices.IndexFunc(service.Scenes, func(b ruleBinding) bool { return b.Scene == code })
+	if idx < 0 {
+		return nil, missing()
+	}
+	ref := service.Scenes[idx]
+	var input struct {
+		Params    json.RawMessage `json:"params"`
+		DatasetID string          `json:"datasetId"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, err
+	}
+	cfg, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.Scene, ref.Version, input.DatasetID)
+	if err != nil {
+		return nil, err
+	}
+	defs := scopedParams(service.Parameters, "rule-services", code)
+	public := slices.Clone(defs)
+	for i := range public {
+		public[i].SectionCodes = nil
+		public[i].SceneCodes = nil
+	}
+	out := body{"serviceVersion": v.Version, "sceneCode": code, "sceneVersion": ref.Version, "parameters": public}
+	if len(input.Params) > 0 {
+		params, err := configDecode[map[string]any](input.Params)
+		if err != nil {
+			return nil, issue(400, "INVALID_PARAMETERS", "参数须为对象", "params")
+		}
+		constraints := []engine.Constraint{}
+		for _, cons := range service.Constraints {
+			if slices.ContainsFunc(defs, func(p engine.Parameter) bool { return p.Name == cons.Left }) &&
+				slices.ContainsFunc(defs, func(p engine.Parameter) bool { return p.Name == cons.Right }) {
+				constraints = append(constraints, cons)
+			}
+		}
+		params, err = engine.NormalizeParams(defs, constraints, params)
+		if err != nil {
+			return nil, err
+		}
+		params, err = engine.CheckQuery(cfg, table, params, opts)
+		if err != nil {
+			return nil, err
+		}
+		out["appliedParams"] = subsetParams(params, defs)
+	}
+	view, err := engine.PublicRules(cfg, table, legacyRuleIDs(cfg, ref.Public), opts)
+	if err != nil {
+		return nil, err
+	}
+	out["columns"], out["derivedFields"], out["logicRules"], out["styleRules"] = view.Columns, view.DerivedFields, view.LogicRules, view.StyleRules
+	s.publicAgentConfiguration(rq.tenant, c, cfg, ref.Public, input.DatasetID, out)
+	return out, nil
+}
+
+func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, explicit int, code string) (body, error) {
+	var input struct {
+		Params map[string]any `json:"params"`
+		Page   struct {
+			Limit   *int   `json:"limit"`
+			Section string `json:"sectionCode"`
+			Cursor  string `json:"cursor"`
+		} `json:"page"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, issue(400, "INVALID_PARAMETERS", "请求字段或类型无效", "")
+	}
+	if input.Params == nil {
+		return nil, issue(400, "INVALID_PARAMETERS", "参数须为对象", "params")
+	}
+	if input.Page.Cursor != "" && input.Page.Section == "" {
+		return nil, issue(400, "INVALID_PARAMETERS", "续页需要指定章节", "page.sectionCode")
+	}
+	cs, err := s.cursorFor(input.Page.Cursor, rq.tenant, c, o, "data", explicit)
+	if err != nil {
+		return nil, err
+	}
+	v, err := serviceSnapshot(o, allowed, explicit, cs)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := configDecode[serviceConfig](v.Config)
+	if err != nil {
+		return nil, err
+	}
+	if cs != nil && (code != cs.Topic || input.Page.Section != cs.Section) {
+		return nil, cursorMismatch()
+	}
+	if cfg.Topic != code {
+		return nil, missing()
+	}
+	topicSnapshot := snapshot(rq.tenant, "topics", code, cfg.Version)
+	if topicSnapshot == nil {
+		return nil, missing()
+	}
+	topic, err := configDecode[topicConfig](topicSnapshot.Config)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]section, 0, len(topic.Sections))
+	for _, entry := range topic.Sections {
+		if input.Page.Section == "" || input.Page.Section == entry.Code {
+			targets = append(targets, entry)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, missing()
+	}
+	for _, entry := range targets {
+		if _, _, _, err := s.sceneFor(rq.tenant, c, entry.Scene, entry.Version); err != nil {
+			return nil, sectionError(err, entry.Code, true)
+		}
+	}
+	if err := checkExpiry(cs); err != nil {
+		return nil, err
+	}
+	params, err := engine.NormalizeParams(cfg.Parameters, cfg.Constraints, input.Params)
+	if err != nil {
+		return nil, err
+	}
+	limit := 50
+	if cs != nil {
+		limit = cs.Limit
+		if (input.Page.Limit != nil && *input.Page.Limit != limit) || cs.Params != fingerprint(params) {
+			return nil, cursorMismatch()
+		}
+	}
+	if input.Page.Limit != nil {
+		limit = *input.Page.Limit
+	}
+	if limit < 1 || limit > 200 {
+		return nil, issue(400, "INVALID_PARAMETERS", "分页大小须在 1 至 200 之间", "page.limit")
+	}
+	now := time.Now().UTC()
+	out := []body{}
+	for _, entry := range targets {
+		n := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })
+		if n < 0 {
+			return nil, sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "章节公开配置不可用", ""), entry.Code, true)
+		}
+		opts := engine.Options{Limit: limit, ScanLimit: 10000, PublicFieldIDs: cfg.Sections[n].Fields}
+		if cs != nil {
+			opts.After = cs.After
+		}
+		raw := snapshot(rq.tenant, "scenes", entry.Scene, entry.Version).Config
+		sceneParams := subsetParams(params, scopedParams(cfg.Parameters, "data-services", entry.Code))
+		result, err := s.execute(rq, raw, c.Data, sceneParams, opts)
+		if err != nil {
+			return nil, sectionError(err, entry.Code, true)
+		}
+		for i := range result.Columns {
+			result.Columns[i].FieldID = ""
+		}
+		for i := range result.Rows {
+			result.Rows[i].Hits = nil
+		}
+		var next any
+		if result.Truncated && len(result.LastKey) > 0 {
+			next = s.makeCursor(cursorState{Tenant: rq.tenant.ID, Caller: c.ID, Service: o.Code, Kind: "data", Version: v.Version, Topic: code, Section: entry.Code, Limit: limit, Params: fingerprint(params), After: result.LastKey})
+		}
+		out = append(out, body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "sceneVersion": entry.Version, "columns": result.Columns, "rows": result.Rows, "nextCursor": next})
+	}
+	return body{"serviceVersion": v.Version, "topicCode": code, "topicVersion": cfg.Version, "queriedAt": now, "sections": out}, nil
+}

@@ -1,16 +1,337 @@
-# 规则管理平台对外接口契约
+# 接口文档
 
-本契约定义首期对外调用。示例中的规则服务为 `ticket_rules`，数据服务为 `ticket_data`，分析主题为 `ticket_ops`。服务标识、场景标识和主题标识由管理端发布配置确定。
+本文约定管理端、外部规则与数据服务、AI 助手及内部 Pi Agent 的接口。首期范围及目标环境仍需确认的决策见产品需求。[待决事项](product-requirements.md#待决事项)
+
+[管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [对外服务接口](#对外服务接口) · [AI 助手接口](#ai-助手接口) · [Go 与 Pi 内部接口](#go-与-pi-agent-内部接口)
 
 ## 通用约定
 
-- 路径以 `/api/v1` 开头。调用者通过 `Authorization: Bearer <access_token>` 提供服务访问令牌。POST 请求使用 `application/json`。
-- 接口从已认证的服务调用身份确定租户，在该租户内解析服务、场景、主题及版本。同一编码可以用于不同租户。请求参数用于业务数据过滤，游标只能在原租户和原调用身份下继续使用。[租户与用户管理](tenant-and-user-management.md#数据会话与服务隔离)
-- 每个接口均可通过查询参数 `serviceVersion` 指定获授权且仍可用的服务发布版本。初始请求缺省时使用当前版本，持游标翻页时缺省则沿用游标绑定的版本。
-- 成功返回 HTTP `200`，JSON 包含 `requestId` 及 `serviceVersion`。调用方可用请求 ID 查询日志。
-- 公开业务日期使用 `YYYY-MM-DD`。含时区的时间值用带偏移的字符串表示。参数类型由服务声明，错误类型、未知参数和显式 `null` 均返回校验错误。
+| 调用方 | 路径前缀 | 认证与成功响应 |
+| --- | --- | --- |
+| React 管理台 | `/api/v1/admin`。租户业务使用 `/api/v1/admin/tenants/{tenantId}` | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`。OIDC 重定向与助手流使用专门约定 |
+| 外部服务调用方 | `/api/v1/rule-services`、`/api/v1/data-services` | `Authorization: Bearer <access_token>`，访问令牌由平台签发。成功返回 `200`，业务字段平铺并携带 `requestId` 和 `serviceVersion` |
+| Go 与 Pi Agent | `/internal/v1/assistant` | 服务网络内的服务身份认证，按请求使用 JSON 或 SSE |
 
-## 检索可访问的场景
+JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
+
+| HTTP | `error.code` | 使用场景 |
+| --- | --- | --- |
+| `400` | `INVALID_REQUEST` | 管理或内部请求结构、字段、路径或查询值无效 |
+| `400` | `INVALID_PARAMETERS` | 业务参数缺失、类型或约束不符，或外部请求有未声明字段、显式 `null` |
+| `400` | `INVALID_CURSOR` | 游标格式或完整性无效 |
+| `401` | `UNAUTHENTICATED` | 会话、外部令牌或内部服务身份缺失、失效或校验失败 |
+| `403` | `FORBIDDEN` | 当前主体、租户、权限、授权或 CSRF 检查不允许操作 |
+| `404` | `RESOURCE_NOT_FOUND` | 资源在调用者当前作用域内不可用。外部服务停用、指定版本下线也使用此状态 |
+| `409` | `CONFIGURATION_UNAVAILABLE` | 已保存的配置所依赖的登记、字段或映射不可用 |
+| `409` | `CURSOR_MISMATCH` | 游标与当前主体、资源、版本或续页条件不符 |
+| `409` | `DRAFT_CONFLICT`、`VERSION_CONFLICT` | 当前管理草稿修订或发布指针已更新，`error.details` 返回当前值 |
+| `409` | `DEPENDENCY_CONFLICT`、`LAST_ADMIN_REQUIRED`、`DUPLICATE_CODE`、`IDEMPOTENCY_CONFLICT` | 管理操作影响可用引用、最后一名有效管理员、编码唯一性或发布幂等 |
+| `410` | `CURSOR_EXPIRED`、`INVITATION_EXPIRED` | 游标过期或绑定版本已退出保留期，或邀请过期或撤回 |
+| `422` | `INVALID_CONFIGURATION` | 管理配置可解析，但字段、规则、类型或依赖校验失败，`issues[]` 可附多个问题 |
+| `429` | `RATE_LIMITED` | 触发限流，可返回 `Retry-After` |
+| `503`、`504` | `SOURCE_UNAVAILABLE`、`SOURCE_TIMEOUT` | 源连接不可用、业务查询超时 |
+
+调用权限、字段与参数的内部解析使用统一配置语义。文中的工单编码和版本来自验收基线。[开发文档](development-guide.md) · [测试文档](test-plan.md)
+
+## 管理端接口
+
+### 身份、会话与租户
+
+管理登录接入企业 IAM，本地契约以 OIDC 授权码流程和 PKCE 验证。采用 OIDC 时 Go 验证一次性 `state`、`nonce`、签名、签发方、受众和有效期。目标身份适配器向 Go 提供经验证的 `issuer`、`subject` 供用户关联。用户、默认临时租户和 `tenant_admin` 成员关系在首登时原子初始化。Go 保管 IAM 客户端凭据。生产会话 Cookie 设置 `Secure`、`HttpOnly` 和 `SameSite=Lax`。修改状态或触发操作的业务请求携带 `X-CSRF-Token` 并通过同源校验，IAM 回调按认证流程单独校验。
+
+| 角色 | 作用域和可用操作 |
+| --- | --- |
+| `platform_admin` 平台管理员 | 管理平台账号、租户及管理员补设。具 `tenant.manageDataAdmission` 时按指定数据负责人的核定范围管理真实数据准入。平台权限独立于租户成员资格，访问租户业务对象和数据仍须对应成员关系及授权 |
+| `tenant_admin` 租户管理员 | 管理本租户成员、权限及数据源，维护场景、主题和服务草稿，发布及下线内部和对外版本，管理服务与调用身份授权。对外发布须满足租户转正条件。业务读取和预览按当前数据授权执行 |
+| `user` 普通用户 | 按授权查看对象，编排场景和主题草稿、从历史版本恢复为草稿、预览及使用助手。场景、主题和服务的发布与下线要求 `tenant_admin` |
+| `external_caller` 外部调用方 | 使用平台签发的访问令牌调用已授权的服务及数据范围。调用身份独立于租户成员关系和管理会话 |
+
+本表路径相对于 `/api/v1/admin`。
+
+| 方法与路径 | 约定 |
+| --- | --- |
+| `GET /auth/login` | 创建登录事务并重定向至 IAM。可携带站内 `returnTo`。注册入口按接入方支持方式进入 IAM 注册页 |
+| `GET /auth/callback` | 验证回调，建立平台会话，再重定向至已验证的站内目标。失败返回可重试的登录状态 |
+| `POST /auth/logout` | 注销平台会话，清除 Cookie。IAM 单点登出按接入方能力配置 |
+| `GET /session` | 返回 `user`、`capabilities`、`tenants`、`tenantId` 和 `csrfToken`。`user.platformRole` 为 `platform_admin` 或 `null`。`tenants` 仅含有效成员租户，每项含 `tenantId` 及单值 `role`。无可用成员租户时当前 `tenantId` 为 `null` |
+| `POST /session/tenant` | 接收 `{tenantId}`。校验目标租户及成员状态，记录最近使用，返回 `{tenantId,role,capabilities}` |
+| `GET /tenants`、`GET /tenants/{tenantId}` | 平台管理员查看租户状态、管理员、创建时间和资源数量。有效成员可查询其所属租户的基本资料 |
+| `POST /tenants` | 平台管理员提交 `{code,name,administratorUserId}` 创建正式租户及首位管理员 |
+| `POST /tenants/{tenantId}/{convert,freeze,resume}` | 平台管理员执行转正、冻结、恢复，可提交 `{reason}`。转正沿用原 `tenantId`，冻结影响该租户的既有会话和外部调用 |
+| `POST /tenants/{tenantId}/administrators` | 平台管理员按审计流程提交 `{userId,reason}` 补设租户管理员 |
+| `GET /data-admission-catalog` | 具备 `tenant.manageDataAdmission` 的平台管理员分页查看可信部署目录，返回 `datasetId`、`name`、`connectorType`、规范 `columns` 和 `organizationColumnName`（如有）。响应限于准入登记所需的元数据 |
+| `GET /users`、`GET /users/{userId}` | 平台管理员查询平台账户、IAM 关联信息、当前状态及租户关系 |
+| `POST /users/{userId}/{disable,enable}` | 平台管理员停用或恢复该账户的整个平台访问，可提交 `{reason}` |
+| `POST /invitations/{invitationId}/accept` | 已通过 IAM 认证的受邀者接受邀请。先匹配签发方 `issuer`，再匹配邀请绑定的 `subject` 或会话所含已验证邮箱。成功返回含单值 `role` 的成员关系，重复接受返回原关系 |
+
+下文管理端业务路径相对于 `/api/v1/admin/tenants/{tenantId}`。租户和对象鉴权取当前 URL 及实时授权。切换租户只更新最近使用偏好，各浏览器标签页继续按本页 URL 工作。
+
+每个用户在每个租户持有一个成员角色，`role` 取 `tenant_admin` 或 `user`。同一用户可同时拥有 `platform_admin` 平台角色及独立的租户成员角色。`capabilities` 由当前作用域的角色、对象与数据授权以及资源状态共同确定。仅获准查看的对象返回只读能力。
+
+`capabilities` 是 `对象.操作` 字符串数组。`scene`、`topic`、`ruleService`、`dataService` 按适用性返回 `read`、`create`、`edit`、`preview`、`publish`、`restore`、`retire`，服务另支持 `enable`、`disable`。`source`、`member`、`caller` 按适用性提供 `read`、`create`、`edit`、`test`、`refresh`、`invite`、`remove`、`grant`，`caller` 另有 `issueToken`、`revokeToken`，平台级能力使用 `tenant`、`user`。列表和详情进一步按对象权限收窄，服务端逐次复核。
+
+通用列表的 `data` 为 `{items,nextCursor}`。`limit` 默认 20，范围 1 至 100。续页用 `cursor`，只能由同一主体和租户在原筛选及页大小下使用。最后一页 `nextCursor` 为 `null`。
+
+### 真实数据准入
+
+部署目录预先登记 `datasetId`、规范列名及组织列，并绑定一个固定数据库目标与表或视图，或绑定一个固定 API 目标及 `resultMappingId`。平台级目录接口只返回登记元数据。租户管理员通过本租户的准入列表选择已批准的数据集，Go 只解析来自可信目录的目标。
+
+| 方法与租户路径 | 请求或结果 |
+| --- | --- |
+| `GET /data-admissions`、`GET /data-admissions/{datasetId}` | `tenant_admin` 可查本租户，具 `tenant.manageDataAdmission` 的平台管理员可查目标租户。返回 `datasetId`、`name`、`connectorType`、`status`、`organizationIds`、`usableColumnNames`、`readableColumnNames`、`approvalRef`、`approvedAt` 和可选 `revokedAt`。`status` 为 `active` 或 `revoked`，只有 `active` 可用于新增登记和执行 |
+| `PUT /data-admissions/{datasetId}` | 具 `tenant.manageDataAdmission` 的平台管理员提交 `{organizationIds,usableColumnNames,readableColumnNames,approvalRef}`，按指定数据负责人的核定记录批准或调整真实数据范围。Go 核对目录、正式租户资格及批准范围并记录审计。成功返回当前批准记录 |
+| `DELETE /data-admissions/{datasetId}` | 具 `tenant.manageDataAdmission` 的平台管理员撤回批准并记录审计，返回 `datasetId`、`status:"revoked"` 和 `revokedAt` |
+
+`organizationIds`、`usableColumnNames` 和 `readableColumnNames` 采用字符串数组，分别表示获批组织、可计算列及可返回列。共享数据集使用登记组织列及非空组织范围。`approvalRef` 引用指定数据负责人核定的租户、数据集、组织及列范围。批准时核对字段和范围，核定记录的提供方式按环境联调确认。写入准入只授予该租户可继续分配的上限。
+
+例如，平台管理员为正式租户批准工单结果集，可向 `/api/v1/admin/tenants/tenant_support_a/data-admissions/ds_ticket_details` 提交以下 `PUT` 请求体。
+
+```json
+{
+  "organizationIds": ["org_a"],
+  "usableColumnNames": ["ticket_id", "priority", "created_at", "region_code", "is_test"],
+  "readableColumnNames": ["ticket_id", "priority"],
+  "approvalRef": "approval-ticket-001"
+}
+```
+
+范围收窄时在同一事务内将已有用户与外部调用方的关联表级授权裁剪到新上限。撤回准入时清除关联的表级授权。再次批准时由 `tenant_admin` 按新范围重新分配用户与调用方授权。准入变更按权威记录生效，已有数据源、版本和游标继续受到当前准入核验。
+
+| 拒绝场景 | HTTP、错误码与原因 |
+| --- | --- |
+| 为临时租户批准、登记、测试、读取或执行已知的真实数据源 | `403 FORBIDDEN`，`details.reason` 为 `FORMAL_TENANT_REQUIRED` |
+| 正式租户在登记、测试、读取或执行时使用已知数据集，但该数据集未获批或批准已撤回 | `403 FORBIDDEN`，`details.reason` 为 `DATA_ADMISSION_REQUIRED` |
+| 新增或修改表级授权时，组织、可计算列或可返回列超出获批上限 | `403 FORBIDDEN`，`details.reason` 为 `DATA_GRANT_OUT_OF_SCOPE` |
+| 未知目录标识、目标租户内找不到的准入记录或超出当前租户、数据源作用域的目标 | `404 RESOURCE_NOT_FOUND` |
+
+例如，正式租户的外部查数请求在工单明细的数据准入撤回后返回下列错误。
+
+```json
+{
+  "requestId": "req-data-admission-01",
+  "error": {
+    "code": "FORBIDDEN",
+    "message": "数据范围未获得有效准入",
+    "sectionCode": "details",
+    "details": {"reason":"DATA_ADMISSION_REQUIRED"}
+  }
+}
+```
+
+临时租户只使用平台预置、隔离的合成数据源。转正保留源、配置及版本，真实数据仍须按数据集单独批准。[开发文档](development-guide.md) · [待决事项](product-requirements.md#待决事项)
+
+### 数据源与元数据
+
+| 方法与路径 | 请求或结果 |
+| --- | --- |
+| `GET /sources`、`GET /sources/{sourceId}` | 支持按名称、类型和状态筛选。返回连接器、脱敏地址、凭据配置状态、最近连接测试结果、更新时间及引用概况 |
+| `POST /sources` | `tenant_admin` 登记真实源时提交 `{name,datasetId,credential}`。Go 按当前准入及可信目录解析固定目标和连接器，返回新源的 `sourceId`、`name`、`datasetId`、`connectorType` 及脱敏状态 |
+| `PATCH /sources/{sourceId}` | 更新获准的名称和凭据。轮换凭据沿用原目标，更新前复核同目标下的有效准入。更换目标使用相应已批准数据集登记新源 |
+| `DELETE /sources/{sourceId}` | 租户管理员删除自行登记的数据源及平台保存的凭据，返回 `{sourceId}`。平台预置数据源返回 `403 FORBIDDEN`。有场景草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT` |
+| `POST /sources/test` | `tenant_admin` 提交 `{datasetId,credential}`，按有效准入解析固定目标，测试后仅返回脱敏结果 |
+| `POST /sources/{sourceId}/test` | 用已登记凭据测试。真实源默认使用登记时的数据集，也可提交同目标的 `{datasetId}`。返回 `status`、`testedAt` 和脱敏诊断，更新最近测试记录。已执行的连接探测若失败，返回 `data.status=failed` |
+| `POST /sources/{sourceId}/refresh` | 刷新已登记且有效准入的数据集元数据，返回 `refreshedAt`、字段变化及受影响的可见依赖。探测失败时保留上次成功登记 |
+| `GET /sources/{sourceId}/catalog` | 分页返回与当前源目标相同且获本租户有效批准的 `datasetId`、`name`、`kind` 和登记所需列。支持 `name`，数据库另支持 `database` 和 `schema` |
+| `GET /sources/{sourceId}/tables`、`GET /sources/{sourceId}/tables/{tableId}` | 返回当前授权内已登记的表、视图或 API 结果集、字段、排序键、状态和可见引用。三类对象共用 `tableId`，场景选择器使用可用登记 |
+| `POST /sources/{sourceId}/tables` | 真实结果表登记提交 `{datasetId,fields,sortKeyColumnNames}`。Go 复核数据集批准及其与源目标一致，从可信目录取得物理表、API 映射及组织列 |
+| `PATCH /sources/{sourceId}/tables/{tableId}` | 在原数据集和准入范围内更新字段配置与排序键，返回稳定字段标识及受影响的可见依赖 |
+| `POST /sources/{sourceId}/{disable,enable}`、`POST /sources/{sourceId}/tables/{tableId}/{disable,enable}` | 管理数据源或登记对象的状态。停用时返回受影响的场景、主题和服务概况，既有配置和版本历史仍可查阅 |
+
+可信目录中的首期业务连接器为 MySQL（`mysql`）、Oracle（`oracle`）、StarRocks（`starrocks`）和 `api`，`postgresql` 可用于本地合成样例。适配器按部署配置解析连接目标。租户请求只选已批准的 `datasetId` 并提交 `credential`，Go 校验凭据的使用范围。API 接收 `{credentialRef}`，数据库接入还可允许只写的 `{username,password}`，Go 统一保存凭据引用。临时测试不保存凭据和数据源。平台预置的合成数据源使用受控目标及凭据。数据库版本、实际 API 协议、分页能力和连接配置待数据源联调确认。[待决事项](product-requirements.md#待决事项)
+
+`kind` 为 `table`、`view` 或 `apiResult`。`columns[]` 含 `{columnName,type,nullable}`，目录与元数据只返回当前准入范围内可查看的列。`fields[]` 用规范 `columnName` 定位，附 `alias` 和可选的同类型 `enum`。Go 校验列、排序键及组织列，分配稳定 `fieldId`。响应含 `tableId`、适用的 `datasetId`、`metadataRevision`、`fields`，以及可见的 `sortKeyFieldIds` 和 `organizationFieldId`。更新登记时已有字段用 `fieldId` 定位，新增字段用规范列名。执行器可读取组织和排序列以执行约束，返回和计算权限仍按主体当前数据授权。规则场景的每个数据集引用一个已登记结果，一次执行使用其中一个数据集。[开发文档](development-guide.md)
+
+例如，租户管理员在批准后通过 `POST /sources` 登记工单源。
+
+```json
+{"name":"工单结果源","datasetId":"ds_ticket_details","credential":{"credentialRef":"fixture-ticket-readonly"}}
+```
+
+数据源创建、凭据测试、目录、元数据、结果表启用及登记均复核当前准入。临时租户的真实源操作返回 `403 FORBIDDEN`，`details.reason` 为 `FORMAL_TENANT_REQUIRED`。正式租户只读有效批准的数据集及其范围。请求涉及已知但未获准的数据集，或当前源已无有效批准可供目录或刷新时，返回 `403 FORBIDDEN`，`details.reason` 为 `DATA_ADMISSION_REQUIRED`。既有登记与版本可保留用于授权范围内的影响查看。[真实数据准入](#真实数据准入)
+
+### 本地数据源连接配置
+
+本地正式租户的 `POST /sources` 和 `POST /sources/test` 接收直接连接配置。`POST /sources` 另需 `name`，`PATCH /sources/{sourceId}` 接收需要更新的字段。`GET /sources` 可用 `connectorType`、`name`、`status` 筛选。状态为 `active` 或 `disabled`。已保存连接可用原有 `/test`、`/enable`、`/disable` 和删除接口管理。
+
+| 类型 | 字段 |
+| --- | --- |
+| 数据库 | `connectorType` 取 `postgresql`、`mysql`、`starrocks` 或 `oracle`，配置 `host`、`port`、`database`、`username`、`password`。Oracle 的 `database` 为服务名，支持可选 `schema` |
+| API | `connectorType` 为 `api`，配置 `baseUrl` 与 `authType`。按需填 `recordsPath`、`headers`（字符串映射，例如 `{"Accept":"application/json"}`）和 `options.testPath` |
+
+| 鉴权类型 | `authType` | 凭据配置 |
+| --- | --- | --- |
+| 无鉴权 | `none` | 省略 `authHeader`、`authPrefix` 和 `token` |
+| 令牌 / API Key（请求头） | `standard` | 手动提交 `token`，可设置 `authHeader` 与 `authPrefix`。请求头默认为 `Authorization`，有值的前缀与令牌以一个空格连接 |
+| 海尔 IAM（用户授权） | `haier_iam` | 使用当前登录用户授权。目标接口凭据由部署环境接入的 IAM 提供，省略 `authHeader`、`authPrefix` 和 `token` |
+
+请求头模式发送 Bearer 令牌时，设置 `authHeader` 为 `Authorization`，`authPrefix` 为 `Bearer`。通过 `X-API-Key` 发送 API Key 时，设置 `authHeader` 为 `X-API-Key`，`authPrefix` 为空字符串。
+
+API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP 2xx。填写 `recordsPath` 时同时要求对应值为 JSON 数组，响应大小上限为 1 MiB。部署通过 `RULEHUB_ALLOWED_API_ORIGINS` 配置允许进行普通连接测试的源地址。
+
+海尔 IAM 的 `GET /auth/haier/start` 需要有效平台会话。用户在 IAM 完成授权后，通过登记的 `/idp/callback` 返回。Go 使用一次性状态绑定当前浏览器会话，交换授权码并在服务端暂存用户令牌。当前验证目标为部署配置的 IAM 主机上的 `/api/oauth/account/info`，`recordsPath` 留空。测试结果即时返回给当前用户。缺少部署配置时返回 `503 IAM_USER_AUTHORIZATION_UNAVAILABLE`，用户尚未授权或授权失效时返回 `401 IAM_USER_AUTHORIZATION_REQUIRED`。
+
+数据库密码、手动填写的令牌或 API Key 和公共请求头仅写入，响应通过 `credentialConfigured`、`headersConfigured` 指示是否已配置。数据库连接参数改变时需重新提供密码。API 保留原 Base URL 和 `standard` 鉴权时，省略 `token` 表示沿用，从 `haier_iam` 切换到 `standard` 需要重新提供令牌或 API Key。保留原 Base URL 时，省略 `headers` 表示沿用，提交空对象可清空。更换 Base URL 时需重新填写所需令牌及公共请求头。修改连接配置会清空最近测试记录，已完成的连接测试会更新记录。
+
+### 本地结果表登记
+
+本地正式租户的管理员可通过已保存的回环 PostgreSQL 连接登记结果表。结果表登记与数据库连接配置独立维护。以下路径相对于租户前缀。
+
+| 方法与路径 | 请求或结果 |
+| --- | --- |
+| `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
+| `POST /result-table-registrations` | 提交 `sourceId`、`schema`、`table`、`name`，可指定各字段的 `columnName` 和 `alias`。共享表须提供 `organizationColumn` 和 `organizationIds`，租户独占表用 `isolated:true` |
+| `GET /result-table-registrations`、`GET /result-table-registrations/{tableId}` | 查询登记、字段、排序键和可授予的组织范围 |
+| `GET /result-table-registrations/{tableId}/grants` | 列出成员及调用方的数据授权 |
+| `PUT /result-table-registrations/{tableId}/grants/{member,caller}/{subjectId}`、相同路径的 `DELETE` | 写入或撤回组织、可计算字段和可返回字段的授权 |
+| `GET /result-tables` | 返回当前成员已获授权且连接启用的结果表，供场景选择 |
+| `GET /result-tables/{tableId}/values?fieldId=…` | 返回当前成员授权组织范围内最多 50 个非空的不同字段值。字段须同时具有可用和读取权限 |
+| `DELETE /result-table-registrations/{tableId}` | 删除未被场景草稿或版本引用的登记，并移除关联授权 |
+
+登记和发布校验列类型以及主键或非空唯一键。预览与查数通过保存的连接读取数据库，受当前授权限制。数据库表被替换或登记字段的定义变化时，查询返回配置不可用。 [数据源接入与联调](product-requirements.md#待决事项)
+
+### 成员、邀请与调用授权
+
+| 方法与路径 | 请求或结果 |
+| --- | --- |
+| `GET /members`、`GET /members/{userId}` | 返回当前租户成员的 `userId`、单值 `role` 及 `status`，列表支持按 `role`、`status` 筛选 |
+| `PATCH /members/{userId}`、`DELETE /members/{userId}` | `tenant_admin` 修改 `{role?,status?}` 或移除成员。降权、停用或移除时保留至少一名有效 `tenant_admin`，否则返回 `409 LAST_ADMIN_REQUIRED`。变更对已建会话生效。移除成员同时清理其对象授权，停用按当前成员状态拒绝访问 |
+| `GET /members/{userId}/data-grants`、`PUT /members/{userId}/data-grants/{tableId}`、`DELETE /members/{userId}/data-grants/{tableId}` | `tenant_admin` 在其可授予范围内查看、授予或撤销成员表级范围，写入 `{organizationIds,usableFieldIds,readableFieldIds}` |
+| `GET /invitations`、`POST /invitations`、`POST /invitations/{invitationId}/revoke` | `tenant_admin` 查看、创建或撤回邀请。创建传 `{invitee,role,expiresAt}`，返回单值 `role` 及可使用的邀请入口 |
+| `GET /callers`、`GET /callers/{callerId}` | `tenant_admin` 查看当前租户调用方的 `callerId`、名称、状态及授权概况 |
+| `POST /callers` | `tenant_admin` 提交 `{name}`，在当前租户创建调用方 |
+| `DELETE /callers/{callerId}` | 删除调用方，同时撤销其全部令牌及授权。后续请求使用这些令牌返回 `401 UNAUTHENTICATED` |
+| `PATCH /callers/{callerId}` | `tenant_admin` 提交 `{name?,status?}`，更新名称或启停调用方。停用后，后续调用和续页均拒绝 |
+| `GET /callers/{callerId}/tokens` | `tenant_admin` 分页查看令牌元数据，包含 `tokenId`、`createdAt`、`expiresAt`、`status` 和可选 `revokedAt`。`status` 为 `active`、`expired` 或 `revoked`，已撤销的令牌显示为 `revoked` |
+| `POST /callers/{callerId}/tokens` | `tenant_admin` 提交必填的 `{expiresAt}`，使用 RFC 3339。Go 按签发时服务器时间检查剩余有效期大于 `0` 且不超过 `90 × 24` 小时。缺失、格式错误或期限超出时返回 `400 INVALID_REQUEST`，定位 `/expiresAt`。签发成功返回 `201` 与 `Cache-Control: no-store`，`data` 为 `{tokenId,token,expiresAt}` |
+| `DELETE /callers/{callerId}/tokens/{tokenId}` | `tenant_admin` 撤销令牌。返回 `200`，`data` 为 `{tokenId,status:"revoked",revokedAt}`。重复撤销返回相同撤销状态及时间 |
+| `GET /callers/{callerId}/grants`、`PUT /callers/{callerId}/grants/{serviceType}/{serviceCode}`、`DELETE /callers/{callerId}/grants/{serviceType}/{serviceCode}` | 查看、更新或撤销单个服务授权。`serviceType` 为 `ruleService` 或 `dataService`。`allowedVersions` 为非空版本号数组，省略时允许该服务所有仍可用的发布版本 |
+| `GET /callers/{callerId}/data-grants`、`PUT /callers/{callerId}/data-grants/{tableId}`、`DELETE /callers/{callerId}/data-grants/{tableId}` | 为调用身份管理独立表级范围，形状与成员表级授权相同。数据和规则请求同时校验服务版本授权及表级权限 |
+
+`invitee` 使用 `{issuer,subject}` 或 `{issuer,email}`。真实数据的成员或调用方表级授权仍提交 `organizationIds`、`usableFieldIds` 和 `readableFieldIds`。Go 在当前租户按 `tableId` 解析准入和字段，分别检查组织范围、可计算列和可返回列是相应批准范围的子集。越界返回 `403 FORBIDDEN`，`details.reason` 为 `DATA_GRANT_OUT_OF_SCOPE`。临时租户操作真实数据时使用 `FORMAL_TENANT_REQUIRED`。正式租户的数据集已撤回或未准入时使用 `DATA_ADMISSION_REQUIRED`。目标成员、调用方或表在当前租户内找不到时返回 `404 RESOURCE_NOT_FOUND`。[真实数据准入](#真实数据准入) · [开发文档](development-guide.md)
+
+平台用密码学安全随机数生成高熵不透明令牌，服务端保存 SHA-256 摘要及必要的归属和状态元数据。令牌明文仅在签发成功响应的 `data.token` 展示一次。列表、撤销响应和日志只使用非敏感元数据。管理端签发表单预填从当前起 `30 × 24` 小时的到期时间，并对距离到期不足或等于 `7 × 24` 小时的有效令牌提示轮换。轮换时为同一 `callerId` 签发新令牌，验证替换后再撤销旧令牌。[开发文档](development-guide.md)
+
+成员变更和邀请中的 `role` 必须为单个有效的租户角色。`PATCH /members/{userId}` 可提交 `{"role":"user"}`。角色值为数组或超出成员角色范围时返回 `400 INVALID_REQUEST`，`error.field` 为 `/role`。
+
+临时租户可按当前权限保存个人草稿、试跑预览并发布场景和主题内部版本。创建成员邀请和发布规则服务或数据服务前须先转为正式租户。Go 对临时租户的 `POST /invitations` 及 `POST /{rule-services,data-services}/{serviceCode}/publish` 返回 `403 FORBIDDEN`，错误的 `details.reason` 为 `FORMAL_TENANT_REQUIRED`，并提示先转正。
+
+### 场景与主题授权
+
+场景和主题的对象授权以当前租户、对象及 `userId` 定位。普通用户创建对象时在同一事务中获得 `edit`。其他普通用户按本对象的显式授权获得访问权。`read` 允许查看配置、版本及已授权依赖。`edit` 包含读取、维护草稿及将历史版本恢复为草稿的权限。预览仍须通过独立的数据授权。`tenant_admin` 在本租户管理场景和主题的配置与授权，发布及下线沿用管理员权限，执行预览同样复核数据授权。
+
+| 方法与租户路径 | 请求或结果 |
+| --- | --- |
+| `GET /scenes/{code}/grants`、`GET /topics/{code}/grants` | `tenant_admin` 分页查看当前对象授权，返回 `userId` 和 `access` |
+| `PUT /scenes/{code}/grants/{userId}`、`PUT /topics/{code}/grants/{userId}` | `tenant_admin` 向同租户成员授予或更新 `{access:"read"}` 或 `{access:"edit"}`，返回该授权。非法 `access` 返回 `400 INVALID_REQUEST`，定位 `/access` |
+| `DELETE /scenes/{code}/grants/{userId}`、`DELETE /topics/{code}/grants/{userId}` | `tenant_admin` 撤销成员的对象授权，记录撤销并返回 `userId` |
+
+例如，向工单场景的同租户成员 `user_support_b` 授予读取权限。
+
+```http
+PUT /api/v1/admin/tenants/tenant_support_a/scenes/ticket_list/grants/user_support_b
+Content-Type: application/json
+X-CSRF-Token: <session-token>
+
+{"access":"read"}
+```
+
+列表、详情、版本与比较、依赖和引用、助手页面及检索均按当前对象读取权限过滤。跨租户对象、未知对象和无法读取的详情返回 `404 RESOURCE_NOT_FOUND`。有读取权限但无编辑、预览或所需数据权限时返回 `403 FORBIDDEN`。响应只列出当前可见的依赖，授权变化后不再返回该依赖配置。历史版本沿用对象当前授权。移除成员资格同时清除其对象授权，暂时停用按成员当前状态拒绝访问。
+
+主题章节选择器仅列出当前成员有 `scene.read` 权限的已发布场景及其可选版本。主题写入时校验新增或变更引用，预览时逐章复查当前 `scene.read` 及对应数据授权。具有主题权限但已失去某章场景读取权限时，预览返回 `403 FORBIDDEN`，以该主题的 `sectionCode` 定位，响应省略受限场景配置。外部规则和数据服务使用独立的服务版本授权、数据准入及调用方表级数据授权。[应用效果预览](#应用效果预览) · [对外服务接口](#对外服务接口)
+
+### 草稿、发布与版本
+
+`{resource}` 取 `scenes`、`topics`、`rule-services` 或 `data-services`。同一租户内各资源类型独立保证编码唯一，创建后编码固定。规则、列展示和参数引用随场景草稿整体保存。主题通过 `sections` 数组维护章节顺序，成员操作和发布依赖均由服务端校验。
+
+| 方法与路径 | 请求或结果 |
+| --- | --- |
+| `GET /{resource}` | 支持按 `code`、`name` 和 `status` 筛选。规则场景另支持文本检索 `q` 和可重复的精确标签 `tag`。每项包含编码、名称、状态、`draftRevision`、`currentVersion` 及可用操作 |
+| `POST /{resource}` | `{code,config}`。创建时建立草稿并返回资源详情。创建规则场景时可省略 `code`，由平台生成。普通用户创建场景或主题时同事务取得该对象的 `edit` |
+| `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
+| `DELETE /{resource}/{code}` | 租户管理员删除场景、主题或服务。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT`。已删除对象不出现在管理列表，原编码保留以防版本引用指向其他对象 |
+| `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。比较后整体保存，返回新 `draftRevision` 和配置诊断 |
+| `POST /{resource}/{code}/validate` | `{draftRevision,config?}`。对保存草稿或当前编辑内容执行发布前配置校验，成功返回 `{issues,dependencies}`，存在阻塞问题时返回 `422` 和完整诊断 |
+| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote}`，须带 `Idempotency-Key`。成功返回新版本及更新后的 `currentVersion` |
+| `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照。含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
+| `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`，各可取正整数版本号或 `draft`，草稿比较响应带对应 `draftRevision`。返回结构化增删改、顺序变化和引用影响 |
+| `POST /{resource}/{code}/versions/{version}/restore` | `{draftRevision,apply}`。`apply=false` 读取恢复候选和诊断，现有草稿保留。`apply=true` 时按原修订比较后写入恢复草稿，记录 `restoredFromVersion`，失效依赖可在草稿中修复 |
+| `POST /{resource}/{code}/versions/{version}/retire` | `{reason}`。存在当前发布指针或仍可用的下游引用时返回 `DEPENDENCY_CONFLICT`。先发布替代版本或停用相关下游入口 |
+| `GET /versions` | 跨资源版本列表。支持 `objectType`（`scene`、`topic`、`ruleService`、`dataService`）、`code`、`status`、`publishedBy` 和发布时间区间筛选 |
+| `POST /{rule-services,data-services}/{serviceCode}/{disable,enable}` | 按当前状态启停服务，发布快照及指针继续保留。重新启用前校验当前发布版本和依赖 |
+| `GET /call-logs` | 按 `requestId`、`serviceType`、`serviceCode`、`callerId`、`errorCode` 和时间区间筛选，返回版本、章节、耗时、行数、状态和错误码 |
+| `GET /audit-logs` | 按 `requestId`、对象、操作者、操作和时间区间筛选，查询登记、发布、恢复、下线、授权、租户及成员变更记录 |
+
+新草稿的 `draftRevision` 从 1 开始。未发布对象的 `currentVersion` 和首次发布的 `expectedCurrentVersion` 均为 `null`。发布版本从 1 开始递增，版本状态为 `current`、`historical` 或 `retired`。草稿可保存结构正确且获准编辑的未完成配置并返回诊断。预览和发布使用各自的完整校验。查看和比较按当前权限返回配置；当调用者无权完整读取或维护待整体写入的配置时，响应不提供相应编辑能力，写入返回 `403 FORBIDDEN`。服务端拒绝把脱敏省略项当作删除。
+
+场景与规则或数据服务配置可包含 `parameterConstraints`。例如工单区间按 `[{"left":"startDate","operator":"lt","right":"endDateExclusive"}]` 声明。校验随当前草稿或绑定的发布版本运行，预览及外部请求仍传 `params`。[开发文档](development-guide.md)
+
+发布幂等键以租户、操作者、资源类型、编码和操作为作用域。服务端复查当前权限和关联真实数据准入，再检查该键是否已成功提交。请求字段语义相同则返回原发布结果，否则返回 `409 IDEMPOTENCY_CONFLICT`。未成功发布的请求可修正后使用新键，原请求的网络重试沿用原键。首次执行在同一事务内比较草稿修订、预期发布指针、当前准入和依赖可用性，写入快照、指针、幂等结果及审计。发布失败保持原指针和历史。[真实数据准入](#真实数据准入) · [开发文档](development-guide.md)
+
+例如，工单明细已保存的 `draftRevision` 为 `8`，当前发布版本为 `4`。租户管理员发起以下请求，重复提交应得到同一版本 `5`。普通用户提交时返回 `403 FORBIDDEN`。
+
+```http
+POST /api/v1/admin/tenants/tenant_support_a/scenes/ticket_list/publish
+Content-Type: application/json
+Idempotency-Key: 9b0d9dc4-e3b9-4b41-96c0-16f95f9eaab0
+X-CSRF-Token: <session-token>
+
+{"draftRevision":8,"expectedCurrentVersion":4,"changeNote":"将 P2 纳入紧急工单"}
+```
+
+若有其他发布已把当前指针更新为版本 `5`，使用新幂等键提交同一旧前置条件时返回 `409`。
+
+```json
+{"requestId":"req-publish-02","error":{"code":"VERSION_CONFLICT","message":"当前发布版本已更新","field":"/expectedCurrentVersion","details":{"currentVersion":5}}}
+```
+
+### 规则场景检索与配置
+
+`GET /scenes` 的 `q` 在名称及获准读取的业务描述中匹配关键词。配置嵌入服务时，业务描述另参与 pgvector 语义检索。嵌入服务或向量检索不可用时沿用关键词匹配。多个 `tag` 取精确匹配的交集，例如 `?q=工单&tag=售后&tag=日报`。可与 `code`、`name`、`status` 同时使用，列表只展示当前权限可见的对象和内容。部署使用 `RULEHUB_EMBEDDING_URL` 指定完整嵌入接口地址，使用 `RULEHUB_EMBEDDING_MODEL` 指定模型，按需配置 `RULEHUB_EMBEDDING_API_KEY`。
+
+| 配置字段 | 含义 |
+| --- | --- |
+| `analysisMarkdown` | 分析思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
+| `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、`name`、`sourceId`、`tableId` 和可选的 `filter`。结果表须属于指定数据源，并校验当前授权 |
+| `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选 `datasetId`、`before`、`after`。省略 `datasetId` 时适用全部数据集 |
+
+存在 `datasets` 时以其为准。省略该字段的旧配置沿用 `dataScope`。数据集的 `filter` 可用 `all` 和 `any` 递归分组。叶子使用 `fieldId` 与 `operator`，并按运算符选择常量 `value`、同一数据集内的同类型字段 `rightFieldId` 或旧有参数绑定的 `parameter`。`isNull` 省略比较值，`in` 传同类型常量数组。管理台的「数据范围」可维护数据集和筛选条件，旧配置中的 `parameterBindings` 和 `parameterConstraints` 可继续由已有调用使用。
+
+`weight` 是 0 至 100 的整数。逻辑规则类型支持 `number_format`、`trend`、`actual_vs_plan`、`unit`、`description`、`comparison`、`aggregation`、`anomaly`、`other`。样式规则支持 `font`、`color`、`layout`、`typography`、`chart`、`highlight`、`other`。处理前后示例由编辑者编写，应用效果预览执行结构化规则。
+
+### 应用效果预览
+
+| 方法与路径 | 请求 |
+| --- | --- |
+| `POST /scenes/{sceneCode}/preview` | `{draftRevision,config?,params,limit?,datasetId?}` 或 `{version,params,limit?,datasetId?}`。`config` 省略时读取已保存草稿，提交时用当前表单整体校验并执行 |
+| `POST /scenes/preview` | 场景尚未保存时使用 `{config,params,limit?,datasetId?}`。需要创建场景及使用数据范围的权限 |
+| `POST /topics/{topicCode}/preview` | 同场景预览的版本选择方式，另可传 `sectionCode` 只预览指定章节。使用每个章节明确引用的场景发布版本 |
+| `POST /topics/preview` | 主题尚未保存时使用 `{config,params,limit?,sectionCode?}` |
+
+场景预览每次选择一个数据集。`datasetId` 省略时，新配置使用 `datasets` 的第一项，旧配置沿用 `dataScope`。传入 `datasetId` 时，响应的 `source.datasetId` 标明所选数据集。主题预览通过 `sectionCode` 选择章节。
+
+`params` 使用参数对象，空对象仍校验必填参数。场景按自身的参数绑定声明校验，主题按所引用的场景版本合并声明并检查同名冲突。`limit` 为每章样本上限，范围 1 至 100，默认 100。已有场景或主题的预览需要当前对象 `edit` 或租户管理员对应的配置管理权限，未创建对象的预览需要创建权限。预览逐次检查有效数据准入与数据授权。主题逐章检查引用场景的 `scene.read`，任一请求章节失败时整次预览返回错误，使用 `error.details.sectionCode` 定位。结果按配置顺序返回，未保存表单和预览结果不写入草稿。[场景与主题授权](#场景与主题授权)
+
+场景预览返回 `source`、`queriedAt`、`sampleLimit`、`scanLimited`、`truncated`、`appliedParams`、`columns` 和 `rows`。`source` 为已保存草稿 `{draftRevision}`、已有对象的未保存表单 `{draftRevision,unsaved:true}`、未创建对象的表单 `{unsaved:true}` 或发布快照 `{version}`。提交旧基础草稿修订返回 `409 DRAFT_CONFLICT`。`hits` 按实际命中顺序及当前权限返回，`kind` 为 `logic` 或 `style`。主题将共有查询字段放在顶层，每章含 `sectionCode`、`title`、`sceneCode`、`sceneVersion` 和该章的列、样本及扫描状态。达到扫描预算时 `scanLimited=true`，尚有候选行时 `truncated=true`。无匹配数据时返回 `rows: []`。页面以请求序号丢弃迟到响应。
+
+下例为工单 `T100` 的预览行节选。`field` 是前端展示别名，`fieldId` 用于表单定位。
+
+```json
+{
+  "columns":[{"fieldId":"derived_urgency","field":"urgency","label":"紧急程度","type":"string"}],
+  "rows":[{"data":{"urgency":"high"},"style":{"cells":{"urgency":{"highlight":"warning"}}},"hits":[
+    {"ruleId":"logic_urgency","name":"识别紧急工单","kind":"logic"},
+    {"ruleId":"style_urgency","name":"高亮紧急程度","kind":"style"}
+  ]}]
+}
+```
+
+## 对外服务接口
+
+Go 按平台访问令牌的 SHA-256 摘要查找令牌及其 `callerId` 和所属租户。令牌缺失、无效、过期或已撤销时返回 `401 UNAUTHENTICATED`。令牌有效时复查当前调用方、租户、服务和版本授权，再检查当前真实数据准入与调用方表级数据授权。调用方已停用、租户已冻结或授权不足时返回 `403 FORBIDDEN`。实际执行涉及真实数据时，临时租户的 `details.reason` 为 `FORMAL_TENANT_REQUIRED`，正式租户的数据集未准入或批准已撤回时为 `DATA_ADMISSION_REQUIRED`。公共错误省略准入目录和记录的内部标识。[真实数据准入](#真实数据准入)
+
+`serviceVersion` 为正整数，显式传入时选择获授权且仍可用的服务版本。首屏省略时使用当前发布指针，续页省略时使用游标绑定的版本。公开规则和字段使用别名，源端映射由 Go 解析。[开发文档](development-guide.md)
+
+### 检索可访问的场景
 
 `GET /api/v1/rule-services/{serviceCode}/scenes`
 
@@ -22,7 +343,7 @@
 | `limit` | 每页记录数，默认 20，范围 1 至 100 |
 | `cursor` | 可选，上一页返回的游标 |
 
-同时传入多个检索条件时取交集。结果按场景编码升序排列。翻页沿用原检索条件和页大小。`nextCursor` 为 `null` 表示结果已读尽。
+检索仅返回该服务版本内仍可用且当前调用方获准访问的场景。多个条件取交集，按场景编码升序排列。续页携带 `cursor`，可省略原检索条件和 `limit`，由游标还原。重传时须与绑定值相同。`nextCursor` 为 `null` 表示读取完毕。
 
 请求示例
 
@@ -41,11 +362,13 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 }
 ```
 
-## 读取场景规则
+### 读取场景规则
 
 `POST /api/v1/rule-services/{serviceCode}/scenes/{sceneCode}/rules`
 
-发送 `{}` 即可读取场景展示配置、可公开的已启用逻辑和样式规则，以及该场景支持的参数声明。发送 `params` 对象时，服务额外按场景绑定校验并规范化参数，返回 `appliedParams`。传入空对象时仍执行必填和默认值校验。该接口基于发布配置解析参数适用性，主题查数接口负责实际的数据查询。
+发送 `{}` 可读取场景展示配置、可公开的已启用规则以及适用于该场景的参数声明。提交 `params` 对象时补默认值、校验必填项和约束，按当前场景绑定规范化后返回 `appliedParams`。`{"params":{}}` 同样执行校验。其他场景专用的参数视为未知。规则读取只验证参数及绑定，实际查数由数据服务执行。
+
+请求可通过 `datasetId` 指定规则场景的数据集。省略时，展示列和结构化规则按默认数据集解析。场景配置了数据集时，响应的 `datasets` 列出当前调用方获准访问的 `datasetId` 和 `name`。发布版本的 `publicRuleIds` 可指定文本规则，接口将符合当前数据授权且已启用的规则分别返回在 `agentLogicRules` 和 `agentStyleRules` 中。两组各按 `weight` 从高到低排列，同权重沿用发布配置中的顺序。指定 `datasetId` 时只返回适用于该数据集的规则。适用全部数据集的文本规则要求调用方获准访问全部数据集。`analysisMarkdown` 在调用方可访问全部数据集且实际返回至少一条已公开的文本规则时提供。
 
 请求示例
 
@@ -107,7 +430,7 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 首期样式对象支持 `highlight`，可选值为 `info`、`warning` 和 `critical`。样式随数据返回供调用方渲染。
 
-## 按分析主题查询数据
+### 按分析主题查询数据
 
 `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/query`
 
@@ -118,7 +441,9 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 | `page.sectionCode` | 可选，指定单个章节。提供 `cursor` 时必填 |
 | `page.cursor` | 可选，指定章节的下一页游标。同一游标沿用原页大小 |
 
-初次请求可省略 `page`，服务按主题顺序返回所有章节，每个章节各有一页。指定 `sectionCode` 可单独读取一个章节。每行包含公开字段 `data` 和样式 `style`，无匹配时样式为 `{}`。样式可包含 `row`，或按公开字段名组织的 `cells`。空结果的章节返回 `rows: []`。存在待处理候选行时可能出现带游标的空页，页面是否结束以 `nextCursor` 是否为 `null` 为准。
+数据服务发布契约为每个参数提供 `name`、`type`、`required`，以及配置了的 `default`、`enum`、`min`、`max`。可选的 `sectionCodes` 指定适用章节，省略表示适用该发布版本的全部章节。例如 `{"name":"priority","type":"string","required":false,"enum":["P1","P2"],"sectionCodes":["details"]}` 只会在 `details` 应用。指定单章节查询时仍按服务级声明校验全部请求参数，然后向目标章节应用适用参数。工单基线中的地区和两个日期参数适用于两章。
+
+初次请求可省略 `page`，服务按主题顺序返回所有章节，每章各一页。指定 `sectionCode` 单独查一章，首屏指定未知章节返回 `404 RESOURCE_NOT_FOUND`。提供 `page.cursor` 而缺少 `sectionCode` 时返回 `400 INVALID_PARAMETERS`。每行含公开字段 `data` 以及 `style`，后者可含 `row` 或按公开字段名组织的 `cells`，无样式时为 `{}`。无结果的章节返回 `rows: []`。存在待处理候选行时可返回带游标的空页，以 `nextCursor: null` 确认读取结束。
 
 请求示例
 
@@ -172,7 +497,7 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 }
 ```
 
-下次请求携带等价的业务参数和目标章节的游标。此示例只读取 `details` 的下一页。分页期间各次查询的数据时点可能不同，`queriedAt` 记录该次请求开始查询的时间。
+下次请求带上目标章节的游标，并重传业务参数，补默认值后应与原请求等价。续页 `page.limit` 可省略，显式传递时须与原页大小相同。此示例只读取 `details` 的下一页。分页期间各次查询的数据时点可能不同，`queriedAt` 记录该次请求开始查询的时间。
 
 ```json
 {
@@ -181,21 +506,13 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 }
 ```
 
-## 错误处理
+按工单验收基线，下页只含 `details` 的 `T106`，该章的 `nextCursor` 为 `null`。[测试文档](test-plan.md)
 
-| HTTP 状态 | `error.code` | 含义 |
-| --- | --- | --- |
-| `400` | `INVALID_PARAMETERS` | 缺少必填项，参数类型、范围或格式不合规，存在未知字段，或日期区间无效 |
-| `400` | `INVALID_CURSOR` | 游标格式无效或完整性校验失败 |
-| `401` | `UNAUTHENTICATED` | 令牌缺失、无效或过期 |
-| `403` | `FORBIDDEN` | 调用身份已停用、所属租户已冻结，或当前调用方缺少服务或数据授权 |
-| `404` | `RESOURCE_NOT_FOUND` | 服务、目标或指定版本在该租户的服务范围内不可用，包括服务停用或版本下线 |
-| `409` | `CONFIGURATION_UNAVAILABLE` | 发布配置依赖的源表停用、字段变更或数据映射失效 |
-| `409` | `CURSOR_MISMATCH` | 游标与租户、调用身份、参数、章节、指定版本或页大小不符 |
-| `410` | `CURSOR_EXPIRED` | 游标已过期或绑定版本已退出保留期，应重新发起首屏查询 |
-| `429` | `RATE_LIMITED` | 超出服务调用限额 |
-| `503` | `SOURCE_UNAVAILABLE` | 数据源连接失败或暂时不可用 |
-| `504` | `SOURCE_TIMEOUT` | 数据查询超时 |
+### 游标和错误
+
+检索游标绑定租户、`callerId`、服务版本、检索条件、页大小和最后一个场景编码。查数游标绑定租户、`callerId`、服务及主题版本、章节、规范化参数、页大小和最后处理的候选行排序键。同一 `callerId` 的有效新令牌可按当前权限续页。旧令牌撤销后用该令牌续页返回 `401 UNAUTHENTICATED`。通过认证和服务级授权的其他调用方提交原游标时返回 `409 CURSOR_MISMATCH`。两类游标均带有效期，客户端按原值传递。Go 使用保密且防篡改的游标或服务端句柄保护内部排序键、有效参数及作用域。[开发文档](development-guide.md)
+
+续页先认证身份，检查租户、调用身份状态及当前服务级授权，再验游标完整性、作用域和显式指定的版本。仍可解析绑定版本时按该版本复查当前可用性、真实数据准入及表级授权。授权通过后检查有效期及检索条件或业务参数、章节和页大小。服务停用或版本下线返回 `404 RESOURCE_NOT_FOUND`，数据准入撤回或访问撤权返回 `403 FORBIDDEN`。绑定版本退出保留期返回 `410 CURSOR_EXPIRED`。仍可用且获准的游标沿用原绑定版本。[待决事项](product-requirements.md#待决事项)
 
 一个请求中的任一章节执行失败时，服务返回该次请求的错误。业务参数错误可在 `error.field` 标明字段路径，章节错误可在 `error.sectionCode` 标明受影响章节。缺少 `region` 的响应示例见下方。
 
@@ -205,3 +522,172 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
   "error": {"code": "INVALID_PARAMETERS", "message": "缺少必填参数 region", "field": "params.region"}
 }
 ```
+
+## AI 助手接口
+
+### 页面上下文与授权
+
+管理端助手接口位于 `/api/v1/admin/tenants/{tenantId}/assistant`。下表路径相对于该前缀。所有请求使用管理端同源会话及 `X-CSRF-Token`。普通响应使用管理端的 `{requestId,data}` 或 `{requestId,error}` 信封。Go 从会话识别用户，每次操作复查租户、成员、对象、数据权限及相关配置修订。
+
+| 方法与相对路径 | 输入 | 成功结果 |
+| --- | --- | --- |
+| `POST /contexts` | 页面实例、页面标识及当前已保存草稿修订（如适用） | `201`，上下文、页面描述、已授权能力和快捷操作 |
+| `POST /contexts/{contextId}/runs` | 提示词、当前表单快照（如适用） | `200`，本轮 SSE 事件 |
+| `POST /contexts/{contextId}/runs/{runId}/cancel` | `{}` | `200`，取消后的或已有的终态 |
+| `POST /contexts/{contextId}/proposals/{proposalId}/revise` | 当前表单快照、调整后的整组结构化变更 | `200`，经完整校验的新建议 |
+| `POST /contexts/{contextId}/proposals/{proposalId}/preview` | 当前表单快照、`params`、可选 `limit` | `200`，带建议标识的场景预览 |
+| `POST /contexts/{contextId}/proposals/{proposalId}/apply` | 当前表单快照 | `200`，校验后可原子填入的配置及变更清单 |
+
+以下为 `contexts` 的请求与返回示例。
+
+```json
+{
+  "pageInstanceId": "page-ticket-list-01",
+  "page": {"kind":"scene","mode":"edit","resourceCode":"ticket_list","tab":"logic"},
+  "draftRevision": 7
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `pageInstanceId` | React 为当前页面实例生成的标识。浏览器各标签页有独立标识 |
+| `page.kind` | `dataSource`、`scene`、`topic`、`ruleService`、`dataService`、`version`、`tenant` 或 `user`。规则服务与数据服务分别解析各自的编码空间 |
+| `page.mode` | `list`、`create`、`view` 或 `edit`。场景、主题及服务详情使用 `resourceCode`，数据源详情使用 `sourceId`。固定查看某次发布时可带 `version` |
+| `page.tab` | 可选页签。场景支持 `overview`、`scope`、`logic`、`style`、`preview` 和 `versions`，与[产品设计](product-design.md)一致 |
+| `draftRevision` | 编辑已保存业务草稿时由管理端读取得到。新建表单、列表或查看发布快照时省略 |
+
+```json
+{
+  "requestId":"req-context-01",
+  "data":{
+    "contextId":"ctx-ticket-list-01",
+    "pageTitle":"工单明细 · 逻辑规则",
+    "capabilities":["explain","proposeSceneChanges","previewSceneProposal","applyProposal"],
+    "quickActions":[{"label":"调整紧急工单规则","prompt":"帮我检查紧急程度规则"}]
+  }
+}
+```
+
+| 页面与权限 | 返回的能力 |
+| --- | --- |
+| 有权查看的页面 | `explain`，按页面和权限提供配置解释及使用指引 |
+| 租户管理员新建或编辑数据源 | 获准编辑时提供 `proposeDataSourceChanges`、`applyProposal`，允许填写名称。新建时还可建议用连接器类型筛选已获准的数据集 |
+| 场景新建或编辑且有对应权限 | `proposeSceneChanges`、`applyProposal`。具备场景预览权限时额外返回 `previewSceneProposal`，目标源表的数据权限在建议生成和执行时复查 |
+| 主题、服务、版本、租户、用户页面及只读查看 | `explain`。场景的 `versions` 页签及历史快照详情也仅提供解释。入口指引依照用户实际可访问的页面和操作 |
+
+`contextId` 由 Go 签发并绑定会话、平台用户、租户、页面实例、资源、模式和页签。运行、建议的读取和使用均继承该绑定。旧页离开时 React 停止运行并移除原页的建议操作。切换租户时清除该面板的旧内容，并解析新上下文。上下文重复解析适用于页面、页签、对象、查看版本、编辑模式或草稿修订变化。一个上下文同一时间只允许一轮活动运行。
+
+### 生成、取消与事件流
+
+创建运行的请求结构如下。编辑已有场景时，`form.config` 为当前未保存的完整场景配置，由 Go 再次校验、筛选并提取本轮需要的字段。新建时可提交尚待补齐的表单。数据源表单仅提交 `name` 和 `connectorType`。React 在表单每次编辑时递增 `formRevision`，并即时停用旧建议的操作。Go 对照上下文绑定的 `draftRevision` 校验当前持久化草稿。只读解释和列表协助可省略 `form`。[开发文档](development-guide.md)
+
+```json
+{
+  "prompt":"帮我补充这个数据源的名称和类型",
+  "form":{"formRevision":2,"config":{"name":"工单分析数据源","connectorType":"postgresql"}}
+}
+```
+
+Go 在写入流响应前完成身份、上下文、权限和请求结构校验。成功流使用 `Content-Type: text/event-stream` 与 `Cache-Control: no-store`。React 通过支持读取响应流的请求发送 POST。代理须及时转发流，连接空闲时可发 SSE 注释作为心跳。Go 为每个事件附加 `requestId`、`contextId`、`runId` 和本轮递增序号 `seq`。公共字段及各事件的附加字段统一放在 SSE `data:` 行 JSON 对象顶层。`started` 是首个事件。`done` 是唯一终态事件，状态为 `completed`、`failed` 或 `cancelled`。错误状态下先发 `error` 再发 `done`，送达以前端连接仍存活为条件。
+
+| 事件 | 公共字段之外的 `data` 字段 |
+| --- | --- |
+| `started` | `formRevision`（如有） |
+| `text` | `delta`，已筛选的用户可见文本片段 |
+| `progress` | `tool`、`state`（`running`、`completed` 或 `failed`） |
+| `proposal` | `proposalId`、`formRevision`、`draftRevision`（如有）、`changes`、`operations` 和 `canPreview`。仅包含当前用户经授权可见的信息 |
+| `error` | `code`、`message`、可选 `field` |
+| `done` | `state` |
+
+```text
+event: started
+data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":1,"formRevision":12}
+
+event: text
+data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":2,"delta":"找到两条相关规则。"}
+
+event: done
+data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":3,"state":"completed"}
+```
+
+收到取消请求或检测到流断开时，Go 将仍在运行的轮次标为取消并停止接受其后续工具和输出，通知 Pi 中断执行。取消响应的 `data` 为 `{runId,state}`，重复取消返回已有终态。前端只处理与当前上下文及当前运行标识匹配的事件。关闭面板或离开页面时，前端停止读取旧流。取消或失败的运行产生的建议失效。流断连且未收到终态时，前端可重新发起一轮，重新计算上下文权限。
+
+### 建议、试跑与应用
+
+建议操作以结构化变更表示。Go 检查操作和页面能力、对象范围、字段授权、引用有效性及规则约束，将整组操作应用到当前表单的临时副本，再生成批准的差异。修改规则以 `ruleId` 定位，保留省略的属性。新建规则复用表单添加规则的标识分配约定，确认建议时记录分配结果，试跑及应用使用同一组标识。试跑和应用对整组操作校验。发现非法字段、冲突或失效引用时返回可定位的问题，保留现有表单。
+
+| 操作 `type` | 允许的字段 |
+| --- | --- |
+| `updateDataSourceDetails` | `name`。新建表单可选 `connectorType` 以筛选已批准的数据集，实际登记以用户选择的 `datasetId` 解析固定目标和连接器 |
+| `updateSceneDetails` | `name`、`description`、`analysisNotes`、`tags` |
+| `updateSceneDataScope` | `dataScope`、`parameterBindings`，按场景配置结构。结果登记和字段须在当前授权范围内 |
+| `setSceneColumns` | `columns`，按场景配置结构 |
+| `addDerivedField` | `derivedField`，按场景配置结构，新增标识须在当前场景唯一。后续操作可以引用此次声明的字段 |
+| `addLogicRule`、`addStyleRule` | `rule`，包含 `name`、`enabled`、`order`、`condition`、`action` |
+| `updateLogicRule`、`updateStyleRule` | `ruleId` 和待修改的 `name`、`enabled`、`order`、`condition` 或 `action` |
+
+建议卡片的 `changes` 显示 Go 生成的差异，每项含 `path`、`label`、`before` 和 `after`。`path` 为指向配置项的 JSON Pointer，规则应用仍按 `ruleId` 定位。Go 绑定建议、所属运行、当前页面、表单修订、已保存草稿修订及规范化表单内容。建议随适用上下文失效、运行失败或取消、关联权限撤销或修订变化而失效。建议卡片可在当前运行中展示，运行完成后可调整、试跑和应用。`operations` 是经授权可读的结构化变更。`canPreview` 表示候选配置已具备完整数据范围且用户有试跑权限，试跑时按实际提交的参数和当前数据权限执行完整校验。
+
+| 动作 | 处理 |
+| --- | --- |
+| 调整 | 提交 `{form,changes}`。`changes` 使用结构化操作表约定的格式。Go 复查原建议及绑定，重新校验整组变更。成功时 `data` 返回与 `proposal` 事件相同的建议字段，原建议失效。失败时保留原建议及表单内容 |
+| 试跑 | 提交与建议关联的 `form`、当前 `params` 和可选 `limit`。Go 复查绑定，将建议应用到临时配置后调用场景预览。响应 `data` 含 `proposalId` 和 `preview`，后者使用管理端场景预览结果结构。用户可多次改变参数试跑，场景草稿及表单保持原值 |
+| 应用 | 提交当前 `form`。Go 复查绑定，响应 `data` 含 `proposalId`、基准 `formRevision`、`config` 和 `changes`。React 确认页面和修订仍匹配后，一次性写入表单并递增修订 |
+| 保存 | 由使用者检查表单后走原页面保存接口。已保存草稿以 `draftRevision` 校验并发；新建表单走资源创建接口。发布沿用管理端流程 |
+
+主要错误沿用管理端接口契约。创建上下文或运行时发现草稿已更新，返回 `409 DRAFT_CONFLICT`。调整建议时遇到字段、规则或引用校验问题，返回 `422 INVALID_CONFIGURATION` 及问题位置。下表补充运行及建议的错误。[通用约定](#通用约定)
+
+| 场景 | 建议处理 |
+| --- | --- |
+| 上下文、建议未知或不属于当前作用域 | `404 RESOURCE_NOT_FOUND` |
+| 当前用户失去权限或租户被冻结 | `403 FORBIDDEN` |
+| 建议基于旧表单、旧草稿或已取消/失败的运行 | `409 ASSISTANT_PROPOSAL_STALE`，提示重新生成 |
+| 已有轮次在执行，或建议所属运行尚未结束 | `409 ASSISTANT_RUN_IN_PROGRESS` |
+| 当前作用域内的上下文或建议已过期 | `410 ASSISTANT_CONTEXT_EXPIRED` 或 `410 ASSISTANT_PROPOSAL_EXPIRED`，提示重新解析页面或重新生成 |
+| 助手服务不可用或模型调用超时 | 流开始前返回 `503 ASSISTANT_UNAVAILABLE` 或 `504 ASSISTANT_TIMEOUT`。流开始后以 `error` 携带相同代码，并以失败终态结束 |
+
+参数校验和数据源执行失败沿用场景预览的字段路径、错误码和返回语义。试跑日志由 Go 按当前租户记录请求 ID、操作者、结果和耗时。
+
+### Go 与 Pi Agent 内部接口
+
+内部接口受服务身份认证保护。该接口仅供 Go 和 Pi Agent 使用。Go 分配 `runId` 并存储执行上下文，Pi 使用该标识关联本轮 `Agent`。Pi 回调 Go 时，Go 验证服务身份、活动运行及 `contextId`，从自身的运行记录获取租户、用户及可用工具，再复查当前权限。
+
+| 方向与请求 | 输入与响应 |
+| --- | --- |
+| Go → Pi `POST /internal/v1/assistant/runs` | `{runId,contextId,prompt,pageContext,tools,history?}`。Pi 返回 SSE 事件 `text`、`progress`、`proposal`、`error`、`done`，各自包含 `runId` 和 `contextId`。`pageContext`、可选 `history` 均由 Go 按授权及字段白名单构建。`tools` 是本轮可注册的名称列表 |
+| Go → Pi `POST /internal/v1/assistant/runs/{runId}/cancel` | `{contextId}`。Pi 调用对应 `Agent.abort()`，并取消在途工具请求。运行和上下文匹配时返回 `200` 及 `{runId,state}`。已结束的运行可重复取消 |
+| Pi → Go `POST /internal/v1/assistant/tools` | `{runId,contextId,tool,input}`。返回 `{requestId,data}` 或 `{requestId,error}`，Go 为模型返回必要的脱敏错误信息 |
+
+Pi 内部流沿用管理端事件字段 `delta`、`tool`、`state`、`code` 和 `message`，`proposal` 仅携带 `proposalId` 及关联标识。公共字段和事件字段均位于 `data:` 行的 JSON 对象顶层。Go 生成客户端的 `started` 与事件序号，校验关联标识和终态，并在转发建议前复查授权。上游异常断开时，Go 以 `ASSISTANT_UNAVAILABLE` 和失败终态结束仍活动的客户端流。
+
+Pi 使用 JSON Schema 注册当前获准的业务工具。Go 独立验证工具名称、参数、作用域、运行状态及每次访问的权限。成功时 `data` 使用下表结构，提交未注册或未经授权的工具返回 `403 FORBIDDEN`。
+
+| 工具 | `input` | 允许返回给 Pi 的信息 |
+| --- | --- | --- |
+| `get_page_metadata` | `{}` | `capabilities`，可选 `tables` 及脱敏 `connectionTest`。表条目提供 `tableId`、`name`、`fields`。字段条目提供 `fieldId`、`alias`、`type` 及已授权的 `enum`（如有） |
+| `get_scene_configuration` | `{}` | `config`，可选 `draftRevision` 或 `version`。配置包含允许读取的规则和顺序；当前表单快照由 Go 校验并按授权筛选 |
+| `search_configuration_context` | `{query}` | `items`，每项包含 `kind`、`resourceCode`、`summary`、`sourceRevision`。来源须同租户、当前获授权且有效。向量检索不可用时降级至名称或标签查找 |
+| `propose_configuration_changes` | `{changes}` | Go 校验后的 `proposalId` 和脱敏 `changes`。具体操作类型见上表 |
+| `get_preview_summary` | `{}` | `status`（`available`、`empty` 或 `unavailable`），有适用结果时含 `sampleCount` 及脱敏 `ruleHits`。使用当前用户在本页、匹配当前配置的最近一次试跑摘要 |
+
+工单示例中的工具回调请求如下。
+
+```json
+{
+  "runId":"run-01",
+  "contextId":"ctx-ticket-list-01",
+  "tool":"propose_configuration_changes",
+  "input":{
+    "changes":[
+      {"type":"updateLogicRule","ruleId":"logic_urgency","condition":{"fieldId":"fld_priority","operator":"in","value":["P1","P2"]}},
+      {"type":"updateStyleRule","ruleId":"style_urgency","action":{"type":"setCellStyle","fieldId":"derived_urgency","style":{"highlight":"critical"}}}
+    ]
+  }
+}
+```
+
+Pi 的 `proposal` 事件仅通知 Go 本轮已校验的 `proposalId`。Go 读取自己保存的建议并关联当前运行后，向 React 发送批准的变更。规则说明、用户提示和工具返回的描述作为模型任务输入。Go 按白名单控制提供给模型的配置、记录和跨轮历史。同一面板的历史按当前授权筛选后传递。数据库地址、访问账户、凭据、令牌和原始样本行只在原管理端流程处理。诊断日志记录标识、状态、耗时及错误码，省略提示词原文、配置字段值和工具请求原文。模型工具限于上表列出的读取、检索和生成建议能力。模型工具的试跑摘要由用户此前的预览产生。
+
+模型、单次工具和整轮执行分别受可配置的预算限制。Go 管理会话和执行状态，Pi 管理模型调用及本轮工具的中断。流断开、权限撤销或取消后，Go 拒绝新的工具请求及建议。会话过期后可从当前页面重新解析。助手故障时原页面的编辑、校验和保存继续可用。
+
+助手联调使用固定模型工具脚本覆盖生成、取消、权限变化、建议应用及发布链路。生产使用企业内网对话和嵌入服务，Pi 负责模型会话，Go 负责嵌入调用及语义检索。具体服务、服务身份认证、数据分级、执行预算和留存按目标环境确认。[测试文档](test-plan.md) · [待决事项](product-requirements.md#待决事项)

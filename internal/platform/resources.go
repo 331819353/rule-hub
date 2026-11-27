@@ -1,0 +1,1053 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"rulehub/internal/dbconnection"
+	"rulehub/internal/engine"
+)
+
+var objectTypes = map[string]string{"scenes": "scene", "topics": "topic", "rule-services": "ruleService", "data-services": "dataService"}
+
+type section struct {
+	Code    string `json:"sectionCode"`
+	Title   string `json:"title"`
+	Scene   string `json:"sceneCode"`
+	Version int    `json:"sceneVersion"`
+}
+type topicConfig struct {
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Sections    []section `json:"sections"`
+}
+type ruleBinding struct {
+	Scene   string   `json:"sceneCode"`
+	Version int      `json:"sceneVersion"`
+	Public  []string `json:"publicRuleIds"`
+}
+type publicSection struct {
+	Code   string   `json:"sectionCode"`
+	Fields []string `json:"publicFieldIds"`
+}
+type serviceConfig struct {
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	Scenes      []ruleBinding       `json:"scenes"`
+	Topic       string              `json:"topicCode"`
+	Version     int                 `json:"topicVersion"`
+	Parameters  []engine.Parameter  `json:"parameters"`
+	Constraints []engine.Constraint `json:"parameterConstraints"`
+	Sections    []publicSection     `json:"sections"`
+}
+
+func configDecode[T any](raw json.RawMessage) (T, error) {
+	var v T
+	if len(raw) == 0 || raw[0] != '{' {
+		return v, invalid("配置须为 JSON 对象", "/config")
+	}
+	env := json.NewDecoder(bytes.NewReader(raw))
+	env.UseNumber()
+	env.DisallowUnknownFields()
+	if err := env.Decode(&v); err != nil {
+		return v, invalid("配置字段或类型无效", "/config")
+	}
+	return v, nil
+}
+
+func (rq *request) objectAccess(o *object) string {
+	if o == nil || o.DeletedAt != nil {
+		return ""
+	}
+	if rq.admin() {
+		return "edit"
+	}
+	return o.Grants[rq.account.user]
+}
+
+func formalRequired() *problem {
+	p := denied()
+	p.Message = "请先使用正式租户"
+	p.Details = body{"reason": "FORMAL_TENANT_REQUIRED"}
+	return p
+}
+
+func isService(kind string) bool { return strings.HasSuffix(kind, "-services") }
+
+func objectCaps(rq *request, kind string, o *object) []string {
+	prefix := objectTypes[kind] + "."
+	caps := []string{prefix + "read"}
+	if rq.objectAccess(o) == "edit" {
+		caps = append(caps, prefix+"edit", prefix+"restore")
+		if !isService(kind) {
+			caps = append(caps, prefix+"preview")
+		}
+	}
+	if rq.admin() && (!isService(kind) || rq.tenant.Status == "formal") {
+		caps = append(caps, prefix+"publish", prefix+"retire", prefix+"delete")
+		if !isService(kind) {
+			caps = append(caps, prefix+"grant")
+		}
+		if isService(kind) {
+			caps = append(caps, prefix+"enable", prefix+"disable")
+		}
+	}
+	return caps
+}
+
+func nameOf(raw json.RawMessage) string {
+	var v struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(raw, &v)
+	return v.Name
+}
+func objectStatus(o *object) string {
+	if o.Disabled {
+		return "disabled"
+	}
+	if o.CurrentVersion == nil {
+		return "draft"
+	}
+	return "published"
+}
+func versionStatus(o *object, v *version) string {
+	if v.Retired {
+		return "retired"
+	}
+	if o.CurrentVersion != nil && *o.CurrentVersion == v.Version {
+		return "current"
+	}
+	return "historical"
+}
+func versionView(o *object, v *version) body {
+	return body{"code": o.Code, "version": v.Version, "status": versionStatus(o, v), "config": v.Config, "publishedAt": v.At, "publishedBy": v.By, "changeNote": v.ChangeNote, "restoredFromVersion": v.Restored, "dependencies": []any{}}
+}
+
+func (s *Server) objectView(rq *request, kind string, o *object) body {
+	result := body{"code": o.Code, "name": nameOf(o.Config), "draftRevision": o.DraftRevision, "currentVersion": o.CurrentVersion, "status": objectStatus(o), "issues": s.diagnostics(rq, kind, o.Config), "capabilities": objectCaps(rq, kind, o)}
+	if s.canViewConfig(rq, kind, o.Config) {
+		result["config"] = o.Config
+	} else {
+		result["config"] = body{"name": nameOf(o.Config)}
+		result["issues"] = []engine.Issue{}
+		prefix := objectTypes[kind] + "."
+		result["capabilities"] = []string{prefix + "read"}
+		for _, cap := range objectCaps(rq, kind, o) {
+			if cap == prefix+"delete" || cap == prefix+"grant" {
+				result["capabilities"] = append(result["capabilities"].([]string), cap)
+			}
+		}
+	}
+	return result
+}
+
+func (s *Server) canViewConfig(rq *request, kind string, raw json.RawMessage) bool {
+	if kind == "scenes" {
+		cfg, err := engine.DecodeConfig(raw)
+		if err != nil {
+			return true
+		}
+		return s.sceneConfigAccess(rq, cfg, false)
+	}
+	if kind == "topics" {
+		cfg, err := configDecode[topicConfig](raw)
+		if err != nil {
+			return false
+		}
+		for _, section := range cfg.Sections {
+			obj := rq.tenant.Resources["scenes"][section.Scene]
+			if obj != nil && rq.objectAccess(obj) == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+func grantsCoverScene(cfg engine.Config, table engine.Table, access grant, edit bool) bool {
+	physical := make(map[string]bool, len(table.Fields))
+	for _, field := range table.Fields {
+		physical[field.ID] = true
+	}
+	visible := func(id string) bool {
+		return !physical[id] || includes(access.Usable, id) || includes(access.Readable, id)
+	}
+	usable := func(id string) bool {
+		if edit {
+			return !physical[id] || includes(access.Usable, id)
+		}
+		return visible(id)
+	}
+	var allowedCondition func(engine.Condition) bool
+	allowedCondition = func(cond engine.Condition) bool {
+		if !usable(cond.FieldID) || !usable(cond.RightFieldID) {
+			return false
+		}
+		for _, group := range [][]engine.Condition{cond.All, cond.Any} {
+			for _, child := range group {
+				if !allowedCondition(child) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if cfg.DataScope.FixedFilter != nil && !allowedCondition(*cfg.DataScope.FixedFilter) {
+		return false
+	}
+	for _, binding := range cfg.ParameterBindings {
+		if !usable(binding.FieldID) {
+			return false
+		}
+	}
+	for _, rules := range [][]engine.Rule{cfg.LogicRules, cfg.StyleRules} {
+		for _, rule := range rules {
+			if !allowedCondition(rule.Condition) || !usable(rule.Action.FieldID) {
+				return false
+			}
+		}
+	}
+	for _, column := range cfg.Columns {
+		if !visible(column.FieldID) || (edit && column.Visible && physical[column.FieldID] && !includes(access.Readable, column.FieldID)) {
+			return false
+		}
+	}
+	return true
+}
+func (s *Server) editableConfig(rq *request, kind string, raw json.RawMessage) bool {
+	if kind != "scenes" {
+		return s.canViewConfig(rq, kind, raw)
+	}
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return false
+	}
+	return s.sceneConfigAccess(rq, cfg, true)
+}
+func (s *Server) configShape(kind string, raw json.RawMessage) error {
+	switch kind {
+	case "scenes":
+		cfg, err := engine.DecodeConfig(raw)
+		if err != nil {
+			return invalid("规则场景配置的 JSON 字段或类型无效", "/config")
+		}
+		if len(cfg.AnalysisMarkdown) > 256<<10 {
+			return invalid("分析思路最多为 256 KiB", "/config/analysisMarkdown")
+		}
+	case "topics":
+		_, err := configDecode[topicConfig](raw)
+		return err
+	default:
+		_, err := configDecode[serviceConfig](raw)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) resources(rq *request, parts []string) (any, int, error) {
+	kind, method := parts[0], rq.r.Method
+	if isService(kind) {
+		if !rq.admin() {
+			return nil, 0, denied()
+		}
+
+	}
+	items := rq.tenant.Resources[kind]
+	if len(parts) == 1 {
+		switch method {
+		case http.MethodGet:
+			if kind == "scenes" {
+				return s.listRuleScenes(rq, items), http.StatusOK, nil
+			}
+			q := rq.r.URL.Query()
+			matches := []body{}
+			codes := make([]string, 0, len(items))
+			for code := range items {
+				codes = append(codes, code)
+			}
+			slices.Sort(codes)
+			for _, code := range codes {
+				o := items[code]
+				if rq.objectAccess(o) == "" || (q.Get("code") != "" && q.Get("code") != code) || !strings.Contains(nameOf(o.Config), q.Get("name")) ||
+					(q.Get("status") != "" && q.Get("status") != objectStatus(o)) {
+					continue
+				}
+				row := s.objectView(rq, kind, o)
+				delete(row, "config")
+				matches = append(matches, row)
+			}
+			return listing(matches), 200, nil
+		case http.MethodPost:
+			var input struct {
+				Code   string          `json:"code"`
+				Config json.RawMessage `json:"config"`
+			}
+			if err := rq.decode(&input); err != nil {
+				return nil, 0, err
+			}
+			if kind == "scenes" && input.Code == "" {
+				for {
+					input.Code = "scene_" + randomToken()[:16]
+					if _, exists := items[input.Code]; !exists {
+						break
+					}
+				}
+			}
+			if !codePattern.MatchString(input.Code) {
+				return nil, 0, invalid("编码须为 1 至 64 位字母、数字、连字符或下划线", "/code")
+			}
+			if _, exists := items[input.Code]; exists {
+				return nil, 0, issue(409, "DUPLICATE_CODE", "编码已存在", "/code")
+			}
+			if err := s.configShape(kind, input.Config); err != nil {
+				return nil, 0, err
+			}
+			if !s.editableConfig(rq, kind, input.Config) {
+				return nil, 0, denied()
+			}
+			o := &object{Code: input.Code, DraftRevision: 1, Config: input.Config, Versions: map[int]*version{}, Grants: map[string]string{}, Publications: map[string]publication{}}
+			if !rq.admin() {
+				o.Grants[rq.account.user] = "edit"
+			}
+			if items == nil {
+				items = map[string]*object{}
+				rq.tenant.Resources[kind] = items
+			}
+			items[o.Code] = o
+			rq.audit(objectTypes[kind]+".create", o.Code)
+			return s.objectView(rq, kind, o), 201, nil
+		}
+	}
+	if len(parts) == 2 && parts[1] == "preview" && method == http.MethodPost && !isService(kind) {
+		return s.preview(rq, kind, nil)
+	}
+	if len(parts) < 2 {
+		return nil, 0, missing()
+	}
+	o := items[parts[1]]
+	access := rq.objectAccess(o)
+	if access == "" {
+		return nil, 0, missing()
+	}
+	if len(parts) == 2 && method == http.MethodGet {
+		return s.objectView(rq, kind, o), 200, nil
+	}
+	if len(parts) == 2 && method == http.MethodDelete {
+		return s.deleteResource(rq, kind, o)
+	}
+	if len(parts) < 3 {
+		return nil, 0, missing()
+	}
+	action := parts[2]
+	if action == "versions" {
+		return s.versions(rq, kind, o, parts[3:])
+	}
+	if action == "grants" {
+		return s.objectGrants(rq, kind, o, parts[3:])
+	}
+	if len(parts) != 3 {
+		return nil, 0, missing()
+	}
+	if access != "edit" {
+		return nil, 0, denied()
+	}
+	switch {
+	case action == "preview" && method == http.MethodPost && !isService(kind):
+		return s.preview(rq, kind, o)
+	case action == "draft" && method == http.MethodPut:
+		var input struct {
+			DraftRevision int             `json:"draftRevision"`
+			Config        json.RawMessage `json:"config"`
+		}
+		if err := rq.decode(&input); err != nil {
+			return nil, 0, err
+		}
+		if err := checkRevision(o, input.DraftRevision); err != nil {
+			return nil, 0, err
+		}
+		if err := s.configShape(kind, input.Config); err != nil {
+			return nil, 0, err
+		}
+		if !s.editableConfig(rq, kind, o.Config) || !s.editableConfig(rq, kind, input.Config) {
+			return nil, 0, denied()
+		}
+		o.Config = input.Config
+		o.DraftRevision++
+		rq.audit(objectTypes[kind]+".save", o.Code)
+		return s.objectView(rq, kind, o), 200, nil
+	case action == "validate" && method == http.MethodPost:
+		var input struct {
+			DraftRevision int             `json:"draftRevision"`
+			Config        json.RawMessage `json:"config"`
+		}
+		if err := rq.decode(&input); err != nil {
+			return nil, 0, err
+		}
+		if err := checkRevision(o, input.DraftRevision); err != nil {
+			return nil, 0, err
+		}
+		if len(input.Config) == 0 {
+			input.Config = o.Config
+		}
+		if err := s.configShape(kind, input.Config); err != nil {
+			return nil, 0, err
+		}
+		if !s.editableConfig(rq, kind, o.Config) || !s.editableConfig(rq, kind, input.Config) {
+			return nil, 0, denied()
+		}
+		if err := s.validate(rq, kind, input.Config); err != nil {
+			return nil, 0, err
+		}
+		return body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}, 200, nil
+	case action == "publish" && method == http.MethodPost:
+		return s.publish(rq, kind, o)
+	case isService(kind) && (action == "enable" || action == "disable") && method == http.MethodPost:
+		if action == "enable" {
+			if o.CurrentVersion == nil {
+				return nil, 0, missing()
+			}
+			if err := s.validate(rq, kind, o.Versions[*o.CurrentVersion].Config); err != nil {
+				return nil, 0, err
+			}
+		}
+		o.Disabled = action == "disable"
+		rq.audit(objectTypes[kind]+"."+action, o.Code)
+		return s.objectView(rq, kind, o), 200, nil
+	}
+	return nil, 0, missing()
+}
+
+func checkRevision(o *object, revision int) error {
+	if revision == o.DraftRevision {
+		return nil
+	}
+	p := issue(409, "DRAFT_CONFLICT", "草稿修订已更新", "/draftRevision")
+	p.Details = body{"draftRevision": o.DraftRevision}
+	return p
+}
+
+func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, error) {
+	if !rq.admin() {
+		return nil, 0, denied()
+	}
+	if isService(kind) && rq.tenant.Status != "formal" {
+		return nil, 0, formalRequired()
+	}
+	if deps := resourceDependents(rq.tenant, kind, o.Code); len(deps) > 0 {
+		p := issue(409, "DEPENDENCY_CONFLICT", "仍有草稿或发布版本引用此对象，请先处理引用", "")
+		p.Details = body{"dependents": deps}
+		return nil, 0, p
+	}
+	now := time.Now().UTC()
+	o.DeletedAt = &now
+	if isService(kind) {
+		for _, caller := range rq.tenant.Callers {
+			delete(caller.Services, objectTypes[kind]+"/"+o.Code)
+		}
+	}
+	rq.audit(objectTypes[kind]+".delete", o.Code)
+	return body{"code": o.Code, "deletedAt": now}, http.StatusOK, nil
+}
+
+func resourceDependents(t *tenantState, kind, code string) []reference {
+	result := []reference{}
+	for relatedKind, objects := range t.Resources {
+		for relatedCode, object := range objects {
+			if object.DeletedAt != nil {
+				continue
+			}
+			usesObject := func(raw json.RawMessage) bool {
+				return slices.ContainsFunc(references(relatedKind, raw), func(ref reference) bool {
+					return ref.Kind == kind && ref.Code == code
+				})
+			}
+			if usesObject(object.Config) {
+				result = append(result, reference{Kind: relatedKind, Code: relatedCode})
+			}
+			for number, published := range object.Versions {
+				if usesObject(published.Config) {
+					result = append(result, reference{Kind: relatedKind, Code: relatedCode, Version: number})
+				}
+			}
+		}
+	}
+	slices.SortFunc(result, func(a, b reference) int {
+		if compared := strings.Compare(a.Kind, b.Kind); compared != 0 {
+			return compared
+		}
+		if compared := strings.Compare(a.Code, b.Code); compared != 0 {
+			return compared
+		}
+		return a.Version - b.Version
+	})
+	return result
+}
+
+func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) {
+	if !rq.admin() || !s.editableConfig(rq, kind, o.Config) {
+		return nil, 0, denied()
+	}
+	if isService(kind) && rq.tenant.Status != "formal" {
+		return nil, 0, formalRequired()
+	}
+	key := rq.r.Header.Get("Idempotency-Key")
+	if len(key) == 0 || len(key) > 128 {
+		return nil, 0, invalid("发布需要有效的 Idempotency-Key", "")
+	}
+	var input struct {
+		DraftRevision int             `json:"draftRevision"`
+		Expected      json.RawMessage `json:"expectedCurrentVersion"`
+		ChangeNote    string          `json:"changeNote"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	var expected *int
+	if len(input.Expected) == 0 || json.Unmarshal(input.Expected, &expected) != nil || (expected != nil && *expected < 1) {
+		return nil, 0, invalid("请输入预期的当前版本", "/expectedCurrentVersion")
+	}
+	hash := fingerprint(struct {
+		Revision int
+		Version  *int
+		Note     string
+	}{input.DraftRevision, expected, input.ChangeNote})
+	scope := rq.account.user + ":" + key
+	if existing, ok := o.Publications[scope]; ok {
+		if existing.Fingerprint != hash {
+			return nil, 0, issue(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", "")
+		}
+		return body{"version": existing.Version, "currentVersion": existing.Version}, 200, nil
+	}
+	if err := checkRevision(o, input.DraftRevision); err != nil {
+		return nil, 0, err
+	}
+	if (expected == nil) != (o.CurrentVersion == nil) || (expected != nil && *expected != *o.CurrentVersion) {
+		p := issue(409, "VERSION_CONFLICT", "当前发布版本已更新", "/expectedCurrentVersion")
+		p.Details = body{"currentVersion": o.CurrentVersion}
+		return nil, 0, p
+	}
+	if err := s.validate(rq, kind, o.Config); err != nil {
+		return nil, 0, err
+	}
+	if kind == "scenes" {
+		if err := s.validateLocalResultAtPublish(rq, o.Config); err != nil {
+			return nil, 0, err
+		}
+	}
+	number := 1
+	if o.CurrentVersion != nil {
+		number = *o.CurrentVersion + 1
+	}
+	o.Versions[number] = &version{Version: number, Config: o.Config, ChangeNote: input.ChangeNote, By: rq.account.user, At: time.Now().UTC(), Restored: o.RestoredFrom}
+	o.CurrentVersion = &number
+	o.Publications[scope] = publication{Fingerprint: hash, Version: number}
+	rq.audit(objectTypes[kind]+".publish", o.Code)
+	return body{"version": number, "currentVersion": number}, 200, nil
+}
+
+type reference struct {
+	Kind    string `json:"kind"`
+	Code    string `json:"code"`
+	Version int    `json:"version"`
+}
+
+func references(kind string, raw json.RawMessage) []reference {
+	items := []reference{}
+	switch kind {
+	case "topics":
+		cfg, _ := configDecode[topicConfig](raw)
+		for _, section := range cfg.Sections {
+			items = append(items, reference{"scenes", section.Scene, section.Version})
+		}
+	case "rule-services":
+		cfg, _ := configDecode[serviceConfig](raw)
+		for _, scene := range cfg.Scenes {
+			items = append(items, reference{"scenes", scene.Scene, scene.Version})
+		}
+	case "data-services":
+		cfg, _ := configDecode[serviceConfig](raw)
+		items = append(items, reference{"topics", cfg.Topic, cfg.Version})
+	}
+	return items
+}
+func snapshot(t *tenantState, kind, code string, n int) *version {
+	o := t.Resources[kind][code]
+	if o == nil || o.DeletedAt != nil {
+		return nil
+	}
+	v := o.Versions[n]
+	if v == nil || v.Retired {
+		return nil
+	}
+	return v
+}
+
+func (s *Server) diagnostics(rq *request, kind string, raw json.RawMessage) []engine.Issue {
+	issues := []engine.Issue{}
+	if err := s.validate(rq, kind, raw); err != nil {
+		p := asProblem(err)
+		if len(p.Issues) > 0 {
+			return p.Issues
+		}
+		return append(issues, engine.Issue{Field: p.Field, Code: p.Code, Message: p.Message})
+	}
+	return issues
+}
+
+func badConfig(field, message string) *problem {
+	return issue(422, "INVALID_CONFIGURATION", message, field)
+}
+
+func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
+	if strings.TrimSpace(nameOf(raw)) == "" {
+		return badConfig("/config/name", "请输入名称")
+	}
+	if kind == "scenes" {
+		cfg, err := engine.DecodeConfig(raw)
+		if err != nil {
+			return err
+		}
+		return s.validateSceneConfig(rq, cfg)
+	}
+	refs := references(kind, raw)
+	for _, ref := range refs {
+		if snapshot(rq.tenant, ref.Kind, ref.Code, ref.Version) == nil || rq.objectAccess(rq.tenant.Resources[ref.Kind][ref.Code]) == "" {
+			return badConfig("/config", "引用须指向可访问的已发布版本")
+		}
+	}
+	switch kind {
+	case "topics":
+		cfg, err := configDecode[topicConfig](raw)
+		if err != nil {
+			return err
+		}
+		if len(cfg.Sections) == 0 {
+			return badConfig("/config/sections", "至少需要一个章节")
+		}
+		codes := map[string]bool{}
+		for _, section := range cfg.Sections {
+			if !codePattern.MatchString(section.Code) || codes[section.Code] || strings.TrimSpace(section.Title) == "" {
+				return badConfig("/config/sections", "章节需要唯一编码和标题")
+			}
+			codes[section.Code] = true
+		}
+		_, err = s.topicParameters(rq.tenant, cfg)
+		return err
+	case "rule-services", "data-services":
+		cfg, err := configDecode[serviceConfig](raw)
+		if err != nil {
+			return err
+		}
+		return s.validateService(rq, kind, cfg)
+	}
+	return nil
+}
+
+func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) error {
+	if issues := engine.ValidateParameters(cfg.Parameters, cfg.Constraints); len(issues) != 0 {
+		p := badConfig("/config/parameters", "服务参数声明有待修复的问题")
+		p.Issues = issues
+		return p
+	}
+	targets := map[string]*version{}
+	if kind == "rule-services" {
+		if len(cfg.Scenes) == 0 {
+			return badConfig("/config/scenes", "至少需要一个已发布场景")
+		}
+		for _, ref := range cfg.Scenes {
+			if targets[ref.Scene] != nil {
+				return badConfig("/config/scenes", "场景引用不能重复")
+			}
+			v := snapshot(rq.tenant, "scenes", ref.Scene, ref.Version)
+			targets[ref.Scene] = v
+			scene, err := engine.DecodeConfig(v.Config)
+			if err != nil {
+				return err
+			}
+			known := agentRuleIDs(scene)
+			for _, rule := range scene.LogicRules {
+				known[rule.RuleID] = true
+			}
+			for _, rule := range scene.StyleRules {
+				known[rule.RuleID] = true
+			}
+			seen := map[string]bool{}
+			for _, id := range ref.Public {
+				if !known[id] || seen[id] {
+					return badConfig("/config/scenes", "公开规则须存在且不能重复")
+				}
+				seen[id] = true
+			}
+			legacy, _ := scene.ForDataset("")
+			binding, ok := s.resolveTable(rq.tenant, legacy.DataScope.TableID)
+			if !ok || binding.Disabled {
+				return badConfig("/config/scenes", "引用场景的结果表不可用")
+			}
+			if _, err := engine.PublicRules(legacy, binding.Table, legacyRuleIDs(legacy, ref.Public), engine.Options{}); err != nil {
+				return err
+			}
+		}
+	} else {
+		topicVersion := snapshot(rq.tenant, "topics", cfg.Topic, cfg.Version)
+		topic, err := configDecode[topicConfig](topicVersion.Config)
+		if err != nil {
+			return err
+		}
+		for _, section := range topic.Sections {
+			v := snapshot(rq.tenant, "scenes", section.Scene, section.Version)
+			if v == nil {
+				return badConfig("/config/topicVersion", "主题包含不可用的场景版本")
+			}
+			targets[section.Code] = v
+		}
+		if len(cfg.Sections) != len(topic.Sections) {
+			return badConfig("/config/sections", "须配置主题各章节的公开字段")
+		}
+		seen := map[string]bool{}
+		for _, public := range cfg.Sections {
+			v := targets[public.Code]
+			if v == nil || seen[public.Code] || len(public.Fields) == 0 {
+				return badConfig("/config/sections", "章节及其公开列须唯一且有效")
+			}
+			seen[public.Code] = true
+			scene, err := engine.DecodeConfig(v.Config)
+			if err != nil {
+				return err
+			}
+			scene, _ = scene.ForDataset("")
+			binding, ok := s.resolveTable(rq.tenant, scene.DataScope.TableID)
+			if !ok || binding.Disabled {
+				return badConfig("/config/sections", "引用场景的结果表不可用")
+			}
+			columns, err := engine.ProjectColumns(scene, binding.Table, engine.Options{})
+			if err != nil {
+				return err
+			}
+			fields := map[string]bool{}
+			for _, id := range public.Fields {
+				if fields[id] || !slices.ContainsFunc(columns, func(col engine.Column) bool { return col.FieldID == id }) {
+					return badConfig("/config/sections", "公开列须在场景的可见列中且不能重复")
+				}
+				fields[id] = true
+			}
+		}
+	}
+	known := map[string]bool{}
+	for _, p := range cfg.Parameters {
+		if !codePattern.MatchString(p.Name) || known[p.Name] {
+			return badConfig("/config/parameters", "参数名称必须有效且唯一")
+		}
+		known[p.Name] = true
+		scope := p.SectionCodes
+		if kind == "rule-services" {
+			scope = p.SceneCodes
+		}
+		seen := map[string]bool{}
+		for _, code := range scope {
+			if targets[code] == nil || seen[code] {
+				return badConfig("/config/parameters", "参数适用范围无效")
+			}
+			seen[code] = true
+		}
+	}
+	for code, v := range targets {
+		scene, err := engine.DecodeConfig(v.Config)
+		if err != nil {
+			return err
+		}
+		selected := scopedParams(cfg.Parameters, kind, code)
+		defs := scene.Parameters()
+		for _, p := range selected {
+			i := slices.IndexFunc(defs, func(v engine.Parameter) bool { return p.Name == v.Name })
+			if i < 0 || p.Type != defs[i].Type {
+				return badConfig("/config/parameters", "参数与所引用场景的绑定不兼容")
+			}
+			if p.Default != nil {
+				if _, err := engine.NormalizeParams([]engine.Parameter{defs[i]}, nil, map[string]any{p.Name: p.Default}); err != nil {
+					return badConfig("/config/parameters", "参数默认值超出场景约束")
+				}
+			}
+			if len(defs[i].Enum) > 0 {
+				if len(p.Enum) == 0 {
+					return badConfig("/config/parameters", "参数可选值须在场景的枚举范围内")
+				}
+				for _, value := range p.Enum {
+					if _, err := engine.NormalizeParams([]engine.Parameter{defs[i]}, nil, map[string]any{p.Name: value}); err != nil {
+						return badConfig("/config/parameters", "参数可选值超出场景约束")
+					}
+				}
+			}
+		}
+		for _, p := range defs {
+			if p.Required && !slices.ContainsFunc(selected, func(v engine.Parameter) bool { return v.Name == p.Name && (v.Required || v.Default != nil) }) {
+				return badConfig("/config/parameters", "服务须提供场景的必填参数")
+			}
+		}
+	}
+	for _, constraint := range cfg.Constraints {
+		if !known[constraint.Left] || !known[constraint.Right] || constraint.Operator != "lt" {
+			return badConfig("/config/parameterConstraints", "参数区间约束无效")
+		}
+	}
+	return nil
+}
+
+func scopedParams(params []engine.Parameter, kind, code string) []engine.Parameter {
+	out := []engine.Parameter{}
+	for _, p := range params {
+		scope := p.SectionCodes
+		if kind == "rule-services" {
+			scope = p.SceneCodes
+		}
+		if len(scope) == 0 || includes(scope, code) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *Server) topicParameters(t *tenantState, topic topicConfig) ([]engine.Parameter, error) {
+	var params []engine.Parameter
+	for _, section := range topic.Sections {
+		v := snapshot(t, "scenes", section.Scene, section.Version)
+		if v == nil {
+			return nil, sectionError(badConfig("/config/sections", "章节引用的场景版本不可用"), section.Code, false)
+		}
+		cfg, err := engine.DecodeConfig(v.Config)
+		if err != nil {
+			return nil, sectionError(err, section.Code, false)
+		}
+		cfg, _ = cfg.ForDataset("")
+		for _, p := range cfg.Parameters() {
+			idx := slices.IndexFunc(params, func(v engine.Parameter) bool { return p.Name == v.Name })
+			if idx == -1 {
+				params = append(params, p)
+			} else if fingerprint(p) != fingerprint(params[idx]) {
+				return nil, sectionError(badConfig("/config/sections", "章节同名参数声明冲突"), section.Code, false)
+			}
+		}
+	}
+	return params, nil
+}
+
+func sectionError(err error, code string, external bool) *problem {
+	p := *asProblem(err)
+	if external {
+		p.SectionCode = code
+	} else {
+		p.Details = body{"sectionCode": code}
+	}
+	return &p
+}
+
+func subsetParams(in map[string]any, defs []engine.Parameter) map[string]any {
+	out := make(map[string]any)
+	for _, p := range defs {
+		if value, ok := in[p.Name]; ok {
+			out[p.Name] = value
+		}
+	}
+	return out
+}
+
+func (s *Server) execute(rq *request, raw json.RawMessage, g map[string]grant, params map[string]any, opts engine.Options) (engine.Result, error) {
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	return s.executeSceneDataset(rq, cfg, "", g, params, opts)
+}
+
+func (s *Server) executeSceneDataset(rq *request, cfg engine.Config, datasetID string, g map[string]grant, params map[string]any, opts engine.Options) (engine.Result, error) {
+	if len(cfg.Datasets) > 0 && datasetID == "" {
+		datasetID = cfg.Datasets[0].DatasetID
+	}
+	cfg, selected := cfg.ForDataset(datasetID)
+	if !selected {
+		return engine.Result{}, invalid("请选择规则场景的数据集", "/datasetId")
+	}
+	binding, ok := s.resolveTable(rq.tenant, cfg.DataScope.TableID)
+	table := binding.Table
+	if !ok {
+		return engine.Result{}, badConfig("/config/dataScope/tableId", "请选择已登记的结果表")
+	}
+	if datasetID != "" && slices.ContainsFunc(cfg.Datasets, func(dataset engine.Dataset) bool {
+		return dataset.DatasetID == datasetID && dataset.SourceID != table.SourceID
+	}) {
+		return engine.Result{}, badConfig("/datasetId", "数据集的表不属于所选数据源")
+	}
+	if binding.Disabled {
+		return engine.Result{}, issue(409, "CONFIGURATION_UNAVAILABLE", "结果表的数据源已停用", "/config/dataScope/tableId")
+	}
+	access, ok := g[table.ID]
+	if !ok {
+		return engine.Result{}, denied()
+	}
+	opts.OrganizationIDs, opts.UsableFieldIDs, opts.ReadableFieldIDs = access.Organizations, access.Usable, access.Readable
+	if _, err := engine.CheckQuery(cfg, table, params, opts); err != nil {
+		return engine.Result{}, err
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), 3*time.Second)
+	defer cancel()
+	if binding.Registration != nil {
+		settings, password, err := s.localResultCredentials(rq, table.SourceID)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		rows, err := dbconnection.ReadLocalResult(ctx, settings, password, binding.Registration.Relation, table, access.Organizations)
+		if err != nil {
+			return engine.Result{}, resultSourceError(ctx, err)
+		}
+		return engine.Execute(ctx, cfg, table, rows, params, opts)
+	}
+	rows, err := s.source.Rows(ctx, binding.Physical.ID, access.Organizations)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return engine.Result{}, issue(504, "SOURCE_TIMEOUT", "工单源读取超时", "")
+		}
+		return engine.Result{}, issue(503, "SOURCE_UNAVAILABLE", "工单源不可用", "")
+	}
+	return engine.Execute(ctx, cfg, table, binding.remapRows(rows), params, opts)
+}
+
+type previewResult struct {
+	engine.Result
+	Source      body      `json:"source"`
+	QueriedAt   time.Time `json:"queriedAt"`
+	SampleLimit int       `json:"sampleLimit"`
+}
+type previewSection struct {
+	engine.Result
+	Code        string `json:"sectionCode"`
+	Title       string `json:"title"`
+	Scene       string `json:"sceneCode"`
+	Version     int    `json:"sceneVersion"`
+	SampleLimit int    `json:"sampleLimit"`
+}
+
+func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) {
+	var input struct {
+		DraftRevision *int            `json:"draftRevision"`
+		Version       *int            `json:"version"`
+		Config        json.RawMessage `json:"config"`
+		Params        map[string]any  `json:"params"`
+		Limit         *int            `json:"limit"`
+		SectionCode   string          `json:"sectionCode"`
+		DatasetID     string          `json:"datasetId"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	if input.Params == nil {
+		return nil, 0, invalid("请输入参数对象", "/params")
+	}
+	limit := 100
+	if input.Limit != nil {
+		limit = *input.Limit
+	}
+	if limit < 1 || limit > 100 {
+		return nil, 0, invalid("样本上限须在 1 至 100 之间", "/limit")
+	}
+	raw := input.Config
+	source := body{}
+	switch {
+	case o == nil:
+		if len(raw) == 0 || input.Version != nil || input.DraftRevision != nil {
+			return nil, 0, invalid("新对象预览需要当前表单", "/config")
+		}
+		source["unsaved"] = true
+	case input.Version != nil:
+		if len(raw) > 0 || input.DraftRevision != nil {
+			return nil, 0, invalid("请选择一个预览来源", "/version")
+		}
+		v := snapshot(rq.tenant, kind, o.Code, *input.Version)
+		if v == nil {
+			return nil, 0, missing()
+		}
+		raw = v.Config
+		source["version"] = *input.Version
+	default:
+		if input.DraftRevision == nil {
+			return nil, 0, invalid("预览需要草稿修订", "/draftRevision")
+		}
+		if err := checkRevision(o, *input.DraftRevision); err != nil {
+			return nil, 0, err
+		}
+		source["draftRevision"] = *input.DraftRevision
+		if len(raw) == 0 {
+			raw = o.Config
+		} else {
+			source["unsaved"] = true
+		}
+	}
+	if err := s.configShape(kind, raw); err != nil {
+		return nil, 0, err
+	}
+	now := time.Now().UTC()
+	opts := engine.Options{Limit: limit, ScanLimit: 10000}
+	if kind == "scenes" {
+		if input.SectionCode != "" {
+			return nil, 0, invalid("场景预览没有章节", "/sectionCode")
+		}
+		cfg, err := engine.DecodeConfig(raw)
+		if err != nil {
+			return nil, 0, err
+		}
+		if input.DatasetID != "" {
+			source["datasetId"] = input.DatasetID
+		}
+		result, err := s.executeSceneDataset(rq, cfg, input.DatasetID, rq.tenant.MemberGrants[rq.account.user], input.Params, opts)
+		return previewResult{Result: result, Source: source, QueriedAt: now, SampleLimit: limit}, 200, err
+	}
+	if input.DatasetID != "" {
+		return nil, 0, invalid("分析主题预览通过章节选择数据范围", "/datasetId")
+	}
+	topic, err := configDecode[topicConfig](raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(topic.Sections) == 0 {
+		return nil, 0, badConfig("/config/sections", "至少需要一个章节")
+	}
+	for _, section := range topic.Sections {
+		if rq.objectAccess(rq.tenant.Resources["scenes"][section.Scene]) == "" {
+			return nil, 0, sectionError(denied(), section.Code, false)
+		}
+	}
+	decl, err := s.topicParameters(rq.tenant, topic)
+	if err != nil {
+		return nil, 0, err
+	}
+	normalized, err := engine.NormalizeParams(decl, nil, input.Params)
+	if err != nil {
+		return nil, 0, err
+	}
+	results := []previewSection{}
+	for _, section := range topic.Sections {
+		if input.SectionCode != "" && input.SectionCode != section.Code {
+			continue
+		}
+		v := snapshot(rq.tenant, "scenes", section.Scene, section.Version)
+		cfg, err := engine.DecodeConfig(v.Config)
+		if err != nil {
+			return nil, 0, sectionError(err, section.Code, false)
+		}
+		cfg, _ = cfg.ForDataset("")
+		params := subsetParams(normalized, cfg.Parameters())
+		result, err := s.execute(rq, v.Config, rq.tenant.MemberGrants[rq.account.user], params, opts)
+		if err != nil {
+			return nil, 0, sectionError(err, section.Code, false)
+		}
+		results = append(results, previewSection{Result: result, Code: section.Code, Title: section.Title, Scene: section.Scene, Version: section.Version, SampleLimit: limit})
+	}
+	if len(results) == 0 {
+		return nil, 0, missing()
+	}
+	return body{"source": source, "queriedAt": now, "sampleLimit": limit, "appliedParams": normalized, "sections": results}, 200, nil
+}

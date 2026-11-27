@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    environment:
+      POSTGRES_PASSWORD: postgres-local
+      POSTGRES_DB: rulehub
+    ports:
+      - "127.0.0.1:${RULEHUB_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./internal/fixtures/init.sql:/docker-entrypoint-initdb.d/10-ticket-fixtures.sql:ro
+      - ./internal/fixtures/temporary-tenants.sql:/docker-entrypoint-initdb.d/20-temporary-tenants.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rulehub", "-d", "rulehub"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${RULEHUB_REDIS_PORT:-56379}:6379"
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  postgres-data:

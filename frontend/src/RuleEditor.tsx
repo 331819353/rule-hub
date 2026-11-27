@@ -1,0 +1,528 @@
+import { Trash2 } from 'lucide-react'
+import { Fragment, useEffect, useState } from 'react'
+import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
+import { AddButton, Button, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
+
+export const operationNames: Record<string, string> = {
+  eq: '等于', neq: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于',
+  isNull: '为空', isNotNull: '不为空', in: '在列表中', notIn: '不在列表中',
+}
+const fieldName = (field: Field) => field.label || field.alias || field.columnName || field.fieldId
+
+export function operators(field?: Field) {
+  const type = field?.type
+  const common = ['isNull', 'isNotNull']
+  if (type === 'stringList') return common
+  const ordered = type && ['integer', 'decimal', 'date', 'timestamp'].includes(type)
+  return ['eq', 'neq', ...(ordered ? ['gt', 'gte', 'lt', 'lte'] : []), ...common, 'in', 'notIn']
+}
+
+function TypedValue({ label, type, value, change, readOnly, choices, chevron }: {
+  label: string; type: string; value: unknown; change: (value: unknown) => void; readOnly: boolean; choices?: unknown[]; chevron?: boolean
+}) {
+  if (choices?.length || type === 'boolean') {
+    const entries = choices?.length ? choices : [true, false]
+    return <Select label={label} chevron={chevron} value={value === undefined ? '' : JSON.stringify(value)} disabled={readOnly}
+      onChange={e => change(entries.find(item => JSON.stringify(item) === e.target.value))}>
+      <option value="">请选择</option>{entries.map(item => <option key={JSON.stringify(item)} value={JSON.stringify(item)}>
+        {typeof item === 'boolean' ? item ? '是' : '否' : String(item)}</option>)}
+    </Select>
+  }
+  if (type === 'stringList') {
+    const items = arrayValue<string>(value)
+    return <TextInput label={label} hint="用逗号分隔" value={items.join(',')} readOnly={readOnly}
+      onChange={e => change(e.target.value.split(',').map(entry => entry.trim()))} />
+  }
+  const integer = type === 'integer'
+  return <TextInput label={label} type={integer ? 'number' : type === 'date' ? 'date' : 'text'} step={integer ? 1 : undefined}
+    value={value === undefined || value === null ? '' : String(value)} readOnly={readOnly}
+    placeholder={type === 'timestamp' ? 'YYYY-MM-DDTHH:mm:ss+08:00' : undefined}
+    onChange={e => change(integer ? e.target.value === '' ? undefined : Number(e.target.value) : e.target.value)} />
+}
+
+type FieldValueLoader = (fieldId: string, signal: AbortSignal) => Promise<unknown[]>
+type ConditionContext = {
+  fields: Field[]
+  bindings: JsonObject[]
+  readOnly: boolean
+  allowParameter?: boolean
+  loadFieldValues?: FieldValueLoader
+}
+type ConditionProps = ConditionContext & { value: unknown; change: (value: JsonObject | undefined) => void }
+type GroupMode = 'all' | 'any'
+const groupConnectors = { all: 'AND', any: 'OR' }
+type ValueSource = 'fieldValue' | 'fixedValue'
+
+const groupOperator = (condition: JsonObject): GroupMode | undefined => Array.isArray(condition.all) ? 'all' : Array.isArray(condition.any) ? 'any' : undefined
+const newCondition = () => ({ fieldId: '', operator: 'eq', valueSource: 'fieldValue' })
+const membershipOperator = (operator: string) => operator === 'in' || operator === 'notIn'
+const emptyOperator = (operator: string) => operator === 'isNull' || operator === 'isNotNull'
+const parameterOperator = (operator: string) => ['eq', 'gt', 'gte', 'lt', 'lte'].includes(operator)
+
+const sqlOperators: Record<string, string | undefined> = {
+  eq: '=', neq: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=',
+  isNull: 'IS NULL', isNotNull: 'IS NOT NULL', in: 'IN', notIn: 'NOT IN',
+}
+
+function sqlLiteral(value: unknown, type?: string): string | undefined {
+  switch (type) {
+    case 'integer':
+      return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined
+    case 'decimal':
+      return typeof value === 'string' && /^-?[0-9]+(?:\.[0-9]+)?$/.test(value) ? value : undefined
+    case 'boolean':
+      return typeof value === 'boolean' ? (value ? 'TRUE' : 'FALSE') : undefined
+    case 'string':
+    case 'date':
+    case 'timestamp':
+      if (typeof value === 'string' && (type === 'string' || value !== '')) return "'" + value.replaceAll("'", "''") + "'"
+  }
+}
+
+function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'value' | 'fields' | 'bindings'>) {
+  const fieldsById = new Map(fields.map(field => [field.fieldId, field]))
+  let incomplete = false
+
+  function pending() {
+    incomplete = true
+    return '?'
+  }
+
+  function identifier(field?: Field) {
+    return field ? '"' + (field.columnName || field.fieldId).replaceAll('"', '""') + '"' : pending()
+  }
+
+  function expression(condition: JsonObject, depth: number): string {
+    const group = groupOperator(condition)
+    if (group) {
+      const indent = '  '.repeat(depth)
+      const childIndent = indent + '  '
+      const connector = groupConnectors[group]
+      const parts = arrayValue<unknown>(condition[group]).map(child => expression(objectValue(child), depth + 1))
+      return '(\n' + childIndent + (parts.length ? parts.join('\n' + childIndent + connector + ' ') : pending()) + '\n' + indent + ')'
+    }
+
+    const field = fieldsById.get(textValue(condition.fieldId))
+    const left = identifier(field)
+    const operator = textValue(condition.operator)
+    if (!Object.hasOwn(sqlOperators, operator)) return left + ' ' + pending()
+    const prefix = left + ' ' + sqlOperators[operator]
+    if (emptyOperator(operator)) return prefix
+    if (membershipOperator(operator)) {
+      const values = arrayValue<unknown>(condition.value).map(item => sqlLiteral(item, field?.type) ?? pending())
+      return prefix + ' (' + (values.length ? values.join(', ') : pending()) + ')'
+    }
+    if (typeof condition.rightFieldId === 'string') return prefix + ' ' + identifier(fieldsById.get(condition.rightFieldId))
+    if (typeof condition.parameter === 'string') {
+      const parameter = condition.parameter
+      const bound = parameter && bindings.some(binding => binding.name === parameter && binding.fieldId === field?.fieldId)
+      return prefix + ' ' + (bound ? ':' + parameter : pending())
+    }
+    return prefix + ' ' + (sqlLiteral(condition.value, field?.type) ?? pending())
+  }
+
+  const statement = 'WHERE ' + expression(objectValue(value), 0)
+  return <section className="condition-preview">
+    <h4>条件语句预览</h4>
+    <pre tabIndex={0} aria-label="SQL 风格条件语句"><code>{statement}</code></pre>
+    {incomplete && <small>? 表示尚未填写或不可用的项。</small>}
+  </section>
+}
+
+export function ConditionEditor({ value, change, ...context }: ConditionProps) {
+  const config = objectValue(value)
+  const group = groupOperator(config)
+  const mode = group ?? 'all'
+  const rows = group ? arrayValue<JsonObject>(config[group]) : value ? [config] : []
+
+  function update(next: JsonObject[]) {
+    if (!next.length) return change(undefined)
+    change(group || next.length > 1 || groupOperator(next[0]) ? { [mode]: next } : next[0])
+  }
+
+  return <section className="condition-builder" aria-label="筛选条件">
+    <div className="condition-builder-header">
+      <h4>筛选条件</h4>
+      <p className="muted">分组相当于括号。同一层的条件共用一个连接词。</p>
+    </div>
+    <ConditionRows {...context} rows={rows} mode={mode} change={update}
+      changeMode={next => change({ [next]: rows })} />
+    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} />}
+  </section>
+}
+
+function ConditionJoin({ label, value, disabled, onChange }: {
+  label: string; value: GroupMode; disabled: boolean; onChange: (value: GroupMode) => void
+}) {
+  return <div className="condition-join">
+    <Select label={label} chevron aria-label={label} value={value} disabled={disabled}
+      onChange={event => onChange(event.target.value === 'any' ? 'any' : 'all')}>
+      <option value="all">AND</option><option value="any">OR</option>
+    </Select>
+  </div>
+}
+
+function ConditionRows({ rows, mode, change, changeMode, nested = false, ...context }: ConditionContext & {
+  rows: JsonObject[]
+  mode: GroupMode
+  change: (rows: JsonObject[]) => void
+  changeMode: (mode: GroupMode) => void
+  nested?: boolean
+}) {
+  function replace(index: number, row: JsonObject) {
+    change(rows.map((current, position) => position === index ? row : current))
+  }
+
+  function move(from: number, to: number) {
+    const next = rows.slice()
+    const [row] = next.splice(from, 1)
+    next.splice(to, 0, row)
+    change(next)
+  }
+
+  return <div className="condition-rows">
+    {rows.map((row, index) => {
+      const group = groupOperator(row)
+      const label = (group ? '分组 ' : '条件 ') + (index + 1)
+      const children = group ? arrayValue<JsonObject>(row[group]) : []
+      return <Fragment key={index}>
+        {index > 0 && <div className="condition-connector">
+          {index === 1
+            ? <ConditionJoin label={nested ? '组内关系' : '顶层条件关系'} value={mode}
+              disabled={context.readOnly} onChange={changeMode} />
+            : <span className="condition-connector-label">{groupConnectors[mode]}</span>}
+        </div>}
+        <div className="condition-row" role="group" aria-label={label}>
+          <div className="condition-row-header">
+            <h4>{label}</h4>
+            {!context.readOnly && <div className="condition-row-actions">
+              <OrderButtons name={label} index={index} length={rows.length} move={move} />
+              <Button className="icon-button" aria-label={'移除' + label} title={'移除' + label}
+                onClick={() => change(rows.filter((_, position) => position !== index))}><Trash2 size={15} aria-hidden="true" /></Button>
+            </div>}
+          </div>
+          {group ? <div className="condition-children">
+            <ConditionRows {...context} rows={children} mode={group} nested
+              change={next => replace(index, { [group]: next })}
+              changeMode={next => replace(index, { [next]: children })} />
+          </div> : <ConditionLeaf {...context} config={row} change={next => replace(index, next)} />}
+        </div>
+      </Fragment>
+    })}
+    {!context.readOnly && context.fields.length > 0 && <div className="actions condition-actions">
+      <AddButton onClick={() => change([...rows, newCondition()])}>{nested ? '添加组内条件' : '添加条件'}</AddButton>
+      <AddButton onClick={() => change([...rows, { all: [newCondition()] }])}>{nested ? '添加子分组' : '添加分组'}</AddButton>
+    </div>}
+  </div>
+}
+
+function useFieldValues(field: Field | undefined, selected: boolean, loadFieldValues?: FieldValueLoader) {
+  const [request, setRequest] = useState<{ id: string; load: FieldValueLoader; values?: unknown[]; error?: unknown }>()
+  const [revision, setRevision] = useState(0)
+  const fieldId = field?.fieldId
+  const local = field?.enum?.length ? field.enum : field?.type === 'boolean' ? [true, false] : undefined
+  const shouldLoad = selected && !local && !!fieldId && !!loadFieldValues
+  const active = shouldLoad && request?.id === fieldId && request?.load === loadFieldValues ? request : undefined
+
+  useEffect(() => {
+    if (!shouldLoad || !fieldId || !loadFieldValues) return
+    const controller = new AbortController()
+    setRequest({ id: fieldId, load: loadFieldValues })
+    loadFieldValues(fieldId, controller.signal).then(values => {
+      if (!controller.signal.aborted) setRequest({ id: fieldId, load: loadFieldValues, values })
+    }).catch(error => {
+      if (!controller.signal.aborted) setRequest({ id: fieldId, load: loadFieldValues, error })
+    })
+    return () => controller.abort()
+  }, [shouldLoad, fieldId, loadFieldValues, revision])
+
+  const values = local ?? active?.values ?? []
+  const choices = [...new Map(values.filter(value => ['string', 'number', 'boolean'].includes(typeof value))
+    .map(value => [JSON.stringify(value), value])).values()]
+  return { choices, loading: shouldLoad && !active?.values && !active?.error, error: active?.error, retry: () => setRevision(value => value + 1) }
+}
+
+function CandidateValue({ label, value, options, readOnly, change }: {
+  label: string; value: unknown; options: unknown[]; readOnly: boolean; change: (value: unknown) => void
+}) {
+  const selected = value === undefined || value === null ? '' : JSON.stringify(value)
+  return <Select label={label} chevron value={selected} disabled={readOnly || !options.length}
+    onChange={event => change(options.find(item => JSON.stringify(item) === event.target.value))}>
+    <option value="">请选择</option>
+    {selected && !options.some(item => JSON.stringify(item) === selected) && <option value={selected}>{candidateLabel(value)}（当前值）</option>}
+    {options.map(item => <option key={JSON.stringify(item)} value={JSON.stringify(item)}>{candidateLabel(item)}</option>)}
+  </Select>
+}
+
+function candidateLabel(value: unknown) {
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  return value === '' ? '空字符串' : String(value)
+}
+
+function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParameter = false, loadFieldValues }: ConditionContext & {
+  config: JsonObject; change: (value: JsonObject) => void
+}) {
+  const field = fields.find(candidate => candidate.fieldId === config.fieldId)
+  const operator = textValue(config.operator)
+  const membership = membershipOperator(operator)
+  const takesValue = !!operator && !emptyOperator(operator)
+  const comparisonFields = field ? fields.filter(candidate => candidate.type === field.type && candidate.fieldId !== field.fieldId) : []
+  const bindingChoices = allowParameter && !membership ? bindings.filter(binding => binding.fieldId === config.fieldId) : []
+  const rightField = typeof config.rightFieldId === 'string'
+  const hasParameter = typeof config.parameter === 'string'
+  const valueSource: ValueSource = config.valueSource === 'fieldValue' ? 'fieldValue' : 'fixedValue'
+  const valueMode = rightField ? 'field' : hasParameter ? 'parameter' : valueSource
+  const candidate = valueMode === 'fieldValue'
+  const fieldValues = useFieldValues(field, takesValue && candidate && !readOnly, loadFieldValues)
+  const list = arrayValue<unknown>(config.value)
+  const nextCandidate = fieldValues.choices.find(item => !list.some(value => JSON.stringify(value) === JSON.stringify(item)))
+  const base = { fieldId: config.fieldId, operator }
+
+  function changeOperator(next: string) {
+    const condition = { ...base, operator: next }
+    if (!next || emptyOperator(next)) return change(condition)
+    if (!membershipOperator(next) && rightField) return change({ ...condition, rightFieldId: config.rightFieldId })
+    if (!membershipOperator(next) && hasParameter) return change({ ...condition, parameter: config.parameter })
+    const previous = config.value
+    const value = membershipOperator(next) === membership ? previous
+      : membershipOperator(next) ? previous === undefined ? [] : [previous]
+      : list.length === 1 ? list[0] : undefined
+    change({ ...condition, value, valueSource })
+  }
+
+  function changeMode(next: string) {
+    if (next === 'field') return change({ ...base, rightFieldId: '' })
+    if (next === 'parameter') return change({ ...base, parameter: textValue(bindingChoices[0]?.name) })
+    change({ ...base, value: config.value, valueSource: next })
+  }
+
+  function setValue(value: unknown) {
+    change({ ...base, value, valueSource })
+  }
+
+  function operand(label: string, value: unknown, update: (value: unknown) => void) {
+    if (!field) return null
+    return candidate ? <CandidateValue label={label} value={value} options={fieldValues.choices} readOnly={readOnly} change={update} />
+      : <TypedValue label={label} chevron type={field.type} value={value} readOnly={readOnly} change={update} />
+  }
+
+  return <div className="fields condition-leaf">
+    <div className="condition-controls">
+      <FieldSelect label="筛选字段" chevron placeholder="选择字段" value={textValue(config.fieldId)} fields={fields} readOnly={readOnly} change={fieldId => {
+        const nextField = fields.find(item => item.fieldId === fieldId)
+        const nextOperator = operators(nextField).includes(operator) ? operator : nextField?.type === 'stringList' ? 'isNull' : 'eq'
+        change(emptyOperator(nextOperator) ? { fieldId, operator: nextOperator } : { fieldId, operator: nextOperator, valueSource })
+      }} />
+      <Select label="运算符" chevron value={operator} disabled={readOnly || !field} onChange={event => changeOperator(event.target.value)}>
+        <option value="">请选择</option>{operators(field).map(op => <option value={op} key={op}>{operationNames[op]}</option>)}
+      </Select>
+      {takesValue && <Select label="值来源" chevron value={valueMode} disabled={readOnly || !field}
+        onChange={event => changeMode(event.target.value)}>
+        <option value="fieldValue">字段值</option>
+        <option value="fixedValue">固定值</option>
+        <option value="field" disabled={membership || (!comparisonFields.length && !rightField)}>字段</option>
+        {(bindingChoices.length > 0 || hasParameter) && <option value="parameter">已绑定参数</option>}
+      </Select>}
+    </div>
+    {takesValue && !field && <Select label="比较值" chevron disabled><option>请先选择筛选字段</option></Select>}
+    {takesValue && field && rightField && <FieldSelect label="比较字段" chevron value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
+      change={rightFieldId => change({ ...base, rightFieldId })} />}
+    {takesValue && field && hasParameter && <Select label="比较参数" chevron value={textValue(config.parameter)} disabled={readOnly}
+      onChange={event => change({ ...base, parameter: event.target.value })}>
+      <option value="">请选择</option>
+      {!!config.parameter && !bindingChoices.some(binding => binding.name === config.parameter) && <option value={textValue(config.parameter)}>当前参数不可用</option>}
+      {bindingChoices.map(binding => <option key={textValue(binding.name)} value={textValue(binding.name)}>{textValue(binding.name)}</option>)}
+    </Select>}
+    {takesValue && field && !rightField && !hasParameter && <>
+      {candidate && !readOnly && <>
+        {fieldValues.loading && <Loading label="正在读取字段值" />}
+        <ErrorNotice error={fieldValues.error} retry={fieldValues.retry} />
+        {!fieldValues.loading && !fieldValues.error && !fieldValues.choices.length && <p className="muted">当前没有可选字段值。可切换到固定值。</p>}
+      </>}
+      {membership ? <div className="card-stack">
+        {list.map((entry, index) => <div className="actions condition-list-item" key={index}>
+          {operand((candidate ? '字段值 ' : '固定值 ') + (index + 1), entry, value => setValue(list.map((item, position) => position === index ? value : item)))}
+          {!readOnly && <RemoveButton name={'移除值 ' + (index + 1)} onClick={() => setValue(list.filter((_, position) => position !== index))} />}
+        </div>)}
+        {!readOnly && (!candidate || nextCandidate !== undefined) && <AddButton onClick={() => {
+          const initial = candidate ? nextCandidate : field.type === 'boolean' ? true : field.type === 'integer' ? 0 : ''
+          setValue([...list, initial])
+        }}>添加比较值</AddButton>}
+      </div> : operand('比较值', config.value, setValue)}
+    </>}
+  </div>
+}
+
+export function FieldSelect({ label, placeholder = '请选择', chevron, value, fields, readOnly, change }: {
+  label: string; placeholder?: string; chevron?: boolean; value: string; fields: Field[]; readOnly: boolean; change: (id: string) => void
+}) {
+  return <Select label={label} chevron={chevron} value={value} disabled={readOnly} onChange={e => change(e.target.value)}>
+    <option value="">{placeholder}</option>
+    {value && !fields.some(field => field.fieldId === value) && <option value={value}>{value}（当前不可用）</option>}
+    {fields.map(field => <option value={field.fieldId} key={field.fieldId}>{fieldName(field)}</option>)}
+  </Select>
+}
+
+export function ActionEditor({ value, fields, derived, style, change, readOnly }: {
+  value: unknown; fields: Field[]; derived: (Field & { allowedValues?: unknown[] })[]; style: boolean
+  change: (value: JsonObject) => void; readOnly: boolean
+}) {
+  const action = objectValue(value)
+  const type = textValue(action.type)
+  const actions = style ? [['setRowStyle', '高亮整行'], ['setCellStyle', '高亮单元格']]
+    : [['dropRow', '移除该行'], ['setField', '设置派生字段'], ['classify', '分类'], ['appendTag', '追加标签']]
+  const targets = style ? fields : derived.filter(field => type === 'classify' ? !!field.allowedValues?.length : type === 'appendTag' ? field.type === 'stringList' : true)
+  const target = derived.find(field => field.fieldId === action.fieldId)
+  return <div className="fields">
+    <Select label="动作类型" value={type} disabled={readOnly} onChange={e => {
+      change(style ? { type: e.target.value, style: { highlight: 'warning' } } : { type: e.target.value })
+    }}><option value="">请选择</option>{actions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</Select>
+    {type && !['dropRow', 'setRowStyle'].includes(type) && <FieldSelect label="目标字段" value={textValue(action.fieldId)}
+      fields={targets} readOnly={readOnly} change={fieldId => change({ ...action, fieldId, value: undefined })} />}
+    {style && type && <Select label="高亮级别" value={textValue(objectValue(action.style).highlight)} disabled={readOnly}
+      onChange={e => change({ ...action, style: { highlight: e.target.value } })}>
+      <option value="info">提示</option><option value="warning">警示</option><option value="critical">严重</option>
+    </Select>}
+    {!style && type && target && <TypedValue label={type === 'appendTag' ? '标签' : '设为'} type={type === 'appendTag' ? 'string' : target.type}
+      value={action.value} readOnly={readOnly} choices={target.allowedValues}
+      change={value => change({ ...action, value })} />}
+  </div>
+}
+
+export function ColumnEditor({ value, fields, change, readOnly }: {
+  value: unknown; fields: Field[]; change: (next: JsonObject[]) => void; readOnly: boolean
+}) {
+  const columns = arrayValue<JsonObject>(value)
+  function edit(index: number, column: JsonObject) { change(columns.map((current, i) => i === index ? column : current)) }
+  return <div className="fields">
+    <div className="inline-heading"><h3>展示列</h3>{!readOnly && <AddButton onClick={() => {
+      const field = fields.find(option => !columns.some(column => column.fieldId === option.fieldId))
+      if (field) change([...columns, { fieldId: field.fieldId, label: fieldName(field), visible: true }])
+    }}>添加展示列</AddButton>}</div>
+    {!columns.length && <Empty>还没有配置展示列。</Empty>}
+    {columns.map((column, index) => <div className="editor-item" key={index}>
+      <div className="inline-heading"><h4>{textValue(column.label) || '列 ' + (index + 1)}</h4>{!readOnly && <div className="actions">
+        <OrderButtons name={textValue(column.label) || '列'} index={index} length={columns.length} move={(from, to) => {
+          const next = [...columns]; const [item] = next.splice(from, 1); next.splice(to, 0, item); change(next)
+        }} /><RemoveButton name="移除展示列" onClick={() => change(columns.filter((_, i) => i !== index))} /></div>}</div>
+      <div className="field-grid">
+        <FieldSelect label="来源字段" value={textValue(column.fieldId)} fields={fields} readOnly={readOnly}
+          change={fieldId => edit(index, { ...column, fieldId })} />
+        <TextInput label="列标题" value={textValue(column.label)} readOnly={readOnly} onChange={e => edit(index, { ...column, label: e.target.value })} />
+      </div>
+      <label className="check"><input type="checkbox" checked={column.visible === true} disabled={readOnly}
+        onChange={e => edit(index, { ...column, visible: e.target.checked })} />显示此列</label>
+    </div>)}
+  </div>
+}
+
+const dataTypes = [['string','文本'],['integer','整数'],['decimal','小数'],['boolean','布尔值'],['date','日期'],['timestamp','时间戳'],['stringList','标签列表']]
+export function ParameterEditor({ value, fields, scopeKey, change, readOnly }: {
+  value: unknown; fields?: Field[]; scopeKey?: 'sceneCodes' | 'sectionCodes'; change: (value: JsonObject[]) => void; readOnly: boolean
+}) {
+  const entries = arrayValue<JsonObject>(value)
+  return <div className="fields">
+    <div className="inline-heading"><h3>{fields ? '业务参数绑定' : '对外参数声明'}</h3>
+      {!readOnly && <AddButton onClick={() => change([...entries, { name: '', type: 'string', required: false, ...(fields ? { fieldId: '', operator: 'eq' } : {}) }])}>添加参数</AddButton>}</div>
+    {entries.map((entry, index) => {
+      const update = (next: JsonObject) => change(entries.map((item, i) => index === i ? next : item))
+      const field = fields?.find(field => field.fieldId === entry.fieldId)
+      const type = textValue(entry.type) || 'string'
+      const ordered = ['date','timestamp','integer','decimal'].includes(type)
+      const enumeration = arrayValue<unknown>(entry.enum)
+      return <div key={index} className="editor-item">
+        <div className="inline-heading"><h4>{textValue(entry.name) || '参数 ' + (index + 1)}</h4>
+          {!readOnly && <RemoveButton name="删除参数" onClick={() => change(entries.filter((_, i) => i !== index))} />}</div>
+        <div className="field-grid">
+          <TextInput label="参数名称" value={textValue(entry.name)} readOnly={readOnly} onChange={e => update({ ...entry, name: e.target.value })} />
+          <Select label="参数类型" value={type} disabled={readOnly} onChange={e => update({ ...entry, type: e.target.value, default: undefined, min: undefined, max: undefined, enum: undefined })}>
+            {dataTypes.filter(([id]) => id !== 'stringList').map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </Select>
+        </div>
+        {fields && <div className="field-grid">
+          <FieldSelect label="绑定字段" value={textValue(entry.fieldId)} fields={fields} readOnly={readOnly}
+            change={fieldId => update({ ...entry, fieldId, operator: 'eq' })} />
+          <Select label="绑定运算" value={textValue(entry.operator)} disabled={readOnly}
+            onChange={e => update({ ...entry, operator: e.target.value })}>
+            {operators(field).filter(parameterOperator).map(value => <option key={value} value={value}>{operationNames[value]}</option>)}
+          </Select>
+          {(field?.type === 'timestamp' && type === 'date' || !!entry.transform) && <Select label="转换方式" value={textValue(entry.transform)} disabled={readOnly}
+            onChange={e => update({ ...entry, transform: e.target.value || undefined })}>
+            <option value="">原值</option><option value="dateStartOfDay">业务日零点</option>
+          </Select>}
+        </div>}
+        <label className="check"><input type="checkbox" checked={entry.required === true} disabled={readOnly}
+          onChange={e => update({ ...entry, required: e.target.checked })} />必填参数</label>
+        <div className="field-grid">
+          <TypedValue label="默认值" type={type} value={entry.default} readOnly={readOnly} change={value => update({ ...entry, default: value === '' ? undefined : value })} />
+          {ordered && <>
+            <TypedValue label="下限" type={type} value={entry.min} readOnly={readOnly} change={value => update({ ...entry, min: value === '' ? undefined : value })} />
+            <TypedValue label="上限" type={type} value={entry.max} readOnly={readOnly} change={value => update({ ...entry, max: value === '' ? undefined : value })} />
+          </>}
+        </div>
+        {enumeration.map((value, i) => <div className="actions" key={i}>
+          <TypedValue label={'枚举值 ' + (i + 1)} type={type} value={value} readOnly={readOnly}
+            change={value => update({ ...entry, enum: enumeration.map((old, k) => k === i ? value : old) })} />
+          {!readOnly && <RemoveButton name="移除枚举值" onClick={() => update({ ...entry, enum: enumeration.filter((_, k) => k !== i) })} />}
+        </div>)}
+        {!readOnly && <AddButton onClick={() => update({ ...entry, enum: [...enumeration, type === 'integer' ? 0 : type === 'boolean' ? true : ''] })}>添加枚举值</AddButton>}
+        {scopeKey && <TextInput label={scopeKey === 'sceneCodes' ? '适用场景编码' : '适用章节编码'} hint="多个编码用逗号分隔，留空适用全部"
+          value={arrayValue<string>(entry[scopeKey]).join(',')} readOnly={readOnly}
+          onChange={e => update({ ...entry, [scopeKey]: e.target.value.split(',') })}
+          onBlur={e => update({ ...entry, [scopeKey]: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
+      </div>
+    })}
+  </div>
+}
+
+export function DerivedFieldEditor({ value, change, readOnly }: {
+  value: unknown; change: (value: JsonObject[]) => void; readOnly: boolean
+}) {
+  const fields = arrayValue<JsonObject>(value)
+  return <div className="fields">
+    <div className="inline-heading"><h3>派生字段</h3>{!readOnly && <AddButton onClick={() => change([...fields, {
+      fieldId: 'derived_' + crypto.randomUUID().slice(0, 8), alias: '', type: 'string', default: '',
+    }])}>添加派生字段</AddButton>}</div>
+    {fields.map((field, index) => {
+      const update = (next: JsonObject) => change(fields.map((item, i) => i === index ? next : item))
+      const type = textValue(field.type)
+      return <div key={textValue(field.fieldId) || index} className="editor-item">
+        <div className="inline-heading"><code>{textValue(field.fieldId)}</code>{!readOnly && <RemoveButton name="移除派生字段" onClick={() => change(fields.filter((_, i) => i !== index))} />}</div>
+        <div className="field-grid">
+          <TextInput label="字段别名" value={textValue(field.alias)} readOnly={readOnly} onChange={e => update({ ...field, alias: e.target.value })} />
+          <Select label="字段类型" value={type} disabled={readOnly} onChange={e => {
+            const next = e.target.value
+            update({ ...field, type: next, default: next === 'stringList' ? [] : next === 'integer' ? 0 : next === 'boolean' ? false : '', allowedValues: undefined })
+          }}>{dataTypes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</Select>
+        </div>
+        <TypedValue label="默认值" type={type} value={field.default} readOnly={readOnly} change={value => update({ ...field, default: value })} />
+        {type === 'string' && <TextInput label="可选分类值" hint="多个值用逗号分隔"
+          value={arrayValue<string>(field.allowedValues).join(',')} readOnly={readOnly}
+          onChange={e => update({ ...field, allowedValues: e.target.value.split(',') })}
+          onBlur={e => update({ ...field, allowedValues: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
+      </div>
+    })}
+  </div>
+}
+
+export function ConstraintEditor({ value, parameters, change, readOnly }: {
+  value: unknown; parameters: JsonObject[]; change: (constraints: JsonObject[]) => void; readOnly: boolean
+}) {
+  const rules = arrayValue<JsonObject>(value)
+  const names = parameters.map(parameter => textValue(parameter.name)).filter(Boolean)
+  return <div className="fields">
+    <div className="inline-heading"><h3>参数间约束</h3>{!readOnly && names.length > 1 &&
+      <AddButton onClick={() => change([...rules, { left: names[0], operator: 'lt', right: names[1] }])}>添加约束</AddButton>}</div>
+    {rules.map((constraint, index) => <div key={index} className="editor-item">
+      <div className="field-grid">{(['left', 'right'] as const).map((side, i) => {
+        const current = textValue(constraint[side])
+        return <Select key={side} label={i === 0 ? '较小的参数' : '较大的参数'} value={current} disabled={readOnly}
+          onChange={e => change(rules.map((rule,k) => index === k ? { ...rule, [side]: e.target.value } : rule))}>
+          <option value="">请选择</option>{current && !names.includes(current) && <option value={current}>{current}（当前不可用）</option>}
+          {names.map((name, i) => <option key={i} value={name}>{name}</option>)}
+        </Select>
+      })}</div>
+      {!readOnly && <RemoveButton name="删除参数约束" onClick={() => change(rules.filter((_, i) => i !== index))} />}
+    </div>)}
+  </div>
+}
