@@ -18,7 +18,15 @@ func allowed(ids []string, id string) bool {
 }
 
 func conditionFields(condition Condition) []string {
+	return activeConditionFields(condition, nil)
+}
+
+// A nil parameter map includes all declared operands for permission checks.
+func activeConditionFields(condition Condition, params map[string]any) []string {
 	if condition.FieldID != "" {
+		if _, active := params[condition.Parameter]; condition.Parameter != "" && params != nil && !active {
+			return nil
+		}
 		if condition.RightFieldID != "" {
 			return []string{condition.FieldID, condition.RightFieldID}
 		}
@@ -27,7 +35,7 @@ func conditionFields(condition Condition) []string {
 	var refs []string
 	for _, group := range [][]Condition{condition.All, condition.Any} {
 		for _, child := range group {
-			refs = append(refs, conditionFields(child)...)
+			refs = append(refs, activeConditionFields(child, params)...)
 		}
 	}
 	return refs
@@ -87,6 +95,64 @@ func project(cfg Config, table Table, opts Options) accessProjection {
 		projection.visible[field.ID] = true
 	}
 	return projection
+}
+
+type SourceProjection struct {
+	fieldIDs map[string]bool
+}
+
+// SelectSourceFields selects physical columns after CheckQuery has validated
+// the complete configuration, grants and parameters. Use these same fields for
+// both the SQL SELECT and the engine's per-row contract checks.
+func SelectSourceFields(cfg Config, table Table, opts Options, appliedParams map[string]any) SourceProjection {
+	p := project(cfg, table, opts)
+	required := make(map[string]bool, len(table.Fields))
+	required[table.OrganizationFieldID] = true
+	for _, id := range table.SortKeyFieldIDs {
+		required[id] = true
+	}
+	for _, column := range p.columns {
+		for id := range p.dependencies[column.FieldID] {
+			required[id] = true
+		}
+	}
+	for _, id := range filterFields(cfg, appliedParams) {
+		required[id] = true
+	}
+	for _, rule := range cfg.LogicRules {
+		if rule.Enabled {
+			for _, id := range rule.ReferencedFields() {
+				required[id] = true
+			}
+		}
+	}
+	for _, rule := range cfg.StyleRules {
+		if rule.Enabled && p.canShowRule(rule) && p.visibleStyleTarget(rule.Action) {
+			for _, id := range rule.ReferencedFields() {
+				required[id] = true
+			}
+		}
+	}
+	return SourceProjection{fieldIDs: required}
+}
+
+func (p accessProjection) visibleStyleTarget(action Action) bool {
+	return action.Type == "setRowStyle" || p.visible[action.FieldID]
+}
+
+// Fields resolves trusted column names from the complete registration in catalogue order.
+// The zero value preserves full-row validation for other sources.
+func (p SourceProjection) Fields(table Table) []Field {
+	if p.fieldIDs == nil {
+		return table.Fields
+	}
+	fields := make([]Field, 0, len(p.fieldIDs))
+	for _, field := range table.Fields {
+		if p.fieldIDs[field.ID] {
+			fields = append(fields, field)
+		}
+	}
+	return fields
 }
 
 func (projection accessProjection) canRead(id string) bool {
@@ -232,4 +298,13 @@ func serializeCondition(condition Condition, fields map[string]Field) map[string
 		output = append(output, serializeCondition(child, fields))
 	}
 	return map[string]any{group: output}
+}
+
+// ReferencedFields includes the operands and action target of this rule.
+func (rule Rule) ReferencedFields() []string {
+	fields := conditionFields(rule.Condition)
+	if rule.Action.FieldID != "" {
+		fields = append(fields, rule.Action.FieldID)
+	}
+	return fields
 }

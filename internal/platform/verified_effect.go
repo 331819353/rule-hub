@@ -74,26 +74,21 @@ func publishedEffectScope(rq *request, selected engine.Config, binding registere
 	return budgetEffectScope(rq, binding, access, profile), profile != nil
 }
 
-type budgetScriptRow struct {
-	Period  string `json:"period"`
-	Channel string `json:"channel"`
-	Actual  string `json:"actualCents"`
-	Budget  string `json:"budgetCents"`
-	Through string `json:"through"`
-}
+type budgetScriptRow = dbconnection.OracleBudgetRow
 
 type budgetScriptDataset struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Unit         string            `json:"unit,omitempty"`
-	Grain        string            `json:"grain"`
-	Rule         body              `json:"rule,omitempty"`
-	Design       string            `json:"design,omitempty"`
-	Rows         []budgetScriptRow `json:"rows"`
-	expected     []dbconnection.BudgetAggregate
-	partial      bool
-	topicSection string
-	cacheScope   string
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Unit            string            `json:"unit,omitempty"`
+	Grain           string            `json:"grain"`
+	Rule            body              `json:"rule,omitempty"`
+	Design          string            `json:"design,omitempty"`
+	Rows            []budgetScriptRow `json:"rows"`
+	expected        []dbconnection.BudgetAggregate
+	partial         bool
+	topicSection    string
+	cacheScope      string
+	frozenGapColors *bool
 }
 
 type budgetScriptResult struct {
@@ -153,7 +148,9 @@ func budgetCents(value any) (string, bool) {
 }
 
 func budgetSampleInvalid() *problem {
-	return issue(422, "CALCULATION_SAMPLE_INVALID", "样本含缺失或不受支持的金额、日期或渠道，无法核对预实差", "")
+	p := issue(422, "CALCULATION_SAMPLE_INVALID", "样本含缺失或不受支持的金额、日期或渠道，无法核对预实差", "")
+	p.Details = body{"responsibility": "business"}
+	return p
 }
 
 func (s *Server) prepareBudgetScript(rq *request, sample effectSample, id, unit string, rule body) (*budgetScriptDataset, error) {
@@ -169,17 +166,19 @@ func (s *Server) prepareBudgetScript(rq *request, sample effectSample, id, unit 
 		result.cacheScope = fingerprint([]string{rq.tenant.ID, rq.account.user, rq.account.issuer,
 			strconv.FormatBool(rq.admin()), sample.scope, sample.budgetShape})
 	}
-	err = s.recalculateBudgetBatches(rq, sample, keys, func(groups []dbconnection.BudgetAggregate) error {
-		result.expected = append(result.expected, groups...)
+	totals := budgetTotals{}
+	err = s.recalculateBudgetBatches(rq, sample, keys, result.Rows, func(groups []dbconnection.BudgetAggregate) error {
+		totals.merge(groups)
 		return nil
 	})
+	result.expected = totals.groups()
 	return result, err
 }
 
 func budgetScriptInput(sample effectSample, id string) (*budgetScriptDataset, [][]any, error) {
 	profile := sample.budget
 	result := &budgetScriptDataset{
-		ID: id, Name: sample.name, Grain: "day", partial: sample.Truncated || sample.ScanLimited,
+		ID: id, Name: sample.name, Grain: "day", frozenGapColors: sample.budgetColors, partial: sample.Truncated || sample.ScanLimited,
 		Rows: make([]budgetScriptRow, 0, len(sample.Rows)),
 	}
 	periodFormat := time.DateOnly
@@ -197,7 +196,7 @@ func budgetScriptInput(sample effectSample, id string) (*budgetScriptDataset, []
 		if period == "" || strings.TrimSpace(channel) == "" || !actualOK || !budgetOK || (throughValue != nil && through == "") {
 			return nil, nil, budgetSampleInvalid()
 		}
-		result.Rows = append(result.Rows, budgetScriptRow{period, channel, actual, budget, through})
+		result.Rows = append(result.Rows, budgetScriptRow{Period: period, Channel: channel, Actual: actual, Budget: budget, Through: through})
 		keys = append(keys, source.SourceKey)
 	}
 	return result, keys, nil
@@ -214,25 +213,25 @@ func budgetCalendarLabel(value any, format string) string {
 	return ""
 }
 
-func (s *Server) recalculateBudgetBatches(rq *request, sample effectSample, keys [][]any, visit func([]dbconnection.BudgetAggregate) error) error {
+func (s *Server) recalculateBudgetBatches(rq *request, sample effectSample, keys [][]any, observed []budgetScriptRow, visit func([]dbconnection.BudgetAggregate) error) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	binding, _ := s.resolveTable(rq.tenant, sample.table.ID)
-	settings, password, err := s.localResultCredentials(rq, sample.table.SourceID)
+	target, password, err := s.localResultCredentials(rq, sample.table.SourceID)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), 5*time.Second)
 	defer cancel()
 	started := time.Now()
-	err = dbconnection.RecalculateOracleBudgetBatches(ctx, settings, password, binding.Registration.Relation,
-		sample.table, sample.access.Organizations, sample.budget.columns, keys, visit)
+	err = target.RecalculateOracleBudgetBatches(ctx, password, binding.Registration.Relation,
+		sample.table, sample.access.Organizations, sample.budget.columns, keys, observed, visit)
 	if timing, ok := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming); ok {
 		timing.oracle += time.Since(started)
 	}
 	if errors.Is(err, dbconnection.ErrOracleBudgetSample) {
-		return issue(409, "CALCULATION_SOURCE_CHANGED", "Oracle 数据与本次计算范围无法对应，请检查数据并重试", "")
+		return issue(409, "CALCULATION_SOURCE_CHANGED", "两次读取的 Oracle 明细无法对应，本次核对未完成", "")
 	}
 	if err != nil {
 		return resultSourceError(ctx, err)
@@ -266,6 +265,9 @@ func verifyBudgetScript(input []*budgetScriptDataset, result budgetScriptResult)
 }
 
 func presentBudgetDataset(dataset *budgetScriptDataset, views []string, gapColors bool) verifiedBudgetDataset {
+	if dataset.frozenGapColors != nil {
+		gapColors = *dataset.frozenGapColors
+	}
 	groups := slices.Clone(dataset.expected)
 	slices.SortFunc(groups, func(a, b dbconnection.BudgetAggregate) int {
 		if a.Period != b.Period {
@@ -279,6 +281,19 @@ func presentBudgetDataset(dataset *budgetScriptDataset, views []string, gapColor
 	}
 }
 
+// Both tabs use the same authorized groups. When the rule specifies its
+// views, use them even if the calculation service supplied default views.
+func (dataset *verifiedBudgetDataset) setRulePreviewConclusions(views []string) {
+	if len(views) > 0 {
+		dataset.Views = views
+	}
+	observations := budgetConclusions(dataset.Groups, dataset.Views)
+	dataset.Conclusions = make([]body, 0, len(observations))
+	for _, observation := range observations {
+		dataset.Conclusions = append(dataset.Conclusions, budgetObservation(observation, dataset.GapColors))
+	}
+}
+
 func oracleOnlyBudgetPreview(title string, datasets []*budgetScriptDataset) *ruleAgentPreview {
 	verified := &verifiedBudgetEffect{Datasets: make([]verifiedBudgetDataset, 0, len(datasets))}
 	for _, dataset := range datasets {
@@ -286,8 +301,7 @@ func oracleOnlyBudgetPreview(title string, datasets []*budgetScriptDataset) *rul
 		observations := budgetConclusions(result.Groups, result.Views)
 		if len(observations) > 0 {
 			observation := observations[0]
-			summary, evidence := packageConclusionEvidence(observation)
-			result.Conclusions = []body{{"kind": observation["kind"], "summary": summary, "evidence": evidence}}
+			result.Conclusions = []body{budgetObservation(observation, result.GapColors)}
 		}
 		verified.Datasets = append(verified.Datasets, result)
 	}

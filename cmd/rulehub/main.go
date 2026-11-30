@@ -34,8 +34,9 @@ func run() error {
 	defer stop()
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" {
-		return errors.New("set RULEHUB_LOCAL_MODE=1 for the local synthetic environment")
+	publicOrigin := strings.TrimSuffix(os.Getenv("RULEHUB_PUBLIC_ORIGIN"), "/")
+	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" && publicOrigin == "" {
+		return errors.New("configure RULEHUB_PUBLIC_ORIGIN or set RULEHUB_LOCAL_MODE=1 for local use")
 	}
 	dbURL := os.Getenv("RULEHUB_DATABASE_URL")
 	if dbURL == "" {
@@ -79,6 +80,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := api.ConfigureIngress(publicOrigin, os.Getenv("RULEHUB_TRUSTED_PROXIES")); err != nil {
+		return err
+	}
+	if err := api.ConfigureAgentLimits(os.Getenv("RULEHUB_AGENT_REQUESTS_PER_MINUTE"), os.Getenv("RULEHUB_AGENT_MAX_CONCURRENT")); err != nil {
+		return err
+	}
 	api.ConfigureIAMAdministrator(os.Getenv("HAIER_IAM_ADMIN_ACCOUNT"))
 	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
 		return err
@@ -111,9 +118,11 @@ func run() error {
 		dist = "frontend/dist"
 	}
 	static := http.FileServer(http.Dir(dist))
-	mux.Handle("/assets/", static)
-	mux.Handle("/favicon.svg", static)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, filepath.Join(dist, "index.html")) })
+	frontend := http.NewServeMux()
+	frontend.Handle("/assets/", static)
+	frontend.Handle("/favicon.svg", static)
+	frontend.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, filepath.Join(dist, "index.html")) })
+	mux.Handle("/", api.FrontendHandler(frontend))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -121,7 +130,8 @@ func run() error {
 		defer stop()
 		_ = server.Shutdown(shutdown)
 	}()
-	slog.Info("local ticket workspace ready", "address", listener.Addr().String())
+	api.StartAgentWorkers(ctx)
+	slog.Info("Rule Hub ready", "address", listener.Addr().String())
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -171,7 +181,11 @@ func localHaierIAM(port string) (*haieriam.Client, error) {
 		config.AccountPath = "userName"
 	}
 	if config.RedirectURI == "" {
-		config.RedirectURI = "http://" + net.JoinHostPort("127.0.0.1", port) + platform.HaierCallbackPath
+		origin := strings.TrimSuffix(os.Getenv("RULEHUB_PUBLIC_ORIGIN"), "/")
+		if origin == "" {
+			origin = "http://" + net.JoinHostPort("127.0.0.1", port)
+		}
+		config.RedirectURI = origin + platform.HaierCallbackPath
 	}
 	callback, err := url.Parse(config.RedirectURI)
 	if err != nil || callback.Path != platform.HaierCallbackPath {

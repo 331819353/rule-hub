@@ -23,8 +23,15 @@ CREATE TABLE IF NOT EXISTS rulehub_sessions (
 ALTER TABLE rulehub_sessions ADD COLUMN IF NOT EXISTS login_issuer text NOT NULL DEFAULT 'rulehub-local';
 ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS display_name text NOT NULL DEFAULT '';
 ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS disabled boolean NOT NULL DEFAULT false;
-ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS platform_admin boolean NOT NULL DEFAULT false;
-UPDATE rulehub_local_identities SET platform_admin = true WHERE user_id = 'user_support_a' AND NOT platform_admin;
+-- Grant the legacy bootstrap role only when upgrading a schema that predates roles.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'rulehub_local_identities'::regclass
+                   AND attname = 'platform_admin' AND NOT attisdropped) THEN
+        ALTER TABLE rulehub_local_identities ADD COLUMN platform_admin boolean NOT NULL DEFAULT false;
+        UPDATE rulehub_local_identities SET platform_admin = true WHERE user_id = 'user_support_a';
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS rulehub_iam_login_states (
     state_hash text PRIMARY KEY,
@@ -44,6 +51,9 @@ CREATE TABLE IF NOT EXISTS rulehub_api_keys (
     revoked_at timestamptz
 );
 
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS bindings jsonb;
+
 CREATE TABLE IF NOT EXISTS rulehub_api_key_calls (
     request_id text PRIMARY KEY,
     key_id text NOT NULL REFERENCES rulehub_api_keys(key_id),
@@ -60,6 +70,7 @@ CREATE TABLE IF NOT EXISTS rulehub_api_key_calls (
 
 CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_key_time
     ON rulehub_api_key_calls (key_id, called_at DESC, request_id DESC);
+CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_time ON rulehub_api_key_calls (called_at DESC);
 
 CREATE TABLE IF NOT EXISTS rulehub_token_lookup (
     digest text PRIMARY KEY,
@@ -146,3 +157,43 @@ BEGIN
         );
     END IF;
 END $$;
+
+CREATE TABLE IF NOT EXISTS rulehub_agent_windows (
+  key_id text PRIMARY KEY REFERENCES rulehub_api_keys(key_id) ON DELETE CASCADE,
+  window_start timestamptz NOT NULL DEFAULT now(),
+  calls integer NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS rulehub_agent_leases (
+  lease_id text PRIMARY KEY,
+  key_id text NOT NULL REFERENCES rulehub_api_keys(key_id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rulehub_agent_leases_key ON rulehub_agent_leases(key_id, expires_at);
+CREATE TABLE IF NOT EXISTS rulehub_agent_executions (
+  execution_id text PRIMARY KEY,
+  key_id text NOT NULL REFERENCES rulehub_api_keys(key_id) ON DELETE CASCADE,
+  scope_id text NOT NULL, topic_code text NOT NULL, service_kind text NOT NULL,
+  service_code text NOT NULL, service_version integer NOT NULL,
+  authorization_digest text NOT NULL, dependencies jsonb NOT NULL, result jsonb NOT NULL,
+  expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours'
+);
+CREATE INDEX IF NOT EXISTS rulehub_agent_execution_expiry ON rulehub_agent_executions(expires_at);
+
+CREATE TABLE IF NOT EXISTS rulehub_agent_jobs (
+  job_id text PRIMARY KEY, key_id text NOT NULL REFERENCES rulehub_api_keys(key_id) ON DELETE CASCADE,
+  scope_id text NOT NULL, topic_code text NOT NULL, operation text NOT NULL, service_version integer NOT NULL,
+  service_code text NOT NULL, payload jsonb NOT NULL, payload_digest text NOT NULL, status text NOT NULL DEFAULT 'queued',
+  idempotency_key text, attempt_id text, execution_id text, error_code text,
+  available_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours',
+  UNIQUE(key_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS rulehub_agent_jobs_available ON rulehub_agent_jobs(available_at) WHERE status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS rulehub_agent_jobs_expiry ON rulehub_agent_jobs(expires_at);
+
+CREATE TABLE IF NOT EXISTS rulehub_audit_events (
+  event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  scope_id text NOT NULL, request_id text NOT NULL, actor text NOT NULL,
+  action text NOT NULL, object_code text NOT NULL, occurred_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rulehub_audit_events_scope ON rulehub_audit_events(scope_id, occurred_at DESC, event_id DESC);
+CREATE INDEX IF NOT EXISTS rulehub_audit_events_request ON rulehub_audit_events(request_id);

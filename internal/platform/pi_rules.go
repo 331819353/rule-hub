@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ const piInputLimit = 512 << 10
 const piOutputLimit = 128 << 10
 const rulePreviewSampleSize = 50
 const piCallBudget = 52 * time.Second
+const piTopicReportBudget = 100 * time.Second
 const piRetryDelay = 300 * time.Millisecond
 const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 
@@ -46,7 +48,6 @@ func (s *Server) ConfigurePiAgent(endpoint, token string) error {
 		return errors.New("RULEHUB_PI_URL and RULEHUB_PI_TOKEN must identify the configured Pi service")
 	}
 	s.piAgent = &piAgentClient{endpoint: strings.TrimRight(u.String(), "/"), token: token, http: http.Client{
-		Timeout:       piCallBudget,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 	return nil
@@ -60,7 +61,13 @@ func (client *piAgentClient) run(ctx context.Context, operation string, input an
 	if len(encoded) > piInputLimit {
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
-	ctx, cancel := context.WithTimeout(ctx, piCallBudget)
+	budget := piCallBudget
+	if operation == "topic-conclusion" {
+		// Drafting, repairing evidence references, and reviewing the final
+		// report share the remaining budget of the enclosing preview or query.
+		budget = piTopicReportBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
@@ -265,6 +272,21 @@ func (drafts ruleDrafts) fingerprint() string {
 	return fingerprint(ruleDrafts{append([]engine.AgentRule{}, drafts.Logic...), append([]engine.AgentRule{}, drafts.Style...)})
 }
 
+func (drafts ruleDrafts) forOptimization() ruleDrafts {
+	ordered := func(group []engine.AgentRule) []engine.AgentRule {
+		active := make([]engine.AgentRule, 0, len(group))
+		for _, rule := range group {
+			if rule.Enabled {
+				active = append(active, rule)
+			}
+		}
+		// Imported and older drafts may still carry distinct numeric priorities.
+		slices.SortStableFunc(active, func(a, b engine.AgentRule) int { return cmp.Compare(b.Weight, a.Weight) })
+		return active
+	}
+	return ruleDrafts{Logic: ordered(drafts.Logic), Style: ordered(drafts.Style)}
+}
+
 func currentRuleOptimization(result engine.RuleOptimization, logic, style []engine.AgentRule) bool {
 	return result.DraftFingerprint == (ruleDrafts{logic, style}).fingerprint() && engine.ValidateRuleOptimization(result, logic, style)
 }
@@ -403,10 +425,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 }
 
 func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts) (any, int, error) {
-	active := func(group []engine.AgentRule) []engine.AgentRule {
-		return slices.DeleteFunc(append([]engine.AgentRule{}, group...), func(rule engine.AgentRule) bool { return !rule.Enabled })
-	}
-	sent := ruleDrafts{active(drafts.Logic), active(drafts.Style)}
+	sent := drafts.forOptimization()
 	if len(sent.Logic)+len(sent.Style) == 0 {
 		return nil, 0, invalid("请至少填写一条规则草稿", "/drafts")
 	}
@@ -455,25 +474,39 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 }
 
 func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
-	if !input.SampleOnly && (input.Optimization == nil ||
-		!currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)) {
-		return nil, 0, invalid("请先润色当前规则草稿并处理冲突", "/optimization")
-	}
 	datasetID := input.DatasetID
 	if datasetID == "" && len(cfg.Datasets) > 0 {
 		datasetID = cfg.Datasets[0].DatasetID
 	}
 	scopeID := rulePreviewScope(cfg, datasetID)
 	var rule body
-	if !input.SampleOnly {
+	if input.Optimization != nil {
+		if !currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style) {
+			return nil, 0, invalid("润色结果对应的草稿已变化，请刷新预览", "/optimization")
+		}
 		if input.Optimization.HasConflictForDataset(scopeID, input.Drafts.Logic, input.Drafts.Style) {
 			return nil, 0, invalid("请先处理适用于该数据集的冲突", "/optimization")
 		}
 		rule = effectRule(*input.Optimization, scopeID)
+	} else {
+		input.SampleOnly = true
 	}
+	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
 	sample, err := s.collectEffectSample(rq, cfg, datasetID, rulePreviewSampleSize)
 	if err != nil {
 		return nil, 0, err
+	}
+	plan, compileErr := compileDatasetPlan(cfg, datasetID, sample.Columns, sample.table, sample.budget)
+	if compileErr == nil && plan != nil {
+		if err := sample.applyPlan(plan); err != nil {
+			return nil, 0, err
+		}
+		if len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
+			input.SampleOnly = false
+		}
+	} else if compileErr != nil && sample.budget != nil {
+		// A generic budget sum cannot verify an instruction that did not compile.
+		input.SampleOnly = true
 	}
 	design := rulePreviewAnalysis(cfg, scene.Config)
 	cacheScope := fingerprint([]string{"draft", kind, scene.Code, strconv.Itoa(scene.DraftRevision)})
@@ -486,9 +519,8 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 	if result.Fallback != nil {
 		return result, 200, nil
 	}
-	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
-		config: effectCardConfig(cfg, design), scope: sample.scope}
+		config: planCardConfig(effectCardConfig(cfg, design), plan), scope: sample.scope}
 	if err := s.saveDraftEffectCard(rq, kind, scene, key, sample, result.ruleEffectCard); err != nil {
 		return nil, 0, err
 	}

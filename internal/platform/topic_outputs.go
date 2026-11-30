@@ -99,6 +99,12 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 	proposed.Resources["topics"][topicCode] = &object{Code: topicCode, CurrentVersion: &target.Version, Versions: map[int]*version{target.Version: target}}
 	candidate := *rq
 	candidate.tenant = &proposed
+	if target.Manifest == nil {
+		target.Manifest, err = buildReleaseManifest(&proposed, []reference{{"topics", topicCode, target.Version}})
+		if err != nil {
+			return nil, err
+		}
+	}
 	outputs := map[string]json.RawMessage{}
 	for _, kind := range topicOutputKinds {
 		cfg := serviceConfig{Name: topic.Name + " · " + topicOutputLabel(kind), Description: topic.Description, Topic: topicCode, Version: target.Version, ManagedByTopic: true}
@@ -175,7 +181,7 @@ func applyTopicOutputs(t *tenantState, code string, release *version, outputs ma
 			service.OwnerID = topic.OwnerID
 		}
 		if service.Versions[release.Version] == nil {
-			service.Versions[release.Version] = &version{Version: release.Version, Config: raw, ChangeNote: release.ChangeNote, By: release.By, At: release.At}
+			service.Versions[release.Version] = &version{Version: release.Version, Config: raw, Manifest: release.Manifest, ChangeNote: release.ChangeNote, By: release.By, ByAccount: release.ByAccount, ByName: release.ByName, At: release.At}
 		}
 		service.CurrentVersion = &release.Version
 		service.Config = service.Versions[release.Version].Config

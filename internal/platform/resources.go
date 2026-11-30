@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -44,9 +45,10 @@ type ruleBinding struct {
 	FollowCurrent     bool     `json:"followCurrent,omitempty"`
 }
 type publicSection struct {
-	Code     string          `json:"sectionCode"`
-	Fields   []string        `json:"publicFieldIds"`
-	Datasets []publicDataset `json:"datasets,omitempty"`
+	DetailDatasets []publicDataset `json:"detailDatasets,omitempty"`
+	Code           string          `json:"sectionCode"`
+	Fields         []string        `json:"publicFieldIds"`
+	Datasets       []publicDataset `json:"datasets,omitempty"`
 }
 type publicDataset struct {
 	DatasetID string   `json:"datasetId"`
@@ -157,7 +159,16 @@ func versionStatus(o *object, v *version) string {
 	return "historical"
 }
 func versionView(o *object, v *version) body {
-	view := body{"code": o.Code, "version": v.Version, "status": versionStatus(o, v), "config": v.Config, "publishedAt": v.At, "publishedBy": v.By, "changeNote": v.ChangeNote, "restoredFromVersion": v.Restored, "dependencies": []any{}}
+	view := body{"code": o.Code, "version": v.Version, "status": versionStatus(o, v), "config": v.Config, "publishedAt": v.At, "publishedBy": releaseActor(o, v), "changeNote": v.ChangeNote, "restoredFromVersion": v.Restored, "dependencies": []any{}}
+	if v.ByAccount != "" {
+		view["publishedByAccount"] = v.ByAccount
+	}
+	if v.ByName != "" {
+		view["publishedByName"] = v.ByName
+	}
+	if v.Manifest != nil {
+		view["releaseManifest"] = v.Manifest
+	}
 	if v.RulePackage != nil {
 		datasets := make([]body, 0, len(v.RulePackage.Scripts))
 		for _, script := range v.RulePackage.Scripts {
@@ -446,6 +457,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if o.ManagedTopic != "" && method != http.MethodGet {
 		return nil, 0, issue(409, "TOPIC_MANAGED_OUTPUT", "请在分析主题的对外输出中调整此服务", "")
 	}
+	if (kind == "topics" || isService(kind)) && (method == http.MethodDelete || method == http.MethodPost &&
+		len(parts) >= 3 && slices.Contains([]string{"publish", "switch", "enable", "disable"}, parts[len(parts)-1])) {
+		remember := topicKeyBaselineRecorder(rq.tenant, kind, o)
+		remember()
+		defer remember()
+	}
 	if len(parts) == 2 && method == http.MethodDelete {
 		return s.deleteResource(rq, kind, o)
 	}
@@ -490,6 +507,8 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return nil, 0, denied()
 	}
 	switch {
+	case kind == ruleConfigurations && action == "execution-plan" && method == http.MethodPost:
+		return s.previewExecutionPlan(rq, o)
 	case action == "preview" && method == http.MethodPost && !isService(kind):
 		return s.preview(rq, kind, o)
 	case action == "draft" && method == http.MethodPut:
@@ -559,6 +578,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		}
 		if len(input.Config) == 0 {
 			input.Config = o.Config
+		} else if kind == ruleConfigurations {
+			prepared, err := s.prepareRuleConfiguration(rq, o.Code, input.Config)
+			if err != nil {
+				return nil, 0, err
+			}
+			input.Config = prepared
 		}
 		if err := s.configShape(kind, input.Config); err != nil {
 			return nil, 0, err
@@ -579,6 +604,18 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		if err := s.validate(rq, kind, input.Config); err != nil {
 			return nil, 0, err
 		}
+		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
+		if kind == ruleConfigurations {
+			raw, err := effectiveRuleConfig(rq.tenant, input.Config)
+			if err != nil {
+				return nil, 0, err
+			}
+			checked, err := s.preflightRuleDatasets(rq, raw)
+			if err != nil {
+				return nil, 0, err
+			}
+			response["executionPlan"] = checked.view()
+		}
 		if kind == "topics" {
 			number := 1
 			for published := range o.Versions {
@@ -596,7 +633,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				return nil, 0, err
 			}
 		}
-		return body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}, 200, nil
+		return response, 200, nil
 	case action == "publish" && method == http.MethodPost:
 		return s.publish(rq, kind, o)
 	case isService(kind) && (action == "enable" || action == "disable") && method == http.MethodPost:
@@ -734,7 +771,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			if existing.Fingerprint != hash {
 				return nil, issue(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", "")
 			}
-			return body{"version": existing.Version, "currentVersion": existing.Version}, nil
+			return body{"version": existing.Version, "currentVersion": o.CurrentVersion}, nil
 		}
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, err
@@ -767,6 +804,14 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
+	var checked rulePreflight
+	if kind == ruleConfigurations {
+		var err error
+		checked, err = s.preflightRuleDatasets(rq, publishedConfig)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	if kind == "scenes" || kind == ruleConfigurations {
 		if err := s.validateLocalResultAtPublish(rq, publishedConfig); err != nil {
 			return nil, 0, err
@@ -775,7 +820,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	var rulePackage *publishedRulePackage
 	if kind == ruleConfigurations {
 		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
-		releaseInputs, err := s.collectPackageReleaseInputs(rq, publishedConfig)
+		releaseInputs, err := s.collectPackageReleaseInputs(rq, checked)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -846,8 +891,15 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	for published := range o.Versions {
 		number = max(number, published+1)
 	}
-	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, At: time.Now().UTC(),
+	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC(),
 		Restored: o.RestoredFrom, RulePackage: rulePackage}
+	if isService(kind) {
+		var err error
+		next.Manifest, err = buildReleaseManifest(rq.tenant, references(kind, publishedConfig))
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	_, blocked := s.releaseImpact(rq, kind, o, next)
 	if blocked != nil {
 		return nil, 0, blocked
@@ -860,7 +912,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		applyTopicOutputs(rq.tenant, o.Code, next, outputs)
 	}
 	if kind == "scenes" || kind == ruleConfigurations {
-		if err := copySceneEffectCards(rq, o.Code, number, publishedConfig); err != nil {
+		if err := copySceneEffectCards(rq, o.Code, next); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -936,6 +988,9 @@ func (r reference) snapshot(t *tenantState) *version {
 }
 
 func (r reference) storedSnapshot(t *tenantState) *version {
+	if r.Version == 0 && t.release != nil {
+		r.Version = t.release.Current[r.Kind+"/"+r.Code]
+	}
 	if r.Version == 0 {
 		if o := t.Resources[r.Kind][r.Code]; o != nil && o.CurrentVersion != nil {
 			r.Version = *o.CurrentVersion
@@ -1177,7 +1232,7 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 		seen := map[string]bool{}
 		for _, public := range cfg.Sections {
 			v := targets[public.Code]
-			if v == nil || seen[public.Code] || (len(public.Fields) == 0 && len(public.Datasets) == 0) {
+			if v == nil || seen[public.Code] || (len(public.Fields) == 0 && len(public.Datasets) == 0 && len(public.DetailDatasets) == 0) {
 				return badConfig("/config/sections", "主题内单元及其公开列须唯一且有效")
 			}
 			seen[public.Code] = true
@@ -1187,6 +1242,21 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 			scene, err := engine.DecodeConfig(v.Config)
 			if err != nil {
 				return err
+			}
+			if len(public.DetailDatasets) > 0 {
+				if kind != "data-services" || len(public.Datasets) > 0 {
+					return badConfig("/config/sections", "明细数据集须用于明细数据服务")
+				}
+				seenDetails := map[string]bool{}
+				for _, ds := range public.DetailDatasets {
+					if ds.DatasetID == "" || seenDetails[ds.DatasetID] {
+						return badConfig("/config/sections", "明细数据集标识必须非空且唯一")
+					}
+					seenDetails[ds.DatasetID] = true
+					if err := s.validateServiceDataset(rq, scene, ds.DatasetID, ds.Fields, nil); err != nil {
+						return err
+					}
+				}
 			}
 			if len(public.Fields) != 0 {
 				if err := s.validateServiceDataset(rq, scene, "", public.Fields, nil); err != nil {
@@ -1347,7 +1417,11 @@ func sectionError(err error, code string, external bool) *problem {
 	if external {
 		p.SectionCode = code
 	} else {
-		p.Details = body{"sectionCode": code}
+		p.Details = maps.Clone(p.Details)
+		if p.Details == nil {
+			p.Details = body{}
+		}
+		p.Details["sectionCode"] = code
 	}
 	return &p
 }
@@ -1385,33 +1459,48 @@ func (s *Server) executeSelectedSceneDataset(rq *request, cfg engine.Config, dat
 	return s.executeDatasetQuery(rq, cfg, datasetID, g, params, opts, false)
 }
 
-func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID string, g map[string]grant, params map[string]any,
-	opts engine.Options, allowPartial bool) (engine.Result, error) {
+func (s *Server) prepareDatasetQuery(rq *request, cfg engine.Config, datasetID string, g map[string]grant, params map[string]any, opts engine.Options) (registeredTable, engine.Options, map[string]any, error) {
 	binding, ok := s.resolveTable(rq.tenant, cfg.DataScope.TableID)
 	table := binding.Table
 	if !ok {
-		return engine.Result{}, badConfig("/config/dataScope/tableId", "请选择已登记的结果表")
+		return registeredTable{}, opts, nil, badConfig("/config/dataScope/tableId", "请选择已登记的结果表")
 	}
 	if datasetID != "" && slices.ContainsFunc(cfg.Datasets, func(dataset engine.Dataset) bool {
 		return dataset.DatasetID == datasetID && dataset.SourceID != table.SourceID
 	}) {
-		return engine.Result{}, badConfig("/datasetId", "数据集的表不属于所选数据源")
+		return registeredTable{}, opts, nil, badConfig("/datasetId", "数据集的表不属于所选数据源")
 	}
 	if binding.Disabled {
-		return engine.Result{}, issue(409, "CONFIGURATION_UNAVAILABLE", "结果表的数据源已停用", "/config/dataScope/tableId")
+		return registeredTable{}, opts, nil, issue(409, "CONFIGURATION_UNAVAILABLE", "结果表的数据源已停用", "/config/dataScope/tableId")
 	}
 	access, ok := g[table.ID]
 	if !ok {
-		return engine.Result{}, denied()
+		return registeredTable{}, opts, nil, denied()
 	}
 	opts.OrganizationIDs, opts.UsableFieldIDs, opts.ReadableFieldIDs = access.Organizations, access.Usable, access.Readable
-	if _, err := engine.CheckQuery(cfg, table, params, opts); err != nil {
+	appliedParams, err := engine.CheckQuery(cfg, table, params, opts)
+	return binding, opts, appliedParams, err
+}
+
+func datasetSourceConditions(cfg engine.Config) []engine.Condition {
+	if cfg.DataScope.FixedFilter != nil {
+		// withSearchConditions includes resolved parameters in this filter.
+		return []engine.Condition{*cfg.DataScope.FixedFilter}
+	}
+	return cfg.SearchConditions
+}
+
+func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID string, g map[string]grant, params map[string]any,
+	opts engine.Options, allowPartial bool) (engine.Result, error) {
+	binding, opts, appliedParams, err := s.prepareDatasetQuery(rq, cfg, datasetID, g, params, opts)
+	if err != nil {
 		return engine.Result{}, err
 	}
+	table := binding.Table
 	if entry := binding.Registration; entry != nil && entry.API != nil {
 		ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
 		defer cancel()
-		rows, err := s.readAPIResult(ctx, rq, *entry, access.Organizations)
+		rows, err := s.readAPIResult(ctx, rq, *entry, opts.OrganizationIDs)
 		if err != nil {
 			return engine.Result{}, err
 		}
@@ -1420,27 +1509,39 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	ctx, cancel := context.WithTimeout(rq.r.Context(), 3*time.Second)
 	defer cancel()
 	if binding.Registration != nil {
-		settings, password, err := s.localResultCredentials(rq, table.SourceID)
+		target, password, err := s.localResultCredentials(rq, table.SourceID)
 		if err != nil {
 			return engine.Result{}, err
 		}
-		conditions := cfg.SearchConditions
-		if allowPartial && cfg.DataScope.FixedFilter != nil {
-			conditions = []engine.Condition{*cfg.DataScope.FixedFilter}
+		conditions := datasetSourceConditions(cfg)
+		opts.SourceProjection = engine.SelectSourceFields(cfg, table, opts, appliedParams)
+		sourcePage := opts.SourcePage && dbconnection.HasIntegerPageKey(table)
+		var rows []engine.RawRow
+		if sourcePage {
+			rows, err = target.ReadPage(ctx, password, binding.Registration.Relation, table, opts.SourceProjection, opts.OrganizationIDs, opts.After, max(128, opts.Limit+1), conditions)
+		} else {
+			rows, err = target.Read(ctx, password, binding.Registration.Relation, table, opts.SourceProjection, opts.OrganizationIDs, conditions...)
 		}
-		rows, err := dbconnection.ReadLocalResult(ctx, settings, password, binding.Registration.Relation, table, access.Organizations, conditions...)
-		partial := allowPartial && errors.Is(err, dbconnection.ErrResultTableScanLimit)
+		partial := (allowPartial || sourcePage) && errors.Is(err, dbconnection.ErrResultTableScanLimit)
 		if err != nil && !partial {
 			return engine.Result{}, resultSourceError(ctx, err)
 		}
 		result, err := engine.Execute(ctx, cfg, table, rows, params, opts)
 		if err == nil && partial {
+			if sourcePage && !result.Truncated {
+				// The engine consumed this entire source window, including rows
+				// rejected by local predicates. Continue after its final input.
+				result.LastKey = nil
+				for _, id := range table.SortKeyFieldIDs {
+					result.LastKey = append(result.LastKey, rows[len(rows)-1][id])
+				}
+			}
 			result.Truncated = true
 			result.ScanLimited = result.ScanLimited || len(result.Rows) < opts.Limit
 		}
 		return result, err
 	}
-	rows, err := s.source.Rows(ctx, binding.Physical.ID, access.Organizations)
+	rows, err := s.source.Rows(ctx, binding.Physical.ID, opts.OrganizationIDs)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return engine.Result{}, issue(504, "SOURCE_TIMEOUT", "工单源读取超时", "")
@@ -1475,12 +1576,16 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 		Limit         *int            `json:"limit"`
 		SectionCode   string          `json:"sectionCode"`
 		DatasetID     string          `json:"datasetId"`
+		SourceRows    bool            `json:"sourceRows"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
 	if input.Params == nil {
 		return nil, 0, invalid("请输入参数对象", "/params")
+	}
+	if input.SourceRows && kind != "scenes" {
+		return nil, 0, invalid("源表数据预览仅适用于分析单元", "/sourceRows")
 	}
 	limit := 100
 	if input.Limit != nil {
@@ -1552,6 +1657,9 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 		}
 		if input.DatasetID != "" {
 			source["datasetId"] = input.DatasetID
+		}
+		if input.SourceRows {
+			cfg = cfg.ForSourceRows()
 		}
 		result, err := s.executeUnitPreview(rq, cfg, input.DatasetID, input.Params, opts)
 		return previewResult{Result: result, Source: source, QueriedAt: now, SampleLimit: limit}, 200, err

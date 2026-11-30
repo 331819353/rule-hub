@@ -69,6 +69,7 @@ func Execute(ctx context.Context, cfg Config, table Table, rows []RawRow, params
 			break
 		}
 		result.LastKey = candidate.key
+		result.Examined++
 		row, keep := applyRules(candidate.row, cfg, logic, styles, projection)
 		if keep {
 			if opts.IncludeSourceKeys {
@@ -84,19 +85,10 @@ func validateExecutionGrant(cfg Config, table Table, opts Options) error {
 	if table.OrganizationFieldID != "" && len(opts.OrganizationIDs) == 0 {
 		return &Error{Code: "FORBIDDEN", Message: "当前主体未获准读取该结果表的组织"}
 	}
-	var referenced []string
-	if cfg.DataScope.FixedFilter != nil {
-		referenced = append(referenced, conditionFields(*cfg.DataScope.FixedFilter)...)
-	}
-	for _, binding := range cfg.ParameterBindings {
-		referenced = append(referenced, binding.FieldID)
-	}
+	referenced := filterFields(cfg, nil)
 	for _, group := range [][]Rule{cfg.LogicRules, cfg.StyleRules} {
 		for _, rule := range orderedRules(group) {
-			referenced = append(referenced, conditionFields(rule.Condition)...)
-			if rule.Action.FieldID != "" {
-				referenced = append(referenced, rule.Action.FieldID)
-			}
+			referenced = append(referenced, rule.ReferencedFields()...)
 		}
 	}
 	fields := fieldTypes(Config{}, table)
@@ -106,6 +98,19 @@ func validateExecutionGrant(cfg Config, table Table, opts Options) error {
 		}
 	}
 	return nil
+}
+
+func filterFields(cfg Config, params map[string]any) []string {
+	var fields []string
+	if cfg.DataScope.FixedFilter != nil {
+		fields = activeConditionFields(*cfg.DataScope.FixedFilter, params)
+	}
+	for _, binding := range cfg.ParameterBindings {
+		if _, active := params[binding.Name]; active || params == nil {
+			fields = append(fields, binding.FieldID)
+		}
+	}
+	return fields
 }
 
 func mappedParameters(cfg Config, params map[string]any) map[string]any {
@@ -231,6 +236,7 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 			after = append(after, value)
 		}
 	}
+	fields := opts.SourceProjection.Fields(table)
 	candidates := make([]candidate, 0, len(input))
 	for _, source := range input {
 		if err := ctx.Err(); err != nil {
@@ -245,8 +251,8 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 				continue
 			}
 		}
-		row := make(RawRow, len(table.Fields))
-		for _, field := range table.Fields {
+		row := make(RawRow, len(fields))
+		for _, field := range fields {
 			value, present := source[field.ID]
 			if !present || value == nil {
 				if !present || !field.Nullable {
@@ -316,17 +322,14 @@ func applyRules(row RawRow, cfg Config, logic, styles []preparedRule, projection
 		}
 	}
 	for _, compiled := range styles {
-		if !compiled.reportMatch || !compiled.match(row) {
+		action := compiled.rule.Action
+		if !compiled.reportMatch || !projection.visibleStyleTarget(action) || !compiled.match(row) {
 			continue
 		}
-		action := compiled.rule.Action
 		if action.Type == "setRowStyle" {
 			style := action.Style
 			result.Style.Row = &style
 		} else {
-			if !projection.visible[action.FieldID] {
-				continue
-			}
 			if result.Style.Cells == nil {
 				result.Style.Cells = map[string]Highlight{}
 			}

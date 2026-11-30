@@ -154,15 +154,23 @@ func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocum
 		if release == nil {
 			continue
 		}
-		contract, err := cfg.serviceSearchTopic(t, target.Config)
+		view := request{tenant: t}
+		if err := view.useReleaseManifest(release); err != nil {
+			continue
+		}
+		topicRelease := cfg.topicReference().storedSnapshot(view.tenant)
+		if topicRelease == nil {
+			continue
+		}
+		contract, err := cfg.serviceSearchTopic(view.tenant, topicRelease.Config)
 		if err != nil {
 			continue
 		}
 		if kind == "rule-services" {
-			doc.Operations = append(doc.Operations, topicRuleAPIOperations(t, cfg, contract, path)...)
+			doc.Operations = append(doc.Operations, topicRuleAPIOperations(view.tenant, cfg, contract, path)...)
 			continue
 		}
-		op, err := s.topicResultAPIOperation(t, kind, cfg, contract, path)
+		op, err := s.topicResultAPIOperation(view.tenant, kind, cfg, contract, path)
 		if err == nil {
 			doc.Operations = append(doc.Operations, op)
 		}
@@ -248,6 +256,7 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	op := topicAPIOperation{Method: "POST", Parameters: topicDocumentParameters(cfg, topic), Constraints: cfg.Constraints,
 		ParameterEndpoint: path + "/data/parameters"}
 	verified := cfg.hasVerifiedOutput()
+	hasRowPlan, hasBudget := false, false
 	switch {
 	case kind == "conclusion-services":
 		op.Title, op.Path = "分析结论", path+"/conclusions"
@@ -265,10 +274,9 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 		{"sections[].sectionCode / title / sceneCode", "string", "章节编码、标题和引用的单元编码"},
 	}
 	if verified {
-		op.Notes = []string{"请求提交 params 对象，可选 sectionCode 指定一个章节。完整校验最多读取 1000 条来源记录。"}
-		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
+		op.Notes = []string{"请求提交 params 对象，可选 sectionCode、datasetId 指定章节及数据集。服务分批校验授权范围内的全部匹配记录，读完并核验后返回完整结果。"}
 	} else {
-		op.Notes = []string{"请求提交 params 对象。可选 page.limit（1 至 200）与 page.sectionCode。续页同时提交 page.cursor 和 page.sectionCode。"}
+		op.Notes = []string{"请求提交 params 对象。可选 page.limit（1 至 200）、page.sectionCode 与 page.datasetId。续页同时提交 page.cursor 和 page.sectionCode。"}
 		op.Fields = append(op.Fields,
 			topicAPIField{"sections[].sceneVersion", "integer", "分析单元版本"},
 			topicAPIField{"sections[].columns[]", "array", "公开列的 field、label 和 type"},
@@ -299,6 +307,11 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 				}) {
 					return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的数据集不可用", "")
 				}
+				if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+					hasRowPlan = true
+				} else {
+					hasBudget = true
+				}
 				section.Datasets = append(section.Datasets, topicAPIDataset{dataset.DatasetID, effectDatasetName(dataset, binding.Table.Name, i), script.Grain})
 			}
 		} else {
@@ -316,6 +329,24 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 			}
 		}
 		op.Sections = append(op.Sections, section)
+	}
+	if hasBudget {
+		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
+	}
+	if hasRowPlan {
+		prefix := "sections[].datasets[]."
+		record := "records[]."
+		if kind == "conclusion-services" {
+			record = "conclusions[]."
+		}
+		op.Fields = append(op.Fields, topicAPIField{prefix + "planSha256 / verification", "string", "逐行计划摘要与验证状态"},
+			topicAPIField{prefix + "sourceRowCount / resultRowCount / droppedRowCount", "integer", "输入、保留和剔除行数"},
+			topicAPIField{prefix + record + "decisions[]", "array", "按已发布规则给出判定和执行依据"})
+		field := "data"
+		if kind == "conclusion-services" {
+			field = "evidence"
+		}
+		op.Fields = append(op.Fields, topicAPIField{prefix + record + field, "object", "该行获准公开的字段和派生值"})
 	}
 	return op, nil
 }

@@ -82,32 +82,6 @@ type conclusionDataset struct {
 	evidence   map[string]body
 }
 
-func packageConclusionEvidence(group body) (string, any) {
-	rateText := func(group dbconnection.BudgetAggregate) string {
-		if group.Attainment == nil {
-			return "预算为零，达成率不适用"
-		}
-		return "达成率 " + scaledBudgetValue(*group.Attainment) + "%"
-	}
-	if pair, ok := group["evidence"].([]dbconnection.BudgetAggregate); ok {
-		direction := map[string]string{"up": "上升", "flat": "持平", "down": "下降"}[group["direction"].(string)]
-		text := pair[1].Channel + "在 " + pair[0].Period + " 和 " + pair[1].Period + " 的达成率" + direction +
-			"，分别为 " + scaledBudgetValue(*pair[0].Attainment) + "% 和 " + scaledBudgetValue(*pair[1].Attainment) + "%。"
-		return text, []body{budgetDataRecord(pair[0]), budgetDataRecord(pair[1])}
-	}
-	evidence := group["evidence"].(dbconnection.BudgetAggregate)
-	if group["kind"] == "largestBudgetGap" {
-		return evidence.Period + " 缺口最大的渠道为" + evidence.Channel + "，预算差额为 " +
-			scaledBudgetValue(evidence.Gap) + "，" + rateText(evidence) + "。", budgetDataRecord(evidence)
-	}
-	prefix := ""
-	if group["kind"] == "periodBudgetStatus" {
-		prefix = evidence.Period + " "
-	}
-	return prefix + "净收入为 " + scaledBudgetValue(evidence.Actual) + "，预算差额为 " + scaledBudgetValue(evidence.Gap) +
-		"，" + rateText(evidence) + "。", budgetDataRecord(evidence)
-}
-
 func buildConclusionInputs(sections []body, design serviceSkillDesign) []conclusionDataset {
 	var inputs []conclusionDataset
 	for _, section := range sections {
@@ -131,9 +105,11 @@ func buildConclusionInputs(sections []body, design serviceSkillDesign) []conclus
 			for i, observation := range selected {
 				id := input.ID + "-" + strconv.Itoa(i+1)
 				kind := observation["kind"].(string)
-				summary, evidence := packageConclusionEvidence(observation)
+				colored, _ := dataset["gapColors"].(bool)
+				item := budgetObservation(observation, colored)
+				summary := item["summary"].(string)
 				input.Candidates = append(input.Candidates, conclusionCandidate{id, kind, summary})
-				input.evidence[id] = body{"kind": kind, "summary": summary, "evidence": evidence}
+				input.evidence[id] = item
 			}
 			inputs = append(inputs, input)
 		}

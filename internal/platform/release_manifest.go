@@ -1,0 +1,73 @@
+package platform
+
+// A manifest pins every follow-current edge to its target at publication. The
+// underlying versions and permissions remain subject to retirement/revocation.
+type releaseManifest struct {
+	Current      map[string]int      `json:"current"`
+	Dependencies []releaseDependency `json:"dependencies"`
+}
+
+type releaseDependency struct {
+	reference
+	ConfigDigest  string `json:"configDigest"`
+	PackageDigest string `json:"packageDigest,omitempty"`
+}
+
+func dependencyAt(ref reference, v *version) releaseDependency {
+	dep := releaseDependency{reference: ref, ConfigDigest: jsonDigest(v.Config)}
+	if v.RulePackage != nil {
+		dep.PackageDigest = jsonFingerprint(v.RulePackage)
+	}
+	return dep
+}
+
+func buildReleaseManifest(t *tenantState, roots []reference) (*releaseManifest, error) {
+	m := &releaseManifest{Current: map[string]int{}}
+	seen := map[reference]bool{}
+	var visit func(reference) error
+	visit = func(ref reference) error {
+		v := ref.storedSnapshot(t)
+		if v == nil {
+			return badConfig("/config", "发布清单引用了不可用的版本")
+		}
+		if ref.Version == 0 {
+			m.Current[ref.Kind+"/"+ref.Code] = v.Version
+		}
+		ref.Version = v.Version
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		m.Dependencies = append(m.Dependencies, dependencyAt(ref, v))
+		for _, child := range references(ref.Kind, v.Config) {
+			if child.Code != "" {
+				if err := visit(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, ref := range roots {
+		if err := visit(ref); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+func (rq *request) useReleaseManifest(v *version) error {
+	if v.Manifest == nil {
+		return nil
+	}
+	for _, dep := range v.Manifest.Dependencies {
+		stored := dep.storedSnapshot(rq.tenant)
+		if stored == nil || dependencyAt(dep.reference, stored) != dep {
+			return issue(409, "RELEASE_DEPENDENCY_UNAVAILABLE", "发布清单中的依赖版本已不可用", "")
+		}
+	}
+	view := *rq.tenant
+	view.release = v.Manifest
+	rq.tenant = &view
+	return nil
+}

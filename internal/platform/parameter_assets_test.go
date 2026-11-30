@@ -50,8 +50,8 @@ func TestParameterAssetLifecycle(t *testing.T) {
 	}
 	want := asset
 	want.Name, want.Description = "经营日期", "经营统计日期"
-	if result != want || tenant.ParameterAssets[asset.ID] != want || len(tenant.Audit) != 2 {
-		t.Fatalf("updated asset = %+v, audit = %+v", result, tenant.Audit)
+	if result != want || tenant.ParameterAssets[asset.ID] != want || len(tenant.pendingAudit) != 2 {
+		t.Fatalf("updated asset = %+v, audit = %+v", result, tenant.pendingAudit)
 	}
 	encoded, err := json.Marshal(tenant)
 	if err != nil {

@@ -161,16 +161,22 @@ type Rule struct {
 	Action    Action    `json:"action"`
 }
 
+type RuleTestCase struct {
+	Input    json.RawMessage `json:"input"`
+	Expected string          `json:"expected"`
+}
+
 type AgentRule struct {
 	RuleID string `json:"ruleId"`
 	Name   string `json:"name"`
 	Type   string `json:"type"`
 	RuleDatasetScope
-	Weight      int    `json:"weight"`
-	Enabled     bool   `json:"enabled"`
-	Instruction string `json:"instruction"`
-	Before      string `json:"before,omitempty"`
-	After       string `json:"after,omitempty"`
+	Weight      int            `json:"weight"`
+	Enabled     bool           `json:"enabled"`
+	Instruction string         `json:"instruction"`
+	TestCases   []RuleTestCase `json:"testCases,omitempty"`
+	Before      string         `json:"before,omitempty"`
+	After       string         `json:"after,omitempty"`
 }
 
 type Action struct {
@@ -267,6 +273,8 @@ type Row struct {
 }
 
 type Options struct {
+	SourceProjection  SourceProjection
+	SourcePage        bool // external detail reads may continue from the last scanned key
 	Limit             int
 	ScanLimit         int
 	After             []any
@@ -278,6 +286,7 @@ type Options struct {
 }
 
 type Result struct {
+	Examined      int            `json:"-"`
 	AppliedParams map[string]any `json:"appliedParams"`
 	Columns       []Column       `json:"columns"`
 	Rows          []Row          `json:"rows"`

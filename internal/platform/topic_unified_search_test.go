@@ -124,12 +124,16 @@ func TestAutomaticTopicSearchPreservesUnitParameters(t *testing.T) {
 		"parameterBindings":[
 			{"name":"as_of","type":"date","required":true,"default":"2026-11-29","fieldId":"day","operator":"eq"},
 			{"name":"region","type":"string","required":true,"fieldId":"region","operator":"eq"}],
-		"unifiedParameterBindings":[{"parameterId":"day","bindings":[{"fieldId":"period","operator":"eq","transform":"YYYYMMDD"}]}]}`
+		"unifiedParameterBindings":[{"parameterId":"day","bindings":[{"fieldId":"period","operator":"eq","transform":"YYYYMMDD"}]},
+			{"parameterId":"unused","bindings":[]},{"parameterId":"region_asset","bindings":[]}]}`
 	const draft = `{"name":"主题","sections":[{"sectionCode":"sales","title":"经营数据","sceneCode":"sales","sceneVersion":1}]}`
 	unit := &object{Code: "sales", Versions: map[int]*version{1: {Version: 1, Config: json.RawMessage(config)}}}
 	tenant := &tenantState{
-		Resources:       map[string]map[string]*object{"scenes": {unit.Code: unit}},
-		ParameterAssets: map[string]parameterAsset{"day": {Code: "as_of", Name: "日期", Type: "date"}},
+		Resources: map[string]map[string]*object{"scenes": {unit.Code: unit}},
+		ParameterAssets: map[string]parameterAsset{
+			"day": {Code: "as_of", Name: "日期", Type: "date"}, "unused": {Code: "unused", Name: "未关联", Type: "string"},
+			"region_asset": {Code: "region", Name: "区域", Type: "string"},
+		},
 	}
 	topic, err := configDecode[topicConfig](json.RawMessage(draft))
 	if err != nil {

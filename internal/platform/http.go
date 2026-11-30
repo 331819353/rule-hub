@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -35,19 +36,22 @@ type SampleSource interface {
 }
 
 type Server struct {
-	store       store
-	source      SampleSource
-	tables      map[string]engine.Table
-	cursorKey   []byte
-	prober      *dbconnection.Prober
-	apiTester   *apiconnection.Tester
-	credentials connectionCredentials
-	assistant   localAssistant
-	piAgent     *piAgentClient
-	haierIAM    *haieriam.Client
-	iamAdmin    string
-	haierGrants haierSessions
-	sceneSearch *sceneSearch
+	publicHost                                 string
+	trustedProxies                             []netip.Prefix
+	agentRequestsPerMinute, agentMaxConcurrent int
+	store                                      store
+	source                                     SampleSource
+	tables                                     map[string]engine.Table
+	cursorKey                                  []byte
+	prober                                     *dbconnection.Prober
+	apiTester                                  *apiconnection.Tester
+	credentials                                connectionCredentials
+	assistant                                  localAssistant
+	piAgent                                    *piAgentClient
+	haierIAM                                   *haieriam.Client
+	iamAdmin                                   string
+	haierGrants                                haierSessions
+	sceneSearch                                *sceneSearch
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -96,7 +100,11 @@ func (e *problem) Error() string { return e.Code + ": " + e.Message }
 type body = map[string]any
 
 func issue(status int, code, message, field string) *problem {
-	return &problem{Status: status, Code: code, Message: message, Field: field}
+	p := &problem{Status: status, Code: code, Message: message, Field: field}
+	if strings.HasPrefix(code, "PI_") || code == "INVALID_PI_OUTPUT" || code == "CALCULATION_MISMATCH" {
+		p.Details = body{"responsibility": "platform"}
+	}
+	return p
 }
 func invalid(message, field string) *problem { return issue(400, "INVALID_REQUEST", message, field) }
 func missing() *problem {
@@ -129,6 +137,8 @@ func respond(w http.ResponseWriter, status int, data any) {
 }
 
 type request struct {
+	status                 int
+	agentJob               *agentJob
 	w                      http.ResponseWriter
 	r                      *http.Request
 	id                     string
@@ -138,6 +148,7 @@ type request struct {
 	sessionDigest          string
 	ownerMode              bool
 	apiKeyID, apiTopicCode string
+	agentBodyDigest        string
 	topicPreviewStream     *topicPreviewStream
 }
 
@@ -145,7 +156,13 @@ func (rq *request) decode(dst any) error {
 	if media := strings.TrimSpace(strings.Split(rq.r.Header.Get("Content-Type"), ";")[0]); media != "application/json" {
 		return invalid("请求须使用 JSON", "")
 	}
-	return decodeAdminJSON(http.MaxBytesReader(rq.w, rq.r.Body, adminJSONLimit), dst)
+	if err := decodeAdminJSON(http.MaxBytesReader(rq.w, rq.r.Body, adminJSONLimit), dst); err != nil {
+		return err
+	}
+	if rq.apiKeyID != "" {
+		rq.agentBodyDigest = jsonFingerprint(dst)
+	}
+	return nil
 }
 
 func decodeAdminJSON(reader io.Reader, dst any) error {
@@ -164,6 +181,9 @@ func decodeAdminJSON(reader io.Reader, dst any) error {
 
 func (rq *request) fail(err error) {
 	p := asProblem(err)
+	if p.Status == http.StatusTooManyRequests {
+		rq.w.Header().Set("Retry-After", "60")
+	}
 	respond(rq.w, p.Status, body{"requestId": rq.id, "error": p})
 }
 
@@ -174,7 +194,7 @@ func (rq *request) admin() bool {
 	return memberRole(rq.tenant, rq.account.user) == "tenant_admin"
 }
 func (rq *request) audit(action, object string) {
-	rq.tenant.Audit = append(rq.tenant.Audit, auditEntry{RequestID: rq.id, Actor: rq.account.user, Action: action, Object: object, At: time.Now().UTC()})
+	rq.tenant.pendingAudit = append(rq.tenant.pendingAudit, auditEntry{RequestID: rq.id, Actor: rq.account.user, Action: action, Object: object, At: time.Now().UTC()})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -183,7 +203,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rq := &request{w: w, r: r, id: id}
 	w.Header().Set("X-Request-ID", rq.id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !localAddress(r.Host) {
+	if !s.acceptsHost(r) {
 		rq.fail(denied())
 		return
 	}
@@ -256,8 +276,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rq.fail(err)
 			return
 		}
-		data["requestId"] = rq.id
-		respond(w, http.StatusOK, data)
+		if _, isSpec := data["openapi"]; isSpec {
+			data["x-request-id"] = rq.id
+		} else {
+			data["requestId"] = rq.id
+		}
+		status := http.StatusOK
+		if rq.status != 0 {
+			status = rq.status
+		}
+		respond(w, status, data)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/data-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
@@ -319,7 +347,7 @@ func setAdminSessionCookie(w http.ResponseWriter, secret string, secure bool) {
 }
 
 func (s *Server) secureAdminSession(r *http.Request, issuer string) bool {
-	return r.TLS != nil || issuer == iamIssuer && s.haierIAM != nil && strings.HasPrefix(s.haierIAM.CallbackURL(), "https:")
+	return s.publicRequest(r) || r.TLS != nil || issuer == iamIssuer && s.haierIAM != nil && strings.HasPrefix(s.haierIAM.CallbackURL(), "https:")
 }
 
 func (s *Server) adminRequest(rq *request) (any, int, error) {
@@ -341,7 +369,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	if write {
 		origin, err := url.Parse(rq.r.Header.Get("Origin"))
 		scheme := "http"
-		if rq.r.TLS != nil {
+		if rq.r.TLS != nil || s.publicRequest(rq.r) {
 			scheme = "https"
 		}
 		if err != nil || origin.Scheme != scheme || !strings.EqualFold(origin.Host, rq.r.Host) ||
@@ -399,8 +427,15 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
 		(parts[4] == "rule-optimization" || parts[4] == "rule-application-preview" || parts[4] == "published-rule-preview")
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
-	writesState := write && !scenePreview && !topicPreview
-	tx, err := s.store.db.Begin(ctx)
+	pageAssistant := parts[2] == "assistant"
+	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations &&
+		(parts[4] == "execution-plan" || parts[4] == "validate")
+	writesState := write && !scenePreview && !topicPreview && !pageAssistant && !rulePreflight
+	txOptions := pgx.TxOptions{}
+	if rulePreflight {
+		txOptions.AccessMode = pgx.ReadOnly
+	}
+	tx, err := s.store.db.BeginTx(ctx, txOptions)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -419,6 +454,9 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 			_ = rq.tx.Rollback(ctx)
 		}
 	}()
+	if pageAssistant {
+		return s.assistantRequest(rq, parts[3:])
+	}
 	if scenePreview {
 		if parts[4] == "published-rule-preview" {
 			return s.savePublishedRulePreview(rq, parts[2], parts[3])
@@ -451,7 +489,7 @@ func (s *Server) sessionView(a session) body {
 	}
 	if a.issuer == "rulehub-local" {
 		name = "本地用户"
-		if a.user == localAdminUserID {
+		if a.platformAdmin {
 			name = "本地管理员"
 		}
 	}
@@ -492,8 +530,6 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		}
 	case "callers":
 		return s.callers(rq, parts)
-	case "assistant":
-		return s.assistantRequest(rq, parts[1:])
 	case "versions":
 		if len(parts) == 1 {
 			return s.allVersions(rq)

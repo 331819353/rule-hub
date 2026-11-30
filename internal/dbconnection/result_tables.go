@@ -44,34 +44,23 @@ type ResultTable struct {
 	SortKey  []string       `json:"sortKeyColumnNames"`
 }
 
-func LocalResultConnection(cfg Config) bool {
-	return isLoopback(cfg.Host) && (cfg.ConnectorType == "postgresql" || cfg.ConnectorType == "oracle" || mysqlProtocol(cfg.ConnectorType))
+// ResultTarget holds a normalized connection approved by the deployment's target policy.
+type ResultTarget struct {
+	config Config
 }
 
-func (p *Prober) ResultConnection(cfg Config) bool {
-	if LocalResultConnection(cfg) {
-		return true
-	}
-	if p == nil || !mysqlProtocol(cfg.ConnectorType) {
-		return false
-	}
-	_, err := p.Validate(cfg)
-	return err == nil
+func (p *Prober) ResultTarget(cfg Config) (ResultTarget, error) {
+	cfg, err := p.Validate(cfg)
+	return ResultTarget{config: cfg}, err
 }
 
-func withLocalPostgres(ctx context.Context, cfg Config, password string, run func(pgx.Tx) error) error {
-	if cfg.ConnectorType != "postgresql" || !isLoopback(cfg.Host) {
+func withPostgresResult(ctx context.Context, cfg Config, password string, run func(pgx.Tx) error) error {
+	if cfg.ConnectorType != "postgresql" {
 		return ErrTargetNotApproved
 	}
-	pg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=reader password=reader dbname=result sslmode=disable target_session_attrs=any require_auth=scram-sha-256,md5,password")
+	pg, err := postgresConfig(cfg, password)
 	if err != nil {
 		return ErrConnectionFailed
-	}
-	pg.Host, pg.Port, pg.Database, pg.User, pg.Password = cfg.Host, uint16(cfg.Port), cfg.Database, cfg.Username, password
-	pg.RuntimeParams = nil
-	pg.Fallbacks = nil
-	if cfg.Host == "localhost" {
-		pg.LookupFunc = func(context.Context, string) ([]string, error) { return []string{"127.0.0.1", "::1"}, nil }
 	}
 	conn, err := pgx.ConnectConfig(ctx, pg)
 	if err != nil {
@@ -96,7 +85,8 @@ func withLocalPostgres(ctx context.Context, cfg Config, password string, run fun
 const eligibleRelation = `c.relkind IN ('r','p') AND NOT starts_with(n.nspname, 'pg_') AND n.nspname <> 'information_schema'
 	AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')`
 
-func CatalogLocalResults(ctx context.Context, cfg Config, password, search string) ([]Relation, error) {
+func (target ResultTarget) Catalog(ctx context.Context, password, search string) ([]Relation, error) {
+	cfg := target.config
 	if mysqlProtocol(cfg.ConnectorType) {
 		return catalogMySQLResults(ctx, cfg, password, search)
 	}
@@ -104,7 +94,7 @@ func CatalogLocalResults(ctx context.Context, cfg Config, password, search strin
 		return catalogOracleResults(ctx, cfg, password, search)
 	}
 	result := []Relation{}
-	err := withLocalPostgres(ctx, cfg, password, func(tx pgx.Tx) error {
+	err := withPostgresResult(ctx, cfg, password, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT n.nspname, c.relname FROM pg_catalog.pg_class c
 			JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -120,13 +110,14 @@ func CatalogLocalResults(ctx context.Context, cfg Config, password, search strin
 	return result, err
 }
 
-func DescribeLocalResult(ctx context.Context, cfg Config, password string, relation Relation) (ResultTable, error) {
+func (target ResultTarget) Describe(ctx context.Context, password string, relation Relation) (ResultTable, error) {
+	cfg := target.config
 	if mysqlProtocol(cfg.ConnectorType) {
 		return describeMySQLResult(ctx, cfg, password, relation)
 	}
 	if cfg.ConnectorType == "oracle" {
 		var result ResultTable
-		err := withLocalOracle(ctx, cfg, password, func(query oracleQuery) error {
+		err := withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
 			var err error
 			result, err = describeOracleResult(query, relation)
 			return err
@@ -134,7 +125,7 @@ func DescribeLocalResult(ctx context.Context, cfg Config, password string, relat
 		return result, err
 	}
 	var result ResultTable
-	err := withLocalPostgres(ctx, cfg, password, func(tx pgx.Tx) error {
+	err := withPostgresResult(ctx, cfg, password, func(tx pgx.Tx) error {
 		var err error
 		result, err = describeLocalResult(ctx, tx, relation)
 		return err
@@ -229,26 +220,97 @@ func postgresResultType(oid uint32) string {
 	return ""
 }
 
-func ReadLocalResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, orgs []string, conditions ...engine.Condition) ([]engine.RawRow, error) {
+func (target ResultTarget) Read(ctx context.Context, password string, registered ResultTable, table engine.Table, projection engine.SourceProjection, orgs []string, conditions ...engine.Condition) ([]engine.RawRow, error) {
+	return target.readWindow(ctx, password, registered, table, projection, orgs, MaxLocalResultRows, conditions)
+}
+
+// ReadPage uses the same schema verification and bound predicates as a full
+// read, with a smaller source window. Callers check HasIntegerPageKey first.
+func (target ResultTarget) ReadPage(ctx context.Context, password string, registered ResultTable, table engine.Table, projection engine.SourceProjection, orgs []string, after []any, limit int, conditions []engine.Condition) ([]engine.RawRow, error) {
+	if !HasIntegerPageKey(table) || limit < 1 || limit > MaxLocalResultRows || (len(after) > 0 && len(after) != len(table.SortKeyFieldIDs)) {
+		return nil, ErrResultTableKey
+	}
+	if len(after) > 0 {
+		// (k1 > a1) OR (k1 = a1 AND k2 > a2), extended to composite keys.
+		var prefix, alternatives []engine.Condition
+		for i, id := range table.SortKeyFieldIDs {
+			value, err := engine.NormalizeParams([]engine.Parameter{{Name: "key", Type: "integer", Required: true}}, nil, map[string]any{"key": after[i]})
+			if err != nil {
+				return nil, ErrResultTableKey
+			}
+			term := engine.Condition{FieldID: id, Operator: "gt", Value: value["key"]}
+			alternatives = append(alternatives, engine.Condition{All: append(slices.Clone(prefix), term)})
+			term.Operator = "eq"
+			prefix = append(prefix, term)
+		}
+		conditions = append([]engine.Condition{{Any: alternatives}}, conditions...)
+	}
+	return target.readWindow(ctx, password, registered, table, projection, orgs, limit, conditions)
+}
+
+// Integer tuples have the same total order in the engine and all supported
+// SQL dialects, regardless of the source's string collation or time zone.
+func HasIntegerPageKey(table engine.Table) bool {
+	if len(table.SortKeyFieldIDs) == 0 || len(table.SortKeyFieldIDs) > 8 {
+		return false
+	}
+	for _, id := range table.SortKeyFieldIDs {
+		if !slices.ContainsFunc(table.Fields, func(f engine.Field) bool { return f.ID == id && f.Type == "integer" && !f.Nullable }) {
+			return false
+		}
+	}
+	return true
+}
+
+func (target ResultTarget) readWindow(ctx context.Context, password string, registered ResultTable, table engine.Table, projection engine.SourceProjection, orgs []string, limit int, conditions []engine.Condition) ([]engine.RawRow, error) {
+	rows := []engine.RawRow{}
+	err := target.scanRows(ctx, password, registered, table, projection, orgs, limit, conditions, func(row engine.RawRow) error {
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, err
+}
+
+// ScanRows reads a single ordered SQL result to exhaustion in the same source
+// session. Bounded previews and externally resumable detail pages still use ReadPage.
+func (target ResultTarget) ScanRows(ctx context.Context, password string, registered ResultTable, table engine.Table, projection engine.SourceProjection, orgs []string, conditions []engine.Condition, visit func(engine.RawRow) error) error {
+	return target.scanRows(ctx, password, registered, table, projection, orgs, 0, conditions, visit)
+}
+
+func resultRowLimit(limit int, oracle bool) string {
+	if limit == 0 {
+		return ""
+	}
+	if oracle {
+		return " FETCH FIRST " + strconv.Itoa(limit+1) + " ROWS ONLY"
+	}
+	return " LIMIT " + strconv.Itoa(limit+1)
+}
+
+func (target ResultTarget) scanRows(ctx context.Context, password string, registered ResultTable, table engine.Table, projection engine.SourceProjection, orgs []string, limit int, conditions []engine.Condition, visit func(engine.RawRow) error) error {
+	fields := projection.Fields(table)
+	cfg := target.config
 	if mysqlProtocol(cfg.ConnectorType) {
-		return readMySQLResult(ctx, cfg, password, registered, table, orgs, conditions)
+		return scanMySQLResult(ctx, cfg, password, registered, table, fields, orgs, limit, conditions, visit)
 	}
 	if cfg.ConnectorType == "oracle" {
-		return readOracleResult(ctx, cfg, password, registered, table, orgs, conditions)
+		return scanOracleResult(ctx, cfg, password, registered, table, fields, orgs, limit, conditions, visit)
 	}
-	result := []engine.RawRow{}
-	err := withLocalPostgres(ctx, cfg, password, func(tx pgx.Tx) error {
+	return withPostgresResult(ctx, cfg, password, func(tx pgx.Tx) error {
 		relation, current, err := lockLocalResult(ctx, tx, registered, table)
 		if err != nil {
 			return err
 		}
-		columns := make([]string, 0, len(table.Fields))
+		columns := make([]string, 0, len(fields))
 		var orgColumn string
 		for _, field := range table.Fields {
-			column := pgx.Identifier{field.ColumnName}.Sanitize()
 			if field.ID == table.OrganizationFieldID {
-				orgColumn = column
+				orgColumn = pgx.Identifier{field.ColumnName}.Sanitize()
+				break
 			}
+		}
+		for _, field := range fields {
+			column := pgx.Identifier{field.ColumnName}.Sanitize()
 			if field.Type == "string" || field.Type == "decimal" {
 				column += "::text"
 			}
@@ -270,30 +332,31 @@ func ReadLocalResult(ctx context.Context, cfg Config, password string, registere
 		if len(scope) > 0 {
 			query += " WHERE " + strings.Join(scope, " AND ")
 		}
-		query += " ORDER BY " + strings.Join(order, ", ") + " LIMIT " + strconv.Itoa(MaxLocalResultRows+1)
+		query += " ORDER BY " + strings.Join(order, ", ") + resultRowLimit(limit, false)
 		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		types := resultNativeTypes(current.Columns)
-		for rows.Next() {
-			if len(result) == MaxLocalResultRows {
+		for count := 0; rows.Next(); count++ {
+			if limit > 0 && count == limit {
 				return ErrResultTableScanLimit
 			}
 			values, err := rows.Values()
 			if err != nil {
 				return err
 			}
-			row := make(engine.RawRow, len(table.Fields))
-			for i, field := range table.Fields {
+			row := make(engine.RawRow, len(fields))
+			for i, field := range fields {
 				row[field.ID] = normalizeSourceValue(values[i], field.Type, types[field.ColumnName] == "timestamp")
 			}
-			result = append(result, row)
+			if err := visit(row); err != nil {
+				return err
+			}
 		}
 		return rows.Err()
 	})
-	return result, err
 }
 
 type ResultValuePage struct {
@@ -302,7 +365,8 @@ type ResultValuePage struct {
 	Sample bool
 }
 
-func ReadLocalResultValues(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {
+func (target ResultTarget) ReadValues(ctx context.Context, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {
+	cfg := target.config
 	if mysqlProtocol(cfg.ConnectorType) {
 		return readMySQLValues(ctx, cfg, password, registered, table, field, orgs, page)
 	}
@@ -310,7 +374,7 @@ func ReadLocalResultValues(ctx context.Context, cfg Config, password string, reg
 		return readOracleValues(ctx, cfg, password, registered, table, field, orgs, page)
 	}
 	result := []any{}
-	err := withLocalPostgres(ctx, cfg, password, func(tx pgx.Tx) error {
+	err := withPostgresResult(ctx, cfg, password, func(tx pgx.Tx) error {
 		relation, current, err := lockLocalResult(ctx, tx, registered, table)
 		if err != nil {
 			return err

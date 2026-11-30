@@ -201,6 +201,9 @@ test('plans, corrects a rejected optimization, and delivers only the reviewed re
   const service = await startService(t, (payload, turn) => {
     if (turn === 1) {
       assert.deepEqual(payload.tools.map(item => item.function.name), ['plan_task', 'submit_optimization', 'complete_task'])
+      const instructions = messageText(payload.messages.find(message => message.role === 'system'))
+      assert.match(instructions, /逻辑、样式分别按各自列表从上到下的顺序表示优先级/)
+      assert.match(instructions, /兼容的规则均须保留/)
     } else {
       assert.match(lastToolFeedback(payload), feedback[turn - 2])
     }
@@ -389,6 +392,50 @@ test('presents verified evidence for named channels and periods in the first top
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), topicReport)
   assert.equal(service.turns.length, 2)
+})
+
+test('omits redundant lookup for fully visible topic evidence and reports actual coverage for review', async t => {
+  const input = { ...topicInput, topicDesign: '说明渠道的预算执行情况。', datasets: [{ ...topicInput.datasets[0], rows: [topicTotal, topicTarget] }] }
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) {
+      const first = JSON.parse(messageText(payload.messages.at(-1)))
+      assert.deepEqual(payload.tools.map(item => item.function.name), ['submit_topic_conclusion', 'complete_task'])
+      assert.match(first.evidenceScope, /全部展示/)
+      assert.match(first.referenceSyntaxExample.heading, /r56\.period/)
+      return tool('submit_topic_conclusion', { ...topicReport, sections: [
+        ...topicReport.sections, { heading: '明细', layout: 'table', fields: ['period', 'budgetGap'], rowIds: ['r56'] },
+        { heading: '补充', layout: 'table', fields: ['channel', 'budgetGap'], rowIds: ['r56'] },
+      ] })
+    }
+    assert.match(lastToolFeedback(payload), /d1（day）1 条.*各表行数依次为 1、1.*正文有 1 段.*第1表和第2表重复展示了 1 条证据/)
+    return review('v1')
+  })
+  const response = await service.run('topic-conclusion', input)
+  assert.equal(response.status, 200)
+  assert.equal(service.turns.length, 2)
+})
+
+test('repairs a compact evidence table, reviews it and returns canonical references to the platform', async t => {
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 3) {
+      assert.match(lastToolFeedback(payload), /候选结果 v2/)
+      return review('v2')
+    }
+    if (turn === 2) assert.match(lastToolFeedback(payload), /sections\[0\]\.fields\[1\].*amount.*netRevenue/)
+    return tool('submit_topic_conclusion', {
+      title: '预算核对', sections: [{ heading: '日度', layout: 'table',
+        fields: ['period', turn === 1 ? 'amount' : 'netRevenue', 'attainmentRate'], rowIds: ['r2'],
+      }],
+    })
+  })
+  const response = await service.run('topic-conclusion', { ...topicInput, topicDesign: '按日展示净收入和达成率。' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    title: '预算核对', sections: [{ heading: '日度', layout: 'table', items: [], columns: ['期间', '净收入', '达成率'],
+      rows: [['{{r2.period}}', '{{r2.netRevenue}}', '{{r2.attainmentRate}}']],
+    }],
+  })
+  assert.deepEqual((await service.finishedWorkflow).validationFailures, { topic_evidence_field: 1 })
 })
 
 test('only permits citing unshown topic evidence after retrieving it in a batch', { timeout: 12_000 }, async t => {
@@ -583,6 +630,84 @@ const packageInput = {
 const packageSource = packagePrompt.slice(packagePrompt.indexOf('\n(input) =>') + 1)
 const wrongPackageSource = packageSource.replace('(group.actual - group.budget).toString()', 'group.actual.toString()')
 
+test('publishes fixed budget plans through HTTP without requesting a model and replays the exact script', { timeout: 12_000 }, async t => {
+  const service = await startService(t, () => assert.fail('fixed contracts must not require a provider'))
+  const daily = { id: 'daily', grain: 'day', rule: { presentation: { gapColors: true, views: ['channels', 'overview', 'largestGaps'] } } }
+  const monthly = { id: 'monthly', grain: 'month', rule: { presentation: { views: ['periods', 'trend'], gapColors: false } } }
+  const request = { datasets: [monthly, daily], correction: '' }
+  const generate = () => service.run('generate-package', request, undefined, undefined, undefined, scopeHeaders('rule-publish', publishSession))
+  const generated = await generate()
+  assert.equal(generated.status, 200)
+  const result = await generated.json()
+  assert.deepEqual(result.scripts.map(s => s.datasetId), ['monthly', 'daily'])
+  assert.deepEqual(await (await generate()).json(), result)
+  for (const [i, { source }] of result.scripts.entries()) {
+    const { grain, rule: { presentation } } = request.datasets[i]
+    const period = grain === 'month' ? '2026-11' : '2026-11-28'
+    const rows = [
+      { period, channel: '甲', actualCents: '90071992547409935', budgetCents: '0', through: '' },
+      { period, channel: '乙', actualCents: '1', budgetCents: '-32', through: '2026-11-28' },
+    ]
+    const execution = await service.run('execute-package', { source, dataset: { id: 'another-id', grain, rows } })
+    assert.equal(execution.status, 200)
+    const replay = await execution.json()
+    assert.equal(replay.scriptSha256, createHash('sha256').update(source).digest('hex'))
+    const [out] = replay.datasets
+    assert.equal(out.id, 'another-id')
+    assert.equal(out.gapColors, presentation.gapColors)
+    assert.deepEqual(out.views, presentation.views)
+    assert.equal(out.groups.length, 4)
+    assert.equal(out.groups.find(g => !g.period).gapCents, '90071992547409968')
+    assert.equal(out.groups.find(g => g.channel === '甲').attainmentBps, null)
+    assert.equal(out.groups.find(g => g.channel === '乙').attainmentBps, '-313')
+  }
+  assert.equal(service.turns.length, 0)
+})
+
+test('keeps unrecognized package instructions on the agent path without discarding fields', { timeout: 12_000 }, async t => {
+  let sent
+  const service = await startService(t, (payload, _turn, response) => {
+    assert.deepEqual(JSON.parse(messageText(payload.messages.find(message => message.role === 'user'))), sent)
+    response.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'test' } }))
+  })
+  const presentation = { views: ['overview'], gapColors: false }
+  const dataset = { id: 'd', grain: 'day', rule: { presentation } }
+  const cases = [
+    { datasets: [dataset], instructions: '独立核对每条退货' },
+    { datasets: [dataset], correction: '额外核对原有规则' },
+    { datasets: [{ ...dataset, requirement: '只统计指定渠道' }] },
+    { datasets: [{ ...dataset, rule: { presentation, filter: '剔除退货' } }] },
+    { datasets: [{ ...dataset, rule: { presentation: { ...presentation, rounding: 'truncate' } } }] },
+    ...[{}, { views: [], gapColors: true }, { views: ['channels', 'channels'], gapColors: true },
+      { views: ['unrecognized'], gapColors: false }, { views: ['channels'], gapColors: 'false' }].map(p =>
+      ({ datasets: [{ ...dataset, rule: { presentation: p } }] })),
+  ]
+  for (sent of cases) {
+    const response = await service.run('generate-package', sent)
+    assert.equal(response.status, 502)
+    assert.deepEqual(await response.json(), { error: 'model_provider_rejected' })
+  }
+  assert.equal(service.turns.length, cases.length)
+})
+
+test('keeps the fixed script and calls the agent for the open contract in a mixed package', { timeout: 12_000 }, async t => {
+  const pending = { id: 'open', grain: 'day', rule: { note: '旧版契约，展示规则由发布代理生成' } }
+  const fixed = { id: 'fixed', grain: 'month', rule: { presentation: { views: ['trend'], gapColors: true } } }
+  const service = await startService(t, (payload, turn) => {
+    assert.deepEqual(JSON.parse(messageText(payload.messages.find(message => message.role === 'user'))).datasets, [pending])
+    if (turn === 1) return plan
+    if (turn === 2) return tool('register_scripts', { scripts: [{ datasetId: pending.id, source: packageSource }] })
+    return tool('complete_task', { candidate: 'v1', checks: ['已复核合成样本。'] })
+  })
+  const response = await service.run('generate-package', { datasets: [pending, fixed] })
+  assert.equal(response.status, 200)
+  const { scripts } = await response.json()
+  assert.deepEqual(scripts.map(script => script.datasetId), ['open', 'fixed'])
+  assert.equal(scripts[0].source, packageSource)
+  assert.notEqual(scripts[1].source, packageSource)
+  assert.equal(service.turns.length, 3)
+})
+
 test('delegates independent package scripts and repairs a worker candidate before assembly', { timeout: 12_000 }, async t => {
   const workerTurns = new Map()
   let coordinatorTurns = 0
@@ -660,4 +785,15 @@ test('requires a fresh submission when a replacement script fails package prefli
   assert.equal(response.status, 502)
   assert.deepEqual(await response.json(), { error: 'model_output_invalid' })
   assert.equal(service.turns.length, 4)
+})
+
+test('page help can select only known facts and has no editing tool', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (payload, turn) => {
+    assert.deepEqual(payload.tools.map(item => item.function.name), ['select_page_facts'])
+    return tool('select_page_facts', { ids: [turn === 1 ? 'unknown_fact' : 'status'] })
+  })
+  const response = await service.run('page-help', { question: '已发布吗？', facts: [{ id: 'status', text: '当前发布版本 v2' }] })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { ids: ['status'] })
+  assert.equal(service.turns.length, 2)
 })

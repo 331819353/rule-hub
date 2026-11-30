@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math/big"
 	"slices"
 	"strings"
@@ -28,16 +29,18 @@ type packageSource struct {
 
 type publishedRuleScript struct {
 	packageSource
-	SHA256    string   `json:"sha256"`
-	Grain     string   `json:"grain"`
-	RuleIDs   []string `json:"ruleIds"`
-	FieldIDs  []string `json:"fieldIds"`
-	Views     []string `json:"views"`
-	GapColors bool     `json:"gapColors"`
+	SHA256     string                `json:"sha256"`
+	Grain      string                `json:"grain"`
+	RuleIDs    []string              `json:"ruleIds"`
+	FieldIDs   []string              `json:"fieldIds"`
+	Views      []string              `json:"views"`
+	GapColors  bool                  `json:"gapColors"`
+	Plan       *datasetExecutionPlan `json:"plan,omitempty"`
+	PlanSHA256 string                `json:"planSha256,omitempty"`
 }
 
 func (p *publishedRulePackage) script(datasetID string) *publishedRuleScript {
-	if p != nil && p.Contract == budgetPackageContract {
+	if p != nil && (p.Contract == budgetPackageContract || p.Contract == plannedPackageContract) {
 		for i := range p.Scripts {
 			if p.Scripts[i].DatasetID == datasetID {
 				return &p.Scripts[i]
@@ -65,6 +68,14 @@ func packageFieldIDs(profile *budgetProfile, columns []engine.Column) []string {
 }
 
 func checkPackageFields(rq *request, binding registeredTable, columns []engine.Column, script *publishedRuleScript) error {
+	if script.Plan != nil {
+		if script.PlanSHA256 != jsonFingerprint(script.Plan) || !slices.Equal(script.Plan.fieldIDs(), script.FieldIDs) || !script.Plan.checkFields(columns) {
+			return issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", "数据集字段与已发布执行计划不兼容", "")
+		}
+		if script.Plan.Contract == rowPlanContract {
+			return nil
+		}
+	}
 	profile := effectBudgetProfile(rq, binding, columns)
 	if profile == nil || !slices.Equal(packageFieldIDs(profile, columns), script.FieldIDs) ||
 		profile.columns.Monthly != (script.Grain == "month") {
@@ -100,40 +111,139 @@ type packageReleaseInput struct {
 	rule   body
 }
 
-func (s *Server) collectPackageReleaseInputs(rq *request, raw json.RawMessage) ([]packageReleaseInput, error) {
+type plannedRuleDataset struct {
+	spec   publishedRuleScript
+	table  engine.Table
+	access grant
+}
+
+type rulePreflight struct {
+	config   engine.Config
+	datasets []plannedRuleDataset
+}
+
+func (p rulePreflight) view() body {
+	plans := make([]*datasetExecutionPlan, 0, len(p.datasets))
+	for _, dataset := range p.datasets {
+		plans = append(plans, dataset.spec.Plan)
+	}
+	return body{"datasets": plans}
+}
+
+// The rule author must be able to both read and compute with each input.
+// A nil grant is unrestricted, while an explicit empty list grants no fields.
+func ruleInputFields(access grant) []string {
+	if access.Usable == nil {
+		return access.Readable
+	}
+	if access.Readable == nil {
+		return access.Usable
+	}
+	fields := make([]string, 0, len(access.Readable))
+	for _, id := range access.Readable {
+		if slices.Contains(access.Usable, id) {
+			fields = append(fields, id)
+		}
+	}
+	return fields
+}
+
+// Compile the authoritative projection used by publication without querying a
+// data source. Return a plan only after checking every input against both grants.
+func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePreflight, error) {
 	cfg, err := engine.DecodeConfig(raw)
 	if err != nil {
-		return nil, err
+		return rulePreflight{}, err
 	}
-	var inputs []packageReleaseInput
+	checked := rulePreflight{config: cfg}
+	grants := rq.userDataGrants()
 	rules := publishedEffectRules(cfg)
-	for _, dataset := range sceneDatasets(cfg) {
+	for index, dataset := range sceneDatasets(cfg) {
 		selected, _ := cfg.ForDataset(dataset.DatasetID)
-		binding, _ := s.resolveTable(rq.tenant, selected.DataScope.TableID)
+		binding, found := s.resolveTable(rq.tenant, selected.DataScope.TableID)
+		access, granted := grants[binding.Table.ID]
+		if !found || !granted || binding.Disabled {
+			return rulePreflight{}, denied()
+		}
 		projection, err := engine.ProjectColumns(selected, binding.Table, engine.Options{})
 		if err != nil {
-			return nil, err
+			return rulePreflight{}, err
+		}
+		visible, err := engine.ProjectColumns(selected, binding.Table, engine.Options{ReadableFieldIDs: ruleInputFields(access)})
+		if err != nil {
+			return rulePreflight{}, err
 		}
 		profile := effectBudgetProfile(rq, binding, projection)
-		scope := rulePreviewScope(cfg, dataset.DatasetID)
-		rule := effectRule(rules, scope)
-		if profile == nil {
-			if rule != nil {
-				return nil, badConfig("/config/datasets", "此数据集的业务规则尚无可独立复算的脚本契约")
+		plan, err := compileDatasetPlan(cfg, dataset.DatasetID, projection, binding.Table, profile)
+		if err != nil && len(visible) != len(projection) {
+			// Only expose a diagnostic the editor could reproduce with visible
+			// fields. A hidden field can otherwise change a lookup into an ambiguity.
+			_, visibleErr := compileDatasetPlan(cfg, dataset.DatasetID, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
+			if visibleErr == nil || visibleErr.Error() != err.Error() || asProblem(visibleErr).Field != asProblem(err).Field {
+				return rulePreflight{}, denied()
 			}
+		}
+		if err != nil {
+			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
+		}
+		if plan == nil {
 			continue
 		}
-		if rules.HasConflictForDataset(scope, cfg.AgentLogicRules, cfg.AgentStyleRules) {
-			return nil, badConfig("/config/ruleOptimization", "请先处理适用规则中的冲突")
+		spec := publishedRuleScript{packageSource: packageSource{DatasetID: dataset.DatasetID},
+			FieldIDs: plan.fieldIDs(), RuleIDs: scopedPackageRuleIDs(cfg, selected, dataset.DatasetID),
+			Plan: plan, PlanSHA256: jsonFingerprint(plan)}
+		if !packageFieldsUsable(access.Usable, spec.physicalInputs()) || !packageFieldsUsable(access.Readable, spec.physicalInputs()) || !plan.checkFields(visible) {
+			return rulePreflight{}, denied()
 		}
-		sample, err := s.collectEffectSample(rq, cfg, dataset.DatasetID, rulePreviewSampleSize)
+		if rules.HasConflictForDataset(rulePreviewScope(cfg, dataset.DatasetID), cfg.AgentLogicRules, cfg.AgentStyleRules) {
+			err := badConfig("/config/ruleOptimization", "请先处理适用规则中的冲突")
+			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
+		}
+		checked.datasets = append(checked.datasets, plannedRuleDataset{spec: spec, table: binding.Table, access: access})
+	}
+	return checked, nil
+}
+
+func planDatasetError(err error, dataset engine.Dataset, table engine.Table, index int) error {
+	p := asProblem(err)
+	if p.Status != 422 {
+		return err
+	}
+	diagnostic := *p
+	diagnostic.Details = maps.Clone(p.Details)
+	if diagnostic.Details == nil {
+		diagnostic.Details = body{}
+	}
+	if diagnostic.Code == "INVALID_CONFIGURATION" && diagnostic.Details["responsibility"] == nil {
+		diagnostic.Details["responsibility"] = "business"
+	}
+	diagnostic.Details["datasetId"] = dataset.DatasetID
+	diagnostic.Details["datasetName"] = effectDatasetName(dataset, table.Name, index)
+	return &diagnostic
+}
+
+func (s *Server) collectPackageReleaseInputs(rq *request, checked rulePreflight) ([]packageReleaseInput, error) {
+	var inputs []packageReleaseInput
+	for _, dataset := range checked.datasets {
+		spec := dataset.spec
+		plan := spec.Plan
+		if plan.Contract == rowPlanContract {
+			spec.Grain, spec.SHA256 = "row", spec.PlanSHA256
+			inputs = append(inputs, packageReleaseInput{spec: spec, sample: effectSample{table: dataset.table, access: dataset.access}})
+			continue
+		}
+		sample, err := s.collectEffectSample(rq, checked.config, spec.DatasetID, rulePreviewSampleSize)
 		if err != nil {
 			return nil, err
 		}
-		fields := packageFieldIDs(profile, projection)
-		if sample.budget == nil || !slices.Equal(fields, packageFieldIDs(sample.budget, sample.Columns)) {
+		if sample.budget == nil || !slices.Equal(spec.FieldIDs, packageFieldIDs(sample.budget, sample.Columns)) {
 			return nil, denied()
 		}
+		sample.Rows, err = plan.filterBudgetRows(sample.Rows)
+		if err != nil {
+			return nil, err
+		}
+		scope := rulePreviewScope(checked.config, spec.DatasetID)
 		input, err := s.prepareBudgetScript(rq, sample, scope, "", nil)
 		if err != nil {
 			return nil, err
@@ -144,15 +254,40 @@ func (s *Server) collectPackageReleaseInputs(rq *request, raw json.RawMessage) (
 				return nil, err
 			}
 		}
-		inputs = append(inputs, packageReleaseInput{sample, publishedRuleScript{
-			packageSource: packageSource{DatasetID: dataset.DatasetID},
-			Grain:         input.Grain, FieldIDs: fields, RuleIDs: scopedPackageRuleIDs(cfg, selected, dataset.DatasetID),
-		}, input, rule})
+		spec.Grain = input.Grain
+		// Row filtering is already part of the checked plan. The budget script
+		// receives only eligible rows and the fixed aggregation contract.
+		inputs = append(inputs, packageReleaseInput{sample: sample, spec: spec, input: input, rule: body{"presentation": plan.Budget}})
 	}
 	return inputs, nil
 }
 
 func (s *Server) generatePublishedPackage(ctx context.Context, inputs []packageReleaseInput) (*publishedRulePackage, error) {
+	pkg := &publishedRulePackage{Contract: plannedPackageContract}
+	var budgets []packageReleaseInput
+	for _, item := range inputs {
+		if item.input == nil {
+			pkg.Scripts = append(pkg.Scripts, item.spec)
+		} else {
+			budgets = append(budgets, item)
+		}
+	}
+	if len(budgets) > 0 {
+		checked, err := s.generateBudgetPackage(ctx, budgets)
+		if err != nil {
+			return nil, err
+		}
+		pkg.Scripts = append(pkg.Scripts, checked.Scripts...)
+	}
+	if !slices.ContainsFunc(pkg.Scripts, func(script publishedRuleScript) bool {
+		return script.Plan != nil && (script.Plan.Contract != budgetPackageContract || len(script.Plan.Steps) > 0)
+	}) {
+		pkg.Contract = budgetPackageContract
+	}
+	return pkg, nil
+}
+
+func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageReleaseInput) (*publishedRulePackage, error) {
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则脚本生成服务", "")
 	}
@@ -204,6 +339,12 @@ func (s *Server) validateGeneratedPackage(ctx context.Context, inputs []packageR
 		if err != nil {
 			return nil, "数据集 " + item.input.ID + " 的脚本未通过复算。检查字段类型、三个分组层级、条数、截止日期和 BigInt 舍入。缺省期间、渠道和截止日期须为显式空字符串。", err
 		}
+		if script.Plan != nil && script.Plan.Budget != nil {
+			presentation := script.Plan.Budget
+			if output.GapColors != presentation.GapColors || (len(presentation.Views) > 0 && !slices.Equal(output.Views, presentation.Views)) {
+				return nil, "数据集 " + item.input.ID + " 的展示与规则不符，请按 rule.presentation 精确返回 gapColors 和指定的 views 顺序。", invalidPiOutput()
+			}
+		}
 		script.Views, script.GapColors = output.Views, output.GapColors
 		for _, rows := range packageValidationRows(script.Grain) {
 			if _, err := s.executePackageScript(ctx, script, "validation", rows, referenceBudgetFixture(rows)); err != nil {
@@ -237,9 +378,70 @@ func (s *Server) executePackageScript(ctx context.Context, script publishedRuleS
 		return budgetScriptDisplay{}, invalidPiOutput()
 	}
 	if (len(rows) > 0 || len(output.Groups) > 0) && !sameBudgetGroups(output.Groups, expected) {
-		return budgetScriptDisplay{}, issue(422, "CALCULATION_MISMATCH", "脚本结果与独立校验不一致，无法使用这套规则", "")
+		return budgetScriptDisplay{}, issue(422, "CALCULATION_MISMATCH", "平台生成的脚本结果与独立复算不一致", "")
 	}
 	return output, nil
+}
+
+// Validate all of a source page before adding any facts to the dataset.
+func (s *Server) verifyPublishedBudgetBatch(rq *request, sample effectSample, script publishedRuleScript, id string, totals budgetTotals) (int, error) {
+	input, keys, err := budgetScriptInput(sample, id)
+	if err != nil {
+		return 0, err
+	}
+	oracle := budgetTotals{}
+	err = s.recalculateBudgetBatches(rq, sample, keys, input.Rows, func(groups []dbconnection.BudgetAggregate) error {
+		oracle.merge(groups)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return s.verifyBudgetPage(rq.r.Context(), script, id, input.Rows, oracle.groups(), totals)
+}
+
+func (s *Server) verifyBudgetPage(ctx context.Context, script publishedRuleScript, id string, rows []budgetScriptRow, oracle []dbconnection.BudgetAggregate, totals budgetTotals) (int, error) {
+	if len(rows) == 0 {
+		if len(oracle) != 0 {
+			return 0, issue(409, "CALCULATION_SOURCE_CHANGED", "Oracle 数据与本次计算范围无法对应", "")
+		}
+		_, err := s.executePackageScript(ctx, script, id, nil, nil)
+		return 0, err
+	}
+	checked := budgetTotals{}
+	// The VM has a 120 KiB output ceiling. Check the encoded size of the
+	// expected result and the row input before running the published code.
+	var run func([]budgetScriptRow) error
+	run = func(window []budgetScriptRow) error {
+		expected := referenceBudgetFixture(window)
+		groupJSON, _ := json.Marshal(expected)
+		rowJSON, _ := json.Marshal(window)
+		if len(groupJSON) > 96<<10 || len(rowJSON) > 256<<10 {
+			mid := len(window) / 2
+			if mid == 0 {
+				return issue(422, "PI_INPUT_TOO_LARGE", "单行预算数据超过规则脚本处理上限", "")
+			}
+			if err := run(window[:mid]); err != nil {
+				return err
+			}
+			return run(window[mid:])
+		}
+		output, err := s.executePackageScript(ctx, script, id, window, expected)
+		if err == nil {
+			checked.merge(output.Groups)
+		}
+		return err
+	}
+	for window := range slices.Chunk(rows, 256) {
+		if err := run(window); err != nil {
+			return 0, err
+		}
+	}
+	if !sameBudgetGroups(checked.groups(), oracle) {
+		return 0, issue(422, "CALCULATION_MISMATCH", "发布脚本与 Oracle 的分组、条数或金额不一致", "")
+	}
+	totals.merge(oracle)
+	return len(rows), nil
 }
 
 func packageValidationRows(grain string) [][]budgetScriptRow {
@@ -248,11 +450,11 @@ func packageValidationRows(grain string) [][]budgetScriptRow {
 		first, second = "2031-01-01", "2031-01-02"
 	}
 	return [][]budgetScriptRow{nil, {
-		{first, "校验甲", "90071992547409930", "90071992547409931", "2031-01-02"},
-		{first, "校验甲", "-19", "31", "2031-01-03"},
-		{first, "校验乙", "9", "0", ""},
-		{second, "校验乙", "1", "32", "2031-02-01"},
-		{second, "校验丙", "-1", "32", "2031-02-01"},
+		{Period: first, Channel: "校验甲", Actual: "90071992547409930", Budget: "90071992547409931", Through: "2031-01-02"},
+		{Period: first, Channel: "校验甲", Actual: "-19", Budget: "31", Through: "2031-01-03"},
+		{Period: first, Channel: "校验乙", Actual: "9", Budget: "0", Through: ""},
+		{Period: second, Channel: "校验乙", Actual: "1", Budget: "32", Through: "2031-02-01"},
+		{Period: second, Channel: "校验丙", Actual: "-1", Budget: "32", Through: "2031-02-01"},
 	}}
 }
 
@@ -277,6 +479,12 @@ func (totals budgetTotals) add(key budgetGroupKey, actual, budget, through strin
 	total.budget.Add(&total.budget, b)
 	total.rows += rows
 	total.through = max(total.through, through)
+}
+
+func (totals budgetTotals) merge(groups []dbconnection.BudgetAggregate) {
+	for _, group := range groups {
+		totals.add(budgetGroupKey{group.Period, group.Channel}, group.Actual, group.Budget, group.Through, group.Rows)
+	}
 }
 
 func (totals budgetTotals) groups() []dbconnection.BudgetAggregate {

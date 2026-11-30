@@ -58,6 +58,16 @@ func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoin
 }
 
 func (p *Tester) ReadResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, visit func(map[string]json.RawMessage) error) error {
+	return p.readResult(ctx, cfg, credentials, endpoint, false, visit)
+}
+
+// ScanResult follows the registered cursor to its end. Individual responses
+// remain size-bounded, and the caller supplies the complete execution deadline.
+func (p *Tester) ScanResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, visit func(map[string]json.RawMessage) error) error {
+	return p.readResult(ctx, cfg, credentials, endpoint, true, visit)
+}
+
+func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, complete bool, visit func(map[string]json.RawMessage) error) error {
 	cfg, err := p.Validate(cfg)
 	if err != nil {
 		return err
@@ -83,12 +93,17 @@ func (p *Tester) ReadResult(ctx context.Context, cfg Config, credentials Credent
 	}
 	remaining, seenRows := int64(maxResultBytes), 0
 	seenCursors := map[string]bool{}
-	for range maxResultPages {
+	for page := 0; complete || page < maxResultPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
 		if err != nil {
 			return err
 		}
-		remaining -= int64(len(data))
+		if !complete {
+			remaining -= int64(len(data))
+		}
 		if !json.Valid(data) {
 			return ErrResponseInvalid
 		}
@@ -99,7 +114,7 @@ func (p *Tester) ReadResult(ctx context.Context, cfg Config, credentials Credent
 		decoder := json.NewDecoder(bytes.NewReader(array))
 		_, _ = decoder.Token()
 		for decoder.More() {
-			if seenRows == maxResultRows {
+			if !complete && seenRows == maxResultRows {
 				return ErrResultLimit
 			}
 			seenRows++

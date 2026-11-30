@@ -1,8 +1,11 @@
 package platform
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -18,20 +21,22 @@ import (
 const topicAPI = "/api/v1/topics"
 
 type apiKey struct {
-	ID         string            `json:"keyId"`
-	Name       string            `json:"name"`
-	Prefix     string            `json:"prefix"`
-	Topics     map[string]string `json:"topics"`
-	CreatedAt  time.Time         `json:"createdAt"`
-	RevokedAt  *time.Time        `json:"revokedAt,omitempty"`
-	Credential string            `json:"apiKey,omitempty"`
+	ID         string                `json:"keyId"`
+	Name       string                `json:"name"`
+	Prefix     string                `json:"prefix"`
+	Topics     map[string]string     `json:"topics"`
+	CreatedAt  time.Time             `json:"createdAt"`
+	RevokedAt  *time.Time            `json:"revokedAt,omitempty"`
+	ExpiresAt  *time.Time            `json:"expiresAt,omitempty"`
+	Bindings   map[string]keyBinding `json:"bindings,omitempty"`
+	Credential string                `json:"apiKey,omitempty"`
 }
 
-const apiKeyColumns = "key_id,label,key_prefix,topic_scopes,created_at,revoked_at"
+const apiKeyColumns = "key_id,label,key_prefix,topic_scopes,created_at,revoked_at,expires_at,bindings"
 
 func scanAPIKey(row pgx.Row) (apiKey, error) {
 	var key apiKey
-	err := row.Scan(&key.ID, &key.Name, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt)
+	err := row.Scan(&key.ID, &key.Name, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt, &key.ExpiresAt, &key.Bindings)
 	return key, err
 }
 
@@ -54,6 +59,9 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 	if len(parts) == 1 && method == http.MethodPost {
 		return s.createAPIKey(rq)
 	}
+	if len(parts) == 2 && parts[1] == "metrics" && method == http.MethodGet {
+		return s.apiKeyMetrics(rq, "")
+	}
 	if len(parts) == 2 && parts[1] == "logs" && method == http.MethodGet {
 		return s.apiKeyLogs(rq, "")
 	}
@@ -65,7 +73,17 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 		}
 		return key, http.StatusOK, err
 	}
-	if len(parts) == 3 && parts[2] == "logs" && method == http.MethodGet {
+	if len(parts) == 3 && (parts[2] == "metrics" || parts[2] == "logs") && method == http.MethodGet {
+		var exists bool
+		if err := s.store.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rulehub_api_keys WHERE key_id=$1)`, parts[1]).Scan(&exists); err != nil {
+			return nil, 0, err
+		}
+		if !exists {
+			return nil, 0, missing()
+		}
+		if parts[2] == "metrics" {
+			return s.apiKeyMetrics(rq, parts[1])
+		}
 		return s.apiKeyLogs(rq, parts[1])
 	}
 	return nil, 0, missing()
@@ -73,11 +91,9 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 
 func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	var input struct {
-		Name   string `json:"name"`
-		Topics []struct {
-			Code  string `json:"code"`
-			Scope string `json:"scope"`
-		} `json:"topics"`
+		Name      string            `json:"name"`
+		ExpiresAt *time.Time        `json:"expiresAt"`
+		Topics    []keyTopicRequest `json:"topics"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -89,6 +105,14 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	if len(input.Topics) < 1 || len(input.Topics) > 100 {
 		return nil, 0, invalid("请选择 1 至 100 个已发布的分析主题", "/topics")
 	}
+	now := time.Now().UTC()
+	expiry := now.Add(30 * 24 * time.Hour)
+	if input.ExpiresAt != nil {
+		expiry = input.ExpiresAt.UTC()
+		if !expiry.After(now) || expiry.After(now.Add(90*24*time.Hour)) {
+			return nil, 0, invalid("过期时间须在签发后 90 天以内", "/expiresAt")
+		}
+	}
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
@@ -96,14 +120,17 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	}
 	defer tx.Rollback(ctx)
 	topics := make(map[string]string, len(input.Topics))
+	bindings := map[string]keyBinding{}
 	scopes := map[string]*tenantState{}
+	// Acquire tenant write locks in a consistent order when one key spans scopes.
+	slices.SortFunc(input.Topics, func(a, b keyTopicRequest) int { return strings.Compare(a.Scope, b.Scope) })
 	for _, entry := range input.Topics {
 		if !codePattern.MatchString(entry.Scope) || !codePattern.MatchString(entry.Code) || topics[entry.Code] != "" {
 			return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
 		}
 		scope := scopes[entry.Scope]
 		if scope == nil {
-			scope, err = s.store.load(ctx, tx, entry.Scope, false)
+			scope, err = s.store.load(ctx, tx, entry.Scope, true)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, 0, missing()
 			}
@@ -116,12 +143,22 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 		if !topicHasAPIOutput(scope, topic) {
 			return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "请为所选主题发布至少一种对外输出", "/topics")
 		}
+		binding, err := provisionKeyCaller(rq, scope, topic, entry, name)
+		if err != nil {
+			return nil, 0, err
+		}
+		bindings[entry.Code] = binding
 		topics[entry.Code] = entry.Scope
+	}
+	for _, scope := range scopes {
+		if err := s.store.save(ctx, tx, scope); err != nil {
+			return nil, 0, err
+		}
 	}
 	secret := "rh_" + randomToken()
 	keyID := "key_" + randomToken()[:16]
-	key, err := scanAPIKey(tx.QueryRow(ctx, `INSERT INTO rulehub_api_keys (key_id,secret_digest,key_prefix,label,topic_scopes,created_by)
-		VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+apiKeyColumns, keyID, digest(secret), secret[:11], name, topics, rq.account.user))
+	key, err := scanAPIKey(tx.QueryRow(ctx, `INSERT INTO rulehub_api_keys (key_id,secret_digest,key_prefix,label,topic_scopes,created_by,expires_at,bindings)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING `+apiKeyColumns, keyID, digest(secret), secret[:11], name, topics, rq.account.user, expiry, bindings))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -134,10 +171,7 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 }
 
 func topicHasAPIOutput(scope *tenantState, topic *object) bool {
-	return topic != nil && scope.Status != "frozen" && slices.ContainsFunc(topicOutputKinds, func(kind string) bool {
-		service, _, _ := currentTopicService(scope, topic, kind)
-		return service != nil
-	})
+	return len(topicServiceBindings(scope, topic)) > 0
 }
 
 func currentTopicService(t *tenantState, topic *object, kind string) (*object, *version, serviceConfig) {
@@ -159,7 +193,7 @@ func currentTopicService(t *tenantState, topic *object, kind string) (*object, *
 		if err != nil || cfg.Topic != topic.Code {
 			return nil, empty
 		}
-		binding := cfg.topicReference().storedSnapshot(t)
+		binding := cfg.publishedTopic(t, release)
 		if binding == nil || binding.Version != topicVersion.Version {
 			return nil, empty
 		}
@@ -186,35 +220,81 @@ func currentTopicService(t *tenantState, topic *object, kind string) (*object, *
 	return selected, release, config
 }
 
-func (s *Server) topicKeyAccess(rq *request, t *tenantState, keyID, tokenDigest, topicCode, kind string) (*caller, *object, *version, serviceConfig, error) {
-	var empty serviceConfig
-	var permitted bool
-	err := rq.tx.QueryRow(rq.r.Context(), `SELECT revoked_at IS NULL AND (topic_scopes->>$3=$4) IS TRUE
-		FROM rulehub_api_keys WHERE key_id=$1 AND secret_digest=$2`, keyID, tokenDigest, topicCode, t.ID).Scan(&permitted)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !permitted {
-		return nil, nil, nil, empty, denied()
+func (s *Server) topicKeyAccess(rq *request, t *tenantState, keyID, tokenDigest, topicCode, kind string, version int) (*caller, *object, *version, serviceConfig, error) {
+	key, err := scanAPIKey(rq.tx.QueryRow(rq.r.Context(), "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE key_id=$1 AND secret_digest=$2", keyID, tokenDigest))
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !key.active(time.Now()) {
+		return nil, nil, nil, serviceConfig{}, invalidAPIKey()
 	}
 	if err != nil {
-		return nil, nil, nil, empty, err
+		return nil, nil, nil, serviceConfig{}, err
 	}
-	topic := t.Resources["topics"][topicCode]
-	if t.Status == "frozen" || topic == nil {
-		return nil, nil, nil, empty, missing()
+	return key.access(rq, t, topicCode, kind, version)
+}
+
+func invalidAPIKey() *problem {
+	return issue(401, "INVALID_API_KEY", "API Key 无效、已过期或已撤销", "")
+}
+
+func (k apiKey) active(now time.Time) bool {
+	return k.RevokedAt == nil && (k.ExpiresAt == nil || now.Before(*k.ExpiresAt))
+}
+
+// Inspect only the cursor for dispatch. The selected handler validates the complete
+// request, including the cursor's caller, service, expiry and parameters.
+func (s *Server) topicReadVersion(rq *request, kind string) (int, error) {
+	query := rq.r.URL.Query()
+	if values, found := query["serviceVersion"]; found {
+		if len(values) != 1 {
+			return 0, invalid("请指定一个服务版本", "/serviceVersion")
+		}
+		if values[0] != "latest" {
+			if v, ok := positive(values[0]); ok {
+				return v, nil
+			}
+			return 0, invalid("服务版本须为正整数或 latest", "/serviceVersion")
+		}
 	}
-	service, release, cfg := currentTopicService(t, topic, kind)
-	if release == nil {
-		return nil, nil, nil, empty, missing()
+	cursor := query.Get("cursor")
+	if kind == "data-services" && rq.r.Method == http.MethodPost {
+		data, err := io.ReadAll(http.MaxBytesReader(rq.w, rq.r.Body, adminJSONLimit))
+		if err != nil {
+			return 0, invalid("查询请求过大或无法读取", "")
+		}
+		rq.r.Body = io.NopCloser(bytes.NewReader(data))
+		var request struct {
+			Page struct {
+				Cursor string `json:"cursor"`
+			} `json:"page"`
+		}
+		if json.Unmarshal(data, &request) == nil {
+			cursor = request.Page.Cursor
+		}
 	}
-	capability := objectTypes[kind]
-	serviceKey := capability + "/" + service.Code
-	view := *rq
-	view.tenant, view.ownerMode = t, true
-	c := &caller{ID: keyID, Status: "active", Services: map[string][]int{serviceKey: {release.Version}},
-		Outputs: map[string][]serviceOutput{serviceKey: availableOutputs(capability)}, Data: view.dataGrantsFor(topic.OwnerID, false)}
-	return c, service, release, cfg, nil
+	if cursor == "" {
+		return 0, nil
+	}
+	state, err := s.parseCursor(cursor)
+	return state.Version, err
 }
 
 func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
+	auth := strings.Fields(rq.r.Header.Get("Authorization"))
+	credential := rq.r.Header.Get("X-API-Key")
+	const keyLength = len("rh_") + 43
+	if credential == "" && len(auth) == 2 && strings.EqualFold(auth[0], "Bearer") {
+		credential = auth[1]
+	}
+	noKey := invalidAPIKey()
+	if len(credential) != keyLength || !strings.HasPrefix(credential, "rh_") {
+		return nil, noKey
+	}
+	return s.externalTopicDigest(rq, digest(credential))
+}
+
+// The worker resolves the original Key server-side for each attempt. External
+// requests can enter this path only after presenting the full credential.
+func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result body, resultErr error) {
+	noKey := invalidAPIKey()
 	start := time.Now().UTC()
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
@@ -231,43 +311,54 @@ func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
 			operation += "/" + parts[2]
 		}
 	}
-	auth := strings.Fields(rq.r.Header.Get("Authorization"))
-	credential := rq.r.Header.Get("X-API-Key")
-	const keyLength = len("rh_") + 43
-	if credential == "" && len(auth) == 2 && strings.EqualFold(auth[0], "Bearer") {
-		credential = auth[1]
-	}
-	noKey := issue(401, "INVALID_API_KEY", "API Key 无效或已撤销", "")
-	if len(credential) != keyLength || !strings.HasPrefix(credential, "rh_") {
-		return nil, noKey
-	}
-	tokenDigest := digest(credential)
+
 	ctx := rq.r.Context()
-	var keyID, scope string
-	var revoked bool
-	err := s.store.db.QueryRow(ctx, `SELECT key_id,COALESCE(topic_scopes->>$2,''),revoked_at IS NOT NULL
-		FROM rulehub_api_keys WHERE secret_digest=$1`, tokenDigest, topicCode).Scan(&keyID, &scope, &revoked)
+	key, err := scanAPIKey(s.store.db.QueryRow(ctx, "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE secret_digest=$1", tokenDigest))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, noKey
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { s.logAPIKeyCall(rq, keyID, topicCode, operation, start, result, resultErr) }()
-	if revoked {
+	keyID := key.ID
+	if rq.agentJob == nil {
+		defer func() { s.logAPIKeyCall(rq, keyID, topicCode, operation, start, result, resultErr) }()
+	}
+	if !key.active(time.Now()) {
 		return nil, noKey
 	}
-	if topicCode == "" {
+	discovery := rq.r.Method == http.MethodGet && (path == "" || path == "/")
+	if !discovery && topicCode == "" {
 		return nil, invalid("请在接口路径中指定分析主题编码", "/topicCode")
 	}
-	if scope == "" {
+	scope := key.Topics[topicCode]
+	if !discovery && scope == "" {
 		return nil, denied()
+	}
+	releaseQuota, err := s.acquireAgentQuota(ctx, keyID, rq.agentJob == nil)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseQuota()
+	if discovery {
+		operation = "discovery"
+		return s.discoverKeyTopics(rq, key)
+	}
+
+	if len(parts) == 3 && parts[1] == "jobs" && rq.r.Method == http.MethodGet {
+		operation = "jobs"
+		return s.agentJobStatus(rq, key, scope, topicCode, parts[2])
+	}
+	if len(parts) == 3 && parts[1] == "executions" && rq.r.Method == http.MethodGet && strings.HasPrefix(parts[2], "run_") && codePattern.MatchString(parts[2]) {
+		operation = "executions"
+		return s.getAgentExecution(rq, keyID, scope, topicCode, parts[2], tokenDigest)
 	}
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, missing()
 	}
 	kind := map[string]string{"rules": "rule-services", "data": "data-services", "conclusions": "conclusion-services"}[parts[1]]
-	if kind == "" {
+	contract := len(parts) == 2 && parts[1] == "openapi.json" && rq.r.Method == http.MethodGet
+	if kind == "" && !contract {
 		return nil, missing()
 	}
 	tx, err := s.store.db.Begin(ctx)
@@ -280,25 +371,52 @@ func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
 		return nil, err
 	}
 	rq.tenant, rq.tx = t, tx
-	c, service, release, config, err := s.topicKeyAccess(rq, t, keyID, tokenDigest, topicCode, kind)
+	if contract {
+		operation = "openapi"
+		return s.keyOpenAPI(rq, key, topicCode)
+	}
+	explicit, err := s.topicReadVersion(rq, kind)
+	if err != nil {
+		return nil, err
+	}
+	c, service, release, config, err := key.access(rq, t, topicCode, kind, explicit)
 	if err != nil {
 		return nil, err
 	}
 	rq.apiKeyID, rq.apiTopicCode = keyID, topicCode
 	allowed := []int{release.Version}
-	explicit := 0
-	if values, found := rq.r.URL.Query()["serviceVersion"]; found {
-		valid := false
-		if len(values) == 1 {
-			explicit, valid = positive(values[0])
-		}
-		if !valid {
-			return nil, invalid("服务版本须为正整数", "/serviceVersion")
-		}
-		if explicit != release.Version {
-			return nil, denied()
-		}
+	explicit = release.Version
+	if rq.agentJob != nil && service.Code != rq.agentJob.serviceCode {
+		return nil, denied()
 	}
+	if len(parts) == 2 && rq.r.Method == http.MethodPost && (parts[1] == "data" || parts[1] == "conclusions") && strings.EqualFold(strings.TrimSpace(rq.r.Header.Get("Prefer")), "respond-async") {
+		return s.enqueueAgentJob(rq, key, scope, topicCode, parts[1], service.Code, explicit)
+	}
+	defer func() {
+		if resultErr != nil {
+			return
+		}
+		latest, err := s.store.load(ctx, tx, scope, false)
+		if err == nil {
+			var current *caller
+			var currentService *object
+			current, currentService, _, _, err = s.topicKeyAccess(rq, latest, keyID, tokenDigest, topicCode, kind, explicit)
+			if err == nil && (currentService.Code != service.Code || s.agentResultScope(latest, current) != s.agentResultScope(t, c)) {
+				err = denied()
+			}
+			if err == nil {
+				verification := request{tenant: latest}
+				err = verification.useReleaseManifest(release)
+			}
+		}
+		if err == nil {
+			err = s.recordAgentResult(rq, keyID, topicCode, operation, service.Code, release, c, result)
+		}
+		if err != nil {
+			result, resultErr = nil, err
+		}
+	}()
+
 	switch {
 	case kind == "rule-services" && len(parts) == 2 && rq.r.Method == http.MethodGet:
 		return s.ruleList(rq, c, service, allowed, explicit)
@@ -324,6 +442,9 @@ func (s *Server) logAPIKeyCall(rq *request, keyID, topic, operation string, star
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(rq.r.Context()), 2*time.Second)
 	defer cancel()
 	status := http.StatusOK
+	if rq.status != 0 {
+		status = rq.status
+	}
 	var errorCode any
 	if callErr != nil {
 		p := asProblem(callErr)
@@ -344,15 +465,6 @@ func (s *Server) logAPIKeyCall(rq *request, keyID, topic, operation string, star
 
 func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 	ctx := rq.r.Context()
-	if keyID != "" {
-		var exists bool
-		if err := s.store.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rulehub_api_keys WHERE key_id=$1)`, keyID).Scan(&exists); err != nil {
-			return nil, 0, err
-		}
-		if !exists {
-			return nil, 0, missing()
-		}
-	}
 	var cursorTime *time.Time
 	var cursorID string
 	query := rq.r.URL.Query()

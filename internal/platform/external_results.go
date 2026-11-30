@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
 	"net/http"
 	"slices"
@@ -11,8 +12,6 @@ import (
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
-
-const completeRuleResultLimit = 1000
 
 func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *version, datasetID string) (body, error) {
 	if v.RulePackage == nil {
@@ -36,7 +35,7 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 		}
 		binding, _ := s.resolveTable(rq.tenant, table.ID)
 		projection, err := engine.ProjectColumns(selected, table, opts)
-		if err != nil || checkPackageFields(rq, binding, projection, &script) != nil || !packageFieldsUsable(opts.UsableFieldIDs, script.FieldIDs) {
+		if err != nil || checkPackageFields(rq, binding, projection, &script) != nil || !packageFieldsUsable(opts.UsableFieldIDs, script.physicalInputs()) || !packageFieldsUsable(opts.ReadableFieldIDs, script.physicalInputs()) {
 			continue
 		}
 		visibleRules := body{}
@@ -61,6 +60,10 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 		if slices.ContainsFunc(script.RuleIDs, func(id string) bool { return !visible[id] }) {
 			continue
 		}
+		if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+			scripts = append(scripts, body{"datasetId": script.DatasetID, "ruleIds": script.RuleIDs, "plan": script.Plan, "planSha256": script.PlanSHA256})
+			continue
+		}
 		profile := effectBudgetProfile(rq, binding, projection)
 		testCases := make([]body, 0, 2)
 		for _, rows := range packageValidationRows(script.Grain) {
@@ -74,7 +77,7 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 			"source": script.Source, "sha256": script.SHA256, "ruleIds": script.RuleIDs, "views": script.Views, "gapColors": script.GapColors,
 			"inputColumns": body{"period": profile.period, "channel": profile.channel, "actualCents": profile.actual,
 				"budgetCents": profile.budget, "through": profile.through},
-			"testCases": testCases,
+			"testCases": testCases, "plan": script.Plan, "planSha256": script.PlanSHA256,
 		})
 	}
 	if len(scripts) == 0 {
@@ -87,10 +90,6 @@ func packageFieldsUsable(usable, required []string) bool {
 	return usable == nil || !slices.ContainsFunc(required, func(id string) bool { return !slices.Contains(usable, id) })
 }
 
-func completeResultError() *problem {
-	return issue(422, "RESULT_INCOMPLETE", "授权查询超过可完整校验的行数，请缩小查询范围", "")
-}
-
 type resultDatasetProof struct {
 	tableID, scope string
 }
@@ -99,12 +98,19 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	var input struct {
 		Params      map[string]any `json:"params"`
 		SectionCode string         `json:"sectionCode"`
+		DatasetID   string         `json:"datasetId"`
 	}
 	if err := rq.decode(&input); err != nil || input.Params == nil {
 		return nil, issue(400, "INVALID_PARAMETERS", "请传入参数对象及可选的主题章节", "")
 	}
+	if input.DatasetID != "" && input.SectionCode == "" {
+		return nil, invalid("选择数据集时请同时指定 sectionCode", "/sectionCode")
+	}
 	v, err := serviceSnapshot(service, allowed, explicit, nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := rq.useReleaseManifest(v); err != nil {
 		return nil, err
 	}
 	if err := requireResultOutput(rq.tenant, caller, service.Code, v.Version, output); err != nil {
@@ -151,8 +157,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	resultRequest := *rq
 	resultRequest.r = rq.r.WithContext(ctx)
 	rq = &resultRequest
-	remaining := completeRuleResultLimit
+	sourceRows := 0
 	sections := []body{}
+	budgetSections := []body{}
+	hasRowPlan := false
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
 	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
@@ -185,7 +193,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "已发布规则包须覆盖章节的所有数据集", ""), entry.Code, true)
 		}
 		results := []body{}
+		budgetResults := []body{}
 		for datasetIndex, dataset := range datasets {
+			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
+				continue
+			}
 			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
 			script := rule.RulePackage.script(dataset.DatasetID)
 			if i < 0 || script == nil {
@@ -200,12 +212,23 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				return nil, sectionError(err, entry.Code, true)
 			}
 			result, proof, used, err := s.queryPackageDataset(rq, caller, datasetConfig, binding, name, declared[i],
-				*script, rulePreviewScope(scene, dataset.DatasetID), applied, remaining)
+				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output)
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
 			results, proofs = append(results, result), append(proofs, proof)
-			remaining -= used
+			sourceRows += used
+			if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+				hasRowPlan = true
+			} else {
+				budgetResults = append(budgetResults, result)
+			}
+		}
+		if len(results) == 0 {
+			return nil, missing()
+		}
+		if len(budgetResults) > 0 {
+			budgetSections = append(budgetSections, body{"sectionCode": entry.Code, "title": entry.Title, "datasets": budgetResults})
 		}
 		section := body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "ruleVersion": rule.Version,
 			"contract": rule.RulePackage.Contract, "datasets": results}
@@ -217,14 +240,20 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if len(sections) == 0 {
 		return nil, missing()
 	}
-	skills := []string{cfg.DataSkill}
+	skills := []string{}
+	if hasRowPlan {
+		skills = append(skills, rowPlanContract)
+	}
+	if len(budgetSections) > 0 {
+		skills = append(skills, cfg.DataSkill)
+	}
 	var report *topicConclusionReport
 	var reportErr error
 	var fallback body
 	switch output {
 	case outputData:
-		if err := s.applyBudgetDataSkill(ctx, design, cfg.DataSkill, sections); err != nil {
-			if !recoverablePiFailure(err) {
+		if err := s.applyBudgetDataSkill(ctx, design, cfg.DataSkill, budgetSections); err != nil {
+			if !recoverableBudgetPresentationFailure(err) {
 				return nil, err
 			}
 			for _, section := range sections {
@@ -238,14 +267,16 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 	case outputConclusions:
 		var unitErr error
-		report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, sections)
+		report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, budgetSections)
 		if unitErr != nil {
-			if !recoverablePiFailure(unitErr) {
+			if !recoverableBudgetPresentationFailure(unitErr) {
 				return nil, unitErr
 			}
 			fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元摘要。"}
 		}
-		skills = append(skills, cfg.ConclusionSkill)
+		if len(budgetSections) > 0 {
+			skills = append(skills, cfg.ConclusionSkill)
+		}
 	}
 	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
 	defer stopVerify()
@@ -254,7 +285,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	result := body{"serviceVersion": v.Version, "topicCode": topicCode, "topicVersion": topicVersion.Version,
-		"queriedAt": now, "complete": true, "sourceRowCount": completeRuleResultLimit - remaining, "sections": sections}
+		"queriedAt": now, "complete": true, "sourceRowCount": sourceRows, "sections": sections}
 	if output != "" {
 		result["outputType"], result["skills"] = output, skills
 	}
@@ -271,71 +302,141 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	return result, nil
 }
 
-func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Config, binding registeredTable, name string, public publicDataset,
-	script publishedRuleScript, inputID string, params map[string]any, remaining int) (body, resultDatasetProof, int, error) {
-	proof := resultDatasetProof{}
-	access, ok := caller.Data[binding.Table.ID]
-	if !ok || !packageFieldsUsable(access.Usable, script.FieldIDs) || len(public.Fields) == 0 ||
+func publishedDatasetProjection(rq *request, cfg engine.Config, binding registeredTable, public publicDataset, script *publishedRuleScript, access grant, granted bool) (engine.Config, []engine.Column, error) {
+	if !granted || !packageFieldsUsable(access.Usable, script.physicalInputs()) || !packageFieldsUsable(access.Readable, script.physicalInputs()) || len(public.Fields) == 0 ||
 		slices.ContainsFunc(script.FieldIDs, func(id string) bool { return !slices.Contains(public.Fields, id) }) {
-		return nil, proof, 0, denied()
+		return cfg, nil, denied()
+	}
+	if script.Plan != nil {
+		script.Plan.Native.apply(&cfg)
 	}
 	projection, err := engine.ProjectColumns(cfg, binding.Table, engine.Options{ReadableFieldIDs: access.Readable, PublicFieldIDs: public.Fields})
 	if err != nil {
-		return nil, proof, 0, err
+		return cfg, nil, err
 	}
-	if err := checkPackageFields(rq, binding, projection, &script); err != nil {
-		return nil, proof, 0, err
+	if err := checkPackageFields(rq, binding, projection, script); err != nil {
+		return cfg, nil, err
 	}
-	result, err := s.executeSelectedSceneDataset(rq, cfg, public.DatasetID, caller.Data, params, engine.Options{
-		Limit: remaining + 1, ScanLimit: dbconnection.MaxLocalResultRows, PublicFieldIDs: public.Fields, IncludeSourceKeys: true,
+	return cfg, projection, nil
+}
+
+// Retain only the wire representation of finished batches. Large row outputs
+// need one complete JSON array, but do not need every input row and decision
+// object in memory while subsequent batches run.
+type encodedRows []byte
+
+func (rows *encodedRows) add(batch []body) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(batch)
+	if err != nil {
+		return err
+	}
+	if len(*rows) == 0 {
+		*rows = data[:len(data)-1]
+	} else {
+		*rows = append(*rows, ',')
+		*rows = append(*rows, data[1:len(data)-1]...)
+	}
+	return nil
+}
+
+func (rows encodedRows) finish() json.RawMessage {
+	if len(rows) == 0 {
+		return json.RawMessage("[]")
+	}
+	return json.RawMessage(append(rows, ']'))
+}
+
+type datasetScan func(func(engine.Result) error) error
+
+func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Config, binding registeredTable, name string, public publicDataset,
+	script publishedRuleScript, inputID string, params map[string]any, output serviceOutput) (body, resultDatasetProof, int, error) {
+	access, ok := caller.Data[binding.Table.ID]
+	cfg, projection, err := publishedDatasetProjection(rq, cfg, binding, public, &script, access, ok)
+	if err != nil {
+		return nil, resultDatasetProof{}, 0, err
+	}
+	scan := func(visit func(engine.Result) error) error {
+		return s.walkCompleteDataset(rq, cfg, public.DatasetID, caller.Data, params, engine.Options{
+			PublicFieldIDs: public.Fields, IncludeSourceKeys: true,
+		}, visit)
+	}
+	proof := resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, &budgetProfile{})}
+	if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+		data, count, err := script.completeRowOutput(scan, name, output)
+		return data, proof, count, err
+	}
+	sample := effectSample{table: binding.Table, access: access, name: name, budget: effectBudgetProfile(rq, binding, projection)}
+	data, count, err := s.completeBudgetOutput(rq, scan, sample, script, inputID)
+	return data, proof, count, err
+}
+
+func (script publishedRuleScript) completeRowOutput(scan datasetScan, name string, output serviceOutput) (body, int, error) {
+	var records, conclusions encodedRows
+	sourceRows, keptRows := 0, 0
+	err := scan(func(page engine.Result) error {
+		batch, err := script.Plan.evaluateRows(page, output)
+		if err != nil {
+			return err
+		}
+		sourceRows += batch.sourceRows
+		keptRows += batch.keptRows
+		if err := records.add(batch.records); err != nil {
+			return err
+		}
+		return conclusions.add(batch.conclusions)
 	})
 	if err != nil {
-		return nil, proof, 0, err
+		return nil, 0, err
 	}
-	if result.Truncated || result.ScanLimited || len(result.Rows) > remaining {
-		return nil, proof, 0, completeResultError()
+	dataset := script.Plan.rowDataset(name, script.PlanSHA256, sourceRows, keptRows)
+	if output != outputConclusions {
+		dataset["records"] = records.finish()
 	}
-	profile := effectBudgetProfile(rq, binding, projection)
-	sample := effectSample{Result: result, table: binding.Table, access: access, name: name, budget: profile}
-	input, keys, err := budgetScriptInput(sample, inputID)
-	if err != nil {
-		return nil, proof, 0, err
+	if output != outputData {
+		dataset["conclusions"] = conclusions.finish()
 	}
-	var expected [][]dbconnection.BudgetAggregate
-	if err := s.recalculateBudgetBatches(rq, sample, keys, func(groups []dbconnection.BudgetAggregate) error {
-		expected = append(expected, groups)
-		return nil
-	}); err != nil {
-		return nil, proof, 0, err
-	}
+	return dataset, sourceRows, nil
+}
+
+func (s *Server) completeBudgetOutput(rq *request, scan datasetScan, sample effectSample, script publishedRuleScript, inputID string) (body, int, error) {
 	totals := budgetTotals{}
-	if len(expected) != (len(input.Rows)+dbconnection.OracleBudgetBatchSize-1)/dbconnection.OracleBudgetBatchSize {
-		return nil, proof, 0, completeResultError()
-	}
-	if len(input.Rows) == 0 {
-		if _, err := s.executePackageScript(rq.r.Context(), script, inputID, nil, nil); err != nil {
-			return nil, proof, 0, err
+	sourceRows, keptRows := 0, 0
+	err := scan(func(page engine.Result) error {
+		sourceRows += page.Examined
+		if script.Plan != nil {
+			var err error
+			page.Rows, err = script.Plan.filterBudgetRows(page.Rows)
+			if err != nil {
+				return err
+			}
 		}
-	}
-	for index, batch := range expected {
-		start := index * dbconnection.OracleBudgetBatchSize
-		rows := input.Rows[start:min(start+dbconnection.OracleBudgetBatchSize, len(input.Rows))]
-		if _, err := s.executePackageScript(rq.r.Context(), script, inputID, rows, batch); err != nil {
-			return nil, proof, 0, err
+		if len(page.Rows) == 0 {
+			return nil
 		}
-		for _, group := range batch {
-			totals.add(budgetGroupKey{group.Period, group.Channel}, group.Actual, group.Budget, group.Through, group.Rows)
-		}
+		sample.Result = page
+		n, err := s.verifyPublishedBudgetBatch(rq, sample, script, inputID, totals)
+		keptRows += n
+		return err
+	})
+	if err != nil {
+		return nil, 0, err
 	}
-	groups := totals.groups()
 	verification := "oracle_verified"
-	if len(input.Rows) == 0 {
+	if keptRows == 0 {
+		sample.Result = engine.Result{}
+		if _, err := s.verifyPublishedBudgetBatch(rq, sample, script, inputID, totals); err != nil {
+			return nil, 0, err
+		}
 		verification = "no_data"
 	}
-	proof = resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, profile)}
-	return body{"datasetId": public.DatasetID, "name": name, "grain": script.Grain, "sourceRowCount": len(input.Rows),
+	groups := totals.groups()
+	return body{"datasetId": script.DatasetID, "name": sample.name, "grain": script.Grain, "sourceRowCount": sourceRows,
+		"resultRowCount": keptRows, "droppedRowCount": sourceRows - keptRows, "planSha256": script.PlanSHA256,
 		"scriptSha256": script.SHA256, "verification": verification, "groups": groups, "views": script.Views,
-		"gapColors": script.GapColors, "conclusions": budgetConclusions(groups, script.Views)}, proof, len(input.Rows), nil
+		"gapColors": script.GapColors, "conclusions": budgetConclusions(groups, script.Views)}, sourceRows, nil
 }
 
 func budgetConclusions(groups []dbconnection.BudgetAggregate, views []string) []body {
@@ -387,7 +488,7 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ser
 	kind := resultServiceKind(output)
 	var current *caller
 	if rq.apiKeyID != "" {
-		access, service, release, _, err := s.topicKeyAccess(rq, latest, rq.apiKeyID, tokenDigest, rq.apiTopicCode, kind)
+		access, service, release, _, err := s.topicKeyAccess(rq, latest, rq.apiKeyID, tokenDigest, rq.apiTopicCode, kind, serviceVersion)
 		if err != nil {
 			return err
 		}

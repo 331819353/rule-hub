@@ -82,23 +82,23 @@ func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration
 	return view
 }
 
-func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Config, string, error) {
+func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.ResultTarget, string, error) {
 	registration, ok := rq.tenant.Sources[id]
 	if !ok || registration.Connection == nil {
-		return dbconnection.Config{}, "", missing()
+		return dbconnection.ResultTarget{}, "", missing()
 	}
-	settings := *registration.Connection
 	if registration.Disabled {
-		return settings, "", issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
+		return dbconnection.ResultTarget{}, "", issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
 	}
-	if !s.prober.ResultConnection(settings) {
-		return settings, "", issue(422, "INVALID_CONFIGURATION", "请选择获准用于读取结果表的数据库连接", "/sourceId")
+	target, err := s.prober.ResultTarget(*registration.Connection)
+	if err != nil {
+		return dbconnection.ResultTarget{}, "", issue(422, "INVALID_CONFIGURATION", "请选择获准用于读取结果表的数据库连接", "/sourceId")
 	}
 	password, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
 	if err != nil {
-		return settings, "", issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的连接凭据不可用，请重新设置密码", "/sourceId")
+		return dbconnection.ResultTarget{}, "", issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的连接凭据不可用，请重新设置密码", "/sourceId")
 	}
-	return settings, password, nil
+	return target, password, nil
 }
 
 func resultSourceError(ctx context.Context, err error) error {
@@ -130,7 +130,7 @@ func (s *Server) localResultCatalog(rq *request) (any, int, error) {
 	if !rq.canManageSource(rq.tenant.Sources[sourceID]) {
 		return nil, 0, missing()
 	}
-	settings, password, err := s.localResultCredentials(rq, sourceID)
+	target, password, err := s.localResultCredentials(rq, sourceID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -141,11 +141,11 @@ func (s *Server) localResultCatalog(rq *request) (any, int, error) {
 		if !validRelation(relation) {
 			return nil, 0, invalid("请选择完整的模式和结果表", "/table")
 		}
-		detail, err := dbconnection.DescribeLocalResult(ctx, settings, password, relation)
+		detail, err := target.Describe(ctx, password, relation)
 		return body{"schema": relation.Schema, "table": relation.Table, "columns": detail.Columns, "sortKeyColumnNames": detail.SortKey},
 			http.StatusOK, resultSourceError(ctx, err)
 	}
-	items, err := dbconnection.CatalogLocalResults(ctx, settings, password, q.Get("name"))
+	items, err := target.Catalog(ctx, password, q.Get("name"))
 	return listing(items), http.StatusOK, resultSourceError(ctx, err)
 }
 
@@ -195,7 +195,7 @@ func (s *Server) registerLocalResult(rq *request) (any, int, error) {
 	if input.API != nil {
 		return s.registerAPIResult(rq, input.SourceID, name, *input.API, input.Fields, input.OrganizationColumn, orgs)
 	}
-	settings, password, err := s.localResultCredentials(rq, input.SourceID)
+	target, password, err := s.localResultCredentials(rq, input.SourceID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -206,7 +206,7 @@ func (s *Server) registerLocalResult(rq *request) (any, int, error) {
 	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), 4*time.Second)
 	defer cancel()
-	descriptor, err := dbconnection.DescribeLocalResult(ctx, settings, password, input.Relation)
+	descriptor, err := target.Describe(ctx, password, input.Relation)
 	if err != nil {
 		return nil, 0, resultSourceError(ctx, err)
 	}
@@ -393,14 +393,17 @@ func (s *Server) validateLocalResultAtPublish(rq *request, raw []byte) error {
 
 func (s *Server) validateRegisteredDataset(ctx context.Context, rq *request, entry resultRegistration) error {
 	if entry.API != nil {
-		_, err := s.readAPIResult(ctx, rq, entry, entry.Organizations)
-		return err
+		settings, credentials, err := s.apiResultSettings(rq, entry.Table.SourceID)
+		if err != nil {
+			return err
+		}
+		return s.validateAPIResult(ctx, entry.Table, entry.Organizations, settings, credentials, *entry.API)
 	}
-	settings, password, err := s.localResultCredentials(rq, entry.Table.SourceID)
+	target, password, err := s.localResultCredentials(rq, entry.Table.SourceID)
 	if err != nil {
 		return err
 	}
-	current, err := dbconnection.DescribeLocalResult(ctx, settings, password, entry.Relation.Relation)
+	current, err := target.Describe(ctx, password, entry.Relation.Relation)
 	if errors.Is(err, dbconnection.ErrResultTableNotFound) || errors.Is(err, dbconnection.ErrResultTableKey) {
 		return resultSourceError(ctx, dbconnection.ErrResultTableChanged)
 	}

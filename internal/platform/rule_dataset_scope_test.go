@@ -28,3 +28,30 @@ func TestPublicRuleScopeUsesEffectiveDatasets(t *testing.T) {
 		t.Fatal("all effective dataset bindings are authorized")
 	}
 }
+
+func TestOptimizationKeepsListPriorityAndOriginalFingerprint(t *testing.T) {
+	high := engine.AgentRule{RuleID: "high", Enabled: true, Weight: 75}
+	first := engine.AgentRule{RuleID: "first", Enabled: true, Weight: 50}
+	second := engine.AgentRule{RuleID: "second", Enabled: true, Weight: 50}
+	disabled := engine.AgentRule{RuleID: "disabled", Weight: 100}
+	drafts := ruleDrafts{
+		Logic: []engine.AgentRule{first, disabled, high, second},
+		Style: []engine.AgentRule{{RuleID: "shade", Enabled: true, Weight: 50}, {RuleID: "layout", Enabled: true, Weight: 80},
+			{RuleID: "font", Enabled: true, Weight: 50}},
+	}
+	originalFingerprint := drafts.fingerprint()
+	ordered := drafts.forOptimization()
+	ids := func(rules []engine.AgentRule) []string {
+		var out []string
+		for _, rule := range rules {
+			out = append(out, rule.RuleID)
+		}
+		return out
+	}
+	if !slices.Equal(ids(ordered.Logic), []string{"high", "first", "second"}) || !slices.Equal(ids(ordered.Style), []string{"layout", "shade", "font"}) {
+		t.Fatalf("unexpected optimizer priority: %+v", ordered)
+	}
+	if drafts.fingerprint() != originalFingerprint {
+		t.Fatal("preparing model input changed the stored draft order or contents")
+	}
+}

@@ -111,6 +111,10 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   let turns = 0
   let submissions = 0
   let rejected = 0
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  let attempts = 0
+  let meteredAttempts = 0
+  let estimatedUSD = 0
   let modelRetries = 0
   let providerRejected = false
   let toolErrors = 0
@@ -131,6 +135,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       const timeout = setTimeout(() => attemptDeadline.abort(), modelInactivityTimeoutMs)
       let stream, message
       try {
+        attempts++
         stream = await streamFn(model, context, {
           ...options,
           signal: AbortSignal.any([options?.signal ?? signal, attemptDeadline.signal]),
@@ -146,6 +151,11 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         })
         // Tool calls are only visible to Pi after a complete provider response.
         message = await stream.result()
+        if (message.usage?.totalTokens > 0) {
+          meteredAttempts++
+          for (const key of Object.keys(tokens) as Array<keyof typeof tokens>) tokens[key] += message.usage[key]
+          estimatedUSD += message.usage.cost.total
+        }
       } finally {
         clearTimeout(timeout)
       }
@@ -342,6 +352,8 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     console.info(JSON.stringify({
       event: 'pi_workflow', requestId, agent: agentProfile, sessionId, workerSessionId, operation, stage,
       status,
+      model: model.id, attempts, meteredAttempts, tokens,
+      ...(process.env.RULEHUB_PI_USD_PER_MILLION?.trim() && meteredAttempts === attempts && attempts > 0 ? { estimatedUSD } : {}),
       turns, submissions, rejected, toolErrors, modelRetries, plannedSteps: steps.length,
       assignedTasks: assignedTasks.size,
       failedTasks: [...assignedTasks.values()].filter(result => result.status === 'failed').length,

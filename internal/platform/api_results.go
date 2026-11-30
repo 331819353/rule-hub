@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -96,7 +97,7 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 	table.Kind = "apiResult"
 	ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
 	defer cancel()
-	if _, err := s.fetchAPIResult(ctx, table, orgs, settings, credentials, endpoint); err != nil {
+	if err := s.validateAPIResult(ctx, table, orgs, settings, credentials, endpoint); err != nil {
 		return nil, 0, err
 	}
 	entry := resultRegistration{Table: table, Relation: descriptor, Organizations: orgs, RegisteredAt: time.Now().UTC(), API: &endpoint}
@@ -116,7 +117,50 @@ func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultReg
 	return s.fetchAPIResult(ctx, entry.Table, orgs, settings, credentials, *entry.API)
 }
 
+// Validate every authorized record, keeping only stable keys and the organization
+// for the cross-page uniqueness check. This also handles a source that has grown
+// beyond the size of an interactive preview since its initial registration.
+func (s *Server) validateAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) error {
+	read := func(yield func(engine.RawRow) error) error {
+		return s.scanAPIResult(ctx, table, orgs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
+			keys := make(engine.RawRow, len(table.SortKeyFieldIDs)+1)
+			for _, id := range table.SortKeyFieldIDs {
+				keys[id] = row[id]
+			}
+			if id := table.OrganizationFieldID; id != "" {
+				keys[id] = row[id]
+			}
+			return yield(keys)
+		})
+	}
+	err := engine.WalkSourceRows(ctx, table, orgs, false, read, func(engine.RawRow) error { return nil })
+	var ruleError *engine.Error
+	if errors.As(err, &ruleError) {
+		return err
+	}
+	return resultSourceError(ctx, err)
+}
+
 func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
+	rows := []engine.RawRow{}
+	seen := map[string]bool{}
+	err := s.scanAPIResult(ctx, table, orgs, settings, credentials, endpoint, false, func(row engine.RawRow) error {
+		key := make([]any, 0, len(table.SortKeyFieldIDs))
+		for _, id := range table.SortKeyFieldIDs {
+			key = append(key, row[id])
+		}
+		identity := fingerprint(key)
+		if seen[identity] {
+			return apiconnection.ErrResponseInvalid
+		}
+		seen[identity] = true
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, resultSourceError(ctx, err)
+}
+
+func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint, complete bool, visit func(engine.RawRow) error) error {
 	var orgColumn string
 	for _, field := range table.Fields {
 		if field.ID == table.OrganizationFieldID {
@@ -125,11 +169,13 @@ func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []
 		}
 	}
 	if table.OrganizationFieldID != "" && orgColumn == "" {
-		return nil, resultSourceError(ctx, apiconnection.ErrResponseInvalid)
+		return apiconnection.ErrResponseInvalid
 	}
-	rows := []engine.RawRow{}
-	seen := map[string]bool{}
-	err := s.apiTester.ReadResult(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
+	reader := s.apiTester.ReadResult
+	if complete {
+		reader = s.apiTester.ScanResult
+	}
+	return reader(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
 		if orgColumn != "" {
 			var org string
 			if raw := bytes.TrimSpace(record[orgColumn]); len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &org) != nil {
@@ -147,19 +193,8 @@ func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []
 			}
 			row[field.ID] = value
 		}
-		key := make([]any, 0, len(table.SortKeyFieldIDs))
-		for _, id := range table.SortKeyFieldIDs {
-			key = append(key, row[id])
-		}
-		identity := fingerprint(key)
-		if seen[identity] {
-			return apiconnection.ErrResponseInvalid
-		}
-		seen[identity] = true
-		rows = append(rows, row)
-		return nil
+		return visit(row)
 	})
-	return rows, resultSourceError(ctx, err)
 }
 
 func apiFieldValue(raw json.RawMessage, field engine.Field) (any, bool) {

@@ -64,6 +64,25 @@ func (p *Postgres) Rows(ctx context.Context, tableID string, organizations []str
 }
 
 func (p *Postgres) read(ctx context.Context, tableID string, organizations []string, limit int) ([]engine.RawRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	rows := []engine.RawRow{}
+	err := p.scan(ctx, tableID, organizations, limit, func(row engine.RawRow) error {
+		if len(rows) == fixtureLimit {
+			return errors.New("sample exceeds the PostgreSQL fixture row limit")
+		}
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, err
+}
+
+func (p *Postgres) ScanRows(ctx context.Context, tableID string, organizations []string, visit func(engine.RawRow) error) error {
+	// PostgreSQL LIMIT NULL reads the entire ordered result.
+	return p.scan(ctx, tableID, organizations, nil, visit)
+}
+
+func (p *Postgres) scan(ctx context.Context, tableID string, organizations []string, limit any, visit func(engine.RawRow) error) error {
 	var config *pgx.ConnConfig
 	var query string
 	var scan func(pgx.Rows) (engine.RawRow, error)
@@ -79,35 +98,32 @@ func (p *Postgres) read(ctx context.Context, tableID string, organizations []str
 		         FROM fixture.ticket_daily WHERE organization_id = ANY($2)
 		         ORDER BY stat_date, organization_id, area, is_test LIMIT $1`
 	default:
-		return nil, errors.New("unknown PostgreSQL fixture table")
+		return errors.New("unknown PostgreSQL fixture table")
 	}
-	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
-	defer cancel()
+
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
-		return nil, sourceError(ctx, "connect")
+		return sourceError(ctx, "connect")
 	}
 	defer conn.Close(ctx)
 	results, err := conn.Query(ctx, query, limit, organizations)
 	if err != nil {
-		return nil, sourceError(ctx, "query")
+		return sourceError(ctx, "query")
 	}
 	defer results.Close()
-	rows := make([]engine.RawRow, 0)
 	for results.Next() {
-		if len(rows) == fixtureLimit {
-			return nil, errors.New("sample exceeds the PostgreSQL fixture row limit")
-		}
 		row, err := scan(results)
 		if err != nil {
-			return nil, sourceError(ctx, "decode a row from")
+			return sourceError(ctx, "decode a row from")
 		}
-		rows = append(rows, row)
+		if err := visit(row); err != nil {
+			return err
+		}
 	}
 	if err := results.Err(); err != nil {
-		return nil, sourceError(ctx, "read")
+		return sourceError(ctx, "read")
 	}
-	return rows, nil
+	return nil
 }
 
 func sourceError(ctx context.Context, operation string) error {

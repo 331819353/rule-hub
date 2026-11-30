@@ -11,7 +11,7 @@ import (
 	"rulehub/internal/engine"
 )
 
-func TestUnitParameterBindingsRequireDatasetCoverage(t *testing.T) {
+func TestUnitParameterBindingsApplyOnlyToBoundDatasets(t *testing.T) {
 	field := engine.Field{ID: "region_code", Type: "string"}
 	server := &Server{tables: map[string]engine.Table{
 		"detail_table":  {ID: "detail_table", Fields: []engine.Field{field}},
@@ -34,11 +34,17 @@ func TestUnitParameterBindingsRequireDatasetCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := server.validateUnitParameterBindings(rq, cfg); err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/0/bindings" {
-		t.Fatalf("uncovered data set should produce coverage diagnostic, got %v", err)
+	if err := server.validateUnitParameterBindings(rq, cfg); err != nil || !server.sceneConfigAccess(rq, cfg, true) {
+		t.Fatalf("the unbound summary is inapplicable and requires no field grant: %v", err)
 	}
 	parameter := &cfg.UnifiedParameterBindings[0]
-	parameter.ExcludedDatasetIDs = []string{"summary"}
+	saved := parameter.Bindings
+	parameter.Bindings = nil
+	if err := server.validateUnitParameterBindings(rq, cfg); err != nil {
+		t.Fatalf("removing the last target should leave a valid inactive parameter: %v", err)
+	}
+	parameter.Bindings = saved
+	parameter.ExcludedDatasetIDs = []string{"summary", "previously_removed"}
 	if err := server.validateUnitParameterBindings(rq, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -372,5 +378,77 @@ func TestUnitPreviewSharesCanonicalInputWithOriginalParameter(t *testing.T) {
 	}
 	if len(result.Rows) != 1 || result.Rows[0].SourceKey[0] != int64(1234) || result.AppliedParams[fieldID] != int64(1234) {
 		t.Fatalf("preview should apply both bindings using the same integer value: %+v", result)
+	}
+}
+
+func TestScenePreviewSourceRowsRetainFiltersAndGrantsBeforeRules(t *testing.T) {
+	table := engine.Table{ID: "records", SourceID: "registered", SortKeyFieldIDs: []string{"id"}, OrganizationFieldID: "organization",
+		Fields: []engine.Field{{ID: "id", Alias: "id", Type: "integer"}, {ID: "channel", Alias: "channel", Type: "string"},
+			{ID: "organization", Alias: "organization", Type: "string"}, {ID: "memo", Alias: "memo", Type: "string"}}}
+	source := fieldValuesTestSource{rows: []engine.RawRow{
+		{"id": 1, "channel": "retail", "organization": "east", "memo": "private"},
+		{"id": 2, "channel": "retail", "organization": "east", "memo": "private"},
+		{"id": 3, "channel": "retail", "organization": "east", "memo": "private"},
+		{"id": 4, "channel": "online", "organization": "east", "memo": "private"},
+		{"id": 5, "channel": "retail", "organization": "east", "memo": "private"},
+		{"id": 4, "channel": "retail", "organization": "west", "memo": "private"},
+	}}
+	s := &Server{tables: map[string]engine.Table{table.ID: table}, source: source}
+	access := grant{Organizations: []string{"east"}, Readable: []string{"id", "channel"}}
+	rq := &request{w: httptest.NewRecorder(), account: session{user: "analyst"}, tenant: &tenantState{
+		MemberGrants:    map[string]map[string]grant{"analyst": {table.ID: access}},
+		ParameterAssets: map[string]parameterAsset{"param_channel": {ID: "param_channel", Code: "channel", Type: "string"}},
+	}}
+	for _, datasetID := range []string{"", "primary"} {
+		fixed := &engine.Condition{FieldID: "id", Operator: "lte", Value: 4}
+		cfg := engine.Config{Name: "明细", DataScope: engine.Scope{TableID: table.ID, FixedFilter: fixed},
+			ParameterBindings: []engine.ParameterBinding{{Parameter: engine.Parameter{Name: "minimum", Type: "integer", Required: true}, FieldID: "id", Operator: "gte"}},
+			UnifiedParameterBindings: []engine.UnifiedParameterBinding{{ParameterID: "param_channel", Bindings: []engine.UnifiedParameterFieldBinding{
+				{DatasetID: datasetID, FieldID: "channel", Operator: "eq", ValueSource: "raw", Transform: "identity"},
+			}}},
+			DerivedFields: []engine.DerivedField{{FieldID: "flag", Alias: "flag", Type: "string", Default: "derived"}},
+			Columns:       []engine.ConfigColumn{{FieldID: "id", Label: "ID", Visible: true}, {FieldID: "flag", Label: "标记", Visible: true}},
+			LogicRules: []engine.Rule{{RuleID: "omit", Name: "省略第二行", Enabled: true, Order: 1, Condition: engine.Condition{FieldID: "id", Operator: "eq", Value: 2},
+				Action: engine.Action{Type: "dropRow"}}},
+		}
+		if datasetID != "" {
+			cfg.Datasets = []engine.Dataset{{DatasetID: datasetID, SourceID: table.SourceID, TableID: table.ID, Filter: fixed}}
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scene := &object{Config: raw, DraftRevision: 1}
+		for _, sourceRows := range []bool{false, true} {
+			input := body{"draftRevision": 1, "params": body{"minimum": 2, "channel": "retail"}, "datasetId": datasetID}
+			if sourceRows {
+				input["sourceRows"] = true
+			}
+			payload, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rq.r = httptest.NewRequest("POST", "/scenes/test/preview", strings.NewReader(string(payload)))
+			rq.r.Header.Set("Content-Type", "application/json")
+			response, status, err := s.preview(rq, "scenes", scene)
+			if err != nil || status != 200 {
+				t.Fatalf("dataset %q sourceRows %v: %v (status %d)", datasetID, sourceRows, err, status)
+			}
+			result := response.(previewResult)
+			if !sourceRows {
+				if len(result.Rows) != 1 || result.Rows[0].Data["id"] != int64(3) || result.Rows[0].Data["flag"] != "derived" || len(result.Rows[0].Data) != 2 {
+					t.Fatalf("legacy preview lost its output rules: %+v", result)
+				}
+				continue
+			}
+			if len(result.Columns) != 2 || result.Columns[0].Field != "id" || result.Columns[1].Field != "channel" || len(result.Rows) != 2 {
+				t.Fatalf("unexpected authorized table projection or row count: %+v", result)
+			}
+			for i, row := range result.Rows {
+				if len(row.Data) != 2 || row.Data["id"] != int64(2+i) || row.Data["channel"] != "retail" || len(row.Hits) != 0 {
+					t.Fatalf("source row does not match its physical values: %+v", row)
+				}
+			}
+		}
 	}
 }

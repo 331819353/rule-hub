@@ -280,15 +280,14 @@ func currentMySQLResult(ctx context.Context, q mysqlQueryer, cfg Config, registe
 	return current, ValidateResultDefinition(registered, current, table)
 }
 
-func readMySQLResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, orgs []string, conditions []engine.Condition) ([]engine.RawRow, error) {
-	result := []engine.RawRow{}
-	err := withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
+func scanMySQLResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, fields []engine.Field, orgs []string, limit int, conditions []engine.Condition, visit func(engine.RawRow) error) error {
+	return withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
 		current, err := currentMySQLResult(ctx, q, cfg, registered, table)
 		if err != nil {
 			return err
 		}
-		columns := make([]string, 0, len(table.Fields))
-		for _, field := range table.Fields {
+		columns := make([]string, 0, len(fields))
+		for _, field := range fields {
 			columns = append(columns, mysqlIdentifier(field.ColumnName))
 		}
 		order := make([]string, 0, len(registered.SortKey))
@@ -298,37 +297,38 @@ func readMySQLResult(ctx context.Context, cfg Config, password string, registere
 		scope, args := mysqlScope(table, orgs, cfg.ConnectorType)
 		filters, args := compileResultPredicates(table, current.Columns, conditions, resultPredicateBuilder{mysqlConnector: cfg.ConnectorType, args: args})
 		query := "SELECT " + strings.Join(columns, ", ") + " FROM " + mysqlRelation(registered.Relation) + mysqlWhere(append(scope, filters...)) +
-			" ORDER BY " + strings.Join(order, ", ") + " LIMIT " + strconv.Itoa(MaxLocalResultRows+1)
+			" ORDER BY " + strings.Join(order, ", ") + resultRowLimit(limit, false)
 		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		values, dest := make([]any, len(table.Fields)), make([]any, len(table.Fields))
+		values, dest := make([]any, len(fields)), make([]any, len(fields))
 		for i := range values {
 			dest[i] = &values[i]
 		}
 		types := resultNativeTypes(current.Columns)
-		for rows.Next() {
-			if len(result) == MaxLocalResultRows {
+		for count := 0; rows.Next(); count++ {
+			if limit > 0 && count == limit {
 				return ErrResultTableScanLimit
 			}
 			if err := rows.Scan(dest...); err != nil {
 				return err
 			}
-			row := make(engine.RawRow, len(table.Fields))
-			for i, field := range table.Fields {
+			row := make(engine.RawRow, len(fields))
+			for i, field := range fields {
 				value, err := mysqlResultValue(values[i], field.Type, types[field.ColumnName] == "datetime")
 				if err != nil {
 					return err
 				}
 				row[field.ID] = value
 			}
-			result = append(result, row)
+			if err := visit(row); err != nil {
+				return err
+			}
 		}
 		return rows.Err()
 	})
-	return result, err
 }
 
 func readMySQLValues(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {

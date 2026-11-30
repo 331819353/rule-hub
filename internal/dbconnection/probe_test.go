@@ -192,3 +192,49 @@ func TestOracleProbeRespectsCancellation(t *testing.T) {
 		t.Fatal("probe did not reach the listener")
 	}
 }
+
+func TestResultTargetPolicy(t *testing.T) {
+	for _, connector := range []string{"postgresql", "oracle", "mysql", "starrocks"} {
+		t.Run(connector, func(t *testing.T) {
+			cfg := Config{ConnectorType: connector, Host: "results.corp", Port: 16400, Database: "results", Username: "reader"}
+			prober, err := NewProber("results.corp:16400")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := prober.ResultTarget(cfg)
+			if err != nil || target.config != cfg {
+				t.Fatalf("approved target: %+v %v", target, err)
+			}
+			// A cancelled context exercises dispatch without reaching a network target.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err := target.Catalog(ctx, "fixture", ""); err == nil || errors.Is(err, ErrTargetNotApproved) {
+				t.Fatalf("approved catalog did not reach the connector: %v", err)
+			}
+			cfg.Port++
+			if _, err := prober.ResultTarget(cfg); !errors.Is(err, ErrTargetNotApproved) {
+				t.Fatalf("unlisted port: %v", err)
+			}
+			cfg.Port--
+			var noTargets *Prober
+			if _, err := noTargets.ResultTarget(cfg); !errors.Is(err, ErrTargetNotApproved) {
+				t.Fatalf("unlisted host: %v", err)
+			}
+			cfg.Host = "127.0.0.1"
+			if _, err := noTargets.ResultTarget(cfg); err != nil {
+				t.Fatalf("local target: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemotePostgresRequiresVerifiedTLS(t *testing.T) {
+	cfg := Config{ConnectorType: "postgresql", Host: "results.corp", Port: 5432, Database: "events", Username: "reader"}
+	pg, err := postgresConfig(cfg, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pg.TLSConfig == nil || pg.TLSConfig.InsecureSkipVerify || pg.TLSConfig.ServerName != cfg.Host || len(pg.Fallbacks) > 0 {
+		t.Fatal("remote PostgreSQL results must verify the approved server and disallow plaintext fallback")
+	}
+}

@@ -3,6 +3,7 @@ package dbconnection
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -32,10 +33,18 @@ type BudgetAggregate struct {
 	Through    string  `json:"through"`
 }
 
+type OracleBudgetRow struct {
+	Period  string `json:"period"`
+	Channel string `json:"channel"`
+	Actual  string `json:"actualCents"`
+	Budget  string `json:"budgetCents"`
+	Through string `json:"through"`
+}
+
 const OracleBudgetBatchSize = 50
 
-func RecalculateOracleBudgetBatches(ctx context.Context, cfg Config, password string, registered ResultTable,
-	table engine.Table, orgs []string, columns OracleBudgetColumns, keys [][]any, visit func([]BudgetAggregate) error) error {
+func (target ResultTarget) RecalculateOracleBudgetBatches(ctx context.Context, password string, registered ResultTable,
+	table engine.Table, orgs []string, columns OracleBudgetColumns, keys [][]any, observed []OracleBudgetRow, visit func([]BudgetAggregate) error) error {
 	for _, name := range []string{columns.Period, columns.Channel, columns.Actual, columns.Budget} {
 		if !validOracleIdentifier(name) {
 			return ErrResultTableChanged
@@ -48,8 +57,21 @@ func RecalculateOracleBudgetBatches(ctx context.Context, cfg Config, password st
 	if columns.Monthly {
 		periodFormat = "YYYY-MM"
 	}
-	// All batches are read under one Oracle read-only transaction.
-	return withLocalOracle(ctx, cfg, password, func(query oracleQuery) error {
+	if len(observed) != len(keys) {
+		return ErrOracleBudgetSample
+	}
+	seen := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		id, err := json.Marshal(key)
+		if err != nil || seen[string(id)] {
+			return ErrOracleBudgetSample
+		}
+		seen[string(id)] = true
+	}
+	// Read all checked groups for this source page in a single read-only
+	// transaction. Its snapshot may differ from the original source cursor.
+	// The key and its projected budget values must still match together.
+	return withOracleResult(ctx, target.config, password, func(query oracleQuery) error {
 		relation, current, err := oracleResultRelation(query, registered, table)
 		if err != nil {
 			return err
@@ -61,8 +83,10 @@ func RecalculateOracleBudgetBatches(ctx context.Context, cfg Config, password st
 			through = oracleBudgetCalendarLabel(columns.Through, types[columns.Through], "YYYY-MM-DD")
 		}
 		scope, orgArgs := oracleOrganizationScope(table, orgs)
-		for batch := range slices.Chunk(keys, OracleBudgetBatchSize) {
-			matches, args, err := oracleBudgetKeys(registered, table, types, batch, slices.Clone(orgArgs))
+		for start := 0; start < len(keys); start += OracleBudgetBatchSize {
+			end := min(start+OracleBudgetBatchSize, len(keys))
+			batch := keys[start:end]
+			matches, args, err := oracleBudgetObservations(registered, table, types, columns, period, through, batch, observed[start:end], slices.Clone(orgArgs))
 			if err != nil {
 				return err
 			}
@@ -76,6 +100,37 @@ func RecalculateOracleBudgetBatches(ctx context.Context, cfg Config, password st
 		}
 		return nil
 	})
+}
+
+// Matching both key and value rejects compensating changes to different rows
+// in the same group that a group total alone would fail to detect.
+func oracleBudgetObservations(registered ResultTable, table engine.Table, types map[string]string, columns OracleBudgetColumns,
+	period, through string, keys [][]any, observed []OracleBudgetRow, args []any) (string, []any, error) {
+	if len(keys) == 0 || len(keys) != len(observed) || len(keys) > OracleBudgetBatchSize {
+		return "", nil, ErrOracleBudgetSample
+	}
+	matches := make([]string, len(keys))
+	bind := func(value string) string {
+		args = append(args, value)
+		return ":" + strconv.Itoa(len(args))
+	}
+	for i, row := range observed {
+		key, withKey, err := oracleBudgetKeys(registered, table, types, keys[i:i+1], args)
+		if err != nil {
+			return "", nil, err
+		}
+		args = withKey
+		terms := []string{key, period + " = " + bind(row.Period), oracleIdentifier(columns.Channel) + " = " + bind(row.Channel),
+			oracleIdentifier(columns.Actual) + " * 100 = TO_NUMBER(" + bind(row.Actual) + ")",
+			oracleIdentifier(columns.Budget) + " * 100 = TO_NUMBER(" + bind(row.Budget) + ")"}
+		if row.Through == "" {
+			terms = append(terms, through+" IS NULL")
+		} else {
+			terms = append(terms, through+" = "+bind(row.Through))
+		}
+		matches[i] = "(" + strings.Join(terms, " AND ") + ")"
+	}
+	return "(" + strings.Join(matches, " OR ") + ")", args, nil
 }
 
 func oracleBudgetCalendarLabel(column, nativeType, format string) string {

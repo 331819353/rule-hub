@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"net/http"
 	"slices"
 	"strconv"
@@ -16,12 +17,17 @@ import (
 
 type effectSample struct {
 	engine.Result
-	table       engine.Table
-	access      grant
-	name        string
-	budget      *budgetProfile
-	scope       string
-	budgetShape string
+	table          engine.Table
+	access         grant
+	name           string
+	budget         *budgetProfile
+	scope          string
+	budgetShape    string
+	budgetColors   *bool
+	budgetViews    []string
+	plannedPreview *ruleAgentPreview
+	textRules      []engine.AgentRule
+	rowResult      *rowPreviewResult
 }
 
 func effectDatasetName(dataset engine.Dataset, tableName string, index int) string {
@@ -43,13 +49,15 @@ func (s *Server) collectEffectSample(rq *request, cfg engine.Config, datasetID s
 	if err != nil {
 		return effectSample{}, err
 	}
-	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit, false)
+	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit)
 }
 
-func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.Config, datasetID string, params map[string]any, limit int, allowPartial bool) (effectSample, error) {
+func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.Config, datasetID string, params map[string]any, limit int) (effectSample, error) {
 	grants := rq.userDataGrants()
+	// Release and editor checks consume a bounded sample. An additional source
+	// row marks the sample truncated and must not reject a valid large table.
 	result, err := s.executeDatasetQuery(rq, selected, datasetID, grants, params,
-		engine.Options{Limit: limit, ScanLimit: dbconnection.MaxLocalResultRows, IncludeSourceKeys: true}, allowPartial)
+		engine.Options{Limit: limit, ScanLimit: dbconnection.MaxLocalResultRows, IncludeSourceKeys: true}, true)
 	if err != nil {
 		return effectSample{}, err
 	}
@@ -63,9 +71,11 @@ func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.C
 	}
 	access := grants[binding.Table.ID]
 	profile := effectBudgetProfile(rq, binding, result.Columns)
-	sample := effectSample{Result: result, table: binding.Table, name: name, access: access, budget: profile,
+	sample := effectSample{Result: result, table: binding.Table, name: name, access: access, budget: profile, textRules: cfg.AgentLogicRules,
 		scope: budgetEffectScope(rq, binding, access, profile)}
 	if profile != nil {
+		colors := configuredBudgetColors(cfg.AgentStyleRules, rulePreviewScope(cfg, datasetID))
+		sample.budgetColors = &colors
 		sample.budgetShape = fingerprint(struct {
 			Config  engine.Config
 			Dataset string
@@ -172,7 +182,7 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	ctx := rq.r.Context()
 	var budget *budgetScriptDataset
 	var err error
-	if !sampleOnly {
+	if !sampleOnly && sample.plannedPreview == nil {
 		budget, err = s.prepareBudgetScript(rq, sample, "1", "", rule)
 		if err != nil {
 			return ruleEffectResult{}, err
@@ -184,6 +194,8 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	var preview *ruleAgentPreview
 	var fallback *processingFallback
 	switch {
+	case sample.plannedPreview != nil:
+		preview = sample.plannedPreview
 	case sampleOnly:
 		fallback = samplePreviewFallback()
 	case budget != nil:
@@ -210,8 +222,18 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	if err := s.verifyEffectSample(rq, sample); err != nil {
 		return ruleEffectResult{}, err
 	}
+	if preview != nil && preview.Verification != nil {
+		for i := range preview.Verification.Datasets {
+			preview.Verification.Datasets[i].setRulePreviewConclusions(sample.budgetViews)
+		}
+	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
-	return ruleEffectResult{ruleEffectCard: card, Sample: body{"columns": sample.Columns, "rows": sample.Rows}, Fallback: fallback}, nil
+	sampleKind := "source"
+	if sample.rowResult != nil {
+		sampleKind = "processed"
+	}
+	return ruleEffectResult{ruleEffectCard: card, Sample: body{"columns": sample.Columns, "rows": sample.Rows},
+		SampleKind: sampleKind, RowResult: sample.rowResult, Fallback: fallback}, nil
 }
 
 func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engine.Config, error) {
@@ -263,7 +285,7 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	design := rulePreviewAnalysis(cfg, version.Config)
 	scope, _ := publishedEffectScope(rq, selected, binding, access)
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
-		config: effectCardConfig(cfg, design), scope: scope}
+		config: version.RulePackage.cardConfig(effectCardConfig(cfg, design), datasetID), scope: scope}
 	if stored, err := key.load(rq.r.Context(), rq.tx); err != nil {
 		return nil, 0, err
 	} else if stored != nil && (stored.Preview != nil || stored.SampleCount == 0) {
@@ -278,6 +300,12 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	sample, err := s.collectEffectSample(rq, cfg, datasetID, rulePreviewSampleSize)
 	if err != nil {
 		return nil, 0, err
+	}
+	if script := version.RulePackage.script(datasetID); script != nil {
+		sample.budgetColors = &script.GapColors
+		if err := sample.applyPlan(script.Plan); err != nil {
+			return nil, 0, err
+		}
 	}
 	datasetRule := effectRule(rules, scopeID)
 	if datasetRule == nil && strings.TrimSpace(design) == "" {
@@ -349,7 +377,7 @@ func (s *Server) collectTopicEffectSample(rq *request, topic topicConfig, cfg en
 	if err != nil {
 		return effectSample{}, err
 	}
-	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, applied, limit, true)
+	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, applied, limit)
 }
 
 func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectInput) (topicConfig, error) {
@@ -408,15 +436,38 @@ func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectI
 type topicPreviewSample struct {
 	SectionCode string          `json:"sectionCode"`
 	Title       string          `json:"title"`
+	DatasetID   string          `json:"datasetId"`
 	Name        string          `json:"name"`
 	Columns     []engine.Column `json:"columns"`
 	Rows        []engine.Row    `json:"rows"`
 }
 
-func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, effect *verifiedBudgetEffect, design serviceSkillDesign) (report *topicConclusionReport, unitErr, topicErr error) {
-	sections := []body{}
+func (sample effectSample) topicData(unit section, datasetID string) topicPreviewSample {
+	rows := sample.Rows
+	if rows == nil {
+		rows = []engine.Row{}
+	}
+	return topicPreviewSample{SectionCode: unit.Code, Title: unit.Title, DatasetID: datasetID,
+		Name: sample.name, Columns: sample.Columns, Rows: rows}
+}
+
+// Zero retained rows can be a query result, a bounded scan, or a rule decision.
+func (sample effectSample) emptyPreviewNotice(unit string, sourceRows int) string {
+	label := unit + " · " + sample.name
+	switch {
+	case sourceRows > 0:
+		return label + "的本次样本经规则处理后没有保留记录。"
+	case sample.ScanLimited || sample.Truncated:
+		return label + "在本次已扫描的范围内没有匹配记录。"
+	default:
+		return label + "在当前数据范围和筛选条件下没有匹配记录。"
+	}
+}
+
+func topicPreviewConclusionInputs(effect *verifiedBudgetEffect) (sections, outputs []body) {
+	sections = []body{}
 	positions := map[string]int{}
-	outputs := make([]body, 0, len(effect.Datasets))
+	outputs = make([]body, 0, len(effect.Datasets))
 	for _, dataset := range effect.Datasets {
 		position, found := positions[dataset.SectionCode]
 		if !found {
@@ -425,10 +476,15 @@ func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, e
 			sections = append(sections, body{"sectionCode": dataset.SectionCode, "title": dataset.Unit, "datasets": []body{}})
 		}
 		output := body{"name": dataset.Name, "grain": dataset.Grain, "partial": dataset.Partial,
-			"groups": dataset.Groups, "conclusions": budgetConclusions(dataset.Groups, dataset.Views)}
+			"groups": dataset.Groups, "gapColors": dataset.GapColors, "conclusions": budgetConclusions(dataset.Groups, dataset.Views)}
 		sections[position]["datasets"] = append(sections[position]["datasets"].([]body), output)
 		outputs = append(outputs, output)
 	}
+	return sections, outputs
+}
+
+func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, effect *verifiedBudgetEffect, design serviceSkillDesign) (report *topicConclusionReport, unitErr, topicErr error) {
+	sections, outputs := topicPreviewConclusionInputs(effect)
 	report, unitErr, topicErr = s.produceTopicConclusions(ctx, title, design, budgetConclusionSkillID, sections)
 	if unitErr == nil || recoverablePiFailure(unitErr) {
 		for i, output := range outputs {
@@ -484,6 +540,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	otherData := []topicPreviewSample{}
 	notices := []string{}
+	completeInputs := true
+	var plannedSummaries []string
 	sampleCount := 0
 	for _, unit := range topic.Sections {
 		version, cfg, err := s.publishedEffectUnit(rq, unit.reference())
@@ -501,17 +559,18 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			SectionCode: unit.Code, Title: unit.Title, Version: unitVersion, Design: unitDesign,
 		})
 		datasets := []body{}
-		for _, dataset := range sceneDatasets(cfg) {
+		configured := sceneDatasets(cfg)
+		if len(configured) == 0 {
+			notices = append(notices, unit.Title+"尚未配置数据集。")
+			completeInputs = false
+		}
+		for i, dataset := range configured {
 			scopeID := rulePreviewScope(cfg, dataset.DatasetID)
 			if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
-				label := dataset.Name
-				if label == "" {
-					label = dataset.DatasetID
-				}
-				if label != "" {
-					label = " · " + label
-				}
-				notices = append(notices, unit.Title+label+"有待确认的规则冲突")
+				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
+				name := effectDatasetName(dataset, binding.Table.Name, i)
+				notices = append(notices, unit.Title+" · "+name+"有待确认的规则冲突。")
+				completeInputs = false
 				continue
 			}
 			queryStarted := time.Now()
@@ -520,12 +579,30 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			if err != nil {
 				return nil, 0, sectionError(err, unit.Code, false)
 			}
+			sourceRows := len(sample.Rows)
+			if script := version.RulePackage.script(dataset.DatasetID); script != nil {
+				sample.budgetColors = &script.GapColors
+				if err := sample.applyPlan(script.Plan); err != nil {
+					return nil, 0, sectionError(err, unit.Code, false)
+				}
+			}
 			timing.datasets++
 			timing.rows += len(sample.Rows)
-			if sample.ScanLimited {
+			if sample.ScanLimited && sourceRows > 0 {
 				notices = append(notices, unit.Title+" · "+sample.name+"达到预览扫描上限，结果基于已读取的样本。")
 			}
 			samples = append(samples, sample)
+			if len(sample.Rows) == 0 || sample.plannedPreview != nil {
+				if len(sample.Rows) == 0 {
+					notices = append(notices, sample.emptyPreviewNotice(unit.Title, sourceRows))
+					completeInputs = false
+				}
+				if sample.plannedPreview != nil && sourceRows > 0 {
+					plannedSummaries = append(plannedSummaries, `<span class="heading">`+html.EscapeString(unit.Title+" · "+sample.name)+`</span>`+sample.plannedPreview.HTML)
+				}
+				otherData = append(otherData, sample.topicData(unit, scopeID))
+				continue
+			}
 			rule := effectRule(rules, scopeID)
 			budget, err := s.prepareBudgetScript(rq, sample, strconv.Itoa(len(samples)), unit.Title, rule)
 			if err != nil {
@@ -538,13 +615,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				budgets = append(budgets, budget)
 				continue
 			}
-			if len(sample.Rows) == 0 {
-				continue
-			}
 			sampleCount += len(sample.Rows)
-			otherData = append(otherData, topicPreviewSample{
-				SectionCode: unit.Code, Title: unit.Title, Name: sample.name, Columns: sample.Columns, Rows: sample.Rows,
-			})
+			otherData = append(otherData, sample.topicData(unit, scopeID))
 			data := sample.modelData()
 			data["rule"] = rule
 			datasets = append(datasets, data)
@@ -556,6 +628,12 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
+	if !completeInputs {
+		// Retain each unit's conclusions and evidence. A topic report requires
+		// inputs from every configured dataset, including the Oracle fallback.
+		design.TopicDesign = ""
+		notices = append(notices, "主题输入不完整，本次未合成主题结论。")
+	}
 	var preview, legacy *ruleAgentPreview
 	var topicConclusion *topicConclusionReport
 	var fallback *processingFallback
@@ -564,7 +642,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	defer stop()
 	processingStarted := time.Now()
 	var group sync.WaitGroup
-	if sampleCount > 0 {
+	if sampleCount > 0 && completeInputs {
 		group.Go(func() {
 			payload := body{"topic": topic.Name, "designMarkdown": topic.DesignMarkdown, "units": units}
 			legacy, legacyConclusionErr = s.runEffectPreview(processingCtx, "topic-preview", payload, sampleCount)
@@ -578,9 +656,13 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			Config        topicConfig
 			Units         []json.RawMessage
 		}{code, input.Version, input.DraftRevision, topic, resolvedUnits})
-		preview, err = s.runVerifiedEffect(processingCtx, topic.Name, topic.DesignMarkdown, budgets, cacheScope)
+		preview, err = s.runVerifiedEffect(processingCtx, topic.Name, design.TopicDesign, budgets, cacheScope)
 		if err != nil && ctx.Err() == nil && recoverablePiFailure(err) {
 			preview = oracleOnlyBudgetPreview(topic.Name, budgets)
+			if strings.TrimSpace(design.TopicDesign) != "" {
+				sections, _ := topicPreviewConclusionInputs(preview.Verification)
+				topicConclusion = collectTopicConclusionInput(design.TopicDesign, sections).verifiedSummary(topic.Name)
+			}
 			fallback = oraclePreviewFallback()
 			err = nil
 		}
@@ -617,6 +699,12 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	}
 	if err := s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 		return nil, 0, err
+	}
+	if len(plannedSummaries) > 0 {
+		if legacy == nil {
+			legacy = &ruleAgentPreview{Title: topic.Name, SampleRows: []int{}, Notes: []string{}}
+		}
+		legacy.HTML += strings.Join(plannedSummaries, "")
 	}
 	if preview == nil {
 		preview, legacy = legacy, nil

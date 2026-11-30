@@ -52,6 +52,37 @@ func TestBudgetVerificationRequiresEveryGroupAndEveryValue(t *testing.T) {
 	}
 }
 
+func TestRulePreviewConclusionsUseVerifiedGroupsAndConfiguredViews(t *testing.T) {
+	rates := []string{"10000", "8000", "12000"}
+	rows := []dbconnection.BudgetAggregate{
+		{Rows: 2, Actual: "20000", Budget: "20000", Gap: "0", Attainment: &rates[0]},
+		{Period: "2026-01", Channel: "线上", Rows: 1, Actual: "8000", Budget: "10000", Gap: "-2000", Attainment: &rates[1]},
+		{Period: "2026-02", Channel: "线上", Rows: 1, Actual: "12000", Budget: "10000", Gap: "2000", Attainment: &rates[2]},
+	}
+	colors := true
+	preview := oracleOnlyBudgetPreview("月度", []*budgetScriptDataset{{Name: "月度", partial: true, expected: rows, frozenGapColors: &colors}})
+	dataset := &preview.Verification.Datasets[0]
+	// Oracle-only and generated cards share the rule projection after verification.
+	dataset.setRulePreviewConclusions([]string{"overview", "largestGaps", "trend"})
+	if len(dataset.Conclusions) != 3 || !dataset.Partial {
+		t.Fatalf("wrong scope or findings: %+v", dataset)
+	}
+	gap := dataset.Conclusions[1]
+	if gap["kind"] != "largestBudgetGap" || !strings.Contains(gap["summary"].(string), "线上") || gap["evidence"].(body)["budgetGap"] != "-20.00" ||
+		!hasStyledText(gap["summaryParts"].([]conclusionPart)) {
+		t.Fatalf("wrong gap: %+v", gap)
+	}
+	trend := dataset.Conclusions[2]
+	if trend["kind"] != "attainmentTrend" || !strings.Contains(trend["summary"].(string), "80.00% 和 120.00%") || len(trend["evidence"].([]body)) != 2 {
+		t.Fatalf("wrong trend: %+v", trend)
+	}
+	dataset.GapColors = false
+	dataset.setRulePreviewConclusions([]string{"overview"})
+	if len(dataset.Conclusions) != 1 || dataset.Conclusions[0]["kind"] != "budgetStatus" || dataset.Conclusions[0]["summaryParts"] != nil {
+		t.Fatalf("ignored current presentation rules: %+v", dataset.Conclusions)
+	}
+}
+
 func TestBudgetCentsPreservesDecimalPrecision(t *testing.T) {
 	if cents, ok := budgetCents("90071992547409.991"); ok {
 		t.Fatalf("sub-cent amount accepted: %s", cents)

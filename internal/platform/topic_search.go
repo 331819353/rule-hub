@@ -430,6 +430,9 @@ func (s *Server) serviceSearchContract(rq *request, service *object, allowed []i
 	if err != nil {
 		return nil, err
 	}
+	if err := rq.useReleaseManifest(release); err != nil {
+		return nil, err
+	}
 	cfg, err := configDecode[serviceConfig](release.Config)
 	if err != nil {
 		return nil, err

@@ -18,8 +18,8 @@ import (
 
 type oracleQuery func(string, []any, func([]driver.Value) error) error
 
-func withLocalOracle(ctx context.Context, cfg Config, password string, run func(oracleQuery) error) error {
-	if cfg.ConnectorType != "oracle" || !isLoopback(cfg.Host) {
+func withOracleResult(ctx context.Context, cfg Config, password string, run func(oracleQuery) error) error {
+	if cfg.ConnectorType != "oracle" {
 		return ErrTargetNotApproved
 	}
 	return withOracleConnection(ctx, cfg, password, func(operation context.Context, conn *goora.Connection) error {
@@ -61,7 +61,7 @@ const oracleCurrentSchema = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
 
 func catalogOracleResults(ctx context.Context, cfg Config, password, search string) ([]Relation, error) {
 	result := []Relation{}
-	err := withLocalOracle(ctx, cfg, password, func(query oracleQuery) error {
+	err := withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
 		return query(`SELECT owner, table_name FROM all_tables
 			WHERE owner = `+oracleCurrentSchema+`
 			  AND INSTR(LOWER(owner || '.' || table_name), LOWER(COALESCE(:1, table_name))) > 0
@@ -254,16 +254,15 @@ func oracleSourceValue(value driver.Value, kind, nativeType string) (any, error)
 	return normalizeSourceValue(value, kind, kind == "timestamp" && !oracleZonedTimestamp(nativeType)), nil
 }
 
-func readOracleResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, orgs []string, conditions []engine.Condition) ([]engine.RawRow, error) {
-	result := []engine.RawRow{}
-	err := withLocalOracle(ctx, cfg, password, func(query oracleQuery) error {
+func scanOracleResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, fields []engine.Field, orgs []string, limit int, conditions []engine.Condition, visit func(engine.RawRow) error) error {
+	return withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
 		relation, current, err := oracleResultRelation(query, registered, table)
 		if err != nil {
 			return err
 		}
-		columns := make([]string, 0, len(table.Fields))
+		columns := make([]string, 0, len(fields))
 		types := resultNativeTypes(current.Columns)
-		for _, field := range table.Fields {
+		for _, field := range fields {
 			columns = append(columns, oracleIdentifier(field.ColumnName))
 		}
 		order := make([]string, 0, len(registered.SortKey))
@@ -280,29 +279,29 @@ func readOracleResult(ctx context.Context, cfg Config, password string, register
 			scope += " AND " + strings.Join(filters, " AND ")
 		}
 		sql := "SELECT " + strings.Join(columns, ", ") + " FROM " + relation + " WHERE " + scope +
-			" ORDER BY " + strings.Join(order, ", ") + " FETCH FIRST " + strconv.Itoa(MaxLocalResultRows+1) + " ROWS ONLY"
+			" ORDER BY " + strings.Join(order, ", ") + resultRowLimit(limit, true)
+		count := 0
 		return query(sql, args, func(values []driver.Value) error {
-			if len(result) == MaxLocalResultRows {
+			if limit > 0 && count == limit {
 				return ErrResultTableScanLimit
 			}
-			row := make(engine.RawRow, len(table.Fields))
-			for i, field := range table.Fields {
+			count++
+			row := make(engine.RawRow, len(fields))
+			for i, field := range fields {
 				value, err := oracleSourceValue(values[i], field.Type, types[field.ColumnName])
 				if err != nil {
 					return err
 				}
 				row[field.ID] = value
 			}
-			result = append(result, row)
-			return nil
+			return visit(row)
 		})
 	})
-	return result, err
 }
 
 func readOracleValues(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {
 	result := []any{}
-	err := withLocalOracle(ctx, cfg, password, func(query oracleQuery) error {
+	err := withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
 		relation, current, err := oracleResultRelation(query, registered, table)
 		if err != nil {
 			return err

@@ -13,6 +13,10 @@ services:
         condition: service_healthy
     environment:
       RULEHUB_LOCAL_MODE: "1"
+      RULEHUB_PUBLIC_ORIGIN: ${RULEHUB_PUBLIC_ORIGIN:-}
+      RULEHUB_TRUSTED_PROXIES: ${RULEHUB_TRUSTED_PROXIES:-}
+      RULEHUB_AGENT_REQUESTS_PER_MINUTE: ${RULEHUB_AGENT_REQUESTS_PER_MINUTE:-120}
+      RULEHUB_AGENT_MAX_CONCURRENT: ${RULEHUB_AGENT_MAX_CONCURRENT:-4}
       RULEHUB_HOST: 0.0.0.0
       RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@postgres:5432/rulehub?sslmode=disable
       RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@postgres:5432/rulehub_ticket_details?sslmode=disable
@@ -53,6 +57,7 @@ services:
       RULEHUB_PI_ALLOW_NO_MODEL: "1"
       RULEHUB_PI_MODEL_URL: ${RULEHUB_PI_MODEL_URL:-}
       RULEHUB_PI_MODEL: ${RULEHUB_PI_MODEL:-}
+      RULEHUB_PI_USD_PER_MILLION: ${RULEHUB_PI_USD_PER_MILLION:-}
       RULEHUB_PI_MODEL_API_KEY: ${RULEHUB_PI_MODEL_API_KEY:-}
     volumes:
       - pi-token:/var/lib/rulehub-pi

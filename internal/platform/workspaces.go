@@ -84,9 +84,6 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 			return nil, 0, invalid("请选择普通用户或管理员", "/role")
 		}
 	}
-	if user == localAdminUserID && (disabled || input.Role == "user") {
-		return nil, 0, issue(409, "LAST_ADMIN_REQUIRED", "须保留有效的平台管理员", "")
-	}
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
 		return nil, 0, err
@@ -94,6 +91,29 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 	defer tx.Rollback(ctx)
 	if err := lockMembership(ctx, tx); err != nil {
 		return nil, 0, err
+	}
+	// Serialize role/status changes with sign-in and verify the actor after acquiring the lock.
+	activeIssuer := iamIssuer
+	if fixtureLoginEnabled && s.haierIAM == nil {
+		activeIssuer = "rulehub-local"
+	}
+	var authorized bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rulehub_local_identities
+		WHERE user_id=$1 AND issuer=$2 AND platform_admin AND NOT disabled)`, rq.account.user, activeIssuer).Scan(&authorized); err != nil {
+		return nil, 0, err
+	}
+	if !authorized {
+		return nil, 0, denied()
+	}
+	if disabled || input.Role == "user" {
+		var removesLastAdmin bool
+		if err := tx.QueryRow(ctx, `SELECT count(*) = 1 AND count(*) FILTER (WHERE user_id=$1) = 1
+			FROM rulehub_local_identities WHERE issuer=$2 AND platform_admin AND NOT disabled`, user, activeIssuer).Scan(&removesLastAdmin); err != nil {
+			return nil, 0, err
+		}
+		if removesLastAdmin {
+			return nil, 0, issue(409, "LAST_ADMIN_REQUIRED", "须保留有效的平台管理员", "")
+		}
 	}
 	scope, err := s.store.load(ctx, tx, defaultContentScope, true)
 	if err != nil {

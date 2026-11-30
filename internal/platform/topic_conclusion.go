@@ -3,6 +3,8 @@ package platform
 import (
 	"context"
 	_ "embed"
+	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,18 +31,22 @@ type topicConclusionSource struct {
 type topicConclusionEvidence struct {
 	ID      string            `json:"id"`
 	Values  map[string]string `json:"values"`
-	Partial bool              `json:"partial,omitempty"`
+	tones   map[string]string
+	Partial bool `json:"partial,omitempty"`
 }
 
 type topicConclusionInput struct {
-	Sources  []topicConclusionSource
-	Evidence map[string]topicConclusionEvidence
+	Oversized bool
+	Sources   []topicConclusionSource
+	Evidence  map[string]topicConclusionEvidence
 }
 
 type topicConclusionReport struct {
-	Title    string                    `json:"title"`
-	Sections []topicConclusionBlock    `json:"sections"`
-	Evidence []topicConclusionEvidence `json:"evidence,omitempty"`
+	Method     string                      `json:"method,omitempty"`
+	Title      string                      `json:"title"`
+	Sections   []topicConclusionBlock      `json:"sections"`
+	Evidence   []topicConclusionEvidence   `json:"evidence,omitempty"`
+	StyledText map[string][]conclusionPart `json:"styledText,omitempty"`
 }
 
 type topicConclusionBlock struct {
@@ -57,6 +63,21 @@ func collectTopicConclusionInput(design string, sections []body) topicConclusion
 	if strings.TrimSpace(design) == "" {
 		return input
 	}
+	// A lower bound detects oversized detail before building evidence maps for
+	// every channel. The Pi client also checks the exact encoded request size.
+	size := 0
+measure:
+	for _, section := range sections {
+		for _, dataset := range section["datasets"].([]body) {
+			for _, group := range dataset["groups"].([]dbconnection.BudgetAggregate) {
+				size += 32 + len(group.Period) + len(group.Channel) + len(group.Actual) + len(group.Budget) + len(group.Gap) + len(group.Through)
+				if size > piInputLimit {
+					input.Oversized = true
+					break measure
+				}
+			}
+		}
+	}
 	for _, section := range sections {
 		unit, _ := section["title"].(string)
 		for _, dataset := range section["datasets"].([]body) {
@@ -70,6 +91,9 @@ func collectTopicConclusionInput(design string, sections []body) topicConclusion
 				Name: dataset["name"].(string), Grain: dataset["grain"].(string), Partial: partial, output: dataset,
 			}
 			for _, group := range groups {
+				if input.Oversized && (group.Period != "" || group.Channel != "") {
+					continue
+				}
 				id := "r" + strconv.Itoa(len(input.Evidence)+1)
 				rate := "不适用"
 				if group.Attainment != nil {
@@ -86,7 +110,15 @@ func collectTopicConclusionInput(design string, sections []body) topicConclusion
 				if source.Grain == "month" {
 					grain = "月度"
 				}
-				input.Evidence[id] = topicConclusionEvidence{ID: id, Partial: partial, Values: map[string]string{
+				colored, _ := dataset["gapColors"].(bool)
+				var tones map[string]string
+				if colored {
+					tones = make(map[string]string, 3)
+					for _, field := range []string{"budgetGap", "budgetStatus", "attainmentRate"} {
+						tones[field] = budgetTone(true, group, field)
+					}
+				}
+				input.Evidence[id] = topicConclusionEvidence{ID: id, Partial: partial, tones: tones, Values: map[string]string{
 					"unit": unit, "dataset": source.Name, "grain": grain, "period": resultValue(group.Period, "全部期间"),
 					"channel": resultValue(group.Channel, "全部渠道"), "netRevenue": actual, "budgetRevenue": budget,
 					"budgetGap": gap, "attainmentRate": rate, "budgetStatus": status,
@@ -106,16 +138,57 @@ func resultValue(value, fallback string) string {
 	return value
 }
 
+// Optional narration and layout may fall back to verified presentation.
+// A mandatory calculation keeps its own size and verification errors.
+func recoverableBudgetPresentationFailure(err error) bool {
+	var p *problem
+	return recoverablePiFailure(err) || errors.As(err, &p) && p.Code == "PI_INPUT_TOO_LARGE"
+}
+
+func (input topicConclusionInput) verifiedSummary(title string) *topicConclusionReport {
+	report := &topicConclusionReport{Title: title, Method: "verified-summary"}
+	block := topicConclusionBlock{Heading: "已核验的数据集汇总", Layout: "table",
+		Columns: []string{"单元", "数据集", "净收入", "预算收入", "预算差额", "达成率", "核对行数"}}
+	for _, source := range input.Sources {
+		for _, row := range source.Rows {
+			if row[1] != "" || row[2] != "" {
+				continue
+			}
+			record := input.Evidence[row[0]]
+			block.Rows = append(block.Rows, []string{source.Unit, source.Name, row[3], row[4], row[5], row[6], row[9]})
+			for column, field := range []string{"budgetGap", "attainmentRate"} {
+				if tone := record.tones[field]; tone != "" {
+					report.setStyledText(fmt.Sprintf("/sections/0/rows/%d/%d", len(block.Rows)-1, column+4), []conclusionPart{{Text: record.Values[field], Tone: tone, EvidenceID: record.ID, Field: field}})
+				}
+			}
+			report.Evidence = append(report.Evidence, record)
+			break
+		}
+	}
+	if len(block.Rows) == 0 {
+		return nil
+	}
+	report.Sections = []topicConclusionBlock{block}
+	return report
+}
+
 func (s *Server) produceTopicConclusions(ctx context.Context, title string, design serviceSkillDesign, skill string, sections []body) (report *topicConclusionReport, unitErr, topicErr error) {
 	input := collectTopicConclusionInput(design.TopicDesign, sections)
 	unitDesign := serviceSkillDesign{Units: design.Units}
 	unitErr = s.applyBudgetConclusionSkill(ctx, unitDesign, skill, sections)
-	if unitErr != nil && !recoverablePiFailure(unitErr) {
+	if unitErr != nil && !recoverableBudgetPresentationFailure(unitErr) {
 		return nil, unitErr, nil
 	}
-	reportCtx, cancel := context.WithTimeout(ctx, 44*time.Second)
-	defer cancel()
-	report, topicErr = s.synthesizeTopicConclusion(reportCtx, title, design.TopicDesign, input)
+	if input.Oversized {
+		return input.verifiedSummary(title), unitErr, nil
+	}
+	// The Pi client caps this stage and honors the overall preview deadline.
+	// A shorter, separate timer would interrupt the writer during its own review.
+	report, topicErr = s.synthesizeTopicConclusion(ctx, title, design.TopicDesign, input)
+	var problem *problem
+	if errors.As(topicErr, &problem) && problem.Code == "PI_INPUT_TOO_LARGE" {
+		return input.verifiedSummary(title), unitErr, nil
+	}
 	return report, unitErr, topicErr
 }
 
@@ -150,23 +223,53 @@ func (s *Server) synthesizeTopicConclusion(ctx context.Context, title, design st
 
 var topicEvidenceRef = regexp.MustCompile(`\{\{(r[1-9][0-9]*)\.([A-Za-z]+)\}\}`)
 
+// A month label alone suggests a full reporting month. Preserve the actual
+// cutoff from the referenced record when it falls before that month's end.
+func partialMonthCutoff(record topicConclusionEvidence) string {
+	if record.Values["grain"] != "月度" {
+		return ""
+	}
+	month, err := time.Parse("2006-01", record.Values["period"])
+	if err != nil {
+		return ""
+	}
+	through := record.Values["dataThrough"]
+	day, err := time.Parse(time.DateOnly, through)
+	if err != nil || day.Before(month) || !day.Before(month.AddDate(0, 1, -1)) {
+		return ""
+	}
+	return through
+}
+
+func (report *topicConclusionReport) setStyledText(path string, parts []conclusionPart) {
+	if !hasStyledText(parts) {
+		return
+	}
+	if report.StyledText == nil {
+		report.StyledText = map[string][]conclusionPart{}
+	}
+	report.StyledText[path] = parts
+}
+
 func (report *topicConclusionReport) resolve(evidence map[string]topicConclusionEvidence) bool {
-	if len(report.Sections) == 0 || len(report.Sections) > 10 || len(report.Evidence) != 0 {
+	if report.Method != "" || report.StyledText != nil || len(report.Sections) == 0 || len(report.Sections) > 10 || len(report.Evidence) != 0 {
 		return false
 	}
 	var sources []topicConclusionEvidence
 	seen := map[string]bool{}
+	type coverage struct{ unit, dataset, cutoff string }
+	qualifiedCutoffs := map[coverage]bool{}
 	metricCount := 0
 	plain := func(text string) bool {
 		return strings.IndexFunc(text, unicode.IsDigit) < 0 && !strings.ContainsAny(text, "{}<>")
 	}
-	resolve := func(text *string, limit int) bool {
+	resolve := func(text *string, limit int, path string) bool {
 		raw := strings.TrimSpace(*text)
 		if raw == "" || len(raw) > limit {
 			return false
 		}
 		matches := topicEvidenceRef.FindAllStringSubmatchIndex(raw, -1)
-		var formatted strings.Builder
+		var parts []conclusionPart
 		previous := 0
 		for _, match := range matches {
 			if !plain(raw[previous:match[0]]) {
@@ -186,24 +289,40 @@ func (report *topicConclusionReport) resolve(evidence map[string]topicConclusion
 				seen[id] = true
 				sources = append(sources, record)
 			}
-			formatted.WriteString(raw[previous:match[0]])
-			formatted.WriteString(value)
+			if literal := raw[previous:match[0]]; literal != "" {
+				parts = append(parts, conclusionPart{Text: literal})
+			}
+			parts = append(parts, conclusionPart{Text: value, Tone: record.tones[field], EvidenceID: id, Field: field})
+			if field == "period" && path != "/title" {
+				cutoff := partialMonthCutoff(record)
+				key := coverage{record.Values["unit"], record.Values["dataset"], cutoff}
+				if cutoff != "" && !qualifiedCutoffs[key] {
+					if !strings.Contains(raw, "{{"+id+".dataThrough}}") {
+						parts = append(parts, conclusionPart{Text: "（截至 "},
+							conclusionPart{Text: cutoff, EvidenceID: id, Field: "dataThrough"}, conclusionPart{Text: "）"})
+					}
+					qualifiedCutoffs[key] = true
+				}
+			}
 			previous = match[1]
 		}
 		if !plain(raw[previous:]) {
 			return false
 		}
-		formatted.WriteString(raw[previous:])
-		*text = formatted.String()
+		if literal := raw[previous:]; literal != "" {
+			parts = append(parts, conclusionPart{Text: literal})
+		}
+		*text = partsText(parts)
+		report.setStyledText(path, parts)
 		return true
 	}
-	if !resolve(&report.Title, 240) {
+	if !resolve(&report.Title, 240, "/title") {
 		return false
 	}
 	metricCount = 0
 	for i := range report.Sections {
 		block := &report.Sections[i]
-		if !resolve(&block.Heading, 180) {
+		if !resolve(&block.Heading, 180, fmt.Sprintf("/sections/%d/heading", i)) {
 			return false
 		}
 		switch block.Layout {
@@ -212,7 +331,7 @@ func (report *topicConclusionReport) resolve(evidence map[string]topicConclusion
 				return false
 			}
 			for j := range block.Items {
-				if !resolve(&block.Items[j], 900) {
+				if !resolve(&block.Items[j], 900, fmt.Sprintf("/sections/%d/items/%d", i, j)) {
 					return false
 				}
 			}
@@ -221,16 +340,24 @@ func (report *topicConclusionReport) resolve(evidence map[string]topicConclusion
 				return false
 			}
 			for j := range block.Columns {
-				if !resolve(&block.Columns[j], 180) {
+				if !resolve(&block.Columns[j], 180, fmt.Sprintf("/sections/%d/columns/%d", i, j)) {
 					return false
 				}
 			}
-			for _, row := range block.Rows {
+			for n, row := range block.Rows {
 				if len(row) != len(block.Columns) {
 					return false
 				}
+				for _, cell := range row {
+					for _, match := range topicEvidenceRef.FindAllStringSubmatch(cell, -1) {
+						if match[2] == "dataThrough" {
+							record := evidence[match[1]]
+							qualifiedCutoffs[coverage{record.Values["unit"], record.Values["dataset"], partialMonthCutoff(record)}] = true
+						}
+					}
+				}
 				for j := range row {
-					if !resolve(&row[j], 500) {
+					if !resolve(&row[j], 500, fmt.Sprintf("/sections/%d/rows/%d/%d", i, n, j)) {
 						return false
 					}
 				}

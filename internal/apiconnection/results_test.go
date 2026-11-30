@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -72,5 +74,34 @@ func TestReadResultRejectsIncompletePaginatedResponses(t *testing.T) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCompleteCursorScanPassesInteractivePageBudget(t *testing.T) {
+	const count = maxResultPages + 2
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("after"))
+		next := strconv.Itoa(page + 1)
+		if page+1 == count {
+			next = "null"
+		}
+		fmt.Fprintf(w, `{"data":[{"id":%d}],"next":%s}`, page, next)
+	}))
+	defer server.Close()
+	tester, err := NewTester(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := ResultEndpoint{RecordsPath: "data", NextCursorPath: "next", CursorParameter: "after"}
+	seen := 0
+	err = tester.ScanResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(row map[string]json.RawMessage) error {
+		if string(row["id"]) != strconv.Itoa(seen) {
+			t.Fatalf("expected %d, got %s", seen, row["id"])
+		}
+		seen++
+		return nil
+	})
+	if err != nil || seen != count {
+		t.Fatalf("read %d of %d pages: %v", seen, count, err)
 	}
 }

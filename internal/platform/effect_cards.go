@@ -20,8 +20,17 @@ type ruleEffectCard struct {
 
 type ruleEffectResult struct {
 	ruleEffectCard
-	Sample   body                `json:"sample"`
-	Fallback *processingFallback `json:"fallback,omitempty"`
+	Sample     body                `json:"sample"`
+	SampleKind string              `json:"sampleKind"`
+	RowResult  *rowPreviewResult   `json:"rowResult,omitempty"`
+	Fallback   *processingFallback `json:"fallback,omitempty"`
+}
+
+type rowPreviewResult struct {
+	SourceRowCount  int    `json:"sourceRowCount"`
+	ResultRowCount  int    `json:"resultRowCount"`
+	DroppedRowCount int    `json:"droppedRowCount"`
+	Conclusions     []body `json:"conclusions"`
 }
 
 type sceneEffectCardKey struct {
@@ -40,6 +49,20 @@ func effectCardConfig(cfg engine.Config, design string) string {
 		Config engine.Config
 		Design string
 	}{cfg, design})
+}
+
+func planCardConfig(config string, plan *datasetExecutionPlan) string {
+	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
+		return fingerprint([]string{config, fingerprint(plan)})
+	}
+	return config
+}
+
+func (pkg *publishedRulePackage) cardConfig(config, datasetID string) string {
+	if script := pkg.script(datasetID); script != nil {
+		return planCardConfig(config, script.Plan)
+	}
+	return config
 }
 
 func effectCardScope(table engine.Table, access grant) string {
@@ -114,7 +137,7 @@ func (s *Server) saveDraftEffectCard(rq *request, kind string, scene *object, ke
 		v := (reference{kind, scene.Code, *current.CurrentVersion}).snapshot(rq.tenant)
 		if v != nil {
 			cfg, err := engine.DecodeConfig(v.Config)
-			if err == nil && key.config == effectCardConfig(cfg, rulePreviewAnalysis(cfg, v.Config)) {
+			if err == nil && key.config == v.RulePackage.cardConfig(effectCardConfig(cfg, rulePreviewAnalysis(cfg, v.Config)), key.dataset) {
 				key.version = v.Version
 				if err := key.save(ctx, tx, card); err != nil {
 					return err
@@ -141,19 +164,25 @@ func (key sceneEffectCardKey) load(ctx context.Context, db interface {
 	return &card, nil
 }
 
-func copySceneEffectCards(rq *request, code string, number int, raw json.RawMessage) error {
+func copySceneEffectCards(rq *request, code string, release *version) error {
+	raw := release.Config
 	cfg, err := engine.DecodeConfig(raw)
 	if err != nil {
 		return err
 	}
 	key := effectCardConfig(cfg, rulePreviewAnalysis(cfg, raw))
-	_, err = rq.tx.Exec(rq.r.Context(), `INSERT INTO rulehub_scene_effect_cards
+	for _, dataset := range sceneDatasets(cfg) {
+		_, err = rq.tx.Exec(rq.r.Context(), `INSERT INTO rulehub_scene_effect_cards
 		(tenant_id,scene_code,scene_version,dataset_id,config_hash,scope_hash,card,saved_at)
 		SELECT tenant_id,scene_code,$3,dataset_id,config_hash,scope_hash,card,saved_at
 		FROM rulehub_scene_effect_cards
-		WHERE tenant_id=$1 AND scene_code=$2 AND scene_version=0 AND config_hash=$4
-		ON CONFLICT DO NOTHING`, rq.tenant.ID, code, number, key)
-	return err
+		WHERE tenant_id=$1 AND scene_code=$2 AND scene_version=0 AND config_hash=$4 AND dataset_id=$5
+		ON CONFLICT DO NOTHING`, rq.tenant.ID, code, release.Version, release.RulePackage.cardConfig(key, dataset.DatasetID), dataset.DatasetID)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, int, error) {
@@ -175,9 +204,14 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 		if access, granted := rq.userDataGrants()[dataset.TableID]; found && !binding.Disabled && granted {
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
 			scope, verified := publishedEffectScope(rq, selected, binding, access)
+			script := version.RulePackage.script(dataset.DatasetID)
+			planned := script != nil && script.Plan != nil && script.Plan.Contract == rowPlanContract
 			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
+			if planned && ruleConfigurationAccess(rq, code) == "edit" {
+				refreshable = true
+			}
 			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: number, dataset: dataset.DatasetID,
-				config: configKey, scope: scope}
+				config: version.RulePackage.cardConfig(configKey, dataset.DatasetID), scope: scope}
 			card, err = key.load(rq.r.Context(), rq.tx)
 			if err != nil {
 				return nil, 0, err

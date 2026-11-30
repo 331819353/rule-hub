@@ -22,6 +22,8 @@ var migration string
 type store struct{ db *pgxpool.Pool }
 
 type tenantState struct {
+	pendingAudit           []auditEntry
+	release                *releaseManifest
 	ID                     string                        `json:"tenantId"`
 	Name                   string                        `json:"name"`
 	Status                 string                        `json:"status"`
@@ -45,20 +47,21 @@ type tenantState struct {
 }
 
 type object struct {
-	OwnerID        string                 `json:"ownerId,omitempty"`
-	ManagedTopic   string                 `json:"managedTopic,omitempty"`
-	APIDocShareID  string                 `json:"apiDocShareId,omitempty"`
-	Code           string                 `json:"code"`
-	DraftRevision  int                    `json:"draftRevision"`
-	CurrentVersion *int                   `json:"currentVersion"`
-	Config         json.RawMessage        `json:"config"`
-	RestoredFrom   *int                   `json:"restoredFromVersion,omitempty"`
-	Disabled       bool                   `json:"disabled"`
-	DeletedAt      *time.Time             `json:"deletedAt,omitempty"`
-	Versions       map[int]*version       `json:"versions"`
-	Grants         map[string]string      `json:"grants"`
-	Publications   map[string]publication `json:"publications"`
-	DraftBackups   []draftBackup          `json:"draftBackups,omitempty"`
+	LegacyKeyHistory map[string]keyServiceBaseline `json:"legacyKeyHistory,omitempty"`
+	OwnerID          string                        `json:"ownerId,omitempty"`
+	ManagedTopic     string                        `json:"managedTopic,omitempty"`
+	APIDocShareID    string                        `json:"apiDocShareId,omitempty"`
+	Code             string                        `json:"code"`
+	DraftRevision    int                           `json:"draftRevision"`
+	CurrentVersion   *int                          `json:"currentVersion"`
+	Config           json.RawMessage               `json:"config"`
+	RestoredFrom     *int                          `json:"restoredFromVersion,omitempty"`
+	Disabled         bool                          `json:"disabled"`
+	DeletedAt        *time.Time                    `json:"deletedAt,omitempty"`
+	Versions         map[int]*version              `json:"versions"`
+	Grants           map[string]string             `json:"grants"`
+	Publications     map[string]publication        `json:"publications"`
+	DraftBackups     []draftBackup                 `json:"draftBackups,omitempty"`
 }
 
 type publication struct {
@@ -67,10 +70,13 @@ type publication struct {
 }
 
 type version struct {
+	Manifest    *releaseManifest      `json:"releaseManifest,omitempty"`
 	Version     int                   `json:"version"`
 	Config      json.RawMessage       `json:"config"`
 	ChangeNote  string                `json:"changeNote"`
 	By          string                `json:"publishedBy"`
+	ByAccount   string                `json:"publishedByAccount,omitempty"`
+	ByName      string                `json:"publishedByName,omitempty"`
 	At          time.Time             `json:"publishedAt"`
 	Retired     bool                  `json:"retired"`
 	Restored    *int                  `json:"restoredFromVersion,omitempty"`
@@ -148,6 +154,9 @@ func (s store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := migrateContentOwnership(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateKeyBindings(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -260,8 +269,17 @@ func (s store) save(ctx context.Context, tx pgx.Tx, tenant *tenantState) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, "UPDATE rulehub_tenants SET state=$2 WHERE tenant_id=$1", tenant.ID, data)
-	return err
+	if _, err = tx.Exec(ctx, "UPDATE rulehub_tenants SET state=$2 WHERE tenant_id=$1", tenant.ID, data); err != nil {
+		return err
+	}
+	for _, event := range tenant.pendingAudit {
+		_, err = tx.Exec(ctx, `INSERT INTO rulehub_audit_events(scope_id,request_id,actor,action,object_code,occurred_at) VALUES($1,$2,$3,$4,$5,$6)`, tenant.ID, event.RequestID, event.Actor, event.Action, event.Object, event.At)
+		if err != nil {
+			return err
+		}
+	}
+	tenant.pendingAudit = nil
+	return nil
 }
 
 func randomToken() string {

@@ -32,6 +32,7 @@ type cursorState struct {
 	Filters      map[string]string
 	LastCode     string
 	Binding      string
+	Dataset      string
 	TopicVersion int
 	UnitVersion  int
 }
@@ -279,6 +280,9 @@ func (s *Server) ruleList(rq *request, c *caller, o *object, allowed []int, expl
 	if err != nil {
 		return nil, err
 	}
+	if err := rq.useReleaseManifest(v); err != nil {
+		return nil, err
+	}
 	if err := checkExpiry(cs); err != nil {
 		return nil, err
 	}
@@ -359,6 +363,9 @@ func (s *Server) readRules(rq *request, c *caller, o *object, allowed []int, exp
 	if err != nil {
 		return nil, err
 	}
+	if err := rq.useReleaseManifest(v); err != nil {
+		return nil, err
+	}
 	service, err := configDecode[serviceConfig](v.Config)
 	if err != nil {
 		return nil, err
@@ -435,6 +442,7 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		Page   struct {
 			Limit   *int   `json:"limit"`
 			Section string `json:"sectionCode"`
+			Dataset string `json:"datasetId"`
 			Cursor  string `json:"cursor"`
 		} `json:"page"`
 	}
@@ -443,6 +451,9 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 	}
 	if input.Params == nil {
 		return nil, issue(400, "INVALID_PARAMETERS", "参数须为对象", "params")
+	}
+	if input.Page.Dataset != "" && input.Page.Section == "" {
+		return nil, invalid("选择数据集需要指定章节", "page.sectionCode")
 	}
 	if input.Page.Cursor != "" && input.Page.Section == "" {
 		return nil, issue(400, "INVALID_PARAMETERS", "续页需要指定主题内单元", "page.sectionCode")
@@ -455,11 +466,14 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 	if err != nil {
 		return nil, err
 	}
+	if err := rq.useReleaseManifest(v); err != nil {
+		return nil, err
+	}
 	cfg, err := configDecode[serviceConfig](v.Config)
 	if err != nil {
 		return nil, err
 	}
-	if cs != nil && (code != cs.Topic || input.Page.Section != cs.Section) {
+	if cs != nil && (code != cs.Topic || input.Page.Section != cs.Section || input.Page.Dataset != "" && input.Page.Dataset != cs.Dataset) {
 		return nil, cursorMismatch()
 	}
 	if cfg.Topic != code {
@@ -494,7 +508,11 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		return nil, missing()
 	}
 	for _, entry := range targets {
-		if _, _, _, err := s.sceneForDataset(rq.tenant, c, entry.reference(), ""); err != nil {
+		datasetID := input.Page.Dataset
+		if cs != nil {
+			datasetID = cs.Dataset
+		}
+		if _, _, _, err := s.sceneForDataset(rq.tenant, c, entry.reference(), datasetID); err != nil {
 			return nil, sectionError(err, entry.Code, true)
 		}
 	}
@@ -522,10 +540,10 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 	out := []body{}
 	for _, entry := range targets {
 		n := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })
-		if n < 0 || len(cfg.Sections[n].Fields) == 0 {
+		if n < 0 {
 			return nil, sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "主题内单元的公开配置不可用", ""), entry.Code, true)
 		}
-		opts := engine.Options{Limit: limit, ScanLimit: 10000, PublicFieldIDs: cfg.Sections[n].Fields}
+		opts := engine.Options{SourcePage: true, Limit: limit, ScanLimit: 10000, PublicFieldIDs: cfg.Sections[n].Fields}
 		if cs != nil {
 			opts.After = cs.After
 		}
@@ -550,7 +568,15 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		if len(datasets) == 0 {
 			return nil, sectionError(missing(), entry.Code, true)
 		}
-		dataset := datasets[0]
+		id := input.Page.Dataset
+		if cs != nil {
+			id = cs.Dataset
+		}
+		dataset, fields, err := selectDetailDataset(datasets, cfg.Sections[n], id)
+		if err != nil {
+			return nil, sectionError(err, entry.Code, true)
+		}
+		opts.PublicFieldIDs = fields
 		selected, _ := scene.ForDataset(dataset.DatasetID)
 		selected, sceneParams, err = topic.datasetSearch(selected, entry.Code, dataset.DatasetID, params, sceneParams, s.automaticParameters(rq, selected, c.Data))
 		if err != nil {
@@ -570,9 +596,31 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		if result.Truncated && len(result.LastKey) > 0 {
 			next = s.makeCursor(cursorState{Tenant: rq.tenant.ID, Caller: c.ID, Service: o.Code, Kind: "data", Version: v.Version,
 				Topic: code, TopicVersion: topicSnapshot.Version, Section: entry.Code, UnitVersion: unit.Version,
-				Limit: limit, Params: fingerprint(params), After: result.LastKey, Binding: binding})
+				Limit: limit, Params: fingerprint(params), After: result.LastKey, Binding: binding, Dataset: dataset.DatasetID})
 		}
-		out = append(out, body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "sceneVersion": unit.Version, "columns": result.Columns, "rows": result.Rows, "nextCursor": next})
+		out = append(out, body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "sceneVersion": unit.Version, "datasetId": dataset.DatasetID, "columns": result.Columns, "rows": result.Rows, "nextCursor": next})
 	}
 	return body{"serviceVersion": v.Version, "topicCode": code, "topicVersion": topicSnapshot.Version, "queriedAt": now, "sections": out}, nil
+}
+
+// Historical publicFieldIds describe the first dataset. Each additional
+// dataset needs its own explicit projection before a caller can select it.
+func selectDetailDataset(datasets []engine.Dataset, section publicSection, id string) (engine.Dataset, []string, error) {
+	index := 0
+	if id != "" {
+		index = slices.IndexFunc(datasets, func(d engine.Dataset) bool { return d.DatasetID == id })
+	}
+	if index < 0 || index >= len(datasets) {
+		return engine.Dataset{}, nil, missing()
+	}
+	dataset := datasets[index]
+	for _, public := range section.DetailDatasets {
+		if public.DatasetID == dataset.DatasetID && len(public.Fields) > 0 {
+			return dataset, public.Fields, nil
+		}
+	}
+	if index == 0 && len(section.Fields) > 0 {
+		return dataset, section.Fields, nil
+	}
+	return engine.Dataset{}, nil, denied()
 }

@@ -42,6 +42,23 @@ func TestTopicEffectParamsApplyDefaultsAndAcceptOmittedRequiredValues(t *testing
 	}
 }
 
+func TestTopicEmptySampleDistinguishesLimitedReadAndRuleFiltering(t *testing.T) {
+	for _, tc := range []struct {
+		result     engine.Result
+		sourceRows int
+		want       string
+	}{
+		{engine.Result{ScanLimited: true}, 0, "在本次已扫描的范围内没有匹配记录。"},
+		{engine.Result{Truncated: true}, 0, "在本次已扫描的范围内没有匹配记录。"},
+		{engine.Result{Truncated: true}, 4, "的本次样本经规则处理后没有保留记录。"},
+	} {
+		sample := effectSample{name: "渠道库存", Result: tc.result}
+		if got := sample.emptyPreviewNotice("库存复核", tc.sourceRows); got != "库存复核 · 渠道库存"+tc.want {
+			t.Errorf("unexpected notice for %+v: %s", tc, got)
+		}
+	}
+}
+
 func TestTopicPreviewSynthesizesUnitConclusionsWithVerifiedEvidence(t *testing.T) {
 	var synthesisAttempts atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +155,30 @@ func TestTopicConclusionRejectsUnverifiedValues(t *testing.T) {
 		}}
 		if report.resolve(evidence) {
 			t.Fatalf("accepted unverified report text %q", item)
+		}
+	}
+}
+
+func TestTopicReportPreservesPartialMonthCoverage(t *testing.T) {
+	evidence := map[string]topicConclusionEvidence{
+		"r1": {ID: "r1", Values: map[string]string{"grain": "月度", "period": "2024-02", "dataThrough": "2024-02-28", "budgetGap": "-11.00"}},
+		"r2": {ID: "r2", Values: map[string]string{"grain": "月度", "period": "2024-03", "dataThrough": "2024-03-31", "budgetGap": "-12.00"}},
+	}
+	for _, explicit := range []bool{true, false} {
+		block := topicConclusionBlock{Heading: "月度", Layout: "table", Columns: []string{"期间", "差额"},
+			Rows: [][]string{{"{{r1.period}}", "{{r1.budgetGap}}"}, {"{{r2.period}}", "{{r2.budgetGap}}"}}}
+		if explicit {
+			block.Columns = append(block.Columns, "统计截至")
+			block.Rows[0] = append(block.Rows[0], "{{r1.dataThrough}}")
+			block.Rows[1] = append(block.Rows[1], "{{r2.dataThrough}}")
+		}
+		report := topicConclusionReport{Title: "预算执行", Sections: []topicConclusionBlock{block}}
+		if !report.resolve(evidence) {
+			t.Fatal("report with verified dates must resolve")
+		}
+		rows := report.Sections[0].Rows
+		if strings.Count(strings.Join(rows[0], " "), "2024-02-28") != 1 || rows[1][0] != "2024-03" {
+			t.Fatalf("missing or duplicate cutoff for explicit=%v: %v", explicit, rows)
 		}
 	}
 }

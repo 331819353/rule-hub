@@ -89,7 +89,7 @@ func TestDatasetEffectFallbackRemainsSampleOnlyAndChecksAccess(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.Fallback == nil || result.Fallback.Mode != "sample-only" ||
+			if err != nil || result.Fallback == nil || result.Fallback.Mode != "sample-only" || result.RowResult != nil || result.SampleKind != "source" ||
 				result.Preview != nil || result.SampleCount != 1 || result.Sample["rows"] == nil {
 				t.Fatalf("missing labeled sample-only result: %+v, %v", result, err)
 			}

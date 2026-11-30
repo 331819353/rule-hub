@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"rulehub/internal/engine"
@@ -136,6 +137,41 @@ func auditLogs(rq *request) (any, int, error) {
 		}
 	}
 	items := []auditEntry{}
+	// Earlier deployments stored audit entries inside the scope. Read both
+	// generations without rewriting historical records at startup.
+	optional := func(key string) any {
+		if query.Has(key) {
+			return query.Get(key)
+		}
+		return nil
+	}
+	var from, to *time.Time
+	if !start.IsZero() {
+		from = &start
+	}
+	if !end.IsZero() {
+		to = &end
+	}
+	rows, err := rq.tx.Query(rq.r.Context(), `SELECT request_id,actor,action,object_code,occurred_at FROM rulehub_audit_events
+	WHERE scope_id=$1 AND ($2::text IS NULL OR request_id=$2) AND ($3::text IS NULL OR actor=$3)
+	  AND ($4::text IS NULL OR object_code=$4) AND ($5::text IS NULL OR action=$5)
+	  AND ($6::timestamptz IS NULL OR occurred_at >= $6) AND ($7::timestamptz IS NULL OR occurred_at < $7)
+	ORDER BY occurred_at DESC,event_id DESC`, rq.tenant.ID, optional("requestId"), optional("actor"), optional("object"), optional("action"), from, to)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e auditEntry
+		if err := rows.Scan(&e.RequestID, &e.Actor, &e.Action, &e.Object, &e.At); err != nil {
+			return nil, 0, err
+		}
+		e.At = e.At.UTC()
+		items = append(items, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
 	for i := len(rq.tenant.Audit) - 1; i >= 0; i-- {
 		entry := rq.tenant.Audit[i]
 		if (query.Has("requestId") && entry.RequestID != query.Get("requestId")) ||
@@ -145,7 +181,11 @@ func auditLogs(rq *request) (any, int, error) {
 			(!start.IsZero() && entry.At.Before(start)) || (!end.IsZero() && !entry.At.Before(end)) {
 			continue
 		}
+		entry.At = entry.At.UTC()
 		items = append(items, entry)
+	}
+	if len(rq.tenant.Audit) > 0 {
+		slices.SortStableFunc(items, func(a, b auditEntry) int { return b.At.Compare(a.At) })
 	}
 	return listing(items), http.StatusOK, nil
 }

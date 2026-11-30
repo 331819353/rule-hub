@@ -26,15 +26,22 @@ func (cfg Config) ForDataset(id string) (Config, bool) {
 		cfg.DataScope = Scope{}
 		cfg.ParameterBindings = nil
 		cfg.ParameterConstraints = nil
-		cfg.DerivedFields = nil
-		cfg.Columns = nil
-		cfg.LogicRules = nil
-		cfg.StyleRules = nil
-		cfg.defaultDatasetColumns = true
+		cfg = cfg.ForSourceRows()
 	}
 	cfg.DataScope.TableID = dataset.TableID
 	cfg.DataScope.FixedFilter = dataset.Filter
 	return cfg, true
+}
+
+// ForSourceRows preserves query conditions and uses the readable physical
+// columns of the registered table before any scene output rules are applied.
+func (cfg Config) ForSourceRows() Config {
+	cfg.DerivedFields = nil
+	cfg.Columns = nil
+	cfg.LogicRules = nil
+	cfg.StyleRules = nil
+	cfg.defaultDatasetColumns = true
+	return cfg
 }
 
 const maxAnalysisMarkdownBytes = 256 << 10

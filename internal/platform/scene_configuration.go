@@ -156,6 +156,9 @@ func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.
 			}
 			if scope, allowed := publicRuleDatasetScope(rule.RuleDatasetScope, datasetIDs, datasetID, visible); allowed {
 				rule.RuleDatasetScope = scope
+				// Acceptance inputs are exported with the checked package only
+				// after validating the machine account's field grants.
+				rule.TestCases = nil
 				rules = append(rules, rule)
 			}
 		}
@@ -336,11 +339,11 @@ func (s *Server) readResultFieldValues(rq *request, binding registeredTable, fie
 		return distinctFieldValues(rows, field, page), nil
 	}
 	if binding.Registration != nil {
-		settings, password, err := s.localResultCredentials(rq, table.SourceID)
+		target, password, err := s.localResultCredentials(rq, table.SourceID)
 		if err != nil {
 			return nil, err
 		}
-		values, err := dbconnection.ReadLocalResultValues(ctx, settings, password, binding.Registration.Relation, table, field, organizations, page)
+		values, err := target.ReadValues(ctx, password, binding.Registration.Relation, table, field, organizations, page)
 		return values, resultSourceError(ctx, err)
 	}
 	index := slices.IndexFunc(table.Fields, func(f engine.Field) bool { return f.ID == field.ID })

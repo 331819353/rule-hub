@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 )
 
 const probeTimeout = 4 * time.Second
@@ -99,6 +99,9 @@ func (p *Prober) Validate(cfg Config) (Config, error) {
 		return Config{}, err
 	}
 	if !isLoopback(cfg.Host) {
+		if p == nil {
+			return Config{}, ErrTargetNotApproved
+		}
 		if _, allowed := p.targets[networkAddress(cfg.Host, cfg.Port)]; !allowed {
 			return Config{}, ErrTargetNotApproved
 		}
@@ -194,11 +197,11 @@ func verifiedTLS(host string) *tls.Config {
 	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 }
 
-func checkPostgres(ctx context.Context, cfg Config, password string) error {
+func postgresConfig(cfg Config, password string) (*pgx.ConnConfig, error) {
 	// Parse a fixed configuration first so supplied fields never enter a DSN.
-	pg, err := pgconn.ParseConfig("host=127.0.0.1 port=5432 user=probe password=probe dbname=probe sslmode=disable sslnegotiation=postgres sslrootcert='' sslkey='' sslcert='' target_session_attrs=any channel_binding=prefer require_auth=scram-sha-256,md5,password")
+	pg, err := pgx.ParseConfig("host=127.0.0.1 port=5432 user=probe password=probe dbname=probe sslmode=disable sslnegotiation=postgres sslrootcert='' sslkey='' sslcert='' target_session_attrs=any channel_binding=prefer require_auth=scram-sha-256,md5,password")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pg.Host, pg.Port = cfg.Host, uint16(cfg.Port)
 	pg.Database, pg.User, pg.Password = cfg.Database, cfg.Username, password
@@ -211,7 +214,15 @@ func checkPostgres(ctx context.Context, cfg Config, password string) error {
 			return []string{"127.0.0.1", "::1"}, nil
 		}
 	}
-	conn, err := pgconn.ConnectConfig(ctx, pg)
+	return pg, nil
+}
+
+func checkPostgres(ctx context.Context, cfg Config, password string) error {
+	pg, err := postgresConfig(cfg, password)
+	if err != nil {
+		return err
+	}
+	conn, err := pgx.ConnectConfig(ctx, pg)
 	if err != nil {
 		return err
 	}

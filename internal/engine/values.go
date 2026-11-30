@@ -205,6 +205,15 @@ func matchOperator(kind, operator string, left, right any) bool {
 	return false
 }
 
+// MatchDecimal evaluates a compiled threshold with the same exact comparisons
+// used by structured field conditions. Both operands use decimal notation.
+func MatchDecimal(operator, left, right string) (match, valid bool) {
+	if !scalarComparisonOperator(operator) || !decimalPattern.MatchString(left) || !decimalPattern.MatchString(right) {
+		return false, false
+	}
+	return matchOperator("decimal", operator, left, right), true
+}
+
 func parameterValue(param Parameter, input any) (any, bool) {
 	value, ok := normalized(param.Type, input)
 	if !ok && param.Type == "timestamp" {

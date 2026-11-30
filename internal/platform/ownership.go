@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"rulehub/internal/engine"
@@ -300,7 +301,9 @@ func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 			}
 			if kind == "topics" && rq.admin() {
 				code, _ := entry["code"].(string)
-				entry["apiCallable"] = topicHasAPIOutput(scope, scope.Resources["topics"][code])
+				outputs := topicServiceBindings(scope, scope.Resources["topics"][code])
+				entry["apiCallable"] = len(outputs) > 0
+				entry["apiOutputs"] = outputs
 			}
 			entry["scope"] = scope.ID
 			items = append(items, entry)
@@ -311,6 +314,11 @@ func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 			slices.SortStableFunc(items, func(a, b body) int {
 				left, _ := a[field].(string)
 				right, _ := b[field].(string)
+				from, errLeft := time.Parse(time.RFC3339Nano, left)
+				to, errRight := time.Parse(time.RFC3339Nano, right)
+				if errLeft == nil && errRight == nil {
+					return to.Compare(from)
+				}
 				return strings.Compare(right, left)
 			})
 			break

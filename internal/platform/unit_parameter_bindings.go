@@ -346,16 +346,6 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 			return badConfig(parameterPath+"/parameterId", "请选择本租户内未重复的统一参数")
 		}
 		seenParams[parameter.ParameterID] = true
-		if len(parameter.Bindings) == 0 {
-			return badConfig(parameterPath+"/bindings", "请至少配置一个数据集字段")
-		}
-		excluded := make(map[string]bool, len(parameter.ExcludedDatasetIDs))
-		for index, datasetID := range parameter.ExcludedDatasetIDs {
-			if _, exists := datasets[datasetID]; !exists || excluded[datasetID] {
-				return badConfig(fmt.Sprintf("%s/excludedDatasetIds/%d", parameterPath, index), "排除的数据集须存在且不能重复")
-			}
-			excluded[datasetID] = true
-		}
 		covered := make(map[string]bool, len(datasets))
 		multiText := textUsesList(asset, parameter.Bindings)
 		type targetKey struct{ dataset, field, operator string }
@@ -366,7 +356,9 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 			if !exists {
 				return badConfig(path+"/datasetId", "请选择分析单元内可用的数据集")
 			}
-			if excluded[target.DatasetID] {
+			// Historical clients may still send explicit exclusions. Unbound
+			// datasets already have that semantics, even after a dataset is removed.
+			if slices.Contains(parameter.ExcludedDatasetIDs, target.DatasetID) {
 				return badConfig(path+"/datasetId", "已排除的数据集不能同时配置字段绑定")
 			}
 			if !covered[target.DatasetID] {
@@ -413,24 +405,12 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 				}
 			}
 		}
-		for _, dataset := range unitDatasets {
-			if !covered[dataset.DatasetID] && !excluded[dataset.DatasetID] {
-				name := dataset.Name
-				if name == "" {
-					name = dataset.DatasetID
-				}
-				return badConfig(parameterPath+"/bindings", "请为数据集「"+name+"」配置字段绑定或标记为不适用")
-			}
-		}
 	}
 	return nil
 }
 
 func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID string, input map[string]any, opts engine.Options) (engine.Result, error) {
 	grants := rq.userDataGrants()
-	if len(cfg.UnifiedParameterBindings) == 0 {
-		return s.executeSceneDataset(rq, cfg, datasetID, grants, input, opts)
-	}
 	if len(cfg.Datasets) > 0 && datasetID == "" {
 		datasetID = cfg.Datasets[0].DatasetID
 	}
@@ -470,7 +450,7 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 		search.SearchParameters = append(search.SearchParameters, p)
 	}
 	if len(search.SearchParameters) == 0 {
-		return s.executeSelectedSceneDataset(rq, selected, datasetID, grants, legacy, opts)
+		return s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)
 	}
 	if err := s.validateUnitParameterBindings(rq, cfg); err != nil {
 		return engine.Result{}, err
@@ -497,7 +477,7 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 			conditions = append(conditions, condition)
 		}
 	}
-	result, err := s.executeSelectedSceneDataset(rq, withSearchConditions(selected, conditions), datasetID, grants, legacy, opts)
+	result, err := s.executeDatasetQuery(rq, withSearchConditions(selected, conditions), datasetID, grants, legacy, opts, true)
 	if err == nil {
 		maps.Copy(result.AppliedParams, normalized)
 	}

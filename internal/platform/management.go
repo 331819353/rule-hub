@@ -558,7 +558,7 @@ func (s *Server) allVersions(rq *request) (any, int, error) {
 			}
 			for _, v := range o.Versions {
 				if (params.Has("status") && params.Get("status") != versionStatus(o, v)) ||
-					(params.Has("publishedBy") && params.Get("publishedBy") != v.By) {
+					(params.Has("publishedBy") && params.Get("publishedBy") != releaseActor(o, v)) {
 					continue
 				}
 				view := versionView(o, v)
@@ -568,6 +568,9 @@ func (s *Server) allVersions(rq *request) (any, int, error) {
 				items = append(items, view)
 			}
 		}
+	}
+	if err := resolveHistoricalPublishers(rq, items); err != nil {
+		return nil, 0, err
 	}
 	slices.SortFunc(items, func(a, b body) int {
 		return b["publishedAt"].(time.Time).Compare(a["publishedAt"].(time.Time))

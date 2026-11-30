@@ -272,7 +272,8 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 	}
 	if rq.canManageSource(registration) && sourceWritePermission(rq) == nil {
 		caps = append(caps, "source.edit", "source.enable", "source.disable")
-		if !registration.Disabled && (registration.Connection != nil && s.prober.ResultConnection(settings.Config) ||
+		_, targetErr := s.prober.Validate(settings.Config)
+		if !registration.Disabled && (registration.Connection != nil && targetErr == nil ||
 			settings.API != nil && settings.API.AuthType != "haier_iam") {
 			caps = append(caps, "source.registerResults")
 		}
