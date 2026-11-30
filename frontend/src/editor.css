@@ -1,7 +1,3 @@
-.route-tabs.scene-editor-navigation { justify-content: space-between; }
-.scene-editor-navigation nav { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.scene-editor-utilities { margin-inline-start: auto; }
-
 .rule-flow {
   display: grid;
   gap: var(--section-gap);
@@ -16,8 +12,8 @@
 .service-parameter-actions { justify-content: space-between; }
 .rule-configuration-groups { --column-min: 21rem; }
 .parameter-dataset-grid { --column-min: 22rem; }
-:is(.scene-dataset-grid, .parameter-dataset-grid):has(> [data-wide="true"]),
 .rule-configuration-groups[data-stacked="true"] { --column-min: 100%; }
+:is(.scene-dataset-grid, .parameter-dataset-grid) > [data-wide="true"] { grid-column: 1 / -1; }
 .rule-draft-panel,
 .parameter-group,
 .assistant-proposal,
@@ -26,14 +22,19 @@
   align-content: start;
   gap: var(--gap);
   min-width: 0;
-  padding: var(--card-padding);
+  padding: var(--gap);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  background: var(--raised-fill);
-  box-shadow: var(--shadow-raised-small);
+  border-radius: var(--radius-group);
+  background: var(--surface-subtle);
 }
+.rule-draft-panel .editor-item, .parameter-group .editor-item, .editor-item .condition-builder {
+  background: var(--surface);
+  box-shadow: none;
+}
+.rule-configuration-scene > .field { max-inline-size: 40rem; }
+.rule-draft-heading h3 { color: var(--text); }
 .rule-draft-heading > div { flex: 1 1 min(100%, 9rem); }
-.rule-draft-heading p { margin-block-start: 4px; }
+.rule-draft-heading p { margin-block-start: var(--space-1); font-size: 13px; }
 @supports (grid-template-rows: subgrid) {
   .rule-draft-panel { grid-row: span 2; grid-template-rows: subgrid; }
 }
@@ -61,14 +62,51 @@
 .rule-flow-disclosure {
   margin-block-start: var(--gap);
   border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--raised-fill);
-  box-shadow: var(--shadow-raised-small);
+  border-radius: var(--radius-group);
+  background: var(--surface);
 }
-.rule-flow-disclosure[open] { background: var(--inset-fill); box-shadow: var(--shadow-inset); }
-.rule-flow-disclosure > summary { padding: 8px 12px; border-radius: inherit; color: var(--accent-hover); font-weight: 600; }
+.fields > .rule-flow-disclosure, .editor-item > .rule-flow-disclosure,
+.card-stack > .rule-flow-disclosure, .rule-disclosure-content > .rule-flow-disclosure { margin: 0; }
+.card.rule-flow-disclosure { padding: 0; border-radius: var(--radius-card); }
+.rule-flow-disclosure > summary {
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-4);
+  align-content: center;
+  border-radius: inherit;
+  color: var(--accent-hover);
+  font-weight: var(--weight-medium);
+}
+.rule-flow-disclosure[open] > summary {
+  border-block-end: 1px solid var(--line);
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+  background: var(--surface-subtle);
+}
 .rule-flow-disclosure > summary:hover { background: var(--surface-hover); }
-.rule-flow-disclosure > :is(.rule-flow-steps, .rule-flow-notes) { padding: 0 12px 12px 28px; }
+.rule-disclosure-content, .rule-flow-disclosure > .field { padding: var(--space-4); }
+.rule-flow-disclosure > .notice { margin: var(--space-3); }
+.rule-disclosure-content > .button { justify-self: start; }
+@container (max-width: 35rem) {
+  .rule-configuration-groups .rule-draft-panel {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .rule-configuration-groups .rule-draft-panel + .rule-draft-panel {
+    border-block-start: 1px solid var(--line);
+    padding-block-start: var(--space-4);
+    border-radius: 0;
+  }
+}
+.constraint-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: var(--space-2); }
+.constraint-row:not(:has(> .button)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@supports (grid-template-rows: subgrid) {
+  .constraint-row { row-gap: var(--space-1); }
+  .constraint-row > .field { grid-row: span 3; grid-template-rows: subgrid; align-self: stretch; }
+  .constraint-row > .button { grid-area: 2 / 3; align-self: center; }
+}
+.editor-rule-toolbar { align-items: end; }
 .rule-flow-conflicts {
   display: grid;
   gap: 4px;
@@ -87,19 +125,18 @@
 .editor-option-grid > .check, .dataset-choice {
   align-self: stretch;
   min-width: 0;
-  padding: 4px 8px;
+  padding: var(--space-1) var(--space-3);
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
-  background: var(--raised-fill);
-  box-shadow: var(--shadow-raised-small);
+  background: var(--surface);
 }
 .editor-option-grid > .check:has(input:enabled):hover, .dataset-choice:has(input:enabled):hover {
   border-color: var(--accent-line);
+  cursor: pointer;
 }
 .editor-option-grid > .check:has(input:checked), .dataset-choice:has(input:checked) {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  box-shadow: var(--shadow-inset);
 }
 .dataset-batch-picker { max-height: 45dvh; overflow: auto; padding: 4px; }
 .dataset-source-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr)); }
@@ -117,10 +154,10 @@
 .rule-section {
   min-width: 0;
   margin: 0;
-  padding: 12px;
+  padding: var(--space-4);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  background: var(--raised-fill);
+  border-radius: var(--radius-group);
+  background: var(--surface);
 }
 .rule-section > legend { padding-inline: 4px; font-weight: 600; }
 
@@ -141,14 +178,13 @@
   display: grid;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  background: var(--raised-fill);
-  box-shadow: var(--shadow-raised-small);
+  border-radius: var(--radius-group);
+  background: var(--surface);
 }
 .condition-builder-header {
   padding: 8px var(--condition-inset);
   border-block-end: 1px solid var(--line);
-  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  border-radius: var(--radius-group) var(--radius-group) 0 0;
   background: var(--surface-subtle);
 }
 .condition-builder-header p { margin-block-start: 4px; font-size: 12px; }
@@ -198,14 +234,13 @@
   .inline-field-actions > .field { grid-row: span 3; grid-template-rows: subgrid; }
   .inline-field-actions > :not(.field) { grid-row: 2; grid-column: 2; align-self: center; }
 }
-.constraint-row { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: column; align-items: end; }
 .condition-preview {
   display: grid;
   gap: 4px;
   min-width: 0;
   padding: 8px var(--condition-inset, 12px);
   border-block-start: 1px solid var(--line);
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  border-radius: 0 0 var(--radius-group) var(--radius-group);
   background: var(--inset-fill);
   box-shadow: var(--shadow-inset);
 }
@@ -236,6 +271,16 @@
 .preview-data-table .highlight-info { background: var(--accent-soft); }
 .preview-data-table .highlight-warning { background: var(--warning-bg); }
 .preview-data-table .highlight-critical { background: var(--danger-bg); }
+
+.scene-data-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+}
+.scene-data-preview .preview-results { margin-block-start: 0; }
+.scene-data-preview .preview-data-table :is(th, td) { min-inline-size: 6rem; }
+.scene-data-preview .preview-data-table th { white-space: nowrap; }
+.scene-preview-actions { justify-content: flex-start; flex-wrap: wrap; }
 .highlight-label {
   margin-inline-start: 8px;
   border-radius: var(--radius-control);
@@ -282,27 +327,3 @@
 .version-switch-options { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .version-switch-options li { min-width: 0; overflow-wrap: anywhere; }
 .version-switch-options li > p { margin-block-start: 4px; }
-
-.assistant-dialog { --dialog-width: 26rem; }
-.assistant-dialog[open] { align-content: start; }
-.assistant-quick-actions { --column-min: 9rem; }
-.assistant-form-actions { justify-content: flex-end; }
-.assistant-message {
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--accent-line);
-  background: var(--aurora-panel);
-  box-shadow: var(--shadow-raised-small);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-@media (min-width: 1340px) {
-  .assistant-dialog[open]:not(:modal) {
-    position: fixed;
-    inset: calc(var(--topbar-height) + var(--gap)) var(--gap) var(--gap) auto;
-    z-index: 30;
-    margin: 0;
-    max-height: calc(100dvh - var(--topbar-height) - 2 * var(--gap));
-  }
-  .app-shell:has(.assistant-dialog[open]) .workspace-shell { padding-inline-end: calc(26rem + var(--gap)); }
-}

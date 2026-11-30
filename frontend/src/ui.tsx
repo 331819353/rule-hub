@@ -1,6 +1,7 @@
 import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
+export { DateInput } from './DateInput'
 
 export function useLoad<T>(loader: (signal: AbortSignal) => Promise<T>, key: string) {
   const [state, setState] = useState<{ data?: T; error?: unknown; loading: boolean }>({ loading: true })
@@ -178,7 +179,7 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
     }
   }
   return <>
-    <Button className={compact ? 'compact-button' : undefined} disabled={disabled} aria-label={label} aria-haspopup="dialog"
+    <Button className={compact ? 'compact-button' : undefined} data-danger={danger || undefined} disabled={disabled} aria-label={label} aria-haspopup="dialog"
       onClick={() => { setError(undefined); setOpen(true) }}>{children}</Button>
     <ConfirmDialog open={open} title={title} description={description} confirmLabel={confirmLabel}
       pending={pending} pendingLabel={pendingLabel} error={error} danger={danger}
@@ -229,10 +230,16 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
   const message = error instanceof Error ? error.message : '操作暂时无法完成。'
   const dependents = apiError?.body.details?.dependents
   const affected = apiError?.body.details?.affected
+  const datasetName = apiError?.body.details?.datasetName
+  const rule = apiError?.body.field?.match(/^\/config\/agent(Logic|Style)Rules\/(\d+)(?:\/|$)/)
   return <div className="notice notice-error" role="alert">
     <AlertCircle size={17} aria-hidden="true" />
     <div>
       <div>{message}</div>
+      {(typeof datasetName === 'string' || rule) && <small>{[
+        typeof datasetName === 'string' && datasetName,
+        rule && (rule[1] === 'Logic' ? '逻辑规则草稿 ' : '样式规则草稿 ') + (Number(rule[2]) + 1),
+      ].filter(Boolean).join(' · ')}</small>}
       {apiError?.body.field && <small>{apiError.body.field}</small>}
       {apiError?.body.details?.sectionCode !== undefined && <small>主题内单元 {String(apiError.body.details.sectionCode)}</small>}
       {Array.isArray(dependents) && dependents.length > 0 && <ul>
@@ -332,7 +339,7 @@ export function JsonField({ label, value, onChange, readOnly, kind = 'array', op
     setError('')
   }, [serialized])
   return <label className="field json-field"><span>{label}</span>
-    <textarea spellCheck={false} rows={Math.min(16, Math.max(4, text.split('\n').length))} aria-invalid={!!error}
+    <textarea spellCheck={false} rows={Math.min(16, Math.max(4, text.split('\n').length))} aria-invalid={!!error} aria-describedby={error ? id + '-error' : undefined}
       className="monospace" value={text} readOnly={readOnly}
       onChange={event => {
         const next = event.target.value
@@ -352,7 +359,7 @@ export function JsonField({ label, value, onChange, readOnly, kind = 'array', op
           setError(kind === 'array' ? '请输入有效的 JSON 数组。' : '请输入有效的 JSON 对象。')
         }
       }} />
-    {error && <small className="field-error">{error}</small>}
+    {error && <small id={id + '-error'} className="field-error">{error}</small>}
   </label>
 }
 

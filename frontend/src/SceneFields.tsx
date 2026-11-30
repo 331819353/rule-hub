@@ -4,7 +4,8 @@ import { DesignMarkdown } from './DesignMarkdown'
 import { unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
-import { AddButton, Button, Card, Empty, ErrorNotice, Loading, RemoveButton, Select, TextArea } from './ui'
+import { rulesInPriorityOrder, withListPriority } from './rulePriority'
+import { AddButton, Button, Card, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, Select, TextArea } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -255,20 +256,20 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const key = style ? 'agentStyleRules' : 'agentLogicRules'
   const name = style ? '样式规则' : '逻辑规则'
   const label = name + (draft ? '草稿' : '')
-  const rules = arrayValue<JsonObject>(config[key])
+  const rules = rulesInPriorityOrder(arrayValue<JsonObject>(config[key]))
   const datasetNames = sceneDatasetNames(sceneDatasets(config), tables)
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
   const update = (next: JsonObject[]) => {
-    const updated = { ...config, [key]: next }
+    const updated = { ...config, [key]: withListPriority(next) }
     delete updated.ruleOptimization
     change(updated)
   }
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
-      <div><h3 id={titleId}>{label}</h3><p className="muted">{style ? '约束结果的呈现与样式。' : '约束内容处理逻辑。'}</p></div>
+      <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高。</p></div>
       {!readOnly && <AddButton onClick={() => update([...rules, {
         ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12),
-        name, type: 'other', weight: 50, enabled: true, instruction: '',
+        name, type: 'other', enabled: true, instruction: '',
       }])}>添加{label}</AddButton>}
     </div>
     <div className="fields">
@@ -284,6 +285,16 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
               ? defaultRuleName(value, name) : rule.name
             editRule({ ...rule, name: ruleName, instruction: value })
           }} />
+          <div className="control-row editor-rule-toolbar">
+            <label className="check"><input type="checkbox" checked={rule.enabled === true} disabled={readOnly}
+              onChange={e => editRule({ ...rule, enabled: e.target.checked })} />启用</label>
+            {!readOnly && <><OrderButtons name={rowLabel} index={index} length={rules.length} move={(from, to) => {
+              const sorted = [...rules]
+              sorted.splice(to, 0, ...sorted.splice(from, 1))
+              update(sorted)
+            }} /><Button onClick={() => update([...rules.slice(0, index + 1), { ...structuredClone(rule),
+              ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12), name: textValue(rule.name) + ' 副本' }, ...rules.slice(index + 1)])}>复制</Button></>}
+          </div>
           <RuleDatasetPicker rule={rule} label={rowLabel} names={datasetNames} readOnly={readOnly}
             openDataScope={openDataScope} change={editRule} actions={!readOnly &&
               <RemoveButton name={'移除' + rowLabel} onClick={() => update(rules.filter((_, position) => position !== index))} />} />

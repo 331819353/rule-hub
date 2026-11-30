@@ -1,216 +1,136 @@
-import { Bot, X } from 'lucide-react'
+import { ArrowUpRight, Bot, Send, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
-import { APIError, admin, adminPath, arrayValue, type JsonObject } from './api'
-import { makeParams, ParameterInputs, ResultsTable } from './Preview'
-import { Button, ErrorNotice, Guidance, JsonView, Loading, TextArea } from './ui'
+import { createPortal } from 'react-dom'
+import { APIError, admin, adminPath } from './api'
+import { Button, ErrorNotice, Loading, TextArea } from './ui'
 
-type Page = { kind: string; mode: string; resourceCode?: string; sourceId?: string; tab?: string }
-type Context = { contextId: string; pageTitle: string; capabilities: string[]; quickActions: { label: string; prompt: string }[] }
-type Proposal = { proposalId: string; formRevision: number; changes: JsonObject[]; operations: JsonObject[]; canPreview: boolean }
-type Preview = Parameters<typeof ResultsTable>[0]['section']
-type Props = {
-  base: string; csrf: string; page: Page
-  draftRevision?: number; config?: JsonObject
-  apply?: (config: JsonObject) => void
-}
+type Page = { kind: string; mode: string; resourceCode: string }
+type Context = { contextId: string; pageTitle: string; quickActions: { label: string; prompt: string }[] }
+type Props = { base: string; csrf: string; page: Page; draftRevision: number }
 
-const showAssistant = false
-
-export function Assistant(props: Props) {
-  return showAssistant ? <AssistantPanel {...props} /> : null
-}
-
-function AssistantPanel({ base, csrf, page, draftRevision, config, apply }: Props) {
+export function Assistant({ base, csrf, page, draftRevision }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const controller = useRef<AbortController | undefined>(undefined)
-  const instance = useRef(crypto.randomUUID())
-  const titleId = useId()
-  const trigger = useRef<HTMLButtonElement>(null)
-  const contextKey = JSON.stringify([base, page, draftRevision])
-  const lastContextKey = useRef(contextKey)
+  const [instance] = useState(() => crypto.randomUUID())
+  const title = useId()
   const [context, setContext] = useState<Context>()
-  const [opened, setOpened] = useState(false)
-  const [prompt, setPrompt] = useState('')
-  const [text, setText] = useState('')
-  const [proposal, setProposal] = useState<Proposal>()
-  const [proposalBasis, setProposalBasis] = useState('')
-  const [preview, setPreview] = useState<Preview>()
-  const [values, setValues] = useState<Record<string, string>>({})
-  const [changes, setChanges] = useState<string>()
+  const [question, setQuestion] = useState('')
+  const [answer, setAnswer] = useState('')
+  const [source, setSource] = useState('')
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  const [busy, setBusy] = useState('')
-  const form = useRef({ fingerprint: '', revision: 0 })
-  const fingerprint = config ? JSON.stringify(config) : ''
-  if (fingerprint !== form.current.fingerprint) form.current = { fingerprint, revision: form.current.revision + 1 }
   const path = base + '/assistant/contexts'
-  const stale = !!proposal && fingerprint !== proposalBasis
 
-  function close() {
-    controller.current?.abort()
-    dialog.current?.close()
-    setOpened(false)
-    trigger.current?.focus()
-  }
   useEffect(() => {
-    controller.current?.abort()
-    setContext(undefined); setProposal(undefined); setPreview(undefined); setText(''); setChanges(undefined)
-    setBusy(''); setError(undefined)
-    if (lastContextKey.current !== contextKey && dialog.current?.open) void open()
-    lastContextKey.current = contextKey
-    return () => controller.current?.abort()
-  }, [contextKey])
-  useEffect(() => {
-    if (!opened) return
-    const media = window.matchMedia('(min-width: 1340px)')
-    const panel = dialog.current
-    if (!panel) return
-    function layout() {
-      if (!panel || !panel.open) return
-      const modal = panel.matches(':modal')
-      if (modal === !media.matches) return
-      panel.close()
-      if (media.matches) panel.show()
-      else panel.showModal()
+    const width = window.matchMedia('(min-width: 1340px)')
+    function adaptDialog() {
+      const node = dialog.current
+      if (!node?.open) return
+      const focus = node.contains(document.activeElement) ? document.activeElement as HTMLElement : null
+      node.close()
+      if (width.matches) node.show()
+      else node.showModal()
+      focus?.focus({ preventScroll: true })
     }
-    media.addEventListener('change', layout)
-    return () => media.removeEventListener('change', layout)
-  }, [opened])
+    width.addEventListener('change', adaptDialog)
+    return () => width.removeEventListener('change', adaptDialog)
+  }, [])
+
+  useEffect(() => {
+    dialog.current?.close()
+    setContext(undefined)
+    setBusy(false)
+    setQuestion('')
+    return () => controller.current?.abort()
+  }, [base, page.kind, page.resourceCode, page.mode, draftRevision])
+
+  function begin() {
+    controller.current?.abort()
+    const request = new AbortController()
+    controller.current = request
+    setAnswer('')
+    setSource('')
+    setError(undefined)
+    setBusy(true)
+    return request
+  }
 
   async function open() {
     if (!dialog.current?.open) {
       if (window.matchMedia('(min-width: 1340px)').matches) dialog.current?.show()
       else dialog.current?.showModal()
     }
-    setOpened(true); setError(undefined); setBusy('context')
-    setText(''); setProposal(undefined); setPreview(undefined); setChanges(undefined)
-    const request = new AbortController()
-    controller.current?.abort()
-    controller.current = request
+    const request = begin()
+    setContext(undefined)
     try {
-      const result = await admin<Context>(path, { method: 'POST', csrf, signal: request.signal,
-        body: { pageInstanceId: instance.current, page, draftRevision } })
-      if (!request.signal.aborted) setContext(result)
+      const value = await admin<Context>(path, { method: 'POST', csrf, signal: request.signal,
+        body: { pageInstanceId: instance, page, draftRevision } })
+      if (!request.signal.aborted) setContext(value)
     } catch (error) { if (!request.signal.aborted) setError(error) }
-    finally { if (controller.current === request) setBusy('') }
+    finally { if (controller.current === request) setBusy(false) }
   }
 
-  async function run(value: string) {
-    if (!context || !value.trim() || busy) return
-    setPrompt(value)
-    setProposal(undefined); setText(''); setPreview(undefined); setChanges(undefined); setError(undefined); setBusy('run')
-    const request = new AbortController()
-    controller.current = request
-    const mayPropose = context.capabilities.includes('proposeSceneChanges')
+  async function ask(prompt: string) {
+    if (!context || !prompt.trim() || busy) return
+    setQuestion(prompt)
+    const request = begin()
     try {
       const response = await fetch(adminPath + path + '/' + encodeURIComponent(context.contextId) + '/runs', {
         method: 'POST', credentials: 'same-origin', signal: request.signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, Accept: 'text/event-stream' },
-        body: JSON.stringify({ prompt: value, form: config && mayPropose ? { formRevision: form.current.revision, config } : undefined }),
+        body: JSON.stringify({ prompt }),
       })
       if (!response.ok) {
-        const result = await response.json()
-        throw new APIError(response.status, result.requestId, result.error)
+        const problem = await response.json()
+        throw new APIError(response.status, problem.requestId, problem.error)
       }
-      if (!response.body) throw new Error('助手流不可用。')
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-      let buffer = '', complete = false
-      let runId = ''
-      const handle = (event: string) => {
+      const events = (await response.text()).trim().split('\n\n')
+      if (request.signal.aborted) return
+      let runId = '', text = '', origin = '', done = false
+      for (const event of events) {
         const lines = event.split('\n')
-        const kind = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
-        const payload = lines.find(line => line.startsWith('data:'))?.slice(5).trim()
-        if (!kind || !payload || request.signal.aborted) return
-        const entry = JSON.parse(payload)
-        if (entry.contextId !== context.contextId) return
-        if (kind === 'started') runId = entry.runId
-        if (entry.runId !== runId) return
-        if (kind === 'text') setText(old => old + (entry.delta || ''))
-        if (kind === 'proposal') { setProposal(entry); setProposalBasis(fingerprint) }
-        if (kind === 'error') setError(new Error(entry.message || '助手运行失败。'))
-        if (kind === 'done') {
-          complete = true
-          if (entry.state !== 'completed') setProposal(undefined)
-        }
+        const type = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
+        const data = lines.find(line => line.startsWith('data:'))?.slice(5)
+        if (!data) continue
+        const entry = JSON.parse(data)
+        if (entry.contextId !== context.contextId) continue
+        if (type === 'started') runId = entry.runId
+        if (!runId || entry.runId !== runId) continue
+        if (type === 'text') { text += entry.delta; origin = entry.source }
+        if (type === 'done') done = entry.state === 'completed'
       }
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += value
-        let boundary
-        while ((boundary = buffer.indexOf('\n\n')) >= 0) {
-          handle(buffer.slice(0, boundary))
-          buffer = buffer.slice(boundary + 2)
-        }
-      }
-      if (!complete && !request.signal.aborted) throw new Error('助手连接已中断，请重新发送。')
-    } catch (error) {
-      if (!request.signal.aborted) { setError(error); setProposal(undefined) }
-    } finally { if (controller.current === request) setBusy('') }
-  }
-
-  async function operate(operation: 'preview' | 'apply' | 'revise') {
-    if (!context || !proposal || !config || stale || busy) return
-    setBusy(operation); setError(undefined)
-    const request = new AbortController()
-    controller.current = request
-    try {
-      const body: JsonObject = { form: { formRevision: form.current.revision, config } }
-      if (operation === 'preview') {
-        const params = makeParams(arrayValue<JsonObject>(config.parameterBindings), values, arrayValue<JsonObject>(config.parameterConstraints))
-        if (params.error) throw new Error(params.error)
-        body.params = params.params ?? {}
-      }
-      if (operation === 'revise') {
-        try { body.changes = JSON.parse(changes || '[]') } catch { throw new Error('请输入有效的建议操作 JSON。') }
-      }
-      const result = await admin<{ preview?: Preview; config?: JsonObject } & Proposal>(
-        path + '/' + encodeURIComponent(context.contextId) + '/proposals/' + encodeURIComponent(proposal.proposalId) + '/' + operation,
-        { method: 'POST', csrf, body, signal: request.signal },
-      )
-      if (request.signal.aborted || form.current.fingerprint !== fingerprint) return
-      if (result.preview) setPreview(result.preview)
-      if (operation === 'revise') { setProposal(result); setChanges(undefined); setPreview(undefined) }
-      if (operation === 'apply' && result.config) { apply?.(result.config); setProposal(undefined); setPreview(undefined); setText('变更已填入当前表单。核对后可保存草稿。') }
+      if (!done || !text) throw new Error('未收到完整答复，请重试。')
+      setAnswer(text)
+      setSource(origin)
     } catch (error) { if (!request.signal.aborted) setError(error) }
-    finally { if (controller.current === request) setBusy('') }
+    finally { if (controller.current === request) setBusy(false) }
   }
 
   return <>
-    <Button ref={trigger} aria-haspopup="dialog" onClick={() => void open()}><Bot size={17} aria-hidden="true" />AI 助手</Button>
-    <dialog className="dialog assistant-dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={titleId + '-context'}
-      onCancel={e => { e.preventDefault(); close() }}>
-      <div className="inline-heading"><div><h2 id={titleId}>AI 助手</h2>
-        <p id={titleId + '-context'} className="muted">{context?.pageTitle || '当前页面'} · 本地助手替身</p></div>
-        <Button className="icon-button" aria-label="关闭 AI 助手" tooltip="关闭 AI 助手" onClick={close}><X size={17} aria-hidden="true" /></Button>
+    <Button aria-haspopup="dialog" onClick={() => void open()}><Bot size={17} aria-hidden="true" />页面助手</Button>
+    {createPortal(<dialog className="dialog assistant-dialog" ref={dialog} aria-labelledby={title}
+      onKeyDown={event => { if (event.key === 'Escape') dialog.current?.close() }}
+      onClose={() => { if (!dialog.current?.open) controller.current?.abort() }}>
+      <header className="assistant-heading">
+        <span className="assistant-mark"><Bot size={22} aria-hidden="true" /></span>
+        <div><h2 id={title}>页面助手</h2>
+          <p className="muted">{context?.pageTitle || '当前页面'} · 已保存的草稿修订 {draftRevision}</p></div>
+        <Button className="icon-button" aria-label="关闭页面助手" onClick={() => dialog.current?.close()}><X size={17} aria-hidden="true" /></Button>
+      </header>
+      <div className="assistant-body">
+        {busy && <Loading label={context ? '正在核对页面信息' : '正在读取页面'} />}
+        <ErrorNotice error={error} retry={!busy && !context ? () => void open() : undefined} />
+        {context && <div className="fields">
+          {context.quickActions.length > 0 && <div className="assistant-quick-actions">{context.quickActions.map(item =>
+            <Button key={item.prompt} disabled={busy} onClick={() => void ask(item.prompt)}>{item.label}<ArrowUpRight size={15} aria-hidden="true" /></Button>)}</div>}
+          <form className="fields" onSubmit={event => { event.preventDefault(); void ask(question) }}>
+            <TextArea label="关于本页配置的问题" rows={2} maxLength={2600} value={question} onChange={event => setQuestion(event.target.value)} />
+            <div className="assistant-form-actions"><Button primary type="submit" disabled={busy || !question.trim()}><Send size={15} aria-hidden="true" />提问</Button></div>
+          </form>
+          {answer && <section className="assistant-answer" aria-live="polite"><small>{source === 'model' ? '由 Pi 选取的页面依据' : source === 'fallback' ? '本地页面摘要' : '当前页面配置'}</small>
+            <p className="assistant-message">{answer}</p></section>}
+        </div>}
       </div>
-      {!context && busy === 'context' && <Loading label="正在加载助手" />}
-      <ErrorNotice error={error} retry={!context && !busy ? () => void open() : undefined} />
-      {context && <div className="fields">
-        {context.quickActions.length > 0 && <div className="adaptive-grid assistant-quick-actions">{context.quickActions.map(item => <Button key={item.prompt} disabled={!!busy} onClick={() => void run(item.prompt)}>{item.label}</Button>)}</div>}
-        <form className="fields" onSubmit={e => { e.preventDefault(); void run(prompt) }}>
-          <TextArea label="你的问题" rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} />
-          <div className="actions assistant-form-actions"><Button primary type="submit" busy={busy === 'run'} disabled={!prompt.trim() || !!busy}>发送</Button>
-            {busy === 'run' && <Button onClick={() => { controller.current?.abort(); setBusy(''); setProposal(undefined) }}>停止</Button>}</div>
-        </form>
-        {text && <p className="assistant-message" role="status">{text}</p>}
-        {proposal && <section className="fields assistant-proposal">
-          <h3>建议差异</h3>
-          <JsonView value={proposal.changes} label="建议差异" />
-          {stale && <Guidance tone="warning">表单已更新，请重新生成建议。</Guidance>}
-          {changes !== undefined && <TextArea label="调整建议操作" rows={7} value={changes} onChange={e => setChanges(e.target.value)} />}
-          {proposal.canPreview && config && !stale && <>
-            <ParameterInputs declarations={arrayValue<JsonObject>(config.parameterBindings)} values={values} setValues={setValues} />
-          </>}
-          <div className="control-row">
-            <Button busy={busy === 'revise'} disabled={stale || !!busy} onClick={() => changes === undefined ? setChanges(JSON.stringify(proposal.operations, null, 2)) : void operate('revise')}>
-              {changes === undefined ? '调整建议' : '校验调整'}
-            </Button>
-            {proposal.canPreview && <Button busy={busy === 'preview'} disabled={stale || !!busy} onClick={() => void operate('preview')}>试跑建议</Button>}
-            {apply && <Button primary busy={busy === 'apply'} disabled={stale || !!busy} onClick={() => void operate('apply')}>应用到表单</Button>}
-          </div>
-          {preview && <ResultsTable section={preview} label="建议试跑结果" />}
-        </section>}
-      </div>}
-    </dialog>
+    </dialog>, document.body)}
   </>
 }

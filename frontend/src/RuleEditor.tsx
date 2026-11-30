@@ -1,7 +1,7 @@
 import { Trash2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
-import { AddButton, Button, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
+import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
 
 export const operationNames: Record<string, string> = {
   eq: '等于', neq: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于',
@@ -33,9 +33,11 @@ function TypedValue({ label, type, value, change, readOnly, choices, chevron }: 
     return <TextInput label={label} hint="用逗号分隔" value={items.join(',')} readOnly={readOnly}
       onChange={e => change(e.target.value.split(',').map(entry => entry.trim()))} />
   }
+  const input = String(value ?? '')
+  if (type === 'date') return <DateInput label={label} value={input} onValueChange={change} readOnly={readOnly} />
   const integer = type === 'integer'
-  return <TextInput label={label} type={integer ? 'number' : type === 'date' ? 'date' : 'text'} step={integer ? 1 : undefined}
-    value={value === undefined || value === null ? '' : String(value)} readOnly={readOnly}
+  return <TextInput label={label} type={integer ? 'number' : 'text'} step={integer ? 1 : undefined}
+    value={input} readOnly={readOnly}
     placeholder={type === 'timestamp' ? 'YYYY-MM-DDTHH:mm:ss+08:00' : undefined}
     onChange={e => change(integer ? e.target.value === '' ? undefined : Number(e.target.value) : e.target.value)} />
 }

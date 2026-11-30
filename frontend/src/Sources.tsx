@@ -1,7 +1,8 @@
-import { Cable, Database, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Cable, Database, Layers3, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
+import { ManagementMetrics } from './ManagementMetrics'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 type Props = {
@@ -115,37 +116,44 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, naviga
     <PageHead title={navigation ? '资产管理' : '数据源'}
       actions={permitted(capabilities, 'source.create') && <Button primary onClick={() => navigate(root + '/sources/new')}><Plus size={17} />新增数据源</Button>} />
     {navigation}
-    <Card title={navigation ? '数据源' : undefined} actions={<SearchInput label="筛选数据源" ref={filterInput}
-      placeholder="按名称、类型或地址筛选" value={filter} onChange={event => {
-        setFilter(event.target.value)
-        setFeedback('')
-      }} />}>
-      {feedback && <Success>{feedback}</Success>}
-      {result.loading && <Loading />}
-      <ErrorNotice error={result.error} retry={result.reload} />
-      {!!items?.length && <div hidden={!hasMatches}><TableScroll label="数据源列表"><table>
-        <thead><tr>
-          <th scope="col">数据源</th><th scope="col">类型</th><th scope="col">连接地址</th>
-          <th scope="col">启用状态</th><th scope="col">最近测试</th>{hasActions && <th scope="col">操作</th>}
-        </tr></thead>
-        <tbody>{items.map(source => <SourceRow key={sourceKey(source)} source={source} base={source.scope ? recordPath(source.scope) : base} root={source.scope ? recordPath(source.scope) : root} csrf={csrf} haierIAMConfigured={haierIAMConfigured}
-          link={link} hidden={!matchesFilter(source)} hasActions={hasActions} allowed={sourcePermissions(source, capabilities)}
-          onTestStart={() => setFeedback('')}
-          onUpdate={(updated, message) => {
-            setChanges(current => ({ ...current, [sourceKey(source)]: { ...updated, scope: source.scope } }))
-            if (message) {
-              setFeedback(message)
-              if (!matchesFilter(updated)) filterInput.current?.focus()
-            }
-          }}
-          onDelete={() => {
-            setChanges(current => ({ ...current, [sourceKey(source)]: null }))
-            setFeedback('已删除「' + source.name + '」。')
-            requestAnimationFrame(() => filterInput.current?.focus())
-          }} />)}</tbody>
-      </table></TableScroll></div>}
-      {items && !hasMatches && <Empty>{term ? '没有符合当前筛选条件的数据源。' : '还没有数据源。'}</Empty>}
-    </Card>
+    <div className="card-stack">
+      {items && <ManagementMetrics label="数据源概况" metrics={[
+        { label: '数据源总数', value: items.length, icon: Layers3, tint: 'violet' },
+        { label: '数据库连接', value: items.filter(source => Object.hasOwn(databases, source.connectorType)).length, icon: Database, tint: 'blue' },
+        { label: 'API 连接', value: items.filter(source => source.connectorType === 'api').length, icon: Cable, tint: 'mint' },
+      ]} />}
+      <Card title={navigation ? '数据源' : undefined} actions={<SearchInput label="筛选数据源" ref={filterInput}
+        placeholder="按名称、类型或地址筛选" value={filter} onChange={event => {
+          setFilter(event.target.value)
+          setFeedback('')
+        }} />}>
+        {feedback && <Success>{feedback}</Success>}
+        {result.loading && <Loading />}
+        <ErrorNotice error={result.error} retry={result.reload} />
+        {!!items?.length && <div hidden={!hasMatches}><TableScroll label="数据源列表"><table className="source-list-table">
+          <thead><tr>
+            <th scope="col">数据源</th><th scope="col">类型</th><th scope="col">连接地址</th>
+            <th scope="col">启用状态</th><th scope="col">最近测试</th>{hasActions && <th scope="col">操作</th>}
+          </tr></thead>
+          <tbody>{items.map(source => <SourceRow key={sourceKey(source)} source={source} base={source.scope ? recordPath(source.scope) : base} root={source.scope ? recordPath(source.scope) : root} csrf={csrf} haierIAMConfigured={haierIAMConfigured}
+            link={link} hidden={!matchesFilter(source)} hasActions={hasActions} allowed={sourcePermissions(source, capabilities)}
+            onTestStart={() => setFeedback('')}
+            onUpdate={(updated, message) => {
+              setChanges(current => ({ ...current, [sourceKey(source)]: { ...updated, scope: source.scope } }))
+              if (message) {
+                setFeedback(message)
+                if (!matchesFilter(updated)) filterInput.current?.focus()
+              }
+            }}
+            onDelete={() => {
+              setChanges(current => ({ ...current, [sourceKey(source)]: null }))
+              setFeedback('已删除「' + source.name + '」。')
+              requestAnimationFrame(() => filterInput.current?.focus())
+            }} />)}</tbody>
+        </table></TableScroll></div>}
+        {items && !hasMatches && <Empty>{term ? '没有符合当前筛选条件的数据源。' : '还没有数据源。'}</Empty>}
+      </Card>
+    </div>
   </>
 }
 
@@ -164,7 +172,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
   const api = source.connectorType === 'api'
 
   return <tr hidden={hidden}>
-    <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
+    <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" data-connector={api ? 'api' : 'database'} aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
       {link(sourceHref(root, source.sourceId), source.name)}<code className="subline">{source.sourceId}</code>
     </div></div></th>
     <td><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护</Badge>}</div></td>
@@ -705,7 +713,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
     {feedback && <Success>{feedback}</Success>}
     {result.loading && <Loading />}
     <ErrorNotice error={result.error} retry={result.reload} />
-    {source && <div className="card-stack">
+    {source && <div className="management-connection-detail">
       <Card title="连接状态" className="management-connection-summary">
         <div className="fields">
           <InfoPairs rows={[

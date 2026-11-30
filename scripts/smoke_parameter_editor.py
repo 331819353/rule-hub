@@ -21,14 +21,14 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 from uuid import uuid4
 
 from five_source_fixtures import DB_NAME, ROOT, command, database_containers, platform_fixture, provision
-from smoke import Client, require
+from smoke import Client, publish, require, save
 from smoke_five_sources import register_fixture_table
 
 
 def verify_iam(directory, binary, ports, postgres_name, legacy_client):
     """Exercise a real OAuth redirect and callback against a Haier protocol fixture."""
     pending = {}
-    accounts = iter(["iam-admin-fixture", "iam-user-fixture"])
+    accounts = iter(["iam-admin-fixture", "iam-user-fixture", "iam-admin-fixture"])
 
     class HoldRedirects(HTTPRedirectHandler):
         def redirect_request(self, *_):
@@ -126,11 +126,123 @@ def verify_iam(directory, binary, ports, postgres_name, legacy_client):
                     raise RuntimeError("invalid IAM state was accepted")
                 legacy_client.base_url = url
                 legacy_client.admin("GET", "/session", status=401, error="UNAUTHENTICATED")
+                verify_effective_admins(url, client, session, postgres_name)
                 verify_session_renewal(url, jar, session, postgres_name)
         finally:
             provider.shutdown()
             worker.join(timeout=5)
     print("PASS overlapping IAM authorization, verified roles, callback state and session renewal", flush=True)
+
+
+def verify_call_metrics(admin, postgres_name):
+    command(["docker", "exec", "-i", postgres_name, "psql", "-U", "postgres", "-d", DB_NAME, "-v", "ON_ERROR_STOP=1"],
+            stdin="""
+        INSERT INTO rulehub_api_keys (key_id, secret_digest, key_prefix, label, topic_scopes, created_by, bindings)
+        SELECT id, id, id, id, '{"metric_fixture":"sample_space"}', 'user_support_a',
+               '{"metric_fixture":{"callerId":"fixture_machine","services":{}}}'
+        FROM (VALUES ('metric_old'), ('metric_new')) AS fixture(id);
+        INSERT INTO rulehub_api_key_calls
+            (request_id,key_id,topic_code,operation,method,status,duration_ms,called_at)
+        VALUES ('metrics_1','metric_old','metric_fixture','data','POST',200,10,now()),
+               ('metrics_2','metric_new','metric_fixture','data','POST',429,20,now()),
+               ('metrics_3','metric_new','metric_fixture','data','POST',504,2300,now()),
+               ('metrics_4','metric_old','metric_fixture','data','POST',200,5000,now()-interval '25 hours'),
+               ('metrics_5','metric_old','','discovery','GET',200,3,now());
+        """)
+    rows = admin.admin("GET", "/api-keys/metrics")["items"]
+    sample = next(item for item in rows if item["topicCode"] == "metric_fixture")
+    require(sample == {"callerId": "fixture_machine", "keyId": "", "scope": "sample_space",
+                       "topicCode": "metric_fixture", "calls": 3, "successPercent": 33.33,
+                       "p95Ms": 2300, "timeouts": 1, "rateLimited": 1}, "24h metrics combine rotated keys by caller")
+    key_rows = admin.admin("GET", "/api-keys/metric_old/metrics")["items"]
+    require(len(key_rows) == 2 and all(item["calls"] == 1 and item["successPercent"] == 100 for item in key_rows)
+            and any(item["callerId"] == "" and item["keyId"] == "metric_old" and item["p95Ms"] == 3 for item in key_rows),
+            "key metrics limit the requested key and attribute discovery to the credential")
+    admin.admin("GET", "/api-keys/no_such_key/metrics", status=404, error="RESOURCE_NOT_FOUND")
+    print("PASS 24-hour per-caller and per-topic metrics, percentiles, timeouts and rate limits", flush=True)
+
+
+def verify_audit_storage(admin, scope, postgres_name):
+    sql = ["docker", "exec", "-i", postgres_name, "psql", "-U", "postgres", "-d", DB_NAME, "-At", "-v", "ON_ERROR_STOP=1",
+           "-v", "scope=" + scope]
+    # Mixed-format records can overlap during rolling deployment. One record also uses an explicit time zone.
+    command(sql, stdin="""
+        UPDATE rulehub_tenants SET state=jsonb_set(state, '{audit}', COALESCE(state->'audit','[]') ||
+            '[{"requestId":"older_format","actor":"fixture","action":"audit.fixture","at":"2026-01-01T08:00:00.5+08:00"}]')
+        WHERE tenant_id=:'scope';
+        INSERT INTO rulehub_audit_events(scope_id,request_id,actor,action,object_code,occurred_at)
+            VALUES (:'scope', 'newer_format','fixture','audit.fixture','','2026-01-01T00:00:00Z');
+    """)
+    for base in ("/catalog", "/records/" + scope):
+        events = admin.admin("GET", base + "/audit-logs?action=audit.fixture")["items"]
+        require([x["requestId"] for x in events] == ["older_format", "newer_format"],
+                "mixed-generation audit records appear once in chronological order")
+    saved = command(sql, stdin="""SELECT count(*) FROM rulehub_audit_events WHERE scope_id=:'scope' AND action='user.disable';""")
+    require(int(saved.stdout.strip()) >= 1, "real account changes are recorded in the audit relation")
+    print("PASS legacy and transactional audit records merged and sorted in scope and catalog", flush=True)
+
+
+def verify_effective_admins(url, member_browser, member_session, postgres_name):
+    administrator = Client(url)
+    signed_in = administrator.login()
+    first = signed_in["user"]["userId"]
+    verify_version_publishers(administrator, signed_in)
+    verify_call_metrics(administrator, postgres_name)
+    member = Client(url)
+    member.browser, member.csrf = member_browser, member_session["csrfToken"]
+    second = member_session["user"]["userId"]
+    require(first == "user_support_a" and second.startswith("iam_"), "exercise migrated and fresh IAM identities")
+    administrator.admin("POST", f"/users/{first}/disable", status=409, error="LAST_ADMIN_REQUIRED")
+    administrator.admin("POST", f"/users/{second}/role", {"role": "admin"})
+
+    def demote_self(client, user):
+        request = Request(url + f"/api/v1/admin/users/{user}/role", data=b'{"role":"user"}', method="POST",
+                          headers={"Content-Type": "application/json", "Origin": url, "X-CSRF-Token": client.csrf})
+        try:
+            response = client.browser.open(request, timeout=8)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            return response.status, json.load(response).get("error", {}).get("code")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_result = executor.submit(demote_self, administrator, first)
+        second_result = executor.submit(demote_self, member, second)
+        outcomes = [first_result.result(), second_result.result()]
+    require(sorted(outcomes) == [(200, None), (409, "LAST_ADMIN_REQUIRED")], "concurrent demotions retain one admin")
+
+    if outcomes[1][0] == 200:
+        administrator.admin("POST", f"/users/{second}/role", {"role": "admin"})
+        member.admin("POST", f"/users/{first}/role", {"role": "user"})
+
+    # Reapply startup SQL against the disposable database and verify that demotion survives.
+    command(["docker", "exec", "-i", postgres_name, "psql", "-U", "postgres", "-d", DB_NAME, "-v", "ON_ERROR_STOP=1"],
+            stdin=(ROOT / "internal/platform/migration.sql").read_text())
+    require(member.admin("GET", f"/users/{first}")["role"] == "user", "restart preserves migrated account's role")
+    member.admin("POST", f"/users/{first}/role", {"role": "admin"})
+    member.admin("POST", f"/users/{first}/disable")
+    member.admin("POST", f"/users/{second}/role", {"role": "user"}, status=409, error="LAST_ADMIN_REQUIRED")
+    member.admin("POST", f"/users/{second}/disable", status=409, error="LAST_ADMIN_REQUIRED")
+    verify_audit_storage(member, member_session["contentScope"], postgres_name)
+    print("PASS effective IAM administrator survives concurrent demotions, disabled admins and startup migration", flush=True)
+
+
+def verify_version_publishers(client, session):
+    code = "parameter_editor_regression"
+    path = f"/records/{session['contentScope']}/data-services/{code}"
+    service = client.admin("GET", path)
+    prior = service["currentVersion"]
+    revision = save(client, path, service["draftRevision"], {**service["config"], "description": "IAM 发布人回归"})
+    current = publish(client, path, revision, prior)
+    items = client.admin("GET", "/catalog/versions?code=" + code + "&objectType=dataService")["items"]
+    releases = {item["version"]: item for item in items}
+    actor = session["user"]
+    require(releases[current]["publishedBy"] == actor["userId"]
+            and releases[current]["publishedByName"] == actor["displayName"]
+            and releases[current]["publishedByAccount"] == actor["account"], "new release records the authenticated IAM publisher")
+    require(releases[prior]["publishedBy"] == actor["userId"] and releases[prior]["publishedByAccount"] == "primary"
+            and not releases[prior].get("publishedByName"), "bootstrap migration preserves the original release identity")
+    print("PASS release history distinguishes the local publisher from the IAM publisher after account migration", flush=True)
 
 
 def verify_session_renewal(url, jar, session, postgres_name):
@@ -197,6 +309,8 @@ def main():
                 if args.headed:
                     browser.append("--headed")
                 subprocess.run(browser, cwd=ROOT / "frontend", env=env, check=True, timeout=180)
+                synthetic_user = Client(url).login("secondary")["user"]["userId"]
+                client.admin("POST", f"/users/{synthetic_user}/role", {"role": "admin"})
             verify_iam(directory, binary, ports, names["postgresql"], client)
 
 

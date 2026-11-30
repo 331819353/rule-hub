@@ -15,12 +15,30 @@
 }
 
 .management-log-filter {
-  margin-block-end: var(--gap);
+  margin-block: var(--space-4);
 }
+.card-heading + .management-log-filter { margin-block-start: 0; }
 
 .actions.management-table-actions {
-  gap: 4px;
+  gap: var(--space-1) var(--space-2);
 }
+.management-table-actions .compact-button,
+.table-scroll td > .compact-button {
+  --control-height: var(--control-small);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+.source-list-table tbody th { min-inline-size: 14rem; }
+.source-list-table .source-address { min-inline-size: 10rem; }
+.source-list-table .field-legend { min-inline-size: max-content; }
+.source-list-table .field-legend .badge,
+.table-scroll :is(td, th) > .badge { white-space: nowrap; overflow-wrap: normal; }
+.source-list-table .management-table-actions { min-inline-size: 9.5rem; max-inline-size: 20rem; }
+.source-list-table .item-name > div { min-width: 0; }
+.management-description .subline { font-weight: var(--weight-normal); }
+.source-list-table .item-icon[data-connector="database"] { background: color-mix(in srgb, var(--rh-aurora-blue) 58%, var(--surface)); }
+.source-list-table .item-icon[data-connector="api"] { background: var(--rh-aurora-mint); color: var(--success-text); }
 
 :is(td, th).management-description {
   min-inline-size: 5rem;
@@ -33,11 +51,6 @@ tbody th.management-description {
   background: transparent;
   color: var(--text);
   font-size: 13px;
-}
-
-.table-scroll :is(td, th) > .badge {
-  white-space: nowrap;
-  overflow-wrap: normal;
 }
 
 .management-date {
@@ -116,47 +129,84 @@ tbody th.management-description {
   font-weight: 600;
 }
 
-.management-metadata dd,
-.management-stats dd {
+.management-metadata dd {
   margin: 0;
 }
 
-.management-overview.card {
+.management-overview {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--gap);
+  gap: var(--space-2);
 }
 
-.management-stats {
+.management-metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  align-items: stretch;
   min-width: 0;
   gap: var(--gap);
   margin: 0;
 }
 
-@container (max-width: 32rem) {
-  .management-overview.card { grid-template-columns: minmax(0, 1fr) auto; }
-  .management-overview > .management-stats { grid-column: 1 / -1; grid-row: 2; }
-}
-
-.management-stats > div {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 4px 8px;
-  min-block-size: var(--control-height);
-  padding: 4px 12px;
+.management-metric {
+  --metric-tint: var(--rh-aurora-purple);
+  --metric-ink: var(--accent);
+  position: relative;
+  display: grid;
+  align-content: center;
+  min-width: 0;
+  gap: var(--space-1);
+  padding: var(--space-4) calc(3rem + var(--card-padding) + var(--space-2)) var(--space-4) var(--card-padding);
   border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--surface-subtle);
-  text-align: center;
+  border-radius: var(--radius-card);
+  background: var(--raised-fill);
+  box-shadow: var(--shadow-raised);
+}
+.management-metric[data-tint="blue"] { --metric-tint: var(--rh-aurora-blue); }
+.management-metric[data-tint="mint"] { --metric-tint: var(--rh-aurora-mint); --metric-ink: var(--success-text); }
+.management-metric dt {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+.management-metric dd {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(28px, 2.25vw, 36px);
+  line-height: 1.16;
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+.metric-symbol {
+  position: absolute;
+  inset: 50% var(--card-padding) auto auto;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  inline-size: 2.85rem;
+  block-size: 2.85rem;
+  border: 1px solid var(--line-highlight);
+  border-radius: 50%;
+  color: var(--metric-ink);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--metric-tint) 42%, white), var(--metric-tint));
+  box-shadow: var(--shadow-raised-small);
 }
 
-.management-stats dt { color: var(--muted); }
-.management-stats dd { color: var(--text); font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+@container (max-width: 34rem) {
+  .management-metrics { gap: var(--space-2); }
+  .management-metric { padding: var(--space-3); }
+  .metric-symbol {
+    position: static;
+    transform: none;
+    width: 32px;
+    height: 32px;
+    margin-block-end: var(--space-2);
+  }
+  .metric-symbol svg { width: 17px; height: 17px; }
+  .management-metric dt { font-size: var(--font-small); }
+  .management-metric dd { font-size: 28px; }
+}
 
 .management-link-actions > a {
   display: inline-flex;
@@ -189,17 +239,24 @@ tbody th.management-description {
   min-width: 0;
 }
 
-@container (min-width: 40rem) {
+.management-connection-detail {
+  display: grid;
+  gap: var(--gap);
+  min-width: 0;
+}
+@container (min-width: 46rem) {
+  .management-connection-detail { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+}
+.management-connection-summary { container-type: inline-size; }
+@container (min-width: 32rem) {
   .management-connection-summary .info-pairs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2) var(--gap);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 var(--space-5);
   }
-
   .management-connection-summary .info-pairs > div {
-    flex: 1 1 max(27%, 12rem);
-    min-width: 0;
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
     align-content: start;
     padding-block: var(--space-2);
   }
@@ -209,14 +266,16 @@ tbody th.management-description {
   max-block-size: min(32rem, 65dvh);
   overflow-y: auto;
 }
+.management-version-history thead th { position: sticky; inset-block-start: 0; }
+.management-version-history tr:has(.text-button[aria-pressed="true"]) { background: var(--accent-soft); }
 
 .management-options {
   align-self: stretch;
   min-width: 0;
   margin: 0;
-  padding: 8px;
+  padding: var(--space-3);
   border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-group);
   background: var(--surface-subtle);
 }
 
@@ -263,7 +322,7 @@ tbody th.management-description {
 .route-tabs.management-log-tabs button:hover { background: var(--surface-hover); color: var(--text); }
 .route-tabs.management-log-tabs button[aria-pressed="true"] {
   border-color: var(--accent-line);
-  background: var(--raised-fill);
+  background: var(--accent-gradient);
   box-shadow: var(--shadow-raised-small);
   color: var(--accent-hover);
 }

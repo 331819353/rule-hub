@@ -24,7 +24,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
           const path = '/users/' + encodeURIComponent(user.userId)
           return <tr key={user.userId}>
             <th scope="row" className="management-description">{user.displayName || user.subject || user.userId}{user.displayName && user.subject && <small className="subline">{user.subject}</small>}</th><td>{roleName(user.role)}</td><td><Status status={user.status} /></td>
-            <td>{user.userId !== userId && user.userId !== 'user_support_a' && <div className="actions management-table-actions">
+            <td>{user.userId !== userId && <div className="actions management-table-actions">
               <ConfirmAction compact title={'设为' + roleName(changeRole)} description={user.userId} confirmLabel="确认" pendingLabel="正在提交…"
                 action={async () => {
                   await admin(path + '/role', { method: 'POST', csrf, body: { role: changeRole } })
@@ -117,7 +117,7 @@ export function ActivityLogs() {
       <button type="button" aria-pressed={mode === 'call'} onClick={() => setMode('call')}>调用日志</button>
       <button type="button" aria-pressed={mode === 'audit'} onClick={() => setMode('audit')}>审计日志</button>
     </div>
-    {mode === 'call' ? <Card title="调用记录"><APIKeyCalls path="/api-keys/logs" showKey /></Card> : <AuditLogs />}
+    {mode === 'call' ? <Card title="调用记录"><APIKeyCalls basePath="/api-keys" showKey /></Card> : <AuditLogs />}
   </>
 }
 

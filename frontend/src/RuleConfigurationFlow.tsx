@@ -2,11 +2,12 @@ import { ChevronDown } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { admin, arrayValue, textValue, type JsonObject, type SourceTable } from './api'
 import { published } from './ConfigFields'
-import { DatasetRulePreview } from './EffectResult'
-import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
+import { DatasetRulePreview, type RulePreviewView } from './EffectResult'
+import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { appliesToDataset, boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
+import { rulesInPriorityOrder, withListPriority } from './rulePriority'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, useLoad } from './ui'
 
 type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[] }
@@ -24,14 +25,13 @@ function ruleDrafts(config: JsonObject) {
   return { logic: arrayValue<JsonObject>(config.agentLogicRules), style: arrayValue<JsonObject>(config.agentStyleRules) }
 }
 
-function RuleSteps({ cards, datasetNames, draftLabels }: {
+function RuleSteps({ cards, datasetNames }: {
   cards: RuleCard[]
   datasetNames: Map<string, string>
-  draftLabels: Map<string, string>
 }) {
   return <ol className="rule-flow-steps">{cards.map((card, index) => <li key={index}>
     <div className="rule-flow-text">{card.instruction}</div>
-    <small>{describeDatasetScope(card, datasetNames)} · {card.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</small>
+    <small>{describeDatasetScope(card, datasetNames)}</small>
   </li>)}</ol>
 }
 
@@ -48,7 +48,7 @@ function copyRuleDrafts(source: JsonObject, target: JsonObject) {
     return match.datasetId
   }
   function copy(group: JsonObject[], prefix: string) {
-    return group.map(rule => {
+    return withListPriority(rulesInPriorityOrder(group).map(rule => {
       const scope = rule as RuleDatasetScope
       const included = boundDatasetIds(scope).map(mappedId)
       const excluded = (scope.excludedDatasetIds ?? []).map(mappedId)
@@ -56,7 +56,7 @@ function copyRuleDrafts(source: JsonObject, target: JsonObject) {
         ...rule, ruleId: prefix + crypto.randomUUID().slice(0, 12), datasetId: undefined,
         datasetIds: included.length ? included : undefined, excludedDatasetIds: excluded.length ? excluded : undefined,
       }
-    })
+    }))
   }
   const drafts = ruleDrafts(source)
   return { agentLogicRules: copy(drafts.logic, 'logic_'), agentStyleRules: copy(drafts.style, 'style_') }
@@ -95,7 +95,7 @@ function RuleDraftReuse({ base, path, config, change, empty }: {
           if (!selected?.config) return
           try {
             const copied = copyRuleDrafts(selected.config, config)
-            change(current => ({ ...current, ...copied }))
+            change(current => ({ ...current, ...copied, ruleOptimization: undefined }))
             dialog.current?.close()
           } catch (problem) {
             setError(problem)
@@ -122,6 +122,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
 }) {
   const [optimizationResult, setOptimizationResult] = useState<{ key: string } & ({ status: 'fallback' } | { status: 'error'; error: unknown })>()
   const [previewCollapsed, setPreviewCollapsed] = useState(false)
+  const [previewView, setPreviewView] = useState<RulePreviewView>('data')
   const previewId = useId()
 
   const drafts = ruleDrafts(config)
@@ -139,14 +140,16 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     return [...boundDatasetIds(scope), ...scope.excludedDatasetIds ?? []].some(id => !datasetNames.has(id))
   })
   const draftLabels = new Map([
-    ...drafts.logic.map((rule, i) => [textValue(rule.ruleId), '逻辑草稿 ' + (i + 1)] as const),
-    ...drafts.style.map((rule, i) => [textValue(rule.ruleId), '样式草稿 ' + (i + 1)] as const),
+    ...rulesInPriorityOrder(drafts.logic).map((rule, i) => [textValue(rule.ruleId), '逻辑草稿 ' + (i + 1)] as const),
+    ...rulesInPriorityOrder(drafts.style).map((rule, i) => [textValue(rule.ruleId), '样式草稿 ' + (i + 1)] as const),
   ])
   const conflictedIds = new Set(optimization?.conflicts.flatMap(conflict => conflict.sourceRuleIds))
   const conflictedRules = active.filter(rule => conflictedIds.has(textValue(rule.ruleId)))
   const settled = canPreview && optimizationResult?.key === optimizationKey ? optimizationResult : undefined
   const usingDrafts = !optimization && settled?.status === 'fallback'
-  const previewInput = canPreview && complete && !missingScope && (optimization || usingDrafts)
+  const optimizationUnavailable = settled?.status === 'error' && previewProcessingFailed(settled.error)
+  const readyForPreview = !active.length || (complete && (optimization || usingDrafts || optimizationUnavailable))
+  const previewInput = canPreview && readyForPreview && !missingScope
     ? JSON.stringify({ draftRevision, drafts, ...(optimization ? { optimization } : { sampleOnly: true }) }) : undefined
   const shouldOptimize = canPreview && !readOnly && complete && !missingScope && !optimization && !settled
   const ruleProps = { config, change, readOnly, savedConfig, draft: true, tables, openDataScope }
@@ -198,20 +201,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         ? optimization.conflicts.length ? <Badge tone="warning">待处理冲突</Badge> : <Badge tone="success">已润色</Badge>
         : usingDrafts ? <Badge tone="warning">保留原草稿</Badge> : undefined}>
         {shouldOptimize && !settled && <Loading label="正在润色规则" />}
-        {usingDrafts && <Guidance><p role="status">已保留当前草稿。效果预览将显示可读取的数据样本。</p></Guidance>}
+        {usingDrafts && <Guidance><p role="status">使用当前草稿预览。</p></Guidance>}
         {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
           fallback="本次润色暂未生成，当前规则草稿已保留。" />}
         {optimization ? <>
-          {steps.length > 0 && (optimization.summary ? <>
-            <RuleSummary text={optimization.summary} />
-            <details className="rule-flow-disclosure"><summary>查看规则依据</summary>
-              <RuleSteps cards={steps} datasetNames={datasetNames} draftLabels={draftLabels} />
-            </details>
-          </> : <RuleSteps cards={steps} datasetNames={datasetNames} draftLabels={draftLabels} />)}
-          {!!optimization.changes.length && <details className="rule-flow-disclosure">
-            <summary>查看优化记录（{optimization.changes.length}）</summary>
-            <ul className="rule-flow-notes">{optimization.changes.map((item, i) => <li key={i}>{item}</li>)}</ul>
-          </details>}
+          {optimization.summary?.trim() ? <RuleSummary text={optimization.summary} />
+            : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
           {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
             <h3>待确认的冲突</h3>
             <p>按下方问题修改相关草稿，再重新优化。</p>
@@ -219,7 +214,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong> · {item.message}
             </li>)}</ul>
           </div>}
-          {!steps.length && !optimization.changes.length && !optimization.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
+          {!optimization.summary?.trim() && !steps.length && !optimization.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
         </> : !shouldOptimize && !settled && <Empty>{!canPreview ? previewUnavailable ?? '当前账号无法润色此规则配置。'
           : missingScope ? '修正草稿的数据集范围后可自动润色。' : '填写规则草稿后，将自动润色。'}</Empty>}
       </Card>
@@ -228,12 +223,18 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {previewCollapsed ? '展开预览' : '收起预览'}<ChevronDown size={16} aria-hidden="true" />
       </Button>}>
         <div id={previewId} hidden={previewCollapsed}>
+          <div className="topic-results-header">
+            <nav className="topic-result-tabs" aria-label="规则效果预览内容">
+              <Button aria-pressed={previewView === 'data'} onClick={() => setPreviewView('data')}>数据</Button>
+              <Button aria-pressed={previewView === 'conclusions'} onClick={() => setPreviewView('conclusions')}>结论</Button>
+            </nav>
+          </div>
           {!canPreview ? <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>
             : !datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
             : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
-            : !previewInput ? <Empty>{settled?.status === 'error' ? '当前没有可展示的效果预览。'
-              : '规则润色完成后，将自动预览分析单元中的所有数据集。'}</Empty>
-            : <div className="rule-preview-datasets">{datasets.map(dataset => {
+            : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
+            : !previewInput ? <Empty>{!complete ? '请先补全已启用的规则草稿。' : '正在准备规则预览。'}</Empty>
+            : <div className="rule-preview-datasets spaced" role="region" aria-label={previewView === 'data' ? '规则预览数据' : '规则预览结论'}>{datasets.map(dataset => {
               const name = datasetNames.get(dataset.datasetId) ?? dataset.datasetId
               const hasConflict = conflictedRules.some(rule => appliesToDataset(rule as RuleDatasetScope, dataset.datasetId))
               return <section key={dataset.datasetId}>
@@ -241,7 +242,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 {!dataset.tableId ? <Empty>此数据集还没有配置结果表。</Empty>
                   : hasConflict ? <Empty>解决适用于此数据集的规则冲突后，预览将自动渲染。</Empty>
                   : <DatasetRulePreview key={unitVersion} path={path + '/rule-application-preview'} csrf={csrf} input={previewInput}
-                    datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name} />}
+                    datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name} view={previewView} />}
               </section>
             })}</div>}
         </div>

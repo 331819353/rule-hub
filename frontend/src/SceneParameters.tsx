@@ -227,10 +227,9 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
         const asset = assets.data?.find(item => item.parameterId === parameter.parameterId)
         const bindings = arrayValue<UnitParameterTarget>(parameter.bindings)
         const shape = asset && parameterBindingShape(asset, bindings)
-        const exclusions = parameter.excludedDatasetIds ?? []
-        const missing = [...new Set([...bindings.map(target => target.datasetId ?? ''), ...exclusions])].filter(id => !datasetIds.has(id))
-        const apply = (targets: UnitParameterTarget[], excludedDatasetIds = exclusions) => updateParameter(index, {
-          ...parameter, bindings: targets, excludedDatasetIds: excludedDatasetIds.length ? excludedDatasetIds : undefined,
+        const missing = bindings.some(target => !datasetIds.has(target.datasetId ?? ''))
+        const apply = (targets: UnitParameterTarget[]) => updateParameter(index, {
+          ...parameter, bindings: targets, excludedDatasetIds: undefined,
         })
         const title = asset ? asset.name + '（' + asset.code + '）' : parameter.parameterId
         return <section key={parameter.parameterId} className="parameter-group" role="group" aria-label={title}>
@@ -242,15 +241,14 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
           </div>
           {!asset && assets.data && <p className="field-error">此参数资产不可用。</p>}
           {asset?.description && <p className="muted">{asset.description}</p>}
-          {missing.length > 0 && <div className="control-row"><Guidance tone="warning">部分配置引用的数据集已移除。</Guidance>
+          {missing && <div className="control-row"><Guidance tone="warning">部分配置引用的数据集已移除。</Guidance>
             {!readOnly && <RemoveButton name="清理已移除数据集的参数配置" onClick={() => apply(
-              bindings.filter(target => datasetIds.has(target.datasetId ?? '')), exclusions.filter(id => datasetIds.has(id)),
+              bindings.filter(target => datasetIds.has(target.datasetId ?? '')),
             )} />}</div>}
           {asset && datasets.length > 0 && <div className="adaptive-grid parameter-dataset-grid">{datasets.map(dataset => {
             const datasetId = parameterDatasetId(config, dataset.datasetId)
             const table = tables.find(item => item.tableId === dataset.tableId)
             const targets = bindings.map((target, position) => ({ target, position })).filter(({ target }) => (target.datasetId ?? '') === datasetId)
-            const excluded = exclusions.includes(datasetId)
             const label = names.get(dataset.datasetId) || dataset.datasetId
             const legacyScope = !Array.isArray(config.datasets) || (dataset === datasets[0] && !!dataset.tableId &&
               dataset.tableId === scope.tableId)
@@ -261,14 +259,10 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
             return <section className="editor-item" data-wide={targets.some(({ target }) => usesValueMap(target)) || undefined} key={dataset.datasetId}>
               <div className="inline-heading">
                 <div className="control-row"><h4>{label}</h4>
-                  <Badge tone={excluded ? 'neutral' : configured ? 'success' : 'warning'}>{excluded ? '不适用' : configured ? '已关联' : '待配置'}</Badge>
+                  <Badge tone={!targets.length ? 'neutral' : configured ? 'success' : 'warning'}>{!targets.length ? '不适用' : configured ? '已关联' : '待配置'}</Badge>
                 </div>
-                {!readOnly && <div className="control-row">
-                  <label className="check"><input type="checkbox" checked={excluded} disabled={targets.length > 0}
-                    onChange={event => apply(bindings, event.target.checked ? [...exclusions, datasetId] : exclusions.filter(id => id !== datasetId))} />不适用</label>
-                  {!excluded && !!table?.fields?.length && <AddButton
-                    onClick={() => apply([...bindings, { datasetId: datasetId || undefined, fieldId: '', operator: bindingOperators(asset, '')[0], valueSource: 'raw', transform: 'auto' }])}>添加字段关联</AddButton>}
-                </div>}
+                {!readOnly && !!table?.fields?.length && <AddButton
+                  onClick={() => apply([...bindings, { datasetId: datasetId || undefined, fieldId: '', operator: bindingOperators(asset, '')[0], valueSource: 'raw', transform: 'auto' }])}>添加字段关联</AddButton>}
               </div>
               {conflict && <Guidance tone="warning">统一参数与此数据集的同名原参数类型或形态冲突。请选择其他统一参数。</Guidance>}
               {targets.map(({ target, position }, mappingIndex) => <ParameterTarget base={base} asset={asset} target={target} table={table} readOnly={readOnly}

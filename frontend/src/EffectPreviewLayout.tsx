@@ -2,9 +2,10 @@ import { ArrowUp, PanelRightOpen, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Button } from './ui'
 
-export function EffectPreviewLayout({ children, editorTab, preview }: {
+export function EffectPreviewLayout({ children, editorTab, editorLabel = '主题编辑', preview }: {
   children: ReactNode
   editorTab: string
+  editorLabel?: string
   preview: (backAction: ReactNode, closeAction: ReactNode, visible: boolean) => ReactNode
 }) {
   const previewId = useId()
@@ -28,12 +29,12 @@ export function EffectPreviewLayout({ children, editorTab, preview }: {
           window.requestAnimationFrame(() => goTo(previewScreen.current))
         }}><PanelRightOpen size={17} aria-hidden="true" /></Button>
     </div>}
-    <section className="topic-screen" aria-label="主题编辑" ref={editor} tabIndex={-1}>
+    <section className="topic-screen" aria-label={editorLabel} ref={editor} tabIndex={-1}>
       {children}
     </section>
     <aside className="topic-screen" aria-label="效果预览" id={previewId} ref={previewScreen} tabIndex={-1} hidden={!visible}>
       {preview(
-        <Button className="compact-button" onClick={() => goTo(editor.current)}>
+        <Button onClick={() => goTo(editor.current)}>
           <ArrowUp className="topic-screen-arrow" size={16} aria-hidden="true" />返回配置
         </Button>,
         <Button className="icon-button" title="关闭预览" aria-label="关闭预览" onClick={() => {

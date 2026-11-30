@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': process.env.RULEHUB_API_TARGET || 'http://127.0.0.1:8080',
+      '/api/': process.env.RULEHUB_API_TARGET || 'http://127.0.0.1:8080',
     },
   },
 })

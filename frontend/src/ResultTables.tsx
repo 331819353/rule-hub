@@ -261,15 +261,16 @@ function ResultDetail({ base, root, csrf, userId, canGrant, tableId, link, navig
           </div>
         </div>
       </Card>
-      {canGrant && <RegistrationGrants path={path} csrf={csrf} userId={userId} entry={entry} />}
+      {canGrant && <RegistrationGrants base={base} path={path} csrf={csrf} userId={userId} entry={entry} />}
     </div>}
   </>
 }
 
-function RegistrationGrants({ path, csrf, userId, entry }: { path: string; csrf: string; userId: string; entry: Registration }) {
+function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string; path: string; csrf: string; userId: string; entry: Registration }) {
   const grants = useLoad(signal => collect<Grant>(path + '/grants', signal), path + '/grants')
   const members = useLoad(signal => collect<Member>('/users', signal), '/users')
-  const kind = 'member'
+  const callers = useLoad(signal => collect<{ callerId: string; name: string; status: string }>(base + '/callers', signal), base + '/callers')
+  const [kind, setKind] = useState<'member' | 'caller'>('member')
   const [subject, setSubject] = useState(userId)
   const [organizations, setOrganizations] = useState(entry.organizationIds)
   const [usable, setUsable] = useState(entry.fields?.map(field => field.fieldId) ?? [])
@@ -298,9 +299,9 @@ function RegistrationGrants({ path, csrf, userId, entry }: { path: string; csrf:
       setFeedback('结果表授权已保存。')
     } catch (failure) { setError(failure) } finally { setPending(false) }
   }
-  return <Card title="用户数据授权" className="full-span">
+  return <Card title="数据授权" className="full-span">
     {feedback && <Success>{feedback}</Success>}
-    <ErrorNotice error={error ?? grants.error ?? members.error} />
+    <ErrorNotice error={error ?? grants.error ?? members.error ?? callers.error} />
     {grants.data?.some(item => item.subjectType === kind) ? <TableScroll label="现有授权"><table>
       <thead><tr><th scope="col">主体</th><th scope="col">组织范围</th><th scope="col" className="numeric">可计算字段</th><th scope="col" className="numeric">可返回字段</th><th scope="col">操作</th></tr></thead>
       <tbody>{grants.data.filter(grant => grant.subjectType === kind).map(grant => <tr key={grant.subjectType + '/' + grant.subjectId}>
@@ -318,9 +319,18 @@ function RegistrationGrants({ path, csrf, userId, entry }: { path: string; csrf:
       </tr>)}</tbody>
     </table></TableScroll> : grants.data && <Empty>此结果表尚未授权。</Empty>}
     <form className="fields spaced" aria-busy={pending} onSubmit={e => { e.preventDefault(); void save() }}>
-      <Select label="用户" value={subject} disabled={pending} onChange={e => choose(e.target.value)}>
+      <Select label="授权主体" value={kind} disabled={pending} onChange={e => {
+        const next = e.target.value as 'member' | 'caller'
+        setKind(next)
+        choose(next === 'member' ? userId : '')
+      }}>
+        <option value="member">用户</option><option value="caller">服务账号</option>
+      </Select>
+      <Select label={kind === 'member' ? '用户' : '服务账号'} value={subject} disabled={pending} onChange={e => choose(e.target.value)}>
         <option value="">请选择</option>
-        {members.data?.filter(item => item.status === 'active').map(item => <option key={item.userId}>{item.userId}</option>)}
+        {kind === 'member'
+          ? members.data?.filter(item => item.status === 'active').map(item => <option key={item.userId}>{item.userId}</option>)
+          : callers.data?.filter(item => item.status === 'active').map(item => <option key={item.callerId} value={item.callerId}>{item.name}</option>)}
       </Select>
       {!!entry.organizationIds.length && <fieldset className="management-options"><legend>获准组织</legend><div className="management-check-grid">
         {entry.organizationIds.map(org => <label className="check" key={org}>

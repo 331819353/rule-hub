@@ -1,5 +1,5 @@
 import { GitBranch } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { APIError, admin, collect, formatTime, resources, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { Button, Empty, ErrorNotice, Guidance, InfoPairs, Loading, Status, useLoad } from './ui'
 
@@ -33,7 +33,7 @@ function unitVersionLabel(version: Version) {
   return (config.analysisUnitFollowCurrent ? '跟随当前发布版本 · ' : '') + 'v' + config.analysisUnitVersion
 }
 
-export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, canEdit, canSwitch, disabled, versions, onRefresh, onSwitched }: {
+export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, canEdit, canSwitch, disabled, versions, openFromLink, renderDetails, onRefresh, onSwitched }: {
   label: string
   path: string
   csrf: string
@@ -44,6 +44,8 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
   canSwitch: boolean
   disabled: boolean
   versions: { data?: Version[]; loading: boolean; error?: unknown; reload: () => void }
+  openFromLink?: boolean
+  renderDetails?: (version: number, onError: (error: unknown) => void) => ReactNode
   onRefresh: (resource: Resource) => void
   onSwitched: (result: SwitchResponse) => void
 }) {
@@ -53,6 +55,7 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
   const reviewHeading = useRef<HTMLHeadingElement>(null)
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<number | null>(null)
+  const [detail, setDetail] = useState<number>()
   const [editingAcknowledged, setEditingAcknowledged] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>()
@@ -69,13 +72,22 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
   const matchingPlan = switchPath && !plan.loading && plan.data?.version === target ? plan.data : undefined
   const stale = matchingPlan && (matchingPlan.currentVersion !== current || matchingPlan.draftRevision !== saved.draftRevision)
   const ready = stale ? undefined : matchingPlan
+  const showList = !chosen && detail === undefined
+
+  useEffect(() => {
+    if (openFromLink && dialog.current && !dialog.current.open) {
+      setOpen(true)
+      dialog.current.showModal()
+    }
+  }, [openFromLink])
 
   useEffect(() => {
     if (open) (target === undefined ? listHeading : reviewHeading).current?.focus()
-  }, [open, target])
+  }, [open, target, detail])
 
   function selectVersion(version: number | null) {
     setSelected(version)
+    setDetail(undefined)
     setEditingAcknowledged(false)
     setError(undefined)
   }
@@ -128,13 +140,13 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
     }}><GitBranch size={16} aria-hidden="true" />版本</Button>
     <dialog className="dialog version-switch-dialog" ref={dialog} aria-labelledby={titleId}
       onClose={() => setOpen(false)} onCancel={event => {
-        if (pending || chosen) event.preventDefault()
-        if (!pending && chosen) selectVersion(null)
+        if (pending || !showList) event.preventDefault()
+        if (!pending && !showList) selectVersion(null)
       }}>
       <h2 id={titleId} ref={listHeading} tabIndex={-1}>{label}版本</h2>
       {versions.loading && <Loading label="正在加载发布版本" />}
       <ErrorNotice error={versions.error} retry={versions.reload} />
-      {!chosen && !versions.loading && !versions.error && (releases.length ?
+      {showList && !versions.loading && !versions.error && (releases.length ?
         <ul className="version-switch-releases" aria-label="已发布版本">
           {releases.map(item => {
             const active = item.version === current
@@ -150,15 +162,21 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
                 {unit && <span className="muted">分析单元版本 {unit}</span>}
                 {item.changeNote && <p className="version-switch-release-note">{item.changeNote}</p>}
               </div>
-              {!active &&
-                <Button className="compact-button" aria-label={`切换到 v${item.version}`}
-                  disabled={!canSwitch || item.status !== 'historical' || pending}
-                  tooltip={!canSwitch ? '当前账号没有版本切换权限。' : retired ? '已下线的版本不可切换。' : undefined}
-                  onClick={() => selectVersion(item.version)}>切换</Button>}
+              <div className="actions">
+                {renderDetails && <Button className="compact-button" aria-label={`查看 v${item.version} 详情`} onClick={() => {
+                  setError(undefined)
+                  setDetail(item.version)
+                }}>详情</Button>}
+                {!active && <Button className="compact-button" aria-label={`切换到 v${item.version}`}
+                    disabled={!canSwitch || item.status !== 'historical' || pending}
+                    tooltip={!canSwitch ? '当前账号没有版本切换权限。' : retired ? '已下线的版本不可切换。' : undefined}
+                    onClick={() => selectVersion(item.version)}>切换</Button>}
+              </div>
             </li>
           })}
         </ul> : <Empty>暂无已发布版本。</Empty>)}
-      {!chosen && !!backups.data?.length && <details>
+      {detail !== undefined && renderDetails?.(detail, setError)}
+      {showList && !!backups.data?.length && <details>
         <summary>草稿备份（{backups.data.length}）</summary>
         <ul className="version-switch-releases">
           {backups.data.map(item => <li key={item.id}>
@@ -170,7 +188,7 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
           </li>)}
         </ul>
       </details>}
-      {!chosen && <ErrorNotice error={backups.error} retry={backups.reload} />}
+      {showList && <ErrorNotice error={backups.error} retry={backups.reload} />}
       {chosen && <section className="version-switch-review fields">
         <h3 ref={reviewHeading} tabIndex={-1}>切换到 v{chosen.version}</h3>
         <InfoPairs rows={[
@@ -213,11 +231,10 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
       </>}
       <ErrorNotice error={error} />
       <div className="dialog-actions">
-        {chosen ? <>
-          <Button disabled={pending} onClick={() => selectVersion(null)}>返回版本列表</Button>
-          <Button primary busy={pending} disabled={pending || !ready || ready.blocked || (dirty && !editingAcknowledged)}
-            onClick={() => void submit()}>{pending ? '正在切换…' : '确认切换并重置草稿'}</Button>
-        </> : <Button disabled={pending} onClick={() => dialog.current?.close()}>关闭</Button>}
+        {!showList && <Button disabled={pending} onClick={() => selectVersion(null)}>返回版本列表</Button>}
+        {chosen ? <Button primary busy={pending} disabled={pending || !ready || ready.blocked || (dirty && !editingAcknowledged)}
+          onClick={() => void submit()}>{pending ? '正在切换…' : '确认切换并重置草稿'}</Button>
+          : <Button disabled={pending} onClick={() => dialog.current?.close()}>关闭</Button>}
       </div>
     </dialog>
   </>

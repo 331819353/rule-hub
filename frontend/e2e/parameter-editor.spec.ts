@@ -275,6 +275,40 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   } }, 201)
   const topicPath = `/topics/${topic.code}`
 
+  await test.step('主题结论的段落和表格只给有样式依据的数值着色', async () => {
+    const editor = await page.context().newPage()
+    try {
+      await editor.route('**' + topicPath + '/effect-preview', route => route.fulfill({ json: { data: {
+        preview: null, notices: [],
+        topicConclusion: {
+          title: '预算核对', sections: [
+            { heading: '渠道达成率', layout: 'paragraphs', items: ['线上 110.00%，线下 90.00%。', '同期也为 90.00%。'] },
+            { heading: '预算差额', layout: 'table', columns: ['渠道', '金额'], rows: [['线下', '-10.00']] },
+          ],
+          styledText: {
+            '/sections/0/items/0': [{ text: '线上 ' }, { text: '110.00%', tone: 'met' }, { text: '，线下 ' }, { text: '90.00%', tone: 'below' }, { text: '。' }],
+            '/sections/1/rows/0/1': [{ text: '-10.00', tone: 'below' }],
+          },
+        },
+      } } }))
+      await editor.goto(`/workspaces/${fixture.tenantId}${topicPath}?tab=outputs`)
+      const report = editor.getByRole('article', { name: '主题结论' })
+      const positive = report.getByText('110.00%', { exact: true })
+      const negative = report.getByText('90.00%', { exact: true })
+      await expect(positive).toHaveClass('budget-met')
+      await expect(negative).toHaveClass('budget-below')
+      const rgb = (element: Element) => getComputedStyle(element).color.match(/\d+/g)!.map(Number)
+      const [red, green, blue] = await positive.evaluate(rgb)
+      expect(green).toBeGreaterThan(Math.max(red, blue))
+      const [r, g, b] = await negative.evaluate(rgb)
+      expect(r).toBeGreaterThan(Math.max(g, b))
+      await expect(report.getByRole('cell', { name: '-10.00' }).locator('.budget-below')).toHaveText('-10.00')
+      await expect(report.getByText('同期也为 90.00%。', { exact: true }).locator('span')).toHaveCount(0)
+    } finally {
+      await editor.close()
+    }
+  })
+
   await test.step('主题用默认参数预览并自动应用输入，三类输出可独立勾选和保存', async () => {
     function isTopicPreview(response: Response) {
       return new URL(response.url()).pathname.endsWith(`${topicPath}/effect-preview`) && response.request().method() === 'POST'
@@ -349,6 +383,37 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await admin('POST', rulesPath + '/publish', {
       draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '预览身份回归',
     }, 200, randomUUID())
+    const ruleEditor = await page.context().newPage()
+    try {
+      await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}`)
+      await test.step('规则配置统一从版本入口查看详情，兼容原版本历史链接', async () => {
+        await expect(ruleEditor.getByRole('link', { name: '版本历史' })).toHaveCount(0)
+        await ruleEditor.getByRole('button', { name: '版本', exact: true }).click()
+        const versions = ruleEditor.getByRole('dialog', { name: '规则配置版本' })
+        await versions.getByRole('button', { name: '查看 v1 详情' }).click()
+        await versions.getByRole('button', { name: '比较差异' }).click()
+        await expect(versions.getByRole('heading', { name: '版本差异' })).toBeVisible()
+        await expect(versions.getByRole('button', { name: '补存效果预览' })).toBeVisible()
+        await versions.getByRole('button', { name: '返回版本列表' }).click()
+        await expect(versions.getByRole('button', { name: '查看 v1 详情' })).toBeVisible()
+        await versions.getByRole('button', { name: '关闭' }).click()
+        await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=versions`)
+        await expect(versions.getByRole('button', { name: '查看 v1 详情' })).toBeVisible()
+        await versions.getByRole('button', { name: '关闭' }).click()
+      })
+      await ruleEditor.getByRole('button', { name: '添加逻辑规则草稿', exact: true }).click()
+      await expect(ruleEditor.getByText('条件、动作与验收样例', { exact: true })).toHaveCount(0)
+      const instruction = '当 amount 小于 7 时，标记为 复核'
+      await ruleEditor.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill(instruction)
+      await ruleEditor.getByRole('button', { name: '保存草稿', exact: true }).click()
+      await expect(ruleEditor.getByText(/已保存草稿修订/)).toBeVisible()
+      const edited = await admin<{ config: { agentLogicRules: { instruction: string; testCases?: unknown }[] } }>('GET', rulesPath, {})
+      expect(edited.config.agentLogicRules[0].instruction).toBe(instruction)
+      expect(edited.config.agentLogicRules[0].testCases).toBeUndefined()
+      await expect(ruleEditor.getByRole('button', { name: '校验当前草稿' })).toHaveCount(0)
+    } finally {
+      await ruleEditor.close()
+    }
     const url = `/workspaces/${fixture.tenantId}/topics/new?tab=sections`
     const previewEditorHeader = 'x-rulehub-preview-editor'
     const awaitPreview = (editor: Page) => editor.waitForResponse(response => response.request().method() === 'POST' &&
@@ -397,6 +462,10 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       sections: [{ sectionCode, publicFieldIds: publicFields.map(name => fixture.fields[name]) }],
     } }, 201)
     const serviceVersion = await publish(`/data-services/${serviceCode}`, service.draftRevision)
+    await page.goto('/versions')
+    const history = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '发版人', exact: true }) })
+    const publishedService = history.getByRole('row').filter({ hasText: sceneName }).filter({ hasText: '数据服务' })
+    await expect(publishedService.getByRole('cell', { name: 'primary', exact: true })).toBeVisible()
     await page.goto('/api-keys')
     await page.getByRole('button', { name: '新建 API Key', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建 API Key' })
@@ -461,11 +530,50 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
         operation_time: '2026-11-29T00:00:00+08:00' }, [12004])
       const wrongTopic = await caller.get('/api/v1/topics/unassigned/data/parameters')
       expect(wrongTopic.status()).toBe(403)
-      const missingTopic = await caller.get('/api/v1/topics')
-      expect(missingTopic.status()).toBe(400)
+      const discovery = await caller.get('/api/v1/topics')
+      expect(discovery.ok()).toBe(true)
+      expect((await discovery.json()).items).toEqual([{ topicCode: topic.code, outputs: { data: serviceVersion },
+        openapi: `/api/v1/topics/${topic.code}/openapi.json` }])
+      const spec = await caller.get(`/api/v1/topics/${topic.code}/openapi.json`)
+      expect(spec.ok()).toBe(true)
+      expect((await spec.json()).paths[servicePath].post.requestBody.content['application/json'].schema.properties.params.properties)
+        .toHaveProperty('operation_day')
+      expect((await caller.get(`/api/v1/topics/${topic.code}/conclusions/parameters`)).status()).toBe(403)
+      const firstPage = await caller.post(servicePath, { data: { params: date, page: { limit: 1, sectionCode } } })
+      expect(firstPage.ok()).toBe(true)
+      const first = await firstPage.json()
+      expect(first.sections[0].nextCursor).toBeTruthy()
+      const serviceRoot = '/data-services/' + serviceCode
+      const before = await admin<Draft & { config: Record<string, unknown> }>('GET', serviceRoot, {})
+      const changed = await admin<Draft>('PUT', serviceRoot + '/draft', {
+        draftRevision: before.draftRevision, config: { ...before.config, description: '新版服务说明' },
+      })
+      const next = await admin<{ currentVersion: number }>('POST', serviceRoot + '/publish', {
+        draftRevision: changed.draftRevision, expectedCurrentVersion: serviceVersion, changeNote: '历史游标回归',
+      }, 200, randomUUID())
+      expect(next.currentVersion).toBeGreaterThan(serviceVersion)
+      const latest = await caller.get(servicePath + '/parameters?serviceVersion=latest')
+      expect((await latest.json()).serviceVersion).toBe(next.currentVersion)
+      const continued = await caller.post(servicePath, { data: { params: date, page: { sectionCode, cursor: first.sections[0].nextCursor } } })
+      expect(continued.ok()).toBe(true)
+      const continuation = await continued.json()
+      expect(continuation.serviceVersion).toBe(serviceVersion)
+      expect(continuation.sections[0].rows[0].data.id).toBe(12001)
+      const evidencePath = `/api/v1/topics/${topic.code}/executions/${first.executionId}`
+      const replay = await caller.get(evidencePath)
+      expect(replay.ok()).toBe(true)
+      expect((await replay.json()).result).toEqual(first)
+      const machine = key.bindings[topic.code].callerId
+      const grantsRoot = '/callers/' + machine + '/data-grants'
+      await admin('DELETE', grantsRoot + '/' + fixture.tableId, {})
+      expect((await caller.get(evidencePath)).status()).toBe(403)
+      expect((await caller.post(servicePath, { data: { params: date } })).status()).toBe(403)
       await page.getByRole('button', { name: '调用记录', exact: true }).click()
+      const metrics = page.getByRole('region', { name: '近 24 小时调用统计' })
+      await expect(metrics.getByText(machine, { exact: true })).toBeVisible()
+      await expect(metrics.getByRole('columnheader', { name: 'P95 耗时' })).toBeVisible()
       const records = page.getByRole('region', { name: '接口调用记录' })
-      await expect(records.getByText('FORBIDDEN', { exact: true })).toBeVisible()
+      await expect(records.getByText('FORBIDDEN', { exact: true }).first()).toBeVisible()
       await expect(records.getByText('GET data/parameters', { exact: true }).first()).toBeVisible()
       await page.getByRole('button', { name: '撤销', exact: true }).click()
       await page.getByRole('dialog', { name: '撤销 API Key' }).getByRole('button', { name: '确认撤销' }).click()

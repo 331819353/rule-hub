@@ -1,6 +1,7 @@
 import { admin, arrayValue, collect, getTables, objectValue, textValue, type JsonObject, type Resource, type ResourceType, type ServiceType, type Version } from './api'
 import { ticketConstraints, versionName } from './templates'
 import { SceneAnalysis } from './SceneFields'
+import { rulesInPriorityOrder } from './rulePriority'
 import { topicUnitVersion } from './topicUnits'
 import { AddButton, ErrorNotice, JsonField, Loading, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
@@ -71,7 +72,11 @@ function selectedRelease(targets: PublishedResource[], key: string) {
 }
 
 function scenePublicRules(config?: JsonObject) {
-  return ['logicRules', 'styleRules', 'agentLogicRules', 'agentStyleRules'].flatMap(key => arrayValue<JsonObject>(config?.[key]))
+  return [
+    ...arrayValue<JsonObject>(config?.logicRules), ...arrayValue<JsonObject>(config?.styleRules),
+    ...rulesInPriorityOrder(arrayValue<JsonObject>(config?.agentLogicRules)),
+    ...rulesInPriorityOrder(arrayValue<JsonObject>(config?.agentStyleRules)),
+  ]
 }
 
 type OutputSkill = { id: string; name: string; version: number; outputType: 'data' | 'conclusions' }
@@ -250,10 +255,27 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
               } : item),
             })} />{textValue(column.label) || id}</label>
           })}</div> : <p className="muted">{ids.join('、') || '暂无可公开的列。'}</p>)}
+          {!conclusions && resultDatasets.length === 0 && arrayValue<JsonObject>(scene?.config?.datasets).slice(1).map(dataset => {
+            const id = textValue(dataset.datasetId)
+            const entries = arrayValue<JsonObject>(section.detailDatasets)
+            const selected = arrayValue<string>(entries.find(item => item.datasetId === id)?.publicFieldIds)
+            return <fieldset key={id}><legend>{textValue(dataset.name) || id} · 明细公开列</legend>
+              {visibleColumns(scene?.config, id).map(column => {
+                const field = textValue(column.fieldId)
+                return <label className="check" key={field}><input type="checkbox" checked={selected.includes(field)} disabled={readOnly}
+                  onChange={event => {
+                    const fields = event.target.checked ? [...selected, field] : selected.filter(value => value !== field)
+                    const next = entries.filter(item => item.datasetId !== id)
+                    if (fields.length) next.push({ datasetId: id, publicFieldIds: fields })
+                    change({ ...config, sections: dataSections.map((entry, n) => n === index ? { ...entry, detailDatasets: next } : entry) })
+                  }} />{textValue(column.label) || field}</label>
+              })}
+            </fieldset>
+          })}
           {!topicParameters && <label className="check"><input type="checkbox" checked={resultDatasets.length > 0}
             disabled={readOnly || (!scene?.rulePackage && resultDatasets.length === 0)} onChange={event => change({
               ...config, sections: dataSections.map((item, position) => position === index ? {
-                ...item, datasets: event.target.checked ? packageDatasets(scene) : [],
+                ...item, datasets: event.target.checked ? packageDatasets(scene) : [], detailDatasets: event.target.checked ? undefined : item.detailDatasets,
               } : item),
             })} />{conclusions ? '使用已校验的数据生成结论' : '提供已校验的处理后数据'}</label>}
           {resultDatasets.length > 0 && <ul className="muted rule-flow-notes">

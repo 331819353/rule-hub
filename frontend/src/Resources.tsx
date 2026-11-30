@@ -1,4 +1,4 @@
-import { Copy, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Rocket, Save, Trash2 } from 'lucide-react'
+import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
@@ -6,17 +6,20 @@ import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { TopicOutputs } from './TopicOutputs'
 import { TopicAPIDocumentPanel } from './TopicAPIDocument'
 import { topicDraftSearchConfig } from './topicPreviewSearch'
+import { StructuredRules } from './StructuredRules'
 import { SceneDatasets, sceneDatasets } from './SceneFields'
 import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { EffectPreviewLayout } from './EffectPreviewLayout'
 import { TopicEffectPreview } from './EffectResult'
-import { PreviewProcessingNotice, previewConnectionInterrupted, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
-import { Preview, type PreviewSettings } from './Preview'
+import { PreviewProcessingNotice, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
+import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 import { RuleConfigurationFlow } from './RuleConfigurationFlow'
+import { RulePublishFailure } from './RulePublishFailure'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
+import { ManagementMetrics } from './ManagementMetrics'
 import { Assistant } from './Assistant'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, useLoad } from './ui'
 
@@ -51,6 +54,7 @@ export function resourceHref(root: string, type: ResourceType, code?: string, ru
 
 export function ResourceList({ type, ruleConfiguration = false, base, root, capabilities, csrf, link, navigate }: ListProps) {
   const metadata = resources[type]
+  const ItemIcon = type === 'topics' ? Network : type.includes('services') ? Workflow : Layers3
   const isScene = type === 'scenes' || ruleConfiguration
   const [filter, setFilter] = useState('')
   const [tags, setTags] = useState('')
@@ -95,14 +99,13 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
       {link(root + '/services/rule-services', '规则服务')}{link(root + '/services/conclusion-services', '结论服务')}{link(root + '/services/data-services', '数据服务')}
     </div>}
     <div className="card-stack">
-      {!ruleConfiguration && <Card className="management-overview">
-        <h2>发布状态</h2>
-        <dl className="management-stats">
-          <div><dt>已发布</dt><dd>{result.data?.filter(item => item.currentVersion).length ?? '—'}</dd></div>
-          <div><dt>待首次发布</dt><dd>{result.data?.filter(item => !item.currentVersion).length ?? '—'}</dd></div>
-        </dl>
-        <div className="management-link-actions">{link(root + nextModule[type][0], nextModule[type][1])}</div>
-      </Card>}
+      {!ruleConfiguration && <section className="management-overview" aria-label="发布状态">
+        <div className="inline-heading"><h2>发布状态</h2><div className="management-link-actions">{link(root + nextModule[type][0], nextModule[type][1])}</div></div>
+        <ManagementMetrics label="发布状态" metrics={[
+          { label: '已发布', value: result.data?.filter(item => item.currentVersion).length, icon: Rocket, tint: 'mint' },
+          { label: '待首次发布', value: result.data?.filter(item => !item.currentVersion).length, icon: FileClock, tint: 'violet' },
+        ]} />
+      </section>}
       <Card title={metadata.label + '列表'} actions={
         <>
           <SearchInput label={'搜索' + metadata.label} placeholder={isScene ? '搜索名称或业务说明' : '按名称或编码查找'} value={filter}
@@ -117,7 +120,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
         {items && (items.length ? <TableScroll label={metadata.label + '列表'}><table>
           <thead><tr><th scope="col">名称</th><th scope="col">状态</th><th scope="col" className="numeric">草稿修订</th><th scope="col" className="numeric">当前版本</th>{showActions && <th scope="col">操作</th>}</tr></thead>
           <tbody>{items.map(item => <tr key={(item.scope ?? base) + '/' + item.code}>
-            <th scope="row" className="management-description"><div className="item-name"><span className="item-icon"><Layers3 size={16} aria-hidden="true" /></span><div className={isScene ? 'scene-list-description' : undefined}>
+            <th scope="row" className="management-description"><div className="item-name"><span className="item-icon"><ItemIcon size={17} aria-hidden="true" /></span><div className={isScene ? 'scene-list-description' : undefined}>
               {link(resourceHref(item.scope ? recordPath(item.scope) : root, type, item.code, ruleConfiguration), item.name || textValue(item.config?.name) || (isScene ? '未命名分析单元' : item.code))}
               {isScene ? <>
                 {(item.description || textValue(item.config?.description)) && <small className="subline">{item.description || textValue(item.config?.description)}</small>}
@@ -317,6 +320,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const [feedback, setFeedback] = useState('')
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
+  const [publishError, setPublishError] = useState<unknown>()
+  const publishing = useRef(false)
+  const validationRequest = useRef<AbortController | null>(null)
   const [changeNote, setChangeNote] = useState('')
   const attempt = useRef<PublishAttempt | undefined>(undefined)
   const publishDialog = useRef<HTMLDialogElement>(null)
@@ -345,10 +351,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     : [['overview', '基本信息'], ['bindings', '服务绑定']]
   const utilityTabs: EditorTab[] = []
   if (isTopic && canPublish) utilityTabs.push(['api-document', '接口文档'])
-  if (exists && !isTopic) utilityTabs.push(['versions', '版本历史'])
+  if (exists && isService) utilityTabs.push(['versions', '版本历史'])
   const tabs = [...editorTabs, ...utilityTabs]
-  const scenePreviewRequested = isScene && !ruleConfiguration && canPreview && tab === 'preview'
-  const selectedTab = scenePreviewRequested || tabs.some(([id]) => id === tab) ? tab : editorTabs[0][0]
+  const selectedTab = tabs.some(([id]) => id === tab) ? tab : editorTabs[0][0]
   const showRuleFlow = selectedTab === 'workflow'
   const breadcrumbLabel = ruleConfiguration ? '规则配置列表' : resources[type].label + '列表'
   const configuringUnits = isTopic && selectedTab === 'sections'
@@ -368,6 +373,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const ruleConfig = ruleConfiguration && bindingSelection === 'current' && currentUnitVersion?.config
     ? { ...withSceneRules(currentUnitVersion.config, config), analysisUnitVersion: currentUnitVersion.version } : config
   const unitBindingSaved = bindingSelection === analysisUnitSelection(saved.config)
+  const publishable = canPublish && (!dirty || onlyPolishChanged) && (!ruleConfiguration || !!saved.draftRevision && !!analysisUnitVersion)
+  const submitting = busy === 'publish' || busy === 'save-polish'
+  useEffect(() => () => validationRequest.current?.abort(), [])
   useReleaseRefresh(base, isTopic || ruleConfiguration, () => {
     if (isTopic) unitVersions.reload()
     if (ruleConfiguration) analyzedUnitVersions.reload()
@@ -407,8 +415,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     attempt.current = undefined
   }
 
-  async function handleFailure(problem: unknown) {
-    setError(problem)
+  async function handleFailure(problem: unknown, showInPage = true) {
+    if (showInPage) setError(problem)
     if (exists && problem instanceof APIError && ([403, 404].includes(problem.status) || ['DRAFT_CONFLICT', 'VERSION_CONFLICT'].includes(problem.body.code))) {
       try {
         const remote = await admin<Resource>(path)
@@ -463,59 +471,89 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
-  async function openPublish() {
-    if (busy || (dirty && !onlyPolishChanged) || !canPublish) return
-    begin('validate')
+  async function publishVersion(body: PublishAttempt['body']) {
+    if (!attempt.current || JSON.stringify(attempt.current.body) !== JSON.stringify(body)) {
+      attempt.current = { key: crypto.randomUUID(), body }
+    }
+    const result = await admin<{ currentVersion: number | null; version: number }>(path + '/publish', {
+      method: 'POST', csrf, key: attempt.current.key, body,
+    })
+    setSaved(previous => ({ ...previous, currentVersion: result.currentVersion }))
+    attempt.current = undefined
+    setChangeNote('')
+    setValidation(undefined)
+    publishDialog.current?.close()
+    setFeedback('已发布 v' + result.version + '。')
+    previewVersions.reload()
+  }
+
+  async function submitPublish() {
+    if (!publishDialog.current?.open || publishing.current || busy || !publishable || (!ruleConfiguration && !validation)) return
+    publishing.current = true
+    setPublishError(undefined)
+    begin('publish')
     try {
-      let draftRevision = saved.draftRevision
-      if (onlyPolishChanged) {
+      const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim() }
+      const retrying = attempt.current && JSON.stringify(attempt.current.body) === JSON.stringify(body)
+      if (onlyPolishChanged && !retrying) {
+        setBusy('save-polish')
         const next = await admin<Resource>(path + '/draft', { method: 'PUT', csrf, body: {
-          draftRevision, config: withSceneRules(saved.config, config),
+          draftRevision: saved.draftRevision, config: withSceneRules(saved.config, config),
         } })
         updateResource({ ...saved, ...next })
-        draftRevision = next.draftRevision
+        body.draftRevision = next.draftRevision
+        setBusy('publish')
       }
-      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, body: { draftRevision } })
-      setValidation(result)
-      publishDialog.current?.showModal()
+      await publishVersion(body)
     } catch (problem) {
-      if (ruleConfiguration && previewProcessingFailed(problem) && !previewConnectionInterrupted(problem)) {
-        setError(new Error('本次尚未生成可发布的规则校验结果，当前草稿已保留。'))
-      } else {
-        await handleFailure(problem)
-      }
+      setPublishError(problem)
+      await handleFailure(problem, false)
     } finally {
+      publishing.current = false
       setBusy('')
     }
   }
 
-  async function submitPublish() {
-    if (busy || dirty || !canPublish) return
-    begin('publish')
-    const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim() }
-    if (JSON.stringify(attempt.current?.body) !== JSON.stringify(body)) attempt.current = { key: crypto.randomUUID(), body }
+  async function validateForPublish() {
+    const controller = new AbortController()
+    validationRequest.current = controller
+    setPublishError(undefined)
+    begin('validate')
     try {
-      const result = await admin<{ currentVersion?: number; version?: number }>(path + '/publish', {
-        method: 'POST', csrf, key: attempt.current?.key, body,
-      })
-      const currentVersion = result.currentVersion ?? result.version ?? null
-      setSaved(previous => ({ ...previous, currentVersion }))
-      setChangeNote('')
-      setValidation(undefined)
-      attempt.current = undefined
-      publishDialog.current?.close()
-      setFeedback('已发布 v' + currentVersion + '。')
-      previewVersions.reload()
+      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision } })
+      if (!controller.signal.aborted) setValidation(result)
     } catch (problem) {
-      if (ruleConfiguration && previewProcessingFailed(problem) && !previewConnectionInterrupted(problem)) {
-        setError(new Error('本次尚未生成可发布的规则校验结果，当前草稿已保留。'))
-        return
-      }
-      if (problem instanceof APIError && [403, 404, 409, 422].includes(problem.status)) publishDialog.current?.close()
-      await handleFailure(problem)
+      if (controller.signal.aborted) return
+      setPublishError(problem)
+      await handleFailure(problem, false)
     } finally {
+      if (validationRequest.current === controller) {
+        validationRequest.current = null
+        setBusy('')
+      }
+    }
+  }
+
+  function openPublish() {
+    if (busy || !publishable || publishDialog.current?.open) return
+    setValidation(undefined)
+    setPublishError(undefined)
+    const last = attempt.current?.body
+    setChangeNote(last && last.draftRevision === saved.draftRevision && last.expectedCurrentVersion === saved.currentVersion ? last.changeNote : '')
+    setFeedback('')
+    setError(undefined)
+    publishDialog.current?.showModal()
+    if (!ruleConfiguration) void validateForPublish()
+  }
+
+  function closePublish() {
+    if (publishing.current) return
+    if (validationRequest.current) {
+      validationRequest.current.abort()
+      validationRequest.current = null
       setBusy('')
     }
+    publishDialog.current?.close()
   }
 
   function editorTabHref(id: string) {
@@ -537,14 +575,21 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const displayName = textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
   const description = exists ? isService ? code : undefined
     : ruleConfiguration ? undefined : descriptions[type]
-  function renderPreview(active: boolean) {
-    return <Preview path={path} csrf={csrf} active={active}
-      config={config} draftRevision={saved.draftRevision || undefined} dirty={dirty} formInvalid={errors.size > 0}
-      versions={previewVersions.data} assets={parameterAssets} settings={previewSettings} setSettings={setPreviewSettings} />
-  }
   const overview = <Card title="基本信息">{isTopic
     ? <TopicOverview {...shared} canEdit={canEdit} path={path} />
     : <OverviewFields {...shared} type={type} code={code} setCode={setCode} isNew={!exists} />}</Card>
+  const sceneEditor = <>
+    <div hidden={selectedTab !== 'overview'}>{overview}</div>
+    <div className="card-stack" hidden={selectedTab !== 'scope'}>
+      <SceneDatasets {...shared} tableResult={tables} loadFieldValues={loadFieldValues} />
+      <StructuredRules {...shared} tables={tables.data} />
+    </div>
+    {selectedTab === 'parameters' && <div className="card-stack">
+      {tables.loading && <Loading label="正在读取可用结果表" />}
+      <ErrorNotice error={tables.error} retry={tables.reload} />
+      <SceneParameters {...shared} base={base} tables={tables.data ?? []} assets={parameterAssets} catalogHref={catalogHref} />
+    </div>}
+  </>
   const draftSummary = <Card title="草稿与发布">
     <InfoPairs rows={[
       ['草稿修订', saved.draftRevision || '未保存'],
@@ -552,7 +597,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     ]} />
     <IssueList issues={saved.issues} />
     {!!errors.size && <Guidance tone="warning">请修正表单中标记的问题。</Guidance>}
-    {exists && !isTopic && <div className="card-footer">{link(editorTabHref('versions'), '查看版本历史')}<GitBranch size={16} aria-hidden="true" /></div>}
+    {exists && isService && <div className="card-footer">{link(editorTabHref('versions'), '查看版本历史')}<GitBranch size={16} aria-hidden="true" /></div>}
   </Card>
   const topicEditor = <>
     <div className="card-stack" hidden={selectedTab !== 'overview'}>{overview}{draftSummary}</div>
@@ -578,11 +623,14 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
       <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
         onTransfer={ownerId => setSaved(current => ({ ...current, ownerId }))} />}
-    <Assistant base={base} csrf={csrf} page={{ kind: capability, mode: exists ? ruleConfiguration && !saved.draftRevision ? 'create' : canEdit && !ruleConfiguration ? 'edit' : 'view' : 'create', resourceCode: exists ? code : undefined, tab: selectedTab }}
-      draftRevision={exists && saved.draftRevision > 0 ? saved.draftRevision : undefined} config={isScene && canEdit && !ruleConfiguration ? config : undefined}
-      apply={isScene && canEdit && !ruleConfiguration ? setConfig : undefined} />
+    {exists && saved.draftRevision > 0 && (isScene || isTopic) && <Assistant base={base} csrf={csrf}
+      page={{ kind: capability, mode: canEdit ? 'edit' : 'view', resourceCode: code }} draftRevision={saved.draftRevision} />}
     {exists && (isScene || isTopic) && <VersionSwitch label={ruleConfiguration ? '规则配置' : label} path={path} csrf={csrf}
       saved={saved} localConfig={ruleConfig} dirty={dirty} canEdit={canEdit} canSwitch={canPublish} disabled={!!busy} versions={previewVersions}
+      openFromLink={ruleConfiguration && tab === 'versions'}
+      renderDetails={ruleConfiguration ? (version, onError) => <Versions key={version} detailVersion={version} type={type}
+        path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
+        canSavePreview={canEdit} onRestore={updateResource} onError={onError} /> : undefined}
       onRefresh={next => {
         if (!dirty) updateResource(next)
         else {
@@ -597,16 +645,14 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}`)
         previewVersions.reload()
       }} />}
-    {showRuleFlow && !inlineRules && utilityTabs.map(item => tabLink(item, 'button'))}
     {canEdit && <Button onClick={() => void save()} busy={busy === 'save'} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
       {busy !== 'save' && <Save size={16} aria-hidden="true" />}{busy === 'save' ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
     </Button>}
     {exists && type === 'scenes' && !ruleConfiguration && permitted(capabilities, 'scene.create') &&
       <Button onClick={() => void duplicateScene()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
         {busy === 'duplicate' ? '正在复制…' : '复制为新单元'}</Button>}
-    {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={() => void openPublish()} busy={busy === 'validate'} aria-haspopup="dialog"
-      disabled={dirty && !onlyPolishChanged || !!busy || ruleConfiguration && (!saved.draftRevision || !analysisUnitVersion)}>
-      {busy !== 'validate' && <Rocket size={16} aria-hidden="true" />}{busy === 'validate' ? '正在校验…' : '发布版本'}</Button>}
+    {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}>
+      <Rocket size={16} aria-hidden="true" />发布版本</Button>}
     {isService && !!saved.currentVersion && permitted(resourceCapabilities, capability + (saved.status === 'disabled' ? '.enable' : '.disable')) &&
       <ConfirmAction title={saved.status === 'disabled' ? '启用服务' : '停用服务'}
         description={saved.status === 'disabled' ? '已授权调用方可继续调用此服务。' : '停用后，外部调用和续页都会被拒绝。'}
@@ -623,14 +669,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   return <FormValidityContext.Provider value={reportValidity}>
     {!inlineRules && <PageHead title={displayName} description={description} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />}
-    {!inlineRules && !showRuleFlow && (isScene ? <div className="route-tabs scene-editor-navigation">
-      <nav aria-label={ruleConfiguration ? '规则配置页签' : '分析单元页签'}>
-        {editorTabs.map(item => tabLink(item))}
-      </nav>
-      {utilityTabs.length > 0 && <nav className="scene-editor-utilities" aria-label="分析单元相关功能">
-        {utilityTabs.map(item => tabLink(item))}
-      </nav>}
-    </div> : <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>)}
+    {!inlineRules && !showRuleFlow && <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>}
     <ErrorNotice error={error} />
     {feedback && <Success>{feedback}</Success>}
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
@@ -681,41 +720,48 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         previewUnavailable={!analysisUnitVersion ? '绑定已发布的分析单元版本后可预览。'
           : !saved.draftRevision || !unitBindingSaved ? '保存草稿后可润色规则并查看效果预览。' : undefined}
         openDataScope={canEdit ? () => navigate(resourceHref(root, 'scenes', code) + '?tab=scope') : undefined}
-        actions={inlineRules ? <>{editorStatus}{editorActions}</> : undefined} /></> : <div className="bento" hidden={editingTopic}>
-      <div className={isScene ? 'full-span' : 'primary-span management-card-column'} hidden={['preview', 'versions', 'grants'].includes(selectedTab)}>
-        {!ruleConfiguration && !isTopic && <div hidden={selectedTab !== 'overview'}>{overview}</div>}
-        {isScene && !ruleConfiguration && <div className="card-stack" hidden={selectedTab !== 'scope'}>
-          <SceneDatasets {...shared} tableResult={tables} loadFieldValues={loadFieldValues} />
-        </div>}
-        {isScene && !ruleConfiguration && selectedTab === 'parameters' && <div className="card-stack">
-          {tables.loading && <Loading label="正在读取可用结果表" />}
-          <ErrorNotice error={tables.error} retry={tables.reload} />
-          <SceneParameters {...shared} base={base} tables={tables.data ?? []} assets={parameterAssets} catalogHref={catalogHref} />
-        </div>}
-        {isService && <div hidden={selectedTab !== 'bindings'}><Card title="服务绑定"><ServiceFields {...shared} base={base} type={type} /></Card></div>}
+        actions={inlineRules ? <>{editorStatus}{editorActions}</> : undefined} /></> : null}
+    {isScene && !ruleConfiguration && (canPreview
+      ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" preview={(backAction, closeAction, visible) =>
+        <Card title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
+          <SceneDataPreview path={path} csrf={csrf} active={visible}
+            config={config} draftRevision={saved.draftRevision || undefined} dirty={dirty} formInvalid={errors.size > 0}
+            versions={previewVersions.data} assets={parameterAssets} tables={tables.data} settings={previewSettings} setSettings={setPreviewSettings} />
+        </Card>}>{sceneEditor}</EffectPreviewLayout>
+      : sceneEditor)}
+    {isService && <div className="bento">
+      <div className="primary-span management-card-column" hidden={selectedTab === 'versions'}>
+        <div hidden={selectedTab !== 'overview'}>{overview}</div>
+        <div hidden={selectedTab !== 'bindings'}><Card title="服务绑定"><ServiceFields {...shared} base={base} type={type} /></Card></div>
       </div>
-      {isService && selectedTab !== 'versions' && selectedTab !== 'grants' && <div className="secondary-span management-card-column">{draftSummary}</div>}
-      {isScene && !ruleConfiguration && canPreview && <div className="full-span" hidden={selectedTab !== 'preview'}>{renderPreview(selectedTab === 'preview')}</div>}
+      {selectedTab !== 'versions' && <div className="secondary-span management-card-column">{draftSummary}</div>}
       {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
-        canSavePreview={ruleConfiguration && canEdit} onRestore={updateResource} onError={setError} />}
+        canSavePreview={false} onRestore={updateResource} onError={setError} />}
     </div>}
     <dialog className="dialog management-form-dialog" ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
-      if (busy === 'publish') event.preventDefault()
+      event.preventDefault()
+      closePublish()
     }}>
       <h2 id="publish-heading">发布{label}</h2>
-      <Guidance><p id="publish-description">{isScene ? '将发布当前已保存的配置。' : '发布将使用草稿修订 ' + saved.draftRevision + '。'}当前版本 {saved.currentVersion ? 'v' + saved.currentVersion : '尚未发布'}。</p></Guidance>
+      <p id="publish-description"><strong>{displayName}</strong> · 草稿修订 {saved.draftRevision} · {saved.currentVersion ? '当前版本 v' + saved.currentVersion : '首次发布'}
+        {ruleConfiguration && analysisUnitVersion > 0 && ' · 绑定分析单元 v' + analysisUnitVersion}</p>
+      <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
+        readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
+      {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
+      {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>配置校验通过。</Success>}
       <IssueList issues={validation?.issues} />
       {validation?.dependencies && Object.keys(validation.dependencies).length > 0
         && <div className="fields"><h3>发布依赖</h3><JsonView value={validation.dependencies} label="发布依赖" /></div>}
-      <TextArea label="变更说明" rows={3} value={changeNote} disabled={busy === 'publish'} onChange={event => setChangeNote(event.target.value)} />
-      <ErrorNotice error={error} />
-      <div className="dialog-actions">
-        <Button onClick={() => publishDialog.current?.close()} disabled={busy === 'publish'}>返回编辑</Button>
-        <Button primary onClick={() => void submitPublish()} busy={busy === 'publish'}>
-          {busy === 'publish' ? (type === 'rule-configurations' ? '正在校验发布内容…' : '正在发布…') : '确认发布'}
-        </Button>
-      </div>
+      {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} />
+        : ruleConfiguration && !!publishError ? <RulePublishFailure error={publishError} close={closePublish}
+          retry={publishable ? () => void submitPublish() : undefined} /> : <>
+        <ErrorNotice error={publishError} retry={!validation && !busy && publishable ? () => void validateForPublish() : undefined} />
+        <div className="dialog-actions">
+          <Button onClick={closePublish}>返回编辑</Button>
+          <Button primary disabled={!!busy || !publishable || !ruleConfiguration && !validation} onClick={() => void submitPublish()}>确认发布</Button>
+        </div>
+      </>}
     </dialog>
   </FormValidityContext.Provider>
 }
@@ -728,8 +774,9 @@ async function loadVersions(path: string, signal: AbortSignal) {
   }))
 }
 
-function Versions({ path, type, csrf, saved, dirty, versions, canSavePreview, onRestore, onError }: {
+function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, canSavePreview, onRestore, onError }: {
   path: string; type: ResourceType; csrf: string; saved: Resource; dirty: boolean; versions: ReturnType<typeof useLoad<Version[]>>
+  detailVersion?: number
   canSavePreview: boolean
   onRestore: (resource: Resource) => void; onError: (error: unknown) => void
 }) {
@@ -739,7 +786,7 @@ function Versions({ path, type, csrf, saved, dirty, versions, canSavePreview, on
   const [candidate, setCandidate] = useState<JsonObject>()
   const [busy, setBusy] = useState('')
   const [savedPreview, setSavedPreview] = useState<{ version: number; saved: number; total: number; error?: unknown }>()
-  const active = versions.data?.find(item => item.version === selected)
+  const active = versions.data?.find(item => item.version === (detailVersion ?? selected))
   const previewDatasets = canSavePreview && active?.status !== 'retired' ? sceneDatasets(active?.config).filter(item => item.tableId) : []
   const canRestore = permitted(saved.capabilities, resources[type].capability + '.restore')
   const canRetire = permitted(saved.capabilities, resources[type].capability + '.retire')
@@ -794,7 +841,7 @@ function Versions({ path, type, csrf, saved, dirty, versions, canSavePreview, on
   }
 
   return <>
-    <Card title="版本历史" className={'management-version-history ' + (active ? 'primary-span' : 'full-span')}>
+    {detailVersion === undefined && <Card title="版本历史" className={'management-version-history ' + (active ? 'primary-span' : 'full-span')}>
       {versions.loading && <Loading />}
       {type === 'rule-configurations' ? <PreviewProcessingNotice error={versions.error} fallback="当前无法读取规则配置版本。" />
         : <ErrorNotice error={versions.error} retry={versions.reload} />}
@@ -809,7 +856,7 @@ function Versions({ path, type, csrf, saved, dirty, versions, canSavePreview, on
           <td><Status status={version.status} /></td><td className="management-date">{formatTime(version.publishedAt)}</td><td className="management-description">{version.changeNote || '—'}</td>
         </tr>)}</tbody>
       </table></TableScroll> : <Empty>首次发布后，版本记录会显示在这里。</Empty>)}
-    </Card>
+    </Card>}
     {active && <Card title={'版本 v' + active.version} className="secondary-span">
       <InfoPairs rows={[[ '发布于', formatTime(active.publishedAt)], ['发布人', active.publishedBy || '—'], ['状态', <Status status={active.status} />]]} />
       {!!active.dependencies?.length && <section className="spaced">

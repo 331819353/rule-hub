@@ -248,6 +248,8 @@ export function permitted(capabilities: string[] | undefined, action: string) {
   return capabilities?.includes(action) === true
 }
 
+export const defaultBusinessTimeZone = 'Asia/Shanghai'
+
 export function formatTime(timestamp?: string) {
   if (!timestamp) return '—'
   const date = new Date(timestamp)
@@ -255,7 +257,7 @@ export function formatTime(timestamp?: string) {
   return new Intl.DateTimeFormat('zh-CN', {
     dateStyle: 'medium',
     timeStyle: 'short',
-    timeZone: 'Asia/Shanghai',
+    timeZone: defaultBusinessTimeZone,
   }).format(date)
 }
 

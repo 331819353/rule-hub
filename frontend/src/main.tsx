@@ -1,4 +1,4 @@
-import { Blocks, ChevronDown, Database, FileSliders, Layers3, LogOut, Menu, Network, Settings2, UserRound, X } from 'lucide-react'
+import { ArrowRight, ChevronDown, Database, FileSliders, Layers3, LogOut, Menu, Network, Settings2, UserRound, X } from 'lucide-react'
 import { StrictMode, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, textValue, type ResourceType, type Session, type Version } from './api'
@@ -10,13 +10,15 @@ import { ParameterAssets } from './ParameterAssets'
 import { ResultTables } from './ResultTables'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
-import { Assistant } from './Assistant'
 import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, useLoad } from './ui'
 import './theme.css'
 import './styles.css'
 import './management.css'
 import './topic.css'
 import './editor.css'
+import './shell.css'
+import brandMark from '../favicon.svg'
+import ruleLayers from './assets/rule-layers.jpg'
 
 function locationHref() {
   return window.location.pathname + window.location.search
@@ -103,20 +105,30 @@ function App() {
         sidebar.current?.querySelector<HTMLAnchorElement>('a')
       target?.focus()
     })
-    function handleEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog:modal')) {
+    function handleMenuKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || document.querySelector('dialog:modal')) return
+      if (event.key === 'Escape') {
         event.preventDefault()
         dismissMenu()
+      }
+      if (event.key === 'Tab') {
+        const links = sidebar.current?.querySelectorAll('a')
+        const last = links?.[links.length - 1]
+        if (last && document.activeElement === (event.shiftKey ? menuTrigger.current : last)) {
+          event.preventDefault()
+          const target = event.shiftKey ? last : menuTrigger.current
+          target?.focus()
+        }
       }
     }
     function handleViewport() {
       if (!viewport.matches) setMenu(false)
     }
-    window.addEventListener('keydown', handleEscape)
+    window.addEventListener('keydown', handleMenuKey)
     viewport.addEventListener('change', handleViewport)
     return () => {
       window.cancelAnimationFrame(frame)
-      window.removeEventListener('keydown', handleEscape)
+      window.removeEventListener('keydown', handleMenuKey)
       viewport.removeEventListener('change', handleViewport)
     }
   }, [menu, dismissMenu])
@@ -185,6 +197,7 @@ function App() {
   function follow(event: MouseEvent<HTMLAnchorElement>, address: string, keepForm = false) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
     event.preventDefault()
+    if (menu && address === currentHref.current) dismissMenu()
     navigate(address, { force: keepForm })
   }
 
@@ -213,19 +226,22 @@ function App() {
   if (!session) {
     const isUnauthorized = probed.error instanceof APIError && probed.error.status === 401
     const targetPath = href
-    return <div className="login-shell">
-      <div className="login-brand"><Brand /></div>
-      <main className="login-content"><Card className="login-card">
-        <span className="login-icon"><Blocks size={28} /></span>
-        <h1>登录规则管理平台</h1>
-        <p className="muted">登录后管理数据源、规则和发布版本。</p>
-        {probed.loading && <Loading label="正在检查登录状态" />}
-        {isUnauthorized && <div className="actions">
-          <a className="button button-primary" href={adminPath + '/auth/login?returnTo=' + encodeURIComponent(targetPath)}>使用海尔 IAM 登录</a>
-        </div>}
-        {!probed.loading && !isUnauthorized && <ErrorNotice error={probed.error} retry={probed.reload} />}
-      </Card></main>
-    </div>
+    return <main className="login-shell">
+      <Card className="login-card">
+        <img className="login-art" src={ruleLayers} alt="" width={704} height={704} />
+        <div className="login-content">
+          <Brand compact />
+          <div className="login-heading"><h1>登录规则管理平台</h1>
+            <p className="muted">登录后管理数据源、规则和发布版本。</p>
+          </div>
+          {probed.loading && <Loading label="正在检查登录状态" />}
+          {isUnauthorized && <a className="button button-primary login-action" href={adminPath + '/auth/login?returnTo=' + encodeURIComponent(targetPath)}>
+            使用海尔 IAM 登录<ArrowRight size={17} aria-hidden="true" />
+          </a>}
+          {!probed.loading && !isUnauthorized && <ErrorNotice error={probed.error} retry={probed.reload} />}
+        </div>
+      </Card>
+    </main>
   }
 
   const root = pathScope ? recordPath(pathScope) : ''
@@ -239,10 +255,6 @@ function App() {
   const serviceTypes = ['rule-services', 'conclusion-services', 'data-services'] as const
   const firstService = serviceTypes.find(type => permitted(capabilities, resources[type].capability + '.read')) ?? 'data-services'
   const selectedService = serviceTypes.find(type => type === detail) ?? firstService
-  const inResourceEditor = ((isScene || currentKey === 'topics') && !!detail) || (currentKey === 'services' && !!pageSegments[2])
-  const assistantKind = managementPage ? managementKey === 'versions' ? 'version' : 'workspace'
-    : currentKey === 'sources' ? 'dataSource' : isScene ? 'scene' : currentKey === 'topics' ? 'topic'
-      : currentKey === 'services' ? resources[selectedService].capability : 'workspace'
 
   function renderWorkspace() {
     const common = { base, root, csrf: session!.csrfToken, capabilities, link, navigate }
@@ -290,29 +302,20 @@ function App() {
         aria-expanded={menu} aria-controls="workspace-navigation" onClick={() => menu ? dismissMenu() : setMenu(true)}>
         {menu ? <X size={20} /> : <Menu size={20} />}
       </Button><Brand /></div>
-      <div className="topbar-actions">
-        {base && !managementPage && !inResourceEditor && <Assistant key={route.pathname} base={base} csrf={session.csrfToken}
-          page={{ kind: assistantKind, mode: currentKey === 'sources' && detail ? detail === 'new' ? 'create' : 'view' : 'list',
-            sourceId: currentKey === 'sources' && detail !== 'new' ? detail : undefined }} />}
-        <details className="account">
-          <summary aria-label="账号菜单"><span className="avatar"><UserRound size={17} /></span><span className="account-name">{displayName}</span><ChevronDown size={14} /></summary>
-          <div className="account-menu"><strong>{displayName}</strong>
-            <small>{session.user.role === 'admin' ? '管理员' : '普通用户'}</small>
-            {session.user.email && <small>{session.user.email}</small>}
-            <Button onClick={requestLogout}><LogOut size={16} />退出登录</Button>
-          </div>
-        </details>
+      <div className="topbar-actions" inert={menu || undefined}>
+        <AccountMenu displayName={displayName} user={session.user} onLogout={requestLogout} />
       </div>
     </header>
     <div className="workspace-shell">
       {menu && <div className="navigation-scrim" aria-hidden="true" onClick={dismissMenu} />}
       <aside ref={sidebar} id="workspace-navigation" className={'sidebar ' + (menu ? 'sidebar-open' : '')} aria-label="主导航">
+        {available.length > 0 && <p className="sidebar-label">工作区</p>}
         <nav>{available.map(module => {
           const address = '/' + module.key
           return <a key={module.key} href={address} aria-current={!managementPage && currentModule === module.key ? 'page' : undefined} onClick={event => follow(event, address)}>
             <module.icon size={18} aria-hidden="true" /><span>{module.label}</span>
           </a>
-        })}{managementTabs.length > 0 && <a href={platformHref} aria-current={managementPage ? 'page' : undefined}
+        })}{managementTabs.length > 0 && <a className="sidebar-management" href={platformHref} aria-current={managementPage ? 'page' : undefined}
           onClick={event => follow(event, platformHref)}><Settings2 size={18} aria-hidden="true" /><span>平台管理</span></a>}</nav>
       </aside>
       <main tabIndex={-1} id="main-content" className="main-content" inert={menu || undefined}>
@@ -331,14 +334,54 @@ function App() {
   </div>
 }
 
-function Brand() {
+function Brand({ compact = false }: { compact?: boolean }) {
   return <div className="brand">
-    <span className="brand-symbol"><Blocks size={21} strokeWidth={2.2} aria-hidden="true" /></span>
-    <span>规则管理平台</span>
+    <img className="brand-symbol" src={brandMark} alt="" width={36} height={36} />
+    <strong lang="en">Rule Hub</strong>
+    {!compact && <span className="brand-name">规则管理平台</span>}
   </div>
 }
 
-type VersionRecord = Version & { code?: string; objectType?: string; name?: string; scope: string }
+function AccountMenu({ displayName, user, onLogout }: { displayName: string; user: Session['user']; onLogout: () => void }) {
+  const details = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    function closeOutside(event: PointerEvent) {
+      if (details.current?.open && event.target instanceof Node && !details.current.contains(event.target)) details.current.open = false
+    }
+    document.addEventListener('pointerdown', closeOutside)
+    return () => document.removeEventListener('pointerdown', closeOutside)
+  }, [])
+  return <details className="account" ref={details} onKeyDown={event => {
+    if (event.key === 'Escape' && event.currentTarget.open) {
+      event.currentTarget.open = false
+      event.currentTarget.querySelector('summary')?.focus()
+      event.preventDefault()
+    }
+  }} onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+  }}>
+    <summary aria-label="账号菜单"><span className="avatar"><UserRound size={16} aria-hidden="true" /></span><span className="account-name">{displayName}</span><ChevronDown size={14} aria-hidden="true" /></summary>
+    <div className="account-menu"><strong>{displayName}</strong>
+      <small>{user.role === 'admin' ? '管理员' : '普通用户'}</small>
+      {user.email && <small>{user.email}</small>}
+      <Button onClick={onLogout}><LogOut size={16} aria-hidden="true" />退出登录</Button>
+    </div>
+  </details>
+}
+
+type VersionRecord = Version & {
+  code?: string; objectType?: string; name?: string; scope: string
+  publishedByName?: string; publishedByAccount?: string
+  publisherCurrentBinding?: { account: string; name?: string }
+}
+
+function ReleasePublisher({ version }: { version: VersionRecord }) {
+  const { publishedBy, publishedByName, publishedByAccount, publisherCurrentBinding } = version
+  return <>{publishedByName || publishedByAccount || publishedBy || '历史记录未留存'}
+    {publishedByName && publishedByAccount && publishedByName !== publishedByAccount && <small className="subline">{publishedByAccount}</small>}
+    {publisherCurrentBinding && <small className="subline">当前绑定 {[publisherCurrentBinding.name, publisherCurrentBinding.account].filter(Boolean).join(' · ')}</small>}
+  </>
+}
 
 function VersionIndex({ link }: { link: (href: string, label: string) => ReactNode }) {
   const result = useLoad(signal => collect<VersionRecord>('/catalog/versions', signal), '/catalog/versions')
@@ -350,13 +393,13 @@ function VersionIndex({ link }: { link: (href: string, label: string) => ReactNo
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
       {visible && (visible.length ? <TableScroll label="发布历史"><table>
-        <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
+        <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发版人</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
         <tbody>{visible.map((item, index) => {
           const type = (Object.entries(resources) as [ResourceType, { capability: string; label: string }][]).find(([, metadata]) => metadata.capability === item.objectType)?.[0]
           return <tr key={index}>
-            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code) + (type === 'topics' ? '' : '?tab=versions'), item.name || item.code) : textValue(item.code)}
+            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code) + (type === 'topics' || type === 'scenes' ? '' : '?tab=versions'), item.name || item.code) : textValue(item.code)}
               {type && <small className="subline">{resources[type].label}</small>}</td>
-            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}</td>
+            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}</td>
           </tr>
         })}</tbody>
       </table></TableScroll> : <Empty>{search ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}

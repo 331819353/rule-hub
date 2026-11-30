@@ -1,44 +1,51 @@
 :root {
   color-scheme: light;
-  --font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --font-small: 12px;
   --font-body: 14px;
   --font-subheading: 15px;
-  --font-heading: 18px;
-  --font-display: clamp(23px, 2.1vw, 30px);
-  --line-body: 1.5;
-  --line-heading: 1.3;
+  --font-heading: 17px;
+  --font-display: clamp(24px, 2vw, 28px);
+  --line-body: 1.55;
+  --line-heading: 1.35;
   --weight-normal: 400;
   --weight-medium: 600;
   --weight-strong: 700;
 
-  --canvas: #efedf6;
-  --surface: #faf9fd;
-  --surface-subtle: #f2f1f8;
-  --surface-hover: #f0edf9;
-  --surface-pressed: #e6e1f5;
-  --line: #d9d6e7;
-  --line-highlight: #ffffffde;
-  --stroke: #aeabc4;
-  --stroke-strong: #757190;
-  --text: #24243b;
-  --muted: #55546e;
-  --accent: #5143a3;
-  --accent-hover: #433486;
-  --accent-pressed: #37276f;
-  --accent-soft: #eae5fa;
-  --accent-line: #ab9cdb;
-  --accent-ink: #28204e;
-  --success-text: #17594b;
-  --success-bg: #e8f6ef;
-  --success-line: #a1ccbc;
-  --warning-text: #794620;
-  --warning-bg: #fff4e3;
-  --warning-line: #dfbf8e;
-  --danger-text: #972e50;
-  --danger-bg: #fcecf1;
-  --danger-line: #e5adc1;
+  --canvas: #f0eef8;
+  --surface: #f9f9fd;
+  --surface-subtle: #f1f1f8;
+  --surface-hover: #eeedf9;
+  --surface-pressed: #e3dff5;
+  --line: #daddea;
+  --line-highlight: rgb(255 255 255 / 90%);
+  --stroke: #b8bbce;
+  --stroke-strong: #81859f;
+  --text: #202331;
+  --muted: #5f6577;
+  --accent: #6759c7;
+  --accent-hover: #5043a3;
+  --accent-pressed: #403480;
+  --accent-soft: #ebe8fa;
+  --accent-line: #b4abdc;
+  --accent-ink: #302951;
+  --rh-aurora-blue: #bbd7ff;
+  --rh-aurora-purple: #ddd0ff;
+  --rh-aurora-mint: #d2eee8;
+  --rh-aurora-pink: #f5deeb;
+  --success-text: #226452;
+  --success-bg: #e5f4ee;
+  --success-line: #bbded0;
+  --warning-text: #7a511f;
+  --warning-bg: #fcf2df;
+  --warning-line: #e9d2a9;
+  --danger-text: #97334d;
+  --danger-bg: #fbeaf0;
+  --danger-line: #e9becb;
+  --danger-fill: #963956;
+  --danger-hover: #7d2b48;
+  --on-strong: #fff;
 
   --space-1: 4px;
   --space-2: 8px;
@@ -47,8 +54,9 @@
   --space-5: 20px;
   --space-6: 24px;
   --space-8: 32px;
-  --radius-control: 12px;
-  --radius-card: 22px;
+  --radius-control: 11px;
+  --radius-group: 15px;
+  --radius-card: 20px;
   --radius-dialog: 24px;
   --radius-pill: 999px;
   --control-small: 32px;
@@ -60,30 +68,31 @@
   --section-gap: var(--space-5);
   --action-gap: var(--space-2);
   --card-padding: var(--space-5);
-  --page-padding: clamp(var(--space-4), 2vw, var(--space-8));
+  --page-padding: var(--space-6);
   --motion-quick: 140ms;
   --motion-progress: 950ms;
   --ease-standard: cubic-bezier(.2, .7, .3, 1);
-  --mobile-breakpoint: 680px;
+  --mobile-breakpoint: 820px;
 
   --aurora-canvas:
-    radial-gradient(ellipse at 12% 1%, #ded7f375, transparent 46%),
-    radial-gradient(ellipse at 87% 2%, #d6e1fc85, transparent 48%),
-    radial-gradient(ellipse at 65% 100%, #e3d8fa81, transparent 52%);
+    radial-gradient(ellipse 65% 29rem at 88% -10rem, rgb(187 215 255 / 44%), transparent),
+    radial-gradient(ellipse 48% 28rem at 5% -13rem, rgb(221 208 255 / 52%), transparent);
   --aurora-panel:
-    radial-gradient(ellipse at 100% 0%, #dbe5fc 0%, transparent 64%),
-    radial-gradient(ellipse at 0% 0%, #ece1fa 0%, transparent 60%), #f9f7fd;
-  --raised-fill: linear-gradient(145deg, #fcfbfe, #f4f2fa);
-  --inset-fill: #eeedf6;
-  --accent-gradient: linear-gradient(115deg, #d8c7f7, #c4cdf6 65%, #b8d3f8);
-  --shadow-raised: 5px 7px 16px #52467719, -4px -4px 12px #ffffff86, inset 0 1px #fff;
-  --shadow-raised-small: 2px 3px 6px #4c426c19, inset 0 1px #fff;
-  --shadow-inset: inset 2px 2px 5px #55486e20, inset -2px -2px 5px #ffffff97;
-  --shadow-floating: 0 18px 44px #31284f37, 0 4px 10px #31284f21, inset 0 1px #fff;
-  --shadow-accent: 0 4px 10px #6855a42c, inset 0 1px #ffffffa8;
-  --overlay: #27233e55;
+    radial-gradient(ellipse at 96% -22%, rgb(187 215 255 / 48%), transparent 58%),
+    radial-gradient(ellipse at 1% 112%, rgb(221 208 255 / 45%), transparent 65%), var(--surface);
+  --raised-fill: linear-gradient(145deg, #fdfdff, #f6f5fb);
+  --inset-fill: #eeedf5;
+  --input-fill: #f4f4fa;
+  --accent-gradient: linear-gradient(110deg, var(--rh-aurora-purple), #cecff9 54%, var(--rh-aurora-blue));
+  --shadow-raised: 6px 6px 16px rgb(160 164 190 / 16%), -5px -5px 14px rgb(255 255 255 / 68%), inset 0 1px var(--line-highlight);
+  --shadow-raised-small: 2px 3px 6px rgb(108 107 151 / 12%), inset 0 1px var(--line-highlight);
+  --shadow-inset: inset 1px 2px 4px rgb(114 117 150 / 10%), inset -1px -1px 3px rgb(255 255 255 / 80%);
+  --shadow-floating: 8px 16px 44px rgb(67 64 101 / 20%), 0 3px 8px rgb(85 81 114 / 9%), inset 0 1px var(--line-highlight);
+  --shadow-accent: 2px 4px 9px rgb(121 113 181 / 22%), inset 0 1px rgb(255 255 255 / 68%);
+  --overlay: rgb(42 41 65 / 29%);
 
   font: var(--font-body)/var(--line-body) var(--font-family);
+  font-variant-numeric: tabular-nums;
   color: var(--text);
   background: var(--aurora-canvas), var(--canvas);
   background-attachment: fixed;
@@ -93,11 +102,9 @@
 [data-control-size="medium"] { --control-height: var(--control-medium); }
 [data-control-size="large"] { --control-height: var(--control-large); }
 
-/* Custom properties are not available inside native media/container conditions. */
 @media (max-width: 680px) {
   :root {
-    --control-height: var(--control-large);
-    --gap: var(--space-3);
+    --page-padding: var(--space-4);
     --section-gap: var(--space-4);
     --card-padding: var(--space-4);
   }

@@ -1,3 +1,4 @@
+import { FileText, Table2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, adminTopicPreview, textValue, type JsonObject } from './api'
 import { makeParams, ResultsTable, type PreviewSection } from './Preview'
@@ -6,8 +7,8 @@ import { type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
-import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
-import { VerifiedBudgetEffect, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
+import { ConclusionText, TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
+import { RuleBudgetPreview, VerifiedBudgetEffect, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
 
 type RenderedEffect = {
   title: string
@@ -17,16 +18,35 @@ type RenderedEffect = {
   verification?: VerifiedBudgetResult
 }
 
+export type RulePreviewView = 'data' | 'conclusions'
+
+type RowDecision = {
+  ruleId: string; ruleName?: string; field?: string; value?: unknown; operator?: string; threshold?: string
+  status: 'match' | 'no_match' | 'unknown'; label?: string
+}
+type RowConclusion = { evidence: JsonObject; decisions: RowDecision[]; style?: NonNullable<PreviewSection['rows'][number]['style']> }
+type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number; conclusions: RowConclusion[] }
+
 type PreviewResponse = {
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   sample: PreviewSection
+  sampleKind?: 'processed' | 'source'
+  rowResult?: RowResult
   sampleCount: number
   truncated: boolean
   scanLimited: boolean
 }
 
 type PublishedCard = { name: string; datasetId: string; refreshable?: boolean; card: Omit<PreviewResponse, 'sample'> | null }
+
+function unwrittenRowSummary({ rowResult, preview }: Pick<PreviewResponse, 'rowResult' | 'preview'>) {
+  if (!rowResult || preview?.verification || preview?.html?.trim() || preview?.notes?.length) return
+  const { sourceRowCount, resultRowCount, droppedRowCount } = rowResult
+  if (![sourceRowCount, resultRowCount, droppedRowCount].every(n => Number.isSafeInteger(n) && n >= 0) ||
+    sourceRowCount !== resultRowCount + droppedRowCount) return
+  return '本次样本 ' + sourceRowCount + ' 条，保留 ' + resultRowCount + ' 条，剔除 ' + droppedRowCount + ' 条。'
+}
 
 export function PublishedRulePreview({ path, version }: { path: string; version: number }) {
   const url = path + '/published-rule-preview?version=' + version
@@ -35,26 +55,30 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   if (result.error) return <PreviewProcessingNotice error={result.error} fallback="当前没有可展示的版本预览。" />
   const cards = result.data?.cards ?? []
   if (!cards.length || cards.every(item => item.card === null)) {
-    return <Empty>此版本尚未保存效果预览，可在规则配置的版本历史中补存。</Empty>
+    return <Empty>此版本尚未保存效果预览，可在规则配置的“版本”中打开对应版本的详情并补存。</Empty>
   }
-  return <div className="rule-preview-datasets topic-unit-results">{cards.map(({ name, card }, index) => <section key={index}>
-    {cards.length > 1 && card?.preview?.title !== name && <h4>{name}</h4>}
-    {card?.preview ? <EffectContent effect={card.preview} />
-      : card ? <Empty>{card.sampleCount ? '此版本暂无可展示的分析结论。' : '当前口径下没有符合条件的数据。'}</Empty>
-      : <Empty>此数据集暂未保存效果预览。</Empty>}
-  </section>)}</div>
+  return <div className="rule-preview-datasets topic-unit-results">{cards.map(({ name, card }, index) => {
+    const summary = card && unwrittenRowSummary(card)
+    return <section key={index}>
+      {cards.length > 1 && (summary || card?.preview?.title !== name) && <h4>{name}</h4>}
+      {summary ? <p>{summary}</p> : card?.preview ? <EffectContent effect={card.preview} />
+        : card ? <Empty>{card.sampleCount ? '此版本暂无可展示的分析结论。' : '当前口径下没有符合条件的数据。'}</Empty>
+        : <Empty>此数据集暂未保存效果预览。</Empty>}
+    </section>
+  })}</div>
 }
 
-export function DatasetRulePreview({ path, csrf, input, datasetId, name }: {
+export function DatasetRulePreview({ path, csrf, input, datasetId, name, view }: {
   path: string
   csrf: string
   input: string
   datasetId?: string
   name: string
+  view: RulePreviewView
 }) {
   const [response, setResponse] = useState<{ key: string; data: PreviewResponse } | { key: string; error: unknown }>()
   const previewInput = useMemo(() => JSON.parse(input), [input])
-  const requestKey = JSON.stringify([path, previewInput.drafts, previewInput.optimization, previewInput.sampleOnly, datasetId])
+  const requestKey = JSON.stringify([path, input, datasetId])
   const alreadyRendered = response?.key === requestKey && 'data' in response
 
   useEffect(() => {
@@ -77,35 +101,52 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name }: {
 
   if (response?.key !== requestKey) return <Loading label="效果预览渲染中" />
   if ('error' in response) return <PreviewProcessingNotice error={response.error} fallback="当前没有可展示的效果预览。" />
-  const { preview, fallback, sample, sampleCount, scanLimited, truncated } = response.data
-  const sampleTable = <ResultsTable section={sample} label={name + '的预览样本'} />
+  const data = response.data
   return <>
     <div className="preview-summary spaced" role="status">
-      <span>{sampleCount} 条样本</span>
-      {scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
-      {truncated && <Badge>还有样本</Badge>}
+      <span>{data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
+      {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
+      {data.truncated && <Badge>还有样本</Badge>}
     </div>
-    {fallback && <Guidance><p role="status">{fallback.mode === 'oracle-only'
-      ? '本次预览展示已复算的数据。' : '本次预览展示可读取的数据样本。'}</p></Guidance>}
-    {preview ? <EffectContent effect={preview}>
-      {!!preview.sampleRows.length && <small>样本行 {preview.sampleRows.join('、')}</small>}
-      {!preview.verification && <details><summary>查看参与预览的数据样本</summary>{sampleTable}</details>}
-    </EffectContent> : sampleCount > 0 ? <div className="rule-preview-result">
-      <p className="muted">数据样本</p>{sampleTable}
-    </div> : <Empty>当前参数下没有匹配数据。</Empty>}
+    {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
+    <RuleDatasetResult data={data} name={name} view={view} />
   </>
 }
 
-function EffectContent({ effect, children, heading: Heading = 'h4' }: {
+function RuleDatasetResult({ data, name, view }: { data: PreviewResponse; name: string; view: RulePreviewView }) {
+  const { preview, rowResult } = data
+  if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view={view} />
+  if (view === 'data') {
+    if (!data.sampleCount) return <Empty>{rowResult?.droppedRowCount
+      ? '本次样本经规则处理后没有保留记录。' : '当前参数下没有匹配数据。'}</Empty>
+    return <div className="rule-preview-result">
+      <p className="muted">{data.sampleKind === 'processed' ? '规则处理后的样本' : '来源数据样本'}</p>
+      <ResultsTable section={data.sample} label={name + '的预览样本'} />
+    </div>
+  }
+  if (!(rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
+  const summary = unwrittenRowSummary(data)
+  if (summary) return <p>{summary}</p>
+  if (!preview) return <Empty>本次只取得数据样本，暂无可展示的规则结论。</Empty>
+  return <>
+    {!rowResult && <p className="muted">基于来源样本的观察</p>}
+    <EffectContent effect={preview} showTitle={preview.title !== name}>
+      {!rowResult && Boolean(preview.sampleRows?.length) && <small>依据样本行 {preview.sampleRows.join('、')}</small>}
+    </EffectContent>
+  </>
+}
+
+function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = true }: {
   effect: RenderedEffect
   children?: ReactNode
   heading?: 'h3' | 'h4'
+  showTitle?: boolean
 }) {
   return <div className="rule-preview-result">
-    <Heading>{effect.title}</Heading>
+    {showTitle && <Heading>{effect.title}</Heading>}
     {effect.verification ? <VerifiedBudgetEffect verification={effect.verification} />
       : <div className="rule-preview-html" dangerouslySetInnerHTML={{ __html: effect.html }} />}
-    {!!effect.notes.length && <ul className="rule-flow-notes">{effect.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
+    {!!effect.notes?.length && <ul className="rule-flow-notes">{effect.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
     {children}
   </div>
 }
@@ -145,11 +186,16 @@ function TopicPreviewResults({ result, pending, selectedView, setView }: {
     {datasets.map((dataset, index) => <div className="topic-conclusion-dataset" key={index}>
       <h4>{dataset.name}</h4>
       {dataset.partial && <p className="muted">以下结论基于本次已核对的样本。</p>}
-      <ul>{dataset.conclusions?.map((conclusion, index) => <li key={index}>{conclusion.summary}</li>)}</ul>
+      <ul>{dataset.conclusions?.map((conclusion, index) => <li key={index}>
+        <ConclusionText text={conclusion.summary} parts={conclusion.summaryParts} />
+      </li>)}</ul>
     </div>)}
   </section>)
+  const highlightedSamples = (result.otherData ?? []).map(sample => ({
+    ...sample, rows: (sample.rows ?? []).filter(row => row.style?.row?.highlight || Object.values(row.style?.cells ?? {}).some(cell => cell.highlight)),
+  })).filter(sample => sample.rows.length > 0)
   const limited = Boolean(result.fallback || result.conclusionError)
-  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length)
+  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length || highlightedSamples.length)
   const hasData = Boolean(verified || result.otherData?.length)
   const view = selectedView ?? (pending || (limited && hasData && !hasConclusions) ? 'data' : 'conclusions')
   const limitedNotice = hasData && !hasConclusions ? '本次分析结论暂未完整生成，已保留可用数据。'
@@ -158,9 +204,9 @@ function TopicPreviewResults({ result, pending, selectedView, setView }: {
     <div className="topic-results-header">
       <nav className="topic-result-tabs" aria-label="预览输出">
         <Button aria-pressed={view === 'conclusions'}
-          onClick={() => setView('conclusions')}>分析结论</Button>
+          onClick={() => setView('conclusions')}><FileText size={16} aria-hidden="true" />分析结论</Button>
         <Button aria-pressed={view === 'data'}
-          onClick={() => setView('data')}>处理后数据</Button>
+          onClick={() => setView('data')}><Table2 size={16} aria-hidden="true" />处理后数据</Button>
       </nav>
       {pending && <Loading label="正在生成分析结论" />}
     </div>
@@ -168,11 +214,15 @@ function TopicPreviewResults({ result, pending, selectedView, setView }: {
     {view === 'conclusions' ? !pending && <section className="card-stack" aria-label="分析结论">
       {datasetsByUnit.size > 0 && <Badge tone="success">基于 Oracle 已复算的数据</Badge>}
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
-      {result.topicConclusion && unitConclusions.length > 0 ? <details>
-        <summary>查看单元结论依据</summary>
-        <div className="topic-report-sections spaced">{unitConclusions}</div>
-      </details> : unitConclusions.length > 0 && <div className="topic-report-sections">{unitConclusions}</div>}
+      {!result.topicConclusion && unitConclusions.length > 0 && <div className="topic-report-sections">{unitConclusions}</div>}
       {written && <EffectContent effect={written} heading="h3" />}
+      {highlightedSamples.map((sample, index) => <section className="topic-conclusion-unit" key={index}>
+        <div className="inline-heading">
+          <h3>{[sample.title, sample.name].filter(Boolean).join(' · ')}</h3>
+          <small>命中样式规则的样本</small>
+        </div>
+        <ResultsTable section={sample} label={sample.name + '的样式规则命中记录'} />
+      </section>)}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
     </section> : <section className="card-stack" aria-label="处理后数据">
       {verified && <VerifiedBudgetEffect verification={verified} />}
@@ -263,7 +313,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
       controller.abort()
     }
   }, [path, csrf, active, body, editorId, key, settled])
-  return <Card title="效果预览" actions={<>{backAction}{closeAction}</>}>
+  return <Card title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
     <div className="fields topic-preview-body">
       {!duplicate && !assetsUnavailable && definitions.length > 0 && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
         onChange={event => {
