@@ -46,9 +46,9 @@ class Client:
         self.caller = build_opener(ProxyHandler({}))
         self.csrf = None
 
-    def request(self, method, path, payload=None, *, status=200, error=None, token=None, key=None):
+    def request(self, method, path, payload=None, *, status=200, error=None, token=None, key=None, extra_headers=None, timeout=10):
         admin = path.startswith(ADMIN + "/")
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", **(extra_headers or {})}
         data = json.dumps(payload).encode() if payload is not None else None
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -60,7 +60,7 @@ class Client:
             headers["Idempotency-Key"] = key
         request = Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
-            response = (self.browser if admin else self.caller).open(request, timeout=10)
+            response = (self.browser if admin else self.caller).open(request, timeout=timeout)
         except HTTPError as exc:
             response = exc
         except URLError as exc:
@@ -78,7 +78,9 @@ class Client:
                 f"{method} {path} expected {status} {error or ''}, got {actual} {code or ''}"
                 f" (request {result.get('requestId', 'unknown')}): {problem.get('message', '')}"
                 f" {problem.get('details', '')}")
-        require(result.get("requestId"), f"{method} {path} includes a request ID")
+        id_field = "x-request-id" if "openapi" in result else "requestId"
+        require(result.get(id_field) and result[id_field] == response_headers.get("X-Request-ID"),
+                f"{method} {path} includes the request ID returned in the HTTP header")
         return result, response_headers
 
     def admin(self, method, path, payload=None, **kwargs):
@@ -293,30 +295,28 @@ def check_assistant(client, tenant, code, revision, config):
         "draftRevision": revision,
     }, status=201)
     path += "/" + context["contextId"]
-    form = {"config": config, "formRevision": 1}
-    request = Request(client.base_url + ADMIN + path + "/runs",
-                      data=json.dumps({"prompt": "把 P1 和 P2 都标为紧急，紧急程度列用红色", "form": form}).encode(),
-                      headers={"Accept": "text/event-stream", "Content-Type": "application/json",
-                               "Origin": client.base_url, "X-CSRF-Token": client.csrf}, method="POST")
-    with client.browser.open(request, timeout=10) as response:
-        require(response.headers.get_content_type() == "text/event-stream", "assistant streams events")
-        events = [line.splitlines() for line in response.read().decode().strip().split("\n\n")]
-    require([event[0] for event in events] == ["event: started", "event: text", "event: proposal", "event: done"],
-            "assistant produces an ordered result")
-    proposal = json.loads(events[2][1].removeprefix("data: "))
-    proposal_path = path + "/proposals/" + proposal["proposalId"]
-    trial = client.admin("POST", proposal_path + "/preview", {"form": form, "params": PARAMS})["preview"]
-    require(ticket_ids(trial["rows"]) == ["T100", "T101", "T106"]
-            and all(row["data"]["urgency"] == "high" and row["style"]["cells"]["urgency"]["highlight"] == "critical" for row in trial["rows"]),
-            "assistant preview reuses the same rule engine and applies both changes")
-    client.admin("POST", proposal_path + "/apply", {"form": {**form, "formRevision": 2}}, status=409,
-                 error="ASSISTANT_PROPOSAL_STALE")
-    proposed = client.admin("POST", proposal_path + "/apply", {"form": form})["config"]
-    require(proposed["logicRules"][0]["condition"]["operator"] == "in", "assistant can fill a validated configuration")
+    def ask(prompt):
+        request = Request(client.base_url + ADMIN + path + "/runs", data=json.dumps({"prompt": prompt}).encode(),
+                          headers={"Accept": "text/event-stream", "Content-Type": "application/json",
+                                   "Origin": client.base_url, "X-CSRF-Token": client.csrf}, method="POST")
+        with client.browser.open(request, timeout=25) as response:
+            require(response.headers.get_content_type() == "text/event-stream", "assistant returns scoped events")
+            events = [line.splitlines() for line in response.read().decode().strip().split("\n\n")]
+        require([event[0] for event in events] == ["event: started", "event: text", "event: done"],
+                "assistant returns read-only page information")
+        return json.loads(events[1][1].removeprefix("data: "))
+
+    status = ask("当前发布版本和草稿修订是什么？")
+    require(config["name"] in status["delta"] and f"草稿修订 {revision}" in status["delta"],
+            "answer comes from the saved object")
+    require(context["capabilities"] == ["explain"], "page assistant exposes a read-only capability")
+    freeform = ask("请把这个对象的规则全部改成 P2")
+    if freeform["source"] == "fallback":
+        require(config["name"] in freeform["delta"], "a missing model falls back to the actual page")
+    client.admin("POST", path + "/runs", {"prompt": "保存修改", "form": {"config": config}}, status=400, error="INVALID_REQUEST")
     saved = client.admin("GET", tenant + "/scenes/" + code)
-    require(saved["draftRevision"] == revision and saved["config"]["logicRules"][0]["condition"]["operator"] == "eq",
-            "assistant apply does not persist a draft")
-    print("PASS assistant context, streamed proposal, preview, apply and stale form rejection")
+    require(saved["draftRevision"] == revision, "questions cannot save an edited configuration")
+    print("PASS page assistant uses the readable saved revision")
 
 
 def check_ownership(client, other, scope, suffix):
@@ -364,8 +364,13 @@ def check_registered_result(client, tenant, suffix, user_id):
     fields = {field["columnName"]: field["fieldId"] for field in registration["fields"]}
     field_values = tenant + "/result-tables/" + reg_id + "/values?"
     ticket_values = field_values + urlencode({"fieldId": fields["ticket_id"]})
+    require(reg_id in result_tables(client, tenant), "the source owner inherits the registered scope")
+    unassigned = Client(client.base_url)
+    unassigned.login("secondary")
+    unassigned.admin("GET", ticket_values, status=404, error="RESOURCE_NOT_FOUND")
+    client.admin("DELETE", grant_path)
     client.admin("GET", ticket_values, status=404, error="RESOURCE_NOT_FOUND")
-    require(reg_id not in result_tables(client, tenant), "registered results are not offered before a data grant")
+    require(reg_id not in result_tables(client, tenant), "explicit revocation overrides source ownership")
     config = scene(reg_id, fields)
     try_preview = tenant + "/scenes/preview"
     client.admin("POST", try_preview, {"config": config, "params": PARAMS}, status=403, error="FORBIDDEN")

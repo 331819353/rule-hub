@@ -2,7 +2,7 @@
 
 本文约定管理端、外部规则与数据服务、AI 助手及内部 Pi Agent 的接口。首期范围及目标环境仍需确认的决策见产品需求。[待决事项](product-requirements.md#待决事项)
 
-[管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [对外服务接口](#对外服务接口) · [AI 助手接口](#ai-助手接口) · [Go 与 Pi 内部接口](#go-与-pi-agent-内部接口)
+[管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [对外服务接口](#对外服务接口) · [页面助手接口](#页面助手) · [Pi 服务配置](deployment-guide.md#规则与分析任务使用的-pi-agent-服务)
 
 ## 当前登录和主题 API
 
@@ -189,9 +189,15 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 数据库密码、手动填写的令牌或 API Key 和公共请求头仅写入，响应通过 `credentialConfigured`、`headersConfigured` 指示是否已配置。数据库连接参数改变时需重新提供密码。API 保留原 Base URL 和 `standard` 鉴权时，省略 `token` 表示沿用，从 `haier_iam` 切换到 `standard` 需要重新提供令牌或 API Key。保留原 Base URL 时，省略 `headers` 表示沿用，提交空对象可清空。更换 Base URL 时需重新填写所需令牌及公共请求头。修改连接配置会清空最近测试记录，已完成的连接测试会更新记录。
 
+### API Key 调用统计
+
+平台管理员通过 `GET /api/v1/admin/api-keys/metrics` 读取最近 24 小时的调用统计，通过 `GET /api/v1/admin/api-keys/{keyId}/metrics` 查看单个凭据。返回 `from`（含）、`to`（不含）和 `items`。每行按服务账号、内容范围和主题分组；同一账号使用多个凭据时，全局统计合并计数。旧凭据和没有绑定账号的主题或发现请求按 Key ID 分组。统计范围为平台可识别凭据的已记录请求。
+
+`calls` 统计总次数，`successPercent` 为 HTTP 2xx 次数占比（0 至 100）。`p95Ms` 为已记录耗时的离散第 95 百分位毫秒数。`timeouts` 计入 HTTP 408 和 504，`rateLimited` 计入 HTTP 429，含分钟配额和并发配额。
+
 ### 结果表和 API 结果登记
 
-正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。PostgreSQL 和 Oracle 使用回环连接。MySQL 与 StarRocks 支持回环或 `RULEHUB_DATABASE_TARGETS` 中获准的 TLS 连接，结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
+正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。四种数据库均支持回环连接和 `RULEHUB_DATABASE_TARGETS` 明确批准的 TLS 主机与端口，Oracle 使用 TCPS。目录、登记、字段取值与结果查询使用同一目标授权。MySQL 和 StarRocks 的结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
@@ -210,7 +216,7 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 HTTP API 发起 GET 请求，使用已保存的免鉴权或请求头鉴权连接，接口 Origin 须在 `RULEHUB_ALLOWED_API_ORIGINS` 里获准。`api.path` 相对来源 Base URL，留空读取 Base URL。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。可空字段缺省时视作空值。`api.sortKeyColumnNames` 按顺序指定唯一且非空的键字段。
 
-游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复、字段类型不符或排序键重复时返回配置错误。每次读取上限为 100 页、50,000 条来源记录和 16 MiB 响应体。统计、规则以及调用方参数的对源端筛选在平台完成。 [数据源接入与联调](product-requirements.md#待决事项)
+游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复、字段类型不符或排序键重复时返回配置错误。登记、发布契约校验以及完整加工查询一直读到末页，单页响应上限为 16 MiB，整个读取受超时约束。其他使用交互式读取的 API 明细和预览保留每次 100 页、50,000 条来源记录和总计 16 MiB 的预算。统计、规则以及调用方参数的筛选在平台完成。[数据源接入与联调](product-requirements.md#待决事项)
 
 ### 成员、邀请与调用授权
 
@@ -274,8 +280,8 @@ X-CSRF-Token: <session-token>
 | `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
 | `DELETE /{resource}/{code}` | 租户管理员删除场景、主题或服务。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT`。已删除对象不出现在管理列表，原编码保留以防版本引用指向其他对象 |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。比较后整体保存，返回新 `draftRevision` 和配置诊断 |
-| `POST /{resource}/{code}/validate` | `{draftRevision,config?}`。对保存草稿或当前编辑内容执行发布前配置校验，成功返回 `{issues,dependencies}`，存在阻塞问题时返回 `422` 和完整诊断 |
-| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote}`，须带 `Idempotency-Key`。成功返回新版本及更新后的 `currentVersion` |
+| `POST /{resource}/{code}/validate` | `{draftRevision,config?}`。对保存草稿或当前编辑内容执行发布前配置校验，成功返回 `{issues,dependencies}`，规则配置另返回 `executionPlan.datasets`。存在配置或编译阻塞时返回 `422` 和诊断 |
+| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。`changeNote` 为可选的版本变更说明。成功返回新版本及更新后的 `currentVersion` |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照。含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`，各可取正整数版本号或 `draft`，草稿比较响应带对应 `draftRevision`。返回结构化增删改、顺序变化和引用影响 |
 | `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged`、跟随影响 `affected` 和兼容性状态 `blocked` |
@@ -288,6 +294,8 @@ X-CSRF-Token: <session-token>
 | `POST /{rule-services,data-services}/{serviceCode}/{disable,enable}` | 按当前状态启停服务，发布快照及指针继续保留。重新启用前校验当前发布版本和依赖 |
 | `GET /call-logs` | 按 `requestId`、`serviceType`、`serviceCode`、`callerId`、`errorCode` 和时间区间筛选，返回版本、章节、耗时、行数、状态和错误码 |
 | `GET /audit-logs` | 按 `requestId`、对象、操作者、操作和时间区间筛选，查询登记、发布、恢复、下线、授权、租户及成员变更记录 |
+
+管理端的 `GET /api/v1/admin/catalog/versions` 返回当前用户可见的发布记录。新版本保存发版人的用户 ID（`publishedBy`）、登录账号（`publishedByAccount`）和当时的显示名称（`publishedByName`，可为空）。主题自动产生的服务版本沿用该次主题发布的发版人。旧记录优先读取版本上的用户 ID，缺失时可由该版本的发布幂等记录确认唯一操作者。平台管理的「版本」页优先显示姓名，其次显示账号、用户 ID。若管理员的本地账号后来迁入 IAM，旧记录只确认用户 ID 时，另以 `publisherCurrentBinding` 标明当前绑定。没有可核对的操作者时显示「历史记录未留存」。
 
 新草稿的 `draftRevision` 从 1 开始。未发布对象的 `currentVersion` 和首次发布的 `expectedCurrentVersion` 均为 `null`。发布版本从 1 开始递增，版本状态为 `current`、`historical` 或 `retired`。草稿可保存结构正确且获准编辑的未完成配置并返回诊断。预览和发布使用各自的完整校验。查看和比较按当前权限返回配置；当调用者无权完整读取或维护待整体写入的配置时，响应不提供相应编辑能力，写入返回 `403 FORBIDDEN`。服务端拒绝把脱敏省略项当作删除。
 
@@ -328,7 +336,7 @@ X-CSRF-Token: <session-token>
 | --- | --- |
 | `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、`name`、`sourceId`、`tableId` 和可选的 `filter`。结果表须属于指定数据源，并校验当前授权 |
-| `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。每个数据集须有绑定或列入 `excludedDatasetIds`。历史单表配置用空字符串表示数据集 |
+| `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。字段关联决定适用范围。新增数据集或删除其最后一条关联时，该参数自动不适用于该数据集，无需填写排除清单。所有数据集均无关联时，单元仍可保存和发布，主题自动推导时跳过该参数。历史 `excludedDatasetIds` 继续兼容，同一数据集同时被排除和绑定会返回校验错误。历史单表配置用空字符串表示数据集 |
 | `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |
 
 存在 `datasets` 时以其为准。省略该字段的旧配置沿用 `dataScope`。数据集的 `filter` 可用 `all` 和 `any` 递归分组。叶子使用 `fieldId` 与 `operator`，并按运算符选择常量 `value`、同一数据集内的同类型字段 `rightFieldId` 或旧有参数绑定的 `parameter`。`isNull` 省略比较值，`in` 传同类型常量数组。管理台的「数据范围」可维护数据集和筛选条件，旧配置中的 `parameterBindings` 和 `parameterConstraints` 可继续由已有调用使用。
@@ -341,7 +349,7 @@ X-CSRF-Token: <session-token>
 
 文本参数关联文本字段时，可直接选择 `in`（属于清单）或 `notIn`（不属于清单）。任一关联启用多选后，该参数在当前发布主题中使用 `shape: "list"`，可传 JSON 数组或逗号分隔文本。同一参数的等于关联匹配清单中的任意一项，不等于关联排除清单中的每一项。保留单值比较的参数仍把包含逗号的文本当作一个值。共享的多选参数应传数组或为含逗号的清单项添加 CSV 双引号。
 
-`weight` 是 0 至 100 的整数。逻辑规则类型支持 `number_format`、`trend`、`actual_vs_plan`、`unit`、`description`、`comparison`、`aggregation`、`anomaly`、`other`。样式规则支持 `font`、`color`、`layout`、`typography`、`chart`、`highlight`、`other`。处理前后示例由编辑者编写，应用效果预览执行结构化规则。
+`weight` 是 0 至 100 的整数。管理台按逻辑、样式分别展示优先顺序，读取旧配置时按权重降序排列，同权重保持原顺序。用户编辑或复用一组规则后，该组以显示顺序保存，各项使用相同的兼容值 50。逻辑规则类型支持 `number_format`、`trend`、`actual_vs_plan`、`unit`、`description`、`comparison`、`aggregation`、`anomaly`、`other`。样式规则支持 `font`、`color`、`layout`、`typography`、`chart`、`highlight`、`other`。管理台编辑规则指令时保留配置中已有的样例。数值条件的发布校验会执行规则中已有的 `testCases`。
 
 ### 分析主题配置与附件
 
@@ -352,7 +360,7 @@ X-CSRF-Token: <session-token>
 | `designAttachments[]` | 可选的附件列表，每项包含服务端分配的 `attachmentId`、文件名 `name` 和字节数 `size` |
 | `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
-| `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键 |
+| `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键。显式选中的参数在所有引用单元均无绑定时，主题校验返回错误 |
 | `outputs` | `rules`、`conclusions` 和 `data` 分别启用规则、结论和数据输出。规则范围根据已发布校验包的脚本依赖生成。结论和数据使用各单元校验包要求的字段。已有显式 `ruleSections` 继续使用其规则公开范围 |
 
 检索字段映射包含 `sectionCode`、`datasetId`、`fieldId`、`operator` 和 `transform`。一个参数可以映射多个数据集。条件与对应数据集的既有范围条件合并。日期支持按 `YYYYMMDD`、`YYYY-MM-DD` 或 `YYYY/MM/DD` 接收，映射时可使用这三种格式匹配文本字段，或用 `dateAsInteger` 匹配整数、`identity` 匹配日期、`dayTimestamp` 按自然日匹配时间戳。`dayTimestamp` 默认使用 `Asia/Shanghai`，历史版本显式保存的时区继续用于计算边界。统一文本参数在文本字段上支持等于、不等于、属于清单和不属于清单。
@@ -386,9 +394,9 @@ X-CSRF-Token: <session-token>
 | 路径 | 请求与结果 |
 | --- | --- |
 | `POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。旧草稿允许省略 `summary`。 |
-| `POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`。草稿指纹须匹配，指定的数据集须无待确认冲突。平台读取授权范围内的前 50 条样本。符合 Oracle 预实差口径的数据返回结构化的 `preview.verification`，其余数据沿用校验后的 HTML `span` 片段。无匹配数据时返回 `preview: null`，并保留 `sample`。 |
+| `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。预算结果在 `preview.verification.datasets[]` 返回 Oracle 复算分组及依据这些分组形成的 `conclusions`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
-| `POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。供规则配置的版本历史补存卡片，需单元编辑权限和相应数据授权。已保存的卡片直接返回。响应包含效果正文和样本统计。 |
+| `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
 
 主题管理页可发送 `Accept: application/x-ndjson` 提前读取数据。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices,otherData}}`，其中 Oracle 数据已通过复算和权限复查。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
@@ -407,6 +415,8 @@ Oracle 预实差复算适用于登记并展示统计日期或月份、渠道名�
 | `POST /scenes/preview` | 场景尚未保存时使用 `{config,params,limit?,datasetId?}`。需要创建场景及使用数据范围的权限 |
 | `POST /topics/{topicCode}/preview` | 同分析单元预览的版本选择方式，另可传 `sectionCode` 只预览指定单元。使用每个单元明确引用的发布版本 |
 | `POST /topics/preview` | 分析主题尚未保存时使用 `{config,params,limit?,sectionCode?}` |
+
+分析单元详情在新建、草稿和发布版本预览请求中传入 `sourceRows: true`，按数据集固定筛选、参数和当前组织及字段授权返回源表物理列与数据行，跳过派生列、展示列配置及行级规则。省略此字段的调用继续返回按结构化规则处理的结果。
 
 场景预览每次选择一个数据集。`datasetId` 省略时，新配置使用 `datasets` 的第一项，旧配置沿用 `dataScope`。传入 `datasetId` 时，响应的 `source.datasetId` 标明所选数据集。旧版主题 `/preview` 接口可通过 `sectionCode` 指定单元。
 
@@ -540,13 +550,17 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 | 输出 | 路径 | 返回 |
 | --- | --- | --- |
 | 处理后数据 | `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/data` | 数据处理 Skill 将已校验的分组转为 `records`，包含期间、渠道、净收入、预算、差额和达成率。金额和百分比为定点十进制字符串，计量单位在 `units` 声明 |
-| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 按单元设计生成 `conclusions:[{kind,summary,evidence}]`，再按主题设计合成 `topicConclusion` |
+| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 预算模板按单元设计生成含 `kind`、`summary` 和 `evidence` 的结论，可按主题设计合成 `topicConclusion`。逐行规则返回各行的证据和判定 |
 
 发送 `{params,sectionCode?}`。两类服务独立发布和订阅，共用所绑定的校验包。发布时固定 `dataSkill`，结论服务也固定 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织校验记录的展示顺序并更新 `views`。结论服务先按各单元设计生成单元结论，再以这些结论和本次已复算数据作为依据，按主题设计重新组织内容和形式。
 
-成功响应包含 `outputType`、`skills`、`serviceVersion`、`topicVersion`、`complete`、`sourceRowCount`、`queriedAt` 和 `sections`。章节包含实际 `ruleVersion` 和 `analysisUnitVersion`，数据集包含 `scriptSha256` 和 `verification`。设计思路原文只传给内部 Skill。金额与匹配范围由校验包及 Oracle 核对。`complete: true` 表示所有匹配来源记录均参与了计算与校验。每次最多处理 1,000 条匹配记录。超限返回 `RESULT_INCOMPLETE`。无匹配记录的响应包含空结果和 `verification: "no_data"`。
+成功响应包含 `outputType`、`skills`、`serviceVersion`、`topicVersion`、`complete`、`sourceRowCount`、`queriedAt` 和 `sections`。章节包含实际 `ruleVersion` 和 `analysisUnitVersion`。逐行规则返回 `planSha256`，预算模板返回 `scriptSha256`。服务分批处理获准组织中满足查询条件的全部记录，跨章节和数据集累计来源行数。原生规则或文本规则剔除的行计入来源行数。只有读完来源并完成规则校验和权限复核才返回 `complete: true`。源端返回错误、读数超时或权限失效时整次查询失败。无匹配记录时返回空结果及 `verification: "no_data"`。
 
-有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。预览支持在同一结果内切换结论与数据。
+逐行结果按登记的稳定键排列。预算模板在每一批按源键与 Oracle 核对，在整个数据集上累计金额和条数后计算达成率、排名和趋势。一次请求返回完整 JSON，大量逐行证据需要相应的传输与结果存储空间。同步和异步请求使用相同的完整校验规则。多个数据集分别读取其查询时可见的数据。
+
+有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。预览支持在同一结果内切换结论与数据。结构化样式规则命中的样本在「分析结论」中按原有行或单元格高亮展示。
+
+预算模板启用达标配色时，单元结论可附 `summaryParts`，各片段含 `text`，可附 `tone`、`field` 和 `evidenceId`。主题结论可附 `styledText`，其键为指向报告正文的 JSON Pointer，例如 `/sections/0/items/0` 或 `/sections/0/rows/2/1`，值为同形片段数组。片段文本按顺序拼接即原文。配色来自已核对的差额、达标状态或有定义的达成率，差额为负时为 `below`（红），达到或超过预算时为 `met`（绿）。预算为零时达成率无配色。调用方可直接读取 `summary` 和主题正文字符串。
 
 可恢复的规则处理问题由平台在当前请求时限内自动重试。结论服务可用 `fallback.mode: "verified-summary"` 表示已返回核对后的单元摘要。数据服务可用 `fallback.mode: "default-layout"` 表示已按默认顺序返回核对后的数据。`complete` 仍表示来源记录的计算和校验覆盖范围。
 
@@ -649,171 +663,78 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 }
 ```
 
-## AI 助手接口
+## 页面助手
 
-### 页面上下文与授权
+已保存的分析单元、规则配置、分析主题提供只读页面助手。上下文以服务端已保存的配置和当前账号权限为依据。新建表单及未保存的浏览器编辑可在保存后查询。数据源凭据、物理连接、业务样本不进入本功能。
 
-管理端助手接口位于 `/api/v1/admin/tenants/{tenantId}/assistant`。下表路径相对于该前缀。所有请求使用管理端同源会话及 `X-CSRF-Token`。普通响应使用管理端的 `{requestId,data}` 或 `{requestId,error}` 信封。Go 从会话识别用户，每次操作复查租户、成员、对象、数据权限及相关配置修订。
+| 操作 | 请求和返回 |
+| --- | --- |
+| 打开对象页面 | `POST /api/v1/admin/records/{scope}/assistant/contexts`，传 `pageInstanceId`、`page:{kind,mode,resourceCode}` 和 `draftRevision`。返回 `contextId`、页名、可问项目和只读能力 `explain`。 |
+| 回答页面问题 | `POST …/contexts/{contextId}/runs`，请求为 `{"prompt":"当前配置包含哪些内容？"}`。SSE 事件顺序为 `started`、`text` 和 `done`。文本事件含 `source`、`delta` 和上下文标识。 |
 
-| 方法与相对路径 | 输入 | 成功结果 |
-| --- | --- | --- |
-| `POST /contexts` | 页面实例、页面标识及当前已保存草稿修订（如适用） | `201`，上下文、页面描述、已授权能力和快捷操作 |
-| `POST /contexts/{contextId}/runs` | 提示词、当前表单快照（如适用） | `200`，本轮 SSE 事件 |
-| `POST /contexts/{contextId}/runs/{runId}/cancel` | `{}` | `200`，取消后的或已有的终态 |
-| `POST /contexts/{contextId}/proposals/{proposalId}/revise` | 当前表单快照、调整后的整组结构化变更 | `200`，经完整校验的新建议 |
-| `POST /contexts/{contextId}/proposals/{proposalId}/preview` | 当前表单快照、`params`、可选 `limit` | `200`，带建议标识的场景预览 |
-| `POST /contexts/{contextId}/proposals/{proposalId}/apply` | 当前表单快照 | `200`，校验后可原子填入的配置及变更清单 |
+上下文绑定租户、会话、用户和打开的对象，有效期 30 分钟。每次回答都检查资源、配置及当前修订的读取权限。版本、数据集、规则数量和主题输出等说明从当前服务端状态生成。快捷问题可直接答复。开放问题可由 Pi 从服务端提供的事实中选择依据，服务端按返回的标识输出已有说明；模型不可用时返回页面配置摘要。模型没有读取其他页面、生成变更或保存草稿的工具。
 
-以下为 `contexts` 的请求与返回示例。
+## Agent 主题订阅
+
+管理员在「平台管理 → API Key」按主题选择已发布的规则、数据和结论输出。新签发的凭据默认有效 30 天，可在 90 天内指定到期时间。新建专用服务账号时，仅复制该主题使用的结果表在签发时的所有者数据授权。管理员可在「资产管理 → 结果表 → 数据授权」按服务账号调整组织范围、可计算字段和可返回字段。绑定已有账号时，凭据的输出范围与账号实时订阅取交集。同一账号可签发多把凭据进行轮换。停用账号、收回订阅或撤销凭据会影响下一次调用与执行结果重取。
+
+`POST /api/v1/admin/api-keys` 接受如下签发结构。省略 `callerId` 创建独立账号，省略 `outputTypes` 订阅签发时已发布的输出。旧凭据维持原有效期和主题所有者数据权限，可在列表中识别并分批换发。
 
 ```json
 {
-  "pageInstanceId": "page-ticket-list-01",
-  "page": {"kind":"scene","mode":"edit","resourceCode":"ticket_list","tab":"logic"},
-  "draftRevision": 7
+  "name": "库存助手",
+  "topics": [
+    {"code": "inventory", "scope": "tenant_local_a", "outputTypes": ["conclusions"], "callerId": "caller_example"}
+  ]
 }
 ```
 
-| 字段 | 含义 |
+| Agent 操作 | 请求 |
 | --- | --- |
-| `pageInstanceId` | React 为当前页面实例生成的标识。浏览器各标签页有独立标识 |
-| `page.kind` | `dataSource`、`scene`、`topic`、`ruleService`、`dataService`、`version`、`tenant` 或 `user`。规则服务与数据服务分别解析各自的编码空间 |
-| `page.mode` | `list`、`create`、`view` 或 `edit`。场景、主题及服务详情使用 `resourceCode`，数据源详情使用 `sourceId`。固定查看某次发布时可带 `version` |
-| `page.tab` | 可选页签。场景支持 `overview`、`scope`、`logic`、`style`、`preview` 和 `versions`，与[产品设计](product-design.md)一致 |
-| `draftRevision` | 编辑已保存业务草稿时由管理端读取得到。新建表单、列表或查看发布快照时省略 |
+| 发现凭据可以使用的主题和各输出版本 | `GET /api/v1/topics` |
+| 获取授权输出的 OpenAPI 3.1 定义 | `GET /api/v1/topics/{topicCode}/openapi.json` |
+| 获取数据或结论的参数定义 | `GET /api/v1/topics/{topicCode}/{data或conclusions}/parameters` |
+| 列举规则、获取规则定义 | `GET …/rules`、`POST …/rules/{sceneCode}` |
+| 查询数据或结论 | `POST …/data`、`POST …/conclusions` |
+| 查询异步任务状态 | `GET …/jobs/{jobId}` |
+| 重新取得已完成的调用结果 | `GET …/executions/{executionId}` |
 
-```json
-{
-  "requestId":"req-context-01",
-  "data":{
-    "contextId":"ctx-ticket-list-01",
-    "pageTitle":"工单明细 · 逻辑规则",
-    "capabilities":["explain","proposeSceneChanges","previewSceneProposal","applyProposal"],
-    "quickActions":[{"label":"调整紧急工单规则","prompt":"帮我检查紧急程度规则"}]
-  }
-}
+所有请求接受 `X-API-Key` 或 Bearer 凭据。省略 `serviceVersion` 或传入 `latest` 读取当前版本。首次发现服务后，可用各输出的版本号调用对应的参数、规则、数据和结论接口。历史服务版本保留至显式退役。默认专用账号的读取起点为签发时的版本，指定版本的账号订阅还须满足自身的版本范围。关闭输出、冻结空间、退役依赖或撤回相应授权可立即中止读取。规则列表和明细查询续页沿用原游标、原参数与分页范围，游标有效一小时。明细的 `page.datasetId`、加工数据和结论的 `sectionCode` 与 `datasetId` 可指定读取范围。源数据取查询时可见的记录。
+
+仓库中的 `sdk/rulehub.py` 使用 Python 标准库。将模块所在目录加入 Python 导入路径，从环境变量读取凭据。
+
+```python
+import os
+from rulehub import RuleHub, RuleHubError
+
+client = RuleHub(os.environ["RULEHUB_URL"], os.environ["RULEHUB_API_KEY"])
+topic = client.topic("inventory")
+try:
+    definitions = topic.parameters("conclusions")
+    response = topic.query("conclusions", params={})
+    saved = topic.execution(response["executionId"])
+except RuleHubError as exc:
+    print(exc.status, exc.code, exc.request_id)
 ```
 
-| 页面与权限 | 返回的能力 |
-| --- | --- |
-| 有权查看的页面 | `explain`，按页面和权限提供配置解释及使用指引 |
-| 租户管理员新建或编辑数据源 | 获准编辑时提供 `proposeDataSourceChanges`、`applyProposal`，允许填写名称。新建时还可建议用连接器类型筛选已获准的数据集 |
-| 场景新建或编辑且有对应权限 | `proposeSceneChanges`、`applyProposal`。具备场景预览权限时额外返回 `previewSceneProposal`，目标源表的数据权限在建议生成和执行时复查 |
-| 主题、服务、版本、租户、用户页面及只读查看 | `explain`。场景的 `versions` 页签及历史快照详情也仅提供解释。入口指引依照用户实际可访问的页面和操作 |
+对于耗时的数据或结论查询，请求头 `Prefer: respond-async` 将返回 HTTP 202 和任务状态的 `Location`。SDK 的 `topic.query("data", params={}, respond_async=True)` 返回任务，重试同一次提交时可复用 `idempotency_key`。使用 `topic.job(job["jobId"])` 读取状态。状态为 `queued`、`running`、`succeeded` 或 `failed`。成功后用 `executionId` 重取结果。
 
-`contextId` 由 Go 签发并绑定会话、平台用户、租户、页面实例、资源、模式和页签。运行、建议的读取和使用均继承该绑定。旧页离开时 React 停止运行并移除原页的建议操作。切换租户时清除该面板的旧内容，并解析新上下文。上下文重复解析适用于页面、页签、对象、查看版本、编辑模式或草稿修订变化。一个上下文同一时间只允许一轮活动运行。
+执行回执的 `releaseEvidence.inputSha256` 标识此次调用的主题、服务、操作、实际执行版本和请求参数。同一版本和相同参数的同步、异步调用得到相同摘要。`sourceDataPolicy: queryTime` 表示执行读取当时的业务数据；独立重跑可能遇到源数据变化。按执行 ID 重取可获得当时保存的结果。
 
-### 生成、取消与事件流
+### 规则发布与逐行判定
 
-创建运行的请求结构如下。编辑已有场景时，`form.config` 为当前未保存的完整场景配置，由 Go 再次校验、筛选并提取本轮需要的字段。新建时可提交尚待补齐的表单。数据源表单仅提交 `name` 和 `connectorType`。React 在表单每次编辑时递增 `formRevision`，并即时停用旧建议的操作。Go 对照上下文绑定的 `draftRevision` 校验当前持久化草稿。只读解释和列表协助可省略 `form`。[开发文档](development-guide.md)
+在规则配置的资源路径提交 `POST …/rule-configurations/{code}/execution-plan`，请求体为 `{"config": 当前规则配置}`。服务端从已绑定的分析单元加载数据集和字段，逐项返回 `datasets[].contract`、字段映射、执行步骤及通过的样例。调用方也可以通过 `POST …/rule-configurations/{code}/validate` 校验指定修订的已保存草稿，响应的 `executionPlan.datasets` 与草稿预检采用相同编译和授权检查。两个预检仅读取配置和元数据。字段无法匹配、存在未支持的条款或验收样例失败时，返回 HTTP 422，并标明出错的数据集和规则位置。在规则配置页面点击「发布版本」会打开确认弹窗。用户可填写变更说明。确认后，页面调用一次 `POST …/rule-configurations/{code}/publish`，请求体携带指定修订、预期版本和变更说明，请求头携带幂等键。服务端完成配置、授权、编译和样例校验，预算规则还会用业务样本和 Oracle 独立复算，全部通过后写入新版本。响应中 `version` 表示本次发布的版本，`currentVersion` 表示当前发布指针。
 
-```json
-{
-  "prompt":"帮我补充这个数据源的名称和类型",
-  "form":{"formRevision":2,"config":{"name":"工单分析数据源","connectorType":"postgresql"}}
-}
-```
+`row-decisions-v1` 支持以可见数值列的字段标识、别名或显示名比较定值，六种关系为小于、小于等于、大于、大于等于、等于和不等于。例如「当 可售天数 小于 7 时，标记为 库存风险」和「当 净收入 小于 0 时，剔除该行」。按权重从高到低执行，同权重保留草稿顺序。匹配剔除条件的记录从输出移除。其余记录对每个执行到的条件返回 `match`、`no_match` 或 `unknown`；空值为 `unknown` 并带有 `missing_value`。数值比较保持十进制精度。每条数值规则自动校验阈值上下、等值和空值，也可通过 `agentLogicRules[].testCases` 添加业务样例，例如 `{"input":"6.99","expected":"match"}`。启用的自由文本须完整匹配该数据集支持的规则句型。无法验证的附加条件或样式会使校验或发布返回 HTTP 422，停用的指令不参与编译。
 
-Go 在写入流响应前完成身份、上下文、权限和请求结构校验。成功流使用 `Content-Type: text/event-stream` 与 `Cache-Control: no-store`。React 通过支持读取响应流的请求发送 POST。代理须及时转发流，连接空闲时可发 SSE 注释作为心跳。Go 为每个事件附加 `requestId`、`contextId`、`runId` 和本轮递增序号 `seq`。公共字段及各事件的附加字段统一放在 SSE `data:` 行 JSON 对象顶层。`started` 是首个事件。`done` 是唯一终态事件，状态为 `completed`、`failed` 或 `cancelled`。错误状态下先发 `error` 再发 `done`，送达以前端连接仍存活为条件。
+在符合 Oracle 预算字段契约的数据集上，「统计前剔除负收入的退货记录，再按渠道汇总。」会先剔除负收入，再将留下的同一批源记录交给脚本和 Oracle 独立复算。金额缺失或格式异常时，预算计算返回错误。预算数据集支持已验证的渠道预算模板和达标配色样式，例如「达标用绿色，未达标用红色」。新发布版本记录验证过的配色，已有 `oracle-budget-v1` 发布沿用该版本脚本中保存的 `gapColors`。
 
-| 事件 | 公共字段之外的 `data` 字段 |
-| --- | --- |
-| `started` | `formRevision`（如有） |
-| `text` | `delta`，已筛选的用户可见文本片段 |
-| `progress` | `tool`、`state`（`running`、`completed` 或 `failed`） |
-| `proposal` | `proposalId`、`formRevision`、`draftRevision`（如有）、`changes`、`operations` 和 `canPreview`。仅包含当前用户经授权可见的信息 |
-| `error` | `code`、`message`、可选 `field` |
-| `done` | `state` |
+分析单元已启用的原生条件—动作规则与派生字段也可独立发布。逐行契约将其冻结在 `plan.structured` 中，先执行原生逻辑和样式，再执行文本阈值步骤。对外服务重新核验计划所依赖的物理字段授权，并按公开列投影返回派生值、样式及命中规则。
 
-```text
-event: started
-data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":1,"formRevision":12}
+逐行数据包含 `records[].data` 和 `records[].decisions`。结论包含 `conclusions[].evidence` 和 `conclusions[].decisions`。命中结构化样式时，结论可附 `style.row.highlight` 或按公开字段别名组织的 `style.cells[别名].highlight`，取值为 `info`、`warning` 或 `critical`。两类输出引用同一 `planSha256`。证据包含规则所用字段及已公开的可见排序键。每个判定给出规则标识、实际值、条件、阈值及命中标签。请求 `{"params":{},"sectionCode":"stock","datasetId":"mysql"}` 可仅读取一个数据集。省略两项时读取服务声明的完整范围。选择单个数据集时仍复核它的完整授权和全部匹配记录。
 
-event: text
-data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":2,"delta":"找到两条相关规则。"}
+### 通过 MCP 使用主题服务
 
-event: done
-data: {"requestId":"req-ai-01","contextId":"ctx-ticket-list-01","runId":"run-01","seq":3,"state":"completed"}
-```
+`sdk/mcp_server.py` 通过标准输入输出提供只读工具。用 Python 3.10 或以上的独立环境执行 `python -m pip install -r sdk/requirements-mcp.txt`。在 MCP 客户端中，将 `command` 设为环境的 Python 解释器绝对路径，`args` 设为包含 `sdk/mcp_server.py` 绝对路径的数组。通过该进程的环境设置 `RULEHUB_URL` 和 `RULEHUB_API_KEY`。凭据由适配器持有，工具参数无需传入凭据。
 
-收到取消请求或检测到流断开时，Go 将仍在运行的轮次标为取消并停止接受其后续工具和输出，通知 Pi 中断执行。取消响应的 `data` 为 `{runId,state}`，重复取消返回已有终态。前端只处理与当前上下文及当前运行标识匹配的事件。关闭面板或离开页面时，前端停止读取旧流。取消或失败的运行产生的建议失效。流断连且未收到终态时，前端可重新发起一轮，重新计算上下文权限。
-
-### 建议、试跑与应用
-
-建议操作以结构化变更表示。Go 检查操作和页面能力、对象范围、字段授权、引用有效性及规则约束，将整组操作应用到当前表单的临时副本，再生成批准的差异。修改规则以 `ruleId` 定位，保留省略的属性。新建规则复用表单添加规则的标识分配约定，确认建议时记录分配结果，试跑及应用使用同一组标识。试跑和应用对整组操作校验。发现非法字段、冲突或失效引用时返回可定位的问题，保留现有表单。
-
-| 操作 `type` | 允许的字段 |
-| --- | --- |
-| `updateDataSourceDetails` | `name`。新建表单可选 `connectorType` 以筛选已批准的数据集，实际登记以用户选择的 `datasetId` 解析固定目标和连接器 |
-| `updateSceneDetails` | `name`、`description`、`analysisNotes`、`tags` |
-| `updateSceneDataScope` | `dataScope`、`parameterBindings`，按场景配置结构。结果登记和字段须在当前授权范围内 |
-| `setSceneColumns` | `columns`，按场景配置结构 |
-| `addDerivedField` | `derivedField`，按场景配置结构，新增标识须在当前场景唯一。后续操作可以引用此次声明的字段 |
-| `addLogicRule`、`addStyleRule` | `rule`，包含 `name`、`enabled`、`order`、`condition`、`action` |
-| `updateLogicRule`、`updateStyleRule` | `ruleId` 和待修改的 `name`、`enabled`、`order`、`condition` 或 `action` |
-
-建议卡片的 `changes` 显示 Go 生成的差异，每项含 `path`、`label`、`before` 和 `after`。`path` 为指向配置项的 JSON Pointer，规则应用仍按 `ruleId` 定位。Go 绑定建议、所属运行、当前页面、表单修订、已保存草稿修订及规范化表单内容。建议随适用上下文失效、运行失败或取消、关联权限撤销或修订变化而失效。建议卡片可在当前运行中展示，运行完成后可调整、试跑和应用。`operations` 是经授权可读的结构化变更。`canPreview` 表示候选配置已具备完整数据范围且用户有试跑权限，试跑时按实际提交的参数和当前数据权限执行完整校验。
-
-| 动作 | 处理 |
-| --- | --- |
-| 调整 | 提交 `{form,changes}`。`changes` 使用结构化操作表约定的格式。Go 复查原建议及绑定，重新校验整组变更。成功时 `data` 返回与 `proposal` 事件相同的建议字段，原建议失效。失败时保留原建议及表单内容 |
-| 试跑 | 提交与建议关联的 `form`、当前 `params` 和可选 `limit`。Go 复查绑定，将建议应用到临时配置后调用场景预览。响应 `data` 含 `proposalId` 和 `preview`，后者使用管理端场景预览结果结构。用户可多次改变参数试跑，场景草稿及表单保持原值 |
-| 应用 | 提交当前 `form`。Go 复查绑定，响应 `data` 含 `proposalId`、基准 `formRevision`、`config` 和 `changes`。React 确认页面和修订仍匹配后，一次性写入表单并递增修订 |
-| 保存 | 由使用者检查表单后走原页面保存接口。已保存草稿以 `draftRevision` 校验并发；新建表单走资源创建接口。发布沿用管理端流程 |
-
-主要错误沿用管理端接口契约。创建上下文或运行时发现草稿已更新，返回 `409 DRAFT_CONFLICT`。调整建议时遇到字段、规则或引用校验问题，返回 `422 INVALID_CONFIGURATION` 及问题位置。下表补充运行及建议的错误。[通用约定](#通用约定)
-
-| 场景 | 建议处理 |
-| --- | --- |
-| 上下文、建议未知或不属于当前作用域 | `404 RESOURCE_NOT_FOUND` |
-| 当前用户失去权限或租户被冻结 | `403 FORBIDDEN` |
-| 建议基于旧表单、旧草稿或已取消/失败的运行 | `409 ASSISTANT_PROPOSAL_STALE`，提示重新生成 |
-| 已有轮次在执行，或建议所属运行尚未结束 | `409 ASSISTANT_RUN_IN_PROGRESS` |
-| 当前作用域内的上下文或建议已过期 | `410 ASSISTANT_CONTEXT_EXPIRED` 或 `410 ASSISTANT_PROPOSAL_EXPIRED`，提示重新解析页面或重新生成 |
-| 助手服务不可用或模型调用超时 | 流开始前返回 `503 ASSISTANT_UNAVAILABLE` 或 `504 ASSISTANT_TIMEOUT`。流开始后以 `error` 携带相同代码，并以失败终态结束 |
-
-参数校验和数据源执行失败沿用场景预览的字段路径、错误码和返回语义。试跑日志由 Go 按当前租户记录请求 ID、操作者、结果和耗时。
-
-### Go 与 Pi Agent 内部接口
-
-内部接口受服务身份认证保护。该接口仅供 Go 和 Pi Agent 使用。Go 分配 `runId` 并存储执行上下文，Pi 使用该标识关联本轮 `Agent`。Pi 回调 Go 时，Go 验证服务身份、活动运行及 `contextId`，从自身的运行记录获取租户、用户及可用工具，再复查当前权限。
-
-| 方向与请求 | 输入与响应 |
-| --- | --- |
-| Go → Pi `POST /internal/v1/assistant/runs` | `{runId,contextId,prompt,pageContext,tools,history?}`。Pi 返回 SSE 事件 `text`、`progress`、`proposal`、`error`、`done`，各自包含 `runId` 和 `contextId`。`pageContext`、可选 `history` 均由 Go 按授权及字段白名单构建。`tools` 是本轮可注册的名称列表 |
-| Go → Pi `POST /internal/v1/assistant/runs/{runId}/cancel` | `{contextId}`。Pi 调用对应 `Agent.abort()`，并取消在途工具请求。运行和上下文匹配时返回 `200` 及 `{runId,state}`。已结束的运行可重复取消 |
-| Pi → Go `POST /internal/v1/assistant/tools` | `{runId,contextId,tool,input}`。返回 `{requestId,data}` 或 `{requestId,error}`，Go 为模型返回必要的脱敏错误信息 |
-
-Pi 内部流沿用管理端事件字段 `delta`、`tool`、`state`、`code` 和 `message`，`proposal` 仅携带 `proposalId` 及关联标识。公共字段和事件字段均位于 `data:` 行的 JSON 对象顶层。Go 生成客户端的 `started` 与事件序号，校验关联标识和终态，并在转发建议前复查授权。上游异常断开时，Go 以 `ASSISTANT_UNAVAILABLE` 和失败终态结束仍活动的客户端流。
-
-Pi 使用 JSON Schema 注册当前获准的业务工具。Go 独立验证工具名称、参数、作用域、运行状态及每次访问的权限。成功时 `data` 使用下表结构，提交未注册或未经授权的工具返回 `403 FORBIDDEN`。
-
-| 工具 | `input` | 允许返回给 Pi 的信息 |
-| --- | --- | --- |
-| `get_page_metadata` | `{}` | `capabilities`，可选 `tables` 及脱敏 `connectionTest`。表条目提供 `tableId`、`name`、`fields`。字段条目提供 `fieldId`、`alias`、`type` 及已授权的 `enum`（如有） |
-| `get_scene_configuration` | `{}` | `config`，可选 `draftRevision` 或 `version`。配置包含允许读取的规则和顺序；当前表单快照由 Go 校验并按授权筛选 |
-| `search_configuration_context` | `{query}` | `items`，每项包含 `kind`、`resourceCode`、`summary`、`sourceRevision`。来源须同租户、当前获授权且有效。向量检索不可用时降级至名称或标签查找 |
-| `propose_configuration_changes` | `{changes}` | Go 校验后的 `proposalId` 和脱敏 `changes`。具体操作类型见上表 |
-| `get_preview_summary` | `{}` | `status`（`available`、`empty` 或 `unavailable`），有适用结果时含 `sampleCount` 及脱敏 `ruleHits`。使用当前用户在本页、匹配当前配置的最近一次试跑摘要 |
-
-工单示例中的工具回调请求如下。
-
-```json
-{
-  "runId":"run-01",
-  "contextId":"ctx-ticket-list-01",
-  "tool":"propose_configuration_changes",
-  "input":{
-    "changes":[
-      {"type":"updateLogicRule","ruleId":"logic_urgency","condition":{"fieldId":"fld_priority","operator":"in","value":["P1","P2"]}},
-      {"type":"updateStyleRule","ruleId":"style_urgency","action":{"type":"setCellStyle","fieldId":"derived_urgency","style":{"highlight":"critical"}}}
-    ]
-  }
-}
-```
-
-Pi 的 `proposal` 事件仅通知 Go 本轮已校验的 `proposalId`。Go 读取自己保存的建议并关联当前运行后，向 React 发送批准的变更。规则说明、用户提示和工具返回的描述作为模型任务输入。Go 按白名单控制提供给模型的配置、记录和跨轮历史。同一面板的历史按当前授权筛选后传递。数据库地址、访问账户、凭据、令牌和原始样本行只在原管理端流程处理。诊断日志记录标识、状态、耗时及错误码，省略提示词原文、配置字段值和工具请求原文。模型工具限于上表列出的读取、检索和生成建议能力。模型工具的试跑摘要由用户此前的预览产生。
-
-模型、单次工具和整轮执行分别受可配置的预算限制。Go 管理会话和执行状态，Pi 管理模型调用及本轮工具的中断。流断开、权限撤销或取消后，Go 拒绝新的工具请求及建议。会话过期后可从当前页面重新解析。助手故障时原页面的编辑、校验和保存继续可用。
-
-助手联调使用固定模型工具脚本覆盖生成、取消、权限变化、建议应用及发布链路。生产使用企业内网对话和嵌入服务，Pi 负责模型会话，Go 负责嵌入调用及语义检索。具体服务、服务身份认证、数据分级、执行预算和留存按目标环境确认。[测试文档](test-plan.md) · [待决事项](product-requirements.md#待决事项)
+`discover_topics` 返回可访问主题和输出版本。用版本号调用 `get_contract`、`list_rules`、`read_rule` 和 `query_output`。`get_execution` 重取已经完成的执行。每次工具调用最多读取 256 KiB 的 HTTP 结果，超限请缩小范围或减少明细分页条数。协议回归可在同一 Python 环境运行 `python sdk/test_mcp.py`。[官方 MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)

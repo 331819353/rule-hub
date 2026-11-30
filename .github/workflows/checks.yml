@@ -1,0 +1,82 @@
+name: Rule Hub checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - name: Test backend, release persistence and the ticket lifecycle on PostgreSQL
+        env:
+          RULEHUB_LOCAL_MODE: "1"
+          RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@127.0.0.1:55432/rulehub?sslmode=disable
+          RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@127.0.0.1:55432/rulehub_ticket_details?sslmode=disable
+          RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@127.0.0.1:55432/rulehub_ticket_daily?sslmode=disable
+        run: |
+          docker compose up -d --wait postgres
+          RULEHUB_TEST_DATABASE_URL="$RULEHUB_DATABASE_URL" go test -count=1 ./...
+          go build -tags rulehub_testlogin -o "$RUNNER_TEMP/rulehub" ./cmd/rulehub
+          "$RUNNER_TEMP/rulehub" &
+          service_pid=$!
+          trap 'kill "$service_pid" || true' EXIT
+          curl --fail --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/healthz
+          python3 scripts/smoke.py
+      - name: Verify published rules across MySQL and HTTP
+        run: python3 scripts/smoke_rule_plans.py
+
+  assistant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: assistant/package-lock.json
+      - run: npm ci --prefix assistant
+      - run: npm test --prefix assistant
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --prefix frontend
+      - run: npm exec -- playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Type-check, build and test browser publishing, IAM and PostgreSQL
+        run: npm run test:e2e --prefix frontend
+
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: sdk/requirements-mcp.txt
+      - run: python -m pip install -r sdk/requirements-mcp.txt
+      - run: python sdk/test_mcp.py
+      - run: python scripts/test_check_freshness.py

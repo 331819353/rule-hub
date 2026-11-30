@@ -2,6 +2,7 @@
 """Run a published, token-authenticated query against five isolated sources."""
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 from five_source_fixtures import (
     API_TOKEN, DB_NAME, DB_PASSWORD, FIELDS, IMAGES, READER, ROW_COUNT,
-    api_fixture, command, database_containers, platform_fixture, provision,
+    api_fixture, command, database_containers, platform_fixture, provision, sql_command,
 )
 from smoke import Client, issue, publish, require
 
@@ -236,13 +237,57 @@ def verify_sections(sections, expected_sections, ids, label):
         require(all(set(row["data"]) == READABLE_FIELDS for row in rows), f"{label} on {connector} projects only readable row data")
 
 
-def regression(client, sources, caller, token, path):
+def verify_source_projection(client, token, path, postgres_container):
+    sql = sql_command("postgresql", postgres_container)
+    command(sql, stdin=f"ALTER ROLE {READER} SET log_statement = 'all';")
+    page = {"sectionCode": "postgresql", "limit": 3}
+
+    def check(params, expected_ids, expected_columns):
+        result, _ = client.request("POST", path + "/query", {"params": params, "page": page}, token=token)
+        verify_sections(result["sections"], ["postgresql"], expected_ids, "physical field selection")
+        logs = command(["docker", "logs", "--tail", "150", postgres_container])
+        statements = re.findall(r'SELECT ([^\n]+?) FROM "public"\."events" WHERE', logs.stderr + logs.stdout)
+        require(statements, "PostgreSQL logged the connector's SELECT")
+        selected = set(re.findall(r'"([a-z_]+)"', statements[-1]))
+        require(selected == expected_columns, f"PostgreSQL directly selected {selected}, expected {expected_columns}")
+
+    try:
+        expected = READABLE_FIELDS | {"org_code"}
+        check({"literal": "East, Inc."}, [12000], expected)
+        check({"literal": "East, Inc.", "amount_range": {"min": "1234.125"}}, [12000], expected | {"amount"})
+        # A column absent from the SELECT still participates in schema checks.
+        command(sql, stdin="ALTER TABLE events RENAME COLUMN lookup_code TO lookup_code_moved;")
+        try:
+            client.request("POST", path + "/query", {"params": {"literal": "East, Inc."}, "page": page}, token=token,
+                           status=409, error="CONFIGURATION_UNAVAILABLE")
+        finally:
+            command(sql, stdin="ALTER TABLE events RENAME COLUMN lookup_code_moved TO lookup_code;")
+    finally:
+        command(sql, stdin=f"ALTER ROLE {READER} RESET log_statement;")
+    print("PASS actual PostgreSQL SELECT uses only required fields and detects unused-column schema drift", flush=True)
+
+
+def regression(client, sources, caller, token, path, postgres_container):
     def query(params, page=None, **options):
         request = {"params": params}
         if page is not None:
             request["page"] = page
         result, _ = client.request("POST", path + "/query", request, token=token, **options)
         return result.get("sections", [])
+
+    # A single source has more than 10,000 authorized rows. Walk the full
+    # keyset with no business filter and verify the organization boundary.
+    page = {"sectionCode": "postgresql", "datasetId": "events", "limit": 200}
+    ids = []
+    for _ in range(65):
+        section, = query({}, page)
+        ids.extend(row["data"]["id"] for row in section["rows"])
+        if not section["nextCursor"]:
+            break
+        page["cursor"] = section["nextCursor"]
+    require(ids == [n for n in range(1, ROW_COUNT + 1) if n != 12003],
+            "PostgreSQL keyset reads every authorized row once across the candidate limit")
+    print("PASS keyset pagination beyond 10,000 authorized rows", flush=True)
 
     cases = (
         ("scalar with a literal comma", {"literal": "East, Inc."}, [12000]),
@@ -345,6 +390,7 @@ def regression(client, sources, caller, token, path):
         verify_sections(query({"literal": "East, Inc."}, section), [connector], [12000], "restored organization grant")
         print(f"PASS {connector} authorization changes and cursor binding", flush=True)
 
+    verify_source_projection(client, token, path, postgres_container)
     client.admin("DELETE", caller + "/grants/dataService/" + SERVICE_CODE)
     query({"literal": "East, Inc."}, status=403, error="FORBIDDEN")
     for section in first:
@@ -373,7 +419,7 @@ def main():
                 session = client.login()
                 base = "/records/" + session["contentScope"]
                 caller, token, path, sources = configure_theme(client, base, session["user"]["userId"], ports)
-                regression(client, sources, caller, token, path)
+                regression(client, sources, caller, token, path, names["postgresql"])
     print(f"PASS one published topic, one caller and {ROW_COUNT:,} fixture records per source", flush=True)
 
 

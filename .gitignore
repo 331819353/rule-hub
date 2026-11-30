@@ -4,4 +4,6 @@ frontend/node_modules/
 frontend/dist/
 assistant/node_modules/
 assistant/dist/
-output/playwright/parameter-editor/
+.playwright-cli/
+output/playwright/
+__pycache__/
