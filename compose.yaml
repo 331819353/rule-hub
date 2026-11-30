@@ -1,4 +1,67 @@
 services:
+  rulehub:
+    build:
+      context: .
+      args:
+        RULEHUB_ENABLE_TEST_LOGIN: ${RULEHUB_ENABLE_TEST_LOGIN:-0}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      pi:
+        condition: service_healthy
+    environment:
+      RULEHUB_LOCAL_MODE: "1"
+      RULEHUB_HOST: 0.0.0.0
+      RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@postgres:5432/rulehub?sslmode=disable
+      RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@postgres:5432/rulehub_ticket_details?sslmode=disable
+      RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@postgres:5432/rulehub_ticket_daily?sslmode=disable
+      RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key
+      RULEHUB_DATABASE_TARGETS: ${RULEHUB_DATABASE_TARGETS:-}
+      RULEHUB_ALLOWED_API_ORIGINS: ${RULEHUB_ALLOWED_API_ORIGINS:-}
+      RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
+      RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
+      RULEHUB_EMBEDDING_API_KEY: ${RULEHUB_EMBEDDING_API_KEY:-}
+      RULEHUB_PI_URL: http://pi:8091
+      RULEHUB_PI_TOKEN: ${RULEHUB_PI_TOKEN:-}
+      RULEHUB_PI_TOKEN_FILE: /var/lib/rulehub-pi/token
+      HAIER_IAM_HOST: ${HAIER_IAM_HOST:-}
+      HAIER_IAM_CLIENT_ID: ${HAIER_IAM_CLIENT_ID:-}
+      HAIER_IAM_CLIENT_SECRET: ${HAIER_IAM_CLIENT_SECRET:-}
+      HAIER_IAM_REDIRECT_URI: ${HAIER_IAM_REDIRECT_URI:-http://127.0.0.1:${RULEHUB_HTTP_PORT:-8080}/idp/callback}
+      HAIER_IAM_ADMIN_ACCOUNT: ${HAIER_IAM_ADMIN_ACCOUNT:-}
+      HAIER_IAM_ACCOUNT_PATH: ${HAIER_IAM_ACCOUNT_PATH:-}
+    ports:
+      - "127.0.0.1:${RULEHUB_HTTP_PORT:-8080}:8080"
+    volumes:
+      - rulehub-key:/var/lib/rulehub
+      - pi-token:/var/lib/rulehub-pi:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  pi:
+    build: ./assistant
+    environment:
+      RULEHUB_PI_HOST: 0.0.0.0
+      RULEHUB_PI_TOKEN: ${RULEHUB_PI_TOKEN:-}
+      RULEHUB_PI_TOKEN_FILE: /var/lib/rulehub-pi/token
+      RULEHUB_PI_GENERATE_TOKEN: "1"
+      RULEHUB_PI_ALLOW_NO_MODEL: "1"
+      RULEHUB_PI_MODEL_URL: ${RULEHUB_PI_MODEL_URL:-}
+      RULEHUB_PI_MODEL: ${RULEHUB_PI_MODEL:-}
+      RULEHUB_PI_MODEL_API_KEY: ${RULEHUB_PI_MODEL_API_KEY:-}
+    volumes:
+      - pi-token:/var/lib/rulehub-pi
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8091/healthz').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
   postgres:
     image: pgvector/pgvector:0.8.7-pg17-bookworm
     environment:
@@ -31,3 +94,5 @@ services:
 
 volumes:
   postgres-data:
+  rulehub-key:
+  pi-token:

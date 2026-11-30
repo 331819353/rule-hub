@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { lstatSync, readFileSync } from 'node:fs'
+import { linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { dirname, join } from 'node:path'
 import { type AgentTool } from '@earendil-works/pi-agent-core'
 import { type Model } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
@@ -15,11 +16,29 @@ import {
 } from './calculation.js'
 import { optimizationParameters, previewParameters, validateEffectPreview, validateRuleOptimization } from './rule-results.js'
 
-function readSecret(name: string) {
+function generateTokenFile(path: string) {
+  const directory = mkdtempSync(join(dirname(path), '.token-'))
+  const temporaryPath = join(directory, 'token')
+  try {
+    writeFileSync(temporaryPath, randomBytes(32).toString('base64url'), { mode: 0o600 })
+    // Publish the complete token without replacing one created by another process.
+    linkSync(temporaryPath, path)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+function readSecret(name: string, generateIfMissing = false) {
   const value = process.env[name]?.trim()
   const path = process.env[name + '_FILE']
   if (value || !path) return value
-  const info = lstatSync(path, { throwIfNoEntry: false })
+  let info = lstatSync(path, { throwIfNoEntry: false })
+  if (!info && generateIfMissing) {
+    generateTokenFile(path)
+    info = lstatSync(path)
+  }
   if (!info?.isFile() || (info.mode & 0o077) !== 0 || info.size > 4096) {
     throw new Error(name + '_FILE must be a private regular file')
   }
@@ -28,30 +47,37 @@ function readSecret(name: string) {
   return secret
 }
 
-const token = readSecret('RULEHUB_PI_TOKEN')
-const modelId = process.env.RULEHUB_PI_MODEL?.trim()
-const configuredModelUrl = process.env.RULEHUB_PI_MODEL_URL
-if (!token?.trim() || !modelId || !configuredModelUrl) {
-  throw new Error('Set RULEHUB_PI_TOKEN, RULEHUB_PI_MODEL and RULEHUB_PI_MODEL_URL')
-}
-const modelUrl = new URL(configuredModelUrl)
-if (!['http:', 'https:'].includes(modelUrl.protocol) || modelUrl.username || modelUrl.password || modelUrl.search || modelUrl.hash) {
-  throw new Error('RULEHUB_PI_MODEL_URL must be an HTTP(S) API base URL')
+const token = readSecret('RULEHUB_PI_TOKEN', process.env.RULEHUB_PI_GENERATE_TOKEN === '1')
+if (!token) throw new Error('Set RULEHUB_PI_TOKEN or RULEHUB_PI_TOKEN_FILE')
+
+function configureModel(): Model<'openai-completions'> | undefined {
+  const modelId = process.env.RULEHUB_PI_MODEL?.trim()
+  const configuredModelUrl = process.env.RULEHUB_PI_MODEL_URL?.trim()
+  if (!modelId && !configuredModelUrl && process.env.RULEHUB_PI_ALLOW_NO_MODEL === '1') return
+  if (!modelId || !configuredModelUrl) throw new Error('Set both RULEHUB_PI_MODEL and RULEHUB_PI_MODEL_URL')
+
+  const modelUrl = new URL(configuredModelUrl)
+  if (!['http:', 'https:'].includes(modelUrl.protocol) || modelUrl.username || modelUrl.password || modelUrl.search || modelUrl.hash) {
+    throw new Error('RULEHUB_PI_MODEL_URL must be an HTTP(S) API base URL')
+  }
+  return {
+    id: modelId,
+    name: modelId,
+    api: 'openai-completions',
+    provider: 'openai',
+    baseUrl: modelUrl.href.replace(/\/$/, ''),
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 65_536,
+    maxTokens: 8192,
+    compat: { supportsStore: false, supportsDeveloperRole: false },
+  }
 }
 
-const model: Model<'openai-completions'> = {
-  id: modelId,
-  name: modelId,
-  api: 'openai-completions',
-  provider: 'openai',
-  baseUrl: modelUrl.href.replace(/\/$/, ''),
-  reasoning: false,
-  input: ['text'],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 65_536,
-  maxTokens: 8192,
-  compat: { supportsStore: false, supportsDeveloperRole: false },
-}
+class ModelNotConfiguredError extends Error {}
+
+const model = configureModel()
 
 const effectFormat = `调用 submit_preview 提交 title、html、sampleRows 和 notes。html 是由一个或多个闭合的 span 组成的 HTML 片段，允许 span 嵌套，转义内容中的 &、<、>。class 仅可使用 line、heading、emphasis、muted、info、warning、critical。style 仅可使用 color、background-color（#RGB、#RRGGBB 或基本英文颜色名）、font-weight（normal、bold、400、500、600、700）、font-style（normal、italic）及 text-decoration（none、underline、line-through）。标题为纯文本，sampleRows 使用 1 起始行号并去重。`
 
@@ -200,6 +226,7 @@ function runAgent<Parameters extends object, Result extends object>(
   workflow: Omit<Workflow<Parameters, Result>, 'model' | 'streamFn' | 'requestId' | 'feedback' | 'agent' | 'sessionId' | 'workerSessionId' | 'onFinished'>,
   requestSignal = workflow.signal,
 ) {
+  if (!model) throw new ModelNotConfiguredError()
   const metadata = requestMetadata.get(requestSignal)
   if (!metadata) throw new Error('Pi agent request scope missing')
   const workerSessionId = requestSignal === workflow.signal ? undefined : newSessionId()
@@ -732,6 +759,8 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     if (response.destroyed) return
     if (deadline.aborted) {
       respond(response, 504, { error: 'model_run_failed' })
+    } else if (error instanceof ModelNotConfiguredError) {
+      respond(response, 503, { error: 'model_not_configured' })
     } else if (error instanceof ModelProviderRejectedError) {
       respond(response, 502, { error: 'model_provider_rejected' })
     } else {

@@ -90,7 +90,11 @@ func run() error {
 	if err := api.ConfigurePiAgent(os.Getenv("RULEHUB_PI_URL"), piToken); err != nil {
 		return err
 	}
-	addr := net.JoinHostPort("127.0.0.1", port)
+	host := os.Getenv("RULEHUB_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, port)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err

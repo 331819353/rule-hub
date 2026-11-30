@@ -207,6 +207,9 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 		if failure.Error == "model_provider_rejected" {
 			return issue(503, "PI_PROTOCOL_ERROR", "分析结果暂不可用", "")
 		}
+		if response.StatusCode == http.StatusServiceUnavailable && failure.Error == "model_not_configured" {
+			return issue(503, "PI_NOT_CONFIGURED", "分析模型尚未配置", "")
+		}
 		return issue(502, "PI_RUN_FAILED", "分析结果暂未生成", "")
 	}
 	result, err := io.ReadAll(io.LimitReader(response.Body, piOutputLimit+1))

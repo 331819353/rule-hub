@@ -2,6 +2,42 @@
 
 本文说明首期环境、构建交付、上线检查和恢复过程。组件边界见[项目架构文档](project-architecture.md)，样本与验收见[测试文档](test-plan.md)。真实环境资源、配置和目标值按[需求文档的待决事项](product-requirements.md#待决事项)确认。
 
+## 本地 Compose 部署
+
+在仓库根目录运行以下命令。Compose 构建包含 Go 和 React 静态文件的 `rulehub` 镜像以及 `pi` 镜像，并启动 PostgreSQL 和 Redis。PostgreSQL 首次初始化时载入合成工单数据，Go 启动时应用平台库迁移。
+
+```sh
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+默认通过 `http://127.0.0.1:8080` 访问管理台，`/healthz` 返回 `{"status":"ready"}` 表示平台库可访问。主机侧的 PostgreSQL 和 Redis 端口默认分别为 `55432` 和 `56379`。Pi 在 Compose 网络内供 Go 调用。`docker compose ps` 可查看服务状态，`docker compose logs rulehub pi` 可查看应用日志。
+
+可从 shell 设置以下变量，或将仓库根目录的 `.env.example` 复制为被 Git 忽略的 `.env` 并填写所需值。IAM 与模型端点须可从相应容器访问。
+
+| 用途 | 配置 |
+| --- | --- |
+| 管理台登录 | 设置 `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID` 和 `HAIER_IAM_CLIENT_SECRET`。`HAIER_IAM_REDIRECT_URI` 默认使用 `http://127.0.0.1:<管理台端口>/idp/callback`，须与 IAM 应用登记地址一致。`HAIER_IAM_ACCOUNT_PATH` 默认取账号响应 `data.userName`。如需指定首位平台管理员，在该账号首次登录前设置 `HAIER_IAM_ADMIN_ACCOUNT`。 |
+| Pi Agent 模型 | 将 OpenAI 兼容 API 的基础地址填入 `RULEHUB_PI_MODEL_URL`，模型标识填入 `RULEHUB_PI_MODEL`，按服务要求设置 `RULEHUB_PI_MODEL_API_KEY`。两项模型配置均留空时，Pi 以无模型模式启动，完成模型配置后可执行依赖模型的任务。 |
+| Go 与 Pi 的内部身份 | Compose 默认生成并保存随机服务令牌。可设置 `RULEHUB_PI_TOKEN`，让 Go 和 Pi 共用指定值。 |
+| 语义检索 | 设置 `RULEHUB_EMBEDDING_URL`（完整嵌入接口地址）和 `RULEHUB_EMBEDDING_MODEL`，按需设置 `RULEHUB_EMBEDDING_API_KEY`。 |
+| 连接测试目标 | `RULEHUB_DATABASE_TARGETS` 接受逗号分隔的 `host:port`，`RULEHUB_ALLOWED_API_ORIGINS` 接受逗号分隔的 API 源地址。目标须从 Go 容器可达。 |
+
+仅在使用合成数据的隔离实例中，可启用测试构建并省略海尔 IAM 配置。该构建允许用样例身份登录，规则服务调用也可省略通常必需的 `topicCode` 参数。启动后可打开[样例登录地址](http://127.0.0.1:8080/api/v1/admin/auth/login?account=primary)。
+
+```sh
+RULEHUB_ENABLE_TEST_LOGIN=1 docker compose up --build -d --wait
+```
+
+保留现有 `launchctl` 实例并使用另一套数据库时，运行一个独立的 Compose 项目并为三个主机端口指定空闲值。用下面的示例配置时，管理台端口和默认 IAM 回调端口均为 `18080`。同一浏览器按主机名共享 Cookie，如需同时登录两个实例，可使用不同的浏览器配置文件。
+
+```sh
+RULEHUB_HTTP_PORT=18080 RULEHUB_POSTGRES_PORT=55433 RULEHUB_REDIS_PORT=56380 \
+  docker compose -p rule-hub-compose up --build -d --wait
+```
+
+使用 `docker compose down` 停止默认 Compose 项目，指定过项目名时使用相同的 `-p` 参数。PostgreSQL 数据、连接加密密钥和自动生成的 Pi 令牌各自保存在命名卷中，重建容器后继续使用。迁移或备份已有连接时，数据库和原连接加密密钥应一并保留。宿主机开发可用 `docker compose up -d --wait postgres redis` 启动数据依赖。[宿主机运行和测试](../README.md#在宿主机运行和测试)
+
 ## 环境与网络
 
 | 环境 | 依赖与隔离 |
@@ -12,7 +48,7 @@
 
 入口使用 HTTPS，为 React 与 Go 提供同源访问，并允许 IAM 授权回调。外部 API 的认证头转发给 Go，由 Go 读取平台库完成令牌校验。Pi 的内部请求和 Go 的工具回调只允许受认证的服务身份。入口对助手事件流及时转发，代理超时须与整轮任务预算协调。Go 仅访问获准数据库、结果 API、IAM、凭据服务和企业内网嵌入服务。Pi 仅访问获准的企业内网对话服务和 Go 工具接口。API 连接器使用已登记的上游目标、只读范围与 TLS 策略，由环境出站规则约束。业务源恢复由数据提供方负责，平台发布与迁移使用独立平台库。
 
-### 单机容器拓扑
+### 生产环境单机容器拓扑
 
 - 同一主机上运行入口代理、React 静态构建、Go、Pi、平台 PostgreSQL 和 Redis。部署物以镜像和容器编排文件交付，可用 Compose 描述服务、依赖、网络与数据卷。业务数据库、结果 API、企业 IAM 和模型服务作为外部依赖接入。
 - 对外监听由入口代理负责，内部容器通过私网服务名互访。为平台数据库挂载持久卷，镜像替换与数据卷生命周期分别管理。迁移、备份和恢复用独立任务入口运行，备份保存到主机之外的已授权位置。
@@ -55,9 +91,9 @@ Pi 只接收授权请求所需的规则草稿或数据样本。Go 校验卡片�
 
 Pi 的 `pi_workflow` 日志记录 Agent、派生的会话标识、操作、终态、计划步骤数、子任务分配与失败数、模型轮次与重试次数、候选提交与校验失败次数及耗时。排查时可按请求 ID 关联 Go 的校验反馈。
 
-环境配置记录密钥引用和权限使用方。敏感值由凭据保管设施注入，发布记录和常规日志只包含脱敏标识。交付清单包含 React、Go、Pi 有版本标识的构建产物、运行时和依赖锁定信息、数据库迁移版本、环境模板及冒烟脚本。当前仓库有初始脚手架，业务启动入口、迁移和可运行部署编排待实现。开工后将验证过的实际构建、启动、初始化、迁移及恢复命令补入本节。
+生产环境配置记录密钥引用和权限使用方。敏感值由凭据保管设施注入，发布记录和常规日志只包含脱敏标识。交付清单包含 React、Go、Pi 有版本标识的构建产物、运行时和依赖锁定信息、数据库迁移版本、环境模板及冒烟脚本。
 
-## 开发启动与生产发布
+## 生产发布流程
 
 1. **准备依赖。** 初始化平台库及扩展，准备 Redis、业务源、IAM 和模型端点。本地载入工单合成样例及权限。真实环境核对只读凭据、目录中的固定目标和稳定键、批准依据、租户组织及字段范围、企业模型内网可达性。准入接口和作用域见[接口文档](api-contract.md#真实数据准入)。
 2. **处理迁移。** 记录当前构建和数据库版本，准备可恢复备份，再由单一迁移入口执行迁移。上线优先采用与当前版本兼容的结构扩展，待应用升级并验证后再清理旧结构。

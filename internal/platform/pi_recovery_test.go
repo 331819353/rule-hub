@@ -29,6 +29,7 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 		{"platform validation feedback", 200, `{"first":"invalid"}`, 0, 2, "", "optimization_scope"},
 		{"service credentials rejected", 403, `{}`, 0, 1, "PI_PROTOCOL_ERROR", ""},
 		{"model provider rejected request", 502, `{"error":"model_provider_rejected"}`, 0, 1, "PI_PROTOCOL_ERROR", ""},
+		{"model not configured", 503, `{"error":"model_not_configured"}`, 0, 1, "PI_NOT_CONFIGURED", ""},
 		{"too little time to attempt again", 504, `{}`, time.Second, 1, "PI_TIMEOUT", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

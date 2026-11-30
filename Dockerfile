@@ -1,0 +1,34 @@
+FROM node:24-bookworm-slim AS frontend-build
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+FROM golang:1.26.1-bookworm AS go-build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+ARG RULEHUB_ENABLE_TEST_LOGIN=0
+RUN case "$RULEHUB_ENABLE_TEST_LOGIN" in \
+        0) set -- ;; \
+        1) set -- -tags rulehub_testlogin ;; \
+        *) echo 'RULEHUB_ENABLE_TEST_LOGIN must be 0 or 1' >&2; exit 1 ;; \
+    esac \
+    && CGO_ENABLED=0 go build -trimpath "$@" -o /out/rulehub ./cmd/rulehub
+
+FROM debian:12.14-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 rulehub \
+    && useradd --uid 1000 --gid rulehub --home-dir /var/lib/rulehub --no-create-home --shell /usr/sbin/nologin rulehub \
+    && install -d -m 0700 -o rulehub -g rulehub /var/lib/rulehub
+COPY --from=go-build /out/rulehub /usr/local/bin/rulehub
+COPY --from=frontend-build /src/frontend/dist /opt/rulehub/frontend
+ENV RULEHUB_FRONTEND_DIST=/opt/rulehub/frontend
+USER rulehub
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/rulehub"]

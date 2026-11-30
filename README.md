@@ -2,6 +2,18 @@
 
 业务人员登记数据源、维护分析单元及规则，预览后发布。规则服务公开获准的分析单元配置，数据服务按分析主题中的单元顺序返回应用规则后的结果。管理端使用 React，业务后端使用 Go，平台数据保存于 PostgreSQL，AI 助手由独立 Pi Agent 运行。
 
+## 用 Docker Compose 启动
+
+安装 Docker 和 Compose 后，在仓库根目录运行以下命令。Compose 构建管理台、Go 服务和 Pi Agent，启动 PostgreSQL 和 Redis，并等待服务就绪。
+
+```sh
+docker compose up --build -d --wait
+```
+
+打开[本地管理台](http://127.0.0.1:8080)，或运行 `curl -fsS http://127.0.0.1:8080/healthz` 检查平台库连接。按需将 `.env.example` 复制为 `.env` 并填写配置。默认使用海尔 IAM 登录，调用模型的任务需要配置可从容器访问的模型服务。海尔 IAM 配置、合成样例登录和多实例端口见[本地 Compose 部署](docs/deployment-guide.md#本地-compose-部署)。
+
+已有宿主机实例时，使用独立的 Compose 项目和备用端口启动，以保留原实例的数据和连接加密密钥。[多实例启动示例](docs/deployment-guide.md#本地-compose-部署)
+
 ## 项目文档
 
 | 文档 | 内容 |
@@ -28,8 +40,8 @@ API 连接填写 Base URL，并选择「无鉴权」「令牌 / API Key（请求
 
 ### 从已保存连接到分析单元发布
 
-1. 在数据源保存本地 PostgreSQL 的只读连接并测试。Compose 中的 `rulehub_ticket_details` 和 `rulehub_ticket_daily` 可以用来验证。
-2. 打开结果表登记页 `/workspaces/{tenantId}/result-tables`，选择数据库或 HTTP API 连接，确认字段和组织范围。数据库从目录读取稳定键，API 需配置返回字段和稳定排序键。
+1. 使用预置的工单结果表，或在「数据源」保存并测试获准的数据库或 HTTP API 连接。
+2. 对新连接，打开结果表登记页 `/workspaces/{tenantId}/result-tables`，选择连接并确认字段和组织范围。数据库从目录读取稳定键，API 需配置返回字段和稳定排序键。
 3. 在结果表详情为当前成员配置可计算、可返回的字段。按组织登记的表还要选择授权组织。
 4. 在分析单元的「数据范围」添加数据集并选择该结果表，配置筛选条件和规则，再试跑、保存和发布。应用效果每次预览一个数据集，并复查当前授权。
 
@@ -45,15 +57,17 @@ API 连接填写 Base URL，并选择「无鉴权」「令牌 / API Key（请求
 
 数据库测试默认允许回环地址。其他数据库测试目标由 `RULEHUB_DATABASE_TARGETS` 以逗号分隔的 `host:port` 列出，使用数据库 TLS 验证。API 测试目标由 `RULEHUB_ALLOWED_API_ORIGINS` 以逗号分隔的源地址列出，例如 `https://api.example.com,http://127.0.0.1:9000`，仅回环允许 HTTP。数据库密码、API 令牌和公共请求头在平台库中加密保存。密钥默认保存在本机用户配置目录，也可通过 `RULEHUB_CONNECTION_KEY_FILE` 指定。
 
-在项目根目录启动依赖，并构建管理台和 Go 服务。
+### 在宿主机运行和测试
+
+在项目根目录仅启动容器中的数据依赖，并在宿主机构建管理台。
 
 ```sh
-docker compose up -d --wait
+docker compose up -d --wait postgres redis
 npm ci --prefix frontend
 npm run build --prefix frontend
 ```
 
-以下连接串对应 Compose 中的本地开发账号。Go 仅监听回环地址。
+以下连接串对应 Compose 中的本地开发账号。Go 默认仅监听回环地址。
 
 ```sh
 export RULEHUB_LOCAL_MODE=1
@@ -63,9 +77,9 @@ export RULEHUB_TICKET_DAILY_URL='postgres://ticket_daily_reader:ticket-daily-loc
 go run ./cmd/rulehub
 ```
 
-打开[本地管理台](http://127.0.0.1:8080)，登录后从数据源进入工单分析单元。另开一个终端可运行以下检查。冒烟脚本每次创建带独立后缀的合成工单配置。
+打开[本地管理台](http://127.0.0.1:8080)，登录后可使用预置的工单结果表配置分析单元。
 
-海尔 IAM 联调需配置 `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`，并通过 `HAIER_IAM_CLIENT_SECRET_FILE` 指定仅本机用户可读的密钥文件，或由部署环境注入 `HAIER_IAM_CLIENT_SECRET`。`HAIER_IAM_REDIRECT_URI` 必须与 IAM 应用登记一致，路径为 `/idp/callback`，默认使用当前本机端口。`HAIER_IAM_ACCOUNT_PATH` 默认使用账号响应 `data` 下的 `userName`。未配置时仍可保存海尔 IAM 数据源。
+宿主机运行时可通过 `HAIER_IAM_CLIENT_SECRET_FILE` 指定仅当前用户可读的海尔 IAM 密钥文件，或注入 `HAIER_IAM_CLIENT_SECRET`。其余登录参数见[本地 Compose 部署](docs/deployment-guide.md#本地-compose-部署)。运行工单冒烟时，使用 `go run -tags rulehub_testlogin ./cmd/rulehub` 启动仅含合成数据的隔离实例，并省略海尔 IAM 配置。冒烟脚本每次创建带独立后缀的合成工单配置。
 
 ```sh
 go test ./...
@@ -92,7 +106,7 @@ npm run test:e2e --prefix frontend
 
 分析单元、分析主题、服务和调用方支持生命周期管理。删除分析单元、分析主题或服务前会检查仍有引用的对象。「平台管理」按当前工作区权限显示调用方、版本、成员和日志。成员页可邀请本地测试账号并维护权限，日志页可按请求 ID 查找调用或审计记录。平台管理员还可在「租户与账号」管理租户生命周期、补设管理员和启停账号。
 
-本地运行使用 PostgreSQL 工单样例和本地登录替身。规则配置和分析主题通过各自的 Pi Agent 生成效果预览。[Pi Agent 配置](docs/deployment-guide.md#规则与分析任务使用的-pi-agent-服务)
+规则配置和分析主题通过各自的 Pi Agent 生成效果预览。[Pi Agent 配置](docs/deployment-guide.md#规则与分析任务使用的-pi-agent-服务)
 
 ## 本地 Oracle 经营分析样例
 
