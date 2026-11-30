@@ -71,6 +71,9 @@ func Execute(ctx context.Context, cfg Config, table Table, rows []RawRow, params
 		result.LastKey = candidate.key
 		row, keep := applyRules(candidate.row, cfg, logic, styles, projection)
 		if keep {
+			if opts.IncludeSourceKeys {
+				row.SourceKey = candidate.key
+			}
 			result.Rows = append(result.Rows, row)
 		}
 	}
@@ -99,7 +102,7 @@ func validateExecutionGrant(cfg Config, table Table, opts Options) error {
 	fields := fieldTypes(Config{}, table)
 	for _, id := range referenced {
 		if _, physical := fields[id]; physical && !allowed(opts.UsableFieldIDs, id) {
-			return &Error{Code: "FORBIDDEN", Message: "当前主体未获准使用场景所需字段"}
+			return &Error{Code: "FORBIDDEN", Message: "当前主体未获准使用分析单元所需字段"}
 		}
 	}
 	return nil
@@ -113,9 +116,9 @@ func mappedParameters(cfg Config, params map[string]any) map[string]any {
 			continue
 		}
 		if binding.Transform == "dateStartOfDay" {
-			loc, _ := time.LoadLocation(cfg.DataScope.BusinessTimeZone)
+			loc := TimestampLocation(cfg.DataScope.BusinessTimeZone)
 			start, _ := time.ParseInLocation(time.DateOnly, value.(string), loc)
-			value = start.Format(time.RFC3339Nano)
+			value = start.UTC().Format(time.RFC3339Nano)
 		}
 		values[binding.Name] = value
 	}
@@ -127,6 +130,16 @@ func compileCondition(condition Condition, fields map[string]Field, params map[s
 		field := fields[condition.FieldID]
 		value := condition.Value
 		switch {
+		case condition.DateTextLayout != "":
+			boundary, boundErr := time.Parse(condition.DateTextLayout, value.(string))
+			return func(row RawRow) bool {
+				text, ok := row[field.ID].(string)
+				if !ok || boundErr != nil {
+					return false
+				}
+				at, err := time.Parse(condition.DateTextLayout, text)
+				return err == nil && matchOperator("date", condition.Operator, at.Format(time.DateOnly), boundary.Format(time.DateOnly))
+			}
 		case condition.RightFieldID != "":
 			return func(row RawRow) bool {
 				return matchOperator(field.Type, condition.Operator, row[field.ID], row[condition.RightFieldID])

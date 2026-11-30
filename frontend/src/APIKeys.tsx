@@ -1,0 +1,209 @@
+import { Check, Copy, KeyRound, Plus, RefreshCw } from 'lucide-react'
+import { useId, useRef, useState } from 'react'
+import { admin, collect, formatTime, type Collection, type Resource } from './api'
+import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, TextInput, useLoad } from './ui'
+
+type APIKey = {
+  keyId: string
+  name: string
+  prefix: string
+  topics: Record<string, string>
+  createdAt: string
+  revokedAt?: string
+  apiKey?: string
+}
+
+type KeyCall = {
+  requestId: string
+  keyId: string
+  topicCode: string
+  operation: string
+  method: string
+  serviceVersion?: number
+  topicVersion?: number
+  status: number
+  errorCode?: string
+  durationMs: number
+  calledAt: string
+}
+
+function callStatusTone(status: number) {
+  if (status >= 500) return 'danger'
+  if (status >= 400) return 'warning'
+  if (status >= 200 && status < 300) return 'success'
+  return 'neutral'
+}
+
+export function APIKeyCalls({ path, showKey = false }: { path: string; showKey?: boolean }) {
+  const [input, setInput] = useState('')
+  const [query, setQuery] = useState('')
+  const [extra, setExtra] = useState<KeyCall[]>([])
+  const [cursor, setCursor] = useState<string | null>()
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const search = new URLSearchParams(query ? { requestId: query } : {})
+  const url = path + '?' + search
+  const result = useLoad(signal => admin<Collection<KeyCall>>(url, { signal }), url)
+  const items = (result.data?.items ?? []).concat(extra)
+  const next = cursor === undefined ? result.data?.nextCursor : cursor
+  async function more() {
+    if (!next || loadingMore) return
+    setLoadingMore(true)
+    setError(undefined)
+    try {
+      const page = await admin<Collection<KeyCall>>(url + '&cursor=' + encodeURIComponent(next))
+      setExtra(items => [...items, ...page.items])
+      setCursor(page.nextCursor)
+    } catch (problem) {
+      setError(problem)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
+  function reset(requestId: string) {
+    setExtra([])
+    setCursor(undefined)
+    setError(undefined)
+    if (requestId === query) result.reload()
+    else setQuery(requestId)
+  }
+  return <>
+    <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); reset(input.trim()) }}>
+      <SearchInput label="请求 ID" placeholder="按请求 ID 筛选" value={input} onChange={event => setInput(event.target.value)} />
+      <div className="actions">
+        <Button type="submit" disabled={loadingMore}>筛选</Button>
+        <Button disabled={loadingMore} onClick={() => reset(query)}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
+      </div>
+    </form>
+    <ErrorNotice error={result.error} retry={result.reload} />
+    <ErrorNotice error={error} />
+    {result.loading && <Loading />}
+    {!!items.length && <TableScroll label="接口调用记录"><table>
+      <thead><tr>
+        <th scope="col">时间</th><th scope="col">主题编码</th><th scope="col">接口</th>
+        {showKey && <th scope="col">Key ID</th>}
+        <th scope="col" className="numeric">状态码</th><th scope="col" className="numeric">耗时</th><th scope="col">请求 ID</th>
+      </tr></thead>
+      <tbody>{items.map(call => <tr key={call.requestId}>
+        <td className="management-date">{formatTime(call.calledAt)}</td><td className="management-description"><code>{call.topicCode || '—'}</code>
+          {call.topicVersion && <small className="subline">主题 v{call.topicVersion}</small>}</td>
+        <td className="management-description"><code>{call.method} {call.operation}</code>
+          {call.serviceVersion && <small className="subline">接口 v{call.serviceVersion}</small>}</td>
+        {showKey && <td className="management-description"><code>{call.keyId}</code></td>}
+        <td className="numeric"><Badge tone={callStatusTone(call.status)}>{call.status}</Badge>
+          {call.errorCode && <small className="subline management-error-code">{call.errorCode}</small>}</td>
+        <td className="numeric">{call.durationMs} ms</td><td className="management-description"><code>{call.requestId}</code></td>
+      </tr>)}</tbody>
+    </table></TableScroll>}
+    {result.data && !items.length && <Empty>没有匹配的调用记录。</Empty>}
+    {next && <div className="actions spaced"><Button busy={loadingMore} onClick={() => void more()}>
+      {loadingMore ? '正在加载…' : '加载更多'}</Button></div>}
+  </>
+}
+
+export function APIKeys({ csrf }: { csrf: string }) {
+  const result = useLoad(signal => collect<APIKey>('/api-keys', signal), '/api-keys')
+  const catalog = useLoad(signal => collect<Resource>('/catalog/topics', signal), '/catalog/topics')
+  const [name, setName] = useState('')
+  const [selected, setSelected] = useState<Resource[]>([])
+  const [issued, setIssued] = useState<APIKey>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const [copied, setCopied] = useState(false)
+  const [copyError, setCopyError] = useState<unknown>()
+  const [active, setActive] = useState<APIKey>()
+  const dialog = useRef<HTMLDialogElement>(null)
+  const dialogTitle = useId()
+  const available = catalog.data?.filter(topic => !!topic.scope && topic.apiCallable === true) ?? []
+
+  return <>
+    <PageHead title="API Key 管理" actions={<Button primary aria-haspopup="dialog" onClick={() => {
+      setName(''); setSelected([]); setError(undefined); dialog.current?.showModal()
+    }}><Plus size={16} />新建 API Key</Button>} />
+    <div className="card-stack">
+      {issued && <Card title="新签发的 API Key" subtitle="密钥只在创建后显示一次。" tone="highlight">
+        <div className="control-row management-toolbar">
+          <label className="search"><span className="sr-only">API Key</span>
+            <input type="text" className="monospace" value={issued.apiKey} readOnly onFocus={event => event.currentTarget.select()} />
+          </label>
+          <div className="actions">
+            <Button onClick={async () => {
+              setCopyError(undefined)
+              setCopied(false)
+              try { await navigator.clipboard.writeText(issued.apiKey ?? ''); setCopied(true) } catch {
+                setCopyError(new Error('请选中密钥并手动复制。'))
+              }
+            }}>{copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied ? '已复制' : '复制'}</Button>
+            <Button onClick={() => { setIssued(undefined); setCopyError(undefined) }}>关闭</Button>
+          </div>
+        </div>
+        <span className="sr-only" role="status">{copied ? '密钥已复制。' : ''}</span>
+        <ErrorNotice error={copyError} />
+      </Card>}
+      <Card>
+        {result.loading && <Loading />}
+        <ErrorNotice error={result.error} retry={result.reload} />
+        {result.data?.length ? <TableScroll label="API Key 列表"><table>
+          <thead><tr><th scope="col">名称</th><th scope="col">授权主题</th><th scope="col">创建时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+          <tbody>{result.data.map(key => <tr key={key.keyId}>
+            <th scope="row" className="management-description">{key.name}<code className="subline">{key.prefix}…</code></th>
+            <td className="management-description">{Object.keys(key.topics).join('、')}</td><td className="management-date">{formatTime(key.createdAt)}</td>
+            <td><Status status={key.revokedAt ? 'revoked' : 'active'} /></td>
+            <td><div className="actions management-table-actions">
+              <Button className="compact-button" onClick={() => setActive(key)}>调用记录</Button>
+              {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key" description={key.name}
+                confirmLabel="确认撤销" pendingLabel="正在撤销…" action={async () => {
+                  await admin('/api-keys/' + encodeURIComponent(key.keyId), { method: 'DELETE', csrf })
+                  if (issued?.keyId === key.keyId) setIssued(undefined)
+                  result.reload()
+                }}>撤销</ConfirmAction>}
+            </div></td>
+          </tr>)}</tbody>
+        </table></TableScroll> : result.data && <Empty>还没有 API Key。</Empty>}
+      </Card>
+      {active && <Card title={active.name + ' · 接口调用记录'} actions={<Button onClick={() => setActive(undefined)}>关闭记录</Button>}>
+        <APIKeyCalls path={'/api-keys/' + encodeURIComponent(active.keyId) + '/logs'} key={active.keyId} />
+      </Card>}
+    </div>
+    <dialog ref={dialog} className="dialog" aria-labelledby={dialogTitle} onCancel={event => { if (busy) event.preventDefault() }}>
+      <form className="fields" aria-busy={busy} onSubmit={async event => {
+        event.preventDefault()
+        if (busy || !name.trim() || !selected.length) return
+        setBusy(true); setError(undefined)
+        try {
+          setIssued(await admin<APIKey>('/api-keys', { method: 'POST', csrf, body: {
+            name, topics: selected.map(topic => ({ code: topic.code, scope: topic.scope })),
+          } }))
+          setCopied(false)
+          setCopyError(undefined)
+          result.reload()
+          dialog.current?.close()
+        } catch (problem) {
+          setError(problem)
+        } finally {
+          setBusy(false)
+        }
+      }}>
+        <h2 id={dialogTitle}>新建 API Key</h2>
+        <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
+        {catalog.loading && <Loading label="正在读取主题" />}
+        <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />
+        {available.length ? <fieldset className="management-options"><legend>授权分析主题</legend><div className="management-check-grid">
+          {available.map(topic => {
+            const checked = selected.some(item => item.code === topic.code && item.scope === topic.scope)
+            return <label className="check" key={topic.scope + '/' + topic.code}>
+              <input type="checkbox" checked={checked} disabled={busy || !checked && selected.some(item => item.code === topic.code)}
+                onChange={event => setSelected(items => event.target.checked ? [...items, topic] : items.filter(item => item !== topic))} />
+              <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
+            </label>
+          })}
+        </div></fieldset> : catalog.data && <Empty>请先发布带对外输出的分析主题。</Empty>}
+        <div className="dialog-actions">
+          <Button disabled={busy} onClick={() => dialog.current?.close()}>取消</Button>
+          <Button primary type="submit" busy={busy} disabled={!name.trim() || !selected.length}>
+            {!busy && <KeyRound size={16} aria-hidden="true" />}{busy ? '正在创建…' : '创建'}</Button>
+        </div>
+      </form>
+    </dialog>
+  </>
+}

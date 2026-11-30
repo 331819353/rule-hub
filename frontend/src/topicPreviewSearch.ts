@@ -1,0 +1,70 @@
+import { arrayValue, textValue, type JsonObject } from './api'
+import type { PublishedResource } from './ConfigFields'
+import { parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
+import { scenePreviewDataset } from './Preview'
+import { topicUnitVersion } from './topicUnits'
+
+export function topicDraftSearchConfig(config: JsonObject) {
+  const draft = { ...config }
+  const manual = arrayValue<JsonObject>(draft.searchParameters).filter(parameter => !parameter.parameterId)
+  delete draft.automaticSearch
+  if (manual.length) draft.searchParameters = manual
+  else delete draft.searchParameters
+  return draft
+}
+
+export function topicPreviewSearchConfig(config: JsonObject) {
+  const draft = topicDraftSearchConfig(config)
+  delete draft.outputs
+  return draft
+}
+
+export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAsset[], versions: PublishedResource[]) {
+  const units = arrayValue<JsonObject>(config.sections).map(section => topicUnitVersion(versions, section)?.config)
+  const bindings = new Map<string, UnitParameterTarget[]>()
+  for (const unit of units) {
+    for (const declaration of unitParameterBindings(unit)) {
+      if (declaration.bindings?.length) {
+        bindings.set(declaration.parameterId, [...(bindings.get(declaration.parameterId) ?? []), ...declaration.bindings])
+      }
+    }
+  }
+
+  const manual = arrayValue<JsonObject>(config.searchParameters).filter(parameter => !parameter.parameterId)
+  const selected = topicParameterSelections(config)
+  const automatic = manual.length === 0 && selected.length === 0
+  const selections = automatic ? [...bindings.keys()].map(parameterId => ({ parameterId, required: false })) : selected
+  const assetsById = new Map(assets.map(asset => [asset.parameterId, asset]))
+  const unified = selections.flatMap(selection => {
+    const asset = assetsById.get(selection.parameterId)
+    return asset ? [parameterDeclaration(asset, { ...selection, required: false }, bindings.get(selection.parameterId))] : []
+  })
+  const assetsUnavailable = unified.length !== selections.length
+
+  if (!automatic) return { assetsUnavailable, definitions: [...manual.map<JsonObject>(parameter => ({
+    ...parameter,
+    required: false,
+    label: textValue(parameter.description) || parameter.name,
+    inputFormat: parameter.type === 'date' ? textValue(parameter.inputFormat) || 'YYYYMMDD' : undefined,
+  })), ...unified] }
+
+  const inherited = new Map<string, JsonObject>()
+  for (const unit of units) {
+    for (const parameter of scenePreviewDataset(unit).declarations) {
+      const name = textValue(parameter.name)
+      if (!inherited.has(name)) inherited.set(name, parameter)
+    }
+  }
+  const unmatched = unified.filter(parameter => {
+    const legacy = inherited.get(textValue(parameter.name))
+    return !legacy || legacy.type !== parameter.type || parameter.shape === 'list' || parameter.shape === 'range'
+  })
+  const labels = new Map(unified.map(parameter => [textValue(parameter.name), parameter.label]))
+  const definitions = [...inherited.entries()].map<JsonObject>(([name, parameter]) => ({
+    ...parameter,
+    required: false,
+    label: labels.get(name) || name,
+    inputFormat: parameter.type === 'date' ? 'YYYY-MM-DD' : undefined,
+  }))
+  return { assetsUnavailable, definitions: [...definitions, ...unmatched] }
+}

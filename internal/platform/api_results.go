@@ -1,0 +1,225 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"rulehub/internal/apiconnection"
+	"rulehub/internal/dbconnection"
+	"rulehub/internal/engine"
+)
+
+type apiResultInput struct {
+	apiconnection.ResultEndpoint
+	Columns []dbconnection.ResultColumn `json:"columns"`
+	SortKey []string                    `json:"sortKeyColumnNames"`
+}
+
+func (s *Server) apiResultSettings(rq *request, id string) (apiconnection.Config, apiconnection.Credentials, error) {
+	var empty apiconnection.Config
+	var credentials apiconnection.Credentials
+	source, exists := rq.tenant.Sources[id]
+	if !exists || source.API == nil || s.apiTester == nil {
+		return empty, credentials, invalid("请选择已保存的 API 连接", "/sourceId")
+	}
+	if source.Disabled {
+		return empty, credentials, issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
+	}
+	if source.API.AuthType == "haier_iam" {
+		return empty, credentials, invalid("接口结果的服务调用需要可用于后台请求的 API 鉴权", "/sourceId")
+	}
+	settings, err := s.apiTester.Validate(*source.API)
+	if err != nil {
+		return empty, credentials, issue(403, "FORBIDDEN", "此接口地址未获准用于读取结果", "/sourceId")
+	}
+	credentials, err = s.getAPICredentials(rq, id)
+	return settings, credentials, err
+}
+
+func apiResultDescription(input apiResultInput, endpoint apiconnection.ResultEndpoint) (dbconnection.ResultTable, error) {
+	relation := dbconnection.ResultTable{Relation: dbconnection.Relation{Schema: "api", Table: endpoint.Path}, Columns: input.Columns, SortKey: input.SortKey}
+	if relation.Table == "" {
+		relation.Table = "/"
+	}
+	if len(input.Columns) == 0 || len(input.Columns) > 128 {
+		return relation, invalid("请选择 1 至 128 个接口结果字段", "/api/columns")
+	}
+	columns := make(map[string]dbconnection.ResultColumn, len(input.Columns))
+	for _, column := range input.Columns {
+		if !dbconnection.ValidIdentifier(column.Name) || columns[column.Name].Name != "" ||
+			!slices.Contains([]string{"string", "integer", "decimal", "boolean", "date", "timestamp"}, column.Type) {
+			return relation, invalid("接口字段名须唯一并声明有效的标量类型", "/api/columns")
+		}
+		columns[column.Name] = column
+	}
+	if len(input.SortKey) == 0 {
+		return relation, invalid("请选择至少一个稳定且非空的排序键", "/api/sortKeyColumnNames")
+	}
+	keys := make(map[string]bool, len(input.SortKey))
+	for _, name := range input.SortKey {
+		if columns[name].Name == "" || columns[name].Nullable || keys[name] {
+			return relation, invalid("排序键须由已登记的非空字段组成且字段不能重复", "/api/sortKeyColumnNames")
+		}
+		keys[name] = true
+	}
+	return relation, nil
+}
+
+func (s *Server) registerAPIResult(rq *request, sourceID, name string, input apiResultInput, fields []resultFieldInput, orgColumn string, orgs []string) (any, int, error) {
+	settings, credentials, err := s.apiResultSettings(rq, sourceID)
+	if err != nil {
+		return nil, 0, err
+	}
+	endpoint, err := apiconnection.NormalizeResultEndpoint(settings, input.ResultEndpoint)
+	if err != nil {
+		return nil, 0, apiValidationProblem(err)
+	}
+	for _, registered := range rq.tenant.ResultRegistrations {
+		if registered.Table.SourceID == sourceID && registered.API != nil && registered.API.Path == endpoint.Path && registered.API.RecordsPath == endpoint.RecordsPath {
+			return nil, 0, issue(409, "DUPLICATE_CODE", "此连接的接口结果已登记", "/api/path")
+		}
+	}
+	descriptor, err := apiResultDescription(input, endpoint)
+	if err != nil {
+		return nil, 0, err
+	}
+	table, err := registrationMetadata(sourceID, name, descriptor, fields, orgColumn)
+	if err != nil {
+		return nil, 0, err
+	}
+	table.Kind = "apiResult"
+	ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
+	defer cancel()
+	if _, err := s.fetchAPIResult(ctx, table, orgs, settings, credentials, endpoint); err != nil {
+		return nil, 0, err
+	}
+	entry := resultRegistration{Table: table, Relation: descriptor, Organizations: orgs, RegisteredAt: time.Now().UTC(), API: &endpoint}
+	if rq.tenant.ResultRegistrations == nil {
+		rq.tenant.ResultRegistrations = make(map[string]resultRegistration)
+	}
+	rq.tenant.ResultRegistrations[table.ID] = entry
+	rq.audit("resultTable.register", table.ID)
+	return s.resultRegistrationView(rq.tenant, entry), http.StatusCreated, nil
+}
+
+func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultRegistration, orgs []string) ([]engine.RawRow, error) {
+	settings, credentials, err := s.apiResultSettings(rq, entry.Table.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	return s.fetchAPIResult(ctx, entry.Table, orgs, settings, credentials, *entry.API)
+}
+
+func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
+	var orgColumn string
+	for _, field := range table.Fields {
+		if field.ID == table.OrganizationFieldID {
+			orgColumn = field.ColumnName
+			break
+		}
+	}
+	if table.OrganizationFieldID != "" && orgColumn == "" {
+		return nil, resultSourceError(ctx, apiconnection.ErrResponseInvalid)
+	}
+	rows := []engine.RawRow{}
+	seen := map[string]bool{}
+	err := s.apiTester.ReadResult(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
+		if orgColumn != "" {
+			var org string
+			if raw := bytes.TrimSpace(record[orgColumn]); len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &org) != nil {
+				return apiconnection.ErrResponseInvalid
+			}
+			if !slices.Contains(orgs, org) {
+				return nil
+			}
+		}
+		row := make(engine.RawRow, len(table.Fields))
+		for _, field := range table.Fields {
+			value, valid := apiFieldValue(record[field.ColumnName], field)
+			if !valid {
+				return apiconnection.ErrResponseInvalid
+			}
+			row[field.ID] = value
+		}
+		key := make([]any, 0, len(table.SortKeyFieldIDs))
+		for _, id := range table.SortKeyFieldIDs {
+			key = append(key, row[id])
+		}
+		identity := fingerprint(key)
+		if seen[identity] {
+			return apiconnection.ErrResponseInvalid
+		}
+		seen[identity] = true
+		rows = append(rows, row)
+		return nil
+	})
+	return rows, resultSourceError(ctx, err)
+}
+
+func apiFieldValue(raw json.RawMessage, field engine.Field) (any, bool) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, field.Nullable
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return nil, false
+	}
+	switch field.Type {
+	case "integer":
+		return normalizeSearchInteger(value)
+	case "decimal":
+		if number, ok := value.(json.Number); ok {
+			decimal, valid := apiJSONDecimal(number)
+			if !valid {
+				return nil, false
+			}
+			value = decimal
+		}
+	case "boolean":
+		return parseSearchBoolean(value)
+	case "timestamp":
+		if instant, ok := parseSearchInstant(value); ok {
+			return instant, true
+		}
+		if text, ok := value.(string); ok {
+			return engine.ParseLocalTimestamp(text, "")
+		}
+		return nil, false
+	}
+	return normalizeUnitParameterValue(field.Type, value)
+}
+
+// JSON's exponent form must reach the rule engine as exact decimal text.
+func apiJSONDecimal(number json.Number) (string, bool) {
+	text := number.String()
+	mantissa, exponent, scientific := strings.Cut(strings.ToLower(text), "e")
+	if !scientific {
+		return text, true
+	}
+	shift, err := strconv.Atoi(exponent)
+	if err != nil || shift < -1000 || shift > 1000 {
+		return "", false
+	}
+	sign := ""
+	if strings.HasPrefix(mantissa, "-") {
+		sign, mantissa = "-", mantissa[1:]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits, point := whole+fraction, len(whole)+shift
+	switch {
+	case point <= 0:
+		return sign + "0." + strings.Repeat("0", -point) + digits, true
+	case point >= len(digits):
+		return sign + digits + strings.Repeat("0", point-len(digits)), true
+	default:
+		return sign + digits[:point] + "." + digits[point:], true
+	}
+}

@@ -77,6 +77,9 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 		return false, err
 	}
 	sameTarget := settings.BaseURL == previous.BaseURL
+	if (!sameTarget || settings.AuthType == "haier_iam") && s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
+		return false, issue(409, "DEPENDENCY_CONFLICT", "此连接已登记接口结果。更换 Base URL 或改用浏览器用户授权时请新建连接", "/baseUrl")
+	}
 	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
 	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
 	var credentials apiconnection.Credentials

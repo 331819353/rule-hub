@@ -72,10 +72,12 @@ class Client:
                 result = json.load(response)
             except ValueError:
                 raise SystemExit(f"FAIL {method} {path} returned non-JSON status {actual}") from None
-        code = result.get("error", {}).get("code")
+        problem = result.get("error", {})
+        code = problem.get("code")
         require(actual == status and code == error,
                 f"{method} {path} expected {status} {error or ''}, got {actual} {code or ''}"
-                f" (request {result.get('requestId', 'unknown')})")
+                f" (request {result.get('requestId', 'unknown')}): {problem.get('message', '')}"
+                f" {problem.get('details', '')}")
         require(result.get("requestId"), f"{method} {path} includes a request ID")
         return result, response_headers
 
@@ -193,7 +195,6 @@ def scene(table_id, fields, *, daily=False):
     scope = {"tableId": table_id,
              "fixedFilter": {"fieldId": fields["is_test"], "operator": "eq", "value": False}}
     if not daily:
-        scope["businessTimeZone"] = "Asia/Shanghai"
         for binding in bindings[1:]:
             binding["transform"] = "dateStartOfDay"
     columns = [(fields["stat_date"], "统计日期"), (fields["ticket_count"], "工单量")] if daily else [
@@ -318,45 +319,21 @@ def check_assistant(client, tenant, code, revision, config):
     print("PASS assistant context, streamed proposal, preview, apply and stale form rejection")
 
 
-def check_workspace_admin(client, other, suffix):
-    workspace_id = "tenant_smoke_members"
-    tenant = "/tenants/" + workspace_id
-    known = client.admin("GET", "/tenants")["items"]
-    record = next((entry for entry in known if entry["tenantId"] == workspace_id), None)
-    if record is None:
-        client.admin("POST", "/tenants", {"code": workspace_id, "name": "成员流程验证", "administratorUserId": "user_support_a"}, status=201)
-    elif record["status"] == "frozen":
-        client.admin("POST", tenant + "/resume")
-    invitation = {"invitee": {"issuer": "rulehub-local", "subject": "secondary"}, "role": "user",
-                  "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
-    invite = client.admin("POST", tenant + "/invitations", invitation, status=201)
-    accept = "/invitations/" + invite["invitationId"] + "/accept"
-    client.admin("POST", accept, status=403, error="FORBIDDEN")
-    require(other.admin("POST", accept)["role"] == "user", "invited subject accepts with the requested role")
-    require(other.admin("POST", accept)["tenantId"] == workspace_id, "accepting the same invitation is idempotent")
-    scene_path, _ = create(client, tenant + "/scenes", "member_scene_" + suffix, {"name": "权限验证场景"})
-    other.admin("GET", scene_path, status=404, error="RESOURCE_NOT_FOUND")
-    member = tenant + "/members/user_support_b"
-    grant = scene_path + "/grants/user_support_b"
-    client.admin("PUT", grant, {"access": "read"})
-    require(other.admin("GET", scene_path)["code"] == "member_scene_" + suffix, "object read grant takes effect")
-    other.admin("DELETE", scene_path, status=403, error="FORBIDDEN")
-    client.admin("PATCH", member, {"status": "disabled"})
-    other.admin("GET", scene_path, status=404, error="RESOURCE_NOT_FOUND")
-    client.admin("PATCH", member, {"status": "active"})
-    other.admin("GET", scene_path)
-    client.admin("DELETE", member)
-    other.admin("GET", scene_path, status=404, error="RESOURCE_NOT_FOUND")
-    require(client.admin("GET", scene_path + "/grants")["items"] == [], "removing a member clears their object grants")
-    client.admin("PATCH", tenant + "/members/user_support_a", {"role": "user"}, status=409, error="LAST_ADMIN_REQUIRED")
-    client.admin("DELETE", scene_path)
-    client.admin("GET", scene_path, status=404, error="RESOURCE_NOT_FOUND")
-    require(client.admin("POST", tenant + "/freeze")["status"] == "frozen", "platform admin can freeze a workspace")
-    client.admin("GET", tenant + "/scenes", status=403, error="FORBIDDEN")
-    require(client.admin("POST", tenant + "/resume")["status"] == "formal", "platform admin can restore a workspace")
-    client.admin("GET", tenant + "/scenes")
-    client.admin("POST", tenant + "/freeze")
-    print("PASS platform tenant lifecycle, invitations, member permissions and scene deletion")
+def check_ownership(client, other, scope, suffix):
+    user = other.admin("GET", "/session")["user"]
+    require(user["role"] == "user", "secondary account is an ordinary user")
+    code = "owner_scene_" + suffix
+    object_path, _ = create(client, scope + "/scenes", code, {"name": "归属权限验证"})
+    transfer = scope + "/owners/scenes/" + code
+    other.admin("GET", object_path, status=404, error="RESOURCE_NOT_FOUND")
+    other.admin("PUT", transfer, {"ownerId": user["userId"]}, status=403, error="FORBIDDEN")
+    require(client.admin("PUT", transfer, {"ownerId": user["userId"]})["ownerId"] == user["userId"],
+            "an administrator can transfer content")
+    require(other.admin("GET", object_path)["ownerId"] == user["userId"], "recipient can manage the content")
+    client.admin("PUT", transfer, {"ownerId": "user_support_a"})
+    other.admin("GET", object_path, status=404, error="RESOURCE_NOT_FOUND")
+    client.admin("DELETE", object_path)
+    print("PASS account roles, ownership isolation and administrator transfers")
 
 
 def check_registered_result(client, tenant, suffix, user_id):
@@ -442,8 +419,7 @@ def check_registered_result(client, tenant, suffix, user_id):
 def run(base_url):
     client = Client(base_url)
     session = client.login()
-    tenant = "/tenants/" + session["tenantId"]
-    require(client.admin("GET", tenant)["status"] == "formal", "primary fixture tenant is formal")
+    tenant = "/records/" + session["contentScope"]
     suffix = uuid4().hex[:10]
     check_registered_result(client, tenant, suffix, session["user"]["userId"])
     registered_source, connection = check_connection_settings(client, tenant, suffix)
@@ -547,7 +523,7 @@ def run(base_url):
     west = query(client, data_path, old["token"], {"params": {**PARAMS, "region": "west"}})
     require(ticket_ids(west["sections"][0]["rows"]) == ["T102"]
             and daily_values(west["sections"][1]["rows"]) == [("2026-11-03", 1)], "region maps to both sources")
-    query(client, data_path, old["token"], {"params": {**PARAMS, "endDateExclusive": "2026-11-01"}},
+    query(client, data_path, old["token"], {"params": {**PARAMS, "endDateExclusive": PARAMS["startDate"]}},
           status=400, error="INVALID_PARAMETERS")
     query(client, data_path, old["token"], {**continuation, "params": {**PARAMS, "region": "west"}},
           status=409, error="CURSOR_MISMATCH")
@@ -589,25 +565,10 @@ def run(base_url):
     print(f"PASS fixed version on continuation, token rotation and immediate revocation (request {second['requestId']})")
 
     other = Client(base_url)
-    other_session = other.login("secondary")
+    other.login("secondary")
     other.admin("GET", details, status=404, error="RESOURCE_NOT_FOUND")
-    primary_temp = "/tenants/" + next(item["tenantId"] for item in session["tenants"] if item["status"] == "temporary")
-    temporary_sources = primary_temp + "/sources"
-    existing_temporary = client.admin("GET", temporary_sources + "/src_ticket_details")
-    require(existing_temporary["sourceId"] == "src_ticket_details"
-            and client.admin("POST", temporary_sources + "/src_ticket_details/test", {})["status"] == "passed",
-            "a temporary tenant can read and test its built-in source")
-    for method, path, payload in (
-        ("POST", temporary_sources, {"name": "临时登记", **connection}),
-        ("PATCH", temporary_sources + "/src_ticket_details", {"name": "临时重命名", **connection}),
-    ):
-        denied = client.admin(method, path, payload, status=403, error="FORBIDDEN")
-        require_reason(denied, "FORMAL_TENANT_REQUIRED", "temporary tenants cannot register or edit sources")
-    client.admin("GET", temporary_sources + "/" + registered_source, status=404, error="RESOURCE_NOT_FOUND")
     source_path = tenant + "/sources/" + registered_source
     other.admin("DELETE", source_path, status=404, error="RESOURCE_NOT_FOUND")
-    denied = client.admin("DELETE", temporary_sources + "/src_ticket_details", status=403, error="FORBIDDEN")
-    require_reason(denied, "FORMAL_TENANT_REQUIRED", "temporary tenant cannot delete its sample source")
     preset = tenant + "/sources/src_ticket_details"
     require("source.delete" not in client.admin("GET", preset)["capabilities"], "built-in source has no deletion capability")
     denied = client.admin("DELETE", preset, status=403, error="FORBIDDEN")
@@ -623,20 +584,8 @@ def run(base_url):
     require(all(item["sourceId"] != registered_source for item in client.admin("GET", tenant + "/sources")["items"]),
             "deleted connection no longer appears in the list")
     require(result_tables(client, tenant) == tables_before_deletion, "deleting a connection leaves independent result tables intact")
-    print("PASS delete custom source, tenant isolation and built-in source protection")
-    temporary_config = scene("tbl_ticket_list", details_fields)
-    check_temporary_sample(client, primary_temp, "LA-", temporary_config, daily_config)
-    other_tenant = "/tenants/" + other_session["tenantId"]
-    require(other.admin("GET", other_tenant)["status"] == "temporary", "secondary account has an isolated temporary tenant")
-    check_temporary_sample(other, other_tenant, "LB-", temporary_config, daily_config)
-    other_details, other_rev = create(other, other_tenant + "/scenes", details_code, temporary_config)
-    publish(other, other_details, other_rev)
-    other_rule_config = copy.deepcopy(rule_config)
-    other_rules, revision = create(other, other_tenant + "/rule-services", rule_code, other_rule_config)
-    failure = other.admin("POST", other_rules + "/publish", {"draftRevision": revision, "expectedCurrentVersion": None},
-                          key=uuid4().hex, status=403, error="FORBIDDEN")
-    require_reason(failure, "FORMAL_TENANT_REQUIRED", "temporary tenant cannot publish publicly")
-    check_workspace_admin(client, other, suffix)
+    print("PASS delete custom source, ownership isolation and built-in source protection")
+    check_ownership(client, other, tenant, suffix)
     for resource in (service, rules, topic, details, daily):
         client.admin("DELETE", resource)
         client.admin("GET", resource, status=404, error="RESOURCE_NOT_FOUND")
@@ -644,7 +593,7 @@ def run(base_url):
     client.admin("DELETE", caller)
     client.admin("GET", caller, status=404, error="RESOURCE_NOT_FOUND")
     query(client, data_path, active_at_delete["token"], first_payload, status=401, error="UNAUTHENTICATED")
-    print(f"PASS tenant isolation, resource lifecycle and publishing boundaries (sample {suffix})")
+    print(f"PASS ownership isolation, resource lifecycle and publishing boundaries (sample {suffix})")
 
 
 if __name__ == "__main__":

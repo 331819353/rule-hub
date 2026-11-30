@@ -1,0 +1,505 @@
+package platform
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strconv"
+	"time"
+
+	"rulehub/internal/engine"
+)
+
+var unitParameterTypeConversions = map[string][2]string{
+	"integerToDecimal":         {"integer", "decimal"},
+	"decimalToInteger":         {"decimal", "integer"},
+	"stringToInteger":          {"string", "integer"},
+	"stringToDecimal":          {"string", "decimal"},
+	"stringToBoolean":          {"string", "boolean"},
+	"stringToTimestamp":        {"string", "timestamp"},
+	"stringEpochSeconds":       {"string", "timestamp"},
+	"stringEpochMilliseconds":  {"string", "timestamp"},
+	"stringDateToDayTimestamp": {"string", "timestamp"},
+	"integerToString":          {"integer", "string"},
+	"decimalToString":          {"decimal", "string"},
+	"booleanToString":          {"boolean", "string"},
+}
+
+var integerParameterPattern = regexp.MustCompile(`^-?[0-9]+$`)
+
+// Only text associations may create or edit a value map. Historical mappings may be kept as-is.
+func (s *Server) validateNewValueSources(t *tenantState, raw, previous json.RawMessage) error {
+	next, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return err
+	}
+	var old engine.Config
+	if len(previous) > 0 {
+		old, _ = engine.DecodeConfig(previous)
+	}
+	datasets := sceneDatasets(next)
+	for i, param := range next.UnifiedParameterBindings {
+		asset := t.ParameterAssets[param.ParameterID]
+		for j, binding := range param.Bindings {
+			if !binding.UsesValueMap() {
+				continue
+			}
+			key := fingerprint(binding)
+			if slices.ContainsFunc(old.UnifiedParameterBindings, func(before engine.UnifiedParameterBinding) bool {
+				return before.ParameterID == param.ParameterID && slices.ContainsFunc(before.Bindings, func(candidate engine.UnifiedParameterFieldBinding) bool {
+					return candidate.UsesValueMap() && fingerprint(candidate) == key
+				})
+			}) {
+				continue
+			}
+			if s.permitsTextValueMap(t, datasets, asset, binding) {
+				continue
+			}
+			return badConfig(fmt.Sprintf("/config/unifiedParameterBindings/%d/bindings/%d/valueSource", i, j), "按值映射仅适用于文本参数关联文本字段")
+		}
+	}
+	return nil
+}
+
+func (s *Server) permitsTextValueMap(t *tenantState, datasets []engine.Dataset, asset parameterAsset, binding engine.UnifiedParameterFieldBinding) bool {
+	if asset.Type != "string" || asset.Shape == "range" {
+		return false
+	}
+	index := slices.IndexFunc(datasets, func(dataset engine.Dataset) bool { return dataset.DatasetID == binding.DatasetID })
+	if index < 0 {
+		return false
+	}
+	table, found := s.resolveTable(t, datasets[index].TableID)
+	return found && slices.ContainsFunc(table.Table.Fields, func(f engine.Field) bool { return f.ID == binding.FieldID && f.Type == "string" })
+}
+
+func normalizeUnitParameterValue(kind string, value any) (any, bool) {
+	const name = "value"
+	values, err := engine.NormalizeParams([]engine.Parameter{{Name: name, Type: kind, Required: true}}, nil, map[string]any{name: value})
+	return values[name], err == nil
+}
+
+func parseUnitParameterInteger(text string) (any, bool) {
+	if !integerParameterPattern.MatchString(text) {
+		return nil, false
+	}
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	return normalizeUnitParameterValue("integer", value)
+}
+
+func isOrderedParameterComparison(operator string) bool {
+	switch operator {
+	case "gt", "gte", "lt", "lte":
+		return true
+	}
+	return false
+}
+
+func usesParameterBusinessTimeZone(transform string) bool {
+	return transform == "auto" || transform == "dayTimestamp" || transform == "stringDateToDayTimestamp"
+}
+
+func unitParameterShapeIssue(binding engine.UnifiedParameterFieldBinding, paramType, shape string, field engine.Field) (string, string) {
+	switch shape {
+	case "":
+		if isSearchListOperator(binding.Operator) {
+			if paramType != "string" || field.Type != "string" {
+				return "/operator", "单值参数仅在文本字段上可启用多选"
+			}
+			binding.Operator = "eq"
+		}
+	case "list":
+		if !isSearchListOperator(binding.Operator) {
+			return "/operator", "清单须选择属于或不属于"
+		}
+		binding.Operator = "eq"
+	case "range":
+		textDate := paramType == "date" && field.Type == "string" && (binding.Transform == "auto" || topicDateFormats[binding.Transform] != "")
+		if !rangeParameterType(paramType) || !rangeParameterType(field.Type) && !textDate || binding.UsesValueMap() || binding.Operator != "between" {
+			return "/operator", "区间须使用原值和可排序的字段格式"
+		}
+		binding.Operator = "eq"
+	}
+	return unitParameterBindingIssue(binding, paramType, field)
+}
+
+func textUsesList(asset parameterAsset, bindings []engine.UnifiedParameterFieldBinding) bool {
+	return asset.Type == "string" && asset.Shape == "" && slices.ContainsFunc(bindings, func(binding engine.UnifiedParameterFieldBinding) bool {
+		return isSearchListOperator(binding.Operator)
+	})
+}
+
+func unitParameterBindingIssue(binding engine.UnifiedParameterFieldBinding, paramType string, field engine.Field) (string, string) {
+	if binding.FallbackToRaw && (binding.ValueSource != "valueMap" || paramType != "string" || field.Type != "string") {
+		return "/fallbackToRaw", "原值回退仅适用于文本字段的按值映射"
+	}
+	if binding.ValueSource != "" && binding.ValueSource != "raw" && binding.ValueSource != "valueMap" {
+		return "/valueSource", "请选择原值或按值映射"
+	}
+	if !binding.UsesValueMap() {
+		if len(binding.ValueMap) > 0 {
+			return "/valueMap", "使用原值时请清除值映射"
+		}
+		if binding.Transform == "auto" {
+			if !supportsAutomaticParameter(paramType, field.Type) {
+				return "/fieldId", "参数类型与目标字段不支持自动转换"
+			}
+			ordered := isOrderedParameterComparison(binding.Operator) && (rangeParameterType(field.Type) || paramType == "date" && field.Type == "string")
+			if binding.Operator != "eq" && binding.Operator != "neq" && !ordered {
+				return "/operator", "比较方式与目标字段类型不匹配"
+			}
+			return "", ""
+		}
+		target := topicSearchBinding{Operator: binding.Operator, Transform: binding.Transform}
+		if conversion, ok := unitParameterTypeConversions[binding.Transform]; ok && conversion == [2]string{paramType, field.Type} {
+			paramType, target.Transform = field.Type, "identity"
+		}
+		if isOrderedParameterComparison(target.Operator) && paramType == "date" && field.Type == "string" && topicDateFormats[target.Transform] != "" {
+			// Fixed-width date text preserves chronological order.
+			target.Operator = "eq"
+		}
+		if !target.supports(topicSearchParameter{Type: paramType}, field) {
+			return "", "请选择与参数及字段类型匹配的比较方式和加工方式"
+		}
+		return "", ""
+	}
+	if len(binding.ValueMap) == 0 && !binding.FallbackToRaw {
+		return "/valueMap", "请至少配置一个字段值对应的参数值"
+	}
+	if binding.Transform != "identity" || field.Type == "stringList" {
+		return "/valueMap", "按值映射须使用标量字段的实际值"
+	}
+	ordered := isOrderedParameterComparison(binding.Operator)
+	if binding.Operator != "eq" && binding.Operator != "neq" && (!ordered || !rangeParameterType(field.Type)) {
+		return "/operator", "请选择与字段类型匹配的比较方式"
+	}
+	type mappingKey struct{ from, to any }
+	seen := make(map[mappingKey]bool, len(binding.ValueMap))
+	for i, pair := range binding.ValueMap {
+		from, valid := normalizeUnitParameterValue(paramType, pair.From)
+		if !valid {
+			return fmt.Sprintf("/valueMap/%d/from", i), "参数值须与统一参数类型匹配"
+		}
+		if ordered && seen[mappingKey{from: from}] {
+			return fmt.Sprintf("/valueMap/%d/from", i), "大小比较时，每个参数值只能映射到一个字段值"
+		}
+		if binding.ValueSource == "" && seen[mappingKey{from: from}] {
+			return fmt.Sprintf("/valueMap/%d/from", i), "来源值不能重复"
+		}
+		to, valid := normalizeUnitParameterValue(field.Type, pair.To)
+		nullable := binding.ValueSource == "valueMap" && field.Nullable && pair.HasTargetValue() && pair.To == nil
+		if ordered && !valid {
+			return fmt.Sprintf("/valueMap/%d/to", i), "大小比较须选择与字段类型匹配的非空值"
+		}
+		if !valid && !nullable {
+			return fmt.Sprintf("/valueMap/%d/to", i), "目标值须与字段类型匹配"
+		}
+		key := mappingKey{from: from, to: to}
+		if binding.ValueSource == "" || ordered {
+			key.to = nil
+		} else if seen[key] {
+			return fmt.Sprintf("/valueMap/%d/to", i), "同一参数值和字段值的映射不能重复"
+		}
+		seen[key] = true
+	}
+	return "", ""
+}
+
+func unitParameterCondition(binding engine.UnifiedParameterFieldBinding, paramType string, canonical any, timezone string) (engine.Condition, error) {
+	condition := engine.Condition{FieldID: binding.FieldID, Operator: binding.Operator}
+	if !binding.UsesValueMap() {
+		switch binding.Transform {
+		case "integerToDecimal", "integerToString":
+			condition.Value = strconv.FormatInt(canonical.(int64), 10)
+		case "decimalToInteger":
+			value, valid := normalizeUnitParameterValue("integer", json.Number(canonical.(string)))
+			if !valid {
+				return engine.Condition{}, errors.New("数值转为整数字段时，参数值必须是安全范围内的整数")
+			}
+			condition.Value = value
+		case "stringToInteger":
+			value, valid := parseUnitParameterInteger(canonical.(string))
+			if !valid {
+				return engine.Condition{}, errors.New("文本转为整数字段时，参数值必须是安全范围内的十进制整数文本")
+			}
+			condition.Value = value
+		case "stringToDecimal":
+			value, valid := normalizeUnitParameterValue("decimal", canonical)
+			if !valid {
+				return engine.Condition{}, errors.New("文本转为小数字段时，参数值必须是十进制数文本")
+			}
+			condition.Value = value
+		case "stringToBoolean":
+			value, valid := parseSearchBoolean(canonical)
+			if !valid {
+				return engine.Condition{}, errors.New("文本转为布尔字段时，参数值必须是 true、false、1 或 0")
+			}
+			condition.Value = value
+		case "stringToTimestamp":
+			value, valid := parseSearchInstant(canonical)
+			if !valid {
+				return engine.Condition{}, errors.New("文本转时间戳时，参数值须使用带时区的 RFC3339 格式")
+			}
+			condition.Value = value
+		case "stringEpochSeconds", "stringEpochMilliseconds":
+			milliseconds := binding.Transform == "stringEpochMilliseconds"
+			value, valid := parseSearchEpoch(canonical, milliseconds)
+			if !valid {
+				unit := "秒"
+				if milliseconds {
+					unit = "毫秒"
+				}
+				return engine.Condition{}, errors.New("文本转时间戳时，参数值须为有效的 Unix " + unit + "整数文本")
+			}
+			condition.Value = value
+		case "stringDateToDayTimestamp":
+			for _, layout := range topicDateFormats {
+				if day, valid := parseSearchDate(canonical, layout); valid {
+					target := topicSearchBinding{FieldID: binding.FieldID, Operator: binding.Operator, Transform: "dayTimestamp"}
+					return target.condition(topicSearchParameter{Type: "date"}, day, timezone), nil
+				}
+			}
+			return engine.Condition{}, errors.New("按自然日匹配时间戳时，参数值须为 YYYYMMDD、YYYY-MM-DD 或 YYYY/MM/DD 格式的有效日期")
+		case "decimalToString":
+			condition.Value = canonical
+		case "booleanToString":
+			condition.Value = strconv.FormatBool(canonical.(bool))
+		default:
+			target := topicSearchBinding{FieldID: binding.FieldID, Operator: binding.Operator, Transform: binding.Transform}
+			condition = target.condition(topicSearchParameter{Type: paramType}, canonical, timezone)
+			condition.OrderedDateText = isOrderedParameterComparison(binding.Operator) && paramType == "date" && topicDateFormats[binding.Transform] != ""
+		}
+		return condition, nil
+	}
+	ordered := isOrderedParameterComparison(binding.Operator)
+	var values []any
+	includesNull := false
+	for _, pair := range binding.ValueMap {
+		if from, valid := normalizeUnitParameterValue(paramType, pair.From); !valid || from != canonical {
+			continue
+		}
+		if binding.ValueSource == "" && !ordered {
+			condition.Value = pair.To
+			return condition, nil
+		}
+		if pair.To == nil {
+			includesNull = true
+		} else {
+			values = append(values, pair.To)
+		}
+	}
+	if ordered {
+		if includesNull || len(values) > 1 {
+			return engine.Condition{}, errors.New("大小比较时，参数值须映射到一个非空字段值")
+		}
+		if len(values) == 1 {
+			condition.Value = values[0]
+			return condition, nil
+		}
+	}
+	switch len(values) {
+	case 0:
+		if !includesNull {
+			return engine.Condition{}, errors.New("输入值在字段的值映射中没有对应项")
+		}
+		if binding.Operator == "eq" {
+			condition.Operator = "isNull"
+		} else {
+			condition.Operator = "isNotNull"
+		}
+	case 1:
+		condition.Value = values[0]
+	default:
+		condition.Value = values
+		if binding.Operator == "eq" {
+			condition.Operator = "in"
+		} else {
+			condition.Operator = "notIn"
+		}
+	}
+	if includesNull && len(values) > 0 && binding.Operator == "eq" {
+		return engine.Condition{Any: []engine.Condition{condition, {FieldID: binding.FieldID, Operator: "isNull"}}}, nil
+	}
+	return condition, nil
+}
+
+func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) error {
+	if len(cfg.UnifiedParameterBindings) == 0 {
+		return nil
+	}
+	unitDatasets := sceneDatasets(cfg)
+	datasets := make(map[string]engine.Dataset, len(unitDatasets))
+	for _, dataset := range unitDatasets {
+		datasets[dataset.DatasetID] = dataset
+	}
+	seenParams := make(map[string]bool, len(cfg.UnifiedParameterBindings))
+	for parameterIndex, parameter := range cfg.UnifiedParameterBindings {
+		parameterPath := fmt.Sprintf("/config/unifiedParameterBindings/%d", parameterIndex)
+		asset, exists := rq.tenant.ParameterAssets[parameter.ParameterID]
+		if !exists || seenParams[parameter.ParameterID] {
+			return badConfig(parameterPath+"/parameterId", "请选择本租户内未重复的统一参数")
+		}
+		seenParams[parameter.ParameterID] = true
+		if len(parameter.Bindings) == 0 {
+			return badConfig(parameterPath+"/bindings", "请至少配置一个数据集字段")
+		}
+		excluded := make(map[string]bool, len(parameter.ExcludedDatasetIDs))
+		for index, datasetID := range parameter.ExcludedDatasetIDs {
+			if _, exists := datasets[datasetID]; !exists || excluded[datasetID] {
+				return badConfig(fmt.Sprintf("%s/excludedDatasetIds/%d", parameterPath, index), "排除的数据集须存在且不能重复")
+			}
+			excluded[datasetID] = true
+		}
+		covered := make(map[string]bool, len(datasets))
+		multiText := textUsesList(asset, parameter.Bindings)
+		type targetKey struct{ dataset, field, operator string }
+		seenTargets := make(map[targetKey]bool, len(parameter.Bindings))
+		for targetIndex, target := range parameter.Bindings {
+			path := fmt.Sprintf("%s/bindings/%d", parameterPath, targetIndex)
+			dataset, exists := datasets[target.DatasetID]
+			if !exists {
+				return badConfig(path+"/datasetId", "请选择分析单元内可用的数据集")
+			}
+			if excluded[target.DatasetID] {
+				return badConfig(path+"/datasetId", "已排除的数据集不能同时配置字段绑定")
+			}
+			if !covered[target.DatasetID] {
+				selected, _ := cfg.ForDataset(target.DatasetID)
+				for _, legacy := range selected.ParameterBindings {
+					if legacy.Name != asset.Code {
+						continue
+					}
+					if legacy.Type != asset.Type {
+						return badConfig(path+"/datasetId", "统一参数「"+asset.Code+"」与此数据集的同名旧参数类型冲突")
+					}
+					if asset.Shape != "" || multiText {
+						return badConfig(path+"/datasetId", "此数据集的同名旧参数只支持单值")
+					}
+				}
+			}
+			covered[target.DatasetID] = true
+			table, found := s.resolveTable(rq.tenant, dataset.TableID)
+			if !found || table.Disabled {
+				return badConfig(path+"/datasetId", "数据集的结果表不可用")
+			}
+			fieldIndex := slices.IndexFunc(table.Table.Fields, func(field engine.Field) bool { return field.ID == target.FieldID })
+			if fieldIndex < 0 {
+				return badConfig(path+"/fieldId", "请选择当前数据集的已登记字段")
+			}
+			key := targetKey{target.DatasetID, target.FieldID, target.Operator}
+			if seenTargets[key] {
+				return badConfig(path, "同一数据集、字段及比较方式的绑定只能配置一次")
+			}
+			seenTargets[key] = true
+			access, granted := rq.userDataGrants()[table.Table.ID]
+			if !granted || (access.Usable != nil && !includes(access.Usable, target.FieldID)) {
+				return denied()
+			}
+			if fieldPath, message := unitParameterShapeIssue(target, asset.Type, asset.Shape, table.Table.Fields[fieldIndex]); message != "" {
+				return badConfig(path+fieldPath, message)
+			}
+			if multiText && isOrderedParameterComparison(target.Operator) {
+				return badConfig(path+"/operator", "同一参数启用多选后不支持大小比较")
+			}
+			if timezone := cfg.DataScope.BusinessTimeZone; usesParameterBusinessTimeZone(target.Transform) && timezone != "" {
+				if _, err := time.LoadLocation(timezone); err != nil || timezone == "Local" {
+					return badConfig("/config/dataScope/businessTimeZone", "业务时区须使用有效的固定名称")
+				}
+			}
+		}
+		for _, dataset := range unitDatasets {
+			if !covered[dataset.DatasetID] && !excluded[dataset.DatasetID] {
+				name := dataset.Name
+				if name == "" {
+					name = dataset.DatasetID
+				}
+				return badConfig(parameterPath+"/bindings", "请为数据集「"+name+"」配置字段绑定或标记为不适用")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID string, input map[string]any, opts engine.Options) (engine.Result, error) {
+	grants := rq.userDataGrants()
+	if len(cfg.UnifiedParameterBindings) == 0 {
+		return s.executeSceneDataset(rq, cfg, datasetID, grants, input, opts)
+	}
+	if len(cfg.Datasets) > 0 && datasetID == "" {
+		datasetID = cfg.Datasets[0].DatasetID
+	}
+	selected, ok := cfg.ForDataset(datasetID)
+	if !ok {
+		return engine.Result{}, invalid("请选择分析单元的数据集", "/datasetId")
+	}
+	var search topicConfig
+	values := map[string]any{}
+	legacy := maps.Clone(input)
+	legacyDefinitions := selected.Parameters()
+	for _, declaration := range cfg.UnifiedParameterBindings {
+		asset, exists := rq.tenant.ParameterAssets[declaration.ParameterID]
+		value, present := input[asset.Code]
+		if !exists || !present {
+			continue
+		}
+		p := (topicUnifiedParameter{ParameterID: declaration.ParameterID}).declaration(asset)
+		if textUsesList(asset, declaration.Bindings) {
+			p.Shape = "list"
+		}
+		for _, field := range declaration.Bindings {
+			if field.DatasetID == datasetID {
+				p.Bindings = append(p.Bindings, unifiedSearchBinding("", field, cfg.DataScope.BusinessTimeZone))
+			}
+		}
+		legacyIndex := slices.IndexFunc(legacyDefinitions, func(p engine.Parameter) bool { return p.Name == asset.Code })
+		if legacyIndex < 0 {
+			delete(legacy, asset.Code)
+		} else if legacyDefinitions[legacyIndex].Type == "date" && asset.Type == "date" {
+			p.InputFormat = "YYYY-MM-DD"
+		}
+		if len(p.Bindings) == 0 {
+			continue
+		}
+		values[asset.Code] = value
+		search.SearchParameters = append(search.SearchParameters, p)
+	}
+	if len(search.SearchParameters) == 0 {
+		return s.executeSelectedSceneDataset(rq, selected, datasetID, grants, legacy, opts)
+	}
+	if err := s.validateUnitParameterBindings(rq, cfg); err != nil {
+		return engine.Result{}, err
+	}
+	normalized, err := search.normalizeSearch(nil, nil, values)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	var conditions []engine.Condition
+	automatic := s.automaticParameters(rq, selected, grants)
+	for _, p := range search.SearchParameters {
+		if _, shared := legacy[p.Name]; shared {
+			legacy[p.Name] = normalized[p.Name]
+		}
+		for _, binding := range p.Bindings {
+			binding, err := automatic.bind(binding, p, normalized[p.Name])
+			if err != nil {
+				return engine.Result{}, err
+			}
+			condition, err := binding.searchCondition(p, normalized[p.Name], cfg.DataScope.BusinessTimeZone)
+			if err != nil {
+				return engine.Result{}, err
+			}
+			conditions = append(conditions, condition)
+		}
+	}
+	result, err := s.executeSelectedSceneDataset(rq, withSearchConditions(selected, conditions), datasetID, grants, legacy, opts)
+	if err == nil {
+		maps.Copy(result.AppliedParams, normalized)
+	}
+	return result, err
+}

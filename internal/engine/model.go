@@ -33,7 +33,8 @@ type AnalysisNote struct {
 }
 
 type Scope struct {
-	TableID          string     `json:"tableId"`
+	TableID string `json:"tableId"`
+	// Preserves the date boundaries of historical scene releases.
 	BusinessTimeZone string     `json:"businessTimeZone,omitempty"`
 	FixedFilter      *Condition `json:"fixedFilter,omitempty"`
 }
@@ -65,6 +66,57 @@ type ParameterBinding struct {
 	Transform string `json:"transform,omitempty"`
 }
 
+type UnifiedParameterBinding struct {
+	ParameterID        string                         `json:"parameterId"`
+	Bindings           []UnifiedParameterFieldBinding `json:"bindings"`
+	ExcludedDatasetIDs []string                       `json:"excludedDatasetIds,omitempty"`
+}
+
+type UnifiedParameterFieldBinding struct {
+	DatasetID     string                  `json:"datasetId,omitempty"`
+	FieldID       string                  `json:"fieldId"`
+	Operator      string                  `json:"operator"`
+	ValueSource   string                  `json:"valueSource,omitempty"`
+	Transform     string                  `json:"transform"`
+	ValueMap      []ParameterValueMapping `json:"valueMap,omitempty"`
+	FallbackToRaw bool                    `json:"fallbackToRaw,omitempty"`
+}
+
+func (b UnifiedParameterFieldBinding) UsesValueMap() bool {
+	return b.ValueSource == "valueMap" || (b.ValueSource == "" && len(b.ValueMap) > 0)
+}
+
+type ParameterValueMapping struct {
+	From any `json:"from"`
+	To   any `json:"to"`
+
+	targetMissing bool
+}
+
+func (p ParameterValueMapping) HasTargetValue() bool {
+	return !p.targetMissing
+}
+
+func (p *ParameterValueMapping) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		From any             `json:"from"`
+		To   json.RawMessage `json:"to"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	*p = ParameterValueMapping{From: wire.From, targetMissing: len(wire.To) == 0}
+	if p.targetMissing {
+		return nil
+	}
+	decoder = json.NewDecoder(bytes.NewReader(wire.To))
+	decoder.UseNumber()
+	return decoder.Decode(&p.To)
+}
+
 type Constraint struct {
 	Left     string `json:"left"`
 	Operator string `json:"operator"`
@@ -80,6 +132,9 @@ type Condition struct {
 	ValueSource  string      `json:"valueSource,omitempty"`
 	Parameter    string      `json:"parameter,omitempty"`
 	RightFieldID string      `json:"rightFieldId,omitempty"`
+	// OrderedDateText is set for runtime bounds formatted as fixed-width dates.
+	OrderedDateText bool   `json:"-"`
+	DateTextLayout  string `json:"-"`
 }
 
 type DerivedField struct {
@@ -107,10 +162,10 @@ type Rule struct {
 }
 
 type AgentRule struct {
-	RuleID      string `json:"ruleId"`
-	Name        string `json:"name"`
-	Type        string `json:"type"`
-	DatasetID   string `json:"datasetId,omitempty"`
+	RuleID string `json:"ruleId"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	RuleDatasetScope
 	Weight      int    `json:"weight"`
 	Enabled     bool   `json:"enabled"`
 	Instruction string `json:"instruction"`
@@ -126,21 +181,29 @@ type Action struct {
 }
 
 type Config struct {
-	Name                 string             `json:"name"`
-	Description          string             `json:"description"`
-	AnalysisNotes        []AnalysisNote     `json:"analysisNotes"`
-	AnalysisMarkdown     string             `json:"analysisMarkdown,omitempty"`
-	Tags                 []string           `json:"tags"`
-	Datasets             []Dataset          `json:"datasets,omitzero"`
-	DataScope            Scope              `json:"dataScope"`
-	ParameterBindings    []ParameterBinding `json:"parameterBindings"`
-	ParameterConstraints []Constraint       `json:"parameterConstraints,omitempty"`
-	DerivedFields        []DerivedField     `json:"derivedFields"`
-	Columns              []ConfigColumn     `json:"columns"`
-	LogicRules           []Rule             `json:"logicRules"`
-	StyleRules           []Rule             `json:"styleRules"`
-	AgentLogicRules      []AgentRule        `json:"agentLogicRules,omitempty"`
-	AgentStyleRules      []AgentRule        `json:"agentStyleRules,omitempty"`
+	AnalysisUnitCode          string             `json:"analysisUnitCode,omitempty"`
+	AnalysisUnitVersion       int                `json:"analysisUnitVersion,omitempty"`
+	AnalysisUnitFollowCurrent bool               `json:"analysisUnitFollowCurrent,omitempty"`
+	Name                      string             `json:"name"`
+	Description               string             `json:"description"`
+	AnalysisNotes             []AnalysisNote     `json:"analysisNotes"`
+	AnalysisMarkdown          string             `json:"analysisMarkdown,omitempty"`
+	Tags                      []string           `json:"tags"`
+	Datasets                  []Dataset          `json:"datasets,omitzero"`
+	DataScope                 Scope              `json:"dataScope"`
+	ParameterBindings         []ParameterBinding `json:"parameterBindings"`
+	ParameterConstraints      []Constraint       `json:"parameterConstraints,omitempty"`
+	DerivedFields             []DerivedField     `json:"derivedFields"`
+	Columns                   []ConfigColumn     `json:"columns"`
+	LogicRules                []Rule             `json:"logicRules"`
+	StyleRules                []Rule             `json:"styleRules"`
+	AgentLogicRules           []AgentRule        `json:"agentLogicRules,omitempty"`
+	AgentStyleRules           []AgentRule        `json:"agentStyleRules,omitempty"`
+	RuleOptimization          *RuleOptimization  `json:"ruleOptimization,omitempty"`
+
+	UnifiedParameterBindings []UnifiedParameterBinding `json:"unifiedParameterBindings,omitempty"`
+	// SearchConditions are the request's resolved physical-field predicates, also included in FixedFilter.
+	SearchConditions []Condition `json:"-"`
 
 	defaultDatasetColumns bool
 }
@@ -157,7 +220,7 @@ func DecodeConfig(raw json.RawMessage) (Config, error) {
 	var cfg Config
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || raw[0] != '{' {
-		return cfg, errors.New("场景配置应为对象")
+		return cfg, errors.New("分析单元配置应为对象")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -166,7 +229,7 @@ func DecodeConfig(raw json.RawMessage) (Config, error) {
 		return cfg, err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return cfg, errors.New("场景配置应为单个对象")
+		return cfg, errors.New("分析单元配置应为单个对象")
 	}
 	return cfg, nil
 }
@@ -197,19 +260,21 @@ type Hit struct {
 }
 
 type Row struct {
-	Data  map[string]any `json:"data"`
-	Style RowStyle       `json:"style"`
-	Hits  []Hit          `json:"hits,omitempty"`
+	Data      map[string]any `json:"data"`
+	Style     RowStyle       `json:"style"`
+	Hits      []Hit          `json:"hits,omitempty"`
+	SourceKey []any          `json:"-"`
 }
 
 type Options struct {
-	Limit            int
-	ScanLimit        int
-	After            []any
-	OrganizationIDs  []string
-	UsableFieldIDs   []string
-	ReadableFieldIDs []string
-	PublicFieldIDs   []string
+	Limit             int
+	ScanLimit         int
+	After             []any
+	OrganizationIDs   []string
+	UsableFieldIDs    []string
+	ReadableFieldIDs  []string
+	PublicFieldIDs    []string
+	IncludeSourceKeys bool
 }
 
 type Result struct {

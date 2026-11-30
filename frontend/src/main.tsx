@@ -1,16 +1,22 @@
-import { Blocks, ChevronDown, Database, FileSliders, FileText, GitBranch, Layers3, LogOut, Menu, Network, PanelTop, Settings2, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react'
+import { Blocks, ChevronDown, Database, FileSliders, Layers3, LogOut, Menu, Network, Settings2, UserRound, X } from 'lucide-react'
 import { StrictMode, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { APIError, admin, adminPath, collect, formatTime, permitted, resources, spacePath, textValue, type ResourceType, type Session, type Tenant, type Version } from './api'
-import { Callers } from './Callers'
+import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, textValue, type ResourceType, type Session, type Version } from './api'
+import { APIKeys } from './APIKeys'
 import type { PreviewSettings } from './Preview'
-import { ResourceEditor, ResourceList, isSceneRuleTab, resourceHref } from './Resources'
+import { NewRuleConfiguration, ResourceEditor, ResourceList, isSceneRuleTab, resourceHref } from './Resources'
 import { Sources } from './Sources'
+import { ParameterAssets } from './ParameterAssets'
 import { ResultTables } from './ResultTables'
-import { AcceptInvitation, ActivityLogs, Members, PlatformAdmin } from './WorkspaceAdmin'
+import { SharedTopicAPIDocument } from './TopicAPIDocument'
+import { ActivityLogs, Users } from './WorkspaceAdmin'
 import { Assistant } from './Assistant'
-import { Badge, Button, Card, Empty, ErrorNotice, Loading, PageHead, Status, TableScroll, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, useLoad } from './ui'
+import './theme.css'
 import './styles.css'
+import './management.css'
+import './topic.css'
+import './editor.css'
 
 function locationHref() {
   return window.location.pathname + window.location.search
@@ -20,50 +26,108 @@ function decode(segment: string) {
   try { return decodeURIComponent(segment) } catch { return '' }
 }
 
-function editorPath(path: string) {
-  return path.replace(/^(\/workspaces\/[^/]+)\/(?:scenes|rule-configurations)(\/[^/]+)\/?$/, '$1/scenes$2')
+function editorLocation(url: URL) {
+  const path = isSceneRuleTab(url.searchParams.get('tab') ?? '')
+    ? url.pathname.replace(/^((?:\/(?:records|workspaces)\/[^/]+)?)\/scenes(\/[^/]+)\/?$/, '$1/rule-configurations$2')
+    : url.pathname
+  if (/^(?:\/(?:records|workspaces)\/[^/]+)?\/rule-configurations\/new\/?$/.test(path)) {
+    return path + '?scene=' + encodeURIComponent(url.searchParams.get('scene') ?? '')
+  }
+  return path
 }
 
 type NavigateOptions = { replace?: boolean; force?: boolean }
+type DiscardRequest = { proceed: () => void; cancel?: () => void }
 
-const navModules = [
-  { key: 'sources', label: '数据源', icon: Database, permissions: ['source.read'] },
+const workspaceModules = [
+  { key: 'sources', label: '资产管理', icon: Database, permissions: ['source.read'] },
   { key: 'scenes', label: resources.scenes.label, icon: Layers3, permissions: ['scene.read'] },
   { key: 'rule-configurations', label: '规则配置', icon: FileSliders, permissions: ['scene.read'] },
-  { key: 'topics', label: '主题', icon: Network, permissions: ['topic.read'] },
-  { key: 'services', label: '对外服务', icon: PanelTop, permissions: ['ruleService.read', 'dataService.read'] },
-  { key: 'callers', label: '调用方', icon: SquareTerminal, permissions: ['caller.read'] },
-  { key: 'versions', label: '版本', icon: GitBranch, permissions: ['scene.read', 'topic.read', 'ruleService.read', 'dataService.read'] },
-  { key: 'members', label: '成员', icon: UsersRound, permissions: ['member.read'] },
-  { key: 'logs', label: '日志', icon: FileText, permissions: ['audit.read', 'callLog.read'] },
+  { key: 'topics', label: resources.topics.label, icon: Network, permissions: ['topic.read'] },
 ]
+
+const managementModules = [
+  { key: 'api-keys', label: 'API Key', permissions: ['apiKey.manage'] },
+  { key: 'versions', label: '版本', permissions: ['scene.read', 'topic.read', 'ruleService.read', 'conclusionService.read', 'dataService.read'] },
+  { key: 'members', label: '成员', permissions: ['user.read'] },
+  { key: 'logs', label: '日志', permissions: ['audit.read', 'callLog.read'] },
+]
+
+const navModules = [...workspaceModules, ...managementModules]
+
+function canNavigate(module: { permissions: string[] }, capabilities: string[] | undefined) {
+  return module.permissions.some(permission => permitted(capabilities, permission))
+}
 
 function App() {
   const [href, setHref] = useState(locationHref)
   const currentHref = useRef(href)
   const dirty = useRef(false)
   const [sessionRevision, setSessionRevision] = useState(0)
-  const [workspaceSession, setWorkspaceSession] = useState<Session>()
   const [actionError, setActionError] = useState<unknown>()
+  const [discardRequest, setDiscardRequest] = useState<DiscardRequest>()
   const [menu, setMenu] = useState(false)
+  const menuTrigger = useRef<HTMLButtonElement>(null)
+  const sidebar = useRef<HTMLElement>(null)
   const [previewHandoff, setPreviewHandoff] = useState<{ path: string; settings: PreviewSettings }>()
   const probed = useLoad(signal => admin<Session>('/session', { signal }), String(sessionRevision))
-  const session = workspaceSession ?? probed.data
+  const session = probed.data
   const route = new URL(href, window.location.origin)
   const segments = route.pathname.split('/').filter(Boolean).map(decode)
-  const pathTenant = segments[0] === 'workspaces' ? segments[1] : undefined
-  const tenant = session?.tenants?.find(item => item.tenantId === (pathTenant ?? session.tenantId))
-  const currentKey = segments[2] || 'sources'
-  const tab = route.searchParams.get('tab') || (currentKey === 'rule-configurations' ? 'logic' : 'overview')
+  const hasScope = segments[0] === 'workspaces' || segments[0] === 'records'
+  const pathScope = hasScope ? segments[1] : undefined
+  const scope = pathScope ?? session?.contentScope
+  const pageSegments = hasScope ? segments.slice(2) : segments
+  const currentKey = pageSegments[0] || 'sources'
+  const detail = pageSegments[1]
+  const tab = route.searchParams.get('tab') || (currentKey === 'rule-configurations' ? 'workflow' : 'overview')
   const isScene = currentKey === 'scenes' || currentKey === 'rule-configurations'
-  const ruleConfiguration = currentKey === 'rule-configurations' || currentKey === 'scenes' && !!segments[3] && isSceneRuleTab(tab)
-  const activeModule = ruleConfiguration ? 'rule-configurations' : currentKey
+  const ruleConfiguration = currentKey === 'rule-configurations' || currentKey === 'scenes' && !!detail && isSceneRuleTab(tab)
+  const currentModule = ['parameter-assets', 'result-tables'].includes(currentKey) ? 'sources'
+    : ruleConfiguration ? 'rule-configurations' : currentKey
+  const platformHome = currentKey === 'platform' || currentKey === 'callers'
+  const managementPage = platformHome || managementModules.some(module => module.key === currentKey)
 
   const setDirty = useCallback((value: boolean) => { dirty.current = value }, [])
-  const mayLeave = useCallback(() => !dirty.current || window.confirm('当前表单有未保存改动。放弃改动并离开？'), [])
+  const dismissMenu = useCallback(() => {
+    setMenu(false)
+    menuTrigger.current?.focus()
+  }, [])
 
-  const navigate = useCallback((next: string, options: NavigateOptions = {}) => {
-    if (next === currentHref.current || !options.force && !mayLeave()) return
+  useEffect(() => {
+    if (!menu) return
+    const narrow = getComputedStyle(document.documentElement).getPropertyValue('--mobile-breakpoint').trim()
+    const viewport = window.matchMedia(`(max-width: ${narrow})`)
+    const frame = window.requestAnimationFrame(() => {
+      const target = sidebar.current?.querySelector<HTMLAnchorElement>('a[aria-current="page"]') ??
+        sidebar.current?.querySelector<HTMLAnchorElement>('a')
+      target?.focus()
+    })
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog:modal')) {
+        event.preventDefault()
+        dismissMenu()
+      }
+    }
+    function handleViewport() {
+      if (!viewport.matches) setMenu(false)
+    }
+    window.addEventListener('keydown', handleEscape)
+    viewport.addEventListener('change', handleViewport)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      window.removeEventListener('keydown', handleEscape)
+      viewport.removeEventListener('change', handleViewport)
+    }
+  }, [menu, dismissMenu])
+
+  const navigate = useCallback(function navigate(next: string, options: NavigateOptions = {}) {
+    if (next === currentHref.current) return
+    if (!options.force && dirty.current) {
+      setDiscardRequest({ proceed: () => navigate(next, { ...options, force: true }) })
+      return
+    }
+    setDiscardRequest(undefined)
     const method = options.replace ? 'replaceState' : 'pushState'
     const previousPath = new URL(currentHref.current, window.location.origin).pathname
     window.history[method](null, '', next)
@@ -76,21 +140,28 @@ function App() {
       window.scrollTo(0, 0)
       window.requestAnimationFrame(() => document.getElementById('main-content')?.focus({ preventScroll: true }))
     }
-  }, [mayLeave])
+  }, [])
 
   useEffect(() => {
     function onPop() {
       const next = locationHref()
-      const oldPath = new URL(currentHref.current, window.location.origin).pathname
-      const newPath = new URL(next, window.location.origin).pathname
-      if (editorPath(oldPath) !== editorPath(newPath) && !mayLeave()) {
-        window.history.pushState(null, '', currentHref.current)
+      const previous = new URL(currentHref.current, window.location.origin)
+      const nextRoute = new URL(next, window.location.origin)
+      function applyLocation() {
+        currentHref.current = next
+        setHref(next)
+        setMenu(false)
+        setPreviewHandoff(previous => previous?.path === nextRoute.pathname ? previous : undefined)
+      }
+      if (dirty.current && editorLocation(previous) !== editorLocation(nextRoute)) {
+        setDiscardRequest({
+          proceed: applyLocation,
+          cancel: () => window.history.pushState(null, '', currentHref.current),
+        })
         return
       }
-      currentHref.current = next
-      setHref(next)
-      setMenu(false)
-      setPreviewHandoff(previous => previous?.path === newPath ? previous : undefined)
+      setDiscardRequest(undefined)
+      applyLocation()
     }
     function beforeUnload(event: BeforeUnloadEvent) {
       if (!dirty.current) return
@@ -103,13 +174,13 @@ function App() {
       window.removeEventListener('popstate', onPop)
       window.removeEventListener('beforeunload', beforeUnload)
     }
-  }, [mayLeave])
+  }, [])
 
   useEffect(() => {
-    if (!session || pathTenant || !session.tenantId || segments.length) return
-    const entry = navModules.find(module => module.permissions.some(permission => permitted(session.capabilities, permission)))?.key || 'sources'
-    navigate('/workspaces/' + encodeURIComponent(session.tenantId) + '/' + entry, { replace: true, force: true })
-  }, [session, pathTenant, segments.length, navigate])
+    if (!session || segments.length) return
+    const entry = navModules.find(module => canNavigate(module, session.capabilities))?.key || 'sources'
+    navigate('/' + entry, { replace: true, force: true })
+  }, [session, segments.length, navigate])
 
   function follow(event: MouseEvent<HTMLAnchorElement>, address: string, keepForm = false) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
@@ -119,31 +190,14 @@ function App() {
 
   function link(address: string, label: string) {
     const url = new URL(address, window.location.origin)
-    return <a href={address} onClick={event => follow(event, address, editorPath(url.pathname) === editorPath(route.pathname))} aria-current={address === href ? 'page' : undefined}>{label}</a>
-  }
-
-  async function changeTenant(next: string) {
-    if (!session || !next || next === tenant?.tenantId || !mayLeave()) return
-    setActionError(undefined)
-    try {
-      const active = await admin<{ tenantId: string; role: string; capabilities: string[] }>('/session/tenant', {
-        method: 'POST', csrf: session.csrfToken, body: { tenantId: next },
-      })
-      setWorkspaceSession({ ...session, tenantId: active.tenantId, capabilities: active.capabilities })
-      const entry = navModules.find(module => module.key === activeModule && module.permissions.some(permission => permitted(active.capabilities, permission)))
-        ?? navModules.find(module => module.permissions.some(permission => permitted(active.capabilities, permission)))
-      navigate('/workspaces/' + encodeURIComponent(active.tenantId) + '/' + (entry?.key || 'sources'), { force: true })
-    } catch (error) {
-      setActionError(error)
-    }
+    return <a href={address} onClick={event => follow(event, address, editorLocation(url) === editorLocation(route))} aria-current={address === href ? 'page' : undefined}>{label}</a>
   }
 
   async function logout() {
-    if (!session || !mayLeave()) return
+    if (!session) return
     setActionError(undefined)
     try {
       await admin('/auth/logout', { method: 'POST', csrf: session.csrfToken, body: {} })
-      setWorkspaceSession(undefined)
       setSessionRevision(value => value + 1)
       navigate('/', { force: true, replace: true })
     } catch (error) {
@@ -151,111 +205,130 @@ function App() {
     }
   }
 
+  function requestLogout() {
+    if (dirty.current) setDiscardRequest({ proceed: () => void logout() })
+    else void logout()
+  }
+
   if (!session) {
     const isUnauthorized = probed.error instanceof APIError && probed.error.status === 401
-    const targetPath = route.pathname.startsWith('/workspaces/') || segments[0] === 'invitations' || segments[0] === 'platform' ? href : '/'
+    const targetPath = href
     return <div className="login-shell">
       <div className="login-brand"><Brand /></div>
-      <Card className="login-card">
+      <main className="login-content"><Card className="login-card">
         <span className="login-icon"><Blocks size={28} /></span>
         <h1>登录规则管理平台</h1>
-        <p className="muted">进入工作区后，管理数据源、规则和发布版本。</p>
+        <p className="muted">登录后管理数据源、规则和发布版本。</p>
         {probed.loading && <Loading label="正在检查登录状态" />}
         {isUnauthorized && <div className="actions">
-          <a className="button button-primary" href={adminPath + '/auth/login?returnTo=' + encodeURIComponent(targetPath)}>使用统一身份登录</a>
-          {segments[0] === 'invitations' && <a className="button" href={adminPath + '/auth/login?account=secondary&returnTo=' + encodeURIComponent(targetPath)}>以本地样例用户登录</a>}
+          <a className="button button-primary" href={adminPath + '/auth/login?returnTo=' + encodeURIComponent(targetPath)}>使用海尔 IAM 登录</a>
         </div>}
         {!probed.loading && !isUnauthorized && <ErrorNotice error={probed.error} retry={probed.reload} />}
-      </Card>
+      </Card></main>
     </div>
   }
 
-  const root = tenant ? '/workspaces/' + encodeURIComponent(tenant.tenantId) : ''
-  const base = tenant ? spacePath(tenant.tenantId) : ''
-  const capabilities = session.capabilities ?? []
-  const available = navModules.filter(module => module.permissions.some(permission => permitted(capabilities, permission)))
-  const firstService = permitted(capabilities, 'ruleService.read') ? 'rule-services' : 'data-services'
-  const inResourceEditor = ((isScene || currentKey === 'topics') && !!segments[3]) || (currentKey === 'services' && !!segments[4])
-  const assistantKind = currentKey === 'sources' ? 'dataSource' : isScene ? 'scene' : currentKey === 'topics' ? 'topic'
-    : currentKey === 'versions' ? 'version' : currentKey === 'services' ? firstService === 'rule-services' ? 'ruleService' : 'dataService' : 'workspace'
+  const root = pathScope ? recordPath(pathScope) : ''
+  const base = scope ? recordPath(scope) : ''
+  const capabilities = session.capabilities
+  const available = workspaceModules.filter(module => canNavigate(module, capabilities))
+  const management = managementModules.filter(module => canNavigate(module, capabilities))
+  const platformHref = '/platform'
+  const managementKey = platformHome ? management[0]?.key : currentKey
+  const managementTabs = management.map(module => ({ ...module, href: '/' + module.key }))
+  const serviceTypes = ['rule-services', 'conclusion-services', 'data-services'] as const
+  const firstService = serviceTypes.find(type => permitted(capabilities, resources[type].capability + '.read')) ?? 'data-services'
+  const selectedService = serviceTypes.find(type => type === detail) ?? firstService
+  const inResourceEditor = ((isScene || currentKey === 'topics') && !!detail) || (currentKey === 'services' && !!pageSegments[2])
+  const assistantKind = managementPage ? managementKey === 'versions' ? 'version' : 'workspace'
+    : currentKey === 'sources' ? 'dataSource' : isScene ? 'scene' : currentKey === 'topics' ? 'topic'
+      : currentKey === 'services' ? resources[selectedService].capability : 'workspace'
 
   function renderWorkspace() {
-    if (segments[0] === 'platform' && session?.user.platformRole === 'platform_admin') {
-      return <PlatformAdmin csrf={session.csrfToken} refreshSession={async () => {
-        setWorkspaceSession(await admin<Session>('/session'))
-      }} />
-    }
-    if (segments[0] === 'invitations' && segments[1]) return <AcceptInvitation csrf={session!.csrfToken} id={segments[1]} />
-    if (!tenant) return <Card><Empty>{pathTenant ? '该工作区不可访问。可使用页头的租户选择器进入其他工作区。' : '当前账号没有有效的工作区。'}</Empty></Card>
     const common = { base, root, csrf: session!.csrfToken, capabilities, link, navigate }
+    const assetNavigation = <nav className="route-tabs" aria-label="资产管理页签">
+      {link('/sources', '数据源')}{link('/parameter-assets', '参数管理')}
+    </nav>
     if (currentKey === 'sources') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
-      sourceId={segments[3]} key={tenant.tenantId + '/' + (segments[3] || '')} />
+      navigation={assetNavigation} sourceId={detail} key={base + '/' + (detail || '')} />
+    if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
+      canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={assetNavigation} key={base} />
     if (currentKey === 'result-tables' && permitted(capabilities, 'resultTable.manage')) return <ResultTables {...common}
-      tableId={segments[3]} userId={session!.user.userId} sourceId={route.searchParams.get('sourceId') || undefined}
-      key={base + '/result-tables/' + (segments[3] || '')} />
-    if (currentKey === 'callers') return <Callers {...common} callerId={segments[3]} key={tenant.tenantId + '/' + (segments[3] || '')} />
-    if (currentKey === 'versions') return <VersionIndex {...common} key={tenant.tenantId} />
-    if (currentKey === 'members') return <Members {...common} key={tenant.tenantId} />
-    if (currentKey === 'logs') return <ActivityLogs {...common} key={tenant.tenantId} />
+      tableId={detail} userId={session!.user.userId} canGrant={session!.user.role === 'admin'} sourceId={route.searchParams.get('sourceId') || undefined}
+      key={base + '/result-tables/' + (detail || '')} />
+    if (managementPage) {
+      if (!management.some(module => module.key === managementKey)) return <Card><Empty>当前账号没有此管理页面的访问权限。</Empty></Card>
+      switch (managementKey) {
+        case 'api-keys': return <APIKeys csrf={session!.csrfToken} />
+        case 'versions': return <VersionIndex link={link} />
+        case 'members': return <Users csrf={session!.csrfToken} userId={session!.user.userId} />
+        case 'logs': return <ActivityLogs />
+      }
+    }
     if (isScene || currentKey === 'topics' || currentKey === 'services') {
       const type: ResourceType = currentKey === 'services'
-        ? (segments[3] === 'data-services' ? 'data-services' : segments[3] === 'rule-services' ? 'rule-services' : firstService)
-        : isScene ? 'scenes' : 'topics'
-      const code = currentKey === 'services' ? segments[4] : segments[3]
-      return code ? <ResourceEditor {...common} type={type} ruleConfiguration={ruleConfiguration} routeCode={code} tab={tab} setDirty={setDirty}
-        initialPreview={previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined}
-        carryPreview={(path, settings) => setPreviewHandoff({ path, settings })} key={base + '/' + type + '/' + code} />
-        : <ResourceList {...common} type={type} ruleConfiguration={ruleConfiguration} key={base + '/' + (ruleConfiguration ? 'rule-configurations' : type)} />
+        ? selectedService
+        : ruleConfiguration ? 'rule-configurations' : isScene ? 'scenes' : 'topics'
+      const code = currentKey === 'services' ? pageSegments[2] : detail
+      const editorProps = { ...common, setDirty, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
+        carryPreview: (path: string, settings: PreviewSettings) => setPreviewHandoff({ path, settings }) }
+      if (ruleConfiguration && code === 'new') {
+        return <NewRuleConfiguration {...editorProps} sceneCode={route.searchParams.get('scene') ?? ''} key={base} />
+      }
+      const group = ruleConfiguration ? 'rule-configurations' : type
+      return code ? <ResourceEditor {...editorProps} type={type} ruleConfiguration={ruleConfiguration} routeCode={code} tab={tab} key={base + '/' + group + '/' + code} />
+        : <ResourceList {...common} type={type} ruleConfiguration={ruleConfiguration} key={base + '/' + group} />
     }
-    return <Card><Empty action={root && link(root + '/sources', '返回数据源')}>此工作区页面不存在。</Empty></Card>
+    return <Card><Empty action={link('/sources', '返回数据源')}>页面不存在。</Empty></Card>
   }
 
   const displayName = session.user.displayName || session.user.name || session.user.email || session.user.userId
   return <div className="app-shell">
     <a className="skip-link" href="#main-content">跳至主内容</a>
     <header className="topbar">
-      <div className="topbar-brand"><Button className="mobile-toggle icon-button" aria-label={menu ? '关闭导航' : '打开导航'} aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? <X size={20} /> : <Menu size={20} />}</Button><Brand /></div>
+      <div className="topbar-brand"><Button ref={menuTrigger} className="mobile-toggle icon-button" aria-label={menu ? '关闭导航' : '打开导航'}
+        aria-expanded={menu} aria-controls="workspace-navigation" onClick={() => menu ? dismissMenu() : setMenu(true)}>
+        {menu ? <X size={20} /> : <Menu size={20} />}
+      </Button><Brand /></div>
       <div className="topbar-actions">
-        {base && !inResourceEditor && <Assistant key={route.pathname} base={base} csrf={session.csrfToken}
-          page={{ kind: assistantKind, mode: currentKey === 'sources' && segments[3] ? segments[3] === 'new' ? 'create' : 'view' : 'list',
-            sourceId: currentKey === 'sources' && segments[3] !== 'new' ? segments[3] : undefined }} />}
-        <label className="tenant-select">
-          <span className="sr-only">切换工作区</span>
-          <select value={tenant?.tenantId ?? ''} onChange={event => void changeTenant(event.target.value)}>
-            {!tenant && <option value="">选择工作区</option>}
-            {session.tenants?.map(item => <option key={item.tenantId} value={item.tenantId}>{tenantName(item)}</option>)}
-          </select><ChevronDown size={15} aria-hidden="true" />
-        </label>
+        {base && !managementPage && !inResourceEditor && <Assistant key={route.pathname} base={base} csrf={session.csrfToken}
+          page={{ kind: assistantKind, mode: currentKey === 'sources' && detail ? detail === 'new' ? 'create' : 'view' : 'list',
+            sourceId: currentKey === 'sources' && detail !== 'new' ? detail : undefined }} />}
         <details className="account">
           <summary aria-label="账号菜单"><span className="avatar"><UserRound size={17} /></span><span className="account-name">{displayName}</span><ChevronDown size={14} /></summary>
           <div className="account-menu"><strong>{displayName}</strong>
+            <small>{session.user.role === 'admin' ? '管理员' : '普通用户'}</small>
             {session.user.email && <small>{session.user.email}</small>}
-            <Button onClick={() => void logout()}><LogOut size={16} />退出登录</Button>
+            <Button onClick={requestLogout}><LogOut size={16} />退出登录</Button>
           </div>
         </details>
       </div>
     </header>
     <div className="workspace-shell">
-      <aside className={'sidebar ' + (menu ? 'sidebar-open' : '')} aria-label="工作区导航">
-        <div className="sidebar-title">工作区</div>
-        <nav>{root && available.map(module => {
-          const address = root + '/' + module.key + (module.key === 'services' ? '/' + firstService : '')
-          return <a key={module.key} href={address} aria-current={activeModule === module.key ? 'page' : undefined} onClick={event => follow(event, address)}>
+      {menu && <div className="navigation-scrim" aria-hidden="true" onClick={dismissMenu} />}
+      <aside ref={sidebar} id="workspace-navigation" className={'sidebar ' + (menu ? 'sidebar-open' : '')} aria-label="主导航">
+        <nav>{available.map(module => {
+          const address = '/' + module.key
+          return <a key={module.key} href={address} aria-current={!managementPage && currentModule === module.key ? 'page' : undefined} onClick={event => follow(event, address)}>
             <module.icon size={18} aria-hidden="true" /><span>{module.label}</span>
           </a>
-        })}{session.user.platformRole === 'platform_admin' && <a href="/platform" aria-current={segments[0] === 'platform' ? 'page' : undefined}
-          onClick={event => follow(event, '/platform')}><Settings2 size={18} aria-hidden="true" /><span>平台管理</span></a>}</nav>
+        })}{managementTabs.length > 0 && <a href={platformHref} aria-current={managementPage ? 'page' : undefined}
+          onClick={event => follow(event, platformHref)}><Settings2 size={18} aria-hidden="true" /><span>平台管理</span></a>}</nav>
       </aside>
-      <main tabIndex={-1} id="main-content" className="main-content">
+      <main tabIndex={-1} id="main-content" className="main-content" inert={menu || undefined}>
         <ErrorNotice error={actionError} />
+        {managementPage && managementTabs.length > 0 && <nav className="route-tabs" aria-label="平台管理页签">
+          {managementTabs.map(entry => <a key={entry.key} href={entry.href} onClick={event => follow(event, entry.href)}
+            aria-current={managementKey === entry.key ? 'page' : undefined}>{entry.label}</a>)}
+        </nav>}
         {renderWorkspace()}
       </main>
     </div>
+    <ConfirmDialog open={!!discardRequest} title="放弃未保存的改动？"
+      description="当前表单的改动尚未保存。" confirmLabel="放弃改动" danger
+      onConfirm={() => { setDiscardRequest(undefined); discardRequest?.proceed() }}
+      onDismiss={() => { setDiscardRequest(undefined); discardRequest?.cancel?.() }} />
   </div>
-}
-
-function tenantName(tenant: Tenant) {
-  return tenant.name || tenant.code || tenant.tenantId
 }
 
 function Brand() {
@@ -265,30 +338,33 @@ function Brand() {
   </div>
 }
 
-type VersionRecord = Version & { code?: string; objectType?: string; name?: string }
+type VersionRecord = Version & { code?: string; objectType?: string; name?: string; scope: string }
 
-function VersionIndex({ base, root, link }: { base: string; root: string; link: (href: string, label: string) => ReactNode }) {
-  const result = useLoad(signal => collect<VersionRecord>(base + '/versions', signal), base + '/versions')
+function VersionIndex({ link }: { link: (href: string, label: string) => ReactNode }) {
+  const result = useLoad(signal => collect<VersionRecord>('/catalog/versions', signal), '/catalog/versions')
   const [search, setSearch] = useState('')
   const visible = result.data?.filter(item => !search || [item.code, item.name, item.changeNote].some(value => value?.toLowerCase().includes(search.toLowerCase())))
   return <>
-    <PageHead title="版本记录" description="查看工作区中已发布的场景、主题和对外服务版本。" />
-    <Card title="发布历史" actions={<label className="search"><span className="sr-only">筛选版本</span><input type="search" value={search} placeholder="按编码或说明筛选" onChange={event => setSearch(event.target.value)} /></label>}>
+    <PageHead title="版本记录" />
+    <Card title="发布历史" actions={<SearchInput label="筛选版本" value={search} placeholder="按编码或说明筛选" onChange={event => setSearch(event.target.value)} />}>
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
-      {visible && (visible.length ? <TableScroll label="工作区发布历史"><table>
-        <thead><tr><th scope="col">对象</th><th scope="col">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
+      {visible && (visible.length ? <TableScroll label="发布历史"><table>
+        <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
         <tbody>{visible.map((item, index) => {
           const type = (Object.entries(resources) as [ResourceType, { capability: string; label: string }][]).find(([, metadata]) => metadata.capability === item.objectType)?.[0]
           return <tr key={index}>
-            <td>{type && item.code ? link(resourceHref(root, type, item.code) + '?tab=versions', item.name || item.code) : textValue(item.code)}</td>
-            <td><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td>{formatTime(item.publishedAt)}</td><td>{item.changeNote || '—'}</td>
+            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code) + (type === 'topics' ? '' : '?tab=versions'), item.name || item.code) : textValue(item.code)}
+              {type && <small className="subline">{resources[type].label}</small>}</td>
+            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}</td>
           </tr>
         })}</tbody>
-      </table></TableScroll> : <Empty>{search ? '没有符合筛选条件的版本。' : '工作区还没有已发布版本。'}</Empty>)}
+      </table></TableScroll> : <Empty>{search ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}
     </Card>
   </>
 }
 
 const root = document.getElementById('root')
-if (root) createRoot(root).render(<StrictMode><App /></StrictMode>)
+if (root) createRoot(root).render(<StrictMode>
+  {window.location.pathname.startsWith('/topic-api-docs/') ? <SharedTopicAPIDocument /> : <App />}
+</StrictMode>)

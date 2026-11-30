@@ -37,6 +37,12 @@ func oracleSchemaIdentifier(schema string) string {
 }
 
 func checkOracle(ctx context.Context, cfg Config, password string) error {
+	return withOracleConnection(ctx, cfg, password, func(operation context.Context, conn *goora.Connection) error {
+		return conn.Ping(operation)
+	})
+}
+
+func withOracleConnection(ctx context.Context, cfg Config, password string, run func(context.Context, *goora.Connection) error) error {
 	address := networkAddress(cfg.Host, cfg.Port)
 	// Use URL userinfo escaping to preserve separators such as ":" in credentials.
 	dsn := url.URL{Scheme: "oracle", Host: address, Path: "/" + cfg.Database, User: url.UserPassword(cfg.Username, password)}
@@ -97,8 +103,9 @@ func checkOracle(ctx context.Context, cfg Config, password string) error {
 	}
 	defer conn.Close()
 	if cfg.Schema != "" {
-		_, err := conn.ExecContext(operation, "ALTER SESSION SET CURRENT_SCHEMA = "+oracleSchemaIdentifier(cfg.Schema), nil)
-		return err
+		if _, err := conn.ExecContext(operation, "ALTER SESSION SET CURRENT_SCHEMA = "+oracleSchemaIdentifier(cfg.Schema), nil); err != nil {
+			return err
+		}
 	}
-	return conn.Ping(operation)
+	return run(operation, conn)
 }

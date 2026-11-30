@@ -4,12 +4,29 @@
 
 [管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [对外服务接口](#对外服务接口) · [AI 助手接口](#ai-助手接口) · [Go 与 Pi 内部接口](#go-与-pi-agent-内部接口)
 
+## 当前登录和主题 API
+
+管理台通过 `GET /api/v1/admin/auth/login` 发起海尔 IAM 登录。IAM 回调到 `/idp/callback` 后，服务端校验一次性登录状态，换取 access token，并向 IAM 的账号接口核实工号后创建会话。登录状态绑定到本次登录的浏览器 Cookie。管理会话有效期为 12 小时，有效管理请求每隔至少 30 分钟可续期一次，沿用原会话和 CSRF 令牌。管理员在平台管理的 **API Key** 页面按发布的分析主题发放密钥，明文只在创建时展示。管理 API 沿用同源会话和 CSRF 校验。
+
+外部请求携带 `X-API-Key: <API_KEY>`，并在路径中指定分析主题编码。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/v1/topics/{topicCode}/rules` | 列出可访问的规则单元 |
+| POST | `/api/v1/topics/{topicCode}/rules/{sceneCode}` | 获取单元规则 |
+| GET | `/api/v1/topics/{topicCode}/data/parameters` | 查看数据接口参数 |
+| POST | `/api/v1/topics/{topicCode}/data` | 获取数据 |
+| GET | `/api/v1/topics/{topicCode}/conclusions/parameters` | 查看结论接口参数 |
+| POST | `/api/v1/topics/{topicCode}/conclusions` | 获取结论 |
+
+每个主题的「接口文档」按当前发布版本生成可用接口、参数和返回字段，支持分享链接。管理员可以在每把 Key 中分页查询可归属到该 Key 的成功和失败调用。记录包含时间、主题编码、接口、HTTP 状态、错误码、耗时和请求 ID。旧服务路径用于兼容已发放的访问令牌，新接入使用上述主题路径。
+
 ## 通用约定
 
 | 调用方 | 路径前缀 | 认证与成功响应 |
 | --- | --- | --- |
 | React 管理台 | `/api/v1/admin`。租户业务使用 `/api/v1/admin/tenants/{tenantId}` | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`。OIDC 重定向与助手流使用专门约定 |
-| 外部服务调用方 | `/api/v1/rule-services`、`/api/v1/data-services` | `Authorization: Bearer <access_token>`，访问令牌由平台签发。成功返回 `200`，业务字段平铺并携带 `requestId` 和 `serviceVersion` |
+| 外部服务调用方 | `/api/v1/rule-services`、`/api/v1/conclusion-services`、`/api/v1/data-services` | `Authorization: Bearer <access_token>`，访问令牌由平台签发。成功返回 `200`，业务字段平铺并携带 `requestId` 和 `serviceVersion` |
 | Go 与 Pi Agent | `/internal/v1/assistant` | 服务网络内的服务身份认证，按请求使用 JSON 或 SSE |
 
 JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
@@ -139,7 +156,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 
 可信目录中的首期业务连接器为 MySQL（`mysql`）、Oracle（`oracle`）、StarRocks（`starrocks`）和 `api`，`postgresql` 可用于本地合成样例。适配器按部署配置解析连接目标。租户请求只选已批准的 `datasetId` 并提交 `credential`，Go 校验凭据的使用范围。API 接收 `{credentialRef}`，数据库接入还可允许只写的 `{username,password}`，Go 统一保存凭据引用。临时测试不保存凭据和数据源。平台预置的合成数据源使用受控目标及凭据。数据库版本、实际 API 协议、分页能力和连接配置待数据源联调确认。[待决事项](product-requirements.md#待决事项)
 
-`kind` 为 `table`、`view` 或 `apiResult`。`columns[]` 含 `{columnName,type,nullable}`，目录与元数据只返回当前准入范围内可查看的列。`fields[]` 用规范 `columnName` 定位，附 `alias` 和可选的同类型 `enum`。Go 校验列、排序键及组织列，分配稳定 `fieldId`。响应含 `tableId`、适用的 `datasetId`、`metadataRevision`、`fields`，以及可见的 `sortKeyFieldIds` 和 `organizationFieldId`。更新登记时已有字段用 `fieldId` 定位，新增字段用规范列名。执行器可读取组织和排序列以执行约束，返回和计算权限仍按主体当前数据授权。规则场景的每个数据集引用一个已登记结果，一次执行使用其中一个数据集。[开发文档](development-guide.md)
+`kind` 为 `table`、`view` 或 `apiResult`。`columns[]` 含 `{columnName,type,nullable}`，目录与元数据只返回当前准入范围内可查看的列。`fields[]` 用规范 `columnName` 定位，附 `alias` 和可选的同类型 `enum`。Go 校验列、排序键及组织列，分配稳定 `fieldId`。响应含 `tableId`、适用的 `datasetId`、`metadataRevision`、`fields`，以及可见的 `sortKeyFieldIds` 和 `organizationFieldId`。更新登记时已有字段用 `fieldId` 定位，新增字段用规范列名。执行器可读取组织和排序列以执行约束，返回和计算权限仍按主体当前数据授权。分析单元的每个数据集引用一个已登记结果，一次执行使用其中一个数据集。[开发文档](development-guide.md)
 
 例如，租户管理员在批准后通过 `POST /sources` 登记工单源。
 
@@ -172,14 +189,14 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 数据库密码、手动填写的令牌或 API Key 和公共请求头仅写入，响应通过 `credentialConfigured`、`headersConfigured` 指示是否已配置。数据库连接参数改变时需重新提供密码。API 保留原 Base URL 和 `standard` 鉴权时，省略 `token` 表示沿用，从 `haier_iam` 切换到 `standard` 需要重新提供令牌或 API Key。保留原 Base URL 时，省略 `headers` 表示沿用，提交空对象可清空。更换 Base URL 时需重新填写所需令牌及公共请求头。修改连接配置会清空最近测试记录，已完成的连接测试会更新记录。
 
-### 本地结果表登记
+### 结果表和 API 结果登记
 
-本地正式租户的管理员可通过已保存的回环 PostgreSQL 连接登记结果表。结果表登记与数据库连接配置独立维护。以下路径相对于租户前缀。
+正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。PostgreSQL 和 Oracle 使用回环连接。MySQL 与 StarRocks 支持回环或 `RULEHUB_DATABASE_TARGETS` 中获准的 TLS 连接，结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
 | `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
-| `POST /result-table-registrations` | 提交 `sourceId`、`schema`、`table`、`name`，可指定各字段的 `columnName` 和 `alias`。共享表须提供 `organizationColumn` 和 `organizationIds`，租户独占表用 `isolated:true` |
+| `POST /result-table-registrations` | 提交 `sourceId` 和 `name`。数据库使用 `schema`、`table`。HTTP API 使用 `api` 对象。可通过 `fields` 选取公开和可筛选的来源字段并指定别名。共享结果须提供 `organizationColumn` 和 `organizationIds`，租户独占结果用 `isolated:true` |
 | `GET /result-table-registrations`、`GET /result-table-registrations/{tableId}` | 查询登记、字段、排序键和可授予的组织范围 |
 | `GET /result-table-registrations/{tableId}/grants` | 列出成员及调用方的数据授权 |
 | `PUT /result-table-registrations/{tableId}/grants/{member,caller}/{subjectId}`、相同路径的 `DELETE` | 写入或撤回组织、可计算字段和可返回字段的授权 |
@@ -187,7 +204,13 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 | `GET /result-tables/{tableId}/values?fieldId=…` | 返回当前成员授权组织范围内最多 50 个非空的不同字段值。字段须同时具有可用和读取权限 |
 | `DELETE /result-table-registrations/{tableId}` | 删除未被场景草稿或版本引用的登记，并移除关联授权 |
 
-登记和发布校验列类型以及主键或非空唯一键。预览与查数通过保存的连接读取数据库，受当前授权限制。数据库表被替换或登记字段的定义变化时，查询返回配置不可用。 [数据源接入与联调](product-requirements.md#待决事项)
+统一参数的按值映射通过 `GET /result-tables/{tableId}/values?fieldId=…&limit=100&offset=0` 读取结果表的实际去重值。管理台自动沿 `nextOffset` 读到末页并逐行显示。分页响应为 `{values,nextOffset?}`，`limit` 为 1 到 100，末页省略 `nextOffset`。字段须同时具有可用和读取权限，取值按当前组织授权读取，并包括实际出现的 `null` 和空字符串。超出安全整数范围的值以文本返回，供识别源数据。
+
+登记、发布和查数校验字段类型及稳定键。数据库查数会将可安全执行的转换和组织授权绑定到 SQL。API 读取获准来源，平台按登记字段类型、当前组织权限和同一套筛选规则处理响应。
+
+HTTP API 发起 GET 请求，使用已保存的免鉴权或请求头鉴权连接，接口 Origin 须在 `RULEHUB_ALLOWED_API_ORIGINS` 里获准。`api.path` 相对来源 Base URL，留空读取 Base URL。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。可空字段缺省时视作空值。`api.sortKeyColumnNames` 按顺序指定唯一且非空的键字段。
+
+游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复、字段类型不符或排序键重复时返回配置错误。每次读取上限为 100 页、50,000 条来源记录和 16 MiB 响应体。统计、规则以及调用方参数的对源端筛选在平台完成。 [数据源接入与联调](product-requirements.md#待决事项)
 
 ### 成员、邀请与调用授权
 
@@ -204,7 +227,8 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 | `GET /callers/{callerId}/tokens` | `tenant_admin` 分页查看令牌元数据，包含 `tokenId`、`createdAt`、`expiresAt`、`status` 和可选 `revokedAt`。`status` 为 `active`、`expired` 或 `revoked`，已撤销的令牌显示为 `revoked` |
 | `POST /callers/{callerId}/tokens` | `tenant_admin` 提交必填的 `{expiresAt}`，使用 RFC 3339。Go 按签发时服务器时间检查剩余有效期大于 `0` 且不超过 `90 × 24` 小时。缺失、格式错误或期限超出时返回 `400 INVALID_REQUEST`，定位 `/expiresAt`。签发成功返回 `201` 与 `Cache-Control: no-store`，`data` 为 `{tokenId,token,expiresAt}` |
 | `DELETE /callers/{callerId}/tokens/{tokenId}` | `tenant_admin` 撤销令牌。返回 `200`，`data` 为 `{tokenId,status:"revoked",revokedAt}`。重复撤销返回相同撤销状态及时间 |
-| `GET /callers/{callerId}/grants`、`PUT /callers/{callerId}/grants/{serviceType}/{serviceCode}`、`DELETE /callers/{callerId}/grants/{serviceType}/{serviceCode}` | 查看、更新或撤销单个服务授权。`serviceType` 为 `ruleService` 或 `dataService`。`allowedVersions` 为非空版本号数组，省略时允许该服务所有仍可用的发布版本 |
+| `GET /callers/{callerId}/grants`、`PUT /callers/{callerId}/grants/{serviceType}/{serviceCode}`、`DELETE /callers/{callerId}/grants/{serviceType}/{serviceCode}` | 查看、更新或取消单个输出订阅。服务类型为 `ruleService`、`conclusionService`、`dataService`，可选的 `outputTypes` 分别为 `["rules"]`、`["conclusions"]`、`["data"]`。`allowedVersions` 为非空版本号数组，省略时允许该服务所有仍可用的发布版本 |
+| `GET /output-skills` | 列出当前可用的处理和结论 Skill，返回 `{id,name,version,outputType}` |
 | `GET /callers/{callerId}/data-grants`、`PUT /callers/{callerId}/data-grants/{tableId}`、`DELETE /callers/{callerId}/data-grants/{tableId}` | 为调用身份管理独立表级范围，形状与成员表级授权相同。数据和规则请求同时校验服务版本授权及表级权限 |
 
 `invitee` 使用 `{issuer,subject}` 或 `{issuer,email}`。真实数据的成员或调用方表级授权仍提交 `organizationIds`、`usableFieldIds` 和 `readableFieldIds`。Go 在当前租户按 `tableId` 解析准入和字段，分别检查组织范围、可计算列和可返回列是相应批准范围的子集。越界返回 `403 FORBIDDEN`，`details.reason` 为 `DATA_GRANT_OUT_OF_SCOPE`。临时租户操作真实数据时使用 `FORMAL_TENANT_REQUIRED`。正式租户的数据集已撤回或未准入时使用 `DATA_ADMISSION_REQUIRED`。目标成员、调用方或表在当前租户内找不到时返回 `404 RESOURCE_NOT_FOUND`。[真实数据准入](#真实数据准入) · [开发文档](development-guide.md)
@@ -241,12 +265,12 @@ X-CSRF-Token: <session-token>
 
 ### 草稿、发布与版本
 
-`{resource}` 取 `scenes`、`topics`、`rule-services` 或 `data-services`。同一租户内各资源类型独立保证编码唯一，创建后编码固定。规则、列展示和参数引用随场景草稿整体保存。主题通过 `sections` 数组维护章节顺序，成员操作和发布依赖均由服务端校验。
+`{resource}` 取 `scenes`、`rule-configurations`、`topics`、`rule-services` 或 `data-services`。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本。设置 `config.analysisUnitFollowCurrent:true` 时，在读取或执行时解析为分析单元当前发布版本，配置视图的 `analysisUnitVersion` 显示实际版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。分析主题用 `sections` 维护顺序。章节中 `ruleConfiguration:true` 表示 `sceneCode` 和 `sceneVersion` 指向规则配置，另设 `followCurrent:true` 可动态引用该规则配置的当前发布版本。未显式开启跟随的已有引用沿用原绑定。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
-| `GET /{resource}` | 支持按 `code`、`name` 和 `status` 筛选。规则场景另支持文本检索 `q` 和可重复的精确标签 `tag`。每项包含编码、名称、状态、`draftRevision`、`currentVersion` 及可用操作 |
-| `POST /{resource}` | `{code,config}`。创建时建立草稿并返回资源详情。创建规则场景时可省略 `code`，由平台生成。普通用户创建场景或主题时同事务取得该对象的 `edit` |
+| `GET /{resource}` | 支持按 `code`、`name` 和 `status` 筛选。分析单元另支持文本检索 `q` 和可重复的精确标签 `tag`。每项包含编码、名称、状态、`draftRevision`、`currentVersion` 及可用操作 |
+| `POST /{resource}` | `{code,config}`。创建时建立草稿并返回资源详情。创建分析单元或分析主题时可省略 `code`，由平台生成。普通用户同事务取得新对象的 `edit` |
 | `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
 | `DELETE /{resource}/{code}` | 租户管理员删除场景、主题或服务。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT`。已删除对象不出现在管理列表，原编码保留以防版本引用指向其他对象 |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。比较后整体保存，返回新 `draftRevision` 和配置诊断 |
@@ -254,6 +278,10 @@ X-CSRF-Token: <session-token>
 | `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote}`，须带 `Idempotency-Key`。成功返回新版本及更新后的 `currentVersion` |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照。含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`，各可取正整数版本号或 `draft`，草稿比较响应带对应 `draftRevision`。返回结构化增删改、顺序变化和引用影响 |
+| `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged`、跟随影响 `affected` 和兼容性状态 `blocked` |
+| `POST /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | `{expectedCurrentVersion,expectedDraftRevision}`。事务内校验引用、备份已有草稿改动、更新发布指针并从目标版本重置本对象草稿。返回 `{resource,affected,draftBackedUp}`。跟随引用随当前版本生效，下游草稿独立。版本或草稿冲突返回 409，兼容性冲突码为 `FOLLOWING_DEPENDENCY_CONFLICT` |
+| `GET /{scenes,rule-configurations,topics}/{code}/draft-backups`、`GET /{scenes,rule-configurations,topics}/{code}/draft-backups/{id}` | 有编辑权限时返回草稿备份列表或单份备份，单份附原配置 |
+| `GET /release-state` | 返回工作区发布变更修订号，用于刷新页面显示的实际引用版本 |
 | `POST /{resource}/{code}/versions/{version}/restore` | `{draftRevision,apply}`。`apply=false` 读取恢复候选和诊断，现有草稿保留。`apply=true` 时按原修订比较后写入恢复草稿，记录 `restoredFromVersion`，失效依赖可在草稿中修复 |
 | `POST /{resource}/{code}/versions/{version}/retire` | `{reason}`。存在当前发布指针或仍可用的下游引用时返回 `DEPENDENCY_CONFLICT`。先发布替代版本或停用相关下游入口 |
 | `GET /versions` | 跨资源版本列表。支持 `objectType`（`scene`、`topic`、`ruleService`、`dataService`）、`code`、`status`、`publishedBy` 和发布时间区间筛选 |
@@ -284,30 +312,103 @@ X-CSRF-Token: <session-token>
 {"requestId":"req-publish-02","error":{"code":"VERSION_CONFLICT","message":"当前发布版本已更新","field":"/expectedCurrentVersion","details":{"currentVersion":5}}}
 ```
 
-### 规则场景检索与配置
+### 资产管理与统一参数
+
+| 路径 | 请求与结果 |
+| --- | --- |
+| `GET /parameter-assets` | 租户成员读取参数目录。每项包含 `parameterId`、`code`、`name`、`description`、`type` 和可选 `shape` |
+| `POST /parameter-assets` | 租户管理员提交 `{code,name,description,type,shape?}`。类型支持 `string`、`date`、`timestamp`、`integer`、`decimal`、`boolean`。入参形态支持 `scalar`、`list`、`range`，默认单值 |
+| `PUT /parameter-assets/{parameterId}` | 租户管理员修改 `{name,description}`。参数标识、编码、类型及入参形态在创建时确定 |
+
+### 分析单元检索与配置
 
 `GET /scenes` 的 `q` 在名称及获准读取的业务描述中匹配关键词。配置嵌入服务时，业务描述另参与 pgvector 语义检索。嵌入服务或向量检索不可用时沿用关键词匹配。多个 `tag` 取精确匹配的交集，例如 `?q=工单&tag=售后&tag=日报`。可与 `code`、`name`、`status` 同时使用，列表只展示当前权限可见的对象和内容。部署使用 `RULEHUB_EMBEDDING_URL` 指定完整嵌入接口地址，使用 `RULEHUB_EMBEDDING_MODEL` 指定模型，按需配置 `RULEHUB_EMBEDDING_API_KEY`。
 
 | 配置字段 | 含义 |
 | --- | --- |
-| `analysisMarkdown` | 分析思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
+| `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、`name`、`sourceId`、`tableId` 和可选的 `filter`。结果表须属于指定数据源，并校验当前授权 |
-| `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选 `datasetId`、`before`、`after`。省略 `datasetId` 时适用全部数据集 |
+| `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。每个数据集须有绑定或列入 `excludedDatasetIds`。历史单表配置用空字符串表示数据集 |
+| `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |
 
 存在 `datasets` 时以其为准。省略该字段的旧配置沿用 `dataScope`。数据集的 `filter` 可用 `all` 和 `any` 递归分组。叶子使用 `fieldId` 与 `operator`，并按运算符选择常量 `value`、同一数据集内的同类型字段 `rightFieldId` 或旧有参数绑定的 `parameter`。`isNull` 省略比较值，`in` 传同类型常量数组。管理台的「数据范围」可维护数据集和筛选条件，旧配置中的 `parameterBindings` 和 `parameterConstraints` 可继续由已有调用使用。
 
+日期、时间戳、数字和布尔值关联使用原值 `valueSource: "raw"`，管理台以 `transform: "auto"` 交给系统按目标字段转换。数值文本按十进制转换。布尔值接受 JSON 布尔值、数字 `1` 与 `0`，以及文本 `"true"`、`"false"`、`"1"`、`"0"`。当布尔值匹配数值标志时，真和假分别转换为 `1` 和 `0`。日期可匹配原生日期、时间戳、`YYYYMMDD` 数值及存作文本的日期。日期按 `Asia/Shanghai` 的自然日换算为时间戳边界。文本时间戳可自动识别带偏移的 RFC 3339、常见本地日期时间、10 位 Unix 秒和 13 位 Unix 毫秒。不带偏移的日期时间按 `Asia/Shanghai` 解释。数据库无时区日期时间列按上海本地钟面值比较，存储时刻的列按同一时刻比较。
+
+文本日期格式通过当前授权范围内最多 64 个非空去重值识别。支持紧凑日期、年月日和日月年的常用分隔样式、月日年、中文年月日、英文月份、两位年份、ISO 年内日序以及常见日期时间文本。日期对日期时间文本按字段中保存的日历日期比较。已声明的日期参数无法识别格式，或样本中的日期格式混用、日月顺序有歧义时，返回 `CONFIGURATION_UNAVAILABLE`。无效调用值得到 `INVALID_PARAMETERS`。
+
+文本参数关联文本字段时，单值和清单可使用原值，或用 `valueSource: "valueMap"`、`transform: "identity"` 与 `valueMap: [{from,to}]` 按值映射。`to` 为结果表中的字段值，`from` 是该行填写的调用文本。同一个 `from` 可关联多个 `to`。留空行按字段原值匹配，包括同一个调用值同时匹配映射行和留空行的情况。未填任何映射也可发布。新发布版本记录 `fallbackToRaw: true`，历史发布版本继续按原配置执行。
+
+文本参数关联文本字段时，可直接选择 `in`（属于清单）或 `notIn`（不属于清单）。任一关联启用多选后，该参数在当前发布主题中使用 `shape: "list"`，可传 JSON 数组或逗号分隔文本。同一参数的等于关联匹配清单中的任意一项，不等于关联排除清单中的每一项。保留单值比较的参数仍把包含逗号的文本当作一个值。共享的多选参数应传数组或为含逗号的清单项添加 CSV 双引号。
+
 `weight` 是 0 至 100 的整数。逻辑规则类型支持 `number_format`、`trend`、`actual_vs_plan`、`unit`、`description`、`comparison`、`aggregation`、`anomaly`、`other`。样式规则支持 `font`、`color`、`layout`、`typography`、`chart`、`highlight`、`other`。处理前后示例由编辑者编写，应用效果预览执行结构化规则。
 
+### 分析主题配置与附件
+
+| 配置字段 | 含义 |
+| --- | --- |
+| `name`、`description` | 名称和描述 |
+| `designMarkdown` | 可选的设计思路，最多 256 KiB 的 UTF-8 Markdown |
+| `designAttachments[]` | 可选的附件列表，每项包含服务端分配的 `attachmentId`、文件名 `name` 和字节数 `size` |
+| `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
+| `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
+| `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键 |
+| `outputs` | `rules`、`conclusions` 和 `data` 分别启用规则、结论和数据输出。规则范围根据已发布校验包的脚本依赖生成。结论和数据使用各单元校验包要求的字段。已有显式 `ruleSections` 继续使用其规则公开范围 |
+
+检索字段映射包含 `sectionCode`、`datasetId`、`fieldId`、`operator` 和 `transform`。一个参数可以映射多个数据集。条件与对应数据集的既有范围条件合并。日期支持按 `YYYYMMDD`、`YYYY-MM-DD` 或 `YYYY/MM/DD` 接收，映射时可使用这三种格式匹配文本字段，或用 `dateAsInteger` 匹配整数、`identity` 匹配日期、`dayTimestamp` 按自然日匹配时间戳。`dayTimestamp` 默认使用 `Asia/Shanghai`，历史版本显式保存的时区继续用于计算边界。统一文本参数在文本字段上支持等于、不等于、属于清单和不属于清单。
+
+主题的 `inputFormat` 指定调用方的日期格式，单元的 `transform` 指定目标字段需要的格式。例如调用方按 `YYYYMMDD` 发送 `"20261129"`，文本目标选择 `YYYY-MM-DD`，筛选值为 `"2026-11-29"`。统一整数参数也接受整数文本，统一小数参数也接受普通十进制 JSON 数字，服务端精确保留其数值。已登记的 PostgreSQL、Oracle、MySQL 和 StarRocks 结果表将支持的转换后条件和组织范围一并绑定到数据库查询。HTTP API 来源以及数据库中无法保持同一比较语义的条件由规则引擎处理。
+
+| 统一参数形态 | `params` 中的值 | 分析单元字段绑定 |
+| --- | --- | --- |
+| 单值（默认） | 文本、数值、日期、时间戳或布尔值。单值文本中的逗号原样保留 | 沿用字段类型支持的比较方式。原值绑定传 `null` 时，`eq` 筛选数据库空值，`neq` 筛选非空值 |
+| 清单 `list` | JSON 数组如 `["EAST","WEST"]`，或逗号分隔文本 `"EAST, WEST"`。包含逗号的项可用 JSON 数组或 CSV 双引号 | `in` 或 `notIn`。逐项应用配置的类型转换或值映射。原值绑定支持 JSON 数组中的 `null` |
+| 区间 `range` | 对象如 `{"min":"20261101","max":"20261201","exclusiveMax":true}`。`min` 和 `max` 至少传一项，默认含端点 | `between`。支持数值、日期和时间戳。日期可绑定到约定格式的文本日期列 |
+
+清单允许 1 至 500 项，数组可明确表达空字符串，CSV 空项和空数组返回 `INVALID_PARAMETERS`。区间可使用 `exclusiveMin` 和 `exclusiveMax` 排除对应端点。省略可选参数时，该参数不产生筛选条件。布尔参数还接受 `0`、`1` 及其文本形式。时间戳默认格式 `RFC3339` 接受带偏移的 RFC 3339 和常见本地日期时间，也可指定 `epochSeconds` 或 `epochMilliseconds`。同一格式也用于清单项和区间边界。对外参数契约返回非默认 `shape` 和适用的 `inputFormat`。
+
+新主题的预览和发布从引用的单元版本自动匹配检索参数。自动匹配的统一参数默认为选填，单元原有参数沿用其必填设置和默认值。每个对外编码只声明一次。主题管理的服务按已发布主题版本的契约执行，上游跟随版本变更时须通过映射兼容校验。独立发布的历史服务沿用自身的参数声明。
+
+由主题管理的输出使用主题编码作为服务编码，输出与主题版本使用相同编号。调用方仍需订阅输出类型及相应字段权限。默认读取当前发布版本启用的输出，获授权的历史版本可通过 `?serviceVersion=N` 读取。已有独立服务的契约及授权沿用原配置。
+
+租户管理员可用 `GET /topics/{topicCode}/api-document` 读取当前发布版本生成的 `document` 和 `sharePath`。文档按可用的已发布服务生成，包含接口路径、参数和公开返回字段。`POST` 生成或返回现有的分享链接，`DELETE` 撤销链接。分享页位于 `/topic-api-docs/{tenantId}/{topicCode}#<share-token>`，使用片段中的令牌访问 `GET /api/v1/topic-api-docs/{tenantId}/{topicCode}`。持有链接可读取最新发布文档，业务接口仍要求调用方令牌。
+
+管理台将导入的文件正文写入 `designMarkdown`，随草稿提交 JSON。保存的附件仍可按权限读取，API 调用方可使用以下上传契约。
+
+有新附件时，`POST /topics` 和 `PUT /topics/{topicCode}/draft` 接受 `multipart/form-data`。文本字段 `payload` 提交原接口的 JSON 对象。新增文件分别使用名为 `files` 的文件字段。服务端在保存草稿时一并写入文件，并在响应的 `config.designAttachments` 中返回新附件的元数据。每个文件最大 10 MiB，每份配置最多 10 个附件。没有新增文件时可继续发送 JSON。
+
+保留附件时向 `config.designAttachments` 提交当前草稿中的对应条目，移除附件时省略该条目。发布快照保留发布时的附件引用。`GET /topics/{topicCode}/attachments/{attachmentId}` 下载文件。当前登录成员须有权读取该主题，并能查看引用该附件的草稿或发布版本配置。
+
 ### 应用效果预览
+
+新建规则配置页另使用两个场景级接口，均需要当前场景编辑权限及有效的草稿修订。
+
+| 路径 | 请求与结果 |
+| --- | --- |
+| `POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。旧草稿允许省略 `summary`。 |
+| `POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`。草稿指纹须匹配，指定的数据集须无待确认冲突。平台读取授权范围内的前 50 条样本。符合 Oracle 预实差口径的数据返回结构化的 `preview.verification`，其余数据沿用校验后的 HTML `span` 片段。无匹配数据时返回 `preview: null`，并保留 `sample`。 |
+| `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
+| `POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。供规则配置的版本历史补存卡片，需单元编辑权限和相应数据授权。已保存的卡片直接返回。响应包含效果正文和样本统计。 |
+| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
+
+主题管理页可发送 `Accept: application/x-ndjson` 提前读取数据。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices,otherData}}`，其中 Oracle 数据已通过复算和权限复查。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
+
+规则润色和效果预览会在当前请求时限内自动重试可恢复的处理问题。规则润色可返回 `{fallback:{mode:"original-drafts",message},drafts}`，表示原稿已保留且仍待核查。此时请求规则预览时可提交 `sampleOnly: true` 查看授权样本。预览可返回 `fallback.mode: "sample-only"` 或 `"oracle-only"`，分别表示可查看授权样本或 Oracle 核对数据。使用 Oracle 独立汇总时 `verification` 可省略 `scriptSha256`。这些预览结果不会保存成已经应用规则的效果卡片。
+
+效果预览允许省略 `params` 或只提交需要调整的参数。省略的参数沿用分析单元已配置的默认值，其余参数对应的条件按缺省规则处理。数据库结果超过预览读取上限时在已读取的授权数据内取样。此行为适用于主题效果预览，对外服务沿用发布时的参数契约。
+
+规则润色和生成预览均为试跑。润色结果和执行条目在用户显式保存时写入草稿。规则配置生成的效果正文会按配置和数据授权范围保存，发布时归入对应版本。原始样本只在请求和页面状态中保留。主题整体效果按主题当前设计思路和选定的单元版本生成。
+
+Oracle 预实差复算适用于登记并展示统计日期或月份、渠道名称、净收入和预算收入的结果表。Pi Agent 在隔离运行时计算样本金额和达成率，平台按同一批已授权主键在 Oracle 分组复算，逐项一致后返回 `verification`。金额以整数字符串表示分值，达成率以整数字符串表示基点，预算为零时达成率为 `null`。脚本和 Oracle 结果不一致时返回 `CALCULATION_MISMATCH`。已发布的 Oracle 预实差卡片按版本和数据授权范围缓存，升级前的卡片首次使用时由有编辑权限的用户补存。
 
 | 方法与路径 | 请求 |
 | --- | --- |
 | `POST /scenes/{sceneCode}/preview` | `{draftRevision,config?,params,limit?,datasetId?}` 或 `{version,params,limit?,datasetId?}`。`config` 省略时读取已保存草稿，提交时用当前表单整体校验并执行 |
 | `POST /scenes/preview` | 场景尚未保存时使用 `{config,params,limit?,datasetId?}`。需要创建场景及使用数据范围的权限 |
-| `POST /topics/{topicCode}/preview` | 同场景预览的版本选择方式，另可传 `sectionCode` 只预览指定章节。使用每个章节明确引用的场景发布版本 |
-| `POST /topics/preview` | 主题尚未保存时使用 `{config,params,limit?,sectionCode?}` |
+| `POST /topics/{topicCode}/preview` | 同分析单元预览的版本选择方式，另可传 `sectionCode` 只预览指定单元。使用每个单元明确引用的发布版本 |
+| `POST /topics/preview` | 分析主题尚未保存时使用 `{config,params,limit?,sectionCode?}` |
 
-场景预览每次选择一个数据集。`datasetId` 省略时，新配置使用 `datasets` 的第一项，旧配置沿用 `dataScope`。传入 `datasetId` 时，响应的 `source.datasetId` 标明所选数据集。主题预览通过 `sectionCode` 选择章节。
+场景预览每次选择一个数据集。`datasetId` 省略时，新配置使用 `datasets` 的第一项，旧配置沿用 `dataScope`。传入 `datasetId` 时，响应的 `source.datasetId` 标明所选数据集。旧版主题 `/preview` 接口可通过 `sectionCode` 指定单元。
 
 `params` 使用参数对象，空对象仍校验必填参数。场景按自身的参数绑定声明校验，主题按所引用的场景版本合并声明并检查同名冲突。`limit` 为每章样本上限，范围 1 至 100，默认 100。已有场景或主题的预览需要当前对象 `edit` 或租户管理员对应的配置管理权限，未创建对象的预览需要创建权限。预览逐次检查有效数据准入与数据授权。主题逐章检查引用场景的 `scene.read`，任一请求章节失败时整次预览返回错误，使用 `error.details.sectionCode` 定位。结果按配置顺序返回，未保存表单和预览结果不写入草稿。[场景与主题授权](#场景与主题授权)
 
@@ -368,7 +469,11 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 发送 `{}` 可读取场景展示配置、可公开的已启用规则以及适用于该场景的参数声明。提交 `params` 对象时补默认值、校验必填项和约束，按当前场景绑定规范化后返回 `appliedParams`。`{"params":{}}` 同样执行校验。其他场景专用的参数视为未知。规则读取只验证参数及绑定，实际查数由数据服务执行。
 
-请求可通过 `datasetId` 指定规则场景的数据集。省略时，展示列和结构化规则按默认数据集解析。场景配置了数据集时，响应的 `datasets` 列出当前调用方获准访问的 `datasetId` 和 `name`。发布版本的 `publicRuleIds` 可指定文本规则，接口将符合当前数据授权且已启用的规则分别返回在 `agentLogicRules` 和 `agentStyleRules` 中。两组各按 `weight` 从高到低排列，同权重沿用发布配置中的顺序。指定 `datasetId` 时只返回适用于该数据集的规则。适用全部数据集的文本规则要求调用方获准访问全部数据集。`analysisMarkdown` 在调用方可访问全部数据集且实际返回至少一条已公开的文本规则时提供。
+规则服务的绑定可指定 `sceneVersion`，也可设置 `followCurrent: true`。返回的 `sceneVersion` 是本次解析的实际版本。具备脚本和依赖授权时，响应包含 `rulePackage`，其字段为 `{contract,ruleVersion,scripts}`。每份脚本含 `datasetId`、运行时需传入的 `inputDatasetId`、日月粒度 `grain`、JavaScript 函数表达式 `source`、源文件 `sha256`、对应的 `ruleIds`、`inputColumns`、`views`、`gapColors` 及纯合成的 `testCases:[{rows,groups}]`。包由发布流程生成并按规则配置版本固化。调用方必须获准读取脚本依赖的规则和字段才能下载该脚本。
+
+`oracle-budget-v1` 接受 `{datasets:[{id,grain,rows}]}`，每次执行只传一个数据集。使用 `inputColumns` 指定的授权业务字段，先按业务口径筛选记录，再将日期或月份、渠道名称、净收入、预算收入和数据截止日转换成 `{period,channel,actualCents,budgetCents,through}`。金额以整数分的十进制字符串传入，截止日未知时传空字符串。脚本在无外部访问的 JavaScript 运行时执行，同步返回 `{datasets:[{id,views,gapColors,groups}]}`。每组字段为 `{period,channel,rows,actualCents,budgetCents,gapCents,attainmentBps,through}`。总计的期间和渠道为空，期间合计的渠道为空，明细按期间及渠道分组。预算为零时达成率为 `null`。
+
+请求可通过 `datasetId` 指定分析单元的数据集。省略时，展示列和结构化规则按默认数据集解析。场景配置了数据集时，响应的 `datasets` 列出当前调用方获准访问的 `datasetId` 和 `name`。发布版本的 `publicRuleIds` 可指定文本规则，接口将符合当前数据授权且已启用的规则分别返回在 `agentLogicRules` 和 `agentStyleRules` 中。两组各按 `weight` 从高到低排列，同权重沿用发布配置中的顺序。指定 `datasetId` 时只返回在该数据集生效的规则。文本规则要求调用方获准访问其实际生效的全部数据集，响应省略调用方无权访问的数据集标识。`analysisMarkdown` 在调用方可访问全部数据集且实际返回至少一条已公开的文本规则时提供。
 
 请求示例
 
@@ -430,9 +535,30 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 首期样式对象支持 `highlight`，可选值为 `info`、`warning` 和 `critical`。样式随数据返回供调用方渲染。
 
+### 查询处理后数据与分析结论
+
+| 输出 | 路径 | 返回 |
+| --- | --- | --- |
+| 处理后数据 | `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/data` | 数据处理 Skill 将已校验的分组转为 `records`，包含期间、渠道、净收入、预算、差额和达成率。金额和百分比为定点十进制字符串，计量单位在 `units` 声明 |
+| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 按单元设计生成 `conclusions:[{kind,summary,evidence}]`，再按主题设计合成 `topicConclusion` |
+
+发送 `{params,sectionCode?}`。两类服务独立发布和订阅，共用所绑定的校验包。发布时固定 `dataSkill`，结论服务也固定 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织校验记录的展示顺序并更新 `views`。结论服务先按各单元设计生成单元结论，再以这些结论和本次已复算数据作为依据，按主题设计重新组织内容和形式。
+
+成功响应包含 `outputType`、`skills`、`serviceVersion`、`topicVersion`、`complete`、`sourceRowCount`、`queriedAt` 和 `sections`。章节包含实际 `ruleVersion` 和 `analysisUnitVersion`，数据集包含 `scriptSha256` 和 `verification`。设计思路原文只传给内部 Skill。金额与匹配范围由校验包及 Oracle 核对。`complete: true` 表示所有匹配来源记录均参与了计算与校验。每次最多处理 1,000 条匹配记录。超限返回 `RESULT_INCOMPLETE`。无匹配记录的响应包含空结果和 `verification: "no_data"`。
+
+有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。预览支持在同一结果内切换结论与数据。
+
+可恢复的规则处理问题由平台在当前请求时限内自动重试。结论服务可用 `fallback.mode: "verified-summary"` 表示已返回核对后的单元摘要。数据服务可用 `fallback.mode: "default-layout"` 表示已按默认顺序返回核对后的数据。`complete` 仍表示来源记录的计算和校验覆盖范围。
+
+主题管理的结论和数据服务支持 `GET /api/v1/{serviceKind}/{topicCode}/topics/{topicCode}/parameters` 读取该版本的参数名称、描述、类型、是否必填及日期格式。规则服务在 `GET /api/v1/rule-services/{topicCode}/scenes` 返回同样的参数定义，规则详情以列表返回的主题单元标识调用，并在 `searchBindings` 返回已授权的数据集映射。
+
+历史合并接口 `/results` 可由迁移后的历史授权读取。调用方需要同时拥有对应的数据和结论订阅。校验数据的新订阅使用 `/data`，历史明细查询契约见下文。
+
 ### 按分析主题查询数据
 
 `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/query`
+
+明细数据服务可在配置中设置 `useTopicParameters:true`。发布时选取每个章节的公开字段，请求参数沿用关联主题的已发布检索契约。调用方可以用同一路径下的 `GET /parameters` 读取 `shape`、`type` 和 `inputFormat`。每个章节从默认数据集返回授权明细，支持按章节续页。
 
 | 请求字段 | 含义 |
 | --- | --- |

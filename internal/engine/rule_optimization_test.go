@@ -1,0 +1,64 @@
+package engine
+
+import "testing"
+
+func TestRuleOptimizationPreservesCoverageAndDataset(t *testing.T) {
+	logic := []AgentRule{{RuleID: "logic-a", Enabled: true}, {RuleID: "logic-b", Enabled: true}, {RuleID: "disabled"}}
+	daily := RuleDatasetScope{DatasetID: "daily"}
+	style := []AgentRule{{RuleID: "style-a", RuleDatasetScope: daily, Enabled: true}}
+	merged := RuleCard{Title: "Merged", Instruction: "Keep the original conditions.", SourceRuleIDs: []string{"logic-a", "logic-b"}}
+	styled := RuleCard{Title: "Highlight", Instruction: "Highlight outliers.", RuleDatasetScope: daily, SourceRuleIDs: []string{"style-a"}}
+
+	for _, test := range []struct {
+		name      string
+		optimized []RuleCard
+		style     []RuleCard
+		conflicts []RuleConflict
+		valid     bool
+	}{
+		{"merged and scoped", []RuleCard{merged}, []RuleCard{styled}, []RuleConflict{}, true},
+		{"missing enabled style", []RuleCard{merged}, []RuleCard{}, []RuleConflict{}, false},
+		{"wrong dataset", []RuleCard{merged}, []RuleCard{{Title: styled.Title, Instruction: styled.Instruction, SourceRuleIDs: styled.SourceRuleIDs}}, []RuleConflict{}, false},
+		{"wrong rule type", []RuleCard{merged, styled}, []RuleCard{}, []RuleConflict{}, false},
+		{"invented rule", []RuleCard{merged, {Title: "Other", Instruction: "Invented.", SourceRuleIDs: []string{"unknown"}}}, []RuleCard{styled}, []RuleConflict{}, false},
+		{"unresolved style", []RuleCard{merged}, []RuleCard{}, []RuleConflict{{SourceRuleIDs: []string{"style-a"}, Message: "Confirm the threshold."}}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := RuleOptimization{LogicCards: test.optimized, StyleCards: test.style, Conflicts: test.conflicts, Changes: []string{}}
+			if ValidateRuleOptimization(result, logic, style) != test.valid {
+				t.Fatalf("expected valid = %t", test.valid)
+			}
+		})
+	}
+
+	result := RuleOptimization{LogicCards: []RuleCard{merged}, StyleCards: []RuleCard{styled}}
+	applicableLogic, applicableStyle := result.CardsForDataset("other")
+	if len(applicableLogic) != 1 || len(applicableStyle) != 0 || len(result.StyleCards) != 1 {
+		t.Fatal("dataset scope was lost or the original cards were modified")
+	}
+}
+
+func TestOptimizationInheritsAndFiltersMultipleDatasetScopes(t *testing.T) {
+	logic := []AgentRule{
+		{RuleID: "first", Enabled: true, RuleDatasetScope: RuleDatasetScope{DatasetIDs: []string{"a", "b"}, ExcludedDatasetIDs: []string{"c", "d"}}},
+		{RuleID: "second", Enabled: true, RuleDatasetScope: RuleDatasetScope{DatasetIDs: []string{"b", "a"}, ExcludedDatasetIDs: []string{"d", "c"}}},
+		{RuleID: "other", Enabled: true, RuleDatasetScope: RuleDatasetScope{DatasetIDs: []string{"c"}}},
+	}
+	result := RuleOptimization{
+		LogicCards: []RuleCard{{Title: "Merged", Instruction: "Apply both rules.", SourceRuleIDs: []string{"first", "second"}}},
+		StyleCards: []RuleCard{}, Changes: []string{},
+		Conflicts: []RuleConflict{{SourceRuleIDs: []string{"other"}, Message: "Confirm threshold."}},
+	}
+	if !result.InheritDatasetScopes(logic, nil) || !ValidateRuleOptimization(result, logic, nil) {
+		t.Fatal("a card should inherit matching scopes irrespective of dataset order")
+	}
+	bound, _ := result.CardsForDataset("b")
+	excluded, _ := result.CardsForDataset("c")
+	if len(bound) != 1 || len(excluded) != 0 || result.HasConflictForDataset("b", logic, nil) || !result.HasConflictForDataset("c", logic, nil) {
+		t.Fatal("cards or conflicts were applied outside their dataset scopes")
+	}
+	result.LogicCards[0].SourceRuleIDs = append(result.LogicCards[0].SourceRuleIDs, "other")
+	if result.InheritDatasetScopes(logic, nil) {
+		t.Fatal("accepted a merge across different dataset scopes")
+	}
+}

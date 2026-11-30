@@ -2,16 +2,58 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
+
+// Prepare drafts and new releases. Published snapshots are read without rewriting them.
+func (s *Server) prepareSceneConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
+	prepared, err := s.withTextValueMapFallback(t, raw)
+	if err != nil {
+		return nil, err
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(prepared, &document); err != nil {
+		return nil, err
+	}
+	changed := false
+	for scopeKey, value := range document {
+		if !strings.EqualFold(scopeKey, "dataScope") {
+			continue
+		}
+		var scope map[string]json.RawMessage
+		if err := json.Unmarshal(value, &scope); err != nil {
+			return nil, err
+		}
+		previousSize := len(scope)
+		for key := range scope {
+			if strings.EqualFold(key, "businessTimeZone") {
+				delete(scope, key)
+			}
+		}
+		if len(scope) != previousSize {
+			document[scopeKey], err = json.Marshal(scope)
+			if err != nil {
+				return nil, err
+			}
+			changed = true
+		}
+	}
+	if changed {
+		return json.Marshal(document)
+	}
+	return prepared, nil
+}
 
 func (s *Server) listRuleScenes(rq *request, items map[string]*object) body {
 	q := rq.r.URL.Query()
@@ -76,6 +118,7 @@ func legacyRuleIDs(cfg engine.Config, ids []string) []string {
 }
 
 func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.Config, public []string, datasetID string, out body) {
+	datasetIDs := cfg.RuleDatasetIDs()
 	visible := map[string]bool{}
 	data := make([]body, 0, len(cfg.Datasets))
 	for _, dataset := range sceneDatasets(cfg) {
@@ -84,7 +127,11 @@ func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.
 		if !ok || binding.Disabled || !granted || (binding.Table.OrganizationFieldID != "" && len(access.Organizations) == 0) {
 			continue
 		}
-		visible[dataset.DatasetID] = true
+		scopeID := dataset.DatasetID
+		if cfg.Datasets == nil {
+			scopeID = engine.LegacyDatasetID
+		}
+		visible[scopeID] = true
 		if dataset.DatasetID != "" {
 			name := dataset.Name
 			if name == "" {
@@ -96,7 +143,7 @@ func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.
 	if len(cfg.Datasets) != 0 {
 		out["datasets"] = data
 	}
-	allVisible := len(visible) == len(sceneDatasets(cfg))
+	allVisible := len(visible) == len(datasetIDs)
 	includedRules := 0
 	for key, group := range map[string][]engine.AgentRule{"agentLogicRules": cfg.AgentLogicRules, "agentStyleRules": cfg.AgentStyleRules} {
 		if len(group) == 0 {
@@ -107,7 +154,8 @@ func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.
 			if !rule.Enabled || !includes(public, rule.RuleID) {
 				continue
 			}
-			if (rule.DatasetID == "" && allVisible) || (rule.DatasetID != "" && visible[rule.DatasetID] && (datasetID == "" || rule.DatasetID == datasetID)) {
+			if scope, allowed := publicRuleDatasetScope(rule.RuleDatasetScope, datasetIDs, datasetID, visible); allowed {
+				rule.RuleDatasetScope = scope
 				rules = append(rules, rule)
 			}
 		}
@@ -118,6 +166,31 @@ func (s *Server) publicAgentConfiguration(t *tenantState, c *caller, cfg engine.
 	if includedRules > 0 && allVisible && cfg.AnalysisMarkdown != "" {
 		out["analysisMarkdown"] = cfg.AnalysisMarkdown
 	}
+}
+
+func publicRuleDatasetScope(scope engine.RuleDatasetScope, datasets []string, requested string, visible map[string]bool) (engine.RuleDatasetScope, bool) {
+	if requested != "" && (!visible[requested] || !scope.AppliesToDataset(requested)) {
+		return scope, false
+	}
+	matched := false
+	for _, id := range datasets {
+		if scope.AppliesToDataset(id) {
+			if !visible[id] {
+				return scope, false
+			}
+			matched = true
+		}
+	}
+	if !matched {
+		return scope, false
+	}
+	hidden := func(id string) bool { return !visible[id] }
+	if hidden(scope.DatasetID) {
+		scope.DatasetID = ""
+	}
+	scope.DatasetIDs = slices.DeleteFunc(slices.Clone(scope.DatasetIDs), hidden)
+	scope.ExcludedDatasetIDs = slices.DeleteFunc(slices.Clone(scope.ExcludedDatasetIDs), hidden)
+	return scope, true
 }
 
 func (s *Server) sceneConfigAccess(rq *request, cfg engine.Config, edit bool) bool {
@@ -133,10 +206,19 @@ func (s *Server) sceneConfigAccess(rq *request, cfg engine.Config, edit bool) bo
 			continue
 		}
 		projection, selected := cfg.ForDataset(dataset.DatasetID)
-		access, granted := rq.tenant.MemberGrants[rq.account.user][binding.Table.ID]
+		access, granted := rq.userDataGrants()[binding.Table.ID]
 		if !selected || !granted || (dataset.SourceID != "" && dataset.SourceID != binding.Table.SourceID) ||
 			!grantsCoverScene(projection, binding.Table, access, edit) {
 			return false
+		}
+		for _, parameter := range cfg.UnifiedParameterBindings {
+			for _, target := range parameter.Bindings {
+				if target.DatasetID == dataset.DatasetID && access.Usable != nil && !includes(access.Usable, target.FieldID) &&
+					(edit || !includes(access.Readable, target.FieldID)) &&
+					slices.ContainsFunc(binding.Table.Fields, func(field engine.Field) bool { return field.ID == target.FieldID }) {
+					return false
+				}
+			}
 		}
 	}
 	if cfg.Datasets != nil && cfg.DataScope.TableID != "" && (len(cfg.Datasets) == 0 || cfg.Datasets[0].TableID != cfg.DataScope.TableID) {
@@ -171,63 +253,136 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 		}
 	}
 	if len(issues) == 0 {
-		return nil
+		return s.validateUnitParameterBindings(rq, cfg)
 	}
-	p := badConfig("/config", "规则场景配置有待修复的问题")
+	p := badConfig("/config", "分析单元配置有待修复的问题")
 	p.Issues = issues
 	return p
 }
 
-// sceneFieldValues returns a bounded list of values from the member's readable
-// rows. A field grant to use a condition alone cannot disclose the row values.
+// sceneFieldValues reads the requested field only within the member's row scope.
+// A field grant to use a condition alone cannot disclose the row values.
 func (s *Server) sceneFieldValues(rq *request, tableID string) (any, int, error) {
 	binding, found := s.resolveTable(rq.tenant, tableID)
 	table := binding.Table
-	access, granted := rq.tenant.MemberGrants[rq.account.user][tableID]
+	access, granted := rq.userDataGrants()[tableID]
 	if !found || binding.Disabled || !granted || (table.OrganizationFieldID != "" && len(access.Organizations) == 0) {
 		return nil, 0, missing()
 	}
-	fieldID := rq.r.URL.Query().Get("fieldId")
+	query := rq.r.URL.Query()
+	fieldID := query.Get("fieldId")
 	fieldIndex := slices.IndexFunc(table.Fields, func(field engine.Field) bool { return field.ID == fieldID })
 	if fieldIndex < 0 || !includes(access.Usable, fieldID) || !includes(access.Readable, fieldID) {
 		return nil, 0, missing()
 	}
 
-	const limit = 50
-	field := table.Fields[fieldIndex]
-	ctx, cancel := context.WithTimeout(rq.r.Context(), 3*time.Second)
+	limit, offset := 50, 0
+	paged := query.Has("limit") || query.Has("offset")
+	if query.Has("limit") {
+		var valid bool
+		limit, valid = positive(query.Get("limit"))
+		if !valid || limit > 100 {
+			return nil, 0, invalid("每页条数须为 1 到 100", "/limit")
+		}
+	}
+	if query.Has("offset") {
+		var err error
+		offset, err = strconv.Atoi(query.Get("offset"))
+		if err != nil || offset < 0 || offset > math.MaxInt-limit {
+			return nil, 0, invalid("值列表偏移量无效", "/offset")
+		}
+	}
+	page := dbconnection.ResultValuePage{Limit: limit, Offset: offset, Sample: !paged}
+	if paged {
+		page.Limit++
+	}
+	values, err := s.readResultFieldValues(rq, binding, table.Fields[fieldIndex], access.Organizations, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	result := body{}
+	if paged && len(values) > limit {
+		result["nextOffset"] = offset + limit
+		values = values[:limit]
+	}
+	if paged && table.Fields[fieldIndex].Type == "integer" {
+		const maxSafeInteger = 9007199254740991
+		for i, value := range values {
+			if n, ok := value.(int64); ok && (n < -maxSafeInteger || n > maxSafeInteger) {
+				values[i] = strconv.FormatInt(n, 10)
+			}
+		}
+	}
+	result["values"] = values
+	return result, http.StatusOK, nil
+}
+
+func (s *Server) readResultFieldValues(rq *request, binding registeredTable, field engine.Field, organizations []string, page dbconnection.ResultValuePage) ([]any, error) {
+	table := binding.Table
+	timeout := 3 * time.Second
+	if binding.Registration != nil && binding.Registration.API != nil {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), timeout)
 	defer cancel()
+	if entry := binding.Registration; entry != nil && entry.API != nil {
+		rows, err := s.readAPIResult(ctx, rq, *entry, organizations)
+		if err != nil {
+			return nil, err
+		}
+		slices.SortFunc(rows, func(a, b engine.RawRow) int {
+			return strings.Compare(fmt.Sprint(a[field.ID]), fmt.Sprint(b[field.ID]))
+		})
+		return distinctFieldValues(rows, field, page), nil
+	}
 	if binding.Registration != nil {
 		settings, password, err := s.localResultCredentials(rq, table.SourceID)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		values, err := dbconnection.ReadLocalResultValues(ctx, settings, password, binding.Registration.Relation, table, field, access.Organizations, limit)
-		if err != nil {
-			return nil, 0, resultSourceError(ctx, err)
-		}
-		return body{"values": values}, http.StatusOK, nil
+		values, err := dbconnection.ReadLocalResultValues(ctx, settings, password, binding.Registration.Relation, table, field, organizations, page)
+		return values, resultSourceError(ctx, err)
 	}
-	rows, err := s.source.Rows(ctx, binding.Physical.ID, access.Organizations)
+	index := slices.IndexFunc(table.Fields, func(f engine.Field) bool { return f.ID == field.ID })
+	return s.sampleFieldValues(ctx, binding.Physical, index, organizations, page)
+}
+
+func (s *Server) sampleFieldValues(ctx context.Context, table engine.Table, index int, orgs []string, page dbconnection.ResultValuePage) ([]any, error) {
+	rows, err := s.source.Rows(ctx, table.ID, orgs)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, 0, issue(504, "SOURCE_TIMEOUT", "工单源读取超时", "")
+			return nil, issue(504, "SOURCE_TIMEOUT", "工单源读取超时", "")
 		}
-		return nil, 0, issue(503, "SOURCE_UNAVAILABLE", "工单源不可用", "")
+		return nil, issue(503, "SOURCE_UNAVAILABLE", "工单源不可用", "")
 	}
-	values := make([]any, 0, limit)
-	physicalFieldID := binding.Physical.Fields[fieldIndex].ID
+	return distinctFieldValues(rows, table.Fields[index], page), nil
+}
+
+func distinctFieldValues(rows []engine.RawRow, field engine.Field, page dbconnection.ResultValuePage) []any {
+	values := make([]any, 0, page.Limit)
+	seen := make(map[any]struct{})
 	for _, row := range rows {
-		value := row[physicalFieldID]
+		value, exists := row[field.ID]
 		switch value.(type) {
-		case string, bool, int64:
-			if !slices.Contains(values, value) {
-				values = append(values, value)
+		case nil:
+			if !exists || page.Sample {
+				continue
 			}
+		case string, bool, int, int32, int64:
+		default:
+			continue
 		}
-		if len(values) == limit {
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		if len(seen) <= page.Offset {
+			continue
+		}
+		values = append(values, value)
+		if len(values) == page.Limit {
 			break
 		}
 	}
-	return body{"values": values}, http.StatusOK, nil
+	return values
 }

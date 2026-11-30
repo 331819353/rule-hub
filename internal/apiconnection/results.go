@@ -1,0 +1,164 @@
+package apiconnection
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+const (
+	maxResultBytes = 16 << 20
+	maxResultPages = 100
+	maxResultRows  = 50000
+)
+
+var (
+	ErrResultLimit       = errors.New("API result exceeded the allowed size or number of pages")
+	ErrInvalidPagination = errors.New("API result cursor is invalid or repeated")
+	cursorParameterName  = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
+)
+
+type ResultEndpoint struct {
+	Path            string `json:"path,omitempty"`
+	RecordsPath     string `json:"recordsPath,omitempty"`
+	NextCursorPath  string `json:"nextCursorPath,omitempty"`
+	CursorParameter string `json:"cursorParameter,omitempty"`
+}
+
+func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoint, error) {
+	path, err := normalizeTestPath(endpoint.Path)
+	if err != nil {
+		return endpoint, invalid("/api/path", "结果路径须是 Base URL 下的相对路径")
+	}
+	endpoint.Path = path
+	endpoint.RecordsPath = strings.TrimSpace(endpoint.RecordsPath)
+	if endpoint.RecordsPath == "" {
+		endpoint.RecordsPath = cfg.RecordsPath
+	}
+	if endpoint.RecordsPath == "" {
+		endpoint.RecordsPath = "$"
+	}
+	if !validRecordsPath(endpoint.RecordsPath) {
+		return endpoint, invalid("/api/recordsPath", "记录路径须使用点分隔的字段名，根数组使用 $")
+	}
+	endpoint.NextCursorPath = strings.TrimSpace(endpoint.NextCursorPath)
+	endpoint.CursorParameter = strings.TrimSpace(endpoint.CursorParameter)
+	if endpoint.NextCursorPath != "" || endpoint.CursorParameter != "" {
+		if endpoint.NextCursorPath == "" || endpoint.NextCursorPath == "$" || !validRecordsPath(endpoint.NextCursorPath) ||
+			endpoint.RecordsPath == "$" || !cursorParameterName.MatchString(endpoint.CursorParameter) {
+			return endpoint, invalid("/api/nextCursorPath", "游标分页须填写响应中的游标字段和下页请求的查询参数")
+		}
+	}
+	return endpoint, nil
+}
+
+func (p *Tester) ReadResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, visit func(map[string]json.RawMessage) error) error {
+	cfg, err := p.Validate(cfg)
+	if err != nil {
+		return err
+	}
+	if cfg.AuthType == "haier_iam" {
+		return ErrUserAuthorizationUnavailable
+	}
+	if err := ValidateCredentials(cfg, credentials); err != nil {
+		return err
+	}
+	endpoint, err = NormalizeResultEndpoint(cfg, endpoint)
+	if err != nil {
+		return err
+	}
+	target, err := p.approvedTarget(cfg.BaseURL)
+	if err != nil {
+		return err
+	}
+	if endpoint.Path != "" {
+		path, _ := url.PathUnescape(endpoint.Path)
+		target.Path = strings.TrimSuffix(target.Path, "/") + path
+		target.RawPath = ""
+	}
+	remaining, seenRows := int64(maxResultBytes), 0
+	seenCursors := map[string]bool{}
+	for range maxResultPages {
+		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
+		if err != nil {
+			return err
+		}
+		remaining -= int64(len(data))
+		if !json.Valid(data) {
+			return ErrResponseInvalid
+		}
+		array := bytes.TrimSpace(resultPath(data, endpoint.RecordsPath))
+		if !bytes.HasPrefix(array, []byte("[")) {
+			return ErrResponseInvalid
+		}
+		decoder := json.NewDecoder(bytes.NewReader(array))
+		_, _ = decoder.Token()
+		for decoder.More() {
+			if seenRows == maxResultRows {
+				return ErrResultLimit
+			}
+			seenRows++
+			var record map[string]json.RawMessage
+			if err := decoder.Decode(&record); err != nil || record == nil {
+				return ErrResponseInvalid
+			}
+			if err := visit(record); err != nil {
+				return err
+			}
+		}
+		if endpoint.NextCursorPath == "" {
+			return nil
+		}
+		value := resultPath(data, endpoint.NextCursorPath)
+		if len(value) == 0 {
+			return ErrInvalidPagination
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil
+		}
+		var cursor string
+		if err := json.Unmarshal(value, &cursor); err != nil {
+			var number json.Number
+			if err := json.Unmarshal(value, &number); err != nil {
+				return ErrInvalidPagination
+			}
+			cursor = number.String()
+		}
+		if len(cursor) > 2048 {
+			return ErrInvalidPagination
+		}
+		if cursor == "" {
+			return nil
+		}
+		if seenCursors[cursor] {
+			return ErrInvalidPagination
+		}
+		seenCursors[cursor] = true
+		target.RawQuery = url.Values{endpoint.CursorParameter: []string{cursor}}.Encode()
+	}
+	return ErrResultLimit
+}
+
+func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
+	resp, err := p.get(ctx, cfg, credentials, target)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, remaining+1))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if int64(len(data)) > remaining {
+		return nil, ErrResultLimit
+	}
+	if err != nil {
+		return nil, ErrResponseInvalid
+	}
+	return data, nil
+}

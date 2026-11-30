@@ -85,12 +85,16 @@ func assistantResourceKind(kind string) string {
 	switch kind {
 	case "scene":
 		return "scenes"
+	case "ruleConfiguration":
+		return ruleConfigurations
 	case "topic":
 		return "topics"
 	case "ruleService":
 		return "rule-services"
 	case "dataService":
 		return "data-services"
+	case "conclusionService":
+		return "conclusion-services"
 	default:
 		return ""
 	}
@@ -122,6 +126,9 @@ func (s *Server) assistantAccess(rq *request, context *assistantContext) (bool, 
 	}
 	obj := rq.tenant.Resources[kind][page.ResourceCode]
 	access := rq.objectAccess(obj)
+	if kind == ruleConfigurations && obj != nil {
+		access = ruleConfigurationAccess(rq, obj.Code)
+	}
 	if access == "" {
 		return false, missing()
 	}
@@ -209,8 +216,8 @@ func (s *Server) assistantRequest(rq *request, parts []string) (any, int, error)
 }
 
 func assistantPageTitle(page assistantPage) string {
-	name := map[string]string{"scene": "场景", "topic": "主题", "dataSource": "数据源", "source": "数据源", "ruleService": "规则服务",
-		"dataService": "数据服务", "version": "版本", "tenant": "租户管理", "user": "成员管理"}[page.Kind]
+	name := map[string]string{"scene": "分析单元", "ruleConfiguration": "规则配置", "topic": "分析主题", "dataSource": "数据源", "source": "数据源", "ruleService": "规则服务",
+		"dataService": "数据服务", "conclusionService": "结论服务", "version": "版本", "tenant": "租户管理", "user": "成员管理"}[page.Kind]
 	if name == "" {
 		name = "工作区"
 	}
@@ -223,17 +230,19 @@ func assistantPageTitle(page assistantPage) string {
 func assistantExplanation(page assistantPage) string {
 	switch page.Kind {
 	case "scene":
-		return "场景先在数据范围选择结果表和参数，再配置逻辑规则与样式。应用效果可试跑当前表单，校验后保存草稿并发布。"
+		return "分析单元维护设计思路和数据范围。保存并发布后，可在规则配置中选择对应版本。"
+	case "ruleConfiguration":
+		return "绑定已发布的分析单元版本，再填写逻辑规则和样式规则。核对规则润色和效果预览后，可单独发布规则配置。"
 	case "topic":
-		return "按顺序添加章节，并明确每章引用的场景发布版本。更换版本后可先预览整组结果。"
+		return "在单元配置中添加已发布的规则配置卡片，拖动调整顺序，再预览主题效果。"
 	case "dataSource", "source":
 		return "在新增或编辑表单填写数据库连接参数，通过测试连接验证访问。凭据由表单保存。"
-	case "ruleService", "dataService":
-		return "先绑定已发布的场景或主题版本，确认公开字段和参数，再发布并为调用方配置权限。"
+	case "ruleService", "dataService", "conclusionService":
+		return "先绑定已发布的分析单元或分析主题版本，确认公开字段和参数，再发布并为调用方配置权限。"
 	case "version":
 		return "版本历史展示发布快照。恢复会生成可编辑的草稿，发布该草稿会产生新版本。"
 	default:
-		return "可从工作区导航进入数据源、场景、主题、服务和成员管理。可用操作取决于当前账号权限。"
+		return "可从工作区导航进入数据源、分析单元、分析主题、服务和成员管理。可用操作取决于当前账号权限。"
 	}
 }
 
@@ -266,7 +275,7 @@ func (s *Server) runLocalAssistant(rq *request, context *assistantContext, edit 
 			}
 			text = "已为当前工单规则生成建议。你可以核对差异、试跑或应用到表单。"
 		} else {
-			text = "当前场景没有可用于生成工单紧急程度建议的规则。请在逻辑和样式页签核对规则。"
+			text = "当前分析单元没有可用于生成工单紧急程度建议的规则。请在逻辑和样式页签核对规则。"
 		}
 	}
 
@@ -347,6 +356,7 @@ func (s *Server) makeLocalProposal(rq *request, form *assistantForm, ops []assis
 			rule.Action = *op.Action
 		}
 	}
+	cfg.DataScope.BusinessTimeZone = ""
 	p.Config, err = json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -406,7 +416,7 @@ func (s *Server) localProposalOperation(rq *request, ctx *assistantContext, edit
 		if limit < 1 || limit > 100 || input.Params == nil {
 			return nil, 0, invalid("须提供有效的参数对象和样本上限", "/params")
 		}
-		result, err := s.execute(rq, where.Config, rq.tenant.MemberGrants[rq.account.user], input.Params, engine.Options{Limit: limit})
+		result, err := s.execute(rq, where.Config, rq.userDataGrants(), input.Params, engine.Options{Limit: limit})
 		if err != nil {
 			return nil, 0, err
 		}

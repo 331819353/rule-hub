@@ -220,6 +220,17 @@ func checkPostgres(ctx context.Context, cfg Config, password string) error {
 }
 
 func checkMySQL(ctx context.Context, cfg Config, password string) error {
+	options := mysqlOptions(cfg, password)
+	connector, err := mysql.NewConnector(options)
+	if err != nil {
+		return err
+	}
+	db := sql.OpenDB(connector)
+	defer db.Close()
+	return db.PingContext(ctx)
+}
+
+func mysqlOptions(cfg Config, password string) *mysql.Config {
 	options := mysql.NewConfig()
 	options.Net, options.Addr = "tcp", networkAddress(cfg.Host, cfg.Port)
 	options.DBName, options.User, options.Passwd = cfg.Database, cfg.Username, password
@@ -236,11 +247,5 @@ func checkMySQL(ctx context.Context, cfg Config, password string) error {
 			return dialer.DialContext(ctx, network, networkAddress("::1", cfg.Port))
 		}
 	}
-	connector, err := mysql.NewConnector(options)
-	if err != nil {
-		return err
-	}
-	db := sql.OpenDB(connector)
-	defer db.Close()
-	return db.PingContext(ctx)
+	return options
 }

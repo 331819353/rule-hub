@@ -1,7 +1,8 @@
 import { Cable, Database, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
-import { APIError, admin, adminPath, collect, formatTime, permitted, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, InfoPairs, Loading, PageHead, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
+import { OwnerTransfer } from './WorkspaceAdmin'
+import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 type Props = {
   base: string
@@ -10,6 +11,7 @@ type Props = {
   csrf: string
   capabilities: string[]
   haierIAMConfigured: boolean
+  navigation?: React.ReactNode
   link: (href: string, label: string) => React.ReactNode
   navigate: (href: string, options?: { replace?: boolean }) => void
 }
@@ -24,8 +26,8 @@ type DatabaseConnector = keyof typeof databases
 
 const authLabels: Record<SourceAuthType, string> = {
   none: '无鉴权',
-  standard: '令牌 / API Key（请求头）',
-  haier_iam: '海尔 IAM（用户授权）',
+  standard: '令牌 / API Key',
+  haier_iam: '海尔 IAM',
 }
 
 const authHelp: Record<SourceAuthType, string> = {
@@ -80,20 +82,24 @@ export function Sources(props: Props) {
   if (props.sourceId === 'new') {
     return permitted(props.capabilities, 'source.create') ? <SourceCreate {...props} /> : <>
       <PageHead title="新增数据源" breadcrumb={props.link(props.root + '/sources', '数据源')} />
-      <Card><Empty>当前工作区的授权无法新增数据源。</Empty></Card>
+      <Card><Empty>当前账号无法新增数据源。</Empty></Card>
     </>
   }
   return props.sourceId ? <SourceDetail {...props} sourceId={props.sourceId} /> : <SourceList {...props} />
 }
 
-function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
-  const path = base + '/sources'
+function sourceKey(source: Source) {
+  return (source.scope || '') + '/' + source.sourceId
+}
+
+function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, navigation, link, navigate }: Props) {
+  const path = '/catalog/sources'
   const result = useLoad(signal => collect<Source>(path, signal), path)
   const [filter, setFilter] = useState('')
   const [feedback, setFeedback] = useState('')
   const [changes, setChanges] = useState<Record<string, Source | null>>({})
   const filterInput = useRef<HTMLInputElement>(null)
-  const items = result.data?.map(source => Object.hasOwn(changes, source.sourceId) ? changes[source.sourceId] : source)
+  const items = result.data?.map(source => Object.hasOwn(changes, sourceKey(source)) ? changes[sourceKey(source)] : source)
     .filter((source): source is Source => source !== null)
   const hasActions = items?.some(source => {
     const allowed = sourcePermissions(source, capabilities)
@@ -106,14 +112,14 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, link, 
   const hasMatches = items?.some(matchesFilter)
 
   return <>
-    <PageHead title="数据源"
+    <PageHead title={navigation ? '资产管理' : '数据源'}
       actions={permitted(capabilities, 'source.create') && <Button primary onClick={() => navigate(root + '/sources/new')}><Plus size={17} />新增数据源</Button>} />
-    <Card actions={<label className="search"><span className="sr-only">筛选数据源</span>
-      <input ref={filterInput} type="search" placeholder="按名称、类型或地址筛选" value={filter} onChange={event => {
+    {navigation}
+    <Card title={navigation ? '数据源' : undefined} actions={<SearchInput label="筛选数据源" ref={filterInput}
+      placeholder="按名称、类型或地址筛选" value={filter} onChange={event => {
         setFilter(event.target.value)
         setFeedback('')
-      }} />
-    </label>}>
+      }} />}>
       {feedback && <Success>{feedback}</Success>}
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
@@ -122,23 +128,23 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, link, 
           <th scope="col">数据源</th><th scope="col">类型</th><th scope="col">连接地址</th>
           <th scope="col">启用状态</th><th scope="col">最近测试</th>{hasActions && <th scope="col">操作</th>}
         </tr></thead>
-        <tbody>{items.map(source => <SourceRow key={source.sourceId} source={source} base={base} root={root} csrf={csrf} haierIAMConfigured={haierIAMConfigured}
+        <tbody>{items.map(source => <SourceRow key={sourceKey(source)} source={source} base={source.scope ? recordPath(source.scope) : base} root={source.scope ? recordPath(source.scope) : root} csrf={csrf} haierIAMConfigured={haierIAMConfigured}
           link={link} hidden={!matchesFilter(source)} hasActions={hasActions} allowed={sourcePermissions(source, capabilities)}
           onTestStart={() => setFeedback('')}
           onUpdate={(updated, message) => {
-            setChanges(current => ({ ...current, [source.sourceId]: updated }))
+            setChanges(current => ({ ...current, [sourceKey(source)]: { ...updated, scope: source.scope } }))
             if (message) {
               setFeedback(message)
               if (!matchesFilter(updated)) filterInput.current?.focus()
             }
           }}
           onDelete={() => {
-            setChanges(current => ({ ...current, [source.sourceId]: null }))
+            setChanges(current => ({ ...current, [sourceKey(source)]: null }))
             setFeedback('已删除「' + source.name + '」。')
             requestAnimationFrame(() => filterInput.current?.focus())
           }} />)}</tbody>
       </table></TableScroll></div>}
-      {items && !hasMatches && <Empty>{term ? '没有符合当前筛选条件的数据源。' : '当前工作区还没有数据源。'}</Empty>}
+      {items && !hasMatches && <Empty>{term ? '没有符合当前筛选条件的数据源。' : '还没有数据源。'}</Empty>}
     </Card>
   </>
 }
@@ -158,23 +164,23 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
   const api = source.connectorType === 'api'
 
   return <tr hidden={hidden}>
-    <td><div className="item-name"><span className="item-icon" aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
+    <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
       {link(sourceHref(root, source.sourceId), source.name)}<code className="subline">{source.sourceId}</code>
-    </div></div></td>
-    <td><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护</Badge>}</td>
+    </div></div></th>
+    <td><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护</Badge>}</div></td>
     <td className="source-address"><code>{connectionAddress(source)}</code>{source.database && <small className="subline">{source.database}</small>}</td>
     <td><Status status={sourceStatus(source)} /></td>
     <td><div aria-live="polite"><Status status={testing ? 'testing' : source.lastTest?.status} />
-      {!testing && source.lastTest?.testedAt && <small className="subline">{formatTime(source.lastTest.testedAt)}</small>}
+      {!testing && source.lastTest?.testedAt && <small className="subline management-date">{formatTime(source.lastTest.testedAt)}</small>}
       {!testing && !error && source.lastTest?.message && <small className="subline source-test-error">{source.lastTest.message}</small>}
     </div>
       {!!error && <div className="source-test-error"><SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} /></div>}
     </td>
-    {hasActions && <td><div className="actions">
+    {hasActions && <td><div className="actions management-table-actions">
       {permitted(allowed, 'source.' + statusAction(source)) && <ChangeSourceStatus source={source} path={path} csrf={csrf} disabled={testing} compact
         onUpdate={updated => onUpdate(updated, '「' + updated.name + '」已' + (updated.status === 'disabled' ? '停用。' : '启用。'))} />}
-      {canTest && <Button className="compact-button" disabled={testing} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
-        onClick={() => { onTestStart(); void test() }}><Cable size={16} />{testing ? '测试中…' : '测试'}</Button>}
+      {canTest && <Button className="compact-button" busy={testing} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
+        onClick={() => { onTestStart(); void test() }}>{!testing && <Cable size={16} aria-hidden="true" />}{testing ? '测试中…' : '测试'}</Button>}
       {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured} disabled={testing} compact
         onSavedTest={check => { clearError(); onUpdate({ ...source, lastTest: check }) }}
         onSave={updated => { clearError(); onUpdate(updated, '已保存「' + updated.name + '」的连接配置。') }} />}
@@ -377,19 +383,21 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const readOnly = managed || !!action
   const fieldProps = { fields, change, fieldPath, readOnly }
 
-  return <form className="fields" autoComplete="off" onSubmit={event => { event.preventDefault(); void save() }}>
-    <TextInput label="数据源名称" name="name" required value={fields.name} autoFocus={!!source} readOnly={!!action}
-      aria-invalid={fieldPath === '/name' || nameTooLong} onChange={event => change({ name: event.target.value })}
-      hint={nameTooLong ? '数据源名称最多 100 个字符。' : undefined} />
-    <Select label="数据源类型" name="connectorType" value={fields.connectorType} disabled={readOnly || !!source && api} aria-invalid={fieldPath === '/connectorType'}
-      onChange={event => {
-        const connectorType = event.target.value
-        change({ connectorType, port: databases[connectorType as DatabaseConnector]?.port ?? '' })
-      }}>
-      {fields.connectorType !== 'api' && !Object.hasOwn(databases, fields.connectorType) && <option value={fields.connectorType}>{connectorName(fields.connectorType)}</option>}
-      {(!source || !api) && <optgroup label="数据库">{Object.entries(databases).map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}</optgroup>}
-      {(!source || api) && <option value="api">API 接口</option>}
-    </Select>
+  return <form className="fields" autoComplete="off" aria-busy={!!action} onSubmit={event => { event.preventDefault(); void save() }}>
+    <div className="field-grid management-pair">
+      <TextInput label="数据源名称" name="name" required value={fields.name} autoFocus={!!source} readOnly={!!action}
+        aria-invalid={fieldPath === '/name' || nameTooLong} onChange={event => change({ name: event.target.value })}
+        hint={nameTooLong ? '数据源名称最多 100 个字符。' : undefined} />
+      <Select label="数据源类型" name="connectorType" value={fields.connectorType} disabled={readOnly || !!source && api} aria-invalid={fieldPath === '/connectorType'}
+        onChange={event => {
+          const connectorType = event.target.value
+          change({ connectorType, port: databases[connectorType as DatabaseConnector]?.port ?? '' })
+        }}>
+        {fields.connectorType !== 'api' && !Object.hasOwn(databases, fields.connectorType) && <option value={fields.connectorType}>{connectorName(fields.connectorType)}</option>}
+        {(!source || !api) && <optgroup label="数据库">{Object.entries(databases).map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}</optgroup>}
+        {(!source || api) && <option value="api">API 接口</option>}
+      </Select>
+    </div>
     {api
       ? <APIConnectionFields {...fieldProps} source={source} baseChanged={baseChanged} validHeaders={headers.valid} haierIAMConfigured={haierIAMConfigured}
           tokenConfigured={tokenConfigured} tokenRequired={secretRequired} tokenTooLong={secretTooLong} draftTest={canTest && !savedTestPath} />
@@ -397,10 +405,11 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
           passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
     <ErrorNotice error={error} />
     {check && <Success>连接测试成功。{check.testedAt && formatTime(check.testedAt)}</Success>}
-    <div className={source ? 'dialog-actions' : 'actions'}>
-      {canTest && <Button disabled={!!action || !readyToTest} onClick={() => void test()}><Cable size={16} />{action === 'test' ? '正在测试…' : '测试连接'}</Button>}
+    <div className={source ? 'dialog-actions' : 'actions management-form-actions'}>
+      {canTest && <Button busy={action === 'test'} disabled={!!action || !readyToTest} onClick={() => void test()}>
+        {action !== 'test' && <Cable size={16} aria-hidden="true" />}{action === 'test' ? '正在测试…' : '测试连接'}</Button>}
       <Button disabled={!!action} onClick={onCancel}>取消</Button>
-      <Button primary type="submit" disabled={!!action || !canSave}>{action === 'save' ? '正在保存…' : source ? '保存' : '新增数据源'}</Button>
+      <Button primary type="submit" busy={action === 'save'} disabled={!!action || !canSave}>{action === 'save' ? '正在保存…' : source ? '保存' : '新增数据源'}</Button>
     </div>
   </form>
 }
@@ -414,22 +423,25 @@ function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source,
 }) {
   const oracle = fields.connectorType === 'oracle'
   return <>
-    <div className="field-grid">
+    <div className="field-grid management-connection-address">
       <TextInput label="主机" name="host" value={fields.host} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/host'} onChange={event => change({ host: event.target.value })} />
       <TextInput label="端口" name="port" type="number" value={fields.port} min={1} max={65535} readOnly={readOnly} required={!managed}
         aria-invalid={fieldPath === '/port' || !!fields.port && !validPort(fields.port)} onChange={event => change({ port: event.target.value })} />
       <TextInput label={oracle ? '数据库（服务名）' : '数据库名称'} name="database" value={fields.database} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/database'} onChange={event => change({ database: event.target.value })} />
+    </div>
+    <div className="field-grid management-credentials">
       <TextInput label="用户名" name="username" value={fields.username} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/username'} onChange={event => change({ username: event.target.value })} />
       {oracle && <TextInput label="Schema（选填）" name="schema" value={fields.schema} readOnly={readOnly} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/schema'} onChange={event => change({ schema: event.target.value })} />}
+      {!managed && <TextInput label="密码" name="password" type="password" required={passwordRequired} autoComplete="new-password"
+        value={fields.password} readOnly={readOnly} aria-invalid={fieldPath === '/password' || passwordTooLong} onChange={event => change({ password: event.target.value })}
+        hint={passwordTooLong ? '密码最多 4096 字节。' : settingsChanged ? '连接参数已变更，请输入此连接的密码。'
+          : source?.credentialConfigured ? '留空沿用已保存的密码。' : undefined} />}
     </div>
-    {managed ? <p className="muted">连接参数和凭据由平台维护。</p> : <TextInput label="密码" name="password" type="password" required={passwordRequired} autoComplete="new-password"
-      value={fields.password} readOnly={readOnly} aria-invalid={fieldPath === '/password' || passwordTooLong} onChange={event => change({ password: event.target.value })}
-      hint={passwordTooLong ? '密码最多 4096 字节。' : settingsChanged ? '连接参数已变更，请输入此连接的密码。'
-        : source?.credentialConfigured ? '留空沿用已保存的密码。' : undefined} />}
+    {managed && <Guidance>连接参数和凭据由平台维护。</Guidance>}
   </>
 }
 
@@ -456,22 +468,28 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
     : '使用 JSON 对象填写公共请求头。'
 
   return <>
-    <TextInput label="Base URL" name="baseUrl" type="url" required value={fields.baseUrl} placeholder="https://api.example.com/v1"
-      spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!fields.baseUrl.trim() && !validBaseURL(fields.baseUrl.trim())}
-      hint="远程接口使用 HTTPS。" onChange={event => change({ baseUrl: event.target.value })} />
-    <Select label="鉴权方式" name="authType" value={fields.authType} disabled={readOnly} aria-invalid={fieldPath === '/authType'} aria-describedby={authHelpId}
-      onChange={event => {
-        const authType = event.target.value as SourceAuthType
-        change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '' })
-      }}>
-      {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-    </Select>
-    <p id={authHelpId} className="muted">{canAuthorize
-      ? '以当前登录用户身份访问上游接口。完成授权后，返回本页测试连接。'
-      : authHelp[fields.authType]}</p>
-    {canAuthorize && <div className="actions"><HaierAuthorizationLink /></div>}
+    <div className="field-grid management-pair">
+      <TextInput label="Base URL" name="baseUrl" type="url" required value={fields.baseUrl} placeholder="https://api.example.com/v1"
+        spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!fields.baseUrl.trim() && !validBaseURL(fields.baseUrl.trim())}
+        hint="远程接口使用 HTTPS。" onChange={event => change({ baseUrl: event.target.value })} />
+      <Select label="鉴权方式" name="authType" value={fields.authType} disabled={readOnly} aria-invalid={fieldPath === '/authType'} aria-describedby={authHelpId}
+        onChange={event => {
+          const authType = event.target.value as SourceAuthType
+          change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '' })
+        }}>
+        {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+      </Select>
+    </div>
+    <Guidance className="management-field-guidance">
+      <div className="management-help-actions">
+        <p id={authHelpId}>{canAuthorize
+          ? '以当前登录用户身份访问上游接口。完成授权后，返回本页测试连接。'
+          : authHelp[fields.authType]}</p>
+        {canAuthorize && <HaierAuthorizationLink />}
+      </div>
+    </Guidance>
     {fields.authType === 'standard' && <>
-      <div className="field-grid">
+      <div className="field-grid management-pair">
         <TextInput label="请求头名称" name="authHeader" value={fields.authHeader} readOnly={readOnly} spellCheck={false} placeholder="Authorization"
           aria-invalid={fieldPath === '/authHeader'} hint="默认使用 Authorization。API Key 请按接口文档填写，例如 X-API-Key。"
           onChange={event => change({ authHeader: event.target.value })} />
@@ -482,25 +500,27 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
         autoComplete="new-password" readOnly={readOnly} aria-invalid={fieldPath === '/token' || tokenTooLong} hint={tokenHint}
         onChange={event => change({ token: event.target.value })} />
     </>}
-    <TextInput label="记录路径（选填）" name="recordsPath" value={fields.recordsPath} placeholder="data.records"
-      readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/recordsPath'} hint="填写 JSON 中记录数组的路径，根数组使用 $。留空仅验证请求成功。"
-      onChange={event => change({ recordsPath: event.target.value })} />
+    <div className="field-grid management-pair">
+      <TextInput label="记录路径（选填）" name="recordsPath" value={fields.recordsPath} placeholder="data.records"
+        readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/recordsPath'} hint="填写 JSON 中记录数组的路径，根数组使用 $。留空仅验证请求成功。"
+        onChange={event => change({ recordsPath: event.target.value })} />
+      <TextInput label="测试请求路径（选填）" name="testPath" value={fields.testPath} placeholder="health"
+        readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/testPath'} hint="填 Base URL 下的相对路径。留空时直接向 Base URL 发起 GET 请求。"
+        onChange={event => change({ testPath: event.target.value })} />
+    </div>
     <TextArea label="公共请求头（选填）" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={3}
       className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
       onChange={event => change({ headers: event.target.value })} />
-    <TextInput label="测试请求路径（选填）" name="testPath" value={fields.testPath} placeholder="health"
-      readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/testPath'} hint="填 Base URL 下的相对路径。留空时直接向 Base URL 发起 GET 请求。"
-      onChange={event => change({ testPath: event.target.value })} />
   </>
 }
 
 function SourceCreate({ base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
   return <>
-    <PageHead title="新增数据源" breadcrumb={link(root + '/sources', '数据源')} />
-    <div className="bento"><Card className="primary-span" title="连接配置">
+    <PageHead title="新增数据源" breadcrumb={link('/sources', '数据源')} />
+    <Card title="连接配置">
       <ConnectionForm base={base} csrf={csrf} canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
         onSave={source => navigate(sourceHref(root, source.sourceId), { replace: true })} onCancel={() => navigate(root + '/sources')} />
-    </Card></div>
+    </Card>
   </>
 }
 
@@ -527,12 +547,12 @@ function EditSource({ source, base, csrf, canTest, haierIAMConfigured, disabled,
   }
 
   return <>
-    <Button disabled={disabled} className={compact ? 'compact-button' : undefined}
+    <Button disabled={disabled} className={compact ? 'compact-button' : undefined} aria-haspopup="dialog"
       aria-label={compact ? '编辑数据源 ' + source.name + '（' + source.sourceId + '）' : undefined} onClick={() => {
         setOpen(true)
         dialog.current?.showModal()
       }}><Pencil size={16} />{compact ? '编辑' : '编辑数据源'}</Button>
-    <dialog className="dialog" ref={dialog} aria-labelledby={titleId} onClose={() => {
+    <dialog className="dialog management-form-dialog" ref={dialog} aria-labelledby={titleId} onClose={() => {
       setOpen(false)
       const check = savedCheck.current
       savedCheck.current = undefined
@@ -576,7 +596,7 @@ function ChangeSourceStatus({ source, path, csrf, disabled, compact, onUpdate }:
   const enabled = action === 'enable'
   const label = enabled ? '启用' : '停用'
   return <ConfirmAction title={label + '数据源'}
-    description={enabled ? '启用后，有权访问已登记结果表的场景可使用此数据源。' : '停用后，引用此数据源的场景和服务将暂停查数。'}
+    description={enabled ? '启用后，有权访问已登记结果表的分析单元可使用此数据源。' : '停用后，引用此数据源的分析单元和服务将暂停查数。'}
     confirmLabel={'确认' + label} pendingLabel="正在提交…" disabled={disabled} compact={compact}
     label={compact ? label + '数据源 ' + source.name + '（' + source.sourceId + '）' : undefined}
     action={async () => { onUpdate(await admin<Source>(path + '/' + action, { method: 'POST', csrf })) }}>
@@ -650,9 +670,14 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
   })
 
   return <>
-    <PageHead title={source?.name || '数据源详情'} description={sourceId} breadcrumb={link(root + '/sources', '数据源')}
+    <PageHead title={source?.name || '数据源详情'} description={sourceId} breadcrumb={link('/sources', '数据源')}
       status={source && <>{source.settingsManaged && <Badge>平台维护</Badge>}<Status status={sourceStatus(source)} /></>}
       actions={source && <>
+        {permitted(allowed, 'content.transfer') && <OwnerTransfer base={base} kind="sources" code={source.sourceId}
+          ownerId={source.ownerId} csrf={csrf} disabled={testing} onTransfer={ownerId => setUpdated({ ...source, ownerId })} />}
+        {permitted(allowed, 'source.registerResults') && <Button onClick={() => navigate(
+          root + '/result-tables/new?' + new URLSearchParams({ sourceId: source.sourceId })
+        )}><Database size={16} />登记结果表</Button>}
         {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} haierIAMConfigured={haierIAMConfigured} disabled={testing}
           canTest={permitted(allowed, 'source.test')} onSavedTest={check => {
             setUpdated({ ...source, lastTest: check })
@@ -663,10 +688,10 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
             clearError()
             setFeedback('连接配置已保存。')
           }} />}
-        {permitted(allowed, 'source.test') && <Button primary disabled={testing} onClick={() => {
+        {permitted(allowed, 'source.test') && <Button primary busy={testing} onClick={() => {
           setFeedback('')
           void test()
-        }}><Cable size={17} />{testing ? '正在测试…' : '测试连接'}</Button>}
+        }}>{!testing && <Cable size={17} aria-hidden="true" />}{testing ? '正在测试…' : '测试连接'}</Button>}
         {permitted(allowed, 'source.' + statusAction(source)) && <ChangeSourceStatus source={source} path={path} csrf={csrf} disabled={testing}
           onUpdate={saved => {
             setUpdated(saved)
@@ -680,16 +705,19 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
     {feedback && <Success>{feedback}</Success>}
     {result.loading && <Loading />}
     <ErrorNotice error={result.error} retry={result.reload} />
-    {source && <div className="bento">
-      <Card title="连接配置" className="primary-span">
-        <InfoPairs rows={connectionRows(source)} />
+    {source && <div className="card-stack">
+      <Card title="连接状态" className="management-connection-summary">
+        <div className="fields">
+          <InfoPairs rows={[
+            ['最近测试', <Status status={source.lastTest?.status} />],
+            ['测试时间', formatTime(source.lastTest?.testedAt)],
+            ['更新时间', formatTime(source.updatedAt)],
+          ]} />
+          {source.lastTest?.message && <Guidance tone={source.lastTest.status === 'failed' ? 'warning' : 'info'}>{source.lastTest.message}</Guidance>}
+        </div>
       </Card>
-      <Card title="连接状态" className="secondary-span">
-        <InfoPairs rows={[
-          ['最近测试', <Status status={source.lastTest?.status} />],
-          ['测试时间', formatTime(source.lastTest?.testedAt)],
-          ['更新时间', formatTime(source.updatedAt)],
-        ]} />
+      <Card title="连接配置" className="management-connection-summary">
+        <InfoPairs rows={connectionRows(source)} />
       </Card>
     </div>}
   </>

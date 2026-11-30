@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -45,9 +46,14 @@ func run() error {
 		return errors.New("invalid platform database configuration")
 	}
 	defer db.Close()
-	source, err := fixtures.Open(os.Getenv("RULEHUB_TICKET_DETAILS_URL"), os.Getenv("RULEHUB_TICKET_DAILY_URL"))
-	if err != nil {
-		return err
+	var source platform.SampleSource
+	detailsURL, dailyURL := os.Getenv("RULEHUB_TICKET_DETAILS_URL"), os.Getenv("RULEHUB_TICKET_DAILY_URL")
+	if detailsURL != "" || dailyURL != "" {
+		tickets, err := fixtures.Open(detailsURL, dailyURL)
+		if err != nil {
+			return err
+		}
+		source = tickets
 	}
 	prober, err := dbconnection.NewProber(os.Getenv("RULEHUB_DATABASE_TARGETS"))
 	if err != nil {
@@ -73,7 +79,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	api.ConfigureIAMAdministrator(os.Getenv("HAIER_IAM_ADMIN_ACCOUNT"))
 	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
+		return err
+	}
+	piToken, err := localPiToken()
+	if err != nil {
+		return err
+	}
+	if err := api.ConfigurePiAgent(os.Getenv("RULEHUB_PI_URL"), piToken); err != nil {
 		return err
 	}
 	addr := net.JoinHostPort("127.0.0.1", port)
@@ -103,12 +117,29 @@ func run() error {
 		defer stop()
 		_ = server.Shutdown(shutdown)
 	}()
-	slog.Info("local ticket workspace ready", "address", addr)
+	slog.Info("local ticket workspace ready", "address", listener.Addr().String())
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+func localPiToken() (string, error) {
+	token := strings.TrimSpace(os.Getenv("RULEHUB_PI_TOKEN"))
+	path := os.Getenv("RULEHUB_PI_TOKEN_FILE")
+	if token != "" || path == "" {
+		return token, nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 4096 {
+		return "", errors.New("RULEHUB_PI_TOKEN_FILE must be a private regular file")
+	}
+	secret, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(secret)) == "" {
+		return "", errors.New("cannot read the Pi Agent service token file")
+	}
+	return strings.TrimSpace(string(secret)), nil
 }
 
 func localHaierIAM(port string) (*haieriam.Client, error) {

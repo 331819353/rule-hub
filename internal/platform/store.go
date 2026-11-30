@@ -22,24 +22,32 @@ var migration string
 type store struct{ db *pgxpool.Pool }
 
 type tenantState struct {
-	ID                  string                          `json:"tenantId"`
-	Name                string                          `json:"name"`
-	Status              string                          `json:"status"`
-	Members             map[string]string               `json:"members"`
-	MemberDisabled      map[string]bool                 `json:"memberDisabled,omitempty"`
-	Invitations         map[string]*workspaceInvitation `json:"invitations,omitempty"`
-	PreviousStatus      string                          `json:"previousStatus,omitempty"`
-	MemberGrants        map[string]map[string]grant     `json:"memberGrants"`
-	Resources           map[string]map[string]*object   `json:"resources"`
-	Callers             map[string]*caller              `json:"callers"`
-	Tokens              map[string]*tokenRecord         `json:"tokens"`
-	Sources             map[string]sourceRegistration   `json:"sources,omitempty"`
-	ResultRegistrations map[string]resultRegistration   `json:"resultRegistrations,omitempty"`
-	SourceChecks        map[string]sourceCheck          `json:"sourceChecks"`
-	Audit               []auditEntry                    `json:"audit"`
+	ID                     string                        `json:"tenantId"`
+	Name                   string                        `json:"name"`
+	Status                 string                        `json:"status"`
+	Members                map[string]string             `json:"members"`
+	MemberDisabled         map[string]bool               `json:"memberDisabled,omitempty"`
+	Invitations            json.RawMessage               `json:"invitations,omitempty"`
+	PreviousStatus         string                        `json:"previousStatus,omitempty"`
+	MemberGrants           map[string]map[string]grant   `json:"memberGrants"`
+	Resources              map[string]map[string]*object `json:"resources"`
+	Callers                map[string]*caller            `json:"callers"`
+	Tokens                 map[string]*tokenRecord       `json:"tokens"`
+	Sources                map[string]sourceRegistration `json:"sources,omitempty"`
+	ResultRegistrations    map[string]resultRegistration `json:"resultRegistrations,omitempty"`
+	ParameterAssets        map[string]parameterAsset     `json:"parameterAssets,omitempty"`
+	SourceChecks           map[string]sourceCheck        `json:"sourceChecks"`
+	Audit                  []auditEntry                  `json:"audit"`
+	VersionReferencePolicy int                           `json:"versionReferencePolicy,omitempty"`
+	ReleaseRevision        int                           `json:"releaseRevision,omitempty"`
+	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
+	OwnershipPolicy        int                           `json:"ownershipPolicy,omitempty"`
 }
 
 type object struct {
+	OwnerID        string                 `json:"ownerId,omitempty"`
+	ManagedTopic   string                 `json:"managedTopic,omitempty"`
+	APIDocShareID  string                 `json:"apiDocShareId,omitempty"`
 	Code           string                 `json:"code"`
 	DraftRevision  int                    `json:"draftRevision"`
 	CurrentVersion *int                   `json:"currentVersion"`
@@ -50,6 +58,7 @@ type object struct {
 	Versions       map[int]*version       `json:"versions"`
 	Grants         map[string]string      `json:"grants"`
 	Publications   map[string]publication `json:"publications"`
+	DraftBackups   []draftBackup          `json:"draftBackups,omitempty"`
 }
 
 type publication struct {
@@ -58,27 +67,30 @@ type publication struct {
 }
 
 type version struct {
-	Version    int             `json:"version"`
-	Config     json.RawMessage `json:"config"`
-	ChangeNote string          `json:"changeNote"`
-	By         string          `json:"publishedBy"`
-	At         time.Time       `json:"publishedAt"`
-	Retired    bool            `json:"retired"`
-	Restored   *int            `json:"restoredFromVersion,omitempty"`
+	Version     int                   `json:"version"`
+	Config      json.RawMessage       `json:"config"`
+	ChangeNote  string                `json:"changeNote"`
+	By          string                `json:"publishedBy"`
+	At          time.Time             `json:"publishedAt"`
+	Retired     bool                  `json:"retired"`
+	Restored    *int                  `json:"restoredFromVersion,omitempty"`
+	RulePackage *publishedRulePackage `json:"rulePackage,omitempty"`
 }
 
 type grant struct {
+	Revoked       bool     `json:"revoked,omitempty"`
 	Organizations []string `json:"organizationIds"`
 	Usable        []string `json:"usableFieldIds"`
 	Readable      []string `json:"readableFieldIds"`
 }
 
 type caller struct {
-	ID       string           `json:"callerId"`
-	Name     string           `json:"name"`
-	Status   string           `json:"status"`
-	Services map[string][]int `json:"services"`
-	Data     map[string]grant `json:"dataGrants"`
+	ID       string                     `json:"callerId"`
+	Name     string                     `json:"name"`
+	Status   string                     `json:"status"`
+	Services map[string][]int           `json:"services"`
+	Outputs  map[string][]serviceOutput `json:"outputs,omitempty"`
+	Data     map[string]grant           `json:"dataGrants"`
 }
 
 type tokenRecord struct {
@@ -104,8 +116,15 @@ type auditEntry struct {
 }
 
 type session struct {
-	user, tenant, csrf string
+	user, csrf, issuer, subject, displayName string
+	platformAdmin                            bool
+	expiresAt                                time.Time
 }
+
+const (
+	sessionLifetime   = 12 * time.Hour
+	sessionRenewAfter = 30 * time.Minute
+)
 
 func (s store) migrate(ctx context.Context) error {
 	tx, err := s.db.Begin(ctx)
@@ -117,6 +136,18 @@ func (s store) migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx, migration); err != nil {
+		return err
+	}
+	if err := migrateRuleConfigurations(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateVersionReferences(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateOutputServices(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateContentOwnership(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -141,8 +172,8 @@ func newTenant(id, name, status, user string, grants map[string]grant) tenantSta
 	return tenantState{
 		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
 		MemberGrants: map[string]map[string]grant{user: grants},
-		Resources:    make(map[string]map[string]*object), Callers: make(map[string]*caller),
-		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{},
+		Resources:    map[string]map[string]*object{ruleConfigurations: {}}, Callers: make(map[string]*caller),
+		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1,
 	}
 }
 
@@ -160,38 +191,19 @@ func (s store) login(ctx context.Context, subject string, grants map[string]gran
 	if err = lockMembership(ctx, tx); err != nil {
 		return session{}, "", err
 	}
+	if err := ensureContentScope(ctx, tx, grants); err != nil {
+		return session{}, "", err
+	}
 	const issuer = "rulehub-local"
 	var account session
 	var disabled bool
-	err = tx.QueryRow(ctx, "SELECT user_id, default_tenant_id, disabled FROM rulehub_local_identities WHERE issuer=$1 AND subject=$2", issuer, subject).Scan(&account.user, &account.tenant, &disabled)
+	err = tx.QueryRow(ctx, "SELECT user_id, disabled FROM rulehub_local_identities WHERE issuer=$1 AND subject=$2", issuer, subject).Scan(&account.user, &disabled)
 	if errors.Is(err, pgx.ErrNoRows) {
-		account.user = "user_support_a"
-		tempID := "tenant_local_a"
+		account.user = localAdminUserID
 		if subject == "secondary" {
-			account.user, tempID = "user_support_b", "tenant_local_b"
+			account.user = "user_support_b"
 		}
-		account.tenant = tempID
-		org := syntheticOrg(tempID)
-		tempGrants := make(map[string]grant, len(grants))
-		for id, access := range grants {
-			access.Organizations = []string{org}
-			tempGrants[id] = access
-		}
-		tenants := []tenantState{newTenant(tempID, "个人工单工作区", "temporary", account.user, tempGrants)}
-		if subject == "primary" {
-			account.tenant = "tenant_support_a"
-			tenants = append(tenants, newTenant(account.tenant, "工单运营（本地合成）", "formal", account.user, grants))
-		}
-		for _, tenant := range tenants {
-			data, err := json.Marshal(tenant)
-			if err != nil {
-				return session{}, "", err
-			}
-			if _, err := tx.Exec(ctx, "INSERT INTO rulehub_tenants (tenant_id,state) VALUES ($1,$2)", tenant.ID, data); err != nil {
-				return session{}, "", err
-			}
-		}
-		_, err = tx.Exec(ctx, "INSERT INTO rulehub_local_identities (issuer,subject,user_id,temporary_tenant_id,default_tenant_id) VALUES ($1,$2,$3,$4,$5)", issuer, subject, account.user, tempID, account.tenant)
+		_, err = tx.Exec(ctx, "INSERT INTO rulehub_local_identities (issuer,subject,user_id,temporary_tenant_id,default_tenant_id,platform_admin) VALUES ($1,$2,$3,$4,$4,$5)", issuer, subject, account.user, defaultContentScope, account.user == localAdminUserID)
 	}
 	if err != nil {
 		return session{}, "", err
@@ -201,7 +213,7 @@ func (s store) login(ctx context.Context, subject string, grants map[string]gran
 	}
 	account.csrf = randomToken()
 	secret := randomToken()
-	_, err = tx.Exec(ctx, "INSERT INTO rulehub_sessions VALUES ($1,$2,$3,$4,$5)", digest(secret), account.user, account.tenant, account.csrf, time.Now().Add(12*time.Hour))
+	_, err = tx.Exec(ctx, "INSERT INTO rulehub_sessions (digest,user_id,active_tenant_id,csrf,expires_at,login_issuer) VALUES ($1,$2,$3,$4,$5,$6)", digest(secret), account.user, defaultContentScope, account.csrf, time.Now().Add(sessionLifetime), issuer)
 	if err != nil {
 		return session{}, "", err
 	}
@@ -210,8 +222,22 @@ func (s store) login(ctx context.Context, subject string, grants map[string]gran
 
 func (s store) session(ctx context.Context, secret string) (session, error) {
 	var v session
-	err := s.db.QueryRow(ctx, "SELECT user_id,active_tenant_id,csrf FROM rulehub_sessions JOIN rulehub_local_identities USING (user_id) WHERE digest=$1 AND expires_at>now() AND NOT disabled", digest(secret)).Scan(&v.user, &v.tenant, &v.csrf)
+	err := s.db.QueryRow(ctx, "SELECT user_id,csrf,platform_admin,issuer,subject,display_name,expires_at FROM rulehub_sessions JOIN rulehub_local_identities USING (user_id) WHERE digest=$1 AND expires_at>now() AND NOT disabled AND login_issuer=issuer AND (issuer=$2 OR ($3 AND issuer='rulehub-local'))", digest(secret), iamIssuer, fixtureLoginEnabled).Scan(&v.user, &v.csrf, &v.platformAdmin, &v.issuer, &v.subject, &v.displayName, &v.expiresAt)
 	return v, err
+}
+
+func (s store) renewSession(ctx context.Context, sessionDigest string, expiresAt time.Time) (bool, error) {
+	if time.Until(expiresAt) >= sessionLifetime-sessionRenewAfter {
+		return false, nil
+	}
+	tag, err := s.db.Exec(ctx, `UPDATE rulehub_sessions AS sessions
+		SET expires_at=now()+make_interval(secs => $3)
+		FROM rulehub_local_identities AS identity
+		WHERE sessions.digest=$1 AND sessions.expires_at=$2 AND sessions.expires_at>now()
+		AND sessions.expires_at<now()+make_interval(secs => $3)
+		AND sessions.user_id=identity.user_id AND sessions.login_issuer=identity.issuer AND NOT identity.disabled`,
+		sessionDigest, expiresAt, sessionLifetime.Seconds())
+	return tag.RowsAffected() == 1, err
 }
 
 func (s store) load(ctx context.Context, tx interface {

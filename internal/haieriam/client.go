@@ -43,9 +43,10 @@ type Config struct {
 }
 
 type Grant struct {
-	Token     string
-	Account   string
-	ExpiresAt time.Time
+	Token       string
+	Account     string
+	DisplayName string
+	ExpiresAt   time.Time
 }
 
 type Client struct {
@@ -141,6 +142,8 @@ func canonicalOrigin(u *url.URL) string {
 	return u.Scheme + "://" + host
 }
 
+func (c *Client) CallbackURL() string { return c.redirectURI }
+
 func (c *Client) AuthorizationURL(state string) string {
 	params := url.Values{
 		"client_id":     {c.clientID},
@@ -200,7 +203,7 @@ func (c *Client) Exchange(ctx context.Context, code string) (Grant, error) {
 	if err != nil {
 		return Grant{}, err
 	}
-	account, err := c.account(ctx, token)
+	account, displayName, err := c.account(ctx, token)
 	if err != nil {
 		return Grant{}, err
 	}
@@ -208,7 +211,7 @@ func (c *Client) Exchange(ctx context.Context, code string) (Grant, error) {
 	if !time.Now().Before(expiresAt) {
 		return Grant{}, ErrRejected
 	}
-	return Grant{Token: token, Account: account, ExpiresAt: expiresAt}, nil
+	return Grant{Token: token, Account: account, DisplayName: displayName, ExpiresAt: expiresAt}, nil
 }
 
 func tokenLifetime(raw json.RawMessage) (time.Duration, error) {
@@ -233,7 +236,7 @@ func (c *Client) Verify(ctx context.Context, grant Grant) error {
 	if !validValue(grant.Token, 16<<10) || !validValue(grant.Account, 256) || !time.Now().Before(grant.ExpiresAt) {
 		return ErrRejected
 	}
-	account, err := c.account(ctx, grant.Token)
+	account, _, err := c.account(ctx, grant.Token)
 	if err != nil {
 		return err
 	}
@@ -243,16 +246,16 @@ func (c *Client) Verify(ctx context.Context, grant Grant) error {
 	return nil
 }
 
-func (c *Client) account(ctx context.Context, token string) (string, error) {
+func (c *Client) account(ctx context.Context, token string) (string, string, error) {
 	payload, err := c.request(ctx, http.MethodGet, c.AccountURL(), nil, http.Header{"Access-Token": {token}})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	value := payload.data
 	for _, key := range c.accountPath {
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal(value, &object); err != nil {
-			return "", ErrUnavailable
+			return "", "", ErrUnavailable
 		}
 		value = object[key]
 	}
@@ -260,15 +263,23 @@ func (c *Client) account(ctx context.Context, token string) (string, error) {
 	if err := json.Unmarshal(value, &account); err != nil {
 		number, err := strconv.ParseInt(string(value), 10, 64)
 		if err != nil {
-			return "", ErrUnavailable
+			return "", "", ErrUnavailable
 		}
 		account = strconv.FormatInt(number, 10)
 	}
 	account = strings.TrimSpace(account)
 	if !validValue(account, 256) {
-		return "", ErrUnavailable
+		return "", "", ErrUnavailable
 	}
-	return account, nil
+	var profile struct {
+		NickName string `json:"nickName"`
+	}
+	_ = json.Unmarshal(payload.data, &profile)
+	name := strings.TrimSpace(profile.NickName)
+	if !validValue(name, 480) || utf8.RuneCountInString(name) > 120 || strings.ContainsAny(name, "\u2028\u2029") {
+		name = ""
+	}
+	return account, name, nil
 }
 
 func validValue(value string, limit int) bool {

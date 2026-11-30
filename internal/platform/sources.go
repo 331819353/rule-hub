@@ -16,6 +16,7 @@ import (
 )
 
 type sourceRegistration struct {
+	OwnerID           string                `json:"ownerId,omitempty"`
 	ID                string                `json:"sourceId"`
 	DatasetID         string                `json:"datasetId,omitempty"`
 	Name              string                `json:"name"`
@@ -41,6 +42,9 @@ type registeredTable struct {
 }
 
 func (s *Server) datasets() []sampleDataset {
+	if len(s.tables) == 0 {
+		return nil
+	}
 	return []sampleDataset{
 		{ID: "ds_ticket_details", Name: "工单明细样例源", Table: s.tables[engine.TicketListTable]},
 		{ID: "ds_ticket_daily", Name: "每日工单量样例源", Table: s.tables[engine.TicketDailyTable]},
@@ -186,6 +190,9 @@ func syntheticDataGrant(table engine.Table, org string) grant {
 }
 
 func sourceWritePermission(rq *request) error {
+	if rq.ownerMode {
+		return nil
+	}
 	if !rq.admin() {
 		return denied()
 	}
@@ -236,17 +243,17 @@ func (s *Server) sourceSettings(registration sourceRegistration) (sourceConnecti
 func (s *Server) sourceSummary(rq *request, registration sourceRegistration, settings sourceConnection) body {
 	managed := registration.managed()
 	userAuthorization := settings.API != nil && settings.API.AuthType == "haier_iam"
-	result := body{"sourceId": registration.ID, "name": registration.Name, "status": sourceStatus(registration),
+	result := body{"sourceId": registration.ID, "name": registration.Name, "status": sourceStatus(registration), "ownerId": registration.OwnerID,
 		"connectorType": settings.connectorType(), "credentialConfigured": settings.API == nil || (!userAuthorization && registration.TokenConfigured),
 		"settingsManaged": managed, "synthetic": managed}
-	if settings.API != nil && rq.admin() {
+	if settings.API != nil && rq.canManageSource(registration) {
 		cfg := settings.API
 		result["baseUrl"], result["authType"] = cfg.BaseURL, cfg.AuthType
 		if !userAuthorization {
 			result["authHeader"], result["authPrefix"] = cfg.AuthHeader, cfg.AuthPrefix
 		}
 		result["recordsPath"], result["options"], result["headersConfigured"] = cfg.RecordsPath, cfg.Options, registration.HeadersConfigured
-	} else if rq.admin() {
+	} else if rq.canManageSource(registration) {
 		result["host"], result["port"], result["database"], result["username"] = settings.Host, settings.Port, settings.Database, settings.Username
 		if settings.ConnectorType == "oracle" {
 			result["schema"] = settings.Schema
@@ -260,16 +267,20 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		result["lastTest"] = check
 	}
 	caps := []string{"source.read"}
-	if rq.admin() {
+	if rq.canManageSource(registration) {
 		caps = append(caps, "source.test")
 	}
-	if sourceWritePermission(rq) == nil {
+	if rq.canManageSource(registration) && sourceWritePermission(rq) == nil {
 		caps = append(caps, "source.edit", "source.enable", "source.disable")
-		if !registration.Disabled && registration.Connection != nil && dbconnection.LocalResultConnection(settings.Config) {
+		if !registration.Disabled && (registration.Connection != nil && s.prober.ResultConnection(settings.Config) ||
+			settings.API != nil && settings.API.AuthType != "haier_iam") {
 			caps = append(caps, "source.registerResults")
 		}
 		if !s.isPresetSource(registration.ID) {
 			caps = append(caps, "source.delete")
+			if _, saved := rq.tenant.Sources[registration.ID]; saved && rq.admin() && rq.ownerMode {
+				caps = append(caps, "content.transfer")
+			}
 		}
 	}
 	result["capabilities"] = caps
@@ -324,7 +335,7 @@ func passwordInput(password string) error {
 }
 
 func (s *Server) sourceVisible(rq *request, registration sourceRegistration) bool {
-	if rq.admin() {
+	if rq.canManageSource(registration) {
 		return true
 	}
 	if !registration.managed() {
@@ -334,7 +345,7 @@ func (s *Server) sourceVisible(rq *request, registration sourceRegistration) boo
 	if !ok {
 		return false
 	}
-	_, allowed := rq.tenant.MemberGrants[rq.account.user][tableForSource(registration, dataset).Table.ID]
+	_, allowed := rq.userDataGrants()[tableForSource(registration, dataset).Table.ID]
 	return allowed
 }
 
@@ -369,7 +380,7 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 	}
 
 	registration, ok := s.sourceRegistration(rq.tenant, parts[1])
-	if !ok || !s.sourceVisible(rq, registration) {
+	if !ok || !s.sourceVisible(rq, registration) || method != http.MethodGet && !rq.canManageSource(registration) {
 		return nil, 0, missing()
 	}
 	if len(parts) == 2 && method == http.MethodDelete {
@@ -417,7 +428,7 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 	if dataset, ok := s.dataset(registration.DatasetID); ok {
 		tableID := tableForSource(registration, dataset).Table.ID
 		if codes := sceneReferencesToTable(rq.tenant.Resources["scenes"], tableID); len(codes) > 0 {
-			p := issue(409, "DEPENDENCY_CONFLICT", "该数据源仍被场景草稿或发布版本引用，请先处理引用", "")
+			p := issue(409, "DEPENDENCY_CONFLICT", "该数据源仍被分析单元草稿或发布版本引用，请先处理引用", "")
 			p.Details = body{"sceneCodes": codes}
 			return nil, 0, p
 		}
@@ -507,7 +518,7 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	now := time.Now().UTC()
-	registration := sourceRegistration{ID: "src_" + randomToken()[:16], Name: name, UpdatedAt: &now}
+	registration := sourceRegistration{ID: "src_" + randomToken()[:16], OwnerID: rq.account.user, Name: name, UpdatedAt: &now}
 	if settings.API != nil {
 		err = s.putAPICredentials(rq, &registration, apiCredentials)
 		registration.API = settings.API
@@ -687,7 +698,7 @@ func (s *Server) testNewConnection(rq *request) (any, int, error) {
 }
 
 func (s *Server) testSavedConnection(rq *request, registration sourceRegistration, settings sourceConnection) (any, int, error) {
-	if !rq.admin() {
+	if !rq.canManageSource(registration) {
 		return nil, 0, denied()
 	}
 	ctx := rq.r.Context()
@@ -754,11 +765,18 @@ func (s *Server) checkConnection(ctx context.Context, settings dbconnection.Conf
 
 type resultTable struct {
 	engine.Table
-	SourceName string `json:"sourceName"`
+	SourceName    string `json:"sourceName"`
+	ConnectorType string `json:"connectorType,omitempty"`
 }
 
 func (s *Server) resultTables(rq *request) body {
 	items := []resultTable{}
+	add := func(table engine.Table, source sourceRegistration, access grant) {
+		settings, _ := s.sourceSettings(source)
+		items = append(items, resultTable{
+			Table: sourceMetadata(table, access), SourceName: source.Name, ConnectorType: settings.connectorType(),
+		})
+	}
 	for _, registration := range s.sourceRegistrations(rq.tenant) {
 		if registration.Disabled {
 			continue
@@ -768,15 +786,15 @@ func (s *Server) resultTables(rq *request) body {
 			continue
 		}
 		table := tableForSource(registration, dataset).Table
-		if access, ok := rq.tenant.MemberGrants[rq.account.user][table.ID]; ok {
-			items = append(items, resultTable{Table: sourceMetadata(table, access), SourceName: registration.Name})
+		if access, ok := rq.userDataGrants()[table.ID]; ok {
+			add(table, registration, access)
 		}
 	}
 	for id, entry := range rq.tenant.ResultRegistrations {
 		source, exists := rq.tenant.Sources[entry.Table.SourceID]
-		access, allowed := rq.tenant.MemberGrants[rq.account.user][id]
+		access, allowed := rq.userDataGrants()[id]
 		if exists && !source.Disabled && allowed {
-			items = append(items, resultTable{Table: sourceMetadata(entry.Table, access), SourceName: source.Name})
+			add(entry.Table, source, access)
 		}
 	}
 	slices.SortFunc(items, func(a, b resultTable) int { return strings.Compare(a.ID, b.ID) })

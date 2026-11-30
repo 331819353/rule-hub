@@ -207,6 +207,11 @@ func matchOperator(kind, operator string, left, right any) bool {
 
 func parameterValue(param Parameter, input any) (any, bool) {
 	value, ok := normalized(param.Type, input)
+	if !ok && param.Type == "timestamp" {
+		if text, isString := input.(string); isString {
+			value, ok = ParseLocalTimestamp(text, "")
+		}
+	}
 	if !ok || param.Type == "stringList" {
 		return nil, false
 	}

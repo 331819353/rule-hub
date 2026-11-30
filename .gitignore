@@ -4,3 +4,4 @@ frontend/node_modules/
 frontend/dist/
 assistant/node_modules/
 assistant/dist/
+output/playwright/parameter-editor/

@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, LoaderCircle, Plus, X } from 'lucide-react'
+import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
 
@@ -20,8 +20,133 @@ export function useLoad<T>(loader: (signal: AbortSignal) => Promise<T>, key: str
   return { ...state, reload: () => setRevision(value => value + 1) }
 }
 
-export function Button({ children, className = '', primary = false, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { primary?: boolean; ref?: Ref<HTMLButtonElement> }) {
-  return <button type="button" className={`button ${primary ? 'button-primary' : ''} ${className}`} {...props}>{children}</button>
+export function Button({
+  children, className = '', primary = false, busy = false, tooltip, title,
+  disabled, onPointerEnter, onPointerLeave, onFocus, onBlur, ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  primary?: boolean
+  busy?: boolean
+  tooltip?: string
+  ref?: Ref<HTMLButtonElement>
+}) {
+  const hint = tooltip ?? title
+  const hintId = useId()
+  const bubble = useRef<HTMLSpanElement>(null)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const dismissTimer = useRef<number | undefined>(undefined)
+  const listeners = useRef<AbortController | null>(null)
+  const customTooltip = !!hint && typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
+  const description = [props['aria-describedby'], customTooltip && hint !== props['aria-label'] && hintId].filter(Boolean).join(' ') || undefined
+
+  useEffect(() => () => {
+    window.clearTimeout(dismissTimer.current)
+    listeners.current?.abort()
+  }, [])
+
+  function hideHint() {
+    window.clearTimeout(dismissTimer.current)
+    listeners.current?.abort()
+    if (bubble.current?.matches(':popover-open')) bubble.current.hidePopover()
+  }
+
+  function scheduleHintDismissal() {
+    if (!bubble.current?.matches(':popover-open')) return
+    window.clearTimeout(dismissTimer.current)
+    dismissTimer.current = window.setTimeout(() => {
+      if (!anchor.current?.matches(':hover, :focus-visible') && !bubble.current?.matches(':hover')) hideHint()
+    }, 160)
+  }
+
+  function showHint(trigger: HTMLButtonElement) {
+    const element = bubble.current
+    if (!element) return
+    window.clearTimeout(dismissTimer.current)
+    if (element.matches(':popover-open')) return
+    anchor.current = trigger
+    element.showPopover()
+    const positionHint = () => {
+      const bounds = trigger.getBoundingClientRect()
+      if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) {
+        hideHint()
+        return
+      }
+      const { width, height } = element.getBoundingClientRect()
+      const left = bounds.left + (bounds.width - width) / 2
+      const top = bounds.bottom + height + 16 > window.innerHeight ? bounds.top - height - 8 : bounds.bottom + 8
+      element.style.left = Math.max(8, Math.min(left, window.innerWidth - width - 8)) + 'px'
+      element.style.top = Math.max(8, top) + 'px'
+    }
+
+    listeners.current?.abort()
+    const controller = new AbortController()
+    listeners.current = controller
+    window.addEventListener('scroll', positionHint, { capture: true, signal: controller.signal })
+    window.addEventListener('resize', positionHint, { signal: controller.signal })
+    window.addEventListener('pointerdown', event => {
+      if (!element.contains(event.target as Node)) hideHint()
+    }, { signal: controller.signal })
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && element.matches(':popover-open')) {
+        event.preventDefault()
+        hideHint()
+      }
+    }, { signal: controller.signal })
+    positionHint()
+  }
+
+  return <>
+    <button type="button" className={`button ${primary ? 'button-primary' : ''} ${className}`} {...props}
+      disabled={disabled || busy} aria-busy={busy || props['aria-busy']} aria-describedby={description}
+      title={customTooltip ? undefined : hint}
+      onPointerEnter={event => {
+        onPointerEnter?.(event)
+        if (event.pointerType !== 'touch') showHint(event.currentTarget)
+      }}
+      onPointerLeave={event => { onPointerLeave?.(event); scheduleHintDismissal() }}
+      onFocus={event => {
+        onFocus?.(event)
+        if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget)
+      }}
+      onBlur={event => { onBlur?.(event); scheduleHintDismissal() }}>
+      {busy && <LoaderCircle className="button-spinner" size={16} aria-hidden="true" />}
+      {children}
+    </button>
+    {customTooltip && <span id={hintId} ref={bubble} role="tooltip" className="tooltip" popover="manual"
+      onPointerEnter={() => window.clearTimeout(dismissTimer.current)} onPointerLeave={scheduleHintDismissal}>{hint}</span>}
+  </>
+}
+
+export function ConfirmDialog({ open, title, description, confirmLabel, onConfirm, onDismiss, pending, pendingLabel, error, danger }: {
+  open: boolean
+  title: string
+  description: string
+  confirmLabel: string
+  onConfirm: () => void
+  onDismiss: () => void
+  pending?: boolean
+  pendingLabel?: string
+  error?: unknown
+  danger?: boolean
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  const descriptionId = useId()
+  useEffect(() => {
+    const element = dialog.current
+    if (open && element && !element.open) element.showModal()
+    if (!open && element?.open) element.close()
+  }, [open])
+  return <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={descriptionId}
+    onCancel={event => { event.preventDefault(); if (!pending) onDismiss() }}>
+    <h2 id={titleId}>{title}</h2>
+    <p id={descriptionId}>{description}</p>
+    <ErrorNotice error={error} />
+    <div className="dialog-actions">
+      <Button disabled={pending} onClick={onDismiss}>取消</Button>
+      <Button primary={!danger} className={danger ? 'button-danger' : undefined} busy={pending}
+        onClick={onConfirm}>{pending ? pendingLabel : confirmLabel}</Button>
+    </div>
+  </dialog>
 }
 
 export function ConfirmAction({ title, description, confirmLabel, pendingLabel, action, children, disabled, compact, label, danger }: {
@@ -36,9 +161,7 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
   label?: string
   danger?: boolean
 }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const titleId = useId()
-  const descriptionId = useId()
+  const [open, setOpen] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<unknown>()
   async function execute() {
@@ -47,7 +170,7 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
     setError(undefined)
     try {
       await action()
-      dialog.current?.close()
+      setOpen(false)
     } catch (error) {
       setError(error)
     } finally {
@@ -55,19 +178,11 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
     }
   }
   return <>
-    <Button className={compact ? 'compact-button' : undefined} disabled={disabled} aria-label={label}
-      onClick={() => { setError(undefined); dialog.current?.showModal() }}>{children}</Button>
-    <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={descriptionId}
-      onCancel={event => { if (pending) event.preventDefault() }}>
-      <h2 id={titleId}>{title}</h2>
-      <p id={descriptionId}>{description}</p>
-      <ErrorNotice error={error} />
-      <div className="dialog-actions">
-        <Button autoFocus disabled={pending} onClick={() => dialog.current?.close()}>取消</Button>
-        <Button primary={!danger} className={danger ? 'button-danger' : undefined} disabled={pending}
-          onClick={() => void execute()}>{pending ? pendingLabel : confirmLabel}</Button>
-      </div>
-    </dialog>
+    <Button className={compact ? 'compact-button' : undefined} disabled={disabled} aria-label={label} aria-haspopup="dialog"
+      onClick={() => { setError(undefined); setOpen(true) }}>{children}</Button>
+    <ConfirmDialog open={open} title={title} description={description} confirmLabel={confirmLabel}
+      pending={pending} pendingLabel={pendingLabel} error={error} danger={danger}
+      onConfirm={() => void execute()} onDismiss={() => setOpen(false)} />
   </>
 }
 
@@ -78,10 +193,12 @@ export function OrderButtons({ name, index, length, move }: { name: string; inde
   </div>
 }
 
-export function Card({ title, subtitle, children, className = '', actions }: { title?: string; subtitle?: string; children: ReactNode; className?: string; actions?: ReactNode }) {
-  return <section className={`card ${className}`}>
-    {(title || actions) && <div className="card-heading">
-      <div>{title && <h2>{title}</h2>}{subtitle && <p>{subtitle}</p>}</div>
+export function Card({ title, subtitle, children, className = '', actions, tone }: {
+  title?: string; subtitle?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'
+}) {
+  return <section className={`card ${className}`} data-tone={tone}>
+    {(title || subtitle || actions) && <div className="card-heading">
+      {(title || subtitle) && <div>{title && <h2>{title}</h2>}{subtitle && <p>{subtitle}</p>}</div>}
       {actions && <div className="actions">{actions}</div>}
     </div>}
     {children}
@@ -89,13 +206,13 @@ export function Card({ title, subtitle, children, className = '', actions }: { t
 }
 
 export function PageHead({ title, description, breadcrumb, actions, status }: { title: string; description?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
-  return <div className="page-top">
-    {breadcrumb && <div className="breadcrumbs">{breadcrumb}<ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{title}</span></div>}
+  return <header className="page-top">
+    {breadcrumb && <nav className="breadcrumbs" aria-label="当前位置">{breadcrumb}<ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{title}</span></nav>}
     <div className="page-head">
       <div><div className="heading-title"><h1>{title}</h1>{status}</div>{description && <p>{description}</p>}</div>
       {actions && <div className="actions">{actions}</div>}
     </div>
-  </div>
+  </header>
 }
 
 export function Badge({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'success' | 'warning' | 'primary' | 'danger' }) {
@@ -111,15 +228,20 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
   const apiError = error instanceof APIError ? error : null
   const message = error instanceof Error ? error.message : '操作暂时无法完成。'
   const dependents = apiError?.body.details?.dependents
+  const affected = apiError?.body.details?.affected
   return <div className="notice notice-error" role="alert">
     <AlertCircle size={17} aria-hidden="true" />
     <div>
       <div>{message}</div>
       {apiError?.body.field && <small>{apiError.body.field}</small>}
-      {apiError?.body.details?.sectionCode !== undefined && <small>章节 {String(apiError.body.details.sectionCode)}</small>}
+      {apiError?.body.details?.sectionCode !== undefined && <small>主题内单元 {String(apiError.body.details.sectionCode)}</small>}
       {Array.isArray(dependents) && dependents.length > 0 && <ul>
         {dependents.slice(0, 8).map((item, index) => <li key={index}>{item.code} · {item.version ? 'v' + item.version : '草稿'}</li>)}
         {dependents.length > 8 && <li>另有 {dependents.length - 8} 项引用</li>}
+      </ul>}
+      {Array.isArray(affected) && affected.length > 0 && <ul>
+        {affected.slice(0, 8).map((item, index) => <li key={index}>{item.name || item.code} · v{item.version} · {item.problem}</li>)}
+        {affected.length > 8 && <li>另有 {affected.length - 8} 项受影响</li>}
       </ul>}
       {apiError?.requestId && <small>请求 ID {apiError.requestId}</small>}
       <IssueList issues={apiError?.body.issues} />
@@ -132,13 +254,20 @@ export function Success({ children }: { children: ReactNode }) {
   return <div className="notice notice-success" role="status"><Check size={17} aria-hidden="true" /><div>{children}</div></div>
 }
 
+export function Guidance({ children, tone = 'info', className = '' }: {
+  children: ReactNode; tone?: 'info' | 'warning'; className?: string
+}) {
+  const Icon = tone === 'warning' ? TriangleAlert : Info
+  return <div className={`guidance guidance-${tone} ${className}`}><Icon size={16} aria-hidden="true" /><div>{children}</div></div>
+}
+
 export function IssueList({ issues }: { issues?: Issue[] }) {
   if (!issues?.length) return null
   return <ul className="issues">{issues.map((issue, index) => <li key={index}>{issue.message}{issue.field && <code>{issue.field}</code>}</li>)}</ul>
 }
 
 export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
-  return <div className="empty"><p>{children}</p>{action}</div>
+  return <div className="empty"><div className="empty-message"><Inbox size={17} aria-hidden="true" /><p>{children}</p></div>{action}</div>
 }
 
 export function TableScroll({ children, label }: { children: ReactNode; label: string }) {
@@ -146,11 +275,28 @@ export function TableScroll({ children, label }: { children: ReactNode; label: s
 }
 
 export function TextInput({ label, hint, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { label: string; hint?: string }) {
-  return <label className="field"><span>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span><input {...props} />{hint && <small>{hint}</small>}</label>
+  const labelId = useId()
+  const hintId = labelId + '-hint'
+  const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
+  return <label className="field"><span id={labelId}>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
+    <input {...props} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
+      aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
 }
 
 export function TextArea({ label, hint, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { label: string; hint?: string }) {
-  return <label className="field"><span>{label}</span><textarea {...props} />{hint && <small>{hint}</small>}</label>
+  const labelId = useId()
+  const hintId = labelId + '-hint'
+  const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
+  return <label className="field"><span id={labelId}>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
+    <textarea {...props} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
+      aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
+}
+
+export function SearchInput({ label, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { label: string; ref?: Ref<HTMLInputElement> }) {
+  return <label className="search search-input">
+    <Search size={16} aria-hidden="true" />
+    <input {...props} type="search" aria-label={label} />
+  </label>
 }
 
 export function Select({ label, children, chevron, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string; chevron?: boolean }) {

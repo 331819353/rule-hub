@@ -96,7 +96,7 @@ func TestAgentConfigurationValidation(t *testing.T) {
 	cfg.AnalysisMarkdown = strings.Repeat("中", maxAnalysisMarkdownBytes/3+1)
 	cfg.Datasets = append(cfg.Datasets, Dataset{DatasetID: "tickets"})
 	cfg.LogicRules = []Rule{{RuleID: "compare"}}
-	cfg.AgentStyleRules[0] = AgentRule{RuleID: "compare", Name: " ", Type: "aggregation", DatasetID: "missing", Weight: 101}
+	cfg.AgentStyleRules[0] = AgentRule{RuleID: "compare", Name: " ", Type: "aggregation", RuleDatasetScope: RuleDatasetScope{DatasetID: "missing"}, Weight: 101}
 	issues := AgentConfigIssues(cfg)
 	found := make(map[string]bool, len(issues))
 	for _, problem := range issues {

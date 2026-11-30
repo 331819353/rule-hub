@@ -2,7 +2,7 @@ import { Bot, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, adminPath, arrayValue, type JsonObject } from './api'
 import { makeParams, ParameterInputs, ResultsTable } from './Preview'
-import { Button, ErrorNotice, JsonView, TextArea } from './ui'
+import { Button, ErrorNotice, Guidance, JsonView, Loading, TextArea } from './ui'
 
 type Page = { kind: string; mode: string; resourceCode?: string; sourceId?: string; tab?: string }
 type Context = { contextId: string; pageTitle: string; capabilities: string[]; quickActions: { label: string; prompt: string }[] }
@@ -176,35 +176,37 @@ function AssistantPanel({ base, csrf, page, draftRevision, config, apply }: Prop
   }
 
   return <>
-    <Button ref={trigger} onClick={() => void open()}><Bot size={17} />AI 助手</Button>
-    <dialog className="assistant-dialog" ref={dialog} aria-labelledby={titleId} onCancel={e => { e.preventDefault(); close() }}>
-      <div className="inline-heading"><h2 id={titleId}>AI 助手</h2>
-        <Button className="icon-button" aria-label="关闭 AI 助手" onClick={close}><X size={17} /></Button>
+    <Button ref={trigger} aria-haspopup="dialog" onClick={() => void open()}><Bot size={17} aria-hidden="true" />AI 助手</Button>
+    <dialog className="dialog assistant-dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={titleId + '-context'}
+      onCancel={e => { e.preventDefault(); close() }}>
+      <div className="inline-heading"><div><h2 id={titleId}>AI 助手</h2>
+        <p id={titleId + '-context'} className="muted">{context?.pageTitle || '当前页面'} · 本地助手替身</p></div>
+        <Button className="icon-button" aria-label="关闭 AI 助手" tooltip="关闭 AI 助手" onClick={close}><X size={17} aria-hidden="true" /></Button>
       </div>
-      <p className="muted">{context?.pageTitle || '当前页面'} · 本地助手替身</p>
+      {!context && busy === 'context' && <Loading label="正在加载助手" />}
       <ErrorNotice error={error} retry={!context && !busy ? () => void open() : undefined} />
       {context && <div className="fields">
-        <div className="actions">{context.quickActions.map(item => <Button key={item.prompt} disabled={!!busy} onClick={() => void run(item.prompt)}>{item.label}</Button>)}</div>
+        {context.quickActions.length > 0 && <div className="adaptive-grid assistant-quick-actions">{context.quickActions.map(item => <Button key={item.prompt} disabled={!!busy} onClick={() => void run(item.prompt)}>{item.label}</Button>)}</div>}
         <form className="fields" onSubmit={e => { e.preventDefault(); void run(prompt) }}>
           <TextArea label="你的问题" rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} />
-          <div className="actions"><Button primary type="submit" disabled={!prompt.trim() || !!busy}>发送</Button>
+          <div className="actions assistant-form-actions"><Button primary type="submit" busy={busy === 'run'} disabled={!prompt.trim() || !!busy}>发送</Button>
             {busy === 'run' && <Button onClick={() => { controller.current?.abort(); setBusy(''); setProposal(undefined) }}>停止</Button>}</div>
         </form>
-        {text && <p role="status">{text}</p>}
-        {proposal && <section className="fields">
+        {text && <p className="assistant-message" role="status">{text}</p>}
+        {proposal && <section className="fields assistant-proposal">
           <h3>建议差异</h3>
           <JsonView value={proposal.changes} label="建议差异" />
-          {stale && <p role="status">表单已更新，请重新生成建议。</p>}
+          {stale && <Guidance tone="warning">表单已更新，请重新生成建议。</Guidance>}
           {changes !== undefined && <TextArea label="调整建议操作" rows={7} value={changes} onChange={e => setChanges(e.target.value)} />}
           {proposal.canPreview && config && !stale && <>
             <ParameterInputs declarations={arrayValue<JsonObject>(config.parameterBindings)} values={values} setValues={setValues} />
           </>}
-          <div className="actions">
-            <Button disabled={stale || !!busy} onClick={() => changes === undefined ? setChanges(JSON.stringify(proposal.operations, null, 2)) : void operate('revise')}>
+          <div className="control-row">
+            <Button busy={busy === 'revise'} disabled={stale || !!busy} onClick={() => changes === undefined ? setChanges(JSON.stringify(proposal.operations, null, 2)) : void operate('revise')}>
               {changes === undefined ? '调整建议' : '校验调整'}
             </Button>
-            {proposal.canPreview && <Button disabled={stale || !!busy} onClick={() => void operate('preview')}>试跑建议</Button>}
-            {apply && <Button primary disabled={stale || !!busy} onClick={() => void operate('apply')}>应用到表单</Button>}
+            {proposal.canPreview && <Button busy={busy === 'preview'} disabled={stale || !!busy} onClick={() => void operate('preview')}>试跑建议</Button>}
+            {apply && <Button primary busy={busy === 'apply'} disabled={stale || !!busy} onClick={() => void operate('apply')}>应用到表单</Button>}
           </div>
           {preview && <ResultsTable section={preview} label="建议试跑结果" />}
         </section>}

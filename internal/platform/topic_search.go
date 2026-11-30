@@ -1,0 +1,517 @@
+package platform
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"rulehub/internal/engine"
+)
+
+type topicSearchParameter struct {
+	ParameterID string               `json:"parameterId,omitempty"`
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Type        string               `json:"type"`
+	Shape       string               `json:"shape,omitempty"`
+	Required    bool                 `json:"required"`
+	InputFormat string               `json:"inputFormat,omitempty"`
+	Bindings    []topicSearchBinding `json:"bindings"`
+}
+
+type topicSearchBinding struct {
+	SectionCode    string                         `json:"sectionCode"`
+	DatasetID      string                         `json:"datasetId"`
+	FieldID        string                         `json:"fieldId"`
+	Operator       string                         `json:"operator"`
+	ValueSource    string                         `json:"valueSource,omitempty"`
+	Transform      string                         `json:"transform"`
+	TimeZone       string                         `json:"timeZone,omitempty"`
+	ValueMap       []engine.ParameterValueMapping `json:"valueMap,omitempty"`
+	FallbackToRaw  bool                           `json:"fallbackToRaw,omitempty"`
+	autoFieldType  string
+	autoDateFormat automaticDateFormat
+}
+
+func (p topicSearchParameter) inputShape() string {
+	if p.ParameterID != "" && p.Shape == "" && p.Type == "string" && slices.ContainsFunc(p.Bindings, func(binding topicSearchBinding) bool {
+		return isSearchListOperator(binding.Operator)
+	}) {
+		return "list"
+	}
+	return p.Shape
+}
+
+func (b topicSearchBinding) unitBinding() engine.UnifiedParameterFieldBinding {
+	return engine.UnifiedParameterFieldBinding{
+		DatasetID: b.DatasetID, FieldID: b.FieldID, Operator: b.Operator,
+		ValueSource: b.ValueSource, Transform: b.Transform, ValueMap: b.ValueMap, FallbackToRaw: b.FallbackToRaw,
+	}
+}
+
+var topicDateFormats = map[string]string{"YYYYMMDD": "20060102", "YYYY-MM-DD": time.DateOnly, "YYYY/MM/DD": "2006/01/02"}
+
+func (p topicSearchParameter) dateFormat() string {
+	if p.InputFormat == "" {
+		return "YYYYMMDD"
+	}
+	return p.InputFormat
+}
+
+func (p topicSearchParameter) declaration() engine.Parameter {
+	return engine.Parameter{Name: p.Name, Type: p.Type, Required: p.Required}
+}
+
+func (topic topicConfig) hasSearchParameters() bool {
+	return len(topic.SearchParameters) != 0 || (topic.AutomaticSearch != nil && len(topic.AutomaticSearch.UnitParameters) != 0)
+}
+
+func (topic topicConfig) normalizeSearch(fallback []engine.Parameter, constraints []engine.Constraint, input map[string]any) (map[string]any, error) {
+	var defs []engine.Parameter
+	if topic.AutomaticSearch != nil {
+		fallback = topic.AutomaticSearch.UnitParameters
+		defs = slices.Clone(fallback)
+	}
+	if len(topic.SearchParameters) == 0 {
+		return engine.NormalizeParams(fallback, constraints, input)
+	}
+	values := maps.Clone(input)
+	unified := make(map[string]any)
+	for _, p := range topic.SearchParameters {
+		value, present := values[p.Name]
+		field := "params." + p.Name
+		if p.ParameterID != "" {
+			if !present {
+				if p.Required {
+					return nil, issue(400, "INVALID_PARAMETERS", "缺少必填参数 "+p.Name, field)
+				}
+				continue
+			}
+			normalized, err := p.normalizeInput(value, field)
+			if err != nil {
+				return nil, err
+			}
+			if topic.AutomaticSearch != nil && slices.ContainsFunc(defs, func(unit engine.Parameter) bool { return unit.Name == p.Name }) {
+				values[p.Name] = normalized
+			} else {
+				unified[p.Name] = normalized
+				delete(values, p.Name)
+			}
+			continue
+		}
+		defs = append(defs, p.declaration())
+		if present && p.Type == "date" {
+			normalized, err := p.normalizeScalar(value, field, false)
+			if err != nil {
+				return nil, err
+			}
+			values[p.Name] = normalized
+		}
+	}
+	params, err := engine.NormalizeParams(defs, nil, values)
+	if err == nil {
+		maps.Copy(params, unified)
+	}
+	return params, err
+}
+
+func (b topicSearchBinding) condition(p topicSearchParameter, value any, timezone string) engine.Condition {
+	condition := engine.Condition{FieldID: b.FieldID, Operator: b.Operator, Value: value}
+	if p.Type != "date" {
+		return condition
+	}
+	day, _ := time.Parse(time.DateOnly, value.(string))
+	if layout := topicDateFormats[b.Transform]; layout != "" {
+		condition.Value = day.Format(layout)
+	}
+	if b.Transform == "dateAsInteger" {
+		condition.Value, _ = strconv.ParseInt(day.Format(topicDateFormats["YYYYMMDD"]), 10, 64)
+	}
+	if b.Transform != "dayTimestamp" {
+		return condition
+	}
+	location := engine.TimestampLocation(timezone)
+	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, location)
+	next := start.AddDate(0, 0, 1)
+	at := func(op string, t time.Time) engine.Condition {
+		return engine.Condition{FieldID: b.FieldID, Operator: op, Value: t.UTC().Format(time.RFC3339Nano)}
+	}
+	switch b.Operator {
+	case "eq":
+		return engine.Condition{All: []engine.Condition{at("gte", start), at("lt", next)}}
+	case "neq":
+		return engine.Condition{Any: []engine.Condition{at("lt", start), at("gte", next)}}
+	case "gt":
+		return at("gte", next)
+	case "lte":
+		return at("lt", next)
+	default:
+		return at(b.Operator, start)
+	}
+}
+
+func (b topicSearchBinding) supports(p topicSearchParameter, field engine.Field) bool {
+	if !slices.Contains([]string{"eq", "neq", "gt", "gte", "lt", "lte"}, b.Operator) {
+		return false
+	}
+	if b.Operator != "eq" && b.Operator != "neq" && !slices.Contains([]string{"date", "timestamp", "integer", "decimal"}, field.Type) {
+		return false
+	}
+	if p.Type == "date" {
+		switch b.Transform {
+		case "dayTimestamp":
+			return field.Type == "timestamp"
+		case "dateAsInteger":
+			return field.Type == "integer"
+		case "identity":
+			return field.Type == "date"
+		default:
+			return field.Type == "string" && topicDateFormats[b.Transform] != ""
+		}
+	}
+	return b.Transform == "identity" && p.Type == field.Type
+}
+
+func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
+	if len(topic.SearchParameters) == 0 {
+		return nil
+	}
+	type target struct {
+		section string
+		dataset string
+	}
+	configs := map[target]engine.Config{}
+	for _, unit := range topic.Sections {
+		v := unit.reference().snapshot(rq.tenant)
+		if v == nil {
+			return badConfig("/config/sections", "检索条件引用的单元版本不可用")
+		}
+		cfg, err := engine.DecodeConfig(v.Config)
+		if err != nil {
+			return err
+		}
+		for _, dataset := range sceneDatasets(cfg) {
+			selected, _ := cfg.ForDataset(dataset.DatasetID)
+			configs[target{unit.Code, dataset.DatasetID}] = selected
+		}
+	}
+	seen := map[string]bool{}
+	required := map[target]map[string]bool{}
+	for i, p := range topic.SearchParameters {
+		path := fmt.Sprintf("/config/searchParameters/%d", i)
+		if !codePattern.MatchString(p.Name) || seen[p.Name] || strings.TrimSpace(p.Description) == "" {
+			return badConfig(path, "检索参数须有唯一有效的名称和描述")
+		}
+		seen[p.Name] = true
+		if !slices.Contains([]string{"string", "date", "timestamp", "integer", "decimal", "boolean"}, p.Type) ||
+			(p.Type == "date" && topicDateFormats[p.dateFormat()] == "") ||
+			(p.Type == "timestamp" && (!slices.Contains([]string{"RFC3339", "epochSeconds", "epochMilliseconds"}, p.wireFormat()) || p.ParameterID == "" && p.InputFormat != "")) ||
+			(p.Type != "date" && p.Type != "timestamp" && p.InputFormat != "") || (p.ParameterID == "" && p.Shape != "") {
+			return badConfig(path, "检索参数类型或传入格式无效")
+		}
+		if len(p.Bindings) == 0 {
+			return badConfig(path, "请为检索参数至少配置一个数据集字段")
+		}
+		promotedList := p.Shape == "" && p.inputShape() == "list"
+		bindings := map[[5]string]bool{}
+		for j, b := range p.Bindings {
+			bindingPath := fmt.Sprintf("%s/bindings/%d", path, j)
+			key := target{b.SectionCode, b.DatasetID}
+			cfg, exists := configs[key]
+			table, found := s.resolveTable(rq.tenant, cfg.DataScope.TableID)
+			bindingKey := [5]string{b.SectionCode, b.DatasetID, b.FieldID, b.Operator, b.Transform}
+			if !exists || !found || table.Disabled || bindings[bindingKey] {
+				return badConfig(bindingPath, "请选择有效的主题单元和数据集，每条映射只能配置一次")
+			}
+			bindings[bindingKey] = true
+			field := slices.IndexFunc(table.Table.Fields, func(field engine.Field) bool { return field.ID == b.FieldID })
+			if field < 0 {
+				return badConfig(bindingPath, "请选择有效字段，并匹配比较方式及转换格式")
+			}
+			if p.ParameterID == "" {
+				if b.TimeZone != "" || b.ValueSource != "" || len(b.ValueMap) != 0 || !b.supports(p, table.Table.Fields[field]) {
+					return badConfig(bindingPath, "请选择有效字段，并匹配比较方式及转换格式")
+				}
+			} else if suffix, message := unitParameterShapeIssue(b.unitBinding(), p.Type, p.Shape, table.Table.Fields[field]); message != "" {
+				return sectionError(badConfig(bindingPath+suffix, message), key.section, false)
+			}
+			if promotedList {
+				if isOrderedParameterComparison(b.Operator) {
+					return sectionError(badConfig(bindingPath+"/operator", "同一参数启用多选后不支持大小比较"), key.section, false)
+				}
+				if slices.ContainsFunc(cfg.ParameterBindings, func(old engine.ParameterBinding) bool { return old.Name == p.Name }) {
+					return sectionError(badConfig(bindingPath, "同名旧参数只支持单值，不能用于多选"), key.section, false)
+				}
+			}
+			access, ok := rq.userDataGrants()[table.Table.ID]
+			if !ok || (access.Usable != nil && !slices.Contains(access.Usable, b.FieldID)) {
+				return denied()
+			}
+			if p.Required {
+				if required[key] == nil {
+					required[key] = map[string]bool{}
+				}
+				for _, old := range cfg.ParameterBindings {
+					if b.matchesUnitParameter(p, old) {
+						required[key][old.Name] = true
+					}
+				}
+			}
+		}
+	}
+	if topic.AutomaticSearch != nil {
+		return nil
+	}
+	for key, cfg := range configs {
+		for _, p := range cfg.ParameterBindings {
+			if p.Required && p.Default == nil && !required[key][p.Name] {
+				return sectionError(badConfig("/config/searchParameters", "请为单元必填参数 "+p.Name+" 配置必填检索条件，字段、类型及比较方式须一致"), key.section, false)
+			}
+		}
+	}
+	return nil
+}
+
+func (b topicSearchBinding) matchesUnitParameter(topic topicSearchParameter, unit engine.ParameterBinding) bool {
+	if topic.inputShape() != "" {
+		return false
+	}
+	if b.FieldID != unit.FieldID || b.Operator != unit.Operator || topic.Type != unit.Type {
+		return false
+	}
+	if topic.ParameterID == "" {
+		return true
+	}
+	if b.unitBinding().UsesValueMap() {
+		return false
+	}
+	return b.Transform == "identity" && unit.Transform == "" ||
+		b.Transform == "dayTimestamp" && unit.Transform == "dateStartOfDay" && (b.Operator == "gte" || b.Operator == "lt")
+}
+
+func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset string, normalized, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
+	if topic.AutomaticSearch != nil {
+		legacy = subsetParams(normalized, cfg.Parameters())
+	}
+	if len(topic.SearchParameters) == 0 {
+		return cfg, legacy, nil
+	}
+	params := map[string]any{}
+	if topic.AutomaticSearch != nil {
+		params = legacy
+	}
+	var conditions []engine.Condition
+	for _, p := range topic.SearchParameters {
+		value, ok := normalized[p.Name]
+		if !ok {
+			continue
+		}
+		for _, binding := range p.Bindings {
+			if binding.SectionCode != section || binding.DatasetID != dataset {
+				continue
+			}
+			binding, err := automatic.bind(binding, p, value)
+			if err != nil {
+				return cfg, nil, err
+			}
+			condition, err := binding.searchCondition(p, value, cfg.DataScope.BusinessTimeZone)
+			if err != nil {
+				return cfg, nil, err
+			}
+			conditions = append(conditions, condition)
+			if topic.AutomaticSearch != nil {
+				continue
+			}
+			for _, unit := range cfg.ParameterBindings {
+				if binding.matchesUnitParameter(p, unit) {
+					params[unit.Name] = value
+				}
+			}
+		}
+	}
+	return withSearchConditions(cfg, conditions), params, nil
+}
+
+func (b topicSearchBinding) searchCondition(p topicSearchParameter, value any, timezone string) (engine.Condition, error) {
+	if p.ParameterID == "" {
+		return b.condition(p, value, timezone), nil
+	}
+	condition, err := b.resolvedCondition(p, value, b.effectiveTimeZone(timezone))
+	if err != nil {
+		return engine.Condition{}, issue(400, "INVALID_PARAMETERS", err.Error(), "params."+p.Name)
+	}
+	return condition, nil
+}
+
+func withSearchConditions(cfg engine.Config, conditions []engine.Condition) engine.Config {
+	if len(conditions) == 0 {
+		return cfg
+	}
+	cfg.SearchConditions = conditions
+	if cfg.DataScope.FixedFilter != nil {
+		conditions = append(conditions, *cfg.DataScope.FixedFilter)
+	}
+	cfg.DataScope.FixedFilter = &engine.Condition{All: conditions}
+	return cfg
+}
+
+func (cfg serviceConfig) usesTopicParameters() bool {
+	return cfg.ManagedByTopic || cfg.UseTopicParameters
+}
+
+func (cfg serviceConfig) serviceSearchTopic(t *tenantState, raw json.RawMessage) (topicConfig, error) {
+	topic, err := configDecode[topicConfig](raw)
+	if err != nil {
+		return topic, err
+	}
+	if !cfg.usesTopicParameters() {
+		topic.SearchParameters = nil
+		topic.AutomaticSearch = nil
+	} else if err := topic.validatePublishedUnifiedSearch(t); err != nil {
+		return topic, issue(409, "CONFIGURATION_UNAVAILABLE", "统一参数的已发布映射不可用", "")
+	}
+	return topic, nil
+}
+
+func (topic topicConfig) publicSearchContract() []body {
+	out := make([]body, 0, len(topic.SearchParameters))
+	unitParameters := map[string]body{}
+	if topic.AutomaticSearch != nil {
+		for _, p := range topic.AutomaticSearch.UnitParameters {
+			item := body{"name": p.Name, "type": p.Type, "required": p.Required}
+			if p.Type == "date" {
+				item["inputFormat"] = "YYYY-MM-DD"
+			}
+			if p.Default != nil {
+				item["default"] = p.Default
+			}
+			if len(p.Enum) != 0 {
+				item["enum"] = p.Enum
+			}
+			if p.Min != nil {
+				item["min"] = p.Min
+			}
+			if p.Max != nil {
+				item["max"] = p.Max
+			}
+			unitParameters[p.Name] = item
+		}
+	}
+	for _, p := range topic.SearchParameters {
+		item := body{"name": p.Name, "type": p.Type, "description": p.Description, "required": p.Required}
+		if unit, ok := unitParameters[p.Name]; ok {
+			maps.Copy(item, unit)
+			delete(unitParameters, p.Name)
+		}
+		if format := p.wireFormat(); format != "" {
+			item["inputFormat"] = format
+		}
+		if shape := p.inputShape(); shape != "" {
+			item["shape"] = shape
+		}
+		out = append(out, item)
+	}
+	if topic.AutomaticSearch != nil {
+		for _, p := range topic.AutomaticSearch.UnitParameters {
+			if item, found := unitParameters[p.Name]; found {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) serviceSearchContract(rq *request, service *object, allowed []int, explicit int, code string) (body, error) {
+	release, err := serviceSnapshot(service, allowed, explicit, nil)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := configDecode[serviceConfig](release.Config)
+	if err != nil {
+		return nil, err
+	}
+	topicVersion := cfg.topicReference().snapshot(rq.tenant)
+	if cfg.Topic != code || topicVersion == nil {
+		return nil, missing()
+	}
+	topic, err := cfg.serviceSearchTopic(rq.tenant, topicVersion.Config)
+	if err != nil {
+		return nil, err
+	}
+	var parameters any = cfg.Parameters
+	if cfg.usesTopicParameters() {
+		parameters = topic.publicSearchContract()
+	}
+	return body{"serviceVersion": release.Version, "topicCode": code, "topicVersion": topicVersion.Version, "parameters": parameters}, nil
+}
+
+func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig, ref ruleBinding, datasetID string, raw json.RawMessage, out body) error {
+	release := cfg.topicReference().snapshot(rq.tenant)
+	if release == nil {
+		return missing()
+	}
+	topic, err := cfg.serviceSearchTopic(rq.tenant, release.Config)
+	if err != nil {
+		return err
+	}
+	out["topicCode"], out["topicVersion"], out["sectionCode"], out["ruleConfigurationCode"] =
+		cfg.Topic, release.Version, ref.SectionCode, ref.Scene
+	out["parameters"] = topic.publicSearchContract()
+	var applied map[string]any
+	if len(raw) != 0 {
+		values, err := configDecode[map[string]any](raw)
+		if err != nil {
+			return issue(400, "INVALID_PARAMETERS", "参数须为对象", "params")
+		}
+		applied, err = topic.normalizeSearch(nil, nil, values)
+		if err != nil {
+			return err
+		}
+		out["appliedParams"] = applied
+	}
+	var bindings []body
+	for _, p := range topic.SearchParameters {
+		for _, b := range p.Bindings {
+			if b.SectionCode != ref.SectionCode || (datasetID != "" && datasetID != b.DatasetID) {
+				continue
+			}
+			selected, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.reference(), b.DatasetID)
+			if err == nil && (opts.UsableFieldIDs == nil || slices.Contains(opts.UsableFieldIDs, b.FieldID)) {
+				item := body{"name": p.Name, "datasetId": b.DatasetID, "fieldId": b.FieldID, "operator": b.Operator, "transform": b.Transform}
+				if b.ValueSource != "" {
+					item["valueSource"] = b.ValueSource
+				}
+				if usesParameterBusinessTimeZone(b.Transform) {
+					item["timeZone"] = b.effectiveTimeZone(selected.DataScope.BusinessTimeZone)
+				}
+				if b.unitBinding().UsesValueMap() {
+					item["usesValueMap"] = true
+					if b.FallbackToRaw {
+						item["fallbackToRaw"] = true
+					}
+					if includes(opts.ReadableFieldIDs, b.FieldID) {
+						item["valueMap"] = b.ValueMap
+					}
+				}
+				if slices.ContainsFunc(table.Fields, func(field engine.Field) bool { return field.ID == b.FieldID }) {
+					if value, present := applied[p.Name]; present {
+						b, err := s.automaticParameters(rq, selected, c.Data).bind(b, p, value)
+						if err != nil {
+							return err
+						}
+						if _, err := b.searchCondition(p, value, selected.DataScope.BusinessTimeZone); err != nil {
+							return err
+						}
+					}
+					bindings = append(bindings, item)
+				}
+			}
+		}
+	}
+	out["searchBindings"] = bindings
+	return nil
+}

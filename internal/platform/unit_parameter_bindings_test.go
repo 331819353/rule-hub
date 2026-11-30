@@ -1,0 +1,376 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"rulehub/internal/engine"
+)
+
+func TestUnitParameterBindingsRequireDatasetCoverage(t *testing.T) {
+	field := engine.Field{ID: "region_code", Type: "string"}
+	server := &Server{tables: map[string]engine.Table{
+		"detail_table":  {ID: "detail_table", Fields: []engine.Field{field}},
+		"summary_table": {ID: "summary_table", Fields: []engine.Field{field}},
+	}}
+	tenant := &tenantState{
+		ParameterAssets: map[string]parameterAsset{"param_region": {ID: "param_region", Code: "region", Type: "string"}},
+		MemberGrants: map[string]map[string]grant{"analyst": {
+			"detail_table":  {Usable: []string{field.ID}},
+			"summary_table": {Usable: []string{}},
+		}},
+	}
+	rq := &request{tenant: tenant, account: session{user: "analyst"}}
+	cfg, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[{"datasetId":"detail","tableId":"detail_table"},{"datasetId":"summary","tableId":"summary_table"}],
+		"unifiedParameterBindings":[{"parameterId":"param_region","bindings":[
+			{"datasetId":"detail","fieldId":"region_code","operator":"eq","transform":"identity"}
+		]}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.validateUnitParameterBindings(rq, cfg); err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/0/bindings" {
+		t.Fatalf("uncovered data set should produce coverage diagnostic, got %v", err)
+	}
+	parameter := &cfg.UnifiedParameterBindings[0]
+	parameter.ExcludedDatasetIDs = []string{"summary"}
+	if err := server.validateUnitParameterBindings(rq, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !server.sceneConfigAccess(rq, cfg, true) {
+		t.Fatal("an explicit exclusion must not require a field grant")
+	}
+	cfg.DataScope.TableID = "detail_table"
+	cfg.ParameterBindings = []engine.ParameterBinding{{Parameter: engine.Parameter{Name: "region", Type: "integer"}}}
+	if err := server.validateUnitParameterBindings(rq, cfg); err == nil || !strings.Contains(asProblem(err).Message, "同名旧参数类型冲突") {
+		t.Fatalf("a shared input code cannot accept two incompatible types, got %v", err)
+	}
+	cfg.ParameterBindings = nil
+	additional := parameter.Bindings[0]
+	additional.DatasetID = "summary"
+	parameter.Bindings = append(parameter.Bindings, additional)
+	if err := server.validateUnitParameterBindings(rq, cfg); err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/0/bindings/1/datasetId" {
+		t.Fatalf("a data set cannot be both bound and excluded, got %v", err)
+	}
+	parameter.ExcludedDatasetIDs = nil
+	if err := server.validateUnitParameterBindings(rq, cfg); err == nil || asProblem(err).Code != "FORBIDDEN" {
+		t.Fatalf("bound field requires usable-field grant, got %v", err)
+	}
+	if server.sceneConfigAccess(rq, cfg, true) {
+		t.Fatal("editing a binding requires usable-field grant")
+	}
+}
+
+func TestUnitParameterValueMapUsesCanonicalInput(t *testing.T) {
+	binding := engine.UnifiedParameterFieldBinding{
+		FieldID: "bucket", Operator: "eq", Transform: "identity",
+		ValueMap: []engine.ParameterValueMapping{{From: "1.0", To: json.Number("42")}},
+	}
+	field := engine.Field{ID: "bucket", Type: "integer"}
+	if path, message := unitParameterBindingIssue(binding, "decimal", field); message != "" {
+		t.Fatalf("valid cross-type map returned %s at %s", message, path)
+	}
+	condition, err := unitParameterCondition(binding, "decimal", "1", "")
+	if err != nil || condition.FieldID != "bucket" || condition.Value != json.Number("42") {
+		t.Fatalf("unexpected mapped condition %+v (%v)", condition, err)
+	}
+	if _, err := unitParameterCondition(binding, "decimal", "2", ""); err == nil {
+		t.Fatal("unmapped value must return an error")
+	}
+	binding.ValueMap = append(binding.ValueMap, engine.ParameterValueMapping{From: "1.00", To: json.Number("43")})
+	if path, _ := unitParameterBindingIssue(binding, "decimal", field); path != "/valueMap/1/from" {
+		t.Fatalf("equivalent values should be rejected as duplicate, got %s", path)
+	}
+}
+
+func TestUnitValueMapMatchesMultipleFieldValuesAndNull(t *testing.T) {
+	const raw = `{"unifiedParameterBindings":[{"parameterId":"group","bindings":[{
+		"fieldId":"region","operator":"eq","valueSource":"valueMap","transform":"identity","valueMap":[
+			{"from":"east","to":"E"},{"from":"east","to":"EAST"},
+			{"from":"unknown","to":null},{"from":"unknown","to":""},{"from":"blank","to":""},
+			{"from":"unset","to":null}
+		]}]}]}`
+	cfg, err := engine.DecodeConfig(json.RawMessage(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := cfg.UnifiedParameterBindings[0].Bindings[0]
+	field := engine.Field{ID: "region", Type: "string", Nullable: true}
+	if path, message := unitParameterBindingIssue(binding, "string", field); message != "" {
+		t.Fatalf("unexpected invalid mapping at %s: %s", path, message)
+	}
+	table := engine.Table{ID: "regions", Fields: []engine.Field{{ID: "id", Type: "integer"}, field}, SortKeyFieldIDs: []string{"id"}}
+	rows := []engine.RawRow{
+		{"id": 1, "region": "E"}, {"id": 2, "region": "EAST"}, {"id": 3, "region": "W"},
+		{"id": 4, "region": nil}, {"id": 5, "region": ""},
+	}
+	for _, tc := range []struct {
+		operator string
+		param    string
+		want     []int64
+	}{
+		{"eq", "east", []int64{1, 2}}, {"neq", "east", []int64{3, 5}},
+		{"eq", "unknown", []int64{4, 5}}, {"neq", "unknown", []int64{1, 2, 3}},
+		{"eq", "blank", []int64{5}}, {"eq", "unset", []int64{4}}, {"neq", "unset", []int64{1, 2, 3, 5}},
+	} {
+		t.Run(tc.operator+"_"+tc.param, func(t *testing.T) {
+			binding.Operator = tc.operator
+			condition, err := unitParameterCondition(binding, "string", tc.param, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := engine.Config{Name: "区域", DataScope: engine.Scope{TableID: table.ID, FixedFilter: &condition}}
+			result, err := engine.Execute(context.Background(), config, table, rows, nil, engine.Options{IncludeSourceKeys: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, row := range result.Rows {
+				got = append(got, row.SourceKey[0].(int64))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if _, err := unitParameterCondition(binding, "string", "missing", ""); err == nil {
+		t.Fatal("a parameter outside the map should be rejected")
+	}
+	nonNullable := field
+	nonNullable.Nullable = false
+	if path, _ := unitParameterBindingIssue(binding, "string", nonNullable); path != "/valueMap/2/to" {
+		t.Fatalf("a non-nullable field should reject a null target, got %s", path)
+	}
+	missingTarget := strings.Replace(raw, `{"from":"unset","to":null}`, `{"from":"unset"}`, 1)
+	modified, err := engine.DecodeConfig(json.RawMessage(missingTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, _ := unitParameterBindingIssue(modified.UnifiedParameterBindings[0].Bindings[0], "string", field); path != "/valueMap/5/to" {
+		t.Fatalf("an omitted target should be invalid, got %s", path)
+	}
+	binding.ValueMap = append(binding.ValueMap, binding.ValueMap[0])
+	if path, _ := unitParameterBindingIssue(binding, "string", field); path != "/valueMap/6/to" {
+		t.Fatalf("repeated parameter/target pair should be invalid, got %s", path)
+	}
+}
+
+func TestOrderedUnitValueMapUsesOneTypedBoundary(t *testing.T) {
+	field := engine.Field{ID: "amount", Type: "decimal", Nullable: true}
+	binding := engine.UnifiedParameterFieldBinding{FieldID: field.ID, ValueSource: "valueMap", Transform: "identity",
+		ValueMap: []engine.ParameterValueMapping{{From: "standard", To: "12.50"}}}
+	for _, operator := range []string{"gt", "gte", "lt", "lte"} {
+		binding.Operator = operator
+		if path, message := unitParameterShapeIssue(binding, "string", "", field); message != "" {
+			t.Fatalf("%s unexpectedly invalid at %s: %s", operator, path, message)
+		}
+		condition, err := unitParameterCondition(binding, "string", "standard", "")
+		if err != nil || condition.Operator != operator || condition.Value != "12.50" {
+			t.Fatalf("%s resolved to %+v (%v)", operator, condition, err)
+		}
+	}
+	if path, _ := unitParameterBindingIssue(binding, "string", engine.Field{ID: field.ID, Type: "string"}); path != "/operator" {
+		t.Fatalf("ordered text mapping should be rejected, got %s", path)
+	}
+	binding.ValueMap = append(binding.ValueMap, engine.ParameterValueMapping{From: "standard", To: "20"})
+	if path, _ := unitParameterBindingIssue(binding, "string", field); path != "/valueMap/1/from" {
+		t.Fatalf("multiple boundaries should be rejected, got %s", path)
+	}
+	if _, err := unitParameterCondition(binding, "string", "standard", ""); err == nil {
+		t.Fatal("runtime should also reject ambiguous boundaries")
+	}
+	binding.ValueMap = []engine.ParameterValueMapping{{From: "standard"}}
+	if path, _ := unitParameterBindingIssue(binding, "string", field); path != "/valueMap/0/to" {
+		t.Fatalf("missing boundary should be rejected, got %s", path)
+	}
+}
+
+func TestUnitParameterOrdersFormattedDateText(t *testing.T) {
+	field := engine.Field{ID: "day", Type: "string"}
+	binding := engine.UnifiedParameterFieldBinding{FieldID: field.ID, ValueSource: "raw", Operator: "lt", Transform: "YYYY/MM/DD"}
+	if path, message := unitParameterShapeIssue(binding, "date", "", field); message != "" {
+		t.Fatalf("unexpected invalid date comparison at %s: %s", path, message)
+	}
+	condition, err := unitParameterCondition(binding, "date", "2026-11-29", "")
+	if err != nil || !condition.OrderedDateText || condition.Operator != "lt" || condition.Value != "2026/11/29" {
+		t.Fatalf("got %+v (%v)", condition, err)
+	}
+}
+
+func TestUnitParameterNumericTransform(t *testing.T) {
+	for _, tc := range []struct {
+		transform string
+		inputType string
+		fieldType string
+		input     any
+		want      any
+	}{
+		{"integerToDecimal", "integer", "decimal", int64(9007199254740991), "9007199254740991"},
+		{"decimalToInteger", "decimal", "integer", "-9007199254740991.00", int64(-9007199254740991)},
+		{"decimalToInteger", "decimal", "integer", "-12.5", nil},
+		{"decimalToInteger", "decimal", "integer", "9007199254740992", nil},
+	} {
+		binding := engine.UnifiedParameterFieldBinding{FieldID: "amount", Operator: "gte", ValueSource: "raw", Transform: tc.transform}
+		field := engine.Field{ID: binding.FieldID, Type: tc.fieldType}
+		if path, message := unitParameterBindingIssue(binding, tc.inputType, field); message != "" {
+			t.Fatalf("unexpected invalid processing at %s: %s", path, message)
+		}
+		if _, message := unitParameterBindingIssue(binding, tc.fieldType, field); message == "" {
+			t.Fatalf("%s accepted an incompatible input type", tc.transform)
+		}
+		compiled := unifiedSearchBinding("section", binding, "")
+		param := topicSearchParameter{ParameterID: "amount", Type: tc.inputType, Name: "amount"}
+		canonical, valid := normalizeUnitParameterValue(tc.inputType, tc.input)
+		if !valid {
+			t.Fatalf("failed to normalize %v", tc.input)
+		}
+		condition, err := compiled.searchCondition(param, canonical, "")
+		if tc.want == nil {
+			if err == nil || asProblem(err).Field != "params.amount" {
+				t.Fatalf("%s should reject %v: %v", tc.transform, tc.input, err)
+			}
+		} else if err != nil || condition.Value != tc.want || condition.Operator != "gte" {
+			t.Fatalf("%s with %v returned %v (%v), want %v", tc.transform, tc.input, condition, err, tc.want)
+		}
+	}
+}
+
+func TestUnitParameterTextTransform(t *testing.T) {
+	for _, tc := range []struct {
+		transform string
+		inputType string
+		fieldType string
+		input     any
+		want      any
+	}{
+		{"stringToInteger", "string", "integer", "001234", int64(1234)},
+		{"stringToInteger", "string", "integer", "1.25", nil},
+		{"stringToInteger", "string", "integer", "9007199254740992", nil},
+		{"stringToDecimal", "string", "decimal", "-1234.5678901234567890", "-1234.567890123456789"},
+		{"stringToDecimal", "string", "decimal", "1,234.56", nil},
+		{"stringToBoolean", "string", "boolean", "false", false},
+		{"stringToBoolean", "string", "boolean", "TRUE", nil},
+		{"stringToTimestamp", "string", "timestamp", "2026-09-01T08:00:00.123+08:00", "2026-09-01T00:00:00.123Z"},
+		{"stringToTimestamp", "string", "timestamp", "2026-09-01T08:00:00", nil},
+		{"stringEpochSeconds", "string", "timestamp", "-1", "1969-12-31T23:59:59Z"},
+		{"stringEpochSeconds", "string", "timestamp", "999999999999999", nil},
+		{"stringEpochMilliseconds", "string", "timestamp", "1001", "1970-01-01T00:00:01.001Z"},
+		{"stringEpochMilliseconds", "string", "timestamp", "1.5", nil},
+		{"integerToString", "integer", "string", int64(-1234), "-1234"},
+		{"decimalToString", "decimal", "string", "0001234.5000", "1234.5"},
+		{"booleanToString", "boolean", "string", true, "true"},
+	} {
+		binding := engine.UnifiedParameterFieldBinding{FieldID: "value", Operator: "eq", ValueSource: "raw", Transform: tc.transform}
+		field := engine.Field{ID: binding.FieldID, Type: tc.fieldType}
+		if path, message := unitParameterBindingIssue(binding, tc.inputType, field); message != "" {
+			t.Fatalf("unexpected invalid processing %s at %s: %s", tc.transform, path, message)
+		}
+		if _, message := unitParameterBindingIssue(binding, tc.fieldType, field); message == "" {
+			t.Fatalf("%s accepted an incompatible input type", tc.transform)
+		}
+		value, valid := normalizeUnitParameterValue(tc.inputType, tc.input)
+		if !valid {
+			t.Fatalf("failed to normalize %v", tc.input)
+		}
+		param := topicSearchParameter{ParameterID: "value", Name: "value", Type: tc.inputType}
+		condition, err := unifiedSearchBinding("section", binding, "").searchCondition(param, value, "")
+		if tc.want == nil {
+			if err == nil || asProblem(err).Field != "params.value" {
+				t.Fatalf("%s accepted invalid text %q: %v", tc.transform, tc.input, err)
+			}
+		} else if err != nil || condition.Value != tc.want {
+			t.Fatalf("%s with %v returned %v (%v), want %v", tc.transform, tc.input, condition, err, tc.want)
+		}
+	}
+}
+
+func TestTextDateToTimestampUsesBusinessDayBoundaries(t *testing.T) {
+	field := engine.Field{ID: "statdate", Type: "timestamp"}
+	binding := engine.UnifiedParameterFieldBinding{FieldID: field.ID, Operator: "eq", ValueSource: "raw", Transform: "stringDateToDayTimestamp"}
+	if path, message := unitParameterShapeIssue(binding, "string", "", field); message != "" {
+		t.Fatalf("unexpected invalid mapping at %s: %s", path, message)
+	}
+	compiled := unifiedSearchBinding("chapter", binding, "Asia/Shanghai")
+	param := topicSearchParameter{ParameterID: "stat_day", Name: "stat_day", Type: "string"}
+	for _, input := range []string{"20260901", "2026-09-01", "2026/09/01"} {
+		condition, err := compiled.searchCondition(param, input, "UTC")
+		if err != nil || len(condition.All) != 2 || condition.All[0].Operator != "gte" || condition.All[0].Value != "2026-08-31T16:00:00Z" ||
+			condition.All[1].Operator != "lt" || condition.All[1].Value != "2026-09-01T16:00:00Z" {
+			t.Fatalf("%s produced %+v (%v)", input, condition, err)
+		}
+	}
+	if _, err := compiled.searchCondition(param, "20260230", "UTC"); err == nil || asProblem(err).Field != "params.stat_day" {
+		t.Fatalf("invalid date should be rejected, got %v", err)
+	}
+}
+
+func TestUnifiedNumericWireInputsMatchTypedMapValues(t *testing.T) {
+	const amount = "9007199254740991.123456789"
+	input, err := configDecode[map[string]any](json.RawMessage(`{"code":"001234","amount":` + amount + `}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		from     any
+		want     any
+		badInput any
+	}{
+		{"code", "integer", json.Number("1234"), int64(1234), "1234.5"},
+		{"amount", "decimal", amount + "00", amount, json.Number("1e3")},
+	} {
+		param := topicSearchParameter{ParameterID: "param_" + tc.name, Name: tc.name, Type: tc.kind}
+		topic := topicConfig{SearchParameters: []topicSearchParameter{param}}
+		normalized, err := topic.normalizeSearch(nil, nil, map[string]any{tc.name: input[tc.name]})
+		if err != nil || normalized[tc.name] != tc.want {
+			t.Fatalf("%s should normalize to %v, got %v (%v)", tc.name, tc.want, normalized, err)
+		}
+		binding := topicSearchBinding{FieldID: "field", Operator: "eq", Transform: "identity", ValueSource: "valueMap",
+			ValueMap: []engine.ParameterValueMapping{{From: tc.from, To: "mapped"}}}
+		condition, err := binding.searchCondition(param, normalized[tc.name], "")
+		if err != nil || condition.Value != "mapped" {
+			t.Fatalf("normalized %s did not use its typed map: %+v (%v)", tc.name, condition, err)
+		}
+		if _, err := topic.normalizeSearch(nil, nil, map[string]any{tc.name: tc.badInput}); err == nil || asProblem(err).Field != "params."+tc.name {
+			t.Fatalf("%s should reject invalid input %v, got %v", tc.name, tc.badInput, err)
+		}
+		topic.SearchParameters[0].ParameterID = ""
+		if _, err := topic.normalizeSearch(nil, nil, map[string]any{tc.name: input[tc.name]}); err == nil {
+			t.Fatalf("manual %s should continue to require the previous wire type", tc.name)
+		}
+	}
+}
+
+func TestUnitPreviewSharesCanonicalInputWithOriginalParameter(t *testing.T) {
+	const tableID = "records"
+	const fieldID = "code"
+	const paramID = "param_code"
+	table := engine.Table{ID: tableID, SortKeyFieldIDs: []string{fieldID}, OrganizationFieldID: "organization",
+		Fields: []engine.Field{{ID: fieldID, Type: "integer"}, {ID: "organization", Type: "string"}}}
+	rows := []engine.RawRow{{fieldID: 1234, "organization": "allowed"}, {fieldID: 1235, "organization": "allowed"}}
+	server := &Server{tables: map[string]engine.Table{tableID: table}, source: fieldValuesTestSource{rows: rows}}
+	grants := map[string]grant{tableID: {Organizations: []string{"allowed"}}}
+	rq := &request{r: httptest.NewRequest("POST", "/scenes/preview", nil), account: session{user: "analyst"}, tenant: &tenantState{
+		MemberGrants:    map[string]map[string]grant{"analyst": grants},
+		ParameterAssets: map[string]parameterAsset{paramID: {ID: paramID, Code: fieldID, Type: "integer"}},
+	}}
+	cfg := engine.Config{Name: "原参数与统一参数", DataScope: engine.Scope{TableID: tableID},
+		ParameterBindings: []engine.ParameterBinding{{Parameter: engine.Parameter{Name: fieldID, Type: "integer", Required: true}, FieldID: fieldID, Operator: "eq"}},
+		UnifiedParameterBindings: []engine.UnifiedParameterBinding{{ParameterID: paramID, Bindings: []engine.UnifiedParameterFieldBinding{
+			{FieldID: fieldID, Operator: "eq", ValueSource: "raw", Transform: "identity"},
+		}}},
+	}
+	result, err := server.executeUnitPreview(rq, cfg, "", map[string]any{fieldID: "001234"}, engine.Options{IncludeSourceKeys: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].SourceKey[0] != int64(1234) || result.AppliedParams[fieldID] != int64(1234) {
+		t.Fatalf("preview should apply both bindings using the same integer value: %+v", result)
+	}
+}

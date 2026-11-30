@@ -1,0 +1,675 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"rulehub/internal/dbconnection"
+	"rulehub/internal/engine"
+)
+
+type effectSample struct {
+	engine.Result
+	table       engine.Table
+	access      grant
+	name        string
+	budget      *budgetProfile
+	scope       string
+	budgetShape string
+}
+
+func effectDatasetName(dataset engine.Dataset, tableName string, index int) string {
+	if name := strings.TrimSpace(dataset.Name); name != "" {
+		return name
+	}
+	if tableName != "" {
+		return tableName
+	}
+	return "数据集 " + strconv.Itoa(index+1)
+}
+
+func (s *Server) collectEffectSample(rq *request, cfg engine.Config, datasetID string, limit int) (effectSample, error) {
+	selected, ok := cfg.ForDataset(datasetID)
+	if !ok {
+		return effectSample{}, invalid("数据集不可用", "/datasetId")
+	}
+	selected, err := rulePreviewDefaultParameters(selected)
+	if err != nil {
+		return effectSample{}, err
+	}
+	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit, false)
+}
+
+func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.Config, datasetID string, params map[string]any, limit int, allowPartial bool) (effectSample, error) {
+	grants := rq.userDataGrants()
+	result, err := s.executeDatasetQuery(rq, selected, datasetID, grants, params,
+		engine.Options{Limit: limit, ScanLimit: dbconnection.MaxLocalResultRows, IncludeSourceKeys: true}, allowPartial)
+	if err != nil {
+		return effectSample{}, err
+	}
+	binding, _ := s.resolveTable(rq.tenant, selected.DataScope.TableID)
+	name := binding.Table.Name
+	for _, dataset := range cfg.Datasets {
+		if dataset.DatasetID == datasetID && dataset.Name != "" {
+			name = dataset.Name
+			break
+		}
+	}
+	access := grants[binding.Table.ID]
+	profile := effectBudgetProfile(rq, binding, result.Columns)
+	sample := effectSample{Result: result, table: binding.Table, name: name, access: access, budget: profile,
+		scope: budgetEffectScope(rq, binding, access, profile)}
+	if profile != nil {
+		sample.budgetShape = fingerprint(struct {
+			Config  engine.Config
+			Dataset string
+			Columns []engine.Column
+		}{cfg, datasetID, result.Columns})
+	}
+	return sample, nil
+}
+
+func (s *Server) verifyEffectSample(rq *request, sample effectSample) error {
+	id := sample.table.ID
+	binding, found := s.resolveTable(rq.tenant, id)
+	if !found || binding.Disabled || fingerprint(binding.Table) != fingerprint(sample.table) ||
+		fingerprint(rq.userDataGrants()[id]) != fingerprint(sample.access) ||
+		(sample.budget != nil && budgetEffectScope(rq, binding, sample.access, sample.budget) != sample.scope) {
+		return denied()
+	}
+	return nil
+}
+
+func (sample effectSample) modelData() body {
+	columns := make([]body, 0, len(sample.Columns))
+	for _, column := range sample.Columns {
+		columns = append(columns, body{"field": column.Field, "label": column.Label, "type": column.Type})
+	}
+	rows := make([]map[string]any, 0, len(sample.Rows))
+	for _, row := range sample.Rows {
+		rows = append(rows, row.Data)
+	}
+	return body{"dataset": sample.name, "columns": columns, "rows": rows}
+}
+
+func rulePreviewScope(cfg engine.Config, datasetID string) string {
+	if cfg.Datasets == nil {
+		return engine.LegacyDatasetID
+	}
+	return datasetID
+}
+
+func effectRule(optimization engine.RuleOptimization, scopeID string) body {
+	logic, style := optimization.CardsForDataset(scopeID)
+	if len(logic)+len(style) == 0 {
+		return nil
+	}
+	instructions := func(cards []engine.RuleCard) []string {
+		out := make([]string, 0, len(cards))
+		for _, card := range cards {
+			out = append(out, card.Instruction)
+		}
+		return out
+	}
+	out := body{"logic": instructions(logic), "style": instructions(style)}
+	// A scene-wide summary may contain rules that apply only to other datasets.
+	if len(logic) == len(optimization.LogicCards) && len(style) == len(optimization.StyleCards) &&
+		len(optimization.Conflicts) == 0 && optimization.Summary != "" {
+		out["summary"] = optimization.Summary
+	}
+	return out
+}
+
+func publishedEffectRules(cfg engine.Config) engine.RuleOptimization {
+	if cfg.RuleOptimization != nil && currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules) {
+		return *cfg.RuleOptimization
+	}
+	cards := func(drafts []engine.AgentRule) []engine.RuleCard {
+		out := make([]engine.RuleCard, 0, len(drafts))
+		for _, draft := range drafts {
+			if draft.Enabled && strings.TrimSpace(draft.Instruction) != "" {
+				out = append(out, engine.RuleCard{Title: draft.Name, Instruction: draft.Instruction,
+					RuleDatasetScope: draft.RuleDatasetScope, SourceRuleIDs: []string{draft.RuleID}})
+			}
+		}
+		return out
+	}
+	return engine.RuleOptimization{LogicCards: cards(cfg.AgentLogicRules), StyleCards: cards(cfg.AgentStyleRules)}
+}
+
+func (s *Server) runEffectPreview(ctx context.Context, operation string, payload body, samples int) (*ruleAgentPreview, error) {
+	if s.piAgent == nil {
+		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用效果预览服务", "")
+	}
+	preview := new(ruleAgentPreview)
+	if err := s.piAgent.run(ctx, operation, payload, preview, func() error {
+		if preview.Verification != nil || !preview.validate(samples) {
+			return invalidPiOutput()
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	preview.Notes = slices.DeleteFunc(preview.Notes, previewImplementationNote.MatchString)
+	return preview, nil
+}
+
+func samplePreviewFallback() *processingFallback {
+	return &processingFallback{Mode: "sample-only", Message: "效果暂未生成，当前展示按数据范围和筛选条件读取的样本。"}
+}
+
+func oraclePreviewFallback() *processingFallback {
+	return &processingFallback{Mode: "oracle-only", Message: "效果暂未完整生成，当前展示 Oracle 复算数据和可用结论。"}
+}
+
+func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly bool, recheck func() error) (ruleEffectResult, error) {
+	ctx := rq.r.Context()
+	var budget *budgetScriptDataset
+	var err error
+	if !sampleOnly {
+		budget, err = s.prepareBudgetScript(rq, sample, "1", "", rule)
+		if err != nil {
+			return ruleEffectResult{}, err
+		}
+	}
+	if err := rq.tx.Commit(ctx); err != nil {
+		return ruleEffectResult{}, err
+	}
+	var preview *ruleAgentPreview
+	var fallback *processingFallback
+	switch {
+	case sampleOnly:
+		fallback = samplePreviewFallback()
+	case budget != nil:
+		preview, err = s.runVerifiedEffect(ctx, sample.name, design, []*budgetScriptDataset{budget}, cacheScope)
+	case len(sample.Rows) != 0 && (rule != nil || strings.TrimSpace(design) != ""):
+		payload := sample.modelData()
+		payload["scene"], payload["analysisMarkdown"], payload["rule"] = name, design, rule
+		preview, err = s.runEffectPreview(ctx, "preview", payload, len(sample.Rows))
+	}
+	if err != nil {
+		if ctx.Err() != nil || !recoverablePiFailure(err) {
+			return ruleEffectResult{}, err
+		}
+		if budget != nil {
+			preview = oracleOnlyBudgetPreview(sample.name, []*budgetScriptDataset{budget})
+			fallback = oraclePreviewFallback()
+		} else {
+			fallback = samplePreviewFallback()
+		}
+	}
+	if err := recheck(); err != nil {
+		return ruleEffectResult{}, err
+	}
+	if err := s.verifyEffectSample(rq, sample); err != nil {
+		return ruleEffectResult{}, err
+	}
+	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
+	return ruleEffectResult{ruleEffectCard: card, Sample: body{"columns": sample.Columns, "rows": sample.Rows}, Fallback: fallback}, nil
+}
+
+func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engine.Config, error) {
+	if !rq.canAccessReference(ref) {
+		return nil, engine.Config{}, denied()
+	}
+	snapshot := ref.snapshot(rq.tenant)
+	if snapshot == nil {
+		return nil, engine.Config{}, missing()
+	}
+	cfg, err := engine.DecodeConfig(snapshot.Config)
+	if err == nil && !s.sceneConfigAccess(rq, cfg, false) {
+		err = denied()
+	}
+	return snapshot, cfg, err
+}
+
+func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, int, error) {
+	if rq.objectAccess(rq.tenant.Resources["scenes"][code]) != "edit" {
+		return nil, 0, denied()
+	}
+	var input struct {
+		Version   int    `json:"version"`
+		DatasetID string `json:"datasetId"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	if input.Version < 1 {
+		return nil, 0, invalid("请选择发布版本", "/version")
+	}
+	version, cfg, err := s.publishedEffectUnit(rq, reference{kind, code, input.Version})
+	if err != nil {
+		return nil, 0, err
+	}
+	datasetID := input.DatasetID
+	if datasetID == "" && len(cfg.Datasets) != 0 {
+		datasetID = cfg.Datasets[0].DatasetID
+	}
+	selected, ok := cfg.ForDataset(datasetID)
+	if !ok {
+		return nil, 0, invalid("数据集不可用", "/datasetId")
+	}
+	binding, exists := s.resolveTable(rq.tenant, selected.DataScope.TableID)
+	access, granted := rq.userDataGrants()[selected.DataScope.TableID]
+	if !exists || binding.Disabled || !granted {
+		return nil, 0, denied()
+	}
+	design := rulePreviewAnalysis(cfg, version.Config)
+	scope, _ := publishedEffectScope(rq, selected, binding, access)
+	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
+		config: effectCardConfig(cfg, design), scope: scope}
+	if stored, err := key.load(rq.r.Context(), rq.tx); err != nil {
+		return nil, 0, err
+	} else if stored != nil && (stored.Preview != nil || stored.SampleCount == 0) {
+		return stored, 200, nil
+	}
+	scopeID := rulePreviewScope(cfg, datasetID)
+	rules := publishedEffectRules(cfg)
+	if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
+		return nil, 0, badConfig("/optimization", "此版本的数据集有待确认的规则冲突")
+	}
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+	sample, err := s.collectEffectSample(rq, cfg, datasetID, rulePreviewSampleSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	datasetRule := effectRule(rules, scopeID)
+	if datasetRule == nil && strings.TrimSpace(design) == "" {
+		design = "依据采样范围，概括一至三项最有依据的业务观察。"
+	}
+	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, code, "published", strconv.Itoa(input.Version)))
+	cacheScope := fingerprint([]string{"published", kind, code, strconv.Itoa(input.Version)})
+	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, datasetRule, cacheScope, false, func() error {
+		if err := s.reloadPreviewAccess(rq); err != nil {
+			return err
+		}
+		if rq.objectAccess(rq.tenant.Resources["scenes"][code]) != "edit" {
+			return denied()
+		}
+		current, _, err := s.publishedEffectUnit(rq, reference{kind, code, input.Version})
+		if err == nil && !sameDraft(current.Config, version.Config) {
+			return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
+		}
+		return err
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if result.Fallback != nil {
+		return result, 200, nil
+	}
+	if err := key.save(rq.r.Context(), s.store.db, result.ruleEffectCard); err != nil {
+		return nil, 0, err
+	}
+	stored, err := key.load(rq.r.Context(), s.store.db)
+	return stored, 200, err
+}
+
+type topicEffectInput struct {
+	Params        map[string]any  `json:"params"`
+	DraftRevision int             `json:"draftRevision"`
+	Config        json.RawMessage `json:"config"`
+	Version       *int            `json:"version"`
+}
+
+func (topic topicConfig) normalizeEffectParams(input map[string]any) (map[string]any, error) {
+	topic.SearchParameters = slices.Clone(topic.SearchParameters)
+	for i := range topic.SearchParameters {
+		topic.SearchParameters[i].Required = false
+	}
+	if topic.AutomaticSearch != nil {
+		search := *topic.AutomaticSearch
+		search.UnitParameters = slices.Clone(search.UnitParameters)
+		for i := range search.UnitParameters {
+			search.UnitParameters[i].Required = false
+		}
+		topic.AutomaticSearch = &search
+	}
+	return topic.normalizeSearch(nil, nil, input)
+}
+
+func (s *Server) collectTopicEffectSample(rq *request, topic topicConfig, cfg engine.Config, sectionCode, datasetID string,
+	params map[string]any, limit int) (effectSample, error) {
+	selected, ok := cfg.ForDataset(datasetID)
+	if !ok {
+		return effectSample{}, invalid("数据集不可用", "/datasetId")
+	}
+	selected.ParameterBindings = slices.Clone(selected.ParameterBindings)
+	for i := range selected.ParameterBindings {
+		selected.ParameterBindings[i].Required = false
+	}
+	grants := rq.userDataGrants()
+	selected, applied, err := topic.datasetSearch(selected, sectionCode, datasetID, params, nil, s.automaticParameters(rq, selected, grants))
+	if err != nil {
+		return effectSample{}, err
+	}
+	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, applied, limit, true)
+}
+
+func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectInput) (topicConfig, error) {
+	var topic topicConfig
+	raw := input.Config
+	if input.Version != nil && (code == "" || *input.Version < 1 || input.DraftRevision != 0 || len(raw) != 0) {
+		return topic, invalid("请选择已有主题的一个发布版本作为预览来源", "/version")
+	}
+	if code != "" {
+		obj := rq.tenant.Resources["topics"][code]
+		if rq.objectAccess(obj) == "" {
+			return topic, missing()
+		}
+		if rq.objectAccess(obj) != "edit" {
+			return topic, denied()
+		}
+		if input.Version != nil {
+			published := snapshot(rq.tenant, "topics", code, *input.Version)
+			if published == nil {
+				return topic, missing()
+			}
+			raw = published.Config
+		} else {
+			if err := checkRevision(obj, input.DraftRevision); err != nil {
+				return topic, err
+			}
+			if len(raw) == 0 {
+				raw = obj.Config
+			}
+		}
+	} else if input.DraftRevision != 0 {
+		return topic, denied()
+	}
+	if err := topicConfigShape(raw); err != nil {
+		return topic, err
+	}
+	topic, _ = configDecode[topicConfig](raw)
+	if len(topic.Sections) == 0 {
+		return topic, badConfig("/config/sections", "至少需要一个分析单元")
+	}
+	for _, unit := range topic.Sections {
+		if !rq.canAccessReference(unit.reference()) {
+			return topic, sectionError(denied(), unit.Code, false)
+		}
+	}
+	if err := topic.pinUnitVersions(rq.tenant); err != nil {
+		return topic, err
+	}
+	if input.Version != nil {
+		return topic, topic.validatePublishedUnifiedSearch(rq.tenant)
+	}
+	err := topic.resolveUnifiedSearch(rq.tenant)
+	return topic, err
+}
+
+type topicPreviewSample struct {
+	SectionCode string          `json:"sectionCode"`
+	Title       string          `json:"title"`
+	Name        string          `json:"name"`
+	Columns     []engine.Column `json:"columns"`
+	Rows        []engine.Row    `json:"rows"`
+}
+
+func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, effect *verifiedBudgetEffect, design serviceSkillDesign) (report *topicConclusionReport, unitErr, topicErr error) {
+	sections := []body{}
+	positions := map[string]int{}
+	outputs := make([]body, 0, len(effect.Datasets))
+	for _, dataset := range effect.Datasets {
+		position, found := positions[dataset.SectionCode]
+		if !found {
+			position = len(sections)
+			positions[dataset.SectionCode] = position
+			sections = append(sections, body{"sectionCode": dataset.SectionCode, "title": dataset.Unit, "datasets": []body{}})
+		}
+		output := body{"name": dataset.Name, "grain": dataset.Grain, "partial": dataset.Partial,
+			"groups": dataset.Groups, "conclusions": budgetConclusions(dataset.Groups, dataset.Views)}
+		sections[position]["datasets"] = append(sections[position]["datasets"].([]body), output)
+		outputs = append(outputs, output)
+	}
+	report, unitErr, topicErr = s.produceTopicConclusions(ctx, title, design, budgetConclusionSkillID, sections)
+	if unitErr == nil || recoverablePiFailure(unitErr) {
+		for i, output := range outputs {
+			effect.Datasets[i].Conclusions = output["conclusions"].([]body)
+		}
+	}
+	return report, unitErr, topicErr
+}
+
+func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) {
+	started := time.Now()
+	timing := new(topicPreviewTiming)
+	ctx := context.WithValue(rq.r.Context(), topicPreviewTimingKey{}, timing)
+	rq.r = rq.r.WithContext(ctx)
+	rq.w.Header().Add("Vary", "Accept")
+	if rq.r.Header.Get("Accept") == topicPreviewStreamType {
+		rq.topicPreviewStream = &topicPreviewStream{w: rq.w, requestID: rq.id}
+	}
+	defer func() {
+		var headers http.Header
+		if rq.topicPreviewStream == nil || !rq.topicPreviewStream.started {
+			headers = rq.w.Header()
+		}
+		timing.report(ctx, headers, rq.id, started)
+	}()
+
+	var input topicEffectInput
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	topic, err := s.resolveEffectTopic(rq, code, input)
+	if err != nil {
+		return nil, 0, err
+	}
+	var params map[string]any
+	if topic.hasSearchParameters() {
+		if err := s.validateTopicSearch(rq, topic); err != nil {
+			return nil, 0, err
+		}
+		params, err = topic.normalizeEffectParams(input.Params)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	ctx = s.withTopicPreviewPiSession(rq, code, input.Version)
+	rq.r = rq.r.WithContext(ctx)
+	const topicSampleLimit = 20
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
+	samples := []effectSample{}
+	resolvedUnits := make([]json.RawMessage, 0, len(topic.Sections))
+	units := []body{}
+	var budgets []*budgetScriptDataset
+	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
+	otherData := []topicPreviewSample{}
+	notices := []string{}
+	sampleCount := 0
+	for _, unit := range topic.Sections {
+		version, cfg, err := s.publishedEffectUnit(rq, unit.reference())
+		if err != nil {
+			return nil, 0, sectionError(err, unit.Code, false)
+		}
+		resolvedUnits = append(resolvedUnits, version.Config)
+		rules := publishedEffectRules(cfg)
+		unitDesign := rulePreviewAnalysis(cfg, version.Config)
+		unitVersion := version.Version
+		if cfg.AnalysisUnitVersion != 0 {
+			unitVersion = cfg.AnalysisUnitVersion
+		}
+		design.Units = append(design.Units, serviceUnitDesign{
+			SectionCode: unit.Code, Title: unit.Title, Version: unitVersion, Design: unitDesign,
+		})
+		datasets := []body{}
+		for _, dataset := range sceneDatasets(cfg) {
+			scopeID := rulePreviewScope(cfg, dataset.DatasetID)
+			if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
+				label := dataset.Name
+				if label == "" {
+					label = dataset.DatasetID
+				}
+				if label != "" {
+					label = " · " + label
+				}
+				notices = append(notices, unit.Title+label+"有待确认的规则冲突")
+				continue
+			}
+			queryStarted := time.Now()
+			sample, err := s.collectTopicEffectSample(rq, topic, cfg, unit.Code, dataset.DatasetID, params, topicSampleLimit)
+			timing.query += time.Since(queryStarted)
+			if err != nil {
+				return nil, 0, sectionError(err, unit.Code, false)
+			}
+			timing.datasets++
+			timing.rows += len(sample.Rows)
+			if sample.ScanLimited {
+				notices = append(notices, unit.Title+" · "+sample.name+"达到预览扫描上限，结果基于已读取的样本。")
+			}
+			samples = append(samples, sample)
+			rule := effectRule(rules, scopeID)
+			budget, err := s.prepareBudgetScript(rq, sample, strconv.Itoa(len(samples)), unit.Title, rule)
+			if err != nil {
+				return nil, 0, sectionError(err, unit.Code, false)
+			}
+			if budget != nil {
+				timing.verified++
+				budget.Design = unitDesign
+				budget.topicSection = unit.Code
+				budgets = append(budgets, budget)
+				continue
+			}
+			if len(sample.Rows) == 0 {
+				continue
+			}
+			sampleCount += len(sample.Rows)
+			otherData = append(otherData, topicPreviewSample{
+				SectionCode: unit.Code, Title: unit.Title, Name: sample.name, Columns: sample.Columns, Rows: sample.Rows,
+			})
+			data := sample.modelData()
+			data["rule"] = rule
+			datasets = append(datasets, data)
+		}
+		if len(datasets) != 0 {
+			units = append(units, body{"title": unit.Title, "designMarkdown": unitDesign, "datasets": datasets})
+		}
+	}
+	if err := rq.tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	var preview, legacy *ruleAgentPreview
+	var topicConclusion *topicConclusionReport
+	var fallback *processingFallback
+	var budgetConclusionErr, topicConclusionErr, legacyConclusionErr error
+	processingCtx, stop := context.WithTimeout(ctx, 100*time.Second)
+	defer stop()
+	processingStarted := time.Now()
+	var group sync.WaitGroup
+	if sampleCount > 0 {
+		group.Go(func() {
+			payload := body{"topic": topic.Name, "designMarkdown": topic.DesignMarkdown, "units": units}
+			legacy, legacyConclusionErr = s.runEffectPreview(processingCtx, "topic-preview", payload, sampleCount)
+		})
+	}
+	if len(budgets) > 0 {
+		cacheScope := fingerprint(struct {
+			Code          string
+			Version       *int
+			DraftRevision int
+			Config        topicConfig
+			Units         []json.RawMessage
+		}{code, input.Version, input.DraftRevision, topic, resolvedUnits})
+		preview, err = s.runVerifiedEffect(processingCtx, topic.Name, topic.DesignMarkdown, budgets, cacheScope)
+		if err != nil && ctx.Err() == nil && recoverablePiFailure(err) {
+			preview = oracleOnlyBudgetPreview(topic.Name, budgets)
+			fallback = oraclePreviewFallback()
+			err = nil
+		}
+	}
+	if stream := rq.topicPreviewStream; err == nil && stream != nil && (preview != nil || len(otherData) > 0) {
+		err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples)
+		if err == nil {
+			data := body{"preview": preview, "notices": notices, "otherData": otherData}
+			if fallback != nil {
+				data["fallback"] = fallback
+			}
+			err = stream.sendData(data)
+			if err == nil {
+				timing.firstData = time.Since(started)
+			}
+		}
+	}
+	if err != nil {
+		stop()
+	} else if preview != nil && fallback == nil {
+		group.Go(func() {
+			topicConclusion, budgetConclusionErr, topicConclusionErr = s.addTopicPreviewConclusions(processingCtx, topic.Name, preview.Verification, design)
+		})
+	}
+	group.Wait()
+	timing.processing = time.Since(processingStarted)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, conclusionErr := range []error{budgetConclusionErr, topicConclusionErr, legacyConclusionErr} {
+		if conclusionErr != nil && (ctx.Err() != nil || !recoverablePiFailure(conclusionErr)) {
+			return nil, 0, conclusionErr
+		}
+	}
+	if err := s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
+		return nil, 0, err
+	}
+	if preview == nil {
+		preview, legacy = legacy, nil
+	}
+	result := body{"preview": preview, "notices": notices, "otherData": otherData}
+	if topicConclusion != nil {
+		result["topicConclusion"] = topicConclusion
+	}
+	if fallback == nil && (budgetConclusionErr != nil || topicConclusionErr != nil || legacyConclusionErr != nil) {
+		if preview != nil && preview.Verification != nil {
+			fallback = oraclePreviewFallback()
+		} else {
+			fallback = samplePreviewFallback()
+		}
+	}
+	if fallback != nil {
+		result["fallback"] = fallback
+	}
+	if budgetConclusionErr != nil || legacyConclusionErr != nil {
+		result["conclusionError"] = "结论暂未完整生成，仍可查看已有结论和数据。"
+	} else if topicConclusionErr != nil {
+		result["conclusionError"] = "主题结论暂未生成，仍可查看单元结论和已复算数据。"
+	}
+	if legacy != nil {
+		result["otherPreview"] = legacy
+	}
+	return result, 200, nil
+}
+
+func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicEffectInput, topic topicConfig, resolvedUnits []json.RawMessage, samples []effectSample) error {
+	if err := s.reloadPreviewAccess(rq); err != nil {
+		return err
+	}
+	current, err := s.resolveEffectTopic(rq, code, input)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(current.Sections, topic.Sections) {
+		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
+	}
+	for i, unit := range current.Sections {
+		v, _, err := s.publishedEffectUnit(rq, unit.reference())
+		if err != nil {
+			return sectionError(err, unit.Code, false)
+		}
+		if !sameDraft(v.Config, resolvedUnits[i]) {
+			return sectionError(issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", ""), unit.Code, false)
+		}
+	}
+	for _, sample := range samples {
+		if err := s.verifyEffectSample(rq, sample); err != nil {
+			return err
+		}
+	}
+	return nil
+}

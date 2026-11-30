@@ -1,0 +1,663 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { createInterface } from 'node:readline'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { packagePrompt } from '../dist/calculation.js'
+
+const host = '127.0.0.1'
+const token = 'workflow-test-token'
+const entrypoint = fileURLToPath(new URL('../dist/index.js', import.meta.url))
+
+async function listen(server) {
+  server.listen(0, host)
+  await once(server, 'listening')
+  return server.address().port
+}
+
+function close(server) {
+  return new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve())
+    server.closeAllConnections()
+  })
+}
+
+function tool(name, args) {
+  return { name, arguments: JSON.stringify(args) }
+}
+
+function writeCompletion(response, turn, completion) {
+  const delta = typeof completion === 'string' ? { content: completion } : {
+    tool_calls: [{ index: 0, id: `call_${turn}`, type: 'function', function: completion }],
+  }
+  const envelope = { id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'workflow-test-model' }
+  const chunk = (delta, finishReason) => `data: ${JSON.stringify({
+    ...envelope, choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`
+  response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  response.end(chunk({ role: 'assistant', ...delta }, null) +
+    chunk({}, typeof completion === 'string' ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
+}
+
+async function startService(t, reply) {
+  const turns = []
+  const errors = []
+  const workflows = []
+  const workflow = Promise.withResolvers()
+  const provider = createServer(async (request, response) => {
+    try {
+      assert.equal(request.url, '/v1/chat/completions')
+      request.setEncoding('utf8')
+      let body = ''
+      for await (const chunk of request) body += chunk
+      const payload = JSON.parse(body)
+      turns.push(payload)
+      const completion = reply(payload, turns.length, response)
+      if (completion !== undefined) writeCompletion(response, turns.length, completion)
+    } catch (error) {
+      errors.push(error)
+      t.diagnostic(error.stack ?? String(error))
+      response.writeHead(500).end()
+    }
+  })
+  const providerPort = await listen(provider)
+  t.after(() => close(provider))
+
+  const reservation = createServer()
+  const piPort = await listen(reservation)
+  await close(reservation)
+  const pi = spawn(process.execPath, [entrypoint], { env: {
+    ...process.env,
+    RULEHUB_PI_HOST: host,
+    RULEHUB_PI_PORT: String(piPort),
+    RULEHUB_PI_TOKEN: token,
+    RULEHUB_PI_MODEL: 'workflow-test-model',
+    RULEHUB_PI_MODEL_URL: `http://${host}:${providerPort}/v1`,
+    RULEHUB_PI_MODEL_API_KEY: 'workflow-test-key',
+  }, stdio: ['ignore', 'pipe', 'pipe'] })
+  const exited = once(pi, 'exit')
+  let stderr = ''
+  pi.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  createInterface({ input: pi.stdout }).on('line', line => {
+    if (line.startsWith('{"event":"pi_workflow",')) {
+      const record = JSON.parse(line)
+      workflows.push(record)
+      workflow.resolve(record)
+    }
+  })
+  t.after(async () => {
+    pi.kill()
+    await exited
+    assert.deepEqual(errors, [])
+  })
+
+  const origin = `http://${host}:${piPort}`
+  let ready = false
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (pi.exitCode !== null || pi.signalCode !== null) break
+    const response = await fetch(origin, { signal: AbortSignal.timeout(200) }).catch(() => undefined)
+    if (response) {
+      await response.arrayBuffer()
+      ready = response.status === 404
+      break
+    }
+    await delay(25)
+  }
+  assert.ok(ready, `Pi service did not start. ${stderr}`)
+
+  return {
+    turns,
+    finishedWorkflow: workflow.promise,
+    async workflowLogs(count) {
+      for (let attempt = 0; workflows.length < count && attempt < 100; attempt++) await delay(10)
+      assert.equal(workflows.length, count)
+      return workflows
+    },
+    health: () => fetch(`${origin}/healthz`),
+    run: (operation, input, signal = AbortSignal.timeout(8_000), requestId, feedback, scopeHeaders) => fetch(`${origin}/internal/v1/rules/${operation}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Authorization: `Bearer ${token}`,
+        ...(requestId ? { 'X-Request-ID': requestId } : {}),
+        ...(feedback ? { 'X-RuleHub-Pi-Feedback': feedback } : {}),
+        ...scopeHeaders,
+      },
+      body: JSON.stringify(input),
+      signal,
+    }),
+  }
+}
+
+const rulePreviewSession = 'pi_' + '1'.repeat(64)
+const topicPreviewSession = 'pi_' + '2'.repeat(64)
+const replacementTopicSession = 'pi_' + '3'.repeat(64)
+const publishSession = 'pi_' + '4'.repeat(64)
+
+function scopeHeaders(agent, sessionId) {
+  return {
+    ...(agent !== undefined ? { 'X-RuleHub-Pi-Agent': agent } : {}),
+    ...(sessionId !== undefined ? { 'X-RuleHub-Pi-Session': sessionId } : {}),
+  }
+}
+
+test('rejects incomplete or invalid agent scope and operations outside its allowed profile', { timeout: 12_000 }, async t => {
+  const service = await startService(t, () => assert.fail('invalid agent scope reaches the model'))
+  const cases = [
+    ['preview', scopeHeaders('rule-preview'), 400, 'invalid_agent_scope'],
+    ['preview', scopeHeaders(undefined, rulePreviewSession), 400, 'invalid_agent_scope'],
+    ['preview', scopeHeaders('rule-preview', 'pi_' + 'A'.repeat(64)), 400, 'invalid_agent_scope'],
+    ['preview', scopeHeaders('constructor', rulePreviewSession), 400, 'invalid_agent_scope'],
+    ['optimize', scopeHeaders('topic-preview', topicPreviewSession), 403, 'agent_operation_forbidden'],
+    ['topic-conclusion', scopeHeaders('rule-preview', rulePreviewSession), 403, 'agent_operation_forbidden'],
+    ['data-layout', scopeHeaders('rule-publish', publishSession), 403, 'agent_operation_forbidden'],
+  ]
+  for (const [operation, headers, status, error] of cases) {
+    const response = await service.run(operation, {}, undefined, undefined, undefined, headers)
+    assert.equal(response.status, status)
+    assert.deepEqual(await response.json(), { error })
+  }
+  assert.equal(service.turns.length, 0)
+})
+
+const optimizationInput = {
+  scene: '工单处理',
+  datasets: { daily: '每日工单' },
+  drafts: {
+    logic: [{ ruleId: 'open', enabled: true, instruction: '只保留未关闭的工单', datasetIds: ['daily'] }],
+    style: [{ ruleId: 'priority', enabled: true, instruction: '紧急工单标红' }],
+  },
+}
+
+const optimization = {
+  summary: ['  只保留每日工单中未关闭的工单。', '紧急工单标红。  '],
+  logicCards: [{ title: '筛选未关闭工单', instruction: '只保留未关闭的工单。', sourceRuleIds: ['open'] }],
+  styleCards: [{ title: '标注紧急工单', instruction: '紧急工单标红。', sourceRuleIds: ['priority'] }],
+  changes: [],
+  conflicts: [],
+}
+
+const plan = tool('plan_task', { steps: ['整理筛选条件和适用范围', '核对样式规则和草稿来源'] })
+const missingStyle = tool('submit_optimization', { ...optimization, styleCards: [] })
+const review = candidate => tool('complete_task', { candidate, checks: ['筛选与标红都有草稿依据，适用范围各自保留。'] })
+
+function messageText(message) {
+  return typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('')
+}
+
+function lastToolFeedback(payload) {
+  const message = payload.messages.at(-1)
+  assert.equal(message.role, 'tool')
+  return messageText(message)
+}
+
+test('plans, corrects a rejected optimization, and delivers only the reviewed result', { timeout: 12_000 }, async t => {
+  const submit = tool('submit_optimization', optimization)
+  const replies = [submit, plan, missingStyle, submit, review('v1'), review('v2')]
+  const feedback = [/先调用 plan_task/, /计划已记录/, /缺少对应卡片.*styleCards.*priority/, /候选结果 v2/, /最近一次成功提交/]
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) {
+      assert.deepEqual(payload.tools.map(item => item.function.name), ['plan_task', 'submit_optimization', 'complete_task'])
+    } else {
+      assert.match(lastToolFeedback(payload), feedback[turn - 2])
+    }
+    return replies[turn - 1]
+  })
+  const response = await service.run('optimize', optimizationInput)
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    ...optimization, summary: '只保留每日工单中未关闭的工单。\n\n紧急工单标红。',
+  })
+  assert.equal(service.turns.length, replies.length)
+})
+
+test('starts effect preview with submission and reviews the corrected effect', { timeout: 12_000 }, async t => {
+  const result = { title: '工单预览', html: '<span>有一张待处理工单</span>', sampleRows: [1], notes: [] }
+  const submit = args => tool('submit_preview', args)
+  const replies = [submit({ ...result, sampleRows: [2] }), submit(result), review('v2')]
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) assert.deepEqual(payload.tools.map(item => item.function.name), ['submit_preview', 'complete_task'])
+    if (turn === 2) assert.match(lastToolFeedback(payload), /实际存在的行号/)
+    if (turn === 3) assert.match(lastToolFeedback(payload), /候选结果 v2/)
+    return replies[turn - 1]
+  })
+  const response = await service.run('preview', { rows: [{ status: '待处理' }] })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), result)
+  assert.equal(service.turns.length, replies.length)
+})
+
+test('returns a verified budget calculation and reuses its script without a model call', { timeout: 12_000 }, async t => {
+  const script = packagePrompt.slice(packagePrompt.indexOf('\n(input) =>') + 1)
+  const service = await startService(t, payload => {
+    assert.deepEqual(payload.tools.map(item => item.function.name), ['run_calculation'])
+    return tool('run_calculation', { script })
+  })
+  const row = { period: '2026-11-28', channel: '直营门店', actualCents: '10000', budgetCents: '20000', through: '' }
+  const response = await service.run('calculate', { includeScript: true, datasets: [{ id: 'daily', rows: [row] }] })
+  assert.equal(response.status, 200)
+  const { scriptSha256, datasets, script: reusable } = await response.json()
+  assert.equal(reusable, script)
+  assert.equal(scriptSha256, createHash('sha256').update(script).digest('hex'))
+  assert.equal(datasets[0].groups.length, 3)
+  assert.deepEqual(datasets[0].groups.find(group => group.channel === row.channel), {
+    ...row, rows: 1, gapCents: '-10000', attainmentBps: '5000',
+  })
+  const changedRow = { ...row, actualCents: '35000' }
+  const replay = await service.run('calculate', { reuseScript: reusable, datasets: [{ id: 'daily', rows: [changedRow] }] })
+  assert.equal(replay.status, 200)
+  const executed = await replay.json()
+  assert.equal(executed.scriptSha256, scriptSha256)
+  assert.equal(executed.script, undefined)
+  assert.deepEqual(executed.datasets[0].groups.find(group => group.channel === row.channel), {
+    ...changedRow, rows: 1, gapCents: '15000', attainmentBps: '17500',
+  })
+  assert.equal(service.turns.length, 1)
+})
+
+test('repairs an invalid unit conclusion selection and returns the verified evidence', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) assert.deepEqual(payload.tools.map(item => item.function.name), ['submit_conclusions'])
+    if (turn === 2) assert.match(lastToolFeedback(payload), /已有的完整证据标识/)
+    return tool('submit_conclusions', { topicEvidenceIds: [], unitEvidenceIds: [turn === 1 ? 'unknown' : '1-2'] })
+  })
+  const response = await service.run('conclusions', {
+    skill: 'oracle-budget-conclusions@1', instructions: '选择已核验的证据。',
+    datasets: [{ datasetId: '1', candidates: [{ id: '1-2', kind: 'largestBudgetGap' }] }],
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { evidenceIds: ['1-2'] })
+  assert.equal(service.turns.length, 2)
+})
+
+const topicTotal = ['r1', '', '', '100.00', '110.00', '-10.00', '90.91%', '未达标', '', '55']
+const topicLatest = ['r2', '2026-11-29', '', '80.00', '90.00', '-10.00', '88.89%', '未达标', '', '55']
+const topicDetail = ['r3', '2026-11-29', '合作渠道', '1.00', '4.00', '-3.00', '25.00%', '未达标', '', '1']
+const otherTopicRows = Array.from({ length: 52 }, (_, index) => [
+  `r${index + 4}`, '2026-11-29', `其他渠道 ${index + 1}`, '1.00', '1.00', '0.00', '100.00%', '已达标', '', '1',
+])
+const topicTarget = ['r56', '2026-11-28', '直营门店', '46.00', '45.00', '1.00', '102.22%', '已达标', '', '1']
+const topicSecondTarget = ['r57', '2026-11-29', '直营门店', '47.00', '45.00', '2.00', '104.44%', '已达标', '', '1']
+const topicInput = {
+  title: '预实差',
+  instructions: '按设计查找证据，引用已核验的预算差额。',
+  datasets: [{ id: 'd1', unit: '日度经营', name: '日报', grain: 'day', unitConclusions: [],
+    rows: [topicTotal, topicLatest, topicDetail, ...otherTopicRows, topicTarget, topicSecondTarget] }],
+}
+const topicReport = {
+  title: '直营门店预算执行',
+  sections: [{ heading: '预算差额', layout: 'paragraphs', items: ['{{r56.channel}}的预算差额为 {{r56.budgetGap}}。'], columns: [], rows: [] }],
+}
+
+function topicMemoryInput(title) {
+  return { ...topicInput, title, topicDesign: '核对总计。', datasets: [{ ...topicInput.datasets[0], rows: [topicTotal] }] }
+}
+
+const topicMemoryReport = {
+  ...topicReport,
+  sections: [{ ...topicReport.sections[0], items: ['总体预算差额为 {{r1.budgetGap}}。'] }],
+}
+const badTopicMemoryReport = {
+  ...topicMemoryReport,
+  sections: [{ ...topicMemoryReport.sections[0], items: ['总体预算差额为 {{r999.budgetGap}}。'] }],
+}
+
+test('remembers only fixed repair guidance for the same scoped agent and operation', { timeout: 12_000 }, async t => {
+  const guide = /平台对上次结果的校验反馈：请精简正文/
+  const preview = { title: '另一个预览操作', html: '<span>汇总</span>', sampleRows: [], notes: [] }
+  const service = await startService(t, payload => {
+    const prompt = messageText(payload.messages[0])
+    const input = JSON.parse(messageText(payload.messages.find(message => message.role === 'user')))
+    const toolCount = payload.messages.filter(message => message.role === 'tool').length
+    if (input.title === 'elsewhere-profile') assert.match(prompt, /负责当前已发布服务的业务输出/)
+    else assert.match(prompt, /负责当前分析主题的效果预览/)
+    if (input.title === 'scoped-recall') assert.match(prompt, guide)
+    else assert.doesNotMatch(prompt, guide)
+    assert.doesNotMatch(prompt, /raw-original-tenant-input|unexposed-legacy-input|r999/)
+    if (input.topic === 'elsewhere-operation') {
+      return toolCount ? review('v1') : tool('submit_preview', preview)
+    }
+    const repair = input.title === 'raw-original-tenant-input' || input.title === 'unexposed-legacy-input'
+    if (toolCount < (repair ? 2 : 1)) {
+      return tool('submit_topic_conclusion', repair && toolCount === 0 ? badTopicMemoryReport : topicMemoryReport)
+    }
+    return review(repair ? 'v2' : 'v1')
+  })
+  const scoped = scopeHeaders('topic-preview', topicPreviewSession)
+  const otherProfile = scopeHeaders('service-output', topicPreviewSession)
+  const otherSession = scopeHeaders('topic-preview', replacementTopicSession)
+  const run = (title, headers) => service.run('topic-conclusion', topicMemoryInput(title), undefined, undefined, undefined, headers)
+  assert.equal((await run('raw-original-tenant-input', scoped)).status, 200)
+  const logged = await service.finishedWorkflow
+  assert.equal(logged.agent, 'topic-preview')
+  assert.equal(logged.sessionId, topicPreviewSession)
+  assert.doesNotMatch(JSON.stringify(logged), /raw-original-tenant-input|r999/)
+  assert.equal((await run('elsewhere-profile', otherProfile)).status, 200)
+  assert.equal((await run('elsewhere-session', otherSession)).status, 200)
+  const otherOperation = await service.run('topic-preview', { topic: 'elsewhere-operation' }, undefined, undefined, undefined, scoped)
+  assert.equal(otherOperation.status, 200)
+  assert.equal((await run('scoped-recall', scoped)).status, 200)
+  assert.equal((await run('scoped-then-clean', scoped)).status, 200)
+  assert.equal((await run('unexposed-legacy-input')).status, 200)
+  assert.equal((await run('legacy-follow-up')).status, 200)
+  const legacySessions = (await service.workflowLogs(8)).slice(-2).map(workflow => workflow.sessionId)
+  assert.ok(legacySessions.every(sessionId => /^pi_[a-f0-9]{64}$/.test(sessionId)))
+  assert.notEqual(legacySessions[0], legacySessions[1])
+})
+
+test('keeps parallel runs independent and discards a late older memory update', { timeout: 12_000 }, async t => {
+  const started = Promise.withResolvers()
+  const service = await startService(t, (payload, turn, response) => {
+    const prompt = messageText(payload.messages[0])
+    assert.doesNotMatch(prompt, /平台对上次结果的校验反馈/)
+    const userMessages = payload.messages.filter(message => message.role === 'user')
+    assert.equal(userMessages.length, 1)
+    const { title } = JSON.parse(messageText(userMessages[0]))
+    const toolCount = payload.messages.filter(message => message.role === 'tool').length
+    if (title === 'late-repair' && toolCount === 0) {
+      started.resolve(() => writeCompletion(response, turn, tool('submit_topic_conclusion', badTopicMemoryReport)))
+      return
+    }
+    if (toolCount < (title === 'late-repair' ? 2 : 1)) return tool('submit_topic_conclusion', topicMemoryReport)
+    return review(title === 'late-repair' ? 'v2' : 'v1')
+  })
+  const scoped = scopeHeaders('topic-preview', topicPreviewSession)
+  const run = title => service.run('topic-conclusion', topicMemoryInput(title), undefined, undefined, undefined, scoped)
+  const slow = run('late-repair')
+  const finishOlder = await started.promise
+  assert.equal((await run('newer-clean')).status, 200)
+  finishOlder()
+  assert.equal((await slow).status, 200)
+  assert.equal((await run('next-clean')).status, 200)
+})
+
+test('presents verified evidence for named channels and periods in the first topic turn', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) {
+      const { datasets } = JSON.parse(messageText(payload.messages.at(-1)))
+      assert.equal(datasets[0].availableRows, 57)
+      assert.deepEqual(datasets[0].rows, [topicTotal, topicTarget, topicSecondTarget, topicLatest, topicDetail])
+      return tool('submit_topic_conclusion', topicReport)
+    }
+    assert.match(lastToolFeedback(payload), /候选结果 v1/)
+    return review('v1')
+  })
+  const response = await service.run('topic-conclusion', { ...topicInput, topicDesign: '查看 20261128 直营门店的预算差额。' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), topicReport)
+  assert.equal(service.turns.length, 2)
+})
+
+test('only permits citing unshown topic evidence after retrieving it in a batch', { timeout: 12_000 }, async t => {
+  const report = { ...topicReport, sections: [{ ...topicReport.sections[0],
+    items: [...topicReport.sections[0].items, '次日预算差额为 {{r57.budgetGap}}。'],
+  }] }
+  const submit = tool('submit_topic_conclusion', report)
+  const replies = [
+    submit,
+    tool('lookup_verified_rows', { queries: ['2026-11-28', '2026-11-29'].map(period => ({
+      unit: '日度经营', dataset: '日报', period, channel: '直营门店', order: 'natural',
+    })) }),
+    submit,
+    tool('complete_task', { candidate: 'v2', checks: ['使用了日度证据中的渠道和预算差额。'] }),
+  ]
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) {
+      assert.deepEqual(payload.tools.map(item => item.function.name), ['lookup_verified_rows', 'submit_topic_conclusion', 'complete_task'])
+      assert.deepEqual(JSON.parse(messageText(payload.messages.at(-1))).datasets[0].rows, [topicTotal, topicLatest, topicDetail])
+    }
+    if (turn === 2) assert.match(lastToolFeedback(payload), /需要其他依据时先查询/)
+    if (turn === 3) {
+      const lookup = JSON.parse(lastToolFeedback(payload))
+      assert.deepEqual(lookup.results.map(result => result.matchingRows), [1, 1])
+      assert.deepEqual(lookup.results.map(result => result.rows.map(item => item.row)), [[topicTarget], [topicSecondTarget]])
+    }
+    if (turn === 4) assert.match(lastToolFeedback(payload), /候选结果 v2/)
+    return replies[turn - 1]
+  })
+  const response = await service.run('topic-conclusion', { ...topicInput, topicDesign: '对比两个期间的预算差额。' })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), report)
+  assert.equal(service.turns.length, replies.length)
+})
+
+test('stops after exhausting candidate submissions without returning an unchecked optimization', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (_payload, turn) => turn === 1 ? plan : missingStyle)
+  const requestId = 'req-0123456789abcdef'
+  const response = await service.run('optimize', optimizationInput, undefined, requestId)
+  assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: 'model_output_invalid' })
+  assert.equal(service.turns.length, 4)
+  const workflow = await service.finishedWorkflow
+  assert.equal(workflow.requestId, requestId)
+  assert.equal(workflow.status, 'validation_limit')
+  assert.deepEqual(workflow.validationFailures, { optimization_coverage: 3 })
+  assert.doesNotMatch(JSON.stringify(workflow), /priority|未关闭|工单/)
+})
+
+test('stops at the model-turn limit when the model keeps replying without tools', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (payload, turn) => {
+    if (turn > 1) assert.match(messageText(payload.messages.at(-1)), /请继续当前任务并调用 plan_task/)
+    return '可以继续。'
+  })
+  const response = await service.run('optimize', optimizationInput, undefined, 'invalid request id')
+  assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: 'model_run_failed' })
+  assert.equal(service.turns.length, 12)
+  assert.equal((await service.finishedWorkflow).requestId, undefined)
+})
+
+test('disconnecting the caller aborts an in-flight model stream and stops the workflow', { timeout: 12_000 }, async t => {
+  const started = Promise.withResolvers()
+  const disconnected = Promise.withResolvers()
+  const service = await startService(t, (_payload, turn, response) => {
+    assert.equal(turn, 1)
+    response.once('close', () => disconnected.resolve(!response.writableFinished))
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).flushHeaders()
+    started.resolve()
+  })
+  const caller = new AbortController()
+  const request = assert.rejects(service.run('optimize', optimizationInput, caller.signal, undefined, undefined,
+    scopeHeaders('rule-preview', rulePreviewSession)), { name: 'AbortError' })
+  await started.promise
+  caller.abort()
+  await request
+  assert.equal(await disconnected.promise, true)
+  const workflow = await service.finishedWorkflow
+  assert.equal(workflow.status, 'aborted')
+  assert.equal(workflow.agent, 'rule-preview')
+  assert.equal(workflow.sessionId, rulePreviewSession)
+  assert.equal(workflow.turns, 1)
+  assert.equal(service.turns.length, 1)
+})
+
+test('executes a published package without calling the model', { timeout: 12_000 }, async t => {
+  const service = await startService(t, () => assert.fail('published execution called the model'))
+  const source = 'input => ({ datasets: [{ id: input.datasets[0].id, views: ["overview"], gapColors: false, groups: [] }] })'
+  const response = await service.run('execute-package', { source, dataset: { id: 'daily', grain: 'day', rows: [] } })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), {
+    scriptSha256: createHash('sha256').update(source).digest('hex'),
+    datasets: [{ id: 'daily', views: ['overview'], gapColors: false, groups: [] }],
+  })
+  assert.equal(service.turns.length, 0)
+})
+
+test('resumes the same planned turn after throttling and an interrupted tool stream', { timeout: 12_000 }, async t => {
+  const submit = tool('submit_optimization', optimization)
+  let priorMessages
+  const service = await startService(t, (payload, turn, response) => {
+    if (turn === 1) return plan
+    if (turn === 2) {
+      assert.match(lastToolFeedback(payload), /计划已记录/)
+      priorMessages = payload.messages
+      response.writeHead(429, { 'Retry-After': '0', 'Content-Type': 'application/json' })
+      response.end(JSON.stringify({ error: { code: 'rate_limit_exceeded', message: 'Too many requests' } }))
+      return
+    }
+    if (turn === 3) {
+      assert.deepEqual(payload.messages, priorMessages)
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      const partial = { index: 0, id: 'interrupted', type: 'function', function: missingStyle }
+      response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [partial] } }] })}\n\n`)
+      return
+    }
+    if (turn === 4) {
+      assert.deepEqual(payload.messages, priorMessages)
+      return submit
+    }
+    assert.match(lastToolFeedback(payload), /候选结果 v1/)
+    return review('v1')
+  })
+  const response = await service.run('optimize', optimizationInput)
+  assert.equal(response.status, 200)
+  const workflow = await service.finishedWorkflow
+  assert.equal(workflow.turns, 3)
+  assert.equal(workflow.modelRetries, 2)
+  assert.equal(workflow.submissions, 1)
+  assert.equal(workflow.plannedSteps, 2)
+  assert.equal(service.turns.length, 5)
+})
+
+test('does not retry permanent model provider rejection', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (_payload, turn, response) => {
+    assert.equal(turn, 1)
+    response.writeHead(401, { 'Content-Type': 'application/json', 'X-Should-Retry': 'true' })
+    response.end(JSON.stringify({ error: { message: 'Invalid provider credential' } }))
+  })
+  const response = await service.run('optimize', optimizationInput)
+  assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: 'model_provider_rejected' })
+  const workflow = await service.finishedWorkflow
+  assert.equal(workflow.status, 'provider_rejected')
+  assert.equal(workflow.modelRetries, 0)
+  assert.doesNotMatch(JSON.stringify(workflow), /Invalid provider credential/)
+})
+
+test('disconnecting the caller cancels provider retry backoff', { timeout: 12_000 }, async t => {
+  const throttled = Promise.withResolvers()
+  const service = await startService(t, (_payload, turn, response) => {
+    assert.equal(turn, 1)
+    response.once('finish', throttled.resolve)
+    response.writeHead(503, { 'Retry-After': '1' }).end()
+  })
+  const caller = new AbortController()
+  const request = assert.rejects(service.run('optimize', optimizationInput, caller.signal), { name: 'AbortError' })
+  await throttled.promise
+  await delay(50)
+  caller.abort()
+  await request
+  const workflow = await service.finishedWorkflow
+  assert.equal(workflow.status, 'aborted')
+  assert.equal(workflow.modelRetries, 0)
+  assert.equal(service.turns.length, 1)
+})
+
+test('uses allowlisted upstream repair feedback and ignores unknown feedback codes', { timeout: 12_000 }, async t => {
+  const result = { title: '工单预览', html: '<span>待处理</span>', sampleRows: [1], notes: [] }
+  const service = await startService(t, (payload, turn) => {
+    const instructions = messageText(payload.messages.find(message => message.role === 'system'))
+    if (turn <= 2) assert.match(instructions, /样本行号须对应实际输入/)
+    else assert.doesNotMatch(instructions, /样本行号须对应实际输入|unrecognized_feedback/)
+    return turn % 2 ? tool('submit_preview', result) : review('v1')
+  })
+  const health = await service.health()
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { status: 'ok' })
+  for (const code of ['preview_contract', 'unrecognized_feedback']) {
+    const response = await service.run('preview', { rows: [{ status: '待处理' }] }, undefined, undefined, code)
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), result)
+  }
+})
+
+const packageInput = {
+  datasets: [
+    { id: 'daily', grain: 'day', rule: { note: 'daily rule' } },
+    { id: 'monthly', grain: 'month', rule: { note: 'monthly rule' } },
+  ],
+}
+const packageSource = packagePrompt.slice(packagePrompt.indexOf('\n(input) =>') + 1)
+const wrongPackageSource = packageSource.replace('(group.actual - group.budget).toString()', 'group.actual.toString()')
+
+test('delegates independent package scripts and repairs a worker candidate before assembly', { timeout: 12_000 }, async t => {
+  const workerTurns = new Map()
+  let coordinatorTurns = 0
+  const service = await startService(t, payload => {
+    const { datasets, step } = JSON.parse(messageText(payload.messages.find(message => message.role === 'user')))
+    if (datasets.length === 1) {
+      const [dataset] = datasets
+      assert.deepEqual(dataset, packageInput.datasets.find(item => item.id === dataset.id))
+      assert.equal(step, dataset.id === 'daily' ? '编写日度脚本' : '编写月度脚本')
+      assert.ok(!JSON.stringify(payload).includes(dataset.id === 'daily' ? 'monthly rule' : 'daily rule'))
+      const next = (workerTurns.get(dataset.id) ?? 0) + 1
+      workerTurns.set(dataset.id, next)
+      if (next === 2) assert.match(lastToolFeedback(payload), /金额或达成率未通过复算/)
+      const source = dataset.id === 'monthly' && next === 1 ? wrongPackageSource : packageSource
+      return tool('register_scripts', { scripts: [{ datasetId: dataset.id, source }] })
+    }
+    coordinatorTurns++
+    if (coordinatorTurns === 1) return tool('plan_task', { steps: ['编写日度脚本', '编写月度脚本', '复核并组装发布结果'] })
+    if (coordinatorTurns === 2) return tool('assign_tasks', { assignments: [
+      { taskId: 'dataset-1', step: 1 }, { taskId: 'dataset-2', step: 2 },
+    ] })
+    if (coordinatorTurns === 3) {
+      const feedback = lastToolFeedback(payload)
+      assert.match(feedback, /daily/)
+      assert.match(feedback, /monthly/)
+      assert.doesNotMatch(feedback, /const groups/)
+      return tool('register_scripts', { scripts: [] })
+    }
+    return tool('complete_task', { candidate: 'v1', checks: ['日度和月度脚本均已独立预检。'] })
+  })
+  const response = await service.run('generate-package', packageInput, undefined, undefined, undefined,
+    scopeHeaders('rule-publish', publishSession))
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { scripts: packageInput.datasets.map(({ id }) => ({ datasetId: id, source: packageSource })) })
+  assert.equal(coordinatorTurns, 4)
+  assert.equal(workerTurns.get('daily'), 1)
+  assert.equal(workerTurns.get('monthly'), 2)
+  const logs = await service.workflowLogs(3)
+  assert.ok(logs.every(workflow => workflow.agent === 'rule-publish' && workflow.sessionId === publishSession))
+  const workers = logs.filter(workflow => workflow.operation === 'generate-package-worker')
+  assert.ok(workers.every(workflow => /^pi_[a-f0-9]{64}$/.test(workflow.workerSessionId)))
+  assert.equal(new Set([publishSession, ...workers.map(workflow => workflow.workerSessionId)]).size, 3)
+  assert.equal(logs.find(workflow => workflow.operation === 'generate-package').workerSessionId, undefined)
+})
+
+test('retains a checked package script while repairing a different dataset in the same request', { timeout: 12_000 }, async t => {
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) return plan
+    if (turn === 2) return tool('register_scripts', { scripts: [
+      { datasetId: 'monthly', source: wrongPackageSource }, { datasetId: 'daily', source: packageSource },
+    ] })
+    if (turn === 3) {
+      assert.match(lastToolFeedback(payload), /monthly.*预检未通过/)
+      return tool('register_scripts', { scripts: [{ datasetId: 'monthly', source: packageSource }] })
+    }
+    return tool('complete_task', { candidate: 'v2', checks: ['已复核修订脚本和保留的日度脚本。'] })
+  })
+  const response = await service.run('generate-package', packageInput)
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { scripts: packageInput.datasets.map(({ id }) => ({ datasetId: id, source: packageSource })) })
+  assert.equal(service.turns.length, 4)
+})
+
+test('requires a fresh submission when a replacement script fails package preflight', { timeout: 12_000 }, async t => {
+  const input = { datasets: [packageInput.datasets[0]] }
+  const submit = source => tool('register_scripts', { scripts: [{ datasetId: 'daily', source }] })
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) return plan
+    if (turn === 2) return submit(packageSource)
+    if (turn === 3) return submit(wrongPackageSource)
+    assert.match(lastToolFeedback(payload), /daily.*预检未通过/)
+    return tool('register_scripts', { scripts: [] })
+  })
+  const response = await service.run('generate-package', input)
+  assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: 'model_output_invalid' })
+  assert.equal(service.turns.length, 4)
+})

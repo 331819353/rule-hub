@@ -28,13 +28,12 @@ export class APIError extends Error {
 
 type Options = { method?: string; body?: unknown; csrf?: string; key?: string; signal?: AbortSignal; token?: string }
 
-async function request(path: string, options: Options) {
-  const headers = new Headers({ Accept: 'application/json' })
+function requestResponse(path: string, options: Options, headers = new Headers({ Accept: 'application/json' })) {
   if (options.body !== undefined) headers.set('Content-Type', 'application/json')
   if (options.csrf) headers.set('X-CSRF-Token', options.csrf)
   if (options.key) headers.set('Idempotency-Key', options.key)
   if (options.token) headers.set('Authorization', 'Bearer ' + options.token)
-  const response = await fetch(path, {
+  return fetch(path, {
     method: options.method,
     headers,
     credentials: options.token ? 'omit' : 'same-origin',
@@ -42,6 +41,9 @@ async function request(path: string, options: Options) {
     signal: options.signal,
     cache: 'no-store',
   })
+}
+
+async function responsePayload(response: Response) {
   const contentType = response.headers.get('Content-Type') || ''
   const payload = contentType.includes('json') ? await response.json() : null
   if (!response.ok || payload === null) {
@@ -53,8 +55,65 @@ async function request(path: string, options: Options) {
   return payload
 }
 
+async function request(path: string, options: Options) {
+  return responsePayload(await requestResponse(path, options))
+}
+
 export async function admin<T>(path: string, options: Options = {}): Promise<T> {
   return (await request(adminPath + path, options)).data as T
+}
+
+type TopicPreviewMessage<T> = { type: 'data' | 'complete'; data: T } |
+  { type: 'error'; status?: number; requestId?: string; error: ErrorBody }
+
+export async function adminTopicPreview<T>(path: string, options: Options & { editorId?: string }, onData: (data: T) => void): Promise<T> {
+  const format = 'application/x-ndjson'
+  const headers = new Headers({ Accept: format })
+  if (options.editorId) headers.set('X-RuleHub-Preview-Editor', options.editorId)
+  const response = await requestResponse(adminPath + path, options, headers)
+  if (!response.ok || response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== format) {
+    return (await responsePayload(response)).data as T
+  }
+
+  const requestId = response.headers.get('X-Request-ID') ?? ''
+  const interrupted = () => new APIError(502, requestId, {
+    code: 'PREVIEW_STREAM_INTERRUPTED', message: '效果预览响应中断，请重试。',
+  })
+  const reader = response.body?.getReader()
+  if (!reader) throw interrupted()
+  const decoder = new TextDecoder()
+  let remaining = ''
+  let complete = false
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      remaining += decoder.decode(value, { stream: !done })
+      const lines = remaining.split('\n')
+      remaining = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const message = JSON.parse(line) as TopicPreviewMessage<T>
+        if (message?.type === 'error' && message.error) {
+          throw new APIError(message.status ?? 502, message.requestId ?? requestId, message.error)
+        }
+        if (message?.type === 'data' && message.data != null) {
+          onData(message.data)
+        } else if (message?.type === 'complete' && message.data != null) {
+          complete = true
+          return message.data
+        } else {
+          throw interrupted()
+        }
+      }
+      if (done) throw interrupted()
+    }
+  } catch (error) {
+    if (error instanceof APIError || options.signal?.aborted) throw error
+    throw interrupted()
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
 }
 
 export async function external<T>(path: string, options: Options): Promise<T> {
@@ -79,21 +138,21 @@ export async function collect<T>(path: string, signal?: AbortSignal): Promise<T[
   return result
 }
 
-export function spacePath(tenantId: string) {
-  return '/tenants/' + encodeURIComponent(tenantId)
+export function recordPath(scope: string) {
+  return '/records/' + encodeURIComponent(scope)
 }
 
-export type Tenant = { tenantId: string; name?: string; code?: string; role: string; type?: string; status?: string }
 export type Session = {
-  user: { userId: string; displayName?: string; name?: string; email?: string; platformRole?: string | null }
-  tenants: Tenant[]
-  tenantId: string | null
+  user: { userId: string; displayName?: string; name?: string; email?: string; role: 'admin' | 'user' }
+  contentScope: string
   csrfToken: string
   capabilities: string[]
   haierIAMConfigured?: boolean
 }
 
 export type Source = {
+  scope?: string
+  ownerId?: string
   sourceId: string
   name: string
   status?: string
@@ -130,6 +189,8 @@ export type Field = {
   enum?: unknown[]
 }
 export type ResultTable = {
+  scope?: string
+  ownerId?: string
   tableId: string
   datasetId?: string
   name?: string
@@ -140,21 +201,27 @@ export type ResultTable = {
   sortKeyFieldIds?: string[]
   organizationFieldId?: string
 }
-export type SourceTable = ResultTable & { sourceId: string; sourceName: string }
+export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string }
 
 export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
   return collect<SourceTable>(base + '/result-tables', signal)
 }
 
 export const resources = {
-  scenes: { label: '规则场景', capability: 'scene' },
-  topics: { label: '主题', capability: 'topic' },
+  scenes: { label: '分析单元', capability: 'scene' },
+  'rule-configurations': { label: '规则配置', capability: 'ruleConfiguration' },
+  topics: { label: '分析主题', capability: 'topic' },
   'rule-services': { label: '规则服务', capability: 'ruleService' },
+  'conclusion-services': { label: '结论服务', capability: 'conclusionService' },
   'data-services': { label: '数据服务', capability: 'dataService' },
 } as const
 export type ResourceType = keyof typeof resources
+export type ServiceType = 'rule-services' | 'conclusion-services' | 'data-services'
 
 export type Resource = {
+  apiCallable?: boolean
+  scope?: string
+  ownerId?: string
   code: string
   name?: string
   description?: string
@@ -174,6 +241,7 @@ export type Version = {
   changeNote?: string
   dependencies?: { kind: string; code: string; version: number }[]
   config?: JsonObject
+  rulePackage?: { contract: string; scriptCount: number; datasets: { datasetId: string; fieldIds: string[]; ruleIds?: string[] }[] }
 }
 
 export function permitted(capabilities: string[] | undefined, action: string) {

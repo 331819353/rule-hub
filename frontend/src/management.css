@@ -1,0 +1,269 @@
+.card-heading:has(.search-input) > .actions {
+  flex: 1 1 min(100%, 14rem);
+  justify-content: flex-end;
+}
+
+@container (min-width: 42rem) {
+  .card-heading > .actions:has(> .search-input:only-child) {
+    flex: 0 1 clamp(22rem, 42%, 32rem);
+    margin-inline-start: auto;
+  }
+}
+
+.management-toolbar > .search {
+  flex: 1 1 min(100%, 12rem);
+}
+
+.management-log-filter {
+  margin-block-end: var(--gap);
+}
+
+.actions.management-table-actions {
+  gap: 4px;
+}
+
+:is(td, th).management-description {
+  min-inline-size: 5rem;
+  max-inline-size: 27rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+tbody th.management-description {
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.table-scroll :is(td, th) > .badge {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.management-date {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.management-error-code {
+  max-inline-size: 12rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.field-grid.management-pair {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.field-grid.management-connection-address,
+.field-grid.management-credentials {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@container (min-width: 25rem) {
+  .field-grid.management-connection-address {
+    grid-template-columns: minmax(0, 1fr) minmax(6rem, .5fr) minmax(0, 1fr);
+  }
+
+  .field-grid.management-credentials {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  }
+}
+
+.dialog.management-form-dialog {
+  --dialog-width: 44rem;
+  container-type: inline-size;
+}
+
+.management-form-actions {
+  justify-content: flex-end;
+  padding-block-start: var(--gap);
+  border-block-start: 1px solid var(--line);
+}
+
+.management-field-guidance > div {
+  flex: 1;
+}
+
+.management-help-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--action-gap);
+  min-width: 0;
+}
+
+.management-help-actions > p {
+  flex: 1 1 min(100%, 16rem);
+}
+
+.management-metadata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 8px var(--gap);
+  margin: 0;
+}
+
+.management-metadata > div {
+  flex: 1 1 min(100%, 13rem);
+  min-width: 0;
+}
+
+.management-metadata dt {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.management-metadata dd,
+.management-stats dd {
+  margin: 0;
+}
+
+.management-overview.card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--gap);
+}
+
+.management-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  min-width: 0;
+  gap: var(--gap);
+  margin: 0;
+}
+
+@container (max-width: 32rem) {
+  .management-overview.card { grid-template-columns: minmax(0, 1fr) auto; }
+  .management-overview > .management-stats { grid-column: 1 / -1; grid-row: 2; }
+}
+
+.management-stats > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  min-block-size: var(--control-height);
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  text-align: center;
+}
+
+.management-stats dt { color: var(--muted); }
+.management-stats dd { color: var(--text); font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.management-link-actions > a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  max-inline-size: 100%;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--raised-fill);
+  box-shadow: var(--shadow-raised-small);
+  font-weight: 600;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.management-link-actions > a:hover {
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+
+.management-link-actions > a:active {
+  box-shadow: var(--shadow-inset);
+}
+
+.management-card-column,
+.management-card-column > div:not([hidden]) {
+  display: grid;
+  min-width: 0;
+}
+
+@container (min-width: 40rem) {
+  .management-connection-summary .info-pairs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--gap);
+  }
+
+  .management-connection-summary .info-pairs > div {
+    flex: 1 1 max(27%, 12rem);
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    padding-block: var(--space-2);
+  }
+}
+
+.management-version-history .table-scroll {
+  max-block-size: min(32rem, 65dvh);
+  overflow-y: auto;
+}
+
+.management-options {
+  align-self: stretch;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface-subtle);
+}
+
+.management-options > legend {
+  padding-inline: 4px;
+  font-weight: 600;
+}
+
+.management-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: 8px;
+}
+
+.management-check-grid .check {
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.management-check-grid .check:has(input:not(:disabled)) { cursor: pointer; }
+.management-check-grid .check:hover { background: var(--surface-hover); }
+.management-check-grid .check:has(:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.route-tabs.management-log-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  padding: 4px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+  text-align: center;
+}
+
+.route-tabs.management-log-tabs button:hover { background: var(--surface-hover); color: var(--text); }
+.route-tabs.management-log-tabs button[aria-pressed="true"] {
+  border-color: var(--accent-line);
+  background: var(--raised-fill);
+  box-shadow: var(--shadow-raised-small);
+  color: var(--accent-hover);
+}

@@ -63,7 +63,7 @@ Pi 服务通过 `@earendil-works/pi-agent-core` 驱动工具和流式事件，�
 | 规则服务 | `name`、`description`、`scenes`（每项含 `sceneCode`、`sceneVersion`、`publicRuleIds`）、`parameters` |
 | 数据服务 | `name`、`description`、`topicCode`、`topicVersion`、`parameters`、`sections`（每项含 `sectionCode`、`publicFieldIds`） |
 
-场景的 `dataScope` 含 `tableId`、可选 `fixedFilter`，涉及业务日期到时间点转换时还含 `businessTimeZone`。数据源由 `tableId` 查得。`columns` 每项含 `fieldId`、`label`、`visible`，可选 `format`，数组顺序即展示顺序。`derivedFields` 每项含 `fieldId`、`alias`、`type`、`default`，分类字段另含 `allowedValues`。每条规则含 `ruleId`、`name`、`enabled`、`order`、`condition` 和单个 `action`。同一类规则的 `ruleId` 和 `order` 唯一，规则 ID 在同一场景内唯一。条件和规则动作的内部字段属性统一为 `fieldId`。
+场景的 `dataScope` 含 `tableId` 和可选的 `fixedFilter`。历史发布版本可能含 `businessTimeZone`，用于保留当时的日期边界。数据源由 `tableId` 查得。`columns` 每项含 `fieldId`、`label`、`visible`，可选 `format`，数组顺序即展示顺序。`derivedFields` 每项含 `fieldId`、`alias`、`type`、`default`，分类字段另含 `allowedValues`。每条规则含 `ruleId`、`name`、`enabled`、`order`、`condition` 和单个 `action`。同一类规则的 `ruleId` 和 `order` 唯一，规则 ID 在同一场景内唯一。条件和规则动作的内部字段属性统一为 `fieldId`。
 
 `ticket_list` 草稿的部分配置如下。`fld_priority` 来自表登记，`derived_urgency` 由场景声明。发布时允许公开的规则将两个 ID 转为 `priority` 和 `urgency`。
 
@@ -71,7 +71,6 @@ Pi 服务通过 `@earendil-works/pi-agent-core` 驱动工具和流式事件，�
 {
   "dataScope": {
     "tableId": "tbl_ticket_list",
-    "businessTimeZone": "Asia/Shanghai",
     "fixedFilter": {"fieldId":"fld_is_test","operator":"eq","value":false}
   },
   "parameterBindings": [
@@ -101,7 +100,7 @@ Pi 服务通过 `@earendil-works/pi-agent-core` 驱动工具和流式事件，�
 | `integer` | JSON 安全整数，范围为 ±9,007,199,254,740,991 | `eq`、`gt`、`gte`、`lt`、`lte`、`in`、`isNull` |
 | `decimal` | 十进制定点字符串，例如 `"12.50"`，按精确数值比较 | 同 `integer` |
 | `date` | 有效公历日期 `YYYY-MM-DD` | 同 `integer` |
-| `timestamp` | 带偏移的 RFC 3339 时间，按时间点比较 | 同 `integer` |
+| `timestamp` | 带偏移的 RFC 3339 或常见本地日期时间，无偏移时按 `Asia/Shanghai` 解释，按时间点比较 | 同 `integer` |
 | `stringList` | 字符串数组，用于派生标签字段 | `isNull` |
 
 登记阶段确认物理类型能映射到约定类型。遇到超范围的整数或不兼容的数据值时报告配置不可用，避免静默舍入。条件节点为 `{"all":[...]}`、`{"any":[...]}` 或比较叶子。显式分组至少有一个子条件。比较叶子写 `{"fieldId":"fld_priority","operator":"in","value":["P1","P2"]}`。`in` 要求非空同类型数组，`isNull` 省略值。数据为 `null` 时仅匹配 `isNull`。连接器下推和 Go 行级执行使用相同的比较语义。
@@ -112,7 +111,7 @@ Pi 服务通过 `@earendil-works/pi-agent-core` 驱动工具和流式事件，�
 
 参数定义含 `name`、`type`、`required`，可选 `default`、`enum`、`min`、`max`。`min`、`max` 为包含端点的限制，适用于数值或时间类型。输入先补默认值，再校验必填、类型和限制。未知参数、显式 `null` 和失败的跨参数约束都返回字段级错误。工单示例的 `startDate < endDateExclusive` 在触发场景或主题查询前校验。游标比较使用规范化值，等价的默认补值或同一时间点产生相同的有效参数。
 
-场景中的参数绑定内联参数定义各属性，另含 `fieldId`、`operator` 和可选 `transform`。同名参数绑定在场景内唯一。绑定运算符使用字段支持的 `eq` 或大小比较。首期支持同类型标量绑定，及 `dateStartOfDay` 转换，将业务日期按 `businessTimeZone` 的本地日界转成时间点。业务日期区间采用左闭右开。固定过滤可写 `{"fieldId":"fld_region","operator":"eq","parameter":"region"}`，引用值来自同名参数在该字段上的绑定，供支持标量值的运算符使用。参数归一化后仍缺省时，其绑定谓词和引用它的固定条件叶子都跳过。逐层移除因此没有子条件的分组，包括 `any`。根节点被移除视为无固定条件。保留的条件仍按原组运算。绑定谓词、固定过滤、行级授权分别求值后以 `AND` 合并。
+场景中的参数绑定内联参数定义各属性，另含 `fieldId`、`operator` 和可选 `transform`。同名参数绑定在场景内唯一。绑定运算符使用字段支持的 `eq` 或大小比较。支持同类型标量绑定及 `dateStartOfDay` 转换，默认将日期转为 `Asia/Shanghai` 零点。日期区间采用左闭右开。固定过滤可写 `{"fieldId":"fld_region","operator":"eq","parameter":"region"}`，引用值来自同名参数在该字段上的绑定，供支持标量值的运算符使用。参数归一化后仍缺省时，其绑定谓词和引用它的固定条件叶子都跳过。逐层移除因此没有子条件的分组，包括 `any`。根节点被移除视为无固定条件。保留的条件仍按原组运算。绑定谓词、固定过滤、行级授权分别求值后以 `AND` 合并。
 
 服务发布时，可在规则服务的参数上用 `sceneCodes` 声明适用的场景，在数据服务的参数上用 `sectionCodes` 声明适用的章节。省略范围表示适用服务内全部目标，显式范围至少包含一个有效且无重复的目标。发布检查每个适用目标的绑定、输入类型、限制与可用字段，确认同名参数跨章的业务含义一致。服务声明的约束须落在各适用场景绑定允许的范围内，场景必填绑定须由必填或带默认值的适用服务声明覆盖。场景预览按场景绑定校验参数，主题预览从当前章节合并输入声明，同名参数声明冲突时指出章节。对外请求以服务声明决定有效值。若只查询一个章节，该请求仍按服务级参数声明校验，再将有效值传给适用章节。
 

@@ -74,6 +74,16 @@ func TestStandardTicketLoop(t *testing.T) {
 	}
 }
 
+func TestDateStartOfDayDefaultsToShanghai(t *testing.T) {
+	table := FixtureTables()[0]
+	cfg := FixtureConfig(table.ID)
+	cfg.DataScope.BusinessTimeZone = ""
+	result := executeFixture(t, cfg, table, standardParams("east"), Options{OrganizationIDs: []string{"org_a"}})
+	if got := ticketIDs(result.Rows); !reflect.DeepEqual(got, []string{"T100", "T101", "T106"}) {
+		t.Fatalf("details with Shanghai date boundaries: %v", got)
+	}
+}
+
 func TestCursorUsesLastProcessedCandidate(t *testing.T) {
 	table := FixtureTables()[0]
 	cfg := FixtureConfig(table.ID)

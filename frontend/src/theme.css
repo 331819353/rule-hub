@@ -1,0 +1,108 @@
+:root {
+  color-scheme: light;
+  --font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --font-small: 12px;
+  --font-body: 14px;
+  --font-subheading: 15px;
+  --font-heading: 18px;
+  --font-display: clamp(23px, 2.1vw, 30px);
+  --line-body: 1.5;
+  --line-heading: 1.3;
+  --weight-normal: 400;
+  --weight-medium: 600;
+  --weight-strong: 700;
+
+  --canvas: #efedf6;
+  --surface: #faf9fd;
+  --surface-subtle: #f2f1f8;
+  --surface-hover: #f0edf9;
+  --surface-pressed: #e6e1f5;
+  --line: #d9d6e7;
+  --line-highlight: #ffffffde;
+  --stroke: #aeabc4;
+  --stroke-strong: #757190;
+  --text: #24243b;
+  --muted: #55546e;
+  --accent: #5143a3;
+  --accent-hover: #433486;
+  --accent-pressed: #37276f;
+  --accent-soft: #eae5fa;
+  --accent-line: #ab9cdb;
+  --accent-ink: #28204e;
+  --success-text: #17594b;
+  --success-bg: #e8f6ef;
+  --success-line: #a1ccbc;
+  --warning-text: #794620;
+  --warning-bg: #fff4e3;
+  --warning-line: #dfbf8e;
+  --danger-text: #972e50;
+  --danger-bg: #fcecf1;
+  --danger-line: #e5adc1;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-control: 12px;
+  --radius-card: 22px;
+  --radius-dialog: 24px;
+  --radius-pill: 999px;
+  --control-small: 32px;
+  --control-medium: 40px;
+  --control-large: 48px;
+  --control-height: var(--control-medium);
+  --topbar-height: 64px;
+  --gap: var(--space-4);
+  --section-gap: var(--space-5);
+  --action-gap: var(--space-2);
+  --card-padding: var(--space-5);
+  --page-padding: clamp(var(--space-4), 2vw, var(--space-8));
+  --motion-quick: 140ms;
+  --motion-progress: 950ms;
+  --ease-standard: cubic-bezier(.2, .7, .3, 1);
+  --mobile-breakpoint: 680px;
+
+  --aurora-canvas:
+    radial-gradient(ellipse at 12% 1%, #ded7f375, transparent 46%),
+    radial-gradient(ellipse at 87% 2%, #d6e1fc85, transparent 48%),
+    radial-gradient(ellipse at 65% 100%, #e3d8fa81, transparent 52%);
+  --aurora-panel:
+    radial-gradient(ellipse at 100% 0%, #dbe5fc 0%, transparent 64%),
+    radial-gradient(ellipse at 0% 0%, #ece1fa 0%, transparent 60%), #f9f7fd;
+  --raised-fill: linear-gradient(145deg, #fcfbfe, #f4f2fa);
+  --inset-fill: #eeedf6;
+  --accent-gradient: linear-gradient(115deg, #d8c7f7, #c4cdf6 65%, #b8d3f8);
+  --shadow-raised: 5px 7px 16px #52467719, -4px -4px 12px #ffffff86, inset 0 1px #fff;
+  --shadow-raised-small: 2px 3px 6px #4c426c19, inset 0 1px #fff;
+  --shadow-inset: inset 2px 2px 5px #55486e20, inset -2px -2px 5px #ffffff97;
+  --shadow-floating: 0 18px 44px #31284f37, 0 4px 10px #31284f21, inset 0 1px #fff;
+  --shadow-accent: 0 4px 10px #6855a42c, inset 0 1px #ffffffa8;
+  --overlay: #27233e55;
+
+  font: var(--font-body)/var(--line-body) var(--font-family);
+  color: var(--text);
+  background: var(--aurora-canvas), var(--canvas);
+  background-attachment: fixed;
+}
+
+[data-control-size="small"] { --control-height: var(--control-small); }
+[data-control-size="medium"] { --control-height: var(--control-medium); }
+[data-control-size="large"] { --control-height: var(--control-large); }
+
+/* Custom properties are not available inside native media/container conditions. */
+@media (max-width: 680px) {
+  :root {
+    --control-height: var(--control-large);
+    --gap: var(--space-3);
+    --section-gap: var(--space-4);
+    --card-padding: var(--space-4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --motion-quick: 0ms; }
+}

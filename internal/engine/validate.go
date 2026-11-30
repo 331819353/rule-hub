@@ -37,7 +37,7 @@ func bindingsByName(cfg Config) map[string]ParameterBinding {
 func Validate(cfg Config, table Table) []Issue {
 	issues := declarationIssues(cfg.Parameters(), cfg.ParameterConstraints, "/parameterBindings")
 	if strings.TrimSpace(cfg.Name) == "" {
-		issues = append(issues, issue("/name", "请填写场景名称"))
+		issues = append(issues, issue("/name", "请填写分析单元名称"))
 	}
 	if cfg.DataScope.TableID == "" || cfg.DataScope.TableID != table.ID {
 		issues = append(issues, issue("/dataScope/tableId", "请选择已登记的结果表"))
@@ -65,8 +65,8 @@ func Validate(cfg Config, table Table) []Issue {
 				issues = append(issues, issue(path+"/type", "参数类型与绑定字段不匹配"))
 			}
 		case "dateStartOfDay":
-			if binding.Type != "date" || field.Type != "timestamp" || cfg.DataScope.BusinessTimeZone == "" {
-				issues = append(issues, issue(path+"/transform", "日期转时间点需要日期参数、时间戳字段及业务时区"))
+			if binding.Type != "date" || field.Type != "timestamp" {
+				issues = append(issues, issue(path+"/transform", "日期转时间点需要日期参数和时间戳字段"))
 			}
 		default:
 			issues = append(issues, issue(path+"/transform", "不支持该参数转换"))
@@ -222,7 +222,8 @@ func conditionIssues(condition Condition, fields map[string]Field, bindings map[
 	if !exists {
 		return []Issue{issue(path+"/fieldId", "条件字段不存在")}
 	}
-	if !supportedOperator(field.Type, condition.Operator) {
+	dateTextBound := condition.OrderedDateText && field.Type == "string" && scalarComparisonOperator(condition.Operator)
+	if !supportedOperator(field.Type, condition.Operator) && !dateTextBound {
 		return []Issue{issue(path+"/operator", "运算符不适用于字段类型")}
 	}
 	if condition.ValueSource != "" {

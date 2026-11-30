@@ -159,7 +159,7 @@ func PublicRules(cfg Config, table Table, publicRuleIDs []string, opts Options) 
 	}
 	for _, id := range publicRuleIDs {
 		if !knownRules[id] {
-			return RulesView{}, invalidConfig([]Issue{issue("/config/scenes/publicRuleIds", "公开规则未在场景中登记")})
+			return RulesView{}, invalidConfig([]Issue{issue("/config/scenes/publicRuleIds", "公开规则未在分析单元中登记")})
 		}
 	}
 	for _, field := range cfg.DerivedFields {

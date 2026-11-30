@@ -62,6 +62,7 @@ func AgentConfigIssues(cfg Config) []Issue {
 		}
 	}
 	ruleIDs := make(map[string]bool, len(cfg.LogicRules)+len(cfg.StyleRules)+len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules))
+	datasetIDs := cfg.RuleDatasetIDs()
 	for _, group := range [][]Rule{cfg.LogicRules, cfg.StyleRules} {
 		for _, rule := range group {
 			ruleIDs[rule.RuleID] = true
@@ -87,9 +88,7 @@ func AgentConfigIssues(cfg Config) []Issue {
 			if !slices.Contains(group.types, rule.Type) {
 				issues = append(issues, issue(path+"/type", "请选择该类规则支持的类型"))
 			}
-			if rule.DatasetID != "" && !datasets[rule.DatasetID] {
-				issues = append(issues, issue(path+"/datasetId", "规则引用的数据集不存在"))
-			}
+			issues = append(issues, rule.DatasetIssues(datasetIDs, path)...)
 			if rule.Weight < 0 || rule.Weight > 100 {
 				issues = append(issues, issue(path+"/weight", "权重须为 0 至 100 的整数"))
 			}

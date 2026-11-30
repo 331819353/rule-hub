@@ -26,6 +26,7 @@ import (
 
 const adminPath = "/api/v1/admin"
 const sessionCookie = "rulehub_local_session"
+const adminJSONLimit = 1 << 20
 
 type SampleSource interface {
 	Rows(context.Context, string, []string) ([]engine.RawRow, error)
@@ -42,7 +43,9 @@ type Server struct {
 	apiTester   *apiconnection.Tester
 	credentials connectionCredentials
 	assistant   localAssistant
+	piAgent     *piAgentClient
 	haierIAM    *haieriam.Client
+	iamAdmin    string
 	haierGrants haierSessions
 	sceneSearch *sceneSearch
 }
@@ -62,8 +65,10 @@ func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, prober *dbc
 		return nil, err
 	}
 	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), prober: prober, apiTester: apiTester, credentials: credentials, haierIAM: haierIAM}
-	for _, table := range engine.FixtureTables() {
-		s.tables[table.ID] = table
+	if source != nil {
+		for _, table := range engine.FixtureTables() {
+			s.tables[table.ID] = table
+		}
 	}
 	if err := s.store.migrate(ctx); err != nil {
 		return nil, err
@@ -124,20 +129,27 @@ func respond(w http.ResponseWriter, status int, data any) {
 }
 
 type request struct {
-	w             http.ResponseWriter
-	r             *http.Request
-	id            string
-	account       session
-	tenant        *tenantState
-	tx            pgx.Tx
-	sessionDigest string
+	w                      http.ResponseWriter
+	r                      *http.Request
+	id                     string
+	account                session
+	tenant                 *tenantState
+	tx                     pgx.Tx
+	sessionDigest          string
+	ownerMode              bool
+	apiKeyID, apiTopicCode string
+	topicPreviewStream     *topicPreviewStream
 }
 
 func (rq *request) decode(dst any) error {
 	if media := strings.TrimSpace(strings.Split(rq.r.Header.Get("Content-Type"), ";")[0]); media != "application/json" {
 		return invalid("请求须使用 JSON", "")
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(rq.w, rq.r.Body, 1<<20))
+	return decodeAdminJSON(http.MaxBytesReader(rq.w, rq.r.Body, adminJSONLimit), dst)
+}
+
+func decodeAdminJSON(reader io.Reader, dst any) error {
+	decoder := json.NewDecoder(reader)
 	decoder.UseNumber()
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
@@ -155,13 +167,20 @@ func (rq *request) fail(err error) {
 	respond(rq.w, p.Status, body{"requestId": rq.id, "error": p})
 }
 
-func (rq *request) admin() bool { return memberRole(rq.tenant, rq.account.user) == "tenant_admin" }
+func (rq *request) admin() bool {
+	if rq.ownerMode {
+		return rq.account.platformAdmin
+	}
+	return memberRole(rq.tenant, rq.account.user) == "tenant_admin"
+}
 func (rq *request) audit(action, object string) {
 	rq.tenant.Audit = append(rq.tenant.Audit, auditEntry{RequestID: rq.id, Actor: rq.account.user, Action: action, Object: object, At: time.Now().UTC()})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rq := &request{w: w, r: r, id: "req-" + randomToken()[:16]}
+	id := "req-" + randomToken()[:16]
+	r = r.WithContext(context.WithValue(r.Context(), piRequestIDKey{}, id))
+	rq := &request{w: w, r: r, id: id}
 	w.Header().Set("X-Request-ID", rq.id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !localAddress(r.Host) {
@@ -177,7 +196,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == adminPath+"/auth/login" && r.Method == http.MethodGet {
-		s.login(rq)
+		if fixtureLoginEnabled && s.haierIAM == nil {
+			s.fixtureLogin(rq)
+		} else {
+			s.beginIAMLogin(rq)
+		}
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -186,7 +209,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.beginHaierAuthorization(rq)
 			return
 		case HaierCallbackPath:
-			s.completeHaierAuthorization(rq)
+			if strings.HasPrefix(r.URL.Query().Get("state"), "login.") {
+				s.completeIAMLogin(rq)
+			} else {
+				s.completeHaierAuthorization(rq)
+			}
 			return
 		case adminPath + "/auth/haier/complete":
 			s.haierAuthorizationDone(rq)
@@ -195,6 +222,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, adminPath+"/") {
 		data, status, err := s.adminRequest(rq)
+		if stream := rq.topicPreviewStream; stream != nil && stream.started {
+			stream.finish(data, err)
+			return
+		}
 		if err != nil {
 			rq.fail(err)
 			return
@@ -203,10 +234,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAssistantEvents(w, events)
 			return
 		}
+		if attachment, ok := data.(topicAttachmentDownload); ok {
+			attachment.write(rq.w)
+			return
+		}
 		respond(w, status, body{"requestId": rq.id, "data": data})
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/data-services/") {
+	if strings.HasPrefix(r.URL.Path, topicAPIDocAPI+"/") {
+		data, err := s.sharedTopicAPIDoc(rq)
+		if err != nil {
+			rq.fail(err)
+			return
+		}
+		respond(w, http.StatusOK, data)
+		return
+	}
+	if r.URL.Path == topicAPI || strings.HasPrefix(r.URL.Path, topicAPI+"/") {
+		data, err := s.externalTopic(rq)
+		if err != nil {
+			rq.fail(err)
+			return
+		}
+		data["requestId"] = rq.id
+		respond(w, http.StatusOK, data)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/data-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
 		data, err := s.external(rq)
 		if err != nil {
 			rq.fail(err)
@@ -231,7 +285,7 @@ func localAddress(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func (s *Server) login(rq *request) {
+func (s *Server) fixtureLogin(rq *request) {
 	account := rq.r.URL.Query().Get("account")
 	if account == "" {
 		account = "primary"
@@ -240,14 +294,9 @@ func (s *Server) login(rq *request) {
 		rq.fail(invalid("本地样例身份无效", "/account"))
 		return
 	}
-	returnTo := rq.r.URL.Query().Get("returnTo")
-	if returnTo == "" {
-		returnTo = "/"
-	}
-	target, err := url.ParseRequestURI(returnTo)
-	if err != nil || target.IsAbs() || !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") ||
-		strings.HasPrefix(target.Path, "//") || strings.Contains(target.Path, "\\") || strings.Contains(returnTo, "\\") {
-		rq.fail(invalid("登录返回地址须位于站内", "/returnTo"))
+	returnTo, err := loginReturnPath(rq.r.URL.Query().Get("returnTo"))
+	if err != nil {
+		rq.fail(err)
 		return
 	}
 	grants := make(map[string]grant, len(s.tables))
@@ -259,15 +308,24 @@ func (s *Server) login(rq *request) {
 		rq.fail(err)
 		return
 	}
-	http.SetCookie(rq.w, &http.Cookie{Name: sessionCookie, Value: secret, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: rq.r.TLS != nil, MaxAge: 43200})
+	setAdminSessionCookie(rq.w, secret, rq.r.TLS != nil)
 	rq.w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(rq.w, rq.r, returnTo, http.StatusSeeOther)
+}
+
+func setAdminSessionCookie(w http.ResponseWriter, secret string, secure bool) {
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: secret, Path: "/", MaxAge: int(sessionLifetime / time.Second),
+		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure})
+}
+
+func (s *Server) secureAdminSession(r *http.Request, issuer string) bool {
+	return r.TLS != nil || issuer == iamIssuer && s.haierIAM != nil && strings.HasPrefix(s.haierIAM.CallbackURL(), "https:")
 }
 
 func (s *Server) adminRequest(rq *request) (any, int, error) {
 	cookie, err := rq.r.Cookie(sessionCookie)
 	if err != nil {
-		return nil, 0, issue(401, "UNAUTHENTICATED", "请登录本地工作区", "")
+		return nil, 0, issue(401, "UNAUTHENTICATED", "请先登录", "")
 	}
 	account, err := s.store.session(rq.r.Context(), cookie.Value)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -277,6 +335,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	rq.account = account
+	rq.ownerMode = true
 	rq.sessionDigest = digest(cookie.Value)
 	write := rq.r.Method != http.MethodGet
 	if write {
@@ -292,35 +351,23 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	}
 	path := strings.TrimPrefix(rq.r.URL.Path, adminPath)
 	ctx := rq.r.Context()
+	if path != "/auth/logout" {
+		renewed, err := s.store.renewSession(ctx, rq.sessionDigest, account.expiresAt)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("admin session renewal failed", "request_id", rq.id, "error", err)
+		}
+		if renewed {
+			setAdminSessionCookie(rq.w, cookie.Value, s.secureAdminSession(rq.r, account.issuer))
+		}
+	}
 	switch path {
 	case "/session":
 		if write {
 			break
 		}
-		value, err := s.sessionView(ctx, account)
-		if value != nil {
-			value["haierIAMConfigured"] = s.haierIAM != nil
-		}
-		return value, 200, err
-	case "/session/tenant":
-		if rq.r.Method != http.MethodPost {
-			break
-		}
-		var input struct {
-			TenantID string `json:"tenantId"`
-		}
-		if err := rq.decode(&input); err != nil {
-			return nil, 0, err
-		}
-		state, err := s.store.load(ctx, s.store.db, input.TenantID, false)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (memberRole(state, account.user) == "" || state.Status == "frozen")) {
-			return nil, 0, missing()
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-		_, err = s.store.db.Exec(ctx, "UPDATE rulehub_sessions SET active_tenant_id=$1 WHERE digest=$2", input.TenantID, digest(cookie.Value))
-		return body{"tenantId": state.ID, "role": memberRole(state, account.user), "capabilities": capabilities(state, account.user)}, 200, err
+		value := s.sessionView(account)
+		value["haierIAMConfigured"] = s.haierIAM != nil
+		return value, 200, nil
 	case "/auth/logout":
 		if rq.r.Method != http.MethodPost {
 			break
@@ -330,118 +377,100 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 			return nil, 0, err
 		}
 		s.haierGrants.clear(rq.sessionDigest)
-		http.SetCookie(rq.w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: rq.r.TLS != nil})
+		http.SetCookie(rq.w, &http.Cookie{Name: sessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: s.secureAdminSession(rq.r, account.issuer)})
 		return body{"loggedOut": true}, 200, nil
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	if len(parts) > 0 && isPlatformPath(parts) {
-		return s.platformRequest(rq, parts)
+	if len(parts) == 2 && parts[0] == "catalog" && !write {
+		return s.contentCatalog(rq, parts[1])
 	}
-	if len(parts) < 2 || parts[0] != "tenants" {
+	if parts[0] == "api-keys" {
+		return s.apiKeys(rq, parts)
+	}
+	if parts[0] == "users" {
+		if !rq.admin() {
+			return nil, 0, denied()
+		}
+		return s.platformUsers(rq, parts)
+	}
+	if len(parts) < 3 || (parts[0] != "tenants" && parts[0] != "records") {
 		return nil, 0, missing()
 	}
+	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
+		(parts[4] == "rule-optimization" || parts[4] == "rule-application-preview" || parts[4] == "published-rule-preview")
+	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
+	writesState := write && !scenePreview && !topicPreview
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer tx.Rollback(ctx)
-	if write && len(parts) >= 3 && parts[2] == "members" {
-		if err := lockMembership(ctx, tx); err != nil {
-			return nil, 0, err
-		}
-	}
-	tenant, err := s.store.load(ctx, tx, parts[1], write)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && memberRole(tenant, account.user) == "") {
+	tenant, err := s.store.load(ctx, tx, parts[1], writesState)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !rq.canOpenScope(tenant)) {
 		return nil, 0, missing()
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	if tenant.Status == "frozen" {
-		return nil, 0, denied()
-	}
 	rq.tx, rq.tenant = tx, tenant
-	if len(parts) == 2 && !write {
-		return body{"tenantId": tenant.ID, "name": tenant.Name, "status": tenant.Status, "capabilities": capabilities(tenant, account.user)}, 200, nil
+	defer func() {
+		// Rule publication may release the tenant lock while Pi builds scripts.
+		if rq.tx != tx {
+			_ = rq.tx.Rollback(ctx)
+		}
+	}()
+	if scenePreview {
+		if parts[4] == "published-rule-preview" {
+			return s.savePublishedRulePreview(rq, parts[2], parts[3])
+		}
+		return s.sceneAgentRequest(rq, parts[2], parts[3], parts[4])
 	}
-	if len(parts) < 3 {
-		return nil, 0, missing()
+	if topicPreview {
+		code := ""
+		if len(parts) == 5 {
+			code = parts[3]
+		}
+		return s.topicEffectPreview(rq, code)
 	}
 	data, status, err := s.tenantRequest(rq, parts[2:])
 	if err != nil {
 		return nil, 0, err
 	}
-	if write && rq.r.Method != http.MethodHead {
-		if err := s.store.save(ctx, tx, tenant); err != nil {
+	if writesState && rq.r.Method != http.MethodHead {
+		if err := s.store.save(ctx, rq.tx, rq.tenant); err != nil {
 			return nil, 0, err
 		}
 	}
-	return data, status, tx.Commit(ctx)
+	return data, status, rq.tx.Commit(ctx)
 }
 
-func (s *Server) sessionView(ctx context.Context, a session) (body, error) {
-	rows, err := s.store.db.Query(ctx, "SELECT state FROM rulehub_tenants WHERE state->'members' ? $1 ORDER BY tenant_id", a.user)
-	if err != nil {
-		return nil, err
+func (s *Server) sessionView(a session) body {
+	name, role := a.displayName, "user"
+	if name == "" {
+		name = a.subject
 	}
-	defer rows.Close()
-	tenants := []body{}
-	var current any
-	caps := []string{}
-	for rows.Next() {
-		var data []byte
-		if err := rows.Scan(&data); err != nil {
-			return nil, err
-		}
-		var t tenantState
-		if err := json.Unmarshal(data, &t); err != nil {
-			return nil, err
-		}
-		if t.Status == "frozen" || memberRole(&t, a.user) == "" {
-			continue
-		}
-		tenants = append(tenants, body{"tenantId": t.ID, "name": t.Name, "role": memberRole(&t, a.user), "status": t.Status})
-		if t.ID == a.tenant {
-			current = t.ID
-			caps = capabilities(&t, a.user)
+	if a.issuer == "rulehub-local" {
+		name = "本地用户"
+		if a.user == localAdminUserID {
+			name = "本地管理员"
 		}
 	}
-	name := "本地工单管理员"
-	if a.user == "user_support_b" {
-		name = "本地隔离样例用户"
+	if a.platformAdmin {
+		role = "admin"
 	}
-	var platformRole any
-	if isPlatformAdmin(a.user) {
-		platformRole = "platform_admin"
-		caps = append(caps, platformCapabilities...)
-	}
-	return body{"user": body{"userId": a.user, "name": name, "displayName": name, "platformRole": platformRole}, "tenantId": current, "tenants": tenants, "csrfToken": a.csrf, "capabilities": caps}, rows.Err()
-}
-
-func capabilities(t *tenantState, user string) []string {
-	result := []string{"source.read", "scene.read", "scene.create", "topic.read", "topic.create"}
-	if memberRole(t, user) == "tenant_admin" {
-		result = append(result, "source.test", "member.read", "member.edit", "member.remove", "member.grant", "audit.read")
-		for _, item := range []string{"scene", "topic"} {
-			for _, op := range []string{"edit", "preview", "publish", "restore", "retire", "delete", "grant"} {
-				result = append(result, item+"."+op)
-			}
-		}
-		if t.Status == "formal" {
-			result = append(result, "source.create", "source.edit", "source.delete", "member.invite", "callLog.read", "resultTable.manage")
-			for _, item := range []string{"ruleService", "dataService"} {
-				for _, op := range []string{"read", "create", "edit", "publish", "restore", "retire", "enable", "disable", "delete"} {
-					result = append(result, item+"."+op)
-				}
-			}
-			result = append(result, "caller.read", "caller.create", "caller.edit", "caller.delete", "caller.grant", "caller.issueToken", "caller.revokeToken")
-		}
-	}
-	return result
+	return body{"user": body{"userId": a.user, "name": name, "displayName": name, "role": role, "account": a.subject},
+		"contentScope": defaultContentScope, "csrfToken": a.csrf,
+		"capabilities": accountCapabilities(a.platformAdmin)}
 }
 
 func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 	switch parts[0] {
+	case "owners":
+		return s.transferContent(rq, parts)
+	case "release-state":
+		if len(parts) == 1 && rq.r.Method == http.MethodGet {
+			return body{"revision": rq.tenant.ReleaseRevision}, 200, nil
+		}
 	case "sources":
 		return s.sources(rq, parts)
 	case "result-tables":
@@ -453,14 +482,16 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		}
 	case "result-table-registrations":
 		return s.managedResults(rq, parts)
-	case "scenes", "topics", "rule-services", "data-services":
+	case "parameter-assets":
+		return s.parameterAssets(rq, parts)
+	case "scenes", ruleConfigurations, "topics", "rule-services", "data-services", "conclusion-services":
 		return s.resources(rq, parts)
+	case "output-skills":
+		if len(parts) == 1 && rq.r.Method == http.MethodGet {
+			return listing(serviceSkills), 200, nil
+		}
 	case "callers":
 		return s.callers(rq, parts)
-	case "members":
-		return s.members(rq, parts)
-	case "invitations":
-		return s.invitations(rq, parts)
 	case "assistant":
 		return s.assistantRequest(rq, parts[1:])
 	case "versions":

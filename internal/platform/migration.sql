@@ -20,7 +20,46 @@ CREATE TABLE IF NOT EXISTS rulehub_sessions (
     expires_at timestamptz NOT NULL
 );
 
+ALTER TABLE rulehub_sessions ADD COLUMN IF NOT EXISTS login_issuer text NOT NULL DEFAULT 'rulehub-local';
+ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS display_name text NOT NULL DEFAULT '';
 ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS disabled boolean NOT NULL DEFAULT false;
+ALTER TABLE rulehub_local_identities ADD COLUMN IF NOT EXISTS platform_admin boolean NOT NULL DEFAULT false;
+UPDATE rulehub_local_identities SET platform_admin = true WHERE user_id = 'user_support_a' AND NOT platform_admin;
+
+CREATE TABLE IF NOT EXISTS rulehub_iam_login_states (
+    state_hash text PRIMARY KEY,
+    browser_hash text NOT NULL,
+    return_path text NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rulehub_api_keys (
+    key_id text PRIMARY KEY,
+    secret_digest text NOT NULL UNIQUE,
+    key_prefix text NOT NULL,
+    label text NOT NULL,
+    topic_scopes jsonb NOT NULL CHECK (jsonb_typeof(topic_scopes) = 'object'),
+    created_by text NOT NULL REFERENCES rulehub_local_identities(user_id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS rulehub_api_key_calls (
+    request_id text PRIMARY KEY,
+    key_id text NOT NULL REFERENCES rulehub_api_keys(key_id),
+    topic_code text NOT NULL,
+    operation text NOT NULL,
+    method text NOT NULL,
+    service_version integer,
+    topic_version integer,
+    status integer NOT NULL,
+    error_code text,
+    duration_ms bigint NOT NULL,
+    called_at timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_key_time
+    ON rulehub_api_key_calls (key_id, called_at DESC, request_id DESC);
 
 CREATE TABLE IF NOT EXISTS rulehub_token_lookup (
     digest text PRIMARY KEY,
@@ -72,6 +111,26 @@ CREATE TABLE IF NOT EXISTS rulehub_connection_credentials (
     source_id text NOT NULL,
     sealed_password bytea NOT NULL,
     PRIMARY KEY (tenant_id, source_id)
+);
+
+CREATE TABLE IF NOT EXISTS rulehub_topic_attachments (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    topic_code text NOT NULL,
+    attachment_id text NOT NULL,
+    content bytea NOT NULL,
+    PRIMARY KEY (tenant_id, topic_code, attachment_id)
+);
+
+CREATE TABLE IF NOT EXISTS rulehub_scene_effect_cards (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    scene_code text NOT NULL,
+    scene_version integer NOT NULL CHECK (scene_version >= 0),
+    dataset_id text NOT NULL,
+    config_hash text NOT NULL,
+    scope_hash text NOT NULL,
+    card jsonb NOT NULL CHECK (jsonb_typeof(card) = 'object'),
+    saved_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, scene_code, scene_version, config_hash, dataset_id, scope_hash)
 );
 
 DO $$

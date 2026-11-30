@@ -350,32 +350,11 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	resp, err := p.get(ctx, cfg, credentials, target)
 	if err != nil {
-		return ErrConnectionFailed
-	}
-	req.Header.Set("Accept", "application/json")
-	for name, value := range credentials.Headers {
-		req.Header.Set(name, value)
-	}
-	if credentials.Token != "" {
-		value := credentials.Token
-		if cfg.AuthPrefix != "" {
-			value = cfg.AuthPrefix + " " + value
-		}
-		req.Header.Set(cfg.AuthHeader, value)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return ErrConnectionFailed
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ErrResponseStatus
-	}
 	if cfg.RecordsPath != "" {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 		if ctx.Err() != nil {
@@ -391,18 +370,53 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	return nil
 }
 
+func (p *Tester) get(ctx context.Context, cfg Config, credentials Credentials, target *url.URL) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, ErrConnectionFailed
+	}
+	req.Header.Set("Accept", "application/json")
+	for name, value := range credentials.Headers {
+		req.Header.Set(name, value)
+	}
+	if credentials.Token != "" {
+		value := credentials.Token
+		if cfg.AuthPrefix != "" {
+			value = cfg.AuthPrefix + " " + value
+		}
+		req.Header.Set(cfg.AuthHeader, value)
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrConnectionFailed
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, ErrResponseStatus
+	}
+	return resp, nil
+}
+
 func hasRecordArray(data []byte, path string) bool {
 	if !json.Valid(data) {
 		return false
 	}
+	value := resultPath(data, path)
+	return bytes.HasPrefix(bytes.TrimSpace(value), []byte("["))
+}
+
+func resultPath(data json.RawMessage, path string) json.RawMessage {
 	if path != "$" {
 		for part := range strings.SplitSeq(strings.TrimPrefix(path, "$."), ".") {
 			var object map[string]json.RawMessage
 			if err := json.Unmarshal(data, &object); err != nil {
-				return false
+				return nil
 			}
 			data = object[part]
 		}
 	}
-	return bytes.HasPrefix(bytes.TrimSpace(data), []byte("["))
+	return data
 }

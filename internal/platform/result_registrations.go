@@ -10,15 +10,17 @@ import (
 	"time"
 	"unicode"
 
+	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
 type resultRegistration struct {
-	Table         engine.Table             `json:"metadata"`
-	Relation      dbconnection.ResultTable `json:"relation"`
-	Organizations []string                 `json:"organizationIds"`
-	RegisteredAt  time.Time                `json:"registeredAt"`
+	Table         engine.Table                  `json:"metadata"`
+	Relation      dbconnection.ResultTable      `json:"relation"`
+	Organizations []string                      `json:"organizationIds"`
+	RegisteredAt  time.Time                     `json:"registeredAt"`
+	API           *apiconnection.ResultEndpoint `json:"api,omitempty"`
 }
 
 type resultFieldInput struct {
@@ -27,17 +29,19 @@ type resultFieldInput struct {
 }
 
 func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
-	if !rq.admin() {
+	if !rq.ownerMode && !rq.admin() {
 		return nil, 0, denied()
 	}
-	if rq.tenant.Status != "formal" {
+	if !rq.ownerMode && rq.tenant.Status != "formal" {
 		return nil, 0, formalRequired()
 	}
 	switch {
 	case len(parts) == 1 && rq.r.Method == http.MethodGet:
 		items := make([]body, 0, len(rq.tenant.ResultRegistrations))
 		for _, entry := range rq.tenant.ResultRegistrations {
-			items = append(items, s.resultRegistrationView(rq.tenant, entry))
+			if rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
+				items = append(items, s.resultRegistrationView(rq.tenant, entry))
+			}
 		}
 		slices.SortFunc(items, func(a, b body) int { return strings.Compare(a["tableId"].(string), b["tableId"].(string)) })
 		return listing(items), http.StatusOK, nil
@@ -50,7 +54,7 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 		return nil, 0, missing()
 	}
 	entry, ok := rq.tenant.ResultRegistrations[parts[1]]
-	if !ok {
+	if !ok || !rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
 		return nil, 0, missing()
 	}
 	switch {
@@ -58,7 +62,7 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 		return s.resultRegistrationView(rq.tenant, entry), http.StatusOK, nil
 	case len(parts) == 2 && rq.r.Method == http.MethodDelete:
 		return s.deleteLocalResult(rq, entry)
-	case len(parts) >= 3 && parts[2] == "grants":
+	case len(parts) >= 3 && parts[2] == "grants" && rq.admin():
 		return s.resultRegistrationGrants(rq, entry, parts[3:])
 	}
 	return nil, 0, missing()
@@ -66,12 +70,16 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 
 func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration) body {
 	source := t.Sources[entry.Table.SourceID]
-	return body{
+	view := body{
 		"tableId": entry.Table.ID, "sourceId": entry.Table.SourceID, "sourceName": source.Name,
 		"name": entry.Table.Name, "schema": entry.Relation.Schema, "table": entry.Relation.Table,
 		"fields": entry.Table.Fields, "sortKeyFieldIds": entry.Table.SortKeyFieldIDs, "organizationFieldId": entry.Table.OrganizationFieldID,
 		"organizationIds": entry.Organizations, "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
 	}
+	if entry.API != nil {
+		view["api"] = entry.API
+	}
+	return view
 }
 
 func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Config, string, error) {
@@ -83,8 +91,8 @@ func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Co
 	if registration.Disabled {
 		return settings, "", issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
 	}
-	if !dbconnection.LocalResultConnection(settings) {
-		return settings, "", issue(422, "INVALID_CONFIGURATION", "本地结果表登记使用本机 PostgreSQL 连接", "/sourceId")
+	if !s.prober.ResultConnection(settings) {
+		return settings, "", issue(422, "INVALID_CONFIGURATION", "请选择获准用于读取结果表的数据库连接", "/sourceId")
 	}
 	password, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
 	if err != nil {
@@ -107,14 +115,22 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "数据库中的结果表定义已变更，请核对登记", "/table")
 	case errors.Is(err, dbconnection.ErrResultTableScanLimit):
 		return issue(422, "INVALID_CONFIGURATION", "组织范围内的数据超过本地 10000 行查数上限", "/config/dataScope")
+	case errors.Is(err, apiconnection.ErrResultLimit):
+		return issue(422, "INVALID_CONFIGURATION", "接口结果超过支持的记录数、分页数或响应大小", "/config/dataScope")
+	case errors.Is(err, apiconnection.ErrResponseInvalid) || errors.Is(err, apiconnection.ErrInvalidPagination):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
 	default:
-		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果表，请检查数据库连接和只读权限", "")
+		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果，请检查数据源连接和读取权限", "")
 	}
 }
 
 func (s *Server) localResultCatalog(rq *request) (any, int, error) {
 	q := rq.r.URL.Query()
-	settings, password, err := s.localResultCredentials(rq, q.Get("sourceId"))
+	sourceID := q.Get("sourceId")
+	if !rq.canManageSource(rq.tenant.Sources[sourceID]) {
+		return nil, 0, missing()
+	}
+	settings, password, err := s.localResultCredentials(rq, sourceID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -146,12 +162,16 @@ func (s *Server) registerLocalResult(rq *request) (any, int, error) {
 		OrganizationColumn string             `json:"organizationColumn"`
 		Organizations      []string           `json:"organizationIds"`
 		Isolated           bool               `json:"isolated"`
+		API                *apiResultInput    `json:"api"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
-	if !validRelation(input.Relation) {
+	if input.API == nil && !validRelation(input.Relation) {
 		return nil, 0, invalid("请选择完整的模式和结果表", "/table")
+	}
+	if input.API != nil && (input.Schema != "" || input.Table != "") {
+		return nil, 0, invalid("请选择数据库表或接口结果", "/api")
 	}
 	name, err := sourceName(input.Name)
 	if err != nil {
@@ -168,6 +188,12 @@ func (s *Server) registerLocalResult(rq *request) (any, int, error) {
 			return nil, 0, invalid("组织标识须非空且不能重复", "/organizationIds")
 		}
 		orgs = append(orgs, org)
+	}
+	if !rq.canManageSource(rq.tenant.Sources[input.SourceID]) {
+		return nil, 0, missing()
+	}
+	if input.API != nil {
+		return s.registerAPIResult(rq, input.SourceID, name, *input.API, input.Fields, input.OrganizationColumn, orgs)
 	}
 	settings, password, err := s.localResultCredentials(rq, input.SourceID)
 	if err != nil {
@@ -266,7 +292,7 @@ func defaultResultAlias(name string) string {
 func (s *Server) deleteLocalResult(rq *request, entry resultRegistration) (any, int, error) {
 	id := entry.Table.ID
 	if codes := sceneReferencesToTable(rq.tenant.Resources["scenes"], id); len(codes) > 0 {
-		p := issue(409, "DEPENDENCY_CONFLICT", "结果表仍被场景草稿或发布版本引用", "")
+		p := issue(409, "DEPENDENCY_CONFLICT", "结果表仍被分析单元草稿或发布版本引用", "")
 		p.Details = body{"sceneCodes": codes}
 		return nil, 0, p
 	}
@@ -286,7 +312,7 @@ func (s *Server) resultRegistrationGrants(rq *request, entry resultRegistration,
 	if len(parts) == 0 && rq.r.Method == http.MethodGet {
 		items := []body{}
 		appendGrant := func(kind, subject string, grants map[string]grant) {
-			if g, ok := grants[id]; ok {
+			if g, ok := grants[id]; ok && !g.Revoked {
 				items = append(items, body{"subjectType": kind, "subjectId": subject, "organizationIds": g.Organizations,
 					"usableFieldIds": g.Usable, "readableFieldIds": g.Readable})
 			}
@@ -305,7 +331,11 @@ func (s *Server) resultRegistrationGrants(rq *request, entry resultRegistration,
 	var grants map[string]grant
 	switch parts[0] {
 	case "member":
-		if memberRole(rq.tenant, parts[1]) == "" {
+		if rq.ownerMode && rq.r.Method != http.MethodDelete {
+			if err := s.activeUser(rq, parts[1]); err != nil {
+				return nil, 0, err
+			}
+		} else if !rq.ownerMode && memberRole(rq.tenant, parts[1]) == "" {
 			return nil, 0, missing()
 		}
 		grants = rq.tenant.MemberGrants[parts[1]]
@@ -325,6 +355,11 @@ func (s *Server) resultRegistrationGrants(rq *request, entry resultRegistration,
 	default:
 		return nil, 0, missing()
 	}
+	if rq.ownerMode && parts[0] == "member" && rq.r.Method == http.MethodDelete {
+		grants[id] = grant{Revoked: true}
+		rq.audit("data.revoke", id)
+		return body{"tableId": id}, http.StatusOK, nil
+	}
 	return s.dataGrants(rq, []string{id}, grants)
 }
 
@@ -333,10 +368,17 @@ func (s *Server) validateLocalResultAtPublish(rq *request, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(rq.r.Context(), 4*time.Second)
+	datasets := sceneDatasets(cfg)
+	timeout := 4 * time.Second
+	if slices.ContainsFunc(datasets, func(dataset engine.Dataset) bool {
+		return rq.tenant.ResultRegistrations[dataset.TableID].API != nil
+	}) {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(rq.r.Context(), timeout)
 	defer cancel()
 	checked := map[string]bool{}
-	for _, dataset := range sceneDatasets(cfg) {
+	for _, dataset := range datasets {
 		entry, ok := rq.tenant.ResultRegistrations[dataset.TableID]
 		if !ok || checked[dataset.TableID] {
 			continue
@@ -350,6 +392,10 @@ func (s *Server) validateLocalResultAtPublish(rq *request, raw []byte) error {
 }
 
 func (s *Server) validateRegisteredDataset(ctx context.Context, rq *request, entry resultRegistration) error {
+	if entry.API != nil {
+		_, err := s.readAPIResult(ctx, rq, entry, entry.Organizations)
+		return err
+	}
 	settings, password, err := s.localResultCredentials(rq, entry.Table.SourceID)
 	if err != nil {
 		return err

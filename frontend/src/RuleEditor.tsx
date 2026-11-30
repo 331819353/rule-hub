@@ -1,7 +1,7 @@
 import { Trash2 } from 'lucide-react'
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
-import { AddButton, Button, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
+import { AddButton, Button, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
 
 export const operationNames: Record<string, string> = {
   eq: '等于', neq: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于',
@@ -48,7 +48,7 @@ type ConditionContext = {
   allowParameter?: boolean
   loadFieldValues?: FieldValueLoader
 }
-type ConditionProps = ConditionContext & { value: unknown; change: (value: JsonObject | undefined) => void }
+type ConditionProps = ConditionContext & { value: unknown; connectorType?: string; change: (value: JsonObject | undefined) => void }
 type GroupMode = 'all' | 'any'
 const groupConnectors = { all: 'AND', any: 'OR' }
 type ValueSource = 'fieldValue' | 'fixedValue'
@@ -64,7 +64,33 @@ const sqlOperators: Record<string, string | undefined> = {
   isNull: 'IS NULL', isNotNull: 'IS NOT NULL', in: 'IN', notIn: 'NOT IN',
 }
 
-function sqlLiteral(value: unknown, type?: string): string | undefined {
+function validDate(value: string) {
+  if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(value + 'T00:00:00Z')
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+function sqlTimestamp(value: string, connectorType?: string): string | undefined {
+  const parts = /^(\d{4}-\d{2}-\d{2})T((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:[.,](\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
+  if (!parts || !validDate(parts[1])) return undefined
+  const [, day, clock, fraction = '', offset] = parts
+  // Convert the offset without losing fractional seconds to JavaScript's millisecond precision.
+  const instant = new Date(`${day}T${clock}${offset}`)
+  if (!Number.isFinite(instant.getTime())) return undefined
+  const utc = instant.toISOString()
+  if (!validDate(utc.slice(0, 10))) return undefined
+  const mysqlStyle = connectorType === 'mysql' || connectorType === 'starrocks'
+  const digits = fraction.slice(0, mysqlStyle ? 6 : 9).replace(/0+$/, '')
+  const dateTime = utc.slice(0, 19).replace('T', ' ') + (digits ? '.' + digits : '')
+  switch (connectorType) {
+    case 'mysql': return `CAST('${dateTime}' AS DATETIME(6))`
+    case 'starrocks': return `CAST('${dateTime}' AS DATETIME)`
+    case 'postgresql': return `TIMESTAMPTZ '${dateTime}+00:00'`
+    default: return `TIMESTAMP '${dateTime} +00:00'`
+  }
+}
+
+function sqlLiteral(value: unknown, type?: string, connectorType?: string): string | undefined {
   switch (type) {
     case 'integer':
       return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined
@@ -73,14 +99,18 @@ function sqlLiteral(value: unknown, type?: string): string | undefined {
     case 'boolean':
       return typeof value === 'boolean' ? (value ? 'TRUE' : 'FALSE') : undefined
     case 'string':
+      return typeof value === 'string' ? "'" + value.replaceAll("'", "''") + "'" : undefined
     case 'date':
+      if (typeof value !== 'string' || !validDate(value)) return undefined
+      return connectorType === 'mysql' || connectorType === 'starrocks' ? `CAST('${value}' AS DATE)` : `DATE '${value}'`
     case 'timestamp':
-      if (typeof value === 'string' && (type === 'string' || value !== '')) return "'" + value.replaceAll("'", "''") + "'"
+      return typeof value === 'string' ? sqlTimestamp(value, connectorType) : undefined
   }
 }
 
-function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'value' | 'fields' | 'bindings'>) {
+function ConditionPreview({ value, fields, bindings, connectorType }: Pick<ConditionProps, 'value' | 'fields' | 'bindings' | 'connectorType'>) {
   const fieldsById = new Map(fields.map(field => [field.fieldId, field]))
+  const quote = connectorType === 'mysql' || connectorType === 'starrocks' ? '`' : '"'
   let incomplete = false
 
   function pending() {
@@ -89,7 +119,7 @@ function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'val
   }
 
   function identifier(field?: Field) {
-    return field ? '"' + (field.columnName || field.fieldId).replaceAll('"', '""') + '"' : pending()
+    return field ? quote + (field.columnName || field.fieldId).replaceAll(quote, quote + quote) + quote : pending()
   }
 
   function expression(condition: JsonObject, depth: number): string {
@@ -109,7 +139,7 @@ function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'val
     const prefix = left + ' ' + sqlOperators[operator]
     if (emptyOperator(operator)) return prefix
     if (membershipOperator(operator)) {
-      const values = arrayValue<unknown>(condition.value).map(item => sqlLiteral(item, field?.type) ?? pending())
+      const values = arrayValue<unknown>(condition.value).map(item => sqlLiteral(item, field?.type, connectorType) ?? pending())
       return prefix + ' (' + (values.length ? values.join(', ') : pending()) + ')'
     }
     if (typeof condition.rightFieldId === 'string') return prefix + ' ' + identifier(fieldsById.get(condition.rightFieldId))
@@ -118,7 +148,7 @@ function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'val
       const bound = parameter && bindings.some(binding => binding.name === parameter && binding.fieldId === field?.fieldId)
       return prefix + ' ' + (bound ? ':' + parameter : pending())
     }
-    return prefix + ' ' + (sqlLiteral(condition.value, field?.type) ?? pending())
+    return prefix + ' ' + (sqlLiteral(condition.value, field?.type, connectorType) ?? pending())
   }
 
   const statement = 'WHERE ' + expression(objectValue(value), 0)
@@ -129,7 +159,7 @@ function ConditionPreview({ value, fields, bindings }: Pick<ConditionProps, 'val
   </section>
 }
 
-export function ConditionEditor({ value, change, ...context }: ConditionProps) {
+export function ConditionEditor({ value, change, connectorType, ...context }: ConditionProps) {
   const config = objectValue(value)
   const group = groupOperator(config)
   const mode = group ?? 'all'
@@ -147,7 +177,9 @@ export function ConditionEditor({ value, change, ...context }: ConditionProps) {
     </div>
     <ConditionRows {...context} rows={rows} mode={mode} change={update}
       changeMode={next => change({ [next]: rows })} />
-    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} />}
+    {!rows.length && (context.readOnly || !context.fields.length) && <p className="condition-empty muted">{context.readOnly
+      ? '没有已配置的筛选条件。' : '选择包含字段的结果表后可添加筛选条件。'}</p>}
+    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} connectorType={connectorType} />}
   </section>
 }
 
@@ -209,7 +241,7 @@ function ConditionRows({ rows, mode, change, changeMode, nested = false, ...cont
         </div>
       </Fragment>
     })}
-    {!context.readOnly && context.fields.length > 0 && <div className="actions condition-actions">
+    {!context.readOnly && context.fields.length > 0 && <div className="control-row condition-actions">
       <AddButton onClick={() => change([...rows, newCondition()])}>{nested ? '添加组内条件' : '添加条件'}</AddButton>
       <AddButton onClick={() => change([...rows, { all: [newCondition()] }])}>{nested ? '添加子分组' : '添加分组'}</AddButton>
     </div>}
@@ -306,8 +338,25 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
       : <TypedValue label={label} chevron type={field.type} value={value} readOnly={readOnly} change={update} />
   }
 
+  let comparison: ReactNode
+  if (takesValue && !field) {
+    comparison = <Select label="比较值" chevron disabled><option>请先选择筛选字段</option></Select>
+  } else if (takesValue && rightField) {
+    comparison = <FieldSelect label="比较字段" chevron value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
+      change={rightFieldId => change({ ...base, rightFieldId })} />
+  } else if (takesValue && hasParameter) {
+    comparison = <Select label="比较参数" chevron value={textValue(config.parameter)} disabled={readOnly}
+      onChange={event => change({ ...base, parameter: event.target.value })}>
+      <option value="">请选择</option>
+      {!!config.parameter && !bindingChoices.some(binding => binding.name === config.parameter) && <option value={textValue(config.parameter)}>当前参数不可用</option>}
+      {bindingChoices.map(binding => <option key={textValue(binding.name)} value={textValue(binding.name)}>{textValue(binding.name)}</option>)}
+    </Select>
+  } else if (takesValue && !membership) {
+    comparison = operand('比较值', config.value, setValue)
+  }
+
   return <div className="fields condition-leaf">
-    <div className="condition-controls">
+    <div className="field-grid condition-controls">
       <FieldSelect label="筛选字段" chevron placeholder="选择字段" value={textValue(config.fieldId)} fields={fields} readOnly={readOnly} change={fieldId => {
         const nextField = fields.find(item => item.fieldId === fieldId)
         const nextOperator = operators(nextField).includes(operator) ? operator : nextField?.type === 'stringList' ? 'isNull' : 'eq'
@@ -323,32 +372,24 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
         <option value="field" disabled={membership || (!comparisonFields.length && !rightField)}>字段</option>
         {(bindingChoices.length > 0 || hasParameter) && <option value="parameter">已绑定参数</option>}
       </Select>}
+      {comparison}
     </div>
-    {takesValue && !field && <Select label="比较值" chevron disabled><option>请先选择筛选字段</option></Select>}
-    {takesValue && field && rightField && <FieldSelect label="比较字段" chevron value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
-      change={rightFieldId => change({ ...base, rightFieldId })} />}
-    {takesValue && field && hasParameter && <Select label="比较参数" chevron value={textValue(config.parameter)} disabled={readOnly}
-      onChange={event => change({ ...base, parameter: event.target.value })}>
-      <option value="">请选择</option>
-      {!!config.parameter && !bindingChoices.some(binding => binding.name === config.parameter) && <option value={textValue(config.parameter)}>当前参数不可用</option>}
-      {bindingChoices.map(binding => <option key={textValue(binding.name)} value={textValue(binding.name)}>{textValue(binding.name)}</option>)}
-    </Select>}
     {takesValue && field && !rightField && !hasParameter && <>
       {candidate && !readOnly && <>
         {fieldValues.loading && <Loading label="正在读取字段值" />}
         <ErrorNotice error={fieldValues.error} retry={fieldValues.retry} />
-        {!fieldValues.loading && !fieldValues.error && !fieldValues.choices.length && <p className="muted">当前没有可选字段值。可切换到固定值。</p>}
+        {!fieldValues.loading && !fieldValues.error && !fieldValues.choices.length && <Guidance>当前没有可选字段值。可切换到固定值。</Guidance>}
       </>}
-      {membership ? <div className="card-stack">
-        {list.map((entry, index) => <div className="actions condition-list-item" key={index}>
+      {membership && <div className="fields">
+        {list.map((entry, index) => <div className="inline-field-actions" key={index}>
           {operand((candidate ? '字段值 ' : '固定值 ') + (index + 1), entry, value => setValue(list.map((item, position) => position === index ? value : item)))}
           {!readOnly && <RemoveButton name={'移除值 ' + (index + 1)} onClick={() => setValue(list.filter((_, position) => position !== index))} />}
         </div>)}
-        {!readOnly && (!candidate || nextCandidate !== undefined) && <AddButton onClick={() => {
+        {!readOnly && (!candidate || nextCandidate !== undefined) && <div className="control-row"><AddButton onClick={() => {
           const initial = candidate ? nextCandidate : field.type === 'boolean' ? true : field.type === 'integer' ? 0 : ''
           setValue([...list, initial])
-        }}>添加比较值</AddButton>}
-      </div> : operand('比较值', config.value, setValue)}
+        }}>添加比较值</AddButton></div>}
+      </div>}
     </>}
   </div>
 }
@@ -373,7 +414,7 @@ export function ActionEditor({ value, fields, derived, style, change, readOnly }
     : [['dropRow', '移除该行'], ['setField', '设置派生字段'], ['classify', '分类'], ['appendTag', '追加标签']]
   const targets = style ? fields : derived.filter(field => type === 'classify' ? !!field.allowedValues?.length : type === 'appendTag' ? field.type === 'stringList' : true)
   const target = derived.find(field => field.fieldId === action.fieldId)
-  return <div className="fields">
+  return <div className="field-grid">
     <Select label="动作类型" value={type} disabled={readOnly} onChange={e => {
       change(style ? { type: e.target.value, style: { highlight: 'warning' } } : { type: e.target.value })
     }}><option value="">请选择</option>{actions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</Select>
@@ -424,7 +465,7 @@ export function ParameterEditor({ value, fields, scopeKey, change, readOnly }: {
   return <div className="fields">
     <div className="inline-heading"><h3>{fields ? '业务参数绑定' : '对外参数声明'}</h3>
       {!readOnly && <AddButton onClick={() => change([...entries, { name: '', type: 'string', required: false, ...(fields ? { fieldId: '', operator: 'eq' } : {}) }])}>添加参数</AddButton>}</div>
-    {entries.map((entry, index) => {
+    {entries.length > 0 && <div className="adaptive-grid service-parameter-grid">{entries.map((entry, index) => {
       const update = (next: JsonObject) => change(entries.map((item, i) => index === i ? next : item))
       const field = fields?.find(field => field.fieldId === entry.fieldId)
       const type = textValue(entry.type) || 'string'
@@ -433,45 +474,45 @@ export function ParameterEditor({ value, fields, scopeKey, change, readOnly }: {
       return <div key={index} className="editor-item">
         <div className="inline-heading"><h4>{textValue(entry.name) || '参数 ' + (index + 1)}</h4>
           {!readOnly && <RemoveButton name="删除参数" onClick={() => change(entries.filter((_, i) => i !== index))} />}</div>
-        <div className="field-grid">
+        <div className="field-grid service-parameter-fields">
           <TextInput label="参数名称" value={textValue(entry.name)} readOnly={readOnly} onChange={e => update({ ...entry, name: e.target.value })} />
           <Select label="参数类型" value={type} disabled={readOnly} onChange={e => update({ ...entry, type: e.target.value, default: undefined, min: undefined, max: undefined, enum: undefined })}>
             {dataTypes.filter(([id]) => id !== 'stringList').map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </Select>
-        </div>
-        {fields && <div className="field-grid">
-          <FieldSelect label="绑定字段" value={textValue(entry.fieldId)} fields={fields} readOnly={readOnly}
-            change={fieldId => update({ ...entry, fieldId, operator: 'eq' })} />
-          <Select label="绑定运算" value={textValue(entry.operator)} disabled={readOnly}
-            onChange={e => update({ ...entry, operator: e.target.value })}>
-            {operators(field).filter(parameterOperator).map(value => <option key={value} value={value}>{operationNames[value]}</option>)}
-          </Select>
-          {(field?.type === 'timestamp' && type === 'date' || !!entry.transform) && <Select label="转换方式" value={textValue(entry.transform)} disabled={readOnly}
-            onChange={e => update({ ...entry, transform: e.target.value || undefined })}>
-            <option value="">原值</option><option value="dateStartOfDay">业务日零点</option>
-          </Select>}
-        </div>}
-        <label className="check"><input type="checkbox" checked={entry.required === true} disabled={readOnly}
-          onChange={e => update({ ...entry, required: e.target.checked })} />必填参数</label>
-        <div className="field-grid">
+          {fields && <>
+            <FieldSelect label="绑定字段" value={textValue(entry.fieldId)} fields={fields} readOnly={readOnly}
+              change={fieldId => update({ ...entry, fieldId, operator: 'eq' })} />
+            <Select label="绑定运算" value={textValue(entry.operator)} disabled={readOnly}
+              onChange={e => update({ ...entry, operator: e.target.value })}>
+              {operators(field).filter(parameterOperator).map(value => <option key={value} value={value}>{operationNames[value]}</option>)}
+            </Select>
+            {(field?.type === 'timestamp' && type === 'date' || !!entry.transform) && <Select label="转换方式" value={textValue(entry.transform)} disabled={readOnly}
+              onChange={e => update({ ...entry, transform: e.target.value || undefined })}>
+              <option value="">原值</option><option value="dateStartOfDay">业务日零点</option>
+            </Select>}
+          </>}
           <TypedValue label="默认值" type={type} value={entry.default} readOnly={readOnly} change={value => update({ ...entry, default: value === '' ? undefined : value })} />
           {ordered && <>
             <TypedValue label="下限" type={type} value={entry.min} readOnly={readOnly} change={value => update({ ...entry, min: value === '' ? undefined : value })} />
             <TypedValue label="上限" type={type} value={entry.max} readOnly={readOnly} change={value => update({ ...entry, max: value === '' ? undefined : value })} />
           </>}
+          {scopeKey && <TextInput label={scopeKey === 'sceneCodes' ? '适用分析单元编码' : '适用主题内单元编码'} hint="多个编码用逗号分隔，留空适用全部"
+            value={arrayValue<string>(entry[scopeKey]).join(',')} readOnly={readOnly}
+            onChange={e => update({ ...entry, [scopeKey]: e.target.value.split(',') })}
+            onBlur={e => update({ ...entry, [scopeKey]: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
         </div>
-        {enumeration.map((value, i) => <div className="actions" key={i}>
+        <div className="control-row service-parameter-actions">
+          <label className="check"><input type="checkbox" checked={entry.required === true} disabled={readOnly}
+            onChange={e => update({ ...entry, required: e.target.checked })} />必填参数</label>
+          {!readOnly && <AddButton onClick={() => update({ ...entry, enum: [...enumeration, type === 'integer' ? 0 : type === 'boolean' ? true : ''] })}>添加枚举值</AddButton>}
+        </div>
+        {enumeration.map((value, i) => <div className="inline-field-actions" key={i}>
           <TypedValue label={'枚举值 ' + (i + 1)} type={type} value={value} readOnly={readOnly}
             change={value => update({ ...entry, enum: enumeration.map((old, k) => k === i ? value : old) })} />
           {!readOnly && <RemoveButton name="移除枚举值" onClick={() => update({ ...entry, enum: enumeration.filter((_, k) => k !== i) })} />}
         </div>)}
-        {!readOnly && <AddButton onClick={() => update({ ...entry, enum: [...enumeration, type === 'integer' ? 0 : type === 'boolean' ? true : ''] })}>添加枚举值</AddButton>}
-        {scopeKey && <TextInput label={scopeKey === 'sceneCodes' ? '适用场景编码' : '适用章节编码'} hint="多个编码用逗号分隔，留空适用全部"
-          value={arrayValue<string>(entry[scopeKey]).join(',')} readOnly={readOnly}
-          onChange={e => update({ ...entry, [scopeKey]: e.target.value.split(',') })}
-          onBlur={e => update({ ...entry, [scopeKey]: e.target.value.split(',').map(item => item.trim()).filter(Boolean) })} />}
       </div>
-    })}
+    })}</div>}
   </div>
 }
 
@@ -513,15 +554,15 @@ export function ConstraintEditor({ value, parameters, change, readOnly }: {
   return <div className="fields">
     <div className="inline-heading"><h3>参数间约束</h3>{!readOnly && names.length > 1 &&
       <AddButton onClick={() => change([...rules, { left: names[0], operator: 'lt', right: names[1] }])}>添加约束</AddButton>}</div>
-    {rules.map((constraint, index) => <div key={index} className="editor-item">
-      <div className="field-grid">{(['left', 'right'] as const).map((side, i) => {
+    {rules.map((constraint, index) => <div key={index} className="editor-item constraint-row">
+      {(['left', 'right'] as const).map((side, i) => {
         const current = textValue(constraint[side])
         return <Select key={side} label={i === 0 ? '较小的参数' : '较大的参数'} value={current} disabled={readOnly}
           onChange={e => change(rules.map((rule,k) => index === k ? { ...rule, [side]: e.target.value } : rule))}>
           <option value="">请选择</option>{current && !names.includes(current) && <option value={current}>{current}（当前不可用）</option>}
           {names.map((name, i) => <option key={i} value={name}>{name}</option>)}
         </Select>
-      })}</div>
+      })}
       {!readOnly && <RemoveButton name="删除参数约束" onClick={() => change(rules.filter((_, i) => i !== index))} />}
     </div>)}
   </div>

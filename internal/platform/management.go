@@ -16,10 +16,16 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		view := versionView(o, v)
 		if !s.canViewConfig(rq, kind, v.Config) {
 			view["config"] = body{"name": nameOf(v.Config)}
+			delete(view, "rulePackage")
 		} else {
+			if kind == ruleConfigurations {
+				if effective, err := effectiveRuleConfig(rq.tenant, v.Config); err == nil {
+					view["config"] = effective
+				}
+			}
 			visible := []reference{}
 			for _, ref := range references(kind, v.Config) {
-				if rq.objectAccess(rq.tenant.Resources[ref.Kind][ref.Code]) != "" {
+				if rq.canAccessReference(ref) {
 					visible = append(visible, ref)
 				}
 			}
@@ -54,6 +60,13 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			}
 			if !s.canViewConfig(rq, kind, cfg) {
 				return nil, 0, denied()
+			}
+			if kind == ruleConfigurations {
+				effective, err := effectiveRuleConfig(rq.tenant, cfg)
+				if err != nil {
+					return nil, 0, err
+				}
+				cfg = effective
 			}
 			values = append(values, cfg)
 		}
@@ -97,6 +110,9 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 	if len(parts) == 1 && method == http.MethodGet {
 		return safeView(v), 200, nil
 	}
+	if len(parts) == 2 && parts[1] == "switch" && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
+		return s.switchVersion(rq, kind, o, v)
+	}
 	if len(parts) != 2 || method != http.MethodPost {
 		return nil, 0, missing()
 	}
@@ -115,17 +131,37 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, 0, err
 		}
-		if !input.Apply {
-			return body{"config": v.Config, "draftRevision": o.DraftRevision, "restoredFromVersion": v.Version, "issues": s.diagnostics(rq, kind, v.Config)}, 200, nil
+		config := v.Config
+		if kind == ruleConfigurations {
+			var err error
+			config, err = effectiveRuleConfig(rq.tenant, config)
+			if err != nil {
+				return nil, 0, err
+			}
 		}
-		o.Config, o.RestoredFrom = v.Config, &v.Version
+		if kind == "topics" {
+			var err error
+			config, err = topicDraftConfig(config)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if !input.Apply {
+			return body{"config": config, "draftRevision": o.DraftRevision, "restoredFromVersion": v.Version, "issues": s.diagnostics(rq, kind, config)}, 200, nil
+		}
+		if kind == "topics" {
+			if err := pruneTopicAttachments(rq, o, v.Config); err != nil {
+				return nil, 0, err
+			}
+		}
+		o.Config, o.RestoredFrom = config, &v.Version
 		o.DraftRevision++
 		rq.audit(objectTypes[kind]+".restore", o.Code)
 		view := s.objectView(rq, kind, o)
 		view["restoredFromVersion"] = v.Version
 		return view, 200, nil
 	case "retire":
-		if !rq.admin() {
+		if !rq.canManageObject(kind, o) {
 			return nil, 0, denied()
 		}
 		if o.CurrentVersion != nil && *o.CurrentVersion == num {
@@ -133,7 +169,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		}
 		for candidateKind, objects := range rq.tenant.Resources {
 			for _, candidate := range objects {
-				if candidate.Disabled || candidate.DeletedAt != nil {
+				if candidate.Disabled || candidate.DeletedAt != nil || (kind == "topics" && candidate.ManagedTopic == o.Code) {
 					continue
 				}
 				for _, published := range candidate.Versions {
@@ -144,6 +180,16 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			}
 		}
 		v.Retired = true
+		if kind == "topics" {
+			for _, outputKind := range topicOutputKinds {
+				if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
+					if release := generated.Versions[num]; release != nil {
+						release.Retired = true
+					}
+				}
+			}
+		}
+		rq.tenant.ReleaseRevision++
 		rq.audit(objectTypes[kind]+".retire", o.Code)
 		return safeView(v), 200, nil
 	}
@@ -192,134 +238,13 @@ func (s *Server) objectGrants(rq *request, kind string, o *object, parts []strin
 	return nil, 0, missing()
 }
 
-func (s *Server) members(rq *request, parts []string) (any, int, error) {
-	if !rq.admin() {
-		return nil, 0, denied()
-	}
-	memberView := func(user string) body {
-		status := "active"
-		if rq.tenant.MemberDisabled[user] {
-			status = "disabled"
-		}
-		return body{"userId": user, "role": rq.tenant.Members[user], "status": status}
-	}
-	if len(parts) == 1 && rq.r.Method == http.MethodGet {
-		items := []body{}
-		query := rq.r.URL.Query()
-		for user := range rq.tenant.Members {
-			member := memberView(user)
-			if (query.Has("role") && member["role"] != query.Get("role")) ||
-				(query.Has("status") && member["status"] != query.Get("status")) {
-				continue
-			}
-			items = append(items, member)
-		}
-		slices.SortFunc(items, func(a, b body) int { return strings.Compare(a["userId"].(string), b["userId"].(string)) })
-		return listing(items), 200, nil
-	}
-	if len(parts) < 2 || rq.tenant.Members[parts[1]] == "" {
-		return nil, 0, missing()
-	}
-	user := parts[1]
-	if len(parts) == 2 {
-		switch rq.r.Method {
-		case http.MethodGet:
-			return memberView(user), 200, nil
-		case http.MethodPatch, http.MethodDelete:
-			reply, err := s.changeMember(rq, user)
-			if err != nil {
-				return nil, 0, err
-			}
-			if rq.r.Method == http.MethodDelete {
-				return reply, 200, nil
-			}
-			return memberView(user), 200, nil
-		}
-	}
-	if len(parts) >= 3 && parts[2] == "data-grants" {
-		grants := rq.tenant.MemberGrants[user]
-		if grants == nil {
-			grants = map[string]grant{}
-			rq.tenant.MemberGrants[user] = grants
-		}
-		return s.dataGrants(rq, parts[3:], grants)
-	}
-	return nil, 0, missing()
-}
-
-func (s *Server) changeMember(rq *request, user string) (body, error) {
-	t := rq.tenant
-	role, disabled := t.Members[user], t.MemberDisabled[user]
-	remove := rq.r.Method == http.MethodDelete
-	if !remove {
-		var input struct {
-			Role   *string `json:"role"`
-			Status *string `json:"status"`
-		}
-		if err := rq.decode(&input); err != nil {
-			return nil, err
-		}
-		if input.Role != nil {
-			if !validRole(*input.Role) {
-				return nil, invalid("请选择有效的成员角色", "/role")
-			}
-			role = *input.Role
-		}
-		if input.Status != nil {
-			if !includes([]string{"active", "disabled"}, *input.Status) {
-				return nil, invalid("请选择有效的成员状态", "/status")
-			}
-			disabled = *input.Status == "disabled"
-		}
-		if !disabled && role == "tenant_admin" {
-			if err := s.activeUser(rq, user); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if memberRole(t, user) == "tenant_admin" && (remove || disabled || role != "tenant_admin") {
-		candidates := []string{}
-		for other := range t.Members {
-			if other != user && memberRole(t, other) == "tenant_admin" {
-				candidates = append(candidates, other)
-			}
-		}
-		var hasAdmin bool
-		if err := rq.tx.QueryRow(rq.r.Context(), "SELECT EXISTS (SELECT 1 FROM rulehub_local_identities WHERE user_id=ANY($1) AND NOT disabled)", candidates).Scan(&hasAdmin); err != nil {
-			return nil, err
-		}
-		if !hasAdmin {
-			return nil, issue(409, "LAST_ADMIN_REQUIRED", "租户须保留至少一名有效管理员", "")
-		}
-	}
-	if remove {
-		delete(t.Members, user)
-		delete(t.MemberDisabled, user)
-		delete(t.MemberGrants, user)
-		for _, objects := range t.Resources {
-			for _, obj := range objects {
-				delete(obj.Grants, user)
-			}
-		}
-		rq.audit("member.remove", user)
-		return body{"userId": user}, nil
-	}
-	if t.MemberDisabled == nil {
-		t.MemberDisabled = make(map[string]bool)
-	}
-	t.Members[user] = role
-	t.MemberDisabled[user] = disabled
-	rq.audit("member.edit", user)
-	return body{"userId": user}, nil
-}
-
 func callerView(c *caller) body { return body{"callerId": c.ID, "name": c.Name, "status": c.Status} }
 
 func (s *Server) callers(rq *request, parts []string) (any, int, error) {
 	if !rq.admin() {
 		return nil, 0, denied()
 	}
-	if rq.tenant.Status != "formal" {
+	if rq.tenant.Status != "formal" && !rq.ownerMode {
 		return nil, 0, formalRequired()
 	}
 	method := rq.r.Method
@@ -491,11 +416,12 @@ func (s *Server) serviceGrants(rq *request, c *caller, parts []string) (any, int
 		items := []body{}
 		for key, versions := range c.Services {
 			serviceType, serviceCode, _ := strings.Cut(key, "/")
-			items = append(items, body{"serviceType": serviceType, "serviceCode": serviceCode, "allowedVersions": versions})
+			items = append(items, body{"serviceType": serviceType, "serviceCode": serviceCode, "allowedVersions": versions,
+				"outputTypes": subscriptionOutputs(c, key, serviceType)})
 		}
 		return listing(items), 200, nil
 	case len(parts) == 2 && (rq.r.Method == http.MethodPut || rq.r.Method == http.MethodDelete):
-		kind := map[string]string{"ruleService": "rule-services", "dataService": "data-services"}[parts[0]]
+		kind := map[string]string{"ruleService": "rule-services", "dataService": "data-services", "conclusionService": "conclusion-services"}[parts[0]]
 		obj := rq.tenant.Resources[kind][parts[1]]
 		if obj == nil || obj.DeletedAt != nil {
 			return nil, 0, missing()
@@ -503,11 +429,13 @@ func (s *Server) serviceGrants(rq *request, c *caller, parts []string) (any, int
 		key := parts[0] + "/" + parts[1]
 		if rq.r.Method == http.MethodDelete {
 			delete(c.Services, key)
+			delete(c.Outputs, key)
 			rq.audit("caller.revokeService", c.ID)
 			return body{"serviceType": parts[0], "serviceCode": parts[1]}, 200, nil
 		}
 		var input struct {
-			AllowedVersions []int `json:"allowedVersions"`
+			AllowedVersions []int           `json:"allowedVersions"`
+			OutputTypes     []serviceOutput `json:"outputTypes"`
 		}
 		if err := rq.decode(&input); err != nil {
 			return nil, 0, err
@@ -522,9 +450,28 @@ func (s *Server) serviceGrants(rq *request, c *caller, parts []string) (any, int
 			}
 			seen[number] = true
 		}
+		if _, exists := c.Services[key]; !exists && input.OutputTypes == nil {
+			input.OutputTypes = availableOutputs(parts[0])
+		}
+		if input.OutputTypes != nil {
+			allowed := availableOutputs(parts[0])
+			if len(input.OutputTypes) == 0 {
+				return nil, 0, invalid("请至少选择一种输出", "/outputTypes")
+			}
+			for i, output := range input.OutputTypes {
+				if !slices.Contains(allowed, output) || slices.Contains(input.OutputTypes[:i], output) {
+					return nil, 0, invalid("输出类型不适用于该服务或出现重复", "/outputTypes")
+				}
+			}
+			if c.Outputs == nil {
+				c.Outputs = map[string][]serviceOutput{}
+			}
+			c.Outputs[key] = input.OutputTypes
+		}
 		c.Services[key] = input.AllowedVersions
 		rq.audit("caller.grantService", c.ID)
-		return body{"serviceType": parts[0], "serviceCode": parts[1], "allowedVersions": input.AllowedVersions}, 200, nil
+		return body{"serviceType": parts[0], "serviceCode": parts[1], "allowedVersions": input.AllowedVersions,
+			"outputTypes": subscriptionOutputs(c, key, parts[0])}, 200, nil
 	}
 	return nil, 0, missing()
 }
@@ -560,7 +507,7 @@ func (s *Server) dataGrants(rq *request, parts []string, grants map[string]grant
 	}
 	outOfScope := denied()
 	outOfScope.Details = body{"reason": "DATA_GRANT_OUT_OF_SCOPE"}
-	if input.Readable == nil || input.Usable == nil || (table.OrganizationFieldID == "") != (len(input.Organizations) == 0) {
+	if input.Revoked || input.Readable == nil || input.Usable == nil || (table.OrganizationFieldID == "") != (len(input.Organizations) == 0) {
 		return nil, 0, outOfScope
 	}
 	var ceiling []string
@@ -602,7 +549,11 @@ func (s *Server) allVersions(rq *request) (any, int, error) {
 			continue
 		}
 		for _, o := range objects {
-			if rq.objectAccess(o) == "" || (params.Has("code") && params.Get("code") != o.Code) {
+			access := rq.objectAccess(o)
+			if kind == ruleConfigurations {
+				access = ruleConfigurationAccess(rq, o.Code)
+			}
+			if access == "" || (params.Has("code") && params.Get("code") != o.Code) {
 				continue
 			}
 			for _, v := range o.Versions {

@@ -32,6 +32,9 @@ func (s *Server) logCall(rq *request, kind, code, callerID string, start time.Ti
 			}
 		}
 	}
+	if checked, ok := result["sourceRowCount"].(int); ok {
+		count = checked
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(rq.r.Context()), time.Second)
 	defer cancel()
 	_, writeErr := s.store.db.Exec(ctx, `
