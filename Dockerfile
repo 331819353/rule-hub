@@ -9,6 +9,7 @@ FROM golang:1.26.1-bookworm AS go-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+COPY docs/ ./docs/
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 ARG RULEHUB_ENABLE_TEST_LOGIN=0

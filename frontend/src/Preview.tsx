@@ -1,5 +1,5 @@
 import { Eraser, Search } from 'lucide-react'
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type PropsWithChildren } from 'react'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react'
 import { APIError, admin, arrayValue, defaultBusinessTimeZone, formatTime, objectValue, textValue, type JsonObject, type SourceTable, type Version } from './api'
 import { sceneDatasetNames, sceneDatasets } from './SceneFields'
 import { isParameterDate, isParameterDecimal, parameterDatasetId, parameterDeclaration, parseParameterInteger, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
@@ -204,6 +204,7 @@ export type PreviewSettings = {
 }
 
 type PreviewProps = {
+  assistantPreview?: React.RefObject<import('./assistantBinding').PreviewTool | undefined>
   path: string
   csrf: string
   active: boolean
@@ -235,7 +236,7 @@ export function scenePreviewDataset(config: JsonObject | undefined, datasetId?: 
     constraints: legacyRuntime ? arrayValue<JsonObject>(config?.parameterConstraints) : [] }
 }
 
-export function SceneDataPreview({ path, csrf, active, config, draftRevision, dirty, formInvalid, versions, tables, assets, settings, setSettings }: PreviewProps) {
+export function SceneDataPreview({ assistantPreview, path, csrf, active, config, draftRevision, dirty, formInvalid, versions, tables, assets, settings, setSettings }: PreviewProps) {
   const { values, datasetId, limit } = settings
   const [version, setVersion] = useState('')
   const [refresh, setRefresh] = useState(0)
@@ -289,6 +290,34 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
   const serialized = JSON.stringify({ ...body, sourceRows: true })
   const sourceScope = JSON.stringify([path, version || draftRevision || null, dataset?.datasetId, dataset?.tableId, dataset?.sourceId, configuredZone])
   const queryKey = path + '/preview:' + serialized
+
+  const signature = useRef('')
+  useLayoutEffect(() => {
+    if (!assistantPreview) return
+    const key = JSON.stringify([queryKey,settings,ready,declarations,version]); signature.current=key
+    assistantPreview.current={
+      async run(signal) {
+        if(version) throw Error('当前选择的是发布版，请先将预览来源切回当前表单。')
+        if(!ready) throw Error(params.error || (!dataset?.tableId?'尚未配置可用数据集。':'请先补齐参数、样本上限并修正表单错误。'))
+        const data=await admin<PreviewResult>(path+'/preview',{method:'POST',csrf,signal,body:JSON.parse(serialized)})
+        if(signal.aborted || signature.current!==key) throw Error('预览期间输入或权限发生变化，旧结果已丢弃。')
+        setResult({data,key:queryKey,scope:sourceScope});setFailure(undefined)
+        const parts=data.sections??[data], count=parts.reduce((n,s)=>n+(s.rows?.length??0),0)
+        const limited=parts.some(s=>s.truncated||s.scanLimited)
+        return {rows:count,limited,message:`已只读预览「${datasetNames.get(dataset!.datasetId)||dataset!.datasetId}」：本次样本 ${count} 行（上限 ${limit}）。`+(limited?'结果受限，不代表全部数据。':'')+(count?'请在效果预览核对业务内容，查询成功不代表业务规则已验收。':'请核对筛选条件和数据授权，不能仅据此判断业务数据为空。')}
+      },
+      repair(){
+        const next={...values},fields:string[]=[]
+        for(const p of declarations){const name=textValue(p.name),raw=values[name];if(!raw||p.shape==='list'||p.shape==='range'||Array.isArray(p.enum))continue
+          const norm=raw.normalize('NFKC').trim();let value=raw
+          if(p.type==='date'){const match=/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/.exec(norm);if(match){const iso=`${match[1]}-${match[2].padStart(2,'0')}-${match[3].padStart(2,'0')}`;if(isParameterDate(iso)){const fmt=p.inputFormat||'YYYY-MM-DD';value=fmt==='YYYYMMDD'?iso.replaceAll('-',''):fmt==='YYYY/MM/DD'?iso.replaceAll('-','/'):fmt==='YYYY-MM-DD'?iso:raw}}}
+          if(p.type==='integer'&&parseParameterInteger(norm)!==undefined || p.type==='decimal'&&isParameterDecimal(norm))value=norm
+          if(value!==raw){fields.push(parameterLabel(p));next[name]=value}
+        }
+        return fields.length?{summary:'只规范以下预览参数的格式（不改变日期或数值）：'+fields.join('、'),apply:()=>{if(signature.current!==key)return false;setSettings({...settings,values:next});return true}}:undefined
+      }
+    };return()=>{signature.current='';assistantPreview.current=undefined}
+  })
 
   function queryNow() {
     if (!ready) return
@@ -377,7 +406,7 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
       </div>
     </form>
     {running && <Loading label="正在刷新预览" />}
-    <ErrorNotice error={problem} retry={ready ? queryNow : undefined} />
+    <ErrorNotice operation="查询分析单元预览" error={problem} readOnlyRetry retry={ready ? queryNow : undefined} />
     {shown ? <div className="preview-results">
       <div className="preview-summary">
         <Badge tone={previous ? 'warning' : 'primary'}>{previous ? '上次成功结果' : describeSource(shown.source)}</Badge>

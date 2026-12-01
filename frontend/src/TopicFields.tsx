@@ -5,7 +5,7 @@ import type { PublishedResource } from './ConfigFields'
 import { DesignMarkdown } from './DesignMarkdown'
 import { PublishedRulePreview } from './EffectResult'
 import { RuleSummary } from './RuleSummary'
-import { topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
+import { newTopicSection, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
 import { Badge, Button, Card, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, SearchInput, TextArea, TextInput } from './ui'
 
 type EditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
@@ -107,13 +107,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
 
   function add(units: PublishedResource[]) {
     if (readOnly || !units.length) return
-    change({ ...config, sections: [...sections, ...units.map(unit => ({
-      sectionCode: 'section_' + crypto.randomUUID().slice(0, 8),
-      title: textValue(unit.config?.name).trim() || '未命名分析单元',
-      sceneCode: unit.code,
-      sceneVersion: unit.version,
-      ruleConfiguration: true,
-    }))] })
+    change({ ...config, sections: [...sections, ...units.map(newTopicSection)] })
     dialog.current?.close()
   }
 

@@ -7,7 +7,7 @@ import { AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, 
 const comparisons = { eq: '等于', neq: '不等于', gte: '大于等于', gt: '大于', lte: '小于等于', lt: '小于' }
 const bindingComparisons: Record<string, string> = { ...comparisons, in: '属于清单（多选）', notIn: '不属于清单（多选）', between: '落在区间内' }
 
-function bindingOperators(asset: ParameterAsset, fieldType: string) {
+export function bindingOperators(asset: ParameterAsset, fieldType: string) {
   if (asset.shape === 'list') return ['in', 'notIn']
   if (asset.shape === 'range') return ['between']
   if (asset.type === 'string' && fieldType === 'string') return ['eq', 'neq', 'in', 'notIn']
@@ -19,7 +19,7 @@ function fieldName(field: Field) {
   return field.label || field.alias || field.columnName || field.fieldId
 }
 
-function supportsField(asset: ParameterAsset, fieldType: string) {
+export function supportsField(asset: ParameterAsset, fieldType: string) {
   if (!Object.hasOwn(parameterTypes, fieldType)) return false
   if (asset.shape === 'range' && !rangeParameterTypes.includes(fieldType) && !(asset.type === 'date' && fieldType === 'string')) return false
   switch (asset.type) {

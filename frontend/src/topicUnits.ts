@@ -4,6 +4,12 @@ import type { useLoad } from './ui'
 
 export type UnitVersions = ReturnType<typeof useLoad<PublishedResource[]>>
 
+export function newTopicSection(unit: PublishedResource): JsonObject {
+  return { sectionCode: 'section_' + crypto.randomUUID().slice(0, 8),
+    title: textValue(unit.config?.name).trim() || '未命名分析单元',
+    sceneCode: unit.code, sceneVersion: unit.version, ruleConfiguration: true }
+}
+
 export function topicUnitName(section: JsonObject, index: number) {
   return textValue(section.title).trim() || textValue(section.sceneCode) || '单元 ' + (index + 1)
 }

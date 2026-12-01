@@ -665,14 +665,16 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 ## 页面助手
 
-已保存的分析单元、规则配置、分析主题提供只读页面助手。上下文以服务端已保存的配置和当前账号权限为依据。新建表单及未保存的浏览器编辑可在保存后查询。数据源凭据、物理连接、业务样本不进入本功能。
+项目问答使用 `kind: "project"`、空 `resourceCode` 和无 `draftRevision` 的上下文；已保存对象的上下文以服务端配置和当前账号权限为依据。助手接口不保存表单。数据源凭据、物理连接、业务样本不进入本功能。
 
 | 操作 | 请求和返回 |
 | --- | --- |
 | 打开对象页面 | `POST /api/v1/admin/records/{scope}/assistant/contexts`，传 `pageInstanceId`、`page:{kind,mode,resourceCode}` 和 `draftRevision`。返回 `contextId`、页名、可问项目和只读能力 `explain`。 |
 | 回答页面问题 | `POST …/contexts/{contextId}/runs`，请求为 `{"prompt":"当前配置包含哪些内容？"}`。SSE 事件顺序为 `started`、`text` 和 `done`。文本事件含 `source`、`delta` 和上下文标识。 |
 
-上下文绑定租户、会话、用户和打开的对象，有效期 30 分钟。每次回答都检查资源、配置及当前修订的读取权限。版本、数据集、规则数量和主题输出等说明从当前服务端状态生成。快捷问题可直接答复。开放问题可由 Pi 从服务端提供的事实中选择依据，服务端按返回的标识输出已有说明；模型不可用时返回页面配置摘要。模型没有读取其他页面、生成变更或保存草稿的工具。
+客户端可向 `POST …/assistant/events` 提交当前工作区助手事件，沿用会话、CSRF 与幂等机制。`task` 为 `at_` 加 32 位小写十六进制，`tool`、`phase` 与可选 `fields` 均为枚举。只读复验可报告样本行数 `rows`、限制标记 `limited`。不传字段值、样本或对话原文。授权人员可通过审计接口按任务标识 `object` 查询；`assistant.client.*` 表示客户端报告，不能用作已保存或已发布的证据。
+
+上下文绑定租户、会话、用户和打开的对象，有效期 30 分钟。每次回答都检查资源、配置及当前修订的读取权限。版本、数据集、规则数量和主题输出等说明从当前服务端状态生成。快捷问题可直接答复。开放问题可由 Pi 根据页面事实与项目文档回答。会话请求可携带当前页面候选 `tools`（`source`、`binding`、`sections`、`fill`、`rule`、`preview`、`repair`）和可选的上一问 `previousQuestion`、最近四轮本页问答 `history`；返回的 `text.intent` 是本轮候选之一或 `ask`，仅用于会话分流，不是执行授权。客户端在当前上下文中补问、核对目录、确认差异，不接受模型指定的任意接口或动作。`fill:true` 请求可携带名称和描述建议（`text.proposal`）。在主题编辑或新建编辑器上下文（`project/create`）中，`topicPlan:true` 请求由 Pi 从问题摘录最多八个不重复的名称或编码；此标志与 `fill:true` 互斥。`text.unitHints` 仅提供检索词，不授予版本访问权。无匹配或模型不可用时可为空。前端只在本地授权目录中解析引用，明确确认后追加到未保存的表单。
 
 ## Agent 主题订阅
 

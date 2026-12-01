@@ -1,4 +1,13 @@
 **
+!docs/
+!docs/knowledge.go
+!docs/product-design.md
+!docs/api-contract.md
+!docs/deployment-guide.md
+!docs/development-guide.md
+!docs/project-architecture.md
+!docs/test-plan.md
+!docs/product-requirements.md
 !go.mod
 !go.sum
 !cmd/

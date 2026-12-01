@@ -381,10 +381,11 @@ func (s *Server) reloadPreviewAccess(rq *request) error {
 	if err != nil {
 		return err
 	}
+	rq.account = account
 	if !rq.canOpenScope(fresh) {
 		return denied()
 	}
-	rq.account, rq.tenant = account, fresh
+	rq.tenant = fresh
 	return nil
 }
 
