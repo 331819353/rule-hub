@@ -15,10 +15,12 @@ func (s *Server) ConfigureIngress(origin, proxies string) error {
 		return nil
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || fixtureLoginEnabled {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || fixtureLoginEnabled {
 		return errors.New("RULEHUB_PUBLIC_ORIGIN requires an HTTPS origin and a build without testlogin")
 	}
-	if s.haierIAM != nil && !strings.EqualFold(s.haierIAM.CallbackURL(), "https://"+u.Host+HaierCallbackPath) {
+	// 允许以子路径发布（如 https://host/rulehub）：回调随之落在前缀／idp/callback。
+	base := "https://" + u.Host + strings.TrimSuffix(u.Path, "/")
+	if s.haierIAM != nil && !strings.EqualFold(s.haierIAM.CallbackURL(), base+HaierCallbackPath) {
 		return errors.New("public IAM redirect URI must match RULEHUB_PUBLIC_ORIGIN/idp/callback")
 	}
 	var peers []netip.Prefix
@@ -61,7 +63,13 @@ func (s *Server) publicRequest(r *http.Request) bool {
 	return false
 }
 
+// 健康探测不携带对外 Host，仅用于判定平台库连通性。
+func (s *Server) healthProbe(r *http.Request) bool { return r.URL.Path == "/healthz" }
+
 func (s *Server) acceptsHost(r *http.Request) bool {
+	if s.healthProbe(r) {
+		return true
+	}
 	if localAddress(r.Host) && (s.publicHost == "" || localAddress(r.RemoteAddr)) {
 		return true
 	}

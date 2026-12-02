@@ -203,6 +203,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rq := &request{w: w, r: r, id: id}
 	w.Header().Set("X-Request-ID", rq.id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// 健康检查只报告平台库连通性，不读取任何业务数据；容器编排按 127.0.0.1 探测，
+	// 因此不套用对外入口的 Host 校验（见 acceptsHost），其余路径仍须匹配 RULEHUB_PUBLIC_ORIGIN。
 	if !s.acceptsHost(r) {
 		rq.fail(denied())
 		return

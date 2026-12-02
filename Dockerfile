@@ -3,10 +3,16 @@ WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
+# 子路径部署：默认根路径；经地址后缀（如 /rulehub/）发布时由构建参数注入。
+ARG RULEHUB_BASE=/
+ENV RULEHUB_BASE=${RULEHUB_BASE}
 RUN npm run build
 
 FROM golang:1.26.1-bookworm AS go-build
 WORKDIR /src
+# 可经 --build-arg 覆盖以适配内网/镜像源
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum ./
 RUN go mod download
 COPY docs/ ./docs/

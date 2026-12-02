@@ -1,5 +1,25 @@
 export const adminPath = '/api/v1/admin'
 
+// 子路径发布时的基址（构建期注入，始终以 / 结尾，默认根路径 /）。
+declare const __RULEHUB_BASE__: string
+export const BASE_PATH: string = typeof __RULEHUB_BASE__ === 'string' ? __RULEHUB_BASE__ : '/'
+
+// 在同源请求路径前加上部署基址；已是绝对 URL 或已含基址时保持不变。
+export function withBase(path: string): string {
+  if (/^[a-z]+:\/\//i.test(path) || path.startsWith('//')) return path
+  if (BASE_PATH === '/') return path
+  return BASE_PATH.replace(/\/$/, '') + (path.startsWith('/') ? path : '/' + path)
+}
+
+// 去掉部署基址，得到应用内部使用的相对路径。
+export function stripBase(pathname: string): string {
+  if (BASE_PATH === '/') return pathname
+  const base = BASE_PATH.replace(/\/$/, '')
+  if (pathname === base) return '/'
+  if (pathname.startsWith(base + '/')) return pathname.slice(base.length)
+  return pathname
+}
+
 export type JsonObject = Record<string, unknown>
 
 export type Issue = {
@@ -33,7 +53,7 @@ function requestResponse(path: string, options: Options, headers = new Headers({
   if (options.csrf) headers.set('X-CSRF-Token', options.csrf)
   if (options.key) headers.set('Idempotency-Key', options.key)
   if (options.token) headers.set('Authorization', 'Bearer ' + options.token)
-  return fetch(path, {
+  return fetch(withBase(path), {
     method: options.method,
     headers,
     credentials: options.token ? 'omit' : 'same-origin',

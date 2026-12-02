@@ -188,7 +188,7 @@ func localHaierIAM(port string) (*haieriam.Client, error) {
 		config.RedirectURI = origin + platform.HaierCallbackPath
 	}
 	callback, err := url.Parse(config.RedirectURI)
-	if err != nil || callback.Path != platform.HaierCallbackPath {
+	if err != nil || !strings.HasSuffix(callback.Path, platform.HaierCallbackPath) {
 		return nil, errors.New("HAIER_IAM_REDIRECT_URI must use the /idp/callback path")
 	}
 	return haieriam.New(config)

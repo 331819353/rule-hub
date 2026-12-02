@@ -1,7 +1,7 @@
 import { ArrowRight, ChevronDown, Database, FileSliders, Layers3, LogOut, Menu, Network, Settings2, UserRound, X } from 'lucide-react'
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, textValue, type ResourceType, type Session, type Version } from './api'
+import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, stripBase, textValue, withBase, type ResourceType, type Session, type Version } from './api'
 import { APIKeys } from './APIKeys'
 import type { PreviewSettings } from './Preview'
 import { NewRuleConfiguration, ResourceEditor, ResourceList, isSceneRuleTab, resourceHref } from './Resources'
@@ -21,7 +21,7 @@ import brandMark from '../favicon.svg'
 import ruleLayers from './assets/rule-layers.jpg'
 
 function locationHref() {
-  return window.location.pathname + window.location.search
+  return stripBase(window.location.pathname) + window.location.search
 }
 
 function decode(segment: string) {
@@ -150,7 +150,7 @@ function App() {
     setDiscardRequest(undefined)
     const method = options.replace ? 'replaceState' : 'pushState'
     const previousPath = new URL(currentHref.current, window.location.origin).pathname
-    window.history[method](null, '', next)
+    window.history[method](null, '', withBase(next))
     currentHref.current = next
     sceneGoal.current=options.sceneGoal
     setSourceDraft(options.sourceDraft)
@@ -180,7 +180,7 @@ function App() {
       if (dirty.current && editorLocation(previous) !== editorLocation(nextRoute)) {
         setDiscardRequest({
           proceed: applyLocation,
-          cancel: () => window.history.pushState(null, '', currentHref.current),
+          cancel: () => window.history.pushState(null, '', withBase(currentHref.current)),
         })
         return
       }
@@ -215,7 +215,7 @@ function App() {
 
   function link(address: string, label: string) {
     const url = new URL(address, window.location.origin)
-    return <a href={address} onClick={event => follow(event, address, editorLocation(url) === editorLocation(route))} aria-current={address === href ? 'page' : undefined}>{label}</a>
+    return <a href={withBase(address)} onClick={event => follow(event, address, editorLocation(url) === editorLocation(route))} aria-current={address === href ? 'page' : undefined}>{label}</a>
   }
 
   async function logout() {
@@ -247,7 +247,7 @@ function App() {
             <p className="muted">登录后管理数据源、规则和发布版本。</p>
           </div>
           {probed.loading && <Loading label="正在检查登录状态" />}
-          {isUnauthorized && <a className="button button-primary login-action" href={adminPath + '/auth/login?returnTo=' + encodeURIComponent(targetPath)}>
+          {isUnauthorized && <a className="button button-primary login-action" href={withBase(adminPath + '/auth/login?returnTo=' + encodeURIComponent(withBase(targetPath)))}>
             使用海尔 IAM 登录<ArrowRight size={17} aria-hidden="true" />
           </a>}
           {!probed.loading && !isUnauthorized && <ErrorNotice error={probed.error} retry={probed.reload} />}
@@ -330,16 +330,16 @@ function App() {
         {available.length > 0 && <p className="sidebar-label">工作区</p>}
         <nav>{available.map(module => {
           const address = '/' + module.key
-          return <a key={module.key} href={address} aria-current={!managementPage && currentModule === module.key ? 'page' : undefined} onClick={event => follow(event, address)}>
+          return <a key={module.key} href={withBase(address)} aria-current={!managementPage && currentModule === module.key ? 'page' : undefined} onClick={event => follow(event, address)}>
             <module.icon size={18} aria-hidden="true" /><span>{module.label}</span>
           </a>
-        })}{managementTabs.length > 0 && <a className="sidebar-management" href={platformHref} aria-current={managementPage ? 'page' : undefined}
+        })}{managementTabs.length > 0 && <a className="sidebar-management" href={withBase(platformHref)} aria-current={managementPage ? 'page' : undefined}
           onClick={event => follow(event, platformHref)}><Settings2 size={18} aria-hidden="true" /><span>平台管理</span></a>}</nav>
       </aside>
       <main tabIndex={-1} id="main-content" className="main-content" inert={menu || undefined}>
         <ErrorNotice error={actionError} />
         {managementPage && managementTabs.length > 0 && <nav className="route-tabs" aria-label="平台管理页签">
-          {managementTabs.map(entry => <a key={entry.key} href={entry.href} onClick={event => follow(event, entry.href)}
+          {managementTabs.map(entry => <a key={entry.key} href={withBase(entry.href)} onClick={event => follow(event, entry.href)}
             aria-current={managementKey === entry.key ? 'page' : undefined}>{entry.label}</a>)}
         </nav>}
         <AssistantDiagnostics.Provider value={diagnostics}>{renderWorkspace()}</AssistantDiagnostics.Provider>
@@ -427,5 +427,5 @@ function VersionIndex({ link }: { link: (href: string, label: string) => ReactNo
 
 const root = document.getElementById('root')
 if (root) createRoot(root).render(<StrictMode>
-  {window.location.pathname.startsWith('/topic-api-docs/') ? <SharedTopicAPIDocument /> : <App />}
+  {stripBase(window.location.pathname).startsWith('/topic-api-docs/') ? <SharedTopicAPIDocument /> : <App />}
 </StrictMode>)

@@ -4,6 +4,8 @@ services:
       context: .
       args:
         RULEHUB_ENABLE_TEST_LOGIN: ${RULEHUB_ENABLE_TEST_LOGIN:-0}
+        RULEHUB_BASE: ${RULEHUB_BASE:-/}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     depends_on:
       postgres:
         condition: service_healthy
@@ -33,7 +35,7 @@ services:
       HAIER_IAM_HOST: ${HAIER_IAM_HOST:-}
       HAIER_IAM_CLIENT_ID: ${HAIER_IAM_CLIENT_ID:-}
       HAIER_IAM_CLIENT_SECRET: ${HAIER_IAM_CLIENT_SECRET:-}
-      HAIER_IAM_REDIRECT_URI: ${HAIER_IAM_REDIRECT_URI:-http://127.0.0.1:${RULEHUB_HTTP_PORT:-8080}/idp/callback}
+      HAIER_IAM_REDIRECT_URI: ${HAIER_IAM_REDIRECT_URI:-http://127.0.0.1:8080/idp/callback}
       HAIER_IAM_ADMIN_ACCOUNT: ${HAIER_IAM_ADMIN_ACCOUNT:-}
       HAIER_IAM_ACCOUNT_PATH: ${HAIER_IAM_ACCOUNT_PATH:-}
     ports:
@@ -68,7 +70,7 @@ services:
       retries: 30
 
   postgres:
-    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    image: docker.io/pgvector/pgvector:0.8.7-pg17-bookworm
     environment:
       POSTGRES_PASSWORD: postgres-local
       POSTGRES_DB: rulehub
@@ -85,7 +87,7 @@ services:
       retries: 30
 
   redis:
-    image: redis:7.4.12-alpine
+    image: docker.io/library/redis:7.4.12-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:${RULEHUB_REDIS_PORT:-56379}:6379"

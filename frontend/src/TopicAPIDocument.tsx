@@ -1,6 +1,6 @@
 import { Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
-import { APIError, admin, external, type JsonObject } from './api'
+import { APIError, admin, external, stripBase, type JsonObject } from './api'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
 type Parameter = {
@@ -201,7 +201,7 @@ export function SharedTopicAPIDocument() {
     return () => window.removeEventListener('hashchange', update)
   }, [])
   const valid = /^[A-Za-z0-9_-]{43}$/.test(token)
-  const result = useLoad(signal => valid ? external<TopicDocument>(window.location.pathname, { token, signal })
+  const result = useLoad(signal => valid ? external<TopicDocument>(stripBase(window.location.pathname), { token, signal })
     : Promise.resolve(undefined), window.location.pathname + '#' + token)
   const unavailable = !valid || result.error instanceof APIError && result.error.status === 404
 

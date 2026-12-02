@@ -1,6 +1,6 @@
 import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
+import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { TopicOutputs } from './TopicOutputs'
@@ -595,7 +595,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
 
   function tabLink([id, name]: EditorTab, className?: string) {
     const target = editorTabHref(id)
-    return <a key={id} href={target} className={className} aria-current={selectedTab === id ? 'page' : undefined} onClick={event => {
+    return <a key={id} href={withBase(target)} className={className} aria-current={selectedTab === id ? 'page' : undefined} onClick={event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       event.preventDefault()
       navigate(target, { force: true })

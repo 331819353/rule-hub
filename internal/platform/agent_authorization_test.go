@@ -76,3 +76,27 @@ func TestPublicIngressPeerAndHostForFrontendAndAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestHealthzIgnoresPublicIngressHostButOtherPathsDoNot(t *testing.T) {
+	s := &Server{publicHost: "aidata-fi.haier.net", trustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.8/32")}}
+	// 容器编排按 127.0.0.1 探测 /healthz，请求不带对外 Host；入口校验不能把它挡成 403。
+	probe := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	probe.Host, probe.RemoteAddr = "127.0.0.1:8080", "127.0.0.1:45212"
+	if !s.healthProbe(probe) {
+		t.Fatal("loopback health probe must not be blocked by the public host policy")
+	}
+	for _, tc := range []struct {
+		host, peer string
+		want       bool
+	}{
+		{"127.0.0.1:8080", "127.0.0.1:45212", true},    // 宿主机开发直连
+		{"127.0.0.1:8080", "198.51.100.5:3000", false}, // 回环 Host 但非回环对端
+		{"aidata-fi.example", "198.51.100.5:3000", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/admin/session", nil)
+		r.Host, r.RemoteAddr = tc.host, tc.peer
+		if s.acceptsHost(r) != tc.want {
+			t.Fatalf("business path %s from %s: ingress decision must be %v", tc.host, tc.peer, tc.want)
+		}
+	}
+}
