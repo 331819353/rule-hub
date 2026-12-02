@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,7 +14,7 @@ import (
 
 func (p sourceInput) apiFieldsProvided() bool {
 	return p.BaseURL != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
-		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.Options != nil
+		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.QueryInputs != nil || p.Options != nil
 }
 
 func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.Config, *string, error) {
@@ -35,7 +37,11 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 		settings.BaseURL, rawQuery = base, &query
 	}
 	settings.AuthType = fieldValue(p.AuthType, settings.AuthType)
+	settings.QueryInputs = fieldValue(p.QueryInputs, settings.QueryInputs)
 	if strings.TrimSpace(settings.AuthType) == "haier_iam" {
+		if p.QueryInputs == nil {
+			settings.QueryInputs = nil
+		}
 		switch {
 		case strings.TrimSpace(fieldValue(p.AuthHeader, "")) != "":
 			return settings, nil, invalid("海尔 IAM 鉴权请求头由用户授权接入处理", "/authHeader")
@@ -89,8 +95,18 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 		return false, err
 	}
 	sameTarget := settings.BaseURL == previous.BaseURL
+	if !sameTarget && input.QueryInputs == nil {
+		settings.QueryInputs = nil
+	}
 	if (!sameTarget || settings.AuthType == "haier_iam") && s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
 		return false, issue(409, "DEPENDENCY_CONFLICT", "此连接已登记接口结果。更换 Base URL 或改用浏览器用户授权时请新建连接", "/baseUrl")
+	}
+	if !slices.Equal(settings.QueryInputs, previous.QueryInputs) {
+		for _, result := range rq.tenant.ResultRegistrations {
+			if result.Table.SourceID == registration.ID && result.API != nil && settings.ControlsQueryKey(result.API.CursorParameter) {
+				return false, invalid("可控入参与此数据源已登记的分页游标冲突", "/queryInputs")
+			}
+		}
 	}
 	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
 	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
@@ -123,7 +139,7 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 		}
 	}
 	registration.API = &settings
-	return settings != previous || credentialsChanged, nil
+	return !reflect.DeepEqual(settings, previous) || credentialsChanged, nil
 }
 
 func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, credentials apiconnection.Credentials) (sourceCheck, error) {

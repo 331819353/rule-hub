@@ -56,6 +56,46 @@ func TestReadResultFollowsConfiguredCursor(t *testing.T) {
 	}
 }
 
+func TestBoundQueryValuesReachEveryPageOfPreviewAndCompleteReads(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		var filters []struct{ Value, Name string }
+		if query.Get("year") != "2030" || query.Get("report") != "sales" ||
+			json.Unmarshal([]byte(query.Get("paramCollection")), &filters) != nil || len(filters) != 1 ||
+			filters[0].Name != "region" || filters[0].Value != "A&B+沪" {
+			http.Error(w, "unexpected report query", http.StatusBadRequest)
+			return
+		}
+		if query.Has("after") {
+			_, _ = io.WriteString(w, `{"rows":[{"id":2}],"next":null}`)
+		} else {
+			_, _ = io.WriteString(w, `{"rows":[{"id":1}],"next":"page2"}`)
+		}
+	}))
+	defer server.Close()
+	tester := NewTester(false)
+	tester.client.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	settings := Config{BaseURL: server.URL, QueryInputs: []string{"/year", "/paramCollection/0/value"}}
+	fixed := Credentials{QueryParams: url.Values{"year": {"2026"}, "report": {"sales"},
+		"paramCollection": {`[{"name":"region","value":"East"}]`}}.Encode()}
+	endpoint := ResultEndpoint{RecordsPath: "rows", NextCursorPath: "next", CursorParameter: "after",
+		InputValues: map[string]any{"/year": 2030, "/paramCollection/0/value": "A&B+沪"}}
+	for _, complete := range []bool{false, true} {
+		read := tester.ReadResult
+		if complete {
+			read = tester.ScanResult
+		}
+		var ids []string
+		err := read(t.Context(), settings, fixed, endpoint, func(row map[string]json.RawMessage) error {
+			ids = append(ids, string(row["id"]))
+			return nil
+		})
+		if err != nil || !slices.Equal(ids, []string{"1", "2"}) {
+			t.Fatalf("paginated API query (complete=%t) returned %v, %v", complete, ids, err)
+		}
+	}
+}
+
 func TestReadResultRejectsIncompletePaginatedResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name, response string

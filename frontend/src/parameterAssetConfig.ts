@@ -19,6 +19,7 @@ export type ParameterAsset = {
 
 export type UnitParameterTarget = {
   datasetId?: string
+  apiInput?: string
   fieldId: string
   operator: string
   valueSource?: 'raw' | 'valueMap'

@@ -210,6 +210,7 @@ type ConnectionFields = {
   oracleProtocol: OracleProtocol
   baseUrl: string
   queryParams?: string
+  queryInputs: string
   authType: SourceAuthType
   authHeader: string
   authPrefix: string
@@ -238,6 +239,7 @@ function initialFields(source?: Source): ConnectionFields {
     schema: source?.schema ?? '',
     oracleProtocol: source?.oracleProtocol ?? '',
     baseUrl: source?.baseUrl ?? '',
+    queryInputs: (source?.queryInputs ?? []).join('\n'),
     authType: source?.authType ?? 'none',
     authHeader: source?.authType === 'standard' ? source.authHeader ?? '' : '',
     authPrefix: source?.authType === 'standard' ? source.authPrefix ?? '' : '',
@@ -284,6 +286,7 @@ function apiPayload(fields: ConnectionFields) {
   return {
     connectorType: fields.connectorType,
     baseUrl: apiAddress(fields).baseUrl,
+    queryInputs: fields.authType === 'haier_iam' ? [] : fields.queryInputs.split('\n').map(line => line.trim()).filter(Boolean),
     authType: fields.authType,
     ...(fields.authType === 'standard' && { authHeader: fields.authHeader.trim(), authPrefix: fields.authPrefix.trim() }),
     recordsPath: fields.recordsPath.trim(),
@@ -513,7 +516,7 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
         onChange={event => {
           const authType = event.target.value as SourceAuthType
           change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '',
-            queryParams: authType === 'haier_iam' ? undefined : fields.queryParams })
+            queryParams: authType === 'haier_iam' ? undefined : fields.queryParams, queryInputs: authType === 'haier_iam' ? '' : fields.queryInputs })
         }}>
         {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
       </Select>
@@ -554,6 +557,10 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
         onChange={event => change({ queryParams: event.target.value || undefined })} />
       {savedQuery && !fields.queryParams && <label className="check"><input type="checkbox" checked={fields.queryParams === ''} disabled={readOnly}
         onChange={event => change({ queryParams: event.target.checked ? '' : undefined })} />清除已保存的固定查询参数</label>}
+      <TextArea label="可控入参（选填）" name="queryInputs" value={fields.queryInputs} placeholder={'/year\n/paramCollection/0/value'} rows={3}
+        readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/queryInputs'}
+        hint="每行填一个允许统一参数修改的位置。/year 对应 URL 参数，/paramCollection/0/value 对应 JSON 数组第一项的 value。未传值时沿用固定查询参数。"
+        onChange={event => change({ queryInputs: event.target.value })} />
     </>}
     <TextArea label="公共请求头（选填）" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={3}
       className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
@@ -683,6 +690,7 @@ function connectionRows(source: Source): [string, React.ReactNode][] {
     }
     if (source.authType && source.authType !== 'haier_iam') {
       apiRows.push(['固定查询参数', source.queryParamsConfigured ? '已配置' : '未配置'])
+      if (source.queryInputs?.length) apiRows.push(['可控入参', source.queryInputs.join('、')])
     }
     return [
       type,

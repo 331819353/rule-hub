@@ -28,6 +28,8 @@ type ResultEndpoint struct {
 	RecordsPath     string `json:"recordsPath,omitempty"`
 	NextCursorPath  string `json:"nextCursorPath,omitempty"`
 	CursorParameter string `json:"cursorParameter,omitempty"`
+	// InputValues belongs to one query and is never stored in the registration.
+	InputValues map[string]any `json:"-"`
 }
 
 func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoint, error) {
@@ -53,6 +55,9 @@ func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoin
 			endpoint.RecordsPath == "$" || !cursorParameterName.MatchString(endpoint.CursorParameter) {
 			return endpoint, invalid("/api/nextCursorPath", "游标分页须填写响应中的游标字段和下页请求的查询参数")
 		}
+		if cfg.ControlsQueryKey(endpoint.CursorParameter) {
+			return endpoint, invalid("/api/cursorParameter", "分页游标由结果登记管理，请选择与可控入参不同的查询参数")
+		}
 	}
 	return endpoint, nil
 }
@@ -75,7 +80,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	if cfg.AuthType == "haier_iam" {
 		return ErrUserAuthorizationUnavailable
 	}
-	credentials, err = NormalizeCredentials(cfg, credentials)
+	credentials, err = normalizeCredentials(cfg, credentials, endpoint.InputValues)
 	if err != nil {
 		return err
 	}

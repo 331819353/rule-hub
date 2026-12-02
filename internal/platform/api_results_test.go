@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,37 @@ import (
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/engine"
 )
+
+func TestUnifiedAPIInputsAreScopedToDatasetAndKeepFieldFilters(t *testing.T) {
+	topic := topicConfig{SearchParameters: []topicSearchParameter{
+		{ParameterID: "amount", Name: "amount", Type: "decimal", Shape: "range", Bindings: []topicSearchBinding{
+			{SectionCode: "main", DatasetID: "api", APIInput: "/paramCollection/range"},
+		}},
+		{ParameterID: "region", Name: "region", Type: "string", Bindings: []topicSearchBinding{
+			{SectionCode: "main", DatasetID: "api", APIInput: "/region"},
+			{SectionCode: "main", DatasetID: "api", FieldID: "region_id", Operator: "eq", Transform: "identity"},
+		}},
+	}}
+	params, err := topic.normalizeSearch(nil, nil, map[string]any{"amount": map[string]any{"min": "0.000000000000000001"}, "region": "East"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := topic.datasetSearch(engine.Config{}, "main", "api", params, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(cfg.APIInputValues["/paramCollection/range"])
+	if err != nil || string(raw) != `{"min":0.000000000000000001}` || cfg.APIInputValues["/region"] != "East" ||
+		len(cfg.SearchConditions) != 1 || cfg.SearchConditions[0].FieldID != "region_id" {
+		t.Fatalf("resolved inputs %v and conditions %+v: %v", cfg.APIInputValues, cfg.SearchConditions, err)
+	}
+	for _, target := range [][2]string{{"main", "other"}, {"other", "api"}} {
+		other, _, err := topic.datasetSearch(engine.Config{}, target[0], target[1], params, nil, nil)
+		if err != nil || len(other.APIInputValues) != 0 || len(other.SearchConditions) != 0 {
+			t.Fatalf("unbound dataset %v received inputs or filters", target)
+		}
+	}
+}
 
 func TestFetchAPIResultUsesDeclaredTypesAndOrganizationGrant(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

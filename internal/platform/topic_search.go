@@ -26,6 +26,7 @@ type topicSearchParameter struct {
 type topicSearchBinding struct {
 	SectionCode    string                         `json:"sectionCode"`
 	DatasetID      string                         `json:"datasetId"`
+	APIInput       string                         `json:"apiInput,omitempty"`
 	FieldID        string                         `json:"fieldId"`
 	Operator       string                         `json:"operator"`
 	ValueSource    string                         `json:"valueSource,omitempty"`
@@ -48,7 +49,7 @@ func (p topicSearchParameter) inputShape() string {
 
 func (b topicSearchBinding) unitBinding() engine.UnifiedParameterFieldBinding {
 	return engine.UnifiedParameterFieldBinding{
-		DatasetID: b.DatasetID, FieldID: b.FieldID, Operator: b.Operator,
+		DatasetID: b.DatasetID, FieldID: b.FieldID, Operator: b.Operator, APIInput: b.APIInput,
 		ValueSource: b.ValueSource, Transform: b.Transform, ValueMap: b.ValueMap, FallbackToRaw: b.FallbackToRaw,
 	}
 }
@@ -200,6 +201,7 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 		}
 	}
 	seen := map[string]bool{}
+	seenInputs := map[[3]string]bool{}
 	required := map[target]map[string]bool{}
 	for i, p := range topic.SearchParameters {
 		path := fmt.Sprintf("/config/searchParameters/%d", i)
@@ -214,7 +216,7 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 			return badConfig(path, "检索参数类型或传入格式无效")
 		}
 		if len(p.Bindings) == 0 {
-			return badConfig(path, "请为检索参数至少配置一个数据集字段")
+			return badConfig(path, "请为检索参数至少关联一个数据集字段或 API 入参")
 		}
 		promotedList := p.Shape == "" && p.inputShape() == "list"
 		bindings := map[[5]string]bool{}
@@ -224,8 +226,26 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 			cfg, exists := configs[key]
 			table, found := s.resolveTable(rq.tenant, cfg.DataScope.TableID)
 			bindingKey := [5]string{b.SectionCode, b.DatasetID, b.FieldID, b.Operator, b.Transform}
-			if !exists || !found || table.Disabled || bindings[bindingKey] {
+			if !exists || !found || table.Disabled {
 				return badConfig(bindingPath, "请选择有效的主题单元和数据集，每条映射只能配置一次")
+			}
+			access, ok := rq.userDataGrants()[table.Table.ID]
+			if !ok {
+				return denied()
+			}
+			if b.APIInput != "" {
+				inputKey := [3]string{b.SectionCode, b.DatasetID, b.APIInput}
+				if p.ParameterID == "" || b.TimeZone != "" || seenInputs[inputKey] {
+					return badConfig(bindingPath, "同一数据集的 API 入参只能由一个统一参数绑定一次")
+				}
+				if err := validateAPIInputBinding(rq.tenant, table.Table, b.unitBinding(), bindingPath); err != nil {
+					return err
+				}
+				seenInputs[inputKey] = true
+				continue
+			}
+			if bindings[bindingKey] {
+				return badConfig(bindingPath, "每条字段映射只能配置一次")
 			}
 			bindings[bindingKey] = true
 			field := slices.IndexFunc(table.Table.Fields, func(field engine.Field) bool { return field.ID == b.FieldID })
@@ -247,8 +267,7 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 					return sectionError(badConfig(bindingPath, "同名旧参数只支持单值，不能用于多选"), key.section, false)
 				}
 			}
-			access, ok := rq.userDataGrants()[table.Table.ID]
-			if !ok || (access.Usable != nil && !slices.Contains(access.Usable, b.FieldID)) {
+			if access.Usable != nil && !slices.Contains(access.Usable, b.FieldID) {
 				return denied()
 			}
 			if p.Required {
@@ -293,6 +312,26 @@ func (b topicSearchBinding) matchesUnitParameter(topic topicSearchParameter, uni
 		b.Transform == "dayTimestamp" && unit.Transform == "dateStartOfDay" && (b.Operator == "gte" || b.Operator == "lt")
 }
 
+// Resolve upstream inputs before sampling any fields for automatic date conversion.
+func (topic topicConfig) datasetAPIInputs(section, dataset string, normalized map[string]any) map[string]any {
+	var inputs map[string]any
+	for _, p := range topic.SearchParameters {
+		value, ok := normalized[p.Name]
+		if !ok || p.ParameterID == "" {
+			continue
+		}
+		for _, binding := range p.Bindings {
+			if binding.SectionCode == section && binding.DatasetID == dataset && binding.APIInput != "" {
+				if inputs == nil {
+					inputs = make(map[string]any)
+				}
+				inputs[binding.APIInput] = p.apiInputValue(value)
+			}
+		}
+	}
+	return inputs
+}
+
 func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset string, normalized, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
 	if topic.AutomaticSearch != nil {
 		legacy = subsetParams(normalized, cfg.Parameters())
@@ -305,16 +344,17 @@ func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset strin
 		params = legacy
 	}
 	var conditions []engine.Condition
+	cfg.APIInputValues = topic.datasetAPIInputs(section, dataset, normalized)
 	for _, p := range topic.SearchParameters {
 		value, ok := normalized[p.Name]
 		if !ok {
 			continue
 		}
 		for _, binding := range p.Bindings {
-			if binding.SectionCode != section || binding.DatasetID != dataset {
+			if binding.SectionCode != section || binding.DatasetID != dataset || binding.APIInput != "" {
 				continue
 			}
-			binding, err := automatic.bind(binding, p, value)
+			binding, err := automatic.bind(binding, p, value, cfg.APIInputValues)
 			if err != nil {
 				return cfg, nil, err
 			}
@@ -483,6 +523,12 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 				continue
 			}
 			selected, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.reference(), b.DatasetID)
+			if b.APIInput != "" {
+				if err == nil && permitsAPIInput(rq.tenant, table, b.APIInput) {
+					bindings = append(bindings, body{"name": p.Name, "datasetId": b.DatasetID, "apiInput": b.APIInput})
+				}
+				continue
+			}
 			if err == nil && (opts.UsableFieldIDs == nil || slices.Contains(opts.UsableFieldIDs, b.FieldID)) {
 				item := body{"name": p.Name, "datasetId": b.DatasetID, "fieldId": b.FieldID, "operator": b.Operator, "transform": b.Transform}
 				if b.ValueSource != "" {
@@ -502,7 +548,8 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 				}
 				if slices.ContainsFunc(table.Fields, func(field engine.Field) bool { return field.ID == b.FieldID }) {
 					if value, present := applied[p.Name]; present {
-						b, err := s.automaticParameters(rq, selected, c.Data).bind(b, p, value)
+						inputs := topic.datasetAPIInputs(b.SectionCode, b.DatasetID, applied)
+						b, err := s.automaticParameters(rq, selected, c.Data).bind(b, p, value, inputs)
 						if err != nil {
 							return err
 						}

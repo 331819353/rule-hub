@@ -190,6 +190,7 @@ export type Source = {
   recordsPath?: string
   headersConfigured?: boolean
   queryParamsConfigured?: boolean
+  queryInputs?: string[]
   options?: { testPath?: string }
   settingsManaged?: boolean
   synthetic?: boolean
@@ -224,7 +225,7 @@ export type ResultTable = {
   sortKeyFieldIds?: string[]
   organizationFieldId?: string
 }
-export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string }
+export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string; queryInputs?: string[] }
 
 export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
   return collect<SourceTable>(base + '/result-tables', signal)

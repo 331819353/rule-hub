@@ -255,6 +255,9 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		}
 		result["recordsPath"], result["options"], result["headersConfigured"] = cfg.RecordsPath, cfg.Options, registration.HeadersConfigured
 		result["queryParamsConfigured"] = registration.QueryParamsConfigured
+		if len(cfg.QueryInputs) != 0 {
+			result["queryInputs"] = cfg.QueryInputs
+		}
 	} else if rq.canManageSource(registration) {
 		result["host"], result["port"], result["database"], result["username"] = settings.Host, settings.Port, settings.Database, settings.Username
 		if settings.ConnectorType == "oracle" {
@@ -558,6 +561,7 @@ type sourceInput struct {
 	RecordsPath    *string                `json:"recordsPath"`
 	Headers        *map[string]string     `json:"headers"`
 	QueryParams    *string                `json:"queryParams"`
+	QueryInputs    *[]string              `json:"queryInputs"`
 	Options        *apiconnection.Options `json:"options"`
 }
 
@@ -765,17 +769,22 @@ func checkConnection(ctx context.Context, settings dbconnection.Config, password
 
 type resultTable struct {
 	engine.Table
-	SourceName    string `json:"sourceName"`
-	ConnectorType string `json:"connectorType,omitempty"`
+	SourceName    string   `json:"sourceName"`
+	ConnectorType string   `json:"connectorType,omitempty"`
+	QueryInputs   []string `json:"queryInputs,omitempty"`
 }
 
 func (s *Server) resultTables(rq *request) body {
 	items := []resultTable{}
 	add := func(table engine.Table, source sourceRegistration, access grant) {
 		settings, _ := s.sourceSettings(source)
-		items = append(items, resultTable{
+		item := resultTable{
 			Table: sourceMetadata(table, access), SourceName: source.Name, ConnectorType: settings.connectorType(),
-		})
+		}
+		if source.API != nil && table.Kind == "apiResult" {
+			item.QueryInputs = source.API.QueryInputs
+		}
+		items = append(items, item)
 	}
 	for _, registration := range s.sourceRegistrations(rq.tenant) {
 		if registration.Disabled {

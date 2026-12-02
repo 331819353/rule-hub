@@ -102,6 +102,7 @@ func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Re
 }
 
 func resultSourceError(ctx context.Context, err error) error {
+	var validation *apiconnection.ValidationError
 	switch {
 	case err == nil:
 		return nil
@@ -117,6 +118,11 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(422, "INVALID_CONFIGURATION", "组织范围内的数据超过本地 10000 行查数上限", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResultLimit):
 		return issue(422, "INVALID_CONFIGURATION", "接口结果超过支持的记录数、分页数或响应大小", "/config/dataScope")
+	case errors.As(err, &validation):
+		if validation.Field == "/params" {
+			return issue(400, "INVALID_PARAMETERS", validation.Message, "params")
+		}
+		return issue(409, "CONFIGURATION_UNAVAILABLE", validation.Message, validation.Field)
 	case errors.Is(err, apiconnection.ErrResponseInvalid) || errors.Is(err, apiconnection.ErrInvalidPagination):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
 	default:

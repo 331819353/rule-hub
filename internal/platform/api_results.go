@@ -109,12 +109,14 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 	return s.resultRegistrationView(rq.tenant, entry), http.StatusCreated, nil
 }
 
-func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultRegistration, orgs []string) ([]engine.RawRow, error) {
+func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultRegistration, orgs []string, inputs map[string]any) ([]engine.RawRow, error) {
 	settings, credentials, err := s.apiResultSettings(rq, entry.Table.SourceID)
 	if err != nil {
 		return nil, err
 	}
-	return s.fetchAPIResult(ctx, entry.Table, orgs, settings, credentials, *entry.API)
+	endpoint := *entry.API
+	endpoint.InputValues = inputs
+	return s.fetchAPIResult(ctx, entry.Table, orgs, settings, credentials, endpoint)
 }
 
 // Validate every authorized record, keeping only stable keys and the organization

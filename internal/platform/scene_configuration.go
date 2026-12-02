@@ -299,7 +299,7 @@ func (s *Server) sceneFieldValues(rq *request, tableID string) (any, int, error)
 	if paged {
 		page.Limit++
 	}
-	values, err := s.readResultFieldValues(rq, binding, table.Fields[fieldIndex], access.Organizations, page)
+	values, err := s.readResultFieldValues(rq, binding, table.Fields[fieldIndex], access.Organizations, page, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -320,7 +320,7 @@ func (s *Server) sceneFieldValues(rq *request, tableID string) (any, int, error)
 	return result, http.StatusOK, nil
 }
 
-func (s *Server) readResultFieldValues(rq *request, binding registeredTable, field engine.Field, organizations []string, page dbconnection.ResultValuePage) ([]any, error) {
+func (s *Server) readResultFieldValues(rq *request, binding registeredTable, field engine.Field, organizations []string, page dbconnection.ResultValuePage, apiInputs map[string]any) ([]any, error) {
 	table := binding.Table
 	timeout := 3 * time.Second
 	if binding.Registration != nil && binding.Registration.API != nil {
@@ -329,7 +329,7 @@ func (s *Server) readResultFieldValues(rq *request, binding registeredTable, fie
 	ctx, cancel := context.WithTimeout(rq.r.Context(), timeout)
 	defer cancel()
 	if entry := binding.Registration; entry != nil && entry.API != nil {
-		rows, err := s.readAPIResult(ctx, rq, *entry, organizations)
+		rows, err := s.readAPIResult(ctx, rq, *entry, organizations, apiInputs)
 		if err != nil {
 			return nil, err
 		}

@@ -29,6 +29,27 @@ type searchRange struct {
 	ExclusiveMax bool `json:"exclusiveMax,omitempty"`
 }
 
+// The engine keeps exact decimals as strings. Write them as JSON numbers in API inputs.
+func (p topicSearchParameter) apiInputValue(value any) any {
+	if p.Type != "decimal" || value == nil {
+		return value
+	}
+	switch v := value.(type) {
+	case string:
+		return json.Number(v)
+	case []any:
+		values := make([]any, len(v))
+		for i, item := range v {
+			values[i] = p.apiInputValue(item)
+		}
+		return values
+	case searchRange:
+		v.Min, v.Max = p.apiInputValue(v.Min), p.apiInputValue(v.Max)
+		return v
+	}
+	return value
+}
+
 func rangeParameterType(kind string) bool {
 	return kind == "date" || kind == "timestamp" || kind == "integer" || kind == "decimal"
 }

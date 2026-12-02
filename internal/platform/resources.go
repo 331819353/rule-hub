@@ -1477,6 +1477,9 @@ func (s *Server) prepareDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	if !ok {
 		return registeredTable{}, opts, nil, denied()
 	}
+	if len(cfg.APIInputValues) != 0 && (binding.Registration == nil || binding.Registration.API == nil) {
+		return registeredTable{}, opts, nil, badConfig("/config/dataScope/tableId", "绑定 API 入参的数据集须使用接口结果表")
+	}
 	opts.OrganizationIDs, opts.UsableFieldIDs, opts.ReadableFieldIDs = access.Organizations, access.Usable, access.Readable
 	appliedParams, err := engine.CheckQuery(cfg, table, params, opts)
 	return binding, opts, appliedParams, err
@@ -1500,7 +1503,7 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	if entry := binding.Registration; entry != nil && entry.API != nil {
 		ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
 		defer cancel()
-		rows, err := s.readAPIResult(ctx, rq, *entry, opts.OrganizationIDs)
+		rows, err := s.readAPIResult(ctx, rq, *entry, opts.OrganizationIDs, cfg.APIInputValues)
 		if err != nil {
 			return engine.Result{}, err
 		}

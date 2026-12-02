@@ -27,8 +27,10 @@ func (s *Server) walkCompleteDataset(rq *request, cfg engine.Config, datasetID s
 		}
 		opts.SourceProjection = engine.SelectSourceFields(cfg, table, opts, applied)
 		fields := opts.SourceProjection.Fields(table)
+		endpoint := *entry.API
+		endpoint.InputValues = cfg.APIInputValues
 		read = func(yield func(engine.RawRow) error) error {
-			return s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, *entry.API, true, func(row engine.RawRow) error {
+			return s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
 				// Validate the complete upstream record, then spool only the fields
 				// this authorized query needs.
 				projected := make(engine.RawRow, len(fields))

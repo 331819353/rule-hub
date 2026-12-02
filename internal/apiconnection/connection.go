@@ -32,12 +32,13 @@ var (
 )
 
 type Config struct {
-	BaseURL     string  `json:"baseUrl"`
-	AuthType    string  `json:"authType"`
-	AuthHeader  string  `json:"authHeader,omitempty"`
-	AuthPrefix  string  `json:"authPrefix,omitempty"`
-	RecordsPath string  `json:"recordsPath,omitempty"`
-	Options     Options `json:"options,omitzero"`
+	BaseURL     string   `json:"baseUrl"`
+	AuthType    string   `json:"authType"`
+	AuthHeader  string   `json:"authHeader,omitempty"`
+	AuthPrefix  string   `json:"authPrefix,omitempty"`
+	RecordsPath string   `json:"recordsPath,omitempty"`
+	QueryInputs []string `json:"queryInputs,omitempty"`
+	Options     Options  `json:"options,omitzero"`
 }
 
 type Options struct {
@@ -97,6 +98,12 @@ func Normalize(cfg Config) (Config, error) {
 	default:
 		return Config{}, invalid("/authType", "请选择支持的鉴权类型")
 	}
+	if err := validateQueryInputs(cfg); err != nil {
+		return Config{}, err
+	}
+	if len(cfg.QueryInputs) == 0 {
+		cfg.QueryInputs = nil
+	}
 	return cfg, nil
 }
 
@@ -106,11 +113,18 @@ func ValidateCredentials(cfg Config, credentials Credentials) error {
 }
 
 func NormalizeCredentials(cfg Config, credentials Credentials) (Credentials, error) {
+	return normalizeCredentials(cfg, credentials, nil)
+}
+
+func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string]any) (Credentials, error) {
 	query, err := normalizeQueryParams(credentials.QueryParams)
 	if err != nil {
 		return Credentials{}, err
 	}
-	credentials.QueryParams = query
+	credentials.QueryParams, err = resolveQueryInputs(cfg.QueryInputs, query, inputs)
+	if err != nil {
+		return Credentials{}, err
+	}
 	token := credentials.Token
 	switch {
 	case cfg.AuthType == "none" && token != "":

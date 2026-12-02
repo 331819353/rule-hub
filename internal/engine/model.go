@@ -74,6 +74,7 @@ type UnifiedParameterBinding struct {
 
 type UnifiedParameterFieldBinding struct {
 	DatasetID     string                  `json:"datasetId,omitempty"`
+	APIInput      string                  `json:"apiInput,omitempty"`
 	FieldID       string                  `json:"fieldId"`
 	Operator      string                  `json:"operator"`
 	ValueSource   string                  `json:"valueSource,omitempty"`
@@ -210,6 +211,8 @@ type Config struct {
 	UnifiedParameterBindings []UnifiedParameterBinding `json:"unifiedParameterBindings,omitempty"`
 	// SearchConditions are the request's resolved physical-field predicates, also included in FixedFilter.
 	SearchConditions []Condition `json:"-"`
+	// APIInputValues contains only resolved bindings for the selected dataset and request.
+	APIInputValues map[string]any `json:"-"`
 
 	defaultDatasetColumns bool
 }

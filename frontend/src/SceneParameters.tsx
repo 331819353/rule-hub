@@ -123,8 +123,9 @@ function TextValueMap({ base, tableId, field, pairs, readOnly, change }: {
   </div>
 }
 
-function ParameterTarget({ base, target, asset, table, readOnly, label, change, remove }: {
+function ParameterTarget({ base, target, asset, table, availableInputs, readOnly, label, change, remove }: {
   base: string; target: UnitParameterTarget; asset: ParameterAsset; table?: SourceTable; readOnly: boolean; label: string
+  availableInputs: string[]
   change: (value: UnitParameterTarget) => void; remove: () => void
 }) {
   const allFields = table?.fields ?? []
@@ -138,6 +139,17 @@ function ParameterTarget({ base, target, asset, table, readOnly, label, change, 
   const dialog = useRef<HTMLDialogElement>(null)
   const dialogTitle = useId()
   const [pending, setPending] = useState<UnitParameterTarget>()
+
+  if (target.apiInput) return <section className="parameter-group parameter-target" role="group" aria-label={label}>
+    <div className="inline-heading"><h5>{label}</h5>
+      {!readOnly && <RemoveButton name={'移除' + label} onClick={remove} />}
+    </div>
+    <Select label="可控 API 入参" value={target.apiInput} disabled={readOnly}
+      onChange={event => change({ ...target, apiInput: event.target.value })}>
+      <option value={target.apiInput}>{target.apiInput}{table?.queryInputs?.includes(target.apiInput) ? '' : '（已不可用）'}</option>
+      {availableInputs.map(path => <option key={path} value={path}>{path}</option>)}
+    </Select>
+  </section>
 
   function configure(selected: Field | undefined, source: 'raw' | 'valueMap') {
     const operators = bindingOperators(asset, selected?.type ?? '')
@@ -249,13 +261,16 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
             const datasetId = parameterDatasetId(config, dataset.datasetId)
             const table = tables.find(item => item.tableId === dataset.tableId)
             const targets = bindings.map((target, position) => ({ target, position })).filter(({ target }) => (target.datasetId ?? '') === datasetId)
+            const assignedInputs = selected.flatMap(parameter => arrayValue<UnitParameterTarget>(parameter.bindings))
+              .filter(target => (target.datasetId ?? '') === datasetId).map(target => target.apiInput)
+            const availableInputs = (table?.queryInputs ?? []).filter(path => !assignedInputs.includes(path))
             const label = names.get(dataset.datasetId) || dataset.datasetId
             const legacyScope = !Array.isArray(config.datasets) || (dataset === datasets[0] && !!dataset.tableId &&
               dataset.tableId === scope.tableId)
             const conflict = legacyScope && targets.length > 0 && arrayValue<JsonObject>(config.parameterBindings)
               .some(item => item.name === asset.code && (item.type !== asset.type || shape && shape !== 'scalar'))
             const configured = !conflict && targets.length > 0 && targets.every(({ target }) =>
-              targetConfigured(asset, target, table?.fields?.find(item => item.fieldId === target.fieldId)))
+              target.apiInput ? table?.queryInputs?.includes(target.apiInput) : targetConfigured(asset, target, table?.fields?.find(item => item.fieldId === target.fieldId)))
             return <section className="editor-item" data-wide={targets.some(({ target }) => usesValueMap(target)) || undefined} key={dataset.datasetId}>
               <div className="inline-heading">
                 <div className="control-row"><h4>{label}</h4>
@@ -263,10 +278,13 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
                 </div>
                 {!readOnly && !!table?.fields?.length && <AddButton
                   onClick={() => apply([...bindings, { datasetId: datasetId || undefined, fieldId: '', operator: bindingOperators(asset, '')[0], valueSource: 'raw', transform: 'auto' }])}>添加字段关联</AddButton>}
+                {!readOnly && availableInputs.length > 0 && <AddButton onClick={() => apply([...bindings, {
+                  datasetId: datasetId || undefined, apiInput: availableInputs[0], fieldId: '', operator: '', transform: '',
+                }])}>关联 API 入参</AddButton>}
               </div>
               {conflict && <Guidance tone="warning">统一参数与此数据集的同名原参数类型或形态冲突。请选择其他统一参数。</Guidance>}
               {targets.map(({ target, position }, mappingIndex) => <ParameterTarget base={base} asset={asset} target={target} table={table} readOnly={readOnly}
-                key={position} label={'字段关联 ' + (mappingIndex + 1)}
+                key={position} availableInputs={availableInputs} label={(target.apiInput ? 'API 入参关联 ' : '字段关联 ') + (mappingIndex + 1)}
                 change={value => apply(bindings.map((item, i) => i === position ? value : item))}
                 remove={() => apply(bindings.filter((_, i) => i !== position))} />)}
             </section>

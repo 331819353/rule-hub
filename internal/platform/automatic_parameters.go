@@ -163,7 +163,7 @@ func (s *Server) automaticParameters(rq *request, cfg engine.Config, grants map[
 	return &automaticParameterContext{server: s, request: rq, tableID: cfg.DataScope.TableID, grants: grants, dates: map[string]automaticDateFormat{}}
 }
 
-func (c *automaticParameterContext) bind(b topicSearchBinding, p topicSearchParameter, value any) (topicSearchBinding, error) {
+func (c *automaticParameterContext) bind(b topicSearchBinding, p topicSearchParameter, value any, apiInputs map[string]any) (topicSearchBinding, error) {
 	if b.Transform != "auto" {
 		return b, nil
 	}
@@ -186,7 +186,7 @@ func (c *automaticParameterContext) bind(b topicSearchBinding, p topicSearchPara
 	}
 	format, loaded := c.dates[field.ID]
 	if !loaded {
-		values, err := c.server.readResultFieldValues(c.request, table, field, access.Organizations, dbconnection.ResultValuePage{Limit: 64, Sample: true})
+		values, err := c.server.readResultFieldValues(c.request, table, field, access.Organizations, dbconnection.ResultValuePage{Limit: 64, Sample: true}, apiInputs)
 		if err != nil {
 			return b, err
 		}

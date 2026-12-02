@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,7 +19,7 @@ func TestNormalizeAndValidateCredentials(t *testing.T) {
 		BaseURL: " HTTPS://SERVICE.EXAMPLE:443/analytics ", AuthType: "standard", AuthPrefix: " Bearer ",
 		RecordsPath: " $.data.items ", Options: Options{TestPath: "records"},
 	})
-	if err != nil || cfg != (Config{
+	if err != nil || !reflect.DeepEqual(cfg, Config{
 		BaseURL: "https://service.example/analytics", AuthType: "standard", AuthHeader: "Authorization", AuthPrefix: "Bearer",
 		RecordsPath: "$.data.items", Options: Options{TestPath: "/records"},
 	}) {
@@ -62,7 +63,7 @@ func TestHaierIAMConfiguration(t *testing.T) {
 		{BaseURL: cfg.BaseURL, AuthType: cfg.AuthType, AuthHeader: "X-IAM-Token", AuthPrefix: "Bearer"},
 	} {
 		normalized, err := Normalize(input)
-		if err != nil || normalized != cfg {
+		if err != nil || !reflect.DeepEqual(normalized, cfg) {
 			t.Fatalf("Normalize = %+v, %v", normalized, err)
 		}
 	}

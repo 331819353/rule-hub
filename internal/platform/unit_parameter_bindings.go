@@ -329,6 +329,21 @@ func unitParameterCondition(binding engine.UnifiedParameterFieldBinding, paramTy
 	return condition, nil
 }
 
+func permitsAPIInput(t *tenantState, table engine.Table, path string) bool {
+	source := t.Sources[table.SourceID]
+	return table.Kind == "apiResult" && source.API != nil && slices.Contains(source.API.QueryInputs, path)
+}
+
+func validateAPIInputBinding(t *tenantState, table engine.Table, binding engine.UnifiedParameterFieldBinding, path string) error {
+	if !permitsAPIInput(t, table, binding.APIInput) {
+		return badConfig(path+"/apiInput", "请选择该 API 数据源已声明的可控入参")
+	}
+	if binding.FieldID != "" || binding.Operator != "" || binding.Transform != "" || binding.ValueSource != "" || len(binding.ValueMap) != 0 || binding.FallbackToRaw {
+		return badConfig(path, "API 入参关联只需选择入参位置。字段筛选请单独添加字段关联")
+	}
+	return nil
+}
+
 func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) error {
 	if len(cfg.UnifiedParameterBindings) == 0 {
 		return nil
@@ -339,6 +354,7 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 		datasets[dataset.DatasetID] = dataset
 	}
 	seenParams := make(map[string]bool, len(cfg.UnifiedParameterBindings))
+	seenInputs := map[[2]string]bool{}
 	for parameterIndex, parameter := range cfg.UnifiedParameterBindings {
 		parameterPath := fmt.Sprintf("/config/unifiedParameterBindings/%d", parameterIndex)
 		asset, exists := rq.tenant.ParameterAssets[parameter.ParameterID]
@@ -380,6 +396,21 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 			if !found || table.Disabled {
 				return badConfig(path+"/datasetId", "数据集的结果表不可用")
 			}
+			access, granted := rq.userDataGrants()[table.Table.ID]
+			if !granted {
+				return denied()
+			}
+			if target.APIInput != "" {
+				if err := validateAPIInputBinding(rq.tenant, table.Table, target, path); err != nil {
+					return err
+				}
+				key := [2]string{target.DatasetID, target.APIInput}
+				if seenInputs[key] {
+					return badConfig(path+"/apiInput", "同一数据集的每个 API 入参只能绑定一次")
+				}
+				seenInputs[key] = true
+				continue
+			}
 			fieldIndex := slices.IndexFunc(table.Table.Fields, func(field engine.Field) bool { return field.ID == target.FieldID })
 			if fieldIndex < 0 {
 				return badConfig(path+"/fieldId", "请选择当前数据集的已登记字段")
@@ -389,8 +420,7 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 				return badConfig(path, "同一数据集、字段及比较方式的绑定只能配置一次")
 			}
 			seenTargets[key] = true
-			access, granted := rq.userDataGrants()[table.Table.ID]
-			if !granted || (access.Usable != nil && !includes(access.Usable, target.FieldID)) {
+			if access.Usable != nil && !includes(access.Usable, target.FieldID) {
 				return denied()
 			}
 			if fieldPath, message := unitParameterShapeIssue(target, asset.Type, asset.Shape, table.Table.Fields[fieldIndex]); message != "" {
@@ -459,25 +489,16 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 	if err != nil {
 		return engine.Result{}, err
 	}
-	var conditions []engine.Condition
-	automatic := s.automaticParameters(rq, selected, grants)
 	for _, p := range search.SearchParameters {
 		if _, shared := legacy[p.Name]; shared {
 			legacy[p.Name] = normalized[p.Name]
 		}
-		for _, binding := range p.Bindings {
-			binding, err := automatic.bind(binding, p, normalized[p.Name])
-			if err != nil {
-				return engine.Result{}, err
-			}
-			condition, err := binding.searchCondition(p, normalized[p.Name], cfg.DataScope.BusinessTimeZone)
-			if err != nil {
-				return engine.Result{}, err
-			}
-			conditions = append(conditions, condition)
-		}
 	}
-	result, err := s.executeDatasetQuery(rq, withSearchConditions(selected, conditions), datasetID, grants, legacy, opts, true)
+	selected, _, err = search.datasetSearch(selected, "", datasetID, normalized, nil, s.automaticParameters(rq, selected, grants))
+	if err != nil {
+		return engine.Result{}, err
+	}
+	result, err := s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)
 	if err == nil {
 		maps.Copy(result.AppliedParams, normalized)
 	}

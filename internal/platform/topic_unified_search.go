@@ -32,7 +32,7 @@ func (p topicUnifiedParameter) declaration(asset parameterAsset) topicSearchPara
 
 func unifiedSearchBinding(section string, field engine.UnifiedParameterFieldBinding, timezone string) topicSearchBinding {
 	binding := topicSearchBinding{
-		SectionCode: section, DatasetID: field.DatasetID, FieldID: field.FieldID,
+		SectionCode: section, DatasetID: field.DatasetID, FieldID: field.FieldID, APIInput: field.APIInput,
 		Operator: field.Operator, ValueSource: field.ValueSource, Transform: field.Transform, ValueMap: field.ValueMap, FallbackToRaw: field.FallbackToRaw,
 	}
 	if usesParameterBusinessTimeZone(field.Transform) {
