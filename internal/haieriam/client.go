@@ -53,7 +53,7 @@ type Client struct {
 	origin       string
 	clientID     string
 	clientSecret string
-	redirectURI  string
+	redirectURI  url.URL
 	accountPath  []string
 	httpClient   *http.Client
 }
@@ -80,7 +80,7 @@ func New(config Config) (*Client, error) {
 		origin:       canonicalOrigin(host),
 		clientID:     clientID,
 		clientSecret: secret,
-		redirectURI:  callback.String(),
+		redirectURI:  *callback,
 		accountPath:  strings.Split(path, "."),
 		httpClient: &http.Client{
 			Timeout: requestTimeout,
@@ -142,12 +142,12 @@ func canonicalOrigin(u *url.URL) string {
 	return u.Scheme + "://" + host
 }
 
-func (c *Client) CallbackURL() string { return c.redirectURI }
+func (c *Client) CallbackURL() url.URL { return c.redirectURI }
 
 func (c *Client) AuthorizationURL(state string) string {
 	params := url.Values{
 		"client_id":     {c.clientID},
-		"redirect_uri":  {c.redirectURI},
+		"redirect_uri":  {c.redirectURI.String()},
 		"response_type": {"code"},
 		"scope":         {"read"},
 		"state":         {state},

@@ -153,6 +153,8 @@ location / {
 }
 ```
 
+如果管理台发布在 `/rulehub/`，构建前端时设置 `RULEHUB_BASE=/rulehub/`，运行服务时设置 `RULEHUB_PUBLIC_ORIGIN=https://rules.example.org/rulehub`。将 `HAIER_IAM_REDIRECT_URI` 和 IAM 登记的回调地址都设为 `https://rules.example.org/rulehub/idp/callback`。上述 Nginx 配置相应使用 `location /rulehub/` 和 `proxy_pass http://127.0.0.1:8080/;`，由代理在转发时去掉前缀。浏览器收到的登录 Cookie 路径应为 `/rulehub/idp/callback`。更新后从管理台重新发起登录，以取得新 Cookie。
+
 主题接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、同时执行 4 次，可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整。源端请求另有超时与扫描上限。每个实例有两个后台任务协程，每个 Key 最多有 12 个待处理或执行中的任务。异步作业和执行结果保留 24 小时，到期后拒绝重取并定期清理。停用凭据、调整表级授权或退役依赖会影响归档读取。管理页显示最近 24 小时各调用方的调用量、成功率、P95 耗时、限流和超时次数。
 
 本地验收使用当前服务管理方式、现有 IAM 与模型配置。隔离联调覆盖 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP；企业域名、证书和组织内真实下游 Agent 需要在相应环境另行验收。

@@ -349,7 +349,7 @@ func setAdminSessionCookie(w http.ResponseWriter, secret string, secure bool) {
 }
 
 func (s *Server) secureAdminSession(r *http.Request, issuer string) bool {
-	return s.publicRequest(r) || r.TLS != nil || issuer == iamIssuer && s.haierIAM != nil && strings.HasPrefix(s.haierIAM.CallbackURL(), "https:")
+	return s.publicRequest(r) || r.TLS != nil || issuer == iamIssuer && s.haierIAM != nil && s.haierIAM.CallbackURL().Scheme == "https"
 }
 
 func (s *Server) adminRequest(rq *request) (any, int, error) {

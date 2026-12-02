@@ -19,9 +19,12 @@ func (s *Server) ConfigureIngress(origin, proxies string) error {
 		return errors.New("RULEHUB_PUBLIC_ORIGIN requires an HTTPS origin and a build without testlogin")
 	}
 	// 允许以子路径发布（如 https://host/rulehub）：回调随之落在前缀／idp/callback。
-	base := "https://" + u.Host + strings.TrimSuffix(u.Path, "/")
-	if s.haierIAM != nil && !strings.EqualFold(s.haierIAM.CallbackURL(), base+HaierCallbackPath) {
-		return errors.New("public IAM redirect URI must match RULEHUB_PUBLIC_ORIGIN/idp/callback")
+	if s.haierIAM != nil {
+		callback := s.haierIAM.CallbackURL()
+		if callback.Scheme != u.Scheme || !strings.EqualFold(callback.Host, u.Host) ||
+			callback.EscapedPath() != strings.TrimSuffix(u.EscapedPath(), "/")+HaierCallbackPath {
+			return errors.New("public IAM redirect URI must match RULEHUB_PUBLIC_ORIGIN/idp/callback")
+		}
 	}
 	var peers []netip.Prefix
 	for _, entry := range strings.Split(proxies, ",") {

@@ -43,12 +43,14 @@ func (s *Server) beginIAMLogin(rq *request) {
 		rq.fail(issue(503, "IAM_LOGIN_UNAVAILABLE", "海尔 IAM 登录尚未配置", ""))
 		return
 	}
-	path, err := loginReturnPath(rq.r.URL.Query().Get("returnTo"))
-	if err != nil {
-		rq.fail(err)
-		return
+	callback := s.haierIAM.CallbackURL()
+	// The proxy may strip the public prefix before forwarding the request.
+	basePath := strings.TrimSuffix(callback.EscapedPath(), HaierCallbackPath)
+	returnTo := rq.r.URL.Query().Get("returnTo")
+	if returnTo == "" {
+		returnTo = basePath + "/"
 	}
-	callback, err := url.Parse(s.haierIAM.CallbackURL())
+	path, err := loginReturnPath(returnTo)
 	if err != nil {
 		rq.fail(err)
 		return
@@ -56,8 +58,9 @@ func (s *Server) beginIAMLogin(rq *request) {
 	rq.w.Header().Set("Cache-Control", "no-store")
 	rq.w.Header().Set("Referrer-Policy", "no-referrer")
 	if !strings.EqualFold(callback.Host, rq.r.Host) {
-		target := url.URL{Scheme: callback.Scheme, Host: callback.Host, Path: adminPath + "/auth/login",
-			RawQuery: url.Values{"returnTo": {path}}.Encode()}
+		origin := url.URL{Scheme: callback.Scheme, Host: callback.Host}
+		target := origin.JoinPath(basePath, adminPath, "auth/login")
+		target.RawQuery = url.Values{"returnTo": {path}}.Encode()
 		http.Redirect(rq.w, rq.r, target.String(), http.StatusSeeOther)
 		return
 	}
@@ -72,7 +75,7 @@ func (s *Server) beginIAMLogin(rq *request) {
 		rq.fail(err)
 		return
 	}
-	http.SetCookie(rq.w, &http.Cookie{Name: iamLoginCookieName(state), Value: browser, Path: HaierCallbackPath, MaxAge: 600,
+	http.SetCookie(rq.w, &http.Cookie{Name: iamLoginCookieName(state), Value: browser, Path: callback.EscapedPath(), MaxAge: 600,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: callback.Scheme == "https"})
 	http.Redirect(rq.w, rq.r, s.haierIAM.AuthorizationURL(state), http.StatusSeeOther)
 }
@@ -111,8 +114,9 @@ func (s *Server) completeIAMLogin(rq *request) {
 		rq.fail(err)
 		return
 	}
-	secure := strings.HasPrefix(s.haierIAM.CallbackURL(), "https:")
-	http.SetCookie(rq.w, &http.Cookie{Name: cookie.Name, Path: HaierCallbackPath, MaxAge: -1,
+	callback := s.haierIAM.CallbackURL()
+	secure := callback.Scheme == "https"
+	http.SetCookie(rq.w, &http.Cookie{Name: cookie.Name, Path: callback.EscapedPath(), MaxAge: -1,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: secure})
 	if query.Get("error") != "" || query.Get("code") == "" {
 		rq.fail(issue(401, "IAM_LOGIN_REJECTED", "海尔 IAM 登录未完成，请重新登录", ""))
