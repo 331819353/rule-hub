@@ -404,6 +404,16 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 		return s.sourceSummary(rq, registration, settings), http.StatusOK, nil
 	case len(parts) == 2 && method == http.MethodPatch:
 		return s.editSource(rq, registration, settings)
+	case len(parts) == 3 && parts[2] == "query-parameters" && method == http.MethodGet:
+		if !rq.canManageSource(registration) || settings.API == nil || settings.API.AuthType == "haier_iam" {
+			return nil, 0, missing()
+		}
+		credentials, err := s.getAPICredentials(rq, registration.ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		fields, err := apiconnection.FixedQueryStructure(credentials.QueryParams)
+		return body{"parameters": fields}, http.StatusOK, apiValidationProblem(err)
 	case len(parts) == 3 && parts[2] == "test" && method == http.MethodPost:
 		return s.testSavedConnection(rq, registration, settings)
 	case len(parts) == 3 && (parts[2] == "enable" || parts[2] == "disable") && method == http.MethodPost:
@@ -606,7 +616,7 @@ func (p sourceInput) newConnection() (sourceConnection, string, apiconnection.Cr
 			return sourceConnection{}, "", apiCredentials, err
 		}
 		apiCredentials = apiconnection.Credentials{Token: fieldValue(p.Token, ""), Headers: fieldValue(p.Headers, nil), QueryParams: fieldValue(query, "")}
-		apiCredentials, err = apiconnection.NormalizeCredentials(settings, apiCredentials)
+		apiCredentials, err = apiconnection.NormalizeSourceCredentials(settings, apiCredentials, nil)
 		return sourceConnection{API: &settings}, "", apiCredentials, apiValidationProblem(err)
 	}
 	settings, err := p.databaseSettings(dbconnection.Config{})

@@ -127,7 +127,11 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	if !keepQuery {
 		credentials.QueryParams = fieldValue(query, "")
 	}
-	credentials, err = apiconnection.NormalizeCredentials(settings, credentials)
+	var retained []string
+	if sameTarget && query == nil {
+		retained = previous.QueryInputs
+	}
+	credentials, err = apiconnection.NormalizeSourceCredentials(settings, credentials, retained)
 	if err != nil {
 		return false, apiValidationProblem(err)
 	}

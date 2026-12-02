@@ -43,6 +43,7 @@ func TestAPIFixedQueryInput(t *testing.T) {
 		{BaseURL: new(base), QueryParams: new("?" + raw)},
 	} {
 		input.ConnectorType = new("api")
+		input.QueryInputs = new([]string{"/empty", "/paramCollection/region"})
 		settings, _, credentials, err := input.newConnection()
 		if err != nil {
 			t.Fatal(err)
@@ -64,6 +65,7 @@ func TestAPIFixedQueryInput(t *testing.T) {
 		{sourceInput{BaseURL: new(base + "?q=x"), QueryParams: new("q=y")}, "/queryParams"},
 		{sourceInput{BaseURL: new(base), QueryParams: new("q=%zz")}, "/queryParams"},
 		{sourceInput{BaseURL: new(base), QueryParams: new("=x")}, "/queryParams"},
+		{sourceInput{BaseURL: new(base + "?year="), QueryInputs: new([]string{"/absent"})}, "/queryInputs"},
 		{sourceInput{BaseURL: new(base + "?q=x"), AuthType: new("haier_iam")}, "/queryParams"},
 	} {
 		input := tc.input
@@ -72,6 +74,37 @@ func TestAPIFixedQueryInput(t *testing.T) {
 		if p, ok := err.(*problem); !ok || p.Field != tc.field {
 			t.Errorf("got %v, want validation error for %s", err, tc.field)
 		}
+	}
+}
+
+func TestEditAPIInputWithoutLegacyDefault(t *testing.T) {
+	previous, err := apiconnection.Normalize(apiconnection.Config{BaseURL: "https://reports.example", QueryInputs: []string{"/legacy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{}
+	rq := &request{tenant: &tenantState{}}
+	for _, tc := range []struct {
+		name  string
+		input sourceInput
+		valid bool
+	}{
+		{"same template", sourceInput{RecordsPath: new("rows")}, true},
+		{"new selection", sourceInput{QueryInputs: new([]string{"/legacy", "/unknown"})}, false},
+		{"replaced template", sourceInput{QueryParams: new("other=x")}, false},
+		{"changed address", sourceInput{BaseURL: new("https://other.example"), QueryInputs: new([]string{"/legacy"})}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := sourceRegistration{API: &previous}
+			_, err := s.editAPIConnection(rq, &source, tc.input)
+			if tc.valid {
+				if err != nil || !slices.Equal(source.API.QueryInputs, previous.QueryInputs) {
+					t.Fatalf("lost existing selection: %v, %v", source.API.QueryInputs, err)
+				}
+			} else if p, ok := err.(*problem); !ok || p.Field != "/queryInputs" {
+				t.Fatalf("expected queryInputs rejection, got %v", err)
+			}
+		})
 	}
 }
 

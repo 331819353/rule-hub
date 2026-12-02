@@ -3,10 +3,45 @@ package apiconnection
 import (
 	"encoding/json"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestFixedQueryStructureReturnsOnlySelectableNamesAndPositions(t *testing.T) {
+	query := url.Values{
+		"paramCollection": {`[{"code/key":"private","amount":1e500,"flag":true,"":{"~value":false},"bad\nkey":123},null,[]]`},
+		"tag":             {`{"hidden":"one"}`, "two"}, "year": {"2026"}, "empty": {""}, "bad\nkey": {"value"},
+	}
+	got, err := FixedQueryStructure(query.Encode())
+	want := map[string]any{
+		"paramCollection": []any{map[string]any{"code/key": nil, "amount": nil, "flag": nil, "": map[string]any{"~value": nil}}, nil, []any{}},
+		"tag":             nil, "year": nil, "empty": nil,
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("structure = %#v, err = %v", got, err)
+	}
+}
+
+func TestSelectedInputsMustComeFromFixedQuery(t *testing.T) {
+	fixed := Credentials{QueryParams: url.Values{"year": {""}, "p": {`[{"value":false}]`}, "tag": {"a", "b"}}.Encode()}
+	cfg := Config{BaseURL: "https://reports.example", QueryInputs: []string{"/year", "/p/0/value", "/tag"}}
+	if _, err := NormalizeSourceCredentials(cfg, fixed, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg.QueryInputs = []string{"/optional"}
+	_, err := NormalizeSourceCredentials(cfg, fixed, nil)
+	assertField(t, err, "/queryInputs")
+	if _, err = NormalizeSourceCredentials(cfg, fixed, []string{"/optional"}); err != nil {
+		t.Fatalf("retaining a saved legacy binding: %v", err)
+	}
+	for _, path := range []string{"/other", "/p/1/value", "/tag/0"} {
+		cfg.QueryInputs = []string{path}
+		_, err = NormalizeSourceCredentials(cfg, fixed, []string{"/optional"})
+		assertField(t, err, "/queryInputs")
+	}
+}
 
 func TestResolveQueryInputsUpdatesOnlyBoundLocations(t *testing.T) {
 	const doc = `[{"region/code":"base","~amount":0,"keep":1234567890123456789012},{"value":"fixed"}]`

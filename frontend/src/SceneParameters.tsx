@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from 'react'
+import { queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
 import { sceneDatasetNames, sceneDatasets, type SceneEditProps } from './SceneFields'
@@ -146,8 +147,8 @@ function ParameterTarget({ base, target, asset, table, availableInputs, readOnly
     </div>
     <Select label="可控 API 入参" value={target.apiInput} disabled={readOnly}
       onChange={event => change({ ...target, apiInput: event.target.value })}>
-      <option value={target.apiInput}>{target.apiInput}{table?.queryInputs?.includes(target.apiInput) ? '' : '（已不可用）'}</option>
-      {availableInputs.map(path => <option key={path} value={path}>{path}</option>)}
+      <option value={target.apiInput}>{queryInputLabel(target.apiInput)}{table?.queryInputs?.includes(target.apiInput) ? '' : '（已不可用）'}</option>
+      {availableInputs.map(path => <option key={path} value={path}>{queryInputLabel(path)}</option>)}
     </Select>
   </section>
 

@@ -3,9 +3,11 @@ package apiconnection
 import (
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var pointerEscapes = strings.NewReplacer("~0", "~", "~1", "/")
@@ -58,6 +60,70 @@ func validateQueryInputs(cfg Config) error {
 	return nil
 }
 
+// NormalizeSourceCredentials checks a draft or edited connection against its fixed query.
+// An edit that retains the saved query can retain older inputs without a default.
+func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []string) (Credentials, error) {
+	credentials, err := NormalizeCredentials(cfg, credentials)
+	if err != nil || len(cfg.QueryInputs) == 0 {
+		return credentials, err
+	}
+	query, _ := url.ParseQuery(credentials.QueryParams) // Already normalized above.
+	for _, path := range cfg.QueryInputs {
+		if !query.Has(queryInputParts(path)[0]) && !slices.Contains(retained, path) {
+			return Credentials{}, invalid("/queryInputs", "请从固定查询参数中选择要传值的参数")
+		}
+	}
+	return credentials, nil
+}
+
+func queryDocument(values []string) (any, bool) {
+	if len(values) != 1 || !json.Valid([]byte(values[0])) {
+		return nil, false
+	}
+	var document any
+	decoder := json.NewDecoder(strings.NewReader(values[0]))
+	decoder.UseNumber()
+	err := decoder.Decode(&document)
+	return document, err == nil
+}
+
+// FixedQueryStructure exposes selectable keys and array positions. Scalar defaults stay in credential storage.
+func FixedQueryStructure(fixed string) (map[string]any, error) {
+	query, err := url.ParseQuery(fixed)
+	if err != nil {
+		return nil, invalid("/queryParams", "固定查询参数编码无效")
+	}
+	fields := make(map[string]any, len(query))
+	for key, values := range query {
+		if key == "" || !utf8.ValidString(key) || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+			continue
+		}
+		document, _ := queryDocument(values)
+		fields[key] = queryStructure(document)
+	}
+	return fields, nil
+}
+
+func queryStructure(node any) any {
+	switch children := node.(type) {
+	case map[string]any:
+		for key, value := range children {
+			if strings.IndexFunc(key, unicode.IsControl) >= 0 {
+				delete(children, key)
+				continue
+			}
+			children[key] = queryStructure(value)
+		}
+	case []any:
+		for i, value := range children {
+			children[i] = queryStructure(value)
+		}
+	default:
+		return nil
+	}
+	return node
+}
+
 func resolveQueryInputs(paths []string, fixed string, inputs map[string]any) (string, error) {
 	if len(paths) == 0 && len(inputs) == 0 {
 		return fixed, nil
@@ -93,13 +159,10 @@ func resolveQueryInputs(paths []string, fixed string, inputs map[string]any) (st
 		}
 		document, loaded := documents[key]
 		if !loaded {
-			if len(query[key]) != 1 || !json.Valid([]byte(query.Get(key))) {
+			var ok bool
+			document, ok = queryDocument(query[key])
+			if !ok {
 				return "", invalid("/queryInputs", path+" 对应的固定查询参数须为单个有效 JSON 值")
-			}
-			decoder := json.NewDecoder(strings.NewReader(query.Get(key)))
-			decoder.UseNumber()
-			if err := decoder.Decode(&document); err != nil {
-				return "", invalid("/queryInputs", path+" 对应的固定查询参数无法解析")
 			}
 			documents[key] = document
 		}

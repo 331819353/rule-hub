@@ -187,7 +187,9 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 普通 API 可以在 `baseUrl` 中提交完整 GET URL，或在 `queryParams` 中单独提交问号后的查询串，如 `region=east&tag=a&tag=b`。同一次请求选一种写法。参数使用 URL 表单编码，字面加号写作 `%2B`，值中的 `&` 写作 `%26`，支持重复键和空值。编码后上限为 16 KiB。平台把查询参数和连接地址分开保存。
 
-普通 API 的 `queryInputs` 声明可由统一参数控制的位置，例如 `["/year","/paramCollection/0/value"]`。每个位置是从 URL 参数名开始的 JSON Pointer，对象属性逐级填写，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。顶层参数可按需新增。嵌套位置须存在于一个固定查询参数的 JSON 值中。同一位置只能声明一次，父子位置不能同时开放，分页游标由结果登记管理。编辑同一地址时省略 `queryInputs` 沿用原配置，传 `[]` 清空。结果表列表只提供可绑定的位置。
+普通 API 的 `queryInputs` 从固定查询参数中选择可由统一参数控制的位置，例如 `["/year","/paramCollection/0/value"]`。每个位置是从 URL 参数名开始的 JSON Pointer，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一位置只能声明一次，父子位置不能同时开放，分页游标由结果登记管理。编辑同一地址时省略 `queryInputs` 沿用原配置，传 `[]` 清空。保留原固定查询串时，也可继续使用旧版本已声明且未设固定值的顶层入参。结果表列表只提供已选位置。
+
+拥有数据源管理权限的用户可以调用 `GET /sources/{sourceId}/query-parameters` 读取普通 API 的可选结构。例如，返回的 `data` 为 `{"parameters":{"year":null,"paramCollection":[{"name":null,"value":null}]}}`。对象保留字段名，数组保留元素位置，所有标量都返回 `null`。默认值继续加密保存。
 
 在分析单元的 `unifiedParameterBindings[].bindings` 中填 `{"datasetId":"sales","apiInput":"/paramCollection/0/value"}`。调用方按统一参数编码传值，例如 `{"params":{"region":"华北"}}`。该值在读取上游结果前写入指定位置，同一数据集的一个位置只能由一个统一参数赋值。可另设字段关联，以便同时筛选返回的记录。省略可选参数时保留保存的值。顶层清单使用重复键，嵌套清单使用 JSON 数组，区间使用含 `min` 或 `max` 的 JSON 对象。数值和布尔值按统一参数类型发送，日期使用 `YYYY-MM-DD`，时间戳使用 UTC 的 RFC 3339 格式。显式传入 `null` 时，顶层发送文本 `null`，嵌套位置写入 JSON 空值。
 
