@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"rulehub/internal/apiconnection"
+	"rulehub/internal/dbconnection"
 )
 
 func TestLegacyIAMSourceDoesNotExposeSharedAuthorization(t *testing.T) {
@@ -30,6 +31,27 @@ func TestLegacyIAMSourceDoesNotExposeSharedAuthorization(t *testing.T) {
 	settings, err := (sourceInput{AuthType: &standard}).apiSettings(*registration.API)
 	if err != nil || settings.AuthHeader != "Authorization" || settings.AuthPrefix != "" {
 		t.Errorf("switching to standard authentication reused the old IAM header or prefix: %+v, %v", settings, err)
+	}
+}
+
+func TestEditOracleProtocol(t *testing.T) {
+	previous := dbconnection.Config{ConnectorType: "oracle", Host: "warehouse", Port: 1521, Database: "reports", Username: "reader", OracleProtocol: "tcp"}
+	for _, tc := range []struct {
+		name  string
+		input sourceInput
+		want  string
+	}{
+		{"omitted", sourceInput{}, "tcp"},
+		{"explicit", sourceInput{OracleProtocol: new("TCPS")}, "tcps"},
+		{"reset to default", sourceInput{OracleProtocol: new("")}, ""},
+		{"switch connector", sourceInput{ConnectorType: new("mysql")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.input.databaseSettings(previous)
+			if err != nil || got.OracleProtocol != tc.want {
+				t.Fatalf("oracleProtocol=%q, err=%v, want %q", got.OracleProtocol, err, tc.want)
+			}
+		})
 	}
 }
 

@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 | Pi Agent 模型 | 将 OpenAI 兼容 API 的基础地址填入 `RULEHUB_PI_MODEL_URL`，模型标识填入 `RULEHUB_PI_MODEL`，按服务要求设置 `RULEHUB_PI_MODEL_API_KEY`。两项模型配置均留空时，Pi 以无模型模式启动，完成模型配置后可执行依赖模型的任务。 |
 | Go 与 Pi 的内部身份 | Compose 默认生成并保存随机服务令牌。可设置 `RULEHUB_PI_TOKEN`，让 Go 和 Pi 共用指定值。 |
 | 语义检索 | 设置 `RULEHUB_EMBEDDING_URL`（完整嵌入接口地址）和 `RULEHUB_EMBEDDING_MODEL`，按需设置 `RULEHUB_EMBEDDING_API_KEY`。 |
-| 业务源目标 | 在「数据源」填写数据库主机及端口或 API 的 HTTPS Base URL。Go 服务须能解析并访问业务地址、信任上游服务器证书。Oracle 使用 TCPS。本地模式也支持回环 HTTP 地址。 |
+| 业务源目标 | 在「数据源」填写数据库主机及端口或 API 的 HTTPS Base URL。Go 服务须能解析并访问业务地址，使用 TLS 时须信任上游服务器证书。Oracle 可按监听器选择 TCP 或 TCPS，默认远程使用 TCPS、回环使用 TCP。本地模式也支持回环 HTTP 地址。 |
 
 仅在使用合成数据的隔离实例中，可启用测试构建并省略海尔 IAM 配置。该构建允许用样例身份登录，规则服务调用也可省略通常必需的 `topicCode` 参数。启动后可打开[样例登录地址](http://127.0.0.1:8080/api/v1/admin/auth/login?account=primary)。
 

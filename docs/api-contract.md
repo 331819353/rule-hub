@@ -172,8 +172,10 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 
 | 类型 | 字段 |
 | --- | --- |
-| 数据库 | `connectorType` 取 `postgresql`、`mysql`、`starrocks` 或 `oracle`，配置 `host`、`port`、`database`、`username`、`password`。Oracle 的 `database` 为服务名，支持可选 `schema` |
+| 数据库 | `connectorType` 取 `postgresql`、`mysql`、`starrocks` 或 `oracle`，配置 `host`、`port`、`database`、`username`、`password`。Oracle 的 `database` 为服务名，支持可选 `schema` 和 `oracleProtocol`（`tcp` 或 `tcps`） |
 | API | `connectorType` 为 `api`，配置 `baseUrl` 与 `authType`。按需填 `recordsPath`、`headers`（字符串映射，例如 `{"Accept":"application/json"}`）和 `options.testPath` |
+
+Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址使用 TCPS，对回环地址使用 TCP。编辑时省略该字段会保留已保存的选择，提交空字符串可恢复默认。TCPS 校验服务器证书和主机名。
 
 | 鉴权类型 | `authType` | 凭据配置 |
 | --- | --- | --- |
@@ -197,7 +199,7 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 ### 结果表和 API 结果登记
 
-正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。目录、登记、字段取值与结果查询均使用连接中配置的主机与端口。四种数据库的远程连接校验服务器证书，Oracle 使用 TCPS。MySQL 和 StarRocks 的结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
+正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。目录、登记、字段取值与结果查询均使用连接中配置的主机与端口。Oracle 的目录、登记与结果查询沿用该数据源的连接协议。其余三种数据库的远程连接校验服务器证书。MySQL 和 StarRocks 的结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |

@@ -1,6 +1,6 @@
 import { Cable, Database, Layers3, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
-import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
+import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, type OracleProtocol, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
@@ -24,6 +24,12 @@ const authLabels: Record<SourceAuthType, string> = {
   none: '无鉴权',
   standard: '令牌 / API Key',
   haier_iam: '海尔 IAM',
+}
+
+const oracleProtocolLabels: Record<OracleProtocol, string> = {
+  '': '默认（远程 TCPS，回环 TCP）',
+  tcp: 'TCP',
+  tcps: 'TCPS（TLS）',
 }
 
 const authHelp: Record<SourceAuthType, string> = {
@@ -201,6 +207,7 @@ type ConnectionFields = {
   username: string
   password: string
   schema: string
+  oracleProtocol: OracleProtocol
   baseUrl: string
   authType: SourceAuthType
   authHeader: string
@@ -228,6 +235,7 @@ function initialFields(source?: Source): ConnectionFields {
     username: source?.username ?? '',
     password: '',
     schema: source?.schema ?? '',
+    oracleProtocol: source?.oracleProtocol ?? '',
     baseUrl: source?.baseUrl ?? '',
     authType: source?.authType ?? 'none',
     authHeader: source?.authType === 'standard' ? source.authHeader ?? '' : '',
@@ -260,6 +268,7 @@ function databasePayload(fields: ConnectionFields) {
     database: fields.database.trim(),
     username: fields.username.trim(),
     schema: fields.connectorType === 'oracle' ? fields.schema.trim() : '',
+    ...(fields.connectorType === 'oracle' && { oracleProtocol: fields.oracleProtocol }),
   }
 }
 
@@ -438,11 +447,17 @@ function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source,
       <TextInput label={oracle ? '数据库（服务名）' : '数据库名称'} name="database" value={fields.database} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/database'} onChange={event => change({ database: event.target.value })} />
     </div>
+    {oracle && <div className="field-grid management-pair">
+      <Select label="连接协议" name="oracleProtocol" value={fields.oracleProtocol} disabled={readOnly} aria-invalid={fieldPath === '/oracleProtocol'}
+        onChange={event => change({ oracleProtocol: event.target.value as OracleProtocol })}>
+        {Object.entries(oracleProtocolLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </Select>
+      <TextInput label="Schema（选填）" name="schema" value={fields.schema} readOnly={readOnly} spellCheck={false} autoCapitalize="none"
+        aria-invalid={fieldPath === '/schema'} onChange={event => change({ schema: event.target.value })} />
+    </div>}
     <div className="field-grid management-credentials">
       <TextInput label="用户名" name="username" value={fields.username} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/username'} onChange={event => change({ username: event.target.value })} />
-      {oracle && <TextInput label="Schema（选填）" name="schema" value={fields.schema} readOnly={readOnly} spellCheck={false} autoCapitalize="none"
-        aria-invalid={fieldPath === '/schema'} onChange={event => change({ schema: event.target.value })} />}
       {!managed && <TextInput label="密码" name="password" type="password" required={passwordRequired} autoComplete="new-password"
         value={fields.password} readOnly={readOnly} aria-invalid={fieldPath === '/password' || passwordTooLong} onChange={event => change({ password: event.target.value })}
         hint={passwordTooLong ? '密码最多 4096 字节。' : settingsChanged ? '连接参数已变更，请输入此连接的密码。'
@@ -659,7 +674,9 @@ function connectionRows(source: Source): [string, React.ReactNode][] {
     [source.connectorType === 'oracle' ? '数据库（服务名）' : '数据库名称', source.database || '—'],
     ['用户名', source.username || '—'],
   ]
-  if (source.connectorType === 'oracle') rows.push(['Schema', source.schema || '—'])
+  if (source.connectorType === 'oracle') {
+    rows.push(['连接协议', source.host ? oracleProtocolLabels[source.oracleProtocol ?? ''] : '—'], ['Schema', source.schema || '—'])
+  }
   rows.push(['凭据', credential])
   return rows
 }

@@ -182,6 +182,7 @@ export type Source = {
   database?: string
   username?: string
   schema?: string
+  oracleProtocol?: OracleProtocol
   baseUrl?: string
   authType?: SourceAuthType
   authHeader?: string
@@ -196,6 +197,7 @@ export type Source = {
   updatedAt?: string
   capabilities?: string[]
 }
+export type OracleProtocol = '' | 'tcp' | 'tcps'
 export type SourceAuthType = 'none' | 'standard' | 'haier_iam'
 export type SourceConnectionTest = { status: string; testedAt?: string; message?: string }
 export type Field = {

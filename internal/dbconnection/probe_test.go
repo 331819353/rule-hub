@@ -2,6 +2,7 @@ package dbconnection
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"testing"
@@ -113,6 +114,41 @@ func TestNormalizeOracle(t *testing.T) {
 	base.Database = "not a service"
 	if _, err := Normalize(base); !errors.Is(err, ErrInvalidServiceName) {
 		t.Fatalf("invalid Oracle service name returned %v", err)
+	}
+}
+
+func TestOracleConnectionProtocol(t *testing.T) {
+	for _, tc := range []struct{ host, protocol, want string }{
+		{"warehouse.example", "", "tcps"},
+		{"warehouse.example", " TCP ", "tcp"},
+		{"warehouse.example", "tcps", "tcps"},
+		{"localhost", "", "tcp"},
+		{"127.0.0.1", "tcps", "tcps"},
+		{"[::1]", "", "tcp"},
+	} {
+		t.Run(tc.host+"/"+tc.protocol, func(t *testing.T) {
+			target, err := NewResultTarget(Config{ConnectorType: "oracle", Host: tc.host, Database: "FREEPDB1", Username: "reader", OracleProtocol: tc.protocol})
+			if err != nil {
+				t.Fatal(err)
+			}
+			options, err := oracleConfig(target.config, "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTLS := tc.want == "tcps"
+			if options.Protocol != tc.want || options.SSL != wantTLS || (options.TLSConfig != nil) != wantTLS {
+				t.Fatalf("driver protocol=%q, SSL=%v, TLS configured=%v", options.Protocol, options.SSL, options.TLSConfig != nil)
+			}
+			if wantTLS && (!options.SSLVerify || options.TLSConfig.InsecureSkipVerify || options.TLSConfig.ServerName != target.config.Host || options.TLSConfig.MinVersion < tls.VersionTLS12) {
+				t.Fatal("TCPS must verify the certificate for the configured host")
+			}
+		})
+	}
+	for _, tc := range []struct{ connector, protocol string }{{"oracle", "http"}, {"postgresql", "tcp"}, {"mysql", "tcp"}, {"starrocks", "tcp"}} {
+		cfg := Config{ConnectorType: tc.connector, Host: "localhost", Database: "results", Username: "reader", OracleProtocol: tc.protocol}
+		if _, err := Normalize(cfg); !errors.Is(err, ErrInvalidOracleProtocol) {
+			t.Errorf("Normalize(%s, %s) returned %v", tc.connector, tc.protocol, err)
+		}
 	}
 }
 

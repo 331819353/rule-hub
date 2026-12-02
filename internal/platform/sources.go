@@ -257,6 +257,7 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		result["host"], result["port"], result["database"], result["username"] = settings.Host, settings.Port, settings.Database, settings.Username
 		if settings.ConnectorType == "oracle" {
 			result["schema"] = settings.Schema
+			result["oracleProtocol"] = settings.OracleProtocol
 		}
 	}
 	if registration.UpdatedAt != nil {
@@ -322,6 +323,8 @@ func connectionSettings(config dbconnection.Config) (dbconnection.Config, error)
 		return settings, invalid("请输入有效的 Oracle 服务名", "/database")
 	case errors.Is(err, dbconnection.ErrInvalidSchema):
 		return settings, invalid("请输入有效的 Oracle Schema", "/schema")
+	case errors.Is(err, dbconnection.ErrInvalidOracleProtocol):
+		return settings, invalid("仅 Oracle 支持选择连接协议，可选 TCP 或 TCPS", "/oracleProtocol")
 	case err != nil:
 		return settings, invalid("数据库连接配置格式无效，请检查主机与配置值", "/host")
 	}
@@ -536,26 +539,27 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 }
 
 type sourceInput struct {
-	Name          *string                `json:"name"`
-	ConnectorType *string                `json:"connectorType"`
-	Host          *string                `json:"host"`
-	Port          *int                   `json:"port"`
-	Database      *string                `json:"database"`
-	Username      *string                `json:"username"`
-	Password      *string                `json:"password"`
-	Schema        *string                `json:"schema"`
-	BaseURL       *string                `json:"baseUrl"`
-	AuthType      *string                `json:"authType"`
-	AuthHeader    *string                `json:"authHeader"`
-	AuthPrefix    *string                `json:"authPrefix"`
-	Token         *string                `json:"token"`
-	RecordsPath   *string                `json:"recordsPath"`
-	Headers       *map[string]string     `json:"headers"`
-	Options       *apiconnection.Options `json:"options"`
+	Name           *string                `json:"name"`
+	ConnectorType  *string                `json:"connectorType"`
+	Host           *string                `json:"host"`
+	Port           *int                   `json:"port"`
+	Database       *string                `json:"database"`
+	Username       *string                `json:"username"`
+	Password       *string                `json:"password"`
+	Schema         *string                `json:"schema"`
+	OracleProtocol *string                `json:"oracleProtocol"`
+	BaseURL        *string                `json:"baseUrl"`
+	AuthType       *string                `json:"authType"`
+	AuthHeader     *string                `json:"authHeader"`
+	AuthPrefix     *string                `json:"authPrefix"`
+	Token          *string                `json:"token"`
+	RecordsPath    *string                `json:"recordsPath"`
+	Headers        *map[string]string     `json:"headers"`
+	Options        *apiconnection.Options `json:"options"`
 }
 
 func (p sourceInput) databaseFieldsProvided() bool {
-	return p.Host != nil || p.Port != nil || p.Database != nil || p.Username != nil || p.Password != nil || p.Schema != nil
+	return p.Host != nil || p.Port != nil || p.Database != nil || p.Username != nil || p.Password != nil || p.Schema != nil || p.OracleProtocol != nil
 }
 
 func (p sourceInput) connectorType(fallback string) string {
@@ -580,8 +584,10 @@ func (p sourceInput) databaseSettings(settings dbconnection.Config) (dbconnectio
 	settings.Username = fieldValue(p.Username, settings.Username)
 	if settings.ConnectorType != "oracle" {
 		settings.Schema = ""
+		settings.OracleProtocol = ""
 	}
 	settings.Schema = fieldValue(p.Schema, settings.Schema)
+	settings.OracleProtocol = fieldValue(p.OracleProtocol, settings.OracleProtocol)
 	return connectionSettings(settings)
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	goora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/configurations"
 )
 
 func validOracleServiceName(name string) bool {
@@ -42,22 +43,29 @@ func checkOracle(ctx context.Context, cfg Config, password string) error {
 	})
 }
 
-func withOracleConnection(ctx context.Context, cfg Config, password string, run func(context.Context, *goora.Connection) error) error {
-	address := networkAddress(cfg.Host, cfg.Port)
+func oracleConfig(cfg Config, password string) (*configurations.ConnectionConfig, error) {
 	// Use URL userinfo escaping to preserve separators such as ":" in credentials.
-	dsn := url.URL{Scheme: "oracle", Host: address, Path: "/" + cfg.Database, User: url.UserPassword(cfg.Username, password)}
+	dsn := url.URL{Scheme: "oracle", Host: networkAddress(cfg.Host, cfg.Port), Path: "/" + cfg.Database, User: url.UserPassword(cfg.Username, password)}
 	options, err := goora.ParseConfig(dsn.String())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	options.DBAPrivilege = 0 // The driver otherwise requests SYSDBA for the SYS username.
 	options.Timeout = probeTimeout
-	if tls := verifiedTLS(cfg.Host); tls != nil {
+	if cfg.OracleProtocol == "tcps" || cfg.OracleProtocol == "" && !isLoopback(cfg.Host) {
 		options.Protocol = "tcps"
 		options.SSL = true
-		options.TLSConfig = tls
+		options.TLSConfig = serverTLS(cfg.Host)
 	}
+	return options, nil
+}
 
+func withOracleConnection(ctx context.Context, cfg Config, password string, run func(context.Context, *goora.Connection) error) error {
+	options, err := oracleConfig(cfg, password)
+	if err != nil {
+		return err
+	}
+	address := networkAddress(cfg.Host, cfg.Port)
 	dialed := false
 	var cleanup func()
 	defer func() {

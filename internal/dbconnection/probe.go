@@ -20,20 +20,22 @@ import (
 const probeTimeout = 4 * time.Second
 
 var (
-	ErrInvalidConfig      = errors.New("invalid database connection configuration")
-	ErrInvalidServiceName = errors.New("invalid Oracle service name")
-	ErrInvalidSchema      = errors.New("invalid database schema")
-	ErrUnsupported        = errors.New("database connector is not supported")
-	ErrConnectionFailed   = errors.New("database connection or authentication failed")
+	ErrInvalidConfig         = errors.New("invalid database connection configuration")
+	ErrInvalidServiceName    = errors.New("invalid Oracle service name")
+	ErrInvalidSchema         = errors.New("invalid database schema")
+	ErrInvalidOracleProtocol = errors.New("invalid Oracle connection protocol")
+	ErrUnsupported           = errors.New("database connector is not supported")
+	ErrConnectionFailed      = errors.New("database connection or authentication failed")
 )
 
 type Config struct {
-	ConnectorType string `json:"connectorType"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	Database      string `json:"database"`
-	Username      string `json:"username"`
-	Schema        string `json:"schema,omitempty"`
+	ConnectorType  string `json:"connectorType"`
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	Database       string `json:"database"`
+	Username       string `json:"username"`
+	Schema         string `json:"schema,omitempty"`
+	OracleProtocol string `json:"oracleProtocol,omitempty"`
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -64,6 +66,10 @@ func Normalize(cfg Config) (Config, error) {
 	}
 	if cfg.Schema != "" && (cfg.ConnectorType != "oracle" || oracleSchemaIdentifier(cfg.Schema) == "") {
 		return Config{}, ErrInvalidSchema
+	}
+	cfg.OracleProtocol = strings.ToLower(strings.TrimSpace(cfg.OracleProtocol))
+	if cfg.OracleProtocol != "" && (cfg.ConnectorType != "oracle" || cfg.OracleProtocol != "tcp" && cfg.OracleProtocol != "tcps") {
+		return Config{}, ErrInvalidOracleProtocol
 	}
 	return cfg, nil
 }
@@ -153,6 +159,10 @@ func verifiedTLS(host string) *tls.Config {
 	if isLoopback(host) {
 		return nil
 	}
+	return serverTLS(host)
+}
+
+func serverTLS(host string) *tls.Config {
 	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 }
 
