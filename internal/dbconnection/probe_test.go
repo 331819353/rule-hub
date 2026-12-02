@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -219,5 +221,111 @@ func TestRemotePostgresRequiresVerifiedTLS(t *testing.T) {
 	}
 	if pg.TLSConfig == nil || pg.TLSConfig.InsecureSkipVerify || pg.TLSConfig.ServerName != cfg.Host || len(pg.Fallbacks) > 0 {
 		t.Fatal("remote PostgreSQL results must verify the configured server and disallow plaintext fallback")
+	}
+}
+
+func TestOracleRedirectStaysInsideConfiguredRange(t *testing.T) {
+	for _, tc := range []struct {
+		original, redirect string
+		want               bool
+	}{
+		// SCAN addresses hand out the private RAC instances behind them.
+		{"10.249.240.17", "10.249.240.22", true},
+		{"10.249.240.17", "10.249.240.23", true},
+		{"192.168.1.10", "192.168.1.11", true},
+		{"127.0.0.1", "127.0.0.1", true},
+		// A private target may never pivot outside its own range.
+		{"10.249.240.17", "169.254.169.254", false},
+		{"10.249.240.17", "8.8.8.8", false},
+		{"10.249.240.17", "0.0.0.0", false},
+		{"10.249.240.17", "::", false},
+		{"127.0.0.1", "10.249.240.22", false},
+		{"10.249.240.17", "10.249.240.17", true},
+		// A public target redirects to itself only.
+		{"203.0.113.5", "203.0.113.6", false},
+		{"203.0.113.5", "203.0.113.5", true},
+		{"10.249.240.17", "not-an-address", false},
+	} {
+		t.Run(tc.original+"->"+tc.redirect, func(t *testing.T) {
+			original, err := netip.ParseAddr(tc.original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			redirect, err := netip.ParseAddr(tc.redirect)
+			if tc.want != oracleRedirectAllowed(original, redirect) {
+				t.Fatalf("oracleRedirectAllowed(%s, %s) was not %v", tc.original, tc.redirect, tc.want)
+			}
+		})
+	}
+}
+
+func TestOracleDialerRejectsUnauthorizedRedirects(t *testing.T) {
+	cfg := Config{ConnectorType: "oracle", Host: "10.249.240.17", Port: 1521, Database: "edwsrv", Username: "reader"}
+	var cleanup func()
+	dial := oracleDialer(cfg, t.Context(), &cleanup)
+	// The configured listener and its SCAN peers pass authorization and fail only on the network.
+	for _, target := range []string{"10.249.240.17:1521", "10.249.240.22:1521"} {
+		if _, err := dial(t.Context(), "tcp", target); errors.Is(err, ErrConnectionFailed) {
+			t.Fatalf("%s was rejected before dialing", target)
+		}
+	}
+	for _, target := range []string{"169.254.169.254:1521", "8.8.8.8:1521", "10.249.240.22:8080", "10.249.240.22"} {
+		if _, err := dial(t.Context(), "tcp", target); !errors.Is(err, ErrConnectionFailed) {
+			t.Fatalf("%s was not rejected: %v", target, err)
+		}
+	}
+	if _, err := dial(t.Context(), "udp", "10.249.240.17:1521"); !errors.Is(err, ErrConnectionFailed) {
+		t.Fatal("a non-TCP network reached the listener")
+	}
+}
+
+func TestOracleDialerBoundsRedirects(t *testing.T) {
+	cfg := Config{ConnectorType: "oracle", Host: "10.249.240.17", Port: 1521, Database: "edwsrv", Username: "reader"}
+	var cleanup func()
+	dial := oracleDialer(cfg, t.Context(), &cleanup)
+	for range oracleRedirectLimit {
+		_, _ = dial(t.Context(), "tcp", "10.249.240.22:1521")
+	}
+	if _, err := dial(t.Context(), "tcp", "10.249.240.22:1521"); !errors.Is(err, ErrConnectionFailed) {
+		t.Fatal("redirects were not bounded")
+	}
+}
+
+func TestClassifyFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"refused", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, ErrListenerUnreachable},
+		{"tls record", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, ErrTLSHandshake},
+		{"credentials", errors.New("ORA-01017: invalid username/password; logon denied"), ErrCredentialsRejected},
+		{"service", errors.New("ORA-12514: TNS:listener does not currently know of service"), ErrServiceUnavailable},
+		{"mysql credentials", errors.New("Error 1045 (28000): Access denied for user"), ErrCredentialsRejected},
+		{"unknown", errors.New("something else"), ErrConnectionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyFailure(Config{ConnectorType: "oracle", Host: "10.249.240.17", OracleProtocol: "tcps"}, tc.err); !errors.Is(got, tc.want) {
+				t.Fatalf("classifyFailure(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyFailureTreatsTCPSHandshakeEOFAsTLS(t *testing.T) {
+	// A listener that speaks plain TCP drops the TCPS handshake and the driver reports io.EOF.
+	remote := Config{ConnectorType: "oracle", Host: "10.249.240.17", OracleProtocol: "tcps"}
+	if got := classifyFailure(remote, io.EOF); !errors.Is(got, ErrTLSHandshake) {
+		t.Fatalf("TCPS EOF was classified as %v", got)
+	}
+	// Plain TCP keeps the generic wording so an EOF is not blamed on TLS.
+	plain := Config{ConnectorType: "oracle", Host: "10.249.240.17", OracleProtocol: "tcp"}
+	if got := classifyFailure(plain, io.EOF); !errors.Is(got, ErrConnectionFailed) {
+		t.Fatalf("plain TCP EOF was classified as %v", got)
+	}
+	// A loopback target without an explicit protocol also speaks plain TCP.
+	loopback := Config{ConnectorType: "oracle", Host: "127.0.0.1"}
+	if got := classifyFailure(loopback, io.EOF); !errors.Is(got, ErrConnectionFailed) {
+		t.Fatalf("loopback EOF was classified as %v", got)
 	}
 }

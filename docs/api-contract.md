@@ -175,7 +175,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 | 数据库 | `connectorType` 取 `postgresql`、`mysql`、`starrocks` 或 `oracle`，配置 `host`、`port`、`database`、`username`、`password`。Oracle 的 `database` 为服务名，支持可选 `schema` 和 `oracleProtocol`（`tcp` 或 `tcps`） |
 | API | `connectorType` 为 `api`，配置 `baseUrl` 与 `authType`。按需填 `queryParams`（URL 查询串）、`recordsPath`、`headers`（字符串映射，例如 `{"Accept":"application/json"}`）和 `options.testPath` |
 
-Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址使用 TCPS，对回环地址使用 TCP。编辑时省略该字段会保留已保存的选择，提交空字符串可恢复默认。TCPS 校验服务器证书和主机名。
+Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址使用 TCPS，对回环地址使用 TCP。编辑时省略该字段会保留已保存的选择，提交空字符串可恢复默认。TCPS 校验服务器证书和主机名。Oracle 监听器可以把会话重定向到其他实例，SCAN 地址即依靠该机制分发到 RAC 节点；平台允许此类重定向，但目标须落在配置地址的同一网段（私有地址只可重定向到私有地址，回环只可重定向到回环），且仅限报文中的全局单播地址，不接受链路本地或未指定地址，单次连接最多跟随 4 跳，端口必须与配置一致。连接失败时平台按原因区分类别：监听端口不可达、TLS 握手失败、凭据被拒、服务名不可用，分别给出对应提示。
 
 | 鉴权类型 | `authType` | 凭据配置 |
 | --- | --- | --- |

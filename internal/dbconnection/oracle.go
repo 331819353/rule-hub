@@ -3,12 +3,17 @@ package dbconnection
 import (
 	"context"
 	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 
 	goora "github.com/sijms/go-ora/v2"
 	"github.com/sijms/go-ora/v2/configurations"
 )
+
+// oracleRedirectLimit bounds the listener redirections followed for one connect.
+const oracleRedirectLimit = 4
 
 func validOracleServiceName(name string) bool {
 	// The driver embeds the service name in the Oracle Net connect descriptor.
@@ -52,6 +57,7 @@ func oracleConfig(cfg Config, password string) (*configurations.ConnectionConfig
 	}
 	options.DBAPrivilege = 0 // The driver otherwise requests SYSDBA for the SYS username.
 	options.Timeout = probeTimeout
+	// An empty protocol keeps the historical default: TLS for remote targets.
 	if cfg.OracleProtocol == "tcps" || cfg.OracleProtocol == "" && !isLoopback(cfg.Host) {
 		options.Protocol = "tcps"
 		options.SSL = true
@@ -60,46 +66,106 @@ func oracleConfig(cfg Config, password string) (*configurations.ConnectionConfig
 	return options, nil
 }
 
+// oracleRedirectAllowed accepts the nodes an Oracle listener redirects to, which
+// SCAN addresses use to hand out RAC instances. Redirection stays inside the
+// configured target's private or loopback range and only reaches global unicast
+// addresses, so a listener cannot pivot to link-local or unspecified targets.
+func oracleRedirectAllowed(original, redirect netip.Addr) bool {
+	original, redirect = original.Unmap(), redirect.Unmap()
+	if !original.IsValid() || !redirect.IsValid() {
+		return false
+	}
+	if original.IsLoopback() {
+		return redirect.IsLoopback()
+	}
+	if !redirect.IsGlobalUnicast() {
+		return false
+	}
+	if original.IsPrivate() {
+		// Private targets may redirect only to private addresses.
+		return redirect.IsPrivate()
+	}
+	return redirect == original
+}
+
+// boundOracleSocket keeps the newest socket tied to the probe lifetime, so the
+// driver's internal background queries cannot outlive the connection.
+func boundOracleSocket(ctx context.Context, socket net.Conn, dialErr error, cleanup *func()) (net.Conn, error) {
+	if dialErr != nil {
+		return nil, dialErr
+	}
+	if *cleanup != nil {
+		(*cleanup)()
+	}
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	*cleanup = func() {
+		stop()
+		_ = socket.Close()
+	}
+	return socket, nil
+}
+
+// oracleDialer connects the configured listener and the redirect targets its
+// SCAN address hands out. Every address is authorized before the socket opens.
+func oracleDialer(cfg Config, ctx context.Context, cleanup *func()) func(context.Context, string, string) (net.Conn, error) {
+	address := networkAddress(cfg.Host, cfg.Port)
+	var original netip.Addr
+	if parsed, err := netip.ParseAddr(cfg.Host); err == nil {
+		original = parsed.Unmap()
+	}
+	// Hostnames cannot be authorized ahead of lookup, so only the configured
+	// listener is reachable unless the target is an IP literal.
+	hostname := !original.IsValid()
+	dialer := net.Dialer{}
+	attempts := 0
+	return func(_ context.Context, network, target string) (net.Conn, error) {
+		if network != "tcp" || attempts >= oracleRedirectLimit {
+			return nil, ErrConnectionFailed
+		}
+		redirected := false
+		if hostname {
+			// A hostname target authorizes only the address the driver resolved.
+			redirected = attempts > 0
+		} else {
+			redirected = target != address
+		}
+		if redirected {
+			host, port, err := net.SplitHostPort(target)
+			if err != nil || port != strconv.Itoa(cfg.Port) {
+				return nil, ErrConnectionFailed
+			}
+			peer, err := netip.ParseAddr(host)
+			if err != nil || !oracleRedirectAllowed(original, peer) {
+				return nil, ErrConnectionFailed
+			}
+		}
+		attempts++
+		// Dial with the probe context so cancellation closes the socket promptly,
+		// which the driver reports as a context error rather than a lookup failure.
+		if cfg.Host == "localhost" && attempts == 1 {
+			socket, err := dialer.DialContext(ctx, network, networkAddress("127.0.0.1", cfg.Port))
+			if err != nil && ctx.Err() == nil {
+				socket, err = dialer.DialContext(ctx, network, networkAddress("::1", cfg.Port))
+			}
+			return boundOracleSocket(ctx, socket, err, cleanup)
+		}
+		socket, err := dialer.DialContext(ctx, network, target)
+		return boundOracleSocket(ctx, socket, err, cleanup)
+	}
+}
+
 func withOracleConnection(ctx context.Context, cfg Config, password string, run func(context.Context, *goora.Connection) error) error {
 	options, err := oracleConfig(cfg, password)
 	if err != nil {
 		return err
 	}
-	address := networkAddress(cfg.Host, cfg.Port)
-	dialed := false
 	var cleanup func()
 	defer func() {
 		if cleanup != nil {
 			cleanup()
 		}
 	}()
-	options.RegisterDial(func(_ context.Context, network, target string) (net.Conn, error) {
-		// Oracle Net listeners can redirect clients. Connect only to the configured listener.
-		if dialed || network != "tcp" || target != address {
-			return nil, ErrConnectionFailed
-		}
-		dialed = true
-		dialer := net.Dialer{}
-		var socket net.Conn
-		var err error
-		if cfg.Host == "localhost" {
-			socket, err = dialer.DialContext(ctx, network, networkAddress("127.0.0.1", cfg.Port))
-			if err != nil && ctx.Err() == nil {
-				socket, err = dialer.DialContext(ctx, network, networkAddress("::1", cfg.Port))
-			}
-		} else {
-			socket, err = dialer.DialContext(ctx, network, address)
-		}
-		if err == nil {
-			// Bound the whole probe, including the driver's internal background queries.
-			stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
-			cleanup = func() {
-				stop()
-				_ = socket.Close()
-			}
-		}
-		return socket, err
-	})
+	options.RegisterDial(oracleDialer(cfg, ctx, &cleanup))
 
 	conn, err := goora.NewConnection("", options)
 	if err != nil {

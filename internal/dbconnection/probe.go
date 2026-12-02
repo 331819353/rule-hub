@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -26,6 +28,14 @@ var (
 	ErrInvalidOracleProtocol = errors.New("invalid Oracle connection protocol")
 	ErrUnsupported           = errors.New("database connector is not supported")
 	ErrConnectionFailed      = errors.New("database connection or authentication failed")
+	// ErrListenerUnreachable reports that no TCP session could be established.
+	ErrListenerUnreachable = errors.New("database listener is unreachable")
+	// ErrTLSHandshake reports that the listener refused or failed TLS.
+	ErrTLSHandshake = errors.New("database TLS handshake failed")
+	// ErrCredentialsRejected reports that the server refused the credentials.
+	ErrCredentialsRejected = errors.New("database credentials rejected")
+	// ErrServiceUnavailable reports an unknown service name or closed database.
+	ErrServiceUnavailable = errors.New("database service is unavailable")
 )
 
 type Config struct {
@@ -101,6 +111,46 @@ func Check(ctx context.Context, cfg Config, password string) error {
 	var networkError net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()) {
 		return context.DeadlineExceeded
+	}
+	return classifyFailure(cfg, err)
+}
+
+// classifyFailure distinguishes the failure causes operators can act on.
+// settings carries the negotiated protocol so an EOF during a TCPS handshake can be
+// reported as a TLS failure instead of a generic authentication error.
+// Unrecognized errors keep reporting ErrConnectionFailed so callers' wording stays stable.
+func classifyFailure(settings Config, err error) error {
+	if errors.Is(err, ErrListenerUnreachable) || errors.Is(err, ErrTLSHandshake) ||
+		errors.Is(err, ErrCredentialsRejected) || errors.Is(err, ErrServiceUnavailable) {
+		return err
+	}
+	// A refused or unreachable listener surfaces as a dial error.
+	var operation *net.OpError
+	if errors.As(err, &operation) && operation.Op == "dial" {
+		return fmt.Errorf("%w: %w", ErrListenerUnreachable, err)
+	}
+	// TLS failures wrap handshake or certificate verification errors. A listener that
+	// speaks plain TCP drops a TCPS handshake, which the driver reports as a bare EOF.
+	useTLS := settings.OracleProtocol == "tcps" || settings.OracleProtocol == "" && !isLoopback(settings.Host)
+	if useTLS && errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: %w", ErrTLSHandshake, err)
+	}
+	var certificate *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	if errors.As(err, &certificate) || errors.As(err, &record) ||
+		strings.Contains(err.Error(), "tls:") || strings.Contains(err.Error(), "first record does not look like a TLS handshake") {
+		return fmt.Errorf("%w: %w", ErrTLSHandshake, err)
+	}
+	message := strings.ToUpper(err.Error())
+	for _, marker := range []string{"ORA-01017", "ORA-28000", "ORA-28001", "ACCESS DENIED", "ERROR 1045"} {
+		if strings.Contains(message, marker) {
+			return fmt.Errorf("%w: %w", ErrCredentialsRejected, err)
+		}
+	}
+	for _, marker := range []string{"ORA-12514", "ORA-12505", "ORA-12541", "ORA-12528", "UNKNOWN DATABASE", "ERROR 1049"} {
+		if strings.Contains(message, marker) {
+			return fmt.Errorf("%w: %w", ErrServiceUnavailable, err)
+		}
 	}
 	return ErrConnectionFailed
 }

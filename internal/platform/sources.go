@@ -769,12 +769,37 @@ func checkConnection(ctx context.Context, settings dbconnection.Config, password
 	err := dbconnection.Check(ctx, settings, password)
 	if err != nil {
 		check.Status = "failed"
-		check.Message = "无法登录数据库，请核对连接配置和凭据"
-		if errors.Is(err, context.DeadlineExceeded) {
-			check.Message = "连接测试超时"
-		}
+		check.Message = connectionFailureMessage(settings, err)
 	}
 	return check
+}
+
+// connectionFailureMessage explains the failure so operators can act on it.
+func connectionFailureMessage(settings dbconnection.Config, err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "连接测试超时"
+	case errors.Is(err, dbconnection.ErrListenerUnreachable):
+		return "无法连接数据库监听端口，请核对主机、端口及网络可达性"
+	case errors.Is(err, dbconnection.ErrTLSHandshake):
+		if settings.OracleProtocol == "tcp" {
+			return "数据库在 TCP 明文模式下拒绝了连接，请核对端口"
+		}
+		return "数据库 TLS 握手失败，请确认实例已启用 TCPS；若使用自签证书，需将 CA 加入部署环境信任库"
+	case errors.Is(err, dbconnection.ErrCredentialsRejected):
+		return "数据库拒绝了凭据，请核对用户名、密码及账号状态"
+	case errors.Is(err, dbconnection.ErrServiceUnavailable):
+		return "数据库服务名不可用，请核对服务名，并确认实例已注册到监听器"
+	case errors.Is(err, dbconnection.ErrInvalidServiceName):
+		return "Oracle 服务名格式无效，仅可包含字母、数字及 . _$#-"
+	case errors.Is(err, dbconnection.ErrInvalidOracleProtocol):
+		return "Oracle 连接协议无效，请选择 TCP 或 TCPS"
+	case errors.Is(err, dbconnection.ErrInvalidSchema):
+		return "模式名格式无效"
+	case errors.Is(err, dbconnection.ErrInvalidConfig):
+		return "连接配置格式无效，请核对主机、端口、服务名与用户名"
+	}
+	return "无法登录数据库，请核对连接配置和凭据"
 }
 
 type resultTable struct {
