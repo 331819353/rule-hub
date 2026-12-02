@@ -34,11 +34,7 @@ func TestReleaseSampleOverInteractiveScanWindow(t *testing.T) {
 	c := pg.Config()
 	conn := dbconnection.Config{ConnectorType: "postgresql", Host: c.Host, Port: int(c.Port), Username: c.User, Database: c.Database}
 	s := &Server{}
-	s.prober, err = dbconnection.NewProber("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	target, err := s.prober.ResultTarget(conn)
+	target, err := dbconnection.NewResultTarget(conn)
 	if err != nil {
 		t.Fatal(err)
 	}

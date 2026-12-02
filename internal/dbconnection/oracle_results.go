@@ -20,7 +20,7 @@ type oracleQuery func(string, []any, func([]driver.Value) error) error
 
 func withOracleResult(ctx context.Context, cfg Config, password string, run func(oracleQuery) error) error {
 	if cfg.ConnectorType != "oracle" {
-		return ErrTargetNotApproved
+		return ErrUnsupported
 	}
 	return withOracleConnection(ctx, cfg, password, func(operation context.Context, conn *goora.Connection) error {
 		tx, err := conn.BeginTx(operation, driver.TxOptions{})

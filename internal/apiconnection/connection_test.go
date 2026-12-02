@@ -2,8 +2,10 @@ package apiconnection
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,18 +65,13 @@ func TestHaierIAMRequiresCurrentUserAuthorization(t *testing.T) {
 		contacted.Store(true)
 	}))
 	defer server.Close()
-	for _, origins := range []string{server.URL, ""} {
-		tester, err := NewTester(origins)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg := Config{BaseURL: server.URL, AuthType: "haier_iam"}
-		err = tester.Test(context.Background(), cfg, Credentials{})
-		if !errors.Is(err, ErrUserAuthorizationUnavailable) {
-			t.Errorf("Test = %v, want %v", err, ErrUserAuthorizationUnavailable)
-		}
-		assertField(t, tester.Test(context.Background(), cfg, Credentials{Token: "sample"}), "/token")
+	tester := NewTester(true)
+	cfg := Config{BaseURL: server.URL, AuthType: "haier_iam"}
+	err := tester.Test(t.Context(), cfg, Credentials{})
+	if !errors.Is(err, ErrUserAuthorizationUnavailable) {
+		t.Errorf("Test = %v, want %v", err, ErrUserAuthorizationUnavailable)
 	}
+	assertField(t, tester.Test(t.Context(), cfg, Credentials{Token: "sample"}), "/token")
 	if contacted.Load() {
 		t.Error("Haier IAM attempted a request without delegated user authorization")
 	}
@@ -94,24 +91,45 @@ func TestRejectUnsafeTargetsAndPaths(t *testing.T) {
 	}
 	_, err := Normalize(Config{BaseURL: "https://service.example", RecordsPath: "$.items[0]"})
 	assertField(t, err, "/recordsPath")
+}
 
-	tester, err := NewTester("https://service.example, http://localhost:1234/")
-	if err != nil {
+func TestConfiguredRemoteAPI(t *testing.T) {
+	// Route the chosen business name to a TLS fixture without external DNS.
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "example.com:8443" || r.URL.Path != "/v1/items" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `[{"id":1}]`)
+	}))
+	defer upstream.Close()
+	tester := NewTester(false)
+	transport := tester.client.Transport.(*http.Transport)
+	transport.TLSClientConfig.RootCAs = upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "example.com:8443" {
+			return nil, errors.New("unexpected business address")
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	cfg := Config{BaseURL: "https://example.com:8443/v1", Options: Options{TestPath: "items"}, RecordsPath: "$"}
+	if err := tester.Test(t.Context(), cfg, Credentials{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range []string{"https://service.example:443/a", "http://localhost:1234/a"} {
-		if _, err := tester.Validate(Config{BaseURL: value}); err != nil {
-			t.Errorf("unexpected rejection of %s: %v", value, err)
-		}
+	var ids []string
+	err := tester.ReadResult(t.Context(), cfg, Credentials{}, ResultEndpoint{Path: "items"}, func(row map[string]json.RawMessage) error {
+		ids = append(ids, string(row["id"]))
+		return nil
+	})
+	if err != nil || len(ids) != 1 || ids[0] != "1" {
+		t.Fatalf("result ids = %v, error = %v", ids, err)
 	}
-	for _, value := range []string{"https://service.example:444/a", "http://127.0.0.1:1234", "https://localhost:1234/a"} {
-		if _, err := tester.Validate(Config{BaseURL: value}); !errors.Is(err, ErrTargetNotApproved) {
-			t.Errorf("Validate(%s) = %v", value, err)
-		}
-	}
-	if _, err := NewTester("https://service.example/path"); err == nil {
-		t.Error("allowed origin accepted with a path")
-	}
+}
+
+func TestPublicAPIRequiresHTTPS(t *testing.T) {
+	tester := NewTester(false)
+	assertField(t, tester.Test(t.Context(), Config{BaseURL: "http://localhost"}, Credentials{}), "/baseUrl")
 }
 
 func TestProbe(t *testing.T) {
@@ -142,10 +160,7 @@ func TestProbe(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	tester, err := NewTester(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(true)
 	base := Config{BaseURL: server.URL + "/api"}
 	standard := base
 	standard.AuthType, standard.AuthPrefix = "standard", "Bearer"

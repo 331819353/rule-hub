@@ -37,7 +37,7 @@ func (s *Server) apiResultSettings(rq *request, id string) (apiconnection.Config
 	}
 	settings, err := s.apiTester.Validate(*source.API)
 	if err != nil {
-		return empty, credentials, issue(403, "FORBIDDEN", "此接口地址未获准用于读取结果", "/sourceId")
+		return empty, credentials, apiValidationProblem(err)
 	}
 	credentials, err = s.getAPICredentials(rq, id)
 	return settings, credentials, err

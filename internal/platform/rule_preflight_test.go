@@ -95,7 +95,7 @@ func TestBudgetPreflightUsesOnlyRegisteredMetadata(t *testing.T) {
 		table.Fields = append(table.Fields, engine.Field{ID: field.name, Alias: strings.ToLower(field.name), ColumnName: field.name, Type: field.kind})
 	}
 	scope.ResultRegistrations = map[string]resultRegistration{table.ID: {Table: table}}
-	// No connection credentials, source, prober or Pi client are configured.
+	// No connection credentials, source or Pi client are configured.
 	scope.Sources = map[string]sourceRegistration{table.SourceID: {ID: table.SourceID, Connection: &dbconnection.Config{ConnectorType: "oracle"}}}
 	scope.MemberGrants["editor"][table.ID] = grant{}
 	cfg := json.RawMessage(`{"agentStyleRules":[{"ruleId":"colors","name":"预算配色","type":"color","enabled":true,"instruction":"达标用绿色，未达标用红色"}]}`)

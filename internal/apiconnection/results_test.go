@@ -32,15 +32,12 @@ func TestReadResultFollowsConfiguredCursor(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	tester, err := NewTester(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(true)
 	settings := Config{BaseURL: server.URL + "/v1", AuthType: "standard", AuthPrefix: "Bearer", RecordsPath: "data.entries"}
 	credentials := Credentials{Token: "test-token", Headers: map[string]string{"X-Scope": "example"}}
 	endpoint := ResultEndpoint{Path: "/results", NextCursorPath: "page.next", CursorParameter: "after"}
 	var ids []string
-	err = tester.ReadResult(context.Background(), settings, credentials, endpoint, func(row map[string]json.RawMessage) error {
+	err := tester.ReadResult(context.Background(), settings, credentials, endpoint, func(row map[string]json.RawMessage) error {
 		ids = append(ids, string(row["id"]))
 		return nil
 	})
@@ -64,12 +61,9 @@ func TestReadResultRejectsIncompletePaginatedResponses(t *testing.T) {
 				_, _ = io.WriteString(w, tc.response)
 			}))
 			defer server.Close()
-			tester, err := NewTester(server.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
+			tester := NewTester(true)
 			endpoint := ResultEndpoint{RecordsPath: "data", NextCursorPath: "next", CursorParameter: "after"}
-			err = tester.ReadResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(map[string]json.RawMessage) error { return nil })
+			err := tester.ReadResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(map[string]json.RawMessage) error { return nil })
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
@@ -88,13 +82,10 @@ func TestCompleteCursorScanPassesInteractivePageBudget(t *testing.T) {
 		fmt.Fprintf(w, `{"data":[{"id":%d}],"next":%s}`, page, next)
 	}))
 	defer server.Close()
-	tester, err := NewTester(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(true)
 	endpoint := ResultEndpoint{RecordsPath: "data", NextCursorPath: "next", CursorParameter: "after"}
 	seen := 0
-	err = tester.ScanResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(row map[string]json.RawMessage) error {
+	err := tester.ScanResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(row map[string]json.RawMessage) error {
 		if string(row["id"]) != strconv.Itoa(seen) {
 			t.Fatalf("expected %d, got %s", seen, row["id"])
 		}

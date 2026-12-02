@@ -115,16 +115,14 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	}
 	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC()}
 	err := s.apiTester.Test(rq.r.Context(), settings, credentials)
+	var validation *apiconnection.ValidationError
 	switch {
 	case err == nil:
 		return check, nil
 	case errors.Is(err, apiconnection.ErrUserAuthorizationUnavailable):
 		return sourceCheck{}, issue(503, "IAM_USER_AUTHORIZATION_UNAVAILABLE", "当前环境尚未接入海尔 IAM 用户授权，暂时无法测试此接口连接", "/authType")
-	case errors.Is(err, apiconnection.ErrTargetNotApproved):
-		p := denied()
-		p.Message, p.Field = "此接口地址尚未在部署环境获准测试", "/baseUrl"
-		p.Details = body{"reason": "TARGET_NOT_APPROVED"}
-		return sourceCheck{}, p
+	case errors.As(err, &validation):
+		return sourceCheck{}, apiValidationProblem(err)
 	case errors.Is(err, context.DeadlineExceeded):
 		check.Status, check.Message = "failed", "接口连接测试超时"
 	case errors.Is(err, apiconnection.ErrResponseTooLarge):

@@ -132,10 +132,9 @@ def check_connection_settings(client, tenant, suffix):
 
     check_source_test(client, sources + "/test", {**settings, "password": password}, "passed", password)
     check_source_test(client, sources + "/test", {**settings, "password": wrong_password}, "failed", wrong_password)
-    remote = client.admin("POST", sources + "/test", {**settings, "host": "192.0.2.1", "password": password},
-                          status=403, error="FORBIDDEN")
-    require_reason(remote, "TARGET_NOT_APPROVED", "external database host is rejected before its connection test")
-    require_connection_secrets_hidden(remote, password)
+    unresolved = "rulehub-source.invalid"
+    check_source_test(client, sources + "/test", {**settings, "host": unresolved, "password": wrong_password},
+                      "failed", wrong_password)
 
     tables_before = result_tables(client, tenant)
     name = f"工单数据库连接 {suffix}"
@@ -161,10 +160,9 @@ def check_connection_settings(client, tenant, suffix):
     check_source_test(client, path + "/test", {}, "failed", wrong_password)
     daily_update = client.admin("PATCH", path, {"name": updated_name, **daily_settings, "password": daily_password})
     require_connection_secrets_hidden(daily_update, daily_password)
-    client.admin("PATCH", path, {"name": updated_name, **daily_settings, "host": "192.0.2.1", "password": daily_password})
-    remote = client.admin("POST", path + "/test", {}, status=403, error="FORBIDDEN")
-    require_reason(remote, "TARGET_NOT_APPROVED", "a saved external target is denied before dialing")
-    require_connection_secrets_hidden(remote, daily_password)
+    remote = client.admin("PATCH", path, {"name": updated_name, **daily_settings, "host": unresolved, "password": wrong_password})
+    require("source.registerResults" in remote["capabilities"], "registered connections support result registration at their configured address")
+    check_source_test(client, path + "/test", {}, "failed", wrong_password)
     client.admin("PATCH", path, {"name": updated_name, **daily_settings, "password": daily_password})
     client.admin("PATCH", path, {"name": updated_name, **daily_settings})
     check_source_test(client, path + "/test", {}, "passed", daily_password)
@@ -431,7 +429,7 @@ def run(base_url):
     tables = result_tables(client, tenant)
     details_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_list"]["fields"]}
     daily_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_daily"]["fields"]}
-    print("PASS database connections, credential replacement, pre-dial rejection and independent result tables")
+    print("PASS database connections, credential replacement, unreachable hosts and independent result tables")
 
     details_code, daily_code, topic_code, rule_code, data_code = [
         f"{code}_{suffix}" for code in ("ticket_list", "ticket_daily", "ticket_ops", "ticket_rules", "ticket_data")

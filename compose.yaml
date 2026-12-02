@@ -24,8 +24,6 @@ services:
       RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@postgres:5432/rulehub_ticket_details?sslmode=disable
       RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@postgres:5432/rulehub_ticket_daily?sslmode=disable
       RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key
-      RULEHUB_DATABASE_TARGETS: ${RULEHUB_DATABASE_TARGETS:-}
-      RULEHUB_ALLOWED_API_ORIGINS: ${RULEHUB_ALLOWED_API_ORIGINS:-}
       RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
       RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
       RULEHUB_EMBEDDING_API_KEY: ${RULEHUB_EMBEDDING_API_KEY:-}

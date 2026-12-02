@@ -317,13 +317,13 @@ def main():
         command(["go", "build", "-tags", "rulehub_testlogin", "-o", str(binary), "./cmd/rulehub"], timeout=300)
         with database_containers(prefix, ("postgresql", "mysql")) as names, api_fixture() as api_port:
             ports = {**provision(names), "api": api_port}
-            with platform_fixture(directory, binary, ports, api_port) as url:
+            with platform_fixture(directory, binary, ports) as url:
                 if not release:
                     exercise(Client(url), ports)
                     return
                 path, key = prepare_release_check(Client(url), ports)
             # Stop the bootstrap process before starting the supplied binary with the same isolated DB and connection key.
-            with platform_fixture(directory, release, ports, api_port) as url:
+            with platform_fixture(directory, release, ports) as url:
                 reader = Client(url)
                 reader.request("GET", path + "/rules?serviceVersion=1", token=key, status=403, error="OUTPUT_NOT_SUBSCRIBED")
                 verify_volume(reader, path, key)

@@ -272,8 +272,8 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 	}
 	if rq.canManageSource(registration) && sourceWritePermission(rq) == nil {
 		caps = append(caps, "source.edit", "source.enable", "source.disable")
-		_, targetErr := s.prober.Validate(settings.Config)
-		if !registration.Disabled && (registration.Connection != nil && targetErr == nil ||
+		_, configErr := dbconnection.Normalize(settings.Config)
+		if !registration.Disabled && (registration.Connection != nil && configErr == nil ||
 			settings.API != nil && settings.API.AuthType != "haier_iam") {
 			caps = append(caps, "source.registerResults")
 		}
@@ -694,8 +694,7 @@ func (s *Server) testNewConnection(rq *request) (any, int, error) {
 		check, err := s.checkAPIConnection(rq, *settings.API, apiCredentials)
 		return check, http.StatusOK, err
 	}
-	check, err := s.checkConnection(rq.r.Context(), settings.Config, password)
-	return check, http.StatusOK, err
+	return checkConnection(rq.r.Context(), settings.Config, password), http.StatusOK, nil
 }
 
 func (s *Server) testSavedConnection(rq *request, registration sourceRegistration, settings sourceConnection) (any, int, error) {
@@ -733,10 +732,7 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 		if err != nil {
 			return nil, 0, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的连接凭据不可用，请重新设置密码", "")
 		}
-		check, err = s.checkConnection(ctx, settings.Config, password)
-		if err != nil {
-			return nil, 0, err
-		}
+		check = checkConnection(ctx, settings.Config, password)
 	}
 	if settings.API == nil || settings.API.AuthType != "haier_iam" {
 		rq.tenant.SourceChecks[registration.ID] = check
@@ -745,23 +741,17 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 	return check, http.StatusOK, nil
 }
 
-func (s *Server) checkConnection(ctx context.Context, settings dbconnection.Config, password string) (sourceCheck, error) {
+func checkConnection(ctx context.Context, settings dbconnection.Config, password string) sourceCheck {
 	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC()}
-	err := s.prober.Check(ctx, settings, password)
-	switch {
-	case err == nil:
-		return check, nil
-	case errors.Is(err, dbconnection.ErrTargetNotApproved):
-		p := denied()
-		p.Message, p.Field = "此连接目标尚未在部署环境获准测试", "/host"
-		p.Details = body{"reason": "TARGET_NOT_APPROVED"}
-		return sourceCheck{}, p
-	case errors.Is(err, context.DeadlineExceeded):
-		check.Status, check.Message = "failed", "连接测试超时"
-	default:
-		check.Status, check.Message = "failed", "无法登录数据库，请核对连接配置和凭据"
+	err := dbconnection.Check(ctx, settings, password)
+	if err != nil {
+		check.Status = "failed"
+		check.Message = "无法登录数据库，请核对连接配置和凭据"
+		if errors.Is(err, context.DeadlineExceeded) {
+			check.Message = "连接测试超时"
+		}
 	}
-	return check, nil
+	return check
 }
 
 type resultTable struct {

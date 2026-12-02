@@ -66,9 +66,9 @@ func withOracleConnection(ctx context.Context, cfg Config, password string, run 
 		}
 	}()
 	options.RegisterDial(func(_ context.Context, network, target string) (net.Conn, error) {
-		// Oracle Net listeners can redirect clients. Probe only the approved target.
+		// Oracle Net listeners can redirect clients. Connect only to the configured listener.
 		if dialed || network != "tcp" || target != address {
-			return nil, ErrTargetNotApproved
+			return nil, ErrConnectionFailed
 		}
 		dialed = true
 		dialer := net.Dialer{}

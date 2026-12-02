@@ -43,7 +43,7 @@ func TestOraclePublishedBudgetStream(t *testing.T) {
 	if err = s.ConfigurePiAgent(os.Getenv("RULEHUB_TEST_BUDGET_PI"), os.Getenv("RULEHUB_TEST_BUDGET_PI_TOKEN")); err != nil {
 		t.Fatal(err)
 	}
-	target, err := s.prober.ResultTarget(conn)
+	target, err := dbconnection.NewResultTarget(conn)
 	if err != nil {
 		t.Fatal(err)
 	}

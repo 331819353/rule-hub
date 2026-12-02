@@ -316,13 +316,11 @@ def api_fixture():
 
 
 @contextmanager
-def platform_fixture(directory, binary, ports, api_port=None, overrides=None):
+def platform_fixture(directory, binary, ports, *, overrides=None):
     log_path = directory / "platform.log"
     env = {key: value for key, value in os.environ.items() if not key.startswith(("RULEHUB_", "HAIER_IAM_"))}
     env.update(RULEHUB_LOCAL_MODE="1", RULEHUB_PORT="0", RULEHUB_CONNECTION_KEY_FILE=str(directory / "connection.key"),
                RULEHUB_DATABASE_URL=f"postgres://postgres:{DB_PASSWORD}@127.0.0.1:{ports['postgresql']}/{DB_NAME}?sslmode=disable")
-    if api_port is not None:
-        env["RULEHUB_ALLOWED_API_ORIGINS"] = f"http://127.0.0.1:{api_port}"
     env.update(overrides or {})
     with log_path.open("w") as log, subprocess.Popen([str(binary)], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT) as process:
         opener = build_opener(ProxyHandler({}))

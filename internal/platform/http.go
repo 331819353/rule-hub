@@ -43,7 +43,6 @@ type Server struct {
 	source                                     SampleSource
 	tables                                     map[string]engine.Table
 	cursorKey                                  []byte
-	prober                                     *dbconnection.Prober
 	apiTester                                  *apiconnection.Tester
 	credentials                                connectionCredentials
 	assistant                                  localAssistant
@@ -63,12 +62,12 @@ func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
 	return nil
 }
 
-func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, prober *dbconnection.Prober, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client) (*Server, error) {
+func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client) (*Server, error) {
 	credentials, err := newConnectionCredentials(connectionKey)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), prober: prober, apiTester: apiTester, credentials: credentials, haierIAM: haierIAM}
+	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), apiTester: apiTester, credentials: credentials, haierIAM: haierIAM}
 	if source != nil {
 		for _, table := range engine.FixtureTables() {
 			s.tables[table.ID] = table

@@ -39,48 +39,14 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
-func TestOnlyLoopbackAndExactApprovedAddress(t *testing.T) {
-	p, err := NewProber("DB.Example.:5432, [2001:db8::1]:3306")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		host    string
-		port    int
-		allowed bool
-	}{
-		{"localhost", 15432, true},
-		{"127.0.0.2", 13306, true},
-		{"::1", 3306, true},
-		{"db.example", 5432, true},
-		{"db.example", 5433, false},
-		{"sub.db.example", 5432, false},
-		{"2001:db8::1", 3306, true},
-		{"2001:db8::1", 5432, false},
-		{"localhost.example", 5432, false},
-		{"10.0.0.1", 5432, false},
-	} {
-		_, err := p.Validate(Config{ConnectorType: "postgresql", Host: tc.host, Port: tc.port, Database: "tickets", Username: "viewer"})
-		if (tc.allowed && err != nil) || (!tc.allowed && !errors.Is(err, ErrTargetNotApproved)) {
-			t.Errorf("%s:%d: %v", tc.host, tc.port, err)
-		}
-	}
-	for _, invalid := range []string{"*.example:5432", "db.example", "db.example:0", "db.example:5432,"} {
-		if _, err := NewProber(invalid); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("allowlist entry %q: %v", invalid, err)
-		}
-	}
-	tls := verifiedTLS("db.example")
+func TestRemoteMySQLRequiresVerifiedTLS(t *testing.T) {
+	tls := mysqlOptions(Config{Host: "db.example", Port: 3306}, "sample").TLS
 	if tls == nil || tls.ServerName != "db.example" || tls.InsecureSkipVerify || verifiedTLS("localhost") != nil {
-		t.Fatal("TLS configuration does not enforce the approved hostname")
+		t.Fatal("unexpected TLS configuration for local or remote connections")
 	}
 }
 
 func TestConnectionErrorsDoNotExposeCredentials(t *testing.T) {
-	p, err := NewProber("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, connector := range []string{"postgresql", "mysql", "starrocks", "oracle"} {
 		t.Run(connector, func(t *testing.T) {
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -100,7 +66,7 @@ func TestConnectionErrorsDoNotExposeCredentials(t *testing.T) {
 				ConnectorType: connector, Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
 				Database: "ticket-db", Username: "confidential-user",
 			}
-			err = p.Check(context.Background(), cfg, "secret-password")
+			err = Check(context.Background(), cfg, "secret-password")
 			if err != ErrConnectionFailed {
 				t.Fatalf("got non-sanitized or unexpected connection error: %v", err)
 			}
@@ -151,10 +117,6 @@ func TestNormalizeOracle(t *testing.T) {
 }
 
 func TestOracleProbeRespectsCancellation(t *testing.T) {
-	p, err := NewProber("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -177,7 +139,7 @@ func TestOracleProbeRespectsCancellation(t *testing.T) {
 	cfg := Config{ConnectorType: "oracle", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port,
 		Database: "FREEPDB1", Username: "reader"}
 	started := time.Now()
-	if err := p.Check(ctx, cfg, "secret-password"); err != context.DeadlineExceeded {
+	if err := Check(ctx, cfg, "secret-password"); err != context.DeadlineExceeded {
 		t.Fatalf("got %v, want a deadline error", err)
 	}
 	if time.Since(started) >= probeTimeout/2 {
@@ -193,36 +155,21 @@ func TestOracleProbeRespectsCancellation(t *testing.T) {
 	}
 }
 
-func TestResultTargetPolicy(t *testing.T) {
+func TestConfiguredRemoteDatabase(t *testing.T) {
 	for _, connector := range []string{"postgresql", "oracle", "mysql", "starrocks"} {
 		t.Run(connector, func(t *testing.T) {
-			cfg := Config{ConnectorType: connector, Host: "results.corp", Port: 16400, Database: "results", Username: "reader"}
-			prober, err := NewProber("results.corp:16400")
-			if err != nil {
-				t.Fatal(err)
-			}
-			target, err := prober.ResultTarget(cfg)
+			cfg := Config{ConnectorType: connector, Host: "warehouse.example", Port: 16400, Database: "results", Username: "reader"}
+			target, err := NewResultTarget(cfg)
 			if err != nil || target.config != cfg {
-				t.Fatalf("approved target: %+v %v", target, err)
+				t.Fatalf("result target: %+v, %v", target, err)
 			}
-			// A cancelled context exercises dispatch without reaching a network target.
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if _, err := target.Catalog(ctx, "fixture", ""); err == nil || errors.Is(err, ErrTargetNotApproved) {
-				t.Fatalf("approved catalog did not reach the connector: %v", err)
+			if err := Check(ctx, cfg, "sample"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("connection test: %v, want context.Canceled", err)
 			}
-			cfg.Port++
-			if _, err := prober.ResultTarget(cfg); !errors.Is(err, ErrTargetNotApproved) {
-				t.Fatalf("unlisted port: %v", err)
-			}
-			cfg.Port--
-			var noTargets *Prober
-			if _, err := noTargets.ResultTarget(cfg); !errors.Is(err, ErrTargetNotApproved) {
-				t.Fatalf("unlisted host: %v", err)
-			}
-			cfg.Host = "127.0.0.1"
-			if _, err := noTargets.ResultTarget(cfg); err != nil {
-				t.Fatalf("local target: %v", err)
+			if _, err := target.Catalog(ctx, "sample", ""); !errors.Is(err, context.Canceled) {
+				t.Fatalf("catalog: %v, want context.Canceled", err)
 			}
 		})
 	}
@@ -235,6 +182,6 @@ func TestRemotePostgresRequiresVerifiedTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pg.TLSConfig == nil || pg.TLSConfig.InsecureSkipVerify || pg.TLSConfig.ServerName != cfg.Host || len(pg.Fallbacks) > 0 {
-		t.Fatal("remote PostgreSQL results must verify the approved server and disallow plaintext fallback")
+		t.Fatal("remote PostgreSQL results must verify the configured server and disallow plaintext fallback")
 	}
 }

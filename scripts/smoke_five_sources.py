@@ -414,7 +414,7 @@ def main():
         command(["go", "build", "-tags", "rulehub_testlogin", "-o", str(binary), "./cmd/rulehub"], timeout=300)
         with database_containers(prefix) as names, api_fixture() as api_port:
             ports = {**provision(names), "api": api_port}
-            with platform_fixture(directory, binary, ports, api_port) as url:
+            with platform_fixture(directory, binary, ports) as url:
                 client = Client(url)
                 session = client.login()
                 base = "/records/" + session["contentScope"]

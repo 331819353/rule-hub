@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 | Pi Agent 模型 | 将 OpenAI 兼容 API 的基础地址填入 `RULEHUB_PI_MODEL_URL`，模型标识填入 `RULEHUB_PI_MODEL`，按服务要求设置 `RULEHUB_PI_MODEL_API_KEY`。两项模型配置均留空时，Pi 以无模型模式启动，完成模型配置后可执行依赖模型的任务。 |
 | Go 与 Pi 的内部身份 | Compose 默认生成并保存随机服务令牌。可设置 `RULEHUB_PI_TOKEN`，让 Go 和 Pi 共用指定值。 |
 | 语义检索 | 设置 `RULEHUB_EMBEDDING_URL`（完整嵌入接口地址）和 `RULEHUB_EMBEDDING_MODEL`，按需设置 `RULEHUB_EMBEDDING_API_KEY`。 |
-| 业务源目标 | 数据库连接测试和结果读取均按 `RULEHUB_DATABASE_TARGETS` 校验远程 `host:port`，多个目标用逗号分隔。使用 Go 运行环境信任的数据库服务器证书，Oracle 填写 TCPS 端口。`RULEHUB_ALLOWED_API_ORIGINS` 接受逗号分隔的 API 源地址。目标须从 Go 容器可达。 |
+| 业务源目标 | 在「数据源」填写数据库主机及端口或 API 的 HTTPS Base URL。Go 服务须能解析并访问业务地址、信任上游服务器证书。Oracle 使用 TCPS。本地模式也支持回环 HTTP 地址。 |
 
 仅在使用合成数据的隔离实例中，可启用测试构建并省略海尔 IAM 配置。该构建允许用样例身份登录，规则服务调用也可省略通常必需的 `topicCode` 参数。启动后可打开[样例登录地址](http://127.0.0.1:8080/api/v1/admin/auth/login?account=primary)。
 
@@ -46,7 +46,7 @@ RULEHUB_HTTP_PORT=18080 RULEHUB_POSTGRES_PORT=55433 RULEHUB_REDIS_PORT=56380 \
 | 联调与验收 | 使用独立平台库、凭据和服务账号。登记获准的业务源，分别验证数据库、HTTP、企业 IAM 和模型端点，以及按组织和字段收窄后的结果 |
 | 生产 | 首个环境按单机容器部署。管理端和外部 API 经过反向代理，平台库、缓存、Go↔Pi 内部接口在容器私网。企业 IAM、内网模型和业务源使用获准的企业网络连接 |
 
-入口使用 HTTPS，为 React 与 Go 提供同源访问，并允许 IAM 授权回调。外部 API 的认证头转发给 Go，由 Go 读取平台库完成令牌校验。Go 使用服务令牌调用内部 Pi 接口。入口对助手事件流及时转发，代理超时须与整轮任务预算协调。Go 仅访问获准数据库、结果 API、IAM、凭据服务和企业内网嵌入服务。Pi 在配置的模型端点处理获准的任务输入。API 连接器使用已登记的上游目标、只读范围与 TLS 策略，由环境出站规则约束。业务源恢复由数据提供方负责，平台发布与迁移使用独立平台库。
+入口使用 HTTPS，为 React 与 Go 提供同源访问，并允许 IAM 授权回调。外部 API 的认证头转发给 Go，由 Go 读取平台库完成令牌校验。Go 使用服务令牌调用内部 Pi 接口。入口对助手事件流及时转发，代理超时须与整轮任务预算协调。Go 按数据源配置连接业务数据库和结果 API，并按部署配置连接 IAM、凭据服务和企业内网嵌入服务。Pi 在配置的模型端点处理获准的任务输入。API 连接器使用已登记的上游目标、只读范围与 TLS 策略，由环境出站规则约束。业务源恢复由数据提供方负责，平台发布与迁移使用独立平台库。
 
 ### 生产环境单机容器拓扑
 

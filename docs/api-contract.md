@@ -91,7 +91,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 
 ### 真实数据准入
 
-部署目录预先登记 `datasetId`、规范列名及组织列，并绑定一个固定数据库目标与表或视图，或绑定一个固定 API 目标及 `resultMappingId`。平台级目录接口只返回登记元数据。租户管理员通过本租户的准入列表选择已批准的数据集，Go 只解析来自可信目录的目标。
+部署目录预先登记 `datasetId`、规范列名及组织列，并绑定一个固定数据库目标与表或视图，或绑定一个固定 API 目标及 `resultMappingId`。平台级目录接口只返回登记元数据。通过目录登记的数据集由本租户的准入列表确定，Go 使用该目录条目绑定的目标。直接填写数据库或 API 地址的连接使用下文的[数据源连接配置](#数据源连接配置)。
 
 | 方法与租户路径 | 请求或结果 |
 | --- | --- |
@@ -166,9 +166,9 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 
 数据源创建、凭据测试、目录、元数据、结果表启用及登记均复核当前准入。临时租户的真实源操作返回 `403 FORBIDDEN`，`details.reason` 为 `FORMAL_TENANT_REQUIRED`。正式租户只读有效批准的数据集及其范围。请求涉及已知但未获准的数据集，或当前源已无有效批准可供目录或刷新时，返回 `403 FORBIDDEN`，`details.reason` 为 `DATA_ADMISSION_REQUIRED`。既有登记与版本可保留用于授权范围内的影响查看。[真实数据准入](#真实数据准入)
 
-### 本地数据源连接配置
+### 数据源连接配置
 
-本地正式租户的 `POST /sources` 和 `POST /sources/test` 接收直接连接配置。`POST /sources` 另需 `name`，`PATCH /sources/{sourceId}` 接收需要更新的字段。`GET /sources` 可用 `connectorType`、`name`、`status` 筛选。状态为 `active` 或 `disabled`。已保存连接可用原有 `/test`、`/enable`、`/disable` 和删除接口管理。
+正式租户的 `POST /sources` 和 `POST /sources/test` 接收直接连接配置。`POST /sources` 另需 `name`，`PATCH /sources/{sourceId}` 接收需要更新的字段。`GET /sources` 可用 `connectorType`、`name`、`status` 筛选。状态为 `active` 或 `disabled`。已保存连接可用原有 `/test`、`/enable`、`/disable` 和删除接口管理。
 
 | 类型 | 字段 |
 | --- | --- |
@@ -183,7 +183,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 
 请求头模式发送 Bearer 令牌时，设置 `authHeader` 为 `Authorization`，`authPrefix` 为 `Bearer`。通过 `X-API-Key` 发送 API Key 时，设置 `authHeader` 为 `X-API-Key`，`authPrefix` 为空字符串。
 
-API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP 2xx。填写 `recordsPath` 时同时要求对应值为 JSON 数组，响应大小上限为 1 MiB。部署通过 `RULEHUB_ALLOWED_API_ORIGINS` 配置允许进行普通连接测试的源地址。
+API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP 2xx。填写 `recordsPath` 时同时要求对应值为 JSON 数组，响应大小上限为 1 MiB。普通 API 使用连接配置中的 HTTPS 地址，本地模式也支持回环 HTTP 地址。
 
 海尔 IAM 的 `GET /auth/haier/start` 需要有效平台会话。用户在 IAM 完成授权后，通过登记的 `/idp/callback` 返回。Go 使用一次性状态绑定当前浏览器会话，交换授权码并在服务端暂存用户令牌。当前验证目标为部署配置的 IAM 主机上的 `/api/oauth/account/info`，`recordsPath` 留空。测试结果即时返回给当前用户。缺少部署配置时返回 `503 IAM_USER_AUTHORIZATION_UNAVAILABLE`，用户尚未授权或授权失效时返回 `401 IAM_USER_AUTHORIZATION_REQUIRED`。
 
@@ -197,7 +197,7 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 ### 结果表和 API 结果登记
 
-正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。四种数据库均支持回环连接和 `RULEHUB_DATABASE_TARGETS` 明确批准的 TLS 主机与端口，Oracle 使用 TCPS。目录、登记、字段取值与结果查询使用同一目标授权。MySQL 和 StarRocks 的结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
+正式租户管理员可通过已保存的 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 连接登记结果。目录、登记、字段取值与结果查询均使用连接中配置的主机与端口。四种数据库的远程连接校验服务器证书，Oracle 使用 TCPS。MySQL 和 StarRocks 的结果表限已配置数据库。MySQL 使用主键或非空唯一索引，StarRocks 使用非空主键或唯一键模型。Oracle `DATE` 含时分秒，登记时映射为时间戳。以下路径相对于租户前缀。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
@@ -214,7 +214,7 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 登记、发布和查数校验字段类型及稳定键。数据库查数会将可安全执行的转换和组织授权绑定到 SQL。API 读取获准来源，平台按登记字段类型、当前组织权限和同一套筛选规则处理响应。
 
-HTTP API 发起 GET 请求，使用已保存的免鉴权或请求头鉴权连接，接口 Origin 须在 `RULEHUB_ALLOWED_API_ORIGINS` 里获准。`api.path` 相对来源 Base URL，留空读取 Base URL。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。可空字段缺省时视作空值。`api.sortKeyColumnNames` 按顺序指定唯一且非空的键字段。
+HTTP API 发起 GET 请求，使用已保存的免鉴权或请求头鉴权连接。`api.path` 相对来源 Base URL，留空读取 Base URL。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。可空字段缺省时视作空值。`api.sortKeyColumnNames` 按顺序指定唯一且非空的键字段。
 
 游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复、字段类型不符或排序键重复时返回配置错误。登记、发布契约校验以及完整加工查询一直读到末页，单页响应上限为 16 MiB，整个读取受超时约束。其他使用交互式读取的 API 明细和预览保留每次 100 页、50,000 条来源记录和总计 16 MiB 的预算。统计、规则以及调用方参数的筛选在平台完成。[数据源接入与联调](product-requirements.md#待决事项)
 

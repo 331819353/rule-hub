@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -23,7 +24,6 @@ const (
 )
 
 var (
-	ErrTargetNotApproved            = errors.New("API connection target is not approved")
 	ErrConnectionFailed             = errors.New("API connection failed")
 	ErrResponseStatus               = errors.New("API returned an unsuccessful status")
 	ErrResponseInvalid              = errors.New("API response does not contain the configured record array")
@@ -268,34 +268,39 @@ func validRecordsPath(path string) bool {
 }
 
 type Tester struct {
-	origins map[string]bool
-	client  *http.Client
+	client    *http.Client
+	localMode bool
 }
 
-func NewTester(allowedOrigins string) (*Tester, error) {
-	origins := map[string]bool{}
-	if strings.TrimSpace(allowedOrigins) != "" {
-		for entry := range strings.SplitSeq(allowedOrigins, ",") {
-			u, err := parseBaseURL(strings.TrimSpace(entry))
-			if err != nil || (u.Path != "" && u.Path != "/") {
-				return nil, errors.New("invalid approved API origin")
-			}
-			origins[origin(u)] = true
+func NewTester(localMode bool) *Tester {
+	localDialer := net.Dialer{Timeout: probeTimeout}
+	// Check the address chosen by DNS at dial time. Business services may
+	// use private network addresses, but never link-local or unspecified ones.
+	remoteDialer := net.Dialer{Timeout: probeTimeout, Control: func(_, address string, _ syscall.RawConn) error {
+		endpoint, err := netip.ParseAddrPort(address)
+		if err != nil || !endpoint.Addr().Unmap().IsGlobalUnicast() {
+			return ErrConnectionFailed
 		}
-	}
-	dialer := &net.Dialer{Timeout: probeTimeout}
+		return nil
+	}}
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(address)
-				if err != nil || host != "localhost" {
-					return dialer.DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
 				}
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+				if !isLoopback(host) {
+					return remoteDialer.DialContext(ctx, network, address)
+				}
+				if host != "localhost" {
+					return localDialer.DialContext(ctx, network, address)
+				}
+				conn, err := localDialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 				if err == nil || ctx.Err() != nil {
 					return conn, err
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
+				return localDialer.DialContext(ctx, network, net.JoinHostPort("::1", port))
 			},
 			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
 			ForceAttemptHTTP2:      true,
@@ -304,32 +309,38 @@ func NewTester(allowedOrigins string) (*Tester, error) {
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Tester{origins: origins, client: client}, nil
+	return &Tester{client: client, localMode: localMode}
 }
-
-func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
 
 func (p *Tester) Validate(cfg Config) (Config, error) {
 	cfg, err := Normalize(cfg)
 	if err != nil {
 		return Config{}, err
 	}
-	if _, err := p.approvedTarget(cfg.BaseURL); err != nil {
-		return Config{}, err
+	if !p.localMode && cfg.AuthType != "haier_iam" && strings.HasPrefix(cfg.BaseURL, "http://") {
+		return Config{}, invalid("/baseUrl", "企业入口下的 API 连接须使用 HTTPS")
 	}
 	return cfg, nil
 }
 
-func (p *Tester) approvedTarget(baseURL string) (*url.URL, error) {
-	u, err := url.Parse(baseURL)
-	if err != nil || !p.origins[origin(u)] {
-		return nil, ErrTargetNotApproved
+func endpointURL(baseURL, relativePath string) (*url.URL, error) {
+	target, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, err
 	}
-	return u, nil
+	if relativePath != "" {
+		path, err := url.PathUnescape(relativePath)
+		if err != nil {
+			return nil, err
+		}
+		target.Path = strings.TrimSuffix(target.Path, "/") + path
+		target.RawPath = ""
+	}
+	return target, nil
 }
 
 func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) error {
-	cfg, err := Normalize(cfg)
+	cfg, err := p.Validate(cfg)
 	if err != nil {
 		return err
 	}
@@ -339,14 +350,9 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	if cfg.AuthType == "haier_iam" {
 		return ErrUserAuthorizationUnavailable
 	}
-	target, err := p.approvedTarget(cfg.BaseURL)
+	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath)
 	if err != nil {
 		return err
-	}
-	if cfg.Options.TestPath != "" {
-		path, _ := url.PathUnescape(cfg.Options.TestPath)
-		target.Path = strings.TrimSuffix(target.Path, "/") + path
-		target.RawPath = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()

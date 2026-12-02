@@ -82,14 +82,9 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	if err != nil {
 		return err
 	}
-	target, err := p.approvedTarget(cfg.BaseURL)
+	target, err := endpointURL(cfg.BaseURL, endpoint.Path)
 	if err != nil {
 		return err
-	}
-	if endpoint.Path != "" {
-		path, _ := url.PathUnescape(endpoint.Path)
-		target.Path = strings.TrimSuffix(target.Path, "/") + path
-		target.RawPath = ""
 	}
 	remaining, seenRows := int64(maxResultBytes), 0
 	seenCursors := map[string]bool{}

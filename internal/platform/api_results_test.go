@@ -20,10 +20,7 @@ func TestFetchAPIResultUsesDeclaredTypesAndOrganizationGrant(t *testing.T) {
 		]`)
 	}))
 	defer server.Close()
-	tester, err := apiconnection.NewTester(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(true)
 	s := &Server{apiTester: tester}
 	table := engine.Table{OrganizationFieldID: "org", SortKeyFieldIDs: []string{"id"}, Fields: []engine.Field{
 		{ID: "org", ColumnName: "org", Type: "string"},

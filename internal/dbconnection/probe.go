@@ -23,7 +23,6 @@ var (
 	ErrInvalidConfig      = errors.New("invalid database connection configuration")
 	ErrInvalidServiceName = errors.New("invalid Oracle service name")
 	ErrInvalidSchema      = errors.New("invalid database schema")
-	ErrTargetNotApproved  = errors.New("database connection target is not approved")
 	ErrUnsupported        = errors.New("database connector is not supported")
 	ErrConnectionFailed   = errors.New("database connection or authentication failed")
 )
@@ -35,30 +34,6 @@ type Config struct {
 	Database      string `json:"database"`
 	Username      string `json:"username"`
 	Schema        string `json:"schema,omitempty"`
-}
-
-type Prober struct {
-	targets map[string]struct{}
-}
-
-func NewProber(approvedTargets string) (*Prober, error) {
-	p := &Prober{targets: map[string]struct{}{}}
-	if strings.TrimSpace(approvedTargets) == "" {
-		return p, nil
-	}
-	for _, entry := range strings.Split(approvedTargets, ",") {
-		host, port, err := net.SplitHostPort(strings.TrimSpace(entry))
-		if err != nil {
-			return nil, ErrInvalidConfig
-		}
-		host = normalizeHost(host)
-		number, err := strconv.Atoi(port)
-		if err != nil || host == "" || !validPort(number) {
-			return nil, ErrInvalidConfig
-		}
-		p.targets[networkAddress(host, number)] = struct{}{}
-	}
-	return p, nil
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -93,24 +68,8 @@ func Normalize(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func (p *Prober) Validate(cfg Config) (Config, error) {
+func Check(ctx context.Context, cfg Config, password string) error {
 	cfg, err := Normalize(cfg)
-	if err != nil {
-		return Config{}, err
-	}
-	if !isLoopback(cfg.Host) {
-		if p == nil {
-			return Config{}, ErrTargetNotApproved
-		}
-		if _, allowed := p.targets[networkAddress(cfg.Host, cfg.Port)]; !allowed {
-			return Config{}, ErrTargetNotApproved
-		}
-	}
-	return cfg, nil
-}
-
-func (p *Prober) Check(ctx context.Context, cfg Config, password string) error {
-	cfg, err := p.Validate(cfg)
 	if err != nil {
 		return err
 	}

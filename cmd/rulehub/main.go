@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rulehub/internal/apiconnection"
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/fixtures"
 	"rulehub/internal/haieriam"
 	"rulehub/internal/platform"
@@ -56,14 +55,6 @@ func run() error {
 		}
 		source = tickets
 	}
-	prober, err := dbconnection.NewProber(os.Getenv("RULEHUB_DATABASE_TARGETS"))
-	if err != nil {
-		return err
-	}
-	apiTester, err := apiconnection.NewTester(os.Getenv("RULEHUB_ALLOWED_API_ORIGINS"))
-	if err != nil {
-		return err
-	}
 	connectionKey, err := localConnectionKey()
 	if err != nil {
 		return err
@@ -76,7 +67,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	api, err := platform.New(initCtx, db, source, prober, apiTester, connectionKey, iam)
+	api, err := platform.New(initCtx, db, source, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam)
 	if err != nil {
 		return err
 	}

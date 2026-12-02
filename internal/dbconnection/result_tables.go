@@ -44,19 +44,19 @@ type ResultTable struct {
 	SortKey  []string       `json:"sortKeyColumnNames"`
 }
 
-// ResultTarget holds a normalized connection approved by the deployment's target policy.
+// ResultTarget holds the normalized connection used to read registered tables.
 type ResultTarget struct {
 	config Config
 }
 
-func (p *Prober) ResultTarget(cfg Config) (ResultTarget, error) {
-	cfg, err := p.Validate(cfg)
+func NewResultTarget(cfg Config) (ResultTarget, error) {
+	cfg, err := Normalize(cfg)
 	return ResultTarget{config: cfg}, err
 }
 
 func withPostgresResult(ctx context.Context, cfg Config, password string, run func(pgx.Tx) error) error {
 	if cfg.ConnectorType != "postgresql" {
-		return ErrTargetNotApproved
+		return ErrUnsupported
 	}
 	pg, err := postgresConfig(cfg, password)
 	if err != nil {

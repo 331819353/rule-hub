@@ -90,9 +90,9 @@ func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Re
 	if registration.Disabled {
 		return dbconnection.ResultTarget{}, "", issue(409, "CONFIGURATION_UNAVAILABLE", "数据源已停用", "/sourceId")
 	}
-	target, err := s.prober.ResultTarget(*registration.Connection)
+	target, err := dbconnection.NewResultTarget(*registration.Connection)
 	if err != nil {
-		return dbconnection.ResultTarget{}, "", issue(422, "INVALID_CONFIGURATION", "请选择获准用于读取结果表的数据库连接", "/sourceId")
+		return dbconnection.ResultTarget{}, "", issue(422, "INVALID_CONFIGURATION", "已保存的数据库连接配置无效，请检查连接参数", "/sourceId")
 	}
 	password, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
 	if err != nil {
