@@ -45,8 +45,9 @@ type Options struct {
 }
 
 type Credentials struct {
-	Token   string            `json:"token,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Token       string            `json:"token,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	QueryParams string            `json:"queryParams,omitempty"`
 }
 
 type ValidationError struct {
@@ -100,35 +101,65 @@ func Normalize(cfg Config) (Config, error) {
 }
 
 func ValidateCredentials(cfg Config, credentials Credentials) error {
+	_, err := NormalizeCredentials(cfg, credentials)
+	return err
+}
+
+func NormalizeCredentials(cfg Config, credentials Credentials) (Credentials, error) {
+	query, err := normalizeQueryParams(credentials.QueryParams)
+	if err != nil {
+		return Credentials{}, err
+	}
+	credentials.QueryParams = query
 	token := credentials.Token
 	switch {
 	case cfg.AuthType == "none" && token != "":
-		return invalid("/token", "请先选择适用的鉴权类型")
+		return Credentials{}, invalid("/token", "请先选择适用的鉴权类型")
 	case cfg.AuthType == "haier_iam" && token != "":
-		return invalid("/token", "海尔 IAM 使用当前登录用户授权")
+		return Credentials{}, invalid("/token", "海尔 IAM 使用当前登录用户授权")
+	case cfg.AuthType == "haier_iam" && credentials.QueryParams != "":
+		return Credentials{}, invalid("/queryParams", "海尔 IAM 账号信息接口使用固定地址，请清空查询参数")
 	case cfg.AuthType == "standard" && (token == "" || strings.TrimSpace(token) != token || !validHeaderValue(token, 4096)):
-		return invalid("/token", "请输入有效的令牌或 API Key")
+		return Credentials{}, invalid("/token", "请输入有效的令牌或 API Key")
 	}
 	if len(credentials.Headers) > 32 {
-		return invalid("/headers", "公共请求头最多可配置 32 项")
+		return Credentials{}, invalid("/headers", "公共请求头最多可配置 32 项")
 	}
 	names := map[string]bool{}
 	totalSize := 0
 	for name, value := range credentials.Headers {
 		canonical := http.CanonicalHeaderKey(name)
 		if !validHeaderName(name) || !validHeaderValue(value, 4096) || names[canonical] || canonical == cfg.AuthHeader {
-			return invalid("/headers", "公共请求头格式无效、名称重复或与鉴权请求头冲突")
+			return Credentials{}, invalid("/headers", "公共请求头格式无效、名称重复或与鉴权请求头冲突")
 		}
 		if cfg.AuthType == "haier_iam" && canonical == "Authorization" {
-			return invalid("/headers", "海尔 IAM 的 Authorization 请求头由当前登录用户授权提供")
+			return Credentials{}, invalid("/headers", "海尔 IAM 的 Authorization 请求头由当前登录用户授权提供")
 		}
 		names[canonical] = true
 		totalSize += len(name) + len(value)
 	}
 	if totalSize > 16<<10 {
-		return invalid("/headers", "公共请求头的总大小不可超过 16 KiB")
+		return Credentials{}, invalid("/headers", "公共请求头的总大小不可超过 16 KiB")
 	}
-	return nil
+	return credentials, nil
+}
+
+// Keep query values URL-encoded for storage and transport.
+func normalizeQueryParams(raw string) (string, error) {
+	raw = strings.TrimPrefix(strings.TrimSpace(raw), "?")
+	const maxSize = 16 << 10
+	if len(raw) > maxSize {
+		return "", invalid("/queryParams", "固定查询参数最多可配置 16 KiB")
+	}
+	values, err := url.ParseQuery(raw)
+	if err != nil || values.Has("") || strings.ContainsRune(raw, '#') || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", invalid("/queryParams", "请填写有效的查询参数，如 region=east&year=2026")
+	}
+	query := values.Encode()
+	if len(query) > maxSize {
+		return "", invalid("/queryParams", "固定查询参数编码后不能超过 16 KiB")
+	}
+	return query, nil
 }
 
 func validHeaderName(name string) bool {
@@ -156,7 +187,7 @@ func validHeaderValue(value string, limit int) bool {
 }
 
 func parseBaseURL(value string) (*url.URL, error) {
-	invalidURL := invalid("/baseUrl", "请输入不含凭据、查询参数或片段的有效 Base URL")
+	invalidURL := invalid("/baseUrl", "请输入有效的 Base URL，凭据请在鉴权配置中填写，地址不能包含 URL 片段")
 	if len(value) > 2048 || strings.ContainsAny(value, "?#") {
 		return nil, invalidURL
 	}
@@ -233,7 +264,7 @@ func normalizeTestPath(value string) (string, error) {
 	}
 	u, err := url.Parse(value)
 	if err != nil || len(value) > 1024 || strings.ContainsAny(value, "?#") || u.IsAbs() || u.Host != "" || !validURLPath(u.Path) {
-		return "", invalid("/options/testPath", "测试路径须为 Base URL 下的相对路径")
+		return "", invalid("/options/testPath", "测试路径须为 Base URL 下的相对路径，查询串请填入固定查询参数")
 	}
 	u.Path = "/" + strings.TrimPrefix(u.Path, "/")
 	u.RawPath = ""
@@ -323,7 +354,7 @@ func (p *Tester) Validate(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func endpointURL(baseURL, relativePath string) (*url.URL, error) {
+func endpointURL(baseURL, relativePath, query string) (*url.URL, error) {
 	target, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
@@ -336,6 +367,7 @@ func endpointURL(baseURL, relativePath string) (*url.URL, error) {
 		target.Path = strings.TrimSuffix(target.Path, "/") + path
 		target.RawPath = ""
 	}
+	target.RawQuery = query
 	return target, nil
 }
 
@@ -344,13 +376,14 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	if err != nil {
 		return err
 	}
-	if err := ValidateCredentials(cfg, credentials); err != nil {
+	credentials, err = NormalizeCredentials(cfg, credentials)
+	if err != nil {
 		return err
 	}
 	if cfg.AuthType == "haier_iam" {
 		return ErrUserAuthorizationUnavailable
 	}
-	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath)
+	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath, credentials.QueryParams)
 	if err != nil {
 		return err
 	}

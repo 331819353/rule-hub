@@ -12,24 +12,35 @@ import (
 
 func (p sourceInput) apiFieldsProvided() bool {
 	return p.BaseURL != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
-		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.Options != nil
+		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.Options != nil
 }
 
-func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.Config, error) {
+func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.Config, *string, error) {
 	if p.databaseFieldsProvided() {
-		return settings, invalid("接口数据源使用接口连接配置", "/connectorType")
+		return settings, nil, invalid("接口数据源使用接口连接配置", "/connectorType")
 	}
 	if settings.AuthType == "haier_iam" {
 		settings.AuthHeader, settings.AuthPrefix = "", ""
 	}
 	settings.BaseURL = fieldValue(p.BaseURL, settings.BaseURL)
+	// Keep query values in encrypted storage even when supplied as part of a full URL.
+	rawQuery := p.QueryParams
+	if base, query, found := strings.Cut(settings.BaseURL, "?"); found {
+		if strings.ContainsRune(settings.BaseURL, '#') {
+			return settings, nil, invalid("Base URL 不能包含 URL 片段", "/baseUrl")
+		}
+		if rawQuery != nil {
+			return settings, nil, invalid("请在完整 URL 或固定查询参数中填写一次参数", "/queryParams")
+		}
+		settings.BaseURL, rawQuery = base, &query
+	}
 	settings.AuthType = fieldValue(p.AuthType, settings.AuthType)
 	if strings.TrimSpace(settings.AuthType) == "haier_iam" {
 		switch {
 		case strings.TrimSpace(fieldValue(p.AuthHeader, "")) != "":
-			return settings, invalid("海尔 IAM 鉴权请求头由用户授权接入处理", "/authHeader")
+			return settings, nil, invalid("海尔 IAM 鉴权请求头由用户授权接入处理", "/authHeader")
 		case strings.TrimSpace(fieldValue(p.AuthPrefix, "")) != "":
-			return settings, invalid("海尔 IAM 鉴权前缀由用户授权接入处理", "/authPrefix")
+			return settings, nil, invalid("海尔 IAM 鉴权前缀由用户授权接入处理", "/authPrefix")
 		}
 	}
 	settings.AuthHeader = fieldValue(p.AuthHeader, settings.AuthHeader)
@@ -37,7 +48,7 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 	settings.RecordsPath = fieldValue(p.RecordsPath, settings.RecordsPath)
 	settings.Options = fieldValue(p.Options, settings.Options)
 	settings, err := apiconnection.Normalize(settings)
-	return settings, apiValidationProblem(err)
+	return settings, rawQuery, apiValidationProblem(err)
 }
 
 func apiValidationProblem(err error) error {
@@ -58,6 +69,7 @@ func (s *Server) putAPICredentials(rq *request, registration *sourceRegistration
 	}
 	registration.TokenConfigured = credentials.Token != ""
 	registration.HeadersConfigured = len(credentials.Headers) > 0
+	registration.QueryParamsConfigured = credentials.QueryParams != ""
 	return nil
 }
 
@@ -65,14 +77,14 @@ func (s *Server) getAPICredentials(rq *request, id string) (apiconnection.Creden
 	var credentials apiconnection.Credentials
 	secret, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
 	if err != nil || json.Unmarshal([]byte(secret), &credentials) != nil {
-		return apiconnection.Credentials{}, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的接口凭据不可用，请重新设置鉴权和公共请求头", "")
+		return apiconnection.Credentials{}, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的接口凭据不可用，请重新填写此连接使用的鉴权、公共请求头和固定查询参数", "")
 	}
 	return credentials, nil
 }
 
 func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration, input sourceInput) (bool, error) {
 	previous := *registration.API
-	settings, err := input.apiSettings(previous)
+	settings, query, err := input.apiSettings(previous)
 	if err != nil {
 		return false, err
 	}
@@ -82,8 +94,9 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	}
 	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
 	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
+	keepQuery := sameTarget && settings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
 	var credentials apiconnection.Credentials
-	if keepToken || keepHeaders {
+	if keepToken || keepHeaders || keepQuery {
 		credentials, err = s.getAPICredentials(rq, registration.ID)
 		if err != nil {
 			return false, err
@@ -95,11 +108,15 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	if !keepHeaders {
 		credentials.Headers = fieldValue(input.Headers, nil)
 	}
-	if err := apiconnection.ValidateCredentials(settings, credentials); err != nil {
+	if !keepQuery {
+		credentials.QueryParams = fieldValue(query, "")
+	}
+	credentials, err = apiconnection.NormalizeCredentials(settings, credentials)
+	if err != nil {
 		return false, apiValidationProblem(err)
 	}
-	credentialsChanged := input.Token != nil || input.Headers != nil ||
-		(registration.TokenConfigured && !keepToken) || (registration.HeadersConfigured && !keepHeaders)
+	credentialsChanged := input.Token != nil || input.Headers != nil || query != nil ||
+		(registration.TokenConfigured && !keepToken) || (registration.HeadersConfigured && !keepHeaders) || (registration.QueryParamsConfigured && !keepQuery)
 	if credentialsChanged {
 		if err := s.putAPICredentials(rq, registration, credentials); err != nil {
 			return false, err

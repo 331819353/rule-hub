@@ -209,6 +209,7 @@ type ConnectionFields = {
   schema: string
   oracleProtocol: OracleProtocol
   baseUrl: string
+  queryParams?: string
   authType: SourceAuthType
   authHeader: string
   authPrefix: string
@@ -272,10 +273,17 @@ function databasePayload(fields: ConnectionFields) {
   }
 }
 
+function apiAddress(fields: ConnectionFields) {
+  const baseUrl = fields.baseUrl.trim()
+  const separator = baseUrl.indexOf('?')
+  if (fields.authType === 'haier_iam' || separator < 0 || baseUrl.includes('#')) return { baseUrl, queryParams: fields.queryParams }
+  return { baseUrl: baseUrl.slice(0, separator), queryParams: baseUrl.slice(separator + 1) }
+}
+
 function apiPayload(fields: ConnectionFields) {
   return {
     connectorType: fields.connectorType,
-    baseUrl: fields.baseUrl.trim(),
+    baseUrl: apiAddress(fields).baseUrl,
     authType: fields.authType,
     ...(fields.authType === 'standard' && { authHeader: fields.authHeader.trim(), authPrefix: fields.authPrefix.trim() }),
     recordsPath: fields.recordsPath.trim(),
@@ -329,18 +337,20 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
   const token = needsToken ? fields.token : ''
   const secret = api ? token : fields.password
   const secretTooLong = new TextEncoder().encode(secret).length > 4096
-  const secretsChanged = !!secret || (api && headers.value !== undefined)
-  const baseChanged = !!source && fields.baseUrl.trim() !== initial.baseUrl.trim()
+  const address = apiAddress(fields)
+  const secretsChanged = !!secret || (api && (headers.value !== undefined || address.queryParams !== undefined))
+  const baseChanged = !!source && address.baseUrl !== initial.baseUrl
   const secretRequired = api ? needsToken && (!tokenConfigured || baseChanged) : !source || settingsChanged
-  const secretPayload = api ? { token: token || undefined, headers: headers.value } : { password: fields.password }
+  const secretPayload = api ? { token: token || undefined, headers: headers.value, queryParams: address.queryParams } : { password: fields.password }
   const ready = api
-    ? validBaseURL(fields.baseUrl.trim()) && headers.valid
+    ? validBaseURL(address.baseUrl) && headers.valid
     : !!fields.host.trim() && !!fields.database.trim() && !!fields.username.trim() && validPort(fields.port)
   const sourcesPath = base + '/sources'
   const savedPath = source ? sourceHref(base, source.sourceId) : undefined
   const savedTestPath = savedPath && !settingsChanged && !secretsChanged && headers.valid ? savedPath + '/test' : undefined
   const draftNeedsHeaders = api && !baseChanged && !!source?.headersConfigured && !headers.value
-  const readyToTest = !!savedTestPath || (ready && !secretTooLong && (api && !needsToken || !!secret) && !draftNeedsHeaders)
+  const draftNeedsQuery = api && fields.authType !== 'haier_iam' && !baseChanged && !!source?.queryParamsConfigured && address.queryParams === undefined
+  const readyToTest = !!savedTestPath || (ready && !secretTooLong && (api && !needsToken || !!secret) && !draftNeedsHeaders && !draftNeedsQuery)
   const writeConnection = !source || (!managed && (settingsChanged || secretsChanged))
   const canSave = !!name && !nameTooLong && (writeConnection || name !== source?.name)
     && (!api || headers.valid) && (!writeConnection || ready && !secretTooLong && (!secretRequired || !!secret))
@@ -369,7 +379,7 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
     try {
       const body = writeConnection ? { name, ...settings, ...secretPayload } : { name }
       const saved = await admin<Source>(savedPath ?? sourcesPath, { method: source ? 'PATCH' : 'POST', csrf, body })
-      setFields(current => ({ ...current, password: '', token: '', headers: '' }))
+      setFields(current => ({ ...current, password: '', token: '', headers: '', queryParams: undefined }))
       onSave(saved)
     } catch (problem) {
       setError(problem)
@@ -479,6 +489,8 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
 }) {
   const authHelpId = useId()
   const canAuthorize = haierIAMConfigured && fields.authType === 'haier_iam'
+  const address = apiAddress(fields)
+  const savedQuery = source?.queryParamsConfigured && !baseChanged
   const tokenHint = tokenTooLong ? '令牌或 API Key 最多 4096 字节。'
     : tokenRequired && baseChanged ? 'Base URL 已变更，请输入新地址使用的凭据。'
     : tokenConfigured && draftTest && !fields.token ? '留空可沿用已保存的凭据。测试未保存的配置时，请重新输入。'
@@ -492,12 +504,16 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
   return <>
     <div className="field-grid management-pair">
       <TextInput label="Base URL" name="baseUrl" type="url" required value={fields.baseUrl} placeholder="https://api.example.com/v1"
-        spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!fields.baseUrl.trim() && !validBaseURL(fields.baseUrl.trim())}
-        hint="远程接口使用 HTTPS。" onChange={event => change({ baseUrl: event.target.value })} />
+        spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!fields.baseUrl.trim() && !validBaseURL(address.baseUrl)}
+        hint={fields.authType === 'haier_iam' ? '填写 IAM 账号信息接口地址。' : '远程接口使用 HTTPS。可粘贴带固定查询参数的完整 URL。'}
+        onChange={event => change({ baseUrl: event.target.value })} onBlur={() => {
+          if (address.baseUrl !== fields.baseUrl.trim()) change(address)
+        }} />
       <Select label="鉴权方式" name="authType" value={fields.authType} disabled={readOnly} aria-invalid={fieldPath === '/authType'} aria-describedby={authHelpId}
         onChange={event => {
           const authType = event.target.value as SourceAuthType
-          change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '' })
+          change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '',
+            queryParams: authType === 'haier_iam' ? undefined : fields.queryParams })
         }}>
         {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
       </Select>
@@ -530,6 +546,15 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
         readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/testPath'} hint="填 Base URL 下的相对路径。留空时直接向 Base URL 发起 GET 请求。"
         onChange={event => change({ testPath: event.target.value })} />
     </div>
+    {fields.authType !== 'haier_iam' && <>
+      <TextArea label="固定查询参数（选填）" name="queryParams" value={fields.queryParams ?? ''} placeholder="region=east&year=2026" rows={2}
+        readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/queryParams'}
+        hint={savedQuery ? (draftTest ? '保存时留空会沿用已有参数。测试未保存的修改时，请重新填写参数或勾选清除。' : '留空沿用已保存的参数，重新填写可替换。')
+          : '填写 URL 中 ? 后的内容。连接测试和结果读取都会带上这些参数。'}
+        onChange={event => change({ queryParams: event.target.value || undefined })} />
+      {savedQuery && !fields.queryParams && <label className="check"><input type="checkbox" checked={fields.queryParams === ''} disabled={readOnly}
+        onChange={event => change({ queryParams: event.target.checked ? '' : undefined })} />清除已保存的固定查询参数</label>}
+    </>}
     <TextArea label="公共请求头（选填）" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={3}
       className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
       onChange={event => change({ headers: event.target.value })} />
@@ -652,15 +677,18 @@ function connectionRows(source: Source): [string, React.ReactNode][] {
   const credential = source.settingsManaged ? '平台维护' : source.credentialConfigured ? '已配置' : '未配置'
   const type: [string, string] = ['类型', connectorName(source.connectorType)]
   if (source.connectorType === 'api') {
-    const authRows: [string, string][] = []
+    const apiRows: [string, string][] = []
     if (source.authType === 'standard') {
-      authRows.push(['请求头名称', source.authHeader || '—'], ['凭据前缀', source.authPrefix || '—'], ['令牌 / API Key', credential])
+      apiRows.push(['请求头名称', source.authHeader || '—'], ['凭据前缀', source.authPrefix || '—'], ['令牌 / API Key', credential])
+    }
+    if (source.authType && source.authType !== 'haier_iam') {
+      apiRows.push(['固定查询参数', source.queryParamsConfigured ? '已配置' : '未配置'])
     }
     return [
       type,
       ['Base URL', source.baseUrl || '—'],
       ['鉴权方式', source.authType ? authLabels[source.authType] : '—'],
-      ...authRows,
+      ...apiRows,
       ['记录路径', source.recordsPath || '—'],
       ['公共请求头', source.headersConfigured ? '已配置' : '未配置'],
       ['测试请求路径', source.options?.testPath || '—'],

@@ -41,6 +41,20 @@ func TestNormalizeAndValidateCredentials(t *testing.T) {
 	assertField(t, ValidateCredentials(cfg, Credentials{}), "/token")
 }
 
+func TestNormalizeQueryParams(t *testing.T) {
+	got, err := normalizeQueryParams("?tag=%FF&tag=a%2Bb&name=华东&empty=")
+	if err != nil || got != "empty=&name=%E5%8D%8E%E4%B8%9C&tag=%FF&tag=a%2Bb" {
+		t.Fatalf("encoded fixed query = %q, err = %v", got, err)
+	}
+	if again, err := normalizeQueryParams(got); err != nil || again != got {
+		t.Fatalf("stored query changed on re-use: %q, %v", again, err)
+	}
+	for _, raw := range []string{"q=x#fragment", "q=%xx", "q=" + strings.Repeat("界", 2000)} {
+		_, err := normalizeQueryParams(raw)
+		assertField(t, err, "/queryParams")
+	}
+}
+
 func TestHaierIAMConfiguration(t *testing.T) {
 	cfg := Config{BaseURL: "https://service.example", AuthType: "haier_iam"}
 	for _, input := range []Config{

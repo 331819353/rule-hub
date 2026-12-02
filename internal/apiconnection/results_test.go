@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"testing"
@@ -20,8 +21,13 @@ func TestReadResultFollowsConfiguredCursor(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		switch r.URL.Query().Get("after") {
-		case "":
+		query := r.URL.Query()
+		if !slices.Equal(query["tag"], []string{"华东", "A&B+C"}) || !slices.Equal(query["empty"], []string{""}) || len(query["after"]) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch query.Get("after") {
+		case "start":
 			_, _ = io.WriteString(w, `{"data":{"entries":[{"id":1}]},"page":{"next":"`+cursor+`"}}`)
 		case cursor:
 			_, _ = io.WriteString(w, `{"data":{"entries":[{"id":2}]},"page":{"next":3}}`)
@@ -33,8 +39,12 @@ func TestReadResultFollowsConfiguredCursor(t *testing.T) {
 	}))
 	defer server.Close()
 	tester := NewTester(true)
-	settings := Config{BaseURL: server.URL + "/v1", AuthType: "standard", AuthPrefix: "Bearer", RecordsPath: "data.entries"}
-	credentials := Credentials{Token: "test-token", Headers: map[string]string{"X-Scope": "example"}}
+	settings := Config{BaseURL: server.URL + "/v1", AuthType: "standard", AuthPrefix: "Bearer", RecordsPath: "data.entries", Options: Options{TestPath: "/results"}}
+	credentials := Credentials{Token: "test-token", Headers: map[string]string{"X-Scope": "example"},
+		QueryParams: url.Values{"tag": {"华东", "A&B+C"}, "empty": {""}, "after": {"start"}}.Encode()}
+	if err := tester.Test(t.Context(), settings, credentials); err != nil {
+		t.Fatalf("connection test with fixed parameters: %v", err)
+	}
 	endpoint := ResultEndpoint{Path: "/results", NextCursorPath: "page.next", CursorParameter: "after"}
 	var ids []string
 	err := tester.ReadResult(context.Background(), settings, credentials, endpoint, func(row map[string]json.RawMessage) error {

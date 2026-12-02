@@ -16,16 +16,17 @@ import (
 )
 
 type sourceRegistration struct {
-	OwnerID           string                `json:"ownerId,omitempty"`
-	ID                string                `json:"sourceId"`
-	DatasetID         string                `json:"datasetId,omitempty"`
-	Name              string                `json:"name"`
-	Connection        *dbconnection.Config  `json:"connection,omitempty"`
-	API               *apiconnection.Config `json:"api,omitempty"`
-	TokenConfigured   bool                  `json:"tokenConfigured,omitempty"`
-	HeadersConfigured bool                  `json:"headersConfigured,omitempty"`
-	Disabled          bool                  `json:"disabled,omitempty"`
-	UpdatedAt         *time.Time            `json:"updatedAt,omitempty"`
+	OwnerID               string                `json:"ownerId,omitempty"`
+	ID                    string                `json:"sourceId"`
+	DatasetID             string                `json:"datasetId,omitempty"`
+	Name                  string                `json:"name"`
+	Connection            *dbconnection.Config  `json:"connection,omitempty"`
+	API                   *apiconnection.Config `json:"api,omitempty"`
+	TokenConfigured       bool                  `json:"tokenConfigured,omitempty"`
+	HeadersConfigured     bool                  `json:"headersConfigured,omitempty"`
+	QueryParamsConfigured bool                  `json:"queryParamsConfigured,omitempty"`
+	Disabled              bool                  `json:"disabled,omitempty"`
+	UpdatedAt             *time.Time            `json:"updatedAt,omitempty"`
 }
 
 type sampleDataset struct {
@@ -253,6 +254,7 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 			result["authHeader"], result["authPrefix"] = cfg.AuthHeader, cfg.AuthPrefix
 		}
 		result["recordsPath"], result["options"], result["headersConfigured"] = cfg.RecordsPath, cfg.Options, registration.HeadersConfigured
+		result["queryParamsConfigured"] = registration.QueryParamsConfigured
 	} else if rq.canManageSource(registration) {
 		result["host"], result["port"], result["database"], result["username"] = settings.Host, settings.Port, settings.Database, settings.Username
 		if settings.ConnectorType == "oracle" {
@@ -555,6 +557,7 @@ type sourceInput struct {
 	Token          *string                `json:"token"`
 	RecordsPath    *string                `json:"recordsPath"`
 	Headers        *map[string]string     `json:"headers"`
+	QueryParams    *string                `json:"queryParams"`
 	Options        *apiconnection.Options `json:"options"`
 }
 
@@ -594,13 +597,13 @@ func (p sourceInput) databaseSettings(settings dbconnection.Config) (dbconnectio
 func (p sourceInput) newConnection() (sourceConnection, string, apiconnection.Credentials, error) {
 	var apiCredentials apiconnection.Credentials
 	if p.connectorType("") == "api" {
-		settings, err := p.apiSettings(apiconnection.Config{})
+		settings, query, err := p.apiSettings(apiconnection.Config{})
 		if err != nil {
 			return sourceConnection{}, "", apiCredentials, err
 		}
-		apiCredentials = apiconnection.Credentials{Token: fieldValue(p.Token, ""), Headers: fieldValue(p.Headers, nil)}
-		err = apiValidationProblem(apiconnection.ValidateCredentials(settings, apiCredentials))
-		return sourceConnection{API: &settings}, "", apiCredentials, err
+		apiCredentials = apiconnection.Credentials{Token: fieldValue(p.Token, ""), Headers: fieldValue(p.Headers, nil), QueryParams: fieldValue(query, "")}
+		apiCredentials, err = apiconnection.NormalizeCredentials(settings, apiCredentials)
+		return sourceConnection{API: &settings}, "", apiCredentials, apiValidationProblem(err)
 	}
 	settings, err := p.databaseSettings(dbconnection.Config{})
 	if err != nil {

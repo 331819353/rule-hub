@@ -189,6 +189,7 @@ export type Source = {
   authPrefix?: string
   recordsPath?: string
   headersConfigured?: boolean
+  queryParamsConfigured?: boolean
   options?: { testPath?: string }
   settingsManaged?: boolean
   synthetic?: boolean

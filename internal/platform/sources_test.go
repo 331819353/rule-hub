@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"net/url"
 	"slices"
 	"testing"
 
@@ -28,9 +29,49 @@ func TestLegacyIAMSourceDoesNotExposeSharedAuthorization(t *testing.T) {
 		t.Errorf("unexpected IAM summary: %#v", summary)
 	}
 	standard := "standard"
-	settings, err := (sourceInput{AuthType: &standard}).apiSettings(*registration.API)
+	settings, _, err := (sourceInput{AuthType: &standard}).apiSettings(*registration.API)
 	if err != nil || settings.AuthHeader != "Authorization" || settings.AuthPrefix != "" {
 		t.Errorf("switching to standard authentication reused the old IAM header or prefix: %+v, %v", settings, err)
+	}
+}
+
+func TestAPIFixedQueryInput(t *testing.T) {
+	const base = "https://reports.example/monthly"
+	const raw = "paramCollection=%7B%22region%22%3A%22华东%22%7D&label=A%2BB&label=A%26B&empty="
+	for _, input := range []sourceInput{
+		{BaseURL: new(base + "?" + raw)},
+		{BaseURL: new(base), QueryParams: new("?" + raw)},
+	} {
+		input.ConnectorType = new("api")
+		settings, _, credentials, err := input.newConnection()
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := url.ParseQuery(credentials.QueryParams)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if settings.API.BaseURL != base || values.Get("paramCollection") != `{"region":"华东"}` ||
+			!slices.Equal(values["label"], []string{"A+B", "A&B"}) || !values.Has("empty") {
+			t.Fatalf("query input did not round-trip: base=%s query=%v", settings.API.BaseURL, values)
+		}
+	}
+	for _, tc := range []struct {
+		input sourceInput
+		field string
+	}{
+		{sourceInput{BaseURL: new(base + "?q=x#fragment")}, "/baseUrl"},
+		{sourceInput{BaseURL: new(base + "?q=x"), QueryParams: new("q=y")}, "/queryParams"},
+		{sourceInput{BaseURL: new(base), QueryParams: new("q=%zz")}, "/queryParams"},
+		{sourceInput{BaseURL: new(base), QueryParams: new("=x")}, "/queryParams"},
+		{sourceInput{BaseURL: new(base + "?q=x"), AuthType: new("haier_iam")}, "/queryParams"},
+	} {
+		input := tc.input
+		input.ConnectorType = new("api")
+		_, _, _, err := input.newConnection()
+		if p, ok := err.(*problem); !ok || p.Field != tc.field {
+			t.Errorf("got %v, want validation error for %s", err, tc.field)
+		}
 	}
 }
 

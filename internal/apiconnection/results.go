@@ -33,7 +33,7 @@ type ResultEndpoint struct {
 func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoint, error) {
 	path, err := normalizeTestPath(endpoint.Path)
 	if err != nil {
-		return endpoint, invalid("/api/path", "结果路径须是 Base URL 下的相对路径")
+		return endpoint, invalid("/api/path", "结果路径须为 Base URL 下的相对路径，固定查询参数在数据源中配置")
 	}
 	endpoint.Path = path
 	endpoint.RecordsPath = strings.TrimSpace(endpoint.RecordsPath)
@@ -75,14 +75,15 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	if cfg.AuthType == "haier_iam" {
 		return ErrUserAuthorizationUnavailable
 	}
-	if err := ValidateCredentials(cfg, credentials); err != nil {
+	credentials, err = NormalizeCredentials(cfg, credentials)
+	if err != nil {
 		return err
 	}
 	endpoint, err = NormalizeResultEndpoint(cfg, endpoint)
 	if err != nil {
 		return err
 	}
-	target, err := endpointURL(cfg.BaseURL, endpoint.Path)
+	target, err := endpointURL(cfg.BaseURL, endpoint.Path, credentials.QueryParams)
 	if err != nil {
 		return err
 	}
@@ -149,7 +150,9 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			return ErrInvalidPagination
 		}
 		seenCursors[cursor] = true
-		target.RawQuery = url.Values{endpoint.CursorParameter: []string{cursor}}.Encode()
+		query := target.Query()
+		query.Set(endpoint.CursorParameter, cursor)
+		target.RawQuery = query.Encode()
 	}
 	return ErrResultLimit
 }
