@@ -492,6 +492,36 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 		values[asset.Code] = value
 		search.SearchParameters = append(search.SearchParameters, p)
 	}
+	// A controllable input carries the parameters attached to it in the dataset,
+	// so they are declared for the request even without a field binding.
+	for _, dataset := range cfg.Datasets {
+		if dataset.DatasetID != datasetID {
+			continue
+		}
+		for _, param := range dataset.APIInputParams {
+			for _, id := range param.ParameterIDs {
+				asset, exists := rq.tenant.ParameterAssets[id]
+				value, present := input[asset.Code]
+				if !exists || !present {
+					continue
+				}
+				if slices.ContainsFunc(search.SearchParameters, func(p topicSearchParameter) bool {
+					return p.ParameterID == asset.ID
+				}) {
+					continue
+				}
+				if slices.ContainsFunc(legacyDefinitions, func(p engine.Parameter) bool { return p.Name == asset.Code }) {
+					continue
+				}
+				// The value travels as a search parameter, not a unit parameter, so
+				// the read resolves it into the controllable input instead of a field.
+				delete(legacy, asset.Code)
+				values[asset.Code] = value
+				search.SearchParameters = append(search.SearchParameters,
+					(topicUnifiedParameter{ParameterID: asset.ID}).declaration(asset))
+			}
+		}
+	}
 	if len(search.SearchParameters) == 0 {
 		return s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)
 	}
@@ -509,6 +539,11 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 	}
 	selected, _, err = search.datasetSearch(selected, "", datasetID, normalized, nil, s.automaticParameters(rq, selected, grants))
 	if err != nil {
+		return engine.Result{}, err
+	}
+	// The dataset read joins these into their controllable inputs; the values are
+	// already normalised here, so they no longer travel as unit parameters.
+	if err := s.applyDatasetAPIInputParams(rq, &selected, datasetID, normalized); err != nil {
 		return engine.Result{}, err
 	}
 	result, err := s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)

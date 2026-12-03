@@ -27,7 +27,12 @@ export type SceneDataset = {
   tableId: string
   filter?: unknown
   apiInputFilters?: SceneDatasetAPIInputFilter[]
+  apiInputParams?: SceneDatasetAPIInputParam[]
 }
+
+// A controllable input of an interface source holds the parameters attached to it.
+// Several parameters are joined with commas into the one value the input receives.
+export type SceneDatasetAPIInputParam = { input: string; parameterIds: string[] }
 
 // One API request input, fed either by fixed text or by a parameter. Several values
 // become a multi-value filter, which is why the console accepts commas between them.
@@ -190,6 +195,64 @@ function DatasetAPIInputFilters({ filter, table, assets, readOnly, label, change
   </section>
 }
 
+// Controllable inputs come first: the author picks an input of the dataset, then
+// attaches parameters from the parameter library to it. Several parameters are kept
+// in the configured order and shown comma-separated, which is what the request sends.
+function DatasetAPIInputParams({ params, table, assets, readOnly, label, change }: {
+  params?: unknown
+  table?: SourceTable
+  assets: ParameterAsset[]
+  readOnly: boolean
+  label: string
+  change: (params: SceneDatasetAPIInputParam[]) => void
+}) {
+  const configured = arrayValue<SceneDatasetAPIInputParam>(params)
+  const inputs = table?.queryInputs ?? []
+  const valueOf = (input: string) => configured.find(item => item.input === input)?.parameterIds ?? []
+  const setParams = (input: string, parameterIds: string[]) => {
+    const next = configured.filter(item => item.input !== input)
+    if (parameterIds.length) next.push({ input, parameterIds })
+    // Keep the document order of the inputs so a reload reads the same list.
+    change(inputs.filter(item => next.some(entry => entry.input === item))
+      .map(item => next.find(entry => entry.input === item)!))
+  }
+  const nameOf = (id: string) => {
+    const asset = assets.find(item => item.parameterId === id)
+    return asset ? asset.name + '（' + asset.code + '）' : '不可用参数'
+  }
+
+  if (!inputs.length) return <Guidance tone="info">
+    此数据集使用接口数据源，但数据源的固定查询参数中没有可传值的可控参数。请先在数据源的固定查询参数中补充入参。
+  </Guidance>
+
+  return <section className="fields" aria-label={label + '的可控参数'}>
+    <h4>可控参数</h4>
+    <p className="muted">为每个可控参数选择参数管理中的参数，配置多个时按选择顺序以英文逗号拼接成一个值下发。</p>
+    {inputs.map(input => {
+      const ids = valueOf(input)
+      const rowLabel = label + ' 可控参数 ' + queryInputLabel(input)
+      return <div className="parameter-value-input" key={input}>
+        <div className="control-row">
+          <strong>{queryInputLabel(input)}</strong>
+          {readOnly
+            ? <small className="muted">{ids.length ? ids.map(nameOf).join(', ') : '未关联参数'}</small>
+            : <select aria-label={rowLabel} value={ids[ids.length - 1] ?? ''}
+              onChange={event => setParams(input, event.target.value ? [...ids, event.target.value] : [])}>
+              <option value="">{ids.length ? '继续添加参数' : '选择参数'}</option>
+              {assets.map(asset => <option value={asset.parameterId} key={asset.parameterId} disabled={ids.includes(asset.parameterId)}>
+                {asset.name}（{asset.code}）
+              </option>)}
+            </select>}
+        </div>
+        {ids.length > 0 && <div className="control-row">
+          <small className="muted">下发值：<strong>{ids.map(nameOf).join(', ')}</strong></small>
+          {!readOnly && <RemoveButton name={'清空 ' + rowLabel + ' 已选参数'} onClick={() => setParams(input, [])} />}
+        </div>}
+      </div>
+    })}
+  </section>
+}
+
 export function SceneDatasets({ config, change, readOnly, tableResult, assets = [], loadFieldValues }: SceneEditProps & {
   tableResult: { data?: SourceTable[]; loading: boolean; error?: unknown; reload: () => void }
   assets?: ParameterAsset[]
@@ -294,7 +357,21 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets = 
             </Guidance>}
             <DatasetAPIInputFilters filter={dataset.apiInputFilters} table={table} assets={assets}
               readOnly={readOnly} label={name}
-              change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
+              change={apiInputFilters => patch({
+                apiInputFilters,
+                // One input cannot both filter rows and carry parameter values.
+                apiInputParams: arrayValue<SceneDatasetAPIInputParam>(dataset.apiInputParams)
+                  .filter(item => !apiInputFilters.some(filter => filter.input === item.input)),
+                filter: undefined,
+              })} />
+            <DatasetAPIInputParams params={dataset.apiInputParams} table={table} assets={assets}
+              readOnly={readOnly} label={name}
+              change={apiInputParams => patch({
+                apiInputParams,
+                apiInputFilters: arrayValue<SceneDatasetAPIInputFilter>(dataset.apiInputFilters)
+                  .filter(item => !apiInputParams.some(param => param.input === item.input)),
+                filter: undefined,
+              })} />
           </> : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
             {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} readOnly={readOnly} change={filter => patch({ filter })} />}
         </section>

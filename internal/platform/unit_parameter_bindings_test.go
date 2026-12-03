@@ -496,3 +496,52 @@ func TestAPIResultTableIsDetectedForFilterRules(t *testing.T) {
 		t.Fatal("an unregistered physical table is not an API result table")
 	}
 }
+
+// A unified parameter may drive several controllable inputs of one interface
+// dataset; the value reaches each of them, so callers bind a group of inputs once.
+func TestUnifiedParameterBindsSeveralAPIInputsOfOneDataset(t *testing.T) {
+	field := engine.Field{ID: "id", Type: "string"}
+	table := engine.Table{ID: "tbl_api", SourceID: "src_api", Kind: "apiResult", Fields: []engine.Field{field}}
+	server := &Server{}
+	tenant := &tenantState{
+		ParameterAssets: map[string]parameterAsset{"param_area": {ID: "param_area", Code: "area", Type: "string"}},
+		Sources:         map[string]sourceRegistration{"src_api": {ID: "src_api", Name: "接口"}},
+		ResultRegistrations: map[string]resultRegistration{"tbl_api": {
+			Table: table, API: &apiconnection.ResultEndpoint{RecordsPath: "$.rows"},
+		}},
+		MemberGrants: map[string]map[string]grant{"analyst": {"tbl_api": {Usable: []string{field.ID}}}},
+	}
+	rq := &request{tenant: tenant, account: session{user: "analyst"},
+		apiInputScopes: map[string][]string{"src_api": {"/area", "/areaCode", "/year"}}}
+	cfg, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[{"datasetId":"api","tableId":"tbl_api"}],
+		"unifiedParameterBindings":[{"parameterId":"param_area","bindings":[
+			{"datasetId":"api","apiInput":"/area"},
+			{"datasetId":"api","apiInput":"/areaCode"}
+		]}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.validateUnitParameterBindings(rq, cfg); err != nil {
+		t.Fatalf("one parameter may bind several controllable inputs, got %v", err)
+	}
+
+	// One controllable input still belongs to a single unified parameter: two
+	// parameters writing it would silently overwrite each other upstream.
+	again, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[{"datasetId":"api","tableId":"tbl_api"}],
+		"unifiedParameterBindings":[
+			{"parameterId":"param_area","bindings":[{"datasetId":"api","apiInput":"/area"}]},
+			{"parameterId":"param_other","bindings":[{"datasetId":"api","apiInput":"/area"}]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant.ParameterAssets["param_other"] = parameterAsset{ID: "param_other", Code: "other", Type: "string"}
+	err = server.validateUnitParameterBindings(rq, again)
+	if err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/1/bindings/0/apiInput" {
+		t.Fatalf("a controllable input accepts one unified parameter, got %v", err)
+	}
+}

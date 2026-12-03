@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"reflect"
@@ -1503,7 +1504,73 @@ func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID st
 	if err := s.mergeDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
 		return cfg, err
 	}
+	if err := s.applyDatasetAPIInputParams(rq, &cfg, datasetID, params); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// applyDatasetAPIInputParams sends one controllable input the values of the library
+// parameters attached to it. Several parameters are joined with commas into the one
+// value the input receives, in the order the author configured them.
+func (s *Server) applyDatasetAPIInputParams(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
+	if datasetID == "" && len(cfg.Datasets) > 0 {
+		datasetID = cfg.Datasets[0].DatasetID
+	}
+	dataset, ok := datasetByID(*cfg, datasetID)
+	if !ok || len(dataset.APIInputParams) == 0 {
+		return nil
+	}
+	values := make(map[string]any, len(dataset.APIInputParams))
+	for _, param := range dataset.APIInputParams {
+		members := make([]string, 0, len(param.ParameterIDs))
+		for _, id := range param.ParameterIDs {
+			asset, exists := rq.tenant.ParameterAssets[id]
+			if !exists {
+				return badConfig("/config/datasets", "数据集可控参数引用的参数已不可用，请重新选择")
+			}
+			resolved, present := params[asset.Code]
+			if !present || resolved == nil {
+				continue
+			}
+			for _, member := range parameterValueMembers(resolved) {
+				if member = strings.TrimSpace(member); member != "" {
+					members = append(members, member)
+				}
+			}
+		}
+		if len(members) == 0 {
+			continue
+		}
+		values[param.Input] = strings.Join(members, ",")
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	if cfg.APIInputValues == nil {
+		cfg.APIInputValues = make(map[string]any, len(values))
+	}
+	maps.Copy(cfg.APIInputValues, values)
+	return nil
+}
+
+// parameterValueMembers flattens a resolved parameter value into the text members a
+// comma-joined input lists.
+func parameterValueMembers(value any) []string {
+	switch typed := value.(type) {
+	case []any:
+		members := make([]string, 0, len(typed))
+		for _, item := range typed {
+			members = append(members, parameterValueMembers(item)...)
+		}
+		return members
+	case string:
+		return []string{typed}
+	case nil:
+		return nil
+	default:
+		return []string{fmt.Sprint(typed)}
+	}
 }
 
 // mergeDatasetAPIInputFilters keeps the two responsibilities apart on the wire. A

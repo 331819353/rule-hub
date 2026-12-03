@@ -124,9 +124,9 @@ function TextValueMap({ base, tableId, field, pairs, readOnly, change }: {
   </div>
 }
 
-function ParameterTarget({ base, target, asset, table, availableInputs, readOnly, label, change, remove }: {
+function ParameterTarget({ base, target, asset, table, availableInputs, takenInputs, readOnly, label, change, remove }: {
   base: string; target: UnitParameterTarget; asset: ParameterAsset; table?: SourceTable; readOnly: boolean; label: string
-  availableInputs: string[]
+  availableInputs: string[]; takenInputs?: string[]
   change: (value: UnitParameterTarget) => void; remove: () => void
 }) {
   const allFields = table?.fields ?? []
@@ -140,15 +140,20 @@ function ParameterTarget({ base, target, asset, table, availableInputs, readOnly
   const dialog = useRef<HTMLDialogElement>(null)
   const dialogTitle = useId()
   const [pending, setPending] = useState<UnitParameterTarget>()
+  const inputs = table?.queryInputs?.length ? table.queryInputs : target.apiInput ? [target.apiInput] : []
 
   if (target.apiInput) return <section className="parameter-group parameter-target" role="group" aria-label={label}>
     <div className="inline-heading"><h5>{label}</h5>
       {!readOnly && <RemoveButton name={'移除' + label} onClick={remove} />}
     </div>
-    <Select label="可控 API 入参" value={target.apiInput} disabled={readOnly}
+    <Select label="可控参数" value={target.apiInput} disabled={readOnly}
       onChange={event => change({ ...target, apiInput: event.target.value })}>
-      <option value={target.apiInput}>{queryInputLabel(target.apiInput)}{table?.queryInputs?.includes(target.apiInput) ? '' : '（已不可用）'}</option>
-      {availableInputs.map(path => <option key={path} value={path}>{queryInputLabel(path)}</option>)}
+      {/* Every controllable input is listed so one unified parameter can take several;
+          positions already bound to another parameter stay visible but unselectable. */}
+      {inputs.map(path => <option key={path} value={path} disabled={path !== target.apiInput && !!takenInputs?.includes(path)}>
+        {queryInputLabel(path)}{table?.queryInputs?.includes(path) ? '' : '（已不可用）'}
+        {path !== target.apiInput && takenInputs?.includes(path) ? '（已绑定其他统一参数）' : ''}
+      </option>)}
     </Select>
   </section>
 
@@ -292,6 +297,8 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
         const apiTable = isAPITable(table)
         const name = names.get(dataset.datasetId) || '数据集 ' + (datasetIndex + 1)
         const options = (assets.data ?? []).filter(asset => !bindingFor(selected.find(item => item.parameterId === asset.parameterId), datasetId))
+        // A controllable input reaches the upstream once, so it belongs to a single
+        // unified parameter; the remaining ones stay free for a one-to-many binding.
         const usedInputs = selected.flatMap(parameter => arrayValue<UnitParameterTarget>(parameter.bindings))
           .filter(target => (target.datasetId ?? '') === datasetId).map(target => target.apiInput)
         const availableInputs = (table?.queryInputs ?? []).filter(path => !usedInputs.includes(path))
@@ -309,8 +316,9 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
               {options.map(asset => <option value={asset.parameterId} key={asset.parameterId}>{asset.name}（{asset.code}）</option>)}
             </Select>}
           </div>
-          {apiTable && <Guidance>{table?.queryInputs?.length ? '此数据集使用接口数据源，只能关联 API 入参。'
-            : '此数据集使用接口数据源，但数据源未提供可绑定的查询参数。'}</Guidance>}
+          {apiTable && <Guidance>{table?.queryInputs?.length
+            ? '此数据集使用接口数据源：把统一参数绑定到数据源提供的可控参数。一个统一参数可同时绑定多个可控参数，同一可控参数只能绑定一个统一参数。'
+            : '此数据集使用接口数据源，但数据源未提供可绑定的可控参数。'}</Guidance>}
           {!entries.length && <Empty>此数据集尚未配置统一参数。</Empty>}
           {entries.map(({ parameter, index, positions }) => {
             const asset = assets.data?.find(item => item.parameterId === parameter.parameterId)
@@ -323,17 +331,21 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
               dataset.tableId === scope.tableId)
             const conflict = !!asset && legacyScope && !!target && arrayValue<JsonObject>(config.parameterBindings)
               .some(item => item.name === asset.code && (item.type !== asset.type || shape && shape !== 'scalar'))
-            const configured = !!asset && !conflict && (target.apiInput
-              ? !!table?.queryInputs?.includes(target.apiInput) : targetConfigured(asset, target, field))
+            // Every link must resolve, so a partly bound parameter reads as pending.
+            const configured = !!asset && !conflict && positions.every(position => targets[position].apiInput
+              ? !!table?.queryInputs?.includes(targets[position].apiInput)
+              : targetConfigured(asset, targets[position], table?.fields?.find(item => item.fieldId === targets[position].fieldId)))
             const fieldTargets = apiTable && positions.some(position => !targets[position].apiInput)
+            const apiPositions = positions.filter(position => !!targets[position].apiInput)
             return <section key={parameter.parameterId} className="parameter-group" role="group" aria-label={title}>
               <div className="inline-heading"><div className="control-row"><h4>{title}</h4>
                 {asset && <Badge>{parameterTypeLabel({ ...asset, shape })}</Badge>}
                 <Badge tone={configured ? 'success' : 'warning'}>{configured ? '已关联' : '待配置'}</Badge>
+                {apiPositions.length > 0 && <Badge>{apiPositions.length + ' 个可控参数'}</Badge>}
               </div>
                 {!readOnly && <div className="control-row">
                   {!apiTable && !!table?.fields?.length && <AddButton onClick={() => addTarget(index, datasetId)}>添加字段关联</AddButton>}
-                  {!!availableInputs.length && <AddButton onClick={() => addTarget(index, datasetId, availableInputs[0])}>关联 API 入参</AddButton>}
+                  {!!availableInputs.length && <AddButton onClick={() => addTarget(index, datasetId, availableInputs[0])}>绑定可控参数</AddButton>}
                   <RemoveButton name={'从此数据集移除参数 ' + title} onClick={() => [...positions].reverse()
                     .forEach(position => replaceTarget(index, datasetId, position))} />
                 </div>}
@@ -343,7 +355,9 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
               {conflict && <Guidance tone="warning">统一参数与此数据集的同名原参数类型或形态冲突。请选择其他统一参数。</Guidance>}
               {fieldTargets && <Guidance tone="warning">此数据集不支持字段关联，请移除下方的字段关联。</Guidance>}
               {asset && positions.map(position => <ParameterTarget base={base} asset={asset} target={targets[position]} table={table}
-                readOnly={readOnly} key={position} availableInputs={availableInputs} label={(targets[position].apiInput ? 'API 入参关联 ' : '字段关联 ') +
+                readOnly={readOnly} key={position} availableInputs={availableInputs}
+                takenInputs={usedInputs.filter((path): path is string => !!path && !positions.some(item => targets[item].apiInput === path))}
+                label={(targets[position].apiInput ? 'API 入参关联 ' : '字段关联 ') +
                   (positions.filter(item => !!targets[item].apiInput === !!targets[position].apiInput && item <= position).length)}
                 change={value => replaceTarget(index, datasetId, position, value)}
                 remove={() => replaceTarget(index, datasetId, position)} />)}

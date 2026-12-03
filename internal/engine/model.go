@@ -48,6 +48,17 @@ type Dataset struct {
 	// APIInputFilters are the request inputs an interface dataset always sends,
 	// so its rows are narrowed before anything else reaches the unit.
 	APIInputFilters []DatasetAPIInputFilter `json:"apiInputFilters,omitempty"`
+	// APIInputParams bind a controllable input to parameters configured in the
+	// parameter library. Several parameters are joined with commas into the one
+	// value the input receives.
+	APIInputParams []DatasetAPIInputParam `json:"apiInputParams,omitempty"`
+}
+
+// DatasetAPIInputParam assigns library parameters to one controllable input.
+type DatasetAPIInputParam struct {
+	Input string `json:"input"`
+	// ParameterIDs keep their configured order, which is the join order.
+	ParameterIDs []string `json:"parameterIds"`
 }
 
 type DatasetAPIInputFilter struct {

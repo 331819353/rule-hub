@@ -98,6 +98,37 @@ func AgentConfigIssues(cfg Config) []Issue {
 				}
 			}
 		}
+		seenParams := make(map[string]bool, len(dataset.APIInputParams))
+		filteredInputs := make(map[string]bool, len(dataset.APIInputFilters))
+		for _, filter := range dataset.APIInputFilters {
+			filteredInputs[filter.Input] = true
+		}
+		for j, param := range dataset.APIInputParams {
+			paramPath := fmt.Sprintf("%s/apiInputParams/%d", path, j)
+			if param.Input == "" || param.Input != strings.TrimSpace(param.Input) {
+				issues = append(issues, issue(paramPath+"/input", "请选择要传值的可控参数"))
+			}
+			if seenParams[param.Input] {
+				issues = append(issues, issue(paramPath+"/input", "同一个可控参数只能配置一次"))
+			}
+			if filteredInputs[param.Input] {
+				issues = append(issues, issue(paramPath+"/input", "该可控参数已在入参过滤中配置，请二选一"))
+			}
+			seenParams[param.Input] = true
+			if len(param.ParameterIDs) == 0 {
+				issues = append(issues, issue(paramPath+"/parameterIds", "请至少选择一个参数"))
+			}
+			seenIDs := make(map[string]bool, len(param.ParameterIDs))
+			for k, id := range param.ParameterIDs {
+				switch {
+				case !configuredID(id):
+					issues = append(issues, issue(fmt.Sprintf("%s/parameterIds/%d", paramPath, k), "请选择参数管理中的参数"))
+				case seenIDs[id]:
+					issues = append(issues, issue(fmt.Sprintf("%s/parameterIds/%d", paramPath, k), "同一个参数不能重复选择"))
+				}
+				seenIDs[id] = true
+			}
+		}
 	}
 	ruleIDs := make(map[string]bool, len(cfg.LogicRules)+len(cfg.StyleRules)+len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules))
 	datasetIDs := cfg.RuleDatasetIDs()
