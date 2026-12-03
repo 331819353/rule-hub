@@ -9,6 +9,7 @@ import (
 )
 
 // apiInputTenant registers an interface source whose fixed query exposes /area.
+// The live scope is pre-populated, as it is when the console loads the source.
 func apiInputTenant(table engine.Table) *tenantState {
 	return &tenantState{
 		Sources: map[string]sourceRegistration{table.SourceID: {ID: table.SourceID,
@@ -47,7 +48,7 @@ func TestValidateSceneConfigChecksDatasetAPIInputFilters(t *testing.T) {
 	}
 	for _, test := range cases {
 		s := &Server{tables: map[string]engine.Table{}}
-		rq := &request{tenant: apiInputTenant(table), apiInputScopes: map[string][]string{}}
+		rq := &request{tenant: apiInputTenant(table), apiInputScopes: map[string][]string{"src_daily": {"/area"}}}
 		err := s.validateSceneConfig(rq, apiInputDatasetFilterConfig([]engine.DatasetAPIInputFilter{test.filter}))
 		if test.wantField == "" {
 			if err != nil {

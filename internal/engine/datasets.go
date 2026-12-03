@@ -114,6 +114,15 @@ func AgentConfigIssues(cfg Config) []Issue {
 			if filteredInputs[param.Input] {
 				issues = append(issues, issue(paramPath+"/input", "该可控参数已在入参过滤中配置，请二选一"))
 			}
+			// The input is described once: either a single parameter binds to it, or the
+			// dataset joins several parameters into one value.
+			for _, binding := range cfg.UnifiedParameterBindings {
+				for _, target := range binding.Bindings {
+					if target.APIInput == param.Input && (target.DatasetID == "" || target.DatasetID == dataset.DatasetID) {
+						issues = append(issues, issue(paramPath+"/input", "该可控参数已绑定统一参数，请从统一参数中移除后再拼接多个参数"))
+					}
+				}
+			}
 			seenParams[param.Input] = true
 			if len(param.ParameterIDs) == 0 {
 				issues = append(issues, issue(paramPath+"/parameterIds", "请至少选择一个参数"))

@@ -96,8 +96,8 @@ func TestFixedParametersAreBindableWithoutDeclaration(t *testing.T) {
 	fixed := url.Values{"jspCode": {"bcb4"}, "createDate": {"2026-04-06"}, "paramCollection": {"A03032,R0101"},
 		"page": {"2"}, "cursor": {"abc"}}.Encode()
 	cfg := Config{BaseURL: "https://reports.example"}
-	if got, want := cfg.WritableQueryInputs(fixed), []string{"/createDate", "/paramCollection"}; !slices.Equal(got, want) {
-		t.Fatalf("writable = %v, want %v", got, want)
+	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/createDate", "/paramCollection"}; !slices.Equal(got, want) {
+		t.Fatalf("selectable = %v, want %v", got, want)
 	}
 	credentials := Credentials{QueryParams: fixed}
 	updated, err := NormalizeCredentials(cfg, Credentials{QueryParams: fixed})
@@ -134,19 +134,42 @@ func TestReservedAndUnknownPositionsRejectBindings(t *testing.T) {
 	}
 }
 
-func TestDeclaredInputsNarrowTheWritableSet(t *testing.T) {
+func TestDeclaredInputsNoLongerNarrowTheWritableSet(t *testing.T) {
 	fixed := url.Values{"year": {"2026"}, "region": {"north"}, "p": {`[{"value":false}]`}}.Encode()
 	cfg := Config{BaseURL: "https://reports.example", QueryInputs: []string{"/year"}}
-	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/year"}; !slices.Equal(got, want) {
+	// The console lists every fixed parameter and the author decides what to bind, so a
+	// saved declaration must not hide the remaining positions.
+	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/p", "/region", "/year"}; !slices.Equal(got, want) {
 		t.Fatalf("selectable = %v, want %v", got, want)
 	}
-	_, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/region": "south"})
-	assertField(t, err, "/apiInput")
+	if _, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/region": "south"}); err != nil {
+		t.Fatal(err)
+	}
 	cfg.QueryInputs = []string{"/p/0/value"}
 	if _, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/p/0/value": "on"}); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ControlsQueryKey("region") || !cfg.ControlsQueryKey("p") {
-		t.Fatal("explicit declarations must still narrow controllable keys")
+	if !cfg.ControlsQueryKey("region") || !cfg.ControlsQueryKey("p") {
+		t.Fatal("every non-reserved fixed parameter stays controllable")
+	}
+}
+
+func TestBindingsMustStayInsideTheFixedQuery(t *testing.T) {
+	fixed := url.Values{"year": {"2026"}, "p": {`[{"value":false}]`}, "tag": {"a", "b"}}.Encode()
+	cfg := Config{BaseURL: "https://reports.example"}
+	for _, path := range []string{"/year", "/p/0/value", "/tag"} {
+		if !cfg.PermitsBindSource(fixed, path) {
+			t.Fatalf("%s must be bindable", path)
+		}
+		if err := cfg.ValidateQueryInput(fixed, path); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	for _, path := range []string{"/other", "/p/1/value", "/tag/0"} {
+		if cfg.PermitsBindSource(fixed, path) {
+			t.Fatalf("%s must stay outside the fixed query", path)
+		}
+		_, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{path: "x"})
+		assertField(t, err, "/apiInput")
 	}
 }

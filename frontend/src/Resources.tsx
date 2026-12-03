@@ -632,7 +632,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const sceneEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     <div className="card-stack" hidden={selectedTab !== 'scope'}>
-      <SceneDatasets {...shared} tableResult={tables} assets={parameterAssets.data} loadFieldValues={loadFieldValues} />
+      <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets.data} loadFieldValues={loadFieldValues} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
     {selectedTab === 'parameters' && <div className="card-stack">

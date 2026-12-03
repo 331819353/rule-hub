@@ -176,20 +176,18 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 }
 
 // apiQueryInputs lists the request parameters a unified parameter may bind for this
-// connection. Every fixed query parameter is bindable unless the platform reserves it,
-// so connections saved before this policy keep working without an opt-in list.
+// connection. The console always receives every fixed query parameter the platform
+// does not reserve, so the author can bind any of them without a per-connection list.
+// The list therefore follows the live fixed query instead of a saved declaration.
 func (s *Server) apiQueryInputs(rq *request, source sourceRegistration) []string {
 	if source.API == nil {
 		return nil
-	}
-	if len(source.API.QueryInputs) != 0 {
-		return source.API.QueryInputs
 	}
 	credentials, err := s.getAPICredentials(rq, source.ID)
 	if err != nil {
 		return nil
 	}
-	return source.API.WritableQueryInputs(credentials.QueryParams)
+	return source.API.SelectableQueryInputs(credentials.QueryParams)
 }
 
 // apiQueryInputScope returns the writable positions and the fixed query for validation.
@@ -199,7 +197,7 @@ func (s *Server) apiQueryInputScope(rq *request, source sourceRegistration) ([]s
 	}
 	credentials, err := s.getAPICredentials(rq, source.ID)
 	if err != nil {
-		return source.API.QueryInputs, ""
+		return nil, ""
 	}
 	return source.API.SelectableQueryInputs(credentials.QueryParams), credentials.QueryParams
 }

@@ -49,17 +49,45 @@ export function hasQueryInput(fields: QueryFields, path: string) {
   return true
 }
 
-// Fixed parameters are bindable by default. These keys steer upstream paging or
-// identify the upstream resource, so the platform keeps them read-only.
-const reservedKeys = new Set(['page', 'pagesize', 'pageindex', 'pageno', 'pagenum', 'offset', 'limit', 'size',
-  'rows', 'start', 'count', 'cursor', 'nextcursor', 'next', 'after', 'before', 'token', 'skiptoken',
-  'scroll', 'scrollid', 'continuationtoken', 'jspcode'])
-
-export function isReservedQueryKey(key: string) {
-  return reservedKeys.has(key.toLowerCase())
+function queryPointer(key: string) {
+  return '/' + key.replace(/~/g, '~0').replace(/\//g, '~1')
 }
 
-// Preview which fixed parameters can be bound. Saving no longer needs an opt-in list.
+// Every saved fixed parameter is offered as a controllable input, together with the
+// nested positions inside its JSON object or array. Nothing is filtered out here: the
+// console lists everything the connection holds and the author picks what to bind.
+export function controllableQueryInputs(fields: QueryFields): string[] {
+  return Object.entries(fields).flatMap(([key, value]) => [queryPointer(key), ...nestedInputs(queryPointer(key), value)])
+}
+
+const nestedInputLimit = 256
+
+function nestedInputs(base: string, value: unknown): string[] {
+  const paths: string[] = []
+  const walk = (node: unknown, path: string) => {
+    if (paths.length >= nestedInputLimit) return
+    if (Array.isArray(node)) {
+      node.forEach((child, index) => {
+        const next = path + '/' + index
+        paths.push(next)
+        walk(child, next)
+      })
+      return
+    }
+    if (node && typeof node === 'object') {
+      for (const [key, child] of Object.entries(node)) {
+        if (controlCharacter.test(key)) continue
+        const next = path + queryPointer(key)
+        paths.push(next)
+        walk(child, next)
+      }
+    }
+  }
+  walk(value, base)
+  return paths
+}
+
+// Preview which fixed parameters can be bound. Saving never needs an opt-in list.
 // An edit that keeps the saved query has no local text to parse, so the saved parameter
 // names come from the server; only names are returned, and defaults stay encrypted.
 export function FixedQueryInputs({ draft, savedPath, disabled }: {
@@ -77,13 +105,9 @@ export function FixedQueryInputs({ draft, savedPath, disabled }: {
   const fields = local.length || !savedPath ? draft.parameters : saved.data!.parameters
   const entries = Object.entries(fields)
   if (!entries.length) return null
-  const writable = entries.filter(([key]) => !isReservedQueryKey(key))
-  const reserved = entries.filter(([key]) => isReservedQueryKey(key))
   return <fieldset className="query-choices" disabled={disabled}>
-    <legend>可绑定入参</legend>
-    <p className="muted">固定查询参数默认都可关联统一参数。未映射时使用这里的固定值，映射后使用统一参数的值。</p>
-    <ul>{writable.map(([key]) => <li key={key}><span className="query-input-name">{key}</span></li>)}</ul>
-    {!!reserved.length && <p className="muted">分页游标与接口标识参数由平台管理，不能绑定：
-      {reserved.map(([key]) => key).join('、')}。</p>}
+    <legend>可控参数</legend>
+    <p className="muted">固定查询参数全部作为可控参数列出。未映射时使用这里的固定值，映射后使用统一参数或数据集配置的值。</p>
+    <ul>{entries.map(([key]) => <li key={key}><span className="query-input-name">{key}</span></li>)}</ul>
   </fieldset>
 }

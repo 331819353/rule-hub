@@ -191,7 +191,7 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 服务端保留 `page`、`pageSize`、`offset`、`limit`、`cursor`、`jspCode` 等分页游标与接口标识参数，它们不能绑定统一参数，因此不会破坏结果读取。其余固定参数在未映射时使用固定值，映射后使用统一参数的值；省略可选参数时同样回落到固定值。
 
-`queryInputs` 仍受支持，但语义收窄为可选的进一步限制：省略或传 `[]` 表示所有非保留位置都可绑定，填写清单则只开放这些位置。结果表列表的 `queryInputs` 返回当前实际可绑定的位置。
+可控参数不做任何筛选：固定查询参数中的每个非保留位置（含 JSON 对象和数组内的子位置）都会开放给作者配置。`queryInputs` 字段继续接受，但只是历史写法，不再用于收窄候选：无论是否提交、提交什么清单，可绑定的位置都是该数据源当前的全部非保留位置；清单中的位置仍按同样规则校验。结果表列表的 `queryInputs` 同样返回当前数据源的全部可选位置，而不是保存时的声明。
 
 拥有数据源管理权限的用户可以调用 `GET /sources/{sourceId}/query-parameters` 读取普通 API 的固定查询参数。返回的 `data` 为 `{"parameters":{"year":null,"paramCollection":[{"name":null,"value":null}]},"queryParams":"year=2026&jspCode=bcb4"}`。`parameters` 保留字段结构，对象保留字段名，数组保留元素位置，所有标量都返回 `null`；`queryParams` 是保存的原始查询串，供编辑表单回填。固定查询参数属于请求参数而非密钥，会出现在上游请求日志中，因此以明文返回；令牌、密码和公共请求头仍不回显。
 
@@ -356,7 +356,7 @@ X-CSRF-Token: <session-token>
 | --- | --- |
 | `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、可选的 `name`、`sourceId`、`tableId`、可选的 `filter` 和可选的 `apiInputFilters`。`name` 是数据集别名，最多 40 个字符且不留首尾空白，用于管理台和响应中的展示；留空时回退到结果表名称。别名不要求唯一，各项标识与作用范围只按 `datasetId` 识别。结果表须属于指定数据源，并校验当前授权 |
-| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内唯一，且不能同时出现在 `apiInputFilters` 中）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如参数 `area=华东`、`year=2026` 下发为 `area=华东,2026`。全部参数都未传入时不发送该可控参数，保留数据源配置的原值。数据库数据源的数据集填写此项返回配置错误 |
+| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内唯一，不能同时出现在 `apiInputFilters` 中，也不能同时被 `unifiedParameterBindings` 直接绑定）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如 `paracollections` 绑定「年」「科目」两个参数时下发为 `paracollections=2026,销售费用`。全部参数都未传入时不发送该可控参数，保留数据源配置的原值。数据库数据源的数据集填写此项返回配置错误 |
 | `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项二选一：`fixed` 为固定值，须无首尾空白；`parameterId` 引用参数管理中的参数。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用参数时使用该参数在当前请求中的取值，未传入时跳过该项。合并后的入参与 `unifiedParameterBindings` 写入的同名位置以数据集配置为准。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
 | `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。字段关联决定适用范围。新增数据集或删除其最后一条关联时，该参数自动不适用于该数据集，无需填写排除清单。所有数据集均无关联时，单元仍可保存和发布，主题自动推导时跳过该参数。历史 `excludedDatasetIds` 继续兼容，同一数据集同时被排除和绑定会返回校验错误。历史单表配置用空字符串表示数据集 |
 | `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |

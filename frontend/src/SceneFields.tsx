@@ -1,12 +1,12 @@
 import { type ComponentProps, type ReactNode, useId, useMemo, useRef, useState } from 'react'
-import { arrayValue, isAPITable, objectValue, textValue, type JsonObject, type SourceTable } from './api'
+import { admin, arrayValue, isAPITable, objectValue, textValue, type JsonObject, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
-import { queryInputLabel } from './FixedQueryInputs'
+import { controllableQueryInputs, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput } from './ui'
+import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -73,6 +73,22 @@ function filterFields(value: unknown): string[] {
 
 type DatasetValueLoader = (tableId: string, fieldId: string, signal: AbortSignal) => Promise<unknown[]>
 
+// A saved interface connection is where the controllable inputs come from. Every saved
+// fixed query parameter is listed, together with the positions the result table already
+// reports, and nothing is filtered out: the author decides what to configure.
+export function useAllQueryInputs(base: string, table?: SourceTable, sourceId?: string) {
+  const saved = useLoad(signal => sourceId
+    ? admin<{ parameters: Record<string, unknown> }>(base + '/sources/' + encodeURIComponent(sourceId) + '/query-parameters', { signal })
+      .catch(() => ({ parameters: {} }))
+    : Promise.resolve({ parameters: {} }), base + '/source-parameters/' + (sourceId ?? ''))
+  const paths = useMemo(() => [...new Set([
+    ...controllableQueryInputs(saved.data?.parameters ?? {}),
+    ...(table?.queryInputs ?? []),
+  ])].sort(), [saved.data, table?.queryInputs])
+  // The saved names arrive after the table, so the list waits for them once.
+  return sourceId && !saved.data && saved.loading ? null : paths
+}
+
 function DatasetCondition({ tableId, loadFieldValues, ...props }: Omit<ComponentProps<typeof ConditionEditor>, 'loadFieldValues'> & {
   tableId?: string
   loadFieldValues?: DatasetValueLoader
@@ -116,22 +132,21 @@ function filterValues(members: FilterMember[]): SceneDatasetAPIInputValue[] {
   })
 }
 
-function DatasetAPIInputFilters({ filter, table, assets, readOnly, label, change }: {
+function DatasetAPIInputFilters({ filter, inputs, assets, readOnly, label, change }: {
   filter?: unknown
-  table?: SourceTable
+  inputs: string[]
   assets: ParameterAsset[]
   readOnly: boolean
   label: string
   change: (filters: SceneDatasetAPIInputFilter[]) => void
 }) {
   const filters = arrayValue<SceneDatasetAPIInputFilter>(filter)
-  const inputs = table?.queryInputs ?? []
   const used = new Set(filters.map(item => item.input))
   const available = inputs.filter(input => !used.has(input))
   const update = (next: SceneDatasetAPIInputFilter[]) => change(next.filter(item => item.input))
 
   if (!inputs.length) return <Guidance tone="info">
-    此数据集使用接口数据源，但数据源的固定查询参数中没有可过滤的入参。请先在数据源的固定查询参数中补充入参。
+    此数据集使用接口数据源，但数据源的固定查询参数中还没有可过滤的入参。请先在数据源的固定查询参数中补充入参。
   </Guidance>
 
   return <section className="fields" aria-label={label + '的入参过滤'}>
@@ -198,16 +213,15 @@ function DatasetAPIInputFilters({ filter, table, assets, readOnly, label, change
 // Controllable inputs come first: the author picks an input of the dataset, then
 // attaches parameters from the parameter library to it. Several parameters are kept
 // in the configured order and shown comma-separated, which is what the request sends.
-function DatasetAPIInputParams({ params, table, assets, readOnly, label, change }: {
+function DatasetAPIInputParams({ params, inputs, assets, readOnly, label, change }: {
   params?: unknown
-  table?: SourceTable
+  inputs: string[]
   assets: ParameterAsset[]
   readOnly: boolean
   label: string
   change: (params: SceneDatasetAPIInputParam[]) => void
 }) {
   const configured = arrayValue<SceneDatasetAPIInputParam>(params)
-  const inputs = table?.queryInputs ?? []
   const valueOf = (input: string) => configured.find(item => item.input === input)?.parameterIds ?? []
   const setParams = (input: string, parameterIds: string[]) => {
     const next = configured.filter(item => item.input !== input)
@@ -222,7 +236,7 @@ function DatasetAPIInputParams({ params, table, assets, readOnly, label, change 
   }
 
   if (!inputs.length) return <Guidance tone="info">
-    此数据集使用接口数据源，但数据源的固定查询参数中没有可传值的可控参数。请先在数据源的固定查询参数中补充入参。
+    此数据集使用接口数据源，但数据源的固定查询参数中还没有可传值的可控参数。请先在数据源的固定查询参数中补充入参。
   </Guidance>
 
   return <section className="fields" aria-label={label + '的可控参数'}>
@@ -253,9 +267,47 @@ function DatasetAPIInputParams({ params, table, assets, readOnly, label, change 
   </section>
 }
 
-export function SceneDatasets({ config, change, readOnly, tableResult, assets = [], loadFieldValues }: SceneEditProps & {
+// Both input sections of one interface dataset share the same list: every fixed query
+// parameter of the connection, including the positions inside JSON values, plus any
+// position the dataset already stores so a stale entry stays visible and fixable.
+export function DatasetAPIInputs({ base, dataset, table, assets, readOnly, label, change }: {
+  base: string
+  dataset: SceneDataset
+  table?: SourceTable
+  assets: ParameterAsset[]
+  readOnly: boolean
+  label: string
+  change: (fields: Pick<SceneDataset, 'apiInputFilters' | 'apiInputParams'>) => void
+}) {
+  const saved = useAllQueryInputs(base, table, dataset.sourceId)
+  const filters = arrayValue<SceneDatasetAPIInputFilter>(dataset.apiInputFilters)
+  const params = arrayValue<SceneDatasetAPIInputParam>(dataset.apiInputParams)
+  const inputs = [...new Set([...(saved ?? []), ...filters.map(item => item.input), ...params.map(item => item.input)])]
+    .filter((path): path is string => !!path).sort()
+  return <>
+    {Boolean(dataset.filter) && <Guidance tone="warning">
+      此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
+    </Guidance>}
+    <DatasetAPIInputFilters filter={dataset.apiInputFilters} inputs={inputs} assets={assets}
+      readOnly={readOnly} label={label}
+      change={apiInputFilters => change({
+        apiInputFilters,
+        // One input cannot both filter rows and carry parameter values.
+        apiInputParams: params.filter(item => !apiInputFilters.some(filter => filter.input === item.input)),
+      })} />
+    <DatasetAPIInputParams params={dataset.apiInputParams} inputs={inputs} assets={assets}
+      readOnly={readOnly} label={label}
+      change={apiInputParams => change({
+        apiInputParams,
+        apiInputFilters: filters.filter(item => !apiInputParams.some(param => param.input === item.input)),
+      })} />
+  </>
+}
+
+export function SceneDatasets({ config, change, readOnly, tableResult, assets = [], base = '', loadFieldValues }: SceneEditProps & {
   tableResult: { data?: SourceTable[]; loading: boolean; error?: unknown; reload: () => void }
   assets?: ParameterAsset[]
+  base?: string
   loadFieldValues?: DatasetValueLoader
 }) {
   const tables = tableResult.data ?? []
@@ -351,28 +403,9 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets = 
             </Select>
           </div>
           {missing.length > 0 && <ErrorNotice error={new Error('当前结果表缺少筛选条件引用的字段，请更新筛选条件。')} />}
-          {apiTable ? <>
-            {Boolean(dataset.filter) && <Guidance tone="warning">
-              此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
-            </Guidance>}
-            <DatasetAPIInputFilters filter={dataset.apiInputFilters} table={table} assets={assets}
-              readOnly={readOnly} label={name}
-              change={apiInputFilters => patch({
-                apiInputFilters,
-                // One input cannot both filter rows and carry parameter values.
-                apiInputParams: arrayValue<SceneDatasetAPIInputParam>(dataset.apiInputParams)
-                  .filter(item => !apiInputFilters.some(filter => filter.input === item.input)),
-                filter: undefined,
-              })} />
-            <DatasetAPIInputParams params={dataset.apiInputParams} table={table} assets={assets}
-              readOnly={readOnly} label={name}
-              change={apiInputParams => patch({
-                apiInputParams,
-                apiInputFilters: arrayValue<SceneDatasetAPIInputFilter>(dataset.apiInputFilters)
-                  .filter(item => !apiInputParams.some(param => param.input === item.input)),
-                filter: undefined,
-              })} />
-          </> : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
+          {apiTable ? <DatasetAPIInputs base={base} dataset={dataset} table={table} assets={assets} readOnly={readOnly} label={name}
+            change={fields => patch({ ...fields, filter: undefined })} />
+            : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
             {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} readOnly={readOnly} change={filter => patch({ filter })} />}
         </section>
       })}</div>}

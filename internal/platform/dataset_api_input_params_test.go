@@ -123,3 +123,23 @@ func TestDatasetAPIInputParamsRejectInputAlsoFiltered(t *testing.T) {
 	}
 	t.Fatalf("an input configured twice must be reported at %s, got %+v", want, issues)
 }
+
+// An input is described once: a parameter binding and a joined list cannot both own
+// the same controllable input.
+func TestDatasetAPIInputParamsRejectInputAlsoBoundToAParameter(t *testing.T) {
+	cfg := engine.Config{Datasets: []engine.Dataset{{
+		DatasetID: "daily", SourceID: "src_daily", TableID: "tbl_daily",
+		APIInputParams: []engine.DatasetAPIInputParam{{Input: "/paracollections", ParameterIDs: []string{"param_year", "param_subject"}}},
+	}}, UnifiedParameterBindings: []engine.UnifiedParameterBinding{{
+		ParameterID: "param_year",
+		Bindings:    []engine.UnifiedParameterFieldBinding{{DatasetID: "daily", APIInput: "/paracollections"}},
+	}}}
+	issues := engine.AgentConfigIssues(cfg)
+	want := "/config/datasets/0/apiInputParams/0/input"
+	for _, issue := range issues {
+		if issue.Field == want {
+			return
+		}
+	}
+	t.Fatalf("a joined input that is also bound directly must be reported at %s, got %+v", want, issues)
+}

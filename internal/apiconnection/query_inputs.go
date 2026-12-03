@@ -23,22 +23,10 @@ func queryInputParts(path string) []string {
 }
 
 // ControlsQueryKey reports whether a unified parameter can change this URL parameter.
-// Fixed parameters are bindable by default, so every non-reserved key is controllable
-// unless an explicit declaration narrows the writable set.
+// Every non-reserved key is controllable: the console lists all fixed query parameters
+// and the author decides what to bind, so no declaration narrows the set.
 func (cfg Config) ControlsQueryKey(key string) bool {
-	if key == "" || IsReservedQueryKey(key) {
-		return false
-	}
-	if len(cfg.QueryInputs) == 0 {
-		return true
-	}
-	for _, path := range cfg.QueryInputs {
-		name, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
-		if pointerEscapes.Replace(name) == key {
-			return true
-		}
-	}
-	return false
+	return key != "" && !IsReservedQueryKey(key)
 }
 
 func validateQueryInputs(cfg Config) error {
@@ -49,8 +37,10 @@ func validateQueryInputs(cfg Config) error {
 	size := 0
 	for _, path := range cfg.QueryInputs {
 		size += len(path)
-		if size > 16<<10 || len(path) <= 1 || path[0] != '/' || path[1] == '/' ||
-			strings.IndexFunc(path, unicode.IsControl) >= 0 || strings.Contains(validEscapes.Replace(path), "~") {
+		if err := validatePointer(path); err != nil {
+			return invalid("/queryInputs", "可控入参须填写有效的 JSON Pointer，例如 /year 或 /paramCollection/0/value，总长度不能超过 16 KiB")
+		}
+		if size > 16<<10 {
 			return invalid("/queryInputs", "可控入参须填写有效的 JSON Pointer，例如 /year 或 /paramCollection/0/value，总长度不能超过 16 KiB")
 		}
 		if seen[path] {
@@ -85,24 +75,17 @@ func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []
 	return credentials, nil
 }
 
-// bindablePaths combines declared positions with the supplied inputs. A supplied
-// position must be writable, which admits every non-reserved fixed parameter but
-// still rejects paging cursors and unknown keys.
+// bindablePaths combines the supplied inputs with any saved legacy declaration. A
+// supplied position must exist in the fixed query, which admits every non-reserved
+// parameter but still rejects paging cursors and unknown keys.
 func bindablePaths(cfg Config, fixed string, inputs map[string]any) ([]string, error) {
-	if len(inputs) == 0 {
-		return cfg.QueryInputs, nil
-	}
 	paths := slices.Clone(cfg.QueryInputs)
-	scope := cfg.SelectableQueryInputs(fixed)
 	for path := range inputs {
 		if slices.Contains(paths, path) {
 			continue
 		}
-		if !slices.Contains(scope, path) {
-			if parts := queryInputParts(path); len(parts) != 0 && IsReservedQueryKey(parts[0]) {
-				return nil, invalid("/apiInput", "分页游标与接口标识参数由平台管理，不能绑定统一参数")
-			}
-			return nil, invalid("/apiInput", "固定查询参数中找不到可控位置 "+path)
+		if err := cfg.ValidateQueryInput(fixed, path); err != nil {
+			return nil, err
 		}
 		paths = append(paths, path)
 	}
