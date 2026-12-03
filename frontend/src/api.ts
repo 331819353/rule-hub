@@ -83,21 +83,23 @@ export async function admin<T>(path: string, options: Options = {}): Promise<T> 
   return (await request(adminPath + path, options)).data as T
 }
 
-type TopicPreviewMessage<T> = { type: 'data' | 'complete'; data: T } |
+type PreviewMessage<Result, Update> = { type: 'data'; data: Update } | { type: 'complete'; data: Result } |
   { type: 'error'; status?: number; requestId?: string; error: ErrorBody }
 
-export async function adminTopicPreview<T>(path: string, options: Options & { editorId?: string }, onData: (data: T) => void): Promise<T> {
+// Read each complete progress or preview frame as it arrives. Servers returning
+// ordinary JSON still deliver the same final result through this entry point.
+export async function adminPreviewStream<Result, Update = Result>(path: string, options: Options & { editorId?: string }, onData: (data: Update) => void): Promise<Result> {
   const format = 'application/x-ndjson'
   const headers = new Headers({ Accept: format })
   if (options.editorId) headers.set('X-RuleHub-Preview-Editor', options.editorId)
   const response = await requestResponse(adminPath + path, options, headers)
   if (!response.ok || response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== format) {
-    return (await responsePayload(response)).data as T
+    return (await responsePayload(response)).data as Result
   }
 
   const requestId = response.headers.get('X-Request-ID') ?? ''
   const interrupted = () => new APIError(502, requestId, {
-    code: 'PREVIEW_STREAM_INTERRUPTED', message: '效果预览响应中断，请重试。',
+    code: 'PREVIEW_STREAM_INTERRUPTED', message: '处理进度连接中断，请重试。',
   })
   const reader = response.body?.getReader()
   if (!reader) throw interrupted()
@@ -112,7 +114,7 @@ export async function adminTopicPreview<T>(path: string, options: Options & { ed
       remaining = lines.pop() ?? ''
       for (const line of lines) {
         if (!line.trim()) continue
-        const message = JSON.parse(line) as TopicPreviewMessage<T>
+        const message = JSON.parse(line) as PreviewMessage<Result, Update>
         if (message?.type === 'error' && message.error) {
           throw new APIError(message.status ?? 502, message.requestId ?? requestId, message.error)
         }

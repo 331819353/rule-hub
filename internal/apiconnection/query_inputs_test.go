@@ -74,7 +74,7 @@ func TestResolveQueryInputsUpdatesOnlyBoundLocations(t *testing.T) {
 
 func TestQueryInputsValidateDeclarationsAndTemplates(t *testing.T) {
 	cfg := Config{BaseURL: "https://reports.example"}
-	for _, paths := range [][]string{{""}, {"year"}, {"//year"}, {"/bad~2"}, {"/a", "/a"}, {"/a/b", "/aa", "/a"}} {
+	for _, paths := range [][]string{{""}, {"/"}, {"year"}, {"//year"}, {"/bad~2"}, {"/a", "/a"}, {"/a/b", "/aa", "/a"}} {
 		cfg.QueryInputs = paths
 		_, err := Normalize(cfg)
 		assertField(t, err, "/queryInputs")
@@ -84,11 +84,8 @@ func TestQueryInputsValidateDeclarationsAndTemplates(t *testing.T) {
 		_, err := NormalizeCredentials(cfg, Credentials{QueryParams: url.Values{"p": values}.Encode()})
 		assertField(t, err, "/queryInputs")
 	}
-	endpoint := ResultEndpoint{RecordsPath: "rows", NextCursorPath: "next", CursorParameter: "p"}
-	_, err := NormalizeResultEndpoint(cfg, endpoint)
-	assertField(t, err, "/api/cursorParameter")
 	cfg.AuthType = "haier_iam"
-	_, err = Normalize(cfg)
+	_, err := Normalize(cfg)
 	assertField(t, err, "/queryInputs")
 }
 
@@ -96,7 +93,7 @@ func TestFixedParametersAreBindableWithoutDeclaration(t *testing.T) {
 	fixed := url.Values{"jspCode": {"bcb4"}, "createDate": {"2026-04-06"}, "paramCollection": {"A03032,R0101"},
 		"page": {"2"}, "cursor": {"abc"}}.Encode()
 	cfg := Config{BaseURL: "https://reports.example"}
-	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/createDate", "/paramCollection"}; !slices.Equal(got, want) {
+	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/createDate", "/cursor", "/jspCode", "/page", "/paramCollection"}; !slices.Equal(got, want) {
 		t.Fatalf("selectable = %v, want %v", got, want)
 	}
 	credentials := Credentials{QueryParams: fixed}
@@ -114,23 +111,29 @@ func TestFixedParametersAreBindableWithoutDeclaration(t *testing.T) {
 	}
 }
 
-func TestReservedAndUnknownPositionsRejectBindings(t *testing.T) {
-	fixed := url.Values{"jspCode": {"bcb4"}, "page": {"2"}, "createDate": {"2026-04-06"}}.Encode()
-	cfg := Config{BaseURL: "https://reports.example"}
-	for path, field := range map[string]string{"/page": "/apiInput", "/jspCode": "/apiInput", "/absent": "/apiInput"} {
-		_, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{path: "x"})
-		assertField(t, err, field)
+// Ordinary query names and escaped JSON paths stay bindable with a narrow legacy declaration.
+func TestConfiguredQueryNamesAndNestedPathsRemainUsable(t *testing.T) {
+	fixed := url.Values{"jspCode": {"bcb4"}, "size": {"2"}, "page": {"1"}, "query": {`[{"region/code":{"~value":"old"}}]`}}.Encode()
+	cfg := Config{QueryInputs: []string{"/size"}}
+	want := []string{"/jspCode", "/page", "/query", "/query/0", "/query/0/region~1code", "/query/0/region~1code/~0value", "/size"}
+	if got := cfg.SelectableQueryInputs(fixed); !slices.Equal(got, want) {
+		t.Fatalf("selectable paths = %v, want %v", got, want)
 	}
-	for _, path := range []string{"/page", "/jspCode"} {
-		if err := cfg.ValidateQueryInput(fixed, path); err == nil {
-			t.Fatalf("%s must stay reserved", path)
+	for _, path := range want {
+		if err := cfg.ValidateQueryInput(fixed, path); err != nil {
+			t.Fatalf("listed path %s rejected: %v", path, err)
 		}
 	}
-	if err := cfg.ValidateQueryInput(fixed, "/createDate"); err != nil {
+	resolved, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{
+		"/jspCode": "report", "/page": "5", "/size": 20, "/query/0/region~1code/~0value": "new",
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.ControlsQueryKey("createDate") || cfg.ControlsQueryKey("page") || cfg.ControlsQueryKey("jspCode") {
-		t.Fatal("cursor guard must skip reserved keys")
+	query, err := url.ParseQuery(resolved.QueryParams)
+	if err != nil || query.Get("jspCode") != "report" || query.Get("page") != "5" || query.Get("size") != "20" ||
+		query.Get("query") != `[{"region/code":{"~value":"new"}}]` {
+		t.Fatalf("upstream query = %v, error = %v", query, err)
 	}
 }
 
@@ -139,7 +142,7 @@ func TestDeclaredInputsNoLongerNarrowTheWritableSet(t *testing.T) {
 	cfg := Config{BaseURL: "https://reports.example", QueryInputs: []string{"/year"}}
 	// The console lists every fixed parameter and the author decides what to bind, so a
 	// saved declaration must not hide the remaining positions.
-	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/p", "/region", "/year"}; !slices.Equal(got, want) {
+	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/p", "/p/0", "/p/0/value", "/region", "/year"}; !slices.Equal(got, want) {
 		t.Fatalf("selectable = %v, want %v", got, want)
 	}
 	if _, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/region": "south"}); err != nil {
@@ -148,9 +151,6 @@ func TestDeclaredInputsNoLongerNarrowTheWritableSet(t *testing.T) {
 	cfg.QueryInputs = []string{"/p/0/value"}
 	if _, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/p/0/value": "on"}); err != nil {
 		t.Fatal(err)
-	}
-	if !cfg.ControlsQueryKey("region") || !cfg.ControlsQueryKey("p") {
-		t.Fatal("every non-reserved fixed parameter stays controllable")
 	}
 }
 

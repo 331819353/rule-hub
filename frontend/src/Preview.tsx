@@ -1,7 +1,7 @@
 import { Eraser, Search } from 'lucide-react'
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react'
 import { APIError, admin, arrayValue, defaultBusinessTimeZone, formatTime, objectValue, textValue, type JsonObject, type SourceTable, type Version } from './api'
-import { sceneDatasetNames, sceneDatasets } from './SceneFields'
+import { datasetAPIParameterIds, sceneDatasetNames, sceneDatasets } from './SceneFields'
 import { isParameterDate, isParameterDecimal, parameterDatasetId, parameterDeclaration, parseParameterInteger, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
 import { Badge, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, type useLoad } from './ui'
 
@@ -253,6 +253,12 @@ export function SceneDataPreview({ assistantPreview, path, csrf, active, config,
   const datasetNames = sceneDatasetNames(datasets, tables)
   const wireDatasetId = parameterDatasetId(selectedConfig, dataset?.datasetId ?? '')
   const selections = unitParameterBindings(selectedConfig).filter(item => item.bindings?.some(binding => (binding.datasetId ?? '') === wireDatasetId))
+  // Request filters and joined inputs can reference assets without a field binding.
+  // Resolve these for the selected dataset even when another dataset also uses them.
+  const boundIds = new Set(selections.map(item => item.parameterId))
+  for (const id of datasetAPIParameterIds(dataset)) {
+    if (!boundIds.has(id)) selections.push({ parameterId: id, bindings: [] })
+  }
   const unified = selections.flatMap(item => {
     const asset = assets.data?.find(parameter => parameter.parameterId === item.parameterId)
     if (!asset) return []

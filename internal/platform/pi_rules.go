@@ -53,7 +53,14 @@ func (s *Server) ConfigurePiAgent(endpoint, token string) error {
 	return nil
 }
 
+// run keeps the regular JSON transport for callers that only need the final result.
 func (client *piAgentClient) run(ctx context.Context, operation string, input any, output any, checks ...func() error) error {
+	return client.runWithActivity(ctx, operation, input, output, nil, checks...)
+}
+
+// runWithActivity keeps one deadline across attempts and reports a retry only
+// when the platform is actually starting a new Pi request.
+func (client *piAgentClient) runWithActivity(ctx context.Context, operation string, input any, output any, activity func(string) error, checks ...func() error) error {
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -74,8 +81,13 @@ func (client *piAgentClient) run(ctx context.Context, operation string, input an
 	const attempts = 2
 	feedback := ""
 	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && activity != nil {
+			if err := activity("retrying"); err != nil {
+				return err
+			}
+		}
 		started := time.Now()
-		err = client.runOnce(ctx, requestID, operation, feedback, encoded, output)
+		err = client.runOnce(ctx, requestID, operation, feedback, encoded, output, activity)
 		if timing != nil {
 			timing.recordPi(operation, time.Since(started))
 		}
@@ -174,12 +186,17 @@ func piTransportFailure(err error) error {
 	return issue(503, "PI_UNAVAILABLE", "分析结果暂不可用", "")
 }
 
-func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, feedback string, encoded []byte, output any) error {
+// runOnce negotiates progress when requested and validates the final JSON identically
+// for a streaming Pi service and one returning only the result.
+func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, feedback string, encoded []byte, output any, activity func(string) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+"/internal/v1/rules/"+operation, bytes.NewReader(encoded))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if activity != nil {
+		req.Header.Set("Accept", previewStreamType)
+	}
 	req.Header.Set("Authorization", "Bearer "+client.token)
 	if session, ok := ctx.Value(piSessionKey{}).(piSession); ok {
 		req.Header.Set("X-RuleHub-Pi-Agent", session.agent)
@@ -196,32 +213,23 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 		return piTransportFailure(err)
 	}
 	defer response.Body.Close()
-	switch response.StatusCode {
-	case http.StatusOK:
-	case http.StatusGatewayTimeout, http.StatusRequestTimeout:
-		return piTransportFailure(context.DeadlineExceeded)
-	case http.StatusTooManyRequests:
-		return issue(503, "PI_RATE_LIMIT", "分析服务当前较忙", "")
-	default:
-		if response.StatusCode < 500 {
-			return issue(503, "PI_PROTOCOL_ERROR", "分析结果暂不可用", "")
-		}
+	if response.StatusCode != http.StatusOK {
 		var failure struct{ Error string }
 		_ = json.NewDecoder(io.LimitReader(response.Body, 2048)).Decode(&failure)
-		if failure.Error == "model_output_invalid" {
-			return invalidPiOutput()
-		}
-		if failure.Error == "model_provider_rejected" {
-			return issue(503, "PI_PROTOCOL_ERROR", "分析结果暂不可用", "")
-		}
-		if response.StatusCode == http.StatusServiceUnavailable && failure.Error == "model_not_configured" {
-			return issue(503, "PI_NOT_CONFIGURED", "分析模型尚未配置", "")
-		}
-		return issue(502, "PI_RUN_FAILED", "分析结果暂未生成", "")
+		return piResponseFailure(response.StatusCode, failure.Error)
 	}
-	result, err := io.ReadAll(io.LimitReader(response.Body, piOutputLimit+1))
-	if err != nil {
-		return piTransportFailure(err)
+	var result []byte
+	format, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
+	if activity != nil && format == previewStreamType {
+		result, err = readPiActivity(response.Body, activity)
+		if err != nil {
+			return err
+		}
+	} else {
+		result, err = io.ReadAll(io.LimitReader(response.Body, piOutputLimit+1))
+		if err != nil {
+			return piTransportFailure(err)
+		}
 	}
 	if len(result) > piOutputLimit || len(result) == 0 || result[0] != '{' {
 		return invalidPiOutput()
@@ -287,8 +295,11 @@ func (drafts ruleDrafts) forOptimization() ruleDrafts {
 	return ruleDrafts{Logic: ordered(drafts.Logic), Style: ordered(drafts.Style)}
 }
 
-func currentRuleOptimization(result engine.RuleOptimization, logic, style []engine.AgentRule) bool {
-	return result.DraftFingerprint == (ruleDrafts{logic, style}).fingerprint() && engine.ValidateRuleOptimization(result, logic, style)
+// currentRuleOptimization checks both the exact drafts and the same permitted
+// dataset scopes used to accept Pi's result when it was generated.
+func currentRuleOptimization(result engine.RuleOptimization, logic, style []engine.AgentRule, datasets []string) bool {
+	return result.DraftFingerprint == (ruleDrafts{logic, style}).fingerprint() &&
+		engine.ValidateRuleOptimization(result, logic, style, datasets...)
 }
 
 type ruleAgentInput struct {
@@ -420,6 +431,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	}
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
+		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
 	}
 	return s.previewSceneRules(rq, kind, scene, cfg, input)
@@ -458,9 +470,13 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if s.piAgent == nil {
 		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则优化服务", "")
 	} else {
-		optimizationErr = s.piAgent.run(ctx, "optimize",
+		var activity func(string) error
+		if stream := rq.previewStream; stream != nil {
+			activity = func(stage string) error { return stream.sendData(body{"stage": stage}) }
+		}
+		optimizationErr = s.piAgent.runWithActivity(ctx, "optimize",
 			body{"scene": cfg.Name, "datasets": datasets, "datasetIds": cfg.RuleDatasetIDs(),
-				"datasetFields": fields, "drafts": sent}, &result, func() error {
+				"datasetFields": fields, "drafts": sent}, &result, activity, func() error {
 				if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), sent.Logic, sent.Style) {
 					return invalidPiOutput()
 				}
@@ -489,8 +505,10 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 	scopeID := rulePreviewScope(cfg, datasetID)
 	var rule body
 	if input.Optimization != nil {
-		if !currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style) {
-			return nil, 0, invalid("润色结果对应的草稿已变化，请刷新预览", "/optimization")
+		if !currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
+			p := invalid("润色结果与当前草稿或数据集范围不匹配", "/optimization")
+			p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
+			return nil, 0, p
 		}
 		if input.Optimization.HasConflictForDataset(scopeID, input.Drafts.Logic, input.Drafts.Style) {
 			return nil, 0, invalid("请先处理适用于该数据集的冲突", "/optimization")
@@ -509,9 +527,11 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 		if err := sample.applyPlan(plan); err != nil {
 			return nil, 0, err
 		}
-		if len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
+		if plan.Group != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
 			input.SampleOnly = false
 		}
+	} else if compileErr != nil && asProblem(compileErr).Details["reason"] == "INVALID_GROUP_RULE" {
+		return nil, 0, compileErr
 	} else if compileErr != nil && sample.budget != nil {
 		// A generic budget sum cannot verify an instruction that did not compile.
 		input.SampleOnly = true

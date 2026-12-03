@@ -316,7 +316,7 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		if len(cfg.AnalysisMarkdown) > 256<<10 {
 			return invalid("设计思路最多为 256 KiB", "/config/analysisMarkdown")
 		}
-		if cfg.RuleOptimization != nil && !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules) {
+		if cfg.RuleOptimization != nil && !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
 			return invalid("润色结果或其草稿依据无效", "/config/ruleOptimization")
 		}
 	case "topics":
@@ -1497,14 +1497,20 @@ func (s *Server) prepareDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	return binding, opts, appliedParams, err
 }
 
-// datasetQueryConfig returns the configuration a read should use. The caller keeps
-// its own copy, so the merged inputs travel back with the configuration instead of
-// being written into a struct the caller never sees again.
+// datasetQueryConfig builds a fresh request for the selected dataset. Joined
+// parameter values are resolved first so filters on the same path append to them.
 func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID string, params map[string]any) (engine.Config, error) {
-	if err := s.mergeDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
-		return cfg, err
+	cfg.APIInputValues = maps.Clone(cfg.APIInputValues)
+	if len(cfg.APIParameterValues) > 0 {
+		values := make(map[string]any, len(params)+len(cfg.APIParameterValues))
+		maps.Copy(values, params)
+		maps.Copy(values, cfg.APIParameterValues)
+		params = values
 	}
 	if err := s.applyDatasetAPIInputParams(rq, &cfg, datasetID, params); err != nil {
+		return cfg, err
+	}
+	if err := s.mergeDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -1617,9 +1623,8 @@ func inputMembers(value any) []any {
 	return []any{value}
 }
 
-// applyDatasetAPIInputFilters merges the inputs a dataset always sends with the ones
-// unified parameters resolved for this request. Dataset values are resolved first, so
-// the same position cannot be written twice with different meanings.
+// applyDatasetAPIInputFilters writes the selected dataset's resolved filter values.
+// The caller merges any shared positions with the request's unified parameters.
 func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
 	if datasetID == "" && len(cfg.Datasets) > 0 {
 		datasetID = cfg.Datasets[0].DatasetID

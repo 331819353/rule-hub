@@ -39,6 +39,10 @@
   .rule-draft-panel { grid-row: span 2; grid-template-rows: subgrid; }
 }
 .rule-flow-results { display: grid; min-width: 0; gap: var(--section-gap); }
+.rule-polish-activity { display: grid; gap: var(--space-3); }
+.rule-polish-activity > .button { justify-self: start; }
+.rule-polish-activity nav { font-variant-numeric: tabular-nums; }
+.rule-polish-activity p { margin: 0; }
 .rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--aurora-panel); }
 @container (min-width: 42rem) {
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }
@@ -140,6 +144,14 @@
 }
 .dataset-batch-picker { max-height: 45dvh; overflow: auto; padding: 4px; }
 .dataset-source-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr)); }
+/* Keep each filter value on its own row, aligned with its source and removal control. */
+.dataset-input-filter { container-type: inline-size; gap: var(--action-gap); }
+.dataset-filter-heading { align-items: flex-end; }
+.dataset-filter-value { display: grid; grid-template-columns: minmax(0, 6rem) minmax(0, 1fr) auto; align-items: center; gap: var(--action-gap); }
+@container (max-width: 18rem) {
+  .dataset-filter-value { grid-template-columns: minmax(0, 1fr) auto; }
+  .dataset-filter-value > select:first-child { grid-column: 1 / -1; }
+}
 .rule-dataset-scope { min-width: 0; overflow-wrap: anywhere; }
 .rule-dataset-description { flex: 1 1 8rem; }
 .rule-dataset-options {

@@ -47,7 +47,10 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
   await page.reload()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
-  await detail.getByRole('button', { name: '移除字段关联 1' }).click()
+  // Removing a shared parameter from this card clears all its field links at once.
+  await detail.getByRole('button', { name: '添加字段关联' }).click()
+  await detail.getByRole('combobox', { name: '结果表字段' }).nth(1).selectOption(fixture.fields.org_code)
+  await detail.getByRole('button', { name: /从此数据集移除参数/ }).click()
   await expect(detail.getByText('未配置', { exact: true })).toBeVisible()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
   await summary.getByRole('button', { name: /从此数据集移除参数/ }).click()

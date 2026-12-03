@@ -91,6 +91,7 @@ type datasetExecutionPlan struct {
 	Contract       string              `json:"contract"`
 	Steps          []executionStep     `json:"steps"`
 	Sort           []sortStep          `json:"sort,omitempty"`
+	Group          *groupPlan          `json:"group,omitempty"`
 	Fields         []planField         `json:"fields"`
 	Native         *nativePlan         `json:"structured,omitempty"`
 	PhysicalInputs []string            `json:"physicalInputs,omitempty"`
@@ -142,6 +143,27 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		default:
 			parts := thresholdInstruction.FindStringSubmatch(instruction)
 			if parts == nil {
+				if parts := groupInstruction.FindStringSubmatch(groupSpelling.Replace(instruction)); parts != nil {
+					if !groupRuleApplies(cfg.RuleOptimization, rule.RuleID, scope) {
+						continue
+					}
+					group, err := compileGroupInstruction(rule, parts, columns, path, cfg.RuleOptimization, scope)
+					if err != nil {
+						return nil, err
+					}
+					if plan.Group == nil {
+						plan.Group = group
+					} else if slices.Equal(plan.Group.Keys, group.Keys) {
+						for _, metric := range group.Metrics {
+							if !slices.Contains(plan.Group.Metrics, metric) {
+								plan.Group.Metrics = append(plan.Group.Metrics, metric)
+							}
+						}
+					} else {
+						return nil, invalidGroupRule(path+"/instruction", "同一数据集的分组规则指定了不同的分组字段，请明确结果的分组维度")
+					}
+					continue
+				}
 				// An explicit ordering request is checked before the budget template
 				// so a field name containing 「预算」 is not mistaken for one.
 				if sortField, direction, isSort, _ := sortTarget(instruction); isSort {
@@ -249,7 +271,28 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			plan.Contract = budgetPackageContract
 		}
 	}
-	if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 {
+	if plan.Group != nil {
+		if plan.Contract == budgetPackageContract {
+			return nil, invalidGroupRule("/config/agentLogicRules", "同一数据集的通用分组和预算模板需要不同的汇总结果，请明确使用的口径")
+		}
+		plan.Contract = groupPlanContract
+		// Only output keys or uniquely aggregated measures can order groups.
+		groupColumns := plan.Group.columns(columns)
+		plan.Sort = slices.DeleteFunc(plan.Sort, func(step sortStep) bool {
+			_, ok := plan.Group.groupSortField(step, groupColumns)
+			if !ok {
+				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: step.RuleID, Kind: gapKindSort,
+					Field: "/config/agentLogicRules", Message: "分组后的排序字段须为分组键或具有唯一聚合值的指标，字段“" + step.Alias + "”未用于排序"})
+			}
+			return !ok
+		})
+		for _, step := range plan.Steps {
+			if step.Action == "label" {
+				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: step.RuleID, Kind: gapKindLabel, Field: "/config/agentLogicRules",
+					Message: "分组结果汇总多条来源记录，逐行标签不会出现在分组记录中"})
+			}
+		}
+	} else if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 {
 		if profile == nil {
 			if len(plan.Gaps) == 0 {
 				return nil, nil
@@ -311,7 +354,8 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			} else {
 				required = slices.Contains(budgetFields, column.FieldID)
 			}
-		} else if slices.Contains(nativeFields, column.FieldID) || slices.Contains(table.SortKeyFieldIDs, column.FieldID) {
+		} else if slices.Contains(nativeFields, column.FieldID) || (plan.Group == nil && slices.Contains(table.SortKeyFieldIDs, column.FieldID)) ||
+			(plan.Group != nil && plan.Group.usesField(column.FieldID)) {
 			// Include visible identifiers so consumers can relate a verdict to a business row.
 			required = true
 		}
@@ -492,7 +536,7 @@ type decisionBatch struct {
 
 func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serviceOutput) (decisionBatch, error) {
 	type keptRow struct {
-		sortKey map[string]any
+		sortKey  map[string]any
 		evidence body
 		verdicts []body
 		style    engine.RowStyle
@@ -664,6 +708,9 @@ func (sample *effectSample) applyPlan(plan *datasetExecutionPlan) error {
 		var err error
 		sample.Rows, err = plan.filterBudgetRows(sample.Rows)
 		return err
+	}
+	if plan.Contract == groupPlanContract {
+		return sample.applyGroupPlan(plan)
 	}
 	// Administrative preview presents both projections from the same evaluation.
 	const previewOutputs serviceOutput = "preview"

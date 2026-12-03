@@ -1,0 +1,58 @@
+package platform
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// Streaming and ordinary Pi services both deliver the same checked result.
+// An intermediate event is forwarded before the upstream is allowed to finish.
+func TestPiOptimizationForwardsActivityBeforeResult(t *testing.T) {
+	delivered := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != previewStreamType {
+			t.Errorf("unexpected Accept header %q", r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", previewStreamType)
+		out := json.NewEncoder(w)
+		_ = out.Encode(body{"type": "data", "data": body{"stage": "planning", "private": "unused"}})
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-delivered:
+			_ = out.Encode(body{"type": "complete", "data": body{"summary": "done"}})
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	var result struct{ Summary string }
+	var stages []string
+	err := client.runWithActivity(t.Context(), "optimize", body{}, &result, func(stage string) error {
+		stages = append(stages, stage)
+		close(delivered)
+		return nil
+	})
+	if err != nil || result.Summary != "done" || !slices.Equal(stages, []string{"planning"}) {
+		t.Fatalf("stages %v, result %+v, error %v", stages, result, err)
+	}
+}
+
+// Protocol failures and terminal service errors preserve the existing validation,
+// retry, and fallback behavior without presenting a partial result as a success.
+func TestPiActivityStreamErrors(t *testing.T) {
+	for input, code := range map[string]string{
+		`{"type":"error","status":504,"error":"model_run_failed"}`:        "PI_TIMEOUT",
+		`{"type":"error","status":502,"error":"model_provider_rejected"}`: "PI_PROTOCOL_ERROR",
+		`{"type":"data","data":{"stage":"planning"}}`:                     "INVALID_PI_OUTPUT",
+		`{"type":"data","data":{"stage":"unrecognized"}}`:                 "INVALID_PI_OUTPUT",
+	} {
+		_, err := readPiActivity(strings.NewReader(input), func(string) error { return nil })
+		if err == nil || asProblem(err).Code != code {
+			t.Fatalf("frame %s returned %v, want %s", input, err, code)
+		}
+	}
+}

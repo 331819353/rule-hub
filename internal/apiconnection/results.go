@@ -32,6 +32,8 @@ type ResultEndpoint struct {
 	InputValues map[string]any `json:"-"`
 }
 
+// NormalizeResultEndpoint checks the paired pagination fields. A fixed query or
+// binding can seed the first page. Later pages follow the returned cursor.
 func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoint, error) {
 	path, err := normalizeTestPath(endpoint.Path)
 	if err != nil {
@@ -54,9 +56,6 @@ func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoin
 		if endpoint.NextCursorPath == "" || endpoint.NextCursorPath == "$" || !validRecordsPath(endpoint.NextCursorPath) ||
 			endpoint.RecordsPath == "$" || !cursorParameterName.MatchString(endpoint.CursorParameter) {
 			return endpoint, invalid("/api/nextCursorPath", "游标分页须填写响应中的游标字段和下页请求的查询参数")
-		}
-		if cfg.ControlsQueryKey(endpoint.CursorParameter) {
-			return endpoint, invalid("/api/cursorParameter", "分页游标由结果登记管理，请选择与可控入参不同的查询参数")
 		}
 	}
 	return endpoint, nil

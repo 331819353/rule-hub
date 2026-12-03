@@ -239,6 +239,9 @@ type Config struct {
 	SearchConditions []Condition `json:"-"`
 	// APIInputValues contains only resolved bindings for the selected dataset and request.
 	APIInputValues map[string]any `json:"-"`
+	// APIParameterValues carries normalized caller values to dataset input bindings.
+	// Local field conditions and API inputs consume separate subsets of the request.
+	APIParameterValues map[string]any `json:"-"`
 
 	defaultDatasetColumns bool
 }

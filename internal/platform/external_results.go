@@ -60,7 +60,7 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 		if slices.ContainsFunc(script.RuleIDs, func(id string) bool { return !visible[id] }) {
 			continue
 		}
-		if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+		if script.Plan.isTablePlan() {
 			scripts = append(scripts, body{"datasetId": script.DatasetID, "ruleIds": script.RuleIDs, "plan": script.Plan, "planSha256": script.PlanSHA256})
 			continue
 		}
@@ -160,7 +160,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	sections := []body{}
 	budgetSections := []body{}
-	hasRowPlan := false
+	tableSkills := []string{}
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
 	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
@@ -218,8 +218,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			results, proofs = append(results, result), append(proofs, proof)
 			sourceRows += used
-			if script.Plan != nil && script.Plan.Contract == rowPlanContract {
-				hasRowPlan = true
+			if script.Plan.isTablePlan() {
+				if !slices.Contains(tableSkills, script.Plan.Contract) {
+					tableSkills = append(tableSkills, script.Plan.Contract)
+				}
 			} else {
 				budgetResults = append(budgetResults, result)
 			}
@@ -240,10 +242,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if len(sections) == 0 {
 		return nil, missing()
 	}
-	skills := []string{}
-	if hasRowPlan {
-		skills = append(skills, rowPlanContract)
-	}
+	skills := tableSkills
 	if len(budgetSections) > 0 {
 		skills = append(skills, cfg.DataSkill)
 	}
@@ -364,8 +363,14 @@ func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Con
 		}, visit)
 	}
 	proof := resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, &budgetProfile{})}
-	if script.Plan != nil && script.Plan.Contract == rowPlanContract {
-		data, count, err := script.completeRowOutput(scan, name, output)
+	if script.Plan.isTablePlan() {
+		var data body
+		var count int
+		if script.Plan.Group != nil {
+			data, count, err = script.completeGroupOutput(scan, name, output)
+		} else {
+			data, count, err = script.completeRowOutput(scan, name, output)
+		}
 		return data, proof, count, err
 	}
 	sample := effectSample{table: binding.Table, access: access, name: name, budget: effectBudgetProfile(rq, binding, projection)}

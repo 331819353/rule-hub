@@ -482,13 +482,14 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         if (stored !== edited) setConfig(stored)
         const body = exists ? { draftRevision: saved.draftRevision, config: stored } : isService ? { code: code.trim(), config: stored } : { config: stored }
         const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, body })
-        const complete = { ...saved, ...next, config: next.config ?? config }
+        const complete = { ...saved, ...next, config: next.config ?? stored }
         updateResource(complete)
         if (!exists) {
           const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
           carryPreview(nextPath, previewSettings)
           navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
         } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
+        return complete.config
       }
       // Rule configurations polish only the revision this click stores, so the
       // save button owns the trigger instead of every keystroke.
@@ -632,7 +633,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const sceneEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     <div className="card-stack" hidden={selectedTab !== 'scope'}>
-      <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets.data} loadFieldValues={loadFieldValues} />
+      <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
     {selectedTab === 'parameters' && <div className="card-stack">

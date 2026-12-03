@@ -28,6 +28,7 @@ type effectSample struct {
 	plannedPreview *ruleAgentPreview
 	textRules      []engine.AgentRule
 	rowResult      *rowPreviewResult
+	groupResult    *groupCounts
 }
 
 func effectDatasetName(dataset engine.Dataset, tableName string, index int) string {
@@ -137,7 +138,7 @@ func effectRule(optimization engine.RuleOptimization, scopeID string) body {
 }
 
 func publishedEffectRules(cfg engine.Config) engine.RuleOptimization {
-	if cfg.RuleOptimization != nil && currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules) {
+	if cfg.RuleOptimization != nil && currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
 		return *cfg.RuleOptimization
 	}
 	cards := func(drafts []engine.AgentRule) []engine.RuleCard {
@@ -229,11 +230,13 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
 	sampleKind := "source"
-	if sample.rowResult != nil {
+	if sample.groupResult != nil {
+		sampleKind = "grouped"
+	} else if sample.rowResult != nil {
 		sampleKind = "processed"
 	}
 	return ruleEffectResult{ruleEffectCard: card, Sample: body{"columns": sample.Columns, "rows": sample.Rows},
-		SampleKind: sampleKind, RowResult: sample.rowResult, Fallback: fallback}, nil
+		SampleKind: sampleKind, RowResult: sample.rowResult, GroupResult: sample.groupResult, Fallback: fallback}, nil
 }
 
 func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engine.Config, error) {
@@ -499,13 +502,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	timing := new(topicPreviewTiming)
 	ctx := context.WithValue(rq.r.Context(), topicPreviewTimingKey{}, timing)
 	rq.r = rq.r.WithContext(ctx)
-	rq.w.Header().Add("Vary", "Accept")
-	if rq.r.Header.Get("Accept") == topicPreviewStreamType {
-		rq.topicPreviewStream = &topicPreviewStream{w: rq.w, requestID: rq.id}
-	}
+	rq.acceptPreviewStream()
 	defer func() {
 		var headers http.Header
-		if rq.topicPreviewStream == nil || !rq.topicPreviewStream.started {
+		if rq.previewStream == nil || !rq.previewStream.started {
 			headers = rq.w.Header()
 		}
 		timing.report(ctx, headers, rq.id, started)
@@ -667,7 +667,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			err = nil
 		}
 	}
-	if stream := rq.topicPreviewStream; err == nil && stream != nil && (preview != nil || len(otherData) > 0) {
+	if stream := rq.previewStream; err == nil && stream != nil && (preview != nil || len(otherData) > 0) {
 		err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples)
 		if err == nil {
 			data := body{"preview": preview, "notices": notices, "otherData": otherData}

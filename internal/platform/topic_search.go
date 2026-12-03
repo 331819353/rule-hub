@@ -333,6 +333,9 @@ func (topic topicConfig) datasetAPIInputs(section, dataset string, normalized ma
 }
 
 func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset string, normalized, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
+	// Local fields consume the legacy subset. Dataset request inputs use the
+	// normalized values of their own referenced parameters on the final read.
+	cfg.APIParameterValues = normalized
 	if topic.AutomaticSearch != nil {
 		legacy = subsetParams(normalized, cfg.Parameters())
 	}

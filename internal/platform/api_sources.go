@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -101,13 +100,6 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	if (!sameTarget || settings.AuthType == "haier_iam") && s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
 		return false, issue(409, "DEPENDENCY_CONFLICT", "此连接已登记接口结果。更换 Base URL 或改用浏览器用户授权时请新建连接", "/baseUrl")
 	}
-	if !slices.Equal(settings.QueryInputs, previous.QueryInputs) {
-		for _, result := range rq.tenant.ResultRegistrations {
-			if result.Table.SourceID == registration.ID && result.API != nil && settings.ControlsQueryKey(result.API.CursorParameter) {
-				return false, invalid("可控入参与此数据源已登记的分页游标冲突", "/queryInputs")
-			}
-		}
-	}
 	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
 	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
 	keepQuery := sameTarget && settings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
@@ -176,9 +168,7 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 }
 
 // apiQueryInputs lists the request parameters a unified parameter may bind for this
-// connection. The console always receives every fixed query parameter the platform
-// does not reserve, so the author can bind any of them without a per-connection list.
-// The list therefore follows the live fixed query instead of a saved declaration.
+// connection, including JSON children. Names come from the live fixed query.
 func (s *Server) apiQueryInputs(rq *request, source sourceRegistration) []string {
 	if source.API == nil {
 		return nil

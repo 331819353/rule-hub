@@ -40,7 +40,20 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 	count := body{"type": "integer", "minimum": 0}
 	props := body{"datasetId": body{"const": script.DatasetID}, "name": str, "grain": body{"const": script.Grain}, "sourceRowCount": count, "planSha256": str,
 		"droppedRowCount": count, "resultRowCount": count}
-	if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+	if script.Plan != nil && script.Plan.Contract == groupPlanContract {
+		props["contract"] = body{"const": groupPlanContract}
+		props["verification"] = body{"enum": []string{"plan_verified", "no_data"}}
+		props["keptRowCount"] = count
+		fields := body{}
+		for _, column := range script.Plan.Group.columns(nil) {
+			fields[column.Field] = wireValueSchema(column.Type)
+		}
+		if output == outputData {
+			props["records"] = schemaArray(schemaObject(body{"data": schemaObject(fields)}, "data"))
+		} else {
+			props["conclusions"] = schemaArray(schemaObject(body{"summary": str, "evidence": schemaObject(fields)}, "summary", "evidence"))
+		}
+	} else if script.Plan != nil && script.Plan.Contract == rowPlanContract {
 		props["contract"] = body{"const": rowPlanContract}
 		props["verification"] = body{"enum": []string{"plan_verified", "no_data"}}
 		fields := body{}

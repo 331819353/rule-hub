@@ -72,7 +72,7 @@ func checkPackageFields(rq *request, binding registeredTable, columns []engine.C
 		if script.PlanSHA256 != jsonFingerprint(script.Plan) || !slices.Equal(script.Plan.fieldIDs(), script.FieldIDs) || !script.Plan.checkFields(columns) {
 			return issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", "数据集字段与已发布执行计划不兼容", "")
 		}
-		if script.Plan.Contract == rowPlanContract {
+		if script.Plan.isTablePlan() {
 			return nil
 		}
 	}
@@ -262,8 +262,11 @@ func (s *Server) collectPackageReleaseInputs(rq *request, checked rulePreflight)
 	for _, dataset := range checked.datasets {
 		spec := dataset.spec
 		plan := spec.Plan
-		if plan.Contract == rowPlanContract {
+		if plan.isTablePlan() {
 			spec.Grain, spec.SHA256 = "row", spec.PlanSHA256
+			if plan.Group != nil {
+				spec.Grain = "group"
+			}
 			inputs = append(inputs, packageReleaseInput{spec: spec, sample: effectSample{table: dataset.table, access: dataset.access}})
 			continue
 		}

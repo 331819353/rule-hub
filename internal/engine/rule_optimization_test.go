@@ -58,7 +58,7 @@ func TestOptimizationInheritsAndFiltersMultipleDatasetScopes(t *testing.T) {
 		t.Fatal("cards or conflicts were applied outside their dataset scopes")
 	}
 	result.LogicCards[0].SourceRuleIDs = append(result.LogicCards[0].SourceRuleIDs, "other")
-	if result.InheritDatasetScopes(logic, nil) {
+	if result.InheritDatasetScopes(logic, nil) || ValidateRuleOptimization(result, logic, nil, "a", "b", "c", "d") {
 		t.Fatal("accepted a merge across different dataset scopes")
 	}
 }
@@ -80,22 +80,33 @@ func TestOptimizationKeepsAnInferredScopeThatOnlyNarrows(t *testing.T) {
 	}
 
 	narrowed := cards(RuleDatasetScope{DatasetIDs: []string{"monthly"}}, RuleDatasetScope{ExcludedDatasetIDs: []string{"daily"}})
-	if !narrowed.ResolveDatasetScopes(allowed, logic, nil) || !narrowed.LogicCards[1].sameAs(RuleDatasetScope{ExcludedDatasetIDs: []string{"daily"}}) {
+	if !narrowed.ResolveDatasetScopes(allowed, logic, nil) || !ValidateRuleOptimization(*narrowed, logic, nil, allowed...) ||
+		!narrowed.LogicCards[1].sameAs(RuleDatasetScope{ExcludedDatasetIDs: []string{"daily"}}) {
 		t.Fatal("an unbound source may be narrowed by excluding a dataset")
 	}
 
 	widened := cards(RuleDatasetScope{DatasetIDs: []string{"monthly", "daily"}}, RuleDatasetScope{})
-	if !widened.ResolveDatasetScopes(allowed, logic, nil) || !widened.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+	if ValidateRuleOptimization(*widened, logic, nil, allowed...) || !widened.ResolveDatasetScopes(allowed, logic, nil) ||
+		!widened.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
 		t.Fatal("a card may not add a dataset its source did not bind")
 	}
 
 	unknown := cards(RuleDatasetScope{DatasetIDs: []string{"weekly"}}, RuleDatasetScope{})
-	if !unknown.ResolveDatasetScopes(allowed, logic, nil) || !unknown.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+	if ValidateRuleOptimization(*unknown, logic, nil, allowed...) || !unknown.ResolveDatasetScopes(allowed, logic, nil) ||
+		!unknown.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
 		t.Fatal("a card may not reference a dataset outside the configuration")
 	}
 
 	unbound := cards(RuleDatasetScope{}, RuleDatasetScope{})
 	if !unbound.ResolveDatasetScopes(allowed, logic, nil) || !unbound.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
 		t.Fatal("an omitted scope still inherits the source drafts")
+	}
+
+	// Excluding the only originally selected dataset would make a card apply
+	// to its sibling instead. Both stored and newly generated cards must obey the source.
+	exchanged := cards(RuleDatasetScope{ExcludedDatasetIDs: []string{"monthly"}}, RuleDatasetScope{})
+	if ValidateRuleOptimization(*exchanged, logic, nil, allowed...) || !exchanged.ResolveDatasetScopes(allowed, logic, nil) ||
+		!exchanged.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+		t.Fatal("an exclusion-only card must not switch to a dataset outside its source")
 	}
 }

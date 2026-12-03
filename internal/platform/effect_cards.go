@@ -20,10 +20,11 @@ type ruleEffectCard struct {
 
 type ruleEffectResult struct {
 	ruleEffectCard
-	Sample     body                `json:"sample"`
-	SampleKind string              `json:"sampleKind"`
-	RowResult  *rowPreviewResult   `json:"rowResult,omitempty"`
-	Fallback   *processingFallback `json:"fallback,omitempty"`
+	Sample      body                `json:"sample"`
+	SampleKind  string              `json:"sampleKind"`
+	RowResult   *rowPreviewResult   `json:"rowResult,omitempty"`
+	GroupResult *groupCounts        `json:"groupResult,omitempty"`
+	Fallback    *processingFallback `json:"fallback,omitempty"`
 }
 
 type rowPreviewResult struct {
@@ -52,7 +53,7 @@ func effectCardConfig(cfg engine.Config, design string) string {
 }
 
 func planCardConfig(config string, plan *datasetExecutionPlan) string {
-	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
+	if plan != nil && (plan.Group != nil || plan.Native != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
 		return fingerprint([]string{config, fingerprint(plan)})
 	}
 	return config
@@ -205,7 +206,7 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
 			scope, verified := publishedEffectScope(rq, selected, binding, access)
 			script := version.RulePackage.script(dataset.DatasetID)
-			planned := script != nil && script.Plan != nil && script.Plan.Contract == rowPlanContract
+			planned := script != nil && script.Plan.isTablePlan()
 			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
 			if planned && ruleConfigurationAccess(rq, code) == "edit" {
 				refreshable = true

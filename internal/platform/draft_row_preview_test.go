@@ -104,6 +104,32 @@ func TestLegacyDraftNarrativeKeepsAuthorizedSourceSample(t *testing.T) {
 	}
 }
 
+// Field inference can legitimately narrow a global draft to one dataset. Verify
+// that the preview, saved config and published reader accept the same cards.
+func TestRulePreviewAcceptsInferredScopeAcrossReaders(t *testing.T) {
+	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "stock", Enabled: true, Name: "库存", Instruction: "复核低库存"}}}
+	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "stock"}, {DatasetID: "orders"}}, AgentLogicRules: drafts.Logic}
+	result := &engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{{
+		Title: "库存", Instruction: "复核低库存", SourceRuleIDs: []string{"stock"}, RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"stock"}},
+	}}, StyleCards: []engine.RuleCard{}, Changes: []string{}, Conflicts: []engine.RuleConflict{}}
+	if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), drafts.Logic, drafts.Style) ||
+		!currentRuleOptimization(*result, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
+		t.Fatal("a fresh dataset-specific card was rejected for its original global draft")
+	}
+	cfg.RuleOptimization = result
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := new(Server).configShape(ruleConfigurations, encoded); err != nil {
+		t.Fatal(err)
+	}
+	published := publishedEffectRules(cfg)
+	if effectRule(published, "stock") == nil || effectRule(published, "orders") != nil {
+		t.Fatal("the published preview lost the inferred scope")
+	}
+}
+
 func TestDraftPreviewRejectsStaleOrConflictingOptimizationBeforeSampling(t *testing.T) {
 	cfg := engine.Config{Name: "库存"}
 	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "stock", Name: "补货", Enabled: true, Instruction: "当 数量 小于 3 时，标记为 补货"}}}
@@ -115,6 +141,9 @@ func TestDraftPreviewRejectsStaleOrConflictingOptimizationBeforeSampling(t *test
 		got, _, err := new(Server).previewSceneRules(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &optimization, SampleOnly: true})
 		if err == nil || got != nil || asProblem(err).Field != "/optimization" {
 			t.Fatalf("preview accepted an inconsistent draft: %v %v", got, err)
+		}
+		if stale := asProblem(err).Details["reason"] == "STALE_RULE_OPTIMIZATION"; stale != (hash == "old") {
+			t.Fatalf("only an outdated result should trigger an automatic refresh: %v", err)
 		}
 	}
 }

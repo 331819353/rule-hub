@@ -256,7 +256,7 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	op := topicAPIOperation{Method: "POST", Parameters: topicDocumentParameters(cfg, topic), Constraints: cfg.Constraints,
 		ParameterEndpoint: path + "/data/parameters"}
 	verified := cfg.hasVerifiedOutput()
-	hasRowPlan, hasBudget := false, false
+	hasRowPlan, hasGroupPlan, hasBudget := false, false, false
 	switch {
 	case kind == "conclusion-services":
 		op.Title, op.Path = "分析结论", path+"/conclusions"
@@ -307,7 +307,9 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 				}) {
 					return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的数据集不可用", "")
 				}
-				if script.Plan != nil && script.Plan.Contract == rowPlanContract {
+				if script.Plan != nil && script.Plan.Contract == groupPlanContract {
+					hasGroupPlan = true
+				} else if script.Plan != nil && script.Plan.Contract == rowPlanContract {
 					hasRowPlan = true
 				} else {
 					hasBudget = true
@@ -332,6 +334,16 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	}
 	if hasBudget {
 		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
+	}
+	if hasGroupPlan {
+		prefix := "sections[].datasets[]."
+		field := "records[].data"
+		if kind == "conclusion-services" {
+			field = "conclusions[].evidence"
+		}
+		op.Fields = append(op.Fields,
+			topicAPIField{prefix + "sourceRowCount / keptRowCount / resultRowCount", "integer", "来源行数、参与聚合的行数和结果分组数"},
+			topicAPIField{prefix + field, "object", "每个分组一条记录，含分组字段、记录数及规则指定的聚合值"})
 	}
 	if hasRowPlan {
 		prefix := "sections[].datasets[]."

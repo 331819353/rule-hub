@@ -21,6 +21,28 @@
 
 每个主题的「接口文档」按当前发布版本生成可用接口、参数和返回字段，支持分享链接。管理员可以在每把 Key 中分页查询可归属到该 Key 的成功和失败调用。记录包含时间、主题编码、接口、HTTP 状态、错误码、耗时和请求 ID。旧服务路径用于兼容已发放的访问令牌，新接入使用上述主题路径。
 
+## 本地多参数订单示例
+
+本地模式提供 `GET /api/v1/examples/orders`，返回六笔合成订单中的匹配记录。下面的查询会得到 `O-101` 和 `O-105`。
+
+```http
+GET /api/v1/examples/orders?category=a,b,c&region=east,west&status=open&minAmount=120
+```
+
+| 可选参数 | 输入方式 | 用途与取值示例 |
+| --- | --- | --- |
+| `id` | 单值 | 精确匹配订单号，如 `O-101` |
+| `minAmount` | 单值 | 金额大于或等于给定的十进制数，如 `120` 或 `120.50` |
+| `category` | 多值 | 类别可选 `a`、`b`、`c` |
+| `region` | 多值 | 地区可选 `east`、`west` |
+| `status` | 多值 | 状态可选 `open`、`closed` |
+
+单值参数只接受一个值。多值参数接受一个值、英文逗号分隔的清单或重复的同名参数，每个参数合计最多 500 项。同一清单匹配任一值，多个参数须同时满足。省略或留空的参数跳过筛选。单值参数重复或含逗号、清单中有空项（如 `a,,c`）、参数名未知或金额格式错误时返回 HTTP 400，`error.field` 指出参数名。
+
+成功响应包含 `requestId`、匹配数 `total` 和订单数组 `rows`。例如 `?id=O-101&category=a,b` 返回一笔订单，该行含 `id`、`category`、`region`、`status` 和 `amount`。没有匹配时数组为空。
+
+在本地 Compose 管理台登记 API 数据源时，Base URL 可填 `http://127.0.0.1:8080/api/v1/examples/orders`，固定查询参数可填 `category=a,b,c&region=east,west&status=open,closed&id=&minAmount=0`，鉴权选「无鉴权」，记录路径填 `$.rows`。从宿主机访问时使用 Compose 映射的 HTTP 端口。
+
 ## 通用约定
 
 | 调用方 | 路径前缀 | 认证与成功响应 |
@@ -187,15 +209,15 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 普通 API 可以在 `baseUrl` 中提交完整 GET URL，或在 `queryParams` 中单独提交问号后的查询串，如 `region=east&tag=a&tag=b`。同一次请求选一种写法。参数使用 URL 表单编码，字面加号写作 `%2B`，值中的 `&` 写作 `%26`，支持重复键和空值。编码后上限为 16 KiB。平台把查询参数和连接地址分开保存。
 
-普通 API 的固定查询参数默认都可以由统一参数控制，不需要保存时逐个勾选。每个位置是从 URL 参数名开始的 JSON Pointer，例如 `["/year","/paramCollection/0/value"]`，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一位置只能由一个统一参数赋值一次。
+普通 API 的固定查询参数默认都可以由统一参数控制，不需要保存时逐个勾选。每个位置是从 URL 参数名开始的 JSON Pointer，例如 `["/year","/paramCollection/0/value"]`，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一数据集的同一位置可配置一组统一参数，并可同时配置入参过滤。
 
-服务端保留 `page`、`pageSize`、`offset`、`limit`、`cursor`、`jspCode` 等分页游标与接口标识参数，它们不能绑定统一参数，因此不会破坏结果读取。其余固定参数在未映射时使用固定值，映射后使用统一参数的值；省略可选参数时同样回落到固定值。
+结果表的 `queryInputs` 列出该数据源全部固定查询参数和可寻址的 JSON 子项，包括 `page`、`size`、`cursor`、`jspCode` 等名称。已有连接保存的 `queryInputs` 声明继续兼容。候选范围随固定查询参数更新。同一分析单元内，各数据集按自己的 `datasetId` 独立配置，可重复使用相同的入参和参数资产。
 
-可控参数不做任何筛选：固定查询参数中的每个非保留位置（含 JSON 对象和数组内的子位置）都会开放给作者配置。`queryInputs` 字段继续接受，但只是历史写法，不再用于收窄候选：无论是否提交、提交什么清单，可绑定的位置都是该数据源当前的全部非保留位置；清单中的位置仍按同样规则校验。结果表列表的 `queryInputs` 同样返回当前数据源的全部可选位置，而不是保存时的声明。
+实际登记了游标分页的结果表，第一页使用映射值或连接默认值，后续页使用上游返回的游标。其他入参在续页时保持本次查询的取值。
 
 拥有数据源管理权限的用户可以调用 `GET /sources/{sourceId}/query-parameters` 读取普通 API 的固定查询参数。返回的 `data` 为 `{"parameters":{"year":null,"paramCollection":[{"name":null,"value":null}]},"queryParams":"year=2026&jspCode=bcb4"}`。`parameters` 保留字段结构，对象保留字段名，数组保留元素位置，所有标量都返回 `null`；`queryParams` 是保存的原始查询串，供编辑表单回填。固定查询参数属于请求参数而非密钥，会出现在上游请求日志中，因此以明文返回；令牌、密码和公共请求头仍不回显。
 
-在分析单元的 `unifiedParameterBindings[].bindings` 中填 `{"datasetId":"sales","apiInput":"/paramCollection/0/value"}`。调用方按统一参数编码传值，例如 `{"params":{"region":"华北"}}`。该值在读取上游结果前写入指定位置，同一数据集的一个位置只能由一个统一参数赋值。省略可选参数时保留保存的值。顶层清单使用重复键，嵌套清单使用 JSON 数组，区间使用含 `min` 或 `max` 的 JSON 对象。数值和布尔值按统一参数类型发送，日期使用 `YYYY-MM-DD`，时间戳使用 UTC 的 RFC 3339 格式。显式传入 `null` 时，顶层发送文本 `null`，嵌套位置写入 JSON 空值。
+在分析单元的 `unifiedParameterBindings[].bindings` 中填 `{"datasetId":"sales","apiInput":"/paramCollection/0/value"}`。调用方按统一参数编码传值，例如 `{"params":{"region":"华北"}}`。该值在读取上游结果前写入指定位置，每个数据集独立解析其绑定。省略可选参数时保留保存的值。顶层清单使用重复键，嵌套清单使用 JSON 数组，区间使用含 `min` 或 `max` 的 JSON 对象。数值和布尔值按统一参数类型发送，日期使用 `YYYY-MM-DD`，时间戳使用 UTC 的 RFC 3339 格式。显式传入 `null` 时，顶层发送文本 `null`，嵌套位置写入 JSON 空值。
 
 接口数据源的数据集以 `connectorType` 为 `api` 标识，只接受 `apiInput` 形式的统一参数关联、`datasets[].apiInputFilters` 入参过滤和 `datasets[].apiInputParams` 可控参数绑定。平台在读取上游前赋值，不会对返回记录再做本地筛选，因此这类数据集不支持筛选条件：分析单元的 `datasets[].filter`、旧版 `dataScope.fixedFilter` 以及字段关联均返回配置错误。数据库数据源的数据集可以同时使用筛选条件和字段关联。
 
@@ -356,8 +378,8 @@ X-CSRF-Token: <session-token>
 | --- | --- |
 | `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、可选的 `name`、`sourceId`、`tableId`、可选的 `filter` 和可选的 `apiInputFilters`。`name` 是数据集别名，最多 40 个字符且不留首尾空白，用于管理台和响应中的展示；留空时回退到结果表名称。别名不要求唯一，各项标识与作用范围只按 `datasetId` 识别。结果表须属于指定数据源，并校验当前授权 |
-| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内唯一，不能同时出现在 `apiInputFilters` 中，也不能同时被 `unifiedParameterBindings` 直接绑定）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如 `paracollections` 绑定「年」「科目」两个参数时下发为 `paracollections=2026,销售费用`。全部参数都未传入时不发送该可控参数，保留数据源配置的原值。数据库数据源的数据集填写此项返回配置错误 |
-| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项二选一：`fixed` 为固定值，须无首尾空白；`parameterId` 引用参数管理中的参数。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用参数时使用该参数在当前请求中的取值，未传入时跳过该项。合并后的入参与 `unifiedParameterBindings` 写入的同名位置以数据集配置为准。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
+| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内只配置一组拼接绑定，可与 `apiInputFilters` 共用。历史 `unifiedParameterBindings` 对该位置的直接绑定可在统一参数页转换成拼接绑定）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如 `paracollections` 绑定「年」「科目」两个参数时下发为 `paracollections=2026,销售费用`。调用方省略这些参数时，只使用该位置的过滤值。两处均无取值时保留数据源默认值。数据库数据源的数据集填写此项返回配置错误 |
+| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项二选一：`fixed` 为固定值，须无首尾空白；`parameterId` 引用参数管理中的参数。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用参数时使用该参数在当前请求中的取值，未传入时跳过该项。同一位置同时接收统一参数和过滤值时，先发送统一参数值，再按顺序发送过滤值。顶层多值使用重复查询键，嵌套多值使用 JSON 数组。历史直接绑定的结构化区间保持其对象形态。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
 | `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。字段关联决定适用范围。新增数据集或删除其最后一条关联时，该参数自动不适用于该数据集，无需填写排除清单。所有数据集均无关联时，单元仍可保存和发布，主题自动推导时跳过该参数。历史 `excludedDatasetIds` 继续兼容，同一数据集同时被排除和绑定会返回校验错误。历史单表配置用空字符串表示数据集 |
 | `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |
 
@@ -411,15 +433,23 @@ X-CSRF-Token: <session-token>
 
 ### 应用效果预览
 
+通用分组规则在预览和已发布服务中使用同一份 `group-aggregates-v1` 计划。例如「按種類分組，統計各個分組的所有指標情況」按类别每组输出一条记录，含组内记录数及各可见数值指标的合计。可以指定多个分组键，或明确写出「按地区分组，统计金额平均值、金额最大值」。聚合跳过空的指标值，空分组键单独成组，只有空值的指标返回 `null`。合计及其他数值聚合以十进制字符串返回，不能整除的循环小数平均值四舍五入到六位小数。
+
+草稿只写「所有指标」时，可由适用于该数据集的润色卡片细化聚合方式，例如金额合计与平均值。显式写在草稿中的聚合方式优先。草稿效果预览在本次取样范围内分组，`sampleKind` 为 `grouped`，`groupResult` 含来源行数、参与分组的行数和分组数。已发布数据服务先合并所有授权数据页的分组再返回 `records[].data`，结论服务在 `conclusions[].evidence` 返回同一组指标。
+
+规则效果预览接受按字段推断、在来源草稿范围内缩小的数据集范围。润色结果与提交的草稿或数据集范围不匹配时，接口返回 HTTP 400，`error.field` 为 `/optimization`，`error.details.reason` 为 `STALE_RULE_OPTIMIZATION`。管理台会为当前草稿自动重新润色一次，各数据集共用这次结果。如果新结果仍然过期，管理台改用当前草稿刷新预览。规则冲突仍按数据集提示。
+
 新建规则配置页另使用两个场景级接口，均需要当前场景编辑权限及有效的草稿修订。
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。平台按每个数据集的字段清单（`field`、`fieldId`、`label`、`type`）和数据集标识驱动润色，由模型把业务表述对应到真实字段，并按字段存在性推断数据集作用范围。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。卡片可给出 `datasetIds` 或 `excludedDatasetIds`，但只允许收窄来源草稿已绑定的数据集，越界或引用不存在的数据集时回退为来源草稿的范围；无法唯一确定的字段映射写入 `conflicts`，不作猜测。旧草稿允许省略 `summary`。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。平台按每个数据集的字段清单（`field`、`fieldId`、`label`、`type`）和数据集标识驱动润色，由模型把业务表述对应到真实字段，并按字段存在性推断数据集作用范围。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。卡片可给出 `datasetIds` 或 `excludedDatasetIds`，但只允许收窄来源草稿已绑定的数据集，越界或引用不存在的数据集时回退为来源草稿的范围；无法唯一确定的字段映射写入 `conflicts`，不作猜测。旧草稿允许省略 `summary`。 |
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。预算结果在 `preview.verification.datasets[]` 返回 Oracle 复算分组及依据这些分组形成的 `conclusions`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
+
+规则润色请求可发送 `Accept: application/x-ndjson`。Pi 开始工作后，每次实际阶段变化即时返回一行 `{"type":"data","data":{"stage":"planning"}}`。阶段包括制定计划 `planning`、整理草稿 `executing`、校验来源与范围 `validating`、修正候选 `repairing`、复核 `reviewing` 和重试 `retrying`。各阶段可重复或跳过。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 
 主题管理页可发送 `Accept: application/x-ndjson` 提前读取数据。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices,otherData}}`，其中 Oracle 数据已通过复算和权限复查。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
 

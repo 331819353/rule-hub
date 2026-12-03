@@ -66,20 +66,23 @@ func TestBoundQueryValuesReachEveryPageOfPreviewAndCompleteReads(t *testing.T) {
 			http.Error(w, "unexpected report query", http.StatusBadRequest)
 			return
 		}
-		if query.Has("after") {
-			_, _ = io.WriteString(w, `{"rows":[{"id":2}],"next":null}`)
-		} else {
+		switch query.Get("after") {
+		case "bound-start":
 			_, _ = io.WriteString(w, `{"rows":[{"id":1}],"next":"page2"}`)
+		case "page2":
+			_, _ = io.WriteString(w, `{"rows":[{"id":2}],"next":null}`)
+		default:
+			http.Error(w, "unexpected cursor", http.StatusBadRequest)
 		}
 	}))
 	defer server.Close()
 	tester := NewTester(false)
 	tester.client.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	settings := Config{BaseURL: server.URL, QueryInputs: []string{"/year", "/paramCollection/0/value"}}
-	fixed := Credentials{QueryParams: url.Values{"year": {"2026"}, "report": {"sales"},
+	fixed := Credentials{QueryParams: url.Values{"year": {"2026"}, "report": {"sales"}, "after": {"default"},
 		"paramCollection": {`[{"name":"region","value":"East"}]`}}.Encode()}
 	endpoint := ResultEndpoint{RecordsPath: "rows", NextCursorPath: "next", CursorParameter: "after",
-		InputValues: map[string]any{"/year": 2030, "/paramCollection/0/value": "A&B+沪"}}
+		InputValues: map[string]any{"/year": 2030, "/paramCollection/0/value": "A&B+沪", "/after": "bound-start"}}
 	for _, complete := range []bool{false, true} {
 		read := tester.ReadResult
 		if complete {

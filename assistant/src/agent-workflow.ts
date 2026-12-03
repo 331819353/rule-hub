@@ -28,6 +28,9 @@ export class CandidateValidationLimitError extends Error {}
 export class ModelProviderRejectedError extends Error {}
 
 type Stage = 'planning' | 'executing' | 'repairing' | 'reviewing' | 'completed'
+// Public activity describes the work happening at a tool boundary. Model messages,
+// tool arguments and validation feedback stay within the workflow.
+export type WorkflowActivity = Exclude<Stage, 'completed'> | 'validating' | 'retrying'
 
 type CandidateTool<Parameters extends object, Result extends object> = {
   name: string
@@ -61,6 +64,7 @@ export type Workflow<Parameters extends object, Result extends object> = {
   planFirst?: boolean
   turnLimit?: number
   feedback?: string
+  onActivity?: (stage: WorkflowActivity) => void
   onFinished?: (outcome: { status: string; rejected: number }) => void
 }
 
@@ -105,7 +109,7 @@ type Assignment = {
 
 export async function runWorkflow<Parameters extends object, Result extends object>(
   { agent: agentProfile, sessionId, workerSessionId, operation, requestId, systemPrompt, input, signal, model, streamFn, submit, tools = [], tasks = [],
-    planFirst = true, turnLimit = maxTurns, feedback, onFinished }: Workflow<Parameters, Result>,
+    planFirst = true, turnLimit = maxTurns, feedback, onActivity, onFinished }: Workflow<Parameters, Result>,
 ): Promise<Result> {
   let stage: Stage = planFirst ? 'planning' : 'executing'
   let turns = 0
@@ -169,12 +173,14 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return stream
       }
       if (modelRetries >= maxModelRetries) return stream
+      onActivity?.('retrying')
       try {
         await delay(wait, undefined, { signal })
       } catch {
         return stream
       }
       modelRetries++
+      if (stage !== 'completed') onActivity?.(stage)
     }
   }
 
@@ -187,6 +193,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       if (!shortList(args.steps)) return toolResponse('请提交一到四条非空的简短执行步骤。', true)
       steps = args.steps.map(step => step.trim())
       stage = 'executing'
+      onActivity?.(stage)
       const accepted = '计划已记录。请按计划执行并使用业务工具提交结果。'
       if (availableTasks.size === 0) return toolResponse(accepted)
       const registry = [...availableTasks.values()].map(({ id, description }) => ({ taskId: id, description }))
@@ -239,6 +246,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       submissions++
       candidate = undefined
       stage = 'executing'
+      onActivity?.('validating')
       try {
         const result = await submit.validate(args)
         signal.throwIfAborted()
@@ -253,10 +261,12 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         const checked = typeof verification === 'string' ? verification : verification(result)
         candidate = { id: 'v' + submissions, result }
         stage = 'reviewing'
+        onActivity?.(stage)
         return toolResponse(`候选结果 ${candidate.id} 已通过检查。 ${checked}。请复核业务要求后确认交付，发现遗漏时提交修订结果。`)
       } catch (error) {
         signal.throwIfAborted()
         stage = 'repairing'
+        onActivity?.(stage)
         rejected++
         const reason = error instanceof CandidateValidationError ? error.code : 'candidate_validation'
         validationFailures[reason] = (validationFailures[reason] ?? 0) + 1
@@ -339,6 +349,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   signal.throwIfAborted()
   signal.addEventListener('abort', abort, { once: true })
   try {
+    onActivity?.(stage)
     await agent.prompt(JSON.stringify(input))
     signal.throwIfAborted()
     if (failure === 'validation_limit') throw new CandidateValidationLimitError('Pi Agent reached the candidate validation limit')

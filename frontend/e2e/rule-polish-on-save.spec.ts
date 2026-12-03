@@ -11,7 +11,13 @@ const polished = {
   conflicts: [],
 }
 
-async function ruleFixture(page: Page, baseURL: string, name: string) {
+declare global {
+  interface Window { sendPolishFrame: (frame: { type: string; data: unknown }) => void }
+}
+
+// Create a stored rule revision for the editor. Tests that mock Pi's cards also
+// provide a matching sample response, independently of the local model.
+async function ruleFixture(page: Page, baseURL: string, name: string, datasetIds = ['inventory']) {
   const fixture = JSON.parse(process.env.RULEHUB_E2E_DATA!) as {
     tenantId: string; tableId: string; fields: Record<string, string>
   }
@@ -29,8 +35,9 @@ async function ruleFixture(page: Page, baseURL: string, name: string) {
   const sourceId = (await admin('GET', '/result-tables')).items.find(
     (item: { tableId: string }) => item.tableId === fixture.tableId).sourceId
   const unit = await admin('POST', '/scenes', { config: { name,
-    datasets: [{ datasetId: 'inventory', tableId: fixture.tableId, sourceId, name: '库存样本',
-      filter: { fieldId: fixture.fields.id, operator: 'gte', value: 12000 } }] } }, 201)
+    datasets: datasetIds.map(datasetId => ({ datasetId, tableId: fixture.tableId, sourceId,
+      name: datasetId === 'inventory' ? '库存样本' : '库存备份',
+      filter: { fieldId: fixture.fields.id, operator: 'gte', value: 12000 } })) } }, 201)
   await admin('POST', '/scenes/' + unit.code + '/publish', { draftRevision: unit.draftRevision, expectedCurrentVersion: null, changeNote: '润色触发基线' })
   const rules = '/rule-configurations/' + unit.code
   await admin('PUT', rules + '/draft', { draftRevision: 0, config: {
@@ -38,8 +45,128 @@ async function ruleFixture(page: Page, baseURL: string, name: string) {
       ruleId: 'logic_polish', type: 'anomaly', name: '库存复核', enabled: true, instruction: '当 amount 小于 7 时，标记为 复核',
     }],
   } })
-  return { fixture, base, rules }
+  const previewUrl = '**' + base + rules + '/rule-application-preview'
+  await page.route(previewUrl, route => route.fulfill({ json: { data: { sampleCount: 0, preview: null } } }))
+  return { fixture, base, rules, previewUrl }
 }
+
+// Return a previously saved candidate on the normal resource read. The fixture
+// models records created before the current editor session.
+async function openWithStoredPolish(page: Page, apiPath: string) {
+  await page.route('**' + apiPath, async route => {
+    const response = await route.fetch()
+    const record = await response.json()
+    record.data.config.ruleOptimization = { ...polished, draftFingerprint: 'stored' }
+    await route.fulfill({ response, json: record })
+  })
+}
+
+const stalePreview = { status: 400, json: { error: { code: 'INVALID_REQUEST', field: '/optimization',
+  message: '润色结果与当前草稿或数据集范围不匹配', details: { reason: 'STALE_RULE_OPTIMIZATION' } } } }
+
+test('已保存的润色过期后，多个数据集自动共享一次刷新并保留当前页签', async ({ page, baseURL }) => {
+  const { base, fixture, rules, previewUrl } = await ruleFixture(page, baseURL!, '预览自动刷新验收', ['inventory', 'backup'])
+  await openWithStoredPolish(page, base + rules)
+  const rejected: string[] = []
+  const refreshed: string[] = []
+  let polishes = 0
+  let saves = 0
+  const bothDatasets = ['backup', 'inventory']
+  page.on('request', request => { if (request.method() === 'PUT' && request.url().endsWith(rules + '/draft')) saves++ })
+  let finishPolish!: () => void
+  const gate = new Promise<void>(resolve => { finishPolish = resolve })
+  await page.route('**' + base + rules + '/rule-optimization', async route => {
+    polishes++
+    await gate
+    await route.fulfill({ json: { data: { ...polished, draftFingerprint: 'refreshed' } } })
+  })
+  await page.route(previewUrl, async route => {
+    const { datasetId, optimization } = route.request().postDataJSON()
+    if (optimization?.draftFingerprint === 'stored') {
+      rejected.push(datasetId)
+      return route.fulfill(stalePreview)
+    }
+    expect(optimization?.draftFingerprint).toBe('refreshed')
+    refreshed.push(datasetId)
+    await route.fulfill({ json: { data: { sampleCount: 1, sample: { columns: [], rows: [] },
+      preview: { title: datasetId, html: '<p>已更新 ' + datasetId + '</p>', sampleRows: [], notes: [] } } } })
+  })
+  await page.goto('/records/' + fixture.tenantId + rules)
+  await expect.poll(() => polishes).toBe(1)
+  await page.getByRole('navigation', { name: '规则效果预览内容' }).getByRole('button', { name: '结论' }).click()
+  finishPolish()
+  const conclusions = page.getByRole('region', { name: '规则预览结论' })
+  for (const id of bothDatasets) await expect(conclusions.getByText('已更新 ' + id, { exact: true })).toBeVisible()
+  expect(rejected.sort()).toEqual(bothDatasets)
+  expect(refreshed.sort()).toEqual(bothDatasets)
+  expect(polishes).toBe(1)
+  expect(saves).toBe(0)
+})
+
+test('刷新期间的未保存编辑优先，旧的润色结果不会覆盖预览', async ({ page, baseURL }) => {
+  const { base, fixture, rules, previewUrl } = await ruleFixture(page, baseURL!, '刷新时编辑草稿验收')
+  await openWithStoredPolish(page, base + rules)
+  let finishPolish!: () => void
+  const gate = new Promise<void>(resolve => { finishPolish = resolve })
+  let polishes = 0
+  const submittedDrafts: string[] = []
+  await page.route('**' + base + rules + '/rule-optimization', async route => {
+    polishes++
+    await gate
+    await route.fulfill({ json: { data: { ...polished, summary: '旧规则的结果' } } })
+  })
+  await page.route(previewUrl, route => {
+    const { optimization, sampleOnly, drafts } = route.request().postDataJSON()
+    if (optimization) return route.fulfill(stalePreview)
+    expect(sampleOnly).toBe(true)
+    submittedDrafts.push(drafts.logic[0].instruction)
+    return route.fallback()
+  })
+  await page.goto('/records/' + fixture.tenantId + rules)
+  await expect.poll(() => polishes).toBe(1)
+  const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
+  const edited = '当 amount 小于 2 时，标记为复核'
+  await instruction.fill(edited)
+  await expect(page.getByRole('region', { name: '规则预览数据' })).toContainText('0 条样本')
+  const response = page.waitForResponse('**' + rules + '/rule-optimization')
+  finishPolish()
+  await (await response).finished()
+  await expect(instruction).toHaveValue(edited)
+  await expect(page.getByText('旧规则的结果', { exact: true })).toHaveCount(0)
+  expect(submittedDrafts.at(-1)).toBe(edited)
+  expect(polishes).toBe(1)
+})
+
+test('替换结果仍过期时预览当前草稿，普通冲突会保留具体提示', async ({ page, baseURL }) => {
+  const { base, fixture, rules, previewUrl } = await ruleFixture(page, baseURL!, '预览刷新边界验收')
+  await openWithStoredPolish(page, base + rules)
+  let conflict = false
+  let polishes = 0
+  let rejected = 0
+  await page.route('**' + base + rules + '/rule-optimization', route => {
+    polishes++
+    return route.fulfill({ json: { data: { ...polished, draftFingerprint: 'replacement' } } })
+  })
+  await page.route(previewUrl, route => {
+    if (conflict) return route.fulfill({ status: 400, json: { error: {
+      code: 'INVALID_REQUEST', field: '/optimization', message: '请先处理适用于该数据集的冲突',
+    } } })
+    if (route.request().postDataJSON().optimization) {
+      rejected++
+      return route.fulfill(stalePreview)
+    }
+    return route.fallback()
+  })
+  await page.goto('/records/' + fixture.tenantId + rules)
+  await expect(page.getByText('使用当前草稿预览。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: '规则预览数据' })).toContainText('0 条样本')
+  expect(rejected).toBe(2)
+  expect(polishes).toBe(1)
+  conflict = true
+  await page.reload()
+  await expect(page.getByText('请先处理适用于该数据集的冲突', { exact: true })).toBeVisible()
+  expect(polishes).toBe(1)
+})
 
 test('规则润色按字段推断数据集范围，越界时回退来源范围', async ({ page, baseURL }) => {
   const { fixture, base, rules } = await ruleFixture(page, baseURL!, '规则润色字段推断验收')
@@ -110,4 +237,53 @@ test('规则润色只在保存草稿时触发', async ({ page, baseURL }) => {
     releaseFirst()
     await expect(page.getByText(/已保存草稿修订 3/)).toBeVisible()
   })
+})
+
+// Drive the negotiated browser stream one frame at a time. Real API calls still
+// load and save the fixture, which exercises both the initial and save-time runs.
+test('润色进度跟随实际阶段，可翻页回看，并在保存新修订时重新开始', async ({ page, baseURL }) => {
+  const { fixture, base, rules } = await ruleFixture(page, baseURL!, '规则润色进度验收')
+  await page.addInitScript(path => {
+    const original = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href)
+      if (url.pathname !== path || new Headers(init?.headers).get('Accept') !== 'application/x-ndjson') return original(input, init)
+      const stream = new ReadableStream<Uint8Array>({ start(controller) {
+        window.sendPolishFrame = frame => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+          if (frame.type !== 'data') controller.close()
+        }
+      } })
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }))
+    }
+  }, base + rules + '/rule-optimization')
+  await page.goto('/records/' + fixture.tenantId + rules)
+  const progress = page.getByRole('region', { name: 'Pi Agent 润色进度' })
+  const send = (type: string, data: unknown) => page.evaluate(frame => window.sendPolishFrame(frame), { type, data })
+  await expect(progress).toContainText('1 / 1')
+  await send('data', { stage: 'planning' })
+  await expect(progress.getByRole('status')).toContainText('制定本次规则的润色计划')
+  await send('data', { stage: 'executing' })
+  await expect(progress).toContainText('3 / 3')
+  await progress.getByRole('button', { name: '上一页' }).click()
+  await send('data', { stage: 'validating' })
+  await expect(progress).toContainText('2 / 4')
+  await expect(progress.getByRole('status')).toContainText('制定本次规则的润色计划')
+  await progress.getByRole('button', { name: '下一页' }).click()
+  await expect(progress.getByRole('status')).toContainText('整理逻辑规则和样式规则')
+  await progress.getByRole('button', { name: '回到最新进度' }).click()
+  await send('data', { stage: 'reviewing' })
+  await expect(progress).toContainText('5 / 5')
+  await send('complete', polished)
+  await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
+  await page.getByText('查看本次润色进度', { exact: true }).click()
+  await expect(progress).toContainText('5 / 5')
+  await expect(progress.locator('.loading')).toHaveCount(0)
+  await page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill('当 amount 小于 5 时，标记为复核')
+  await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+  await expect(progress).toContainText('1 / 1')
+  await send('data', { stage: 'planning' })
+  await send('complete', { fallback: { mode: 'original-drafts' } })
+  await expect(page.getByText('使用当前草稿预览。', { exact: true })).toBeVisible()
+  await expect(progress).toBeHidden()
 })

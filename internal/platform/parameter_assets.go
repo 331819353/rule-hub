@@ -219,7 +219,7 @@ func deleteParameterAsset(rq *request, id string) (any, int, error) {
 	return body{"parameterId": id}, http.StatusOK, nil
 }
 
-// sceneReferencesParameter looks for a unified parameter binding. Config decoding
+// sceneReferencesParameter checks field bindings and dataset request inputs. Config decoding
 // is strict, so a unit saved by a newer platform build can carry fields this
 // build does not know; the raw text is then used instead of assuming no reference.
 func sceneReferencesParameter(raw json.RawMessage, id string) bool {
@@ -229,6 +229,8 @@ func sceneReferencesParameter(raw json.RawMessage, id string) bool {
 	}
 	return slices.ContainsFunc(config.UnifiedParameterBindings, func(binding engine.UnifiedParameterBinding) bool {
 		return binding.ParameterID == id
+	}) || slices.ContainsFunc(config.Datasets, func(dataset engine.Dataset) bool {
+		return slices.Contains(dataset.APIParameterIDs(), id)
 	})
 }
 

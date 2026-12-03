@@ -263,7 +263,7 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 				}
 				issues = append(issues, problem)
 			}
-			issues = append(issues, s.datasetAPIInputFilterIssues(rq, dataset, binding, i)...)
+			issues = append(issues, s.datasetAPIInputIssues(rq, dataset, binding, i)...)
 		}
 	}
 	if len(issues) == 0 {
@@ -274,31 +274,51 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 	return p
 }
 
-// datasetAPIInputFilterIssues checks the request inputs an interface dataset always
-// sends. Positions and parameters are resolved against the live source and tenant so
-// a renamed credential or a removed parameter cannot silently drop the narrowing.
-func (s *Server) datasetAPIInputFilterIssues(rq *request, dataset engine.Dataset, binding registeredTable, index int) []engine.Issue {
-	if len(dataset.APIInputFilters) == 0 {
+// datasetAPIInputIssues validates each position and asset against this dataset's
+// own source. A position may have both a filter and a unified binding.
+func (s *Server) datasetAPIInputIssues(rq *request, dataset engine.Dataset, binding registeredTable, index int) []engine.Issue {
+	if len(dataset.APIInputFilters) == 0 && len(dataset.APIInputParams) == 0 {
 		return nil
 	}
-	base := fmt.Sprintf("/config/datasets/%d/apiInputFilters", index)
+	base := fmt.Sprintf("/config/datasets/%d", index)
+	var issues []engine.Issue
+	addIssue := func(field, message string) {
+		issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: message, Field: field})
+	}
 	if !isAPIResultTable(binding) {
-		return []engine.Issue{{Code: "INVALID_CONFIGURATION", Message: "只有接口数据源的数据集可以配置入参过滤，其他数据集请使用筛选条件", Field: base}}
+		if len(dataset.APIInputFilters) > 0 {
+			addIssue(base+"/apiInputFilters", "只有接口数据源的数据集可以配置入参过滤，其他数据集请使用筛选条件")
+		}
+		if len(dataset.APIInputParams) > 0 {
+			addIssue(base+"/apiInputParams", "只有接口数据源的数据集可以配置 API 可控参数")
+		}
+		return issues
 	}
 	scope := rq.queryInputScope(s, binding.Table.SourceID)
-	var issues []engine.Issue
-	for j, filter := range dataset.APIInputFilters {
-		path := fmt.Sprintf("%s/%d", base, j)
-		if !slices.Contains(scope, filter.Input) {
-			issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: "请选择该数据源固定查询参数中的入参位置", Field: path + "/input"})
+	checkInput := func(input, path string) {
+		if !slices.Contains(scope, input) {
+			addIssue(path+"/input", "请选择该数据源固定查询参数中的入参位置")
 		}
+	}
+	checkAsset := func(id, field string) {
+		if _, exists := rq.tenant.ParameterAssets[id]; !exists {
+			addIssue(field, "请选择参数管理中可用的参数")
+		}
+	}
+	for j, filter := range dataset.APIInputFilters {
+		path := fmt.Sprintf("%s/apiInputFilters/%d", base, j)
+		checkInput(filter.Input, path)
 		for k, value := range filter.Values {
-			if value.ParameterID == "" {
-				continue
+			if value.ParameterID != "" {
+				checkAsset(value.ParameterID, fmt.Sprintf("%s/values/%d/parameterId", path, k))
 			}
-			if _, exists := rq.tenant.ParameterAssets[value.ParameterID]; !exists {
-				issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: "请选择参数管理中可用的参数", Field: fmt.Sprintf("%s/values/%d/parameterId", path, k)})
-			}
+		}
+	}
+	for j, input := range dataset.APIInputParams {
+		path := fmt.Sprintf("%s/apiInputParams/%d", base, j)
+		checkInput(input.Input, path)
+		for k, id := range input.ParameterIDs {
+			checkAsset(id, fmt.Sprintf("%s/parameterIds/%d", path, k))
 		}
 	}
 	return issues

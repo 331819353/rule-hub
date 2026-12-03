@@ -60,12 +60,10 @@ export function controllableQueryInputs(fields: QueryFields): string[] {
   return Object.entries(fields).flatMap(([key, value]) => [queryPointer(key), ...nestedInputs(queryPointer(key), value)])
 }
 
-const nestedInputLimit = 256
-
+// Walk every valid object member and array index in the saved query structure.
 function nestedInputs(base: string, value: unknown): string[] {
   const paths: string[] = []
   const walk = (node: unknown, path: string) => {
-    if (paths.length >= nestedInputLimit) return
     if (Array.isArray(node)) {
       node.forEach((child, index) => {
         const next = path + '/' + index
@@ -103,11 +101,11 @@ export function FixedQueryInputs({ draft, savedPath, disabled }: {
   // A locally edited query replaces the saved one, so its names take precedence.
   const local = Object.entries(draft.parameters)
   const fields = local.length || !savedPath ? draft.parameters : saved.data!.parameters
-  const entries = Object.entries(fields)
-  if (!entries.length) return null
+  const paths = controllableQueryInputs(fields)
+  if (!paths.length) return null
   return <fieldset className="query-choices" disabled={disabled}>
     <legend>可控参数</legend>
     <p className="muted">固定查询参数全部作为可控参数列出。未映射时使用这里的固定值，映射后使用统一参数或数据集配置的值。</p>
-    <ul>{entries.map(([key]) => <li key={key}><span className="query-input-name">{key}</span></li>)}</ul>
+    <ul>{paths.map(path => <li key={path}><span className="query-input-name">{queryInputLabel(path)}</span></li>)}</ul>
   </fieldset>
 }

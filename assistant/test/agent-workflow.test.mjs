@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -215,6 +216,32 @@ test('plans, corrects a rejected optimization, and delivers only the reviewed re
     ...optimization, summary: '只保留每日工单中未关闭的工单。\n\n紧急工单标红。',
   })
   assert.equal(service.turns.length, replies.length)
+})
+
+// Hold the first model turn open so a buffered response cannot pass this test.
+// A rejected submission must report its repair before the reviewed result arrives.
+test('streams actual optimization activity before delivering its reviewed result', { timeout: 12_000 }, async t => {
+  const firstTurn = Promise.withResolvers()
+  const service = await startService(t, (_payload, turn, response) => {
+    if (turn === 1) {
+      firstTurn.resolve(() => writeCompletion(response, turn, plan))
+      return
+    }
+    return [missingStyle, tool('submit_optimization', optimization), review('v2')][turn - 2]
+  })
+  const response = await service.run('optimize', optimizationInput, undefined, undefined, undefined, { Accept: 'application/x-ndjson' })
+  assert.equal(response.headers.get('content-type'), 'application/x-ndjson')
+  const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity })[Symbol.asyncIterator]()
+  assert.deepEqual(JSON.parse((await lines.next()).value), { type: 'data', data: { stage: 'planning' } })
+  const release = await firstTurn.promise
+  release()
+  for (const stage of ['executing', 'validating', 'repairing', 'validating', 'reviewing']) {
+    assert.deepEqual(JSON.parse((await lines.next()).value), { type: 'data', data: { stage } })
+  }
+  const delivered = JSON.parse((await lines.next()).value)
+  assert.equal(delivered.type, 'complete')
+  assert.deepEqual(delivered.data.logicCards, optimization.logicCards)
+  assert.equal((await lines.next()).done, true)
 })
 
 test('starts effect preview with submission and reviews the corrected effect', { timeout: 12_000 }, async t => {

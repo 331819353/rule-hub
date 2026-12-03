@@ -132,6 +132,11 @@ func (rq *request) linkedParameterIDs() map[string]bool {
 			for _, binding := range config.UnifiedParameterBindings {
 				ids[binding.ParameterID] = true
 			}
+			for _, dataset := range config.Datasets {
+				for _, id := range dataset.APIParameterIDs() {
+					ids[id] = true
+				}
+			}
 		}
 	}
 	for _, unit := range rq.tenant.Resources["scenes"] {

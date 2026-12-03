@@ -148,7 +148,7 @@ type request struct {
 	ownerMode              bool
 	apiKeyID, apiTopicCode string
 	agentBodyDigest        string
-	topicPreviewStream     *topicPreviewStream
+	previewStream          *previewStream
 	// apiInputScopes caches writable API request parameters per source for one request.
 	apiInputScopes map[string][]string
 }
@@ -218,6 +218,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, body{"status": "ready"})
 		return
 	}
+	if s.publicHost == "" && r.URL.Path == exampleOrdersPath {
+		rq.serveExampleOrders()
+		return
+	}
 	if r.URL.Path == adminPath+"/auth/login" && r.Method == http.MethodGet {
 		if fixtureLoginEnabled && s.haierIAM == nil {
 			s.fixtureLogin(rq)
@@ -245,7 +249,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, adminPath+"/") {
 		data, status, err := s.adminRequest(rq)
-		if stream := rq.topicPreviewStream; stream != nil && stream.started {
+		if stream := rq.previewStream; stream != nil && stream.started {
 			stream.finish(data, err)
 			return
 		}

@@ -2,7 +2,7 @@ import { useId, useRef, useState } from 'react'
 import { queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, isAPITable, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
-import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
+import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, withSceneDatasets, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
 import { AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, useLoad } from './ui'
 
 const comparisons = { eq: '等于', neq: '不等于', gte: '大于等于', gt: '大于', lte: '小于等于', lt: '小于' }
@@ -124,9 +124,9 @@ function TextValueMap({ base, tableId, field, pairs, readOnly, change }: {
   </div>
 }
 
-function ParameterTarget({ base, target, asset, table, availableInputs, takenInputs, readOnly, label, change, remove }: {
+function ParameterTarget({ base, target, asset, table, takenInputs, readOnly, label, change, remove }: {
   base: string; target: UnitParameterTarget; asset: ParameterAsset; table?: SourceTable; readOnly: boolean; label: string
-  availableInputs: string[]; takenInputs?: string[]
+  takenInputs?: string[]
   change: (value: UnitParameterTarget) => void; remove: () => void
 }) {
   const allFields = table?.fields ?? []
@@ -237,16 +237,19 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
   const orphaned = selected.filter(parameter => !arrayValue<UnitParameterTarget>(parameter.bindings)
     .length && !datasets.some(dataset => bindingFor(parameter, parameterDatasetId(config, dataset.datasetId))))
 
-  // Targets are addressed by dataset, so the same parameter entry is edited from
-  // whichever card currently shows one of its links.
+  // Edit one target or remove this card's targets together. A shared parameter
+  // remains in the unit while any other dataset still has a link to it.
   function replaceTarget(parameterIndex: number, datasetId: string, position: number | undefined, value?: UnitParameterTarget) {
     const parameter = selected[parameterIndex]
     const targets = arrayValue<UnitParameterTarget>(parameter.bindings)
-    const bindings = position === undefined
-      ? [...targets, value as UnitParameterTarget]
-      : value
+    let bindings: UnitParameterTarget[]
+    if (position === undefined) {
+      bindings = value ? [...targets, value] : targets.filter(target => (target.datasetId ?? '') !== datasetId)
+    } else {
+      bindings = value
         ? targets.map((target, index) => index === position ? value : target)
         : targets.filter((_, index) => index !== position)
+    }
     // A parameter with no link left is no longer part of the unit, matching the
     // server's rule that every entry must describe at least one link.
     update(bindings.length
@@ -282,25 +285,24 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
     replaceTarget(parameterIndex, datasetId, undefined, target)
   }
 
-  // A controllable input may take several unified parameters, joined with commas and
-  // sent as one value. That list lives on the dataset, because the input is only one
-  // place the caller's value reaches; any direct binding of the same input is dropped
-  // so the input is never described twice.
-  function setInputParameters(datasetId: string, input: string, parameterIds: string[]) {
-    const datasets = arrayValue<JsonObject>(config.datasets).map(dataset => {
-      if ((dataset.datasetId ?? '') !== datasetId) return dataset
-      const kept = arrayValue<SceneDatasetAPIInputParam>(dataset.apiInputParams).filter(item => item.input !== input)
-      return { ...dataset, apiInputParams: parameterIds.length ? [...kept, { input, parameterIds }] : kept }
+  // Change or move one input in a single form update. Preserve its position, the
+  // dataset's filters and bindings on every other dataset, including legacy links.
+  function setInputParameters(datasetId: string, input: string, parameterIds: string[], previousInput = input) {
+    const next = datasets.map(dataset => {
+      if (parameterDatasetId(config, dataset.datasetId) !== datasetId) return dataset
+      const params = [...(dataset.apiInputParams ?? [])]
+      const index = params.findIndex(item => item.input === previousInput)
+      if (index >= 0) params.splice(index, 1)
+      if (parameterIds.length) params.splice(index >= 0 ? index : params.length, 0, { input, parameterIds })
+      return { ...dataset, apiInputParams: params.length ? params : undefined }
     })
     const bindings = selected.flatMap(parameter => {
       const targets = arrayValue<UnitParameterTarget>(parameter.bindings)
-      const kept = targets.filter(target => !((target.datasetId ?? '') === datasetId && target.apiInput === input))
+      const kept = targets.filter(target => !((target.datasetId ?? '') === datasetId && target.apiInput === previousInput))
       if (kept.length === targets.length) return [parameter]
       return kept.length ? [{ ...parameter, bindings: kept }] : []
     })
-    // An empty list reads as "nothing configured", so the field is dropped instead.
-    change({ ...config, datasets: datasets.map(dataset => (dataset.apiInputParams as unknown[] | undefined)?.length
-      ? dataset : { ...dataset, apiInputParams: undefined }), unifiedParameterBindings: bindings })
+    change(withSceneDatasets({ ...config, unifiedParameterBindings: bindings }, next))
   }
 
   function inputParameters(datasetId: string, input: string) {
@@ -332,7 +334,7 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
           moveSlot={(from, to) => setSlots(current => ({ ...current,
             [id]: [...(current[id] ?? []).filter(item => item !== from), to] }))}
           addParameter={addParameter} addTarget={addTarget} replaceTarget={replaceTarget}
-          setInputParameters={setInputParameters} inputParameters={inputParameters} inputTaken={inputTaken} />
+          setInputParameters={setInputParameters} inputParameters={inputParameters} />
       })}</div>
     </div>
   </Card>
@@ -343,7 +345,7 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
 // are every fixed query parameter of the connection plus the positions inside its JSON
 // values, so nothing is filtered out and the author configures the request freely.
 function DatasetParameterCard({ dataset, index, config, base, tables, assets, readOnly, name, slot, addSlot, dropSlot,
-  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters, inputParameters, inputTaken }: {
+  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters, inputParameters }: {
   dataset: SceneDataset
   index: number
   config: JsonObject
@@ -359,9 +361,8 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
   addParameter: (datasetId: string, parameterId: string) => void
   addTarget: (parameterIndex: number, datasetId: string, apiInput?: string) => void
   replaceTarget: (parameterIndex: number, datasetId: string, position: number | undefined, value?: UnitParameterTarget) => void
-  setInputParameters: (datasetId: string, input: string, parameterIds: string[]) => void
+  setInputParameters: (datasetId: string, input: string, parameterIds: string[], previousInput?: string) => void
   inputParameters: (datasetId: string, input: string) => string[]
-  inputTaken: (datasetId: string, path: string) => boolean
 }) {
   const selected = unitParameterBindings(config)
   const scope = objectValue(config.dataScope)
@@ -370,8 +371,8 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
   const table = tables.find(item => item.tableId === dataset.tableId)
   const apiTable = isAPITable(table)
   const options = (assets.data ?? []).filter(asset => !bindingFor(selected.find(item => item.parameterId === asset.parameterId), datasetId))
-  // A controllable input reaches the upstream once, so it belongs to a single
-  // unified parameter; the remaining ones stay free for a one-to-many binding.
+  // Each input has one unified-parameter row on this card. That row can hold
+  // several assets and can share the input with a dataset filter.
   const usedInputs = [...new Set([
     ...selected.flatMap(parameter => arrayValue<UnitParameterTarget>(parameter.bindings))
       .filter(target => (target.datasetId ?? '') === datasetId).map(target => target.apiInput),
@@ -379,13 +380,14 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
   ])].filter((path): path is string => !!path)
   // Every input the connection offers, including the ones this dataset has not bound
   // yet and the ones it already stores, so a stale position stays visible and fixable.
-  const offered = [...new Set([...(useAllQueryInputs(base, table, dataset.sourceId) ?? []),
+  const offered = [...new Set([...(useAllQueryInputs(base, table) ?? []),
     ...usedInputs, ...slot])].sort()
-  const availableInputs = offered.filter(path => !usedInputs.includes(path))
+  // Only another unified row in this dataset occupies a position. A filter or a
+  // binding in a different dataset can use the same input independently.
+  const availableInputs = offered.filter(path => !usedInputs.includes(path) && !slot.includes(path))
   const entries = selected.map((parameter, position) => ({ parameter, position,
     positions: positionsFor(parameter, datasetId) })).filter(({ positions }) => positions.length > 0)
-  const pathTaken = (path: string) => usedInputs.includes(path)
-  const openSlot = offered.find(path => !usedInputs.includes(path) && !slot.includes(path))
+  const openSlot = availableInputs[0]
   const canAddInput = apiTable && !!openSlot
   const inputRows = apiTable ? [...new Set([...usedInputs, ...slot].filter((path): path is string => !!path))] : []
   return <section className="editor-item" data-wide={entries.some(entry => usesValueMap(entryTarget(entry))) || undefined}>
@@ -403,7 +405,7 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
         </Select>)}
     </div>
     {apiTable && <Guidance>{offered.length
-      ? '此数据集使用接口数据源：先添加可控参数，再在它下面添加统一参数。数据源的全部固定查询参数都可选，同一可控参数只能绑定一个统一参数，一个统一参数可以出现在多个可控参数下。'
+      ? '选择入参后可关联一个或多个统一参数。多个参数按添加顺序以英文逗号拼接。同一入参也可配置过滤值，两处的取值会一起发送。'
       : '此数据集使用接口数据源，但数据源还没有固定查询参数。请先在数据源的固定查询参数中补充入参。'}</Guidance>}
     {apiTable && !inputRows.length && <Empty>此数据集尚未添加可控参数。</Empty>}
     {apiTable && inputRows.map((input, row) => {
@@ -419,12 +421,11 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
       return <section className="parameter-value-input" key={input} role="group" aria-label={rowLabel}>
         <Select label={rowLabel} value={input} disabled={readOnly} onChange={event => {
           const next = event.target.value
-          setInputParameters(datasetId, input, [])
-          if (bound.length) setInputParameters(datasetId, next, bound)
+          if (bound.length) setInputParameters(datasetId, next, bound, input)
           if (slot.includes(input)) moveSlot(input, next)
         }}>
-          {offered.map(path => <option value={path} key={path} disabled={path !== input && usedInputs.includes(path)}>
-            {queryInputLabel(path)}{usedInputs.includes(path) && path !== input ? '（已绑定其他可控参数）' : ''}
+          {offered.map(path => <option value={path} key={path} disabled={path !== input && !availableInputs.includes(path)}>
+            {queryInputLabel(path)}
           </option>)}
         </Select>
         {!bound.length && !readOnly ? <div className="control-row">
@@ -497,8 +498,7 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
         </div>
           {!readOnly && <div className="control-row">
             {!apiTable && !!table?.fields?.length && <AddButton onClick={() => addTarget(index, datasetId)}>添加字段关联</AddButton>}
-            <RemoveButton name={'从此数据集移除参数 ' + title} onClick={() => [...positions].reverse()
-              .forEach(position => replaceTarget(index, datasetId, position))} />
+            <RemoveButton name={'从此数据集移除参数 ' + title} onClick={() => replaceTarget(index, datasetId, undefined)} />
           </div>}
         </div>
         {!asset && assets.data && <p className="field-error">此参数资产不可用。</p>}
@@ -506,7 +506,7 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
         {conflict && <Guidance tone="warning">统一参数与此数据集的同名原参数类型或形态冲突。请选择其他统一参数。</Guidance>}
         {fieldTargets && <Guidance tone="warning">此数据集不支持字段关联，请移除下方的字段关联。</Guidance>}
         {asset && positions.map(position => <ParameterTarget base={base} asset={asset} target={targets[position]} table={table}
-          readOnly={readOnly} key={position} availableInputs={availableInputs}
+          readOnly={readOnly} key={position}
           takenInputs={usedInputs.filter((path): path is string => !!path && !positions.some(item => targets[item].apiInput === path))}
           label={(targets[position].apiInput ? 'API 入参关联 ' : '字段关联 ') +
             (positions.filter(item => !!targets[item].apiInput === !!targets[position].apiInput && item <= position).length)}

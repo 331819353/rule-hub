@@ -26,15 +26,23 @@ type RuleOptimization struct {
 	Conflicts        []RuleConflict `json:"conflicts"`
 }
 
-// ValidateRuleOptimization keeps every enabled draft traceable and preserves the
-// dataset scope of each generated card.
-func ValidateRuleOptimization(result RuleOptimization, logic, style []AgentRule) bool {
-	return checkRuleOptimization(result, logic, style, false)
+// ValidateRuleOptimization accepts the original scope or an explicit narrowing
+// within the unit's datasets. Reading a saved candidate never rewrites its cards.
+func ValidateRuleOptimization(result RuleOptimization, logic, style []AgentRule, datasetIDs ...string) bool {
+	return checkRuleOptimization(result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
+		if card.sameAs(source) {
+			return len(datasetIDs) == 0 || len(card.DatasetIssues(datasetIDs, "")) == 0
+		}
+		return card.isInferredSubset(source, datasetIDs)
+	})
 }
 
 // InheritDatasetScopes uses the source drafts as the authority for generated cards.
 func (result RuleOptimization) InheritDatasetScopes(logic, style []AgentRule) bool {
-	return checkRuleOptimization(result, logic, style, true)
+	return checkRuleOptimization(result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
+		card.RuleDatasetScope = source
+		return true
+	})
 }
 
 // ResolveDatasetScopes keeps the scope a card explicitly proposes when it only
@@ -42,60 +50,34 @@ func (result RuleOptimization) InheritDatasetScopes(logic, style []AgentRule) bo
 // source draft otherwise. An inference may drop a dataset but never add one the
 // author did not bind.
 func (result *RuleOptimization) ResolveDatasetScopes(allowed []string, logic, style []AgentRule) bool {
-	proposed := make(map[*RuleCard]RuleDatasetScope)
-	for _, cards := range [][]RuleCard{result.LogicCards, result.StyleCards} {
-		for i := range cards {
-			proposed[&cards[i]] = cards[i].RuleDatasetScope
+	return checkRuleOptimization(*result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
+		if !card.isInferredSubset(source, allowed) {
+			card.RuleDatasetScope = source
 		}
-	}
-	// Inheriting also runs the coverage and grouping checks this depends on.
-	if !result.InheritDatasetScopes(logic, style) {
+		return true
+	})
+}
+
+// isInferredSubset checks explicit references and effective coverage, including
+// exclusions-only proposals that could otherwise add a previously excluded dataset.
+func (scope RuleDatasetScope) isInferredSubset(source RuleDatasetScope, allowed []string) bool {
+	bound := scope.BoundDatasetIDs()
+	if len(bound)+len(scope.ExcludedDatasetIDs) == 0 || len(scope.DatasetIssues(allowed, "")) != 0 {
 		return false
 	}
-	sources := make(map[string]AgentRule, len(logic)+len(style))
-	for _, rule := range append(slices.Clone(logic), style...) {
-		sources[rule.RuleID] = rule
-	}
-	known := func(ids []string) bool {
-		return !slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(allowed, id) })
-	}
-	for _, cards := range [][]RuleCard{result.LogicCards, result.StyleCards} {
-		for i := range cards {
-			card := &cards[i]
-			inferred := proposed[card]
-			bound, excluded := inferred.BoundDatasetIDs(), inferred.ExcludedDatasetIDs
-			if len(bound)+len(excluded) == 0 || !known(bound) || !known(excluded) ||
-				!scopeWithin(inferred, sources[card.SourceRuleIDs[0]].RuleDatasetScope) {
-				continue
-			}
-			card.RuleDatasetScope = inferred
-		}
-	}
-	return true
-}
-
-// scopeWithin reports whether applying a narrower scope can only drop datasets
-// the author's own scope already applied to.
-func scopeWithin(narrow, wide RuleDatasetScope) bool {
-	bound, wideBound := narrow.BoundDatasetIDs(), wide.BoundDatasetIDs()
 	for _, id := range bound {
-		if slices.Contains(wide.ExcludedDatasetIDs, id) {
-			return false
-		}
-		// An unbound draft already applies everywhere, so dropping is narrowing.
-		if len(wideBound) > 0 && !slices.Contains(wideBound, id) {
+		if !source.AppliesToDataset(id) {
 			return false
 		}
 	}
-	for _, id := range narrow.ExcludedDatasetIDs {
-		if len(wideBound) > 0 && !slices.Contains(wideBound, id) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(allowed, func(id string) bool {
+		return scope.AppliesToDataset(id) && !source.AppliesToDataset(id)
+	})
 }
 
-func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, inheritScope bool) bool {
+// checkRuleOptimization checks coverage and grouping before applying the caller's
+// scope policy to each card. Sources merged into one card must still have identical scopes.
+func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, checkScope func(*RuleCard, RuleDatasetScope) bool) bool {
 	if result.LogicCards == nil || result.StyleCards == nil || result.Changes == nil || result.Conflicts == nil ||
 		len(result.Summary) > 12000 || result.Summary != "" && strings.TrimSpace(result.Summary) == "" ||
 		len(result.Changes) > 40 || len(result.Conflicts) > len(logic)+len(style) {
@@ -132,14 +114,15 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, in
 				len(card.Instruction) > 8000 || len(card.SourceRuleIDs) == 0 || len(card.SourceRuleIDs) > len(drafts) {
 				return false
 			}
-			if inheritScope {
-				card.RuleDatasetScope = drafts[card.SourceRuleIDs[0]].datasets
-			}
+			source := drafts[card.SourceRuleIDs[0]].datasets
 			for _, id := range card.SourceRuleIDs {
-				if draft, found := drafts[id]; !found || draft.style != (kind == 1) || !draft.datasets.sameAs(card.RuleDatasetScope) {
+				if draft, found := drafts[id]; !found || draft.style != (kind == 1) || !draft.datasets.sameAs(source) {
 					return false
 				}
 				covered[id] = true
+			}
+			if !checkScope(card, source) {
+				return false
 			}
 		}
 	}

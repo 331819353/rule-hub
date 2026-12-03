@@ -33,6 +33,30 @@ func (cfg Config) ForDataset(id string) (Config, bool) {
 	return cfg, true
 }
 
+// APIParameterIDs returns the library parameters referenced by this dataset's
+// joined inputs and filters, once each in document order.
+func (dataset Dataset) APIParameterIDs() []string {
+	var ids []string
+	seen := make(map[string]bool)
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	for _, input := range dataset.APIInputParams {
+		for _, id := range input.ParameterIDs {
+			add(id)
+		}
+	}
+	for _, filter := range dataset.APIInputFilters {
+		for _, value := range filter.Values {
+			add(value.ParameterID)
+		}
+	}
+	return ids
+}
+
 // ForSourceRows preserves query conditions and uses the readable physical
 // columns of the registered table before any scene output rules are applied.
 func (cfg Config) ForSourceRows() Config {
@@ -99,10 +123,6 @@ func AgentConfigIssues(cfg Config) []Issue {
 			}
 		}
 		seenParams := make(map[string]bool, len(dataset.APIInputParams))
-		filteredInputs := make(map[string]bool, len(dataset.APIInputFilters))
-		for _, filter := range dataset.APIInputFilters {
-			filteredInputs[filter.Input] = true
-		}
 		for j, param := range dataset.APIInputParams {
 			paramPath := fmt.Sprintf("%s/apiInputParams/%d", path, j)
 			if param.Input == "" || param.Input != strings.TrimSpace(param.Input) {
@@ -111,14 +131,11 @@ func AgentConfigIssues(cfg Config) []Issue {
 			if seenParams[param.Input] {
 				issues = append(issues, issue(paramPath+"/input", "同一个可控参数只能配置一次"))
 			}
-			if filteredInputs[param.Input] {
-				issues = append(issues, issue(paramPath+"/input", "该可控参数已在入参过滤中配置，请二选一"))
-			}
 			// The input is described once: either a single parameter binds to it, or the
 			// dataset joins several parameters into one value.
 			for _, binding := range cfg.UnifiedParameterBindings {
 				for _, target := range binding.Bindings {
-					if target.APIInput == param.Input && (target.DatasetID == "" || target.DatasetID == dataset.DatasetID) {
+					if target.APIInput == param.Input && (target.DatasetID == dataset.DatasetID || target.DatasetID == "" && i == 0) {
 						issues = append(issues, issue(paramPath+"/input", "该可控参数已绑定统一参数，请从统一参数中移除后再拼接多个参数"))
 					}
 				}

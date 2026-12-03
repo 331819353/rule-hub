@@ -8,7 +8,7 @@ import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { arr, obj, str } from '@earendil-works/pi-schema'
 import {
   CandidateValidationError, CandidateValidationLimitError, ModelProviderRejectedError,
-  maxResultBytes, runWorkflow, type Workflow,
+  maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity,
 } from './agent-workflow.js'
 import {
   assertPublishedCalculationOutput, calculationPrompt, executeCalculation, executeVerifiedCalculation,
@@ -172,7 +172,9 @@ const agentProfiles = {
   },
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
-const requestMetadata = new WeakMap<AbortSignal, AgentScope & { requestId?: string; feedback?: string }>()
+const requestMetadata = new WeakMap<AbortSignal, AgentScope & {
+  requestId?: string; feedback?: string; onActivity?: (stage: WorkflowActivity) => void
+}>()
 
 function newSessionId() {
   return 'pi_' + randomBytes(32).toString('hex')
@@ -234,6 +236,23 @@ function respond(response: ServerResponse, status: number, data: unknown) {
   response.end(JSON.stringify(data))
 }
 
+// Start a negotiated stream only when the optimizer actually reports work.
+// Early configuration or request errors can still use their ordinary HTTP status.
+function writeActivity(response: ServerResponse, stage: WorkflowActivity) {
+  if (response.destroyed) return
+  if (!response.headersSent) response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' })
+  response.write(JSON.stringify({ type: 'data', data: { stage } }) + '\n')
+}
+
+// Conclude a live stream with its result or service error. Existing JSON clients
+// receive the same status and payload from the ordinary response path.
+function finishAgentRun(response: ServerResponse, status: number, data: object) {
+  if (response.destroyed) return
+  if (!response.headersSent) return respond(response, status, data)
+  const frame = status === 200 ? { type: 'complete', data } : { type: 'error', status, ...data }
+  response.end(JSON.stringify(frame) + '\n')
+}
+
 async function readInput(request: IncomingMessage) {
   const chunks: Buffer[] = []
   let length = 0
@@ -248,7 +267,7 @@ async function readInput(request: IncomingMessage) {
 }
 
 function runAgent<Parameters extends object, Result extends object>(
-  workflow: Omit<Workflow<Parameters, Result>, 'model' | 'streamFn' | 'requestId' | 'feedback' | 'agent' | 'sessionId' | 'workerSessionId' | 'onFinished'>,
+  workflow: Omit<Workflow<Parameters, Result>, 'model' | 'streamFn' | 'requestId' | 'feedback' | 'agent' | 'sessionId' | 'workerSessionId' | 'onActivity' | 'onFinished'>,
   requestSignal = workflow.signal,
 ) {
   if (!model) throw new ModelNotConfiguredError()
@@ -262,6 +281,7 @@ function runAgent<Parameters extends object, Result extends object>(
     sessionId: metadata.sessionId,
     requestId: metadata.requestId,
     feedback: metadata.feedback ?? memory?.feedback,
+    onActivity: metadata.onActivity,
     onFinished: memory?.record,
     // Workers and concurrent requests each own a fresh Agent transcript. A worker
     // also gets its own SDK session within the authenticated business session.
@@ -824,22 +844,24 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     const feedback = request.headers['x-rulehub-pi-feedback']
     requestMetadata.set(signal, {
       ...scope,
+      onActivity: operation === 'optimize' && request.headers.accept === 'application/x-ndjson'
+        ? stage => writeActivity(response, stage) : undefined,
       requestId: typeof requestId === 'string' && /^req-[A-Za-z0-9_-]{16}$/.test(requestId) ? requestId : undefined,
       feedback: typeof feedback === 'string' && Object.hasOwn(repairFeedback, feedback) ?
         repairFeedback[feedback as keyof typeof repairFeedback] : undefined,
     })
     const result = await handlers[operation](input, signal)
-    if (!response.destroyed) respond(response, 200, result)
+    finishAgentRun(response, 200, result)
   } catch (error) {
     if (response.destroyed) return
     if (deadline.aborted) {
-      respond(response, 504, { error: 'model_run_failed' })
+      finishAgentRun(response, 504, { error: 'model_run_failed' })
     } else if (error instanceof ModelNotConfiguredError) {
-      respond(response, 503, { error: 'model_not_configured' })
+      finishAgentRun(response, 503, { error: 'model_not_configured' })
     } else if (error instanceof ModelProviderRejectedError) {
-      respond(response, 502, { error: 'model_provider_rejected' })
+      finishAgentRun(response, 502, { error: 'model_provider_rejected' })
     } else {
-      respond(response, 502, { error: error instanceof CandidateValidationLimitError ? 'model_output_invalid' : 'model_run_failed' })
+      finishAgentRun(response, 502, { error: error instanceof CandidateValidationLimitError ? 'model_output_invalid' : 'model_run_failed' })
     }
   }
 }).listen(port, process.env.RULEHUB_PI_HOST || '127.0.0.1')

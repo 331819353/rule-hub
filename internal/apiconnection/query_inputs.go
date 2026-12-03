@@ -11,6 +11,7 @@ import (
 )
 
 var pointerEscapes = strings.NewReplacer("~0", "~", "~1", "/")
+var pointerEncoding = strings.NewReplacer("~", "~0", "/", "~1")
 var validEscapes = strings.NewReplacer("~0", "", "~1", "")
 
 // Each pointer starts at a query key. Further segments address its decoded JSON value.
@@ -20,13 +21,6 @@ func queryInputParts(path string) []string {
 		parts[i] = pointerEscapes.Replace(part)
 	}
 	return parts
-}
-
-// ControlsQueryKey reports whether a unified parameter can change this URL parameter.
-// Every non-reserved key is controllable: the console lists all fixed query parameters
-// and the author decides what to bind, so no declaration narrows the set.
-func (cfg Config) ControlsQueryKey(key string) bool {
-	return key != "" && !IsReservedQueryKey(key)
 }
 
 func validateQueryInputs(cfg Config) error {
@@ -76,8 +70,7 @@ func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []
 }
 
 // bindablePaths combines the supplied inputs with any saved legacy declaration. A
-// supplied position must exist in the fixed query, which admits every non-reserved
-// parameter but still rejects paging cursors and unknown keys.
+// new position must exist in the fixed query, regardless of the name of its root key.
 func bindablePaths(cfg Config, fixed string, inputs map[string]any) ([]string, error) {
 	paths := slices.Clone(cfg.QueryInputs)
 	for path := range inputs {

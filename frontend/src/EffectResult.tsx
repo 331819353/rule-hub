@@ -1,6 +1,6 @@
 import { FileText, Table2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { admin, adminTopicPreview, textValue, type JsonObject } from './api'
+import { admin, adminPreviewStream, APIError, textValue, type JsonObject } from './api'
 import { makeParams, ResultsTable, type PreviewSection } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { type ParameterAsset } from './parameterAssetConfig'
@@ -31,7 +31,8 @@ type PreviewResponse = {
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   sample: PreviewSection
-  sampleKind?: 'processed' | 'source'
+  sampleKind?: 'processed' | 'source' | 'grouped'
+  groupResult?: { sourceRowCount: number; keptRowCount: number; groupCount: number }
   rowResult?: RowResult
   sampleCount: number
   truncated: boolean
@@ -68,13 +69,14 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   })}</div>
 }
 
-export function DatasetRulePreview({ path, csrf, input, datasetId, name, view }: {
+export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, onStaleOptimization }: {
   path: string
   csrf: string
   input: string
   datasetId?: string
   name: string
   view: RulePreviewView
+  onStaleOptimization: () => boolean
 }) {
   const [response, setResponse] = useState<{ key: string; data: PreviewResponse } | { key: string; error: unknown }>()
   const previewInput = useMemo(() => JSON.parse(input), [input])
@@ -92,19 +94,25 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view }:
         }), signal)
         if (!signal.aborted) setResponse({ key: requestKey, data })
       } catch (error) {
-        if (!signal.aborted) setResponse({ key: requestKey, error })
+        if (signal.aborted) return
+        // Only stale cards can be refreshed. Conflicts and permission errors
+        // keep their own message and do not start a polishing request.
+        if (previewInput.optimization && error instanceof APIError && error.body.field === '/optimization' &&
+          error.body.details?.reason === 'STALE_RULE_OPTIMIZATION' && onStaleOptimization()) return
+        setResponse({ key: requestKey, error })
       }
     }
     void request()
     return () => controller.abort()
-  }, [path, csrf, previewInput, datasetId, requestKey, alreadyRendered])
+  }, [path, csrf, previewInput, datasetId, requestKey, alreadyRendered, onStaleOptimization])
 
   if (response?.key !== requestKey) return <Loading label="效果预览渲染中" />
   if ('error' in response) return <PreviewProcessingNotice error={response.error} fallback="当前没有可展示的效果预览。" />
   const data = response.data
   return <>
     <div className="preview-summary spaced" role="status">
-      <span>{data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
+      <span>{data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
+      {data.groupResult && <span>{data.groupResult.groupCount} 个分组</span>}
       {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
       {data.truncated && <Badge>还有样本</Badge>}
     </div>
@@ -114,22 +122,22 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view }:
 }
 
 function RuleDatasetResult({ data, name, view }: { data: PreviewResponse; name: string; view: RulePreviewView }) {
-  const { preview, rowResult } = data
+  const { preview, rowResult, groupResult } = data
   if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view={view} />
   if (view === 'data') {
-    if (!data.sampleCount) return <Empty>{rowResult?.droppedRowCount
+    if (!data.sampleCount) return <Empty>{rowResult?.droppedRowCount || groupResult?.sourceRowCount
       ? '本次样本经规则处理后没有保留记录。' : '当前参数下没有匹配数据。'}</Empty>
     return <div className="rule-preview-result">
-      <p className="muted">{data.sampleKind === 'processed' ? '规则处理后的样本' : '来源数据样本'}</p>
+      <p className="muted">{groupResult ? '分组汇总' : data.sampleKind === 'processed' ? '规则处理后的样本' : '来源数据样本'}</p>
       <ResultsTable section={data.sample} label={name + '的预览样本'} />
     </div>
   }
-  if (!(rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
+  if (!(groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
   const summary = unwrittenRowSummary(data)
   if (summary) return <p>{summary}</p>
   if (!preview) return <Empty>本次只取得数据样本，暂无可展示的规则结论。</Empty>
   return <>
-    {!rowResult && <p className="muted">基于来源样本的观察</p>}
+    {!rowResult && !groupResult && <p className="muted">基于来源样本的观察</p>}
     <EffectContent effect={preview} showTitle={preview.title !== name}>
       {!rowResult && Boolean(preview.sampleRows?.length) && <small>依据样本行 {preview.sampleRows.join('、')}</small>}
     </EffectContent>
@@ -290,7 +298,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
       debounceSearch.current = false
       let retained: TopicPreviewResponse | undefined
       try {
-        const data = await withPreviewConnectionRecovery(() => adminTopicPreview<TopicPreviewResponse>(path + '/effect-preview', {
+        const data = await withPreviewConnectionRecovery(() => adminPreviewStream<TopicPreviewResponse>(path + '/effect-preview', {
           method: 'POST', csrf, body: JSON.parse(body), signal, editorId,
         }, partial => {
           if (signal.aborted) return
