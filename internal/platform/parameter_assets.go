@@ -2,9 +2,12 @@ package platform
 
 import (
 	"cmp"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
+
+	"rulehub/internal/engine"
 )
 
 type parameterAsset struct {
@@ -41,6 +44,8 @@ func (s *Server) parameterAssets(rq *request, parts []string) (any, int, error) 
 		return createParameterAsset(rq)
 	case len(parts) == 2 && method == http.MethodPut:
 		return updateParameterAsset(rq, parts[1])
+	case len(parts) == 2 && method == http.MethodDelete:
+		return deleteParameterAsset(rq, parts[1])
 	default:
 		return nil, 0, missing()
 	}
@@ -92,14 +97,60 @@ func createParameterAsset(rq *request) (any, int, error) {
 	return asset, http.StatusCreated, nil
 }
 
+// parameterAssetReferences lists the objects that name a parameter, so edits and
+// deletions can explain their impact instead of breaking a published contract.
+func parameterAssetReferences(rq *request, id string) []body {
+	var references []body
+	record := func(kind, code string, versions ...int) {
+		entry := body{"kind": kind, "code": code}
+		if len(versions) > 0 {
+			entry["versions"] = versions
+		}
+		references = append(references, entry)
+	}
+	for code, unit := range rq.tenant.Resources["scenes"] {
+		if unit.DeletedAt != nil {
+			continue
+		}
+		if sceneReferencesParameter(unit.Config, id) {
+			record("scenes", code)
+		}
+	}
+	for code, resource := range rq.tenant.Resources["topics"] {
+		if resource.DeletedAt != nil {
+			continue
+		}
+		var topic topicConfig
+		if json.Unmarshal(resource.Config, &topic) != nil {
+			if mentionsParameter(resource.Config, id) {
+				record("topics", code)
+			}
+			continue
+		}
+		if slices.ContainsFunc(topic.SearchParameters, func(p topicSearchParameter) bool { return p.ParameterID == id }) ||
+			slices.ContainsFunc(topic.UnifiedSearchParameters, func(p topicUnifiedParameter) bool { return p.ParameterID == id }) {
+			record("topics", code)
+		}
+	}
+	for code := range rq.tenant.Resources[ruleConfigurations] {
+		if versions := ruleConfigurationVersionsReferencingParameter(rq, code, id); len(versions) > 0 {
+			record(ruleConfigurations, code, versions...)
+		}
+	}
+	return references
+}
+
 func updateParameterAsset(rq *request, id string) (any, int, error) {
 	asset, exists := rq.tenant.ParameterAssets[id]
 	if !exists || rq.ownerMode && !rq.admin() && !rq.owns(asset.OwnerID) {
 		return nil, 0, missing()
 	}
 	var input struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
+		Code        *string `json:"code"`
+		Name        string  `json:"name"`
+		Description string  `json:"description"`
+		Type        *string `json:"type"`
+		Shape       *string `json:"shape"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -108,8 +159,97 @@ func updateParameterAsset(rq *request, id string) (any, int, error) {
 	if name == "" {
 		return nil, 0, invalid("请输入参数名称", "/name")
 	}
-	asset.Name, asset.Description = name, strings.TrimSpace(input.Description)
-	rq.tenant.ParameterAssets[id] = asset
+	updated := asset
+	// The code names the caller-facing input, so it stays editable; the record
+	// identity is the parameter id, which edits never change.
+	if input.Code != nil {
+		code := strings.TrimSpace(*input.Code)
+		if !codePattern.MatchString(code) {
+			return nil, 0, invalid("参数编码须由字母、数字、下划线或连字符组成，且以字母或数字开头，最长 64 个字符", "/code")
+		}
+		for otherID, existing := range rq.tenant.ParameterAssets {
+			if otherID != id && existing.Code == code {
+				return nil, 0, issue(http.StatusConflict, "PARAMETER_CODE_CONFLICT", "已存在该参数编码", "/code")
+			}
+		}
+		updated.Code = code
+	}
+	if input.Type != nil {
+		if !slices.Contains([]string{"string", "date", "timestamp", "integer", "decimal", "boolean"}, *input.Type) {
+			return nil, 0, invalid("请选择有效的参数类型", "/type")
+		}
+		updated.Type = *input.Type
+	}
+	if input.Shape != nil {
+		shape := *input.Shape
+		if shape == "scalar" {
+			shape = ""
+		}
+		switch shape {
+		case "", "list", "range":
+		default:
+			return nil, 0, invalid("请选择单值、清单或区间", "/shape")
+		}
+		if shape == "range" && !rangeParameterType(updated.Type) {
+			return nil, 0, invalid("区间参数须使用日期、时间戳或数值类型", "/shape")
+		}
+		updated.Shape = shape
+	}
+	if updated.Shape == "range" && !rangeParameterType(updated.Type) {
+		return nil, 0, invalid("区间参数须使用日期、时间戳或数值类型", "/shape")
+	}
+	updated.Name, updated.Description = name, strings.TrimSpace(input.Description)
+	rq.tenant.ParameterAssets[id] = updated
 	rq.audit("parameter_asset.update", id)
-	return asset, http.StatusOK, nil
+	return updated, http.StatusOK, nil
+}
+
+func deleteParameterAsset(rq *request, id string) (any, int, error) {
+	asset, exists := rq.tenant.ParameterAssets[id]
+	if !exists || rq.ownerMode && !rq.admin() && !rq.owns(asset.OwnerID) {
+		return nil, 0, missing()
+	}
+	if references := parameterAssetReferences(rq, id); len(references) > 0 {
+		problem := issue(http.StatusConflict, "DEPENDENCY_CONFLICT", "仍有分析单元、主题或规则配置使用此参数，请先处理引用", "")
+		problem.Details = body{"dependents": references}
+		return nil, 0, problem
+	}
+	delete(rq.tenant.ParameterAssets, id)
+	rq.audit("parameter_asset.delete", id)
+	return body{"parameterId": id}, http.StatusOK, nil
+}
+
+// sceneReferencesParameter looks for a unified parameter binding. Config decoding
+// is strict, so a unit saved by a newer platform build can carry fields this
+// build does not know; the raw text is then used instead of assuming no reference.
+func sceneReferencesParameter(raw json.RawMessage, id string) bool {
+	config, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return mentionsParameter(raw, id)
+	}
+	return slices.ContainsFunc(config.UnifiedParameterBindings, func(binding engine.UnifiedParameterBinding) bool {
+		return binding.ParameterID == id
+	})
+}
+
+func mentionsParameter(raw json.RawMessage, id string) bool {
+	return len(raw) > 0 && strings.Contains(string(raw), `"`+id+`"`)
+}
+
+// ruleConfigurationVersionsReferencingParameter reports which published versions
+// embed a parameter id. A released contract cannot silently lose an input, so the
+// versions are named in the conflict details.
+func ruleConfigurationVersionsReferencingParameter(rq *request, code, id string) []int {
+	unit, ok := rq.tenant.Resources[ruleConfigurations][code]
+	if !ok || unit.DeletedAt != nil {
+		return nil
+	}
+	var versions []int
+	for number, released := range unit.Versions {
+		if released != nil && mentionsParameter(released.Config, id) {
+			versions = append(versions, number)
+		}
+	}
+	slices.Sort(versions)
+	return versions
 }

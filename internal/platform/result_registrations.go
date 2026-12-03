@@ -49,6 +49,10 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 		return s.registerLocalResult(rq)
 	case len(parts) == 2 && parts[1] == "catalog" && rq.r.Method == http.MethodGet:
 		return s.localResultCatalog(rq)
+	case len(parts) == 2 && parts[1] == "discover" && rq.r.Method == http.MethodGet:
+		return s.discoverSourceResult(rq, rq.r.URL.Query().Get("sourceId"))
+	case len(parts) == 2 && parts[1] == "auto" && rq.r.Method == http.MethodPost:
+		return s.autoRegisterLocalResult(rq)
 	}
 	if len(parts) < 2 {
 		return nil, 0, missing()
@@ -68,13 +72,22 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 	return nil, 0, missing()
 }
 
+// organizationList keeps the response an array for tenant-only results. A nil
+// slice marshals to null, and clients render and join the list directly.
+func organizationList(organizations []string) []string {
+	if organizations == nil {
+		return []string{}
+	}
+	return organizations
+}
+
 func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration) body {
 	source := t.Sources[entry.Table.SourceID]
 	view := body{
 		"tableId": entry.Table.ID, "sourceId": entry.Table.SourceID, "sourceName": source.Name,
 		"name": entry.Table.Name, "schema": entry.Relation.Schema, "table": entry.Relation.Table,
 		"fields": entry.Table.Fields, "sortKeyFieldIds": entry.Table.SortKeyFieldIDs, "organizationFieldId": entry.Table.OrganizationFieldID,
-		"organizationIds": entry.Organizations, "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
+		"organizationIds": organizationList(entry.Organizations), "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
 	}
 	if entry.API != nil {
 		view["api"] = entry.API
@@ -379,7 +392,9 @@ func (s *Server) validateLocalResultAtPublish(rq *request, raw []byte) error {
 	if slices.ContainsFunc(datasets, func(dataset engine.Dataset) bool {
 		return rq.tenant.ResultRegistrations[dataset.TableID].API != nil
 	}) {
-		timeout = 8 * time.Second
+		// Interfaces aggregate on the business side and can take tens of seconds;
+		// a database-sized budget reported healthy sources as unavailable.
+		timeout = apiResultTimeout
 	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), timeout)
 	defer cancel()

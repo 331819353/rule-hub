@@ -196,10 +196,12 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   await test.step('逐类配置原值和文本按值映射，保存后刷新', async () => {
     await page.getByRole('link', { name: '统一参数', exact: true }).click()
     for (const asset of assets) {
-      await page.getByRole('combobox', { name: '添加统一参数', exact: true }).selectOption(asset.id)
+      // Each dataset card carries its own picker; adding a parameter immediately
+      // creates the first link, so the association is edited in place.
+      await page.getByRole('combobox', { name: 'postgresql events 添加统一参数', exact: true }).selectOption(asset.id)
       const group = page.getByRole('group', { name: `${asset.name}（${asset.code}）`, exact: true })
       for (const [index, field] of asset.fields.entries()) {
-        await group.getByRole('button', { name: '添加字段关联', exact: true }).click()
+        if (index > 0) await group.getByRole('button', { name: '添加字段关联', exact: true }).click()
         const binding = panel(page, asset, index)
         await binding.getByRole('combobox', { name: '结果表字段', exact: true }).selectOption(fixture.fields[field])
         if (asset.operator) {

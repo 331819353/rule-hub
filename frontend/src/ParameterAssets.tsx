@@ -1,9 +1,9 @@
-import { Pencil, Plus } from 'lucide-react'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { admin, collect, recordPath } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { parameterShapes, parameterTypeLabel, parameterTypes, rangeParameterTypes, type ParameterAsset, type ParameterShape, type ParameterType } from './parameterAssetConfig'
-import { Button, Card, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 const blankParameter = { name: '', code: '', description: '', type: 'string' as ParameterType, shape: undefined as ParameterShape | undefined }
 
@@ -38,7 +38,8 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
     const details = { name: form.name.trim(), description: form.description.trim() }
     try {
       const parameter = await admin<ParameterAsset>(current ? (current.scope ? recordPath(current.scope) + '/parameter-assets' : path) + '/' + encodeURIComponent(current.parameterId) : path, {
-        method: current ? 'PUT' : 'POST', csrf, body: current ? details : { ...details, code: form.code.trim(), type: form.type, shape: form.shape },
+        method: current ? 'PUT' : 'POST', csrf,
+        body: { ...details, code: form.code.trim(), type: form.type, shape: form.shape },
       })
       dialog.current?.close()
       setFeedback('已保存「' + parameter.name + '」。')
@@ -63,6 +64,8 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
         <tbody>{visible.map(item => <tr key={(item.scope ?? base) + '/' + item.parameterId}>
           <th scope="row" className="management-description">{item.name}</th><td className="management-description"><code>{item.code}</code></td><td>{parameterTypeLabel(item)}</td><td className="management-description">{item.description || '—'}</td>
           {canManage && <td><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
+            <DeleteParameter item={item} path={item.scope ? recordPath(item.scope) : base} csrf={csrf} disabled={busy}
+              onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload() }} />
             {canTransfer && <OwnerTransfer base={item.scope ? recordPath(item.scope) : base} kind="parameter-assets"
               code={item.parameterId} ownerId={item.ownerId} csrf={csrf} compact onTransfer={result.reload} />}
           </div></td>}
@@ -73,21 +76,22 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       <form className="fields" aria-busy={busy} onSubmit={event => void save(event)}>
         <h2 id={headingId}>{current ? '编辑参数' : '新增参数'}</h2>
         <ErrorNotice error={error} />
+        {current && <p className="field-hint">修改编码、类型或入参形态会影响已引用此参数的调用方，已发布版本不会自动更新。</p>}
         <div className="field-grid management-pair">
           <TextInput label="名称" required value={form.name} readOnly={busy}
             onChange={event => setForm({ ...form, name: event.target.value })} />
           <TextInput label="编码" required value={form.code} maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"
-            readOnly={busy || !!current} hint="编码用于主题的调用入参。创建后固定。"
+            readOnly={busy} hint="编码是主题的调用入参名，修改后调用方需使用新编码。"
             onChange={event => setForm({ ...form, code: event.target.value })} />
         </div>
         <div className="field-grid management-pair">
-          <Select label="类型" disabled={busy || !!current} value={form.type} onChange={event => {
+          <Select label="类型" disabled={busy} value={form.type} onChange={event => {
             const type = event.target.value as ParameterType
             setForm({ ...form, type, shape: form.shape === 'range' && !rangeParameterTypes.includes(type) ? undefined : form.shape })
           }}>
             {Object.entries(parameterTypes).map(([type, name]) => <option key={type} value={type}>{name}</option>)}
           </Select>
-          <Select label="入参形态" disabled={busy || !!current} value={form.shape ?? 'scalar'}
+          <Select label="入参形态" disabled={busy} value={form.shape ?? 'scalar'}
             onChange={event => setForm({ ...form, shape: event.target.value as ParameterShape })}>
             {Object.entries(parameterShapes).map(([shape, name]) => <option key={shape} value={shape}
               disabled={shape === 'range' && !rangeParameterTypes.includes(form.type)}>{name}</option>)}
@@ -102,4 +106,16 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       </form>
     </dialog>}
   </>
+}
+
+function DeleteParameter({ item, path, csrf, disabled, onDelete }: {
+  item: ParameterAsset; path: string; csrf: string; disabled?: boolean; onDelete: () => void
+}) {
+  return <ConfirmAction compact danger disabled={disabled}
+    title={'删除参数「' + item.name + '」'} label={'删除参数 ' + item.name}
+    description="被分析单元、主题或已发布规则配置使用的参数无法删除；请先解除引用。删除后编码可被重新使用。"
+    confirmLabel="删除" pendingLabel="正在删除…"
+    action={async () => { await admin(path + '/parameter-assets/' + encodeURIComponent(item.parameterId), { method: 'DELETE', csrf }); onDelete() }}>
+    <Trash2 size={15} />删除
+  </ConfirmAction>
 }

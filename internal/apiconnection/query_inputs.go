@@ -22,8 +22,16 @@ func queryInputParts(path string) []string {
 	return parts
 }
 
-// ControlsQueryKey reports whether a binding can change any part of this URL parameter.
+// ControlsQueryKey reports whether a unified parameter can change this URL parameter.
+// Fixed parameters are bindable by default, so every non-reserved key is controllable
+// unless an explicit declaration narrows the writable set.
 func (cfg Config) ControlsQueryKey(key string) bool {
+	if key == "" || IsReservedQueryKey(key) {
+		return false
+	}
+	if len(cfg.QueryInputs) == 0 {
+		return true
+	}
 	for _, path := range cfg.QueryInputs {
 		name, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 		if pointerEscapes.Replace(name) == key {
@@ -61,7 +69,8 @@ func validateQueryInputs(cfg Config) error {
 }
 
 // NormalizeSourceCredentials checks a draft or edited connection against its fixed query.
-// An edit that retains the saved query can retain older inputs without a default.
+// Every fixed parameter is bindable by default, so the saved query only has to contain
+// the key each declared position starts from.
 func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []string) (Credentials, error) {
 	credentials, err := NormalizeCredentials(cfg, credentials)
 	if err != nil || len(cfg.QueryInputs) == 0 {
@@ -74,6 +83,30 @@ func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []
 		}
 	}
 	return credentials, nil
+}
+
+// bindablePaths combines declared positions with the supplied inputs. A supplied
+// position must be writable, which admits every non-reserved fixed parameter but
+// still rejects paging cursors and unknown keys.
+func bindablePaths(cfg Config, fixed string, inputs map[string]any) ([]string, error) {
+	if len(inputs) == 0 {
+		return cfg.QueryInputs, nil
+	}
+	paths := slices.Clone(cfg.QueryInputs)
+	scope := cfg.SelectableQueryInputs(fixed)
+	for path := range inputs {
+		if slices.Contains(paths, path) {
+			continue
+		}
+		if !slices.Contains(scope, path) {
+			if parts := queryInputParts(path); len(parts) != 0 && IsReservedQueryKey(parts[0]) {
+				return nil, invalid("/apiInput", "分页游标与接口标识参数由平台管理，不能绑定统一参数")
+			}
+			return nil, invalid("/apiInput", "固定查询参数中找不到可控位置 "+path)
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 func queryDocument(values []string) (any, bool) {

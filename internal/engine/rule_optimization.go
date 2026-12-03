@@ -37,6 +37,64 @@ func (result RuleOptimization) InheritDatasetScopes(logic, style []AgentRule) bo
 	return checkRuleOptimization(result, logic, style, true)
 }
 
+// ResolveDatasetScopes keeps the scope a card explicitly proposes when it only
+// narrows the scope its source drafts already applied to, and falls back to the
+// source draft otherwise. An inference may drop a dataset but never add one the
+// author did not bind.
+func (result *RuleOptimization) ResolveDatasetScopes(allowed []string, logic, style []AgentRule) bool {
+	proposed := make(map[*RuleCard]RuleDatasetScope)
+	for _, cards := range [][]RuleCard{result.LogicCards, result.StyleCards} {
+		for i := range cards {
+			proposed[&cards[i]] = cards[i].RuleDatasetScope
+		}
+	}
+	// Inheriting also runs the coverage and grouping checks this depends on.
+	if !result.InheritDatasetScopes(logic, style) {
+		return false
+	}
+	sources := make(map[string]AgentRule, len(logic)+len(style))
+	for _, rule := range append(slices.Clone(logic), style...) {
+		sources[rule.RuleID] = rule
+	}
+	known := func(ids []string) bool {
+		return !slices.ContainsFunc(ids, func(id string) bool { return !slices.Contains(allowed, id) })
+	}
+	for _, cards := range [][]RuleCard{result.LogicCards, result.StyleCards} {
+		for i := range cards {
+			card := &cards[i]
+			inferred := proposed[card]
+			bound, excluded := inferred.BoundDatasetIDs(), inferred.ExcludedDatasetIDs
+			if len(bound)+len(excluded) == 0 || !known(bound) || !known(excluded) ||
+				!scopeWithin(inferred, sources[card.SourceRuleIDs[0]].RuleDatasetScope) {
+				continue
+			}
+			card.RuleDatasetScope = inferred
+		}
+	}
+	return true
+}
+
+// scopeWithin reports whether applying a narrower scope can only drop datasets
+// the author's own scope already applied to.
+func scopeWithin(narrow, wide RuleDatasetScope) bool {
+	bound, wideBound := narrow.BoundDatasetIDs(), wide.BoundDatasetIDs()
+	for _, id := range bound {
+		if slices.Contains(wide.ExcludedDatasetIDs, id) {
+			return false
+		}
+		// An unbound draft already applies everywhere, so dropping is narrowing.
+		if len(wideBound) > 0 && !slices.Contains(wideBound, id) {
+			return false
+		}
+	}
+	for _, id := range narrow.ExcludedDatasetIDs {
+		if len(wideBound) > 0 && !slices.Contains(wideBound, id) {
+			return false
+		}
+	}
+	return true
+}
+
 func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, inheritScope bool) bool {
 	if result.LogicCards == nil || result.StyleCards == nil || result.Changes == nil || result.Conflicts == nil ||
 		len(result.Summary) > 12000 || result.Summary != "" && strings.TrimSpace(result.Summary) == "" ||

@@ -46,6 +46,9 @@ func (cfg Config) ForSourceRows() Config {
 
 const maxAnalysisMarkdownBytes = 256 << 10
 
+// maxDatasetNameRunes bounds the dataset alias the console lets an author edit.
+const maxDatasetNameRunes = 40
+
 func AgentConfigIssues(cfg Config) []Issue {
 	var issues []Issue
 	if len(cfg.AnalysisMarkdown) > maxAnalysisMarkdownBytes {
@@ -66,6 +69,34 @@ func AgentConfigIssues(cfg Config) []Issue {
 		}
 		if !configuredID(dataset.TableID) {
 			issues = append(issues, issue(path+"/tableId", "请选择结果表"))
+		}
+		if dataset.Name != strings.TrimSpace(dataset.Name) || len([]rune(dataset.Name)) > maxDatasetNameRunes {
+			issues = append(issues, issue(path+"/name", fmt.Sprintf("数据集别名须无首尾空白，最多 %d 个字符", maxDatasetNameRunes)))
+		}
+		seenFilters := make(map[string]bool, len(dataset.APIInputFilters))
+		for j, filter := range dataset.APIInputFilters {
+			filterPath := fmt.Sprintf("%s/apiInputFilters/%d", path, j)
+			if filter.Input == "" || filter.Input != strings.TrimSpace(filter.Input) {
+				issues = append(issues, issue(filterPath+"/input", "请选择要过滤的 API 入参"))
+			}
+			if seenFilters[filter.Input] {
+				issues = append(issues, issue(filterPath+"/input", "同一个 API 入参只能配置一次过滤"))
+			}
+			seenFilters[filter.Input] = true
+			if len(filter.Values) == 0 {
+				issues = append(issues, issue(filterPath+"/values", "请至少填写一个固定值或选择参数"))
+			}
+			for k, value := range filter.Values {
+				valuePath := fmt.Sprintf("%s/values/%d", filterPath, k)
+				switch {
+				case value.Fixed != "" && value.ParameterID != "":
+					issues = append(issues, issue(valuePath, "固定值或参数只能二选一"))
+				case value.Fixed == "" && value.ParameterID == "":
+					issues = append(issues, issue(valuePath, "请填写固定值或选择参数"))
+				case value.ParameterID == "" && value.Fixed != strings.TrimSpace(value.Fixed):
+					issues = append(issues, issue(valuePath+"/fixed", "固定值须无首尾空白"))
+				}
+			}
 		}
 	}
 	ruleIDs := make(map[string]bool, len(cfg.LogicRules)+len(cfg.StyleRules)+len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules))

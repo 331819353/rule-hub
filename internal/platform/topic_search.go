@@ -238,7 +238,7 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 				if p.ParameterID == "" || b.TimeZone != "" || seenInputs[inputKey] {
 					return badConfig(bindingPath, "同一数据集的 API 入参只能由一个统一参数绑定一次")
 				}
-				if err := validateAPIInputBinding(rq.tenant, table.Table, b.unitBinding(), bindingPath); err != nil {
+				if err := validateAPIInputBinding(s, rq, table.Table, b.unitBinding(), bindingPath); err != nil {
 					return err
 				}
 				seenInputs[inputKey] = true
@@ -524,7 +524,7 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 			}
 			selected, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.reference(), b.DatasetID)
 			if b.APIInput != "" {
-				if err == nil && permitsAPIInput(rq.tenant, table, b.APIInput) {
+				if err == nil && permitsAPIInput(s, rq, table, b.APIInput) {
 					bindings = append(bindings, body{"name": p.Name, "datasetId": b.DatasetID, "apiInput": b.APIInput})
 				}
 				continue

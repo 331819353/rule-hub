@@ -247,12 +247,23 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 				return issue(http.StatusConflict, "CONFIGURATION_UNAVAILABLE", "数据集的数据源已停用", field)
 			}
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
+			// An interface source receives its filters as request inputs, so a fixed
+			// predicate here could never reach the upstream rows.
+			if selected.DataScope.FixedFilter != nil && isAPIResultTable(binding) {
+				scopeField := "/config/dataScope/fixedFilter"
+				if len(cfg.Datasets) > 0 {
+					scopeField = fmt.Sprintf("/config/datasets/%d/filter", i)
+				}
+				issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION",
+					Message: "接口数据源的数据集不支持筛选条件，请改用关联 API 入参", Field: scopeField})
+			}
 			for _, problem := range engine.Validate(selected, binding.Table) {
 				if suffix, ok := strings.CutPrefix(problem.Field, "/config/dataScope/fixedFilter"); len(cfg.Datasets) > 0 && ok {
 					problem.Field = fmt.Sprintf("/config/datasets/%d/filter%s", i, suffix)
 				}
 				issues = append(issues, problem)
 			}
+			issues = append(issues, s.datasetAPIInputFilterIssues(rq, dataset, binding, i)...)
 		}
 	}
 	if len(issues) == 0 {
@@ -261,6 +272,36 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 	p := badConfig("/config", "分析单元配置有待修复的问题")
 	p.Issues = issues
 	return p
+}
+
+// datasetAPIInputFilterIssues checks the request inputs an interface dataset always
+// sends. Positions and parameters are resolved against the live source and tenant so
+// a renamed credential or a removed parameter cannot silently drop the narrowing.
+func (s *Server) datasetAPIInputFilterIssues(rq *request, dataset engine.Dataset, binding registeredTable, index int) []engine.Issue {
+	if len(dataset.APIInputFilters) == 0 {
+		return nil
+	}
+	base := fmt.Sprintf("/config/datasets/%d/apiInputFilters", index)
+	if !isAPIResultTable(binding) {
+		return []engine.Issue{{Code: "INVALID_CONFIGURATION", Message: "只有接口数据源的数据集可以配置入参过滤，其他数据集请使用筛选条件", Field: base}}
+	}
+	scope := rq.queryInputScope(s, binding.Table.SourceID)
+	var issues []engine.Issue
+	for j, filter := range dataset.APIInputFilters {
+		path := fmt.Sprintf("%s/%d", base, j)
+		if !slices.Contains(scope, filter.Input) {
+			issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: "请选择该数据源固定查询参数中的入参位置", Field: path + "/input"})
+		}
+		for k, value := range filter.Values {
+			if value.ParameterID == "" {
+				continue
+			}
+			if _, exists := rq.tenant.ParameterAssets[value.ParameterID]; !exists {
+				issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: "请选择参数管理中可用的参数", Field: fmt.Sprintf("%s/values/%d/parameterId", path, k)})
+			}
+		}
+	}
+	return issues
 }
 
 // sceneFieldValues reads the requested field only within the member's row scope.

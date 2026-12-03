@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"rulehub/internal/apiconnection"
 	"rulehub/internal/engine"
 )
 
@@ -450,5 +451,48 @@ func TestScenePreviewSourceRowsRetainFiltersAndGrantsBeforeRules(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestAPIResultTableRejectsFieldBindings(t *testing.T) {
+	field := engine.Field{ID: "amount", Type: "decimal"}
+	table := engine.Table{ID: "tbl_api", SourceID: "src_api", Kind: "apiResult", Fields: []engine.Field{field}}
+	server := &Server{}
+	tenant := &tenantState{
+		ParameterAssets: map[string]parameterAsset{"param_amount": {ID: "param_amount", Code: "amount", Type: "decimal"}},
+		Sources:         map[string]sourceRegistration{"src_api": {ID: "src_api", Name: "接口"}},
+		ResultRegistrations: map[string]resultRegistration{"tbl_api": {
+			Table: table, API: &apiconnection.ResultEndpoint{RecordsPath: "$.rows"},
+		}},
+		MemberGrants: map[string]map[string]grant{"analyst": {"tbl_api": {Usable: []string{field.ID}}}},
+	}
+	rq := &request{tenant: tenant, account: session{user: "analyst"}}
+	cfg, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[{"datasetId":"api","tableId":"tbl_api"}],
+		"unifiedParameterBindings":[{"parameterId":"param_amount","bindings":[
+			{"datasetId":"api","fieldId":"amount","operator":"eq","transform":"identity"}
+		]}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An interface source receives filters as request inputs, so a field binding
+	// would silently narrow nothing upstream.
+	err = server.validateUnitParameterBindings(rq, cfg)
+	if err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/0/bindings/0/apiInput" {
+		t.Fatalf("an interface dataset accepts only query-input bindings, got %v", err)
+	}
+}
+
+func TestAPIResultTableIsDetectedForFilterRules(t *testing.T) {
+	api := resultRegistration{API: &apiconnection.ResultEndpoint{RecordsPath: "$.rows"}}
+	if !isAPIResultTable(registeredTable{Registration: &api}) {
+		t.Fatal("a registration with an interface endpoint is an API result table")
+	}
+	if isAPIResultTable(registeredTable{Registration: &resultRegistration{}}) {
+		t.Fatal("a relational registration is not an API result table")
+	}
+	if isAPIResultTable(registeredTable{}) {
+		t.Fatal("an unregistered physical table is not an API result table")
 	}
 }

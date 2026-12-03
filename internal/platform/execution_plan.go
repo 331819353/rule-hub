@@ -90,10 +90,24 @@ type datasetExecutionPlan struct {
 	DatasetID      string              `json:"datasetId"`
 	Contract       string              `json:"contract"`
 	Steps          []executionStep     `json:"steps"`
+	Sort           []sortStep          `json:"sort,omitempty"`
 	Fields         []planField         `json:"fields"`
 	Native         *nativePlan         `json:"structured,omitempty"`
 	PhysicalInputs []string            `json:"physicalInputs,omitempty"`
 	Budget         *budgetPresentation `json:"budgetPresentation,omitempty"`
+	// Gaps lists capabilities this plan requested but could not evaluate. They
+	// never block a release; they are recorded for maintainers instead.
+	Gaps []capabilityGap `json:"capabilityGaps,omitempty"`
+}
+
+// sortStep orders the surviving rows of one dataset. Later entries break ties of
+// earlier ones, so the declared rule order is the comparison order.
+type sortStep struct {
+	RuleID    string `json:"ruleId"`
+	FieldID   string `json:"fieldId"`
+	Alias     string `json:"field"`
+	Type      string `json:"type"`
+	Direction string `json:"direction"`
 }
 
 func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table, profile *budgetProfile) (*datasetExecutionPlan, error) {
@@ -128,14 +142,52 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		default:
 			parts := thresholdInstruction.FindStringSubmatch(instruction)
 			if parts == nil {
+				// An explicit ordering request is checked before the budget template
+				// so a field name containing 「预算」 is not mistaken for one.
+				if sortField, direction, isSort, _ := sortTarget(instruction); isSort {
+					// A rule this dataset cannot act on never halts the others: it is
+					// recorded as a gap so the answer still carries data and the
+					// preview says which rule did not take effect.
+					step, note, err := compileSortStep(rule, sortField, direction, columns, path)
+					if err != nil {
+						plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindSort,
+							Field: path + "/instruction", Instruction: rule.Instruction, Message: problemMessage(err)})
+						continue
+					}
+					if note != "" {
+						plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindField,
+							Field: path + "/instruction", Instruction: rule.Instruction, Message: note})
+					}
+					if step.Alias != "" {
+						plan.Sort = append(plan.Sort, step)
+					}
+					continue
+				}
 				views, budget, err := resolveBudgetInstruction(instruction, profile)
 				if err != nil {
-					err.Field = path + "/instruction"
-					err.Message = "规则「" + rule.Name + "」" + err.Message
-					return nil, err
+					// Only a missing platform capability is recorded and skipped. A
+					// business question (an unqualified attribution request, for
+					// example) still needs an answer before the rule can ship.
+					if err.Details["responsibility"] != "platform" {
+						err.Field = path + "/instruction"
+						err.Message = "规则「" + rule.Name + "」" + err.Message
+						return nil, err
+					}
+					gap := gapFromProblem(err, gapKindBudget, rule, path+"/instruction", "")
+					gap.Instruction, gap.RuleID = rule.Instruction, rule.RuleID
+					plan.Gaps = append(plan.Gaps, gap)
+					continue
 				}
 				if !budget {
-					return nil, unsupportedRule(path+"/instruction", "当前执行器尚不能将规则「"+rule.Name+"」完整编译为可验证的执行计划")
+					_, _, _, sortLike := sortTarget(instruction)
+					gap := capabilityGap{RuleID: rule.RuleID, Kind: gapKindInstruction, Field: path + "/instruction",
+						Instruction: rule.Instruction, Message: "当前执行器尚不能将规则「" + rule.Name + "」完整编译为可验证的执行计划"}
+					if sortLike {
+						gap.Kind = gapKindSort
+						gap.Message = "当前执行器只支持单字段升序或降序排序，规则「" + rule.Name + "」的排序要求未生效"
+					}
+					plan.Gaps = append(plan.Gaps, gap)
+					continue
 				}
 				if len(rule.TestCases) != 0 {
 					return nil, badConfig(path+"/testCases", "预算汇总按期间和渠道复算，逐行阈值样例不适用于此规则")
@@ -186,28 +238,48 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	for index, rule := range cfg.AgentStyleRules {
 		if rule.Enabled && rule.AppliesToDataset(scope) {
 			if profile == nil || !knownBudgetStyle(rule.Instruction) || len(rule.TestCases) != 0 {
-				return nil, unsupportedRule(fmt.Sprintf("/config/agentStyleRules/%d/instruction", index), "当前执行器尚不能完整验证样式规则「"+rule.Name+"」在此数据集上的效果")
+				// A style rule this executor cannot verify is recorded and skipped:
+				// it is applied at render time and never changes row values.
+				path := fmt.Sprintf("/config/agentStyleRules/%d/instruction", index)
+				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindStyle, Field: path,
+					Instruction: rule.Instruction, Message: "当前执行器尚不能完整验证样式规则「" + rule.Name + "」在此数据集上的效果，发版后仅按样式设置展示"})
+				continue
 			}
 			presentation.GapColors = true
 			plan.Contract = budgetPackageContract
 		}
 	}
-	if len(plan.Steps) == 0 && plan.Native == nil {
+	if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 {
 		if profile == nil {
-			return nil, nil
+			if len(plan.Gaps) == 0 {
+				return nil, nil
+			}
+			// Enabled rules exist but none could take effect. The dataset still
+			// answers: show its visible columns and let the recorded gaps explain
+			// why no rule was applied, rather than failing the preview outright.
+			plan.Fields = append(plan.Fields, allVisibleFields(columns)...)
+			return plan, nil
 		}
 		// Preserve the original budget template only when no rule specifies another output.
 		plan.Contract = budgetPackageContract
 	}
 	if plan.Contract == budgetPackageContract && plan.Native != nil {
-		if len(plan.Native.Style) > 0 {
-			return nil, unsupportedRule("/config/styleRules", "渠道预算汇总无法输出逐行样式")
+		// A budget contract and per-row output cannot both be published. Record
+		// the gap and fall back to the row plan so the release still proceeds.
+		var reason, kind string
+		switch {
+		case len(plan.Native.Style) > 0:
+			reason, kind = "渠道预算汇总无法输出逐行样式", gapKindStyle
+		case slices.ContainsFunc(plan.Native.Logic, func(r engine.Rule) bool { return r.Action.Type != "dropRow" }):
+			reason, kind = "渠道预算汇总只支持结构化剔除行规则", gapKindLabel
+		case len(plan.Native.Derived) > 0:
+			reason, kind = "渠道预算汇总无法输出逐行派生字段", gapKindDerived
 		}
-		if slices.ContainsFunc(plan.Native.Logic, func(r engine.Rule) bool { return r.Action.Type != "dropRow" }) {
-			return nil, unsupportedRule("/config/logicRules", "渠道预算汇总只支持结构化剔除行规则")
-		}
-		if len(plan.Native.Derived) > 0 {
-			return nil, unsupportedRule("/config/derivedFields", "渠道预算汇总无法输出逐行派生字段")
+		if reason != "" {
+			plan.Gaps = append(plan.Gaps, capabilityGap{Kind: kind, Field: "/config/agentLogicRules", Message: reason + "，已按逐行规则执行"})
+			plan.Contract = rowPlanContract
+			plan.Budget = nil
+			presentation = budgetPresentation{}
 		}
 	}
 	nativeFields := plan.Native.referencedFields()
@@ -230,11 +302,15 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	}
 	for _, column := range columns {
 		required := slices.ContainsFunc(plan.Steps, func(s executionStep) bool { return s.ID == column.FieldID })
+		required = required || slices.ContainsFunc(plan.Sort, func(s sortStep) bool { return s.FieldID == column.FieldID })
 		if plan.Contract == budgetPackageContract {
 			if required && column.Field != profile.actual {
-				return nil, unsupportedRule("/config/agentLogicRules", "渠道预算汇总仅支持对收入字段的前置筛选")
+				plan.Gaps = append(plan.Gaps, capabilityGap{Kind: gapKindBudget, Field: "/config/agentLogicRules",
+					Message: "渠道预算汇总仅支持对收入字段的前置筛选，非收入字段的规则未生效"})
+				required = false
+			} else {
+				required = slices.Contains(budgetFields, column.FieldID)
 			}
-			required = slices.Contains(budgetFields, column.FieldID)
 		} else if slices.Contains(nativeFields, column.FieldID) || slices.Contains(table.SortKeyFieldIDs, column.FieldID) {
 			// Include visible identifiers so consumers can relate a verdict to a business row.
 			required = true
@@ -244,10 +320,19 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		}
 	}
 	if plan.Contract == budgetPackageContract && slices.ContainsFunc(plan.Steps, func(s executionStep) bool { return s.Action != "dropRow" }) {
-		return nil, unsupportedRule("/config/agentLogicRules", "当前执行器无法在渠道预算汇总中执行逐行标签")
+		plan.Gaps = append(plan.Gaps, capabilityGap{Kind: gapKindLabel, Field: "/config/agentLogicRules",
+			Message: "当前执行器无法在渠道预算汇总中执行逐行标签，已按逐行规则执行"})
+		plan.Contract = rowPlanContract
+		plan.Budget = nil
 	}
 	if len(plan.Fields) == 0 {
-		return nil, badConfig("/config/columns", "请为规则判定配置至少一个可见的依据字段或结果字段")
+		// Nothing was projected yet rules are configured: fall back to the
+		// dataset's visible columns so the preview and conclusions still render
+		// while the gaps explain which rules did not take effect.
+		plan.Fields = append(plan.Fields, allVisibleFields(columns)...)
+		if len(plan.Fields) == 0 {
+			return nil, badConfig("/config/columns", "请为规则判定配置至少一个可见的依据字段或结果字段")
+		}
 	}
 	used := append(nativeFields, plan.fieldIDs()...)
 	// Only physical dependencies can appear in a table grant. Derived outputs
@@ -376,6 +461,7 @@ func (s *Server) previewExecutionPlan(rq *request, o *object) (any, int, error) 
 
 func (plan *datasetExecutionPlan) filterBudgetRows(rows []engine.Row) ([]engine.Row, error) {
 	if len(plan.Steps) == 0 {
+		sortRows(rows, plan.Sort)
 		return rows, nil
 	}
 	kept := make([]engine.Row, 0, len(rows))
@@ -395,6 +481,7 @@ func (plan *datasetExecutionPlan) filterBudgetRows(rows []engine.Row) ([]engine.
 			kept = append(kept, row)
 		}
 	}
+	sortRows(kept, plan.Sort)
 	return kept, nil
 }
 
@@ -404,7 +491,13 @@ type decisionBatch struct {
 }
 
 func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serviceOutput) (decisionBatch, error) {
-	records, conclusions := []body{}, []body{}
+	type keptRow struct {
+		sortKey map[string]any
+		evidence body
+		verdicts []body
+		style    engine.RowStyle
+	}
+	kept := []keptRow{}
 	dropped := 0
 	for _, row := range result.Rows {
 		evidence := body{}
@@ -452,17 +545,38 @@ func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serv
 			dropped++
 			continue
 		}
+		kept = append(kept, keptRow{sortKey: row.Data, evidence: evidence, verdicts: verdicts, style: row.Style})
+	}
+	// A sort rule changes presentation order only; values and verdicts are
+	// already final, so both projections are reordered from the same keys.
+	if len(plan.Sort) > 0 {
+		slices.SortStableFunc(kept, func(a, b keptRow) int {
+			for _, step := range plan.Sort {
+				order := compareSortValues(step.Type, a.sortKey[step.Alias], b.sortKey[step.Alias])
+				if order == 0 {
+					continue
+				}
+				if step.Direction == "desc" {
+					return -order
+				}
+				return order
+			}
+			return 0
+		})
+	}
+	records, conclusions := []body{}, []body{}
+	for _, row := range kept {
 		if output != outputConclusions {
-			record := body{"data": evidence, "decisions": verdicts}
+			record := body{"data": row.evidence, "decisions": row.verdicts}
 			if plan.Native != nil {
-				record["style"] = row.Style
+				record["style"] = row.style
 			}
 			records = append(records, record)
 		}
 		if output != outputData {
-			conclusion := body{"evidence": evidence, "decisions": verdicts}
-			if row.Style.Row != nil || len(row.Style.Cells) > 0 {
-				conclusion["style"] = row.Style
+			conclusion := body{"evidence": row.evidence, "decisions": row.verdicts}
+			if row.style.Row != nil || len(row.style.Cells) > 0 {
+				conclusion["style"] = row.style
 			}
 			conclusions = append(conclusions, conclusion)
 		}

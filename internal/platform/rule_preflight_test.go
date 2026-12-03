@@ -42,8 +42,6 @@ func TestPreflightReturnsSameRuleDiagnosticsBeforeBusinessReads(t *testing.T) {
 		grant  grant
 		status int
 	}{
-		{"unsupported clause", strings.Replace(original, "标记为 补货", "标记为 补货，然后加十", 1),
-			scope.MemberGrants["editor"]["inventory"], 422},
 		{"missing compute grant", original, grant{Usable: []string{}, Readable: []string{"quantity"}}, 403},
 		{"invalid acceptance case on an unauthorized input", strings.Replace(original, `"type":"comparison"`, `"type":"comparison","testCases":[{"input":2,"expected":"no_match"}]`, 1),
 			grant{Usable: []string{}, Readable: []string{"quantity"}}, 403},
@@ -217,6 +215,31 @@ func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	}
 }
 
+// A trailing clause the executor cannot compile is recorded as a capability gap
+// and no longer blocks execution-plan preflight or validation.
+func TestUnsupportedClauseIsRecordedWithoutBlockingPreflight(t *testing.T) {
+	s, scope, saved := preflightFixture(t)
+	saved.Config = json.RawMessage(strings.Replace(string(saved.Config), "标记为 补货", "标记为 补货，然后加十", 1))
+	for _, path := range []string{"execution-plan", "validate"} {
+		payload := map[string]string{"execution-plan": "{}", "validate": `{"draftRevision":1}`}[path]
+		req := httptest.NewRequest("POST", "/", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rendered, status, err := s.resources(&request{r: req, w: httptest.NewRecorder(), account: session{user: "editor"}, tenant: &scope},
+			[]string{ruleConfigurations, saved.Code, path})
+		if err != nil || status != 200 {
+			t.Fatalf("%s blocked an unsupported clause: %v %d", path, err, status)
+		}
+		view := rendered.(body)
+		if nested, ok := view["executionPlan"].(body); ok {
+			view = nested
+		}
+		gaps, _ := view["capabilityGaps"].([]body)
+		if len(gaps) == 0 || gaps[0]["kind"] != gapKindInstruction {
+			t.Fatalf("%s did not record the gap: %+v", path, gaps)
+		}
+	}
+}
+
 func TestRuleCompilerDistinguishesBusinessQuestionsFromUnsupportedExecution(t *testing.T) {
 	s, scope, saved := preflightFixture(t)
 	unit := scope.Resources["scenes"][saved.Code]
@@ -250,7 +273,20 @@ func TestRuleCompilerDistinguishesBusinessQuestionsFromUnsupportedExecution(t *t
 			}
 			req := httptest.NewRequest("POST", "/", strings.NewReader(`{"draftRevision":1}`))
 			req.Header.Set("Content-Type", "application/json")
-			_, _, err = s.resources(&request{r: req, w: httptest.NewRecorder(), account: session{user: "editor"}, tenant: &scope}, []string{ruleConfigurations, unit.Code, "validate"})
+			rendered, status, err := s.resources(&request{r: req, w: httptest.NewRecorder(), account: session{user: "editor"}, tenant: &scope}, []string{ruleConfigurations, unit.Code, "validate"})
+			if tc.responsibility == "platform" {
+				// A missing platform capability is recorded instead of blocking the
+				// release, so the rule stays configured and maintainers can fill it.
+				if err != nil || status != 200 {
+					t.Fatalf("platform capability gap blocked the release: %v %d", err, status)
+				}
+				plan := rendered.(body)["executionPlan"].(body)
+				gaps, _ := plan["capabilityGaps"].([]body)
+				if len(gaps) == 0 {
+					t.Fatal("platform capability gap was not recorded")
+				}
+				return
+			}
 			if err == nil {
 				t.Fatal("unverified rule passed")
 			}

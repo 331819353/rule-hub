@@ -43,6 +43,22 @@ test('rule optimization explains errors before an invalid plan leaves Pi', () =>
   }), { code: 'optimization_coverage', message: /1 条已启用草稿缺少.*styleCards.*format/ })
 })
 
+test('rule optimization accepts an inferred scope that only narrows its source drafts', () => {
+  const input = { drafts, datasetIds: ['monthly', 'daily'] }
+  const inferred = { ...optimization, logicCards: [{ ...card(['month', 'month2']), datasetIds: ['monthly'] }, card(['all'])] }
+  assert.ok(validateRuleOptimization(input, inferred))
+  const widened = { ...optimization, logicCards: [{ ...card(['month', 'month2']), datasetIds: ['daily', 'monthly'] }, card(['all'])] }
+  assert.throws(() => validateRuleOptimization(input, widened),
+    { code: 'optimization_inference_scope', message: /只能收窄/ })
+  // An unknown id is reported as an unknown dataset once it no longer widens the source scope.
+  const unknown = { ...optimization, logicCards: [{ ...card(['all']), excludedDatasetIds: ['unknown'] }, card(['month', 'month2'])] }
+  assert.throws(() => validateRuleOptimization(input, unknown),
+    { code: 'optimization_inference_dataset', message: /不存在的数据集/ })
+  // Without an explicit binding an earlier rule already applies everywhere, so dropping a dataset is still narrowing.
+  const dropped = { ...optimization, logicCards: [{ ...card(['all']), excludedDatasetIds: ['daily'] }, card(['month', 'month2'])] }
+  assert.ok(validateRuleOptimization(input, dropped))
+})
+
 const preview = {
   title: '样本分析',
   html: `<span class='line' style='color: #2457c5; font-weight: bold'>工单 &amp; 分析 <span class="warning">P1</span></span><span>50&nbsp;条</span>`,

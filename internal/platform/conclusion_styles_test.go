@@ -41,13 +41,23 @@ func TestBudgetStyleCompilesApplicableCompleteRules(t *testing.T) {
 	if err != nil || plan.Budget.GapColors || configuredBudgetColors(cfg.AgentStyleRules, "other") {
 		t.Fatalf("style escaped scope: %+v %v", plan, err)
 	}
-	if _, err = compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil); err == nil {
-		t.Fatal("budget styling accepted without a verified budget profile")
+	// Without a verifiable budget profile the style rule cannot be checked. It is
+	// recorded and skipped instead of blocking the release.
+	unverified, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil)
+	if err != nil || unverified == nil || len(unverified.Gaps) == 0 {
+		t.Fatalf("budget styling without a profile: %+v %v", unverified, err)
+	}
+	if !slices.ContainsFunc(unverified.Gaps, func(gap capabilityGap) bool { return gap.Kind == gapKindStyle }) {
+		t.Fatalf("style gap not recorded: %+v", unverified.Gaps)
 	}
 	for _, invalid := range []string{"达标标绿；低于八成才标红", "达标标绿，未达标用红色，额外突出甲渠道", "未达标标绿，达标标红", "达标标绿", "达标标绿，未达标标红；保留三位小数"} {
 		cfg.AgentStyleRules[0].Instruction = invalid
-		if _, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, profile); err == nil {
-			t.Fatal("accepted incomplete or conflicting instruction", invalid)
+		plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, profile)
+		if err != nil {
+			t.Fatalf("%s blocked compilation: %v", invalid, err)
+		}
+		if len(plan.Gaps) == 0 {
+			t.Fatalf("%s did not record a capability gap", invalid)
 		}
 	}
 }

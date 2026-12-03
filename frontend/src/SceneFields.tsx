@@ -1,11 +1,12 @@
 import { type ComponentProps, type ReactNode, useId, useMemo, useRef, useState } from 'react'
-import { arrayValue, objectValue, textValue, type JsonObject, type SourceTable } from './api'
+import { arrayValue, isAPITable, objectValue, textValue, type JsonObject, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
-import { unitParameterBindings } from './parameterAssetConfig'
+import { queryInputLabel } from './FixedQueryInputs'
+import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { AddButton, Button, Card, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, Select, TextArea } from './ui'
+import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -25,6 +26,20 @@ export type SceneDataset = {
   sourceId: string
   tableId: string
   filter?: unknown
+  apiInputFilters?: SceneDatasetAPIInputFilter[]
+}
+
+// One API request input, fed either by fixed text or by a parameter. Several values
+// become a multi-value filter, which is why the console accepts commas between them.
+export type SceneDatasetAPIInputFilter = { input: string; values: SceneDatasetAPIInputValue[] }
+export type SceneDatasetAPIInputValue = { fixed?: string; parameterId?: string }
+
+// A dataset alias is the stored display name. Keeping it separate from the result
+// table means renaming a dataset does not follow the table it reads.
+export const maxDatasetAliasLength = 40
+
+export function datasetAlias(dataset: SceneDataset) {
+  return dataset.name?.trim() ?? ''
 }
 
 export function sceneDatasets(config: JsonObject | undefined, tables: SourceTable[] = []): SceneDataset[] {
@@ -41,7 +56,7 @@ export function sceneDatasetNames(datasets: SceneDataset[], tables: SourceTable[
     const tableName = tables.find(table => table.tableId === dataset.tableId)?.name || dataset.tableId
     const label = dataset.datasetId === 'legacy_primary' ? tableName || '原有数据集'
       : '数据集 ' + (index + 1) + (tableName ? ' · ' + tableName : '（待选结果表）')
-    return [dataset.datasetId, dataset.name || label]
+    return [dataset.datasetId, datasetAlias(dataset) || label]
   }))
 }
 
@@ -63,8 +78,121 @@ function DatasetCondition({ tableId, loadFieldValues, ...props }: Omit<Component
   return <ConditionEditor {...props} loadFieldValues={loader} />
 }
 
-export function SceneDatasets({ config, change, readOnly, tableResult, loadFieldValues }: SceneEditProps & {
+// Multi-value inputs keep the comma form the author typed; each member becomes its own
+// request value so upstream reads the shared separator exactly as before.
+type FilterMember = { kind: 'fixed' | 'parameter'; text: string }
+
+// Consecutive fixed values share one field, so a comma-separated entry round-trips as
+// the author typed it while parameters keep their own row.
+function filterMembers(filter: SceneDatasetAPIInputFilter): FilterMember[] {
+  const members: FilterMember[] = []
+  for (const value of filter.values ?? []) {
+    if (value.parameterId !== undefined) {
+      members.push({ kind: 'parameter', text: value.parameterId })
+      continue
+    }
+    const last = members[members.length - 1]
+    if (last?.kind === 'fixed') last.text = last.text ? last.text + ', ' + (value.fixed ?? '') : value.fixed ?? ''
+    else members.push({ kind: 'fixed', text: value.fixed ?? '' })
+  }
+  return members
+}
+
+// A parameter still being chosen is kept; the save-time check rejects an empty one
+// instead of dropping the row the author just added. A fixed value may carry several
+// entries separated by commas, which travel upstream as one multi-value input.
+function filterValues(members: FilterMember[]): SceneDatasetAPIInputValue[] {
+  return members.flatMap<SceneDatasetAPIInputValue>(member => {
+    if (member.kind === 'parameter') return [{ parameterId: member.text }]
+    const fixed = member.text.split(',').map(text => text.trim()).filter(text => text !== '')
+    // An untouched field stays as one empty entry so the row remains editable and the
+    // save-time check can point at it.
+    return (fixed.length ? fixed : ['']).map(text => ({ fixed: text }))
+  })
+}
+
+function DatasetAPIInputFilters({ filter, table, assets, readOnly, label, change }: {
+  filter?: unknown
+  table?: SourceTable
+  assets: ParameterAsset[]
+  readOnly: boolean
+  label: string
+  change: (filters: SceneDatasetAPIInputFilter[]) => void
+}) {
+  const filters = arrayValue<SceneDatasetAPIInputFilter>(filter)
+  const inputs = table?.queryInputs ?? []
+  const used = new Set(filters.map(item => item.input))
+  const available = inputs.filter(input => !used.has(input))
+  const update = (next: SceneDatasetAPIInputFilter[]) => change(next.filter(item => item.input))
+
+  if (!inputs.length) return <Guidance tone="info">
+    此数据集使用接口数据源，但数据源的固定查询参数中没有可过滤的入参。请先在数据源的固定查询参数中补充入参。
+  </Guidance>
+
+  return <section className="fields" aria-label={label + '的入参过滤'}>
+    <div className="inline-heading">
+      <h4>入参过滤</h4>
+      {!readOnly && !!available.length && <AddButton
+        onClick={() => update([...filters, { input: available[0], values: [{ fixed: '' }] }])}>添加入参过滤</AddButton>}
+    </div>
+    <p className="muted">选择入参清单中的参数名，填写固定值或选择参数管理中的参数。同一入参需要多个值时用英文逗号分隔固定值，也可再添加参数；固定值与参数可以混用。</p>
+    {!filters.length && <Empty>还没有入参过滤。</Empty>}
+    {filters.map((item, index) => {
+      const rowLabel = '过滤项 ' + (index + 1)
+      const members = filterMembers(item)
+      const stale = !inputs.includes(item.input)
+      const setMembers = (next: FilterMember[]) => update(filters.map((entry, position) => position === index
+        ? { ...entry, values: filterValues(next) } : entry))
+      return <div className="parameter-value-input" key={index}>
+        <Select label={rowLabel + '的入参'} value={item.input} disabled={readOnly}
+          onChange={event => update(filters.map((entry, position) => position === index ? { ...entry, input: event.target.value } : entry))}>
+          {stale && <option value={item.input}>{queryInputLabel(item.input)}（已不可用）</option>}
+          {inputs.map(input => <option value={input} key={input} disabled={used.has(input) && input !== item.input}>
+            {queryInputLabel(input)}
+          </option>)}
+        </Select>
+        {members.length === 0 && <small className="muted">尚未填写取值。</small>}
+        {members.map((member, position) => <div className="control-row" key={position}>
+          {readOnly ? <small>{member.kind === 'parameter'
+            ? '参数 · ' + (assets.find(asset => asset.parameterId === member.text)?.name ?? '不可用参数')
+            : '固定值 · ' + (member.text || '（空）')}</small> : <>
+            <select aria-label={rowLabel + ' 第 ' + (position + 1) + ' 个取值的来源'} value={member.kind}
+              onChange={event => setMembers(members.map((entry, i) => i === position
+                ? { kind: event.target.value as FilterMember['kind'], text: '' } : entry))}>
+              <option value="fixed">固定值</option>
+              <option value="parameter">参数</option>
+            </select>
+            {member.kind === 'parameter'
+              ? <select aria-label={rowLabel + ' 第 ' + (position + 1) + ' 个取值选择的参数'} value={member.text}
+                onChange={event => setMembers(members.map((entry, i) => i === position ? { ...entry, text: event.target.value } : entry))}>
+                <option value="">选择参数</option>
+                {member.text && !assets.some(asset => asset.parameterId === member.text) &&
+                  <option value={member.text}>当前参数不可用</option>}
+                {assets.map(asset => <option value={asset.parameterId} key={asset.parameterId}>
+                  {asset.name}（{asset.code}）
+                </option>)}
+              </select>
+              : <input aria-label={rowLabel + ' 第 ' + (position + 1) + ' 个固定值'} value={member.text}
+                placeholder="固定值，多个值用英文逗号分隔"
+                onChange={event => setMembers(members.map((entry, i) => i === position ? { ...entry, text: event.target.value } : entry))} />}
+            <RemoveButton name={rowLabel + ' 第 ' + (position + 1) + ' 个取值'} onClick={() => setMembers(members.filter((_, i) => i !== position))} />
+          </>}
+        </div>)}
+        {!readOnly && <div className="control-row">
+          <Button className="compact-button" onClick={() => setMembers([...members, { kind: 'fixed', text: '' }])}>添加固定值</Button>
+          <Button className="compact-button" disabled={!assets.length}
+            onClick={() => setMembers([...members, { kind: 'parameter', text: '' }])}>添加参数</Button>
+          <RemoveButton name={'移除' + rowLabel} onClick={() => update(filters.filter((_, position) => position !== index))} />
+        </div>}
+        {members.length > 1 && <small className="muted">该入参将按下方的顺序以多值形式发送。</small>}
+      </div>
+    })}
+  </section>
+}
+
+export function SceneDatasets({ config, change, readOnly, tableResult, assets = [], loadFieldValues }: SceneEditProps & {
   tableResult: { data?: SourceTable[]; loading: boolean; error?: unknown; reload: () => void }
+  assets?: ParameterAsset[]
   loadFieldValues?: DatasetValueLoader
 }) {
   const tables = tableResult.data ?? []
@@ -130,17 +258,23 @@ export function SceneDatasets({ config, change, readOnly, tableResult, loadField
           }}>添加所选数据集</Button>
         </div>
       </dialog>}
+      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用结果表名称。别名不要求唯一，规则作用范围按数据集标识识别。</p>}
       {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>暂无数据集。</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
         const table = tables.find(item => item.tableId === dataset.tableId && item.sourceId === dataset.sourceId)
         const available = new Set(table?.fields?.map(field => field.fieldId))
         const missing = table ? [...new Set(filterFields(dataset.filter))].filter(field => !available.has(field)) : []
         const legacy = index === 0 && !!legacyTable && dataset.tableId === legacyTable
+        const apiTable = isAPITable(table)
         const filterContext = { value: dataset.filter, fields: table?.fields ?? [], bindings: legacy ? arrayValue<JsonObject>(config.parameterBindings) : [] }
         const name = '数据集 ' + (index + 1)
+        const alias = datasetAlias(dataset)
         const patch = (fields: Partial<SceneDataset>) => update(datasets.map((item, position) => position === index ? { ...item, ...fields } : item))
         return <section className="editor-item" data-wide={Boolean(dataset.filter) || undefined} key={dataset.datasetId}>
-          <div className="inline-heading"><h3>{name}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
+          <div className="inline-heading"><h3>{name}{alias && <small className="subline">{alias}</small>}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
+          <TextInput label={name + '的别名'} value={dataset.name ?? ''} maxLength={maxDatasetAliasLength} placeholder={table?.name || '例如：工单明细'} readOnly={readOnly}
+            hint={'留空时使用结果表名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
+            onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
           <div className="field-grid dataset-source-grid">
             <Select label="数据源" value={dataset.sourceId} disabled={readOnly} required onChange={event => patch({ sourceId: event.target.value, tableId: '' })}>
               <option value="">选择数据源</option>
@@ -154,7 +288,14 @@ export function SceneDatasets({ config, change, readOnly, tableResult, loadField
             </Select>
           </div>
           {missing.length > 0 && <ErrorNotice error={new Error('当前结果表缺少筛选条件引用的字段，请更新筛选条件。')} />}
-          {(Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
+          {apiTable ? <>
+            {Boolean(dataset.filter) && <Guidance tone="warning">
+              此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
+            </Guidance>}
+            <DatasetAPIInputFilters filter={dataset.apiInputFilters} table={table} assets={assets}
+              readOnly={readOnly} label={name}
+              change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
+          </> : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
             {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} readOnly={readOnly} change={filter => patch({ filter })} />}
         </section>
       })}</div>}
@@ -259,11 +400,9 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const rules = rulesInPriorityOrder(arrayValue<JsonObject>(config[key]))
   const datasetNames = sceneDatasetNames(sceneDatasets(config), tables)
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
-  const update = (next: JsonObject[]) => {
-    const updated = { ...config, [key]: withListPriority(next) }
-    delete updated.ruleOptimization
-    change(updated)
-  }
+  // The stored polish stays on the form; the flow marks it stale until the next
+  // save stores the edited rules and polishes them again.
+  const update = (next: JsonObject[]) => change({ ...config, [key]: withListPriority(next) })
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
       <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高。</p></div>

@@ -65,7 +65,7 @@ function ResultList({ base, root, link, navigate }: Props) {
         <thead><tr><th scope="col">结果表</th><th scope="col">连接</th><th scope="col">行范围</th><th scope="col" className="numeric">字段数</th><th scope="col">连接状态</th></tr></thead>
         <tbody>{matches.map(row => <tr key={(row.scope ?? base) + '/' + row.tableId}>
           <th scope="row" className="management-description">{link(registrationUrl(row.scope ? recordPath(row.scope) : root, row.tableId), row.name || row.table)}<code className="subline">{relationLabel(row)}</code></th>
-          <td>{row.sourceName}</td><td className="management-description">{row.organizationFieldId ? row.organizationIds.join('、') : '整表范围'}</td>
+          <td>{row.sourceName}</td><td className="management-description">{row.organizationFieldId ? (row.organizationIds ?? []).join('、') : '整表范围'}</td>
           <td className="numeric">{row.fields?.length ?? 0}</td><td><Status status={row.status} /></td>
         </tr>)}</tbody>
       </table></TableScroll> : result.data && <Empty>{filter ? '没有匹配的结果表。' : '还没有登记结果表。'}</Empty>}
@@ -248,7 +248,7 @@ function ResultDetail({ base, root, csrf, userId, canGrant, tableId, link, navig
         <InfoPairs rows={[
           ['连接', entry.sourceName],
           ['排序键', entry.sortKeyFieldIds?.map(id => entry.fields?.find(field => field.fieldId === id)?.columnName || id).join('、')],
-          ['行范围', entry.organizationFieldId ? entry.organizationIds.join('、') : '整表范围'],
+          ['行范围', entry.organizationFieldId ? (entry.organizationIds ?? []).join('、') : '整表范围'],
           ['登记时间', formatTime(entry.registeredAt)],
         ]} />
       </Card>
@@ -272,7 +272,7 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
   const callers = useLoad(signal => collect<{ callerId: string; name: string; status: string }>(base + '/callers', signal), base + '/callers')
   const [kind, setKind] = useState<'member' | 'caller'>('member')
   const [subject, setSubject] = useState(userId)
-  const [organizations, setOrganizations] = useState(entry.organizationIds)
+  const [organizations, setOrganizations] = useState(entry.organizationIds ?? [])
   const [usable, setUsable] = useState(entry.fields?.map(field => field.fieldId) ?? [])
   const [readable, setReadable] = useState(entry.fields?.map(field => field.fieldId) ?? [])
   const [pending, setPending] = useState(false)
@@ -281,7 +281,7 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
   useEffect(() => {
     if (!grants.data) return
     const existing = grants.data.find(item => item.subjectType === kind && item.subjectId === subject)
-    setOrganizations(existing?.organizationIds ?? entry.organizationIds)
+    setOrganizations(existing?.organizationIds ?? entry.organizationIds ?? [])
     setUsable(existing?.usableFieldIds ?? entry.fields?.map(field => field.fieldId) ?? [])
     setReadable(existing?.readableFieldIds ?? entry.fields?.map(field => field.fieldId) ?? [])
   }, [grants.data, kind, subject, entry])
@@ -305,7 +305,7 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
     {grants.data?.some(item => item.subjectType === kind) ? <TableScroll label="现有授权"><table>
       <thead><tr><th scope="col">主体</th><th scope="col">组织范围</th><th scope="col" className="numeric">可计算字段</th><th scope="col" className="numeric">可返回字段</th><th scope="col">操作</th></tr></thead>
       <tbody>{grants.data.filter(grant => grant.subjectType === kind).map(grant => <tr key={grant.subjectType + '/' + grant.subjectId}>
-        <th scope="row" className="management-description">{grant.subjectId}</th><td className="management-description">{grant.organizationIds.join('、') || '整表范围'}</td>
+        <th scope="row" className="management-description">{grant.subjectId}</th><td className="management-description">{(grant.organizationIds ?? []).join('、') || '整表范围'}</td>
         <td className="numeric">{grant.usableFieldIds.length}</td><td className="numeric">{grant.readableFieldIds.length}</td>
         <td><div className="actions management-table-actions">
           <Button className="compact-button" onClick={() => choose(grant.subjectId)}>编辑授权</Button>
@@ -332,7 +332,7 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
           ? members.data?.filter(item => item.status === 'active').map(item => <option key={item.userId}>{item.userId}</option>)
           : callers.data?.filter(item => item.status === 'active').map(item => <option key={item.callerId} value={item.callerId}>{item.name}</option>)}
       </Select>
-      {!!entry.organizationIds.length && <fieldset className="management-options"><legend>获准组织</legend><div className="management-check-grid">
+      {!!(entry.organizationIds ?? []).length && <fieldset className="management-options"><legend>获准组织</legend><div className="management-check-grid">
         {entry.organizationIds.map(org => <label className="check" key={org}>
           <input type="checkbox" checked={organizations.includes(org)} onChange={e => setOrganizations(e.target.checked ? [...organizations, org] : organizations.filter(value => value !== org))} />{org}
         </label>)}

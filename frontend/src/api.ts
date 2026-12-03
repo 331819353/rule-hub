@@ -201,7 +201,7 @@ export type Source = {
 }
 export type OracleProtocol = '' | 'tcp' | 'tcps'
 export type SourceAuthType = 'none' | 'standard' | 'haier_iam'
-export type SourceConnectionTest = { status: string; testedAt?: string; message?: string }
+export type SourceConnectionTest = { status: string; testedAt?: string; message?: string; generatedTableId?: string; generateMessage?: string }
 export type Field = {
   fieldId: string
   columnName?: string
@@ -226,6 +226,11 @@ export type ResultTable = {
   organizationFieldId?: string
 }
 export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string; queryInputs?: string[] }
+
+// Interface sources are narrowed through request inputs rather than local predicates.
+export function isAPITable(table?: SourceTable) {
+  return table?.connectorType === 'api'
+}
 
 export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
   return collect<SourceTable>(base + '/result-tables', signal)

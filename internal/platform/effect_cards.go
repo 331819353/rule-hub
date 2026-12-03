@@ -52,7 +52,7 @@ func effectCardConfig(cfg engine.Config, design string) string {
 }
 
 func planCardConfig(config string, plan *datasetExecutionPlan) string {
-	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
+	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
 		return fingerprint([]string{config, fingerprint(plan)})
 	}
 	return config

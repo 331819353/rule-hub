@@ -95,7 +95,7 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 		return nil, 0, err
 	}
 	table.Kind = "apiResult"
-	ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
 	if err := s.validateAPIResult(ctx, table, orgs, settings, credentials, endpoint); err != nil {
 		return nil, 0, err

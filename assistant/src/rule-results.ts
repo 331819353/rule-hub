@@ -1,8 +1,14 @@
-import { arr, compile, int, obj, str } from '@earendil-works/pi-schema'
+import { arr, compile, int, obj, opt, str } from '@earendil-works/pi-schema'
 import { CandidateValidationError } from './agent-workflow.js'
 
 const sourceRuleIds = arr(str(), { minItems: 1 })
-const card = obj({ title: str(), instruction: str(), sourceRuleIds })
+// A card may state the datasets it inferred from the available fields. The
+// platform keeps it only when it narrows the scope of the source drafts.
+const card = obj({
+  title: str(), instruction: str(), sourceRuleIds,
+  datasetIds: opt(arr(str(), { minItems: 1, description: '按字段推断出的适用数据集，仅可收窄来源草稿的范围' })),
+  excludedDatasetIds: opt(arr(str(), { description: '按字段推断出的排除数据集，仅可收窄来源草稿的范围' })),
+})
 export const optimizationParameters = obj({
   summary: arr(str(), { description: '按执行顺序排列的纯文本段落，可为空数组' }),
   logicCards: arr(card),
@@ -26,6 +32,8 @@ type RuleDraft = {
   excludedDatasetIds?: string[]
 }
 
+type CardInference = { datasetIds?: string[]; excludedDatasetIds?: string[] }
+
 const optimizationShape = compile(optimizationParameters)
 const previewShape = compile(previewParameters)
 
@@ -36,6 +44,24 @@ function fits(text: string, maxBytes: number) {
 function scopeKey(rule: RuleDraft) {
   const bound = rule.datasetIds?.length ? rule.datasetIds : rule.datasetId ? [rule.datasetId] : []
   return JSON.stringify([[...bound].sort(), [...(rule.excludedDatasetIds ?? [])].sort()])
+}
+
+function boundIDs(scope: RuleDraft | CardInference) {
+  const ids = scope.datasetIds ?? []
+  return ids.length ? ids : 'datasetId' in scope && scope.datasetId ? [scope.datasetId] : []
+}
+
+// An inferred scope may only drop datasets the source drafts already applied to.
+function narrowing(card: CardInference, draft: RuleDraft) {
+  const bound = boundIDs(card)
+  if (bound.length > 0) {
+    const source = boundIDs(draft)
+    const excluded = draft.excludedDatasetIds ?? []
+    if (bound.some(id => (source.length > 0 && !source.includes(id)) || excluded.includes(id))) return false
+  }
+  const excluded = card.excludedDatasetIds ?? []
+  const source = boundIDs(draft)
+  return !(source.length > 0) || excluded.every(id => source.includes(id))
 }
 
 function ruleIDList(ids: string[]) {
@@ -52,10 +78,11 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
     throw new CandidateValidationError('optimization_text_size', '润色正文不能超过 12000 字节，每条优化记录须非空且不超过 2000 字节。')
   }
   const { logic, style } = input.drafts as { logic: RuleDraft[]; style: RuleDraft[] }
-  const drafts = new Map<string, { group: string; scope: string }>()
+  const known = new Set((input.datasetIds as string[] | undefined) ?? [])
+  const drafts = new Map<string, { group: string; scope: string; draft: RuleDraft }>()
   for (const [group, rules] of [['logicCards', logic], ['styleCards', style]] as const) {
     for (const draft of rules) {
-      if (draft.enabled) drafts.set(draft.ruleId, { group, scope: scopeKey(draft) })
+      if (draft.enabled) drafts.set(draft.ruleId, { group, scope: scopeKey(draft), draft })
     }
   }
   const uncovered = new Set(drafts.keys())
@@ -82,6 +109,14 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
         }
         if (draft.scope !== scope) {
           throw new CandidateValidationError('optimization_source_scope', `${field} 的来源 ${ruleIDList(item.sourceRuleIds)} 作用范围不同。只合并数据集绑定和排除范围相同的草稿。难以合并时，请按原文分别建卡并各自引用完整 ruleId。`)
+        }
+        if (!narrowing(item, draft.draft)) {
+          throw new CandidateValidationError('optimization_inference_scope',
+            `${field} 推断的数据集超出了来源 ${ruleIDList(item.sourceRuleIds)} 的范围。只能收窄来源草稿已绑定的数据集，排除优先；无法确定时省略 datasetIds 与 excludedDatasetIds。`)
+        }
+        if ([...(item.datasetIds ?? []), ...(item.excludedDatasetIds ?? [])].some(id => !known.has(id))) {
+          throw new CandidateValidationError('optimization_inference_dataset',
+            `${field} 引用了不存在的数据集。请只使用输入 datasetIds 中列出的标识。`)
         }
         uncovered.delete(id)
       }

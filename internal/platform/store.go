@@ -24,26 +24,27 @@ type store struct{ db *pgxpool.Pool }
 type tenantState struct {
 	pendingAudit           []auditEntry
 	release                *releaseManifest
-	ID                     string                        `json:"tenantId"`
-	Name                   string                        `json:"name"`
-	Status                 string                        `json:"status"`
-	Members                map[string]string             `json:"members"`
-	MemberDisabled         map[string]bool               `json:"memberDisabled,omitempty"`
-	Invitations            json.RawMessage               `json:"invitations,omitempty"`
-	PreviousStatus         string                        `json:"previousStatus,omitempty"`
-	MemberGrants           map[string]map[string]grant   `json:"memberGrants"`
-	Resources              map[string]map[string]*object `json:"resources"`
-	Callers                map[string]*caller            `json:"callers"`
-	Tokens                 map[string]*tokenRecord       `json:"tokens"`
-	Sources                map[string]sourceRegistration `json:"sources,omitempty"`
-	ResultRegistrations    map[string]resultRegistration `json:"resultRegistrations,omitempty"`
-	ParameterAssets        map[string]parameterAsset     `json:"parameterAssets,omitempty"`
-	SourceChecks           map[string]sourceCheck        `json:"sourceChecks"`
-	Audit                  []auditEntry                  `json:"audit"`
-	VersionReferencePolicy int                           `json:"versionReferencePolicy,omitempty"`
-	ReleaseRevision        int                           `json:"releaseRevision,omitempty"`
-	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
-	OwnershipPolicy        int                           `json:"ownershipPolicy,omitempty"`
+	ID                     string                           `json:"tenantId"`
+	Name                   string                           `json:"name"`
+	Status                 string                           `json:"status"`
+	Members                map[string]string                `json:"members"`
+	MemberDisabled         map[string]bool                  `json:"memberDisabled,omitempty"`
+	Invitations            json.RawMessage                  `json:"invitations,omitempty"`
+	PreviousStatus         string                           `json:"previousStatus,omitempty"`
+	MemberGrants           map[string]map[string]grant      `json:"memberGrants"`
+	Resources              map[string]map[string]*object    `json:"resources"`
+	Callers                map[string]*caller               `json:"callers"`
+	Tokens                 map[string]*tokenRecord          `json:"tokens"`
+	Sources                map[string]sourceRegistration    `json:"sources,omitempty"`
+	ResultRegistrations    map[string]resultRegistration    `json:"resultRegistrations,omitempty"`
+	ParameterAssets        map[string]parameterAsset        `json:"parameterAssets,omitempty"`
+	SourceChecks           map[string]sourceCheck           `json:"sourceChecks"`
+	Audit                  []auditEntry                     `json:"audit"`
+	VersionReferencePolicy int                              `json:"versionReferencePolicy,omitempty"`
+	ReleaseRevision        int                              `json:"releaseRevision,omitempty"`
+	OutputServicePolicy    int                              `json:"outputServicePolicy,omitempty"`
+	OwnershipPolicy        int                              `json:"ownershipPolicy,omitempty"`
+	CapabilityGaps         map[string]recordedCapabilityGap `json:"capabilityGaps,omitempty"`
 }
 
 type object struct {
@@ -111,6 +112,10 @@ type sourceCheck struct {
 	Status   string    `json:"status"`
 	TestedAt time.Time `json:"testedAt"`
 	Message  string    `json:"message,omitempty"`
+	// GeneratedTableID records the result table the platform derived from a
+	// passing interface test, so the client can confirm what it can now select.
+	GeneratedTableID string `json:"generatedTableId,omitempty"`
+	GenerateMessage  string `json:"generateMessage,omitempty"`
 }
 
 type auditEntry struct {

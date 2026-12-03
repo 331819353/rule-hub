@@ -413,7 +413,10 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 			return nil, 0, err
 		}
 		fields, err := apiconnection.FixedQueryStructure(credentials.QueryParams)
-		return body{"parameters": fields}, http.StatusOK, apiValidationProblem(err)
+		// The fixed query text is a request parameter, not a secret: it reappears
+		// in upstream request logs and in every recorded call. Return it so editing
+		// a source shows the values that were saved instead of an empty box.
+		return body{"parameters": fields, "queryParams": credentials.QueryParams}, http.StatusOK, apiValidationProblem(err)
 	case len(parts) == 3 && parts[2] == "test" && method == http.MethodPost:
 		return s.testSavedConnection(rq, registration, settings)
 	case len(parts) == 3 && (parts[2] == "enable" || parts[2] == "disable") && method == http.MethodPost:
@@ -550,6 +553,11 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 	}
 	rq.tenant.putSource(registration)
 	rq.audit("source.create", registration.ID)
+	if settings.API != nil && settings.API.AuthType != "haier_iam" {
+		// Saving a working interface is enough to know what it returns, so the
+		// result table appears without a separate registration step.
+		s.autoRegisterAfterTest(rq, registration.ID)
+	}
 	return s.sourceSummary(rq, registration, settings), http.StatusCreated, nil
 }
 
@@ -758,6 +766,12 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 		check = checkConnection(ctx, settings.Config, password)
 	}
 	if settings.API == nil || settings.API.AuthType != "haier_iam" {
+		if check.Status == "passed" && settings.API != nil {
+			// A passing test already proves the interface answers, so the result
+			// table is derived now rather than waiting for a separate click.
+			tableID, generateMessage := s.autoRegisterAfterTest(rq, registration.ID)
+			check.GeneratedTableID, check.GenerateMessage = tableID, generateMessage
+		}
 		rq.tenant.SourceChecks[registration.ID] = check
 	}
 	rq.audit("source.test", registration.ID)
@@ -817,7 +831,7 @@ func (s *Server) resultTables(rq *request) body {
 			Table: sourceMetadata(table, access), SourceName: source.Name, ConnectorType: settings.connectorType(),
 		}
 		if source.API != nil && table.Kind == "apiResult" {
-			item.QueryInputs = source.API.QueryInputs
+			item.QueryInputs = rq.queryInputScope(s, source.ID)
 		}
 		items = append(items, item)
 	}

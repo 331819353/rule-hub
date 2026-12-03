@@ -16,7 +16,7 @@ import { PreviewProcessingNotice, withPreviewConnectionRecovery, type PreviewFal
 import type { PreviewTool } from './assistantBinding'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
-import { RuleConfigurationFlow } from './RuleConfigurationFlow'
+import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
 import { RulePublishFailure } from './RulePublishFailure'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
@@ -239,11 +239,11 @@ function withSceneRules(base: JsonObject | undefined, edited: JsonObject): JsonO
   return config
 }
 
-function analysisUnitSelection(config?: JsonObject) {
+export function analysisUnitSelection(config?: JsonObject) {
   return config?.analysisUnitFollowCurrent ? 'current' : String(config?.analysisUnitVersion || 0)
 }
 
-function ruleDraftValues(config?: JsonObject, includeOptimization = true) {
+export function ruleDraftValues(config?: JsonObject, includeOptimization = true) {
   const values = withSceneRules(undefined, config ?? {})
   if (!includeOptimization) delete values.ruleOptimization
   delete values.analysisUnitVersion
@@ -472,20 +472,34 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       return
     }
     begin('save')
+    const controller = new AbortController()
+    saving.current = controller
     try {
       const edited = ruleConfiguration ? withSceneRules(saved.config, config) : isTopic ? topicDraftSearchConfig(config) : config
-      const body = exists ? { draftRevision: saved.draftRevision, config: edited } : isService ? { code: code.trim(), config: edited } : { config: edited }
-      const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, body })
-      const complete = { ...saved, ...next, config: next.config ?? config }
-      updateResource(complete)
-      if (!exists) {
-        const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
-        carryPreview(nextPath, previewSettings)
-        navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
-      } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
+      // The rule flow hands over the config to store, so a dropped polish answer is
+      // also dropped from the form the save leaves behind.
+      const persist = async (stored = edited) => {
+        if (stored !== edited) setConfig(stored)
+        const body = exists ? { draftRevision: saved.draftRevision, config: stored } : isService ? { code: code.trim(), config: stored } : { config: stored }
+        const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, body })
+        const complete = { ...saved, ...next, config: next.config ?? config }
+        updateResource(complete)
+        if (!exists) {
+          const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
+          carryPreview(nextPath, previewSettings)
+          navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
+        } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
+      }
+      // Rule configurations polish only the revision this click stores, so the
+      // save button owns the trigger instead of every keystroke.
+      if (ruleConfiguration && ruleSaveBridge.current) {
+        setBusy('save-polish')
+        await ruleSaveBridge.current(persist, controller.signal)
+      } else await persist()
     } catch (problem) {
       await handleFailure(problem)
     } finally {
+      saving.current = undefined
       setBusy('')
     }
   }
@@ -602,6 +616,10 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }}>{name}</a>
   }
 
+  const ruleSaveBridge = useRef<RuleSave | undefined>(undefined)
+  const saving = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => saving.current?.abort(), [])
+  const savingState = busy === 'save' || busy === 'save-polish' ? busy : undefined
   const shared = { config, change: setConfig, readOnly: !canEdit || !!busy }
   const catalogHref = link(root + '/parameter-assets', '参数管理')
   const label = resources[type].label
@@ -614,7 +632,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const sceneEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
     <div className="card-stack" hidden={selectedTab !== 'scope'}>
-      <SceneDatasets {...shared} tableResult={tables} loadFieldValues={loadFieldValues} />
+      <SceneDatasets {...shared} tableResult={tables} assets={parameterAssets.data} loadFieldValues={loadFieldValues} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
     {selectedTab === 'parameters' && <div className="card-stack">
@@ -679,8 +697,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}`)
         previewVersions.reload()
       }} />}
-    {canEdit && <Button onClick={() => void save()} busy={busy === 'save'} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
-      {busy !== 'save' && <Save size={16} aria-hidden="true" />}{busy === 'save' ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
+    {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
+      {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
     </Button>}
     {exists && type === 'scenes' && !ruleConfiguration && permitted(capabilities, 'scene.create') &&
       <Button onClick={() => void duplicateScene()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
@@ -749,7 +767,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
           ? <Guidance>分析单元发布后，即可绑定版本并发布规则配置。</Guidance>
           : !unitBindingSaved && <Guidance>保存新绑定后将按该分析单元版本预览。</Guidance>)}
       </Card>
-      <RuleConfigurationFlow {...shared} base={base} config={ruleConfig} savedConfig={saved.config} tables={tables.data} unitVersion={analysisUnitVersion}
+      <RuleConfigurationFlow {...shared} base={base} config={ruleConfig} savedConfig={saved.config} tables={tables.data} saveBridge={ruleSaveBridge}
         path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision && unitBindingSaved && !!analysisUnitVersion}
         previewUnavailable={!analysisUnitVersion ? '绑定已发布的分析单元版本后可预览。'
           : !saved.draftRevision || !unitBindingSaved ? '保存草稿后可润色规则并查看效果预览。' : undefined}

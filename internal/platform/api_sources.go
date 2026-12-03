@@ -151,7 +151,9 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 		return s.checkHaierConnection(rq, settings)
 	}
 	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC()}
+	started := time.Now()
 	err := s.apiTester.Test(rq.r.Context(), settings, credentials)
+	elapsed := time.Since(started)
 	var validation *apiconnection.ValidationError
 	switch {
 	case err == nil:
@@ -161,7 +163,8 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	case errors.As(err, &validation):
 		return sourceCheck{}, apiValidationProblem(err)
 	case errors.Is(err, context.DeadlineExceeded):
-		check.Status, check.Message = "failed", "接口连接测试超时"
+		check.Status, check.Message = "failed", "接口在 "+elapsed.Round(100*time.Millisecond).String()+
+			" 内没有返回，已停止等待；请确认接口数据量或调大超时"
 	case errors.Is(err, apiconnection.ErrResponseTooLarge):
 		check.Status, check.Message = "failed", "接口响应超过 1 MiB，请使用返回数据量更小的测试路径"
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
@@ -170,4 +173,50 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 		check.Status, check.Message = "failed", "接口测试请求失败，请核对接口地址、测试路径及鉴权配置"
 	}
 	return check, nil
+}
+
+// apiQueryInputs lists the request parameters a unified parameter may bind for this
+// connection. Every fixed query parameter is bindable unless the platform reserves it,
+// so connections saved before this policy keep working without an opt-in list.
+func (s *Server) apiQueryInputs(rq *request, source sourceRegistration) []string {
+	if source.API == nil {
+		return nil
+	}
+	if len(source.API.QueryInputs) != 0 {
+		return source.API.QueryInputs
+	}
+	credentials, err := s.getAPICredentials(rq, source.ID)
+	if err != nil {
+		return nil
+	}
+	return source.API.WritableQueryInputs(credentials.QueryParams)
+}
+
+// apiQueryInputScope returns the writable positions and the fixed query for validation.
+func (s *Server) apiQueryInputScope(rq *request, source sourceRegistration) ([]string, string) {
+	if source.API == nil {
+		return nil, ""
+	}
+	credentials, err := s.getAPICredentials(rq, source.ID)
+	if err != nil {
+		return source.API.QueryInputs, ""
+	}
+	return source.API.SelectableQueryInputs(credentials.QueryParams), credentials.QueryParams
+}
+
+// queryInputScope caches the writable API request parameters for one source.
+func (rq *request) queryInputScope(s *Server, sourceID string) []string {
+	if scope, ok := rq.apiInputScopes[sourceID]; ok {
+		return scope
+	}
+	source, exists := rq.tenant.Sources[sourceID]
+	if !exists || source.API == nil {
+		return nil
+	}
+	scope := s.apiQueryInputs(rq, source)
+	if rq.apiInputScopes == nil {
+		rq.apiInputScopes = map[string][]string{}
+	}
+	rq.apiInputScopes[sourceID] = scope
+	return scope
 }

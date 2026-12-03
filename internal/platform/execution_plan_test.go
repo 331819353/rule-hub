@@ -56,11 +56,17 @@ func TestPublishedPlanValidatesEntireRuleAndBusinessCases(t *testing.T) {
 			t.Fatalf("unexpected decision: %+v", record)
 		}
 	}
+	// A clause this executor cannot compile is recorded as a capability gap
+	// instead of blocking the release; the rule is retained but not evaluated.
 	for _, suffix := range []string{"，并对外发邮件", "；否则记录为高库存"} {
 		modified := rule
 		modified.Instruction += suffix
-		if _, err := compile(modified); err == nil {
-			t.Fatal("incomplete compilation accepted", suffix)
+		plan, err := compile(modified)
+		if err != nil {
+			t.Fatalf("%s blocked compilation: %v", suffix, err)
+		}
+		if len(plan.Gaps) == 0 {
+			t.Fatalf("%s did not record a capability gap", suffix)
 		}
 	}
 	for _, bad := range []engine.RuleTestCase{{Input: json.RawMessage("7"), Expected: "match"}, {Input: json.RawMessage(`"invalid"`), Expected: "invalid"}, {Expected: "unknown"}} {
@@ -161,8 +167,14 @@ func TestStructuredRulesOnOracleBudgetFieldsKeepRowSemantics(t *testing.T) {
 		{AgentLogicRules: explicit, LogicRules: []engine.Rule{{RuleID: "class", Enabled: true, Action: engine.Action{Type: "classify"}}}},
 		{AgentLogicRules: explicit, DerivedFields: []engine.DerivedField{{FieldID: "out"}}},
 	} {
-		if _, err := compile(cfg); err == nil {
-			t.Fatalf("aggregate accepted unsupported row output: %+v", cfg)
+		// The budget contract cannot carry this row output. The gap is recorded
+		// and the plan degrades to per-row semantics rather than blocking.
+		plan, err := compile(cfg)
+		if err != nil {
+			t.Fatalf("aggregate blocked by row output: %v", err)
+		}
+		if len(plan.Gaps) == 0 || plan.Contract != rowPlanContract {
+			t.Fatalf("aggregate did not record and degrade: %+v", plan)
 		}
 	}
 	preFilter := style

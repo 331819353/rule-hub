@@ -1,6 +1,6 @@
 import { arrayValue, objectValue, textValue, type Field, type JsonObject, type SourceTable } from './api'
 import { ActionEditor, ColumnEditor, ConditionEditor, DerivedFieldEditor } from './RuleEditor'
-import { sceneDatasets, type SceneEditProps } from './SceneFields'
+import { datasetAlias, sceneDatasets, type SceneEditProps } from './SceneFields'
 import { AddButton, Guidance, OrderButtons, RemoveButton, TextInput } from './ui'
 
 export function StructuredRules({ config, change, readOnly, tables }: SceneEditProps & { tables?: SourceTable[] }) {
@@ -19,7 +19,7 @@ export function StructuredRules({ config, change, readOnly, tables }: SceneEditP
   const patch = (updates: JsonObject) => change({ ...config, dataScope: { ...scope, tableId: table.tableId }, columns, ...updates })
   return <details className="card rule-flow-disclosure"><summary>结构化条件与派生字段</summary>
     <div className="fields rule-disclosure-content">
-      <p className="muted">以下设置作用于首个数据集「{first.name || table.name || table.tableId}」。逻辑规则按顺序执行，随后应用样式规则。</p>
+      <p className="muted">以下设置作用于首个数据集「{datasetAlias(first) || table.name || table.tableId}」。逻辑规则按顺序执行，随后应用样式规则。</p>
       <DerivedFieldEditor value={derived} change={derivedFields => patch({ derivedFields })} readOnly={readOnly} />
       {(['logicRules', 'styleRules'] as const).map(key => {
         const style = key === 'styleRules'

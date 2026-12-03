@@ -445,20 +445,27 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	}
 	var result engine.RuleOptimization
 	datasets := make(map[string]string, len(cfg.Datasets))
+	// The optimizer must resolve business wording against the fields the dataset
+	// actually exposes. Without them it can only echo the user's words back, and
+	// a name that does not exist would later fail to compile.
+	fields := make(map[string][]body, len(cfg.Datasets))
 	for index, dataset := range cfg.Datasets {
 		binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
 		datasets[dataset.DatasetID] = effectDatasetName(dataset, binding.Table.Name, index)
+		fields[dataset.DatasetID] = datasetFieldCandidates(cfg, dataset.DatasetID, binding.Table)
 	}
 	var optimizationErr error
 	if s.piAgent == nil {
 		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则优化服务", "")
 	} else {
-		optimizationErr = s.piAgent.run(ctx, "optimize", body{"scene": cfg.Name, "datasets": datasets, "drafts": sent}, &result, func() error {
-			if !result.InheritDatasetScopes(sent.Logic, sent.Style) {
-				return invalidPiOutput()
-			}
-			return nil
-		})
+		optimizationErr = s.piAgent.run(ctx, "optimize",
+			body{"scene": cfg.Name, "datasets": datasets, "datasetIds": cfg.RuleDatasetIDs(),
+				"datasetFields": fields, "drafts": sent}, &result, func() error {
+				if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), sent.Logic, sent.Style) {
+					return invalidPiOutput()
+				}
+				return nil
+			})
 	}
 	if optimizationErr != nil && (ctx.Err() != nil || !recoverablePiFailure(optimizationErr)) {
 		return nil, 0, optimizationErr
@@ -502,7 +509,7 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 		if err := sample.applyPlan(plan); err != nil {
 			return nil, 0, err
 		}
-		if len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
+		if len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
 			input.SampleOnly = false
 		}
 	} else if compileErr != nil && sample.budget != nil {
@@ -519,6 +526,14 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 	}
 	if result.Fallback != nil {
 		return result, 200, nil
+	}
+	// Say which rules did not take effect. Without this the answer silently shows
+	// unprocessed data and looks like the configuration lost data.
+	if plan != nil && len(plan.Gaps) > 0 {
+		if result.Preview == nil {
+			result.Preview = &ruleAgentPreview{Title: cfg.Name}
+		}
+		result.Preview.Notes = append(planGapNotes(plan.Gaps), result.Preview.Notes...)
 	}
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
 		config: planCardConfig(effectCardConfig(cfg, design), plan), scope: sample.scope}

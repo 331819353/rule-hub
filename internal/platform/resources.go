@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -916,12 +917,22 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
+	// Capabilities this release asked for but the executor cannot evaluate are
+	// stored instead of blocking publication, so one addition covers every rule
+	// already waiting for it.
+	if strings.TrimSpace(o.Code) != "" && recordCapabilityGaps(rq.tenant, strings.TrimSuffix(kind, "s"), o.Code, checked.gaps) {
+		rq.audit(objectTypes[kind]+".capability_gaps", o.Code)
+	}
+	response := body{"version": number, "currentVersion": number}
+	if gaps := capabilityGapView2(checked.gaps); len(gaps) > 0 {
+		response["capabilityGaps"] = gaps
+	}
 	o.Versions[number] = next
 	o.CurrentVersion = &number
 	o.Publications[scope] = publication{Fingerprint: hash, Version: number}
 	rq.tenant.ReleaseRevision++
 	rq.audit(objectTypes[kind]+".publish", o.Code)
-	return body{"version": number, "currentVersion": number}, 200, nil
+	return response, 200, nil
 }
 
 type reference struct {
@@ -1485,6 +1496,127 @@ func (s *Server) prepareDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	return binding, opts, appliedParams, err
 }
 
+// datasetQueryConfig returns the configuration a read should use. The caller keeps
+// its own copy, so the merged inputs travel back with the configuration instead of
+// being written into a struct the caller never sees again.
+func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID string, params map[string]any) (engine.Config, error) {
+	if err := s.mergeDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// mergeDatasetAPIInputFilters keeps the two responsibilities apart on the wire. A
+// dataset's input filter narrows which rows a request reads; a unified parameter
+// carries the caller's value through. When both name one position the request sends
+// both members, so the caller's value is never replaced by the stored filter.
+func (s *Server) mergeDatasetAPIInputFilters(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
+	unified := make(map[string]any, len(cfg.APIInputValues))
+	maps.Copy(unified, cfg.APIInputValues)
+	if err := s.applyDatasetAPIInputFilters(rq, cfg, datasetID, params); err != nil {
+		return err
+	}
+	for path, filtered := range cfg.APIInputValues {
+		shared, both := unified[path]
+		if !both || reflect.DeepEqual(shared, filtered) {
+			continue
+		}
+		cfg.APIInputValues[path] = joinAPIInputValues(shared, filtered)
+	}
+	return nil
+}
+
+// joinAPIInputValues sends both members for one position. A structured unified value
+// cannot be repeated, so it stays as the caller supplied it.
+func joinAPIInputValues(unified, filtered any) any {
+	if !requestInputList(filtered) || !requestInputList(unified) {
+		return unified
+	}
+	return append(inputMembers(unified), inputMembers(filtered)...)
+}
+
+func requestInputList(value any) bool {
+	switch value.(type) {
+	case map[string]any, searchRange:
+		return false
+	}
+	return true
+}
+
+func inputMembers(value any) []any {
+	if list, ok := value.([]any); ok {
+		return slices.Clone(list)
+	}
+	return []any{value}
+}
+
+// applyDatasetAPIInputFilters merges the inputs a dataset always sends with the ones
+// unified parameters resolved for this request. Dataset values are resolved first, so
+// the same position cannot be written twice with different meanings.
+func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
+	if datasetID == "" && len(cfg.Datasets) > 0 {
+		datasetID = cfg.Datasets[0].DatasetID
+	}
+	dataset, ok := datasetByID(*cfg, datasetID)
+	if !ok || len(dataset.APIInputFilters) == 0 {
+		return nil
+	}
+	values := make(map[string]any, len(dataset.APIInputFilters))
+	for _, filter := range dataset.APIInputFilters {
+		members := make([]any, 0, len(filter.Values))
+		for _, value := range filter.Values {
+			if value.ParameterID == "" {
+				// An author may type several values separated by commas in one field.
+				for _, member := range strings.Split(value.Fixed, ",") {
+					if member = strings.TrimSpace(member); member != "" {
+						members = append(members, member)
+					}
+				}
+				continue
+			}
+			asset, exists := rq.tenant.ParameterAssets[value.ParameterID]
+			if !exists {
+				return badConfig("/config/datasets", "数据集过滤引用的参数已不可用，请重新选择")
+			}
+			resolved, present := params[asset.Code]
+			if !present || resolved == nil {
+				continue
+			}
+			if list, ok := resolved.([]any); ok {
+				members = append(members, list...)
+				continue
+			}
+			members = append(members, resolved)
+		}
+		if len(members) == 0 {
+			continue
+		}
+		if len(members) == 1 {
+			values[filter.Input] = members[0]
+		} else {
+			values[filter.Input] = members
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	if cfg.APIInputValues == nil {
+		cfg.APIInputValues = make(map[string]any, len(values))
+	}
+	// The map is shared with the caller, so results reach the read that follows.
+	maps.Copy(cfg.APIInputValues, values)
+	return nil
+}
+
+func datasetByID(cfg engine.Config, datasetID string) (engine.Dataset, bool) {
+	for _, dataset := range cfg.Datasets {
+		if dataset.DatasetID == datasetID {
+			return dataset, true
+		}
+	}
+	return engine.Dataset{}, false
+}
+
 func datasetSourceConditions(cfg engine.Config) []engine.Condition {
 	if cfg.DataScope.FixedFilter != nil {
 		// withSearchConditions includes resolved parameters in this filter.
@@ -1495,6 +1627,10 @@ func datasetSourceConditions(cfg engine.Config) []engine.Condition {
 
 func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID string, g map[string]grant, params map[string]any,
 	opts engine.Options, allowPartial bool) (engine.Result, error) {
+	cfg, err := s.datasetQueryConfig(rq, cfg, datasetID, params)
+	if err != nil {
+		return engine.Result{}, err
+	}
 	binding, opts, appliedParams, err := s.prepareDatasetQuery(rq, cfg, datasetID, g, params, opts)
 	if err != nil {
 		return engine.Result{}, err

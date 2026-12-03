@@ -19,7 +19,13 @@ import (
 )
 
 const (
-	probeTimeout    = 4 * time.Second
+	// dialTimeout bounds only the TCP/TLS handshake, so an unreachable host
+	// fails fast without waiting on business logic.
+	dialTimeout = 5 * time.Second
+	// responseTimeout bounds the whole request. Business interfaces in this
+	// deployment compute aggregates server-side and answer in 1-15 seconds, so a
+	// handshake-sized budget made healthy interfaces look unreachable.
+	responseTimeout = 60 * time.Second
 	maxResponseSize = 1 << 20
 )
 
@@ -121,7 +127,11 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 	if err != nil {
 		return Credentials{}, err
 	}
-	credentials.QueryParams, err = resolveQueryInputs(cfg.QueryInputs, query, inputs)
+	paths, err := bindablePaths(cfg, query, inputs)
+	if err != nil {
+		return Credentials{}, err
+	}
+	credentials.QueryParams, err = resolveQueryInputs(paths, query, inputs)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -318,10 +328,10 @@ type Tester struct {
 }
 
 func NewTester(localMode bool) *Tester {
-	localDialer := net.Dialer{Timeout: probeTimeout}
+	localDialer := net.Dialer{Timeout: dialTimeout}
 	// Check the address chosen by DNS at dial time. Business services may
 	// use private network addresses, but never link-local or unspecified ones.
-	remoteDialer := net.Dialer{Timeout: probeTimeout, Control: func(_, address string, _ syscall.RawConn) error {
+	remoteDialer := net.Dialer{Timeout: dialTimeout, Control: func(_, address string, _ syscall.RawConn) error {
 		endpoint, err := netip.ParseAddrPort(address)
 		if err != nil || !endpoint.Addr().Unmap().IsGlobalUnicast() {
 			return ErrConnectionFailed
@@ -401,7 +411,7 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, responseTimeout)
 	defer cancel()
 	resp, err := p.get(ctx, cfg, credentials, target)
 	if err != nil {

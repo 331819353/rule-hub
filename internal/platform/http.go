@@ -149,6 +149,8 @@ type request struct {
 	apiKeyID, apiTopicCode string
 	agentBodyDigest        string
 	topicPreviewStream     *topicPreviewStream
+	// apiInputScopes caches writable API request parameters per source for one request.
+	apiInputScopes map[string][]string
 }
 
 func (rq *request) decode(dst any) error {
@@ -512,6 +514,17 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		}
 	case "sources":
 		return s.sources(rq, parts)
+	case "capability-gaps":
+		// Recorded gaps are platform-maintenance data: they describe what business
+		// rules asked for and which capability is still missing.
+		if len(parts) == 1 && rq.r.Method == http.MethodGet {
+			if !rq.admin() {
+				return nil, 0, denied()
+			}
+			view := capabilityGapView(rq.tenant.CapabilityGaps)
+			view["capabilities"] = staticCapabilityGaps
+			return view, http.StatusOK, nil
+		}
 	case "result-tables":
 		if len(parts) == 1 && rq.r.Method == http.MethodGet {
 			return s.resultTables(rq), http.StatusOK, nil

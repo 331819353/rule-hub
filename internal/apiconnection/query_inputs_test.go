@@ -91,3 +91,62 @@ func TestQueryInputsValidateDeclarationsAndTemplates(t *testing.T) {
 	_, err = Normalize(cfg)
 	assertField(t, err, "/queryInputs")
 }
+
+func TestFixedParametersAreBindableWithoutDeclaration(t *testing.T) {
+	fixed := url.Values{"jspCode": {"bcb4"}, "createDate": {"2026-04-06"}, "paramCollection": {"A03032,R0101"},
+		"page": {"2"}, "cursor": {"abc"}}.Encode()
+	cfg := Config{BaseURL: "https://reports.example"}
+	if got, want := cfg.WritableQueryInputs(fixed), []string{"/createDate", "/paramCollection"}; !slices.Equal(got, want) {
+		t.Fatalf("writable = %v, want %v", got, want)
+	}
+	credentials := Credentials{QueryParams: fixed}
+	updated, err := NormalizeCredentials(cfg, Credentials{QueryParams: fixed})
+	if err != nil || updated.QueryParams != credentials.QueryParams {
+		t.Fatalf("fixed defaults changed: %q, %v", updated.QueryParams, err)
+	}
+	resolved, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/createDate": "2026-05-01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query, _ := url.ParseQuery(resolved.QueryParams)
+	if query.Get("createDate") != "2026-05-01" || query.Get("paramCollection") != "A03032,R0101" || query.Get("page") != "2" {
+		t.Fatalf("unexpected query %s", resolved.QueryParams)
+	}
+}
+
+func TestReservedAndUnknownPositionsRejectBindings(t *testing.T) {
+	fixed := url.Values{"jspCode": {"bcb4"}, "page": {"2"}, "createDate": {"2026-04-06"}}.Encode()
+	cfg := Config{BaseURL: "https://reports.example"}
+	for path, field := range map[string]string{"/page": "/apiInput", "/jspCode": "/apiInput", "/absent": "/apiInput"} {
+		_, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{path: "x"})
+		assertField(t, err, field)
+	}
+	for _, path := range []string{"/page", "/jspCode"} {
+		if err := cfg.ValidateQueryInput(fixed, path); err == nil {
+			t.Fatalf("%s must stay reserved", path)
+		}
+	}
+	if err := cfg.ValidateQueryInput(fixed, "/createDate"); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.ControlsQueryKey("createDate") || cfg.ControlsQueryKey("page") || cfg.ControlsQueryKey("jspCode") {
+		t.Fatal("cursor guard must skip reserved keys")
+	}
+}
+
+func TestDeclaredInputsNarrowTheWritableSet(t *testing.T) {
+	fixed := url.Values{"year": {"2026"}, "region": {"north"}, "p": {`[{"value":false}]`}}.Encode()
+	cfg := Config{BaseURL: "https://reports.example", QueryInputs: []string{"/year"}}
+	if got, want := cfg.SelectableQueryInputs(fixed), []string{"/year"}; !slices.Equal(got, want) {
+		t.Fatalf("selectable = %v, want %v", got, want)
+	}
+	_, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/region": "south"})
+	assertField(t, err, "/apiInput")
+	cfg.QueryInputs = []string{"/p/0/value"}
+	if _, err := normalizeCredentials(cfg, Credentials{QueryParams: fixed}, map[string]any{"/p/0/value": "on"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ControlsQueryKey("region") || !cfg.ControlsQueryKey("p") {
+		t.Fatal("explicit declarations must still narrow controllable keys")
+	}
+}

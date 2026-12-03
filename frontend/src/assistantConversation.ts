@@ -1,5 +1,5 @@
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { sceneDatasets } from './SceneFields'
+import { sceneDatasetNames, sceneDatasets } from './SceneFields'
 import { describeDiagnostic, type DiagnosticRegistry } from './assistantDiagnostics'
 import { arrayValue, textValue, type JsonObject } from './api'
 import { labels, propose, type EditorForm } from './assistantBinding'
@@ -162,7 +162,7 @@ export function ruleStep(prompt:string,form:EditorForm):Step {
       const finish=(body:string):Step=>{
         const max=old?rules.length:rules.length+1,position=Number(/第\s*(\d+)\s*位/.exec(prompt)?.[1]??(/置顶|最高优先/.test(prompt)?1:old?index+1:max))
         if(position<1||position>max)return {text:`目标位置超出范围（1–${max}），未修改。`}
-        const sets=sceneDatasets(view);const options=[{value:'*',names:['全部数据集'],label:'全部数据集'},...(old?[{value:'=',names:['保持原范围'],label:'保持原范围'}]:[]),...sets.map(d=>({value:d.datasetId,names:[d.datasetId,d.name||''],label:`${d.name||d.datasetId} · ${d.datasetId}`}))]
+        const sets=sceneDatasets(view);const datasetLabels=sceneDatasetNames(sets);const options=[{value:'*',names:['全部数据集'],label:'全部数据集'},...(old?[{value:'=',names:['保持原范围'],label:'保持原范围'}]:[]),...sets.map(d=>({value:d.datasetId,names:[d.datasetId,datasetLabels.get(d.datasetId)||''],label:`${datasetLabels.get(d.datasetId)||d.datasetId} · ${d.datasetId}`}))]
         if(old&&!/数据集|范围|绑定|排除/.test(prompt))return build(body,position,'keep')
         return choose('规则作用范围',options,prompt,id=>build(body,position,id==='='?'keep':id==='*'?'all':/排除/.test(prompt)?'exclude':'bind',id))
       }

@@ -120,6 +120,9 @@ type plannedRuleDataset struct {
 type rulePreflight struct {
 	config   engine.Config
 	datasets []plannedRuleDataset
+	// gaps collects capabilities the executor could not evaluate. They are
+	// persisted on release so maintainers can fill them later.
+	gaps []capabilityGap
 }
 
 func (p rulePreflight) view() body {
@@ -127,7 +130,33 @@ func (p rulePreflight) view() body {
 	for _, dataset := range p.datasets {
 		plans = append(plans, dataset.spec.Plan)
 	}
-	return body{"datasets": plans}
+	out := body{"datasets": plans}
+	if gaps := capabilityGapView2(p.gaps); len(gaps) > 0 {
+		out["capabilityGaps"] = gaps
+	}
+	return out
+}
+
+// capabilityGapView2 renders compile-time gaps for API responses.
+func capabilityGapView2(gaps []capabilityGap) []body {
+	items := make([]body, 0, len(gaps))
+	for _, gap := range gaps {
+		item := body{"kind": gap.Kind, "message": gap.Message}
+		if gap.RuleID != "" {
+			item["ruleId"] = gap.RuleID
+		}
+		if gap.Field != "" {
+			item["field"] = gap.Field
+		}
+		if gap.Instruction != "" {
+			item["instruction"] = gap.Instruction
+		}
+		if gap.DatasetID != "" {
+			item["datasetId"] = gap.DatasetID
+		}
+		items = append(items, item)
+	}
+	return items
 }
 
 // The rule author must be able to both read and compute with each input.
@@ -198,6 +227,12 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 		if rules.HasConflictForDataset(rulePreviewScope(cfg, dataset.DatasetID), cfg.AgentLogicRules, cfg.AgentStyleRules) {
 			err := badConfig("/config/ruleOptimization", "请先处理适用规则中的冲突")
 			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
+		}
+		for _, gap := range plan.Gaps {
+			if gap.DatasetID == "" {
+				gap.DatasetID = dataset.DatasetID
+			}
+			checked.gaps = append(checked.gaps, gap)
 		}
 		checked.datasets = append(checked.datasets, plannedRuleDataset{spec: spec, table: binding.Table, access: access})
 	}

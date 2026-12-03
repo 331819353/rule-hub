@@ -10,6 +10,10 @@ import (
 // walkCompleteDataset executes all authorized source rows once. The visitor's
 // pages are provisional until the complete source and every callback succeed.
 func (s *Server) walkCompleteDataset(rq *request, cfg engine.Config, datasetID string, grants map[string]grant, params map[string]any, opts engine.Options, visit func(engine.Result) error) error {
+	cfg, err := s.datasetQueryConfig(rq, cfg, datasetID, params)
+	if err != nil {
+		return err
+	}
 	binding, opts, applied, err := s.prepareDatasetQuery(rq, cfg, datasetID, grants, params, opts)
 	if err != nil {
 		return err

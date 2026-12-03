@@ -1,6 +1,6 @@
 import { admin, arrayValue, collect, getTables, objectValue, textValue, type JsonObject, type Resource, type ResourceType, type ServiceType, type Version } from './api'
 import { ticketConstraints, versionName } from './templates'
-import { SceneAnalysis } from './SceneFields'
+import { SceneAnalysis, datasetAlias, type SceneDataset } from './SceneFields'
 import { rulesInPriorityOrder } from './rulePriority'
 import { topicUnitVersion } from './topicUnits'
 import { AddButton, ErrorNotice, JsonField, Loading, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
@@ -121,6 +121,16 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
         .map(field => ({ fieldId: field.fieldId, label: field.alias }))
     }
     return arrayValue<JsonObject>(scene?.columns).filter(column => column.visible === true)
+  }
+
+  // A dataset keeps its configured alias; the result table name is only the
+  // fallback, so a rename of the table never leaks into another unit's output.
+  function datasetName(scene: JsonObject | undefined, id: string, fallback = '默认数据集') {
+    const datasets = arrayValue<JsonObject>(scene?.datasets)
+    const index = datasets.findIndex(dataset => textValue(dataset.datasetId) === id)
+    const dataset = datasets[index] ?? datasets[0]
+    const tableId = textValue(dataset?.tableId) || objectValue(scene?.dataScope).tableId
+    return datasetAlias(dataset as SceneDataset) || tables.data?.find(item => item.tableId === tableId)?.name || fallback
   }
 
   function packageDatasets(scene?: PublishedResource) {
@@ -259,7 +269,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
             const id = textValue(dataset.datasetId)
             const entries = arrayValue<JsonObject>(section.detailDatasets)
             const selected = arrayValue<string>(entries.find(item => item.datasetId === id)?.publicFieldIds)
-            return <fieldset key={id}><legend>{textValue(dataset.name) || id} · 明细公开列</legend>
+            return <fieldset key={id}><legend>{datasetName(scene?.config, id)} · 明细公开列</legend>
               {visibleColumns(scene?.config, id).map(column => {
                 const field = textValue(column.fieldId)
                 return <label className="check" key={field}><input type="checkbox" checked={selected.includes(field)} disabled={readOnly}
@@ -281,8 +291,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
           {resultDatasets.length > 0 && <ul className="muted rule-flow-notes">
             {resultDatasets.map(dataset => {
               const id = textValue(dataset.datasetId)
-              const table = arrayValue<JsonObject>(scene?.config?.datasets).find(item => item.datasetId === id)
-              const name = textValue(table?.name) || tables.data?.find(item => item.tableId === table?.tableId)?.name || '默认数据集'
+              const name = datasetName(scene?.config, id)
               const fields = visibleColumns(scene?.config, id).filter(column => arrayValue<string>(dataset.publicFieldIds).includes(textValue(column.fieldId)))
               return <li key={id}>{name} · {fields.map(column => textValue(column.label)).join('、')}</li>
             })}

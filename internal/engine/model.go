@@ -45,6 +45,21 @@ type Dataset struct {
 	SourceID  string     `json:"sourceId"`
 	TableID   string     `json:"tableId"`
 	Filter    *Condition `json:"filter,omitempty"`
+	// APIInputFilters are the request inputs an interface dataset always sends,
+	// so its rows are narrowed before anything else reaches the unit.
+	APIInputFilters []DatasetAPIInputFilter `json:"apiInputFilters,omitempty"`
+}
+
+type DatasetAPIInputFilter struct {
+	Input string `json:"input"`
+	// Values combine fixed text and unified parameters. One input with several
+	// values is sent as an array, which upstream reads as a multi-value filter.
+	Values []DatasetAPIInputValue `json:"values"`
+}
+
+type DatasetAPIInputValue struct {
+	Fixed       string `json:"fixed,omitempty"`
+	ParameterID string `json:"parameterId,omitempty"`
 }
 
 type Parameter struct {

@@ -329,19 +329,27 @@ func unitParameterCondition(binding engine.UnifiedParameterFieldBinding, paramTy
 	return condition, nil
 }
 
-func permitsAPIInput(t *tenantState, table engine.Table, path string) bool {
-	source := t.Sources[table.SourceID]
-	return table.Kind == "apiResult" && source.API != nil && slices.Contains(source.API.QueryInputs, path)
+func permitsAPIInput(s *Server, rq *request, table engine.Table, path string) bool {
+	if table.Kind != "apiResult" {
+		return false
+	}
+	return slices.Contains(rq.queryInputScope(s, table.SourceID), path)
 }
 
-func validateAPIInputBinding(t *tenantState, table engine.Table, binding engine.UnifiedParameterFieldBinding, path string) error {
-	if !permitsAPIInput(t, table, binding.APIInput) {
-		return badConfig(path+"/apiInput", "请选择该 API 数据源已声明的可控入参")
+func validateAPIInputBinding(s *Server, rq *request, table engine.Table, binding engine.UnifiedParameterFieldBinding, path string) error {
+	if !permitsAPIInput(s, rq, table, binding.APIInput) {
+		return badConfig(path+"/apiInput", "请选择该数据源固定查询参数中的入参位置")
 	}
 	if binding.FieldID != "" || binding.Operator != "" || binding.Transform != "" || binding.ValueSource != "" || len(binding.ValueMap) != 0 || binding.FallbackToRaw {
 		return badConfig(path, "API 入参关联只需选择入参位置。字段筛选请单独添加字段关联")
 	}
 	return nil
+}
+
+// isAPIResultTable reports whether the table is backed by an HTTP interface. Such
+// tables expose no local predicates: callers narrow them through query inputs.
+func isAPIResultTable(table registeredTable) bool {
+	return table.Registration != nil && table.Registration.API != nil
 }
 
 func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) error {
@@ -400,8 +408,13 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 			if !granted {
 				return denied()
 			}
+			// An API result table has no server-side index or predicate pushdown, so
+			// a unified parameter can only reach it through its request inputs.
+			if isAPIResultTable(table) && target.APIInput == "" {
+				return badConfig(path+"/apiInput", "接口数据源的数据集只支持关联 API 入参")
+			}
 			if target.APIInput != "" {
-				if err := validateAPIInputBinding(rq.tenant, table.Table, target, path); err != nil {
+				if err := validateAPIInputBinding(s, rq, table.Table, target, path); err != nil {
 					return err
 				}
 				key := [2]string{target.DatasetID, target.APIInput}

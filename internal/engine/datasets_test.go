@@ -114,6 +114,35 @@ func TestAgentConfigurationValidation(t *testing.T) {
 	}
 }
 
+func TestDatasetAliasIsAcceptedAndBounded(t *testing.T) {
+	cfg := FixtureConfig(FixtureTables()[0].ID)
+	cfg.Datasets = []Dataset{{DatasetID: "details", Name: "工单明细", SourceID: "src", TableID: "tbl"},
+		{DatasetID: "daily", Name: "每日统计", SourceID: "src", TableID: "tbl"}}
+	if issues := AgentConfigIssues(cfg); len(issues) != 0 {
+		t.Fatalf("distinct aliases must be accepted, got %+v", issues)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := DecodeConfig(raw)
+	if err != nil || reloaded.Datasets[1].Name != "每日统计" {
+		t.Fatalf("a dataset alias did not survive a round trip: %+v, %v", reloaded.Datasets, err)
+	}
+	cfg.Datasets[0].Name = "  工单明细 "
+	cfg.Datasets[1].Name = strings.Repeat("中", maxDatasetNameRunes+1)
+	issues := AgentConfigIssues(cfg)
+	found := make(map[string]string, len(issues))
+	for _, problem := range issues {
+		found[problem.Field] = problem.Message
+	}
+	for _, field := range []string{"/config/datasets/0/name", "/config/datasets/1/name"} {
+		if found[field] == "" {
+			t.Errorf("expected an alias issue for %s; got %+v", field, issues)
+		}
+	}
+}
+
 func TestFieldComparisonFiltersRowsAndChecksBothPermissions(t *testing.T) {
 	table := Table{ID: "scores", SortKeyFieldIDs: []string{"id"}, Fields: []Field{
 		{ID: "id", Alias: "id", Type: "string"},
@@ -199,5 +228,67 @@ func TestPublicRuleFieldComparisonUsesRightFieldGrantAndAlias(t *testing.T) {
 	condition := rules.LogicRules[0]["condition"].(map[string]any)
 	if condition["field"] != "priority" || condition["rightField"] != "regionCode" || condition["rightFieldId"] != nil {
 		t.Fatalf("unexpected serialized comparison: %+v", condition)
+	}
+}
+
+func TestDatasetAPIInputFiltersAreValidatedAndRoundTrip(t *testing.T) {
+	raw := json.RawMessage(`{"name":"接口单元","datasets":[{"datasetId":"daily","sourceId":"src","tableId":"tbl",
+		"apiInputFilters":[{"input":"/area","values":[{"fixed":"east"},{"parameterId":"param_1"},{"fixed":"west"}]},
+			{"input":"/areaCode","values":[{"parameterId":"param_2"}]}]}]}`)
+	cfg, err := DecodeConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := AgentConfigIssues(cfg); len(issues) != 0 {
+		t.Fatalf("a fixed value mixed with parameters must be accepted, got %+v", issues)
+	}
+	reloaded, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := DecodeConfig(reloaded)
+	if err != nil || !reflect.DeepEqual(again.Datasets[0].APIInputFilters, cfg.Datasets[0].APIInputFilters) {
+		t.Fatalf("API input filters did not survive a round trip: %+v, %v", again.Datasets, err)
+	}
+
+	cases := []struct {
+		name   string
+		filter DatasetAPIInputFilter
+		field  string
+	}{
+		{"missing input", DatasetAPIInputFilter{Values: []DatasetAPIInputValue{{Fixed: "east"}}}, "/config/datasets/0/apiInputFilters/0/input"},
+		{"padded input", DatasetAPIInputFilter{Input: " /area", Values: []DatasetAPIInputValue{{Fixed: "east"}}}, "/config/datasets/0/apiInputFilters/0/input"},
+		{"no values", DatasetAPIInputFilter{Input: "/area"}, "/config/datasets/0/apiInputFilters/0/values"},
+		{"empty value", DatasetAPIInputFilter{Input: "/area", Values: []DatasetAPIInputValue{{}}}, "/config/datasets/0/apiInputFilters/0/values/0"},
+		{"both sources", DatasetAPIInputFilter{Input: "/area", Values: []DatasetAPIInputValue{{Fixed: "east", ParameterID: "param_1"}}},
+			"/config/datasets/0/apiInputFilters/0/values/0"},
+		{"padded fixed value", DatasetAPIInputFilter{Input: "/area", Values: []DatasetAPIInputValue{{Fixed: " east "}}},
+			"/config/datasets/0/apiInputFilters/0/values/0/fixed"},
+	}
+	for _, test := range cases {
+		cfg.Datasets[0].APIInputFilters = []DatasetAPIInputFilter{test.filter}
+		found := false
+		for _, problem := range AgentConfigIssues(cfg) {
+			if problem.Field == test.field {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected an issue for %s, got %+v", test.name, test.field, AgentConfigIssues(cfg))
+		}
+	}
+
+	cfg.Datasets[0].APIInputFilters = []DatasetAPIInputFilter{
+		{Input: "/area", Values: []DatasetAPIInputValue{{Fixed: "east"}}},
+		{Input: "/area", Values: []DatasetAPIInputValue{{Fixed: "west"}}},
+	}
+	found := false
+	for _, problem := range AgentConfigIssues(cfg) {
+		if problem.Field == "/config/datasets/0/apiInputFilters/1/input" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a repeated API input was accepted, got %+v", AgentConfigIssues(cfg))
 	}
 }

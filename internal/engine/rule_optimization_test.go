@@ -62,3 +62,40 @@ func TestOptimizationInheritsAndFiltersMultipleDatasetScopes(t *testing.T) {
 		t.Fatal("accepted a merge across different dataset scopes")
 	}
 }
+
+func TestOptimizationKeepsAnInferredScopeThatOnlyNarrows(t *testing.T) {
+	allowed := []string{"monthly", "daily"}
+	logic := []AgentRule{
+		{RuleID: "monthly", Enabled: true, RuleDatasetScope: RuleDatasetScope{DatasetIDs: []string{"monthly"}}},
+		{RuleID: "all", Enabled: true},
+	}
+	cards := func(scopes ...RuleDatasetScope) *RuleOptimization {
+		result := &RuleOptimization{StyleCards: []RuleCard{}, Changes: []string{"按字段判断范围"}, Conflicts: []RuleConflict{}}
+		for i, scope := range scopes {
+			result.LogicCards = append(result.LogicCards, RuleCard{
+				Title: "Card", Instruction: "Instruction.", SourceRuleIDs: []string{[]string{"monthly", "all"}[i]}, RuleDatasetScope: scope,
+			})
+		}
+		return result
+	}
+
+	narrowed := cards(RuleDatasetScope{DatasetIDs: []string{"monthly"}}, RuleDatasetScope{ExcludedDatasetIDs: []string{"daily"}})
+	if !narrowed.ResolveDatasetScopes(allowed, logic, nil) || !narrowed.LogicCards[1].sameAs(RuleDatasetScope{ExcludedDatasetIDs: []string{"daily"}}) {
+		t.Fatal("an unbound source may be narrowed by excluding a dataset")
+	}
+
+	widened := cards(RuleDatasetScope{DatasetIDs: []string{"monthly", "daily"}}, RuleDatasetScope{})
+	if !widened.ResolveDatasetScopes(allowed, logic, nil) || !widened.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+		t.Fatal("a card may not add a dataset its source did not bind")
+	}
+
+	unknown := cards(RuleDatasetScope{DatasetIDs: []string{"weekly"}}, RuleDatasetScope{})
+	if !unknown.ResolveDatasetScopes(allowed, logic, nil) || !unknown.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+		t.Fatal("a card may not reference a dataset outside the configuration")
+	}
+
+	unbound := cards(RuleDatasetScope{}, RuleDatasetScope{})
+	if !unbound.ResolveDatasetScopes(allowed, logic, nil) || !unbound.LogicCards[0].sameAs(logic[0].RuleDatasetScope) {
+		t.Fatal("an omitted scope still inherits the source drafts")
+	}
+}
