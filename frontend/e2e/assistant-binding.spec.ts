@@ -11,7 +11,9 @@ test('数据配置按目录消歧、预览、填入并可在编辑器撤销，�
     if (path.endsWith('/session')) return reply({user:{userId:'demo',role:'admin'},contentScope:'demo',csrfToken:'demo',capabilities:['scene.read','scene.create']})
     if (path.endsWith('/assistant/contexts')) return reply({contextId:'ctx',pageTitle:'项目',quickActions:[]})
     if (path.endsWith('/assistant/events')) return reply({})
-    if (route.request().method()!=='GET') writes.push(path)
+    // A preview is a read-only query the editor fires on its own; only state writes
+    // count as "writing to the server".
+    if (route.request().method()!=='GET' && !path.endsWith('/preview')) writes.push(path)
     return reply({items:path.endsWith('/result-tables')?[table]:path.endsWith('/parameter-assets')?assets:[]})
   })
   await page.goto('/scenes/new')

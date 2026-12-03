@@ -283,6 +283,7 @@ def verify_session_renewal(url, jar, session, postgres_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headed", action="store_true", help="show the Chromium window")
+    parser.add_argument("--only", help="run a single spec file", default=None)
     args = parser.parse_args()
     for program in ("docker", "go", "npm"):
         require(shutil.which(program), f"{program} is required")
@@ -306,6 +307,8 @@ def main():
                     "tenantId": tenant, "tableId": table.table_id, "fields": table.fields,
                 })}
                 browser = ["npm", "exec", "--", "playwright", "test"]
+                if args.only:
+                    browser.append(args.only)
                 if args.headed:
                     browser.append("--headed")
                 subprocess.run(browser, cwd=ROOT / "frontend", env=env, check=True, timeout=180)
