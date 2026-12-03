@@ -184,18 +184,18 @@ export function APIKeys({ csrf }: { csrf: string }) {
       <Card>
         {result.loading && <Loading />}
         <ErrorNotice error={result.error} retry={result.reload} />
-        {result.data?.length ? <TableScroll label="API Key 列表"><table>
+        {result.data?.length ? <TableScroll label="API Key 列表"><table className="management-list-table">
           <thead><tr><th scope="col">名称</th><th scope="col">授权主题</th><th scope="col">到期时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
           <tbody>{result.data.map(key => <tr key={key.keyId}>
             <th scope="row" className="management-description">{key.name}<code className="subline">{key.prefix}…</code></th>
-            <td className="management-description">{Object.keys(key.topics).map(code => {
+            <td data-label="授权主题" className="management-description row-description">{Object.keys(key.topics).map(code => {
               const binding = key.bindings?.[code]
               return <div key={code}>{code}<small className="subline">{binding?.callerId
                 ? Object.keys(binding.services).map(value => outputLabels[value as Output]).join('、') + ' · ' + binding.callerId
                 : '历史凭据 · 使用主题所有者授权'}</small></div>
-            })}</td><td className="management-date">{key.expiresAt ? formatTime(key.expiresAt) : '长期有效'}</td>
-            <td><Status status={key.revokedAt ? 'revoked' : key.expiresAt && Date.parse(key.expiresAt) <= Date.now() ? 'expired' : 'active'} /></td>
-            <td><div className="actions management-table-actions">
+            })}</td><td data-label="到期时间" className="management-date">{key.expiresAt ? formatTime(key.expiresAt) : '长期有效'}</td>
+            <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : key.expiresAt && Date.parse(key.expiresAt) <= Date.now() ? 'expired' : 'active'} /></td>
+            <td className="row-actions"><div className="actions management-table-actions">
               <Button className="compact-button" onClick={() => setActive(key)}>调用记录</Button>
               {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key" description={key.name}
                 confirmLabel="确认撤销" pendingLabel="正在撤销…" action={async () => {
@@ -211,8 +211,8 @@ export function APIKeys({ csrf }: { csrf: string }) {
         <APIKeyCalls basePath={'/api-keys/' + encodeURIComponent(active.keyId)} key={active.keyId} />
       </Card>}
     </div>
-    <dialog ref={dialog} className="dialog" aria-labelledby={dialogTitle} onCancel={event => { if (busy) event.preventDefault() }}>
-      <form className="fields" aria-busy={busy} onSubmit={async event => {
+    <dialog ref={dialog} className="dialog dialog-panes" aria-labelledby={dialogTitle} onCancel={event => { if (busy) event.preventDefault() }}>
+      <form className="dialog-form" aria-busy={busy} onSubmit={async event => {
         event.preventDefault()
         if (busy || !name.trim() || !selected.length) return
         setBusy(true); setError(undefined)
@@ -233,38 +233,42 @@ export function APIKeys({ csrf }: { csrf: string }) {
         }
       }}>
         <h2 id={dialogTitle}>新建 API Key</h2>
-        <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
-        <TextInput label="有效天数" type="number" min={1} max={90} step={1} required value={validDays}
-          onChange={event => setValidDays(event.target.value)} />
-        {catalog.loading && <Loading label="正在读取主题" />}
-        <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />
-        {available.length ? <fieldset className="management-options"><legend>授权分析主题</legend><div className="management-check-grid">
-          {available.map(topic => {
-            const checked = selected.some(item => item.code === topic.code && item.scope === topic.scope)
-            return <label className="check" key={topic.scope + '/' + topic.code}>
-              <input type="checkbox" checked={checked} disabled={busy || !checked && selected.some(item => item.code === topic.code)}
-                onChange={event => setSelected(items => event.target.checked ? [...items, topic] : items.filter(item => item !== topic))} />
-              <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
-            </label>
+        <div className="fields dialog-body">
+          <div className="field-grid key-identity">
+            <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
+            <TextInput label="有效天数" type="number" min={1} max={90} step={1} required value={validDays}
+              onChange={event => setValidDays(event.target.value)} />
+          </div>
+          {catalog.loading && <Loading label="正在读取主题" />}
+          <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />
+          {available.length ? <fieldset className="management-options"><legend>授权分析主题</legend><div className="choice-grid">
+            {available.map(topic => {
+              const checked = selected.some(item => item.code === topic.code && item.scope === topic.scope)
+              return <label className="check" key={topic.scope + '/' + topic.code}>
+                <input type="checkbox" checked={checked} disabled={busy || !checked && selected.some(item => item.code === topic.code)}
+                  onChange={event => setSelected(items => event.target.checked ? [...items, topic] : items.filter(item => item !== topic))} />
+                <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
+              </label>
+            })}
+          </div></fieldset> : catalog.data && <Empty>请先发布带对外输出的分析主题。</Empty>}
+          {selected.map(topic => {
+            const choices = Object.keys(topic.apiOutputs ?? {}) as Output[]
+            const checked = outputs[topic.code] ?? choices
+            return <fieldset className="management-options" key={topic.code}><legend>{topic.name || topic.code} 的订阅</legend>
+              <div className="choice-grid">{choices.map(output => <label key={output} className="check">
+                <input type="checkbox" checked={checked.includes(output)} disabled={busy} onChange={event =>
+                  setOutputs({ ...outputs, [topic.code]: event.target.checked ? [...checked, output] : checked.filter(value => value !== output) })} />
+                {outputLabels[output]}</label>)}</div>
+              <Select label="服务账号" value={accounts[topic.code] || ''} disabled={busy} onChange={e => setAccounts({ ...accounts, [topic.code]: e.target.value })}>
+                <option value="">新建专用账号</option>
+                {callers.data?.filter(caller => caller.scope === topic.scope && caller.status === 'active').map(caller =>
+                  <option key={caller.callerId} value={caller.callerId}>{caller.name}</option>)}
+              </Select>
+              {!accounts[topic.code] && <small>专用账号继承签发时该主题所用结果表的所有者数据范围。可在结果表详情调整组织、计算字段和返回字段。</small>}
+            </fieldset>
           })}
-        </div></fieldset> : catalog.data && <Empty>请先发布带对外输出的分析主题。</Empty>}
-        {selected.map(topic => {
-          const choices = Object.keys(topic.apiOutputs ?? {}) as Output[]
-          const checked = outputs[topic.code] ?? choices
-          return <fieldset className="management-options" key={topic.code}><legend>{topic.name || topic.code} 的订阅</legend>
-            <div className="management-check-grid">{choices.map(output => <label key={output} className="check">
-              <input type="checkbox" checked={checked.includes(output)} disabled={busy} onChange={event =>
-                setOutputs({ ...outputs, [topic.code]: event.target.checked ? [...checked, output] : checked.filter(value => value !== output) })} />
-              {outputLabels[output]}</label>)}</div>
-            <Select label="服务账号" value={accounts[topic.code] || ''} disabled={busy} onChange={e => setAccounts({ ...accounts, [topic.code]: e.target.value })}>
-              <option value="">新建专用账号</option>
-              {callers.data?.filter(caller => caller.scope === topic.scope && caller.status === 'active').map(caller =>
-                <option key={caller.callerId} value={caller.callerId}>{caller.name}</option>)}
-            </Select>
-            {!accounts[topic.code] && <small>专用账号继承签发时该主题所用结果表的所有者数据范围。可在结果表详情调整组织、计算字段和返回字段。</small>}
-          </fieldset>
-        })}
-        <ErrorNotice error={callers.error} />
+          <ErrorNotice error={callers.error} />
+        </div>
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => dialog.current?.close()}>取消</Button>
           <Button primary type="submit" busy={busy} disabled={!name.trim() || !selected.length || selected.some(t => outputs[t.code]?.length === 0)}>

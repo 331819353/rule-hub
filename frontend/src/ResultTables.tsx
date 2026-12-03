@@ -61,12 +61,12 @@ function ResultList({ base, root, link, navigate }: Props) {
     <Card title="已登记结果表" actions={<SearchInput label="筛选结果表" placeholder="按表名、连接或模式筛选" value={filter} onChange={e => setFilter(e.target.value)} />}>
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
-      {matches?.length ? <TableScroll label="结果表列表"><table>
+      {matches?.length ? <TableScroll label="结果表列表"><table className="management-list-table">
         <thead><tr><th scope="col">结果表</th><th scope="col">连接</th><th scope="col">行范围</th><th scope="col" className="numeric">字段数</th><th scope="col">连接状态</th></tr></thead>
         <tbody>{matches.map(row => <tr key={(row.scope ?? base) + '/' + row.tableId}>
           <th scope="row" className="management-description">{link(registrationUrl(row.scope ? recordPath(row.scope) : root, row.tableId), row.name || row.table)}<code className="subline">{relationLabel(row)}</code></th>
-          <td>{row.sourceName}</td><td className="management-description">{row.organizationFieldId ? (row.organizationIds ?? []).join('、') : '整表范围'}</td>
-          <td className="numeric">{row.fields?.length ?? 0}</td><td><Status status={row.status} /></td>
+          <td data-label="连接">{row.sourceName}</td><td data-label="行范围" className="management-description">{row.organizationFieldId ? (row.organizationIds ?? []).join('、') : '整表范围'}</td>
+          <td data-label="字段数" className="numeric">{row.fields?.length ?? 0}</td><td data-label="连接状态"><Status status={row.status} /></td>
         </tr>)}</tbody>
       </table></TableScroll> : result.data && <Empty>{filter ? '没有匹配的结果表。' : '还没有登记结果表。'}</Empty>}
     </Card>
@@ -302,12 +302,12 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
   return <Card title="数据授权" className="full-span">
     {feedback && <Success>{feedback}</Success>}
     <ErrorNotice error={error ?? grants.error ?? members.error ?? callers.error} />
-    {grants.data?.some(item => item.subjectType === kind) ? <TableScroll label="现有授权"><table>
+    {grants.data?.some(item => item.subjectType === kind) ? <TableScroll label="现有授权"><table className="management-list-table resource-list-table">
       <thead><tr><th scope="col">主体</th><th scope="col">组织范围</th><th scope="col" className="numeric">可计算字段</th><th scope="col" className="numeric">可返回字段</th><th scope="col">操作</th></tr></thead>
       <tbody>{grants.data.filter(grant => grant.subjectType === kind).map(grant => <tr key={grant.subjectType + '/' + grant.subjectId}>
-        <th scope="row" className="management-description">{grant.subjectId}</th><td className="management-description">{(grant.organizationIds ?? []).join('、') || '整表范围'}</td>
-        <td className="numeric">{grant.usableFieldIds.length}</td><td className="numeric">{grant.readableFieldIds.length}</td>
-        <td><div className="actions management-table-actions">
+        <th scope="row" className="management-description">{grant.subjectId}</th><td data-label="组织范围" className="management-description">{(grant.organizationIds ?? []).join('、') || '整表范围'}</td>
+        <td data-label="可计算字段" className="numeric">{grant.usableFieldIds.length}</td><td data-label="可返回字段" className="numeric">{grant.readableFieldIds.length}</td>
+        <td className="row-actions"><div className="actions management-table-actions">
           <Button className="compact-button" onClick={() => choose(grant.subjectId)}>编辑授权</Button>
           <ConfirmAction compact title="撤回结果表授权" description={'将收回 ' + grant.subjectId + ' 对此表的访问授权。'}
             confirmLabel="确认撤回" pendingLabel="正在撤回…" danger action={async () => {
@@ -332,7 +332,7 @@ function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string;
           ? members.data?.filter(item => item.status === 'active').map(item => <option key={item.userId}>{item.userId}</option>)
           : callers.data?.filter(item => item.status === 'active').map(item => <option key={item.callerId} value={item.callerId}>{item.name}</option>)}
       </Select>
-      {!!(entry.organizationIds ?? []).length && <fieldset className="management-options"><legend>获准组织</legend><div className="management-check-grid">
+      {!!(entry.organizationIds ?? []).length && <fieldset className="management-options"><legend>获准组织</legend><div className="choice-grid">
         {entry.organizationIds.map(org => <label className="check" key={org}>
           <input type="checkbox" checked={organizations.includes(org)} onChange={e => setOrganizations(e.target.checked ? [...organizations, org] : organizations.filter(value => value !== org))} />{org}
         </label>)}

@@ -45,7 +45,10 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 		props["verification"] = body{"enum": []string{"plan_verified", "no_data"}}
 		props["keptRowCount"] = count
 		fields := body{}
-		for _, column := range script.Plan.Group.columns(nil) {
+		if script.Plan.acrossRule() != "" {
+			props["sourceDatasetIds"], props["sourcePlanSha256"] = schemaArray(str), schemaArray(str)
+		}
+		for _, column := range script.Plan.groupColumns(nil) {
 			fields[column.Field] = wireValueSchema(column.Type)
 		}
 		if output == outputData {
@@ -59,6 +62,9 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 		fields := body{}
 		for _, field := range script.Plan.Fields {
 			fields[field.Alias] = wireValueSchema(field.Type)
+		}
+		for _, c := range script.Plan.Calculations {
+			fields[c.Alias] = wireValueSchema("decimal")
 		}
 		evidence := schemaObject(fields)
 		decision := schemaObject(body{"ruleId": str, "field": str, "status": body{"enum": []string{"match", "no_match", "unknown"}}, "value": body{}, "operator": str, "action": str, "threshold": str, "label": str, "reason": str}, "ruleId", "status")
@@ -99,6 +105,7 @@ func (s *Server) topicSectionSchemas(rq *request, principal *caller, cfg service
 		datasets := sceneDatasets(scene)
 		verified := cfg.hasVerifiedOutput() || output == outputConclusions
 		var processed []body
+		visiblePlans := map[string]*publishedRuleScript{}
 		for _, d := range datasets {
 			selected, table, opts, err := s.sceneForDataset(rq.tenant, principal, unit.reference(), d.DatasetID)
 			if err != nil {
@@ -121,7 +128,7 @@ func (s *Server) topicSectionSchemas(rq *request, principal *caller, cfg service
 				if _, _, err := publishedDatasetProjection(rq, selected, binding, public.Datasets[i], script, access, granted); err != nil {
 					continue
 				}
-				processed = append(processed, datasetOutputSchema(script, output))
+				visiblePlans[d.DatasetID] = script
 				continue
 			}
 			_, fields, err := selectDetailDataset(datasets, public, d.DatasetID)
@@ -142,6 +149,20 @@ func (s *Server) topicSectionSchemas(rq *request, principal *caller, cfg service
 				"sceneVersion": body{"type": "integer"}, "columns": schemaArray(schemaObject(body{"field": str, "type": str, "label": str})),
 				"rows":       schemaArray(schemaObject(body{"data": schemaObject(aliases), "style": rowStyleSchema()}, "data")),
 				"nextCursor": body{"type": []string{"string", "null"}}}, "sectionCode", "datasetId", "rows"))
+		}
+		// A union is available only if every participant passes the same projection
+		// checks as execution, including when requesting one member by ID.
+		for _, d := range datasets {
+			script := visiblePlans[d.DatasetID]
+			if script == nil {
+				continue
+			}
+			if across := script.Plan.acrossRule(); across != "" && slices.ContainsFunc(release.RulePackage.Scripts, func(peer publishedRuleScript) bool {
+				return peer.Plan.acrossRule() == across && visiblePlans[peer.DatasetID] == nil
+			}) {
+				continue
+			}
+			processed = append(processed, datasetOutputSchema(script, output))
 		}
 		if len(processed) > 0 {
 			shapes = append(shapes, schemaObject(body{"sectionCode": body{"const": unit.Code}, "title": body{"type": "string"}, "sceneCode": body{"type": "string"},

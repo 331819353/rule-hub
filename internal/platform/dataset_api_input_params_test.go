@@ -74,6 +74,20 @@ func TestDatasetAPIInputParamsFlattenListValues(t *testing.T) {
 	}
 }
 
+// A range is one member of a joined query input, with the same numeric and
+// boundary representation used by a direct upstream range binding.
+func TestDatasetAPIInputParamsJoinRangeAsJSON(t *testing.T) {
+	rq := &request{tenant: apiInputParamsTenant()}
+	rq.tenant.ParameterAssets["amount"] = parameterAsset{ID: "amount", Code: "amount", Type: "decimal", Shape: "range"}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{{Input: "/scope", ParameterIDs: []string{"param_area", "amount"}}})
+	value := searchRange{Min: "0.0000000000001", Max: "25", ExclusiveMax: true}
+	var server Server
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", map[string]any{"area": "north", "amount": value})
+	if err != nil || resolved.APIInputValues["/scope"] != `north,{"min":0.0000000000001,"max":25,"exclusiveMax":true}` {
+		t.Fatalf("joined range = %v (%v)", resolved.APIInputValues, err)
+	}
+}
+
 // A stale reference is a configuration error, not a silently dropped input.
 func TestDatasetAPIInputParamsReportUnavailableParameter(t *testing.T) {
 	server := &Server{}

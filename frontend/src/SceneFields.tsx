@@ -295,8 +295,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
             <Button onClick={() => setSelectedTables(tables.map(table => table.tableId))} disabled={selected.length === tables.length}>全选结果表</Button>
             <span className="muted" role="status">已选 {selected.length} 张表</span>
           </div>
-          <div className="selection-list dataset-batch-picker">
-            {tables.map(table => <label className="check dataset-choice" key={table.tableId}>
+          <div className="choice-grid dataset-batch-picker">
+            {tables.map(table => <label className="check" key={table.tableId}>
               <input type="checkbox" checked={selectedTables.includes(table.tableId)} onChange={event => {
                 setSelectedTables(current => event.target.checked ? [...current, table.tableId] : current.filter(id => id !== table.tableId))
               }} />
@@ -403,7 +403,7 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
   }
 
   if (readOnly) return <small className="rule-dataset-scope">作用范围 · {summary}</small>
-  return <div className="control-row rule-dataset-scope">
+  return <div className="control-row rule-dataset-scope" data-control-size="small">
     <Button className="compact-button" aria-haspopup="dialog" aria-label={label + '的数据集'} onClick={() => {
       setSelection({ datasetIds: bound, excludedDatasetIds: excluded })
       setMode('bind')
@@ -414,13 +414,13 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
     <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={titleId + '-description'}>
       <h2 id={titleId}>{label}的数据集</h2>
       <p id={titleId + '-description'} className="muted">规则未绑定任何数据集时对全部数据集生效，排除优先。</p>
-      <div className="control-row" role="group" aria-label="数据集操作">
+      <div className="route-tabs dataset-mode" role="group" aria-label="数据集操作">
         <Button aria-pressed={mode === 'bind'} primary={mode === 'bind'} onClick={() => setMode('bind')}>添加</Button>
         <Button aria-pressed={mode === 'exclude'} primary={mode === 'exclude'} onClick={() => setMode('exclude')}>排除</Button>
       </div>
-      {choices.length > 0 ? <fieldset className="rule-dataset-options">
+      {choices.length > 0 ? <fieldset className="rule-dataset-options choice-grid">
         <legend>{mode === 'bind' ? '要添加的数据集' : '要排除的数据集'}</legend>
-        {choices.map(([id, name]) => <label className="check dataset-choice" key={id}>
+        {choices.map(([id, name]) => <label className="check" key={id}>
           <input type="checkbox" checked={selected.includes(id)} onChange={event => choose(id, event.target.checked)} />
           <span>{name}</span>
         </label>)}

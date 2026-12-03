@@ -58,12 +58,12 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       {feedback && <Success>{feedback}</Success>}
       {result.loading && <Loading label="正在读取参数" />}
       <ErrorNotice error={result.error} retry={result.reload} />
-      {visible?.length ? <TableScroll label="参数列表"><table>
+      {visible?.length ? <TableScroll label="参数列表"><table className="management-list-table">
         <thead><tr><th scope="col">名称</th><th scope="col">编码</th><th scope="col">类型</th><th scope="col">说明</th>
           {canManage && <th scope="col">操作</th>}</tr></thead>
         <tbody>{visible.map(item => <tr key={(item.scope ?? base) + '/' + item.parameterId}>
-          <th scope="row" className="management-description">{item.name}</th><td className="management-description"><code>{item.code}</code></td><td>{parameterTypeLabel(item)}</td><td className="management-description">{item.description || '—'}</td>
-          {canManage && <td><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
+          <th scope="row" className="management-description">{item.name}</th><td data-label="编码" className="management-description"><code>{item.code}</code></td><td data-label="类型">{parameterTypeLabel(item)}</td><td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
+          {canManage && <td className="row-actions"><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
             <DeleteParameter item={item} path={item.scope ? recordPath(item.scope) : base} csrf={csrf} disabled={busy}
               onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload() }} />
             {canTransfer && <OwnerTransfer base={item.scope ? recordPath(item.scope) : base} kind="parameter-assets"
@@ -72,33 +72,35 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
         </tr>)}</tbody>
       </table></TableScroll> : visible && <Empty>{term ? '没有符合条件的参数。' : '还没有参数。'}</Empty>}
     </Card>
-    {canManage && <dialog ref={dialog} className="dialog" aria-labelledby={headingId} onCancel={event => { if (busy) event.preventDefault() }}>
-      <form className="fields" aria-busy={busy} onSubmit={event => void save(event)}>
+    {canManage && <dialog ref={dialog} className="dialog dialog-panes" aria-labelledby={headingId} onCancel={event => { if (busy) event.preventDefault() }}>
+      <form className="dialog-form" aria-busy={busy} onSubmit={event => void save(event)}>
         <h2 id={headingId}>{current ? '编辑参数' : '新增参数'}</h2>
-        <ErrorNotice error={error} />
-        {current && <p className="field-hint">修改编码、类型或入参形态会影响已引用此参数的调用方，已发布版本不会自动更新。</p>}
-        <div className="field-grid management-pair">
-          <TextInput label="名称" required value={form.name} readOnly={busy}
-            onChange={event => setForm({ ...form, name: event.target.value })} />
-          <TextInput label="编码" required value={form.code} maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"
-            readOnly={busy} hint="编码是主题的调用入参名，修改后调用方需使用新编码。"
-            onChange={event => setForm({ ...form, code: event.target.value })} />
+        <div className="fields dialog-body">
+          <ErrorNotice error={error} />
+          {current && <p className="field-hint">修改编码、类型或入参形态会影响已引用此参数的调用方，已发布版本不会自动更新。</p>}
+          <div className="field-grid management-pair">
+            <TextInput label="名称" required value={form.name} readOnly={busy}
+              onChange={event => setForm({ ...form, name: event.target.value })} />
+            <TextInput label="编码" required value={form.code} maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"
+              readOnly={busy} hint="编码是主题的调用入参名，修改后调用方需使用新编码。"
+              onChange={event => setForm({ ...form, code: event.target.value })} />
+          </div>
+          <div className="field-grid management-pair">
+            <Select label="类型" disabled={busy} value={form.type} onChange={event => {
+              const type = event.target.value as ParameterType
+              setForm({ ...form, type, shape: form.shape === 'range' && !rangeParameterTypes.includes(type) ? undefined : form.shape })
+            }}>
+              {Object.entries(parameterTypes).map(([type, name]) => <option key={type} value={type}>{name}</option>)}
+            </Select>
+            <Select label="入参形态" disabled={busy} value={form.shape ?? 'scalar'}
+              onChange={event => setForm({ ...form, shape: event.target.value as ParameterShape })}>
+              {Object.entries(parameterShapes).map(([shape, name]) => <option key={shape} value={shape}
+                disabled={shape === 'range' && !rangeParameterTypes.includes(form.type)}>{name}</option>)}
+            </Select>
+          </div>
+          <TextArea label="说明" value={form.description} rows={3} readOnly={busy}
+            onChange={event => setForm({ ...form, description: event.target.value })} />
         </div>
-        <div className="field-grid management-pair">
-          <Select label="类型" disabled={busy} value={form.type} onChange={event => {
-            const type = event.target.value as ParameterType
-            setForm({ ...form, type, shape: form.shape === 'range' && !rangeParameterTypes.includes(type) ? undefined : form.shape })
-          }}>
-            {Object.entries(parameterTypes).map(([type, name]) => <option key={type} value={type}>{name}</option>)}
-          </Select>
-          <Select label="入参形态" disabled={busy} value={form.shape ?? 'scalar'}
-            onChange={event => setForm({ ...form, shape: event.target.value as ParameterShape })}>
-            {Object.entries(parameterShapes).map(([shape, name]) => <option key={shape} value={shape}
-              disabled={shape === 'range' && !rangeParameterTypes.includes(form.type)}>{name}</option>)}
-          </Select>
-        </div>
-        <TextArea label="说明" value={form.description} rows={3} readOnly={busy}
-          onChange={event => setForm({ ...form, description: event.target.value })} />
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => dialog.current?.close()}>取消</Button>
           <Button primary type="submit" busy={busy} disabled={!form.name.trim()}>{busy ? '正在保存…' : '保存'}</Button>

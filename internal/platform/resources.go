@@ -36,6 +36,7 @@ type topicConfig struct {
 	SearchParameters        []topicSearchParameter  `json:"searchParameters,omitempty"`
 	UnifiedSearchParameters []topicUnifiedParameter `json:"unifiedSearchParameters,omitempty"`
 	AutomaticSearch         *topicAutomaticSearch   `json:"automaticSearch,omitempty"`
+	DatasetInputsResolved   bool                    `json:"datasetInputsResolved,omitempty"`
 	Outputs                 *topicOutputs           `json:"outputs,omitempty"`
 }
 type ruleBinding struct {
@@ -773,7 +774,22 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			if existing.Fingerprint != hash {
 				return nil, issue(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", "")
 			}
-			return body{"version": existing.Version, "currentVersion": o.CurrentVersion}, nil
+			response := body{"version": existing.Version, "currentVersion": o.CurrentVersion}
+			if v := o.Versions[existing.Version]; v != nil && v.RulePackage != nil {
+				var gaps []capabilityGap
+				for _, spec := range v.RulePackage.Scripts {
+					if spec.Plan != nil {
+						for _, g := range spec.Plan.Gaps {
+							g.DatasetID = spec.DatasetID
+							gaps = append(gaps, g)
+						}
+					}
+				}
+				if list := capabilityGapView2(gaps); len(list) > 0 {
+					response["capabilityGaps"] = list
+				}
+			}
+			return response, nil
 		}
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, err
@@ -1224,11 +1240,11 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 			return err
 		}
 		if cfg.UseTopicParameters {
-			if !topic.hasSearchParameters() {
-				return badConfig("/config/useTopicParameters", "请先发布包含检索参数的分析主题版本")
-			}
 			if err := topic.validatePublishedUnifiedSearch(rq.tenant); err != nil {
 				return err
+			}
+			if !topic.hasSearchParameters() {
+				return badConfig("/config/useTopicParameters", "请先发布包含检索参数的分析主题版本")
 			}
 		}
 		for _, section := range topic.Sections {
@@ -1538,6 +1554,15 @@ func (s *Server) applyDatasetAPIInputParams(rq *request, cfg *engine.Config, dat
 			resolved, present := params[asset.Code]
 			if !present || resolved == nil {
 				continue
+			}
+			// A range contributes one JSON object in the joined string. Preserve
+			// its wire types, including exact decimal endpoints and exclusivity.
+			if bounds, ok := resolved.(searchRange); ok {
+				encoded, err := json.Marshal((topicSearchParameter{Type: asset.Type}).apiInputValue(bounds))
+				if err != nil {
+					return invalid("无法将区间参数写入 API 入参", "params."+asset.Code)
+				}
+				resolved = string(encoded)
 			}
 			for _, member := range parameterValueMembers(resolved) {
 				if member = strings.TrimSpace(member); member != "" {

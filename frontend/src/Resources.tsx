@@ -17,6 +17,7 @@ import type { PreviewTool } from './assistantBinding'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
+import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
 import { RulePublishFailure } from './RulePublishFailure'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
@@ -118,7 +119,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
         {result.loading && <Loading />}
         <ErrorNotice operation={'读取'+metadata.label+'列表'} readOnlyRetry error={result.error} retry={result.reload} />
         {feedback && <Success>{feedback}</Success>}
-        {items && (items.length ? <TableScroll label={metadata.label + '列表'}><table>
+        {items && (items.length ? <TableScroll label={metadata.label + '列表'}><table className="management-list-table resource-list-table">
           <thead><tr><th scope="col">名称</th><th scope="col">状态</th><th scope="col" className="numeric">草稿修订</th><th scope="col" className="numeric">当前版本</th>{showActions && <th scope="col">操作</th>}</tr></thead>
           <tbody>{items.map(item => <tr key={(item.scope ?? base) + '/' + item.code}>
             <th scope="row" className="management-description"><div className="item-name"><span className="item-icon"><ItemIcon size={17} aria-hidden="true" /></span><div className={isScene ? 'scene-list-description' : undefined}>
@@ -128,9 +129,9 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
                 {!!item.tags?.length && <div className="field-legend">{item.tags.map(tag => <Badge key={tag}>{tag}</Badge>)}</div>}
               </> : <code className="subline">{item.code}</code>}
             </div></div></th>
-            <td><Status status={item.status || (item.currentVersion ? 'published' : 'draft')} /></td>
-            <td className="numeric">{item.draftRevision}</td><td className="numeric">{item.currentVersion ? 'v' + item.currentVersion : '—'}</td>
-            {showActions && <td>{canDelete(item) && <ResourceDelete type={type} item={item} compact
+            <td data-label="状态"><Status status={item.status || (item.currentVersion ? 'published' : 'draft')} /></td>
+            <td data-label="草稿修订" className="numeric">{item.draftRevision}</td><td data-label="当前版本" className="numeric">{item.currentVersion ? 'v' + item.currentVersion : '—'}</td>
+            {showActions && <td className="row-actions">{canDelete(item) && <ResourceDelete type={type} item={item} compact
               path={(item.scope ? recordPath(item.scope) : base) + '/' + type + '/' + encodeURIComponent(item.code)} csrf={csrf}
               onDelete={() => { setFeedback('已删除「' + (item.name || textValue(item.config?.name) || (isScene ? '未命名分析单元' : item.code)) + '」。'); result.reload() }} />}</td>}
           </tr>)}</tbody>
@@ -320,6 +321,10 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
   const [feedback, setFeedback] = useState('')
+  const [publishedDiagnostics, setPublishedDiagnostics] = useState<RuleDiagnostic[]>()
+  const [draftDiagnostics, setDraftDiagnostics] = useState<RuleDiagnostic[]>()
+  const diagnosticsRequest = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => diagnosticsRequest.current?.abort(), [])
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
   const [publishError, setPublishError] = useState<unknown>()
@@ -436,6 +441,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   }, [dirty, setDirty])
 
   function begin(next: string) {
+    setPublishedDiagnostics(undefined)
     setBusy(next)
     setError(undefined)
     setFeedback('')
@@ -523,7 +529,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     if (!attempt.current || JSON.stringify(attempt.current.body) !== JSON.stringify(body)) {
       attempt.current = { key: crypto.randomUUID(), body }
     }
-    const result = await admin<{ currentVersion: number | null; version: number }>(path + '/publish', {
+    const result = await admin<{ currentVersion: number | null; version: number; capabilityGaps?: RuleDiagnostic[] }>(path + '/publish', {
       method: 'POST', csrf, key: attempt.current.key, body,
     })
     setSaved(previous => ({ ...previous, currentVersion: result.currentVersion }))
@@ -531,6 +537,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setChangeNote('')
     setValidation(undefined)
     publishDialog.current?.close()
+    diagnosticsRequest.current?.abort()
+    setPublishedDiagnostics(result.capabilityGaps)
     setFeedback('已发布 v' + result.version + '。')
     previewVersions.reload()
   }
@@ -582,6 +590,22 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
+  // Check the saved rule plan while the release dialog is open. The publisher
+  // validates the exact revision again and returns the definitive diagnostics.
+  async function loadDraftDiagnostics() {
+    diagnosticsRequest.current?.abort()
+    const controller = new AbortController()
+    diagnosticsRequest.current = controller
+    try {
+      const plan = await admin<{ capabilityGaps?: RuleDiagnostic[] }>(path + '/execution-plan', {
+        method: 'POST', csrf, body: {}, signal: controller.signal,
+      })
+      if (!controller.signal.aborted) setDraftDiagnostics(plan.capabilityGaps)
+    } catch {
+      // Full validation errors, including field paths, are handled by submitPublish.
+    }
+  }
+
   function openPublish() {
     if (busy || !publishable || publishDialog.current?.open) return
     setValidation(undefined)
@@ -591,11 +615,14 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setFeedback('')
     setError(undefined)
     publishDialog.current?.showModal()
+    setDraftDiagnostics(undefined)
     if (!ruleConfiguration) void validateForPublish()
+    else if (!onlyPolishChanged) void loadDraftDiagnostics()
   }
 
   function closePublish() {
     if (publishing.current) return
+    diagnosticsRequest.current?.abort()
     if (validationRequest.current) {
       validationRequest.current.abort()
       validationRequest.current = null
@@ -671,60 +698,66 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {saved.currentVersion ? <Badge tone="success">已发布 v{saved.currentVersion}</Badge> : exists && !isScene && <Badge>草稿</Badge>}
     {saved.status === 'disabled' && <Status status="disabled" />}
   </>
-  const editorActions = <>
-    {assistantUndo?.next === config && assistantUndo.revision === saved.draftRevision && dirty && canEdit && !busy && <Button onClick={() => {
-      setConfig(assistantUndo.before); setAssistantUndo(undefined)
-    }}>撤销上次助手填充</Button>}
-    {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
-      <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
-        onTransfer={ownerId => setSaved(current => ({ ...current, ownerId }))} />}
-    {exists && (isScene || isTopic) && <VersionSwitch label={ruleConfiguration ? '规则配置' : label} path={path} csrf={csrf}
-      saved={saved} localConfig={ruleConfig} dirty={dirty} canEdit={canEdit} canSwitch={canPublish} disabled={!!busy} versions={previewVersions}
-      openFromLink={ruleConfiguration && tab === 'versions'}
-      renderDetails={ruleConfiguration ? (version, onError) => <Versions key={version} detailVersion={version} type={type}
-        path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
-        canSavePreview={canEdit} onRestore={updateResource} onError={onError} /> : undefined}
-      onRefresh={next => {
-        if (!dirty) updateResource(next)
-        else {
-          setSaved(previous => ({ ...previous, currentVersion: next.currentVersion }))
-          if (next.draftRevision !== saved.draftRevision) setLatest(next)
-        }
-      }}
-      onSwitched={({ resource, affected, draftBackedUp }) => {
-        updateResource(resource)
-        setErrors(new Set())
-        setError(undefined)
-        setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}`)
-        previewVersions.reload()
-      }} />}
-    {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
-      {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
-    </Button>}
-    {exists && type === 'scenes' && !ruleConfiguration && permitted(capabilities, 'scene.create') &&
-      <Button onClick={() => void duplicateScene()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
-        {busy === 'duplicate' ? '正在复制…' : '复制为新单元'}</Button>}
-    {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}>
-      <Rocket size={16} aria-hidden="true" />发布版本</Button>}
-    {isService && !!saved.currentVersion && permitted(resourceCapabilities, capability + (saved.status === 'disabled' ? '.enable' : '.disable')) &&
-      <ConfirmAction title={saved.status === 'disabled' ? '启用服务' : '停用服务'}
-        description={saved.status === 'disabled' ? '已授权调用方可继续调用此服务。' : '停用后，外部调用和续页都会被拒绝。'}
-        confirmLabel={saved.status === 'disabled' ? '确认启用' : '确认停用'} pendingLabel="正在提交…" disabled={!!busy}
-        action={async () => {
-          const enable = saved.status === 'disabled'
-          const updated = await admin<Resource>(path + (enable ? '/enable' : '/disable'), { method: 'POST', csrf })
-          setSaved(updated)
-          setFeedback(enable ? '服务已启用。' : '服务已停用。')
-        }}>{saved.status === 'disabled' ? '启用服务' : '停用服务'}</ConfirmAction>}
-    {canDelete && <ResourceDelete type={type} item={saved} path={path} csrf={csrf} disabled={!!busy} dirty={dirty}
-      onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
-  </>
+  // Keep resource management together and reserve the trailing group for draft and release actions.
+  const editorActions = <div className="editor-tools">
+    <div className="actions editor-context-actions">
+      {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
+        <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
+          onTransfer={ownerId => setSaved(current => ({ ...current, ownerId }))} />}
+      {exists && (isScene || isTopic) && <VersionSwitch label={ruleConfiguration ? '规则配置' : label} path={path} csrf={csrf}
+        saved={saved} localConfig={ruleConfig} dirty={dirty} canEdit={canEdit} canSwitch={canPublish} disabled={!!busy} versions={previewVersions}
+        openFromLink={ruleConfiguration && tab === 'versions'}
+        renderDetails={ruleConfiguration ? (version, onError) => <Versions key={version} detailVersion={version} type={type}
+          path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
+          canSavePreview={canEdit} onRestore={updateResource} onError={onError} /> : undefined}
+        onRefresh={next => {
+          if (!dirty) updateResource(next)
+          else {
+            setSaved(previous => ({ ...previous, currentVersion: next.currentVersion }))
+            if (next.draftRevision !== saved.draftRevision) setLatest(next)
+          }
+        }}
+        onSwitched={({ resource, affected, draftBackedUp }) => {
+          updateResource(resource)
+          setErrors(new Set())
+          setError(undefined)
+          setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}`)
+          previewVersions.reload()
+        }} />}
+      {exists && type === 'scenes' && !ruleConfiguration && permitted(capabilities, 'scene.create') &&
+        <Button onClick={() => void duplicateScene()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
+          {busy === 'duplicate' ? '正在复制…' : '复制为新单元'}</Button>}
+      {isService && !!saved.currentVersion && permitted(resourceCapabilities, capability + (saved.status === 'disabled' ? '.enable' : '.disable')) &&
+        <ConfirmAction title={saved.status === 'disabled' ? '启用服务' : '停用服务'}
+          description={saved.status === 'disabled' ? '已授权调用方可继续调用此服务。' : '停用后，外部调用和续页都会被拒绝。'}
+          confirmLabel={saved.status === 'disabled' ? '确认启用' : '确认停用'} pendingLabel="正在提交…" disabled={!!busy}
+          action={async () => {
+            const enable = saved.status === 'disabled'
+            const updated = await admin<Resource>(path + (enable ? '/enable' : '/disable'), { method: 'POST', csrf })
+            setSaved(updated)
+            setFeedback(enable ? '服务已启用。' : '服务已停用。')
+          }}>{saved.status === 'disabled' ? '启用服务' : '停用服务'}</ConfirmAction>}
+      {canDelete && <ResourceDelete type={type} item={saved} path={path} csrf={csrf} disabled={!!busy} dirty={dirty}
+        onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
+    </div>
+    <div className="actions editor-save-actions">
+      {assistantUndo?.next === config && assistantUndo.revision === saved.draftRevision && dirty && canEdit && !busy && <Button onClick={() => {
+        setConfig(assistantUndo.before); setAssistantUndo(undefined)
+      }}>撤销上次助手填充</Button>}
+      {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
+        {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
+      </Button>}
+      {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}>
+        <Rocket size={16} aria-hidden="true" />发布版本</Button>}
+    </div>
+  </div>
   return <FormValidityContext.Provider value={reportValidity}>
     {!inlineRules && <PageHead title={displayName} description={description} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />}
     {!inlineRules && !showRuleFlow && <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>}
     <ErrorNotice error={error} />
     {feedback && <Success>{feedback}</Success>}
+    <RuleDiagnostics items={publishedDiagnostics} datasets={sceneDatasets(config)} />
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
@@ -801,6 +834,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
+      {!submitting && <RuleDiagnostics items={draftDiagnostics} datasets={sceneDatasets(config)} />}
       {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>配置校验通过。</Success>}
       <IssueList issues={validation?.issues} />

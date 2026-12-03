@@ -194,12 +194,21 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 		results := []body{}
 		budgetResults := []body{}
+		combined := map[string]*combinedGroup{}
+		selectedAcross := ""
+		if selected := rule.RulePackage.script(input.DatasetID); selected != nil && input.DatasetID != "" {
+			selectedAcross = selected.Plan.acrossRule()
+		}
 		for datasetIndex, dataset := range datasets {
-			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
+			script := rule.RulePackage.script(dataset.DatasetID)
+			across := ""
+			if script != nil {
+				across = script.Plan.acrossRule()
+			}
+			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID && (selectedAcross == "" || selectedAcross != across) {
 				continue
 			}
 			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
-			script := rule.RulePackage.script(dataset.DatasetID)
 			if i < 0 || script == nil {
 				return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "数据集缺少已发布脚本或公开字段", ""), entry.Code, true)
 			}
@@ -211,12 +220,27 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
+			var merge *combinedGroup
+			if across != "" {
+				merge = combined[across]
+				if merge == nil {
+					merge = &combinedGroup{position: len(results)}
+					combined[across] = merge
+					results = append(results, nil)
+				}
+				if err := merge.include(script.Plan, nil, dataset.DatasetID, name, script.PlanSHA256); err != nil {
+					return nil, sectionError(err, entry.Code, true)
+				}
+			}
 			result, proof, used, err := s.queryPackageDataset(rq, caller, datasetConfig, binding, name, declared[i],
-				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output)
+				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output, merge)
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
-			results, proofs = append(results, result), append(proofs, proof)
+			if merge == nil {
+				results = append(results, result)
+			}
+			proofs = append(proofs, proof)
 			sourceRows += used
 			if script.Plan.isTablePlan() {
 				if !slices.Contains(tableSkills, script.Plan.Contract) {
@@ -225,6 +249,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			} else {
 				budgetResults = append(budgetResults, result)
 			}
+		}
+		for _, group := range combined {
+			results[group.position] = group.output(input.DatasetID, output)
 		}
 		if len(results) == 0 {
 			return nil, missing()
@@ -351,7 +378,7 @@ func (rows encodedRows) finish() json.RawMessage {
 type datasetScan func(func(engine.Result) error) error
 
 func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Config, binding registeredTable, name string, public publicDataset,
-	script publishedRuleScript, inputID string, params map[string]any, output serviceOutput) (body, resultDatasetProof, int, error) {
+	script publishedRuleScript, inputID string, params map[string]any, output serviceOutput, merge *combinedGroup) (body, resultDatasetProof, int, error) {
 	access, ok := caller.Data[binding.Table.ID]
 	cfg, projection, err := publishedDatasetProjection(rq, cfg, binding, public, &script, access, ok)
 	if err != nil {
@@ -363,6 +390,11 @@ func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Con
 		}, visit)
 	}
 	proof := resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, &budgetProfile{})}
+	if merge != nil {
+		before := merge.data.counts.SourceRowCount
+		err := script.Plan.scanDecisions(scan, outputData, merge.data.addBatch)
+		return nil, proof, merge.data.counts.SourceRowCount - before, err
+	}
 	if script.Plan.isTablePlan() {
 		var data body
 		var count int
@@ -380,12 +412,9 @@ func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Con
 
 func (script publishedRuleScript) completeRowOutput(scan datasetScan, name string, output serviceOutput) (body, int, error) {
 	var records, conclusions encodedRows
-	sourceRows, keptRows := 0, 0
-	err := scan(func(page engine.Result) error {
-		batch, err := script.Plan.evaluateRows(page, output)
-		if err != nil {
-			return err
-		}
+	sourceRows, keptRows, returned := 0, 0, 0
+	err := script.Plan.scanDecisions(scan, output, func(batch decisionBatch) error {
+		returned += batch.resultRows
 		sourceRows += batch.sourceRows
 		keptRows += batch.keptRows
 		if err := records.add(batch.records); err != nil {
@@ -397,6 +426,7 @@ func (script publishedRuleScript) completeRowOutput(scan datasetScan, name strin
 		return nil, 0, err
 	}
 	dataset := script.Plan.rowDataset(name, script.PlanSHA256, sourceRows, keptRows)
+	dataset["resultRowCount"] = returned
 	if output != outputConclusions {
 		dataset["records"] = records.finish()
 	}

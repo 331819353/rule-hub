@@ -121,7 +121,10 @@ test('同一资产和入参可在两个数据集复用，移动及移除只更�
   await second.getByRole('button', { name: '添加可控参数' }).click()
   const secondInput = second.getByRole('combobox', { name: / 可控参数 1$/ })
   await secondInput.selectOption('/category')
-  await second.getByRole('combobox', { name: /添加统一参数$/ }).selectOption(asset.parameterId)
+  await second.getByRole('button', { name: /添加统一参数$/ }).click()
+  const picker = page.getByRole('dialog', { name: '为 category 添加统一参数' })
+  await picker.getByRole('checkbox', { name: '分类（category）' }).check()
+  await picker.getByRole('button', { name: '添加所选参数（1）' }).click()
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
   for (const dataset of scene.config.datasets) {

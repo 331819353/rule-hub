@@ -15,6 +15,7 @@ import (
 type topicSearchParameter struct {
 	ParameterID string               `json:"parameterId,omitempty"`
 	Name        string               `json:"name"`
+	Label       string               `json:"label,omitempty"`
 	Description string               `json:"description"`
 	Type        string               `json:"type"`
 	Shape       string               `json:"shape,omitempty"`
@@ -27,6 +28,8 @@ type topicSearchBinding struct {
 	SectionCode    string                         `json:"sectionCode"`
 	DatasetID      string                         `json:"datasetId"`
 	APIInput       string                         `json:"apiInput,omitempty"`
+	JoinPosition   int                            `json:"joinPosition,omitempty"`
+	FilterPosition int                            `json:"filterPosition,omitempty"`
 	FieldID        string                         `json:"fieldId"`
 	Operator       string                         `json:"operator"`
 	ValueSource    string                         `json:"valueSource,omitempty"`
@@ -36,6 +39,12 @@ type topicSearchBinding struct {
 	FallbackToRaw  bool                           `json:"fallbackToRaw,omitempty"`
 	autoFieldType  string
 	autoDateFormat automaticDateFormat
+}
+
+// Dataset-owned members are one-based positions in the unit's ordered input or
+// filter. The dataset reader assembles these together after request normalization.
+func (b topicSearchBinding) datasetInputMember() bool {
+	return b.JoinPosition > 0 || b.FilterPosition > 0
 }
 
 func (p topicSearchParameter) inputShape() string {
@@ -235,13 +244,18 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 			}
 			if b.APIInput != "" {
 				inputKey := [3]string{b.SectionCode, b.DatasetID, b.APIInput}
-				if p.ParameterID == "" || b.TimeZone != "" || seenInputs[inputKey] {
+				if p.ParameterID == "" || b.TimeZone != "" {
+					return badConfig(bindingPath, "API 入参须引用统一参数")
+				}
+				if !b.datasetInputMember() && seenInputs[inputKey] {
 					return badConfig(bindingPath, "同一数据集的 API 入参只能由一个统一参数绑定一次")
 				}
 				if err := validateAPIInputBinding(s, rq, table.Table, b.unitBinding(), bindingPath); err != nil {
 					return err
 				}
-				seenInputs[inputKey] = true
+				if !b.datasetInputMember() {
+					seenInputs[inputKey] = true
+				}
 				continue
 			}
 			if bindings[bindingKey] {
@@ -321,7 +335,7 @@ func (topic topicConfig) datasetAPIInputs(section, dataset string, normalized ma
 			continue
 		}
 		for _, binding := range p.Bindings {
-			if binding.SectionCode == section && binding.DatasetID == dataset && binding.APIInput != "" {
+			if binding.SectionCode == section && binding.DatasetID == dataset && binding.APIInput != "" && !binding.datasetInputMember() {
 				if inputs == nil {
 					inputs = make(map[string]any)
 				}
@@ -446,6 +460,9 @@ func (topic topicConfig) publicSearchContract() []body {
 	}
 	for _, p := range topic.SearchParameters {
 		item := body{"name": p.Name, "type": p.Type, "description": p.Description, "required": p.Required}
+		if p.Label != "" {
+			item["label"] = p.Label
+		}
 		if unit, ok := unitParameters[p.Name]; ok {
 			maps.Copy(item, unit)
 			delete(unitParameters, p.Name)
@@ -528,7 +545,14 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 			selected, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.reference(), b.DatasetID)
 			if b.APIInput != "" {
 				if err == nil && permitsAPIInput(s, rq, table, b.APIInput) {
-					bindings = append(bindings, body{"name": p.Name, "datasetId": b.DatasetID, "apiInput": b.APIInput})
+					item := body{"name": p.Name, "datasetId": b.DatasetID, "apiInput": b.APIInput}
+					if b.JoinPosition > 0 {
+						item["joinPosition"] = b.JoinPosition
+					}
+					if b.FilterPosition > 0 {
+						item["filterPosition"] = b.FilterPosition
+					}
+					bindings = append(bindings, item)
 				}
 				continue
 			}

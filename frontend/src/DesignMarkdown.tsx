@@ -66,7 +66,7 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
     <div className="field">
       <div className="inline-heading">
         {preview ? <span>设计思路（Markdown）</span> : <label htmlFor={id}>设计思路（Markdown）</label>}
-        {canEdit && <div className="actions">
+        {canEdit && <div className="actions" data-control-size="small">
           {renderPreview && <Button className="compact-button" onClick={() => setShowPreview(!showPreview)}>
             {preview ? '编辑 Markdown' : '预览 Markdown'}
           </Button>}
@@ -93,7 +93,7 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
       <ul className="topic-attachments">
         {savedFiles.map(file => <li key={file.id}>
           <a href={file.href} download={file.name}><Download size={15} aria-hidden="true" />{file.name}</a>
-          {!readOnly && <div className="actions">
+          {!readOnly && <div className="actions" data-control-size="small">
             {markdownExtension.test(file.name) && file.size <= markdownMaxBytes && <Button className="compact-button" disabled={loading}
               aria-label={'导入附件正文 ' + file.name} onClick={() => void importMarkdown(file.name, file.size, async () => {
                 const response = await fetch(file.href, { cache: 'no-store' })

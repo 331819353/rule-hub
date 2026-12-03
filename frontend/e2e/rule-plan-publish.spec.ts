@@ -27,6 +27,27 @@ async function ruleFixture(page: Page, baseURL: string, name: string) {
   return { fixture, base, admin, unit, rules, publishBody }
 }
 
+// Use a real compiler diagnostic and exercise the ordinary preflight and publish
+// requests. A release with a skipped instruction must identify it in both places.
+test('发布前后展示数据集和规则执行提示', async ({ page, baseURL }) => {
+  const { fixture, admin, unit, rules } = await ruleFixture(page, baseURL!, '规则执行提示验收')
+  const current = await admin('GET', rules)
+  await admin('PUT', rules + '/draft', { draftRevision: current.draftRevision, config: {
+    analysisUnitCode: unit.code, analysisUnitVersion: 1, agentLogicRules: [{
+      ruleId: 'unparsed', name: '待识别指令', enabled: true, type: 'anomaly', instruction: '请概括各行的业务含义',
+    }],
+  } })
+  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.getByRole('button', { name: '发布版本', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '发布规则配置', exact: true })
+  const warning = /(?:库存样本|inventory).*待识别指令.*执行计划/
+  await expect(dialog.getByText(warning)).toBeVisible()
+  await dialog.getByRole('button', { name: '确认发布', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByText('已发布 v1。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('listitem').filter({ hasText: warning })).toHaveCount(1)
+})
+
 test('无手填样例可发布规则，旧版样例继续校验并支持复算重试', async ({ page, baseURL }) => {
   const { fixture, base, admin, unit, rules, publishBody } = await ruleFixture(page, baseURL!, '规则计划发布验收')
   const saveRule = (draftRevision: number, historicalExamples = false) => admin('PUT', rules + '/draft', { draftRevision, config: {

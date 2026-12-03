@@ -108,7 +108,7 @@ function TextValueMap({ base, tableId, field, pairs, readOnly, change }: {
           <td>{(indexes.length ? indexes : [undefined]).map((index, position) => {
             const from = index === undefined ? undefined : pairs[index]?.from
             const inputLabel = label + ' 对应的参数值' + (indexes.length > 1 ? ' ' + (position + 1) : '')
-            return <div className="parameter-value-input" key={position}>
+            return <div className="parameter-value-input" data-control-size="small" key={position}>
               {readOnly ? (typeof from === 'string' ? textFieldValueLabel(from) : '原值') : <>
                 <input aria-label={inputLabel} value={typeof from === 'string' ? from : ''} placeholder={from === '' ? '已映射为空字符串' : '留空取原值'}
                   onChange={event => setCallerValue(to, index, event.target.value || undefined)} />
@@ -232,7 +232,6 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
   const dropSlot = (datasetId: string, input: string) => setSlots(current => ({
     ...current, [datasetId]: (current[datasetId] ?? []).filter(item => item !== input) }))
   const names = sceneDatasetNames(datasets, tables)
-  const scope = objectValue(config.dataScope)
   const update = (unifiedParameterBindings: UnitParameterBinding[]) => change({ ...config, unifiedParameterBindings })
   const orphaned = selected.filter(parameter => !arrayValue<UnitParameterTarget>(parameter.bindings)
     .length && !datasets.some(dataset => bindingFor(parameter, parameterDatasetId(config, dataset.datasetId))))
@@ -305,17 +304,13 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
     change(withSceneDatasets({ ...config, unifiedParameterBindings: bindings }, next))
   }
 
-  function inputParameters(datasetId: string, input: string) {
-    const dataset = arrayValue<JsonObject>(config.datasets).find(item => (item.datasetId ?? '') === datasetId)
-    return arrayValue<SceneDatasetAPIInputParam>(dataset?.apiInputParams).find(item => item.input === input)?.parameterIds ?? []
-  }
-
   function inputTaken(datasetId: string, path: string) {
     return selected.some(parameter => arrayValue<UnitParameterTarget>(parameter.bindings)
       .some(target => (target.datasetId ?? '') === datasetId && target.apiInput === path))
   }
 
-  return <Card title="统一参数" actions={catalogHref}>
+  return <Card title="统一参数" actions={<>{catalogHref}
+    {!readOnly && <Button disabled={assets.loading} onClick={assets.reload}>刷新参数列表</Button>}</>}>
     <div className="fields">
       {assets.loading && <Loading label="正在读取参数资产" />}
       <ErrorNotice error={assets.error} retry={assets.reload} />
@@ -325,7 +320,7 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
       {datasets.length > 0 && <p className="muted">为数据集关联统一参数，用于对外传参：调用方按参数编码传值，单元再把它送到该数据集的字段或 API 入参。数据行的过滤请在「数据范围」中配置。</p>}
       <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, datasetIndex) => {
         const id = parameterDatasetId(config, dataset.datasetId)
-        return <DatasetParameterCard key={dataset.datasetId} dataset={dataset} index={datasetIndex} config={config} base={base}
+        return <DatasetParameterCard key={dataset.datasetId} dataset={dataset} config={config} base={base}
           tables={tables} assets={assets} readOnly={readOnly}
           name={names.get(dataset.datasetId) || '数据集 ' + (datasetIndex + 1)}
           slot={slots[id] ?? []}
@@ -334,20 +329,57 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
           moveSlot={(from, to) => setSlots(current => ({ ...current,
             [id]: [...(current[id] ?? []).filter(item => item !== from), to] }))}
           addParameter={addParameter} addTarget={addTarget} replaceTarget={replaceTarget}
-          setInputParameters={setInputParameters} inputParameters={inputParameters} />
+          setInputParameters={setInputParameters} />
       })}</div>
     </div>
   </Card>
+}
+
+// Stage new assets in click order so a single confirmation appends the whole
+// selection to this input. Cancelling the dialog leaves the draft untouched.
+function InputParameterPicker({ available, input, label, boundCount, add }: {
+  available: ParameterAsset[]; input: string; label: string; boundCount: number; add: (ids: string[]) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const title = useId()
+  const [selection, setSelection] = useState<string[] | null>(null)
+  return <div className="field">
+    <span>统一参数</span>
+    <Button aria-label={label + ' 添加统一参数'} aria-haspopup="dialog" disabled={!available.length} onClick={() => {
+      setSelection([])
+      dialog.current?.showModal()
+    }}>{available.length ? '添加统一参数（可多选）' : boundCount ? '已全部添加' : '暂无可选参数'}</Button>
+    <dialog ref={dialog} className="dialog" aria-labelledby={title} onClose={() => setSelection(null)}>
+      {selection && <>
+        <h2 id={title}>为 {queryInputLabel(input)} 添加统一参数</h2>
+        <p>可勾选多项，参数按勾选顺序追加。</p>
+        <div className="choice-grid">
+          {available.map(asset => <label key={asset.parameterId} className="check">
+            <input type="checkbox" checked={selection.includes(asset.parameterId)} onChange={event => {
+              const checked = event.target.checked
+              setSelection(checked ? [...selection, asset.parameterId] : selection.filter(id => id !== asset.parameterId))
+            }} /><span>{asset.name}（{asset.code}）</span>
+          </label>)}
+        </div>
+        <div className="dialog-actions">
+          <Button onClick={() => dialog.current?.close()}>取消</Button>
+          <Button primary disabled={!selection.length} onClick={() => {
+            add(selection)
+            dialog.current?.close()
+          }}>添加所选参数（{selection.length}）</Button>
+        </div>
+      </>}
+    </dialog>
+  </div>
 }
 
 // One dataset card of 「统一参数」. An interface dataset is laid out by controllable
 // input: the author adds an input, then attaches parameters to it. The offered inputs
 // are every fixed query parameter of the connection plus the positions inside its JSON
 // values, so nothing is filtered out and the author configures the request freely.
-function DatasetParameterCard({ dataset, index, config, base, tables, assets, readOnly, name, slot, addSlot, dropSlot,
-  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters, inputParameters }: {
+function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly, name, slot, addSlot, dropSlot,
+  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters }: {
   dataset: SceneDataset
-  index: number
   config: JsonObject
   base: string
   tables: SourceTable[]
@@ -362,7 +394,6 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
   addTarget: (parameterIndex: number, datasetId: string, apiInput?: string) => void
   replaceTarget: (parameterIndex: number, datasetId: string, position: number | undefined, value?: UnitParameterTarget) => void
   setInputParameters: (datasetId: string, input: string, parameterIds: string[], previousInput?: string) => void
-  inputParameters: (datasetId: string, input: string) => string[]
 }) {
   const selected = unitParameterBindings(config)
   const scope = objectValue(config.dataScope)
@@ -414,62 +445,45 @@ function DatasetParameterCard({ dataset, index, config, base, tables, assets, re
       const legacyIds = entries.flatMap(entry => entry.positions
         .filter(position => arrayValue<UnitParameterTarget>(entry.parameter.bindings)[position].apiInput === input)
         .map(() => entry.parameter.parameterId))
-      const bound = [...new Set([...inputParameters(datasetId, input), ...legacyIds])]
+      const storedIds = dataset.apiInputParams?.find(item => item.input === input)?.parameterIds ?? []
+      const bound = [...new Set([...storedIds, ...legacyIds])]
       const rowLabel = name + ' 可控参数 ' + (row + 1)
       const free = (assets.data ?? []).filter(asset => !bound.includes(asset.parameterId))
       const setRow = (parameterIds: string[]) => setInputParameters(datasetId, input, parameterIds)
-      return <section className="parameter-value-input" key={input} role="group" aria-label={rowLabel}>
-        <Select label={rowLabel} value={input} disabled={readOnly} onChange={event => {
-          const next = event.target.value
-          if (bound.length) setInputParameters(datasetId, next, bound, input)
-          if (slot.includes(input)) moveSlot(input, next)
-        }}>
-          {offered.map(path => <option value={path} key={path} disabled={path !== input && !availableInputs.includes(path)}>
-            {queryInputLabel(path)}
-          </option>)}
-        </Select>
-        {!bound.length && !readOnly ? <div className="control-row">
-          <Select label={rowLabel + ' 添加统一参数'} value="" onChange={event => {
-            if (event.target.value) setRow([event.target.value])
+      // Keep the input, its parameter selector and its remove action together as links accumulate.
+      return <section className="parameter-binding" key={input} role="group" aria-label={rowLabel}>
+        <div className="parameter-binding-controls">
+          <Select label="可控参数" aria-label={rowLabel} value={input} disabled={readOnly} onChange={event => {
+            const next = event.target.value
+            if (bound.length) setInputParameters(datasetId, next, bound, input)
+            if (slot.includes(input)) moveSlot(input, next)
           }}>
-            <option value="">添加统一参数</option>
-            {free.map(asset => <option value={asset.parameterId} key={asset.parameterId}>
-              {asset.name}（{asset.code}）
+            {offered.map(path => <option value={path} key={path} disabled={path !== input && !availableInputs.includes(path)}>
+              {queryInputLabel(path)}
             </option>)}
           </Select>
-          <RemoveButton name={'移除' + rowLabel} onClick={() => dropSlot(input)} />
-        </div> : <>
-          <div className="control-row">
-            <small className="muted">统一参数</small>
-            {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => {
-              setRow([])
-              dropSlot(input)
-            }} />}
-          </div>
+          {!readOnly && <InputParameterPicker available={free} label={rowLabel} input={input} boundCount={bound.length}
+            add={ids => setRow([...bound, ...ids])} />}
+          {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => {
+            if (bound.length) setRow([])
+            dropSlot(input)
+          }} />}
+        </div>
+        {bound.length > 0 && <ol className="bound-parameters" aria-label="统一参数" data-control-size="small">
           {bound.map(parameterId => {
             const asset = assets.data?.find(entry => entry.parameterId === parameterId)
             const title = asset ? asset.name + '（' + asset.code + '）' : parameterId
             // The input is already chosen by the row, so the link is live as soon as
             // the parameter asset resolves; the source no longer narrows the choice.
-            return <div className="control-row" key={parameterId}>
-              <Badge>{title}</Badge>
+            return <li key={parameterId}>
+              <span>{title}</span>
               {asset && <Badge tone="success">已关联</Badge>}
               {!readOnly && <RemoveButton name={'移除统一参数 ' + title + ' 与' + rowLabel + '的关联'}
                 onClick={() => setRow(bound.filter(item => item !== parameterId))} />}
-            </div>
+            </li>
           })}
-          {bound.length > 1 && <small className="muted">该可控参数将按此顺序以英文逗号拼接成一个值下发。</small>}
-          {!readOnly && !!free.length && <div className="control-row">
-            <Select label={rowLabel + ' 添加统一参数'} value="" onChange={event => {
-              if (event.target.value) setRow([...bound, event.target.value])
-            }}>
-              <option value="">添加统一参数</option>
-              {free.map(asset => <option value={asset.parameterId} key={asset.parameterId}>
-                {asset.name}（{asset.code}）
-              </option>)}
-            </Select>
-          </div>}
-        </>}
+        </ol>}
+        {bound.length > 1 && <small>该可控参数将按此顺序以英文逗号拼接成一个值下发。</small>}
       </section>
     })}
     {!apiTable && !entries.length && <Empty>此数据集尚未配置统一参数。</Empty>}

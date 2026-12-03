@@ -229,9 +229,10 @@ export type ResultTable = {
 }
 export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string; queryInputs?: string[] }
 
-// Interface sources are narrowed through request inputs rather than local predicates.
+// Use the registered API result kind when an older table listing omits its
+// connector type, so that editing still offers the dataset's controllable inputs.
 export function isAPITable(table?: SourceTable) {
-  return table?.connectorType === 'api'
+  return table?.connectorType === 'api' || (!table?.connectorType && table?.kind === 'apiResult')
 }
 
 export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {

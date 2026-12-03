@@ -13,7 +13,7 @@ export function TopicOutputs({ config, change, readOnly, canPublish }: {
   const settings = objectValue(config.outputs)
 
   return <Card title="对外输出">
-    <div className="topic-output-options">{outputs.map(([key, label]) => <label className="topic-checkbox" key={key}>
+    <div className="choice-grid topic-output-options">{outputs.map(([key, label]) => <label className="check" key={key}>
       <input type="checkbox" checked={settings[key] === true} disabled={readOnly || !canPublish}
         onChange={event => change({ ...config, outputs: { ...settings, [key]: event.target.checked } })} />{label}
     </label>)}</div>

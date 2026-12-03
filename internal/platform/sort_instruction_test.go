@@ -44,8 +44,7 @@ func TestSortInstructionCompilesToPlanStep(t *testing.T) {
 	}
 }
 
-// A multi-field ordering cannot be reproduced exactly, so it is recorded as a
-// capability gap rather than silently reordering by a different field.
+// An ordering without a direction for either key must leave the input intact.
 func TestUnsupportedSortShapeIsRecordedNotBlocked(t *testing.T) {
 	plan, err := sortFixture(t, "按实际值，再按区域排序")
 	if err != nil {

@@ -144,9 +144,11 @@ func capabilityGapView(gaps map[string]recordedCapabilityGap) body {
 // this list together with the matching compiler support.
 var staticCapabilityGaps = []body{
 	{"kind": gapKindSort, "title": "排序", "status": "supported",
-		"detail": "支持「按X从小到大排序」「按X降序排列」等单字段排序。多字段排序与自定义次序尚未支持。"},
+		"detail": "支持全量多字段升降序、自定义顺序及前 N 条。逐行及分组结果共用排序规则，空值排在最后。"},
+	{"kind": "group_aggregates", "title": "分组与聚合", "status": "supported", "detail": "支持多维、多层小计、全表与跨数据集汇总，含记录数、非空及去重计数、合计、均值、最值、中位数、加权平均和分组筛选。"},
+	{"kind": "calculations", "title": "计算列与窗口函数", "status": "supported", "detail": "支持四则运算、组内占比、按指定顺序计算的移动平均，以及分组后的指标公式。"},
 	{"kind": gapKindInstruction, "title": "未识别的逻辑指令", "status": "unsupported",
-		"detail": "阈值筛选与预算模板之外的表述不会进入执行计划，发布时记录在此处。"},
+		"detail": "未能完整编译的自由文本会在草稿预览、发布提示及此处列出。"},
 	{"kind": gapKindStyle, "title": "样式规则验证", "status": "unsupported",
 		"detail": "非预算数据集的样式规则暂不参与执行计划复算，仅在展示时应用。"},
 	{"kind": gapKindField, "title": "规则字段未对应到数据集列", "status": "supported",

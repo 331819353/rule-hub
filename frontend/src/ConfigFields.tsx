@@ -206,7 +206,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
             ])}
           </Select>
           {selected?.rulePackage && <p className="muted">此版本已校验 {selected.rulePackage.scriptCount} 份脚本，按公开规则和调用方数据权限提供。</p>}
-          {selectableRules.length > 0 && <div className="editor-option-grid" role="group" aria-label="可公开规则">{selectableRules.map(item => {
+          {selectableRules.length > 0 && <div className="choice-grid" role="group" aria-label="可公开规则">{selectableRules.map(item => {
             const id = textValue(item.ruleId)
             return <label className="check" key={id}><input type="checkbox" disabled={readOnly} checked={allowed.includes(id)} onChange={event => change({
               ...config,
@@ -256,7 +256,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
         const resultDatasets = arrayValue<JsonObject>(section.datasets)
         return <div className="editor-item" key={textValue(section.sectionCode) || index}>
           <h4>{textValue(binding?.title) || textValue(section.sectionCode)}</h4>
-          {!conclusions && (columns.length ? <div className="editor-option-grid" role="group" aria-label="可公开列">{columns.map(column => {
+          {!conclusions && (columns.length ? <div className="choice-grid" role="group" aria-label="可公开列">{columns.map(column => {
             const id = textValue(column.fieldId)
             return <label className="check" key={id}><input type="checkbox" disabled={readOnly} checked={ids.includes(id)} onChange={event => change({
               ...config,
@@ -269,7 +269,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
             const id = textValue(dataset.datasetId)
             const entries = arrayValue<JsonObject>(section.detailDatasets)
             const selected = arrayValue<string>(entries.find(item => item.datasetId === id)?.publicFieldIds)
-            return <fieldset key={id}><legend>{datasetName(scene?.config, id)} · 明细公开列</legend>
+            return <fieldset className="management-options choice-grid" key={id}><legend>{datasetName(scene?.config, id)} · 明细公开列</legend>
               {visibleColumns(scene?.config, id).map(column => {
                 const field = textValue(column.fieldId)
                 return <label className="check" key={field}><input type="checkbox" checked={selected.includes(field)} disabled={readOnly}

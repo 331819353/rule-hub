@@ -25,7 +25,7 @@ func (p topicUnifiedParameter) declaration(asset parameterAsset) topicSearchPara
 		description = asset.Name
 	}
 	return topicSearchParameter{
-		ParameterID: p.ParameterID, Name: asset.Code, Description: description,
+		ParameterID: p.ParameterID, Name: asset.Code, Label: asset.Name, Description: description,
 		Type: asset.Type, Shape: asset.Shape, Required: p.Required, InputFormat: p.InputFormat,
 	}
 }
@@ -52,6 +52,79 @@ func (b topicSearchBinding) effectiveTimeZone(sceneTimeZone string) string {
 	return engine.DefaultTimestampTimeZone
 }
 
+type unitSearchBinding struct {
+	parameterID string
+	binding     topicSearchBinding
+}
+
+// unitSearchBindings enumerates caller-controlled positions in the published unit.
+// Join and filter positions retain their order, including gaps occupied by fixed values.
+func unitSearchBindings(section string, cfg engine.Config) []unitSearchBinding {
+	var result []unitSearchBinding
+	for _, parameter := range cfg.UnifiedParameterBindings {
+		for _, field := range parameter.Bindings {
+			result = append(result, unitSearchBinding{parameter.ParameterID, unifiedSearchBinding(section, field, cfg.DataScope.BusinessTimeZone)})
+		}
+	}
+	for _, dataset := range cfg.Datasets {
+		for _, input := range dataset.APIInputParams {
+			for i, id := range input.ParameterIDs {
+				result = append(result, unitSearchBinding{id, topicSearchBinding{
+					SectionCode: section, DatasetID: dataset.DatasetID, APIInput: input.Input, JoinPosition: i + 1,
+				}})
+			}
+		}
+		for _, filter := range dataset.APIInputFilters {
+			for i, value := range filter.Values {
+				if value.ParameterID != "" {
+					result = append(result, unitSearchBinding{value.ParameterID, topicSearchBinding{
+						SectionCode: section, DatasetID: dataset.DatasetID, APIInput: filter.Input, FilterPosition: i + 1,
+					}})
+				}
+			}
+		}
+	}
+	return result
+}
+
+// bindUnitSearchParameters merges uses by asset ID across sections and datasets.
+// Automatic topics discover every referenced asset; explicit topics keep their selection.
+func (topic topicConfig) bindUnitSearchParameters(t *tenantState, parameters []topicSearchParameter, automatic bool) ([]topicSearchParameter, error) {
+	indexes := make(map[string]int, len(parameters))
+	for i, p := range parameters {
+		if p.ParameterID != "" {
+			indexes[p.ParameterID] = i
+		}
+	}
+	for _, section := range topic.Sections {
+		unit := section.reference().snapshot(t)
+		if unit == nil {
+			return nil, sectionError(badConfig("/config/sections", "统一参数引用的分析单元版本不可用"), section.Code, false)
+		}
+		cfg, err := engine.DecodeConfig(unit.Config)
+		if err != nil {
+			return nil, sectionError(err, section.Code, false)
+		}
+		for _, use := range unitSearchBindings(section.Code, cfg) {
+			index, found := indexes[use.parameterID]
+			if !found {
+				if !automatic {
+					continue
+				}
+				asset, ok := t.ParameterAssets[use.parameterID]
+				if !ok {
+					return nil, sectionError(badConfig("/config/sections", "分析单元引用的统一参数不可用"), section.Code, false)
+				}
+				index = len(parameters)
+				indexes[use.parameterID] = index
+				parameters = append(parameters, (topicUnifiedParameter{ParameterID: use.parameterID}).declaration(asset))
+			}
+			parameters[index].Bindings = append(parameters[index].Bindings, use.binding)
+		}
+	}
+	return parameters, nil
+}
+
 func (topic *topicConfig) resolveUnifiedSearch(t *tenantState) error {
 	if topic.AutomaticSearch != nil || (len(topic.UnifiedSearchParameters) == 0 && len(topic.SearchParameters) == 0) {
 		return topic.resolveAutomaticSearch(t)
@@ -68,7 +141,7 @@ func (topic *topicConfig) resolveUnifiedSearch(t *tenantState) error {
 			names[parameter.Name] = true
 		}
 	}
-	indexes := make(map[string]int, len(topic.UnifiedSearchParameters))
+	manualCount := len(parameters)
 	for index, selection := range topic.UnifiedSearchParameters {
 		path := fmt.Sprintf("/config/unifiedSearchParameters/%d", index)
 		asset, ok := t.ParameterAssets[selection.ParameterID]
@@ -79,38 +152,19 @@ func (topic *topicConfig) resolveUnifiedSearch(t *tenantState) error {
 			return badConfig(path+"/parameterId", "统一参数「"+asset.Code+"」与已有检索参数重复")
 		}
 		names[asset.Code] = true
-		indexes[selection.ParameterID] = len(parameters)
 		parameters = append(parameters, selection.declaration(asset))
 	}
-	if len(indexes) != 0 {
-		for _, section := range topic.Sections {
-			unit := section.reference().snapshot(t)
-			if unit == nil {
-				return sectionError(badConfig("/config/sections", "统一参数引用的分析单元版本不可用"), section.Code, false)
-			}
-			cfg, err := engine.DecodeConfig(unit.Config)
-			if err != nil {
-				return sectionError(err, section.Code, false)
-			}
-			for _, declaration := range cfg.UnifiedParameterBindings {
-				index, enabled := indexes[declaration.ParameterID]
-				if !enabled {
-					continue
-				}
-				parameter := &parameters[index]
-				for _, field := range declaration.Bindings {
-					parameter.Bindings = append(parameter.Bindings, unifiedSearchBinding(section.Code, field, cfg.DataScope.BusinessTimeZone))
-				}
-			}
-		}
+	parameters, err := topic.bindUnitSearchParameters(t, parameters, false)
+	if err != nil {
+		return err
 	}
-	for index, selection := range topic.UnifiedSearchParameters {
-		p := parameters[indexes[selection.ParameterID]]
+	for index, p := range parameters[manualCount:] {
 		if len(p.Bindings) == 0 {
 			return badConfig(fmt.Sprintf("/config/unifiedSearchParameters/%d/parameterId", index), "统一参数「"+p.Name+"」在当前主题的单元版本中没有适用数据集")
 		}
 	}
 	topic.SearchParameters = parameters
+	topic.DatasetInputsResolved = true
 	return nil
 }
 
@@ -119,33 +173,9 @@ func (topic *topicConfig) resolveAutomaticSearch(t *tenantState) error {
 	if err != nil {
 		return err
 	}
-	parameters := []topicSearchParameter{}
-	indexes := map[string]int{}
-	for _, section := range topic.Sections {
-		unit := section.reference().snapshot(t)
-		cfg, err := engine.DecodeConfig(unit.Config)
-		if err != nil {
-			return sectionError(err, section.Code, false)
-		}
-		for _, declaration := range cfg.UnifiedParameterBindings {
-			if len(declaration.Bindings) == 0 {
-				continue
-			}
-			asset, ok := t.ParameterAssets[declaration.ParameterID]
-			if !ok {
-				return sectionError(badConfig("/config/sections", "分析单元引用的统一参数不可用"), section.Code, false)
-			}
-			index, found := indexes[declaration.ParameterID]
-			if !found {
-				index = len(parameters)
-				indexes[declaration.ParameterID] = index
-				parameters = append(parameters, (topicUnifiedParameter{ParameterID: declaration.ParameterID}).declaration(asset))
-			}
-			parameter := &parameters[index]
-			for _, field := range declaration.Bindings {
-				parameter.Bindings = append(parameter.Bindings, unifiedSearchBinding(section.Code, field, cfg.DataScope.BusinessTimeZone))
-			}
-		}
+	parameters, err := topic.bindUnitSearchParameters(t, nil, true)
+	if err != nil {
+		return err
 	}
 	for i := range parameters {
 		p := &parameters[i]
@@ -162,6 +192,7 @@ func (topic *topicConfig) resolveAutomaticSearch(t *tenantState) error {
 	}
 	topic.SearchParameters = parameters
 	topic.AutomaticSearch = &topicAutomaticSearch{UnitParameters: unitParameters}
+	topic.DatasetInputsResolved = true
 	return nil
 }
 
@@ -170,6 +201,7 @@ func (topic topicConfig) hasResolvedUnifiedSearch() bool {
 }
 
 func (topic *topicConfig) discardResolvedSearch() bool {
+	topic.DatasetInputsResolved = false
 	if topic.AutomaticSearch != nil {
 		topic.AutomaticSearch = nil
 		topic.SearchParameters = nil
@@ -210,11 +242,14 @@ func (topic topicConfig) releaseConfig(t *tenantState, raw json.RawMessage) (jso
 	return json.Marshal(topic)
 }
 
-func (topic topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
+// validatePublishedUnifiedSearch checks the published contract against its unit
+// versions. Older releases omitted dataset inputs. Recover only those uses from
+// the release's dependencies while retaining its published declarations and text.
+func (topic *topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 	if len(topic.UnifiedSearchParameters) == 0 && topic.AutomaticSearch == nil {
 		return nil
 	}
-	current := topic
+	current := *topic
 	if err := current.resolveUnifiedSearch(t); err != nil {
 		return err
 	}
@@ -224,13 +259,29 @@ func (topic topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 			configured[p.ParameterID] = p
 		}
 	}
-	for _, p := range current.SearchParameters {
+	for i, p := range current.SearchParameters {
 		if p.ParameterID == "" {
 			continue
 		}
-		before := configured[p.ParameterID]
-		if p.Name == before.Name && p.Type == before.Type && p.Shape == before.Shape && p.Required == before.Required && p.wireFormat() == before.wireFormat() &&
-			slices.Equal(sortedSearchBindingKeys(p.Bindings), sortedSearchBindingKeys(before.Bindings)) {
+		before, found := configured[p.ParameterID]
+		bindings := p.Bindings
+		if !topic.DatasetInputsResolved {
+			bindings = slices.DeleteFunc(slices.Clone(bindings), topicSearchBinding.datasetInputMember)
+			if !found && len(bindings) == 0 && topic.AutomaticSearch != nil {
+				continue
+			}
+		}
+		if found && p.Name == before.Name && p.Type == before.Type && p.Shape == before.Shape && p.Required == before.Required && p.wireFormat() == before.wireFormat() &&
+			slices.Equal(sortedSearchBindingKeys(bindings), sortedSearchBindingKeys(before.Bindings)) {
+			if !topic.DatasetInputsResolved {
+				// Older releases captured the description but not a separate business label.
+				before.Bindings = p.Bindings
+				if before.Label == "" {
+					before.Label = p.Label
+				}
+				current.SearchParameters[i] = before
+			}
+			delete(configured, p.ParameterID)
 			continue
 		}
 		if topic.AutomaticSearch != nil {
@@ -238,9 +289,13 @@ func (topic topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 		}
 		return badConfig("/config/unifiedSearchParameters", "统一参数「"+p.Name+"」的筛选映射已变化，请在主题中确认后发布新版本")
 	}
-	if topic.AutomaticSearch != nil && (len(configured) != len(current.SearchParameters) ||
+	if topic.AutomaticSearch != nil && (len(configured) != 0 ||
 		fingerprint(topic.AutomaticSearch.UnitParameters) != fingerprint(current.AutomaticSearch.UnitParameters)) {
 		return badConfig("/config/sections", "分析单元的检索参数已变化，请发布新的主题版本")
+	}
+	if !topic.DatasetInputsResolved {
+		topic.SearchParameters = current.SearchParameters
+		topic.DatasetInputsResolved = true
 	}
 	return nil
 }

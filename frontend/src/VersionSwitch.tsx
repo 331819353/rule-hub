@@ -138,98 +138,100 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
       versions.reload()
       dialog.current?.showModal()
     }}><GitBranch size={16} aria-hidden="true" />版本</Button>
-    <dialog className="dialog version-switch-dialog" ref={dialog} aria-labelledby={titleId}
+    <dialog className="dialog dialog-panes version-switch-dialog" ref={dialog} aria-labelledby={titleId}
       onClose={() => setOpen(false)} onCancel={event => {
         if (pending || !showList) event.preventDefault()
         if (!pending && !showList) selectVersion(null)
       }}>
       <h2 id={titleId} ref={listHeading} tabIndex={-1}>{label}版本</h2>
-      {versions.loading && <Loading label="正在加载发布版本" />}
-      <ErrorNotice error={versions.error} retry={versions.reload} />
-      {showList && !versions.loading && !versions.error && (releases.length ?
-        <ul className="version-switch-releases" aria-label="已发布版本">
-          {releases.map(item => {
-            const active = item.version === current
-            const retired = item.status === 'retired'
-            const unit = unitVersionLabel(item)
-            return <li key={item.version} data-current={active || undefined}>
-              <div className="version-switch-release-details">
-                <div className="version-switch-release-label">
-                  <strong>v{item.version}</strong>
-                  {active ? <Status status="current" /> : retired && <Status status="retired" />}
+      <div className="fields dialog-body">
+        {versions.loading && <Loading label="正在加载发布版本" />}
+        <ErrorNotice error={versions.error} retry={versions.reload} />
+        {showList && !versions.loading && !versions.error && (releases.length ?
+          <ul className="version-switch-releases" aria-label="已发布版本">
+            {releases.map(item => {
+              const active = item.version === current
+              const retired = item.status === 'retired'
+              const unit = unitVersionLabel(item)
+              return <li key={item.version} data-current={active || undefined}>
+                <div className="version-switch-release-details">
+                  <div className="version-switch-release-label">
+                    <strong>v{item.version}</strong>
+                    {active ? <Status status="current" /> : retired && <Status status="retired" />}
+                  </div>
+                  {item.publishedAt && <span className="muted">发布于 {formatTime(item.publishedAt)}</span>}
+                  {unit && <span className="muted">分析单元版本 {unit}</span>}
+                  {item.changeNote && <p className="version-switch-release-note">{item.changeNote}</p>}
                 </div>
-                {item.publishedAt && <span className="muted">发布于 {formatTime(item.publishedAt)}</span>}
-                {unit && <span className="muted">分析单元版本 {unit}</span>}
-                {item.changeNote && <p className="version-switch-release-note">{item.changeNote}</p>}
+                <div className="actions">
+                  {renderDetails && <Button className="compact-button" aria-label={`查看 v${item.version} 详情`} onClick={() => {
+                    setError(undefined)
+                    setDetail(item.version)
+                  }}>详情</Button>}
+                  {!active && <Button className="compact-button" aria-label={`切换到 v${item.version}`}
+                      disabled={!canSwitch || item.status !== 'historical' || pending}
+                      tooltip={!canSwitch ? '当前账号没有版本切换权限。' : retired ? '已下线的版本不可切换。' : undefined}
+                      onClick={() => selectVersion(item.version)}>切换</Button>}
+                </div>
+              </li>
+            })}
+          </ul> : <Empty>暂无已发布版本。</Empty>)}
+        {detail !== undefined && renderDetails?.(detail, setError)}
+        {showList && !!backups.data?.length && <details>
+          <summary>草稿备份（{backups.data.length}）</summary>
+          <ul className="version-switch-releases">
+            {backups.data.map(item => <li key={item.id}>
+              <div className="version-switch-release-details">
+                <strong>草稿修订 {item.draftRevision} · 基于 v{item.baseVersion}</strong>
+                <span className="muted">{formatTime(item.createdAt)}</span>
               </div>
-              <div className="actions">
-                {renderDetails && <Button className="compact-button" aria-label={`查看 v${item.version} 详情`} onClick={() => {
-                  setError(undefined)
-                  setDetail(item.version)
-                }}>详情</Button>}
-                {!active && <Button className="compact-button" aria-label={`切换到 v${item.version}`}
-                    disabled={!canSwitch || item.status !== 'historical' || pending}
-                    tooltip={!canSwitch ? '当前账号没有版本切换权限。' : retired ? '已下线的版本不可切换。' : undefined}
-                    onClick={() => selectVersion(item.version)}>切换</Button>}
+              <Button className="compact-button" onClick={() => void downloadSavedBackup(item)}>下载备份</Button>
+            </li>)}
+          </ul>
+        </details>}
+        {showList && <ErrorNotice error={backups.error} retry={backups.reload} />}
+        {chosen && <section className="version-switch-review fields">
+          <h3 ref={reviewHeading} tabIndex={-1}>切换到 v{chosen.version}</h3>
+          <InfoPairs rows={[
+            ['发布时间', formatTime(chosen.publishedAt)],
+            ...(unitVersionLabel(chosen) ? [['分析单元版本', unitVersionLabel(chosen)] as [string, string]] : []),
+            ...(chosen.changeNote ? [['变更说明', chosen.changeNote] as [string, string]] : []),
+          ]} />
+          <p>确认后，当前草稿将以 v{chosen.version} 为起点。</p>
+        </section>}
+        {chosen && (stale ? <ErrorNotice error={new Error('发布版本或草稿已变化，请核对最新草稿后重新选择。')} retry={() => void refreshVersions()} />
+          : plan.error ? <ErrorNotice error={plan.error} retry={plan.reload} />
+          : !ready && <Loading label="正在检查下游引用和草稿" />)}
+        {ready && <>
+          {ready.targetProblem && <ErrorNotice error={new Error(ready.targetProblem)} />}
+          {(ready.draftChanged || dirty) && <fieldset className="version-switch-downstream fields">
+            <legend>草稿备份</legend>
+            {ready.draftChanged && <p>已保存的改动将在切换前自动备份，可在版本弹窗中下载。</p>}
+            {dirty && <>
+              <div className="control-row">
+                <p>当前还有未保存的编辑，可先下载备份。</p>
+                <Button disabled={pending} onClick={() => downloadDraft(saved.code, saved.draftRevision, {
+                  resource: saved.code, draftRevision: saved.draftRevision, baseVersion: ready.currentVersion, config: localConfig,
+                })}>下载当前编辑备份</Button>
               </div>
-            </li>
-          })}
-        </ul> : <Empty>暂无已发布版本。</Empty>)}
-      {detail !== undefined && renderDetails?.(detail, setError)}
-      {showList && !!backups.data?.length && <details>
-        <summary>草稿备份（{backups.data.length}）</summary>
-        <ul className="version-switch-releases">
-          {backups.data.map(item => <li key={item.id}>
-            <div className="version-switch-release-details">
-              <strong>草稿修订 {item.draftRevision} · 基于 v{item.baseVersion}</strong>
-              <span className="muted">{formatTime(item.createdAt)}</span>
-            </div>
-            <Button className="compact-button" onClick={() => void downloadSavedBackup(item)}>下载备份</Button>
-          </li>)}
-        </ul>
-      </details>}
-      {showList && <ErrorNotice error={backups.error} retry={backups.reload} />}
-      {chosen && <section className="version-switch-review fields">
-        <h3 ref={reviewHeading} tabIndex={-1}>切换到 v{chosen.version}</h3>
-        <InfoPairs rows={[
-          ['发布时间', formatTime(chosen.publishedAt)],
-          ...(unitVersionLabel(chosen) ? [['分析单元版本', unitVersionLabel(chosen)] as [string, string]] : []),
-          ...(chosen.changeNote ? [['变更说明', chosen.changeNote] as [string, string]] : []),
-        ]} />
-        <p>确认后，当前草稿将以 v{chosen.version} 为起点。</p>
-      </section>}
-      {chosen && (stale ? <ErrorNotice error={new Error('发布版本或草稿已变化，请核对最新草稿后重新选择。')} retry={() => void refreshVersions()} />
-        : plan.error ? <ErrorNotice error={plan.error} retry={plan.reload} />
-        : !ready && <Loading label="正在检查下游引用和草稿" />)}
-      {ready && <>
-        {ready.targetProblem && <ErrorNotice error={new Error(ready.targetProblem)} />}
-        {(ready.draftChanged || dirty) && <fieldset className="version-switch-downstream fields">
-          <legend>草稿备份</legend>
-          {ready.draftChanged && <p>已保存的改动将在切换前自动备份，可在版本弹窗中下载。</p>}
-          {dirty && <>
-            <div className="control-row">
-              <p>当前还有未保存的编辑，可先下载备份。</p>
-              <Button disabled={pending} onClick={() => downloadDraft(saved.code, saved.draftRevision, {
-                resource: saved.code, draftRevision: saved.draftRevision, baseVersion: ready.currentVersion, config: localConfig,
-              })}>下载当前编辑备份</Button>
-            </div>
-            <label className="check"><input type="checkbox" checked={editingAcknowledged} disabled={pending}
-              onChange={event => setEditingAcknowledged(event.target.checked)} />我已处理未保存的编辑，确认重置草稿</label>
-          </>}
-        </fieldset>}
-        <fieldset className="version-switch-downstream">
-          <legend>自动跟随的下游版本</legend>
-          {!ready.affected.length ? <p className="muted">此次切换没有自动跟随的下游版本。</p> :
-            <ul className="version-switch-options">
-              {ready.affected.map(item => <li key={item.kind + '/' + item.code + '/' + item.version}>
-                <strong>{resources[item.kind].label} · {item.name || item.code} · v{item.version}</strong>
-                {item.problem && <p className="field-error">{item.problem}</p>}
-              </li>)}
-            </ul>}
-          {ready.blocked && !!ready.affected.some(item => item.problem) && <Guidance tone="warning">请先处理下游的兼容性问题。</Guidance>}
-        </fieldset>
-      </>}
-      <ErrorNotice error={error} />
+              <label className="check"><input type="checkbox" checked={editingAcknowledged} disabled={pending}
+                onChange={event => setEditingAcknowledged(event.target.checked)} />我已处理未保存的编辑，确认重置草稿</label>
+            </>}
+          </fieldset>}
+          <fieldset className="version-switch-downstream">
+            <legend>自动跟随的下游版本</legend>
+            {!ready.affected.length ? <p className="muted">此次切换没有自动跟随的下游版本。</p> :
+              <ul className="version-switch-options">
+                {ready.affected.map(item => <li key={item.kind + '/' + item.code + '/' + item.version}>
+                  <strong>{resources[item.kind].label} · {item.name || item.code} · v{item.version}</strong>
+                  {item.problem && <p className="field-error">{item.problem}</p>}
+                </li>)}
+              </ul>}
+            {ready.blocked && !!ready.affected.some(item => item.problem) && <Guidance tone="warning">请先处理下游的兼容性问题。</Guidance>}
+          </fieldset>
+        </>}
+        <ErrorNotice error={error} />
+      </div>
       <div className="dialog-actions">
         {!showList && <Button disabled={pending} onClick={() => selectVersion(null)}>返回版本列表</Button>}
         {chosen ? <Button primary busy={pending} disabled={pending || !ready || ready.blocked || (dirty && !editingAcknowledged)}

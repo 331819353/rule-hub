@@ -1,61 +1,63 @@
 import { randomUUID } from 'node:crypto'
-import { expect, test, type Page } from '@playwright/test'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { type AddressInfo } from 'node:net'
+import { expect, test as base, type Page } from '@playwright/test'
 
 // An interface dataset is laid out by controllable parameter: the author adds an
 // input first, then attaches parameters of the parameter library under it. Several
 // parameters on one input are sent as a single comma-joined value, so the list is
-// stored on the dataset. The result table list and the saved connection parameters are
-// stubbed so the editor sees an interface table without a live upstream, and the draft
-// write is captured. The connection offers more fixed query parameters than the result
-// table reports, which is what proves nothing is filtered out.
+// stored on the dataset. The local upstream echoes the query it actually receives.
 const inputRows = ['/paracollections', '/area']
-const savedQuery = { paracollections: '', area: '', year: '2026', region: { province: '', city: '' } }
+const test = base.extend<{ upstream: string }>({
+  upstream: async ({}, use) => {
+    const server = createServer((request, response) => {
+      const values = new URL(request.url!, 'http://localhost').searchParams.getAll('area')
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+      response.end(JSON.stringify([{ id: 1, received: values.join('|') }]))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try { await use('http://127.0.0.1:' + (server.address() as AddressInfo).port) }
+    finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) }
+  },
+})
 
-test('接口数据集的可控参数可挂多个统一参数并按顺序拼接', async ({ page, baseURL }) => {
-  const fixture = JSON.parse(process.env.RULEHUB_E2E_DATA!) as { tenantId: string; tableId: string }
+test('接口数据集的可控参数可挂多个统一参数并按顺序拼接', async ({ page, baseURL, upstream }) => {
   await page.goto('/api/v1/admin/auth/login?account=primary&returnTo=%2F')
-  const admin = '/api/v1/admin/records/' + fixture.tenantId
-  const { data: { csrfToken } } = await (await page.request.get('/api/v1/admin/session')).json()
+  const { data: { csrfToken, contentScope } } = await (await page.request.get('/api/v1/admin/session')).json()
+  const admin = '/api/v1/admin/records/' + contentScope
   const headers = { Origin: baseURL!, 'X-CSRF-Token': csrfToken }
-  const post = (path: string, data: unknown) => page.request.post(path, {
-    headers: { ...headers, 'Idempotency-Key': randomUUID() }, data })
-  const tables = (await (await page.request.get(admin + '/result-tables')).json()).data.items
-  const { sourceId } = tables.find((item: { tableId: string }) => item.tableId === fixture.tableId)
-  const assets: Record<string, string> = {}
-  for (const [code, name] of [['year', '年'], ['subject', '科目']]) {
-    const created = await post(admin + '/parameter-assets', { code, name, type: 'string' })
-    expect(created.status()).toBe(201)
-    assets[code] = (await created.json()).data.parameterId
+  // Create and publish through the management API used by the editor.
+  async function post(path: string, data: unknown, status = 201) {
+    const response = await page.request.post(path, { headers: { ...headers, 'Idempotency-Key': randomUUID() }, data })
+    expect(response.status(), response.ok() ? undefined : await response.text()).toBe(status)
+    return (await response.json()).data
   }
-  const scene = await post(admin + '/scenes', { config: {
+  const { sourceId } = await post(admin + '/sources', { name: '参数回显', connectorType: 'api', baseUrl: upstream,
+    authType: 'none', queryParams: new URLSearchParams({ area: 'default', paracollections: '', year: '2026',
+      region: JSON.stringify({ province: '', city: '' }) }).toString() })
+  const tables = (await (await page.request.get(admin + '/result-tables')).json()).data.items
+  const { tableId, fields } = tables.find((item: { sourceId: string }) => item.sourceId === sourceId)
+  const assets: Record<string, string> = {}
+  for (const [code, name, type] of [['year', '年', 'integer'], ['subject', '科目', 'string'], ['quarter', '季度', 'integer']]) {
+    const created = await post(admin + '/parameter-assets', { code, name, type, description: name + '查询条件' })
+    assets[code] = created.parameterId
+  }
+  const { code } = await post(admin + '/scenes', { config: {
     name: '可控参数布局回归',
-    datasets: [{ datasetId: 'api', sourceId, tableId: fixture.tableId }],
+    datasets: [{ datasetId: 'api', sourceId, tableId }],
     unifiedParameterBindings: [],
   } })
-  expect(scene.status(), await scene.text()).toBe(201)
-  const created = (await scene.json()).data
-  const { code } = created
-  const capabilities = created.capabilities as string[]
 
-  // The dataset keeps the fixture table; only the list read reports it as an
-  // interface table, which is what drives the controllable-parameter layout.
+  // Older table metadata can omit the connector type and list fewer inputs than the saved connection.
   await page.route('**/result-tables*', async route => {
     const items = (await (await route.fetch()).json()).data.items
-      .map((item: { tableId: string }) => item.tableId === fixture.tableId
-        ? { ...item, connectorType: 'api', kind: 'apiResult', queryInputs: inputRows } : item)
+      .map((item: { tableId: string }) => item.tableId === tableId ? { ...item, connectorType: undefined, queryInputs: inputRows } : item)
     await route.fulfill({ json: { data: { items, truncated: false } } })
   })
-  await page.route('**/sources/*/query-parameters', async route => {
-    await route.fulfill({ json: { data: { parameters: savedQuery } } })
-  })
-  let submitted: any
-  await page.route('**/scenes/' + code + '/draft', async route => {
-    submitted = route.request().postDataJSON()
-    await route.fulfill({ json: { data: { code, draftRevision: (submitted.draftRevision ?? 1) + 1,
-      config: submitted.config, capabilities } } })
-  })
 
-  await page.goto('/workspaces/' + fixture.tenantId + '/scenes/' + code + '?tab=parameters')
+  await page.goto('/workspaces/' + contentScope + '/scenes/' + code + '?tab=parameters')
   const card = dataset(page, /数据集 1/)
   await expect(card.getByText('此数据集尚未添加可控参数。', { exact: true })).toBeVisible()
   // Every fixed query parameter is selectable, including the nested ones and the ones
@@ -69,25 +71,92 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await card.getByRole('button', { name: '添加可控参数' }).click()
   const row = card.getByRole('group', { name: /可控参数 1$/ })
   await expect(row.getByRole('combobox', { name: / 可控参数 1$/ })).toHaveValue('/area')
-  const addParameter = row.getByRole('combobox', { name: / 可控参数 1 添加统一参数$/ })
-  await addParameter.selectOption(assets.year)
+  const addParameter = row.getByRole('button', { name: / 可控参数 1 添加统一参数$/ })
+  const picker = page.getByRole('dialog', { name: '为 area 添加统一参数' })
+  await addParameter.click()
+  await picker.getByRole('checkbox', { name: '季度（quarter）' }).check()
+  await picker.getByRole('button', { name: '取消' }).click()
+  await addParameter.click()
+  await picker.getByRole('checkbox', { name: '年（year）' }).check()
+  await picker.getByRole('checkbox', { name: '科目（subject）' }).check()
+  await picker.getByRole('button', { name: '添加所选参数（2）' }).click()
   await expect(row.getByText('年（year）', { exact: true })).toBeVisible()
-  await addParameter.selectOption(assets.subject)
   await expect(row.getByText('科目（subject）', { exact: true })).toBeVisible()
+  await addParameter.click()
+  await expect(picker.getByRole('checkbox', { name: '年（year）' })).toHaveCount(0)
+  await picker.getByRole('checkbox', { name: '季度（quarter）' }).check()
+  await picker.getByRole('button', { name: '添加所选参数（1）' }).click()
   await expect(row.getByText('该可控参数将按此顺序以英文逗号拼接成一个值下发。', { exact: true })).toBeVisible()
 
+  // Several links used to squeeze the selector and removal buttons into a single flex row.
+  // Check the live draft after resizing, before saving the same ordered parameter list.
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 })
+    const bounds = (await row.boundingBox())!
+    for (const control of await row.locator('select, button').all()) {
+      const box = (await control.boundingBox())!
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x - 1)
+      expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1)
+      expect(box.width).toBeGreaterThanOrEqual(32)
+    }
+  }
+
   await page.getByRole('button', { name: '保存', exact: true }).click()
-  expect(submitted?.config?.datasets?.[0]?.apiInputParams).toEqual([
-    { input: '/area', parameterIds: [assets.year, assets.subject] },
+  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(row.getByRole('listitem').locator('span:first-child')).toHaveText(['年（year）', '科目（subject）', '季度（quarter）'])
+  const { data: saved } = await (await page.request.get(admin + '/scenes/' + code)).json()
+  expect(saved.config.datasets[0].apiInputParams).toEqual([
+    { input: '/area', parameterIds: [assets.year, assets.subject, assets.quarter] },
   ])
-  // The input is described once, on the dataset, not as two parameter bindings.
-  expect(submitted?.config?.unifiedParameterBindings).toEqual([])
+  expect(saved.config.unifiedParameterBindings ?? []).toEqual([])
 
   // Removing one parameter keeps the other on the same input.
   await card.getByRole('button', { name: /移除统一参数 年（year）/ }).click()
   await expect(card.getByRole('button', { name: /移除统一参数 年（year）/ })).toHaveCount(0)
   await expect(card.getByRole('button', { name: /移除统一参数 科目（subject）/ })).toBeVisible()
+  await card.getByRole('button', { name: /移除统一参数 季度（quarter）/ }).click()
   await expect(card.getByText('该可控参数将按此顺序以英文逗号拼接成一个值下发。', { exact: true })).toHaveCount(0)
+
+  // Use the persisted three-member binding for release, docs, discovery and execution.
+  const publish = (path: string, draftRevision: number) => post(admin + path + '/publish', {
+    draftRevision, expectedCurrentVersion: null, changeNote: '可控参数契约回归' }, 200)
+  const scene = await publish('/scenes/' + code, saved.draftRevision)
+  const topic = await post(admin + '/topics', { config: { name: '可控参数接口文档', sections: [
+    { sectionCode: 'main', title: '参数回显', sceneCode: code, sceneVersion: scene.currentVersion },
+  ] } })
+  await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=outputs')
+  const preview = page.getByRole('form', { name: '预览检索条件' })
+  for (const name of ['year', 'subject', 'quarter']) await expect(preview.locator('[name="' + name + '"]')).toBeVisible()
+  const released = await publish('/topics/' + topic.code, topic.draftRevision)
+  const service = await post(admin + '/data-services', { code: 'joined_input_data', config: { name: '可控参数查询', topicCode: topic.code,
+    topicVersion: released.currentVersion, useTopicParameters: true,
+    sections: [{ sectionCode: 'main', publicFieldIds: fields.map((field: { fieldId: string }) => field.fieldId) }] } })
+  await publish('/data-services/' + service.code, service.draftRevision)
+  await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=api-document')
+  const parameters = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '必填' }) })
+  await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
+  await expect(page.getByText('year → subject → quarter', { exact: true })).toBeVisible()
+  await expect(parameters.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'subject' }) }))
+    .toContainText('科目查询条件')
+  expect(JSON.parse(await page.locator('.topic-api-example').innerText()).params).toEqual({ year: 1, subject: '<subject>', quarter: 1 })
+  await page.getByRole('button', { name: '生成分享链接' }).click()
+  await page.goto(await page.getByRole('textbox', { name: '分享链接' }).inputValue())
+  await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
+  const { apiKey } = await post('/api/v1/admin/api-keys', { name: '可控参数回归', topics: [{ scope: contentScope, code: topic.code }] })
+  const auth = { 'X-API-Key': apiKey }
+  const root = '/api/v1/topics/' + topic.code
+  const contract = await (await page.request.get(root + '/data/parameters', { headers: auth })).json()
+  expect(contract.parameters.map((p: { name: string }) => p.name)).toEqual(['year', 'subject', 'quarter'])
+  const spec = await (await page.request.get(root + '/openapi.json', { headers: auth })).json()
+  const schema = spec.paths[root + '/data'].post.requestBody.content['application/json'].schema.properties.params
+  expect(schema.properties.subject).toMatchObject({ title: '科目', description: '科目查询条件' })
+  for (const [params, expected] of [[{ quarter: 3, subject: '销售', year: 2026 }, '2026,销售,3'],
+    [{ quarter: 3, year: 2026 }, '2026,3'], [{}, 'default']] as const) {
+    const response = await page.request.post(root + '/data', { headers: auth, data: { params } })
+    expect(response.status(), await response.text()).toBe(200)
+    expect((await response.json()).sections[0].rows[0].data.received).toBe(expected)
+  }
 })
 
 function dataset(page: Page, name: string | RegExp) {

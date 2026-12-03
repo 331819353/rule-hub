@@ -29,6 +29,8 @@ type effectSample struct {
 	textRules      []engine.AgentRule
 	rowResult      *rowPreviewResult
 	groupResult    *groupCounts
+	peers          []effectSample
+	groupScope     string
 }
 
 func effectDatasetName(dataset engine.Dataset, tableName string, index int) string {
@@ -87,6 +89,11 @@ func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.C
 }
 
 func (s *Server) verifyEffectSample(rq *request, sample effectSample) error {
+	for _, peer := range sample.peers {
+		if err := s.verifyEffectSample(rq, peer); err != nil {
+			return err
+		}
+	}
 	id := sample.table.ID
 	binding, found := s.resolveTable(rq.tenant, id)
 	if !found || binding.Disabled || fingerprint(binding.Table) != fingerprint(sample.table) ||
@@ -287,11 +294,18 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	}
 	design := rulePreviewAnalysis(cfg, version.Config)
 	scope, _ := publishedEffectScope(rq, selected, binding, access)
+	scope, allowed := s.combinedCardScope(rq, cfg, version.RulePackage, datasetID, scope)
+	if !allowed {
+		return nil, 0, denied()
+	}
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
 		config: version.RulePackage.cardConfig(effectCardConfig(cfg, design), datasetID), scope: scope}
 	if stored, err := key.load(rq.r.Context(), rq.tx); err != nil {
 		return nil, 0, err
 	} else if stored != nil && (stored.Preview != nil || stored.SampleCount == 0) {
+		if spec := version.RulePackage.script(datasetID); spec != nil {
+			stored.explainPlan(spec.Plan)
+		}
 		return stored, 200, nil
 	}
 	scopeID := rulePreviewScope(cfg, datasetID)
@@ -304,11 +318,10 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	if err != nil {
 		return nil, 0, err
 	}
-	if script := version.RulePackage.script(datasetID); script != nil {
-		sample.budgetColors = &script.GapColors
-		if err := sample.applyPlan(script.Plan); err != nil {
-			return nil, 0, err
-		}
+	if err := s.applyPublishedPreview(cfg, datasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
+		return s.collectEffectSample(rq, cfg, peer, rulePreviewSampleSize)
+	}); err != nil {
+		return nil, 0, err
 	}
 	datasetRule := effectRule(rules, scopeID)
 	if datasetRule == nil && strings.TrimSpace(design) == "" {
@@ -331,6 +344,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	})
 	if err != nil {
 		return nil, 0, err
+	}
+	if script := version.RulePackage.script(datasetID); script != nil {
+		result.explainPlan(script.Plan)
 	}
 	if result.Fallback != nil {
 		return result, 200, nil
@@ -430,7 +446,8 @@ func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectI
 		return topic, err
 	}
 	if input.Version != nil {
-		return topic, topic.validatePublishedUnifiedSearch(rq.tenant)
+		err := topic.validatePublishedUnifiedSearch(rq.tenant)
+		return topic, err
 	}
 	err := topic.resolveUnifiedSearch(rq.tenant)
 	return topic, err
@@ -564,7 +581,15 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			notices = append(notices, unit.Title+"尚未配置数据集。")
 			completeInputs = false
 		}
+		seenAcross := map[string]bool{}
 		for i, dataset := range configured {
+			if spec := version.RulePackage.script(dataset.DatasetID); spec != nil && spec.Plan.acrossRule() != "" {
+				across := spec.Plan.acrossRule()
+				if seenAcross[across] {
+					continue
+				}
+				seenAcross[across] = true
+			}
 			scopeID := rulePreviewScope(cfg, dataset.DatasetID)
 			if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
 				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
@@ -580,11 +605,13 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				return nil, 0, sectionError(err, unit.Code, false)
 			}
 			sourceRows := len(sample.Rows)
-			if script := version.RulePackage.script(dataset.DatasetID); script != nil {
-				sample.budgetColors = &script.GapColors
-				if err := sample.applyPlan(script.Plan); err != nil {
-					return nil, 0, sectionError(err, unit.Code, false)
-				}
+			if err := s.applyPublishedPreview(cfg, dataset.DatasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
+				return s.collectTopicEffectSample(rq, topic, cfg, unit.Code, peer, params, topicSampleLimit)
+			}); err != nil {
+				return nil, 0, sectionError(err, unit.Code, false)
+			}
+			if sample.groupResult != nil {
+				sourceRows = sample.groupResult.SourceRowCount
 			}
 			timing.datasets++
 			timing.rows += len(sample.Rows)

@@ -12,6 +12,98 @@ import (
 	"rulehub/internal/engine"
 )
 
+// Exercise the same published unit as an automatic topic, an explicit selection,
+// and a release produced before ordered inputs were included in topic contracts.
+func TestPublishedDatasetInputParameters(t *testing.T) {
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{{Input: "/scope", ParameterIDs: []string{"param_year", "param_area"}}})
+	cfg.Datasets[0].APIInputFilters = []engine.DatasetAPIInputFilter{{Input: "/region", Values: []engine.DatasetAPIInputValue{
+		{Fixed: "east"}, {ParameterID: "param_area"},
+	}}}
+	cfg.UnifiedParameterBindings = []engine.UnifiedParameterBinding{{ParameterID: "param_area",
+		Bindings: []engine.UnifiedParameterFieldBinding{{DatasetID: "daily", APIInput: "/direct"}}}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := &version{Version: 1, Config: raw}
+	tenant := apiInputParamsTenant()
+	tenant.Resources = map[string]map[string]*object{"scenes": {"orders": {Versions: map[int]*version{1: unit}}}}
+	draft := topicConfig{Sections: []section{{Code: "orders", Scene: "orders", Version: 1}}}
+	service := serviceConfig{ManagedByTopic: true}
+	for _, mode := range []string{"automatic", "explicit", "previous release"} {
+		t.Run(mode, func(t *testing.T) {
+			topic := draft
+			if mode == "explicit" {
+				topic.UnifiedSearchParameters = []topicUnifiedParameter{{ParameterID: "param_year", Required: true}}
+			}
+			if err := topic.resolveUnifiedSearch(tenant); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "previous release" {
+				// The old resolver only published the direct binding for area.
+				topic.DatasetInputsResolved = false
+				topic.SearchParameters = topic.SearchParameters[:1]
+				topic.SearchParameters[0].Bindings = topic.SearchParameters[0].Bindings[:1]
+				topic.SearchParameters[0].Description = "已发布的地区说明"
+			}
+			release, err := json.Marshal(topic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := service.serviceSearchTopic(tenant, release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := map[string]any{"year": "2026"}
+			want := "2026"
+			contract := topicDocumentParameters(service, loaded)
+			if mode == "explicit" {
+				if len(contract) != 1 || contract[0]["name"] != "year" || contract[0]["required"] != true {
+					t.Fatalf("explicit contract = %+v", contract)
+				}
+				if _, err := loaded.normalizeSearch(nil, nil, map[string]any{"year": "2026", "area": "north"}); err == nil {
+					t.Fatal("unselected parameter was accepted")
+				}
+			} else {
+				if len(contract) != 2 || contract[0]["name"] != "area" || contract[1]["name"] != "year" || contract[1]["label"] != "年份" {
+					t.Fatalf("automatic contract = %+v", contract)
+				}
+				if mode == "previous release" && contract[0]["description"] != "已发布的地区说明" {
+					t.Fatalf("lost published description: %+v", contract[0])
+				}
+				input["area"], want = "north", "2026,north"
+			}
+			values, err := loaded.normalizeSearch(nil, nil, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selected, legacy, err := loaded.datasetSearch(cfg, "orders", "daily", values, nil, nil)
+			if err != nil || selected.APIInputValues["/scope"] != nil {
+				t.Fatalf("joined input was assigned before the dataset read: %v, %v", selected.APIInputValues, err)
+			}
+			var server Server
+			resolved, err := server.datasetQueryConfig(&request{tenant: tenant}, selected, "daily", legacy)
+			if err != nil || resolved.APIInputValues["/scope"] != want || resolved.APIInputValues["/direct"] != input["area"] {
+				t.Fatalf("upstream inputs = %+v, %v", resolved.APIInputValues, err)
+			}
+		})
+	}
+	// Order is observable upstream. A follow-current change that swaps members
+	// must fail compatibility even though it still references the same assets.
+	published := draft
+	if err := published.resolveUnifiedSearch(tenant); err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(cfg.Datasets[0].APIInputParams[0].ParameterIDs)
+	unit.Config, err = json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := published.validatePublishedUnifiedSearch(tenant); err == nil {
+		t.Fatal("reordering a published input must require a new topic release")
+	}
+}
+
 func TestPublishedImplicitUTCUsesShanghaiDefault(t *testing.T) {
 	for _, sceneZone := range []string{"", "UTC", "America/New_York"} {
 		t.Run(sceneZone, func(t *testing.T) {

@@ -1,5 +1,6 @@
 import { arrayValue, textValue, type JsonObject } from './api'
 import type { PublishedResource } from './ConfigFields'
+import { datasetAPIParameterIds, sceneDatasets } from './SceneFields'
 import { parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
 import { scenePreviewDataset } from './Preview'
 import { topicUnitVersion } from './topicUnits'
@@ -8,6 +9,7 @@ export function topicDraftSearchConfig(config: JsonObject) {
   const draft = { ...config }
   const manual = arrayValue<JsonObject>(draft.searchParameters).filter(parameter => !parameter.parameterId)
   delete draft.automaticSearch
+  delete draft.datasetInputsResolved
   if (manual.length) draft.searchParameters = manual
   else delete draft.searchParameters
   return draft
@@ -26,6 +28,13 @@ export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAss
     for (const declaration of unitParameterBindings(unit)) {
       if (declaration.bindings?.length) {
         bindings.set(declaration.parameterId, [...(bindings.get(declaration.parameterId) ?? []), ...declaration.bindings])
+      }
+    }
+    // Dataset inputs use the asset's declared shape. Keep any field bindings
+    // already collected for the same asset when building the preview controls.
+    for (const dataset of sceneDatasets(unit)) {
+      for (const id of datasetAPIParameterIds(dataset)) {
+        if (!bindings.has(id)) bindings.set(id, [])
       }
     }
   }

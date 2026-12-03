@@ -10,6 +10,8 @@ import type { UnitVersions } from './topicUnits'
 import { ConclusionText, TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
 import { RuleBudgetPreview, VerifiedBudgetEffect, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
 
+import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
+
 type RenderedEffect = {
   title: string
   html: string
@@ -28,6 +30,7 @@ type RowConclusion = { evidence: JsonObject; decisions: RowDecision[]; style?: N
 type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number; conclusions: RowConclusion[] }
 
 type PreviewResponse = {
+  capabilityGaps?: RuleDiagnostic[]
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   sample: PreviewSection
@@ -61,6 +64,7 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   return <div className="rule-preview-datasets topic-unit-results">{cards.map(({ name, card }, index) => {
     const summary = card && unwrittenRowSummary(card)
     return <section key={index}>
+      {!card?.preview?.notes?.length && <RuleDiagnostics items={card?.capabilityGaps} />}
       {cards.length > 1 && (summary || card?.preview?.title !== name) && <h4>{name}</h4>}
       {summary ? <p>{summary}</p> : card?.preview ? <EffectContent effect={card.preview} />
         : card ? <Empty>{card.sampleCount ? '此版本暂无可展示的分析结论。' : '当前口径下没有符合条件的数据。'}</Empty>
@@ -116,6 +120,7 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
       {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
       {data.truncated && <Badge>还有样本</Badge>}
     </div>
+    {(view === 'data' || !data.preview?.notes?.length) && <RuleDiagnostics items={data.capabilityGaps} />}
     {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
     <RuleDatasetResult data={data} name={name} view={view} />
   </>

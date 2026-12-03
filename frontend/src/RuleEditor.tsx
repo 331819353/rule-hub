@@ -17,12 +17,12 @@ export function operators(field?: Field) {
   return ['eq', 'neq', ...(ordered ? ['gt', 'gte', 'lt', 'lte'] : []), ...common, 'in', 'notIn']
 }
 
-function TypedValue({ label, type, value, change, readOnly, choices, chevron }: {
-  label: string; type: string; value: unknown; change: (value: unknown) => void; readOnly: boolean; choices?: unknown[]; chevron?: boolean
+function TypedValue({ label, type, value, change, readOnly, choices }: {
+  label: string; type: string; value: unknown; change: (value: unknown) => void; readOnly: boolean; choices?: unknown[]
 }) {
   if (choices?.length || type === 'boolean') {
     const entries = choices?.length ? choices : [true, false]
-    return <Select label={label} chevron={chevron} value={value === undefined ? '' : JSON.stringify(value)} disabled={readOnly}
+    return <Select label={label} value={value === undefined ? '' : JSON.stringify(value)} disabled={readOnly}
       onChange={e => change(entries.find(item => JSON.stringify(item) === e.target.value))}>
       <option value="">请选择</option>{entries.map(item => <option key={JSON.stringify(item)} value={JSON.stringify(item)}>
         {typeof item === 'boolean' ? item ? '是' : '否' : String(item)}</option>)}
@@ -189,7 +189,7 @@ function ConditionJoin({ label, value, disabled, onChange }: {
   label: string; value: GroupMode; disabled: boolean; onChange: (value: GroupMode) => void
 }) {
   return <div className="condition-join">
-    <Select label={label} chevron aria-label={label} value={value} disabled={disabled}
+    <Select label={label} aria-label={label} value={value} disabled={disabled}
       onChange={event => onChange(event.target.value === 'any' ? 'any' : 'all')}>
       <option value="all">AND</option><option value="any">OR</option>
     </Select>
@@ -280,7 +280,7 @@ function CandidateValue({ label, value, options, readOnly, change }: {
   label: string; value: unknown; options: unknown[]; readOnly: boolean; change: (value: unknown) => void
 }) {
   const selected = value === undefined || value === null ? '' : JSON.stringify(value)
-  return <Select label={label} chevron value={selected} disabled={readOnly || !options.length}
+  return <Select label={label} value={selected} disabled={readOnly || !options.length}
     onChange={event => change(options.find(item => JSON.stringify(item) === event.target.value))}>
     <option value="">请选择</option>
     {selected && !options.some(item => JSON.stringify(item) === selected) && <option value={selected}>{candidateLabel(value)}（当前值）</option>}
@@ -337,17 +337,17 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   function operand(label: string, value: unknown, update: (value: unknown) => void) {
     if (!field) return null
     return candidate ? <CandidateValue label={label} value={value} options={fieldValues.choices} readOnly={readOnly} change={update} />
-      : <TypedValue label={label} chevron type={field.type} value={value} readOnly={readOnly} change={update} />
+      : <TypedValue label={label} type={field.type} value={value} readOnly={readOnly} change={update} />
   }
 
   let comparison: ReactNode
   if (takesValue && !field) {
-    comparison = <Select label="比较值" chevron disabled><option>请先选择筛选字段</option></Select>
+    comparison = <Select label="比较值" disabled><option>请先选择筛选字段</option></Select>
   } else if (takesValue && rightField) {
-    comparison = <FieldSelect label="比较字段" chevron value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
+    comparison = <FieldSelect label="比较字段" value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
       change={rightFieldId => change({ ...base, rightFieldId })} />
   } else if (takesValue && hasParameter) {
-    comparison = <Select label="比较参数" chevron value={textValue(config.parameter)} disabled={readOnly}
+    comparison = <Select label="比较参数" value={textValue(config.parameter)} disabled={readOnly}
       onChange={event => change({ ...base, parameter: event.target.value })}>
       <option value="">请选择</option>
       {!!config.parameter && !bindingChoices.some(binding => binding.name === config.parameter) && <option value={textValue(config.parameter)}>当前参数不可用</option>}
@@ -359,15 +359,15 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
 
   return <div className="fields condition-leaf">
     <div className="field-grid condition-controls">
-      <FieldSelect label="筛选字段" chevron placeholder="选择字段" value={textValue(config.fieldId)} fields={fields} readOnly={readOnly} change={fieldId => {
+      <FieldSelect label="筛选字段" placeholder="选择字段" value={textValue(config.fieldId)} fields={fields} readOnly={readOnly} change={fieldId => {
         const nextField = fields.find(item => item.fieldId === fieldId)
         const nextOperator = operators(nextField).includes(operator) ? operator : nextField?.type === 'stringList' ? 'isNull' : 'eq'
         change(emptyOperator(nextOperator) ? { fieldId, operator: nextOperator } : { fieldId, operator: nextOperator, valueSource })
       }} />
-      <Select label="运算符" chevron value={operator} disabled={readOnly || !field} onChange={event => changeOperator(event.target.value)}>
+      <Select label="运算符" value={operator} disabled={readOnly || !field} onChange={event => changeOperator(event.target.value)}>
         <option value="">请选择</option>{operators(field).map(op => <option value={op} key={op}>{operationNames[op]}</option>)}
       </Select>
-      {takesValue && <Select label="值来源" chevron value={valueMode} disabled={readOnly || !field}
+      {takesValue && <Select label="值来源" value={valueMode} disabled={readOnly || !field}
         onChange={event => changeMode(event.target.value)}>
         <option value="fieldValue">字段值</option>
         <option value="fixedValue">固定值</option>
@@ -396,10 +396,10 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   </div>
 }
 
-export function FieldSelect({ label, placeholder = '请选择', chevron, value, fields, readOnly, change }: {
-  label: string; placeholder?: string; chevron?: boolean; value: string; fields: Field[]; readOnly: boolean; change: (id: string) => void
+export function FieldSelect({ label, placeholder = '请选择', value, fields, readOnly, change }: {
+  label: string; placeholder?: string; value: string; fields: Field[]; readOnly: boolean; change: (id: string) => void
 }) {
-  return <Select label={label} chevron={chevron} value={value} disabled={readOnly} onChange={e => change(e.target.value)}>
+  return <Select label={label} value={value} disabled={readOnly} onChange={e => change(e.target.value)}>
     <option value="">{placeholder}</option>
     {value && !fields.some(field => field.fieldId === value) && <option value={value}>{value}（当前不可用）</option>}
     {fields.map(field => <option value={field.fieldId} key={field.fieldId}>{fieldName(field)}</option>)}

@@ -524,13 +524,21 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 	}
 	plan, compileErr := compileDatasetPlan(cfg, datasetID, sample.Columns, sample.table, sample.budget)
 	if compileErr == nil && plan != nil {
-		if err := sample.applyPlan(plan); err != nil {
+		var err error
+		if plan.acrossRule() != "" {
+			err = s.combinedPreview(cfg, datasetID, &sample, plan, nil, func(peer string) (effectSample, error) {
+				return s.collectEffectSample(rq, cfg, peer, rulePreviewSampleSize)
+			})
+		} else {
+			err = sample.applyPlan(plan)
+		}
+		if err != nil {
 			return nil, 0, err
 		}
-		if plan.Group != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
+		if plan.Group != nil || len(plan.Calculations) > 0 || plan.Limit > 0 || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
 			input.SampleOnly = false
 		}
-	} else if compileErr != nil && asProblem(compileErr).Details["reason"] == "INVALID_GROUP_RULE" {
+	} else if compileErr != nil && (asProblem(compileErr).Details["reason"] == "INVALID_GROUP_RULE" || asProblem(compileErr).Details["reason"] == "INVALID_CALCULATION_RULE") {
 		return nil, 0, compileErr
 	} else if compileErr != nil && sample.budget != nil {
 		// A generic budget sum cannot verify an instruction that did not compile.
@@ -544,19 +552,19 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 	if err != nil {
 		return nil, 0, err
 	}
-	if result.Fallback != nil {
-		return result, 200, nil
-	}
 	// Say which rules did not take effect. Without this the answer silently shows
 	// unprocessed data and looks like the configuration lost data.
 	if plan != nil && len(plan.Gaps) > 0 {
 		if result.Preview == nil {
 			result.Preview = &ruleAgentPreview{Title: cfg.Name}
 		}
-		result.Preview.Notes = append(planGapNotes(plan.Gaps), result.Preview.Notes...)
+		result.explainPlan(plan)
+	}
+	if result.Fallback != nil {
+		return result, 200, nil
 	}
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
-		config: planCardConfig(effectCardConfig(cfg, design), plan), scope: sample.scope}
+		config: planCardConfig(effectCardConfig(cfg, design), plan), scope: sample.cardScope()}
 	if err := s.saveDraftEffectCard(rq, kind, scene, key, sample, result.ruleEffectCard); err != nil {
 		return nil, 0, err
 	}

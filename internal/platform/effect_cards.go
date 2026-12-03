@@ -12,10 +12,30 @@ import (
 )
 
 type ruleEffectCard struct {
-	Preview     *ruleAgentPreview `json:"preview"`
-	SampleCount int               `json:"sampleCount"`
-	Truncated   bool              `json:"truncated"`
-	ScanLimited bool              `json:"scanLimited"`
+	CapabilityGaps []capabilityGap   `json:"capabilityGaps,omitempty"`
+	Preview        *ruleAgentPreview `json:"preview"`
+	SampleCount    int               `json:"sampleCount"`
+	Truncated      bool              `json:"truncated"`
+	ScanLimited    bool              `json:"scanLimited"`
+}
+
+// explainPlan attaches diagnostics to both new previews and cards cached before
+// diagnostics were exposed. Original display notes remain available to older clients.
+func (card *ruleEffectCard) explainPlan(plan *datasetExecutionPlan) {
+	if plan == nil || len(plan.Gaps) == 0 {
+		return
+	}
+	card.CapabilityGaps = plan.Gaps
+	if card.Preview == nil {
+		return
+	}
+	notes := []string{}
+	for _, note := range planGapNotes(plan.Gaps) {
+		if !slices.Contains(card.Preview.Notes, note) {
+			notes = append(notes, note)
+		}
+	}
+	card.Preview.Notes = append(notes, card.Preview.Notes...)
 }
 
 type ruleEffectResult struct {
@@ -53,7 +73,12 @@ func effectCardConfig(cfg engine.Config, design string) string {
 }
 
 func planCardConfig(config string, plan *datasetExecutionPlan) string {
-	if plan != nil && (plan.Group != nil || plan.Native != nil || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
+	if plan != nil && (len(plan.Sort) > 0 || plan.Group != nil || plan.Limit > 0 || len(plan.Calculations) > 0) {
+		// The evaluator now compares timestamps chronologically, places nulls
+		// last, and canonicalizes group keys. Refresh older cached samples.
+		return fingerprint([]string{config, fingerprint(plan), "table-processing-v2"})
+	}
+	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
 		return fingerprint([]string{config, fingerprint(plan)})
 	}
 	return config
@@ -205,6 +230,11 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 		if access, granted := rq.userDataGrants()[dataset.TableID]; found && !binding.Disabled && granted {
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
 			scope, verified := publishedEffectScope(rq, selected, binding, access)
+			scope, allowed := s.combinedCardScope(rq, cfg, version.RulePackage, dataset.DatasetID, scope)
+			if !allowed {
+				cards = append(cards, body{"name": name, "card": nil, "datasetId": dataset.DatasetID, "refreshable": false})
+				continue
+			}
 			script := version.RulePackage.script(dataset.DatasetID)
 			planned := script != nil && script.Plan.isTablePlan()
 			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
@@ -214,6 +244,9 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: number, dataset: dataset.DatasetID,
 				config: version.RulePackage.cardConfig(configKey, dataset.DatasetID), scope: scope}
 			card, err = key.load(rq.r.Context(), rq.tx)
+			if card != nil && script != nil {
+				card.explainPlan(script.Plan)
+			}
 			if err != nil {
 				return nil, 0, err
 			}

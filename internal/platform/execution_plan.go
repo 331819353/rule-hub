@@ -21,7 +21,7 @@ const plannedPackageContract = "dataset-plans-v1"
 
 // The entire instruction must match. Unrecognized clauses must never disappear
 // when converting a business rule to a publishable computation.
-var thresholdInstruction = regexp.MustCompile(`^当\s*(.+?)\s*(小于等于|大于等于|不等于|小于|大于|等于)\s*(-?[0-9]+(?:\.[0-9]+)?)\s*时\s*[,，]\s*(剔除该行|标记为\s*([\p{Han}A-Za-z0-9_-]{1,40}))$`)
+var thresholdInstruction = regexp.MustCompile(`^[当當]\s*(.+?)\s*(小[于於]等[于於]|大[于於]等[于於]|不等[于於]|小[于於]|大[于於]|等[于於])\s*(-?[0-9]+(?:\.[0-9]+)?)\s*[时時]\s*[,，]\s*(剔除[该該]行|[标標][记記][为為]\s*([\p{Han}A-Za-z0-9_-]{1,40}))$`)
 var exactDecimal = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?$`)
 
 type planField struct {
@@ -87,15 +87,18 @@ func (p *nativePlan) UnmarshalJSON(raw []byte) error {
 }
 
 type datasetExecutionPlan struct {
-	DatasetID      string              `json:"datasetId"`
-	Contract       string              `json:"contract"`
-	Steps          []executionStep     `json:"steps"`
-	Sort           []sortStep          `json:"sort,omitempty"`
-	Group          *groupPlan          `json:"group,omitempty"`
-	Fields         []planField         `json:"fields"`
-	Native         *nativePlan         `json:"structured,omitempty"`
-	PhysicalInputs []string            `json:"physicalInputs,omitempty"`
-	Budget         *budgetPresentation `json:"budgetPresentation,omitempty"`
+	DatasetID         string              `json:"datasetId"`
+	Contract          string              `json:"contract"`
+	Steps             []executionStep     `json:"steps"`
+	Sort              []sortStep          `json:"sort,omitempty"`
+	Limit             int                 `json:"limit,omitempty"`
+	Calculations      []calculation       `json:"calculations,omitempty"`
+	GroupCalculations []calculation       `json:"groupCalculations,omitempty"`
+	Group             *groupPlan          `json:"group,omitempty"`
+	Fields            []planField         `json:"fields"`
+	Native            *nativePlan         `json:"structured,omitempty"`
+	PhysicalInputs    []string            `json:"physicalInputs,omitempty"`
+	Budget            *budgetPresentation `json:"budgetPresentation,omitempty"`
 	// Gaps lists capabilities this plan requested but could not evaluate. They
 	// never block a release; they are recorded for maintainers instead.
 	Gaps []capabilityGap `json:"capabilityGaps,omitempty"`
@@ -104,11 +107,13 @@ type datasetExecutionPlan struct {
 // sortStep orders the surviving rows of one dataset. Later entries break ties of
 // earlier ones, so the declared rule order is the comparison order.
 type sortStep struct {
-	RuleID    string `json:"ruleId"`
-	FieldID   string `json:"fieldId"`
-	Alias     string `json:"field"`
-	Type      string `json:"type"`
-	Direction string `json:"direction"`
+	RuleID    string   `json:"ruleId"`
+	FieldID   string   `json:"fieldId"`
+	Alias     string   `json:"field"`
+	Type      string   `json:"type"`
+	Direction string   `json:"direction"`
+	Custom    []string `json:"custom,omitempty"`
+	Output    bool     `json:"output,omitempty"`
 }
 
 func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table, profile *budgetProfile) (*datasetExecutionPlan, error) {
@@ -128,7 +133,44 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		}
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int { return b.rule.Weight - a.rule.Weight })
+	workColumns := slices.Clone(columns)
+	var orders []orderingRequest
+	type deferredClause struct{ text, path string }
+	var having []deferredClause
+	var groupFormulas []entry
+	formulas := map[int]bool{}
+	// Bind named row expressions in priority order first. Sorting and grouping
+	// can reference them independently of the position of their display rules.
+	for _, e := range entries {
+		instruction := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(e.rule.Instruction), "。"))
+		name, expr, post := formulaDefinition(instruction)
+		if name == "" {
+			continue
+		}
+		// Preserve the complete legacy budget sentence when it uses equals signs.
+		if _, budget, err := resolveBudgetInstruction(instruction, profile); budget && err == nil {
+			continue
+		}
+		path := fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index)
+		if len(e.rule.TestCases) > 0 {
+			return nil, invalidCalculation(path, "公式规则不接受逐行阈值样例")
+		}
+		formulas[e.index] = true
+		if post {
+			groupFormulas = append(groupFormulas, e)
+			continue
+		}
+		formula, err := compileCalculation(name, expr, workColumns, plan.Calculations)
+		if err != nil {
+			return nil, invalidCalculation(path, err.Error())
+		}
+		plan.Calculations = append(plan.Calculations, formula)
+		workColumns = append(workColumns, formula.column())
+	}
 	for _, entry := range entries {
+		if formulas[entry.index] {
+			continue
+		}
 		rule := entry.rule
 		path := fmt.Sprintf("/config/agentLogicRules/%d", entry.index)
 		instruction := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rule.Instruction), "。"))
@@ -143,46 +185,43 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		default:
 			parts := thresholdInstruction.FindStringSubmatch(instruction)
 			if parts == nil {
-				if parts := groupInstruction.FindStringSubmatch(groupSpelling.Replace(instruction)); parts != nil {
+				if parts, rollup, total, cross, filter := parseGroupText(instruction); parts != nil {
 					if !groupRuleApplies(cfg.RuleOptimization, rule.RuleID, scope) {
 						continue
 					}
-					group, err := compileGroupInstruction(rule, parts, columns, path, cfg.RuleOptimization, scope)
+					group, err := compileGroupInstruction(rule, parts, workColumns, path, cfg.RuleOptimization, scope)
 					if err != nil {
 						return nil, err
 					}
+					if rollup {
+						group.addRollup(total)
+					}
+					if cross {
+						group.Across = rule.RuleID
+					}
+					if filter != "" {
+						having = append(having, deferredClause{filter, path})
+					}
 					if plan.Group == nil {
 						plan.Group = group
-					} else if slices.Equal(plan.Group.Keys, group.Keys) {
-						for _, metric := range group.Metrics {
-							if !slices.Contains(plan.Group.Metrics, metric) {
-								plan.Group.Metrics = append(plan.Group.Metrics, metric)
-							}
-						}
 					} else {
-						return nil, invalidGroupRule(path+"/instruction", "同一数据集的分组规则指定了不同的分组字段，请明确结果的分组维度")
+						if plan.Group.Across == "" {
+							plan.Group.Across = group.Across
+						} else if group.Across != "" && slices.ContainsFunc(cfg.RuleDatasetIDs(), func(id string) bool {
+							return acrossIncludes(cfg, plan.Group.Across, id) != acrossIncludes(cfg, group.Across, id)
+						}) {
+							return nil, invalidGroupRule(path, "同一结果中的跨数据集分组层级须选择相同的数据集")
+						}
+						plan.Group.mergeGroup(group)
 					}
 					continue
 				}
-				// An explicit ordering request is checked before the budget template
-				// so a field name containing 「预算」 is not mistaken for one.
-				if sortField, direction, isSort, _ := sortTarget(instruction); isSort {
-					// A rule this dataset cannot act on never halts the others: it is
-					// recorded as a gap so the answer still carries data and the
-					// preview says which rule did not take effect.
-					step, note, err := compileSortStep(rule, sortField, direction, columns, path)
-					if err != nil {
-						plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindSort,
-							Field: path + "/instruction", Instruction: rule.Instruction, Message: problemMessage(err)})
-						continue
-					}
-					if note != "" {
-						plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindField,
-							Field: path + "/instruction", Instruction: rule.Instruction, Message: note})
-					}
-					if step.Alias != "" {
-						plan.Sort = append(plan.Sort, step)
-					}
+				if havingClause.MatchString(ruleSpelling(instruction)) {
+					having = append(having, deferredClause{ruleSpelling(instruction), path})
+					continue
+				}
+				if request, ok := orderingText(rule, path, instruction); ok {
+					orders = append(orders, request)
 					continue
 				}
 				views, budget, err := resolveBudgetInstruction(instruction, profile)
@@ -201,13 +240,8 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 					continue
 				}
 				if !budget {
-					_, _, _, sortLike := sortTarget(instruction)
 					gap := capabilityGap{RuleID: rule.RuleID, Kind: gapKindInstruction, Field: path + "/instruction",
 						Instruction: rule.Instruction, Message: "当前执行器尚不能将规则「" + rule.Name + "」完整编译为可验证的执行计划"}
-					if sortLike {
-						gap.Kind = gapKindSort
-						gap.Message = "当前执行器只支持单字段升序或降序排序，规则「" + rule.Name + "」的排序要求未生效"
-					}
 					plan.Gaps = append(plan.Gaps, gap)
 					continue
 				}
@@ -219,15 +253,15 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 				continue
 			}
 			field = strings.TrimSpace(parts[1])
-			op = map[string]string{"小于": "lt", "小于等于": "lte", "大于": "gt", "大于等于": "gte", "等于": "eq", "不等于": "neq"}[parts[2]]
+			op = map[string]string{"小于": "lt", "小于等于": "lte", "大于": "gt", "大于等于": "gte", "等于": "eq", "不等于": "neq"}[ruleSpelling(parts[2])]
 			value, action, label = parts[3], "dropRow", parts[5]
 			if label != "" {
 				action = "label"
 			}
 		}
 		var matches []engine.Column
-		for _, col := range columns {
-			if col.FieldID == field || col.Field == field || col.Label == field {
+		for _, col := range workColumns {
+			if col.FieldID == field || ruleSpelling(col.Field) == ruleSpelling(field) || ruleSpelling(col.Label) == ruleSpelling(field) {
 				matches = append(matches, col)
 			}
 		}
@@ -235,6 +269,9 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			return nil, badConfig(path+"/instruction", "规则「"+rule.Name+"」中的字段“"+field+"”须唯一对应当前数据集的可见数值列")
 		}
 		col := matches[0]
+		if slices.ContainsFunc(plan.Calculations, func(c calculation) bool { return c.AfterFilter && c.Alias == col.Field }) {
+			return nil, invalidGroupRule(path, "行级阈值须使用窗口计算前可用的字段")
+		}
 		step := executionStep{RuleID: rule.RuleID, planField: planField{col.FieldID, col.Field, col.Type}, Operator: op, Value: value, Action: action, Label: label}
 		if len(value) > 80 || (col.Type == "integer" && strings.Contains(value, ".")) {
 			return nil, badConfig(path+"/instruction", "阈值超出字段类型或精度范围")
@@ -271,28 +308,43 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			plan.Contract = budgetPackageContract
 		}
 	}
+	if len(groupFormulas) > 0 && plan.Group == nil {
+		return nil, invalidGroupRule("/config/agentLogicRules", "分组后公式需要一条分组或全表汇总规则")
+	}
+	for _, e := range groupFormulas {
+		name, expr, _ := formulaDefinition(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(e.rule.Instruction), "。")))
+		c, err := compileCalculation(name, expr, plan.groupColumns(workColumns), plan.GroupCalculations)
+		if err != nil {
+			return nil, invalidCalculation(fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index), err.Error())
+		}
+		plan.GroupCalculations = append(plan.GroupCalculations, c)
+	}
+	for _, clause := range having {
+		if plan.Group == nil {
+			return nil, invalidGroupRule(clause.path+"/instruction", "组筛选需要一条分组或全表汇总规则")
+		}
+		if err := plan.bindHaving(clause.text, plan.groupColumns(workColumns)); err != nil {
+			return nil, invalidGroupRule(clause.path+"/instruction", err.Error())
+		}
+	}
+	for _, req := range orders {
+		req.bind(plan, workColumns)
+	}
+	if plan.Contract == budgetPackageContract && (len(plan.Calculations) > 0 || plan.Limit > 0) {
+		return nil, invalidGroupRule("/config/agentLogicRules", "预算模板与通用计算或行数限制需要不同的输出，请选择一种口径")
+	}
 	if plan.Group != nil {
 		if plan.Contract == budgetPackageContract {
 			return nil, invalidGroupRule("/config/agentLogicRules", "同一数据集的通用分组和预算模板需要不同的汇总结果，请明确使用的口径")
 		}
 		plan.Contract = groupPlanContract
-		// Only output keys or uniquely aggregated measures can order groups.
-		groupColumns := plan.Group.columns(columns)
-		plan.Sort = slices.DeleteFunc(plan.Sort, func(step sortStep) bool {
-			_, ok := plan.Group.groupSortField(step, groupColumns)
-			if !ok {
-				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: step.RuleID, Kind: gapKindSort,
-					Field: "/config/agentLogicRules", Message: "分组后的排序字段须为分组键或具有唯一聚合值的指标，字段“" + step.Alias + "”未用于排序"})
-			}
-			return !ok
-		})
 		for _, step := range plan.Steps {
 			if step.Action == "label" {
 				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: step.RuleID, Kind: gapKindLabel, Field: "/config/agentLogicRules",
 					Message: "分组结果汇总多条来源记录，逐行标签不会出现在分组记录中"})
 			}
 		}
-	} else if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 {
+	} else if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 && plan.Limit == 0 && len(plan.Calculations) == 0 {
 		if profile == nil {
 			if len(plan.Gaps) == 0 {
 				return nil, nil
@@ -345,7 +397,7 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	}
 	for _, column := range columns {
 		required := slices.ContainsFunc(plan.Steps, func(s executionStep) bool { return s.ID == column.FieldID })
-		required = required || slices.ContainsFunc(plan.Sort, func(s sortStep) bool { return s.FieldID == column.FieldID })
+		required = required || slices.ContainsFunc(plan.Sort, func(s sortStep) bool { return !s.Output && s.FieldID == column.FieldID }) || slices.ContainsFunc(plan.Calculations, func(c calculation) bool { return c.uses(column.Field) })
 		if plan.Contract == budgetPackageContract {
 			if required && column.Field != profile.actual {
 				plan.Gaps = append(plan.Gaps, capabilityGap{Kind: gapKindBudget, Field: "/config/agentLogicRules",
@@ -530,23 +582,37 @@ func (plan *datasetExecutionPlan) filterBudgetRows(rows []engine.Row) ([]engine.
 }
 
 type decisionBatch struct {
-	records, conclusions []body
-	sourceRows, keptRows int
+	records, conclusions             []body
+	sourceRows, keptRows, resultRows int
 }
 
 func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serviceOutput) (decisionBatch, error) {
-	type keptRow struct {
-		sortKey  map[string]any
-		evidence body
-		verdicts []body
-		style    engine.RowStyle
+	kept, err := plan.decideRows(result)
+	if err != nil {
+		return decisionBatch{}, err
 	}
-	kept := []keptRow{}
-	dropped := 0
+	return plan.finishRows(kept, max(result.Examined, len(result.Rows)), output), nil
+}
+
+type keptRow struct {
+	evidence body
+	verdicts []body
+	style    engine.RowStyle
+}
+
+// decideRows projects authorized inputs and evaluates row formulas and filters
+// once. Discarded rows never contribute to window or aggregate calculations.
+func (plan *datasetExecutionPlan) decideRows(result engine.Result) ([]keptRow, error) {
+	kept := make([]keptRow, 0, len(result.Rows))
 	for _, row := range result.Rows {
 		evidence := body{}
 		for _, field := range plan.Fields {
 			evidence[field.Alias] = row.Data[field.Alias]
+		}
+		for _, c := range plan.Calculations {
+			if !c.AfterFilter {
+				storeNumber(evidence, c.Alias, c.value(evidence))
+			}
 		}
 		verdicts := []body{}
 		if plan.Native != nil {
@@ -566,10 +632,10 @@ func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serv
 		}
 		drop := false
 		for _, step := range plan.Steps {
-			value := row.Data[step.Alias]
+			value := evidence[step.Alias]
 			status, ok := step.evaluate(value)
 			if !ok {
-				return decisionBatch{}, issue(409, "CONFIGURATION_UNAVAILABLE", "业务值与执行计划的字段类型不一致", "")
+				return nil, issue(409, "CONFIGURATION_UNAVAILABLE", "业务值与执行计划的字段类型不一致", "")
 			}
 			if step.Action == "dropRow" && status == "match" {
 				drop = true
@@ -586,27 +652,35 @@ func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serv
 			verdicts = append(verdicts, verdict)
 		}
 		if drop {
-			dropped++
 			continue
 		}
-		kept = append(kept, keptRow{sortKey: row.Data, evidence: evidence, verdicts: verdicts, style: row.Style})
+		kept = append(kept, keptRow{evidence: evidence, verdicts: verdicts, style: row.Style})
 	}
-	// A sort rule changes presentation order only; values and verdicts are
-	// already final, so both projections are reordered from the same keys.
-	if len(plan.Sort) > 0 {
-		slices.SortStableFunc(kept, func(a, b keptRow) int {
-			for _, step := range plan.Sort {
-				order := compareSortValues(step.Type, a.sortKey[step.Alias], b.sortKey[step.Alias])
-				if order == 0 {
-					continue
-				}
-				if step.Direction == "desc" {
-					return -order
-				}
-				return order
+	return kept, nil
+}
+
+// finishRows applies partition calculations and global presentation rules to
+// a complete working set. Both output projections share the same row order.
+func (plan *datasetExecutionPlan) finishRows(kept []keptRow, examined int, output serviceOutput) decisionBatch {
+	count := len(kept)
+	if plan.hasWindow() {
+		values := make([]body, len(kept))
+		for i, row := range kept {
+			values[i] = row.evidence
+		}
+		for _, c := range plan.Calculations {
+			if c.AfterFilter {
+				c.apply(values)
 			}
-			return 0
-		})
+		}
+	}
+	if plan.Group == nil {
+		if len(plan.Sort) > 0 {
+			slices.SortStableFunc(kept, func(a, b keptRow) int { return compareOrder(a.evidence, b.evidence, plan.Sort) })
+		}
+		if plan.Limit > 0 && len(kept) > plan.Limit {
+			kept = kept[:plan.Limit]
+		}
 	}
 	records, conclusions := []body{}, []body{}
 	for _, row := range kept {
@@ -625,7 +699,7 @@ func (plan *datasetExecutionPlan) evaluateRows(result engine.Result, output serv
 			conclusions = append(conclusions, conclusion)
 		}
 	}
-	return decisionBatch{records, conclusions, max(result.Examined, len(result.Rows)), len(result.Rows) - dropped}, nil
+	return decisionBatch{records, conclusions, examined, count, len(kept)}
 }
 
 func (plan *datasetExecutionPlan) rowDataset(name, hash string, sourceRows, keptRows int) body {
@@ -643,6 +717,7 @@ func (plan *datasetExecutionPlan) rowOutput(result engine.Result, name, hash str
 		return nil, err
 	}
 	dataset := plan.rowDataset(name, hash, batch.sourceRows, batch.keptRows)
+	dataset["resultRowCount"] = batch.resultRows
 	if output != outputConclusions {
 		dataset["records"] = batch.records
 	}
@@ -725,8 +800,11 @@ func (sample *effectSample) applyPlan(plan *datasetExecutionPlan) error {
 			columns = append(columns, col)
 		}
 	}
+	for _, c := range plan.Calculations {
+		columns = append(columns, c.column())
+	}
 	decisionField := "decision"
-	for slices.ContainsFunc(plan.Fields, func(f planField) bool { return f.Alias == decisionField }) {
+	for slices.ContainsFunc(columns, func(c engine.Column) bool { return c.Field == decisionField }) {
 		decisionField += "_"
 	}
 	hasDecisions := len(plan.Steps) > 0 || (plan.Native != nil && len(plan.Native.Logic)+len(plan.Native.Style) > 0)
@@ -773,11 +851,14 @@ func (sample *effectSample) applyPlan(plan *datasetExecutionPlan) error {
 	var lines strings.Builder
 	dropped := batch.sourceRows - batch.keptRows
 	fmt.Fprintf(&lines, `<span class="line">本次样本 %d 条，保留 %d 条，剔除 %d 条。</span>`, batch.sourceRows, batch.keptRows, dropped)
+	if batch.keptRows > batch.resultRows {
+		fmt.Fprintf(&lines, `<span class="line">按规则返回前 %d 条。</span>`, batch.resultRows)
+	}
 	for _, key := range keys {
 		fmt.Fprintf(&lines, `<span class="line">保留行中，%s · %s：%d 条</span>`, html.EscapeString(names[key.id]), html.EscapeString(key.label), counts[key])
 	}
 	sample.plannedPreview = &ruleAgentPreview{Title: sample.name, HTML: lines.String(), SampleRows: []int{}, Notes: []string{}}
-	sample.rowResult = &rowPreviewResult{SourceRowCount: batch.sourceRows, ResultRowCount: batch.keptRows, DroppedRowCount: dropped, Conclusions: batch.conclusions}
+	sample.rowResult = &rowPreviewResult{SourceRowCount: batch.sourceRows, ResultRowCount: batch.resultRows, DroppedRowCount: dropped, Conclusions: batch.conclusions}
 	sample.Rows, sample.Columns = rows, columns
 	return nil
 }

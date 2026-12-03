@@ -1,48 +1,24 @@
 package platform
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"rulehub/internal/engine"
 )
 
-// Sort instructions reorder rows without changing their values. The whole
-// phrase must match so an unrecognized qualifier never disappears silently.
-var sortInstruction = regexp.MustCompile(`^按\s*(.+?)\s*(?:字段)?\s*(从(?:小|大)到(?:小|大)|(?:升序|降序)|(?:正序|倒序))\s*(?:排序|排列|排)?$`)
-
-var sortDirections = map[string]string{
-	"从小到大": "asc", "从大到小": "desc",
-	"升序": "asc", "降序": "desc",
-	"正序": "asc", "倒序": "desc",
-}
-
-// sortTarget returns the field label and direction described by an instruction.
-// The boolean reports whether the instruction is a sort request at all, so the
-// caller can keep other unsupported phrasing distinct from a malformed sort.
-func sortTarget(instruction string) (field, direction string, ok bool, sortLike bool) {
-	text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(instruction), "。"))
-	parts := sortInstruction.FindStringSubmatch(text)
-	if parts == nil {
-		return "", "", false, looksLikeSort(text)
-	}
-	field = strings.Trim(strings.TrimSpace(parts[1]), `"'“”`)
-	direction = sortDirections[strings.TrimSpace(parts[2])]
-	if field == "" || direction == "" {
-		return "", "", false, true
-	}
-	return field, direction, true, true
-}
+var sortDirections = map[string]string{"从小到大": "asc", "从大到小": "desc", "升序": "asc", "降序": "desc", "正序": "asc", "倒序": "desc", "递增": "asc", "递减": "desc", "asc": "asc", "desc": "desc"}
 
 // looksLikeSort reports an apparent ordering request the pattern did not accept,
 // for example a multi-field list or a qualifier this version cannot compile.
 func looksLikeSort(text string) bool {
-	for _, keyword := range []string{"排序", "排列", "升序", "降序", "正序", "倒序"} {
+	for _, keyword := range []string{"排序", "排列", "升序", "降序", "正序", "倒序", "递增", "递减", "自定义顺序", "自订顺序", "指定顺序", "自定义次序", "自订次序", "指定次序"} {
 		if strings.Contains(text, keyword) {
 			return true
 		}
@@ -54,7 +30,7 @@ func looksLikeSort(text string) bool {
 // Only a single, unambiguous column is accepted so the released plan cannot
 // silently reorder by a different field than the rule named.
 func compileSortStep(rule engine.AgentRule, field, direction string, columns []engine.Column, path string) (sortStep, string, *problem) {
-	column, ambiguous, ok := resolveRuleField(field, columns)
+	column, ambiguous, ok := resolveOrderColumn(field, columns)
 	if !ok {
 		// A field this dataset does not expose leaves the rule without a target.
 		// Skipping it keeps the dataset answerable; the caller records the gap.
@@ -88,33 +64,47 @@ func sortRows(rows []engine.Row, steps []sortStep) {
 	if len(steps) == 0 {
 		return
 	}
-	slices.SortStableFunc(rows, func(a, b engine.Row) int {
-		for _, step := range steps {
-			left, right := a.Data[step.Alias], b.Data[step.Alias]
-			leftMissing, rightMissing := left == nil, right == nil
-			if leftMissing || rightMissing {
-				switch {
-				case leftMissing && rightMissing:
-					continue
-				case leftMissing:
-					return 1
-				default:
-					return -1
-				}
-			}
-			order := compareSortValues(step.Type, left, right)
-			if order == 0 {
-				continue
-			}
-			if step.Direction == "desc" {
-				return -order
-			}
-			return order
-		}
-		return 0
-	})
+	slices.SortStableFunc(rows, func(a, b engine.Row) int { return compareOrder(a.Data, b.Data, steps) })
 }
 
+// compareOrder supplies the same stable, null-last comparator to every stage.
+// Values outside an explicit custom order follow the listed values in natural order.
+func compareOrder(a, b map[string]any, steps []sortStep) int {
+	for _, step := range steps {
+		left, right := a[step.Alias], b[step.Alias]
+		if left == nil || right == nil {
+			if left == nil && right == nil {
+				continue
+			}
+			if left == nil {
+				return 1
+			}
+			return -1
+		}
+		if len(step.Custom) > 0 {
+			rank := func(v any) int {
+				i := slices.Index(step.Custom, fmt.Sprint(v))
+				if i < 0 {
+					return len(step.Custom)
+				}
+				return i
+			}
+			if n := cmp.Compare(rank(left), rank(right)); n != 0 {
+				return n
+			}
+		}
+		n := compareSortValues(step.Type, left, right)
+		if step.Direction == "desc" {
+			n = -n
+		}
+		if n != 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// compareSortValues compares normalized scalar values by their declared type.
 func compareSortValues(kind string, left, right any) int {
 	switch kind {
 	case "integer", "decimal":
@@ -124,6 +114,16 @@ func compareSortValues(kind string, left, right any) int {
 			return strings.Compare(fmt.Sprint(left), fmt.Sprint(right))
 		}
 		return a.Cmp(b)
+	case "timestamp":
+		a, ea := time.Parse(time.RFC3339Nano, fmt.Sprint(left))
+		b, eb := time.Parse(time.RFC3339Nano, fmt.Sprint(right))
+		if ea == nil && eb == nil {
+			return a.Compare(b)
+		}
+	case "stringList":
+		a, _ := json.Marshal(left)
+		b, _ := json.Marshal(right)
+		return strings.Compare(string(a), string(b))
 	case "boolean":
 		a, aok := left.(bool)
 		b, bok := right.(bool)

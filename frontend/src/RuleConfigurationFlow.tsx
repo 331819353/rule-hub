@@ -331,6 +331,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       {!readOnly && <RuleDraftReuse base={base} path={path} config={config} change={change} empty={!drafts.logic.length && !drafts.style.length} />}
       {actions}
     </>}>
+      {!readOnly && <details><summary>排序、分组与公式写法</summary><ul>
+        <li>多字段排序可写「按金额降序，再按区域升序，只取前 10 条」。自定义顺序可写「按状态自定义顺序 [高、中、低] 排序」。</li>
+        <li>「按区域、种类分组，统计金额合计与平均值，含各级小计和总计」会输出明细和汇总。仅需总计可写「统计全表的金额合计」。</li>
+        <li>支持 COUNT_DISTINCT、MEDIAN 和 WEIGHTED_AVG 等指标。跨源合计时，在分组规则前加「跨数据集」，并选择参与的数据集。</li>
+        <li>命名公式可写「销售额 = 单价 * 数量」。按组计算占比用 SHARE(销售额, 区域)，移动平均用 MOVING_AVG(销售额, 3, 日期, 区域)。将函数赋给一个列名即可预览。</li>
+        <li>分组后可写「只保留 amount_sum 超过 10 万的组」或「分组后 占比 = SHARE(amount_sum)」。字段可换成数据集的别名或显示名。</li>
+      </ul></details>}
       <div className="adaptive-grid rule-configuration-groups" data-stacked={Math.abs(drafts.logic.length - drafts.style.length) > 1 || undefined}>
         <SceneAgentRules {...ruleProps} style={false} />
         <SceneAgentRules {...ruleProps} style />

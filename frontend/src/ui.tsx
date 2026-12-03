@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
+import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
 export { DateInput } from './DateInput'
@@ -23,7 +23,7 @@ export function useLoad<T>(loader: (signal: AbortSignal) => Promise<T>, key: str
 
 export function Button({
   children, className = '', primary = false, busy = false, tooltip, title,
-  disabled, onPointerEnter, onPointerLeave, onFocus, onBlur, ...props
+  disabled, onPointerEnter, onPointerLeave, onFocus, onBlur, onClick, ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   primary?: boolean
   busy?: boolean
@@ -60,7 +60,7 @@ export function Button({
 
   function showHint(trigger: HTMLButtonElement) {
     const element = bubble.current
-    if (!element) return
+    if (!element || trigger.getAttribute('aria-expanded') === 'true') return
     window.clearTimeout(dismissTimer.current)
     if (element.matches(':popover-open')) return
     anchor.current = trigger
@@ -99,6 +99,7 @@ export function Button({
     <button type="button" className={`button ${primary ? 'button-primary' : ''} ${className}`} {...props}
       disabled={disabled || busy} aria-busy={busy || props['aria-busy']} aria-describedby={description}
       title={customTooltip ? undefined : hint}
+      onClick={event => { hideHint(); onClick?.(event) }}
       onPointerEnter={event => {
         onPointerEnter?.(event)
         if (event.pointerType !== 'touch') showHint(event.currentTarget)
@@ -342,11 +343,11 @@ export function SearchInput({ label, ...props }: React.InputHTMLAttributes<HTMLI
   </label>
 }
 
-export function Select({ label, children, chevron, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string; chevron?: boolean }) {
-  const control = <select {...props}>{children}</select>
+/** Render a labelled native select. The shared control style reserves space for its arrow. */
+export function Select({ label, children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string }) {
   return <label className="field">
     <span>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
-    {chevron ? <span className="select-chevron">{control}<ChevronDown size={15} aria-hidden="true" /></span> : control}
+    <select {...props}>{children}</select>
   </label>
 }
 

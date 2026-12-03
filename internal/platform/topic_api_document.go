@@ -37,10 +37,16 @@ type topicAPIOperation struct {
 }
 
 type topicAPISection struct {
-	Code     string            `json:"code"`
-	Title    string            `json:"title"`
-	Datasets []topicAPIDataset `json:"datasets,omitempty"`
-	Fields   []topicAPIField   `json:"fields,omitempty"`
+	Code            string                   `json:"code"`
+	Title           string                   `json:"title"`
+	Datasets        []topicAPIDataset        `json:"datasets,omitempty"`
+	Fields          []topicAPIField          `json:"fields,omitempty"`
+	ParameterGroups []topicAPIParameterGroup `json:"parameterGroups,omitempty"`
+}
+
+type topicAPIParameterGroup struct {
+	DatasetID  string   `json:"datasetId"`
+	Parameters []string `json:"parameters"`
 }
 
 type topicAPIDataset struct {
@@ -190,6 +196,9 @@ func topicRuleAPIOperations(t *tenantState, cfg serviceConfig, topic topicConfig
 			for _, script := range unit.RulePackage.Scripts {
 				section.Datasets = append(section.Datasets, topicAPIDataset{ID: script.DatasetID, Grain: script.Grain})
 			}
+			if config, err := engine.DecodeConfig(unit.Config); err == nil {
+				section.ParameterGroups = topic.documentParameterGroups(config, func(id string) bool { return unit.RulePackage.script(id) != nil })
+			}
 		}
 		sections = append(sections, section)
 	}
@@ -220,6 +229,35 @@ func topicRuleAPIOperations(t *tenantState, cfg serviceConfig, topic topicConfig
 				{"rulePackage", "object", "可用时返回校验协议、规则版本和已授权脚本清单"},
 			}},
 	}
+}
+
+// documentParameterGroups lists the published caller keys in their upstream
+// order. The shared document only needs public keys and dataset identifiers.
+func (topic topicConfig) documentParameterGroups(cfg engine.Config, visible func(string) bool) []topicAPIParameterGroup {
+	names := make(map[string]string, len(topic.SearchParameters))
+	for _, p := range topic.SearchParameters {
+		if p.ParameterID != "" {
+			names[p.ParameterID] = p.Name
+		}
+	}
+	var groups []topicAPIParameterGroup
+	for _, dataset := range cfg.Datasets {
+		if len(dataset.APIInputParams) == 0 || !visible(dataset.DatasetID) {
+			continue
+		}
+		for _, input := range dataset.APIInputParams {
+			var keys []string
+			for _, id := range input.ParameterIDs {
+				if name, ok := names[id]; ok {
+					keys = append(keys, name)
+				}
+			}
+			if len(keys) > 1 {
+				groups = append(groups, topicAPIParameterGroup{DatasetID: dataset.DatasetID, Parameters: keys})
+			}
+		}
+	}
+	return groups
 }
 
 func topicDocumentParameters(cfg serviceConfig, topic topicConfig) []body {
@@ -330,6 +368,13 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 				section.Fields = append(section.Fields, topicAPIField{column.Field, column.Type, column.Label})
 			}
 		}
+		section.ParameterGroups = topic.documentParameterGroups(config, func(id string) bool {
+			if verified {
+				return true // Every dataset's published projection was checked above.
+			}
+			_, _, err := selectDetailDataset(config.Datasets, cfg.Sections[index], id)
+			return err == nil
+		})
 		op.Sections = append(op.Sections, section)
 	}
 	if hasBudget {

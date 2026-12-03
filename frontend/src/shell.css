@@ -156,7 +156,7 @@
   min-width: 0;
   width: 100%;
   padding: var(--page-padding);
-  container-type: inline-size;
+  container: workspace / inline-size;
   outline: none;
 }
 

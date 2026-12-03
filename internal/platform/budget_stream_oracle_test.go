@@ -92,7 +92,7 @@ func TestOraclePublishedBudgetStream(t *testing.T) {
 	slices.Sort(shown)
 	principal := &caller{Data: map[string]grant{table.ID: {Organizations: entry.Organizations, Usable: allowed, Readable: allowed}}}
 	script := publishedRuleScript{packageSource: packageSource{DatasetID: "budget", Source: string(source)}, SHA256: scriptDigest(string(source)), Grain: "day", FieldIDs: shown, Views: []string{"overview", "periods", "channels"}}
-	actual, _, count, err := s.queryPackageDataset(rq, principal, cfg, binding, "预算", publicDataset{DatasetID: "budget", Fields: shown}, script, "budget", nil, outputData)
+	actual, _, count, err := s.queryPackageDataset(rq, principal, cfg, binding, "预算", publicDataset{DatasetID: "budget", Fields: shown}, script, "budget", nil, outputData, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

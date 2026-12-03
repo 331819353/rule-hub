@@ -236,7 +236,7 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 		}
 		checked.datasets = append(checked.datasets, plannedRuleDataset{spec: spec, table: binding.Table, access: access})
 	}
-	return checked, nil
+	return checked, checked.validateCombinedGroups()
 }
 
 func planDatasetError(err error, dataset engine.Dataset, table engine.Table, index int) error {

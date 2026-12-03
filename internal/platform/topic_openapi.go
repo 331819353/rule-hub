@@ -12,6 +12,8 @@ func schemaObject(properties body, required ...string) body {
 
 func schemaArray(item body) body { return body{"type": "array", "items": item} }
 
+// parameterObject describes the same caller keys, business labels and wire
+// formats that the published service accepts and the human-readable document lists.
 func parameterObject(parameters []body) body {
 	properties := body{}
 	required := []string{}
@@ -43,6 +45,9 @@ func parameterObject(parameters []body) body {
 			if value, exists := p[key]; exists {
 				schema[key] = value
 			}
+		}
+		if label, ok := p["label"]; ok {
+			schema["title"] = label
 		}
 		if f, ok := p["inputFormat"]; ok {
 			schema["x-input-format"] = f

@@ -4,6 +4,22 @@
   min-width: 0;
   container-type: inline-size;
 }
+/* Keep saving and publishing adjacent, with a visible boundary from ownership and deletion. */
+.editor-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); }
+.editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-inline-start: var(--space-3); border-inline-start: 1px solid var(--stroke); }
+@container (max-width: 52rem) {
+  .page-head > .actions:has(> .editor-tools), .card-heading > .actions:has(> .editor-tools) { flex-basis: 100%; }
+  .editor-tools { width: 100%; justify-content: space-between; }
+  .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-inline-start: 0; border: 0; }
+  .editor-save-actions { margin-inline-start: auto; }
+}
+@container (max-width: 37rem) {
+  .editor-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .editor-tools > .actions:not(:empty) { display: grid; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); margin: 0; }
+  .editor-tools > .editor-context-actions:has(> button:nth-of-type(3)):not(:has(> button:nth-of-type(4))) { display: flex; }
+  .editor-context-actions > .button { flex: 1 1 max-content; padding-inline: var(--space-2); }
+  .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-block-start: var(--space-3); border-block-start: 1px solid var(--line); }
+}
 :not(.card-stack) > .card + .rule-flow { margin-block-start: var(--section-gap); }
 .scene-dataset-grid { --column-min: 28rem; }
 .service-binding-grid { --column-min: 24rem; }
@@ -121,33 +137,12 @@
   color: var(--warning-text);
 }
 
-.editor-option-grid, .dataset-batch-picker {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
-  gap: 8px var(--gap);
-}
-.editor-option-grid > .check, .dataset-choice {
-  align-self: stretch;
-  min-width: 0;
-  padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-}
-.editor-option-grid > .check:has(input:enabled):hover, .dataset-choice:has(input:enabled):hover {
-  border-color: var(--accent-line);
-  cursor: pointer;
-}
-.editor-option-grid > .check:has(input:checked), .dataset-choice:has(input:checked) {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
 .dataset-batch-picker { max-height: 45dvh; overflow: auto; padding: 4px; }
 .dataset-source-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr)); }
 /* Keep each filter value on its own row, aligned with its source and removal control. */
-.dataset-input-filter { container-type: inline-size; gap: var(--action-gap); }
-.dataset-filter-heading { align-items: flex-end; }
-.dataset-filter-value { display: grid; grid-template-columns: minmax(0, 6rem) minmax(0, 1fr) auto; align-items: center; gap: var(--action-gap); }
+.dataset-input-filter { container-type: inline-size; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); }
+.dataset-filter-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.dataset-filter-value { display: grid; grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr) auto; align-items: center; gap: var(--action-gap); }
 @container (max-width: 18rem) {
   .dataset-filter-value { grid-template-columns: minmax(0, 1fr) auto; }
   .dataset-filter-value > select:first-child { grid-column: 1 / -1; }
@@ -162,6 +157,7 @@
   border: 0;
   padding: 0;
 }
+.dataset-mode { margin: 0; }
 .rule-dataset-options > legend { padding: 0 0 8px; font-weight: 600; }
 .rule-section {
   min-width: 0;
@@ -184,6 +180,42 @@
 .parameter-value-input { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .parameter-value-input > .button { flex-shrink: 0; }
 .parameter-value-input + .parameter-value-input { margin-block-start: 8px; }
+
+/* A controllable API input owns one selector row and an ordered list of its linked parameters. */
+.parameter-binding {
+  display: grid;
+  container: binding / inline-size;
+  min-width: 0;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-group);
+  background: var(--surface);
+}
+.parameter-binding-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--action-gap);
+}
+.parameter-binding-controls:has(> .field:nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+.parameter-binding-controls > .field:only-child { grid-column: 1 / -1; }
+@container binding (max-width: 25rem) {
+  .parameter-binding-controls:has(> .field:nth-child(2)) { grid-template-columns: minmax(0, 1fr) auto; }
+  .parameter-binding-controls:has(> .field:nth-child(2)) > :first-child { grid-column: 1 / -1; }
+}
+.bound-parameters { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.bound-parameters > li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+}
+.bound-parameters > li > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bound-parameters .badge { flex: none; }
 
 .condition-builder {
   --condition-inset: var(--gap);
