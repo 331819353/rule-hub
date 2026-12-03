@@ -17,10 +17,16 @@ var englishTerm = regexp.MustCompile(`[a-z0-9_]+`)
 
 // metricMentioned resolves a business name in an approved card only against
 // the numeric fields already selected by its source draft and current grants.
-func metricMentioned(clause string, column engine.Column) bool {
+func metricMentioned(clause string, column engine.Column, bindings groupFieldBindings) bool {
 	words := englishTerm.FindAllString(clause, -1)
-	for _, term := range []string{column.Field, column.FieldID, column.Label} {
-		term = strings.ToLower(groupSpelling.Replace(term))
+	terms := []string{column.Field, column.FieldID, column.Label}
+	for term, b := range bindings {
+		if b.FieldID == column.FieldID {
+			terms = append(terms, term)
+		}
+	}
+	for _, term := range terms {
+		term = groupTerm(term)
 		if term == "" {
 			continue
 		}
@@ -38,7 +44,7 @@ func metricMentioned(clause string, column engine.Column) bool {
 // usePolishedMetrics reads the selected metrics when the original grouping
 // merely asked for “all indicators”. Explicit draft formulas bypass this step.
 // Scope and source IDs keep another dataset's or rule's metrics out of the plan.
-func (group *groupPlan) usePolishedMetrics(opt *engine.RuleOptimization, ruleID, datasetID string, columns []engine.Column) error {
+func (group *groupPlan) usePolishedMetrics(opt *engine.RuleOptimization, ruleID, datasetID string, columns []engine.Column, bindings groupFieldBindings) error {
 	if opt == nil {
 		return nil
 	}
@@ -51,12 +57,31 @@ func (group *groupPlan) usePolishedMetrics(opt *engine.RuleOptimization, ruleID,
 		if !slices.Contains(card.SourceRuleIDs, ruleID) || !card.AppliesToDataset(datasetID) {
 			continue
 		}
+		// A broad request may select measures of different kinds, including a
+		// distinct buyer count over text. Consume those choices in card order.
+		for _, b := range card.FieldBindings {
+			if b.DatasetID != datasetID || b.Aggregation == "" {
+				continue
+			}
+			if b.Aggregation == "rows" {
+				onlyCount = true
+				continue
+			}
+			field, ok := bindings.resolve(b.Term, columns)
+			if !ok {
+				return fmt.Errorf("在当前数据中无法统计「%s」", b.Term)
+			}
+			metric := groupMetric{planField: field, Op: b.Aggregation}
+			if !slices.Contains(metrics, metric) {
+				metrics = append(metrics, metric)
+			}
+		}
 		text := strings.ToLower(ruleSpelling(card.Instruction))
 		text = groupOperationSpelling.Replace(text)
 		onlyCount = onlyCount || countOnly.MatchString(text)
 		for _, sentence := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("。；;\n", r) }) {
 			var err error
-			metrics, err = appendCardMetrics(metrics, sentence, fields, columns)
+			metrics, err = appendCardMetrics(metrics, sentence, fields, columns, bindings)
 			if err != nil {
 				return err
 			}
@@ -71,7 +96,7 @@ func (group *groupPlan) usePolishedMetrics(opt *engine.RuleOptimization, ruleID,
 // appendCardMetrics binds operators to the fields in their clause. Consecutive
 // fields may share an operator. A following bare “平均值” inherits the previous
 // field, as in “金额指标的合计与平均值”.
-func appendCardMetrics(metrics []groupMetric, sentence string, fields, columns []engine.Column) ([]groupMetric, error) {
+func appendCardMetrics(metrics []groupMetric, sentence string, fields, columns []engine.Column, bindings groupFieldBindings) ([]groupMetric, error) {
 	var selected []engine.Column
 	pendingFields := false
 	for _, clause := range metricTerms(sentence) {
@@ -85,7 +110,7 @@ func appendCardMetrics(metrics []groupMetric, sentence string, fields, columns [
 		for _, prefix := range []string{"并", "另", "分别", "统计", "计算", "汇总"} {
 			phrase = strings.TrimSpace(strings.TrimPrefix(phrase, prefix))
 		}
-		if metric, matched, err := extendedMetric(phrase, columns); matched && groupOps[phrase] == "" {
+		if metric, matched, err := extendedMetric(phrase, columns, bindings); matched && groupOps[phrase] == "" {
 			if err != nil {
 				return nil, err
 			}
@@ -97,9 +122,9 @@ func appendCardMetrics(metrics []groupMetric, sentence string, fields, columns [
 			continue
 		}
 		if strings.Contains(phrase, "加权平均") || strings.Contains(phrase, "weighted_avg(") {
-			return nil, fmt.Errorf("润色中的加权平均须明确指标和权重字段，例如 WEIGHTED_AVG(单价,数量)")
+			return nil, fmt.Errorf("需要确认加权平均的业务口径，例如单价是否按销量加权")
 		}
-		named := filterColumns(fields, func(col engine.Column) bool { return metricMentioned(clause, col) })
+		named := filterColumns(fields, func(col engine.Column) bool { return metricMentioned(clause, col, bindings) })
 		if strings.Contains(clause, "所有数值") || strings.Contains(clause, "各数值") || strings.Contains(clause, "全部数值") {
 			named = fields
 		}

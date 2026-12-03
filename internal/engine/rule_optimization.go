@@ -9,7 +9,29 @@ type RuleCard struct {
 	Title       string `json:"title"`
 	Instruction string `json:"instruction"`
 	RuleDatasetScope
-	SourceRuleIDs []string `json:"sourceRuleIds"`
+	SourceRuleIDs []string           `json:"sourceRuleIds"`
+	FieldBindings []RuleFieldBinding `json:"fieldBindings,omitempty"`
+}
+
+// RuleFieldBinding records Pi's interpretation of a business term for one
+// dataset. An aggregation is only needed for a metric with an implicit operation.
+type RuleFieldBinding struct {
+	DatasetID   string `json:"datasetId"`
+	Term        string `json:"term"`
+	FieldID     string `json:"fieldId,omitempty"`
+	Aggregation string `json:"aggregation,omitempty"`
+}
+
+// AcceptsType checks the operations supported by the aggregate executor.
+// Ordinary bindings and counts may reference any visible scalar column.
+func (b RuleFieldBinding) AcceptsType(kind string) bool {
+	switch b.Aggregation {
+	case "", "count", "distinct":
+		return kind != "" && kind != "stringList"
+	case "sum", "avg", "min", "max", "median":
+		return kind == "integer" || kind == "decimal"
+	}
+	return false
 }
 
 type RuleConflict struct {
@@ -30,6 +52,11 @@ type RuleOptimization struct {
 // within the unit's datasets. Reading a saved candidate never rewrites its cards.
 func ValidateRuleOptimization(result RuleOptimization, logic, style []AgentRule, datasetIDs ...string) bool {
 	return checkRuleOptimization(result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
+		for _, b := range card.FieldBindings {
+			if len(datasetIDs) != 0 && !slices.Contains(datasetIDs, b.DatasetID) {
+				return false
+			}
+		}
 		if card.sameAs(source) {
 			return len(datasetIDs) == 0 || len(card.DatasetIssues(datasetIDs, "")) == 0
 		}
@@ -121,7 +148,7 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 				}
 				covered[id] = true
 			}
-			if !checkScope(card, source) {
+			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) {
 				return false
 			}
 		}
@@ -138,6 +165,24 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 		}
 	}
 	return len(covered) == len(drafts)
+}
+
+// validFieldBindings keeps saved and generated bindings in their originating
+// logic card, rejects ambiguous terms, and preserves cards from older versions.
+func (card RuleCard) validFieldBindings(style bool) bool {
+	if len(card.FieldBindings) > 128 || style && len(card.FieldBindings) > 0 {
+		return false
+	}
+	seen := map[[2]string]bool{}
+	for _, b := range card.FieldBindings {
+		key := [2]string{b.DatasetID, strings.ToLower(strings.TrimSpace(b.Term))}
+		validSource := b.Aggregation == "rows" && b.FieldID == "" || b.FieldID != "" && b.AcceptsType("decimal")
+		if b.DatasetID == "" || !validSource || key[1] == "" || len(b.Term) > 400 || seen[key] || !card.AppliesToDataset(b.DatasetID) {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
 }
 
 func (result RuleOptimization) CardsForDataset(datasetID string) (logic, style []RuleCard) {

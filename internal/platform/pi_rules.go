@@ -456,28 +456,25 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		return nil, 0, err
 	}
 	var result engine.RuleOptimization
-	datasets := make(map[string]string, len(cfg.Datasets))
-	// The optimizer must resolve business wording against the fields the dataset
-	// actually exposes. Without them it can only echo the user's words back, and
-	// a name that does not exist would later fail to compile.
-	fields := make(map[string][]body, len(cfg.Datasets))
-	for index, dataset := range cfg.Datasets {
-		binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
-		datasets[dataset.DatasetID] = effectDatasetName(dataset, binding.Table.Name, index)
-		fields[dataset.DatasetID] = datasetFieldCandidates(cfg, dataset.DatasetID, binding.Table)
-	}
+	var catalog ruleFieldCatalog
 	var optimizationErr error
 	if s.piAgent == nil {
 		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则优化服务", "")
 	} else {
+		var err error
+		catalog, err = s.ruleOptimizationCatalog(rq, cfg)
+		if err != nil {
+			return nil, 0, err
+		}
 		var activity func(string) error
 		if stream := rq.previewStream; stream != nil {
 			activity = func(stage string) error { return stream.sendData(body{"stage": stage}) }
 		}
 		optimizationErr = s.piAgent.runWithActivity(ctx, "optimize",
-			body{"scene": cfg.Name, "datasets": datasets, "datasetIds": cfg.RuleDatasetIDs(),
-				"datasetFields": fields, "drafts": sent}, &result, activity, func() error {
-				if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), sent.Logic, sent.Style) {
+			body{"scene": cfg.Name, "description": cfg.Description, "analysisMarkdown": rulePreviewAnalysis(cfg, scene.Config),
+				"datasets": catalog.names, "datasetIds": cfg.RuleDatasetIDs(), "datasetFields": catalog.fields,
+				"implicitMetrics": implicitMetricTerms(sent.Logic), "drafts": sent}, &result, activity, func() error {
+				if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), sent.Logic, sent.Style) || !catalog.acceptsBindings(result) {
 					return invalidPiOutput()
 				}
 				return nil
@@ -492,6 +489,15 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if optimizationErr != nil {
 		return body{"fallback": processingFallback{Mode: "original-drafts", Message: "规则暂未润色，原始草稿已保留，规则冲突仍待核查。"},
 			"drafts": drafts}, 200, nil
+	}
+	// Scope can change while Pi is working even when the draft revision stays
+	// the same. Only deliver interpretations of metadata the editor still sees.
+	current, err := s.ruleOptimizationCatalog(rq, cfg)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !reflect.DeepEqual(current, catalog) {
+		return nil, 0, issue(409, "VERSION_CONFLICT", "当前可统计的数据已更新，请重新润色规则", "")
 	}
 	result.DraftFingerprint = drafts.fingerprint()
 	return result, 200, nil

@@ -2,19 +2,25 @@ import { arr, compile, int, obj, opt, str } from '@earendil-works/pi-schema'
 import { CandidateValidationError } from './agent-workflow.js'
 
 const sourceRuleIds = arr(str(), { minItems: 1 })
+const fieldBinding = obj({
+  datasetId: str(), term: str({ description: '草稿中的业务名称，保留原词，不含单独写出的合计等运算符' }),
+  fieldId: opt(str({ description: '从该数据集 datasetFields 中复制完整的 fieldId；按行计数时省略' })),
+  aggregation: opt(str({ description: '单独点名指标时采用的口径：sum、avg、min、max、median、distinct、count 或 rows（每行一笔）；分组维度省略' })),
+})
 // A card may state the datasets it inferred from the available fields. The
 // platform keeps it only when it narrows the scope of the source drafts.
 const card = obj({
   title: str(), instruction: str(), sourceRuleIds,
   datasetIds: opt(arr(str(), { minItems: 1, description: '按字段推断出的适用数据集，仅可收窄来源草稿的范围' })),
   excludedDatasetIds: opt(arr(str(), { description: '按字段推断出的排除数据集，仅可收窄来源草稿的范围' })),
+  fieldBindings: opt(arr(fieldBinding, { maxItems: 128, description: '统计规则在各适用数据集内核实的业务词与字段，仅供执行使用' })),
 })
 export const optimizationParameters = obj({
   summary: arr(str(), { description: '按执行顺序排列的纯文本段落，可为空数组' }),
   logicCards: arr(card),
   styleCards: arr(card),
   changes: arr(str(), { maxItems: 40 }),
-  conflicts: arr(obj({ sourceRuleIds, message: str() })),
+  conflicts: arr(obj({ sourceRuleIds, message: str({ description: '用业务用语说明缺少的数据或需要选择的统计口径' }) })),
 })
 
 export const previewParameters = obj({
@@ -33,6 +39,8 @@ type RuleDraft = {
 }
 
 type CardInference = { datasetIds?: string[]; excludedDatasetIds?: string[] }
+type FieldBinding = { datasetId: string; term: string; fieldId?: string; aggregation?: string }
+type FieldCatalog = Record<string, { fieldId: string; type: string; field?: string; sourceName?: string }[]>
 
 const optimizationShape = compile(optimizationParameters)
 const previewShape = compile(previewParameters)
@@ -50,6 +58,40 @@ function boundIDs(scope: RuleDraft | CardInference) {
   const ids = scope.datasetIds ?? []
   return ids.length ? ids : 'datasetId' in scope && scope.datasetId ? [scope.datasetId] : []
 }
+
+// Unbound cards apply to all datasets except their explicit exclusions.
+function appliesTo(scope: RuleDraft | CardInference, id: string) {
+  const bound = boundIDs(scope)
+  return (!bound.length || bound.includes(id)) && !scope.excludedDatasetIds?.includes(id)
+}
+
+// A binding has to fit the source draft, the proposed card and the field type.
+// Rejecting it here gives Pi a chance to repair its own work in the same run.
+function validateBindings(bindings: FieldBinding[], scope: CardInference, source: RuleDraft, catalog: FieldCatalog, group: string) {
+  const seen = new Set<string>()
+  for (const binding of bindings) {
+    const { datasetId, fieldId, term, aggregation } = binding
+    const key = JSON.stringify([datasetId, term.trim().toLowerCase()])
+    const allowed = appliesTo(scope, datasetId) && appliesTo(source, datasetId)
+    const fields = Object.hasOwn(catalog, datasetId) ? catalog[datasetId] : undefined
+    const rowCount = aggregation === 'rows' && !fieldId
+    const column = fieldId ? fields?.find(f => f.fieldId === fieldId) : undefined
+    if (group !== 'logicCards' || !allowed || !fields || (!rowCount && !column) || column?.type === 'stringList' || !fits(term, 400) || seen.has(key)) {
+      throw new CandidateValidationError('optimization_field_binding', '请核对业务词与实际数据。在适用的逻辑卡片中，每个业务词在每个数据集只能绑定一次，使用该数据集清单中的完整 fieldId。')
+    }
+    if (!rowCount && aggregation !== undefined && !(['distinct', 'count'].includes(aggregation) ||
+      (['sum', 'avg', 'min', 'max', 'median'].includes(aggregation) && (column?.type === 'integer' || column?.type === 'decimal')))) {
+      throw new CandidateValidationError('optimization_metric_type', '请依据指标含义与类型选择统计口径。金额可合计，人数可按人员标识去重，分组维度省略 aggregation。')
+    }
+    seen.add(key)
+  }
+}
+
+// Route implementation questions back to the agent for another attempt.
+// A genuine business choice (e.g. paid or invoiced revenue) remains deliverable.
+const technicalConflict = /字段|欄位|栏位|列名|表名|数据库列|資料庫列|field[_ ]?(?:id|name|mapping)|\bcolumns?\b|\bschema\b/i
+const asksForField = /(?:(?:请|請|需要?|须|須|待)(?:[^。！？\n]{0,18})(?:提供|指定|明确|明確|补充|補充|确认|確認|填写|填寫)|(?:提供|指定|补充|補充)(?:具体|具體|实际|實際|对应|對應)?)[^。！？\n]{0,24}(?:字段名|欄位名|栏位名|列名|field[_ ]?id)/i
+const fieldRepair = '请自行比对 datasetFields 和分析设计，核实能确定的对应关系并提交执行卡片。只有统计口径仍有实质差异时，才用具体业务选项询问，例如“销售额按下单金额还是实收金额？”；缺少数据时用业务名称说明。'
 
 // An inferred scope may only drop datasets the source drafts already applied to.
 function narrowing(card: CardInference, draft: RuleDraft) {
@@ -74,11 +116,20 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
     throw new CandidateValidationError('optimization_shape', '请按提交格式提供 summary、logicCards、styleCards、changes 和 conflicts 数组，并检查每项字段。')
   }
   const summary = result.summary.map(paragraph => paragraph.trim()).filter(Boolean).join('\n\n')
+  const prose = [...result.summary, ...result.changes, ...result.logicCards.flatMap(c => [c.title, c.instruction]),
+    ...result.styleCards.flatMap(c => [c.title, c.instruction])]
+  if (prose.some(line => asksForField.test(line))) {
+    throw new CandidateValidationError('optimization_business_question', fieldRepair)
+  }
   if (Buffer.byteLength(summary) > 12_000 || result.changes.some(change => !fits(change, 2_000))) {
     throw new CandidateValidationError('optimization_text_size', '润色正文不能超过 12000 字节，每条优化记录须非空且不超过 2000 字节。')
   }
   const { logic, style } = input.drafts as { logic: RuleDraft[]; style: RuleDraft[] }
   const known = new Set((input.datasetIds as string[] | undefined) ?? [])
+  const catalog = (input.datasetFields ?? {}) as FieldCatalog
+  const technicalNames = new Set(Object.values(catalog).flatMap(cols => (cols ?? []).flatMap(c =>
+    [c.field, c.sourceName, c.fieldId].filter((name): name is string => !!name && /_|[a-z][A-Z]/.test(name)))))
+  const implicitMetrics = (input.implicitMetrics ?? {}) as Record<string, string[]>
   const drafts = new Map<string, { group: string; scope: string; draft: RuleDraft }>()
   for (const [group, rules] of [['logicCards', logic], ['styleCards', style]] as const) {
     for (const draft of rules) {
@@ -118,6 +169,7 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
           throw new CandidateValidationError('optimization_inference_dataset',
             `${field} 引用了不存在的数据集。请只使用输入 datasetIds 中列出的标识。`)
         }
+        if (item.fieldBindings?.length) validateBindings(item.fieldBindings, item, draft.draft, catalog, group)
         uncovered.delete(id)
       }
     }
@@ -130,7 +182,28 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
       conflict.sourceRuleIds.some(id => !drafts.has(id))) {
       throw new CandidateValidationError('optimization_conflict', `请修正 conflicts[${index}]，引用已有的草稿标识，并提供非空且不超过 2000 字节的说明。`)
     }
+    if (technicalConflict.test(conflict.message) ||
+      conflict.message.match(/[A-Za-z_][A-Za-z0-9_]*/g)?.some(name => technicalNames.has(name))) {
+      throw new CandidateValidationError('optimization_business_question', fieldRepair)
+    }
     for (const id of conflict.sourceRuleIds) uncovered.delete(id)
+  }
+  // A polished sentence alone cannot run an implicit metric. Check all cards
+  // for the source together so one rule can cover several independent datasets.
+  for (const [id, terms] of Object.entries(implicitMetrics)) {
+    const source = drafts.get(id)?.draft
+    if (!source || result.conflicts.some(c => c.sourceRuleIds.includes(id))) continue
+    for (const dataset of known) {
+      if (!appliesTo(source, dataset)) continue
+      const cards = result.logicCards.filter(c => c.sourceRuleIds.includes(id) && appliesTo(c, dataset))
+      if (!cards.length) continue
+      for (const term of terms) {
+        if (!cards.some(c => c.fieldBindings?.some(b => b.datasetId === dataset && b.term === term && b.aggregation))) {
+          throw new CandidateValidationError('optimization_implicit_metric',
+            `请为 ${dataset} 的「${term}」提交可执行口径。term 原样复制 implicitMetrics 中的业务词，并给出 aggregation。按行计数用 rows，其余从当前数据集选 fieldId。确有业务歧义才提出业务选项。`)
+        }
+      }
+    }
   }
   if (uncovered.size) {
     const hint = (['logicCards', 'styleCards'] as const).flatMap(group => {

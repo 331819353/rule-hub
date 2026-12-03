@@ -22,9 +22,12 @@ type groupCounts struct {
 func (group *groupPlan) columns(inputs []engine.Column) []engine.Column {
 	label := func(field planField) string {
 		for _, col := range inputs {
-			if col.FieldID == field.ID && col.Label != "" {
+			if col.FieldID == field.ID && col.Label != "" && col.Label != col.Field {
 				return col.Label
 			}
+		}
+		if term := group.BusinessLabels[field.ID]; term != "" {
+			return term
 		}
 		return field.Alias
 	}
@@ -48,7 +51,7 @@ func (group *groupPlan) columns(inputs []engine.Column) []engine.Column {
 		title := label(metric.planField) + " " + groupOpLabels[metric.Op]
 		if metric.Weight != "" {
 			alias += "_" + metric.Weight
-			title += " (" + metric.Weight + ")"
+			title += " (" + label(planField{ID: metric.WeightID, Alias: metric.Weight}) + ")"
 		}
 		add(alias, title, kind)
 	}

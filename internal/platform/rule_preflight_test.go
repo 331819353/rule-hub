@@ -84,6 +84,37 @@ func TestPreflightReturnsSameRuleDiagnosticsBeforeBusinessReads(t *testing.T) {
 	}
 }
 
+// TestRuleOptimizationCatalog checks the metadata sent to Pi for current and
+// legacy units, including a column the author may read but cannot calculate with.
+func TestRuleOptimizationCatalog(t *testing.T) {
+	s, scope, _ := preflightFixture(t)
+	table := s.tables["inventory"]
+	table.Fields[0].ColumnName = "STOCK_QTY"
+	table.Fields = append(table.Fields, engine.Field{ID: "cost", Alias: "cost", Type: "decimal"})
+	s.tables[table.ID] = table
+	scope.MemberGrants["editor"][table.ID] = grant{Usable: []string{"quantity"}, Readable: []string{"quantity", "cost"}}
+	rq := &request{tenant: &scope, account: session{user: "editor"}}
+	cfg := engine.Config{Name: "库存", DataScope: engine.Scope{TableID: table.ID}, Columns: []engine.ConfigColumn{
+		{FieldID: "quantity", Label: "库存数量", Visible: true}, {FieldID: "cost", Label: "成本", Visible: true}}}
+	for _, id := range []string{engine.LegacyDatasetID, "shop"} {
+		if id == "shop" {
+			cfg.Datasets = []engine.Dataset{{DatasetID: id, TableID: table.ID, SourceID: table.SourceID}}
+		}
+		catalog, err := s.ruleOptimizationCatalog(rq, cfg)
+		fields := catalog.fields[id]
+		if err != nil || catalog.names[id] != table.Name || len(fields) != 1 ||
+			fields[0].ID != "quantity" || fields[0].Label != "库存数量" || fields[0].SourceName != "STOCK_QTY" {
+			t.Fatal(id, catalog, err)
+		}
+		result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{FieldBindings: []engine.RuleFieldBinding{
+			{DatasetID: id, FieldID: "cost", Term: "成本", Aggregation: "sum"},
+		}}}}
+		if catalog.acceptsBindings(result) {
+			t.Fatal("accepted a field outside the input grant")
+		}
+	}
+}
+
 func TestBudgetPreflightUsesOnlyRegisteredMetadata(t *testing.T) {
 	s, scope, rule := preflightFixture(t)
 	table := s.tables["inventory"]

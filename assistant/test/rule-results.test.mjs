@@ -65,6 +65,27 @@ const preview = {
   sampleRows: [2],
   notes: [],
 }
+
+// Keep missing data and meaningful business choices visible while rejecting
+// invented fields, invalid aggregates, and bindings outside the source scope.
+test('checks inferred metrics against their dataset and permits business clarification', () => {
+  const input = { drafts, datasetIds: ['monthly', 'daily'], datasetFields: {
+    monthly: [{ fieldId: 'buyer', field: 'buyerKey', type: 'string' }], daily: [{ fieldId: 'net', type: 'decimal' }] } }
+  const candidate = binding => ({ ...optimization, logicCards: [
+    { ...card(['month', 'month2']), fieldBindings: [binding] }, card(['all'])],
+    conflicts: [{ sourceRuleIds: ['format'], message: '销售额按下单金额还是实收金额？' }] })
+  const good = { term: '购买人数', datasetId: 'monthly', fieldId: 'buyer', aggregation: 'distinct' }
+  assert.ok(validateRuleOptimization(input, candidate(good)))
+  const named = { ...input, implicitMetrics: { month: ['订单数'] } }
+  assert.throws(() => validateRuleOptimization(named, candidate(good)), { code: 'optimization_implicit_metric' })
+  assert.ok(validateRuleOptimization(named, candidate({ datasetId: 'monthly', term: '订单数', aggregation: 'rows' })))
+  for (const invalid of [{ fieldId: 'unknown' }, { fieldId: 'net' }, { datasetId: 'daily', fieldId: 'net' }, { aggregation: 'sum' }]) {
+    assert.throws(() => validateRuleOptimization(input, candidate({ ...good, ...invalid })), /业务词|统计口径/)
+  }
+  assert.throws(() => validateRuleOptimization(input, { ...candidate(good), summary: ['请提供要统计的字段名称'] }), /自行比对/)
+  assert.throws(() => validateRuleOptimization(input, { ...candidate(good),
+    conflicts: [{ sourceRuleIds: ['format'], message: '要使用 buyerKey 吗？' }] }), /自行比对/)
+})
 const input = { rows: [{}, {}] }
 
 test('effect previews verify sample references and retain formatting for Go', () => {

@@ -172,3 +172,84 @@ func TestGroupUsesMetricsNamedByItsPolishedCard(t *testing.T) {
 		t.Fatal("an explicit draft metric must take priority over a card", plan, err)
 	}
 }
+
+// TestInferredBusinessStatistics executes original business wording through a
+// serialized plan. Repeat buyers count once, and restricted columns cannot bind.
+func TestInferredBusinessStatistics(t *testing.T) {
+	cols := []engine.Column{{FieldID: "cat", Field: "dept", Type: "string"}, {FieldID: "paid", Field: "netPaid", Type: "decimal"},
+		{FieldID: "buyer", Field: "buyerKey", Type: "string"}, {FieldID: "gross", Field: "ordered", Type: "decimal"}}
+	card := engine.RuleCard{SourceRuleIDs: []string{"sales"}, FieldBindings: []engine.RuleFieldBinding{
+		{DatasetID: "shop", Term: "商品類別", FieldID: "cat"},
+		{DatasetID: "shop", Term: "成交額", FieldID: "paid", Aggregation: "sum"},
+		{DatasetID: "shop", Term: "購買人數", FieldID: "buyer", Aggregation: "distinct"},
+		{DatasetID: "shop", Term: "交易筆數", Aggregation: "rows"},
+		{DatasetID: "other", Term: "成交額", FieldID: "gross", Aggregation: "sum"},
+	}}
+	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "shop"}, {DatasetID: "other"}},
+		AgentLogicRules:  []engine.AgentRule{{RuleID: "sales", Name: "成交表现", Enabled: true, Instruction: "按商品類別統計成交額和購買人數"}},
+		RuleOptimization: &engine.RuleOptimization{LogicCards: []engine.RuleCard{card}}}
+	compile := func(dataset string, columns []engine.Column) (*datasetExecutionPlan, error) {
+		return compileDatasetPlan(cfg, dataset, columns, engine.Table{}, nil)
+	}
+	p, err := compile("shop", cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frozen datasetExecutionPlan
+	if err := json.Unmarshal(raw, &frozen); err != nil {
+		t.Fatal(err)
+	}
+	sample := effectSample{Result: engine.Result{Columns: cols, Rows: []engine.Row{
+		{Data: body{"dept": "食品", "netPaid": 120, "buyerKey": "甲", "ordered": 150}},
+		{Data: body{"dept": "食品", "netPaid": 75, "buyerKey": "甲", "ordered": 90}},
+	}}}
+	if err := sample.applyPlan(&frozen); err != nil || len(sample.Rows) != 1 ||
+		!reflect.DeepEqual(sample.Rows[0].Data, body{"dept": "食品", "row_count": 2, "netPaid_sum": "195", "buyerKey_distinct": 1}) {
+		t.Fatalf("unexpected business statistics: %+v, %v", sample.Rows, err)
+	}
+	if sample.Columns[0].Label != "商品類別" || sample.Columns[2].Label != "成交額 合计" ||
+		sample.Columns[3].Label != "購買人數 去重计数" {
+		t.Fatal("technical aliases reached the business preview", sample.Columns)
+	}
+	if _, err := compile("shop", cols[:1]); err == nil {
+		t.Fatal("removed measure still resolved")
+	}
+	if _, err := compile("other", cols); err == nil {
+		t.Fatal("another dataset used the shop's dimension or buyer")
+	}
+	// The design can define 金额 as net paid even when a different column is
+	// named amount. An explicitly named source alias keeps its original meaning.
+	candidates := append(slices.Clone(cols), engine.Column{FieldID: "list", Field: "amount", Type: "decimal"})
+	defined := groupFieldBindings{"金额": {Term: "金额", FieldID: "paid"}, "amount": {Term: "amount", FieldID: "paid"}}
+	if got, ok := defined.resolve("金额", candidates); !ok || got.ID != "paid" {
+		t.Fatal("hard-coded synonym displaced the unit's definition", got)
+	}
+	if _, ok := defined.resolve("amount", candidates); ok {
+		t.Fatal("model redirected an explicit alias")
+	}
+	if got := implicitMetricTerms(cfg.AgentLogicRules)["sales"]; !slices.Equal(got, []string{"成交额", "購買人数"}) {
+		t.Fatalf("wrong implicit metrics sent to the agent: %v", got)
+	}
+	cfg.AgentLogicRules[0].Instruction = "統計各商品類別的成交額"
+	p, err = compile("shop", cols)
+	if err != nil || len(p.Group.Keys) != 1 || p.Group.Keys[0].ID != "cat" || p.Group.Metrics[0].ID != "paid" {
+		t.Fatal("grouping implied by 各…的… was lost", p, err)
+	}
+	if hints := implicitMetricTerms([]engine.AgentRule{{RuleID: "budget", Instruction: "统计前剔除负收入的退货记录，再按渠道汇总"}}); len(hints) != 0 {
+		t.Fatal("a budget operation was misclassified as a metric", hints)
+	}
+	cfg.AgentLogicRules[0].Instruction = "統計交易筆數"
+	p, err = compile("shop", cols)
+	if err != nil || p.Group == nil || len(p.Group.Keys) != 0 || len(p.Group.Metrics) != 0 {
+		t.Fatal("business row count did not use the built-in count", p, err)
+	}
+	cfg.AgentLogicRules[0].Instruction = "統計成交額平均值"
+	p, err = compile("shop", cols)
+	if err != nil || len(p.Group.Keys) != 0 || len(p.Group.Metrics) != 1 || p.Group.Metrics[0].Op != "avg" || p.Group.Metrics[0].ID != "paid" {
+		t.Fatal("explicit operation did not take precedence", p, err)
+	}
+}

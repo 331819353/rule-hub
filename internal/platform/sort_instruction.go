@@ -176,26 +176,3 @@ func gapFromProblem(err *problem, kind string, rule engine.AgentRule, field, dat
 	}
 	return gap
 }
-
-// datasetFieldCandidates lists the columns a rule may reference in one dataset.
-// Every accepted spelling is included so the optimizer can bind business wording
-// to a real column instead of repeating a name that does not resolve.
-func datasetFieldCandidates(cfg engine.Config, datasetID string, table engine.Table) []body {
-	dataset, _ := cfg.ForDataset(datasetID)
-	columns, err := engine.ProjectColumns(dataset, table, engine.Options{})
-	if err != nil {
-		return nil
-	}
-	out := make([]body, 0, len(columns))
-	for _, column := range columns {
-		item := body{"field": column.Field, "type": column.Type}
-		if column.FieldID != "" {
-			item["fieldId"] = column.FieldID
-		}
-		if column.Label != "" && column.Label != column.Field {
-			item["label"] = column.Label
-		}
-		out = append(out, item)
-	}
-	return out
-}

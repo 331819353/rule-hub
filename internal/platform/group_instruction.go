@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,11 +14,12 @@ const groupPlanContract = "group-aggregates-v1"
 // groupPlan stores the bound fields. Preview, publication and documentation
 // derive identical output columns from this persisted description.
 type groupPlan struct {
-	Keys    []planField      `json:"keys"`
-	Metrics []groupMetric    `json:"metrics"`
-	Sets    []groupingSet    `json:"sets,omitempty"`
-	Having  []groupPredicate `json:"having,omitempty"`
-	Across  string           `json:"acrossRuleId,omitempty"`
+	Keys           []planField       `json:"keys"`
+	Metrics        []groupMetric     `json:"metrics"`
+	Sets           []groupingSet     `json:"sets,omitempty"`
+	Having         []groupPredicate  `json:"having,omitempty"`
+	Across         string            `json:"acrossRuleId,omitempty"`
+	BusinessLabels map[string]string `json:"businessLabels,omitempty"`
 }
 
 type groupMetric struct {
@@ -48,6 +50,34 @@ func (plan *datasetExecutionPlan) isTablePlan() bool {
 func (group *groupPlan) usesField(id string) bool {
 	return slices.ContainsFunc(group.Keys, func(f planField) bool { return f.ID == id }) ||
 		slices.ContainsFunc(group.Metrics, func(m groupMetric) bool { return m.ID == id || m.WeightID == id })
+}
+
+// useBusinessLabels preserves authors' words for the fields actually used by
+// this plan. Source order selects a stable caption if two terms name one input.
+func (group *groupPlan) useBusinessLabels(opt *engine.RuleOptimization, ruleID, datasetID string) {
+	if opt == nil {
+		return
+	}
+	for _, card := range opt.LogicCards {
+		if !card.AppliesToDataset(datasetID) || !slices.Contains(card.SourceRuleIDs, ruleID) {
+			continue
+		}
+		for _, binding := range card.FieldBindings {
+			if binding.DatasetID == datasetID && binding.FieldID != "" && group.usesField(binding.FieldID) {
+				group.addBusinessLabel(binding.FieldID, binding.Term)
+			}
+		}
+	}
+}
+
+// addBusinessLabel keeps the highest-priority term when multiple rules share a field.
+func (group *groupPlan) addBusinessLabel(id, term string) {
+	if group.BusinessLabels == nil {
+		group.BusinessLabels = map[string]string{}
+	}
+	if group.BusinessLabels[id] == "" {
+		group.BusinessLabels[id] = term
+	}
 }
 
 // groupRuleApplies respects a verified narrowing proposed by Pi. Drafts without
@@ -93,22 +123,33 @@ func groupFieldName(name string) string {
 	return word
 }
 
+// groupTerm compares rule operands and model-supplied terms in the same script
+// while preserving the actual column aliases in the execution plan.
+func groupTerm(name string) string {
+	name = strings.TrimSpace(ruleSpelling(name))
+	name = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(name, "字段"), "栏位"))
+	return strings.ToLower(strings.Trim(name, "「」『』`\"'“” "))
+}
+
+// groupFieldMatches separates explicit names from the legacy synonym fallback.
+// A verified interpretation of a business word takes precedence over a synonym.
+func groupFieldMatches(term string, col engine.Column, literal bool) bool {
+	for _, value := range []string{col.FieldID, col.Field, col.Label} {
+		if literal && strings.EqualFold(term, ruleSpelling(value)) || !literal && groupFieldName(term) == groupFieldName(value) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveGroupField requires a unique binding in the projected columns. Never
 // guess a key when two visible fields share a label or semantic role.
 func resolveGroupField(name string, columns []engine.Column) (planField, bool) {
-	name = ruleSpelling(name)
-	name = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), "字段"), "栏位"))
-	name = strings.Trim(name, "「」『』`\"'“” ")
+	name = groupTerm(name)
 	for _, literal := range []bool{true, false} {
 		var matches []engine.Column
 		for _, col := range columns {
-			same := func(value string) bool {
-				if literal {
-					return strings.EqualFold(name, ruleSpelling(value))
-				}
-				return groupFieldName(name) == groupFieldName(value)
-			}
-			if name != "" && (same(col.FieldID) || same(col.Field) || same(col.Label)) {
+			if name != "" && groupFieldMatches(name, col, literal) {
 				matches = append(matches, col)
 			}
 		}
@@ -123,6 +164,89 @@ func resolveGroupField(name string, columns []engine.Column) (planField, bool) {
 	return planField{}, false
 }
 
+type groupFieldBindings map[string]engine.RuleFieldBinding
+
+// bindingsForGroup collects only this draft's applicable interpretations. Two
+// cards assigning different meanings to the same term cannot decide a report.
+func bindingsForGroup(opt *engine.RuleOptimization, ruleID, datasetID string) (groupFieldBindings, error) {
+	bindings := groupFieldBindings{}
+	if opt != nil {
+		for _, card := range opt.LogicCards {
+			if !card.AppliesToDataset(datasetID) || !slices.Contains(card.SourceRuleIDs, ruleID) {
+				continue
+			}
+			for _, binding := range card.FieldBindings {
+				if binding.DatasetID != datasetID {
+					continue
+				}
+				term := groupTerm(binding.Term)
+				if prev, ok := bindings[term]; ok && (prev.FieldID != binding.FieldID || prev.Aggregation != binding.Aggregation) {
+					return nil, fmt.Errorf("中「%s」有两种统计口径，请确认希望观察哪一种", binding.Term)
+				}
+				bindings[term] = binding
+			}
+		}
+	}
+	return bindings, nil
+}
+
+// resolve honors explicit names and resolves inferred terms by stable ID against
+// the current projection. A stale binding cannot silently select a different input.
+func (bindings groupFieldBindings) resolve(term string, columns []engine.Column) (planField, bool) {
+	name := groupTerm(term)
+	b, inferred := bindings[name]
+	if !inferred {
+		return resolveGroupField(term, columns)
+	}
+	hasLiteral := slices.ContainsFunc(columns, func(col engine.Column) bool { return groupFieldMatches(name, col, true) })
+	for _, col := range columns {
+		if col.FieldID == b.FieldID && (!hasLiteral || groupFieldMatches(name, col, true)) && b.AcceptsType(col.Type) {
+			return planField{col.FieldID, col.Field, col.Type}, true
+		}
+	}
+	return planField{}, false
+}
+
+// groupMetricWords uses the same operands for the optimizer and execution.
+// Function arguments stay together, including the two inputs of a weighted mean.
+func groupMetricWords(metrics string) []string {
+	words := metricTerms(groupOperationSpelling.Replace(metrics))
+	for i, word := range words {
+		for _, prefix := range []string{"统计", "计算", "汇总", "每个分组的", "各分组的", "每组的", "每组", "各组的", "各组"} {
+			word = strings.TrimSpace(strings.TrimPrefix(word, prefix))
+		}
+		words[i] = word
+	}
+	return words
+}
+
+// implicitMetricTerms tells Pi exactly which business operands need a
+// statistical interpretation before a polished card can be executed.
+func implicitMetricTerms(rules []engine.AgentRule) map[string][]string {
+	terms := map[string][]string{}
+	for _, rule := range rules {
+		parts, _, _, _, _ := parseGroupText(strings.TrimSuffix(strings.TrimSpace(rule.Instruction), "。"))
+		if parts == nil {
+			continue
+		}
+		metrics := strings.TrimSpace(strings.TrimPrefix(parts[2], "并"))
+		if groupAllMetrics.MatchString(metrics) || !simpleMetricList(metrics) {
+			continue
+		}
+		for _, word := range groupMetricWords(metrics) {
+			switch word {
+			case "", "记录数", "笔数", "行数", "数量", "计数":
+				continue
+			}
+			if !strings.EqualFold(word, "COUNT(*)") && groupOps[word] == "" && !groupMetricExpr.MatchString(word) &&
+				!metricFunction.MatchString(word) && !weightedMetric.MatchString(word) && !extraMetric.MatchString(word) {
+				terms[rule.RuleID] = append(terms[rule.RuleID], word)
+			}
+		}
+	}
+	return terms
+}
+
 // compileGroupInstruction consumes the entire grouping instruction. A general
 // request counts records and sums visible numeric measures. Explicit metrics
 // take precedence and unresolved fields are reported to the author.
@@ -131,13 +255,17 @@ func compileGroupInstruction(rule engine.AgentRule, parts []string, columns []en
 		return invalidGroupRule(path+"/instruction", "规则「"+rule.Name+"」"+message)
 	}
 	group := &groupPlan{Metrics: []groupMetric{}}
+	bindings, err := bindingsForGroup(optimization, rule.RuleID, datasetID)
+	if err != nil {
+		return nil, invalidGroup(err.Error())
+	}
 	for _, word := range groupListSeparator.Split(parts[1], -1) {
 		if parts[1] == "" {
 			break
 		}
-		key, ok := resolveGroupField(word, columns)
+		key, ok := bindings.resolve(word, columns)
 		if !ok || key.Type == "stringList" || slices.Contains(group.Keys, key) {
-			return nil, invalidGroup("的分组字段“" + word + "”须唯一对应一个可见标量字段")
+			return nil, invalidGroup("暂时无法按「" + word + "」区分各组，请确认希望按什么业务维度比较")
 		}
 		group.Keys = append(group.Keys, key)
 	}
@@ -156,31 +284,29 @@ func compileGroupInstruction(rule engine.AgentRule, parts []string, columns []en
 				group.Metrics = append(group.Metrics, groupMetric{planField: field, Op: "sum"})
 			}
 		}
-		if err := group.usePolishedMetrics(optimization, rule.RuleID, datasetID, columns); err != nil {
+		if err := group.usePolishedMetrics(optimization, rule.RuleID, datasetID, columns, bindings); err != nil {
 			return nil, invalidGroup(err.Error())
 		}
 		return group, nil
 	}
 	// “总和” is an operation, even when “和” also separates two measures.
 	var lastField planField
-	for _, word := range metricTerms(groupOperationSpelling.Replace(metrics)) {
-		word = strings.TrimSpace(word)
-		for _, prefix := range []string{"统计", "计算", "汇总", "每个分组的", "各分组的", "每组的", "每组", "各组的", "各组"} {
-			word = strings.TrimSpace(strings.TrimPrefix(word, prefix))
-		}
+	for _, word := range groupMetricWords(metrics) {
+		binding := bindings[groupTerm(word)]
 		switch word {
-		case "记录数", "笔数", "行数", "数量", "计数":
+		case "记录数", "笔数", "行数", "计数":
 			lastField = planField{}
 			continue
 		}
-		if strings.EqualFold(word, "COUNT(*)") {
+		if strings.EqualFold(word, "COUNT(*)") || word == "数量" && binding.FieldID == "" {
+			lastField = planField{}
 			continue
 		}
 		// A bare operation can reuse the preceding measure in a list.
 		if _, bare := groupOps[word]; bare && lastField.ID != "" {
 			word = lastField.Alias + word
 		}
-		if metric, matched, err := extendedMetric(word, columns); matched {
+		if metric, matched, err := extendedMetric(word, columns, bindings); matched {
 			if err != nil {
 				return nil, invalidGroup(err.Error())
 			}
@@ -191,15 +317,30 @@ func compileGroupInstruction(rule engine.AgentRule, parts []string, columns []en
 			continue
 		}
 		expr := groupMetricExpr.FindStringSubmatch(word)
-		if expr == nil {
-			return nil, invalidGroup("的聚合指标“" + word + "”无法识别，请指定记录数、字段及统计方式，例如 MEDIAN(金额) 或 WEIGHTED_AVG(单价,数量)")
+		if expr == nil && !simpleMetricList(word) {
+			return nil, invalidGroup("中的筛选或计算条件需要与统计口径分别处理")
 		}
-		field, ok := resolveGroupField(expr[1], columns)
-		if !ok || field.Type != "integer" && field.Type != "decimal" {
-			return nil, invalidGroup("的指标“" + expr[1] + "”须唯一对应一个可见数值字段")
+		if expr == nil && binding.Aggregation == "rows" && binding.FieldID == "" {
+			lastField = planField{}
+			continue
+		}
+		name := word
+		op := binding.Aggregation
+		if expr != nil {
+			name, op = expr[1], groupOps[expr[2]]
+		}
+		field, ok := bindings.resolve(name, columns)
+		if !ok {
+			return nil, invalidGroup("暂时无法从当前数据确定「" + name + "」的业务含义")
+		}
+		if op == "" {
+			return nil, invalidGroup("需要确认「" + name + "」的统计口径，例如看合计还是平均值")
+		}
+		if !(engine.RuleFieldBinding{Aggregation: op}).AcceptsType(field.Type) {
+			return nil, invalidGroup("在当前数据中无法计算「" + name + "」的" + groupOpLabels[op])
 		}
 		lastField = field
-		metric := groupMetric{planField: field, Op: groupOps[expr[2]]}
+		metric := groupMetric{planField: field, Op: op}
 		if !slices.Contains(group.Metrics, metric) {
 			group.Metrics = append(group.Metrics, metric)
 		}

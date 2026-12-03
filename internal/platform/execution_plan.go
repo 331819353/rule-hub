@@ -193,6 +193,7 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 					if err != nil {
 						return nil, err
 					}
+					group.useBusinessLabels(cfg.RuleOptimization, rule.RuleID, scope)
 					if rollup {
 						group.addRollup(total)
 					}

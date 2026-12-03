@@ -26,6 +26,16 @@ type groupPredicate struct {
 }
 
 var wholeTable = regexp.MustCompile(`^(?:(?:统计|计算|汇总)\s*(?:整张表|全表|所有记录|全部数据)(?:的)?|(?:整张表|全表|所有记录|全部数据)(?:的)?(?:汇总|总计)?\s*[,，：:]?)\s*(.*)$`)
+
+// Short business requests often omit “分组” or “全表”. Require a metric after
+// the verb so existing instructions such as “按分期和渠道汇总” retain their meaning.
+var businessGroup = regexp.MustCompile(`^(?:按(?:照)?|依(?:照)?|根据|以)\s*(.+?)\s*(?:统计|汇总)\s*([^，,；;、\s].*)$`)
+var businessTotal = regexp.MustCompile(`^统计\s*(.+)$`)
+var eachGroup = regexp.MustCompile(`^统计(?:各个|各|每个)\s*(.+?)\s*的\s*(.+)$`)
+
+// A field binding represents one operand. Filters, formulas and subsequent
+// steps in a sentence cannot be satisfied by binding the whole clause to a column.
+var metricClause = regexp.MustCompile(`剔除|过滤|筛选|移除|排除|标记|只保留|再按|再依|排序|降序|升序|除以|乘以|大于|小于|等于|超过|[<>=*/]`)
 var rollupSuffix = regexp.MustCompile(`\s*[,，;；]\s*(?:含|包含|包括|生成|输出|并输出|同时输出)?\s*(?:各级|分级|逐级|各层)?小计(?:和|与|及|、)?(总计)?$`)
 var crossPrefix = regexp.MustCompile(`^(?:跨数据集|合并(?:全部|所有)?数据集(?:后)?)\s*[,，:：]?\s*`)
 var havingClause = regexp.MustCompile(`^(?:仅|只)?(?:保留|筛选)\s*(.+?)\s*(大于等于|小于等于|不等于|超过|大于|小于|低于|等于|>=|<=|!=|>|<|=)\s*(-?[0-9]+(?:\.[0-9]+)?)\s*(万|亿)?\s*(?:的)?(?:分组|组)$`)
@@ -73,7 +83,7 @@ func metricTerms(text string) []string {
 
 // extendedMetric recognizes statistical functions and resolves both the measure
 // and its optional weight against visible columns.
-func extendedMetric(word string, cols []engine.Column) (groupMetric, bool, error) {
+func extendedMetric(word string, cols []engine.Column, bindings groupFieldBindings) (groupMetric, bool, error) {
 	var field, weight, op string
 	switch {
 	case metricFunction.MatchString(word):
@@ -96,15 +106,15 @@ func extendedMetric(word string, cols []engine.Column) (groupMetric, bool, error
 	default:
 		return groupMetric{}, false, nil
 	}
-	f, ok := resolveGroupField(strings.TrimSpace(field), cols)
+	f, ok := bindings.resolve(strings.TrimSpace(field), cols)
 	if !ok || f.Type == "stringList" || (op != "distinct" && op != "count" && f.Type != "integer" && f.Type != "decimal") {
-		return groupMetric{}, true, fmt.Errorf("「%s」的字段不存在或类型不适用", word)
+		return groupMetric{}, true, fmt.Errorf("当前数据无法按所选口径统计「%s」", field)
 	}
 	metric := groupMetric{planField: f, Op: op}
 	if op == "weighted_avg" {
-		w, ok := resolveGroupField(strings.TrimSpace(weight), cols)
+		w, ok := bindings.resolve(strings.TrimSpace(weight), cols)
 		if !ok || w.Type != "integer" && w.Type != "decimal" {
-			return groupMetric{}, true, fmt.Errorf("加权平均需要明确的数值权重字段")
+			return groupMetric{}, true, fmt.Errorf("当前数据无法按「%s」加权，请确认业务上应按什么加权", weight)
 		}
 		metric.WeightID, metric.Weight = w.ID, w.Alias
 	}
@@ -135,9 +145,21 @@ func parseGroupText(text string) (parts []string, rollup, total, cross bool, hav
 	if parts = groupInstruction.FindStringSubmatch(text); parts == nil {
 		if m := wholeTable.FindStringSubmatch(text); m != nil {
 			parts = []string{text, "", m[1]}
+		} else if m := businessGroup.FindStringSubmatch(text); m != nil && simpleMetricList(m[2]) {
+			parts = m
+		} else if m := eachGroup.FindStringSubmatch(text); m != nil && !groupAllMetrics.MatchString(text) && simpleMetricList(m[2]) {
+			parts = m
+		} else if m := businessTotal.FindStringSubmatch(text); m != nil && simpleMetricList(m[1]) {
+			parts = []string{text, "", m[1]}
 		}
 	}
 	return
+}
+
+// simpleMetricList reserves shorthand statistics for complete metric operands.
+// COUNT(*) remains a record count even though its spelling contains a star.
+func simpleMetricList(text string) bool {
+	return !metricClause.MatchString(strings.ReplaceAll(strings.ToUpper(text), "COUNT(*)", ""))
 }
 
 // canonicalGroupValue makes decimal spellings and equivalent timestamp offsets
@@ -194,6 +216,9 @@ func (g *groupPlan) addRollup(total bool) {
 // mergeGroup combines explicitly requested levels and maps their metric indexes
 // into one output schema. Unsupplied metrics remain null at that level.
 func (g *groupPlan) mergeGroup(other *groupPlan) {
+	for id, term := range other.BusinessLabels {
+		g.addBusinessLabel(id, term)
+	}
 	sets := g.groupingSets()
 	for _, key := range other.Keys {
 		if !slices.Contains(g.Keys, key) {

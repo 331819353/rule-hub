@@ -218,6 +218,31 @@ test('plans, corrects a rejected optimization, and delivers only the reviewed re
   assert.equal(service.turns.length, replies.length)
 })
 
+// Exercise the same optimizer tool loop as the rule editor. Pi gets to repair
+// a technical question using its authorized catalog before the user sees it.
+test('resolves a business metric after a request for a column name', { timeout: 12_000 }, async t => {
+  const input = { datasetIds: ['orders'], datasets: { orders: '订单明细' }, analysisMarkdown: '成交按实付金额统计。', implicitMetrics: { sales: ['成交额'] },
+    datasetFields: { orders: [{ fieldId: 'paid', field: 'netPaid', type: 'decimal' }] },
+    drafts: { logic: [{ ruleId: 'sales', enabled: true, instruction: '統計成交額' }], style: [] } }
+  const base = { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] }
+  const binding = { datasetId: 'orders', term: '成交额', fieldId: 'paid', aggregation: 'sum' }
+  const card = { title: '成交額', instruction: '加總訂單的實付金額。', sourceRuleIds: ['sales'], fieldBindings: [binding] }
+  const service = await startService(t, (payload, turn) => {
+    if (turn === 1) return plan
+    if (turn === 2) return tool('submit_optimization', { ...base, conflicts: [{ sourceRuleIds: ['sales'], message: '請指定成交額的欄位名稱。' }] })
+    if (turn === 3) {
+      assert.match(lastToolFeedback(payload), /自行比对 datasetFields/)
+      return tool('submit_optimization', { ...base, summary: [card.instruction], logicCards: [card] })
+    }
+    return review('v2')
+  })
+  const response = await service.run('optimize', input)
+  assert.equal(response.status, 200)
+  const result = await response.json()
+  assert.deepEqual(result.logicCards[0].fieldBindings, [binding])
+  assert.deepEqual(result.conflicts, [])
+})
+
 // Hold the first model turn open so a buffered response cannot pass this test.
 // A rejected submission must report its repair before the reviewed result arrives.
 test('streams actual optimization activity before delivering its reviewed result', { timeout: 12_000 }, async t => {
