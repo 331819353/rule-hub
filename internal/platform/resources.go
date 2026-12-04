@@ -1637,8 +1637,32 @@ func (s *Server) applyDatasetAPIInputParams(rq *request, cfg *engine.Config, dat
 	if cfg.APIInputValues == nil {
 		cfg.APIInputValues = make(map[string]any, len(values))
 	}
-	maps.Copy(cfg.APIInputValues, values)
+	for path, joined := range values {
+		// A unified parameter can bind the same position to carry the caller's
+		// value. Both sources describe one upstream input, so this dataset's
+		// controllable binding appends its members instead of replacing them.
+		if existing, taken := cfg.APIInputValues[path]; taken {
+			cfg.APIInputValues[path] = concatAPIInputValue(existing, joined)
+			continue
+		}
+		cfg.APIInputValues[path] = joined
+	}
 	return nil
+}
+
+// concatAPIInputValue appends the dataset's members to the value a unified
+// parameter already sends for the same position. A structured value (range or
+// nested document) keeps its typed form because a comma list cannot carry it.
+func concatAPIInputValue(existing, joined any) any {
+	if !requestInputList(existing) {
+		return existing
+	}
+	if list, ok := existing.([]any); ok {
+		return append(slices.Clone(list), joined)
+	}
+	// The position reads one comma-joined value, so both contributions merge
+	// into the same text in the order the caller's value then the binding supply it.
+	return fmt.Sprint(existing) + "," + fmt.Sprint(joined)
 }
 
 // parameterValueMembers flattens a resolved parameter value into the text members a

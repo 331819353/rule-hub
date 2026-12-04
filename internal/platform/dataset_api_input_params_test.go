@@ -119,6 +119,58 @@ func TestDatasetAPIInputParamsRoundTrip(t *testing.T) {
 	}
 }
 
+// A unified parameter may already own the same input position. Both sources feed
+// one comma-joined value, so the dataset's controllable player must append
+// instead of replacing the caller's value.
+func TestDatasetAPIInputParamsAppendUnifiedValueAtSharedInput(t *testing.T) {
+	s := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/paracollections", ParameterIDs: []string{"param_year"}},
+	})
+	cfg.APIInputValues = map[string]any{"/paracollections": "FY26"}
+	resolved, err := s.datasetQueryConfig(rq, cfg, "daily", map[string]any{"year": "2026"})
+	if got := resolved.APIInputValues["/paracollections"]; err != nil || got != "FY26,2026" {
+		t.Fatalf("shared input = %#v (%v), want FY26,2026", got, err)
+	}
+	if cfg.APIInputValues["/paracollections"] != "FY26" {
+		t.Fatalf("the shared configuration was mutated: %v", cfg.APIInputValues)
+	}
+}
+
+// A structured unified value already describes the whole position, so a
+// comma-joined member cannot be appended to it.
+func TestDatasetAPIInputParamsKeepStructuredUnifiedValue(t *testing.T) {
+	s := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/scope", ParameterIDs: []string{"param_year"}},
+	})
+	structured := map[string]any{"min": "1", "max": "9"}
+	cfg.APIInputValues = map[string]any{"/scope": structured}
+	resolved, err := s.datasetQueryConfig(rq, cfg, "daily", map[string]any{"year": "2026"})
+	if got := resolved.APIInputValues["/scope"]; err != nil || !reflect.DeepEqual(got, structured) {
+		t.Fatalf("structured input = %#v (%v), want the caller's document", got, err)
+	}
+}
+
+// The caller's unified value, the dataset's controllable binding and the
+// dataset's own filter all reach one position in that order.
+func TestDatasetAPIInputParamsMergeUnifiedControllableAndFilter(t *testing.T) {
+	s := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/paracollections", ParameterIDs: []string{"param_year"}},
+	})
+	cfg.Datasets[0].APIInputFilters = []engine.DatasetAPIInputFilter{{Input: "/paracollections",
+		Values: []engine.DatasetAPIInputValue{{Fixed: "east"}}}}
+	cfg.APIInputValues = map[string]any{"/paracollections": "FY26"}
+	resolved, err := s.datasetQueryConfig(rq, cfg, "daily", map[string]any{"year": "2026"})
+	if got := resolved.APIInputValues["/paracollections"]; err != nil || !reflect.DeepEqual(got, []any{"FY26,2026", "east"}) {
+		t.Fatalf("merged input = %#v (%v), want [FY26,2026 east]", got, err)
+	}
+}
+
 // Each dataset may filter and bind the same input. Resolving one dataset must
 // preserve the other's values even when they share a source, table and asset.
 func TestDatasetAPIInputParamsShareFiltersAndAssetsAcrossDatasets(t *testing.T) {
