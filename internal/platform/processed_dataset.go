@@ -18,6 +18,10 @@ type datasetSnapshot struct {
 	Count    int             `json:"count"`
 	Operands json.RawMessage `json:"operands,omitempty"`
 	Kept     int             `json:"kept,omitempty"`
+	// Partial is set when an interface page failed after earlier pages were
+	// read and the snapshot covers only those pages. Such a snapshot is never
+	// cached, because data and rule outputs share the cache and need all rows.
+	Partial *partialRead `json:"partial,omitempty"`
 }
 
 // snapshotDataset freezes both row projections before any downstream consumer
@@ -65,8 +69,10 @@ func (d datasetSnapshot) appendRecords(input *conclusionDatasetInput) error {
 
 // publishedDatasetSnapshot validates the caller's current source projection even
 // on hits. Identity is independent of data/conclusion service and output type.
+// allowPartial lets an interface read that fails on a later page continue with
+// the pages already read; only the conclusion output passes true.
 func (s *Server) publishedDatasetSnapshot(rq *request, at time.Time, actor *caller, ref reference, cfg engine.Config, binding registeredTable,
-	name string, public publicDataset, script publishedRuleScript, inputID string, params map[string]any) (datasetSnapshot, resultDatasetProof, error) {
+	name string, public publicDataset, script publishedRuleScript, inputID string, params map[string]any, allowPartial bool) (datasetSnapshot, resultDatasetProof, error) {
 	access, ok := actor.Data[binding.Table.ID]
 	if binding.Disabled || !ok || access.Revoked {
 		return datasetSnapshot{}, resultDatasetProof{}, denied()
@@ -78,8 +84,19 @@ func (s *Server) publishedDatasetSnapshot(rq *request, at time.Time, actor *call
 	proof := resultDatasetProof{binding.Table.ID, sourceEffectScope(rq, binding, access)}
 	slot := s.processedSlot(rq, at, "published", actor.ID, ref, cfg, cfg.APIInputValues, cfg.APIParameterValues, public, script.SHA256, script.PlanSHA256, name, inputID, params, binding, proof.scope)
 	result, status, err := reuseProcessed(rq.r.Context(), slot, func() (datasetSnapshot, error) {
+		var partial *partialRead
+		if allowPartial {
+			partial = &partialRead{}
+		}
 		scan := func(visit func(engine.Result) error) error {
-			return s.walkCompleteDataset(rq, selected, public.DatasetID, actor.Data, params, engine.Options{PublicFieldIDs: public.Fields, IncludeSourceKeys: true}, visit)
+			return s.walkDataset(rq, selected, public.DatasetID, actor.Data, params, engine.Options{PublicFieldIDs: public.Fields, IncludeSourceKeys: true}, partial, visit)
+		}
+		// incomplete attaches the partial read, if any, to a computed snapshot.
+		incomplete := func(d datasetSnapshot) datasetSnapshot {
+			if partial != nil && partial.PagesRead > 0 {
+				d.Partial = partial
+			}
+			return d
 		}
 		var operands encodedRows
 		var kept, count int
@@ -128,13 +145,14 @@ func (s *Server) publishedDatasetSnapshot(rq *request, at time.Time, actor *call
 			local["contract"], local["grain"], local["conclusions"] = analysisContract, script.Grain, []body{}
 			result, err := snapshotDataset(local, count)
 			result.Operands, result.Kept = d.Records, len(input.Rows)
-			return result, err
+			return incomplete(result), err
 		} else if script.Plan.acrossRule() != "" {
 			d.Operands, d.Kept = operands.finish(), kept
 		}
-		return d, err
+		return incomplete(d), err
 	}, func(d datasetSnapshot) bool {
-		return d.Meta != nil && d.Count >= 0 && len(d.Records) > 0 && len(d.Findings) > 0
+		// A partial snapshot fails validation so it is neither stored nor reused.
+		return d.Meta != nil && d.Count >= 0 && len(d.Records) > 0 && len(d.Findings) > 0 && d.Partial == nil
 	})
 	noteDatasetCache(rq, status)
 	return result, proof, err

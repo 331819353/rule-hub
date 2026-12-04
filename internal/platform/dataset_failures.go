@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"rulehub/internal/engine"
@@ -64,4 +65,20 @@ func newDatasetFailure(datasetID, name string, err error) datasetFailure {
 // and the reader, see which dataset is missing and why.
 func (f datasetFailure) note() string {
 	return "数据集「" + f.Name + "」本次未能参与结论：" + f.Message
+}
+
+// datasetPartial records a dataset whose interface read stopped at a failed
+// page. Unlike a datasetFailure the dataset still takes part in the unit
+// conclusion, using the rows of the pages read before the failure.
+type datasetPartial struct {
+	DatasetID string `json:"datasetId"`
+	Name      string `json:"name"`
+	partialRead
+}
+
+// note tells the unit and topic writers, and the reader, that the conclusion
+// for this dataset rests on the pages read before the failure only.
+func (p datasetPartial) note() string {
+	return fmt.Sprintf("数据集「%s」只读取到前 %d 页（%d 条记录），第 %d 页读取失败：%s。本次结论仅基于已读取的部分",
+		p.Name, p.PagesRead, p.Rows, p.PagesRead+1, p.Message)
 }

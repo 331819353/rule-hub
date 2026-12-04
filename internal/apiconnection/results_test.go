@@ -149,3 +149,39 @@ func TestCompleteCursorScanPassesInteractivePageBudget(t *testing.T) {
 		t.Fatalf("read %d of %d pages: %v", seen, count, err)
 	}
 }
+
+// A later page failure reports the pages delivered and unwraps to the page
+// error; malformed pages and cursor faults are never partial scans.
+func TestScanResultReportsPagesReadBeforeALaterPageFails(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("after") {
+		case "":
+			_, _ = io.WriteString(w, `{"data":[{"id":1}],"next":"2"}`)
+		case "2":
+			_, _ = io.WriteString(w, `{"data":[{"id":2}],"next":"3"}`)
+		case "3":
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer server.Close()
+	endpoint := ResultEndpoint{RecordsPath: "data", NextCursorPath: "next", CursorParameter: "after"}
+	err := NewTester(true).ScanResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(map[string]json.RawMessage) error { return nil })
+	pages, ok := PartialScan(err)
+	if code, _ := ResponseStatusCode(err); !ok || pages != 2 || code != http.StatusBadGateway || !errors.Is(err, ErrResponseStatus) {
+		t.Fatalf("expected a partial scan after 2 pages with HTTP 502, got %v (%d pages)", err, pages)
+	}
+	// The second page carries an invalid cursor: a pagination fault, not a gap.
+	faulty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("after") == "" {
+			_, _ = io.WriteString(w, `{"data":[{"id":1}],"next":"2"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":2}],"next":true}`)
+	}))
+	defer faulty.Close()
+	err = NewTester(true).ScanResult(context.Background(), Config{BaseURL: faulty.URL}, Credentials{}, endpoint, func(map[string]json.RawMessage) error { return nil })
+	if _, partial := PartialScan(err); partial || !errors.Is(err, ErrInvalidPagination) {
+		t.Fatalf("a cursor fault is not a partial scan: %v", err)
+	}
+}

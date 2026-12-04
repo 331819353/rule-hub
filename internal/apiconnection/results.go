@@ -102,6 +102,11 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		}
 		data, err := p.readPageWithRetry(ctx, cfg, credentials, target, remaining)
 		if err != nil {
+			if page > 0 && ctx.Err() == nil {
+				// Earlier pages were already delivered; a caller that accepts
+				// incomplete data can keep them.
+				return &PartialScanError{PagesRead: page, Err: err}
+			}
 			return err
 		}
 		if !complete {
@@ -249,4 +254,27 @@ func flattenRecord(record map[string]json.RawMessage) {
 			}
 		}
 	}
+}
+
+// PartialScanError reports that a later page of a multi-page read failed after
+// PagesRead complete pages had been delivered to the visitor. It unwraps to the
+// page failure, so callers that need the whole result classify it exactly as
+// before; only a caller that accepts incomplete data looks for this type.
+// Malformed pages, bad cursors and visitor errors are never reported this way.
+type PartialScanError struct {
+	PagesRead int
+	Err       error
+}
+
+func (e *PartialScanError) Error() string { return e.Err.Error() }
+func (e *PartialScanError) Unwrap() error { return e.Err }
+
+// PartialScan reports how many pages were delivered before err, when err is a
+// page failure that followed at least one successful page.
+func PartialScan(err error) (int, bool) {
+	var partial *PartialScanError
+	if errors.As(err, &partial) {
+		return partial.PagesRead, true
+	}
+	return 0, false
 }

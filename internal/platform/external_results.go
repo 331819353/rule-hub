@@ -185,6 +185,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	// output degrades: data and rule outputs still return all datasets or fail.
 	var sectionDesigns []string
 	var sectionFailures [][]datasetFailure
+	// Datasets whose interface read stopped at a later page. The conclusion
+	// output keeps the pages read; data and rule outputs never accept this.
+	var sectionPartials [][]datasetPartial
 	var firstFailure error
 	degraded := false
 	tableSkills := []string{}
@@ -222,6 +225,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		combined := map[string]*combinedGroup{}
 		var unitInputs []conclusionDatasetInput
 		var failures []datasetFailure
+		var partials []datasetPartial
 		for datasetIndex, dataset := range datasets {
 			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
 				continue
@@ -262,7 +266,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				return nil, sectionError(err, entry.Code, true)
 			}
 			snapshot, proof, err := s.publishedDatasetSnapshot(rq, now, caller, ruleRef, datasetConfig, binding, name, declared[i],
-				*script, rulePreviewScope(scene, dataset.DatasetID), applied)
+				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output == outputConclusions)
 			if err != nil {
 				if skip(err) {
 					continue
@@ -271,6 +275,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			result := snapshot.output(output)
 			results = append(results, result)
+			if snapshot.Partial != nil {
+				partials = append(partials, datasetPartial{DatasetID: dataset.DatasetID, Name: name, partialRead: *snapshot.Partial})
+			}
 			proofs = append(proofs, proof)
 			sourceRows += snapshot.Count
 			if output == outputConclusions {
@@ -278,6 +285,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				if err := snapshot.appendRecords(&d); err != nil {
 					return nil, sectionError(err, entry.Code, true)
 				}
+				// Tells the unit writer these rows are only the pages read.
+				d.Partial = snapshot.Partial != nil
 				unitInputs = append(unitInputs, d)
 				if across := script.Plan.acrossRule(); across != "" {
 					g := combined[across]
@@ -298,6 +307,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		sectionInputs = append(sectionInputs, unitInputs)
 		sectionDesigns = append(sectionDesigns, rulePreviewAnalysis(scene, rule.Config))
 		sectionFailures = append(sectionFailures, failures)
+		sectionPartials = append(sectionPartials, partials)
 		if len(results) == 0 && len(failures) == 0 {
 			return nil, missing()
 		}
@@ -305,6 +315,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			"contract": rule.RulePackage.Contract, "datasets": results}
 		if len(failures) > 0 {
 			section["failedDatasets"] = failures
+			degraded = true
+		}
+		if len(partials) > 0 {
+			section["partialDatasets"] = partials
 			degraded = true
 		}
 		if output != "" {
@@ -330,9 +344,12 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		units := make([]topicUnitConclusion, len(sectionInputs))
 		for i, inputs := range sectionInputs {
 			units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
-				Status: unitStatusFor(inputs, len(sectionFailures[i]) == 0), design: sectionDesigns[i], inputs: inputs, Failures: sectionFailures[i]}
+				Status: unitStatusFor(inputs, len(sectionFailures[i]) == 0 && len(sectionPartials[i]) == 0), design: sectionDesigns[i], inputs: inputs, Failures: sectionFailures[i]}
 			for _, failure := range sectionFailures[i] {
 				units[i].Notes = append(units[i].Notes, failure.note())
+			}
+			for _, partial := range sectionPartials[i] {
+				units[i].Notes = append(units[i].Notes, partial.note())
 			}
 			if len(sectionFailures[i]) > 0 && len(inputs) == 0 {
 				units[i].Status = unitStatusFailed
@@ -366,7 +383,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	data := processedTopicResult[body]{QueriedAt: now, SourceRowCount: sourceRows, Sections: sections, Skills: skills, TopicConclusion: report}
 	result := data.response(v.Version, topicVersion.Version, topicCode, output)
 	if degraded {
-		// Some datasets were left out; the conclusions say so and are not cached.
+		// Some datasets were left out or read only in part; the conclusions say
+		// so and are not cached.
 		result["complete"] = false
 	}
 	if reportErr != nil {

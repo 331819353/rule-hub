@@ -382,6 +382,7 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 			topicAPIField{"sections[].unitConclusion", "object", "单元依据其设计、规则和所选数据集的加工记录生成的结论，含 sections、styledText 和 evidence；每条证据含 datasetId、row、data"},
 			topicAPIField{"sections[].unitConclusionStatus", "string", "单元数据不完整时返回 partial、missing 或 failed"},
 			topicAPIField{"sections[].failedDatasets", "array", "本次未能参与结论的数据集，含 datasetId、name、code 和 message；有此项时 complete 为 false"},
+			topicAPIField{"sections[].partialDatasets", "array", "接口分页读取中途失败、仅基于已读页参与结论的数据集，含 datasetId、name、pagesRead、rowCount、code 和 message；有此项时 complete 为 false"},
 			topicAPIField{"topicConclusion", "object", "依据主题设计思路和各单元结论综合的主题结论，evidence 为所引用的单元证据"},
 			topicAPIField{"topicConclusionStatus", "string", "主题结论不可用时返回 unavailable"})
 	}

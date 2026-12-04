@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 
+	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
@@ -10,6 +11,40 @@ import (
 // walkCompleteDataset executes all authorized source rows once. The visitor's
 // pages are provisional until the complete source and every callback succeed.
 func (s *Server) walkCompleteDataset(rq *request, cfg engine.Config, datasetID string, grants map[string]grant, params map[string]any, opts engine.Options, visit func(engine.Result) error) error {
+	return s.walkDataset(rq, cfg, datasetID, grants, params, opts, nil, visit)
+}
+
+// partialRead records an interface read that stopped at a failed page after
+// earlier pages were read. The rows of those pages were processed; Message is
+// the business explanation of the page failure.
+type partialRead struct {
+	PagesRead int    `json:"pagesRead"`
+	Rows      int    `json:"rowCount"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+}
+
+// acceptPartialScan keeps the rows of an interface read that failed on a later
+// page when the caller accepts partial data (partial non-nil): it records the
+// pages and rows read with the business reason and reports success. Any other
+// error, or any error when partial is nil, is returned unchanged.
+func acceptPartialScan(ctx context.Context, err error, rows int, partial *partialRead) error {
+	pages, ok := apiconnection.PartialScan(err)
+	if !ok || partial == nil {
+		return err
+	}
+	p := asProblem(resultSourceError(ctx, err))
+	*partial = partialRead{PagesRead: pages, Rows: rows, Code: p.Code, Message: p.Message}
+	return nil
+}
+
+// walkDataset is walkCompleteDataset with an optional partial-read policy.
+// With partial nil every source failure fails the walk. With partial set, an
+// interface page that fails after at least one complete page ends the read
+// instead: the rows already read are processed and partial describes the gap.
+// Database and built-in sources are always read completely.
+func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, grants map[string]grant, params map[string]any, opts engine.Options,
+	partial *partialRead, visit func(engine.Result) error) error {
 	cfg, err := s.datasetQueryConfig(rq, cfg, datasetID, params)
 	if err != nil {
 		return err
@@ -34,15 +69,18 @@ func (s *Server) walkCompleteDataset(rq *request, cfg engine.Config, datasetID s
 		endpoint := *entry.API
 		endpoint.InputValues = cfg.APIInputValues
 		read = func(yield func(engine.RawRow) error) error {
-			return s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
+			rows := 0
+			err := s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
 				// Validate the complete upstream record, then spool only the fields
 				// this authorized query needs.
 				projected := make(engine.RawRow, len(fields))
 				for _, f := range fields {
 					projected[f.ID] = row[f.ID]
 				}
+				rows++
 				return yield(projected)
 			})
+			return acceptPartialScan(ctx, err, rows, partial)
 		}
 	case entry != nil:
 		target, password, err := s.localResultCredentials(rq, table.SourceID)
