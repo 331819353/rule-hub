@@ -27,8 +27,8 @@ func machineKeyFixture(t *testing.T) (*tenantState, *object, apiKey) {
 	topic := makeObject("topic", 1, topicConfig{Sections: []section{{Code: "main", Scene: unit.Code, Version: 1}}})
 	scope.Resources["topics"] = map[string]*object{topic.Code: topic}
 	service := makeObject("facts", 1, serviceConfig{Topic: topic.Code, Version: 1})
-	scope.Resources["data-services"] = map[string]*object{service.Code: service}
-	binding, err := provisionKeyCaller(&request{}, &scope, topic, keyTopicRequest{Code: topic.Code, Outputs: []serviceOutput{outputData}}, "agent")
+	scope.Resources["conclusion-services"] = map[string]*object{service.Code: service}
+	binding, err := provisionKeyCaller(&request{}, &scope, topic, keyTopicRequest{Code: topic.Code, Outputs: []serviceOutput{outputConclusions}}, "agent")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,33 +47,33 @@ func TestKeySubjectAndHistoricalRelease(t *testing.T) {
 		c, _, v, _, err := key.access(&request{}, scope, "topic", kind, number)
 		return c, v, err
 	}
-	c, v, err := read("data-services", 0)
+	c, v, err := read("conclusion-services", 0)
 	if err != nil || v.Version != 1 || c.Data["source"].Organizations[0] != "one" {
 		t.Fatalf("independent account access: %v", err)
 	}
-	if _, _, err := read("conclusion-services", 0); asProblem(err).Code != "OUTPUT_NOT_SUBSCRIBED" {
+	if _, _, err := read("rule-services", 0); asProblem(err).Code != "OUTPUT_NOT_SUBSCRIBED" {
 		t.Fatalf("unexpected output: %v", err)
 	}
 	two := 2
 	service.CurrentVersion = &two
 	service.Versions[two] = &version{Version: two, Config: service.Versions[1].Config}
-	if _, v, err := read("data-services", 1); err != nil || v.Version != 1 {
+	if _, v, err := read("conclusion-services", 1); err != nil || v.Version != 1 {
 		t.Fatalf("historical release: %v", err)
 	}
-	if _, v, err := read("data-services", 0); err != nil || v.Version != 2 {
+	if _, v, err := read("conclusion-services", 0); err != nil || v.Version != 2 {
 		t.Fatalf("latest release: %v", err)
 	}
-	machine.Services["dataService/facts"] = []int{1}
-	if _, _, err := read("data-services", 2); err == nil {
+	machine.Services["conclusionService/facts"] = []int{1}
+	if _, _, err := read("conclusion-services", 2); err == nil {
 		t.Fatal("ignored principal's version subscription")
 	}
 	service.Versions[1].Retired = true
-	if _, _, err := read("data-services", 1); err == nil {
+	if _, _, err := read("conclusion-services", 1); err == nil {
 		t.Fatal("retired release was accessible")
 	}
 	service.Versions[1].Retired = false
 	machine.Status = "disabled"
-	if _, _, err := read("data-services", 1); err == nil {
+	if _, _, err := read("conclusion-services", 1); err == nil {
 		t.Fatal("disabled principal was accessible")
 	}
 }
@@ -101,8 +101,8 @@ func TestKeyExpiryAndCursorVersion(t *testing.T) {
 func TestKeyDoesNotOpenVersionsPredatingGrant(t *testing.T) {
 	scope, service, key := machineKeyFixture(t)
 	binding := key.Bindings["topic"]
-	binding.Services[outputData] = keyService{Code: service.Code, FromVersion: 2}
-	_, _, _, _, err := key.access(&request{}, scope, "topic", "data-services", 1)
+	binding.Services[outputConclusions] = keyService{Code: service.Code, FromVersion: 2}
+	_, _, _, _, err := key.access(&request{}, scope, "topic", "conclusion-services", 1)
 	if err == nil {
 		t.Fatal("opened version predating grant")
 	}
@@ -119,13 +119,13 @@ func TestLegacyKeyRemembersFirstAvailableOutput(t *testing.T) {
 	service.Disabled = true
 	check := func(n int, allowed bool) {
 		t.Helper()
-		_, _, _, _, err := key.access(&request{}, scope, "topic", "data-services", n)
+		_, _, _, _, err := key.access(&request{}, scope, "topic", "conclusion-services", n)
 		if (err == nil) != allowed {
 			t.Fatalf("version %d, expected accessible=%t, error=%v", n, allowed, err)
 		}
 	}
 	check(4, false)
-	remember := topicKeyBaselineRecorder(scope, "data-services", service)
+	remember := topicKeyBaselineRecorder(scope, "conclusion-services", service)
 	remember()
 	service.Disabled = false
 	remember()
@@ -151,7 +151,7 @@ func TestLegacyKeyRemembersFirstAvailableOutput(t *testing.T) {
 	check(8, true)
 	check(1, false)
 	check(7, false)
-	scope.Resources["data-services"][service.Code].Disabled = true
+	scope.Resources["conclusion-services"][service.Code].Disabled = true
 	check(4, false)
 }
 
@@ -161,22 +161,22 @@ func TestDiscoveryResolvesPublishedFollowingTopic(t *testing.T) {
 	release := service.Versions[1]
 	release.Config = json.RawMessage(`{"topicCode":"topic","topicFollowCurrent":true}`)
 	var err error
-	release.Manifest, err = buildReleaseManifest(scope, references("data-services", release.Config))
+	release.Manifest, err = buildReleaseManifest(scope, references("conclusion-services", release.Config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, found, _ := currentTopicService(scope, topic, "data-services"); found != release {
+	if _, found, _ := currentTopicService(scope, topic, "conclusion-services"); found != release {
 		t.Fatal("newly published service disappeared from discovery")
 	}
 	two := 2
 	topic.CurrentVersion = &two
 	topic.Versions[two] = &version{Version: two, Config: topic.Versions[1].Config}
-	if _, found, _ := currentTopicService(scope, topic, "data-services"); found != nil {
+	if _, found, _ := currentTopicService(scope, topic, "conclusion-services"); found != nil {
 		t.Fatal("discovery advertised a service frozen on the old topic")
 	}
 	// Services published before manifests existed preserve their follow-current behavior.
 	release.Manifest = nil
-	if _, found, _ := currentTopicService(scope, topic, "data-services"); found != release {
+	if _, found, _ := currentTopicService(scope, topic, "conclusion-services"); found != release {
 		t.Fatal("legacy follow-current discovery lost its topic")
 	}
 }

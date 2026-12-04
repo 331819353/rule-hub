@@ -88,7 +88,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
   const nextModule: Record<ResourceType, [string, string]> = {
     scenes: ['/topics', '编排分析主题'],
     'rule-configurations': ['/topics', '编排分析主题'],
-    topics: ['/services/data-services', '配置数据服务'],
+    topics: ['/services/conclusion-services', '查看结论服务'],
     'rule-services': ['/api-keys', '管理 API Key'],
     'conclusion-services': ['/api-keys', '管理 API Key'],
     'data-services': ['/api-keys', '管理 API Key'],
@@ -98,7 +98,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
       description={ruleConfiguration ? '选择分析单元，配置逻辑规则和样式规则。' : descriptions[type]}
       actions={(canStartRuleConfiguration || canCreate) && newButton()} />
     {type.includes('services') && <div className="route-tabs">
-      {link(root + '/services/rule-services', '规则服务')}{link(root + '/services/conclusion-services', '结论服务')}{link(root + '/services/data-services', '数据服务')}
+      {link(root + '/services/rule-services', '规则服务')}{link(root + '/services/conclusion-services', '结论服务')}
     </div>}
     <div className="card-stack">
       {!ruleConfiguration && <section className="management-overview" aria-label="发布状态">

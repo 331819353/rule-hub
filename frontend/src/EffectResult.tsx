@@ -1,14 +1,13 @@
-import { FileText, Table2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
-import { makeParams, ResultsTable, type PreviewSection } from './Preview'
+import { makeParams } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
 import { ConclusionText, TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
-import { RuleBudgetPreview, VerifiedBudgetEffect, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
+import { RuleBudgetPreview, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
 
 import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
 
@@ -20,20 +19,12 @@ type RenderedEffect = {
   verification?: VerifiedBudgetResult
 }
 
-export type RulePreviewView = 'data' | 'conclusions'
-
-type RowDecision = {
-  ruleId: string; ruleName?: string; field?: string; value?: unknown; operator?: string; threshold?: string
-  status: 'match' | 'no_match' | 'unknown'; label?: string
-}
-type RowConclusion = { evidence: JsonObject; decisions: RowDecision[]; style?: NonNullable<PreviewSection['rows'][number]['style']> }
-type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number; conclusions: RowConclusion[] }
+type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number }
 
 type PreviewResponse = {
   capabilityGaps?: RuleDiagnostic[]
   preview: RenderedEffect | null
   fallback?: PreviewFallback
-  sample: PreviewSection
   sampleKind?: 'processed' | 'source' | 'grouped'
   groupResult?: { sourceRowCount: number; keptRowCount: number; groupCount: number }
   rowResult?: RowResult
@@ -43,7 +34,7 @@ type PreviewResponse = {
   scanLimited: boolean
 }
 
-type PublishedCard = { name: string; datasetId: string; refreshable?: boolean; card: Omit<PreviewResponse, 'sample'> | null }
+type PublishedCard = { name: string; datasetId: string; refreshable?: boolean; card: PreviewResponse | null }
 
 function unwrittenRowSummary({ rowResult, preview }: Pick<PreviewResponse, 'rowResult' | 'preview'>) {
   if (!rowResult || preview?.verification || preview?.html?.trim() || preview?.notes?.length) return
@@ -74,15 +65,13 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   })}</div>
 }
 
-/** Runs the scoped dataset request in the editor's serial queue and keeps the
- * resulting sample available when the reader switches projections. */
-export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, onStaleOptimization, enqueue }: {
+/** Loads individual conclusions in dataset order before the combined report. */
+export function DatasetRulePreview({ path, csrf, input, datasetId, name, onStaleOptimization, enqueue }: {
   path: string
   csrf: string
   input: string
   datasetId?: string
   name: string
-  view: RulePreviewView
   onStaleOptimization: () => boolean
   enqueue: (work: () => Promise<void>) => void
 }) {
@@ -125,22 +114,21 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
       {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
       {data.truncated && <Badge>还有样本</Badge>}
     </div>
-    {(view === 'data' || !data.preview?.notes?.length) && <RuleDiagnostics items={data.capabilityGaps} />}
+    {!data.preview?.notes?.length && <RuleDiagnostics items={data.capabilityGaps} />}
     {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
-    <RuleDatasetResult data={data} name={name} view={view} />
+    <RuleDatasetResult data={data} name={name} />
   </>
 }
 
-/** Requests one report after the dataset previews have settled, then reuses it
- * across tab switches until the saved revision or effective rule input changes. */
-export function UnitRuleConclusion({ path, csrf, input, active, enqueue }: {
-  path: string; csrf: string; input: string; active: boolean; enqueue: (work: () => Promise<void>) => void
+/** Reuses the combined report for the current revision and effective rules. */
+export function UnitRuleConclusion({ path, csrf, input, enqueue }: {
+  path: string; csrf: string; input: string; enqueue: (work: () => Promise<void>) => void
 }) {
   const key = JSON.stringify([path, input])
   const [state, setState] = useState<{key: string; report?: TopicConclusionReport; message?: string; error?: unknown}>()
   const settled = state?.key === key
   useEffect(() => {
-    if (!active || settled) return
+    if (settled) return
     const controller = new AbortController()
     const signal = controller.signal
     enqueue(async () => {
@@ -155,8 +143,7 @@ export function UnitRuleConclusion({ path, csrf, input, active, enqueue }: {
       }
     })
     return () => controller.abort()
-  }, [active, settled, key, path, input, csrf, enqueue])
-  if (!active) return null
+  }, [settled, key, path, input, csrf, enqueue])
   return <section className="unit-processed-conclusion" aria-label="单元综合结论">
     {!settled ? <Loading label="正在汇总加工结果" /> : state.error ?
       <PreviewProcessingNotice error={state.error} fallback="综合结论暂未生成。" /> :
@@ -165,21 +152,13 @@ export function UnitRuleConclusion({ path, csrf, input, active, enqueue }: {
   </section>
 }
 
-function RuleDatasetResult({ data, name, view }: { data: PreviewResponse; name: string; view: RulePreviewView }) {
+function RuleDatasetResult({ data, name }: { data: PreviewResponse; name: string }) {
   const { preview, rowResult, groupResult } = data
-  if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view={view} />
-  if (view === 'data') {
-    if (!data.sampleCount) return <Empty>{data.sourceRowCount || rowResult?.droppedRowCount || groupResult?.sourceRowCount
-      ? '本次样本经规则处理后没有保留记录。' : '当前参数下没有匹配数据。'}</Empty>
-    return <div className="rule-preview-result">
-      <p className="muted">{groupResult ? '分组汇总' : data.sampleKind === 'processed' ? '规则处理后的样本' : '来源数据样本'}</p>
-      <ResultsTable section={data.sample} label={name + '的预览样本'} />
-    </div>
-  }
+  if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view="conclusions" />
   if (!(data.sourceRowCount ?? groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
   const summary = unwrittenRowSummary(data)
   if (summary) return <p>{summary}</p>
-  if (!preview) return <Empty>本次只取得数据样本，暂无可展示的规则结论。</Empty>
+  if (!preview) return <Empty>本次暂无可展示的规则结论。</Empty>
   return <>
     {!rowResult && !groupResult && data.sampleKind !== 'processed' && <p className="muted">基于来源样本的观察</p>}
     <EffectContent effect={preview} showTitle={preview.title !== name}>
@@ -196,35 +175,29 @@ function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = 
 }) {
   return <div className="rule-preview-result">
     {showTitle && <Heading>{effect.title}</Heading>}
-    {effect.verification ? <VerifiedBudgetEffect verification={effect.verification} />
+    {effect.verification ? <RuleBudgetPreview verification={effect.verification} view="conclusions" />
       : <div className="rule-preview-html" dangerouslySetInnerHTML={{ __html: effect.html }} />}
     {!!effect.notes?.length && <ul className="rule-flow-notes">{effect.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
     {children}
   </div>
 }
 
-type TopicPreviewSample = PreviewSection & { name: string }
-
 type TopicPreviewResponse = {
   cachedAt?: string
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   otherPreview?: RenderedEffect
-  otherData?: TopicPreviewSample[]
   topicConclusion?: TopicConclusionReport
   conclusionError?: string
   notices: string[]
 }
 
-type TopicPreviewView = 'conclusions' | 'data'
 const previewBusinessDay = new Intl.DateTimeFormat('en-CA', { timeZone: defaultBusinessTimeZone, dateStyle: 'short' })
 type TopicPreviewState = { key: string; status: 'data'; data: TopicPreviewResponse; signal: AbortSignal }
   | { key: string; status: 'complete'; data: TopicPreviewResponse }
   | { key: string; status: 'error'; error: unknown }
 
-function TopicPreviewResults({ result, pending, selectedView, setView }: {
-  result: TopicPreviewResponse; pending: boolean; selectedView?: TopicPreviewView; setView: (view: TopicPreviewView) => void
-}) {
+function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse; pending: boolean }) {
   const verified = result.preview?.verification
   const written = verified ? result.otherPreview : result.preview
   const datasetsByUnit = new Map<string, VerifiedBudgetResult['datasets']>()
@@ -245,50 +218,19 @@ function TopicPreviewResults({ result, pending, selectedView, setView }: {
       </li>)}</ul>
     </div>)}
   </section>)
-  const highlightedSamples = (result.otherData ?? []).map(sample => ({
-    ...sample, rows: (sample.rows ?? []).filter(row => row.style?.row?.highlight || Object.values(row.style?.cells ?? {}).some(cell => cell.highlight)),
-  })).filter(sample => sample.rows.length > 0)
   const limited = Boolean(result.fallback || result.conclusionError)
-  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length || highlightedSamples.length)
-  const hasData = Boolean(verified || result.otherData?.length)
-  const view = selectedView ?? (pending || (limited && hasData && !hasConclusions) ? 'data' : 'conclusions')
-  const limitedNotice = hasData && !hasConclusions ? '本次分析结论暂未完整生成，已保留可用数据。'
-    : hasConclusions ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'
+  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length)
   return <div className="fields topic-preview-results">
     {result.cachedAt && <small>已使用当天缓存 · 数据查询于 {formatTime(result.cachedAt)}</small>}
-    <div className="topic-results-header">
-      <nav className="topic-result-tabs" aria-label="预览输出">
-        <Button aria-pressed={view === 'conclusions'}
-          onClick={() => setView('conclusions')}><FileText size={16} aria-hidden="true" />分析结论</Button>
-        <Button aria-pressed={view === 'data'}
-          onClick={() => setView('data')}><Table2 size={16} aria-hidden="true" />处理后数据</Button>
-      </nav>
-      {pending && <Loading label="正在生成分析结论" />}
-    </div>
-    {!pending && limited && <Guidance><p role="status">{limitedNotice}</p></Guidance>}
-    {view === 'conclusions' ? !pending && <section className="card-stack" aria-label="分析结论">
+    {pending && <Loading label="正在生成分析结论" />}
+    {!pending && limited && <Guidance><p role="status">{hasConclusions
+      ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p></Guidance>}
+    {!pending && <section className="card-stack" aria-label="分析结论">
       {datasetsByUnit.size > 0 && <Badge tone="success">基于 Oracle 已复算的数据</Badge>}
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
       {!result.topicConclusion && unitConclusions.length > 0 && <div className="topic-report-sections">{unitConclusions}</div>}
       {written && <EffectContent effect={written} heading="h3" />}
-      {highlightedSamples.map((sample, index) => <section className="topic-conclusion-unit" key={index}>
-        <div className="inline-heading">
-          <h3>{[sample.title, sample.name].filter(Boolean).join(' · ')}</h3>
-          <small>命中样式规则的样本</small>
-        </div>
-        <ResultsTable section={sample} label={sample.name + '的样式规则命中记录'} />
-      </section>)}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
-    </section> : <section className="card-stack" aria-label="处理后数据">
-      {verified && <VerifiedBudgetEffect verification={verified} />}
-      {result.otherData?.map((sample, index) => <section className="topic-conclusion-unit" key={index}>
-        <div className="inline-heading">
-          <h3>{[sample.title, sample.name].filter(Boolean).join(' · ')}</h3>
-          <small>数据样本</small>
-        </div>
-        <ResultsTable section={sample} label={sample.name} />
-      </section>)}
-      {!verified && !result.otherData?.length && <Empty>当前检索条件下没有匹配数据。</Empty>}
     </section>}
     {!!result.notices?.length && <Guidance><ul className="topic-preview-notes">{result.notices.map((notice, index) => <li key={index}>{notice}</li>)}</ul></Guidance>}
   </div>
@@ -310,7 +252,6 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
 }) {
   const [retry, setRetry] = useState(0)
   const previewHintId = useId()
-  const [view, setView] = useState<TopicPreviewView>()
   const [result, setResult] = useState<TopicPreviewState>()
   const debounceSearch = useRef(false)
   const hasUnits = Array.isArray(config.sections) && config.sections.length > 0
@@ -416,8 +357,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
         : search?.error ? null
         : !current ? <Loading label="正在生成主题效果预览" />
         : current.status === 'error' ? <PreviewProcessingNotice error={current.error} fallback="本次暂无可展示的主题预览。" />
-        : <TopicPreviewResults result={current.data} pending={current.status === 'data'}
-          selectedView={view} setView={setView} />}
+        : <TopicPreviewResults result={current.data} pending={current.status === 'data'} />}
     </div>
   </Card>
 }

@@ -91,8 +91,8 @@ class Topic:
         return self._client._request(self._path + "/openapi.json", query)
 
     def parameters(self, output):
-        if output not in {"data", "conclusions"}:
-            raise ValueError("choose data or conclusions")
+        if output != "conclusions":
+            raise ValueError("only conclusions are queryable")
         return self._call(output, output + "/parameters")
 
     def rules(self, **filters):
@@ -102,8 +102,8 @@ class Topic:
         return self._call("rules", "rules/" + quote(scene_code, safe=""), body=options)
 
     def query(self, output, params, *, respond_async=False, idempotency_key=None, **selection):
-        if output not in {"data", "conclusions"}:
-            raise ValueError("choose data or conclusions")
+        if output != "conclusions":
+            raise ValueError("only conclusions are queryable")
         return self._call(output, output, body={**selection, "params": params}, respond_async=respond_async, idempotency_key=idempotency_key)
 
     def job(self, job_id):

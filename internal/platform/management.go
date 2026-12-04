@@ -181,7 +181,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		}
 		v.Retired = true
 		if kind == "topics" {
-			for _, outputKind := range topicOutputKinds {
+			for _, outputKind := range managedTopicOutputKinds {
 				if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
 					if release := generated.Versions[num]; release != nil {
 						release.Retired = true

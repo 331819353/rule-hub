@@ -298,12 +298,16 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	start := time.Now().UTC()
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	// Workers also use this entry point, so queued legacy data queries fail here.
+	if len(parts) >= 2 && parts[1] == "data" {
+		return nil, missing()
+	}
 	topicCode := ""
 	if codePattern.MatchString(parts[0]) {
 		topicCode = parts[0]
 	}
 	operation := "unknown"
-	if len(parts) >= 2 && slices.Contains([]string{"rules", "data", "conclusions"}, parts[1]) {
+	if len(parts) >= 2 && slices.Contains([]string{"rules", "conclusions"}, parts[1]) {
 		operation = parts[1]
 		if len(parts) == 3 && parts[2] == "parameters" && operation != "rules" {
 			operation += "/parameters"
@@ -356,7 +360,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, missing()
 	}
-	kind := map[string]string{"rules": "rule-services", "data": "data-services", "conclusions": "conclusion-services"}[parts[1]]
+	kind := map[string]string{"rules": "rule-services", "conclusions": "conclusion-services"}[parts[1]]
 	contract := len(parts) == 2 && parts[1] == "openapi.json" && rq.r.Method == http.MethodGet
 	if kind == "" && !contract {
 		return nil, missing()
@@ -379,7 +383,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if err != nil {
 		return nil, err
 	}
-	c, service, release, config, err := key.access(rq, t, topicCode, kind, explicit)
+	c, service, release, _, err := key.access(rq, t, topicCode, kind, explicit)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +393,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if rq.agentJob != nil && service.Code != rq.agentJob.serviceCode {
 		return nil, denied()
 	}
-	if len(parts) == 2 && rq.r.Method == http.MethodPost && (parts[1] == "data" || parts[1] == "conclusions") && strings.EqualFold(strings.TrimSpace(rq.r.Header.Get("Prefer")), "respond-async") {
+	if len(parts) == 2 && rq.r.Method == http.MethodPost && parts[1] == "conclusions" && strings.EqualFold(strings.TrimSpace(rq.r.Header.Get("Prefer")), "respond-async") {
 		return s.enqueueAgentJob(rq, key, scope, topicCode, parts[1], service.Code, explicit)
 	}
 	defer func() {
@@ -426,11 +430,6 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 		return s.serviceSearchContract(rq, service, allowed, explicit, topicCode)
 	case len(parts) == 2 && kind == "conclusion-services" && rq.r.Method == http.MethodPost:
 		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputConclusions)
-	case len(parts) == 2 && kind == "data-services" && rq.r.Method == http.MethodPost:
-		if !config.hasVerifiedOutput() {
-			return s.queryData(rq, c, service, allowed, explicit, topicCode, tokenDigest)
-		}
-		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputData)
 	default:
 		return nil, missing()
 	}

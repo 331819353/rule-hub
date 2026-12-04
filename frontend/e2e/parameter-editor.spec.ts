@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { expect, test, type APIRequestContext, type Page, type Response } from '@playwright/test'
 
 const sceneName = '统一参数混合类型回归'
-const serviceCode = 'parameter_editor_regression'
 const sectionCode = 'events'
 type AssetSpec = {
   code: string; name: string; type: string; fields: string[]; operator?: string; mappings?: [string, string][]
@@ -71,7 +70,7 @@ async function topicPreviewPayload(response: Response) {
   return final
 }
 
-test('统一参数经配置、保存、刷新和发布后按类型筛选', async ({ page, browser, baseURL, playwright }) => {
+test('统一参数经配置、保存、刷新和发布后按类型筛选', async ({ page, browser, baseURL }) => {
   const fixtureData = process.env.RULEHUB_E2E_DATA
   if (!baseURL || !fixtureData) throw new Error('Run this test with npm run test:e2e --prefix frontend')
   const fixture = JSON.parse(fixtureData) as Fixture
@@ -311,7 +310,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     }
   })
 
-  await test.step('主题用默认参数预览并自动应用输入，三类输出可独立勾选和保存', async () => {
+  await test.step('主题用默认参数预览并自动应用输入，规则和结论可独立勾选和保存', async () => {
     function isTopicPreview(response: Response) {
       return new URL(response.url()).pathname.endsWith(`${topicPath}/effect-preview`) && response.request().method() === 'POST'
     }
@@ -322,9 +321,8 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     expect(initial.request().headers()['x-rulehub-preview-editor']).toBeUndefined()
     const initialResult = await topicPreviewPayload(initial)
     expect(initial.status(), JSON.stringify(initialResult.error ?? {})).toBe(200)
-    expect(initialResult.data.otherData[0].rows).toHaveLength(20)
-    await page.getByRole('button', { name: '处理后数据', exact: true }).click()
-    await expect(page.getByRole('region', { name: '处理后数据', exact: true }).getByRole('row')).toHaveCount(21)
+    expect(initialResult.data.otherData).toBeUndefined()
+    await expect(page.getByRole('button', { name: '处理后数据', exact: true })).toHaveCount(0)
     const tabs = page.getByRole('navigation', { name: '分析主题页签' })
     await expect(tabs.getByRole('link')).toHaveText(['基本信息', '单元配置', '对外输出', '接口文档'])
 
@@ -336,18 +334,18 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     const filtered = await filteredPreview
     const result = await topicPreviewPayload(filtered)
     expect(filtered.status(), JSON.stringify(result.error ?? {})).toBe(200)
-    expect(result.data.otherData[0].rows.map((row: { data: Row }) => row.data.id)).toEqual([12000, 12001])
-    await expect(page.getByRole('region', { name: '处理后数据', exact: true }).getByRole('row')).toHaveCount(3)
+    expect(result.data.otherData).toBeUndefined()
+    expect(filtered.request().postDataJSON().params.selected_labels).toEqual(['East, Inc.', 'WEST'])
 
     const resetPreview = page.waitForResponse(response => isTopicPreview(response) && response.request().postDataJSON().params === undefined)
     await selectedLabels.clear()
     expect((await resetPreview).status()).toBe(200)
-    await expect(page.getByRole('region', { name: '处理后数据', exact: true }).getByRole('row')).toHaveCount(21)
+    await expect(page.getByRole('region', { name: '处理后数据', exact: true })).toHaveCount(0)
 
     const outputs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '对外输出', exact: true }) })
-    const choices = ['规则', '结论', '数据'].map(name => outputs.getByRole('checkbox', { name, exact: true }))
+    const choices = ['规则', '结论'].map(name => outputs.getByRole('checkbox', { name, exact: true }))
     for (const choice of choices) await choice.check()
-    await expect(outputs.getByRole('checkbox')).toHaveCount(3)
+    await expect(outputs.getByRole('checkbox')).toHaveCount(2)
     await expect(outputs.locator('details, code')).toHaveCount(0)
     const saveDraft = async () => {
       await page.getByRole('button', { name: '保存草稿', exact: true }).click()
@@ -373,7 +371,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     expect(result.request().postDataJSON().params).toBeUndefined()
     const payload = await topicPreviewPayload(result)
     expect(result.status(), JSON.stringify(payload.error ?? {})).toBe(200)
-    expect(payload.data.otherData[0].rows).toHaveLength(20)
+    expect(payload.data.otherData).toBeUndefined()
     await expect(page.getByRole('form', { name: '预览检索条件' }).locator('[name="selected_labels"]')).toHaveValue('')
   })
 
@@ -439,7 +437,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       expect(firstId).toMatch(uuid)
       expect(secondId).toMatch(uuid)
       expect(secondId).not.toBe(firstId)
-      await first.getByRole('button', { name: '分析结论', exact: true }).waitFor()
+      await first.getByRole('region', { name: '分析结论', exact: true }).waitFor()
       const again = awaitPreview(first)
       await first.getByRole('button', { name: '按检索条件预览', exact: true }).click()
       expect((await again).request().headers()[previewEditorHeader]).toBe(firstId)
@@ -449,197 +447,13 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     }
   })
 
-  await test.step('调用发布版本，核对文本模式、数字、日期及布尔等价性', async () => {
-    const publish = async (path: string, revision: number) => {
-      const result = await admin<{ currentVersion: number }>('POST', path + '/publish', {
-        draftRevision: revision, expectedCurrentVersion: null, changeNote: '前端回归调用环境',
-      }, 200, randomUUID())
-      return result.currentVersion
-    }
+  await test.step('接口文档不再提供数据输出', async () => {
     const draft = await admin<Draft>('GET', topicPath, {})
-    const topicVersion = await publish(topicPath, draft.draftRevision)
-    const publicFields = ['id', 'label', 'day_value', 'event_at', 'display_day', 'amount', 'active', 'active_flag']
-    const service = await admin<Draft>('POST', '/data-services', { code: serviceCode, config: {
-      name: sceneName, topicCode: topic.code, topicVersion, useTopicParameters: true,
-      sections: [{ sectionCode, publicFieldIds: publicFields.map(name => fixture.fields[name]) }],
-    } }, 201)
-    const serviceVersion = await publish(`/data-services/${serviceCode}`, service.draftRevision)
-    await page.goto('/versions')
-    const history = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '发版人', exact: true }) })
-    const publishedService = history.getByRole('row').filter({ hasText: sceneName }).filter({ hasText: '数据服务' })
-    await expect(publishedService.getByRole('cell', { name: 'primary', exact: true })).toBeVisible()
-    await page.goto('/api-keys')
-    await page.getByRole('button', { name: '新建 API Key', exact: true }).click()
-    const dialog = page.getByRole('dialog', { name: '新建 API Key' })
-    await dialog.getByRole('textbox', { name: '名称' }).fill('参数回归 Key')
-    await dialog.getByRole('checkbox', { name: new RegExp(topic.code) }).check()
-    await dialog.getByRole('button', { name: '创建', exact: true }).click()
-    const issued = page.getByRole('textbox', { name: 'API Key', exact: true })
-    await expect(issued).toHaveValue(/^rh_[\w-]{43}$/)
-    const token = await issued.inputValue()
-    const keyResponse = await page.request.get('/api/v1/admin/api-keys')
-    // Other publication tests issue their own credentials in this fixture.
-    const { data: { items } } = await keyResponse.json()
-    const key = items.find((item: { name: string; topics: Record<string, string> }) =>
-      item.name === '参数回归 Key' && item.topics[topic.code] === fixture.tenantId)
-    expect(key).toBeDefined()
-    const keyRow = page.getByRole('row').filter({ has: page.getByRole('rowheader', { name: /参数回归 Key/ }) })
-    expect(key.apiKey).toBeUndefined()
-    const caller = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { 'X-API-Key': token } })
-    const servicePath = `/api/v1/topics/${topic.code}/data`
-    async function query(params: Record<string, unknown>, expectedIds: number[]): Promise<Row[]> {
-      const reply = await caller.post(servicePath, { data: { params } })
-      const result = await reply.json()
-      expect(reply.status(), `查询参数 ${JSON.stringify(params)}: ${JSON.stringify(result.error ?? {})}`).toBe(200)
-      expect(result.serviceVersion).toBe(serviceVersion)
-      expect(result.topicVersion).toBe(topicVersion)
-      expect(result.sections).toHaveLength(1)
-      expect(result.sections[0]).toMatchObject({ sectionCode, sceneCode, sceneVersion: 1 })
-      const rows = result.sections[0].rows.map((row: { data: Row }) => row.data)
-      expect(rows.map((row: Row) => row.id)).toEqual(expectedIds)
-      return rows
-    }
-    try {
-      const contract = await caller.get(servicePath + '/parameters')
-      expect(contract.ok()).toBe(true)
-      expect((await contract.json()).parameters).toEqual(expect.arrayContaining([
-        expect.objectContaining({ name: 'selected_labels', shape: 'list' }),
-        expect.objectContaining({ name: 'excluded_label_codes', shape: 'list' }),
-      ]))
-      const date = { operation_day: '20261129' }
-      const dated = await query(date, [12000, 12001, 12004])
-      expect(dated.map(row => row.display_day)).toEqual(['2026-11-29', '2026-11-29', '2026-11-29'])
-      await query({ event_day: '20261129' }, [12000, 12001, 12004])
-      await query({ operation_time: '2026-11-28 23:59:59' }, [11999])
-      await query({ operation_time: '2026-11-29T00:00:00' }, [12000, 12004])
-      await query({ operation_time: '2026-11-29T00:00:00+08:00' }, [12000, 12004])
-      await query({ operation_time: '2026-11-28T16:00:00Z' }, [12000, 12004])
-      await query({ operation_time: '2026-11-28T11:00:01-05:00' }, [12001])
-      await query({ local_event_time: '2026-11-29 00:00:00' }, [12000, 12004])
-      await query({ exact_label: 'East, Inc.' }, [12000])
-      await query({ label_code: 'preferred' }, [12000, 12004])
-      await query({ label_code: '华东' }, [1])
-      await query({ label_code: 'WEST' }, [12001, 12002])
-      await query({ label_code: 'East, Inc.' }, [])
-      await query({ label_code: 'unknown' }, [])
-      await query({ ...date, lookup_choice: 'C-053' }, [12001])
-      await query({ selected_labels: ['East, Inc.', 'WEST'] }, [12000, 12001])
-      await query({ selected_labels: '"East, Inc.",WEST' }, [12000, 12001])
-      await query({ ...date, excluded_label_codes: ['preferred'] }, [12001])
-      await query({ ...date, excluded_label_codes: 'preferred,west' }, [])
-      await query({ ...date, excluded_label_codes: ['preferred', 'WEST'] }, [12001])
-      await query({ min_amount: '1234.5' }, [12001, 12004])
-      const trueRows = await query({ ...date, enabled: true }, [12000, 12004])
-      expect(await query({ ...date, enabled: 1 }, [12000, 12004])).toEqual(trueRows)
-      const falseRows = await query({ ...date, enabled: false }, [12001])
-      expect(await query({ ...date, enabled: 0 }, [12001])).toEqual(falseRows)
-      await query({ ...date, enabled: 1, exact_label: 'EAST', label_code: 'preferred', min_amount: '1234.5',
-        operation_time: '2026-11-29T00:00:00+08:00' }, [12004])
-      const wrongTopic = await caller.get('/api/v1/topics/unassigned/data/parameters')
-      expect(wrongTopic.status()).toBe(403)
-      const discovery = await caller.get('/api/v1/topics')
-      expect(discovery.ok()).toBe(true)
-      expect((await discovery.json()).items).toEqual([{ topicCode: topic.code, outputs: { data: serviceVersion },
-        openapi: `/api/v1/topics/${topic.code}/openapi.json` }])
-      const spec = await caller.get(`/api/v1/topics/${topic.code}/openapi.json`)
-      expect(spec.ok()).toBe(true)
-      expect((await spec.json()).paths[servicePath].post.requestBody.content['application/json'].schema.properties.params.properties)
-        .toHaveProperty('operation_day')
-      expect((await caller.get(`/api/v1/topics/${topic.code}/conclusions/parameters`)).status()).toBe(403)
-      const firstPage = await caller.post(servicePath, { data: { params: date, page: { limit: 1, sectionCode } } })
-      expect(firstPage.ok()).toBe(true)
-      const first = await firstPage.json()
-      expect(first.sections[0].nextCursor).toBeTruthy()
-      const serviceRoot = '/data-services/' + serviceCode
-      const before = await admin<Draft & { config: Record<string, unknown> }>('GET', serviceRoot, {})
-      const changed = await admin<Draft>('PUT', serviceRoot + '/draft', {
-        draftRevision: before.draftRevision, config: { ...before.config, description: '新版服务说明' },
-      })
-      const next = await admin<{ currentVersion: number }>('POST', serviceRoot + '/publish', {
-        draftRevision: changed.draftRevision, expectedCurrentVersion: serviceVersion, changeNote: '历史游标回归',
-      }, 200, randomUUID())
-      expect(next.currentVersion).toBeGreaterThan(serviceVersion)
-      const latest = await caller.get(servicePath + '/parameters?serviceVersion=latest')
-      expect((await latest.json()).serviceVersion).toBe(next.currentVersion)
-      const continued = await caller.post(servicePath, { data: { params: date, page: { sectionCode, cursor: first.sections[0].nextCursor } } })
-      expect(continued.ok()).toBe(true)
-      const continuation = await continued.json()
-      expect(continuation.serviceVersion).toBe(serviceVersion)
-      expect(continuation.sections[0].rows[0].data.id).toBe(12001)
-      const evidencePath = `/api/v1/topics/${topic.code}/executions/${first.executionId}`
-      const replay = await caller.get(evidencePath)
-      expect(replay.ok()).toBe(true)
-      expect((await replay.json()).result).toEqual(first)
-      const machine = key.bindings[topic.code].callerId
-      const grantsRoot = '/callers/' + machine + '/data-grants'
-      await admin('DELETE', grantsRoot + '/' + fixture.tableId, {})
-      expect((await caller.get(evidencePath)).status()).toBe(403)
-      expect((await caller.post(servicePath, { data: { params: date } })).status()).toBe(403)
-      await keyRow.getByRole('button', { name: '调用记录', exact: true }).click()
-      const metrics = page.getByRole('region', { name: '近 24 小时调用统计' })
-      await expect(metrics.getByText(machine, { exact: true })).toBeVisible()
-      await expect(metrics.getByRole('columnheader', { name: 'P95 耗时' })).toBeVisible()
-      const records = page.getByRole('region', { name: '接口调用记录' })
-      await expect(records.getByText('FORBIDDEN', { exact: true }).first()).toBeVisible()
-      await expect(records.getByText('GET data/parameters', { exact: true }).first()).toBeVisible()
-      await keyRow.getByRole('button', { name: '撤销', exact: true }).click()
-      await page.getByRole('dialog', { name: '撤销 API Key' }).getByRole('button', { name: '确认撤销' }).click()
-      await expect.poll(async () => (await caller.get(servicePath + '/parameters')).status()).toBe(401)
-      const logs = await (await page.request.get('/api/v1/admin/api-keys/' + key.keyId + '/logs')).json()
-      expect(logs.data.items.some((call: { status: number }) => call.status === 401)).toBe(true)
-      expect(logs.data.items.some((call: { status: number }) => call.status === 200)).toBe(true)
-      expect(JSON.stringify(logs)).not.toContain(token)
-    } finally {
-      await caller.dispose()
-    }
-  })
-
-  await test.step('按已发布的参数和公开列生成接口文档并分享', async () => {
+    await admin('POST', topicPath + '/publish', {
+      draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '数据输出停用验收',
+    }, 200, randomUUID())
     await page.goto(`/workspaces/${fixture.tenantId}${topicPath}?tab=api-document`)
-    await expect(page.getByRole('heading', { name: '明细数据', exact: true })).toBeVisible()
     await expect(page.getByRole('textbox', { name: '分析主题编码', exact: true })).toHaveValue(topic.code)
-    await expect(page.getByText(`/api/v1/topics/${topic.code}/data`, { exact: true })).toBeVisible()
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseURL })
-    await page.getByRole('button', { name: '复制主题编码', exact: true }).click()
-    await expect(page.getByRole('status').filter({ hasText: '已复制分析主题编码' })).toBeVisible()
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(topic.code)
-    await expect(page.getByRole('rowheader', { name: 'selected_labels', exact: true })).toBeVisible()
-    await expect(page.getByRole('rowheader', { name: 'display_day', exact: true })).toBeVisible()
-    await expect(page.getByRole('rowheader', { name: 'lookup_code', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: '生成分享链接', exact: true }).click()
-    const link = page.getByRole('textbox', { name: '分享链接', exact: true })
-    await expect(link).toHaveValue(/\/topic-api-docs\/.+#[\w-]{43}$/)
-    const url = new URL(await link.inputValue())
-    await page.reload()
-    await expect(link).toHaveValue(url.href)
-
-    const downstream = await browser.newContext()
-    try {
-      const publicPage = await downstream.newPage()
-      await publicPage.goto(url.href)
-      await expect(publicPage.getByRole('heading', { name: '明细数据', exact: true })).toBeVisible()
-      await expect(publicPage.getByRole('textbox', { name: '分析主题编码', exact: true })).toHaveValue(topic.code)
-      await downstream.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url.origin })
-      await publicPage.getByRole('button', { name: '复制主题编码', exact: true }).click()
-      await expect(publicPage.getByRole('status').filter({ hasText: '已复制分析主题编码' })).toBeVisible()
-      await expect.poll(() => publicPage.evaluate(() => navigator.clipboard.readText())).toBe(topic.code)
-      await expect(publicPage.getByRole('rowheader', { name: 'display_day', exact: true })).toBeVisible()
-
-      const authorization = { Authorization: `Bearer ${url.hash.slice(1)}` }
-      const discovery = await downstream.request.get(url.origin + '/api/v1' + url.pathname)
-      expect(discovery.status()).toBe(404)
-      const service = await downstream.request.post(`${url.origin}/api/v1/topics/${topic.code}/data`, {
-        headers: authorization, data: { params: {} },
-      })
-      expect(service.status()).toBe(401)
-
-      await page.getByRole('button', { name: '撤销分享链接', exact: true }).click()
-      await expect(page.getByText('分享链接已撤销。')).toBeVisible()
-      await expect(link).toHaveCount(0)
-      await publicPage.reload()
-      await expect(publicPage.getByText('接口文档链接无效或已撤销。')).toBeVisible()
-    } finally {
-      await downstream.close()
-    }
+    await expect(page.getByText(`/api/v1/topics/${topic.code}/data`, { exact: true })).toHaveCount(0)
   })
 })

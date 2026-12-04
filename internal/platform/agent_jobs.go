@@ -110,6 +110,10 @@ func (s *Server) agentJobStatus(rq *request, key apiKey, scope, topic, id string
 	if err != nil {
 		return nil, err
 	}
+	// Archived data jobs are unavailable together with the retired data endpoint.
+	if outputServiceKind(op) == "data-services" {
+		return nil, missing()
+	}
 	t, err := s.store.load(ctx, s.store.db, scope, false)
 	if err != nil {
 		return nil, err

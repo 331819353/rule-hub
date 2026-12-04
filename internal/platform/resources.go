@@ -689,7 +689,7 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 		if err := deleteTopicAttachments(rq, o.Code, []string{}); err != nil {
 			return nil, 0, err
 		}
-		for _, outputKind := range topicOutputKinds {
+		for _, outputKind := range managedTopicOutputKinds {
 			if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
 				now := time.Now().UTC()
 				generated.DeletedAt = &now

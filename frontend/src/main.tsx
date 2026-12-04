@@ -264,8 +264,8 @@ function App() {
   const platformHref = '/platform'
   const managementKey = platformHome ? management[0]?.key : currentKey
   const managementTabs = management.map(module => ({ ...module, href: '/' + module.key }))
-  const serviceTypes = ['rule-services', 'conclusion-services', 'data-services'] as const
-  const firstService = serviceTypes.find(type => permitted(capabilities, resources[type].capability + '.read')) ?? 'data-services'
+  const serviceTypes = ['rule-services', 'conclusion-services'] as const
+  const firstService = serviceTypes.find(type => permitted(capabilities, resources[type].capability + '.read')) ?? 'rule-services'
   const selectedService = serviceTypes.find(type => type === detail) ?? firstService
 
   function renderWorkspace() {
@@ -289,6 +289,7 @@ function App() {
         case 'logs': return <ActivityLogs />
       }
     }
+    if (currentKey === 'services' && detail === 'data-services') return <Card><Empty action={link(root + '/services/conclusion-services', '打开结论服务')}>数据输出已停止提供。</Empty></Card>
     if (isScene || currentKey === 'topics' || currentKey === 'services') {
       const type: ResourceType = currentKey === 'services'
         ? selectedService

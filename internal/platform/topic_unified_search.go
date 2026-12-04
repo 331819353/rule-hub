@@ -224,6 +224,12 @@ func topicDraftConfig(raw json.RawMessage) (json.RawMessage, error) {
 
 func (topic topicConfig) releaseConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
 	changed := len(topic.SearchParameters) == 0 || len(topic.UnifiedSearchParameters) != 0 || topic.hasResolvedUnifiedSearch()
+	if topic.Outputs != nil && topic.Outputs.Data {
+		outputs := *topic.Outputs
+		outputs.Data = false
+		topic.Outputs = &outputs
+		changed = true
+	}
 	for i := range topic.Sections {
 		unit := &topic.Sections[i]
 		if !unit.FollowCurrent && unit.Version == 0 {

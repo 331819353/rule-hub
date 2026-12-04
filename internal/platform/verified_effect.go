@@ -117,7 +117,7 @@ type verifiedBudgetDataset struct {
 	Partial     bool                           `json:"partial"`
 	Views       []string                       `json:"views"`
 	GapColors   bool                           `json:"gapColors"`
-	Groups      []dbconnection.BudgetAggregate `json:"groups"`
+	Groups      []dbconnection.BudgetAggregate `json:"groups,omitempty"`
 	Conclusions []body                         `json:"conclusions,omitempty"`
 }
 

@@ -4,13 +4,12 @@ import { Card } from './ui'
 const outputs = [
   ['rules', '规则'],
   ['conclusions', '结论'],
-  ['data', '数据'],
 ] as const
 
 export function TopicOutputs({ config, change, readOnly, canPublish }: {
   config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean; canPublish: boolean
 }) {
-  const settings = objectValue(config.outputs)
+  const { data: _legacyDataOutput, ...settings } = objectValue(config.outputs)
 
   return <Card title="对外输出">
     <div className="choice-grid topic-output-options">{outputs.map(([key, label]) => <label className="check" key={key}>

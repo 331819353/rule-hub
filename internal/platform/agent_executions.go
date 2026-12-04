@@ -174,6 +174,10 @@ func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDige
 	if err != nil {
 		return nil, err
 	}
+	// Existing execution records remain stored while data output is unavailable.
+	if kind == "data-services" {
+		return nil, missing()
+	}
 	rq.tx = tx
 	rq.tenant, err = s.store.load(ctx, tx, scope, false)
 	if err != nil {

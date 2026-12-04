@@ -10,7 +10,7 @@ import (
 type topicOutputs struct {
 	Rules        bool              `json:"rules"`
 	Conclusions  bool              `json:"conclusions"`
-	Data         bool              `json:"data"`
+	Data         bool              `json:"data,omitempty"` // Decodes historical topic snapshots.
 	RuleSections []topicRuleOutput `json:"ruleSections,omitempty"`
 }
 
@@ -19,7 +19,10 @@ type topicRuleOutput struct {
 	RuleIDs     []string `json:"publicRuleIds"`
 }
 
-var topicOutputKinds = []string{"rule-services", "conclusion-services", "data-services"}
+var topicOutputKinds = []string{"rule-services", "conclusion-services"}
+
+// Include retired managed services in topic ownership and version maintenance.
+var managedTopicOutputKinds = []string{"rule-services", "conclusion-services", "data-services"}
 
 func (r ruleBinding) lookupCode() string {
 	if r.SectionCode != "" {
@@ -34,7 +37,7 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 		return nil, err
 	}
 	settings := topic.Outputs
-	if !settings.Rules && !settings.Data && !settings.Conclusions {
+	if !settings.Rules && !settings.Conclusions {
 		return nil, nil
 	}
 	if rq.tenant.Status != "formal" && !rq.ownerMode {
@@ -44,7 +47,7 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 	public := []publicSection{}
 	knownSections := map[string]section{}
 	automaticRules := settings.Rules && len(settings.RuleSections) == 0
-	verifiedResults := settings.Data || settings.Conclusions
+	verifiedResults := settings.Conclusions
 	for _, unit := range topic.Sections {
 		knownSections[unit.Code] = unit
 		if !automaticRules && !verifiedResults {
@@ -53,7 +56,7 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 		v := unit.reference().snapshot(rq.tenant)
 		if v == nil || v.RulePackage == nil || len(v.RulePackage.Scripts) == 0 {
 			if verifiedResults {
-				return nil, sectionError(badConfig("/config/outputs", "启用结论或数据输出前，请为主题内每个单元发布带校验包的规则配置"), unit.Code, false)
+				return nil, sectionError(badConfig("/config/outputs", "启用结论输出前，请为主题内每个单元发布带校验包的规则配置"), unit.Code, false)
 			}
 			continue
 		}
@@ -120,12 +123,6 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 			}
 			cfg.Sections = public
 			cfg.pinOutputSkills(kind)
-		case "data-services":
-			if !settings.Data {
-				continue
-			}
-			cfg.Sections = public
-			cfg.pinOutputSkills(kind)
 		}
 		if current := rq.tenant.Resources[kind][topicCode]; current != nil && current.ManagedTopic != topicCode {
 			return nil, issue(409, "TOPIC_OUTPUT_CODE_CONFLICT", "主题编码与已有"+topicOutputLabel(kind)+"重名，请使用其他主题编码", "/config/outputs")
@@ -158,8 +155,9 @@ func topicOutputLabel(kind string) string {
 	}
 }
 
+// Synchronize active services and retire any managed data output without rewriting its history.
 func applyTopicOutputs(t *tenantState, code string, release *version, outputs map[string]json.RawMessage) {
-	for _, kind := range topicOutputKinds {
+	for _, kind := range managedTopicOutputKinds {
 		items := t.Resources[kind]
 		service := items[code]
 		raw, on := outputs[kind]

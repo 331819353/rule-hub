@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -124,5 +125,28 @@ func TestRulePreviewUsesSavedAnalysisAndParameterDefaults(t *testing.T) {
 	}
 	if _, err := rulePreviewDefaultParameters(cfg); err == nil {
 		t.Fatal("preview must not silently skip a parameterized filter without a default")
+	}
+}
+
+// Dropping data from the response must leave the cached input for conclusions intact.
+func TestRuleConclusionProjectionKeepsEvidenceAndOmitsSamples(t *testing.T) {
+	source := ruleEffectResult{
+		Sample:    body{"rows": []body{{"privateSample": 1}}},
+		RowResult: &rowPreviewResult{SourceRowCount: 1, Conclusions: []body{{"rowEvidence": 1}}},
+		ruleEffectCard: ruleEffectCard{Preview: &ruleAgentPreview{Verification: &verifiedBudgetEffect{
+			Datasets: []verifiedBudgetDataset{{
+				Name: "预算", Groups: []dbconnection.BudgetAggregate{{Period: "2026-11"}},
+				Conclusions: []body{{"summary": "基于核验的结论"}},
+			}},
+		}}},
+	}
+	projected := source.conclusionProjection()
+	if projected.Sample != nil || projected.RowResult.Conclusions != nil ||
+		projected.Preview.Verification.Datasets[0].Groups != nil ||
+		len(projected.Preview.Verification.Datasets[0].Conclusions) != 1 {
+		t.Fatal(projected)
+	}
+	if source.Sample == nil || len(source.RowResult.Conclusions) != 1 || len(source.Preview.Verification.Datasets[0].Groups) != 1 {
+		t.Fatal("response projection modified the processing input")
 	}
 }

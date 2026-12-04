@@ -184,6 +184,20 @@ func oraclePreviewFallback() *processingFallback {
 	return &processingFallback{Mode: "oracle-only", Message: "效果暂未完整生成，当前展示 Oracle 复算数据和可用结论。"}
 }
 
+// conclusionPreviewFallback describes the result available in a conclusion-only view.
+func conclusionPreviewFallback(fallback *processingFallback) *processingFallback {
+	if fallback == nil {
+		return nil
+	}
+	value := *fallback
+	if value.Mode == "oracle-only" {
+		value.Message = "结论暂未完整生成，当前展示可用的 Oracle 复算结论。"
+	} else {
+		value.Message = "本次预览暂未生成结论。"
+	}
+	return &value
+}
+
 func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly bool, recheck func() error) (ruleEffectResult, error) {
 	ctx := rq.r.Context()
 	var budget *budgetScriptDataset
@@ -358,6 +372,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		if spec := version.RulePackage.script(datasetID); spec != nil {
 			stored.explainPlan(spec.Plan)
 		}
+		if kind == ruleConfigurations {
+			stored.Preview = previewConclusions(stored.Preview)
+		}
 		return stored, 200, nil
 	}
 	scopeID := rulePreviewScope(cfg, datasetID)
@@ -404,12 +421,18 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		result.explainPlan(script.Plan)
 	}
 	if result.Fallback != nil {
+		if kind == ruleConfigurations {
+			result = result.conclusionProjection()
+		}
 		return result, 200, nil
 	}
 	if err := key.save(rq.r.Context(), s.store.db, result.ruleEffectCard); err != nil {
 		return nil, 0, err
 	}
 	stored, err := key.load(rq.r.Context(), s.store.db)
+	if stored != nil && kind == ruleConfigurations {
+		stored.Preview = previewConclusions(stored.Preview)
+	}
 	return stored, 200, err
 }
 
@@ -610,7 +633,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview", processedCacheVersion, input.Version)
+	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-conclusions", processedCacheVersion, input.Version)
 	var cached cachedTopicPreview
 	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
 		// Re-resolve the edit permission, effective versions and data grants
@@ -622,7 +645,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if err != nil {
 			return nil, 0, err
 		}
-		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview", processedCacheVersion, input.Version).key {
+		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-conclusions", processedCacheVersion, input.Version).key {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "主题配置或数据权限已变化，请刷新预览", "")
 		}
 		cached.Result["cachedAt"] = cached.QueriedAt
@@ -638,7 +661,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	var preview *ruleAgentPreview
 	var fallback *processingFallback
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
-	otherData := []topicPreviewSample{}
+	hasOtherDatasets := false
 	notices := []string{}
 	completeInputs := true
 	hasAuthored := false
@@ -704,7 +727,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				d.addBudgetRows(artifact.Budget.Groups)
 				d.Partial = d.Partial || artifact.Budget.Partial
 			} else {
-				otherData = append(otherData, artifact.Data)
+				hasOtherDatasets = true
 				for _, row := range artifact.Data.Rows {
 					d.Rows = append(d.Rows, row.Data)
 				}
@@ -741,12 +764,12 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	processingCtx, stop := context.WithTimeout(ctx, 100*time.Second)
 	defer stop()
 	processingStarted := time.Now()
-	if stream := rq.previewStream; err == nil && stream != nil && (preview != nil || len(otherData) > 0) {
+	if stream := rq.previewStream; err == nil && stream != nil && (preview != nil || hasOtherDatasets) {
 		err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples)
 		if err == nil {
-			data := body{"preview": preview, "notices": notices, "otherData": otherData}
+			data := body{"preview": previewConclusions(preview), "notices": notices}
 			if fallback != nil {
-				data["fallback"] = fallback
+				data["fallback"] = conclusionPreviewFallback(fallback)
 			}
 			err = stream.sendData(data)
 			if err == nil {
@@ -756,7 +779,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	}
 	if err == nil && completeInputs {
 		switch {
-		case len(otherData) > 0 || hasAuthored && fallback == nil:
+		case hasOtherDatasets || hasAuthored && fallback == nil:
 			if preview != nil {
 				for i := range preview.Verification.Datasets {
 					d := &preview.Verification.Datasets[i]
@@ -792,7 +815,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if preview == nil {
 		preview, legacy = legacy, nil
 	}
-	result := body{"preview": preview, "notices": notices, "otherData": otherData}
+	result := body{"preview": previewConclusions(preview), "notices": notices}
 	if topicConclusion != nil {
 		result["topicConclusion"] = topicConclusion
 	}
@@ -804,12 +827,12 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		}
 	}
 	if fallback != nil {
-		result["fallback"] = fallback
+		result["fallback"] = conclusionPreviewFallback(fallback)
 	}
 	if budgetConclusionErr != nil {
-		result["conclusionError"] = "结论暂未完整生成，仍可查看已有结论和数据。"
+		result["conclusionError"] = "结论暂未完整生成，可查看已有结论。"
 	} else if topicConclusionErr != nil {
-		result["conclusionError"] = "主题结论暂未生成，仍可查看单元结论和已复算数据。"
+		result["conclusionError"] = "主题结论暂未生成，可查看已有的单元结论。"
 	}
 	if legacy != nil {
 		result["otherPreview"] = legacy

@@ -28,7 +28,7 @@ test('分组规则在数据、结论和发布计划中使用相同的分组口�
     }],
   } })
   const preview = path + '/rule-application-preview'
-  const raw = await admin('POST', preview, { draftRevision: draft.draftRevision, datasetId: 'daily', drafts: { logic: [], style: [] }, sampleOnly: true })
+  const raw = await admin('POST', '/scenes/' + unit.code + '/rule-application-preview', { draftRevision: unit.draftRevision, datasetId: 'daily', drafts: { logic: [], style: [] }, sampleOnly: true })
   const expected = new Map<string, { count: number; total: number }>()
   for (const { data } of raw.sample.rows) {
     const area = String(data.area)
@@ -39,24 +39,10 @@ test('分组规则在数据、结论和发布计划中使用相同的分组口�
   }
   expect(expected.size).toBeGreaterThan(1)
   expect(raw.sampleCount).toBeGreaterThan(expected.size)
-  // Also exercise draft-only operation when Pi returns the unmodified rules.
   await page.route('**' + path + '/rule-optimization', route => route.fulfill({ json: { data: { fallback: { mode: 'original-drafts' } } } }))
-  const response = page.waitForResponse(r => r.url().endsWith(preview))
   await page.goto('/records/' + session.contentScope + path)
-  const { data } = await (await response).json()
-  expect(data.sampleKind).toBe('grouped')
-  expect(data.groupResult).toMatchObject({ sourceRowCount: raw.sampleCount, groupCount: expected.size })
-  const view = page.getByRole('region', { name: '规则预览数据' })
-  const table = view.getByRole('table')
-  await expect(table.getByRole('row')).toHaveCount(expected.size + 1)
-  for (const [area, { count, total }] of expected) {
-    expect(data.sample.rows).toContainEqual(expect.objectContaining({ data: { area, row_count: count, ticketCount_sum: String(total) } }))
-    const row = table.getByRole('row').filter({ has: page.getByRole('cell', { name: area, exact: true }) })
-    await expect(row.getByRole('cell')).toHaveText([area, String(count), String(total)])
-  }
-  await page.getByRole('navigation', { name: '规则效果预览内容' }).getByRole('button', { name: '结论' }).click()
-  const conclusions = page.getByRole('region', { name: '规则预览结论' })
-  for (const [area, { total }] of expected) await expect(conclusions.getByText(new RegExp(area + '.*合计：' + total))).toBeVisible()
+  await expect(page.getByText('规则仍待润色，暂无可展示的结论。')).toBeVisible()
+  await expect(page.getByRole('region', { name: '规则预览数据' })).toHaveCount(0)
   const checked = await admin('POST', path + '/execution-plan', {})
   expect(checked.datasets[0]).toMatchObject({ datasetId: 'daily', contract: 'group-aggregates-v1', group: {
     keys: [{ field: 'area' }], metrics: [{ field: 'ticketCount', op: 'sum' }],

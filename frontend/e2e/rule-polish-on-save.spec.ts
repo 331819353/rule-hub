@@ -64,7 +64,7 @@ async function openWithStoredPolish(page: Page, apiPath: string) {
 const stalePreview = { status: 400, json: { error: { code: 'INVALID_REQUEST', field: '/optimization',
   message: '润色结果与当前草稿或数据集范围不匹配', details: { reason: 'STALE_RULE_OPTIMIZATION' } } } }
 
-test('已保存的润色过期后，多个数据集自动共享一次刷新并保留当前页签', async ({ page, baseURL }) => {
+test('已保存的润色过期后，多个数据集自动共享一次结论刷新', async ({ page, baseURL }) => {
   const { base, fixture, rules, previewUrl } = await ruleFixture(page, baseURL!, '预览自动刷新验收', ['inventory', 'backup'])
   await openWithStoredPolish(page, base + rules)
   const rejected: string[] = []
@@ -93,11 +93,10 @@ test('已保存的润色过期后，多个数据集自动共享一次刷新并�
   })
   await page.goto('/records/' + fixture.tenantId + rules)
   await expect.poll(() => polishes).toBe(1)
-  await page.getByRole('navigation', { name: '规则效果预览内容' }).getByRole('button', { name: '结论' }).click()
   finishPolish()
   const conclusions = page.getByRole('region', { name: '规则预览结论' })
   for (const id of bothDatasets) await expect(conclusions.getByText('已更新 ' + id, { exact: true })).toBeVisible()
-  expect(rejected.sort()).toEqual(bothDatasets)
+  expect(rejected).toContain('inventory')
   expect(refreshed.sort()).toEqual(bothDatasets)
   expect(polishes).toBe(1)
   expect(saves).toBe(0)
@@ -117,27 +116,27 @@ test('刷新期间的未保存编辑优先，旧的润色结果不会覆盖预�
   })
   await page.route(previewUrl, route => {
     const { optimization, sampleOnly, drafts } = route.request().postDataJSON()
-    if (optimization) return route.fulfill(stalePreview)
-    expect(sampleOnly).toBe(true)
+    expect(optimization).toBeDefined()
+    expect(sampleOnly).toBeUndefined()
     submittedDrafts.push(drafts.logic[0].instruction)
-    return route.fallback()
+    return route.fulfill(stalePreview)
   })
   await page.goto('/records/' + fixture.tenantId + rules)
   await expect.poll(() => polishes).toBe(1)
   const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
   const edited = '当 amount 小于 2 时，标记为复核'
   await instruction.fill(edited)
-  await expect(page.getByRole('region', { name: '规则预览数据' })).toContainText('0 条样本')
+  await expect(page.getByRole('region', { name: '规则预览数据' })).toHaveCount(0)
   const response = page.waitForResponse('**' + rules + '/rule-optimization')
   finishPolish()
   await (await response).finished()
   await expect(instruction).toHaveValue(edited)
   await expect(page.getByText('旧规则的结果', { exact: true })).toHaveCount(0)
-  expect(submittedDrafts.at(-1)).toBe(edited)
+  expect(submittedDrafts).not.toContain(edited)
   expect(polishes).toBe(1)
 })
 
-test('替换结果仍过期时预览当前草稿，普通冲突会保留具体提示', async ({ page, baseURL }) => {
+test('替换结果仍过期时保留草稿，普通冲突会保留具体提示', async ({ page, baseURL }) => {
   const { base, fixture, rules, previewUrl } = await ruleFixture(page, baseURL!, '预览刷新边界验收')
   await openWithStoredPolish(page, base + rules)
   let conflict = false
@@ -158,8 +157,8 @@ test('替换结果仍过期时预览当前草稿，普通冲突会保留具体�
     return route.fallback()
   })
   await page.goto('/records/' + fixture.tenantId + rules)
-  await expect(page.getByText('使用当前草稿预览。', { exact: true })).toBeVisible()
-  await expect(page.getByRole('region', { name: '规则预览数据' })).toContainText('0 条样本')
+  await expect(page.getByText('当前草稿已保留，请在润色完成后查看综合结论。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: '规则预览数据' })).toHaveCount(0)
   expect(rejected).toBe(2)
   expect(polishes).toBe(1)
   conflict = true
@@ -194,8 +193,9 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
   const step = page.getByRole('listitem').filter({ hasText: optimization.logicCards[0].instruction }).first()
   await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
   await expect(step.getByText('绑定 库存样本')).toBeVisible()
-  await page.getByRole('navigation', { name: '规则效果预览内容' }).getByRole('button', { name: '结论' }).click()
   await expect(page.getByText('本次加工结果没有符合规则的结论。')).toBeVisible()
+  await expect(page.locator('.rule-flow-preview').getByRole('button', { name: '数据', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '规则预览结论' }).getByRole('table')).toHaveCount(0)
   await page.getByText('各数据集的加工规则与结论样式', { exact: true }).click()
   const scopedRules = page.locator('details').filter({ has: page.getByText('各数据集的加工规则与结论样式', { exact: true }) })
   const inventory = scopedRules.locator('section').filter({ has: page.getByRole('heading', { name: '库存样本', exact: true }) })
@@ -345,6 +345,6 @@ test('润色进度跟随实际阶段，可翻页回看，并在保存新修订�
   await send('data', { stage: 'planning' })
   await expect(progress).toContainText('1 / 1')
   await send('complete', { fallback: { mode: 'original-drafts' } })
-  await expect(page.getByText('使用当前草稿预览。', { exact: true })).toBeVisible()
+  await expect(page.getByText('当前草稿已保留，请在润色完成后查看综合结论。', { exact: true })).toBeVisible()
   await expect(progress).toBeHidden()
 })

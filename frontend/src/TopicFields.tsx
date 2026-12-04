@@ -41,7 +41,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path }: EditP
       <label className="check">
         <input type="checkbox" checked={config.dailyCacheEnabled === true} disabled={readOnly}
           aria-describedby={cacheHint} onChange={event => change({ ...config, dailyCacheEnabled: event.target.checked })} />
-        缓存当天的结论和数据
+        缓存当天的结论
       </label>
       <small id={cacheHint}>分析单元设计、规则优化、主题思路和检索条件相同时，复用结果至当天 23:59:59（UTC+8）。</small>
     </div>

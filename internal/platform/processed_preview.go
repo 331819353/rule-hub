@@ -9,11 +9,14 @@ import (
 	"rulehub/internal/engine"
 )
 
-// previewSceneRules returns the existing single-dataset editor response.
+// previewSceneRules exposes only conclusions for the rule editor.
 func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	result, err := s.cachedSceneDataset(rq, kind, scene, cfg, input)
 	if err != nil {
 		return nil, 0, err
+	}
+	if kind == ruleConfigurations {
+		result = result.conclusionProjection()
 	}
 	return result, 200, nil
 }
@@ -175,7 +178,7 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 		}
 		d := &inputs[i]
 		if value.Fallback != nil {
-			return body{"unitConclusion": nil, "fallback": value.Fallback}, 200, nil
+			return body{"unitConclusion": nil, "fallback": conclusionPreviewFallback(value.Fallback)}, 200, nil
 		}
 		if value.SampleKind != "processed" && value.SampleKind != "grouped" {
 			return nil, 0, invalid("生成结论前请先完成数据加工", "/optimization")

@@ -8,13 +8,13 @@ from typing import Annotated, Any, Literal
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from rulehub import RuleHub, RuleHubError, Topic
 
 Code = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Version = Annotated[int, Field(gt=0)]
-Output = Literal["rules", "data", "conclusions"]
+Output = Literal["rules", "conclusions"]
 
 client = RuleHub(os.environ["RULEHUB_URL"], os.environ["RULEHUB_API_KEY"], max_response_bytes=256 * 1024)
 server = MCPServer("rule-hub", instructions="Discover topics first and pass the advertised output-specific service version. "
@@ -32,14 +32,6 @@ def read_tool(function):
         except (URLError, TimeoutError) as error:
             raise ToolError("Rule Hub could not be reached before the request deadline") from error
     return server.tool(annotations=readonly)(call)
-
-
-class Page(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    limit: Annotated[int, Field(ge=1, le=200)] = 50
-    sectionCode: Code | None = None
-    datasetId: str | None = None
-    cursor: str | None = None
 
 
 @read_tool
@@ -73,25 +65,16 @@ def read_rule(topic_code: Code, service_version: Version, scene_code: Code, data
 
 
 @read_tool
-def query_output(topic_code: Code, output: Literal["data", "conclusions"], service_version: Version,
-                 params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None,
-                 page: Page | None = None) -> dict[str, Any]:
-    """Query authorized facts or conclusions. For raw detail supply page (1–200 rows) with any dataset and section.
-    For verified results use section_code and dataset_id to select a dataset.
-    The service checks all matching rows. This MCP tool accepts at most 256 KiB of response data."""
+def query_output(topic_code: Code, output: Literal["conclusions"], service_version: Version,
+                 params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None) -> dict[str, Any]:
+    """Read conclusions for the supplied search parameters and optional dataset or section."""
     topic = Topic(client, topic_code, {output: service_version})
     selection = {}
-    if page is not None:
-        if output != "data" or section_code or dataset_id:
-            raise ToolError("For detail use output=data and put sectionCode and datasetId inside page")
-        selection["page"] = page.model_dump(exclude_none=True)
-    else:
-        if section_code:
-            selection["sectionCode"] = section_code
-        if dataset_id:
-            selection["datasetId"] = dataset_id
+    if section_code:
+        selection["sectionCode"] = section_code
+    if dataset_id:
+        selection["datasetId"] = dataset_id
     return topic.query(output, params, **selection)
-
 
 @read_tool
 def get_execution(topic_code: Code, execution_id: Code) -> dict[str, Any]:

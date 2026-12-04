@@ -373,7 +373,7 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 			rq.transferInputGrants(kind, o, input.OwnerID)
 			o.OwnerID = input.OwnerID
 			if kind == "topics" {
-				for _, outputKind := range topicOutputKinds {
+				for _, outputKind := range managedTopicOutputKinds {
 					if output := rq.tenant.Resources[outputKind][code]; output != nil && output.ManagedTopic == code {
 						output.OwnerID = input.OwnerID
 					}

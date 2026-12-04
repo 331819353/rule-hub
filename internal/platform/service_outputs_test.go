@@ -55,33 +55,36 @@ func TestTopicOutputsDeriveServiceScopeFromPackages(t *testing.T) {
 		return release, outputs
 	}
 	release, outputs := prepare(topicOutputs{Rules: true, Conclusions: true, Data: true})
-	if len(outputs) != 3 {
-		t.Fatalf("expected three services, got %v", outputs)
+	if len(outputs) != 2 || outputs["data-services"] != nil {
+		t.Fatalf("expected only rule and conclusion services, got %v", outputs)
 	}
 	rules, err := configDecode[serviceConfig](outputs["rule-services"])
 	if err != nil || len(rules.Scenes) != 1 || !slices.Equal(rules.Scenes[0].Public, []string{"r-one", "r-two"}) {
 		t.Fatalf("expected only unique package dependencies, got %+v (%v)", rules, err)
 	}
-	for _, kind := range []string{"conclusion-services", "data-services"} {
-		service, err := configDecode[serviceConfig](outputs[kind])
-		if err != nil || len(service.Sections) != 1 || len(service.Sections[0].Datasets) != 2 {
-			t.Fatalf("expected both package datasets for %s, got %+v (%v)", kind, service, err)
-		}
-		for _, dataset := range service.Sections[0].Datasets {
-			if !slices.Equal(dataset.Fields, fields) {
-				t.Fatalf("expected package fields for %s, got %+v", kind, dataset)
-			}
+	conclusions, err := configDecode[serviceConfig](outputs["conclusion-services"])
+	if err != nil || len(conclusions.Sections) != 1 || len(conclusions.Sections[0].Datasets) != 2 {
+		t.Fatalf("expected both package datasets for the conclusion, got %+v (%v)", conclusions, err)
+	}
+	for _, dataset := range conclusions.Sections[0].Datasets {
+		if !slices.Equal(dataset.Fields, fields) {
+			t.Fatalf("expected package fields for the conclusion, got %+v", dataset)
 		}
 	}
 	topic := &object{Code: "summary", CurrentVersion: &release.Version, Config: json.RawMessage(`{"name":"Unpublished"}`),
 		Versions: map[int]*version{release.Version: release}}
 	tenant.Resources["topics"] = map[string]*object{topic.Code: topic}
+	previous := &version{Version: 1}
+	retired := &object{Code: topic.Code, ManagedTopic: topic.Code, CurrentVersion: &previous.Version, Versions: map[int]*version{1: previous}}
+	tenant.Resources["data-services"] = map[string]*object{topic.Code: retired}
 	applyTopicOutputs(tenant, topic.Code, release, outputs)
+	if retired.CurrentVersion != nil || retired.Versions[1] != previous {
+		t.Fatal("managed data output remained active or lost history")
+	}
 	doc, err := server.buildTopicAPIDocument(tenant, topic)
-	if err != nil || doc.Name != "Summary" || len(doc.Operations) != 4 || doc.Operations[1].Sections[0].Code != "one" ||
+	if err != nil || doc.Name != "Summary" || len(doc.Operations) != 3 || doc.Operations[1].Sections[0].Code != "one" ||
 		doc.Operations[2].Path != "/api/v1/topics/summary/conclusions" ||
-		doc.Operations[3].Path != "/api/v1/topics/summary/data" ||
-		len(doc.Operations[3].Sections[0].Datasets) != 2 {
+		len(doc.Operations[2].Sections[0].Datasets) != 2 {
 		t.Fatalf("document must describe the published output contracts: %+v (%v)", doc, err)
 	}
 	explicit := []string{"r-one", "r-two", "r-explicit"}
@@ -201,5 +204,18 @@ func TestConclusionSelectionsRequireVerifiedEvidenceForEveryDataset(t *testing.T
 	summary := dataset["conclusions"].([]body)[0]["summary"]
 	if summary != "净收入为 206130.84，预算差额为 -17981.16，预算为零，达成率不适用。" || dataset["groups"] != nil {
 		t.Fatalf("wrong conclusion values or leaked full dataset: %v", summary)
+	}
+}
+
+// Retired data routes reject both legacy and topic-based callers before querying sources.
+func TestDataOutputRoutesAreUnavailable(t *testing.T) {
+	for _, path := range []string{"/api/v1/data-services/stock/topics/stock/data", "/api/v1/topics/stock/data", "/api/v1/topics/stock/data/parameters"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "http://localhost"+path, nil)
+		r.Header.Set("X-API-Key", "rh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		new(Server).ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s: expected 404, got %d", path, w.Code)
+		}
 	}
 }

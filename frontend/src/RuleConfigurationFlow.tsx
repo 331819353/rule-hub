@@ -2,8 +2,8 @@ import { ChevronDown } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { adminPreviewStream, arrayValue, textValue, type JsonObject, type SourceTable } from './api'
 import { published } from './ConfigFields'
-import { DatasetRulePreview, UnitRuleConclusion, type RulePreviewView } from './EffectResult'
-import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery } from './previewProcessing'
+import { DatasetRulePreview, UnitRuleConclusion } from './EffectResult'
+import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { RulePolishActivity, type PolishActivity } from './RulePolishActivity'
 import { SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
@@ -165,15 +165,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   actions?: ReactNode
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
-  // The stored revision the server answered with "keep the drafts" for.
-  const fallbackRevision = useRef<number | undefined>(undefined)
   // A stored draft is polished at most once per opened revision, so re-renders
   // while the request runs or after its result arrives cannot start it again.
   const autoPolished = useRef(false)
   const previewRecovery = useRef<(PolishScope & { rejected: Optimization }) | undefined>(undefined)
   const activePolish = useRef<AbortController | undefined>(undefined)
   const [previewCollapsed, setPreviewCollapsed] = useState(false)
-  const [previewView, setPreviewView] = useState<RulePreviewView>('data')
   const previewId = useId()
   // Process this editor's datasets in display order. Cancelled revisions release
   // their place in the queue before a new preview or conclusion begins.
@@ -215,23 +212,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   ])
   const conflictedIds = new Set(optimization?.conflicts.flatMap(conflict => conflict.sourceRuleIds))
   const conflictedRules = active.filter(rule => conflictedIds.has(textValue(rule.ruleId)))
-  // A fallback answer is remembered for this revision: it means the server keeps
-  // the drafts as written, which stays true while the rules are edited.
-  if (canPreview && optimizationResult?.revision === draftRevision && optimizationResult.status === 'fallback') {
-    fallbackRevision.current = draftRevision
-  }
   const settled = canPreview && optimizationResult &&
     optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey ? optimizationResult : undefined
-  const fallbackSeen = { current: fallbackRevision.current === draftRevision }
   const usingDrafts = !optimization && settled?.status === 'fallback'
-  const optimizationUnavailable = settled?.status === 'error' && previewProcessingFailed(settled.error)
-  // Edited rules can be sampled directly, including while a previous snapshot
-  // is being refreshed. Only a save requests new polished cards for those edits.
-  const draftsPreviewable = stalePolish || fallbackSeen.current || draftsEdited
-  const readyForPreview = !active.length ||
-    (complete && (optimization || usingDrafts || optimizationUnavailable || draftsPreviewable))
-  const previewInput = canPreview && readyForPreview && !missingScope
-    ? JSON.stringify({ draftRevision, drafts, ...(optimization ? { optimization } : { sampleOnly: true }) }) : undefined
+  const previewInput = canPreview && complete && optimization && !missingScope
+    ? JSON.stringify({ draftRevision, drafts, optimization }) : undefined
   // Polishing needs a stored draft: the unsaved editor form has no revision the
   // server accepts, so edits are polished only when the save button stores them.
   const polishable = canPreview && !readOnly && complete && !missingScope && draftRevision > 0
@@ -284,7 +269,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   }, [path, csrf, change])
 
   // All dataset previews share one repair for this draft. Discard only the
-  // rejected cards. If the replacement also fails, preview the original rules.
+  // rejected cards. If the replacement also fails, retain the original rules for editing.
   const refreshStaleOptimization = useCallback(() => {
     if (!polishable || !optimization) return false
     const current = ruleSnapshot.current
@@ -371,7 +356,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         ? optimization.conflicts.length ? <Badge tone="warning">待处理冲突</Badge> : <Badge tone="success">已润色</Badge>
         : usingDrafts ? <Badge tone="warning">保留原草稿</Badge> : undefined}>
         {settled?.status === 'running' && <RulePolishActivity key={settled.revision} pages={settled.pages} running />}
-        {usingDrafts && <Guidance><p role="status">使用当前草稿预览。</p></Guidance>}
+        {usingDrafts && <Guidance><p role="status">当前草稿已保留，请在润色完成后查看综合结论。</p></Guidance>}
         {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
           fallback="本次润色暂未生成，当前规则草稿已保留。" />}
         {optimization ? <>
@@ -408,13 +393,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {previewCollapsed ? '展开预览' : '收起预览'}<ChevronDown size={16} aria-hidden="true" />
       </Button>}>
         <div id={previewId} hidden={previewCollapsed}>
-          <div className="topic-results-header">
-            <nav className="topic-result-tabs" aria-label="规则效果预览内容">
-              <Button aria-pressed={previewView === 'data'} onClick={() => setPreviewView('data')}>数据</Button>
-              <Button aria-pressed={previewView === 'conclusions'} onClick={() => setPreviewView('conclusions')}>结论</Button>
-            </nav>
-          </div>
-          {previewView === 'conclusions' && optimization && datasets.length > 0 &&
+          {optimization && datasets.length > 0 &&
             <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
           {!canPreview ? <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>
             : !datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
@@ -422,8 +401,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
             : !previewInput && settled?.status === 'running' && previewRecovery.current?.revision === draftRevision &&
               previewRecovery.current.rules === draftKey ? <Loading label="正在按当前草稿刷新效果预览" />
-            : !previewInput ? <Empty>{!complete ? '请先补全已启用的规则草稿。' : '正在准备规则预览。'}</Empty>
-            : <div className="rule-preview-datasets spaced" role="region" aria-label={previewView === 'data' ? '规则预览数据' : '规则预览结论'}>{datasets.map(dataset => {
+            : !previewInput ? <Empty>{!active.length ? '添加规则后可预览结论。'
+              : !complete ? '请先补全已启用的规则草稿。'
+              : draftsEdited || stalePolish ? '保存草稿并完成润色后可预览结论。'
+              : usingDrafts ? '规则仍待润色，暂无可展示的结论。' : '正在准备规则预览。'}</Empty>
+            : <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">{datasets.map(dataset => {
               const name = datasetNames.get(dataset.datasetId) ?? dataset.datasetId
               const hasConflict = conflictedRules.some(rule => appliesToDataset(rule as RuleDatasetScope, dataset.datasetId))
               return <section key={dataset.datasetId}>
@@ -431,12 +413,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 {!dataset.tableId ? <Empty>此数据集还没有配置结果表。</Empty>
                   : hasConflict ? <Empty>解决适用于此数据集的规则冲突后，预览将自动渲染。</Empty>
                   : <DatasetRulePreview key={draftRevision} path={path + '/rule-application-preview'} csrf={csrf} input={previewInput}
-                    datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name} view={previewView}
+                    datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name}
                     onStaleOptimization={refreshStaleOptimization} enqueue={enqueuePreview} />}
               </section>
             })}
               {optimization && conflictedRules.length === 0 && datasets.every(dataset => dataset.tableId) &&
-                <UnitRuleConclusion path={path} csrf={csrf} input={previewInput} active={previewView === 'conclusions'}
+                <UnitRuleConclusion path={path} csrf={csrf} input={previewInput}
                   enqueue={enqueuePreview} />}
             </div>}
         </div>

@@ -19,7 +19,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(401)
             return
         if self.path == "/api/v1/topics":
-            payload = {"items": [{"topicCode": "stock", "outputs": {"data": 3}}]}
+            payload = {"items": [{"topicCode": "stock", "outputs": {"conclusions": 3}}]}
         elif self.path == "/api/v1/topics/stock/executions/run_1":
             payload = {"result": {"executionId": "run_1", "serviceVersion": 3}}
         else:
@@ -28,7 +28,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.reply(payload)
 
     def do_POST(self):
-        if self.headers.get("X-API-Key") != self.token or self.path != "/api/v1/topics/stock/data?serviceVersion=3":
+        if self.headers.get("X-API-Key") != self.token or self.path != "/api/v1/topics/stock/conclusions?serviceVersion=3":
             self.send_error(403)
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -62,8 +62,8 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                                                                          "read_rule", "query_output", "get_execution"})
                     self.assertTrue(all(tool.annotations.read_only_hint for tool in available))
                     listing = await client.call_tool("discover_topics")
-                    self.assertEqual(listing.structured_content["items"][0]["outputs"], {"data": 3})
-                    args = {"topic_code": "stock", "output": "data", "service_version": 3, "params": {"day": 1}}
+                    self.assertEqual(listing.structured_content["items"][0]["outputs"], {"conclusions": 3})
+                    args = {"topic_code": "stock", "output": "conclusions", "service_version": 3, "params": {"day": 1}}
                     response = await client.call_tool("query_output", args)
                     self.assertEqual(response.structured_content["params"], {"day": 1})
                     replay = await client.call_tool("get_execution", {"topic_code": "stock", "execution_id": "run_1"})

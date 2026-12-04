@@ -48,7 +48,7 @@ GET /api/v1/examples/orders?category=a,b,c&region=east,west&status=open&minAmoun
 | 调用方 | 路径前缀 | 认证与成功响应 |
 | --- | --- | --- |
 | React 管理台 | `/api/v1/admin`。租户业务使用 `/api/v1/admin/tenants/{tenantId}` | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`。OIDC 重定向与助手流使用专门约定 |
-| 外部服务调用方 | `/api/v1/rule-services`、`/api/v1/conclusion-services`、`/api/v1/data-services` | `Authorization: Bearer <access_token>`，访问令牌由平台签发。成功返回 `200`，业务字段平铺并携带 `requestId` 和 `serviceVersion` |
+| 外部服务调用方 | `/api/v1/rule-services`、`/api/v1/conclusion-services` | `Authorization: Bearer <access_token>`，访问令牌由平台签发。成功返回 `200`，业务字段平铺并携带 `requestId` 和 `serviceVersion` |
 | Go 与 Pi Agent | `/internal/v1/assistant` | 服务网络内的服务身份认证，按请求使用 JSON 或 SSE |
 
 JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
@@ -410,7 +410,7 @@ X-CSRF-Token: <session-token>
 | `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
 | `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键。显式选中的参数在所有引用单元均无绑定时，主题校验返回错误 |
-| `outputs` | `rules`、`conclusions` 和 `data` 分别启用规则、结论和数据输出。规则范围根据已发布校验包的脚本依赖生成。结论和数据使用各单元校验包要求的字段。已有显式 `ruleSections` 继续使用其规则公开范围 |
+| `outputs` | `rules` 和 `conclusions` 分别启用规则和结论输出。规则范围根据已发布校验包的脚本依赖生成。结论使用各单元校验包要求的字段。已有显式 `ruleSections` 继续使用其规则公开范围 |
 
 检索字段映射包含 `sectionCode`、`datasetId`、`fieldId`、`operator` 和 `transform`。一个参数可以映射多个数据集。条件与对应数据集的既有范围条件合并。日期支持按 `YYYYMMDD`、`YYYY-MM-DD` 或 `YYYY/MM/DD` 接收，映射时可使用这三种格式匹配文本字段，或用 `dateAsInteger` 匹配整数、`identity` 匹配日期、`dayTimestamp` 按自然日匹配时间戳。`dayTimestamp` 默认使用 `Asia/Shanghai`，历史版本显式保存的时区继续用于计算边界。统一文本参数在文本字段上支持等于、不等于、属于清单和不属于清单。
 
@@ -446,7 +446,7 @@ X-CSRF-Token: <session-token>
 
 草稿只写「所有指标」时，按可见数值列执行默认汇总。历史润色卡片已有的统计绑定仍可用于加工。显式写在草稿中的聚合方式优先。草稿效果预览在本次取样范围内分组，`sampleKind` 为 `grouped`，`groupResult` 含来源行数、参与分组的行数和分组数。已发布数据服务先合并所有授权数据页的分组再返回 `records[].data`，结论服务在 `conclusions[].evidence` 返回同一组指标。
 
-规则效果预览仍接受历史润色卡片中按字段推断且符合来源草稿约束的适用范围。润色结果与提交的草稿或数据集范围不匹配时，接口返回 HTTP 400，`error.field` 为 `/optimization`，`error.details.reason` 为 `STALE_RULE_OPTIMIZATION`。管理台会为当前草稿自动重新润色一次，各数据集共用这次结果。如果新结果仍然过期，管理台改用当前草稿刷新预览。规则冲突仍按数据集提示。
+规则效果预览仍接受历史润色卡片中按字段推断且符合来源草稿约束的适用范围。润色结果与提交的草稿或数据集范围不匹配时，接口返回 HTTP 400，`error.field` 为 `/optimization`，`error.details.reason` 为 `STALE_RULE_OPTIMIZATION`。管理台会为当前草稿自动重新润色一次，各数据集共用这次结果。如果新结果仍然过期，管理台保留草稿并提示等待有效的润色结果。规则冲突仍按数据集提示。规则配置的预览响应提供结论、统计摘要和状态，分析单元的源数据预览继续返回授权行。
 
 新建规则配置页另使用两个场景级接口，均需要当前场景编辑权限及有效的草稿修订。
 
@@ -468,7 +468,7 @@ X-CSRF-Token: <session-token>
 
 规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次规则和适用范围配置后推送 `requested` 记录。后续记录随 Pi 的模型响应、计划登记、候选校验、修正、复核和重试即时发送，例如 `{"type":"data","data":{"stage":"planning","message":"第 1 轮模型响应已收到 7 个片段。","timestamp":"2026-12-04T01:00:00Z","modelAttempt":1}}`。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录更新同一次模型调用的进度，只有收到新片段才更新计数。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 
-主题管理页可发送 `Accept: application/x-ndjson` 提前读取数据。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices,otherData}}`，其中 Oracle 数据已通过复算和权限复查。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
+主题管理页可发送 `Accept: application/x-ndjson` 跟踪结论生成。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices}}`，其中可包含经权限复查的 Oracle 复算结论。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
 
 规则润色和效果预览会在当前请求时限内自动重试可恢复的处理问题。规则润色可返回 `{fallback:{mode:"original-drafts",message},drafts}`，表示原稿已保留且仍待核查。此时请求规则预览时可提交 `sampleOnly: true` 查看授权样本。预览可返回 `fallback.mode: "sample-only"` 或 `"oracle-only"`，分别表示可查看授权样本或 Oracle 核对数据。使用 Oracle 独立汇总时 `verification` 可省略 `scriptSha256`。这些预览结果不会保存成已经应用规则的效果卡片。
 
@@ -506,6 +506,9 @@ Oracle 预实差复算适用于登记并展示统计日期或月份、渠道名�
 ```
 
 ## 对外服务接口
+
+对外提供规则和结论。原主题 `/data` 和 `/data/parameters` 路由及 `/api/v1/data-services/` 下的旧数据服务已停用，历史配置和发布记录可用于管理审计。
+
 
 Go 按平台访问令牌的 SHA-256 摘要查找令牌及其 `callerId` 和所属租户。令牌缺失、无效、过期或已撤销时返回 `401 UNAUTHENTICATED`。令牌有效时复查当前调用方、租户、服务和版本授权，再检查当前真实数据准入与调用方表级数据授权。调用方已停用、租户已冻结或授权不足时返回 `403 FORBIDDEN`。实际执行涉及真实数据时，临时租户的 `details.reason` 为 `FORMAL_TENANT_REQUIRED`，正式租户的数据集未准入或批准已撤回时为 `DATA_ADMISSION_REQUIRED`。公共错误省略准入目录和记录的内部标识。[真实数据准入](#真实数据准入)
 
@@ -614,20 +617,19 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 首期样式对象支持 `highlight`，可选值为 `info`、`warning` 和 `critical`。样式随数据返回供调用方渲染。
 
-### 查询处理后数据与分析结论
+### 查询分析结论
 
 | 输出 | 路径 | 返回 |
 | --- | --- | --- |
-| 处理后数据 | `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/data` | 数据处理 Skill 将已校验的分组转为 `records`，包含期间、渠道、净收入、预算、差额和达成率。金额和百分比为定点十进制字符串，计量单位在 `units` 声明 |
 | 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 预算模板按单元设计生成含 `kind`、`summary` 和 `evidence` 的结论，可按主题设计合成 `topicConclusion`。逐行规则返回各行的证据和判定 |
 
-发送 `{params,sectionCode?}`。两类服务独立发布和订阅，共用所绑定的校验包。发布时固定 `dataSkill`，结论服务也固定 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织校验记录的展示顺序并更新 `views`。结论服务先按各单元设计生成单元结论，再以这些结论和本次已复算数据作为依据，按主题设计重新组织内容和形式。
+发送 `{params,sectionCode?}`。结论服务使用发布版本的校验包和 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织校验记录的展示顺序并更新 `views`。结论服务先按各单元设计生成单元结论，再以这些结论和本次已复算数据作为依据，按主题设计重新组织内容和形式。
 
 成功响应包含 `outputType`、`skills`、`serviceVersion`、`topicVersion`、`complete`、`sourceRowCount`、`queriedAt` 和 `sections`。章节包含实际 `ruleVersion` 和 `analysisUnitVersion`。逐行规则返回 `planSha256`，预算模板返回 `scriptSha256`。服务分批处理获准组织中满足查询条件的全部记录，跨章节和数据集累计来源行数。原生规则或文本规则剔除的行计入来源行数。只有读完来源并完成规则校验和权限复核才返回 `complete: true`。源端返回错误、读数超时或权限失效时整次查询失败。无匹配记录时返回空结果及 `verification: "no_data"`。
 
 逐行结果按登记的稳定键排列。预算模板在每一批按源键与 Oracle 核对，在整个数据集上累计金额和条数后计算达成率、排名和趋势。一次请求返回完整 JSON，大量逐行证据需要相应的传输与结果存储空间。同步和异步请求使用相同的完整校验规则。多个数据集分别读取其查询时可见的数据。
 
-有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。预览支持在同一结果内切换结论与数据。结构化样式规则命中的样本在「分析结论」中按原有行或单元格高亮展示。
+有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。规则配置和分析主题的效果预览展示结论及其样式。分析单元的效果预览继续展示授权样本。
 
 预算模板启用达标配色时，单元结论可附 `summaryParts`，各片段含 `text`，可附 `tone`、`field` 和 `evidenceId`。主题结论可附 `styledText`，其键为指向报告正文的 JSON Pointer，例如 `/sections/0/items/0` 或 `/sections/0/rows/2/1`，值为同形片段数组。片段文本按顺序拼接即原文。配色来自已核对的差额、达标状态或有定义的达成率，差额为负时为 `below`（红），达到或超过预算时为 `met`（绿）。预算为零时达成率无配色。调用方可直接读取 `summary` 和主题正文字符串。
 
@@ -635,9 +637,9 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 主题管理的结论和数据服务支持 `GET /api/v1/{serviceKind}/{topicCode}/topics/{topicCode}/parameters` 读取该版本的参数名称、描述、类型、是否必填及日期格式。规则服务在 `GET /api/v1/rule-services/{topicCode}/scenes` 返回同样的参数定义，规则详情以列表返回的主题单元标识调用，并在 `searchBindings` 返回已授权的数据集映射。
 
-历史合并接口 `/results` 可由迁移后的历史授权读取。调用方需要同时拥有对应的数据和结论订阅。校验数据的新订阅使用 `/data`，历史明细查询契约见下文。
+历史明细查询契约仅供历史记录参考。
 
-### 按分析主题查询数据
+### 历史数据服务契约（已停用）
 
 `POST /api/v1/data-services/{serviceCode}/topics/{topicCode}/query`
 
@@ -788,7 +790,7 @@ except RuleHubError as exc:
     print(exc.status, exc.code, exc.request_id)
 ```
 
-对于耗时的数据或结论查询，请求头 `Prefer: respond-async` 将返回 HTTP 202 和任务状态的 `Location`。SDK 的 `topic.query("data", params={}, respond_async=True)` 返回任务，重试同一次提交时可复用 `idempotency_key`。使用 `topic.job(job["jobId"])` 读取状态。状态为 `queued`、`running`、`succeeded` 或 `failed`。成功后用 `executionId` 重取结果。
+对于耗时的结论查询，请求头 `Prefer: respond-async` 将返回 HTTP 202 和任务状态的 `Location`。SDK 的 `topic.query("conclusions", params={}, respond_async=True)` 返回任务，重试同一次提交时可复用 `idempotency_key`。使用 `topic.job(job["jobId"])` 读取状态。状态为 `queued`、`running`、`succeeded` 或 `failed`。成功后用 `executionId` 重取结果。
 
 执行回执的 `releaseEvidence.inputSha256` 标识此次调用的主题、服务、操作、实际执行版本和请求参数。同一版本和相同参数的同步、异步调用得到相同摘要。`sourceDataPolicy: queryTime` 表示执行读取当时的业务数据。`sourceDataPolicy: dailyCache` 表示复用了当天的结果，`queriedAt` 保留原查询时间。每次成功调用均有独立的执行 ID，按该 ID 重取可获得当时保存的结果。
 

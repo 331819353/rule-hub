@@ -43,18 +43,46 @@ func (card *ruleEffectCard) explainPlan(plan *datasetExecutionPlan) {
 type ruleEffectResult struct {
 	ruleEffectCard
 	contribution *previewGroupContribution
-	Sample       body                `json:"sample"`
+	Sample       body                `json:"sample,omitempty"`
 	SampleKind   string              `json:"sampleKind"`
 	RowResult    *rowPreviewResult   `json:"rowResult,omitempty"`
 	GroupResult  *groupCounts        `json:"groupResult,omitempty"`
 	Fallback     *processingFallback `json:"fallback,omitempty"`
 }
 
+// conclusionProjection removes the sample and row decisions at the response boundary.
+func (r ruleEffectResult) conclusionProjection() ruleEffectResult {
+	r.Sample = nil
+	r.Preview = previewConclusions(r.Preview)
+	if r.RowResult != nil {
+		counts := *r.RowResult
+		counts.Conclusions = nil
+		r.RowResult = &counts
+	}
+	r.Fallback = conclusionPreviewFallback(r.Fallback)
+	return r
+}
+
+// previewConclusions copies verified conclusions without exposing the full group table.
+func previewConclusions(preview *ruleAgentPreview) *ruleAgentPreview {
+	if preview == nil || preview.Verification == nil {
+		return preview
+	}
+	value := *preview
+	verification := *preview.Verification
+	verification.Datasets = slices.Clone(verification.Datasets)
+	for i := range verification.Datasets {
+		verification.Datasets[i].Groups = nil
+	}
+	value.Verification = &verification
+	return &value
+}
+
 type rowPreviewResult struct {
 	SourceRowCount  int    `json:"sourceRowCount"`
 	ResultRowCount  int    `json:"resultRowCount"`
 	DroppedRowCount int    `json:"droppedRowCount"`
-	Conclusions     []body `json:"conclusions"`
+	Conclusions     []body `json:"conclusions,omitempty"`
 }
 
 type sceneEffectCardKey struct {
@@ -254,6 +282,9 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 			if err != nil {
 				return nil, 0, err
 			}
+		}
+		if kind == ruleConfigurations && card != nil {
+			card.Preview = previewConclusions(card.Preview)
 		}
 		cards = append(cards, body{"name": name, "card": card, "datasetId": dataset.DatasetID, "refreshable": refreshable})
 	}

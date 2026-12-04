@@ -297,7 +297,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, status, data)
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/data-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
+	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
 		data, err := s.external(rq)
 		if err != nil {
 			rq.fail(err)

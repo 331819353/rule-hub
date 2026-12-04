@@ -17,7 +17,7 @@ const budgetResponse = {
   }] } },
 }
 
-test('规则效果的数据与结论使用同一份样本，保留预算、空结果及失败状态', async ({ page, baseURL }) => {
+test('规则效果仅展示结论，并保留预算、空结果及失败状态', async ({ page, baseURL }) => {
   const fixture = JSON.parse(process.env.RULEHUB_E2E_DATA!) as {
     tenantId: string; tableId: string; fields: Record<string, string>
   }
@@ -58,15 +58,7 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
       expect(result.fallback).toBeUndefined()
       expect(result.notices).toContain('库存 · 无匹配库存在当前数据范围和筛选条件下没有匹配记录。')
       expect(result.notices).toContain('主题输入不完整，本次未合成主题结论。')
-      expect(result.otherData).toHaveLength(datasets.length)
-      expect(result.otherData[0]).toMatchObject({
-        sectionCode: 'stock', title: '库存', datasetId: 'empty', name: '无匹配库存', rows: [],
-      })
-      expect(result.otherData[0].columns).toMatchObject([{ label: '货号', field: 'id' }])
-      if (mixed) {
-        expect(result.otherData[1]).toMatchObject({ datasetId: 'inventory', name: '有货库存' })
-        expect(result.otherData[1].rows).toHaveLength(4)
-      }
+      expect(result.otherData).toBeUndefined()
     }
   })
   const unit = await admin('POST', '/scenes', { config: {
@@ -126,9 +118,7 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
   expect(noRows).toMatchObject({ sampleCount: 0, preview: null })
   expect(allDropped).toMatchObject({ sampleCount: 0, rowResult: { sourceRowCount: 4, resultRowCount: 0, droppedRowCount: 4 } })
   const card = page.locator('.rule-flow-preview')
-  const controls = card.getByLabel('规则效果预览内容', { exact: true })
-  const dataButton = controls.getByRole('button', { name: '数据', exact: true })
-  const conclusionButton = controls.getByRole('button', { name: '结论', exact: true })
+  await expect(card.getByRole('button', { name: '数据', exact: true })).toHaveCount(0)
   const section = (name: string) => card.locator('.rule-preview-datasets > section').filter({
     has: page.getByRole('heading', { name, exact: true, level: 3 }),
   })
@@ -140,31 +130,12 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
   const budget = section('渠道预算')
   const writtenBudget = budget.getByRole('listitem').filter({ hasText: budgetConclusion })
   const summary = '本次样本 4 条，保留 4 条，剔除 0 条。'
-  const verdicts = [[12000, '未命中'], [12001, '复核'], [12002, '无法判定'], [12004, '未命中']] as const
   const expectedDatasets = ['budget', 'dropped', 'empty', 'inventory', 'missing_default', 'sample']
-  await expect(dataButton).toHaveAttribute('aria-pressed', 'true')
-  const table = inventory.getByRole('table')
-  await expect(inventory.getByText('规则处理后的样本')).toBeVisible()
-  await expect(table.getByRole('columnheader', { name: '规则判定' })).toBeVisible()
-  await expect(table.getByRole('row')).toHaveCount(5)
-  for (const [id, label] of verdicts) {
-    const row = table.getByRole('row').filter({ has: page.getByRole('cell', { name: String(id), exact: true }) })
-    await expect(row.getByRole('cell', { name: '库存复核 · ' + label })).toBeVisible()
-  }
-  await expect(inventory.getByText(summary, { exact: true })).toBeHidden()
-  await expect(sample.getByRole('table').getByRole('row')).toHaveCount(5)
-  await expect(sample.getByText('规则处理后的样本')).toBeVisible()
-  await expect(empty.getByText('当前参数下没有匹配数据。')).toBeVisible()
-  await expect(dropped.getByText('本次样本经规则处理后没有保留记录。')).toBeVisible()
-  await expect(missing.getByText(error.message, { exact: true })).toBeVisible()
-  const totals = budget.getByRole('table', { name: '预算达成总览' })
-  await expect(totals.getByRole('cell', { name: '80.00%' })).toBeVisible()
-  await expect(writtenBudget).toBeHidden()
   expect([...requests].sort()).toEqual(expectedDatasets)
-
-  await conclusionButton.click()
-  await expect(conclusionButton).toHaveAttribute('aria-pressed', 'true')
-  await expect(table).toBeHidden()
+  for (const result of [calculated, unprocessed, noRows, allDropped]) expect(result.sample).toBeUndefined()
+  const table = inventory.getByRole('table')
+  const totals = budget.getByRole('table', { name: '预算达成总览' })
+  await expect(table).toHaveCount(0)
   await expect(inventory.getByText(summary, { exact: true })).toBeVisible()
   for (const line of ['复核：1 条', '无法判定：1 条', '未命中：2 条']) {
     await expect(inventory.getByText('保留行中，库存复核 · ' + line, { exact: true })).toBeVisible()
@@ -179,8 +150,5 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
   await expect(dropped.getByText('本次样本 4 条，保留 0 条，剔除 4 条。')).toBeVisible()
   await expect(missing.getByText(error.message, { exact: true })).toBeVisible()
 
-  await dataButton.click()
-  await expect(table.getByRole('row')).toHaveCount(5)
-  await expect(totals.getByRole('cell', { name: '80.00%' })).toBeVisible()
   expect([...requests].sort()).toEqual(expectedDatasets)
 })

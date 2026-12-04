@@ -111,9 +111,6 @@ func (s *Server) assistantPageFacts(rq *request, page assistantPage, revision *i
 			if settings.Rules {
 				enabled = append(enabled, "规则")
 			}
-			if settings.Data {
-				enabled = append(enabled, "数据")
-			}
 			if settings.Conclusions {
 				enabled = append(enabled, "结论")
 			}
