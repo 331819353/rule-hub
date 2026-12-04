@@ -3,7 +3,6 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"time"
 
 	"rulehub/internal/engine"
@@ -160,7 +159,8 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(datasets))))
+	defer requestDeadline(rq, datasetAuthoringBudget(len(datasets)))()
+	ctx = rq.r.Context()
 	originalScope := s.previewGrantScope(rq, datasets)
 	joint := map[string]*combinedGroup{}
 	for i, ds := range datasets {

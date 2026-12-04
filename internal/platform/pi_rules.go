@@ -37,6 +37,23 @@ func datasetAuthoringBudget(n int) time.Duration {
 }
 
 const piRetryDelay = 300 * time.Millisecond
+
+// requestResponseMargin is kept between the request context deadline and the
+// response write deadline so a timed-out request can still send its error.
+const requestResponseMargin = 3 * time.Second
+
+// requestDeadline sets the response write deadline and gives the request
+// context a deadline just before it, so Pi retries can see how much time the
+// request has left instead of running into a closed connection. The returned
+// function releases the deadline's timer.
+func requestDeadline(rq *request, budget time.Duration) context.CancelFunc {
+	deadline := time.Now().Add(budget)
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(deadline)
+	ctx, cancel := context.WithDeadline(rq.r.Context(), deadline.Add(-requestResponseMargin))
+	rq.r = rq.r.WithContext(ctx)
+	return cancel
+}
+
 const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 
 type piRequestIDKey struct{}
@@ -91,14 +108,10 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	if len(encoded) > limit {
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
-	budget := piCallBudget
-	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "generate-analysis", "repair-analysis", "processed-conclusion"}, operation) {
-		// Drafting, repairing evidence references, and reviewing the final
-		// report share the remaining budget of the enclosing preview or query.
-		budget = piTopicReportBudget
-	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	// Each attempt gets the operation's full budget, clipped by the enclosing
+	// request's own deadline. A retry starts only while the request has at
+	// least half a budget left, because a model run rarely finishes in less.
+	budget := piOperationBudget(operation)
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	const attempts = 2
@@ -110,7 +123,9 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 			}
 		}
 		started := time.Now()
-		err = client.runOnce(ctx, requestID, operation, feedback, encoded, output, activity)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
+		err = client.runOnce(attemptCtx, requestID, operation, feedback, encoded, output, activity)
+		cancelAttempt()
 		if timing != nil {
 			timing.recordPi(operation, time.Since(started))
 		}
@@ -128,9 +143,9 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		var failure *problem
 		if errors.As(err, &failure) {
 			slog.WarnContext(ctx, "rule processing attempt failed", "request_id", requestID, "operation", operation,
-				"attempt", attempt, "code", failure.Code, "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
+				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
-		if attempt == attempts || (validationFeedback == "" && !retryablePiFailure(err)) || !waitPiRetry(ctx) {
+		if attempt == attempts || (validationFeedback == "" && !retryablePiFailure(err)) || !waitPiRetry(ctx, budget/2) {
 			break
 		}
 		feedback = validationFeedback
@@ -162,8 +177,21 @@ func piValidationFeedback(operation string, err error) string {
 	}
 }
 
-func waitPiRetry(ctx context.Context) bool {
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 5*time.Second+piRetryDelay {
+// piOperationBudget is the time one Pi attempt may take. Drafting, repairing
+// evidence references and reviewing a report need the longer budget. It is a
+// variable so tests can shorten it.
+var piOperationBudget = func(operation string) time.Duration {
+	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "generate-analysis", "repair-analysis", "processed-conclusion"}, operation) {
+		return piTopicReportBudget
+	}
+	return piCallBudget
+}
+
+// waitPiRetry pauses before a retry. It refuses when the request has been
+// cancelled or has less than minWindow left, so a retry that cannot finish
+// is not started and the first failure is reported at once.
+func waitPiRetry(ctx context.Context, minWindow time.Duration) bool {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minWindow+piRetryDelay {
 		return false
 	}
 	timer := time.NewTimer(piRetryDelay)
@@ -232,9 +260,9 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		var failure struct{ Error string }
+		var failure struct{ Error, Reason string }
 		_ = json.NewDecoder(io.LimitReader(response.Body, 2048)).Decode(&failure)
-		return piResponseFailure(response.StatusCode, failure.Error)
+		return piResponseFailure(response.StatusCode, failure.Error, failure.Reason)
 	}
 	var result []byte
 	limit := piOutputLimit
@@ -459,6 +487,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	}
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
+		defer requestDeadline(rq, piTopicReportBudget+5*time.Second)()
 		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
 	}
@@ -470,7 +499,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if operation == "rule-conclusion-preview" {
 		return s.previewUnitConclusion(rq, kind, scene, cfg, input)
 	}
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(1)))
+	defer requestDeadline(rq, datasetAuthoringBudget(1))()
 	return s.previewSceneRules(rq, kind, scene, cfg, input)
 }
 

@@ -7,7 +7,7 @@ import { type Model } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { arr, obj, str } from '@earendil-works/pi-schema'
 import {
-  CandidateValidationError, CandidateValidationLimitError, ModelProviderRejectedError,
+  CandidateValidationError, CandidateValidationLimitError, ModelProviderRejectedError, WorkflowIncompleteError,
   maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity,
 } from './agent-workflow.js'
 import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
@@ -602,8 +602,10 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     finishAgentRun(response, 200, result)
   } catch (error) {
     if (response.destroyed) return
+    // reason tells the platform why the run ended without a result; the
+    // error code keeps the existing retry and fallback contract.
     if (deadline.aborted) {
-      finishAgentRun(response, 504, { error: 'model_run_failed' })
+      finishAgentRun(response, 504, { error: 'model_run_failed', reason: 'timeout' })
     } else if (operation === 'execute-step') {
       finishAgentRun(response, 422, { error: error instanceof SandboxCapacityError ? 'step_capacity' : 'step_invalid' })
     } else if (error instanceof ModelNotConfiguredError) {
@@ -611,7 +613,8 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     } else if (error instanceof ModelProviderRejectedError) {
       finishAgentRun(response, 502, { error: 'model_provider_rejected' })
     } else {
-      finishAgentRun(response, 502, { error: error instanceof CandidateValidationLimitError ? 'model_output_invalid' : 'model_run_failed' })
+      finishAgentRun(response, 502, error instanceof CandidateValidationLimitError ? { error: 'model_output_invalid', reason: 'validation_limit' }
+        : { error: 'model_run_failed', ...(error instanceof WorkflowIncompleteError ? { reason: error.reason } : {}) })
     }
   }
 }).listen(port, process.env.RULEHUB_PI_HOST || '127.0.0.1')

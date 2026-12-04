@@ -28,6 +28,17 @@ export class CandidateValidationLimitError extends Error {}
 
 export class ModelProviderRejectedError extends Error {}
 
+/**
+ * WorkflowIncompleteError reports why a workflow ended without a delivered
+ * result, so the platform can tell the author whether the model stopped, ran
+ * out of turns or never submitted, instead of one generic failure.
+ */
+export class WorkflowIncompleteError extends Error {
+  constructor(readonly reason: 'model_stopped' | 'turn_limit' | 'incomplete') {
+    super('Pi Agent workflow did not complete: ' + reason)
+  }
+}
+
 type Stage = 'planning' | 'executing' | 'repairing' | 'reviewing' | 'completed'
 // Public events are the agent's actual work log: its reasoning and replies as
 // they stream, the tools it calls with a summary of their arguments, tool
@@ -175,7 +186,8 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   const assignedTasks = new Map<string, Assignment>()
   let candidate: { id: string; result: Result } | undefined
   let completed: Result | undefined
-  let failure = 'incomplete'
+  // Set from agent callbacks; the cast keeps TypeScript from narrowing it to the initial value.
+  let failure = 'incomplete' as 'incomplete' | 'model_stopped' | 'turn_limit' | 'provider_rejected' | 'validation_limit'
   const started = performance.now()
   const verification = submit.verification
   // Preserve the last checked candidate if advisory review is interrupted.
@@ -513,7 +525,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     signal.throwIfAborted()
     if (failure === 'validation_limit') throw new CandidateValidationLimitError('Pi Agent reached the candidate validation limit')
     if (failure === 'provider_rejected') throw new ModelProviderRejectedError('Model provider rejected the request')
-    if (!completed) throw new Error('Pi Agent workflow did not complete')
+    if (!completed) throw new WorkflowIncompleteError(failure === 'model_stopped' || failure === 'turn_limit' ? failure : 'incomplete')
     return completed
   } catch (error) {
     // The service deadline uses TimeoutError. Caller disconnects use

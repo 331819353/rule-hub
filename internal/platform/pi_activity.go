@@ -67,6 +67,7 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 			Data   json.RawMessage
 			Status int
 			Error  string
+			Reason string
 		}
 		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
 			return nil, invalidPiOutput()
@@ -88,7 +89,7 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 		case "complete":
 			return frame.Data, nil
 		case "error":
-			return nil, piResponseFailure(frame.Status, frame.Error)
+			return nil, piResponseFailure(frame.Status, frame.Error, frame.Reason)
 		default:
 			return nil, invalidPiOutput()
 		}
@@ -99,9 +100,26 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 	return nil, invalidPiOutput()
 }
 
+// piFailureReasons are the run outcomes Pi may report with a failure. Only these
+// reach the author, so an unexpected value from the service is never shown.
+var piFailureReasons = map[string]bool{
+	"timeout": true, "turn_limit": true, "model_stopped": true, "incomplete": true, "validation_limit": true,
+}
+
 // piResponseFailure applies the same retry and fallback rules to HTTP failures
 // and terminal errors received after a Pi workflow has already streamed activity.
-func piResponseFailure(status int, code string) error {
+// A known reason is kept in the problem details so the editor can say why the
+// run produced no result (timeout, turn limit, model stopped, failed checks).
+func piResponseFailure(status int, code, reason string) error {
+	err := piResponseProblem(status, code)
+	if p, ok := err.(*problem); ok && piFailureReasons[reason] && p.Details != nil {
+		p.Details["reason"] = reason
+	}
+	return err
+}
+
+// piResponseProblem maps a Pi HTTP status and error code to the platform problem.
+func piResponseProblem(status int, code string) error {
 	switch {
 	case status == 422 && code == "step_capacity":
 		return issue(422, "PI_BATCH_CAPACITY", "当前分块超出沙箱资源，请精简分块或中间状态", "")

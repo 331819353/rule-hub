@@ -53,5 +53,43 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
     : code === 'PI_PROTOCOL_ERROR' ? '模型服务未接受本次请求，请检查模型配置。'
     : code === 'INVALID_PI_OUTPUT' ? '分析结果未通过校验，请检查规则口径或重试。'
     : userFixable ? api.body.message : fallback
-  return <Guidance tone="warning"><p role="status">{message}</p>{userFixable && <IssueList issues={api.body.issues} />}</Guidance>
+  const cause = processingCause(error)
+  return <Guidance tone="warning">
+    <p role="status">{message}</p>
+    {cause && <p>原因：{cause}</p>}
+    {userFixable && <IssueList issues={api.body.issues} />}
+    {cause && api?.requestId && <p className="muted">请求编号 {api.requestId}，可用于在服务日志中查找本次失败。</p>}
+  </Guidance>
+}
+
+/** Messages for the run outcome Pi reports in details.reason. */
+const piReasonCauses: Record<string, string> = {
+  timeout: '分析模型未在时限内完成，本次结果作废。可重新预览；反复出现时请把规则写得更具体，或减少一次预览的数据集。',
+  turn_limit: '分析模型在允许的对话轮次内没有完成加工，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',
+  model_stopped: '模型请求中途中断且重试未恢复，请稍后重新预览。',
+  incomplete: '分析模型结束时没有提交结果，请重新预览。',
+  validation_limit: '模型生成的加工脚本连续三次未通过平台校验（字段、口径或试跑结果不符）。请检查规则中的字段与统计口径。',
+}
+
+/**
+ * processingCause explains why a dataset could not be processed, so the
+ * author can tell a timeout or rate limit from a rule the model could not
+ * implement. It returns undefined for errors that already have their own message.
+ */
+export function processingCause(error: unknown): string | undefined {
+  if (previewConnectionInterrupted(error)) return '与服务的连接中断，本次结果未返回，请重新预览。'
+  if (!(error instanceof APIError)) return undefined
+  const { code, details, message } = error.body
+  const reason = typeof details?.reason === 'string' ? piReasonCauses[details.reason] : undefined
+  switch (code) {
+    case 'PI_TIMEOUT': return reason ?? piReasonCauses.timeout
+    case 'PI_RUN_FAILED': return reason ?? '分析模型未能完成本次加工，请重新预览。'
+    case 'INVALID_PI_OUTPUT': return reason
+    case 'PI_RATE_LIMIT': return '模型服务当前限流（请求过多），请稍后重新预览。'
+    case 'PI_UNAVAILABLE': return '分析服务暂时无法连接，请稍后重试。'
+    case 'CALCULATION_MISMATCH': return '加工结果与平台复核的计算不一致，本次结果未采用。'
+    case 'PI_BATCH_CAPACITY':
+    case 'PI_BATCH_INVALID': return message
+  }
+  return undefined
 }

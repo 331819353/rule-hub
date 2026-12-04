@@ -484,7 +484,7 @@ test('keeps the model-turn limit on the page assistant', { timeout: 12_000 }, as
   })
   const response = await service.run('page-help', { question: '怎样预览？', facts: [] }, undefined, 'invalid request id')
   assert.equal(response.status, 502)
-  assert.deepEqual(await response.json(), { error: 'model_run_failed' })
+  assert.deepEqual(await response.json(), { error: 'model_run_failed', reason: 'turn_limit' })
   assert.equal(service.turns.length, 12)
   assert.equal((await service.finishedWorkflow).requestId, undefined)
 })

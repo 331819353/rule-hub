@@ -60,6 +60,21 @@ func TestPiActivityStreamErrors(t *testing.T) {
 	}
 }
 
+// Pi's run outcome reaches the editor as details.reason; unknown values are dropped.
+func TestPiFailureReasonIsKeptInDetails(t *testing.T) {
+	for input, want := range map[string]any{
+		`{"type":"error","status":502,"error":"model_run_failed","reason":"turn_limit"}`:           "turn_limit",
+		`{"type":"error","status":504,"error":"model_run_failed","reason":"timeout"}`:              "timeout",
+		`{"type":"error","status":502,"error":"model_output_invalid","reason":"validation_limit"}`: "validation_limit",
+		`{"type":"error","status":502,"error":"model_run_failed","reason":"<script>"}`:             nil,
+	} {
+		_, err := readPiActivity(strings.NewReader(input), func(piActivity) error { return nil })
+		if got := asProblem(err).Details["reason"]; got != want {
+			t.Fatalf("frame %s reason %v, want %v", input, got, want)
+		}
+	}
+}
+
 // A rule preview uses one public log for independent script and report workflows.
 func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
