@@ -2,6 +2,25 @@ package engine
 
 import "testing"
 
+// One draft can legitimately yield several scoped steps. Review advice should
+// survive storage without resolving a business conflict or widening a scope.
+func TestOptimizationAdvisoriesAllowSeparateSteps(t *testing.T) {
+	drafts := []AgentRule{{RuleID: "sales", Enabled: true}}
+	result := RuleOptimization{Summary: "分别汇总销售额。", Changes: []string{}, Conflicts: []RuleConflict{},
+		StyleCards: []RuleCard{}, ValidationNotes: []string{"请复核销售额口径。"}}
+	for _, id := range []string{"daily", "monthly"} {
+		result.LogicCards = append(result.LogicCards, RuleCard{Title: "销售额", Instruction: "汇总销售额。",
+			RuleDatasetScope: RuleDatasetScope{DatasetIDs: []string{id}}, SourceRuleIDs: []string{"sales"}})
+	}
+	if !ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") || result.HasConflictForDataset("daily", drafts, nil) {
+		t.Fatal("review notes blocked valid dataset-specific steps")
+	}
+	result.LogicCards[0].DatasetIDs = []string{"unavailable"}
+	if ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") {
+		t.Fatal("review notes allowed an invalid dataset")
+	}
+}
+
 func TestRuleOptimizationPreservesCoverageAndDataset(t *testing.T) {
 	logic := []AgentRule{{RuleID: "logic-a", Enabled: true}, {RuleID: "logic-b", Enabled: true}, {RuleID: "disabled"}}
 	daily := RuleDatasetScope{DatasetID: "daily"}

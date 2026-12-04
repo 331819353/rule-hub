@@ -42,6 +42,9 @@ type CandidateTool<Parameters extends object, Result extends object> = {
   description: string
   parameters: Parameters
   verification?: string | ((result: NoInfer<Result>) => string)
+  // A checked candidate with advisory review is deliverable while the agent
+  // considers its notes. Other workflows require explicit final verification.
+  advisoryReview?: (result: NoInfer<Result>) => readonly string[]
   validate: (args: AgentToolParams<Parameters>) => Result | Promise<Result>
 }
 
@@ -135,6 +138,15 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   let failure = 'incomplete'
   const started = performance.now()
   const verification = submit.verification
+  // When optional review runs out of time or submissions, deliver the last
+  // checked candidate. A failed replacement can never become that candidate.
+  const deliverAvailable = (reason: string) => {
+    if (!submit.advisoryReview || !candidate) return false
+    completed = candidate.result
+    stage = 'completed'
+    onActivity?.({ stage: 'reviewing', message: `${reason}，已交付最近可用的润色版本 ${candidate.id}。` })
+    return true
+  }
 
   // Count incoming provider events without inspecting their payloads. Report the
   // first chunk immediately, coalesce fast chunks, and flush the count at turn end.
@@ -266,7 +278,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     parameters: submit.parameters,
     execute: async (_id, args) => {
       submissions++
-      candidate = undefined
+      if (!submit.advisoryReview) candidate = undefined
       stage = 'executing'
       onActivity?.({ stage: 'validating', message: `正在校验第 ${submissions} 次提交的规则。` })
       try {
@@ -281,8 +293,13 @@ export async function runWorkflow<Parameters extends object, Result extends obje
           return { ...toolResponse('结果已通过检查。'), terminate: true }
         }
         const checked = typeof verification === 'string' ? verification : verification(result)
+        const notes = submit.advisoryReview?.(result) ?? []
         candidate = { id: 'v' + submissions, result }
         stage = 'reviewing'
+        if (notes.length) {
+          onActivity?.({ stage, message: `第 ${submissions} 次提交有 ${notes.length} 条校验建议，已交给 Agent 复核。` })
+          return toolResponse(`候选结果 ${candidate.id} 可交付。${checked}。请参考以下校验建议修订并重交，或复核后用 complete_task 确认当前版本。\n${notes.join('\n')}`)
+        }
         onActivity?.({ stage, message: `第 ${submissions} 次提交通过校验，进入复核。${checked}。` })
         return toolResponse(`候选结果 ${candidate.id} 已通过检查。 ${checked}。请复核业务要求后确认交付，发现遗漏时提交修订结果。`)
       } catch (error) {
@@ -292,7 +309,8 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         const reason = error instanceof CandidateValidationError ? error.code : 'candidate_validation'
         onActivity?.({ stage, message: `第 ${submissions} 次提交未通过校验（${reason}），已退回修正。` })
         validationFailures[reason] = (validationFailures[reason] ?? 0) + 1
-        return toolResponse(error instanceof Error ? error.message : '结果校验未通过，请检查后重交。', true)
+        const feedback = error instanceof Error ? error.message : '结果校验未通过，请检查后重交。'
+        return toolResponse(candidate ? `${feedback} 也可复核已保留的候选结果 ${candidate.id}。` : feedback, true)
       }
     },
   }
@@ -346,16 +364,21 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     },
     finishTurn: ({ message, toolResults }) => {
       toolErrors += toolResults.filter(result => result.isError).length
-      if (completed) return { action: 'end' }
+      if (completed || signal.aborted) return { action: 'end' }
       if (message.stopReason === 'error' || message.stopReason === 'aborted') {
+        if (!signal.aborted && deliverAvailable('本轮模型复核中断')) return { action: 'end' }
         failure = providerRejected ? 'provider_rejected' : 'model_stopped'
         return { action: 'end' }
       }
-      if (submissions >= maxSubmissions && !candidate) {
-        failure = 'validation_limit'
-        return { action: 'end' }
+      if (submissions >= maxSubmissions) {
+        if (deliverAvailable('已达到候选提交次数上限')) return { action: 'end' }
+        if (!candidate) {
+          failure = 'validation_limit'
+          return { action: 'end' }
+        }
       }
       if (turns >= turnLimit) {
+        if (deliverAvailable('已达到复核轮次上限')) return { action: 'end' }
         failure = 'turn_limit'
         return { action: 'end' }
       }
@@ -378,9 +401,15 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     if (failure === 'provider_rejected') throw new ModelProviderRejectedError('Model provider rejected the request')
     if (!completed) throw new Error('Pi Agent workflow did not complete')
     return completed
+  } catch (error) {
+    // The service deadline uses TimeoutError. Caller disconnects use
+    // AbortError and must continue to cancel the whole request.
+    if (signal.reason?.name === 'TimeoutError' && deliverAvailable('已达到本次润色时限') && completed) return completed
+    if (signal.aborted) completed = undefined
+    throw error
   } finally {
     signal.removeEventListener('abort', abort)
-    const status = signal.aborted ? 'aborted' : completed ? 'completed' : failure
+    const status = completed ? 'completed' : signal.aborted ? 'aborted' : failure
     onFinished?.({ status, rejected })
     console.info(JSON.stringify({
       event: 'pi_workflow', requestId, agent: agentProfile, sessionId, workerSessionId, operation, stage,

@@ -19,6 +19,7 @@ type Optimization = {
   logicCards: RuleCard[]
   styleCards: RuleCard[]
   changes: string[]
+  validationNotes?: string[]
   conflicts: { sourceRuleIds: string[]; message: string }[]
 }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
@@ -361,6 +362,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {optimization ? <>
           {optimization.summary?.trim() ? <RuleSummary text={optimization.summary} />
             : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} drafts={draftScopes} />}
+          {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
+            <summary>校验建议（{optimization.validationNotes.length}）</summary>
+            <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
+          </details>}
           {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
             <h3>待确认的冲突</h3>
             <p>按下方问题修改相关草稿，再重新优化。</p>

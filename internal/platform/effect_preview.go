@@ -139,9 +139,10 @@ func effectRule(optimization engine.RuleOptimization, scopeID string) body {
 		return out
 	}
 	out := body{"logic": instructions(logic), "style": instructions(style)}
-	// A scene-wide summary may contain rules that apply only to other datasets.
+	// The summary can describe other datasets or a proposal that review
+	// discarded. In those cases only the resolved, scoped cards guide execution.
 	if len(logic) == len(optimization.LogicCards) && len(style) == len(optimization.StyleCards) &&
-		len(optimization.Conflicts) == 0 && optimization.Summary != "" {
+		len(optimization.Conflicts) == 0 && len(optimization.ValidationNotes) == 0 && optimization.Summary != "" {
 		out["summary"] = optimization.Summary
 	}
 	return out

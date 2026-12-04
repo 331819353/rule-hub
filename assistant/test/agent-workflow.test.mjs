@@ -8,7 +8,10 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
+import { runWorkflow } from '../dist/agent-workflow.js'
 import { packagePrompt } from '../dist/calculation.js'
+import { optimizationParameters, validateRuleOptimization } from '../dist/rule-results.js'
 
 const host = '127.0.0.1'
 const token = 'workflow-test-token'
@@ -199,10 +202,10 @@ function lastToolFeedback(payload) {
   return messageText(message)
 }
 
-test('plans, corrects a rejected optimization, and delivers only the reviewed result', { timeout: 12_000 }, async t => {
+test('plans, revises an optimization with advice and delivers the reviewed revision', { timeout: 12_000 }, async t => {
   const submit = tool('submit_optimization', optimization)
   const replies = [submit, plan, missingStyle, submit, review('v1'), review('v2')]
-  const feedback = [/先调用 plan_task/, /计划已记录/, /缺少对应卡片.*styleCards.*priority/, /候选结果 v2/, /最近一次成功提交/]
+  const feedback = [/先调用 plan_task/, /计划已记录/, /样式草稿.*priority.*缺少对应卡片/, /候选结果 v2/, /最近一次成功提交/]
   const service = await startService(t, (payload, turn) => {
     if (turn === 1) {
       assert.deepEqual(payload.tools.map(item => item.function.name), ['plan_task', 'submit_optimization', 'complete_task'])
@@ -235,7 +238,7 @@ test('resolves a business metric after a request for a column name', { timeout: 
     if (turn === 1) return plan
     if (turn === 2) return tool('submit_optimization', { ...base, conflicts: [{ sourceRuleIds: ['sales'], message: '請指定成交額的欄位名稱。' }] })
     if (turn === 3) {
-      assert.match(lastToolFeedback(payload), /自行比对 datasetFields/)
+      assert.match(lastToolFeedback(payload), /结合可用字段/)
       return tool('submit_optimization', { ...base, summary: [card.instruction], logicCards: [card] })
     }
     return review('v2')
@@ -248,7 +251,7 @@ test('resolves a business metric after a request for a column name', { timeout: 
 })
 
 // Hold the first model turn open so a buffered response cannot pass this test.
-// A rejected submission must report its repair before the reviewed result arrives.
+// A usable submission reports its advisory review before the final revision arrives.
 test('streams actual optimization activity before delivering its reviewed result', { timeout: 12_000 }, async t => {
   const firstTurn = Promise.withResolvers()
   const service = await startService(t, (_payload, turn, response) => {
@@ -285,7 +288,8 @@ test('streams actual optimization activity before delivering its reviewed result
   }
   assert.ok(activity.some(event => event.modelAttempt === 1 && event.message.includes('已收到 3 个片段')))
   const tools = activity.filter(event => !event.modelAttempt)
-  assert.deepEqual(tools.map(event => event.stage), ['executing', 'validating', 'repairing', 'validating', 'reviewing', 'reviewing'])
+  assert.deepEqual(tools.map(event => event.stage), ['executing', 'validating', 'reviewing', 'validating', 'reviewing', 'reviewing'])
+  assert.match(tools[2].message, /1 条校验建议/)
   assert.match(tools[0].message, /2 个计划步骤/)
   assert.match(tools[3].message, /第 2 次提交/)
   assert.match(tools[4].message, /1 条逻辑卡片、1 条样式卡片及 0 条待确认事项/)
@@ -582,8 +586,32 @@ test('only permits citing unshown topic evidence after retrieving it in a batch'
   assert.equal(service.turns.length, replies.length)
 })
 
-test('stops after exhausting candidate submissions without returning an unchecked optimization', { timeout: 12_000 }, async t => {
-  const service = await startService(t, (_payload, turn) => turn === 1 ? plan : missingStyle)
+// Confirming an advisory candidate and exhausting its revision budget both
+// return checked cards with notes. An invalid replacement cannot erase them.
+test('delivers a usable polish with outstanding advice on confirmation or at the revision limit', { timeout: 12_000 }, async t => {
+  const empty = tool('submit_optimization', { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] })
+  const replies = [plan, missingStyle, review('v1'), plan, missingStyle, missingStyle, empty]
+  const service = await startService(t, (payload, turn) => {
+    if ([3, 6, 7].includes(turn)) assert.match(lastToolFeedback(payload), /可交付.*complete_task/s)
+    return replies[turn - 1]
+  })
+  for (let i = 0; i < 2; i++) {
+    const response = await service.run('optimize', optimizationInput)
+    assert.equal(response.status, 200)
+    const result = await response.json()
+    assert.deepEqual(result.logicCards, optimization.logicCards)
+    assert.equal(result.styleCards[0].instruction, optimizationInput.drafts.style[0].instruction)
+    assert.deepEqual(result.conflicts, [])
+    assert.match(result.validationNotes[0], /已保留草稿原文/)
+  }
+  const workflows = await service.workflowLogs(2)
+  assert.deepEqual(workflows.map(w => [w.status, w.rejected]), [['completed', 0], ['completed', 1]])
+  assert.equal(service.turns.length, replies.length)
+})
+
+test('stops after exhausting submissions without a usable optimization', { timeout: 12_000 }, async t => {
+  const empty = tool('submit_optimization', { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] })
+  const service = await startService(t, (_payload, turn) => turn === 1 ? plan : empty)
   const requestId = 'req-0123456789abcdef'
   const response = await service.run('optimize', optimizationInput, undefined, requestId)
   assert.equal(response.status, 502)
@@ -592,8 +620,39 @@ test('stops after exhausting candidate submissions without returning an unchecke
   const workflow = await service.finishedWorkflow
   assert.equal(workflow.requestId, requestId)
   assert.equal(workflow.status, 'validation_limit')
-  assert.deepEqual(workflow.validationFailures, { optimization_coverage: 3 })
+  assert.deepEqual(workflow.validationFailures, { optimization_empty: 3 })
   assert.doesNotMatch(JSON.stringify(workflow), /priority|未关闭|工单/)
+})
+
+// Interrupt the workflow immediately after a usable candidate reaches review.
+// The service deadline may deliver it, whereas a disconnected caller cancels it.
+test('retains a polish at its service deadline and honors cancellation after the same submission', async () => {
+  for (const name of ['TimeoutError', 'AbortError']) {
+    const controller = new AbortController()
+    const model = { id: 'workflow-test-model', api: 'openai-completions', provider: 'openai' }
+    let calls = 0
+    const run = runWorkflow({
+      agent: 'rule-preview', sessionId: rulePreviewSession, operation: 'optimize', input: optimizationInput,
+      planFirst: false, model, systemPrompt: '', signal: controller.signal,
+      submit: { name: 'submit_optimization', label: '提交', description: '提交规则', parameters: optimizationParameters,
+        validate: args => validateRuleOptimization(optimizationInput, args), verification: '核对草稿',
+        advisoryReview: result => result.validationNotes ?? [] },
+      streamFn: () => {
+        calls++
+        const stream = createAssistantMessageEventStream()
+        stream.push({ type: 'done', reason: 'toolUse', message: { ...model, model: model.id, role: 'assistant',
+          timestamp: Date.now(), stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'first',
+            name: 'submit_optimization', arguments: { ...optimization, styleCards: [] } }] } })
+        return stream
+      },
+      onActivity: event => {
+        if (event.stage === 'reviewing' && !controller.signal.aborted) controller.abort(new DOMException(name, name))
+      },
+    })
+    if (name === 'AbortError') await assert.rejects(run, { name })
+    else assert.match((await run).validationNotes[0], /已保留草稿原文/)
+    assert.equal(calls, 1)
+  }
 })
 
 test('stops at the model-turn limit when the model keeps replying without tools', { timeout: 12_000 }, async t => {

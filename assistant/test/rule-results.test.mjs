@@ -4,12 +4,12 @@ import { validateEffectPreview, validateRuleOptimization } from '../dist/rule-re
 
 const drafts = {
   logic: [
-    { ruleId: 'month', enabled: true, datasetId: 'monthly' },
-    { ruleId: 'month2', enabled: true, datasetIds: ['monthly'] },
-    { ruleId: 'all', enabled: true },
+    { ruleId: 'month', enabled: true, datasetId: 'monthly', instruction: '按月汇总。' },
+    { ruleId: 'month2', enabled: true, datasetIds: ['monthly'], instruction: '保留月合计。' },
+    { ruleId: 'all', enabled: true, instruction: '展示金额。' },
   ],
   style: [
-    { ruleId: 'format', enabled: true, excludedDatasetIds: ['daily'] },
+    { ruleId: 'format', enabled: true, excludedDatasetIds: ['daily'], instruction: '金额保留两位小数。' },
     { ruleId: 'disabled', enabled: false },
   ],
 }
@@ -28,19 +28,30 @@ test('rule optimization preserves coverage, compatible legacy scope and the Go r
   })
 })
 
-test('rule optimization explains errors before an invalid plan leaves Pi', () => {
-  assert.throws(() => validateRuleOptimization({ drafts }, {
-    ...optimization, logicCards: [card(['month', 'all']), card(['month2'])],
-  }), { code: 'optimization_source_scope', message: /logicCards\[0\].*month.*all.*范围相同/ })
-  assert.throws(() => validateRuleOptimization({ drafts }, {
-    ...optimization, logicCards: [card(['month', 'format']), card(['month2', 'all'])],
-  }), /同组/)
-  assert.throws(() => validateRuleOptimization({ drafts }, {
-    ...optimization, conflicts: [{ sourceRuleIds: ['disabled'], message: '未知规则' }],
-  }), /已有的草稿/)
-  assert.throws(() => validateRuleOptimization({ drafts }, {
-    ...optimization, conflicts: [],
-  }), { code: 'optimization_coverage', message: /1 条已启用草稿缺少.*styleCards.*format/ })
+test('keeps attributable work, restores omitted drafts in priority order and advises on all dropped sources', () => {
+  const kept = card(['month2'])
+  const reviewed = validateRuleOptimization({ drafts }, { ...optimization,
+    logicCards: [card(['month', 'all']), kept, card(['month', 'format']), card(['unknown'])],
+    conflicts: [{ sourceRuleIds: ['disabled'], message: '未知规则' }] })
+  assert.deepEqual(reviewed.logicCards.map(c => c.sourceRuleIds), [['month'], ['month2'], ['all']])
+  assert.deepEqual(reviewed.logicCards.map(c => c.instruction), [drafts.logic[0].instruction, kept.instruction, drafts.logic[2].instruction])
+  assert.deepEqual(reviewed.styleCards.map(c => c.instruction), [drafts.style[0].instruction])
+  assert.deepEqual(reviewed.conflicts, [])
+  assert.match(reviewed.validationNotes.join('\n'), /只合并同组且作用范围相同/)
+  assert.match(reviewed.validationNotes.join('\n'), /样式草稿.*format.*保留草稿原文/)
+  assert.equal(reviewed.validationNotes.length, 6)
+})
+
+// A malformed envelope, oversized text or entirely empty submission has no
+// deliverable result. Advisory review must not manufacture a successful polish.
+test('requires a well-formed result with usable content within the response contract', () => {
+  assert.throws(() => validateRuleOptimization({ drafts }, {}), { code: 'optimization_shape' })
+  const oversized = validateRuleOptimization({ drafts }, { ...optimization, summary: ['文'.repeat(4001)] })
+  assert.equal(oversized.summary, '')
+  assert.deepEqual(oversized.logicCards, optimization.logicCards)
+  assert.match(oversized.validationNotes[0], /精简正文/)
+  assert.throws(() => validateRuleOptimization({ drafts }, { summary: [], logicCards: [card(['unknown'])],
+    styleCards: [], changes: [], conflicts: [] }), { code: 'optimization_empty' })
 })
 
 test('rule optimization accepts an inferred scope that only narrows its source drafts', () => {
@@ -48,12 +59,14 @@ test('rule optimization accepts an inferred scope that only narrows its source d
   const inferred = { ...optimization, logicCards: [{ ...card(['month', 'month2']), datasetIds: ['monthly'] }, card(['all'])] }
   assert.ok(validateRuleOptimization(input, inferred))
   const widened = { ...optimization, logicCards: [{ ...card(['month', 'month2']), datasetIds: ['daily', 'monthly'] }, card(['all'])] }
-  assert.throws(() => validateRuleOptimization(input, widened),
-    { code: 'optimization_inference_scope', message: /只能收窄/ })
-  // An unknown id is reported as an unknown dataset once it no longer widens the source scope.
+  const restored = validateRuleOptimization(input, widened)
+  assert.equal(restored.logicCards[0].datasetIds, undefined)
+  assert.match(restored.validationNotes[0], /沿用草稿范围/)
   const unknown = { ...optimization, logicCards: [{ ...card(['all']), excludedDatasetIds: ['unknown'] }, card(['month', 'month2'])] }
-  assert.throws(() => validateRuleOptimization(input, unknown),
-    { code: 'optimization_inference_dataset', message: /不存在的数据集/ })
+  assert.equal(validateRuleOptimization(input, unknown).logicCards[0].excludedDatasetIds, undefined)
+  assert.match(validateRuleOptimization(input, unknown).validationNotes[0], /不存在的数据集/)
+  const exchanged = { ...optimization, logicCards: [{ ...card(['month', 'month2']), excludedDatasetIds: ['monthly'] }, card(['all'])] }
+  assert.equal(validateRuleOptimization(input, exchanged).logicCards[0].excludedDatasetIds, undefined)
   // Without an explicit binding an earlier rule already applies everywhere, so dropping a dataset is still narrowing.
   const dropped = { ...optimization, logicCards: [{ ...card(['all']), excludedDatasetIds: ['daily'] }, card(['month', 'month2'])] }
   assert.ok(validateRuleOptimization(input, dropped))
@@ -77,14 +90,21 @@ test('checks inferred metrics against their dataset and permits business clarifi
   const good = { term: '购买人数', datasetId: 'monthly', fieldId: 'buyer', aggregation: 'distinct' }
   assert.ok(validateRuleOptimization(input, candidate(good)))
   const named = { ...input, implicitMetrics: { month: ['订单数'] } }
-  assert.throws(() => validateRuleOptimization(named, candidate(good)), { code: 'optimization_implicit_metric' })
+  assert.match(validateRuleOptimization(named, candidate(good)).validationNotes[0], /订单数.*尚缺统计口径/)
   assert.ok(validateRuleOptimization(named, candidate({ datasetId: 'monthly', term: '订单数', aggregation: 'rows' })))
   for (const invalid of [{ fieldId: 'unknown' }, { fieldId: 'net' }, { datasetId: 'daily', fieldId: 'net' }, { aggregation: 'sum' }]) {
-    assert.throws(() => validateRuleOptimization(input, candidate({ ...good, ...invalid })), /业务词|统计口径/)
+    const reviewed = validateRuleOptimization(input, candidate({ ...good, ...invalid }))
+    assert.deepEqual(reviewed.logicCards[0].fieldBindings, [])
+    assert.match(reviewed.validationNotes[0], /已略过/)
   }
-  assert.throws(() => validateRuleOptimization(input, { ...candidate(good), summary: ['请提供要统计的字段名称'] }), /自行比对/)
-  assert.throws(() => validateRuleOptimization(input, { ...candidate(good),
-    conflicts: [{ sourceRuleIds: ['format'], message: '要使用 buyerKey 吗？' }] }), /自行比对/)
+  const questioned = validateRuleOptimization(named, { ...candidate(good), summary: ['请提供要统计的字段名称'],
+    conflicts: [{ sourceRuleIds: ['format'], message: '要使用 buyerKey 吗？' }] })
+  assert.equal(questioned.validationNotes.length, 2)
+  assert.match(questioned.validationNotes.join('\n'), /结合可用字段/)
+  assert.deepEqual(questioned.logicCards[0].fieldBindings, [good])
+  const duplicate = candidate(good)
+  duplicate.logicCards[0].fieldBindings.push({ ...good, aggregation: 'count' }, { ...good, term: '买家' })
+  assert.deepEqual(validateRuleOptimization(input, duplicate).logicCards[0].fieldBindings, [{ ...good, term: '买家' }])
 })
 const input = { rows: [{}, {}] }
 

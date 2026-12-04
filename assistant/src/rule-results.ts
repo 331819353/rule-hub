@@ -1,4 +1,4 @@
-import { arr, compile, int, obj, opt, str } from '@earendil-works/pi-schema'
+import { arr, compile, int, obj, opt, str, type Static } from '@earendil-works/pi-schema'
 import { CandidateValidationError } from './agent-workflow.js'
 
 const sourceRuleIds = arr(str(), { minItems: 1 })
@@ -11,7 +11,7 @@ const fieldBinding = obj({
 // platform keeps it only when it narrows the scope of the source drafts.
 const card = obj({
   title: str(), instruction: str(), sourceRuleIds,
-  datasetIds: opt(arr(str(), { minItems: 1, description: '按字段推断出的适用数据集，仅可收窄来源草稿的范围' })),
+  datasetIds: opt(arr(str(), { description: '按字段推断出的适用数据集，仅可收窄来源草稿的范围' })),
   excludedDatasetIds: opt(arr(str(), { description: '按字段推断出的排除数据集，仅可收窄来源草稿的范围' })),
   fieldBindings: opt(arr(fieldBinding, { maxItems: 128, description: '统计规则在各适用数据集内核实的业务词与字段，仅供执行使用' })),
 })
@@ -33,13 +33,17 @@ export const previewParameters = obj({
 type RuleDraft = {
   ruleId: string
   enabled: boolean
+  name?: string
+  instruction: string
   datasetId?: string
   datasetIds?: string[]
   excludedDatasetIds?: string[]
 }
 
 type CardInference = { datasetIds?: string[]; excludedDatasetIds?: string[] }
-type FieldBinding = { datasetId: string; term: string; fieldId?: string; aggregation?: string }
+type RuleCard = Static<typeof card>
+type RuleGroup = 'logicCards' | 'styleCards'
+type DraftSource = { group: RuleGroup; scope: string; draft: RuleDraft; order: number }
 type FieldCatalog = Record<string, { fieldId: string; type: string; field?: string; sourceName?: string }[]>
 
 const optimizationShape = compile(optimizationParameters)
@@ -65,45 +69,62 @@ function appliesTo(scope: RuleDraft | CardInference, id: string) {
   return (!bound.length || bound.includes(id)) && !scope.excludedDatasetIds?.includes(id)
 }
 
-// A binding has to fit the source draft, the proposed card and the field type.
-// Rejecting it here gives Pi a chance to repair its own work in the same run.
-function validateBindings(bindings: FieldBinding[], scope: CardInference, source: RuleDraft, catalog: FieldCatalog, group: string) {
-  const seen = new Set<string>()
-  for (const binding of bindings) {
+// Keep only unambiguous bindings within the authorized catalog and the source's
+// effective scope. The rest of the card can still be reviewed and delivered.
+function checkedBindings(item: RuleCard, source: RuleDraft, catalog: FieldCatalog, group: RuleGroup, suggest: (note: string) => void) {
+  const bindings = new Map<string, Static<typeof fieldBinding> | null>()
+  for (const binding of item.fieldBindings ?? []) {
     const { datasetId, fieldId, term, aggregation } = binding
     const key = JSON.stringify([datasetId, term.trim().toLowerCase()])
-    const allowed = appliesTo(scope, datasetId) && appliesTo(source, datasetId)
+    const allowed = appliesTo(item, datasetId) && appliesTo(source, datasetId)
     const fields = Object.hasOwn(catalog, datasetId) ? catalog[datasetId] : undefined
     const rowCount = aggregation === 'rows' && !fieldId
     const column = fieldId ? fields?.find(f => f.fieldId === fieldId) : undefined
-    if (group !== 'logicCards' || !allowed || !fields || (!rowCount && !column) || column?.type === 'stringList' || !fits(term, 400) || seen.has(key)) {
-      throw new CandidateValidationError('optimization_field_binding', '请核对业务词与实际数据。在适用的逻辑卡片中，每个业务词在每个数据集只能绑定一次，使用该数据集清单中的完整 fieldId。')
+    if (group !== 'logicCards' || !allowed || !fields || (!rowCount && !column?.type) || column?.type === 'stringList' || !fits(term, 400)) {
+      suggest(`已略过「${term}」在 ${datasetId} 的字段绑定。请用适用逻辑卡片所属数据集中的完整 fieldId 核对。`)
+      continue
     }
     if (!rowCount && aggregation !== undefined && !(['distinct', 'count'].includes(aggregation) ||
       (['sum', 'avg', 'min', 'max', 'median'].includes(aggregation) && (column?.type === 'integer' || column?.type === 'decimal')))) {
-      throw new CandidateValidationError('optimization_metric_type', '请依据指标含义与类型选择统计口径。金额可合计，人数可按人员标识去重，分组维度省略 aggregation。')
+      suggest(`已略过「${term}」在 ${datasetId} 的统计绑定。请依据字段类型核对 aggregation，分组维度可省略运算。`)
+      continue
     }
-    seen.add(key)
+    if (!bindings.has(key)) {
+      bindings.set(key, binding)
+    } else {
+      const prior = bindings.get(key)
+      if (prior?.fieldId !== fieldId || prior?.aggregation !== aggregation) {
+        bindings.set(key, null)
+        suggest(`「${term}」在 ${datasetId} 有多种字段或运算绑定，已略过这些绑定。请核对统计口径。`)
+      }
+    }
   }
+  return [...bindings.values()].filter(binding => binding !== null)
 }
 
-// Route implementation questions back to the agent for another attempt.
-// A genuine business choice (e.g. paid or invoiced revenue) remains deliverable.
+// Flag likely implementation questions for review while preserving the agent's
+// actual business questions, including legitimate uses of technical vocabulary.
 const technicalConflict = /字段|欄位|栏位|列名|表名|数据库列|資料庫列|field[_ ]?(?:id|name|mapping)|\bcolumns?\b|\bschema\b/i
 const asksForField = /(?:(?:请|請|需要?|须|須|待)(?:[^。！？\n]{0,18})(?:提供|指定|明确|明確|补充|補充|确认|確認|填写|填寫)|(?:提供|指定|补充|補充)(?:具体|具體|实际|實際|对应|對應)?)[^。！？\n]{0,24}(?:字段名|欄位名|栏位名|列名|field[_ ]?id)/i
-const fieldRepair = '请自行比对 datasetFields 和分析设计，核实能确定的对应关系并提交执行卡片。只有统计口径仍有实质差异时，才用具体业务选项询问，例如“销售额按下单金额还是实收金额？”；缺少数据时用业务名称说明。'
+const fieldRepair = '建议结合可用字段和分析设计核对口径。能确定的对应关系可写入执行卡片，缺少的数据可用业务名称说明。有多种合理口径时，可列出具体选项，例如“销售额按下单金额还是实收金额？”'
 
-// An inferred scope may only drop datasets the source drafts already applied to.
-function narrowing(card: CardInference, draft: RuleDraft) {
-  const bound = boundIDs(card)
-  if (bound.length > 0) {
-    const source = boundIDs(draft)
-    const excluded = draft.excludedDatasetIds ?? []
-    if (bound.some(id => (source.length > 0 && !source.includes(id)) || excluded.includes(id))) return false
+// Match the platform's effective-scope check, including exclusions-only
+// proposals. Omitting the proposal lets Go inherit the original scope.
+function checkInferredScope(item: RuleCard, source: RuleDraft, known: Set<string>, suggest: (note: string) => void) {
+  const bound = boundIDs(item)
+  const excluded = item.excludedDatasetIds ?? []
+  if (!bound.length && !excluded.length) return
+  const unknown = [...bound, ...excluded].some(id => !known.has(id))
+  const widened = bound.some(id => !appliesTo(source, id)) ||
+    [...known].some(id => appliesTo(item, id) && !appliesTo(source, id))
+  if (unknown || widened) {
+    suggest(`推断范围${unknown ? '包含不存在的数据集' : '超出了来源草稿'}，已沿用草稿范围。请核对适用数据集。`)
+    delete item.datasetIds
+    delete item.excludedDatasetIds
+  } else {
+    if (item.datasetIds) item.datasetIds = [...new Set(bound)]
+    if (item.excludedDatasetIds) item.excludedDatasetIds = [...new Set(excluded)]
   }
-  const excluded = card.excludedDatasetIds ?? []
-  const source = boundIDs(draft)
-  return !(source.length > 0) || excluded.every(id => source.includes(id))
 }
 
 function ruleIDList(ids: string[]) {
@@ -111,108 +132,134 @@ function ruleIDList(ids: string[]) {
   return JSON.stringify(shown) + (ids.length > shown.length ? ` 等 ${ids.length} 条` : '')
 }
 
+// An inherited card uses the editor's title when it fits the stored schema.
+// Older or unnamed drafts can still be identified by their rule ID and group.
+function draftTitle({ group, draft }: DraftSource) {
+  if (draft.name && fits(draft.name, 400)) return draft.name
+  return group === 'logicCards' ? '逻辑草稿' : '样式草稿'
+}
+
+// Collect review suggestions across the whole submission. Only traceable cards
+// and catalog-checked bindings enter the executable result.
 export function validateRuleOptimization(input: Record<string, unknown>, result: unknown) {
   if (!optimizationShape.check(result)) {
     throw new CandidateValidationError('optimization_shape', '请按提交格式提供 summary、logicCards、styleCards、changes 和 conflicts 数组，并检查每项字段。')
   }
-  const summary = result.summary.map(paragraph => paragraph.trim()).filter(Boolean).join('\n\n')
+  const submittedSummary = result.summary.map(paragraph => paragraph.trim()).filter(Boolean).join('\n\n')
+  const notes = new Set<string>()
+  // Bound each piece of feedback before echoing business names or source IDs.
+  const suggest = (note: string) => {
+    const chars = [...note]
+    notes.add(chars.length > 480 ? chars.slice(0, 479).join('') + '…' : note)
+  }
   const prose = [...result.summary, ...result.changes, ...result.logicCards.flatMap(c => [c.title, c.instruction]),
     ...result.styleCards.flatMap(c => [c.title, c.instruction])]
   if (prose.some(line => asksForField.test(line))) {
-    throw new CandidateValidationError('optimization_business_question', fieldRepair)
+    suggest(fieldRepair)
   }
-  if (Buffer.byteLength(summary) > 12_000 || result.changes.some(change => !fits(change, 2_000))) {
-    throw new CandidateValidationError('optimization_text_size', '润色正文不能超过 12000 字节，每条优化记录须非空且不超过 2000 字节。')
-  }
+  // Omit optional text that cannot be stored intact. In particular, never
+  // truncate a rule mid-condition just to fit a display limit.
+  const summary = Buffer.byteLength(submittedSummary) <= 12_000 ? submittedSummary : ''
+  if (summary !== submittedSummary) suggest('润色正文已超出 12000 字节，当前保留逐条规则卡片。建议精简正文。')
+  const changes = result.changes.filter(change => fits(change, 2_000))
+  if (changes.length !== result.changes.length) suggest('已略过空白或超过 2000 字节的优化记录。请简述主要修改。')
   const { logic, style } = input.drafts as { logic: RuleDraft[]; style: RuleDraft[] }
   const known = new Set((input.datasetIds as string[] | undefined) ?? [])
   const catalog = (input.datasetFields ?? {}) as FieldCatalog
   const technicalNames = new Set(Object.values(catalog).flatMap(cols => (cols ?? []).flatMap(c =>
     [c.field, c.sourceName, c.fieldId].filter((name): name is string => !!name && /_|[a-z][A-Z]/.test(name)))))
   const implicitMetrics = (input.implicitMetrics ?? {}) as Record<string, string[]>
-  const drafts = new Map<string, { group: string; scope: string; draft: RuleDraft }>()
+  const drafts = new Map<string, DraftSource>()
   for (const [group, rules] of [['logicCards', logic], ['styleCards', style]] as const) {
-    for (const draft of rules) {
-      if (draft.enabled) drafts.set(draft.ruleId, { group, scope: scopeKey(draft), draft })
+    for (const [order, draft] of rules.entries()) {
+      if (draft.enabled) drafts.set(draft.ruleId, { group, scope: scopeKey(draft), draft, order })
     }
   }
   const uncovered = new Set(drafts.keys())
+  const cards: Record<RuleGroup, RuleCard[]> = { logicCards: [], styleCards: [] }
   for (const group of ['logicCards', 'styleCards'] as const) {
-    if (result[group].length > drafts.size) {
-      throw new CandidateValidationError('optimization_card_count', `${group} 的卡片数不能超过已启用的 ${drafts.size} 条草稿。请保留每条草稿的一张完整卡片或相应冲突。`)
-    }
-    for (const [index, item] of result[group].entries()) {
-      const field = `${group}[${index}]`
-      if (!fits(item.title, 400) || !fits(item.instruction, 8_000)) {
-        throw new CandidateValidationError('optimization_card_text', `${field} 的标题和执行说明须非空，且分别不超过 400 和 8000 字节。`)
+    for (const [index, submitted] of result[group].entries()) {
+      const field = `${group === 'logicCards' ? '逻辑' : '样式'}卡片 ${index + 1}`
+      const item = { ...submitted, sourceRuleIds: [...new Set(submitted.sourceRuleIds)] }
+      const source = drafts.get(item.sourceRuleIds[0])
+      if (!source || item.sourceRuleIds.some(id => drafts.get(id)?.group !== group || drafts.get(id)?.scope !== source.scope)) {
+        suggest(`${field} 已略过。请核对来源 ${ruleIDList(item.sourceRuleIds)}，只合并同组且作用范围相同的已启用草稿。`)
+        continue
       }
-      if (item.sourceRuleIds.length > drafts.size) {
-        throw new CandidateValidationError('optimization_source_count', `${field} 引用的草稿条数不能超过已启用草稿数。`)
+      if (!fits(item.instruction, 8_000)) {
+        suggest(`${field} 的执行说明为空或超过 8000 字节，已略过这张卡片。请补充完整、简洁的执行步骤。`)
+        continue
       }
-      const scope = drafts.get(item.sourceRuleIds[0])?.scope
-      for (const id of item.sourceRuleIds) {
-        const draft = drafts.get(id)
-        if (!draft) {
-          throw new CandidateValidationError('optimization_source_id', `${field} 引用了未知来源 ${ruleIDList([id])}。请直接使用输入中启用草稿的完整 ruleId。`)
-        }
-        if (draft.group !== group) {
-          throw new CandidateValidationError('optimization_source_group', `${field} 中的来源 ${ruleIDList([id])} 属于 ${draft.group}。每张卡片只能合并同组规则，请在正确数组中为该草稿建卡。`)
-        }
-        if (draft.scope !== scope) {
-          throw new CandidateValidationError('optimization_source_scope', `${field} 的来源 ${ruleIDList(item.sourceRuleIds)} 作用范围不同。只合并数据集绑定和排除范围相同的草稿。难以合并时，请按原文分别建卡并各自引用完整 ruleId。`)
-        }
-        if (!narrowing(item, draft.draft)) {
-          throw new CandidateValidationError('optimization_inference_scope',
-            `${field} 推断的数据集超出了来源 ${ruleIDList(item.sourceRuleIds)} 的范围。只能收窄来源草稿已绑定的数据集，排除优先；无法确定时省略 datasetIds 与 excludedDatasetIds。`)
-        }
-        if ([...(item.datasetIds ?? []), ...(item.excludedDatasetIds ?? [])].some(id => !known.has(id))) {
-          throw new CandidateValidationError('optimization_inference_dataset',
-            `${field} 引用了不存在的数据集。请只使用输入 datasetIds 中列出的标识。`)
-        }
-        if (item.fieldBindings?.length) validateBindings(item.fieldBindings, item, draft.draft, catalog, group)
-        uncovered.delete(id)
+      if (!fits(item.title, 400)) {
+        item.title = draftTitle(source)
+        suggest(`${field} 已沿用草稿标题。建议用简短标题概括执行步骤。`)
       }
+      const adviseCard = (note: string) => suggest(`${field}「${item.title}」${note}`)
+      checkInferredScope(item, source.draft, known, adviseCard)
+      if (item.fieldBindings?.length) item.fieldBindings = checkedBindings(item, source.draft, catalog, group, adviseCard)
+      cards[group].push(item)
+      for (const id of item.sourceRuleIds) uncovered.delete(id)
     }
   }
-  if (result.conflicts.length > drafts.size) {
-    throw new CandidateValidationError('optimization_conflict_count', '待确认冲突的数量不能超过已启用草稿数。')
-  }
+  const conflicts: typeof result.conflicts = []
   for (const [index, conflict] of result.conflicts.entries()) {
-    if (!fits(conflict.message, 2_000) || conflict.sourceRuleIds.length > drafts.size ||
-      conflict.sourceRuleIds.some(id => !drafts.has(id))) {
-      throw new CandidateValidationError('optimization_conflict', `请修正 conflicts[${index}]，引用已有的草稿标识，并提供非空且不超过 2000 字节的说明。`)
+    // A traceable conflict is a real execution blocker. Keep it in the
+    // conflict list until the agent supplies a storable business question.
+    if (conflict.sourceRuleIds.some(id => !drafts.has(id))) {
+      suggest(`待确认事项 ${index + 1} 已略过。请核对该事项引用的草稿编号。`)
+      continue
     }
     if (technicalConflict.test(conflict.message) ||
       conflict.message.match(/[A-Za-z_][A-Za-z0-9_]*/g)?.some(name => technicalNames.has(name))) {
-      throw new CandidateValidationError('optimization_business_question', fieldRepair)
+      suggest(fieldRepair)
     }
+    let message = conflict.message
+    if (!fits(message, 2_000)) {
+      message = '这条规则仍有待确认的业务问题。'
+      suggest(`待确认事项 ${index + 1} 的说明为空或超过 2000 字节。请补充需要确认的业务选项。`)
+    }
+    conflicts.push({ message, sourceRuleIds: [...new Set(conflict.sourceRuleIds)] })
     for (const id of conflict.sourceRuleIds) uncovered.delete(id)
+  }
+  if (!summary && !cards.logicCards.length && !cards.styleCards.length && !conflicts.length) {
+    throw new CandidateValidationError('optimization_empty', ['请提交润色正文、可追溯的规则卡片或待确认的业务问题。', ...[...notes].slice(0, 2)].join('\n'))
+  }
+  // Restore omitted rules verbatim in their own group and priority order so
+  // saving a partial polish still preserves every enabled source instruction.
+  for (const group of ['logicCards', 'styleCards'] as const) {
+    const missing = [...uncovered].filter(id => drafts.get(id)!.group === group)
+    if (!missing.length) continue
+    for (const id of missing) {
+      const source = drafts.get(id)!
+      const { draft } = source
+      if (!fits(draft.instruction ?? '', 8_000)) {
+        throw new CandidateValidationError('optimization_coverage', `请为 ${ruleIDList([id])} 提供完整且不超过 8000 字节的执行说明。`)
+      }
+      cards[group].push({ title: draftTitle(source), instruction: draft.instruction, sourceRuleIds: [id] })
+    }
+    const priority = (item: RuleCard) => Math.min(...item.sourceRuleIds.map(id => drafts.get(id)!.order))
+    cards[group].sort((a, b) => priority(a) - priority(b))
+    suggest(`${group === 'logicCards' ? '逻辑' : '样式'}草稿 ${ruleIDList(missing)} 缺少对应卡片，已保留草稿原文。请复核这些规则是否需要补充润色。`)
   }
   // A polished sentence alone cannot run an implicit metric. Check all cards
   // for the source together so one rule can cover several independent datasets.
   for (const [id, terms] of Object.entries(implicitMetrics)) {
     const source = drafts.get(id)?.draft
-    if (!source || result.conflicts.some(c => c.sourceRuleIds.includes(id))) continue
+    if (!source || conflicts.some(c => c.sourceRuleIds.includes(id))) continue
     for (const dataset of known) {
       if (!appliesTo(source, dataset)) continue
-      const cards = result.logicCards.filter(c => c.sourceRuleIds.includes(id) && appliesTo(c, dataset))
-      if (!cards.length) continue
+      const applicable = cards.logicCards.filter(c => c.sourceRuleIds.includes(id) && appliesTo(c, dataset))
+      if (!applicable.length) continue
       for (const term of terms) {
-        if (!cards.some(c => c.fieldBindings?.some(b => b.datasetId === dataset && b.term === term && b.aggregation))) {
-          throw new CandidateValidationError('optimization_implicit_metric',
-            `请为 ${dataset} 的「${term}」提交可执行口径。term 原样复制 implicitMetrics 中的业务词，并给出 aggregation。按行计数用 rows，其余从当前数据集选 fieldId。确有业务歧义才提出业务选项。`)
+        if (!applicable.some(c => c.fieldBindings?.some(b => b.datasetId === dataset && b.term === term && b.aggregation))) {
+          suggest(`${dataset} 的「${term}」尚缺统计口径。请核对 aggregation 与对应字段。按行计数可用 rows，业务含义有歧义时可列为待确认事项。`)
         }
       }
     }
   }
-  if (uncovered.size) {
-    const hint = (['logicCards', 'styleCards'] as const).flatMap(group => {
-      const ids = [...uncovered].filter(id => drafts.get(id)?.group === group)
-      return ids.length ? [`在 ${group} 中补全 ${ruleIDList(ids)}`] : []
-    }).join('，')
-    throw new CandidateValidationError('optimization_coverage', `仍有 ${uncovered.size} 条已启用草稿缺少对应卡片或待确认冲突。请${hint}。难以合并时为每条缺失草稿单独建卡。`)
-  }
-  return { ...result, summary }
+  const validationNotes = [...notes]
+  if (validationNotes.length > 20) validationNotes.splice(19, Infinity, `另有 ${validationNotes.length - 19} 条建议，请一并核对其余卡片。`)
+  return { summary, ...cards, changes, conflicts, ...(validationNotes.length ? { validationNotes } : {}) }
 }
 
 const spanClasses = new Set(['line', 'heading', 'emphasis', 'muted', 'info', 'warning', 'critical'])

@@ -42,7 +42,7 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(engine.RuleOptimization{Summary: fmt.Sprintf("润色 %d", calls.Add(1)),
 			LogicCards: []engine.RuleCard{card(input.Drafts.Logic[0])}, StyleCards: []engine.RuleCard{card(input.Drafts.Style[0])},
-			Changes: []string{}, Conflicts: []engine.RuleConflict{}})
+			Changes: []string{}, Conflicts: []engine.RuleConflict{}, ValidationNotes: []string{"请复核库存统计口径。"}})
 	}))
 	defer upstream.Close()
 	pi := &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
@@ -98,7 +98,8 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 		}
 	}
 	first := post(1, 200, "MISS", false)
-	if first["draftFingerprint"] != drafts.fingerprint() || calls.Load() != 1 {
+	if first["draftFingerprint"] != drafts.fingerprint() || calls.Load() != 1 ||
+		!reflect.DeepEqual(first["validationNotes"], []any{"请复核库存统计口径。"}) {
 		t.Fatal("first request did not return a validated polish", first)
 	}
 	expiry, err := client.Do(t.Context(), "EXPIRETIME", <-keys).Int64()

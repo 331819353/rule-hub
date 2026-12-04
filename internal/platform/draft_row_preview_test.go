@@ -111,7 +111,8 @@ func TestRulePreviewAcceptsInferredScopeAcrossReaders(t *testing.T) {
 	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "stock"}, {DatasetID: "orders"}}, AgentLogicRules: drafts.Logic}
 	result := &engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{{
 		Title: "库存", Instruction: "复核低库存", SourceRuleIDs: []string{"stock"}, RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"stock"}},
-	}}, StyleCards: []engine.RuleCard{}, Changes: []string{}, Conflicts: []engine.RuleConflict{}}
+	}}, StyleCards: []engine.RuleCard{}, Changes: []string{}, Conflicts: []engine.RuleConflict{},
+		Summary: "库存口径的初稿", ValidationNotes: []string{"请核对库存范围。"}}
 	if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), drafts.Logic, drafts.Style) ||
 		!currentRuleOptimization(*result, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
 		t.Fatal("a fresh dataset-specific card was rejected for its original global draft")
@@ -125,8 +126,9 @@ func TestRulePreviewAcceptsInferredScopeAcrossReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	published := publishedEffectRules(cfg)
-	if effectRule(published, "stock") == nil || effectRule(published, "orders") != nil {
-		t.Fatal("the published preview lost the inferred scope")
+	rule := effectRule(published, "stock")
+	if rule == nil || rule["summary"] != nil || !slices.Equal(rule["logic"].([]string), []string{"复核低库存"}) || effectRule(published, "orders") != nil {
+		t.Fatal("the published preview must use the scoped cards when the polish has outstanding advice")
 	}
 }
 

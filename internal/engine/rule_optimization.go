@@ -46,6 +46,7 @@ type RuleOptimization struct {
 	StyleCards       []RuleCard     `json:"styleCards"`
 	Changes          []string       `json:"changes"`
 	Conflicts        []RuleConflict `json:"conflicts"`
+	ValidationNotes  []string       `json:"validationNotes,omitempty"`
 }
 
 // ValidateRuleOptimization accepts the original scope or an explicit narrowing
@@ -107,11 +108,16 @@ func (scope RuleDatasetScope) isInferredSubset(source RuleDatasetScope, allowed 
 func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, checkScope func(*RuleCard, RuleDatasetScope) bool) bool {
 	if result.LogicCards == nil || result.StyleCards == nil || result.Changes == nil || result.Conflicts == nil ||
 		len(result.Summary) > 12000 || result.Summary != "" && strings.TrimSpace(result.Summary) == "" ||
-		len(result.Changes) > 40 || len(result.Conflicts) > len(logic)+len(style) {
+		len(result.Changes) > 40 || len(result.ValidationNotes) > 20 {
 		return false
 	}
 	for _, change := range result.Changes {
 		if strings.TrimSpace(change) == "" || len(change) > 2000 {
+			return false
+		}
+	}
+	for _, note := range result.ValidationNotes {
+		if strings.TrimSpace(note) == "" || len(note) > 2000 {
 			return false
 		}
 	}
@@ -132,9 +138,8 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 	}
 	covered := map[string]bool{}
 	for kind, group := range [][]RuleCard{result.LogicCards, result.StyleCards} {
-		if len(group) > len(drafts) {
-			return false
-		}
+		// One source may need several steps or dataset-specific cards. Each
+		// card still needs its own valid source, scope and field bindings.
 		for i := range group {
 			card := &group[i]
 			if strings.TrimSpace(card.Title) == "" || len(card.Title) > 400 || strings.TrimSpace(card.Instruction) == "" ||
