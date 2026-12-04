@@ -59,3 +59,52 @@ func TestPiActivityStreamErrors(t *testing.T) {
 		}
 	}
 }
+
+// A rule preview uses one public log for independent script and report workflows.
+func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != previewStreamType {
+			t.Errorf("missing progress negotiation on %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", previewStreamType)
+		out := json.NewEncoder(w)
+		_ = out.Encode(body{"type": "data", "data": body{
+			"stage": "planning", "message": "收到模型响应", "modelAttempt": 1, "private": "private payload",
+		}})
+		_ = out.Encode(body{"type": "complete", "data": body{"ok": true}})
+	}))
+	defer upstream.Close()
+	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	req := httptest.NewRequest(http.MethodPost, "/preview", nil).WithContext(t.Context())
+	req.Header.Set("Accept", previewStreamType)
+	w := httptest.NewRecorder()
+	rq := &request{r: req, w: w}
+	rq.acceptRulePreviewActivity()
+	for _, operation := range []string{"generate-analysis", "processed-conclusion"} {
+		var result struct{ OK bool }
+		if err := client.run(rq.r.Context(), operation, body{}, &result); err != nil || !result.OK {
+			t.Fatalf("%s: %+v, %v", operation, result, err)
+		}
+	}
+	rq.previewStream.finish(body{"unitConclusion": true}, nil)
+	if strings.Contains(w.Body.String(), "private payload") {
+		t.Fatal("private provider content was relayed")
+	}
+	var stages, messages []string
+	dec := json.NewDecoder(w.Body)
+	for dec.More() {
+		var frame struct {
+			Type string
+			Data piActivity
+		}
+		if err := dec.Decode(&frame); err != nil {
+			t.Fatal(err)
+		}
+		stages = append(stages, frame.Type+":"+frame.Data.Stage)
+		messages = append(messages, frame.Data.Message)
+	}
+	if !slices.Equal(stages, []string{"data:requested", "data:planning", "data:requested", "data:planning", "complete:"}) ||
+		!strings.Contains(messages[0], "数据加工脚本") || !strings.Contains(messages[2], "综合结论") {
+		t.Fatalf("unexpected stream: %v %v", stages, messages)
+	}
+}

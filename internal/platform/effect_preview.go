@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"net/http"
 	"slices"
@@ -362,6 +363,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	if !exists || binding.Disabled || !granted {
 		return nil, 0, denied()
 	}
+	if kind == ruleConfigurations {
+		rq.acceptRulePreviewActivity()
+	}
 	design := rulePreviewAnalysis(cfg, version.Config)
 	scope, _ := publishedEffectScope(rq, selected, binding, access)
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
@@ -371,6 +375,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	} else if stored != nil && (stored.Preview != nil || stored.SampleCount == 0) {
 		if spec := version.RulePackage.script(datasetID); spec != nil {
 			stored.explainPlan(spec.Plan)
+		}
+		if err := rulePreviewActivity(rq.r.Context(), "cached", "已读取该版本保存的效果预览。"); err != nil {
+			return nil, 0, err
 		}
 		if kind == ruleConfigurations {
 			stored.Preview = previewConclusions(stored.Preview)
@@ -383,6 +390,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		return nil, 0, badConfig("/optimization", "此版本的数据集有待确认的规则冲突")
 	}
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(1)))
+	if err := rulePreviewActivity(rq.r.Context(), "executing", fmt.Sprintf("正在生成第 %d 版的效果预览。", input.Version)); err != nil {
+		return nil, 0, err
+	}
 	sample, err := s.collectEffectSample(rq, cfg, datasetID, rulePreviewSampleSize)
 	if err != nil {
 		return nil, 0, err

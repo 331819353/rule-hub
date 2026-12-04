@@ -41,6 +41,7 @@ test('分组规则在数据、结论和发布计划中使用相同的分组口�
   expect(raw.sampleCount).toBeGreaterThan(expected.size)
   await page.route('**' + path + '/rule-optimization', route => route.fulfill({ json: { data: { fallback: { mode: 'original-drafts' } } } }))
   await page.goto('/records/' + session.contentScope + path)
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect(page.getByText('规则仍待润色，暂无可展示的结论。')).toBeVisible()
   await expect(page.getByRole('region', { name: '规则预览数据' })).toHaveCount(0)
   const checked = await admin('POST', path + '/execution-plan', {})

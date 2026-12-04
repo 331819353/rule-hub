@@ -2,10 +2,10 @@ import { ChevronDown } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { adminPreviewStream, arrayValue, textValue, type JsonObject, type SourceTable } from './api'
 import { published } from './ConfigFields'
-import { DatasetRulePreview, UnitRuleConclusion } from './EffectResult'
+import { RuleEffectResults } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
-import { RulePolishActivity, type PolishActivity } from './RulePolishActivity'
+import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 import { SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { analysisUnitSelection, ruleDraftValues } from './Resources'
 import { appliesToDataset, boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
@@ -23,7 +23,7 @@ type Optimization = {
   conflicts: { sourceRuleIds: string[]; message: string }[]
 }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
-type OptimizationState = PolishScope & { pages: PolishActivity[] } &
+type OptimizationState = PolishScope & { pages: PiActivity[] } &
   ({ status: 'running' | 'complete' | 'fallback' } | { status: 'error'; error: unknown })
 // The rules a stored polish was generated from. A polish answer that no longer
 // matches the form means the rules changed after it was produced.
@@ -170,17 +170,14 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const autoPolished = useRef(false)
   const previewRecovery = useRef<(PolishScope & { rejected: Optimization }) | undefined>(undefined)
   const activePolish = useRef<AbortController | undefined>(undefined)
-  const [previewCollapsed, setPreviewCollapsed] = useState(false)
+  const [openedPreview, setOpenedPreview] = useState<string>()
   const previewId = useId()
-  // Process this editor's datasets in display order. Cancelled revisions release
-  // their place in the queue before a new preview or conclusion begins.
-  const pendingDataset = useRef(Promise.resolve())
-  const enqueuePreview = useCallback((work: () => Promise<void>) => {
-    pendingDataset.current = pendingDataset.current.then(work, work)
-  }, [])
-
   const drafts = ruleDrafts(config)
   const draftKey = JSON.stringify(drafts)
+  // An open preview belongs to the snapshot the reader explicitly requested.
+  const previewScope = JSON.stringify([path, draftRevision, unsignedDraftKey(config)])
+  const previewOpen = openedPreview === previewScope
+  useEffect(() => { setOpenedPreview(undefined) }, [previewScope])
   const savedDraftKey = savedConfig && JSON.stringify(ruleDrafts(savedConfig))
   const draftsEdited = savedDraftKey !== undefined && savedDraftKey !== draftKey
   const active = [...drafts.logic, ...drafts.style].filter(rule => rule.enabled === true)
@@ -238,17 +235,14 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     const sent = polishScope(revision, JSON.stringify(body.drafts))
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
-    const pages: PolishActivity[] = []
+    const pages: PiActivity[] = []
     setOptimizationResult({ ...sent, status: 'running', pages: [] })
     try {
-      const data = await withPreviewConnectionRecovery(() => adminPreviewStream<OptimizationResponse, PolishActivity>(path + '/rule-optimization', {
+      const data = await withPreviewConnectionRecovery(() => adminPreviewStream<OptimizationResponse, PiActivity>(path + '/rule-optimization', {
         method: 'POST', csrf, signal, body,
       }, event => {
         if (signal.aborted) return
-        // A model response grows in place. Every other observation is a separate
-        // history entry, including repeated stages such as validation and repair.
-        if (event.modelAttempt && pages.at(-1)?.modelAttempt === event.modelAttempt) pages[pages.length - 1] = event
-        else pages.push(event)
+        appendPiActivity(pages, event)
         setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
       }), signal, () => pages.length === 0)
       if (signal.aborted) return
@@ -351,11 +345,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         : active.length > 0 && !complete ? <Guidance className="spaced">填写所有启用的草稿后可润色规则。</Guidance>
         : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，保存草稿后将重新润色规则。</Guidance> : null}
     </Card>
-    <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={previewCollapsed}>
+    <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
       <Card title="规则润色" className="rule-flow-optimized" actions={optimization
         ? optimization.conflicts.length ? <Badge tone="warning">待处理冲突</Badge> : <Badge tone="success">已润色</Badge>
         : usingDrafts ? <Badge tone="warning">保留原草稿</Badge> : undefined}>
-        {settled?.status === 'running' && <RulePolishActivity key={settled.revision} pages={settled.pages} running />}
+        {settled?.status === 'running' && <PiAgentActivity key={settled.revision} pages={settled.pages} running task="润色" />}
         {usingDrafts && <Guidance><p role="status">当前草稿已保留，请在润色完成后查看综合结论。</p></Guidance>}
         {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
           fallback="本次润色暂未生成，当前规则草稿已保留。" />}
@@ -385,42 +379,35 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           : polishable ? '正在准备润色规则。' : '填写规则草稿后，保存草稿时将润色规则。'}</Empty>}
         {settled && settled.status !== 'running' && settled.pages.length > 0 &&
           <details className="rule-flow-disclosure"><summary>查看本次润色进度</summary>
-            <div className="rule-disclosure-content"><RulePolishActivity key={settled.revision} pages={settled.pages} running={false} /></div>
+            <div className="rule-disclosure-content"><PiAgentActivity key={settled.revision} pages={settled.pages} running={false} task="润色" /></div>
           </details>}
       </Card>
       <Card title="效果预览" className="rule-flow-preview" actions={<Button className="compact-button"
-        aria-expanded={!previewCollapsed} aria-controls={previewId} onClick={() => setPreviewCollapsed(!previewCollapsed)}>
-        {previewCollapsed ? '展开预览' : '收起预览'}<ChevronDown size={16} aria-hidden="true" />
+        aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview}
+        onClick={() => setOpenedPreview(previewOpen ? undefined : previewScope)}>
+        {previewOpen ? '收起预览' : '开始预览'}<ChevronDown size={16} aria-hidden="true" />
       </Button>}>
-        <div id={previewId} hidden={previewCollapsed}>
-          {optimization && datasets.length > 0 &&
-            <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
-          {!canPreview ? <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>
-            : !datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
-            : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
-            : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
-            : !previewInput && settled?.status === 'running' && previewRecovery.current?.revision === draftRevision &&
-              previewRecovery.current.rules === draftKey ? <Loading label="正在按当前草稿刷新效果预览" />
-            : !previewInput ? <Empty>{!active.length ? '添加规则后可预览结论。'
-              : !complete ? '请先补全已启用的规则草稿。'
-              : draftsEdited || stalePolish ? '保存草稿并完成润色后可预览结论。'
-              : usingDrafts ? '规则仍待润色，暂无可展示的结论。' : '正在准备规则预览。'}</Empty>
-            : <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">{datasets.map(dataset => {
-              const name = datasetNames.get(dataset.datasetId) ?? dataset.datasetId
-              const hasConflict = conflictedRules.some(rule => appliesToDataset(rule as RuleDatasetScope, dataset.datasetId))
-              return <section key={dataset.datasetId}>
-                <h3>{name}</h3>
-                {!dataset.tableId ? <Empty>此数据集还没有配置结果表。</Empty>
-                  : hasConflict ? <Empty>解决适用于此数据集的规则冲突后，预览将自动渲染。</Empty>
-                  : <DatasetRulePreview key={draftRevision} path={path + '/rule-application-preview'} csrf={csrf} input={previewInput}
-                    datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name}
-                    onStaleOptimization={refreshStaleOptimization} enqueue={enqueuePreview} />}
-              </section>
-            })}
-              {optimization && conflictedRules.length === 0 && datasets.every(dataset => dataset.tableId) &&
-                <UnitRuleConclusion path={path} csrf={csrf} input={previewInput}
-                  enqueue={enqueuePreview} />}
-            </div>}
+        {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
+        <div id={previewId} hidden={!previewOpen}>
+          {previewOpen && <>
+            {optimization && datasets.length > 0 &&
+              <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
+            {!datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
+              : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
+              : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
+              : !previewInput && settled?.status === 'running' && previewRecovery.current?.revision === draftRevision &&
+                previewRecovery.current.rules === draftKey ? <Loading label="正在按当前草稿刷新效果预览" />
+              : !previewInput ? <Empty>{!active.length ? '添加规则后可预览结论。'
+                : !complete ? '请先补全已启用的规则草稿。'
+                : draftsEdited || stalePolish ? '保存草稿并完成润色后可预览结论。'
+                : usingDrafts ? '规则仍待润色，暂无可展示的结论。' : '正在准备规则预览。'}</Empty>
+              : <RuleEffectResults key={previewInput} path={path} csrf={csrf} input={previewInput} explicitDatasets={explicitDatasets}
+                onStaleOptimization={refreshStaleOptimization} datasets={datasets.map(dataset => ({
+                  id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
+                  status: !dataset.tableId ? 'unconfigured'
+                    : conflictedRules.some(rule => appliesToDataset(rule as RuleDatasetScope, dataset.datasetId)) ? 'conflicted' : 'ready',
+                }))} />}
+          </>}
         </div>
       </Card>
     </div>

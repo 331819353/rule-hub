@@ -106,6 +106,7 @@ test('规则效果仅展示结论，并保留预算、空结果及失败状态',
   const missingDefault = page.waitForResponse(response => new URL(response.url()).pathname === endpoint &&
     response.request().method() === 'POST' && response.request().postDataJSON().datasetId === 'missing_default')
   await page.goto('/records/' + fixture.tenantId + rules)
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   const [calculated, unprocessed, noRows, allDropped] = await realSamples
   const failure = await missingDefault
   expect(failure.status()).toBe(422)

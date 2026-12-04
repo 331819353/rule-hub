@@ -12,7 +12,12 @@ const polished = {
 }
 
 declare global {
-  interface Window { sendPolishFrame: (frame: { type: string; data: unknown }) => void }
+  interface Window {
+    sendPolishFrame: (frame: { type: string; data: unknown }) => void
+    sendRulePreviewFrame: (frame: { type: string; data: unknown }) => void
+    rulePreviewRequests: string[]
+    abortedRulePreviews: number
+  }
 }
 
 // Create a stored rule revision for the editor. Tests that mock Pi's cards also
@@ -91,7 +96,12 @@ test('已保存的润色过期后，多个数据集自动共享一次结论刷�
     await route.fulfill({ json: { data: { sampleCount: 1, sample: { columns: [], rows: [] },
       preview: { title: datasetId, html: '<p>已更新 ' + datasetId + '</p>', sampleRows: [], notes: [] } } } })
   })
+  await page.route('**' + base + rules + '/rule-conclusion-preview', route => {
+    expect(route.request().postDataJSON().optimization?.draftFingerprint).toBe('refreshed')
+    return route.fulfill({ json: { data: { unitConclusion: null } } })
+  })
   await page.goto('/records/' + fixture.tenantId + rules)
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect.poll(() => polishes).toBe(1)
   finishPolish()
   const conclusions = page.getByRole('region', { name: '规则预览结论' })
@@ -122,6 +132,7 @@ test('刷新期间的未保存编辑优先，旧的润色结果不会覆盖预�
     return route.fulfill(stalePreview)
   })
   await page.goto('/records/' + fixture.tenantId + rules)
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect.poll(() => polishes).toBe(1)
   const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
   const edited = '当 amount 小于 2 时，标记为复核'
@@ -157,12 +168,14 @@ test('替换结果仍过期时保留草稿，普通冲突会保留具体提示',
     return route.fallback()
   })
   await page.goto('/records/' + fixture.tenantId + rules)
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect(page.getByText('当前草稿已保留，请在润色完成后查看综合结论。', { exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: '规则预览数据' })).toHaveCount(0)
   expect(rejected).toBe(2)
   expect(polishes).toBe(1)
   conflict = true
   await page.reload()
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect(page.getByText('请先处理适用于该数据集的冲突', { exact: true })).toBeVisible()
   expect(polishes).toBe(1)
 })
@@ -193,6 +206,8 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
   const step = page.getByRole('listitem').filter({ hasText: optimization.logicCards[0].instruction }).first()
   await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
   await expect(step.getByText('绑定 库存样本')).toBeVisible()
+  expect(order).toEqual(['polish'])
+  await page.getByRole('button', { name: '开始预览', exact: true }).click()
   await expect(page.getByText('本次加工结果没有符合规则的结论。')).toBeVisible()
   await expect(page.locator('.rule-flow-preview').getByRole('button', { name: '数据', exact: true })).toHaveCount(0)
   await expect(page.getByRole('region', { name: '规则预览结论' }).getByRole('table')).toHaveCount(0)
@@ -347,4 +362,75 @@ test('润色进度跟随实际阶段，可翻页回看，并在保存新修订�
   await send('complete', { fallback: { mode: 'original-drafts' } })
   await expect(page.getByText('当前草稿已保留，请在润色完成后查看综合结论。', { exact: true })).toBeVisible()
   await expect(progress).toBeHidden()
+})
+
+// Simulate incrementally flushed Pi activity for the two requests in a preview.
+test('点击后才运行效果预览，统一展示加工和综合结论日志', async ({ page, baseURL }) => {
+  const { fixture, base, rules } = await ruleFixture(page, baseURL!, '效果预览进度验收')
+  await openWithStoredPolish(page, base + rules)
+  await page.addInitScript(prefix => {
+    const original = window.fetch.bind(window)
+    window.rulePreviewRequests = []
+    window.abortedRulePreviews = 0
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href)
+      const operation = url.pathname.slice(prefix.length)
+      if (!url.pathname.startsWith(prefix) || !['/rule-application-preview', '/rule-conclusion-preview'].includes(operation)) {
+        return original(input, init)
+      }
+      window.rulePreviewRequests.push(operation)
+      if (new Headers(init?.headers).get('Accept') !== 'application/x-ndjson') return original(input, init)
+      const stream = new ReadableStream<Uint8Array>({ start(controller) {
+        let finished = false
+        window.sendRulePreviewFrame = frame => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(frame) + '\n'))
+          if (frame.type !== 'data') {
+            finished = true
+            controller.close()
+          }
+        }
+        init?.signal?.addEventListener('abort', () => {
+          if (finished) return
+          window.abortedRulePreviews++
+          controller.error(init.signal?.reason)
+        }, { once: true })
+      } })
+      return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }))
+    }
+  }, base + rules)
+  await page.goto('/records/' + fixture.tenantId + rules)
+  await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
+  const start = page.getByRole('button', { name: '开始预览', exact: true })
+  await expect(start).toHaveAttribute('aria-expanded', 'false')
+  expect(await page.evaluate(() => window.rulePreviewRequests)).toEqual([])
+
+  await start.click()
+  const progress = page.getByRole('region', { name: 'Pi Agent 效果预览进度' })
+  const requests = () => page.evaluate(() => [...window.rulePreviewRequests])
+  await expect.poll(requests).toEqual(['/rule-application-preview'])
+  await expect(progress.getByRole('status')).toHaveText('等待效果预览服务响应…')
+  const send = (type: string, data: unknown) => page.evaluate(frame => window.sendRulePreviewFrame(frame), { type, data })
+  await send('data', { stage: 'planning', message: '加工请求已发起。', modelAttempt: 1 })
+  await send('data', { stage: 'planning', message: '已收到加工脚本响应片段。', modelAttempt: 1 })
+  await expect(progress.getByRole('status')).toHaveText('已收到加工脚本响应片段。')
+  await expect(progress).toContainText('1 / 1')
+  await send('complete', { sampleCount: 1, preview: { title: '库存样本', html: '<span>已生成数据集结论。</span>', notes: [], sampleRows: [] } })
+  await expect.poll(requests).toEqual(['/rule-application-preview', '/rule-conclusion-preview'])
+  await send('data', { stage: 'planning', message: '正在生成综合结论。', modelAttempt: 1 })
+  await expect(progress).toContainText('2 / 2')
+  await progress.getByRole('button', { name: '上一页' }).click()
+  await expect(progress.getByRole('status')).toHaveText('已收到加工脚本响应片段。')
+  await send('complete', { unitConclusion: { title: '库存结论', sections: [{ heading: '发现', layout: 'paragraphs', items: ['库存需要复核。'] }] } })
+  await expect(page.getByText('库存需要复核。')).toBeVisible()
+  await page.getByText('查看本次预览进度', { exact: true }).click()
+  await expect(progress.getByRole('status')).toHaveText('正在生成综合结论。')
+
+  await page.getByRole('button', { name: '收起预览', exact: true }).click()
+  await expect(page.getByText('库存需要复核。')).toHaveCount(0)
+  expect(await requests()).toHaveLength(2)
+  await start.click()
+  await expect.poll(requests).toHaveLength(3)
+  await page.getByRole('button', { name: '收起预览', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => window.abortedRulePreviews)).toBe(1)
+  await expect(progress).toHaveCount(0)
 })

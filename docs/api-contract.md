@@ -462,6 +462,8 @@ X-CSRF-Token: <session-token>
 
 规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端先为每个数据集核对适用的逻辑和样式规则，在全部数据集完成加工后读取其结果，组织带有加工行证据的综合结论并复核权限。缺少润色规则或仅有来源样本时，不能生成综合结论。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
 
+规则配置编辑器在用户点击「开始预览」后才请求数据集和综合结论。收起预览或切换草稿时取消尚未完成的请求。数据集预览、综合结论和版本补存预览支持 `Accept: application/x-ndjson`，使用与规则润色一致的进度格式，随实际执行推送数据集加工、缓存复用和 Pi Agent 的规划、校验、修订及复核。完成后可在本次预览内翻页回看。普通 JSON 请求仍直接返回最终结果。
+
 加工数据集有独立的每日 Redis 缓存，按租户、身份、版本或草稿、字段与组织权限、有效查询参数和源配置隔离。草稿样本、主题样本和服务全量各用自己的缓存。数据和结论服务可复用同一份全量产物。UTC+8 午夜到期，源读取或加工失败不写入。在实际检查中间缓存的响应中，`X-RuleHub-Dataset-Cache` 可取 `HIT`、`MISS`、`MIXED`、`BYPASS`。主题最终输出缓存仍使用 `X-RuleHub-Cache`。
 
 规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿、已配置的适用范围和数据集显示名称。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果及其建议一并写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。

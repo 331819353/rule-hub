@@ -9,12 +9,43 @@ import (
 	"time"
 )
 
-// piActivity contains the optimizer's public log text and optional model call
+// piActivity contains public workflow progress and an optional model call
 // number. Older Pi services send just the stage.
 type piActivity struct {
 	Stage        string `json:"stage"`
 	Message      string `json:"message"`
 	ModelAttempt int    `json:"modelAttempt"`
+}
+
+type piPreviewActivityKey struct{}
+
+// acceptRulePreviewActivity carries the negotiated progress stream through the
+// preview's data processing, script authoring and conclusion stages.
+func (rq *request) acceptRulePreviewActivity() {
+	rq.acceptPreviewStream()
+	if rq.previewStream != nil {
+		rq.r = rq.r.WithContext(context.WithValue(rq.r.Context(), piPreviewActivityKey{}, rq.previewStream))
+	}
+}
+
+// rulePreviewActivity sends platform observations only for an opted-in preview.
+func rulePreviewActivity(ctx context.Context, stage, message string) error {
+	if stream, ok := ctx.Value(piPreviewActivityKey{}).(*previewStream); ok {
+		return stream.sendPiActivity(piActivity{Stage: stage, Message: message})
+	}
+	return nil
+}
+
+// Rule preview can run several independent workflows, each with its own model
+// attempt numbers. A labelled start event marks the boundary between calls.
+var rulePreviewWorkflowLabels = map[string]string{
+	"bind-data-rules":      "核对统计规则和字段",
+	"calculate":            "核验预实差计算",
+	"generate-package":     "编写并核验规则脚本",
+	"generate-analysis":    "编写并试跑数据加工脚本",
+	"repair-analysis":      "修复数据加工脚本",
+	"preview":              "生成数据集结论",
+	"processed-conclusion": "依据加工数据生成综合结论",
 }
 
 // sendPiActivity timestamps each observation on one clock and flushes it to this

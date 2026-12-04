@@ -995,9 +995,17 @@ test('a processed conclusion reads both complete datasets and resolves reference
   const service = await startService(t, (_payload,turn)=>actions[turn-1])
   const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',
     rule:{logic:[name + '观察末项'], style:i ? ['强调末项'] : []}, rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
-  const resp = await service.run('processed-conclusion',{title:'比较',design:'列出末项',datasets})
-  assert.equal(resp.status,200)
-  const report = await resp.json()
+  const resp = await service.run('processed-conclusion', { title: '比较', design: '列出末项', datasets },
+    undefined, undefined, undefined, { Accept: 'application/x-ndjson' })
+  assert.equal(resp.status, 200)
+  assert.equal(resp.headers.get('content-type'), 'application/x-ndjson')
+  const frames = (await resp.text()).trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(frames[0].data.modelAttempt, 1)
+  assert.equal(frames[0].data.stage, 'planning')
+  assert.ok(frames.some(frame => frame.type === 'data' && frame.data.stage === 'repairing'))
+  assert.ok(frames.some(frame => frame.type === 'data' && frame.data.stage === 'reviewing'))
+  assert.equal(frames.at(-1).type, 'complete')
+  const report = frames.at(-1).data
   assert.deepEqual(report.sections[0].rows,[['A','late-a'],['B','late-b']])
   assert.deepEqual(report.references,[{dataset:'d1',row:3},{dataset:'d2',row:3}])
   assert.equal(report.tones['/sections/0/rows/1/1'], 'emphasis')

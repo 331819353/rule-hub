@@ -1,6 +1,6 @@
 import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
-import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
+import { APIError, admin, adminPreviewStream, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { TopicOutputs } from './TopicOutputs'
@@ -12,6 +12,7 @@ import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { EffectPreviewLayout } from './EffectPreviewLayout'
 import { TopicEffectPreview } from './EffectResult'
+import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
 import type { PreviewTool } from './assistantBinding'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
@@ -925,6 +926,9 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
   const [candidate, setCandidate] = useState<JsonObject>()
   const [busy, setBusy] = useState('')
   const [savedPreview, setSavedPreview] = useState<{ version: number; saved: number; total: number; error?: unknown }>()
+  const [previewLog, setPreviewLog] = useState<{ version: number; pages: PiActivity[] }>()
+  const previewRequest = useRef<AbortController | undefined>(undefined)
+  useEffect(() => () => previewRequest.current?.abort(), [path])
   const active = versions.data?.find(item => item.version === (detailVersion ?? selected))
   const previewDatasets = canSavePreview && active?.status !== 'retired' ? sceneDatasets(active?.config).filter(item => item.tableId) : []
   const canRestore = permitted(saved.capabilities, resources[type].capability + '.restore')
@@ -962,20 +966,44 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
     }
   }
 
+  // Save the selected version's effects in dataset order and relay each Pi run.
   async function savePreview() {
     if (!active || !previewDatasets.length) return
+    const controller = new AbortController()
+    previewRequest.current = controller
+    const { signal } = controller
+    const history: PiActivity[] = []
     setBusy('preview')
     onError(undefined)
     setSavedPreview(undefined)
+    setPreviewLog({ version: active.version, pages: [] })
+    let saved = 0
+    let failure: unknown
     try {
-      const results = await Promise.allSettled(previewDatasets.map(item => admin<{ fallback?: PreviewFallback }>(path + '/published-rule-preview', {
-        method: 'POST', csrf, body: { version: active.version, datasetId: Array.isArray(active.config?.datasets) ? item.datasetId : undefined },
-      })))
-      const failed = results.find(result => result.status === 'rejected')
-      const saved = results.filter(result => result.status === 'fulfilled' && !result.value.fallback).length
-      setSavedPreview({ version: active.version, saved, total: results.length, error: failed?.reason })
+      for (const item of previewDatasets) {
+        let received = false
+        try {
+          const result = await withPreviewConnectionRecovery(() => adminPreviewStream<{ fallback?: PreviewFallback }, PiActivity>(
+            path + '/published-rule-preview', {
+              method: 'POST', csrf, signal,
+              body: { version: active.version, datasetId: Array.isArray(active.config?.datasets) ? item.datasetId : undefined },
+            }, event => {
+              if (signal.aborted) return
+              appendPiActivity(history, event, received)
+              received = true
+              setPreviewLog({ version: active.version, pages: [...history] })
+            }), signal, () => !received)
+          if (signal.aborted) return
+          if (!result.fallback) saved++
+        } catch (error) {
+          if (signal.aborted) return
+          failure ??= error
+        }
+      }
+      setSavedPreview({ version: active.version, saved, total: previewDatasets.length, error: failure })
     } finally {
-      setBusy('')
+      if (previewRequest.current === controller) previewRequest.current = undefined
+      if (!signal.aborted) setBusy('')
     }
   }
 
@@ -1021,6 +1049,12 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
               versions.reload()
             }}>下线版本</ConfirmAction>}
         </div>
+        {previewLog?.version === active.version && (busy === 'preview'
+          ? <PiAgentActivity pages={previewLog.pages} running task="效果预览" />
+          : previewLog.pages.length > 0 && <details className="rule-flow-disclosure">
+            <summary>查看本次预览进度</summary>
+            <div className="rule-disclosure-content"><PiAgentActivity pages={previewLog.pages} running={false} task="效果预览" /></div>
+          </details>)}
         {savedPreview?.version === active.version && (savedPreview.saved === savedPreview.total
           ? <Success>版本效果预览已保存。</Success>
           : <>

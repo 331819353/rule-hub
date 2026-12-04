@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { admin, adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
@@ -10,6 +10,7 @@ import { ConclusionText, TopicConclusion, type TopicConclusionReport } from './T
 import { RuleBudgetPreview, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
 
 import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
+import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 
 type RenderedEffect = {
   title: string
@@ -65,48 +66,112 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   })}</div>
 }
 
-/** Loads individual conclusions in dataset order before the combined report. */
-export function DatasetRulePreview({ path, csrf, input, datasetId, name, onStaleOptimization, enqueue }: {
-  path: string
-  csrf: string
-  input: string
-  datasetId?: string
-  name: string
+type PreviewOutcome<T> = { data: T } | { error: unknown }
+type UnitConclusionResponse = { unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & { message?: string } }
+type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' | 'conflicted' }
+
+/** Runs one opened preview in dataset order and keeps a single paginated log. */
+export function RuleEffectResults({ path, csrf, input, datasets, explicitDatasets, onStaleOptimization }: {
+  path: string; csrf: string; input: string; datasets: RulePreviewDataset[]; explicitDatasets: boolean
   onStaleOptimization: () => boolean
-  enqueue: (work: () => Promise<void>) => void
 }) {
-  const [response, setResponse] = useState<{ key: string; data: PreviewResponse } | { key: string; error: unknown }>()
-  const previewInput = useMemo(() => JSON.parse(input), [input])
-  const requestKey = JSON.stringify([path, input, datasetId])
-  const alreadyRendered = response?.key === requestKey && 'data' in response
+  const [results, setResults] = useState<Record<string, PreviewOutcome<PreviewResponse>>>({})
+  const [conclusion, setConclusion] = useState<PreviewOutcome<UnitConclusionResponse>>()
+  const [pages, setPages] = useState<PiActivity[]>([])
+  const [running, setRunning] = useState(true)
+  const readyIDs = JSON.stringify(datasets.filter(dataset => dataset.status === 'ready').map(dataset => dataset.id))
+  const allReady = datasets.every(dataset => dataset.status === 'ready')
 
   useEffect(() => {
-    if (alreadyRendered) return
     const controller = new AbortController()
     const { signal } = controller
-    async function request() {
-      if (signal.aborted) return
-      try {
-        const data = await withPreviewConnectionRecovery(() => admin<PreviewResponse>(path, {
-          method: 'POST', csrf, signal, body: { ...previewInput, datasetId },
-        }), signal)
-        if (!signal.aborted) setResponse({ key: requestKey, data })
-      } catch (error) {
+    const requestInput = JSON.parse(input)
+    const history: PiActivity[] = []
+    setResults({})
+    setConclusion(undefined)
+    setPages([])
+    setRunning(true)
+
+    function query<Result>(action: string, body: object) {
+      let received = false
+      return withPreviewConnectionRecovery(() => adminPreviewStream<Result, PiActivity>(path + action, {
+        method: 'POST', csrf, signal, body,
+      }, event => {
         if (signal.aborted) return
-        // Only stale cards can be refreshed. Conflicts and permission errors
-        // keep their own message and do not start a polishing request.
-        if (previewInput.optimization && error instanceof APIError && error.body.field === '/optimization' &&
-          error.body.details?.reason === 'STALE_RULE_OPTIMIZATION' && onStaleOptimization()) return
-        setResponse({ key: requestKey, error })
+        appendPiActivity(history, event, received)
+        received = true
+        setPages([...history])
+      }), signal, () => !received)
+    }
+
+    function stale(error: unknown) {
+      return error instanceof APIError && error.body.field === '/optimization' &&
+        error.body.details?.reason === 'STALE_RULE_OPTIMIZATION' && onStaleOptimization()
+    }
+
+    async function run() {
+      if (signal.aborted) return
+      let failed = false
+      try {
+        for (const id of JSON.parse(readyIDs) as string[]) {
+          try {
+            const data = await query<PreviewResponse>('/rule-application-preview', {
+              ...requestInput, datasetId: explicitDatasets ? id : undefined,
+            })
+            if (signal.aborted) return
+            setResults(current => ({ ...current, [id]: { data } }))
+          } catch (error) {
+            if (signal.aborted || stale(error)) return
+            setResults(current => ({ ...current, [id]: { error } }))
+            failed = true
+          }
+        }
+        if (allReady && !failed) {
+          try {
+            const data = await query<UnitConclusionResponse>('/rule-conclusion-preview', requestInput)
+            if (!signal.aborted) setConclusion({ data })
+          } catch (error) {
+            if (!signal.aborted && !stale(error)) setConclusion({ error })
+          }
+        }
+      } finally {
+        if (!signal.aborted) setRunning(false)
       }
     }
-    enqueue(request)
-    return () => controller.abort()
-  }, [path, csrf, previewInput, datasetId, requestKey, alreadyRendered, onStaleOptimization, enqueue])
 
-  if (response?.key !== requestKey) return <Loading label="效果预览渲染中" />
-  if ('error' in response) return <PreviewProcessingNotice error={response.error} fallback="当前没有可展示的效果预览。" />
-  const data = response.data
+    // Strict Mode can discard the initial mount before any request is needed.
+    queueMicrotask(() => void run())
+    return () => controller.abort()
+  }, [path, csrf, input, readyIDs, allReady, explicitDatasets, onStaleOptimization])
+
+  return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
+    {running ? <PiAgentActivity pages={pages} running task="效果预览" /> : pages.length > 0 &&
+      <details className="rule-flow-disclosure">
+        <summary>查看本次预览进度</summary>
+        <div className="rule-disclosure-content"><PiAgentActivity pages={pages} running={false} task="效果预览" /></div>
+      </details>}
+    {datasets.map(({ id, name, status }) => {
+      const result = results[id]
+      return <section key={id}>
+        <h3>{name}</h3>
+        {status === 'unconfigured' ? <Empty>此数据集还没有配置结果表。</Empty>
+          : status === 'conflicted' ? <Empty>解决适用于此数据集的规则冲突后，可预览结论。</Empty>
+          : !result ? <Loading label="正在处理数据集" />
+          : 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="当前没有可展示的效果预览。" />
+          : <DatasetConclusion data={result.data} name={name} />}
+      </section>
+    })}
+    {allReady && <section className="unit-processed-conclusion" aria-label="单元综合结论">
+      {!conclusion ? running ? <Loading label="正在汇总加工结果" /> : <Empty>请处理数据集的问题后重新预览。</Empty>
+        : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
+        : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="单元综合结论" />
+        : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
+    </section>}
+  </div>
+}
+
+/** Shows the statistics and verified conclusion for a completed dataset. */
+function DatasetConclusion({ data, name }: { data: PreviewResponse; name: string }) {
   return <>
     <div className="preview-summary spaced" role="status">
       <span>{data.sourceRowCount ?? data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
@@ -118,38 +183,6 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, onStale
     {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
     <RuleDatasetResult data={data} name={name} />
   </>
-}
-
-/** Reuses the combined report for the current revision and effective rules. */
-export function UnitRuleConclusion({ path, csrf, input, enqueue }: {
-  path: string; csrf: string; input: string; enqueue: (work: () => Promise<void>) => void
-}) {
-  const key = JSON.stringify([path, input])
-  const [state, setState] = useState<{key: string; report?: TopicConclusionReport; message?: string; error?: unknown}>()
-  const settled = state?.key === key
-  useEffect(() => {
-    if (settled) return
-    const controller = new AbortController()
-    const signal = controller.signal
-    enqueue(async () => {
-      if (signal.aborted) return
-      try {
-        const data = await admin<{unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & {message?: string}}>(path + '/rule-conclusion-preview', {
-          method: 'POST', csrf, signal, body: JSON.parse(input),
-        })
-        if (!signal.aborted) setState({key, report: data.unitConclusion ?? undefined, message: data.fallback?.message})
-      } catch (error) {
-        if (!signal.aborted) setState({key, error})
-      }
-    })
-    return () => controller.abort()
-  }, [settled, key, path, input, csrf, enqueue])
-  return <section className="unit-processed-conclusion" aria-label="单元综合结论">
-    {!settled ? <Loading label="正在汇总加工结果" /> : state.error ?
-      <PreviewProcessingNotice error={state.error} fallback="综合结论暂未生成。" /> :
-      state.report ? <TopicConclusion report={state.report} label="单元综合结论" /> :
-      <Empty>{state.message || '本次加工结果没有符合规则的结论。'}</Empty>}
-  </section>
 }
 
 function RuleDatasetResult({ data, name }: { data: PreviewResponse; name: string }) {

@@ -252,7 +252,7 @@ function respond(response: ServerResponse, status: number, data: unknown) {
   response.end(JSON.stringify(data))
 }
 
-// Start a negotiated stream only when the optimizer actually reports work.
+// Start a negotiated stream only when a workflow actually reports work.
 // Early configuration or request errors can still use their ordinary HTTP status.
 function writeActivity(response: ServerResponse, activity: WorkflowActivity) {
   if (response.destroyed) return
@@ -975,7 +975,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     const feedback = request.headers['x-rulehub-pi-feedback']
     requestMetadata.set(signal, {
       ...scope,
-      onActivity: operation === 'optimize' && request.headers.accept === 'application/x-ndjson'
+      onActivity: request.headers.accept === 'application/x-ndjson'
         ? activity => writeActivity(response, activity) : undefined,
       requestId: typeof requestId === 'string' && /^req-[A-Za-z0-9_-]{16}$/.test(requestId) ? requestId : undefined,
       feedback: typeof feedback === 'string' && Object.hasOwn(repairFeedback, feedback) ?

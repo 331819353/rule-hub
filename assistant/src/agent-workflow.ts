@@ -227,7 +227,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       if (!shortList(args.steps)) return toolResponse('请提交一到四条非空的简短执行步骤。', true)
       steps = args.steps.map(step => step.trim())
       stage = 'executing'
-      onActivity?.({ stage, message: `已登记 ${steps.length} 个计划步骤，开始整理规则。` })
+      onActivity?.({ stage, message: `已登记 ${steps.length} 个计划步骤，开始执行。` })
       const accepted = '计划已记录。请按计划执行并使用业务工具提交结果。'
       if (availableTasks.size === 0) return toolResponse(accepted)
       const registry = [...availableTasks.values()].map(({ id, description }) => ({ taskId: id, description }))
@@ -280,7 +280,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       submissions++
       if (!submit.advisoryReview) candidate = undefined
       stage = 'executing'
-      onActivity?.({ stage: 'validating', message: `正在校验第 ${submissions} 次提交的规则。` })
+      onActivity?.({ stage: 'validating', message: `正在校验第 ${submissions} 次提交的候选结果。` })
       try {
         const result = await submit.validate(args)
         signal.throwIfAborted()

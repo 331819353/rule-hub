@@ -64,9 +64,18 @@ func (s *Server) ConfigurePiAgent(endpoint, token string) error {
 	return nil
 }
 
-// run keeps the regular JSON transport for callers that only need the final result.
+// run negotiates workflow progress only for an opted-in rule preview.
 func (client *piAgentClient) run(ctx context.Context, operation string, input any, output any, checks ...func() error) error {
-	return client.runWithActivity(ctx, operation, input, output, nil, checks...)
+	var activity func(piActivity) error
+	if stream, ok := ctx.Value(piPreviewActivityKey{}).(*previewStream); ok {
+		if label := rulePreviewWorkflowLabels[operation]; label != "" {
+			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "Pi Agent · " + label}); err != nil {
+				return err
+			}
+			activity = stream.sendPiActivity
+		}
+	}
+	return client.runWithActivity(ctx, operation, input, output, activity, checks...)
 }
 
 // runWithActivity keeps one deadline across attempts and reports a retry only
@@ -97,7 +106,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	feedback := ""
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && activity != nil {
-			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次润色请求。", attempt)}); err != nil {
+			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
 				return err
 			}
 		}
@@ -460,6 +469,9 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if operation == "rule-optimization" {
 		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
+	}
+	if kind == ruleConfigurations {
+		rq.acceptRulePreviewActivity()
 	}
 	if operation == "rule-conclusion-preview" {
 		return s.previewUnitConclusion(rq, kind, scene, cfg, input)

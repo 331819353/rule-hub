@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"time"
@@ -50,9 +51,20 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 	datasets := []engine.Dataset{{TableID: binding.Table.ID}}
 	scope := s.previewGrantScope(rq, datasets)
 	slot := s.processedSlot(rq, time.Now(), "rule-sample-v2", rq.account.user, kind, scene.Code, scene.Config, input, rulePreviewSampleSize, scope)
+	ctx := rq.r.Context()
+	name := effectDatasetName(engine.Dataset{DatasetID: input.DatasetID}, binding.Table.Name, 0)
+	for i, ds := range sceneDatasets(cfg) {
+		if ds.DatasetID == input.DatasetID {
+			name = effectDatasetName(ds, binding.Table.Name, i)
+			break
+		}
+	}
 	computed := false
-	cached, status, err := reuseProcessed(rq.r.Context(), slot, func() (cachedRuleSample, error) {
+	cached, status, err := reuseProcessed(ctx, slot, func() (cachedRuleSample, error) {
 		computed = true
+		if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在处理数据集「%s」。", name)); err != nil {
+			return cachedRuleSample{}, err
+		}
 		result, err := s.processSceneDataset(rq, kind, scene, cfg, input, rule)
 		if err == nil && result.Preview != nil && result.Preview.Verification != nil {
 			// The verified groups are the cached data projection; never retain
@@ -94,6 +106,11 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 	}
 	if s.previewGrantScope(rq, datasets) != scope {
 		return ruleEffectResult{}, denied()
+	}
+	if !computed {
+		if err := rulePreviewActivity(ctx, "cached", fmt.Sprintf("已复用数据集「%s」的加工结果。", name)); err != nil {
+			return ruleEffectResult{}, err
+		}
 	}
 	return value, nil
 }
@@ -142,8 +159,8 @@ func (s *Server) nextPreviewDataset(rq *request, kind string, scene *object, cfg
 	return s.cachedSceneDataset(&part, kind, scene, cfg, input)
 }
 
-// previewUnitConclusion uses the same cached dataset projections as the editor's
-// data tab. Each cache miss gets a short transaction and its own sequential scan.
+// previewUnitConclusion reuses the processed datasets from the current effect
+// preview. Each cache miss gets a short transaction and its own sequential scan.
 func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	if input.DatasetID != "" {
 		return nil, 0, invalid("单元结论使用本单元配置的数据集", "/datasetId")
@@ -200,6 +217,9 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 		}
 	}
 	inputs = appendJointResults(inputs, joint)
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已核对 %d 个数据集的加工结果，正在汇总综合结论。", len(datasets))); err != nil {
+		return nil, 0, err
+	}
 	report, err := s.synthesizeProcessed(ctx, cfg.Name, design, inputs)
 	if err != nil {
 		return nil, 0, err
