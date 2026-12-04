@@ -32,8 +32,12 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 			return
 		}
 		var payload map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &payload); err != nil || len(payload) != 2 || payload["drafts"] == nil || payload["datasets"] == nil {
-			t.Error("rule polish sent metadata outside the drafts")
+		if err := json.Unmarshal(raw, &payload); err != nil || len(payload) != 3 || payload["drafts"] == nil || payload["datasets"] == nil || payload["datasetFields"] == nil {
+			t.Error("rule polish sent metadata outside the drafts and field dictionary")
+		}
+		// The field dictionary is registered metadata only, never source rows.
+		if bytes.Contains(payload["datasetFields"], []byte(`"rows"`)) || bytes.Contains(payload["datasetFields"], []byte(`"fieldId"`)) {
+			t.Error("rule polish sent rows or field ids in the field dictionary")
 		}
 		if r.URL.Path != "/internal/v1/rules/optimize" {
 			t.Error("rule polish triggered a data operation")

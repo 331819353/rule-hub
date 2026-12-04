@@ -21,6 +21,11 @@ export const optimizationParameters = obj({
   styleCards: arr(card),
   changes: arr(str(), { maxItems: 40 }),
   conflicts: arr(obj({ sourceRuleIds, message: str({ description: '说明草稿文字中的矛盾或缺少的业务条件' }) })),
+  fieldNotes: opt(arr(obj({
+    sourceRuleIds,
+    datasetIds: opt(arr(str(), { description: '涉及的数据集标识，取自 datasetFields' })),
+    message: str({ description: '用业务语言说明找不到依据的用词、可选字段或可由接口输入满足的条件' }),
+  }), { maxItems: 40 })),
 })
 
 export const previewParameters = obj({
@@ -170,6 +175,19 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
     conflicts.push({ message, sourceRuleIds: [...new Set(conflict.sourceRuleIds)] })
     for (const id of conflict.sourceRuleIds) uncovered.delete(id)
   }
+  // Field notes are advisory. A note that cannot be traced is dropped with a
+  // suggestion instead of rejecting an otherwise valid polish.
+  const fieldNotes: { sourceRuleIds: string[]; datasetIds?: string[]; message: string }[] = []
+  const fieldScopes = new Set(Object.keys((input.datasetFields ?? {}) as object))
+  for (const [index, note] of (result.fieldNotes ?? []).entries()) {
+    const ids = [...new Set(note.sourceRuleIds)]
+    if (!ids.length || ids.some(id => !drafts.has(id)) || !fits(note.message, 2_000)) {
+      suggest(`字段提示 ${index + 1} 已略过。请引用已启用的草稿编号，并用不超过 2000 字节的业务语言说明。`)
+      continue
+    }
+    const datasets = [...new Set(note.datasetIds ?? [])].filter(id => fieldScopes.has(id))
+    fieldNotes.push({ sourceRuleIds: ids, ...(datasets.length ? { datasetIds: datasets } : {}), message: note.message })
+  }
   if (!summary && !cards.logicCards.length && !cards.styleCards.length && !conflicts.length) {
     throw new CandidateValidationError('optimization_empty', ['请提交润色正文、可追溯的规则卡片或待确认的业务问题。', ...[...notes].slice(0, 2)].join('\n'))
   }
@@ -192,7 +210,7 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
   }
   const validationNotes = [...notes]
   if (validationNotes.length > 20) validationNotes.splice(19, Infinity, `另有 ${validationNotes.length - 19} 条建议，请一并核对其余卡片。`)
-  return { summary, ...cards, changes, conflicts, ...(validationNotes.length ? { validationNotes } : {}) }
+  return { summary, ...cards, changes, conflicts, ...(fieldNotes.length ? { fieldNotes } : {}), ...(validationNotes.length ? { validationNotes } : {}) }
 }
 
 const spanClasses = new Set(['line', 'heading', 'emphasis', 'muted', 'info', 'warning', 'critical'])

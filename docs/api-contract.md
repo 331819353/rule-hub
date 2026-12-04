@@ -452,7 +452,7 @@ X-CSRF-Token: <session-token>
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台另附各数据集的字段字典：编辑人有权读取和使用的已登记字段的业务名称、原名、类型及登记枚举值（每字段最多 30 个），API 数据集再附每次请求固定发送的接口输入及其参数名称。字典只来自登记元数据，不查询来源、不调用接口、不含数据行和字段标识；未登记、已停用或无授权的数据集标为不可核对，按草稿原文润色。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹，可选的 `fieldNotes:[{sourceRuleIds,datasetIds?,message}]` 列出找不到字段依据的用词、缺少字段支撑的口径或已由接口输入满足的条件。`fieldNotes` 仅为提示，不阻断预览和发布；`conflicts` 仍会阻断。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
@@ -466,7 +466,7 @@ X-CSRF-Token: <session-token>
 
 加工数据集有独立的每日 Redis 缓存，按租户、身份、版本或草稿、字段与组织权限、有效查询参数和源配置隔离。草稿样本、主题样本和服务全量各用自己的缓存。数据和结论服务可复用同一份全量产物。UTC+8 午夜到期，源读取或加工失败不写入。在实际检查中间缓存的响应中，`X-RuleHub-Dataset-Cache` 可取 `HIT`、`MISS`、`MIXED`、`BYPASS`。主题最终输出缓存仍使用 `X-RuleHub-Cache`。
 
-规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿、已配置的适用范围和数据集显示名称。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果及其建议一并写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。
+规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿、已配置的适用范围、数据集显示名称和字段字典。润色期间数据集名称或字段字典发生变化时返回 409 `VERSION_CONFLICT`。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果及其建议一并写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。
 
 规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次规则和适用范围配置后推送 `requested` 记录。后续记录随 Pi 的模型响应、计划登记、候选校验、修正、复核和重试即时发送，例如 `{"type":"data","data":{"stage":"planning","message":"第 1 轮模型响应已收到 7 个片段。","timestamp":"2026-12-04T01:00:00Z","modelAttempt":1}}`。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录更新同一次模型调用的进度，只有收到新片段才更新计数。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 

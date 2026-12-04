@@ -226,12 +226,13 @@ test('plans, revises an optimization with advice and delivers the reviewed revis
 
 // Older callers may still attach dataset and sample context. The optimizer
 // receives only the text of enabled rules.
-test('passes rule text and declared scopes without sample or field data', { timeout: 12_000 }, async t => {
-  const input = { ...optimizationInput, analysisMarkdown: 'private-design', datasetFields: { daily: ['private-column'] },
+test('passes rule text, declared scopes and the field dictionary without samples', { timeout: 12_000 }, async t => {
+  const dictionary = { daily: { name: '每日工单', kind: 'table', fields: [{ field: '工单状态', sourceName: 'STATUS', type: 'string', enum: ['open', 'closed'] }] } }
+  const input = { ...optimizationInput, analysisMarkdown: 'private-design', datasetFields: { ...dictionary, legacy: ['private-column'] },
     drafts: { ...optimizationInput.drafts, logic: [{ ...optimizationInput.drafts.logic[0], before: 'private-example' }] } }
   const service = await startService(t, (payload, turn) => {
     const draftInput = JSON.parse(messageText(payload.messages.find(message => message.role === 'user')))
-    assert.deepEqual(draftInput, { datasets: optimizationInput.datasets, drafts: {
+    assert.deepEqual(draftInput, { datasets: optimizationInput.datasets, datasetFields: dictionary, drafts: {
       logic: [{ ruleId: 'open', enabled: true, instruction: '只保留未关闭的工单', datasetIds: ['daily'] }],
       style: optimizationInput.drafts.style,
     } })

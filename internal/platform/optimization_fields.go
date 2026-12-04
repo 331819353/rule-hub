@@ -1,0 +1,162 @@
+package platform
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"rulehub/internal/engine"
+)
+
+// Bounds that keep the polish input small. Polishing only needs the vocabulary
+// of each dataset, never its rows.
+const (
+	maxOptimizationFields     = 200
+	maxOptimizationEnumValues = 30
+)
+
+// optimizationField is one registered column as the rule writer sees it:
+// business name, original name, type and registered enumeration. It carries
+// no field id, because polishing never binds fields; bind-data-rules does.
+type optimizationField struct {
+	Field      string `json:"field"`
+	Label      string `json:"label,omitempty"`
+	SourceName string `json:"sourceName,omitempty"`
+	Type       string `json:"type"`
+	Enum       []any  `json:"enum,omitempty"`
+	SortKey    bool   `json:"sortKey,omitempty"`
+}
+
+// optimizationAPIInput is one request input an interface dataset always sends.
+// A rule condition it already satisfies need not be repeated as a row filter.
+type optimizationAPIInput struct {
+	Input      string   `json:"input"`
+	Fixed      []string `json:"fixed,omitempty"`
+	Parameters []string `json:"parameters,omitempty"`
+}
+
+// optimizationDataset is the read-only field dictionary of one dataset.
+// Unavailable explains, in business language, why no fields are listed; the
+// writer then polishes that dataset's rules from their text alone.
+type optimizationDataset struct {
+	Name        string                 `json:"name"`
+	Kind        string                 `json:"kind"`
+	Fields      []optimizationField    `json:"fields,omitempty"`
+	APIInputs   []optimizationAPIInput `json:"apiInputs,omitempty"`
+	Unavailable string                 `json:"unavailable,omitempty"`
+}
+
+// optimizationDatasetFields builds the field dictionary of every dataset of the
+// rule configuration from registered metadata only. It never queries a source
+// or calls an interface, and it lists only the fields the editor may read and
+// use. A dataset whose metadata cannot be resolved is marked unavailable
+// instead of failing the polish.
+func (s *Server) optimizationDatasetFields(rq *request, cfg engine.Config) map[string]optimizationDataset {
+	grants := rq.userDataGrants()
+	out := map[string]optimizationDataset{}
+	for i, ds := range sceneDatasets(cfg) {
+		scope := rulePreviewScope(cfg, ds.DatasetID)
+		selected, ok := cfg.ForDataset(ds.DatasetID)
+		if !ok {
+			selected = cfg
+		}
+		binding, found := s.resolveTable(rq.tenant, selected.DataScope.TableID)
+		entry := optimizationDataset{Name: effectDatasetName(ds, binding.Table.Name, i), Kind: "table"}
+		if found && binding.Registration != nil && binding.Registration.API != nil {
+			entry.Kind = "api"
+			entry.APIInputs = optimizationAPIInputs(rq, cfg, ds)
+		}
+		access, granted := grants[binding.Table.ID]
+		switch {
+		case !found || binding.Disabled:
+			entry.Unavailable = "数据源未登记或已停用，暂不核对字段"
+		case !granted || access.Revoked:
+			entry.Unavailable = "当前账号没有该数据集的字段权限，暂不核对字段"
+		default:
+			columns, err := engine.ProjectColumns(selected, binding.Table, engine.Options{ReadableFieldIDs: ruleInputFields(access)})
+			if err != nil {
+				entry.Unavailable = "字段登记与分析单元配置不一致，请先在分析单元中核对数据集"
+				break
+			}
+			entry.Fields = optimizationFields(binding.Table, columns)
+			if len(entry.Fields) == 0 {
+				entry.Unavailable = "该数据集没有可用于规则的授权字段"
+			}
+		}
+		out[scope] = entry
+	}
+	return out
+}
+
+// optimizationFields maps the authorized projection to dictionary entries and
+// attaches the registered enumeration of each source column.
+func optimizationFields(table engine.Table, columns []engine.Column) []optimizationField {
+	registered := map[string]engine.Field{}
+	for _, field := range table.Fields {
+		registered[field.ID] = field
+	}
+	fields := make([]optimizationField, 0, min(len(columns), maxOptimizationFields))
+	for _, candidate := range datasetFieldCandidates(table, columns) {
+		if len(fields) == maxOptimizationFields {
+			break
+		}
+		field := optimizationField{Field: candidate.Field, Label: candidate.Label, SourceName: candidate.SourceName, Type: candidate.Type, SortKey: candidate.SortKey}
+		if enum := registered[candidate.ID].Enum; len(enum) > 0 {
+			field.Enum = slices.Clone(enum[:min(len(enum), maxOptimizationEnumValues)])
+		}
+		fields = append(fields, field)
+	}
+	return fields
+}
+
+// optimizationAPIInputs lists the fixed values and library parameter names an
+// interface dataset sends with every request. Library and unit-local
+// parameter ids are resolved to business names; an unknown id is kept as a
+// generic placeholder.
+func optimizationAPIInputs(rq *request, cfg engine.Config, ds engine.Dataset) []optimizationAPIInput {
+	paramName := func(id string) string {
+		if asset, ok := rq.tenant.ParameterAssets[id]; ok && strings.TrimSpace(asset.Name) != "" {
+			return asset.Name
+		}
+		return fmt.Sprintf("参数 %s", id)
+	}
+	byInput := map[string]*optimizationAPIInput{}
+	var order []string
+	get := func(name string) *optimizationAPIInput {
+		if byInput[name] == nil {
+			byInput[name] = &optimizationAPIInput{Input: name}
+			order = append(order, name)
+		}
+		return byInput[name]
+	}
+	for _, filter := range ds.APIInputFilters {
+		input := get(filter.Input)
+		for _, value := range filter.Values {
+			switch {
+			case value.Fixed != "":
+				input.Fixed = append(input.Fixed, value.Fixed)
+			case value.ParameterID != "":
+				input.Parameters = append(input.Parameters, paramName(value.ParameterID))
+			case value.LocalParameterID != "":
+				name := "单元参数 " + value.LocalParameterID
+				for _, local := range cfg.LocalParameters {
+					if local.ID == value.LocalParameterID && strings.TrimSpace(local.Name) != "" {
+						name = local.Name
+					}
+				}
+				input.Parameters = append(input.Parameters, name)
+			}
+		}
+	}
+	for _, param := range ds.APIInputParams {
+		input := get(param.Input)
+		for _, id := range param.ParameterIDs {
+			input.Parameters = append(input.Parameters, paramName(id))
+		}
+	}
+	out := make([]optimizationAPIInput, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byInput[name])
+	}
+	return out
+}

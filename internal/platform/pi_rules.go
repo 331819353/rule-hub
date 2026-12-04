@@ -530,7 +530,12 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	datasetIDs := cfg.RuleDatasetIDs()
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
-	input := body{"drafts": body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)}, "datasets": names}
+	// The field dictionary comes from registered metadata only: no source query
+	// and no interface call. It is part of the input, so the daily cache key
+	// changes whenever a field, enumeration or interface input changes.
+	fields := s.optimizationDatasetFields(rq, cfg)
+	input := body{"drafts": body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)},
+		"datasets": names, "datasetFields": fields}
 	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
 	var result engine.RuleOptimization
 	hit := readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
@@ -573,8 +578,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		return body{"fallback": processingFallback{Mode: "original-drafts", Message: "规则暂未润色，原始草稿已保留，规则冲突仍待核查。"},
 			"drafts": drafts}, 200, nil
 	}
-	if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) {
-		return nil, 0, issue(409, "VERSION_CONFLICT", "数据集名称已更新，请重新润色规则", "")
+	if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) || !reflect.DeepEqual(fields, s.optimizationDatasetFields(rq, cfg)) {
+		return nil, 0, issue(409, "VERSION_CONFLICT", "数据集名称或字段已更新，请重新润色规则", "")
 	}
 	if hit {
 		if stream := rq.previewStream; stream != nil {

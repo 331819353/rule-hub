@@ -21,6 +21,8 @@ type Optimization = {
   changes: string[]
   validationNotes?: string[]
   conflicts: { sourceRuleIds: string[]; message: string }[]
+  /** Advisory findings from checking rule wording against registered fields. Never blocking. */
+  fieldNotes?: { sourceRuleIds: string[]; datasetIds?: string[]; message: string }[]
 }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
 type OptimizationState = PolishScope & { pages: PiActivity[] } &
@@ -361,6 +363,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               <RuleSteps cards={steps} datasetNames={datasetNames} />
             </details>}
           </> : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
+          {!!optimization.fieldNotes?.length && <details className="rule-flow-disclosure" open={!optimization.conflicts.length || undefined}>
+            <summary>字段核对提示（{optimization.fieldNotes.length}）</summary>
+            <ul className="rule-flow-notes">{optimization.fieldNotes.map((item, i) => <li key={i}>
+              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong>
+              {!!item.datasetIds?.length && <> · {item.datasetIds.map(id => datasetNames.get(id) ?? id).join('、')}</>} · {item.message}
+            </li>)}</ul>
+          </details>}
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验建议（{optimization.validationNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>

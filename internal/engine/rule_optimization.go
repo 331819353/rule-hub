@@ -39,14 +39,25 @@ type RuleConflict struct {
 	Message       string   `json:"message"`
 }
 
+// RuleFieldNote is an advisory finding from comparing rule wording with the
+// registered fields: a term without a matching field, a measure the dataset
+// cannot support, or a condition an interface input already applies. Unlike a
+// conflict it never blocks preview or publishing.
+type RuleFieldNote struct {
+	SourceRuleIDs []string `json:"sourceRuleIds"`
+	DatasetIDs    []string `json:"datasetIds,omitempty"`
+	Message       string   `json:"message"`
+}
+
 type RuleOptimization struct {
-	DraftFingerprint string         `json:"draftFingerprint,omitempty"`
-	Summary          string         `json:"summary,omitempty"`
-	LogicCards       []RuleCard     `json:"logicCards"`
-	StyleCards       []RuleCard     `json:"styleCards"`
-	Changes          []string       `json:"changes"`
-	Conflicts        []RuleConflict `json:"conflicts"`
-	ValidationNotes  []string       `json:"validationNotes,omitempty"`
+	DraftFingerprint string          `json:"draftFingerprint,omitempty"`
+	Summary          string          `json:"summary,omitempty"`
+	LogicCards       []RuleCard      `json:"logicCards"`
+	StyleCards       []RuleCard      `json:"styleCards"`
+	Changes          []string        `json:"changes"`
+	Conflicts        []RuleConflict  `json:"conflicts"`
+	FieldNotes       []RuleFieldNote `json:"fieldNotes,omitempty"`
+	ValidationNotes  []string        `json:"validationNotes,omitempty"`
 }
 
 // ValidateRuleOptimization accepts the original scope or an explicit narrowing
@@ -154,6 +165,20 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 				covered[id] = true
 			}
 			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) {
+				return false
+			}
+		}
+	}
+	// Field notes are advisory, but each must still trace to enabled drafts.
+	if len(result.FieldNotes) > 40 {
+		return false
+	}
+	for _, note := range result.FieldNotes {
+		if strings.TrimSpace(note.Message) == "" || len(note.Message) > 2000 || len(note.SourceRuleIDs) == 0 {
+			return false
+		}
+		for _, id := range note.SourceRuleIDs {
+			if _, found := drafts[id]; !found {
 				return false
 			}
 		}

@@ -94,3 +94,19 @@ test('effect previews reject unsupported or malformed span fragments with feedba
     assert.throws(() => validateEffectPreview(input, { ...preview, html }, false), /span|转义|实体/, html)
   }
 })
+
+test('rule optimization keeps traceable field notes and drops the rest without rejecting', () => {
+  const datasetFields = { monthly: { name: '月报', kind: 'table', fields: [] }, api: { name: '订单接口', kind: 'api', fields: [] } }
+  const result = validateRuleOptimization({ drafts, datasetFields }, { ...optimization, fieldNotes: [
+    { sourceRuleIds: ['month', 'month'], datasetIds: ['monthly', 'unknown'], message: '月报中没有成本字段，毛利率无法计算。' },
+    { sourceRuleIds: ['all'], datasetIds: ['api'], message: '区域条件已由接口输入满足，无需逐行筛选。' },
+    { sourceRuleIds: ['missing'], message: '引用了不存在的草稿。' },
+    { sourceRuleIds: ['all'], message: ' ' },
+  ] })
+  assert.deepEqual(result.fieldNotes, [
+    { sourceRuleIds: ['month'], datasetIds: ['monthly'], message: '月报中没有成本字段，毛利率无法计算。' },
+    { sourceRuleIds: ['all'], datasetIds: ['api'], message: '区域条件已由接口输入满足，无需逐行筛选。' },
+  ])
+  assert.deepEqual(result.conflicts, optimization.conflicts)
+  assert.equal(result.validationNotes.filter(note => note.startsWith('字段提示')).length, 2)
+})
