@@ -211,15 +211,17 @@ export async function preflightPublishedCalculation(script: string, grain: strin
   }
 }
 
-export async function executeCalculation(script: string, input: object, signal: AbortSignal, deterministic = false): Promise<unknown[]> {
+/** Runs a synchronous function in a fresh QuickJS context. Whole-dataset queries
+ * have a larger bounded heap and time budget than the small budget-template batches. */
+export async function executeSandbox(script: string, input: object, signal: AbortSignal, deterministic: boolean, wholeDataset = false): Promise<unknown> {
   if (typeof script !== 'string' || !script.trim() || Buffer.byteLength(script) > 12 * 1024) {
     throw new Error('提供长度不超过 12 KB 的 JavaScript 函数表达式')
   }
   const vm = await getQuickJS()
   signal.throwIfAborted()
-  using runtime = vm.newRuntime({ memoryLimitBytes: 12 * 1024 * 1024, maxStackSizeBytes: 256 * 1024 })
+  using runtime = vm.newRuntime({ memoryLimitBytes: (wholeDataset ? 128 : 12) * 1024 * 1024, maxStackSizeBytes: 256 * 1024 })
   using context = runtime.newContext()
-  const deadline = performance.now() + 200
+  const deadline = performance.now() + (wholeDataset ? 2000 : 200)
   runtime.setInterruptHandler(() => signal.aborted || performance.now() >= deadline)
   // The VM receives JSON values, with no host functions, modules or credentials.
   const encoded = JSON.stringify(JSON.stringify(input))
@@ -234,8 +236,13 @@ export async function executeCalculation(script: string, input: object, signal: 
     throw new Error('脚本执行失败，请检查语法、输入输出结构和循环')
   }
   const json = context.getString(output.value)
-  if (Buffer.byteLength(json) > 120 * 1024) throw new Error('脚本输出超出上限')
-  const result = JSON.parse(json)
-  if (!result || !Array.isArray(result.datasets)) throw new Error('脚本必须返回包含 datasets 数组的对象')
+  if (Buffer.byteLength(json) > (wholeDataset ? 4 * 1024 * 1024 : 120 * 1024)) throw new Error('脚本输出超出上限')
+  return JSON.parse(json)
+}
+
+/** Extracts the existing budget protocol after running its function in isolation. */
+export async function executeCalculation(script: string, input: object, signal: AbortSignal, deterministic = false): Promise<unknown[]> {
+  const result = await executeSandbox(script, input, signal, deterministic)
+  if (!isRecord(result) || !Array.isArray(result.datasets)) throw new Error('脚本必须返回包含 datasets 数组的对象')
   return result.datasets
 }

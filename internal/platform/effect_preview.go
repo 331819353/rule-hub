@@ -31,6 +31,9 @@ type effectSample struct {
 	groupResult    *groupCounts
 	peers          []effectSample
 	groupScope     string
+	analysis       *publishedRuleScript
+	analysisSpec   body
+	analysisCount  *int
 }
 
 func effectDatasetName(dataset engine.Dataset, tableName string, index int) string {
@@ -190,7 +193,7 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	ctx := rq.r.Context()
 	var budget *budgetScriptDataset
 	var err error
-	if !sampleOnly && sample.plannedPreview == nil {
+	if !sampleOnly && sample.plannedPreview == nil && sample.analysis == nil {
 		budget, err = s.prepareBudgetScript(rq, sample, "1", "", rule)
 		if err != nil {
 			return ruleEffectResult{}, err
@@ -201,6 +204,14 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	}
 	var preview *ruleAgentPreview
 	var fallback *processingFallback
+	if sample.analysis != nil && sample.plannedPreview == nil {
+		script, result, err := s.prepareAnalysis(ctx, *sample.analysis, sample.analysisSpec, rq.tenant.ID+"/"+sample.scope, analysisRows(sample.analysis.Plan.Fields, sample.Rows))
+		if err != nil {
+			return ruleEffectResult{}, err
+		}
+		sample.analysis = &script
+		sample.presentAnalysis(result)
+	}
 	switch {
 	case sample.plannedPreview != nil:
 		preview = sample.plannedPreview
@@ -237,7 +248,10 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
 	sampleKind := "source"
-	if sample.groupResult != nil {
+	if sample.analysis != nil {
+		sampleKind = "processed"
+		card.SourceRowCount, card.ScriptSHA256 = sample.analysisCount, sample.analysis.SHA256
+	} else if sample.groupResult != nil {
 		sampleKind = "grouped"
 	} else if sample.rowResult != nil {
 		sampleKind = "processed"
@@ -318,7 +332,7 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := s.applyPublishedPreview(cfg, datasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
+	if err := s.applyPublishedPreview(rq.r.Context(), cfg, datasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
 		return s.collectEffectSample(rq, cfg, peer, rulePreviewSampleSize)
 	}); err != nil {
 		return nil, 0, err
@@ -605,7 +619,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				return nil, 0, sectionError(err, unit.Code, false)
 			}
 			sourceRows := len(sample.Rows)
-			if err := s.applyPublishedPreview(cfg, dataset.DatasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
+			if err := s.applyPublishedPreview(rq.r.Context(), cfg, dataset.DatasetID, &sample, version.RulePackage, func(peer string) (effectSample, error) {
 				return s.collectTopicEffectSample(rq, topic, cfg, unit.Code, peer, params, topicSampleLimit)
 			}); err != nil {
 				return nil, 0, sectionError(err, unit.Code, false)
@@ -620,7 +634,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			}
 			samples = append(samples, sample)
 			if len(sample.Rows) == 0 || sample.plannedPreview != nil {
-				if len(sample.Rows) == 0 {
+				if len(sample.Rows) == 0 && !(sample.analysisCount != nil && *sample.analysisCount > 0) {
 					notices = append(notices, sample.emptyPreviewNotice(unit.Title, sourceRows))
 					completeInputs = false
 				}

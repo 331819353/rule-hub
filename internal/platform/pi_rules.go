@@ -32,10 +32,11 @@ const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 type piRequestIDKey struct{}
 
 type piAgentClient struct {
-	endpoint      string
-	token         string
-	http          http.Client
-	budgetScripts budgetScriptCache
+	endpoint        string
+	token           string
+	http            http.Client
+	budgetScripts   budgetScriptCache
+	analysisScripts budgetScriptCache
 }
 
 func (s *Server) ConfigurePiAgent(endpoint, token string) error {
@@ -65,7 +66,11 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	if err != nil {
 		return err
 	}
-	if len(encoded) > piInputLimit {
+	limit := piInputLimit
+	if operation == "execute-analysis" {
+		limit = analysisInputLimit
+	}
+	if len(encoded) > limit {
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
 	budget := piCallBudget
@@ -219,6 +224,10 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 		return piResponseFailure(response.StatusCode, failure.Error)
 	}
 	var result []byte
+	limit := piOutputLimit
+	if operation == "execute-analysis" {
+		limit = analysisOutputLimit
+	}
 	format, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
 	if activity != nil && format == previewStreamType {
 		result, err = readPiActivity(response.Body, activity)
@@ -226,12 +235,12 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 			return err
 		}
 	} else {
-		result, err = io.ReadAll(io.LimitReader(response.Body, piOutputLimit+1))
+		result, err = io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 		if err != nil {
 			return piTransportFailure(err)
 		}
 	}
-	if len(result) > piOutputLimit || len(result) == 0 || result[0] != '{' {
+	if len(result) > limit || len(result) == 0 || result[0] != '{' {
 		return invalidPiOutput()
 	}
 	target := reflect.ValueOf(output)
@@ -240,6 +249,9 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 	}
 	received := reflect.New(target.Elem().Type())
 	decoder := json.NewDecoder(bytes.NewReader(result))
+	if operation == "execute-analysis" {
+		decoder.UseNumber()
+	}
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(received.Interface()) != nil || decoder.Decode(new(any)) != io.EOF {
 		return invalidPiOutput()
@@ -529,7 +541,20 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 		return nil, 0, err
 	}
 	plan, compileErr := compileDatasetPlan(cfg, datasetID, sample.Columns, sample.table, sample.budget)
-	if compileErr == nil && plan != nil {
+	design := rulePreviewAnalysis(cfg, scene.Config)
+	if compileErr == nil && plan.needsAnalysis() {
+		selected, _ := cfg.ForDataset(datasetID)
+		visible, err := engine.ProjectColumns(selected, sample.table, engine.Options{ReadableFieldIDs: ruleInputFields(sample.access)})
+		if err != nil {
+			return nil, 0, err
+		}
+		plan = analysisPlan(datasetID, plan.Native, visible, sample.table)
+		if len(plan.Fields) == 0 || !plan.checkFields(sample.Columns) || !packageFieldsUsable(ruleInputFields(sample.access), plan.PhysicalInputs) {
+			return nil, 0, denied()
+		}
+		sample.analysis = &publishedRuleScript{Plan: plan, PlanSHA256: jsonFingerprint(plan), Grain: "dataset"}
+		sample.analysisSpec = analysisSpecification(cfg, design, sample, plan)
+	} else if compileErr == nil && plan != nil {
 		var err error
 		if plan.acrossRule() != "" {
 			err = s.combinedPreview(cfg, datasetID, &sample, plan, nil, func(peer string) (effectSample, error) {
@@ -550,7 +575,6 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 		// A generic budget sum cannot verify an instruction that did not compile.
 		input.SampleOnly = true
 	}
-	design := rulePreviewAnalysis(cfg, scene.Config)
 	cacheScope := fingerprint([]string{"draft", kind, scene.Code, strconv.Itoa(scene.DraftRevision)})
 	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, input.SampleOnly, func() error {
 		return s.recheckAgentScene(rq, kind, scene)
@@ -570,7 +594,7 @@ func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg 
 		return result, 200, nil
 	}
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
-		config: planCardConfig(effectCardConfig(cfg, design), plan), scope: sample.cardScope()}
+		config: planCardConfig(effectCardConfig(cfg, design), plan, result.ScriptSHA256), scope: sample.cardScope()}
 	if err := s.saveDraftEffectCard(rq, kind, scene, key, sample, result.ruleEffectCard); err != nil {
 		return nil, 0, err
 	}

@@ -40,7 +40,17 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 	count := body{"type": "integer", "minimum": 0}
 	props := body{"datasetId": body{"const": script.DatasetID}, "name": str, "grain": body{"const": script.Grain}, "sourceRowCount": count, "planSha256": str,
 		"droppedRowCount": count, "resultRowCount": count}
-	if script.Plan != nil && script.Plan.Contract == groupPlanContract {
+	if script.Plan.isAnalysis() {
+		props["contract"], props["scriptSha256"] = body{"const": analysisContract}, str
+		props["verification"] = body{"enum": []string{"script_executed", "no_data"}}
+		delete(props, "droppedRowCount")
+		if output == outputData {
+			props["records"] = schemaArray(schemaObject(body{"data": body{"type": "object"}}, "data"))
+		} else {
+			props["conclusions"] = schemaArray(schemaObject(body{"summary": str, "tone": str, "sourceRows": schemaArray(body{"type": "integer", "minimum": 1}),
+				"evidence": schemaArray(body{"type": "object"})}, "summary", "sourceRows", "evidence"))
+		}
+	} else if script.Plan != nil && script.Plan.Contract == groupPlanContract {
 		props["contract"] = body{"const": groupPlanContract}
 		props["verification"] = body{"enum": []string{"plan_verified", "no_data"}}
 		props["keptRowCount"] = count

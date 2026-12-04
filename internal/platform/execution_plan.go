@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"maps"
@@ -161,6 +162,11 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			continue
 		}
 		formula, err := compileCalculation(name, expr, workColumns, plan.Calculations)
+		if errors.Is(err, errScriptExpression) {
+			plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: e.rule.RuleID, Kind: gapKindInstruction, Field: path, Message: err.Error()})
+			workColumns = append(workColumns, calculation{Alias: name}.column())
+			continue
+		}
 		if err != nil {
 			return nil, invalidCalculation(path, err.Error())
 		}
@@ -315,6 +321,10 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	for _, e := range groupFormulas {
 		name, expr, _ := formulaDefinition(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(e.rule.Instruction), "。")))
 		c, err := compileCalculation(name, expr, plan.groupColumns(workColumns), plan.GroupCalculations)
+		if errors.Is(err, errScriptExpression) {
+			plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: e.rule.RuleID, Kind: gapKindInstruction, Field: "/config/agentLogicRules", Message: err.Error()})
+			continue
+		}
 		if err != nil {
 			return nil, invalidCalculation(fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index), err.Error())
 		}

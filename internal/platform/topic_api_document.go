@@ -294,7 +294,7 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	op := topicAPIOperation{Method: "POST", Parameters: topicDocumentParameters(cfg, topic), Constraints: cfg.Constraints,
 		ParameterEndpoint: path + "/data/parameters"}
 	verified := cfg.hasVerifiedOutput()
-	hasRowPlan, hasGroupPlan, hasBudget := false, false, false
+	hasRowPlan, hasGroupPlan, hasBudget, hasAnalysis := false, false, false, false
 	switch {
 	case kind == "conclusion-services":
 		op.Title, op.Path = "分析结论", path+"/conclusions"
@@ -345,7 +345,9 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 				}) {
 					return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的数据集不可用", "")
 				}
-				if script.Plan != nil && script.Plan.Contract == groupPlanContract {
+				if script.Plan.isAnalysis() {
+					hasAnalysis = true
+				} else if script.Plan != nil && script.Plan.Contract == groupPlanContract {
 					hasGroupPlan = true
 				} else if script.Plan != nil && script.Plan.Contract == rowPlanContract {
 					hasRowPlan = true
@@ -379,6 +381,15 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	}
 	if hasBudget {
 		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
+	}
+	if hasAnalysis {
+		prefix := "sections[].datasets[]."
+		op.Fields = append(op.Fields, topicAPIField{prefix + "scriptSha256", "string", "本次执行的 Agent 分析脚本摘要"})
+		if kind == "conclusion-services" {
+			op.Fields = append(op.Fields, topicAPIField{prefix + "conclusions[]", "array", "脚本生成的结论正文、来源行号和对应的授权证据"})
+		} else {
+			op.Fields = append(op.Fields, topicAPIField{prefix + "records[].data", "object", "脚本输出的加工数据"})
+		}
 	}
 	if hasGroupPlan {
 		prefix := "sections[].datasets[]."

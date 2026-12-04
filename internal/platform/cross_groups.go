@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -188,9 +189,22 @@ func (s *Server) combinedPreview(cfg engine.Config, id string, sample *effectSam
 
 // applyPublishedPreview evaluates the pinned script and reads additional authorized
 // samples only for a grouping rule explicitly shared by multiple datasets.
-func (s *Server) applyPublishedPreview(cfg engine.Config, id string, sample *effectSample, pkg *publishedRulePackage, read func(string) (effectSample, error)) error {
+func (s *Server) applyPublishedPreview(ctx context.Context, cfg engine.Config, id string, sample *effectSample, pkg *publishedRulePackage, read func(string) (effectSample, error)) error {
 	spec := pkg.script(id)
 	if spec == nil {
+		return nil
+	}
+	if spec.Plan.isAnalysis() {
+		if spec.PlanSHA256 != jsonFingerprint(spec.Plan) || !spec.Plan.checkFields(sample.Columns) ||
+			!packageFieldsUsable(ruleInputFields(sample.access), spec.physicalInputs()) {
+			return denied()
+		}
+		result, err := s.runAnalysis(ctx, *spec, analysisRows(spec.Plan.Fields, sample.Rows))
+		if err != nil {
+			return err
+		}
+		sample.analysis = spec
+		sample.presentAnalysis(result)
 		return nil
 	}
 	sample.budgetColors = &spec.GapColors

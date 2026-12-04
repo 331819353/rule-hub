@@ -15,6 +15,7 @@ import {
   budgetPackageSource, fixedBudgetPresentation, packagePrompt, preflightPublishedCalculation, type BudgetPresentation,
 } from './calculation.js'
 import { topicReportParameters, topicTableGuidance, validateTopicReport } from './topic-report.js'
+import { analysisParameters, analysisPrompt, runAnalysisScript } from './analysis-script.js'
 import { optimizationParameters, previewParameters, validateEffectPreview, validateRuleOptimization } from './rule-results.js'
 
 function generateTokenFile(path: string) {
@@ -142,6 +143,8 @@ const legacyAgentProfiles = {
   calculate: 'rule-preview',
   'generate-package': 'rule-publish',
   'execute-package': 'rule-publish',
+  'generate-analysis': 'rule-publish',
+  'execute-analysis': 'service-output',
   conclusions: 'topic-preview',
   'topic-conclusion': 'topic-preview',
   'data-layout': 'service-output',
@@ -158,19 +161,19 @@ const agentProfiles = {
   },
   'rule-preview': {
     instructions: '你负责当前规则配置的润色和试跑。规则及其适用数据集以本次输入为准。只基于获准的样本展示该规则的效果和限制。',
-    operations: ['optimize', 'preview', 'calculate'],
+    operations: ['optimize', 'preview', 'calculate', 'generate-analysis', 'execute-analysis'],
   },
   'topic-preview': {
     instructions: '你负责当前分析主题的效果预览。以本次主题设计和各单元的证据为依据，保持数据集范围与统计粒度独立。',
-    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-preview'],
+    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-preview', 'execute-analysis'],
   },
   'rule-publish': {
     instructions: '你负责当前规则发布的脚本任务。应按输入契约生成并验证可复用的脚本，保留每个数据集的业务规则。',
-    operations: ['generate-package', 'execute-package'],
+    operations: ['generate-package', 'execute-package', 'generate-analysis', 'execute-analysis'],
   },
   'service-output': {
     instructions: '你负责当前已发布服务的业务输出。按本次可用的已验证事实和服务契约组织数据或结论。',
-    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'data-layout'],
+    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'data-layout', 'execute-analysis'],
   },
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
@@ -255,12 +258,12 @@ function finishAgentRun(response: ServerResponse, status: number, data: object) 
   response.end(JSON.stringify(frame) + '\n')
 }
 
-async function readInput(request: IncomingMessage) {
+async function readInput(request: IncomingMessage, limit: number) {
   const chunks: Buffer[] = []
   let length = 0
   for await (const chunk of request) {
     length += chunk.length
-    if (length > inputLimit) throw new Error('Input exceeds limit')
+    if (length > limit) throw new Error('Input exceeds limit')
     chunks.push(chunk)
   }
   const input: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -332,6 +335,36 @@ function renderEffect(input: Record<string, unknown>, signal: AbortSignal, topic
 }
 
 const calculationParameters = obj({ script: str({ description: '脚本源码，一个同步 JavaScript 函数表达式' }) })
+
+/** Gives the author only the business contract. Trial rows stay inside the
+ * sandbox, so a script exported with a release never needs source sample literals. */
+async function generateAnalysis({ specification, rows }: Record<string, unknown>, signal: AbortSignal) {
+  if (!specification || typeof specification !== 'object' || !Array.isArray(rows)) throw new Error('Invalid analysis specification')
+  return runAgent({
+    operation: 'generate-analysis', systemPrompt: analysisPrompt, input: specification as Record<string, unknown>, signal, planFirst: false,
+    submit: {
+      name: 'run_analysis', label: '试跑分析脚本', description: '提交脚本和业务样例，核对预期结论条数，并在授权样本上执行及检查证据引用。',
+      parameters: analysisParameters,
+      validate: async ({ script, checks }) => {
+        await runAnalysisScript(script, [], signal)
+        for (const [index, check] of checks.entries()) {
+          const { conclusions } = await runAnalysisScript(script, check.rows, signal)
+          if (conclusions.length !== check.expectedConclusions) {
+            throw new Error(`业务样例 ${index + 1} 应得到 ${check.expectedConclusions} 条结论，实际为 ${conclusions.length} 条。请检查规则条件与未命中处理。`)
+          }
+        }
+        await runAnalysisScript(script, rows, signal)
+        return { source: script }
+      },
+    },
+  })
+}
+
+/** Replays a pinned script without invoking the model, including for external service calls. */
+async function executeAnalysis(input: Record<string, unknown>, signal: AbortSignal) {
+  if (typeof input.source !== 'string') throw new Error('Missing analysis source')
+  return runAnalysisScript(input.source, input.rows, signal)
+}
 const packageParameters = obj({ scripts: arr(obj({ datasetId: str(), source: str() })) })
 const conclusionParameters = obj({ topicEvidenceIds: arr(str()), unitEvidenceIds: arr(str()) })
 const dataLayoutParameters = obj({ plans: arr(obj({ datasetId: str(), firstLevel: str(), orderBy: str(), views: arr(str()) })) })
@@ -779,6 +812,8 @@ const handlers = {
   calculate: computeAgentResult,
   'generate-package': generateRulePackage,
   'execute-package': executeRulePackage,
+  'generate-analysis': generateAnalysis,
+  'execute-analysis': executeAnalysis,
   conclusions: produceConclusions,
   'topic-conclusion': synthesizeTopicReport,
   'data-layout': arrangeData,
@@ -832,7 +867,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   response.once('close', () => disconnect.abort())
   let input: Record<string, unknown>
   try {
-    input = await readInput(request) as Record<string, unknown>
+    input = await readInput(request, operation === 'execute-analysis' ? 8 * 1024 * 1024 : inputLimit) as Record<string, unknown>
   } catch {
     if (!response.destroyed) respond(response, 400, { error: 'invalid_input' })
     return

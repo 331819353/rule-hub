@@ -38,6 +38,7 @@ type PreviewResponse = {
   groupResult?: { sourceRowCount: number; keptRowCount: number; groupCount: number }
   rowResult?: RowResult
   sampleCount: number
+  sourceRowCount?: number
   truncated: boolean
   scanLimited: boolean
 }
@@ -115,7 +116,7 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
   const data = response.data
   return <>
     <div className="preview-summary spaced" role="status">
-      <span>{data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
+      <span>{data.sourceRowCount ?? data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
       {data.groupResult && <span>{data.groupResult.groupCount} 个分组</span>}
       {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
       {data.truncated && <Badge>还有样本</Badge>}
@@ -130,19 +131,19 @@ function RuleDatasetResult({ data, name, view }: { data: PreviewResponse; name: 
   const { preview, rowResult, groupResult } = data
   if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view={view} />
   if (view === 'data') {
-    if (!data.sampleCount) return <Empty>{rowResult?.droppedRowCount || groupResult?.sourceRowCount
+    if (!data.sampleCount) return <Empty>{data.sourceRowCount || rowResult?.droppedRowCount || groupResult?.sourceRowCount
       ? '本次样本经规则处理后没有保留记录。' : '当前参数下没有匹配数据。'}</Empty>
     return <div className="rule-preview-result">
       <p className="muted">{groupResult ? '分组汇总' : data.sampleKind === 'processed' ? '规则处理后的样本' : '来源数据样本'}</p>
       <ResultsTable section={data.sample} label={name + '的预览样本'} />
     </div>
   }
-  if (!(groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
+  if (!(data.sourceRowCount ?? groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
   const summary = unwrittenRowSummary(data)
   if (summary) return <p>{summary}</p>
   if (!preview) return <Empty>本次只取得数据样本，暂无可展示的规则结论。</Empty>
   return <>
-    {!rowResult && !groupResult && <p className="muted">基于来源样本的观察</p>}
+    {!rowResult && !groupResult && data.sampleKind !== 'processed' && <p className="muted">基于来源样本的观察</p>}
     <EffectContent effect={preview} showTitle={preview.title !== name}>
       {!rowResult && Boolean(preview.sampleRows?.length) && <small>依据样本行 {preview.sampleRows.join('、')}</small>}
     </EffectContent>

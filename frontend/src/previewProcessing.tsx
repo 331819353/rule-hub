@@ -48,6 +48,10 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
     : code === 'DRAFT_CONFLICT' ? '草稿已更新，请重新打开当前页面。'
     : code === 'VERSION_CONFLICT' ? '分析单元版本已更新，请重新打开当前页面。'
     : code === 'CALCULATION_SOURCE_CHANGED' ? '数据源中的记录与本次预览范围不一致，请核对数据范围。'
+    : code === 'PI_NOT_CONFIGURED' ? '分析模型尚未配置，无法生成本次结论。'
+    : code === 'PI_INPUT_TOO_LARGE' ? api?.body.message
+    : code === 'PI_PROTOCOL_ERROR' ? '模型服务未接受本次请求，请检查模型配置。'
+    : code === 'INVALID_PI_OUTPUT' ? '分析结果未通过校验，请检查规则口径或重试。'
     : userFixable ? api.body.message : fallback
   return <Guidance tone="warning"><p role="status">{message}</p>{userFixable && <IssueList issues={api.body.issues} />}</Guidance>
 }

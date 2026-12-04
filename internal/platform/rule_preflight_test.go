@@ -246,9 +246,9 @@ func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	}
 }
 
-// A trailing clause the executor cannot compile is recorded as a capability gap
-// and no longer blocks execution-plan preflight or validation.
-func TestUnsupportedClauseIsRecordedWithoutBlockingPreflight(t *testing.T) {
+// A trailing business clause routes the entire text rule to the script author.
+// Preflight describes the contract without invoking Pi or reading business rows.
+func TestUnsupportedClauseSelectsAnalysisScriptAtPreflight(t *testing.T) {
 	s, scope, saved := preflightFixture(t)
 	saved.Config = json.RawMessage(strings.Replace(string(saved.Config), "标记为 补货", "标记为 补货，然后加十", 1))
 	for _, path := range []string{"execution-plan", "validate"} {
@@ -264,9 +264,9 @@ func TestUnsupportedClauseIsRecordedWithoutBlockingPreflight(t *testing.T) {
 		if nested, ok := view["executionPlan"].(body); ok {
 			view = nested
 		}
-		gaps, _ := view["capabilityGaps"].([]body)
-		if len(gaps) == 0 || gaps[0]["kind"] != gapKindInstruction {
-			t.Fatalf("%s did not record the gap: %+v", path, gaps)
+		plans := view["datasets"].([]*datasetExecutionPlan)
+		if len(plans) != 1 || !plans[0].isAnalysis() || view["capabilityGaps"] != nil {
+			t.Fatalf("%s did not select a script for the complete rule: %+v", path, view)
 		}
 	}
 }
@@ -306,15 +306,15 @@ func TestRuleCompilerDistinguishesBusinessQuestionsFromUnsupportedExecution(t *t
 			req.Header.Set("Content-Type", "application/json")
 			rendered, status, err := s.resources(&request{r: req, w: httptest.NewRecorder(), account: session{user: "editor"}, tenant: &scope}, []string{ruleConfigurations, unit.Code, "validate"})
 			if tc.responsibility == "platform" {
-				// A missing platform capability is recorded instead of blocking the
-				// release, so the rule stays configured and maintainers can fill it.
+				// A missing native capability selects the script contract. Invalid
+				// business definitions are still diagnosed at their original field.
 				if err != nil || status != 200 {
 					t.Fatalf("platform capability gap blocked the release: %v %d", err, status)
 				}
 				plan := rendered.(body)["executionPlan"].(body)
-				gaps, _ := plan["capabilityGaps"].([]body)
-				if len(gaps) == 0 {
-					t.Fatal("platform capability gap was not recorded")
+				plans := plan["datasets"].([]*datasetExecutionPlan)
+				if len(plans) != 1 || !plans[0].isAnalysis() {
+					t.Fatal("expected an Agent script for the uncompiled rule")
 				}
 				return
 			}

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
@@ -72,6 +73,12 @@ func checkPackageFields(rq *request, binding registeredTable, columns []engine.C
 		if script.PlanSHA256 != jsonFingerprint(script.Plan) || !slices.Equal(script.Plan.fieldIDs(), script.FieldIDs) || !script.Plan.checkFields(columns) {
 			return issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", "数据集字段与已发布执行计划不兼容", "")
 		}
+		if script.Plan.isAnalysis() {
+			if script.Source == "" || script.SHA256 != scriptDigest(script.Source) {
+				return issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", "发布的分析脚本校验失败", "")
+			}
+			return nil
+		}
 		if script.Plan.isTablePlan() {
 			return nil
 		}
@@ -109,6 +116,8 @@ type packageReleaseInput struct {
 	spec   publishedRuleScript
 	input  *budgetScriptDataset
 	rule   body
+	scope  string
+	card   *ruleEffectCard
 }
 
 type plannedRuleDataset struct {
@@ -119,6 +128,7 @@ type plannedRuleDataset struct {
 
 type rulePreflight struct {
 	config   engine.Config
+	design   string
 	datasets []plannedRuleDataset
 	// gaps collects capabilities the executor could not evaluate. They are
 	// persisted on release so maintainers can fill them later.
@@ -184,7 +194,7 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 	if err != nil {
 		return rulePreflight{}, err
 	}
-	checked := rulePreflight{config: cfg}
+	checked := rulePreflight{config: cfg, design: rulePreviewAnalysis(cfg, raw)}
 	grants := rq.userDataGrants()
 	rules := publishedEffectRules(cfg)
 	for index, dataset := range sceneDatasets(cfg) {
@@ -217,6 +227,12 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 		}
 		if plan == nil {
 			continue
+		}
+		if plan.needsAnalysis() {
+			plan = analysisPlan(dataset.DatasetID, plan.Native, visible, binding.Table)
+			if len(plan.Fields) == 0 {
+				return rulePreflight{}, denied()
+			}
 		}
 		spec := publishedRuleScript{packageSource: packageSource{DatasetID: dataset.DatasetID},
 			FieldIDs: plan.fieldIDs(), RuleIDs: scopedPackageRuleIDs(cfg, selected, dataset.DatasetID),
@@ -274,6 +290,12 @@ func (s *Server) collectPackageReleaseInputs(rq *request, checked rulePreflight)
 		if err != nil {
 			return nil, err
 		}
+		if plan.isAnalysis() {
+			spec.Grain = "dataset"
+			rule := analysisSpecification(checked.config, checked.design, sample, plan)
+			inputs = append(inputs, packageReleaseInput{sample: sample, spec: spec, rule: rule, scope: rq.tenant.ID + "/" + sample.scope})
+			continue
+		}
 		if sample.budget == nil || !slices.Equal(spec.FieldIDs, packageFieldIDs(sample.budget, sample.Columns)) {
 			return nil, denied()
 		}
@@ -303,6 +325,30 @@ func (s *Server) collectPackageReleaseInputs(rq *request, checked rulePreflight)
 func (s *Server) generatePublishedPackage(ctx context.Context, inputs []packageReleaseInput) (*publishedRulePackage, error) {
 	pkg := &publishedRulePackage{Contract: plannedPackageContract}
 	var budgets []packageReleaseInput
+	// Author independent datasets concurrently while keeping their published
+	// order and the verified preview associated with the exact final source.
+	group, authorCtx := errgroup.WithContext(ctx)
+	group.SetLimit(3)
+	for i := range inputs {
+		item := &inputs[i]
+		if item.spec.Plan.isAnalysis() {
+			group.Go(func() error {
+				spec, result, err := s.prepareAnalysis(authorCtx, item.spec, item.rule, item.scope, analysisRows(item.spec.Plan.Fields, item.sample.Rows))
+				if err != nil {
+					return err
+				}
+				preview := item.sample
+				preview.presentAnalysis(result)
+				item.spec = spec
+				item.card = &ruleEffectCard{Preview: preview.plannedPreview, SourceRowCount: preview.analysisCount, SampleCount: len(preview.Rows),
+					Truncated: preview.Truncated, ScanLimited: preview.ScanLimited, ScriptSHA256: spec.SHA256}
+				return nil
+			})
+		}
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
 	for _, item := range inputs {
 		if item.input == nil {
 			pkg.Scripts = append(pkg.Scripts, item.spec)

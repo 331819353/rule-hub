@@ -285,6 +285,41 @@ test('starts effect preview with submission and reviews the corrected effect', {
   assert.equal(service.turns.length, replies.length)
 })
 
+// The model writes a dataset-specific function. Execution must use current rows,
+// preserve inclusive boundaries and keep sample values out of the authoring prompt.
+test('authors and replays an analysis script with grounded threshold conclusions', { timeout: 12_000 }, async t => {
+  const script = `({rows}) => ({records:rows, conclusions:rows.flatMap((r,i) => {
+    if (r.rate == null || Number(r.rate) > 80) return [];
+    return [{summary:r.org+'整体完成率仅'+r.rate+'%',sourceRows:[i+1],tone:'warning'}];
+  })})`
+  const checks = [
+    { rows: [{ org: '甲', rate: '80' }], expectedConclusions: 1 },
+    { rows: [{ org: '乙', rate: '81' }], expectedConclusions: 0 },
+  ]
+  const spuriousSummary = '({rows}) => ({records:rows, conclusions:rows.length ? [{summary:"状态",sourceRows:[1]}] : []})'
+  const service = await startService(t, (payload, turn) => {
+    assert.ok(!JSON.stringify(payload.messages).includes('private-sample'))
+    if (turn === 2) assert.match(lastToolFeedback(payload), /应得到 0 条结论，实际为 1 条/)
+    return tool('run_analysis', { script: turn === 1 ? spuriousSummary : script, checks })
+  })
+  const reply = await service.run('generate-analysis', {
+    specification: { design: '按组织列出完成率≤80%的异常', dataset: '全球利润', columns: [{ field: 'rate' }, { field: 'org' }] },
+    rows: [{ org: 'private-sample', rate: '70' }],
+  })
+  assert.equal(reply.status, 200)
+  assert.equal((await reply.json()).source, script)
+  const rows = ['79.99', '80', '80.01', null].map((rate, i) => ({ org: '组织' + i, rate }))
+  const executed = await service.run('execute-analysis', { source: script, rows })
+  assert.equal(executed.status, 200)
+  const { records, conclusions, scriptSha256 } = await executed.json()
+  assert.deepEqual(records, rows)
+  assert.deepEqual(conclusions.map(r => [r.summary, r.sourceRows]), [['组织0整体完成率仅79.99%', [1]], ['组织1整体完成率仅80%', [2]]])
+  assert.equal(scriptSha256, createHash('sha256').update(script).digest('hex'))
+  const invalid = await service.run('execute-analysis', { source: '()=>({records:[],conclusions:[{summary:"无依据",sourceRows:[99]}]})', rows })
+  assert.notEqual(invalid.status, 200)
+  assert.equal(service.turns.length, 2)
+})
+
 test('returns a verified budget calculation and reuses its script without a model call', { timeout: 12_000 }, async t => {
   const script = packagePrompt.slice(packagePrompt.indexOf('\n(input) =>') + 1)
   const service = await startService(t, payload => {

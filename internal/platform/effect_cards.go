@@ -15,6 +15,8 @@ type ruleEffectCard struct {
 	CapabilityGaps []capabilityGap   `json:"capabilityGaps,omitempty"`
 	Preview        *ruleAgentPreview `json:"preview"`
 	SampleCount    int               `json:"sampleCount"`
+	SourceRowCount *int              `json:"sourceRowCount,omitempty"`
+	ScriptSHA256   string            `json:"scriptSha256,omitempty"`
 	Truncated      bool              `json:"truncated"`
 	ScanLimited    bool              `json:"scanLimited"`
 }
@@ -72,7 +74,10 @@ func effectCardConfig(cfg engine.Config, design string) string {
 	}{cfg, design})
 }
 
-func planCardConfig(config string, plan *datasetExecutionPlan) string {
+func planCardConfig(config string, plan *datasetExecutionPlan, scriptHash ...string) string {
+	if plan.isAnalysis() {
+		return fingerprint(append([]string{config, jsonFingerprint(plan)}, scriptHash...))
+	}
 	if plan != nil && (len(plan.Sort) > 0 || plan.Group != nil || plan.Limit > 0 || len(plan.Calculations) > 0) {
 		// The evaluator now compares timestamps chronologically, places nulls
 		// last, and canonicalizes group keys. Refresh older cached samples.
@@ -86,7 +91,7 @@ func planCardConfig(config string, plan *datasetExecutionPlan) string {
 
 func (pkg *publishedRulePackage) cardConfig(config, datasetID string) string {
 	if script := pkg.script(datasetID); script != nil {
-		return planCardConfig(config, script.Plan)
+		return planCardConfig(config, script.Plan, script.SHA256)
 	}
 	return config
 }
@@ -236,7 +241,7 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 				continue
 			}
 			script := version.RulePackage.script(dataset.DatasetID)
-			planned := script != nil && script.Plan.isTablePlan()
+			planned := script != nil && (script.Plan.isTablePlan() || script.Plan.isAnalysis())
 			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
 			if planned && ruleConfigurationAccess(rq, code) == "edit" {
 				refreshable = true

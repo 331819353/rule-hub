@@ -60,6 +60,11 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 		if slices.ContainsFunc(script.RuleIDs, func(id string) bool { return !visible[id] }) {
 			continue
 		}
+		if script.Plan.isAnalysis() {
+			scripts = append(scripts, body{"datasetId": script.DatasetID, "contract": analysisContract, "ruleIds": script.RuleIDs, "plan": script.Plan,
+				"planSha256": script.PlanSHA256, "source": script.Source, "sha256": script.SHA256})
+			continue
+		}
 		if script.Plan.isTablePlan() {
 			scripts = append(scripts, body{"datasetId": script.DatasetID, "ruleIds": script.RuleIDs, "plan": script.Plan, "planSha256": script.PlanSHA256})
 			continue
@@ -242,7 +247,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			proofs = append(proofs, proof)
 			sourceRows += used
-			if script.Plan.isTablePlan() {
+			if script.Plan.isTablePlan() || script.Plan.isAnalysis() {
 				if !slices.Contains(tableSkills, script.Plan.Contract) {
 					tableSkills = append(tableSkills, script.Plan.Contract)
 				}
@@ -390,6 +395,10 @@ func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Con
 		}, visit)
 	}
 	proof := resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, &budgetProfile{})}
+	if script.Plan.isAnalysis() {
+		data, count, err := s.completeAnalysis(rq.r.Context(), scan, script, name, output)
+		return data, proof, count, err
+	}
 	if merge != nil {
 		before := merge.data.counts.SourceRowCount
 		err := script.Plan.scanDecisions(scan, outputData, merge.data.addBatch)

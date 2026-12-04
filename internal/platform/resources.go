@@ -836,9 +836,11 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 	}
 	var rulePackage *publishedRulePackage
+	var releaseInputs []packageReleaseInput
 	if kind == ruleConfigurations {
 		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
-		releaseInputs, err := s.collectPackageReleaseInputs(rq, checked)
+		var err error
+		releaseInputs, err = s.collectPackageReleaseInputs(rq, checked)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -932,6 +934,16 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if kind == "scenes" || kind == ruleConfigurations {
 		if err := copySceneEffectCards(rq, o.Code, next); err != nil {
 			return nil, 0, err
+		}
+		for _, item := range releaseInputs {
+			if item.card == nil {
+				continue
+			}
+			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: o.Code, version: number, dataset: item.spec.DatasetID,
+				config: rulePackage.cardConfig(effectCardConfig(checked.config, checked.design), item.spec.DatasetID), scope: item.sample.cardScope()}
+			if err := key.save(rq.r.Context(), rq.tx, *item.card); err != nil {
+				return nil, 0, err
+			}
 		}
 	}
 	// Capabilities this release asked for but the executor cannot evaluate are

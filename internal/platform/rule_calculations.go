@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -39,6 +40,10 @@ func ruleSpelling(text string) string { return groupSpelling.Replace(ruleWords.R
 var ruleWords = strings.NewReplacer("然後", "然后", "資料集", "数据集", "资料集", "数据集", "張", "张", "彙", "汇", "從", "从", "順", "顺", "遞", "递", "訂", "订", "義", "义", "條", "条", "顯", "显", "輸", "输", "後", "后", "銷", "销", "單", "单", "價", "价", "動", "动", "權", "权", "過", "过", "萬", "万", "級", "级", "層", "层", "資", "资", "佔", "占", "內", "内", "於", "于", "僅", "仅", "則", "则", "異", "异", "篩", "筛", "選", "选", "門", "门", "檻", "槛", "據", "据", "間", "间", "們", "们", "這", "这", "產", "产", "營", "营", "結", "结", "開", "开", "為", "为", "錄", "录")
 var assignedFormula = regexp.MustCompile(`^(?:计算\s*|計算\s*)?([\p{L}_][\p{L}\p{N}_]*)\s*[=＝]\s*(.+)$`)
 var expressionSpelling = strings.NewReplacer("×", "*", "÷", "/", "−", "-", "（", "(", "）", ")", "，", ",", "＋", "+", "／", "/", "＊", "*")
+
+// Unsupported operators are valid script work. Syntax errors and invalid
+// business operands still need their original configuration diagnostics.
+var errScriptExpression = errors.New("公式需要由分析脚本执行")
 
 // invalidCalculation exposes a field-specific error consistently in previews and releases.
 func invalidCalculation(path, message string) *problem {
@@ -135,9 +140,9 @@ func compileArithmetic(node ast.Expr, cols []engine.Column, tokens *[]formulaTok
 	case *ast.Ident:
 		return appendFormulaField(node, cols, tokens)
 	default:
-		return fmt.Errorf("公式只支持数值、字段、括号和加减乘除")
+		return errScriptExpression
 	}
-	return fmt.Errorf("不支持的公式运算")
+	return errScriptExpression
 }
 
 // appendFormulaField validates a numeric input and stores its bound alias.
@@ -172,7 +177,7 @@ func compileCalculation(alias, rhs string, cols []engine.Column, previous []calc
 	if call, ok := node.(*ast.CallExpr); ok {
 		name, ok := call.Fun.(*ast.Ident)
 		if !ok {
-			return c, fmt.Errorf("不支持该公式函数")
+			return c, errScriptExpression
 		}
 		args := call.Args
 		switch strings.ToLower(ruleSpelling(name.Name)) {
@@ -202,7 +207,7 @@ func compileCalculation(alias, rhs string, cols []engine.Column, previous []calc
 			}
 			c.Window = "moving_avg"
 		default:
-			return c, fmt.Errorf("不支持公式函数「%s」", name.Name)
+			return c, fmt.Errorf("%w：%s", errScriptExpression, name.Name)
 		}
 		node = args[0]
 		start := 1
