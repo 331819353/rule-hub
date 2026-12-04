@@ -186,7 +186,7 @@ func verifyDataQueryTextToInteger(t *testing.T, draft string) {
 	query := func(payload string) (body, error) {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/data-services/codes/topics/codes/query", strings.NewReader(payload))
 		r.Header.Set("Content-Type", "application/json")
-		return server.queryData(&request{w: httptest.NewRecorder(), r: r, tenant: tenant}, authorized, service, nil, 0, "codes")
+		return server.queryData(&request{w: httptest.NewRecorder(), r: r, tenant: tenant}, authorized, service, nil, 0, "codes", "")
 	}
 	out, err := query(`{"params":{"code":"1234"}}`)
 	if err != nil {

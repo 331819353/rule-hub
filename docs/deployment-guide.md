@@ -13,6 +13,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 默认通过 `http://127.0.0.1:8080` 访问管理台，`/healthz` 返回 `{"status":"ready"}` 表示平台库可访问。主机侧的 PostgreSQL 和 Redis 端口默认分别为 `55432` 和 `56379`。Pi 在 Compose 网络内供 Go 调用。`docker compose ps` 可查看服务状态，`docker compose logs rulehub pi` 可查看应用日志。
 
+规则润色自动使用当天的缓存，分析主题可单独启用当天的结论与数据缓存。Compose 默认连接 `redis://redis:6379/0`，Go 在宿主机单独运行时默认连接 `redis://127.0.0.1:56379/0`。可用 `RULEHUB_REDIS_URL` 指定实际 Redis 地址和数据库。连接按需建立，Redis 暂时不可用时规则润色继续调用 Pi，主题查询直接读业务源。
+
 可从 shell 设置以下变量，或将仓库根目录的 `.env.example` 复制为被 Git 忽略的 `.env` 并填写所需值。IAM 与模型端点须可从相应容器访问。
 
 | 用途 | 配置 |

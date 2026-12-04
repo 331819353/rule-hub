@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/fixtures"
@@ -67,7 +68,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	api, err := platform.New(initCtx, db, source, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam)
+	cache, err := dailyCacheClient()
+	if err != nil {
+		return err
+	}
+	defer cache.Close()
+	api, err := platform.New(initCtx, db, source, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam, cache)
 	if err != nil {
 		return err
 	}
@@ -128,6 +134,26 @@ func run() error {
 		return nil
 	}
 	return err
+}
+
+// dailyCacheClient connects lazily so an unavailable cache never prevents startup
+// or fresh analysis. Bound network waits and leave request retries to normal queries.
+func dailyCacheClient() (*redis.Client, error) {
+	address := os.Getenv("RULEHUB_REDIS_URL")
+	if address == "" {
+		address = "redis://127.0.0.1:56379/0"
+	}
+	options, err := redis.ParseURL(address)
+	if err != nil {
+		return nil, errors.New("invalid RULEHUB_REDIS_URL")
+	}
+	options.MaxRetries = -1
+	options.DialerRetries = 1
+	options.DialTimeout = 500 * time.Millisecond
+	options.PoolTimeout = time.Second
+	options.ReadTimeout, options.WriteTimeout = time.Second, time.Second
+	options.ContextTimeoutEnabled = true
+	return redis.NewClient(options), nil
 }
 
 func localPiToken() (string, error) {

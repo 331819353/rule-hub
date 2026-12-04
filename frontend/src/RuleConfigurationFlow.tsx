@@ -237,16 +237,19 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     const sent = polishScope(revision, JSON.stringify(body.drafts))
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
-    const pages: PolishActivity[] = ['requested']
-    setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
+    const pages: PolishActivity[] = []
+    setOptimizationResult({ ...sent, status: 'running', pages: [] })
     try {
-      const data = await withPreviewConnectionRecovery(() => adminPreviewStream<OptimizationResponse, { stage: PolishActivity }>(path + '/rule-optimization', {
+      const data = await withPreviewConnectionRecovery(() => adminPreviewStream<OptimizationResponse, PolishActivity>(path + '/rule-optimization', {
         method: 'POST', csrf, signal, body,
-      }, ({ stage }) => {
-        if (signal.aborted || pages.at(-1) === stage) return
-        pages.push(stage)
+      }, event => {
+        if (signal.aborted) return
+        // A model response grows in place. Every other observation is a separate
+        // history entry, including repeated stages such as validation and repair.
+        if (event.modelAttempt && pages.at(-1)?.modelAttempt === event.modelAttempt) pages[pages.length - 1] = event
+        else pages.push(event)
         setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
-      }), signal, () => pages.length === 1)
+      }), signal, () => pages.length === 0)
       if (signal.aborted) return
       if ('fallback' in data) {
         setOptimizationResult({ ...sent, status: 'fallback', pages })
@@ -370,7 +373,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           : missingScope ? '修正草稿的数据集范围后可润色规则。'
           : draftsEdited || stalePolish ? '草稿已修改，保存草稿后将重新润色规则。'
           : polishable ? '正在准备润色规则。' : '填写规则草稿后，保存草稿时将润色规则。'}</Empty>}
-        {settled && settled.status !== 'running' && settled.pages.length > 1 &&
+        {settled && settled.status !== 'running' && settled.pages.length > 0 &&
           <details className="rule-flow-disclosure"><summary>查看本次润色进度</summary>
             <div className="rule-disclosure-content"><RulePolishActivity key={settled.revision} pages={settled.pages} running={false} /></div>
           </details>}

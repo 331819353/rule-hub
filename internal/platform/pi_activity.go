@@ -6,13 +6,31 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"time"
 )
 
-// readPiActivity forwards only the optimizer's known stage names. Model content
-// and unvalidated candidates never enter the browser's progress stream.
-func readPiActivity(reader io.Reader, activity func(string) error) ([]byte, error) {
-	// Leave room for the small stage frames around one maximum-sized result.
-	scanner := bufio.NewScanner(io.LimitReader(reader, piOutputLimit+(16<<10)))
+// piActivity contains the optimizer's public log text and optional model call
+// number. Older Pi services send just the stage.
+type piActivity struct {
+	Stage        string `json:"stage"`
+	Message      string `json:"message"`
+	ModelAttempt int    `json:"modelAttempt"`
+}
+
+// sendPiActivity timestamps each observation on one clock and flushes it to this
+// request's editor. Only updates from the same model call are grouped in the UI.
+func (stream *previewStream) sendPiActivity(event piActivity) error {
+	data := body{"stage": event.Stage, "message": event.Message, "timestamp": time.Now().UTC()}
+	if event.ModelAttempt > 0 {
+		data["modelAttempt"] = event.ModelAttempt
+	}
+	return stream.sendData(data)
+}
+
+// readPiActivity forwards known public fields as each frame arrives. The stream
+// budget leaves room for per-turn updates alongside a maximum-sized final result.
+func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
+	scanner := bufio.NewScanner(io.LimitReader(reader, piOutputLimit+(64<<10)))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
 	for scanner.Scan() {
 		var frame struct {
@@ -26,13 +44,13 @@ func readPiActivity(reader io.Reader, activity func(string) error) ([]byte, erro
 		}
 		switch frame.Type {
 		case "data":
-			var update struct{ Stage string }
-			if json.Unmarshal(frame.Data, &update) != nil {
+			var update piActivity
+			if json.Unmarshal(frame.Data, &update) != nil || len(update.Message) > 2048 || update.ModelAttempt < 0 {
 				return nil, invalidPiOutput()
 			}
 			switch update.Stage {
 			case "planning", "executing", "validating", "repairing", "reviewing", "retrying":
-				if err := activity(update.Stage); err != nil {
+				if err := activity(update); err != nil {
 					return nil, err
 				}
 			default:

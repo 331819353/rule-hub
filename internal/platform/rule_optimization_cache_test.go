@@ -1,0 +1,140 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"rulehub/internal/engine"
+)
+
+// Exercise the editor endpoint with real storage and a counted Pi service.
+// Each generated summary identifies the model call that produced it.
+func TestRuleOptimizationRedisReplay(t *testing.T) {
+	client := testDailyRedis(t)
+	s, scope, rule := ruleEditorHTTPFixture(t)
+	s.dailyCache, s.cursorKey = client, []byte(randomToken())
+	var calls atomic.Int32
+	keys := make(chan string, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw json.RawMessage
+		var input struct{ Drafts ruleDrafts }
+		if json.NewDecoder(r.Body).Decode(&raw) != nil || json.Unmarshal(raw, &input) != nil {
+			t.Error("invalid model input")
+			http.Error(w, "bad input", http.StatusBadRequest)
+			return
+		}
+		// Both test rules are enabled. Their complete drafts match the ones seen
+		// on the wire, so the expected Redis key can be checked independently.
+		identity := fingerprint([]any{r.Header.Get("X-RuleHub-Pi-Session"), input.Drafts.fingerprint(), raw})
+		key := newDailyCacheEntry(client, time.Now(), "rule-optimization", identity).key
+		keys <- key
+		t.Cleanup(func() { client.Del(context.Background(), key) })
+		card := func(r engine.AgentRule) engine.RuleCard {
+			return engine.RuleCard{Title: r.Name, Instruction: r.Instruction, SourceRuleIDs: []string{r.RuleID}}
+		}
+		_ = json.NewEncoder(w).Encode(engine.RuleOptimization{Summary: fmt.Sprintf("润色 %d", calls.Add(1)),
+			LogicCards: []engine.RuleCard{card(input.Drafts.Logic[0])}, StyleCards: []engine.RuleCard{card(input.Drafts.Style[0])},
+			Changes: []string{}, Conflicts: []engine.RuleConflict{}})
+	}))
+	defer upstream.Close()
+	pi := &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	s.piAgent = pi
+	drafts := ruleDrafts{
+		Logic: []engine.AgentRule{{RuleID: "logic", Name: "库存", Enabled: true, Instruction: "库存不足 3 件时标记补货"}},
+		Style: []engine.AgentRule{{RuleID: "style", Name: "提示", Enabled: true, Instruction: "补货标记加粗"}},
+	}
+
+	// Use the same authentication, revision and response formats as the editor.
+	post := func(revision int, wantStatus int, wantCache string, stream bool) body {
+		t.Helper()
+		encoded, err := json.Marshal(ruleAgentInput{DraftRevision: revision, Drafts: drafts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "http://localhost"+adminPath+"/records/test/rule-configurations/stock/rule-optimization", bytes.NewReader(encoded))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", "http://localhost")
+		r.Header.Set("X-CSRF-Token", "csrf")
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: "session"})
+		if stream {
+			r.Header.Set("Accept", previewStreamType)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != wantStatus || w.Result().Header.Get(cacheStatusHeader) != wantCache {
+			t.Fatalf("status %d, cache %q, response %s", w.Code, w.Header().Get(cacheStatusHeader), w.Body)
+		}
+		dec := json.NewDecoder(w.Body)
+		if stream {
+			var frame struct {
+				Type string
+				Data piActivity
+			}
+			if err := dec.Decode(&frame); err != nil || frame.Type != "data" || frame.Data.Stage != "cached" {
+				t.Fatalf("unexpected cache progress: %+v (%v)", frame, err)
+			}
+		}
+		var frame struct {
+			Type string
+			Data body
+		}
+		if err := dec.Decode(&frame); err != nil || stream && frame.Type != "complete" {
+			t.Fatalf("unexpected final response: %+v (%v)", frame, err)
+		}
+		return frame.Data
+	}
+	saveScope := func() {
+		t.Helper()
+		if _, err := s.store.db.Exec(t.Context(), "UPDATE rulehub_tenants SET state=$2 WHERE tenant_id=$1", scope.ID, scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := post(1, 200, "MISS", false)
+	if first["draftFingerprint"] != drafts.fingerprint() || calls.Load() != 1 {
+		t.Fatal("first request did not return a validated polish", first)
+	}
+	expiry, err := client.Do(t.Context(), "EXPIRETIME", <-keys).Int64()
+	if err != nil || expiry != dailyCacheDeadline(time.Now()).Unix() {
+		t.Fatalf("unexpected Redis expiry %d (%v)", expiry, err)
+	}
+	rule.DraftRevision++
+	saveScope()
+	post(1, 409, "", false)
+	if again := post(2, 200, "HIT", true); !reflect.DeepEqual(first, again) || calls.Load() != 1 {
+		t.Fatal("same drafts in a new revision did not replay the complete polish")
+	}
+	s.piAgent = nil
+	drafts.Style[0].Instruction = "补货标记使用绿色"
+	if fallback := post(2, 200, "MISS", false); fallback["fallback"] == nil {
+		t.Fatal("edited style unexpectedly reused the earlier polish")
+	}
+	s.piAgent = pi
+	style := post(2, 200, "MISS", false)
+	if again := post(2, 200, "HIT", false); !reflect.DeepEqual(again, style) || calls.Load() != 2 {
+		t.Fatal("fallback was cached or successful style edit was not cached")
+	}
+	drafts.Logic[0].Instruction = "库存不足 5 件时标记补货"
+	logic := post(2, 200, "MISS", false)
+	if logic["draftFingerprint"] != drafts.fingerprint() || calls.Load() != 3 {
+		t.Fatal("editing only the logic did not request a new polish")
+	}
+	// Field metadata and access may change while the rule text stays identical.
+	table := s.tables["inventory"]
+	table.Fields[0].ColumnName = "current_quantity"
+	s.tables["inventory"] = table
+	post(2, 200, "MISS", false)
+	scope.MemberGrants["editor"]["inventory"] = grant{Revoked: true}
+	saveScope()
+	post(2, 403, "", false)
+	if calls.Load() != 4 {
+		t.Fatal("the denied request reached the model")
+	}
+}

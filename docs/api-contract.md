@@ -312,6 +312,10 @@ X-CSRF-Token: <session-token>
 
 ### 草稿、发布与版本
 
+规则编辑器按分析单元中的 `datasetId` 和顺序列出数据集，同一结果表的多次引用各自保留别名和筛选条件。新建规则时，尚未发布的单元修订可作为草稿引用。设置 `config.analysisUnitUseDraft: true` 并将 `analysisUnitVersion` 设为 0 可保存这个选择，重新打开时会读取最新的分析单元草稿。
+
+发布引用草稿的规则时，服务端核验分析单元当前草稿修订的发布记录。未发布时返回 `422 INVALID_CONFIGURATION`，`details.reason` 为 `ANALYSIS_UNIT_DRAFT_UNPUBLISHED`，并给出单元编码及草稿修订。校验通过后，`/validate` 的 `dependencies` 给出具体单元版本。确认发布可传 `expectedAnalysisUnitVersion` 复核该版本，版本变更时返回 `409 VERSION_CONFLICT`。规则发布快照固定引用通过校验的版本，规则草稿仍可继续引用单元草稿。
+
 `{resource}` 取 `scenes`、`rule-configurations`、`topics`、`rule-services` 或 `data-services`。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本。设置 `config.analysisUnitFollowCurrent:true` 时，在读取或执行时解析为分析单元当前发布版本，配置视图的 `analysisUnitVersion` 显示实际版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。分析主题用 `sections` 维护顺序。章节中 `ruleConfiguration:true` 表示 `sceneCode` 和 `sceneVersion` 指向规则配置，另设 `followCurrent:true` 可动态引用该规则配置的当前发布版本。未显式开启跟随的已有引用沿用原绑定。
 
 | 方法与路径 | 请求或结果 |
@@ -453,7 +457,9 @@ X-CSRF-Token: <session-token>
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
 
-规则润色请求可发送 `Accept: application/x-ndjson`。Pi 开始工作后，每次实际阶段变化即时返回一行 `{"type":"data","data":{"stage":"planning"}}`。阶段包括制定计划 `planning`、整理草稿 `executing`、校验来源与范围 `validating`、修正候选 `repairing`、复核 `reviewing` 和重试 `retrying`。各阶段可重复或跳过。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
+规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿及实际提交给 Pi 的设计思路、数据集和字段等输入。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果才写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。
+
+规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次草稿和可用数据集后推送 `requested` 记录。后续记录随 Pi 的模型响应、计划登记、候选校验、修正、复核和重试即时发送，例如 `{"type":"data","data":{"stage":"planning","message":"第 1 轮模型响应已收到 7 个片段。","timestamp":"2026-12-04T01:00:00Z","modelAttempt":1}}`。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录更新同一次模型调用的进度，只有收到新片段才更新计数。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 
 主题管理页可发送 `Accept: application/x-ndjson` 提前读取数据。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices,otherData}}`，其中 Oracle 数据已通过复算和权限复查。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
 
@@ -777,7 +783,9 @@ except RuleHubError as exc:
 
 对于耗时的数据或结论查询，请求头 `Prefer: respond-async` 将返回 HTTP 202 和任务状态的 `Location`。SDK 的 `topic.query("data", params={}, respond_async=True)` 返回任务，重试同一次提交时可复用 `idempotency_key`。使用 `topic.job(job["jobId"])` 读取状态。状态为 `queued`、`running`、`succeeded` 或 `failed`。成功后用 `executionId` 重取结果。
 
-执行回执的 `releaseEvidence.inputSha256` 标识此次调用的主题、服务、操作、实际执行版本和请求参数。同一版本和相同参数的同步、异步调用得到相同摘要。`sourceDataPolicy: queryTime` 表示执行读取当时的业务数据；独立重跑可能遇到源数据变化。按执行 ID 重取可获得当时保存的结果。
+执行回执的 `releaseEvidence.inputSha256` 标识此次调用的主题、服务、操作、实际执行版本和请求参数。同一版本和相同参数的同步、异步调用得到相同摘要。`sourceDataPolicy: queryTime` 表示执行读取当时的业务数据。`sourceDataPolicy: dailyCache` 表示复用了当天的结果，`queriedAt` 保留原查询时间。每次成功调用均有独立的执行 ID，按该 ID 重取可获得当时保存的结果。
+
+主题配置的布尔值 `dailyCacheEnabled` 默认关闭。开启后，主题效果预览、样本、结论、处理后数据和明细页各自复用同一业务日内的成功结果。缓存按实际单元和规则版本、主题配置、归一化检索值、输出范围和当前调用身份与权限匹配，在 `Asia/Shanghai` 次日 00:00 到期。响应头 `X-RuleHub-Cache` 可为 `HIT`、`MISS` 或 `BYPASS`（缓存读取不可用），关闭时省略。命中的效果预览另返回原查询时间 `cachedAt`。查询失败、效果预览输入不完整及降级结果均不写入缓存。
 
 ### 规则发布与逐行判定
 

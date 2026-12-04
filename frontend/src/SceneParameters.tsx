@@ -221,9 +221,10 @@ function ParameterTarget({ base, target, asset, table, takenInputs, readOnly, la
 // The unified parameter page now mirrors 「数据范围」: each dataset is one card, and the
 // card's only action is adding a unified parameter to that dataset. A parameter still
 // belongs to the unit, so binding a second dataset reuses the same parameter entry.
-export function SceneParameters({ base, config, change, readOnly, tables, assets, catalogHref }: SceneEditProps & {
-  base: string; tables: SourceTable[]; assets: ReturnType<typeof useLoad<ParameterAsset[]>>; catalogHref: React.ReactNode
+export function SceneParameters({ base, config, change, readOnly, tableResult, assets, catalogHref }: SceneEditProps & {
+  base: string; tableResult: ReturnType<typeof useLoad<SourceTable[]>>; assets: ReturnType<typeof useLoad<ParameterAsset[]>>; catalogHref: React.ReactNode
 }) {
+  const tables = tableResult.data ?? []
   const selected = unitParameterBindings(config)
   const datasets = sceneDatasets(config, tables)
   // A controllable input the author added but has not attached a parameter to yet.
@@ -309,9 +310,11 @@ export function SceneParameters({ base, config, change, readOnly, tables, assets
       .some(target => (target.datasetId ?? '') === datasetId && target.apiInput === path))
   }
 
-  return <Card title="统一参数" actions={<>{catalogHref}
+  return <Card title="统一参数" className="scene-parameters" actions={<>{catalogHref}
     {!readOnly && <Button disabled={assets.loading} onClick={assets.reload}>刷新参数列表</Button>}</>}>
     <div className="fields">
+      {tableResult.loading && <Loading label="正在读取可用结果表" />}
+      <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
       {assets.loading && <Loading label="正在读取参数资产" />}
       <ErrorNotice error={assets.error} retry={assets.reload} />
       {!!orphaned.length && <div className="control-row"><Guidance tone="warning">部分统一参数尚未关联任何数据集。</Guidance>
@@ -343,12 +346,11 @@ function InputParameterPicker({ available, input, label, boundCount, add }: {
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useId()
   const [selection, setSelection] = useState<string[] | null>(null)
-  return <div className="field">
-    <span>统一参数</span>
+  return <>
     <Button aria-label={label + ' 添加统一参数'} aria-haspopup="dialog" disabled={!available.length} onClick={() => {
       setSelection([])
       dialog.current?.showModal()
-    }}>{available.length ? '添加统一参数（可多选）' : boundCount ? '已全部添加' : '暂无可选参数'}</Button>
+    }}>{available.length ? '添加统一参数' : boundCount ? '已全部添加' : '暂无可选参数'}</Button>
     <dialog ref={dialog} className="dialog" aria-labelledby={title} onClose={() => setSelection(null)}>
       {selection && <>
         <h2 id={title}>为 {queryInputLabel(input)} 添加统一参数</h2>
@@ -370,7 +372,7 @@ function InputParameterPicker({ available, input, label, boundCount, add }: {
         </div>
       </>}
     </dialog>
-  </div>
+  </>
 }
 
 // One dataset card of 「统一参数」. An interface dataset is laid out by controllable
@@ -450,10 +452,10 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
       const rowLabel = name + ' 可控参数 ' + (row + 1)
       const free = (assets.data ?? []).filter(asset => !bound.includes(asset.parameterId))
       const setRow = (parameterIds: string[]) => setInputParameters(datasetId, input, parameterIds)
-      // Keep the input, its parameter selector and its remove action together as links accumulate.
+      // Keep removal beside the input it deletes. The ordered links and their picker share a separate group.
       return <section className="parameter-binding" key={input} role="group" aria-label={rowLabel}>
-        <div className="parameter-binding-controls">
-          <Select label="可控参数" aria-label={rowLabel} value={input} disabled={readOnly} onChange={event => {
+        <div className="parameter-binding-input">
+          <Select label="可控参数" aria-label={rowLabel} title={queryInputLabel(input)} value={input} disabled={readOnly} onChange={event => {
             const next = event.target.value
             if (bound.length) setInputParameters(datasetId, next, bound, input)
             if (slot.includes(input)) moveSlot(input, next)
@@ -462,28 +464,32 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
               {queryInputLabel(path)}
             </option>)}
           </Select>
-          {!readOnly && <InputParameterPicker available={free} label={rowLabel} input={input} boundCount={bound.length}
-            add={ids => setRow([...bound, ...ids])} />}
           {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => {
             if (bound.length) setRow([])
             dropSlot(input)
           }} />}
         </div>
-        {bound.length > 0 && <ol className="bound-parameters" aria-label="统一参数" data-control-size="small">
-          {bound.map(parameterId => {
-            const asset = assets.data?.find(entry => entry.parameterId === parameterId)
-            const title = asset ? asset.name + '（' + asset.code + '）' : parameterId
-            // The input is already chosen by the row, so the link is live as soon as
-            // the parameter asset resolves; the source no longer narrows the choice.
-            return <li key={parameterId}>
-              <span>{title}</span>
-              {asset && <Badge tone="success">已关联</Badge>}
-              {!readOnly && <RemoveButton name={'移除统一参数 ' + title + ' 与' + rowLabel + '的关联'}
-                onClick={() => setRow(bound.filter(item => item !== parameterId))} />}
-            </li>
-          })}
-        </ol>}
-        {bound.length > 1 && <small>该可控参数将按此顺序以英文逗号拼接成一个值下发。</small>}
+        {(!readOnly || bound.length > 0) && <div className="parameter-binding-links">
+          <div className="inline-heading"><strong>统一参数</strong>
+            {!readOnly && <InputParameterPicker available={free} label={rowLabel} input={input} boundCount={bound.length}
+              add={ids => setRow([...bound, ...ids])} />}
+          </div>
+          {bound.length > 0 && <ol className="bound-parameters" aria-label="统一参数" data-control-size="small">
+            {bound.map(parameterId => {
+              const asset = assets.data?.find(entry => entry.parameterId === parameterId)
+              const title = asset ? asset.name + '（' + asset.code + '）' : parameterId
+              return <li key={parameterId}>
+                <div className="bound-parameter-info">
+                  <span>{title}</span>
+                  {asset && <Badge tone="success">已关联</Badge>}
+                </div>
+                {!readOnly && <RemoveButton name={'移除统一参数 ' + title + ' 与' + rowLabel + '的关联'}
+                  onClick={() => setRow(bound.filter(item => item !== parameterId))} />}
+              </li>
+            })}
+          </ol>}
+          {bound.length > 1 && <small>该可控参数将按此顺序以英文逗号拼接成一个值下发。</small>}
+        </div>}
       </section>
     })}
     {!apiTable && !entries.length && <Empty>此数据集尚未配置统一参数。</Empty>}

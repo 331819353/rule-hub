@@ -71,11 +71,11 @@ func (s *Server) agentConcurrencyLimit() int {
 	return 4
 }
 
-func (s *Server) agentResultScope(t *tenantState, c *caller) string {
-	// Include table and source bindings, so disabling, replacing or reducing
-	// an authorized input invalidates results made under the old binding.
+// dataGrantScope binds archived and cached results to the current row and field
+// grants, table registrations and source configuration for this principal.
+func (s *Server) dataGrantScope(t *tenantState, grants map[string]grant) string {
 	scope := map[string]any{}
-	for id, g := range c.Data {
+	for id, g := range grants {
 		binding, found := s.resolveTable(t, id)
 		scope[id] = []any{g, found, binding, t.Sources[binding.Table.SourceID]}
 	}
@@ -123,14 +123,18 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 			}
 		}
 	}
+	sourcePolicy := "queryTime"
+	if rq.w.Header().Get(cacheStatusHeader) == "HIT" {
+		sourcePolicy = "dailyCache"
+	}
 	result["releaseEvidence"] = body{
 		"dependencyPolicy": mode, "manifestSha256": fingerprint(manifest), "serviceConfigSha256": jsonDigest(v.Config),
-		"inputSha256": fingerprint([]any{topic, code, operation, v.Version, filters.Encode(), rq.agentBodyDigest}), "sourceDataPolicy": "queryTime",
+		"inputSha256": fingerprint([]any{topic, code, operation, v.Version, filters.Encode(), rq.agentBodyDigest}), "sourceDataPolicy": sourcePolicy,
 	}
 	ctx := rq.r.Context()
 	_, err := rq.tx.Exec(ctx, `INSERT INTO rulehub_agent_executions
 	(execution_id,key_id,scope_id,topic_code,service_kind,service_code,service_version,authorization_digest,dependencies,result)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, result["executionId"], key, rq.tenant.ID, topic, kind, code, v.Version, s.agentResultScope(rq.tenant, c), manifest, result)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, result["executionId"], key, rq.tenant.ID, topic, kind, code, v.Version, s.dataGrantScope(rq.tenant, c.Data), manifest, result)
 	if err != nil {
 		return err
 	}
@@ -179,7 +183,7 @@ func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDige
 	if err != nil {
 		return nil, err
 	}
-	if service.Code != code || s.agentResultScope(rq.tenant, c) != authorization {
+	if service.Code != code || s.dataGrantScope(rq.tenant, c.Data) != authorization {
 		return nil, denied()
 	}
 	if err = rq.useReleaseManifest(&version{Manifest: &manifest}); err != nil {

@@ -1,6 +1,6 @@
 import { FileText, Table2 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { admin, adminPreviewStream, APIError, textValue, type JsonObject } from './api'
+import { admin, adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
 import { makeParams, ResultsTable, type PreviewSection } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { type ParameterAsset } from './parameterAssetConfig'
@@ -168,6 +168,7 @@ function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = 
 type TopicPreviewSample = PreviewSection & { name: string }
 
 type TopicPreviewResponse = {
+  cachedAt?: string
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   otherPreview?: RenderedEffect
@@ -178,6 +179,7 @@ type TopicPreviewResponse = {
 }
 
 type TopicPreviewView = 'conclusions' | 'data'
+const previewBusinessDay = new Intl.DateTimeFormat('en-CA', { timeZone: defaultBusinessTimeZone, dateStyle: 'short' })
 type TopicPreviewState = { key: string; status: 'data'; data: TopicPreviewResponse; signal: AbortSignal }
   | { key: string; status: 'complete'; data: TopicPreviewResponse }
   | { key: string; status: 'error'; error: unknown }
@@ -215,6 +217,7 @@ function TopicPreviewResults({ result, pending, selectedView, setView }: {
   const limitedNotice = hasData && !hasConclusions ? '本次分析结论暂未完整生成，已保留可用数据。'
     : hasConclusions ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'
   return <div className="fields topic-preview-results">
+    {result.cachedAt && <small>已使用当天缓存 · 数据查询于 {formatTime(result.cachedAt)}</small>}
     <div className="topic-results-header">
       <nav className="topic-result-tabs" aria-label="预览输出">
         <Button aria-pressed={view === 'conclusions'}
@@ -282,7 +285,9 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
   const params = search?.params && Object.keys(search.params).length ? search.params : undefined
   const body = hasUnits && valid && !units.loading && !search?.error && !assetsUnavailable && !duplicate
     ? JSON.stringify({ draftRevision, config: topicPreviewSearchConfig(config), params }) : undefined
-  const key = JSON.stringify([path, editorId, body, versionKey, retry])
+  // Reopening the same editor after midnight must request the new business day's results.
+  const cacheDay = config.dailyCacheEnabled === true ? previewBusinessDay.format(new Date()) : undefined
+  const key = JSON.stringify([path, editorId, body, versionKey, retry, cacheDay])
   const current = result?.key === key && (result.status !== 'data' || !result.signal.aborted) ? result : undefined
   const settled = current?.status === 'complete' || current?.status === 'error'
 

@@ -82,6 +82,9 @@ type version struct {
 	Retired     bool                  `json:"retired"`
 	Restored    *int                  `json:"restoredFromVersion,omitempty"`
 	RulePackage *publishedRulePackage `json:"rulePackage,omitempty"`
+
+	// The saved analysis-unit revision used to create this release.
+	SourceDraftRevision int `json:"sourceDraftRevision,omitempty"`
 }
 
 type grant struct {

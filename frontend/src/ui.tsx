@@ -110,7 +110,7 @@ export function Button({
         if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget)
       }}
       onBlur={event => { onBlur?.(event); scheduleHintDismissal() }}>
-      {busy && <LoaderCircle className="button-spinner" size={16} aria-hidden="true" />}
+      {busy && <ProgressSpinner />}
       {children}
     </button>
     {customTooltip && <span id={hintId} ref={bubble} role="tooltip" className="tooltip" popover="manual"
@@ -221,8 +221,13 @@ export function Badge({ children, tone = 'neutral' }: { children: ReactNode; ton
   return <span className={`badge badge-${tone}`}>{children}</span>
 }
 
+// Share the same fixed-size animated arc across inline status messages and busy buttons.
+export function ProgressSpinner() {
+  return <LoaderCircle className="progress-spinner" size={16} aria-hidden="true" />
+}
+
 export function Loading({ label = '正在加载' }: { label?: string }) {
-  return <div role="status" className="loading"><LoaderCircle size={16} aria-hidden="true" />{label}</div>
+  return <div role="status" className="loading"><ProgressSpinner />{label}</div>
 }
 
 export const AssistantDiagnostics = createContext<import('./assistantDiagnostics').DiagnosticRegistry | undefined>(undefined)

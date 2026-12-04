@@ -178,7 +178,7 @@ const agentProfiles = {
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
 const requestMetadata = new WeakMap<AbortSignal, AgentScope & {
-  requestId?: string; feedback?: string; onActivity?: (stage: WorkflowActivity) => void
+  requestId?: string; feedback?: string; onActivity?: (activity: WorkflowActivity) => void
 }>()
 
 function newSessionId() {
@@ -243,10 +243,10 @@ function respond(response: ServerResponse, status: number, data: unknown) {
 
 // Start a negotiated stream only when the optimizer actually reports work.
 // Early configuration or request errors can still use their ordinary HTTP status.
-function writeActivity(response: ServerResponse, stage: WorkflowActivity) {
+function writeActivity(response: ServerResponse, activity: WorkflowActivity) {
   if (response.destroyed) return
   if (!response.headersSent) response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' })
-  response.write(JSON.stringify({ type: 'data', data: { stage } }) + '\n')
+  response.write(JSON.stringify({ type: 'data', data: activity }) + '\n')
 }
 
 // Conclude a live stream with its result or service error. Existing JSON clients
@@ -882,7 +882,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     requestMetadata.set(signal, {
       ...scope,
       onActivity: operation === 'optimize' && request.headers.accept === 'application/x-ndjson'
-        ? stage => writeActivity(response, stage) : undefined,
+        ? activity => writeActivity(response, activity) : undefined,
       requestId: typeof requestId === 'string' && /^req-[A-Za-z0-9_-]{16}$/.test(requestId) ? requestId : undefined,
       feedback: typeof feedback === 'string' && Object.hasOwn(repairFeedback, feedback) ?
         repairFeedback[feedback as keyof typeof repairFeedback] : undefined,

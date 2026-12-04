@@ -543,18 +543,24 @@ func (s *Server) previewExecutionPlan(rq *request, o *object) (any, int, error) 
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
-	if len(input.Config) == 0 {
-		input.Config = o.Config
+	raw := o.Config
+	if len(input.Config) > 0 {
+		prepared, err := s.prepareRuleConfiguration(rq, o.Code, input.Config)
+		if err != nil {
+			return nil, 0, err
+		}
+		raw = prepared
 	}
-	raw, err := s.prepareRuleConfiguration(rq, o.Code, input.Config)
+	if !s.editableConfig(rq, ruleConfigurations, o.Config) || !s.editableConfig(rq, ruleConfigurations, raw) {
+		return nil, 0, denied()
+	}
+	// Compile the published unit snapshot that the same saved rule would use on release.
+	raw, err := ruleReleaseConfig(rq.tenant, raw)
 	if err != nil {
 		return nil, 0, err
 	}
 	if err := s.configShape(ruleConfigurations, raw); err != nil {
 		return nil, 0, err
-	}
-	if !s.editableConfig(rq, ruleConfigurations, o.Config) || !s.editableConfig(rq, ruleConfigurations, raw) {
-		return nil, 0, denied()
 	}
 	if err := s.validate(rq, ruleConfigurations, raw); err != nil {
 		return nil, 0, err

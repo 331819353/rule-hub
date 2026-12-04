@@ -30,11 +30,11 @@ func TestArchivedAuthorizationTracksEverySourceBinding(t *testing.T) {
 				},
 			}
 			principal := &caller{Data: map[string]grant{tc.table: {Organizations: []string{"east"}}}}
-			snapshot := s.agentResultScope(scope, principal)
+			snapshot := s.dataGrantScope(scope, principal.Data)
 			disabled := tc.source
 			disabled.Disabled = true
 			scope.Sources[tc.source.ID] = disabled
-			if snapshot == s.agentResultScope(scope, principal) {
+			if snapshot == s.dataGrantScope(scope, principal.Data) {
 				t.Fatal("disabling the bound data source must invalidate archived authorization")
 			}
 		})

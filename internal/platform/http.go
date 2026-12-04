@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
@@ -51,6 +52,7 @@ type Server struct {
 	iamAdmin                                   string
 	haierGrants                                haierSessions
 	sceneSearch                                *sceneSearch
+	dailyCache                                 *redis.Client
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -62,12 +64,12 @@ func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
 	return nil
 }
 
-func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client) (*Server, error) {
+func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client, dailyCache *redis.Client) (*Server, error) {
 	credentials, err := newConnectionCredentials(connectionKey)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), apiTester: apiTester, credentials: credentials, haierIAM: haierIAM}
+	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), apiTester: apiTester, credentials: credentials, haierIAM: haierIAM, dailyCache: dailyCache}
 	if source != nil {
 		for _, table := range engine.FixtureTables() {
 			s.tables[table.ID] = table

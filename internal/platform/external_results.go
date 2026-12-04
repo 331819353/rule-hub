@@ -99,6 +99,31 @@ type resultDatasetProof struct {
 	tableID, scope string
 }
 
+// Fresh results assemble sections from typed rows. On cache hits, retain their
+// JSON on the wire so full-volume datasets need no per-row allocations.
+type processedTopicResult[Section any] struct {
+	QueriedAt       time.Time              `json:"queriedAt"`
+	SourceRowCount  int                    `json:"sourceRowCount"`
+	Sections        []Section              `json:"sections"`
+	Skills          []string               `json:"skills"`
+	TopicConclusion *topicConclusionReport `json:"topicConclusion,omitempty"`
+}
+
+// response restores the public contract and the typed counters used by call logs.
+func (data processedTopicResult[Section]) response(serviceVersion, topicVersion int, topicCode string, output serviceOutput) body {
+	result := body{"serviceVersion": serviceVersion, "topicCode": topicCode, "topicVersion": topicVersion,
+		"queriedAt": data.QueriedAt, "complete": true, "sourceRowCount": data.SourceRowCount, "sections": data.Sections}
+	if output != "" {
+		result["outputType"], result["skills"] = output, data.Skills
+	}
+	if data.TopicConclusion != nil {
+		result["topicConclusion"] = data.TopicConclusion
+	}
+	return result
+}
+
+// queryRuleResults resolves the published contract and search inputs before a
+// lookup. On a miss it executes the authorized datasets and caches the complete output.
 func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, allowed []int, explicit int, topicCode, tokenDigest string, output serviceOutput) (body, error) {
 	var input struct {
 		Params      map[string]any `json:"params"`
@@ -148,6 +173,16 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	now := time.Now().UTC()
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "processed", output, service.Code, v.Version,
+		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
+	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
+	var cached processedTopicResult[json.RawMessage]
+	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) {
+		if err := s.recheckRuleResultAccess(rq, caller, service.Code, v.Version, tokenDigest, output, resolved, nil, cache); err != nil {
+			return nil, err
+		}
+		return cached.response(v.Version, topicVersion.Version, topicCode, output), nil
+	}
 	timeout := 40 * time.Second
 	if output == outputConclusions {
 		timeout = 105 * time.Second
@@ -168,7 +203,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	tableSkills := []string{}
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
-	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
 	for _, entry := range topic.Sections {
 		if input.SectionCode != "" && input.SectionCode != entry.Code {
 			continue
@@ -312,23 +346,19 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
 	defer stopVerify()
 	rq.r = rq.r.WithContext(verifyCtx)
-	if err := s.recheckRuleResultAccess(rq, caller, service.Code, v.Version, tokenDigest, output, resolved, proofs); err != nil {
+	if err := s.recheckRuleResultAccess(rq, caller, service.Code, v.Version, tokenDigest, output, resolved, proofs, cache); err != nil {
 		return nil, err
 	}
-	result := body{"serviceVersion": v.Version, "topicCode": topicCode, "topicVersion": topicVersion.Version,
-		"queriedAt": now, "complete": true, "sourceRowCount": sourceRows, "sections": sections}
-	if output != "" {
-		result["outputType"], result["skills"] = output, skills
-	}
-	if report != nil {
-		result["topicConclusion"] = report
-	}
+	data := processedTopicResult[body]{QueriedAt: now, SourceRowCount: sourceRows, Sections: sections, Skills: skills, TopicConclusion: report}
+	result := data.response(v.Version, topicVersion.Version, topicCode, output)
 	if reportErr != nil {
 		result["topicConclusionStatus"] = "unavailable"
 		fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元结论。"}
 	}
 	if fallback != nil {
 		result["fallback"] = fallback
+	} else {
+		cache.write(rq, data)
 	}
 	return result, nil
 }
@@ -523,8 +553,10 @@ func budgetConclusions(groups []dbconnection.BudgetAggregate, views []string) []
 	return out
 }
 
+// recheckRuleResultAccess reloads credentials, grants and releases before
+// delivery. A cache hit proves its source scope using the bindings in the cache key.
 func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, serviceCode string, serviceVersion int, tokenDigest string,
-	output serviceOutput, resolved []reference, proofs []resultDatasetProof) error {
+	output serviceOutput, resolved []reference, proofs []resultDatasetProof, cache topicCacheEntry) error {
 	latest, err := s.store.load(rq.r.Context(), rq.tx, rq.tenant.ID, false)
 	if err != nil {
 		return err
@@ -558,6 +590,17 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ser
 	}
 	if err := requireResultOutput(latest, current, serviceCode, serviceVersion, output); err != nil {
 		return err
+	}
+	if cache.client != nil {
+		if s.dataGrantScope(latest, current.Data) != cache.dataScope {
+			return denied()
+		}
+		// A hit skips source reads. Revalidate the exact input releases and
+		// packages from its key, including dependencies of older services.
+		view := request{tenant: latest}
+		if err := view.useReleaseManifest(&version{Manifest: cache.manifest}); err != nil {
+			return err
+		}
 	}
 	for _, ref := range resolved {
 		if ref.storedSnapshot(latest) == nil {

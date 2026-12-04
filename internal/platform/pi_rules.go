@@ -61,7 +61,7 @@ func (client *piAgentClient) run(ctx context.Context, operation string, input an
 
 // runWithActivity keeps one deadline across attempts and reports a retry only
 // when the platform is actually starting a new Pi request.
-func (client *piAgentClient) runWithActivity(ctx context.Context, operation string, input any, output any, activity func(string) error, checks ...func() error) error {
+func (client *piAgentClient) runWithActivity(ctx context.Context, operation string, input any, output any, activity func(piActivity) error, checks ...func() error) error {
 	encoded, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -87,7 +87,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	feedback := ""
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && activity != nil {
-			if err := activity("retrying"); err != nil {
+			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次润色请求。", attempt)}); err != nil {
 				return err
 			}
 		}
@@ -193,7 +193,7 @@ func piTransportFailure(err error) error {
 
 // runOnce negotiates progress when requested and validates the final JSON identically
 // for a streaming Pi service and one returning only the result.
-func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, feedback string, encoded []byte, output any, activity func(string) error) error {
+func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, feedback string, encoded []byte, output any, activity func(piActivity) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+"/internal/v1/rules/"+operation, bytes.NewReader(encoded))
 	if err != nil {
 		return err
@@ -449,7 +449,21 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	return s.previewSceneRules(rq, kind, scene, cfg, input)
 }
 
+// ruleOptimizationCacheEntry binds the complete drafts and Pi inputs to the
+// authenticated editor's resource and grants. Saving identical rules at a new
+// revision can reuse the result because the revision itself is not a model input.
+func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Time, draftFingerprint string, input body) dailyCacheEntry {
+	session, ok := ctx.Value(piSessionKey{}).(piSession)
+	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
+		return dailyCacheEntry{}
+	}
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization", fingerprint([]any{session.id, draftFingerprint, input}))
+}
+
+// optimizeSceneRules reuses a validated polish for the business day or asks Pi
+// for a new one. Both paths recheck the live draft and field access before delivery.
 func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts) (any, int, error) {
+	started := time.Now()
 	sent := drafts.forOptimization()
 	if len(sent.Logic)+len(sent.Style) == 0 {
 		return nil, 0, invalid("请至少填写一条规则草稿", "/drafts")
@@ -467,30 +481,47 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
+	catalog, err := s.ruleOptimizationCatalog(rq, cfg)
+	if err != nil && s.piAgent != nil {
+		return nil, 0, err
+	}
+	datasetIDs := cfg.RuleDatasetIDs()
+	draftFingerprint := drafts.fingerprint()
+	input := body{"scene": cfg.Name, "description": cfg.Description, "analysisMarkdown": rulePreviewAnalysis(cfg, scene.Config),
+		"datasets": catalog.names, "datasetIds": datasetIDs, "datasetFields": catalog.fields,
+		"implicitMetrics": implicitMetricTerms(sent.Logic), "drafts": sent}
+	var cache dailyCacheEntry
+	if err == nil {
+		// An incomplete catalog cannot authorize a cached answer. When Pi is
+		// unconfigured the existing original-drafts fallback is still available.
+		cache = s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
+	}
 	var result engine.RuleOptimization
-	var catalog ruleFieldCatalog
+	hit := readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
+		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs) && catalog.acceptsBindings(candidate)
+	})
 	var optimizationErr error
-	if s.piAgent == nil {
+	switch {
+	case !hit && s.piAgent == nil:
 		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则优化服务", "")
-	} else {
-		var err error
-		catalog, err = s.ruleOptimizationCatalog(rq, cfg)
-		if err != nil {
-			return nil, 0, err
-		}
-		var activity func(string) error
+	case !hit:
+		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
-			activity = func(stage string) error { return stream.sendData(body{"stage": stage}) }
+			activity = stream.sendPiActivity
+			// The catalog has passed its access checks. Report the revision and
+			// actual inputs before waiting for the first model response.
+			if err := activity(piActivity{Stage: "requested", Message: fmt.Sprintf(
+				"已读取「%s」的规则修订 %d，包含 %d 条逻辑草稿、%d 条样式草稿和 %d 个数据集。",
+				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style), len(catalog.names))}); err != nil {
+				return nil, 0, err
+			}
 		}
-		optimizationErr = s.piAgent.runWithActivity(ctx, "optimize",
-			body{"scene": cfg.Name, "description": cfg.Description, "analysisMarkdown": rulePreviewAnalysis(cfg, scene.Config),
-				"datasets": catalog.names, "datasetIds": cfg.RuleDatasetIDs(), "datasetFields": catalog.fields,
-				"implicitMetrics": implicitMetricTerms(sent.Logic), "drafts": sent}, &result, activity, func() error {
-				if !result.ResolveDatasetScopes(cfg.RuleDatasetIDs(), sent.Logic, sent.Style) || !catalog.acceptsBindings(result) {
-					return invalidPiOutput()
-				}
-				return nil
-			})
+		optimizationErr = s.piAgent.runWithActivity(ctx, "optimize", input, &result, activity, func() error {
+			if !result.ResolveDatasetScopes(datasetIDs, sent.Logic, sent.Style) || !catalog.acceptsBindings(result) {
+				return invalidPiOutput()
+			}
+			return nil
+		})
 	}
 	if optimizationErr != nil && (ctx.Err() != nil || !recoverablePiFailure(optimizationErr)) {
 		return nil, 0, optimizationErr
@@ -508,10 +539,20 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if err != nil {
 		return nil, 0, err
 	}
-	if !reflect.DeepEqual(current, catalog) {
+	freshSession := s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft").Value(piSessionKey{})
+	if !reflect.DeepEqual(current, catalog) || freshSession != ctx.Value(piSessionKey{}) {
 		return nil, 0, issue(409, "VERSION_CONFLICT", "当前可统计的数据已更新，请重新润色规则", "")
 	}
-	result.DraftFingerprint = drafts.fingerprint()
+	if hit {
+		if stream := rq.previewStream; stream != nil {
+			if err := stream.sendPiActivity(piActivity{Stage: "cached", Message: "规则草稿、设计思路和可用字段一致，已从缓存读取今天的润色结果。"}); err != nil {
+				return nil, 0, err
+			}
+		}
+	} else {
+		result.DraftFingerprint = draftFingerprint
+		cache.write(rq, result)
+	}
 	return result, 200, nil
 }
 

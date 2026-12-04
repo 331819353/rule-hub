@@ -21,6 +21,7 @@ services:
       RULEHUB_AGENT_MAX_CONCURRENT: ${RULEHUB_AGENT_MAX_CONCURRENT:-4}
       RULEHUB_HOST: 0.0.0.0
       RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@postgres:5432/rulehub?sslmode=disable
+      RULEHUB_REDIS_URL: ${RULEHUB_REDIS_URL:-redis://redis:6379/0}
       RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@postgres:5432/rulehub_ticket_details?sslmode=disable
       RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@postgres:5432/rulehub_ticket_daily?sslmode=disable
       RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key

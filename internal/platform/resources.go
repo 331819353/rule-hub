@@ -31,6 +31,7 @@ type topicConfig struct {
 	Name                    string                  `json:"name"`
 	Description             string                  `json:"description"`
 	DesignMarkdown          string                  `json:"designMarkdown,omitempty"`
+	DailyCacheEnabled       bool                    `json:"dailyCacheEnabled,omitempty"`
 	DesignAttachments       []topicAttachment       `json:"designAttachments,omitempty"`
 	Sections                []section               `json:"sections"`
 	SearchParameters        []topicSearchParameter  `json:"searchParameters,omitempty"`
@@ -604,16 +605,19 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			input.Config = prepared
 		}
+		if kind == ruleConfigurations {
+			resolved, err := ruleReleaseConfig(rq.tenant, input.Config)
+			if err != nil {
+				return nil, 0, err
+			}
+			input.Config = resolved
+		}
 		if err := s.validate(rq, kind, input.Config); err != nil {
 			return nil, 0, err
 		}
 		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
 		if kind == ruleConfigurations {
-			raw, err := effectiveRuleConfig(rq.tenant, input.Config)
-			if err != nil {
-				return nil, 0, err
-			}
-			checked, err := s.preflightRuleDatasets(rq, raw)
+			checked, err := s.preflightRuleDatasets(rq, input.Config)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -740,6 +744,17 @@ func resourceDependents(t *tenantState, kind, code string) []reference {
 	return result
 }
 
+// publicationFingerprint keeps previous idempotency receipts readable. For a
+// checked rule draft it also ties retries to the unit version the author confirmed.
+func publicationFingerprint(revision int, expected *int, note string, expectedUnit *int) string {
+	return fingerprint(struct {
+		Revision    int
+		Version     *int
+		Note        string
+		UnitVersion *int `json:",omitempty"`
+	}{revision, expected, note, expectedUnit})
+}
+
 func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) {
 	if !rq.canManageObject(kind, o) || !s.editableConfig(rq, kind, o.Config) {
 		return nil, 0, denied()
@@ -755,6 +770,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		DraftRevision int             `json:"draftRevision"`
 		Expected      json.RawMessage `json:"expectedCurrentVersion"`
 		ChangeNote    string          `json:"changeNote"`
+		ExpectedUnit  *int            `json:"expectedAnalysisUnitVersion"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -763,11 +779,10 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if len(input.Expected) == 0 || json.Unmarshal(input.Expected, &expected) != nil || (expected != nil && *expected < 1) {
 		return nil, 0, invalid("请输入预期的当前版本", "/expectedCurrentVersion")
 	}
-	hash := fingerprint(struct {
-		Revision int
-		Version  *int
-		Note     string
-	}{input.DraftRevision, expected, input.ChangeNote})
+	if input.ExpectedUnit != nil && (kind != ruleConfigurations || *input.ExpectedUnit < 1) {
+		return nil, 0, invalid("请输入已校验的分析单元发布版本", "/expectedAnalysisUnitVersion")
+	}
+	hash := publicationFingerprint(input.DraftRevision, expected, input.ChangeNote, input.ExpectedUnit)
 	scope := rq.account.user + ":" + key
 	check := func(o *object) (body, error) {
 		if existing, ok := o.Publications[scope]; ok {
@@ -812,15 +827,18 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	if err := s.validate(rq, kind, publishedConfig); err != nil {
-		return nil, 0, err
-	}
 	if kind == ruleConfigurations {
 		var err error
-		publishedConfig, err = effectiveRuleConfig(rq.tenant, o.Config)
+		publishedConfig, err = ruleReleaseConfig(rq.tenant, o.Config)
 		if err != nil {
 			return nil, 0, err
 		}
+		if input.ExpectedUnit != nil && ruleUnitBinding(publishedConfig).Version != *input.ExpectedUnit {
+			return nil, 0, issue(409, "VERSION_CONFLICT", "分析单元发布版本已变更，请重新校验后发布规则。", "/expectedAnalysisUnitVersion")
+		}
+	}
+	if err := s.validate(rq, kind, publishedConfig); err != nil {
+		return nil, 0, err
 	}
 	var checked rulePreflight
 	if kind == ruleConfigurations {
@@ -873,8 +891,11 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			if result, err := check(o); err != nil || result != nil {
 				return result, 200, err
 			}
-			current, err := effectiveRuleConfig(latest, o.Config)
-			if err != nil || !sameDraft(current, publishedConfig) {
+			current, err := ruleReleaseConfig(latest, o.Config)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !sameDraft(current, publishedConfig) {
 				return nil, 0, issue(409, "VERSION_CONFLICT", "生成脚本期间分析单元或规则配置发生变化，请重新发布", "")
 			}
 			for _, item := range releaseInputs {
@@ -913,6 +934,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	}
 	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC(),
 		Restored: o.RestoredFrom, RulePackage: rulePackage}
+	if kind == "scenes" {
+		next.SourceDraftRevision = o.DraftRevision
+	}
 	if isService(kind) {
 		var err error
 		next.Manifest, err = buildReleaseManifest(rq.tenant, references(kind, publishedConfig))
@@ -1119,12 +1143,8 @@ func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
 	}
 	if kind == "scenes" || kind == ruleConfigurations {
 		if kind == ruleConfigurations {
-			binding := ruleUnitBinding(raw)
-			if (binding.Version == 0 && !binding.FollowCurrent) || unitReference(raw).storedSnapshot(rq.tenant) == nil {
-				return badConfig("/config/analysisUnitVersion", "规则配置须绑定可用的分析单元发布版本")
-			}
 			var err error
-			raw, err = effectiveRuleConfig(rq.tenant, raw)
+			raw, err = ruleReleaseConfig(rq.tenant, raw)
 			if err != nil {
 				return err
 			}
@@ -1950,7 +1970,21 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
-	results := []previewSection{}
+	code := ""
+	if o != nil {
+		code = o.Code
+	}
+	cache := s.topicCacheEntry(rq, now, topic, code, nil, normalized, "sample-preview", input.Version, input.SectionCode, limit)
+	// Keep source/revision metadata request-local even when the samples can be
+	// reused across equivalent drafts.
+	var samples struct {
+		QueriedAt time.Time
+		Sections  []previewSection
+	}
+	if readDailyCache(cache.dailyCacheEntry, rq, &samples, nil) {
+		return body{"source": source, "queriedAt": samples.QueriedAt, "sampleLimit": limit, "appliedParams": normalized, "sections": samples.Sections}, 200, nil
+	}
+	samples.QueriedAt = now
 	for _, section := range topic.Sections {
 		if input.SectionCode != "" && input.SectionCode != section.Code {
 			continue
@@ -1979,11 +2013,12 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 			if !topic.hasSearchParameters() {
 				id = ""
 			}
-			results = append(results, previewSection{Result: result, Code: section.Code, Title: section.Title, Scene: section.Scene, Version: section.Version, SampleLimit: limit, DatasetID: id})
+			samples.Sections = append(samples.Sections, previewSection{Result: result, Code: section.Code, Title: section.Title, Scene: section.Scene, Version: section.Version, SampleLimit: limit, DatasetID: id})
 		}
 	}
-	if len(results) == 0 {
+	if len(samples.Sections) == 0 {
 		return nil, 0, missing()
 	}
-	return body{"source": source, "queriedAt": now, "sampleLimit": limit, "appliedParams": normalized, "sections": results}, 200, nil
+	cache.write(rq, samples)
+	return body{"source": source, "queriedAt": now, "sampleLimit": limit, "appliedParams": normalized, "sections": samples.Sections}, 200, nil
 }

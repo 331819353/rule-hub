@@ -1,5 +1,5 @@
 import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
@@ -41,7 +41,7 @@ type ListProps = Navigation & {
 
 const descriptions: Record<ResourceType, string> = {
   scenes: '管理分析单元的基本信息、数据范围和统一参数。',
-  'rule-configurations': '在已发布的分析单元上配置规则。',
+  'rule-configurations': '按分析单元的数据集配置规则并绑定发布版本。',
   topics: '编排已发布的分析单元并预览整体效果。',
   'rule-services': '向调用方提供公开规则和对应版本的校验包。',
   'conclusion-services': '使用 Pi Agent、Skills 和已校验的证据生成分析结论。',
@@ -231,9 +231,11 @@ export function isSceneRuleTab(tab: string) {
   return tab === 'logic' || tab === 'style'
 }
 
+// Take the ordered datasets and their aliases from the selected unit. Only the
+// binding and rule edits carry over when the editor switches its data source.
 function withSceneRules(base: JsonObject | undefined, edited: JsonObject): JsonObject {
   const config = { ...base }
-  for (const key of ['analysisUnitVersion', 'analysisUnitFollowCurrent', 'agentLogicRules', 'agentStyleRules', 'ruleOptimization']) {
+  for (const key of ['analysisUnitVersion', 'analysisUnitFollowCurrent', 'analysisUnitUseDraft', 'agentLogicRules', 'agentStyleRules', 'ruleOptimization']) {
     if (edited[key] === undefined) delete config[key]
     else config[key] = edited[key]
   }
@@ -249,6 +251,7 @@ export function ruleDraftValues(config?: JsonObject, includeOptimization = true)
   if (!includeOptimization) delete values.ruleOptimization
   delete values.analysisUnitVersion
   delete values.analysisUnitFollowCurrent
+  delete values.analysisUnitUseDraft
   return [analysisUnitSelection(config), values]
 }
 
@@ -286,8 +289,8 @@ function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
   }, [active, base])
 }
 
-type Validation = { issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
-type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string } }
+type Validation = { issues?: Issue[]; dependencies?: JsonObject[] | JsonObject; executionPlan?: { capabilityGaps?: RuleDiagnostic[] } }
+type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string; expectedAnalysisUnitVersion?: number } }
 
 export function ResourceEditor(props: EditorProps) {
   const exists = props.routeCode !== 'new'
@@ -400,24 +403,66 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const breadcrumbLabel = ruleConfiguration ? '规则配置列表' : resources[type].label + '列表'
   const configuringUnits = isTopic && selectedTab === 'sections'
   const editingTopic = isTopic && selectedTab !== 'api-document'
+  const unitPath = base + '/scenes/' + encodeURIComponent(code)
+  const unitDraft = useLoad(signal => ruleConfiguration
+    ? withPreviewConnectionRecovery(() => admin<Resource>(unitPath, { signal }), signal) : Promise.resolve(undefined),
+    base + '/rule-unit-draft/' + (ruleConfiguration ? code : ''))
+  const refreshUnitDraft = useEffectEvent(() => unitDraft.reload())
+  // A unit draft can be saved in another tab without advancing the release revision.
+  useEffect(() => {
+    if (!ruleConfiguration) return
+    const refresh = () => refreshUnitDraft()
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [ruleConfiguration, unitPath])
   const analyzedUnitVersions = useLoad(signal => ruleConfiguration
-    ? withPreviewConnectionRecovery(() => loadVersions(base + '/scenes/' + encodeURIComponent(code), signal), signal) : Promise.resolve([]),
+    ? withPreviewConnectionRecovery(() => loadVersions(unitPath, signal), signal) : Promise.resolve([]),
     base + '/rule-unit-versions/' + (ruleConfiguration ? code : ''))
   const eligibleUnitVersions = analyzedUnitVersions.data?.filter(version => version.status !== 'retired') ?? []
   const currentUnitVersion = eligibleUnitVersions.find(item => item.status === 'current')
   const bindingSelection = analysisUnitSelection(config)
-  const analysisUnitVersion = bindingSelection === 'current' ? currentUnitVersion?.version ?? Number(config.analysisUnitVersion || 0) : Number(bindingSelection)
-  const ruleConfig = ruleConfiguration && bindingSelection === 'current' && currentUnitVersion?.config
-    ? { ...withSceneRules(currentUnitVersion.config, config), analysisUnitVersion: currentUnitVersion.version } : config
+  const selectedRelease = bindingSelection === 'current' ? currentUnitVersion : eligibleUnitVersions.find(item => item.version === Number(bindingSelection))
+  const analysisUnitVersion = selectedRelease?.version ?? Number(config.analysisUnitVersion || 0)
+  const useUnitDraft = bindingSelection === '0'
+  const selectedUnitConfig = useUnitDraft ? unitDraft.data?.config : selectedRelease?.config
+  const ruleConfig = ruleConfiguration && saved.config?.analysisUnitCode && selectedUnitConfig
+    ? { ...withSceneRules(selectedUnitConfig, config), analysisUnitCode: code, analysisUnitVersion } : config
+  const canSelectUnitDraft = permitted(unitDraft.data?.capabilities, 'scene.edit')
+  const draftDatasetsDiffer = !useUnitDraft && canSelectUnitDraft && unitDraft.data?.config &&
+    JSON.stringify(sceneDatasets(unitDraft.data.config)) !== JSON.stringify(sceneDatasets(ruleConfig))
   useLayoutEffect(() => {ruleView.current=ruleConfig},[ruleConfig])
   const unitBindingSaved = bindingSelection === analysisUnitSelection(saved.config)
-  const publishable = canPublish && (!dirty || onlyPolishChanged) && (!ruleConfiguration || !!saved.draftRevision && !!analysisUnitVersion)
+  const publishable = canPublish && (!dirty || onlyPolishChanged) && (!ruleConfiguration || saved.draftRevision > 0)
+  const checkUnitDraft = ruleConfiguration && useUnitDraft
+  // The validator returns the exact released unit dependency. Pass it back on
+  // confirmation so a publication in another tab cannot silently change it.
+  const unitDependency = checkUnitDraft && Array.isArray(validation?.dependencies)
+    ? validation.dependencies.find(item => item.kind === 'scenes' && item.code === code)?.version : undefined
+  const checkedUnitVersion = typeof unitDependency === 'number' && unitDependency > 0 ? unitDependency : undefined
+  const canConfirmPublish = publishable && (checkUnitDraft ? !!checkedUnitVersion : ruleConfiguration || !!validation)
   const submitting = busy === 'publish' || busy === 'save-polish'
   useEffect(() => () => validationRequest.current?.abort(), [])
   useReleaseRefresh(base, isTopic || ruleConfiguration, () => {
     if (isTopic) unitVersions.reload()
-    if (ruleConfiguration) analyzedUnitVersions.reload()
+    if (ruleConfiguration) {
+      analyzedUnitVersions.reload()
+      unitDraft.reload()
+    }
   })
+
+  // Switch the dataset source as a whole so duplicate table references keep
+  // their own IDs and filters. Existing rule scopes can then be reviewed by ID.
+  function selectRuleUnit(selection: string) {
+    const useDraft = selection === '0'
+    const follow = selection === 'current'
+    const version = follow ? currentUnitVersion : eligibleUnitVersions.find(item => item.version === Number(selection))
+    const source = useDraft ? unitDraft.data?.config : version?.config
+    if (!source || (useDraft && !canSelectUnitDraft)) return
+    setConfig(current => ({
+      ...withSceneRules(source, current), analysisUnitCode: code, analysisUnitVersion: version?.version ?? 0,
+      analysisUnitFollowCurrent: follow || undefined, analysisUnitUseDraft: useDraft || undefined, ruleOptimization: undefined,
+    }))
+  }
 
   const loadFieldValues = useCallback(async (tableId: string, fieldId: string, signal: AbortSignal) => {
     const query = new URLSearchParams({ fieldId })
@@ -532,24 +577,25 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     const result = await admin<{ currentVersion: number | null; version: number; capabilityGaps?: RuleDiagnostic[] }>(path + '/publish', {
       method: 'POST', csrf, key: attempt.current.key, body,
     })
-    setSaved(previous => ({ ...previous, currentVersion: result.currentVersion }))
+    setSaved(previous => ({ ...previous, currentVersion: result.currentVersion, issues: [] }))
     attempt.current = undefined
     setChangeNote('')
     setValidation(undefined)
     publishDialog.current?.close()
     diagnosticsRequest.current?.abort()
     setPublishedDiagnostics(result.capabilityGaps)
-    setFeedback('已发布 v' + result.version + '。')
+    setFeedback('已发布 v' + result.version + (body.expectedAnalysisUnitVersion ? '，绑定分析单元 v' + body.expectedAnalysisUnitVersion : '') + '。')
     previewVersions.reload()
   }
 
   async function submitPublish() {
-    if (!publishDialog.current?.open || publishing.current || busy || !publishable || (!ruleConfiguration && !validation)) return
+    if (!publishDialog.current?.open || publishing.current || busy || !canConfirmPublish) return
     publishing.current = true
     setPublishError(undefined)
     begin('publish')
     try {
-      const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim() }
+      const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim(),
+        ...(checkedUnitVersion ? { expectedAnalysisUnitVersion: checkedUnitVersion } : {}) }
       const retrying = attempt.current && JSON.stringify(attempt.current.body) === JSON.stringify(body)
       if (onlyPolishChanged && !retrying) {
         setBusy('save-polish')
@@ -563,7 +609,11 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       await publishVersion(body)
     } catch (problem) {
       setPublishError(problem)
-      await handleFailure(problem, false)
+      if (checkUnitDraft && problem instanceof APIError &&
+        (problem.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' || problem.body.field === '/expectedAnalysisUnitVersion')) {
+        setValidation(undefined)
+        attempt.current = undefined
+      } else await handleFailure(problem, false)
     } finally {
       publishing.current = false
       setBusy('')
@@ -573,11 +623,16 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   async function validateForPublish() {
     const controller = new AbortController()
     validationRequest.current = controller
+    setValidation(undefined)
+    if (checkUnitDraft) setDraftDiagnostics(undefined)
     setPublishError(undefined)
     begin('validate')
     try {
       const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision } })
-      if (!controller.signal.aborted) setValidation(result)
+      if (!controller.signal.aborted) {
+        setValidation(result)
+        if (checkUnitDraft) setDraftDiagnostics(result.executionPlan?.capabilityGaps)
+      }
     } catch (problem) {
       if (controller.signal.aborted) return
       setPublishError(problem)
@@ -616,7 +671,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setError(undefined)
     publishDialog.current?.showModal()
     setDraftDiagnostics(undefined)
-    if (!ruleConfiguration) void validateForPublish()
+    if (!ruleConfiguration || checkUnitDraft) void validateForPublish()
     else if (!onlyPolishChanged) void loadDraftDiagnostics()
   }
 
@@ -663,11 +718,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <SceneDatasets {...shared} base={base} tableResult={tables} assets={parameterAssets} loadFieldValues={loadFieldValues} />
       <StructuredRules {...shared} tables={tables.data} />
     </div>
-    {selectedTab === 'parameters' && <div className="card-stack">
-      {tables.loading && <Loading label="正在读取可用结果表" />}
-      <ErrorNotice error={tables.error} retry={tables.reload} />
-      <SceneParameters {...shared} base={base} tables={tables.data ?? []} assets={parameterAssets} catalogHref={catalogHref} />
-    </div>}
+    {selectedTab === 'parameters' && <SceneParameters {...shared} base={base} tableResult={tables}
+      assets={parameterAssets} catalogHref={catalogHref} />}
   </>
   const draftSummary = <Card title="草稿与发布">
     <InfoPairs rows={[
@@ -757,7 +809,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {!inlineRules && !showRuleFlow && <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>}
     <ErrorNotice error={error} />
     {feedback && <Success>{feedback}</Success>}
-    <RuleDiagnostics items={publishedDiagnostics} datasets={sceneDatasets(config)} />
+    <RuleDiagnostics items={publishedDiagnostics} datasets={sceneDatasets(ruleConfig)} />
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
@@ -784,22 +836,20 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <Card title="分析单元版本">
         {analyzedUnitVersions.loading && <Loading label="正在读取分析单元版本" />}
         <PreviewProcessingNotice error={analyzedUnitVersions.error} fallback="当前无法读取可绑定的分析单元版本。" />
-        <Select label="绑定版本" value={bindingSelection} disabled={!canEdit || !!busy || !eligibleUnitVersions.length} onChange={event => {
-          const follow = event.target.value === 'current'
-          const version = follow ? currentUnitVersion : eligibleUnitVersions.find(item => item.version === Number(event.target.value))
-          if (version) setConfig(withSceneRules(version.config, { ...config, analysisUnitVersion: version.version, analysisUnitFollowCurrent: follow || undefined }))
-        }}>
+        <PreviewProcessingNotice error={unitDraft.error} fallback="当前无法读取分析单元草稿。" />
+        <Select label="绑定版本" value={bindingSelection} disabled={!canEdit || !!busy || (!eligibleUnitVersions.length && !canSelectUnitDraft)}
+          onChange={event => selectRuleUnit(event.target.value)}>
+          {(canSelectUnitDraft || useUnitDraft) && <option value="0" disabled={!canSelectUnitDraft}>分析单元草稿（已保存）</option>}
           <option value="current" disabled={!currentUnitVersion}>
             跟随当前发布版本{analysisUnitVersion && bindingSelection === 'current' ? ' · v' + analysisUnitVersion : currentUnitVersion ? ' · v' + currentUnitVersion.version : ''}
           </option>
-          {!analysisUnitVersion && <option value={0} disabled>请选择已发布版本</option>}
           {!!analysisUnitVersion && !eligibleUnitVersions.some(item => item.version === analysisUnitVersion) &&
             <option value={analysisUnitVersion} disabled>v{analysisUnitVersion}</option>}
           {eligibleUnitVersions.map(item => <option value={item.version} key={item.version}>指定 v{item.version}{item.status === 'current' ? '（当前发布）' : ''}</option>)}
         </Select>
-        {!analyzedUnitVersions.loading && (!eligibleUnitVersions.length
-          ? <Guidance>分析单元发布后，即可绑定版本并发布规则配置。</Guidance>
-          : !unitBindingSaved && <Guidance>保存新绑定后将按该分析单元版本预览。</Guidance>)}
+        {useUnitDraft ? <Guidance>规则使用分析单元草稿中已保存的数据集。发布规则时会核验该修订是否已发布，并绑定对应版本。</Guidance>
+          : draftDatasetsDiffer ? <Guidance>此版本与分析单元草稿的数据集不同。可改绑包含所需数据集的发布版本，或选择「分析单元草稿（已保存）」。</Guidance>
+          : !unitBindingSaved && <Guidance>保存新绑定后将按该分析单元版本预览。</Guidance>}
       </Card>
       <RuleConfigurationFlow {...shared} base={base} config={ruleConfig} savedConfig={saved.config} tables={tables.data} saveBridge={ruleSaveBridge}
         path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision && unitBindingSaved && !!analysisUnitVersion}
@@ -834,19 +884,21 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
-      {!submitting && <RuleDiagnostics items={draftDiagnostics} datasets={sceneDatasets(config)} />}
+      {!submitting && <RuleDiagnostics items={draftDiagnostics} datasets={sceneDatasets(ruleConfig)} />}
       {busy === 'validate' && <Loading label="正在校验配置…" />}
-      {validation && <Success>配置校验通过。</Success>}
+      {validation && <Success>{checkedUnitVersion ? '已核实分析单元草稿发布为 v' + checkedUnitVersion + '。' : '配置校验通过。'}</Success>}
       <IssueList issues={validation?.issues} />
-      {validation?.dependencies && Object.keys(validation.dependencies).length > 0
+      {!checkUnitDraft && validation?.dependencies && Object.keys(validation.dependencies).length > 0
         && <div className="fields"><h3>发布依赖</h3><JsonView value={validation.dependencies} label="发布依赖" /></div>}
       {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} />
-        : ruleConfiguration && !!publishError ? <RulePublishFailure error={publishError} close={closePublish}
-          retry={publishable ? () => void submitPublish() : undefined} /> : <>
+        : ruleConfiguration && !!publishError && (!checkUnitDraft || !!validation) ? <RulePublishFailure error={publishError} close={closePublish}
+          retry={canConfirmPublish ? () => void submitPublish() : undefined} /> : <>
         <ErrorNotice error={publishError} retry={!validation && !busy && publishable ? () => void validateForPublish() : undefined} />
+        {checkUnitDraft && publishError instanceof APIError && publishError.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' &&
+          <a href={withBase(resourceHref(root, 'scenes', code))} target="_blank" rel="noreferrer">打开分析单元</a>}
         <div className="dialog-actions">
           <Button onClick={closePublish}>返回编辑</Button>
-          <Button primary disabled={!!busy || !publishable || !ruleConfiguration && !validation} onClick={() => void submitPublish()}>确认发布</Button>
+          <Button primary disabled={!!busy || !canConfirmPublish} onClick={() => void submitPublish()}>确认发布</Button>
         </div>
       </>}
     </dialog>

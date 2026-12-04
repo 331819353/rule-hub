@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 
@@ -15,6 +16,7 @@ type analysisUnitBinding struct {
 	Code          string `json:"analysisUnitCode"`
 	Version       int    `json:"analysisUnitVersion"`
 	FollowCurrent bool   `json:"analysisUnitFollowCurrent"`
+	UseDraft      bool   `json:"analysisUnitUseDraft"`
 }
 
 func ruleUnitBinding(raw json.RawMessage) analysisUnitBinding {
@@ -31,6 +33,8 @@ func unitReference(raw json.RawMessage) reference {
 	return reference{"scenes", binding.Code, binding.Version}
 }
 
+// mergeRuleConfiguration takes the complete ordered dataset list from the unit.
+// Only the rule fields and binding policy belong to the rule configuration.
 func mergeRuleConfiguration(code string, number int, unit, rules json.RawMessage) (json.RawMessage, error) {
 	cfg, err := configDecode[map[string]json.RawMessage](unit)
 	if err != nil {
@@ -49,15 +53,27 @@ func mergeRuleConfiguration(code string, number int, unit, rules json.RawMessage
 	cfg["analysisUnitCode"], _ = json.Marshal(code)
 	cfg["analysisUnitVersion"], _ = json.Marshal(number)
 	delete(cfg, "analysisUnitFollowCurrent")
-	if ruleUnitBinding(rules).FollowCurrent {
+	delete(cfg, "analysisUnitUseDraft")
+	if number == 0 {
+		cfg["analysisUnitUseDraft"] = json.RawMessage("true")
+	} else if ruleUnitBinding(rules).FollowCurrent {
 		cfg["analysisUnitFollowCurrent"] = json.RawMessage("true")
 	}
 	return json.Marshal(cfg)
 }
 
+// effectiveRuleConfig resolves the unit for a stored rule. Older unbound drafts
+// also have version zero and must pick up later edits to the saved unit draft.
 func effectiveRuleConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
 	binding := ruleUnitBinding(raw)
 	if !binding.FollowCurrent {
+		if binding.Code != "" && binding.Version == 0 {
+			unit := t.Resources["scenes"][binding.Code]
+			if unit == nil || unit.DeletedAt != nil {
+				return nil, missing()
+			}
+			return mergeRuleConfiguration(binding.Code, 0, unit.Config, raw)
+		}
 		return raw, nil
 	}
 	unit := (reference{"scenes", binding.Code, 0}).storedSnapshot(t)
@@ -78,6 +94,9 @@ func ruleConfigurationAccess(rq *request, code string) string {
 	return rq.objectAccess(unit)
 }
 
+// prepareRuleConfiguration resolves the selected source again on save. Explicit
+// draft selection works even after a release, while older callers that omit a
+// binding still get the current release when one exists.
 func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.RawMessage) (json.RawMessage, error) {
 	unit := rq.tenant.Resources["scenes"][code]
 	if ruleConfigurationAccess(rq, code) != "edit" {
@@ -88,7 +107,9 @@ func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.Raw
 		return nil, invalid("请选择所属分析单元的发布版本", "/config/analysisUnitVersion")
 	}
 	number, base := binding.Version, unit.Config
-	if (number == 0 || binding.FollowCurrent) && unit.CurrentVersion != nil {
+	// A client can switch a round-tripped draft to a release by setting the
+	// existing version or follow field. The merge normalizes the resulting policy.
+	if (binding.FollowCurrent || (number == 0 && !binding.UseDraft)) && unit.CurrentVersion != nil {
 		number = *unit.CurrentVersion
 	}
 	if binding.FollowCurrent && unit.CurrentVersion == nil {
@@ -107,6 +128,60 @@ func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.Raw
 	return mergeRuleConfiguration(code, number, base, raw)
 }
 
+// publishedUnitDraft checks the revision that produced the unit release. Before
+// releases stored it explicitly, the successful publish request fingerprint
+// recorded the revision, previous version pointer and change note.
+func publishedUnitDraft(unit *object, release *version) bool {
+	if unit == nil || unit.DeletedAt != nil || unit.DraftRevision <= 0 || release == nil || release.Retired {
+		return false
+	}
+	if release.SourceDraftRevision != 0 {
+		return release.SourceDraftRevision == unit.DraftRevision
+	}
+	for _, receipt := range unit.Publications {
+		if receipt.Version != release.Version {
+			continue
+		}
+		if receipt.Fingerprint == publicationFingerprint(unit.DraftRevision, nil, release.ChangeNote, nil) {
+			return true
+		}
+		// A release after a version switch can have any earlier release as its predecessor.
+		for previous := range unit.Versions {
+			if previous < release.Version && receipt.Fingerprint == publicationFingerprint(unit.DraftRevision, &previous, release.ChangeNote, nil) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ruleReleaseConfig resolves the rule against a usable published unit. A live
+// draft must have published its current revision, and its rule release then pins
+// that immutable snapshot. Explicit version and follow-current choices keep their policies.
+func ruleReleaseConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
+	binding := ruleUnitBinding(raw)
+	release := unitReference(raw).storedSnapshot(t)
+	if binding.Version == 0 && !binding.FollowCurrent {
+		unit := t.Resources["scenes"][binding.Code]
+		if unit == nil || unit.DeletedAt != nil {
+			return nil, badConfig("/config/analysisUnitVersion", "引用的分析单元不可用")
+		}
+		if !publishedUnitDraft(unit, release) {
+			p := badConfig("/config/analysisUnitVersion", fmt.Sprintf("请先发布分析单元「%s」的草稿修订 %d，再发布规则。", nameOf(unit.Config), unit.DraftRevision))
+			p.Details = body{"reason": "ANALYSIS_UNIT_DRAFT_UNPUBLISHED", "analysisUnitCode": binding.Code, "analysisUnitDraftRevision": unit.DraftRevision}
+			return nil, p
+		}
+		return mergeRuleConfiguration(binding.Code, release.Version, release.Config, raw)
+	}
+	if release == nil {
+		return nil, badConfig("/config/analysisUnitVersion", "规则配置须绑定可用的分析单元发布版本")
+	}
+	return effectiveRuleConfig(t, raw)
+}
+
+// ruleConfigurationResource opens an existing rule binding unchanged. A new
+// form starts with the saved unit draft, using its release directly when that
+// revision is published or when the caller can only work with the released data.
 func (s *Server) ruleConfigurationResource(rq *request, code string, parts []string) (*object, error) {
 	access := ruleConfigurationAccess(rq, code)
 	if access == "" {
@@ -128,8 +203,10 @@ func (s *Server) ruleConfigurationResource(rq *request, code string, parts []str
 	unit := rq.tenant.Resources["scenes"][code]
 	base, number := unit.Config, 0
 	if unit.CurrentVersion != nil {
-		number = *unit.CurrentVersion
-		base = unit.Versions[number].Config
+		release := unit.Versions[*unit.CurrentVersion]
+		if release != nil && (publishedUnitDraft(unit, release) || !s.editableConfig(rq, "scenes", base)) {
+			base, number = release.Config, release.Version
+		}
 	}
 	cfg, err := mergeRuleConfiguration(code, number, base, json.RawMessage("{}"))
 	if err != nil {

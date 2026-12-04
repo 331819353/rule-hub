@@ -19,7 +19,9 @@ func TestPiOptimizationForwardsActivityBeforeResult(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", previewStreamType)
 		out := json.NewEncoder(w)
-		_ = out.Encode(body{"type": "data", "data": body{"stage": "planning", "private": "unused"}})
+		_ = out.Encode(body{"type": "data", "data": body{
+			"stage": "planning", "message": "已收到 7 个片段。", "modelAttempt": 2, "private": "unused",
+		}})
 		_ = http.NewResponseController(w).Flush()
 		select {
 		case <-delivered:
@@ -30,14 +32,15 @@ func TestPiOptimizationForwardsActivityBeforeResult(t *testing.T) {
 	defer upstream.Close()
 	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	var result struct{ Summary string }
-	var stages []string
-	err := client.runWithActivity(t.Context(), "optimize", body{}, &result, func(stage string) error {
-		stages = append(stages, stage)
+	var events []piActivity
+	err := client.runWithActivity(t.Context(), "optimize", body{}, &result, func(event piActivity) error {
+		events = append(events, event)
 		close(delivered)
 		return nil
 	})
-	if err != nil || result.Summary != "done" || !slices.Equal(stages, []string{"planning"}) {
-		t.Fatalf("stages %v, result %+v, error %v", stages, result, err)
+	want := []piActivity{{Stage: "planning", Message: "已收到 7 个片段。", ModelAttempt: 2}}
+	if err != nil || result.Summary != "done" || !slices.Equal(events, want) {
+		t.Fatalf("events %v, result %+v, error %v", events, result, err)
 	}
 }
 
@@ -50,7 +53,7 @@ func TestPiActivityStreamErrors(t *testing.T) {
 		`{"type":"data","data":{"stage":"planning"}}`:                     "INVALID_PI_OUTPUT",
 		`{"type":"data","data":{"stage":"unrecognized"}}`:                 "INVALID_PI_OUTPUT",
 	} {
-		_, err := readPiActivity(strings.NewReader(input), func(string) error { return nil })
+		_, err := readPiActivity(strings.NewReader(input), func(piActivity) error { return nil })
 		if err == nil || asProblem(err).Code != code {
 			t.Fatalf("frame %s returned %v, want %s", input, err, code)
 		}

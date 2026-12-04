@@ -174,7 +174,7 @@ func (s *Server) external(rq *request) (result body, resultErr error) {
 		if err := requireOutputs(c, "dataService/"+code, "dataService", outputData); err != nil {
 			return nil, err
 		}
-		return s.queryData(rq, c, obj, allowed, serviceVersion, parts[3])
+		return s.queryData(rq, c, obj, allowed, serviceVersion, parts[3], key)
 	case kind == "data-services" && len(parts) == 5 && parts[2] == "topics" &&
 		(parts[4] == string(outputData) || parts[4] == "results") && rq.r.Method == http.MethodPost:
 		output := outputData
@@ -436,7 +436,49 @@ func (s *Server) readRules(rq *request, c *caller, o *object, allowed []int, exp
 	return out, nil
 }
 
-func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, explicit int, code string) (body, error) {
+// A cached detail page retains the continuation position. The encrypted cursor
+// itself is issued on delivery so its one-hour lifetime starts with this response.
+type topicDetailSection struct {
+	Unit      section
+	DatasetID string
+	Columns   []engine.Column
+	Rows      []engine.Row
+	Next      *cursorState
+}
+
+type topicDetailPage struct {
+	QueriedAt time.Time
+	Sections  []topicDetailSection
+}
+
+// response applies the public projection already used to build the page and
+// issues each continuation independently for the authorized caller.
+func (page topicDetailPage) response(s *Server, serviceVersion, topicVersion int, code string) body {
+	sections := make([]body, 0, len(page.Sections))
+	for _, result := range page.Sections {
+		var next any
+		if result.Next != nil {
+			next = s.makeCursor(*result.Next)
+		}
+		unit := result.Unit
+		sections = append(sections, body{"sectionCode": unit.Code, "title": unit.Title, "sceneCode": unit.Scene, "sceneVersion": unit.Version,
+			"datasetId": result.DatasetID, "columns": result.Columns, "rows": result.Rows, "nextCursor": next})
+	}
+	return body{"serviceVersion": serviceVersion, "topicCode": code, "topicVersion": topicVersion, "queriedAt": page.QueriedAt, "sections": sections}
+}
+
+// detailCursorBinding ties a continuation to the same effective unit version
+// and configuration, including a rule configuration following its analysis unit.
+func detailCursorBinding(unit *version) string {
+	return fingerprint(struct {
+		Version int
+		Config  json.RawMessage
+	}{unit.Version, unit.Config})
+}
+
+// queryData validates the caller's page and cursor, then reuses or reads that
+// page of authorized detail rows before issuing its next continuation.
+func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, explicit int, code, tokenDigest string) (body, error) {
 	var input struct {
 		Params map[string]any `json:"params"`
 		Page   struct {
@@ -507,17 +549,21 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 	if len(targets) == 0 {
 		return nil, missing()
 	}
+	datasetID := input.Page.Dataset
+	var after []any
+	if cs != nil {
+		datasetID, after = cs.Dataset, cs.After
+	}
 	for _, entry := range targets {
-		datasetID := input.Page.Dataset
-		if cs != nil {
-			datasetID = cs.Dataset
-		}
 		if _, _, _, err := s.sceneForDataset(rq.tenant, c, entry.reference(), datasetID); err != nil {
 			return nil, sectionError(err, entry.Code, true)
 		}
 	}
 	if err := checkExpiry(cs); err != nil {
 		return nil, err
+	}
+	if cs != nil && cs.Binding != "" && cs.Binding != detailCursorBinding(targets[0].reference().snapshot(rq.tenant)) {
+		return nil, cursorMismatch()
 	}
 	params, err := topic.normalizeSearch(cfg.Parameters, cfg.Constraints, input.Params)
 	if err != nil {
@@ -537,28 +583,38 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		return nil, issue(400, "INVALID_PARAMETERS", "分页大小须在 1 至 200 之间", "page.limit")
 	}
 	now := time.Now().UTC()
-	out := []body{}
+	cacheTopic := topic
+	cacheTopic.Sections = targets
+	cache := s.topicCacheEntry(rq, now, cacheTopic, code, c, params, "detail", o.Code, v.Version, topicSnapshot.Version, cfg, datasetID, limit, after)
+	page := topicDetailPage{QueriedAt: now}
+	// Both cached and newly read pages must still be deliverable under live
+	// permissions before their data or a fresh continuation leaves the service.
+	deliver := func(hit bool) (body, error) {
+		if cache.client != nil {
+			refs := []reference{{"topics", code, topicSnapshot.Version}}
+			if err := s.recheckRuleResultAccess(rq, c, o.Code, v.Version, tokenDigest, outputData, refs, nil, cache); err != nil {
+				return nil, err
+			}
+			if !hit {
+				cache.write(rq, page)
+			}
+		}
+		return page.response(s, v.Version, topicSnapshot.Version, code), nil
+	}
+	if readDailyCache(cache.dailyCacheEntry, rq, &page, nil) {
+		return deliver(true)
+	}
 	for _, entry := range targets {
 		n := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })
 		if n < 0 {
 			return nil, sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "主题内单元的公开配置不可用", ""), entry.Code, true)
 		}
-		opts := engine.Options{SourcePage: true, Limit: limit, ScanLimit: 10000, PublicFieldIDs: cfg.Sections[n].Fields}
-		if cs != nil {
-			opts.After = cs.After
-		}
+		opts := engine.Options{SourcePage: true, Limit: limit, ScanLimit: 10000, After: after}
 		unit := entry.reference().snapshot(rq.tenant)
 		if unit == nil {
 			return nil, sectionError(missing(), entry.Code, true)
 		}
 		raw := unit.Config
-		binding := fingerprint(struct {
-			Version int
-			Config  json.RawMessage
-		}{unit.Version, raw})
-		if cs != nil && cs.Binding != "" && cs.Binding != binding {
-			return nil, cursorMismatch()
-		}
 		sceneParams := subsetParams(params, scopedParams(cfg.Parameters, "data-services", entry.Code))
 		scene, err := engine.DecodeConfig(raw)
 		if err != nil {
@@ -568,11 +624,7 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		if len(datasets) == 0 {
 			return nil, sectionError(missing(), entry.Code, true)
 		}
-		id := input.Page.Dataset
-		if cs != nil {
-			id = cs.Dataset
-		}
-		dataset, fields, err := selectDetailDataset(datasets, cfg.Sections[n], id)
+		dataset, fields, err := selectDetailDataset(datasets, cfg.Sections[n], datasetID)
 		if err != nil {
 			return nil, sectionError(err, entry.Code, true)
 		}
@@ -592,15 +644,16 @@ func (s *Server) queryData(rq *request, c *caller, o *object, allowed []int, exp
 		for i := range result.Rows {
 			result.Rows[i].Hits = nil
 		}
-		var next any
+		entry.Version = unit.Version
+		section := topicDetailSection{Unit: entry, DatasetID: dataset.DatasetID, Columns: result.Columns, Rows: result.Rows}
 		if result.Truncated && len(result.LastKey) > 0 {
-			next = s.makeCursor(cursorState{Tenant: rq.tenant.ID, Caller: c.ID, Service: o.Code, Kind: "data", Version: v.Version,
+			section.Next = &cursorState{Tenant: rq.tenant.ID, Caller: c.ID, Service: o.Code, Kind: "data", Version: v.Version,
 				Topic: code, TopicVersion: topicSnapshot.Version, Section: entry.Code, UnitVersion: unit.Version,
-				Limit: limit, Params: fingerprint(params), After: result.LastKey, Binding: binding, Dataset: dataset.DatasetID})
+				Limit: limit, Params: fingerprint(params), After: result.LastKey, Binding: detailCursorBinding(unit), Dataset: dataset.DatasetID}
 		}
-		out = append(out, body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "sceneVersion": unit.Version, "datasetId": dataset.DatasetID, "columns": result.Columns, "rows": result.Rows, "nextCursor": next})
+		page.Sections = append(page.Sections, section)
 	}
-	return body{"serviceVersion": v.Version, "topicCode": code, "topicVersion": topicSnapshot.Version, "queriedAt": now, "sections": out}, nil
+	return deliver(false)
 }
 
 // Historical publicFieldIds describe the first dataset. Each additional

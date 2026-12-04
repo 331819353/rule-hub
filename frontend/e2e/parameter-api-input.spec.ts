@@ -40,7 +40,8 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   const tables = (await (await page.request.get(admin + '/result-tables')).json()).data.items
   const { tableId, fields } = tables.find((item: { sourceId: string }) => item.sourceId === sourceId)
   const assets: Record<string, string> = {}
-  for (const [code, name, type] of [['year', '年', 'integer'], ['subject', '科目', 'string'], ['quarter', '季度', 'integer']]) {
+  for (const [code, name, type] of [['year', '年', 'integer'], ['subject', '科目', 'string'], ['quarter', '季度', 'integer'],
+    ['currency', '币种', 'string'], ['consolidatedOperatingRegionCode', '海外经营区域', 'string']]) {
     const created = await post(admin + '/parameter-assets', { code, name, type, description: name + '查询条件' })
     assets[code] = created.parameterId
   }
@@ -88,11 +89,34 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await picker.getByRole('button', { name: '添加所选参数（1）' }).click()
   await expect(row.getByText('该可控参数将按此顺序以英文逗号拼接成一个值下发。', { exact: true })).toBeVisible()
 
-  // Several links used to squeeze the selector and removal buttons into a single flex row.
-  // Check the live draft after resizing, before saving the same ordered parameter list.
-  for (const width of [1280, 390, 320]) {
+  // Reproduce a five-link input in the split preview, then resize the same draft down to a phone.
+  await addParameter.click()
+  await picker.getByRole('checkbox', { name: '币种（currency）' }).check()
+  await picker.getByRole('checkbox', { name: '海外经营区域（consolidatedOperatingRegionCode）' }).check()
+  await picker.getByRole('button', { name: '添加所选参数（2）' }).click()
+  const selector = row.getByRole('combobox')
+  const removeInput = row.getByRole('button', { name: /^移除数据集 1 .*可控参数 1$/ })
+  for (const width of [1728, 1440, 1280, 1120, 390, 320]) {
     await page.setViewportSize({ width, height: 800 })
     const bounds = (await row.boundingBox())!
+    const input = (await selector.boundingBox())!
+    const remove = (await removeInput.boundingBox())!
+    expect([remove.y, remove.height]).toEqual([input.y, input.height])
+    const gap = remove.x - input.x - input.width
+    expect(gap).toBeGreaterThan(0)
+    expect(gap).toBeLessThanOrEqual(16)
+    expect((await addParameter.boundingBox())!.height).toBe(input.height)
+    // Names may wrap, but their text must stay clear of the status and the removal control.
+    const fits = await row.getByRole('listitem').evaluateAll(items => items.every(item => {
+      const name = item.querySelector('span')!
+      const status = item.querySelector('.badge')!.getBoundingClientRect()
+      const button = item.querySelector('button')!.getBoundingClientRect()
+      const range = document.createRange()
+      range.selectNodeContents(name)
+      return [...range.getClientRects()].every(line => line.right <= button.left &&
+        (line.right <= status.left || line.bottom <= status.top || line.top >= status.bottom))
+    }))
+    expect(fits, width + 'px 的关联参数').toBe(true)
     for (const control of await row.locator('select, button').all()) {
       const box = (await control.boundingBox())!
       expect(box.x).toBeGreaterThanOrEqual(bounds.x - 1)
@@ -100,6 +124,8 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
       expect(box.width).toBeGreaterThanOrEqual(32)
     }
   }
+  await row.getByRole('button', { name: /移除统一参数 币种/ }).click()
+  await row.getByRole('button', { name: /移除统一参数 海外经营区域/ }).click()
 
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('已保存。', { exact: true })).toBeVisible()

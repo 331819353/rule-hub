@@ -28,9 +28,13 @@ export class CandidateValidationLimitError extends Error {}
 export class ModelProviderRejectedError extends Error {}
 
 type Stage = 'planning' | 'executing' | 'repairing' | 'reviewing' | 'completed'
-// Public activity describes the work happening at a tool boundary. Model messages,
-// tool arguments and validation feedback stay within the workflow.
-export type WorkflowActivity = Exclude<Stage, 'completed'> | 'validating' | 'retrying'
+// Public events describe observed work. Only response counts and tool outcomes
+// leave the workflow. modelAttempt identifies successive updates to the same call.
+export type WorkflowActivity = {
+  stage: Exclude<Stage, 'completed'> | 'validating' | 'retrying'
+  message: string
+  modelAttempt?: number
+}
 
 type CandidateTool<Parameters extends object, Result extends object> = {
   name: string
@@ -64,7 +68,7 @@ export type Workflow<Parameters extends object, Result extends object> = {
   planFirst?: boolean
   turnLimit?: number
   feedback?: string
-  onActivity?: (stage: WorkflowActivity) => void
+  onActivity?: (activity: WorkflowActivity) => void
   onFinished?: (outcome: { status: string; rejected: number }) => void
 }
 
@@ -132,14 +136,28 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   const started = performance.now()
   const verification = submit.verification
 
+  // Count incoming provider events without inspecting their payloads. Report the
+  // first chunk immediately, coalesce fast chunks, and flush the count at turn end.
   const streamWithRetry: StreamFn = async (model, context, options) => {
     for (;;) {
       let response: ProviderResponse | undefined
       const attemptDeadline = new AbortController()
       const timeout = setTimeout(() => attemptDeadline.abort(), modelInactivityTimeoutMs)
+      let chunks = 0
+      let lastReported = 0
+      let lastReportAt = 0
+      const reportChunks = () => {
+        if (!onActivity || signal.aborted || stage === 'completed') return
+        onActivity({ stage, modelAttempt: attempts, message: `第 ${turns} 轮模型响应已收到 ${chunks} 个片段。` })
+        lastReported = chunks
+        lastReportAt = performance.now()
+      }
       let stream, message
       try {
         attempts++
+        if (stage !== 'completed') {
+          onActivity?.({ stage, modelAttempt: attempts, message: `已发起第 ${turns} 轮模型请求，等待响应。` })
+        }
         stream = await streamFn(model, context, {
           ...options,
           signal: AbortSignal.any([options?.signal ?? signal, attemptDeadline.signal]),
@@ -150,6 +168,10 @@ export async function runWorkflow<Parameters extends object, Result extends obje
           },
           onProviderStreamEvent: (event, model) => {
             timeout.refresh()
+            if (onActivity) {
+              chunks++
+              if (chunks === 1 || performance.now() - lastReportAt >= 1000) reportChunks()
+            }
             return options?.onProviderStreamEvent?.(event, model)
           },
         })
@@ -162,6 +184,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         }
       } finally {
         clearTimeout(timeout)
+        if (chunks > lastReported) reportChunks()
       }
       if (signal.aborted) return stream
       const reason = modelFailure(message, response, attemptDeadline.signal.aborted)
@@ -173,14 +196,13 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return stream
       }
       if (modelRetries >= maxModelRetries) return stream
-      onActivity?.('retrying')
+      onActivity?.({ stage: 'retrying', message: `第 ${turns} 轮模型请求中断，${wait / 1000} 秒后开始第 ${modelRetries + 1} 次重试。` })
       try {
         await delay(wait, undefined, { signal })
       } catch {
         return stream
       }
       modelRetries++
-      if (stage !== 'completed') onActivity?.(stage)
     }
   }
 
@@ -193,7 +215,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       if (!shortList(args.steps)) return toolResponse('请提交一到四条非空的简短执行步骤。', true)
       steps = args.steps.map(step => step.trim())
       stage = 'executing'
-      onActivity?.(stage)
+      onActivity?.({ stage, message: `已登记 ${steps.length} 个计划步骤，开始整理规则。` })
       const accepted = '计划已记录。请按计划执行并使用业务工具提交结果。'
       if (availableTasks.size === 0) return toolResponse(accepted)
       const registry = [...availableTasks.values()].map(({ id, description }) => ({ taskId: id, description }))
@@ -246,7 +268,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       submissions++
       candidate = undefined
       stage = 'executing'
-      onActivity?.('validating')
+      onActivity?.({ stage: 'validating', message: `正在校验第 ${submissions} 次提交的规则。` })
       try {
         const result = await submit.validate(args)
         signal.throwIfAborted()
@@ -261,14 +283,14 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         const checked = typeof verification === 'string' ? verification : verification(result)
         candidate = { id: 'v' + submissions, result }
         stage = 'reviewing'
-        onActivity?.(stage)
+        onActivity?.({ stage, message: `第 ${submissions} 次提交通过校验，进入复核。${checked}。` })
         return toolResponse(`候选结果 ${candidate.id} 已通过检查。 ${checked}。请复核业务要求后确认交付，发现遗漏时提交修订结果。`)
       } catch (error) {
         signal.throwIfAborted()
         stage = 'repairing'
-        onActivity?.(stage)
         rejected++
         const reason = error instanceof CandidateValidationError ? error.code : 'candidate_validation'
+        onActivity?.({ stage, message: `第 ${submissions} 次提交未通过校验（${reason}），已退回修正。` })
         validationFailures[reason] = (validationFailures[reason] ?? 0) + 1
         return toolResponse(error instanceof Error ? error.message : '结果校验未通过，请检查后重交。', true)
       }
@@ -285,6 +307,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return toolResponse('请先取得最近一次成功提交的候选编号，并复核该结果。', true)
       }
       if (!shortList(args.checks)) return toolResponse('请填写一到四条简短的业务复核结论。', true)
+      onActivity?.({ stage: 'reviewing', message: `已完成 ${args.checks.length} 项复核，候选版本 ${candidate.id} 已提交平台确认。` })
       completed = candidate.result
       stage = 'completed'
       return { ...toolResponse('结果已交付。'), terminate: true }
@@ -349,7 +372,6 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   signal.throwIfAborted()
   signal.addEventListener('abort', abort, { once: true })
   try {
-    onActivity?.(stage)
     await agent.prompt(JSON.stringify(input))
     signal.throwIfAborted()
     if (failure === 'validation_limit') throw new CandidateValidationLimitError('Pi Agent reached the candidate validation limit')

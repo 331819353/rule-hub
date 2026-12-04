@@ -117,8 +117,15 @@ small, .muted { color: var(--muted); }
 .button[aria-pressed="true"]:not(.button-primary, .button-danger) { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-soft); box-shadow: var(--shadow-inset); }
 .button:disabled, .button[aria-disabled="true"] { color: var(--muted); background: var(--surface-subtle); border-color: var(--line); box-shadow: none; cursor: default; }
 .button[aria-busy="true"] { color: var(--accent-hover); cursor: progress; }
-.button-spinner + svg { display: none; }
-.button-spinner, .loading svg { animation: rotate var(--motion-progress) linear infinite; }
+.button > .progress-spinner + svg { display: none; }
+/* Rotate the drawn arc about the SVG viewBox. Its layout box stays fixed. */
+@media (prefers-reduced-motion: no-preference) {
+  .progress-spinner > path {
+    transform-box: view-box;
+    transform-origin: center;
+    animation: progress-spin var(--motion-progress) linear infinite;
+  }
+}
 .text-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: var(--control-height); padding: 4px 10px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--accent-hover); font-weight: 600; text-align: center; }
 .text-button:hover:not(:disabled) { background: var(--accent-soft); box-shadow: var(--shadow-inset); text-decoration: underline; }
 .text-button:disabled { color: var(--muted); }
@@ -270,7 +277,10 @@ td a { font-weight: 600; }
 .empty-message { display: flex; align-items: center; justify-content: center; gap: var(--space-2); }
 .loading { display: flex; gap: var(--space-2); align-items: center; min-height: var(--control-height); color: var(--muted); }
 .loading svg { color: var(--accent); }
-@keyframes rotate { to { transform: rotate(360deg); } }
+@keyframes progress-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 .notice, .guidance { display: flex; align-items: flex-start; gap: var(--action-gap); min-width: 0; padding: var(--space-2) var(--space-3); border: 1px solid transparent; border-radius: var(--radius-control); box-shadow: inset 0 1px var(--line-highlight); overflow-wrap: anywhere; }
 .notice > svg, .guidance > svg { margin-block-start: 2px; }
 .guidance { color: var(--muted); background: var(--surface-subtle); border-color: var(--line); font-size: 13px; }
@@ -395,9 +405,6 @@ td a { font-weight: 600; }
 }
 @media (max-width: 480px) {
   .page-head > .actions:has(> button:nth-of-type(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .loading svg, .button-spinner { animation: none; }
 }
 @media (forced-colors: active) {
   :where(.route-tabs a, .sidebar nav a)[aria-current="page"], .button[aria-pressed="true"] { border-color: Highlight; }

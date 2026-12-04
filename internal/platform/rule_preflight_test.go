@@ -155,12 +155,13 @@ func TestBudgetPreflightUsesOnlyRegisteredMetadata(t *testing.T) {
 	}
 }
 
-// Exercise the normal authenticated request and transaction paths. All database
-// objects are connection-local, including audit and published preview storage.
-func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
+// ruleEditorHTTPFixture prepares an authenticated rule editor with a private
+// PostgreSQL session, tenant, audit log and publication tables for endpoint tests.
+func ruleEditorHTTPFixture(t *testing.T) (*Server, tenantState, *object) {
+	t.Helper()
 	dsn := os.Getenv("RULEHUB_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("set RULEHUB_TEST_DATABASE_URL for the transactional preflight regression")
+		t.Skip("set RULEHUB_TEST_DATABASE_URL to exercise authenticated rule editing")
 	}
 	ctx := t.Context()
 	config, err := pgxpool.ParseConfig(dsn)
@@ -172,7 +173,7 @@ func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close)
 	_, err = db.Exec(ctx, `CREATE TEMP TABLE rulehub_tenants (tenant_id text primary key, state jsonb);
 	CREATE TEMP TABLE rulehub_sessions (user_id text, csrf text, digest text, login_issuer text, expires_at timestamptz);
 	CREATE TEMP TABLE rulehub_local_identities (user_id text, issuer text, subject text, display_name text, disabled boolean, platform_admin boolean);
@@ -191,6 +192,14 @@ func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	if _, err = db.Exec(ctx, "INSERT INTO rulehub_sessions VALUES ('editor','csrf',$1,'haier-iam',now()+interval '12 hours')", digest("session")); err != nil {
 		t.Fatal(err)
 	}
+	return s, scope, rule
+}
+
+// Exercise the normal authenticated request and transaction paths. All database
+// objects are connection-local, including audit and published preview storage.
+func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
+	s, scope, rule := ruleEditorHTTPFixture(t)
+	ctx, db := t.Context(), s.store.db
 	call := func(action, payload string, csrf string) (any, error) {
 		req := httptest.NewRequest("POST", "http://localhost"+adminPath+"/records/test/rule-configurations/stock/"+action, strings.NewReader(payload))
 		req.Header.Set("Origin", "http://localhost")

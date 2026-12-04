@@ -2,10 +2,110 @@ package platform
 
 import (
 	"encoding/json"
+	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"rulehub/internal/engine"
 )
+
+// A rule can be drafted before the unit publishes its new scope. Exercise the
+// initial form, reload of an older unbound draft, save, and explicit version switch.
+func TestRuleDraftUsesUnitDatasetInstances(t *testing.T) {
+	released := json.RawMessage(`{"name":"收入","datasets":[{"datasetId":"total","name":"全球收入","sourceId":"src","tableId":"revenue"}]}`)
+	draft := json.RawMessage(`{"name":"收入","datasets":[
+		{"datasetId":"total","name":"整體","sourceId":"src","tableId":"revenue"},
+		{"datasetId":"domestic","name":"國內","sourceId":"src","tableId":"revenue","filter":{"fieldId":"area","operator":"eq","value":"local"}},
+		{"datasetId":"overseas","name":"海外","sourceId":"src","tableId":"revenue","filter":{"fieldId":"area","operator":"eq","value":"abroad"}}]}`)
+	number := 1
+	unit := &object{Code: "income", Config: draft, DraftRevision: 2, CurrentVersion: &number, Versions: map[int]*version{1: {Version: 1, Config: released, SourceDraftRevision: 1}}}
+	rq := &request{r: httptest.NewRequest("GET", "/rule-configurations/income", nil), account: session{user: "admin"},
+		tenant: &tenantState{Members: map[string]string{"admin": "tenant_admin"}, MemberGrants: map[string]map[string]grant{
+			"admin": {"revenue": {Usable: []string{"area"}}}}, Resources: map[string]map[string]*object{"scenes": {unit.Code: unit}}}}
+	s := &Server{tables: map[string]engine.Table{"revenue": {ID: "revenue", SourceID: "src", Fields: []engine.Field{{ID: "area"}}}}}
+	// Compare the actual instance lists independently of how a release is selected.
+	datasets := func(raw json.RawMessage) []engine.Dataset {
+		t.Helper()
+		cfg, err := engine.DecodeConfig(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Datasets
+	}
+	form, err := s.ruleConfigurationResource(rq, unit.Code, []string{ruleConfigurations, unit.Code})
+	if err != nil || !ruleUnitBinding(form.Config).UseDraft || !reflect.DeepEqual(datasets(form.Config), datasets(draft)) {
+		t.Fatalf("new rule should use the three saved unit datasets: %+v, %v", form, err)
+	}
+
+	// Pre-existing zero-version drafts only stored a copy of the old unit scope.
+	legacy := json.RawMessage(`{"analysisUnitCode":"income","analysisUnitVersion":0,"name":"收入",
+		"datasets":[{"datasetId":"total","name":"全球收入","sourceId":"src","tableId":"revenue"}],
+		"agentLogicRules":[{"ruleId":"local","datasetIds":["domestic"],"excludedDatasetIds":["overseas"]}]}`)
+	current, err := effectiveRuleConfig(rq.tenant, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.prepareRuleConfiguration(rq, unit.Code, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := engine.DecodeConfig(saved)
+	want, _ := engine.DecodeConfig(draft)
+	if err != nil || !reflect.DeepEqual(got.Datasets, want.Datasets) || len(got.AgentLogicRules) != 1 ||
+		!got.AgentLogicRules[0].AppliesToDataset("domestic") || got.AgentLogicRules[0].AppliesToDataset("overseas") {
+		t.Fatalf("draft lost aliases, filters, or rule scope: %s, %v", saved, err)
+	}
+	if err := s.validate(rq, ruleConfigurations, saved); err == nil || asProblem(err).Field != "/config/analysisUnitVersion" {
+		t.Fatalf("publishing should require a released unit: %v", err)
+	}
+
+	for _, binding := range []string{`{}`, `{"analysisUnitVersion":1}`, `{"analysisUnitFollowCurrent":true}`,
+		`{"analysisUnitVersion":1,"analysisUnitUseDraft":true}`, `{"analysisUnitFollowCurrent":true,"analysisUnitUseDraft":true}`} {
+		cfg, err := s.prepareRuleConfiguration(rq, unit.Code, json.RawMessage(binding))
+		if err != nil || !reflect.DeepEqual(datasets(cfg), datasets(released)) || ruleUnitBinding(cfg).UseDraft || ruleUnitBinding(cfg).Version != 1 {
+			t.Fatalf("release binding %s must use the published scope: %s, %v", binding, cfg, err)
+		}
+	}
+	unit.Versions[2] = &version{Version: 2, Config: draft, SourceDraftRevision: 2}
+	number = 2
+	form, err = s.ruleConfigurationResource(rq, unit.Code, []string{ruleConfigurations, unit.Code})
+	if err != nil || ruleUnitBinding(form.Config).Version != 2 || !reflect.DeepEqual(datasets(form.Config), datasets(draft)) {
+		t.Fatalf("matching current release should be usable immediately: %+v, %v", form, err)
+	}
+}
+
+// Legacy receipts prove which revision was published even when a version switch
+// made its predecessor nonconsecutive. A matching dataset list alone proves nothing.
+func TestPublishedUnitDraftRequiresRevisionEvidence(t *testing.T) {
+	release := &version{Version: 4, ChangeNote: "issued after switching to v1"}
+	first := 1
+	unit := &object{DraftRevision: 6, Versions: map[int]*version{1: {Version: 1}, 4: release}}
+	if publishedUnitDraft(unit, release) {
+		t.Fatal("a legacy release without a receipt cannot certify the current draft")
+	}
+	// Use the original request shape to catch changes to stored fingerprint compatibility.
+	hash := fingerprint(struct {
+		Revision int
+		Version  *int
+		Note     string
+	}{6, &first, release.ChangeNote})
+	unit.Publications = map[string]publication{"actor:key": {Version: 4, Fingerprint: hash}}
+	if !publishedUnitDraft(unit, release) {
+		t.Fatal("expected the historical receipt to identify the released revision")
+	}
+	unit.DraftRevision++
+	if publishedUnitDraft(unit, release) {
+		t.Fatal("a subsequent save cannot reuse an earlier revision's receipt")
+	}
+	release.SourceDraftRevision = unit.DraftRevision
+	if !publishedUnitDraft(unit, release) {
+		t.Fatal("expected the release to certify its recorded source revision")
+	}
+	release.Retired = true
+	if publishedUnitDraft(unit, release) {
+		t.Fatal("a retired unit release cannot be bound")
+	}
+}
 
 func TestSplitRuleConfigurationsPreservesTopicBindingsAndCardKeys(t *testing.T) {
 	unitConfig := json.RawMessage(`{"name":"经营分析","analysisMarkdown":"经营指标","agentLogicRules":[{"ruleId":"revenue","enabled":true,"instruction":"比较收入"}]}`)

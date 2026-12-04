@@ -401,7 +401,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 			var current *caller
 			var currentService *object
 			current, currentService, _, _, err = s.topicKeyAccess(rq, latest, keyID, tokenDigest, topicCode, kind, explicit)
-			if err == nil && (currentService.Code != service.Code || s.agentResultScope(latest, current) != s.agentResultScope(t, c)) {
+			if err == nil && (currentService.Code != service.Code || s.dataGrantScope(latest, current.Data) != s.dataGrantScope(t, c.Data)) {
 				err = denied()
 			}
 			if err == nil {
@@ -428,7 +428,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputConclusions)
 	case len(parts) == 2 && kind == "data-services" && rq.r.Method == http.MethodPost:
 		if !config.hasVerifiedOutput() {
-			return s.queryData(rq, c, service, allowed, explicit, topicCode)
+			return s.queryData(rq, c, service, allowed, explicit, topicCode, tokenDigest)
 		}
 		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputData)
 	default:

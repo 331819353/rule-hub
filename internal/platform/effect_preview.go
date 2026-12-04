@@ -528,6 +528,15 @@ func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, e
 	return report, unitErr, topicErr
 }
 
+// cachedTopicPreview keeps the completed response and original sample time
+// together. Partial stream frames and model fallbacks are never stored here.
+type cachedTopicPreview struct {
+	QueriedAt time.Time `json:"queriedAt"`
+	Result    body      `json:"result"`
+}
+
+// topicEffectPreview reuses an authorized daily result or streams fresh evidence
+// while the conclusions are generated. Only the final successful preview is cached.
 func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) {
 	started := time.Now()
 	timing := new(topicPreviewTiming)
@@ -559,6 +568,24 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if err != nil {
 			return nil, 0, err
 		}
+	}
+	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview", input.Version)
+	var cached cachedTopicPreview
+	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
+		// Re-resolve the edit permission, effective versions and data grants
+		// against live state before exposing previously authorized samples.
+		if err := s.reloadPreviewAccess(rq); err != nil {
+			return nil, 0, err
+		}
+		current, err := s.resolveEffectTopic(rq, code, input)
+		if err != nil {
+			return nil, 0, err
+		}
+		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview", input.Version).key {
+			return nil, 0, issue(409, "VERSION_CONFLICT", "主题配置或数据权限已变化，请刷新预览", "")
+		}
+		cached.Result["cachedAt"] = cached.QueriedAt
+		return cached.Result, 200, nil
 	}
 	ctx = s.withTopicPreviewPiSession(rq, code, input.Version)
 	rq.r = rq.r.WithContext(ctx)
@@ -771,6 +798,9 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	}
 	if legacy != nil {
 		result["otherPreview"] = legacy
+	}
+	if completeInputs && fallback == nil {
+		cache.write(rq, cachedTopicPreview{QueriedAt: started.UTC(), Result: result})
 	}
 	return result, 200, nil
 }

@@ -31,17 +31,21 @@ function tool(name, args) {
   return { name, arguments: JSON.stringify(args) }
 }
 
+// Encode a single provider event so a test can hold the next chunk in flight.
+function completionChunk(turn, delta, finishReason = null) {
+  return `data: ${JSON.stringify({
+    id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'workflow-test-model',
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`
+}
+
 function writeCompletion(response, turn, completion) {
   const delta = typeof completion === 'string' ? { content: completion } : {
     tool_calls: [{ index: 0, id: `call_${turn}`, type: 'function', function: completion }],
   }
-  const envelope = { id: `chatcmpl-${turn}`, object: 'chat.completion.chunk', created: 1, model: 'workflow-test-model' }
-  const chunk = (delta, finishReason) => `data: ${JSON.stringify({
-    ...envelope, choices: [{ index: 0, delta, finish_reason: finishReason }],
-  })}\n\n`
-  response.writeHead(200, { 'Content-Type': 'text/event-stream' })
-  response.end(chunk({ role: 'assistant', ...delta }, null) +
-    chunk({}, typeof completion === 'string' ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
+  if (!response.headersSent) response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  response.end(completionChunk(turn, { role: 'assistant', ...delta }) +
+    completionChunk(turn, {}, typeof completion === 'string' ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n')
 }
 
 async function startService(t, reply) {
@@ -249,6 +253,8 @@ test('streams actual optimization activity before delivering its reviewed result
   const firstTurn = Promise.withResolvers()
   const service = await startService(t, (_payload, turn, response) => {
     if (turn === 1) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      response.write(completionChunk(turn, { role: 'assistant', content: 'private provider payload' }))
       firstTurn.resolve(() => writeCompletion(response, turn, plan))
       return
     }
@@ -257,16 +263,34 @@ test('streams actual optimization activity before delivering its reviewed result
   const response = await service.run('optimize', optimizationInput, undefined, undefined, undefined, { Accept: 'application/x-ndjson' })
   assert.equal(response.headers.get('content-type'), 'application/x-ndjson')
   const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity })[Symbol.asyncIterator]()
-  assert.deepEqual(JSON.parse((await lines.next()).value), { type: 'data', data: { stage: 'planning' } })
+  const first = JSON.parse((await lines.next()).value)
+  assert.equal(first.data.modelAttempt, 1)
+  assert.equal(first.data.stage, 'planning')
+  assert.match(first.data.message, /第 1 轮模型请求/)
+  const partial = JSON.parse((await lines.next()).value)
+  assert.equal(partial.data.modelAttempt, 1)
+  assert.match(partial.data.message, /已收到 1 个片段/)
+  assert.doesNotMatch(partial.data.message, /private provider payload/)
   const release = await firstTurn.promise
   release()
-  for (const stage of ['executing', 'validating', 'repairing', 'validating', 'reviewing']) {
-    assert.deepEqual(JSON.parse((await lines.next()).value), { type: 'data', data: { stage } })
+  const activity = []
+  let delivered
+  for await (const line of lines) {
+    const frame = JSON.parse(line)
+    if (frame.type === 'complete') delivered = frame
+    else {
+      assert.equal(frame.type, 'data')
+      activity.push(frame.data)
+    }
   }
-  const delivered = JSON.parse((await lines.next()).value)
-  assert.equal(delivered.type, 'complete')
+  assert.ok(activity.some(event => event.modelAttempt === 1 && event.message.includes('已收到 3 个片段')))
+  const tools = activity.filter(event => !event.modelAttempt)
+  assert.deepEqual(tools.map(event => event.stage), ['executing', 'validating', 'repairing', 'validating', 'reviewing', 'reviewing'])
+  assert.match(tools[0].message, /2 个计划步骤/)
+  assert.match(tools[3].message, /第 2 次提交/)
+  assert.match(tools[4].message, /1 条逻辑卡片、1 条样式卡片及 0 条待确认事项/)
+  assert.match(tools[5].message, /1 项复核.*v2/)
   assert.deepEqual(delivered.data.logicCards, optimization.logicCards)
-  assert.equal((await lines.next()).done, true)
 })
 
 test('starts effect preview with submission and reviews the corrected effect', { timeout: 12_000 }, async t => {

@@ -55,10 +55,31 @@
   .rule-draft-panel { grid-row: span 2; grid-template-rows: subgrid; }
 }
 .rule-flow-results { display: grid; min-width: 0; gap: var(--section-gap); }
-.rule-polish-activity { display: grid; gap: var(--space-3); }
+.rule-polish-activity { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
 .rule-polish-activity > .button { justify-self: start; }
+.rule-polish-activity strong { display: inline-flex; align-items: center; gap: var(--space-2); }
+.rule-polish-activity .progress-spinner { color: var(--accent); }
 .rule-polish-activity nav { font-variant-numeric: tabular-nums; }
-.rule-polish-activity p { margin: 0; }
+.rule-polish-log {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+}
+.rule-polish-log time { flex: none; color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+/* Keep timestamps visible and wrap even unbroken identifiers inside the two-line log. */
+.rule-polish-log > span {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
 .rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--aurora-panel); }
 @container (min-width: 42rem) {
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }
@@ -181,30 +202,47 @@
 .parameter-value-input > .button { flex-shrink: 0; }
 .parameter-value-input + .parameter-value-input { margin-block-start: 8px; }
 
-/* A controllable API input owns one selector row and an ordered list of its linked parameters. */
+/* Let the two groups share a wide card. In the preview pane each gets a full row
+   as soon as there is too little room for both the input and the linked values. */
 .parameter-binding {
-  display: grid;
-  container: binding / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   min-width: 0;
-  gap: var(--space-3);
+  gap: var(--gap);
   padding: var(--space-3);
   border: 1px solid var(--line);
   border-radius: var(--radius-group);
   background: var(--surface);
 }
-.parameter-binding-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+.parameter-binding-input {
+  flex: 1 1 16rem;
+  display: flex;
+  align-items: flex-end;
+  min-width: 0;
   gap: var(--action-gap);
 }
-.parameter-binding-controls:has(> .field:nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
-.parameter-binding-controls > .field:only-child { grid-column: 1 / -1; }
-@container binding (max-width: 25rem) {
-  .parameter-binding-controls:has(> .field:nth-child(2)) { grid-template-columns: minmax(0, 1fr) auto; }
-  .parameter-binding-controls:has(> .field:nth-child(2)) > :first-child { grid-column: 1 / -1; }
+.parameter-binding-input > .field { flex: 1; }
+/* Native select text ellipsizes inside the content box, clear of the shared chevron even for a long API path. */
+@media (forced-colors: none) {
+  .parameter-binding-input select { appearance: none; }
 }
-.bound-parameters { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.parameter-binding-links {
+  /* Keep both groups side by side only when at least two linked values fit across. */
+  flex: 2 1 calc(36rem + var(--space-2));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-width: 0;
+}
+.bound-parameters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 .bound-parameters > li {
   display: flex;
   align-items: center;
@@ -214,8 +252,22 @@
   border-radius: var(--radius-control);
   background: var(--surface-subtle);
 }
-.bound-parameters > li > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* Move the status below a long name before breaking its code. The remove button
+   keeps its own space at the trailing edge in either layout. */
+.bound-parameter-info {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.bound-parameter-info > span:first-child { flex: 1 1 max-content; min-width: 0; overflow-wrap: anywhere; }
 .bound-parameters .badge { flex: none; }
+@container (max-width: 24rem) {
+  .scene-parameters .scene-dataset-grid > .editor-item { padding-inline: var(--space-2); }
+  .bound-parameter-info > span:first-child { flex-basis: 100%; }
+}
 
 .condition-builder {
   --condition-inset: var(--gap);

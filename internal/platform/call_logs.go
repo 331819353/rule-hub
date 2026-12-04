@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -31,6 +32,13 @@ func (s *Server) logCall(rq *request, kind, code, callerID string, start time.Ti
 			if rows, ok := entry["rows"].([]engine.Row); ok {
 				count += len(rows)
 			}
+		}
+	} else if sections, ok := result["sections"].([]json.RawMessage); ok && len(sections) == 1 {
+		// Cached processed sections keep datasets encoded. Only extract the
+		// section label for the call log; sourceRowCount already covers the rows.
+		var metadata struct{ SectionCode string }
+		if json.Unmarshal(sections[0], &metadata) == nil {
+			sectionCode = metadata.SectionCode
 		}
 	}
 	if checked, ok := result["sourceRowCount"].(int); ok {
