@@ -180,7 +180,7 @@ const optimizationInput = {
 }
 
 const optimization = {
-  summary: ['  只保留未关闭的工单。', '紧急工单标红。  '],
+  summary: ['  筛选条件：只保留未关闭的工单。', '结果呈现：紧急工单标红。  '],
   logicCards: [{ title: '筛选未关闭工单', instruction: '只保留未关闭的工单。', sourceRuleIds: ['open'] }],
   styleCards: [{ title: '标注紧急工单', instruction: '紧急工单标红。', sourceRuleIds: ['priority'] }],
   changes: [],
@@ -219,7 +219,7 @@ test('plans, revises an optimization with advice and delivers the reviewed revis
   const response = await service.run('optimize', optimizationInput)
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), {
-    ...optimization, summary: '只保留未关闭的工单。\n\n紧急工单标红。',
+    ...optimization, summary: '筛选条件：只保留未关闭的工单。\n\n结果呈现：紧急工单标红。',
   })
   assert.equal(service.turns.length, replies.length)
 })

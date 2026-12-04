@@ -16,7 +16,7 @@ export const dataRuleBindingsParameters = obj({
   })),
 })
 export const optimizationParameters = obj({
-  summary: arr(str(), { description: '按执行顺序排列的纯文本段落，可为空数组' }),
+  summary: arr(str(), { description: '按执行顺序排列的业务步骤段落，每段以「小标题：」开头，可为空数组' }),
   logicCards: arr(card),
   styleCards: arr(card),
   changes: arr(str(), { maxItems: 40 }),
@@ -304,4 +304,36 @@ export function validateEffectPreview(input: Record<string, unknown>, result: un
   }
   validateSpanFragment(result.html)
   return result
+}
+
+// Wording that reads as data engineering rather than a business rule, in
+// simplified and traditional forms.
+const technicalWords = ['字段', '欄位', '资料列', '資料列', '数据行', '數據行', '维度', '維度', '数值型', '數值型',
+  '分层', '分層', '参与求和', '參與求和', '参与汇总', '參與彙總', '参与平均', '參與平均', '枚举', '枚舉', '布尔', '布林']
+
+// A step heading: a short label of two to six CJK characters before a full-width colon.
+const stepHeading = /^[㐀-鿿]{2,6}：/
+
+/**
+ * Lists readability problems in a polished rule summary for the agent to fix
+ * before delivery: paragraphs without a step heading, technical wording the
+ * drafts themselves do not use, and dataset identifiers shown instead of
+ * names. The notes are advice only and are never stored with the result.
+ */
+export function polishReadabilityNotes(summary: string, input: { drafts: { logic: object[]; style: object[] }; datasets?: Record<string, unknown> }) {
+  const paragraphs = summary.split(/\n+/).map(line => line.trim()).filter(Boolean)
+  if (!paragraphs.length) return []
+  const notes: string[] = []
+  if (paragraphs.some(line => !stepHeading.test(line))) {
+    notes.push('润色正文每段请以「小标题：」开头，小标题取自 适用范围、筛选条件、统计方式、例外处理、结果呈现。')
+  }
+  const drafts = ([...input.drafts.logic, ...input.drafts.style] as { name?: unknown; instruction?: unknown }[])
+    .map(draft => [draft.name, draft.instruction].filter(text => typeof text === 'string').join('\n')).join('\n')
+  const technical = technicalWords.filter(word => summary.includes(word) && !drafts.includes(word))
+  if (technical.length) notes.push('润色正文出现了技术用语（' + technical.join('、') + '），请改用业务人员熟悉的说法。')
+  const ids = Object.entries(input.datasets ?? {})
+    .filter(([id, name]) => typeof name === 'string' && name !== id && summary.includes(id))
+    .map(([id, name]) => id + '→' + name)
+  if (ids.length) notes.push('润色正文请写数据集名称而非标识：' + ids.join('、') + '。')
+  return notes
 }

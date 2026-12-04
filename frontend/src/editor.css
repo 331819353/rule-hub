@@ -97,6 +97,19 @@
   box-shadow: var(--shadow-inset);
 }
 .rule-flow-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.rule-flow-step {
+  display: grid;
+  grid-template-columns: minmax(4.5em, max-content) minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  margin: 0;
+  line-height: 1.7;
+}
+.rule-flow-step + .rule-flow-step { padding-block-start: 8px; border-block-start: 1px dashed var(--line); }
+.rule-flow-step > strong { color: var(--accent); font-weight: 600; white-space: nowrap; }
+@container (max-width: 28rem) {
+  .rule-flow-step { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
 .rule-flow-notes { display: grid; gap: 4px; margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
 .rule-flow-disclosure {
   margin-block-start: var(--gap);

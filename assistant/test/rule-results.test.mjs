@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateDataRuleBindings, validateEffectPreview, validateRuleOptimization } from '../dist/rule-results.js'
+import { validateDataRuleBindings, validateEffectPreview, validateRuleOptimization, polishReadabilityNotes } from '../dist/rule-results.js'
 
 const drafts = {
   logic: [
@@ -109,4 +109,25 @@ test('rule optimization keeps traceable field notes and drops the rest without r
   ])
   assert.deepEqual(result.conflicts, optimization.conflicts)
   assert.equal(result.validationNotes.filter(note => note.startsWith('字段提示')).length, 2)
+})
+
+// Readability advice flags missing step headings, technical wording the drafts
+// do not use, and dataset identifiers; a well-written summary gets no advice.
+test('polish readability notes guide business wording', () => {
+  const input = {
+    drafts: { logic: [{ ruleId: 'g', enabled: true, instruction: '按種類分組，統計各個分組的所有指標情況' }], style: [] },
+    datasets: { ds_9f2: '銷售明細' },
+  }
+  const poor = polishReadabilityNotes('不設篩選條件，全部資料列都參與統計（適用資料集：ds_9f2）。\n數值型指標僅金額一項需匯總。', input)
+  assert.equal(poor.length, 3)
+  assert.match(poor[0], /小标题/)
+  assert.match(poor[1], /資料列/)
+  assert.match(poor[1], /數值型/)
+  assert.match(poor[2], /ds_9f2→銷售明細/)
+  const good = polishReadabilityNotes('適用範圍：銷售明細。\n統計方式：按種類分組，統計每類的筆數、金額合計和平均金額。', input)
+  assert.deepEqual(good, [])
+  assert.deepEqual(polishReadabilityNotes('', input), [])
+  // A word the drafts themselves use is the business's own term.
+  const own = { ...input, drafts: { logic: [{ ruleId: 'g', enabled: true, instruction: '按維度彙總' }], style: [] } }
+  assert.deepEqual(polishReadabilityNotes('統計方式：按維度彙總。', own), [])
 })
