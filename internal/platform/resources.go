@@ -323,9 +323,9 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		if len(cfg.AnalysisMarkdown) > 256<<10 {
 			return invalid("设计思路最多为 256 KiB", "/config/analysisMarkdown")
 		}
-		if cfg.RuleOptimization != nil && !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
-			return invalid("润色结果或其草稿依据无效", "/config/ruleOptimization")
-		}
+		// A polish result that no longer matches the drafts is only a stale
+		// suggestion: it never blocks a save, and every reader falls back to
+		// the drafts (see publishedEffectRules). Saves drop it.
 	case "topics":
 		return topicConfigShape(raw)
 	case "rule-services", "data-services", "conclusion-services":
@@ -408,6 +408,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if _, exists := items[input.Code]; exists {
 				return nil, 0, issue(409, "DUPLICATE_CODE", "编码已存在", "/code")
 			}
+			input.Config = dropStaleRuleOptimization(kind, input.Config)
 			if err := s.configShape(kind, input.Config); err != nil {
 				return nil, 0, err
 			}
@@ -546,6 +547,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			items[o.Code] = o
 		}
+		input.Config = dropStaleRuleOptimization(kind, input.Config)
 		if err := s.configShape(kind, input.Config); err != nil {
 			return nil, 0, err
 		}
@@ -594,6 +596,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			input.Config = prepared
 		}
+		input.Config = dropStaleRuleOptimization(kind, input.Config)
 		if err := s.configShape(kind, input.Config); err != nil {
 			return nil, 0, err
 		}
@@ -840,6 +843,10 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 		if input.ExpectedUnit != nil && ruleUnitBinding(publishedConfig).Version != *input.ExpectedUnit {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "分析单元发布版本已变更，请重新校验后发布规则。", "/expectedAnalysisUnitVersion")
+		}
+		// Publishing only needs rules to exist; polish and effect preview are advice.
+		if err := requireEnabledRule(publishedConfig); err != nil {
+			return nil, 0, err
 		}
 	}
 	if err := s.validate(rq, kind, publishedConfig); err != nil {

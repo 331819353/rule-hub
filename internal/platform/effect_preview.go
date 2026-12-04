@@ -134,8 +134,12 @@ func effectRule(optimization engine.RuleOptimization, scopeID string) body {
 	return out
 }
 
+// publishedEffectRules returns the rules that execute: the polish result when it
+// is current and free of conflicts, otherwise the drafts as written. Polishing
+// is advice, so a stale or conflicting result never stops the drafts.
 func publishedEffectRules(cfg engine.Config) engine.RuleOptimization {
-	if cfg.RuleOptimization != nil && currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
+	if cfg.RuleOptimization != nil && len(cfg.RuleOptimization.Conflicts) == 0 &&
+		currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
 		return *cfg.RuleOptimization
 	}
 	cards := func(drafts []engine.AgentRule) []engine.RuleCard {
@@ -200,9 +204,11 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 		preview = sample.plannedPreview
 	case sampleOnly:
 		fallback = samplePreviewFallback()
-	case len(sample.Rows) != 0 && (rule != nil || strings.TrimSpace(design) != ""):
+	case len(sample.Rows) != 0:
+		// Without rules or an authored design the default business-operations
+		// design still gives the sample a meaningful preview.
 		payload := sample.modelData()
-		payload["scene"], payload["analysisMarkdown"], payload["rule"] = name, design, rule
+		payload["scene"], payload["analysisMarkdown"], payload["rule"] = name, unitDesignOrDefault(design), rule
 		preview, err = s.runEffectPreview(ctx, "preview", payload, len(sample.Rows))
 	}
 	if err != nil {

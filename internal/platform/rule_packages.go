@@ -189,7 +189,6 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 	}
 	checked := rulePreflight{config: cfg, design: rulePreviewAnalysis(cfg, raw)}
 	grants := rq.userDataGrants()
-	rules := publishedEffectRules(cfg)
 	for index, dataset := range sceneDatasets(cfg) {
 		selected, _ := cfg.ForDataset(dataset.DatasetID)
 		binding, found := s.resolveTable(rq.tenant, selected.DataScope.TableID)
@@ -243,10 +242,6 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 			Plan: plan, PlanSHA256: jsonFingerprint(plan)}
 		if !packageFieldsUsable(access.Usable, spec.physicalInputs()) || !packageFieldsUsable(access.Readable, spec.physicalInputs()) || !plan.checkFields(visible) {
 			return rulePreflight{}, denied()
-		}
-		if rules.HasConflictForDataset(rulePreviewScope(cfg, dataset.DatasetID), cfg.AgentLogicRules, cfg.AgentStyleRules) {
-			err := badConfig("/config/ruleOptimization", "请先处理适用规则中的冲突")
-			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
 		}
 		for _, gap := range plan.Gaps {
 			if gap.DatasetID == "" {

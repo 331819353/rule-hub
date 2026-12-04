@@ -334,6 +334,9 @@ type ruleAgentInput struct {
 	DatasetID     string                   `json:"datasetId,omitempty"`
 	SampleOnly    bool                     `json:"sampleOnly,omitempty"`
 	PrepareData   bool                     `json:"prepareData,omitempty"` // Accepted for older editors; preview is a separate request.
+	// UseDrafts previews the drafts as written: the author declined the polish
+	// result, or polishing produced none.
+	UseDrafts bool `json:"useDrafts,omitempty"`
 }
 
 type processingFallback struct {
@@ -459,6 +462,8 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
 	}
+	// Previews run the adopted polish result, or the drafts as written.
+	input.Optimization = adoptedRuleOptimization(input)
 	if kind == ruleConfigurations {
 		rq.acceptRulePreviewActivity()
 	}

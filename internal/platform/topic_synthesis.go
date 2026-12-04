@@ -146,7 +146,9 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, title, topicDesig
 	wire, evidence := topicSynthesisRequest(units)
 	var candidate topicSynthesisCandidate
 	var report *topicConclusionReport
-	request := body{"title": title, "topicDesign": topicDesign, "units": wire}
+	// The single-unit shortcut above uses the author's text; a blank topic
+	// design otherwise falls back to the default operations synthesis.
+	request := body{"title": title, "topicDesign": topicDesignOrDefault(topicDesign), "units": wire}
 	err := s.piAgent.run(ctx, "topic-synthesis", request, &candidate, func() error {
 		var err error
 		report, err = candidate.finish(evidence, len(wire))
@@ -165,7 +167,7 @@ func topicSynthesisRequest(units []topicUnitConclusion) ([]topicSynthesisUnit, m
 	evidence := map[string]topicConclusionEvidence{}
 	for i, unit := range units {
 		id := fmt.Sprintf("u%d", i+1)
-		item := topicSynthesisUnit{ID: id, Unit: unit.Unit, Status: unit.Status, Notes: unit.Notes, Design: truncateRunes(unit.design, 2000)}
+		item := topicSynthesisUnit{ID: id, Unit: unit.Unit, Status: unit.Status, Notes: unit.Notes, Design: truncateRunes(unitDesignOrDefault(unit.design), 2000)}
 		if unit.Report != nil {
 			conclusion := &topicSynthesisConclusion{Title: unit.Report.Title, Sections: unit.Report.Sections}
 			for j, e := range unit.Report.Evidence {

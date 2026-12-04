@@ -147,7 +147,7 @@ func analysisSpecification(cfg engine.Config, design string, sample effectSample
 		}
 	}
 	logic := scoped(cfg.AgentLogicRules, logicCards)
-	spec := body{"unit": cfg.Name, "design": design, "datasetId": scope, "dataset": sample.name, "sourceId": sample.table.SourceID,
+	spec := body{"unit": cfg.Name, "design": unitDesignOrDefault(design), "datasetId": scope, "dataset": sample.name, "sourceId": sample.table.SourceID,
 		"tableId": sample.table.ID, "columns": columns, "bindings": bindings,
 		"logic": logic, "style": scoped(cfg.AgentStyleRules, styleCards), "polished": effectRule(rules, scope)}
 	if plan.Native != nil {

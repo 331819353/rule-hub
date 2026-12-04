@@ -31,7 +31,7 @@ type conclusionDatasetInput struct {
 // writing stage. The raw source and other datasets' rules never enter its rows.
 func reportDataset(cfg engine.Config, section, unit, design, id, name string) conclusionDatasetInput {
 	scope := rulePreviewScope(cfg, id)
-	return conclusionDatasetInput{Section: section, Unit: unit, Design: design, Dataset: scope, Name: name,
+	return conclusionDatasetInput{Section: section, Unit: unit, Design: unitDesignOrDefault(design), Dataset: scope, Name: name,
 		Rule: effectRule(publishedEffectRules(cfg), scope), Rows: []body{}}
 }
 
@@ -190,6 +190,8 @@ func clipBytes(text string, limit int) string {
 // synthesizeProcessed makes all selected processed rows available to one read-only
 // conclusion script. Keep transport numbers exact when JavaScript decodes the request.
 func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
+	// A blank unit design falls back to the default business-operations design.
+	design = unitDesignOrDefault(design)
 	hasRows := false
 	for i := range inputs {
 		inputs[i].ID = "d" + strconv.Itoa(i+1)

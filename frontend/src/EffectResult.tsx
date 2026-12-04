@@ -66,7 +66,7 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
 
 type PreviewOutcome<T> = { data: T } | { error: unknown }
 type UnitConclusionResponse = { unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & { message?: string } }
-type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' | 'conflicted' }
+type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
 
 /** Runs one opened preview in dataset order and keeps a single paginated log. */
 export function RuleEffectResults({ path, csrf, input, datasets, explicitDatasets, onStaleOptimization }: {
@@ -153,7 +153,6 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
       return <section key={id}>
         <h3>{name}</h3>
         {status === 'unconfigured' ? <Empty>此数据集还没有配置结果表。</Empty>
-          : status === 'conflicted' ? <Empty>解决适用于此数据集的规则冲突后，可预览结论。</Empty>
           : !result ? <Loading label="正在处理数据集" />
           : 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="当前没有可展示的效果预览。" />
           : <DatasetConclusion data={result.data} name={name} />}

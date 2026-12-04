@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	"rulehub/internal/engine"
@@ -103,11 +102,8 @@ func validatePreviewRuleScopes(cfg engine.Config, input ruleAgentInput, scopes [
 		p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
 		return p
 	}
-	if slices.ContainsFunc(scopes, func(scope string) bool {
-		return opt.HasConflictForDataset(scope, input.Drafts.Logic, input.Drafts.Style)
-	}) {
-		return invalid("请先处理适用于该数据集的冲突", "/optimization")
-	}
+	// Conflicts are advice: adoptedRuleOptimization has already replaced a
+	// conflicting result with the drafts, so no scope is refused here.
 	return nil
 }
 
@@ -146,7 +142,7 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 		return nil, 0, invalid("单元结论使用本单元配置的数据集", "/datasetId")
 	}
 	if input.Optimization == nil || input.SampleOnly {
-		return nil, 0, invalid("生成结论前请先润色规则并加工数据", "/optimization")
+		return nil, 0, invalid("生成结论前请先保存规则草稿并加工数据", "/optimization")
 	}
 	if err := validatePreviewRuleScopes(cfg, input, cfg.RuleDatasetIDs()); err != nil {
 		return nil, 0, err

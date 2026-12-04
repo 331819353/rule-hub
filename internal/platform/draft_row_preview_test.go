@@ -132,34 +132,53 @@ func TestRulePreviewAcceptsInferredScopeAcrossReaders(t *testing.T) {
 	}
 }
 
-func TestDraftPreviewRejectsStaleOrConflictingOptimizationBeforeSampling(t *testing.T) {
+// A stale polish result is still refused before sampling, so the editor can
+// refresh it. A conflicting one is advice: the preview runs the drafts instead.
+func TestDraftPreviewRefusesStaleButRunsDraftsOnConflict(t *testing.T) {
 	cfg := engine.Config{Name: "库存"}
 	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "stock", Name: "补货", Enabled: true, Instruction: "当 数量 小于 3 时，标记为 补货"}}}
-	optimization := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
+	stale := engine.RuleOptimization{DraftFingerprint: "old", LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
+		Changes: []string{}, Conflicts: []engine.RuleConflict{}}
+	got, _, err := new(Server).previewSceneRules(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &stale, SampleOnly: true})
+	if err == nil || got != nil || asProblem(err).Details["reason"] != "STALE_RULE_OPTIMIZATION" {
+		t.Fatalf("an outdated result must trigger an automatic refresh: %v %v", got, err)
+	}
+	conflicting := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
 		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"stock"}, Message: "需要确认阈值"}}}
-	// Even a sample-only request cannot verify a draft using contradictory or stale inputs.
-	for _, hash := range []string{drafts.fingerprint(), "old"} {
-		optimization.DraftFingerprint = hash
-		got, _, err := new(Server).previewSceneRules(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &optimization, SampleOnly: true})
-		if err == nil || got != nil || asProblem(err).Field != "/optimization" {
-			t.Fatalf("preview accepted an inconsistent draft: %v %v", got, err)
+	for name, input := range map[string]ruleAgentInput{
+		"conflict": {Drafts: drafts, Optimization: &conflicting},
+		"declined": {Drafts: drafts, UseDrafts: true},
+	} {
+		adopted := adoptedRuleOptimization(input)
+		if adopted == nil || len(adopted.Conflicts) != 0 || len(adopted.LogicCards) != 1 || adopted.LogicCards[0].Instruction != drafts.Logic[0].Instruction ||
+			!currentRuleOptimization(*adopted, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
+			t.Fatalf("%s: the drafts must run as written: %+v", name, adopted)
 		}
-		if stale := asProblem(err).Details["reason"] == "STALE_RULE_OPTIMIZATION"; stale != (hash == "old") {
-			t.Fatalf("only an outdated result should trigger an automatic refresh: %v", err)
-		}
+	}
+	if adoptedRuleOptimization(ruleAgentInput{Drafts: drafts, Optimization: &stale}) != &stale {
+		t.Fatal("a conflict-free result is used as submitted")
 	}
 }
 
-// A conflict in a later dataset must stop the conclusion before any sample is read.
-func TestUnitConclusionValidatesAllDatasetRulesBeforeReading(t *testing.T) {
-	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "first"}, {DatasetID: "second"}}}
-	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "threshold", Enabled: true, Instruction: "复核差额",
-		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"second"}}}}}
-	optimization := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
-		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"threshold"}, Message: "请确认差额阈值"}}}
-	result, _, err := new(Server).previewUnitConclusion(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &optimization})
-	if err == nil || result != nil || asProblem(err).Field != "/optimization" {
-		t.Fatalf("conclusion accepted conflicted input: %v %v", result, err)
+// A conflicting polish result neither blocks publishing nor drops a rule: the
+// published reader runs the drafts, and a stale result is removed on save.
+func TestConflictingOrStalePolishFallsBackToDrafts(t *testing.T) {
+	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "threshold", Enabled: true, Name: "差额", Instruction: "复核差额"}}}
+	cfg := engine.Config{Name: "对账", AgentLogicRules: drafts.Logic, RuleOptimization: &engine.RuleOptimization{
+		DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
+		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"threshold"}, Message: "请确认差额阈值"}}}}
+	published := publishedEffectRules(cfg)
+	if len(published.LogicCards) != 1 || published.LogicCards[0].Instruction != "复核差额" {
+		t.Fatalf("a conflicted rule must still run as drafted: %+v", published)
+	}
+	cfg.RuleOptimization.DraftFingerprint = "old"
+	raw, _ := json.Marshal(cfg)
+	if err := new(Server).configShape(ruleConfigurations, raw); err != nil {
+		t.Fatalf("a stale polish result must not block saving: %v", err)
+	}
+	stripped := dropStaleRuleOptimization(ruleConfigurations, raw)
+	if strings.Contains(string(stripped), "ruleOptimization") || !strings.Contains(string(stripped), "复核差额") {
+		t.Fatalf("saving must drop only the stale result: %s", stripped)
 	}
 }
 

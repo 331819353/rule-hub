@@ -18,7 +18,8 @@ export function SceneAnalysis({ config, change, readOnly }: SceneEditProps) {
     textValue(note.title) ? '## ' + textValue(note.title) : '', textValue(note.description),
   ].filter(Boolean).join('\n\n')).join('\n\n') : textValue(config.analysisMarkdown)
   return <DesignMarkdown value={markdown} readOnly={readOnly}
-    hint={legacy ? '原有分析说明已转换为可编辑的 Markdown。' : undefined}
+    hint={legacy ? '原有分析说明已转换为可编辑的 Markdown。'
+      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后以您的设计思路为准。'}
     onChange={analysisMarkdown => change({ ...config, analysisMarkdown })} />
 }
 

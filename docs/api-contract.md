@@ -385,7 +385,7 @@ X-CSRF-Token: <session-token>
 
 | 配置字段 | 含义 |
 | --- | --- |
-| `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
+| `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本。留空时，效果预览、单元结论和发布脚本使用后台默认的经营情况分析思路（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后只使用作者的设计思路 |
 | `localParameters[]` | 单元版本内共用的固定筛选值。每项含 `localParameterId`、`name`、`type` 与非空有序数组 `values`。标识和名称分别在本单元内唯一。类型支持 `string`、`integer`、`decimal`、`boolean`、`date`、`timestamp`，小数使用十进制字符串。数据集通过标识引用，重命名保留绑定。调用请求的 `params` 仅接受原有的对外参数 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、可选的 `name`、`sourceId`、`tableId`、可选的 `filter` 和可选的 `apiInputFilters`。`name` 是数据集别名，最多 40 个字符且不留首尾空白，用于管理台和响应中的展示；留空时回退到结果表名称。别名不要求唯一，各项标识与作用范围只按 `datasetId` 识别。结果表须属于指定数据源，并校验当前授权 |
 | `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内只配置一组拼接绑定，可与 `apiInputFilters` 共用。历史 `unifiedParameterBindings` 对该位置的直接绑定可在统一参数页转换成拼接绑定）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如 `paracollections` 绑定「年」「科目」两个参数时下发为 `paracollections=2026,销售费用`。调用方省略这些参数时，只使用该位置的过滤值。两处均无取值时保留数据源默认值。数据库数据源的数据集填写此项返回配置错误 |
@@ -410,7 +410,7 @@ X-CSRF-Token: <session-token>
 | 配置字段 | 含义 |
 | --- | --- |
 | `name`、`description` | 名称和描述 |
-| `designMarkdown` | 可选的设计思路，最多 256 KiB 的 UTF-8 Markdown |
+| `designMarkdown` | 可选的设计思路，最多 256 KiB 的 UTF-8 Markdown。留空时，主题结论按后台默认的经营情况综合分析思路合成；填写后只使用作者的设计思路 |
 | `designAttachments[]` | 可选的附件列表，每项包含服务端分配的 `attachmentId`、文件名 `name` 和字节数 `size` |
 | `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
@@ -451,19 +451,19 @@ X-CSRF-Token: <session-token>
 
 草稿只写「所有指标」时，按可见数值列执行默认汇总。历史润色卡片已有的统计绑定仍可用于加工。显式写在草稿中的聚合方式优先。草稿效果预览在本次取样范围内分组，`sampleKind` 为 `grouped`，`groupResult` 含来源行数、参与分组的行数和分组数。已发布数据服务先合并所有授权数据页的分组再返回 `records[].data`，结论服务在 `conclusions[].evidence` 返回同一组指标。
 
-规则效果预览仍接受历史润色卡片中按字段推断且符合来源草稿约束的适用范围。润色结果与提交的草稿或数据集范围不匹配时，接口返回 HTTP 400，`error.field` 为 `/optimization`，`error.details.reason` 为 `STALE_RULE_OPTIMIZATION`。管理台会为当前草稿自动重新润色一次，各数据集共用这次结果。如果新结果仍然过期，管理台保留草稿并提示等待有效的润色结果。规则冲突仍按数据集提示。规则配置的预览响应提供结论、统计摘要和状态，分析单元的源数据预览继续返回授权行。
+规则效果预览仍接受历史润色卡片中按字段推断且符合来源草稿约束的适用范围。润色结果与提交的草稿或数据集范围不匹配时，接口返回 HTTP 400，`error.field` 为 `/optimization`，`error.details.reason` 为 `STALE_RULE_OPTIMIZATION`。管理台会为当前草稿自动重新润色一次，各数据集共用这次结果。如果新结果仍然过期，管理台改按原草稿预览。请求可带 `useDrafts: true` 且不带 `optimization`，表示作者不采用润色，按草稿原文预览和生成单元结论。润色结果含 `conflicts` 时，平台同样整体改按草稿原文执行，冲突只作为建议展示。规则配置的预览响应提供结论、统计摘要和状态，分析单元的源数据预览继续返回授权行。
 
 新建规则配置页另使用两个场景级接口，均需要当前场景编辑权限及有效的草稿修订。
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台另附各数据集的字段字典：编辑人有权读取和使用的已登记字段的业务名称、原名、类型及登记枚举值（每字段最多 30 个），没有枚举时附接口登记时记录的样本取值 `sampleValues`（非完整取值），API 数据集再附每次请求固定发送的接口输入及其参数名称。字典只来自登记元数据，不查询来源、不调用接口、不含数据行和字段标识；未登记、已停用或无授权的数据集标为不可核对，按草稿原文润色。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹，可选的 `fieldNotes:[{sourceRuleIds,datasetIds?,message}]` 列出找不到字段依据的用词、缺少字段支撑的口径或已由接口输入满足的条件。`fieldNotes` 仅为提示，不阻断预览和发布；`conflicts` 仍会阻断。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台另附各数据集的字段字典：编辑人有权读取和使用的已登记字段的业务名称、原名、类型及登记枚举值（每字段最多 30 个），没有枚举时附接口登记时记录的样本取值 `sampleValues`（非完整取值），API 数据集再附每次请求固定发送的接口输入及其参数名称。字典只来自登记元数据，不查询来源、不调用接口、不含数据行和字段标识；未登记、已停用或无授权的数据集标为不可核对，按草稿原文润色。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹，可选的 `fieldNotes:[{sourceRuleIds,datasetIds?,message}]` 列出找不到字段依据的用词、缺少字段支撑的口径或已由接口输入满足的条件。`fieldNotes` 与 `conflicts` 都仅为建议，不阻断保存、预览和发布；含冲突的结果不被采用，按草稿原文执行。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
 
-规则润色时，Agent 可按校验建议修订，也可确认当前结果。响应的可选字符串数组 `validationNotes` 记录交付时仍有的建议，在编辑器的「校验建议」中查看。缺少卡片的已启用草稿沿用原文和适用范围。同一条草稿可对应多个处理步骤。`conflicts` 记录需要业务确认的问题，并按来源草稿影响对应数据集的预览和发布。
+规则润色时，Agent 可按校验建议修订，也可确认当前结果。响应的可选字符串数组 `validationNotes` 记录交付时仍有的建议，在编辑器的「校验建议」中查看。缺少卡片的已启用草稿沿用原文和适用范围。同一条草稿可对应多个处理步骤。`conflicts` 记录需要业务确认的问题，仅作建议：含冲突的润色结果不被采用，预览和发布按草稿原文执行。保存草稿时，与当前草稿不匹配的过期润色结果会被移除，不再拒绝保存。发布规则配置只要求至少一条已启用且填写了内容的逻辑规则或样式规则，否则返回 HTTP 422 `INVALID_CONFIGURATION`；是否润色、是否采纳润色或是否做过效果预览都不影响发布。
 
 规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端先为每个数据集核对适用的逻辑和样式规则，在全部数据集完成加工后读取其结果，组织带有加工行证据的综合结论并复核权限。缺少润色规则或仅有来源样本时，不能生成综合结论。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
 

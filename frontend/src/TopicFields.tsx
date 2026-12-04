@@ -46,6 +46,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path }: EditP
       <small id={cacheHint}>分析单元设计、规则优化、主题思路和检索条件相同时，复用结果至当天 23:59:59（UTC+8）。</small>
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
+      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后以您的设计思路为准。"
       renderPreview={previewMarkdown} onChange={designMarkdown => change({ ...config, designMarkdown })}
       savedFiles={attachments.map(({ attachmentId, name, size }) => ({
         id: attachmentId, name, size, href: adminPath + path + '/attachments/' + encodeURIComponent(attachmentId),

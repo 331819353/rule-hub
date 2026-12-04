@@ -433,7 +433,13 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     JSON.stringify(sceneDatasets(unitDraft.data.config)) !== JSON.stringify(sceneDatasets(ruleConfig))
   useLayoutEffect(() => {ruleView.current=ruleConfig},[ruleConfig])
   const unitBindingSaved = bindingSelection === analysisUnitSelection(saved.config)
-  const publishable = canPublish && (!dirty || onlyPolishChanged) && (!ruleConfiguration || saved.draftRevision > 0)
+  // A rule configuration publishes once it has a rule to run: at least one
+  // enabled logic or style rule with an instruction. Polish and effect preview
+  // are advice and never gate publishing.
+  const hasEnabledRule = [...arrayValue<JsonObject>(saved.config?.agentLogicRules), ...arrayValue<JsonObject>(saved.config?.agentStyleRules)]
+    .some(rule => rule.enabled === true && textValue(rule.instruction).trim() !== '')
+  const publishable = canPublish && (!dirty || onlyPolishChanged) &&
+    (!ruleConfiguration || saved.draftRevision > 0 && hasEnabledRule)
   const checkUnitDraft = ruleConfiguration && useUnitDraft
   // The validator returns the exact released unit dependency. Pass it back on
   // confirmation so a publication in another tab cannot silently change it.
@@ -800,7 +806,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
         {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
       </Button>}
-      {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}>
+      {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}
+        tooltip={ruleConfiguration && !dirty && saved.draftRevision > 0 && !hasEnabledRule ? '请至少填写一条启用的逻辑规则或样式规则后再发布' : undefined}>
         <Rocket size={16} aria-hidden="true" />发布版本</Button>}
     </div>
   </div>
