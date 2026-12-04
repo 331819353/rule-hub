@@ -136,8 +136,8 @@ func TestDatasetAPIInputFilterFixedValueSplitsOnCommas(t *testing.T) {
 }
 
 // A dataset filter narrows rows; a unified parameter carries the caller's value. When
-// both name one position the request keeps both members, so the stored filter never
-// hides what the caller asked for.
+// both name one position the request sends the filter value and the caller's value as
+// one comma-separated list, so the stored filter never hides what the caller asked for.
 func TestDatasetAPIInputFilterJoinsUnifiedParameterOnTheSameInput(t *testing.T) {
 	s := &Server{}
 	rq := &request{tenant: &tenantState{ParameterAssets: map[string]parameterAsset{
@@ -154,8 +154,8 @@ func TestDatasetAPIInputFilterJoinsUnifiedParameterOnTheSameInput(t *testing.T) 
 		t.Fatal(err)
 	}
 	want := map[string]any{
-		"/area": []any{"west", "east"},
-		"/week": []any{"2026-W02", "2026-W03", "2026-W01"},
+		"/area": "east,west",
+		"/week": "2026-W01,2026-W02,2026-W03",
 	}
 	if !reflect.DeepEqual(merged.APIInputValues, want) {
 		t.Fatalf("shared inputs merged to %+v, want %+v", merged.APIInputValues, want)

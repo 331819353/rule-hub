@@ -1569,100 +1569,158 @@ func (s *Server) prepareDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	return binding, opts, appliedParams, err
 }
 
-// datasetQueryConfig builds a fresh request for the selected dataset. Joined
-// parameter values are resolved first so filters on the same path append to them.
+// datasetQueryConfig builds a fresh request for the selected dataset. One input
+// position is filled in this order: the dataset's own filter values, then the
+// caller's unified parameter values. A controllable parameter only names the
+// position the caller may fill; it adds no member of its own.
 func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID string, params map[string]any) (engine.Config, error) {
 	cfg.APIInputValues = maps.Clone(cfg.APIInputValues)
+	// Direct unified bindings already resolved for this request.
+	shared := maps.Clone(cfg.APIInputValues)
 	if len(cfg.APIParameterValues) > 0 {
 		values := make(map[string]any, len(params)+len(cfg.APIParameterValues))
 		maps.Copy(values, params)
 		maps.Copy(values, cfg.APIParameterValues)
 		params = values
 	}
-	if err := s.applyDatasetAPIInputParams(rq, &cfg, datasetID, params); err != nil {
+	caller, err := s.datasetAPIInputParamMembers(rq, &cfg, datasetID, params)
+	if err != nil {
 		return cfg, err
 	}
-	if err := s.mergeDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
+	if err := s.applyDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
 		return cfg, err
 	}
+	s.assembleAPIInputValues(&cfg, shared, caller)
 	return cfg, nil
 }
 
-// applyDatasetAPIInputParams sends one controllable input the values of the library
-// parameters attached to it. Several parameters are joined with commas into the one
-// value the input receives, in the order the author configured them.
-func (s *Server) applyDatasetAPIInputParams(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
+// assembleAPIInputValues composes each position from its filter values, the
+// caller's unified value and the values the controllable parameters supply. A
+// filter and a unified value on one position are concatenated rather than one
+// replacing the other, in that order.
+func (s *Server) assembleAPIInputValues(cfg *engine.Config, shared map[string]any, caller map[string][]any) {
+	if len(shared) == 0 && len(caller) == 0 && len(cfg.APIInputValues) == 0 {
+		return
+	}
+	filtered := make(map[string]any, len(cfg.APIInputValues))
+	for path, value := range cfg.APIInputValues {
+		if existing, taken := shared[path]; taken && reflect.DeepEqual(existing, value) {
+			continue
+		}
+		filtered[path] = value
+	}
+	for path := range shared {
+		if _, ok := filtered[path]; !ok {
+			filtered[path] = nil
+		}
+	}
+	for path := range caller {
+		if _, ok := filtered[path]; !ok {
+			filtered[path] = nil
+		}
+	}
+	for path := range filtered {
+		unified, hasUnified := shared[path]
+		// A structured value already describes the whole position.
+		if hasUnified && !requestInputList(unified) {
+			cfg.APIInputValues[path] = unified
+			continue
+		}
+		members := []any{}
+		if value, ok := filtered[path]; ok && value != nil {
+			members = append(members, inputMembers(value)...)
+		}
+		if hasUnified {
+			members = append(members, inputMembers(unified)...)
+		}
+		members = appendUniqueMembers(members, caller[path])
+		if len(members) == 0 {
+			delete(cfg.APIInputValues, path)
+			continue
+		}
+		concatenated := hasUnified || len(caller[path]) > 0
+		if cfg.APIInputValues == nil {
+			cfg.APIInputValues = make(map[string]any, len(filtered))
+		}
+		cfg.APIInputValues[path] = apiInputValue(members, concatenated)
+	}
+}
+
+// appendUniqueMembers appends the controllable values after the existing members,
+// skipping a value that is already there so a position never repeats a caller value.
+func appendUniqueMembers(members []any, extra []any) []any {
+	seen := make(map[string]bool, len(members)+len(extra))
+	for _, member := range members {
+		seen[fmt.Sprint(member)] = true
+	}
+	for _, member := range extra {
+		key := fmt.Sprint(member)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		members = append(members, member)
+	}
+	return members
+}
+
+// apiInputValue sends several members as the single comma-separated value a
+// position reads once the caller contributes to it, and keeps the established
+// array form for multi-value filters alone. Structured members keep their type.
+func apiInputValue(members []any, concatenated bool) any {
+	if len(members) == 1 {
+		return members[0]
+	}
+	if concatenated {
+		texts := make([]string, 0, len(members))
+		for _, member := range members {
+			if !requestInputList(member) {
+				return members
+			}
+			texts = append(texts, fmt.Sprint(member))
+		}
+		return strings.Join(texts, ",")
+	}
+	return members
+}
+
+// datasetAPIInputParamMembers resolves the values the controllable parameters send to
+// each position, in the order the author configured them. A range contributes its
+// JSON text so the joined value keeps exact endpoints.
+func (s *Server) datasetAPIInputParamMembers(rq *request, cfg *engine.Config, datasetID string, params map[string]any) (map[string][]any, error) {
 	if datasetID == "" && len(cfg.Datasets) > 0 {
 		datasetID = cfg.Datasets[0].DatasetID
 	}
 	dataset, ok := datasetByID(*cfg, datasetID)
 	if !ok || len(dataset.APIInputParams) == 0 {
-		return nil
+		return nil, nil
 	}
-	values := make(map[string]any, len(dataset.APIInputParams))
+	resolved := make(map[string][]any, len(dataset.APIInputParams))
 	for _, param := range dataset.APIInputParams {
-		members := make([]string, 0, len(param.ParameterIDs))
 		for _, id := range param.ParameterIDs {
 			asset, exists := rq.tenant.ParameterAssets[id]
 			if !exists {
-				return badConfig("/config/datasets", "数据集可控参数引用的参数已不可用，请重新选择")
+				return nil, badConfig("/config/datasets", "数据集可控参数引用的参数已不可用，请重新选择")
 			}
-			resolved, present := params[asset.Code]
-			if !present || resolved == nil {
+			value, present := params[asset.Code]
+			if !present || value == nil {
 				continue
 			}
-			// A range contributes one JSON object in the joined string. Preserve
-			// its wire types, including exact decimal endpoints and exclusivity.
-			if bounds, ok := resolved.(searchRange); ok {
+			if bounds, ok := value.(searchRange); ok {
 				encoded, err := json.Marshal((topicSearchParameter{Type: asset.Type}).apiInputValue(bounds))
 				if err != nil {
-					return invalid("无法将区间参数写入 API 入参", "params."+asset.Code)
+					return nil, invalid("无法将区间参数写入 API 入参", "params."+asset.Code)
 				}
-				resolved = string(encoded)
+				value = string(encoded)
 			}
-			for _, member := range parameterValueMembers(resolved) {
+			for _, member := range parameterValueMembers(value) {
 				if member = strings.TrimSpace(member); member != "" {
-					members = append(members, member)
+					resolved[param.Input] = append(resolved[param.Input], member)
 				}
 			}
 		}
-		if len(members) == 0 {
-			continue
-		}
-		values[param.Input] = strings.Join(members, ",")
 	}
-	if len(values) == 0 {
-		return nil
-	}
-	if cfg.APIInputValues == nil {
-		cfg.APIInputValues = make(map[string]any, len(values))
-	}
-	for path, joined := range values {
-		// A unified parameter can bind the same position to carry the caller's
-		// value. Both sources describe one upstream input, so this dataset's
-		// controllable binding appends its members instead of replacing them.
-		if existing, taken := cfg.APIInputValues[path]; taken {
-			cfg.APIInputValues[path] = concatAPIInputValue(existing, joined)
-			continue
-		}
-		cfg.APIInputValues[path] = joined
-	}
-	return nil
-}
-
-// concatAPIInputValue appends the dataset's members to the value a unified
-// parameter already sends for the same position. A structured value (range or
-// nested document) keeps its typed form because a comma list cannot carry it.
-func concatAPIInputValue(existing, joined any) any {
-	if !requestInputList(existing) {
-		return existing
-	}
-	if list, ok := existing.([]any); ok {
-		return append(slices.Clone(list), joined)
-	}
-	// The position reads one comma-joined value, so both contributions merge
-	// into the same text in the order the caller's value then the binding supply it.
-	return fmt.Sprint(existing) + "," + fmt.Sprint(joined)
+	return resolved, nil
 }
 
 // parameterValueMembers flattens a resolved parameter value into the text members a
@@ -1682,35 +1740,6 @@ func parameterValueMembers(value any) []string {
 	default:
 		return []string{fmt.Sprint(typed)}
 	}
-}
-
-// mergeDatasetAPIInputFilters keeps the two responsibilities apart on the wire. A
-// dataset's input filter narrows which rows a request reads; a unified parameter
-// carries the caller's value through. When both name one position the request sends
-// both members, so the caller's value is never replaced by the stored filter.
-func (s *Server) mergeDatasetAPIInputFilters(rq *request, cfg *engine.Config, datasetID string, params map[string]any) error {
-	unified := make(map[string]any, len(cfg.APIInputValues))
-	maps.Copy(unified, cfg.APIInputValues)
-	if err := s.applyDatasetAPIInputFilters(rq, cfg, datasetID, params); err != nil {
-		return err
-	}
-	for path, filtered := range cfg.APIInputValues {
-		shared, both := unified[path]
-		if !both || reflect.DeepEqual(shared, filtered) {
-			continue
-		}
-		cfg.APIInputValues[path] = joinAPIInputValues(shared, filtered)
-	}
-	return nil
-}
-
-// joinAPIInputValues sends both members for one position. A structured unified value
-// cannot be repeated, so it stays as the caller supplied it.
-func joinAPIInputValues(unified, filtered any) any {
-	if !requestInputList(filtered) || !requestInputList(unified) {
-		return unified
-	}
-	return append(inputMembers(unified), inputMembers(filtered)...)
 }
 
 func requestInputList(value any) bool {

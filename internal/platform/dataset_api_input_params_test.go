@@ -30,10 +30,11 @@ func TestDatasetAPIInputParamsJoinValuesInConfiguredOrder(t *testing.T) {
 		{Input: "/area", ParameterIDs: []string{"param_area", "param_year"}},
 	})
 	params := map[string]any{"year": "2026", "area": "华东"}
-	if err := server.applyDatasetAPIInputParams(rq, &cfg, "daily", params); err != nil {
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", params)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.APIInputValues["/area"]; got != "华东,2026" {
+	if got := resolved.APIInputValues["/area"]; got != "华东,2026" {
 		t.Fatalf("joined value = %#v, want 华东,2026", got)
 	}
 }
@@ -47,13 +48,14 @@ func TestDatasetAPIInputParamsSkipAbsentParameters(t *testing.T) {
 		{Input: "/area", ParameterIDs: []string{"param_area", "param_year"}},
 		{Input: "/year", ParameterIDs: []string{"param_year"}},
 	})
-	if err := server.applyDatasetAPIInputParams(rq, &cfg, "daily", map[string]any{"area": "华东"}); err != nil {
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", map[string]any{"area": "华东"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.APIInputValues["/area"]; got != "华东" {
+	if got := resolved.APIInputValues["/area"]; got != "华东" {
 		t.Fatalf("absent parameter left %#v, want 华东", got)
 	}
-	if _, present := cfg.APIInputValues["/year"]; present {
+	if _, present := resolved.APIInputValues["/year"]; present {
 		t.Fatal("an input without any supplied parameter must not be sent")
 	}
 }
@@ -66,10 +68,11 @@ func TestDatasetAPIInputParamsFlattenListValues(t *testing.T) {
 		{Input: "/area", ParameterIDs: []string{"param_area", "param_year"}},
 	})
 	params := map[string]any{"area": []any{"华东", "华北"}, "year": "2026"}
-	if err := server.applyDatasetAPIInputParams(rq, &cfg, "daily", params); err != nil {
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", params)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.APIInputValues["/area"]; got != "华东,华北,2026" {
+	if got := resolved.APIInputValues["/area"]; got != "华东,华北,2026" {
 		t.Fatalf("flattened value = %#v, want 华东,华北,2026", got)
 	}
 }
@@ -95,7 +98,7 @@ func TestDatasetAPIInputParamsReportUnavailableParameter(t *testing.T) {
 	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
 		{Input: "/area", ParameterIDs: []string{"param_missing"}},
 	})
-	err := server.applyDatasetAPIInputParams(rq, &cfg, "daily", map[string]any{"area": "华东"})
+	_, err := server.datasetQueryConfig(rq, cfg, "daily", map[string]any{"area": "华东"})
 	if err == nil || asProblem(err).Message == "" {
 		t.Fatalf("a missing parameter must be reported, got %v", err)
 	}
@@ -166,8 +169,8 @@ func TestDatasetAPIInputParamsMergeUnifiedControllableAndFilter(t *testing.T) {
 		Values: []engine.DatasetAPIInputValue{{Fixed: "east"}}}}
 	cfg.APIInputValues = map[string]any{"/paracollections": "FY26"}
 	resolved, err := s.datasetQueryConfig(rq, cfg, "daily", map[string]any{"year": "2026"})
-	if got := resolved.APIInputValues["/paracollections"]; err != nil || !reflect.DeepEqual(got, []any{"FY26,2026", "east"}) {
-		t.Fatalf("merged input = %#v (%v), want [FY26,2026 east]", got, err)
+	if got := resolved.APIInputValues["/paracollections"]; err != nil || got != "east,FY26,2026" {
+		t.Fatalf("merged input = %#v (%v), want east,FY26,2026", got, err)
 	}
 }
 
@@ -191,7 +194,7 @@ func TestDatasetAPIInputParamsShareFiltersAndAssetsAcrossDatasets(t *testing.T) 
 	cfg.APIInputValues = map[string]any{"/other": "keep"}
 	for i, fixed := range []string{"east", "west"} {
 		resolved, err := s.datasetQueryConfig(rq, cfg, cfg.Datasets[i].DatasetID, nil)
-		want := []any{"north", fixed, "2026"}
+		want := fixed + ",2026,north"
 		if err != nil || !reflect.DeepEqual(resolved.APIInputValues["/area"], want) {
 			t.Fatalf("dataset %d, got %v (%v), want %v", i, resolved.APIInputValues, err, want)
 		}
