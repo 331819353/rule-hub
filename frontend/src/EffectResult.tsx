@@ -142,6 +142,11 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
     return () => controller.abort()
   }, [path, csrf, input, readyIDs, allReady, explicitDatasets, onStaleOptimization])
 
+  // Only datasets that need the author's attention are listed; per-dataset
+  // processing counts are not shown because the preview outputs one combined conclusion.
+  const issues = datasets.map(dataset => ({ ...dataset, result: results[dataset.id] })).filter(({ status, result }) =>
+    status === 'unconfigured' || (result && ('error' in result || !!result.data.capabilityGaps?.length)))
+
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
     {running ? <PiAgentActivity pages={pages} running task="效果预览" /> : pages.length > 0 &&
       <details className="rule-flow-disclosure">
@@ -154,40 +159,15 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
         : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
         : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
     </section>}
-    <section aria-label="数据集加工情况">
-      <h3>数据集加工情况</h3>
-      <ul className="dataset-processing">{datasets.map(({ id, name, status }) => {
-        const result = results[id]
-        return <li key={id}>
-          <strong>{name}</strong>
-          {status === 'unconfigured' ? <span className="muted">还没有配置结果表</span>
-            : !result ? <Loading label="正在加工" />
-            : 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="此数据集未能加工，未参与综合结论。" />
-            : <><DatasetProcessing data={result.data} /><RuleDiagnostics items={result.data.capabilityGaps} /></>}
-        </li>
-      })}</ul>
-    </section>
+    {issues.length > 0 && <section aria-label="数据集问题">
+      <ul className="dataset-processing">{issues.map(({ id, name, status, result }) => <li key={id}>
+        <strong>{name}</strong>
+        {status === 'unconfigured' ? <span className="muted">还没有配置结果表</span>
+          : result && 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="此数据集未能加工，未参与综合结论。" />
+          : <RuleDiagnostics items={result?.data.capabilityGaps} />}
+      </li>)}</ul>
+    </section>}
   </div>
-}
-
-/**
- * DatasetProcessing summarizes how one dataset was processed for the combined
- * conclusion: how many sample rows were read, kept or grouped. The rule
- * configuration writes a single conclusion over all datasets, so no
- * per-dataset conclusion is shown here.
- */
-function DatasetProcessing({ data }: { data: PreviewResponse }) {
-  const source = data.sourceRowCount ?? data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount
-  return <span className="preview-summary" role="status">
-    {!source ? <span>当前参数下没有匹配数据</span> : <>
-      <span>{source} 条样本</span>
-      {data.rowResult && <span>保留 {data.rowResult.resultRowCount} 条</span>}
-      {data.groupResult && <span>{data.groupResult.groupCount} 个分组</span>}
-      {!data.rowResult && !data.groupResult && data.sampleKind === 'processed' && <span>加工后 {data.sampleCount} 条</span>}
-    </>}
-    {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
-    {data.truncated && <Badge>还有样本</Badge>}
-  </span>
 }
 
 function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = true }: {
