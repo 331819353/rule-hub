@@ -30,8 +30,10 @@ type topicUnitConclusion struct {
 	Status      string                 `json:"status"`
 	Notes       []string               `json:"notes,omitempty"`
 	Report      *topicConclusionReport `json:"conclusion,omitempty"`
-	design      string
-	inputs      []conclusionDatasetInput
+	// Failures lists datasets left out of this unit, with the reason.
+	Failures []datasetFailure `json:"failedDatasets,omitempty"`
+	design   string
+	inputs   []conclusionDatasetInput
 }
 
 // topicSynthesisUnit is the wire form sent to the Pi topic-synthesis operation.

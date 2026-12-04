@@ -606,7 +606,18 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			artifact, proof, err := s.topicDatasetArtifact(rq, started, topic, unit, version, cfg, dataset, params, topicSampleLimit, unitDesign)
 			timing.query += time.Since(queryStarted)
 			if err != nil {
-				return nil, 0, sectionError(err, unit.Code, false)
+				if !degradableDatasetError(ctx, err) {
+					return nil, 0, sectionError(err, unit.Code, false)
+				}
+				// One unreachable source, stale registration or failed script only
+				// removes this dataset; the unit and topic continue without it.
+				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
+				failure := newDatasetFailure(dataset.DatasetID, effectDatasetName(dataset, binding.Table.Name, i), err)
+				outcome.Failures = append(outcome.Failures, failure)
+				outcome.Notes = append(outcome.Notes, failure.note())
+				notices = append(notices, unit.Title+" · "+failure.note())
+				completeInputs, unitComplete = false, false
+				continue
 			}
 			samples = append(samples, proof)
 			timing.datasets++
@@ -638,6 +649,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		unitInputs = appendJointResults(unitInputs, joint)
 		outcome.inputs = unitInputs
 		outcome.Status = unitStatusFor(unitInputs, unitComplete)
+		if len(outcome.Failures) > 0 && len(unitInputs) == 0 {
+			// Nothing of this unit could be read: failed, not merely missing data.
+			outcome.Status = unitStatusFailed
+		}
 		unitOutcomes = append(unitOutcomes, outcome)
 	}
 	if err := rq.tx.Commit(ctx); err != nil {

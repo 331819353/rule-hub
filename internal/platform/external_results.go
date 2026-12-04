@@ -181,6 +181,12 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	sections := []body{}
 	var sectionInputs [][]conclusionDatasetInput
+	// Per-section design and the datasets left out of it. Only the conclusion
+	// output degrades: data and rule outputs still return all datasets or fail.
+	var sectionDesigns []string
+	var sectionFailures [][]datasetFailure
+	var firstFailure error
+	degraded := false
 	tableSkills := []string{}
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
@@ -215,21 +221,41 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		results := []body{}
 		combined := map[string]*combinedGroup{}
 		var unitInputs []conclusionDatasetInput
+		var failures []datasetFailure
 		for datasetIndex, dataset := range datasets {
 			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
 				continue
 			}
-			script := rule.RulePackage.script(dataset.DatasetID)
-			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
-			if script == nil && rule.RulePackage.legacyBudget() || script != nil && script.legacyBudget() {
-				return nil, sectionError(republishRequired(), entry.Code, true)
-			}
-			if i < 0 || script == nil {
-				return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "数据集缺少已发布脚本或公开字段", ""), entry.Code, true)
-			}
 			datasetConfig, _ := scene.ForDataset(dataset.DatasetID)
 			binding, _ := s.resolveTable(rq.tenant, datasetConfig.DataScope.TableID)
 			name := effectDatasetName(dataset, binding.Table.Name, datasetIndex)
+			// skip records a dataset-confined failure of the conclusion output and
+			// reports whether the section may continue without this dataset.
+			skip := func(err error) bool {
+				if output != outputConclusions || !degradableDatasetError(ctx, err) {
+					return false
+				}
+				failures = append(failures, newDatasetFailure(dataset.DatasetID, name, err))
+				if firstFailure == nil {
+					firstFailure = sectionError(err, entry.Code, true)
+				}
+				return true
+			}
+			script := rule.RulePackage.script(dataset.DatasetID)
+			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
+			if script == nil && rule.RulePackage.legacyBudget() || script != nil && script.legacyBudget() {
+				if skip(republishRequired()) {
+					continue
+				}
+				return nil, sectionError(republishRequired(), entry.Code, true)
+			}
+			if i < 0 || script == nil {
+				unavailable := issue(409, "RULE_PACKAGE_UNAVAILABLE", "数据集缺少已发布脚本或公开字段", "")
+				if skip(unavailable) {
+					continue
+				}
+				return nil, sectionError(unavailable, entry.Code, true)
+			}
 			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "data-services", entry.Code)), datasetConfig.Parameters())
 			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, params, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
 			if err != nil {
@@ -238,6 +264,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			snapshot, proof, err := s.publishedDatasetSnapshot(rq, now, caller, ruleRef, datasetConfig, binding, name, declared[i],
 				*script, rulePreviewScope(scene, dataset.DatasetID), applied)
 			if err != nil {
+				if skip(err) {
+					continue
+				}
 				return nil, sectionError(err, entry.Code, true)
 			}
 			result := snapshot.output(output)
@@ -267,11 +296,17 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 		unitInputs = appendJointResults(unitInputs, combined)
 		sectionInputs = append(sectionInputs, unitInputs)
-		if len(results) == 0 {
+		sectionDesigns = append(sectionDesigns, rulePreviewAnalysis(scene, rule.Config))
+		sectionFailures = append(sectionFailures, failures)
+		if len(results) == 0 && len(failures) == 0 {
 			return nil, missing()
 		}
 		section := body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "ruleVersion": rule.Version,
 			"contract": rule.RulePackage.Contract, "datasets": results}
+		if len(failures) > 0 {
+			section["failedDatasets"] = failures
+			degraded = true
+		}
 		if output != "" {
 			section["analysisUnitVersion"] = scene.AnalysisUnitVersion
 		}
@@ -279,6 +314,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 	if len(sections) == 0 {
 		return nil, missing()
+	}
+	if len(proofs) == 0 && firstFailure != nil {
+		// No dataset of any section could be read: report the cause, not an
+		// empty conclusion.
+		return nil, firstFailure
 	}
 	skills := tableSkills
 	var report *topicConclusionReport
@@ -290,7 +330,13 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		units := make([]topicUnitConclusion, len(sectionInputs))
 		for i, inputs := range sectionInputs {
 			units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
-				Status: unitStatusFor(inputs, true), design: inputs[0].Design, inputs: inputs}
+				Status: unitStatusFor(inputs, len(sectionFailures[i]) == 0), design: sectionDesigns[i], inputs: inputs, Failures: sectionFailures[i]}
+			for _, failure := range sectionFailures[i] {
+				units[i].Notes = append(units[i].Notes, failure.note())
+			}
+			if len(sectionFailures[i]) > 0 && len(inputs) == 0 {
+				units[i].Status = unitStatusFailed
+			}
 		}
 		reportErr = s.writeUnitConclusions(ctx, units)
 		for i, unit := range units {
@@ -319,13 +365,17 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 	data := processedTopicResult[body]{QueriedAt: now, SourceRowCount: sourceRows, Sections: sections, Skills: skills, TopicConclusion: report}
 	result := data.response(v.Version, topicVersion.Version, topicCode, output)
+	if degraded {
+		// Some datasets were left out; the conclusions say so and are not cached.
+		result["complete"] = false
+	}
 	if reportErr != nil {
 		result["topicConclusionStatus"] = "unavailable"
 		fallback = body{"mode": "processed-data", "message": "数据集已完成加工，综合结论暂未生成。"}
 	}
 	if fallback != nil {
 		result["fallback"] = fallback
-	} else {
+	} else if !degraded {
 		cache.write(rq, data)
 	}
 	return result, nil
