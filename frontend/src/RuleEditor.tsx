@@ -1,6 +1,7 @@
 import { Trash2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
+import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
 
 export const operationNames: Record<string, string> = {
@@ -17,7 +18,8 @@ export function operators(field?: Field) {
   return ['eq', 'neq', ...(ordered ? ['gt', 'gte', 'lt', 'lte'] : []), ...common, 'in', 'notIn']
 }
 
-function TypedValue({ label, type, value, change, readOnly, choices }: {
+// Use the field's wire type when editing a literal or a unit-local parameter value.
+export function TypedValue({ label, type, value, change, readOnly, choices }: {
   label: string; type: string; value: unknown; change: (value: unknown) => void; readOnly: boolean; choices?: unknown[]
 }) {
   if (choices?.length || type === 'boolean') {
@@ -48,6 +50,7 @@ type ConditionContext = {
   bindings: JsonObject[]
   readOnly: boolean
   allowParameter?: boolean
+  localParameters?: SceneLocalParameter[]
   loadFieldValues?: FieldValueLoader
 }
 type ConditionProps = ConditionContext & { value: unknown; connectorType?: string; change: (value: JsonObject | undefined) => void }
@@ -110,7 +113,7 @@ function sqlLiteral(value: unknown, type?: string, connectorType?: string): stri
   }
 }
 
-function ConditionPreview({ value, fields, bindings, connectorType }: Pick<ConditionProps, 'value' | 'fields' | 'bindings' | 'connectorType'>) {
+function ConditionPreview({ value, fields, bindings, localParameters, connectorType }: Pick<ConditionProps, 'value' | 'fields' | 'bindings' | 'localParameters' | 'connectorType'>) {
   const fieldsById = new Map(fields.map(field => [field.fieldId, field]))
   const quote = connectorType === 'mysql' || connectorType === 'starrocks' ? '`' : '"'
   let incomplete = false
@@ -140,8 +143,10 @@ function ConditionPreview({ value, fields, bindings, connectorType }: Pick<Condi
     if (!Object.hasOwn(sqlOperators, operator)) return left + ' ' + pending()
     const prefix = left + ' ' + sqlOperators[operator]
     if (emptyOperator(operator)) return prefix
+    // Render the values from the current draft, including an edit made on another card.
+    const local = localParameters?.find(parameter => parameter.localParameterId === condition.localParameterId && parameter.type === field?.type)
     if (membershipOperator(operator)) {
-      const values = arrayValue<unknown>(condition.value).map(item => sqlLiteral(item, field?.type, connectorType) ?? pending())
+      const values = (local?.values ?? arrayValue<unknown>(condition.value)).map(item => sqlLiteral(item, field?.type, connectorType) ?? pending())
       return prefix + ' (' + (values.length ? values.join(', ') : pending()) + ')'
     }
     if (typeof condition.rightFieldId === 'string') return prefix + ' ' + identifier(fieldsById.get(condition.rightFieldId))
@@ -150,7 +155,8 @@ function ConditionPreview({ value, fields, bindings, connectorType }: Pick<Condi
       const bound = parameter && bindings.some(binding => binding.name === parameter && binding.fieldId === field?.fieldId)
       return prefix + ' ' + (bound ? ':' + parameter : pending())
     }
-    return prefix + ' ' + (sqlLiteral(condition.value, field?.type, connectorType) ?? pending())
+    const literal = condition.localParameterId ? local?.values.length === 1 ? local.values[0] : undefined : condition.value
+    return prefix + ' ' + (sqlLiteral(literal, field?.type, connectorType) ?? pending())
   }
 
   const statement = 'WHERE ' + expression(objectValue(value), 0)
@@ -181,7 +187,7 @@ export function ConditionEditor({ value, change, connectorType, ...context }: Co
       changeMode={next => change({ [next]: rows })} />
     {!rows.length && (context.readOnly || !context.fields.length) && <p className="condition-empty muted">{context.readOnly
       ? '没有已配置的筛选条件。' : '选择包含字段的结果表后可添加筛选条件。'}</p>}
-    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} connectorType={connectorType} />}
+    {value != null && <ConditionPreview value={value} fields={context.fields} bindings={context.bindings} localParameters={context.localParameters} connectorType={connectorType} />}
   </section>
 }
 
@@ -293,7 +299,7 @@ function candidateLabel(value: unknown) {
   return value === '' ? '空字符串' : String(value)
 }
 
-function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParameter = false, loadFieldValues }: ConditionContext & {
+function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParameter = false, localParameters, loadFieldValues }: ConditionContext & {
   config: JsonObject; change: (value: JsonObject) => void
 }) {
   const field = fields.find(candidate => candidate.fieldId === config.fieldId)
@@ -304,8 +310,10 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   const bindingChoices = allowParameter && !membership ? bindings.filter(binding => binding.fieldId === config.fieldId) : []
   const rightField = typeof config.rightFieldId === 'string'
   const hasParameter = typeof config.parameter === 'string'
+  const hasLocal = typeof config.localParameterId === 'string'
+  const localChoices = localParameters?.filter(parameter => parameter.type === field?.type && (membership || parameter.values.length === 1)) ?? []
   const valueSource: ValueSource = config.valueSource === 'fieldValue' ? 'fieldValue' : 'fixedValue'
-  const valueMode = rightField ? 'field' : hasParameter ? 'parameter' : valueSource
+  const valueMode = hasLocal ? 'local' : rightField ? 'field' : hasParameter ? 'parameter' : valueSource
   const candidate = valueMode === 'fieldValue'
   const fieldValues = useFieldValues(field, takesValue && candidate && !readOnly, loadFieldValues)
   const list = arrayValue<unknown>(config.value)
@@ -315,6 +323,7 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   function changeOperator(next: string) {
     const condition = { ...base, operator: next }
     if (!next || emptyOperator(next)) return change(condition)
+    if (hasLocal) return change({ ...condition, localParameterId: config.localParameterId })
     if (!membershipOperator(next) && rightField) return change({ ...condition, rightFieldId: config.rightFieldId })
     if (!membershipOperator(next) && hasParameter) return change({ ...condition, parameter: config.parameter })
     const previous = config.value
@@ -327,6 +336,7 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   function changeMode(next: string) {
     if (next === 'field') return change({ ...base, rightFieldId: '' })
     if (next === 'parameter') return change({ ...base, parameter: textValue(bindingChoices[0]?.name) })
+    if (next === 'local') return change({ ...base, localParameterId: localChoices[0]?.localParameterId ?? '' })
     change({ ...base, value: config.value, valueSource: next })
   }
 
@@ -343,6 +353,14 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   let comparison: ReactNode
   if (takesValue && !field) {
     comparison = <Select label="比较值" disabled><option>请先选择筛选字段</option></Select>
+  } else if (takesValue && hasLocal) {
+    comparison = <Select label="比较用的局部参数" value={textValue(config.localParameterId)} disabled={readOnly}
+      onChange={event => change({ ...base, localParameterId: event.target.value })}>
+      <option value="">请选择</option>
+      {!!config.localParameterId && !localChoices.some(parameter => parameter.localParameterId === config.localParameterId) &&
+        <option value={textValue(config.localParameterId)}>当前参数不适用于此比较</option>}
+      {localChoices.map(parameter => <option key={parameter.localParameterId} value={parameter.localParameterId}>{localParameterLabel(parameter)}</option>)}
+    </Select>
   } else if (takesValue && rightField) {
     comparison = <FieldSelect label="比较字段" value={textValue(config.rightFieldId)} fields={comparisonFields} readOnly={readOnly}
       change={rightFieldId => change({ ...base, rightFieldId })} />
@@ -373,10 +391,11 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
         <option value="fixedValue">固定值</option>
         <option value="field" disabled={membership || (!comparisonFields.length && !rightField)}>字段</option>
         {(bindingChoices.length > 0 || hasParameter) && <option value="parameter">已绑定参数</option>}
+        {(localChoices.length > 0 || hasLocal) && <option value="local">局部参数</option>}
       </Select>}
       {comparison}
     </div>
-    {takesValue && field && !rightField && !hasParameter && <>
+    {takesValue && field && !rightField && !hasParameter && !hasLocal && <>
       {candidate && !readOnly && <>
         {fieldValues.loading && <Loading label="正在读取字段值" />}
         <ErrorNotice error={fieldValues.error} retry={fieldValues.retry} />
@@ -459,7 +478,7 @@ export function ColumnEditor({ value, fields, change, readOnly }: {
   </div>
 }
 
-const dataTypes = [['string','文本'],['integer','整数'],['decimal','小数'],['boolean','布尔值'],['date','日期'],['timestamp','时间戳'],['stringList','标签列表']]
+export const dataTypes = [['string','文本'],['integer','整数'],['decimal','小数'],['boolean','布尔值'],['date','日期'],['timestamp','时间戳'],['stringList','标签列表']]
 export function ParameterEditor({ value, fields, scopeKey, change, readOnly }: {
   value: unknown; fields?: Field[]; scopeKey?: 'sceneCodes' | 'sectionCodes'; change: (value: JsonObject[]) => void; readOnly: boolean
 }) {

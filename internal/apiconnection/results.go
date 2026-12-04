@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -97,7 +100,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
+		data, err := p.readPageWithRetry(ctx, cfg, credentials, target, remaining)
 		if err != nil {
 			return err
 		}
@@ -161,6 +164,42 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	return ErrResultLimit
 }
 
+// readPageWithRetry reissues only idempotent reads on the same cursor before any
+// rows are delivered. Authentication, schema and pagination failures are terminal.
+func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
+		if err == nil || attempt >= 2 || ctx.Err() != nil {
+			return data, err
+		}
+		var status *resultHTTPStatus
+		wait := time.Duration(100<<attempt) * time.Millisecond
+		if errors.As(err, &status) {
+			switch status.code {
+			case 408, 429, 500, 502, 503, 504:
+			default:
+				return nil, err
+			}
+			if seconds, e := strconv.ParseUint(status.retryAfter, 10, 31); e == nil {
+				wait = max(wait, time.Duration(seconds)*time.Second)
+			} else if at, e := http.ParseTime(status.retryAfter); e == nil {
+				wait = max(wait, time.Until(at))
+			}
+			if wait > 5*time.Second {
+				return nil, err
+			}
+		} else if !errors.Is(err, ErrConnectionFailed) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// readResultPage buffers one response so a truncated transport can be retried atomically.
 func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
 	resp, err := p.get(ctx, cfg, credentials, target)
 	if err != nil {
@@ -175,7 +214,7 @@ func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Cre
 		return nil, ErrResultLimit
 	}
 	if err != nil {
-		return nil, ErrResponseInvalid
+		return nil, ErrConnectionFailed
 	}
 	return data, nil
 }

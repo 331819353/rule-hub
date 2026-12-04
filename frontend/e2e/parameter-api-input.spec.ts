@@ -45,10 +45,12 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
     const created = await post(admin + '/parameter-assets', { code, name, type, description: name + '查询条件' })
     assets[code] = created.parameterId
   }
+  // This declaration will receive its binding through the dataset's API input.
+  const subject = { parameterId: assets.subject, bindings: [] }
   const { code } = await post(admin + '/scenes', { config: {
     name: '可控参数布局回归',
     datasets: [{ datasetId: 'api', sourceId, tableId }],
-    unifiedParameterBindings: [],
+    unifiedParameterBindings: [subject],
   } })
 
   // Older table metadata can omit the connector type and list fewer inputs than the saved connection.
@@ -61,6 +63,7 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await page.goto('/workspaces/' + contentScope + '/scenes/' + code + '?tab=parameters')
   const card = dataset(page, /数据集 1/)
   await expect(card.getByText('此数据集尚未添加可控参数。', { exact: true })).toBeVisible()
+  await expect(card.getByText('0 个可控参数', { exact: true })).toBeVisible()
   // Every fixed query parameter is selectable, including the nested ones and the ones
   // the result table does not report.
   await card.getByRole('button', { name: '添加可控参数' }).click()
@@ -131,11 +134,13 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
   await page.reload()
   await expect(row.getByRole('listitem').locator('span:first-child')).toHaveText(['年（year）', '科目（subject）', '季度（quarter）'])
+  await expect(card.getByText('1 个可控参数', { exact: true })).toBeVisible()
+  await expect(page.getByText('部分统一参数尚未关联任何数据集。', { exact: true })).toHaveCount(0)
   const { data: saved } = await (await page.request.get(admin + '/scenes/' + code)).json()
   expect(saved.config.datasets[0].apiInputParams).toEqual([
     { input: '/area', parameterIds: [assets.year, assets.subject, assets.quarter] },
   ])
-  expect(saved.config.unifiedParameterBindings ?? []).toEqual([])
+  expect(saved.config.unifiedParameterBindings).toEqual([subject])
 
   // Removing one parameter keeps the other on the same input.
   await card.getByRole('button', { name: /移除统一参数 年（year）/ }).click()

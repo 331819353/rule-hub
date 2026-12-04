@@ -122,7 +122,7 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
   expect(error.message).toContain('stock_location')
   expect(calculated).toMatchObject({ sampleCount: 4, sampleKind: 'processed',
     rowResult: { sourceRowCount: 4, resultRowCount: 4, droppedRowCount: 0 } })
-  expect(unprocessed).toMatchObject({ sampleCount: 4, sampleKind: 'source', preview: null, fallback: { mode: 'sample-only' } })
+  expect(unprocessed).toMatchObject({ sampleCount: 4, sampleKind: 'processed', preview: null })
   expect(noRows).toMatchObject({ sampleCount: 0, preview: null })
   expect(allDropped).toMatchObject({ sampleCount: 0, rowResult: { sourceRowCount: 4, resultRowCount: 0, droppedRowCount: 4 } })
   const card = page.locator('.rule-flow-preview')
@@ -153,7 +153,7 @@ test('规则效果的数据与结论使用同一份样本，保留预算、空�
   }
   await expect(inventory.getByText(summary, { exact: true })).toBeHidden()
   await expect(sample.getByRole('table').getByRole('row')).toHaveCount(5)
-  await expect(sample.getByText('来源数据样本')).toBeVisible()
+  await expect(sample.getByText('规则处理后的样本')).toBeVisible()
   await expect(empty.getByText('当前参数下没有匹配数据。')).toBeVisible()
   await expect(dropped.getByText('本次样本经规则处理后没有保留记录。')).toBeVisible()
   await expect(missing.getByText(error.message, { exact: true })).toBeVisible()

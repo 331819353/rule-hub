@@ -2,7 +2,7 @@ import { ChevronDown } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { adminPreviewStream, arrayValue, textValue, type JsonObject, type SourceTable } from './api'
 import { published } from './ConfigFields'
-import { DatasetRulePreview, type RulePreviewView } from './EffectResult'
+import { DatasetRulePreview, UnitRuleConclusion, type RulePreviewView } from './EffectResult'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { RulePolishActivity, type PolishActivity } from './RulePolishActivity'
@@ -165,6 +165,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const [previewCollapsed, setPreviewCollapsed] = useState(false)
   const [previewView, setPreviewView] = useState<RulePreviewView>('data')
   const previewId = useId()
+  // Process this editor's datasets in display order. Cancelled revisions release
+  // their place in the queue before a new preview or conclusion begins.
+  const pendingDataset = useRef(Promise.resolve())
+  const enqueuePreview = useCallback((work: () => Promise<void>) => {
+    pendingDataset.current = pendingDataset.current.then(work, work)
+  }, [])
 
   const drafts = ruleDrafts(config)
   const draftKey = JSON.stringify(drafts)
@@ -234,7 +240,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     activePolish.current?.abort()
     const controller = activePolish.current = new AbortController()
     const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
-    const body = { draftRevision: revision, drafts: ruleDrafts(before) }
+    const body = { draftRevision: revision, drafts: ruleDrafts(before), prepareData: true }
     const sent = polishScope(revision, JSON.stringify(body.drafts))
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
@@ -410,9 +416,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                   : hasConflict ? <Empty>解决适用于此数据集的规则冲突后，预览将自动渲染。</Empty>
                   : <DatasetRulePreview key={draftRevision} path={path + '/rule-application-preview'} csrf={csrf} input={previewInput}
                     datasetId={explicitDatasets ? dataset.datasetId : undefined} name={name} view={previewView}
-                    onStaleOptimization={refreshStaleOptimization} />}
+                    onStaleOptimization={refreshStaleOptimization} enqueue={enqueuePreview} />}
               </section>
-            })}</div>}
+            })}
+              {conflictedRules.length === 0 && datasets.every(dataset => dataset.tableId) &&
+                <UnitRuleConclusion path={path} csrf={csrf} input={previewInput} active={previewView === 'conclusions'}
+                  enqueue={enqueuePreview} />}
+            </div>}
         </div>
       </Card>
     </div>

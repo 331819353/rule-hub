@@ -100,7 +100,7 @@ func (g *combinedGroup) output(selected string, kind serviceOutput) body {
 func (check rulePreflight) validateCombinedGroups() error {
 	shapes := map[string]string{}
 	for _, d := range check.datasets {
-		p := d.spec.Plan
+		p := d.Plan
 		id := p.acrossRule()
 		if id == "" {
 			continue
@@ -114,82 +114,9 @@ func (check rulePreflight) validateCombinedGroups() error {
 	return nil
 }
 
-// combinedPreview gathers bounded samples independently under the current
-// grants. Each source gets its own row decisions before the common reduction.
-// The primary sample keeps the peer proofs for the final authorization recheck.
-func (s *Server) combinedPreview(cfg engine.Config, id string, sample *effectSample, p *datasetExecutionPlan, pkg *publishedRulePackage, read func(string) (effectSample, error)) error {
-	targets := sceneDatasets(cfg)
-	var combined combinedGroup
-	scopes := map[string]string{}
-	for _, d := range targets {
-		var plan *datasetExecutionPlan
-		if pkg != nil {
-			spec := pkg.script(d.DatasetID)
-			if spec == nil || spec.Plan.acrossRule() != p.acrossRule() {
-				continue
-			}
-			plan = spec.Plan
-		} else {
-			scope := rulePreviewScope(cfg, d.DatasetID)
-			if !acrossIncludes(cfg, p.acrossRule(), scope) {
-				continue
-			}
-			if cfg.RuleOptimization != nil && cfg.RuleOptimization.HasConflictForDataset(scope, cfg.AgentLogicRules, cfg.AgentStyleRules) {
-				return invalidGroupRule("/optimization", "跨数据集范围中有待确认的规则冲突")
-			}
-		}
-		src := *sample
-		if d.DatasetID != id {
-			var err error
-			src, err = read(d.DatasetID)
-			if err != nil {
-				return err
-			}
-		}
-		if plan == nil {
-			var err error
-			plan, err = compileDatasetPlan(cfg, d.DatasetID, src.Columns, src.table, src.budget)
-			if err != nil {
-				return err
-			}
-		}
-		if plan.acrossRule() != p.acrossRule() {
-			return invalidGroupRule("/config/agentLogicRules", "跨数据集规则的作用范围已变化")
-		}
-		if !plan.checkFields(src.Columns) || !packageFieldsUsable(src.access.Usable, plan.PhysicalInputs) || !packageFieldsUsable(src.access.Readable, plan.PhysicalInputs) {
-			return denied()
-		}
-		if err := combined.include(plan, src.Columns, d.DatasetID, src.name, ""); err != nil {
-			return err
-		}
-		batch, err := plan.evaluateRows(src.Result, outputData)
-		if err != nil {
-			return err
-		}
-		if err := combined.data.addBatch(batch); err != nil {
-			return err
-		}
-		scopes[d.DatasetID] = src.scope
-		if d.DatasetID != id {
-			sample.Truncated = sample.Truncated || src.Truncated
-			sample.ScanLimited = sample.ScanLimited || src.ScanLimited
-			// Only metadata is needed for rechecking a peer after the read transaction.
-			src.Result = engine.Result{}
-			sample.peers = append(sample.peers, src)
-		}
-	}
-	if combined.data == nil {
-		return invalidGroupRule("/config/agentLogicRules", "跨数据集规则没有可用输入")
-	}
-	sample.groupScope = fingerprint(scopes)
-	sample.name = strings.Join(combined.names, "、")
-	sample.presentGroups(combined.data)
-	return nil
-}
-
-// applyPublishedPreview evaluates the pinned script and reads additional authorized
-// samples only for a grouping rule explicitly shared by multiple datasets.
-func (s *Server) applyPublishedPreview(ctx context.Context, cfg engine.Config, id string, sample *effectSample, pkg *publishedRulePackage, read func(string) (effectSample, error)) error {
+// applyPublishedPreview executes a pinned script against this dataset alone. Joint
+// group reductions use the completed operands in the conclusion stage.
+func (s *Server) applyPublishedPreview(ctx context.Context, id string, sample *effectSample, pkg *publishedRulePackage) error {
 	spec := pkg.script(id)
 	if spec == nil {
 		return nil
@@ -204,46 +131,17 @@ func (s *Server) applyPublishedPreview(ctx context.Context, cfg engine.Config, i
 			return err
 		}
 		sample.analysis = spec
-		sample.presentAnalysis(result)
+		return sample.presentAnalysis(result)
+	}
+	if spec.Plan != nil && spec.Plan.Contract == budgetPackageContract && spec.Source != "" {
+		if spec.PlanSHA256 != jsonFingerprint(spec.Plan) || spec.SHA256 != scriptDigest(spec.Source) ||
+			!spec.Plan.checkFields(sample.Columns) || !packageFieldsUsable(ruleInputFields(sample.access), spec.physicalInputs()) {
+			return denied()
+		}
+		sample.analysis = spec
+		sample.budgetColors = &spec.GapColors
 		return nil
 	}
 	sample.budgetColors = &spec.GapColors
-	if spec.Plan.acrossRule() != "" {
-		return s.combinedPreview(cfg, id, sample, spec.Plan, pkg, read)
-	}
 	return sample.applyPlan(spec.Plan)
-}
-
-// cardScope includes every contributor's grants whenever a cached card contains
-// a cross-dataset result, so changes to any peer invalidate that reader's card.
-func (s effectSample) cardScope() string {
-	if s.groupScope != "" {
-		return s.groupScope
-	}
-	return s.scope
-}
-
-// combinedCardScope rebuilds the key without reading any business records.
-func (s *Server) combinedCardScope(rq *request, cfg engine.Config, pkg *publishedRulePackage, id, scope string) (string, bool) {
-	spec := pkg.script(id)
-	if spec == nil || spec.Plan.acrossRule() == "" {
-		return scope, true
-	}
-	scopes := map[string]string{}
-	for _, peer := range pkg.Scripts {
-		if peer.Plan.acrossRule() != spec.Plan.acrossRule() {
-			continue
-		}
-		selected, ok := cfg.ForDataset(peer.DatasetID)
-		if !ok {
-			return "", false
-		}
-		binding, found := s.resolveTable(rq.tenant, selected.DataScope.TableID)
-		access, granted := rq.userDataGrants()[binding.Table.ID]
-		if !found || binding.Disabled || !granted || !packageFieldsUsable(access.Usable, peer.physicalInputs()) || !packageFieldsUsable(access.Readable, peer.physicalInputs()) {
-			return "", false
-		}
-		scopes[peer.DatasetID], _ = publishedEffectScope(rq, selected, binding, access)
-	}
-	return fingerprint(scopes), true
 }

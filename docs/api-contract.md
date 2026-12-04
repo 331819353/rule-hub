@@ -381,13 +381,14 @@ X-CSRF-Token: <session-token>
 | 配置字段 | 含义 |
 | --- | --- |
 | `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本 |
+| `localParameters[]` | 单元版本内共用的固定筛选值。每项含 `localParameterId`、`name`、`type` 与非空有序数组 `values`。标识和名称分别在本单元内唯一。类型支持 `string`、`integer`、`decimal`、`boolean`、`date`、`timestamp`，小数使用十进制字符串。数据集通过标识引用，重命名保留绑定。调用请求的 `params` 仅接受原有的对外参数 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、可选的 `name`、`sourceId`、`tableId`、可选的 `filter` 和可选的 `apiInputFilters`。`name` 是数据集别名，最多 40 个字符且不留首尾空白，用于管理台和响应中的展示；留空时回退到结果表名称。别名不要求唯一，各项标识与作用范围只按 `datasetId` 识别。结果表须属于指定数据源，并校验当前授权 |
 | `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，把数据源的可控参数（固定查询参数中的可绑定位置）与参数管理中的参数绑定起来，用于对外传参。每项含 `input`（可控参数，同一数据集内只配置一组拼接绑定，可与 `apiInputFilters` 共用。历史 `unifiedParameterBindings` 对该位置的直接绑定可在统一参数页转换成拼接绑定）与 `parameterIds[]`（参数管理中的参数，按配置顺序，不可重复）。读取上游前，平台按 `parameterIds` 的顺序取出调用方传入的取值，忽略未传入的参数，以英文逗号拼接成一个字符串写入该可控参数，例如 `paracollections` 绑定「年」「科目」两个参数时下发为 `paracollections=2026,销售费用`。调用方省略这些参数时，只使用该位置的过滤值。两处均无取值时保留数据源默认值。数据库数据源的数据集填写此项返回配置错误 |
-| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项二选一：`fixed` 为固定值，须无首尾空白；`parameterId` 引用参数管理中的参数。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用参数时使用该参数在当前请求中的取值，未传入时跳过该项。同一位置同时接收统一参数和过滤值时，先发送统一参数值，再按顺序发送过滤值。顶层多值使用重复查询键，嵌套多值使用 JSON 数组。历史直接绑定的结构化区间保持其对象形态。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
+| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项仅指定一种来源。`fixed` 为无首尾空白的固定值，`parameterId` 引用全局参数，`localParameterId` 引用本单元的局部参数并按顺序展开取值。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用全局参数时使用当前请求中的取值，未传入时跳过该项。同一位置同时接收统一参数和过滤值时，先发送统一参数值，再按顺序发送过滤值。顶层多值使用重复查询键，嵌套多值使用 JSON 数组。历史直接绑定的结构化区间保持其对象形态。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
 | `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。字段关联决定适用范围。新增数据集或删除其最后一条关联时，该参数自动不适用于该数据集，无需填写排除清单。所有数据集均无关联时，单元仍可保存和发布，主题自动推导时跳过该参数。历史 `excludedDatasetIds` 继续兼容，同一数据集同时被排除和绑定会返回校验错误。历史单表配置用空字符串表示数据集 |
 | `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |
 
-存在 `datasets` 时以其为准。省略该字段的旧配置沿用 `dataScope`。数据集的 `filter` 可用 `all` 和 `any` 递归分组。叶子使用 `fieldId` 与 `operator`，并按运算符选择常量 `value`、同一数据集内的同类型字段 `rightFieldId` 或旧有参数绑定的 `parameter`。`isNull` 省略比较值，`in` 传同类型常量数组。管理台的「数据范围」可维护数据集和筛选条件，旧配置中的 `parameterBindings` 和 `parameterConstraints` 可继续由已有调用使用。
+存在 `datasets` 时以其为准。省略该字段的旧配置沿用 `dataScope`。数据集的 `filter` 可用 `all` 和 `any` 递归分组。叶子使用 `fieldId` 与 `operator`，并按运算符选择常量 `value`、同一数据集内的同类型字段 `rightFieldId`、旧有参数绑定的 `parameter` 或单元内的 `localParameterId`。局部参数须与字段类型相同。`in` 和 `notIn` 使用整组取值，标量比较要求恰好一个取值。`isNull` 省略比较值，`in` 传同类型常量数组。管理台的「数据范围」可维护数据集和筛选条件，旧配置中的 `parameterBindings` 和 `parameterConstraints` 可继续由已有调用使用。
 
 日期、时间戳、数字和布尔值关联使用原值 `valueSource: "raw"`，管理台以 `transform: "auto"` 交给系统按目标字段转换。数值文本按十进制转换。布尔值接受 JSON 布尔值、数字 `1` 与 `0`，以及文本 `"true"`、`"false"`、`"1"`、`"0"`。当布尔值匹配数值标志时，真和假分别转换为 `1` 和 `0`。日期可匹配原生日期、时间戳、`YYYYMMDD` 数值及存作文本的日期。日期按 `Asia/Shanghai` 的自然日换算为时间戳边界。文本时间戳可自动识别带偏移的 RFC 3339、常见本地日期时间、10 位 Unix 秒和 13 位 Unix 毫秒。不带偏移的日期时间按 `Asia/Shanghai` 解释。数据库无时区日期时间列按上海本地钟面值比较，存储时刻的列按同一时刻比较。
 
@@ -439,7 +440,7 @@ X-CSRF-Token: <session-token>
 
 ### 应用效果预览
 
-通用分组规则支持「统计全表的金额合计」、分别声明多个分组层级，或在复合分组末尾写「含各级小计和总计」。多层结果的 `grouping_level` 列列出该层使用的维度别名，总计为空清单。统计支持记录数、`COUNT(x)`、`COUNT_DISTINCT(x)`、`SUM`、`AVG`、`MIN`、`MAX`、`MEDIAN`、`WEIGHTED_AVG(value, weight)`。非空及去重计数忽略空值，无匹配时返回零。加权平均使用值和权重都非空的记录，权重和为零时返回 `null`。组筛选如「只保留 amount_sum 超过 10 万的组」在全量聚合后生效。显式「跨数据集按种类分组，统计金额合计」合并该规则作用范围内别名和类型兼容的数据集，即使按单个参与数据集请求，也复核所有参与源的权限。输出含 `sourceDatasetIds` 和对应的 `sourcePlanSha256`。
+通用分组规则支持「统计全表的金额合计」、分别声明多个分组层级，或在复合分组末尾写「含各级小计和总计」。多层结果的 `grouping_level` 列列出该层使用的维度别名，总计为空清单。统计支持记录数、`COUNT(x)`、`COUNT_DISTINCT(x)`、`SUM`、`AVG`、`MIN`、`MAX`、`MEDIAN`、`WEIGHTED_AVG(value, weight)`。非空及去重计数忽略空值，无匹配时返回零。加权平均使用值和权重都非空的记录，权重和为零时返回 `null`。组筛选如「只保留 amount_sum 超过 10 万的组」在全量聚合后生效。显式「跨数据集按种类分组，统计金额合计」在数据阶段分别加工各集，保留已筛选的分组操作数。结论阶段基于本次所选且字段兼容的数据集重新汇总，证据中的 `sourceDatasetIds` 列出参与来源。单独请求一个数据集时只读取该集。
 
 通用分组规则在预览和已发布服务中使用同一份 `group-aggregates-v1` 计划。例如「按種類分組，統計各個分組的所有指標情況」按类别每组输出一条记录，含组内记录数及各可见数值指标的合计。可以指定多个分组键，或明确写出「按地区分组，统计金额平均值、金额最大值」。聚合跳过空的指标值，空分组键单独成组，只有空值的指标返回 `null`。合计及其他数值聚合以十进制字符串返回，不能整除的循环小数平均值四舍五入到六位小数。
 
@@ -451,13 +452,17 @@ X-CSRF-Token: <session-token>
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。平台结合分析单元的设计思路和各数据集授权可统计的字段（别名、显示名、原名、类型和排序键）识别业务指标，旧版单数据集沿用相同的识别流程。逻辑卡片可携带 `fieldBindings`，每项以 `datasetId`、业务词 `term` 和 `fieldId` 记录对应关系。点名指标省略运算时，`aggregation` 给出统计口径。按记录数统计使用 `rows` 并省略 `fieldId`。分组和全表统计在预览与发布时依据当前授权列复核这些绑定。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。卡片可给出 `datasetIds` 或 `excludedDatasetIds`，但只允许收窄来源草稿已绑定的数据集，越界或引用不存在的数据集时回退为来源草稿的范围；数据不足时说明缺少的业务信息，有多种可行口径时在 `conflicts` 中列出业务选项，例如按下单金额或实收金额统计。旧草稿允许省略 `summary`。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},prepareData?}`。编辑器传 `prepareData:true`，润色后逐集准备样本并缓存。平台结合分析单元的设计思路和各数据集授权可统计的字段（别名、显示名、原名、类型和排序键）识别业务指标，旧版单数据集沿用相同的识别流程。逻辑卡片可携带 `fieldBindings`，每项以 `datasetId`、业务词 `term` 和 `fieldId` 记录对应关系。点名指标省略运算时，`aggregation` 给出统计口径。按记录数统计使用 `rows` 并省略 `fieldId`。分组和全表统计在预览与发布时依据当前授权列复核这些绑定。返回按内容换行的润色正文 `summary`、保留草稿来源及数据集范围的执行条目 `logicCards` 和 `styleCards`、优化记录、待确认的冲突和草稿指纹。卡片可给出 `datasetIds` 或 `excludedDatasetIds`，但只允许收窄来源草稿已绑定的数据集，越界或引用不存在的数据集时回退为来源草稿的范围；数据不足时说明缺少的业务信息，有多种可行口径时在 `conflicts` 中列出业务选项，例如按下单金额或实收金额统计。旧草稿允许省略 `summary`。 |
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。预算结果在 `preview.verification.datasets[]` 返回 Oracle 复算分组及依据这些分组形成的 `conclusions`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
 
 规则润色时，Agent 可按校验建议修订，也可确认当前结果。响应的可选字符串数组 `validationNotes` 记录交付时仍有的建议，在编辑器的「校验建议」中查看。缺少卡片的已启用草稿沿用原文和适用范围，无法核实的字段绑定会被略过。同一条草稿可对应多个处理步骤或不同数据集的卡片。`conflicts` 记录需要业务确认的问题，并按来源草稿影响对应数据集的预览和发布。
+
+规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端读取本单元已加工样本并复核权限。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
+
+加工数据集有独立的每日 Redis 缓存，按租户、身份、版本或草稿、字段与组织权限、有效查询参数和源配置隔离。草稿样本、主题样本和服务全量各用自己的缓存。数据和结论服务可复用同一份全量产物。UTC+8 午夜到期，源读取或加工失败不写入。在实际检查中间缓存的响应中，`X-RuleHub-Dataset-Cache` 可取 `HIT`、`MISS`、`MIXED`、`BYPASS`。主题最终输出缓存仍使用 `X-RuleHub-Cache`。
 
 规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿及实际提交给 Pi 的设计思路、数据集和字段等输入。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果及其建议一并写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。
 
@@ -803,15 +808,15 @@ except RuleHubError as exc:
 
 分析单元已启用的原生条件—动作规则与派生字段也可独立发布。逐行契约将其冻结在 `plan.structured` 中，先执行原生逻辑和样式，再执行文本阈值步骤。对外服务重新核验计划所依赖的物理字段授权，并按公开列投影返回派生值、样式及命中规则。
 
-**Agent 数据集脚本。** 单个数据集的规则含有内建执行器无法处理的逻辑或样式时，预检返回 `datasets[].contract = "agent-analysis-v1"`。Pi Agent 根据设计、授权字段和规则编写同步函数，并构造业务样例。在隔离运行时，平台核对样例的预期结论条数，再用授权数据试跑，校验输出结构和证据行号。只要求报告命中项的规则在零命中时返回空结论数组。发布保存源代码、SHA-256 及当次试跑的预览卡。无法生成或试跑失败会返回错误，发布指针仅在成功时切换。
+**Agent 数据集脚本。** 每个数据集都先按授权投影检查字段与样本结构，再由 Pi 根据分析单元设计和本集适用的逻辑、样式规则编写脚本。简单筛选、排序、分组和仅保留原字段的投影也需要脚本。普通数据集预检返回 `datasets[].contract = "agent-analysis-v1"`。显式 Oracle 预算契约使用 Pi 编写的专用脚本并与 Oracle 独立复算。发布固定逐集验证过的脚本，历史版本继续使用各自固定的契约。它可调用 `inspect_data` 排查字段类型、缺失值与数值文本，根据试跑反馈调整计划和脚本。新版本保存可分块的函数、虚构输入与独立预期输出、SHA-256 和试跑卡。发布前验证空输入、业务样例和不同分块边界的结果一致性。逐笔规则明确要求每笔一条时，同时校验样本与全量输出笔数。筛选规则可声明每笔至多一条。校验失败会把实际行数与预期粒度反馈给 Pi。
 
-草稿预览与正式查询使用相同的脚本输入输出契约。查询读取所有授权页后一次执行，可进行跨页排序、筛选和汇总。脚本收到 `{rows}`，整数和十进制数按十进制字符串传递。单次执行请求上限为 8 MiB，脚本结果上限为 4 MiB，超过限制会返回错误。脚本返回 `{records,conclusions}`。数据接口把结果放在 `records[].data`，结论接口返回 `summary`、从 1 开始的 `sourceRows` 和平台按行号取出的 `evidence`，可附 `tone`。结果带有 `scriptSha256` 和 `verification: "script_executed"`，无输入时为 `"no_data"`。
+新脚本按 `({rows,state,offset,done}) => ({state,records})` 运行。整数、十进制数按字符串传递。普通块可输出已确定的逐行记录，完整排名、汇总或排序在最后一次 `done:true` 时输出。HTTP API 按登记游标取数，暂时性连接故障或 429、部分 5xx 等可重试当前页。数据库分批读取。扩展脚本从同一份授权输入重新播放，在分块失败时二分定位。一次请求可让 Pi 修正脚本，再从头执行并核对原发布用例。成功结果的 `processing` 给出 `batches`、`splits`、`repairs`、`effectiveScriptSha256`，`scriptSha256` 保留发布版本摘要。单次分块传输、沙箱资源、1 MiB 累计状态和查询期限仍有上限。不可修复的数据或契约错误会终止加工。旧版同步函数沿用整集执行和原有证据契约。
 
-原生跨数据集分组及已固定的旧规则包沿用发布契约。执行计划的 `capabilityGaps` 和预览的 `notes` 保留适用的执行提示。主题固定引用旧版规则时，需要选用新版规则并重新发布才能使用新脚本。
+数据接口在 `records[].data` 返回各数据集的加工记录。结论接口可在 `sections[].unitConclusion` 和 `topicConclusion` 返回综合报告。通用报告的 `method` 为 `processed-datasets`，`evidence[]` 中的 `sectionCode`、`datasetId`、`row` 和 `data` 定位所引用的加工行。大报告按各数据集独立行号分块扫描，再综合所有累计状态出结论。原有 Oracle 预算模板继续使用独立复算。API 与预算混合时可共同参与综合报告。
 
 租户管理员通过 `GET /api/v1/admin/tenants/{tenant}/capability-gaps` 读取已登记的能力缺口，返回 `{items,kinds,total,capabilities}`。`items` 每项含 `kind`、`message`、`objectKind`、`objectCode`、`ruleId`、`field`、`instruction`、`datasetId`、`firstSeen`、`lastSeen` 和 `occurrences`。相同缺口在同一对象上重复出现时累加 `occurrences` 并更新 `lastSeen`。`capabilities` 列出平台内置的能力清单及各自的 `status`。
 
-逐行数据包含 `records[].data` 和 `records[].decisions`。结论包含 `conclusions[].evidence` 和 `conclusions[].decisions`。命中结构化样式时，结论可附 `style.row.highlight` 或按公开字段别名组织的 `style.cells[别名].highlight`，取值为 `info`、`warning` 或 `critical`。两类输出引用同一 `planSha256`。证据包含规则所用字段及已公开的可见排序键。每个判定给出规则标识、实际值、条件、阈值及命中标签。请求 `{"params":{},"sectionCode":"stock","datasetId":"mysql"}` 可仅读取一个数据集。省略两项时读取服务声明的完整范围。选择单个数据集时仍复核它的完整授权和全部匹配记录。
+已发布的旧版逐行判定契约在数据中包含 `records[].data` 和 `records[].decisions`。结论包含 `conclusions[].evidence` 和 `conclusions[].decisions`。命中结构化样式时，结论可附 `style.row.highlight` 或按公开字段别名组织的 `style.cells[别名].highlight`，取值为 `info`、`warning` 或 `critical`。两类输出引用同一 `planSha256`。证据包含规则所用字段及已公开的可见排序键。每个判定给出规则标识、实际值、条件、阈值及命中标签。请求 `{"params":{},"sectionCode":"stock","datasetId":"mysql"}` 可仅读取一个数据集。省略两项时读取服务声明的完整范围。选择单个数据集时仍复核它的完整授权和全部匹配记录。
 
 ### 通过 MCP 使用主题服务
 

@@ -355,8 +355,15 @@ func groupLine(row engine.Row, columns []engine.Column) string {
 // groups while retaining source coverage and the scan's existing limit flags.
 func (sample *effectSample) applyGroupPlan(plan *datasetExecutionPlan) error {
 	data := newGroupedDataset(plan, sample.Columns)
-	if err := data.add(sample.Result); err != nil {
+	batch, err := plan.evaluateRows(sample.Result, outputData)
+	if err != nil {
 		return err
+	}
+	if err := data.addBatch(batch); err != nil {
+		return err
+	}
+	if plan.acrossRule() != "" {
+		sample.contribution = &previewGroupContribution{Plan: plan, Records: batch.records, Source: batch.sourceRows, Kept: batch.keptRows}
 	}
 	sample.presentGroups(data)
 	return nil

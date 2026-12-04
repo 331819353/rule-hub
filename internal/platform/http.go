@@ -434,7 +434,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, missing()
 	}
 	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
-		(parts[4] == "rule-optimization" || parts[4] == "rule-application-preview" || parts[4] == "published-rule-preview")
+		(parts[4] == "rule-optimization" || parts[4] == "rule-application-preview" || parts[4] == "rule-conclusion-preview" || parts[4] == "published-rule-preview")
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
 	pageAssistant := parts[2] == "assistant"
 	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations &&

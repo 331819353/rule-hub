@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -40,6 +42,84 @@ func analysisPlan(dataset string, native *nativePlan, columns []engine.Column, t
 	return p
 }
 
+// authoredDatasetPlan binds every new dataset to a Pi script, including a plain
+// projection. Recognized operations describe the business contract for the author.
+// Oracle's explicitly configured budget contract additionally requires database verification.
+func authoredDatasetPlan(id string, compiled *datasetExecutionPlan, visible []engine.Column, table engine.Table) (*datasetExecutionPlan, error) {
+	if compiled != nil && compiled.Contract == budgetPackageContract && !compiled.needsAnalysis() && compiled.Budget != nil &&
+		(len(compiled.Steps) > 0 || len(compiled.Budget.Views) > 0 || compiled.Budget.GapColors) {
+		return compiled, nil
+	}
+	var native *nativePlan
+	if compiled != nil {
+		native = compiled.Native
+	}
+	p := analysisPlan(id, native, visible, table)
+	if len(p.Fields) == 0 {
+		return nil, denied()
+	}
+	if compiled != nil {
+		p.Steps, p.Sort, p.Limit = compiled.Steps, compiled.Sort, compiled.Limit
+		p.Calculations, p.Group, p.GroupCalculations = compiled.Calculations, compiled.Group, compiled.GroupCalculations
+	}
+	return p, nil
+}
+
+// configureDatasetAuthor builds one script request using only this source's
+// readable and usable columns. Drafts and unversioned topic previews share it.
+func configureDatasetAuthor(cfg engine.Config, id, design string, sample *effectSample) (*datasetExecutionPlan, error) {
+	selected, ok := cfg.ForDataset(id)
+	if !ok {
+		return nil, invalid("数据集不可用", "/datasetId")
+	}
+	fields := ruleInputFields(sample.access)
+	visible, err := engine.ProjectColumns(selected, sample.table, engine.Options{ReadableFieldIDs: fields})
+	if err != nil {
+		return nil, err
+	}
+	compiled, err := compileDatasetPlan(scopedAuthorConfig(cfg, id), id, visible, sample.table, sample.budget)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := authoredDatasetPlan(id, compiled, visible, sample.table)
+	if err != nil {
+		return nil, err
+	}
+	if !plan.checkFields(sample.Columns) || !packageFieldsUsable(fields, plan.PhysicalInputs) {
+		return nil, denied()
+	}
+	sample.analysis = &publishedRuleScript{packageSource: packageSource{DatasetID: id}, DataOnly: plan.isAnalysis(),
+		Plan: plan, PlanSHA256: jsonFingerprint(plan), Grain: "dataset", FieldIDs: plan.fieldIDs()}
+	sample.analysisSpec = analysisSpecification(cfg, design, *sample, plan)
+	return plan, nil
+}
+
+// scopedAuthorConfig preserves original rule positions for diagnostics while
+// keeping operations narrowed away by the accepted polish out of this script.
+func scopedAuthorConfig(cfg engine.Config, dataset string) engine.Config {
+	if cfg.RuleOptimization == nil {
+		return cfg
+	}
+	scope := rulePreviewScope(cfg, dataset)
+	optimization := publishedEffectRules(cfg)
+	logic, style := optimization.CardsForDataset(scope)
+	enabled := func(rules []engine.AgentRule, cards []engine.RuleCard) []engine.AgentRule {
+		out := slices.Clone(rules)
+		for i, r := range rules {
+			out[i].Enabled = r.Enabled && r.AppliesToDataset(scope) && slices.ContainsFunc(cards, func(c engine.RuleCard) bool {
+				return slices.Contains(c.SourceRuleIDs, r.RuleID)
+			})
+		}
+		return out
+	}
+	cfg.AgentLogicRules, cfg.AgentStyleRules = enabled(cfg.AgentLogicRules, logic), enabled(cfg.AgentStyleRules, style)
+	return cfg
+}
+
+// oneRowPerInput recognizes an explicit cardinality promise in the original
+// scoped instructions. The writer's request for a summary cannot override it.
+var oneRowPerInput = regexp.MustCompile(`(?i)(每[一笔筆条條行个個份张張][^，。；;、\n]{0,18}(保留|輸出|输出|產生|产生|生成|返回)[一1][筆笔行條条]|one (output )?(row|record) (per|for each) (input|source))`)
+
 // analysisSpecification describes the goal, applicable clauses and the authorized
 // schema. Actual source values go only to the sandbox used for trial execution.
 func analysisSpecification(cfg engine.Config, design string, sample effectSample, plan *datasetExecutionPlan) body {
@@ -69,8 +149,41 @@ func analysisSpecification(cfg engine.Config, design string, sample effectSample
 			}
 		}
 	}
-	return body{"unit": cfg.Name, "design": design, "dataset": sample.name, "columns": columns, "bindings": bindings,
-		"logic": scoped(cfg.AgentLogicRules, logicCards), "style": scoped(cfg.AgentStyleRules, styleCards), "polished": effectRule(rules, scope)}
+	logic := scoped(cfg.AgentLogicRules, logicCards)
+	spec := body{"unit": cfg.Name, "design": design, "datasetId": scope, "dataset": sample.name, "sourceId": sample.table.SourceID,
+		"tableId": sample.table.ID, "columns": columns, "bindings": bindings,
+		"logic": logic, "style": scoped(cfg.AgentStyleRules, styleCards), "polished": effectRule(rules, scope)}
+	if plan.Native != nil {
+		spec["appliedInputRules"] = plan.Native
+	}
+	spec["operations"] = body{"filtersAndLabels": plan.Steps, "sort": plan.Sort, "limit": plan.Limit, "calculations": plan.Calculations,
+		"group": plan.Group, "groupCalculations": plan.GroupCalculations}
+	if plan.Group != nil {
+		if plan.acrossRule() != "" {
+			spec["outputMode"] = "joint-operands"
+			fields := []string{}
+			for _, key := range plan.Group.Keys {
+				fields = append(fields, key.Alias)
+			}
+			for _, metric := range plan.Group.Metrics {
+				fields = append(fields, metric.Alias)
+				if metric.Weight != "" {
+					fields = append(fields, metric.Weight)
+				}
+			}
+			slices.Sort(fields)
+			spec["operandFields"] = slices.Compact(fields)
+		} else {
+			spec["groupColumns"] = plan.groupColumns(columns)
+		}
+	}
+	for _, rule := range logic {
+		if oneRowPerInput.MatchString(rule["instruction"].(string)) {
+			spec["cardinality"] = "one-per-input"
+			break
+		}
+	}
+	return spec
 }
 
 type analysisFinding struct {
@@ -103,9 +216,36 @@ func analysisRows(fields []planField, rows []engine.Row) []body {
 	return out
 }
 
+// validateAnalysisRecords checks every returned field before any intermediate
+// or legacy projection enters a public response. Numeric values retain precision.
+func validateAnalysisRecords(records []body) error {
+	for _, record := range records {
+		if record == nil {
+			return invalidPiOutput()
+		}
+		for key, value := range record {
+			if strings.TrimSpace(key) == "" {
+				return invalidPiOutput()
+			}
+			switch v := value.(type) {
+			case nil, string, bool, json.Number:
+			case []any:
+				for _, item := range v {
+					if _, ok := item.(string); !ok {
+						return invalidPiOutput()
+					}
+				}
+			default:
+				return invalidPiOutput()
+			}
+		}
+	}
+	return nil
+}
+
 // runAnalysis rechecks the script identity, result shape and every one-based
 // evidence reference before either the preview or public API can use the result.
-func (s *Server) runAnalysis(ctx context.Context, spec publishedRuleScript, rows []body) (analysisResult, error) {
+func (s *Server) runAnalysis(ctx context.Context, spec publishedRuleScript, rows []body, accepted ...*string) (analysisResult, error) {
 	var result analysisResult
 	if s.piAgent == nil {
 		return result, issue(503, "PI_NOT_CONFIGURED", "执行分析脚本需要配置 Pi 服务", "")
@@ -113,31 +253,35 @@ func (s *Server) runAnalysis(ctx context.Context, spec publishedRuleScript, rows
 	if spec.Source == "" || spec.SHA256 != scriptDigest(spec.Source) {
 		return result, issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", "当前分析脚本与发布版本不一致", "")
 	}
+	if spec.DataOnly && strings.HasPrefix(spec.Source, reducerPrefix) {
+		page := engine.Result{Examined: len(rows), Rows: make([]engine.Row, len(rows))}
+		for i, row := range rows {
+			page.Rows[i].Data = row
+		}
+		data, _, err := s.completeReducedAnalysis(ctx, func(use func(engine.Result) error) error { return use(page) }, spec, "", outputData, accepted...)
+		if err != nil {
+			return result, err
+		}
+		snapshot, err := snapshotDataset(data, len(rows))
+		if err != nil {
+			return result, err
+		}
+		input := conclusionDatasetInput{Rows: []body{}}
+		if err = snapshot.appendRecords(&input); err != nil {
+			return result, err
+		}
+		return analysisResult{SHA256: spec.SHA256, Records: input.Rows, Conclusions: []analysisFinding{}}, nil
+	}
 	err := s.piAgent.run(ctx, "execute-analysis", body{"source": spec.Source, "rows": rows}, &result, func() error {
+		if spec.DataOnly && len(result.Conclusions) != 0 {
+			return invalidPiOutput()
+		}
 		if result.SHA256 != spec.SHA256 || result.Records == nil || result.Conclusions == nil ||
 			len(rows) == 0 && len(result.Records)+len(result.Conclusions) != 0 {
 			return invalidPiOutput()
 		}
-		for _, record := range result.Records {
-			if record == nil {
-				return invalidPiOutput()
-			}
-			for key, value := range record {
-				if strings.TrimSpace(key) == "" {
-					return invalidPiOutput()
-				}
-				switch v := value.(type) {
-				case nil, string, bool, json.Number:
-				case []any:
-					for _, item := range v {
-						if _, ok := item.(string); !ok {
-							return invalidPiOutput()
-						}
-					}
-				default:
-					return invalidPiOutput()
-				}
-			}
+		if err := validateAnalysisRecords(result.Records); err != nil {
+			return err
 		}
 		for _, item := range result.Conclusions {
 			if strings.TrimSpace(item.Summary) == "" || len(item.Summary) > 16000 || !slices.Contains([]string{"", "info", "warning", "critical", "emphasis"}, item.Tone) ||
@@ -161,11 +305,21 @@ func (s *Server) prepareAnalysis(ctx context.Context, spec publishedRuleScript, 
 	if s.piAgent == nil {
 		return spec, analysisResult{}, issue(503, "PI_NOT_CONFIGURED", "此规则需要 Agent 编写分析脚本，请配置 Pi 模型服务", "")
 	}
+	if spec.DataOnly {
+		specification = maps.Clone(specification)
+		specification["stage"] = "process-data"
+		spec.Specification = specification
+	}
 	key := fingerprint([]any{analysisContract, scope, spec.PlanSHA256, specification})
 	cache := &s.piAgent.analysisScripts
 	if cached := cache.get(key); cached != nil {
 		spec.Source, spec.SHA256 = cached.source, scriptDigest(cached.source)
-		result, err := s.runAnalysis(ctx, spec, rows)
+		result, err := s.runAnalysis(ctx, spec, rows, &spec.Source)
+		spec.SHA256 = scriptDigest(spec.Source)
+		if err == nil {
+			cache.save(key, spec.Source)
+			result.SHA256 = spec.SHA256
+		}
 		if err == nil || ctx.Err() != nil {
 			return spec, result, err
 		}
@@ -174,8 +328,21 @@ func (s *Server) prepareAnalysis(ctx context.Context, spec publishedRuleScript, 
 	var candidate struct {
 		Source string `json:"source"`
 	}
-	err := s.piAgent.run(ctx, "generate-analysis", body{"specification": specification, "rows": rows}, &candidate, func() error {
-		if strings.TrimSpace(candidate.Source) == "" || len(candidate.Source) > 12<<10 {
+	trialRows := rows
+	if spec.DataOnly {
+		trialRows = boundedTrialRows(rows)
+	}
+	err := s.piAgent.run(ctx, "generate-analysis", body{"specification": specification, "rows": trialRows}, &candidate, func() error {
+		if spec.DataOnly {
+			recipe, err := decodeRecipe(candidate.Source)
+			if err != nil {
+				return err
+			}
+			if id, ok := specification["datasetId"].(string); ok && recipe.Dataset != id {
+				return invalidPiOutput()
+			}
+		}
+		if strings.TrimSpace(candidate.Source) == "" || len(candidate.Source) > 32<<10 {
 			return invalidPiOutput()
 		}
 		return nil
@@ -184,8 +351,10 @@ func (s *Server) prepareAnalysis(ctx context.Context, spec publishedRuleScript, 
 		return spec, analysisResult{}, err
 	}
 	spec.Source, spec.SHA256 = candidate.Source, scriptDigest(candidate.Source)
-	result, err := s.runAnalysis(ctx, spec, rows)
+	result, err := s.runAnalysis(ctx, spec, rows, &spec.Source)
 	if err == nil {
+		spec.SHA256 = scriptDigest(spec.Source)
+		result.SHA256 = spec.SHA256
 		cache.save(key, spec.Source)
 	}
 	return spec, result, err
@@ -193,8 +362,17 @@ func (s *Server) prepareAnalysis(ctx context.Context, spec publishedRuleScript, 
 
 // presentAnalysis uses the same findings as the service and escapes all text.
 // Its sample count describes input rows even when a script filters or aggregates them.
-func (sample *effectSample) presentAnalysis(result analysisResult) {
+func (sample *effectSample) presentAnalysis(result analysisResult) error {
 	sample.analysisCount = new(len(sample.Rows))
+	if sample.analysis != nil && sample.analysis.Plan.acrossRule() != "" {
+		group, operands, err := sample.analysis.Plan.groupOperands(result.Records, len(sample.Rows))
+		if err != nil {
+			return err
+		}
+		sample.contribution = operands
+		sample.presentGroups(group)
+		return nil
+	}
 	var lines strings.Builder
 	references := []int{}
 	for _, finding := range result.Conclusions {
@@ -209,7 +387,7 @@ func (sample *effectSample) presentAnalysis(result analysisResult) {
 			}
 		}
 	}
-	if len(result.Conclusions) == 0 {
+	if len(result.Conclusions) == 0 && (sample.analysis == nil || !sample.analysis.DataOnly) {
 		lines.WriteString(`<span class="line">本次样本未产生符合规则的结论。</span>`)
 	}
 	sample.plannedPreview = &ruleAgentPreview{Title: sample.name, HTML: lines.String(), SampleRows: references, Notes: []string{}}
@@ -237,11 +415,15 @@ func (sample *effectSample) presentAnalysis(result analysisResult) {
 		columns = append(columns, engine.Column{Field: k, Label: k, Type: "string"})
 	}
 	sample.Columns = columns
+	return nil
 }
 
 // completeAnalysis evaluates the complete authorized dataset once, so global
 // ranking, totals and ratios span database and HTTP pages. Never truncate a query.
 func (s *Server) completeAnalysis(ctx context.Context, scan datasetScan, spec publishedRuleScript, name string, output serviceOutput) (body, int, error) {
+	if spec.DataOnly && strings.HasPrefix(spec.Source, reducerPrefix) {
+		return s.completeReducedAnalysis(ctx, scan, spec, name, output)
+	}
 	input := []body{}
 	sourceRows, size := 0, len(spec.Source)
 	err := scan(func(page engine.Result) error {

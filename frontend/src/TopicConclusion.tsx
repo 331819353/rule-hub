@@ -1,12 +1,13 @@
 import { FileBarChart2 } from 'lucide-react'
 import { TableScroll } from './ui'
 
-export type ConclusionPart = { text: string; tone?: 'met' | 'below' }
+export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
 export function ConclusionText({ text, parts }: { text: string; parts?: ConclusionPart[] }) {
   if (!parts?.length || parts.map(part => part.text).join('') !== text) return text
   return parts.map((part, index) => part.tone === 'met' || part.tone === 'below'
-    ? <span key={index} className={'budget-' + part.tone}>{part.text}</span> : part.text)
+    ? <span key={index} className={'budget-' + part.tone}>{part.text}</span>
+    : part.tone ? <span key={index} className={'report-' + part.tone}>{part.text}</span> : part.text)
 }
 
 type TopicConclusionSection = {
@@ -45,13 +46,13 @@ function ConclusionTable({ section, index, styled }: {
   </table></TableScroll>
 }
 
-export function TopicConclusion({ report }: { report: TopicConclusionReport }) {
+export function TopicConclusion({ report, label = '主题结论' }: { report: TopicConclusionReport; label?: string }) {
   const styled = (text: string, path: string) => <ConclusionText text={text} parts={report.styledText?.[path]} />
-  return <article className="card-stack topic-conclusion-report" aria-label="主题结论">
+  return <article className="card-stack topic-conclusion-report" aria-label={label}>
     <header className="topic-report-title">
       <span className="topic-report-symbol"><FileBarChart2 size={22} aria-hidden="true" /></span>
       <div><h3>{styled(report.title, '/title')}</h3>
-        {report.evidence?.some(item => item.partial) && <small>部分结论基于本次已复算的样本。</small>}
+        {report.evidence?.some(item => item.partial) && <small>部分结论基于本次预览样本。</small>}
       </div>
     </header>
     <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}

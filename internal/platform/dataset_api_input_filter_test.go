@@ -28,6 +28,47 @@ func apiInputDatasetFilterConfig(filters []engine.DatasetAPIInputFilter) engine.
 	}}}
 }
 
+// A local ID may coincide with a library ID: only explicit global references are
+// caller-controlled. Resolve both kinds in order using the selected unit's own values.
+func TestLocalAndGlobalFilterInputsHaveSeparateScopes(t *testing.T) {
+	table := engine.Table{ID: "tbl_daily", SourceID: "src_daily", Kind: "apiResult", SortKeyFieldIDs: []string{"id"},
+		Fields: []engine.Field{{ID: "id", Alias: "id", Type: "string"}}}
+	s := &Server{}
+	rq := &request{tenant: apiInputTenant(table), apiInputScopes: map[string][]string{"src_daily": {"/area"}}}
+	local := engine.DatasetAPIInputValue{LocalParameterID: "param_area"}
+	cfg := apiInputDatasetFilterConfig([]engine.DatasetAPIInputFilter{{Input: "/area", Values: []engine.DatasetAPIInputValue{
+		{Fixed: "first"}, local, {ParameterID: "param_area"},
+	}}})
+	cfg.LocalParameters = []engine.LocalParameter{{ID: "param_area", Name: "科目", Type: "string", Values: []any{"A", "B"}}}
+	cfg.Datasets = append(cfg.Datasets, engine.Dataset{DatasetID: "second", SourceID: table.SourceID, TableID: table.ID,
+		APIInputFilters: []engine.DatasetAPIInputFilter{{Input: "/area", Values: []engine.DatasetAPIInputValue{local}}}})
+	if err := s.validateSceneConfig(rq, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if uses := unitSearchBindings("section", cfg); len(uses) != 1 || uses[0].binding.FilterPosition != 3 || len(cfg.Datasets[1].APIParameterIDs()) != 0 {
+		t.Fatalf("local values leaked into caller parameter definitions: %+v", uses)
+	}
+	for dataset, expected := range map[string][]any{"daily": {"first", "A", "B", "caller"}, "second": {"A", "B"}} {
+		resolved, err := s.datasetQueryConfig(rq, cfg, dataset, map[string]any{"area": "caller", "param_area": "ignored"})
+		if err != nil || !reflect.DeepEqual(resolved.APIInputValues["/area"], expected) {
+			t.Fatalf("%s resolved %+v instead of %+v: %v", dataset, resolved.APIInputValues, expected, err)
+		}
+	}
+	cfg.LocalParameters[0].Values = []any{"C"}
+	resolved, err := s.datasetQueryConfig(rq, cfg, "second", nil)
+	if err != nil || resolved.APIInputValues["/area"] != "C" {
+		t.Fatalf("one value should be sent as a scalar: %+v, %v", resolved.APIInputValues, err)
+	}
+	cfg.Datasets[1].APIInputFilters[0].Values[0].Fixed = "also fixed"
+	if issues := cfg.LocalParameterIssues(); len(issues) != 1 || issues[0].Field != "/config/datasets/1/apiInputFilters/0/values/0/localParameterId" {
+		t.Fatalf("expected mixed-source error at the local reference: %+v", issues)
+	}
+	cfg.LocalParameters = nil
+	if _, err := s.datasetQueryConfig(rq, cfg, "daily", nil); err == nil {
+		t.Fatal("a global parameter with the same ID masked a missing local reference")
+	}
+}
+
 // Interface datasets narrow their rows with request inputs. Positions and parameters
 // are resolved against the live source and tenant, so a stale reference is reported
 // instead of silently reading unfiltered rows.

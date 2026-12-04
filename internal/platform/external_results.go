@@ -173,7 +173,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	now := time.Now().UTC()
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "processed", output, service.Code, v.Version,
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, processedCacheVersion, output, service.Code, v.Version,
 		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
 	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
 	var cached processedTopicResult[json.RawMessage]
@@ -184,10 +184,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return cached.response(v.Version, topicVersion.Version, topicCode, output), nil
 	}
 	timeout := 40 * time.Second
-	if output == outputConclusions {
-		timeout = 105 * time.Second
-	} else if output != "" {
-		timeout = 80 * time.Second
+	if output != "" {
+		timeout = datasetProcessingBudget
 	}
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(now.Add(timeout + 5*time.Second))
 	requestCtx := rq.r.Context()
@@ -200,6 +198,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	sections := []body{}
 	budgetSections := []body{}
+	var reportInputs []conclusionDatasetInput
+	var sectionInputs [][]conclusionDatasetInput
+	var authoredBudget bool
 	tableSkills := []string{}
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
@@ -234,19 +235,12 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		results := []body{}
 		budgetResults := []body{}
 		combined := map[string]*combinedGroup{}
-		selectedAcross := ""
-		if selected := rule.RulePackage.script(input.DatasetID); selected != nil && input.DatasetID != "" {
-			selectedAcross = selected.Plan.acrossRule()
-		}
+		var unitInputs []conclusionDatasetInput
 		for datasetIndex, dataset := range datasets {
-			script := rule.RulePackage.script(dataset.DatasetID)
-			across := ""
-			if script != nil {
-				across = script.Plan.acrossRule()
-			}
-			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID && (selectedAcross == "" || selectedAcross != across) {
+			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
 				continue
 			}
+			script := rule.RulePackage.script(dataset.DatasetID)
 			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
 			if i < 0 || script == nil {
 				return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "数据集缺少已发布脚本或公开字段", ""), entry.Code, true)
@@ -259,39 +253,44 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
-			var merge *combinedGroup
-			if across != "" {
-				merge = combined[across]
-				if merge == nil {
-					merge = &combinedGroup{position: len(results)}
-					combined[across] = merge
-					results = append(results, nil)
-				}
-				if err := merge.include(script.Plan, nil, dataset.DatasetID, name, script.PlanSHA256); err != nil {
-					return nil, sectionError(err, entry.Code, true)
-				}
-			}
-			result, proof, used, err := s.queryPackageDataset(rq, caller, datasetConfig, binding, name, declared[i],
-				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output, merge)
+			snapshot, proof, err := s.publishedDatasetSnapshot(rq, now, caller, ruleRef, datasetConfig, binding, name, declared[i],
+				*script, rulePreviewScope(scene, dataset.DatasetID), applied)
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
-			if merge == nil {
-				results = append(results, result)
-			}
+			result := snapshot.output(output)
+			results = append(results, result)
 			proofs = append(proofs, proof)
-			sourceRows += used
+			sourceRows += snapshot.Count
+			if output == outputConclusions {
+				d := reportDataset(scene, entry.Code, entry.Title, rulePreviewAnalysis(scene, rule.Config), dataset.DatasetID, name)
+				if err := snapshot.appendRecords(&d); err != nil {
+					return nil, sectionError(err, entry.Code, true)
+				}
+				unitInputs = append(unitInputs, d)
+				if across := script.Plan.acrossRule(); across != "" {
+					g := combined[across]
+					if g == nil {
+						g = &combinedGroup{position: len(unitInputs) - 1}
+						combined[across] = g
+					}
+					if err := snapshot.contribute(g, *script, name); err != nil {
+						return nil, sectionError(err, entry.Code, true)
+					}
+				}
+			}
 			if script.Plan.isTablePlan() || script.Plan.isAnalysis() {
 				if !slices.Contains(tableSkills, script.Plan.Contract) {
 					tableSkills = append(tableSkills, script.Plan.Contract)
 				}
 			} else {
+				authoredBudget = authoredBudget || script.Specification != nil
 				budgetResults = append(budgetResults, result)
 			}
 		}
-		for _, group := range combined {
-			results[group.position] = group.output(input.DatasetID, output)
-		}
+		unitInputs = appendJointResults(unitInputs, combined)
+		sectionInputs = append(sectionInputs, unitInputs)
+		reportInputs = append(reportInputs, unitInputs...)
 		if len(results) == 0 {
 			return nil, missing()
 		}
@@ -332,7 +331,35 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 	case outputConclusions:
 		var unitErr error
-		report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, budgetSections)
+		if len(tableSkills) == 0 && !authoredBudget {
+			report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, budgetSections)
+		} else {
+			unitErr = s.applyBudgetConclusionSkill(ctx, serviceSkillDesign{Units: design.Units}, cfg.ConclusionSkill, budgetSections)
+			for i, inputs := range sectionInputs {
+				title := sections[i]["title"].(string)
+				unitDesign := inputs[0].Design
+				var unitReport *topicConclusionReport
+				unitReport, reportErr = s.synthesizeProcessed(ctx, title, unitDesign, inputs)
+				if reportErr != nil {
+					break
+				}
+				if unitReport != nil {
+					sections[i]["unitConclusion"] = unitReport
+				}
+				if len(sections) == 1 && (design.TopicDesign == "" || design.TopicDesign == unitDesign) {
+					report = unitReport
+				}
+			}
+			if reportErr == nil && report == nil {
+				report, reportErr = s.synthesizeProcessed(ctx, topic.Name, design.TopicDesign, reportInputs)
+			}
+			if reportErr != nil && !recoverableBudgetPresentationFailure(reportErr) {
+				return nil, reportErr
+			}
+			if report != nil {
+				skills = append(skills, "processed-conclusion")
+			}
+		}
 		if unitErr != nil {
 			if !recoverableBudgetPresentationFailure(unitErr) {
 				return nil, unitErr
@@ -353,7 +380,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	result := data.response(v.Version, topicVersion.Version, topicCode, output)
 	if reportErr != nil {
 		result["topicConclusionStatus"] = "unavailable"
-		fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元结论。"}
+		if len(tableSkills) > 0 || authoredBudget {
+			fallback = body{"mode": "processed-data", "message": "数据集已完成加工，综合结论暂未生成。"}
+		} else {
+			fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元结论。"}
+		}
 	}
 	if fallback != nil {
 		result["fallback"] = fallback
@@ -411,43 +442,6 @@ func (rows encodedRows) finish() json.RawMessage {
 }
 
 type datasetScan func(func(engine.Result) error) error
-
-func (s *Server) queryPackageDataset(rq *request, caller *caller, cfg engine.Config, binding registeredTable, name string, public publicDataset,
-	script publishedRuleScript, inputID string, params map[string]any, output serviceOutput, merge *combinedGroup) (body, resultDatasetProof, int, error) {
-	access, ok := caller.Data[binding.Table.ID]
-	cfg, projection, err := publishedDatasetProjection(rq, cfg, binding, public, &script, access, ok)
-	if err != nil {
-		return nil, resultDatasetProof{}, 0, err
-	}
-	scan := func(visit func(engine.Result) error) error {
-		return s.walkCompleteDataset(rq, cfg, public.DatasetID, caller.Data, params, engine.Options{
-			PublicFieldIDs: public.Fields, IncludeSourceKeys: true,
-		}, visit)
-	}
-	proof := resultDatasetProof{binding.Table.ID, budgetEffectScope(rq, binding, access, &budgetProfile{})}
-	if script.Plan.isAnalysis() {
-		data, count, err := s.completeAnalysis(rq.r.Context(), scan, script, name, output)
-		return data, proof, count, err
-	}
-	if merge != nil {
-		before := merge.data.counts.SourceRowCount
-		err := script.Plan.scanDecisions(scan, outputData, merge.data.addBatch)
-		return nil, proof, merge.data.counts.SourceRowCount - before, err
-	}
-	if script.Plan.isTablePlan() {
-		var data body
-		var count int
-		if script.Plan.Group != nil {
-			data, count, err = script.completeGroupOutput(scan, name, output)
-		} else {
-			data, count, err = script.completeRowOutput(scan, name, output)
-		}
-		return data, proof, count, err
-	}
-	sample := effectSample{table: binding.Table, access: access, name: name, budget: effectBudgetProfile(rq, binding, projection)}
-	data, count, err := s.completeBudgetOutput(rq, scan, sample, script, inputID)
-	return data, proof, count, err
-}
 
 func (script publishedRuleScript) completeRowOutput(scan datasetScan, name string, output serviceOutput) (body, int, error) {
 	var records, conclusions encodedRows

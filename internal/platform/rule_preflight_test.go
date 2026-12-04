@@ -15,7 +15,7 @@ import (
 
 func preflightFixture(t *testing.T) (*Server, tenantState, *object) {
 	t.Helper()
-	table := engine.Table{ID: "inventory", SourceID: "warehouse", Name: "库存表",
+	table := engine.Table{ID: "inventory", SourceID: "warehouse", Name: "库存表", SortKeyFieldIDs: []string{"quantity"},
 		Fields: []engine.Field{{ID: "quantity", Alias: "quantity", Type: "integer"}}}
 	s := &Server{tables: map[string]engine.Table{table.ID: table}}
 	scope := newTenant("test", "测试", "formal", "editor", map[string]grant{table.ID: {Usable: []string{"quantity"}, Readable: []string{"quantity"}}})
@@ -178,7 +178,8 @@ func ruleEditorHTTPFixture(t *testing.T) (*Server, tenantState, *object) {
 	CREATE TEMP TABLE rulehub_sessions (user_id text, csrf text, digest text, login_issuer text, expires_at timestamptz);
 	CREATE TEMP TABLE rulehub_local_identities (user_id text, issuer text, subject text, display_name text, disabled boolean, platform_admin boolean);
 	CREATE TEMP TABLE rulehub_audit_events (scope_id text, request_id text, actor text, action text, object_code text, occurred_at timestamptz);
-	CREATE TEMP TABLE rulehub_scene_effect_cards (tenant_id text, scene_code text, scene_version int, dataset_id text, config_hash text, scope_hash text, card jsonb, saved_at timestamptz);
+	CREATE TEMP TABLE rulehub_scene_effect_cards (tenant_id text, scene_code text, scene_version int, dataset_id text, config_hash text, scope_hash text, card jsonb, saved_at timestamptz,
+		UNIQUE(tenant_id,scene_code,scene_version,config_hash,dataset_id,scope_hash));
 	INSERT INTO rulehub_local_identities VALUES ('editor','haier-iam','editor','Editor',false,true)`)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +200,32 @@ func ruleEditorHTTPFixture(t *testing.T) (*Server, tenantState, *object) {
 // objects are connection-local, including audit and published preview storage.
 func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	s, scope, rule := ruleEditorHTTPFixture(t)
+	s.source = fieldValuesTestSource{}
+	authored := 0
+	// The empty source still requires a real generation request before publishing
+	// its simple threshold rule. The mock replays that candidate's empty final step.
+	pi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const code = "({rows,state})=>({state,records:rows})"
+		switch {
+		case strings.HasSuffix(r.URL.Path, "generate-analysis"):
+			var req struct{ Specification body }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Specification["datasetId"] != "warehouse" || req.Specification["operations"] == nil {
+				t.Errorf("missing dataset contract: %v", err)
+			}
+			authored++
+			raw, _ := json.Marshal(body{"dataset": "warehouse", "script": code, "checks": []body{{"rows": []body{}, "expected": []body{}}}})
+			_ = json.NewEncoder(w).Encode(body{"source": reducerPrefix + string(raw)})
+		case strings.HasSuffix(r.URL.Path, "execute-step"):
+			_ = json.NewEncoder(w).Encode(body{"state": nil, "records": []body{}, "sha256": scriptDigest(code)})
+		default:
+			t.Errorf("unexpected Pi operation %s", r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer pi.Close()
+	if err := s.ConfigurePiAgent(pi.URL, "test"); err != nil {
+		t.Fatal(err)
+	}
 	ctx, db := t.Context(), s.store.db
 	call := func(action, payload string, csrf string) (any, error) {
 		req := httptest.NewRequest("POST", "http://localhost"+adminPath+"/records/test/rule-configurations/stock/"+action, strings.NewReader(payload))
@@ -250,7 +277,8 @@ func TestRulePreflightDoesNotWriteAndPublishedPlanMatches(t *testing.T) {
 	}
 	plans := rendered.(body)["datasets"].([]*datasetExecutionPlan)
 	pack := saved.Resources[ruleConfigurations][rule.Code].Versions[1].RulePackage
-	if len(plans) != 1 || pack == nil || pack.script("warehouse") == nil || pack.script("warehouse").PlanSHA256 != jsonFingerprint(plans[0]) {
+	if authored != 1 || len(plans) != 1 || !plans[0].isAnalysis() || pack == nil || pack.script("warehouse") == nil ||
+		pack.script("warehouse").Source == "" || pack.script("warehouse").PlanSHA256 != jsonFingerprint(plans[0]) {
 		t.Fatal("persisted package differs from preview", pack)
 	}
 }

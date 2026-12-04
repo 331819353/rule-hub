@@ -9,6 +9,7 @@ import (
 // ForDataset projects one data set to the existing single-table execution model.
 func (cfg Config) ForDataset(id string) (Config, bool) {
 	if cfg.Datasets == nil {
+		cfg.DataScope.FixedFilter = cfg.resolveLocalFilter(cfg.DataScope.FixedFilter)
 		return cfg, id == ""
 	}
 	if len(cfg.Datasets) == 0 {
@@ -29,7 +30,7 @@ func (cfg Config) ForDataset(id string) (Config, bool) {
 		cfg = cfg.ForSourceRows()
 	}
 	cfg.DataScope.TableID = dataset.TableID
-	cfg.DataScope.FixedFilter = dataset.Filter
+	cfg.DataScope.FixedFilter = cfg.resolveLocalFilter(dataset.Filter)
 	return cfg, true
 }
 
@@ -74,7 +75,7 @@ const maxAnalysisMarkdownBytes = 256 << 10
 const maxDatasetNameRunes = 40
 
 func AgentConfigIssues(cfg Config) []Issue {
-	var issues []Issue
+	issues := cfg.LocalParameterIssues()
 	if len(cfg.AnalysisMarkdown) > maxAnalysisMarkdownBytes {
 		issues = append(issues, issue("/config/analysisMarkdown", "分析文档最多 256 KiB"))
 	}
@@ -111,6 +112,9 @@ func AgentConfigIssues(cfg Config) []Issue {
 				issues = append(issues, issue(filterPath+"/values", "请至少填写一个固定值或选择参数"))
 			}
 			for k, value := range filter.Values {
+				if value.LocalParameterID != "" {
+					continue // LocalParameterIssues checked the reference and its exclusive source.
+				}
 				valuePath := fmt.Sprintf("%s/values/%d", filterPath, k)
 				switch {
 				case value.Fixed != "" && value.ParameterID != "":

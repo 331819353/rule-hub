@@ -37,6 +37,16 @@ var (
 	ErrUserAuthorizationUnavailable = errors.New("current-user Haier IAM authorization is unavailable")
 )
 
+// resultHTTPStatus retains retry information without exposing the endpoint or credentials.
+type resultHTTPStatus struct {
+	code       int
+	retryAfter string
+}
+
+// Error and Unwrap preserve the public error classification used by connection tests.
+func (e *resultHTTPStatus) Error() string { return ErrResponseStatus.Error() }
+func (e *resultHTTPStatus) Unwrap() error { return ErrResponseStatus }
+
 type Config struct {
 	BaseURL     string   `json:"baseUrl"`
 	AuthType    string   `json:"authType"`
@@ -458,7 +468,7 @@ func (p *Tester) get(ctx context.Context, cfg Config, credentials Credentials, t
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()
-		return nil, ErrResponseStatus
+		return nil, &resultHTTPStatus{code: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	}
 	return resp, nil
 }

@@ -382,11 +382,14 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	if hasBudget {
 		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
 	}
+	if kind == "conclusion-services" && (hasAnalysis || hasRowPlan || hasGroupPlan) {
+		op.Fields = append(op.Fields, topicAPIField{"sections[].unitConclusion / topicConclusion", "object", "依据所选数据集的加工记录综合分析，含 sections、styledText 和 evidence；每条通用证据含 datasetId、row、data"})
+	}
 	if hasAnalysis {
 		prefix := "sections[].datasets[]."
-		op.Fields = append(op.Fields, topicAPIField{prefix + "scriptSha256", "string", "本次执行的 Agent 分析脚本摘要"})
+		op.Fields = append(op.Fields, topicAPIField{prefix + "scriptSha256", "string", "发布的 Agent 分析脚本摘要"}, topicAPIField{prefix + "processing", "object", "分块执行的批次数、拆分次数、修复次数和实际脚本摘要"})
 		if kind == "conclusion-services" {
-			op.Fields = append(op.Fields, topicAPIField{prefix + "conclusions[]", "array", "脚本生成的结论正文、来源行号和对应的授权证据"})
+			op.Fields = append(op.Fields, topicAPIField{prefix + "conclusions[]", "array", "既有版本可附逐行结论。新加工脚本的综合结论见 unitConclusion 和 topicConclusion"})
 		} else {
 			op.Fields = append(op.Fields, topicAPIField{prefix + "records[].data", "object", "脚本输出的加工数据"})
 		}

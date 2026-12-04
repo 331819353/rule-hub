@@ -184,7 +184,11 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		switch budgetInstruction(instruction) {
 		case "统计前剔除负收入的退货记录，再按渠道汇总", "剔除负收入后按渠道汇总":
 			if profile == nil {
-				return nil, badConfig(path+"/instruction", "规则「"+rule.Name+"」需要包含收入和渠道的预算模板")
+				// API and non-template database inputs bind their own income and
+				// channel aliases in the authored script.
+				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindBudget, Field: path + "/instruction",
+					Instruction: rule.Instruction, Message: "由 Pi 根据本数据集的收入和渠道字段编写加工脚本"})
+				continue
 			}
 			field, op, value, action = profile.actual, "lt", "0", "dropRow"
 			plan.Contract = budgetPackageContract

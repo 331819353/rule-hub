@@ -159,7 +159,7 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 			responseFields["sourceRowCount"] = body{"type": "integer", "minimum": 0}
 			responseFields["outputType"] = body{"const": output}
 			if kind == "conclusion-services" {
-				responseFields["topicConclusion"] = body{"type": "object", "properties": body{"styledText": body{"type": "object", "additionalProperties": conclusionPartsSchema()}}}
+				responseFields["topicConclusion"] = processedReportSchema()
 			}
 		} else {
 			page := props["page"].(body)

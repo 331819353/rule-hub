@@ -9,14 +9,11 @@ input.datasets 每项有唯一 id、数据集名称 name、日/月粒度 grain�
 
 export type BudgetPresentation = { views: string[]; gapColors: boolean }
 
-// The model's example and the frozen contract use the same executable algorithm.
-export function budgetPackageSource(presentation: BudgetPresentation) {
-  return `(input) => {
-  const dataset = input.datasets[0];
-  const views = ${JSON.stringify(presentation.views)};
-  const gapColors = ${presentation.gapColors};
+// Exact numeric aggregation shared by the sandbox fixture and scripts that
+// explicitly call budgetGroups. Its source is embedded in the released function.
+const budgetGroupsFunction = `(rows) => {
   const groups = new Map();
-  for (const row of dataset.rows) {
+  for (const row of rows) {
     const actual = BigInt(row.actualCents);
     const budget = BigInt(row.budgetCents);
     for (const [period, channel] of [["", ""], [row.period, ""], [row.period, row.channel]]) {
@@ -39,11 +36,26 @@ export function budgetPackageSource(presentation: BudgetPresentation) {
     if ((actual < 0n) !== (budget < 0n)) value = -value;
     return value.toString();
   };
-  return {datasets: [{id: dataset.id, views, gapColors, groups: Array.from(groups.values(), group => ({
+  return Array.from(groups.values(), group => ({
     period: group.period, channel: group.channel, rows: group.rows, through: group.through,
     actualCents: group.actual.toString(), budgetCents: group.budget.toString(),
     gapCents: (group.actual - group.budget).toString(), attainmentBps: ratio(group.actual, group.budget)
-  }))}]};
+  }));
+}`
+
+/** Link the budget arithmetic used by the author's code before testing and hashing
+ * it. The signed script replays in an ordinary JS sandbox without host helpers. */
+export function linkBudgetGroups(source: string) {
+  if (!/\bbudgetGroups\b/.test(source) || source.startsWith('/*rulehub:budget-groups-v1*/')) return source
+  return '/*rulehub:budget-groups-v1*/(input)=>{const budgetGroups=' + budgetGroupsFunction + ';return (' + source + '\n)(input);}'
+}
+
+/** Build a standalone reference fixture for the independent replay tests. */
+export function budgetPackageSource(presentation: BudgetPresentation) {
+  return `(input) => {
+  const dataset = input.datasets[0];
+  const groups = (${budgetGroupsFunction})(dataset.rows);
+  return {datasets: [{id: dataset.id, views: ${JSON.stringify(presentation.views)}, gapColors: ${presentation.gapColors}, groups}]};
 }`
 }
 
@@ -52,6 +64,7 @@ export const packagePrompt = `你为发布的经营规则编写可复用的 Java
 对非空输入计算总计、各期合计、各期各渠道三个层级的所有分组。总计的 period 和 channel 都是空字符串；各期合计只填 period；渠道组两项都填。rows 是组内条数，actualCents 与 budgetCents 各自求和，gapCents 是两者之差，attainmentBps 为实际合计乘 10000 除以预算合计，绝对值四舍五入再恢复正负号，预算为零返回 null。金额和达成率以十进制整数字符串返回，可用 Map 和 JSON.stringify([period, channel]) 分组。
 可按此精确舍入：令 n=abs(实际合计)*10000n，d=abs(预算合计)，q=n/d，若 (n%d)*2n>=d 则 q+1n，最后根据实际与预算的符号恢复正负。每行写入三个不同的组，不能因月、日或单一渠道而省略分组。
 返回 {datasets:[{id,views,gapColors,groups:[{period,channel,rows,actualCents,budgetCents,gapCents,attainmentBps,through}]}]}。id 从输入读取，空输入时 groups 为 []。period、channel、through 必须始终为字符串，缺值用空字符串，禁止返回 null 或省略。只有预算为零的 attainmentBps 才允许 null。views 按需要选 overview（总计）、periods（期间合计）、channels（渠道明细）、largestGaps（各期最大缺口）、trend（达成率走势），至少一项且不能重复。gapColors 是否应用达标绿未达标红，为布尔值。同一个脚本各批次使用固定视图和标色。若输入含 rule.presentation，严格使用其 gapColors 和指定的 views 顺序。须提交 register_scripts({scripts:[{datasetId,source}]})。
+先核对 rule.columns、inputMapping、fieldProfile 和单元设计。编写脚本时可直接调用纯函数 budgetGroups(rows)，它返回上述三个分组层级的精确数值。平台在试跑前把此函数的源码嵌入你的脚本。运行时输入仅含 input.datasets[0] 的 id、grain、rows；规则、设计和展示选择均为编写时依据。每一笔传入的 rows 都已通过授权和前置筛选（包括退货剔除），必须全部参与校验及累计，合成试验中的负值也参与计算。views 未指定时自行选择非空视图，按照本集规则把 views 数组和 gapColors 布尔值写入代码。例如 source 可写为 (input)=>{const d=input.datasets[0];return {datasets:[{id:d.id,views:["overview"],gapColors:false,groups:budgetGroups(d.rows)}]}}。请按实际设计调整该脚本。
 下面是此数值契约的可复用函数示例。编写每份源文件时可沿用其中分组和舍入的实现，依据该数据集已发布规则填写视图和标色。不要把说明或代码围栏放进 source。
 ${budgetPackageSource({ views: ['overview', 'periods', 'channels'], gapColors: false })}`
 
@@ -211,6 +224,9 @@ export async function preflightPublishedCalculation(script: string, grain: strin
   }
 }
 
+/** Distinguishes a resource limit (eligible for a smaller batch) from a data or script defect. */
+export class SandboxCapacityError extends Error {}
+
 /** Runs a synchronous function in a fresh QuickJS context. Whole-dataset queries
  * have a larger bounded heap and time budget than the small budget-template batches. */
 export async function executeSandbox(script: string, input: object, signal: AbortSignal, deterministic: boolean, wholeDataset = false): Promise<unknown> {
@@ -233,10 +249,16 @@ export async function executeSandbox(script: string, input: object, signal: Abor
     return stringify(calculate(data));
   })(JSON.parse(${encoded}), JSON.stringify)`, 'calculation.js', { type: 'global' })
   if (!output.alive || output.error || context.typeof(output.value) !== 'string') {
-    throw new Error('脚本执行失败，请检查语法、输入输出结构和循环')
+    signal.throwIfAborted()
+    const fault = output.error ? context.dump(output.error) : undefined
+    if (performance.now() >= deadline || /out of memory|interrupted|stack overflow/i.test(String(fault?.message))) {
+      throw new SandboxCapacityError('脚本执行失败，沙箱资源不足，请缩小分块或精简中间状态')
+    }
+    const kind = ['TypeError','RangeError','SyntaxError','ReferenceError'].includes(fault?.name) ? fault.name : '数据或脚本异常'
+    throw new Error('脚本执行失败（' + kind + '），请排查字段类型、空值及返回结构')
   }
   const json = context.getString(output.value)
-  if (Buffer.byteLength(json) > (wholeDataset ? 4 * 1024 * 1024 : 120 * 1024)) throw new Error('脚本输出超出上限')
+  if (Buffer.byteLength(json) > (wholeDataset ? 4 * 1024 * 1024 : 120 * 1024)) throw new SandboxCapacityError('脚本输出超出上限')
   return JSON.parse(json)
 }
 

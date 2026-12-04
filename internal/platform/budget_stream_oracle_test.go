@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	goora "github.com/sijms/go-ora/v2"
@@ -78,7 +79,7 @@ func TestOraclePublishedBudgetStream(t *testing.T) {
 	if err := s.credentials.put(ctx, tx, scope.ID, "oracle", password); err != nil {
 		t.Fatal(err)
 	}
-	rq := &request{r: httptest.NewRequest("POST", "/api/v1/topics/budget/data", nil).WithContext(ctx), tenant: scope, tx: tx}
+	rq := &request{w: httptest.NewRecorder(), r: httptest.NewRequest("POST", "/api/v1/topics/budget/data", nil).WithContext(ctx), tenant: scope, tx: tx}
 	binding, _ := s.resolveTable(scope, table.ID)
 	cfg := engine.Config{Name: "Budget", DataScope: engine.Scope{TableID: table.ID}}
 	var allowed, shown []string
@@ -92,11 +93,12 @@ func TestOraclePublishedBudgetStream(t *testing.T) {
 	slices.Sort(shown)
 	principal := &caller{Data: map[string]grant{table.ID: {Organizations: entry.Organizations, Usable: allowed, Readable: allowed}}}
 	script := publishedRuleScript{packageSource: packageSource{DatasetID: "budget", Source: string(source)}, SHA256: scriptDigest(string(source)), Grain: "day", FieldIDs: shown, Views: []string{"overview", "periods", "channels"}}
-	actual, _, count, err := s.queryPackageDataset(rq, principal, cfg, binding, "预算", publicDataset{DatasetID: "budget", Fields: shown}, script, "budget", nil, outputData, nil)
+	snapshot, _, err := s.publishedDatasetSnapshot(rq, time.Now(), principal, reference{}, cfg, binding, "预算", publicDataset{DatasetID: "budget", Fields: shown}, script, "budget", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := actual["groups"].([]dbconnection.BudgetAggregate)
+	actual := snapshot.output("")
+	count, got := snapshot.Count, snapshot.Groups
 	db, err := sql.Open("oracle", goora.BuildUrl(conn.Host, conn.Port, conn.Database, conn.Username, password, nil))
 	if err != nil {
 		t.Fatal(err)

@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import { runWorkflow } from '../dist/agent-workflow.js'
-import { packagePrompt } from '../dist/calculation.js'
+import { budgetPackageSource, packagePrompt } from '../dist/calculation.js'
 import { optimizationParameters, validateRuleOptimization } from '../dist/rule-results.js'
 
 const host = '127.0.0.1'
@@ -800,18 +800,28 @@ const packageInput = {
 const packageSource = packagePrompt.slice(packagePrompt.indexOf('\n(input) =>') + 1)
 const wrongPackageSource = packageSource.replace('(group.actual - group.budget).toString()', 'group.actual.toString()')
 
-test('publishes fixed budget plans through HTTP without requesting a model and replays the exact script', { timeout: 12_000 }, async t => {
-  const service = await startService(t, () => assert.fail('fixed contracts must not require a provider'))
+test('authors each fixed Oracle budget contract from its schema and replays its pinned script', { timeout: 12_000 }, async t => {
   const daily = { id: 'daily', grain: 'day', rule: { presentation: { gapColors: true, views: ['channels', 'overview', 'largestGaps'] } } }
   const monthly = { id: 'monthly', grain: 'month', rule: { presentation: { views: ['periods', 'trend'], gapColors: false } } }
-  const request = { datasets: [monthly, daily], correction: '' }
-  const generate = () => service.run('generate-package', request, undefined, undefined, undefined, scopeHeaders('rule-publish', publishSession))
-  const generated = await generate()
-  assert.equal(generated.status, 200)
-  const result = await generated.json()
-  assert.deepEqual(result.scripts.map(s => s.datasetId), ['monthly', 'daily'])
-  assert.deepEqual(await (await generate()).json(), result)
-  for (const [i, { source }] of result.scripts.entries()) {
+  const request = { datasets: [monthly, daily] }
+  const service = await startService(t, (payload, turn) => {
+    const { datasets: [contract] } = JSON.parse(messageText(payload.messages.find(m => m.role === 'user')))
+    assert.equal(contract.fieldProfile.actualCents.numericText, 1)
+    assert.equal(contract.sampleRows, undefined)
+    if (turn % 3 === 1) return plan
+    if (turn % 3 === 2) {
+      const { views, gapColors } = contract.rule.presentation
+      const source = `({datasets:[d]})=>({datasets:[{id:d.id,views:${JSON.stringify(views)},gapColors:${gapColors},groups:budgetGroups(d.rows)}]})`
+      return tool('register_scripts', { scripts: [{ datasetId: contract.id, source }] })
+    }
+    return tool('complete_task', { candidate: 'v1', checks: ['已复核预算口径。'] })
+  })
+  for (const [i, contract] of request.datasets.entries()) {
+    const generated = await service.run('generate-package', { datasets: [{ ...contract, sampleRows: [{ actualCents: '12345' }] }] })
+    assert.equal(generated.status, 200)
+    const { scripts: [{ datasetId, source }] } = await generated.json()
+    assert.equal(datasetId, contract.id)
+    assert.match(source, /const budgetGroups=/)
     const { grain, rule: { presentation } } = request.datasets[i]
     const period = grain === 'month' ? '2026-11' : '2026-11-28'
     const rows = [
@@ -831,7 +841,7 @@ test('publishes fixed budget plans through HTTP without requesting a model and r
     assert.equal(out.groups.find(g => g.channel === '甲').attainmentBps, null)
     assert.equal(out.groups.find(g => g.channel === '乙').attainmentBps, '-313')
   }
-  assert.equal(service.turns.length, 0)
+  assert.equal(service.turns.length, 6)
 })
 
 test('keeps unrecognized package instructions on the agent path without discarding fields', { timeout: 12_000 }, async t => {
@@ -860,13 +870,13 @@ test('keeps unrecognized package instructions on the agent path without discardi
   assert.equal(service.turns.length, cases.length)
 })
 
-test('keeps the fixed script and calls the agent for the open contract in a mixed package', { timeout: 12_000 }, async t => {
+test('requires the agent to author both the fixed and open scripts in a mixed package', { timeout: 12_000 }, async t => {
   const pending = { id: 'open', grain: 'day', rule: { note: '旧版契约，展示规则由发布代理生成' } }
   const fixed = { id: 'fixed', grain: 'month', rule: { presentation: { views: ['trend'], gapColors: true } } }
   const service = await startService(t, (payload, turn) => {
-    assert.deepEqual(JSON.parse(messageText(payload.messages.find(message => message.role === 'user'))).datasets, [pending])
+    assert.deepEqual(JSON.parse(messageText(payload.messages.find(message => message.role === 'user'))).datasets, [pending, fixed])
     if (turn === 1) return plan
-    if (turn === 2) return tool('register_scripts', { scripts: [{ datasetId: pending.id, source: packageSource }] })
+    if (turn === 2) return tool('register_scripts', { scripts: [{ datasetId: pending.id, source: packageSource }, { datasetId: fixed.id, source: budgetPackageSource(fixed.rule.presentation) }] })
     return tool('complete_task', { candidate: 'v1', checks: ['已复核合成样本。'] })
   })
   const response = await service.run('generate-package', { datasets: [pending, fixed] })
@@ -966,4 +976,87 @@ test('page help can select only known facts and has no editing tool', { timeout:
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), { ids: ['status'] })
   assert.equal(service.turns.length, 2)
+})
+
+test('plans, diagnoses, revises and reviews a chunked API transformation against frozen cases', async t => {
+  const script = '({rows,state,done})=>{const n=(state??0)+rows.reduce((n,r)=>n+(r.amount==null?0:Number(r.amount)),0);return {state:n,records:done&&n?[{total:n}]:[]}}'
+  const checks = [{ rows: [{amount:'2'},{amount:'3'}], expected:[{total:5}] }]
+  const actions = [
+    tool('plan_task',{steps:['核对接口字段','计算跨页合计']}),
+    tool('run_data_script',{script:'()=>({state:0,records:[]})',checks,cardinality:'aggregate-or-other'}),
+    tool('inspect_data',{dataset:'d1'}),
+    tool('plan_task',{steps:['排查空值','按全局累计值完成汇总']}),
+    tool('run_data_script',{script,checks,cardinality:'aggregate-or-other'}),
+    tool('complete_task',{candidate:'v2',checks:['分块和空值均已验证']}),
+  ]
+  const service = await startService(t, (_payload, turn) => actions[turn-1])
+  const response = await service.run('generate-analysis',{specification:{stage:'process-data',design:'金额合计'},rows:[{amount:'9',name:'private-example'}, {amount:null}]})
+  assert.equal(response.status,200)
+  const {source} = await response.json()
+  assert.ok(source.startsWith('/*rulehub:batch-v1*/'))
+  const { executeSandbox } = await import('../dist/calculation.js')
+  const compatible = await executeSandbox(source,{rows:[{amount:'20'},{amount:'22'}]},new AbortController().signal,true,true)
+  assert.deepEqual(compatible,{records:[{total:42}],conclusions:[]})
+  const logs = await service.workflowLogs(1)
+  assert.equal(logs[0].rejected,1)
+  assert.ok(service.turns.some(turn => JSON.stringify(turn.messages).includes('差异字段') || JSON.stringify(turn.messages).includes('预期 1 行')))
+  assert.ok(service.turns.every(turn=>!JSON.stringify(turn.messages).includes('private-example')))
+  const replay = await service.run('execute-analysis',{source,rows:[{amount:'20'},{amount:'22'},{amount:null}]})
+  assert.deepEqual((await replay.json()).records,[{total:42}])
+})
+
+test('a processed conclusion reads both complete datasets and resolves references past the model examples', async t => {
+  const source = '({datasets})=>{const picks=datasets.map(d=>({dataset:d.id,row:d.rows.length}));return {title:"比较",sections:[{heading:"结果",layout:"table",columns:["来源","指标"],rows:datasets.map(d=>[d.name,String(d.rows.at(-1).value)])}],references:picks,tones:{"/sections/0/rows/1/1":"emphasis"}}}'
+  const actions = [tool('plan_task',{steps:['核对两套口径']}),tool('run_conclusion',{script:source.replace('/rows/1/1','/rows/9/1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
+  const service = await startService(t, (_payload,turn)=>actions[turn-1])
+  const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',rule:{},rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
+  const resp = await service.run('processed-conclusion',{title:'比较',design:'列出末项',datasets})
+  assert.equal(resp.status,200)
+  const report = await resp.json()
+  assert.deepEqual(report.sections[0].rows,[['A','late-a'],['B','late-b']])
+  assert.deepEqual(report.references,[{dataset:'d1',row:3},{dataset:'d2',row:3}])
+  assert.ok(!JSON.stringify(service.turns[0].messages).includes('late-a'))
+})
+
+// Check a valid, partition-independent function that nevertheless pollutes the
+// API's one-record-per-order dataset with a seemingly plausible total row.
+test('rejects an extra summary in a one-record-per-input rule', async () => {
+  const { verifyRecipe } = await import('../dist/dataset-reducer.js')
+  const script='({rows,state,done})=>({state:(state||0)+rows.length,records:done?(state>1?[{max:99}]:[]):rows})'
+  await assert.rejects(verifyRecipe(script,[{rows:[{id:'a'}],expected:[{id:'a'}]}],[{id:'a'},{id:'b'}],new AbortController().signal,'one-per-input'), /输入 2 行、输出 3 行/)
+})
+
+// Use the real sidecar HTTP and QuickJS checkpoints. A later API page contains
+// a missing value that was absent when the signed recipe was published.
+test('repairs a failed API page, keeps the released examples, and replays more than 8 MiB in chunks', {timeout:30_000}, async t => {
+  const { freezeRecipe, readRecipe } = await import('../dist/dataset-reducer.js')
+  const initial='({rows,state,done})=>{let s=BigInt(state??0);for(const r of rows)s+=BigInt(r.amount.trim());return {state:String(s),records:done&&state!==null?[{sum:String(s)}]:[]}}'
+  const corrected=initial.replace('BigInt(r.amount.trim())','BigInt(r.amount?.trim()||0)')
+  const checks=[{rows:[{amount:'4'},{amount:'6'}],expected:[{sum:'10'}]}]
+  const locked=freezeRecipe(initial,checks,'aggregate-or-other')
+  const actions=[tool('plan_task',{steps:['定位异常字段','核对原用例并重放']}),
+    tool('inspect_data',{dataset:'d1'}),tool('run_data_script',{script:corrected,checks,cardinality:'aggregate-or-other'}),
+    tool('complete_task',{candidate:'v1',checks:['空值按已发布业务约定计零']})]
+  const svc=await startService(t,(_payload,turn)=>actions[turn-1])
+  const fault=await svc.run('execute-step',{script:initial,mode:'data',rows:[{amount:null}],dataset:'d1',state:'20',done:false,offset:10})
+  assert.equal(fault.status,422)
+  assert.deepEqual(await fault.json(),{error:'step_invalid'})
+  const repaired=await svc.run('repair-analysis',{specification:{stage:'process-data',originalRecipe:locked,design:'金额合计，空值计零',diagnostic:'第 11 笔类型异常'},rows:[{amount:null}]})
+  assert.equal(repaired.status,200)
+  const {source}=await repaired.json()
+  const recipe=readRecipe(source)
+  assert.deepEqual(recipe.checks,checks)
+  const padding='x'.repeat(16*1024)
+  let state=null, offset=0
+  for(let page=0;page<9;page++){
+    const rows=Array.from({length:64},(_,i)=>({padding,amount:page===0&&i===10?null:'2'}))
+    const response=await svc.run('execute-step',{script:recipe.script,mode:'data',rows,dataset:'d1',state,done:false,offset})
+    assert.equal(response.status,200)
+    const out=await response.json()
+    assert.deepEqual(out.records,[])
+    state=out.state;offset+=rows.length
+  }
+  const end=await svc.run('execute-step',{script:recipe.script,mode:'data',rows:[],dataset:'d1',state,done:true,offset})
+  assert.deepEqual((await end.json()).records,[{sum:'1150'}])
+  assert.equal(svc.turns.length,4)
 })

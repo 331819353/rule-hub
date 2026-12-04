@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	"golang.org/x/sync/errgroup"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
@@ -30,14 +29,16 @@ type packageSource struct {
 
 type publishedRuleScript struct {
 	packageSource
-	SHA256     string                `json:"sha256"`
-	Grain      string                `json:"grain"`
-	RuleIDs    []string              `json:"ruleIds"`
-	FieldIDs   []string              `json:"fieldIds"`
-	Views      []string              `json:"views"`
-	GapColors  bool                  `json:"gapColors"`
-	Plan       *datasetExecutionPlan `json:"plan,omitempty"`
-	PlanSHA256 string                `json:"planSha256,omitempty"`
+	Specification body                  `json:"specification,omitempty"`
+	DataOnly      bool                  `json:"dataOnly,omitempty"`
+	SHA256        string                `json:"sha256"`
+	Grain         string                `json:"grain"`
+	RuleIDs       []string              `json:"ruleIds"`
+	FieldIDs      []string              `json:"fieldIds"`
+	Views         []string              `json:"views"`
+	GapColors     bool                  `json:"gapColors"`
+	Plan          *datasetExecutionPlan `json:"plan,omitempty"`
+	PlanSHA256    string                `json:"planSha256,omitempty"`
 }
 
 func (p *publishedRulePackage) script(datasetID string) *publishedRuleScript {
@@ -120,16 +121,10 @@ type packageReleaseInput struct {
 	card   *ruleEffectCard
 }
 
-type plannedRuleDataset struct {
-	spec   publishedRuleScript
-	table  engine.Table
-	access grant
-}
-
 type rulePreflight struct {
 	config   engine.Config
 	design   string
-	datasets []plannedRuleDataset
+	datasets []publishedRuleScript
 	// gaps collects capabilities the executor could not evaluate. They are
 	// persisted on release so maintainers can fill them later.
 	gaps []capabilityGap
@@ -138,7 +133,7 @@ type rulePreflight struct {
 func (p rulePreflight) view() body {
 	plans := make([]*datasetExecutionPlan, 0, len(p.datasets))
 	for _, dataset := range p.datasets {
-		plans = append(plans, dataset.spec.Plan)
+		plans = append(plans, dataset.Plan)
 	}
 	out := body{"datasets": plans}
 	if gaps := capabilityGapView2(p.gaps); len(gaps) > 0 {
@@ -213,11 +208,12 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 			return rulePreflight{}, err
 		}
 		profile := effectBudgetProfile(rq, binding, projection)
-		plan, err := compileDatasetPlan(cfg, dataset.DatasetID, projection, binding.Table, profile)
+		scoped := scopedAuthorConfig(cfg, dataset.DatasetID)
+		plan, err := compileDatasetPlan(scoped, dataset.DatasetID, projection, binding.Table, profile)
 		if err != nil && len(visible) != len(projection) {
 			// Only expose a diagnostic the editor could reproduce with visible
 			// fields. A hidden field can otherwise change a lookup into an ambiguity.
-			_, visibleErr := compileDatasetPlan(cfg, dataset.DatasetID, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
+			_, visibleErr := compileDatasetPlan(scoped, dataset.DatasetID, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
 			if visibleErr == nil || visibleErr.Error() != err.Error() || asProblem(visibleErr).Field != asProblem(err).Field {
 				return rulePreflight{}, denied()
 			}
@@ -225,14 +221,19 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 		if err != nil {
 			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
 		}
-		if plan == nil {
-			continue
+		if plan != nil && !plan.needsAnalysis() && (!plan.checkFields(visible) || !packageFieldsUsable(ruleInputFields(access), plan.PhysicalInputs)) {
+			return rulePreflight{}, denied()
 		}
-		if plan.needsAnalysis() {
-			plan = analysisPlan(dataset.DatasetID, plan.Native, visible, binding.Table)
-			if len(plan.Fields) == 0 {
+		if len(visible) != len(projection) {
+			// Rebind any hints to the author's own projection before they leave Rule Hub.
+			plan, err = compileDatasetPlan(scoped, dataset.DatasetID, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
+			if err != nil {
 				return rulePreflight{}, denied()
 			}
+		}
+		plan, err = authoredDatasetPlan(dataset.DatasetID, plan, visible, binding.Table)
+		if err != nil {
+			return rulePreflight{}, err
 		}
 		spec := publishedRuleScript{packageSource: packageSource{DatasetID: dataset.DatasetID},
 			FieldIDs: plan.fieldIDs(), RuleIDs: scopedPackageRuleIDs(cfg, selected, dataset.DatasetID),
@@ -250,7 +251,7 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 			}
 			checked.gaps = append(checked.gaps, gap)
 		}
-		checked.datasets = append(checked.datasets, plannedRuleDataset{spec: spec, table: binding.Table, access: access})
+		checked.datasets = append(checked.datasets, spec)
 	}
 	return checked, checked.validateCombinedGroups()
 }
@@ -273,95 +274,107 @@ func planDatasetError(err error, dataset engine.Dataset, table engine.Table, ind
 	return &diagnostic
 }
 
-func (s *Server) collectPackageReleaseInputs(rq *request, checked rulePreflight) ([]packageReleaseInput, error) {
-	var inputs []packageReleaseInput
-	for _, dataset := range checked.datasets {
-		spec := dataset.spec
-		plan := spec.Plan
-		if plan.isTablePlan() {
-			spec.Grain, spec.SHA256 = "row", spec.PlanSHA256
-			if plan.Group != nil {
-				spec.Grain = "group"
-			}
-			inputs = append(inputs, packageReleaseInput{spec: spec, sample: effectSample{table: dataset.table, access: dataset.access}})
-			continue
-		}
-		sample, err := s.collectEffectSample(rq, checked.config, spec.DatasetID, rulePreviewSampleSize)
-		if err != nil {
-			return nil, err
-		}
-		if plan.isAnalysis() {
-			spec.Grain = "dataset"
-			rule := analysisSpecification(checked.config, checked.design, sample, plan)
-			inputs = append(inputs, packageReleaseInput{sample: sample, spec: spec, rule: rule, scope: rq.tenant.ID + "/" + sample.scope})
-			continue
-		}
-		if sample.budget == nil || !slices.Equal(spec.FieldIDs, packageFieldIDs(sample.budget, sample.Columns)) {
-			return nil, denied()
-		}
-		sample.Rows, err = plan.filterBudgetRows(sample.Rows)
-		if err != nil {
-			return nil, err
-		}
-		scope := rulePreviewScope(checked.config, spec.DatasetID)
-		input, err := s.prepareBudgetScript(rq, sample, scope, "", nil)
-		if err != nil {
-			return nil, err
-		}
-		if input == nil {
-			input, _, err = budgetScriptInput(sample, scope)
-			if err != nil {
-				return nil, err
-			}
-		}
-		spec.Grain = input.Grain
-		// Row filtering is already part of the checked plan. The budget script
-		// receives only eligible rows and the fixed aggregation contract.
-		inputs = append(inputs, packageReleaseInput{sample: sample, spec: spec, input: input, rule: body{"presentation": plan.Budget}})
+// collectReleaseInput reads one authorized sample and gives the author the same
+// specification as the editor. Recheck the projection after the preflight read.
+func (s *Server) collectReleaseInput(rq *request, checked rulePreflight, spec publishedRuleScript) (packageReleaseInput, error) {
+	sample, err := s.collectEffectSample(rq, checked.config, spec.DatasetID, rulePreviewSampleSize)
+	if err != nil {
+		return packageReleaseInput{}, err
 	}
-	return inputs, nil
+	plan := spec.Plan
+	if !plan.checkFields(sample.Columns) || !packageFieldsUsable(ruleInputFields(sample.access), spec.physicalInputs()) {
+		return packageReleaseInput{}, denied()
+	}
+	rule := analysisSpecification(checked.config, checked.design, sample, plan)
+	if plan.isAnalysis() {
+		spec.Grain, spec.DataOnly = "dataset", true
+		return packageReleaseInput{sample: sample, spec: spec, rule: rule, scope: rq.tenant.ID + "/" + sample.scope}, nil
+	}
+	return s.budgetAuthorInput(rq, sample, spec, rule, rulePreviewScope(checked.config, spec.DatasetID))
+}
+
+// authorRuleRelease completes one dataset's trial before reading the next source.
+// Release database locks during model calls, recheck access between datasets and
+// keep only publication cards and access proofs once a dataset has been processed.
+func (s *Server) authorRuleRelease(ctx context.Context, rq *request, checked rulePreflight, scene *object, raw json.RawMessage) (*publishedRulePackage, []packageReleaseInput, error) {
+	pkg := &publishedRulePackage{Contract: budgetPackageContract}
+	var inputs []packageReleaseInput
+	for i, dataset := range checked.datasets {
+		if i > 0 {
+			if err := s.reloadPreviewAccess(rq); err != nil {
+				return nil, nil, err
+			}
+			current, err := s.agentScene(rq, ruleConfigurations, scene.Code, scene.DraftRevision)
+			if err != nil {
+				return nil, nil, err
+			}
+			cur, err := ruleReleaseConfig(rq.tenant, current.Config)
+			if err != nil || !sameDraft(cur, raw) {
+				return nil, nil, issue(409, "VERSION_CONFLICT", "生成脚本期间分析单元或规则配置发生变化，请重新发布", "")
+			}
+			tx, err := s.store.db.Begin(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			rq.tx = tx
+		}
+		item, err := s.collectReleaseInput(rq, checked, dataset)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := rq.tx.Commit(ctx); err != nil {
+			return nil, nil, err
+		}
+		part := []packageReleaseInput{item}
+		generated, err := s.generatePublishedPackage(ctx, part)
+		if err != nil {
+			return nil, nil, err
+		}
+		pkg.Scripts = append(pkg.Scripts, generated.Scripts...)
+		if generated.Contract == plannedPackageContract {
+			pkg.Contract = plannedPackageContract
+		}
+		part[0].sample.Rows, part[0].input, part[0].rule = nil, nil, nil
+		inputs = append(inputs, part[0])
+	}
+	return pkg, inputs, nil
 }
 
 func (s *Server) generatePublishedPackage(ctx context.Context, inputs []packageReleaseInput) (*publishedRulePackage, error) {
 	pkg := &publishedRulePackage{Contract: plannedPackageContract}
-	var budgets []packageReleaseInput
-	// Author independent datasets concurrently while keeping their published
-	// order and the verified preview associated with the exact final source.
-	group, authorCtx := errgroup.WithContext(ctx)
-	group.SetLimit(3)
+	// Finish the script and trial for one dataset before moving to the next.
+	// Each Pi request receives only that dataset's contract and authorized rows.
 	for i := range inputs {
 		item := &inputs[i]
 		if item.spec.Plan.isAnalysis() {
-			group.Go(func() error {
-				spec, result, err := s.prepareAnalysis(authorCtx, item.spec, item.rule, item.scope, analysisRows(item.spec.Plan.Fields, item.sample.Rows))
-				if err != nil {
-					return err
-				}
-				preview := item.sample
-				preview.presentAnalysis(result)
-				item.spec = spec
-				item.card = &ruleEffectCard{Preview: preview.plannedPreview, SourceRowCount: preview.analysisCount, SampleCount: len(preview.Rows),
-					Truncated: preview.Truncated, ScanLimited: preview.ScanLimited, ScriptSHA256: spec.SHA256}
-				return nil
-			})
-		}
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	for _, item := range inputs {
-		if item.input == nil {
-			pkg.Scripts = append(pkg.Scripts, item.spec)
+			spec, result, err := s.prepareAnalysis(ctx, item.spec, item.rule, item.scope, analysisRows(item.spec.Plan.Fields, item.sample.Rows))
+			if err != nil {
+				return nil, err
+			}
+			preview := item.sample
+			preview.analysis = &spec
+			if err := preview.presentAnalysis(result); err != nil {
+				return nil, err
+			}
+			item.spec = spec
+			item.card = &ruleEffectCard{Preview: preview.plannedPreview, SourceRowCount: preview.analysisCount, SampleCount: len(preview.Rows),
+				Truncated: preview.Truncated, ScanLimited: preview.ScanLimited, ScriptSHA256: spec.SHA256}
+		} else if item.input != nil {
+			checked, err := s.generateBudgetPackage(ctx, inputs[i:i+1])
+			if err != nil {
+				return nil, err
+			}
+			item.spec = checked.Scripts[0]
+			dataset := presentBudgetDataset(item.input, item.spec.Views, item.spec.GapColors)
+			dataset.setRulePreviewConclusions(item.spec.Views)
+			preview := &ruleAgentPreview{Title: item.sample.name, SampleRows: []int{}, Notes: []string{},
+				Verification: &verifiedBudgetEffect{ScriptSHA256: item.spec.SHA256, Datasets: []verifiedBudgetDataset{dataset}}}
+			item.card = &ruleEffectCard{Preview: preview, SourceRowCount: item.sample.analysisCount, SampleCount: len(dataset.Groups),
+				Truncated: item.sample.Truncated, ScanLimited: item.sample.ScanLimited, ScriptSHA256: item.spec.SHA256}
 		} else {
-			budgets = append(budgets, item)
+			return nil, issue(409, "RULE_PACKAGE_UNAVAILABLE", "每个数据集必须提供可验证的 Pi 加工脚本", "")
 		}
-	}
-	if len(budgets) > 0 {
-		checked, err := s.generateBudgetPackage(ctx, budgets)
-		if err != nil {
-			return nil, err
-		}
-		pkg.Scripts = append(pkg.Scripts, checked.Scripts...)
+		pkg.Scripts = append(pkg.Scripts, item.spec)
 	}
 	if !slices.ContainsFunc(pkg.Scripts, func(script publishedRuleScript) bool {
 		return script.Plan != nil && (script.Plan.Contract != budgetPackageContract || len(script.Plan.Steps) > 0)
@@ -371,15 +384,61 @@ func (s *Server) generatePublishedPackage(ctx context.Context, inputs []packageR
 	return pkg, nil
 }
 
+// budgetAuthorInput pairs this Oracle dataset's scoped design and schema with the
+// independent database totals for exactly the eligible sample. Empty inputs also
+// go through authoring and the synthetic boundary checks.
+func (s *Server) budgetAuthorInput(rq *request, sample effectSample, spec publishedRuleScript, rule body, id string) (packageReleaseInput, error) {
+	if sample.budget == nil || !slices.Equal(spec.FieldIDs, packageFieldIDs(sample.budget, sample.Columns)) {
+		return packageReleaseInput{}, denied()
+	}
+	var err error
+	sample.analysisCount = new(len(sample.Rows))
+	sample.Rows, err = spec.Plan.filterBudgetRows(sample.Rows)
+	if err != nil {
+		return packageReleaseInput{}, err
+	}
+	input, err := s.prepareBudgetScript(rq, sample, id, "", nil)
+	if err != nil {
+		return packageReleaseInput{}, err
+	}
+	if input == nil {
+		input, _, err = budgetScriptInput(sample, id)
+		if err != nil {
+			return packageReleaseInput{}, err
+		}
+	}
+	spec.Grain = input.Grain
+	rule["presentation"] = spec.Plan.Budget
+	rule["inputMapping"] = body{"period": sample.budget.period, "channel": sample.budget.channel, "actualCents": sample.budget.actual,
+		"budgetCents": sample.budget.budget, "through": sample.budget.through}
+	spec.Specification = rule
+	return packageReleaseInput{spec: spec, input: input, sample: sample, rule: rule, scope: rq.tenant.ID + "/" + sample.scope}, nil
+}
+
 func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageReleaseInput) (*publishedRulePackage, error) {
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则脚本生成服务", "")
 	}
 	specs := make([]body, 0, len(inputs))
+	// A draft and publication may share an authored source, but publication must
+	// still pass its own SQL comparison and synthetic tests for the current rows.
+	var cacheKey string
+	cache := &s.piAgent.analysisScripts
+	if len(inputs) == 1 && inputs[0].scope != "" {
+		item := inputs[0]
+		cacheKey = fingerprint([]any{"budget-author-v1", item.scope, item.spec.PlanSHA256, item.input.Grain, item.rule})
+		if saved := cache.get(cacheKey); saved != nil {
+			pkg, _, err := s.validateGeneratedPackage(ctx, inputs, []packageSource{{DatasetID: item.input.ID, Source: saved.source}})
+			if err == nil || ctx.Err() != nil {
+				return pkg, err
+			}
+			cache.discard(cacheKey, saved)
+		}
+	}
 	for _, item := range inputs {
 		// The model receives the rule contract. Validation rows are supplied
 		// only to the sandbox after the script has been generated.
-		specs = append(specs, body{"id": item.input.ID, "grain": item.input.Grain, "rule": item.rule})
+		specs = append(specs, body{"id": item.input.ID, "grain": item.input.Grain, "rule": item.rule, "sampleRows": item.input.Rows})
 	}
 	var err error
 	correction := ""
@@ -393,6 +452,9 @@ func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageRele
 		var pkg *publishedRulePackage
 		pkg, correction, err = s.validateGeneratedPackage(ctx, inputs, generated.Scripts)
 		if err == nil {
+			if cacheKey != "" {
+				cache.save(cacheKey, pkg.Scripts[0].Source)
+			}
 			return pkg, nil
 		}
 		var p *problem

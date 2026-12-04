@@ -74,7 +74,9 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
   })}</div>
 }
 
-export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, onStaleOptimization }: {
+/** Runs the scoped dataset request in the editor's serial queue and keeps the
+ * resulting sample available when the reader switches projections. */
+export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, onStaleOptimization, enqueue }: {
   path: string
   csrf: string
   input: string
@@ -82,6 +84,7 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
   name: string
   view: RulePreviewView
   onStaleOptimization: () => boolean
+  enqueue: (work: () => Promise<void>) => void
 }) {
   const [response, setResponse] = useState<{ key: string; data: PreviewResponse } | { key: string; error: unknown }>()
   const previewInput = useMemo(() => JSON.parse(input), [input])
@@ -93,6 +96,7 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
     const controller = new AbortController()
     const { signal } = controller
     async function request() {
+      if (signal.aborted) return
       try {
         const data = await withPreviewConnectionRecovery(() => admin<PreviewResponse>(path, {
           method: 'POST', csrf, signal, body: { ...previewInput, datasetId },
@@ -107,9 +111,9 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
         setResponse({ key: requestKey, error })
       }
     }
-    void request()
+    enqueue(request)
     return () => controller.abort()
-  }, [path, csrf, previewInput, datasetId, requestKey, alreadyRendered, onStaleOptimization])
+  }, [path, csrf, previewInput, datasetId, requestKey, alreadyRendered, onStaleOptimization, enqueue])
 
   if (response?.key !== requestKey) return <Loading label="效果预览渲染中" />
   if ('error' in response) return <PreviewProcessingNotice error={response.error} fallback="当前没有可展示的效果预览。" />
@@ -125,6 +129,40 @@ export function DatasetRulePreview({ path, csrf, input, datasetId, name, view, o
     {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
     <RuleDatasetResult data={data} name={name} view={view} />
   </>
+}
+
+/** Requests one report after the dataset previews have settled, then reuses it
+ * across tab switches until the saved revision or effective rule input changes. */
+export function UnitRuleConclusion({ path, csrf, input, active, enqueue }: {
+  path: string; csrf: string; input: string; active: boolean; enqueue: (work: () => Promise<void>) => void
+}) {
+  const key = JSON.stringify([path, input])
+  const [state, setState] = useState<{key: string; report?: TopicConclusionReport; message?: string; error?: unknown}>()
+  const settled = state?.key === key
+  useEffect(() => {
+    if (!active || settled) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    enqueue(async () => {
+      if (signal.aborted) return
+      try {
+        const data = await admin<{unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & {message?: string}}>(path + '/rule-conclusion-preview', {
+          method: 'POST', csrf, signal, body: JSON.parse(input),
+        })
+        if (!signal.aborted) setState({key, report: data.unitConclusion ?? undefined, message: data.fallback?.message})
+      } catch (error) {
+        if (!signal.aborted) setState({key, error})
+      }
+    })
+    return () => controller.abort()
+  }, [active, settled, key, path, input, csrf, enqueue])
+  if (!active) return null
+  return <section className="unit-processed-conclusion" aria-label="单元综合结论">
+    {!settled ? <Loading label="正在汇总加工结果" /> : state.error ?
+      <PreviewProcessingNotice error={state.error} fallback="综合结论暂未生成。" /> :
+      state.report ? <TopicConclusion report={state.report} label="单元综合结论" /> :
+      <Empty>{state.message || '本次加工结果没有符合规则的结论。'}</Empty>}
+  </section>
 }
 
 function RuleDatasetResult({ data, name, view }: { data: PreviewResponse; name: string; view: RulePreviewView }) {

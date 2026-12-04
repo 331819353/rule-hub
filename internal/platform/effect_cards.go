@@ -42,11 +42,12 @@ func (card *ruleEffectCard) explainPlan(plan *datasetExecutionPlan) {
 
 type ruleEffectResult struct {
 	ruleEffectCard
-	Sample      body                `json:"sample"`
-	SampleKind  string              `json:"sampleKind"`
-	RowResult   *rowPreviewResult   `json:"rowResult,omitempty"`
-	GroupResult *groupCounts        `json:"groupResult,omitempty"`
-	Fallback    *processingFallback `json:"fallback,omitempty"`
+	contribution *previewGroupContribution
+	Sample       body                `json:"sample"`
+	SampleKind   string              `json:"sampleKind"`
+	RowResult    *rowPreviewResult   `json:"rowResult,omitempty"`
+	GroupResult  *groupCounts        `json:"groupResult,omitempty"`
+	Fallback     *processingFallback `json:"fallback,omitempty"`
 }
 
 type rowPreviewResult struct {
@@ -75,8 +76,11 @@ func effectCardConfig(cfg engine.Config, design string) string {
 }
 
 func planCardConfig(config string, plan *datasetExecutionPlan, scriptHash ...string) string {
-	if plan.isAnalysis() {
-		return fingerprint(append([]string{config, jsonFingerprint(plan)}, scriptHash...))
+	if plan.isAnalysis() || plan != nil && plan.Contract == budgetPackageContract && len(scriptHash) > 0 && scriptHash[0] != "" {
+		return fingerprint(append([]string{config, jsonFingerprint(plan), "authored-dataset-v1"}, scriptHash...))
+	}
+	if plan.acrossRule() != "" {
+		return fingerprint([]string{config, jsonFingerprint(plan), "per-dataset-group-v1"})
 	}
 	if plan != nil && (len(plan.Sort) > 0 || plan.Group != nil || plan.Limit > 0 || len(plan.Calculations) > 0) {
 		// The evaluator now compares timestamps chronologically, places nulls
@@ -235,11 +239,6 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 		if access, granted := rq.userDataGrants()[dataset.TableID]; found && !binding.Disabled && granted {
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
 			scope, verified := publishedEffectScope(rq, selected, binding, access)
-			scope, allowed := s.combinedCardScope(rq, cfg, version.RulePackage, dataset.DatasetID, scope)
-			if !allowed {
-				cards = append(cards, body{"name": name, "card": nil, "datasetId": dataset.DatasetID, "refreshable": false})
-				continue
-			}
 			script := version.RulePackage.script(dataset.DatasetID)
 			planned := script != nil && (script.Plan.isTablePlan() || script.Plan.isAnalysis())
 			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"

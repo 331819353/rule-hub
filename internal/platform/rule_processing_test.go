@@ -2,7 +2,6 @@ package platform
 
 import (
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -237,43 +236,37 @@ func TestExplicitCrossDatasetPreviewAndFinalization(t *testing.T) {
 		return s
 	}
 	first, second := src("a", cols, "1", "2"), src("b", peerCols, "2.00", "6")
-	var server Server
-	read := func(id string) (effectSample, error) {
-		if id != "b" {
-			return effectSample{}, fmt.Errorf("unexpected source %s", id)
-		}
-		return second, nil
-	}
-	preview := first
-	if err := server.combinedPreview(cfg, "a", &preview, a, nil, read); err != nil {
-		t.Fatal(err)
-	}
-	if len(preview.Rows) != 1 || len(preview.peers) != 1 || preview.cardScope() == first.scope {
-		t.Fatal(preview)
-	}
-	var merged combinedGroup
-	for _, s := range []struct {
-		id     string
-		p      *datasetExecutionPlan
+	// Neither source alone passes HAVING. Their finalized local views stay
+	// empty, but the conclusion reducer must still receive all eligible operands.
+	inputs := []conclusionDatasetInput{{Dataset: "a", Name: "a"}, {Dataset: "b", Name: "b"}}
+	groups := map[string]*combinedGroup{}
+	for i, step := range []struct {
 		sample effectSample
-	}{{"a", a, first}, {"b", b, second}} {
-		if err := merged.include(s.p, s.sample.Columns, s.id, s.id, s.id); err != nil {
+		plan   *datasetExecutionPlan
+	}{{first, a}, {second, b}} {
+		if err := step.sample.applyPlan(step.plan); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.p.scanDecisions(pagesOf(s.sample.Rows), outputData, merged.data.addBatch); err != nil {
+		if len(step.sample.Rows) != 0 || step.sample.contribution == nil {
+			t.Fatal("data stage merged its peer")
+		}
+		if err := step.sample.contribution.collect(groups, inputs[i], i); err != nil {
 			t.Fatal(err)
 		}
 	}
-	result := merged.output("b", outputConclusions)
-	d := result["conclusions"].([]body)[0]["evidence"].(body)
-	if !reflect.DeepEqual(preview.Rows[0].Data, map[string]any(d)) || result["datasetId"] != "b" || !slices.Equal(result["sourceDatasetIds"].([]string), []string{"a", "b"}) || d["amount_median"] != "2" || d["amount_sum"] != "11" || d["amount_distinct"] != 3 {
-		t.Fatal(result, preview.Rows)
+	inputs = appendJointResults(inputs, groups)
+	if len(inputs) != 3 || len(inputs[2].Rows) != 1 || !slices.Equal(inputs[2].SourceDatasetIDs, []string{"a", "b"}) {
+		t.Fatal(inputs)
+	}
+	d := inputs[2].Rows[0]
+	if d["amount_median"] != "2" || d["amount_sum"] != "11" || d["amount_distinct"] != 3 {
+		t.Fatal(d)
 	}
 	second.access.Readable = []string{"peer_category"}
-	deniedPreview := first
-	if err := server.combinedPreview(cfg, "a", &deniedPreview, a, nil, read); err == nil {
-		t.Fatal("preview exposed subtotal with missing peer grant")
+	if err := second.applyPlan(b); err == nil {
+		t.Fatal("read restricted operands")
 	}
+	merged := groups[a.acrossRule()]
 	incompatible := *b
 	group := *b.Group
 	incompatible.Group = &group

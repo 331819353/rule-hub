@@ -69,8 +69,18 @@ type DatasetAPIInputFilter struct {
 }
 
 type DatasetAPIInputValue struct {
-	Fixed       string `json:"fixed,omitempty"`
-	ParameterID string `json:"parameterId,omitempty"`
+	Fixed            string `json:"fixed,omitempty"`
+	ParameterID      string `json:"parameterId,omitempty"`
+	LocalParameterID string `json:"localParameterId,omitempty"`
+}
+
+// LocalParameter stores the ordered filter values owned by one analysis unit version.
+// Datasets reference its stable ID even when the author changes its name or values.
+type LocalParameter struct {
+	ID     string `json:"localParameterId"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Values []any  `json:"values"`
 }
 
 type Parameter struct {
@@ -151,14 +161,17 @@ type Constraint struct {
 }
 
 type Condition struct {
-	All          []Condition `json:"all,omitempty"`
-	Any          []Condition `json:"any,omitempty"`
-	FieldID      string      `json:"fieldId,omitempty"`
-	Operator     string      `json:"operator,omitempty"`
-	Value        any         `json:"value,omitempty"`
-	ValueSource  string      `json:"valueSource,omitempty"`
-	Parameter    string      `json:"parameter,omitempty"`
-	RightFieldID string      `json:"rightFieldId,omitempty"`
+	All              []Condition `json:"all,omitempty"`
+	Any              []Condition `json:"any,omitempty"`
+	FieldID          string      `json:"fieldId,omitempty"`
+	Operator         string      `json:"operator,omitempty"`
+	Value            any         `json:"value,omitempty"`
+	ValueSource      string      `json:"valueSource,omitempty"`
+	Parameter        string      `json:"parameter,omitempty"`
+	RightFieldID     string      `json:"rightFieldId,omitempty"`
+	LocalParameterID string      `json:"localParameterId,omitempty"`
+	// Populated on a projected literal so validation also checks the declared type.
+	localParameterType string
 	// OrderedDateText is set for runtime bounds formatted as fixed-width dates.
 	OrderedDateText bool   `json:"-"`
 	DateTextLayout  string `json:"-"`
@@ -224,6 +237,7 @@ type Config struct {
 	AnalysisMarkdown          string             `json:"analysisMarkdown,omitempty"`
 	Tags                      []string           `json:"tags"`
 	Datasets                  []Dataset          `json:"datasets,omitzero"`
+	LocalParameters           []LocalParameter   `json:"localParameters,omitempty"`
 	DataScope                 Scope              `json:"dataScope"`
 	ParameterBindings         []ParameterBinding `json:"parameterBindings"`
 	ParameterConstraints      []Constraint       `json:"parameterConstraints,omitempty"`

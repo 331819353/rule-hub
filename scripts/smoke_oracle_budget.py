@@ -7,7 +7,7 @@ import socket
 import subprocess
 import tempfile
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 from five_source_fixtures import (
     DB_NAME, DB_PASSWORD, PORTS, READER, ROOT, command, database_containers,
@@ -55,17 +55,14 @@ def main():
 
         try:
             wait_for("Pi", ready_pi, timeout=30)
-            dataset = {"id": "budget", "grain": "day", "rule": {
-                "presentation": {"views": ["overview", "periods", "channels"], "gapColors": False},
-            }}
-            request = Request(pi_url + "/internal/v1/rules/generate-package",
-                              data=json.dumps({"datasets": [dataset], "correction": ""}).encode(),
-                              headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
-            with urlopen(request, timeout=20) as response:
-                script, = json.load(response)["scripts"]
-            if script["datasetId"] != dataset["id"]:
-                raise RuntimeError("generated script is for a different budget dataset")
-            template.write_text(script["source"])
+            # This offline test exercises replay and independent SQL verification.
+            # Use a known published source so the scan can run with no model credentials.
+            fixture = subprocess.run([
+                "node", "--input-type=module", "-e",
+                "import {budgetPackageSource} from './dist/calculation.js';"
+                "process.stdout.write(budgetPackageSource({views:['overview','periods','channels'],gapColors:false}));",
+            ], cwd=assistant, capture_output=True, text=True, check=True)
+            template.write_text(fixture.stdout)
             config = dict(connectorType="oracle", host="127.0.0.1", port=ports["oracle"],
                           database="FREEPDB1", username=READER, schema="OPS_DEMO")
             env = {

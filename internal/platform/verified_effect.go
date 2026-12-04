@@ -415,6 +415,19 @@ func (s *Server) runVerifiedEffect(ctx context.Context, title, design string, da
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用效果预览服务", "")
 	}
+	// Materialize each verified budget independently. A combined preview only
+	// collects completed datasets; no calculation script can see a peer's rows.
+	if len(datasets) > 1 {
+		combined := &ruleAgentPreview{Title: title, SampleRows: []int{}, Notes: []string{}, Verification: &verifiedBudgetEffect{}}
+		for i := range datasets {
+			part, err := s.runVerifiedEffect(ctx, title, design, datasets[i:i+1], scope)
+			if err != nil {
+				return nil, err
+			}
+			combined.Verification.Datasets = append(combined.Verification.Datasets, part.Verification.Datasets...)
+		}
+		return combined, nil
+	}
 	if session, ok := ctx.Value(piSessionKey{}).(piSession); ok && scope != "" {
 		scope = fingerprint([]string{session.agent, session.id, scope})
 	}

@@ -12,10 +12,13 @@ import {
 } from './agent-workflow.js'
 import {
   assertPublishedCalculationOutput, calculationPrompt, executeCalculation, executeVerifiedCalculation,
-  budgetPackageSource, fixedBudgetPresentation, packagePrompt, preflightPublishedCalculation, type BudgetPresentation,
+  fixedBudgetPresentation, linkBudgetGroups, packagePrompt, preflightPublishedCalculation,
 } from './calculation.js'
 import { topicReportParameters, topicTableGuidance, validateTopicReport } from './topic-report.js'
-import { analysisParameters, analysisPrompt, runAnalysisScript } from './analysis-script.js'
+import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, runProcessedReport, type ProcessedDataset } from './processed-report.js'
+import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
+import { SandboxCapacityError } from './calculation.js'
+import { analysisParameters, analysisPrompt, dataScriptParameters, dataScriptPrompt, runAnalysisScript } from './analysis-script.js'
 import { optimizationParameters, previewParameters, validateEffectPreview, validateRuleOptimization } from './rule-results.js'
 
 function generateTokenFile(path: string) {
@@ -134,6 +137,7 @@ const repairFeedback = {
   preview_contract: '请检查标题、正文片段和备注的结构与大小。样本行号须对应实际输入，主题预览的行号数组应为空。',
   conclusion_evidence: '请只选择输入中存在的完整证据标识，并检查主题和单元各自的优先顺序。',
   data_layout_contract: '请为每个且仅为输入中的数据集提供布局，选择已授权的层级、排序和视图。',
+  processed_evidence: '请核对报告布局、实际存在的样式路径和逐数据集的证据行号。通过工具验证后复核，再交付。',
   topic_evidence: '请精简正文，按主题指定的形式组织段落或表格。日期及指标一律用已读取的证据引用，正文至少引用一个已核验指标。',
   calculation_contract: '请核对脚本和结构化结果。每个输入数据集都应有对应结果，保留约定的字段和类型。',
   calculation_mismatch: '请按复算契约核对各数据集的分组、记录数、截止日期、金额及达成率。用 BigInt 并检查零预算和正负半值舍入。',
@@ -145,6 +149,9 @@ const legacyAgentProfiles = {
   'execute-package': 'rule-publish',
   'generate-analysis': 'rule-publish',
   'execute-analysis': 'service-output',
+  'execute-step': 'service-output',
+  'repair-analysis': 'service-output',
+  'processed-conclusion': 'rule-preview',
   conclusions: 'topic-preview',
   'topic-conclusion': 'topic-preview',
   'data-layout': 'service-output',
@@ -161,19 +168,19 @@ const agentProfiles = {
   },
   'rule-preview': {
     instructions: '你负责当前规则配置的润色和试跑。规则及其适用数据集以本次输入为准。只基于获准的样本展示该规则的效果和限制。',
-    operations: ['optimize', 'preview', 'calculate', 'generate-analysis', 'execute-analysis'],
+    operations: ['optimize', 'preview', 'calculate', 'generate-package', 'execute-package', 'generate-analysis', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
   },
   'topic-preview': {
     instructions: '你负责当前分析主题的效果预览。以本次主题设计和各单元的证据为依据，保持数据集范围与统计粒度独立。',
-    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-preview', 'execute-analysis'],
+    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-preview', 'generate-package', 'execute-package', 'generate-analysis', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
   },
   'rule-publish': {
     instructions: '你负责当前规则发布的脚本任务。应按输入契约生成并验证可复用的脚本，保留每个数据集的业务规则。',
-    operations: ['generate-package', 'execute-package', 'generate-analysis', 'execute-analysis'],
+    operations: ['generate-package', 'execute-package', 'generate-analysis', 'execute-analysis', 'execute-step', 'repair-analysis'],
   },
   'service-output': {
     instructions: '你负责当前已发布服务的业务输出。按本次可用的已验证事实和服务契约组织数据或结论。',
-    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'data-layout', 'execute-analysis'],
+    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'data-layout', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
   },
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
@@ -192,6 +199,7 @@ const operationFeedback: Partial<Record<string, keyof typeof repairFeedback>> = 
   calculate: 'calculation_contract',
   conclusions: 'conclusion_evidence',
   'topic-conclusion': 'topic_evidence',
+  'processed-conclusion': 'processed_evidence',
   'data-layout': 'data_layout_contract',
 }
 const workflowMemoryTTL = 30 * 60_000
@@ -339,8 +347,38 @@ const calculationParameters = obj({ script: str({ description: '脚本源码，�
 
 /** Gives the author only the business contract. Trial rows stay inside the
  * sandbox, so a script exported with a release never needs source sample literals. */
-async function generateAnalysis({ specification, rows }: Record<string, unknown>, signal: AbortSignal) {
+async function generateAnalysis({ specification, rows }: Record<string, unknown>, signal: AbortSignal, repair = false) {
   if (!specification || typeof specification !== 'object' || !Array.isArray(rows)) throw new Error('Invalid analysis specification')
+  if (repair && ((specification as Row).stage !== 'process-data' || typeof (specification as Row).originalRecipe !== 'string')) throw new Error('修复须携带原发布契约')
+  if ((specification as Record<string, unknown>).stage === 'process-data') {
+    const spec = specification as Record<string, unknown>
+    const original = typeof spec.originalRecipe === 'string' ? readRecipe(spec.originalRecipe) : undefined
+    const locked = original?.checks ?? []
+    const sample = rows as Row[]
+    const datasetId = typeof spec.datasetId === 'string' && spec.datasetId ? spec.datasetId : 'd1'
+    return runAgent({
+      operation: repair ? 'repair-analysis' : 'generate-analysis', systemPrompt: dataScriptPrompt, signal,
+      input: { ...spec, datasetId, sampleSize: sample.length, fieldProfile: profileRows(sample) },
+      tools: [inspectDataTool(new Map([[datasetId, sample]]))],
+      submit: { name: 'run_data_script', label: '试跑单个数据集', description: '核对预期加工记录、空输入和不同分块大小。',
+        parameters: dataScriptParameters, verification: '业务样例、原发布用例、分块一致性和授权字段',
+        validate: async ({ script, checks, cardinality }) => {
+          const required = original?.cardinality ?? spec.cardinality
+          if (!['one-per-input','at-most-one-per-input','aggregate-or-other'].includes(cardinality) || required && required !== cardinality) {
+            throw new Error('请按本数据集的规则和已发布口径声明加工粒度 ' + (required ?? 'cardinality'))
+          }
+          const actual = await verifyRecipe(script, [...locked, ...checks], sample, signal, cardinality, datasetId)
+          const fields = Array.isArray(spec.groupColumns) ? (spec.groupColumns as {field: string}[]).map(c => c.field)
+            : Array.isArray(spec.operandFields) ? spec.operandFields as string[] : []
+          for (const row of [...actual, ...checks.flatMap(test => test.expected)]) for (const field of fields) {
+            if (!Object.hasOwn(row, field)) throw new Error('加工结果缺少约定字段 ' + field + '，请使用 groupColumns 或 operandFields 中的别名。')
+          }
+          const source = freezeRecipe(script, locked.length ? locked : checks, cardinality, datasetId)
+          if (Buffer.byteLength(source) > 32 * 1024) throw new Error('请精简源码与虚构业务样例至 32 KiB 以内')
+          return { source }
+        } },
+    })
+  }
   return runAgent({
     operation: 'generate-analysis', systemPrompt: analysisPrompt, input: specification as Record<string, unknown>, signal, planFirst: false,
     submit: {
@@ -359,6 +397,14 @@ async function generateAnalysis({ specification, rows }: Record<string, unknown>
       },
     },
   })
+}
+
+/** Executes one stateless transition; the caller commits state and offset only on success. */
+async function executeBatchStep(input: Record<string, unknown>, signal: AbortSignal) {
+  if (typeof input.script !== 'string' || !['data','report'].includes(String(input.mode)) || !Array.isArray(input.rows) ||
+    !Number.isSafeInteger(input.offset) || Number(input.offset) < 0 || typeof input.done !== 'boolean' || typeof input.dataset !== 'string') throw new Error('分块输入格式错误')
+  const output = await executeStep(input.script, input.mode as 'data' | 'report', input as StepInput, signal)
+  return { ...output, sha256: stepDigest(input.script) }
 }
 
 /** Replays a pinned script without invoking the model, including for external service calls. */
@@ -393,7 +439,7 @@ async function computeAgentResult({ includeScript, reuseScript, ...input }: Reco
   })
 }
 
-type PackageDataset = { id: string; grain: 'day' | 'month'; rule?: unknown }
+type PackageDataset = { id: string; grain: 'day' | 'month'; rule?: unknown; sampleRows?: Row[] }
 type PackageScript = { datasetId: string; source: string }
 
 function isPackageDataset(value: unknown): value is PackageDataset {
@@ -402,13 +448,18 @@ function isPackageDataset(value: unknown): value is PackageDataset {
   return typeof dataset.id === 'string' && dataset.id.length > 0 && (dataset.grain === 'day' || dataset.grain === 'month')
 }
 
-async function validatePackageScript(script: PackageScript, dataset: PackageDataset, signal: AbortSignal, presentation?: BudgetPresentation) {
+/** Validate exactly the self-contained source that will be stored in the release. */
+async function validatePackageScript(script: PackageScript, dataset: PackageDataset, signal: AbortSignal) {
+  const source = linkBudgetGroups(script.source)
   const datasetName = JSON.stringify(dataset.id.slice(0, 120))
-  if (script.datasetId !== dataset.id || !script.source.trim() || Buffer.byteLength(script.source) > 12 * 1024) {
+  if (script.datasetId !== dataset.id || !script.source.trim() || Buffer.byteLength(source) > 12 * 1024) {
     throw new CandidateValidationError('package_source', `请为数据集 ${datasetName} 提供不超过 12 KB 的非空脚本。`)
   }
   try {
-    await preflightPublishedCalculation(script.source, dataset.grain, signal, presentation)
+    const rule = dataset.rule as { presentation?: unknown } | undefined
+    const expected = fixedBudgetPresentation({ id: dataset.id, grain: dataset.grain, rule: { presentation: rule?.presentation } })
+    await preflightPublishedCalculation(source, dataset.grain, signal, expected)
+    return { datasetId: script.datasetId, source }
   } catch (error) {
     signal.throwIfAborted()
     const detail = error instanceof Error ? error.message : '请检查函数和输出结构。'
@@ -417,32 +468,16 @@ async function validatePackageScript(script: PackageScript, dataset: PackageData
 }
 
 async function generateRulePackage(input: Record<string, unknown>, signal: AbortSignal) {
-  const { datasets, correction } = input
+  const { datasets } = input
   if (!Array.isArray(datasets) || !datasets.length || !datasets.every(isPackageDataset)) throw new Error('Invalid dataset contracts')
   if (new Set(datasets.map(dataset => dataset.id)).size !== datasets.length) throw new Error('Duplicate dataset contracts')
 
-  // Corrections and additional package-wide instructions can apply to every
-  // dataset. Send them to the agent intact.
-  if (Object.keys(input).some(key => key !== 'datasets' && key !== 'correction') ||
-    (correction !== '' && correction !== undefined)) return generateAgentRulePackage(input, datasets, signal)
-
-  const scripts = new Map<string, PackageScript>()
-  const pending: PackageDataset[] = []
-  for (const dataset of datasets) {
-    const presentation = fixedBudgetPresentation(dataset)
-    if (!presentation) {
-      pending.push(dataset)
-      continue
-    }
-    const script = { datasetId: dataset.id, source: budgetPackageSource(presentation) }
-    await validatePackageScript(script, dataset, signal, presentation)
-    scripts.set(dataset.id, script)
-  }
-  if (pending.length) {
-    const generated = await generateAgentRulePackage(input, pending, signal)
-    for (const script of generated.scripts) scripts.set(script.datasetId, script)
-  }
-  return { scripts: datasets.map(dataset => scripts.get(dataset.id)!) }
+  // Supply structural statistics to the author. Source values stay in the
+  // verification service and each Rule Hub request covers exactly one dataset.
+  const contracts = datasets.map(({ sampleRows, ...contract }) => Array.isArray(sampleRows)
+    ? { ...contract, fieldProfile: profileRows(sampleRows), sampleSize: sampleRows.length }
+    : contract)
+  return generateAgentRulePackage({ ...input, datasets: contracts }, contracts, signal)
 }
 
 async function generateAgentRulePackage(input: Record<string, unknown>, datasets: PackageDataset[], signal: AbortSignal) {
@@ -465,8 +500,7 @@ async function generateAgentRulePackage(input: Record<string, unknown>, datasets
           parameters: packageParameters,
           validate: async ({ scripts }) => {
             if (scripts.length !== 1) throw new CandidateValidationError('package_coverage', '本任务只需为分配的数据集提供一份脚本。')
-            await validatePackageScript(scripts[0], dataset, workerSignal)
-            return { scripts }
+            return { scripts: [await validatePackageScript(scripts[0], dataset, workerSignal)] }
           },
         },
       }, signal)
@@ -496,8 +530,8 @@ async function generateAgentRulePackage(input: Record<string, unknown>, datasets
         const errors: string[] = []
         for (const script of replacements) {
           try {
-            await validatePackageScript(script, contracts.get(script.datasetId)!, signal)
-            verified.set(script.datasetId, script)
+            const pinned = await validatePackageScript(script, contracts.get(script.datasetId)!, signal)
+            verified.set(script.datasetId, pinned)
           } catch (error) {
             if (!(error instanceof CandidateValidationError)) throw error
             errors.push(error.message)
@@ -738,6 +772,34 @@ async function synthesizeTopicReport(input: Record<string, unknown>, signal: Abo
   })
 }
 
+/** Authors the conclusion separately from data processing. The model sees scoped
+ * rules and schemas. The sandbox resolves comparisons over all selected outputs. */
+async function writeProcessedReport(input: Record<string, unknown>, signal: AbortSignal) {
+  const { title, design } = input
+  const datasets = input.datasets as ProcessedDataset[]
+  if (!Array.isArray(datasets) || !datasets.length || datasets.some(d => !d.id || !Array.isArray(d.rows))) {
+    throw new Error('结论输入缺少加工数据集')
+  }
+  const tools = [inspectDataTool(new Map(datasets.map(d => [d.id, d.rows])))]
+  if (input.mode === 'plan-chunks') {
+    return runAgent({ operation: 'processed-conclusion', systemPrompt: chunkReportPrompt, tools, signal,
+      input: { title, design, datasets: input.manifest, diagnostic: input.diagnostic, previousScript: input.previousScript,
+        faultProfile: Array.isArray(input.faultRows) ? profileRows(input.faultRows) : undefined },
+      submit: { name: 'run_report_reducer', label: '验证分块结论脚本', description: '跨块累计，最后一次生成报告。', parameters: calculationParameters,
+        verification: '跨块状态、证据行号和设计要求', validate: async ({ script }) => {
+          await trialReport(script, datasets, signal)
+          return { script }
+        } } })
+  }
+  return runAgent({
+    operation: 'processed-conclusion', systemPrompt: processedReportPrompt, signal, tools,
+    input: { title, design, datasets: processedManifest(datasets) },
+    submit: { name: 'run_conclusion', label: '依据加工数据生成结论', description: '在所选数据集的完整加工记录上验证并生成报告。',
+      parameters: calculationParameters, validate: ({ script }) => runProcessedReport(script, datasets, signal),
+      verification: '数据集范围、加工记录引用与展示规则' },
+  })
+}
+
 async function arrangeData(input: Record<string, unknown>, signal: AbortSignal) {
   const { skill, instructions, design, datasets } = input
   if (skill !== 'oracle-budget-data@1' || typeof instructions !== 'string' || !Array.isArray(datasets)) {
@@ -815,6 +877,9 @@ const handlers = {
   'execute-package': executeRulePackage,
   'generate-analysis': generateAnalysis,
   'execute-analysis': executeAnalysis,
+  'execute-step': executeBatchStep,
+  'repair-analysis': (input, signal) => generateAnalysis(input, signal, true),
+  'processed-conclusion': writeProcessedReport,
   conclusions: produceConclusions,
   'topic-conclusion': synthesizeTopicReport,
   'data-layout': arrangeData,
@@ -868,14 +933,14 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   response.once('close', () => disconnect.abort())
   let input: Record<string, unknown>
   try {
-    input = await readInput(request, operation === 'execute-analysis' ? 8 * 1024 * 1024 : inputLimit) as Record<string, unknown>
+    input = await readInput(request, operation === 'execute-analysis' || operation === 'execute-step' || operation === 'processed-conclusion' ? 8 * 1024 * 1024 : inputLimit) as Record<string, unknown>
   } catch {
     if (!response.destroyed) respond(response, 400, { error: 'invalid_input' })
     return
   }
   // Topic writing includes a separate business review. Go cancels this request
   // on client disconnect or when the overall preview/query deadline arrives.
-  const deadline = AbortSignal.timeout(operation === 'topic-conclusion' ? 95_000 : 47_000)
+  const deadline = AbortSignal.timeout(['topic-conclusion','generate-package','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestId = request.headers['x-request-id']
@@ -894,6 +959,8 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
     if (response.destroyed) return
     if (deadline.aborted) {
       finishAgentRun(response, 504, { error: 'model_run_failed' })
+    } else if (operation === 'execute-step') {
+      finishAgentRun(response, 422, { error: error instanceof SandboxCapacityError ? 'step_capacity' : 'step_invalid' })
     } else if (error instanceof ModelNotConfiguredError) {
       finishAgentRun(response, 503, { error: 'model_not_configured' })
     } else if (error instanceof ModelProviderRejectedError) {

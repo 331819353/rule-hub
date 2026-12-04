@@ -25,7 +25,17 @@ const piInputLimit = 512 << 10
 const piOutputLimit = 128 << 10
 const rulePreviewSampleSize = 50
 const piCallBudget = 52 * time.Second
+
+// datasetProcessingBudget covers sequential datasets, one bounded repair and the concluding review.
+const datasetProcessingBudget = 5 * time.Minute
 const piTopicReportBudget = 100 * time.Second
+
+// datasetAuthoringBudget leaves one planning/trial window per configured
+// source and a final window for polishing or writing the combined conclusion.
+func datasetAuthoringBudget(n int) time.Duration {
+	return max(datasetProcessingBudget, time.Duration(n+1)*piTopicReportBudget)
+}
+
 const piRetryDelay = 300 * time.Millisecond
 const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 
@@ -67,14 +77,14 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		return err
 	}
 	limit := piInputLimit
-	if operation == "execute-analysis" {
+	if operation == "execute-analysis" || operation == "execute-step" || operation == "processed-conclusion" || operation == "repair-analysis" {
 		limit = analysisInputLimit
 	}
 	if len(encoded) > limit {
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
 	budget := piCallBudget
-	if operation == "topic-conclusion" {
+	if operation == "topic-conclusion" || operation == "generate-analysis" || operation == "generate-package" || operation == "repair-analysis" || operation == "processed-conclusion" {
 		// Drafting, repairing evidence references, and reviewing the final
 		// report share the remaining budget of the enclosing preview or query.
 		budget = piTopicReportBudget
@@ -142,6 +152,8 @@ func piValidationFeedback(operation string, err error) string {
 		return "data_layout_contract"
 	case "topic-conclusion":
 		return "topic_evidence"
+	case "processed-conclusion":
+		return "processed_evidence"
 	case "calculate":
 		return "calculation_contract"
 	default:
@@ -225,7 +237,7 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 	}
 	var result []byte
 	limit := piOutputLimit
-	if operation == "execute-analysis" {
+	if operation == "execute-analysis" || operation == "execute-step" {
 		limit = analysisOutputLimit
 	}
 	format, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
@@ -249,7 +261,7 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, operation, 
 	}
 	received := reflect.New(target.Elem().Type())
 	decoder := json.NewDecoder(bytes.NewReader(result))
-	if operation == "execute-analysis" {
+	if operation == "execute-analysis" || operation == "execute-step" {
 		decoder.UseNumber()
 	}
 	decoder.DisallowUnknownFields()
@@ -320,6 +332,7 @@ type ruleAgentInput struct {
 	Optimization  *engine.RuleOptimization `json:"optimization,omitempty"`
 	DatasetID     string                   `json:"datasetId,omitempty"`
 	SampleOnly    bool                     `json:"sampleOnly,omitempty"`
+	PrepareData   bool                     `json:"prepareData,omitempty"`
 }
 
 type processingFallback struct {
@@ -433,7 +446,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 		return nil, 0, err
 	}
 	// Model work continues after the platform read transaction has closed.
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(piTopicReportBudget + 5*time.Second))
 	cfg, err := engine.DecodeConfig(scene.Config)
 	if err != nil {
 		return nil, 0, err
@@ -444,7 +457,19 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
 		rq.acceptPreviewStream()
-		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
+		if input.PrepareData {
+			_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(sceneDatasets(cfg)))))
+		}
+		answer, status, err := s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
+		if polish, ok := answer.(engine.RuleOptimization); err == nil && ok && input.PrepareData {
+			if err := s.preparePolishedDatasets(rq, kind, scene, cfg, input, &polish); err != nil {
+				return nil, 0, err
+			}
+		}
+		return answer, status, err
+	}
+	if operation == "rule-conclusion-preview" {
+		return s.previewUnitConclusion(rq, kind, scene, cfg, input)
 	}
 	return s.previewSceneRules(rq, kind, scene, cfg, input)
 }
@@ -556,88 +581,36 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	return result, 200, nil
 }
 
-func (s *Server) previewSceneRules(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
+// processSceneDataset applies only this dataset's plan to its authorized sample.
+func (s *Server) processSceneDataset(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput, rule body) (ruleEffectResult, error) {
 	datasetID := input.DatasetID
 	if datasetID == "" && len(cfg.Datasets) > 0 {
 		datasetID = cfg.Datasets[0].DatasetID
 	}
-	scopeID := rulePreviewScope(cfg, datasetID)
-	var rule body
-	if input.Optimization != nil {
-		if !currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
-			p := invalid("润色结果与当前草稿或数据集范围不匹配", "/optimization")
-			p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
-			return nil, 0, p
-		}
-		if input.Optimization.HasConflictForDataset(scopeID, input.Drafts.Logic, input.Drafts.Style) {
-			return nil, 0, invalid("请先处理适用于该数据集的冲突", "/optimization")
-		}
-		rule = effectRule(*input.Optimization, scopeID)
-	} else {
-		input.SampleOnly = true
-	}
 	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
 	sample, err := s.collectEffectSample(rq, cfg, datasetID, rulePreviewSampleSize)
 	if err != nil {
-		return nil, 0, err
+		return ruleEffectResult{}, err
 	}
-	plan, compileErr := compileDatasetPlan(cfg, datasetID, sample.Columns, sample.table, sample.budget)
 	design := rulePreviewAnalysis(cfg, scene.Config)
-	if compileErr == nil && plan.needsAnalysis() {
-		selected, _ := cfg.ForDataset(datasetID)
-		visible, err := engine.ProjectColumns(selected, sample.table, engine.Options{ReadableFieldIDs: ruleInputFields(sample.access)})
-		if err != nil {
-			return nil, 0, err
-		}
-		plan = analysisPlan(datasetID, plan.Native, visible, sample.table)
-		if len(plan.Fields) == 0 || !plan.checkFields(sample.Columns) || !packageFieldsUsable(ruleInputFields(sample.access), plan.PhysicalInputs) {
-			return nil, 0, denied()
-		}
-		sample.analysis = &publishedRuleScript{Plan: plan, PlanSHA256: jsonFingerprint(plan), Grain: "dataset"}
-		sample.analysisSpec = analysisSpecification(cfg, design, sample, plan)
-	} else if compileErr == nil && plan != nil {
-		var err error
-		if plan.acrossRule() != "" {
-			err = s.combinedPreview(cfg, datasetID, &sample, plan, nil, func(peer string) (effectSample, error) {
-				return s.collectEffectSample(rq, cfg, peer, rulePreviewSampleSize)
-			})
-		} else {
-			err = sample.applyPlan(plan)
-		}
-		if err != nil {
-			return nil, 0, err
-		}
-		if plan.Group != nil || len(plan.Calculations) > 0 || plan.Limit > 0 || len(plan.Steps) > 0 || len(plan.Sort) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0)) {
-			input.SampleOnly = false
-		}
-	} else if compileErr != nil && (asProblem(compileErr).Details["reason"] == "INVALID_GROUP_RULE" || asProblem(compileErr).Details["reason"] == "INVALID_CALCULATION_RULE") {
-		return nil, 0, compileErr
-	} else if compileErr != nil && sample.budget != nil {
-		// A generic budget sum cannot verify an instruction that did not compile.
-		input.SampleOnly = true
+	plan, err := configureDatasetAuthor(cfg, datasetID, design, &sample)
+	if err != nil {
+		return ruleEffectResult{}, err
 	}
 	cacheScope := fingerprint([]string{"draft", kind, scene.Code, strconv.Itoa(scene.DraftRevision)})
-	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, input.SampleOnly, func() error {
+	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, false, func() error {
 		return s.recheckAgentScene(rq, kind, scene)
 	})
 	if err != nil {
-		return nil, 0, err
-	}
-	// Say which rules did not take effect. Without this the answer silently shows
-	// unprocessed data and looks like the configuration lost data.
-	if plan != nil && len(plan.Gaps) > 0 {
-		if result.Preview == nil {
-			result.Preview = &ruleAgentPreview{Title: cfg.Name}
-		}
-		result.explainPlan(plan)
+		return ruleEffectResult{}, err
 	}
 	if result.Fallback != nil {
-		return result, 200, nil
+		return result, nil
 	}
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
-		config: planCardConfig(effectCardConfig(cfg, design), plan, result.ScriptSHA256), scope: sample.cardScope()}
+		config: planCardConfig(effectCardConfig(cfg, design), plan, result.ScriptSHA256), scope: sample.scope}
 	if err := s.saveDraftEffectCard(rq, kind, scene, key, sample, result.ruleEffectCard); err != nil {
-		return nil, 0, err
+		return ruleEffectResult{}, err
 	}
-	return result, 200, nil
+	return result, nil
 }

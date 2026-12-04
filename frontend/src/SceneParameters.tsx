@@ -234,8 +234,6 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
     ...current, [datasetId]: (current[datasetId] ?? []).filter(item => item !== input) }))
   const names = sceneDatasetNames(datasets, tables)
   const update = (unifiedParameterBindings: UnitParameterBinding[]) => change({ ...config, unifiedParameterBindings })
-  const orphaned = selected.filter(parameter => !arrayValue<UnitParameterTarget>(parameter.bindings)
-    .length && !datasets.some(dataset => bindingFor(parameter, parameterDatasetId(config, dataset.datasetId))))
 
   // Edit one target or remove this card's targets together. A shared parameter
   // remains in the unit while any other dataset still has a link to it.
@@ -250,8 +248,8 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
         ? targets.map((target, index) => index === position ? value : target)
         : targets.filter((_, index) => index !== position)
     }
-    // A parameter with no link left is no longer part of the unit, matching the
-    // server's rule that every entry must describe at least one link.
+    // Removing the last target also removes this entry. Other declarations may
+    // have empty bindings of their own and stay available for later use.
     update(bindings.length
       ? selected.map((item, i) => i === parameterIndex
         ? { ...item, bindings, excludedDatasetIds: undefined }
@@ -317,10 +315,8 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
       {assets.loading && <Loading label="正在读取参数资产" />}
       <ErrorNotice error={assets.error} retry={assets.reload} />
-      {!!orphaned.length && <div className="control-row"><Guidance tone="warning">部分统一参数尚未关联任何数据集。</Guidance>
-        {!readOnly && <RemoveButton name="清理未关联数据集的统一参数" onClick={() => update(selected.filter(parameter => !orphaned.includes(parameter)))} />}</div>}
       {!datasets.length && !tables.length && !assets.loading && <Empty>添加数据集后可配置统一参数。</Empty>}
-      {datasets.length > 0 && <p className="muted">为数据集关联统一参数，用于对外传参：调用方按参数编码传值，单元再把它送到该数据集的字段或 API 入参。数据行的过滤请在「数据范围」中配置。</p>}
+      {datasets.length > 0 && <p className="muted">每个数据集只需关联用到的统一参数，也可以留空。调用方按参数编码传值，值会用于关联的字段或 API 入参。数据行过滤在「数据范围」中配置。</p>}
       <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, datasetIndex) => {
         const id = parameterDatasetId(config, dataset.datasetId)
         return <DatasetParameterCard key={dataset.datasetId} dataset={dataset} config={config} base={base}
@@ -426,7 +422,7 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
   return <section className="editor-item" data-wide={entries.some(entry => usesValueMap(entryTarget(entry))) || undefined}>
     <div className="inline-heading">
       <div className="control-row"><h3>{name}</h3>
-        <Badge tone={!usedInputs.length ? 'neutral' : 'success'}>{usedInputs.length ? usedInputs.length + ' 个可控参数' : '未配置'}</Badge>
+        <Badge>{apiTable ? usedInputs.length + ' 个可控参数' : entries.length + ' 个统一参数'}</Badge>
       </div>
       {!readOnly && (apiTable
         ? canAddInput && <AddButton onClick={() => addSlot(openSlot!)}>添加可控参数</AddButton>
@@ -439,7 +435,7 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
     </div>
     {apiTable && <Guidance>{offered.length
       ? '选择入参后可关联一个或多个统一参数。多个参数按添加顺序以英文逗号拼接。同一入参也可配置过滤值，两处的取值会一起发送。'
-      : '此数据集使用接口数据源，但数据源还没有固定查询参数。请先在数据源的固定查询参数中补充入参。'}</Guidance>}
+      : '此数据源没有可关联的固定查询参数。如需对外传参，可在数据源中添加。'}</Guidance>}
     {apiTable && !inputRows.length && <Empty>此数据集尚未添加可控参数。</Empty>}
     {apiTable && inputRows.map((input, row) => {
       // Parameters attached through their own bindings still show up here; the

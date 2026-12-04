@@ -359,7 +359,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return block('每轮只能调用一个工具。请按当前阶段选择下一步。')
       }
       if (stage === 'planning' && name !== plan.name) return block('请先调用 plan_task 制定执行步骤。')
-      if (stage !== 'planning' && name === plan.name) return block('计划已经记录，请继续执行。')
+      if (stage !== 'planning' && stage !== 'repairing' && name === plan.name) return block('计划已经记录，请继续执行。')
       if (name === execute.name && submissions >= maxSubmissions) return block('候选提交次数已达上限。')
     },
     finishTurn: ({ message, toolResults }) => {

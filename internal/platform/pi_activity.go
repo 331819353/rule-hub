@@ -74,6 +74,10 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 // and terminal errors received after a Pi workflow has already streamed activity.
 func piResponseFailure(status int, code string) error {
 	switch {
+	case status == 422 && code == "step_capacity":
+		return issue(422, "PI_BATCH_CAPACITY", "当前分块超出沙箱资源，请精简分块或中间状态", "")
+	case status == 422 && code == "step_invalid":
+		return issue(422, "PI_BATCH_INVALID", "分块脚本遇到字段类型、空值或输出结构异常", "")
 	case status == http.StatusGatewayTimeout || status == http.StatusRequestTimeout:
 		return piTransportFailure(context.DeadlineExceeded)
 	case status == http.StatusTooManyRequests:

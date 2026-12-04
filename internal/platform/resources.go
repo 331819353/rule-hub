@@ -315,6 +315,11 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		if err != nil {
 			return invalid("分析单元配置的 JSON 字段或类型无效", "/config")
 		}
+		if issues := cfg.LocalParameterIssues(); len(issues) > 0 {
+			p := badConfig(issues[0].Field, issues[0].Message)
+			p.Issues = issues
+			return p
+		}
 		if len(cfg.AnalysisMarkdown) > 256<<10 {
 			return invalid("设计思路最多为 256 KiB", "/config/analysisMarkdown")
 		}
@@ -856,20 +861,14 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	var rulePackage *publishedRulePackage
 	var releaseInputs []packageReleaseInput
 	if kind == ruleConfigurations {
-		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
-		var err error
-		releaseInputs, err = s.collectPackageReleaseInputs(rq, checked)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(releaseInputs) != 0 {
+		budget := datasetAuthoringBudget(len(checked.datasets))
+		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(budget + 5*time.Second))
+		if len(checked.datasets) != 0 {
 			ctx := rq.r.Context()
-			if err := rq.tx.Commit(ctx); err != nil {
-				return nil, 0, err
-			}
 			generationCtx := s.withAdminPiSession(rq, piRulePublish, kind, o.Code)
-			generationCtx, stopGeneration := context.WithTimeout(generationCtx, 95*time.Second)
-			rulePackage, err = s.generatePublishedPackage(generationCtx, releaseInputs)
+			generationCtx, stopGeneration := context.WithTimeout(generationCtx, budget)
+			var err error
+			rulePackage, releaseInputs, err = s.authorRuleRelease(generationCtx, rq, checked, o, publishedConfig)
 			stopGeneration()
 			if err != nil {
 				return nil, 0, err
@@ -964,7 +963,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 				continue
 			}
 			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: o.Code, version: number, dataset: item.spec.DatasetID,
-				config: rulePackage.cardConfig(effectCardConfig(checked.config, checked.design), item.spec.DatasetID), scope: item.sample.cardScope()}
+				config: rulePackage.cardConfig(effectCardConfig(checked.config, checked.design), item.spec.DatasetID), scope: item.sample.scope}
 			if err := key.save(rq.r.Context(), rq.tx, *item.card); err != nil {
 				return nil, 0, err
 			}
@@ -1694,6 +1693,15 @@ func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, da
 	for _, filter := range dataset.APIInputFilters {
 		members := make([]any, 0, len(filter.Values))
 		for _, value := range filter.Values {
+			if value.LocalParameterID != "" {
+				local := cfg.LocalParameter(value.LocalParameterID)
+				if local == nil || len(local.Values) == 0 || value.Fixed != "" || value.ParameterID != "" {
+					return badConfig("/config/datasets", "请检查该数据集过滤引用的局部参数及其取值")
+				}
+				// Preserve the order and wire types of the unit's values within this input.
+				members = append(members, local.Values...)
+				continue
+			}
 			if value.ParameterID == "" {
 				// An author may type several values separated by commas in one field.
 				for _, member := range strings.Split(value.Fixed, ",") {

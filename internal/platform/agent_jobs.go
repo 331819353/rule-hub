@@ -186,7 +186,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	execCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, datasetProcessingBudget+15*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, topicAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
 	if err != nil {

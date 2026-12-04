@@ -27,7 +27,14 @@ func budgetRecordSchema() body {
 
 func conclusionPartsSchema() body {
 	str := body{"type": "string"}
-	return schemaArray(schemaObject(body{"text": str, "field": str, "evidenceId": str, "tone": body{"enum": []string{"met", "below"}}}, "text"))
+	return schemaArray(schemaObject(body{"text": str, "field": str, "evidenceId": str, "tone": body{"enum": []string{"met", "below", "info", "warning", "critical", "emphasis"}}}, "text"))
+}
+
+// processedReportSchema covers both verified budget reports and reports over independently processed datasets.
+func processedReportSchema() body {
+	str := body{"type": "string"}
+	return schemaObject(body{"method": str, "title": str, "sections": schemaArray(body{"type": "object"}), "styledText": body{"type": "object", "additionalProperties": conclusionPartsSchema()},
+		"evidence": schemaArray(schemaObject(body{"id": str, "datasetId": str, "sectionCode": str, "row": body{"type": "integer", "minimum": 1}, "data": body{"type": "object"}, "sourceDatasetIds": schemaArray(str), "partial": body{"type": "boolean"}}))}, "title", "sections")
 }
 
 func rowStyleSchema() body {
@@ -44,6 +51,7 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 		props["contract"], props["scriptSha256"] = body{"const": analysisContract}, str
 		props["verification"] = body{"enum": []string{"script_executed", "no_data"}}
 		delete(props, "droppedRowCount")
+		props["processing"] = schemaObject(body{"strategy": body{"const": "chunked"}, "batches": count, "splits": count, "repairs": count, "effectiveScriptSha256": str})
 		if output == outputData {
 			props["records"] = schemaArray(schemaObject(body{"data": body{"type": "object"}}, "data"))
 		} else {
@@ -160,24 +168,22 @@ func (s *Server) topicSectionSchemas(rq *request, principal *caller, cfg service
 				"rows":       schemaArray(schemaObject(body{"data": schemaObject(aliases), "style": rowStyleSchema()}, "data")),
 				"nextCursor": body{"type": []string{"string", "null"}}}, "sectionCode", "datasetId", "rows"))
 		}
-		// A union is available only if every participant passes the same projection
-		// checks as execution, including when requesting one member by ID.
+		// Each public dataset has its own projection and authorization boundary.
 		for _, d := range datasets {
 			script := visiblePlans[d.DatasetID]
 			if script == nil {
 				continue
 			}
-			if across := script.Plan.acrossRule(); across != "" && slices.ContainsFunc(release.RulePackage.Scripts, func(peer publishedRuleScript) bool {
-				return peer.Plan.acrossRule() == across && visiblePlans[peer.DatasetID] == nil
-			}) {
-				continue
-			}
 			processed = append(processed, datasetOutputSchema(script, output))
 		}
 		if len(processed) > 0 {
-			shapes = append(shapes, schemaObject(body{"sectionCode": body{"const": unit.Code}, "title": body{"type": "string"}, "sceneCode": body{"type": "string"},
+			section := body{"sectionCode": body{"const": unit.Code}, "title": body{"type": "string"}, "sceneCode": body{"type": "string"},
 				"ruleVersion": body{"type": "integer"}, "analysisUnitVersion": body{"type": "integer"}, "contract": body{"type": "string"},
-				"datasets": schemaArray(body{"oneOf": processed})}, "sectionCode", "datasets"))
+				"datasets": schemaArray(body{"oneOf": processed})}
+			if output == outputConclusions {
+				section["unitConclusion"] = processedReportSchema()
+			}
+			shapes = append(shapes, schemaObject(section, "sectionCode", "datasets"))
 		}
 	}
 	return shapes

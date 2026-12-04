@@ -280,6 +280,11 @@
   .budget-trends li { grid-template-columns: minmax(0, 1fr) auto 2em; row-gap: var(--space-1); }
   .budget-trend-track { grid-row: 2; grid-column: 1 / -1; }
 }
+.unit-processed-conclusion { order: -1; grid-row: 1; }
+.report-critical { color: var(--danger-text); font-weight: 600; }
+.report-warning { color: var(--warning-text); font-weight: 600; }
+.report-info { color: var(--accent-text, var(--text)); }
+.report-emphasis { font-weight: 700; }
 .budget-below { color: var(--danger-text); font-weight: 600; }
 .budget-met { color: var(--success-text); font-weight: 600; }
 

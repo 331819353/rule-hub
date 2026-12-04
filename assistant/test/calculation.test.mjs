@@ -61,6 +61,7 @@ test('preflights generated packages across empty and populated data with consist
   await assert.rejects(preflightPublishedCalculation(publishedExample, 'day', signal, { views: ['channels'], gapColors: false }), /已编译的规则一致/)
   await assert.rejects(preflightPublishedCalculation(publishedExample, 'month', signal, { views: ['overview', 'periods', 'channels'], gapColors: true }), /已编译的规则一致/)
 
-  const variableDisplay = publishedExample.replace('const gapColors = false;', 'const gapColors = dataset.rows.length > 0;')
+  const variableDisplay = publishedExample.replace('gapColors: false', 'gapColors: dataset.rows.length > 0')
+  assert.notEqual(variableDisplay, publishedExample)
   await assert.rejects(preflightPublishedCalculation(variableDisplay, 'month', signal), /相同的视图顺序和标色设置/)
 })

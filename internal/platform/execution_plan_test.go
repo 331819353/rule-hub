@@ -77,8 +77,8 @@ func TestPublishedPlanValidatesEntireRuleAndBusinessCases(t *testing.T) {
 		}
 	}
 	pkg, err := new(Server).generatePublishedPackage(context.Background(), []packageReleaseInput{{spec: publishedRuleScript{packageSource: packageSource{DatasetID: "stock"}, Plan: plan}}})
-	if err != nil || pkg.script("stock") == nil {
-		t.Fatal("row plan should publish without Pi", err)
+	if err == nil || pkg != nil {
+		t.Fatal("a compiled row plan cannot be published without a Pi script", err)
 	}
 }
 

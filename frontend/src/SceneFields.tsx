@@ -4,6 +4,8 @@ import { DesignMarkdown } from './DesignMarkdown'
 import { controllableQueryInputs, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
+import { SceneLocalParameters } from './SceneLocalParameters'
+import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
 import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
@@ -37,7 +39,7 @@ export type SceneDatasetAPIInputParam = { input: string; parameterIds: string[] 
 // One API request input, fed either by fixed text or by a parameter. Several values
 // become a multi-value filter, which is why the console accepts commas between them.
 export type SceneDatasetAPIInputFilter = { input: string; values: SceneDatasetAPIInputValue[] }
-export type SceneDatasetAPIInputValue = { fixed?: string; parameterId?: string }
+export type SceneDatasetAPIInputValue = { fixed?: string; parameterId?: string; localParameterId?: string }
 
 // A dataset alias is the stored display name. Keeping it separate from the result
 // table means renaming a dataset does not follow the table it reads.
@@ -137,9 +139,10 @@ function storedFilterValues(rows: FilterValueRow[]): SceneDatasetAPIInputValue[]
 
 // Keep each visible row independent while the surrounding form gets the API values
 // on every edit. A replacement draft from the server or undo supplies its own rows.
-function DatasetFilterValues({ values, assets, label, readOnly, change }: {
+function DatasetFilterValues({ values, assets, localParameters, label, readOnly, change }: {
   values: SceneDatasetAPIInputValue[]
   assets: ParameterAsset[]
+  localParameters: SceneLocalParameter[]
   label: string
   readOnly: boolean
   change: (values: SceneDatasetAPIInputValue[]) => void
@@ -162,19 +165,30 @@ function DatasetFilterValues({ values, assets, label, readOnly, change }: {
   return <>
     {!rows.length && <small className="muted">尚未填写取值。</small>}
     {rows.map((row, index) => {
-      const parameter = typeof row !== 'string' && row.parameterId !== undefined
-      const text = typeof row === 'string' ? row : row.parameterId ?? row.fixed ?? ''
+      const source = typeof row === 'string' ? 'fixed' : row.localParameterId !== undefined ? 'local' : row.parameterId !== undefined ? 'parameter' : 'fixed'
+      const text = typeof row === 'string' ? row : row.localParameterId ?? row.parameterId ?? row.fixed ?? ''
       const name = label + ' 第 ' + (index + 1) + ' 个'
-      if (readOnly) return <small key={index}>{parameter
-        ? '参数 · ' + (assets.find(asset => asset.parameterId === text)?.name ?? (text || '待选择'))
-        : '固定值 · ' + (text || '（空）')}</small>
+      const local = localParameters.find(parameter => parameter.localParameterId === text)
+      if (readOnly) {
+        const description = source === 'local' ? '局部参数 · ' + (local ? localParameterLabel(local) : '当前参数不可用')
+          : source === 'parameter' ? '全局参数 · ' + (assets.find(asset => asset.parameterId === text)?.name ?? (text || '待选择'))
+          : '固定值 · ' + (text || '（空）')
+        return <small key={index}>{description}</small>
+      }
       return <div className="dataset-filter-value" key={index}>
-        <select aria-label={name + '取值的来源'} value={parameter ? 'parameter' : 'fixed'}
-          onChange={event => replace(index, event.target.value === 'parameter' ? { parameterId: '' } : '')}>
+        <select aria-label={name + '取值的来源'} value={source}
+          onChange={event => replace(index, event.target.value === 'local' ? { localParameterId: localParameters[0]?.localParameterId ?? '' }
+            : event.target.value === 'parameter' ? { parameterId: '' } : '')}>
           <option value="fixed">固定值</option>
-          <option value="parameter">参数</option>
+          <option value="parameter">全局参数</option>
+          {(localParameters.length > 0 || source === 'local') && <option value="local">局部参数</option>}
         </select>
-        {parameter
+        {source === 'local'
+          ? <select aria-label={name + '取值选择的局部参数'} value={text} onChange={event => replace(index, { localParameterId: event.target.value })}>
+            {!local && <option value={text}>选择本单元的局部参数</option>}
+            {localParameters.map(parameter => <option key={parameter.localParameterId} value={parameter.localParameterId}>{localParameterLabel(parameter)}</option>)}
+          </select>
+          : source === 'parameter'
           ? <select aria-label={name + '取值选择的参数'} value={text} disabled={!assets.length}
             onChange={event => replace(index, { parameterId: event.target.value })}>
             <option value="">选择参数</option>
@@ -188,18 +202,20 @@ function DatasetFilterValues({ values, assets, label, readOnly, change }: {
     })}
     {!readOnly && <div className="control-row">
       <Button onClick={() => update([...rows, ''])}>添加固定值</Button>
-      <Button onClick={() => update([...rows, { parameterId: '' }])}>添加参数</Button>
+      <Button onClick={() => update([...rows, { parameterId: '' }])}>添加全局参数</Button>
+      {localParameters.length > 0 && <Button onClick={() => update([...rows, { localParameterId: localParameters[0].localParameterId }])}>引用局部参数</Button>}
     </div>}
   </>
 }
 
 // Each dataset owns its filter rows. A unified binding may supply additional
 // values for the same input, so only another filter row uses up a filter choice.
-function DatasetAPIInputFilters({ base, dataset, table, assets, readOnly, label, change }: {
+function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters, readOnly, label, change }: {
   base: string
   dataset: SceneDataset
   table: SourceTable
   assets: ParameterAssetList
+  localParameters: SceneLocalParameter[]
   readOnly: boolean
   label: string
   change: (filters: SceneDatasetAPIInputFilter[]) => void
@@ -229,11 +245,11 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, readOnly, label,
         : <Guidance>请先在数据源的固定查询参数中补充可过滤的入参。</Guidance>
       : !filters.length && <Empty>还没有入参过滤。</Empty>}
     {filters.length > 0 && <>
-      <p className="muted">固定值和参数可按顺序混用。多个固定值可分行添加，也可在同一行用英文逗号分隔。</p>
+      <p className="muted">固定值、局部参数和全局参数可按顺序混用。多个固定值可分行添加，也可在同一行用英文逗号分隔。</p>
       {assets.loading && <Loading label="正在读取参数列表" />}
       {assets.error != null && <div><strong>参数列表加载失败</strong><ErrorNotice error={assets.error} retry={assets.reload} /></div>}
       {!readOnly && assets.data?.length === 0 && <div className="control-row">
-        <span className="muted">当前没有可选参数。可在<a href={withBase(base + '/parameter-assets')} target="_blank" rel="noreferrer">参数管理</a>中创建后刷新列表。</span>
+        <span className="muted">当前没有可选全局参数。可在<a href={withBase(base + '/parameter-assets')} target="_blank" rel="noreferrer">参数管理</a>中创建后刷新列表。</span>
         <Button onClick={assets.reload}>刷新参数列表</Button>
       </div>}
     </>}
@@ -250,7 +266,7 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, readOnly, label,
           </Select>
           {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => change(filters.filter((_, position) => position !== index))} />}
         </div>
-        <DatasetFilterValues values={item.values} assets={assets.data ?? []} label={rowLabel} readOnly={readOnly}
+        <DatasetFilterValues values={item.values} assets={assets.data ?? []} localParameters={localParameters} label={rowLabel} readOnly={readOnly}
           change={values => replace(index, { ...item, values })} />
       </div>
     })}
@@ -266,6 +282,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
 }) {
   const tables = tableResult.data ?? []
   const datasets = sceneDatasets(config, tables)
+  const localParameters = arrayValue<SceneLocalParameter>(config.localParameters)
   const sourceOptions = [...new Map(tables.map(table => [table.sourceId, table.sourceName || table.sourceId]))]
   const legacyTable = textValue(objectValue(config.dataScope).tableId)
   const update = (next: SceneDataset[]) => change(withSceneDatasets(config, next))
@@ -284,7 +301,10 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     picker.current?.showModal()
   }
 
-  return <Card title="数据范围" actions={!readOnly && <AddButton onClick={addDataset}>添加数据集</AddButton>}>
+  return <>
+    <SceneLocalParameters parameters={localParameters} datasets={datasets} names={sceneDatasetNames(datasets, tables)} tables={tables}
+      readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update} />
+    <Card title="数据范围" actions={!readOnly && <AddButton onClick={addDataset}>添加数据集</AddButton>}>
     <div className="fields">
       {tableResult.loading && <Loading label="正在读取可用结果表" />}
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
@@ -345,14 +365,15 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
             </Select>
           </div>
           {missing.length > 0 && <ErrorNotice error={new Error('当前结果表缺少筛选条件引用的字段，请更新筛选条件。')} />}
-          {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} readOnly={readOnly} label={name}
+          {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
             change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
             : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
-            {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} readOnly={readOnly} change={filter => patch({ filter })} />}
+            {...filterContext} connectorType={table?.connectorType} allowParameter={legacy} localParameters={localParameters} readOnly={readOnly} change={filter => patch({ filter })} />}
         </section>
       })}</div>}
     </div>
-  </Card>
+    </Card>
+  </>
 }
 
 function defaultRuleName(instruction: string, label: string) {

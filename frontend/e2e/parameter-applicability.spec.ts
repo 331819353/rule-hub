@@ -15,6 +15,11 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
     data: { code: 'binding_scope', name: '适用范围回归', type: 'string' } })
   expect(newAsset.status()).toBe(201)
   const { parameterId } = (await newAsset.json()).data
+  // Older drafts can retain an unused declaration alongside active field bindings.
+  const unusedAsset = await page.request.post(admin + '/parameter-assets', { headers,
+    data: { code: 'unused_scope', name: '预留参数', type: 'string' } })
+  expect(unusedAsset.status()).toBe(201)
+  const unused = { parameterId: (await unusedAsset.json()).data.parameterId, bindings: [] }
   const newUnit = await page.request.post(admin + '/scenes', { headers, data: { config: {
     name: '关联推导数据集', datasets: [
       { datasetId: 'a', name: '明细', sourceId, tableId: fixture.tableId },
@@ -22,7 +27,7 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
     ],
     unifiedParameterBindings: [{ parameterId, excludedDatasetIds: ['b'], bindings: [
       { datasetId: 'a', fieldId: fixture.fields.label, operator: 'eq', transform: 'identity' },
-    ] }],
+    ] }, unused],
   } } })
   expect(newUnit.status()).toBe(201)
   const { code, draftRevision } = (await newUnit.json()).data
@@ -39,7 +44,10 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   const detail = dataset('明细')
   const summary = dataset('汇总')
   await expect(detail.getByText('已关联', { exact: true })).toBeVisible()
-  await expect(summary.getByText('未配置', { exact: true })).toBeVisible()
+  await expect(detail.getByText('1 个统一参数', { exact: true })).toBeVisible()
+  await expect(summary.getByText('0 个统一参数', { exact: true })).toBeVisible()
+  await expect(page.getByText('部分统一参数尚未关联任何数据集。', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '清理未关联数据集的统一参数' })).toHaveCount(0)
   await summary.getByRole('combobox', { name: '汇总 添加统一参数' }).selectOption(parameterId)
   await expect(summary.getByText('待配置', { exact: true })).toBeVisible()
   await summary.getByRole('combobox', { name: '结果表字段' }).selectOption(fixture.fields.org_code)
@@ -51,15 +59,15 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   await detail.getByRole('button', { name: '添加字段关联' }).click()
   await detail.getByRole('combobox', { name: '结果表字段' }).nth(1).selectOption(fixture.fields.org_code)
   await detail.getByRole('button', { name: /从此数据集移除参数/ }).click()
-  await expect(detail.getByText('未配置', { exact: true })).toBeVisible()
+  await expect(detail.getByText('0 个统一参数', { exact: true })).toBeVisible()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
   await summary.getByRole('button', { name: /从此数据集移除参数/ }).click()
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
   await page.reload()
-  await expect(page.getByText('未配置', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('0 个统一参数', { exact: true })).toHaveCount(2)
   const saved = (await (await page.request.get(admin + '/scenes/' + code)).json()).data.config
-  expect(saved.unifiedParameterBindings).toEqual([])
+  expect(saved.unifiedParameterBindings).toEqual([unused])
   await page.getByRole('button', { name: '发布版本', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '发布分析单元' })
   await expect(dialog.getByText('配置校验通过。', { exact: true })).toBeVisible()
@@ -70,5 +78,5 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   expect((await version(1)).unifiedParameterBindings[0]).toMatchObject({
     excludedDatasetIds: ['b'], bindings: [{ datasetId: 'a', fieldId: fixture.fields.label }],
   })
-  expect((await version(2)).unifiedParameterBindings).toEqual([])
+  expect((await version(2)).unifiedParameterBindings).toEqual([unused])
 })

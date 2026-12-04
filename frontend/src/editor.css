@@ -22,6 +22,9 @@
 }
 :not(.card-stack) > .card + .rule-flow { margin-block-start: var(--section-gap); }
 .scene-dataset-grid { --column-min: 28rem; }
+/* Leave room for a parameter's name and type while letting each row size to its tallest card. */
+.local-parameter-grid { --column-min: 20rem; }
+.local-parameter-grid :is(h3, small) { overflow-wrap: anywhere; }
 .service-binding-grid { --column-min: 24rem; }
 .service-parameter-grid { --column-min: 23rem; }
 .service-parameter-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }

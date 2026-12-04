@@ -202,6 +202,9 @@ func allowedValue(field DerivedField, value any) bool {
 }
 
 func conditionIssues(condition Condition, fields map[string]Field, bindings map[string]ParameterBinding, path string) []Issue {
+	if condition.LocalParameterID != "" {
+		return []Issue{issue(path+"/localParameterId", "局部参数须在数据集筛选条件中引用，且取值须适用于该运算符")}
+	}
 	if condition.All != nil || condition.Any != nil {
 		children, group := condition.All, "all"
 		if condition.All == nil {
@@ -221,6 +224,9 @@ func conditionIssues(condition Condition, fields map[string]Field, bindings map[
 	field, exists := fields[condition.FieldID]
 	if !exists {
 		return []Issue{issue(path+"/fieldId", "条件字段不存在")}
+	}
+	if condition.localParameterType != "" && condition.localParameterType != field.Type {
+		return []Issue{issue(path+"/localParameterId", "局部参数类型须与筛选字段相同")}
 	}
 	dateTextBound := condition.OrderedDateText && field.Type == "string" && scalarComparisonOperator(condition.Operator)
 	if !supportedOperator(field.Type, condition.Operator) && !dateTextBound {

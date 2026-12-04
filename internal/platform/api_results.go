@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -177,6 +178,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 	if complete {
 		reader = s.apiTester.ScanResult
 	}
+	authorizedRows := 0
 	return reader(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
 		if orgColumn != "" {
 			var org string
@@ -187,17 +189,38 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 				return nil
 			}
 		}
+		authorizedRows++
 		row := make(engine.RawRow, len(table.Fields))
 		for _, field := range table.Fields {
-			value, valid := apiFieldValue(record[field.ColumnName], field)
+			raw := record[field.ColumnName]
+			value, valid := apiFieldValue(raw, field)
 			if !valid {
-				return apiconnection.ErrResponseInvalid
+				// Describe the defect without disclosing an unprojected column or value.
+				reason := "字段值与登记类型不符"
+				if len(raw) == 0 {
+					reason = "缺少登记的必填字段"
+				} else if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+					reason = "必填字段为 null"
+				}
+				return &apiRowMismatch{row: authorizedRows, reason: reason}
 			}
 			row[field.ID] = value
 		}
 		return visit(row)
 	})
 }
+
+// apiRowMismatch identifies the failing authorized position without copying source data.
+type apiRowMismatch struct {
+	row    int
+	reason string
+}
+
+// Error supplies a stable diagnostic while Unwrap preserves connector error matching.
+func (e *apiRowMismatch) Error() string {
+	return fmt.Sprintf("接口第 %d 条授权记录%s，请核对接口字段与登记结构", e.row, e.reason)
+}
+func (e *apiRowMismatch) Unwrap() error { return apiconnection.ErrResponseInvalid }
 
 func apiFieldValue(raw json.RawMessage, field engine.Field) (any, bool) {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {

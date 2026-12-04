@@ -29,10 +29,15 @@ type topicConclusionSource struct {
 }
 
 type topicConclusionEvidence struct {
-	ID      string            `json:"id"`
-	Values  map[string]string `json:"values"`
-	tones   map[string]string
-	Partial bool `json:"partial,omitempty"`
+	ID               string            `json:"id"`
+	DatasetID        string            `json:"datasetId,omitempty"`
+	SectionCode      string            `json:"sectionCode,omitempty"`
+	Row              int               `json:"row,omitempty"`
+	Data             body              `json:"data,omitempty"`
+	SourceDatasetIDs []string          `json:"sourceDatasetIds,omitempty"`
+	Values           map[string]string `json:"values"`
+	tones            map[string]string
+	Partial          bool `json:"partial,omitempty"`
 }
 
 type topicConclusionInput struct {
