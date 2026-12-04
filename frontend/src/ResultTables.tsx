@@ -7,7 +7,12 @@ import { FieldChoices } from './WorkspaceAdmin'
 type Relation = { schema: string; table: string }
 type Column = { columnName: string; type: string; nullable: boolean }
 type Description = Relation & { columns: Column[]; sortKeyColumnNames: string[] }
-type Registration = SourceTable & Relation & { organizationIds: string[]; registeredAt: string }
+type Registration = SourceTable & Relation & { organizationIds: string[]; registeredAt: string; api?: unknown; sampleValues?: Record<string, string[]> }
+type FieldUpdate = Registration & { affectedSceneCodes?: string[] }
+type ReinferChange = { kind: 'type' | 'added'; columnName: string; fieldId?: string; alias: string; from?: string; to: string }
+type ReinferRevert = { columnName: string; reason: string }
+type ReinferPlan = { metadataRevision: number; changes: ReinferChange[]; missingColumns?: string[]; skippedColumns?: ReinferRevert[]; notes?: string[] }
+type ReinferResult = FieldUpdate & { appliedChanges: ReinferChange[]; revertedChanges?: ReinferRevert[] }
 type Grant = { subjectType: string; subjectId: string; organizationIds: string[]; usableFieldIds: string[]; readableFieldIds: string[] }
 type Member = { userId: string; status: string }
 type Props = {
@@ -20,6 +25,7 @@ type Props = {
 const collection = '/result-table-registrations'
 const exampleAPIFields = '[\n  { "columnName": "id", "type": "integer", "nullable": false }\n]'
 const apiTypes = ['string', 'integer', 'decimal', 'boolean', 'date', 'timestamp']
+const typeLabels: Record<string, string> = { string: '文本', integer: '整数', decimal: '小数', boolean: '布尔', date: '日期', timestamp: '时间戳' }
 
 function registrationUrl(root: string, id?: string) {
   return root + '/result-tables' + (id ? '/' + encodeURIComponent(id) : '')
@@ -261,9 +267,146 @@ function ResultDetail({ base, root, csrf, userId, canGrant, tableId, link, navig
           </div>
         </div>
       </Card>
+      <RegistrationFields path={path} csrf={csrf} entry={entry} onSaved={result.reload} />
       {canGrant && <RegistrationGrants base={base} path={path} csrf={csrf} userId={userId} entry={entry} />}
     </div>}
   </>
+}
+
+/**
+ * RegistrationFields lists the registered fields with their original name,
+ * alias, type, nullability and the sample values discovery recorded. For an
+ * interface result the administrator can correct an inferred type: changed
+ * types are saved together, after the platform has read the whole interface
+ * result under them, and the confirmation warns that published rules using a
+ * changed field must be republished. Database tables show their types read-only.
+ */
+function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf: string; entry: Registration; onSaved: () => void }) {
+  const editable = !!entry.api
+  const fields = entry.fields ?? []
+  const [types, setTypes] = useState<Record<string, string>>({})
+  const [saved, setSaved] = useState<FieldUpdate>()
+  const [plan, setPlan] = useState<ReinferPlan>()
+  const [planning, setPlanning] = useState(false)
+  const [planError, setPlanError] = useState<unknown>()
+  const [reinferred, setReinferred] = useState<ReinferResult>()
+  const changes = fields.filter(field => types[field.fieldId] && types[field.fieldId] !== field.type)
+    .map(field => ({ fieldId: field.fieldId, type: types[field.fieldId] }))
+  async function save() {
+    const result = await admin<FieldUpdate>(path, { method: 'PATCH', csrf, body: { metadataRevision: entry.metadataRevision, fields: changes } })
+    setTypes({})
+    setSaved(result)
+    setReinferred(undefined)
+    onSaved()
+  }
+  // Ask the platform to rerun automatic inference on the live interface. This
+  // only reads: the proposal is shown for review and nothing is saved yet.
+  async function reinfer() {
+    setPlanning(true)
+    setPlanError(undefined)
+    setSaved(undefined)
+    setReinferred(undefined)
+    try {
+      setPlan(await admin<ReinferPlan>(path + '/reinfer', { method: 'POST', csrf, body: { metadataRevision: entry.metadataRevision } }))
+    } catch (error) {
+      setPlanError(error)
+    } finally {
+      setPlanning(false)
+    }
+  }
+  return <Card title="字段" className="full-span" subtitle={editable ? '类型由接口响应自动推断，推断不准时可在此修正。' : '字段类型由数据库定义。'}
+    actions={editable && <>
+      <Button className="compact-button" busy={planning} disabled={planning} onClick={() => void reinfer()}
+        tooltip="按当前接口响应重新推断字段类型、嵌套字段和样本取值，确认后才会保存">{planning ? '正在推断…' : '重新推断'}</Button>
+      <ConfirmAction title="保存字段类型" disabled={!changes.length}
+      description={'平台会按新类型读取一次完整的接口结果，全部记录都能读取才会保存。使用这些字段的已发布规则需要重新发布，否则相关数据集会被跳过。'}
+      confirmLabel="确认保存" pendingLabel="正在校验接口数据…" action={save}>保存类型{changes.length ? `（${changes.length}）` : ''}</ConfirmAction>
+    </>}>
+    {saved && <Success>字段类型已更新。{saved.affectedSceneCodes?.length
+      ? '引用此结果表的分析单元：' + saved.affectedSceneCodes.join('、') + '，请检查并重新发布其规则。' : ''}</Success>}
+    <ErrorNotice error={planError} retry={() => void reinfer()} />
+    {reinferred && <Success>已按重新推断更新 {reinferred.appliedChanges.length} 项字段。
+      {reinferred.revertedChanges?.length ? '以下字段与完整接口数据不符，已保留原类型或改为文本：' +
+        reinferred.revertedChanges.map(item => item.columnName + '（' + item.reason + '）').join('；') + '。' : ''}
+      {reinferred.affectedSceneCodes?.length ? '引用此结果表的分析单元：' + reinferred.affectedSceneCodes.join('、') + '，请检查并重新发布其规则。' : ''}</Success>}
+    {plan && <ReinferProposal path={path} csrf={csrf} plan={plan} onClose={() => setPlan(undefined)} onApplied={result => {
+      setPlan(undefined)
+      setTypes({})
+      setReinferred(result)
+      onSaved()
+    }} />}
+    <TableScroll label="登记字段"><table className="management-list-table registration-fields">
+      <thead><tr><th scope="col">原名</th><th scope="col">别名</th><th scope="col">类型</th><th scope="col">可空</th><th scope="col">样本取值</th></tr></thead>
+      <tbody>{fields.map(field => {
+        const role = field.fieldId === entry.organizationFieldId ? '组织字段' : entry.sortKeyFieldIds?.includes(field.fieldId) ? '排序键' : ''
+        const value = types[field.fieldId] ?? field.type
+        return <tr key={field.fieldId}>
+          <th scope="row"><code>{field.columnName}</code>{role && <small className="subline">{role}</small>}</th>
+          <td data-label="别名">{field.alias}</td>
+          <td data-label="类型">{editable && field.fieldId !== entry.organizationFieldId
+            ? <select aria-label={(field.columnName ?? '') + '的类型'} value={value} data-changed={value !== field.type || undefined}
+                onChange={event => setTypes(current => ({ ...current, [field.fieldId]: event.target.value }))}>
+                {apiTypes.map(type => <option key={type} value={type}>{typeLabels[type]}</option>)}
+              </select>
+            : typeLabels[field.type] ?? field.type}</td>
+          <td data-label="可空">{field.nullable ? '是' : '否'}</td>
+          <td data-label="样本取值" className="management-description">{entry.sampleValues?.[field.fieldId]?.join('、') ?? '—'}</td>
+        </tr>
+      })}</tbody>
+    </table></TableScroll>
+  </Card>
+}
+
+/**
+ * ReinferProposal shows what a fresh automatic inference would change: type
+ * corrections on registered fields and interface columns (such as flattened
+ * nested fields) the registration lacks. Every change is selected by default
+ * and can be left out. Applying reads the whole interface result once; a type
+ * the full data refuses is withdrawn by the platform and reported. Field IDs
+ * and aliases never change, so bound analysis units keep their fields.
+ */
+function ReinferProposal({ path, csrf, plan, onClose, onApplied }: {
+  path: string; csrf: string; plan: ReinferPlan; onClose: () => void; onApplied: (result: ReinferResult) => void
+}) {
+  const [excluded, setExcluded] = useState<Set<string>>(new Set())
+  const selected = plan.changes.filter(change => !excluded.has(change.columnName)).map(change => change.columnName)
+  function toggle(column: string) {
+    setExcluded(current => {
+      const next = new Set(current)
+      if (!next.delete(column)) next.add(column)
+      return next
+    })
+  }
+  async function apply() {
+    onApplied(await admin<ReinferResult>(path + '/reinfer', { method: 'POST', csrf,
+      body: { metadataRevision: plan.metadataRevision, apply: true, columns: selected } }))
+  }
+  return <section className="reinfer-proposal" aria-label="重新推断结果">
+    <div className="inline-heading">
+      <h3>重新推断结果</h3>
+      <div className="actions" data-control-size="small">
+        <Button className="compact-button" onClick={onClose}>不应用</Button>
+        <ConfirmAction title="应用重新推断" disabled={!plan.changes.length && !plan.missingColumns?.length && !plan.notes?.length}
+          description={'平台会按新类型读取一次完整的接口结果，与完整数据不符的类型会自动保留原值。文本字段的样本取值同时刷新。字段标识和别名不变；使用类型变更字段的已发布规则需要重新发布。'}
+          confirmLabel="确认应用" pendingLabel="正在校验接口数据…" action={apply}>
+          {selected.length ? `应用所选（${selected.length}）` : '仅刷新样本取值'}</ConfirmAction>
+      </div>
+    </div>
+    {plan.changes.length ? <TableScroll label="推断变更"><table className="management-list-table">
+      <thead><tr><th scope="col">应用</th><th scope="col">原名</th><th scope="col">变更</th><th scope="col">别名</th></tr></thead>
+      <tbody>{plan.changes.map(change => <tr key={change.columnName}>
+        <td data-label="应用"><input type="checkbox" aria-label={'应用 ' + change.columnName} checked={!excluded.has(change.columnName)}
+          onChange={() => toggle(change.columnName)} /></td>
+        <th scope="row"><code>{change.columnName}</code></th>
+        <td data-label="变更">{change.kind === 'added' ? '新增字段 · ' + (typeLabels[change.to] ?? change.to)
+          : (typeLabels[change.from ?? ''] ?? change.from) + ' → ' + (typeLabels[change.to] ?? change.to)}</td>
+        <td data-label="别名">{change.alias}</td>
+      </tr>)}</tbody>
+    </table></TableScroll> : <Empty>字段类型与当前推断一致，没有新增字段。</Empty>}
+    {!!plan.missingColumns?.length && <Guidance tone="warning">接口当前未返回以下已登记字段，登记保持不变：{plan.missingColumns.join('、')}。</Guidance>}
+    {!!plan.skippedColumns?.length && <Guidance>{plan.skippedColumns.map(item => item.columnName + '：' + item.reason).join('；')}。</Guidance>}
+    {!!plan.notes?.length && <ul className="rule-flow-notes">{plan.notes.map((note, i) => <li key={i}>{note}</li>)}</ul>}
+  </section>
 }
 
 function RegistrationGrants({ base, path, csrf, userId, entry }: { base: string; path: string; csrf: string; userId: string; entry: Registration }) {

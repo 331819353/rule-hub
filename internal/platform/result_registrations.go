@@ -72,6 +72,10 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 		return s.resultRegistrationView(rq.tenant, entry), http.StatusOK, nil
 	case len(parts) == 2 && rq.r.Method == http.MethodDelete:
 		return s.deleteLocalResult(rq, entry)
+	case len(parts) == 2 && rq.r.Method == http.MethodPatch:
+		return s.updateResultFieldTypes(rq, entry)
+	case len(parts) == 3 && parts[2] == "reinfer" && rq.r.Method == http.MethodPost:
+		return s.reinferResultTable(rq, entry)
 	case len(parts) >= 3 && parts[2] == "grants" && rq.admin():
 		return s.resultRegistrationGrants(rq, entry, parts[3:])
 	}
@@ -94,6 +98,10 @@ func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration
 		"name": entry.Table.Name, "schema": entry.Relation.Schema, "table": entry.Relation.Table,
 		"fields": entry.Table.Fields, "sortKeyFieldIds": entry.Table.SortKeyFieldIDs, "organizationFieldId": entry.Table.OrganizationFieldID,
 		"organizationIds": organizationList(entry.Organizations), "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
+		"metadataRevision": entry.Table.MetadataRevision,
+	}
+	if len(entry.SampleValues) > 0 {
+		view["sampleValues"] = entry.SampleValues
 	}
 	if entry.API != nil {
 		view["api"] = entry.API

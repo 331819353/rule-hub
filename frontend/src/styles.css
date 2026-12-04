@@ -259,6 +259,12 @@ td a { font-weight: 600; }
 /* Registration notes: a compact list under the test result, one finding per line. */
 .generate-notes { margin-block-start: var(--space-3); }
 .generate-notes ul { margin: 4px 0 0; padding-inline-start: 18px; display: grid; gap: 2px; }
+/* Registered field list: type selectors share the control height; a changed type is highlighted until saved. */
+.registration-fields select { min-height: var(--control-height); }
+.registration-fields select[data-changed] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
+.reinfer-proposal { display: grid; gap: 16px; margin-block: 16px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--aurora-panel); box-shadow: var(--shadow-raised-small); }
+.reinfer-proposal h3 { margin: 0; }
+.reinfer-proposal input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }
 .item-name { display: flex; align-items: center; gap: 8px; }
 .item-icon { display: grid; place-items: center; border-radius: var(--radius-control); width: 34px; height: 34px; background: var(--aurora-panel); color: var(--accent-hover); box-shadow: var(--shadow-raised-small); flex: none; }
 .subline { display: block; font-size: 12px; color: var(--muted); margin-block-start: 2px; }

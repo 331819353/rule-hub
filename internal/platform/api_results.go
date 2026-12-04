@@ -135,6 +135,17 @@ func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultReg
 // for the cross-page uniqueness check. This also handles a source that has grown
 // beyond the size of an interactive preview since its initial registration.
 func (s *Server) validateAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) error {
+	err := s.checkAPIResultRows(ctx, table, orgs, settings, credentials, endpoint)
+	var ruleError *engine.Error
+	if errors.As(err, &ruleError) {
+		return err
+	}
+	return resultSourceError(ctx, err)
+}
+
+// checkAPIResultRows is validateAPIResult before source errors are mapped to
+// problems, so a caller can still inspect the row mismatch that failed.
+func (s *Server) checkAPIResultRows(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) error {
 	read := func(yield func(engine.RawRow) error) error {
 		return s.scanAPIResult(ctx, table, orgs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
 			keys := make(engine.RawRow, len(table.SortKeyFieldIDs)+1)
@@ -147,12 +158,7 @@ func (s *Server) validateAPIResult(ctx context.Context, table engine.Table, orgs
 			return yield(keys)
 		})
 	}
-	err := engine.WalkSourceRows(ctx, table, orgs, false, read, func(engine.RawRow) error { return nil })
-	var ruleError *engine.Error
-	if errors.As(err, &ruleError) {
-		return err
-	}
-	return resultSourceError(ctx, err)
+	return engine.WalkSourceRows(ctx, table, orgs, false, read, func(engine.RawRow) error { return nil })
 }
 
 func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
@@ -213,7 +219,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 				} else if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 					reason = "必填字段为 null"
 				}
-				return &apiRowMismatch{row: authorizedRows, reason: reason}
+				return &apiRowMismatch{row: authorizedRows, reason: reason, column: field.ColumnName}
 			}
 			row[field.ID] = value
 		}
@@ -225,6 +231,9 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 type apiRowMismatch struct {
 	row    int
 	reason string
+	// column names the failing field for administrators changing field types;
+	// it is never part of Error, which other callers may show to any user.
+	column string
 }
 
 // Error supplies a stable diagnostic while Unwrap preserves connector error matching.
