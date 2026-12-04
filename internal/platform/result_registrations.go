@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -21,6 +22,11 @@ type resultRegistration struct {
 	Organizations []string                      `json:"organizationIds"`
 	RegisteredAt  time.Time                     `json:"registeredAt"`
 	API           *apiconnection.ResultEndpoint `json:"api,omitempty"`
+	// SampleValues keeps, per field id, the distinct values a low-cardinality
+	// text field showed when the interface was discovered. They only help
+	// naming and rule writing; the field is never restricted to them, which is
+	// why they are not stored as the field's enumeration.
+	SampleValues map[string][]string `json:"sampleValues,omitempty"`
 }
 
 type resultFieldInput struct {
@@ -143,8 +149,38 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回的下页游标缺失、重复或格式错误，请核对分页配置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
+	case errors.Is(err, apiconnection.ErrResponseStatus):
+		return upstreamStatusError(err)
 	default:
 		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果，请检查数据源连接和读取权限", "")
+	}
+}
+
+// upstreamStatusError explains an unsuccessful interface status in terms the
+// user can act on: a rejected request points at the unit's interface inputs,
+// a rate limit at waiting, credentials and missing paths at the data source,
+// and a server fault at the interface provider. Retryable statuses (408, 429,
+// 5xx) have already been retried by the reader before they reach this point.
+func upstreamStatusError(err error) error {
+	code, ok := apiconnection.ResponseStatusCode(err)
+	status := fmt.Sprintf("（HTTP %d）", code)
+	switch {
+	case !ok:
+		return issue(503, "SOURCE_UNAVAILABLE", "接口返回了非成功状态，请检查数据源配置", "")
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return issue(503, "SOURCE_UNAVAILABLE", "接口拒绝了访问凭证"+status+"，请检查数据源的令牌或鉴权配置", "")
+	case code == http.StatusNotFound:
+		return issue(503, "SOURCE_UNAVAILABLE", "接口地址不存在"+status+"，请核对数据源地址和结果路径", "")
+	case code == http.StatusTooManyRequests:
+		return issue(503, "SOURCE_RATE_LIMITED", "接口请求过于频繁，已被限流"+status+"，请稍后再试", "")
+	case code == http.StatusRequestTimeout:
+		return issue(504, "SOURCE_TIMEOUT", "接口处理请求超时"+status+"，请稍后再试", "")
+	case code >= 400 && code < 500:
+		return issue(502, "SOURCE_REJECTED", "接口拒绝了本次请求参数"+status+"，请核对分析单元的接口输入固定值和参数取值", "")
+	case code >= 500:
+		return issue(502, "SOURCE_UNAVAILABLE", "接口服务端出错"+status+"，请稍后重试或联系接口提供方", "")
+	default:
+		return issue(502, "SOURCE_UNAVAILABLE", "接口返回了重定向或非预期状态"+status+"，平台不跟随重定向，请核对数据源地址", "")
 	}
 }
 

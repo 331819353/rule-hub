@@ -83,7 +83,7 @@ func TestInferColumnsMarksNullableAndSkipsNestedValues(t *testing.T) {
 		}
 		return row
 	}
-	columns := inferColumns([]map[string]json.RawMessage{
+	columns, _ := inferColumns([]map[string]json.RawMessage{
 		raw(`{"amount":1,"note":null,"nested":{"a":1},"mixed":5}`),
 		raw(`{"amount":2,"note":"x","nested":null,"mixed":"text"}`),
 	})
@@ -124,7 +124,7 @@ func TestInferColumnsMarksFieldsMissingFromRowsNullable(t *testing.T) {
 		{"id": json.RawMessage(`1`), "state": json.RawMessage(`"on"`)},
 		{"id": json.RawMessage(`2`)},
 	}
-	columns := inferColumns(rows)
+	columns, _ := inferColumns(rows)
 	byName := map[string]DiscoveredColumn{}
 	for _, column := range columns {
 		byName[column.Name] = column
@@ -162,5 +162,100 @@ func TestChooseSortKeyPrefersIdentifierOverUniqueMeasure(t *testing.T) {
 	keys, _ := chooseSortKey(rows, columns, []string{"amount", "productCode"})
 	if len(keys) != 1 || keys[0] != "productCode" {
 		t.Fatalf("expected identifier field, got %#v", keys)
+	}
+}
+
+// Numbers and dates sent as quoted text are typed by their content, while
+// codes, padded numbers, ambiguous digit dates and mixed values stay text.
+func TestInferColumnsTypesNumbersAndDatesSentAsText(t *testing.T) {
+	rows := []map[string]json.RawMessage{
+		{"qty": json.RawMessage(`"12"`), "price": json.RawMessage(`"3.50"`), "day": json.RawMessage(`"2026-01-31"`),
+			"at": json.RawMessage(`"2026-01-31T08:00:00+08:00"`), "local": json.RawMessage(`"2026-01-31 08:00:00"`),
+			"orderNo": json.RawMessage(`"123"`), "zip": json.RawMessage(`"00123"`), "compact": json.RawMessage(`"20260131"`),
+			"mixed": json.RawMessage(`"7"`), "huge": json.RawMessage(`"12345678901234567890"`), "spaced": json.RawMessage(`" 5"`)},
+		{"qty": json.RawMessage(`8`), "price": json.RawMessage(`"4"`), "day": json.RawMessage(`"2026-02-01"`),
+			"at": json.RawMessage(`"2026-02-01T00:00:00Z"`), "local": json.RawMessage(`"2026-02-01 09:30:00"`),
+			"orderNo": json.RawMessage(`"124"`), "zip": json.RawMessage(`"00124"`), "compact": json.RawMessage(`"20260201"`),
+			"mixed": json.RawMessage(`"n/a"`), "huge": json.RawMessage(`"1"`), "spaced": json.RawMessage(`"6"`)},
+	}
+	columns, _ := inferColumns(rows)
+	types := map[string]string{}
+	for _, column := range columns {
+		types[column.Name] = column.Type
+	}
+	want := map[string]string{"qty": "integer", "price": "decimal", "day": "date", "at": "timestamp", "local": "timestamp",
+		"orderNo": "string", "zip": "string", "compact": "integer", "mixed": "string", "huge": "string", "spaced": "string"}
+	for name, kind := range want {
+		if types[name] != kind {
+			t.Errorf("%s: type %q, want %q", name, types[name], kind)
+		}
+	}
+}
+
+// One level of nesting is flattened into dotted fields; arrays and deeper
+// objects are reported with a reason instead of silently dropped.
+func TestFlattenedRecordsExposeOneLevelAndReportTheRest(t *testing.T) {
+	row := func(text string) map[string]json.RawMessage {
+		record := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(text), &record); err != nil {
+			t.Fatalf("bad sample: %v", err)
+		}
+		flattenRecord(record)
+		return record
+	}
+	rows := []map[string]json.RawMessage{
+		row(`{"id":1,"customer":{"region":"east","geo":{"lat":1}},"tags":["a"],"customer.level":"literal"}`),
+		row(`{"id":2,"customer":{"region":"west","level":"nested"},"tags":[]}`),
+	}
+	if string(rows[1]["customer.level"]) != `"nested"` || string(rows[0]["customer.level"]) != `"literal"` {
+		t.Fatalf("a literal dotted key must win over a flattened member: %s / %s", rows[0]["customer.level"], rows[1]["customer.level"])
+	}
+	if _, deeper := rows[0]["customer.geo.lat"]; deeper {
+		t.Fatal("only one level may be flattened")
+	}
+	columns, excluded := inferColumns(rows)
+	names := map[string]DiscoveredColumn{}
+	for _, column := range columns {
+		names[column.Name] = column
+	}
+	if names["customer.region"].Type != "string" || names["customer.region"].Nullable {
+		t.Fatalf("flattened member must be registered: %#v", names)
+	}
+	if _, ok := names["customer"]; ok {
+		t.Fatal("the parent object must not become a column")
+	}
+	reasons := map[string]string{}
+	for _, field := range excluded {
+		reasons[field.Name] = field.Reason
+	}
+	if reasons["tags"] == "" || reasons["customer.geo"] == "" || reasons["customer"] != "" || len(reasons) != 2 {
+		t.Fatalf("unexpected exclusions: %#v", reasons)
+	}
+}
+
+// Only repeated, short, low-cardinality text values are kept as samples;
+// identifiers, the sort key and free text are not.
+func TestCollectSampleValuesKeepsOnlyCategories(t *testing.T) {
+	var rows []map[string]json.RawMessage
+	for i, region := range []string{"east", "west", "east", "west", "east", "north"} {
+		rows = append(rows, map[string]json.RawMessage{
+			"region":   json.RawMessage(`"` + region + `"`),
+			"name":     json.RawMessage(`"customer ` + string(rune('a'+i)) + `"`),
+			"typeCode": json.RawMessage(`"T1"`),
+			"label":    json.RawMessage(`"x"`),
+		})
+	}
+	columns := []DiscoveredColumn{{Name: "region", Type: "string"}, {Name: "name", Type: "string"},
+		{Name: "typeCode", Type: "string"}, {Name: "label", Type: "string"}}
+	collectSampleValues(rows, columns, []string{"label"})
+	got := map[string][]string{}
+	for _, column := range columns {
+		got[column.Name] = column.SampleValues
+	}
+	if len(got["region"]) != 3 || got["region"][0] != "east" {
+		t.Fatalf("region samples: %#v", got["region"])
+	}
+	if got["name"] != nil || got["typeCode"] != nil || got["label"] != nil {
+		t.Fatalf("free text, identifiers and the sort key must not be sampled: %#v", got)
 	}
 }

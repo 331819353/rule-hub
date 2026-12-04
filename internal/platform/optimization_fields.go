@@ -24,7 +24,10 @@ type optimizationField struct {
 	SourceName string `json:"sourceName,omitempty"`
 	Type       string `json:"type"`
 	Enum       []any  `json:"enum,omitempty"`
-	SortKey    bool   `json:"sortKey,omitempty"`
+	// SampleValues are values an interface field showed when it was
+	// registered. Unlike Enum they are not exhaustive.
+	SampleValues []string `json:"sampleValues,omitempty"`
+	SortKey      bool     `json:"sortKey,omitempty"`
 }
 
 // optimizationAPIInput is one request input an interface dataset always sends.
@@ -78,7 +81,11 @@ func (s *Server) optimizationDatasetFields(rq *request, cfg engine.Config) map[s
 				entry.Unavailable = "字段登记与分析单元配置不一致，请先在分析单元中核对数据集"
 				break
 			}
-			entry.Fields = optimizationFields(binding.Table, columns)
+			var samples map[string][]string
+			if binding.Registration != nil {
+				samples = binding.Registration.SampleValues
+			}
+			entry.Fields = optimizationFields(binding.Table, columns, samples)
 			if len(entry.Fields) == 0 {
 				entry.Unavailable = "该数据集没有可用于规则的授权字段"
 			}
@@ -89,8 +96,9 @@ func (s *Server) optimizationDatasetFields(rq *request, cfg engine.Config) map[s
 }
 
 // optimizationFields maps the authorized projection to dictionary entries and
-// attaches the registered enumeration of each source column.
-func optimizationFields(table engine.Table, columns []engine.Column) []optimizationField {
+// attaches the registered enumeration of each source column, or, when it has
+// none, the sample values recorded when the interface was discovered.
+func optimizationFields(table engine.Table, columns []engine.Column, samples map[string][]string) []optimizationField {
 	registered := map[string]engine.Field{}
 	for _, field := range table.Fields {
 		registered[field.ID] = field
@@ -103,6 +111,8 @@ func optimizationFields(table engine.Table, columns []engine.Column) []optimizat
 		field := optimizationField{Field: candidate.Field, Label: candidate.Label, SourceName: candidate.SourceName, Type: candidate.Type, SortKey: candidate.SortKey}
 		if enum := registered[candidate.ID].Enum; len(enum) > 0 {
 			field.Enum = slices.Clone(enum[:min(len(enum), maxOptimizationEnumValues)])
+		} else if values := samples[candidate.ID]; len(values) > 0 {
+			field.SampleValues = slices.Clone(values[:min(len(values), maxOptimizationEnumValues)])
 		}
 		fields = append(fields, field)
 	}

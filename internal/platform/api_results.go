@@ -21,6 +21,9 @@ type apiResultInput struct {
 	apiconnection.ResultEndpoint
 	Columns []dbconnection.ResultColumn `json:"columns"`
 	SortKey []string                    `json:"sortKeyColumnNames"`
+	// samples holds discovered sample values by column name. It is filled only
+	// by automatic registration and is never read from a request body.
+	samples map[string][]string
 }
 
 func (s *Server) apiResultSettings(rq *request, id string) (apiconnection.Config, apiconnection.Credentials, error) {
@@ -102,6 +105,14 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 		return nil, 0, err
 	}
 	entry := resultRegistration{Table: table, Relation: descriptor, Organizations: orgs, RegisteredAt: time.Now().UTC(), API: &endpoint}
+	for _, field := range table.Fields {
+		if values := input.samples[field.ColumnName]; len(values) > 0 && field.ID != table.OrganizationFieldID {
+			if entry.SampleValues == nil {
+				entry.SampleValues = map[string][]string{}
+			}
+			entry.SampleValues[field.ID] = values
+		}
+	}
 	if rq.tenant.ResultRegistrations == nil {
 		rq.tenant.ResultRegistrations = make(map[string]resultRegistration)
 	}

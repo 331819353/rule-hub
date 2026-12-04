@@ -769,8 +769,8 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 		if check.Status == "passed" && settings.API != nil {
 			// A passing test already proves the interface answers, so the result
 			// table is derived now rather than waiting for a separate click.
-			tableID, generateMessage := s.autoRegisterAfterTest(rq, registration.ID)
-			check.GeneratedTableID, check.GenerateMessage = tableID, generateMessage
+			tableID, generateMessage, notes := s.autoRegisterAfterTest(rq, registration.ID)
+			check.GeneratedTableID, check.GenerateMessage, check.GenerateNotes = tableID, generateMessage, notes
 		}
 		rq.tenant.SourceChecks[registration.ID] = check
 	}

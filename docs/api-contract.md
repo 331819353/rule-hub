@@ -69,6 +69,9 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 | `422` | `INVALID_CONFIGURATION` | 管理配置可解析，但字段、规则、类型或依赖校验失败，`issues[]` 可附多个问题 |
 | `429` | `RATE_LIMITED` | 触发限流，可返回 `Retry-After` |
 | `503`、`504` | `SOURCE_UNAVAILABLE`、`SOURCE_TIMEOUT` | 源连接不可用、业务查询超时 |
+| `502`、`503` | `SOURCE_REJECTED`、`SOURCE_RATE_LIMITED` | 上游接口拒绝本次请求参数（其他 4xx），或上游限流（429）且重试后仍未成功 |
+
+读取接口结果时，上游的非成功状态按类别说明，消息中附 HTTP 状态码：401、403 为访问凭证被拒，404 为接口地址不存在，均返回 `SOURCE_UNAVAILABLE`；408 返回 `SOURCE_TIMEOUT`；429 返回 `SOURCE_RATE_LIMITED`；其他 4xx 返回 `SOURCE_REJECTED`，提示核对分析单元的接口输入固定值和参数取值；5xx 返回 `SOURCE_UNAVAILABLE` 并说明是上游服务端出错。408、429 和 5xx 在交付行之前已按 `Retry-After` 重试。在主题预览和结论服务中，这些错误只影响对应数据集，按单数据集失败降级。
 
 调用权限、字段与参数的内部解析使用统一配置语义。文中的工单编码和版本来自验收基线。[开发文档](development-guide.md) · [测试文档](test-plan.md)
 
@@ -241,8 +244,8 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 | --- | --- |
 | `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
 | `GET /result-table-registrations/discover?sourceId=…` | 调用接口一次并返回推断出的 `recordsPath`、字段清单（含推断类型与可空性）、`sortKey` 及 `sortKeyReason`。不写入登记，供界面预览 |
-| `POST /sources/{sourceId}/test` | 接口连接测试通过后自动生成结果表，响应中的 `generatedTableId` 为新建登记；生成失败时 `generateMessage` 说明原因且不影响测试结果本身。已有登记时不重复生成 |
-| `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、可空性和稳定排序键并完成登记。记录路径按常见包装（`$.rows`、`$.data.list` 等）依次尝试；排序键优先取标识类且每行唯一的字段，单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。默认按租户独占登记 |
+| `POST /sources/{sourceId}/test` | 接口连接测试通过后自动生成结果表，响应中的 `generatedTableId` 为新建登记；生成失败时 `generateMessage` 说明原因且不影响测试结果本身。生成成功时 `generateNotes[]` 列出未登记的字段及原因、展开登记的嵌套字段，以及建议填写业务名称的少值文本字段。已有登记时不重复生成 |
+| `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、可空性和稳定排序键并完成登记。记录路径按常见包装（`$.rows`、`$.data.list` 等）依次尝试；排序键优先取标识类且每行唯一的字段，单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。以带引号文本返回的数值、`YYYY-MM-DD` 日期和带分隔符的时间戳按内容推断为数值、日期和时间戳，字段名表明是编码、带前导零或超过 15 位的数字保持文本。对象字段展开一层，登记为 `customer.region` 这样的点分字段，别名转为 `customerRegion`；若响应本身已有同名点分键，以原键为准。数组和更深层的对象不登记，响应的 `discoveryNotes[]` 和 `GET …/discover` 的 `excludedFields[]` 说明原因。取值不超过 20 个且平均每个至少出现两次的文本字段记录样本取值 `sampleValues`，只供规则润色参考，不作为字段枚举，也不限制取值。默认按租户独占登记 |
 | `POST /result-table-registrations` | 提交 `sourceId` 和 `name`。数据库使用 `schema`、`table`。HTTP API 使用 `api` 对象。可通过 `fields` 选取公开和可筛选的来源字段并指定别名。共享结果须提供 `organizationColumn` 和 `organizationIds`，租户独占结果用 `isolated:true` |
 | `GET /result-table-registrations`、`GET /result-table-registrations/{tableId}` | 查询登记、字段、排序键和可授予的组织范围 |
 | `GET /result-table-registrations/{tableId}/grants` | 列出成员及调用方的数据授权 |
@@ -452,7 +455,7 @@ X-CSRF-Token: <session-token>
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台另附各数据集的字段字典：编辑人有权读取和使用的已登记字段的业务名称、原名、类型及登记枚举值（每字段最多 30 个），API 数据集再附每次请求固定发送的接口输入及其参数名称。字典只来自登记元数据，不查询来源、不调用接口、不含数据行和字段标识；未登记、已停用或无授权的数据集标为不可核对，按草稿原文润色。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹，可选的 `fieldNotes:[{sourceRuleIds,datasetIds?,message}]` 列出找不到字段依据的用词、缺少字段支撑的口径或已由接口输入满足的条件。`fieldNotes` 仅为提示，不阻断预览和发布；`conflicts` 仍会阻断。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台另附各数据集的字段字典：编辑人有权读取和使用的已登记字段的业务名称、原名、类型及登记枚举值（每字段最多 30 个），没有枚举时附接口登记时记录的样本取值 `sampleValues`（非完整取值），API 数据集再附每次请求固定发送的接口输入及其参数名称。字典只来自登记元数据，不查询来源、不调用接口、不含数据行和字段标识；未登记、已停用或无授权的数据集标为不可核对，按草稿原文润色。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹，可选的 `fieldNotes:[{sourceRuleIds,datasetIds?,message}]` 列出找不到字段依据的用词、缺少字段支撑的口径或已由接口输入满足的条件。`fieldNotes` 仅为提示，不阻断预览和发布；`conflicts` 仍会阻断。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |

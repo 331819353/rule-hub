@@ -47,6 +47,17 @@ type resultHTTPStatus struct {
 func (e *resultHTTPStatus) Error() string { return ErrResponseStatus.Error() }
 func (e *resultHTTPStatus) Unwrap() error { return ErrResponseStatus }
 
+// ResponseStatusCode reports the HTTP status an interface answered a result
+// read with, so callers can tell a rejected request, a rate limit and a server
+// fault apart. It reports false for every other failure.
+func ResponseStatusCode(err error) (int, bool) {
+	var status *resultHTTPStatus
+	if errors.As(err, &status) {
+		return status.code, true
+	}
+	return 0, false
+}
+
 type Config struct {
 	BaseURL     string   `json:"baseUrl"`
 	AuthType    string   `json:"authType"`

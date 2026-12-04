@@ -446,6 +446,7 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
             passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
       <ErrorNotice error={error} />
       {check && <Success>连接测试成功。{check.generatedTableId ? '已自动生成结果表，可在分析单元中直接选择。' : check.generateMessage ? '未能自动生成结果表：' + check.generateMessage : ''}{check.testedAt && ' ' + formatTime(check.testedAt)}</Success>}
+      {check && <GenerateNotes notes={check.generateNotes} />}
     </div>
     <div className={source ? 'dialog-actions connection-actions' : 'actions management-form-actions connection-actions'}>
       {canTest && <Button className="connection-test" busy={action === 'test'} disabled={!!action || !readyToTest} onClick={() => void test()}>
@@ -735,11 +736,13 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
   const path = sourceHref(base, sourceId)
   const result = useLoad(signal => admin<Source>(path, { signal }), path)
   const [feedback, setFeedback] = useState('')
+  const [notes, setNotes] = useState<string[]>()
   const [updated, setUpdated] = useState<Source>()
   const source = updated ?? result.data
   const allowed = source ? sourcePermissions(source, capabilities) : []
   const { testing, error, test, clearError } = useSourceTest(path, csrf, check => {
     if (source) setUpdated({ ...source, lastTest: check })
+    setNotes(check.status !== 'failed' ? check.generateNotes : undefined)
     if (check.status !== 'failed') setFeedback(check.generatedTableId
       ? '连接测试成功，已自动生成结果表，可在分析单元的数据范围中选择。'
       : check.generateMessage ? '连接测试成功，但暂时无法自动生成结果表：' + check.generateMessage : '连接测试成功。')
@@ -779,6 +782,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
       </>} />
     <SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} />
     {feedback && <Success>{feedback}</Success>}
+    <GenerateNotes notes={notes} />
     {result.loading && <Loading />}
     <ErrorNotice operation="读取数据源详情" error={result.error} retry={result.reload} readOnlyRetry />
     {source && <div className="management-connection-detail">
@@ -797,4 +801,18 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
       </Card>
     </div>}
   </>
+}
+
+/**
+ * GenerateNotes shows what automatic result-table registration left out
+ * (arrays, deeper nesting) and which text fields deserve a business name, so
+ * the user reviews the generated table instead of finding fields missing
+ * later. It renders nothing when registration had nothing to report.
+ */
+function GenerateNotes({ notes }: { notes?: string[] }) {
+  if (!notes?.length) return null
+  return <Guidance className="generate-notes">
+    <strong>结果表登记提示</strong>
+    <ul>{notes.map(note => <li key={note}>{note}</li>)}</ul>
+  </Guidance>
 }

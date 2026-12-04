@@ -203,7 +203,7 @@ export type Source = {
 }
 export type OracleProtocol = '' | 'tcp' | 'tcps'
 export type SourceAuthType = 'none' | 'standard' | 'haier_iam'
-export type SourceConnectionTest = { status: string; testedAt?: string; message?: string; generatedTableId?: string; generateMessage?: string }
+export type SourceConnectionTest = { status: string; testedAt?: string; message?: string; generatedTableId?: string; generateMessage?: string; generateNotes?: string[] }
 export type Field = {
   fieldId: string
   columnName?: string

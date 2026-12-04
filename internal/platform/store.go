@@ -119,6 +119,9 @@ type sourceCheck struct {
 	// passing interface test, so the client can confirm what it can now select.
 	GeneratedTableID string `json:"generatedTableId,omitempty"`
 	GenerateMessage  string `json:"generateMessage,omitempty"`
+	// GenerateNotes lists fields the derived table left out and fields worth
+	// a business name, so the user can review the generated table.
+	GenerateNotes []string `json:"generateNotes,omitempty"`
 }
 
 type auditEntry struct {

@@ -28,8 +28,9 @@ func TestOptimizationDatasetFieldsUseRegisteredMetadataOnly(t *testing.T) {
 	tenant := &tenantState{
 		Sources: map[string]sourceRegistration{"src_db": {ID: "src_db"}, "src_api": {ID: "src_api", API: &apiconnection.Config{QueryInputs: []string{"/area"}}}},
 		ResultRegistrations: map[string]resultRegistration{
-			sales.ID:  {Table: sales},
-			orders.ID: {Table: orders, API: &apiconnection.ResultEndpoint{}},
+			// Sample values follow field authorization: cost is not readable.
+			sales.ID:  {Table: sales, SampleValues: map[string][]string{"cost": {"leak-me"}}},
+			orders.ID: {Table: orders, API: &apiconnection.ResultEndpoint{}, SampleValues: map[string][]string{"id": {"A", "B"}}},
 		},
 		ParameterAssets: map[string]parameterAsset{"param_area": {ID: "param_area", Name: "区域"}},
 		// The editor may not read cost, and has no grant on the interface dataset's sibling.
@@ -70,7 +71,7 @@ func TestOptimizationDatasetFieldsUseRegisteredMetadataOnly(t *testing.T) {
 		t.Fatal("an unregistered dataset must be marked unavailable")
 	}
 	encoded, _ := json.Marshal(got)
-	if strings.Contains(string(encoded), "fieldId") || strings.Contains(string(encoded), "COST") {
+	if strings.Contains(string(encoded), "fieldId") || strings.Contains(string(encoded), "COST") || strings.Contains(string(encoded), "leak-me") {
 		t.Fatalf("dictionary leaked field ids or unauthorized fields: %s", encoded)
 	}
 
@@ -79,6 +80,9 @@ func TestOptimizationDatasetFieldsUseRegisteredMetadataOnly(t *testing.T) {
 	orderEntry = (&Server{}).optimizationDatasetFields(rq, cfg)["orders"]
 	if orderEntry.Unavailable != "" || len(orderEntry.Fields) != 2 || orderEntry.Fields[1].Field != "金额" || orderEntry.Fields[1].SourceName != "orderAmt" {
 		t.Fatalf("unexpected interface fields: %+v", orderEntry)
+	}
+	if !reflect.DeepEqual(orderEntry.Fields[0].SampleValues, []string{"A", "B"}) || orderEntry.Fields[0].Enum != nil {
+		t.Fatalf("discovered sample values must be listed apart from the enumeration: %+v", orderEntry.Fields[0])
 	}
 }
 

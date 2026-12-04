@@ -125,6 +125,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			if err := decoder.Decode(&record); err != nil || record == nil {
 				return ErrResponseInvalid
 			}
+			flattenRecord(record)
 			if err := visit(record); err != nil {
 				return err
 			}
@@ -217,4 +218,35 @@ func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Cre
 		return nil, ErrConnectionFailed
 	}
 	return data, nil
+}
+
+// flattenRecord exposes the members of each object-valued field one level deep
+// as dotted fields, so {"customer":{"region":"east"}} also carries
+// "customer.region". A literal key that already has the dotted name wins, and
+// deeper objects stay whole and are reported as unregistrable by discovery.
+// Discovery and every later read see the same flattened shape, so registered
+// dotted fields resolve the same way on each request.
+func flattenRecord(record map[string]json.RawMessage) {
+	// Keys added during a range may be visited by it, which would flatten a
+	// second level, so only the record's original keys are walked.
+	names := make([]string, 0, len(record))
+	for name := range record {
+		names = append(names, name)
+	}
+	for _, name := range names {
+		trimmed := bytes.TrimSpace(record[name])
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var members map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &members) != nil {
+			continue
+		}
+		for member, value := range members {
+			dotted := name + "." + member
+			if _, exists := record[dotted]; !exists {
+				record[dotted] = value
+			}
+		}
+	}
 }
