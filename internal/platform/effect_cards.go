@@ -63,19 +63,9 @@ func (r ruleEffectResult) conclusionProjection() ruleEffectResult {
 	return r
 }
 
-// previewConclusions copies verified conclusions without exposing the full group table.
+// previewConclusions returns the preview shown with conclusions.
 func previewConclusions(preview *ruleAgentPreview) *ruleAgentPreview {
-	if preview == nil || preview.Verification == nil {
-		return preview
-	}
-	value := *preview
-	verification := *preview.Verification
-	verification.Datasets = slices.Clone(verification.Datasets)
-	for i := range verification.Datasets {
-		verification.Datasets[i].Groups = nil
-	}
-	value.Verification = &verification
-	return &value
+	return preview
 }
 
 type rowPreviewResult struct {
@@ -104,7 +94,7 @@ func effectCardConfig(cfg engine.Config, design string) string {
 }
 
 func planCardConfig(config string, plan *datasetExecutionPlan, scriptHash ...string) string {
-	if plan.isAnalysis() || plan != nil && plan.Contract == budgetPackageContract && len(scriptHash) > 0 && scriptHash[0] != "" {
+	if plan.isAnalysis() {
 		return fingerprint(append([]string{config, jsonFingerprint(plan), "authored-dataset-v1"}, scriptHash...))
 	}
 	if plan.acrossRule() != "" {
@@ -115,7 +105,7 @@ func planCardConfig(config string, plan *datasetExecutionPlan, scriptHash ...str
 		// last, and canonicalizes group keys. Refresh older cached samples.
 		return fingerprint([]string{config, fingerprint(plan), "table-processing-v2"})
 	}
-	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0 || (plan.Budget != nil && (plan.Budget.GapColors || len(plan.Budget.Views) > 0))) {
+	if plan != nil && (plan.Native != nil || len(plan.Steps) > 0) {
 		return fingerprint([]string{config, fingerprint(plan)})
 	}
 	return config
@@ -265,11 +255,10 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 		var card *ruleEffectCard
 		refreshable := false
 		if access, granted := rq.userDataGrants()[dataset.TableID]; found && !binding.Disabled && granted {
-			selected, _ := cfg.ForDataset(dataset.DatasetID)
-			scope, verified := publishedEffectScope(rq, selected, binding, access)
+			scope := effectCardScope(binding.Table, access)
 			script := version.RulePackage.script(dataset.DatasetID)
 			planned := script != nil && (script.Plan.isTablePlan() || script.Plan.isAnalysis())
-			refreshable = (cfg.AnalysisUnitFollowCurrent || verified) && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
+			refreshable = cfg.AnalysisUnitFollowCurrent && s.piAgent != nil && ruleConfigurationAccess(rq, code) == "edit"
 			if planned && ruleConfigurationAccess(rq, code) == "edit" {
 				refreshable = true
 			}

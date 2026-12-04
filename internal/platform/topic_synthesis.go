@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -97,6 +98,13 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 	}
 	wg.Wait()
 	return ctx.Err()
+}
+
+// recoverableConclusionFailure reports a model failure after which the
+// already written unit conclusions are still returned.
+func recoverableConclusionFailure(err error) bool {
+	var p *problem
+	return recoverablePiFailure(err) || errors.As(err, &p) && p.Code == "PI_INPUT_TOO_LARGE"
 }
 
 // unitStatusFor derives the status that the topic layer reports for a unit from

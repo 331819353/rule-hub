@@ -40,8 +40,6 @@ func rulePreviewActivity(ctx context.Context, stage, message string) error {
 // attempt numbers. A labelled start event marks the boundary between calls.
 var rulePreviewWorkflowLabels = map[string]string{
 	"bind-data-rules":      "核对统计规则和字段",
-	"calculate":            "核验预实差计算",
-	"generate-package":     "编写并核验规则脚本",
 	"generate-analysis":    "编写并试跑数据加工脚本",
 	"repair-analysis":      "修复数据加工脚本",
 	"preview":              "生成数据集结论",

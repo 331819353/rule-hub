@@ -135,7 +135,9 @@ func TestProcessingResolvesImplicitMetricUsingAuthorizedColumns(t *testing.T) {
 	}
 }
 
-func TestBudgetPreflightUsesOnlyRegisteredMetadata(t *testing.T) {
+// An Oracle table with budget columns is no longer routed to a template: its
+// rules, including budget colors, are implemented by an authored dataset script.
+func TestOracleBudgetColumnsUseAuthoredPlanAtPreflight(t *testing.T) {
 	s, scope, rule := preflightFixture(t)
 	table := s.tables["inventory"]
 	for _, field := range []struct{ name, kind string }{
@@ -169,7 +171,7 @@ func TestBudgetPreflightUsesOnlyRegisteredMetadata(t *testing.T) {
 			out = out.(body)["executionPlan"]
 		}
 		plans := out.(body)["datasets"].([]*datasetExecutionPlan)
-		if len(plans) != 1 || plans[0].Contract != budgetPackageContract || plans[0].Budget == nil || !plans[0].Budget.GapColors {
+		if len(plans) != 1 || plans[0].Contract != analysisContract {
 			t.Fatal(path, plans)
 		}
 	}
@@ -336,7 +338,8 @@ func TestRuleCompilerDistinguishesBusinessQuestionsFromUnsupportedExecution(t *t
 		style                             bool
 		cases                             []engine.RuleTestCase
 	}{
-		{"bare attribution", "重点突出达成情况，分析未达成原因", "business", false, nil},
+		// Attribution is analysed by the Pi-authored script, not refused up front.
+		{"bare attribution", "重点突出达成情况，分析未达成原因", "platform", false, nil},
 		{"attribution criteria supplied", "当 quantity 小于 3 时，归因为库存不足", "platform", false, nil},
 		{"source evidence supplied", "依据订单字段核验渠道，分析未达成原因", "platform", false, nil},
 		{"unsupported statistic", "比较各门店库存的滚动中位数", "platform", false, nil},

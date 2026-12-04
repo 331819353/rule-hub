@@ -51,9 +51,9 @@ func datasetFieldCandidates(table engine.Table, columns []engine.Column) []ruleF
 // datasetRuleCompiler first uses explicit business rules and saved bindings.
 // Only an unresolved grouping needs Pi to interpret terms using authorized columns.
 func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id, design string, columns []engine.Column,
-	table engine.Table, profile *budgetProfile) (*datasetExecutionPlan, error) {
+	table engine.Table) (*datasetExecutionPlan, error) {
 	scoped := scopedAuthorConfig(cfg, id)
-	plan, err := compileDatasetPlan(scoped, id, columns, table, profile)
+	plan, err := compileDatasetPlan(scoped, id, columns, table)
 	if err == nil || s.piAgent == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
 		return plan, err
 	}
@@ -127,7 +127,7 @@ func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id,
 		}
 		enriched := scoped
 		enriched.RuleOptimization = &opt
-		candidate, compileErr := compileDatasetPlan(enriched, id, columns, table, profile)
+		candidate, compileErr := compileDatasetPlan(enriched, id, columns, table)
 		if compileErr != nil || candidate == nil {
 			return invalidPiOutput()
 		}

@@ -133,15 +133,5 @@ func (s *Server) applyPublishedPreview(ctx context.Context, id string, sample *e
 		sample.analysis = spec
 		return sample.presentAnalysis(result)
 	}
-	if spec.Plan != nil && spec.Plan.Contract == budgetPackageContract && spec.Source != "" {
-		if spec.PlanSHA256 != jsonFingerprint(spec.Plan) || spec.SHA256 != scriptDigest(spec.Source) ||
-			!spec.Plan.checkFields(sample.Columns) || !packageFieldsUsable(ruleInputFields(sample.access), spec.physicalInputs()) {
-			return denied()
-		}
-		sample.analysis = spec
-		sample.budgetColors = &spec.GapColors
-		return nil
-	}
-	sample.budgetColors = &spec.GapColors
 	return sample.applyPlan(spec.Plan)
 }

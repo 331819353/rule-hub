@@ -17,7 +17,7 @@ func sortFixture(t *testing.T, instruction string) (*datasetExecutionPlan, error
 		{FieldID: "region", Field: "region_name", Label: "区域", Type: "string"},
 	}
 	rule := engine.AgentRule{RuleID: "sort", Name: "排序", Enabled: true, Instruction: instruction}
-	return compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}}, "sales", columns, engine.Table{}, nil)
+	return compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}}, "sales", columns, engine.Table{})
 }
 
 func TestSortInstructionCompilesToPlanStep(t *testing.T) {
@@ -90,7 +90,7 @@ func TestSortReordersRowsKeepingValuesAndVerdicts(t *testing.T) {
 		{RuleID: "sort", Name: "排序", Enabled: true, Instruction: "按实际值从小到大排序"},
 		{RuleID: "risk", Name: "风险", Enabled: true, Instruction: "当 实际值 小于 10 时，标记为 风险"},
 	}}
-	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil)
+	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestGapOnlyPlanStillProjectsDatasetColumns(t *testing.T) {
 	cfg := engine.Config{AgentLogicRules: []engine.AgentRule{
 		{RuleID: "add", Name: "加十万", Enabled: true, Instruction: "在保留记录的基础上把结果加十万"},
 	}}
-	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil)
+	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{})
 	if err != nil {
 		t.Fatalf("gap-only plan blocked compilation: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestUnresolvedFieldKeepsPreviewAnswerable(t *testing.T) {
 	cfg := engine.Config{AgentLogicRules: []engine.AgentRule{
 		{RuleID: "sort", Name: "排序", Enabled: true, Instruction: "按不存在的字段从小到大排序"},
 	}}
-	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil)
+	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{})
 	if err != nil {
 		t.Fatalf("unresolved field blocked compilation: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestSortOnlyRuleStillYieldsDataAndConclusions(t *testing.T) {
 	cfg := engine.Config{AgentLogicRules: []engine.AgentRule{
 		{RuleID: "sort", Name: "排序", Enabled: true, Instruction: "按实际值从小到大排序"},
 	}}
-	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{}, nil)
+	plan, err := compileDatasetPlan(cfg, "sales", columns, engine.Table{})
 	if err != nil {
 		t.Fatalf("sort rule blocked compilation: %v", err)
 	}

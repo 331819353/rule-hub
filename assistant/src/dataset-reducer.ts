@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { obj, str } from '@earendil-works/pi-schema'
-import { executeSandbox, SandboxCapacityError } from './calculation.js'
+import { executeSandbox, SandboxCapacityError } from './sandbox.js'
 
 export const reducerPrefix = '/*rulehub:batch-v1*/'
 export type Row = Record<string, unknown>

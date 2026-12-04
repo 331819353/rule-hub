@@ -41,7 +41,7 @@ var groupOps = map[string]string{"合计": "sum", "总和": "sum", "总计": "su
 var groupOpLabels = map[string]string{"sum": "合计", "avg": "平均值", "min": "最小值", "max": "最大值", "count": "非空计数", "distinct": "去重计数", "median": "中位数", "weighted_avg": "加权平均"}
 
 // isTablePlan identifies typed platform plans that run directly on projected
-// columns. Budget plans instead run their independently verified script.
+// columns. Analysis plans instead run their Pi-authored script.
 func (plan *datasetExecutionPlan) isTablePlan() bool {
 	return plan != nil && (plan.Contract == rowPlanContract || plan.Contract == groupPlanContract)
 }

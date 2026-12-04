@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"rulehub/internal/dbconnection"
 )
 
 func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
@@ -83,21 +81,5 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 				t.Fatalf("want %d Pi requests, got %d", tc.wantRequest, calls.Load())
 			}
 		})
-	}
-}
-
-func TestUnitConclusionsKeepVerifiedTotalsWhenAnalysisUnavailable(t *testing.T) {
-	groups := []dbconnection.BudgetAggregate{{Rows: 1, Actual: "1200", Budget: "1000", Gap: "200"}}
-	views := []string{"overview"}
-	dataset := body{"name": "经营概览", "groups": groups, "conclusions": budgetConclusions(groups, views)}
-	sections := []body{{"sectionCode": "summary", "datasets": []body{dataset}}}
-	server := &Server{}
-	_, unitErr, _ := server.produceTopicConclusions(t.Context(), "经营分析", serviceSkillDesign{}, budgetConclusionSkillID, sections)
-	if !recoverablePiFailure(unitErr) {
-		t.Fatalf("expected an unavailable analysis service, got %v", unitErr)
-	}
-	conclusions := dataset["conclusions"].([]body)
-	if len(conclusions) != 1 || conclusions[0]["kind"] != "budgetStatus" || conclusions[0]["summary"] == "" {
-		t.Fatalf("lost verified summary: %v", conclusions)
 	}
 }

@@ -25,7 +25,7 @@ func groupFixture(t *testing.T, instructions ...string) (*datasetExecutionPlan, 
 	for _, text := range instructions {
 		cfg.AgentLogicRules = append(cfg.AgentLogicRules, engine.AgentRule{RuleID: text, Name: text, Enabled: true, Instruction: text})
 	}
-	plan, err := compileDatasetPlan(cfg, "orders", columns, table, nil)
+	plan, err := compileDatasetPlan(cfg, "orders", columns, table)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,14 +129,14 @@ func TestGroupScopeAndInvalidFields(t *testing.T) {
 	for _, text := range []string{"按缺失分组，统计记录数", "按类别分组，统计类别最大值", "按类别分组，统计金额总和并删掉小于十的分组"} {
 		rule.Instruction = text
 		cfg.AgentLogicRules = []engine.AgentRule{rule}
-		if _, err := compileDatasetPlan(cfg, "first", cols, engine.Table{}, nil); err == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
+		if _, err := compileDatasetPlan(cfg, "first", cols, engine.Table{}); err == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
 			t.Fatalf("expected a concrete grouping diagnostic for %s, got %v", text, err)
 		}
 	}
 	rule.Instruction = "按类别分组，统计记录数"
 	cfg.AgentLogicRules = []engine.AgentRule{rule}
 	cfg.RuleOptimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{SourceRuleIDs: []string{"g"}, RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"first"}}}}}
-	if plan, err := compileDatasetPlan(cfg, "second", cols, engine.Table{}, nil); err != nil || plan != nil {
+	if plan, err := compileDatasetPlan(cfg, "second", cols, engine.Table{}); err != nil || plan != nil {
 		t.Fatal(plan, err)
 	}
 }
@@ -152,7 +152,7 @@ func TestGroupUsesMetricsNamedByItsPolishedCard(t *testing.T) {
 	opt := &engine.RuleOptimization{LogicCards: []engine.RuleCard{{SourceRuleIDs: []string{"g"},
 		Instruction: "按種類對全部資料分組，逐一分組統計記錄數，以及金額指標的合計與平均值；地區、狀態等非數值欄位不參與數值匯總，只作為分組或呈現維度。另統計件数最大值，不计算最小值。"}}}
 	cfg.RuleOptimization = opt
-	plan, err := compileDatasetPlan(cfg, "orders", inputs, engine.Table{}, nil)
+	plan, err := compileDatasetPlan(cfg, "orders", inputs, engine.Table{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestGroupUsesMetricsNamedByItsPolishedCard(t *testing.T) {
 		t.Fatal(sample.Rows)
 	}
 	cfg.AgentLogicRules[0].Instruction = "按種類分組，統計金額總和與最小值"
-	plan, err = compileDatasetPlan(cfg, "orders", inputs, engine.Table{}, nil)
+	plan, err = compileDatasetPlan(cfg, "orders", inputs, engine.Table{})
 	if err != nil || len(plan.Group.Metrics) != 2 || plan.Group.Metrics[1].Op != "min" {
 		t.Fatal("an explicit draft metric must take priority over a card", plan, err)
 	}
@@ -189,7 +189,7 @@ func TestInferredBusinessStatistics(t *testing.T) {
 		AgentLogicRules:  []engine.AgentRule{{RuleID: "sales", Name: "成交表现", Enabled: true, Instruction: "按商品類別統計成交額和購買人數"}},
 		RuleOptimization: &engine.RuleOptimization{LogicCards: []engine.RuleCard{card}}}
 	compile := func(dataset string, columns []engine.Column) (*datasetExecutionPlan, error) {
-		return compileDatasetPlan(cfg, dataset, columns, engine.Table{}, nil)
+		return compileDatasetPlan(cfg, dataset, columns, engine.Table{})
 	}
 	p, err := compile("shop", cols)
 	if err != nil {

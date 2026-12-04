@@ -100,7 +100,6 @@ type datasetExecutionPlan struct {
 	Fields            []planField               `json:"fields"`
 	Native            *nativePlan               `json:"structured,omitempty"`
 	PhysicalInputs    []string                  `json:"physicalInputs,omitempty"`
-	Budget            *budgetPresentation       `json:"budgetPresentation,omitempty"`
 	// Gaps lists capabilities this plan requested but could not evaluate. They
 	// never block a release; they are recorded for maintainers instead.
 	Gaps []capabilityGap `json:"capabilityGaps,omitempty"`
@@ -118,12 +117,11 @@ type sortStep struct {
 	Output    bool     `json:"output,omitempty"`
 }
 
-func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table, profile *budgetProfile) (*datasetExecutionPlan, error) {
+func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table) (*datasetExecutionPlan, error) {
 	plan := &datasetExecutionPlan{DatasetID: datasetID, Contract: rowPlanContract, Steps: []executionStep{}}
 	selected, _ := cfg.ForDataset(datasetID)
 	plan.Native = snapshotNativeRules(selected)
 	scope := rulePreviewScope(cfg, datasetID)
-	var presentation budgetPresentation
 	type entry struct {
 		index int
 		rule  engine.AgentRule
@@ -147,10 +145,6 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		instruction := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(e.rule.Instruction), "。"))
 		name, expr, post := formulaDefinition(instruction)
 		if name == "" {
-			continue
-		}
-		// Preserve the complete legacy budget sentence when it uses equals signs.
-		if _, budget, err := resolveBudgetInstruction(instruction, profile); budget && err == nil {
 			continue
 		}
 		path := fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index)
@@ -182,18 +176,7 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		path := fmt.Sprintf("/config/agentLogicRules/%d", entry.index)
 		instruction := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rule.Instruction), "。"))
 		var field, op, value, action, label string
-		switch budgetInstruction(instruction) {
-		case "统计前剔除负收入的退货记录，再按渠道汇总", "剔除负收入后按渠道汇总":
-			if profile == nil {
-				// API and non-template database inputs bind their own income and
-				// channel aliases in the authored script.
-				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindBudget, Field: path + "/instruction",
-					Instruction: rule.Instruction, Message: "由 Pi 根据本数据集的收入和渠道字段编写加工脚本"})
-				continue
-			}
-			field, op, value, action = profile.actual, "lt", "0", "dropRow"
-			plan.Contract = budgetPackageContract
-		default:
+		{
 			parts := thresholdInstruction.FindStringSubmatch(instruction)
 			if parts == nil {
 				if parts, rollup, total, cross, filter := parseGroupText(instruction); parts != nil {
@@ -236,32 +219,9 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 					orders = append(orders, request)
 					continue
 				}
-				views, budget, err := resolveBudgetInstruction(instruction, profile)
-				if err != nil {
-					// Only a missing platform capability is recorded and skipped. A
-					// business question (an unqualified attribution request, for
-					// example) still needs an answer before the rule can ship.
-					if err.Details["responsibility"] != "platform" {
-						err.Field = path + "/instruction"
-						err.Message = "规则「" + rule.Name + "」" + err.Message
-						return nil, err
-					}
-					gap := gapFromProblem(err, gapKindBudget, rule, path+"/instruction", "")
-					gap.Instruction, gap.RuleID = rule.Instruction, rule.RuleID
-					plan.Gaps = append(plan.Gaps, gap)
-					continue
-				}
-				if !budget {
-					gap := capabilityGap{RuleID: rule.RuleID, Kind: gapKindInstruction, Field: path + "/instruction",
-						Instruction: rule.Instruction, Message: "当前执行器尚不能将规则「" + rule.Name + "」完整编译为可验证的执行计划"}
-					plan.Gaps = append(plan.Gaps, gap)
-					continue
-				}
-				if len(rule.TestCases) != 0 {
-					return nil, badConfig(path+"/testCases", "预算汇总按期间和渠道复算，逐行阈值样例不适用于此规则")
-				}
-				plan.Contract = budgetPackageContract
-				presentation.Views = mergeBudgetViews(presentation.Views, views)
+				// Any other wording is implemented by the Pi-authored dataset script.
+				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindInstruction, Field: path + "/instruction",
+					Instruction: rule.Instruction, Message: "规则「" + rule.Name + "」由 Pi 根据本数据集的字段编写加工脚本"})
 				continue
 			}
 			field = strings.TrimSpace(parts[1])
@@ -308,16 +268,11 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	}
 	for index, rule := range cfg.AgentStyleRules {
 		if rule.Enabled && rule.AppliesToDataset(scope) {
-			if profile == nil || !knownBudgetStyle(rule.Instruction) || len(rule.TestCases) != 0 {
-				// A style rule this executor cannot verify is recorded and skipped:
-				// it is applied at render time and never changes row values.
-				path := fmt.Sprintf("/config/agentStyleRules/%d/instruction", index)
-				plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindStyle, Field: path,
-					Instruction: rule.Instruction, Message: "当前执行器尚不能完整验证样式规则「" + rule.Name + "」在此数据集上的效果，发版后仅按样式设置展示"})
-				continue
-			}
-			presentation.GapColors = true
-			plan.Contract = budgetPackageContract
+			// Style rules are applied by the conclusion writer and never change
+			// row values; record them so the dataset script is still authored.
+			path := fmt.Sprintf("/config/agentStyleRules/%d/instruction", index)
+			plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindStyle, Field: path,
+				Instruction: rule.Instruction, Message: "样式规则「" + rule.Name + "」由结论阶段按样式要求展示"})
 		}
 	}
 	if len(groupFormulas) > 0 && plan.Group == nil {
@@ -346,13 +301,7 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	for _, req := range orders {
 		req.bind(plan, workColumns)
 	}
-	if plan.Contract == budgetPackageContract && (len(plan.Calculations) > 0 || plan.Limit > 0) {
-		return nil, invalidGroupRule("/config/agentLogicRules", "预算模板与通用计算或行数限制需要不同的输出，请选择一种口径")
-	}
 	if plan.Group != nil {
-		if plan.Contract == budgetPackageContract {
-			return nil, invalidGroupRule("/config/agentLogicRules", "同一数据集的通用分组和预算模板需要不同的汇总结果，请明确使用的口径")
-		}
 		plan.Contract = groupPlanContract
 		for _, step := range plan.Steps {
 			if step.Action == "label" {
@@ -361,37 +310,14 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			}
 		}
 	} else if len(plan.Steps) == 0 && plan.Native == nil && len(plan.Sort) == 0 && plan.Limit == 0 && len(plan.Calculations) == 0 {
-		if profile == nil {
-			if len(plan.Gaps) == 0 {
-				return nil, nil
-			}
-			// Enabled rules exist but none could take effect. The dataset still
-			// answers: show its visible columns and let the recorded gaps explain
-			// why no rule was applied, rather than failing the preview outright.
-			plan.Fields = append(plan.Fields, allVisibleFields(columns)...)
-			return plan, nil
+		if len(plan.Gaps) == 0 {
+			return nil, nil
 		}
-		// Preserve the original budget template only when no rule specifies another output.
-		plan.Contract = budgetPackageContract
-	}
-	if plan.Contract == budgetPackageContract && plan.Native != nil {
-		// A budget contract and per-row output cannot both be published. Record
-		// the gap and fall back to the row plan so the release still proceeds.
-		var reason, kind string
-		switch {
-		case len(plan.Native.Style) > 0:
-			reason, kind = "渠道预算汇总无法输出逐行样式", gapKindStyle
-		case slices.ContainsFunc(plan.Native.Logic, func(r engine.Rule) bool { return r.Action.Type != "dropRow" }):
-			reason, kind = "渠道预算汇总只支持结构化剔除行规则", gapKindLabel
-		case len(plan.Native.Derived) > 0:
-			reason, kind = "渠道预算汇总无法输出逐行派生字段", gapKindDerived
-		}
-		if reason != "" {
-			plan.Gaps = append(plan.Gaps, capabilityGap{Kind: kind, Field: "/config/agentLogicRules", Message: reason + "，已按逐行规则执行"})
-			plan.Contract = rowPlanContract
-			plan.Budget = nil
-			presentation = budgetPresentation{}
-		}
+		// Enabled rules exist but none could take effect. The dataset still
+		// answers: show its visible columns and let the recorded gaps explain
+		// why no rule was applied, rather than failing the preview outright.
+		plan.Fields = append(plan.Fields, allVisibleFields(columns)...)
+		return plan, nil
 	}
 	nativeFields := plan.Native.referencedFields()
 	if plan.Native != nil {
@@ -406,23 +332,10 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			}
 		}
 	}
-	var budgetFields []string
-	if plan.Contract == budgetPackageContract {
-		plan.Budget = &presentation
-		budgetFields = packageFieldIDs(profile, columns)
-	}
 	for _, column := range columns {
 		required := slices.ContainsFunc(plan.Steps, func(s executionStep) bool { return s.ID == column.FieldID })
 		required = required || slices.ContainsFunc(plan.Sort, func(s sortStep) bool { return !s.Output && s.FieldID == column.FieldID }) || slices.ContainsFunc(plan.Calculations, func(c calculation) bool { return c.uses(column.Field) })
-		if plan.Contract == budgetPackageContract {
-			if required && column.Field != profile.actual {
-				plan.Gaps = append(plan.Gaps, capabilityGap{Kind: gapKindBudget, Field: "/config/agentLogicRules",
-					Message: "渠道预算汇总仅支持对收入字段的前置筛选，非收入字段的规则未生效"})
-				required = false
-			} else {
-				required = slices.Contains(budgetFields, column.FieldID)
-			}
-		} else if slices.Contains(nativeFields, column.FieldID) || (plan.Group == nil && slices.Contains(table.SortKeyFieldIDs, column.FieldID)) ||
+		if slices.Contains(nativeFields, column.FieldID) || (plan.Group == nil && slices.Contains(table.SortKeyFieldIDs, column.FieldID)) ||
 			(plan.Group != nil && plan.Group.usesField(column.FieldID)) {
 			// Include visible identifiers so consumers can relate a verdict to a business row.
 			required = true
@@ -430,12 +343,6 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		if required {
 			plan.Fields = append(plan.Fields, planField{column.FieldID, column.Field, column.Type})
 		}
-	}
-	if plan.Contract == budgetPackageContract && slices.ContainsFunc(plan.Steps, func(s executionStep) bool { return s.Action != "dropRow" }) {
-		plan.Gaps = append(plan.Gaps, capabilityGap{Kind: gapKindLabel, Field: "/config/agentLogicRules",
-			Message: "当前执行器无法在渠道预算汇总中执行逐行标签，已按逐行规则执行"})
-		plan.Contract = rowPlanContract
-		plan.Budget = nil
 	}
 	if len(plan.Fields) == 0 {
 		// Nothing was projected yet rules are configured: fall back to the
@@ -575,32 +482,6 @@ func (s *Server) previewExecutionPlan(rq *request, o *object) (any, int, error) 
 		return nil, 0, err
 	}
 	return checked.view(), 200, nil
-}
-
-func (plan *datasetExecutionPlan) filterBudgetRows(rows []engine.Row) ([]engine.Row, error) {
-	if len(plan.Steps) == 0 {
-		sortRows(rows, plan.Sort)
-		return rows, nil
-	}
-	kept := make([]engine.Row, 0, len(rows))
-	for _, row := range rows {
-		drop := false
-		for _, step := range plan.Steps {
-			status, ok := step.evaluate(row.Data[step.Alias])
-			if !ok || status == "unknown" {
-				return nil, budgetSampleInvalid()
-			}
-			if status == "match" {
-				drop = true
-				break
-			}
-		}
-		if !drop {
-			kept = append(kept, row)
-		}
-	}
-	sortRows(kept, plan.Sort)
-	return kept, nil
 }
 
 type decisionBatch struct {
@@ -796,15 +677,6 @@ func (sample *effectSample) applyPlan(plan *datasetExecutionPlan) error {
 	}
 	if !plan.checkFields(sample.Columns) || !packageFieldsUsable(sample.access.Usable, plan.PhysicalInputs) || !packageFieldsUsable(sample.access.Readable, plan.PhysicalInputs) {
 		return denied()
-	}
-	if plan.Contract == budgetPackageContract {
-		if plan.Budget != nil {
-			sample.budgetColors = &plan.Budget.GapColors
-			sample.budgetViews = plan.Budget.Views
-		}
-		var err error
-		sample.Rows, err = plan.filterBudgetRows(sample.Rows)
-		return err
 	}
 	if plan.Contract == groupPlanContract {
 		return sample.applyGroupPlan(plan)

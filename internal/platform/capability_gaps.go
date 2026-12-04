@@ -26,7 +26,6 @@ const (
 	gapKindInstruction = "instruction_unparsed"
 	gapKindSort        = "sort_unsupported"
 	gapKindStyle       = "style_unverified"
-	gapKindBudget      = "budget_template"
 	gapKindAttribution = "attribution"
 	gapKindDerived     = "derived_field"
 	gapKindLabel       = "row_label"
@@ -149,16 +148,12 @@ var staticCapabilityGaps = []body{
 	{"kind": "calculations", "title": "计算列与窗口函数", "status": "supported", "detail": "支持四则运算、组内占比、按指定顺序计算的移动平均，以及分组后的指标公式。"},
 	{"kind": gapKindInstruction, "title": "未识别的逻辑指令", "status": "unsupported",
 		"detail": "未能完整编译的自由文本会在草稿预览、发布提示及此处列出。"},
-	{"kind": gapKindStyle, "title": "样式规则验证", "status": "unsupported",
-		"detail": "非预算数据集的样式规则暂不参与执行计划复算，仅在展示时应用。"},
+	{"kind": gapKindStyle, "title": "样式规则", "status": "supported",
+		"detail": "样式规则不改变数据，由单元结论按样式要求组织版式与强调。"},
 	{"kind": gapKindField, "title": "规则字段未对应到数据集列", "status": "supported",
 		"detail": "平台会按业务词（如「实际值」「目标」）匹配数据集真实列；仍无法唯一确定时规则不生效，并在此列出可选字段"},
-	{"kind": gapKindAttribution, "title": "归因分析", "status": "unsupported",
-		"detail": "包含原因或归因要求的指令无法转换为可验证的计算。"},
-	{"kind": gapKindDerived, "title": "预算汇总中的派生字段", "status": "unsupported",
-		"detail": "渠道预算汇总契约暂不输出逐行派生字段。"},
-	{"kind": gapKindLabel, "title": "预算汇总中的逐行标签", "status": "unsupported",
-		"detail": "渠道预算汇总契约只支持剔除行。"},
+	{"kind": gapKindAttribution, "title": "归因分析", "status": "supported",
+		"detail": "包含原因或归因要求的指令由 Pi 依据设计思路和数据集字段编写加工脚本分析，结论须引用加工记录。"},
 }
 
 // gapMessage reports what the release did with an unsupported instruction, so a

@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"testing"
 
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -34,7 +32,7 @@ func TestPublishedPlanValidatesEntireRuleAndBusinessCases(t *testing.T) {
 	rule := engine.AgentRule{RuleID: "risk", Name: "库存风险", Enabled: true, Instruction: "当 可售天数 小于 7 时，标记为 库存风险"}
 	columns := []engine.Column{{FieldID: "days", Field: "available_days", Label: "可售天数", Type: "decimal"}}
 	compile := func(rule engine.AgentRule) (*datasetExecutionPlan, error) {
-		return compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}}, "stock", columns, engine.Table{}, nil)
+		return compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}}, "stock", columns, engine.Table{})
 	}
 	plan, err := compile(rule)
 	if err != nil || len(plan.Steps) != 1 || len(plan.Steps[0].TestCases) != 4 {
@@ -82,35 +80,6 @@ func TestPublishedPlanValidatesEntireRuleAndBusinessCases(t *testing.T) {
 	}
 }
 
-func TestPlannedBudgetUsesEligibleKeysAndAmounts(t *testing.T) {
-	rule := engine.AgentRule{RuleID: "refunds", Name: "剔除退货", Enabled: true, Instruction: "统计前剔除负收入的退货记录，再按渠道汇总。"}
-	profile := &budgetProfile{actual: "revenue", channel: "channel", period: "period", budget: "budget"}
-	columns := []engine.Column{{FieldID: "r", Field: "revenue", Type: "decimal"}, {FieldID: "p", Field: "period", Type: "date"}, {FieldID: "c", Field: "channel", Type: "string"}, {FieldID: "b", Field: "budget", Type: "decimal"}}
-	plan, err := compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}}, "sales", columns, engine.Table{}, profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var rows []engine.Row
-	for i, money := range []string{"100", "-20"} {
-		rows = append(rows, engine.Row{SourceKey: []any{i + 1}, Data: map[string]any{"revenue": money, "period": "2026-11-01", "channel": "A", "budget": "200"}})
-	}
-	filtered, err := plan.filterBudgetRows(rows)
-	if err != nil {
-		t.Fatal(err)
-	}
-	input, keys, err := budgetScriptInput(effectSample{Result: engine.Result{Rows: filtered}, budget: profile}, "sales")
-	if err != nil {
-		t.Fatal(err)
-	}
-	groups := referenceBudgetFixture(input.Rows)
-	if len(keys) != 1 || keys[0][0] != 1 || groups[0].Rows != 1 || groups[0].Actual != "10000" {
-		t.Fatalf("refund still contributes to recomputation: %+v %+v", keys, groups)
-	}
-	if !slices.Equal(plan.fieldIDs(), []string{"b", "c", "p", "r"}) {
-		t.Fatal(plan.fieldIDs())
-	}
-}
-
 func TestNativePlanPreservesExactNumbersWhenReadingARelease(t *testing.T) {
 	var release publishedRulePackage
 	raw := `{"contract":"dataset-plans-v1","scripts":[{"plan":{"structured":{"logicRules":[{"condition":{"fieldId":"value","operator":"eq","value":9007199254740993},"action":{"type":"setField","value":9007199254740995}}]}}}]}`
@@ -123,64 +92,30 @@ func TestNativePlanPreservesExactNumbersWhenReadingARelease(t *testing.T) {
 	}
 }
 
-func TestStructuredRulesOnOracleBudgetFieldsKeepRowSemantics(t *testing.T) {
-	table := engine.Table{ID: "sales", SourceID: "ora", SortKeyFieldIDs: []string{"period"}, Fields: []engine.Field{
-		{ID: "period", ColumnName: "STAT_DATE", Type: "date"},
-		{ID: "channel", ColumnName: "CHANNEL_NAME", Type: "string"},
-		{ID: "actual", ColumnName: "NET_REVENUE", Type: "decimal"},
-		{ID: "budget", ColumnName: "BUDGET_REVENUE", Type: "decimal"},
-	}}
-	var columns []engine.Column
-	for _, f := range table.Fields {
-		columns = append(columns, engine.Column{FieldID: f.ID, Field: f.ID, Type: f.Type})
-	}
-	rq := &request{tenant: &tenantState{Sources: map[string]sourceRegistration{"ora": {Connection: &dbconnection.Config{ConnectorType: "oracle"}}}}}
-	profile := effectBudgetProfile(rq, registeredTable{Table: table, Registration: &resultRegistration{Table: table}}, columns)
-	if profile == nil {
-		t.Fatal("expected the Oracle channel budget profile")
-	}
-	compile := func(cfg engine.Config) (*datasetExecutionPlan, error) {
-		return compileDatasetPlan(cfg, "", columns, table, profile)
-	}
-	legacy, err := compile(engine.Config{})
-	if err != nil || legacy == nil || legacy.Contract != budgetPackageContract {
-		t.Fatalf("default budget template: %+v, %v", legacy, err)
-	}
-	style := engine.Rule{RuleID: "warn", Enabled: true, Condition: engine.Condition{FieldID: "actual", Operator: "lt", Value: "0"},
-		Action: engine.Action{Type: "setCellStyle", FieldID: "actual"}}
-	plan, err := compile(engine.Config{StyleRules: []engine.Rule{style}})
-	if err != nil || plan == nil || plan.Contract != rowPlanContract {
-		t.Fatalf("expected a row plan: %+v, %v", plan, err)
-	}
-	result, err := plan.rowOutput(engine.Result{Rows: []engine.Row{{Data: map[string]any{"actual": "-2.50"}, Hits: []engine.Hit{{RuleID: "warn"}}}}},
-		"sales", fingerprint(plan), outputConclusions)
-	if err != nil {
-		t.Fatal(err)
-	}
-	verdict := result["conclusions"].([]body)[0]["decisions"].([]body)[0]
-	if verdict["ruleId"] != "warn" || verdict["status"] != "match" {
-		t.Fatalf("structured verdict missing from row: %+v", verdict)
-	}
-	explicit := []engine.AgentRule{{RuleID: "budget", Name: "预算", Enabled: true, Instruction: "剔除负收入后按渠道汇总"}}
-	for _, cfg := range []engine.Config{
-		{AgentLogicRules: explicit, StyleRules: []engine.Rule{style}},
-		{AgentLogicRules: explicit, LogicRules: []engine.Rule{{RuleID: "class", Enabled: true, Action: engine.Action{Type: "classify"}}}},
-		{AgentLogicRules: explicit, DerivedFields: []engine.DerivedField{{FieldID: "out"}}},
+// Budget, attainment and attribution wording is no longer intercepted by a
+// template: every such rule compiles without error and is left to the dataset
+// script that Pi authors from the business design, rules and fields.
+func TestBudgetWordingIsAuthoredByPi(t *testing.T) {
+	columns := []engine.Column{{FieldID: "p", Field: "period", Type: "date"}, {FieldID: "c", Field: "channel", Type: "string"},
+		{FieldID: "r", Field: "revenue", Type: "decimal"}, {FieldID: "b", Field: "budget", Type: "decimal"}}
+	for _, instruction := range []string{
+		"统计前剔除负收入的退货记录，再按渠道汇总",
+		"比较净收入与预算收入，达成率使用汇总净收入除以汇总预算收入",
+		"分析预算未达成的主要原因",
+		"突出各期缺口最大的渠道，并按月展示达成率走势",
 	} {
-		// The budget contract cannot carry this row output. The gap is recorded
-		// and the plan degrades to per-row semantics rather than blocking.
-		plan, err := compile(cfg)
+		rule := engine.AgentRule{RuleID: "r1", Name: "预算", Enabled: true, Instruction: instruction}
+		style := engine.AgentRule{RuleID: "s1", Name: "颜色", Enabled: true, Instruction: "未达标的指标标红"}
+		plan, err := compileDatasetPlan(engine.Config{AgentLogicRules: []engine.AgentRule{rule}, AgentStyleRules: []engine.AgentRule{style}}, "sales", columns, engine.Table{})
 		if err != nil {
-			t.Fatalf("aggregate blocked by row output: %v", err)
+			t.Fatalf("%q blocked: %v", instruction, err)
 		}
-		if len(plan.Gaps) == 0 || plan.Contract != rowPlanContract {
-			t.Fatalf("aggregate did not record and degrade: %+v", plan)
+		if plan == nil || !plan.needsAnalysis() || plan.Contract == legacyBudgetPackageContract {
+			t.Fatalf("%q is not left to the authored script: %+v", instruction, plan)
 		}
-	}
-	preFilter := style
-	preFilter.Action = engine.Action{Type: "dropRow"}
-	compatible, err := compile(engine.Config{AgentLogicRules: explicit, LogicRules: []engine.Rule{preFilter}})
-	if err != nil || compatible.Contract != budgetPackageContract || len(compatible.Native.Logic) != 1 {
-		t.Fatalf("budget with a native input filter: %+v, %v", compatible, err)
+		authored, err := authoredDatasetPlan("sales", plan, columns, engine.Table{})
+		if err != nil || !authored.isAnalysis() {
+			t.Fatalf("%q did not become an analysis plan: %+v %v", instruction, authored, err)
+		}
 	}
 }

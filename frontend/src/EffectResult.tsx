@@ -6,8 +6,7 @@ import { type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
-import { ConclusionText, TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
-import { RuleBudgetPreview, type VerifiedBudgetResult } from './VerifiedBudgetEffect'
+import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
 
 import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
@@ -17,7 +16,6 @@ type RenderedEffect = {
   html: string
   sampleRows: number[]
   notes: string[]
-  verification?: VerifiedBudgetResult
 }
 
 type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number }
@@ -38,7 +36,7 @@ type PreviewResponse = {
 type PublishedCard = { name: string; datasetId: string; refreshable?: boolean; card: PreviewResponse | null }
 
 function unwrittenRowSummary({ rowResult, preview }: Pick<PreviewResponse, 'rowResult' | 'preview'>) {
-  if (!rowResult || preview?.verification || preview?.html?.trim() || preview?.notes?.length) return
+  if (!rowResult || preview?.html?.trim() || preview?.notes?.length) return
   const { sourceRowCount, resultRowCount, droppedRowCount } = rowResult
   if (![sourceRowCount, resultRowCount, droppedRowCount].every(n => Number.isSafeInteger(n) && n >= 0) ||
     sourceRowCount !== resultRowCount + droppedRowCount) return
@@ -180,14 +178,12 @@ function DatasetConclusion({ data, name }: { data: PreviewResponse; name: string
       {data.truncated && <Badge>还有样本</Badge>}
     </div>
     {!data.preview?.notes?.length && <RuleDiagnostics items={data.capabilityGaps} />}
-    {data.fallback?.mode === 'oracle-only' && <Guidance><p role="status">本次预览使用 Oracle 独立复算的样本结果。</p></Guidance>}
     <RuleDatasetResult data={data} name={name} />
   </>
 }
 
 function RuleDatasetResult({ data, name }: { data: PreviewResponse; name: string }) {
   const { preview, rowResult, groupResult } = data
-  if (preview?.verification) return <RuleBudgetPreview verification={preview.verification} view="conclusions" />
   if (!(data.sourceRowCount ?? groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
   const summary = unwrittenRowSummary(data)
   if (summary) return <p>{summary}</p>
@@ -208,8 +204,7 @@ function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = 
 }) {
   return <div className="rule-preview-result">
     {showTitle && <Heading>{effect.title}</Heading>}
-    {effect.verification ? <RuleBudgetPreview verification={effect.verification} view="conclusions" />
-      : <div className="rule-preview-html" dangerouslySetInnerHTML={{ __html: effect.html }} />}
+    <div className="rule-preview-html" dangerouslySetInnerHTML={{ __html: effect.html }} />
     {!!effect.notes?.length && <ul className="rule-flow-notes">{effect.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
     {children}
   </div>
@@ -253,7 +248,6 @@ type TopicPreviewResponse = {
   cachedAt?: string
   preview: RenderedEffect | null
   fallback?: PreviewFallback
-  otherPreview?: RenderedEffect
   topicConclusion?: TopicConclusionReport
   unitConclusions?: UnitOutcome[]
   conclusionError?: string
@@ -266,38 +260,17 @@ type TopicPreviewState = { key: string; status: 'data'; data: TopicPreviewRespon
   | { key: string; status: 'error'; error: unknown }
 
 function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse; pending: boolean }) {
-  const verified = result.preview?.verification
-  const written = verified ? result.otherPreview : result.preview
-  const datasetsByUnit = new Map<string, VerifiedBudgetResult['datasets']>()
-  for (const dataset of verified?.datasets ?? []) {
-    if (!dataset.conclusions?.length) continue
-    const key = dataset.sectionCode || dataset.unit || ''
-    const datasets = datasetsByUnit.get(key) ?? []
-    datasets.push(dataset)
-    datasetsByUnit.set(key, datasets)
-  }
-  const unitConclusions = [...datasetsByUnit].map(([code, datasets]) => <section className="topic-conclusion-unit" key={code}>
-    {datasets[0].unit && <h3>{datasets[0].unit}</h3>}
-    {datasets.map((dataset, index) => <div className="topic-conclusion-dataset" key={index}>
-      <h4>{dataset.name}</h4>
-      {dataset.partial && <p className="muted">以下结论基于本次已核对的样本。</p>}
-      <ul>{dataset.conclusions?.map((conclusion, index) => <li key={index}>
-        <ConclusionText text={conclusion.summary} parts={conclusion.summaryParts} />
-      </li>)}</ul>
-    </div>)}
-  </section>)
+  const written = result.preview
   const limited = Boolean(result.fallback || result.conclusionError)
   const unitOutcomes = result.unitConclusions ?? []
-  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length || unitOutcomes.some(unit => unit.conclusion))
+  const hasConclusions = Boolean(result.topicConclusion || written || unitOutcomes.some(unit => unit.conclusion))
   return <div className="fields topic-preview-results">
     {result.cachedAt && <small>已使用当天缓存 · 数据查询于 {formatTime(result.cachedAt)}</small>}
     {pending && <Loading label="正在生成分析结论" />}
     {!pending && limited && <Guidance><p role="status">{hasConclusions
       ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p></Guidance>}
     {!pending && <section className="card-stack" aria-label="分析结论">
-      {datasetsByUnit.size > 0 && <Badge tone="success">基于 Oracle 已复算的数据</Badge>}
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
-      {!result.topicConclusion && unitConclusions.length > 0 && <div className="topic-report-sections">{unitConclusions}</div>}
       {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} />}
       {written && <EffectContent effect={written} heading="h3" />}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
@@ -369,7 +342,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
       } catch (error) {
         if (signal.aborted) return
         if (retained && previewProcessingFailed(error)) {
-          const fallback = retained.fallback ?? { mode: retained.preview?.verification ? 'oracle-only' : 'sample-only' }
+          const fallback = retained.fallback ?? { mode: 'sample-only' }
           setResult({ key, status: 'complete', data: { ...retained, fallback } })
         } else {
           setResult({ key, status: 'error', error })

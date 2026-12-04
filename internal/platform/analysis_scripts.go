@@ -44,12 +44,7 @@ func analysisPlan(dataset string, native *nativePlan, columns []engine.Column, t
 
 // authoredDatasetPlan binds every new dataset to a Pi script, including a plain
 // projection. Recognized operations describe the business contract for the author.
-// Oracle's explicitly configured budget contract additionally requires database verification.
 func authoredDatasetPlan(id string, compiled *datasetExecutionPlan, visible []engine.Column, table engine.Table) (*datasetExecutionPlan, error) {
-	if compiled != nil && compiled.Contract == budgetPackageContract && !compiled.needsAnalysis() && compiled.Budget != nil &&
-		(len(compiled.Steps) > 0 || len(compiled.Budget.Views) > 0 || compiled.Budget.GapColors) {
-		return compiled, nil
-	}
 	var native *nativePlan
 	if compiled != nil {
 		native = compiled.Native
@@ -78,7 +73,7 @@ func (s *Server) configureDatasetAuthor(ctx context.Context, cfg engine.Config, 
 	if err != nil {
 		return nil, err
 	}
-	compiled, err := s.datasetRuleCompiler(ctx, cfg, id, design, visible, sample.table, sample.budget)
+	compiled, err := s.datasetRuleCompiler(ctx, cfg, id, design, visible, sample.table)
 	if err != nil {
 		return nil, err
 	}

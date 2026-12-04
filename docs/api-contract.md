@@ -453,7 +453,7 @@ X-CSRF-Token: <session-token>
 | 路径 | 请求与结果 |
 | --- | --- |
 | `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style}}`。Pi 整理逻辑和样式草稿，使用数据集显示名称标明各条规则的适用范围。平台从草稿继承卡片的绑定和排除设置。本接口交付 `summary`、`logicCards`、`styleCards`、优化记录、待确认的冲突和草稿指纹。旧编辑器传入的 `prepareData` 仍可解析，取数由效果预览请求执行。 |
-| `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。预算结果在 `preview.verification.datasets[]` 返回 Oracle 复算分组及依据这些分组形成的 `conclusions`。 |
+| `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
@@ -470,15 +470,13 @@ X-CSRF-Token: <session-token>
 
 规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次规则和适用范围配置后推送 `requested` 记录。后续记录随 Pi 的模型响应、计划登记、候选校验、修正、复核和重试即时发送，例如 `{"type":"data","data":{"stage":"planning","message":"第 1 轮模型响应已收到 7 个片段。","timestamp":"2026-12-04T01:00:00Z","modelAttempt":1}}`。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录更新同一次模型调用的进度，只有收到新片段才更新计数。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 
-主题管理页可发送 `Accept: application/x-ndjson` 跟踪结论生成。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices}}`，其中可包含经权限复查的 Oracle 复算结论。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
+主题管理页可发送 `Accept: application/x-ndjson` 跟踪结论生成。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices}}`，其中包含各单元已加工的数据进度。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
 
-规则润色和效果预览会在当前请求时限内自动重试可恢复的处理问题。规则润色可返回 `{fallback:{mode:"original-drafts",message},drafts}`，表示原稿已保留且仍待核查。此时请求规则预览时可提交 `sampleOnly: true` 查看授权样本。预览可返回 `fallback.mode: "sample-only"` 或 `"oracle-only"`，分别表示可查看授权样本或 Oracle 核对数据。使用 Oracle 独立汇总时 `verification` 可省略 `scriptSha256`。这些预览结果不会保存成已经应用规则的效果卡片。
+规则润色和效果预览会在当前请求时限内自动重试可恢复的处理问题。规则润色可返回 `{fallback:{mode:"original-drafts",message},drafts}`，表示原稿已保留且仍待核查。此时请求规则预览时可提交 `sampleOnly: true` 查看授权样本。预览可返回 `fallback.mode: "sample-only"` ，表示可查看授权样本。这些预览结果不会保存成已经应用规则的效果卡片。
 
 效果预览允许省略 `params` 或只提交需要调整的参数。省略的参数沿用分析单元已配置的默认值，其余参数对应的条件按缺省规则处理。数据库结果超过预览读取上限时在已读取的授权数据内取样。此行为适用于主题效果预览，对外服务沿用发布时的参数契约。
 
 规则润色和生成预览均为试跑。润色结果和执行条目在用户显式保存时写入草稿。规则配置生成的效果正文会按配置和数据授权范围保存，发布时归入对应版本。原始样本只在请求和页面状态中保留。主题整体效果按主题当前设计思路和选定的单元版本生成。
-
-Oracle 预实差复算适用于登记并展示统计日期或月份、渠道名称、净收入和预算收入的结果表。Pi Agent 在隔离运行时计算样本金额和达成率，平台按同一批已授权主键在 Oracle 分组复算，逐项一致后返回 `verification`。金额以整数字符串表示分值，达成率以整数字符串表示基点，预算为零时达成率为 `null`。脚本和 Oracle 结果不一致时返回 `CALCULATION_MISMATCH`。已发布的 Oracle 预实差卡片按版本和数据授权范围缓存，升级前的卡片首次使用时由有编辑权限的用户补存。
 
 | 方法与路径 | 请求 |
 | --- | --- |
@@ -553,9 +551,9 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 发送 `{}` 可读取场景展示配置、可公开的已启用规则以及适用于该场景的参数声明。提交 `params` 对象时补默认值、校验必填项和约束，按当前场景绑定规范化后返回 `appliedParams`。`{"params":{}}` 同样执行校验。其他场景专用的参数视为未知。规则读取只验证参数及绑定，实际查数由数据服务执行。
 
-规则服务的绑定可指定 `sceneVersion`，也可设置 `followCurrent: true`。返回的 `sceneVersion` 是本次解析的实际版本。具备脚本和依赖授权时，响应包含 `rulePackage`，其字段为 `{contract,ruleVersion,scripts}`。每份脚本含 `datasetId`、运行时需传入的 `inputDatasetId`、日月粒度 `grain`、JavaScript 函数表达式 `source`、源文件 `sha256`、对应的 `ruleIds`、`inputColumns`、`views`、`gapColors` 及纯合成的 `testCases:[{rows,groups}]`。包由发布流程生成并按规则配置版本固化。调用方必须获准读取脚本依赖的规则和字段才能下载该脚本。
+规则服务的绑定可指定 `sceneVersion`，也可设置 `followCurrent: true`。返回的 `sceneVersion` 是本次解析的实际版本。具备脚本和依赖授权时，响应包含 `rulePackage`，其字段为 `{contract,ruleVersion,scripts}`。每份脚本含 `datasetId`、运行时需传入的 `inputDatasetId`、日月粒度 `grain`、JavaScript 函数表达式 `source`、源文件 `sha256`、对应的 `ruleIds`、`inputColumns`、数据集计划 `plan` 及其 `planSha256`。包由发布流程生成并按规则配置版本固化。调用方必须获准读取脚本依赖的规则和字段才能下载该脚本。
 
-`oracle-budget-v1` 接受 `{datasets:[{id,grain,rows}]}`，每次执行只传一个数据集。使用 `inputColumns` 指定的授权业务字段，先按业务口径筛选记录，再将日期或月份、渠道名称、净收入、预算收入和数据截止日转换成 `{period,channel,actualCents,budgetCents,through}`。金额以整数分的十进制字符串传入，截止日未知时传空字符串。脚本在无外部访问的 JavaScript 运行时执行，同步返回 `{datasets:[{id,views,gapColors,groups}]}`。每组字段为 `{period,channel,rows,actualCents,budgetCents,gapCents,attainmentBps,through}`。总计的期间和渠道为空，期间合计的渠道为空，明细按期间及渠道分组。预算为零时达成率为 `null`。
+`dataset-plans-v1` 的每份脚本携带数据集计划 `plan`。平台可编译的规则直接执行；其余规则由 Pi 在发布时编写加工脚本，以 `agent-analysis-v1` 记录并在无外部访问的 JavaScript 运行时中按批重放。使用已停用的 `oracle-budget-v1` 预算模板发布的版本不再执行，调用时返回 409 `RULE_PACKAGE_REPUBLISH_REQUIRED`，重新发布后即走通用流程。
 
 请求可通过 `datasetId` 指定分析单元的数据集。省略时，展示列和结构化规则按默认数据集解析。场景配置了数据集时，响应的 `datasets` 列出当前调用方获准访问的 `datasetId` 和 `name`。发布版本的 `publicRuleIds` 可指定文本规则，接口将符合当前数据授权且已启用的规则分别返回在 `agentLogicRules` 和 `agentStyleRules` 中。两组各按 `weight` 从高到低排列，同权重沿用发布配置中的顺序。指定 `datasetId` 时只返回在该数据集生效的规则。文本规则要求调用方获准访问其实际生效的全部数据集，响应省略调用方无权访问的数据集标识。`analysisMarkdown` 在调用方可访问全部数据集且实际返回至少一条已公开的文本规则时提供。
 
@@ -623,17 +621,17 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 | 输出 | 路径 | 返回 |
 | --- | --- | --- |
-| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 预算模板按单元设计生成含 `kind`、`summary` 和 `evidence` 的结论，可按主题设计合成 `topicConclusion`。逐行规则返回各行的证据和判定 |
+| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 各单元按单元设计、逻辑与样式规则和加工数据生成单元结论，再按主题设计综合为 `topicConclusion`。逐行规则返回各行的证据和判定 |
 
-发送 `{params,sectionCode?}`。结论服务使用发布版本的校验包和 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织校验记录的展示顺序并更新 `views`。结论服务先按各单元设计生成单元结论，再以这些结论和本次已复算数据作为依据，按主题设计重新组织内容和形式。
+发送 `{params,sectionCode?}`。结论服务使用发布版本的校验包和 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织加工记录的展示顺序。结论服务先按各单元设计生成单元结论，再以主题设计和这些单元结论为依据综合主题结论；无数据或生成失败的单元在主题结论中作为限制说明，不阻断其他单元。
 
 成功响应包含 `outputType`、`skills`、`serviceVersion`、`topicVersion`、`complete`、`sourceRowCount`、`queriedAt` 和 `sections`。章节包含实际 `ruleVersion` 和 `analysisUnitVersion`。逐行规则返回 `planSha256`，预算模板返回 `scriptSha256`。服务分批处理获准组织中满足查询条件的全部记录，跨章节和数据集累计来源行数。原生规则或文本规则剔除的行计入来源行数。只有读完来源并完成规则校验和权限复核才返回 `complete: true`。源端返回错误、读数超时或权限失效时整次查询失败。无匹配记录时返回空结果及 `verification: "no_data"`。
 
-逐行结果按登记的稳定键排列。预算模板在每一批按源键与 Oracle 核对，在整个数据集上累计金额和条数后计算达成率、排名和趋势。一次请求返回完整 JSON，大量逐行证据需要相应的传输与结果存储空间。同步和异步请求使用相同的完整校验规则。多个数据集分别读取其查询时可见的数据。
+逐行结果按登记的稳定键排列。加工脚本按批处理，在整个数据集上累计后产出结果。一次请求返回完整 JSON，大量逐行证据需要相应的传输与结果存储空间。同步和异步请求使用相同的完整校验规则。多个数据集分别读取其查询时可见的数据。
 
-有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。使用加工数据集的主题先为每个单元依其设计、规则和加工结果生成单元结论，再由 Pi 依据主题设计思路和各单元结论合成主题结论（`method: "unit-conclusions"`），不再直接读取全部加工行。`evidence` 为主题结论所引用的单元证据。效果预览另返回 `unitConclusions[]`（`sectionCode`、`unit`、`status`、`notes`、`conclusion`），`status` 为 `complete`、`partial`、`missing` 或 `failed`。个别单元没有数据或结论未生成时，主题结论照常生成并说明相应限制；Oracle 预算模板的主题仍要求全部数据集完整。规则配置和分析主题的效果预览展示结论及其样式。分析单元的效果预览继续展示授权样本。
+有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。`evidence` 仅包含报告引用的单元证据。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。使用加工数据集的主题先为每个单元依其设计、规则和加工结果生成单元结论，再由 Pi 依据主题设计思路和各单元结论合成主题结论（`method: "unit-conclusions"`），不再直接读取全部加工行。`evidence` 为主题结论所引用的单元证据。效果预览另返回 `unitConclusions[]`（`sectionCode`、`unit`、`status`、`notes`、`conclusion`），`status` 为 `complete`、`partial`、`missing` 或 `failed`。个别单元没有数据或结论未生成时，主题结论照常生成并说明相应限制；Oracle 预算模板的主题仍要求全部数据集完整。规则配置和分析主题的效果预览展示结论及其样式。分析单元的效果预览继续展示授权样本。
 
-预算模板启用达标配色时，单元结论可附 `summaryParts`，各片段含 `text`，可附 `tone`、`field` 和 `evidenceId`。主题结论可附 `styledText`，其键为指向报告正文的 JSON Pointer，例如 `/sections/0/items/0` 或 `/sections/0/rows/2/1`，值为同形片段数组。片段文本按顺序拼接即原文。配色来自已核对的差额、达标状态或有定义的达成率，差额为负时为 `below`（红），达到或超过预算时为 `met`（绿）。预算为零时达成率无配色。调用方可直接读取 `summary` 和主题正文字符串。
+样式规则要求配色时，结论正文可附样式片段。主题结论可附 `styledText`，其键为指向报告正文的 JSON Pointer，例如 `/sections/0/items/0` 或 `/sections/0/rows/2/1`，值为同形片段数组。片段文本按顺序拼接即原文。`tone` 取 `emphasis`、`info`、`warning`、`critical`、`met`（达标，绿）或 `below`（未达标，红），由样式规则决定。调用方可直接读取正文字符串。
 
 可恢复的规则处理问题由平台在当前请求时限内自动重试。结论服务可用 `fallback.mode: "verified-summary"` 表示已返回核对后的单元摘要。数据服务可用 `fallback.mode: "default-layout"` 表示已按默认顺序返回核对后的数据。`complete` 仍表示来源记录的计算和校验覆盖范围。
 
@@ -800,7 +798,7 @@ except RuleHubError as exc:
 
 ### 规则发布与逐行判定
 
-在规则配置的资源路径提交 `POST …/rule-configurations/{code}/execution-plan`，请求体为 `{"config": 当前规则配置}`。服务端从已绑定的分析单元加载数据集和字段，逐项返回 `datasets[].contract`、字段映射、执行步骤及通过的样例。调用方也可以通过 `POST …/rule-configurations/{code}/validate` 校验指定修订的已保存草稿，响应的 `executionPlan.datasets` 与草稿预检采用相同编译和授权检查。两个预检仅读取配置和元数据。明确引用的字段无法匹配或内建规则的验收样例失败时，返回 HTTP 422，并标明出错的数据集和规则位置。在规则配置页面点击「发布版本」会打开确认弹窗。用户可填写变更说明。确认后，页面调用一次 `POST …/rule-configurations/{code}/publish`，请求体携带指定修订、预期版本和变更说明，请求头携带幂等键。服务端完成配置、授权、编译和样例校验，预算规则还会用业务样本和 Oracle 独立复算，全部通过后写入新版本。响应中 `version` 表示本次发布的版本，`currentVersion` 表示当前发布指针。
+在规则配置的资源路径提交 `POST …/rule-configurations/{code}/execution-plan`，请求体为 `{"config": 当前规则配置}`。服务端从已绑定的分析单元加载数据集和字段，逐项返回 `datasets[].contract`、字段映射、执行步骤及通过的样例。调用方也可以通过 `POST …/rule-configurations/{code}/validate` 校验指定修订的已保存草稿，响应的 `executionPlan.datasets` 与草稿预检采用相同编译和授权检查。两个预检仅读取配置和元数据。明确引用的字段无法匹配或内建规则的验收样例失败时，返回 HTTP 422，并标明出错的数据集和规则位置。在规则配置页面点击「发布版本」会打开确认弹窗。用户可填写变更说明。确认后，页面调用一次 `POST …/rule-configurations/{code}/publish`，请求体携带指定修订、预期版本和变更说明，请求头携带幂等键。服务端完成配置、授权、编译和样例校验，Pi 编写的加工脚本须通过业务样例和授权样本试跑，全部通过后写入新版本。响应中 `version` 表示本次发布的版本，`currentVersion` 表示当前发布指针。
 
 `row-decisions-v1` 支持以可见数值列的字段标识、别名或显示名比较定值，六种关系为小于、小于等于、大于、大于等于、等于和不等于。例如「当 可售天数 小于 7 时，标记为 库存风险」和「当 净收入 小于 0 时，剔除该行」。按权重从高到低执行，同权重保留草稿顺序。匹配剔除条件的记录从输出移除。其余记录对每个执行到的条件返回 `match`、`no_match` 或 `unknown`；空值为 `unknown` 并带有 `missing_value`。数值比较保持十进制精度。每条数值规则自动校验阈值上下、等值和空值，也可通过 `agentLogicRules[].testCases` 添加业务样例，例如 `{"input":"6.99","expected":"match"}`。单数据集自由文本超出内建执行能力时使用下述脚本契约。停用的规则不参与编译。业务侧的配置错误仍返回 HTTP 422，例如引用不存在的字段、验收样例与预期不一致，或提出缺少可核验条件的归因要求。
 
@@ -808,15 +806,15 @@ except RuleHubError as exc:
 
 命名公式支持四则运算、括号、十进制常数、字段别名或显示名。例如「销售额 = 单价 * 数量」及「比率 = 销售额 / 预算」。空操作数或零分母产生 `null`。按规则权重及草稿顺序声明依赖公式。`SHARE(value, partition...)` 返回当前值除以分区非空值合计的十进制比例。`MOVING_AVG(value, N, order, partition...)` 在每个分区按指定字段升序，取当前及前面共 N 行中的非空值计算均值。这两种窗口函数都在逐行筛选之后、展示排序及 Top N 之前执行。参与跨数据集合计时，逐行窗口按来源计算。若要在合并后的组间计算，请写「分组后 占比 = SHARE(amount_sum)」。多个汇总层级可写 `SHARE(amount_sum, grouping_level)` 计算同一层级内的占比。循环小数在写入计算结果列时四舍五入到六位小数。
 
-在符合 Oracle 预算字段契约的数据集上，「统计前剔除负收入的退货记录，再按渠道汇总。」会先剔除负收入，再将留下的同一批源记录交给脚本和 Oracle 独立复算。金额缺失或格式异常时，预算计算返回错误。预算数据集支持已验证的渠道预算模板和达标配色样式，例如「达标用绿色，未达标用红色」。新发布版本记录验证过的配色，已有 `oracle-budget-v1` 发布沿用该版本脚本中保存的 `gapColors`。
+预算类数据集不再使用专用模板。「统计前剔除负收入的退货记录，再按渠道汇总。」这类规则由 Pi 根据该数据集的字段编写加工脚本，「达标用绿色，未达标用红色」这类样式规则由结论阶段按样式要求展示。
 
 分析单元已启用的原生条件—动作规则与派生字段也可独立发布。逐行契约将其冻结在 `plan.structured` 中，先执行原生逻辑和样式，再执行文本阈值步骤。对外服务重新核验计划所依赖的物理字段授权，并按公开列投影返回派生值、样式及命中规则。
 
-**Agent 数据集脚本。** 每个数据集都先按授权投影检查字段与样本结构，再由 Pi 根据分析单元设计和本集适用的逻辑、样式规则编写脚本。简单筛选、排序、分组和仅保留原字段的投影也需要脚本。普通数据集预检返回 `datasets[].contract = "agent-analysis-v1"`。显式 Oracle 预算契约使用 Pi 编写的专用脚本并与 Oracle 独立复算。发布固定逐集验证过的脚本，历史版本继续使用各自固定的契约。它可调用 `inspect_data` 排查字段类型、缺失值与数值文本，根据试跑反馈调整计划和脚本。新版本保存可分块的函数、虚构输入与独立预期输出、SHA-256 和试跑卡。发布前验证空输入、业务样例和不同分块边界的结果一致性。逐笔规则明确要求每笔一条时，同时校验样本与全量输出笔数。筛选规则可声明每笔至多一条。校验失败会把实际行数与预期粒度反馈给 Pi。
+**Agent 数据集脚本。** 每个数据集都先按授权投影检查字段与样本结构，再由 Pi 根据分析单元设计和本集适用的逻辑、样式规则编写脚本。简单筛选、排序、分组和仅保留原字段的投影也需要脚本。普通数据集预检返回 `datasets[].contract = "agent-analysis-v1"`。预算类数据集同样走此流程。发布固定逐集验证过的脚本；已停用的 `oracle-budget-v1` 版本须重新发布。它可调用 `inspect_data` 排查字段类型、缺失值与数值文本，根据试跑反馈调整计划和脚本。新版本保存可分块的函数、虚构输入与独立预期输出、SHA-256 和试跑卡。发布前验证空输入、业务样例和不同分块边界的结果一致性。逐笔规则明确要求每笔一条时，同时校验样本与全量输出笔数。筛选规则可声明每笔至多一条。校验失败会把实际行数与预期粒度反馈给 Pi。
 
 新脚本按 `({rows,state,offset,done}) => ({state,records})` 运行。整数、十进制数按字符串传递。普通块可输出已确定的逐行记录，完整排名、汇总或排序在最后一次 `done:true` 时输出。HTTP API 按登记游标取数，暂时性连接故障或 429、部分 5xx 等可重试当前页。数据库分批读取。扩展脚本从同一份授权输入重新播放，在分块失败时二分定位。一次请求可让 Pi 修正脚本，再从头执行并核对原发布用例。成功结果的 `processing` 给出 `batches`、`splits`、`repairs`、`effectiveScriptSha256`，`scriptSha256` 保留发布版本摘要。单次分块传输、沙箱资源、1 MiB 累计状态和查询期限仍有上限。不可修复的数据或契约错误会终止加工。旧版同步函数沿用整集执行和原有证据契约。
 
-数据接口在 `records[].data` 返回各数据集的加工记录。结论接口可在 `sections[].unitConclusion` 和 `topicConclusion` 返回综合报告。单元数据不完整时，`sections[].unitConclusionStatus` 标明 `partial`、`missing` 或 `failed`。通用报告的 `method` 为 `processed-datasets`，`evidence[]` 中的 `sectionCode`、`datasetId`、`row` 和 `data` 定位所引用的加工行。大报告按各数据集独立行号分块扫描，再综合所有累计状态出结论。原有 Oracle 预算模板继续使用独立复算。API 与预算混合时可共同参与综合报告。
+数据接口在 `records[].data` 返回各数据集的加工记录。结论接口可在 `sections[].unitConclusion` 和 `topicConclusion` 返回综合报告。单元数据不完整时，`sections[].unitConclusionStatus` 标明 `partial`、`missing` 或 `failed`。通用报告的 `method` 为 `processed-datasets`，`evidence[]` 中的 `sectionCode`、`datasetId`、`row` 和 `data` 定位所引用的加工行。大报告按各数据集独立行号分块扫描，再综合所有累计状态出结论。预算类数据集与 API、数据库数据集使用同一流程，可共同参与综合报告。
 
 租户管理员通过 `GET /api/v1/admin/tenants/{tenant}/capability-gaps` 读取已登记的能力缺口，返回 `{items,kinds,total,capabilities}`。`items` 每项含 `kind`、`message`、`objectKind`、`objectCode`、`ruleId`、`field`、`instruction`、`datasetId`、`firstSeen`、`lastSeen` 和 `occurrences`。相同缺口在同一对象上重复出现时累加 `occurrences` 并更新 `lastSeen`。`capabilities` 列出平台内置的能力清单及各自的 `status`。
 

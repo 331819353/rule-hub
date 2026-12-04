@@ -152,7 +152,7 @@ func TestPublishedAnalysisScriptUsesAuthorizedRowsAcrossPages(t *testing.T) {
 	columns := []engine.Column{{FieldID: "r", Field: "rate", Type: "decimal"}, {FieldID: "o", Field: "org", Type: "string"}}
 	table := engine.Table{Fields: []engine.Field{{ID: "r"}, {ID: "o"}, {ID: "secret"}}}
 	cfg := engine.Config{AgentLogicRules: []engine.AgentRule{{RuleID: "rate", Enabled: true, Instruction: "收入或利润完成率≤80% 则判断该组织完成率仅**%，显示具体数值"}}}
-	native, err := compileDatasetPlan(cfg, "profit", columns, table, nil)
+	native, err := compileDatasetPlan(cfg, "profit", columns, table)
 	if err != nil || !native.needsAnalysis() {
 		t.Fatalf("expected script authoring: %v, %+v", err, native)
 	}

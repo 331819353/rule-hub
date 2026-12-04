@@ -3,13 +3,10 @@ package platform
 import (
 	"context"
 	"encoding/json"
-	"math/big"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -69,21 +66,7 @@ func (s *Server) exportRulePackage(rq *request, c *caller, ref ruleBinding, v *v
 			scripts = append(scripts, body{"datasetId": script.DatasetID, "ruleIds": script.RuleIDs, "plan": script.Plan, "planSha256": script.PlanSHA256})
 			continue
 		}
-		profile := effectBudgetProfile(rq, binding, projection)
-		testCases := make([]body, 0, 2)
-		for _, rows := range packageValidationRows(script.Grain) {
-			if rows == nil {
-				rows = []budgetScriptRow{}
-			}
-			testCases = append(testCases, body{"rows": rows, "groups": referenceBudgetFixture(rows)})
-		}
-		scripts = append(scripts, body{
-			"datasetId": script.DatasetID, "inputDatasetId": rulePreviewScope(cfg, script.DatasetID), "grain": script.Grain,
-			"source": script.Source, "sha256": script.SHA256, "ruleIds": script.RuleIDs, "views": script.Views, "gapColors": script.GapColors,
-			"inputColumns": body{"period": profile.period, "channel": profile.channel, "actualCents": profile.actual,
-				"budgetCents": profile.budget, "through": profile.through},
-			"testCases": testCases, "plan": script.Plan, "planSha256": script.PlanSHA256,
-		})
+		// Legacy budget-template scripts cannot be exported; they must be republished.
 	}
 	if len(scripts) == 0 {
 		return nil, nil
@@ -197,9 +180,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	rq = &resultRequest
 	sourceRows := 0
 	sections := []body{}
-	budgetSections := []body{}
 	var sectionInputs [][]conclusionDatasetInput
-	var authoredBudget bool
 	tableSkills := []string{}
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
 	proofs := []resultDatasetProof{}
@@ -232,7 +213,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "已发布规则包须覆盖章节的所有数据集", ""), entry.Code, true)
 		}
 		results := []body{}
-		budgetResults := []body{}
 		combined := map[string]*combinedGroup{}
 		var unitInputs []conclusionDatasetInput
 		for datasetIndex, dataset := range datasets {
@@ -241,6 +221,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			script := rule.RulePackage.script(dataset.DatasetID)
 			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
+			if script == nil && rule.RulePackage.legacyBudget() || script != nil && script.legacyBudget() {
+				return nil, sectionError(republishRequired(), entry.Code, true)
+			}
 			if i < 0 || script == nil {
 				return nil, sectionError(issue(409, "RULE_PACKAGE_UNAVAILABLE", "数据集缺少已发布脚本或公开字段", ""), entry.Code, true)
 			}
@@ -278,22 +261,14 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 					}
 				}
 			}
-			if script.Plan.isTablePlan() || script.Plan.isAnalysis() {
-				if !slices.Contains(tableSkills, script.Plan.Contract) {
-					tableSkills = append(tableSkills, script.Plan.Contract)
-				}
-			} else {
-				authoredBudget = authoredBudget || script.Specification != nil
-				budgetResults = append(budgetResults, result)
+			if !slices.Contains(tableSkills, script.Plan.Contract) {
+				tableSkills = append(tableSkills, script.Plan.Contract)
 			}
 		}
 		unitInputs = appendJointResults(unitInputs, combined)
 		sectionInputs = append(sectionInputs, unitInputs)
 		if len(results) == 0 {
 			return nil, missing()
-		}
-		if len(budgetResults) > 0 {
-			budgetSections = append(budgetSections, body{"sectionCode": entry.Code, "title": entry.Title, "datasets": budgetResults})
 		}
 		section := body{"sectionCode": entry.Code, "title": entry.Title, "sceneCode": entry.Scene, "ruleVersion": rule.Version,
 			"contract": rule.RulePackage.Contract, "datasets": results}
@@ -306,67 +281,34 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, missing()
 	}
 	skills := tableSkills
-	if len(budgetSections) > 0 {
-		skills = append(skills, cfg.DataSkill)
-	}
 	var report *topicConclusionReport
 	var reportErr error
 	var fallback body
-	switch output {
-	case outputData:
-		if err := s.applyBudgetDataSkill(ctx, design, cfg.DataSkill, budgetSections); err != nil {
-			if !recoverableBudgetPresentationFailure(err) {
-				return nil, err
-			}
-			for _, section := range sections {
-				for _, dataset := range section["datasets"].([]body) {
-					if groups, pending := dataset["groups"].([]dbconnection.BudgetAggregate); pending {
-						renderBudgetData(dataset, groups, budgetDataPlan{})
-					}
-				}
-			}
-			fallback = body{"mode": "default-layout", "message": "已按默认顺序展示核对后的数据。"}
+	if output == outputConclusions {
+		// Each unit writes its own conclusion; the topic conclusion is then
+		// written from the topic design and those unit conclusions.
+		units := make([]topicUnitConclusion, len(sectionInputs))
+		for i, inputs := range sectionInputs {
+			units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
+				Status: unitStatusFor(inputs, true), design: inputs[0].Design, inputs: inputs}
 		}
-	case outputConclusions:
-		var unitErr error
-		if len(tableSkills) == 0 && !authoredBudget {
-			report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, budgetSections)
-		} else {
-			unitErr = s.applyBudgetConclusionSkill(ctx, serviceSkillDesign{Units: design.Units}, cfg.ConclusionSkill, budgetSections)
-			// Each unit writes its own conclusion; the topic conclusion is then
-			// written from the topic design and those unit conclusions.
-			units := make([]topicUnitConclusion, len(sectionInputs))
-			for i, inputs := range sectionInputs {
-				units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
-					Status: unitStatusFor(inputs, true), design: inputs[0].Design, inputs: inputs}
+		reportErr = s.writeUnitConclusions(ctx, units)
+		for i, unit := range units {
+			if unit.Report != nil {
+				sections[i]["unitConclusion"] = unit.Report
 			}
-			reportErr = s.writeUnitConclusions(ctx, units)
-			for i, unit := range units {
-				if unit.Report != nil {
-					sections[i]["unitConclusion"] = unit.Report
-				}
-				if unit.Status != unitStatusComplete {
-					sections[i]["unitConclusionStatus"] = unit.Status
-				}
-			}
-			if reportErr == nil {
-				report, reportErr = s.synthesizeTopicFromUnits(ctx, topic.Name, design.TopicDesign, units)
-			}
-			if reportErr != nil && !recoverableBudgetPresentationFailure(reportErr) {
-				return nil, reportErr
-			}
-			if report != nil {
-				skills = append(skills, "processed-conclusion")
+			if unit.Status != unitStatusComplete {
+				sections[i]["unitConclusionStatus"] = unit.Status
 			}
 		}
-		if unitErr != nil {
-			if !recoverableBudgetPresentationFailure(unitErr) {
-				return nil, unitErr
-			}
-			fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元摘要。"}
+		if reportErr == nil {
+			report, reportErr = s.synthesizeTopicFromUnits(ctx, topic.Name, design.TopicDesign, units)
 		}
-		if len(budgetSections) > 0 {
-			skills = append(skills, cfg.ConclusionSkill)
+		if reportErr != nil && !recoverableConclusionFailure(reportErr) {
+			return nil, reportErr
+		}
+		if report != nil {
+			skills = append(skills, "processed-conclusion")
 		}
 	}
 	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
@@ -379,11 +321,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	result := data.response(v.Version, topicVersion.Version, topicCode, output)
 	if reportErr != nil {
 		result["topicConclusionStatus"] = "unavailable"
-		if len(tableSkills) > 0 || authoredBudget {
-			fallback = body{"mode": "processed-data", "message": "数据集已完成加工，综合结论暂未生成。"}
-		} else {
-			fallback = body{"mode": "verified-summary", "message": "已提供核对后的单元结论。"}
-		}
+		fallback = body{"mode": "processed-data", "message": "数据集已完成加工，综合结论暂未生成。"}
 	}
 	if fallback != nil {
 		result["fallback"] = fallback
@@ -468,84 +406,6 @@ func (script publishedRuleScript) completeRowOutput(scan datasetScan, name strin
 	return dataset, sourceRows, nil
 }
 
-func (s *Server) completeBudgetOutput(rq *request, scan datasetScan, sample effectSample, script publishedRuleScript, inputID string) (body, int, error) {
-	totals := budgetTotals{}
-	sourceRows, keptRows := 0, 0
-	err := scan(func(page engine.Result) error {
-		sourceRows += page.Examined
-		if script.Plan != nil {
-			var err error
-			page.Rows, err = script.Plan.filterBudgetRows(page.Rows)
-			if err != nil {
-				return err
-			}
-		}
-		if len(page.Rows) == 0 {
-			return nil
-		}
-		sample.Result = page
-		n, err := s.verifyPublishedBudgetBatch(rq, sample, script, inputID, totals)
-		keptRows += n
-		return err
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	verification := "oracle_verified"
-	if keptRows == 0 {
-		sample.Result = engine.Result{}
-		if _, err := s.verifyPublishedBudgetBatch(rq, sample, script, inputID, totals); err != nil {
-			return nil, 0, err
-		}
-		verification = "no_data"
-	}
-	groups := totals.groups()
-	return body{"datasetId": script.DatasetID, "name": sample.name, "grain": script.Grain, "sourceRowCount": sourceRows,
-		"resultRowCount": keptRows, "droppedRowCount": sourceRows - keptRows, "planSha256": script.PlanSHA256,
-		"scriptSha256": script.SHA256, "verification": verification, "groups": groups, "views": script.Views,
-		"gapColors": script.GapColors, "conclusions": budgetConclusions(groups, script.Views)}, sourceRows, nil
-}
-
-func budgetConclusions(groups []dbconnection.BudgetAggregate, views []string) []body {
-	out := []body{}
-	worst := map[string]*big.Int{}
-	for _, group := range groups {
-		if group.Period == "" {
-			status := "met"
-			if strings.HasPrefix(group.Gap, "-") {
-				status = "below"
-			}
-			out = append(out, body{"kind": "budgetStatus", "status": status, "evidence": group})
-		}
-		if group.Channel != "" && slices.Contains(views, "largestGaps") {
-			gap, _ := new(big.Int).SetString(group.Gap, 10)
-			if gap.Sign() < 0 && (worst[group.Period] == nil || gap.Cmp(worst[group.Period]) < 0) {
-				worst[group.Period] = gap
-			}
-		}
-	}
-	previous := map[string]dbconnection.BudgetAggregate{}
-	for _, group := range groups {
-		if group.Channel == "" {
-			continue
-		}
-		if gap := worst[group.Period]; gap != nil && group.Gap == gap.String() {
-			out = append(out, body{"kind": "largestBudgetGap", "evidence": group})
-		}
-		if !slices.Contains(views, "trend") || group.Attainment == nil {
-			continue
-		}
-		if last, ok := previous[group.Channel]; ok {
-			oldRate, _ := new(big.Int).SetString(*last.Attainment, 10)
-			newRate, _ := new(big.Int).SetString(*group.Attainment, 10)
-			direction := map[int]string{-1: "down", 0: "flat", 1: "up"}[newRate.Cmp(oldRate)]
-			out = append(out, body{"kind": "attainmentTrend", "direction": direction, "evidence": []dbconnection.BudgetAggregate{last, group}})
-		}
-		previous[group.Channel] = group
-	}
-	return out
-}
-
 // recheckRuleResultAccess reloads credentials, grants and releases before
 // delivery. A cache hit proves its source scope using the bindings in the cache key.
 func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, serviceCode string, serviceVersion int, tokenDigest string,
@@ -604,7 +464,7 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ser
 	for _, proof := range proofs {
 		binding, found := s.resolveTable(latest, proof.tableID)
 		access, granted := current.Data[proof.tableID]
-		if !found || binding.Disabled || !granted || budgetEffectScope(rq, binding, access, &budgetProfile{}) != proof.scope {
+		if !found || binding.Disabled || !granted || sourceEffectScope(rq, binding, access) != proof.scope {
 			return denied()
 		}
 	}

@@ -45,8 +45,7 @@ type piAgentClient struct {
 	endpoint        string
 	token           string
 	http            http.Client
-	budgetScripts   budgetScriptCache
-	analysisScripts budgetScriptCache
+	analysisScripts scriptCache
 }
 
 func (s *Server) ConfigurePiAgent(endpoint, token string) error {
@@ -93,7 +92,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
 	budget := piCallBudget
-	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-conclusion", "topic-synthesis", "generate-analysis", "generate-package", "repair-analysis", "processed-conclusion"}, operation) {
+	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "generate-analysis", "repair-analysis", "processed-conclusion"}, operation) {
 		// Drafting, repairing evidence references, and reviewing the final
 		// report share the remaining budget of the enclosing preview or query.
 		budget = piTopicReportBudget
@@ -144,9 +143,6 @@ func piValidationFeedback(operation string, err error) string {
 	if !errors.As(err, &failure) {
 		return ""
 	}
-	if operation == "calculate" && failure.Code == "CALCULATION_MISMATCH" {
-		return "calculation_mismatch"
-	}
 	if failure.Code != "INVALID_PI_OUTPUT" {
 		return ""
 	}
@@ -157,18 +153,10 @@ func piValidationFeedback(operation string, err error) string {
 		return "data_rule_bindings"
 	case "preview", "topic-preview":
 		return "preview_contract"
-	case "conclusions":
-		return "conclusion_evidence"
-	case "data-layout":
-		return "data_layout_contract"
-	case "topic-conclusion":
-		return "topic_evidence"
 	case "topic-synthesis":
 		return "topic_synthesis"
 	case "processed-conclusion":
 		return "processed_evidence"
-	case "calculate":
-		return "calculation_contract"
 	default:
 		return ""
 	}
@@ -354,11 +342,10 @@ type processingFallback struct {
 }
 
 type ruleAgentPreview struct {
-	Title        string                `json:"title"`
-	HTML         string                `json:"html"`
-	SampleRows   []int                 `json:"sampleRows"`
-	Notes        []string              `json:"notes"`
-	Verification *verifiedBudgetEffect `json:"verification,omitempty"`
+	Title      string   `json:"title"`
+	HTML       string   `json:"html"`
+	SampleRows []int    `json:"sampleRows"`
+	Notes      []string `json:"notes"`
 }
 
 func (preview *ruleAgentPreview) validate(sampleCount int) bool {

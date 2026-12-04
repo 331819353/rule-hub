@@ -37,7 +37,7 @@ func TestDraftRowPreviewUsesOneBoundedEvaluationForDataAndConclusions(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan, err := compileDatasetPlan(cfg, "", result.Columns, table, nil)
+			plan, err := compileDatasetPlan(cfg, "", result.Columns, table)
 			if err != nil {
 				t.Fatal(err)
 			}

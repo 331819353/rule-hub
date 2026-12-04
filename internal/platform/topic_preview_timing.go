@@ -19,16 +19,9 @@ type previewOperationTiming struct {
 type topicPreviewTiming struct {
 	query, oracle, processing time.Duration
 	firstData                 time.Duration
-	datasets, rows, verified  int
+	datasets, rows            int
 	mu                        sync.Mutex
 	pi                        map[string]previewOperationTiming
-	budgetScriptCacheStatus   string
-}
-
-func (timing *topicPreviewTiming) recordBudgetScriptCache(status string) {
-	timing.mu.Lock()
-	defer timing.mu.Unlock()
-	timing.budgetScriptCacheStatus = status
 }
 
 func (timing *topicPreviewTiming) recordPi(operation string, elapsed time.Duration) {
@@ -47,10 +40,7 @@ func (timing *topicPreviewTiming) report(ctx context.Context, headers http.Heade
 	total := time.Since(started)
 	metrics := []slog.Attr{
 		slog.String("request_id", requestID), slog.Int("datasets", timing.datasets),
-		slog.Int("sample_rows", timing.rows), slog.Int("verified_datasets", timing.verified),
-	}
-	if timing.budgetScriptCacheStatus != "" {
-		metrics = append(metrics, slog.String("budget_script_cache", timing.budgetScriptCacheStatus))
+		slog.Int("sample_rows", timing.rows),
 	}
 	add := func(name string, elapsed time.Duration) {
 		ms := float64(elapsed) / float64(time.Millisecond)
@@ -66,7 +56,7 @@ func (timing *topicPreviewTiming) report(ctx context.Context, headers http.Heade
 	if timing.firstData > 0 {
 		add("data-ready", timing.firstData)
 	}
-	for _, name := range []string{"calculate", "conclusions", "topic-conclusion", "topic-preview"} {
+	for _, name := range []string{"processed-conclusion", "topic-synthesis", "generate-analysis"} {
 		if measurement, ok := timing.pi[name]; ok {
 			add("pi-"+name, measurement.elapsed)
 			metrics = append(metrics, slog.Int("pi-"+name+"_attempts", measurement.attempts))

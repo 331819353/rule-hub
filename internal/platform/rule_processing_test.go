@@ -133,7 +133,7 @@ func TestNamedCalculationsAndPartitionWindows(t *testing.T) {
 	}
 	for _, bad := range []string{"ratio = amount / missing", "ratio = ratio + amount", "ratio = MOVING_AVG(amount,0,id)"} {
 		cfg := engine.Config{AgentLogicRules: []engine.AgentRule{{Instruction: bad, Enabled: true}}}
-		if _, err := compileDatasetPlan(cfg, "orders", columns, engine.Table{}, nil); err == nil || asProblem(err).Details["reason"] != "INVALID_CALCULATION_RULE" {
+		if _, err := compileDatasetPlan(cfg, "orders", columns, engine.Table{}); err == nil || asProblem(err).Details["reason"] != "INVALID_CALCULATION_RULE" {
 			t.Fatal(bad, err)
 		}
 	}
@@ -221,7 +221,7 @@ func TestExplicitCrossDatasetPreviewAndFinalization(t *testing.T) {
 		return table
 	}
 	spec := func(id string, columns []engine.Column) *datasetExecutionPlan {
-		p, err := compileDatasetPlan(cfg, id, columns, tableFor(id, columns), nil)
+		p, err := compileDatasetPlan(cfg, id, columns, tableFor(id, columns))
 		if err != nil || p.acrossRule() != "cross" {
 			t.Fatal(p, err)
 		}

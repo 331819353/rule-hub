@@ -5,9 +5,8 @@ export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | '
 
 export function ConclusionText({ text, parts }: { text: string; parts?: ConclusionPart[] }) {
   if (!parts?.length || parts.map(part => part.text).join('') !== text) return text
-  return parts.map((part, index) => part.tone === 'met' || part.tone === 'below'
-    ? <span key={index} className={'budget-' + part.tone}>{part.text}</span>
-    : part.tone ? <span key={index} className={'report-' + part.tone}>{part.text}</span> : part.text)
+  return parts.map((part, index) => part.tone
+    ? <span key={index} className={'report-' + part.tone}>{part.text}</span> : part.text)
 }
 
 type TopicConclusionSection = {

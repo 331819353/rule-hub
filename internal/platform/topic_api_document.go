@@ -294,7 +294,7 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 	op := topicAPIOperation{Method: "POST", Parameters: topicDocumentParameters(cfg, topic), Constraints: cfg.Constraints,
 		ParameterEndpoint: path + "/data/parameters"}
 	verified := cfg.hasVerifiedOutput()
-	hasRowPlan, hasGroupPlan, hasBudget, hasAnalysis := false, false, false, false
+	hasRowPlan, hasGroupPlan, hasAnalysis := false, false, false
 	switch {
 	case kind == "conclusion-services":
 		op.Title, op.Path = "分析结论", path+"/conclusions"
@@ -351,8 +351,6 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 					hasGroupPlan = true
 				} else if script.Plan != nil && script.Plan.Contract == rowPlanContract {
 					hasRowPlan = true
-				} else {
-					hasBudget = true
 				}
 				section.Datasets = append(section.Datasets, topicAPIDataset{dataset.DatasetID, effectDatasetName(dataset, binding.Table.Name, i), script.Grain})
 			}
@@ -379,11 +377,12 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 		})
 		op.Sections = append(op.Sections, section)
 	}
-	if hasBudget {
-		op.Fields = append(op.Fields, topicVerifiedAPIFields(kind)...)
-	}
 	if kind == "conclusion-services" && (hasAnalysis || hasRowPlan || hasGroupPlan) {
-		op.Fields = append(op.Fields, topicAPIField{"sections[].unitConclusion / topicConclusion", "object", "依据所选数据集的加工记录综合分析，含 sections、styledText 和 evidence；每条通用证据含 datasetId、row、data"})
+		op.Fields = append(op.Fields,
+			topicAPIField{"sections[].unitConclusion", "object", "单元依据其设计、规则和所选数据集的加工记录生成的结论，含 sections、styledText 和 evidence；每条证据含 datasetId、row、data"},
+			topicAPIField{"sections[].unitConclusionStatus", "string", "单元数据不完整时返回 partial、missing 或 failed"},
+			topicAPIField{"topicConclusion", "object", "依据主题设计思路和各单元结论综合的主题结论，evidence 为所引用的单元证据"},
+			topicAPIField{"topicConclusionStatus", "string", "主题结论不可用时返回 unavailable"})
 	}
 	if hasAnalysis {
 		prefix := "sections[].datasets[]."
@@ -420,37 +419,4 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 		op.Fields = append(op.Fields, topicAPIField{prefix + record + field, "object", "该行获准公开的字段和派生值"})
 	}
 	return op, nil
-}
-
-func topicVerifiedAPIFields(kind string) []topicAPIField {
-	const dataset = "sections[].datasets[]."
-	fields := []topicAPIField{
-		{"outputType / skills[]", "string / array", "输出类型和处理 Skill 标识"},
-		{"complete / sourceRowCount", "boolean / integer", "完整校验状态和来源行数"},
-		{"sections[].ruleVersion / analysisUnitVersion", "integer", "规则和分析单元版本"},
-		{"sections[].contract", "string", "校验包协议"},
-		{dataset + "datasetId / name / grain", "string", "数据集标识、显示名称和日/月粒度"},
-		{dataset + "sourceRowCount", "integer", "该数据集的来源行数"},
-		{dataset + "scriptSha256 / verification", "string", "脚本摘要和复算状态（oracle_verified 或 no_data）"},
-		{dataset + "views[] / gapColors", "array / boolean", "显示视图和是否标色"},
-	}
-	prefix := dataset + "records[]."
-	if kind == "conclusion-services" {
-		fields = append(fields,
-			topicAPIField{dataset + "conclusions[]", "array", "单元结论，含 kind、summary 和 evidence"},
-			topicAPIField{dataset + "conclusions[].evidence", "object | array", "单条复算记录，趋势结论提供两条记录"},
-			topicAPIField{"topicConclusion", "object", "可选的主题结论，含 title、sections 和 evidence"},
-			topicAPIField{"topicConclusionStatus", "string", "主题结论不可用时返回 unavailable"})
-		prefix = dataset + "conclusions[].evidence."
-	} else {
-		fields = append(fields, topicAPIField{dataset + "records[]", "array", "经复算和数据 Skill 整理的记录"},
-			topicAPIField{dataset + "units", "object", "金额和达成率的计量单位"})
-	}
-	return append(fields,
-		topicAPIField{prefix + "level", "string", "total、period 或 channel"},
-		topicAPIField{prefix + "period / channel", "string", "统计期间和渠道，汇总层级可为空字符串"},
-		topicAPIField{prefix + "sourceRowCount", "integer", "该分组的来源行数"},
-		topicAPIField{prefix + "netRevenue / budgetRevenue / budgetGap", "string", "净收入、预算收入和预算差额，均为十进制字符串"},
-		topicAPIField{prefix + "attainmentRate", "string | null", "达成率百分数，预算为零时为 null"},
-		topicAPIField{prefix + "dataThrough", "string", "数据截止日期，缺省为空字符串"})
 }

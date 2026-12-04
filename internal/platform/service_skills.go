@@ -1,203 +1,110 @@
 package platform
 
 import (
-	"context"
-	_ "embed"
-	"strconv"
+	"slices"
 	"strings"
-
-	"rulehub/internal/dbconnection"
 )
 
+// Output skills pinned on data and conclusion services. Both use the generic
+// pipeline: each dataset is processed by its Pi-authored script, each unit
+// writes its conclusion and the topic conclusion is synthesized from those.
 const (
-	budgetDataSkillID       = "oracle-budget-data@1"
-	budgetConclusionSkillID = "oracle-budget-conclusions@1"
+	processedDataSkillID        = "processed-data@1"
+	processedConclusionsSkillID = "processed-conclusions@1"
 )
+
+// Services saved before the Oracle budget template was removed keep these ids.
+// They are read as the generic skills of the same output type.
+var legacyOutputSkills = map[string]string{
+	"oracle-budget-data@1":        processedDataSkillID,
+	"oracle-budget-conclusions@1": processedConclusionsSkillID,
+}
 
 var serviceSkills = []body{
-	{"id": budgetDataSkillID, "name": "预实差数据处理", "version": 1, "outputType": outputData},
-	{"id": budgetConclusionSkillID, "name": "经营预实差结论", "version": 1, "outputType": outputConclusions},
+	{"id": processedDataSkillID, "name": "加工数据", "version": 1, "outputType": outputData},
+	{"id": processedConclusionsSkillID, "name": "单元与主题结论", "version": 1, "outputType": outputConclusions},
 }
 
-//go:embed service_skills/budget-conclusions-v1.md
-var budgetConclusionInstructions string
+// normalizeOutputSkills maps legacy skill ids to their generic replacement so
+// stored service configurations stay valid.
+func (cfg *serviceConfig) normalizeOutputSkills() {
+	if id, ok := legacyOutputSkills[cfg.DataSkill]; ok {
+		cfg.DataSkill = id
+	}
+	if id, ok := legacyOutputSkills[cfg.ConclusionSkill]; ok {
+		cfg.ConclusionSkill = id
+	}
+}
 
+// pinOutputSkills records the skills a service uses when it is saved, so a
+// later skill version never changes an existing service silently.
 func (cfg *serviceConfig) pinOutputSkills(kind string) {
+	cfg.normalizeOutputSkills()
 	if cfg.DataSkill == "" {
-		cfg.DataSkill = budgetDataSkillID
+		cfg.DataSkill = processedDataSkillID
 	}
 	if kind == "conclusion-services" && cfg.ConclusionSkill == "" {
-		cfg.ConclusionSkill = budgetConclusionSkillID
+		cfg.ConclusionSkill = processedConclusionsSkillID
 	}
 }
 
+// validateOutputSkills accepts the generic skills and their legacy ids.
 func (cfg serviceConfig) validateOutputSkills(kind string) error {
-	if cfg.DataSkill != "" && (cfg.DataSkill != budgetDataSkillID || kind == "rule-services") {
+	cfg.normalizeOutputSkills()
+	if cfg.DataSkill != "" && (cfg.DataSkill != processedDataSkillID || kind == "rule-services") {
 		return badConfig("/config/dataSkill", "请选择可用的数据处理 Skill 版本")
 	}
-	if cfg.ConclusionSkill != "" && (cfg.ConclusionSkill != budgetConclusionSkillID || kind != "conclusion-services") {
+	if cfg.ConclusionSkill != "" && (cfg.ConclusionSkill != processedConclusionsSkillID || kind != "conclusion-services") {
 		return badConfig("/config/conclusionSkill", "请选择可用的结论 Skill 版本")
 	}
 	return nil
 }
 
-func scaledBudgetValue(value string) string {
-	if value == "" {
-		return ""
-	}
-	sign := ""
-	if strings.HasPrefix(value, "-") {
-		sign = "-"
-		value = value[1:]
-	}
-	if len(value) < 3 {
-		value = strings.Repeat("0", 3-len(value)) + value
-	}
-	at := len(value) - 2
-	return sign + value[:at] + "." + value[at:]
+// serviceUnitDesign is one unit's published design as used by conclusions.
+type serviceUnitDesign struct {
+	SectionCode string `json:"sectionCode"`
+	Title       string `json:"title"`
+	Version     int    `json:"analysisUnitVersion"`
+	Design      string `json:"analysisUnitDesign"`
 }
 
-func budgetDataRecord(group dbconnection.BudgetAggregate) body {
-	var rate any
-	if group.Attainment != nil {
-		rate = scaledBudgetValue(*group.Attainment)
-	}
-	return body{"level": budgetRecordLevel(group), "period": group.Period, "channel": group.Channel, "sourceRowCount": group.Rows,
-		"netRevenue": scaledBudgetValue(group.Actual), "budgetRevenue": scaledBudgetValue(group.Budget),
-		"budgetGap": scaledBudgetValue(group.Gap), "attainmentRate": rate, "dataThrough": group.Through}
+// serviceSkillDesign carries the topic design and every unit's design.
+type serviceSkillDesign struct {
+	TopicDesign string              `json:"topicDesign"`
+	Units       []serviceUnitDesign `json:"units"`
 }
 
-type conclusionCandidate struct {
-	ID      string `json:"id"`
-	Kind    string `json:"kind"`
-	Summary string `json:"summary"`
-}
-
-type conclusionDataset struct {
-	ID         string                `json:"datasetId"`
-	Name       string                `json:"name"`
-	Section    string                `json:"sectionCode"`
-	Candidates []conclusionCandidate `json:"candidates"`
-	output     body
-	evidence   map[string]body
-}
-
-func buildConclusionInputs(sections []body, design serviceSkillDesign) []conclusionDataset {
-	var inputs []conclusionDataset
-	for _, section := range sections {
-		code, _ := section["sectionCode"].(string)
-		for _, dataset := range section["datasets"].([]body) {
-			observations := dataset["conclusions"].([]body)
-			if design.hasDesignFor(code) {
-				observations = skillConclusionObservations(dataset["groups"].([]dbconnection.BudgetAggregate))
-			}
-			delete(dataset, "groups")
-			dataset["conclusions"] = []body{}
-			if len(observations) == 0 {
-				continue
-			}
-			input := conclusionDataset{ID: strconv.Itoa(len(inputs) + 1), Name: dataset["name"].(string), Section: code,
-				output: dataset, evidence: map[string]body{}}
-			selected := observations
-			if !design.hasDesignFor(code) && len(observations) > 13 {
-				selected = append([]body{observations[0]}, observations[len(observations)-12:]...)
-			}
-			for i, observation := range selected {
-				id := input.ID + "-" + strconv.Itoa(i+1)
-				kind := observation["kind"].(string)
-				colored, _ := dataset["gapColors"].(bool)
-				item := budgetObservation(observation, colored)
-				summary := item["summary"].(string)
-				input.Candidates = append(input.Candidates, conclusionCandidate{id, kind, summary})
-				input.evidence[id] = item
-			}
-			inputs = append(inputs, input)
-		}
-	}
-	return inputs
-}
-
-func skillConclusionObservations(groups []dbconnection.BudgetAggregate) []body {
-	observations := budgetConclusions(groups, budgetViews)
-	if len(observations) == 0 {
-		return observations
-	}
-	// Give each kind of supporting evidence its own window.
-	recent := map[string][]body{"largestBudgetGap": {}, "attainmentTrend": {}}
-	for _, item := range observations[1:] {
-		kind := item["kind"].(string)
-		recent[kind] = append(recent[kind], item)
-	}
-	selected := []body{observations[0]}
-	for _, kind := range []string{"largestBudgetGap", "attainmentTrend"} {
-		items := recent[kind]
-		selected = append(selected, items[max(0, len(items)-12):]...)
-	}
-	periods := []dbconnection.BudgetAggregate{}
-	for _, group := range groups {
-		if group.Period != "" && group.Channel == "" {
-			periods = append(periods, group)
-		}
-	}
-	if len(periods) > 1 {
-		for _, group := range periods[max(0, len(periods)-12):] {
-			selected = append(selected, body{"kind": "periodBudgetStatus", "evidence": group})
-		}
-	}
-	return selected
-}
-
-func selectPackageConclusions(inputs []conclusionDataset, selected []string) bool {
-	if selected == nil || len(selected) > len(inputs)*3 {
-		return false
-	}
-	owners := map[string]conclusionDataset{}
-	conclusions := map[string][]body{}
-	for _, input := range inputs {
-		conclusions[input.ID] = []body{input.evidence[input.Candidates[0].ID]}
-		for _, candidate := range input.Candidates {
-			owners[candidate.ID] = input
-		}
-	}
-	seen := map[string]bool{}
-	for _, id := range selected {
-		input, known := owners[id]
-		if !known || seen[id] {
-			return false
-		}
-		seen[id] = true
-		if id == input.Candidates[0].ID {
-			continue
-		}
-		if len(conclusions[input.ID]) >= 3 {
-			return false
-		}
-		conclusions[input.ID] = append(conclusions[input.ID], input.evidence[id])
-	}
-	for _, input := range inputs {
-		input.output["conclusions"] = conclusions[input.ID]
-	}
-	return true
-}
-
-func (s *Server) applyBudgetConclusionSkill(ctx context.Context, design serviceSkillDesign, skill string, sections []body) error {
-	inputs := buildConclusionInputs(sections, design)
-	if len(inputs) == 0 {
-		return nil
-	}
-	// Install the verified totals before requesting any optional evidence.
-	selectPackageConclusions(inputs, []string{})
-	if s.piAgent == nil {
-		return issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用结论服务", "")
-	}
-	var result struct {
-		EvidenceIDs []string `json:"evidenceIds"`
-	}
-	request := body{"skill": skill, "instructions": budgetConclusionInstructions, "design": design, "datasets": inputs}
-	return s.piAgent.run(ctx, "conclusions", request, &result, func() error {
-		if !selectPackageConclusions(inputs, result.EvidenceIDs) {
-			return invalidPiOutput()
-		}
-		return nil
+// hasDesignFor reports whether a section has any design to write against.
+func (design serviceSkillDesign) hasDesignFor(section string) bool {
+	return strings.TrimSpace(design.TopicDesign) != "" || slices.ContainsFunc(design.Units, func(unit serviceUnitDesign) bool {
+		return unit.SectionCode == section && strings.TrimSpace(unit.Design) != ""
 	})
+}
+
+// conclusionPart is one styled run of conclusion text. Text remains available
+// for plain-text consumers; rich clients render the tone.
+type conclusionPart struct {
+	Text       string `json:"text"`
+	Tone       string `json:"tone,omitempty"`
+	EvidenceID string `json:"evidenceId,omitempty"`
+	Field      string `json:"field,omitempty"`
+}
+
+// partsText joins the plain text of styled runs.
+func partsText(parts []conclusionPart) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+// hasStyledText reports whether any run carries a tone.
+func hasStyledText(parts []conclusionPart) bool {
+	for _, p := range parts {
+		if p.Tone != "" {
+			return true
+		}
+	}
+	return false
 }

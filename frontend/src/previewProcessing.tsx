@@ -1,7 +1,7 @@
 import { APIError } from './api'
 import { Guidance, IssueList } from './ui'
 
-export type PreviewFallback = { mode: 'sample-only' | 'oracle-only' }
+export type PreviewFallback = { mode: 'sample-only' }
 
 export function previewConnectionInterrupted(error: unknown) {
   if (error instanceof TypeError) return true

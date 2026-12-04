@@ -7,17 +7,13 @@ import (
 )
 
 // topicDatasetArtifact holds one completed preview and its joint-group operands.
-// Raw Oracle rows stay in the query that verified the groups.
 type topicDatasetArtifact struct {
 	Data        topicPreviewSample        `json:"data"`
-	Budget      *verifiedBudgetDataset    `json:"budget,omitempty"`
-	ScriptHash  string                    `json:"scriptHash,omitempty"`
 	Summary     *ruleAgentPreview         `json:"summary,omitempty"`
 	Group       *previewGroupContribution `json:"group,omitempty"`
 	SourceRows  int                       `json:"sourceRows"`
 	Truncated   bool                      `json:"truncated"`
 	ScanLimited bool                      `json:"scanLimited"`
-	OracleOnly  bool                      `json:"oracleOnly,omitempty"`
 	Authored    bool                      `json:"authored,omitempty"`
 }
 
@@ -31,7 +27,7 @@ func (s *Server) topicDatasetArtifact(rq *request, started time.Time, topic topi
 	if !found || binding.Disabled || !ok || access.Revoked {
 		return topicDatasetArtifact{}, effectSample{}, denied()
 	}
-	proof := effectSample{table: binding.Table, access: access, sourceScope: budgetEffectScope(rq, binding, access, &budgetProfile{})}
+	proof := effectSample{table: binding.Table, access: access, sourceScope: sourceEffectScope(rq, binding, access)}
 	slot := s.processedSlot(rq, started, "topic-sample", rq.account.user, topic, unit, v.Version, v.Config, v.RulePackage, ds.DatasetID,
 		params, limit, s.previewGrantScope(rq, []engine.Dataset{ds}))
 	out, status, err := reuseProcessed(rq.r.Context(), slot, func() (topicDatasetArtifact, error) {
@@ -50,11 +46,7 @@ func (s *Server) topicDatasetArtifact(rq *request, started time.Time, topic topi
 			return out, err
 		}
 		if sample.analysis != nil && sample.plannedPreview == nil {
-			budget, err := s.previewBudgetInput(rq, sample)
-			if err != nil {
-				return out, err
-			}
-			if err := s.runSampleAuthor(rq.r.Context(), &sample, rq.tenant.ID+"/"+sample.scope, budget); err != nil {
+			if err := s.runSampleAuthor(rq.r.Context(), &sample, rq.tenant.ID+"/"+sample.scope); err != nil {
 				return out, err
 			}
 		}
@@ -62,36 +54,9 @@ func (s *Server) topicDatasetArtifact(rq *request, started time.Time, topic topi
 		out.Truncated, out.ScanLimited = sample.Truncated, sample.ScanLimited
 		out.Summary, out.Group = sample.plannedPreview, sample.contribution
 		out.Authored = sample.analysis != nil && (sample.analysis.DataOnly || sample.analysis.Specification != nil)
-		if out.Summary != nil && out.Summary.Verification != nil {
-			out.Budget = &out.Summary.Verification.Datasets[0]
-			out.ScriptHash = out.Summary.Verification.ScriptSHA256
-			sample.Rows = nil
-		}
-		if sample.plannedPreview == nil && len(sample.Rows) > 0 {
-			rule := effectRule(publishedEffectRules(cfg), id)
-			budget, err := s.prepareBudgetScript(rq, sample, id, unit.Title, rule)
-			if err != nil {
-				return out, err
-			}
-			if budget != nil {
-				budget.Design, budget.topicSection = unitDesign, unit.Code
-				budgets := []*budgetScriptDataset{budget}
-				preview, err := s.runVerifiedEffect(rq.r.Context(), topic.Name, unitDesign, budgets, slot.key)
-				if err != nil {
-					if !recoverablePiFailure(err) {
-						return out, err
-					}
-					preview = oracleOnlyBudgetPreview(topic.Name, budgets)
-					out.OracleOnly = true
-				}
-				out.Budget = &preview.Verification.Datasets[0]
-				out.ScriptHash = preview.Verification.ScriptSHA256
-				sample.Rows = nil
-			}
-		}
 		out.Data = sample.topicData(unit, id)
 		return out, nil
-	}, func(a topicDatasetArtifact) bool { return a.Data.DatasetID != "" && !a.OracleOnly })
+	}, func(a topicDatasetArtifact) bool { return a.Data.DatasetID != "" })
 	noteDatasetCache(rq, status)
 	return out, proof, err
 }

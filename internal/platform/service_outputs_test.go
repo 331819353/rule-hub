@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +10,19 @@ import (
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
+
+// authoredScript builds a published Pi dataset script over the sales fixture fields.
+func authoredScript(dataset string, fields, rules []string) publishedRuleScript {
+	aliases := map[string]planField{"actual": {"actual", "actual", "decimal"}, "budget": {"budget", "budget", "decimal"},
+		"channel": {"channel", "channel", "string"}, "period": {"period", "date", "date"}}
+	plan := &datasetExecutionPlan{DatasetID: dataset, Contract: analysisContract}
+	for _, id := range fields {
+		plan.Fields = append(plan.Fields, aliases[id])
+	}
+	return publishedRuleScript{packageSource: packageSource{DatasetID: dataset, Source: "({rows}) => ({records: rows})"},
+		SHA256: scriptDigest("({rows}) => ({records: rows})"), Grain: "dataset", FieldIDs: fields, RuleIDs: rules,
+		Plan: plan, PlanSHA256: jsonFingerprint(plan)}
+}
 
 func TestTopicOutputsDeriveServiceScopeFromPackages(t *testing.T) {
 	table := engine.Table{ID: "sales", SourceID: "src", Fields: []engine.Field{
@@ -25,10 +37,10 @@ func TestTopicOutputsDeriveServiceScopeFromPackages(t *testing.T) {
 			{"datasetId":"copy","sourceId":"src","tableId":"sales"}],
 		"agentLogicRules":[{"ruleId":"r-one"},{"ruleId":"r-two"},{"ruleId":"r-explicit"}]
 	}`), RulePackage: &publishedRulePackage{
-		Contract: budgetPackageContract,
+		Contract: plannedPackageContract,
 		Scripts: []publishedRuleScript{
-			{packageSource: packageSource{DatasetID: "day"}, Grain: "day", FieldIDs: fields, RuleIDs: []string{"r-two", "r-one"}},
-			{packageSource: packageSource{DatasetID: "copy"}, Grain: "day", FieldIDs: fields, RuleIDs: []string{"r-one"}},
+			authoredScript("day", fields, []string{"r-two", "r-one"}),
+			authoredScript("copy", fields, []string{"r-one"}),
 		},
 	}}
 	tenant := &tenantState{
@@ -95,67 +107,6 @@ func TestTopicOutputsDeriveServiceScopeFromPackages(t *testing.T) {
 	}
 }
 
-func TestOutputSkillsUseTopicAndSectionDesign(t *testing.T) {
-	design := serviceSkillDesign{TopicDesign: "完整报告请按预算差额排序", Units: []serviceUnitDesign{
-		{SectionCode: "east", Version: 7, Design: "本单元以渠道作为首要维度"},
-	}}
-	pi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var input struct {
-			Design   serviceSkillDesign `json:"design"`
-			Datasets []struct {
-				Section string `json:"sectionCode"`
-			} `json:"datasets"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil ||
-			input.Design.TopicDesign != design.TopicDesign || !slices.Equal(input.Design.Units, design.Units) ||
-			len(input.Datasets) != 1 || input.Datasets[0].Section != "east" {
-			t.Errorf("Skill inputs lost their design or version context: %+v (%v)", input, err)
-			http.Error(w, "unexpected input", http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/internal/v1/rules/data-layout":
-			_, _ = w.Write([]byte(`{"plans":[{"datasetId":"1","firstLevel":"channel","orderBy":"largestGap","views":["channels"]}]}`))
-		case "/internal/v1/rules/conclusions":
-			_, _ = w.Write([]byte(`{"evidenceIds":["1-2"]}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer pi.Close()
-	var s Server
-	if err := s.ConfigurePiAgent(pi.URL, "test"); err != nil {
-		t.Fatal(err)
-	}
-	makeDataset := func() body {
-		return body{"name": "日报", "grain": "day", "views": []string{"overview"}, "conclusions": []body{},
-			"groups": []dbconnection.BudgetAggregate{
-				{Rows: 2, Gap: "-105"}, {Period: "2026-11-28", Rows: 2, Gap: "-105"},
-				{Period: "2026-11-28", Channel: "甲", Rows: 1, Gap: "-5"},
-				{Period: "2026-11-28", Channel: "乙", Rows: 1, Gap: "-100"},
-			}}
-	}
-	sections := func(dataset body) []body { return []body{{"sectionCode": "east", "datasets": []body{dataset}}} }
-	data := makeDataset()
-	if err := s.applyBudgetDataSkill(context.Background(), design, budgetDataSkillID, sections(data)); err != nil {
-		t.Fatal(err)
-	}
-	records := data["records"].([]body)
-	if len(records) != 4 || records[0]["channel"] != "乙" || records[0]["budgetGap"] != "-1.00" ||
-		records[1]["channel"] != "甲" || !slices.Equal(data["views"].([]string), []string{"channels"}) {
-		t.Fatalf("expected all records in the designed order and with source values, got %+v", data)
-	}
-	conclusion := makeDataset()
-	if err := s.applyBudgetConclusionSkill(context.Background(), design, budgetConclusionSkillID, sections(conclusion)); err != nil {
-		t.Fatal(err)
-	}
-	findings := conclusion["conclusions"].([]body)
-	if len(findings) != 2 || findings[1]["kind"] != "largestBudgetGap" || findings[1]["evidence"].(body)["channel"] != "乙" {
-		t.Fatalf("expected the chosen evidence derived from verified groups, got %+v", findings)
-	}
-}
-
 func TestSplitOutputServicesKeepsSubscriptionsIndependent(t *testing.T) {
 	raw := json.RawMessage(`{"name":"华东数据与结论","topicCode":"budget","topicVersion":1,"sections":[{"sectionCode":"east","datasets":[{"datasetId":"day","publicFieldIds":["amount"]}]}]}`)
 	n := 1
@@ -168,7 +119,7 @@ func TestSplitOutputServicesKeepsSubscriptionsIndependent(t *testing.T) {
 	}
 	conclusion := tenant.Resources["conclusion-services"]["sample"]
 	cfg, err := configDecode[serviceConfig](conclusion.Config)
-	if err != nil || cfg.ConclusionSkill != budgetConclusionSkillID || cfg.Name != "华东结论" ||
+	if err != nil || cfg.ConclusionSkill != processedConclusionsSkillID || cfg.Name != "华东结论" ||
 		nameOf(data.Config) != "华东数据" || string(data.Versions[1].Config) != string(raw) {
 		t.Fatalf("service split produced an invalid draft, version or Skill binding: %v", err)
 	}
@@ -187,23 +138,6 @@ func TestSplitOutputServicesKeepsSubscriptionsIndependent(t *testing.T) {
 	}
 	if err := splitOutputServices(tenant); err != nil || legacy.Services["conclusionService/sample"] != nil {
 		t.Fatal("repeated migration recreated a revoked subscription")
-	}
-}
-
-func TestConclusionSelectionsRequireVerifiedEvidenceForEveryDataset(t *testing.T) {
-	dataset := body{"name": "日报", "groups": []dbconnection.BudgetAggregate{},
-		"conclusions": []body{{"kind": "budgetStatus", "evidence": dbconnection.BudgetAggregate{Rows: 3, Actual: "20613084", Gap: "-1798116"}}}}
-	inputs := buildConclusionInputs([]body{{"datasets": []body{dataset}}}, serviceSkillDesign{})
-	if selectPackageConclusions(inputs, []string{"1-2"}) ||
-		selectPackageConclusions(inputs, []string{"1-1", "1-1"}) {
-		t.Fatal("accepted invented or duplicate evidence")
-	}
-	if !selectPackageConclusions(inputs, []string{}) {
-		t.Fatal("expected the verified total even without supplementary selections")
-	}
-	summary := dataset["conclusions"].([]body)[0]["summary"]
-	if summary != "净收入为 206130.84，预算差额为 -17981.16，预算为零，达成率不适用。" || dataset["groups"] != nil {
-		t.Fatalf("wrong conclusion values or leaked full dataset: %v", summary)
 	}
 }
 

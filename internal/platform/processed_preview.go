@@ -66,26 +66,6 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 			return cachedRuleSample{}, err
 		}
 		result, err := s.processSceneDataset(rq, kind, scene, cfg, input, rule)
-		if err == nil && result.Preview != nil && result.Preview.Verification != nil {
-			// The verified groups are the cached data projection; never retain
-			// the original Oracle samples in an intermediate artifact.
-			var data conclusionDatasetInput
-			for _, d := range result.Preview.Verification.Datasets {
-				data.addBudgetRows(d.Groups)
-			}
-			rows := make([]engine.Row, 0, len(data.Rows))
-			for _, row := range data.Rows {
-				rows = append(rows, engine.Row{Data: row})
-			}
-			columns := []engine.Column{}
-			for _, field := range []string{"level", "period", "channel", "sourceRowCount", "netRevenue", "budgetRevenue", "budgetGap", "attainmentRate", "dataThrough"} {
-				columns = append(columns, engine.Column{Field: field, Label: field})
-			}
-			result.Sample = body{"columns": columns, "rows": rows}
-			result.SourceRowCount = new(result.SampleCount)
-			result.SampleCount = len(rows)
-			result.SampleKind = "processed"
-		}
 		return cachedRuleSample{Result: result, Group: result.contribution}, err
 	}, func(c cachedRuleSample) bool {
 		return c.Result.Sample != nil && c.Result.Fallback == nil && c.Result.SampleKind != "source"

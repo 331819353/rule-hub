@@ -18,19 +18,12 @@ func wireValueSchema(kind string) body {
 	}
 }
 
-func budgetRecordSchema() body {
-	str := body{"type": "string"}
-	return schemaObject(body{"level": body{"enum": []string{"total", "period", "channel"}}, "period": str, "channel": str,
-		"sourceRowCount": body{"type": "integer"}, "netRevenue": str, "budgetRevenue": str, "budgetGap": str,
-		"attainmentRate": body{"type": []string{"string", "null"}}, "dataThrough": str}, "level", "sourceRowCount")
-}
-
 func conclusionPartsSchema() body {
 	str := body{"type": "string"}
 	return schemaArray(schemaObject(body{"text": str, "field": str, "evidenceId": str, "tone": body{"enum": []string{"met", "below", "info", "warning", "critical", "emphasis"}}}, "text"))
 }
 
-// processedReportSchema covers both verified budget reports and reports over independently processed datasets.
+// processedReportSchema covers unit and topic reports over independently processed datasets.
 func processedReportSchema() body {
 	str := body{"type": "string"}
 	return schemaObject(body{"method": str, "title": str, "sections": schemaArray(body{"type": "object"}), "styledText": body{"type": "object", "additionalProperties": conclusionPartsSchema()},
@@ -90,16 +83,6 @@ func datasetOutputSchema(script *publishedRuleScript, output serviceOutput) body
 			props["records"] = schemaArray(schemaObject(body{"data": evidence, "decisions": schemaArray(decision), "style": rowStyleSchema()}, "data", "decisions"))
 		} else {
 			props["conclusions"] = schemaArray(schemaObject(body{"evidence": evidence, "decisions": schemaArray(decision), "style": rowStyleSchema()}, "evidence", "decisions"))
-		}
-	} else {
-		props["verification"] = body{"enum": []string{"oracle_verified", "no_data"}}
-		props["scriptSha256"] = str
-		record := budgetRecordSchema()
-		if output == outputData {
-			props["records"] = schemaArray(record)
-			props["units"] = body{"type": "object"}
-		} else {
-			props["conclusions"] = schemaArray(schemaObject(body{"kind": str, "summary": str, "summaryParts": conclusionPartsSchema(), "status": str, "evidence": body{"anyOf": []body{record, schemaArray(record), {"type": "object"}}}}, "kind", "evidence"))
 		}
 	}
 	return schemaObject(props, "datasetId", "verification", "sourceRowCount")

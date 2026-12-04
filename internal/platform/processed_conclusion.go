@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -34,13 +33,6 @@ func reportDataset(cfg engine.Config, section, unit, design, id, name string) co
 	scope := rulePreviewScope(cfg, id)
 	return conclusionDatasetInput{Section: section, Unit: unit, Design: design, Dataset: scope, Name: name,
 		Rule: effectRule(publishedEffectRules(cfg), scope), Rows: []body{}}
-}
-
-// addBudgetRows exposes verified business amounts using the same units as the data API.
-func (d *conclusionDatasetInput) addBudgetRows(groups []dbconnection.BudgetAggregate) {
-	for _, group := range groups {
-		d.Rows = append(d.Rows, budgetDataRecord(group))
-	}
 }
 
 // processedCitation points into a specific dataset after filtering and aggregation.

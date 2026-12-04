@@ -1,5 +1,5 @@
 import { executeStep } from './dataset-reducer.js'
-import { executeSandbox } from './calculation.js'
+import { executeSandbox } from './sandbox.js'
 
 export type ProcessedDataset = {
   id: string; name: string; unit: string; design: string; rule: unknown

@@ -20,11 +20,7 @@ type effectSample struct {
 	table          engine.Table
 	access         grant
 	name           string
-	budget         *budgetProfile
 	scope          string
-	budgetShape    string
-	budgetColors   *bool
-	budgetViews    []string
 	plannedPreview *ruleAgentPreview
 	textRules      []engine.AgentRule
 	rowResult      *rowPreviewResult
@@ -76,27 +72,22 @@ func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.C
 		}
 	}
 	access := grants[binding.Table.ID]
-	profile := effectBudgetProfile(rq, binding, result.Columns)
-	sample := effectSample{Result: result, table: binding.Table, name: name, access: access, budget: profile, textRules: cfg.AgentLogicRules,
-		scope: budgetEffectScope(rq, binding, access, profile)}
-	if profile != nil {
-		colors := configuredBudgetColors(cfg.AgentStyleRules, rulePreviewScope(cfg, datasetID))
-		sample.budgetColors = &colors
-		sample.budgetShape = fingerprint(struct {
-			Config  engine.Config
-			Dataset string
-			Columns []engine.Column
-		}{cfg, datasetID, result.Columns})
-	}
+	sample := effectSample{Result: result, table: binding.Table, name: name, access: access, textRules: cfg.AgentLogicRules,
+		scope: effectCardScope(binding.Table, access)}
 	return sample, nil
+}
+
+// sourceEffectScope binds a sample to the table, the reader's grant and the
+// source connection, so a changed connection invalidates cached results.
+func sourceEffectScope(rq *request, binding registeredTable, access grant) string {
+	return fingerprint([]string{"source-scope-v1", effectCardScope(binding.Table, access), fingerprint(rq.tenant.Sources[binding.Table.SourceID])})
 }
 
 func (s *Server) verifyEffectSample(rq *request, sample effectSample) error {
 	id := sample.table.ID
 	binding, found := s.resolveTable(rq.tenant, id)
-	if !found || binding.Disabled || (sample.sourceScope != "" && sample.sourceScope != budgetEffectScope(rq, binding, sample.access, &budgetProfile{})) || fingerprint(binding.Table) != fingerprint(sample.table) ||
-		fingerprint(rq.userDataGrants()[id]) != fingerprint(sample.access) ||
-		(sample.budget != nil && budgetEffectScope(rq, binding, sample.access, sample.budget) != sample.scope) {
+	if !found || binding.Disabled || (sample.sourceScope != "" && sample.sourceScope != sourceEffectScope(rq, binding, sample.access)) || fingerprint(binding.Table) != fingerprint(sample.table) ||
+		fingerprint(rq.userDataGrants()[id]) != fingerprint(sample.access) {
 		return denied()
 	}
 	return nil
@@ -166,7 +157,7 @@ func (s *Server) runEffectPreview(ctx context.Context, operation string, payload
 	}
 	preview := new(ruleAgentPreview)
 	if err := s.piAgent.run(ctx, operation, payload, preview, func() error {
-		if preview.Verification != nil || !preview.validate(samples) {
+		if !preview.validate(samples) {
 			return invalidPiOutput()
 		}
 		return nil
@@ -181,45 +172,26 @@ func samplePreviewFallback() *processingFallback {
 	return &processingFallback{Mode: "sample-only", Message: "效果暂未生成，当前展示按数据范围和筛选条件读取的样本。"}
 }
 
-func oraclePreviewFallback() *processingFallback {
-	return &processingFallback{Mode: "oracle-only", Message: "效果暂未完整生成，当前展示 Oracle 复算数据和可用结论。"}
-}
-
 // conclusionPreviewFallback describes the result available in a conclusion-only view.
 func conclusionPreviewFallback(fallback *processingFallback) *processingFallback {
 	if fallback == nil {
 		return nil
 	}
 	value := *fallback
-	if value.Mode == "oracle-only" {
-		value.Message = "结论暂未完整生成，当前展示可用的 Oracle 复算结论。"
-	} else {
-		value.Message = "本次预览暂未生成结论。"
-	}
+	value.Message = "本次预览暂未生成结论。"
 	return &value
 }
 
 func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly bool, recheck func() error) (ruleEffectResult, error) {
 	ctx := rq.r.Context()
-	var budget *budgetScriptDataset
 	var err error
-	budgetItem, err := s.previewBudgetInput(rq, sample)
-	if err != nil {
-		return ruleEffectResult{}, err
-	}
-	if !sampleOnly && sample.plannedPreview == nil && sample.analysis == nil {
-		budget, err = s.prepareBudgetScript(rq, sample, "1", "", rule)
-		if err != nil {
-			return ruleEffectResult{}, err
-		}
-	}
 	if err := rq.tx.Commit(ctx); err != nil {
 		return ruleEffectResult{}, err
 	}
 	var preview *ruleAgentPreview
 	var fallback *processingFallback
 	if sample.analysis != nil && sample.plannedPreview == nil {
-		if err := s.runSampleAuthor(ctx, &sample, rq.tenant.ID+"/"+sample.scope, budgetItem); err != nil {
+		if err := s.runSampleAuthor(ctx, &sample, rq.tenant.ID+"/"+sample.scope); err != nil {
 			return ruleEffectResult{}, err
 		}
 	}
@@ -228,8 +200,6 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 		preview = sample.plannedPreview
 	case sampleOnly:
 		fallback = samplePreviewFallback()
-	case budget != nil:
-		preview, err = s.runVerifiedEffect(ctx, sample.name, design, []*budgetScriptDataset{budget}, cacheScope)
 	case len(sample.Rows) != 0 && (rule != nil || strings.TrimSpace(design) != ""):
 		payload := sample.modelData()
 		payload["scene"], payload["analysisMarkdown"], payload["rule"] = name, design, rule
@@ -239,23 +209,13 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 		if ctx.Err() != nil || !recoverablePiFailure(err) {
 			return ruleEffectResult{}, err
 		}
-		if budget != nil {
-			preview = oracleOnlyBudgetPreview(sample.name, []*budgetScriptDataset{budget})
-			fallback = oraclePreviewFallback()
-		} else {
-			fallback = samplePreviewFallback()
-		}
+		fallback = samplePreviewFallback()
 	}
 	if err := recheck(); err != nil {
 		return ruleEffectResult{}, err
 	}
 	if err := s.verifyEffectSample(rq, sample); err != nil {
 		return ruleEffectResult{}, err
-	}
-	if preview != nil && preview.Verification != nil {
-		for i := range preview.Verification.Datasets {
-			preview.Verification.Datasets[i].setRulePreviewConclusions(sample.budgetViews)
-		}
 	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
 	sampleKind := "source"
@@ -271,50 +231,16 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 		contribution: sample.contribution, SampleKind: sampleKind, RowResult: sample.rowResult, GroupResult: sample.groupResult, Fallback: fallback}, nil
 }
 
-// previewBudgetInput captures the database-side verification while the sample
-// transaction is open. Other dataset types require only their authorized rows.
-func (s *Server) previewBudgetInput(rq *request, sample effectSample) (*packageReleaseInput, error) {
-	if sample.analysis == nil || sample.analysis.Plan.Contract != budgetPackageContract {
-		return nil, nil
-	}
-	id := sample.analysis.DatasetID
-	if id == "" {
-		id = engine.LegacyDatasetID
-	}
-	rule := sample.analysisSpec
-	if rule == nil {
-		rule = body{}
-	}
-	input, err := s.budgetAuthorInput(rq, sample, *sample.analysis, rule, id)
-	return &input, err
-}
-
 // runSampleAuthor trials the actual dataset script before its results can enter
-// either preview cache. Published Oracle scripts retain their independent check.
-func (s *Server) runSampleAuthor(ctx context.Context, sample *effectSample, scope string, budget *packageReleaseInput) error {
+// either preview cache.
+func (s *Server) runSampleAuthor(ctx context.Context, sample *effectSample, scope string) error {
 	spec := *sample.analysis
-	if budget == nil {
-		script, result, err := s.prepareAnalysis(ctx, spec, sample.analysisSpec, scope, analysisRows(spec.Plan.Fields, sample.Rows))
-		if err != nil {
-			return err
-		}
-		sample.analysis = &script
-		return sample.presentAnalysis(result)
-	}
-	if spec.Source == "" {
-		pkg, err := s.generateBudgetPackage(ctx, []packageReleaseInput{*budget})
-		if err != nil {
-			return err
-		}
-		spec = pkg.Scripts[0]
-	} else if _, err := s.executePackageScript(ctx, spec, budget.input.ID, budget.input.Rows, budget.input.expected); err != nil {
+	script, result, err := s.prepareAnalysis(ctx, spec, sample.analysisSpec, scope, analysisRows(spec.Plan.Fields, sample.Rows))
+	if err != nil {
 		return err
 	}
-	sample.analysis, sample.analysisCount = &spec, new(len(sample.Rows))
-	dataset := presentBudgetDataset(budget.input, spec.Views, spec.GapColors)
-	sample.plannedPreview = &ruleAgentPreview{Title: sample.name, SampleRows: []int{}, Notes: []string{},
-		Verification: &verifiedBudgetEffect{ScriptSHA256: spec.SHA256, Datasets: []verifiedBudgetDataset{dataset}}}
-	return nil
+	sample.analysis = &script
+	return sample.presentAnalysis(result)
 }
 
 func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engine.Config, error) {
@@ -367,9 +293,14 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		rq.acceptRulePreviewActivity()
 	}
 	design := rulePreviewAnalysis(cfg, version.Config)
-	scope, _ := publishedEffectScope(rq, selected, binding, access)
+	scope := effectCardScope(binding.Table, access)
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
 		config: version.RulePackage.cardConfig(effectCardConfig(cfg, design), datasetID), scope: scope}
+	// A version published with the removed budget template cannot be previewed
+	// or re-executed; it must be republished through the generic flow.
+	if spec := version.RulePackage.script(datasetID); spec != nil && spec.legacyBudget() || spec == nil && version.RulePackage.legacyBudget() {
+		return nil, 0, republishRequired()
+	}
 	if stored, err := key.load(rq.r.Context(), rq.tx); err != nil {
 		return nil, 0, err
 	} else if stored != nil && (stored.Preview != nil || stored.SampleCount == 0) {
@@ -572,36 +503,6 @@ func (sample effectSample) emptyPreviewNotice(unit string, sourceRows int) strin
 	}
 }
 
-func topicPreviewConclusionInputs(effect *verifiedBudgetEffect) (sections, outputs []body) {
-	sections = []body{}
-	positions := map[string]int{}
-	outputs = make([]body, 0, len(effect.Datasets))
-	for _, dataset := range effect.Datasets {
-		position, found := positions[dataset.SectionCode]
-		if !found {
-			position = len(sections)
-			positions[dataset.SectionCode] = position
-			sections = append(sections, body{"sectionCode": dataset.SectionCode, "title": dataset.Unit, "datasets": []body{}})
-		}
-		output := body{"name": dataset.Name, "grain": dataset.Grain, "partial": dataset.Partial,
-			"groups": dataset.Groups, "gapColors": dataset.GapColors, "conclusions": budgetConclusions(dataset.Groups, dataset.Views)}
-		sections[position]["datasets"] = append(sections[position]["datasets"].([]body), output)
-		outputs = append(outputs, output)
-	}
-	return sections, outputs
-}
-
-func (s *Server) addTopicPreviewConclusions(ctx context.Context, title string, effect *verifiedBudgetEffect, design serviceSkillDesign) (report *topicConclusionReport, unitErr, topicErr error) {
-	sections, outputs := topicPreviewConclusionInputs(effect)
-	report, unitErr, topicErr = s.produceTopicConclusions(ctx, title, design, budgetConclusionSkillID, sections)
-	if unitErr == nil || recoverablePiFailure(unitErr) {
-		for i, output := range outputs {
-			effect.Datasets[i].Conclusions = output["conclusions"].([]body)
-		}
-	}
-	return report, unitErr, topicErr
-}
-
 // cachedTopicPreview keeps the completed response and original sample time
 // together. Partial stream frames and model fallbacks are never stored here.
 type cachedTopicPreview struct {
@@ -667,13 +568,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
 	samples := []effectSample{}
 	resolvedUnits := make([]json.RawMessage, 0, len(topic.Sections))
-	var preview *ruleAgentPreview
-	var fallback *processingFallback
-	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
-	hasOtherDatasets := false
 	notices := []string{}
 	completeInputs := true
-	hasAuthored := false
 	var plannedSummaries []string
 	// Each unit's own outcome; the topic conclusion is written from these.
 	unitOutcomes := make([]topicUnitConclusion, 0, len(topic.Sections))
@@ -685,13 +581,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		resolvedUnits = append(resolvedUnits, version.Config)
 		rules := publishedEffectRules(cfg)
 		unitDesign := rulePreviewAnalysis(cfg, version.Config)
-		unitVersion := version.Version
-		if cfg.AnalysisUnitVersion != 0 {
-			unitVersion = cfg.AnalysisUnitVersion
-		}
-		design.Units = append(design.Units, serviceUnitDesign{
-			SectionCode: unit.Code, Title: unit.Title, Version: unitVersion, Design: unitDesign,
-		})
 		unitInputs := []conclusionDatasetInput{}
 		joint := map[string]*combinedGroup{}
 		configured := sceneDatasets(cfg)
@@ -720,7 +609,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				return nil, 0, sectionError(err, unit.Code, false)
 			}
 			samples = append(samples, proof)
-			hasAuthored = hasAuthored || artifact.Authored
 			timing.datasets++
 			timing.rows += len(artifact.Data.Rows)
 			d := reportDataset(cfg, unit.Code, unit.Title, unitDesign, dataset.DatasetID, artifact.Data.Name)
@@ -728,35 +616,19 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			if artifact.ScanLimited && artifact.SourceRows > 0 {
 				notices = append(notices, unit.Title+" · "+d.Name+"达到预览扫描上限，结果基于已读取的样本。")
 			}
-			if artifact.Budget != nil {
-				if preview == nil {
-					preview = &ruleAgentPreview{Title: topic.Name, Notes: []string{}, SampleRows: []int{}, Verification: &verifiedBudgetEffect{ScriptSHA256: artifact.ScriptHash}}
-				} else {
-					preview.Verification.ScriptSHA256 = ""
+			for _, row := range artifact.Data.Rows {
+				d.Rows = append(d.Rows, row.Data)
+			}
+			if len(d.Rows) == 0 {
+				sample := effectSample{name: d.Name, Result: engine.Result{Truncated: artifact.Truncated, ScanLimited: artifact.ScanLimited}}
+				notices = append(notices, sample.emptyPreviewNotice(unit.Title, artifact.SourceRows))
+				if artifact.SourceRows == 0 {
+					outcome.Notes = append(outcome.Notes, "数据集「"+d.Name+"」在当前条件下没有数据。")
+					completeInputs, unitComplete = false, false
 				}
-				preview.Verification.Datasets = append(preview.Verification.Datasets, *artifact.Budget)
-				if artifact.OracleOnly {
-					fallback = oraclePreviewFallback()
-				}
-				timing.verified++
-				d.addBudgetRows(artifact.Budget.Groups)
-				d.Partial = d.Partial || artifact.Budget.Partial
-			} else {
-				hasOtherDatasets = true
-				for _, row := range artifact.Data.Rows {
-					d.Rows = append(d.Rows, row.Data)
-				}
-				if len(d.Rows) == 0 {
-					sample := effectSample{name: d.Name, Result: engine.Result{Truncated: artifact.Truncated, ScanLimited: artifact.ScanLimited}}
-					notices = append(notices, sample.emptyPreviewNotice(unit.Title, artifact.SourceRows))
-					if artifact.SourceRows == 0 {
-						outcome.Notes = append(outcome.Notes, "数据集「"+d.Name+"」在当前条件下没有数据。")
-						completeInputs, unitComplete = false, false
-					}
-				}
-				if artifact.Summary != nil && artifact.SourceRows > 0 {
-					plannedSummaries = append(plannedSummaries, `<span class="heading">`+html.EscapeString(unit.Title+" · "+d.Name)+`</span>`+artifact.Summary.HTML)
-				}
+			}
+			if artifact.Summary != nil && artifact.SourceRows > 0 {
+				plannedSummaries = append(plannedSummaries, `<span class="heading">`+html.EscapeString(unit.Title+" · "+d.Name)+`</span>`+artifact.Summary.HTML)
 			}
 			if err := artifact.Group.collect(joint, d, len(unitInputs)); err != nil {
 				return nil, 0, err
@@ -771,111 +643,67 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	// Processed (non-budget) datasets build the topic conclusion from each unit's
-	// conclusion; a unit without data is reported as a limitation, not a blocker.
-	unitPath := hasOtherDatasets || hasAuthored && fallback == nil
-	if !completeInputs && !unitPath {
-		// The Oracle budget template still requires every configured dataset.
-		design.TopicDesign = ""
-		notices = append(notices, "主题输入不完整，本次未合成主题结论。")
-	}
 	var legacy *ruleAgentPreview
 	var topicConclusion *topicConclusionReport
-	var budgetConclusionErr, topicConclusionErr error
+	var topicConclusionErr error
 	// Unit conclusions run concurrently, then the topic synthesis: two model stages.
 	processingBudget := 2 * piTopicReportBudget
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(processingBudget + 10*time.Second))
 	processingCtx, stop := context.WithTimeout(ctx, processingBudget)
 	defer stop()
 	processingStarted := time.Now()
-	if stream := rq.previewStream; err == nil && stream != nil && (preview != nil || hasOtherDatasets) {
+	if stream := rq.previewStream; stream != nil && len(samples) > 0 {
 		err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples)
 		if err == nil {
-			data := body{"preview": previewConclusions(preview), "notices": notices}
-			if fallback != nil {
-				data["fallback"] = conclusionPreviewFallback(fallback)
-			}
-			err = stream.sendData(data)
+			err = stream.sendData(body{"preview": nil, "notices": notices})
 			if err == nil {
 				timing.firstData = time.Since(started)
 			}
 		}
 	}
 	if err == nil {
-		switch {
-		case unitPath:
-			if preview != nil {
-				for i := range preview.Verification.Datasets {
-					d := &preview.Verification.Datasets[i]
-					d.setRulePreviewConclusions(d.Views)
-				}
+		// Every unit writes its own conclusion from its datasets, design and
+		// rules; the topic conclusion is written from those. A unit without data
+		// is reported as a limitation, not a blocker.
+		unitCtx, stopUnits := context.WithTimeout(processingCtx, piTopicReportBudget)
+		err = s.writeUnitConclusions(unitCtx, unitOutcomes)
+		stopUnits()
+		if err != nil && ctx.Err() == nil {
+			// The unit stage ran out of its share; keep what was written.
+			err = nil
+		}
+		if err == nil {
+			topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, topic.Name, topic.DesignMarkdown, unitOutcomes)
+			if topicConclusion != nil && !completeInputs {
+				notices = append(notices, "部分单元本次没有完整数据，主题结论已注明相应限制。")
 			}
-			unitCtx, stopUnits := context.WithTimeout(processingCtx, piTopicReportBudget)
-			err = s.writeUnitConclusions(unitCtx, unitOutcomes)
-			stopUnits()
-			if err != nil && ctx.Err() == nil {
-				// The unit stage ran out of its share; keep what was written.
-				err = nil
-			}
-			if err == nil {
-				topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, topic.Name, topic.DesignMarkdown, unitOutcomes)
-				if topicConclusion != nil && !completeInputs {
-					notices = append(notices, "部分单元本次没有完整数据，主题结论已注明相应限制。")
-				}
-			}
-		case !completeInputs:
-		case preview != nil && fallback == nil:
-			topicConclusion, budgetConclusionErr, topicConclusionErr = s.addTopicPreviewConclusions(processingCtx, topic.Name, preview.Verification, design)
-		case preview != nil && design.TopicDesign != "":
-			sections, _ := topicPreviewConclusionInputs(preview.Verification)
-			topicConclusion = collectTopicConclusionInput(design.TopicDesign, sections).verifiedSummary(topic.Name)
 		}
 	}
 	timing.processing = time.Since(processingStarted)
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, conclusionErr := range []error{budgetConclusionErr, topicConclusionErr} {
-		if conclusionErr != nil && (ctx.Err() != nil || !recoverableBudgetPresentationFailure(conclusionErr)) {
-			return nil, 0, conclusionErr
-		}
+	if topicConclusionErr != nil && (ctx.Err() != nil || !recoverableConclusionFailure(topicConclusionErr)) {
+		return nil, 0, topicConclusionErr
 	}
 	if err := s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 		return nil, 0, err
 	}
 	if topicConclusion == nil && len(plannedSummaries) > 0 {
-		if legacy == nil {
-			legacy = &ruleAgentPreview{Title: topic.Name, SampleRows: []int{}, Notes: []string{}}
-		}
-		legacy.HTML += strings.Join(plannedSummaries, "")
+		legacy = &ruleAgentPreview{Title: topic.Name, SampleRows: []int{}, Notes: []string{}, HTML: strings.Join(plannedSummaries, "")}
 	}
-	if preview == nil {
-		preview, legacy = legacy, nil
-	}
-	result := body{"preview": previewConclusions(preview), "notices": notices}
-	if unitPath && len(unitOutcomes) > 0 {
+	result := body{"preview": previewConclusions(legacy), "notices": notices}
+	if len(unitOutcomes) > 0 {
 		result["unitConclusions"] = unitOutcomes
 	}
 	if topicConclusion != nil {
 		result["topicConclusion"] = topicConclusion
 	}
-	if fallback == nil && (budgetConclusionErr != nil || topicConclusionErr != nil) {
-		if preview != nil && preview.Verification != nil {
-			fallback = oraclePreviewFallback()
-		} else {
-			fallback = samplePreviewFallback()
-		}
-	}
-	if fallback != nil {
+	var fallback *processingFallback
+	if topicConclusionErr != nil {
+		fallback = samplePreviewFallback()
 		result["fallback"] = conclusionPreviewFallback(fallback)
-	}
-	if budgetConclusionErr != nil {
-		result["conclusionError"] = "结论暂未完整生成，可查看已有结论。"
-	} else if topicConclusionErr != nil {
 		result["conclusionError"] = "主题结论暂未生成，可查看已有的单元结论。"
-	}
-	if legacy != nil {
-		result["otherPreview"] = legacy
 	}
 	if completeInputs && fallback == nil {
 		cache.write(rq, cachedTopicPreview{QueriedAt: started.UTC(), Result: result})
