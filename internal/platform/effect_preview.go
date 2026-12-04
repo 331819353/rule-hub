@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -51,7 +52,35 @@ func (s *Server) collectEffectSample(rq *request, cfg engine.Config, datasetID s
 	if err != nil {
 		return effectSample{}, err
 	}
-	return s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit)
+	sample, err := s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit)
+	return sample, datasetProblem(err, cfg, datasetID)
+}
+
+// datasetProblem names the dataset whose source failed, so an operator can find
+// the registration to fix without opening every dataset in the unit.
+func datasetProblem(err error, cfg engine.Config, datasetID string) error {
+	var p *problem
+	if err == nil || !errors.As(err, &p) {
+		return err
+	}
+	switch p.Status {
+	case 409, 422, 503, 504:
+	default:
+		return err
+	}
+	name := ""
+	for _, dataset := range cfg.Datasets {
+		if dataset.DatasetID == datasetID && dataset.Name != "" {
+			name = dataset.Name
+			break
+		}
+	}
+	if name == "" {
+		return err
+	}
+	named := *p
+	named.Message = "数据集「" + name + "」：" + p.Message
+	return &named
 }
 
 func (s *Server) collectSelectedEffectSample(rq *request, cfg, selected engine.Config, datasetID string, params map[string]any, limit int) (effectSample, error) {

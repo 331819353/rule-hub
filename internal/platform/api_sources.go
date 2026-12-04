@@ -149,6 +149,7 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	err := s.apiTester.Test(rq.r.Context(), settings, credentials)
 	elapsed := time.Since(started)
 	var validation *apiconnection.ValidationError
+	var responseError *apiconnection.ResponseError
 	switch {
 	case err == nil:
 		return check, nil
@@ -156,6 +157,8 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 		return sourceCheck{}, issue(503, "IAM_USER_AUTHORIZATION_UNAVAILABLE", "当前环境尚未接入海尔 IAM 用户授权，暂时无法测试此接口连接", "/authType")
 	case errors.As(err, &validation):
 		return sourceCheck{}, apiValidationProblem(err)
+	case errors.As(err, &responseError):
+		check.Status, check.Message = "failed", "接口返回错误："+responseError.Message
 	case errors.Is(err, context.DeadlineExceeded):
 		check.Status, check.Message = "failed", "接口在 "+elapsed.Round(100*time.Millisecond).String()+
 			" 内没有返回，已停止等待；请确认接口数据量或调大超时"

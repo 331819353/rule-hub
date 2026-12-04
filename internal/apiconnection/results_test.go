@@ -124,6 +124,23 @@ func TestReadResultRejectsIncompletePaginatedResponses(t *testing.T) {
 	}
 }
 
+func TestReadResultSurfacesUpstreamErrorMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"error":"行维度为空，请重新打开表单查询!"}`)
+	}))
+	defer server.Close()
+	tester := NewTester(true)
+	endpoint := ResultEndpoint{RecordsPath: "rows"}
+	err := tester.ReadResult(context.Background(), Config{BaseURL: server.URL}, Credentials{}, endpoint, func(map[string]json.RawMessage) error { return nil })
+	var responseError *ResponseError
+	if !errors.As(err, &responseError) || responseError.Message != "行维度为空，请重新打开表单查询!" {
+		t.Fatalf("got %v, want upstream error message", err)
+	}
+	if !errors.Is(err, ErrResponseInvalid) {
+		t.Fatalf("ResponseError should match ErrResponseInvalid: %v", err)
+	}
+}
+
 func TestCompleteCursorScanPassesInteractivePageBudget(t *testing.T) {
 	const count = maxResultPages + 2
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

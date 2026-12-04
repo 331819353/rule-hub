@@ -131,6 +131,8 @@ func (s *Server) localResultCredentials(rq *request, id string) (dbconnection.Re
 func resultSourceError(ctx context.Context, err error) error {
 	var validation *apiconnection.ValidationError
 	var mismatch *apiRowMismatch
+	var duplicateKey *apiDuplicateKey
+	var responseError *apiconnection.ResponseError
 	switch {
 	case err == nil:
 		return nil
@@ -153,6 +155,10 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", validation.Message, validation.Field)
 	case errors.As(err, &mismatch):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", mismatch.Error(), "/config/dataScope")
+	case errors.As(err, &duplicateKey):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", duplicateKey.Error(), "/config/dataScope")
+	case errors.As(err, &responseError):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回错误："+responseError.Message, "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrInvalidPagination):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回的下页游标缺失、重复或格式错误，请核对分页配置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseInvalid):

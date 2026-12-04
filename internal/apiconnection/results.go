@@ -117,6 +117,9 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		}
 		array := bytes.TrimSpace(resultPath(data, endpoint.RecordsPath))
 		if !bytes.HasPrefix(array, []byte("[")) {
+			if message := apiErrorMessage(data); message != "" {
+				return &ResponseError{Message: message}
+			}
 			return ErrResponseInvalid
 		}
 		decoder := json.NewDecoder(bytes.NewReader(array))
@@ -168,6 +171,21 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		target.RawQuery = query.Encode()
 	}
 	return ErrResultLimit
+}
+
+// apiErrorMessage extracts a short upstream error description from a JSON object.
+func apiErrorMessage(data json.RawMessage) string {
+	var envelope struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil || strings.TrimSpace(envelope.Error) == "" {
+		return ""
+	}
+	message := strings.TrimSpace(envelope.Error)
+	if runes := []rune(message); len(runes) > 200 {
+		return string(runes[:200]) + "…"
+	}
+	return message
 }
 
 // readPageWithRetry reissues only idempotent reads on the same cursor before any

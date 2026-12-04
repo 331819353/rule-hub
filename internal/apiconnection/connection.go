@@ -59,6 +59,16 @@ func ResponseStatusCode(err error) (int, bool) {
 	return 0, false
 }
 
+// ResponseError carries the upstream service's error description when a JSON
+// response does not contain the configured record array.
+type ResponseError struct {
+	Message string
+}
+
+// Error and Unwrap keep ResponseError compatible with ErrResponseInvalid checks.
+func (e *ResponseError) Error() string { return "API response error: " + e.Message }
+func (e *ResponseError) Unwrap() error { return ErrResponseInvalid }
+
 type Config struct {
 	BaseURL     string   `json:"baseUrl"`
 	AuthType    string   `json:"authType"`
@@ -479,6 +489,11 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 			return ErrResponseTooLarge
 		}
 		if err != nil || !hasRecordArray(data, cfg.RecordsPath) {
+			if err == nil {
+				if message := apiErrorMessage(data); message != "" {
+					return &ResponseError{Message: message}
+				}
+			}
 			return ErrResponseInvalid
 		}
 	}

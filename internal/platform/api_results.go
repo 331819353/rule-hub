@@ -164,14 +164,16 @@ func (s *Server) checkAPIResultRows(ctx context.Context, table engine.Table, org
 func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
 	rows := []engine.RawRow{}
 	seen := map[string]bool{}
+	authorized := 0
 	err := s.scanAPIResult(ctx, table, orgs, settings, credentials, endpoint, false, func(row engine.RawRow) error {
+		authorized++
 		key := make([]any, 0, len(table.SortKeyFieldIDs))
 		for _, id := range table.SortKeyFieldIDs {
 			key = append(key, row[id])
 		}
 		identity := fingerprint(key)
 		if seen[identity] {
-			return apiconnection.ErrResponseInvalid
+			return &apiDuplicateKey{row: authorized}
 		}
 		seen[identity] = true
 		rows = append(rows, row)
@@ -179,6 +181,17 @@ func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []
 	})
 	return rows, resultSourceError(ctx, err)
 }
+
+// apiDuplicateKey reports a data-level identity problem that the generic
+// response-invalid message left indistinguishable from a mapping mistake.
+type apiDuplicateKey struct {
+	row int
+}
+
+func (e *apiDuplicateKey) Error() string {
+	return fmt.Sprintf("接口第 %d 条授权记录的排序键与前面的记录重复，请核对登记的稳定排序键", e.row)
+}
+func (e *apiDuplicateKey) Unwrap() error { return apiconnection.ErrResponseInvalid }
 
 func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint, complete bool, visit func(engine.RawRow) error) error {
 	var orgColumn string
