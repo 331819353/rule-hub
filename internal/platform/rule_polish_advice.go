@@ -2,15 +2,17 @@ package platform
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 
 	"rulehub/internal/engine"
 )
 
-// Rule polishing is advice. Saving and publishing depend only on the logic and
-// style drafts: a stale, conflicting or declined polish result never blocks
-// them, and in each of those cases the drafts are executed as written.
+// A current polish result is what runs; its comments (conflicts, field notes,
+// validation notes, changes) are advice the author may ignore. Saving and
+// publishing depend only on the logic and style drafts: a stale or missing
+// polish result never blocks them, and then the drafts run as written.
 
 // dropStaleRuleOptimization removes a stored polish result that no longer
 // matches the drafts it was generated from, so a save keeps only advice that
@@ -38,9 +40,9 @@ func dropStaleRuleOptimization(kind string, raw json.RawMessage) json.RawMessage
 }
 
 // draftRuleOptimization expresses the enabled drafts as one card each, with
-// their own dataset scopes. It is what runs when no usable polish result is
-// adopted, and it passes currentRuleOptimization for the same drafts so the
-// preview can use it like a polish result.
+// their own dataset scopes. It is what runs when there is no polish result,
+// and it passes currentRuleOptimization for the same drafts so the preview can
+// use it like a polish result.
 func draftRuleOptimization(drafts ruleDrafts) engine.RuleOptimization {
 	cards := func(group []engine.AgentRule, prefix string) []engine.RuleCard {
 		out := make([]engine.RuleCard, 0, len(group))
@@ -61,16 +63,59 @@ func draftRuleOptimization(drafts ruleDrafts) engine.RuleOptimization {
 		StyleCards: cards(drafts.Style, "样式规则 "), Changes: []string{}, Conflicts: []engine.RuleConflict{}}
 }
 
-// adoptedRuleOptimization returns the polish result the preview should run:
-// the submitted one when it is usable, or the drafts as written when the
-// author declined polishing or the result reports conflicts. A conflict is
-// shown to the author as advice; it no longer stops the preview.
+// executedRuleOptimization turns a current polish result into the rules that
+// run. The polished cards are kept as they are. A conflict is a comment, not a
+// stop: an enabled draft the polish covered only with a conflict (and so with
+// no card) runs as written, appended after the polished cards of its group.
+// The returned result carries no conflicts, and drops the summary when a draft
+// was appended, since the summary does not describe that draft.
+func executedRuleOptimization(polished engine.RuleOptimization, logic, style []engine.AgentRule) engine.RuleOptimization {
+	out := polished
+	out.LogicCards, out.StyleCards = slices.Clone(polished.LogicCards), slices.Clone(polished.StyleCards)
+	out.Conflicts = []engine.RuleConflict{}
+	covered := map[string]bool{}
+	for _, card := range append(slices.Clone(polished.LogicCards), polished.StyleCards...) {
+		for _, id := range card.SourceRuleIDs {
+			covered[id] = true
+		}
+	}
+	missing := func(group []engine.AgentRule, prefix string) []engine.RuleCard {
+		var cards []engine.RuleCard
+		for i, draft := range group {
+			if !draft.Enabled || strings.TrimSpace(draft.Instruction) == "" || covered[draft.RuleID] {
+				continue
+			}
+			title := strings.TrimSpace(draft.Name)
+			if title == "" {
+				title = prefix + strconv.Itoa(i+1)
+			}
+			cards = append(cards, engine.RuleCard{Title: truncateRunes(title, 100), Instruction: draft.Instruction,
+				RuleDatasetScope: draft.RuleDatasetScope, SourceRuleIDs: []string{draft.RuleID}})
+		}
+		return cards
+	}
+	extraLogic, extraStyle := missing(logic, "逻辑规则 "), missing(style, "样式规则 ")
+	if len(extraLogic)+len(extraStyle) > 0 {
+		out.LogicCards, out.StyleCards = append(out.LogicCards, extraLogic...), append(out.StyleCards, extraStyle...)
+		out.Summary = ""
+	}
+	return out
+}
+
+// adoptedRuleOptimization returns the rules the preview runs: the submitted
+// polish result (with conflicted drafts run as written), or the drafts as
+// written when the request says useDrafts because no polish result exists. A
+// stale result is passed through unchanged so the scope check can report it.
 func adoptedRuleOptimization(input ruleAgentInput) *engine.RuleOptimization {
-	if input.UseDrafts || input.Optimization != nil && len(input.Optimization.Conflicts) > 0 {
+	if input.UseDrafts {
 		drafts := draftRuleOptimization(input.Drafts)
 		return &drafts
 	}
-	return input.Optimization
+	if input.Optimization == nil || input.Optimization.DraftFingerprint != input.Drafts.fingerprint() {
+		return input.Optimization
+	}
+	executed := executedRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)
+	return &executed
 }
 
 // requireEnabledRule is the only rule gate at publish: the configuration must

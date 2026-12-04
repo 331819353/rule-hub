@@ -30,9 +30,10 @@ type OptimizationState = PolishScope & { pages: PiActivity[] } &
 // The rules a stored polish was generated from. A polish answer that no longer
 // matches the form means the rules changed after it was produced.
 const polishedRules = new WeakMap<object, { revision: number; rules: string }>()
-// The save button stores the draft and then polishes the revision it stored. The
-// request receives the config to persist: a polish answer that no longer matches
-// its rules is dropped, because the server would discard a stale one anyway.
+// The save button stores the draft through the flow. The request receives the
+// config to persist: a polish answer that no longer matches its rules is
+// dropped, because the server would discard a stale one anyway. Saving never
+// starts polishing; the polish card's button does.
 export type RuleSave = (request: (config: JsonObject) => Promise<JsonObject>, signal: AbortSignal) => Promise<void>
 
 export function ruleDrafts(config: JsonObject) {
@@ -167,14 +168,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   actions?: ReactNode
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
-  // Polish is advice. A declined result stays visible as a suggestion for the
-  // rules it was generated from, and the drafts run as written.
-  const [declinedPolish, setDeclinedPolish] = useState<{ rules: string; result: Optimization }>()
-  const declinedRules = useRef<string | undefined>(undefined)
-  // A stored draft is polished at most once per opened revision, so re-renders
-  // while the request runs or after its result arrives cannot start it again.
-  const autoPolished = useRef(false)
-  const previewRecovery = useRef<(PolishScope & { rejected: Optimization }) | undefined>(undefined)
   const activePolish = useRef<AbortController | undefined>(undefined)
   const [openedPreview, setOpenedPreview] = useState<string>()
   const previewId = useId()
@@ -201,11 +194,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   })()
   const stalePolish = !!config.ruleOptimization && settledScope?.rules !== draftKey
   const optimization = (stalePolish ? undefined : config.ruleOptimization) as Optimization | undefined
-  const declined = !optimization && declinedPolish?.rules === draftKey ? declinedPolish.result : undefined
-  declinedRules.current = declined ? draftKey : undefined
-  // The polish result on display: the adopted one, or the declined suggestion.
-  const shown = optimization ?? declined
-  const steps = shown ? [...shown.logicCards, ...shown.styleCards] : []
+  const steps = optimization ? [...optimization.logicCards, ...optimization.styleCards] : []
   const datasets = sceneDatasets(config, tables)
   const explicitDatasets = Array.isArray(config.datasets)
   const datasetNames = sceneDatasetNames(datasets, tables)
@@ -217,30 +206,28 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     ...rulesInPriorityOrder(drafts.logic).map((rule, i) => [textValue(rule.ruleId), '逻辑草稿 ' + (i + 1)] as const),
     ...rulesInPriorityOrder(drafts.style).map((rule, i) => [textValue(rule.ruleId), '样式草稿 ' + (i + 1)] as const),
   ])
-  // A polish result with conflicts is not adopted: the drafts run as written.
+  // Conflicts and the other notes are comments the author may ignore; the
+  // polished rules still run (a draft left with only a conflict runs as written).
   const conflicted = !!optimization?.conflicts.length
   const settled = canPreview && optimizationResult &&
     optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey ? optimizationResult : undefined
+  const polishing = settled?.status === 'running'
   const usingDrafts = !optimization && settled?.status === 'fallback'
   // Polishing needs a stored draft: the unsaved editor form has no revision the
-  // server accepts, so edits are polished only when the save button stores them.
-  const polishable = canPreview && !readOnly && complete && !missingScope && draftRevision > 0
-  const shouldPolish = polishable && !draftsEdited && !stalePolish && !optimization && !declined && !settled && !autoPolished.current
-  // Without an adopted polish result (declined, failed, conflicting or never
-  // run), the stored drafts are previewed as written. Only a running polish waits.
-  const draftPreview = canPreview && complete && !missingScope && !draftsEdited && !stalePolish && draftRevision > 0 &&
-    !shouldPolish && settled?.status !== 'running'
-  const previewInput = !canPreview || !complete || missingScope ? undefined
-    : optimization && !conflicted ? JSON.stringify({ draftRevision, drafts, optimization })
-    : draftPreview ? JSON.stringify({ draftRevision, drafts, useDrafts: true }) : undefined
+  // server accepts, so edits must be saved before the button can polish them.
+  const polishable = canPreview && !readOnly && complete && !missingScope && draftRevision > 0 && !draftsEdited
+  // A polish result, when there is one, is what the preview runs. Without one
+  // the stored drafts are previewed as written. A running polish is awaited.
+  const storedDrafts = canPreview && complete && !missingScope && !draftsEdited && !stalePolish && draftRevision > 0
+  const previewInput = !storedDrafts || polishing ? undefined
+    : optimization ? JSON.stringify({ draftRevision, drafts, optimization })
+    : JSON.stringify({ draftRevision, drafts, useDrafts: true })
   const ruleProps = { config, change, readOnly, savedConfig, draft: true, tables, openDataScope }
   const ruleSnapshot = useRef(config)
   ruleSnapshot.current = config
-  // The draft revision this flow opened with, before any save moved it on.
-  const loadedRevision = useRef(draftRevision)
 
-  // Polish the snapshot for this revision on load, after saving, or when its
-  // preview rejects the cached result. A late response cannot replace newer edits.
+  // Polish the stored snapshot for this revision when the author asks for it.
+  // A late response cannot replace newer edits.
   const polish = useCallback(async (revision: number, parentSignal?: AbortSignal, before = ruleSnapshot.current) => {
     if (parentSignal?.aborted) return
     activePolish.current?.abort()
@@ -277,85 +264,28 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     }
   }, [path, csrf, change])
 
-  // All dataset previews share one repair for this draft. Discard only the
-  // rejected cards. If the replacement also fails, retain the original rules for editing.
+  // A preview rejected the polish result as outdated for these rules. Drop it,
+  // so the preview runs the drafts and the card offers to polish again.
   const refreshStaleOptimization = useCallback(() => {
-    if (!polishable || !optimization) return false
-    const current = ruleSnapshot.current
-    if (current.ruleOptimization !== optimization || JSON.stringify(ruleDrafts(current)) !== draftKey) return true
-    const previous = previewRecovery.current
-    const alreadyRetried = previous?.revision === draftRevision && previous.rules === draftKey
-    if (alreadyRetried && previous.rejected === optimization) return true
-    const scope = polishScope(draftRevision, draftKey)
-    previewRecovery.current = { ...scope, rejected: optimization }
-    autoPolished.current = true
+    if (!optimization) return false
     change(latest => latest.ruleOptimization === optimization ? { ...latest, ruleOptimization: undefined } : latest)
-    if (alreadyRetried) {
-      setOptimizationResult(last => ({ ...scope, status: 'fallback',
-        pages: last?.rules === draftKey && last.revision === draftRevision ? last.pages : [] }))
-    } else {
-      void polish(draftRevision, undefined, current)
-    }
+    setOptimizationResult(undefined)
     return true
-  }, [polishable, optimization, draftRevision, draftKey, change, polish])
+  }, [optimization, change])
 
-  useEffect(() => {
-    if (!shouldPolish) return
-    // Only the draft the editor opened with is polished here. Edits and the
-    // revisions a save creates are polished by the save bridge, so typing can
-    // never turn into a request.
-    if (draftRevision !== loadedRevision.current) return
-    // Start once after mount settles, including development's effect replay.
-    // Changing progress does not cancel or restart the live request.
-    let disposed = false
-    queueMicrotask(() => {
-      if (disposed || autoPolished.current) return
-      autoPolished.current = true
-      void polish(draftRevision)
-    })
-    return () => { disposed = true }
-  }, [shouldPolish, draftRevision, polish])
   useEffect(() => () => activePolish.current?.abort(), [path])
 
-  // Decline the polish: the drafts run as written and the result stays visible
-  // as a suggestion. The cleared result is stored with the next save.
-  const declinePolish = useCallback(() => {
-    if (!optimization) return
-    setDeclinedPolish({ rules: draftKey, result: optimization })
-    change(current => current.ruleOptimization === optimization ? { ...current, ruleOptimization: undefined } : current)
-  }, [optimization, draftKey, change])
-
-  // Adopt a declined suggestion again. It was generated from these exact rules,
-  // so it is recorded as current for this revision.
-  const adoptPolish = useCallback(() => {
-    if (!declined) return
-    polishedRules.set(declined, polishScope(draftRevision, draftKey))
-    setDeclinedPolish(undefined)
-    change(current => JSON.stringify(ruleDrafts(current)) === draftKey ? { ...current, ruleOptimization: declined } : current)
-  }, [declined, draftRevision, draftKey, change])
-
-  // Saving goes through the flow so a single click stores the draft and then
-  // polishes exactly the revision it stored. A polish failure is reported in the
-  // polish card and never blocks the save itself.
+  // Saving goes through the flow so a polish result that still matches the
+  // stored rules is kept with them, and one that no longer does is dropped.
   useEffect(() => {
     if (!saveBridge) return
-    // The stored revision is the one just saved, so the polish request asks the
-    // server for exactly that draft.
-    const canPolishOnSave = polishable
-    const stored = draftRevision
-    saveBridge.current = async (request, signal) => {
+    saveBridge.current = async request => {
       const current = ruleSnapshot.current
       const keepPolish = settledScope?.rules === JSON.stringify(ruleDrafts(current))
-      const payload = keepPolish ? current : { ...current, ruleOptimization: undefined }
-      const storedConfig = await request(payload)
-      // A declined polish is not requested again for the same rules.
-      if (!canPolishOnSave || declinedRules.current === JSON.stringify(ruleDrafts(storedConfig))) return
-      // The save stores exactly the rules on the form, so they are what the new
-      // revision has to be polished from.
-      await polish(stored + 1, signal, storedConfig)
+      await request(keepPolish ? current : { ...current, ruleOptimization: undefined })
     }
     return () => { saveBridge.current = undefined }
-  }, [saveBridge, polish, polishable, draftRevision, settledScope?.rules])
+  }, [saveBridge, settledScope?.rules])
 
   return <div className="rule-flow">
     <Card title="规则草稿" actions={<>
@@ -376,52 +306,54 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       </div>
       {missingScope ? <Guidance tone="warning" className="spaced">请在对应草稿的作用范围中清除已移除的数据集。</Guidance>
         : active.length > 0 && !complete ? <Guidance className="spaced">填写所有启用的草稿后可润色规则。</Guidance>
-        : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，保存草稿后将重新润色规则。</Guidance> : null}
+        : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，保存草稿后可重新润色规则。</Guidance> : null}
     </Card>
-    <div className="rule-flow-results" data-has-results={Boolean(shown)} data-preview-collapsed={!previewOpen}>
+    <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
       <Card title="规则润色" className="rule-flow-optimized" actions={<>
-        {optimization ? conflicted ? <Badge tone="warning">含冲突建议</Badge> : <Badge tone="success">已采用润色</Badge>
-          : declined ? <Badge>未采用</Badge>
-          : usingDrafts ? <Badge tone="warning">保留原草稿</Badge> : null}
-        {!readOnly && optimization && !conflicted && <Button className="compact-button" onClick={declinePolish}>不采用润色</Button>}
-        {!readOnly && declined && <Button className="compact-button" onClick={adoptPolish}>采用润色</Button>}
+        {optimization ? conflicted ? <Badge tone="warning">已润色 · 含意见</Badge> : <Badge tone="success">已润色</Badge>
+          : usingDrafts ? <Badge tone="warning">按原草稿执行</Badge> : null}
+        {!readOnly && <Button className="compact-button" busy={polishing} disabled={!polishable || polishing}
+          tooltip={draftsEdited ? '保存草稿后可润色' : !complete ? '填写所有启用的草稿后可润色' : undefined}
+          onClick={() => void polish(draftRevision)}>{polishing ? '正在润色…' : optimization ? '重新润色' : '生成润色'}</Button>}
       </>}>
-        {settled?.status === 'running' && <PiAgentActivity key={settled.revision} pages={settled.pages} running task="润色" />}
-        {usingDrafts && <Guidance><p role="status">润色未生成，效果预览与发布按原草稿执行。</p></Guidance>}
-        {settled?.status === 'error' && !shown && <PreviewProcessingNotice error={settled.error}
-          fallback="本次润色暂未生成，效果预览与发布按原草稿执行。" />}
-        {declined && <Guidance className="spaced"><p role="status">已不采用润色，效果预览与发布按原草稿执行；以下润色结果仅作参考。</p></Guidance>}
-        {shown ? <>
-          {shown.summary?.trim() ? <>
-            <RuleSummary text={shown.summary} />
+        {polishing && <PiAgentActivity key={settled.revision} pages={settled.pages} running task="润色" />}
+        {usingDrafts && <Guidance><p role="status">润色未生成，效果预览与发布按原草稿执行，可稍后重新润色。</p></Guidance>}
+        {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
+          fallback="本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。" />}
+        {optimization ? <>
+          {optimization.summary?.trim() ? <>
+            <RuleSummary text={optimization.summary} />
             {!!steps.length && <details className="rule-flow-disclosure">
               <summary>查看规则适用范围</summary>
               <RuleSteps cards={steps} datasetNames={datasetNames} />
             </details>}
           </> : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
-          {!!shown.fieldNotes?.length && <details className="rule-flow-disclosure" open={!shown.conflicts.length || undefined}>
-            <summary>字段核对提示（{shown.fieldNotes.length}）</summary>
-            <ul className="rule-flow-notes">{shown.fieldNotes.map((item, i) => <li key={i}>
+          {(!!optimization.conflicts.length || !!optimization.fieldNotes?.length || !!optimization.validationNotes?.length) &&
+            <p className="muted spaced">以下为润色意见，仅供参考，可不采纳；效果预览与发布按上方润色后的规则执行。如需采纳，请修改草稿、保存后重新润色。</p>}
+          {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
+            <h3>冲突意见（{optimization.conflicts.length}）</h3>
+            <p>涉及的草稿若没有对应的润色规则，按草稿原文执行。</p>
+            <ul className="rule-flow-notes">{optimization.conflicts.map((item, i) => <li key={i}>
+              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong> · {item.message}
+            </li>)}</ul>
+          </div>}
+          {!!optimization.fieldNotes?.length && <details className="rule-flow-disclosure">
+            <summary>字段核对意见（{optimization.fieldNotes.length}）</summary>
+            <ul className="rule-flow-notes">{optimization.fieldNotes.map((item, i) => <li key={i}>
               <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong>
               {!!item.datasetIds?.length && <> · {item.datasetIds.map(id => datasetNames.get(id) ?? id).join('、')}</>} · {item.message}
             </li>)}</ul>
           </details>}
-          {!!shown.validationNotes?.length && <details className="rule-flow-disclosure">
-            <summary>校验建议（{shown.validationNotes.length}）</summary>
-            <ul className="rule-flow-notes">{shown.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
+          {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
+            <summary>校验意见（{optimization.validationNotes.length}）</summary>
+            <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
           </details>}
-          {!!shown.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
-            <h3>冲突建议</h3>
-            <p>以下仅为建议，不影响保存和发布：存在冲突时，效果预览与发布按原草稿执行。如需采纳，请修改相关草稿后保存。</p>
-            <ul className="rule-flow-notes">{shown.conflicts.map((item, i) => <li key={i}>
-              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong> · {item.message}
-            </li>)}</ul>
-          </div>}
-          {!shown.summary?.trim() && !steps.length && !shown.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
-        </> : !shouldPolish && !settled && <Empty>{!canPreview ? previewUnavailable ?? '当前账号无法润色此规则配置。'
+          {!optimization.summary?.trim() && !steps.length && !optimization.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
+        </> : !settled && <Empty>{!canPreview ? previewUnavailable ?? '当前账号无法润色此规则配置。'
           : missingScope ? '修正草稿的数据集范围后可润色规则。'
-          : draftsEdited || stalePolish ? '草稿已修改，保存草稿后将重新润色规则。'
-          : polishable ? '正在准备润色规则。' : '填写规则草稿后，保存草稿时将润色规则。'}</Empty>}
+          : !active.length ? '填写规则草稿并保存后，可点击「生成润色」。'
+          : draftsEdited || stalePolish ? '草稿已修改，保存草稿后可点击「生成润色」。'
+          : '尚未润色，效果预览与发布按原草稿执行。点击「生成润色」整理规则。'}</Empty>}
         {settled && settled.status !== 'running' && settled.pages.length > 0 &&
           <details className="rule-flow-disclosure"><summary>查看本次润色进度</summary>
             <div className="rule-disclosure-content"><PiAgentActivity key={settled.revision} pages={settled.pages} running={false} task="润色" /></div>
@@ -435,13 +367,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
         <div id={previewId} hidden={!previewOpen}>
           {previewOpen && <>
-            {optimization && !conflicted && datasets.length > 0 &&
+            {optimization && datasets.length > 0 &&
               <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
             {!datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
               : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
               : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
-              : !previewInput && settled?.status === 'running' && previewRecovery.current?.revision === draftRevision &&
-                previewRecovery.current.rules === draftKey ? <Loading label="正在按当前草稿刷新效果预览" />
+              : !previewInput && polishing ? <Loading label="正在润色规则，完成后开始预览" />
               : !previewInput ? <Empty>{!active.length ? '添加规则后可预览结论。'
                 : !complete ? '请先补全已启用的规则草稿。'
                 : draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可预览结论。'

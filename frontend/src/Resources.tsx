@@ -549,10 +549,10 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
         return complete.config
       }
-      // Rule configurations polish only the revision this click stores, so the
-      // save button owns the trigger instead of every keystroke.
+      // Rule configurations save through the flow, which keeps a polish result
+      // only while it still matches the stored rules. Polishing itself is
+      // started from the polish card, never by saving.
       if (ruleConfiguration && ruleSaveBridge.current) {
-        setBusy('save-polish')
         await ruleSaveBridge.current(persist, controller.signal)
       } else await persist()
     } catch (problem) {

@@ -133,45 +133,63 @@ func TestRulePreviewAcceptsInferredScopeAcrossReaders(t *testing.T) {
 }
 
 // A stale polish result is still refused before sampling, so the editor can
-// refresh it. A conflicting one is advice: the preview runs the drafts instead.
-func TestDraftPreviewRefusesStaleButRunsDraftsOnConflict(t *testing.T) {
+// regenerate it. A current one runs as polished even with conflicts: conflicts
+// are comments, and a draft covered only by a conflict runs as written.
+func TestDraftPreviewRunsPolishedCardsDespiteConflicts(t *testing.T) {
 	cfg := engine.Config{Name: "库存"}
-	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "stock", Name: "补货", Enabled: true, Instruction: "当 数量 小于 3 时，标记为 补货"}}}
+	drafts := ruleDrafts{Logic: []engine.AgentRule{
+		{RuleID: "stock", Name: "补货", Enabled: true, Instruction: "当 数量 小于 3 时，标记为 补货"},
+		{RuleID: "rank", Name: "排序", Enabled: true, Instruction: "按数量升序"},
+	}}
 	stale := engine.RuleOptimization{DraftFingerprint: "old", LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
 		Changes: []string{}, Conflicts: []engine.RuleConflict{}}
 	got, _, err := new(Server).previewSceneRules(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &stale, SampleOnly: true})
 	if err == nil || got != nil || asProblem(err).Details["reason"] != "STALE_RULE_OPTIMIZATION" {
-		t.Fatalf("an outdated result must trigger an automatic refresh: %v %v", got, err)
+		t.Fatalf("an outdated result must be reported: %v %v", got, err)
 	}
-	conflicting := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
-		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"stock"}, Message: "需要确认阈值"}}}
-	for name, input := range map[string]ruleAgentInput{
-		"conflict": {Drafts: drafts, Optimization: &conflicting},
-		"declined": {Drafts: drafts, UseDrafts: true},
-	} {
-		adopted := adoptedRuleOptimization(input)
-		if adopted == nil || len(adopted.Conflicts) != 0 || len(adopted.LogicCards) != 1 || adopted.LogicCards[0].Instruction != drafts.Logic[0].Instruction ||
-			!currentRuleOptimization(*adopted, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
-			t.Fatalf("%s: the drafts must run as written: %+v", name, adopted)
-		}
+	polished := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), Summary: "先补货再排序",
+		LogicCards: []engine.RuleCard{{Title: "补货", Instruction: "数量小于 3 的商品标记为「补货」", SourceRuleIDs: []string{"stock"}}},
+		StyleCards: []engine.RuleCard{}, Changes: []string{"统一了补货口径"},
+		Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"rank"}, Message: "排序方向需要确认"}}}
+	if !currentRuleOptimization(polished, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
+		t.Fatal("fixture must be a valid polish result")
 	}
-	if adoptedRuleOptimization(ruleAgentInput{Drafts: drafts, Optimization: &stale}) != &stale {
-		t.Fatal("a conflict-free result is used as submitted")
+	adopted := adoptedRuleOptimization(ruleAgentInput{Drafts: drafts, Optimization: &polished})
+	if adopted == nil || len(adopted.Conflicts) != 0 || len(adopted.LogicCards) != 2 || adopted.Summary != "" ||
+		adopted.LogicCards[0].Instruction != polished.LogicCards[0].Instruction || adopted.LogicCards[1].Instruction != "按数量升序" ||
+		!currentRuleOptimization(*adopted, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
+		t.Fatalf("polished cards must run, with the conflicted draft appended as written: %+v", adopted)
+	}
+	if len(polished.Conflicts) != 1 || len(polished.LogicCards) != 1 {
+		t.Fatal("the submitted result must not change in place")
+	}
+	clean := polished
+	clean.Conflicts = []engine.RuleConflict{}
+	clean.LogicCards = append(slices.Clone(polished.LogicCards), engine.RuleCard{Title: "排序", Instruction: "按数量升序排列", SourceRuleIDs: []string{"rank"}})
+	if got := adoptedRuleOptimization(ruleAgentInput{Drafts: drafts, Optimization: &clean}); got.Summary != "先补货再排序" || len(got.LogicCards) != 2 {
+		t.Fatalf("a conflict-free result runs exactly as polished: %+v", got)
+	}
+	if got := adoptedRuleOptimization(ruleAgentInput{Drafts: drafts, UseDrafts: true}); len(got.LogicCards) != 2 || got.LogicCards[0].Instruction != drafts.Logic[0].Instruction {
+		t.Fatalf("without a polish result the drafts run as written: %+v", got)
 	}
 }
 
-// A conflicting polish result neither blocks publishing nor drops a rule: the
-// published reader runs the drafts, and a stale result is removed on save.
-func TestConflictingOrStalePolishFallsBackToDrafts(t *testing.T) {
+// Published rules follow the same rule: a current polish result runs as
+// polished despite conflicts, and a stale one is removed on save.
+func TestPublishedRulesUsePolishAndDropStaleResults(t *testing.T) {
 	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "threshold", Enabled: true, Name: "差额", Instruction: "复核差额"}}}
 	cfg := engine.Config{Name: "对账", AgentLogicRules: drafts.Logic, RuleOptimization: &engine.RuleOptimization{
-		DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
-		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"threshold"}, Message: "请确认差额阈值"}}}}
+		DraftFingerprint: drafts.fingerprint(), StyleCards: []engine.RuleCard{}, Changes: []string{},
+		LogicCards: []engine.RuleCard{{Title: "差额", Instruction: "差额超过 100 元时标记为「待复核」", SourceRuleIDs: []string{"threshold"}}},
+		Conflicts:  []engine.RuleConflict{{SourceRuleIDs: []string{"threshold"}, Message: "请确认差额阈值"}}}}
 	published := publishedEffectRules(cfg)
-	if len(published.LogicCards) != 1 || published.LogicCards[0].Instruction != "复核差额" {
-		t.Fatalf("a conflicted rule must still run as drafted: %+v", published)
+	if len(published.LogicCards) != 1 || published.LogicCards[0].Instruction != "差额超过 100 元时标记为「待复核」" || len(published.Conflicts) != 0 {
+		t.Fatalf("the polished rule must run despite the comment: %+v", published)
 	}
 	cfg.RuleOptimization.DraftFingerprint = "old"
+	if got := publishedEffectRules(cfg); got.LogicCards[0].Instruction != "复核差额" {
+		t.Fatalf("a stale result falls back to the drafts: %+v", got)
+	}
 	raw, _ := json.Marshal(cfg)
 	if err := new(Server).configShape(ruleConfigurations, raw); err != nil {
 		t.Fatalf("a stale polish result must not block saving: %v", err)

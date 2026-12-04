@@ -135,12 +135,13 @@ func effectRule(optimization engine.RuleOptimization, scopeID string) body {
 }
 
 // publishedEffectRules returns the rules that execute: the polish result when it
-// is current and free of conflicts, otherwise the drafts as written. Polishing
-// is advice, so a stale or conflicting result never stops the drafts.
+// is current (its conflicts are comments, and conflicted drafts without a card
+// run as written), otherwise the drafts as written. A stale or missing polish
+// result never stops the drafts.
 func publishedEffectRules(cfg engine.Config) engine.RuleOptimization {
-	if cfg.RuleOptimization != nil && len(cfg.RuleOptimization.Conflicts) == 0 &&
+	if cfg.RuleOptimization != nil &&
 		currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
-		return *cfg.RuleOptimization
+		return executedRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules)
 	}
 	cards := func(drafts []engine.AgentRule) []engine.RuleCard {
 		out := make([]engine.RuleCard, 0, len(drafts))
@@ -323,9 +324,6 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	}
 	scopeID := rulePreviewScope(cfg, datasetID)
 	rules := publishedEffectRules(cfg)
-	if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
-		return nil, 0, badConfig("/optimization", "此版本的数据集有待确认的规则冲突")
-	}
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(1)))
 	if err := rulePreviewActivity(rq.r.Context(), "executing", fmt.Sprintf("正在生成第 %d 版的效果预览。", input.Version)); err != nil {
 		return nil, 0, err
@@ -342,10 +340,8 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	if err := s.applyPublishedPreview(rq.r.Context(), datasetID, &sample, version.RulePackage); err != nil {
 		return nil, 0, err
 	}
+	// A blank design gets the default business-operations design when rendered.
 	datasetRule := effectRule(rules, scopeID)
-	if datasetRule == nil && strings.TrimSpace(design) == "" {
-		design = "依据采样范围，概括一至三项最有依据的业务观察。"
-	}
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, code, "published", strconv.Itoa(input.Version)))
 	cacheScope := fingerprint([]string{"published", kind, code, strconv.Itoa(input.Version)})
 	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, datasetRule, cacheScope, false, func() error {
@@ -585,7 +581,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			return nil, 0, sectionError(err, unit.Code, false)
 		}
 		resolvedUnits = append(resolvedUnits, version.Config)
-		rules := publishedEffectRules(cfg)
 		unitDesign := rulePreviewAnalysis(cfg, version.Config)
 		unitInputs := []conclusionDatasetInput{}
 		joint := map[string]*combinedGroup{}
@@ -599,15 +594,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			completeInputs, unitComplete = false, false
 		}
 		for i, dataset := range configured {
-			scopeID := rulePreviewScope(cfg, dataset.DatasetID)
-			if rules.HasConflictForDataset(scopeID, cfg.AgentLogicRules, cfg.AgentStyleRules) {
-				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
-				name := effectDatasetName(dataset, binding.Table.Name, i)
-				notices = append(notices, unit.Title+" · "+name+"有待确认的规则冲突。")
-				outcome.Notes = append(outcome.Notes, "数据集「"+name+"」有待确认的规则冲突，未参与本次结论。")
-				completeInputs, unitComplete = false, false
-				continue
-			}
 			queryStarted := time.Now()
 			artifact, proof, err := s.topicDatasetArtifact(rq, started, topic, unit, version, cfg, dataset, params, topicSampleLimit, unitDesign)
 			timing.query += time.Since(queryStarted)
