@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"rulehub/internal/engine"
 )
@@ -189,6 +190,17 @@ func clipBytes(text string, limit int) string {
 
 // synthesizeProcessed makes all selected processed rows available to one read-only
 // conclusion script. Keep transport numbers exact when JavaScript decodes the request.
+// delegateConclusion lets the conclusion writer use dataset sub-agents when
+// there are several datasets and the request still has room for the longer
+// attempt; otherwise it writes alone within the usual budget.
+func delegateConclusion(ctx context.Context, datasets int) bool {
+	if datasets < 2 {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) >= piDelegatedReportBudget
+}
+
 func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
 	// A blank unit design falls back to the default business-operations design.
 	design = unitDesignOrDefault(design)
@@ -224,7 +236,14 @@ func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, 
 	}
 	var candidate processedReportCandidate
 	var report *topicConclusionReport
-	err := s.piAgent.run(ctx, "processed-conclusion", body{"title": title, "design": design, "datasets": wire}, &candidate, func() error {
+	payload := body{"title": title, "design": design, "datasets": wire}
+	writeCtx := ctx
+	if delegateConclusion(ctx, len(wire)) {
+		// The writer may hand each dataset to a sub-agent first, which needs a longer attempt.
+		payload["delegate"] = true
+		writeCtx = context.WithValue(ctx, piBudgetKey{}, piDelegatedReportBudget)
+	}
+	err := s.piAgent.run(writeCtx, "processed-conclusion", payload, &candidate, func() error {
 		var err error
 		report, err = candidate.finish(inputs)
 		return err

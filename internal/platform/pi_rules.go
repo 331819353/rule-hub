@@ -31,6 +31,14 @@ const piCallBudget = 52 * time.Second
 const datasetProcessingBudget = 5 * time.Minute
 const piTopicReportBudget = 100 * time.Second
 
+// piDelegatedReportBudget is one attempt of a conclusion written with dataset
+// sub-agents: their parallel analysis runs before the writer's own work. Pi
+// stops that run at 150 seconds, inside this budget.
+const piDelegatedReportBudget = 155 * time.Second
+
+// piBudgetKey overrides the attempt budget for one Pi call.
+type piBudgetKey struct{}
+
 // datasetAuthoringBudget leaves one planning/trial window per configured
 // source for binding and trial, and a final window for the combined conclusion.
 func datasetAuthoringBudget(n int) time.Duration {
@@ -136,6 +144,9 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	// request's own deadline. A retry starts only while the request has at
 	// least half a budget left, because a model run rarely finishes in less.
 	budget := piOperationBudget(operation)
+	if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
+		budget = override
+	}
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	const attempts = 2

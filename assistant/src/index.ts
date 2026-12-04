@@ -8,10 +8,11 @@ import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { arr, obj, str } from '@earendil-works/pi-schema'
 import {
   CandidateValidationError, CandidateValidationLimitError, ModelProviderRejectedError, WorkflowIncompleteError,
-  maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity,
+  maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity, type WorkflowTask,
 } from './agent-workflow.js'
 import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
-import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, runProcessedReport, type ProcessedDataset } from './processed-report.js'
+import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, runProcessedReport, writerDatasets, type ProcessedDataset } from './processed-report.js'
+import { datasetBriefPrompt, groupDatasets, runDatasetBrief } from './dataset-brief.js'
 import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
 import { SandboxCapacityError } from './sandbox.js'
 import { analysisParameters, analysisPrompt, dataScriptParameters, dataScriptPrompt, runAnalysisScript } from './analysis-script.js'
@@ -438,27 +439,70 @@ async function executeAnalysis(input: Record<string, unknown>, signal: AbortSign
  * rules and schemas. The sandbox resolves comparisons over all selected outputs. */
 async function writeProcessedReport(input: Record<string, unknown>, signal: AbortSignal) {
   const { title, design } = input
-  const datasets = input.datasets as ProcessedDataset[]
-  if (!Array.isArray(datasets) || !datasets.length || datasets.some(d => !d.id || !Array.isArray(d.rows))) {
+  const received = input.datasets as ProcessedDataset[]
+  if (!Array.isArray(received) || !received.length || received.some(d => !d.id || !Array.isArray(d.rows))) {
     throw new Error('结论输入缺少加工数据集')
   }
+  // Analysis unit names are kept only to catch them being written as units.
+  const unitNames = received.map(d => d.unit ?? '').filter(Boolean)
+  const datasets = writerDatasets(received)
   const tools = [inspectDataTool(new Map(datasets.map(d => [d.id, d.rows])))]
   if (input.mode === 'plan-chunks') {
+    let notes: string[] = []
+    const manifest = Array.isArray(input.manifest) ? writerDatasets(input.manifest as ProcessedDataset[]) : input.manifest
     return runAgent({ operation: 'processed-conclusion', systemPrompt: chunkReportPrompt, tools, signal,
-      input: { title, design, datasets: input.manifest, diagnostic: input.diagnostic, previousScript: input.previousScript,
+      input: { title, design, datasets: manifest, diagnostic: input.diagnostic, previousScript: input.previousScript,
         faultProfile: Array.isArray(input.faultRows) ? profileRows(input.faultRows) : undefined },
       submit: { name: 'run_report_reducer', label: '验证分块结论脚本', description: '跨块累计，最后一次生成报告。', parameters: scriptParameters,
-        verification: '跨块状态、证据行号和设计要求', validate: async ({ script }) => {
-          await trialReport(script, datasets, signal)
+        verification: '跨块状态、证据行号和设计要求', advisoryReview: () => notes, validate: async ({ script }) => {
+          notes = readabilityNotes(await trialReport(script, datasets, signal), datasets, unitNames)
           return { script }
         } } })
   }
+  const tasks = input.delegate === true && datasets.length >= 2 ? datasetBriefTasks(title, design, datasets, signal) : []
   return runAgent({
-    operation: 'processed-conclusion', systemPrompt: processedReportPrompt, signal, tools,
+    operation: 'processed-conclusion', systemPrompt: tasks.length ? processedReportPrompt + delegatedReportPrompt : processedReportPrompt,
+    signal, tools, tasks,
     input: { title, design, datasets: processedManifest(datasets) },
     submit: { name: 'run_conclusion', label: '依据加工数据生成结论', description: '在所选数据集的完整加工记录上验证并生成报告。',
       parameters: scriptParameters, validate: ({ script }) => runProcessedReport(script, datasets, signal),
+      advisoryReview: report => readabilityNotes(report, datasets, unitNames),
       verification: '数据集范围、加工记录引用与展示规则' },
+  })
+}
+
+// Added to the conclusion writer's instructions when dataset sub-agents are available.
+const delegatedReportPrompt = `
+本次有多个数据集。制定计划后，先调用 assign_tasks 把每个数据集分析子任务分配给对应的计划步骤。子任务返回的指标和发现由沙箱从该集完整加工记录计算，已覆盖这些数据集的字段和口径：收到后不必再用 inspect_data 检查已完成的数据集，直接据此确定按设计保留的指标、重点和跨集比较，编写结论函数。结论函数仍须从 rows 重新计算并引用 rows 中的行号。某个子任务未完成时，由你直接完成该数据集的分析。`
+
+// A sub-agent stops early enough to leave the writer time to finish.
+const briefTimeoutMs = 50_000
+
+/**
+ * Builds one sub-agent task per group of datasets for the conclusion writer.
+ * Each sub-agent writes and trial-runs an analysis function over its own
+ * datasets and returns figures and findings computed by the sandbox. The
+ * main agent decides whether and when to assign them.
+ */
+function datasetBriefTasks(title: unknown, design: unknown, datasets: ProcessedDataset[], requestSignal: AbortSignal): WorkflowTask[] {
+  return groupDatasets(datasets).map((group, index) => {
+    const names = group.map(dataset => dataset.id + '「' + dataset.name + '」').join('、')
+    return {
+      id: 'brief-' + (index + 1),
+      description: '分析数据集 ' + names + '，返回沙箱计算的关键指标和带行号的发现',
+      run: (signal, step) => runAgent({
+        operation: 'dataset-brief', systemPrompt: datasetBriefPrompt, planFirst: false,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(briefTimeoutMs)]),
+        logPrefix: '子任务' + (index + 1) + '（' + group.map(dataset => dataset.name).join('、') + '）：',
+        entryBase: (index + 1) * 1000,
+        input: { title, design, step, datasets: processedManifest(group) },
+        tools: [inspectDataTool(new Map(group.map(dataset => [dataset.id, dataset.rows])))],
+        submit: {
+          name: 'run_dataset_brief', label: '试跑数据集分析函数', description: '在所负责数据集的完整加工记录上运行分析函数，返回指标和发现。',
+          parameters: scriptParameters, validate: ({ script }) => runDatasetBrief(script, group, signal),
+        },
+      }, requestSignal),
+    }
   })
 }
 
@@ -590,7 +634,10 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   }
   // Topic writing includes a separate business review. Go cancels this request
   // on client disconnect or when the overall preview/query deadline arrives.
-  const deadline = AbortSignal.timeout(['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
+  // A conclusion written with dataset sub-agents gets a longer deadline; the
+  // platform asks for it only when its own request has that time left.
+  const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 150_000
+    : ['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestId = request.headers['x-request-id']

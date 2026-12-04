@@ -30,3 +30,25 @@ test('keeps the hard checks on title and citations', () => {
   assert.throws(() => checkReport({ title: 't', sections, references: [{ dataset: 'd9', row: 1 }] }, datasets))
   assert.deepEqual(checkReport({ title: '无发现', sections: [], references: [] }, datasets), { title: '无发现', sections: [], references: [] })
 })
+
+test('the writer never receives the analysis unit name, section code or per-dataset design', async () => {
+  const { writerDatasets } = await import('../dist/processed-report.js')
+  const [dataset] = writerDatasets([{ id: 'd1', name: '订单', unit: 'aa', sectionCode: 's1', design: '思路', datasetId: 'o', rule: {}, rows: [] }])
+  assert.deepEqual(Object.keys(dataset).sort(), ['datasetId', 'id', 'name', 'rows', 'rule'])
+})
+
+test('readability notes flag process wording, raw field names and a unit name used as a unit', async () => {
+  const { readabilityNotes } = await import('../dist/processed-report.js')
+  const columns = [{ field: 'amount_sum', label: '金额合计' }, { field: '区域', label: '区域' }]
+  const report = { title: '经营概况', sections: [
+    { heading: '概况', items: ['金额合计 210 aa，口径校验一致', 'amount_sum 最高的是华东'] },
+    { heading: '明细', columns: ['区域', '金额合计'], rows: [['华东', '210']] },
+  ] }
+  const notes = readabilityNotes(report, [{ id: 'd1', columns, rows: [] }], ['aa'])
+  assert.equal(notes.length, 3)
+  assert.match(notes[0], /口径校验/)
+  assert.match(notes[1], /amount_sum→金额合计/)
+  assert.match(notes[2], /「aa」是分析单元名称/)
+  const clean = { title: '经营概况', sections: [{ heading: '概况', items: ['华东金额合计 210 元，占全部的 70%'] }] }
+  assert.deepEqual(readabilityNotes(clean, [{ id: 'd1', columns, rows: [] }], ['aa']), [])
+})

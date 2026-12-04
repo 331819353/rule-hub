@@ -79,3 +79,38 @@ func TestRequestDeadlineBoundsContext(t *testing.T) {
 		t.Fatalf("deadline in %v, ok %v", time.Until(deadline), ok)
 	}
 }
+
+// Sub-agents are offered only for several datasets with time for the longer attempt.
+func TestDelegateConclusionNeedsDatasetsAndTime(t *testing.T) {
+	if delegateConclusion(t.Context(), 1) || !delegateConclusion(t.Context(), 2) {
+		t.Fatal("delegation must depend on the dataset count")
+	}
+	short, cancel := context.WithTimeout(t.Context(), piDelegatedReportBudget-time.Second)
+	defer cancel()
+	long, cancelLong := context.WithTimeout(t.Context(), piDelegatedReportBudget+time.Second)
+	defer cancelLong()
+	if delegateConclusion(short, 3) || !delegateConclusion(long, 3) {
+		t.Fatal("delegation must fit the request deadline")
+	}
+}
+
+// A delegated conclusion runs with its longer attempt budget.
+func TestPiBudgetOverrideExtendsAttempt(t *testing.T) {
+	shortPiBudget(t, 100*time.Millisecond)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case <-time.After(300 * time.Millisecond):
+			_ = json.NewEncoder(w).Encode(body{"ok": true})
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	client := &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	var result struct{ OK bool }
+	ctx := context.WithValue(t.Context(), piBudgetKey{}, time.Second)
+	if err := client.run(ctx, "processed-conclusion", body{}, &result); err != nil || !result.OK || calls.Load() != 1 {
+		t.Fatalf("result %+v, error %v, calls %d", result, err, calls.Load())
+	}
+}

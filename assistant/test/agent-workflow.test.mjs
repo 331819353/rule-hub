@@ -666,6 +666,63 @@ test('a processed conclusion reads both complete datasets and resolves reference
   assert.ok(!JSON.stringify(manifest).includes('late-a'))
 })
 
+// The writer hands each dataset to a sub-agent, uses the sandbox-computed
+// briefs, and still delivers when one sub-agent fails its checks.
+test('a delegated conclusion assigns dataset sub-agents and finishes when one fails', { timeout: 20_000 }, async t => {
+  const goodBrief = '({datasets})=>({datasets:datasets.map(d=>({id:d.id,metrics:[{name:"合计",value:d.rows.reduce((s,r)=>s+Number(r.value),0)}],findings:[{text:"末项",rows:[d.rows.length]}]}))})'
+  const badBrief = '({datasets})=>({datasets:datasets.map(d=>({id:d.id,findings:[{text:"越界",rows:[99]}]}))})'
+  const report = '({datasets})=>({title:"汇总",sections:[{heading:"合计",layout:"bullets",items:datasets.map(d=>d.name+" "+d.rows.length+" 行")}],references:datasets.map(d=>({dataset:d.id,row:1}))})'
+  let assigned
+  const service = await startService(t, payload => {
+    const tools = payload.messages.filter(message => message.role === 'tool').length
+    if (payload.tools.some(item => item.function.name === 'run_dataset_brief')) {
+      const own = messageText(payload.messages.find(message => message.role === 'user'))
+      return tool('run_dataset_brief', { script: own.includes('"d2"') ? badBrief : goodBrief })
+    }
+    assert.ok(payload.tools.some(item => item.function.name === 'assign_tasks'))
+    if (tools === 2) assigned = JSON.parse(lastToolFeedback(payload))
+    return [
+      tool('plan_task', { steps: ['分析各数据集', '编写综合结论'] }),
+      tool('assign_tasks', { assignments: [{ taskId: 'brief-1', step: 1 }, { taskId: 'brief-2', step: 1 }] }),
+      tool('run_conclusion', { script: report }),
+      tool('complete_task', { candidate: 'v1', checks: ['已核对子任务结果'] }),
+    ][tools]
+  })
+  const datasets = ['A', 'B'].map((name, i) => ({ id: 'd' + (i + 1), datasetId: name, name, unit: '比较', rule: { logic: [name], style: [] },
+    rows: [{ value: 1 + i }, { value: 10 }] }))
+  const resp = await service.run('processed-conclusion', { title: '比较', design: '合计', datasets, delegate: true },
+    AbortSignal.timeout(15_000), undefined, undefined, { Accept: 'application/x-ndjson' })
+  assert.equal(resp.status, 200)
+  const frames = (await resp.text()).trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(frames.at(-1).type, 'complete')
+  assert.equal(frames.at(-1).data.title, '汇总')
+  const [ok, failed] = assigned.results
+  assert.deepEqual([ok.taskId, ok.status, ok.result.datasets[0].metrics[0].value], ['brief-1', 'completed', '11'])
+  assert.deepEqual([failed.taskId, failed.status], ['brief-2', 'failed'])
+  // Sub-agent lines carry their own prefix and entry range, apart from the writer's.
+  const worker = frames.filter(frame => frame.type === 'data' && frame.data.message.startsWith('子任务1（A）：'))
+  assert.ok(worker.length > 0 && worker.every(frame => !frame.data.modelAttempt || frame.data.modelAttempt > 1000))
+  assert.ok(frames.filter(frame => frame.data?.modelAttempt && !frame.data.message.startsWith('子任务')).every(frame => frame.data.modelAttempt < 1000))
+  const logs = await service.workflowLogs(3)
+  const main = logs.find(log => log.operation === 'processed-conclusion')
+  assert.deepEqual([main.status, main.assignedTasks, main.failedTasks], ['completed', 2, 1])
+  assert.equal(logs.filter(log => log.operation === 'dataset-brief').length, 2)
+})
+
+test('a conclusion without delegation offers no sub-agents', async t => {
+  const report = '({datasets})=>({title:"汇总",sections:[{heading:"合计",layout:"bullets",items:["一项"]}],references:[{dataset:"d1",row:1}]})'
+  const service = await startService(t, payload => {
+    assert.ok(!payload.tools.some(item => item.function.name === 'assign_tasks'))
+    const tools = payload.messages.filter(message => message.role === 'tool').length
+    return [tool('plan_task', { steps: ['编写结论'] }), tool('run_conclusion', { script: report }),
+      tool('complete_task', { candidate: 'v1', checks: ['已核对'] })][tools]
+  })
+  const datasets = ['A', 'B'].map((name, i) => ({ id: 'd' + (i + 1), datasetId: name, name, unit: '比较', rule: {}, rows: [{ value: 1 }] }))
+  const resp = await service.run('processed-conclusion', { title: '比较', design: '合计', datasets })
+  assert.equal(resp.status, 200)
+  assert.equal((await resp.json()).title, '汇总')
+})
+
 // Check a valid, partition-independent function that nevertheless pollutes the
 // API's one-record-per-order dataset with a seemingly plausible total row.
 test('rejects an extra summary in a one-record-per-input rule', async () => {

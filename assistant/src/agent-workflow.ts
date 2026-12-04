@@ -85,6 +85,10 @@ export type Workflow<Parameters extends object, Result extends object> = {
   planFirst?: boolean
   unlimitedRounds?: boolean
   feedback?: string
+  // A sub-agent shares its parent's log: its lines carry a prefix and its
+  // entry numbers start at entryBase so they never replace the parent's lines.
+  logPrefix?: string
+  entryBase?: number
   onActivity?: (activity: WorkflowActivity) => void
   onFinished?: (outcome: { status: string; rejected: number }) => void
 }
@@ -167,7 +171,7 @@ type Assignment = {
 
 export async function runWorkflow<Parameters extends object, Result extends object>(
   { agent: agentProfile, sessionId, workerSessionId, operation, requestId, systemPrompt, input, signal, model, streamFn, submit, tools = [], tasks = [],
-    planFirst = true, unlimitedRounds = false, feedback, onActivity, onFinished }: Workflow<Parameters, Result>,
+    planFirst = true, unlimitedRounds = false, feedback, logPrefix = '', entryBase = 0, onActivity, onFinished }: Workflow<Parameters, Result>,
 ): Promise<Result> {
   let stage: Stage = planFirst ? 'planning' : 'executing'
   let turns = 0
@@ -202,10 +206,10 @@ export async function runWorkflow<Parameters extends object, Result extends obje
 
   // Every log entry gets its own number; a streaming entry keeps its number so
   // the editor replaces it in place instead of adding a line per fragment.
-  let entries = 0
+  let entries = entryBase
   const log = (message: string, id?: number, at: Stage | WorkflowActivity['stage'] = stage) => {
     if (!onActivity || signal.aborted || at === 'completed' || !message) return
-    onActivity({ stage: at, message: clipActivity(message), ...(id ? { modelAttempt: id } : {}) })
+    onActivity({ stage: at, message: clipActivity(logPrefix + message), ...(id ? { modelAttempt: id } : {}) })
   }
   // Tool labels, filled in once the tools exist, so the log names tools in business words.
   const labels = new Map<string, string>()
