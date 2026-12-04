@@ -196,7 +196,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const optimization = (stalePolish ? undefined : config.ruleOptimization) as Optimization | undefined
   const steps = optimization ? [...optimization.logicCards, ...optimization.styleCards] : []
   const datasets = sceneDatasets(config, tables)
-  const explicitDatasets = Array.isArray(config.datasets)
   const datasetNames = sceneDatasetNames(datasets, tables)
   const missingScope = [...drafts.logic, ...drafts.style].some(rule => {
     const scope = rule as RuleDatasetScope
@@ -370,7 +369,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 : !complete ? '请先补全已启用的规则草稿。'
                 : draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可预览结论。'
                 : '正在准备规则预览。'}</Empty>
-              : <RuleEffectResults key={previewInput} path={path} csrf={csrf} input={previewInput} explicitDatasets={explicitDatasets}
+              : <RuleEffectResults key={previewInput} path={path} csrf={csrf} input={previewInput}
                 datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
                   status: !dataset.tableId ? 'unconfigured' : 'ready',

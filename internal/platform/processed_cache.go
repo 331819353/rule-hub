@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -81,7 +82,13 @@ func reuseProcessed[T any](ctx context.Context, slot dailyCacheEntry, compute fu
 
 // noteDatasetCache reports whether all selected datasets hit or missed while
 // leaving the existing final-response cache header available to its callers.
+// datasetCacheHeaderMu guards the cache-status header, which concurrently
+// processed datasets of one preview update on the same response.
+var datasetCacheHeaderMu sync.Mutex
+
 func noteDatasetCache(rq *request, status string) {
+	datasetCacheHeaderMu.Lock()
+	defer datasetCacheHeaderMu.Unlock()
 	const header = "X-RuleHub-Dataset-Cache"
 	if previous := rq.w.Header().Get(header); previous != "" && previous != status {
 		status = "MIXED"

@@ -131,6 +131,11 @@ const repairFeedback = {
   preview_contract: '请检查标题、正文片段和备注的结构与大小。样本行号须对应实际输入，主题预览的行号数组应为空。',
   processed_evidence: '请核对报告布局、实际存在的样式路径和逐数据集的证据行号。通过工具验证后复核，再交付。',
   topic_synthesis: '请按主题设计组织至少一个有内容的板块，并引用输入中实际存在的单元 id 或证据 id。',
+  // Sent when the platform retries a run that ended without a result.
+  retry_turn_limit: '上次运行在允许的轮次内没有完成。请先简要确定字段和统计口径，直接提交最简单可行的结果，避免反复修改。',
+  retry_validation: '上次提交的结果连续未通过平台校验。请逐条对照工具返回的校验反馈，核对字段名、加工粒度和预期结果后再提交。',
+  retry_timeout: '上次运行未在时限内完成。请缩短推理，优先提交最简单可行、能通过校验的结果。',
+  retry_incomplete: '上次运行没有提交结果。请简化方案，尽早通过工具提交可校验的结果。',
 } as const
 const legacyAgentProfiles = {
   'page-help': 'page-help',

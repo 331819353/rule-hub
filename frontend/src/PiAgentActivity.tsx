@@ -11,14 +11,13 @@ export type PiActivity = {
 }
 const logTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 
-// A streamed entry (one with an entry number) is updated in place. A model
-// response streams several blocks at once, so the matching entry is searched
-// among the trailing run of numbered entries; an entry without a number (such
-// as the start of the next model turn) ends that run, so numbers that restart
-// in a later workflow never merge with earlier lines.
+// A streamed entry (one with an entry number) is updated in place. The
+// platform numbers entries uniquely per Pi attempt, and datasets processed in
+// parallel interleave their lines, so the matching entry is searched in the
+// whole log of this request.
 export function appendPiActivity(pages: PiActivity[], event: PiActivity, sameRequest = true) {
   if (sameRequest && event.modelAttempt) {
-    for (let i = pages.length - 1; i >= 0 && pages[i].modelAttempt; i--) {
+    for (let i = pages.length - 1; i >= 0; i--) {
       if (pages[i].modelAttempt === event.modelAttempt) {
         pages[i] = event
         return

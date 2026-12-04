@@ -3,11 +3,15 @@ package platform
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 )
 
 const previewStreamType = "application/x-ndjson"
 
 type previewStream struct {
+	// mu serializes frames, because datasets of one preview are processed
+	// concurrently and each reports its own progress on this stream.
+	mu        sync.Mutex
 	w         http.ResponseWriter
 	requestID string
 	started   bool
@@ -24,6 +28,8 @@ func (rq *request) acceptPreviewStream() {
 
 // sendData flushes one intermediate update through the browser and reverse proxy.
 func (stream *previewStream) sendData(data body) error {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
 	if !stream.started {
 		stream.w.Header().Set("Content-Type", previewStreamType+"; charset=utf-8")
 		stream.w.Header().Set("Cache-Control", "no-store")
@@ -38,6 +44,8 @@ func (stream *previewStream) sendData(data body) error {
 
 // finish preserves the result or its original API error after headers were sent.
 func (stream *previewStream) finish(data any, err error) {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
 	frame := body{"type": "complete", "data": data}
 	if err != nil {
 		p := asProblem(err)

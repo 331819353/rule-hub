@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -58,6 +59,22 @@ const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 
 type piRequestIDKey struct{}
 
+// piDatasetLabelKey names the dataset a Pi call works for. Datasets of one
+// preview run concurrently, so their log lines carry the name to stay readable.
+type piDatasetLabelKey struct{}
+
+// piRetryFeedbackKey carries the repair feedback a whole dataset retry sends
+// with each of its Pi calls, so the model knows why the last run failed.
+type piRetryFeedbackKey struct{}
+
+// piActivityLanes numbers every Pi attempt in this process. A streamed log line
+// is identified by lane and the agent's own entry number, so lines of
+// concurrent or successive attempts never replace one another in the editor.
+var piActivityLanes atomic.Int64
+
+// piActivityLaneSize leaves room for every entry number of one attempt.
+const piActivityLaneSize = 10_000
+
 type piAgentClient struct {
 	endpoint        string
 	token           string
@@ -85,10 +102,17 @@ func (client *piAgentClient) run(ctx context.Context, operation string, input an
 	var activity func(piActivity) error
 	if stream, ok := ctx.Value(piPreviewActivityKey{}).(*previewStream); ok {
 		if label := rulePreviewWorkflowLabels[operation]; label != "" {
-			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "Pi Agent · " + label}); err != nil {
+			prefix := ""
+			if name, _ := ctx.Value(piDatasetLabelKey{}).(string); name != "" {
+				prefix = "「" + name + "」"
+			}
+			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "Pi Agent · " + prefix + label}); err != nil {
 				return err
 			}
-			activity = stream.sendPiActivity
+			activity = func(event piActivity) error {
+				event.Message = prefix + event.Message
+				return stream.sendPiActivity(event)
+			}
 		}
 	}
 	return client.runWithActivity(ctx, operation, input, output, activity, checks...)
@@ -115,7 +139,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	const attempts = 2
-	feedback := ""
+	feedback, _ := ctx.Value(piRetryFeedbackKey{}).(string)
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && activity != nil {
 			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
@@ -124,7 +148,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		}
 		started := time.Now()
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
-		err = client.runOnce(attemptCtx, requestID, operation, feedback, encoded, output, activity)
+		err = client.runOnce(attemptCtx, requestID, operation, feedback, encoded, output, laneActivity(activity))
 		cancelAttempt()
 		if timing != nil {
 			timing.recordPi(operation, time.Since(started))
@@ -140,17 +164,55 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 			return nil
 		}
 		validationFeedback := piValidationFeedback(operation, err)
+		if validationFeedback == "" {
+			validationFeedback = piReasonFeedback(err)
+		}
 		var failure *problem
 		if errors.As(err, &failure) {
 			slog.WarnContext(ctx, "rule processing attempt failed", "request_id", requestID, "operation", operation,
 				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
-		if attempt == attempts || (validationFeedback == "" && !retryablePiFailure(err)) || !waitPiRetry(ctx, budget/2) {
+		if attempt == attempts || (piValidationFeedback(operation, err) == "" && !retryablePiFailure(err)) || !waitPiRetry(ctx, budget/2) {
 			break
 		}
 		feedback = validationFeedback
 	}
 	return err
+}
+
+// laneActivity gives one Pi attempt its own range of log entry numbers.
+func laneActivity(activity func(piActivity) error) func(piActivity) error {
+	if activity == nil {
+		return nil
+	}
+	lane := piActivityLanes.Add(1) * piActivityLaneSize
+	return func(event piActivity) error {
+		if event.ModelAttempt > 0 {
+			event.ModelAttempt = int(lane) + event.ModelAttempt%piActivityLaneSize
+		}
+		return activity(event)
+	}
+}
+
+// piReasonFeedback picks the repair feedback for a run that ended without a
+// result, from the outcome Pi reported. Transport failures get none.
+func piReasonFeedback(err error) string {
+	var failure *problem
+	if !errors.As(err, &failure) {
+		return ""
+	}
+	reason, _ := failure.Details["reason"].(string)
+	switch {
+	case reason == "turn_limit":
+		return "retry_turn_limit"
+	case reason == "validation_limit" || failure.Code == "INVALID_PI_OUTPUT" || failure.Code == "CALCULATION_MISMATCH":
+		return "retry_validation"
+	case reason == "timeout" || failure.Code == "PI_TIMEOUT":
+		return "retry_timeout"
+	case reason != "" || failure.Code == "PI_RUN_FAILED":
+		return "retry_incomplete"
+	}
+	return ""
 }
 
 func piValidationFeedback(operation string, err error) string {

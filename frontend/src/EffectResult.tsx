@@ -65,73 +65,61 @@ export function PublishedRulePreview({ path, version }: { path: string; version:
 }
 
 type PreviewOutcome<T> = { data: T } | { error: unknown }
-type UnitConclusionResponse = { unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & { message?: string } }
+/** One dataset's part in the combined conclusion, as the platform reports it. */
+type DatasetOutcome = {
+  id: string
+  name: string
+  status: 'processed' | 'failed' | 'unconfigured'
+  capabilityGaps?: RuleDiagnostic[]
+  error?: { code: string; message: string; details?: JsonObject }
+  errorStatus?: number
+  requestId?: string
+}
+type UnitConclusionResponse = {
+  unitConclusion: TopicConclusionReport | null
+  fallback?: PreviewFallback & { message?: string }
+  datasets?: DatasetOutcome[]
+}
 type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
 
-/** Runs one opened preview in dataset order and combines progress into one log. */
-export function RuleEffectResults({ path, csrf, input, datasets, explicitDatasets }: {
-  path: string; csrf: string; input: string; datasets: RulePreviewDataset[]; explicitDatasets: boolean
+/**
+ * Runs one opened preview as a single request: the platform processes the
+ * datasets in parallel, retries a failed one once, and writes the combined
+ * conclusion from those that succeeded. Datasets left out are listed with the
+ * reason so the author can see what the conclusion does not cover.
+ */
+export function RuleEffectResults({ path, csrf, input, datasets }: {
+  path: string; csrf: string; input: string; datasets: RulePreviewDataset[]
 }) {
-  const [results, setResults] = useState<Record<string, PreviewOutcome<PreviewResponse>>>({})
   const [conclusion, setConclusion] = useState<PreviewOutcome<UnitConclusionResponse>>()
   const [pages, setPages] = useState<PiActivity[]>([])
   const [running, setRunning] = useState(true)
-  const readyIDs = JSON.stringify(datasets.filter(dataset => dataset.status === 'ready').map(dataset => dataset.id))
-  const allReady = datasets.every(dataset => dataset.status === 'ready')
+  const anyReady = datasets.some(dataset => dataset.status === 'ready')
 
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    const requestInput = JSON.parse(input)
     const history: PiActivity[] = []
-    setResults({})
     setConclusion(undefined)
     setPages([])
-    setRunning(true)
-
-    function query<Result>(action: string, body: object) {
-      let received = false
-      return withPreviewConnectionRecovery(() => adminPreviewStream<Result, PiActivity>(path + action, {
-        method: 'POST', csrf, signal, body,
-      }, event => {
-        if (signal.aborted) return
-        appendPiActivity(history, event, received)
-        received = true
-        setPages([...history])
-      }), signal, () => !received)
-    }
+    setRunning(anyReady)
+    if (!anyReady) return () => controller.abort()
 
     async function run() {
       if (signal.aborted) return
-      let failed = false
+      let received = false
       try {
-        for (const id of JSON.parse(readyIDs) as string[]) {
-          try {
-            const data = await query<PreviewResponse>('/rule-application-preview', {
-              ...requestInput, datasetId: explicitDatasets ? id : undefined,
-            })
-            if (signal.aborted) return
-            setResults(current => ({ ...current, [id]: { data } }))
-          } catch (error) {
-            if (signal.aborted) return
-            // The same polish applies to the entire run. A scope mismatch
-            // ends the run and leaves the saved result available in the editor.
-            if (error instanceof APIError && error.body.details?.reason === 'STALE_RULE_OPTIMIZATION') {
-              setConclusion({ error })
-              return
-            }
-            setResults(current => ({ ...current, [id]: { error } }))
-            failed = true
-          }
-        }
-        if (allReady && !failed) {
-          try {
-            const data = await query<UnitConclusionResponse>('/rule-conclusion-preview', requestInput)
-            if (!signal.aborted) setConclusion({ data })
-          } catch (error) {
-            if (!signal.aborted) setConclusion({ error })
-          }
-        }
+        const data = await withPreviewConnectionRecovery(() => adminPreviewStream<UnitConclusionResponse, PiActivity>(path + '/rule-conclusion-preview', {
+          method: 'POST', csrf, signal, body: JSON.parse(input),
+        }, event => {
+          if (signal.aborted) return
+          appendPiActivity(history, event, received)
+          received = true
+          setPages([...history])
+        }), signal, () => !received)
+        if (!signal.aborted) setConclusion({ data })
+      } catch (error) {
+        if (!signal.aborted) setConclusion({ error })
       } finally {
         if (!signal.aborted) setRunning(false)
       }
@@ -140,12 +128,15 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
     // Strict Mode can discard the initial mount before any request is needed.
     queueMicrotask(() => void run())
     return () => controller.abort()
-  }, [path, csrf, input, readyIDs, allReady, explicitDatasets])
+  }, [path, csrf, input, anyReady])
 
-  // Only datasets that need the author's attention are listed; per-dataset
-  // processing counts are not shown because the preview outputs one combined conclusion.
-  const issues = datasets.map(dataset => ({ ...dataset, result: results[dataset.id] })).filter(({ status, result }) =>
-    status === 'unconfigured' || (result && ('error' in result || !!result.data.capabilityGaps?.length)))
+  // Only datasets that need the author's attention are listed: those without a
+  // result table, those left out after failing, and those with capability gaps.
+  const reported = conclusion && 'data' in conclusion ? conclusion.data.datasets ?? [] : []
+  const issues = [
+    ...datasets.filter(dataset => dataset.status === 'unconfigured').map(({ id, name }) => ({ key: 'u:' + id, name, unconfigured: true as const })),
+    ...reported.filter(item => item.status === 'failed' || item.capabilityGaps?.length).map((item, index) => ({ key: 'r:' + index, name: item.name, item })),
+  ]
 
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
     {running ? <PiAgentActivity pages={pages} running task="效果预览" /> : pages.length > 0 &&
@@ -153,18 +144,19 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
         <summary>查看本次预览进度</summary>
         <div className="rule-disclosure-content"><PiAgentActivity pages={pages} running={false} task="效果预览" /></div>
       </details>}
-    {(allReady || conclusion) && <section className="unit-processed-conclusion" aria-label="综合结论">
-      {!conclusion ? running ? <Loading label="正在加工各数据集并汇总结论" /> : <Empty>请处理数据集的问题后重新预览。</Empty>
+    {anyReady && <section className="unit-processed-conclusion" aria-label="综合结论">
+      {!conclusion ? <Loading label="正在并行加工各数据集并汇总结论" />
         : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
         : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
         : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
     </section>}
     {issues.length > 0 && <section aria-label="数据集问题">
-      <ul className="dataset-processing">{issues.map(({ id, name, status, result }) => <li key={id}>
-        <strong>{name}</strong>
-        {status === 'unconfigured' ? <span className="muted">还没有配置结果表</span>
-          : result && 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="此数据集未能加工，未参与综合结论。" />
-          : <RuleDiagnostics items={result?.data.capabilityGaps} />}
+      <ul className="dataset-processing">{issues.map(issue => <li key={issue.key}>
+        <strong>{issue.name}</strong>
+        {'unconfigured' in issue ? <span className="muted">还没有配置结果表，未参与综合结论</span>
+          : issue.item.status === 'failed' && issue.item.error ? <PreviewProcessingNotice fallback="此数据集未能加工，未参与综合结论。"
+            error={new APIError(issue.item.errorStatus ?? 502, issue.item.requestId ?? '', issue.item.error)} />
+          : <RuleDiagnostics items={issue.item.capabilityGaps} />}
       </li>)}</ul>
     </section>}
   </div>
