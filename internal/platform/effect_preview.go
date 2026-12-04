@@ -187,7 +187,12 @@ func conclusionPreviewFallback(fallback *processingFallback) *processingFallback
 	return &value
 }
 
-func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly bool, recheck func() error) (ruleEffectResult, error) {
+// renderDatasetEffect finishes one dataset's preview: it runs an authored
+// script when the plan has one, then asks Pi to write the dataset's own
+// effect text, unless sampleOnly (no rules applied) or processOnly. A rule
+// configuration's draft preview is processOnly: its single conclusion is the
+// unit conclusion written over all datasets, so no per-dataset text is made.
+func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly, processOnly bool, recheck func() error) (ruleEffectResult, error) {
 	ctx := rq.r.Context()
 	var err error
 	if err := rq.tx.Commit(ctx); err != nil {
@@ -205,6 +210,8 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 		preview = sample.plannedPreview
 	case sampleOnly:
 		fallback = samplePreviewFallback()
+	case processOnly:
+		// The processed rows are the result; the unit conclusion is written from them.
 	case len(sample.Rows) != 0:
 		// Without rules or an authored design the default business-operations
 		// design still gives the sample a meaningful preview.
@@ -344,7 +351,7 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	datasetRule := effectRule(rules, scopeID)
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, code, "published", strconv.Itoa(input.Version)))
 	cacheScope := fingerprint([]string{"published", kind, code, strconv.Itoa(input.Version)})
-	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, datasetRule, cacheScope, false, func() error {
+	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, datasetRule, cacheScope, false, false, func() error {
 		if err := s.reloadPreviewAccess(rq); err != nil {
 			return err
 		}

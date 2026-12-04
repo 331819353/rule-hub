@@ -244,7 +244,8 @@ test('passes rule text, declared scopes and the field dictionary without samples
 })
 
 // Hold the first model turn open so a buffered response cannot pass this test.
-// A usable submission reports its advisory review before the final revision arrives.
+// The log carries the agent's actual work: its streamed reply, its plan, the
+// validation feedback and its review, before the final revision arrives.
 test('streams actual optimization activity before delivering its reviewed result', { timeout: 12_000 }, async t => {
   const firstTurn = Promise.withResolvers()
   const service = await startService(t, (_payload, turn, response) => {
@@ -260,13 +261,11 @@ test('streams actual optimization activity before delivering its reviewed result
   assert.equal(response.headers.get('content-type'), 'application/x-ndjson')
   const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity })[Symbol.asyncIterator]()
   const first = JSON.parse((await lines.next()).value)
-  assert.equal(first.data.modelAttempt, 1)
   assert.equal(first.data.stage, 'planning')
-  assert.match(first.data.message, /第 1 轮模型请求/)
+  assert.match(first.data.message, /第 1 轮：已向模型发出请求/)
   const partial = JSON.parse((await lines.next()).value)
-  assert.equal(partial.data.modelAttempt, 1)
-  assert.match(partial.data.message, /已收到 1 个片段/)
-  assert.doesNotMatch(partial.data.message, /private provider payload/)
+  assert.ok(partial.data.modelAttempt > 0)
+  assert.equal(partial.data.message, '说明：private provider payload')
   const release = await firstTurn.promise
   release()
   const activity = []
@@ -279,14 +278,16 @@ test('streams actual optimization activity before delivering its reviewed result
       activity.push(frame.data)
     }
   }
-  assert.ok(activity.some(event => event.modelAttempt === 1 && event.message.includes('已收到 3 个片段')))
-  const tools = activity.filter(event => !event.modelAttempt)
-  assert.deepEqual(tools.map(event => event.stage), ['executing', 'validating', 'reviewing', 'validating', 'reviewing', 'reviewing'])
-  assert.match(tools[2].message, /1 条校验建议/)
-  assert.match(tools[0].message, /2 个计划步骤/)
-  assert.match(tools[3].message, /第 2 次提交/)
-  assert.match(tools[4].message, /1 条逻辑卡片、1 条样式卡片及 0 条待确认事项/)
-  assert.match(tools[5].message, /1 项复核.*v2/)
+  assert.ok(activity.every(event => !/个片段/.test(event.message) && Buffer.byteLength(event.message) <= 2048))
+  assert.ok(activity.some(event => event.modelAttempt && /^已写好「提交优化后的规则」的内容（\d+ 字）：summary=.+；logicCards=1 项/.test(event.message)))
+  const steps = activity.filter(event => !event.modelAttempt && !/已向模型发出请求/.test(event.message))
+  assert.deepEqual(steps.map(event => event.stage), ['executing', 'validating', 'reviewing', 'validating', 'reviewing', 'reviewing'])
+  assert.match(steps[0].message, /^制定计划：1\. .+ 2\. /)
+  assert.match(steps[1].message, /提交第 1 版「提交优化后的规则」/)
+  assert.match(steps[2].message, /另有 1 条建议交给 Agent 复核：.+/)
+  assert.match(steps[3].message, /提交第 2 版/)
+  assert.match(steps[4].message, /1 条逻辑卡片、1 条样式卡片及 0 条待确认事项/)
+  assert.match(steps[5].message, /复核完成，交付第 2 版：.+/)
   assert.deepEqual(delivered.data.logicCards, optimization.logicCards)
 })
 
@@ -650,8 +651,9 @@ test('a processed conclusion reads both complete datasets and resolves reference
   assert.equal(resp.status, 200)
   assert.equal(resp.headers.get('content-type'), 'application/x-ndjson')
   const frames = (await resp.text()).trim().split('\n').map(line => JSON.parse(line))
-  assert.equal(frames[0].data.modelAttempt, 1)
   assert.equal(frames[0].data.stage, 'planning')
+  assert.match(frames[0].data.message, /第 1 轮：已向模型发出请求/)
+  assert.ok(frames.some(frame => frame.type === 'data' && /未通过校验，退回修正：.+/.test(frame.data.message)))
   assert.ok(frames.some(frame => frame.type === 'data' && frame.data.stage === 'repairing'))
   assert.ok(frames.some(frame => frame.type === 'data' && frame.data.stage === 'reviewing'))
   assert.equal(frames.at(-1).type, 'complete')
@@ -705,4 +707,17 @@ test('repairs a failed API page, keeps the released examples, and replays more t
   const end=await svc.run('execute-step',{script:recipe.script,mode:'data',rows:[],dataset:'d1',state,done:true,offset})
   assert.deepEqual((await end.json()).records,[{sum:'1150'}])
   assert.equal(svc.turns.length,4)
+})
+
+// Activity messages stay within the platform's byte limit without splitting a
+// character, and tool arguments are summarized on one line.
+test('clips activity text by bytes and summarizes tool arguments', async () => {
+  const { clipActivity, summarizeArgs } = await import('../dist/agent-workflow.js')
+  const long = '经营'.repeat(2000)
+  assert.ok(Buffer.byteLength(clipActivity(long)) <= 1800)
+  assert.ok(clipActivity(long).endsWith('…'))
+  assert.ok(clipActivity(long + '末尾', 'tail').endsWith('末尾'))
+  assert.equal(clipActivity(' a \n b '), 'a b')
+  assert.equal(summarizeArgs({ dataset: 'd1', steps: ['甲', '乙', '丙', '丁'], script: 'x'.repeat(100) }),
+    'dataset=d1；steps=[甲、乙、丙 等 4 项]；script=' + 'x'.repeat(60) + '…（100 字）')
 })

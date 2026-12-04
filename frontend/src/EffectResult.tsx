@@ -148,51 +148,46 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
         <summary>查看本次预览进度</summary>
         <div className="rule-disclosure-content"><PiAgentActivity pages={pages} running={false} task="效果预览" /></div>
       </details>}
-    {datasets.map(({ id, name, status }) => {
-      const result = results[id]
-      return <section key={id}>
-        <h3>{name}</h3>
-        {status === 'unconfigured' ? <Empty>此数据集还没有配置结果表。</Empty>
-          : !result ? <Loading label="正在处理数据集" />
-          : 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="当前没有可展示的效果预览。" />
-          : <DatasetConclusion data={result.data} name={name} />}
-      </section>
-    })}
-    {allReady && <section className="unit-processed-conclusion" aria-label="单元综合结论">
-      {!conclusion ? running ? <Loading label="正在汇总加工结果" /> : <Empty>请处理数据集的问题后重新预览。</Empty>
+    {allReady && <section className="unit-processed-conclusion" aria-label="综合结论">
+      {!conclusion ? running ? <Loading label="正在加工各数据集并汇总结论" /> : <Empty>请处理数据集的问题后重新预览。</Empty>
         : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
-        : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="单元综合结论" />
+        : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
         : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
     </section>}
+    <section aria-label="数据集加工情况">
+      <h3>数据集加工情况</h3>
+      <ul className="dataset-processing">{datasets.map(({ id, name, status }) => {
+        const result = results[id]
+        return <li key={id}>
+          <strong>{name}</strong>
+          {status === 'unconfigured' ? <span className="muted">还没有配置结果表</span>
+            : !result ? <Loading label="正在加工" />
+            : 'error' in result ? <PreviewProcessingNotice error={result.error} fallback="此数据集未能加工，未参与综合结论。" />
+            : <><DatasetProcessing data={result.data} /><RuleDiagnostics items={result.data.capabilityGaps} /></>}
+        </li>
+      })}</ul>
+    </section>
   </div>
 }
 
-/** Shows the statistics and verified conclusion for a completed dataset. */
-function DatasetConclusion({ data, name }: { data: PreviewResponse; name: string }) {
-  return <>
-    <div className="preview-summary spaced" role="status">
-      <span>{data.sourceRowCount ?? data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount} 条样本</span>
+/**
+ * DatasetProcessing summarizes how one dataset was processed for the combined
+ * conclusion: how many sample rows were read, kept or grouped. The rule
+ * configuration writes a single conclusion over all datasets, so no
+ * per-dataset conclusion is shown here.
+ */
+function DatasetProcessing({ data }: { data: PreviewResponse }) {
+  const source = data.sourceRowCount ?? data.groupResult?.sourceRowCount ?? data.rowResult?.sourceRowCount ?? data.sampleCount
+  return <span className="preview-summary" role="status">
+    {!source ? <span>当前参数下没有匹配数据</span> : <>
+      <span>{source} 条样本</span>
+      {data.rowResult && <span>保留 {data.rowResult.resultRowCount} 条</span>}
       {data.groupResult && <span>{data.groupResult.groupCount} 个分组</span>}
-      {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
-      {data.truncated && <Badge>还有样本</Badge>}
-    </div>
-    {!data.preview?.notes?.length && <RuleDiagnostics items={data.capabilityGaps} />}
-    <RuleDatasetResult data={data} name={name} />
-  </>
-}
-
-function RuleDatasetResult({ data, name }: { data: PreviewResponse; name: string }) {
-  const { preview, rowResult, groupResult } = data
-  if (!(data.sourceRowCount ?? groupResult?.sourceRowCount ?? rowResult?.sourceRowCount ?? data.sampleCount)) return <Empty>当前参数下没有匹配数据。</Empty>
-  const summary = unwrittenRowSummary(data)
-  if (summary) return <p>{summary}</p>
-  if (!preview) return <Empty>本次暂无可展示的规则结论。</Empty>
-  return <>
-    {!rowResult && !groupResult && data.sampleKind !== 'processed' && <p className="muted">基于来源样本的观察</p>}
-    <EffectContent effect={preview} showTitle={preview.title !== name}>
-      {!rowResult && Boolean(preview.sampleRows?.length) && <small>依据样本行 {preview.sampleRows.join('、')}</small>}
-    </EffectContent>
-  </>
+      {!data.rowResult && !data.groupResult && data.sampleKind === 'processed' && <span>加工后 {data.sampleCount} 条</span>}
+    </>}
+    {data.scanLimited && <Badge tone="warning">达到扫描上限</Badge>}
+    {data.truncated && <Badge>还有样本</Badge>}
+  </span>
 }
 
 function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = true }: {

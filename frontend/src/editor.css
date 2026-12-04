@@ -59,30 +59,25 @@
 }
 .rule-flow-results { display: grid; min-width: 0; gap: var(--section-gap); }
 .rule-polish-activity { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
-.rule-polish-activity > .button { justify-self: start; }
 .rule-polish-activity strong { display: inline-flex; align-items: center; gap: var(--space-2); }
 .rule-polish-activity .progress-spinner { color: var(--accent); }
-.rule-polish-activity nav { font-variant-numeric: tabular-nums; }
+/* The work log scrolls within a bounded height; each entry keeps its time in a fixed column. */
 .rule-polish-log {
-  display: flex;
-  align-items: baseline;
+  display: grid;
   gap: var(--space-2);
+  max-block-size: 16rem;
+  overflow-y: auto;
   margin: 0;
   padding: var(--space-2) var(--space-3);
+  list-style: none;
   border-radius: var(--radius-control);
   background: var(--surface-subtle);
+  font-variant-numeric: tabular-nums;
 }
-.rule-polish-log time { flex: none; color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
-/* Keep timestamps visible and wrap even unbroken identifiers inside the two-line log. */
-.rule-polish-log > span {
-  display: -webkit-box;
-  min-width: 0;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-}
+.rule-polish-log > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: var(--space-2); }
+.rule-polish-log time { color: var(--muted); font-size: var(--font-small); }
+.rule-polish-log > li > span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rule-polish-log > li[data-stage="repairing"] > span, .rule-polish-log > li[data-stage="retrying"] > span { color: var(--warning-text, var(--text)); }
 .rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--aurora-panel); }
 @container (min-width: 42rem) {
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }

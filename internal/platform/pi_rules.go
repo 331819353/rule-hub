@@ -619,7 +619,8 @@ func (s *Server) processSceneDataset(rq *request, kind string, scene *object, cf
 		}
 	}
 	cacheScope := fingerprint([]string{"draft", kind, scene.Code, strconv.Itoa(scene.DraftRevision)})
-	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, input.SampleOnly, func() error {
+	// Rule configurations conclude once over all datasets, so each dataset is only processed.
+	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, input.SampleOnly, kind == ruleConfigurations, func() error {
 		return s.recheckAgentScene(rq, kind, scene)
 	})
 	if err != nil {

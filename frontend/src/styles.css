@@ -324,6 +324,11 @@ td a { font-weight: 600; }
 .rule-preview-datasets { display: grid; gap: var(--gap); }
 .rule-preview-datasets > section { min-width: 0; }
 .rule-preview-datasets > section + section { border-block-start: 1px solid var(--line); padding-block-start: var(--gap); }
+/* One compact line per dataset: name, processing figures and any notice. */
+.dataset-processing { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.dataset-processing > li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-width: 0; padding: 8px 12px; border-radius: var(--radius-control); background: var(--inset-fill); }
+.dataset-processing > li > strong { font-size: 13px; }
+.dataset-processing > li > :not(strong) { flex: 1 1 12rem; min-width: 0; }
 .rule-preview-result { display: grid; gap: 8px; margin-block-start: 8px; min-width: 0; }
 .rule-preview-html { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .rule-preview-html :is(.line, .heading) { display: block; }

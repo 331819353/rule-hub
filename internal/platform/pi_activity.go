@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// piActivity contains public workflow progress and an optional model call
-// number. Older Pi services send just the stage.
+// piActivity is one line of the Pi agent work log and an optional entry
+// number that groups updates to one streaming line. Older services send just the stage.
 type piActivity struct {
 	Stage        string `json:"stage"`
 	Message      string `json:"message"`

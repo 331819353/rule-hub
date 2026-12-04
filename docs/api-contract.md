@@ -467,13 +467,13 @@ X-CSRF-Token: <session-token>
 
 规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端先为每个数据集核对适用的逻辑和样式规则，在全部数据集完成加工后读取其结果，组织带有加工行证据的综合结论并复核权限。缺少润色规则或仅有来源样本时，不能生成综合结论。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
 
-规则配置编辑器在用户点击「开始预览」后才请求数据集和综合结论。收起预览或切换草稿时取消尚未完成的请求。数据集预览、综合结论和版本补存预览支持 `Accept: application/x-ndjson`，使用与规则润色一致的进度格式，随实际执行推送数据集加工、缓存复用和 Pi Agent 的规划、校验、修订及复核。完成后可在本次预览内翻页回看。普通 JSON 请求仍直接返回最终结果。
+规则配置编辑器在用户点击「开始预览」后才请求数据集和综合结论。收起预览或切换草稿时取消尚未完成的请求。数据集预览、综合结论和版本补存预览支持 `Accept: application/x-ndjson`，使用与规则润色一致的进度格式，随实际执行推送数据集加工、缓存复用和 Pi Agent 的工作日志。完成后可在本次预览内展开回看。规则配置的草稿预览只加工各数据集，不再为每个数据集单独撰写结论；结论由综合结论接口依据所有数据集的加工结果统一生成。数据集预览响应的 `preview` 因此为 `null`，管理台只展示各数据集的样本、保留和分组数。普通 JSON 请求仍直接返回最终结果。
 
 加工数据集有独立的每日 Redis 缓存，按租户、身份、版本或草稿、字段与组织权限、有效查询参数和源配置隔离。草稿样本、主题样本和服务全量各用自己的缓存。数据和结论服务可复用同一份全量产物。UTC+8 午夜到期，源读取或加工失败不写入。在实际检查中间缓存的响应中，`X-RuleHub-Dataset-Cache` 可取 `HIT`、`MISS`、`MIXED`、`BYPASS`。主题最终输出缓存仍使用 `X-RuleHub-Cache`。
 
 规则润色接口自动使用每日 Redis 缓存。缓存按编辑人、规则配置和权限隔离，比对完整的逻辑与样式草稿、已配置的适用范围、数据集显示名称和字段字典。润色期间数据集名称或字段字典发生变化时返回 409 `VERSION_CONFLICT`。相同内容跨草稿修订可复用到当天 23:59:59（UTC+8）。通过校验的结果及其建议一并写入 Redis，原草稿回退不会写入。响应头 `X-RuleHub-Cache` 为 `HIT` 表示复用结果，`MISS` 表示未找到，`BYPASS` 表示缓存读取不可用。分析主题的结论与数据缓存开关独立控制主题结果。
 
-规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次规则和适用范围配置后推送 `requested` 记录。后续记录随 Pi 的模型响应、计划登记、候选校验、修正、复核和重试即时发送，例如 `{"type":"data","data":{"stage":"planning","message":"第 1 轮模型响应已收到 7 个片段。","timestamp":"2026-12-04T01:00:00Z","modelAttempt":1}}`。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录更新同一次模型调用的进度，只有收到新片段才更新计数。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
+规则润色请求可发送 `Accept: application/x-ndjson`。缓存命中时推送一条 `cached` 记录，随后在 `complete.data` 返回润色结果。需要调用 Pi 时，平台读取本次规则和适用范围配置后推送 `requested` 记录。后续记录是 Pi Agent 的实际工作日志：模型的思考与说明、正在编写的工具内容、制定的计划、调用的工具及参数摘要、工具返回、候选校验反馈、修正、复核结论和重试原因，例如 `{"type":"data","data":{"stage":"planning","message":"思考：先按种类分组，再统计各组金额……","timestamp":"2026-12-04T01:00:00Z","modelAttempt":3}}`。每条 `message` 不超过 2048 字节，过长时截断。`timestamp` 为平台观察到事件的时间。相邻且 `modelAttempt` 相同的记录是同一条流式日志的更新，至多每秒刷新一次，结束时替换为完整内容的开头部分。其余记录按接收顺序追加，同一阶段可出现多条。Pi 阶段沿用 `planning`、`executing`、`validating`、`repairing`、`reviewing` 和 `retrying`。最终 `complete.data` 含通过平台校验的结果或原草稿回退，流内错误带有 `type:"error"`、`status`、`requestId` 和 `error`。普通 JSON 请求及开始推送前的错误沿用原有响应格式。
 
 主题管理页可发送 `Accept: application/x-ndjson` 跟踪结论生成。响应每行一个 JSON 对象。首个 `data` 事件包含 `{type:"data",data:{preview,notices}}`，其中包含各单元已加工的数据进度。成功后 `complete` 事件的 `data` 包含完整的预览结果。流开始后发生终止错误时，返回 `{type:"error",status,requestId,error}`，客户端清除本次预览数据。首个事件之前的错误和未发出数据事件的请求沿用普通 JSON 响应。
 

@@ -54,12 +54,14 @@ func TestDatasetEffectFallbackRemainsSampleOnlyAndChecksAccess(t *testing.T) {
 	}}
 	s := &Server{tables: map[string]engine.Table{table.ID: table}}
 	for _, tc := range []struct {
-		name       string
-		sampleOnly bool
-		revoked    bool
+		name        string
+		sampleOnly  bool
+		processOnly bool
+		revoked     bool
 	}{
 		{name: "Pi unavailable"},
 		{name: "explicit sample-only skips processing", sampleOnly: true},
+		{name: "process-only writes no dataset conclusion", processOnly: true},
 		{name: "revoked access rejects fallback", revoked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,7 +72,7 @@ func TestDatasetEffectFallbackRemainsSampleOnlyAndChecksAccess(t *testing.T) {
 			binding, _ := s.resolveTable(&tenant, table.ID)
 			data.scope = effectCardScope(binding.Table, access)
 			rechecked := false
-			result, err := s.renderDatasetEffect(rq, data, "场景", "预览设计", nil, "", tc.sampleOnly, func() error {
+			result, err := s.renderDatasetEffect(rq, data, "场景", "预览设计", nil, "", tc.sampleOnly, tc.processOnly, func() error {
 				rechecked = true
 				if tc.revoked {
 					delete(tenant.MemberGrants["analyst"], table.ID)
@@ -83,6 +85,13 @@ func TestDatasetEffectFallbackRemainsSampleOnlyAndChecksAccess(t *testing.T) {
 			if tc.revoked {
 				if err == nil || asProblem(err).Status != http.StatusForbidden || result.Sample != nil {
 					t.Fatalf("revoked access exposed degraded data: %+v, %v", result, err)
+				}
+				return
+			}
+			if tc.processOnly {
+				// No Pi call is made, so there is no fallback and no per-dataset text.
+				if err != nil || result.Fallback != nil || result.Preview != nil || result.SampleCount != 1 || result.Sample["rows"] == nil {
+					t.Fatalf("process-only must return the rows without a dataset conclusion: %+v, %v", result, err)
 				}
 				return
 			}

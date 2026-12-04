@@ -48,7 +48,7 @@ func TestDraftRowPreviewUsesOneBoundedEvaluationForDataAndConclusions(t *testing
 			server := &Server{tables: map[string]engine.Table{table.ID: table}}
 			scope := newTenant("test", "库存", "formal", "editor", map[string]grant{table.ID: {}})
 			rq := &request{r: httptest.NewRequest("POST", "/preview", nil), tx: &effectPreviewTestTx{}, tenant: &scope, account: session{user: "editor"}}
-			reply, err := server.renderDatasetEffect(rq, sample, cfg.Name, "", nil, "", true, func() error { return nil })
+			reply, err := server.renderDatasetEffect(rq, sample, cfg.Name, "", nil, "", true, false, func() error { return nil })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -98,7 +98,7 @@ func TestLegacyDraftNarrativeKeepsAuthorizedSourceSample(t *testing.T) {
 	scope := newTenant("test", "库存", "formal", "editor", map[string]grant{table.ID: {}})
 	rq := &request{r: httptest.NewRequest("POST", "/preview", nil), tx: &effectPreviewTestTx{}, tenant: &scope, account: session{user: "editor"}}
 	sample := effectSample{table: table, name: "库存", Result: engine.Result{Rows: []engine.Row{{Data: map[string]any{"available": int64(1)}}}}}
-	got, err := s.renderDatasetEffect(rq, sample, sample.name, "经营说明", nil, "", false, func() error { return nil })
+	got, err := s.renderDatasetEffect(rq, sample, sample.name, "经营说明", nil, "", false, false, func() error { return nil })
 	if err != nil || got.SampleKind != "source" || got.RowResult != nil || got.Preview == nil || got.Preview.HTML != "<span>描述样本</span>" || got.Fallback != nil {
 		t.Fatal(got, err)
 	}

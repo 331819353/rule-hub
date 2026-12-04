@@ -1,5 +1,6 @@
 import { Agent, type AgentTool, type AgentToolParams, type StreamFn } from '@earendil-works/pi-agent-core'
-import { type AssistantMessage, type Model, type ProviderResponse } from '@earendil-works/pi-ai'
+import { type AssistantMessage, type AssistantMessageEvent, type Model, type ProviderResponse } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
 import { arr, int, obj, str } from '@earendil-works/pi-schema'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -28,8 +29,10 @@ export class CandidateValidationLimitError extends Error {}
 export class ModelProviderRejectedError extends Error {}
 
 type Stage = 'planning' | 'executing' | 'repairing' | 'reviewing' | 'completed'
-// Public events describe observed work. Only response counts and tool outcomes
-// leave the workflow. modelAttempt identifies successive updates to the same call.
+// Public events are the agent's actual work log: its reasoning and replies as
+// they stream, the tools it calls with a summary of their arguments, tool
+// problems and validation feedback. modelAttempt identifies one log entry that
+// is updated in place while it streams (the platform groups on it).
 export type WorkflowActivity = {
   stage: Exclude<Stage, 'completed'> | 'validating' | 'retrying'
   message: string
@@ -73,6 +76,43 @@ export type Workflow<Parameters extends object, Result extends object> = {
   feedback?: string
   onActivity?: (activity: WorkflowActivity) => void
   onFinished?: (outcome: { status: string; rejected: number }) => void
+}
+
+// The platform accepts activity messages of at most 2048 bytes. Clip by bytes
+// without splitting a character, keeping the head or, for a live stream, the tail.
+const activityBytes = 1800
+export function clipActivity(text: string, keep: 'head' | 'tail' = 'head', limit = activityBytes) {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (Buffer.byteLength(clean) <= limit) return clean
+  const chars = [...clean]
+  const out: string[] = []
+  let bytes = Buffer.byteLength('…')
+  for (const char of keep === 'head' ? chars : chars.reverse()) {
+    bytes += Buffer.byteLength(char)
+    if (bytes > limit) break
+    out.push(char)
+  }
+  return keep === 'head' ? out.join('') + '…' : '…' + out.reverse().join('')
+}
+
+// summarizeArgs describes tool arguments in one line: short text verbatim,
+// long text by its opening and length, lists by their size and first items.
+export function summarizeArgs(args: unknown): string {
+  if (!args || typeof args !== 'object') return ''
+  const value = (v: unknown): string => {
+    if (typeof v === 'string') return v.length > 80 ? `${v.slice(0, 60).replace(/\s+/g, ' ')}…（${v.length} 字）` : v
+    if (Array.isArray(v)) return v.length && v.every(item => typeof item === 'string')
+      ? `[${v.slice(0, 3).map(value).join('、')}${v.length > 3 ? ` 等 ${v.length} 项` : ''}]` : `${v.length} 项`
+    if (v && typeof v === 'object') return `{${Object.keys(v).slice(0, 4).join('、')}}`
+    return String(v)
+  }
+  return Object.entries(args as Record<string, unknown>).map(([key, v]) => `${key}=${value(v)}`).join('；')
+}
+
+// toolText is the text a tool returned to the model.
+function toolText(result: unknown) {
+  const content = (result as { content?: { type: string; text?: string }[] } | undefined)?.content ?? []
+  return content.filter(part => part.type === 'text').map(part => part.text ?? '').join(' ')
 }
 
 function toolResponse(text: string, isError = false) {
@@ -144,32 +184,84 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     if (!submit.advisoryReview || !candidate) return false
     completed = candidate.result
     stage = 'completed'
-    onActivity?.({ stage: 'reviewing', message: `${reason}，已交付最近可用的润色版本 ${candidate.id}。` })
+    log(`${reason}，已交付最近通过校验的第 ${candidate.id.slice(1)} 版。`, undefined, 'reviewing')
     return true
   }
 
-  // Count incoming provider events without inspecting their payloads. Report the
-  // first chunk immediately, coalesce fast chunks, and flush the count at turn end.
+  // Every log entry gets its own number; a streaming entry keeps its number so
+  // the editor replaces it in place instead of adding a line per fragment.
+  let entries = 0
+  const log = (message: string, id?: number, at: Stage | WorkflowActivity['stage'] = stage) => {
+    if (!onActivity || signal.aborted || at === 'completed' || !message) return
+    onActivity({ stage: at, message: clipActivity(message), ...(id ? { modelAttempt: id } : {}) })
+  }
+  // Tool labels, filled in once the tools exist, so the log names tools in business words.
+  const labels = new Map<string, string>()
+  // logResponse turns one streamed model event into the live log. Each content
+  // block of a response (reasoning, reply, tool call) is its own entry, keyed by
+  // its content index because providers interleave blocks. An entry is
+  // refreshed at most once a second and finalized when its block ends: text
+  // with its opening, a tool call with a summary of its arguments.
+  const live = new Map<number, { id: number; prefix: string; text: string; at: number; tool?: string }>()
+  const flush = (index: number, final = false) => {
+    const entry = live.get(index)
+    if (!entry || !entry.text.trim()) return
+    entry.at = performance.now()
+    const body = entry.tool !== undefined
+      ? `（已写 ${entry.text.length} 字）${final ? '' : '：' + clipActivity(entry.text, 'tail', 240)}`
+      : clipActivity(entry.text, final ? 'head' : 'tail', activityBytes - 200)
+    log(entry.prefix + body, entry.id)
+  }
+  const logResponse = (event: AssistantMessageEvent) => {
+    switch (event.type) {
+      case 'thinking_start':
+      case 'text_start':
+        live.set(event.contentIndex, { id: ++entries, prefix: event.type === 'thinking_start' ? '思考：' : '说明：', text: '', at: -Infinity })
+        return
+      case 'toolcall_start': {
+        const call = event.partial.content[event.contentIndex]
+        const name = call?.type === 'toolCall' ? call.name : ''
+        const tool = labels.get(name) ?? (name || '工具调用')
+        live.set(event.contentIndex, { id: ++entries, prefix: `正在编写「${tool}」的内容`, text: '', at: -Infinity, tool })
+        return
+      }
+      case 'thinking_delta':
+      case 'text_delta':
+      case 'toolcall_delta': {
+        const entry = live.get(event.contentIndex)
+        if (!entry) return
+        entry.text += event.delta
+        if (performance.now() - entry.at >= 1000) flush(event.contentIndex)
+        return
+      }
+      case 'thinking_end':
+      case 'text_end': {
+        const entry = live.get(event.contentIndex)
+        if (entry) entry.text = event.content
+        flush(event.contentIndex, true)
+        live.delete(event.contentIndex)
+        return
+      }
+      case 'toolcall_end': {
+        const entry = live.get(event.contentIndex)
+        live.delete(event.contentIndex)
+        if (!entry) return
+        const summary = summarizeArgs(event.toolCall.arguments)
+        log(`已写好「${entry.tool}」的内容（${entry.text.length} 字）${summary ? '：' + summary : ''}`, entry.id)
+      }
+    }
+  }
+  // The wrapper reads each response itself, so the log follows the model live,
+  // then replays the same events to the agent once the attempt is accepted.
   const streamWithRetry: StreamFn = async (model, context, options) => {
     for (;;) {
       let response: ProviderResponse | undefined
       const attemptDeadline = new AbortController()
       const timeout = setTimeout(() => attemptDeadline.abort(), modelInactivityTimeoutMs)
-      let chunks = 0
-      let lastReported = 0
-      let lastReportAt = 0
-      const reportChunks = () => {
-        if (!onActivity || signal.aborted || stage === 'completed') return
-        onActivity({ stage, modelAttempt: attempts, message: `第 ${turns} 轮模型响应已收到 ${chunks} 个片段。` })
-        lastReported = chunks
-        lastReportAt = performance.now()
-      }
       let stream, message
       try {
         attempts++
-        if (stage !== 'completed') {
-          onActivity?.({ stage, modelAttempt: attempts, message: `已发起第 ${turns} 轮模型请求，等待响应。` })
-        }
+        log(`第 ${turns} 轮：已向模型发出请求，等待回复。`)
         stream = await streamFn(model, context, {
           ...options,
           signal: AbortSignal.any([options?.signal ?? signal, attemptDeadline.signal]),
@@ -180,15 +272,21 @@ export async function runWorkflow<Parameters extends object, Result extends obje
           },
           onProviderStreamEvent: (event, model) => {
             timeout.refresh()
-            if (onActivity) {
-              chunks++
-              if (chunks === 1 || performance.now() - lastReportAt >= 1000) reportChunks()
-            }
             return options?.onProviderStreamEvent?.(event, model)
           },
         })
+        const events: AssistantMessageEvent[] = []
+        for await (const event of stream) {
+          events.push(event)
+          if (onActivity && !signal.aborted) logResponse(event)
+        }
+        live.clear()
         // Tool calls are only visible to Pi after a complete provider response.
         message = await stream.result()
+        const replay = createAssistantMessageEventStream()
+        for (const event of events) replay.push(event)
+        replay.end(message)
+        stream = replay
         if (message.usage?.totalTokens > 0) {
           meteredAttempts++
           for (const key of Object.keys(tokens) as Array<keyof typeof tokens>) tokens[key] += message.usage[key]
@@ -196,7 +294,6 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         }
       } finally {
         clearTimeout(timeout)
-        if (chunks > lastReported) reportChunks()
       }
       if (signal.aborted) return stream
       const reason = modelFailure(message, response, attemptDeadline.signal.aborted)
@@ -208,7 +305,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return stream
       }
       if (modelRetries >= maxModelRetries) return stream
-      onActivity?.({ stage: 'retrying', message: `第 ${turns} 轮模型请求中断，${wait / 1000} 秒后开始第 ${modelRetries + 1} 次重试。` })
+      log(`第 ${turns} 轮模型请求中断（${message.errorMessage ? clipActivity(message.errorMessage, 'head', 300) : '无响应'}），${wait / 1000} 秒后开始第 ${modelRetries + 1} 次重试。`, undefined, 'retrying')
       try {
         await delay(wait, undefined, { signal })
       } catch {
@@ -227,7 +324,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       if (!shortList(args.steps)) return toolResponse('请提交一到四条非空的简短执行步骤。', true)
       steps = args.steps.map(step => step.trim())
       stage = 'executing'
-      onActivity?.({ stage, message: `已登记 ${steps.length} 个计划步骤，开始执行。` })
+      log(`制定计划：${steps.map((step, i) => `${i + 1}. ${step}`).join(' ')}`)
       const accepted = '计划已记录。请按计划执行并使用业务工具提交结果。'
       if (availableTasks.size === 0) return toolResponse(accepted)
       const registry = [...availableTasks.values()].map(({ id, description }) => ({ taskId: id, description }))
@@ -280,7 +377,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       submissions++
       if (!submit.advisoryReview) candidate = undefined
       stage = 'executing'
-      onActivity?.({ stage: 'validating', message: `正在校验第 ${submissions} 次提交的候选结果。` })
+      log(`提交第 ${submissions} 版「${submit.label}」，平台校验中。`, undefined, 'validating')
       try {
         const result = await submit.validate(args)
         signal.throwIfAborted()
@@ -297,19 +394,19 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         candidate = { id: 'v' + submissions, result }
         stage = 'reviewing'
         if (notes.length) {
-          onActivity?.({ stage, message: `第 ${submissions} 次提交有 ${notes.length} 条校验建议，已交给 Agent 复核。` })
+          log(`第 ${submissions} 版通过校验，另有 ${notes.length} 条建议交给 Agent 复核：${notes.join('；')}`)
           return toolResponse(`候选结果 ${candidate.id} 可交付。${checked}。请参考以下校验建议修订并重交，或复核后用 complete_task 确认当前版本。\n${notes.join('\n')}`)
         }
-        onActivity?.({ stage, message: `第 ${submissions} 次提交通过校验，进入复核。${checked}。` })
+        log(`第 ${submissions} 版通过校验：${checked}。进入复核。`)
         return toolResponse(`候选结果 ${candidate.id} 已通过检查。 ${checked}。请复核业务要求后确认交付，发现遗漏时提交修订结果。`)
       } catch (error) {
         signal.throwIfAborted()
         stage = 'repairing'
         rejected++
         const reason = error instanceof CandidateValidationError ? error.code : 'candidate_validation'
-        onActivity?.({ stage, message: `第 ${submissions} 次提交未通过校验（${reason}），已退回修正。` })
         validationFailures[reason] = (validationFailures[reason] ?? 0) + 1
         const feedback = error instanceof Error ? error.message : '结果校验未通过，请检查后重交。'
+        log(`第 ${submissions} 版未通过校验，退回修正：${feedback}`)
         return toolResponse(candidate ? `${feedback} 也可复核已保留的候选结果 ${candidate.id}。` : feedback, true)
       }
     },
@@ -325,7 +422,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         return toolResponse('请先取得最近一次成功提交的候选编号，并复核该结果。', true)
       }
       if (!shortList(args.checks)) return toolResponse('请填写一到四条简短的业务复核结论。', true)
-      onActivity?.({ stage: 'reviewing', message: `已完成 ${args.checks.length} 项复核，候选版本 ${candidate.id} 已提交平台确认。` })
+      log(`复核完成，交付第 ${candidate.id.slice(1)} 版：${args.checks.join('；')}`, undefined, 'reviewing')
       completed = candidate.result
       stage = 'completed'
       return { ...toolResponse('结果已交付。'), terminate: true }
@@ -389,6 +486,23 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       }
       return { action: 'continue' }
     },
+  })
+
+  // Relay tool calls and tool problems as they happen; the model's own stream
+  // is logged by the retry wrapper. Workflow tools log their own outcomes.
+  for (const tool of [plan, assign, execute, review, ...tools]) labels.set(tool.name, tool.label)
+  const workflowTools = new Set([plan.name, assign.name, execute.name, review.name])
+  if (onActivity) agent.subscribe(event => {
+    const label = 'toolName' in event ? labels.get(event.toolName) ?? event.toolName : ''
+    if (event.type === 'tool_execution_start' && !workflowTools.has(event.toolName)) {
+      log(`调用「${label}」${summarizeArgs(event.args) ? '：' + summarizeArgs(event.args) : ''}`)
+    } else if (event.type === 'tool_execution_end' && event.isError) {
+      // Workflow tools report validation outcomes themselves; this covers blocked calls and read tools.
+      if (event.toolName !== execute.name) log(`「${label}」未执行或出错：${toolText(event.result)}`)
+    } else if (event.type === 'tool_execution_end' && !workflowTools.has(event.toolName)) {
+      const seconds = event.durationMs ? `（${(event.durationMs / 1000).toFixed(1)} 秒）` : ''
+      log(`「${label}」返回${seconds}：${clipActivity(toolText(event.result), 'head', 600)}`)
+    }
   })
 
   const abort = () => agent.abort()
