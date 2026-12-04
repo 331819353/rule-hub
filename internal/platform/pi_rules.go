@@ -93,7 +93,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
 	budget := piCallBudget
-	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-conclusion", "generate-analysis", "generate-package", "repair-analysis", "processed-conclusion"}, operation) {
+	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-conclusion", "topic-synthesis", "generate-analysis", "generate-package", "repair-analysis", "processed-conclusion"}, operation) {
 		// Drafting, repairing evidence references, and reviewing the final
 		// report share the remaining budget of the enclosing preview or query.
 		budget = piTopicReportBudget
@@ -163,6 +163,8 @@ func piValidationFeedback(operation string, err error) string {
 		return "data_layout_contract"
 	case "topic-conclusion":
 		return "topic_evidence"
+	case "topic-synthesis":
+		return "topic_synthesis"
 	case "processed-conclusion":
 		return "processed_evidence"
 	case "calculate":

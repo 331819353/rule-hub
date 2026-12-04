@@ -380,3 +380,10 @@
   .topic-api-example { white-space: pre-wrap; overflow-wrap: anywhere; }
   .budget-trend-track > i { border-block-end: 2px solid currentColor; }
 }
+
+/* Unit conclusions listed under the topic conclusion for traceability. */
+.topic-unit-outcomes > h3 { margin: 0; font: var(--weight-medium) var(--font-subheading)/var(--line-heading) var(--font-family); }
+.topic-unit-outcome { border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); padding: var(--space-3) var(--space-4); }
+.topic-unit-outcome > summary { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; font-weight: var(--weight-medium); }
+.topic-unit-outcome[open] > summary { margin-block-end: var(--space-3); }
+.topic-unit-outcome > ul { margin: 0 0 var(--space-3); padding-inline-start: var(--space-5); }

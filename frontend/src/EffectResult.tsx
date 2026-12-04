@@ -215,12 +215,47 @@ function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = 
   </div>
 }
 
+/** One analysis unit's own conclusion and how complete its data was. */
+type UnitOutcome = {
+  sectionCode: string
+  unit: string
+  status: 'complete' | 'partial' | 'missing' | 'failed'
+  notes?: string[]
+  conclusion?: TopicConclusionReport
+}
+
+const unitStatusLabels: Record<UnitOutcome['status'], { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }> = {
+  complete: { label: '数据完整', tone: 'success' },
+  partial: { label: '部分数据', tone: 'warning' },
+  missing: { label: '本次无数据', tone: 'neutral' },
+  failed: { label: '结论未生成', tone: 'danger' },
+}
+
+/** Lists each unit's conclusion below the topic conclusion so the reader can
+ * trace the topic findings back to the units. Collapsed when a topic
+ * conclusion exists, expanded when it is the only result. */
+function UnitOutcomes({ units, collapsed }: { units: UnitOutcome[]; collapsed: boolean }) {
+  return <section className="card-stack topic-unit-outcomes" aria-label="各单元结论">
+    <h3>各单元结论</h3>
+    {units.map(unit => {
+      const status = unitStatusLabels[unit.status] ?? unitStatusLabels.complete
+      return <details className="topic-unit-outcome" key={unit.sectionCode} open={!collapsed || undefined}>
+        <summary><span>{unit.unit}</span><Badge tone={status.tone}>{status.label}</Badge></summary>
+        {!!unit.notes?.length && <ul className="muted">{unit.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
+        {unit.conclusion ? <TopicConclusion report={unit.conclusion} label={unit.unit + '结论'} />
+          : !unit.notes?.length && <p className="muted">该单元本次没有可展示的结论。</p>}
+      </details>
+    })}
+  </section>
+}
+
 type TopicPreviewResponse = {
   cachedAt?: string
   preview: RenderedEffect | null
   fallback?: PreviewFallback
   otherPreview?: RenderedEffect
   topicConclusion?: TopicConclusionReport
+  unitConclusions?: UnitOutcome[]
   conclusionError?: string
   notices: string[]
 }
@@ -252,7 +287,8 @@ function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse
     </div>)}
   </section>)
   const limited = Boolean(result.fallback || result.conclusionError)
-  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length)
+  const unitOutcomes = result.unitConclusions ?? []
+  const hasConclusions = Boolean(result.topicConclusion || written || unitConclusions.length || unitOutcomes.some(unit => unit.conclusion))
   return <div className="fields topic-preview-results">
     {result.cachedAt && <small>已使用当天缓存 · 数据查询于 {formatTime(result.cachedAt)}</small>}
     {pending && <Loading label="正在生成分析结论" />}
@@ -262,6 +298,7 @@ function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse
       {datasetsByUnit.size > 0 && <Badge tone="success">基于 Oracle 已复算的数据</Badge>}
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
       {!result.topicConclusion && unitConclusions.length > 0 && <div className="topic-report-sections">{unitConclusions}</div>}
+      {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} />}
       {written && <EffectContent effect={written} heading="h3" />}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
     </section>}

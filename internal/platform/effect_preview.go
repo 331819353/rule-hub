@@ -667,7 +667,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
 	samples := []effectSample{}
 	resolvedUnits := make([]json.RawMessage, 0, len(topic.Sections))
-	var reportInputs []conclusionDatasetInput
 	var preview *ruleAgentPreview
 	var fallback *processingFallback
 	design := serviceSkillDesign{TopicDesign: topic.DesignMarkdown}
@@ -676,6 +675,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	completeInputs := true
 	hasAuthored := false
 	var plannedSummaries []string
+	// Each unit's own outcome; the topic conclusion is written from these.
+	unitOutcomes := make([]topicUnitConclusion, 0, len(topic.Sections))
 	for _, unit := range topic.Sections {
 		version, cfg, err := s.publishedEffectUnit(rq, unit.reference())
 		if err != nil {
@@ -695,9 +696,12 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		joint := map[string]*combinedGroup{}
 		configured := sceneDatasets(cfg)
 		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(configured))))
+		outcome := topicUnitConclusion{SectionCode: unit.Code, Unit: unit.Title, design: unitDesign}
+		unitComplete := true
 		if len(configured) == 0 {
 			notices = append(notices, unit.Title+"尚未配置数据集。")
-			completeInputs = false
+			outcome.Notes = append(outcome.Notes, "该单元尚未配置数据集。")
+			completeInputs, unitComplete = false, false
 		}
 		for i, dataset := range configured {
 			scopeID := rulePreviewScope(cfg, dataset.DatasetID)
@@ -705,7 +709,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
 				name := effectDatasetName(dataset, binding.Table.Name, i)
 				notices = append(notices, unit.Title+" · "+name+"有待确认的规则冲突。")
-				completeInputs = false
+				outcome.Notes = append(outcome.Notes, "数据集「"+name+"」有待确认的规则冲突，未参与本次结论。")
+				completeInputs, unitComplete = false, false
 				continue
 			}
 			queryStarted := time.Now()
@@ -745,7 +750,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 					sample := effectSample{name: d.Name, Result: engine.Result{Truncated: artifact.Truncated, ScanLimited: artifact.ScanLimited}}
 					notices = append(notices, sample.emptyPreviewNotice(unit.Title, artifact.SourceRows))
 					if artifact.SourceRows == 0 {
-						completeInputs = false
+						outcome.Notes = append(outcome.Notes, "数据集「"+d.Name+"」在当前条件下没有数据。")
+						completeInputs, unitComplete = false, false
 					}
 				}
 				if artifact.Summary != nil && artifact.SourceRows > 0 {
@@ -757,21 +763,29 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			}
 			unitInputs = append(unitInputs, d)
 		}
-		reportInputs = append(reportInputs, appendJointResults(unitInputs, joint)...)
+		unitInputs = appendJointResults(unitInputs, joint)
+		outcome.inputs = unitInputs
+		outcome.Status = unitStatusFor(unitInputs, unitComplete)
+		unitOutcomes = append(unitOutcomes, outcome)
 	}
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	if !completeInputs {
-		// Retain each unit's conclusions and evidence. A topic report requires
-		// inputs from every configured dataset, including the Oracle fallback.
+	// Processed (non-budget) datasets build the topic conclusion from each unit's
+	// conclusion; a unit without data is reported as a limitation, not a blocker.
+	unitPath := hasOtherDatasets || hasAuthored && fallback == nil
+	if !completeInputs && !unitPath {
+		// The Oracle budget template still requires every configured dataset.
 		design.TopicDesign = ""
 		notices = append(notices, "主题输入不完整，本次未合成主题结论。")
 	}
 	var legacy *ruleAgentPreview
 	var topicConclusion *topicConclusionReport
 	var budgetConclusionErr, topicConclusionErr error
-	processingCtx, stop := context.WithTimeout(ctx, 100*time.Second)
+	// Unit conclusions run concurrently, then the topic synthesis: two model stages.
+	processingBudget := 2 * piTopicReportBudget
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(processingBudget + 10*time.Second))
+	processingCtx, stop := context.WithTimeout(ctx, processingBudget)
 	defer stop()
 	processingStarted := time.Now()
 	if stream := rq.previewStream; err == nil && stream != nil && (preview != nil || hasOtherDatasets) {
@@ -787,16 +801,29 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			}
 		}
 	}
-	if err == nil && completeInputs {
+	if err == nil {
 		switch {
-		case hasOtherDatasets || hasAuthored && fallback == nil:
+		case unitPath:
 			if preview != nil {
 				for i := range preview.Verification.Datasets {
 					d := &preview.Verification.Datasets[i]
 					d.setRulePreviewConclusions(d.Views)
 				}
 			}
-			topicConclusion, topicConclusionErr = s.synthesizeProcessed(processingCtx, topic.Name, topic.DesignMarkdown, reportInputs)
+			unitCtx, stopUnits := context.WithTimeout(processingCtx, piTopicReportBudget)
+			err = s.writeUnitConclusions(unitCtx, unitOutcomes)
+			stopUnits()
+			if err != nil && ctx.Err() == nil {
+				// The unit stage ran out of its share; keep what was written.
+				err = nil
+			}
+			if err == nil {
+				topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, topic.Name, topic.DesignMarkdown, unitOutcomes)
+				if topicConclusion != nil && !completeInputs {
+					notices = append(notices, "部分单元本次没有完整数据，主题结论已注明相应限制。")
+				}
+			}
+		case !completeInputs:
 		case preview != nil && fallback == nil:
 			topicConclusion, budgetConclusionErr, topicConclusionErr = s.addTopicPreviewConclusions(processingCtx, topic.Name, preview.Verification, design)
 		case preview != nil && design.TopicDesign != "":
@@ -826,6 +853,9 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		preview, legacy = legacy, nil
 	}
 	result := body{"preview": previewConclusions(preview), "notices": notices}
+	if unitPath && len(unitOutcomes) > 0 {
+		result["unitConclusions"] = unitOutcomes
+	}
 	if topicConclusion != nil {
 		result["topicConclusion"] = topicConclusion
 	}

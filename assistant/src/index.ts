@@ -15,6 +15,7 @@ import {
   fixedBudgetPresentation, linkBudgetGroups, packagePrompt, preflightPublishedCalculation,
 } from './calculation.js'
 import { topicReportParameters, topicTableGuidance, validateTopicReport } from './topic-report.js'
+import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
 import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, runProcessedReport, type ProcessedDataset } from './processed-report.js'
 import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
 import { SandboxCapacityError } from './calculation.js'
@@ -134,6 +135,7 @@ const repairFeedback = {
   conclusion_evidence: '请只选择输入中存在的完整证据标识，并检查主题和单元各自的优先顺序。',
   data_layout_contract: '请为每个且仅为输入中的数据集提供布局，选择已授权的层级、排序和视图。',
   processed_evidence: '请核对报告布局、实际存在的样式路径和逐数据集的证据行号。通过工具验证后复核，再交付。',
+  topic_synthesis: '请按主题设计组织至少一个有内容的板块，并引用输入中实际存在的单元 id 或证据 id。',
   topic_evidence: '请精简正文，按主题指定的形式组织段落或表格。日期及指标一律用已读取的证据引用，正文至少引用一个已核验指标。',
   calculation_contract: '请核对脚本和结构化结果。每个输入数据集都应有对应结果，保留约定的字段和类型。',
   calculation_mismatch: '请按复算契约核对各数据集的分组、记录数、截止日期、金额及达成率。用 BigInt 并检查零预算和正负半值舍入。',
@@ -151,6 +153,7 @@ const legacyAgentProfiles = {
   'processed-conclusion': 'rule-preview',
   conclusions: 'topic-preview',
   'topic-conclusion': 'topic-preview',
+  'topic-synthesis': 'topic-preview',
   'data-layout': 'service-output',
   optimize: 'rule-preview',
   preview: 'rule-preview',
@@ -169,7 +172,7 @@ const agentProfiles = {
   },
   'topic-preview': {
     instructions: '你负责当前分析主题的效果预览。以本次主题设计和各单元的证据为依据，保持数据集范围与统计粒度独立。',
-    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-preview', 'generate-package', 'execute-package', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
+    operations: ['calculate', 'conclusions', 'topic-conclusion', 'topic-synthesis', 'topic-preview', 'generate-package', 'execute-package', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
   },
   'rule-publish': {
     instructions: '你负责当前规则发布的脚本任务。应按输入契约生成并验证可复用的脚本，保留每个数据集的业务规则。',
@@ -177,7 +180,7 @@ const agentProfiles = {
   },
   'service-output': {
     instructions: '你负责当前已发布服务的业务输出。按本次可用的已验证事实和服务契约组织数据或结论。',
-    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'data-layout', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
+    operations: ['execute-package', 'conclusions', 'topic-conclusion', 'topic-synthesis', 'data-layout', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
   },
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
@@ -202,6 +205,7 @@ const operationFeedback: Partial<Record<string, keyof typeof repairFeedback>> = 
   calculate: 'calculation_contract',
   conclusions: 'conclusion_evidence',
   'topic-conclusion': 'topic_evidence',
+  'topic-synthesis': 'topic_synthesis',
   'processed-conclusion': 'processed_evidence',
   'data-layout': 'data_layout_contract',
 }
@@ -827,6 +831,28 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
   })
 }
 
+/** Writes the topic conclusion from the topic design and each unit's finished
+ * conclusion. Units without data stay in the input with their status so the
+ * writer reports the gap instead of the whole topic being skipped. */
+async function synthesizeFromUnits(input: Record<string, unknown>, signal: AbortSignal) {
+  const { title, topicDesign } = input
+  const units = input.units as SynthesisUnit[]
+  if (typeof title !== 'string' || !Array.isArray(units) || !units.some(unit => unit?.conclusion)) {
+    throw new Error('主题综合缺少单元结论')
+  }
+  return runAgent({
+    operation: 'topic-synthesis', systemPrompt: topicSynthesisPrompt, signal, planFirst: false,
+    input: { title, topicDesign: typeof topicDesign === 'string' ? topicDesign : '', units },
+    submit: {
+      name: 'submit_topic_synthesis', label: '提交主题综合结论',
+      description: '依据主题设计思路和各单元结论提交主题层的综合结论。',
+      parameters: topicSynthesisParameters,
+      verification: '按 topicDesign 逐项复核：是否回答了主题要求的问题，数值是否都来自单元结论，非完整单元的限制是否已说明',
+      validate: candidate => validateTopicSynthesis(candidate, units),
+    },
+  })
+}
+
 async function arrangeData(input: Record<string, unknown>, signal: AbortSignal) {
   const { skill, instructions, design, datasets } = input
   if (skill !== 'oracle-budget-data@1' || typeof instructions !== 'string' || !Array.isArray(datasets)) {
@@ -910,6 +936,7 @@ const handlers = {
   'processed-conclusion': writeProcessedReport,
   conclusions: produceConclusions,
   'topic-conclusion': synthesizeTopicReport,
+  'topic-synthesis': synthesizeFromUnits,
   'data-layout': arrangeData,
   optimize: optimizeRules,
   preview: (input, signal) => renderEffect(input, signal, false),
@@ -968,7 +995,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   }
   // Topic writing includes a separate business review. Go cancels this request
   // on client disconnect or when the overall preview/query deadline arrives.
-  const deadline = AbortSignal.timeout(['optimize','bind-data-rules','topic-conclusion','generate-package','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
+  const deadline = AbortSignal.timeout(['optimize','bind-data-rules','topic-conclusion','topic-synthesis','generate-package','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestId = request.headers['x-request-id']

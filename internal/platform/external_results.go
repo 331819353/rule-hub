@@ -198,7 +198,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	sections := []body{}
 	budgetSections := []body{}
-	var reportInputs []conclusionDatasetInput
 	var sectionInputs [][]conclusionDatasetInput
 	var authoredBudget bool
 	tableSkills := []string{}
@@ -290,7 +289,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 		unitInputs = appendJointResults(unitInputs, combined)
 		sectionInputs = append(sectionInputs, unitInputs)
-		reportInputs = append(reportInputs, unitInputs...)
 		if len(results) == 0 {
 			return nil, missing()
 		}
@@ -335,23 +333,24 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			report, unitErr, reportErr = s.produceTopicConclusions(ctx, topic.Name, design, cfg.ConclusionSkill, budgetSections)
 		} else {
 			unitErr = s.applyBudgetConclusionSkill(ctx, serviceSkillDesign{Units: design.Units}, cfg.ConclusionSkill, budgetSections)
+			// Each unit writes its own conclusion; the topic conclusion is then
+			// written from the topic design and those unit conclusions.
+			units := make([]topicUnitConclusion, len(sectionInputs))
 			for i, inputs := range sectionInputs {
-				title := sections[i]["title"].(string)
-				unitDesign := inputs[0].Design
-				var unitReport *topicConclusionReport
-				unitReport, reportErr = s.synthesizeProcessed(ctx, title, unitDesign, inputs)
-				if reportErr != nil {
-					break
+				units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
+					Status: unitStatusFor(inputs, true), design: inputs[0].Design, inputs: inputs}
+			}
+			reportErr = s.writeUnitConclusions(ctx, units)
+			for i, unit := range units {
+				if unit.Report != nil {
+					sections[i]["unitConclusion"] = unit.Report
 				}
-				if unitReport != nil {
-					sections[i]["unitConclusion"] = unitReport
-				}
-				if len(sections) == 1 && (design.TopicDesign == "" || design.TopicDesign == unitDesign) {
-					report = unitReport
+				if unit.Status != unitStatusComplete {
+					sections[i]["unitConclusionStatus"] = unit.Status
 				}
 			}
-			if reportErr == nil && report == nil {
-				report, reportErr = s.synthesizeProcessed(ctx, topic.Name, design.TopicDesign, reportInputs)
+			if reportErr == nil {
+				report, reportErr = s.synthesizeTopicFromUnits(ctx, topic.Name, design.TopicDesign, units)
 			}
 			if reportErr != nil && !recoverableBudgetPresentationFailure(reportErr) {
 				return nil, reportErr

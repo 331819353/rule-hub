@@ -631,7 +631,7 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 逐行结果按登记的稳定键排列。预算模板在每一批按源键与 Oracle 核对，在整个数据集上累计金额和条数后计算达成率、排名和趋势。一次请求返回完整 JSON，大量逐行证据需要相应的传输与结果存储空间。同步和异步请求使用相同的完整校验规则。多个数据集分别读取其查询时可见的数据。
 
-有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。规则配置和分析主题的效果预览展示结论及其样式。分析单元的效果预览继续展示授权样本。
+有主题设计和可核验证据时，效果预览与结论服务可返回 `topicConclusion:{title,sections,evidence}`。板块包含 `heading`、`layout`，使用 `paragraphs` / `bullets` 时返回 `items`，使用 `table` 时返回 `columns` 和 `rows`。平台从 Oracle 已复算的参考记录回填日期、金额和比率，`evidence` 仅包含报告引用的记录。若主题合成暂时失败，结论服务以 `topicConclusionStatus: "unavailable"` 标明状态，并保留已有单元结论。使用加工数据集的主题先为每个单元依其设计、规则和加工结果生成单元结论，再由 Pi 依据主题设计思路和各单元结论合成主题结论（`method: "unit-conclusions"`），不再直接读取全部加工行。`evidence` 为主题结论所引用的单元证据。效果预览另返回 `unitConclusions[]`（`sectionCode`、`unit`、`status`、`notes`、`conclusion`），`status` 为 `complete`、`partial`、`missing` 或 `failed`。个别单元没有数据或结论未生成时，主题结论照常生成并说明相应限制；Oracle 预算模板的主题仍要求全部数据集完整。规则配置和分析主题的效果预览展示结论及其样式。分析单元的效果预览继续展示授权样本。
 
 预算模板启用达标配色时，单元结论可附 `summaryParts`，各片段含 `text`，可附 `tone`、`field` 和 `evidenceId`。主题结论可附 `styledText`，其键为指向报告正文的 JSON Pointer，例如 `/sections/0/items/0` 或 `/sections/0/rows/2/1`，值为同形片段数组。片段文本按顺序拼接即原文。配色来自已核对的差额、达标状态或有定义的达成率，差额为负时为 `below`（红），达到或超过预算时为 `met`（绿）。预算为零时达成率无配色。调用方可直接读取 `summary` 和主题正文字符串。
 
@@ -816,7 +816,7 @@ except RuleHubError as exc:
 
 新脚本按 `({rows,state,offset,done}) => ({state,records})` 运行。整数、十进制数按字符串传递。普通块可输出已确定的逐行记录，完整排名、汇总或排序在最后一次 `done:true` 时输出。HTTP API 按登记游标取数，暂时性连接故障或 429、部分 5xx 等可重试当前页。数据库分批读取。扩展脚本从同一份授权输入重新播放，在分块失败时二分定位。一次请求可让 Pi 修正脚本，再从头执行并核对原发布用例。成功结果的 `processing` 给出 `batches`、`splits`、`repairs`、`effectiveScriptSha256`，`scriptSha256` 保留发布版本摘要。单次分块传输、沙箱资源、1 MiB 累计状态和查询期限仍有上限。不可修复的数据或契约错误会终止加工。旧版同步函数沿用整集执行和原有证据契约。
 
-数据接口在 `records[].data` 返回各数据集的加工记录。结论接口可在 `sections[].unitConclusion` 和 `topicConclusion` 返回综合报告。通用报告的 `method` 为 `processed-datasets`，`evidence[]` 中的 `sectionCode`、`datasetId`、`row` 和 `data` 定位所引用的加工行。大报告按各数据集独立行号分块扫描，再综合所有累计状态出结论。原有 Oracle 预算模板继续使用独立复算。API 与预算混合时可共同参与综合报告。
+数据接口在 `records[].data` 返回各数据集的加工记录。结论接口可在 `sections[].unitConclusion` 和 `topicConclusion` 返回综合报告。单元数据不完整时，`sections[].unitConclusionStatus` 标明 `partial`、`missing` 或 `failed`。通用报告的 `method` 为 `processed-datasets`，`evidence[]` 中的 `sectionCode`、`datasetId`、`row` 和 `data` 定位所引用的加工行。大报告按各数据集独立行号分块扫描，再综合所有累计状态出结论。原有 Oracle 预算模板继续使用独立复算。API 与预算混合时可共同参与综合报告。
 
 租户管理员通过 `GET /api/v1/admin/tenants/{tenant}/capability-gaps` 读取已登记的能力缺口，返回 `{items,kinds,total,capabilities}`。`items` 每项含 `kind`、`message`、`objectKind`、`objectCode`、`ruleId`、`field`、`instruction`、`datasetId`、`firstSeen`、`lastSeen` 和 `occurrences`。相同缺口在同一对象上重复出现时累加 `occurrences` 并更新 `lastSeen`。`capabilities` 列出平台内置的能力清单及各自的 `status`。
 
