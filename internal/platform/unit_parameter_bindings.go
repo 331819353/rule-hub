@@ -452,8 +452,9 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 	return nil
 }
 
+// executeUnitPreview runs the selected dataset with its bound preview parameters
+// and reports the values used by both legacy and shared filters.
 func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID string, input map[string]any, opts engine.Options) (engine.Result, error) {
-	grants := rq.userDataGrants()
 	if len(cfg.Datasets) > 0 && datasetID == "" {
 		datasetID = cfg.Datasets[0].DatasetID
 	}
@@ -461,14 +462,32 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 	if !ok {
 		return engine.Result{}, invalid("请选择分析单元的数据集", "/datasetId")
 	}
+	selected, legacy, normalized, err := s.prepareUnitPreview(rq, cfg, selected, datasetID, input)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	result, err := s.executeDatasetQuery(rq, selected, datasetID, rq.userDataGrants(), legacy, opts, true)
+	if err == nil {
+		maps.Copy(result.AppliedParams, normalized)
+	}
+	return result, err
+}
+
+// prepareUnitPreview builds field predicates and API inputs from the same
+// catalog defaults for the unit editor and the rule effect sampler.
+func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, datasetID string, input map[string]any) (engine.Config, map[string]any, map[string]any, error) {
 	var search topicConfig
 	values := map[string]any{}
-	legacy := maps.Clone(input)
+	legacy := make(map[string]any, len(input))
+	maps.Copy(legacy, input)
 	legacyDefinitions := selected.Parameters()
+	legacyIndex := func(code string) int {
+		return slices.IndexFunc(legacyDefinitions, func(p engine.Parameter) bool { return p.Name == code })
+	}
 	for _, declaration := range cfg.UnifiedParameterBindings {
 		asset, exists := rq.tenant.ParameterAssets[declaration.ParameterID]
 		value, present := input[asset.Code]
-		if !exists || !present {
+		if !exists || (!present && len(asset.Default) == 0) {
 			continue
 		}
 		p := (topicUnifiedParameter{ParameterID: declaration.ParameterID}).declaration(asset)
@@ -480,16 +499,18 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 				p.Bindings = append(p.Bindings, unifiedSearchBinding("", field, cfg.DataScope.BusinessTimeZone))
 			}
 		}
-		legacyIndex := slices.IndexFunc(legacyDefinitions, func(p engine.Parameter) bool { return p.Name == asset.Code })
-		if legacyIndex < 0 {
+		index := legacyIndex(asset.Code)
+		if index < 0 {
 			delete(legacy, asset.Code)
-		} else if legacyDefinitions[legacyIndex].Type == "date" && asset.Type == "date" {
+		} else if legacyDefinitions[index].Type == "date" && asset.Type == "date" {
 			p.InputFormat = "YYYY-MM-DD"
 		}
 		if len(p.Bindings) == 0 {
 			continue
 		}
-		values[asset.Code] = value
+		if present {
+			values[asset.Code] = value
+		}
 		search.SearchParameters = append(search.SearchParameters, p)
 	}
 	// An asset referenced only by a request filter or a joined input is still a
@@ -498,38 +519,38 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 		for _, id := range dataset.APIParameterIDs() {
 			asset, exists := rq.tenant.ParameterAssets[id]
 			value, present := input[asset.Code]
-			if !exists || !present || slices.ContainsFunc(search.SearchParameters, func(p topicSearchParameter) bool {
+			if !exists || (!present && len(asset.Default) == 0) || slices.ContainsFunc(search.SearchParameters, func(p topicSearchParameter) bool {
 				return p.ParameterID == id
-			}) || slices.ContainsFunc(legacyDefinitions, func(p engine.Parameter) bool { return p.Name == asset.Code }) {
+			}) {
 				continue
 			}
-			delete(legacy, asset.Code)
-			values[asset.Code] = value
-			search.SearchParameters = append(search.SearchParameters, (topicUnifiedParameter{ParameterID: id}).declaration(asset))
+			p := (topicUnifiedParameter{ParameterID: id}).declaration(asset)
+			if index := legacyIndex(asset.Code); index < 0 {
+				delete(legacy, asset.Code)
+			} else if legacyDefinitions[index].Type == "date" && asset.Type == "date" {
+				p.InputFormat = "YYYY-MM-DD"
+			}
+			if present {
+				values[asset.Code] = value
+			}
+			search.SearchParameters = append(search.SearchParameters, p)
 		}
 	}
 	if len(search.SearchParameters) == 0 {
-		return s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)
+		return selected, legacy, nil, nil
 	}
 	if err := s.validateUnitParameterBindings(rq, cfg); err != nil {
-		return engine.Result{}, err
+		return selected, nil, nil, err
 	}
-	normalized, err := search.normalizeSearch(nil, nil, values)
+	normalized, err := search.normalizeSearchWithPreviewDefaults(nil, nil, values, rq.tenant.ParameterAssets)
 	if err != nil {
-		return engine.Result{}, err
+		return selected, nil, nil, err
 	}
-	for _, p := range search.SearchParameters {
-		if _, shared := legacy[p.Name]; shared {
-			legacy[p.Name] = normalized[p.Name]
+	for name, value := range normalized {
+		if legacyIndex(name) >= 0 {
+			legacy[name] = value
 		}
 	}
-	selected, _, err = search.datasetSearch(selected, "", datasetID, normalized, nil, s.automaticParameters(rq, selected, grants))
-	if err != nil {
-		return engine.Result{}, err
-	}
-	result, err := s.executeDatasetQuery(rq, selected, datasetID, grants, legacy, opts, true)
-	if err == nil {
-		maps.Copy(result.AppliedParams, normalized)
-	}
-	return result, err
+	selected, _, err = search.datasetSearch(selected, "", datasetID, normalized, nil, s.automaticParameters(rq, selected, rq.userDataGrants()))
+	return selected, legacy, normalized, err
 }

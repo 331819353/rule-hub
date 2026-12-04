@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,7 @@ func TestParameterAssetLifecycle(t *testing.T) {
 		return server.tenantRequest(&request{w: httptest.NewRecorder(), r: r, account: session{user: user}, tenant: &tenant},
 			append([]string{"parameter-assets"}, parts...))
 	}
-	const create = `{"code":"business_date","name":"业务日期","description":"统计日期","type":"date"}`
+	const create = `{"code":"business_date","name":"业务日期","description":"统计日期","type":"date","default":"2026-12-04"}`
 	result, status, err := call("member", http.MethodGet, "")
 	if err != nil || status != http.StatusOK || len(result.(body)["items"].([]parameterAsset)) != 0 {
 		t.Fatalf("member listing of empty catalog = %v, %d, %v", result, status, err)
@@ -31,7 +32,8 @@ func TestParameterAssetLifecycle(t *testing.T) {
 		t.Fatalf("create = %v, %d, %v", result, status, err)
 	}
 	asset := result.(parameterAsset)
-	if asset.ID == "" || asset.Code != "business_date" || asset.Type != "date" || tenant.ParameterAssets[asset.ID] != asset {
+	if asset.ID == "" || asset.Code != "business_date" || asset.Type != "date" || string(asset.Default) != `"2026-12-04"` ||
+		!reflect.DeepEqual(tenant.ParameterAssets[asset.ID], asset) {
 		t.Fatalf("unexpected persisted asset: %+v", asset)
 	}
 	if _, _, err := call("owner", http.MethodPost, create); err == nil || asProblem(err).Status != http.StatusConflict {
@@ -44,13 +46,17 @@ func TestParameterAssetLifecycle(t *testing.T) {
 	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"multiline"}`, asset.ID); err == nil || asProblem(err).Status != http.StatusBadRequest {
 		t.Fatalf("update to unknown type = %v, want bad request", err)
 	}
-	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"integer","shape":"range"}`, asset.ID); err != nil {
+	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"integer","shape":"range"}`, asset.ID); err == nil ||
+		asProblem(err).Field != "/default" {
+		t.Fatalf("incompatible retained default = %v, want validation failure", err)
+	}
+	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"integer","shape":"range","default":{"min":0,"max":10}}`, asset.ID); err != nil {
 		t.Fatalf("range update on integer = %v", err)
 	}
 	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"string","shape":"range"}`, asset.ID); err == nil || asProblem(err).Status != http.StatusBadRequest {
 		t.Fatalf("range update on string = %v, want bad request", err)
 	}
-	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"date","shape":"scalar"}`, asset.ID); err != nil {
+	if _, _, err := call("owner", http.MethodPut, `{"name":"经营日期","type":"date","shape":"scalar","default":null}`, asset.ID); err != nil {
 		t.Fatalf("restore scalar date = %v", err)
 	}
 	result, status, err = call("owner", http.MethodPut, rename, asset.ID)
@@ -59,8 +65,9 @@ func TestParameterAssetLifecycle(t *testing.T) {
 	}
 	want := asset
 	want.Name, want.Description = "经营日期", "经营统计日期"
+	want.Default = nil
 	// create + the three successful updates above
-	if result != want || tenant.ParameterAssets[asset.ID] != want || len(tenant.pendingAudit) != 4 {
+	if !reflect.DeepEqual(result, want) || !reflect.DeepEqual(tenant.ParameterAssets[asset.ID], want) || len(tenant.pendingAudit) != 4 {
 		t.Fatalf("updated asset = %+v, audit = %+v", result, tenant.pendingAudit)
 	}
 	encoded, err := json.Marshal(tenant)
@@ -71,7 +78,7 @@ func TestParameterAssetLifecycle(t *testing.T) {
 	if err := json.Unmarshal(encoded, &reloaded); err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.ParameterAssets[asset.ID] != want {
+	if !reflect.DeepEqual(reloaded.ParameterAssets[asset.ID], want) {
 		t.Fatalf("asset after tenant JSON round-trip = %+v", reloaded.ParameterAssets[asset.ID])
 	}
 	result, status, err = call("member", http.MethodGet, "")
@@ -79,7 +86,7 @@ func TestParameterAssetLifecycle(t *testing.T) {
 		t.Fatalf("list = %v, %d, %v", result, status, err)
 	}
 	items := result.(body)["items"].([]parameterAsset)
-	if len(items) != 1 || items[0] != want {
+	if len(items) != 1 || !reflect.DeepEqual(items[0], want) {
 		t.Fatalf("listed assets = %+v", items)
 	}
 }

@@ -474,8 +474,8 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const rules = rulesInPriorityOrder(arrayValue<JsonObject>(config[key]))
   const datasetNames = sceneDatasetNames(sceneDatasets(config), tables)
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
-  // The stored polish stays on the form; the flow marks it stale until the next
-  // save stores the edited rules and polishes them again.
+  // Keep the stored polish on the form so reverting a rule edit restores it.
+  // The flow hides it while the rules differ and drops it when those edits are saved.
   const update = (next: JsonObject[]) => change({ ...config, [key]: withListPriority(next) })
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">

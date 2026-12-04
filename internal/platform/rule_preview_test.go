@@ -116,7 +116,7 @@ func TestRulePreviewUsesSavedAnalysisAndParameterDefaults(t *testing.T) {
 	}
 
 	cfg.ParameterBindings[0].Default = "east"
-	selected, err := rulePreviewDefaultParameters(cfg)
+	selected, err := rulePreviewDefaultParameters(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestRulePreviewUsesSavedAnalysisAndParameterDefaults(t *testing.T) {
 	cfg.DataScope.FixedFilter = &engine.Condition{
 		All: []engine.Condition{{FieldID: "fld_created_at", Operator: "gte", Parameter: "startDate"}},
 	}
-	if _, err := rulePreviewDefaultParameters(cfg); err == nil {
+	if _, err := rulePreviewDefaultParameters(cfg, nil); err == nil {
 		t.Fatal("preview must not silently skip a parameterized filter without a default")
 	}
 }

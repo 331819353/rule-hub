@@ -1,11 +1,11 @@
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { admin, collect, recordPath } from './api'
+import { admin, collect, recordPath, textValue } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
-import { parameterShapes, parameterTypeLabel, parameterTypes, rangeParameterTypes, type ParameterAsset, type ParameterShape, type ParameterType } from './parameterAssetConfig'
+import { parameterShapes, parameterTypeLabel, parameterTypes, parseShapedParameter, rangeParameterTypes, type ParameterAsset, type ParameterShape, type ParameterType } from './parameterAssetConfig'
 import { Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
-const blankParameter = { name: '', code: '', description: '', type: 'string' as ParameterType, shape: undefined as ParameterShape | undefined }
+const blankParameter = { name: '', code: '', description: '', type: 'string' as ParameterType, shape: 'scalar' as ParameterShape, defaultText: '' }
 
 export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation }: {
   base: string; csrf: string; canManage: boolean; canTransfer: boolean; navigation: ReactNode
@@ -23,13 +23,15 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
   const term = filter.trim().toLowerCase()
   const visible = result.data?.filter(item => [item.name, item.code, item.description].some(value => value.toLowerCase().includes(term)))
 
+  // Load the stored value into the editor, preserving zero and false as text.
   function open(item?: ParameterAsset) {
     setCurrent(item)
-    setForm(item ? { ...item, shape: item.shape } : blankParameter)
+    setForm(item ? { ...item, shape: item.shape ?? 'scalar', defaultText: textValue(item.default) } : blankParameter)
     setError(undefined)
     dialog.current?.showModal()
   }
 
+  // Submit blank defaults as null so the same form can clear a saved value.
   async function save(event: FormEvent) {
     event.preventDefault()
     if (busy || !canManage || !form.name.trim()) return
@@ -37,9 +39,19 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
     setError(undefined)
     const details = { name: form.name.trim(), description: form.description.trim() }
     try {
+      const raw = form.type === 'string' && form.shape === 'scalar' ? form.defaultText : form.defaultText.trim()
+      let defaultValue: unknown = raw
+      if (!raw.trim()) defaultValue = null
+      else if (form.shape !== 'scalar') {
+        try {
+          defaultValue = parseShapedParameter(raw, form.shape, form.type)
+        } catch (problem) {
+          throw new Error(problem instanceof SyntaxError ? '请检查默认值的 JSON 格式。' : textValue((problem as Error).message))
+        }
+      }
       const parameter = await admin<ParameterAsset>(current ? (current.scope ? recordPath(current.scope) + '/parameter-assets' : path) + '/' + encodeURIComponent(current.parameterId) : path, {
         method: current ? 'PUT' : 'POST', csrf,
-        body: { ...details, code: form.code.trim(), type: form.type, shape: form.shape },
+        body: { ...details, code: form.code.trim(), type: form.type, shape: form.shape, default: defaultValue },
       })
       dialog.current?.close()
       setFeedback('已保存「' + parameter.name + '」。')
@@ -59,10 +71,11 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       {result.loading && <Loading label="正在读取参数" />}
       <ErrorNotice error={result.error} retry={result.reload} />
       {visible?.length ? <TableScroll label="参数列表"><table className="management-list-table">
-        <thead><tr><th scope="col">名称</th><th scope="col">编码</th><th scope="col">类型</th><th scope="col">说明</th>
+        <thead><tr><th scope="col">名称</th><th scope="col">编码</th><th scope="col">类型</th><th scope="col">默认值</th><th scope="col">说明</th>
           {canManage && <th scope="col">操作</th>}</tr></thead>
         <tbody>{visible.map(item => <tr key={(item.scope ?? base) + '/' + item.parameterId}>
-          <th scope="row" className="management-description">{item.name}</th><td data-label="编码" className="management-description"><code>{item.code}</code></td><td data-label="类型">{parameterTypeLabel(item)}</td><td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
+          <th scope="row" className="management-description">{item.name}</th><td data-label="编码" className="management-description"><code>{item.code}</code></td><td data-label="类型">{parameterTypeLabel(item)}</td>
+          <td data-label="默认值" className="management-description">{textValue(item.default) || '—'}</td><td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
           {canManage && <td className="row-actions"><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
             <DeleteParameter item={item} path={item.scope ? recordPath(item.scope) : base} csrf={csrf} disabled={busy}
               onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload() }} />
@@ -88,16 +101,27 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
           <div className="field-grid management-pair">
             <Select label="类型" disabled={busy} value={form.type} onChange={event => {
               const type = event.target.value as ParameterType
-              setForm({ ...form, type, shape: form.shape === 'range' && !rangeParameterTypes.includes(type) ? undefined : form.shape })
+              const shape = form.shape === 'range' && !rangeParameterTypes.includes(type) ? 'scalar' : form.shape
+              setForm({ ...form, type, shape, defaultText: type === 'boolean' && shape === 'scalar' ? '' : form.defaultText })
             }}>
               {Object.entries(parameterTypes).map(([type, name]) => <option key={type} value={type}>{name}</option>)}
             </Select>
-            <Select label="入参形态" disabled={busy} value={form.shape ?? 'scalar'}
-              onChange={event => setForm({ ...form, shape: event.target.value as ParameterShape })}>
+            <Select label="入参形态" disabled={busy} value={form.shape}
+              onChange={event => {
+                const shape = event.target.value as ParameterShape
+                setForm({ ...form, shape, defaultText: form.type === 'boolean' && shape === 'scalar' ? '' : form.defaultText })
+              }}>
               {Object.entries(parameterShapes).map(([shape, name]) => <option key={shape} value={shape}
                 disabled={shape === 'range' && !rangeParameterTypes.includes(form.type)}>{name}</option>)}
             </Select>
           </div>
+          {form.type === 'boolean' && form.shape === 'scalar'
+            ? <Select label="默认值" name="default" disabled={busy} value={form.defaultText}
+              onChange={event => setForm({ ...form, defaultText: event.target.value })}>
+              <option value="">未设置</option><option value="true">是</option><option value="false">否</option>
+            </Select>
+            : <TextInput label="默认值" name="default" readOnly={busy} value={form.defaultText}
+              hint={defaultHint(form.type, form.shape)} onChange={event => setForm({ ...form, defaultText: event.target.value })} />}
           <TextArea label="说明" value={form.description} rows={3} readOnly={busy}
             onChange={event => setForm({ ...form, description: event.target.value })} />
         </div>
@@ -108,6 +132,13 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       </form>
     </dialog>}
   </>
+}
+
+// Give list and range defaults the same input syntax as the preview editor.
+function defaultHint(type: ParameterType, shape: ParameterShape) {
+  const shapeHint = shape === 'list' ? '逗号分隔或 JSON 数组。' : shape === 'range' ? '输入下界,上界，或包含 min、max 的 JSON 对象。' : ''
+  const formatHint = type === 'date' ? '日期格式为 YYYY-MM-DD。' : type === 'timestamp' ? '时间戳使用 RFC3339 或本地日期时间。' : ''
+  return '预览未填写此参数时使用。' + shapeHint + formatHint
 }
 
 function DeleteParameter({ item, path, csrf, disabled, onDelete }: {

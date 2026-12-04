@@ -987,8 +987,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			if item.card == nil {
 				continue
 			}
+			config := effectCardSampleConfig(effectCardConfig(checked.config, checked.design), item.sample.defaultsKey)
 			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: o.Code, version: number, dataset: item.spec.DatasetID,
-				config: rulePackage.cardConfig(effectCardConfig(checked.config, checked.design), item.spec.DatasetID), scope: item.sample.scope}
+				config: rulePackage.cardConfig(config, item.spec.DatasetID), scope: item.sample.scope}
 			if err := key.save(rq.r.Context(), rq.tx, *item.card); err != nil {
 				return nil, 0, err
 			}
@@ -2052,7 +2053,7 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
-	normalized, err := topic.normalizeSearch(decl, nil, input.Params)
+	normalized, err := topic.normalizeSearchWithPreviewDefaults(decl, nil, input.Params, rq.tenant.ParameterAssets)
 	if err != nil {
 		return nil, 0, err
 	}

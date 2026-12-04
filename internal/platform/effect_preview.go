@@ -27,6 +27,7 @@ type effectSample struct {
 	rowResult      *rowPreviewResult
 	groupResult    *groupCounts
 	sourceScope    string
+	defaultsKey    string
 	analysis       *publishedRuleScript
 	analysisSpec   body
 	contribution   *previewGroupContribution
@@ -43,16 +44,23 @@ func effectDatasetName(dataset engine.Dataset, tableName string, index int) stri
 	return "数据集 " + strconv.Itoa(index+1)
 }
 
+// collectEffectSample uses the configured catalog and legacy defaults when
+// rule previews and release trials sample a dataset without caller input.
 func (s *Server) collectEffectSample(rq *request, cfg engine.Config, datasetID string, limit int) (effectSample, error) {
 	selected, ok := cfg.ForDataset(datasetID)
 	if !ok {
 		return effectSample{}, invalid("数据集不可用", "/datasetId")
 	}
-	selected, err := rulePreviewDefaultParameters(selected)
+	selected, params, _, err := s.prepareUnitPreview(rq, cfg, selected, datasetID, nil)
+	if err != nil {
+		return effectSample{}, datasetProblem(err, cfg, datasetID)
+	}
+	selected, err = rulePreviewDefaultParameters(selected, params)
 	if err != nil {
 		return effectSample{}, err
 	}
-	sample, err := s.collectSelectedEffectSample(rq, cfg, selected, datasetID, nil, limit)
+	sample, err := s.collectSelectedEffectSample(rq, cfg, selected, datasetID, params, limit)
+	sample.defaultsKey = effectCardDefaultsKey(rq.tenant, cfg, datasetID)
 	return sample, datasetProblem(err, cfg, datasetID)
 }
 
@@ -337,8 +345,9 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 	}
 	design := rulePreviewAnalysis(cfg, version.Config)
 	scope := effectCardScope(binding.Table, access)
+	config := effectCardSampleConfig(effectCardConfig(cfg, design), effectCardDefaultsKey(rq.tenant, cfg, datasetID))
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: input.Version, dataset: datasetID,
-		config: version.RulePackage.cardConfig(effectCardConfig(cfg, design), datasetID), scope: scope}
+		config: version.RulePackage.cardConfig(config, datasetID), scope: scope}
 	// A version published with the removed budget template cannot be previewed
 	// or re-executed; it must be republished through the generic flow.
 	if spec := version.RulePackage.script(datasetID); spec != nil && spec.legacyBudget() || spec == nil && version.RulePackage.legacyBudget() {
@@ -387,8 +396,8 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		if rq.objectAccess(rq.tenant.Resources["scenes"][code]) != "edit" {
 			return denied()
 		}
-		current, _, err := s.publishedEffectUnit(rq, reference{kind, code, input.Version})
-		if err == nil && !sameDraft(current.Config, version.Config) {
+		current, currentConfig, err := s.publishedEffectUnit(rq, reference{kind, code, input.Version})
+		if err == nil && (!sameDraft(current.Config, version.Config) || sample.defaultsKey != effectCardDefaultsKey(rq.tenant, currentConfig, datasetID)) {
 			return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
 		}
 		return err
@@ -422,7 +431,9 @@ type topicEffectInput struct {
 	Version       *int            `json:"version"`
 }
 
-func (topic topicConfig) normalizeEffectParams(input map[string]any) (map[string]any, error) {
+// normalizeEffectParams applies the current catalog defaults without making a
+// preview depend on inputs that callers must supply to the published API.
+func (topic topicConfig) normalizeEffectParams(input map[string]any, assets map[string]parameterAsset) (map[string]any, error) {
 	topic.SearchParameters = slices.Clone(topic.SearchParameters)
 	for i := range topic.SearchParameters {
 		topic.SearchParameters[i].Required = false
@@ -435,7 +446,7 @@ func (topic topicConfig) normalizeEffectParams(input map[string]any) (map[string
 		}
 		topic.AutomaticSearch = &search
 	}
-	return topic.normalizeSearch(nil, nil, input)
+	return topic.normalizeSearchWithPreviewDefaults(nil, nil, input, assets)
 }
 
 func (s *Server) collectTopicEffectSample(rq *request, topic topicConfig, cfg engine.Config, sectionCode, datasetID string,
@@ -577,7 +588,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if err := s.validateTopicSearch(rq, topic); err != nil {
 			return nil, 0, err
 		}
-		params, err = topic.normalizeEffectParams(input.Params)
+		params, err = topic.normalizeEffectParams(input.Params, rq.tenant.ParameterAssets)
 		if err != nil {
 			return nil, 0, err
 		}

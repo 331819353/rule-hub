@@ -97,7 +97,7 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 func validatePreviewRuleScopes(cfg engine.Config, input ruleAgentInput, scopes []string) error {
 	opt := input.Optimization
 	if !currentRuleOptimization(*opt, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
-		p := invalid("润色结果与当前草稿或数据集范围不匹配", "/optimization")
+		p := invalid("润色结果与当前草稿或数据集范围不匹配，请重新润色后再预览。", "/optimization")
 		p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
 		return p
 	}

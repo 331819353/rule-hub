@@ -68,10 +68,9 @@ type PreviewOutcome<T> = { data: T } | { error: unknown }
 type UnitConclusionResponse = { unitConclusion: TopicConclusionReport | null; fallback?: PreviewFallback & { message?: string } }
 type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
 
-/** Runs one opened preview in dataset order and keeps a single paginated log. */
-export function RuleEffectResults({ path, csrf, input, datasets, explicitDatasets, onStaleOptimization }: {
+/** Runs one opened preview in dataset order and combines progress into one log. */
+export function RuleEffectResults({ path, csrf, input, datasets, explicitDatasets }: {
   path: string; csrf: string; input: string; datasets: RulePreviewDataset[]; explicitDatasets: boolean
-  onStaleOptimization: () => boolean
 }) {
   const [results, setResults] = useState<Record<string, PreviewOutcome<PreviewResponse>>>({})
   const [conclusion, setConclusion] = useState<PreviewOutcome<UnitConclusionResponse>>()
@@ -102,11 +101,6 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
       }), signal, () => !received)
     }
 
-    function stale(error: unknown) {
-      return error instanceof APIError && error.body.field === '/optimization' &&
-        error.body.details?.reason === 'STALE_RULE_OPTIMIZATION' && onStaleOptimization()
-    }
-
     async function run() {
       if (signal.aborted) return
       let failed = false
@@ -119,7 +113,13 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
             if (signal.aborted) return
             setResults(current => ({ ...current, [id]: { data } }))
           } catch (error) {
-            if (signal.aborted || stale(error)) return
+            if (signal.aborted) return
+            // The same polish applies to the entire run. A scope mismatch
+            // ends the run and leaves the saved result available in the editor.
+            if (error instanceof APIError && error.body.details?.reason === 'STALE_RULE_OPTIMIZATION') {
+              setConclusion({ error })
+              return
+            }
             setResults(current => ({ ...current, [id]: { error } }))
             failed = true
           }
@@ -129,7 +129,7 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
             const data = await query<UnitConclusionResponse>('/rule-conclusion-preview', requestInput)
             if (!signal.aborted) setConclusion({ data })
           } catch (error) {
-            if (!signal.aborted && !stale(error)) setConclusion({ error })
+            if (!signal.aborted) setConclusion({ error })
           }
         }
       } finally {
@@ -140,7 +140,7 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
     // Strict Mode can discard the initial mount before any request is needed.
     queueMicrotask(() => void run())
     return () => controller.abort()
-  }, [path, csrf, input, readyIDs, allReady, explicitDatasets, onStaleOptimization])
+  }, [path, csrf, input, readyIDs, allReady, explicitDatasets])
 
   // Only datasets that need the author's attention are listed; per-dataset
   // processing counts are not shown because the preview outputs one combined conclusion.
@@ -153,7 +153,7 @@ export function RuleEffectResults({ path, csrf, input, datasets, explicitDataset
         <summary>查看本次预览进度</summary>
         <div className="rule-disclosure-content"><PiAgentActivity pages={pages} running={false} task="效果预览" /></div>
       </details>}
-    {allReady && <section className="unit-processed-conclusion" aria-label="综合结论">
+    {(allReady || conclusion) && <section className="unit-processed-conclusion" aria-label="综合结论">
       {!conclusion ? running ? <Loading label="正在加工各数据集并汇总结论" /> : <Empty>请处理数据集的问题后重新预览。</Empty>
         : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
         : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
@@ -287,11 +287,12 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
   const current = result?.key === key && (result.status !== 'data' || !result.signal.aborted) ? result : undefined
   const settled = current?.status === 'complete' || current?.status === 'error'
 
+  // Only overrides are sent. Clearing a field returns it to the server default.
   function updateParameters(form: HTMLFormElement, debounce: boolean) {
     const values = Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, textValue(value)]))
     const overrides = definitions.filter(parameter => {
       const value = values[textValue(parameter.name)]
-      return value && value !== textValue(parameter.default)
+      return value?.trim() && value !== textValue(parameter.default)
     })
     debounceSearch.current = debounce
     setPreviewSearch({ key: searchKey, ...makeParams(overrides, values) })
@@ -363,7 +364,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
         })}
           <Button primary type="submit" disabled={!valid || !hasUnits || !names.length}>按检索条件预览</Button>
         </div>
-        <small id={previewHintId}>打开时使用默认参数，修改后自动更新预览。</small>
+        <small id={previewHintId}>留空时使用已配置的默认值，修改后自动更新预览。</small>
         {search?.error && <Guidance tone="warning"><span role="status">{search.error}</span></Guidance>}
       </form>}
       {!hasUnits ? <Empty>添加分析单元后将自动生成主题预览。</Empty>

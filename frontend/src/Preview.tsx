@@ -2,7 +2,7 @@ import { Eraser, Search } from 'lucide-react'
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react'
 import { APIError, admin, arrayValue, defaultBusinessTimeZone, formatTime, objectValue, textValue, type JsonObject, type SourceTable, type Version } from './api'
 import { datasetAPIParameterIds, sceneDatasetNames, sceneDatasets } from './SceneFields'
-import { isParameterDate, isParameterDecimal, parameterDatasetId, parameterDeclaration, parseParameterInteger, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
+import { isParameterDate, isParameterDecimal, parameterAssetDefault, parameterDatasetId, parameterDeclaration, parseParameterInteger, parseShapedParameter, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
 import { Badge, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, type useLoad } from './ui'
 
 export type PreviewColumn = { fieldId?: string; field: string; label?: string; type?: string }
@@ -49,7 +49,7 @@ export function ParameterInputs({ declarations, values, setValues, children }: P
         const shaped = shape === 'list' || shape === 'range'
         const dateFormat = type === 'date' ? textValue(parameter.inputFormat) : ''
         const options = Array.isArray(parameter.enum) ? parameter.enum : type === 'boolean' ? [true, false] : []
-        const required = parameter.required === true
+        const required = parameter.required === true && !parameter.usesAssetDefault
         const value = Object.hasOwn(values, name) ? values[name] : textValue(parameter.default)
         const onChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setValues({ ...values, [name]: event.target.value })
         const defaultHint = parameter.default == null ? '' : '默认值 ' + textValue(parameter.default)
@@ -76,22 +76,8 @@ export function ParameterInputs({ declarations, values, setValues, children }: P
     </div> : null
 }
 
-function parseShapedParameter(raw: string, shape: string, type: string): unknown {
-  const text = raw.trim()
-  if (shape === 'list' && !text.startsWith('[')) return raw
-  if (shape === 'range' && !text.startsWith('{')) {
-    const bounds = text.split(',').map(value => value.trim())
-    if (bounds.length !== 2 || !bounds.some(Boolean)) throw new Error('请用逗号分隔上下界，可留空其中一端。')
-    return { min: bounds[0] || undefined, max: bounds[1] || undefined }
-  }
-  return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
-    if (typeof value !== 'number' || !['integer', 'decimal', 'timestamp'].includes(type)) return value
-    if (context?.source) return context.source
-    if (Number.isSafeInteger(value)) return String(value)
-    throw new Error('请将精确数值写成 JSON 字符串。')
-  })
-}
-
+// Leave catalog defaults out of the request so the preview server can apply
+// the exact stored value, including when a user clears an override.
 export function makeParams(declarations: JsonObject[], values: Record<string, string>, constraints: JsonObject[] = []) {
   const result: JsonObject = {}
   for (const parameter of declarations) {
@@ -99,6 +85,7 @@ export function makeParams(declarations: JsonObject[], values: Record<string, st
     if (!name) continue
     const label = parameterLabel(parameter)
     const raw = Object.hasOwn(values, name) ? values[name] : textValue(parameter.default)
+    if (parameter.usesAssetDefault && (!raw.trim() || raw === textValue(parameter.default))) continue
     if (!raw) {
       if (parameter.required === true) return { error: '请填写' + label + '。' }
       continue
@@ -275,8 +262,10 @@ export function SceneDataPreview({ assistantPreview, path, csrf, active, config,
     (parameter.type !== item.type || item.shape === 'list' || item.shape === 'range')))
   const declarations = [...legacy.map(parameter => {
     const shared = unified.find(item => item.name === parameter.name)
+    const asset = assets.data?.find(item => item.parameterId === shared?.parameterId)
     return shared ? { ...parameter, label: parameter.label || shared.label,
-      description: parameter.description || shared.description, suggestions: shared.suggestions } : parameter
+      description: parameter.description || shared.description, suggestions: shared.suggestions,
+      ...parameterAssetDefault(asset, undefined, textValue(parameter.inputFormat)) } : parameter
   }), ...unified.filter(item => !legacy.some(parameter => parameter.name === item.name))]
   const previewValues = { ...values }
   for (const parameter of declarations) {

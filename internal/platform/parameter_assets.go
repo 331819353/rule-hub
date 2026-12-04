@@ -11,13 +11,50 @@ import (
 )
 
 type parameterAsset struct {
-	OwnerID     string `json:"ownerId,omitempty"`
-	ID          string `json:"parameterId"`
-	Code        string `json:"code"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Type        string `json:"type"`
-	Shape       string `json:"shape,omitempty"`
+	OwnerID     string          `json:"ownerId,omitempty"`
+	ID          string          `json:"parameterId"`
+	Code        string          `json:"code"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Type        string          `json:"type"`
+	Shape       string          `json:"shape,omitempty"`
+	Default     json.RawMessage `json:"default,omitempty"`
+}
+
+// normalizeDefault uses the asset's storage format, independent of the date
+// and timestamp formats configured by callers. Old text bindings can promote a
+// scalar to a list, in which case its default becomes a single member.
+func (asset parameterAsset) normalizeDefault(raw json.RawMessage, shape, field string) (any, error) {
+	var value any
+	if err := decodeProcessed(raw, &value); err != nil {
+		return nil, invalid("默认值的 JSON 格式无效", field)
+	}
+	if value == nil {
+		return nil, nil
+	}
+	declaration := topicSearchParameter{Type: asset.Type, Shape: shape, InputFormat: "YYYY-MM-DD"}
+	if asset.Type == "timestamp" {
+		declaration.InputFormat = "RFC3339"
+	}
+	if asset.Type == "string" && asset.Shape == "" && shape == "list" {
+		value = []any{value}
+	}
+	return declaration.normalizeInput(value, field)
+}
+
+// setDefault validates and stores canonical JSON so decimals, dates and range
+// bounds retain their meaning across catalog edits and tenant reloads.
+func (asset *parameterAsset) setDefault(raw json.RawMessage) error {
+	asset.Default = nil
+	if len(raw) == 0 {
+		return nil
+	}
+	value, err := asset.normalizeDefault(raw, asset.Shape, "/default")
+	if err != nil || value == nil {
+		return err
+	}
+	asset.Default, err = json.Marshal(value)
+	return err
 }
 
 func (s *Server) parameterAssets(rq *request, parts []string) (any, int, error) {
@@ -51,13 +88,16 @@ func (s *Server) parameterAssets(rq *request, parts []string) (any, int, error) 
 	}
 }
 
+// createParameterAsset validates the parameter and its optional default before
+// reserving its code in the tenant catalog.
 func createParameterAsset(rq *request) (any, int, error) {
 	var input struct {
-		Code        string `json:"code"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Type        string `json:"type"`
-		Shape       string `json:"shape"`
+		Code        string          `json:"code"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Type        string          `json:"type"`
+		Shape       string          `json:"shape"`
+		Default     json.RawMessage `json:"default"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -89,6 +129,9 @@ func createParameterAsset(rq *request) (any, int, error) {
 		}
 	}
 	asset := parameterAsset{OwnerID: rq.account.user, ID: "param_" + randomToken()[:22], Code: code, Name: name, Description: strings.TrimSpace(input.Description), Type: input.Type, Shape: input.Shape}
+	if err := asset.setDefault(input.Default); err != nil {
+		return nil, 0, err
+	}
 	if rq.tenant.ParameterAssets == nil {
 		rq.tenant.ParameterAssets = make(map[string]parameterAsset)
 	}
@@ -140,17 +183,20 @@ func parameterAssetReferences(rq *request, id string) []body {
 	return references
 }
 
+// updateParameterAsset preserves an omitted default, clears an explicit null
+// and validates the resulting value against the updated type and shape.
 func updateParameterAsset(rq *request, id string) (any, int, error) {
 	asset, exists := rq.tenant.ParameterAssets[id]
 	if !exists || rq.ownerMode && !rq.admin() && !rq.owns(asset.OwnerID) {
 		return nil, 0, missing()
 	}
 	var input struct {
-		Code        *string `json:"code"`
-		Name        string  `json:"name"`
-		Description string  `json:"description"`
-		Type        *string `json:"type"`
-		Shape       *string `json:"shape"`
+		Code        *string         `json:"code"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Type        *string         `json:"type"`
+		Shape       *string         `json:"shape"`
+		Default     json.RawMessage `json:"default"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -197,6 +243,15 @@ func updateParameterAsset(rq *request, id string) (any, int, error) {
 	}
 	if updated.Shape == "range" && !rangeParameterType(updated.Type) {
 		return nil, 0, invalid("区间参数须使用日期、时间戳或数值类型", "/shape")
+	}
+	if input.Default != nil || updated.Type != asset.Type || updated.Shape != asset.Shape {
+		value := input.Default
+		if value == nil {
+			value = asset.Default
+		}
+		if err := updated.setDefault(value); err != nil {
+			return nil, 0, err
+		}
 	}
 	updated.Name, updated.Description = name, strings.TrimSpace(input.Description)
 	rq.tenant.ParameterAssets[id] = updated

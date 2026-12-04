@@ -362,6 +362,7 @@ type ruleAgentInput struct {
 	DatasetID     string                   `json:"datasetId,omitempty"`
 	SampleOnly    bool                     `json:"sampleOnly,omitempty"`
 	PrepareData   bool                     `json:"prepareData,omitempty"` // Accepted for older editors; preview is a separate request.
+	Refresh       bool                     `json:"refresh,omitempty"`     // Explicitly generate a new polish for the rule drafts.
 	// UseDrafts previews the drafts as written: the author declined the polish
 	// result, or polishing produced none.
 	UseDrafts bool `json:"useDrafts,omitempty"`
@@ -489,7 +490,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if operation == "rule-optimization" {
 		defer requestDeadline(rq, piTopicReportBudget+5*time.Second)()
 		rq.acceptPreviewStream()
-		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
+		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts, input.Refresh)
 	}
 	// Previews run the adopted polish result, or the drafts as written.
 	input.Optimization = adoptedRuleOptimization(input)
@@ -541,8 +542,9 @@ func (s *Server) optimizationDatasetNames(rq *request, cfg engine.Config) map[st
 }
 
 // optimizeSceneRules summarizes the rules and their declared scopes.
-// Both cache hits and new results require the latest draft and access check.
-func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts) (any, int, error) {
+// Reuse a matching saved result before consulting the daily cache. Each
+// response requires the latest draft and access check.
+func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts, refresh bool) (any, int, error) {
 	started := time.Now()
 	sent := drafts.forOptimization()
 	if len(sent.Logic)+len(sent.Style) == 0 {
@@ -562,6 +564,17 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		return nil, 0, err
 	}
 	datasetIDs := cfg.RuleDatasetIDs()
+	if saved := cfg.RuleOptimization; !refresh && saved != nil && currentRuleOptimization(*saved, drafts.Logic, drafts.Style, datasetIDs) {
+		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
+			return nil, 0, err
+		}
+		if stream := rq.previewStream; stream != nil {
+			if err := stream.sendPiActivity(piActivity{Stage: "cached", Message: "已沿用保存的规则润色结果。"}); err != nil {
+				return nil, 0, err
+			}
+		}
+		return saved, 200, nil
+	}
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
 	// The field dictionary comes from registered metadata only: no source query
@@ -572,7 +585,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		"datasets": names, "datasetFields": fields}
 	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
 	var result engine.RuleOptimization
-	hit := readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
+	hit := !refresh && readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
 		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs)
 	})
 	var optimizationErr error
@@ -623,7 +636,9 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		}
 	} else {
 		result.DraftFingerprint = draftFingerprint
-		cache.write(rq, result)
+		if !refresh {
+			cache.write(rq, result)
+		}
 	}
 	return result, 200, nil
 }
@@ -658,8 +673,9 @@ func (s *Server) processSceneDataset(rq *request, kind string, scene *object, cf
 	if result.Fallback != nil {
 		return result, nil
 	}
+	config := effectCardSampleConfig(effectCardConfig(cfg, design), sample.defaultsKey)
 	key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: scene.Code, dataset: datasetID,
-		config: planCardConfig(effectCardConfig(cfg, design), plan, result.ScriptSHA256), scope: sample.scope}
+		config: planCardConfig(config, plan, result.ScriptSHA256), scope: sample.scope}
 	if err := s.saveDraftEffectCard(rq, kind, scene, key, sample, result.ruleEffectCard); err != nil {
 		return ruleEffectResult{}, err
 	}

@@ -15,6 +15,7 @@ export type ParameterAsset = {
   description: string
   type: ParameterType
   shape?: ParameterShape
+  default?: unknown
 }
 
 export type UnitParameterTarget = {
@@ -55,14 +56,55 @@ export function parameterBindingShape(asset: ParameterAsset, bindings: UnitParam
   return asset.shape
 }
 
+// Build the preview control with the same shape and wire format as the binding.
 export function parameterDeclaration(asset: ParameterAsset, selection?: TopicParameterSelection, bindings?: UnitParameterTarget[]): JsonObject {
+  const shape = parameterBindingShape(asset, bindings)
+  const inputFormat = asset.type === 'date' ? selection?.inputFormat || 'YYYYMMDD'
+    : asset.type === 'timestamp' ? selection?.inputFormat || 'RFC3339' : undefined
   return {
     parameterId: asset.parameterId, name: asset.code, label: asset.name, description: asset.description, type: asset.type,
-    required: selection?.required ?? false,
-    shape: parameterBindingShape(asset, bindings),
-    inputFormat: asset.type === 'date' ? selection?.inputFormat || 'YYYYMMDD'
-      : asset.type === 'timestamp' ? selection?.inputFormat || 'RFC3339' : undefined,
+    required: selection?.required ?? false, shape, inputFormat,
+    ...parameterAssetDefault(asset, shape, inputFormat),
   }
+}
+
+// Translate stored defaults for display in the preview control. The server
+// applies the original typed value when the override input is empty.
+export function parameterAssetDefault(asset: ParameterAsset | undefined, shape?: ParameterShape, inputFormat?: string): JsonObject {
+  if (!asset || asset.default == null) return {}
+  const scalar = (value: unknown) => {
+    if (typeof value !== 'string') return value
+    if (asset.type === 'date' && inputFormat === 'YYYYMMDD') return value.replaceAll('-', '')
+    if (asset.type === 'date' && inputFormat === 'YYYY/MM/DD') return value.replaceAll('-', '/')
+    if (asset.type === 'timestamp' && inputFormat === 'epochSeconds') return String(Math.floor(Date.parse(value) / 1000))
+    if (asset.type === 'timestamp' && inputFormat === 'epochMilliseconds') return String(Date.parse(value))
+    return value
+  }
+  let value: unknown = scalar(asset.default)
+  if (shape === 'list') {
+    value = (Array.isArray(asset.default) ? asset.default : [asset.default]).map(scalar)
+  } else if (shape === 'range') {
+    value = Object.fromEntries(Object.entries(asset.default as JsonObject).map(([key, bound]) => [key, scalar(bound)]))
+  }
+  return { default: value, usesAssetDefault: true }
+}
+
+// Parse list and range fields shared by the catalog editor and preview inputs.
+// Numeric JSON members stay as text when precision would otherwise be lost.
+export function parseShapedParameter(raw: string, shape: string, type: string): unknown {
+  const text = raw.trim()
+  if (shape === 'list' && !text.startsWith('[')) return raw
+  if (shape === 'range' && !text.startsWith('{')) {
+    const bounds = text.split(',').map(value => value.trim())
+    if (bounds.length !== 2 || !bounds.some(Boolean)) throw new Error('请用逗号分隔上下界，可留空其中一端。')
+    return { min: bounds[0] || undefined, max: bounds[1] || undefined }
+  }
+  return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
+    if (typeof value !== 'number' || !['integer', 'decimal', 'timestamp'].includes(type)) return value
+    if (context?.source) return context.source
+    if (Number.isSafeInteger(value)) return String(value)
+    throw new Error('请将精确数值写成 JSON 字符串。')
+  })
 }
 
 export function parameterTypeLabel(asset: ParameterAsset) {

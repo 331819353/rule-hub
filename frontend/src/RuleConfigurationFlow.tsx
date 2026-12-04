@@ -228,12 +228,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
 
   // Polish the stored snapshot for this revision when the author asks for it.
   // A late response cannot replace newer edits.
-  const polish = useCallback(async (revision: number, parentSignal?: AbortSignal, before = ruleSnapshot.current) => {
-    if (parentSignal?.aborted) return
+  const polish = useCallback(async (revision: number, refresh: boolean) => {
+    const before = ruleSnapshot.current
+    setOpenedPreview(undefined)
     activePolish.current?.abort()
     const controller = activePolish.current = new AbortController()
-    const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
-    const body = { draftRevision: revision, drafts: ruleDrafts(before) }
+    const { signal } = controller
+    const body = { draftRevision: revision, drafts: ruleDrafts(before), refresh: refresh || undefined }
     const sent = polishScope(revision, JSON.stringify(body.drafts))
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
@@ -263,15 +264,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       if (activePolish.current === controller) activePolish.current = undefined
     }
   }, [path, csrf, change])
-
-  // A preview rejected the polish result as outdated for these rules. Drop it,
-  // so the preview runs the drafts and the card offers to polish again.
-  const refreshStaleOptimization = useCallback(() => {
-    if (!optimization) return false
-    change(latest => latest.ruleOptimization === optimization ? { ...latest, ruleOptimization: undefined } : latest)
-    setOptimizationResult(undefined)
-    return true
-  }, [optimization, change])
 
   useEffect(() => () => activePolish.current?.abort(), [path])
 
@@ -314,12 +306,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           : usingDrafts ? <Badge tone="warning">按原草稿执行</Badge> : null}
         {!readOnly && <Button className="compact-button" busy={polishing} disabled={!polishable || polishing}
           tooltip={draftsEdited ? '保存草稿后可润色' : !complete ? '填写所有启用的草稿后可润色' : undefined}
-          onClick={() => void polish(draftRevision)}>{polishing ? '正在润色…' : optimization ? '重新润色' : '生成润色'}</Button>}
+          onClick={() => void polish(draftRevision, !!optimization)}>{polishing ? '正在润色…' : optimization ? '重新润色' : '生成润色'}</Button>}
       </>}>
         {polishing && <PiAgentActivity key={settled.revision} pages={settled.pages} running task="润色" />}
         {usingDrafts && <Guidance><p role="status">润色未生成，效果预览与发布按原草稿执行，可稍后重新润色。</p></Guidance>}
-        {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
-          fallback="本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。" />}
+        {settled?.status === 'fallback' && optimization && <Guidance><p role="status">本次重新润色未生成结果，已保留原有润色。</p></Guidance>}
+        {settled?.status === 'error' && <PreviewProcessingNotice error={settled.error}
+          fallback={optimization ? '本次重新润色未生成结果，已保留原有润色。' : '本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。'} />}
         {optimization ? <>
           {optimization.summary?.trim() ? <>
             <RuleSummary text={optimization.summary} />
@@ -378,7 +371,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 : draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可预览结论。'
                 : '正在准备规则预览。'}</Empty>
               : <RuleEffectResults key={previewInput} path={path} csrf={csrf} input={previewInput} explicitDatasets={explicitDatasets}
-                onStaleOptimization={refreshStaleOptimization} datasets={datasets.map(dataset => ({
+                datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
                   status: !dataset.tableId ? 'unconfigured' : 'ready',
                 }))} />}

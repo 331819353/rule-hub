@@ -64,9 +64,10 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 	}
 
 	// Use the same authentication, revision and response formats as the editor.
+	refresh := false
 	post := func(revision int, wantStatus int, wantCache string, stream bool) body {
 		t.Helper()
-		encoded, err := json.Marshal(ruleAgentInput{DraftRevision: revision, Drafts: drafts, PrepareData: true})
+		encoded, err := json.Marshal(ruleAgentInput{DraftRevision: revision, Drafts: drafts, PrepareData: true, Refresh: refresh})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,17 +139,45 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 	if logic["draftFingerprint"] != drafts.fingerprint() || calls.Load() != 3 {
 		t.Fatal("editing only the logic did not request a new polish")
 	}
-	// Field metadata and access may change while the rule text stays identical.
+	// Unstored candidates use the field dictionary as part of their cache key.
 	table := s.tables["inventory"]
 	table.Fields[0].ColumnName = "current_quantity"
 	s.tables["inventory"] = table
-	if same := post(2, 200, "HIT", false); !reflect.DeepEqual(logic, same) {
-		t.Fatal("field metadata changed the rule-only polish")
+	updated := post(2, 200, "MISS", false)
+	if updated["summary"] != "润色 4" || calls.Load() != 4 {
+		t.Fatal("changed field metadata unexpectedly reused the earlier candidate", updated)
+	}
+	// Persist a candidate distinct from the cached result. Exercise saved-result
+	// reuse with the model unavailable and then force an explicit refresh.
+	logic["summary"] = "已保存的润色"
+	var fields map[string]any
+	if err := json.Unmarshal(rule.Config, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["agentLogicRules"], fields["agentStyleRules"], fields["ruleOptimization"] = drafts.Logic, drafts.Style, logic
+	savedConfig, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule.Config = savedConfig
+	saveScope()
+	s.piAgent = nil
+	if saved := post(2, 200, "", true); !reflect.DeepEqual(saved, logic) || calls.Load() != 4 {
+		t.Fatal("the saved polish must take precedence over the daily cache", saved)
+	}
+	s.piAgent = pi
+	refresh = true
+	if fresh := post(2, 200, "", false); fresh["summary"] != "润色 5" || calls.Load() != 5 {
+		t.Fatal("an explicit refresh must generate a new candidate", fresh)
+	}
+	refresh = false
+	if saved := post(2, 200, "", false); !reflect.DeepEqual(saved, logic) {
+		t.Fatal("refresh must keep the stored candidate until it is explicitly saved", saved)
 	}
 	scope.MemberGrants["editor"]["inventory"] = grant{Revoked: true}
 	saveScope()
 	post(2, 403, "", false)
-	if calls.Load() != 3 {
+	if calls.Load() != 5 {
 		t.Fatal("the denied request reached the model")
 	}
 }

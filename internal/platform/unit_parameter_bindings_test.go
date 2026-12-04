@@ -365,7 +365,7 @@ func TestUnitPreviewSharesCanonicalInputWithOriginalParameter(t *testing.T) {
 	grants := map[string]grant{tableID: {Organizations: []string{"allowed"}}}
 	rq := &request{r: httptest.NewRequest("POST", "/scenes/preview", nil), account: session{user: "analyst"}, tenant: &tenantState{
 		MemberGrants:    map[string]map[string]grant{"analyst": grants},
-		ParameterAssets: map[string]parameterAsset{paramID: {ID: paramID, Code: fieldID, Type: "integer"}},
+		ParameterAssets: map[string]parameterAsset{paramID: {ID: paramID, Code: fieldID, Type: "integer", Default: json.RawMessage(`1235`)}},
 	}}
 	cfg := engine.Config{Name: "原参数与统一参数", DataScope: engine.Scope{TableID: tableID},
 		ParameterBindings: []engine.ParameterBinding{{Parameter: engine.Parameter{Name: fieldID, Type: "integer", Required: true}, FieldID: fieldID, Operator: "eq"}},
@@ -379,6 +379,14 @@ func TestUnitPreviewSharesCanonicalInputWithOriginalParameter(t *testing.T) {
 	}
 	if len(result.Rows) != 1 || result.Rows[0].SourceKey[0] != int64(1234) || result.AppliedParams[fieldID] != int64(1234) {
 		t.Fatalf("preview should apply both bindings using the same integer value: %+v", result)
+	}
+	result, err = server.executeUnitPreview(rq, cfg, "", nil, engine.Options{IncludeSourceKeys: true})
+	if err != nil || len(result.Rows) != 1 || result.Rows[0].SourceKey[0] != int64(1235) || result.AppliedParams[fieldID] != int64(1235) {
+		t.Fatalf("unit preview should apply the catalog default to both bindings: %+v, %v", result, err)
+	}
+	sample, err := server.collectEffectSample(rq, cfg, "", 10)
+	if err != nil || len(sample.Rows) != 1 || sample.Rows[0].SourceKey[0] != int64(1235) || sample.defaultsKey == "" {
+		t.Fatalf("rule effect sample should use the catalog default: %+v, %v", sample, err)
 	}
 }
 

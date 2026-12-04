@@ -81,6 +81,12 @@ func (topic topicConfig) hasSearchParameters() bool {
 }
 
 func (topic topicConfig) normalizeSearch(fallback []engine.Parameter, constraints []engine.Constraint, input map[string]any) (map[string]any, error) {
+	return topic.normalizeSearchWithPreviewDefaults(fallback, constraints, input, nil)
+}
+
+// normalizeSearchWithPreviewDefaults uses catalog values for omitted preview
+// parameters. Explicit inputs still use the topic's configured wire format.
+func (topic topicConfig) normalizeSearchWithPreviewDefaults(fallback []engine.Parameter, constraints []engine.Constraint, input map[string]any, assets map[string]parameterAsset) (map[string]any, error) {
 	var defs []engine.Parameter
 	if topic.AutomaticSearch != nil {
 		fallback = topic.AutomaticSearch.UnitParameters
@@ -89,19 +95,27 @@ func (topic topicConfig) normalizeSearch(fallback []engine.Parameter, constraint
 	if len(topic.SearchParameters) == 0 {
 		return engine.NormalizeParams(fallback, constraints, input)
 	}
-	values := maps.Clone(input)
+	values := make(map[string]any, len(input))
+	maps.Copy(values, input)
 	unified := make(map[string]any)
 	for _, p := range topic.SearchParameters {
 		value, present := values[p.Name]
 		field := "params." + p.Name
 		if p.ParameterID != "" {
-			if !present {
+			var normalized any
+			var err error
+			asset := assets[p.ParameterID]
+			switch {
+			case present:
+				normalized, err = p.normalizeInput(value, field)
+			case len(asset.Default) > 0:
+				normalized, err = asset.normalizeDefault(asset.Default, p.inputShape(), field)
+			default:
 				if p.Required {
 					return nil, issue(400, "INVALID_PARAMETERS", "缺少必填参数 "+p.Name, field)
 				}
 				continue
 			}
-			normalized, err := p.normalizeInput(value, field)
 			if err != nil {
 				return nil, err
 			}

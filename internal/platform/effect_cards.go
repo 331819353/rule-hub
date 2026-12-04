@@ -93,6 +93,34 @@ func effectCardConfig(cfg engine.Config, design string) string {
 	}{cfg, design})
 }
 
+// effectCardDefaultsKey identifies the catalog defaults that can affect this
+// dataset. An empty key keeps cards for datasets without defaults reusable.
+func effectCardDefaultsKey(t *tenantState, cfg engine.Config, datasetID string) string {
+	defaults := make(map[string]parameterAsset)
+	for _, use := range unitSearchBindings("", cfg) {
+		if use.binding.DatasetID != datasetID {
+			continue
+		}
+		asset := t.ParameterAssets[use.parameterID]
+		if len(asset.Default) > 0 {
+			defaults[use.parameterID] = parameterAsset{Code: asset.Code, Type: asset.Type, Shape: asset.Shape, Default: asset.Default}
+		}
+	}
+	if len(defaults) == 0 {
+		return ""
+	}
+	return fingerprint(defaults)
+}
+
+// effectCardSampleConfig ties the persisted card to the defaults used to
+// sample it, including when a previous version is previewed again later.
+func effectCardSampleConfig(config, defaultsKey string) string {
+	if defaultsKey == "" {
+		return config
+	}
+	return fingerprint([]string{config, defaultsKey})
+}
+
 func planCardConfig(config string, plan *datasetExecutionPlan, scriptHash ...string) string {
 	if plan.isAnalysis() {
 		return fingerprint(append([]string{config, jsonFingerprint(plan), "authored-dataset-v1"}, scriptHash...))
@@ -190,7 +218,11 @@ func (s *Server) saveDraftEffectCard(rq *request, kind string, scene *object, ke
 		v := (reference{kind, scene.Code, *current.CurrentVersion}).snapshot(rq.tenant)
 		if v != nil {
 			cfg, err := engine.DecodeConfig(v.Config)
-			if err == nil && key.config == v.RulePackage.cardConfig(effectCardConfig(cfg, rulePreviewAnalysis(cfg, v.Config)), key.dataset) {
+			if err != nil {
+				return tx.Commit(ctx)
+			}
+			config := effectCardSampleConfig(effectCardConfig(cfg, rulePreviewAnalysis(cfg, v.Config)), effectCardDefaultsKey(rq.tenant, cfg, key.dataset))
+			if key.config == v.RulePackage.cardConfig(config, key.dataset) {
 				key.version = v.Version
 				if err := key.save(ctx, tx, card); err != nil {
 					return err
@@ -225,12 +257,13 @@ func copySceneEffectCards(rq *request, code string, release *version) error {
 	}
 	key := effectCardConfig(cfg, rulePreviewAnalysis(cfg, raw))
 	for _, dataset := range sceneDatasets(cfg) {
+		config := effectCardSampleConfig(key, effectCardDefaultsKey(rq.tenant, cfg, dataset.DatasetID))
 		_, err = rq.tx.Exec(rq.r.Context(), `INSERT INTO rulehub_scene_effect_cards
 		(tenant_id,scene_code,scene_version,dataset_id,config_hash,scope_hash,card,saved_at)
 		SELECT tenant_id,scene_code,$3,dataset_id,config_hash,scope_hash,card,saved_at
 		FROM rulehub_scene_effect_cards
 		WHERE tenant_id=$1 AND scene_code=$2 AND scene_version=0 AND config_hash=$4 AND dataset_id=$5
-		ON CONFLICT DO NOTHING`, rq.tenant.ID, code, release.Version, release.RulePackage.cardConfig(key, dataset.DatasetID), dataset.DatasetID)
+		ON CONFLICT DO NOTHING`, rq.tenant.ID, code, release.Version, release.RulePackage.cardConfig(config, dataset.DatasetID), dataset.DatasetID)
 		if err != nil {
 			return err
 		}
@@ -262,8 +295,9 @@ func (s *Server) readPublishedRulePreview(rq *request, kind, code string) (any, 
 			if planned && ruleConfigurationAccess(rq, code) == "edit" {
 				refreshable = true
 			}
+			config := effectCardSampleConfig(configKey, effectCardDefaultsKey(rq.tenant, cfg, dataset.DatasetID))
 			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: code, version: number, dataset: dataset.DatasetID,
-				config: version.RulePackage.cardConfig(configKey, dataset.DatasetID), scope: scope}
+				config: version.RulePackage.cardConfig(config, dataset.DatasetID), scope: scope}
 			card, err = key.load(rq.r.Context(), rq.tx)
 			if card != nil && script != nil {
 				card.explainPlan(script.Plan)

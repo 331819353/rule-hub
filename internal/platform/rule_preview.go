@@ -12,7 +12,9 @@ import (
 	"rulehub/internal/engine"
 )
 
-func rulePreviewDefaultParameters(cfg engine.Config) (engine.Config, error) {
+// rulePreviewDefaultParameters allows unbound legacy inputs to be omitted, but
+// a parameter referenced by the dataset filter must resolve to a sample value.
+func rulePreviewDefaultParameters(cfg engine.Config, params map[string]any) (engine.Config, error) {
 	var usesParameter func(*engine.Condition, string) bool
 	usesParameter = func(condition *engine.Condition, name string) bool {
 		if condition == nil {
@@ -28,7 +30,7 @@ func rulePreviewDefaultParameters(cfg engine.Config) (engine.Config, error) {
 	cfg.ParameterBindings = slices.Clone(cfg.ParameterBindings)
 	for i := range cfg.ParameterBindings {
 		binding := &cfg.ParameterBindings[i]
-		if binding.Default == nil {
+		if _, supplied := params[binding.Name]; binding.Default == nil && !supplied {
 			if usesParameter(cfg.DataScope.FixedFilter, binding.Name) {
 				return cfg, issue(422, "PREVIEW_PARAMETER_DEFAULT_REQUIRED",
 					"分析单元筛选条件引用的参数「"+binding.Name+"」需要默认值才能生成预览", "/config/dataScope/fixedFilter")

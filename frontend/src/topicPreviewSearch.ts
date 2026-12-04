@@ -1,7 +1,7 @@
 import { arrayValue, textValue, type JsonObject } from './api'
 import type { PublishedResource } from './ConfigFields'
 import { datasetAPIParameterIds, sceneDatasets } from './SceneFields'
-import { parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
+import { parameterAssetDefault, parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
 import { scenePreviewDataset } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 
@@ -68,12 +68,13 @@ export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAss
     const legacy = inherited.get(textValue(parameter.name))
     return !legacy || legacy.type !== parameter.type || parameter.shape === 'list' || parameter.shape === 'range'
   })
-  const labels = new Map(unified.map(parameter => [textValue(parameter.name), parameter.label]))
+  const shared = new Map(unified.map(parameter => [textValue(parameter.name), parameter]))
   const definitions = [...inherited.entries()].map<JsonObject>(([name, parameter]) => ({
     ...parameter,
     required: false,
-    label: labels.get(name) || name,
+    label: shared.get(name)?.label || name,
     inputFormat: parameter.type === 'date' ? 'YYYY-MM-DD' : undefined,
+    ...parameterAssetDefault(assetsById.get(textValue(shared.get(name)?.parameterId))),
   }))
   return { assetsUnavailable, definitions: [...definitions, ...unmatched] }
 }
