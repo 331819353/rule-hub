@@ -215,7 +215,9 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 				return rulePreflight{}, denied()
 			}
 		}
-		resolved := err != nil && asProblem(err).Details["reason"] == "INVALID_GROUP_RULE"
+		// Any rule the compiler rejects goes through the Pi-aware compiler, which
+		// binds business terms or hands the rule to the dataset script.
+		resolved := err != nil && asProblem(err).Code == "INVALID_CONFIGURATION"
 		if resolved {
 			plan, err = s.datasetRuleCompiler(rq.r.Context(), cfg, dataset.DatasetID, checked.design, visible, binding.Table)
 		}

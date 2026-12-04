@@ -118,7 +118,33 @@ type sortStep struct {
 }
 
 func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table) (*datasetExecutionPlan, error) {
+	return compileDatasetPlanWith(cfg, datasetID, columns, table, false)
+}
+
+// compileLenientDatasetPlan compiles what the platform can execute natively and
+// records every text rule it cannot compile as a gap, so the Pi-authored
+// dataset script implements it instead of the rule blocking the dataset.
+// Failing user acceptance examples and invalid structured configuration are
+// still errors: they are contracts, not wording the compiler misread.
+func compileLenientDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table) (*datasetExecutionPlan, error) {
+	return compileDatasetPlanWith(cfg, datasetID, columns, table, true)
+}
+
+// compileDatasetPlanWith is the shared compiler. In strict mode a text rule
+// the compiler cannot bind is an error, which lets callers try business-term
+// binding first; in lenient mode it becomes a gap for Pi.
+func compileDatasetPlanWith(cfg engine.Config, datasetID string, columns []engine.Column, table engine.Table, lenient bool) (*datasetExecutionPlan, error) {
 	plan := &datasetExecutionPlan{DatasetID: datasetID, Contract: rowPlanContract, Steps: []executionStep{}}
+	// handOff records a rule-level compile failure as a Pi gap in lenient mode
+	// and reports whether compilation may continue without that rule.
+	handOff := func(rule engine.AgentRule, path string, err error) bool {
+		if !lenient {
+			return false
+		}
+		plan.Gaps = append(plan.Gaps, capabilityGap{RuleID: rule.RuleID, Kind: gapKindInstruction, Field: path, Instruction: rule.Instruction,
+			Message: "规则「" + rule.Name + "」平台无法直接执行（" + asProblem(err).Message + "），由 Pi 根据本数据集的字段编写加工脚本"})
+		return true
+	}
 	selected, _ := cfg.ForDataset(datasetID)
 	plan.Native = snapshotNativeRules(selected)
 	scope := rulePreviewScope(cfg, datasetID)
@@ -135,7 +161,10 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 	slices.SortStableFunc(entries, func(a, b entry) int { return b.rule.Weight - a.rule.Weight })
 	workColumns := slices.Clone(columns)
 	var orders []orderingRequest
-	type deferredClause struct{ text, path string }
+	type deferredClause struct {
+		text, path string
+		rule       engine.AgentRule
+	}
 	var having []deferredClause
 	var groupFormulas []entry
 	formulas := map[int]bool{}
@@ -149,7 +178,13 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		}
 		path := fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index)
 		if len(e.rule.TestCases) > 0 {
-			return nil, invalidCalculation(path, "公式规则不接受逐行阈值样例")
+			err := invalidCalculation(path, "公式规则不接受逐行阈值样例")
+			if !handOff(e.rule, path, err) {
+				return nil, err
+			}
+			formulas[e.index] = true
+			workColumns = append(workColumns, calculation{Alias: name}.column())
+			continue
 		}
 		formulas[e.index] = true
 		if post {
@@ -163,7 +198,12 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			continue
 		}
 		if err != nil {
-			return nil, invalidCalculation(path, err.Error())
+			failure := invalidCalculation(path, err.Error())
+			if !handOff(e.rule, path, failure) {
+				return nil, failure
+			}
+			workColumns = append(workColumns, calculation{Alias: name}.column())
+			continue
 		}
 		plan.Calculations = append(plan.Calculations, formula)
 		workColumns = append(workColumns, formula.column())
@@ -185,6 +225,9 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 					}
 					group, err := compileGroupInstruction(rule, parts, workColumns, path, cfg.RuleOptimization, scope)
 					if err != nil {
+						if handOff(rule, path+"/instruction", err) {
+							continue
+						}
 						return nil, err
 					}
 					group.useBusinessLabels(cfg.RuleOptimization, rule.RuleID, scope)
@@ -195,7 +238,7 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 						group.Across = rule.RuleID
 					}
 					if filter != "" {
-						having = append(having, deferredClause{filter, path})
+						having = append(having, deferredClause{filter, path, rule})
 					}
 					if plan.Group == nil {
 						plan.Group = group
@@ -205,14 +248,18 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 						} else if group.Across != "" && slices.ContainsFunc(cfg.RuleDatasetIDs(), func(id string) bool {
 							return acrossIncludes(cfg, plan.Group.Across, id) != acrossIncludes(cfg, group.Across, id)
 						}) {
-							return nil, invalidGroupRule(path, "同一结果中的跨数据集分组层级须选择相同的数据集")
+							failure := invalidGroupRule(path, "同一结果中的跨数据集分组层级须选择相同的数据集")
+							if handOff(rule, path+"/instruction", failure) {
+								continue
+							}
+							return nil, failure
 						}
 						plan.Group.mergeGroup(group)
 					}
 					continue
 				}
 				if havingClause.MatchString(ruleSpelling(instruction)) {
-					having = append(having, deferredClause{ruleSpelling(instruction), path})
+					having = append(having, deferredClause{ruleSpelling(instruction), path, rule})
 					continue
 				}
 				if request, ok := orderingText(rule, path, instruction); ok {
@@ -238,15 +285,29 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			}
 		}
 		if len(matches) != 1 || (matches[0].Type != "integer" && matches[0].Type != "decimal") {
-			return nil, badConfig(path+"/instruction", "规则「"+rule.Name+"」中的字段“"+field+"”须唯一对应当前数据集的可见数值列")
+			// Typical for interface fields that carry numbers as text, or for a
+			// business term that names no single column: Pi can still resolve it.
+			failure := badConfig(path+"/instruction", "规则「"+rule.Name+"」中的字段“"+field+"”须唯一对应当前数据集的可见数值列")
+			if handOff(rule, path+"/instruction", failure) {
+				continue
+			}
+			return nil, failure
 		}
 		col := matches[0]
 		if slices.ContainsFunc(plan.Calculations, func(c calculation) bool { return c.AfterFilter && c.Alias == col.Field }) {
-			return nil, invalidGroupRule(path, "行级阈值须使用窗口计算前可用的字段")
+			failure := invalidGroupRule(path, "行级阈值须使用窗口计算前可用的字段")
+			if handOff(rule, path+"/instruction", failure) {
+				continue
+			}
+			return nil, failure
 		}
 		step := executionStep{RuleID: rule.RuleID, planField: planField{col.FieldID, col.Field, col.Type}, Operator: op, Value: value, Action: action, Label: label}
 		if len(value) > 80 || (col.Type == "integer" && strings.Contains(value, ".")) {
-			return nil, badConfig(path+"/instruction", "阈值超出字段类型或精度范围")
+			failure := badConfig(path+"/instruction", "阈值超出字段类型或精度范围")
+			if handOff(rule, path+"/instruction", failure) {
+				continue
+			}
+			return nil, failure
 		}
 		if len(rule.TestCases) > 64 {
 			return nil, badConfig(path+"/testCases", "每条规则最多允许 64 个业务样例")
@@ -276,7 +337,14 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 		}
 	}
 	if len(groupFormulas) > 0 && plan.Group == nil {
-		return nil, invalidGroupRule("/config/agentLogicRules", "分组后公式需要一条分组或全表汇总规则")
+		failure := invalidGroupRule("/config/agentLogicRules", "分组后公式需要一条分组或全表汇总规则")
+		if !lenient {
+			return nil, failure
+		}
+		for _, e := range groupFormulas {
+			handOff(e.rule, fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index), failure)
+		}
+		groupFormulas = nil
 	}
 	for _, e := range groupFormulas {
 		name, expr, _ := formulaDefinition(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(e.rule.Instruction), "。")))
@@ -286,16 +354,29 @@ func compileDatasetPlan(cfg engine.Config, datasetID string, columns []engine.Co
 			continue
 		}
 		if err != nil {
-			return nil, invalidCalculation(fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index), err.Error())
+			path := fmt.Sprintf("/config/agentLogicRules/%d/instruction", e.index)
+			failure := invalidCalculation(path, err.Error())
+			if handOff(e.rule, path, failure) {
+				continue
+			}
+			return nil, failure
 		}
 		plan.GroupCalculations = append(plan.GroupCalculations, c)
 	}
 	for _, clause := range having {
 		if plan.Group == nil {
-			return nil, invalidGroupRule(clause.path+"/instruction", "组筛选需要一条分组或全表汇总规则")
+			failure := invalidGroupRule(clause.path+"/instruction", "组筛选需要一条分组或全表汇总规则")
+			if handOff(clause.rule, clause.path+"/instruction", failure) {
+				continue
+			}
+			return nil, failure
 		}
 		if err := plan.bindHaving(clause.text, plan.groupColumns(workColumns)); err != nil {
-			return nil, invalidGroupRule(clause.path+"/instruction", err.Error())
+			failure := invalidGroupRule(clause.path+"/instruction", err.Error())
+			if handOff(clause.rule, clause.path+"/instruction", failure) {
+				continue
+			}
+			return nil, failure
 		}
 	}
 	for _, req := range orders {

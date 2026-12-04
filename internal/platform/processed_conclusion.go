@@ -50,64 +50,95 @@ type processedReportCandidate struct {
 	Tones      map[string]string      `json:"tones,omitempty"`
 }
 
-// finish verifies layouts, optional style paths and references against the exact
-// processed snapshots. The client renders every returned cell and paragraph as text.
+// finish checks the unit report against the exact processed snapshots. The
+// hard requirements are a title and at least one citation, every citation
+// pointing at an existing processed row; the cited values are attached by the
+// server. Presentation is normalized rather than rejected, mirroring the Pi-side
+// check: malformed blocks are dropped, table rows fitted to their header, long
+// text clipped, unknown style paths and duplicate citations removed.
 func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
-	if strings.TrimSpace(w.Title) != "" && w.Sections != nil && len(w.Sections) == 0 && w.References != nil && len(w.References) == 0 && len(w.Tones) == 0 {
+	title := strings.TrimSpace(w.Title)
+	if title != "" && len(w.Sections) == 0 && len(w.References) == 0 {
 		return nil, nil
 	}
-	if strings.TrimSpace(w.Title) == "" || len(w.Title) > 400 || len(w.Sections) == 0 || len(w.Sections) > 10 ||
-		len(w.References) == 0 || len(w.References) > 120 {
+	if title == "" {
 		return nil, invalidPiOutput()
 	}
-	report := &topicConclusionReport{Method: "processed-datasets", Title: w.Title, Sections: w.Sections}
-	texts := map[string]string{"/title": w.Title}
-	for i, block := range w.Sections {
-		path := fmt.Sprintf("/sections/%d", i)
-		texts[path+"/heading"] = block.Heading
+	report := &topicConclusionReport{Method: "processed-datasets", Title: clipBytes(title, 400)}
+	texts := map[string]string{"/title": report.Title}
+	for _, block := range w.Sections {
+		if len(report.Sections) >= 10 {
+			break
+		}
+		block.Heading = strings.TrimSpace(block.Heading)
+		if block.Heading == "" {
+			continue
+		}
+		block.Heading = clipBytes(block.Heading, 8000)
+		path := fmt.Sprintf("/sections/%d", len(report.Sections))
 		switch block.Layout {
-		case "paragraphs", "bullets":
-			if len(block.Items) == 0 || len(block.Items) > 24 || len(block.Rows)+len(block.Columns) != 0 {
-				return nil, invalidPiOutput()
-			}
-			for j, item := range block.Items {
-				texts[fmt.Sprintf("%s/items/%d", path, j)] = item
-			}
 		case "table":
-			if len(block.Items) != 0 || len(block.Columns) < 1 || len(block.Columns) > 12 || len(block.Rows) < 1 || len(block.Rows) > 60 {
-				return nil, invalidPiOutput()
+			columns := nonBlank(block.Columns, 12)
+			if len(columns) == 0 {
+				continue
 			}
-			for j, label := range block.Columns {
+			var rows [][]string
+			for _, row := range block.Rows {
+				if len(rows) >= 60 {
+					break
+				}
+				fitted := make([]string, len(columns))
+				filled := false
+				for k := range columns {
+					fitted[k] = "—"
+					if k < len(row) && strings.TrimSpace(row[k]) != "" {
+						fitted[k], filled = clipBytes(row[k], 8000), true
+					}
+				}
+				if filled {
+					rows = append(rows, fitted)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			block.Columns, block.Rows, block.Items = columns, rows, nil
+			for j, label := range columns {
 				texts[fmt.Sprintf("%s/columns/%d", path, j)] = label
 			}
-			for j, row := range block.Rows {
-				if len(row) != len(block.Columns) {
-					return nil, invalidPiOutput()
-				}
+			for j, row := range rows {
 				for k, cell := range row {
 					texts[fmt.Sprintf("%s/rows/%d/%d", path, j, k)] = cell
 				}
 			}
 		default:
-			return nil, invalidPiOutput()
+			items := nonBlank(block.Items, 24)
+			if len(items) == 0 {
+				continue
+			}
+			if block.Layout != "bullets" {
+				block.Layout = "paragraphs"
+			}
+			block.Items, block.Columns, block.Rows = items, nil, nil
+			for j, item := range items {
+				texts[fmt.Sprintf("%s/items/%d", path, j)] = item
+			}
 		}
+		texts[path+"/heading"] = block.Heading
+		report.Sections = append(report.Sections, block)
 	}
-	for _, text := range texts {
-		if strings.TrimSpace(text) == "" || len(text) > 8000 {
-			return nil, invalidPiOutput()
-		}
-	}
-	for path, tone := range w.Tones {
-		if texts[path] == "" || !slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {
-			return nil, invalidPiOutput()
-		}
-		report.setStyledText(path, []conclusionPart{{Text: texts[path], Tone: tone}})
+	if len(report.Sections) == 0 {
+		return nil, invalidPiOutput()
 	}
 	seen := map[processedCitation]bool{}
 	for _, ref := range w.References {
 		i := slices.IndexFunc(inputs, func(d conclusionDatasetInput) bool { return d.ID == ref.Dataset })
-		if i < 0 || seen[ref] || ref.Row < 1 || ref.Row > len(inputs[i].Rows) {
+		if i < 0 || ref.Row < 1 || ref.Row > len(inputs[i].Rows) {
+			// A citation of a row that does not exist is the one hard failure.
 			return nil, invalidPiOutput()
+		}
+		if seen[ref] || len(report.Evidence) >= 120 {
+			continue
 		}
 		d := inputs[i]
 		seen[ref] = true
@@ -115,7 +146,45 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 			DatasetID: d.Dataset, SectionCode: d.Section, Row: ref.Row, SourceDatasetIDs: d.SourceDatasetIDs, Data: d.Rows[ref.Row-1], Partial: d.Partial,
 			Values: map[string]string{"dataset": d.Name, "unit": d.Unit}})
 	}
+	if len(report.Evidence) == 0 {
+		return nil, invalidPiOutput()
+	}
+	for path, tone := range w.Tones {
+		if texts[path] != "" && slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {
+			report.setStyledText(path, []conclusionPart{{Text: texts[path], Tone: tone}})
+		}
+	}
 	return report, nil
+}
+
+// nonBlank keeps up to limit non-empty strings, each clipped to 8000 bytes.
+func nonBlank(values []string, limit int) []string {
+	var out []string
+	for _, v := range values {
+		if len(out) == limit {
+			break
+		}
+		if strings.TrimSpace(v) != "" {
+			out = append(out, clipBytes(v, 8000))
+		}
+	}
+	return out
+}
+
+// clipBytes truncates text to a byte budget without splitting a character.
+func clipBytes(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	const ellipsis = "…"
+	cut := 0
+	for i := range text {
+		if i > limit-len(ellipsis) {
+			break
+		}
+		cut = i
+	}
+	return text[:cut] + ellipsis
 }
 
 // synthesizeProcessed makes all selected processed rows available to one read-only

@@ -344,7 +344,9 @@ func TestRuleCompilerDistinguishesBusinessQuestionsFromUnsupportedExecution(t *t
 		{"source evidence supplied", "依据订单字段核验渠道，分析未达成原因", "platform", false, nil},
 		{"unsupported statistic", "比较各门店库存的滚动中位数", "platform", false, nil},
 		{"unsupported styling", "按地区对存货量绘制紫色热力图", "platform", true, nil},
-		{"unknown requested field", "当 missing 小于 3 时，标记为 补货", "business", false, nil},
+		// A term the compiler cannot bind is handed to the Pi script; polishing
+		// already reports it as a field note instead of blocking the release.
+		{"unknown requested field", "当 missing 小于 3 时，标记为 补货", "platform", false, nil},
 		{"inconsistent example", "当 quantity 小于 3 时，标记为 补货", "business", false, []engine.RuleTestCase{{Input: json.RawMessage("2"), Expected: "no_match"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

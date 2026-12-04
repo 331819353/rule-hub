@@ -54,8 +54,16 @@ func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id,
 	table engine.Table) (*datasetExecutionPlan, error) {
 	scoped := scopedAuthorConfig(cfg, id)
 	plan, err := compileDatasetPlan(scoped, id, columns, table)
-	if err == nil || s.piAgent == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
-		return plan, err
+	if err == nil {
+		return plan, nil
+	}
+	// A rule the compiler cannot bind no longer blocks the dataset: after the
+	// optional business-term binding below, it is handed to the Pi script.
+	lenient := func() (*datasetExecutionPlan, error) {
+		return compileLenientDatasetPlan(scoped, id, columns, table)
+	}
+	if s.piAgent == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
+		return lenient()
 	}
 	scope := rulePreviewScope(cfg, id)
 	polish := publishedEffectRules(cfg)
@@ -68,7 +76,7 @@ func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id,
 		}
 	}
 	if len(rules) == 0 {
-		return nil, err
+		return lenient()
 	}
 	inputRules := make([]body, 0, len(rules))
 	for _, rule := range rules {
@@ -139,7 +147,7 @@ func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id,
 		if ctx.Err() != nil || !recoverablePiFailure(bindErr) {
 			return nil, bindErr
 		}
-		return nil, err
+		return lenient()
 	}
 	return plan, nil
 }

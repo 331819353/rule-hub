@@ -119,3 +119,39 @@ func TestBudgetWordingIsAuthoredByPi(t *testing.T) {
 		}
 	}
 }
+
+// In lenient mode every text rule the compiler cannot bind becomes a Pi gap,
+// while a failing user acceptance example remains an error.
+func TestLenientCompilerHandsUnboundRulesToPi(t *testing.T) {
+	table := engine.Table{ID: "orders", Fields: []engine.Field{
+		{ID: "id", Alias: "id", Type: "string"}, {ID: "amount", Alias: "amount", Type: "string"},
+	}, SortKeyFieldIDs: []string{"id"}}
+	columns := []engine.Column{{FieldID: "id", Field: "id", Type: "string"}, {FieldID: "amount", Field: "amount", Type: "string"}}
+	cfg := engine.Config{Name: "orders", AgentLogicRules: []engine.AgentRule{
+		// The interface sends amounts as text, so the native threshold cannot bind.
+		{RuleID: "threshold", Name: "金额", Enabled: true, Instruction: "当 amount 大于 100 时，标记为 大额"},
+		{RuleID: "having", Name: "组筛选", Enabled: true, Instruction: "只保留金额合计超过 10 万的组"},
+	}}
+	if _, err := compileDatasetPlan(cfg, "", columns, table); err == nil {
+		t.Fatal("strict compilation must still report the unbound rule")
+	}
+	plan, err := compileLenientDatasetPlan(cfg, "", columns, table)
+	if err != nil || !plan.needsAnalysis() {
+		t.Fatalf("lenient compilation must hand the rules to Pi: %+v (%v)", plan, err)
+	}
+	handed := map[string]bool{}
+	for _, gap := range plan.Gaps {
+		if gap.Kind == gapKindInstruction {
+			handed[gap.RuleID] = true
+		}
+	}
+	if !handed["threshold"] || !handed["having"] {
+		t.Fatalf("expected both rules as Pi gaps, got %+v", plan.Gaps)
+	}
+	numeric := []engine.Column{columns[0], {FieldID: "amount", Field: "amount", Type: "decimal"}}
+	cfg.AgentLogicRules = []engine.AgentRule{{RuleID: "threshold", Name: "金额", Enabled: true, Instruction: "当 amount 大于 100 时，标记为 大额",
+		TestCases: []engine.RuleTestCase{{Input: json.RawMessage(`"50"`), Expected: "match"}}}}
+	if _, err := compileLenientDatasetPlan(cfg, "", numeric, table); err == nil {
+		t.Fatal("a failing acceptance example must remain an error")
+	}
+}

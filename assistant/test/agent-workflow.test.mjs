@@ -641,7 +641,7 @@ test('plans, diagnoses, revises and reviews a chunked API transformation against
 
 test('a processed conclusion reads both complete datasets and resolves references past the model examples', async t => {
   const source = '({datasets})=>{const picks=datasets.map(d=>({dataset:d.id,row:d.rows.length}));return {title:"比较",sections:[{heading:"结果",layout:"table",columns:["来源","指标"],rows:datasets.map(d=>[d.name,String(d.rows.at(-1).value)])}],references:picks,tones:{"/sections/0/rows/1/1":"emphasis"}}}'
-  const actions = [tool('plan_task',{steps:['核对两套口径']}),tool('run_conclusion',{script:source.replace('/rows/1/1','/rows/9/1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
+  const actions = [tool('plan_task',{steps:['核对两套口径']}),tool('run_conclusion',{script:source.replace('row:d.rows.length','row:d.rows.length+1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
   const service = await startService(t, (_payload,turn)=>actions[turn-1])
   const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',
     rule:{logic:[name + '观察末项'], style:i ? ['强调末项'] : []}, rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
