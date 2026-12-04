@@ -218,3 +218,41 @@ func assertField(t *testing.T, err error, field string) {
 		t.Errorf("expected error for %s, got %v", field, err)
 	}
 }
+
+// TestConnectionTestSendsFixedQuery 確認連接測試把 Base URL、測試路徑與固定查詢參數組合為同一個請求，
+// 且 DescribeTestRequest 描述的端點與實際請求一致，只列參數名稱而不洩漏取值。
+func TestConnectionTestSendsFixedQuery(t *testing.T) {
+	var requested atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested.Store(r.URL.String())
+		if r.URL.Query().Get("year") != "2026" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"rows":[]}`))
+	}))
+	defer server.Close()
+	tester := NewTester(true)
+	cfg := Config{BaseURL: server.URL + "/api/orders", RecordsPath: "rows", Options: Options{TestPath: "daily"}}
+	credentials := Credentials{QueryParams: "year=2026&api_key=secret"}
+	if err := tester.Test(context.Background(), cfg, credentials); err != nil {
+		t.Fatalf("Test() = %v", err)
+	}
+	if got, want := requested.Load(), "/api/orders/daily?api_key=secret&year=2026"; got != want {
+		t.Errorf("requested %v, want %s", got, want)
+	}
+	err := tester.Test(context.Background(), cfg, Credentials{QueryParams: "year=2025"})
+	if code, ok := ResponseStatusCode(err); !ok || code != http.StatusBadRequest {
+		t.Errorf("Test(year=2025) = %v, want HTTP 400", err)
+	}
+	description := tester.DescribeTestRequest(cfg, credentials)
+	if want := "GET " + server.URL + "/api/orders/daily（带固定查询参数 api_key、year）"; description != want {
+		t.Errorf("DescribeTestRequest() = %q, want %q", description, want)
+	}
+	if strings.Contains(description, "secret") {
+		t.Error("description exposes a query value")
+	}
+	if got := tester.DescribeTestRequest(cfg, Credentials{}); !strings.HasSuffix(got, "（未带固定查询参数）") {
+		t.Errorf("DescribeTestRequest(no query) = %q", got)
+	}
+}

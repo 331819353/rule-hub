@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -142,7 +143,8 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	if settings.AuthType == "haier_iam" {
 		return s.checkHaierConnection(rq, settings)
 	}
-	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC()}
+	// 记录本次实际请求的端点与固定查询参数名称，测试成功或失败时都返回给前端展示。
+	check := sourceCheck{Status: "passed", TestedAt: time.Now().UTC(), Request: s.apiTester.DescribeTestRequest(settings, credentials)}
 	started := time.Now()
 	err := s.apiTester.Test(rq.r.Context(), settings, credentials)
 	elapsed := time.Since(started)
@@ -162,7 +164,12 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
 		check.Status, check.Message = "failed", "指定记录路径未返回 JSON 数组，请核对接口响应和记录路径"
 	default:
-		check.Status, check.Message = "failed", "接口测试请求失败，请核对接口地址、测试路径及鉴权配置"
+		// 上游已应答但状态码非 2xx 时带出状态码，便于区分是参数被拒（4xx）还是服务故障（5xx）。
+		if code, ok := apiconnection.ResponseStatusCode(err); ok {
+			check.Status, check.Message = "failed", "接口返回 HTTP "+strconv.Itoa(code)+"，请核对接口地址、测试路径、固定查询参数及鉴权配置"
+		} else {
+			check.Status, check.Message = "failed", "无法连接接口，请核对接口地址与网络"
+		}
 	}
 	return check, nil
 }

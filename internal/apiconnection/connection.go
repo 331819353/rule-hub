@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -414,6 +415,36 @@ func endpointURL(baseURL, relativePath, query string) (*url.URL, error) {
 	}
 	target.RawQuery = query
 	return target, nil
+}
+
+// DescribeTestRequest 说明连接测试实际发出的请求，让用户确认 Base URL、测试路径与
+// 固定查询参数确已组合进同一个 GET 请求。实现上沿用 Test 的规范化与 endpointURL，
+// 保证描述与真实请求一致；只列出查询参数名称而不列出取值，因为固定查询参数存放于
+// 加密凭据中，可能含有 API Key 等敏感值。配置无效时返回空字符串，由校验错误另行提示。
+func (p *Tester) DescribeTestRequest(cfg Config, credentials Credentials) string {
+	cfg, err := p.Validate(cfg)
+	if err != nil || cfg.AuthType == "haier_iam" {
+		return ""
+	}
+	credentials, err = NormalizeCredentials(cfg, credentials)
+	if err != nil {
+		return ""
+	}
+	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath, "")
+	if err != nil {
+		return ""
+	}
+	description := "GET " + target.String()
+	query, _ := url.ParseQuery(credentials.QueryParams) // 已在 NormalizeCredentials 中校验。
+	if len(query) == 0 {
+		return description + "（未带固定查询参数）"
+	}
+	names := make([]string, 0, len(query))
+	for name := range query {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return description + "（带固定查询参数 " + strings.Join(names, "、") + "）"
 }
 
 func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) error {

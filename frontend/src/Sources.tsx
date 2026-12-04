@@ -408,7 +408,7 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
         method: 'POST', csrf, body: savedTestPath ? {} : { ...settings, ...secretPayload },
       })
       if (savedTestPath) onSavedTest?.(result)
-      if (result.status === 'failed') throw new Error(result.message || '连接测试失败。')
+      if (result.status === 'failed') throw new Error(testFailure(result))
       setCheck(result)
     } catch (problem) {
       setError(problem)
@@ -445,7 +445,7 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
         : <DatabaseConnectionFields {...fieldProps} source={source} managed={managed} passwordRequired={secretRequired}
             passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
       <ErrorNotice error={error} />
-      {check && <Success>连接测试成功。{check.generatedTableId ? '已自动生成结果表，可在分析单元中直接选择。' : check.generateMessage ? '未能自动生成结果表：' + check.generateMessage : ''}{check.testedAt && ' ' + formatTime(check.testedAt)}</Success>}
+      {check && <Success>连接测试成功。{check.generatedTableId ? '已自动生成结果表，可在分析单元中直接选择。' : check.generateMessage ? '未能自动生成结果表：' + check.generateMessage : ''}{testedRequest(check)}{check.testedAt && ' ' + formatTime(check.testedAt)}</Success>}
       {check && <GenerateNotes notes={check.generateNotes} />}
     </div>
     <div className={source ? 'dialog-actions connection-actions' : 'actions management-form-actions connection-actions'}>
@@ -673,6 +673,20 @@ function ChangeSourceStatus({ source, path, csrf, disabled, compact, onUpdate }:
   </ConfirmAction>
 }
 
+/**
+ * 拼出连接测试实际发出的请求说明（端点及固定查询参数名称），附在测试结果文字后，
+ * 让用户确认 Base URL、测试路径与固定查询参数是一起验证的。没有说明时返回空字符串。
+ */
+function testedRequest(check: SourceConnectionTest) {
+  return check.request ? '本次请求：' + check.request + '。' : ''
+}
+
+/** 测试失败时的提示文字：后端失败原因加上本次实际请求，便于判断是哪部分配置出错。 */
+function testFailure(check: SourceConnectionTest) {
+  const message = check.message || '连接测试失败。'
+  return message + (/[。.]$/.test(message) ? '' : '。') + testedRequest(check)
+}
+
 function useSourceTest(path: string, csrf: string, onResult: (check: SourceConnectionTest) => void) {
   const [testing, setTesting] = useState(false)
   const [error, setError] = useState<unknown>()
@@ -684,7 +698,7 @@ function useSourceTest(path: string, csrf: string, onResult: (check: SourceConne
     try {
       const check = await admin<SourceConnectionTest>(path + '/test', { method: 'POST', csrf, body: {} })
       onResult(check)
-      if (check.status === 'failed') setError(new Error(check.message || '连接测试失败。'))
+      if (check.status === 'failed') setError(new Error(testFailure(check)))
     } catch (problem) {
       setError(problem)
     } finally {
@@ -743,9 +757,9 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
   const { testing, error, test, clearError } = useSourceTest(path, csrf, check => {
     if (source) setUpdated({ ...source, lastTest: check })
     setNotes(check.status !== 'failed' ? check.generateNotes : undefined)
-    if (check.status !== 'failed') setFeedback(check.generatedTableId
+    if (check.status !== 'failed') setFeedback((check.generatedTableId
       ? '连接测试成功，已自动生成结果表，可在分析单元的数据范围中选择。'
-      : check.generateMessage ? '连接测试成功，但暂时无法自动生成结果表：' + check.generateMessage : '连接测试成功。')
+      : check.generateMessage ? '连接测试成功，但暂时无法自动生成结果表：' + check.generateMessage : '连接测试成功。') + testedRequest(check))
   })
 
   return <>
@@ -791,6 +805,8 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
           <InfoPairs rows={[
             ['最近测试', <Status status={source.lastTest?.status} />],
             ['测试时间', formatTime(source.lastTest?.testedAt)],
+            // 接口数据源列出最近一次测试实际请求的端点与固定查询参数名称。
+            ...(source.lastTest?.request ? [['测试请求', <span style={{ overflowWrap: 'anywhere' }}>{source.lastTest.request}</span>] as [string, React.ReactNode]] : []),
             ['更新时间', formatTime(source.updatedAt)],
           ]} />
           {source.lastTest?.message && <Guidance tone={source.lastTest.status === 'failed' ? 'warning' : 'info'}>{source.lastTest.message}</Guidance>}

@@ -115,6 +115,10 @@ type sourceCheck struct {
 	Status   string    `json:"status"`
 	TestedAt time.Time `json:"testedAt"`
 	Message  string    `json:"message,omitempty"`
+	// Request describes the GET request an interface test actually sent (endpoint
+	// and fixed query parameter names), so users can confirm Base URL, test path
+	// and fixed query parameters were all verified together.
+	Request string `json:"request,omitempty"`
 	// GeneratedTableID records the result table the platform derived from a
 	// passing interface test, so the client can confirm what it can now select.
 	GeneratedTableID string `json:"generatedTableId,omitempty"`
