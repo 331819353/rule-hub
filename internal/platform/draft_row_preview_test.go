@@ -150,6 +150,19 @@ func TestDraftPreviewRejectsStaleOrConflictingOptimizationBeforeSampling(t *test
 	}
 }
 
+// A conflict in a later dataset must stop the conclusion before any sample is read.
+func TestUnitConclusionValidatesAllDatasetRulesBeforeReading(t *testing.T) {
+	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "first"}, {DatasetID: "second"}}}
+	drafts := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "threshold", Enabled: true, Instruction: "复核差额",
+		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"second"}}}}}
+	optimization := engine.RuleOptimization{DraftFingerprint: drafts.fingerprint(), LogicCards: []engine.RuleCard{}, StyleCards: []engine.RuleCard{},
+		Changes: []string{}, Conflicts: []engine.RuleConflict{{SourceRuleIDs: []string{"threshold"}, Message: "请确认差额阈值"}}}
+	result, _, err := new(Server).previewUnitConclusion(nil, ruleConfigurations, nil, cfg, ruleAgentInput{Drafts: drafts, Optimization: &optimization})
+	if err == nil || result != nil || asProblem(err).Field != "/optimization" {
+		t.Fatalf("conclusion accepted conflicted input: %v %v", result, err)
+	}
+}
+
 func TestDraftPreviewCountsSameNamedRulesSeparately(t *testing.T) {
 	field := planField{ID: "qty", Alias: "qty", Type: "integer"}
 	step := executionStep{RuleID: "a", planField: field, Operator: "lt", Value: "3", Action: "label", Label: "补货"}

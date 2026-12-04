@@ -31,6 +31,13 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 			http.Error(w, "bad input", http.StatusBadRequest)
 			return
 		}
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &payload); err != nil || len(payload) != 2 || payload["drafts"] == nil || payload["datasets"] == nil {
+			t.Error("rule polish sent metadata outside the drafts")
+		}
+		if r.URL.Path != "/internal/v1/rules/optimize" {
+			t.Error("rule polish triggered a data operation")
+		}
 		// Both test rules are enabled. Their complete drafts match the ones seen
 		// on the wire, so the expected Redis key can be checked independently.
 		identity := fingerprint([]any{r.Header.Get("X-RuleHub-Pi-Session"), input.Drafts.fingerprint(), raw})
@@ -55,7 +62,7 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 	// Use the same authentication, revision and response formats as the editor.
 	post := func(revision int, wantStatus int, wantCache string, stream bool) body {
 		t.Helper()
-		encoded, err := json.Marshal(ruleAgentInput{DraftRevision: revision, Drafts: drafts})
+		encoded, err := json.Marshal(ruleAgentInput{DraftRevision: revision, Drafts: drafts, PrepareData: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,11 +138,13 @@ func TestRuleOptimizationRedisReplay(t *testing.T) {
 	table := s.tables["inventory"]
 	table.Fields[0].ColumnName = "current_quantity"
 	s.tables["inventory"] = table
-	post(2, 200, "MISS", false)
+	if same := post(2, 200, "HIT", false); !reflect.DeepEqual(logic, same) {
+		t.Fatal("field metadata changed the rule-only polish")
+	}
 	scope.MemberGrants["editor"]["inventory"] = grant{Revoked: true}
 	saveScope()
 	post(2, 403, "", false)
-	if calls.Load() != 4 {
+	if calls.Load() != 3 {
 		t.Fatal("the denied request reached the model")
 	}
 }

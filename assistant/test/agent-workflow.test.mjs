@@ -181,7 +181,7 @@ const optimizationInput = {
 }
 
 const optimization = {
-  summary: ['  只保留每日工单中未关闭的工单。', '紧急工单标红。  '],
+  summary: ['  只保留未关闭的工单。', '紧急工单标红。  '],
   logicCards: [{ title: '筛选未关闭工单', instruction: '只保留未关闭的工单。', sourceRuleIds: ['open'] }],
   styleCards: [{ title: '标注紧急工单', instruction: '紧急工单标红。', sourceRuleIds: ['priority'] }],
   changes: [],
@@ -220,34 +220,27 @@ test('plans, revises an optimization with advice and delivers the reviewed revis
   const response = await service.run('optimize', optimizationInput)
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), {
-    ...optimization, summary: '只保留每日工单中未关闭的工单。\n\n紧急工单标红。',
+    ...optimization, summary: '只保留未关闭的工单。\n\n紧急工单标红。',
   })
   assert.equal(service.turns.length, replies.length)
 })
 
-// Exercise the same optimizer tool loop as the rule editor. Pi gets to repair
-// a technical question using its authorized catalog before the user sees it.
-test('resolves a business metric after a request for a column name', { timeout: 12_000 }, async t => {
-  const input = { datasetIds: ['orders'], datasets: { orders: '订单明细' }, analysisMarkdown: '成交按实付金额统计。', implicitMetrics: { sales: ['成交额'] },
-    datasetFields: { orders: [{ fieldId: 'paid', field: 'netPaid', type: 'decimal' }] },
-    drafts: { logic: [{ ruleId: 'sales', enabled: true, instruction: '統計成交額' }], style: [] } }
-  const base = { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] }
-  const binding = { datasetId: 'orders', term: '成交额', fieldId: 'paid', aggregation: 'sum' }
-  const card = { title: '成交額', instruction: '加總訂單的實付金額。', sourceRuleIds: ['sales'], fieldBindings: [binding] }
+// Older callers may still attach dataset and sample context. The optimizer
+// receives only the text of enabled rules.
+test('passes rule text and declared scopes without sample or field data', { timeout: 12_000 }, async t => {
+  const input = { ...optimizationInput, analysisMarkdown: 'private-design', datasetFields: { daily: ['private-column'] },
+    drafts: { ...optimizationInput.drafts, logic: [{ ...optimizationInput.drafts.logic[0], before: 'private-example' }] } }
   const service = await startService(t, (payload, turn) => {
-    if (turn === 1) return plan
-    if (turn === 2) return tool('submit_optimization', { ...base, conflicts: [{ sourceRuleIds: ['sales'], message: '請指定成交額的欄位名稱。' }] })
-    if (turn === 3) {
-      assert.match(lastToolFeedback(payload), /结合可用字段/)
-      return tool('submit_optimization', { ...base, summary: [card.instruction], logicCards: [card] })
-    }
-    return review('v2')
+    const draftInput = JSON.parse(messageText(payload.messages.find(message => message.role === 'user')))
+    assert.deepEqual(draftInput, { datasets: optimizationInput.datasets, drafts: {
+      logic: [{ ruleId: 'open', enabled: true, instruction: '只保留未关闭的工单', datasetIds: ['daily'] }],
+      style: optimizationInput.drafts.style,
+    } })
+    return [plan, tool('submit_optimization', optimization), review('v1')][turn - 1]
   })
   const response = await service.run('optimize', input)
   assert.equal(response.status, 200)
-  const result = await response.json()
-  assert.deepEqual(result.logicCards[0].fieldBindings, [binding])
-  assert.deepEqual(result.conflicts, [])
+  assert.deepEqual((await response.json()).logicCards, optimization.logicCards)
 })
 
 // Hold the first model turn open so a buffered response cannot pass this test.
@@ -586,42 +579,25 @@ test('only permits citing unshown topic evidence after retrieving it in a batch'
   assert.equal(service.turns.length, replies.length)
 })
 
-// Confirming an advisory candidate and exhausting its revision budget both
-// return checked cards with notes. An invalid replacement cannot erase them.
-test('delivers a usable polish with outstanding advice on confirmation or at the revision limit', { timeout: 12_000 }, async t => {
+// A retained candidate can be confirmed after any number of revisions,
+// including after an invalid replacement.
+test('polishes past the former submission and model turn limits', { timeout: 12_000 }, async t => {
   const empty = tool('submit_optimization', { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] })
-  const replies = [plan, missingStyle, review('v1'), plan, missingStyle, missingStyle, empty]
   const service = await startService(t, (payload, turn) => {
-    if ([3, 6, 7].includes(turn)) assert.match(lastToolFeedback(payload), /可交付.*complete_task/s)
-    return replies[turn - 1]
+    if (turn === 1) return plan
+    if (turn <= 13) return turn % 2 === 0 ? missingStyle : empty
+    assert.match(lastToolFeedback(payload), /已保留的候选结果 v11/)
+    return review('v11')
   })
-  for (let i = 0; i < 2; i++) {
-    const response = await service.run('optimize', optimizationInput)
-    assert.equal(response.status, 200)
-    const result = await response.json()
-    assert.deepEqual(result.logicCards, optimization.logicCards)
-    assert.equal(result.styleCards[0].instruction, optimizationInput.drafts.style[0].instruction)
-    assert.deepEqual(result.conflicts, [])
-    assert.match(result.validationNotes[0], /已保留草稿原文/)
-  }
-  const workflows = await service.workflowLogs(2)
-  assert.deepEqual(workflows.map(w => [w.status, w.rejected]), [['completed', 0], ['completed', 1]])
-  assert.equal(service.turns.length, replies.length)
-})
-
-test('stops after exhausting submissions without a usable optimization', { timeout: 12_000 }, async t => {
-  const empty = tool('submit_optimization', { summary: [], logicCards: [], styleCards: [], changes: [], conflicts: [] })
-  const service = await startService(t, (_payload, turn) => turn === 1 ? plan : empty)
-  const requestId = 'req-0123456789abcdef'
-  const response = await service.run('optimize', optimizationInput, undefined, requestId)
-  assert.equal(response.status, 502)
-  assert.deepEqual(await response.json(), { error: 'model_output_invalid' })
-  assert.equal(service.turns.length, 4)
+  const response = await service.run('optimize', optimizationInput)
+  assert.equal(response.status, 200)
+  const result = await response.json()
+  assert.deepEqual(result.logicCards, optimization.logicCards)
+  assert.equal(result.styleCards[0].instruction, optimizationInput.drafts.style[0].instruction)
+  assert.match(result.validationNotes[0], /已保留草稿原文/)
   const workflow = await service.finishedWorkflow
-  assert.equal(workflow.requestId, requestId)
-  assert.equal(workflow.status, 'validation_limit')
-  assert.deepEqual(workflow.validationFailures, { optimization_empty: 3 })
-  assert.doesNotMatch(JSON.stringify(workflow), /priority|未关闭|工单/)
+  assert.equal(workflow.turns, 14)
+  assert.equal(workflow.rejected, 6)
 })
 
 // Interrupt the workflow immediately after a usable candidate reaches review.
@@ -655,12 +631,12 @@ test('retains a polish at its service deadline and honors cancellation after the
   }
 })
 
-test('stops at the model-turn limit when the model keeps replying without tools', { timeout: 12_000 }, async t => {
+test('keeps the model-turn limit on the page assistant', { timeout: 12_000 }, async t => {
   const service = await startService(t, (payload, turn) => {
-    if (turn > 1) assert.match(messageText(payload.messages.at(-1)), /请继续当前任务并调用 plan_task/)
+    if (turn > 1) assert.match(messageText(payload.messages.at(-1)), /请继续当前任务并调用 select_page_facts/)
     return '可以继续。'
   })
-  const response = await service.run('optimize', optimizationInput, undefined, 'invalid request id')
+  const response = await service.run('page-help', { question: '怎样预览？', facts: [] }, undefined, 'invalid request id')
   assert.equal(response.status, 502)
   assert.deepEqual(await response.json(), { error: 'model_run_failed' })
   assert.equal(service.turns.length, 12)
@@ -958,13 +934,20 @@ test('requires a fresh submission when a replacement script fails package prefli
     if (turn === 1) return plan
     if (turn === 2) return submit(packageSource)
     if (turn === 3) return submit(wrongPackageSource)
-    assert.match(lastToolFeedback(payload), /daily.*预检未通过/)
-    return tool('register_scripts', { scripts: [] })
+    if (turn === 4) {
+      assert.match(lastToolFeedback(payload), /daily.*预检未通过/)
+      return review('v1')
+    }
+    if (turn === 5) {
+      assert.match(lastToolFeedback(payload), /最近一次成功提交/)
+      return submit(packageSource)
+    }
+    return review('v3')
   })
   const response = await service.run('generate-package', input)
-  assert.equal(response.status, 502)
-  assert.deepEqual(await response.json(), { error: 'model_output_invalid' })
-  assert.equal(service.turns.length, 4)
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { scripts: [{ datasetId: 'daily', source: packageSource }] })
+  assert.equal(service.turns.length, 6)
 })
 
 test('page help can select only known facts and has no editing tool', { timeout: 12_000 }, async t => {
@@ -981,13 +964,13 @@ test('page help can select only known facts and has no editing tool', { timeout:
 test('plans, diagnoses, revises and reviews a chunked API transformation against frozen cases', async t => {
   const script = '({rows,state,done})=>{const n=(state??0)+rows.reduce((n,r)=>n+(r.amount==null?0:Number(r.amount)),0);return {state:n,records:done&&n?[{total:n}]:[]}}'
   const checks = [{ rows: [{amount:'2'},{amount:'3'}], expected:[{total:5}] }]
+  const invalid = tool('run_data_script',{script:'()=>({state:0,records:[]})',checks,cardinality:'aggregate-or-other'})
   const actions = [
     tool('plan_task',{steps:['核对接口字段','计算跨页合计']}),
-    tool('run_data_script',{script:'()=>({state:0,records:[]})',checks,cardinality:'aggregate-or-other'}),
-    tool('inspect_data',{dataset:'d1'}),
+    ...Array.from({ length: 6 }, () => [invalid, tool('inspect_data',{dataset:'d1'})]).flat(),
     tool('plan_task',{steps:['排查空值','按全局累计值完成汇总']}),
     tool('run_data_script',{script,checks,cardinality:'aggregate-or-other'}),
-    tool('complete_task',{candidate:'v2',checks:['分块和空值均已验证']}),
+    tool('complete_task',{candidate:'v7',checks:['分块和空值均已验证']}),
   ]
   const service = await startService(t, (_payload, turn) => actions[turn-1])
   const response = await service.run('generate-analysis',{specification:{stage:'process-data',design:'金额合计'},rows:[{amount:'9',name:'private-example'}, {amount:null}]})
@@ -998,7 +981,8 @@ test('plans, diagnoses, revises and reviews a chunked API transformation against
   const compatible = await executeSandbox(source,{rows:[{amount:'20'},{amount:'22'}]},new AbortController().signal,true,true)
   assert.deepEqual(compatible,{records:[{total:42}],conclusions:[]})
   const logs = await service.workflowLogs(1)
-  assert.equal(logs[0].rejected,1)
+  assert.equal(logs[0].rejected,6)
+  assert.ok(logs[0].turns > 12)
   assert.ok(service.turns.some(turn => JSON.stringify(turn.messages).includes('差异字段') || JSON.stringify(turn.messages).includes('预期 1 行')))
   assert.ok(service.turns.every(turn=>!JSON.stringify(turn.messages).includes('private-example')))
   const replay = await service.run('execute-analysis',{source,rows:[{amount:'20'},{amount:'22'},{amount:null}]})
@@ -1009,13 +993,17 @@ test('a processed conclusion reads both complete datasets and resolves reference
   const source = '({datasets})=>{const picks=datasets.map(d=>({dataset:d.id,row:d.rows.length}));return {title:"比较",sections:[{heading:"结果",layout:"table",columns:["来源","指标"],rows:datasets.map(d=>[d.name,String(d.rows.at(-1).value)])}],references:picks,tones:{"/sections/0/rows/1/1":"emphasis"}}}'
   const actions = [tool('plan_task',{steps:['核对两套口径']}),tool('run_conclusion',{script:source.replace('/rows/1/1','/rows/9/1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
   const service = await startService(t, (_payload,turn)=>actions[turn-1])
-  const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',rule:{},rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
+  const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',
+    rule:{logic:[name + '观察末项'], style:i ? ['强调末项'] : []}, rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
   const resp = await service.run('processed-conclusion',{title:'比较',design:'列出末项',datasets})
   assert.equal(resp.status,200)
   const report = await resp.json()
   assert.deepEqual(report.sections[0].rows,[['A','late-a'],['B','late-b']])
   assert.deepEqual(report.references,[{dataset:'d1',row:3},{dataset:'d2',row:3}])
-  assert.ok(!JSON.stringify(service.turns[0].messages).includes('late-a'))
+  assert.equal(report.tones['/sections/0/rows/1/1'], 'emphasis')
+  const manifest = JSON.parse(messageText(service.turns[0].messages.find(message => message.role === 'user')))
+  assert.deepEqual(manifest.datasets.map(d => d.rule), datasets.map(d => d.rule))
+  assert.ok(!JSON.stringify(manifest).includes('late-a'))
 })
 
 // Check a valid, partition-independent function that nevertheless pollutes the

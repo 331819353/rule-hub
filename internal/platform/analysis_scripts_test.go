@@ -37,7 +37,7 @@ func TestEveryDatasetRequiresItsOwnAuthor(t *testing.T) {
 		table := s.tables["inventory"]
 		sample := effectSample{table: table, name: dataset.Name, access: scope.MemberGrants["editor"][table.ID],
 			Result: engine.Result{Columns: []engine.Column{{FieldID: "quantity", Field: "quantity", Type: "integer"}}}}
-		plan, err := configureDatasetAuthor(cfg, dataset.DatasetID, "比较三个数据集", &sample)
+		plan, err := s.configureDatasetAuthor(t.Context(), cfg, dataset.DatasetID, "比较三个数据集", &sample)
 		if err != nil || !plan.isAnalysis() || jsonFingerprint(plan) != checked.datasets[i].PlanSHA256 {
 			t.Fatal(dataset.DatasetID, plan, err)
 		}

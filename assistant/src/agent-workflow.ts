@@ -69,7 +69,7 @@ export type Workflow<Parameters extends object, Result extends object> = {
   tools?: AgentTool<any>[]
   tasks?: readonly WorkflowTask[]
   planFirst?: boolean
-  turnLimit?: number
+  unlimitedRounds?: boolean
   feedback?: string
   onActivity?: (activity: WorkflowActivity) => void
   onFinished?: (outcome: { status: string; rejected: number }) => void
@@ -116,7 +116,7 @@ type Assignment = {
 
 export async function runWorkflow<Parameters extends object, Result extends object>(
   { agent: agentProfile, sessionId, workerSessionId, operation, requestId, systemPrompt, input, signal, model, streamFn, submit, tools = [], tasks = [],
-    planFirst = true, turnLimit = maxTurns, feedback, onActivity, onFinished }: Workflow<Parameters, Result>,
+    planFirst = true, unlimitedRounds = false, feedback, onActivity, onFinished }: Workflow<Parameters, Result>,
 ): Promise<Result> {
   let stage: Stage = planFirst ? 'planning' : 'executing'
   let turns = 0
@@ -138,8 +138,8 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   let failure = 'incomplete'
   const started = performance.now()
   const verification = submit.verification
-  // When optional review runs out of time or submissions, deliver the last
-  // checked candidate. A failed replacement can never become that candidate.
+  // Preserve the last checked candidate if advisory review is interrupted.
+  // A failed replacement can never become that candidate.
   const deliverAvailable = (reason: string) => {
     if (!submit.advisoryReview || !candidate) return false
     completed = candidate.result
@@ -360,7 +360,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       }
       if (stage === 'planning' && name !== plan.name) return block('请先调用 plan_task 制定执行步骤。')
       if (stage !== 'planning' && stage !== 'repairing' && name === plan.name) return block('计划已经记录，请继续执行。')
-      if (name === execute.name && submissions >= maxSubmissions) return block('候选提交次数已达上限。')
+      if (!unlimitedRounds && name === execute.name && submissions >= maxSubmissions) return block('候选提交次数已达上限。')
     },
     finishTurn: ({ message, toolResults }) => {
       toolErrors += toolResults.filter(result => result.isError).length
@@ -370,14 +370,14 @@ export async function runWorkflow<Parameters extends object, Result extends obje
         failure = providerRejected ? 'provider_rejected' : 'model_stopped'
         return { action: 'end' }
       }
-      if (submissions >= maxSubmissions) {
+      if (!unlimitedRounds && submissions >= maxSubmissions) {
         if (deliverAvailable('已达到候选提交次数上限')) return { action: 'end' }
         if (!candidate) {
           failure = 'validation_limit'
           return { action: 'end' }
         }
       }
-      if (turns >= turnLimit) {
+      if (!unlimitedRounds && turns >= maxTurns) {
         if (deliverAvailable('已达到复核轮次上限')) return { action: 'end' }
         failure = 'turn_limit'
         return { action: 'end' }

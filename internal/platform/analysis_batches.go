@@ -157,6 +157,7 @@ func (s *Server) repairReducedAnalysis(ctx context.Context, spec publishedRuleSc
 		contract = body{}
 	}
 	contract["stage"], contract["originalRecipe"], contract["diagnostic"] = "process-data", spec.Source, w.diagnostic
+	contract["previousScript"] = w.script
 	var candidate struct{ Source string }
 	rows := w.faultRows
 	if rows == nil {
@@ -183,6 +184,8 @@ func (s *Server) repairReducedAnalysis(ctx context.Context, spec publishedRuleSc
 // request-lifetime spool. Repairs replay that exact snapshot from the beginning;
 // partial outputs are discarded, including on a terminal or upstream failure.
 func (s *Server) completeReducedAnalysis(ctx context.Context, scan datasetScan, spec publishedRuleScript, name string, output serviceOutput, accepted ...*string) (body, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, datasetProcessingBudget)
+	defer cancel()
 	if spec.SHA256 != scriptDigest(spec.Source) {
 		return nil, 0, invalidPiOutput()
 	}
@@ -210,6 +213,7 @@ func (s *Server) completeReducedAnalysis(ctx context.Context, scan datasetScan, 
 		return nil, 0, err
 	}
 	source := spec.Source
+	failed := map[string]bool{}
 	for attempt := 0; ; attempt++ {
 		recipe, err := decodeRecipe(source)
 		if err != nil {
@@ -272,12 +276,14 @@ func (s *Server) completeReducedAnalysis(ctx context.Context, scan datasetScan, 
 		if !batchFault(err) {
 			return nil, 0, err
 		}
-		if attempt >= 1 {
-			return nil, 0, issue(422, "DATASET_PROCESSING_FAILED", w.diagnostic, "")
-		}
+		failed[scriptDigest(recipe.Script)] = true
 		source, err = s.repairReducedAnalysis(ctx, spec, w)
 		if err != nil {
 			return nil, 0, err
+		}
+		next, err := decodeRecipe(source)
+		if err != nil || failed[scriptDigest(next.Script)] {
+			return nil, 0, issue(422, "DATASET_PROCESSING_FAILED", w.diagnostic, "")
 		}
 	}
 }

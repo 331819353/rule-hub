@@ -84,34 +84,54 @@ func TestPreflightReturnsSameRuleDiagnosticsBeforeBusinessReads(t *testing.T) {
 	}
 }
 
-// TestRuleOptimizationCatalog checks the metadata sent to Pi for current and
-// legacy units, including a column the author may read but cannot calculate with.
-func TestRuleOptimizationCatalog(t *testing.T) {
+// Verify that group compilation waits until the data stage to resolve an
+// implicit operand, exposes only usable fields, and passes the binding to the author.
+func TestProcessingResolvesImplicitMetricUsingAuthorizedColumns(t *testing.T) {
 	s, scope, _ := preflightFixture(t)
 	table := s.tables["inventory"]
 	table.Fields[0].ColumnName = "STOCK_QTY"
 	table.Fields = append(table.Fields, engine.Field{ID: "cost", Alias: "cost", Type: "decimal"})
 	s.tables[table.ID] = table
 	scope.MemberGrants["editor"][table.ID] = grant{Usable: []string{"quantity"}, Readable: []string{"quantity", "cost"}}
-	rq := &request{tenant: &scope, account: session{user: "editor"}}
-	cfg := engine.Config{Name: "库存", DataScope: engine.Scope{TableID: table.ID}, Columns: []engine.ConfigColumn{
-		{FieldID: "quantity", Label: "库存数量", Visible: true}, {FieldID: "cost", Label: "成本", Visible: true}}}
-	for _, id := range []string{engine.LegacyDatasetID, "shop"} {
-		if id == "shop" {
-			cfg.Datasets = []engine.Dataset{{DatasetID: id, TableID: table.ID, SourceID: table.SourceID}}
+	pi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var input struct {
+			Columns []ruleFieldCandidate
+			Rules   []struct{ RuleID, Instruction, Polished string }
 		}
-		catalog, err := s.ruleOptimizationCatalog(rq, cfg)
-		fields := catalog.fields[id]
-		if err != nil || catalog.names[id] != table.Name || len(fields) != 1 ||
-			fields[0].ID != "quantity" || fields[0].Label != "库存数量" || fields[0].SourceName != "STOCK_QTY" {
-			t.Fatal(id, catalog, err)
+		if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+			t.Error(err)
 		}
-		result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{FieldBindings: []engine.RuleFieldBinding{
-			{DatasetID: id, FieldID: "cost", Term: "成本", Aggregation: "sum"},
-		}}}}
-		if catalog.acceptsBindings(result) {
-			t.Fatal("accepted a field outside the input grant")
+		if req.URL.Path != "/internal/v1/rules/bind-data-rules" || len(input.Columns) != 1 ||
+			input.Columns[0].ID != "quantity" || input.Columns[0].SourceName != "STOCK_QTY" ||
+			len(input.Rules) != 1 || input.Rules[0].Polished != "統計庫存量。" {
+			t.Errorf("unexpected data-stage contract: %+v", input)
 		}
+		_, _ = w.Write([]byte(`{"rules":[{"ruleId":"stock","bindings":[{"term":"库存量","fieldId":"quantity","aggregation":"sum"}]}]}`))
+	}))
+	defer pi.Close()
+	if err := s.ConfigurePiAgent(pi.URL, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := engine.Config{Name: "库存", DataScope: engine.Scope{TableID: table.ID},
+		Columns:         []engine.ConfigColumn{{FieldID: "quantity", Label: "库存数量", Visible: true}, {FieldID: "cost", Label: "成本", Visible: true}},
+		AgentLogicRules: []engine.AgentRule{{RuleID: "stock", Enabled: true, Instruction: "统计库存量"}}}
+	cfg.RuleOptimization = &engine.RuleOptimization{
+		DraftFingerprint: (ruleDrafts{cfg.AgentLogicRules, nil}).fingerprint(),
+		LogicCards:       []engine.RuleCard{{Title: "庫存", Instruction: "統計庫存量。", SourceRuleIDs: []string{"stock"}}},
+		StyleCards:       []engine.RuleCard{}, Changes: []string{}, Conflicts: []engine.RuleConflict{},
+	}
+	rq := &request{tenant: &scope, account: session{user: "editor"}, r: httptest.NewRequest("POST", "/", nil)}
+	raw, _ := json.Marshal(cfg)
+	preflight, err := s.preflightRuleDatasets(rq, raw)
+	if err != nil || len(preflight.datasets) != 1 {
+		t.Fatal(preflight, err)
+	}
+	plan := preflight.datasets[0].Plan
+	if len(plan.Group.Metrics) != 1 || plan.Group.Metrics[0].ID != "quantity" || len(plan.resolvedBindings) != 1 {
+		t.Fatal(plan)
+	}
+	if len(cfg.RuleOptimization.LogicCards[0].FieldBindings) != 0 {
+		t.Fatal("processing modified the saved polish")
 	}
 }
 

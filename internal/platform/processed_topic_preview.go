@@ -42,7 +42,7 @@ func (s *Server) topicDatasetArtifact(rq *request, started time.Time, topic topi
 		}
 		out.SourceRows = len(sample.Rows)
 		if v.RulePackage.script(ds.DatasetID) == nil {
-			if _, err := configureDatasetAuthor(cfg, ds.DatasetID, unitDesign, &sample); err != nil {
+			if _, err := s.configureDatasetAuthor(rq.r.Context(), cfg, ds.DatasetID, unitDesign, &sample); err != nil {
 				return out, err
 			}
 		}

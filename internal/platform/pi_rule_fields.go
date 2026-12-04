@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"slices"
 
 	"rulehub/internal/engine"
@@ -17,67 +18,128 @@ type ruleFieldCandidate struct {
 	SortKey    bool   `json:"sortKey,omitempty"`
 }
 
-type ruleFieldCatalog struct {
-	names  map[string]string
-	fields map[string][]ruleFieldCandidate
-}
-
-// ruleOptimizationCatalog uses the publication input grants and the same scope
-// ID as preview, including for older units which only have a dataScope.
-func (s *Server) ruleOptimizationCatalog(rq *request, cfg engine.Config) (ruleFieldCatalog, error) {
-	catalog := ruleFieldCatalog{names: map[string]string{}, fields: map[string][]ruleFieldCandidate{}}
-	grants := rq.userDataGrants()
-	for index, dataset := range sceneDatasets(cfg) {
-		if dataset.TableID == "" {
-			continue
-		}
-		binding, found := s.resolveTable(rq.tenant, dataset.TableID)
-		access, granted := grants[dataset.TableID]
-		if !found || binding.Disabled || !granted || access.Revoked {
-			return catalog, denied()
-		}
-		selected, _ := cfg.ForDataset(dataset.DatasetID)
-		columns, err := engine.ProjectColumns(selected, binding.Table, engine.Options{ReadableFieldIDs: ruleInputFields(access)})
-		if err != nil {
-			return catalog, err
-		}
-		scope := rulePreviewScope(cfg, dataset.DatasetID)
-		catalog.names[scope] = effectDatasetName(dataset, binding.Table.Name, index)
-		physical := map[string]string{}
-		for _, field := range binding.Table.Fields {
-			physical[field.ID] = field.ColumnName
-		}
-		fields := make([]ruleFieldCandidate, 0, len(columns))
-		for _, col := range columns {
-			f := ruleFieldCandidate{ID: col.FieldID, Field: col.Field, Type: col.Type, SortKey: slices.Contains(binding.Table.SortKeyFieldIDs, col.FieldID)}
-			if col.Label != col.Field {
-				f.Label = col.Label
-			}
-			if name := physical[col.FieldID]; name != col.Field && name != col.Label {
-				f.SourceName = name
-			}
-			fields = append(fields, f)
-		}
-		catalog.fields[scope] = fields
+// acceptsDatasetBinding checks field identity and type against the authorized projection.
+func acceptsDatasetBinding(fields []ruleFieldCandidate, binding engine.RuleFieldBinding) bool {
+	if binding.Aggregation == "rows" && binding.FieldID == "" {
+		return true
 	}
-	return catalog, nil
+	return slices.ContainsFunc(fields, func(f ruleFieldCandidate) bool {
+		return f.ID == binding.FieldID && binding.AcceptsType(f.Type)
+	})
 }
 
-// acceptsBindings verifies the model's references against the exact catalog
-// sent with this request, before a candidate can be returned to the editor.
-func (catalog ruleFieldCatalog) acceptsBindings(result engine.RuleOptimization) bool {
-	for _, card := range result.LogicCards {
-		for _, binding := range card.FieldBindings {
-			fields, found := catalog.fields[binding.DatasetID]
-			if found && binding.Aggregation == "rows" && binding.FieldID == "" {
-				continue
-			}
-			if !slices.ContainsFunc(fields, func(f ruleFieldCandidate) bool {
-				return f.ID == binding.FieldID && binding.AcceptsType(f.Type)
-			}) {
-				return false
+// datasetFieldCandidates describes only the authorized projection of one dataset.
+func datasetFieldCandidates(table engine.Table, columns []engine.Column) []ruleFieldCandidate {
+	physical := map[string]string{}
+	for _, field := range table.Fields {
+		physical[field.ID] = field.ColumnName
+	}
+	fields := make([]ruleFieldCandidate, 0, len(columns))
+	for _, col := range columns {
+		f := ruleFieldCandidate{ID: col.FieldID, Field: col.Field, Type: col.Type, SortKey: slices.Contains(table.SortKeyFieldIDs, col.FieldID)}
+		if col.Label != col.Field {
+			f.Label = col.Label
+		}
+		if name := physical[col.FieldID]; name != col.Field && name != col.Label {
+			f.SourceName = name
+		}
+		fields = append(fields, f)
+	}
+	return fields
+}
+
+// datasetRuleCompiler first uses explicit business rules and saved bindings.
+// Only an unresolved grouping needs Pi to interpret terms using authorized columns.
+func (s *Server) datasetRuleCompiler(ctx context.Context, cfg engine.Config, id, design string, columns []engine.Column,
+	table engine.Table, profile *budgetProfile) (*datasetExecutionPlan, error) {
+	scoped := scopedAuthorConfig(cfg, id)
+	plan, err := compileDatasetPlan(scoped, id, columns, table, profile)
+	if err == nil || s.piAgent == nil || asProblem(err).Details["reason"] != "INVALID_GROUP_RULE" {
+		return plan, err
+	}
+	scope := rulePreviewScope(cfg, id)
+	polish := publishedEffectRules(cfg)
+	rules := []engine.AgentRule{}
+	for _, rule := range scoped.AgentLogicRules {
+		if rule.Enabled && rule.AppliesToDataset(scope) {
+			if parts, _, _, _, _ := parseGroupText(rule.Instruction); parts != nil {
+				rules = append(rules, rule)
 			}
 		}
 	}
-	return true
+	if len(rules) == 0 {
+		return nil, err
+	}
+	inputRules := make([]body, 0, len(rules))
+	for _, rule := range rules {
+		input := body{"ruleId": rule.RuleID, "instruction": rule.Instruction}
+		for _, card := range polish.LogicCards {
+			if card.AppliesToDataset(scope) && slices.Contains(card.SourceRuleIDs, rule.RuleID) {
+				input["polished"] = card.Instruction
+				break
+			}
+		}
+		inputRules = append(inputRules, input)
+	}
+	fields := datasetFieldCandidates(table, columns)
+	input := body{"design": design, "columns": fields, "rules": inputRules, "implicitMetrics": implicitMetricTerms(rules)}
+	var resolved struct {
+		Rules []struct {
+			RuleID   string                    `json:"ruleId"`
+			Bindings []engine.RuleFieldBinding `json:"bindings"`
+		} `json:"rules"`
+	}
+	bindErr := s.piAgent.run(ctx, "bind-data-rules", input, &resolved, func() error {
+		opt := polish
+		opt.LogicCards = slices.Clone(polish.LogicCards)
+		if len(resolved.Rules) != len(rules) {
+			return invalidPiOutput()
+		}
+		seen := map[string]bool{}
+		bindings := []engine.RuleFieldBinding{}
+		for _, rule := range resolved.Rules {
+			if seen[rule.RuleID] || !slices.ContainsFunc(rules, func(draft engine.AgentRule) bool { return draft.RuleID == rule.RuleID }) {
+				return invalidPiOutput()
+			}
+			seen[rule.RuleID] = true
+			for i := range rule.Bindings {
+				rule.Bindings[i].DatasetID = scope
+			}
+			for i, card := range opt.LogicCards {
+				if !card.AppliesToDataset(scope) || !slices.Contains(card.SourceRuleIDs, rule.RuleID) {
+					continue
+				}
+				card.FieldBindings = append(slices.Clone(card.FieldBindings), rule.Bindings...)
+				opt.LogicCards[i] = card
+				bindings = append(bindings, rule.Bindings...)
+				break
+			}
+		}
+		for _, card := range opt.LogicCards {
+			for _, binding := range card.FieldBindings {
+				if binding.DatasetID == scope && !acceptsDatasetBinding(fields, binding) {
+					return invalidPiOutput()
+				}
+			}
+		}
+		if !engine.ValidateRuleOptimization(opt, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()...) {
+			return invalidPiOutput()
+		}
+		enriched := scoped
+		enriched.RuleOptimization = &opt
+		candidate, compileErr := compileDatasetPlan(enriched, id, columns, table, profile)
+		if compileErr != nil || candidate == nil {
+			return invalidPiOutput()
+		}
+		candidate.resolvedBindings = bindings
+		plan = candidate
+		return nil
+	})
+	if bindErr != nil {
+		if ctx.Err() != nil || !recoverablePiFailure(bindErr) {
+			return nil, bindErr
+		}
+		return nil, err
+	}
+	return plan, nil
 }

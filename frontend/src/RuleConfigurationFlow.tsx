@@ -50,23 +50,33 @@ function polishScope(revision: number, rules: string): PolishScope {
   return { revision, rules }
 }
 
-function RuleSteps({ cards, datasetNames, drafts }: {
-  cards: RuleCard[]
-  datasetNames: Map<string, string>
-  drafts: Map<string, RuleDatasetScope>
-}) {
-  // A card that states a narrower scope than its source drafts was inferred from
-  // the dataset fields, so the reader is told which scope is up for review.
-  const inferred = (card: RuleCard) => {
-    const source = drafts.get(card.sourceRuleIds[0])
-    if (!source) return false
-    const key = (scope: RuleDatasetScope) => JSON.stringify([[...boundDatasetIds(scope)].sort(), [...scope.excludedDatasetIds ?? []].sort()])
-    return key(card) !== key(source)
-  }
+// Show the exact scope validated by the platform beside each instruction.
+function RuleSteps({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: Map<string, string> }) {
   return <ol className="rule-flow-steps">{cards.map((card, index) => <li key={index}>
     <div className="rule-flow-text">{card.instruction}</div>
-    <small>{describeDatasetScope(card, datasetNames)}{inferred(card) && <Badge tone="warning">按字段推断</Badge>}</small>
+    <small>{describeDatasetScope(card, datasetNames)}</small>
   </li>)}</ol>
+}
+
+// Explain which rules drive each dataset's processing and the combined conclusion.
+function ConclusionRuleScopes({ optimization, datasets, datasetNames }: {
+  optimization: Optimization; datasets: SceneDataset[]; datasetNames: Map<string, string>
+}) {
+  return <details className="rule-flow-disclosure spaced">
+    <summary>各数据集的加工规则与结论样式</summary>
+    {datasets.map(({ datasetId }) => {
+      const logic = optimization.logicCards.filter(card => appliesToDataset(card, datasetId))
+      const style = optimization.styleCards.filter(card => appliesToDataset(card, datasetId))
+      return <section key={datasetId} className="spaced">
+        <h4>{datasetNames.get(datasetId) ?? datasetId}</h4>
+        {([['逻辑规则', logic], ['样式规则', style]] as const).map(([label, cards]) => cards.length > 0 &&
+          <div key={label}><strong>{label}</strong>
+            <ol>{cards.map((rule, index) => <li key={index}>{rule.instruction}</li>)}</ol>
+          </div>)}
+        {!logic.length && !style.length && <p className="muted">此数据集没有适用的草稿规则。</p>}
+      </section>
+    })}
+  </details>
 }
 
 function copyRuleDrafts(source: JsonObject, target: JsonObject) {
@@ -199,7 +209,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     const scope = rule as RuleDatasetScope
     return [...boundDatasetIds(scope), ...scope.excludedDatasetIds ?? []].some(id => !datasetNames.has(id))
   })
-  const draftScopes = new Map([...drafts.logic, ...drafts.style].map(rule => [textValue(rule.ruleId), rule as RuleDatasetScope]))
   const draftLabels = new Map([
     ...rulesInPriorityOrder(drafts.logic).map((rule, i) => [textValue(rule.ruleId), '逻辑草稿 ' + (i + 1)] as const),
     ...rulesInPriorityOrder(drafts.style).map((rule, i) => [textValue(rule.ruleId), '样式草稿 ' + (i + 1)] as const),
@@ -240,7 +249,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     activePolish.current?.abort()
     const controller = activePolish.current = new AbortController()
     const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
-    const body = { draftRevision: revision, drafts: ruleDrafts(before), prepareData: true }
+    const body = { draftRevision: revision, drafts: ruleDrafts(before) }
     const sent = polishScope(revision, JSON.stringify(body.drafts))
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
@@ -342,7 +351,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       {actions}
     </>}>
       {!readOnly && <details><summary>排序、分组与公式写法</summary><ul>
-        <li>直接写想看的指标，例如「按品类统计成交额和购买人数」。保存后，助手会结合分析单元的设计和数据确定统计口径，并在润色结果中说明。</li>
+        <li>直接写想看的指标，例如「按品类统计成交额和购买人数」。效果预览会根据可用数据确定字段和统计口径。</li>
         <li>多字段排序可写「按金额降序，再按区域升序，只取前 10 条」。自定义顺序可写「按状态自定义顺序 [高、中、低] 排序」。</li>
         <li>「按区域、种类分组，统计金额合计与平均值，含各级小计和总计」会输出明细和汇总。仅需总计可写「统计全表的金额合计」。</li>
         <li>可写「按品类分组，统计客户去重计数、金额中位数、单价按销量加权平均」。跨源合计时，在分组规则前加「跨数据集」，并选择参与的数据集。</li>
@@ -366,8 +375,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {settled?.status === 'error' && !optimization && <PreviewProcessingNotice error={settled.error}
           fallback="本次润色暂未生成，当前规则草稿已保留。" />}
         {optimization ? <>
-          {optimization.summary?.trim() ? <RuleSummary text={optimization.summary} />
-            : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} drafts={draftScopes} />}
+          {optimization.summary?.trim() ? <>
+            <RuleSummary text={optimization.summary} />
+            {!!steps.length && <details className="rule-flow-disclosure">
+              <summary>查看规则适用范围</summary>
+              <RuleSteps cards={steps} datasetNames={datasetNames} />
+            </details>}
+          </> : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验建议（{optimization.validationNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
@@ -400,6 +414,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               <Button aria-pressed={previewView === 'conclusions'} onClick={() => setPreviewView('conclusions')}>结论</Button>
             </nav>
           </div>
+          {previewView === 'conclusions' && optimization && datasets.length > 0 &&
+            <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
           {!canPreview ? <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>
             : !datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
             : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
@@ -419,7 +435,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                     onStaleOptimization={refreshStaleOptimization} enqueue={enqueuePreview} />}
               </section>
             })}
-              {conflictedRules.length === 0 && datasets.every(dataset => dataset.tableId) &&
+              {optimization && conflictedRules.length === 0 && datasets.every(dataset => dataset.tableId) &&
                 <UnitRuleConclusion path={path} csrf={csrf} input={previewInput} active={previewView === 'conclusions'}
                   enqueue={enqueuePreview} />}
             </div>}

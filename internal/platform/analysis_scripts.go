@@ -61,13 +61,14 @@ func authoredDatasetPlan(id string, compiled *datasetExecutionPlan, visible []en
 	if compiled != nil {
 		p.Steps, p.Sort, p.Limit = compiled.Steps, compiled.Sort, compiled.Limit
 		p.Calculations, p.Group, p.GroupCalculations = compiled.Calculations, compiled.Group, compiled.GroupCalculations
+		p.resolvedBindings = compiled.resolvedBindings
 	}
 	return p, nil
 }
 
 // configureDatasetAuthor builds one script request using only this source's
 // readable and usable columns. Drafts and unversioned topic previews share it.
-func configureDatasetAuthor(cfg engine.Config, id, design string, sample *effectSample) (*datasetExecutionPlan, error) {
+func (s *Server) configureDatasetAuthor(ctx context.Context, cfg engine.Config, id, design string, sample *effectSample) (*datasetExecutionPlan, error) {
 	selected, ok := cfg.ForDataset(id)
 	if !ok {
 		return nil, invalid("数据集不可用", "/datasetId")
@@ -77,7 +78,7 @@ func configureDatasetAuthor(cfg engine.Config, id, design string, sample *effect
 	if err != nil {
 		return nil, err
 	}
-	compiled, err := compileDatasetPlan(scopedAuthorConfig(cfg, id), id, visible, sample.table, sample.budget)
+	compiled, err := s.datasetRuleCompiler(ctx, cfg, id, design, visible, sample.table, sample.budget)
 	if err != nil {
 		return nil, err
 	}
@@ -141,10 +142,11 @@ func analysisSpecification(cfg engine.Config, design string, sample effectSample
 			columns = append(columns, c)
 		}
 	}
-	var bindings []engine.RuleFieldBinding
+	bindings := slices.Clone(plan.resolvedBindings)
 	for _, card := range logicCards {
 		for _, b := range card.FieldBindings {
-			if b.DatasetID == scope && slices.ContainsFunc(columns, func(c engine.Column) bool { return c.FieldID == b.FieldID }) {
+			visible := b.Aggregation == "rows" || slices.ContainsFunc(columns, func(c engine.Column) bool { return c.FieldID == b.FieldID })
+			if b.DatasetID == scope && visible && !slices.Contains(bindings, b) {
 				bindings = append(bindings, b)
 			}
 		}

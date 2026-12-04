@@ -847,6 +847,24 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	}
 	var checked rulePreflight
 	if kind == ruleConfigurations {
+		// Group preflight may ask Pi to resolve business terms. Release the write
+		// lock first; the publish path rechecks the snapshot after script trials.
+		if s.piAgent != nil {
+			cfg, err := engine.DecodeConfig(publishedConfig)
+			if err != nil {
+				return nil, 0, err
+			}
+			_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(sceneDatasets(cfg))) + 5*time.Second))
+			if err := rq.tx.Commit(rq.r.Context()); err != nil {
+				return nil, 0, err
+			}
+			tx, err := s.store.db.Begin(rq.r.Context())
+			if err != nil {
+				return nil, 0, err
+			}
+			defer tx.Rollback(rq.r.Context())
+			rq.tx = tx
+		}
 		var err error
 		checked, err = s.preflightRuleDatasets(rq, publishedConfig)
 		if err != nil {

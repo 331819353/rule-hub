@@ -2,8 +2,8 @@ package platform
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"rulehub/internal/engine"
@@ -27,13 +27,8 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 	scopeID := rulePreviewScope(cfg, input.DatasetID)
 	var rule body
 	if input.Optimization != nil {
-		if !currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
-			p := invalid("润色结果与当前草稿或数据集范围不匹配", "/optimization")
-			p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
-			return ruleEffectResult{}, p
-		}
-		if input.Optimization.HasConflictForDataset(scopeID, input.Drafts.Logic, input.Drafts.Style) {
-			return ruleEffectResult{}, invalid("请先处理适用于该数据集的冲突", "/optimization")
+		if err := validatePreviewRuleScopes(cfg, input, []string{scopeID}); err != nil {
+			return ruleEffectResult{}, err
 		}
 		rule = effectRule(*input.Optimization, scopeID)
 	} else {
@@ -51,7 +46,7 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 	}
 	datasets := []engine.Dataset{{TableID: binding.Table.ID}}
 	scope := s.previewGrantScope(rq, datasets)
-	slot := s.processedSlot(rq, time.Now(), "rule-sample", rq.account.user, kind, scene.Code, scene.Config, input, rulePreviewSampleSize, scope)
+	slot := s.processedSlot(rq, time.Now(), "rule-sample-v2", rq.account.user, kind, scene.Code, scene.Config, input, rulePreviewSampleSize, scope)
 	computed := false
 	cached, status, err := reuseProcessed(rq.r.Context(), slot, func() (cachedRuleSample, error) {
 		computed = true
@@ -100,6 +95,22 @@ func (s *Server) cachedSceneDataset(rq *request, kind string, scene *object, cfg
 	return value, nil
 }
 
+// validatePreviewRuleScopes checks the rule snapshot and all requested scopes before source reads.
+func validatePreviewRuleScopes(cfg engine.Config, input ruleAgentInput, scopes []string) error {
+	opt := input.Optimization
+	if !currentRuleOptimization(*opt, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
+		p := invalid("润色结果与当前草稿或数据集范围不匹配", "/optimization")
+		p.Details = body{"reason": "STALE_RULE_OPTIMIZATION"}
+		return p
+	}
+	if slices.ContainsFunc(scopes, func(scope string) bool {
+		return opt.HasConflictForDataset(scope, input.Drafts.Logic, input.Drafts.Style)
+	}) {
+		return invalid("请先处理适用于该数据集的冲突", "/optimization")
+	}
+	return nil
+}
+
 // previewGrantScope captures live field and row grants, table registrations and
 // source settings for the datasets whose results enter this preview. A change
 // to any contributor invalidates the result, even after the writer has started.
@@ -128,80 +139,46 @@ func (s *Server) nextPreviewDataset(rq *request, kind string, scene *object, cfg
 	return s.cachedSceneDataset(&part, kind, scene, cfg, input)
 }
 
-// preparePolishedDatasets runs the editor's data stage after the field-aware
-// polish. Expose individual failures in progress; the corresponding data card
-// reports its diagnostic while the valid polish remains available for editing.
-func (s *Server) preparePolishedDatasets(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput, polish *engine.RuleOptimization) error {
-	input.PrepareData = false
-	input.Optimization = polish
-	originalScope := s.previewGrantScope(rq, sceneDatasets(cfg))
-	report := func(message string) error {
-		if rq.previewStream == nil {
-			return nil
-		}
-		return rq.previewStream.sendPiActivity(piActivity{Stage: "executing", Message: message})
-	}
-	for i, ds := range sceneDatasets(cfg) {
-		scope := rulePreviewScope(cfg, ds.DatasetID)
-		if polish.HasConflictForDataset(scope, input.Drafts.Logic, input.Drafts.Style) {
-			continue
-		}
-		input.DatasetID = ds.DatasetID
-		binding, _ := s.resolveTable(rq.tenant, ds.TableID)
-		name := effectDatasetName(ds, binding.Table.Name, i)
-		if err := report(fmt.Sprintf("正在加工第 %d 个数据集「%s」。", i+1, name)); err != nil {
-			return err
-		}
-		value, err := s.nextPreviewDataset(rq, kind, scene, cfg, input)
-		message := "已完成「" + name + "」的数据加工。"
-		if err != nil {
-			p := asProblem(err)
-			if rq.r.Context().Err() != nil || p.Status == 403 || p.Status == 404 || p.Status == 409 {
-				return err
-			}
-			message = "「" + name + "」暂未完成加工：" + p.Message
-		} else if value.Fallback != nil {
-			message = "「" + name + "」：" + value.Fallback.Message
-		}
-		if err := report(message); err != nil {
-			return err
-		}
-	}
-	if err := s.recheckAgentScene(rq, kind, scene); err != nil {
-		return err
-	}
-	if originalScope != s.previewGrantScope(rq, sceneDatasets(cfg)) {
-		return denied()
-	}
-	return nil
-}
-
 // previewUnitConclusion uses the same cached dataset projections as the editor's
 // data tab. Each cache miss gets a short transaction and its own sequential scan.
 func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	if input.DatasetID != "" {
 		return nil, 0, invalid("单元结论使用本单元配置的数据集", "/datasetId")
 	}
+	if input.Optimization == nil || input.SampleOnly {
+		return nil, 0, invalid("生成结论前请先润色规则并加工数据", "/optimization")
+	}
+	if err := validatePreviewRuleScopes(cfg, input, cfg.RuleDatasetIDs()); err != nil {
+		return nil, 0, err
+	}
+	datasets := sceneDatasets(cfg)
+	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
+	design := rulePreviewAnalysis(cfg, scene.Config)
+	// Prepare each dataset's ordered logic and style before processing any of its rows.
+	inputs := make([]conclusionDatasetInput, len(datasets))
+	for i, ds := range datasets {
+		binding, _ := s.resolveTable(rq.tenant, ds.TableID)
+		inputs[i] = reportDataset(cfg, scene.Code, cfg.Name, design, ds.DatasetID, effectDatasetName(ds, binding.Table.Name, i))
+	}
 	ctx := rq.r.Context()
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(sceneDatasets(cfg)))))
-	originalScope := s.previewGrantScope(rq, sceneDatasets(cfg))
-	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
-	design := rulePreviewAnalysis(cfg, scene.Config)
-	inputs := []conclusionDatasetInput{}
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(datasets))))
+	originalScope := s.previewGrantScope(rq, datasets)
 	joint := map[string]*combinedGroup{}
-	for _, ds := range sceneDatasets(cfg) {
+	for i, ds := range datasets {
 		input.DatasetID = ds.DatasetID
 		value, err := s.nextPreviewDataset(rq, kind, scene, cfg, input)
 		if err != nil {
 			return nil, 0, err
 		}
-		binding, _ := s.resolveTable(rq.tenant, ds.TableID)
-		d := reportDataset(cfg, scene.Code, cfg.Name, design, ds.DatasetID, effectDatasetName(ds, binding.Table.Name, len(inputs)))
+		d := &inputs[i]
 		if value.Fallback != nil {
 			return body{"unitConclusion": nil, "fallback": value.Fallback}, 200, nil
+		}
+		if value.SampleKind != "processed" && value.SampleKind != "grouped" {
+			return nil, 0, invalid("生成结论前请先完成数据加工", "/optimization")
 		}
 		rows, err := json.Marshal(value.Sample)
 		if err != nil {
@@ -215,10 +192,9 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 		for _, row := range sample.Rows {
 			d.Rows = append(d.Rows, row.Data)
 		}
-		if err := value.contribution.collect(joint, d, len(inputs)); err != nil {
+		if err := value.contribution.collect(joint, *d, i); err != nil {
 			return nil, 0, err
 		}
-		inputs = append(inputs, d)
 	}
 	inputs = appendJointResults(inputs, joint)
 	report, err := s.synthesizeProcessed(ctx, cfg.Name, design, inputs)
@@ -228,7 +204,7 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 	if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 		return nil, 0, err
 	}
-	if originalScope != s.previewGrantScope(rq, sceneDatasets(cfg)) {
+	if originalScope != s.previewGrantScope(rq, datasets) {
 		return nil, 0, denied()
 	}
 	return body{"unitConclusion": report}, 200, nil

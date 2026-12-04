@@ -88,18 +88,19 @@ func (p *nativePlan) UnmarshalJSON(raw []byte) error {
 }
 
 type datasetExecutionPlan struct {
-	DatasetID         string              `json:"datasetId"`
-	Contract          string              `json:"contract"`
-	Steps             []executionStep     `json:"steps"`
-	Sort              []sortStep          `json:"sort,omitempty"`
-	Limit             int                 `json:"limit,omitempty"`
-	Calculations      []calculation       `json:"calculations,omitempty"`
-	GroupCalculations []calculation       `json:"groupCalculations,omitempty"`
-	Group             *groupPlan          `json:"group,omitempty"`
-	Fields            []planField         `json:"fields"`
-	Native            *nativePlan         `json:"structured,omitempty"`
-	PhysicalInputs    []string            `json:"physicalInputs,omitempty"`
-	Budget            *budgetPresentation `json:"budgetPresentation,omitempty"`
+	DatasetID         string                    `json:"datasetId"`
+	Contract          string                    `json:"contract"`
+	Steps             []executionStep           `json:"steps"`
+	Sort              []sortStep                `json:"sort,omitempty"`
+	Limit             int                       `json:"limit,omitempty"`
+	Calculations      []calculation             `json:"calculations,omitempty"`
+	GroupCalculations []calculation             `json:"groupCalculations,omitempty"`
+	Group             *groupPlan                `json:"group,omitempty"`
+	resolvedBindings  []engine.RuleFieldBinding // Carried into the authoring contract after projection checks.
+	Fields            []planField               `json:"fields"`
+	Native            *nativePlan               `json:"structured,omitempty"`
+	PhysicalInputs    []string                  `json:"physicalInputs,omitempty"`
+	Budget            *budgetPresentation       `json:"budgetPresentation,omitempty"`
 	// Gaps lists capabilities this plan requested but could not evaluate. They
 	// never block a release; they are recorded for maintainers instead.
 	Gaps []capabilityGap `json:"capabilityGaps,omitempty"`

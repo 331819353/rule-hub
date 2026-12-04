@@ -2,25 +2,25 @@ import { arr, compile, int, obj, opt, str, type Static } from '@earendil-works/p
 import { CandidateValidationError } from './agent-workflow.js'
 
 const sourceRuleIds = arr(str(), { minItems: 1 })
-const fieldBinding = obj({
-  datasetId: str(), term: str({ description: '草稿中的业务名称，保留原词，不含单独写出的合计等运算符' }),
-  fieldId: opt(str({ description: '从该数据集 datasetFields 中复制完整的 fieldId；按行计数时省略' })),
-  aggregation: opt(str({ description: '单独点名指标时采用的口径：sum、avg、min、max、median、distinct、count 或 rows（每行一笔）；分组维度省略' })),
-})
-// A card may state the datasets it inferred from the available fields. The
-// platform keeps it only when it narrows the scope of the source drafts.
-const card = obj({
-  title: str(), instruction: str(), sourceRuleIds,
-  datasetIds: opt(arr(str(), { description: '按字段推断出的适用数据集，仅可收窄来源草稿的范围' })),
-  excludedDatasetIds: opt(arr(str(), { description: '按字段推断出的排除数据集，仅可收窄来源草稿的范围' })),
-  fieldBindings: opt(arr(fieldBinding, { maxItems: 128, description: '统计规则在各适用数据集内核实的业务词与字段，仅供执行使用' })),
+const card = obj({ title: str(), instruction: str(), sourceRuleIds: arr(str(), { minItems: 1, maxItems: 1 }) })
+
+// Data processing resolves business terms against the authorized columns of one dataset.
+export const dataRuleBindingsParameters = obj({
+  rules: arr(obj({
+    ruleId: str(),
+    bindings: arr(obj({
+      term: str({ description: '从原规则复制需要解析的业务词' }),
+      fieldId: opt(str({ description: '授权列的完整 fieldId，按行计数时省略' })),
+      aggregation: opt(str({ description: 'sum、avg、min、max、median、distinct、count 或 rows；维度省略' })),
+    }), { maxItems: 128 }),
+  })),
 })
 export const optimizationParameters = obj({
   summary: arr(str(), { description: '按执行顺序排列的纯文本段落，可为空数组' }),
   logicCards: arr(card),
   styleCards: arr(card),
   changes: arr(str(), { maxItems: 40 }),
-  conflicts: arr(obj({ sourceRuleIds, message: str({ description: '用业务用语说明缺少的数据或需要选择的统计口径' }) })),
+  conflicts: arr(obj({ sourceRuleIds, message: str({ description: '说明草稿文字中的矛盾或缺少的业务条件' }) })),
 })
 
 export const previewParameters = obj({
@@ -35,16 +35,14 @@ type RuleDraft = {
   enabled: boolean
   name?: string
   instruction: string
-  datasetId?: string
   datasetIds?: string[]
   excludedDatasetIds?: string[]
 }
 
-type CardInference = { datasetIds?: string[]; excludedDatasetIds?: string[] }
 type RuleCard = Static<typeof card>
 type RuleGroup = 'logicCards' | 'styleCards'
-type DraftSource = { group: RuleGroup; scope: string; draft: RuleDraft; order: number }
-type FieldCatalog = Record<string, { fieldId: string; type: string; field?: string; sourceName?: string }[]>
+type DraftSource = { group: RuleGroup; draft: RuleDraft; order: number }
+type DataRuleBinding = Static<typeof dataRuleBindingsParameters>['rules'][number]['bindings'][number]
 
 const optimizationShape = compile(optimizationParameters)
 const previewShape = compile(previewParameters)
@@ -53,78 +51,41 @@ function fits(text: string, maxBytes: number) {
   return text.trim().length > 0 && Buffer.byteLength(text) <= maxBytes
 }
 
-function scopeKey(rule: RuleDraft) {
-  const bound = rule.datasetIds?.length ? rule.datasetIds : rule.datasetId ? [rule.datasetId] : []
-  return JSON.stringify([[...bound].sort(), [...(rule.excludedDatasetIds ?? [])].sort()])
+/** Rules with disjoint scopes can execute independently. */
+function hasSharedScope(sources: readonly RuleDraft[], datasetIds: readonly string[]) {
+  return sources.length < 2 || !datasetIds.length || datasetIds.some(id => sources.every(rule =>
+    (!rule.datasetIds?.length || rule.datasetIds.includes(id)) && !rule.excludedDatasetIds?.includes(id)))
 }
 
-function boundIDs(scope: RuleDraft | CardInference) {
-  const ids = scope.datasetIds ?? []
-  return ids.length ? ids : 'datasetId' in scope && scope.datasetId ? [scope.datasetId] : []
-}
-
-// Unbound cards apply to all datasets except their explicit exclusions.
-function appliesTo(scope: RuleDraft | CardInference, id: string) {
-  const bound = boundIDs(scope)
-  return (!bound.length || bound.includes(id)) && !scope.excludedDatasetIds?.includes(id)
-}
-
-// Keep only unambiguous bindings within the authorized catalog and the source's
-// effective scope. The rest of the card can still be reviewed and delivered.
-function checkedBindings(item: RuleCard, source: RuleDraft, catalog: FieldCatalog, group: RuleGroup, suggest: (note: string) => void) {
-  const bindings = new Map<string, Static<typeof fieldBinding> | null>()
-  for (const binding of item.fieldBindings ?? []) {
-    const { datasetId, fieldId, term, aggregation } = binding
-    const key = JSON.stringify([datasetId, term.trim().toLowerCase()])
-    const allowed = appliesTo(item, datasetId) && appliesTo(source, datasetId)
-    const fields = Object.hasOwn(catalog, datasetId) ? catalog[datasetId] : undefined
-    const rowCount = aggregation === 'rows' && !fieldId
-    const column = fieldId ? fields?.find(f => f.fieldId === fieldId) : undefined
-    if (group !== 'logicCards' || !allowed || !fields || (!rowCount && !column?.type) || column?.type === 'stringList' || !fits(term, 400)) {
-      suggest(`已略过「${term}」在 ${datasetId} 的字段绑定。请用适用逻辑卡片所属数据集中的完整 fieldId 核对。`)
-      continue
-    }
-    if (!rowCount && aggregation !== undefined && !(['distinct', 'count'].includes(aggregation) ||
-      (['sum', 'avg', 'min', 'max', 'median'].includes(aggregation) && (column?.type === 'integer' || column?.type === 'decimal')))) {
-      suggest(`已略过「${term}」在 ${datasetId} 的统计绑定。请依据字段类型核对 aggregation，分组维度可省略运算。`)
-      continue
-    }
-    if (!bindings.has(key)) {
-      bindings.set(key, binding)
-    } else {
-      const prior = bindings.get(key)
-      if (prior?.fieldId !== fieldId || prior?.aggregation !== aggregation) {
-        bindings.set(key, null)
-        suggest(`「${term}」在 ${datasetId} 有多种字段或运算绑定，已略过这些绑定。请核对统计口径。`)
+/** Checks candidate bindings and returns one independent set of bindings per source rule. */
+export function validateDataRuleBindings(
+  input: { rules: { ruleId: string }[]; columns: { fieldId: string; type: string }[] },
+  candidate: Static<typeof dataRuleBindingsParameters>,
+) {
+  const remaining = new Set(input.rules.map(rule => rule.ruleId))
+  const columns = new Map(input.columns.map(col => [col.fieldId, col.type]))
+  for (const { ruleId, bindings } of candidate.rules) {
+    if (!remaining.delete(ruleId)) throw new Error('请为每条输入规则分别提交字段对应关系。')
+    const terms = new Set<string>()
+    for (const binding of bindings) {
+      const term = binding.term.trim().toLowerCase()
+      if (!fits(term, 400) || terms.has(term) || !allowedDataRuleBinding(binding, columns)) {
+        throw new Error(`请核对规则 ${ruleId} 中「${term}」的字段、统计方式和重复对应关系。`)
       }
+      terms.add(term)
     }
   }
-  return [...bindings.values()].filter(binding => binding !== null)
+  if (remaining.size) throw new Error('请提交每条输入规则；没有可确定的对应关系时使用空数组。')
+  return candidate
 }
 
-// Flag likely implementation questions for review while preserving the agent's
-// actual business questions, including legitimate uses of technical vocabulary.
-const technicalConflict = /字段|欄位|栏位|列名|表名|数据库列|資料庫列|field[_ ]?(?:id|name|mapping)|\bcolumns?\b|\bschema\b/i
-const asksForField = /(?:(?:请|請|需要?|须|須|待)(?:[^。！？\n]{0,18})(?:提供|指定|明确|明確|补充|補充|确认|確認|填写|填寫)|(?:提供|指定|补充|補充)(?:具体|具體|实际|實際|对应|對應)?)[^。！？\n]{0,24}(?:字段名|欄位名|栏位名|列名|field[_ ]?id)/i
-const fieldRepair = '建议结合可用字段和分析设计核对口径。能确定的对应关系可写入执行卡片，缺少的数据可用业务名称说明。有多种合理口径时，可列出具体选项，例如“销售额按下单金额还是实收金额？”'
-
-// Match the platform's effective-scope check, including exclusions-only
-// proposals. Omitting the proposal lets Go inherit the original scope.
-function checkInferredScope(item: RuleCard, source: RuleDraft, known: Set<string>, suggest: (note: string) => void) {
-  const bound = boundIDs(item)
-  const excluded = item.excludedDatasetIds ?? []
-  if (!bound.length && !excluded.length) return
-  const unknown = [...bound, ...excluded].some(id => !known.has(id))
-  const widened = bound.some(id => !appliesTo(source, id)) ||
-    [...known].some(id => appliesTo(item, id) && !appliesTo(source, id))
-  if (unknown || widened) {
-    suggest(`推断范围${unknown ? '包含不存在的数据集' : '超出了来源草稿'}，已沿用草稿范围。请核对适用数据集。`)
-    delete item.datasetIds
-    delete item.excludedDatasetIds
-  } else {
-    if (item.datasetIds) item.datasetIds = [...new Set(bound)]
-    if (item.excludedDatasetIds) item.excludedDatasetIds = [...new Set(excluded)]
-  }
+/** A numeric aggregation needs a numeric column; a row count has no column. */
+function allowedDataRuleBinding({ fieldId, aggregation }: DataRuleBinding, columns: ReadonlyMap<string, string>) {
+  if (aggregation === 'rows') return !fieldId
+  const type = fieldId && columns.get(fieldId)
+  if (!type || type === 'stringList') return false
+  if (aggregation === undefined || aggregation === 'distinct' || aggregation === 'count') return true
+  return (type === 'integer' || type === 'decimal') && ['sum', 'avg', 'min', 'max', 'median'].includes(aggregation)
 }
 
 function ruleIDList(ids: string[]) {
@@ -140,7 +101,7 @@ function draftTitle({ group, draft }: DraftSource) {
 }
 
 // Collect review suggestions across the whole submission. Only traceable cards
-// and catalog-checked bindings enter the executable result.
+// enter the executable result.
 export function validateRuleOptimization(input: Record<string, unknown>, result: unknown) {
   if (!optimizationShape.check(result)) {
     throw new CandidateValidationError('optimization_shape', '请按提交格式提供 summary、logicCards、styleCards、changes 和 conflicts 数组，并检查每项字段。')
@@ -152,11 +113,6 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
     const chars = [...note]
     notes.add(chars.length > 480 ? chars.slice(0, 479).join('') + '…' : note)
   }
-  const prose = [...result.summary, ...result.changes, ...result.logicCards.flatMap(c => [c.title, c.instruction]),
-    ...result.styleCards.flatMap(c => [c.title, c.instruction])]
-  if (prose.some(line => asksForField.test(line))) {
-    suggest(fieldRepair)
-  }
   // Omit optional text that cannot be stored intact. In particular, never
   // truncate a rule mid-condition just to fit a display limit.
   const summary = Buffer.byteLength(submittedSummary) <= 12_000 ? submittedSummary : ''
@@ -164,15 +120,11 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
   const changes = result.changes.filter(change => fits(change, 2_000))
   if (changes.length !== result.changes.length) suggest('已略过空白或超过 2000 字节的优化记录。请简述主要修改。')
   const { logic, style } = input.drafts as { logic: RuleDraft[]; style: RuleDraft[] }
-  const known = new Set((input.datasetIds as string[] | undefined) ?? [])
-  const catalog = (input.datasetFields ?? {}) as FieldCatalog
-  const technicalNames = new Set(Object.values(catalog).flatMap(cols => (cols ?? []).flatMap(c =>
-    [c.field, c.sourceName, c.fieldId].filter((name): name is string => !!name && /_|[a-z][A-Z]/.test(name)))))
-  const implicitMetrics = (input.implicitMetrics ?? {}) as Record<string, string[]>
+  const datasetIds = Object.keys(input.datasets ?? {})
   const drafts = new Map<string, DraftSource>()
   for (const [group, rules] of [['logicCards', logic], ['styleCards', style]] as const) {
     for (const [order, draft] of rules.entries()) {
-      if (draft.enabled) drafts.set(draft.ruleId, { group, scope: scopeKey(draft), draft, order })
+      if (draft.enabled) drafts.set(draft.ruleId, { group, draft, order })
     }
   }
   const uncovered = new Set(drafts.keys())
@@ -182,8 +134,8 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
       const field = `${group === 'logicCards' ? '逻辑' : '样式'}卡片 ${index + 1}`
       const item = { ...submitted, sourceRuleIds: [...new Set(submitted.sourceRuleIds)] }
       const source = drafts.get(item.sourceRuleIds[0])
-      if (!source || item.sourceRuleIds.some(id => drafts.get(id)?.group !== group || drafts.get(id)?.scope !== source.scope)) {
-        suggest(`${field} 已略过。请核对来源 ${ruleIDList(item.sourceRuleIds)}，只合并同组且作用范围相同的已启用草稿。`)
+      if (!source || source.group !== group) {
+        suggest(`${field} 已略过。请核对来源 ${ruleIDList(item.sourceRuleIds)}，只引用同组的一条已启用草稿。`)
         continue
       }
       if (!fits(item.instruction, 8_000)) {
@@ -194,9 +146,6 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
         item.title = draftTitle(source)
         suggest(`${field} 已沿用草稿标题。建议用简短标题概括执行步骤。`)
       }
-      const adviseCard = (note: string) => suggest(`${field}「${item.title}」${note}`)
-      checkInferredScope(item, source.draft, known, adviseCard)
-      if (item.fieldBindings?.length) item.fieldBindings = checkedBindings(item, source.draft, catalog, group, adviseCard)
       cards[group].push(item)
       for (const id of item.sourceRuleIds) uncovered.delete(id)
     }
@@ -209,9 +158,9 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
       suggest(`待确认事项 ${index + 1} 已略过。请核对该事项引用的草稿编号。`)
       continue
     }
-    if (technicalConflict.test(conflict.message) ||
-      conflict.message.match(/[A-Za-z_][A-Za-z0-9_]*/g)?.some(name => technicalNames.has(name))) {
-      suggest(fieldRepair)
+    if (!hasSharedScope(conflict.sourceRuleIds.map(id => drafts.get(id)!.draft), datasetIds)) {
+      suggest(`待确认事项 ${index + 1} 已略过。对应规则的适用范围没有重叠。`)
+      continue
     }
     let message = conflict.message
     if (!fits(message, 2_000)) {
@@ -240,22 +189,6 @@ export function validateRuleOptimization(input: Record<string, unknown>, result:
     const priority = (item: RuleCard) => Math.min(...item.sourceRuleIds.map(id => drafts.get(id)!.order))
     cards[group].sort((a, b) => priority(a) - priority(b))
     suggest(`${group === 'logicCards' ? '逻辑' : '样式'}草稿 ${ruleIDList(missing)} 缺少对应卡片，已保留草稿原文。请复核这些规则是否需要补充润色。`)
-  }
-  // A polished sentence alone cannot run an implicit metric. Check all cards
-  // for the source together so one rule can cover several independent datasets.
-  for (const [id, terms] of Object.entries(implicitMetrics)) {
-    const source = drafts.get(id)?.draft
-    if (!source || conflicts.some(c => c.sourceRuleIds.includes(id))) continue
-    for (const dataset of known) {
-      if (!appliesTo(source, dataset)) continue
-      const applicable = cards.logicCards.filter(c => c.sourceRuleIds.includes(id) && appliesTo(c, dataset))
-      if (!applicable.length) continue
-      for (const term of terms) {
-        if (!applicable.some(c => c.fieldBindings?.some(b => b.datasetId === dataset && b.term === term && b.aggregation))) {
-          suggest(`${dataset} 的「${term}」尚缺统计口径。请核对 aggregation 与对应字段。按行计数可用 rows，业务含义有歧义时可列为待确认事项。`)
-        }
-      }
-    }
   }
   const validationNotes = [...notes]
   if (validationNotes.length > 20) validationNotes.splice(19, Infinity, `另有 ${validationNotes.length - 19} 条建议，请一并核对其余卡片。`)

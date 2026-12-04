@@ -168,20 +168,43 @@ test('替换结果仍过期时预览当前草稿，普通冲突会保留具体�
   expect(polishes).toBe(1)
 })
 
-test('规则润色按字段推断数据集范围，越界时回退来源范围', async ({ page, baseURL }) => {
-  const { fixture, base, rules } = await ruleFixture(page, baseURL!, '规则润色字段推断验收')
-  // The draft stays unbound, so a card that states the dataset it inferred from
-  // the field list is narrower than its source and is labelled for review.
-  await page.route('**' + base + rules + '/rule-optimization', route => route.fulfill({
-    status: 200, contentType: 'application/json', body: JSON.stringify({ data: { ...polished, summary: '',
-      logicCards: [{ ...polished.logicCards[0], datasetIds: ['inventory'] }] } }),
-  }))
+test('规则润色完成后，按加工结果生成综合结论', async ({ page, baseURL }) => {
+  const { fixture, base, rules, previewUrl } = await ruleFixture(page, baseURL!, '规则与加工验收', ['inventory', 'backup'])
+  const order: string[] = []
+  const optimization = { ...polished, summary: '', draftFingerprint: 'text-only',
+    logicCards: [{ ...polished.logicCards[0], datasetIds: ['inventory'] }],
+    styleCards: [{ title: '差额强调', instruction: '差额使用粗体。', datasetIds: ['backup'], sourceRuleIds: ['style_polish'] }] }
+  await page.route('**' + base + rules + '/rule-optimization', async route => {
+    expect(Object.keys(route.request().postDataJSON()).sort()).toEqual(['draftRevision', 'drafts'])
+    order.push('polish')
+    await route.fulfill({ json: { data: optimization } })
+  })
+  await page.route(previewUrl, async route => {
+    const input = route.request().postDataJSON()
+    expect(input.optimization).toEqual(optimization)
+    order.push(input.datasetId)
+    await route.fulfill({ json: { data: { sampleCount: 0, preview: null } } })
+  })
+  await page.route('**' + base + rules + '/rule-conclusion-preview', async route => {
+    expect(route.request().postDataJSON().optimization).toEqual(optimization)
+    order.push('conclusion')
+    await route.fulfill({ json: { data: { unitConclusion: null } } })
+  })
   await page.goto('/records/' + fixture.tenantId + rules)
-  const polish = page.getByRole('heading', { name: '规则润色', exact: true })
-  await expect(polish).toBeVisible()
-  const step = page.getByRole('listitem').filter({ hasText: '当 amount 小于 7 时，标记为 复核' }).first()
+  const step = page.getByRole('listitem').filter({ hasText: optimization.logicCards[0].instruction }).first()
+  await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
   await expect(step.getByText('绑定 库存样本')).toBeVisible()
-  await expect(step.getByText('按字段推断', { exact: true })).toBeVisible()
+  await page.getByRole('navigation', { name: '规则效果预览内容' }).getByRole('button', { name: '结论' }).click()
+  await expect(page.getByText('本次加工结果没有符合规则的结论。')).toBeVisible()
+  await page.getByText('各数据集的加工规则与结论样式', { exact: true }).click()
+  const scopedRules = page.locator('details').filter({ has: page.getByText('各数据集的加工规则与结论样式', { exact: true }) })
+  const inventory = scopedRules.locator('section').filter({ has: page.getByRole('heading', { name: '库存样本', exact: true }) })
+  const backup = scopedRules.locator('section').filter({ has: page.getByRole('heading', { name: '库存备份', exact: true }) })
+  await expect(inventory).toContainText('逻辑规则')
+  await expect(inventory).toContainText(optimization.logicCards[0].instruction)
+  await expect(backup).toContainText('样式规则')
+  await expect(backup).toContainText(optimization.styleCards[0].instruction)
+  expect(order).toEqual(['polish', 'inventory', 'backup', 'conclusion'])
 })
 
 test('规则润色只在保存草稿时触发', async ({ page, baseURL }) => {

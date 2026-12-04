@@ -31,6 +31,8 @@ func useChunkReport(inputs []conclusionDatasetInput) bool {
 // All rows are revisited by the deterministic reducer with per-dataset offsets.
 // A failed check discards the entire state before the agent revises its strategy.
 func (s *Server) synthesizeChunkReport(ctx context.Context, title, design string, wire, originals []conclusionDatasetInput) (*topicConclusionReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, datasetProcessingBudget)
+	defer cancel()
 	samples := slices.Clone(wire)
 	manifest := make([]body, 0, len(wire))
 	for i, d := range wire {
@@ -57,7 +59,8 @@ func (s *Server) synthesizeChunkReport(ctx context.Context, title, design string
 	}
 	diagnostic, previous := "", ""
 	var failed []body
-	for attempt := 0; attempt < 2; attempt++ {
+	tried := map[string]bool{}
+	for {
 		var recipe struct{ Script string }
 		err := s.piAgent.run(ctx, "processed-conclusion", body{"mode": "plan-chunks", "title": title, "design": design, "datasets": samples, "manifest": manifest, "diagnostic": diagnostic, "previousScript": previous, "faultRows": failed}, &recipe, func() error {
 			if recipe.Script == "" || len(recipe.Script) > 12<<10 {
@@ -68,6 +71,11 @@ func (s *Server) synthesizeChunkReport(ctx context.Context, title, design string
 		if err != nil {
 			return nil, err
 		}
+		digest := scriptDigest(recipe.Script)
+		if tried[digest] {
+			return nil, issue(422, "CONCLUSION_PROCESSING_FAILED", diagnostic, "")
+		}
+		tried[digest] = true
 		w := newBatchRunner(s.piAgent, "report", recipe.Script)
 		for _, d := range wire {
 			if err = w.page(ctx, d.ID, d.Rows, 0); err != nil {
@@ -92,5 +100,4 @@ func (s *Server) synthesizeChunkReport(ctx context.Context, title, design string
 		failed = boundedTrialRows(w.faultRows)
 		diagnostic = fmt.Sprintf("上次脚本未通过：%s", w.diagnostic)
 	}
-	return nil, issue(422, "CONCLUSION_PROCESSING_FAILED", diagnostic, "")
 }

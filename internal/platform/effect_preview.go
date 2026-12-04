@@ -371,7 +371,7 @@ func (s *Server) savePublishedRulePreview(rq *request, kind, code string) (any, 
 		return nil, 0, err
 	}
 	if version.RulePackage.script(datasetID) == nil {
-		if _, err := configureDatasetAuthor(cfg, datasetID, design, &sample); err != nil {
+		if _, err := s.configureDatasetAuthor(rq.r.Context(), cfg, datasetID, design, &sample); err != nil {
 			return nil, 0, err
 		}
 	}

@@ -157,7 +157,7 @@ func TestLargeBudgetTopicSummaryKeepsCompleteVerifiedTotals(t *testing.T) {
 
 func TestBudgetReleaseCorrectsGeneratedScriptWithoutChangingBusinessDraft(t *testing.T) {
 	for _, alwaysWrong := range []bool{false, true} {
-		t.Run(map[bool]string{false: "recovered", true: "correction exhausted"}[alwaysWrong], func(t *testing.T) {
+		t.Run(map[bool]string{false: "recovered", true: "repeated invalid script"}[alwaysWrong], func(t *testing.T) {
 			rows := []budgetScriptRow{{Period: "2026-11", Channel: "直营", Actual: "90", Budget: "100"}}
 			views := []string{"overview", "channels"}
 			presentation := &budgetPresentation{GapColors: true, Views: views}
@@ -213,7 +213,7 @@ func TestBudgetReleaseCorrectsGeneratedScriptWithoutChangingBusinessDraft(t *tes
 			}
 			result, err := s.generateBudgetPackage(t.Context(), inputs)
 			if alwaysWrong {
-				if result != nil || err == nil || attempts.Load() != 3 {
+				if result != nil || err == nil || attempts.Load() != 2 {
 					t.Fatalf("unverified result: %v, %v (%d attempts)", result, err, attempts.Load())
 				}
 				p := asProblem(err)

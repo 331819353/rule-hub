@@ -26,14 +26,14 @@ const piOutputLimit = 128 << 10
 const rulePreviewSampleSize = 50
 const piCallBudget = 52 * time.Second
 
-// datasetProcessingBudget covers sequential datasets, one bounded repair and the concluding review.
+// datasetProcessingBudget bounds a processing request, including any repairs and concluding review.
 const datasetProcessingBudget = 5 * time.Minute
 const piTopicReportBudget = 100 * time.Second
 
 // datasetAuthoringBudget leaves one planning/trial window per configured
-// source and a final window for polishing or writing the combined conclusion.
+// source for binding and trial, and a final window for the combined conclusion.
 func datasetAuthoringBudget(n int) time.Duration {
-	return max(datasetProcessingBudget, time.Duration(n+1)*piTopicReportBudget)
+	return max(datasetProcessingBudget, time.Duration(2*n+1)*piTopicReportBudget)
 }
 
 const piRetryDelay = 300 * time.Millisecond
@@ -84,7 +84,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		return issue(422, "PI_INPUT_TOO_LARGE", "规则、设计思路或数据样本超出处理上限", "")
 	}
 	budget := piCallBudget
-	if operation == "topic-conclusion" || operation == "generate-analysis" || operation == "generate-package" || operation == "repair-analysis" || operation == "processed-conclusion" {
+	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-conclusion", "generate-analysis", "generate-package", "repair-analysis", "processed-conclusion"}, operation) {
 		// Drafting, repairing evidence references, and reviewing the final
 		// report share the remaining budget of the enclosing preview or query.
 		budget = piTopicReportBudget
@@ -144,6 +144,8 @@ func piValidationFeedback(operation string, err error) string {
 	switch operation {
 	case "optimize":
 		return "optimization_scope"
+	case "bind-data-rules":
+		return "data_rule_bindings"
 	case "preview", "topic-preview":
 		return "preview_contract"
 	case "conclusions":
@@ -332,7 +334,7 @@ type ruleAgentInput struct {
 	Optimization  *engine.RuleOptimization `json:"optimization,omitempty"`
 	DatasetID     string                   `json:"datasetId,omitempty"`
 	SampleOnly    bool                     `json:"sampleOnly,omitempty"`
-	PrepareData   bool                     `json:"prepareData,omitempty"`
+	PrepareData   bool                     `json:"prepareData,omitempty"` // Accepted for older editors; preview is a separate request.
 }
 
 type processingFallback struct {
@@ -457,20 +459,12 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
 		rq.acceptPreviewStream()
-		if input.PrepareData {
-			_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(sceneDatasets(cfg)))))
-		}
-		answer, status, err := s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
-		if polish, ok := answer.(engine.RuleOptimization); err == nil && ok && input.PrepareData {
-			if err := s.preparePolishedDatasets(rq, kind, scene, cfg, input, &polish); err != nil {
-				return nil, 0, err
-			}
-		}
-		return answer, status, err
+		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts)
 	}
 	if operation == "rule-conclusion-preview" {
 		return s.previewUnitConclusion(rq, kind, scene, cfg, input)
 	}
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(1)))
 	return s.previewSceneRules(rq, kind, scene, cfg, input)
 }
 
@@ -485,8 +479,34 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
-// optimizeSceneRules reuses a validated polish for the business day or asks Pi
-// for a new one. Both paths recheck the live draft and field access before delivery.
+// optimizationRuleText keeps rule text and declared applicability, omitting test and sample values.
+func optimizationRuleText(rules []engine.AgentRule) []body {
+	out := make([]body, 0, len(rules))
+	for _, rule := range rules {
+		text := body{"ruleId": rule.RuleID, "name": rule.Name, "instruction": rule.Instruction, "enabled": true}
+		if bound := rule.BoundDatasetIDs(); len(bound) > 0 {
+			text["datasetIds"] = bound
+		}
+		if len(rule.ExcludedDatasetIDs) > 0 {
+			text["excludedDatasetIds"] = rule.ExcludedDatasetIDs
+		}
+		out = append(out, text)
+	}
+	return out
+}
+
+// optimizationDatasetNames reads display names from the stored configuration and table registry.
+func (s *Server) optimizationDatasetNames(rq *request, cfg engine.Config) map[string]string {
+	names := map[string]string{}
+	for i, ds := range sceneDatasets(cfg) {
+		binding, _ := s.resolveTable(rq.tenant, ds.TableID)
+		names[rulePreviewScope(cfg, ds.DatasetID)] = effectDatasetName(ds, binding.Table.Name, i)
+	}
+	return names
+}
+
+// optimizeSceneRules summarizes the rules and their declared scopes.
+// Both cache hits and new results require the latest draft and access check.
 func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts) (any, int, error) {
 	started := time.Now()
 	sent := drafts.forOptimization()
@@ -506,24 +526,14 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	catalog, err := s.ruleOptimizationCatalog(rq, cfg)
-	if err != nil && s.piAgent != nil {
-		return nil, 0, err
-	}
 	datasetIDs := cfg.RuleDatasetIDs()
 	draftFingerprint := drafts.fingerprint()
-	input := body{"scene": cfg.Name, "description": cfg.Description, "analysisMarkdown": rulePreviewAnalysis(cfg, scene.Config),
-		"datasets": catalog.names, "datasetIds": datasetIDs, "datasetFields": catalog.fields,
-		"implicitMetrics": implicitMetricTerms(sent.Logic), "drafts": sent}
-	var cache dailyCacheEntry
-	if err == nil {
-		// An incomplete catalog cannot authorize a cached answer. When Pi is
-		// unconfigured the existing original-drafts fallback is still available.
-		cache = s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
-	}
+	names := s.optimizationDatasetNames(rq, cfg)
+	input := body{"drafts": body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)}, "datasets": names}
+	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
 	var result engine.RuleOptimization
 	hit := readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
-		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs) && catalog.acceptsBindings(candidate)
+		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs)
 	})
 	var optimizationErr error
 	switch {
@@ -533,16 +543,20 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
 			activity = stream.sendPiActivity
-			// The catalog has passed its access checks. Report the revision and
-			// actual inputs before waiting for the first model response.
+			// Report the rule snapshot before waiting for the first model response.
 			if err := activity(piActivity{Stage: "requested", Message: fmt.Sprintf(
-				"已读取「%s」的规则修订 %d，包含 %d 条逻辑草稿、%d 条样式草稿和 %d 个数据集。",
-				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style), len(catalog.names))}); err != nil {
+				"已读取「%s」的规则修订 %d，包含 %d 条逻辑草稿和 %d 条样式草稿。",
+				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))}); err != nil {
 				return nil, 0, err
 			}
 		}
 		optimizationErr = s.piAgent.runWithActivity(ctx, "optimize", input, &result, activity, func() error {
-			if !result.ResolveDatasetScopes(datasetIDs, sent.Logic, sent.Style) || !catalog.acceptsBindings(result) {
+			for _, group := range [][]engine.RuleCard{result.LogicCards, result.StyleCards} {
+				for i := range group {
+					group[i].FieldBindings = nil
+				}
+			}
+			if !result.InheritDatasetScopes(sent.Logic, sent.Style) {
 				return invalidPiOutput()
 			}
 			return nil
@@ -558,19 +572,12 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		return body{"fallback": processingFallback{Mode: "original-drafts", Message: "规则暂未润色，原始草稿已保留，规则冲突仍待核查。"},
 			"drafts": drafts}, 200, nil
 	}
-	// Scope can change while Pi is working even when the draft revision stays
-	// the same. Only deliver interpretations of metadata the editor still sees.
-	current, err := s.ruleOptimizationCatalog(rq, cfg)
-	if err != nil {
-		return nil, 0, err
-	}
-	freshSession := s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft").Value(piSessionKey{})
-	if !reflect.DeepEqual(current, catalog) || freshSession != ctx.Value(piSessionKey{}) {
-		return nil, 0, issue(409, "VERSION_CONFLICT", "当前可统计的数据已更新，请重新润色规则", "")
+	if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) {
+		return nil, 0, issue(409, "VERSION_CONFLICT", "数据集名称已更新，请重新润色规则", "")
 	}
 	if hit {
 		if stream := rq.previewStream; stream != nil {
-			if err := stream.sendPiActivity(piActivity{Stage: "cached", Message: "规则草稿、设计思路和可用字段一致，已从缓存读取今天的润色结果。"}); err != nil {
+			if err := stream.sendPiActivity(piActivity{Stage: "cached", Message: "规则草稿一致，已从缓存读取今天的润色结果。"}); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -593,12 +600,15 @@ func (s *Server) processSceneDataset(rq *request, kind string, scene *object, cf
 		return ruleEffectResult{}, err
 	}
 	design := rulePreviewAnalysis(cfg, scene.Config)
-	plan, err := configureDatasetAuthor(cfg, datasetID, design, &sample)
-	if err != nil {
-		return ruleEffectResult{}, err
+	var plan *datasetExecutionPlan
+	if !input.SampleOnly {
+		plan, err = s.configureDatasetAuthor(rq.r.Context(), cfg, datasetID, design, &sample)
+		if err != nil {
+			return ruleEffectResult{}, err
+		}
 	}
 	cacheScope := fingerprint([]string{"draft", kind, scene.Code, strconv.Itoa(scene.DraftRevision)})
-	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, false, func() error {
+	result, err := s.renderDatasetEffect(rq, sample, cfg.Name, design, rule, cacheScope, input.SampleOnly, func() error {
 		return s.recheckAgentScene(rq, kind, scene)
 	})
 	if err != nil {

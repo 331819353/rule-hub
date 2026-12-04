@@ -218,13 +218,17 @@ func (s *Server) preflightRuleDatasets(rq *request, raw json.RawMessage) (rulePr
 				return rulePreflight{}, denied()
 			}
 		}
+		resolved := err != nil && asProblem(err).Details["reason"] == "INVALID_GROUP_RULE"
+		if resolved {
+			plan, err = s.datasetRuleCompiler(rq.r.Context(), cfg, dataset.DatasetID, checked.design, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
+		}
 		if err != nil {
 			return rulePreflight{}, planDatasetError(err, dataset, binding.Table, index)
 		}
 		if plan != nil && !plan.needsAnalysis() && (!plan.checkFields(visible) || !packageFieldsUsable(ruleInputFields(access), plan.PhysicalInputs)) {
 			return rulePreflight{}, denied()
 		}
-		if len(visible) != len(projection) {
+		if !resolved && len(visible) != len(projection) {
 			// Rebind any hints to the author's own projection before they leave Rule Hub.
 			plan, err = compileDatasetPlan(scoped, dataset.DatasetID, visible, binding.Table, effectBudgetProfile(rq, binding, visible))
 			if err != nil {
@@ -419,6 +423,8 @@ func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageRele
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则脚本生成服务", "")
 	}
+	ctx, cancel := context.WithTimeout(ctx, datasetProcessingBudget)
+	defer cancel()
 	specs := make([]body, 0, len(inputs))
 	// A draft and publication may share an authored source, but publication must
 	// still pass its own SQL comparison and synthetic tests for the current rows.
@@ -442,13 +448,19 @@ func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageRele
 	}
 	var err error
 	correction := ""
-	for range 3 {
+	failed := map[string]bool{}
+	for {
 		var generated struct {
 			Scripts []packageSource `json:"scripts"`
 		}
 		if err := s.piAgent.run(ctx, "generate-package", body{"datasets": specs, "correction": correction}, &generated); err != nil {
 			return nil, err
 		}
+		digest := fingerprint(generated.Scripts)
+		if failed[digest] {
+			return nil, err
+		}
+		failed[digest] = true
 		var pkg *publishedRulePackage
 		pkg, correction, err = s.validateGeneratedPackage(ctx, inputs, generated.Scripts)
 		if err == nil {
@@ -462,7 +474,6 @@ func (s *Server) generateBudgetPackage(ctx context.Context, inputs []packageRele
 			return nil, err
 		}
 	}
-	return nil, err
 }
 
 func (s *Server) validateGeneratedPackage(ctx context.Context, inputs []packageReleaseInput, generated []packageSource) (*publishedRulePackage, string, error) {
