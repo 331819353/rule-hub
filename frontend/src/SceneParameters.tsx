@@ -3,7 +3,7 @@ import { queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, isAPITable, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
 import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, withSceneDatasets, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
-import { AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, useLoad } from './ui'
+import { AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, TextInput, useLoad } from './ui'
 
 const comparisons = { eq: '等于', neq: '不等于', gte: '大于等于', gt: '大于', lte: '小于等于', lt: '小于' }
 const bindingComparisons: Record<string, string> = { ...comparisons, in: '属于清单（多选）', notIn: '不属于清单（多选）', between: '落在区间内' }
@@ -290,8 +290,14 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
       if (parameterDatasetId(config, dataset.datasetId) !== datasetId) return dataset
       const params = [...(dataset.apiInputParams ?? [])]
       const index = params.findIndex(item => item.input === previousInput)
+      const previous = index >= 0 ? params[index] : undefined
       if (index >= 0) params.splice(index, 1)
-      if (parameterIds.length) params.splice(index >= 0 ? index : params.length, 0, { input, parameterIds })
+      if (parameterIds.length) {
+        // A default stays with its parameter; one that lost its parameter goes.
+        const defaults = Object.fromEntries(Object.entries(previous?.defaults ?? {}).filter(([id]) => parameterIds.includes(id)))
+        params.splice(index >= 0 ? index : params.length, 0,
+          { input, parameterIds, ...(Object.keys(defaults).length ? { defaults } : {}) })
+      }
       return { ...dataset, apiInputParams: params.length ? params : undefined }
     })
     const bindings = selected.flatMap(parameter => {
@@ -306,6 +312,33 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
   function inputTaken(datasetId: string, path: string) {
     return selected.some(parameter => arrayValue<UnitParameterTarget>(parameter.bindings)
       .some(target => (target.datasetId ?? '') === datasetId && target.apiInput === path))
+  }
+
+  // One dataset states the value it sends for a parameter the caller omits. An
+  // empty field clears it, so the parameter falls back to the catalog default.
+  function setInputDefault(datasetId: string, input: string, parameterId: string, value: string, bound: string[]) {
+    const next = datasets.map(dataset => {
+      if (parameterDatasetId(config, dataset.datasetId) !== datasetId) return dataset
+      const params = [...(dataset.apiInputParams ?? [])]
+      const index = params.findIndex(item => item.input === input)
+      // A parameter still bound only through its own binding moves onto the
+      // dataset here, which is the documented conversion.
+      const entry = index >= 0 ? params[index] : { input, parameterIds: bound }
+      const defaults = { ...(entry.defaults ?? {}) }
+      if (value.trim()) defaults[parameterId] = value.trim()
+      else delete defaults[parameterId]
+      const stored = { ...entry, defaults: Object.keys(defaults).length ? defaults : undefined }
+      if (index >= 0) params[index] = stored
+      else params.push(stored)
+      return { ...dataset, apiInputParams: params }
+    })
+    const bindings = selected.flatMap(parameter => {
+      const targets = arrayValue<UnitParameterTarget>(parameter.bindings)
+      const kept = targets.filter(target => !((target.datasetId ?? '') === datasetId && target.apiInput === input))
+      if (kept.length === targets.length) return [parameter]
+      return kept.length ? [{ ...parameter, bindings: kept }] : []
+    })
+    change(withSceneDatasets({ ...config, unifiedParameterBindings: bindings }, next))
   }
 
   return <Card title="统一参数" className="scene-parameters" actions={<>{catalogHref}
@@ -328,7 +361,7 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
           moveSlot={(from, to) => setSlots(current => ({ ...current,
             [id]: [...(current[id] ?? []).filter(item => item !== from), to] }))}
           addParameter={addParameter} addTarget={addTarget} replaceTarget={replaceTarget}
-          setInputParameters={setInputParameters} />
+          setInputParameters={setInputParameters} setInputDefault={setInputDefault} />
       })}</div>
     </div>
   </Card>
@@ -376,7 +409,7 @@ function InputParameterPicker({ available, input, label, boundCount, add }: {
 // are every fixed query parameter of the connection plus the positions inside its JSON
 // values, so nothing is filtered out and the author configures the request freely.
 function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly, name, slot, addSlot, dropSlot,
-  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters }: {
+  moveSlot, addParameter, addTarget, replaceTarget, setInputParameters, setInputDefault }: {
   dataset: SceneDataset
   config: JsonObject
   base: string
@@ -392,6 +425,7 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
   addTarget: (parameterIndex: number, datasetId: string, apiInput?: string) => void
   replaceTarget: (parameterIndex: number, datasetId: string, position: number | undefined, value?: UnitParameterTarget) => void
   setInputParameters: (datasetId: string, input: string, parameterIds: string[], previousInput?: string) => void
+  setInputDefault: (datasetId: string, input: string, parameterId: string, value: string, bound: string[]) => void
 }) {
   const selected = unitParameterBindings(config)
   const scope = objectValue(config.dataScope)
@@ -474,11 +508,15 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
             {bound.map(parameterId => {
               const asset = assets.data?.find(entry => entry.parameterId === parameterId)
               const title = asset ? asset.name + '（' + asset.code + '）' : parameterId
+              const stored = dataset.apiInputParams?.find(item => item.input === input)?.defaults?.[parameterId] ?? ''
               return <li key={parameterId}>
                 <div className="bound-parameter-info">
                   <span>{title}</span>
                   {asset && <Badge tone="success">已关联</Badge>}
                 </div>
+                {asset && <TextInput label="默认值" value={stored} readOnly={readOnly}
+                  hint="调用方不传此参数时，本数据集下发该值；留空则用参数自身的默认值。"
+                  onChange={event => setInputDefault(datasetId, input, parameterId, event.target.value, bound)} />}
                 {!readOnly && <RemoveButton name={'移除统一参数 ' + title + ' 与' + rowLabel + '的关联'}
                   onClick={() => setRow(bound.filter(item => item !== parameterId))} />}
               </li>

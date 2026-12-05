@@ -59,6 +59,10 @@ type DatasetAPIInputParam struct {
 	Input string `json:"input"`
 	// ParameterIDs keep their configured order, which is the join order.
 	ParameterIDs []string `json:"parameterIds"`
+	// Defaults supply the value of a bound parameter when the caller omits it.
+	// Keyed by parameter id; a parameter without an entry stays caller-only.
+	// A dataset default is more specific than the parameter's own default.
+	Defaults map[string]any `json:"defaults,omitempty"`
 }
 
 type DatasetAPIInputFilter struct {

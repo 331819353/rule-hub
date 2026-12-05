@@ -1685,6 +1685,23 @@ func apiInputValue(members []any, concatenated bool) any {
 	return members
 }
 
+// datasetAPIInputDefault reads one dataset-level default in the asset's own
+// storage format, so a date or decimal keeps the meaning the catalog gave it.
+// A nil result means the dataset states no default for this parameter.
+func datasetAPIInputDefault(asset parameterAsset, raw any) (any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, errors.New("默认值无法编码")
+	}
+	if len(encoded) == 0 || string(encoded) == "null" {
+		return nil, nil
+	}
+	return asset.normalizeDefault(encoded, asset.Shape, "/default")
+}
+
 // datasetAPIInputParamMembers resolves the values the controllable parameters send to
 // each position, in the order the author configured them. A range contributes its
 // JSON text so the joined value keeps exact endpoints.
@@ -1705,7 +1722,17 @@ func (s *Server) datasetAPIInputParamMembers(rq *request, cfg *engine.Config, da
 			}
 			value, present := params[asset.Code]
 			if !present || value == nil {
-				continue
+				// This dataset may state its own value for a parameter the caller
+				// omitted. prepareUnitPreview leaves the asset default out for
+				// such a parameter, so the dataset default reaches here first.
+				fallback, err := datasetAPIInputDefault(asset, param.Defaults[id])
+				if err != nil {
+					return nil, badConfig("/config/datasets", "数据集可控参数的默认值无效："+err.Error())
+				}
+				if fallback == nil {
+					continue
+				}
+				value = fallback
 			}
 			if bounds, ok := value.(searchRange); ok {
 				encoded, err := json.Marshal((topicSearchParameter{Type: asset.Type}).apiInputValue(bounds))

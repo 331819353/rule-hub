@@ -248,3 +248,77 @@ func TestDatasetAPIInputParamsRejectInputAlsoBoundToAParameter(t *testing.T) {
 	}
 	t.Fatalf("a joined input that is also bound directly must be reported at %s, got %+v", want, issues)
 }
+
+// A dataset states its own value for a parameter the caller omitted, so a unit
+// preview and a release trial read the dataset's own scope.
+func TestDatasetAPIInputDefaultFillsAnOmittedParameter(t *testing.T) {
+	server := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/area", ParameterIDs: []string{"param_area"}, Defaults: map[string]any{"param_area": "east"}},
+	})
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", nil)
+	if err != nil || resolved.APIInputValues["/area"] != "east" {
+		t.Fatalf("dataset default = %#v (%v), want east", resolved.APIInputValues["/area"], err)
+	}
+}
+
+// The caller still decides: a supplied value replaces the dataset default.
+func TestDatasetAPIInputDefaultYieldsToTheCaller(t *testing.T) {
+	server := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/area", ParameterIDs: []string{"param_area"}, Defaults: map[string]any{"param_area": "east"}},
+	})
+	resolved, err := server.datasetQueryConfig(rq, cfg, "daily", map[string]any{"area": "west"})
+	if err != nil || resolved.APIInputValues["/area"] != "west" {
+		t.Fatalf("caller value = %#v (%v), want west", resolved.APIInputValues["/area"], err)
+	}
+}
+
+// A dataset default is more specific than the parameter's own default, so it
+// wins for this dataset while other datasets keep the catalog value.
+func TestDatasetAPIInputDefaultOverridesTheAssetDefault(t *testing.T) {
+	server := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	rq.tenant.ParameterAssets["param_area"] = parameterAsset{ID: "param_area", Code: "area", Name: "区域", Type: "string", Default: json.RawMessage(`"north"`)}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/area", ParameterIDs: []string{"param_area"}, Defaults: map[string]any{"param_area": "east"}},
+	})
+	second := cfg.Datasets[0]
+	second.DatasetID = "monthly"
+	second.APIInputParams = []engine.DatasetAPIInputParam{{Input: "/area", ParameterIDs: []string{"param_area"}}}
+	cfg.Datasets = append(cfg.Datasets, second)
+
+	// The catalog default reaches the request through the unit preview, which
+	// leaves it out for a dataset that states its own.
+	selected, ok := cfg.ForDataset("daily")
+	if !ok {
+		t.Fatal("dataset not found")
+	}
+	selected.APIParameterValues = map[string]any{}
+	resolved, err := server.datasetQueryConfig(rq, selected, "daily", nil)
+	if err != nil || resolved.APIInputValues["/area"] != "east" {
+		t.Fatalf("dataset default = %#v (%v), want east", resolved.APIInputValues["/area"], err)
+	}
+
+	other, _ := cfg.ForDataset("monthly")
+	other.APIParameterValues = map[string]any{"area": "north"}
+	resolved, err = server.datasetQueryConfig(rq, other, "monthly", nil)
+	if err != nil || resolved.APIInputValues["/area"] != "north" {
+		t.Fatalf("catalog default = %#v (%v), want north", resolved.APIInputValues["/area"], err)
+	}
+}
+
+// A default of the wrong type is a configuration error, not a silent skip.
+func TestDatasetAPIInputDefaultRejectsAnInvalidValue(t *testing.T) {
+	server := &Server{}
+	rq := &request{tenant: apiInputParamsTenant()}
+	rq.tenant.ParameterAssets["param_year"] = parameterAsset{ID: "param_year", Code: "year", Name: "年份", Type: "integer"}
+	cfg := apiInputParamsConfig([]engine.DatasetAPIInputParam{
+		{Input: "/year", ParameterIDs: []string{"param_year"}, Defaults: map[string]any{"param_year": "not-a-number"}},
+	})
+	if _, err := server.datasetQueryConfig(rq, cfg, "daily", nil); err == nil {
+		t.Fatal("an invalid dataset default was accepted")
+	}
+}

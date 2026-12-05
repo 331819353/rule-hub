@@ -292,3 +292,29 @@ func TestDatasetAPIInputFiltersAreValidatedAndRoundTrip(t *testing.T) {
 		t.Fatalf("a repeated API input was accepted, got %+v", AgentConfigIssues(cfg))
 	}
 }
+
+// A dataset default only makes sense for a parameter the input actually sends,
+// so a stale key is reported instead of silently ignored.
+func TestDatasetAPIInputDefaultMustBelongToTheInput(t *testing.T) {
+	cfg := Config{Datasets: []Dataset{{
+		DatasetID: "daily", SourceID: "src_daily", TableID: "tbl_daily",
+		APIInputParams: []DatasetAPIInputParam{{
+			Input: "/area", ParameterIDs: []string{"param_area"},
+			Defaults: map[string]any{"param_year": "2026"},
+		}},
+	}}}
+	found := false
+	for _, problem := range AgentConfigIssues(cfg) {
+		if problem.Field == "/config/datasets/0/apiInputParams/0/defaults/param_year" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a default for an unbound parameter was accepted, got %+v", AgentConfigIssues(cfg))
+	}
+
+	cfg.Datasets[0].APIInputParams[0].Defaults = map[string]any{"param_area": "east"}
+	if issues := AgentConfigIssues(cfg); len(issues) != 0 {
+		t.Fatalf("a default for a bound parameter was rejected: %+v", issues)
+	}
+}

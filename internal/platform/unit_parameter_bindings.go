@@ -473,6 +473,18 @@ func (s *Server) executeUnitPreview(rq *request, cfg engine.Config, datasetID st
 	return result, err
 }
 
+// datasetAPIDefaults lists the parameters this dataset states a default for,
+// across its controllable inputs and its request filters.
+func datasetAPIDefaults(dataset engine.Dataset) map[string]bool {
+	own := make(map[string]bool)
+	for _, param := range dataset.APIInputParams {
+		for id := range param.Defaults {
+			own[id] = true
+		}
+	}
+	return own
+}
+
 // prepareUnitPreview builds field predicates and API inputs from the same
 // catalog defaults for the unit editor and the rule effect sampler.
 func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, datasetID string, input map[string]any) (engine.Config, map[string]any, map[string]any, error) {
@@ -516,10 +528,14 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 	// An asset referenced only by a request filter or a joined input is still a
 	// caller parameter for this dataset. Reuse any field or legacy declaration.
 	if dataset, found := datasetByID(cfg, datasetID); found {
+		own := datasetAPIDefaults(dataset)
 		for _, id := range dataset.APIParameterIDs() {
 			asset, exists := rq.tenant.ParameterAssets[id]
 			value, present := input[asset.Code]
-			if !exists || (!present && len(asset.Default) == 0) || slices.ContainsFunc(search.SearchParameters, func(p topicSearchParameter) bool {
+			// A dataset default is more specific than the asset's own default, so
+			// the asset default is left out and the dataset value resolves later.
+			_, datasetDefault := own[id]
+			if !exists || (!present && (len(asset.Default) == 0 || datasetDefault)) || slices.ContainsFunc(search.SearchParameters, func(p topicSearchParameter) bool {
 				return p.ParameterID == id
 			}) {
 				continue

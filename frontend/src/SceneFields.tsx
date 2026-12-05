@@ -35,7 +35,8 @@ export type SceneDataset = {
 
 // A controllable input of an interface source holds the parameters attached to it.
 // Several parameters are joined with commas into the one value the input receives.
-export type SceneDatasetAPIInputParam = { input: string; parameterIds: string[] }
+// defaults states, per parameter, the value this dataset sends when the caller omits it.
+export type SceneDatasetAPIInputParam = { input: string; parameterIds: string[]; defaults?: Record<string, string> }
 
 // One API request input, fed either by fixed text or by a parameter. Several values
 // become a multi-value filter, which is why the console accepts commas between them.

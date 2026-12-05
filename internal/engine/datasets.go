@@ -158,6 +158,12 @@ func AgentConfigIssues(cfg Config) []Issue {
 				}
 				seenIDs[id] = true
 			}
+			// A default only makes sense for a parameter this input actually sends.
+			for id := range param.Defaults {
+				if !seenIDs[id] {
+					issues = append(issues, issue(fmt.Sprintf("%s/defaults/%s", paramPath, id), "默认值只能设置给已关联的参数"))
+				}
+			}
 		}
 	}
 	ruleIDs := make(map[string]bool, len(cfg.LogicRules)+len(cfg.StyleRules)+len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules))
