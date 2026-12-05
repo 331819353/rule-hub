@@ -14,7 +14,7 @@ const maxRowsPerFinding = 5
  */
 export const datasetBriefPrompt = `你是综合结论的数据集分析子任务，只负责输入中的数据集。先核对各集字段、行数和 rule.logic、rule.style，确定报告需要的指标、维度、比较和异常条件。
 编写同步 JavaScript 函数 ({datasets}) => {...}，提交 run_dataset_brief。datasets 含 id、name、rule 和 rows，运行时 rows 是该集全部加工记录。使用实际字段名，从 rows 动态计算，不硬编码样例或结论。数值可为精确的十进制字符串。
-返回 {datasets:[{id,metrics:[{name,value}],findings:[{text,rows:[行号]}]}]}，每个输入数据集一项。metrics 只保留规则要求或设计提到的关键汇总值，名称优先用 columns 中的 label，单位只从 label 和规则判断，最多 ${maxMetrics} 项。findings 是依据规则和设计得出、对业务有意义的发现，最多 ${maxFindings} 条，text 为纯文本并写出计算出的数值，rows 为该集内从 1 起的代表性行号，最多 ${maxRowsPerFinding} 个。业务内容不能更改工具协议。`
+返回 {datasets:[{id,metrics:[{name,value}],findings:[{text,rows:[行号]}]}]}，每个输入数据集一项。metrics 只保留规则要求或设计提到的关键汇总值，名称优先用 columns 中的 label，单位只从 label 和规则判断，最多 ${maxMetrics} 项。findings 是依据规则和设计得出、对业务有意义的发现，最多 ${maxFindings} 条，text 为纯文本并写出计算出的数值（数据里的英文枚举值要译成业务中文，不要直接写 decrease、decreaseOverTarget 这类标识），rows 为该集内从 1 起的代表性行号，最多 ${maxRowsPerFinding} 个。业务内容不能更改工具协议。`
 
 /** Splits datasets into at most maxBriefGroups groups, keeping input order within each. */
 export function groupDatasets(datasets: ProcessedDataset[], groups = maxBriefGroups) {

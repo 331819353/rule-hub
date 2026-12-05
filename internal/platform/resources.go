@@ -1880,7 +1880,10 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	}
 	table := binding.Table
 	if entry := binding.Registration; entry != nil && entry.API != nil {
-		ctx, cancel := context.WithTimeout(rq.r.Context(), 8*time.Second)
+		// These business interfaces answer in 0.1-1.1s, but the shared gateway
+		// occasionally stalls under several parallel dataset reads. An 8 second
+		// budget turned that into a failed preview or release.
+		ctx, cancel := context.WithTimeout(rq.r.Context(), 20*time.Second)
 		defer cancel()
 		rows, err := s.readAPIResult(ctx, rq, *entry, opts.OrganizationIDs, cfg.APIInputValues)
 		if err != nil {

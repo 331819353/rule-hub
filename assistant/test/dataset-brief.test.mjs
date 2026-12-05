@@ -37,3 +37,8 @@ test('caps and clips a brief so it fits the main agent context', () => {
   assert.ok(Buffer.byteLength(brief.datasets[0].findings[0].text) <= 300)
   assert.deepEqual(brief.datasets[1].metrics, [])
 })
+
+test('the dataset brief asks for business wording instead of raw enum identifiers', async () => {
+  const { datasetBriefPrompt } = await import('../dist/dataset-brief.js')
+  assert.match(datasetBriefPrompt, /decreaseOverTarget/)
+})

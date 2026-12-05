@@ -52,3 +52,11 @@ test('readability notes flag process wording, raw field names and a unit name us
   const clean = { title: '经营概况', sections: [{ heading: '概况', items: ['华东金额合计 210 元，占全部的 70%'] }] }
   assert.deepEqual(readabilityNotes(clean, [{ id: 'd1', columns, rows: [] }], ['aa']), [])
 })
+
+test('the writer is told to translate raw enum values into business wording', async () => {
+  const { processedReportPrompt, chunkReportPrompt } = await import('../dist/processed-report.js')
+  for (const prompt of [processedReportPrompt, chunkReportPrompt]) {
+    assert.match(prompt, /decreaseOverTarget/)
+    assert.match(prompt, /译成业务中文|译成/)
+  }
+})
