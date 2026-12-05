@@ -178,3 +178,77 @@ export async function trialReport(script: string, datasets: ProcessedDataset[], 
   const final = await executeStep(script, 'report', { dataset: '', rows: [], offset: 0, state, done: true }, signal)
   return checkReport(final.report, datasets)
 }
+
+/** A sentence pair inside one section that cannot both be true. */
+export type ReportContradiction = { quote: string; problem: string }
+
+// Phenomena a report counts. Each entry pairs the wording it appears with and
+// the noun the count refers to, so "0 个月为负" and "3 个产业亏损" are different
+// claims while "0 个为负" and "4 个为负" inside one section are not.
+const countedPhenomena = ['为负', '亏损', '下滑', '下降', '未达标', '超目标', '增亏', '减亏', '转亏']
+
+// A zero count in one sentence plus a recurrence claim in the same section is the
+// contradiction reported in practice: "已有 0 个月为负……亏损并非单月偶发".
+const recurrenceClaim = /(并非|不是|不止|绝非|不限于)[^。；]{0,6}(偶发|单次|单月|一次|个别)|(持续|反复|多次)[^。；]{0,6}(为负|亏损|下滑|下降)/
+
+function reportSentences(section: { items?: string[]; rows?: string[][] }): string[] {
+  const out: string[] = []
+  for (const item of section.items ?? []) out.push(...String(item).split(/[。；;]/).map(s => s.trim()).filter(Boolean))
+  return out
+}
+
+/** Counts per phenomenon: {为负: [0, 3], 亏损: [1]}. */
+function phenomenonCounts(sentences: string[]) {
+  const counts = new Map<string, number[]>()
+  for (const sentence of sentences) {
+    for (const phenomenon of countedPhenomena) {
+      if (!sentence.includes(phenomenon)) continue
+      let matched = false
+      for (const match of sentence.matchAll(new RegExp(`(\\d+)\\s*(?:个|条|项|家|月|类|种|笔)?[^。；]{0,8}?${phenomenon}`, 'g'))) {
+        matched = true
+        const value = Number(match[1])
+        if (!Number.isSafeInteger(value)) continue
+        counts.set(phenomenon, [...(counts.get(phenomenon) ?? []), value])
+      }
+      // 「无对象为负」「没有亏损」也是零计数，只是不用数字写。
+      if (!matched && new RegExp(`(无|没有|零)[^。；]{0,10}?${phenomenon}`).test(sentence)) {
+        counts.set(phenomenon, [...(counts.get(phenomenon) ?? []), 0])
+      }
+    }
+  }
+  return counts
+}
+
+/**
+ * Finds statements inside one section that contradict each other. The checks are
+ * deliberately narrow: they only report a contradiction the text itself proves,
+ * so a valid report is never rejected for being terse.
+ */
+export function reportContradictions(report: unknown): ReportContradiction[] {
+  const found: ReportContradiction[] = []
+  const sections = (report as { sections?: { heading?: string; items?: string[]; rows?: string[][] }[] })?.sections
+  if (!Array.isArray(sections)) return found
+  for (const section of sections) {
+    const sentences = reportSentences(section)
+    if (!sentences.length) continue
+    const heading = section.heading || '结论'
+    const counts = phenomenonCounts(sentences)
+    for (const [phenomenon, values] of counts) {
+      if (!values.includes(0)) continue
+      const positive = values.filter(value => value > 0)
+      if (!positive.length) continue
+      found.push({ quote: sentences.find(s => s.includes(phenomenon)) ?? phenomenon,
+        problem: `「${heading}」里既写了 0 处${phenomenon}，又写了 ${positive.length} 处数量不为 0 的${phenomenon}` })
+    }
+    const zeroSentence = sentences.find(sentence => /\b0\s*(?:个|条|项|家|月|类|种|笔)/.test(sentence))
+    const recurrence = sentences.find(sentence => recurrenceClaim.test(sentence))
+    if (zeroSentence && recurrence) {
+      found.push({ quote: zeroSentence + ' / ' + recurrence,
+        problem: `「${heading}」先写了 0 的数量，又判断该现象反复出现，两者不能同时成立` })
+    }
+  }
+  // One phenomenon quoted twice in the same section is one problem, not two.
+  const unique = new Map<string, ReportContradiction>()
+  for (const item of found) if (!unique.has(item.problem)) unique.set(item.problem, item)
+  return [...unique.values()]
+}

@@ -11,7 +11,7 @@ import {
   maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity, type WorkflowTask,
 } from './agent-workflow.js'
 import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
-import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, runProcessedReport, writerDatasets, type ProcessedDataset } from './processed-report.js'
+import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, reportContradictions, runProcessedReport, writerDatasets, type ProcessedDataset } from './processed-report.js'
 import { datasetBriefPrompt, groupDatasets, runDatasetBrief } from './dataset-brief.js'
 import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
 import { SandboxCapacityError } from './sandbox.js'
@@ -466,12 +466,26 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
         } } })
   }
   const tasks = input.delegate === true && datasets.length >= 2 ? datasetBriefTasks(title, design, datasets, signal) : []
+  // A report that contradicts itself is repaired once before it is delivered.
+  // The second answer is kept even if a contradiction remains, because a usable
+  // report matters more than a perfect one and the deadline is already spent.
+  let contradictionsReported = 0
   return runAgent({
     operation: 'processed-conclusion', systemPrompt: tasks.length ? processedReportPrompt + delegatedReportPrompt : processedReportPrompt,
     signal, tools, tasks,
     input: { title, design, datasets: processedManifest(datasets) },
     submit: { name: 'run_conclusion', label: '依据加工数据生成结论', description: '在所选数据集的完整加工记录上验证并生成报告。',
-      parameters: scriptParameters, validate: ({ script }) => runProcessedReport(script, datasets, signal),
+      parameters: scriptParameters, validate: async ({ script }) => {
+        const report = await runProcessedReport(script, datasets, signal)
+        const contradictions = reportContradictions(report)
+        if (contradictions.length && contradictionsReported === 0) {
+          contradictionsReported++
+          throw new CandidateValidationError('report_inconsistent',
+            '结论正文有自相矛盾之处，请据此修订后重交（只改矛盾的句子，其余内容保留）：\n' +
+            contradictions.map(item => `- ${item.problem}。原句：${item.quote}`).join('\n'))
+        }
+        return report
+      },
       advisoryReview: report => readabilityNotes(report, datasets, unitNames),
       verification: '数据集范围、加工记录引用与展示规则' },
   })

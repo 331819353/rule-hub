@@ -60,3 +60,22 @@ test('the writer is told to translate raw enum values into business wording', as
     assert.match(prompt, /译成业务中文|译成/)
   }
 })
+
+test('a self-contradicting report is detected so the writer must repair it', async () => {
+  const { reportContradictions } = await import('../dist/processed-report.js')
+  const observed = { title: '达成', sections: [{ heading: '异常与风险',
+    items: ['国内产业整体月度利润中已有0个月为负，说明亏损并非单月偶发。'] }] }
+  const found = reportContradictions(observed)
+  assert.equal(found.length, 1)
+  assert.match(found[0].problem, /0/)
+
+  const counted = reportContradictions({ title: '达成', sections: [{ heading: '概况',
+    items: ['本期无对象为负。', '另有 4 个对象为负，合计亏损 3000 万。'] }] })
+  assert.equal(counted.length, 1)
+
+  // A consistent report and one split across sections are not contradictions.
+  assert.deepEqual(reportContradictions({ title: '达成', sections: [{ heading: '概况',
+    items: ['4 个产业当月利润为负。', '9 个产业完成率不足 80%。'] }] }), [])
+  assert.deepEqual(reportContradictions({ title: '达成', sections: [
+    { heading: 'A', items: ['0 个月为负。'] }, { heading: 'B', items: ['3 个月为负。'] }] }), [])
+})
