@@ -169,7 +169,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 | `GET /sources`、`GET /sources/{sourceId}` | 支持按名称、类型和状态筛选。返回连接器、脱敏地址、凭据配置状态、最近连接测试结果、更新时间及引用概况 |
 | `POST /sources` | `tenant_admin` 登记真实源时提交 `{name,datasetId,credential}`。Go 按当前准入及可信目录解析固定目标和连接器，返回新源的 `sourceId`、`name`、`datasetId`、`connectorType` 及脱敏状态 |
 | `PATCH /sources/{sourceId}` | 更新获准的名称和凭据。轮换凭据沿用原目标，更新前复核同目标下的有效准入。更换目标使用相应已批准数据集登记新源 |
-| `DELETE /sources/{sourceId}` | 租户管理员删除自行登记的数据源及平台保存的凭据，返回 `{sourceId}`。平台预置数据源返回 `403 FORBIDDEN`。有场景草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT` |
+| `DELETE /sources/{sourceId}` | 租户管理员删除自行登记的数据源及平台保存的凭据，返回 `{sourceId}`。平台预置数据源返回 `403 FORBIDDEN`。此连接登记的结果表若未被场景草稿或发布版本引用，随数据源一并删除（含成员与调用方授权）；仍有引用时返回 `409 DEPENDENCY_CONFLICT`，`details.sceneCodes` 列出引用的分析单元 |
 | `POST /sources/test` | `tenant_admin` 提交 `{datasetId,credential}`，按有效准入解析固定目标，测试后仅返回脱敏结果 |
 | `POST /sources/{sourceId}/test` | 用已登记凭据测试。真实源默认使用登记时的数据集，也可提交同目标的 `{datasetId}`。返回 `status`、`testedAt` 和脱敏诊断，更新最近测试记录。已执行的连接探测若失败，返回 `data.status=failed` |
 | `POST /sources/{sourceId}/refresh` | 刷新已登记且有效准入的数据集元数据，返回 `refreshedAt`、字段变化及受影响的可见依赖。探测失败时保留上次成功登记 |

@@ -645,7 +645,7 @@ function DeleteSource({ source, path, csrf, disabled, compact, onDelete }: {
   onDelete: () => void
 }) {
   return <ConfirmAction title="删除数据源" confirmLabel="确认删除" pendingLabel="正在删除…" danger
-    description={'将删除「' + source.name + '」在平台中的连接配置及已保存凭据。删除后需重新录入连接配置。'}
+    description={'将删除「' + source.name + '」在平台中的连接配置、已保存凭据，以及此连接登记且未被分析单元引用的结果表。删除后需重新录入连接配置。'}
     compact={compact} disabled={disabled}
     label={compact ? '删除数据源 ' + source.name + '（' + source.sourceId + '）' : undefined}
     action={async () => { await admin(path, { method: 'DELETE', csrf }); onDelete() }}>

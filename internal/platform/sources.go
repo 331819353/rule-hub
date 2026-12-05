@@ -444,8 +444,21 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 		p.Details = body{"reason": "PLATFORM_MANAGED_SOURCE"}
 		return nil, 0, p
 	}
-	if s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
-		return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "请先移除此连接登记的结果表", "")
+	// Result tables registered on this connection only block the delete while a
+	// scene draft or published version still reads them. An API connection
+	// registers its interface results automatically, so requiring the user to
+	// remove each of them first made every API source undeletable in practice.
+	// Unreferenced tables are removed together with the connection below.
+	tableIDs := s.sourceRegisteredTableIDs(rq.tenant, registration.ID)
+	var blocking []string
+	for _, tableID := range tableIDs {
+		blocking = append(blocking, sceneReferencesToTable(rq.tenant.Resources["scenes"], tableID)...)
+	}
+	if len(blocking) > 0 {
+		slices.Sort(blocking)
+		p := issue(409, "DEPENDENCY_CONFLICT", "此连接登记的结果表仍被分析单元草稿或发布版本引用，请先处理引用", "")
+		p.Details = body{"sceneCodes": slices.Compact(blocking)}
+		return nil, 0, p
 	}
 	if dataset, ok := s.dataset(registration.DatasetID); ok {
 		tableID := tableForSource(registration, dataset).Table.ID
@@ -465,19 +478,41 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 		rq.tenant.ID, registration.ID); err != nil {
 		return nil, 0, err
 	}
+	// Drop the now-unreferenced result tables with their member and caller
+	// grants, the same cleanup deleteLocalResult performs for a single table.
+	for _, tableID := range tableIDs {
+		for _, grants := range rq.tenant.MemberGrants {
+			delete(grants, tableID)
+		}
+		for _, caller := range rq.tenant.Callers {
+			delete(caller.Data, tableID)
+		}
+		delete(rq.tenant.ResultRegistrations, tableID)
+		rq.audit("resultTable.delete", tableID)
+	}
 	delete(rq.tenant.Sources, registration.ID)
 	delete(rq.tenant.SourceChecks, registration.ID)
 	rq.audit("source.delete", registration.ID)
 	return body{"sourceId": registration.ID}, http.StatusOK, nil
 }
 
+// sourceHasRegisteredTables reports whether any result table is registered on
+// the given connection.
 func (s *Server) sourceHasRegisteredTables(t *tenantState, id string) bool {
-	for _, entry := range t.ResultRegistrations {
+	return len(s.sourceRegisteredTableIDs(t, id)) > 0
+}
+
+// sourceRegisteredTableIDs lists, in a stable order, the result tables
+// registered on the given connection.
+func (s *Server) sourceRegisteredTableIDs(t *tenantState, id string) []string {
+	var ids []string
+	for tableID, entry := range t.ResultRegistrations {
 		if entry.Table.SourceID == id {
-			return true
+			ids = append(ids, tableID)
 		}
 	}
-	return false
+	slices.Sort(ids)
+	return ids
 }
 
 func sceneReferencesToTable(scenes map[string]*object, tableID string) []string {
