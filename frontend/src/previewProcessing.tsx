@@ -29,7 +29,7 @@ const userFixableCodes = new Set([
 
 const processingCodes = new Set([
   'PI_UNAVAILABLE', 'PI_TIMEOUT', 'PI_RUN_FAILED', 'PI_NOT_CONFIGURED', 'PI_INPUT_TOO_LARGE',
-  'INVALID_PI_OUTPUT', 'CALCULATION_MISMATCH',
+  'INVALID_PI_OUTPUT', 'CALCULATION_MISMATCH', 'PI_EMPTY_RESULT',
 ])
 
 export function previewProcessingFailed(error: unknown) {
@@ -52,6 +52,7 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
     : code === 'PI_INPUT_TOO_LARGE' ? api?.body.message
     : code === 'PI_PROTOCOL_ERROR' ? '模型服务未接受本次请求，请检查模型配置。'
     : code === 'INVALID_PI_OUTPUT' ? '分析结果未通过校验，请检查规则口径或重试。'
+    : code === 'PI_EMPTY_RESULT' ? '分析模型未产出可展示的内容，本次结果未保存。'
     : userFixable ? api.body.message : fallback
   const cause = processingCause(error)
   return <Guidance tone="warning">
@@ -86,6 +87,7 @@ export function processingCause(error: unknown): string | undefined {
     case 'PI_RUN_FAILED': return reason ?? '分析模型未能完成本次加工，请重新预览。'
     case 'INVALID_PI_OUTPUT': return reason
     case 'PI_RATE_LIMIT': return '模型服务当前限流（请求过多），请稍后重新预览。'
+    case 'PI_EMPTY_RESULT': return '模型跑完了但没有写出任何正文、要点或引用行，通常是规则要求的定位步骤过多或数据集样例行太少。请重试，或把规则拆细、确认数据集能取到行。'
     case 'PI_UNAVAILABLE': return '分析服务暂时无法连接，请稍后重试。'
     case 'CALCULATION_MISMATCH': return '加工结果与平台复核的计算不一致，本次结果未采用。'
     case 'PI_BATCH_CAPACITY':

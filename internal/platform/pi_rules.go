@@ -29,20 +29,29 @@ const piCallBudget = 52 * time.Second
 
 // datasetProcessingBudget bounds a processing request, including any repairs and concluding review.
 const datasetProcessingBudget = 5 * time.Minute
-const piTopicReportBudget = 100 * time.Second
+
+// piTopicReportBudget is one attempt that plans, calls tools and reviews its own
+// candidate. A rule that locates rows through a dimension tree needs several
+// turns, and the measured runs reached 90-120 seconds, so the earlier 100 second
+// window cut them off mid-work and delivered an empty card instead.
+const piTopicReportBudget = 180 * time.Second
 
 // piDelegatedReportBudget is one attempt of a conclusion written with dataset
-// sub-agents: their parallel analysis runs before the writer's own work. Pi
-// stops that run at 150 seconds, inside this budget.
-const piDelegatedReportBudget = 155 * time.Second
+// sub-agents: their parallel analysis runs before the writer's own work, so it
+// keeps a wider window than one dataset's report.
+const piDelegatedReportBudget = 240 * time.Second
 
 // piBudgetKey overrides the attempt budget for one Pi call.
 type piBudgetKey struct{}
 
+// datasetAuthoringLimit caps the whole authoring request. Every finished dataset
+// is cached, so waiting longer than this only postpones the answer.
+const datasetAuthoringLimit = 30 * time.Minute
+
 // datasetAuthoringBudget leaves one planning/trial window per configured
 // source for binding and trial, and a final window for the combined conclusion.
 func datasetAuthoringBudget(n int) time.Duration {
-	return max(datasetProcessingBudget, time.Duration(2*n+1)*piTopicReportBudget)
+	return min(max(datasetProcessingBudget, time.Duration(2*n+1)*piTopicReportBudget), datasetAuthoringLimit)
 }
 
 const piRetryDelay = 300 * time.Millisecond
@@ -231,7 +240,7 @@ func piValidationFeedback(operation string, err error) string {
 	if !errors.As(err, &failure) {
 		return ""
 	}
-	if failure.Code != "INVALID_PI_OUTPUT" {
+	if failure.Code != "INVALID_PI_OUTPUT" && failure.Code != "PI_EMPTY_RESULT" {
 		return ""
 	}
 	switch operation {

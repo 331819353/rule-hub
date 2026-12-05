@@ -210,6 +210,18 @@ func (s *Server) runEffectPreview(ctx context.Context, operation string, payload
 	return preview, nil
 }
 
+// empty reports a rendering without text, without a note and without a cited
+// sample row, so the author would only see a blank panel. A planned or authored
+// script reaches the card without the Pi answer being checked again, which is how
+// such a card was once stored.
+func (preview *ruleAgentPreview) empty() bool {
+	return strings.TrimSpace(preview.HTML) == "" && len(preview.SampleRows) == 0 && len(preview.Notes) == 0
+}
+
+func emptyPiResult() *problem {
+	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出可展示的结论（没有正文、要点或样例行），请重试，或把规则拆细后再试", "")
+}
+
 func samplePreviewFallback() *processingFallback {
 	return &processingFallback{Mode: "sample-only", Message: "效果暂未生成，当前展示按数据范围和筛选条件读取的样本。"}
 }
@@ -267,6 +279,12 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	}
 	if err := s.verifyEffectSample(rq, sample); err != nil {
 		return ruleEffectResult{}, err
+	}
+	// A planned, grouped or row-wise rendering reaches the card without a second
+	// Pi check, so an answer that describes nothing is reported here instead of
+	// being stored as a blank card that silently leaves the conclusion.
+	if preview != nil && preview.empty() {
+		return ruleEffectResult{}, emptyPiResult()
 	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
 	sampleKind := "source"

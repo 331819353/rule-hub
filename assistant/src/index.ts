@@ -641,9 +641,11 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   // Topic writing includes a separate business review. Go cancels this request
   // on client disconnect or when the overall preview/query deadline arrives.
   // A conclusion written with dataset sub-agents gets a longer deadline; the
-  // platform asks for it only when its own request has that time left.
-  const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 150_000
-    : ['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 95_000 : 47_000)
+  // platform asks for it only when its own request has that time left. Both
+  // windows stay just under the platform's own attempt budget, so the platform
+  // reports the failure instead of the service dying silently.
+  const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 235_000
+    : ['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 175_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestId = request.headers['x-request-id']
