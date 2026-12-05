@@ -34,7 +34,8 @@ test('keeps the hard checks on title and citations', () => {
 test('the writer never receives the analysis unit name, section code or per-dataset design', async () => {
   const { writerDatasets } = await import('../dist/processed-report.js')
   const [dataset] = writerDatasets([{ id: 'd1', name: '订单', unit: 'aa', sectionCode: 's1', design: '思路', datasetId: 'o', rule: {}, rows: [] }])
-  assert.deepEqual(Object.keys(dataset).sort(), ['datasetId', 'id', 'name', 'rows', 'rule'])
+  // units is what the writer must read the measurement unit from.
+  assert.deepEqual(Object.keys(dataset).sort(), ['datasetId', 'id', 'name', 'rows', 'rule', 'units'])
 })
 
 test('readability notes flag process wording, raw field names and a unit name used as a unit', async () => {
@@ -78,4 +79,28 @@ test('a self-contradicting report is detected so the writer must repair it', asy
     items: ['4 个产业当月利润为负。', '9 个产业完成率不足 80%。'] }] }), [])
   assert.deepEqual(reportContradictions({ title: '达成', sections: [
     { heading: 'A', items: ['0 个月为负。'] }, { heading: 'B', items: ['3 个月为负。'] }] }), [])
+})
+
+test('a dataset states its unit through its unit columns', async () => {
+  const { datasetUnitHints, processedManifest, writerDatasets } = await import('../dist/processed-report.js')
+  const rows = [
+    { name: '制冷', yl_sj: '1411.7', cunit: '元', iunit: '1' },
+    { name: '空调', yl_sj: '900.1', cunit: '元', iunit: '1' },
+  ]
+  assert.deepEqual(datasetUnitHints(rows), [{ column: 'cunit', values: ['元'] }, { column: 'iunit', values: ['1'] }])
+  // Values are deduplicated and bounded.
+  const many = Array.from({ length: 20 }, (_, i) => ({ cunit: '单位' + i }))
+  assert.deepEqual(datasetUnitHints(many), [{ column: 'cunit', values: ['单位0', '单位1', '单位2', '单位3', '单位4'] }])
+  // A dataset without a unit column yields no hint.
+  assert.deepEqual(datasetUnitHints([{ amount: '1' }]), [])
+
+  const dataset = { id: 'd1', name: '利润', datasetId: 'ds', rule: {}, rows }
+  assert.deepEqual(processedManifest([dataset])[0].units, datasetUnitHints(rows))
+  assert.deepEqual(writerDatasets([dataset])[0].units, datasetUnitHints(rows))
+
+  const { processedReportPrompt } = await import('../dist/processed-report.js')
+  assert.match(processedReportPrompt, /units/)
+  assert.match(processedReportPrompt, /不换算成/)
+  const { datasetBriefPrompt } = await import('../dist/dataset-brief.js')
+  assert.match(datasetBriefPrompt, /units/)
 })

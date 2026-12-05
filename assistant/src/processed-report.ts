@@ -4,6 +4,8 @@ import { executeSandbox } from './sandbox.js'
 export type ProcessedDataset = {
   id: string; name: string; unit?: string; design?: string; rule: unknown
   datasetId: string; sectionCode?: string; partial?: boolean
+  // The unit the dataset states for its numbers, read from its unit columns.
+  units?: { column: string; values: string[] }[]
   rows: Record<string, unknown>[]; columns?: unknown[]
 }
 
@@ -13,7 +15,8 @@ export type ProcessedDataset = {
  * per-dataset copy of the design, which the request already carries once.
  */
 export function writerDatasets(datasets: ProcessedDataset[]): ProcessedDataset[] {
-  return datasets.map(({ unit: _unit, sectionCode: _section, design: _design, ...dataset }) => dataset)
+  return datasets.map(({ unit: _unit, sectionCode: _section, design: _design, ...dataset }) =>
+    ({ ...dataset, units: datasetUnitHints(dataset.rows) }))
 }
 
 // Wording that describes how the data was checked rather than what it shows.
@@ -56,8 +59,38 @@ export function readabilityNotes(report: ReadableReport, datasets: ProcessedData
 export function processedManifest(datasets: ProcessedDataset[]) {
   return datasets.map(({ rows, ...dataset }) => ({
     ...dataset, fields: [...new Set(rows.flatMap(row => Object.keys(row)))],
-    rowCount: rows.length, examples: rows.slice(0, 2),
+    rowCount: rows.length, examples: rows.slice(0, 2), units: datasetUnitHints(rows),
   }))
+}
+
+// Columns whose value states the unit of the other numbers: the business
+// interfaces return 元/万元 in cunit and iunit, and a writer that guesses 亿
+// instead reports a total ten thousand times too large.
+const unitColumn = /^(?:c|i|r)?unit$|^currency$|单位|币种/i
+
+/**
+ * Lists the unit a dataset states for its numbers, so the writer reads the unit
+ * instead of inferring one from magnitude. Values are deduplicated and bounded,
+ * and a dataset without such a column yields no hint at all.
+ */
+export function datasetUnitHints(rows: Record<string, unknown>[]) {
+  const sample = rows.slice(0, 200)
+  const hints: { column: string; values: string[] }[] = []
+  const columns = [...new Set(sample.flatMap(row => Object.keys(row)))]
+  for (const column of columns) {
+    if (!unitColumn.test(column)) continue
+    const values: string[] = []
+    for (const row of sample) {
+      const value = row[column]
+      if (value === null || value === undefined) continue
+      const text = String(value).trim()
+      if (!text || values.includes(text)) continue
+      values.push(text)
+      if (values.length === 5) break
+    }
+    if (values.length) hints.push({ column, values })
+  }
+  return hints
 }
 
 export const processedReportPrompt = `你为业务读者撰写一份分析结论。三类输入各司其职：
@@ -68,7 +101,7 @@ export const processedReportPrompt = `你为业务读者撰写一份分析结论
 - 每个板块先写结论，再写支撑它的数值，一句话说一件事。
 - 指标、维度和表头使用业务名称：优先用 columns 中的 label，其次用规则和设计中的说法，不出现内部字段名。
 - 数据里的英文枚举和代码值（如 decrease、decreaseOverTarget、below-target）必须译成业务中文说法再写进正文，例如「较目标下降」「低于目标」；同一含义在全篇只用一种说法。确实无法判断业务含义时，写「其他（原值）」而不是直接抛英文标识。
-- 数值的单位只从 label、字段名和规则判断，判断不了就只写数值，不自造单位。比例和金额保留合适的小数位。
+- 数值单位以清单里 units 给出的单位列取值为准（例如 cunit 为「元」、iunit 为「1」），单位列说明整集的金额/数量单位；amounts 的 label 括号内写了单位时以 label 为准。同一指标全篇只用一个单位，不换算成「亿」「万」等，也不省略单位后自行标注量级。units 为空且 label 没有单位时只写数值，不猜单位。比例和金额保留合适的小数位。
 - 同一组数值只展示一次：明细放表格，正文写由表格得出的判断，不逐项复述表格。
 - 不写加工或核对过程，例如口径校验、复核、哪些字段参与汇总、是否全量参与；只写对业务有意义的发现。partial 为 true 的数据集只是部分数据，须在相关结论中注明。
 - 建议必须由具体发现推出；数据太少不足以判断时如实说明，不写空泛建议。
