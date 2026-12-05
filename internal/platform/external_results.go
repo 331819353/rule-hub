@@ -168,7 +168,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 	timeout := 40 * time.Second
 	if output != "" {
-		timeout = datasetProcessingBudget
+		// A conclusion call processes every dataset and then writes the report, so
+		// it needs the dataset budget plus the delegated writing window.
+		timeout = max(datasetProcessingBudget, conclusionServiceBudget)
 	}
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(now.Add(timeout + 5*time.Second))
 	requestCtx := rq.r.Context()

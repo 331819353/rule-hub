@@ -481,8 +481,11 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
 const delegatedReportPrompt = `
 本次有多个数据集。制定计划后，先调用 assign_tasks 把每个数据集分析子任务分配给对应的计划步骤。子任务返回的指标和发现由沙箱从该集完整加工记录计算，已覆盖这些数据集的字段和口径：收到后不必再用 inspect_data 检查已完成的数据集，直接据此确定按设计保留的指标、重点和跨集比较，编写结论函数。结论函数仍须从 rows 重新计算并引用 rows 中的行号。某个子任务未完成时，由你直接完成该数据集的分析。`
 
-// A sub-agent stops early enough to leave the writer time to finish.
-const briefTimeoutMs = 50_000
+// A sub-agent stops early enough to leave the writer time to finish. It runs in
+// parallel with the other sub-agents, and these datasets carry 15-50 rows across
+// 35-45 fields, so a 50 second window cut two of three briefs off mid-analysis and
+// the writer had to redo their work from raw rows.
+const briefTimeoutMs = 110_000
 
 /**
  * Builds one sub-agent task per group of datasets for the conclusion writer.
@@ -644,7 +647,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   // platform asks for it only when its own request has that time left. Both
   // windows stay just under the platform's own attempt budget, so the platform
   // reports the failure instead of the service dying silently.
-  const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 235_000
+  const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 330_000
     : ['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 175_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])

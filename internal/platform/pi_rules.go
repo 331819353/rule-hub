@@ -41,6 +41,10 @@ const piTopicReportBudget = 180 * time.Second
 // keeps a wider window than one dataset's report.
 const piDelegatedReportBudget = 240 * time.Second
 
+// conclusionServiceBudget bounds one published conclusion call: every dataset is
+// processed first and the report is written afterwards, inside one request.
+const conclusionServiceBudget = 8 * time.Minute
+
 // piBudgetKey overrides the attempt budget for one Pi call.
 type piBudgetKey struct{}
 
