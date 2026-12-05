@@ -514,11 +514,15 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
                   <span>{title}</span>
                   {asset && <Badge tone="success">已关联</Badge>}
                 </div>
-                {asset && <TextInput label="默认值" value={stored} readOnly={readOnly}
-                  hint="调用方不传此参数时，本数据集下发该值；留空则用参数自身的默认值。"
-                  onChange={event => setInputDefault(datasetId, input, parameterId, event.target.value, bound)} />}
                 {!readOnly && <RemoveButton name={'移除统一参数 ' + title + ' 与' + rowLabel + '的关联'}
                   onClick={() => setRow(bound.filter(item => item !== parameterId))} />}
+                {/* The default belongs to the parameter, so it takes its own line
+                    under the name instead of squeezing the row. */}
+                {asset && <div className="bound-parameter-default">
+                  <TextInput label="默认值" value={stored} readOnly={readOnly}
+                    hint="调用方不传此参数时，本数据集下发该值；留空则用参数自身的默认值。"
+                    onChange={event => setInputDefault(datasetId, input, parameterId, event.target.value, bound)} />
+                </div>}
               </li>
             })}
           </ol>}

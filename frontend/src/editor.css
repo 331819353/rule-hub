@@ -256,12 +256,19 @@
 }
 .bound-parameters > li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-height: var(--control-height);
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-control);
   background: var(--surface-subtle);
+}
+/* A parameter's default value needs the whole row, so it wraps under the name
+   instead of competing with the status and the remove button. */
+.bound-parameter-default {
+  flex: 1 1 100%;
+  min-width: 0;
 }
 /* Move the status below a long name before breaking its code. The remove button
    keeps its own space at the trailing edge in either layout. */
