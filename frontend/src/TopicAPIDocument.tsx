@@ -1,6 +1,6 @@
 import { Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
-import { APIError, admin, external, stripBase, type JsonObject } from './api'
+import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
 type Parameter = {
@@ -73,6 +73,8 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   const codeInput = useRef<HTMLInputElement>(null)
   const [copyFeedback, setCopyFeedback] = useState('')
 
+  const apiBase = new URL(withBase('/'), window.location.origin).href
+
   async function copyTopicCode() {
     try {
       await navigator.clipboard.writeText(document.topicCode)
@@ -98,7 +100,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
             </div>
             {copyFeedback && <small className="topic-api-feedback" role="status">{copyFeedback}</small>}
           </div>
-          <p className="topic-api-path">接口基址 <code>{window.location.origin}</code></p>
+          <p className="topic-api-path">接口基址 <code>{apiBase}</code></p>
         </div>
         <Guidance className="topic-api-auth">
           <p>调用时请使用获准订阅相应服务的令牌。返回记录和字段取决于 API Key 授权。</p>
@@ -159,7 +161,7 @@ export function TopicAPIDocumentPanel({ path, csrf, version }: { path: string; c
   const shareId = useId()
   const document = result.data?.document
   const available = !!document?.operations.length
-  const share = result.data?.sharePath ? new URL(result.data.sharePath, window.location.origin).href : ''
+  const share = result.data?.sharePath ? new URL(withBase(result.data.sharePath), window.location.origin).href : ''
 
   async function updateShare(method: 'POST' | 'DELETE') {
     setBusy(true)
