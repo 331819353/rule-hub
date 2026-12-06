@@ -28,7 +28,7 @@ def main():
         command(["docker", "run", "--rm", "-v", f"{ROOT}:/src", "-w", "/src", "-v", f"{directory}:/out",
                  "-e", "GOPROXY=" + os.environ.get("GOPROXY", "https://goproxy.cn,direct"),
                  "docker.io/library/golang:1.26.1-bookworm",
-                 "go", "build", "-tags", "rulehub_testlogin", "-o", "/out/rulehub", "./cmd/rulehub"], timeout=900)
+                 "go", "build", "-buildvcs=false", "-tags", "rulehub_testlogin", "-o", "/out/rulehub", "./cmd/rulehub"], timeout=900)
         with database_containers("rulehub-polish-save-" + uuid4().hex[:8], ("postgresql",)) as names:
             ports = provision(names)
             with platform_fixture(directory, binary, ports) as url:

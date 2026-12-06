@@ -1,6 +1,6 @@
 import { ChevronDown } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
-import { adminPreviewStream, arrayValue, textValue, type JsonObject, type SourceTable } from './api'
+import { adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
 import { published } from './ConfigFields'
 import { RuleEffectResults } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
@@ -153,7 +153,7 @@ function RuleDraftReuse({ base, path, config, change, empty }: {
   </>
 }
 
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, openDataScope, actions, saveBridge }: Omit<SceneEditProps, 'change'> & {
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, openDataScope, actions, saveBridge, persistPolish }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -166,6 +166,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   tables?: SourceTable[]
   openDataScope?: () => void
   actions?: ReactNode
+  persistPolish?: (config: JsonObject) => Promise<Resource>
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
   const activePolish = useRef<AbortController | undefined>(undefined)
@@ -254,15 +255,26 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       }
       setOptimizationResult({ ...sent, status: 'complete', pages })
       polishedRules.set(data, sent)
+      const unchanged = unsignedDraftKey(ruleSnapshot.current) === unsignedDraftKey(before)
       change(current => unsignedDraftKey(current) === unsignedDraftKey(before) &&
         (!current.ruleOptimization || current.ruleOptimization === before.ruleOptimization)
         ? { ...current, ruleOptimization: data } : current)
+      // Persist the fresh result immediately so reopening the editor keeps it.
+      if (unchanged && persistPolish) {
+        try {
+          const saved = await persistPolish({ ...ruleSnapshot.current, ruleOptimization: data })
+          setOptimizationResult(current => current && current.status === 'complete' && current.rules === sent.rules
+            ? { ...current, revision: saved.draftRevision } : current)
+        } catch {
+          // The polish result stays visible; the editor reports the save failure.
+        }
+      }
     } catch (error) {
       if (!signal.aborted) setOptimizationResult({ ...sent, status: 'error', error, pages })
     } finally {
       if (activePolish.current === controller) activePolish.current = undefined
     }
-  }, [path, csrf, change])
+  }, [path, csrf, change, persistPolish])
 
   useEffect(() => () => activePolish.current?.abort(), [path])
 
@@ -352,7 +364,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           </details>}
       </Card>
       <Card title="效果预览" className="rule-flow-preview" actions={<Button className="compact-button"
-        aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview}
+        aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview || readOnly}
         onClick={() => setOpenedPreview(previewOpen ? undefined : previewScope)}>
         {previewOpen ? '收起预览' : '开始预览'}<ChevronDown size={16} aria-hidden="true" />
       </Button>}>

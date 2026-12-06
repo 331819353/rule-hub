@@ -522,6 +522,38 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
+  async function persistDraft(stored: JsonObject, signal?: AbortSignal): Promise<Resource> {
+    const body = exists ? { draftRevision: saved.draftRevision, config: stored } : isService ? { code: code.trim(), config: stored } : { config: stored }
+    const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, signal, body })
+    const complete = { ...saved, ...next, config: next.config ?? stored }
+    updateResource(complete)
+    if (!exists) {
+      const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
+      carryPreview(nextPath, previewSettings)
+      navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
+    } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
+    return complete
+  }
+
+  // Auto-persist a freshly generated polish result so reopening the editor keeps
+  // it. The polish card remains responsible for generating; this only stores it.
+  async function persistPolish(stored: JsonObject): Promise<Resource> {
+    if (busy || !canEdit) throw new Error('当前无法保存润色结果。')
+    begin('save')
+    const controller = new AbortController()
+    saving.current = controller
+    try {
+      setConfig(stored)
+      return await persistDraft(stored, controller.signal)
+    } catch (problem) {
+      await handleFailure(problem)
+      throw problem
+    } finally {
+      saving.current = undefined
+      setBusy('')
+    }
+  }
+
   async function save() {
     if (busy || !canEdit) return
     if ((isService && !/^[A-Za-z0-9_-]+$/.test(code.trim())) || (!ruleConfiguration && !textValue(config.name).trim())) {
@@ -538,16 +570,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       // also dropped from the form the save leaves behind.
       const persist = async (stored = edited) => {
         if (stored !== edited) setConfig(stored)
-        const body = exists ? { draftRevision: saved.draftRevision, config: stored } : isService ? { code: code.trim(), config: stored } : { config: stored }
-        const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, body })
-        const complete = { ...saved, ...next, config: next.config ?? stored }
-        updateResource(complete)
-        if (!exists) {
-          const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
-          carryPreview(nextPath, previewSettings)
-          navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
-        } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
-        return complete.config
+        const complete = await persistDraft(stored, controller.signal)
+        return complete.config ?? stored
       }
       // Rule configurations save through the flow, which keeps a polish result
       // only while it still matches the stored rules. Polishing itself is
@@ -860,6 +884,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
           : !unitBindingSaved && <Guidance>保存新绑定后将按该分析单元版本预览。</Guidance>}
       </Card>
       <RuleConfigurationFlow {...shared} base={base} config={ruleConfig} savedConfig={saved.config} tables={tables.data} saveBridge={ruleSaveBridge}
+        persistPolish={ruleConfiguration ? persistPolish : undefined}
         path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision && unitBindingSaved && !!analysisUnitVersion}
         previewUnavailable={!analysisUnitVersion ? '绑定已发布的分析单元版本后可预览。'
           : !saved.draftRevision || !unitBindingSaved ? '保存草稿后可润色规则并查看效果预览。' : undefined}
