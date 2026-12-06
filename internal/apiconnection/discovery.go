@@ -79,7 +79,7 @@ func (p *Tester) DiscoverResult(ctx context.Context, cfg Config, credentials Cre
 	result.Columns, result.Excluded = inferColumns(collected.rows)
 	usable := make([]string, 0, len(result.Columns))
 	for _, column := range result.Columns {
-		if !column.Nullable && column.Type != "" {
+		if column.Type != "" {
 			usable = append(usable, column.Name)
 		}
 	}
@@ -359,25 +359,27 @@ func jsonKind(raw json.RawMessage) string {
 	return "decimal"
 }
 
-// chooseSortKey picks the smallest non-null field that identifies every sampled
-// row, preferring an explicit identifier over a number that merely looks unique.
+// chooseSortKey picks the smallest field that identifies every sampled row,
+// preferring an explicit identifier over a number that merely looks unique.
+// Registered fields are never required, so a nullable field is still usable:
+// fields without nulls are tried first, and nulls sort after every value.
 func chooseSortKey(rows []map[string]json.RawMessage, columns []DiscoveredColumn, usable []string) ([]string, string) {
 	// Identifier-looking fields make better keys than a numeric measure that
-	// merely happens to differ row by row, so they are tried first.
+	// merely happens to differ row by row, so they are tried first. Fields the
+	// sample never left empty come before those that may hold null.
 	ordered := make([]DiscoveredColumn, 0, len(columns))
-	for _, column := range columns {
-		if !column.Nullable && looksLikeIdentifier(column.Name) {
-			ordered = append(ordered, column)
-		}
-	}
-	for _, column := range columns {
-		if !column.Nullable && !looksLikeIdentifier(column.Name) {
-			ordered = append(ordered, column)
+	for _, nullable := range []bool{false, true} {
+		for _, identifier := range []bool{true, false} {
+			for _, column := range columns {
+				if column.Nullable == nullable && looksLikeIdentifier(column.Name) == identifier {
+					ordered = append(ordered, column)
+				}
+			}
 		}
 	}
 	for _, column := range ordered {
 		if uniqueAcrossRows(rows, []string{column.Name}) {
-			return []string{column.Name}, "字段 " + column.Name + " 在样本中每行都不同且均非空，可直接作为稳定排序键"
+			return []string{column.Name}, "字段 " + column.Name + " 在样本中每行都不同，可直接作为稳定排序键"
 		}
 	}
 	// A field can be unique per page yet repeat across the full result, so pairs
@@ -414,7 +416,7 @@ func chooseSortKey(rows []map[string]json.RawMessage, columns []DiscoveredColumn
 		return keys, "样本中未找到唯一字段，暂用 " + strings.Join(keys, "、") +
 			" 组合；如分页出现重复或漏行，请调整排序键"
 	}
-	return nil, "响应中没有可用作排序键的非空字段"
+	return nil, "响应中没有可用作排序键的字段"
 }
 
 func looksLikeIdentifier(name string) bool {
@@ -437,7 +439,10 @@ func uniqueAcrossRows(rows []map[string]json.RawMessage, names []string) bool {
 		for _, name := range names {
 			raw, ok := row[name]
 			if !ok || isNullJSON(raw) {
-				return false
+				// A null key value is allowed, but two rows that share it are not
+				// unique, so nulls take part in the identity like any other value.
+				parts = append(parts, "\x00null")
+				continue
 			}
 			parts = append(parts, string(bytes.TrimSpace(raw)))
 		}

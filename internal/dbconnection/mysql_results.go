@@ -177,7 +177,7 @@ func mysqlResultDescription(ctx context.Context, q mysqlQueryer, cfg Config, rel
 
 func mysqlKeyAvailable(columns []ResultColumn, key []string) bool {
 	return len(key) > 0 && !slices.ContainsFunc(key, func(name string) bool {
-		return !slices.ContainsFunc(columns, func(column ResultColumn) bool { return column.Name == name && !column.Nullable })
+		return !slices.ContainsFunc(columns, func(column ResultColumn) bool { return column.Name == name })
 	})
 }
 

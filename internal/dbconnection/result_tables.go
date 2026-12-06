@@ -18,7 +18,7 @@ const MaxLocalResultRows = 10000
 
 var (
 	ErrResultTableNotFound  = errors.New("result table unavailable")
-	ErrResultTableKey       = errors.New("result table has no supported non-null unique key")
+	ErrResultTableKey       = errors.New("result table has no supported unique key")
 	ErrResultTableChanged   = errors.New("result table definition changed")
 	ErrResultTableScanLimit = errors.New("result table exceeds the local scan limit")
 )
@@ -29,9 +29,11 @@ type Relation struct {
 }
 
 type ResultColumn struct {
-	Name     string `json:"columnName"`
-	Type     string `json:"type"`
-	Nullable bool   `json:"nullable"`
+	Name string `json:"columnName"`
+	Type string `json:"type"`
+	// Nullable records what the source declares. It never restricts a read:
+	// registered fields are never required, so nulls are always accepted.
+	Nullable bool `json:"nullable"`
 
 	nativeType string
 }
@@ -178,7 +180,7 @@ func describeLocalResult(ctx context.Context, tx pgx.Tx, relation Relation) (Res
 		WHERE i.indrelid=$1 AND i.indisunique AND i.indisvalid AND i.indisready AND i.indpred IS NULL
 		  AND i.indexprs IS NULL AND k.position<=i.indnkeyatts
 		GROUP BY i.indexrelid, i.indisprimary, i.indnkeyatts
-		HAVING count(*)=i.indnkeyatts AND bool_and(a.attnotnull)
+		HAVING count(*)=i.indnkeyatts
 		ORDER BY i.indisprimary DESC, i.indexrelid`, result.OID)
 	if err != nil {
 		return ResultTable{}, err
@@ -250,6 +252,8 @@ func (target ResultTarget) ReadPage(ctx context.Context, password string, regist
 
 // Integer tuples have the same total order in the engine and all supported
 // SQL dialects, regardless of the source's string collation or time zone.
+// Only keys the source declares as never null qualify, because cursor paging
+// compares key values in SQL; a nullable key falls back to a full ordered read.
 func HasIntegerPageKey(table engine.Table) bool {
 	if len(table.SortKeyFieldIDs) == 0 || len(table.SortKeyFieldIDs) > 8 {
 		return false
@@ -442,7 +446,9 @@ func ValidateResultDefinition(registered, current ResultTable, table engine.Tabl
 	}
 	for _, field := range table.Fields {
 		index := slices.IndexFunc(current.Columns, func(col ResultColumn) bool { return col.Name == field.ColumnName })
-		if index < 0 || current.Columns[index].Type != field.Type || current.Columns[index].Nullable != field.Nullable {
+		// Nullability is never a registration contract: a column that became
+		// nullable still reads, so only the column and its type are compared.
+		if index < 0 || current.Columns[index].Type != field.Type {
 			return ErrResultTableChanged
 		}
 	}

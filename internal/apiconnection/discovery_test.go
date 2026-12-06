@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -257,5 +258,25 @@ func TestCollectSampleValuesKeepsOnlyCategories(t *testing.T) {
 	}
 	if got["name"] != nil || got["typeCode"] != nil || got["label"] != nil {
 		t.Fatalf("free text, identifiers and the sort key must not be sampled: %#v", got)
+	}
+}
+
+// Registered fields are never required, so a nullable column is still usable as
+// a sort key: nulls take part in the identity and sort after every value.
+func TestChooseSortKeyAcceptsNullableColumn(t *testing.T) {
+	rows := []map[string]json.RawMessage{
+		{"note": json.RawMessage(`null`)},
+		{"note": json.RawMessage(`"a"`)},
+	}
+	columns := []DiscoveredColumn{{Name: "note", Type: "string", Nullable: true}}
+	keys, reason := chooseSortKey(rows, columns, []string{"note"})
+	if len(keys) != 1 || keys[0] != "note" || reason == "" {
+		t.Fatalf("a nullable unique column must be usable: %#v (%s)", keys, reason)
+	}
+	// Two rows sharing the same null value are not unique, so the column is no
+	// longer presented as a stable key and falls back to the advisory choice.
+	repeated := append(rows, map[string]json.RawMessage{"note": json.RawMessage(`null`)})
+	if keys, reason := chooseSortKey(repeated, columns, []string{"note"}); strings.Contains(reason, "每行都不同") {
+		t.Fatalf("repeated null key values must not count as unique: %#v (%s)", keys, reason)
 	}
 }

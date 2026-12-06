@@ -214,7 +214,7 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 	keys := make([]Field, 0, len(table.SortKeyFieldIDs))
 	for _, id := range table.SortKeyFieldIDs {
 		field, ok := physicalFields[id]
-		if !ok || !supportedType(field.Type) || field.Type == "stringList" || field.Nullable {
+		if !ok || !supportedType(field.Type) || field.Type == "stringList" {
 			return nil, sourceConfigurationError("结果表的排序键无效")
 		}
 		keys = append(keys, field)
@@ -229,6 +229,11 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 			return nil, &Error{Code: "INVALID_CURSOR", Message: "续页位置的排序键无效"}
 		}
 		for i, field := range keys {
+			if opts.After[i] == nil {
+				// A null key value is a valid continuation position.
+				after = append(after, nil)
+				continue
+			}
 			value, valid := normalized(field.Type, opts.After[i])
 			if !valid {
 				return nil, &Error{Code: "INVALID_CURSOR", Message: "续页位置的排序键无效"}
@@ -244,10 +249,9 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 		}
 		if hasOrgField {
 			id, ok := source[orgField.ID].(string)
-			if !ok {
-				return nil, sourceConfigurationError("业务行的组织字段不符合登记契约")
-			}
-			if !slices.Contains(opts.OrganizationIDs, id) {
+			// A row whose organization value is missing or null belongs to no
+			// authorized scope, so it is skipped instead of failing the read.
+			if !ok || !slices.Contains(opts.OrganizationIDs, id) {
 				continue
 			}
 		}
@@ -255,9 +259,8 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 		for _, field := range fields {
 			value, present := source[field.ID]
 			if !present || value == nil {
-				if !present || !field.Nullable {
-					return nil, sourceConfigurationError("业务行缺少已登记字段")
-				}
+				// Registered fields are never required: a missing or null source
+				// value reads as null.
 				row[field.ID] = nil
 				continue
 			}
@@ -287,13 +290,28 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 	return candidates, nil
 }
 
+// compareKey orders source keys. Registered fields are never required, so a
+// key may hold null; nulls sort after every value to keep one total order
+// across runs, pages and connectors.
 func compareKey(fields []Field, a, b []any) int {
 	for i, field := range fields {
-		if n := compare(field.Type, a[i], b[i]); n != 0 {
+		if n := compareKeyValue(field.Type, a[i], b[i]); n != 0 {
 			return n
 		}
 	}
 	return 0
+}
+
+func compareKeyValue(kind string, left, right any) int {
+	switch {
+	case left == nil && right == nil:
+		return 0
+	case left == nil:
+		return 1
+	case right == nil:
+		return -1
+	}
+	return compare(kind, left, right)
 }
 
 func applyRules(row RawRow, cfg Config, logic, styles []preparedRule, projection accessProjection) (Row, bool) {

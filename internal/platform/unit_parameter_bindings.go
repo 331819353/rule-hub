@@ -193,7 +193,9 @@ func unitParameterBindingIssue(binding engine.UnifiedParameterFieldBinding, para
 			return fmt.Sprintf("/valueMap/%d/from", i), "来源值不能重复"
 		}
 		to, valid := normalizeUnitParameterValue(field.Type, pair.To)
-		nullable := binding.ValueSource == "valueMap" && field.Nullable && pair.HasTargetValue() && pair.To == nil
+		// Registered fields are never required, so mapping a parameter to a null
+		// field value is always allowed.
+		nullable := binding.ValueSource == "valueMap" && pair.HasTargetValue() && pair.To == nil
 		if ordered && !valid {
 			return fmt.Sprintf("/valueMap/%d/to", i), "大小比较须选择与字段类型匹配的非空值"
 		}

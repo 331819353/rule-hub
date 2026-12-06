@@ -45,8 +45,7 @@ function targetConfigured(asset: ParameterAsset, target: UnitParameterTarget, fi
   if (!field || !target.transform) return false
   if (supportsValueMap(asset, field) && usesValueMap(target)) {
     return target.transform === 'identity' && bindingOperators(asset, field.type).includes(target.operator) &&
-      (target.valueMap ?? []).every(({ from, to }) => typeof from === 'string' &&
-        (typeof to === 'string' || to === null && field.nullable))
+      (target.valueMap ?? []).every(({ from, to }) => typeof from === 'string' && (typeof to === 'string' || to === null))
   }
   if (target.transform !== 'auto') return !!target.operator
   return supportsField(asset, field.type) && bindingOperators(asset, field.type).includes(target.operator)

@@ -150,8 +150,8 @@ func TestUnitValueMapMatchesMultipleFieldValuesAndNull(t *testing.T) {
 	}
 	nonNullable := field
 	nonNullable.Nullable = false
-	if path, _ := unitParameterBindingIssue(binding, "string", nonNullable); path != "/valueMap/2/to" {
-		t.Fatalf("a non-nullable field should reject a null target, got %s", path)
+	if path, message := unitParameterBindingIssue(binding, "string", nonNullable); message != "" {
+		t.Fatalf("registered fields are never required, so a null target stays valid at %s: %s", path, message)
 	}
 	missingTarget := strings.Replace(raw, `{"from":"unset","to":null}`, `{"from":"unset"}`, 1)
 	modified, err := engine.DecodeConfig(json.RawMessage(missingTarget))

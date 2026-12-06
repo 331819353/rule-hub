@@ -64,12 +64,12 @@ func apiResultDescription(input apiResultInput, endpoint apiconnection.ResultEnd
 		columns[column.Name] = column
 	}
 	if len(input.SortKey) == 0 {
-		return relation, invalid("请选择至少一个稳定且非空的排序键", "/api/sortKeyColumnNames")
+		return relation, invalid("请选择至少一个稳定的排序键", "/api/sortKeyColumnNames")
 	}
 	keys := make(map[string]bool, len(input.SortKey))
 	for _, name := range input.SortKey {
-		if columns[name].Name == "" || columns[name].Nullable || keys[name] {
-			return relation, invalid("排序键须由已登记的非空字段组成且字段不能重复", "/api/sortKeyColumnNames")
+		if columns[name].Name == "" || keys[name] {
+			return relation, invalid("排序键须由已登记的字段组成且字段不能重复", "/api/sortKeyColumnNames")
 		}
 		keys[name] = true
 	}
@@ -212,8 +212,11 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 	return reader(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
 		if orgColumn != "" {
 			var org string
-			if raw := bytes.TrimSpace(record[orgColumn]); len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &org) != nil {
-				return apiconnection.ErrResponseInvalid
+			raw := bytes.TrimSpace(record[orgColumn])
+			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &org) != nil {
+				// A record without an organization value belongs to no authorized
+				// scope, so it is skipped instead of failing the read.
+				return nil
 			}
 			if !slices.Contains(orgs, org) {
 				return nil
@@ -226,13 +229,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 			value, valid := apiFieldValue(raw, field)
 			if !valid {
 				// Describe the defect without disclosing an unprojected column or value.
-				reason := "字段值与登记类型不符"
-				if len(raw) == 0 {
-					reason = "缺少登记的必填字段"
-				} else if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-					reason = "必填字段为 null"
-				}
-				return &apiRowMismatch{row: authorizedRows, reason: reason, column: field.ColumnName}
+				return &apiRowMismatch{row: authorizedRows, reason: "字段值与登记类型不符", column: field.ColumnName}
 			}
 			row[field.ID] = value
 		}
@@ -257,7 +254,9 @@ func (e *apiRowMismatch) Unwrap() error { return apiconnection.ErrResponseInvali
 
 func apiFieldValue(raw json.RawMessage, field engine.Field) (any, bool) {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return nil, field.Nullable
+		// Registered fields are never required: a missing or null value reads as
+		// null, whatever the source declared about nullability.
+		return nil, true
 	}
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))

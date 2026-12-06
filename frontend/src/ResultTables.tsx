@@ -5,7 +5,7 @@ import { Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, L
 import { FieldChoices } from './WorkspaceAdmin'
 
 type Relation = { schema: string; table: string }
-type Column = { columnName: string; type: string; nullable: boolean }
+type Column = { columnName: string; type: string; nullable?: boolean }
 type Description = Relation & { columns: Column[]; sortKeyColumnNames: string[] }
 type Registration = SourceTable & Relation & { organizationIds: string[]; registeredAt: string; api?: unknown; sampleValues?: Record<string, string[]> }
 type FieldUpdate = Registration & { affectedSceneCodes?: string[] }
@@ -23,7 +23,7 @@ type Props = {
 }
 
 const collection = '/result-table-registrations'
-const exampleAPIFields = '[\n  { "columnName": "id", "type": "integer", "nullable": false }\n]'
+const exampleAPIFields = '[\n  { "columnName": "id", "type": "integer" }\n]'
 const apiTypes = ['string', 'integer', 'decimal', 'boolean', 'date', 'timestamp']
 const typeLabels: Record<string, string> = { string: '文本', integer: '整数', decimal: '小数', boolean: '布尔', date: '日期', timestamp: '时间戳' }
 
@@ -40,10 +40,12 @@ function parseAPIFields(text: string): Column[] | undefined {
     if (!Array.isArray(input) || input.length < 1 || input.length > 128) return undefined
     const columns: Column[] = []
     for (const item of input) {
+      // Nullability is accepted for compatibility but never restricts a read:
+      // registered fields are never required.
       const { columnName, type, nullable } = objectValue(item)
       if (typeof columnName !== 'string' || !columnName.trim() || columns.some(column => column.columnName === columnName) ||
         typeof type !== 'string' || !apiTypes.includes(type) || (nullable !== undefined && typeof nullable !== 'boolean')) return undefined
-      columns.push({ columnName, type, nullable: nullable ?? false })
+      columns.push({ columnName, type })
     }
     return columns
   } catch {
@@ -112,10 +114,10 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
   const allowedColumns = new Set([...(selected ?? detail?.columns.map(column => column.columnName) ?? []), ...requiredColumns])
   const orgs = organizations.split(/[,，]/).map(org => org.trim()).filter(Boolean)
   const apiValid = !!apiColumns && apiSortKey.length > 0 && new Set(apiSortKey).size === apiSortKey.length &&
-    apiSortKey.every(key => apiColumns.some(column => column.columnName === key && !column.nullable)) &&
+    apiSortKey.every(key => apiColumns.some(column => column.columnName === key)) &&
     Boolean(endpoint.nextCursorPath.trim()) === Boolean(endpoint.cursorParameter.trim())
   const canSave = !!selectedSource && (api ? apiValid : !!target) && !!detail && !!name.trim() && allowedColumns.size > 0 &&
-    (range === 'isolated' || (orgs.length > 0 && detail.columns.some(column => column.columnName === organizationColumn && column.type === 'string' && !column.nullable)))
+    (range === 'isolated' || (orgs.length > 0 && detail.columns.some(column => column.columnName === organizationColumn && column.type === 'string')))
   function choose(relation: Relation | undefined) {
     setTarget(relation)
     setTargetKey(relation ? JSON.stringify(relation) : '')
@@ -181,16 +183,16 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
                 onChange={event => setEndpoint({ ...endpoint, cursorParameter: event.target.value })} />
             </div>
             <TextArea label="接口字段定义" rows={5} value={apiFields} readOnly={pending} aria-invalid={!apiColumns} className="monospace"
-              hint={'JSON 数组。每项包含 columnName、type 和 nullable。支持 ' + apiTypes.join('、') + '。'}
+              hint={'JSON 数组。每项包含 columnName 和 type，nullable 可省略；字段值允许为空。支持 ' + apiTypes.join('、') + '。'}
               onChange={event => { setAPIFields(event.target.value); setSelected(undefined) }} />
-            <TextInput label="稳定排序键" value={apiSort} hint="填写能唯一标识记录的非空字段名，多个字段用逗号分隔。" readOnly={pending}
+            <TextInput label="稳定排序键" value={apiSort} hint="填写能唯一标识记录的字段名，多个字段用逗号分隔。" readOnly={pending}
               onChange={event => setAPISort(event.target.value)} />
           </>}
           <aside aria-label="结果表要求">
             <Guidance className="management-field-guidance">
               <dl className="management-metadata">
                 <div><dt>支持的数据源</dt><dd>MySQL、StarRocks、PostgreSQL、Oracle 和 HTTP API</dd></div>
-                <div><dt>排序键</dt><dd>{detail?.sortKeyColumnNames.join('、') || '主键或非空唯一键'}</dd></div>
+                <div><dt>排序键</dt><dd>{detail?.sortKeyColumnNames.join('、') || '主键或唯一键'}</dd></div>
                 <div><dt>分析单元查数</dt><dd>登记后，为预览人员授予字段和行范围。</dd></div>
               </dl>
             </Guidance>
@@ -207,8 +209,8 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
           </div>
           {range === 'organization' && <div className="field-grid management-pair">
             <Select label="组织字段" value={organizationColumn} disabled={pending} onChange={e => setOrgColumn(e.target.value)}>
-              <option value="">请选择非空文本字段</option>
-              {detail.columns.filter(column => column.type === 'string' && !column.nullable).map(column => <option key={column.columnName}>{column.columnName}</option>)}
+              <option value="">请选择文本字段</option>
+              {detail.columns.filter(column => column.type === 'string').map(column => <option key={column.columnName}>{column.columnName}</option>)}
             </Select>
             <TextInput label="可授权组织" hint="多个组织标识用逗号分隔" value={organizations} readOnly={pending} onChange={e => setOrganizations(e.target.value)} />
           </div>}
@@ -275,11 +277,12 @@ function ResultDetail({ base, root, csrf, userId, canGrant, tableId, link, navig
 
 /**
  * RegistrationFields lists the registered fields with their original name,
- * alias, type, nullability and the sample values discovery recorded. For an
- * interface result the administrator can correct an inferred type: changed
- * types are saved together, after the platform has read the whole interface
- * result under them, and the confirmation warns that published rules using a
- * changed field must be republished. Database tables show their types read-only.
+ * alias, type and the sample values discovery recorded. Registered fields are
+ * never required, so nullability is not shown or enforced. For an interface
+ * result the administrator can correct an inferred type: changed types are
+ * saved together, after the platform has read the whole interface result under
+ * them, and the confirmation warns that published rules using a changed field
+ * must be republished. Database tables show their types read-only.
  */
 function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf: string; entry: Registration; onSaved: () => void }) {
   const editable = !!entry.api
@@ -336,7 +339,7 @@ function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf
       onSaved()
     }} />}
     <TableScroll label="登记字段"><table className="management-list-table registration-fields">
-      <thead><tr><th scope="col">原名</th><th scope="col">别名</th><th scope="col">类型</th><th scope="col">可空</th><th scope="col">样本取值</th></tr></thead>
+      <thead><tr><th scope="col">原名</th><th scope="col">别名</th><th scope="col">类型</th><th scope="col">样本取值</th></tr></thead>
       <tbody>{fields.map(field => {
         const role = field.fieldId === entry.organizationFieldId ? '组织字段' : entry.sortKeyFieldIds?.includes(field.fieldId) ? '排序键' : ''
         const value = types[field.fieldId] ?? field.type
@@ -349,7 +352,6 @@ function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf
                 {apiTypes.map(type => <option key={type} value={type}>{typeLabels[type]}</option>)}
               </select>
             : typeLabels[field.type] ?? field.type}</td>
-          <td data-label="可空">{field.nullable ? '是' : '否'}</td>
           <td data-label="样本取值" className="management-description">{entry.sampleValues?.[field.fieldId]?.join('、') ?? '—'}</td>
         </tr>
       })}</tbody>

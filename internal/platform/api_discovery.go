@@ -95,7 +95,7 @@ func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organization
 		samples:        samples,
 	}
 	if len(input.SortKey) == 0 {
-		return nil, 0, invalid("接口响应中没有可用于分页的非空字段，请确认返回数据", "/name")
+		return nil, 0, invalid("接口响应中没有可用于分页的稳定字段，请确认返回数据", "/name")
 	}
 	view, status, err := s.registerAPIResult(rq, sourceID, name, input, fields, organizationColumn, organizations)
 	if err != nil {

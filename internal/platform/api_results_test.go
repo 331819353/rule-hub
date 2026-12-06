@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"rulehub/internal/apiconnection"
+	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -92,5 +93,61 @@ func TestFetchAPIResultUsesDeclaredTypesAndOrganizationGrant(t *testing.T) {
 	}
 	if rows[0]["amount"] != "1234.125" || rows[0]["event"] != "2026-11-29T00:00:00Z" || rows[1]["amount"] != nil {
 		t.Fatalf("incorrect field normalization: %v", rows)
+	}
+}
+
+// Registered fields are never required: a record may return null for a field the
+// registration declared as never null, or omit it entirely, and a record without
+// an organization value belongs to no authorized scope.
+func TestFetchAPIResultAcceptsNullAndMissingFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"rows":[
+			{"id":1,"org":"allowed","amount":10,"event":"2026-11-29T08:00:00+08:00"},
+			{"id":2,"org":"allowed","amount":null,"event":null},
+			{"id":3,"org":"allowed"},
+			{"id":4,"org":null,"amount":1,"event":"2026-11-30T00:00:00Z"}
+		]}`)
+	}))
+	defer server.Close()
+	s := &Server{apiTester: apiconnection.NewTester(true)}
+	table := engine.Table{OrganizationFieldID: "org", SortKeyFieldIDs: []string{"id"}, Fields: []engine.Field{
+		{ID: "org", ColumnName: "org", Type: "string"},
+		{ID: "id", ColumnName: "id", Type: "integer"},
+		{ID: "amount", ColumnName: "amount", Type: "decimal"},
+		{ID: "event", ColumnName: "event", Type: "timestamp"},
+	}}
+	rows, err := s.fetchAPIResult(context.Background(), table, []string{"allowed"}, apiconnection.Config{BaseURL: server.URL},
+		apiconnection.Credentials{}, apiconnection.ResultEndpoint{RecordsPath: "$.rows"})
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("rows %v, error %v", rows, err)
+	}
+	if rows[0]["amount"] != "10" || rows[1]["amount"] != nil || rows[1]["event"] != nil ||
+		rows[2]["amount"] != nil || rows[2]["event"] != nil {
+		t.Fatalf("null and missing values must both read as null: %v", rows)
+	}
+}
+
+// Registration no longer requires a non-null sort key or organization column.
+func TestAPIResultDescriptionAcceptsNullableSortKey(t *testing.T) {
+	input := apiResultInput{
+		Columns: []dbconnection.ResultColumn{
+			{Name: "key", Type: "string", Nullable: true},
+			{Name: "amount", Type: "decimal", Nullable: true},
+		},
+		SortKey: []string{"key"},
+	}
+	relation, err := apiResultDescription(input, apiconnection.ResultEndpoint{RecordsPath: "$.rows"})
+	if err != nil || len(relation.SortKey) != 1 || relation.SortKey[0] != "key" {
+		t.Fatalf("a nullable sort key must be accepted: %+v, err %v", relation, err)
+	}
+	duplicate := input
+	duplicate.SortKey = []string{"key", "key"}
+	if _, err := apiResultDescription(duplicate, apiconnection.ResultEndpoint{RecordsPath: "$.rows"}); err == nil {
+		t.Fatal("a repeated sort key column must still be refused")
+	}
+	unregistered := input
+	unregistered.SortKey = []string{"missing"}
+	if _, err := apiResultDescription(unregistered, apiconnection.ResultEndpoint{RecordsPath: "$.rows"}); err == nil {
+		t.Fatal("a sort key outside the registration must still be refused")
 	}
 }

@@ -28,7 +28,14 @@ type sourceOrder []Field
 func (order sourceOrder) item(row RawRow) (sourceItem, error) {
 	key := make([]any, len(order))
 	for i, f := range order {
-		v, ok := normalized(f.Type, row[f.ID])
+		raw := row[f.ID]
+		if raw == nil {
+			// Registered fields are never required, so a null key value is kept
+			// and ordered after every value.
+			key[i] = nil
+			continue
+		}
+		v, ok := normalized(f.Type, raw)
 		if !ok {
 			return sourceItem{}, sourceConfigurationError("源行的稳定键不符合登记契约")
 		}
@@ -222,7 +229,7 @@ func WalkSourceRows(ctx context.Context, table Table, orgs []string, knownOrder 
 	fields := fieldTypes(Config{}, table)
 	for _, id := range table.SortKeyFieldIDs {
 		f, ok := fields[id]
-		if !ok || f.Nullable || !supportedType(f.Type) || f.Type == "stringList" {
+		if !ok || !supportedType(f.Type) || f.Type == "stringList" {
 			return sourceConfigurationError("结果表的排序键无效")
 		}
 		order = append(order, f)
@@ -249,10 +256,9 @@ func WalkSourceRows(ctx context.Context, table Table, orgs []string, knownOrder 
 		}
 		if table.OrganizationFieldID != "" {
 			org, ok := row[table.OrganizationFieldID].(string)
-			if !ok {
-				return sourceConfigurationError("业务行的组织字段不符合登记契约")
-			}
-			if !slices.Contains(orgs, org) {
+			// A row whose organization value is missing or null belongs to no
+			// authorized scope, so it is skipped instead of failing the scan.
+			if !ok || !slices.Contains(orgs, org) {
 				return nil
 			}
 		}

@@ -134,7 +134,7 @@ func describeOracleResult(query oracleQuery, relation Relation) (ResultTable, er
 	for _, key := range keys {
 		if !slices.ContainsFunc(key.columns, func(name string) bool {
 			return !slices.ContainsFunc(result.Columns, func(column ResultColumn) bool {
-				return column.Name == name && !column.Nullable
+				return column.Name == name
 			})
 		}) {
 			result.SortKey = key.columns

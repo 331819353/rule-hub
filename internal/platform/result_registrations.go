@@ -141,7 +141,7 @@ func resultSourceError(ctx context.Context, err error) error {
 	case errors.Is(err, dbconnection.ErrResultTableNotFound):
 		return issue(404, "RESOURCE_NOT_FOUND", "当前连接无法读取所选结果表", "/table")
 	case errors.Is(err, dbconnection.ErrResultTableKey):
-		return badConfig("/table", "结果表须具备可用的主键或非空唯一键")
+		return badConfig("/table", "结果表须具备可用的主键或唯一键")
 	case errors.Is(err, dbconnection.ErrResultTableChanged):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "数据库中的结果表定义已变更，请核对登记", "/table")
 	case errors.Is(err, dbconnection.ErrResultTableScanLimit):
@@ -323,8 +323,9 @@ func registrationMetadata(sourceID, name string, relation dbconnection.ResultTab
 		ids[column.Name], aliases[alias] = id, true
 		table.Fields = append(table.Fields, engine.Field{ID: id, Alias: alias, ColumnName: column.Name, Type: column.Type, Nullable: column.Nullable})
 		if column.Name == orgColumn {
-			if column.Type != "string" || column.Nullable {
-				return table, badConfig("/organizationColumn", "组织字段须为非空文本列")
+			// Nullability never restricts a read, so only the type is checked.
+			if column.Type != "string" {
+				return table, badConfig("/organizationColumn", "组织字段须为文本列")
 			}
 			table.OrganizationFieldID = id
 		}

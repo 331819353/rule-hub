@@ -82,10 +82,19 @@ func TestSQLSourceProjectionMatchesFullExecution(t *testing.T) {
 			t.Fatalf("expected source contract validation, got %v", err)
 		}
 	}
+	// Registered fields are never required, so a row that does not carry one
+	// reads it as null: full-row validation and the projected read agree.
 	strict := opts
 	strict.SourceProjection = SourceProjection{}
-	requireContractError(projected, strict)
+	if got, err := run(projected, strict); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("full-row validation of a projected read: %+v, err %v; want %+v", got, err, want)
+	}
 	delete(projected[0], "comparison")
+	missing, err := run(projected, opts)
+	if err != nil || len(missing.Rows) == 0 || missing.Rows[0].Data["urgency"] != "normal" {
+		t.Fatalf("a missing registered field must read as null: %+v, err %v", missing, err)
+	}
+	projected[0]["comparison"] = 1
 	requireContractError(projected, opts)
 	params["optional"] = "yes"
 	applied, err = CheckQuery(cfg, table, params, opts)
