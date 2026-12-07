@@ -3,10 +3,12 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"time"
 
+	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -156,7 +158,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	now := time.Now().UTC()
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, processedCacheVersion, output, service.Code, v.Version,
+	// "raw-analysis" separates conclusions written from raw rows from earlier
+	// conclusions written from processed datasets.
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, processedCacheVersion, "raw-analysis", output, service.Code, v.Version,
 		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
 	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
 	var cached processedTopicResult[json.RawMessage]
@@ -183,6 +187,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	sections := []body{}
 	var sectionInputs [][]conclusionDatasetInput
+	var sectionJobs []*unitAnalysisJob
 	// Per-section design and the datasets left out of it. Only the conclusion
 	// output degrades: data and rule outputs still return all datasets or fail.
 	var sectionDesigns []string
@@ -226,6 +231,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		results := []body{}
 		combined := map[string]*combinedGroup{}
 		var unitInputs []conclusionDatasetInput
+		// The conclusion output writes each unit from the raw public rows of its
+		// datasets, its design and its rules as authored, not from script output.
+		job := &unitAnalysisJob{title: entry.Title, design: rulePreviewAnalysis(scene, rule.Config), logic: scene.AgentLogicRules, style: scene.AgentStyleRules}
 		var failures []datasetFailure
 		var partials []datasetPartial
 		for datasetIndex, dataset := range datasets {
@@ -267,6 +275,24 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}
+			if output == outputConclusions {
+				sample, proof, partial, err := s.publishedRawSample(rq, caller, datasetConfig, binding, declared[i], applied)
+				if err != nil {
+					if skip(err) {
+						continue
+					}
+					return nil, sectionError(err, entry.Code, true)
+				}
+				results = append(results, body{"datasetId": dataset.DatasetID, "name": name, "sourceRowCount": len(sample.Rows),
+					"truncated": sample.Truncated, "method": "unit-analysis", "conclusions": []body{}})
+				if partial != nil {
+					partials = append(partials, datasetPartial{DatasetID: dataset.DatasetID, Name: name, partialRead: *partial})
+				}
+				proofs = append(proofs, proof)
+				sourceRows += len(sample.Rows)
+				job.add(entry.Code, entry.Title, rulePreviewScope(scene, dataset.DatasetID), name, sample)
+				continue
+			}
 			snapshot, proof, err := s.publishedDatasetSnapshot(rq, now, caller, ruleRef, datasetConfig, binding, name, declared[i],
 				*script, rulePreviewScope(scene, dataset.DatasetID), applied, output == outputConclusions)
 			if err != nil {
@@ -306,6 +332,13 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 		}
 		unitInputs = appendJointResults(unitInputs, combined)
+		if output == outputConclusions {
+			unitInputs = job.inputs
+			for _, failure := range failures {
+				job.missing = append(job.missing, failure.note())
+			}
+		}
+		sectionJobs = append(sectionJobs, job)
 		sectionInputs = append(sectionInputs, unitInputs)
 		sectionDesigns = append(sectionDesigns, rulePreviewAnalysis(scene, rule.Config))
 		sectionFailures = append(sectionFailures, failures)
@@ -346,7 +379,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		units := make([]topicUnitConclusion, len(sectionInputs))
 		for i, inputs := range sectionInputs {
 			units[i] = topicUnitConclusion{SectionCode: sections[i]["sectionCode"].(string), Unit: sections[i]["title"].(string),
-				Status: unitStatusFor(inputs, len(sectionFailures[i]) == 0 && len(sectionPartials[i]) == 0), design: sectionDesigns[i], inputs: inputs, Failures: sectionFailures[i]}
+				Status: unitStatusFor(inputs, len(sectionFailures[i]) == 0 && len(sectionPartials[i]) == 0), design: sectionDesigns[i], inputs: inputs, Failures: sectionFailures[i],
+				analysis: sectionJobs[i]}
 			for _, failure := range sectionFailures[i] {
 				units[i].Notes = append(units[i].Notes, failure.note())
 			}
@@ -539,4 +573,46 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ser
 		}
 	}
 	return nil
+}
+
+// errEnoughRows stops a raw read once the conclusion row limit is reached.
+var errEnoughRows = errors.New("enough rows")
+
+// publishedRawSample reads one dataset of a published unit for the conclusion
+// output: the caller's grants, the service's public fields, the data scope,
+// filters and parameters apply, and no published processing script runs. At
+// most MaxLocalResultRows rows are kept; a longer source marks the sample
+// truncated. An interface read that fails after its first page keeps the
+// pages read and reports them in the returned partial read.
+func (s *Server) publishedRawSample(rq *request, actor *caller, cfg engine.Config, binding registeredTable, public publicDataset,
+	params map[string]any) (effectSample, resultDatasetProof, *partialRead, error) {
+	access, ok := actor.Data[binding.Table.ID]
+	if binding.Disabled || !ok || access.Revoked || len(public.Fields) == 0 {
+		return effectSample{}, resultDatasetProof{}, nil, denied()
+	}
+	proof := resultDatasetProof{binding.Table.ID, sourceEffectScope(rq, binding, access)}
+	partial := &partialRead{}
+	var sample effectSample
+	limit := dbconnection.MaxLocalResultRows
+	err := s.walkDataset(rq, cfg, public.DatasetID, actor.Data, params, engine.Options{ReadableFieldIDs: access.Readable, PublicFieldIDs: public.Fields},
+		partial, func(batch engine.Result) error {
+			if sample.Columns == nil {
+				sample.Columns = batch.Columns
+			}
+			for _, row := range batch.Rows {
+				if len(sample.Rows) == limit {
+					sample.Truncated = true
+					return errEnoughRows
+				}
+				sample.Rows = append(sample.Rows, row)
+			}
+			return nil
+		})
+	if err != nil && !errors.Is(err, errEnoughRows) {
+		return effectSample{}, resultDatasetProof{}, nil, err
+	}
+	if partial.PagesRead == 0 {
+		partial = nil
+	}
+	return sample, proof, partial, nil
 }

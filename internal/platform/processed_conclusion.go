@@ -137,11 +137,27 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 		return nil, invalidPiOutput()
 	}
 	seen := map[processedCitation]bool{}
-	for _, ref := range w.References {
+	refs := w.References
+	valid := func(ref processedCitation) int {
 		i := slices.IndexFunc(inputs, func(d conclusionDatasetInput) bool { return d.ID == ref.Dataset })
 		if i < 0 || ref.Row < 1 || ref.Row > len(inputs[i].Rows) {
-			// A citation of a row that does not exist is the one hard failure.
-			return nil, invalidPiOutput()
+			return -1
+		}
+		return i
+	}
+	// The figures come from the conclusion script over the complete rows, so a
+	// report without a usable citation still stands: it cites the first row of
+	// the first dataset that has one instead of failing the whole preview.
+	if !slices.ContainsFunc(refs, func(ref processedCitation) bool { return valid(ref) >= 0 }) {
+		if i := slices.IndexFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }); i >= 0 {
+			refs = []processedCitation{{Dataset: inputs[i].ID, Row: 1}}
+		}
+	}
+	for _, ref := range refs {
+		i := valid(ref)
+		if i < 0 {
+			// A citation of a row that does not exist is dropped.
+			continue
 		}
 		if seen[ref] || len(report.Evidence) >= 120 {
 			continue
@@ -151,9 +167,6 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 		report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: ref.Dataset + "." + strconv.Itoa(ref.Row),
 			DatasetID: d.Dataset, SectionCode: d.Section, Row: ref.Row, SourceDatasetIDs: d.SourceDatasetIDs, Data: d.Rows[ref.Row-1], Partial: d.Partial,
 			Values: map[string]string{"dataset": d.Name, "unit": d.Unit}})
-	}
-	if len(report.Evidence) == 0 {
-		return nil, invalidPiOutput()
 	}
 	for path, tone := range w.Tones {
 		if texts[path] != "" && slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {

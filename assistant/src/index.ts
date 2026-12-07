@@ -7,14 +7,15 @@ import { type Model } from '@earendil-works/pi-ai'
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions'
 import { arr, obj, str } from '@earendil-works/pi-schema'
 import {
-  CandidateValidationError, CandidateValidationLimitError, ModelProviderRejectedError, WorkflowIncompleteError,
+  CandidateValidationLimitError, ModelProviderRejectedError, WorkflowIncompleteError,
   maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity, type WorkflowTask,
 } from './agent-workflow.js'
 import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
-import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, reportContradictions, runProcessedReport, writerDatasets, type ProcessedDataset, reportOutline } from './processed-report.js'
+import { checkReport, chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, presentationNotes, readabilityNotes, runProcessedReport, writerDatasets, type ProcessedDataset, reportOutline } from './processed-report.js'
 import { datasetBriefPrompt, groupDatasets, runDatasetBrief } from './dataset-brief.js'
 import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
 import { SandboxCapacityError } from './sandbox.js'
+import { analysisBrief, analysisTools, collectNumbers, uncoveredSections, ungroundedNumbers, unitAnalysisParameters, unitAnalysisPrompt, withGapSection, type AnalysisInput } from './unit-analysis.js'
 import { analysisParameters, analysisPrompt, dataScriptParameters, dataScriptPrompt, runAnalysisScript } from './analysis-script.js'
 import { dataRuleBindingsParameters, optimizationParameters, previewParameters, validateDataRuleBindings, validateEffectPreview, validateRuleOptimization, polishReadabilityNotes } from './rule-results.js'
 
@@ -152,6 +153,7 @@ const legacyAgentProfiles = {
   'execute-step': 'service-output',
   'repair-analysis': 'service-output',
   'processed-conclusion': 'rule-preview',
+  'unit-analysis': 'rule-preview',
   'topic-synthesis': 'topic-preview',
   optimize: 'rule-preview',
   preview: 'rule-preview',
@@ -166,11 +168,11 @@ const agentProfiles = {
   },
   'rule-preview': {
     instructions: '你负责当前规则配置的业务任务，以本次提供的资料为准。',
-    operations: ['optimize', 'preview', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
+    operations: ['optimize', 'preview', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion', 'unit-analysis'],
   },
   'topic-preview': {
     instructions: '你负责当前分析主题的效果预览。以本次主题设计和各单元的证据为依据，保持数据集范围与统计粒度独立。',
-    operations: ['topic-synthesis', 'topic-preview', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
+    operations: ['topic-synthesis', 'topic-preview', 'generate-analysis', 'bind-data-rules', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion', 'unit-analysis'],
   },
   'rule-publish': {
     instructions: '你负责当前规则发布的脚本任务。应按输入契约生成并验证可复用的脚本，保留每个数据集的业务规则。',
@@ -178,7 +180,7 @@ const agentProfiles = {
   },
   'service-output': {
     instructions: '你负责当前已发布服务的业务输出。按本次可用的已验证事实和服务契约组织数据或结论。',
-    operations: ['topic-synthesis', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion'],
+    operations: ['topic-synthesis', 'execute-analysis', 'execute-step', 'repair-analysis', 'processed-conclusion', 'unit-analysis'],
   },
 } satisfies Record<string, { instructions: string; operations: PiOperation[] }>
 type AgentScope = { agent: keyof typeof agentProfiles; sessionId: string; scoped: boolean }
@@ -192,7 +194,7 @@ function newSessionId() {
 
 // These business workflows can revise and review until delivery or request cancellation.
 const openEndedOperations = new Set([
-  'optimize', 'bind-data-rules', 'generate-analysis', 'repair-analysis', 'processed-conclusion',
+  'optimize', 'bind-data-rules', 'generate-analysis', 'repair-analysis', 'processed-conclusion', 'unit-analysis',
 ])
 
 const operationFeedback: Partial<Record<string, keyof typeof repairFeedback>> = {
@@ -202,6 +204,7 @@ const operationFeedback: Partial<Record<string, keyof typeof repairFeedback>> = 
   'topic-preview': 'preview_contract',
   'topic-synthesis': 'topic_synthesis',
   'processed-conclusion': 'processed_evidence',
+  'unit-analysis': 'report_empty',
 }
 const workflowMemoryTTL = 30 * 60_000
 const maxWorkflowMemories = 256
@@ -462,7 +465,8 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
         faultProfile: Array.isArray(input.faultRows) ? profileRows(input.faultRows) : undefined },
       submit: { name: 'run_report_reducer', label: '验证分块结论脚本', description: '跨块累计，最后一次生成报告。', parameters: scriptParameters,
         verification: '跨块状态、证据行号和设计要求', advisoryReview: () => notes, validate: async ({ script }) => {
-          notes = readabilityNotes(await trialReport(script, datasets, signal), datasets, unitNames)
+          const report = await trialReport(script, datasets, signal)
+          notes = [...presentationNotes(report), ...readabilityNotes(report, datasets, unitNames)]
           return { script }
         } } })
   }
@@ -472,10 +476,6 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
   // figure from the complete rows through the sandbox, so it writes alone.
   const tasks = input.delegate === true && datasets.length >= 2 && datasets.length <= 4
     ? datasetBriefTasks(title, design, datasets, signal) : []
-  // A report that contradicts itself is repaired once before it is delivered.
-  // The second answer is kept even if a contradiction remains, because a usable
-  // report matters more than a perfect one and the deadline is already spent.
-  let contradictionsReported = 0
   return runAgent({
     // No planning stage unless sub-tasks must be assigned to plan steps: the
     // design already orders the sections, and a model that had to plan first
@@ -486,21 +486,58 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
     signal, tools, tasks,
     input: { title, design, datasets: processedManifest(datasets) },
     submit: { name: 'run_conclusion', label: '依据加工数据生成结论', description: '在所选数据集的完整加工记录上验证并生成报告。',
-      parameters: scriptParameters, validate: async ({ script }) => {
-        const report = await runProcessedReport(script, datasets, signal)
-        const contradictions = reportContradictions(report)
-        if (contradictions.length && contradictionsReported === 0) {
-          contradictionsReported++
-          throw new CandidateValidationError('report_inconsistent',
-            '结论正文有自相矛盾之处，请据此修订后重交（只改矛盾的句子，其余内容保留）：\n' +
-            contradictions.map(item => `- ${item.problem}。原句：${item.quote}`).join('\n'))
-        }
-        return report
-      },
-      advisoryReview: report => readabilityNotes(report, datasets, unitNames),
+      // Only a report without a title or content is rejected. Wording, layout
+      // and contradictions are advice: the checked report stays deliverable, so
+      // a strict check can no longer leave the author without a conclusion.
+      parameters: scriptParameters, validate: ({ script }) => runProcessedReport(script, datasets, signal),
+      advisoryReview: report => [...presentationNotes(report), ...readabilityNotes(report, datasets, unitNames)],
       // Show the produced report back to the writer: it cannot see the sandbox
       // output otherwise, and a writer that cannot verify its own result once
       // delivered a diagnostic table of dataset row counts instead of findings.
+      verification: report => reportOutline(report) },
+  })
+}
+
+/**
+ * Analyzes the raw scoped rows of a unit: the agent queries the complete data
+ * with tools and writes the conclusion from the results it has seen. Only a
+ * report without a title or content is rejected. Figures no tool returned and
+ * design sections left unanswered come back as advice, so the agent can fix
+ * them while the checked report stays deliverable.
+ */
+async function writeUnitAnalysis(input: Record<string, unknown>, signal: AbortSignal) {
+  const analysis = input as unknown as AnalysisInput
+  if (!Array.isArray(analysis.datasets) || !analysis.datasets.length || analysis.datasets.some(d => !d?.id || !Array.isArray(d.rows))) {
+    throw new Error('分析输入缺少数据集')
+  }
+  const design = typeof analysis.design === 'string' ? analysis.design : ''
+  const brief = analysisBrief(analysis)
+  // Figures the agent may quote without a tool call: inline rows, and numbers
+  // the author wrote into the design or rules (thresholds, targets).
+  const observed = new Set<number>()
+  if (brief.rowsInline) collectNumbers(analysis.datasets.map(d => d.rows), observed)
+  collectNumbers([design, ...[...analysis.rules?.logic ?? [], ...analysis.rules?.style ?? []].map(rule => rule.instruction)], observed)
+  const datasets = analysis.datasets.map(d => ({ id: d.id, name: d.name, columns: d.columns, partial: d.partial, datasetId: d.id, rule: null, rows: d.rows })) as ProcessedDataset[]
+  let gaps: { section: string; reason: string }[] = []
+  return runAgent({
+    operation: 'unit-analysis', systemPrompt: unitAnalysisPrompt, signal, planFirst: false, input: brief,
+    tools: analysisTools(analysis.datasets, observed, signal),
+    submit: { name: 'submit_conclusion', label: '提交分析结论', description: '提交依据工具计算结果撰写的结论。',
+      parameters: unitAnalysisParameters,
+      validate: async candidate => {
+        gaps = candidate.gaps ?? []
+        return checkReport(withGapSection(candidate), datasets)
+      },
+      advisoryReview: report => {
+        const notes: string[] = []
+        const loose = ungroundedNumbers(report, observed)
+        if (loose.length) notes.push('以下数字没有出现在任何工具结果中：' + loose.slice(0, 12).join('、') + '。请用 query 或 compute 算出后再写，或删去。')
+        if (!analysis.defaultDesign) {
+          const missing = uncoveredSections(design, report, gaps)
+          if (missing.length) notes.push('设计思路中的「' + missing.join('」「') + '」没有对应板块：请补写，或在 gaps 中说明缺少什么数据。')
+        }
+        return [...notes, ...presentationNotes(report), ...readabilityNotes(report, datasets)]
+      },
       verification: report => reportOutline(report) },
   })
 }
@@ -613,6 +650,7 @@ const handlers = {
   'execute-step': executeBatchStep,
   'repair-analysis': (input, signal) => generateAnalysis(input, signal, true),
   'processed-conclusion': writeProcessedReport,
+  'unit-analysis': writeUnitAnalysis,
   'topic-synthesis': synthesizeFromUnits,
   optimize: optimizeRules,
   preview: (input, signal) => renderEffect(input, signal, false),
@@ -664,7 +702,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   response.once('close', () => disconnect.abort())
   let input: Record<string, unknown>
   try {
-    input = await readInput(request, operation === 'execute-analysis' || operation === 'execute-step' || operation === 'processed-conclusion' ? 8 * 1024 * 1024 : inputLimit) as Record<string, unknown>
+    input = await readInput(request, operation === 'execute-analysis' || operation === 'execute-step' || operation === 'processed-conclusion' || operation === 'unit-analysis' ? 8 * 1024 * 1024 : inputLimit) as Record<string, unknown>
   } catch {
     if (!response.destroyed) respond(response, 400, { error: 'invalid_input' })
     return
@@ -679,7 +717,7 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   // which takes as long as a conclusion: measured real-rule runs needed over a
   // minute, so the short window cut them off before they delivered.
   const longRun = ['optimize', 'bind-data-rules', 'topic-synthesis', 'preview', 'topic-preview',
-    'generate-analysis', 'repair-analysis', 'processed-conclusion'].includes(operation)
+    'generate-analysis', 'repair-analysis', 'processed-conclusion', 'unit-analysis'].includes(operation)
   const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 330_000
     : longRun ? 175_000 : 47_000)
   try {

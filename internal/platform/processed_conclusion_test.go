@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
-// Presentation problems in a unit report are normalized; only a missing title,
-// a report without citations or a citation of a row that does not exist fail.
-func TestUnitReportNormalizesPresentationAndKeepsCitationChecks(t *testing.T) {
+// Presentation problems in a unit report are normalized; only a missing title
+// or a report without content fail. Invalid citations are dropped, and a report
+// without a usable one cites the first processed row.
+func TestUnitReportNormalizesPresentationAndCitations(t *testing.T) {
 	inputs := []conclusionDatasetInput{{ID: "d1", Dataset: "sales", Name: "销售", Rows: []body{{"total": "210"}, {"total": "90"}}}}
 	candidate := processedReportCandidate{
 		Title: " 销售结论 ",
@@ -35,15 +36,26 @@ func TestUnitReportNormalizesPresentationAndKeepsCitationChecks(t *testing.T) {
 		t.Fatalf("a long title must be clipped, got %d bytes (%v)", len(r.Title), err)
 	}
 	for name, bad := range map[string]processedReportCandidate{
-		"no title":       {Sections: candidate.Sections, References: candidate.References},
-		"no citation":    {Title: "t", Sections: candidate.Sections},
-		"missing row":    {Title: "t", Sections: candidate.Sections, References: []processedCitation{{"d1", 9}}},
-		"unknown source": {Title: "t", Sections: candidate.Sections, References: []processedCitation{{"d9", 1}}},
-		"no content":     {Title: "t", Sections: candidate.Sections[:1], References: candidate.References},
+		"no title":   {Sections: candidate.Sections, References: candidate.References},
+		"no content": {Title: "t", Sections: candidate.Sections[:1], References: candidate.References},
 	} {
 		if _, err := bad.finish(inputs); err == nil {
 			t.Errorf("%s: expected rejection", name)
 		}
+	}
+	for name, loose := range map[string]processedReportCandidate{
+		"no citation":    {Title: "t", Sections: candidate.Sections},
+		"missing row":    {Title: "t", Sections: candidate.Sections, References: []processedCitation{{"d1", 9}}},
+		"unknown source": {Title: "t", Sections: candidate.Sections, References: []processedCitation{{"d9", 1}}},
+	} {
+		r, err := loose.finish(inputs)
+		if err != nil || len(r.Evidence) != 1 || r.Evidence[0].Row != 1 {
+			t.Errorf("%s: want the first processed row cited, got %+v (%v)", name, r, err)
+		}
+	}
+	mixed := processedReportCandidate{Title: "t", Sections: candidate.Sections, References: []processedCitation{{"d9", 1}, {"d1", 2}}}
+	if r, err := mixed.finish(inputs); err != nil || len(r.Evidence) != 1 || r.Evidence[0].Row != 2 {
+		t.Fatalf("an invalid citation is dropped and valid ones kept: %+v (%v)", r, err)
 	}
 	if r, err := (processedReportCandidate{Title: "无发现"}).finish(inputs); r != nil || asProblem(err).Code != "PI_EMPTY_RESULT" {
 		t.Fatalf("an empty report is a failed attempt, not a conclusion: %+v (%v)", r, err)

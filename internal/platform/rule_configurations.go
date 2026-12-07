@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -84,6 +85,21 @@ func effectiveRuleConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, 
 		return raw, nil
 	}
 	return mergeRuleConfiguration(binding.Code, unit.Version, unit.Config, raw)
+}
+
+// previewRuleConfig resolves a rule configuration for polishing and previews.
+// Whatever unit version the rules are bound to, a preview runs on the analysis
+// unit's latest saved draft (design, datasets, filters and parameters), so an
+// edit to the unit shows in the next preview without publishing it and
+// rebinding the rules first. Releases keep pinning the bound version through
+// ruleReleaseConfig; only previews follow the draft.
+func previewRuleConfig(t *tenantState, code string, raw json.RawMessage) (json.RawMessage, error) {
+	unitCode := cmp.Or(ruleUnitBinding(raw).Code, code)
+	unit := t.Resources["scenes"][unitCode]
+	if unit == nil || unit.DeletedAt != nil {
+		return nil, missing()
+	}
+	return mergeRuleConfiguration(unitCode, 0, unit.Config, raw)
 }
 
 func ruleConfigurationAccess(rq *request, code string) string {

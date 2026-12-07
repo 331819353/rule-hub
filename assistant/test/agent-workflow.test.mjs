@@ -345,8 +345,8 @@ test('authors and replays an analysis script with grounded threshold conclusions
   assert.equal(service.turns.length, 2)
 })
 
-// Topic synthesis inputs used by the repair-memory tests. A report that cites
-// an unknown unit is rejected, which records repair guidance for the scope.
+// Topic synthesis inputs used by the repair-memory tests. A report without any
+// content is rejected, which records repair guidance for the scope.
 const synthesisUnits = [{ id: 'u1', unit: '日度经营', status: 'complete',
   conclusion: { title: '日度经营', sections: [{ heading: '结论', layout: 'paragraphs', items: ['总体达成。'] }], evidence: [{ id: 'u1.e1', data: { total: '100.00' } }] } }]
 
@@ -357,7 +357,7 @@ function topicMemoryInput(title) {
 const topicMemoryReport = {
   title: '经营综合', sections: [{ heading: '结论', layout: 'paragraphs', items: ['总体达成。'] }], references: ['u1.e1'],
 }
-const badTopicMemoryReport = { ...topicMemoryReport, references: ['u9'] }
+const badTopicMemoryReport = { ...topicMemoryReport, sections: [] }
 
 test('remembers only fixed repair guidance for the same scoped agent and operation', { timeout: 12_000 }, async t => {
   const guide = /平台对上次结果的校验反馈：请按主题设计组织/
@@ -648,7 +648,7 @@ test('plans, diagnoses, revises and reviews a chunked API transformation against
 test('a processed conclusion reads both complete datasets and resolves references past the model examples', async t => {
   const source = '({datasets})=>{const picks=datasets.map(d=>({dataset:d.id,row:d.rows.length}));return {title:"比较",sections:[{heading:"结果",layout:"table",columns:["来源","指标"],rows:datasets.map(d=>[d.name,String(d.rows.at(-1).value)])}],references:picks,tones:{"/sections/0/rows/1/1":"emphasis"}}}'
   // The writer starts executing directly: only a delegated conclusion plans.
-  const actions = [tool('run_conclusion',{script:source.replace('row:d.rows.length','row:d.rows.length+1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
+  const actions = [tool('run_conclusion',{script:source.replace('title:"比较"','title:""')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
   const service = await startService(t, (_payload,turn)=>actions[turn-1])
   const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',
     rule:{logic:[name + '观察末项'], style:i ? ['强调末项'] : []}, rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))

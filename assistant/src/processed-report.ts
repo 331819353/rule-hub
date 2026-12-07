@@ -143,9 +143,42 @@ const explorationTitle = /勘察|探查|诊断|通读|数据检查|数据概览|
 // Wording that describes the table shape instead of the business.
 const structuralTalk = /行数|共\s*\d+\s*行|\d+\s*行[（(]|（\s*L\d|\s*\(\s*L\d|明细行示例|数据行|字段清单/
 
-function diagnosticReport(heading: string) {
-  return new Error('板块「' + heading.slice(0, 40) + '」是在罗列数据集或行数，不是业务结论：' +
-    '请按设计思路写业务发现（对象、指标、期间、比较结果），板块标题用业务说法，不要把数据集编号或行数写成标题')
+/**
+ * Lists presentation problems of a checked report as advice for the writer.
+ * None of them blocks delivery: a report that has a title, a section with
+ * content and valid citations is always deliverable, and these notes only ask
+ * the writer to polish it while time remains. Rejecting on wording cost the
+ * writer its few submissions and left the author with no conclusion at all.
+ */
+export function presentationNotes(report: ReadableReport) {
+  const notes: string[] = []
+  const dump = report.sections.find(section => datasetDumpHeading.test(section.heading.trim()))
+  if (dump) {
+    notes.push('板块「' + dump.heading.slice(0, 40) + '」像是在罗列数据集或行数：' +
+      '建议按设计思路写业务发现（对象、指标、期间、比较结果），板块标题用业务说法。')
+  }
+  const long = report.sections.find(section => (section.rows?.length ?? 0) > 15)
+  if (long) {
+    notes.push('板块「' + long.heading.slice(0, 30) + '」的表格有 ' + long.rows!.length + ' 行，像是直接列出加工记录：' +
+      '建议按业务维度汇总，只保留代表性行。')
+  }
+  if (explorationTitle.test(report.title)) {
+    notes.push('标题「' + report.title + '」像是在勘察数据：建议改为业务判断（如“X 完成率偏低、Y 增亏”）。')
+  }
+  const structural = [report.title, ...report.sections.flatMap(s => [s.heading, ...(s.items ?? [])])]
+    .find(text => structuralTalk.test(text))
+  if (structural) {
+    notes.push('结论里有描述数据结构的表述（' + clip(structural, 60) + '）：建议改写成对象、指标、期间和比较结果。')
+  }
+  const noisy = [report.title, ...report.sections.flatMap(s => [s.heading, ...(s.items ?? []), ...(s.rows ?? []).flat()])]
+    .find(text => /-?\d+\.\d{5,}/.test(text))
+  if (noisy) {
+    notes.push('结论里有未整理的原始数值（' + clip(noisy, 60) + '）：建议金额与比例最多保留两位小数。')
+  }
+  for (const item of reportContradictions(report)) {
+    notes.push('结论可能自相矛盾：' + item.problem + '。原句：' + item.quote)
+  }
+  return notes
 }
 
 /**
@@ -169,12 +202,14 @@ export function reportOutline(report: { title: string; sections: { heading: stri
 
 /**
  * Checks a unit report produced by the conclusion script. Only two things are
- * hard requirements: the report has a title, and it cites at least one
- * processed row, every citation pointing at a row that exists. Numbers come
- * from the script over those rows by construction. Presentation problems are
- * normalized instead of rejected: empty or malformed blocks are dropped, table
- * rows are padded or cut to the header, long text is clipped, unknown style
- * paths and duplicate citations are removed.
+ * hard requirements: the report has a title and at least one section with
+ * content. Numbers come from the script over the complete rows by
+ * construction. Everything else is normalized instead of rejected: empty or
+ * malformed blocks are dropped, table rows are padded or cut to the header,
+ * long text is clipped, unknown style paths, duplicate and out-of-range
+ * citations are removed, and a report without a usable citation cites the
+ * first processed row. Wording and layout advice comes from presentationNotes
+ * and never blocks delivery.
  */
 export function checkReport(result: unknown, datasets: ProcessedDataset[]) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('结论函数须返回一个对象')
@@ -200,7 +235,6 @@ export function checkReport(result: unknown, datasets: ProcessedDataset[]) {
     if (!block || typeof block !== 'object' || !text(block.heading)) continue
     // A heading that is just a dataset id (d1) or a dataset name plus its row
     // count is a diagnostic dump, not a business finding.
-    if (datasetDumpHeading.test(block.heading.trim())) throw diagnosticReport(block.heading)
     const prefix = '/sections/' + sections.length
     const heading = clip(block.heading.trim(), 8000)
     if (block.layout === 'table') {
@@ -223,47 +257,26 @@ export function checkReport(result: unknown, datasets: ProcessedDataset[]) {
     paths.add(prefix + '/heading')
   }
   if (!sections.length) throw new Error('请至少提供一个有标题且有内容的板块')
-  // A table of more than fifteen rows is the processed records themselves, not
-  // a summary a reader can use; a rule-based report groups by object instead.
-  const long = sections.find(section => (section.rows?.length ?? 0) > 15)
-  if (long) {
-    throw new Error('板块「' + long.heading.slice(0, 30) + '」的表格有 ' + long.rows!.length + ' 行，像是把加工记录直接列出来：' +
-      '请按业务维度汇总（对象、期间、指标对比），只保留代表性行')
-  }
-  // Exploring the data is not a conclusion: a report titled this way is the
-  // writer describing what it found while looking around.
-  if (explorationTitle.test(title)) {
-    throw new Error('标题「' + title + '」是在勘察数据，不是经营结论：请按设计思路给出业务判断（如“X 完成率偏低、Y 增亏”）')
-  }
-  // Describing the shape of the data ("6 rows, L4/L5, examples: ...") is not a
-  // finding. A writer that could not see its own output once filled a whole
-  // conclusion with it.
-  const structural = [title, ...sections.flatMap(s => [s.heading, ...(s.items ?? [])])]
-    .find(text => structuralTalk.test(text))
-  if (structural) {
-    throw new Error('结论里写的是数据结构而不是业务发现（' + clip(structural, 60) + '）：' +
-      '不要写行数、层级、数据集名称清单或“示例”，请改写成对象、指标、期间和比较结果')
-  }
-  // Business text never carries a machine-precision number: 3519854.0087032844
-  // is the raw column value, not a figure a reader can use.
-  const noisy = [title, ...sections.flatMap(s => [s.heading, ...(s.items ?? []), ...(s.rows ?? []).flat()])]
-    .find(text => /-?\d+\.\d{3,}/.test(text))
-  if (noisy) {
-    throw new Error('结论里出现了未整理的原始数值（' + clip(noisy, 60) + '）：请按业务口径保留小数位（金额与比例最多两位，必要时写明单位），不要把字段原值直接写进正文')
-  }
   const sizes = new Map(datasets.map(d => [d.id, d.rows.length]))
   const seen = new Set<string>()
   const cited: { dataset: string; row: number }[] = []
   for (const ref of references) {
+    // A citation of a row that does not exist is dropped, not fatal: the
+    // figures come from the script over the complete rows either way.
     if (!ref || typeof ref !== 'object' || !sizes.has(ref.dataset) || !Number.isSafeInteger(ref.row) || ref.row < 1 || ref.row > sizes.get(ref.dataset)!) {
-      throw new Error('请只引用已加工的数据集与有效行号')
+      continue
     }
     const key = ref.dataset + '/' + ref.row
     if (seen.has(key) || cited.length >= 120) continue
     seen.add(key)
     cited.push({ dataset: ref.dataset, row: ref.row })
   }
-  if (!cited.length) throw new Error('每个报告须附至少一条加工记录引用')
+  // Without a usable citation the report still stands on the processed rows:
+  // cite the first row of the first dataset that has one.
+  if (!cited.length) {
+    const first = datasets.find(d => d.rows.length > 0)
+    if (first) cited.push({ dataset: first.id, row: 1 })
+  }
   const tones: Record<string, string> = {}
   if (report.tones && typeof report.tones === 'object' && !Array.isArray(report.tones)) {
     for (const [path, tone] of Object.entries(report.tones)) {

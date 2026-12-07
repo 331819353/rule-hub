@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"rulehub/internal/dbconnection"
@@ -150,6 +151,46 @@ func TestDataOutputRoutesAreUnavailable(t *testing.T) {
 		new(Server).ServeHTTP(w, r)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("%s: expected 404, got %d", path, w.Code)
+		}
+	}
+}
+
+// A rule configuration that follows its analysis unit keeps the package it
+// published when the unit later drops or retypes a field. Publishing a topic
+// with conclusion outputs must then name the unit, dataset and fields and ask
+// for a new rule release, instead of the generic public-column error.
+func TestTopicConclusionOutputsNameStaleRulePackageFields(t *testing.T) {
+	table := engine.Table{ID: "sales", SourceID: "src", Fields: []engine.Field{
+		{ID: "period", Alias: "date", ColumnName: "STAT_DATE", Type: "date"},
+		{ID: "channel", Alias: "channel", ColumnName: "CHANNEL_NAME", Type: "integer"},
+		{ID: "actual", Alias: "actual", ColumnName: "NET_REVENUE", Type: "decimal"},
+	}}
+	unit := &version{Version: 1, Config: json.RawMessage(`{
+		"name":"Sales","datasets":[{"datasetId":"day","name":"日销售","sourceId":"src","tableId":"sales"}],
+		"agentLogicRules":[{"ruleId":"r-one"}]
+	}`), RulePackage: &publishedRulePackage{Contract: plannedPackageContract, Scripts: []publishedRuleScript{
+		authoredScript("day", []string{"actual", "budget", "channel", "period"}, []string{"r-one"}),
+	}}}
+	tenant := &tenantState{
+		Status: "formal", Members: map[string]string{"admin": "tenant_admin"},
+		Resources:           map[string]map[string]*object{"scenes": {"sales": {Code: "sales", Versions: map[int]*version{1: unit}}}},
+		Sources:             map[string]sourceRegistration{"src": {Connection: &dbconnection.Config{ConnectorType: "oracle"}}},
+		ResultRegistrations: map[string]resultRegistration{"sales": {Table: table}},
+	}
+	raw, err := json.Marshal(topicConfig{Name: "Summary", Outputs: &topicOutputs{Conclusions: true},
+		Sections: []section{{Code: "one", Title: "销售单元", Scene: "sales", Version: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var server Server
+	_, err = server.prepareTopicOutputs(&request{tenant: tenant, account: session{user: "admin"}}, "summary", &version{Version: 1, Config: raw})
+	p := asProblem(err)
+	if err == nil || p.Code != "RULE_PACKAGE_SCHEMA_CHANGED" || p.Details["sectionCode"] != "one" {
+		t.Fatalf("a stale package must be reported against its unit: %+v", p)
+	}
+	for _, want := range []string{"销售单元", "日销售", "budget", "channel（文本→整数）", "重新发布"} {
+		if !strings.Contains(p.Message, want) {
+			t.Fatalf("message must mention %q: %s", want, p.Message)
 		}
 	}
 }

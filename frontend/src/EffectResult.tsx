@@ -268,6 +268,9 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
   closeAction: ReactNode
 }) {
   const [retry, setRetry] = useState(0)
+  // Preview the latest saved drafts of every unit's rules and analysis unit by
+  // default, so edits show without publishing and rebinding versions first.
+  const [useDrafts, setUseDrafts] = useState(true)
   const previewHintId = useId()
   const [result, setResult] = useState<TopicPreviewState>()
   const debounceSearch = useRef(false)
@@ -280,7 +283,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
   const search = previewSearch?.key === searchKey ? previewSearch : undefined
   const params = search?.params && Object.keys(search.params).length ? search.params : undefined
   const body = hasUnits && valid && !units.loading && !search?.error && !assetsUnavailable && !duplicate
-    ? JSON.stringify({ draftRevision, config: topicPreviewSearchConfig(config), params }) : undefined
+    ? JSON.stringify({ draftRevision, config: topicPreviewSearchConfig(config), params, useDrafts: useDrafts || undefined }) : undefined
   // Reopening the same editor after midnight must request the new business day's results.
   const cacheDay = config.dailyCacheEnabled === true ? previewBusinessDay.format(new Date()) : undefined
   const key = JSON.stringify([path, editorId, body, versionKey, retry, cacheDay])
@@ -331,6 +334,10 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
   }, [path, csrf, active, body, editorId, key, settled])
   return <Card title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
     <div className="fields topic-preview-body">
+      <label className="check" title="开启时使用各规则配置及其分析单元最新保存的草稿；关闭时使用主题绑定的发布版本">
+        <input type="checkbox" checked={useDrafts} onChange={event => setUseDrafts(event.target.checked)} />
+        使用最新草稿预览（未发布的规则与分析单元修改也会生效）
+      </label>
       {!duplicate && !assetsUnavailable && definitions.length > 0 && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
         onChange={event => {
           if (!(event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) updateParameters(event.currentTarget, true)

@@ -26,8 +26,12 @@ test('normalizes presentation details instead of rejecting the report', () => {
   assert.deepEqual(result.tones, { '/sections/0/items/0': 'warning' })
 })
 
-test('rejects a report without content or without any valid reference', () => {
+test('rejects only a report without a title or content', () => {
   assert.throws(() => validateTopicSynthesis({ title: 't', sections: [{ heading: 'h', layout: 'bullets', items: [] }], references: ['u1'] }, units))
-  assert.throws(() => validateTopicSynthesis({ title: 't', sections: [{ heading: 'h', layout: 'bullets', items: ['x'] }], references: ['u7'] }, units))
   assert.throws(() => validateTopicSynthesis({ title: ' ', sections: [{ heading: 'h', layout: 'bullets', items: ['x'] }], references: ['u1'] }, units))
+  // Without a valid reference the synthesis cites the units it was written from,
+  // and an overlong title is clipped instead of sending the report back.
+  const loose = validateTopicSynthesis({ title: '长'.repeat(300), sections: [{ heading: 'h', layout: 'bullets', items: ['x'] }], references: ['u7'] }, units)
+  assert.deepEqual(loose.references, ['u1', 'u2'])
+  assert.ok(Buffer.byteLength(loose.title) <= 400)
 })

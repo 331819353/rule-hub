@@ -40,8 +40,9 @@ const filled = (value: unknown): value is string => typeof value === 'string' &&
 /**
  * Normalizes the writer's candidate instead of rejecting it for presentation
  * details: empty blocks, ragged table rows, unknown style paths and unknown
- * references are dropped. Only a report without a title, without any content or
- * without a single valid reference is sent back for revision.
+ * references are dropped, an overlong title is clipped, and a report without a
+ * valid reference cites every unit it was written from. Only a report without
+ * a title or without any content is sent back for revision.
  */
 export function validateTopicSynthesis(candidate: {
   title: string
@@ -49,10 +50,12 @@ export function validateTopicSynthesis(candidate: {
   references: string[]
   tones?: { path: string; tone: string }[]
 }, units: SynthesisUnit[]) {
-  const title = candidate.title.trim()
-  if (!filled(title) || Buffer.byteLength(title) > 400) {
-    throw new CandidateValidationError('topic_synthesis', 'title：请提供不超过 400 字节的中文标题')
+  let title = candidate.title.trim()
+  if (!filled(title)) {
+    throw new CandidateValidationError('topic_synthesis', 'title：请提供中文标题')
   }
+  // Clip an overlong title on a character boundary instead of rejecting it.
+  while (Buffer.byteLength(title) > 400) title = [...title].slice(0, -1).join('')
   const sections: { heading: string; layout: string; items: string[]; columns: string[]; rows: string[][] }[] = []
   const paths = new Set(['/title'])
   for (const block of candidate.sections) {
@@ -83,10 +86,9 @@ export function validateTopicSynthesis(candidate: {
     throw new CandidateValidationError('topic_synthesis', 'sections：请按主题设计提供至少一个有内容的板块')
   }
   const known = new Set(units.flatMap(unit => [unit.id, ...(unit.conclusion?.evidence ?? []).map(e => e.id)]))
-  const references = [...new Set(candidate.references.map(ref => ref.trim()).filter(ref => known.has(ref)))].slice(0, 120)
-  if (!references.length) {
-    throw new CandidateValidationError('topic_synthesis', 'references：请至少引用一个输入中的单元 id 或证据 id')
-  }
+  let references = [...new Set(candidate.references.map(ref => ref.trim()).filter(ref => known.has(ref)))].slice(0, 120)
+  // The synthesis is written from the unit conclusions, so they are its sources.
+  if (!references.length) references = units.map(unit => unit.id).slice(0, 120)
   const styled = (candidate.tones ?? []).filter(item => paths.has(item.path) && tones.has(item.tone))
   return { title, sections, references, tones: Object.fromEntries(styled.map(item => [item.path, item.tone])) }
 }

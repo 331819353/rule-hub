@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"net/http"
 	"slices"
 	"strconv"
@@ -329,6 +328,37 @@ func (s *Server) runSampleAuthor(ctx context.Context, sample *effectSample, scop
 	return sample.presentAnalysis(result)
 }
 
+// topicEffectUnit resolves the configuration a topic preview runs for one
+// section: the bound published version, or with useDrafts the latest saved
+// drafts. A draft has no published scripts, so its datasets are processed by
+// scripts authored for this preview. A section whose rules have no draft
+// falls back to its published version.
+func (s *Server) topicEffectUnit(rq *request, unit section, useDrafts bool) (*version, engine.Config, error) {
+	ref := unit.reference()
+	if !useDrafts {
+		return s.publishedEffectUnit(rq, ref)
+	}
+	if !rq.canAccessReference(ref) {
+		return nil, engine.Config{}, denied()
+	}
+	obj := rq.tenant.Resources[ref.Kind][ref.Code]
+	if obj == nil || obj.DeletedAt != nil {
+		return s.publishedEffectUnit(rq, ref)
+	}
+	raw := obj.Config
+	if ref.Kind == ruleConfigurations {
+		var err error
+		if raw, err = previewRuleConfig(rq.tenant, ref.Code, obj.Config); err != nil {
+			return nil, engine.Config{}, err
+		}
+	}
+	cfg, err := engine.DecodeConfig(raw)
+	if err == nil && !s.sceneConfigAccess(rq, cfg, false) {
+		err = denied()
+	}
+	return &version{Config: raw}, cfg, err
+}
+
 func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engine.Config, error) {
 	if !rq.canAccessReference(ref) {
 		return nil, engine.Config{}, denied()
@@ -464,6 +494,10 @@ type topicEffectInput struct {
 	DraftRevision int             `json:"draftRevision"`
 	Config        json.RawMessage `json:"config"`
 	Version       *int            `json:"version"`
+	// UseDrafts previews every unit with its latest saved rule draft and the
+	// analysis unit's latest draft instead of the published versions the topic
+	// binds. Nothing is published or rebound; the result is never cached.
+	UseDrafts bool `json:"useDrafts,omitempty"`
 }
 
 // normalizeEffectParams applies the current catalog defaults without making a
@@ -628,9 +662,11 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-conclusions", processedCacheVersion, input.Version)
+	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-analysis", processedCacheVersion, input.Version)
 	var cached cachedTopicPreview
-	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
+	// A draft preview reflects unsaved-to-release edits, so it never reads or
+	// writes the topic cache, whose key only names the bound versions.
+	if !input.UseDrafts && readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
 		// Re-resolve the edit permission, effective versions and data grants
 		// against live state before exposing previously authorized samples.
 		if err := s.reloadPreviewAccess(rq); err != nil {
@@ -640,7 +676,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if err != nil {
 			return nil, 0, err
 		}
-		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-conclusions", processedCacheVersion, input.Version).key {
+		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-analysis", processedCacheVersion, input.Version).key {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "主题配置或数据权限已变化，请刷新预览", "")
 		}
 		cached.Result["cachedAt"] = cached.QueriedAt
@@ -648,27 +684,31 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	}
 	ctx = s.withTopicPreviewPiSession(rq, code, input.Version)
 	rq.r = rq.r.WithContext(ctx)
-	const topicSampleLimit = 20
+	// A topic preview concludes over the complete matching data, like the
+	// published conclusion service, up to the same local scan limit. Only rule
+	// configuration previews work on a bounded sample (rulePreviewSampleSize).
+	const topicSampleLimit = dbconnection.MaxLocalResultRows
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
 	samples := []effectSample{}
 	resolvedUnits := make([]json.RawMessage, 0, len(topic.Sections))
 	notices := []string{}
 	completeInputs := true
-	var plannedSummaries []string
 	// Each unit's own outcome; the topic conclusion is written from these.
 	unitOutcomes := make([]topicUnitConclusion, 0, len(topic.Sections))
 	for _, unit := range topic.Sections {
-		version, cfg, err := s.publishedEffectUnit(rq, unit.reference())
+		version, cfg, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
 		if err != nil {
 			return nil, 0, sectionError(err, unit.Code, false)
 		}
 		resolvedUnits = append(resolvedUnits, version.Config)
 		unitDesign := rulePreviewAnalysis(cfg, version.Config)
-		unitInputs := []conclusionDatasetInput{}
-		joint := map[string]*combinedGroup{}
+		// The unit's conclusion is written from the raw scoped rows of its
+		// datasets, its design and its rules as authored; nothing is reduced
+		// by a processing script first.
+		job := &unitAnalysisJob{title: unit.Title, design: unitDesign, logic: cfg.AgentLogicRules, style: cfg.AgentStyleRules}
 		configured := sceneDatasets(cfg)
 		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(configured))))
-		outcome := topicUnitConclusion{SectionCode: unit.Code, Unit: unit.Title, design: unitDesign}
+		outcome := topicUnitConclusion{SectionCode: unit.Code, Unit: unit.Title, design: unitDesign, analysis: job}
 		unitComplete := true
 		if len(configured) == 0 {
 			notices = append(notices, unit.Title+"尚未配置数据集。")
@@ -676,54 +716,41 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			completeInputs, unitComplete = false, false
 		}
 		for i, dataset := range configured {
+			binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
+			name := effectDatasetName(dataset, binding.Table.Name, i)
 			queryStarted := time.Now()
-			artifact, proof, err := s.topicDatasetArtifact(rq, started, topic, unit, version, cfg, dataset, params, topicSampleLimit, unitDesign)
+			sample, err := s.topicRawSample(rq, topic, unit, cfg, dataset, params, topicSampleLimit)
 			timing.query += time.Since(queryStarted)
 			if err != nil {
 				if !degradableDatasetError(ctx, err) {
 					return nil, 0, sectionError(err, unit.Code, false)
 				}
-				// One unreachable source, stale registration or failed script only
-				// removes this dataset; the unit and topic continue without it.
-				binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
-				failure := newDatasetFailure(dataset.DatasetID, effectDatasetName(dataset, binding.Table.Name, i), err)
+				// One unreachable source or stale registration only removes this
+				// dataset; the unit and topic continue without it.
+				failure := newDatasetFailure(dataset.DatasetID, name, err)
 				outcome.Failures = append(outcome.Failures, failure)
 				outcome.Notes = append(outcome.Notes, failure.note())
 				notices = append(notices, unit.Title+" · "+failure.note())
+				job.missing = append(job.missing, "「"+name+"」（读取失败："+datasetFailureSummary(err)+"）")
 				completeInputs, unitComplete = false, false
 				continue
 			}
-			samples = append(samples, proof)
+			samples = append(samples, sample)
 			timing.datasets++
-			timing.rows += len(artifact.Data.Rows)
-			d := reportDataset(cfg, unit.Code, unit.Title, unitDesign, dataset.DatasetID, artifact.Data.Name)
-			d.Partial, d.Columns = artifact.Truncated || artifact.ScanLimited, artifact.Data.Columns
-			if artifact.ScanLimited && artifact.SourceRows > 0 {
-				notices = append(notices, unit.Title+" · "+d.Name+"达到预览扫描上限，结果基于已读取的样本。")
+			timing.rows += len(sample.Rows)
+			if sample.ScanLimited && len(sample.Rows) > 0 {
+				notices = append(notices, unit.Title+" · "+name+"达到预览扫描上限，结论基于已读取的数据。")
 			}
-			for _, row := range artifact.Data.Rows {
-				d.Rows = append(d.Rows, row.Data)
+			if len(sample.Rows) == 0 {
+				notices = append(notices, sample.emptyPreviewNotice(unit.Title, 0))
+				outcome.Notes = append(outcome.Notes, "数据集「"+name+"」在当前条件下没有数据。")
+				completeInputs, unitComplete = false, false
 			}
-			if len(d.Rows) == 0 {
-				sample := effectSample{name: d.Name, Result: engine.Result{Truncated: artifact.Truncated, ScanLimited: artifact.ScanLimited}}
-				notices = append(notices, sample.emptyPreviewNotice(unit.Title, artifact.SourceRows))
-				if artifact.SourceRows == 0 {
-					outcome.Notes = append(outcome.Notes, "数据集「"+d.Name+"」在当前条件下没有数据。")
-					completeInputs, unitComplete = false, false
-				}
-			}
-			if artifact.Summary != nil && artifact.SourceRows > 0 {
-				plannedSummaries = append(plannedSummaries, `<span class="heading">`+html.EscapeString(unit.Title+" · "+d.Name)+`</span>`+artifact.Summary.HTML)
-			}
-			if err := artifact.Group.collect(joint, d, len(unitInputs)); err != nil {
-				return nil, 0, err
-			}
-			unitInputs = append(unitInputs, d)
+			job.add(unit.Code, unit.Title, rulePreviewScope(cfg, dataset.DatasetID), name, sample)
 		}
-		unitInputs = appendJointResults(unitInputs, joint)
-		outcome.inputs = unitInputs
-		outcome.Status = unitStatusFor(unitInputs, unitComplete)
-		if len(outcome.Failures) > 0 && len(unitInputs) == 0 {
+		outcome.inputs = job.inputs
+		outcome.Status = unitStatusFor(job.inputs, unitComplete)
+		if len(outcome.Failures) > 0 && len(job.inputs) == 0 {
 			// Nothing of this unit could be read: failed, not merely missing data.
 			outcome.Status = unitStatusFailed
 		}
@@ -778,9 +805,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if err := s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 		return nil, 0, err
 	}
-	if topicConclusion == nil && len(plannedSummaries) > 0 {
-		legacy = &ruleAgentPreview{Title: topic.Name, SampleRows: []int{}, Notes: []string{}, HTML: strings.Join(plannedSummaries, "")}
-	}
 	result := body{"preview": previewConclusions(legacy), "notices": notices}
 	if len(unitOutcomes) > 0 {
 		result["unitConclusions"] = unitOutcomes
@@ -794,7 +818,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		result["fallback"] = conclusionPreviewFallback(fallback)
 		result["conclusionError"] = "主题结论暂未生成，可查看已有的单元结论。"
 	}
-	if completeInputs && fallback == nil {
+	if completeInputs && fallback == nil && !input.UseDrafts {
 		cache.write(rq, cachedTopicPreview{QueriedAt: started.UTC(), Result: result})
 	}
 	return result, 200, nil
@@ -812,7 +836,7 @@ func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicE
 		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
 	}
 	for i, unit := range current.Sections {
-		v, _, err := s.publishedEffectUnit(rq, unit.reference())
+		v, _, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
 		if err != nil {
 			return sectionError(err, unit.Code, false)
 		}
@@ -826,4 +850,22 @@ func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicE
 		}
 	}
 	return nil
+}
+
+// topicRawSample reads one dataset of a topic unit with the topic's search
+// parameters, the unit's data scope and filters applied and no rule
+// processing. The sample also records the grant and source it was read under,
+// so the preview can be refused if either changes before it is returned.
+func (s *Server) topicRawSample(rq *request, topic topicConfig, unit section, cfg engine.Config, ds engine.Dataset, params map[string]any, limit int) (effectSample, error) {
+	binding, found := s.resolveTable(rq.tenant, ds.TableID)
+	access, ok := rq.userDataGrants()[ds.TableID]
+	if !found || binding.Disabled || !ok || access.Revoked {
+		return effectSample{}, denied()
+	}
+	sample, err := s.collectTopicEffectSample(rq, topic, cfg, unit.Code, ds.DatasetID, params, limit)
+	if err != nil {
+		return effectSample{}, datasetProblem(err, cfg, ds.DatasetID)
+	}
+	sample.table, sample.access, sample.sourceScope = binding.Table, access, sourceEffectScope(rq, binding, access)
+	return sample, nil
 }

@@ -415,7 +415,7 @@ X-CSRF-Token: <session-token>
 | `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
 | `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键。显式选中的参数在所有引用单元均无绑定时，主题校验返回错误 |
-| `outputs` | `rules` 和 `conclusions` 分别启用规则和结论输出。规则范围根据已发布校验包的脚本依赖生成。结论使用各单元校验包要求的字段。已有显式 `ruleSections` 继续使用其规则公开范围 |
+| `outputs` | `rules` 和 `conclusions` 分别启用规则和结论输出。规则范围根据已发布校验包的脚本依赖生成。结论使用各单元校验包要求的字段；若某单元的校验包读取的字段在分析单元当前版本中已缺失或改了类型（例如规则配置跟随分析单元、单元随后删改了字段），发布与校验返回 409 `RULE_PACKAGE_SCHEMA_CHANGED`，`details.sectionCode` 指出单元，消息列出数据集与字段，重新发布该单元的规则配置后即可发布主题。已有显式 `ruleSections` 继续使用其规则公开范围 |
 
 检索字段映射包含 `sectionCode`、`datasetId`、`fieldId`、`operator` 和 `transform`。一个参数可以映射多个数据集。条件与对应数据集的既有范围条件合并。日期支持按 `YYYYMMDD`、`YYYY-MM-DD` 或 `YYYY/MM/DD` 接收，映射时可使用这三种格式匹配文本字段，或用 `dateAsInteger` 匹配整数、`identity` 匹配日期、`dayTimestamp` 按自然日匹配时间戳。`dayTimestamp` 默认使用 `Asia/Shanghai`，历史版本显式保存的时区继续用于计算边界。统一文本参数在文本字段上支持等于、不等于、属于清单和不属于清单。
 
@@ -461,11 +461,11 @@ X-CSRF-Token: <session-token>
 | `POST /rule-configurations/{code}/rule-application-preview`、`POST /scenes/{sceneCode}/rule-application-preview` | 提交 `{draftRevision,drafts,optimization,datasetId?}`，或在没有润色结果时传 `sampleOnly:true`。润色结果须对应当前草稿，并通过该数据集的冲突检查。需要确定统计字段时，Pi 根据该集授权列、分析单元设计和润色后的规则解析业务词。每个数据集从授权范围中取最多 50 条样本。数据和结论共用本次响应。逐行规则返回 `sampleKind:"processed"`、加工后的 `sample` 和 `rowResult`（取样、保留、剔除条数及逐行判定依据）。仅取得来源样本时标记为 `source`。 |
 | `GET /scenes/{sceneCode}/published-rule-preview?version=N` | 读取该版本已保存的效果卡片，返回 `{cards:[{name,card}]}`。`card` 为空表示当前数据授权范围没有对应卡片。接口只读取已保存结果。 |
 | `POST /rule-configurations/{code}/published-rule-preview`、`POST /scenes/{sceneCode}/published-rule-preview` | 提交 `{version,datasetId?}`。在规则配置页打开「版本」，进入指定版本详情可比较差异、查看或补存该版的预览卡片。已有 `?tab=versions` 链接会打开同一版本列表。补存需编辑权限和相应数据授权，已保存的卡片直接返回。响应包含效果正文和样本统计。 |
-| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。按主题单元顺序读取授权范围内的每个数据集前 20 条样本并应用其规则，返回 `{preview,notices,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
+| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?}`，已有主题需带草稿修订。已有主题也可提交 `{version,params?}` 预览尚未下线的发布版本，使用该版本的设计思路及绑定的单元快照。草稿预览可加 `useDrafts:true`，各单元改用规则配置最新保存的草稿及其分析单元最新草稿（设计思路、数据集与过滤），不读写主题结果缓存，也不改变主题绑定的版本。规则配置的润色与效果预览始终使用分析单元最新保存的草稿，发布规则时仍按所选的单元版本。按主题单元顺序读取授权范围内每个数据集的全部匹配数据（与结论服务相同的本地扫描上限 10000 行），只应用数据范围、过滤与主题参数，不做规则加工；每个单元的原始行、设计思路和作者原文的规则交给分析代理，由代理用工具查数后写出单元结论（`method` 为 `unit-analysis`，证据指向原始行），再综合为主题结论。返回 `{preview,notices,unitConclusions,topicConclusion?,otherPreview?}`。同一主题同时包含验证数据和其他数据时，其他结果放在 `otherPreview`。编辑主题及读取单元的权限在渲染前后复查。 |
 
 规则润色时，Agent 可按校验建议修订，也可确认当前结果。响应的可选字符串数组 `validationNotes` 记录交付时仍有的建议，在编辑器的「校验建议」中查看。缺少卡片的已启用草稿沿用原文和适用范围。同一条草稿可对应多个处理步骤。`conflicts` 记录需要业务确认的问题，仅作意见：预览和发布仍按润色后的规则执行，冲突涉及而没有润色卡片的草稿按原文执行。保存草稿时，与当前草稿不匹配的过期润色结果会被移除，不再拒绝保存。发布规则配置只要求至少一条已启用且填写了内容的逻辑规则或样式规则，否则返回 HTTP 422 `INVALID_CONFIGURATION`；是否润色、是否采纳润色或是否做过效果预览都不影响发布。
 
-规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端先为每个数据集核对适用的逻辑和样式规则，在全部数据集完成加工后读取其结果，组织带有加工行证据的综合结论并复核权限。缺少润色规则或仅有来源样本时，不能生成综合结论。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
+规则编辑器通过 `POST /rule-configurations/{code}/rule-conclusion-preview` 或 `POST /scenes/{code}/rule-conclusion-preview` 提交 `{draftRevision,drafts,optimization}`，返回 `{unitConclusion}`。服务端按数据范围、过滤与参数读取每个数据集的受限样本（不做规则加工），把原始行、设计思路和作者原文的逻辑与样式规则交给分析代理；代理以 `describe_dataset`、`read_rows`、`query`、`compute` 工具在全部样本行上查数，结论中的数值须来自工具结果，设计思路中无法回答的部分列入「未能分析的部分」，最后复核权限。此时结论的 `method` 为 `unit-analysis`，`evidence[]` 指向原始样本行。缺少润色规则或仅有来源样本时，不能生成综合结论。无符合规则的发现时为 `null`，无法完成加工时可附 `fallback`。
 
 规则配置编辑器在用户点击「开始预览」后才请求数据集和综合结论。收起预览或切换草稿时取消尚未完成的请求。数据集预览、综合结论和版本补存预览支持 `Accept: application/x-ndjson`，使用与规则润色一致的进度格式，随实际执行推送数据集加工、缓存复用和 Pi Agent 的工作日志。完成后可在本次预览内展开回看。规则配置的草稿预览只加工各数据集，不再为每个数据集单独撰写结论；结论由综合结论接口依据所有数据集的加工结果统一生成。数据集预览响应的 `preview` 因此为 `null`，管理台只展示各数据集的样本、保留和分组数。普通 JSON 请求仍直接返回最终结果。
 
@@ -626,7 +626,7 @@ GET /api/v1/rule-services/ticket_rules/scenes?sceneCode=ticket_list
 
 | 输出 | 路径 | 返回 |
 | --- | --- | --- |
-| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 各单元按单元设计、逻辑与样式规则和加工数据生成单元结论，再按主题设计综合为 `topicConclusion`。逐行规则返回各行的证据和判定 |
+| 分析结论 | `POST /api/v1/conclusion-services/{serviceCode}/topics/{topicCode}/conclusions` | 各单元读取调用方有权且服务公开字段范围内的原始数据（只应用数据范围、过滤与参数，每个数据集最多 10000 行，不运行发布的加工脚本），由分析代理按单元设计和作者原文的逻辑与样式规则用工具查数并生成单元结论（`method` 为 `unit-analysis`，证据指向原始行），再按主题设计综合为 `topicConclusion`。数据输出仍按发布脚本加工。逐行规则返回各行的证据和判定 |
 
 发送 `{params,sectionCode?}`。结论服务使用发布版本的校验包和 `conclusionSkill`。服务可以指定主题版本或跟随当前发布版本。每个校验章节声明 `datasets:[{datasetId,publicFieldIds}]`，公开脚本所需的输入字段。两类 Skill 都读取实际解析到的主题设计思路，以及各节所引用分析单元发布版本的设计思路。主题设计确定整体问题和重点，单元设计补充本节的指标、维度和展示要求。数据 Skill 据此组织加工记录的展示顺序。结论服务先按各单元设计生成单元结论，再以主题设计和这些单元结论为依据综合主题结论；无数据或生成失败的单元在主题结论中作为限制说明，不阻断其他单元。
 

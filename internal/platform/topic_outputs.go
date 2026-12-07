@@ -3,8 +3,12 @@ package platform
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
+
+	"rulehub/internal/engine"
 )
 
 type topicOutputs struct {
@@ -69,6 +73,9 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 			rules = append(rules, bindTopicRules(unit, slices.Compact(ids)))
 		}
 		if verifiedResults {
+			if err := s.staleTopicUnitPackage(rq.tenant, unit, v); err != nil {
+				return nil, err
+			}
 			entry := publicSection{Code: unit.Code, Datasets: []publicDataset{}}
 			for _, script := range v.RulePackage.Scripts {
 				entry.Datasets = append(entry.Datasets, publicDataset{DatasetID: script.DatasetID, Fields: script.FieldIDs})
@@ -137,6 +144,68 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 		outputs[kind] = raw
 	}
 	return outputs, nil
+}
+
+// staleTopicUnitPackage reports a unit whose published rule package no longer
+// fits the unit release the topic references. A rule configuration that follows
+// its analysis unit keeps its package when the unit publishes changed fields
+// (the unit release is never blocked by its followers), so the conclusion
+// service derived from that package would otherwise fail with a generic
+// public-column error. The problem names the unit, the datasets and the fields,
+// and asks for the rule configuration to be published again.
+func (s *Server) staleTopicUnitPackage(t *tenantState, unit section, v *version) error {
+	scene, err := engine.DecodeConfig(v.Config)
+	if err != nil {
+		return err
+	}
+	reports := []string{}
+	for _, script := range v.RulePackage.Scripts {
+		// Legacy packages without a plan are rejected by checkPackageFields with a republish request.
+		if script.Plan == nil {
+			continue
+		}
+		label := script.DatasetID
+		if i := slices.IndexFunc(sceneDatasets(scene), func(d engine.Dataset) bool { return d.DatasetID == script.DatasetID }); i >= 0 {
+			label = cmp.Or(sceneDatasets(scene)[i].Name, label)
+		}
+		columns, ok := s.effectRuleColumns(t, scene, script.DatasetID)
+		switch {
+		case !ok:
+			reports = append(reports, "数据集「"+cmp.Or(label, "默认数据集")+"」在当前版本中不可用")
+		case !script.Plan.checkFields(columns):
+			reports = append(reports, planFieldReport(cmp.Or(label, "默认数据集"), script.Plan.Fields, columns))
+		}
+	}
+	if len(reports) == 0 {
+		return nil
+	}
+	if len(reports) > followedDatasetLimit {
+		reports = append(reports[:followedDatasetLimit], fmt.Sprintf("另有 %d 个数据集", len(reports)-followedDatasetLimit))
+	}
+	title := cmp.Or(unit.Title, nameOf(v.Config), unit.Code)
+	message := fmt.Sprintf("单元「%s」的规则配置已发布的校验包与分析单元当前字段不一致：%s。请重新发布该单元的规则配置后再发布主题",
+		title, strings.Join(reports, "；"))
+	return sectionError(issue(409, "RULE_PACKAGE_SCHEMA_CHANGED", message, "/config/outputs"), unit.Code, false)
+}
+
+// planFieldReport compares the fields a published plan reads with the unit's
+// current columns: a field whose identifier or name disappeared is missing, a
+// field still present under the same name with another type is retyped.
+func planFieldReport(label string, fields []planField, columns []engine.Column) string {
+	missing, retyped := []string{}, []followedFieldChange{}
+	for _, field := range fields {
+		i := slices.IndexFunc(columns, func(c engine.Column) bool { return c.FieldID == field.ID && c.Field == field.Alias })
+		switch {
+		case i < 0:
+			missing = append(missing, field.Alias)
+		case columns[i].Type != field.Type:
+			retyped = append(retyped, followedFieldChange{Name: cmp.Or(columns[i].Label, field.Alias), OldType: field.Type, NewType: columns[i].Type})
+		}
+	}
+	if len(missing) == 0 && len(retyped) == 0 {
+		return "数据集「" + label + "」的已发布执行计划与当前字段不兼容"
+	}
+	return followedFieldReport(label, missing, retyped)
 }
 
 func bindTopicRules(unit section, ids []string) ruleBinding {

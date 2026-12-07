@@ -34,6 +34,9 @@ type topicUnitConclusion struct {
 	Failures []datasetFailure `json:"failedDatasets,omitempty"`
 	design   string
 	inputs   []conclusionDatasetInput
+	// analysis, when set, writes the unit conclusion from raw rows with the
+	// unit-analysis agent instead of from processed datasets.
+	analysis *unitAnalysisJob
 }
 
 // topicSynthesisUnit is the wire form sent to the Pi topic-synthesis operation.
@@ -68,7 +71,8 @@ type topicSynthesisCandidate struct {
 }
 
 // writeUnitConclusions produces every unit's conclusion concurrently from its
-// own processed datasets, design and rules. A unit without rows is marked
+// own datasets, design and rules: raw rows through the analysis agent when the
+// unit carries an analysis job, otherwise its processed datasets. A unit without rows is marked
 // missing; a unit whose writer fails is marked failed. Neither stops the others.
 // Only a cancelled context is returned as an error.
 func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConclusion) error {
@@ -76,6 +80,9 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 	for i := range units {
 		unit := &units[i]
 		hasRows := slices.ContainsFunc(unit.inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 })
+		if unit.analysis != nil {
+			hasRows = unit.analysis.hasRows()
+		}
 		if !hasRows {
 			if unit.Status != unitStatusFailed {
 				unit.Status = unitStatusMissing
@@ -85,8 +92,14 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Each call gets its own copy: synthesizeProcessed assigns ordinal IDs.
-			report, err := s.synthesizeProcessed(ctx, unit.Unit, unit.design, slices.Clone(unit.inputs))
+			var report *topicConclusionReport
+			var err error
+			if unit.analysis != nil {
+				report, err = s.runUnitAnalysis(ctx, unit.analysis)
+			} else {
+				// Each call gets its own copy: synthesizeProcessed assigns ordinal IDs.
+				report, err = s.synthesizeProcessed(ctx, unit.Unit, unit.design, slices.Clone(unit.inputs))
+			}
 			switch {
 			case err != nil:
 				unit.Status = unitStatusFailed
@@ -199,14 +212,16 @@ func truncateRunes(text string, limit int) string {
 }
 
 // finish re-checks the writer's report on the platform side. Like the Pi-side
-// validator it tolerates presentation details (drops empty blocks, unknown
-// styles and references) and only rejects a report without title, content or
-// any valid citation.
+// validator it tolerates presentation details (clips an overlong title, pads
+// or cuts ragged table rows, drops empty blocks, unknown styles and unknown
+// references) and only rejects a report without title or content. The report
+// is written from the unit conclusions, so a missing citation is not fatal.
 func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvidence, units int) (*topicConclusionReport, error) {
 	title := strings.TrimSpace(c.Title)
-	if title == "" || len(title) > 400 {
+	if title == "" {
 		return nil, invalidPiOutput()
 	}
+	title = clipBytes(title, 400)
 	report := &topicConclusionReport{Method: "unit-conclusions", Title: title}
 	texts := map[string]string{"/title": title}
 	for _, block := range c.Sections {
@@ -224,9 +239,15 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 				continue
 			}
 			for j, row := range block.Rows {
-				if len(row) != len(block.Columns) {
-					return nil, invalidPiOutput()
+				// Pad a short row and cut a long one so a ragged table still renders.
+				fitted := make([]string, len(block.Columns))
+				for k := range fitted {
+					fitted[k] = "—"
+					if k < len(row) && strings.TrimSpace(row[k]) != "" {
+						fitted[k] = row[k]
+					}
 				}
+				block.Rows[j], row = fitted, fitted
 				for k, cell := range row {
 					texts[fmt.Sprintf("%s/rows/%d/%d", path, j, k)] = cell
 				}
@@ -252,22 +273,12 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 	if len(report.Sections) == 0 {
 		return nil, invalidPiOutput()
 	}
-	cited := false
 	for _, ref := range c.References {
 		if e, ok := evidence[ref]; ok {
-			cited = true
 			if !slices.ContainsFunc(report.Evidence, func(x topicConclusionEvidence) bool { return x.ID == e.ID && x.SectionCode == e.SectionCode }) {
 				report.Evidence = append(report.Evidence, e)
 			}
-			continue
 		}
-		var n int
-		if _, err := fmt.Sscanf(ref, "u%d", &n); err == nil && n >= 1 && n <= units && ref == fmt.Sprintf("u%d", n) {
-			cited = true
-		}
-	}
-	if !cited {
-		return nil, invalidPiOutput()
 	}
 	for path, tone := range c.Tones {
 		if texts[path] != "" && slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {

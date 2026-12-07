@@ -22,12 +22,16 @@ test('normalizes unit report presentation instead of rejecting it', () => {
   assert.deepEqual(report.tones, { '/sections/0/items/0': 'warning' })
 })
 
-test('keeps the hard checks on title and citations', () => {
+test('keeps the hard check on the title and repairs citations', () => {
   const sections = [{ heading: '发现', layout: 'bullets', items: ['合计 210'] }]
   assert.throws(() => checkReport({ sections, references: [{ dataset: 'd1', row: 1 }] }, datasets))
-  assert.throws(() => checkReport({ title: 't', sections, references: [] }, datasets))
-  assert.throws(() => checkReport({ title: 't', sections, references: [{ dataset: 'd1', row: 9 }] }, datasets))
-  assert.throws(() => checkReport({ title: 't', sections, references: [{ dataset: 'd9', row: 1 }] }, datasets))
+  // A missing or invalid citation no longer discards the report: invalid ones
+  // are dropped, and without a usable one the first processed row is cited.
+  for (const references of [[], [{ dataset: 'd1', row: 9 }], [{ dataset: 'd9', row: 1 }]]) {
+    assert.deepEqual(checkReport({ title: 't', sections, references }, datasets).references, [{ dataset: 'd1', row: 1 }])
+  }
+  assert.deepEqual(checkReport({ title: 't', sections, references: [{ dataset: 'd9', row: 1 }, { dataset: 'd1', row: 2 }] }, datasets).references,
+    [{ dataset: 'd1', row: 2 }])
   // A model that wrote nothing gets it back to fix: with processed rows there is
   // always something to report, so an empty report is never a valid answer.
   assert.throws(() => checkReport({ title: '无发现', sections: [], references: [] }, datasets),
@@ -68,7 +72,7 @@ test('the writer is told to translate raw enum values into business wording', as
   }
 })
 
-test('a self-contradicting report is detected so the writer must repair it', async () => {
+test('a self-contradicting report is detected and reported to the writer as advice', async () => {
   const { reportContradictions } = await import('../dist/processed-report.js')
   const observed = { title: '达成', sections: [{ heading: '异常与风险',
     items: ['国内产业整体月度利润中已有0个月为负，说明亏损并非单月偶发。'] }] }
@@ -85,6 +89,8 @@ test('a self-contradicting report is detected so the writer must repair it', asy
     items: ['4 个产业当月利润为负。', '9 个产业完成率不足 80%。'] }] }), [])
   assert.deepEqual(reportContradictions({ title: '达成', sections: [
     { heading: 'A', items: ['0 个月为负。'] }, { heading: 'B', items: ['3 个月为负。'] }] }), [])
+  const { presentationNotes } = await import('../dist/processed-report.js')
+  assert.ok(presentationNotes(observed).some(note => /自相矛盾/.test(note)))
 })
 
 test('a dataset states its unit through its unit columns', async () => {
@@ -111,7 +117,8 @@ test('a dataset states its unit through its unit columns', async () => {
   assert.match(datasetBriefPrompt, /units/)
 })
 
-test('a diagnostic dump of dataset ids and row counts is rejected', () => {
+test('a diagnostic dump of dataset ids and row counts is advice, not a rejection', async () => {
+  const { presentationNotes } = await import('../dist/processed-report.js')
   const dumps = {
     title: '数据诊断',
     sections: [
@@ -120,7 +127,9 @@ test('a diagnostic dump of dataset ids and row counts is rejected', () => {
     ],
     references: [{ dataset: 'd1', row: 1 }],
   }
-  assert.throws(() => checkReport(dumps, datasets), /罗列数据集或行数/)
+  const report = checkReport(dumps, datasets)
+  assert.equal(report.sections.length, 2)
+  assert.ok(presentationNotes(report).some(note => /罗列数据集或行数/.test(note)))
 })
 
 test('the outline shows the writer what its own script produced', async () => {
@@ -139,40 +148,22 @@ test('the outline shows the writer what its own script produced', async () => {
   assert.match(outline, /引用加工记录：d1=2 行、d2=1 行/)
 })
 
-test('a section titled with a dataset and its row count is a dump, not a finding', () => {
-  for (const heading of ['全球利润-国内（3行）', '产品收入 (4 rows)', 'd7 产品收入 行数=4', '明细 rows=12 partial=undefined']) {
-    assert.throws(() => checkReport({
-      title: '数据通读',
-      sections: [{ heading, layout: 'table', columns: ['对象'], rows: [['制冷']] }],
-      references: [{ dataset: 'd1', row: 1 }],
-    }, datasets), /罗列数据集或行数/, heading)
+test('wording and layout problems never block delivery but reach the writer as advice', async () => {
+  const { presentationNotes } = await import('../dist/processed-report.js')
+  const cases = [
+    [{ title: '数据通读', sections: [{ heading: '产品收入 (4 rows)', layout: 'table', columns: ['对象'], rows: [['制冷']] }] }, /罗列数据集或行数/],
+    [{ title: '达成', sections: [{ heading: '收入', layout: 'bullets', items: ['年累实际 3519854.0087032844 元'] }] }, /未整理的原始数值/],
+    [{ title: '达成', sections: [{ heading: '明细', layout: 'table', columns: ['对象', '金额'],
+      rows: Array.from({ length: 20 }, (_, i) => ['对象' + i, '100']) }] }, /直接列出加工记录/],
+    [{ title: '数据勘察', sections: [{ heading: '概览', layout: 'bullets', items: ['收入 100 元'] }] }, /勘察数据/],
+  ]
+  for (const [candidate, advice] of cases) {
+    const report = checkReport({ ...candidate, references: [{ dataset: 'd1', row: 1 }] }, datasets)
+    assert.ok(report.sections.length >= 1)
+    assert.ok(presentationNotes(report).some(note => advice.test(note)), String(advice))
   }
-  // A business heading that happens to name a dataset stays valid.
-  const ok = checkReport({ title: '达成', sections: [{ heading: '全球利润-国内 完成率', layout: 'bullets', items: ['82.1%'] }],
-    references: [{ dataset: 'd1', row: 1 }] }, datasets)
-  assert.equal(ok.sections[0].heading, '全球利润-国内 完成率')
-})
-
-test('raw machine-precision numbers must be formatted before delivery', () => {
-  assert.throws(() => checkReport({
-    title: '达成',
-    sections: [{ heading: '收入', layout: 'bullets', items: ['年累实际 3519854.0087032844 元'] }],
-    references: [{ dataset: 'd1', row: 1 }],
-  }, datasets), /未整理的原始数值/)
-  // Two decimals and percentages stay valid.
+  // A clean business report gets no advice.
   const ok = checkReport({ title: '达成', sections: [{ heading: '收入', layout: 'bullets', items: ['年累实际 351.99 万元，完成率 82.15%'] }],
     references: [{ dataset: 'd1', row: 1 }] }, datasets)
-  assert.equal(ok.sections.length, 1)
-})
-
-test('a long record dump and an exploration title are rejected', () => {
-  const rows = Array.from({ length: 20 }, (_, i) => ['对象' + i, '100'])
-  assert.throws(() => checkReport({
-    title: '达成', sections: [{ heading: '明细', layout: 'table', columns: ['对象', '金额'], rows }],
-    references: [{ dataset: 'd1', row: 1 }],
-  }, datasets), /像是把加工记录直接列出来/)
-  assert.throws(() => checkReport({
-    title: '数据勘察', sections: [{ heading: '概览', layout: 'bullets', items: ['收入 100 元'] }],
-    references: [{ dataset: 'd1', row: 1 }],
-  }, datasets), /是在勘察数据/)
+  assert.deepEqual(presentationNotes(ok), [])
 })

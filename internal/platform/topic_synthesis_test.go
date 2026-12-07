@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -87,16 +88,23 @@ func TestTopicSynthesisFinishToleratesPresentationAndResolvesEvidence(t *testing
 	}
 }
 
-func TestTopicSynthesisFinishRejectsReportWithoutContentOrCitation(t *testing.T) {
+func TestTopicSynthesisFinishRejectsOnlyReportWithoutTitleOrContent(t *testing.T) {
 	block := []topicConclusionBlock{{Heading: "h", Layout: "paragraphs", Items: []string{"x"}}}
 	for name, candidate := range map[string]topicSynthesisCandidate{
 		"no title":    {Sections: block, References: []string{"u1"}},
 		"no sections": {Title: "t", References: []string{"u1"}},
-		"no citation": {Title: "t", Sections: block, References: []string{"u3", "x"}},
 	} {
 		if _, err := candidate.finish(nil, 2); err == nil {
 			t.Errorf("%s: want invalid output", name)
 		}
+	}
+	// The synthesis is written from the unit conclusions: an unknown citation,
+	// an overlong title or a ragged table no longer discards it.
+	loose := topicSynthesisCandidate{Title: strings.Repeat("长", 300), References: []string{"u3", "x"},
+		Sections: append(block, topicConclusionBlock{Heading: "表", Layout: "table", Columns: []string{"a", "b"}, Rows: [][]string{{"1"}, {"1", "2", "3"}}})}
+	r, err := loose.finish(nil, 2)
+	if err != nil || len(r.Title) > 400 || len(r.Sections) != 2 || r.Sections[1].Rows[0][1] != "—" || len(r.Sections[1].Rows[1]) != 2 {
+		t.Fatalf("want a normalized report, got %+v (%v)", r, err)
 	}
 }
 

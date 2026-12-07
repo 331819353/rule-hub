@@ -149,3 +149,52 @@ func TestSplitRuleConfigurationsPreservesTopicBindingsAndCardKeys(t *testing.T) 
 		t.Fatal("rerunning the migration must preserve the independent rule pointer")
 	}
 }
+
+// A preview always runs on the analysis unit's latest saved draft, even when
+// the rules are bound to an older release, while a release keeps the bound
+// unit version. A topic preview with useDrafts follows the same drafts.
+func TestPreviewsFollowTheLatestUnitDraft(t *testing.T) {
+	released := json.RawMessage(`{"name":"收入","analysisMarkdown":"","datasets":[{"datasetId":"total","name":"全球收入","sourceId":"src","tableId":"revenue"}]}`)
+	draft := json.RawMessage(`{"name":"收入","analysisMarkdown":"先比较各区域收入，再找出最低的区域","datasets":[
+		{"datasetId":"total","name":"全球收入","sourceId":"src","tableId":"revenue"},
+		{"datasetId":"domestic","name":"國內","sourceId":"src","tableId":"revenue"}]}`)
+	number := 1
+	unit := &object{Code: "income", Config: draft, DraftRevision: 3, CurrentVersion: &number, Versions: map[int]*version{1: {Version: 1, Config: released, SourceDraftRevision: 1}}}
+	rules := json.RawMessage(`{"analysisUnitCode":"income","analysisUnitVersion":1,"name":"收入","analysisMarkdown":"",
+		"datasets":[{"datasetId":"total","name":"全球收入","sourceId":"src","tableId":"revenue"}],
+		"agentLogicRules":[{"ruleId":"r1","name":"分组","instruction":"按区域分组统计收入","enabled":true}]}`)
+	ruleNumber := 1
+	ruleObj := &object{Code: "income", Config: rules, DraftRevision: 2, CurrentVersion: &ruleNumber,
+		Versions: map[int]*version{1: {Version: 1, Config: rules}}}
+	tenant := &tenantState{Members: map[string]string{"admin": "tenant_admin"}, MemberGrants: map[string]map[string]grant{
+		"admin": {"revenue": {Usable: []string{"area"}}}},
+		Resources: map[string]map[string]*object{"scenes": {unit.Code: unit}, ruleConfigurations: {ruleObj.Code: ruleObj}}}
+	rq := &request{r: httptest.NewRequest("POST", "/rule-configurations/income/rule-conclusion-preview", nil), account: session{user: "admin"}, tenant: tenant}
+	s := &Server{tables: map[string]engine.Table{"revenue": {ID: "revenue", SourceID: "src", Fields: []engine.Field{{ID: "area"}}}}}
+
+	preview, err := s.previewAgentScene(rq, ruleConfigurations, ruleObj.Code, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := engine.DecodeConfig(preview.Config)
+	if err != nil || rulePreviewAnalysis(cfg, preview.Config) != "先比较各区域收入，再找出最低的区域" || len(cfg.Datasets) != 2 ||
+		len(cfg.AgentLogicRules) != 1 || cfg.AgentLogicRules[0].Instruction != "按区域分组统计收入" {
+		t.Fatalf("a preview must use the unit draft's design and datasets with the rule draft: %s, %v", preview.Config, err)
+	}
+	release, err := s.agentScene(rq, ruleConfigurations, ruleObj.Code, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned, _ := engine.DecodeConfig(release.Config); len(pinned.Datasets) != 1 || ruleUnitBinding(release.Config).Version != 1 {
+		t.Fatalf("a release must keep the bound unit version: %s", release.Config)
+	}
+
+	unitSection := section{Code: "s1", Title: "收入", Scene: "income", Version: 1, RuleConfiguration: true}
+	v, topicCfg, err := s.topicEffectUnit(rq, unitSection, true)
+	if err != nil || v.RulePackage != nil || len(topicCfg.Datasets) != 2 || rulePreviewAnalysis(topicCfg, v.Config) == "" {
+		t.Fatalf("a draft topic preview must use the latest drafts: %+v, %v", v, err)
+	}
+	if v, topicCfg, err = s.topicEffectUnit(rq, unitSection, false); err != nil || len(topicCfg.Datasets) != 1 || v.Version != 1 {
+		t.Fatalf("the default topic preview keeps the bound release: %+v, %v", v, err)
+	}
+}

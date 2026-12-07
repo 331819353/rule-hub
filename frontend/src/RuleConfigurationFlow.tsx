@@ -371,6 +371,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
         <div id={previewId} hidden={!previewOpen}>
           {previewOpen && <>
+            <small>预览使用分析单元最新保存的草稿（设计思路、数据集与过滤），无需先发布分析单元；发布规则时仍按所选的单元版本。</small>
             {optimization && datasets.length > 0 &&
               <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
             {!datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>

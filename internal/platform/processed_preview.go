@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -155,81 +153,10 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 	if err := validatePreviewRuleScopes(cfg, input, cfg.RuleDatasetIDs()); err != nil {
 		return nil, 0, err
 	}
-	datasets := sceneDatasets(cfg)
 	cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleOptimization = input.Drafts.Logic, input.Drafts.Style, input.Optimization
-	design := rulePreviewAnalysis(cfg, scene.Config)
-	// Prepare each dataset's ordered logic and style before processing any of its rows.
-	inputs := make([]conclusionDatasetInput, len(datasets))
-	for i, ds := range datasets {
-		binding, _ := s.resolveTable(rq.tenant, ds.TableID)
-		inputs[i] = reportDataset(cfg, scene.Code, cfg.Name, design, ds.DatasetID, effectDatasetName(ds, binding.Table.Name, i))
-	}
-	ctx := rq.r.Context()
-	if err := rq.tx.Commit(ctx); err != nil {
-		return nil, 0, err
-	}
-	defer requestDeadline(rq, datasetAuthoringBudget(len(datasets)))()
-	ctx = rq.r.Context()
-	originalScope := s.previewGrantScope(rq, datasets)
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在并行加工 %d 个数据集（最多同时 %d 个）。", len(datasets), s.previewWorkers())); err != nil {
-		return nil, 0, err
-	}
-	outcomes := s.processPreviewDatasets(rq, kind, scene, cfg, input, datasets, inputs, nil)
-	// A failed dataset gets one more run with feedback on why it failed, while
-	// the request still has room for that run and the combined conclusion.
-	retry := map[int]string{}
-	for i, o := range outcomes {
-		if o.err != nil && retryableDatasetFailure(o.err) {
-			retry[i] = cmp.Or(piReasonFeedback(o.err), "retry_incomplete")
-		}
-	}
-	if deadline, ok := ctx.Deadline(); len(retry) > 0 && ctx.Err() == nil && (!ok || time.Until(deadline) >= 2*piTopicReportBudget) {
-		for _, i := range slices.Sorted(maps.Keys(retry)) {
-			if err := rulePreviewActivity(ctx, "retrying", fmt.Sprintf("数据集「%s」加工失败（%s），正在带上失败原因重试一次。", inputs[i].Name, datasetFailureSummary(outcomes[i].err))); err != nil {
-				return nil, 0, err
-			}
-		}
-		again := s.processPreviewDatasets(rq, kind, scene, cfg, input, datasets, inputs, retry)
-		for i := range retry {
-			outcomes[i] = again[i]
-		}
-	}
-	if ctx.Err() != nil {
-		return nil, 0, ctx.Err()
-	}
-	included, statuses, missing, fallback, err := assembleConclusionInputs(inputs, outcomes, rq.id)
-	if err != nil {
-		return nil, 0, err
-	}
-	if fallback != nil {
-		return body{"unitConclusion": nil, "fallback": conclusionPreviewFallback(fallback)}, 200, nil
-	}
-	if len(missing) > 0 {
-		// The writer must say which datasets the conclusion does not cover.
-		design = strings.TrimSpace(unitDesignOrDefault(design) + "\n\n本次未纳入综合结论的数据集：" + strings.Join(missing, "、") +
-			"。结论只依据已纳入的数据集，请在开头说明缺少这些数据集，不推测其数据。")
-	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已核对 %d/%d 个数据集的加工结果，正在汇总综合结论。", countProcessed(statuses), len(datasets))); err != nil {
-		return nil, 0, err
-	}
-	report, err := s.synthesizeProcessed(ctx, cfg.Name, design, included)
-	if err != nil {
-		// The processed datasets took minutes to build. A failed last model call
-		// must not throw them away: return what was computed and the reason the
-		// conclusion is missing, so the author sees the data and the failure.
-		if ctx.Err() != nil || !recoverablePiFailure(err) {
-			return nil, 0, err
-		}
-		p := asProblem(err)
-		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code}, 200, nil
-	}
-	if err := s.recheckAgentScene(rq, kind, scene); err != nil {
-		return nil, 0, err
-	}
-	if originalScope != s.previewGrantScope(rq, datasets) {
-		return nil, 0, denied()
-	}
-	return body{"unitConclusion": report, "datasets": statuses}, 200, nil
+	// The conclusion is written from the raw scoped data by one analysis agent
+	// that queries it with tools; no dataset is reduced beforehand.
+	return s.analyzeUnitPreview(rq, kind, scene, cfg, input)
 }
 
 // conclusionFailureMessage names the stage that failed, so the message is not

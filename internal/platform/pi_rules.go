@@ -142,7 +142,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 		return err
 	}
 	limit := piInputLimit
-	if operation == "execute-analysis" || operation == "execute-step" || operation == "processed-conclusion" || operation == "repair-analysis" {
+	if operation == "execute-analysis" || operation == "execute-step" || operation == "processed-conclusion" || operation == "repair-analysis" || operation == "unit-analysis" {
 		limit = analysisInputLimit
 	}
 	if len(encoded) > limit {
@@ -251,6 +251,8 @@ func piValidationFeedback(operation string, err error) string {
 		return "preview_contract"
 	case "topic-synthesis":
 		return "topic_synthesis"
+	case "unit-analysis":
+		return "report_empty"
 	case "processed-conclusion":
 		if failure.Code == "PI_EMPTY_RESULT" {
 			return "report_empty"
@@ -267,7 +269,7 @@ func piValidationFeedback(operation string, err error) string {
 // real rules, so the short call budget cut them off before they delivered.
 var piOperationBudget = func(operation string) time.Duration {
 	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "preview", "topic-preview",
-		"generate-analysis", "repair-analysis", "processed-conclusion", "execute-analysis"}, operation) {
+		"generate-analysis", "repair-analysis", "processed-conclusion", "execute-analysis", "unit-analysis"}, operation) {
 		return piTopicReportBudget
 	}
 	return piCallBudget
@@ -499,6 +501,20 @@ func (preview *ruleAgentPreview) validate(sampleCount int) bool {
 }
 
 func (s *Server) agentScene(rq *request, kind, code string, revision int) (*object, error) {
+	return s.resolveAgentScene(rq, kind, code, revision, false)
+}
+
+// previewAgentScene resolves the object a polish or preview runs on. A rule
+// configuration is merged with its analysis unit's latest saved draft (see
+// previewRuleConfig), so the unit's design and data scope always take effect.
+func (s *Server) previewAgentScene(rq *request, kind, code string, revision int) (*object, error) {
+	return s.resolveAgentScene(rq, kind, code, revision, true)
+}
+
+// resolveAgentScene checks edit access and the draft revision, then returns the
+// object with its effective configuration: the bound unit version for
+// releases, or the unit's latest draft when preview is set.
+func (s *Server) resolveAgentScene(rq *request, kind, code string, revision int, preview bool) (*object, error) {
 	obj := rq.tenant.Resources[kind][code]
 	access := rq.objectAccess(obj)
 	if kind == ruleConfigurations {
@@ -520,7 +536,11 @@ func (s *Server) agentScene(rq *request, kind, code string, revision int) (*obje
 			}
 			effective := *obj
 			var err error
-			effective.Config, err = effectiveRuleConfig(rq.tenant, obj.Config)
+			if preview {
+				effective.Config, err = previewRuleConfig(rq.tenant, code, obj.Config)
+			} else {
+				effective.Config, err = effectiveRuleConfig(rq.tenant, obj.Config)
+			}
 			return &effective, err
 		}
 	}
@@ -559,7 +579,7 @@ func (s *Server) recheckAgentScene(rq *request, kind string, scene *object) erro
 	if err := s.reloadPreviewAccess(rq); err != nil {
 		return err
 	}
-	current, err := s.agentScene(rq, kind, scene.Code, scene.DraftRevision)
+	current, err := s.previewAgentScene(rq, kind, scene.Code, scene.DraftRevision)
 	if err == nil && !sameDraft(current.Config, scene.Config) {
 		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
 	}
@@ -571,7 +591,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
-	scene, err := s.agentScene(rq, kind, code, input.DraftRevision)
+	scene, err := s.previewAgentScene(rq, kind, code, input.DraftRevision)
 	if err != nil {
 		return nil, 0, err
 	}

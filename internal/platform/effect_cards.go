@@ -201,7 +201,7 @@ func (s *Server) saveDraftEffectCard(rq *request, kind string, scene *object, ke
 	if !rq.canOpenScope(rq.tenant) {
 		return denied()
 	}
-	current, err := s.agentScene(rq, kind, scene.Code, scene.DraftRevision)
+	current, err := s.previewAgentScene(rq, kind, scene.Code, scene.DraftRevision)
 	if err != nil {
 		return err
 	}
