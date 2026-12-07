@@ -10,7 +10,7 @@ import (
 )
 
 // piActivity is one line of the Pi agent work log and an optional entry
-// number that groups updates to one streaming line. Older services send just the stage.
+// number that groups updates to one streaming line.
 type piActivity struct {
 	Stage        string `json:"stage"`
 	Message      string `json:"message"`
@@ -19,8 +19,8 @@ type piActivity struct {
 
 type piPreviewActivityKey struct{}
 
-// acceptRulePreviewActivity carries the negotiated progress stream through the
-// preview's data processing, script authoring and conclusion stages.
+// acceptRulePreviewActivity carries the negotiated progress stream through
+// rule-configuration preview execution.
 func (rq *request) acceptRulePreviewActivity() {
 	rq.acceptPreviewStream()
 	if rq.previewStream != nil {
@@ -36,14 +36,9 @@ func rulePreviewActivity(ctx context.Context, stage, message string) error {
 	return nil
 }
 
-// Rule preview can run several independent workflows, each with its own model
-// attempt numbers. A labelled start event marks the boundary between calls.
 var rulePreviewWorkflowLabels = map[string]string{
-	"bind-data-rules":      "核对统计规则和字段",
-	"generate-analysis":    "编写并试跑数据加工脚本",
-	"repair-analysis":      "修复数据加工脚本",
-	"preview":              "生成数据集结论",
-	"processed-conclusion": "依据加工数据生成综合结论",
+	mcpRuleConfigDomain: "依据单元设计与规则查数并生成单元结论",
+	mcpAnalysisDomain:   "综合各分析单元结论生成主题最终结论",
 }
 
 // sendPiActivity timestamps each observation on one clock and flushes it to this
@@ -56,8 +51,7 @@ func (stream *previewStream) sendPiActivity(event piActivity) error {
 	return stream.sendData(data)
 }
 
-// readPiActivity forwards known public fields as each frame arrives. The stream
-// budget leaves room for per-turn updates alongside a maximum-sized final result.
+// readPiActivity forwards known public fields as each frame arrives.
 func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
 	scanner := bufio.NewScanner(io.LimitReader(reader, piOutputLimit+(64<<10)))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
@@ -100,16 +94,11 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 	return nil, invalidPiOutput()
 }
 
-// piFailureReasons are the run outcomes Pi may report with a failure. Only these
-// reach the author, so an unexpected value from the service is never shown.
+// piFailureReasons are the run outcomes Pi may report with a failure.
 var piFailureReasons = map[string]bool{
 	"timeout": true, "turn_limit": true, "model_stopped": true, "incomplete": true, "validation_limit": true,
 }
 
-// piResponseFailure applies the same retry and fallback rules to HTTP failures
-// and terminal errors received after a Pi workflow has already streamed activity.
-// A known reason is kept in the problem details so the editor can say why the
-// run produced no result (timeout, turn limit, model stopped, failed checks).
 func piResponseFailure(status int, code, reason string) error {
 	err := piResponseProblem(status, code)
 	if p, ok := err.(*problem); ok && piFailureReasons[reason] && p.Details != nil {
@@ -118,13 +107,8 @@ func piResponseFailure(status int, code, reason string) error {
 	return err
 }
 
-// piResponseProblem maps a Pi HTTP status and error code to the platform problem.
 func piResponseProblem(status int, code string) error {
 	switch {
-	case status == 422 && code == "step_capacity":
-		return issue(422, "PI_BATCH_CAPACITY", "当前分块超出沙箱资源，请精简分块或中间状态", "")
-	case status == 422 && code == "step_invalid":
-		return issue(422, "PI_BATCH_INVALID", "分块脚本遇到字段类型、空值或输出结构异常", "")
 	case status == http.StatusGatewayTimeout || status == http.StatusRequestTimeout:
 		return piTransportFailure(context.DeadlineExceeded)
 	case status == http.StatusTooManyRequests:

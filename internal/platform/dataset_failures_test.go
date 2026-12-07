@@ -21,7 +21,6 @@ func TestDegradableDatasetErrorsAreConfinedToOneDataset(t *testing.T) {
 		{"interface unreachable", issue(503, "SOURCE_UNAVAILABLE", "无法读取结果", ""), true},
 		{"stale registration", issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回结构不符", "/config/dataScope"), true},
 		{"compiler rejection", badConfig("/config/agentLogicRules/0/instruction", "字段须对应数值列"), true},
-		{"legacy release", republishRequired(), true},
 		{"engine timeout", &engine.Error{Code: "SOURCE_TIMEOUT", Message: "结果表查询超时"}, true},
 		{"unreadable table", issue(404, "RESOURCE_NOT_FOUND", "当前连接无法读取所选结果表", "/table"), true},
 		{"pi unavailable", issue(503, "PI_UNAVAILABLE", "Pi 暂不可用", ""), true},

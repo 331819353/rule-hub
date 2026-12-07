@@ -1,4 +1,5 @@
 import { FileBarChart2 } from 'lucide-react'
+import { textValue } from './api'
 import { TableScroll } from './ui'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
@@ -17,11 +18,22 @@ type TopicConclusionSection = {
   rows?: string[][]
 }
 
+export type ConclusionEvidence = {
+  id?: string
+  datasetId?: string
+  sectionCode?: string
+  row?: number
+  data?: Record<string, unknown>
+  values?: Record<string, string>
+  partial?: boolean
+}
+
 export type TopicConclusionReport = {
+  method?: string
   title: string
   sections: TopicConclusionSection[]
   styledText?: Record<string, ConclusionPart[]>
-  evidence?: { partial?: boolean }[]
+  evidence?: ConclusionEvidence[]
 }
 
 function ConclusionTable({ section, index, styled }: {
@@ -45,6 +57,38 @@ function ConclusionTable({ section, index, styled }: {
   </table></TableScroll>
 }
 
+function EvidenceRows({ items }: { items: ConclusionEvidence[] }) {
+  const detailed = items.filter(item =>
+    (item.values && Object.keys(item.values).length > 0) ||
+    (item.data && Object.keys(item.data).length > 0) ||
+    item.row !== undefined ||
+    item.datasetId ||
+    item.sectionCode
+  )
+  if (!detailed.length) return null
+  return <details className="rule-flow-disclosure">
+    <summary>依据证据（{detailed.length}）</summary>
+    <ul className="rule-flow-notes">{detailed.map((item, index) => {
+      const pairs = item.values && Object.keys(item.values).length
+        ? Object.entries(item.values)
+        : item.data && Object.keys(item.data).length
+          ? Object.entries(item.data).map(([k, v]) => [k, textValue(v)] as const)
+          : []
+      const locator = [
+        item.sectionCode && `章节 ${item.sectionCode}`,
+        item.datasetId && `数据集 ${item.datasetId}`,
+        item.row ? `第 ${item.row} 行` : '',
+      ].filter(Boolean).join(' · ')
+      return <li key={item.id ?? index}>
+        {locator && <strong>{locator}</strong>}
+        {locator && pairs.length > 0 ? '：' : ''}
+        {pairs.map(([k, v]) => `${k}=${v}`).join('，')}
+        {!locator && !pairs.length && (item.id || `证据 ${index + 1}`)}
+      </li>
+    })}</ul>
+  </details>
+}
+
 export function TopicConclusion({ report, label = '主题结论' }: { report: TopicConclusionReport; label?: string }) {
   const styled = (text: string, path: string) => <ConclusionText text={text} parts={report.styledText?.[path]} />
   return <article className="card-stack topic-conclusion-report" aria-label={label}>
@@ -61,5 +105,6 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}
     </section>)}</div>
+    {!!report.evidence?.length && <EvidenceRows items={report.evidence} />}
   </article>
 }

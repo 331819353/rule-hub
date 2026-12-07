@@ -1,65 +1,26 @@
 package platform
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
 // unitAnalysisBudget bounds one rule-configuration conclusion preview: reading
-// the scoped sample of every dataset, then one analysis run with a retry.
+// the scoped datasets, then running the unified Pi Agent via rule-configuration MCP.
 const unitAnalysisBudget = 2*piTopicReportBudget + 30*time.Second
-
-// unitAnalysisDataset is one dataset's raw scoped rows as the analysis agent
-// receives them. Nothing is aggregated or projected beyond the data scope.
-type unitAnalysisDataset struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Columns []body `json:"columns"`
-	Partial bool   `json:"partial,omitempty"`
-	Rows    []body `json:"rows"`
-}
-
-// unitAnalysisRule is one enabled rule in the author's own words, with the
-// datasets it applies to (empty means every dataset).
-type unitAnalysisRule struct {
-	Name        string   `json:"name,omitempty"`
-	Instruction string   `json:"instruction"`
-	Datasets    []string `json:"datasets,omitempty"`
-}
-
-// analysisRules keeps the enabled drafts as written. The polish result is a
-// suggestion for the author and never rewrites what the analysis follows.
-func analysisRules(drafts []engine.AgentRule, ids map[string]string) []unitAnalysisRule {
-	out := []unitAnalysisRule{}
-	for _, rule := range drafts {
-		if !rule.Enabled || strings.TrimSpace(rule.Instruction) == "" {
-			continue
-		}
-		item := unitAnalysisRule{Name: rule.Name, Instruction: rule.Instruction}
-		bound, excluded := rule.BoundDatasetIDs(), rule.ExcludedDatasetIDs
-		if len(bound) > 0 || len(excluded) > 0 {
-			for scope, id := range ids {
-				if rule.AppliesToDataset(scope) {
-					item.Datasets = append(item.Datasets, id)
-				}
-			}
-			if len(item.Datasets) == 0 {
-				continue
-			}
-			slices.SortFunc(item.Datasets, func(a, b string) int { return cmp.Compare(datasetOrdinal(a), datasetOrdinal(b)) })
-		}
-		out = append(out, item)
-	}
-	return out
-}
 
 // datasetOrdinal reads the number of a dataset id such as d2.
 func datasetOrdinal(id string) int {
@@ -67,53 +28,44 @@ func datasetOrdinal(id string) int {
 	return n
 }
 
-// transportRow keeps numbers exact for JavaScript by sending them as decimal text.
-func transportRow(data map[string]any) body {
-	row := make(body, len(data))
-	for k, v := range data {
-		switch v.(type) {
-		case json.Number, int, int32, int64, uint, uint64, float32, float64:
-			row[k] = fmt.Sprint(v)
-		default:
-			row[k] = v
-		}
-	}
-	return row
-}
-
 // unitAnalysisJob is everything one analysis-unit conclusion is written from:
-// the unit's design, its rules as authored and the raw scoped rows of every
-// dataset that could be read. Rule previews and topic previews both build one.
+// the unit's design, its rules (polished + drafts), and the authorized rows of
+// every dataset that could be read. Both rule previews and topic executions build one.
 type unitAnalysisJob struct {
 	title, design string
 	logic, style  []engine.AgentRule
-	datasets      []unitAnalysisDataset
+	optimization  *engine.RuleOptimization
 	inputs        []conclusionDatasetInput
 	// ids maps a dataset's rule scope to the id the agent sees (d1, d2, ...).
 	ids map[string]string
 	// missing names datasets left out of this unit, with the reason.
 	missing []string
+	meta    mcpSessionMeta
+	cache   dailyCacheEntry
 }
 
-// add appends one dataset's raw sample. Values keep their exact form for the
-// server-side evidence while the agent receives numbers as decimal text.
+// add appends one dataset's authorized rows.
 func (job *unitAnalysisJob) add(section, unit, scope, name string, sample effectSample) {
 	if job.ids == nil {
 		job.ids = map[string]string{}
 	}
-	id := "d" + strconv.Itoa(len(job.datasets)+1)
+	id := "d" + strconv.Itoa(len(job.inputs)+1)
 	job.ids[scope] = id
-	d := unitAnalysisDataset{ID: id, Name: name, Partial: sample.Truncated || sample.ScanLimited, Rows: []body{}}
-	in := conclusionDatasetInput{ID: id, Section: section, Unit: unit, Dataset: scope, Name: name,
-		Columns: sample.Columns, Partial: d.Partial, Rows: []body{}}
-	for _, c := range sample.Columns {
-		d.Columns = append(d.Columns, body{"field": c.Field, "label": c.Label, "type": c.Type})
+	partial := sample.Truncated || sample.ScanLimited
+	in := conclusionDatasetInput{
+		ID:      id,
+		Section: section,
+		Unit:    unit,
+		Dataset: scope,
+		Name:    name,
+		Columns: sample.Columns,
+		Partial: partial,
+		Rows:    make([]body, 0, len(sample.Rows)),
 	}
 	for _, row := range sample.Rows {
-		d.Rows = append(d.Rows, transportRow(row.Data))
 		in.Rows = append(in.Rows, row.Data)
 	}
-	job.datasets, job.inputs = append(job.datasets, d), append(job.inputs, in)
+	job.inputs = append(job.inputs, in)
 }
 
 // hasRows reports whether any read dataset returned at least one row.
@@ -121,42 +73,112 @@ func (job *unitAnalysisJob) hasRows() bool {
 	return slices.ContainsFunc(job.inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 })
 }
 
-// runUnitAnalysis sends the job to the Pi unit-analysis agent and turns its
-// answer into a report whose evidence points at the raw rows it cited.
+func (job *unitAnalysisJob) isComplete() bool {
+	if len(job.missing) > 0 {
+		return false
+	}
+	return !slices.ContainsFunc(job.inputs, func(d conclusionDatasetInput) bool { return d.Partial })
+}
+
+func readDailyCacheContext[T any](ctx context.Context, entry dailyCacheEntry, target *T) bool {
+	if entry.client == nil || !time.Now().Before(entry.expires) {
+		return false
+	}
+	data, err := entry.client.Get(ctx, entry.key).Bytes()
+	if err != nil {
+		if !errors.Is(err, redis.Nil) && ctx.Err() == nil {
+			slog.Warn("unit conclusion cache read unavailable", "error", err)
+		}
+		return false
+	}
+	if !json.Valid(data) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var record struct{ Value *T }
+	if decoder.Decode(&record) == nil && record.Value != nil {
+		*target = *record.Value
+		return true
+	}
+	return false
+}
+
+func writeDailyCacheContext(ctx context.Context, entry dailyCacheEntry, value any) {
+	if entry.client == nil || !time.Now().Before(entry.expires) || ctx.Err() != nil {
+		return
+	}
+	data, err := json.Marshal(struct{ Value any }{value})
+	if err == nil {
+		err = entry.client.SetArgs(ctx, entry.key, data, redis.SetArgs{Mode: "NX", ExpireAt: entry.expires}).Err()
+	}
+	if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() == nil {
+		slog.Warn("unit conclusion cache write unavailable", "error", err)
+	}
+}
+
+// runUnitAnalysis invokes the global unified Pi Agent with the
+// "rule-configuration" skill and a freshly minted scoped MCP execution token
+// bound to /internal/v1/mcp/rule-config.
 func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
+	if !job.hasRows() {
+		return nil, nil
+	}
+	if job.cache.client != nil && job.isComplete() {
+		var cached topicConclusionReport
+		if readDailyCacheContext(ctx, job.cache, &cached) && strings.TrimSpace(cached.Title) != "" && len(cached.Sections) > 0 {
+			return &cached, nil
+		}
+	}
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	effective := unitDesignOrDefault(job.design)
-	if len(job.missing) > 0 {
-		effective = strings.TrimSpace(effective + "\n\n本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，请在开头说明缺少这些数据集，不推测其数据。")
+	handler := newRuleConfigMCPHandler(job)
+	token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, handler, mcpDefaultTokenTTL)
+	defer cleanup()
+
+	reqBody := unifiedAgentRequest{
+		Skill:          mcpRuleConfigDomain,
+		MCPURL:         s.mcpEndpointURL(mcpRuleConfigDomain),
+		ExecutionToken: token,
+		Task: &unifiedAgentTask{
+			Title: job.title,
+			Mode:  cmp.Or(job.meta.Mode, "preview"),
+			Notes: job.missing,
+		},
 	}
-	payload := body{"title": job.title, "design": effective, "defaultDesign": strings.TrimSpace(job.design) == "", "datasets": job.datasets,
-		"rules": body{"logic": analysisRules(job.logic, job.ids), "style": analysisRules(job.style, job.ids)}}
-	var candidate processedReportCandidate
+
+	var returned topicConclusionReport
 	var report *topicConclusionReport
-	err := s.piAgent.run(ctx, "unit-analysis", payload, &candidate, func() error {
-		var err error
-		report, err = candidate.finish(job.inputs)
-		return err
+	err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
+		if accepted := handler.acceptedReport(); accepted != nil {
+			report = accepted
+			return nil
+		}
+		if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
+			r := returned
+			if r.Method == "" {
+				r.Method = "unit-analysis"
+			}
+			report = &r
+			return nil
+		}
+		return invalidPiOutput()
 	})
 	if err != nil {
 		return nil, err
 	}
 	if report != nil {
 		report.Method = "unit-analysis"
+		if job.cache.client != nil && job.isComplete() {
+			writeDailyCacheContext(ctx, job.cache, report)
+		}
 	}
 	return report, nil
 }
 
-// analyzeUnitPreview writes a rule configuration's conclusion from the raw
-// scoped data. Each dataset's bounded sample is read with its data scope,
-// filters and parameters applied and nothing else; the analysis agent then
-// receives the design, the rules as written and every row, queries the data
-// with tools and writes the conclusion from the results it has seen. A
-// dataset whose source fails is named in the conclusion instead of stopping
-// it; a conclusion that cannot be written returns the reason with the
-// dataset statuses.
+// analyzeUnitPreview generates a unified structured unit conclusion for a rule
+// configuration draft using the global unified Pi Agent via rule-configuration Skill+MCP.
 func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	datasets := sceneDatasets(cfg)
 	design := rulePreviewAnalysis(cfg, scene.Config)
@@ -167,10 +189,30 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	defer requestDeadline(rq, unitAnalysisBudget)()
 	ctx = rq.r.Context()
 	originalScope := s.previewGrantScope(rq, datasets)
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的原始数据（不做加工）。", len(datasets))); err != nil {
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的授权数据。", len(datasets))); err != nil {
 		return nil, 0, err
 	}
-	job := &unitAnalysisJob{title: cfg.Name, design: design, logic: input.Drafts.Logic, style: input.Drafts.Style}
+	var opt *engine.RuleOptimization
+	if input.Optimization != nil && currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
+		executed := executedRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)
+		opt = &executed
+	} else {
+		draftOpt := draftRuleOptimization(input.Drafts)
+		opt = &draftOpt
+	}
+	job := &unitAnalysisJob{
+		title:        cfg.Name,
+		design:       design,
+		logic:        input.Drafts.Logic,
+		style:        input.Drafts.Style,
+		optimization: opt,
+		meta: mcpSessionMeta{
+			TenantID:   rq.tenant.ID,
+			Actor:      rq.account.user,
+			Mode:       "preview",
+			GrantScope: originalScope,
+		},
+	}
 	var (
 		samples  []effectSample
 		statuses = make([]body, 0, len(datasets))
@@ -204,7 +246,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		samples = append(samples, sample)
 		status["status"], status["rows"] = "processed", len(sample.Rows)
 	}
-	if len(job.datasets) == 0 {
+	if len(job.inputs) == 0 {
 		if first != nil {
 			return nil, 0, first
 		}
@@ -216,13 +258,11 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if s.piAgent == nil {
 		return nil, 0, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集，Pi Agent 正在查数并撰写结论。", len(job.datasets), len(datasets))); err != nil {
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集，Pi Agent 正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
 	if err != nil {
-		// The data was read; a failed model run must not hide why there is no
-		// conclusion, so the reason is returned with the dataset statuses.
 		if ctx.Err() != nil || !recoverablePiFailure(err) {
 			return nil, 0, err
 		}
@@ -243,9 +283,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	return body{"unitConclusion": report, "datasets": statuses}, 200, nil
 }
 
-// readAnalysisSample reads one dataset's scoped sample in its own short
-// transaction. The request transaction is released before any source is read,
-// so credentials and registrations are loaded fresh for each dataset.
+// readAnalysisSample reads one dataset's authorized rows in its own short transaction.
 func (s *Server) readAnalysisSample(rq *request, cfg engine.Config, datasetID string) (effectSample, error) {
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
@@ -256,5 +294,21 @@ func (s *Server) readAnalysisSample(rq *request, cfg engine.Config, datasetID st
 	part := *rq
 	part.tx = tx
 	part.apiInputScopes = nil
-	return s.collectEffectSample(&part, cfg, datasetID, rulePreviewSampleSize)
+	return s.collectEffectSample(&part, cfg, datasetID, dbconnection.MaxLocalResultRows)
+}
+
+func conclusionFailureMessage(p *problem) string {
+	switch p.Code {
+	case "PI_TIMEOUT":
+		return "分析超时，未能按时生成结论，请稍后重试。"
+	case "PI_RATE_LIMIT":
+		return "分析服务当前较忙，请稍后重试。"
+	case "PI_NOT_CONFIGURED":
+		return "分析模型尚未配置，暂无法生成结论。"
+	default:
+		if p.Message != "" {
+			return p.Message
+		}
+		return "本次分析未能生成结论，请稍后重试。"
+	}
 }

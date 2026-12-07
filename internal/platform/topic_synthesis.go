@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,8 +19,7 @@ const (
 	unitStatusFailed   = "failed"
 )
 
-// The topic writer sees a bounded digest of each unit's evidence, never the
-// full processed rows. The unit conclusion itself already carries the numbers.
+// The topic writer sees a bounded digest of each unit's evidence, never raw rows.
 const maxSynthesisEvidencePerUnit = 40
 
 // topicUnitConclusion is one analysis unit's outcome as seen by the topic layer:
@@ -34,12 +34,10 @@ type topicUnitConclusion struct {
 	Failures []datasetFailure `json:"failedDatasets,omitempty"`
 	design   string
 	inputs   []conclusionDatasetInput
-	// analysis, when set, writes the unit conclusion from raw rows with the
-	// unit-analysis agent instead of from processed datasets.
 	analysis *unitAnalysisJob
 }
 
-// topicSynthesisUnit is the wire form sent to the Pi topic-synthesis operation.
+// topicSynthesisUnit is the wire form exposed by analysis-topic MCP get_unit_conclusions.
 type topicSynthesisUnit struct {
 	ID         string                    `json:"id"`
 	Unit       string                    `json:"unit"`
@@ -61,8 +59,8 @@ type topicSynthesisEvidence struct {
 	Data    any    `json:"data,omitempty"`
 }
 
-// topicSynthesisCandidate is the writer's normalized output. References point
-// at unit ids ("u1") or unit evidence ids ("u1.e2") from the request.
+// topicSynthesisCandidate is the topic writer's submission to submit_topic_conclusion.
+// References point at unit ids ("u1") or unit evidence ids ("u1.e2").
 type topicSynthesisCandidate struct {
 	Title      string                 `json:"title"`
 	Sections   []topicConclusionBlock `json:"sections"`
@@ -70,15 +68,17 @@ type topicSynthesisCandidate struct {
 	Tones      map[string]string      `json:"tones,omitempty"`
 }
 
-// writeUnitConclusions produces every unit's conclusion concurrently from its
-// own datasets, design and rules: raw rows through the analysis agent when the
-// unit carries an analysis job, otherwise its processed datasets. A unit without rows is marked
-// missing; a unit whose writer fails is marked failed. Neither stops the others.
-// Only a cancelled context is returned as an error.
+// writeUnitConclusions produces every unit's conclusion concurrently by
+// checking each unit's daily cache or invoking the unified Pi Agent via
+// rule-configuration Skill+MCP. A unit without rows is marked missing; a unit
+// whose run fails is marked failed. Neither stops the others.
 func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConclusion) error {
 	var wg sync.WaitGroup
 	for i := range units {
 		unit := &units[i]
+		if unit.Report != nil {
+			continue
+		}
 		hasRows := slices.ContainsFunc(unit.inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 })
 		if unit.analysis != nil {
 			hasRows = unit.analysis.hasRows()
@@ -95,10 +95,8 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 			var report *topicConclusionReport
 			var err error
 			if unit.analysis != nil {
-				report, err = s.runUnitAnalysis(ctx, unit.analysis)
-			} else {
-				// Each call gets its own copy: synthesizeProcessed assigns ordinal IDs.
-				report, err = s.synthesizeProcessed(ctx, unit.Unit, unit.design, slices.Clone(unit.inputs))
+				unitCtx := context.WithValue(ctx, piDatasetLabelKey{}, unit.Unit)
+				report, err = s.runUnitAnalysis(unitCtx, unit.analysis)
 			}
 			switch {
 			case err != nil:
@@ -115,8 +113,8 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 	return ctx.Err()
 }
 
-// recoverableConclusionFailure reports a model failure after which the
-// already written unit conclusions are still returned.
+// recoverableConclusionFailure reports a model failure after which already
+// written unit conclusions are still returned.
 func recoverableConclusionFailure(err error) bool {
 	var p *problem
 	return recoverablePiFailure(err) || errors.As(err, &p) && p.Code == "PI_INPUT_TOO_LARGE"
@@ -134,38 +132,63 @@ func unitStatusFor(inputs []conclusionDatasetInput, complete bool) string {
 	return unitStatusComplete
 }
 
-// synthesizeTopicFromUnits writes the topic conclusion from the topic design and
-// the units' conclusions. It returns nil when no unit produced a conclusion.
-// With a single unit and no separate topic design, the unit's report is the
-// topic conclusion and no extra model call is made.
-func (s *Server) synthesizeTopicFromUnits(ctx context.Context, title, topicDesign string, units []topicUnitConclusion) (*topicConclusionReport, error) {
-	written := 0
-	var only *topicUnitConclusion
+// synthesizeTopicFromUnits invokes the global unified Pi Agent with the
+// "analysis-topic" skill and a scoped MCP execution token bound to
+// /internal/v1/mcp/analysis-topic. The Pi Agent calls get_topic_context,
+// get_unit_conclusions (which concurrently resolves unit conclusions via cache
+// or rule-configuration Skill+MCP), and submit_topic_conclusion.
+func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMeta, title, topicDesign string, units []topicUnitConclusion) (*topicConclusionReport, error) {
+	hasAnyInput := false
 	for i := range units {
-		if units[i].Report != nil {
-			written++
-			only = &units[i]
+		if units[i].Report != nil ||
+			(units[i].analysis != nil && units[i].analysis.hasRows()) ||
+			slices.ContainsFunc(units[i].inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }) {
+			hasAnyInput = true
+			break
 		}
 	}
-	if written == 0 {
+	if !hasAnyInput {
+		for i := range units {
+			if units[i].Status != unitStatusFailed {
+				units[i].Status = unitStatusMissing
+			}
+		}
 		return nil, nil
-	}
-	if len(units) == 1 && (strings.TrimSpace(topicDesign) == "" || topicDesign == only.design) {
-		return only.Report, nil
 	}
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用主题结论服务", "")
 	}
-	wire, evidence := topicSynthesisRequest(units)
-	var candidate topicSynthesisCandidate
+
+	handler := newAnalysisTopicMCPHandler(s, title, topicDesign, units, s.writeUnitConclusions)
+	token, cleanup := s.mcp.register(mcpAnalysisDomain, meta, handler, mcpDefaultTokenTTL)
+	defer cleanup()
+
+	reqBody := unifiedAgentRequest{
+		Skill:          mcpAnalysisDomain,
+		MCPURL:         s.mcpEndpointURL(mcpAnalysisDomain),
+		ExecutionToken: token,
+		Task: &unifiedAgentTask{
+			Title: title,
+			Mode:  cmp.Or(meta.Mode, "preview"),
+		},
+	}
+
+	var returned topicConclusionReport
 	var report *topicConclusionReport
-	// The single-unit shortcut above uses the author's text; a blank topic
-	// design otherwise falls back to the default operations synthesis.
-	request := body{"title": title, "topicDesign": topicDesignOrDefault(topicDesign), "units": wire}
-	err := s.piAgent.run(ctx, "topic-synthesis", request, &candidate, func() error {
-		var err error
-		report, err = candidate.finish(evidence, len(wire))
-		return err
+	err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
+		if accepted := handler.acceptedReport(); accepted != nil {
+			report = accepted
+			return nil
+		}
+		if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
+			r := returned
+			if r.Method == "" {
+				r.Method = "unit-conclusions"
+			}
+			report = &r
+			return nil
+		}
+		return invalidPiOutput()
 	})
 	if err != nil {
 		return nil, err
@@ -202,7 +225,6 @@ func topicSynthesisRequest(units []topicUnitConclusion) ([]topicSynthesisUnit, m
 	return wire, evidence
 }
 
-// truncateRunes keeps the topic request bounded without splitting a character.
 func truncateRunes(text string, limit int) string {
 	runes := []rune(strings.TrimSpace(text))
 	if len(runes) <= limit {
@@ -211,11 +233,6 @@ func truncateRunes(text string, limit int) string {
 	return string(runes[:limit]) + "…"
 }
 
-// finish re-checks the writer's report on the platform side. Like the Pi-side
-// validator it tolerates presentation details (clips an overlong title, pads
-// or cuts ragged table rows, drops empty blocks, unknown styles and unknown
-// references) and only rejects a report without title or content. The report
-// is written from the unit conclusions, so a missing citation is not fatal.
 func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvidence, units int) (*topicConclusionReport, error) {
 	title := strings.TrimSpace(c.Title)
 	if title == "" {
@@ -239,7 +256,6 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 				continue
 			}
 			for j, row := range block.Rows {
-				// Pad a short row and cut a long one so a ragged table still renders.
 				fitted := make([]string, len(block.Columns))
 				for k := range fitted {
 					fitted[k] = "—"

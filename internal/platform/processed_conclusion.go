@@ -1,8 +1,6 @@
 package platform
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,8 +9,8 @@ import (
 	"rulehub/internal/engine"
 )
 
-// conclusionDatasetInput contains only the named dataset's processed records.
-// The ordinal ID distinguishes identical aliases in different sections.
+// conclusionDatasetInput holds one authorized dataset's rows and metadata for
+// MCP querying and server-side evidence grounding.
 type conclusionDatasetInput struct {
 	ID               string          `json:"id"`
 	Section          string          `json:"sectionCode"`
@@ -21,21 +19,12 @@ type conclusionDatasetInput struct {
 	Unit             string          `json:"unit"`
 	Name             string          `json:"name"`
 	Design           string          `json:"design"`
-	Rule             body            `json:"rule"`
 	Columns          []engine.Column `json:"columns,omitempty"`
 	Partial          bool            `json:"partial,omitempty"`
 	Rows             []body          `json:"rows"`
 }
 
-// reportDataset carries the effective, dataset-scoped business rules into the
-// writing stage. The raw source and other datasets' rules never enter its rows.
-func reportDataset(cfg engine.Config, section, unit, design, id, name string) conclusionDatasetInput {
-	scope := rulePreviewScope(cfg, id)
-	return conclusionDatasetInput{Section: section, Unit: unit, Design: unitDesignOrDefault(design), Dataset: scope, Name: name,
-		Rule: effectRule(publishedEffectRules(cfg), scope), Rows: []body{}}
-}
-
-// processedCitation points into a specific dataset after filtering and aggregation.
+// processedCitation points into a specific dataset row (1-based).
 type processedCitation struct {
 	Dataset string `json:"dataset"`
 	Row     int    `json:"row"`
@@ -50,27 +39,18 @@ type processedReportCandidate struct {
 	Tones      map[string]string      `json:"tones,omitempty"`
 }
 
-// finish checks the unit report against the exact processed snapshots. The
-// hard requirements are a title and at least one citation, every citation
-// pointing at an existing processed row; the cited values are attached by the
-// server. Presentation is normalized rather than rejected, mirroring the Pi-side
-// check: malformed blocks are dropped, table rows fitted to their header, long
-// text clipped, unknown style paths and duplicate citations removed.
 func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
 	title := strings.TrimSpace(w.Title)
-	// Without processed rows there is nothing to report on, and nothing to ask for.
 	if !slices.ContainsFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }) {
 		return nil, nil
 	}
 	if title != "" && len(w.Sections) == 0 && len(w.References) == 0 {
-		// A model that ran and wrote nothing is a failed attempt, never a
-		// conclusion: the run is retried with feedback that names what is missing.
 		return nil, emptyReport()
 	}
 	if title == "" {
 		return nil, invalidPiOutput()
 	}
-	report := &topicConclusionReport{Method: "processed-datasets", Title: clipBytes(title, 400)}
+	report := &topicConclusionReport{Method: "unit-analysis", Title: clipBytes(title, 400)}
 	texts := map[string]string{"/title": report.Title}
 	for _, block := range w.Sections {
 		if len(report.Sections) >= 10 {
@@ -145,9 +125,6 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 		}
 		return i
 	}
-	// The figures come from the conclusion script over the complete rows, so a
-	// report without a usable citation still stands: it cites the first row of
-	// the first dataset that has one instead of failing the whole preview.
 	if !slices.ContainsFunc(refs, func(ref processedCitation) bool { return valid(ref) >= 0 }) {
 		if i := slices.IndexFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }); i >= 0 {
 			refs = []processedCitation{{Dataset: inputs[i].ID, Row: 1}}
@@ -156,7 +133,6 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 	for _, ref := range refs {
 		i := valid(ref)
 		if i < 0 {
-			// A citation of a row that does not exist is dropped.
 			continue
 		}
 		if seen[ref] || len(report.Evidence) >= 120 {
@@ -164,9 +140,16 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 		}
 		d := inputs[i]
 		seen[ref] = true
-		report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: ref.Dataset + "." + strconv.Itoa(ref.Row),
-			DatasetID: d.Dataset, SectionCode: d.Section, Row: ref.Row, SourceDatasetIDs: d.SourceDatasetIDs, Data: d.Rows[ref.Row-1], Partial: d.Partial,
-			Values: map[string]string{"dataset": d.Name, "unit": d.Unit}})
+		report.Evidence = append(report.Evidence, topicConclusionEvidence{
+			ID:               ref.Dataset + "." + strconv.Itoa(ref.Row),
+			DatasetID:        d.Dataset,
+			SectionCode:      d.Section,
+			Row:              ref.Row,
+			SourceDatasetIDs: d.SourceDatasetIDs,
+			Data:             d.Rows[ref.Row-1],
+			Partial:          d.Partial,
+			Values:           map[string]string{"dataset": d.Name, "unit": d.Unit},
+		})
 	}
 	for path, tone := range w.Tones {
 		if texts[path] != "" && slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {
@@ -176,14 +159,10 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 	return report, nil
 }
 
-// emptyReport marks an answer that ran but delivered no body, no section and
-// no citation. It is never accepted as "no findings": the platform keeps asking
-// the model until it produces a conclusion grounded in the processed rows.
 func emptyReport() *problem {
 	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出结论内容（没有板块、要点或引用行）", "")
 }
 
-// nonBlank keeps up to limit non-empty strings, each clipped to 8000 bytes.
 func nonBlank(values []string, limit int) []string {
 	var out []string
 	for _, v := range values {
@@ -197,7 +176,6 @@ func nonBlank(values []string, limit int) []string {
 	return out
 }
 
-// clipBytes truncates text to a byte budget without splitting a character.
 func clipBytes(text string, limit int) string {
 	if len(text) <= limit {
 		return text
@@ -211,53 +189,4 @@ func clipBytes(text string, limit int) string {
 		cut = i
 	}
 	return text[:cut] + ellipsis
-}
-
-// synthesizeProcessed makes all selected processed rows available to one read-only
-// conclusion script. Keep transport numbers exact when JavaScript decodes the request.
-func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
-	// A blank unit design falls back to the default business-operations design.
-	design = unitDesignOrDefault(design)
-	hasRows := false
-	for i := range inputs {
-		inputs[i].ID = "d" + strconv.Itoa(i+1)
-		hasRows = hasRows || len(inputs[i].Rows) > 0
-	}
-	if !hasRows {
-		return nil, nil
-	}
-	if s.piAgent == nil {
-		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
-	}
-	wire := slices.Clone(inputs)
-	for i, d := range inputs {
-		wire[i].Rows = make([]body, len(d.Rows))
-		for j, row := range d.Rows {
-			values := make(body, len(row))
-			for k, v := range row {
-				switch v.(type) {
-				case json.Number, int, int32, int64, uint, uint64, float32, float64:
-					values[k] = fmt.Sprint(v)
-				default:
-					values[k] = v
-				}
-			}
-			wire[i].Rows[j] = values
-		}
-	}
-	if useChunkReport(wire) {
-		return s.synthesizeChunkReport(ctx, title, design, wire, inputs)
-	}
-	var candidate processedReportCandidate
-	var report *topicConclusionReport
-	payload := body{"title": title, "design": design, "datasets": wire}
-	err := s.piAgent.run(ctx, "processed-conclusion", payload, &candidate, func() error {
-		var err error
-		report, err = candidate.finish(inputs)
-		return err
-	})
-	if err != nil && (batchFault(err) || asProblem(err).Code == "PI_RUN_FAILED") && ctx.Err() == nil {
-		return s.synthesizeChunkReport(ctx, title, design, wire, inputs)
-	}
-	return report, err
 }

@@ -94,6 +94,25 @@ func run() error {
 	if err := api.ConfigurePiAgent(os.Getenv("RULEHUB_PI_URL"), piToken); err != nil {
 		return err
 	}
+	internalURL := strings.TrimSpace(os.Getenv("RULEHUB_INTERNAL_URL"))
+	if internalURL == "" {
+		internalURL = "http://" + net.JoinHostPort("127.0.0.1", port)
+	}
+	if err := api.ConfigureInternalURL(internalURL); err != nil {
+		return err
+	}
+	polishURL := firstNonEmpty(os.Getenv("RULEHUB_POLISH_MODEL_URL"), os.Getenv("RULEHUB_PI_MODEL_URL"))
+	polishModel := firstNonEmpty(os.Getenv("RULEHUB_POLISH_MODEL"), os.Getenv("RULEHUB_PI_MODEL"))
+	polishAPIKey, err := resolveModelAPIKey(
+		"RULEHUB_POLISH_MODEL_API_KEY", "RULEHUB_POLISH_MODEL_API_KEY_FILE",
+		"RULEHUB_PI_MODEL_API_KEY", "RULEHUB_PI_MODEL_API_KEY_FILE",
+	)
+	if err != nil {
+		return err
+	}
+	if err := api.ConfigureRulePolisher(polishURL, polishModel, polishAPIKey); err != nil {
+		return err
+	}
 	host := os.Getenv("RULEHUB_HOST")
 	if host == "" {
 		host = "127.0.0.1"
@@ -106,6 +125,7 @@ func run() error {
 	defer listener.Close()
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api)
+	mux.Handle("/internal/", api)
 	mux.Handle("/healthz", api)
 	if iam != nil {
 		mux.Handle(platform.HaierCallbackPath, api)
@@ -171,6 +191,35 @@ func localPiToken() (string, error) {
 		return "", errors.New("cannot read the Pi Agent service token file")
 	}
 	return strings.TrimSpace(string(secret)), nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func resolveModelAPIKey(polishEnv, polishFileEnv, piEnv, piFileEnv string) (string, error) {
+	for _, pair := range [][2]string{{polishEnv, polishFileEnv}, {piEnv, piFileEnv}} {
+		if value := strings.TrimSpace(os.Getenv(pair[0])); value != "" {
+			return value, nil
+		}
+		if path := strings.TrimSpace(os.Getenv(pair[1])); path != "" {
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+				return "", errors.New(pair[1] + " must be a readable regular file")
+			}
+			secret, err := os.ReadFile(path)
+			if err != nil || strings.TrimSpace(string(secret)) == "" {
+				return "", errors.New("cannot read " + pair[1])
+			}
+			return strings.TrimSpace(string(secret)), nil
+		}
+	}
+	return "", nil
 }
 
 func localHaierIAM(port string) (*haieriam.Client, error) {

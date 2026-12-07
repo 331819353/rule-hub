@@ -1,8 +1,10 @@
 package platform
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,7 +28,9 @@ type parameterAsset struct {
 // scalar to a list, in which case its default becomes a single member.
 func (asset parameterAsset) normalizeDefault(raw json.RawMessage, shape, field string) (any, error) {
 	var value any
-	if err := decodeProcessed(raw, &value); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil || decoder.Decode(new(any)) != io.EOF {
 		return nil, invalid("默认值的 JSON 格式无效", field)
 	}
 	if value == nil {

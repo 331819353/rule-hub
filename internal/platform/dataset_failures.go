@@ -67,6 +67,10 @@ func (f datasetFailure) note() string {
 	return "数据集「" + f.Name + "」本次未能参与结论：" + f.Message
 }
 
+func datasetFailureSummary(err error) string {
+	return asProblem(err).Message
+}
+
 // datasetPartial records a dataset whose interface read stopped at a failed
 // page. Unlike a datasetFailure the dataset still takes part in the unit
 // conclusion, using the rows of the pages read before the failure.

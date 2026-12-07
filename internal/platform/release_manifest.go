@@ -15,8 +15,8 @@ type releaseDependency struct {
 
 func dependencyAt(ref reference, v *version) releaseDependency {
 	dep := releaseDependency{reference: ref, ConfigDigest: jsonDigest(v.Config)}
-	if v.RulePackage != nil {
-		dep.PackageDigest = jsonFingerprint(v.RulePackage)
+	if len(v.RulePackage) > 0 && string(v.RulePackage) != "null" {
+		dep.PackageDigest = jsonDigest(v.RulePackage)
 	}
 	return dep
 }

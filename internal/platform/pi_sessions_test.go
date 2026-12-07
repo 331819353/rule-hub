@@ -1,7 +1,7 @@
 package platform
 
 import (
-	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -29,10 +29,18 @@ func TestPiSessionIsolatesActorAndBusinessScope(t *testing.T) {
 	}
 }
 
-func TestPiClientSendsOnlyServerDerivedSession(t *testing.T) {
-	headers := make(chan piSession, 1)
+func TestPiClientSendsUnifiedAgentRunRequest(t *testing.T) {
+	received := make(chan unifiedAgentRequest, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		headers <- piSession{agent: r.Header.Get("X-RuleHub-Pi-Agent"), id: r.Header.Get("X-RuleHub-Pi-Session")}
+		if r.URL.Path != "/internal/v1/agent/run" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected auth header %q", r.Header.Get("Authorization"))
+		}
+		var bodyReq unifiedAgentRequest
+		_ = json.NewDecoder(r.Body).Decode(&bodyReq)
+		received <- bodyReq
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer upstream.Close()
@@ -40,21 +48,18 @@ func TestPiClientSendsOnlyServerDerivedSession(t *testing.T) {
 	if err := s.ConfigurePiAgent(upstream.URL, "test-token"); err != nil {
 		t.Fatal(err)
 	}
-	parent, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	ctx := s.withPiSession(parent, piTopicPreview, "tenant", "user", "topic")
 	var output struct{}
-	if err := s.piAgent.run(ctx, "topic-preview", body{}, &output); err != nil {
+	want := unifiedAgentRequest{
+		Skill:          mcpAnalysisDomain,
+		MCPURL:         "http://rulehub:8080/internal/v1/mcp/analysis-topic",
+		ExecutionToken: "mcp_tok_123",
+		Task:           &unifiedAgentTask{Title: "Demo Topic", Mode: "preview"},
+	}
+	if err := s.piAgent.runSkill(t.Context(), want, &output); err != nil {
 		t.Fatal(err)
 	}
-	want := ctx.Value(piSessionKey{}).(piSession)
-	if actual := <-headers; actual != want {
-		t.Fatalf("upstream received %+v, expected the scoped session", actual)
-	}
-	if err := s.piAgent.run(parent, "topic-preview", body{}, &output); err != nil {
-		t.Fatal(err)
-	}
-	if actual := <-headers; actual != (piSession{}) {
-		t.Fatal("unscoped client call inherited a previous session")
+	actual := <-received
+	if actual.Skill != want.Skill || actual.MCPURL != want.MCPURL || actual.ExecutionToken != want.ExecutionToken || actual.Task == nil || actual.Task.Title != "Demo Topic" {
+		t.Fatalf("unexpected request: %+v", actual)
 	}
 }

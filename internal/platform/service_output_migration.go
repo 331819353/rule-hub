@@ -131,7 +131,6 @@ func conclusionServiceConfig(raw json.RawMessage) (json.RawMessage, error) {
 		name += " · 结论"
 	}
 	cfg.Name = name
-	cfg.Description = "按已发布规则和校验数据生成分析结论。"
-	cfg.pinOutputSkills("conclusion-services")
+	cfg.Description = "按已发布规则生成分析结论。"
 	return json.Marshal(cfg)
 }

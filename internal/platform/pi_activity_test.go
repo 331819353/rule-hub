@@ -33,7 +33,7 @@ func TestPiOptimizationForwardsActivityBeforeResult(t *testing.T) {
 	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	var result struct{ Summary string }
 	var events []piActivity
-	err := client.runWithActivity(t.Context(), "optimize", body{}, &result, func(event piActivity) error {
+	err := client.runSkillWithActivity(t.Context(), unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result, func(event piActivity) error {
 		events = append(events, event)
 		close(delivered)
 		return nil
@@ -99,10 +99,10 @@ func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 	w := httptest.NewRecorder()
 	rq := &request{r: req, w: w}
 	rq.acceptRulePreviewActivity()
-	for _, operation := range []string{"generate-analysis", "processed-conclusion"} {
+	for _, skill := range []string{mcpRuleConfigDomain, mcpAnalysisDomain} {
 		var result struct{ OK bool }
-		if err := client.run(rq.r.Context(), operation, body{}, &result); err != nil || !result.OK {
-			t.Fatalf("%s: %+v, %v", operation, result, err)
+		if err := client.runSkill(rq.r.Context(), unifiedAgentRequest{Skill: skill, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result); err != nil || !result.OK {
+			t.Fatalf("%s: %+v, %v", skill, result, err)
 		}
 	}
 	rq.previewStream.finish(body{"unitConclusion": true}, nil)
@@ -123,7 +123,7 @@ func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 		messages = append(messages, frame.Data.Message)
 	}
 	if !slices.Equal(stages, []string{"data:requested", "data:planning", "data:requested", "data:planning", "complete:"}) ||
-		!strings.Contains(messages[0], "数据加工脚本") || !strings.Contains(messages[2], "综合结论") {
+		!strings.Contains(messages[0], "单元结论") || !strings.Contains(messages[2], "主题最终结论") {
 		t.Fatalf("unexpected stream: %v %v", stages, messages)
 	}
 }

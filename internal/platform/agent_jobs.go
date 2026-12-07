@@ -110,8 +110,8 @@ func (s *Server) agentJobStatus(rq *request, key apiKey, scope, topic, id string
 	if err != nil {
 		return nil, err
 	}
-	// Archived data jobs are unavailable together with the retired data endpoint.
-	if outputServiceKind(op) == "data-services" {
+	// Archived non-conclusion jobs are unavailable together with retired endpoints.
+	if outputServiceKind(op) != "conclusion-services" {
 		return nil, missing()
 	}
 	t, err := s.store.load(ctx, s.store.db, scope, false)
@@ -190,7 +190,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	execCtx, cancel := context.WithTimeout(ctx, datasetProcessingBudget+15*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, conclusionServiceBudget+15*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, topicAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
 	if err != nil {

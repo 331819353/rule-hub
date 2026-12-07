@@ -143,10 +143,10 @@ def verify_call_metrics(admin, postgres_name):
         FROM (VALUES ('metric_old'), ('metric_new')) AS fixture(id);
         INSERT INTO rulehub_api_key_calls
             (request_id,key_id,topic_code,operation,method,status,duration_ms,called_at)
-        VALUES ('metrics_1','metric_old','metric_fixture','data','POST',200,10,now()),
-               ('metrics_2','metric_new','metric_fixture','data','POST',429,20,now()),
-               ('metrics_3','metric_new','metric_fixture','data','POST',504,2300,now()),
-               ('metrics_4','metric_old','metric_fixture','data','POST',200,5000,now()-interval '25 hours'),
+        VALUES ('metrics_1','metric_old','metric_fixture','conclusions','POST',200,10,now()),
+               ('metrics_2','metric_new','metric_fixture','conclusions','POST',429,20,now()),
+               ('metrics_3','metric_new','metric_fixture','conclusions','POST',504,2300,now()),
+               ('metrics_4','metric_old','metric_fixture','conclusions','POST',200,5000,now()-interval '25 hours'),
                ('metrics_5','metric_old','','discovery','GET',200,3,now());
         """)
     rows = admin.admin("GET", "/api-keys/metrics")["items"]
@@ -228,13 +228,13 @@ def verify_effective_admins(url, member_browser, member_session, postgres_name):
 
 
 def verify_version_publishers(client, session):
-    code = "parameter_editor_regression"
-    path = f"/records/{session['contentScope']}/data-services/{code}"
-    service = client.admin("GET", path)
-    prior = service["currentVersion"]
-    revision = save(client, path, service["draftRevision"], {**service["config"], "description": "IAM 发布人回归"})
+    code = "version_publisher_regression"
+    path = f"/records/{session['contentScope']}/topics/{code}"
+    topic = client.admin("GET", path)
+    prior = topic["currentVersion"]
+    revision = save(client, path, topic["draftRevision"], {**topic["config"], "description": "IAM 发布人回归"})
     current = publish(client, path, revision, prior)
-    items = client.admin("GET", "/catalog/versions?code=" + code + "&objectType=dataService")["items"]
+    items = client.admin("GET", "/catalog/versions?code=" + code + "&objectType=topic")["items"]
     releases = {item["version"]: item for item in items}
     actor = session["user"]
     require(releases[current]["publishedBy"] == actor["userId"]
@@ -312,6 +312,20 @@ def main():
                 if args.headed:
                     browser.append("--headed")
                 subprocess.run(browser, cwd=ROOT / "frontend", env=env, check=True, timeout=180)
+                unit = client.admin("POST", f"/records/{tenant}/scenes", {
+                    "code": "version_publisher_unit",
+                    "config": {"name": "发布人回归单元", "datasets": [{"datasetId": "events", "tableId": table.table_id}]},
+                }, status=201)
+                unit_ver = publish(client, f"/records/{tenant}/scenes/{unit['code']}", unit["draftRevision"])
+                topic = client.admin("POST", f"/records/{tenant}/topics", {
+                    "code": "version_publisher_regression",
+                    "config": {
+                        "name": "发布人回归主题",
+                        "outputs": {"conclusions": True},
+                        "sections": [{"sectionCode": "main", "title": "主单元", "sceneCode": unit["code"], "sceneVersion": unit_ver}],
+                    },
+                }, status=201)
+                publish(client, f"/records/{tenant}/topics/{topic['code']}", topic["draftRevision"])
                 synthetic_user = Client(url).login("secondary")["user"]["userId"]
                 client.admin("POST", f"/users/{synthetic_user}/role", {"role": "admin"})
             verify_iam(directory, binary, ports, names["postgresql"], client)

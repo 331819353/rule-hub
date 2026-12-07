@@ -12,9 +12,9 @@ import (
 
 // shortPiBudget shortens every Pi attempt budget for the duration of a test.
 func shortPiBudget(t *testing.T, budget time.Duration) {
-	original := piOperationBudget
-	piOperationBudget = func(string) time.Duration { return budget }
-	t.Cleanup(func() { piOperationBudget = original })
+	original := piSkillBudget
+	piSkillBudget = func(string) time.Duration { return budget }
+	t.Cleanup(func() { piSkillBudget = original })
 }
 
 // slowPiService fails its first call after delay and succeeds afterwards, so a
@@ -44,7 +44,8 @@ func TestPiRetryGetsItsOwnBudget(t *testing.T) {
 	var calls atomic.Int32
 	client := slowPiService(t, 250*time.Millisecond, &calls)
 	var result struct{ OK bool }
-	if err := client.run(t.Context(), "generate-analysis", body{}, &result); err != nil || !result.OK {
+	req := unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}
+	if err := client.runSkill(t.Context(), req, &result); err != nil || !result.OK {
 		t.Fatalf("retry result %+v, error %v", result, err)
 	}
 	if calls.Load() != 2 {
@@ -61,7 +62,8 @@ func TestPiRetrySkippedWhenRequestTimeIsShort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
 	defer cancel()
 	var result struct{ OK bool }
-	err := client.run(ctx, "generate-analysis", body{}, &result)
+	req := unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}
+	err := client.runSkill(ctx, req, &result)
 	if err == nil || asProblem(err).Code != "PI_RUN_FAILED" || asProblem(err).Details["reason"] != "turn_limit" {
 		t.Fatalf("error %v, want PI_RUN_FAILED with reason turn_limit", err)
 	}
@@ -98,7 +100,8 @@ func TestPiBudgetOverrideExtendsAttempt(t *testing.T) {
 	client := &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	var result struct{ OK bool }
 	ctx := context.WithValue(t.Context(), piBudgetKey{}, time.Second)
-	if err := client.run(ctx, "processed-conclusion", body{}, &result); err != nil || !result.OK || calls.Load() != 1 {
+	req := unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}
+	if err := client.runSkill(ctx, req, &result); err != nil || !result.OK || calls.Load() != 1 {
 		t.Fatalf("result %+v, error %v, calls %d", result, err, calls.Load())
 	}
 }

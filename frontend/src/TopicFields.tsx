@@ -3,7 +3,6 @@ import { lazy, Suspense, useId, useRef, useState } from 'react'
 import { adminPath, arrayValue, objectValue, textValue, type JsonObject } from './api'
 import type { PublishedResource } from './ConfigFields'
 import { DesignMarkdown } from './DesignMarkdown'
-import { PublishedRulePreview } from './EffectResult'
 import { RuleSummary } from './RuleSummary'
 import { newTopicSection, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
 import { Badge, Button, Card, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, SearchInput, TextArea, TextInput } from './ui'
@@ -62,40 +61,38 @@ function moveItem<T>(items: T[], from: number, to: number): T[] {
   return copy
 }
 
-function UnitCardContent({ unit, base, heading: Heading = 'h4' }: {
-  unit: PublishedResource; base: string; heading?: 'h3' | 'h4'
+function UnitCardContent({ unit, heading: Heading = 'h4' }: {
+  unit: PublishedResource; heading?: 'h3' | 'h4'
 }) {
   const id = useId()
   const optimization = objectValue(unit.config?.ruleOptimization)
   const summary = textValue(optimization.summary).trim() ||
     [...arrayValue<JsonObject>(optimization.logicCards), ...arrayValue<JsonObject>(optimization.styleCards)]
       .map(card => textValue(card.instruction).trim()).filter(Boolean).join('\n')
+  const drafts = [...arrayValue<JsonObject>(unit.config?.agentLogicRules), ...arrayValue<JsonObject>(unit.config?.agentStyleRules)]
+    .filter(rule => rule.enabled === true && textValue(rule.instruction).trim())
+    .map(rule => textValue(rule.instruction).trim()).join('\n')
 
   return <div className="topic-unit-content">
     <section aria-labelledby={id + '-rules'}>
-      <Heading id={id + '-rules'}>规则润色</Heading>
-      {summary ? <RuleSummary text={summary} /> : <p className="muted">此版本暂无规则润色结果。</p>}
-    </section>
-    <section aria-labelledby={id + '-effect'}>
-      <Heading id={id + '-effect'}>效果预览</Heading>
-      <PublishedRulePreview key={unit.kind + ':' + unit.code + ':' + unit.version + ':' + (unit.config?.analysisUnitVersion ?? '')} version={unit.version}
-        path={base + '/' + unit.kind + '/' + encodeURIComponent(unit.code)} />
+      <Heading id={id + '-rules'}>{summary ? '规则润色' : '生效规则'}</Heading>
+      {summary || drafts ? <RuleSummary text={summary || drafts} /> : <p className="muted">此版本暂无已配置的规则。</p>}
     </section>
   </div>
 }
 
-function UnitCardDetails({ unit, base, compact }: { unit: PublishedResource; base: string; compact: boolean }) {
+function UnitCardDetails({ unit, compact }: { unit: PublishedResource; compact: boolean }) {
   const [open, setOpen] = useState(false)
-  if (!compact) return <UnitCardContent unit={unit} base={base} />
+  if (!compact) return <UnitCardContent unit={unit} />
   return <details className="topic-unit-details" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>规则润色与效果预览</summary>
-    {open && <UnitCardContent unit={unit} base={base} />}
+    <summary>查看规则摘要</summary>
+    {open && <UnitCardContent unit={unit} />}
   </details>
 }
 
-export function TopicUnitConfiguration({ config, change, readOnly, result, base }: EditProps & {
+export function TopicUnitConfiguration({ config, change, readOnly, result }: EditProps & {
   result: UnitVersions
-  base: string
+  base?: string
 }) {
   const versions = result.data ?? []
   const available = versions.filter(version => version.kind === 'rule-configurations' && version.status === 'current')
@@ -192,7 +189,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
                 </div>
               </div>
             </div>
-            {unit ? <UnitCardDetails unit={unit} base={base} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
+            {unit ? <UnitCardDetails unit={unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
           </li>
         })}
       </ol>}
@@ -220,7 +217,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
                 <Button aria-label={'添加' + name} onClick={() => add([unit])}><Plus size={16} aria-hidden="true" />添加</Button>
               </div>
             </div>
-            <UnitCardDetails unit={unit} base={base} compact={available.length > 3} />
+            <UnitCardDetails unit={unit} compact={available.length > 3} />
           </li>
         })}
         {!visible.length && <li className="topic-picker-empty"><Empty>没有匹配的已发布单元。</Empty></li>}

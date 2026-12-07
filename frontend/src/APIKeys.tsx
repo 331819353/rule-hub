@@ -3,10 +3,14 @@ import { useId, useRef, useState } from 'react'
 import { admin, collect, formatTime, type Collection, type Resource } from './api'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, TableScroll, TextInput, useLoad } from './ui'
 
-type Output = 'rules' | 'data' | 'conclusions'
+type Output = 'conclusions'
 type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>> }
 type Caller = { scope: string; callerId: string; name: string; status: string }
-const outputLabels: Record<Output, string> = { rules: '规则', data: '数据', conclusions: '结论' }
+function formatServiceOutputs(services: Record<string, object>) {
+  const labels = Object.keys(services).map(value => value === 'conclusions' ? '结论'
+    : value === 'rules' ? '规则（已下线）' : value === 'data' ? '数据（已下线）' : value)
+  return labels.length ? labels.join('、') : '结论'
+}
 type APIKey = {
   keyId: string
   name: string
@@ -14,7 +18,7 @@ type APIKey = {
   topics: Record<string, string>
   createdAt: string
   expiresAt?: string
-  bindings?: Record<string, { callerId?: string; services: Partial<Record<Output, object>> }>
+  bindings?: Record<string, { callerId?: string; services: Record<string, object> }>
   revokedAt?: string
   apiKey?: string
 }
@@ -146,7 +150,6 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const [selected, setSelected] = useState<Topic[]>([])
   const [validDays, setValidDays] = useState('30')
   const [accounts, setAccounts] = useState<Record<string, string>>({})
-  const [outputs, setOutputs] = useState<Record<string, Output[]>>({})
   const [issued, setIssued] = useState<APIKey>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
@@ -159,7 +162,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
 
   return <>
     <PageHead title="API Key 管理" actions={<Button primary aria-haspopup="dialog" onClick={() => {
-      setName(''); setValidDays('30'); setSelected([]); setAccounts({}); setOutputs({}); setError(undefined); dialog.current?.showModal()
+      setName(''); setValidDays('30'); setSelected([]); setAccounts({}); setError(undefined); dialog.current?.showModal()
     }}><Plus size={16} />新建 API Key</Button>} />
     <div className="card-stack">
       {issued && <Card title="新签发的 API Key" subtitle="密钥只在创建后显示一次。" tone="highlight">
@@ -191,7 +194,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
             <td data-label="授权主题" className="management-description row-description">{Object.keys(key.topics).map(code => {
               const binding = key.bindings?.[code]
               return <div key={code}>{code}<small className="subline">{binding?.callerId
-                ? Object.keys(binding.services).map(value => outputLabels[value as Output]).join('、') + ' · ' + binding.callerId
+                ? formatServiceOutputs(binding.services) + ' · ' + binding.callerId
                 : '历史凭据 · 使用主题所有者授权'}</small></div>
             })}</td><td data-label="到期时间" className="management-date">{key.expiresAt ? formatTime(key.expiresAt) : '长期有效'}</td>
             <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : key.expiresAt && Date.parse(key.expiresAt) <= Date.now() ? 'expired' : 'active'} /></td>
@@ -220,7 +223,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           setIssued(await admin<APIKey>('/api-keys', { method: 'POST', csrf, body: {
             name, expiresAt: new Date(Date.now() + Number(validDays) * 86400000).toISOString(),
             topics: selected.map(topic => ({ code: topic.code, scope: topic.scope, callerId: accounts[topic.code],
-              outputTypes: outputs[topic.code] ?? Object.keys(topic.apiOutputs ?? {}) })),
+              outputTypes: ['conclusions'] })),
           } }))
           setCopied(false)
           setCopyError(undefined)
@@ -250,28 +253,20 @@ export function APIKeys({ csrf }: { csrf: string }) {
                 <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
               </label>
             })}
-          </div></fieldset> : catalog.data && <Empty>请先发布带对外输出的分析主题。</Empty>}
-          {selected.map(topic => {
-            const choices = Object.keys(topic.apiOutputs ?? {}) as Output[]
-            const checked = outputs[topic.code] ?? choices
-            return <fieldset className="management-options" key={topic.code}><legend>{topic.name || topic.code} 的订阅</legend>
-              <div className="choice-grid">{choices.map(output => <label key={output} className="check">
-                <input type="checkbox" checked={checked.includes(output)} disabled={busy} onChange={event =>
-                  setOutputs({ ...outputs, [topic.code]: event.target.checked ? [...checked, output] : checked.filter(value => value !== output) })} />
-                {outputLabels[output]}</label>)}</div>
-              <Select label="服务账号" value={accounts[topic.code] || ''} disabled={busy} onChange={e => setAccounts({ ...accounts, [topic.code]: e.target.value })}>
-                <option value="">新建专用账号</option>
-                {callers.data?.filter(caller => caller.scope === topic.scope && caller.status === 'active').map(caller =>
-                  <option key={caller.callerId} value={caller.callerId}>{caller.name}</option>)}
-              </Select>
-              {!accounts[topic.code] && <small>专用账号继承签发时该主题所用结果表的所有者数据范围。可在结果表详情调整组织、计算字段和返回字段。</small>}
-            </fieldset>
-          })}
+          </div></fieldset> : catalog.data && <Empty>请先发布开启结论输出的分析主题。</Empty>}
+          {selected.map(topic => <fieldset className="management-options" key={topic.code}><legend>{topic.name || topic.code} 的结论接口授权</legend>
+            <Select label="服务账号" value={accounts[topic.code] || ''} disabled={busy} onChange={e => setAccounts({ ...accounts, [topic.code]: e.target.value })}>
+              <option value="">新建专用账号</option>
+              {callers.data?.filter(caller => caller.scope === topic.scope && caller.status === 'active').map(caller =>
+                <option key={caller.callerId} value={caller.callerId}>{caller.name}</option>)}
+            </Select>
+            {!accounts[topic.code] && <small>专用账号继承签发时该主题所用结果表的所有者数据范围。可在结果表详情调整组织、计算字段和返回字段。</small>}
+          </fieldset>)}
           <ErrorNotice error={callers.error} />
         </div>
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => dialog.current?.close()}>取消</Button>
-          <Button primary type="submit" busy={busy} disabled={!name.trim() || !selected.length || selected.some(t => outputs[t.code]?.length === 0)}>
+          <Button primary type="submit" busy={busy} disabled={!name.trim() || !selected.length}>
             {!busy && <KeyRound size={16} aria-hidden="true" />}{busy ? '正在创建…' : '创建'}</Button>
         </div>
       </form>

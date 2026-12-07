@@ -1,5 +1,5 @@
 import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
-import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
 export { DateInput } from './DateInput'
 
@@ -230,47 +230,14 @@ export function Loading({ label = '正在加载' }: { label?: string }) {
   return <div role="status" className="loading"><ProgressSpinner />{label}</div>
 }
 
-export const AssistantDiagnostics = createContext<import('./assistantDiagnostics').DiagnosticRegistry | undefined>(undefined)
-
-export function ErrorNotice({ error, retry, readOnlyRetry = false, operation = '页面请求' }: { error: unknown; retry?: () => void; readOnlyRetry?: boolean; operation?: string }) {
-  const diagnostics = useContext(AssistantDiagnostics)
-  const apiError = error instanceof APIError ? error : null
-  const node = useRef<HTMLDivElement>(null)
-  const ticket = useMemo(() => Symbol('visible API failure'), [apiError, diagnostics])
-  const consumed = useRef<symbol | undefined>(undefined)
-  useLayoutEffect(() => {
-    if (!diagnostics || !apiError || !node.current) return
-    const visible = () => !!node.current?.isConnected && !!node.current.getClientRects().length && !node.current.closest('[hidden], [inert]')
-    const paths = [apiError.body.field, ...(apiError.body.issues ?? []).map(issue => issue.field)]
-    const fields = [...new Set(paths.filter((p): p is string => typeof p === 'string' && /^\/[\w/-]{1,120}$/.test(p)))].slice(0,5)
-    // Only navigate to an exact, top-level named field in this notice's own form. Never read its value.
-    const fieldTarget = () => {
-      const form = node.current?.closest('form')
-      for (const path of fields) {
-        if (!/^\/[\w-]+$/.test(path)) continue
-        const control = form?.elements.namedItem(path.slice(1))
-        if (control instanceof HTMLElement && control.matches('input:not([type=hidden]),textarea,select') && !control.matches(':disabled') && control.getClientRects().length) return control
-      }
-    }
-    const safeRetry = readOnlyRetry && retry && [502,503,504].includes(apiError.status) ? retry : undefined
-    diagnostics.set(ticket, { operation, visible, code: /^[A-Z0-9_]{1,80}$/.test(apiError.body.code) ? apiError.body.code : 'API_ERROR',
-      status: apiError.status, requestId: /^[\w-]{1,100}$/.test(apiError.requestId) ? apiError.requestId : '',
-      fields, fieldTarget: [400,422].includes(apiError.status) ? fieldTarget : undefined,
-      retry: safeRetry && consumed.current !== ticket ? () => {
-        if (consumed.current === ticket || !visible()) return
-        consumed.current = ticket
-        const current = diagnostics.get(ticket); if (current) current.retry = undefined
-        safeRetry()
-      } : undefined,
-    })
-    return () => { diagnostics.delete(ticket) }
-  }, [diagnostics, ticket, apiError, retry, readOnlyRetry, operation])
+export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => void }) {
   if (!error) return null
+  const apiError = error instanceof APIError ? error : null
   const message = error instanceof Error ? error.message : '操作暂时无法完成。'
   const dependents = apiError?.body.details?.dependents
   const datasetName = apiError?.body.details?.datasetName
   const rule = apiError?.body.field?.match(/^\/config\/agent(Logic|Style)Rules\/(\d+)(?:\/|$)/)
-  return <div className="notice notice-error" role="alert" ref={node}>
+  return <div className="notice notice-error" role="alert">
     <AlertCircle size={17} aria-hidden="true" />
     <div>
       <div>{message}</div>
@@ -287,9 +254,6 @@ export function ErrorNotice({ error, retry, readOnlyRetry = false, operation = '
       {apiError?.requestId && <small>请求 ID {apiError.requestId}</small>}
       <IssueList issues={apiError?.body.issues} />
       {retry && <button type="button" className="text-button" onClick={retry}>重试</button>}
-      {diagnostics && apiError && <button type="button" className="text-button" onClick={() => {
-        window.dispatchEvent(new CustomEvent('rulehub:diagnose', {detail:ticket}))
-      }}>让助手诊断</button>}
     </div>
   </div>
 }

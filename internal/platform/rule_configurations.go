@@ -212,8 +212,7 @@ func (s *Server) ruleConfigurationResource(rq *request, code string, parts []str
 	method := rq.r.Method
 	view := method == http.MethodGet && (len(parts) == 2 || (len(parts) == 3 && parts[2] == "versions"))
 	save := access == "edit" && method == http.MethodPut && len(parts) == 3 && parts[2] == "draft"
-	plan := access == "edit" && method == http.MethodPost && len(parts) == 3 && parts[2] == "execution-plan"
-	if !view && !save && !plan {
+	if !view && !save {
 		return nil, missing()
 	}
 	unit := rq.tenant.Resources["scenes"][code]

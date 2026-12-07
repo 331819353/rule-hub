@@ -137,8 +137,8 @@ func TestSplitRuleConfigurationsPreservesTopicBindingsAndCardKeys(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if effectCardConfig(before, before.AnalysisMarkdown) != effectCardConfig(after, after.AnalysisMarkdown) {
-		t.Fatal("the existing effect card key must be valid after the split")
+	if before.AnalysisMarkdown != after.AnalysisMarkdown || len(before.Datasets) != len(after.Datasets) {
+		t.Fatal("the split rule release must retain the unit design and datasets")
 	}
 
 	unit.CurrentVersion = &first

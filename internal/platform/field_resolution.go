@@ -190,14 +190,3 @@ func availableFieldNames(columns []engine.Column) []string {
 	sort.Strings(names)
 	return names
 }
-
-// allVisibleFields projects every visible column of the dataset. It is the
-// fallback when configured rules produced no projection: the answer is still a
-// truthful view of the data, and the recorded gaps say which rules did not run.
-func allVisibleFields(columns []engine.Column) []planField {
-	out := make([]planField, 0, len(columns))
-	for _, column := range columns {
-		out = append(out, planField{ID: column.FieldID, Alias: column.Field, Type: column.Type})
-	}
-	return out
-}

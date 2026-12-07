@@ -1,14 +1,12 @@
 package platform
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"rulehub/internal/engine"
 )
 
@@ -33,73 +31,6 @@ func TestRulePreviewSpanHTML(t *testing.T) {
 	}
 	if output, ok := sanitizeRulePreviewHTML(`<span>&lt;case&gt;</span>`); !ok || output != `<span>&lt;case&gt;</span>` {
 		t.Fatalf("escaped source text was changed: %v %s", ok, output)
-	}
-}
-
-type effectPreviewTestTx struct {
-	pgx.Tx
-	committed bool
-}
-
-func (tx *effectPreviewTestTx) Commit(context.Context) error {
-	tx.committed = true
-	return nil
-}
-
-func TestDatasetEffectFallbackRemainsSampleOnlyAndChecksAccess(t *testing.T) {
-	table := engine.Table{ID: "tbl_fixture", SourceID: "src_fixture"}
-	access := grant{Readable: []string{"field"}}
-	sample := effectSample{table: table, access: access, name: "测试数据", Result: engine.Result{
-		Rows: []engine.Row{{Data: map[string]any{"field": "已授权样本"}}},
-	}}
-	s := &Server{tables: map[string]engine.Table{table.ID: table}}
-	for _, tc := range []struct {
-		name        string
-		sampleOnly  bool
-		processOnly bool
-		revoked     bool
-	}{
-		{name: "Pi unavailable"},
-		{name: "explicit sample-only skips processing", sampleOnly: true},
-		{name: "process-only writes no dataset conclusion", processOnly: true},
-		{name: "revoked access rejects fallback", revoked: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			data := sample
-			tenant := newTenant("tenant_fixture", "样本", "formal", "analyst", map[string]grant{table.ID: access})
-			tx := &effectPreviewTestTx{}
-			rq := &request{r: httptest.NewRequest(http.MethodPost, "/preview", nil), tx: tx, tenant: &tenant, account: session{user: "analyst"}}
-			binding, _ := s.resolveTable(&tenant, table.ID)
-			data.scope = effectCardScope(binding.Table, access)
-			rechecked := false
-			result, err := s.renderDatasetEffect(rq, data, "场景", "预览设计", nil, "", tc.sampleOnly, tc.processOnly, func() error {
-				rechecked = true
-				if tc.revoked {
-					delete(tenant.MemberGrants["analyst"], table.ID)
-				}
-				return nil
-			})
-			if !tx.committed || !rechecked {
-				t.Fatalf("preview skipped transaction commit or access recheck: %v", err)
-			}
-			if tc.revoked {
-				if err == nil || asProblem(err).Status != http.StatusForbidden || result.Sample != nil {
-					t.Fatalf("revoked access exposed degraded data: %+v, %v", result, err)
-				}
-				return
-			}
-			if tc.processOnly {
-				// No Pi call is made, so there is no fallback and no per-dataset text.
-				if err != nil || result.Fallback != nil || result.Preview != nil || result.SampleCount != 1 || result.Sample["rows"] == nil {
-					t.Fatalf("process-only must return the rows without a dataset conclusion: %+v, %v", result, err)
-				}
-				return
-			}
-			if err != nil || result.Fallback == nil || result.Fallback.Mode != "sample-only" || result.RowResult != nil || result.SampleKind != "source" ||
-				result.Preview != nil || result.SampleCount != 1 || result.Sample["rows"] == nil {
-				t.Fatalf("missing labeled sample-only result: %+v, %v", result, err)
-			}
-		})
 	}
 }
 
@@ -130,5 +61,20 @@ func TestRulePreviewUsesSavedAnalysisAndParameterDefaults(t *testing.T) {
 	}
 	if _, err := rulePreviewDefaultParameters(cfg, nil); err == nil {
 		t.Fatal("preview must not silently skip a parameterized filter without a default")
+	}
+
+	// Verify verifyEffectSample denies when grant is revoked.
+	table := engine.Table{ID: "tbl_fixture", SourceID: "src_fixture"}
+	access := grant{Readable: []string{"field"}}
+	s := &Server{tables: map[string]engine.Table{table.ID: table}}
+	tenant := newTenant("tenant_fixture", "样本", "formal", "analyst", map[string]grant{table.ID: access})
+	rq := &request{r: httptest.NewRequest(http.MethodPost, "/preview", nil), tenant: &tenant, account: session{user: "analyst"}}
+	sample := effectSample{table: table, access: access}
+	if err := s.verifyEffectSample(rq, sample); err != nil {
+		t.Fatalf("valid sample rejected: %v", err)
+	}
+	delete(tenant.MemberGrants["analyst"], table.ID)
+	if err := s.verifyEffectSample(rq, sample); err == nil || asProblem(err).Status != http.StatusForbidden {
+		t.Fatalf("revoked grant was not rejected: %v", err)
 	}
 }

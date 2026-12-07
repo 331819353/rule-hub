@@ -36,7 +36,7 @@ class RuleHub:
         return self._request("")["items"]
 
     def topic(self, code):
-        """Discover versions once and pin subsequent calls to each authorized release."""
+        """Discover versions once and pin subsequent calls to the authorized conclusions release."""
         for entry in self.topics():
             if entry["topicCode"] == code:
                 return Topic(self, code, entry["outputs"])
@@ -87,24 +87,25 @@ class Topic:
         self.versions = dict(versions)
 
     def openapi(self, output=None):
+        if output is not None and output != "conclusions":
+            raise ValueError("only conclusions are supported")
         query = {"serviceVersion": self.versions[output]} if output else None
         return self._client._request(self._path + "/openapi.json", query)
 
-    def parameters(self, output):
+    def parameters(self, output="conclusions"):
         if output != "conclusions":
             raise ValueError("only conclusions are queryable")
         return self._call(output, output + "/parameters")
 
-    def rules(self, **filters):
-        return self._call("rules", "rules", query=filters)
-
-    def rule(self, scene_code, **options):
-        return self._call("rules", "rules/" + quote(scene_code, safe=""), body=options)
+    def conclusions(self, params, *, respond_async=False, idempotency_key=None, **selection):
+        return self.query("conclusions", params, respond_async=respond_async,
+                          idempotency_key=idempotency_key, **selection)
 
     def query(self, output, params, *, respond_async=False, idempotency_key=None, **selection):
         if output != "conclusions":
             raise ValueError("only conclusions are queryable")
-        return self._call(output, output, body={**selection, "params": params}, respond_async=respond_async, idempotency_key=idempotency_key)
+        return self._call(output, output, body={**selection, "params": params},
+                          respond_async=respond_async, idempotency_key=idempotency_key)
 
     def job(self, job_id):
         return self._client._request(self._path + "/jobs/" + quote(job_id, safe=""))

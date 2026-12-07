@@ -44,7 +44,7 @@ type tenantState struct {
 	ReleaseRevision        int                              `json:"releaseRevision,omitempty"`
 	OutputServicePolicy    int                              `json:"outputServicePolicy,omitempty"`
 	OwnershipPolicy        int                              `json:"ownershipPolicy,omitempty"`
-	CapabilityGaps         map[string]recordedCapabilityGap `json:"capabilityGaps,omitempty"`
+	CapabilityGaps         json.RawMessage                  `json:"capabilityGaps,omitempty"`
 }
 
 type object struct {
@@ -80,8 +80,8 @@ type version struct {
 	ByName      string                `json:"publishedByName,omitempty"`
 	At          time.Time             `json:"publishedAt"`
 	Retired     bool                  `json:"retired"`
-	Restored    *int                  `json:"restoredFromVersion,omitempty"`
-	RulePackage *publishedRulePackage `json:"rulePackage,omitempty"`
+	Restored    *int            `json:"restoredFromVersion,omitempty"`
+	RulePackage json.RawMessage `json:"rulePackage,omitempty"`
 
 	// The saved analysis-unit revision used to create this release.
 	SourceDraftRevision int `json:"sourceDraftRevision,omitempty"`

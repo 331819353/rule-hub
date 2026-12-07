@@ -66,8 +66,10 @@ func (s *Server) publicRequest(r *http.Request) bool {
 	return false
 }
 
-// 健康探测不携带对外 Host，仅用于判定平台库连通性。
-func (s *Server) healthProbe(r *http.Request) bool { return r.URL.Path == "/healthz" }
+// 健康探测与内部 MCP 端点不携带对外 Host；内部 MCP 由短时 Scoped Execution Token 鉴权。
+func (s *Server) healthProbe(r *http.Request) bool {
+	return r.URL.Path == "/healthz" || r.URL.Path == mcpRuleConfigPath || r.URL.Path == mcpAnalysisTopicPath
+}
 
 func (s *Server) acceptsHost(r *http.Request) bool {
 	if s.healthProbe(r) {

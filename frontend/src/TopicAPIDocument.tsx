@@ -103,7 +103,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
           <p className="topic-api-path">接口基址 <code>{apiBase}</code></p>
         </div>
         <Guidance className="topic-api-auth">
-          <p>调用时请使用获准订阅相应服务的令牌。返回记录和字段取决于 API Key 授权。</p>
+          <p>调用时请使用获准访问该主题结论接口的 API Key。返回内容取决于服务账号的数据授权范围。</p>
           <code>X-API-Key: &lt;API_KEY&gt;</code>
         </Guidance>
       </div>
@@ -201,7 +201,7 @@ export function TopicAPIDocumentPanel({ path, csrf, version }: { path: string; c
         <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前发布版本的接口文档。</p>
       </div>}
       {feedback && <p className="topic-api-feedback" role="status">{feedback}</p>}
-      {document && !available && <Empty>发布带有对外输出的主题后，此处会自动生成接口文档。</Empty>}
+      {document && !available && <Empty>发布开启结论输出的主题后，此处会自动生成接口文档。</Empty>}
     </Card>
     {available && document && <DocumentContent document={document} />}
   </div>

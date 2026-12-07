@@ -46,8 +46,10 @@ type Server struct {
 	cursorKey                                  []byte
 	apiTester                                  *apiconnection.Tester
 	credentials                                connectionCredentials
-	assistant                                  localAssistant
+	rulePolisher                               *rulePolisher
 	piAgent                                    *piAgentClient
+	mcp                                        mcpRegistry
+	internalURL                                string
 	haierIAM                                   *haieriam.Client
 	iamAdmin                                   string
 	haierGrants                                haierSessions
@@ -220,6 +222,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, body{"status": "ready"})
 		return
 	}
+	if r.URL.Path == mcpRuleConfigPath {
+		s.serveMCP(w, r, mcpRuleConfigDomain)
+		return
+	}
+	if r.URL.Path == mcpAnalysisTopicPath {
+		s.serveMCP(w, r, mcpAnalysisDomain)
+		return
+	}
 	if s.publicHost == "" && r.URL.Path == exampleOrdersPath {
 		rq.serveExampleOrders()
 		return
@@ -259,10 +269,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rq.fail(err)
 			return
 		}
-		if events, ok := data.(assistantEvents); ok {
-			writeAssistantEvents(w, events)
-			return
-		}
 		if attachment, ok := data.(topicAttachmentDownload); ok {
 			attachment.write(rq.w)
 			return
@@ -297,7 +303,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, status, data)
 		return
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/v1/rule-services/") || strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
+	if strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
 		data, err := s.external(rq)
 		if err != nil {
 			rq.fail(err)
@@ -434,12 +440,10 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, missing()
 	}
 	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
-		(parts[4] == "rule-optimization" || parts[4] == "rule-application-preview" || parts[4] == "rule-conclusion-preview" || parts[4] == "published-rule-preview")
+		(parts[4] == "rule-optimization" || parts[4] == "rule-conclusion-preview")
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
-	pageAssistant := parts[2] == "assistant"
-	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations &&
-		(parts[4] == "execution-plan" || parts[4] == "validate")
-	writesState := write && !scenePreview && !topicPreview && !pageAssistant && !rulePreflight
+	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
+	writesState := write && !scenePreview && !topicPreview && !rulePreflight
 	txOptions := pgx.TxOptions{}
 	if rulePreflight {
 		txOptions.AccessMode = pgx.ReadOnly
@@ -457,19 +461,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	rq.tx, rq.tenant = tx, tenant
-	defer func() {
-		// Rule publication may release the tenant lock while Pi builds scripts.
-		if rq.tx != tx {
-			_ = rq.tx.Rollback(ctx)
-		}
-	}()
-	if pageAssistant {
-		return s.assistantRequest(rq, parts[3:])
-	}
 	if scenePreview {
-		if parts[4] == "published-rule-preview" {
-			return s.savePublishedRulePreview(rq, parts[2], parts[3])
-		}
 		return s.sceneAgentRequest(rq, parts[2], parts[3], parts[4])
 	}
 	if topicPreview {
@@ -520,17 +512,6 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		}
 	case "sources":
 		return s.sources(rq, parts)
-	case "capability-gaps":
-		// Recorded gaps are platform-maintenance data: they describe what business
-		// rules asked for and which capability is still missing.
-		if len(parts) == 1 && rq.r.Method == http.MethodGet {
-			if !rq.admin() {
-				return nil, 0, denied()
-			}
-			view := capabilityGapView(rq.tenant.CapabilityGaps)
-			view["capabilities"] = staticCapabilityGaps
-			return view, http.StatusOK, nil
-		}
 	case "result-tables":
 		if len(parts) == 1 && rq.r.Method == http.MethodGet {
 			return s.resultTables(rq), http.StatusOK, nil
@@ -542,12 +523,8 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		return s.managedResults(rq, parts)
 	case "parameter-assets":
 		return s.parameterAssets(rq, parts)
-	case "scenes", ruleConfigurations, "topics", "rule-services", "data-services", "conclusion-services":
+	case "scenes", ruleConfigurations, "topics", "conclusion-services":
 		return s.resources(rq, parts)
-	case "output-skills":
-		if len(parts) == 1 && rq.r.Method == http.MethodGet {
-			return listing(serviceSkills), 200, nil
-		}
 	case "callers":
 		return s.callers(rq, parts)
 	case "versions":

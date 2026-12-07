@@ -99,7 +99,7 @@ func (s *Server) manageTopicAPIDoc(rq *request, o *object) (any, int, error) {
 			return nil, 0, formalRequired()
 		}
 		if len(doc.Operations) == 0 {
-			return nil, 0, issue(409, "TOPIC_API_DOCUMENT_UNAVAILABLE", "请先发布带有可用对外输出的分析主题", "")
+			return nil, 0, issue(409, "TOPIC_API_DOCUMENT_UNAVAILABLE", "请先发布带有可用结论输出的分析主题", "")
 		}
 		if o.APIDocShareID == "" {
 			o.APIDocShareID = randomToken()
@@ -155,84 +155,29 @@ func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocum
 	}
 	doc.Name, doc.Version = topic.Name, target.Version
 	path := topicAPIPath(o.Code)
-	for _, kind := range topicOutputKinds {
-		_, release, cfg := currentTopicService(t, o, kind)
-		if release == nil {
-			continue
-		}
-		view := request{tenant: t}
-		if err := view.useReleaseManifest(release); err != nil {
-			continue
-		}
-		topicRelease := cfg.topicReference().storedSnapshot(view.tenant)
-		if topicRelease == nil {
-			continue
-		}
-		contract, err := cfg.serviceSearchTopic(view.tenant, topicRelease.Config)
-		if err != nil {
-			continue
-		}
-		if kind == "rule-services" {
-			doc.Operations = append(doc.Operations, topicRuleAPIOperations(view.tenant, cfg, contract, path)...)
-			continue
-		}
-		op, err := s.topicResultAPIOperation(view.tenant, kind, cfg, contract, path)
-		if err == nil {
-			doc.Operations = append(doc.Operations, op)
-		}
+	_, release, cfg := currentTopicService(t, o, "conclusion-services")
+	if release == nil {
+		return doc, nil
+	}
+	view := request{tenant: t}
+	if err := view.useReleaseManifest(release); err != nil {
+		return doc, nil
+	}
+	topicRelease := cfg.topicReference().storedSnapshot(view.tenant)
+	if topicRelease == nil {
+		return doc, nil
+	}
+	contract, err := cfg.serviceSearchTopic(view.tenant, topicRelease.Config)
+	if err != nil {
+		return doc, nil
+	}
+	op, err := s.topicConclusionAPIOperation(view.tenant, cfg, contract, path)
+	if err == nil {
+		doc.Operations = append(doc.Operations, op)
 	}
 	return doc, nil
 }
 
-func topicRuleAPIOperations(t *tenantState, cfg serviceConfig, topic topicConfig, path string) []topicAPIOperation {
-	sections := make([]topicAPISection, 0, len(cfg.Scenes))
-	for _, binding := range cfg.Scenes {
-		unit := binding.reference().snapshot(t)
-		if unit == nil {
-			continue
-		}
-		section := topicAPISection{Code: binding.lookupCode(), Title: nameOf(unit.Config)}
-		if unit.RulePackage != nil {
-			for _, script := range unit.RulePackage.Scripts {
-				section.Datasets = append(section.Datasets, topicAPIDataset{ID: script.DatasetID, Grain: script.Grain})
-			}
-			if config, err := engine.DecodeConfig(unit.Config); err == nil {
-				section.ParameterGroups = topic.documentParameterGroups(config, func(id string) bool { return unit.RulePackage.script(id) != nil })
-			}
-		}
-		sections = append(sections, section)
-	}
-	if len(sections) == 0 {
-		return nil
-	}
-	return []topicAPIOperation{
-		{Title: "列出规则单元", Method: "GET", Path: path + "/rules",
-			Notes: []string{"可选查询参数：sceneCode、name、tag、limit（1 至 100）和 cursor。续页使用 nextCursor。"},
-			Fields: []topicAPIField{
-				{"requestId", "string", "请求标识"}, {"serviceVersion", "integer", "规则服务版本"},
-				{"topicCode / topicVersion", "string / integer", "主题编码和版本"},
-				{"items[]", "array", "可访问的单元，包含 sceneCode、sceneVersion、name、tags、sectionCode 和 ruleConfigurationCode"},
-				{"parameters[]", "array", "主题参数定义"}, {"nextCursor", "string | null", "续页游标"},
-			}},
-		{Title: "读取规则与校验包", Method: "POST", Path: path + "/rules/{sceneCode}",
-			Notes:      []string{"sceneCode 使用列表中的值。可选 datasetId 指定数据集。params 可省略，提交时按参数定义校验。"},
-			Parameters: topic.publicSearchContract(), Sections: sections,
-			Fields: []topicAPIField{
-				{"requestId", "string", "请求标识"}, {"serviceVersion / sceneVersion", "integer", "服务和规则版本"},
-				{"sceneCode / sectionCode / ruleConfigurationCode", "string", "单元与规则配置标识"},
-				{"topicCode / topicVersion", "string / integer", "主题编码和版本"},
-				{"outputType", "string", "rules"}, {"parameters[] / appliedParams", "array / object", "参数定义和已应用值"},
-				{"columns[] / derivedFields[]", "array", "可见字段和派生字段"},
-				{"logicRules[] / styleRules[]", "array", "有授权的结构化逻辑规则与样式规则"},
-				{"agentLogicRules[] / agentStyleRules[]", "array", "有授权的规则草稿条目"},
-				{"searchBindings[]", "array", "有授权的检索字段映射"},
-				{"rulePackage", "object", "可用时返回校验协议、规则版本和已授权脚本清单"},
-			}},
-	}
-}
-
-// documentParameterGroups lists the published caller keys in their upstream
-// order. The shared document only needs public keys and dataset identifiers.
 func (topic topicConfig) documentParameterGroups(cfg engine.Config, visible func(string) bool) []topicAPIParameterGroup {
 	names := make(map[string]string, len(topic.SearchParameters))
 	for _, p := range topic.SearchParameters {
@@ -290,36 +235,32 @@ func topicDocumentParameters(cfg serviceConfig, topic topicConfig) []body {
 	return params
 }
 
-func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg serviceConfig, topic topicConfig, path string) (topicAPIOperation, error) {
-	op := topicAPIOperation{Method: "POST", Parameters: topicDocumentParameters(cfg, topic), Constraints: cfg.Constraints,
-		ParameterEndpoint: path + "/data/parameters"}
-	verified := cfg.hasVerifiedOutput()
-	hasRowPlan, hasGroupPlan, hasAnalysis := false, false, false
-	switch {
-	case kind == "conclusion-services":
-		op.Title, op.Path = "分析结论", path+"/conclusions"
-		op.ParameterEndpoint = path + "/conclusions/parameters"
-		verified = true
-	case verified:
-		op.Title, op.Path = "处理后数据", path+"/data"
-	default:
-		op.Title, op.Path = "明细数据", path+"/data"
-	}
-	op.Fields = []topicAPIField{
-		{"requestId", "string", "请求标识"}, {"serviceVersion / topicVersion", "integer", "服务和主题版本"},
-		{"topicCode", "string", "主题编码"}, {"queriedAt", "string", "查询时间（RFC 3339）"},
-		{"sections[]", "array", "按主题顺序返回的章节"},
-		{"sections[].sectionCode / title / sceneCode", "string", "章节编码、标题和引用的单元编码"},
-	}
-	if verified {
-		op.Notes = []string{"请求提交 params 对象，可选 sectionCode、datasetId 指定章节及数据集。服务分批校验授权范围内的全部匹配记录，读完并核验后返回完整结果。"}
-	} else {
-		op.Notes = []string{"请求提交 params 对象。可选 page.limit（1 至 200）、page.sectionCode 与 page.datasetId。续页同时提交 page.cursor 和 page.sectionCode。"}
-		op.Fields = append(op.Fields,
-			topicAPIField{"sections[].sceneVersion", "integer", "分析单元版本"},
-			topicAPIField{"sections[].columns[]", "array", "公开列的 field、label 和 type"},
-			topicAPIField{"sections[].rows[]", "array", "每行包含 data 和 style，具体返回列见下方清单"},
-			topicAPIField{"sections[].nextCursor", "string | null", "当前章节的续页游标"})
+func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, topic topicConfig, path string) (topicAPIOperation, error) {
+	op := topicAPIOperation{
+		Title:             "分析结论",
+		Method:            "POST",
+		Path:              path + "/conclusions",
+		ParameterEndpoint: path + "/conclusions/parameters",
+		Parameters:        topicDocumentParameters(cfg, topic),
+		Constraints:       cfg.Constraints,
+		Notes:             []string{"请求提交 params 对象，可选 sectionCode、datasetId 指定章节及数据集。服务按授权范围读取数据，由统一 Pi Agent 通过 MCP 工具查询聚合后生成单元结论与主题最终结论；支持 Prefer: respond-async 异步执行。"},
+		Fields: []topicAPIField{
+			{"requestId", "string", "请求标识"},
+			{"serviceVersion / topicVersion", "integer", "服务和主题版本"},
+			{"topicCode", "string", "主题编码"},
+			{"queriedAt", "string", "查询时间（RFC 3339）"},
+			{"complete", "boolean", "全部数据集是否完整参与分析"},
+			{"sourceRowCount", "integer", "参与分析的授权数据总行数"},
+			{"outputType", "string", "conclusions"},
+			{"sections[]", "array", "按主题顺序返回的章节及其单元结论"},
+			{"sections[].sectionCode / title / sceneCode", "string", "章节编码、标题和引用的单元编码"},
+			{"sections[].unitConclusion", "object", "单元依据设计、润色规则与授权数据生成的结构化结论，含 sections、styledText 和 evidence"},
+			{"sections[].unitConclusionStatus", "string", "单元数据不完整时返回 partial、missing 或 failed"},
+			{"sections[].failedDatasets", "array", "本次未能参与结论的数据集及原因"},
+			{"sections[].partialDatasets", "array", "分页读取中途中断、仅基于已读页参与结论的数据集"},
+			{"topicConclusion", "object", "依据主题设计思路和各单元结论综合生成的主题最终结论，evidence 为引用的单元证据"},
+			{"topicConclusionStatus", "string", "主题结论不可用时返回 unavailable"},
+		},
 	}
 	for _, entry := range topic.Sections {
 		index := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })
@@ -332,93 +273,18 @@ func (s *Server) topicResultAPIOperation(t *tenantState, kind string, cfg servic
 			return op, err
 		}
 		section := topicAPISection{Code: entry.Code, Title: entry.Title}
-		if verified {
-			datasets := sceneDatasets(config)
-			if unit.RulePackage == nil || len(unit.RulePackage.Scripts) != len(datasets) || len(cfg.Sections[index].Datasets) != len(datasets) {
-				return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布单元的校验包不可用", "")
+		datasets := sceneDatasets(config)
+		for i, dataset := range datasets {
+			binding, found := s.resolveTable(t, dataset.TableID)
+			if !found || binding.Disabled || !slices.ContainsFunc(cfg.Sections[index].Datasets, func(public publicDataset) bool {
+				return public.DatasetID == dataset.DatasetID && len(public.Fields) > 0
+			}) {
+				return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的数据集不可用", "")
 			}
-			for i, dataset := range datasets {
-				script := unit.RulePackage.script(dataset.DatasetID)
-				binding, found := s.resolveTable(t, dataset.TableID)
-				if script == nil || !found || binding.Disabled || !slices.ContainsFunc(cfg.Sections[index].Datasets, func(public publicDataset) bool {
-					return public.DatasetID == dataset.DatasetID && len(public.Fields) > 0 && packageFieldsUsable(public.Fields, script.FieldIDs)
-				}) {
-					return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的数据集不可用", "")
-				}
-				if script.Plan.isAnalysis() {
-					hasAnalysis = true
-				} else if script.Plan != nil && script.Plan.Contract == groupPlanContract {
-					hasGroupPlan = true
-				} else if script.Plan != nil && script.Plan.Contract == rowPlanContract {
-					hasRowPlan = true
-				}
-				section.Datasets = append(section.Datasets, topicAPIDataset{dataset.DatasetID, effectDatasetName(dataset, binding.Table.Name, i), script.Grain})
-			}
-		} else {
-			selected, ok := config.ForDataset("")
-			binding, found := s.resolveTable(t, selected.DataScope.TableID)
-			if !ok || !found || binding.Disabled || len(cfg.Sections[index].Fields) == 0 {
-				return op, issue(409, "CONFIGURATION_UNAVAILABLE", "已发布服务的结果表不可用", "")
-			}
-			columns, err := engine.ProjectColumns(selected, binding.Table, engine.Options{PublicFieldIDs: cfg.Sections[index].Fields})
-			if err != nil {
-				return op, err
-			}
-			for _, column := range columns {
-				section.Fields = append(section.Fields, topicAPIField{column.Field, column.Type, column.Label})
-			}
+			section.Datasets = append(section.Datasets, topicAPIDataset{ID: dataset.DatasetID, Name: effectDatasetName(dataset, binding.Table.Name, i)})
 		}
-		section.ParameterGroups = topic.documentParameterGroups(config, func(id string) bool {
-			if verified {
-				return true // Every dataset's published projection was checked above.
-			}
-			_, _, err := selectDetailDataset(config.Datasets, cfg.Sections[index], id)
-			return err == nil
-		})
+		section.ParameterGroups = topic.documentParameterGroups(config, func(string) bool { return true })
 		op.Sections = append(op.Sections, section)
-	}
-	if kind == "conclusion-services" && (hasAnalysis || hasRowPlan || hasGroupPlan) {
-		op.Fields = append(op.Fields,
-			topicAPIField{"sections[].unitConclusion", "object", "单元依据其设计、规则和所选数据集的加工记录生成的结论，含 sections、styledText 和 evidence；每条证据含 datasetId、row、data"},
-			topicAPIField{"sections[].unitConclusionStatus", "string", "单元数据不完整时返回 partial、missing 或 failed"},
-			topicAPIField{"sections[].failedDatasets", "array", "本次未能参与结论的数据集，含 datasetId、name、code 和 message；有此项时 complete 为 false"},
-			topicAPIField{"sections[].partialDatasets", "array", "接口分页读取中途失败、仅基于已读页参与结论的数据集，含 datasetId、name、pagesRead、rowCount、code 和 message；有此项时 complete 为 false"},
-			topicAPIField{"topicConclusion", "object", "依据主题设计思路和各单元结论综合的主题结论，evidence 为所引用的单元证据"},
-			topicAPIField{"topicConclusionStatus", "string", "主题结论不可用时返回 unavailable"})
-	}
-	if hasAnalysis {
-		prefix := "sections[].datasets[]."
-		op.Fields = append(op.Fields, topicAPIField{prefix + "scriptSha256", "string", "发布的 Agent 分析脚本摘要"}, topicAPIField{prefix + "processing", "object", "分块执行的批次数、拆分次数、修复次数和实际脚本摘要"})
-		if kind == "conclusion-services" {
-			op.Fields = append(op.Fields, topicAPIField{prefix + "conclusions[]", "array", "既有版本可附逐行结论。新加工脚本的综合结论见 unitConclusion 和 topicConclusion"})
-		} else {
-			op.Fields = append(op.Fields, topicAPIField{prefix + "records[].data", "object", "脚本输出的加工数据"})
-		}
-	}
-	if hasGroupPlan {
-		prefix := "sections[].datasets[]."
-		field := "records[].data"
-		if kind == "conclusion-services" {
-			field = "conclusions[].evidence"
-		}
-		op.Fields = append(op.Fields,
-			topicAPIField{prefix + "sourceRowCount / keptRowCount / resultRowCount", "integer", "来源行数、参与聚合的行数和结果分组数"},
-			topicAPIField{prefix + field, "object", "每个分组一条记录，含分组字段、记录数及规则指定的聚合值"})
-	}
-	if hasRowPlan {
-		prefix := "sections[].datasets[]."
-		record := "records[]."
-		if kind == "conclusion-services" {
-			record = "conclusions[]."
-		}
-		op.Fields = append(op.Fields, topicAPIField{prefix + "planSha256 / verification", "string", "逐行计划摘要与验证状态"},
-			topicAPIField{prefix + "sourceRowCount / resultRowCount / droppedRowCount", "integer", "输入、保留和剔除行数"},
-			topicAPIField{prefix + record + "decisions[]", "array", "按已发布规则给出判定和执行依据"})
-		field := "data"
-		if kind == "conclusion-services" {
-			field = "evidence"
-		}
-		op.Fields = append(op.Fields, topicAPIField{prefix + record + field, "object", "该行获准公开的字段和派生值"})
 	}
 	return op, nil
 }

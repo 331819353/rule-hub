@@ -255,7 +255,7 @@ func (t *tenantState) assignLegacyOwners() {
 
 func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 	if !slices.Contains([]string{"scenes", ruleConfigurations, "topics", "sources", "parameter-assets", "result-table-registrations",
-		"rule-services", "conclusion-services", "data-services", "callers", "versions", "call-logs", "audit-logs"}, kind) {
+		"conclusion-services", "callers", "versions", "call-logs", "audit-logs"}, kind) {
 		return nil, 0, missing()
 	}
 	if (isService(kind) || slices.Contains([]string{"callers", "call-logs", "audit-logs"}, kind)) && !rq.admin() {

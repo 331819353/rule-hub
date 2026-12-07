@@ -243,12 +243,10 @@ export const resources = {
   scenes: { label: '分析单元', capability: 'scene' },
   'rule-configurations': { label: '规则配置', capability: 'ruleConfiguration' },
   topics: { label: '分析主题', capability: 'topic' },
-  'rule-services': { label: '规则服务', capability: 'ruleService' },
   'conclusion-services': { label: '结论服务', capability: 'conclusionService' },
-  'data-services': { label: '数据服务', capability: 'dataService' },
 } as const
 export type ResourceType = keyof typeof resources
-export type ServiceType = 'rule-services' | 'conclusion-services' | 'data-services'
+export type ServiceType = 'conclusion-services'
 
 export type Resource = {
   apiCallable?: boolean
@@ -273,7 +271,6 @@ export type Version = {
   changeNote?: string
   dependencies?: { kind: string; code: string; version: number }[]
   config?: JsonObject
-  rulePackage?: { contract: string; scriptCount: number; datasets: { datasetId: string; fieldIds: string[]; ruleIds?: string[] }[] }
 }
 
 export function permitted(capabilities: string[] | undefined, action: string) {

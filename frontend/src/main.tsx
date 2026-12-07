@@ -1,5 +1,5 @@
 import { ArrowRight, ChevronDown, Database, FileSliders, Layers3, LogOut, Menu, Network, Settings2, UserRound, X } from 'lucide-react'
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { StrictMode, useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, stripBase, textValue, withBase, type ResourceType, type Session, type Version } from './api'
 import { APIKeys } from './APIKeys'
@@ -10,7 +10,7 @@ import { ParameterAssets } from './ParameterAssets'
 import { ResultTables } from './ResultTables'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
-import { AssistantDiagnostics, Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, useLoad } from './ui'
 import './theme.css'
 import './styles.css'
 import './management.css'
@@ -38,7 +38,7 @@ function editorLocation(url: URL) {
   return path
 }
 
-type NavigateOptions = { replace?: boolean; force?: boolean; sourceDraft?: SourceDraft; sceneGoal?: {prompt:string;task:string;scope:string;session:string;expires:number} }
+type NavigateOptions = { replace?: boolean; force?: boolean }
 type DiscardRequest = { proceed: () => void; cancel?: () => void }
 
 const workspaceModules = [
@@ -50,7 +50,7 @@ const workspaceModules = [
 
 const managementModules = [
   { key: 'api-keys', label: 'API Key', permissions: ['apiKey.manage'] },
-  { key: 'versions', label: '版本', permissions: ['scene.read', 'topic.read', 'ruleService.read', 'conclusionService.read', 'dataService.read'] },
+  { key: 'versions', label: '版本', permissions: ['scene.read', 'topic.read', 'conclusionService.read'] },
   { key: 'members', label: '成员', permissions: ['user.read'] },
   { key: 'logs', label: '日志', permissions: ['audit.read', 'callLog.read'] },
 ]
@@ -61,14 +61,7 @@ function canNavigate(module: { permissions: string[] }, capabilities: string[] |
   return module.permissions.some(permission => permitted(capabilities, permission))
 }
 
-import type { DiagnosticRegistry } from './assistantDiagnostics'
-import type { SourceDraft } from './sourceDraft'
-import { Assistant, type AssistantTarget } from './Assistant'
-
 function App() {
-  const [assistantTarget, setAssistantTarget] = useState<AssistantTarget>()
-  const sceneGoal = useRef<NavigateOptions['sceneGoal']>(undefined)
-  const [sourceDraft, setSourceDraft] = useState<SourceDraft>()
   const [href, setHref] = useState(locationHref)
   const currentHref = useRef(href)
   const dirty = useRef(false)
@@ -81,7 +74,6 @@ function App() {
   const [previewHandoff, setPreviewHandoff] = useState<{ path: string; settings: PreviewSettings }>()
   const probed = useLoad(signal => admin<Session>('/session', { signal }), String(sessionRevision))
   const session = probed.data
-  const diagnostics = useMemo<DiagnosticRegistry>(() => new Map(), [href,session?.csrfToken,session?.contentScope])
   const route = new URL(href, window.location.origin)
   const segments = route.pathname.split('/').filter(Boolean).map(decode)
   const hasScope = segments[0] === 'workspaces' || segments[0] === 'records'
@@ -152,8 +144,6 @@ function App() {
     const previousPath = new URL(currentHref.current, window.location.origin).pathname
     window.history[method](null, '', withBase(next))
     currentHref.current = next
-    sceneGoal.current=options.sceneGoal
-    setSourceDraft(options.sourceDraft)
     setHref(next)
     setMenu(false)
     const nextPath = new URL(next, window.location.origin).pathname
@@ -171,8 +161,6 @@ function App() {
       const nextRoute = new URL(next, window.location.origin)
       function applyLocation() {
         currentHref.current = next
-        sceneGoal.current=undefined
-        setSourceDraft(undefined)
         setHref(next)
         setMenu(false)
         setPreviewHandoff(previous => previous?.path === nextRoute.pathname ? previous : undefined)
@@ -264,16 +252,13 @@ function App() {
   const platformHref = '/platform'
   const managementKey = platformHome ? management[0]?.key : currentKey
   const managementTabs = management.map(module => ({ ...module, href: '/' + module.key }))
-  const serviceTypes = ['rule-services', 'conclusion-services'] as const
-  const firstService = serviceTypes.find(type => permitted(capabilities, resources[type].capability + '.read')) ?? 'rule-services'
-  const selectedService = serviceTypes.find(type => type === detail) ?? firstService
 
   function renderWorkspace() {
     const common = { base, root, csrf: session!.csrfToken, capabilities, link, navigate }
     const assetNavigation = <nav className="route-tabs" aria-label="资产管理页签">
       {link('/sources', '数据源')}{link('/parameter-assets', '参数管理')}
     </nav>
-    if (currentKey === 'sources') return <Sources {...common} initialDraft={sourceDraft} haierIAMConfigured={session!.haierIAMConfigured === true}
+    if (currentKey === 'sources') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
       navigation={assetNavigation} sourceId={detail} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
       canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={assetNavigation} key={base} />
@@ -289,13 +274,17 @@ function App() {
         case 'logs': return <ActivityLogs />
       }
     }
-    if (currentKey === 'services' && detail === 'data-services') return <Card><Empty action={link(root + '/services/conclusion-services', '打开结论服务')}>数据输出已停止提供。</Empty></Card>
+    if (currentKey === 'services' && (detail === 'data-services' || detail === 'rule-services')) {
+      return <Card><Empty action={link(root + '/services/conclusion-services', '打开结论服务')}>
+        {detail === 'rule-services' ? '规则服务已停止提供，对外输出仅保留结论服务。' : '数据输出已停止提供，对外输出仅保留结论服务。'}
+      </Empty></Card>
+    }
     if (isScene || currentKey === 'topics' || currentKey === 'services') {
       const type: ResourceType = currentKey === 'services'
-        ? selectedService
+        ? 'conclusion-services'
         : ruleConfiguration ? 'rule-configurations' : isScene ? 'scenes' : 'topics'
       const code = currentKey === 'services' ? pageSegments[2] : detail
-      const editorProps = { ...common, setDirty, setAssistantTarget, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
+      const editorProps = { ...common, setDirty, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
         carryPreview: (path: string, settings: PreviewSettings) => setPreviewHandoff({ path, settings }) }
       if (ruleConfiguration && code === 'new') {
         return <NewRuleConfiguration {...editorProps} sceneCode={route.searchParams.get('scene') ?? ''} key={base} />
@@ -316,12 +305,6 @@ function App() {
         {menu ? <X size={20} /> : <Menu size={20} />}
       </Button><Brand /></div>
       <div className="topbar-actions" inert={menu || undefined}>
-        <Assistant key={JSON.stringify([href, base, session.csrfToken, assistantTarget])} diagnostics={diagnostics} base={base} target={assistantTarget} csrf={session.csrfToken}
-          sceneFormOpen={currentKey === 'scenes' && detail === 'new'}
-          takeGoal={()=>{const g=sceneGoal.current;sceneGoal.current=undefined;return g && currentKey==='scenes' && detail==='new' && g.session===session.csrfToken && g.scope===base && g.expires>Date.now() && permitted(capabilities,'scene.create') ? g : undefined}}
-          openScene={permitted(capabilities,'scene.create') ? (prompt,task) => navigate(root + '/scenes/new',{sceneGoal:{prompt,task,scope:base,session:session.csrfToken,expires:Date.now()+300000}}) : undefined}
-          sourceFormOpen={currentKey === 'sources' && detail === 'new'}
-          openSourceForm={permitted(capabilities,'source.create') ? draft => navigate(root + '/sources/new', {sourceDraft:draft}) : undefined} />
         <AccountMenu displayName={displayName} user={session.user} onLogout={requestLogout} />
       </div>
     </header>
@@ -343,7 +326,7 @@ function App() {
           {managementTabs.map(entry => <a key={entry.key} href={withBase(entry.href)} onClick={event => follow(event, entry.href)}
             aria-current={managementKey === entry.key ? 'page' : undefined}>{entry.label}</a>)}
         </nav>}
-        <AssistantDiagnostics.Provider value={diagnostics}>{renderWorkspace()}</AssistantDiagnostics.Provider>
+        {renderWorkspace()}
       </main>
     </div>
     <ConfirmDialog open={!!discardRequest} title="放弃未保存的改动？"

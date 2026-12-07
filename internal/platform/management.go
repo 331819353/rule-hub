@@ -421,9 +421,12 @@ func (s *Server) serviceGrants(rq *request, c *caller, parts []string) (any, int
 		}
 		return listing(items), 200, nil
 	case len(parts) == 2 && (rq.r.Method == http.MethodPut || rq.r.Method == http.MethodDelete):
-		kind := map[string]string{"ruleService": "rule-services", "dataService": "data-services", "conclusionService": "conclusion-services"}[parts[0]]
+		kind := map[string]string{"conclusionService": "conclusion-services"}[parts[0]]
+		if kind == "" && rq.r.Method == http.MethodPut {
+			return nil, 0, missing()
+		}
 		obj := rq.tenant.Resources[kind][parts[1]]
-		if obj == nil || obj.DeletedAt != nil {
+		if rq.r.Method == http.MethodPut && (obj == nil || obj.DeletedAt != nil) {
 			return nil, 0, missing()
 		}
 		key := parts[0] + "/" + parts[1]

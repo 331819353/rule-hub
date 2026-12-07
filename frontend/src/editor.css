@@ -35,7 +35,6 @@
 :is(.scene-dataset-grid, .parameter-dataset-grid) > [data-wide="true"] { grid-column: 1 / -1; }
 .rule-draft-panel,
 .parameter-group,
-.assistant-proposal,
 .version-switch-review {
   display: grid;
   align-content: start;

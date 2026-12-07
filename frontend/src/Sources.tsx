@@ -6,10 +6,9 @@ import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
-import { databases, type DatabaseConnector, type SourceDraft } from './sourceDraft'
+import { databases, type DatabaseConnector } from './sourceDraft'
 
 type Props = {
-  initialDraft?: SourceDraft
   base: string
   root: string
   sourceId?: string
@@ -131,7 +130,7 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, naviga
         }} />}>
         {feedback && <Success>{feedback}</Success>}
         {result.loading && <Loading />}
-        <ErrorNotice operation="读取数据源列表" error={result.error} retry={result.reload} readOnlyRetry />
+        <ErrorNotice error={result.error} retry={result.reload} />
         {!!items?.length && <div hidden={!hasMatches}><TableScroll label="数据源列表"><table className="management-list-table source-list-table">
           <thead><tr>
             <th scope="col">数据源</th><th scope="col">类型</th><th scope="col">连接地址</th>
@@ -305,9 +304,8 @@ function parseHeaders(input: string): { valid: boolean; value?: Record<string, s
   return { valid: false }
 }
 
-function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMConfigured, onSave, onCancel, onBusy, onSavedTest }: {
+function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSave, onCancel, onBusy, onSavedTest }: {
   source?: Source
-  initialDraft?: SourceDraft
   base: string
   csrf: string
   canTest: boolean
@@ -317,10 +315,7 @@ function ConnectionForm({ source, initialDraft, base, csrf, canTest, haierIAMCon
   onBusy?: (busy: boolean) => void
   onSavedTest?: (check: SourceConnectionTest) => void
 }) {
-  const [fields, setFields] = useState(() => {
-    const fields = initialFields(source)
-    return !source && initialDraft ? { ...fields, ...initialDraft, port: initialDraft.connectorType === 'api' ? '' : databases[initialDraft.connectorType].port } : fields
-  })
+  const [fields, setFields] = useState(() => initialFields(source))
   const [action, setAction] = useState<'test' | 'save'>()
   const [error, setError] = useState<unknown>()
   const [check, setCheck] = useState<SourceConnectionTest>()
@@ -583,11 +578,11 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
   </>
 }
 
-function SourceCreate({ initialDraft, base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
+function SourceCreate({ base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
   return <>
     <PageHead title="新增数据源" breadcrumb={link('/sources', '数据源')} />
     <Card title="连接配置">
-      <ConnectionForm initialDraft={initialDraft} base={base} csrf={csrf} canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
+      <ConnectionForm base={base} csrf={csrf} canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
         onSave={source => navigate(sourceHref(root, source.sourceId), { replace: true })} onCancel={() => navigate(root + '/sources')} />
     </Card>
   </>
@@ -798,7 +793,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
     {feedback && <Success>{feedback}</Success>}
     <GenerateNotes notes={notes} />
     {result.loading && <Loading />}
-    <ErrorNotice operation="读取数据源详情" error={result.error} retry={result.reload} readOnlyRetry />
+    <ErrorNotice error={result.error} retry={result.reload} />
     {source && <div className="management-connection-detail">
       <Card title="连接状态" className="management-connection-summary">
         <div className="fields">

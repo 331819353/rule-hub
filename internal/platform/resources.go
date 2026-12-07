@@ -173,12 +173,8 @@ func versionView(o *object, v *version) body {
 	if v.Manifest != nil {
 		view["releaseManifest"] = v.Manifest
 	}
-	if v.RulePackage != nil {
-		datasets := make([]body, 0, len(v.RulePackage.Scripts))
-		for _, script := range v.RulePackage.Scripts {
-			datasets = append(datasets, body{"datasetId": script.DatasetID, "fieldIds": script.FieldIDs, "ruleIds": script.RuleIDs})
-		}
-		view["rulePackage"] = body{"contract": v.RulePackage.Contract, "scriptCount": len(v.RulePackage.Scripts), "datasets": datasets}
+	if len(v.RulePackage) > 0 && string(v.RulePackage) != "null" {
+		view["rulePackage"] = v.RulePackage
 	}
 	return view
 }
@@ -492,9 +488,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if action == "draft-backups" && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
 		return s.draftBackups(rq, kind, o, parts[3:])
 	}
-	if (kind == "scenes" || kind == ruleConfigurations) && action == "published-rule-preview" && len(parts) == 3 && method == http.MethodGet {
-		return s.readPublishedRulePreview(rq, kind, o.Code)
-	}
 	if action == "versions" {
 		return s.versions(rq, kind, o, parts[3:])
 	}
@@ -517,8 +510,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return nil, 0, denied()
 	}
 	switch {
-	case kind == ruleConfigurations && action == "execution-plan" && method == http.MethodPost:
-		return s.previewExecutionPlan(rq, o)
 	case action == "preview" && method == http.MethodPost && !isService(kind):
 		return s.preview(rq, kind, o)
 	case action == "draft" && method == http.MethodPut:
@@ -625,11 +616,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		}
 		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
 		if kind == ruleConfigurations {
-			checked, err := s.preflightRuleDatasets(rq, input.Config)
-			if err != nil {
+			if err := requireEnabledRule(input.Config); err != nil {
 				return nil, 0, err
 			}
-			response["executionPlan"] = checked.view()
+			if err := requireNoRuleConflicts(input.Config); err != nil {
+				return nil, 0, err
+			}
 		}
 		if kind == "topics" {
 			number := 1
@@ -797,22 +789,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			if existing.Fingerprint != hash {
 				return nil, issue(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", "")
 			}
-			response := body{"version": existing.Version, "currentVersion": o.CurrentVersion}
-			if v := o.Versions[existing.Version]; v != nil && v.RulePackage != nil {
-				var gaps []capabilityGap
-				for _, spec := range v.RulePackage.Scripts {
-					if spec.Plan != nil {
-						for _, g := range spec.Plan.Gaps {
-							g.DatasetID = spec.DatasetID
-							gaps = append(gaps, g)
-						}
-					}
-				}
-				if list := capabilityGapView2(gaps); len(list) > 0 {
-					response["capabilityGaps"] = list
-				}
-			}
-			return response, nil
+			return body{"version": existing.Version, "currentVersion": o.CurrentVersion}, nil
 		}
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, err
@@ -844,89 +821,19 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		if input.ExpectedUnit != nil && ruleUnitBinding(publishedConfig).Version != *input.ExpectedUnit {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "分析单元发布版本已变更，请重新校验后发布规则。", "/expectedAnalysisUnitVersion")
 		}
-		// Publishing only needs rules to exist; polish and effect preview are advice.
 		if err := requireEnabledRule(publishedConfig); err != nil {
+			return nil, 0, err
+		}
+		if err := requireNoRuleConflicts(publishedConfig); err != nil {
 			return nil, 0, err
 		}
 	}
 	if err := s.validate(rq, kind, publishedConfig); err != nil {
 		return nil, 0, err
 	}
-	var checked rulePreflight
-	if kind == ruleConfigurations {
-		// Group preflight may ask Pi to resolve business terms. Release the write
-		// lock first; the publish path rechecks the snapshot after script trials.
-		if s.piAgent != nil {
-			cfg, err := engine.DecodeConfig(publishedConfig)
-			if err != nil {
-				return nil, 0, err
-			}
-			_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(datasetAuthoringBudget(len(sceneDatasets(cfg))) + 5*time.Second))
-			if err := rq.tx.Commit(rq.r.Context()); err != nil {
-				return nil, 0, err
-			}
-			tx, err := s.store.db.Begin(rq.r.Context())
-			if err != nil {
-				return nil, 0, err
-			}
-			defer tx.Rollback(rq.r.Context())
-			rq.tx = tx
-		}
-		var err error
-		checked, err = s.preflightRuleDatasets(rq, publishedConfig)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
 	if kind == "scenes" || kind == ruleConfigurations {
 		if err := s.validateLocalResultAtPublish(rq, publishedConfig); err != nil {
 			return nil, 0, err
-		}
-	}
-	var rulePackage *publishedRulePackage
-	var releaseInputs []packageReleaseInput
-	if kind == ruleConfigurations {
-		budget := datasetAuthoringBudget(len(checked.datasets))
-		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(budget + 5*time.Second))
-		if len(checked.datasets) != 0 {
-			ctx := rq.r.Context()
-			generationCtx := s.withAdminPiSession(rq, piRulePublish, kind, o.Code)
-			generationCtx, stopGeneration := context.WithTimeout(generationCtx, budget)
-			var err error
-			rulePackage, releaseInputs, err = s.authorRuleRelease(generationCtx, rq, checked, o, publishedConfig)
-			stopGeneration()
-			if err != nil {
-				return nil, 0, err
-			}
-			tx, err := s.store.db.Begin(ctx)
-			if err != nil {
-				return nil, 0, err
-			}
-			rq.tx = tx
-			latest, err := s.store.load(ctx, tx, rq.tenant.ID, true)
-			if err != nil {
-				return nil, 0, err
-			}
-			rq.tenant = latest
-			o = latest.Resources[kind][o.Code]
-			if !rq.canOpenScope(latest) || rq.objectAccess(o) != "edit" || !rq.canManageObject(kind, o) || !s.editableConfig(rq, kind, o.Config) {
-				return nil, 0, denied()
-			}
-			if result, err := check(o); err != nil || result != nil {
-				return result, 200, err
-			}
-			current, err := ruleReleaseConfig(latest, o.Config)
-			if err != nil {
-				return nil, 0, err
-			}
-			if !sameDraft(current, publishedConfig) {
-				return nil, 0, issue(409, "VERSION_CONFLICT", "生成脚本期间分析单元或规则配置发生变化，请重新发布", "")
-			}
-			for _, item := range releaseInputs {
-				if err := s.verifyEffectSample(rq, item.sample); err != nil {
-					return nil, 0, err
-				}
-			}
 		}
 	}
 	if kind == "topics" {
@@ -939,25 +846,12 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	if kind == "data-services" || kind == "conclusion-services" {
-		cfg, err := configDecode[serviceConfig](publishedConfig)
-		if err != nil {
-			return nil, 0, err
-		}
-		if kind == "conclusion-services" || cfg.hasVerifiedOutput() {
-			cfg.pinOutputSkills(kind)
-			publishedConfig, err = json.Marshal(cfg)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-	}
 	number := 1
 	for published := range o.Versions {
 		number = max(number, published+1)
 	}
 	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC(),
-		Restored: o.RestoredFrom, RulePackage: rulePackage}
+		Restored: o.RestoredFrom}
 	if kind == "scenes" {
 		next.SourceDraftRevision = o.DraftRevision
 	}
@@ -976,34 +870,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 		applyTopicOutputs(rq.tenant, o.Code, next, outputs)
 	}
-	if kind == "scenes" || kind == ruleConfigurations {
-		if err := copySceneEffectCards(rq, o.Code, next); err != nil {
-			return nil, 0, err
-		}
-		for _, item := range releaseInputs {
-			if item.card == nil {
-				continue
-			}
-			config := effectCardSampleConfig(effectCardConfig(checked.config, checked.design), item.sample.defaultsKey)
-			key := sceneEffectCardKey{tenant: rq.tenant.ID, scene: o.Code, version: number, dataset: item.spec.DatasetID,
-				config: rulePackage.cardConfig(config, item.spec.DatasetID), scope: item.sample.scope}
-			if err := key.save(rq.r.Context(), rq.tx, *item.card); err != nil {
-				return nil, 0, err
-			}
-		}
-	}
-	// Capabilities this release asked for but the executor cannot evaluate are
-	// stored instead of blocking publication, so one addition covers every rule
-	// already waiting for it.
-	if strings.TrimSpace(o.Code) != "" && recordCapabilityGaps(rq.tenant, strings.TrimSuffix(kind, "s"), o.Code, checked.gaps) {
-		rq.audit(objectTypes[kind]+".capability_gaps", o.Code)
-	}
 	response := body{"version": number, "currentVersion": number}
 	if notices := releaseNotices(affected); len(notices) > 0 {
 		response["notices"] = notices
-	}
-	if gaps := capabilityGapView2(checked.gaps); len(gaps) > 0 {
-		response["capabilityGaps"] = gaps
 	}
 	o.Versions[number] = next
 	o.CurrentVersion = &number
@@ -1226,11 +1095,8 @@ func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
 }
 
 func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) error {
-	if cfg.UseTopicParameters && (kind != "data-services" || cfg.hasVerifiedOutput() || cfg.DataSkill != "" || len(cfg.Parameters) != 0 || len(cfg.Constraints) != 0) {
-		return badConfig("/config/useTopicParameters", "使用主题参数的明细数据服务须在主题中配置入参")
-	}
-	if err := cfg.validateOutputSkills(kind); err != nil {
-		return err
+	if kind != "conclusion-services" {
+		return badConfig("/config", "仅支持结论服务")
 	}
 	if issues := engine.ValidateParameters(cfg.Parameters, cfg.Constraints); len(issues) != 0 {
 		p := badConfig("/config/parameters", "服务参数声明有待修复的问题")
@@ -1238,132 +1104,49 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 		return p
 	}
 	targets := map[string]*version{}
-	if kind == "rule-services" {
-		if len(cfg.Scenes) == 0 {
-			return badConfig("/config/scenes", "至少需要一个已发布分析单元")
+	if !cfg.TopicFollowCurrent && cfg.Version < 1 {
+		return badConfig("/config/topicVersion", "请指定分析主题版本或选择跟随当前发布版本")
+	}
+	topicVersion := cfg.topicReference().storedSnapshot(rq.tenant)
+	if topicVersion == nil {
+		return badConfig("/config/topicVersion", "引用的分析主题版本不可用")
+	}
+	topic, err := configDecode[topicConfig](topicVersion.Config)
+	if err != nil {
+		return err
+	}
+	for _, section := range topic.Sections {
+		v := section.reference().snapshot(rq.tenant)
+		if v == nil {
+			return badConfig("/config/topicVersion", "分析主题包含不可用的分析单元版本")
 		}
-		for _, ref := range cfg.Scenes {
-			if !ref.FollowCurrent && ref.Version < 1 {
-				return badConfig("/config/scenes", "请指定版本或选择跟随当前发布版本")
-			}
-			if targets[ref.lookupCode()] != nil {
-				return badConfig("/config/scenes", "分析单元引用不能重复")
-			}
-			v := ref.reference().snapshot(rq.tenant)
-			if v == nil {
-				return badConfig("/config/scenes", "引用的规则配置版本不可用")
-			}
-			if cfg.Topic != "" && !packageCoversRules(v, ref.Public) {
-				return badConfig("/config/scenes", "公开规则须覆盖该单元校验包引用的规则")
-			}
-			targets[ref.lookupCode()] = v
-			scene, err := engine.DecodeConfig(v.Config)
-			if err != nil {
-				return err
-			}
-			known := agentRuleIDs(scene)
-			for _, rule := range scene.LogicRules {
-				known[rule.RuleID] = true
-			}
-			for _, rule := range scene.StyleRules {
-				known[rule.RuleID] = true
-			}
-			seen := map[string]bool{}
-			for _, id := range ref.Public {
-				if !known[id] || seen[id] {
-					return badConfig("/config/scenes", "公开规则须存在且不能重复")
-				}
-				seen[id] = true
-			}
-			legacy, _ := scene.ForDataset("")
-			binding, ok := s.resolveTable(rq.tenant, legacy.DataScope.TableID)
-			if !ok || binding.Disabled {
-				return badConfig("/config/scenes", "引用分析单元的结果表不可用")
-			}
-			if _, err := engine.PublicRules(legacy, binding.Table, legacyRuleIDs(legacy, ref.Public), engine.Options{}); err != nil {
-				return err
-			}
+		targets[section.Code] = v
+	}
+	if len(cfg.Sections) != len(topic.Sections) {
+		return badConfig("/config/sections", "须配置分析主题中各单元的公开字段")
+	}
+	seen := map[string]bool{}
+	for _, public := range cfg.Sections {
+		v := targets[public.Code]
+		if v == nil || seen[public.Code] || len(public.Datasets) == 0 {
+			return badConfig("/config/sections", "主题内单元及其公开数据集须唯一且有效")
 		}
-	} else {
-		if !cfg.TopicFollowCurrent && cfg.Version < 1 {
-			return badConfig("/config/topicVersion", "请指定分析主题版本或选择跟随当前发布版本")
-		}
-		topicVersion := cfg.topicReference().storedSnapshot(rq.tenant)
-		if topicVersion == nil {
-			return badConfig("/config/topicVersion", "引用的分析主题版本不可用")
-		}
-		topic, err := configDecode[topicConfig](topicVersion.Config)
+		seen[public.Code] = true
+		scene, err := engine.DecodeConfig(v.Config)
 		if err != nil {
 			return err
 		}
-		if cfg.UseTopicParameters {
-			if err := topic.validatePublishedUnifiedSearch(rq.tenant); err != nil {
+		if len(public.Datasets) != len(sceneDatasets(scene)) {
+			return badConfig("/config/sections", "结论服务需要为该单元每个数据集配置公开字段")
+		}
+		seenDatasets := map[string]bool{}
+		for _, dataset := range public.Datasets {
+			if seenDatasets[dataset.DatasetID] {
+				return badConfig("/config/sections", "公开数据集必须唯一")
+			}
+			seenDatasets[dataset.DatasetID] = true
+			if err := s.validateServiceDataset(rq, scene, dataset.DatasetID, dataset.Fields); err != nil {
 				return err
-			}
-			if !topic.hasSearchParameters() {
-				return badConfig("/config/useTopicParameters", "请先发布包含检索参数的分析主题版本")
-			}
-		}
-		for _, section := range topic.Sections {
-			v := section.reference().snapshot(rq.tenant)
-			if v == nil {
-				return badConfig("/config/topicVersion", "分析主题包含不可用的分析单元版本")
-			}
-			targets[section.Code] = v
-		}
-		if len(cfg.Sections) != len(topic.Sections) {
-			return badConfig("/config/sections", "须配置分析主题中各单元的公开字段")
-		}
-		seen := map[string]bool{}
-		for _, public := range cfg.Sections {
-			v := targets[public.Code]
-			if v == nil || seen[public.Code] || (len(public.Fields) == 0 && len(public.Datasets) == 0 && len(public.DetailDatasets) == 0) {
-				return badConfig("/config/sections", "主题内单元及其公开列须唯一且有效")
-			}
-			seen[public.Code] = true
-			if kind == "conclusion-services" && len(public.Datasets) == 0 {
-				return badConfig("/config/sections", "结论服务的每个单元都需要启用校验数据")
-			}
-			scene, err := engine.DecodeConfig(v.Config)
-			if err != nil {
-				return err
-			}
-			if len(public.DetailDatasets) > 0 {
-				if kind != "data-services" || len(public.Datasets) > 0 {
-					return badConfig("/config/sections", "明细数据集须用于明细数据服务")
-				}
-				seenDetails := map[string]bool{}
-				for _, ds := range public.DetailDatasets {
-					if ds.DatasetID == "" || seenDetails[ds.DatasetID] {
-						return badConfig("/config/sections", "明细数据集标识必须非空且唯一")
-					}
-					seenDetails[ds.DatasetID] = true
-					if err := s.validateServiceDataset(rq, scene, ds.DatasetID, ds.Fields, nil); err != nil {
-						return err
-					}
-				}
-			}
-			if len(public.Fields) != 0 {
-				if err := s.validateServiceDataset(rq, scene, "", public.Fields, nil); err != nil {
-					return err
-				}
-			}
-			if len(public.Datasets) != 0 {
-				if v.RulePackage == nil || len(public.Datasets) != len(sceneDatasets(scene)) ||
-					len(public.Datasets) != len(v.RulePackage.Scripts) {
-					return badConfig("/config/sections", "校验结果需要为该单元每个数据集配置已发布脚本")
-				}
-				seenDatasets := map[string]bool{}
-				for _, dataset := range public.Datasets {
-					script := v.RulePackage.script(dataset.DatasetID)
-					if script == nil || seenDatasets[dataset.DatasetID] {
-						return badConfig("/config/sections", "公开数据集必须唯一且具有已发布脚本")
-					}
-					seenDatasets[dataset.DatasetID] = true
-					if err := s.validateServiceDataset(rq, scene, dataset.DatasetID, dataset.Fields, script); err != nil {
-						return err
-					}
-				}
 			}
 		}
 	}
@@ -1376,16 +1159,12 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 			return badConfig("/config/parameters", "参数名称必须有效且唯一")
 		}
 		known[p.Name] = true
-		scope := p.SectionCodes
-		if kind == "rule-services" {
-			scope = p.SceneCodes
-		}
-		seen := map[string]bool{}
-		for _, code := range scope {
-			if targets[code] == nil || seen[code] {
+		seenScope := map[string]bool{}
+		for _, code := range p.SectionCodes {
+			if targets[code] == nil || seenScope[code] {
 				return badConfig("/config/parameters", "参数适用范围无效")
 			}
-			seen[code] = true
+			seenScope[code] = true
 		}
 	}
 	for code, v := range targets {
@@ -1430,7 +1209,7 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 	return nil
 }
 
-func (s *Server) validateServiceDataset(rq *request, scene engine.Config, datasetID string, fields []string, script *publishedRuleScript) error {
+func (s *Server) validateServiceDataset(rq *request, scene engine.Config, datasetID string, fields []string) error {
 	selected, ok := scene.ForDataset(datasetID)
 	if !ok || len(fields) == 0 {
 		return badConfig("/config/sections", "公开数据集和字段不能为空或无效")
@@ -1446,14 +1225,6 @@ func (s *Server) validateServiceDataset(rq *request, scene engine.Config, datase
 	for index, id := range fields {
 		if slices.Contains(fields[:index], id) || !slices.ContainsFunc(columns, func(col engine.Column) bool { return col.FieldID == id }) {
 			return badConfig("/config/sections", "公开列须在分析单元的可见列中且不能重复")
-		}
-	}
-	if script != nil {
-		if err := checkPackageFields(rq, binding, columns, script); err != nil {
-			return err
-		}
-		if slices.ContainsFunc(script.FieldIDs, func(id string) bool { return !slices.Contains(fields, id) }) {
-			return badConfig("/config/sections", "公开字段未覆盖脚本所需的字段")
 		}
 	}
 	return nil

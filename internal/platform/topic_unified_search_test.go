@@ -177,38 +177,52 @@ func verifyDataQueryTextToInteger(t *testing.T, draft string) {
 		t.Fatal(err)
 	}
 	tenant.Resources["topics"] = map[string]*object{"codes": {Code: "codes", CurrentVersion: &current, Versions: map[int]*version{1: {Version: 1, Config: release}}}}
-	service := &object{Code: "codes", CurrentVersion: &current, Versions: map[int]*version{1: {Version: 1, Config: json.RawMessage(serviceConfig)}}}
 	authorized := &caller{Data: map[string]grant{"codes": {Organizations: []string{"allowed"}}}}
 	table := engine.Table{ID: "codes", SortKeyFieldIDs: []string{"code"}, OrganizationFieldID: "organization",
 		Fields: []engine.Field{{ID: "code", Alias: "code", Type: "integer"}, {ID: "organization", Type: "string"}}}
 	rows := []engine.RawRow{{"code": 1234, "organization": "allowed"}, {"code": 1235, "organization": "allowed"}}
 	server := &Server{tables: map[string]engine.Table{table.ID: table}, source: fieldValuesTestSource{rows: rows}}
-	query := func(payload string) (body, error) {
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/data-services/codes/topics/codes/query", strings.NewReader(payload))
-		r.Header.Set("Content-Type", "application/json")
-		return server.queryData(&request{w: httptest.NewRecorder(), r: r, tenant: tenant}, authorized, service, nil, 0, "codes", "")
-	}
-	out, err := query(`{"params":{"code":"1234"}}`)
+	publishedTopic, err := configDecode[topicConfig](release)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := out["sections"].([]body)[0]["rows"].([]engine.Row)
+	query := func(rawParams map[string]any) ([]engine.Row, error) {
+		params, err := publishedTopic.normalizeSearch(nil, nil, rawParams)
+		if err != nil {
+			return nil, err
+		}
+		unitCfg, err := engine.DecodeConfig(json.RawMessage(unit))
+		if err != nil {
+			return nil, err
+		}
+		rq := &request{w: httptest.NewRecorder(), r: httptest.NewRequest(http.MethodPost, "/", nil), tenant: tenant}
+		selected, applied, err := publishedTopic.datasetSearch(unitCfg, "codes", "", params, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		res, err := server.executeSelectedSceneDataset(rq, selected, "", authorized.Data, applied, engine.Options{Limit: 50, ScanLimit: 1000})
+		return res.Rows, err
+	}
+	got, err := query(map[string]any{"code": "1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 1 || got[0].Data["code"] != int64(1234) {
 		t.Fatalf("text filter returned %+v", got)
 	}
-	if _, err := query(`{"params":{"code":"1234.5"}}`); err == nil || asProblem(err).Field != "params.code" {
+	if _, err := query(map[string]any{"code": "1234.5"}); err == nil || asProblem(err).Field != "params.code" {
 		t.Fatalf("numeric field should reject invalid integer text, got %v", err)
 	}
-	for _, payload := range []string{`{"params":{"codes":"1234, 1235"}}`, `{"params":{"codes":["1234","1235","1234"]}}`} {
-		out, err := query(payload)
+	for _, rawParams := range []map[string]any{{"codes": "1234, 1235"}, {"codes": []any{"1234", "1235", "1234"}}} {
+		got, err := query(rawParams)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := out["sections"].([]body)[0]["rows"].([]engine.Row)
 		if len(got) != 2 || got[0].Data["code"] != int64(1234) || got[1].Data["code"] != int64(1235) {
 			t.Fatalf("list filter returned %+v", got)
 		}
 	}
+	_ = serviceConfig
 }
 
 func TestAutomaticTopicSearchPreservesUnitParameters(t *testing.T) {

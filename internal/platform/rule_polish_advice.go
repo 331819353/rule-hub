@@ -118,9 +118,8 @@ func adoptedRuleOptimization(input ruleAgentInput) *engine.RuleOptimization {
 	return &executed
 }
 
-// requireEnabledRule is the only rule gate at publish: the configuration must
-// carry at least one enabled logic or style rule with an instruction. Whether
-// the rules were polished or previewed does not matter.
+// requireEnabledRule checks that the configuration carries at least one enabled
+// logic or style rule with an instruction.
 func requireEnabledRule(raw json.RawMessage) error {
 	cfg, err := engine.DecodeConfig(raw)
 	if err != nil {
@@ -134,4 +133,22 @@ func requireEnabledRule(raw json.RawMessage) error {
 		}
 	}
 	return badConfig("/config/agentLogicRules", "请至少填写一条启用的逻辑规则或样式规则后再发布")
+}
+
+// requireNoRuleConflicts blocks rule configuration publication when the current
+// polished rule snapshot still contains unresolved conflicts.
+func requireNoRuleConflicts(raw json.RawMessage) error {
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return err
+	}
+	if cfg.RuleOptimization == nil || !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
+		return nil
+	}
+	if len(cfg.RuleOptimization.Conflicts) > 0 {
+		p := issue(422, "RULE_OPTIMIZATION_CONFLICTS", "规则润色结果仍存在未解决的规则冲突，请先修改草稿并重新润色后再发布", "/config/ruleOptimization/conflicts")
+		p.Details = body{"conflicts": cfg.RuleOptimization.Conflicts}
+		return p
+	}
+	return nil
 }

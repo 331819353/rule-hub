@@ -50,7 +50,7 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
   await expect(page.getByRole('button', { name: '处理后数据', exact: true })).toHaveCount(0)
   await expect(page.getByText(dataMarker)).toHaveCount(0)
   const outputs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '对外输出', exact: true }) })
-  await expect(outputs.getByRole('checkbox', { name: '规则', exact: true })).toBeVisible()
   await expect(outputs.getByRole('checkbox', { name: '结论', exact: true })).toBeVisible()
+  await expect(outputs.getByRole('checkbox', { name: '规则', exact: true })).toHaveCount(0)
   await expect(outputs.getByRole('checkbox', { name: '数据', exact: true })).toHaveCount(0)
 })

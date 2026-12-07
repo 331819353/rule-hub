@@ -1,0 +1,692 @@
+import { Agent, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core'
+import { type AssistantMessage, type AssistantMessageEvent, type Model, type ProviderResponse } from '@earendil-works/pi-ai'
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
+import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
+import { randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { McpClient, McpError, type McpToolCallResult, type McpToolDefinition } from './mcp-client.js'
+import { loadSkill, type SkillName } from './skills.js'
+
+const defaultMaxTurns = 24
+const defaultMaxSubmissions = 5
+const defaultMaxModelRetries = 2
+const defaultModelInactivityTimeoutMs = 25_000
+const maxRetryDelayMs = 2_000
+const maxToolTextChars = 48_000
+export const maxResultBytes = 128 * 1024
+
+export class CandidateValidationLimitError extends Error {
+  constructor(message = 'Pi Agent reached the candidate validation limit') {
+    super(message)
+    this.name = 'CandidateValidationLimitError'
+  }
+}
+
+export class ModelProviderRejectedError extends Error {
+  constructor(message = 'Model provider rejected the request') {
+    super(message)
+    this.name = 'ModelProviderRejectedError'
+  }
+}
+
+export class WorkflowIncompleteError extends Error {
+  constructor(readonly reason: 'model_stopped' | 'turn_limit' | 'incomplete') {
+    super('Pi Agent workflow did not complete: ' + reason)
+    this.name = 'WorkflowIncompleteError'
+  }
+}
+
+export type ActivityStage = 'planning' | 'executing' | 'validating' | 'repairing' | 'reviewing' | 'retrying'
+
+export type WorkflowActivity = {
+  stage: ActivityStage
+  message: string
+  modelAttempt?: number
+}
+
+export type AgentTaskInput = {
+  title?: string
+  mode?: 'preview' | 'service'
+  notes?: string[]
+}
+
+export type AgentRunOptions = {
+  skill: SkillName
+  mcpUrl: string
+  executionToken: string
+  task?: AgentTaskInput
+  requestId?: string
+  feedback?: string
+  skillsDir?: string
+  skillInstructions?: string
+  model: Model<'openai-completions'>
+  streamFn: StreamFn
+  signal: AbortSignal
+  onActivity?: (activity: WorkflowActivity) => void
+  fetchImpl?: typeof fetch
+  maxTurns?: number
+  maxSubmissions?: number
+  maxModelRetries?: number
+  modelInactivityTimeoutMs?: number
+}
+
+const skillLabels: Record<SkillName, string> = {
+  'rule-configuration': '规则配置分析',
+  'analysis-topic': '分析主题综合',
+}
+
+const expectedSubmitTools: Record<SkillName, string> = {
+  'rule-configuration': 'submit_unit_conclusion',
+  'analysis-topic': 'submit_topic_conclusion',
+}
+
+const expectedContextTools: Record<SkillName, string> = {
+  'rule-configuration': 'get_unit_context',
+  'analysis-topic': 'get_topic_context',
+}
+
+const knownToolLabels: Record<string, string> = {
+  get_unit_context: '读取分析单元上下文',
+  query_dataset: '查询聚合数据',
+  submit_unit_conclusion: '提交单元结论',
+  get_topic_context: '读取分析主题上下文',
+  get_unit_conclusions: '获取分析单元结论',
+  submit_topic_conclusion: '提交主题结论',
+}
+
+const activityBytes = 1800
+
+export function clipActivity(text: string, keep: 'head' | 'tail' = 'head', limit = activityBytes): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (Buffer.byteLength(clean) <= limit) return clean
+  const chars = [...clean]
+  const out: string[] = []
+  let bytes = Buffer.byteLength('…')
+  for (const char of keep === 'head' ? chars : chars.reverse()) {
+    bytes += Buffer.byteLength(char)
+    if (bytes > limit) break
+    out.push(char)
+  }
+  return keep === 'head' ? out.join('') + '…' : '…' + out.reverse().join('')
+}
+
+export function summarizeArgs(args: unknown): string {
+  if (!args || typeof args !== 'object') return ''
+  const value = (v: unknown): string => {
+    if (typeof v === 'string') return v.length > 80 ? `${v.slice(0, 60).replace(/\s+/g, ' ')}…（${v.length} 字）` : v
+    if (Array.isArray(v)) {
+      return v.length && v.every(item => typeof item === 'string')
+        ? `[${v.slice(0, 3).map(value).join('、')}${v.length > 3 ? ` 等 ${v.length} 项` : ''}]`
+        : `${v.length} 项`
+    }
+    if (v && typeof v === 'object') return `{${Object.keys(v).slice(0, 4).join('、')}}`
+    return String(v)
+  }
+  return Object.entries(args as Record<string, unknown>).map(([key, v]) => `${key}=${value(v)}`).join('；')
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isPlainObject(value) ? value : {}
+}
+
+function tryParseJson(text: string): unknown {
+  const trimmed = text.trim()
+  if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) return undefined
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return undefined
+  }
+}
+
+function formatRejectionFeedback(payload: unknown, fallbackText: string): string {
+  if (isPlainObject(payload)) {
+    const parts: string[] = []
+    if (typeof payload.feedback === 'string' && payload.feedback.trim()) {
+      parts.push(payload.feedback.trim())
+    }
+    if (Array.isArray(payload.errors)) {
+      const errs = payload.errors.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      if (errs.length) parts.push(errs.join('；'))
+    }
+    if (typeof payload.message === 'string' && payload.message.trim() && !parts.length) {
+      parts.push(payload.message.trim())
+    }
+    if (parts.length) return parts.join('：')
+  }
+  return fallbackText.trim() || '提交的结论未通过平台校验，请核对后重新提交。'
+}
+
+export type SubmitExtraction =
+  | { accepted: true; conclusion: Record<string, unknown> }
+  | { accepted: false; feedback: string }
+
+/**
+ * Extracts an accepted canonical conclusion from a submit_* MCP tools/call result.
+ * Supports both `{ accepted: true, conclusion: {...} }` (in structuredContent or JSON text)
+ * and a direct canonical conclusion object `{ title, sections, ... }`.
+ */
+export function extractAcceptedConclusion(result: McpToolCallResult): SubmitExtraction {
+  const parsed = result.structuredContent !== undefined ? result.structuredContent : tryParseJson(result.text)
+  if (result.isError) {
+    return { accepted: false, feedback: formatRejectionFeedback(parsed, result.text) }
+  }
+  if (isPlainObject(parsed)) {
+    if (parsed.accepted === false) {
+      return { accepted: false, feedback: formatRejectionFeedback(parsed, result.text) }
+    }
+    if (parsed.accepted === true) {
+      if (isPlainObject(parsed.conclusion)) {
+        return { accepted: true, conclusion: parsed.conclusion }
+      }
+      if (isPlainObject(parsed.report)) {
+        return { accepted: true, conclusion: parsed.report }
+      }
+      if (isPlainObject(parsed.result)) {
+        return { accepted: true, conclusion: parsed.result }
+      }
+      return { accepted: false, feedback: '平台返回 accepted=true 但缺少有效的 conclusion 结构。' }
+    }
+    if (typeof parsed.title === 'string' && Array.isArray(parsed.sections)) {
+      return { accepted: true, conclusion: parsed }
+    }
+  }
+  return { accepted: false, feedback: formatRejectionFeedback(parsed, result.text) }
+}
+
+function modelFailure(message: AssistantMessage, response: ProviderResponse | undefined, timedOut: boolean) {
+  if (timedOut && message.stopReason === 'aborted') return 'retryable'
+  if (message.stopReason !== 'error') return undefined
+  if (response?.headers['x-should-retry'] === 'false') return 'rejected'
+  const status = response?.status
+  if (status !== undefined && (status < 200 || status >= 300)) {
+    if (status === 429) return isRetryableAssistantError(message) ? 'retryable' : 'rejected'
+    return status === 408 || status === 409 || status >= 500 ? 'retryable' : 'rejected'
+  }
+  return isRetryableAssistantError(message) ? 'retryable' : undefined
+}
+
+function retryDelay(response: ProviderResponse | undefined, retries: number) {
+  const headers = response?.headers
+  const milliseconds = Number.parseFloat(headers?.['retry-after-ms'] ?? '')
+  if (Number.isFinite(milliseconds)) return Math.max(0, milliseconds)
+  const retryAfter = headers?.['retry-after']
+  if (retryAfter) {
+    const seconds = Number(retryAfter)
+    const requested = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now()
+    if (Number.isFinite(requested)) return Math.max(0, requested)
+  }
+  return 200 * 2 ** retries
+}
+
+function toolText(result: unknown): string {
+  const content = (result as { content?: { type: string; text?: string }[] } | undefined)?.content ?? []
+  return content.filter(part => part.type === 'text').map(part => part.text ?? '').join(' ')
+}
+
+function truncateToolText(text: string): string {
+  if (text.length <= maxToolTextChars) return text
+  return text.slice(0, maxToolTextChars) + '…（结果过长已截断，请缩小查询范围或增加筛选/聚合条件）'
+}
+
+function pickSubmitTool(skill: SkillName, tools: McpToolDefinition[]): string {
+  const preferred = expectedSubmitTools[skill]
+  if (tools.some(tool => tool.name === preferred)) return preferred
+  const fallback = tools.find(tool => tool.name.startsWith('submit_'))
+  if (!fallback) {
+    throw new McpError(`MCP server for skill "${skill}" did not expose a submit_* conclusion tool`, 'missing_submit_tool')
+  }
+  return fallback.name
+}
+
+function pickContextTool(skill: SkillName, tools: McpToolDefinition[]): string {
+  const preferred = expectedContextTools[skill]
+  if (tools.some(tool => tool.name === preferred)) return preferred
+  return tools.find(tool => tool.name.startsWith('get_'))?.name ?? tools[0]?.name ?? preferred
+}
+
+export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<string, unknown>> {
+  const {
+    skill,
+    mcpUrl,
+    executionToken,
+    task = {},
+    requestId,
+    feedback,
+    skillsDir,
+    skillInstructions,
+    model,
+    streamFn,
+    signal,
+    onActivity,
+    fetchImpl,
+    maxTurns = defaultMaxTurns,
+    maxSubmissions = defaultMaxSubmissions,
+    maxModelRetries = defaultMaxModelRetries,
+    modelInactivityTimeoutMs = defaultModelInactivityTimeoutMs,
+  } = options
+
+  const started = performance.now()
+  const sessionId = 'pi_' + randomBytes(16).toString('hex')
+  let stage: ActivityStage | 'completed' = 'planning'
+  let turns = 0
+  let toolCalls = 0
+  let submissions = 0
+  let rejected = 0
+  let toolErrors = 0
+  let attempts = 0
+  let meteredAttempts = 0
+  let modelRetries = 0
+  let estimatedUSD = 0
+  let providerRejected = false
+  let contextLoaded = false
+  let textOnlyTurns = 0
+  let entries = 0
+  let completed: Record<string, unknown> | undefined
+  let mcpFatalError: McpError | undefined
+  // Cast prevents TypeScript from narrowing across Agent callbacks.
+  let failure = 'incomplete' as 'incomplete' | 'model_stopped' | 'turn_limit' | 'provider_rejected' | 'validation_limit' | 'mcp_error'
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  const labels = new Map<string, string>()
+
+  const log = (message: string, id?: number, at: ActivityStage | 'completed' = stage) => {
+    if (!onActivity || signal.aborted || at === 'completed' || !message) return
+    onActivity({ stage: at, message: clipActivity(message), ...(id ? { modelAttempt: id } : {}) })
+  }
+
+  signal.throwIfAborted()
+
+  const loadedInstructions = skillInstructions?.trim() || loadSkill(skill, skillsDir).instructions
+  log(`加载技能「${skillLabels[skill]}」并连接 MCP 工具服务。`, undefined, 'planning')
+
+  const mcp = new McpClient(mcpUrl, executionToken, { fetchImpl })
+  let discoveredTools: McpToolDefinition[]
+  try {
+    await mcp.initialize(signal)
+    discoveredTools = await mcp.listTools(signal)
+  } catch (error) {
+    failure = 'mcp_error'
+    console.info(JSON.stringify({
+      event: 'pi_agent_run',
+      requestId,
+      sessionId,
+      skill,
+      mode: task.mode ?? 'preview',
+      status: signal.aborted ? 'aborted' : 'mcp_error',
+      model: model.id,
+      error: error instanceof Error ? error.message : String(error),
+      durationMs: Math.round(performance.now() - started),
+    }))
+    throw error
+  }
+
+  if (!discoveredTools.length) {
+    failure = 'mcp_error'
+    throw new McpError(`MCP server for skill "${skill}" returned no tools`, 'empty_tools_list')
+  }
+
+  const submitToolName = pickSubmitTool(skill, discoveredTools)
+  const contextToolName = pickContextTool(skill, discoveredTools)
+  stage = 'executing'
+  log(`已挂载 ${discoveredTools.length} 个 MCP 工具（${discoveredTools.map(t => knownToolLabels[t.name] ?? t.name).join('、')}）。`, undefined, 'executing')
+
+  const internalAbort = new AbortController()
+  const runSignal = AbortSignal.any([signal, internalAbort.signal])
+
+  const agentTools: AgentTool<any>[] = discoveredTools.map(def => {
+    const label = knownToolLabels[def.name] ?? def.name
+    labels.set(def.name, label)
+    const isSubmit = def.name === submitToolName
+
+    return {
+      name: def.name,
+      label,
+      description: def.description?.trim() || `调用 MCP 工具 ${def.name}`,
+      parameters: def.inputSchema,
+      execute: async (_toolCallId: string, args: unknown, toolSignal?: AbortSignal) => {
+        toolCalls++
+        const effectiveSignal = toolSignal ? AbortSignal.any([runSignal, toolSignal]) : runSignal
+        if (isSubmit) {
+          submissions++
+          log(`第 ${submissions} 次提交「${label}」，平台校验中。`, undefined, 'validating')
+        }
+        let result: McpToolCallResult
+        try {
+          result = await mcp.callTool(def.name, asRecord(args), effectiveSignal)
+        } catch (error) {
+          if (signal.aborted) throw error
+          if (error instanceof McpError && (error.status === 401 || error.status === 403)) {
+            mcpFatalError = error
+            failure = 'mcp_error'
+            internalAbort.abort(error)
+            throw error
+          }
+          const message = error instanceof Error ? error.message : String(error)
+          if (isSubmit) {
+            rejected++
+            stage = 'repairing'
+            log(`第 ${submissions} 次提交调用失败：${message}`, undefined, 'repairing')
+          }
+          return { content: [{ type: 'text' as const, text: message }], details: null, isError: true }
+        }
+
+        if (!isSubmit) {
+          if (!result.isError && def.name.startsWith('get_')) {
+            contextLoaded = true
+          }
+          const text = truncateToolText(result.text || (result.isError ? '工具执行失败' : '{}'))
+          return {
+            content: [{ type: 'text' as const, text }],
+            details: null,
+            isError: result.isError,
+          }
+        }
+
+        const extracted = extractAcceptedConclusion(result)
+        if (!extracted.accepted) {
+          rejected++
+          stage = 'repairing'
+          log(`第 ${submissions} 次提交未通过校验，退回修正：${extracted.feedback}`, undefined, 'repairing')
+          return {
+            content: [{ type: 'text' as const, text: extracted.feedback }],
+            details: null,
+            isError: true,
+          }
+        }
+
+        const encodedBytes = Buffer.byteLength(JSON.stringify(extracted.conclusion))
+        if (encodedBytes > maxResultBytes) {
+          rejected++
+          stage = 'repairing'
+          const feedbackText = `提交的结论体积（${encodedBytes} 字节）超出上限（${maxResultBytes} 字节），请精简后重新提交。`
+          log(`第 ${submissions} 次提交未通过校验，退回修正：${feedbackText}`, undefined, 'repairing')
+          return {
+            content: [{ type: 'text' as const, text: feedbackText }],
+            details: null,
+            isError: true,
+          }
+        }
+
+        completed = extracted.conclusion
+        stage = 'completed'
+        log(`第 ${submissions} 次提交已通过平台校验并交付。`, undefined, 'reviewing')
+        return {
+          content: [{ type: 'text' as const, text: '结论已通过校验并交付。' }],
+          details: null,
+          terminate: true,
+        }
+      },
+    }
+  })
+
+  const live = new Map<number, { id: number; prefix: string; text: string; at: number; tool?: string }>()
+  const flush = (index: number, final = false) => {
+    const entry = live.get(index)
+    if (!entry || !entry.text.trim()) return
+    entry.at = performance.now()
+    const body = entry.tool !== undefined
+      ? `（已写 ${entry.text.length} 字）${final ? '' : '：' + clipActivity(entry.text, 'tail', 240)}`
+      : clipActivity(entry.text, final ? 'head' : 'tail', activityBytes - 200)
+    log(entry.prefix + body, entry.id)
+  }
+
+  const logResponse = (event: AssistantMessageEvent) => {
+    switch (event.type) {
+      case 'thinking_start':
+      case 'text_start':
+        live.set(event.contentIndex, {
+          id: ++entries,
+          prefix: event.type === 'thinking_start' ? '思考：' : '说明：',
+          text: '',
+          at: -Infinity,
+        })
+        return
+      case 'toolcall_start': {
+        const call = event.partial.content[event.contentIndex]
+        const name = call?.type === 'toolCall' ? call.name : ''
+        const tool = labels.get(name) ?? (name || '工具调用')
+        live.set(event.contentIndex, {
+          id: ++entries,
+          prefix: `正在编写「${tool}」的参数`,
+          text: '',
+          at: -Infinity,
+          tool,
+        })
+        return
+      }
+      case 'thinking_delta':
+      case 'text_delta':
+      case 'toolcall_delta': {
+        const entry = live.get(event.contentIndex)
+        if (!entry) return
+        entry.text += event.delta
+        if (performance.now() - entry.at >= 1000) flush(event.contentIndex)
+        return
+      }
+      case 'thinking_end':
+      case 'text_end': {
+        const entry = live.get(event.contentIndex)
+        if (entry) entry.text = event.content
+        flush(event.contentIndex, true)
+        live.delete(event.contentIndex)
+        return
+      }
+      case 'toolcall_end': {
+        const entry = live.get(event.contentIndex)
+        live.delete(event.contentIndex)
+        if (!entry) return
+        const summary = summarizeArgs(event.toolCall.arguments)
+        log(`已准备「${entry.tool}」参数（${entry.text.length} 字）${summary ? '：' + summary : ''}`, entry.id)
+      }
+    }
+  }
+
+  const streamWithRetry: StreamFn = async (reqModel, context, reqOptions) => {
+    for (;;) {
+      let response: ProviderResponse | undefined
+      const attemptDeadline = new AbortController()
+      const timeout = setTimeout(() => attemptDeadline.abort(), modelInactivityTimeoutMs)
+      let stream
+      let message: AssistantMessage
+      try {
+        attempts++
+        log(`第 ${turns} 轮：已向模型发出请求，等待回复。`)
+        stream = await streamFn(reqModel, context, {
+          ...reqOptions,
+          signal: AbortSignal.any([reqOptions?.signal ?? runSignal, attemptDeadline.signal]),
+          onResponse: (result, m) => {
+            timeout.refresh()
+            response = result
+            return reqOptions?.onResponse?.(result, m)
+          },
+          onProviderStreamEvent: (event, m) => {
+            timeout.refresh()
+            return reqOptions?.onProviderStreamEvent?.(event, m)
+          },
+        })
+        const events: AssistantMessageEvent[] = []
+        for await (const event of stream) {
+          events.push(event)
+          if (onActivity && !runSignal.aborted) logResponse(event)
+        }
+        live.clear()
+        message = await stream.result()
+        const replay = createAssistantMessageEventStream()
+        for (const event of events) replay.push(event)
+        replay.end(message)
+        stream = replay
+        if (message.usage?.totalTokens > 0) {
+          meteredAttempts++
+          for (const key of Object.keys(tokens) as Array<keyof typeof tokens>) {
+            tokens[key] += message.usage[key]
+          }
+          estimatedUSD += message.usage.cost.total
+        }
+      } finally {
+        clearTimeout(timeout)
+      }
+
+      if (runSignal.aborted) return stream
+      const reason = modelFailure(message, response, attemptDeadline.signal.aborted)
+      providerRejected = reason === 'rejected'
+      if (reason !== 'retryable') return stream
+      const wait = retryDelay(response, modelRetries)
+      if (wait > maxRetryDelayMs) {
+        providerRejected = true
+        return stream
+      }
+      if (modelRetries >= maxModelRetries) return stream
+      log(
+        `第 ${turns} 轮模型请求中断（${message.errorMessage ? clipActivity(message.errorMessage, 'head', 300) : '无响应'}），${wait / 1000} 秒后开始第 ${modelRetries + 1} 次重试。`,
+        undefined,
+        'retrying',
+      )
+      try {
+        await delay(wait, undefined, { signal: runSignal })
+      } catch {
+        return stream
+      }
+      modelRetries++
+    }
+  }
+
+  const feedbackSuffix = feedback?.trim() ? `\n\n平台对上次运行的补充反馈：${feedback.trim()}` : ''
+  const systemPrompt = `${loadedInstructions}
+
+运行约束：
+- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 ${submitToolName} 并通过平台校验。
+- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 ${submitToolName} 每轮仅调用一次。
+- 若 ${submitToolName} 返回校验错误，请根据反馈逐项核查并重新提交，不要仅用纯文本结束。${feedbackSuffix}`
+
+  const agent = new Agent({
+    sessionId,
+    initialState: {
+      model,
+      messages: [],
+      systemPrompt,
+      tools: agentTools,
+    },
+    toolExecution: 'sequential',
+    identity: { attribution: null },
+    streamFn: streamWithRetry,
+    prepareRequest: () => { turns++ },
+    beforeToolCall: async ({ assistantMessage, toolCall: { name } }) => {
+      if (name === submitToolName) {
+        const allCalls = assistantMessage.content.filter(part => part.type === 'toolCall')
+        if (allCalls.length > 1) {
+          return { block: true, reason: `请先完成其他工具查询并查看返回结果，再单独调用 ${submitToolName} 提交结论。` }
+        }
+        if (submissions >= maxSubmissions) {
+          return { block: true, reason: '结论提交次数已达上限。' }
+        }
+      }
+    },
+    finishTurn: ({ message, toolResults }) => {
+      toolErrors += toolResults.filter(result => result.isError).length
+      if (completed || runSignal.aborted) return { action: 'end' }
+      if (message.stopReason === 'error' || message.stopReason === 'aborted') {
+        failure = providerRejected ? 'provider_rejected' : 'model_stopped'
+        return { action: 'end' }
+      }
+      if (submissions >= maxSubmissions) {
+        failure = 'validation_limit'
+        return { action: 'end' }
+      }
+      if (turns >= maxTurns) {
+        failure = 'turn_limit'
+        return { action: 'end' }
+      }
+      if (!toolResults.length || message.stopReason === 'length') {
+        const nextTool = contextLoaded ? submitToolName : contextToolName
+        const hint = message.stopReason === 'length' ? '上一轮超出输出长度，请精简内容并保持工具参数完整。' : ''
+        textOnlyTurns++
+        if (textOnlyTurns >= 2) {
+          agent.steer({
+            role: 'user',
+            content: `${hint}不要只输出说明文字，请立即调用 ${nextTool} 推进或提交可校验的结论。`,
+            timestamp: Date.now(),
+          })
+        } else {
+          agent.steer({
+            role: 'user',
+            content: `${hint}请继续当前任务并调用 ${nextTool}，结果以工具提交为准。`,
+            timestamp: Date.now(),
+          })
+        }
+      } else {
+        textOnlyTurns = 0
+      }
+      return { action: 'continue' }
+    },
+  })
+
+  if (onActivity) {
+    agent.subscribe(event => {
+      const label = 'toolName' in event ? (labels.get(event.toolName) ?? event.toolName) : ''
+      if (event.type === 'tool_execution_start' && event.toolName !== submitToolName) {
+        const summary = summarizeArgs(event.args)
+        log(`调用「${label}」${summary ? '：' + summary : ''}`, undefined, 'executing')
+      } else if (event.type === 'tool_execution_end' && event.isError) {
+        if (event.toolName !== submitToolName) {
+          log(`「${label}」调用出错：${clipActivity(toolText(event.result), 'head', 400)}`, undefined, 'repairing')
+        }
+      } else if (event.type === 'tool_execution_end' && event.toolName !== submitToolName) {
+        const seconds = event.durationMs ? `（${(event.durationMs / 1000).toFixed(1)} 秒）` : ''
+        log(`「${label}」返回${seconds}：${clipActivity(toolText(event.result), 'head', 600)}`, undefined, 'executing')
+      }
+    })
+  }
+
+  const abort = () => agent.abort()
+  runSignal.addEventListener('abort', abort, { once: true })
+
+  const taskPayload = {
+    skill,
+    title: task.title ?? '',
+    mode: task.mode ?? 'preview',
+    notes: Array.isArray(task.notes) ? task.notes : [],
+  }
+  const initialPrompt = `请执行本次「${skillLabels[skill]}」任务，先调用 ${contextToolName} 读取完整上下文，完成分析后通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
+
+  try {
+    await agent.prompt(initialPrompt)
+    if (mcpFatalError) throw mcpFatalError
+    signal.throwIfAborted()
+    if (failure === 'validation_limit') throw new CandidateValidationLimitError()
+    if (failure === 'provider_rejected') throw new ModelProviderRejectedError()
+    if (!completed) {
+      throw new WorkflowIncompleteError(failure === 'model_stopped' || failure === 'turn_limit' ? failure : 'incomplete')
+    }
+    return completed
+  } catch (error) {
+    if (signal.aborted) completed = undefined
+    throw error
+  } finally {
+    runSignal.removeEventListener('abort', abort)
+    const status = completed ? 'completed' : signal.aborted ? 'aborted' : failure
+    console.info(JSON.stringify({
+      event: 'pi_agent_run',
+      requestId,
+      sessionId,
+      skill,
+      mode: task.mode ?? 'preview',
+      status,
+      model: model.id,
+      attempts,
+      meteredAttempts,
+      tokens,
+      ...(process.env.RULEHUB_PI_USD_PER_MILLION?.trim() && meteredAttempts === attempts && attempts > 0 ? { estimatedUSD } : {}),
+      turns,
+      toolCalls,
+      submissions,
+      rejected,
+      toolErrors,
+      modelRetries,
+      durationMs: Math.round(performance.now() - started),
+    }))
+  }
+}

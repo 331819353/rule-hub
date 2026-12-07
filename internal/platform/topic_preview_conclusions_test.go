@@ -44,18 +44,17 @@ func TestTopicEffectParamsApplyDefaultsAndAcceptOmittedRequiredValues(t *testing
 	}
 }
 
-func TestTopicEmptySampleDistinguishesLimitedReadAndRuleFiltering(t *testing.T) {
+func TestTopicEmptySampleDistinguishesLimitedRead(t *testing.T) {
 	for _, tc := range []struct {
-		result     engine.Result
-		sourceRows int
-		want       string
+		result engine.Result
+		want   string
 	}{
-		{engine.Result{ScanLimited: true}, 0, "在本次已扫描的范围内没有匹配记录。"},
-		{engine.Result{Truncated: true}, 0, "在本次已扫描的范围内没有匹配记录。"},
-		{engine.Result{Truncated: true}, 4, "的本次样本经规则处理后没有保留记录。"},
+		{engine.Result{ScanLimited: true}, "在本次已扫描的范围内没有匹配记录。"},
+		{engine.Result{Truncated: true}, "在本次已扫描的范围内没有匹配记录。"},
+		{engine.Result{}, "在当前数据范围和筛选条件下没有匹配记录。"},
 	} {
 		sample := effectSample{name: "渠道库存", Result: tc.result}
-		if got := sample.emptyPreviewNotice("库存复核", tc.sourceRows); got != "库存复核 · 渠道库存"+tc.want {
+		if got := sample.emptyPreviewNotice("库存复核"); got != "库存复核 · 渠道库存"+tc.want {
 			t.Errorf("unexpected notice for %+v: %s", tc, got)
 		}
 	}

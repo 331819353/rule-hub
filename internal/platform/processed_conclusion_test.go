@@ -60,9 +60,6 @@ func TestUnitReportNormalizesPresentationAndCitations(t *testing.T) {
 	if r, err := (processedReportCandidate{Title: "无发现"}).finish(inputs); r != nil || asProblem(err).Code != "PI_EMPTY_RESULT" {
 		t.Fatalf("an empty report is a failed attempt, not a conclusion: %+v (%v)", r, err)
 	}
-	if got := piValidationFeedback("processed-conclusion", emptyReport()); got != "report_empty" {
-		t.Fatalf("an empty report must be retried with its own feedback, got %q", got)
-	}
 	// Without processed rows there is nothing to report on, and nothing to ask for.
 	if r, err := (processedReportCandidate{Title: "无发现"}).finish([]conclusionDatasetInput{{ID: "d1", Dataset: "sales", Name: "销售"}}); r != nil || err != nil {
 		t.Fatalf("no rows means no conclusion to write: %+v (%v)", r, err)

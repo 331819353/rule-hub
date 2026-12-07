@@ -1,7 +1,5 @@
 package platform
 
-import "strings"
-
 func schemaObject(properties body, required ...string) body {
 	schema := body{"type": "object", "properties": properties}
 	if len(required) > 0 {
@@ -12,8 +10,6 @@ func schemaObject(properties body, required ...string) body {
 
 func schemaArray(item body) body { return body{"type": "array", "items": item} }
 
-// parameterObject describes the same caller keys, business labels and wire
-// formats that the published service accepts and the human-readable document lists.
 func parameterObject(parameters []body) body {
 	properties := body{}
 	required := []string{}
@@ -89,95 +85,81 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 	obj := body{"type": "object"}
 	num := body{"type": "integer", "minimum": 1}
 	objectList := schemaArray(obj)
-	for _, kind := range topicOutputKinds {
-		var release *version
-		var cfg serviceConfig
-		if number == 0 {
-			release, cfg, err = key.discoverRelease(rq, rq.tenant, topicCode, kind)
-		} else {
-			_, _, release, cfg, err = key.access(rq, rq.tenant, topicCode, kind, number)
-		}
-		if err != nil {
-			continue
-		}
-		view := *rq
-		if err = view.useReleaseManifest(release); err != nil {
-			return nil, err
-		}
-		topicVersion := cfg.topicReference().storedSnapshot(view.tenant)
-		if topicVersion == nil {
-			return nil, missing()
-		}
-		topic, err := cfg.serviceSearchTopic(view.tenant, topicVersion.Config)
-		if err != nil {
-			return nil, err
-		}
-		params := parameterObject(topicDocumentParameters(cfg, topic))
-		versions := []body{endpointParam("serviceVersion", "query", body{"oneOf": []body{num, {"type": "string", "const": "latest"}}, "default": release.Version})}
-		envelope := func(extra body) body {
-			fields := body{"requestId": str, "executionId": str, "serviceVersion": num, "topicVersion": num, "topicCode": str,
-				"releaseEvidence": schemaObject(body{"dependencyPolicy": str, "manifestSha256": str, "serviceConfigSha256": str, "inputSha256": str, "sourceDataPolicy": str})}
-			for name, field := range extra {
-				fields[name] = field
-			}
-			return schemaObject(fields, "requestId", "serviceVersion")
-		}
-		if kind == "rule-services" {
-			listParams := append([]body{}, versions...)
-			for _, name := range []string{"sceneCode", "tag", "name", "cursor"} {
-				listParams = append(listParams, endpointParam(name, "query", str))
-			}
-			listParams = append(listParams, endpointParam("limit", "query", body{"type": "integer", "minimum": 1, "maximum": 100}))
-			paths[base+"/rules"] = body{"get": apiOperation("listRules", listParams, nil, envelope(body{"items": objectList, "nextCursor": body{"type": []string{"string", "null"}}}))}
-			ruleParams := append(versions, endpointParam("sceneCode", "path", str))
-			paths[base+"/rules/{sceneCode}"] = body{"post": apiOperation("readRules", ruleParams, schemaObject(body{"params": params, "datasetId": str}), envelope(body{"sceneCode": str, "sceneVersion": num, "logicRules": objectList, "rulePackage": obj}))}
-			continue
-		}
-		output := string(availableOutputs(objectTypes[kind])[0])
-		path := base + "/" + output
-		paths[path+"/parameters"] = body{"get": apiOperation(output+"Parameters", versions, nil, envelope(body{"parameters": objectList}))}
-		props := body{"params": params}
-		if cfg.hasVerifiedOutput() || kind == "conclusion-services" {
-			props["sectionCode"], props["datasetId"] = str, str
-		} else {
-			props["page"] = schemaObject(body{"sectionCode": str, "datasetId": str, "cursor": str, "limit": body{"type": "integer", "minimum": 1, "maximum": 200}})
-		}
-		principal, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version)
-		if err != nil {
-			return nil, err
-		}
-		sections := schemaArray(obj)
-		if shapes := s.topicSectionSchemas(&view, principal, cfg, topic, serviceOutput(output)); len(shapes) > 0 {
-			sections = schemaArray(body{"oneOf": shapes})
-		}
-		responseFields := body{"queriedAt": body{"type": "string", "format": "date-time"}, "sections": sections}
-		requestSchema := schemaObject(props, "params")
-		requestSchema["additionalProperties"] = false
-		if cfg.hasVerifiedOutput() || kind == "conclusion-services" {
-			requestSchema["dependentRequired"] = body{"datasetId": []string{"sectionCode"}}
-			responseFields["complete"] = body{"type": "boolean"}
-			responseFields["sourceRowCount"] = body{"type": "integer", "minimum": 0}
-			responseFields["outputType"] = body{"const": output}
-			if kind == "conclusion-services" {
-				responseFields["topicConclusion"] = processedReportSchema()
-			}
-		} else {
-			page := props["page"].(body)
-			page["additionalProperties"] = false
-			page["dependentRequired"] = body{"datasetId": []string{"sectionCode"}, "cursor": []string{"sectionCode"}}
-		}
-		result := envelope(responseFields)
-		queryOp := apiOperation("query"+strings.ToUpper(output[:1])+output[1:], append(versions, endpointParam("Prefer", "header", body{"type": "string", "enum": []string{"respond-async"}}), endpointParam("Idempotency-Key", "header", str)), requestSchema, result)
-		queryOp["responses"].(body)["202"] = body{"description": "请求已排队", "headers": body{"Location": body{"description": "任务状态路径", "schema": str}}, "content": body{"application/json": body{"schema": schemaObject(body{"jobId": str, "status": str}, "jobId", "status")}}}
-		paths[path] = body{"post": queryOp}
+
+	const kind = "conclusion-services"
+	var release *version
+	var cfg serviceConfig
+	if number == 0 {
+		release, cfg, err = key.discoverRelease(rq, rq.tenant, topicCode, kind)
+	} else {
+		_, _, release, cfg, err = key.access(rq, rq.tenant, topicCode, kind, number)
 	}
-	if len(paths) == 0 {
+	if err != nil {
 		return nil, missing()
 	}
+	view := *rq
+	if err = view.useReleaseManifest(release); err != nil {
+		return nil, err
+	}
+	topicVersion := cfg.topicReference().storedSnapshot(view.tenant)
+	if topicVersion == nil {
+		return nil, missing()
+	}
+	topic, err := cfg.serviceSearchTopic(view.tenant, topicVersion.Config)
+	if err != nil {
+		return nil, err
+	}
+	params := parameterObject(topicDocumentParameters(cfg, topic))
+	versions := []body{endpointParam("serviceVersion", "query", body{"oneOf": []body{num, {"type": "string", "const": "latest"}}, "default": release.Version})}
+	envelope := func(extra body) body {
+		fields := body{
+			"requestId": str, "executionId": str, "serviceVersion": num, "topicVersion": num, "topicCode": str,
+			"releaseEvidence": schemaObject(body{"dependencyPolicy": str, "manifestSha256": str, "serviceConfigSha256": str, "inputSha256": str, "sourceDataPolicy": str}),
+		}
+		for name, field := range extra {
+			fields[name] = field
+		}
+		return schemaObject(fields, "requestId", "serviceVersion")
+	}
+
+	const output = string(outputConclusions)
+	path := base + "/" + output
+	paths[path+"/parameters"] = body{"get": apiOperation(output+"Parameters", versions, nil, envelope(body{"parameters": objectList}))}
+	props := body{"params": params, "sectionCode": str, "datasetId": str}
+	principal, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version)
+	if err != nil {
+		return nil, err
+	}
+	sections := schemaArray(obj)
+	if shapes := s.topicSectionSchemas(&view, principal, cfg, topic, outputConclusions); len(shapes) > 0 {
+		sections = schemaArray(body{"oneOf": shapes})
+	}
+	requestSchema := schemaObject(props, "params")
+	requestSchema["additionalProperties"] = false
+	requestSchema["dependentRequired"] = body{"datasetId": []string{"sectionCode"}}
+	responseFields := body{
+		"queriedAt":       body{"type": "string", "format": "date-time"},
+		"sections":        sections,
+		"complete":        body{"type": "boolean"},
+		"sourceRowCount":  body{"type": "integer", "minimum": 0},
+		"outputType":      body{"const": output},
+		"topicConclusion": processedReportSchema(),
+	}
+	result := envelope(responseFields)
+	queryOp := apiOperation("queryConclusions", append(versions, endpointParam("Prefer", "header", body{"type": "string", "enum": []string{"respond-async"}}), endpointParam("Idempotency-Key", "header", str)), requestSchema, result)
+	queryOp["responses"].(body)["202"] = body{"description": "请求已排队", "headers": body{"Location": body{"description": "任务状态路径", "schema": str}}, "content": body{"application/json": body{"schema": schemaObject(body{"jobId": str, "status": str}, "jobId", "status")}}}
+	paths[path] = body{"post": queryOp}
 	paths[base+"/jobs/{jobId}"] = body{"get": apiOperation("getJob", []body{endpointParam("jobId", "path", str)}, nil, schemaObject(body{"jobId": str, "status": body{"enum": []string{"queued", "running", "succeeded", "failed"}}, "executionId": str, "error": obj}, "jobId", "status"))}
 	paths[base+"/executions/{executionId}"] = body{"get": apiOperation("getExecution", []body{endpointParam("executionId", "path", str)}, nil, schemaObject(body{"executionId": str, "result": obj}, "executionId", "result"))}
-	return body{"openapi": "3.1.0", "info": body{"title": "Rule Hub · " + topicCode, "version": "1"}, "paths": paths,
-		"components": body{"securitySchemes": body{"apiKey": body{"type": "apiKey", "in": "header", "name": "X-API-Key"}},
-			"schemas": body{"Error": schemaObject(body{"requestId": str, "error": schemaObject(body{"code": str, "message": str}, "code", "message")}, "requestId", "error")}},
-		"security": []body{{"apiKey": []string{}}}}, nil
+
+	return body{
+		"openapi": "3.1.0",
+		"info":    body{"title": "Rule Hub · " + topicCode, "version": "1"},
+		"paths":   paths,
+		"components": body{
+			"securitySchemes": body{"apiKey": body{"type": "apiKey", "in": "header", "name": "X-API-Key"}},
+			"schemas":         body{"Error": schemaObject(body{"requestId": str, "error": schemaObject(body{"code": str, "message": str}, "code", "message")}, "requestId", "error")},
+		},
+		"security": []body{{"apiKey": []string{}}},
+	}, nil
 }

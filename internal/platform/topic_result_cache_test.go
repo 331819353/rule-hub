@@ -34,8 +34,7 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	s := &Server{dailyCache: client}
 	n := 1
 	unit := &version{Version: 1, Config: json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析"}`)}
-	rule := &version{Version: 1, Config: json.RawMessage(`{"analysisUnitCode":"sales","analysisUnitVersion":1,"analysisUnitFollowCurrent":true,"ruleOptimization":{"summary":"按地区汇总"}}`),
-		RulePackage: &publishedRulePackage{Contract: "plan"}}
+	rule := &version{Version: 1, Config: json.RawMessage(`{"analysisUnitCode":"sales","analysisUnitVersion":1,"analysisUnitFollowCurrent":true,"ruleOptimization":{"summary":"按地区汇总"}}`)}
 	tenant := &tenantState{ID: "scope", Resources: map[string]map[string]*object{
 		"scenes":           {"sales": {CurrentVersion: &n, Versions: map[int]*version{1: unit}}},
 		ruleConfigurations: {"sales": {CurrentVersion: &n, Versions: map[int]*version{1: rule}}},
@@ -78,9 +77,6 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	rule.Config = json.RawMessage(`{"analysisUnitCode":"sales","analysisUnitVersion":1,"analysisUnitFollowCurrent":true,"ruleOptimization":{"summary":"新规则"}}`)
 	assertChanged("rule optimization", key(start, op, regions))
 	rule.Config = raw
-	rule.RulePackage.Contract = "updated"
-	assertChanged("executable rules", key(start, op, regions))
-	rule.RulePackage.Contract = "plan"
 	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"新的单元思路"}`)
 	assertChanged("unit design", key(start, op, regions))
 	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析"}`)
@@ -154,28 +150,4 @@ func TestTopicCacheUnavailable(t *testing.T) {
 		t.Fatal("unavailable cache did not fall through")
 	}
 	entry.write(rq, body{"complete": true})
-}
-
-// Replaying a page keeps its original data timestamp but renews the one-hour
-// cursor. Its authorized scope, normalized filters and exact position stay pinned.
-func TestCachedDetailPageIssuesFreshCursor(t *testing.T) {
-	server := &Server{cursorKey: make([]byte, 32)}
-	original := time.Now().Add(-2 * time.Hour)
-	position := json.Number("9007199254740993")
-	page := topicDetailPage{QueriedAt: original, Sections: []topicDetailSection{{Next: &cursorState{
-		Tenant: "scope", Caller: "reader", Params: "filters", Dataset: "sales",
-		After: []any{position}, Expires: original.Add(time.Hour),
-	}}}}
-	previous := ""
-	for range 2 {
-		result := page.response(server, 1, 2, "topic")
-		next := result["sections"].([]body)[0]["nextCursor"].(string)
-		cursor, err := server.parseCursor(next)
-		if err != nil || next == previous || result["queriedAt"] != original || cursor.Expires.Before(time.Now().Add(59*time.Minute)) ||
-			cursor.Caller != "reader" || cursor.Tenant != "scope" || cursor.Dataset != "sales" || cursor.Params != "filters" ||
-			len(cursor.After) != 1 || cursor.After[0] != position {
-			t.Fatalf("cached page did not deliver a fresh, correctly scoped cursor: %+v (%v)", cursor, err)
-		}
-		previous = next
-	}
 }

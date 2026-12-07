@@ -313,7 +313,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     </Card>
     <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
       <Card title="规则润色" className="rule-flow-optimized" actions={<>
-        {optimization ? conflicted ? <Badge tone="warning">已润色 · 含意见</Badge> : <Badge tone="success">已润色</Badge>
+        {optimization ? conflicted ? <Badge tone="warning">已润色 · 存在冲突</Badge> : <Badge tone="success">已润色</Badge>
           : usingDrafts ? <Badge tone="warning">按原草稿执行</Badge> : null}
         {!readOnly && <Button className="compact-button" busy={polishing} disabled={!polishable || polishing}
           tooltip={draftsEdited ? '保存草稿后可润色' : !complete ? '填写所有启用的草稿后可润色' : undefined}
@@ -332,19 +332,19 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               <RuleSteps cards={steps} datasetNames={datasetNames} />
             </details>}
           </> : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
-          {(!!optimization.conflicts.length || !!optimization.fieldNotes?.length || !!optimization.validationNotes?.length) &&
-            <p className="muted spaced">以下为润色意见，仅供参考，可不采纳；效果预览与发布按上方润色后的规则执行。如需采纳，请修改草稿、保存后重新润色。</p>}
           {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
-            <h3>冲突意见（{optimization.conflicts.length}）</h3>
-            <p>涉及的草稿若没有对应的润色规则，按草稿原文执行。</p>
+            <h3>规则冲突（{optimization.conflicts.length}）</h3>
+            <p>存在阻断发布的规则冲突。请修改草稿、保存并重新润色以消除冲突后再发布版本。</p>
             <ul className="rule-flow-notes">{optimization.conflicts.map((item, i) => <li key={i}>
-              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong> · {item.message}
+              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id) ?? id).join('、')}</strong> · {item.message}
             </li>)}</ul>
           </div>}
+          {(!!optimization.fieldNotes?.length || !!optimization.validationNotes?.length) &&
+            <p className="muted spaced">以下为字段核对与校验参考意见，不阻断发布；如需采纳，请修改草稿、保存后重新润色。</p>}
           {!!optimization.fieldNotes?.length && <details className="rule-flow-disclosure">
             <summary>字段核对意见（{optimization.fieldNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.fieldNotes.map((item, i) => <li key={i}>
-              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id)).join('、')}</strong>
+              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id) ?? id).join('、')}</strong>
               {!!item.datasetIds?.length && <> · {item.datasetIds.map(id => datasetNames.get(id) ?? id).join('、')}</>} · {item.message}
             </li>)}</ul>
           </details>}

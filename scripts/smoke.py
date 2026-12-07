@@ -286,37 +286,6 @@ def query(client, path, token, payload, **kwargs):
     return client.request("POST", path, payload, token=token, **kwargs)[0]
 
 
-def check_assistant(client, tenant, code, revision, config):
-    path = tenant + "/assistant/contexts"
-    context = client.admin("POST", path, {
-        "pageInstanceId": uuid4().hex, "page": {"kind": "scene", "mode": "edit", "resourceCode": code, "tab": "logic"},
-        "draftRevision": revision,
-    }, status=201)
-    path += "/" + context["contextId"]
-    def ask(prompt):
-        request = Request(client.base_url + ADMIN + path + "/runs", data=json.dumps({"prompt": prompt}).encode(),
-                          headers={"Accept": "text/event-stream", "Content-Type": "application/json",
-                                   "Origin": client.base_url, "X-CSRF-Token": client.csrf}, method="POST")
-        with client.browser.open(request, timeout=25) as response:
-            require(response.headers.get_content_type() == "text/event-stream", "assistant returns scoped events")
-            events = [line.splitlines() for line in response.read().decode().strip().split("\n\n")]
-        require([event[0] for event in events] == ["event: started", "event: text", "event: done"],
-                "assistant returns read-only page information")
-        return json.loads(events[1][1].removeprefix("data: "))
-
-    status = ask("当前发布版本和草稿修订是什么？")
-    require(config["name"] in status["delta"] and f"草稿修订 {revision}" in status["delta"],
-            "answer comes from the saved object")
-    require(context["capabilities"] == ["explain"], "page assistant exposes a read-only capability")
-    freeform = ask("请把这个对象的规则全部改成 P2")
-    if freeform["source"] == "fallback":
-        require(config["name"] in freeform["delta"], "a missing model falls back to the actual page")
-    client.admin("POST", path + "/runs", {"prompt": "保存修改", "form": {"config": config}}, status=400, error="INVALID_REQUEST")
-    saved = client.admin("GET", tenant + "/scenes/" + code)
-    require(saved["draftRevision"] == revision, "questions cannot save an edited configuration")
-    print("PASS page assistant uses the readable saved revision")
-
-
 def check_ownership(client, other, scope, suffix):
     user = other.admin("GET", "/session")["user"]
     require(user["role"] == "user", "secondary account is an ordinary user")
@@ -422,17 +391,23 @@ def check_registered_result(client, tenant, suffix, user_id):
 def run(base_url):
     client = Client(base_url)
     session = client.login()
-    tenant = "/records/" + session["contentScope"]
+    scope = session["contentScope"]
+    tenant = "/records/" + scope
     suffix = uuid4().hex[:10]
     check_registered_result(client, tenant, suffix, session["user"]["userId"])
-    registered_source, connection = check_connection_settings(client, tenant, suffix)
+    registered_source, _ = check_connection_settings(client, tenant, suffix)
     tables = result_tables(client, tenant)
     details_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_list"]["fields"]}
     daily_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_daily"]["fields"]}
     print("PASS database connections, credential replacement, unreachable hosts and independent result tables")
 
-    details_code, daily_code, topic_code, rule_code, data_code = [
-        f"{code}_{suffix}" for code in ("ticket_list", "ticket_daily", "ticket_ops", "ticket_rules", "ticket_data")
+    # Workspace troubleshooting assistant is removed.
+    client.admin("POST", tenant + "/assistant/contexts", {
+        "pageInstanceId": uuid4().hex, "page": {"kind": "project"},
+    }, status=404, error="RESOURCE_NOT_FOUND")
+
+    details_code, daily_code, topic_code = [
+        f"{code}_{suffix}" for code in ("ticket_list", "ticket_daily", "ticket_ops")
     ]
     details_config = scene("tbl_ticket_list", details_fields)
     daily_config = scene("tbl_ticket_daily", daily_fields, daily=True)
@@ -446,14 +421,34 @@ def run(base_url):
             "detail logic runs in preview")
     require([hit["kind"] for hit in preview["rows"][0]["hits"]] == ["logic", "style"],
             "preview reports both rule hits")
-    check_assistant(client, tenant, details_code, details_rev, details_config)
     details_v = publish(client, details, details_rev, retry=True)
     daily_v = publish(client, daily, daily_rev)
 
-    topic_config = {"name": "工单运营", "description": "工单明细与每日工单量", "sections": [
-        {"sectionCode": "details", "title": "工单明细", "sceneCode": details_code, "sceneVersion": details_v},
-        {"sectionCode": "daily", "title": "每日工单量", "sceneCode": daily_code, "sceneVersion": daily_v},
-    ]}
+    # Rule configuration publishes deterministically without precompiled JS scripts.
+    rule_path = tenant + "/rule-configurations/" + details_code
+    rule_draft = client.admin("GET", rule_path)
+    rule_cfg = {
+        "analysisUnitCode": details_code,
+        "analysisUnitVersion": details_v,
+        "agentLogicRules": [{
+            "ruleId": "urgent_p1", "type": "aggregation", "name": "紧急工单提示", "weight": 80, "enabled": True,
+            "instruction": "统计 P1 级别工单数量并标出优先级分布",
+        }],
+    }
+    client.admin("POST", rule_path + "/execution-plan", {"config": rule_cfg}, status=404, error="RESOURCE_NOT_FOUND")
+    rule_rev = save(client, rule_path, rule_draft["draftRevision"], rule_cfg)
+    rule_v = publish(client, rule_path, rule_rev)
+
+    topic_config = {
+        "name": "工单运营",
+        "description": "工单明细与每日工单量",
+        "outputs": {"conclusions": True},
+        "sections": [
+            {"sectionCode": "details", "title": "工单明细", "sceneCode": details_code,
+             "sceneVersion": rule_v, "ruleConfiguration": True},
+            {"sectionCode": "daily", "title": "每日工单量", "sceneCode": daily_code, "sceneVersion": daily_v},
+        ],
+    }
     topic, topic_rev = create(client, tenant + "/topics", topic_code, topic_config)
     topic_preview = client.admin("POST", topic + "/preview", {"draftRevision": topic_rev, "params": PARAMS})
     require([item["sectionCode"] for item in topic_preview["sections"]] == ["details", "daily"],
@@ -461,111 +456,44 @@ def run(base_url):
     require(daily_values(topic_preview["sections"][1]["rows"]) == [("2026-11-01", 1), ("2026-11-03", 2)],
             "daily preview matches the fixture")
     topic_v = publish(client, topic, topic_rev)
-    print("PASS saved draft, preview rules, both scene releases and ordered topic release")
+    print("PASS saved draft, deterministic rule-configuration release, and conclusion-only topic release")
 
-    rule_config = {"name": "工单规则服务", "description": "公开工单规则", "scenes": [{
-        "sceneCode": details_code, "sceneVersion": details_v, "publicRuleIds": ["logic_urgency", "style_urgency"],
-    }], "parameters": PARAMETERS, "parameterConstraints": CONSTRAINTS}
-    rules, rules_rev = create(client, tenant + "/rule-services", rule_code, rule_config)
-    rules_v = publish(client, rules, rules_rev)
-
-    data_config = {"name": "工单数据服务", "description": "公开工单主题", "topicCode": topic_code,
-                   "topicVersion": topic_v, "parameters": PARAMETERS, "parameterConstraints": CONSTRAINTS,
-                   "sections": [{"sectionCode": section, "publicFieldIds": [col["fieldId"] for col in config["columns"]]}
-                                for section, config in (("details", details_config), ("daily", daily_config))]}
-    service, service_rev = create(client, tenant + "/data-services", data_code, data_config)
-    service_v = publish(client, service, service_rev)
     blocked_scene = client.admin("DELETE", details, status=409, error="DEPENDENCY_CONFLICT")
     require(blocked_scene["error"]["details"]["dependents"], "scene deletion reports referencing resources")
-    client.admin("DELETE", topic, status=409, error="DEPENDENCY_CONFLICT")
-    caller = tenant + "/callers/" + client.admin("POST", tenant + "/callers", {"name": f"工单冒烟 {suffix}"}, status=201)["callerId"]
-    for table, fields in (("tbl_ticket_list", details_fields), ("tbl_ticket_daily", daily_fields)):
-        grant = {"organizationIds": ["org_a"], "usableFieldIds": list(fields.values()), "readableFieldIds": list(fields.values())}
-        client.admin("PUT", caller + "/data-grants/" + table, grant)
-    detail_grant = caller + "/data-grants/tbl_ticket_list"
-    invalid_grant = client.admin("PUT", detail_grant, {"organizationIds": ["org_a"],
-                                 "usableFieldIds": list(daily_fields.values()),
-                                 "readableFieldIds": list(details_fields.values())}, status=403, error="FORBIDDEN")
-    require_reason(invalid_grant, "DATA_GRANT_OUT_OF_SCOPE", "fields from another result table cannot be granted on details")
-    invalid_grant = client.admin("PUT", detail_grant, {"organizationIds": ["org_b"],
-                                 "usableFieldIds": list(details_fields.values()),
-                                 "readableFieldIds": list(details_fields.values())}, status=403, error="FORBIDDEN")
-    require_reason(invalid_grant, "DATA_GRANT_OUT_OF_SCOPE", "the result table grant only permits the tenant's organization")
-    client.admin("PUT", caller + "/grants/ruleService/" + rule_code, {})
-    client.admin("PUT", caller + "/grants/dataService/" + data_code, {})
-    old = issue(client, caller)
-    listed = client.admin("GET", caller + "/tokens")["items"]
-    require(any(item["tokenId"] == old["tokenId"] for item in listed) and all("token" not in item for item in listed),
-            "token listing exposes metadata only")
 
-    rule_path = f"/api/v1/rule-services/{rule_code}/scenes"
-    search, _ = client.request("GET", rule_path + "?" + urlencode({"tag": "工单"}), token=old["token"])
-    require(search["serviceVersion"] == rules_v and [item["sceneCode"] for item in search["items"]] == [details_code],
-            "rule service finds the published scene")
-    rule_result = query(client, f"{rule_path}/{details_code}/rules", old["token"], {"params": PARAMS})
-    require(rule_result["appliedParams"] == PARAMS and rule_result["logicRules"][0]["condition"]["field"] == "priority"
-            and rule_result["styleRules"][0]["action"]["field"] == "urgency", "public rules use field aliases")
-
-    data_path = f"/api/v1/data-services/{data_code}/topics/{topic_code}/query"
-    first_payload = {"params": PARAMS, "page": {"limit": 2}}
-    query(client, data_path, None, first_payload, status=401, error="UNAUTHENTICATED")
-    client.admin("POST", service + "/disable")
-    query(client, data_path, old["token"], first_payload, status=404, error="RESOURCE_NOT_FOUND")
-    client.admin("POST", service + "/enable")
-    first = query(client, data_path, old["token"], first_payload)
-    require(first["serviceVersion"] == service_v and first["topicVersion"] == topic_v
-            and [item["sectionCode"] for item in first["sections"]] == ["details", "daily"],
-            "external query uses published topic and section order")
-    details_page, daily_page = first["sections"]
-    require(ticket_ids(details_page["rows"]) == ["T100", "T101"] and details_page["nextCursor"], "details page one")
-    require(daily_values(daily_page["rows"]) == [("2026-11-01", 1), ("2026-11-03", 2)] and daily_page["nextCursor"] is None,
-            "daily page completes at the expected values")
-    require(details_page["rows"][0]["style"] == {"cells": {"urgency": {"highlight": "warning"}}},
-            "external result applies the published style")
-    continuation = {"params": PARAMS, "page": {"sectionCode": "details", "cursor": details_page["nextCursor"]}}
-    west = query(client, data_path, old["token"], {"params": {**PARAMS, "region": "west"}})
-    require(ticket_ids(west["sections"][0]["rows"]) == ["T102"]
-            and daily_values(west["sections"][1]["rows"]) == [("2026-11-03", 1)], "region maps to both sources")
-    query(client, data_path, old["token"], {"params": {**PARAMS, "endDateExclusive": PARAMS["startDate"]}},
-          status=400, error="INVALID_PARAMETERS")
-    query(client, data_path, old["token"], {**continuation, "params": {**PARAMS, "region": "west"}},
-          status=409, error="CURSOR_MISMATCH")
-    logs = client.admin("GET", tenant + "/call-logs?" + urlencode({"requestId": first["requestId"]}))["items"]
-    require(len(logs) == 1 and logs[0]["serviceVersion"] == service_v and logs[0]["rowCount"] == 4
-            and not any(key in logs[0] for key in ("params", "token", "rows")),
-            "external request logs capture version and row count without query material")
-    print(f"PASS rules, filtered data, pagination, validation and call logs (request {first['requestId']})")
-
-    replacement = issue(client, caller)
-    details_v2_config = copy.deepcopy(details_config)
-    details_v2_config["logicRules"][0]["condition"].update({"operator": "in", "value": ["P1", "P2"]})
-    details_v2_config["styleRules"][0]["action"]["style"]["highlight"] = "critical"
-    details_rev = save(client, details, details_rev, details_v2_config)
-    topic_config["sections"][0]["sceneVersion"] = publish(client, details, details_rev, details_v)
-    topic_rev = save(client, topic, topic_rev, topic_config)
-    data_config["topicVersion"] = publish(client, topic, topic_rev, topic_v)
-    service_rev = save(client, service, service_rev, data_config)
-    service_v2 = publish(client, service, service_rev, service_v)
-    new_first = query(client, data_path, replacement["token"], first_payload)
-    require(new_first["serviceVersion"] == service_v2 and new_first["sections"][0]["rows"][1]["style"] ==
-            {"cells": {"urgency": {"highlight": "critical"}}}, "new request uses new dependent versions")
-    second = query(client, data_path, replacement["token"], continuation)
-    last = second["sections"][0]
-    require(second["serviceVersion"] == service_v and second["topicVersion"] == topic_v
-            and last["sceneVersion"] == details_v and last["nextCursor"] is None
-            and ticket_ids(last["rows"]) == ["T106"] and last["rows"][0]["data"]["urgency"] == "normal",
-            "replacement token resumes the original version and cursor")
-    expected_rows = [{"data": row["data"], "style": row["style"]} for row in preview["rows"]]
-    require(details_page["rows"] + last["rows"] == expected_rows, "public pages match the preview data and styles")
-
-    token_path = caller + "/tokens/" + old["tokenId"]
-    revoked = client.admin("DELETE", token_path)
-    require(client.admin("DELETE", token_path) == revoked, "revocation is idempotent")
-    query(client, data_path, old["token"], continuation, status=401, error="UNAUTHENTICATED")
-    client.admin("DELETE", detail_grant)
-    query(client, data_path, replacement["token"], continuation, status=403, error="FORBIDDEN")
-    client.admin("DELETE", caller + "/tokens/" + replacement["tokenId"])
-    print(f"PASS fixed version on continuation, token rotation and immediate revocation (request {second['requestId']})")
+    # External API is converged to conclusions only.
+    issued = client.admin("POST", "/api-keys", {
+        "name": f"工单结论冒烟 {suffix}",
+        "topics": [{"scope": scope, "code": topic_code, "outputTypes": ["conclusions"]}],
+    }, status=201)
+    api_key = issued["apiKey"]
+    key_id = issued["keyId"]
+    topic_api = f"/api/v1/topics/{topic_code}"
+    discovered, _ = client.request("GET", "/api/v1/topics", extra_headers={"X-API-Key": api_key})
+    matched = [item for item in discovered["items"] if item["topicCode"] == topic_code]
+    require(len(matched) == 1 and matched[0]["outputs"] == {"conclusions": topic_v},
+            "topic discovery exposes conclusions output only")
+    contract, _ = client.request("GET", topic_api + f"/openapi.json?serviceVersion={topic_v}",
+                                 extra_headers={"X-API-Key": api_key})
+    require(topic_api + "/conclusions" in contract["paths"]
+            and topic_api + "/rules" not in contract["paths"]
+            and topic_api + "/data" not in contract["paths"],
+            "OpenAPI contract exposes conclusions endpoint only")
+    params_doc, _ = client.request("GET", topic_api + f"/conclusions/parameters?serviceVersion={topic_v}",
+                                   extra_headers={"X-API-Key": api_key})
+    require(params_doc["serviceVersion"] == topic_v, "conclusions parameters report pinned service version")
+    client.request("POST", topic_api + "/conclusions", {"params": PARAMS}, status=401, error="UNAUTHENTICATED")
+    client.request("POST", topic_api + "/conclusions",
+                   {"params": {**PARAMS, "endDateExclusive": PARAMS["startDate"]}},
+                   extra_headers={"X-API-Key": api_key}, status=400, error="INVALID_PARAMETERS")
+    client.request("GET", topic_api + "/rules", extra_headers={"X-API-Key": api_key},
+                   status=404, error="RESOURCE_NOT_FOUND")
+    client.request("POST", topic_api + "/data", {"params": PARAMS}, extra_headers={"X-API-Key": api_key},
+                   status=404, error="RESOURCE_NOT_FOUND")
+    client.admin("DELETE", f"/api-keys/{key_id}")
+    client.request("GET", "/api/v1/topics", extra_headers={"X-API-Key": api_key},
+                   status=401, error="UNAUTHENTICATED")
+    print("PASS conclusion-only external topic discovery, OpenAPI, parameter validation and API key revocation")
 
     other = Client(base_url)
     other.login("secondary")
@@ -589,13 +517,9 @@ def run(base_url):
     require(result_tables(client, tenant) == tables_before_deletion, "deleting a connection leaves independent result tables intact")
     print("PASS delete custom source, ownership isolation and built-in source protection")
     check_ownership(client, other, tenant, suffix)
-    for resource in (service, rules, topic, details, daily):
+    for resource in (topic, rule_path, details, daily):
         client.admin("DELETE", resource)
         client.admin("GET", resource, status=404, error="RESOURCE_NOT_FOUND")
-    active_at_delete = issue(client, caller)
-    client.admin("DELETE", caller)
-    client.admin("GET", caller, status=404, error="RESOURCE_NOT_FOUND")
-    query(client, data_path, active_at_delete["token"], first_payload, status=401, error="UNAUTHENTICATED")
     print(f"PASS ownership isolation, resource lifecycle and publishing boundaries (sample {suffix})")
 
 

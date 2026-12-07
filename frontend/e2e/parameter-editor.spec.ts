@@ -343,9 +343,9 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await expect(page.getByRole('region', { name: '处理后数据', exact: true })).toHaveCount(0)
 
     const outputs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '对外输出', exact: true }) })
-    const choices = ['规则', '结论'].map(name => outputs.getByRole('checkbox', { name, exact: true }))
+    const choices = ['结论'].map(name => outputs.getByRole('checkbox', { name, exact: true }))
     for (const choice of choices) await choice.check()
-    await expect(outputs.getByRole('checkbox')).toHaveCount(2)
+    await expect(outputs.getByRole('checkbox')).toHaveCount(1)
     await expect(outputs.locator('details, code')).toHaveCount(0)
     const saveDraft = async () => {
       await page.getByRole('button', { name: '保存草稿', exact: true }).click()

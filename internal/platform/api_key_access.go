@@ -19,8 +19,9 @@ type keyTopicRequest struct {
 }
 
 type keyBinding struct {
-	CallerID string                       `json:"callerId,omitempty"`
-	Services map[serviceOutput]keyService `json:"services"`
+	CallerID    string                       `json:"callerId,omitempty"`
+	Provisioned bool                         `json:"provisioned,omitempty"`
+	Services    map[serviceOutput]keyService `json:"services"`
 }
 
 type keyService struct {
@@ -176,16 +177,41 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 	t.Callers[principal.ID] = principal
 	view.audit("caller.issueTopicKey", principal.ID)
 	binding.CallerID = principal.ID
+	binding.Provisioned = true
 	return binding, nil
 }
 
+func callerHasTokens(t *tenantState, callerID string) bool {
+	for _, token := range t.Tokens {
+		if token != nil && token.CallerID == callerID {
+			return true
+		}
+	}
+	return false
+}
+
+// revokeKeyCallers removes machine callers provisioned specifically for key
+// from tenant t so revoking an API key releases topic deletion dependencies.
+func revokeKeyCallers(t *tenantState, key apiKey) bool {
+	changed := false
+	for topicCode, binding := range key.Bindings {
+		if key.Topics[topicCode] != t.ID || binding.CallerID == "" {
+			continue
+		}
+		c := t.Callers[binding.CallerID]
+		if c == nil {
+			continue
+		}
+		if binding.Provisioned || (!callerHasTokens(t, binding.CallerID) && c.Name == key.Name+" · "+topicCode) {
+			delete(t.Callers, binding.CallerID)
+			changed = true
+		}
+	}
+	return changed
+}
+
 func kindForOutput(output serviceOutput) string {
-	switch output {
-	case outputRules:
-		return "rule-services"
-	case outputData:
-		return "data-services"
-	case outputConclusions:
+	if output == outputConclusions {
 		return "conclusion-services"
 	}
 	return ""
@@ -232,7 +258,11 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 		return nil, nil, nil, empty, missing()
 	}
 	typ := objectTypes[kind]
-	output := availableOutputs(typ)[0]
+	outputs := availableOutputs(typ)
+	if len(outputs) == 0 {
+		return nil, nil, nil, empty, missing()
+	}
+	output := outputs[0]
 	binding := k.Bindings[topicCode]
 	sub, subscribed := binding.Services[output]
 	legacy := binding.CallerID == ""

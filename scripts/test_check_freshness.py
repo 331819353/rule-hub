@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 SCRIPT = Path(__file__).with_name("check_freshness.py")
 KEY = "fixture-private-key"
 PRIVATE = "fixture-private-row"
-DATA_PATH = "/sections/*/datasets/*/records/*/data/updatedAt"
+EVIDENCE_PATH = "/topicConclusion/evidence/*/data/updatedAt"
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -43,10 +43,15 @@ class Fixture(BaseHTTPRequestHandler):
         if case == "empty":
             stamps = []
         rows = [{"private": PRIVATE, **({"updatedAt": stamp} if stamp else {})} for stamp in stamps]
-        dataset = {"records": [{"data": row} for row in rows],
-                   "conclusions": [{"evidence": row} for row in rows]}
-        section = {"datasets": [dataset], "nextCursor": PRIVATE if case == "page" else None}
-        result = {"serviceVersion": 7, "queriedAt": now.isoformat(), "sections": [section], "complete": case != "partial"}
+        evidence = [{"id": f"ev_{idx}", "data": row} for idx, row in enumerate(rows, start=1)]
+        section = {"sectionCode": "main", "nextCursor": PRIVATE if case == "page" else None}
+        result = {
+            "serviceVersion": 7,
+            "queriedAt": now.isoformat(),
+            "sections": [section],
+            "topicConclusion": {"title": "fixture", "sections": [], "evidence": evidence},
+            "complete": case != "partial",
+        }
         if case == "version":
             result["serviceVersion"] = 8
         if case == "oversize":
@@ -77,8 +82,8 @@ class FreshnessTests(unittest.TestCase):
         cls.thread.join()
 
     def run_check(self, expected_exit, **fields):
-        config = {"topicCode": "fixture", "output": "data", "serviceVersion": 7, "aggregation": "latest",
-                  "watermarkPath": DATA_PATH, "maxAgeSeconds": 60, **fields}
+        config = {"topicCode": "fixture", "output": "conclusions", "serviceVersion": 7, "aggregation": "latest",
+                  "watermarkPath": EVIDENCE_PATH, "maxAgeSeconds": 60, **fields}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "check.json"
             path.write_text(json.dumps(config), encoding="utf-8")
@@ -97,8 +102,8 @@ class FreshnessTests(unittest.TestCase):
 
     def test_fresh_latest_and_stale_oldest(self):
         result = self.run_check(0, sectionCode="main", datasetId="device")
-        self.assertEqual(self.server.calls[-1], ("POST", "/api/v1/topics/fixture/data", "serviceVersion=7",
-                                               {"sectionCode": "main", "datasetId": "device", "params": {}}))
+        self.assertEqual(self.server.calls[-1], ("POST", "/api/v1/topics/fixture/conclusions", "serviceVersion=7",
+                                                 {"sectionCode": "main", "datasetId": "device", "params": {}}))
         self.assertEqual((result["status"], result["sampleCount"]), ("fresh", 2))
         self.assertLessEqual(10, result["lagSeconds"])
         self.assertLessEqual(result["lagSeconds"], 60)
@@ -113,15 +118,12 @@ class FreshnessTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(self.run_check(2, params={"case": case}), {"status": "unknown", "reason": reason})
 
-    def test_pinned_conclusions_and_rules(self):
-        result = self.run_check(0, output="conclusions", watermarkPath="/sections/*/datasets/*/conclusions/*/evidence/updatedAt")
-        self.assertEqual(result["status"], "fresh")
-        self.assertEqual(self.server.calls[-1][:3], ("POST", "/api/v1/topics/fixture/conclusions", "serviceVersion=7"))
-        self.run_check(2, output="rules", watermarkPath="/items/*/updatedAt")
-        self.assertEqual(self.server.calls[-1][:3], ("GET", "/api/v1/topics/fixture/rules", "serviceVersion=7"))
-        self.run_check(2, output="rules", sceneCode="unit", datasetId="device", watermarkPath="/publishedAt")
-        self.assertEqual(self.server.calls[-1], ("POST", "/api/v1/topics/fixture/rules/unit", "serviceVersion=7",
-                                               {"params": {}, "datasetId": "device"}))
+    def test_rejects_removed_outputs_before_request(self):
+        calls = len(self.server.calls)
+        for fields in ({"output": "data"}, {"output": "rules"}, {"output": "rules", "sceneCode": "unit"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.run_check(4, **fields)["status"], "config_error")
+        self.assertEqual(calls, len(self.server.calls))
 
     def test_query_failures(self):
         for case, reason in (("denied", "http_error"), ("oversize", "response_too_large"), ("version", "unexpected_response")):

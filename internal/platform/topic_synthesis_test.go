@@ -27,19 +27,9 @@ func TestWriteUnitConclusionsMarksUnitsWithoutRowsMissing(t *testing.T) {
 // Without any unit conclusion there is nothing to synthesize and no model call.
 func TestSynthesizeTopicFromUnitsWithoutConclusions(t *testing.T) {
 	s := &Server{}
-	report, err := s.synthesizeTopicFromUnits(context.Background(), "主题", "设计", []topicUnitConclusion{{Unit: "a", Status: unitStatusMissing}})
+	report, err := s.synthesizeTopicFromUnits(context.Background(), mcpSessionMeta{Mode: "preview"}, "主题", "设计", []topicUnitConclusion{{Unit: "a", Status: unitStatusMissing}})
 	if err != nil || report != nil {
 		t.Fatalf("report=%v err=%v, want nil/nil", report, err)
-	}
-}
-
-// A single unit without its own topic design is the topic conclusion as is.
-func TestSynthesizeTopicFromSingleUnitReusesUnitReport(t *testing.T) {
-	s := &Server{}
-	unitReport := &topicConclusionReport{Title: "单元", Sections: []topicConclusionBlock{{Heading: "h", Layout: "bullets", Items: []string{"x"}}}}
-	report, err := s.synthesizeTopicFromUnits(context.Background(), "主题", "", []topicUnitConclusion{{Unit: "a", Status: unitStatusComplete, Report: unitReport}})
-	if err != nil || report != unitReport {
-		t.Fatalf("report=%v err=%v, want the unit report", report, err)
 	}
 }
 

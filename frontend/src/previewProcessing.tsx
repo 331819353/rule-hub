@@ -24,12 +24,12 @@ export async function withPreviewConnectionRecovery<T>(run: () => Promise<T>, si
 
 const userFixableCodes = new Set([
   'INVALID_REQUEST', 'INVALID_CONFIGURATION', 'INVALID_PARAMETERS', 'CONFIGURATION_UNAVAILABLE',
-  'PREVIEW_PARAMETER_DEFAULT_REQUIRED', 'CALCULATION_SAMPLE_INVALID',
+  'PREVIEW_PARAMETER_DEFAULT_REQUIRED', 'RULE_OPTIMIZATION_CONFLICTS',
 ])
 
 const processingCodes = new Set([
   'PI_UNAVAILABLE', 'PI_TIMEOUT', 'PI_RUN_FAILED', 'PI_NOT_CONFIGURED', 'PI_INPUT_TOO_LARGE',
-  'INVALID_PI_OUTPUT', 'CALCULATION_MISMATCH', 'PI_EMPTY_RESULT',
+  'INVALID_PI_OUTPUT', 'PI_EMPTY_RESULT',
 ])
 
 export function previewProcessingFailed(error: unknown) {
@@ -66,10 +66,10 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
 /** Messages for the run outcome Pi reports in details.reason. */
 const piReasonCauses: Record<string, string> = {
   timeout: '分析模型未在时限内完成，本次结果作废。可重新预览；反复出现时请把规则写得更具体，或减少一次预览的数据集。',
-  turn_limit: '分析模型在允许的对话轮次内没有完成加工，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',
+  turn_limit: '分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',
   model_stopped: '模型请求中途中断且重试未恢复，请稍后重新预览。',
   incomplete: '分析模型结束时没有提交结果，请重新预览。',
-  validation_limit: '模型生成的加工脚本连续三次未通过平台校验（字段、口径或试跑结果不符）。请检查规则中的字段与统计口径。',
+  validation_limit: '模型提交的结论连续未通过平台数字溯源与证据校验，请检查规则中的字段与统计口径。',
 }
 
 /**
@@ -84,14 +84,11 @@ export function processingCause(error: unknown): string | undefined {
   const reason = typeof details?.reason === 'string' ? piReasonCauses[details.reason] : undefined
   switch (code) {
     case 'PI_TIMEOUT': return reason ?? piReasonCauses.timeout
-    case 'PI_RUN_FAILED': return reason ?? '分析模型未能完成本次加工，请重新预览。'
+    case 'PI_RUN_FAILED': return reason ?? '分析模型未能完成本次分析，请重新预览。'
     case 'INVALID_PI_OUTPUT': return reason
     case 'PI_RATE_LIMIT': return '模型服务当前限流（请求过多），请稍后重新预览。'
-    case 'PI_EMPTY_RESULT': return '模型跑完了但没有写出任何正文、要点或引用行，通常是规则要求的定位步骤过多或数据集样例行太少。请重试，或把规则拆细、确认数据集能取到行。'
+    case 'PI_EMPTY_RESULT': return '模型跑完了但没有写出任何正文、要点或引用行，请重试或确认数据集能取到行。'
     case 'PI_UNAVAILABLE': return '分析服务暂时无法连接，请稍后重试。'
-    case 'CALCULATION_MISMATCH': return '加工结果与平台复核的计算不一致，本次结果未采用。'
-    case 'PI_BATCH_CAPACITY':
-    case 'PI_BATCH_INVALID': return message
   }
   return undefined
 }

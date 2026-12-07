@@ -230,7 +230,7 @@
   .login-content { padding: var(--space-6) var(--space-4) var(--space-4); gap: var(--space-5); }
 }
 @media print {
-  .app-shell .topbar, .app-shell .sidebar, .navigation-scrim, .assistant-dialog { display: none !important; }
+  .app-shell .topbar, .app-shell .sidebar, .navigation-scrim { display: none !important; }
   .app-shell .workspace-shell { display: block; padding: 0; }
   .main-content { padding: 0; container-type: normal; }
 }

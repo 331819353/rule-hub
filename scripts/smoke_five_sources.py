@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a published, token-authenticated query against five isolated sources."""
+"""Run a published five-source topic regression across PostgreSQL, Oracle, MySQL, StarRocks, and HTTP."""
 
 import argparse
 import re
@@ -16,11 +16,10 @@ from five_source_fixtures import (
     API_TOKEN, DB_NAME, DB_PASSWORD, FIELDS, IMAGES, READER, ROW_COUNT,
     api_fixture, command, database_containers, platform_fixture, provision, sql_command,
 )
-from smoke import Client, issue, publish, require
+from smoke import Client, publish, require
 
 
 SOURCES = (*IMAGES, "api")
-SERVICE_CODE = "five_source_results"
 PUBLIC_FIELDS = ("id", "label", "day_value", "event_at", "amount", "active")
 READABLE_FIELDS = set(PUBLIC_FIELDS) - {"amount"}
 LABEL_GROUPS = {"华东": "local", "padding": "filler", "East, Inc.": "east", "east": "east", "EAST": "east", "WEST": "west"}
@@ -172,6 +171,7 @@ def register_source(client, base, user, kind, port, assets):
     config = {
         "name": f"{kind} events",
         "datasets": [{"datasetId": "events", "sourceId": source_id, "tableId": source.table_id}],
+        "columns": [{"fieldId": source.fields[name], "label": name, "visible": True} for name in PUBLIC_FIELDS],
         "unifiedParameterBindings": [{
             "parameterId": assets[parameter.code],
             "bindings": [field_binding(source.fields, parameter, field_values)],
@@ -195,35 +195,39 @@ def register_source(client, base, user, kind, port, assets):
     return source
 
 
-def configure_theme(client, base, user, ports):
+def configure_theme(client, scope, base, user, ports):
     assets = {}
     for p in PARAMETERS:
         asset = client.admin("POST", base + "/parameter-assets", {"code": p.code, "name": p.code, "type": p.kind, "shape": p.shape}, status=201)
         assets[p.code] = asset["parameterId"]
     sources = [register_source(client, base, user, kind, ports[kind], assets) for kind in SOURCES]
     topic = client.admin("POST", base + "/topics", {"config": {
-        "name": "五种来源统一参数回归", "sections": [source.unit for source in sources],
+        "name": "五种来源统一参数回归",
+        "outputs": {"conclusions": True},
+        "sections": [source.unit for source in sources],
         "unifiedSearchParameters": [{"parameterId": assets[p.code], **({"inputFormat": p.input_format} if p.input_format else {})}
                                     for p in PARAMETERS],
     }}, status=201)
-    topic_version = publish(client, base + "/topics/" + topic["code"], topic["draftRevision"])
-    service = client.admin("POST", base + "/data-services", {"code": SERVICE_CODE, "config": {
-        "name": "五源明细回归服务", "topicCode": topic["code"], "topicVersion": topic_version, "useTopicParameters": True,
-        "sections": [{"sectionCode": source.kind, "publicFieldIds": [source.fields[name] for name in PUBLIC_FIELDS]} for source in sources],
-    }}, status=201)
-    publish(client, base + "/data-services/" + SERVICE_CODE, service["draftRevision"])
-    caller = base + "/callers/" + client.admin("POST", base + "/callers", {"name": "五源回归调用方"}, status=201)["callerId"]
-    for source in sources:
-        client.admin("PUT", caller + "/data-grants/" + source.table_id, source.grant())
-    client.admin("PUT", caller + "/grants/dataService/" + SERVICE_CODE, {})
-    token = issue(client, caller)["token"]
-    path = f"/api/v1/data-services/{SERVICE_CODE}/topics/{topic['code']}"
-    response, _ = client.request("GET", path + "/parameters", token=token)
+    topic_code = topic["code"]
+    topic_version = publish(client, base + "/topics/" + topic_code, topic["draftRevision"])
+    issued = client.admin("POST", "/api-keys", {
+        "name": "五源结论回归调用方",
+        "topics": [{"scope": scope, "code": topic_code, "outputTypes": ["conclusions"]}],
+    }, status=201)
+    api_key = issued["apiKey"]
+    key_id = issued["keyId"]
+    external_path = f"/api/v1/topics/{topic_code}"
+    response, _ = client.request("GET", external_path + "/conclusions/parameters", extra_headers={"X-API-Key": api_key})
     expected = {p.code: (p.kind, "list" if p.operator in ("in", "notIn") else p.shape,
                          p.input_format or {"date": "YYYYMMDD", "timestamp": "RFC3339"}.get(p.kind)) for p in PARAMETERS}
     actual = {p["name"]: (p["type"], p.get("shape", "scalar"), p.get("inputFormat")) for p in response["parameters"]}
-    require(response["topicVersion"] == topic_version and actual == expected, "the published service exposes the shared input contract")
-    return caller, token, path, sources
+    require(response["serviceVersion"] == topic_version and actual == expected,
+            "the published conclusion service exposes the shared input contract")
+    # Narrow the member grant to READABLE_FIELDS (excluding amount) to verify field projection on topic previews.
+    registry = base + "/result-table-registrations"
+    for source in sources:
+        client.admin("PUT", f"{registry}/{source.table_id}/grants/member/{user}", source.grant())
+    return topic_code, topic_version, api_key, key_id, external_path, sources
 
 
 def verify_sections(sections, expected_sections, ids, label):
@@ -237,13 +241,12 @@ def verify_sections(sections, expected_sections, ids, label):
         require(all(set(row["data"]) == READABLE_FIELDS for row in rows), f"{label} on {connector} projects only readable row data")
 
 
-def verify_source_projection(client, token, path, postgres_container):
+def verify_source_projection(client, preview_path, topic_version, postgres_container):
     sql = sql_command("postgresql", postgres_container)
     command(sql, stdin=f"ALTER ROLE {READER} SET log_statement = 'all';")
-    page = {"sectionCode": "postgresql", "limit": 3}
 
     def check(params, expected_ids, expected_columns):
-        result, _ = client.request("POST", path + "/query", {"params": params, "page": page}, token=token)
+        result = client.admin("POST", preview_path, {"version": topic_version, "params": params, "sectionCode": "postgresql", "limit": 3})
         verify_sections(result["sections"], ["postgresql"], expected_ids, "physical field selection")
         logs = command(["docker", "logs", "--tail", "150", postgres_container])
         statements = re.findall(r'SELECT ([^\n]+?) FROM "public"\."events" WHERE', logs.stderr + logs.stdout)
@@ -258,8 +261,8 @@ def verify_source_projection(client, token, path, postgres_container):
         # A column absent from the SELECT still participates in schema checks.
         command(sql, stdin="ALTER TABLE events RENAME COLUMN lookup_code TO lookup_code_moved;")
         try:
-            client.request("POST", path + "/query", {"params": {"literal": "East, Inc."}, "page": page}, token=token,
-                           status=409, error="CONFIGURATION_UNAVAILABLE")
+            client.admin("POST", preview_path, {"version": topic_version, "params": {"literal": "East, Inc."}, "sectionCode": "postgresql", "limit": 3},
+                         status=409, error="CONFIGURATION_UNAVAILABLE")
         finally:
             command(sql, stdin="ALTER TABLE events RENAME COLUMN lookup_code_moved TO lookup_code;")
     finally:
@@ -267,27 +270,15 @@ def verify_source_projection(client, token, path, postgres_container):
     print("PASS actual PostgreSQL SELECT uses only required fields and detects unused-column schema drift", flush=True)
 
 
-def regression(client, sources, caller, token, path, postgres_container):
-    def query(params, page=None, **options):
-        request = {"params": params}
-        if page is not None:
-            request["page"] = page
-        result, _ = client.request("POST", path + "/query", request, token=token, **options)
-        return result.get("sections", [])
+def regression(client, base, user, sources, topic_code, topic_version, api_key, key_id, external_path, postgres_container):
+    preview_path = f"{base}/topics/{topic_code}/preview"
 
-    # A single source has more than 10,000 authorized rows. Walk the full
-    # keyset with no business filter and verify the organization boundary.
-    page = {"sectionCode": "postgresql", "datasetId": "events", "limit": 200}
-    ids = []
-    for _ in range(65):
-        section, = query({}, page)
-        ids.extend(row["data"]["id"] for row in section["rows"])
-        if not section["nextCursor"]:
-            break
-        page["cursor"] = section["nextCursor"]
-    require(ids == [n for n in range(1, ROW_COUNT + 1) if n != 12003],
-            "PostgreSQL keyset reads every authorized row once across the candidate limit")
-    print("PASS keyset pagination beyond 10,000 authorized rows", flush=True)
+    def preview(params, section_code=None, **options):
+        request = {"version": topic_version, "params": params, "limit": 100}
+        if section_code:
+            request["sectionCode"] = section_code
+        result = client.admin("POST", preview_path, request, **options)
+        return result.get("sections", [])
 
     cases = (
         ("scalar with a literal comma", {"literal": "East, Inc."}, [12000]),
@@ -344,59 +335,36 @@ def regression(client, sources, caller, token, path, postgres_container):
         ("valid input with no matches", {"literal": "does not exist"}, []),
     )
     for label, params, expected in cases:
-        verify_sections(query(params), SOURCES, expected, label)
+        verify_sections(preview(params), SOURCES, expected, label)
         print(f"PASS {label} across all five sources", flush=True)
 
-    client.request("POST", path + "/query", {"params": {"literal": "EAST"}}, status=401, error="UNAUTHENTICATED")
+    client.request("POST", external_path + "/conclusions", {"params": {"literal": "EAST"}}, status=401, error="UNAUTHENTICATED")
     for params in ({"labels": []}, {"ids": ["not-an-integer"]}, {"amount_range": {"min": 10, "max": 1}},
                    {"active": 2}, {"active_numeric": 2},
                    {"instant": "2026-11-29T25:00:00"}, {"rfc_text": "2026-11-29T25:00:00"}, {"from_day_text": "20260230"}):
-        query(params, status=400, error="INVALID_PARAMETERS")
-    print("PASS authentication and invalid input errors", flush=True)
+        client.request("POST", external_path + "/conclusions", {"params": params},
+                       extra_headers={"X-API-Key": api_key}, status=400, error="INVALID_PARAMETERS")
+    print("PASS external conclusion authentication and invalid input errors", flush=True)
 
-    midnight_first = query({"instant": "2026-11-29T00:00:00"}, {"limit": 1})
-    verify_sections(midnight_first, SOURCES, [12000], "first midnight page")
-    for section, connector in zip(midnight_first, SOURCES):
-        cursor = section["nextCursor"]
-        require(cursor, f"{connector} has a midnight timestamp cursor")
-        midnight_next = query({"instant": "2026-11-28T16:00:00Z"}, {"sectionCode": connector, "cursor": cursor})
-        verify_sections(midnight_next, [connector], [12004], "midnight continuation with equivalent UTC input")
-        require(midnight_next[0]["nextCursor"] is None, f"{connector} reaches the last midnight page")
-    print("PASS timestamp cursor accepts equivalent offset form across all five sources", flush=True)
-
-    first = query({"labels": '"East, Inc.",WEST'}, {"limit": 1})
-    verify_sections(first, SOURCES, [12000], "first page")
-    for index, source in enumerate(sources):
+    registry = base + "/result-table-registrations"
+    for source in sources:
         connector = source.kind
-        cursor = first[index]["nextCursor"]
-        require(cursor, f"{connector} has a continuation cursor")
-        page = {"sectionCode": connector, "cursor": cursor}
-        second = query({"labels": ["WEST", "East, Inc."]}, page)
-        verify_sections(second, [connector], [12001], "reordered equivalent list continuation")
-        require(second[0]["nextCursor"] is None, f"{connector} reaches the last page")
-        query({"labels": ["WEST"]}, page, status=409, error="CURSOR_MISMATCH")
-        query({"labels": ["WEST", "East, Inc."]}, {**page, "sectionCode": SOURCES[(index + 1) % len(SOURCES)]},
-              status=409, error="CURSOR_MISMATCH")
-
-        grant_path = caller + "/data-grants/" + source.table_id
-        section = {"sectionCode": connector}
+        grant_path = f"{registry}/{source.table_id}/grants/member/{user}"
         try:
             client.admin("PUT", grant_path, source.grant(organizations=("visible", "hidden")))
-            verify_sections(query({"literal": "East, Inc."}, section), [connector], [12000, 12003], "expanded organization grant")
+            verify_sections(preview({"literal": "East, Inc."}, connector), [connector], [12000, 12003], "expanded organization grant")
             client.admin("PUT", grant_path, source.grant(denied_field="amount"))
-            query({"amount_range": {"min": "1234.125"}}, section, status=403, error="FORBIDDEN")
+            preview({"amount_range": {"min": "1234.125"}}, connector, status=403, error="FORBIDDEN")
         finally:
             client.admin("PUT", grant_path, source.grant())
-        verify_sections(query({"literal": "East, Inc."}, section), [connector], [12000], "restored organization grant")
-        print(f"PASS {connector} authorization changes and cursor binding", flush=True)
+        verify_sections(preview({"literal": "East, Inc."}, connector), [connector], [12000], "restored organization grant")
+        print(f"PASS {connector} organization and field authorization enforcement", flush=True)
 
-    verify_source_projection(client, token, path, postgres_container)
-    client.admin("DELETE", caller + "/grants/dataService/" + SERVICE_CODE)
-    query({"literal": "East, Inc."}, status=403, error="FORBIDDEN")
-    for section in first:
-        page = {"sectionCode": section["sectionCode"], "cursor": section["nextCursor"]}
-        query({"labels": ["WEST", "East, Inc."]}, page, status=403, error="FORBIDDEN")
-    print("PASS service grant revocation blocks new requests and all five continuation cursors", flush=True)
+    verify_source_projection(client, preview_path, topic_version, postgres_container)
+    client.admin("DELETE", f"/api-keys/{key_id}")
+    client.request("GET", external_path + "/conclusions/parameters", extra_headers={"X-API-Key": api_key},
+                   status=401, error="UNAUTHENTICATED")
+    print("PASS API key revocation blocks conclusion contract access", flush=True)
 
 
 def main():
@@ -404,7 +372,6 @@ def main():
     parser.parse_args()
     for program in ("docker", "go"):
         require(shutil.which(program), f"{program} is required")
-    # The fixture daemon must publish ports onto this machine.
     command(["docker", "info"], timeout=15)
     prefix = "rulehub-five-" + uuid4().hex[:10]
     with TemporaryDirectory(prefix="rulehub-five-") as scratch:
@@ -417,10 +384,12 @@ def main():
             with platform_fixture(directory, binary, ports) as url:
                 client = Client(url)
                 session = client.login()
-                base = "/records/" + session["contentScope"]
-                caller, token, path, sources = configure_theme(client, base, session["user"]["userId"], ports)
-                regression(client, sources, caller, token, path, names["postgresql"])
-    print(f"PASS one published topic, one caller and {ROW_COUNT:,} fixture records per source", flush=True)
+                scope = session["contentScope"]
+                base = "/records/" + scope
+                user = session["user"]["userId"]
+                topic_code, topic_version, api_key, key_id, external_path, sources = configure_theme(client, scope, base, user, ports)
+                regression(client, base, user, sources, topic_code, topic_version, api_key, key_id, external_path, names["postgresql"])
+    print(f"PASS one published five-source topic, conclusion-only API contract, and {ROW_COUNT:,} fixture records per source", flush=True)
 
 
 if __name__ == "__main__":

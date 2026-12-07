@@ -1,11 +1,8 @@
 package platform
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -66,12 +63,7 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 		return s.apiKeyLogs(rq, "")
 	}
 	if len(parts) == 2 && method == http.MethodDelete {
-		key, err := scanAPIKey(s.store.db.QueryRow(ctx, `UPDATE rulehub_api_keys SET revoked_at=COALESCE(revoked_at,now())
-			WHERE key_id=$1 RETURNING `+apiKeyColumns, parts[1]))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, 0, missing()
-		}
-		return key, http.StatusOK, err
+		return s.revokeAPIKey(rq, parts[1])
 	}
 	if len(parts) == 3 && (parts[2] == "metrics" || parts[2] == "logs") && method == http.MethodGet {
 		var exists bool
@@ -170,6 +162,51 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	return key, http.StatusCreated, nil
 }
 
+func (s *Server) revokeAPIKey(rq *request, keyID string) (any, int, error) {
+	ctx := rq.r.Context()
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback(ctx)
+	key, err := scanAPIKey(tx.QueryRow(ctx, `UPDATE rulehub_api_keys SET revoked_at=COALESCE(revoked_at,now())
+		WHERE key_id=$1 RETURNING `+apiKeyColumns, keyID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, missing()
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	scopeIDs := make([]string, 0, len(key.Topics))
+	for _, scopeID := range key.Topics {
+		if scopeID != "" && !slices.Contains(scopeIDs, scopeID) {
+			scopeIDs = append(scopeIDs, scopeID)
+		}
+	}
+	slices.Sort(scopeIDs)
+	for _, scopeID := range scopeIDs {
+		scope, err := s.store.load(ctx, tx, scopeID, true)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if revokeKeyCallers(scope, key) {
+			view := *rq
+			view.tenant = scope
+			view.audit("caller.revokeTopicKey", key.ID)
+			if err := s.store.save(ctx, tx, scope); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	return key, http.StatusOK, nil
+}
+
 func topicHasAPIOutput(scope *tenantState, topic *object) bool {
 	return len(topicServiceBindings(scope, topic)) > 0
 }
@@ -181,8 +218,7 @@ func currentTopicService(t *tenantState, topic *object, kind string) (*object, *
 		return nil, nil, empty
 	}
 	match := func(service *object) (*version, serviceConfig) {
-		if service == nil || service.Disabled || service.ManagedTopic != "" && service.ManagedTopic != topic.Code ||
-			kind == "rule-services" && service.ManagedTopic != topic.Code {
+		if service == nil || service.Disabled || service.ManagedTopic != "" && service.ManagedTopic != topic.Code {
 			return nil, empty
 		}
 		release := (reference{kind, service.Code, 0}).storedSnapshot(t)
@@ -255,21 +291,6 @@ func (s *Server) topicReadVersion(rq *request, kind string) (int, error) {
 		}
 	}
 	cursor := query.Get("cursor")
-	if kind == "data-services" && rq.r.Method == http.MethodPost {
-		data, err := io.ReadAll(http.MaxBytesReader(rq.w, rq.r.Body, adminJSONLimit))
-		if err != nil {
-			return 0, invalid("查询请求过大或无法读取", "")
-		}
-		rq.r.Body = io.NopCloser(bytes.NewReader(data))
-		var request struct {
-			Page struct {
-				Cursor string `json:"cursor"`
-			} `json:"page"`
-		}
-		if json.Unmarshal(data, &request) == nil {
-			cursor = request.Page.Cursor
-		}
-	}
 	if cursor == "" {
 		return 0, nil
 	}
@@ -298,8 +319,8 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	start := time.Now().UTC()
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	// Workers also use this entry point, so queued legacy data queries fail here.
-	if len(parts) >= 2 && parts[1] == "data" {
+	// Only conclusion endpoints are active; legacy data/rules paths return 404.
+	if len(parts) >= 2 && (parts[1] == "data" || parts[1] == "rules") {
 		return nil, missing()
 	}
 	topicCode := ""
@@ -307,12 +328,10 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 		topicCode = parts[0]
 	}
 	operation := "unknown"
-	if len(parts) >= 2 && slices.Contains([]string{"rules", "conclusions"}, parts[1]) {
+	if len(parts) >= 2 && parts[1] == "conclusions" {
 		operation = parts[1]
-		if len(parts) == 3 && parts[2] == "parameters" && operation != "rules" {
+		if len(parts) == 3 && parts[2] == "parameters" {
 			operation += "/parameters"
-		} else if len(parts) == 3 && operation == "rules" && codePattern.MatchString(parts[2]) {
-			operation += "/" + parts[2]
 		}
 	}
 
@@ -360,7 +379,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, missing()
 	}
-	kind := map[string]string{"rules": "rule-services", "conclusions": "conclusion-services"}[parts[1]]
+	kind := map[string]string{"conclusions": "conclusion-services"}[parts[1]]
 	contract := len(parts) == 2 && parts[1] == "openapi.json" && rq.r.Method == http.MethodGet
 	if kind == "" && !contract {
 		return nil, missing()
@@ -422,11 +441,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	}()
 
 	switch {
-	case kind == "rule-services" && len(parts) == 2 && rq.r.Method == http.MethodGet:
-		return s.ruleList(rq, c, service, allowed, explicit)
-	case kind == "rule-services" && len(parts) == 3 && codePattern.MatchString(parts[2]) && rq.r.Method == http.MethodPost:
-		return s.readRules(rq, c, service, allowed, explicit, parts[2])
-	case kind != "rule-services" && len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet:
+	case len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet:
 		return s.serviceSearchContract(rq, service, allowed, explicit, topicCode)
 	case len(parts) == 2 && kind == "conclusion-services" && rq.r.Method == http.MethodPost:
 		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputConclusions)

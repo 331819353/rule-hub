@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { admin, adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
+import { adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { type ParameterAsset } from './parameterAssetConfig'
@@ -7,90 +7,34 @@ import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnection
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
 import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
-
-import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 
-type RenderedEffect = {
-  title: string
-  html: string
-  sampleRows: number[]
-  notes: string[]
-}
-
-type RowResult = { sourceRowCount: number; resultRowCount: number; droppedRowCount: number }
-
-type PreviewResponse = {
-  capabilityGaps?: RuleDiagnostic[]
-  preview: RenderedEffect | null
-  fallback?: PreviewFallback
-  sampleKind?: 'processed' | 'source' | 'grouped'
-  groupResult?: { sourceRowCount: number; keptRowCount: number; groupCount: number }
-  rowResult?: RowResult
-  sampleCount: number
-  sourceRowCount?: number
-  truncated: boolean
-  scanLimited: boolean
-}
-
-type PublishedCard = { name: string; datasetId: string; refreshable?: boolean; card: PreviewResponse | null }
-
-function unwrittenRowSummary({ rowResult, preview }: Pick<PreviewResponse, 'rowResult' | 'preview'>) {
-  if (!rowResult || preview?.html?.trim() || preview?.notes?.length) return
-  const { sourceRowCount, resultRowCount, droppedRowCount } = rowResult
-  if (![sourceRowCount, resultRowCount, droppedRowCount].every(n => Number.isSafeInteger(n) && n >= 0) ||
-    sourceRowCount !== resultRowCount + droppedRowCount) return
-  return '本次样本 ' + sourceRowCount + ' 条，保留 ' + resultRowCount + ' 条，剔除 ' + droppedRowCount + ' 条。'
-}
-
-export function PublishedRulePreview({ path, version }: { path: string; version: number }) {
-  const url = path + '/published-rule-preview?version=' + version
-  const result = useLoad(signal => withPreviewConnectionRecovery(() => admin<{ cards: PublishedCard[] }>(url, { signal }), signal), url)
-  if (result.loading) return <Loading label="正在读取版本预览" />
-  if (result.error) return <PreviewProcessingNotice error={result.error} fallback="当前没有可展示的版本预览。" />
-  const cards = result.data?.cards ?? []
-  if (!cards.length || cards.every(item => item.card === null)) {
-    return <Empty>此版本尚未保存效果预览，可在规则配置的“版本”中打开对应版本的详情并补存。</Empty>
-  }
-  return <div className="rule-preview-datasets topic-unit-results">{cards.map(({ name, card }, index) => {
-    const summary = card && unwrittenRowSummary(card)
-    return <section key={index}>
-      {!card?.preview?.notes?.length && <RuleDiagnostics items={card?.capabilityGaps} />}
-      {cards.length > 1 && (summary || card?.preview?.title !== name) && <h4>{name}</h4>}
-      {summary ? <p>{summary}</p> : card?.preview ? <EffectContent effect={card.preview} />
-        : card ? <Empty>{card.sampleCount ? '此版本暂无可展示的分析结论。' : '当前口径下没有符合条件的数据。'}</Empty>
-        : <Empty>此数据集暂未保存效果预览。</Empty>}
-    </section>
-  })}</div>
-}
-
 type PreviewOutcome<T> = { data: T } | { error: unknown }
-/** One dataset's part in the combined conclusion, as the platform reports it. */
+
+/** One dataset's status in the unit conclusion preview, as the platform reports it. */
 type DatasetOutcome = {
   id: string
   name: string
-  status: 'processed' | 'failed' | 'unconfigured'
-  capabilityGaps?: RuleDiagnostic[]
+  status: 'processed' | 'ready' | 'failed' | 'unconfigured'
+  rows?: number
   error?: { code: string; message: string; details?: JsonObject }
   errorStatus?: number
   requestId?: string
 }
+
 type UnitConclusionResponse = {
   unitConclusion: TopicConclusionReport | null
   fallback?: PreviewFallback & { message?: string }
   datasets?: DatasetOutcome[]
-  // Set when the datasets were processed but the conclusion could not be
-  // written. The processed data is still returned with this reason.
   conclusionError?: string
   conclusionCode?: string
 }
+
 type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
 
 /**
- * Runs one opened preview as a single request: the platform processes the
- * datasets in parallel, retries a failed one once, and writes the combined
- * conclusion from those that succeeded. Datasets left out are listed with the
- * reason so the author can see what the conclusion does not cover.
+ * Runs one opened unit preview via Go's rule-configuration MCP service and the
+ * global unified Pi Agent, rendering the structured unit conclusion report.
  */
 export function RuleEffectResults({ path, csrf, input, datasets }: {
   path: string; csrf: string; input: string; datasets: RulePreviewDataset[]
@@ -134,12 +78,10 @@ export function RuleEffectResults({ path, csrf, input, datasets }: {
     return () => controller.abort()
   }, [path, csrf, input, anyReady])
 
-  // Only datasets that need the author's attention are listed: those without a
-  // result table, those left out after failing, and those with capability gaps.
   const reported = conclusion && 'data' in conclusion ? conclusion.data.datasets ?? [] : []
   const issues = [
     ...datasets.filter(dataset => dataset.status === 'unconfigured').map(({ id, name }) => ({ key: 'u:' + id, name, unconfigured: true as const })),
-    ...reported.filter(item => item.status === 'failed' || item.capabilityGaps?.length).map((item, index) => ({ key: 'r:' + index, name: item.name, item })),
+    ...reported.filter(item => item.status === 'failed').map((item, index) => ({ key: 'r:' + index, name: item.name, item })),
   ]
 
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
@@ -149,38 +91,24 @@ export function RuleEffectResults({ path, csrf, input, datasets }: {
         <div className="rule-disclosure-content"><PiAgentActivity pages={pages} running={false} task="效果预览" /></div>
       </details>}
     {anyReady && <section className="unit-processed-conclusion" aria-label="综合结论">
-      {!conclusion ? <Loading label="正在并行加工各数据集并汇总结论" />
-        : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
+      {!conclusion ? <Loading label="正在按规则分析数据集并生成单元结论" />
+        : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="分析单元结论暂未生成。" />
         : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
         : conclusion.data.conclusionError ? <Guidance tone="warning">
-            <p role="status">各数据集已加工完成，综合结论本次未能生成。</p>
+            <p role="status">本次未能生成分析单元结论。</p>
             <p>原因：{conclusion.data.conclusionError}</p>
           </Guidance>
-        : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
+        : <Empty>{conclusion.data.fallback?.message || '本次分析没有符合规则的结论。'}</Empty>}
     </section>}
     {issues.length > 0 && <section aria-label="数据集问题">
       <ul className="dataset-processing">{issues.map(issue => <li key={issue.key}>
         <strong>{issue.name}</strong>
         {'unconfigured' in issue ? <span className="muted">还没有配置结果表，未参与综合结论</span>
-          : issue.item.status === 'failed' && issue.item.error ? <PreviewProcessingNotice fallback="此数据集未能加工，未参与综合结论。"
+          : issue.item.error ? <PreviewProcessingNotice fallback="此数据集未能读取，未参与综合结论。"
             error={new APIError(issue.item.errorStatus ?? 502, issue.item.requestId ?? '', issue.item.error)} />
-          : <RuleDiagnostics items={issue.item.capabilityGaps} />}
+          : <span className="muted">此数据集未能读取，未参与综合结论。</span>}
       </li>)}</ul>
     </section>}
-  </div>
-}
-
-function EffectContent({ effect, children, heading: Heading = 'h4', showTitle = true }: {
-  effect: RenderedEffect
-  children?: ReactNode
-  heading?: 'h3' | 'h4'
-  showTitle?: boolean
-}) {
-  return <div className="rule-preview-result">
-    {showTitle && <Heading>{effect.title}</Heading>}
-    <div className="rule-preview-html" dangerouslySetInnerHTML={{ __html: effect.html }} />
-    {!!effect.notes?.length && <ul className="rule-flow-notes">{effect.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
-    {children}
   </div>
 }
 
@@ -220,12 +148,11 @@ function UnitOutcomes({ units, collapsed }: { units: UnitOutcome[]; collapsed: b
 
 type TopicPreviewResponse = {
   cachedAt?: string
-  preview: RenderedEffect | null
   fallback?: PreviewFallback
   topicConclusion?: TopicConclusionReport
   unitConclusions?: UnitOutcome[]
   conclusionError?: string
-  notices: string[]
+  notices?: string[]
 }
 
 const previewBusinessDay = new Intl.DateTimeFormat('en-CA', { timeZone: defaultBusinessTimeZone, dateStyle: 'short' })
@@ -234,10 +161,9 @@ type TopicPreviewState = { key: string; status: 'data'; data: TopicPreviewRespon
   | { key: string; status: 'error'; error: unknown }
 
 function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse; pending: boolean }) {
-  const written = result.preview
   const limited = Boolean(result.fallback || result.conclusionError)
   const unitOutcomes = result.unitConclusions ?? []
-  const hasConclusions = Boolean(result.topicConclusion || written || unitOutcomes.some(unit => unit.conclusion))
+  const hasConclusions = Boolean(result.topicConclusion || unitOutcomes.some(unit => unit.conclusion))
   return <div className="fields topic-preview-results">
     {result.cachedAt && <small>已使用当天缓存 · 数据查询于 {formatTime(result.cachedAt)}</small>}
     {pending && <Loading label="正在生成分析结论" />}
@@ -246,7 +172,6 @@ function TopicPreviewResults({ result, pending }: { result: TopicPreviewResponse
     {!pending && <section className="card-stack" aria-label="分析结论">
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
       {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} />}
-      {written && <EffectContent effect={written} heading="h3" />}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
     </section>}
     {!!result.notices?.length && <Guidance><ul className="topic-preview-notes">{result.notices.map((notice, index) => <li key={index}>{notice}</li>)}</ul></Guidance>}

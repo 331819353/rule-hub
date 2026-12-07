@@ -1,6 +1,6 @@
 import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
-import { APIError, admin, adminPreviewStream, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
+import { APIError, admin, arrayValue, collect, formatTime, getTables, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { TopicOutputs } from './TopicOutputs'
@@ -12,18 +12,13 @@ import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { EffectPreviewLayout } from './EffectPreviewLayout'
 import { TopicEffectPreview } from './EffectResult'
-import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
-import { PreviewProcessingNotice, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
-import type { PreviewTool } from './assistantBinding'
+import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
-import { RuleDiagnostics, type RuleDiagnostic } from './RuleDiagnostics'
-import { RulePublishFailure } from './RulePublishFailure'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
-import type { AssistantTarget } from './Assistant'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, useLoad } from './ui'
 
 type Navigation = {
@@ -44,9 +39,7 @@ const descriptions: Record<ResourceType, string> = {
   scenes: '管理分析单元的基本信息、数据范围和统一参数。',
   'rule-configurations': '按分析单元的数据集配置规则并绑定发布版本。',
   topics: '编排已发布的分析单元并预览整体效果。',
-  'rule-services': '向调用方提供公开规则和对应版本的校验包。',
   'conclusion-services': '使用 Pi Agent、Skills 和已校验的证据生成分析结论。',
-  'data-services': '提供经 Skills 处理并经校验的结构化数据。',
 }
 
 export function resourceHref(root: string, type: ResourceType, code?: string, ruleConfiguration = false) {
@@ -90,17 +83,12 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
     scenes: ['/topics', '编排分析主题'],
     'rule-configurations': ['/topics', '编排分析主题'],
     topics: ['/services/conclusion-services', '查看结论服务'],
-    'rule-services': ['/api-keys', '管理 API Key'],
     'conclusion-services': ['/api-keys', '管理 API Key'],
-    'data-services': ['/api-keys', '管理 API Key'],
   }
   return <>
     <PageHead title={ruleConfiguration ? '规则配置' : metadata.label}
       description={ruleConfiguration ? '选择分析单元，配置逻辑规则和样式规则。' : descriptions[type]}
       actions={(canStartRuleConfiguration || canCreate) && newButton()} />
-    {type.includes('services') && <div className="route-tabs">
-      {link(root + '/services/rule-services', '规则服务')}{link(root + '/services/conclusion-services', '结论服务')}
-    </div>}
     <div className="card-stack">
       {!ruleConfiguration && <section className="management-overview" aria-label="发布状态">
         <div className="inline-heading"><h2>发布状态</h2><div className="management-link-actions">{link(root + nextModule[type][0], nextModule[type][1])}</div></div>
@@ -118,7 +106,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
         </>
       }>
         {result.loading && <Loading />}
-        <ErrorNotice operation={'读取'+metadata.label+'列表'} readOnlyRetry error={result.error} retry={result.reload} />
+        <ErrorNotice error={result.error} retry={result.reload} />
         {feedback && <Success>{feedback}</Success>}
         {items && (items.length ? <TableScroll label={metadata.label + '列表'}><table className="management-list-table resource-list-table">
           <thead><tr><th scope="col">名称</th><th scope="col">状态</th><th scope="col" className="numeric">草稿修订</th><th scope="col" className="numeric">当前版本</th>{showActions && <th scope="col">操作</th>}</tr></thead>
@@ -190,7 +178,6 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
 type EditorProps = ListProps & {
   routeCode: string
   tab: string
-  setAssistantTarget?: (target: AssistantTarget | undefined) => void
   inlineRules?: boolean
   setDirty: (dirty: boolean) => void
   initialPreview?: PreviewSettings
@@ -218,8 +205,6 @@ function startingConfig(type: ResourceType): JsonObject {
     }
     case 'rule-configurations': return { ...shared, agentLogicRules: [], agentStyleRules: [] }
     case 'topics': return { ...shared, designMarkdown: '', designAttachments: [], sections: [] }
-    case 'rule-services': return { ...shared, scenes: [], parameters: [] }
-    case 'data-services':
     case 'conclusion-services': return { ...shared, topicCode: '', topicVersion: 0, sections: [], parameters: [] }
   }
 }
@@ -290,7 +275,7 @@ function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
   }, [active, base])
 }
 
-type Validation = { issues?: Issue[]; dependencies?: JsonObject[] | JsonObject; executionPlan?: { capabilityGaps?: RuleDiagnostic[] } }
+type Validation = { issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
 type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string; expectedAnalysisUnitVersion?: number } }
 
 export function ResourceEditor(props: EditorProps) {
@@ -313,7 +298,7 @@ export function ResourceEditor(props: EditorProps) {
   return <EditorBody {...props} initial={result.data} path={path} exists={exists} />
 }
 
-function EditorBody({ type, ruleConfiguration = false, initial, path, exists, base, root, tab, inlineRules = false, setAssistantTarget, csrf, capabilities, setDirty, link, navigate, initialPreview, carryPreview }: EditorProps & {
+function EditorBody({ type, ruleConfiguration = false, initial, path, exists, base, root, tab, inlineRules = false, csrf, capabilities, setDirty, link, navigate, initialPreview, carryPreview }: EditorProps & {
   initial: Resource; path: string; exists: boolean
 }) {
   const [saved, setSaved] = useState(initial)
@@ -325,10 +310,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
   const [feedback, setFeedback] = useState('')
-  const [publishedDiagnostics, setPublishedDiagnostics] = useState<RuleDiagnostic[]>()
-  const [draftDiagnostics, setDraftDiagnostics] = useState<RuleDiagnostic[]>()
-  const diagnosticsRequest = useRef<AbortController | undefined>(undefined)
-  useEffect(() => () => diagnosticsRequest.current?.abort(), [])
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
   const [publishError, setPublishError] = useState<unknown>()
@@ -348,7 +329,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const canPreview = (type === 'scenes' || ruleConfiguration || type === 'topics') && (permitted(resourceCapabilities, capability + '.preview') || !exists && canEdit)
   const canPublish = exists && permitted(resourceCapabilities, capability + '.publish')
   const canDelete = type !== 'scenes' && !ruleConfiguration && exists && permitted(resourceCapabilities, capability + '.delete')
-  const isService = type === 'rule-services' || type === 'conclusion-services' || type === 'data-services'
+  const isService = type === 'conclusion-services'
   const isScene = type === 'scenes' || ruleConfiguration
   const isTopic = type === 'topics'
   const unitVersions = useLoad(signal => isTopic ? Promise.all([
@@ -356,36 +337,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     exists ? collect<PublishedResource>(path + '/unit-versions', signal) : Promise.resolve([]),
   ]).then(groups => [...new Map(groups.flat().map(version => [version.kind + '/' + version.code + '/' + version.version, version])).values()])
     : Promise.resolve([]), path + '/unit-versions/' + isTopic)
-  const [assistantUndo, setAssistantUndo] = useState<{before: JsonObject; next: JsonObject; revision: number}>()
-  const assistantPreview = useRef<PreviewTool | undefined>(undefined)
-  const ruleView = useRef(config)
-  const live = useRef({ config, writable: false })
-  useLayoutEffect(() => { live.current = { config, writable: canEdit && !busy && (isScene || isTopic) }; return () => { live.current.writable = false } }, [config, canEdit, busy, ruleConfiguration, isScene, isTopic])
-  useEffect(() => {
-    if (!(isScene || isTopic)) return
-    const form = canEdit ? {
-      preview: isScene && !ruleConfiguration && canPreview ? () => assistantPreview.current : undefined,
-      ruleSets: ruleConfiguration ? () => ruleView.current : undefined,
-      conflict: (observed?:Resource) => {
-        const server=observed??latest
-        if (!server?.config || server.draftRevision === saved.draftRevision) return '当前没有检测到更新的远端草稿。'
-        const start=saved.config??{}, mine=live.current.config, remote=server.config
-        const keys=new Set([...Object.keys(start),...Object.keys(mine),...Object.keys(remote)])
-        const rows=[...keys].flatMap(k=>{const a=JSON.stringify(start[k]),b=JSON.stringify(mine[k]),c=JSON.stringify(remote[k]);return a===b&&a===c?[]:[`${k}：${b===c?'两边一致':a===b?'仅远端修改':a===c?'仅本地修改':'双方分别修改，请人工核对'}`]})
-        return `原修订 ${saved.draftRevision}，远端修订 ${server.draftRevision}。未覆盖表单。\\n`+rows.join('\\n')
-      },
-      topicUnits: isTopic ? () => unitVersions.data : undefined,
-      catalog: isScene && !ruleConfiguration ? () => ({tables: tables.data, assets: parameterAssets.data}) : undefined,
-      snapshot: () => live.current.config,
-      replace: (expected: JsonObject, next: JsonObject) => {
-        if (!live.current.writable || live.current.config !== expected) return false
-        setAssistantUndo(last => last?.before === next && last.next === expected ? undefined : { before: expected, next, revision: saved.draftRevision })
-        setConfig(current => current === expected ? next : current); return true
-      },
-    } : undefined
-    setAssistantTarget?.({ base, page: exists ? { kind: capability, mode: canEdit ? 'edit' : 'view', resourceCode: saved.code } : { kind: 'project', mode: 'create', resourceCode: '' }, draftRevision: exists ? saved.draftRevision : undefined, form })
-    return () => setAssistantTarget?.(undefined)
-  }, [setAssistantTarget, exists, isScene, isTopic, ruleConfiguration, base, capability, canEdit, saved.code, saved.draftRevision, tables.data, parameterAssets.data, unitVersions.data, canPreview, latest, saved.config])
   const dirty = code !== saved.code || errors.size > 0 || (ruleConfiguration
     ? JSON.stringify(ruleDraftValues(config)) !== JSON.stringify(ruleDraftValues(saved.config))
     : JSON.stringify(config) !== JSON.stringify(saved.config))
@@ -431,15 +382,15 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const canSelectUnitDraft = permitted(unitDraft.data?.capabilities, 'scene.edit')
   const draftDatasetsDiffer = !useUnitDraft && canSelectUnitDraft && unitDraft.data?.config &&
     JSON.stringify(sceneDatasets(unitDraft.data.config)) !== JSON.stringify(sceneDatasets(ruleConfig))
-  useLayoutEffect(() => {ruleView.current=ruleConfig},[ruleConfig])
   const unitBindingSaved = bindingSelection === analysisUnitSelection(saved.config)
-  // A rule configuration publishes once it has a rule to run: at least one
-  // enabled logic or style rule with an instruction. Polish and effect preview
-  // are advice and never gate publishing.
+  // A rule configuration publishes once it has at least one enabled rule and no
+  // unresolved conflicts in its current polish result.
   const hasEnabledRule = [...arrayValue<JsonObject>(saved.config?.agentLogicRules), ...arrayValue<JsonObject>(saved.config?.agentStyleRules)]
     .some(rule => rule.enabled === true && textValue(rule.instruction).trim() !== '')
+  const hasOptimizationConflicts = ruleConfiguration && Array.isArray((config.ruleOptimization as JsonObject | undefined)?.conflicts) &&
+    ((config.ruleOptimization as JsonObject).conflicts as unknown[]).length > 0
   const publishable = canPublish && (!dirty || onlyPolishChanged) &&
-    (!ruleConfiguration || saved.draftRevision > 0 && hasEnabledRule)
+    (!ruleConfiguration || saved.draftRevision > 0 && hasEnabledRule && !hasOptimizationConflicts)
   const checkUnitDraft = ruleConfiguration && useUnitDraft
   // The validator returns the exact released unit dependency. Pass it back on
   // confirmation so a publication in another tab cannot silently change it.
@@ -493,7 +444,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   }, [dirty, setDirty])
 
   function begin(next: string) {
-    setPublishedDiagnostics(undefined)
     setBusy(next)
     setError(undefined)
     setFeedback('')
@@ -605,7 +555,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     if (!attempt.current || JSON.stringify(attempt.current.body) !== JSON.stringify(body)) {
       attempt.current = { key: crypto.randomUUID(), body }
     }
-    const result = await admin<{ currentVersion: number | null; version: number; capabilityGaps?: RuleDiagnostic[]; notices?: { name?: string; code: string; version: number; warning?: string }[] }>(path + '/publish', {
+    const result = await admin<{ currentVersion: number | null; version: number; notices?: { name?: string; code: string; version: number; warning?: string }[] }>(path + '/publish', {
       method: 'POST', csrf, key: attempt.current.key, body,
     })
     setSaved(previous => ({ ...previous, currentVersion: result.currentVersion, issues: [] }))
@@ -613,8 +563,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setChangeNote('')
     setValidation(undefined)
     publishDialog.current?.close()
-    diagnosticsRequest.current?.abort()
-    setPublishedDiagnostics(result.capabilityGaps)
     setFeedback('已发布 v' + result.version + (body.expectedAnalysisUnitVersion ? '，绑定分析单元 v' + body.expectedAnalysisUnitVersion : '') + '。' +
       (result.notices?.length ? `有 ${result.notices.length} 个自动跟随的下游版本需要修复或重新发布才能继续使用：${result.notices.map(item => `${item.name || item.code} · v${item.version}`).join('、')}。` : ''))
     previewVersions.reload()
@@ -656,15 +604,11 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     const controller = new AbortController()
     validationRequest.current = controller
     setValidation(undefined)
-    if (checkUnitDraft) setDraftDiagnostics(undefined)
     setPublishError(undefined)
     begin('validate')
     try {
       const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision } })
-      if (!controller.signal.aborted) {
-        setValidation(result)
-        if (checkUnitDraft) setDraftDiagnostics(result.executionPlan?.capabilityGaps)
-      }
+      if (!controller.signal.aborted) setValidation(result)
     } catch (problem) {
       if (controller.signal.aborted) return
       setPublishError(problem)
@@ -677,22 +621,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
-  // Check the saved rule plan while the release dialog is open. The publisher
-  // validates the exact revision again and returns the definitive diagnostics.
-  async function loadDraftDiagnostics() {
-    diagnosticsRequest.current?.abort()
-    const controller = new AbortController()
-    diagnosticsRequest.current = controller
-    try {
-      const plan = await admin<{ capabilityGaps?: RuleDiagnostic[] }>(path + '/execution-plan', {
-        method: 'POST', csrf, body: {}, signal: controller.signal,
-      })
-      if (!controller.signal.aborted) setDraftDiagnostics(plan.capabilityGaps)
-    } catch {
-      // Full validation errors, including field paths, are handled by submitPublish.
-    }
-  }
-
   function openPublish() {
     if (busy || !publishable || publishDialog.current?.open) return
     setValidation(undefined)
@@ -702,14 +630,11 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setFeedback('')
     setError(undefined)
     publishDialog.current?.showModal()
-    setDraftDiagnostics(undefined)
     if (!ruleConfiguration || checkUnitDraft) void validateForPublish()
-    else if (!onlyPolishChanged) void loadDraftDiagnostics()
   }
 
   function closePublish() {
     if (publishing.current) return
-    diagnosticsRequest.current?.abort()
     if (validationRequest.current) {
       validationRequest.current.abort()
       validationRequest.current = null
@@ -793,7 +718,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         openFromLink={ruleConfiguration && tab === 'versions'}
         renderDetails={ruleConfiguration ? (version, onError) => <Versions key={version} detailVersion={version} type={type}
           path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
-          canSavePreview={canEdit} onRestore={updateResource} onError={onError} /> : undefined}
+          onRestore={updateResource} onError={onError} /> : undefined}
         onRefresh={next => {
           if (!dirty) updateResource(next)
           else {
@@ -825,14 +750,12 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
     </div>
     <div className="actions editor-save-actions">
-      {assistantUndo?.next === config && assistantUndo.revision === saved.draftRevision && dirty && canEdit && !busy && <Button onClick={() => {
-        setConfig(assistantUndo.before); setAssistantUndo(undefined)
-      }}>撤销上次助手填充</Button>}
       {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
         {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
       </Button>}
       {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}
-        tooltip={ruleConfiguration && !dirty && saved.draftRevision > 0 && !hasEnabledRule ? '请至少填写一条启用的逻辑规则或样式规则后再发布' : undefined}>
+        tooltip={ruleConfiguration && !dirty && saved.draftRevision > 0 && !hasEnabledRule ? '请至少填写一条启用的逻辑规则或样式规则后再发布'
+          : ruleConfiguration && hasOptimizationConflicts ? '当前规则润色存在冲突，请修改草稿、保存并重新润色后再发布' : undefined}>
         <Rocket size={16} aria-hidden="true" />发布版本</Button>}
     </div>
   </div>
@@ -842,7 +765,6 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {!inlineRules && !showRuleFlow && <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>}
     <ErrorNotice error={error} />
     {feedback && <Success>{feedback}</Success>}
-    <RuleDiagnostics items={publishedDiagnostics} datasets={sceneDatasets(ruleConfig)} />
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
@@ -894,7 +816,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {isScene && !ruleConfiguration && (canPreview
       ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" preview={(backAction, closeAction, visible) =>
         <Card title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
-          <SceneDataPreview assistantPreview={assistantPreview} path={path} csrf={csrf} active={visible}
+          <SceneDataPreview path={path} csrf={csrf} active={visible}
             config={config} draftRevision={saved.draftRevision || undefined} dirty={dirty} formInvalid={errors.size > 0}
             versions={previewVersions.data} assets={parameterAssets} tables={tables.data} settings={previewSettings} setSettings={setPreviewSettings} />
         </Card>}>{sceneEditor}</EffectPreviewLayout>
@@ -906,7 +828,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       </div>
       {selectedTab !== 'versions' && <div className="secondary-span management-card-column">{draftSummary}</div>}
       {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
-        canSavePreview={false} onRestore={updateResource} onError={setError} />}
+        onRestore={updateResource} onError={setError} />}
     </div>}
     <dialog className="dialog management-form-dialog" ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
       event.preventDefault()
@@ -918,15 +840,12 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
-      {!submitting && <RuleDiagnostics items={draftDiagnostics} datasets={sceneDatasets(ruleConfig)} />}
       {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>{checkedUnitVersion ? '已核实分析单元草稿发布为 v' + checkedUnitVersion + '。' : '配置校验通过。'}</Success>}
       <IssueList issues={validation?.issues} />
       {!checkUnitDraft && validation?.dependencies && Object.keys(validation.dependencies).length > 0
         && <div className="fields"><h3>发布依赖</h3><JsonView value={validation.dependencies} label="发布依赖" /></div>}
-      {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} />
-        : ruleConfiguration && !!publishError && (!checkUnitDraft || !!validation) ? <RulePublishFailure error={publishError} close={closePublish}
-          retry={canConfirmPublish ? () => void submitPublish() : undefined} /> : <>
+      {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} /> : <>
         <ErrorNotice error={publishError} retry={!validation && !busy && publishable ? () => void validateForPublish() : undefined} />
         {checkUnitDraft && publishError instanceof APIError && publishError.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' &&
           <a href={withBase(resourceHref(root, 'scenes', code))} target="_blank" rel="noreferrer">打开分析单元</a>}
@@ -947,10 +866,9 @@ async function loadVersions(path: string, signal: AbortSignal) {
   }))
 }
 
-function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, canSavePreview, onRestore, onError }: {
+function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, onRestore, onError }: {
   path: string; type: ResourceType; csrf: string; saved: Resource; dirty: boolean; versions: ReturnType<typeof useLoad<Version[]>>
   detailVersion?: number
-  canSavePreview: boolean
   onRestore: (resource: Resource) => void; onError: (error: unknown) => void
 }) {
   const [selected, setSelected] = useState<number>()
@@ -958,12 +876,7 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
   const [comparison, setComparison] = useState<JsonObject>()
   const [candidate, setCandidate] = useState<JsonObject>()
   const [busy, setBusy] = useState('')
-  const [savedPreview, setSavedPreview] = useState<{ version: number; saved: number; total: number; error?: unknown }>()
-  const [previewLog, setPreviewLog] = useState<{ version: number; pages: PiActivity[] }>()
-  const previewRequest = useRef<AbortController | undefined>(undefined)
-  useEffect(() => () => previewRequest.current?.abort(), [path])
   const active = versions.data?.find(item => item.version === (detailVersion ?? selected))
-  const previewDatasets = canSavePreview && active?.status !== 'retired' ? sceneDatasets(active?.config).filter(item => item.tableId) : []
   const canRestore = permitted(saved.capabilities, resources[type].capability + '.restore')
   const canRetire = permitted(saved.capabilities, resources[type].capability + '.retire')
 
@@ -999,47 +912,6 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
     }
   }
 
-  // Save the selected version's effects in dataset order and relay each Pi run.
-  async function savePreview() {
-    if (!active || !previewDatasets.length) return
-    const controller = new AbortController()
-    previewRequest.current = controller
-    const { signal } = controller
-    const history: PiActivity[] = []
-    setBusy('preview')
-    onError(undefined)
-    setSavedPreview(undefined)
-    setPreviewLog({ version: active.version, pages: [] })
-    let saved = 0
-    let failure: unknown
-    try {
-      for (const item of previewDatasets) {
-        let received = false
-        try {
-          const result = await withPreviewConnectionRecovery(() => adminPreviewStream<{ fallback?: PreviewFallback }, PiActivity>(
-            path + '/published-rule-preview', {
-              method: 'POST', csrf, signal,
-              body: { version: active.version, datasetId: Array.isArray(active.config?.datasets) ? item.datasetId : undefined },
-            }, event => {
-              if (signal.aborted) return
-              appendPiActivity(history, event, received)
-              received = true
-              setPreviewLog({ version: active.version, pages: [...history] })
-            }), signal, () => !received)
-          if (signal.aborted) return
-          if (!result.fallback) saved++
-        } catch (error) {
-          if (signal.aborted) return
-          failure ??= error
-        }
-      }
-      setSavedPreview({ version: active.version, saved, total: previewDatasets.length, error: failure })
-    } finally {
-      if (previewRequest.current === controller) previewRequest.current = undefined
-      if (!signal.aborted) setBusy('')
-    }
-  }
-
   return <>
     {detailVersion === undefined && <Card title="版本历史" className={'management-version-history ' + (active ? 'primary-span' : 'full-span')}>
       {versions.loading && <Loading />}
@@ -1071,9 +943,6 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
         <div className="actions">
           <Button busy={busy === 'compare'} disabled={!!busy || left === String(active.version)} onClick={() => void compare()}>比较差异</Button>
           {canRestore && <Button busy={busy === 'checkRestore'} disabled={!!busy || dirty} onClick={() => void restore(false)}>检查恢复</Button>}
-          {!!previewDatasets.length && <Button busy={busy === 'preview'} disabled={!!busy} onClick={() => void savePreview()}>
-            {busy === 'preview' ? '正在补存预览…' : '补存效果预览'}
-          </Button>}
           {canRetire && active.status === 'historical' && <ConfirmAction title={'下线版本 v' + active.version}
             description="有生效中的配置引用此版本时，平台会拦截下线。" confirmLabel="确认下线" pendingLabel="正在下线…" danger
             disabled={!!busy} action={async () => {
@@ -1082,21 +951,6 @@ function Versions({ path, type, csrf, saved, dirty, versions, detailVersion, can
               versions.reload()
             }}>下线版本</ConfirmAction>}
         </div>
-        {previewLog?.version === active.version && (busy === 'preview'
-          ? <PiAgentActivity pages={previewLog.pages} running task="效果预览" />
-          : previewLog.pages.length > 0 && <details className="rule-flow-disclosure">
-            <summary>查看本次预览进度</summary>
-            <div className="rule-disclosure-content"><PiAgentActivity pages={previewLog.pages} running={false} task="效果预览" /></div>
-          </details>)}
-        {savedPreview?.version === active.version && (savedPreview.saved === savedPreview.total
-          ? <Success>版本效果预览已保存。</Success>
-          : <>
-            {savedPreview.saved > 0 && <Success>已保存 {savedPreview.saved} 个数据集的效果预览。</Success>}
-            {savedPreview.error
-              ? <PreviewProcessingNotice error={savedPreview.error} fallback="本次部分效果预览暂未生成。" />
-              : <Guidance><p role="status">{savedPreview.saved > 0 ? '其余数据集的效果预览暂未生成。'
-                : '本次没有新增可保存的效果预览。'}</p></Guidance>}
-          </>)}
       </div>
     </Card>}
     {comparison && <Card title="版本差异" className="full-span"><JsonView value={comparison} label="版本差异" /></Card>}

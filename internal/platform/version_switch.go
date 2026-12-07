@@ -222,18 +222,11 @@ func (s *Server) followedDatasetNotice(before, after *tenantState, oldCfg, nextC
 	if !newOK {
 		return "数据集「" + label + "」在目标版本中不可用", true
 	}
-	script := v.RulePackage.script(dataset.DatasetID)
-	if script == nil {
-		return "数据集「" + label + "」没有已发布的加工脚本", true
-	}
-	if script.Plan == nil || !script.Plan.checkFields(newColumns) {
-		oldColumns, oldOK := s.effectRuleColumns(before, oldCfg, dataset.DatasetID)
-		if oldOK {
-			if missing, retyped := followedFieldChanges(oldColumns, newColumns); len(missing) > 0 || len(retyped) > 0 {
-				return followedFieldReport(label, missing, retyped), true
-			}
+	oldColumns, oldOK := s.effectRuleColumns(before, oldCfg, dataset.DatasetID)
+	if oldOK {
+		if missing, retyped := followedFieldChanges(oldColumns, newColumns); len(missing) > 0 || len(retyped) > 0 {
+			return followedFieldReport(label, missing, retyped), true
 		}
-		return "数据集「" + label + "」的已发布执行计划与目标版本的字段不兼容", true
 	}
 	return "", false
 }

@@ -21,14 +21,14 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 	}
 	units := &object{Code: code, CurrentVersion: &currentUnit, Versions: map[int]*version{1: storeUnit(1), 2: storeUnit(2)}}
 	storeRule := func(n int) *version {
-		cfg, err := mergeRuleConfiguration(code, n, units.Versions[n].Config, json.RawMessage(`{"analysisUnitFollowCurrent":true,"agentLogicRules":[{"ruleId":"level"}]}`))
+		cfg, err := mergeRuleConfiguration(code, n, units.Versions[n].Config, json.RawMessage(`{"analysisUnitFollowCurrent":true,"agentLogicRules":[{"ruleId":"level","enabled":true,"instruction":"统计库存总量"}]}`))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &version{Version: n, Config: cfg, RulePackage: &publishedRulePackage{Contract: rowPlanContract, Scripts: []publishedRuleScript{{packageSource: packageSource{DatasetID: "stock"}, RuleIDs: []string{"level"}, FieldIDs: []string{"amount"}}}}}
+		return &version{Version: n, Config: cfg}
 	}
 	rules := &object{Code: code, CurrentVersion: &currentRule, Versions: map[int]*version{1: storeRule(1), 2: storeRule(2)}}
-	topic := &object{Code: "inventory", OwnerID: "owner", Config: json.RawMessage(`{"name":"Inventory","sections":[{"sectionCode":"main","title":"Main","sceneCode":"stock","ruleConfiguration":true,"followCurrent":true}],"outputs":{"rules":true}}`),
+	topic := &object{Code: "inventory", OwnerID: "owner", Config: json.RawMessage(`{"name":"Inventory","sections":[{"sectionCode":"main","title":"Main","sceneCode":"stock","ruleConfiguration":true,"followCurrent":true}],"outputs":{"conclusions":true}}`),
 		DraftRevision: 1, Versions: map[int]*version{}, Publications: map[string]publication{}}
 	scope := newTenant("workspace", "工作区", "formal", "owner", map[string]grant{"inventory": {Usable: []string{"amount"}, Readable: []string{"amount"}}})
 	scope.Resources["scenes"] = map[string]*object{code: units}
@@ -48,14 +48,14 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 		}
 	}
 	publish("null")
-	managed := scope.Resources["rule-services"][topic.Code].Versions[1]
+	managed := scope.Resources["conclusion-services"][topic.Code].Versions[1]
 	if topic.Versions[1].ByAccount != "emp-42" || managed.ByName != "发布人" || managed.ByAccount != "emp-42" || managed.By != "owner" {
 		t.Fatalf("managed release lost authenticated publisher: %+v", managed)
 	}
-	if baseline := scope.Resources["rule-services"][topic.Code].LegacyKeyHistory[topic.Code]; baseline.First != 1 || baseline.ExistingThrough != 1 {
+	if baseline := scope.Resources["conclusion-services"][topic.Code].LegacyKeyHistory[topic.Code]; baseline.First != 1 || baseline.ExistingThrough != 1 {
 		t.Fatalf("topic publication failed to bind the first available legacy release: %+v", baseline)
 	}
-	entry := keyTopicRequest{Code: topic.Code, Outputs: []serviceOutput{outputRules}}
+	entry := keyTopicRequest{Code: topic.Code, Outputs: []serviceOutput{outputConclusions}}
 	binding, err := provisionKeyCaller(&request{}, &scope, topic, entry, "agent")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,6 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 	currentUnit, currentRule = 2, 2
 	topic.DraftRevision++
 	publish("1")
-	// Read back the persisted representation just as subsequent requests do.
 	raw, err := json.Marshal(scope)
 	if err != nil {
 		t.Fatal(err)
@@ -74,44 +73,39 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 	if err = json.Unmarshal(raw, &latest); err != nil {
 		t.Fatal(err)
 	}
-	list := func(n int) (body, error) {
-		rq := &request{tenant: &latest, r: httptest.NewRequest("GET", "/api/v1/topics/inventory/rules", nil)}
-		c, svc, v, _, err := key.access(rq, &latest, topic.Code, "rule-services", n)
+	check := func(n int) (body, error) {
+		rq := &request{tenant: &latest, r: httptest.NewRequest("GET", "/api/v1/topics/inventory/conclusions/parameters", nil)}
+		_, svc, v, _, err := key.access(rq, &latest, topic.Code, "conclusion-services", n)
 		if err != nil {
 			return nil, err
 		}
-		return server.ruleList(rq, c, svc, []int{v.Version}, v.Version)
+		return server.serviceSearchContract(rq, svc, []int{v.Version}, v.Version, topic.Code)
 	}
 	for _, number := range []int{1, 2} {
-		response, err := list(number)
+		response, err := check(number)
 		if err != nil {
 			t.Fatal(err)
 		}
-		items := response["items"].([]body)
-		if len(items) != 1 || items[0]["sceneVersion"] != number || items[0]["name"] != fmt.Sprintf("Stock v%d", number) || response["topicVersion"] != number {
-			t.Fatalf("wrong published rule or effective unit for v%d: %+v", number, response)
+		if response["topicVersion"] != number || response["serviceVersion"] != number {
+			t.Fatalf("wrong published versions for v%d: %+v", number, response)
 		}
 	}
-	service := latest.Resources["rule-services"][topic.Code]
+	service := latest.Resources["conclusion-services"][topic.Code]
 	service.Disabled = true
-	if _, err := list(1); err == nil {
+	if _, err := check(1); err == nil {
 		t.Fatal("disabled service served a pinned release")
 	}
 	service.Disabled = false
 	for _, kind := range []string{"scenes", ruleConfigurations} {
 		target := latest.Resources[kind][code].Versions[1]
 		target.Retired = true
-		if _, err := list(1); err == nil || asProblem(err).Code != "RELEASE_DEPENDENCY_UNAVAILABLE" {
+		if _, err := check(1); err == nil || asProblem(err).Code != "RELEASE_DEPENDENCY_UNAVAILABLE" {
 			t.Fatalf("retired %s: %v", kind, err)
 		}
-		if _, err := list(2); err != nil {
+		if _, err := check(2); err != nil {
 			t.Fatalf("unrelated historical retirement disabled v2: %v", err)
 		}
 		target.Retired = false
-	}
-	latest.Resources[ruleConfigurations][code].Versions[1].RulePackage.Scripts[0].RuleIDs = []string{"changed"}
-	if _, err := list(1); err == nil || asProblem(err).Code != "RELEASE_DEPENDENCY_UNAVAILABLE" {
-		t.Fatalf("changed package hash: %v", err)
 	}
 }
 
@@ -123,8 +117,6 @@ func TestJSONDigestSurvivesPostgresNumberRepresentation(t *testing.T) {
 	}
 }
 
-// When a test database is available, exercise the physical JSONB round trip.
-// The temporary table is connection-local and disappears on rollback.
 func roundTripReleaseState(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	if dsn := os.Getenv("RULEHUB_TEST_DATABASE_URL"); dsn != "" {

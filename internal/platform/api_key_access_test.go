@@ -51,8 +51,8 @@ func TestKeySubjectAndHistoricalRelease(t *testing.T) {
 	if err != nil || v.Version != 1 || c.Data["source"].Organizations[0] != "one" {
 		t.Fatalf("independent account access: %v", err)
 	}
-	if _, _, err := read("rule-services", 0); asProblem(err).Code != "OUTPUT_NOT_SUBSCRIBED" {
-		t.Fatalf("unexpected output: %v", err)
+	if _, _, err := read("rule-services", 0); asProblem(err).Code != "RESOURCE_NOT_FOUND" {
+		t.Fatalf("retired rule-services should return RESOURCE_NOT_FOUND: %v", err)
 	}
 	two := 2
 	service.CurrentVersion = &two
@@ -78,23 +78,22 @@ func TestKeySubjectAndHistoricalRelease(t *testing.T) {
 	}
 }
 
-func TestKeyExpiryAndCursorVersion(t *testing.T) {
+func TestKeyExpiryAndVersionParam(t *testing.T) {
 	now := time.Now()
 	key := apiKey{ExpiresAt: &now}
 	if key.active(now) || !key.active(now.Add(-time.Second)) {
 		t.Fatal("key expiry boundary")
 	}
 	server := Server{cursorKey: make([]byte, 32)}
-	cursor := server.makeCursor(cursorState{Version: 4, Kind: "data"})
-	rq := &request{r: httptest.NewRequest("POST", "/example", strings.NewReader(`{"params":{},"page":{"cursor":"`+cursor+`"}}`)), w: httptest.NewRecorder()}
+	rq := &request{r: httptest.NewRequest("POST", "/example?serviceVersion=4", strings.NewReader(`{"params":{}}`)), w: httptest.NewRecorder()}
 	rq.r.Header.Set("Content-Type", "application/json")
-	n, err := server.topicReadVersion(rq, "data-services")
+	n, err := server.topicReadVersion(rq, "conclusion-services")
 	if err != nil || n != 4 {
-		t.Fatalf("unversioned continuation: %d %v", n, err)
+		t.Fatalf("explicit serviceVersion: %d %v", n, err)
 	}
 	var full body
 	if err := rq.decode(&full); err != nil || !reflect.DeepEqual(full["params"], map[string]any{}) {
-		t.Fatal("cursor inspection consumed or altered request body")
+		t.Fatal("version inspection consumed or altered request body")
 	}
 }
 
@@ -195,5 +194,51 @@ func TestOpenAPICompactDateAndEpochTypes(t *testing.T) {
 	}
 	if day, ok := parseSearchDate("20261201", "20060102"); !ok || day != "2026-12-01" {
 		t.Fatal("compact date strings must be accepted")
+	}
+}
+
+func TestRevokeKeyCallersReleasesTopicSubscription(t *testing.T) {
+	scope, service, key := machineKeyFixture(t)
+	key.Name = "agent"
+	service.ManagedTopic = "topic"
+	binding := key.Bindings["topic"]
+	if !binding.Provisioned || binding.CallerID == "" {
+		t.Fatalf("expected provisioned caller binding, got %+v", binding)
+	}
+	if !topicOutputSubscribed(scope, "conclusion-services", service.Code) {
+		t.Fatal("active provisioned key caller should mark topic output subscribed")
+	}
+	// Pre-existing shared caller must survive key revocation.
+	shared := &caller{ID: "caller_shared", Name: "shared", Status: "active", Services: map[string][]int{}}
+	scope.Callers[shared.ID] = shared
+
+	if !revokeKeyCallers(scope, key) {
+		t.Fatal("revokeKeyCallers should remove the provisioned caller")
+	}
+	if scope.Callers[binding.CallerID] != nil {
+		t.Fatal("provisioned caller remained in tenant.Callers after key revocation")
+	}
+	if scope.Callers[shared.ID] == nil {
+		t.Fatal("unrelated caller was removed")
+	}
+	if topicOutputSubscribed(scope, "conclusion-services", service.Code) {
+		t.Fatal("topic output remained subscribed after key revocation")
+	}
+	if deps := resourceDependents(scope, "topics", "topic"); len(deps) != 0 {
+		t.Fatalf("topic deletion should no longer be blocked by managed conclusion service: %+v", deps)
+	}
+
+	// Legacy keys without Provisioned flag still clean up matching keyless callers.
+	legacyCaller := &caller{ID: "caller_legacy", Name: "legacy-key · topic", Status: "active",
+		Services: map[string][]int{"conclusionService/" + service.Code: nil}}
+	scope.Callers[legacyCaller.ID] = legacyCaller
+	legacyKey := apiKey{
+		ID:       "key_legacy",
+		Name:     "legacy-key",
+		Topics:   map[string]string{"topic": scope.ID},
+		Bindings: map[string]keyBinding{"topic": {CallerID: legacyCaller.ID}},
+	}
+	if !revokeKeyCallers(scope, legacyKey) || scope.Callers[legacyCaller.ID] != nil {
+		t.Fatal("legacy provisioned caller was not cleaned up on revocation")
 	}
 }

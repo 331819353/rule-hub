@@ -5,19 +5,15 @@ import "slices"
 type serviceOutput string
 
 const (
+	// Legacy constants kept only for backwards-compatible JSONB decoding.
 	outputRules       serviceOutput = "rules"
 	outputConclusions serviceOutput = "conclusions"
 	outputData        serviceOutput = "data"
 )
 
 func availableOutputs(serviceType string) []serviceOutput {
-	switch serviceType {
-	case "ruleService":
-		return []serviceOutput{outputRules}
-	case "conclusionService":
+	if serviceType == "conclusionService" {
 		return []serviceOutput{outputConclusions}
-	case "dataService":
-		return []serviceOutput{outputData}
 	}
 	return nil
 }

@@ -1,149 +1,103 @@
-# 规则管理平台
+# 规则管理平台（Rule Hub）
 
-业务人员登记数据源、维护分析单元及规则，预览后发布。规则服务公开获准的分析单元配置，结论服务根据各分析单元的加工结果提供业务结论。管理端使用 React，业务后端使用 Go，平台数据保存于 PostgreSQL，AI 助手由独立 Pi Agent 运行。
+业务人员在管理台登记数据源与结果表、配置分析单元和规则、按业务思路编排分析主题，并对外提供结构化业务结论接口。平台采用「**确定性 Go 系统能力底座 + 固定 LLM 规则润色 + 雙域 Skills/MCP/Service + 全局统一 Pi Agent**」架构：管理端使用 React，业务底座与 MCP Service 使用 Go，平台数据保存于 PostgreSQL，规则与主题结论推理统一由单个 Pi Agent 运行时通过标准 MCP 工具按需拉取上下文与聚合数据完成。
+
+## 核心架构特性
+
+- **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源、全局与局部参数、结果表登记、字段与组织级权限控制）、分析单元（数据范围、过滤绑定与授权样本预览）、固定专用 LLM 规则润色（字段字典核对 + 当日 Redis 缓存）及对外结论网关（API Key 鉴权、限流、结论缓存、异步作业与审计）。
+- **双域 `Skills + MCP + Service`**：
+  - **规则配置（单元结论）**：方法论规范位于 [skills/rule-configuration/SKILL.md](skills/rule-configuration/SKILL.md)，Go 提供 `/internal/v1/mcp/rule-config`（JSON-RPC 2.0 over HTTP），暴露 `get_unit_context`、`query_dataset`（Go 侧确定性筛选、分组聚合与带行号采样）和 `submit_unit_conclusion`（证据行与数字溯源校验）。
+  - **分析主题（最终结论）**：方法论规范位于 [skills/analysis-topic/SKILL.md](skills/analysis-topic/SKILL.md)，Go 提供 `/internal/v1/mcp/analysis-topic`，暴露 `get_topic_context`、`get_unit_conclusions`（并发复用缓存或调度单元结论，向主题层屏蔽原始明细行）和 `submit_topic_conclusion`。
+- **全局统一 Pi Agent（`assistant/`）**：单一运行时暴露 `GET /healthz` 与 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 实时活动流），内置 Skill Loader 与 MCP HTTP Client，按请求装载对应域 Skill 并动态挂载 MCP 工具完成结论生成。
+- **聚焦与收敛**：
+  - 移除预编译 JS 加工脚本与发布试跑管线，规则配置发布改为确定性校验与快照冻结；
+  - 对外接口全面收敛为「**仅结论**」（移除对外规则服务与加工数据服务）；
+  - 移除工作区排错助手，聚焦核心分析与结论交付链路。
 
 ## 用 Docker Compose 启动
 
-安装 Docker 和 Compose 后，在仓库根目录运行以下命令。Compose 构建管理台、Go 服务和 Pi Agent，启动 PostgreSQL 和 Redis，并等待服务就绪。
+安装 Docker 和 Compose 后，在仓库根目录运行以下命令。Compose 构建包含 Go 和 React 静态文件的 `rulehub` 镜像以及挂载 `skills/` 的全局 `pi` 镜像，启动 PostgreSQL 和 Redis，并等待服务就绪。
 
 ```sh
 docker compose up --build -d --wait
 ```
 
-打开[本地管理台](http://127.0.0.1:8080)，或运行 `curl -fsS http://127.0.0.1:8080/healthz` 检查平台库连接。按需将 `.env.example` 复制为 `.env` 并填写配置。默认使用海尔 IAM 登录，调用模型的任务需要配置可从容器访问的模型服务。海尔 IAM 配置、合成样例登录和多实例端口见[本地 Compose 部署](docs/deployment-guide.md#本地-compose-部署)。
+打开[本地管理台](http://127.0.0.1:8080)，或运行 `curl -fsS http://127.0.0.1:8080/healthz` 检查平台库连接。按需将 `.env.example` 复制为 `.env` 并填写配置。默认使用海尔 IAM 登录，规则润色和结论生成需要配置可从容器访问的 OpenAI 兼容模型服务（规则润色支持独立配置 `RULEHUB_POLISH_MODEL_*`，未配置时自动回退复用 `RULEHUB_PI_MODEL_*`）。海尔 IAM 配置、合成样例登录和多实例端口见[本地 Compose 部署](docs/deployment-guide.md#本地-compose-部署)。
 
 已有宿主机实例时，使用独立的 Compose 项目和备用端口启动，以保留原实例的数据和连接加密密钥。[多实例启动示例](docs/deployment-guide.md#本地-compose-部署)
 
-## Agent 接入
+## 配置、发布与 Agent 接入
 
-在「规则配置」编写数值阈值规则，或在「分析单元 → 数据范围」配置首个数据集的结构化条件、动作与派生字段。「规则润色」展示整理后的规则和需要确认的冲突。规则配置和分析主题的「效果预览」显示结论，分析单元的「效果预览」保留样本数据。保存草稿后，点「发布版本」打开确认弹窗，可填写本次变更说明，也可留空。确认发布后，系统校验规则，Pi 编写的加工脚本须通过业务样例和样本试跑。校验通过后生成新版本，失败时弹窗显示具体异常。主题可以发布规则和结论。
-
-平台管理员在「API Key」为服务账号签发指定输出范围的凭据。Agent 可发现授权主题、读取 OpenAPI、固定版本查询或异步提交长任务。Python SDK 和可选的 MCP stdio 适配器在 [sdk](sdk) 中。[调用契约](docs/api-contract.md)
-
-## 工作区助手：排查页面异常
-
-在顶部智能助手中输入“这个页面为什么报错？”即可诊断当前工作区页面的可见接口错误。多个错误可按编号、错误码或请求 ID 选择。助手只读取状态码、错误码、字段路径和请求 ID，不读取连接凭据、字段值或原始响应正文，也不把这些诊断资料发送给模型。
-
-对于标记为只读的列表、详情或分析单元预览，遇到 502、503、504 时可回复“确认”重新请求一次；保存、发布以及权限错误不会自动重试。若校验错误对应当前表单中的明确字段，可确认后直接定位到该输入项，由用户核对并修改。错误消失或页面切换后，旧请求不能重放。
+1. **资产管理与分析单元**：登记数据库或 HTTP API 数据源，配置结果表及成员/服务账号的组织与字段权限。在分析单元的「数据范围」「统一参数」配置筛选与参数绑定，「效果预览」由 Go 引擎直接返回授权样本数据。
+2. **规则配置与固定 LLM 规则润色**：绑定已发布分析单元，编写自然语言逻辑规则和样式规则。点击「生成润色」或「重新润色」由 Go 内置的固定 LLM 润色能力（`temperature=0` + 字段字典核对 + 当日 Redis 缓存）整理规则并标出待确认冲突与字段提示。「效果预览」经由 Go 调度全局 Pi Agent（装载 `rule-configuration` Skill + MCP）生成统一的结构化单元结论（标题、板块、表格/要点、强调色与证据行溯源）。点击「发布版本」确定性校验单元绑定、数据集范围与规则结构，冻结单元引用与已确认的润色规则快照（存在未解决的阻断冲突时提示先处理）。
+3. **分析主题与对外结论 API**：组合多个已发布规则配置或分析单元并填写主题 Markdown 设计思路，「效果预览」经由 Go 调度全局 Pi Agent（装载 `analysis-topic` Skill + MCP）基于各单元结论综合生成主题最终结论。对外输出仅保留「结论」。
+4. **外部调用与 SDK**：平台管理员在「API Key」为服务账号签发结论访问凭据。外部业务方或 Agent 可发现授权主题、读取结论 OpenAPI 契约、按固定版本同步查询或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回结果。Python SDK 和可选的只读 MCP stdio 适配器位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
 
 ## 项目文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [需求文档](docs/product-requirements.md) | 业务目标、R1–R11、首期范围、已确认决策及待决事项 |
-| [产品设计文档](docs/product-design.md) | 管理台、租户和权限、编辑预览、版本发布及助手交互 |
-| [项目架构文档](docs/project-architecture.md) | 技术栈、系统边界、状态归属、数据执行及故障范围 |
-| [技术开发文档](docs/development-guide.md) | 实现顺序、数据模型、统一结果表连接器、规则和并发语义 |
-| [接口文档](docs/api-contract.md) | 管理端、对外服务、助手事件及内部工具接口 |
-| [测试文档](docs/test-plan.md) | 工单样本、连接器验收矩阵、R1–R11 用例及证据要求 |
-| [部署文档](docs/deployment-guide.md) | 单机容器拓扑、环境配置、迁移、发布及恢复 |
+| [产品设计文档](docs/product-design.md) | 管理台、租户与权限、分析单元/规则配置/分析主题编辑预览及版本管理 |
+| [项目架构文档](docs/project-architecture.md) | 系统能力底座、双域 Skills/MCP/Service、全局统一 Pi Agent 及故障边界 |
+| [技术开发文档](docs/development-guide.md) | 数据模型、统一结果表连接器、固定 LLM 润色、MCP 工具与并发发布语义 |
+| [接口文档](docs/api-contract.md) | 管理端、对外结论服务、内部 MCP JSON-RPC 与统一 Pi Agent 接口契约 |
+| [测试文档](docs/test-plan.md) | 工单样本、连接器验收矩阵、回归脚本与验收口径 |
+| [部署文档](docs/deployment-guide.md) | 单机容器拓扑、环境变量（含润色模型回退与内部地址）、迁移及恢复 |
 
-## 本地工单闭环
+## 数据源、参数与缓存说明
 
-本地管理台支持从预置结果表配置分析单元，再组合为分析主题。两者均可保存草稿、预览和发布。合成正式租户可发布规则服务和结论服务，并签发调用令牌。个人临时租户使用独立的工单样例范围，可以预览和内部发布。
+- **数据库与 API 连接**：数据库支持 PostgreSQL、MySQL、StarRocks 和 Oracle（Oracle 数据库填服务名、可选 Schema，默认远程 TCPS / 回环 TCP）。API 连接支持「无鉴权」「令牌 / API Key（请求头）」和「海尔 IAM（用户授权）」，测试通过后可自动识别记录路径、字段类型与排序键并生成结果表。连接凭据使用部署密钥加密保存在平台库中。
+- **局部参数与统一参数**：同一分析单元多个数据集共用条件可在「数据范围 → 局部参数」批量绑定；对外检索参数在「统一参数」关联，支持标量、清单、区间、按值映射、日期与时间戳自动转换，以及 API URL/JSON 固定查询参数映射。
+- **分析单元语义搜索**：默认支持名称、描述与多标签筛选；配置 `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`（及可选 `RULEHUB_EMBEDDING_API_KEY`）后通过 PostgreSQL pgvector 补充语义检索。
+- **当日 Redis 缓存**：规则润色按编辑人、草稿指纹、数据集元数据与字段字典自动复用当日缓存（UTC+8 午夜到期）。分析主题勾选「缓存当天的结论」后，单元结论与主题结论在相同版本、权限与参数下复用当日缓存；Redis 不可用时平滑降级直连执行。
 
-数据源页管理数据库和 API 连接。租户管理员可在列表查看启用状态和最近测试结果，并按权限启用、停用、测试、编辑或删除来源。数据库类型支持 PostgreSQL、MySQL、StarRocks 和 Oracle。Oracle 的数据库字段填写服务名，可另填 Schema。改名可沿用已保存密码，更改数据库连接参数时须重新输入密码。
+## 在宿主机运行和测试
 
-API 连接填写 Base URL，并选择「无鉴权」「令牌 / API Key（请求头）」或「海尔 IAM（用户授权）」。请求头模式手动填写凭据。Bearer 令牌使用 `Authorization` 请求头和 `Bearer` 前缀，API Key 可使用 `X-API-Key` 请求头并留空前缀。三种模式均可配置记录路径和公共请求头，例如 `{"Accept":"application/json"}`。
-
-「海尔 IAM（用户授权）」由用户在独立标签页完成授权。平台在当前浏览器会话中暂存令牌，并用海尔账号信息接口验证该用户。数据源表单只需填写此接口的 Base URL，记录路径留空。平台退出或令牌过期后需重新授权。
-
-普通 GET 接口可以直接粘贴带查询参数的完整 URL，也可以把问号后的内容填入「固定查询参数」。参数加密保存，连接测试、结果读取和分页都会使用。如果响应为 `{"rows":[...]}`，记录路径填 `$.rows`。可选的测试路径相对于 Base URL，留空时直接向 Base URL 发送 GET 请求。测试检查 HTTP 2xx，填写记录路径时还会检查对应值是否为 JSON 数组，例如 `data.records`，根数组填 `$`。
-
-同一分析单元中的多个数据集共用科目时，在「数据范围 → 局部参数」添加“科目”，填写一个或多个取值，点击「批量绑定」。选一次同名字段或 API 入参即可填入匹配的数据集，字段名不同的可在同一弹窗逐项调整。已有相同科目的等于、包含列表或 API 固定值会转为引用。此后修改一次科目即可更新草稿中所有引用它的筛选。发布版本保留当时的取值。参数管理中的全局参数仍由调用方传值。
-
-在分析单元的「统一参数」页，点数据集的「添加可控参数」，选择要控制的固定查询参数，再点「添加统一参数」。可一次勾选多项，也可继续追加。例如将「年」和「科目」依次关联到 `paracollections` 后，调用方提交 `{"params":{"year":2026,"subject":"销售费用"}}`，上游收到 `paracollections=2026,销售费用`。主题的接口文档列出各参数的编码、名称、类型、说明和请求示例。
-
-固定查询参数默认都可关联，包括 `year`、`size`、`jspCode` 等 URL 参数，以及 JSON 子项。若 `paramCollection` 为 `[{"name":"region","value":"华东"}]`，可选 `paramCollection › 0 › value` 单独传入地区。同一统一参数可在多个数据集复用，同一入参也可接收「数据范围」中配置的过滤值。省略全部可选参数且没有过滤值时使用连接默认值。设置了游标分页的结果表从第二页起使用上游返回的游标。
-
-接口数据源通过上游查询入参缩小取数范围。在「数据范围 → 入参过滤」设置固定值或引用参数，在「统一参数」关联调用方传入的查询值。数据库数据集使用筛选条件和字段关联。
-
-### 规则能力与待补充清单
-
-每条逻辑草稿可写一项计算或筛选，后续规则可引用已计算的列。
-
-| 需求 | 可直接使用的规则示例 |
-| --- | --- |
-| 多字段排序、前 N 条 | 按实际值降序，再按区域升序，只取前 10 条 |
-| 自定义排序 | 按状态自定义顺序 [高、中、低] 排序 |
-| 多层汇总 | 按区域、种类分组，统计金额合计与平均值，含各级小计和总计 |
-| 全表统计 | 统计全表的 COUNT_DISTINCT(客户)、MEDIAN(金额)、WEIGHTED_AVG(单价,数量) |
-| 跨数据集汇总 | 跨数据集按区域分组，统计金额合计 |
-| 分组筛选与排名 | 只保留 amount_sum 超过 10 万的组；另写「按 amount_avg 降序」 |
-| 计算列 | 销售额 = 单价 * 数量 |
-| 组内占比与移动平均 | 占比 = SHARE(销售额, 区域)；另写「均线 = MOVING_AVG(销售额, 3, 日期, 区域)」 |
-| 分组后计算 | 分组后 占比 = SHARE(amount_sum) |
-| 逐行阈值 | 当 可售天数 小于 7 时，标记为 库存风险 |
-
-预览计算当前样本。已发布服务处理全部匹配且获授权的记录后排序、计算窗口、取前 N 条。指令支持简繁中文，输出列名沿用业务配置。
-
-Pi 润色逻辑规则和样式规则，并根据已配置的适用范围标明各条规则对应的数据集。润色阶段只读取规则与数据集名称和绑定配置。效果预览随后按数据集顺序取样和加工。HTTP API、Oracle 及其他数据库都进入这一流程。每个数据集都由 Pi 先核对授权字段、类型与样本统计，再结合本单元的设计和适用规则编写并试跑脚本。简单筛选、排序、分组以及只需保留原字段的投影都使用这条路径。脚本通过业务样例、空输入与分块校验后，平台缓存该集的加工结果。结论阶段读取所选各集的加工结果，再按逻辑规则与样式规则组织结论。
-
-每个数据集的成功结果独立写入每日 Redis 缓存。预览使用样本，已发布服务处理所有匹配的授权记录。大数据集逐块累计，遇到容量限制时缩小分块。遇到脚本异常时定位问题分块，让 Pi 依据原规则和已发布用例修正，重新处理同一批输入并记录实际执行摘要。结论阶段可读取本次所选各集的加工结果，依单元或主题设计、逻辑和样式生成带证据的报告。
-
-规则里的字段可以写业务说法。平台会把「实际值」「目标」「完成率」这类描述对应到结果表的真实列（如 `nlSj`、`nlMb`、`nlWcl`）；当同时存在年累计、月度、当日多个期间时，默认取年累计，并在提示里写明选中了哪一列。需要其它期间时直接写「按当日实际降序」或写明列别名即可。
-
-### 从已保存连接到分析单元发布
-
-1. 使用预置的工单结果表，或在「数据源」填写数据库或 API 的连接信息并测试。
-2. 连接测试通过后，平台自动为 API 连接生成结果表：调用一次接口，识别返回数据的位置、字段类型和稳定排序键后完成登记，无需手填字段或排序键，保存新连接时也会自动生成。测试响应里的 `generatedTableId` 指明新建的结果表。数据库连接在结果表登记页从目录选择表和稳定键。
-3. 在结果表详情为当前成员配置可计算、可返回的字段。按组织登记的表还要选择授权组织。
-4. 在分析单元的「数据范围」添加数据集并选择该结果表，配置筛选条件和规则，再试跑、保存和发布。应用效果每次预览一个数据集，并复查当前授权。
-
-结果读取支持 PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API。规则加工数据与结论服务分批处理全部匹配记录，数据库可下推的授权和筛选条件在源端执行。HTTP API 通过已批准的 GET 端点读取 JSON 记录并跟随游标，按登记字段和组织权限校验。明细数据服务可选择「沿用主题检索参数，提供明细查询」，供调用方使用单值、清单、区间、时间戳和空值条件。[接口约定](docs/api-contract.md#结果表和-api-结果登记)
-
-分析单元新建时由平台生成编码。设计思路支持直接编辑 Markdown，也可导入最多 256 KiB 的 UTF-8 `.md`、`.markdown` 或 `.txt` 文件。每个分析单元可添加多个数据集，分别配置结果表及筛选条件。在「规则配置」分别编写逻辑规则与样式规则，并通过列表顺序调整各组的优先级。规则服务可以选择要公开的规则。
-
-分析单元列表支持名称与业务描述搜索，并可同时按多个标签精确筛选。部署配置 `RULEHUB_EMBEDDING_URL`（完整的 OpenAI 兼容嵌入接口地址）、`RULEHUB_EMBEDDING_MODEL` 及按需提供的 `RULEHUB_EMBEDDING_API_KEY` 后，会通过 PostgreSQL pgvector 补充业务描述的语义匹配。未配置或语义检索暂不可用时，仍可使用关键词和标签筛选。
-
-分析主题包含名称、描述与 Markdown 设计思路。可像分析单元一样将 UTF-8 Markdown 或文本文件的正文直接导入编辑框。在「单元配置」内点击「添加单元」引用已发布的分析单元，并拖动调整顺序。「效果预览」打开时用默认参数和固定条件取样，修改参数后自动更新结果。在「对外输出」勾选要随主题发布的「规则」和「结论」。
-
-规则草稿与适用范围匹配时，默认沿用已保存的润色结果。尚无可用的保存结果时，生成润色可复用同一编辑人在相同规则与数据集元数据下当天通过校验的结果，缓存有效至当天 23:59:59（UTC+8）。点击「重新润色」可生成新的候选结果，保存草稿后更新已保存的润色。
-
-在分析主题中勾选「缓存当天的结论」可启用 Redis 缓存，默认关闭。相同单元设计、规则优化、主题思路和检索条件的成功结果可复用到当天 23:59:59（UTC+8）。预览按当前表单生效，对外服务按所用的主题发布版本生效。样本预览、完整数据和结论分别缓存，权限或数据范围变化会重新查询。Redis 暂时不可用时仍会正常执行分析。
-
-租户管理员可在主题的「接口文档」查看当前已发布接口的请求参数、请求示例、返回字段及数据集，并生成或撤销分享链接。链接可直接打开文档，实际接口调用使用已获订阅授权的调用方令牌。
-
-数据库连接测试、结果表登记、读取和发布校验都使用数据源中填写的主机和端口。远程 PostgreSQL、MySQL 和 StarRocks 连接校验服务器证书和主机名。Oracle 可按监听器选择 TCP 或 TCPS。默认对远程地址使用 TCPS，对回环地址使用 TCP。TCPS 会校验证书和主机名。普通 API 数据源使用填写的 HTTPS Base URL，本地模式也可连接回环 HTTP 服务。添加业务地址后可直接测试，无需逐个修改部署配置。数据库密码、API 令牌和公共请求头在平台库中加密保存。密钥默认保存在本机用户配置目录，也可通过 `RULEHUB_CONNECTION_KEY_FILE` 指定。
-
-### 在宿主机运行和测试
-
-在项目根目录仅启动容器中的数据依赖，并在宿主机构建管理台。
+在项目根目录仅启动容器中的数据依赖，并构建前端与 Pi Agent：
 
 ```sh
 docker compose up -d --wait postgres redis
-npm ci --prefix frontend
-npm run build --prefix frontend
+npm ci --prefix frontend && npm run build --prefix frontend
+npm ci --prefix assistant && npm run build --prefix assistant
 ```
 
-以下连接串对应 Compose 中的本地开发账号。Go 默认仅监听回环地址。
+启动全局统一 Pi Agent（需提供共享服务令牌与模型配置）：
+
+```sh
+export RULEHUB_PI_TOKEN='local-dev-token'
+export RULEHUB_PI_MODEL_URL='https://api.example.com/v1'
+export RULEHUB_PI_MODEL='your-model-id'
+export RULEHUB_PI_MODEL_API_KEY='your-api-key'
+npm start --prefix assistant
+```
+
+在另一终端启动 Go 后端（固定 LLM 规则润色未单独配置 `RULEHUB_POLISH_MODEL_*` 时自动复用 `RULEHUB_PI_MODEL_*`）：
 
 ```sh
 export RULEHUB_LOCAL_MODE=1
 export RULEHUB_DATABASE_URL='postgres://rulehub:rulehub-local@127.0.0.1:55432/rulehub?sslmode=disable'
 export RULEHUB_TICKET_DETAILS_URL='postgres://ticket_details_reader:ticket-details-local@127.0.0.1:55432/rulehub_ticket_details?sslmode=disable'
 export RULEHUB_TICKET_DAILY_URL='postgres://ticket_daily_reader:ticket-daily-local@127.0.0.1:55432/rulehub_ticket_daily?sslmode=disable'
+export RULEHUB_PI_URL='http://127.0.0.1:8091'
+export RULEHUB_PI_TOKEN='local-dev-token'
+export RULEHUB_INTERNAL_URL='http://127.0.0.1:8080'
 go run ./cmd/rulehub
 ```
 
-打开[本地管理台](http://127.0.0.1:8080)，登录后可使用预置的工单结果表配置分析单元。
-
-宿主机运行时可通过 `HAIER_IAM_CLIENT_SECRET_FILE` 指定仅当前用户可读的海尔 IAM 密钥文件，或注入 `HAIER_IAM_CLIENT_SECRET`。其余登录参数见[本地 Compose 部署](docs/deployment-guide.md#本地-compose-部署)。运行工单冒烟时，使用 `go run -tags rulehub_testlogin ./cmd/rulehub` 启动仅含合成数据的隔离实例，并省略海尔 IAM 配置。冒烟脚本每次创建带独立后缀的合成工单配置。
+运行核心测试与回归：
 
 ```sh
 go test ./...
+npm test --prefix assistant
+python3 -m unittest discover -s sdk
+python3 -m unittest scripts/test_check_freshness.py
 python3 scripts/smoke.py
-```
-
-使用 Go、Python 3 和本地 Docker 可运行五源端到端回归。
-
-```sh
 python3 scripts/smoke_five_sources.py
+python3 scripts/smoke_rule_plans.py
 ```
 
-脚本启动四种数据库和一个分页 HTTP 测试服务，在独立实例内发布同一个五章节主题，通过同一个调用方验证参数、权限与续页。容器使用固定镜像版本并在退出时自动清理。覆盖范围见[五源端到端回归](docs/test-plan.md#五源端到端回归)。
-
-统一参数的前端回归使用 Playwright、临时 Rule Hub 和 PostgreSQL。安装前端依赖及 Chromium 后，从仓库根目录运行。
+统一参数前端 E2E 回归：
 
 ```sh
 npm ci --prefix frontend
@@ -151,22 +105,6 @@ npm exec --prefix frontend -- playwright install chromium
 npm run test:e2e --prefix frontend
 ```
 
-测试通过页面配置并发布同一个分析单元，再调用发布版本。覆盖日期、时间戳、文本原值与按值映射、数字和布尔等价输入。[前端回归说明](docs/test-plan.md#统一参数前端发布回归)
-
-分析单元、分析主题、服务和调用方支持生命周期管理。删除分析单元、分析主题或服务前会检查仍有引用的对象。「平台管理」按当前工作区权限显示调用方、版本、成员和日志。成员页可邀请本地测试账号并维护权限，日志页可按请求 ID 查找调用或审计记录。平台管理员还可在「租户与账号」管理租户生命周期、补设管理员和启停账号。
-
-规则配置和分析主题通过各自的 Pi Agent 生成效果预览。[Pi Agent 配置](docs/deployment-guide.md#规则与分析任务使用的-pi-agent-服务)
-
 ## 本地 Oracle 经营分析样例
 
-使用新的平台 PostgreSQL 数据库启动，并省略 `RULEHUB_TICKET_DETAILS_URL` 和 `RULEHUB_TICKET_DAILY_URL`，首次登录会创建空白的本地项目。Oracle 数据库可通过回环连接登记结果表。连接表单的「数据库」填写 Oracle 服务名，使用与登录账号不同的只读业务模式时填写 Schema。
-
-在 Oracle PDB 中设置结果表所属的 `CURRENT_SCHEMA` 后运行 [样例 SQL](scripts/oracle-operations.sql)。脚本生成 2026-09-01 至 2026-11-28 的合成数据。每张表以 `ORGANIZATION_ID` 作为组织范围字段，样值为 `EAST`、`SOUTH`、`NORTH`、`WEST`。
-
-| 结果表 | 粒度与用途 |
-| --- | --- |
-| `OP_SALES_DETAIL_WIDE` | 日 × 组织 × 渠道 × 品类，包含订单数、退货、收入、成本、毛利和预算差额 |
-| `OP_DAILY_KPI_WIDE` | 日 × 组织 × 渠道，适合查看每日趋势 |
-| `OP_MONTHLY_TARGET_WIDE` | 月 × 组织 × 渠道，含覆盖天数和截至日期，适合比较预算达成率 |
-
-从「数据源」测试并保存只读 Oracle 连接，再登记结果表和给当前成员授权。可用 `ATTAINMENT_PCT < 90` 测试筛选，或用 `BUDGET_GAP < 0` 测试警示规则。预算差额与达成率等口径由 Pi 按规则配置和分析单元设计编写的加工脚本计算，与其他数据集走同一流程。
+使用新的平台 PostgreSQL 数据库启动并省略工单预置连接串时，首次登录创建空白本地项目。在 Oracle PDB 设置 `CURRENT_SCHEMA` 后运行 [样例 SQL](scripts/oracle-operations.sql) 生成 `OP_SALES_DETAIL_WIDE`、`OP_DAILY_KPI_WIDE` 和 `OP_MONTHLY_TARGET_WIDE` 三张合成表（按 `ORGANIZATION_ID` 隔离 `EAST`、`SOUTH`、`NORTH`、`WEST`）。登记结果表并授权后，可在规则配置与分析主题中通过统一 Pi Agent + MCP 确定性聚合完成经营分析与达标率结论生成。

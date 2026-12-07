@@ -385,7 +385,7 @@ func TestUnitPreviewSharesCanonicalInputWithOriginalParameter(t *testing.T) {
 		t.Fatalf("unit preview should apply the catalog default to both bindings: %+v, %v", result, err)
 	}
 	sample, err := server.collectEffectSample(rq, cfg, "", 10)
-	if err != nil || len(sample.Rows) != 1 || sample.Rows[0].SourceKey[0] != int64(1235) || sample.defaultsKey == "" {
+	if err != nil || len(sample.Rows) != 1 || sample.Rows[0].SourceKey[0] != int64(1235) {
 		t.Fatalf("rule effect sample should use the catalog default: %+v, %v", sample, err)
 	}
 }

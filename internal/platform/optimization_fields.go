@@ -8,6 +8,54 @@ import (
 	"rulehub/internal/engine"
 )
 
+// ruleFieldCandidate describes one projected column's spellings and sort-key metadata.
+type ruleFieldCandidate struct {
+	ID         string `json:"fieldId"`
+	Field      string `json:"field"`
+	Label      string `json:"label,omitempty"`
+	SourceName string `json:"sourceName,omitempty"`
+	Type       string `json:"type"`
+	SortKey    bool   `json:"sortKey,omitempty"`
+}
+
+// datasetFieldCandidates describes only the authorized projection of one dataset.
+func datasetFieldCandidates(table engine.Table, columns []engine.Column) []ruleFieldCandidate {
+	physical := map[string]string{}
+	for _, field := range table.Fields {
+		physical[field.ID] = field.ColumnName
+	}
+	fields := make([]ruleFieldCandidate, 0, len(columns))
+	for _, col := range columns {
+		f := ruleFieldCandidate{ID: col.FieldID, Field: col.Field, Type: col.Type, SortKey: slices.Contains(table.SortKeyFieldIDs, col.FieldID)}
+		if col.Label != col.Field {
+			f.Label = col.Label
+		}
+		if name := physical[col.FieldID]; name != col.Field && name != col.Label {
+			f.SourceName = name
+		}
+		fields = append(fields, f)
+	}
+	return fields
+}
+
+// ruleInputFields computes the intersection of usable and readable field grants.
+// A nil grant is unrestricted, while an explicit empty list grants no fields.
+func ruleInputFields(access grant) []string {
+	if access.Usable == nil {
+		return access.Readable
+	}
+	if access.Readable == nil {
+		return access.Usable
+	}
+	fields := make([]string, 0, len(access.Readable))
+	for _, id := range access.Readable {
+		if slices.Contains(access.Usable, id) {
+			fields = append(fields, id)
+		}
+	}
+	return fields
+}
+
 // Bounds that keep the polish input small. Polishing only needs the vocabulary
 // of each dataset, never its rows.
 const (

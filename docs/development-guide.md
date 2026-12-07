@@ -1,150 +1,75 @@
 # 技术开发文档
 
-本文约定首期实现顺序、持久化形状和执行边界。系统职责见[项目架构](project-architecture.md)，HTTP 与事件格式见[接口文档](api-contract.md)，前端交互见[产品设计](product-design.md)。首期业务源为 MySQL、Oracle、StarRocks 和 API。平台 PostgreSQL、可重置数据及 IAM 和模型替身组成开发基线，实际接入细节见[待决事项](product-requirements.md#待决事项)。
+本文约定 Rule Hub 的核心模块边界、持久化模型、统一结果表连接器、固定 LLM 规则润色、双域 `Skills + MCP + Service` 实现以及并发发布语义。系统全景见[项目架构](project-architecture.md)，HTTP 与 MCP 协议细节见[接口文档](api-contract.md)，前端交互见[产品设计](product-design.md)。
 
-## 实现顺序
+## 核心模块与分层职责
 
-| 阶段 | 开发结果 |
-| --- | --- |
-| 1. 工作空间与数据底座 | Go 服务入口与平台库迁移，管理端 IAM 替身、首登合成样例、对象授权和真实数据准入。准备两个可重置的只读工单数据源。React 可按契约并行开发页面与模拟响应 |
-| 2. 配置到服务发布 | 首先跑通工单场景、主题、预览、发布及令牌调用。MySQL 样表可用时优先接入，后续完成 Oracle、StarRocks 和 API 的相同契约。用工单验证跨源、跨租户、并发发布、令牌轮换、旧游标及撤权 |
-| 3. 助手 | 搭建 React → Go → Pi 的流、取消和工具回调，用模型替身验证建议、试跑和应用，再按目标环境配置接入对话与嵌入服务 |
-| 4. 验收与部署 | 同一构建运行 R1–R11，记录请求与结果。正式首期验收覆盖 MySQL、Oracle、StarRocks 和 API。按阶段确认真实端点和上线目标，完成迁移、数据初始化及恢复演练 |
-
-服务实现沿用架构中的模块边界。管理 HTTP、对外 HTTP、Pi 内部回调使用同一套租户上下文和业务模块。Go 的配置解析、校验与执行由共用模块提供。React 建立管理 API 类型和表单模型的映射，保留字段稳定标识，并用请求序号隔离迟到结果。Pi 注册固定工具，由 Go 按当前页面和权限分配本轮工具集合。
-
-Pi 服务通过 `@earendil-works/pi-agent-core` 驱动工具和流式事件，通过 `@earendil-works/pi-ai` 接入已获准的企业内网对话服务。实施时锁定兼容的依赖版本，按包的要求验证 Node.js 运行版本。对话与工具取消使用该运行版本支持的中止接口，并在 Go 侧关闭已失效的执行。
+| 分层 | 代码位置 | 职责 |
+| --- | --- | --- |
+| Go 系统能力底座 | `cmd/rulehub`、`internal/platform`、`internal/engine`、`internal/connectors` | 身份与会话、数据源与结果表连接器、字段/组织授权、分析单元样本预览、固定 LLM 规则润色（`rule_polisher.go`）、规则配置与主题发布事务、对外结论网关（限流/缓存/异步作业/审计） |
+| 双域 MCP Server | `internal/platform/`（`/internal/v1/mcp/rule-config`、`/internal/v1/mcp/analysis-topic`） | 签发短时 `Scoped Execution Token`，按 JSON-RPC 2.0 over HTTP 暴露确定性工具：`get_unit_context`、`query_dataset`、`submit_unit_conclusion` 与 `get_topic_context`、`get_unit_conclusions`、`submit_topic_conclusion` |
+| 双域标准 Skills | `skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
+| 全局统一 Pi Agent | `assistant/src/` | 单一 Node.js + TypeScript 服务，基于 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai` 暴露 `POST /internal/v1/agent/run`，内置 Skill Loader 与 MCP HTTP JSON-RPC 2.0 Client（无 QuickJS 沙箱或预编译脚本执行器） |
+| React 管理台 | `frontend/src/` | 资产管理、分析单元、规则配置（固定 LLM 润色 + 结构化单元结论预览）、分析主题（仅结论输出 + 主题结论预览）、版本与 API Key 管理（无工作区排错助手） |
+| 外部 SDK 与 MCP 适配器 | `sdk/rulehub.py`、`sdk/mcp_server.py` | 零第三方依赖的 Python 仅结论客户端，以及基于官方 MCP Python SDK 的只读 stdio 适配器 |
 
 ## 数据源、登记与授权
 
 | 记录 | 最小字段及约束 |
 | --- | --- |
-| 数据源 | `tenantId`、`sourceId`、`name`、`connectorType`、可信来源、连接配置、`credentialRef`、状态及最近测试记录。正式数据的连接目标由目录解析，平台预置合成样例使用受管连接。业务类型为 `mysql`、`oracle`、`starrocks`、`api`，`postgresql` 可用于本地合成样例 |
-| 结果表登记 | `tenantId`、`sourceId`、`tableId`、`kind`、登记状态、`metadataRevision`、`sortKeyFieldIds`、`organizationFieldId`。真实表关联目录 `datasetId`，数据库登记 `table` 或 `view`，API 登记 `apiResult` 及获准的 `resultMappingId`。共享结果表须使用目录核定的组织列 |
-| 字段登记 | `fieldId`、物理列名、类型、来源声明的可空性（仅记录，不构成约束）、`alias`、状态，可选经批准的同类型 `enum`。登记字段一律允许为空：读取时 `null` 或缺省的值一律读作空值，不因可空性拒绝数据或登记。`fieldId` 在租户内唯一且不复用，`alias` 在场景可用字段和派生字段内唯一。物理名由登记及连接器解析，管理端配置引用 `fieldId`，对外契约使用公开别名。枚举由数据字典登记，供获准身份配置和解释规则 |
-| 数据授权 | 以 `tenantId`、主体类型及 ID、`tableId` 定位，保存 `organizationIds`、可用于过滤和规则计算的 `usableFieldIds`、可返回结果的 `readableFieldIds`。主体为管理用户或外部服务身份。外部身份另须有对应服务及版本的调用授权 |
+| 数据源 | `tenantId`、`sourceId`、`name`、`connectorType`（`postgresql`/`mysql`/`oracle`/`starrocks`/`api`）、连接配置、加密凭据、状态及最近测试记录 |
+| 结果表登记 | `tenantId`、`sourceId`、`tableId`、`kind`、`metadataRevision`、`sortKeyFieldIds`、`organizationFieldId`。支持数据库表/视图及 HTTP API 自动识别或手动登记的结果映射 |
+| 字段登记 | `fieldId`、`columnName`、`type`、`alias`、`enum`、可选样本取值 `sampleValues`。所有登记字段在读取时均允许为空；管理端内部配置使用 `fieldId`，对外契约与结论证据使用业务别名 |
+| 数据授权 | 按 `tenantId`、主体（成员或服务账号）及 `tableId` 维护 `organizationIds`、`usableFieldIds`、`readableFieldIds`。实时权限检查在连接器查询、MCP 工具执行与执行结果重取时生效 |
 
-凭据由有权用户在数据源表单提供，Go 从环境配置的凭据保管设施取得凭据，平台库保存引用。数据库连接器使用只读账号，库表和列标识由登记解析，业务值参数化绑定。API 连接器使用批准的凭据引用和请求映射。源凭据轮换保留 `sourceId`。数据库、上游端点或结果表语义发生替换时新建对应登记。
+### 统一结果表连接器契约
 
-### 结果表连接器契约
+- 所有连接器（PostgreSQL、MySQL、StarRocks、Oracle、HTTP API）提供连接测试、目录浏览、字段元数据发现和按稳定排序键的授权行读取。
+- 物理列裁剪在校验完整表结构后执行，仅读取本次查询所需的展示列、规则/过滤列、组织列与排序键列，防止未授权字段泄漏并及时发现列漂移（返回 `409 CONFIGURATION_UNAVAILABLE`）。
+- 授权条件（`organizationIds` 与可计算/可读字段）始终与固定过滤条件、业务参数条件取交集。
 
-- 所有连接器提供连接探测、获准结果表目录、字段元数据和候选行读取。查询接收登记表、获准字段、组织范围、固定过滤、参数谓词和稳定排序键。数据库适配器使用各自的方言读取表或视图。业务关联和聚合由上游生成结果表。
-- 接入团队维护 `resultMappingId`，数据负责人确认请求目标、响应行路径、字段、行键和分页映射后纳入可信目录。租户管理员从已准入目录选择映射。仅已登记业务值可参与上游查询，按上游能力下推谓词。Go 有界处理的谓词须在逻辑规则及投影前生效。适配器须保证相同源数据下可按登记唯一键稳定重读和推进，无法验证时给出登记或发布诊断。
-- 各连接器以同一工单样例核对字段精度、空值、时间转换、授权谓词、等值比较和组合排序，避免源端与 Go 的判定不同。上游超时、返回结构不符、分页位置异常等走统一的源错误或配置错误。结果行、连接信息和上游令牌留在受控执行范围。
+## 固定 LLM 规则润色能力
 
-排序键使用 `sortKeyFieldIds` 声明的有序字段组，组合在登记关系内唯一且业务上稳定，按组合键升序继续读取；键字段允许为空，空值排在所有值之后。普通表登记校验列定义及唯一约束。视图由提供方证明同样的约束并在验收数据中验证，无法确认时阻止发布。用于授权和排序的内部字段由执行器读取，响应按可返回的字段投影。无表级授权时拒绝查询。登记了组织字段的表还须提供非空的 `organizationIds`，查询按该组织范围过滤；组织值为空的行不属于任何获准范围，直接跳过。只有已确认物理数据独立于其他租户的登记可省略 `organizationFieldId`，此时显式表级授权覆盖表内行。当前主体的授权条件始终与固定过滤和业务参数条件相交。
+- 实现位于 Go 后端（`internal/platform/rule_polisher.go`），直接调用 OpenAI 兼容 Chat Completions 接口（固定 `temperature=0`、严格 JSON Schema 结构化输出），不经过 Pi Agent。
+- **配置回退**：优先读取 `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`）；任一项未配置时自动回退至 `RULEHUB_PI_MODEL_*`，并兼容带或不带 `/v1` 后缀的基础地址。
+- **输入与校验**：仅向模型提交逻辑/样式规则草稿、适用数据集范围与登记字段字典（不含任何原始业务行或凭据）；结果经过 `validateRuleOptimization` 校验并输出 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes` 与 `validationNotes`。
+- **缓存**：通过校验的润色结果按编辑人、草稿指纹、数据集元数据与字段字典写入当日 Redis 缓存（`Asia/Shanghai` 23:59:59 到期）；原稿回退结果不入缓存。
 
-元数据刷新应保留能够确认的同一列的 `fieldId`。缺失或契约不兼容的列保持原标识并标为失效，新列单独登记。已发布配置依赖的别名和类型随快照固定。刷新时标出受影响的草稿及发布依赖，运行时发现依赖不兼容则返回 `CONFIGURATION_UNAVAILABLE`。当前权限检查按[项目架构](project-architecture.md#鉴权与数据隔离)执行。
+## 双域 MCP 工具与确定性计算
 
-### 真实数据准入与合成样例
+### 1. 短时 Scoped Execution Token
 
-| 记录 | 字段及约束 |
-| --- | --- |
-| 可信目录条目 | `datasetId` 指向固定连接目标及单个数据库结果表或 API `resultMappingId`，记录规范列名、组织列及排序键要求。部署维护目录，租户登记通过目录解析目标、对象及可选字段 |
-| 租户准入 | 以 `tenantId`、`datasetId` 唯一定位，保存 `organizationIds`、`usableColumnNames`、`readableColumnNames`、`approvalRef`、状态及批准、撤回元数据。由具 `tenant.manageDataAdmission` 的平台管理员按数据负责人核定范围写入，业务访问仍使用租户及表级授权 |
-| 合成样例 | 首登事务按租户初始化源表登记及本人样例权限。由平台来源标识样例，可使用隔离数据集，或通过租户专用组织范围隔离同一合成数据源。转正保留已有样例权利，真实源从独立准入记录取得范围 |
+Go 在发起规则配置效果预览、分析主题效果预览或对外结论查询前，先完成身份、权限、参数归一化与版本解析，然后签发短时单任务令牌 `executionToken`（绑定租户、操作者/调用方、有效表与组织授权、目标草稿或固定发布版本及归一化参数），并在任务结束或超时取消时立即失效。
 
-- 正式租户可直接填写业务地址并测试连接。通过可信目录按 `datasetId` 登记时，测试、创建和刷新均先验证数据集准入，再访问该条目绑定的数据源。目录和返回元数据按各已准入结果表过滤。真实表登记应绑定目录对象，组织列按目录要求校验，字段名称按适配器规范解析。前端传入的来源类别、物理表、API 目标或映射参数不能扩大该范围。
-- 成员或调用方授权从租户表登记的 `fieldId` 反查规范列名，对组织、可计算列和可返回列分别做子集检查。共享结果表须有非空获准组织范围。准入收窄与授予操作在同一准入记录上协调，同一事务裁剪既有表级授权。撤回清除关联表级授权。重新批准后重新分配，旧权限不自动恢复。
-- 预览、发布、规则公开、对外查数与续页依据当前 PostgreSQL 准入及授权状态执行。准入撤回或缺失时，依赖它的新请求在查询源数据前返回 `403`。目录和元数据缓存须复查准入。保留先前登记、草稿与快照的故障诊断位置。批准、收窄、撤回与授予分别审计。
+### 2. 规则配置域（`/internal/v1/mcp/rule-config`）
 
-### 场景和主题的对象授权
+- `get_unit_context`：返回单元名称、Markdown `designMarkdown`、润色后的逻辑/样式规则及字段提示、各数据集元数据（`id`、`datasetId`、`name`、`rowCount`、`partial`、`columns` 及有界 `sampleRows`）。
+- `query_dataset`：在 Go 侧对已授权数据行执行确定性筛选、分组（`groupBy`）、精确数值聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）和采样，每条明细行附 1-based `_row` 行号供证据引用。所有算术聚合均在 Go 内完成，禁止模型心算。
+- `submit_unit_conclusion`：校验 `{ title, sections, references: [{ dataset, row }], tones? }` 的行号边界与数字溯源。校验通过返回 `{ accepted: true, conclusion }`，否则返回 `{ accepted: false, errors, feedback }`（`isError: true`）引导 Pi Agent 修正重交。
 
-对象授权以 `tenantId`、对象类型、对象 ID 与 `userId` 唯一定位，`access` 取 `read` 或 `edit`。用同租户关系约束关联对象及成员。普通用户创建场景或主题时，在创建事务内写入自己的 `edit`。租户管理员管理本租户场景、主题及其授权。其他普通用户通过有效成员关系和显式授权访问。成员移除时清理其对象授权，停用期间有效访问被阻止。
+### 3. 分析主题域（`/internal/v1/mcp/analysis-topic`）
 
-`read` 用于配置、历史及获准的引用信息和助手解释。`edit` 包含读取、草稿编辑及恢复。预览同时核对编辑和执行数据权限，主题逐章核对场景的 `read` 与有效数据范围。列表、详情、比较、依赖和助手使用当前权限做过滤。授权撤回后，后续读取和写入重新校验，已发布快照仍按当前对象权限对管理端展示。对外执行使用调用方的服务版本授权和数据范围。[管理端接口](api-contract.md#管理端接口)
+- `get_topic_context`：返回主题名称、`topicDesign` 以及按章节排序的单元清单 `[{ id, sectionCode, title, design }]`。
+- `get_unit_conclusions`：并发检查各单元的当日 Redis 结论缓存；未命中时由 Go 为该单元签发独立的 `rule-config` 执行令牌并并发调度全局 Pi Agent（`skill="rule-configuration"`）生成单元结论。向主题层仅返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，严格屏蔽底层原始明细行。
+- `submit_topic_conclusion`：校验 `{ title, sections, references: [string], tones? }` 中的单元与证据 ID 合法性及样式 JSON Pointer 路径，通过后返回规范化主题结论。
 
-## 业务配置与持久化
+## 业务配置、字段类型与版本发布
 
-| 配置 | `config` 内的主要属性 |
-| --- | --- |
-| 场景 | `name`、`description`、有序的 `analysisNotes`（每项有 `title`、`description`）、`tags`、`dataScope`、`parameterBindings`、`derivedFields`、`columns`、`logicRules`、`styleRules` |
-| 主题 | `name`、`description`、有序的 `sections`，每项含唯一 `sectionCode`、`title`、`sceneCode`、`sceneVersion` |
-| 规则服务 | `name`、`description`、`scenes`（每项含 `sceneCode`、`sceneVersion`、`publicRuleIds`）、`parameters` |
-| 数据服务 | `name`、`description`、`topicCode`、`topicVersion`、`parameters`、`sections`（每项含 `sectionCode`、`publicFieldIds`） |
+### 字段类型与参数绑定
 
-场景的 `dataScope` 含 `tableId` 和可选的 `fixedFilter`。历史发布版本可能含 `businessTimeZone`，用于保留当时的日期边界。数据源由 `tableId` 查得。`columns` 每项含 `fieldId`、`label`、`visible`，可选 `format`，数组顺序即展示顺序。`derivedFields` 每项含 `fieldId`、`alias`、`type`、`default`，分类字段另含 `allowedValues`。每条规则含 `ruleId`、`name`、`enabled`、`order`、`condition` 和单个 `action`。同一类规则的 `ruleId` 和 `order` 唯一，规则 ID 在同一场景内唯一。条件和规则动作的内部字段属性统一为 `fieldId`。
-
-`ticket_list` 草稿的部分配置如下。`fld_priority` 来自表登记，`derived_urgency` 由场景声明。发布时允许公开的规则将两个 ID 转为 `priority` 和 `urgency`。
-
-```json
-{
-  "dataScope": {
-    "tableId": "tbl_ticket_list",
-    "fixedFilter": {"fieldId":"fld_is_test","operator":"eq","value":false}
-  },
-  "parameterBindings": [
-    {"name":"region","fieldId":"fld_region","operator":"eq","type":"string","required":true,"enum":["east","west"]},
-    {"name":"startDate","fieldId":"fld_created_at","operator":"gte","type":"date","required":true,"transform":"dateStartOfDay"},
-    {"name":"endDateExclusive","fieldId":"fld_created_at","operator":"lt","type":"date","required":true,"transform":"dateStartOfDay"}
-  ],
-  "derivedFields": [{"fieldId":"derived_urgency","alias":"urgency","type":"string","default":"normal"}],
-  "logicRules": [{
-    "ruleId": "logic_urgency", "name": "识别紧急工单", "enabled": true, "order": 1,
-    "condition": {"fieldId":"fld_priority","operator":"eq","value":"P1"},
-    "action": {"type":"setField","fieldId":"derived_urgency","value":"high"}
-  }]
-}
-```
-
-场景、主题、规则服务和数据服务各自在租户内有独立编码空间。主记录保存对象标识和当前发布指针，草稿保存递增 `draftRevision` 及其配置，发布版本保存对象内递增的 `version`、冻结配置、引用、操作者、时间、说明及可选 `restoredFromVersion`。版本的可用状态独立于快照内容。主题快照关联场景版本，服务快照关联场景或主题版本。关系型约束覆盖租户归属、编码、版本及引用。固定条件、规则、列配置等嵌套内容可存为 `jsonb`。各次写入由 Go 校验，同租户引用和关键唯一约束由数据库兜底。
-
-创建和保存草稿时校验结构、类型、当前用户权限和修订号。允许暂缺数据范围，或保留原草稿中获准编辑但需修复的引用，例如换表后失效的字段。随草稿返回可定位的问题。新绑定字段须属于所选表且当前获准使用。预览及发布使用严格校验，任何影响本次执行的未解决错误均阻止操作。保存已有业务对象的变更、发布与指针更新、IAM 首登初始化及对应审计按各自事务边界提交。发布幂等和历史恢复见[接口文档](api-contract.md#草稿发布与版本)。
-
-## 字段类型与条件
-
-| 类型 | JSON 形状 | 首期条件 |
+| 类型 | JSON 形状 | 支持比较与转换 |
 | --- | --- | --- |
-| `string` | 字符串，区分大小写，值保留空白 | `eq`、`in`、`isNull` |
-| `boolean` | `true` 或 `false` | `eq`、`in`、`isNull` |
-| `integer` | JSON 安全整数，范围为 ±9,007,199,254,740,991 | `eq`、`gt`、`gte`、`lt`、`lte`、`in`、`isNull` |
-| `decimal` | 十进制定点字符串，例如 `"12.50"`，按精确数值比较 | 同 `integer` |
-| `date` | 有效公历日期 `YYYY-MM-DD` | 同 `integer` |
-| `timestamp` | 带偏移的 RFC 3339 或常见本地日期时间，无偏移时按 `Asia/Shanghai` 解释，按时间点比较 | 同 `integer` |
-| `stringList` | 字符串数组，用于派生标签字段 | `isNull` |
+| `string` | 字符串（区分大小写） | `eq`、`in`、`notIn`、`isNull`；支持文本按值映射（`valueMap`） |
+| `boolean` | `true` / `false`（输入兼容 `1`/`0`） | `eq`、`in`、`isNull` |
+| `integer` | JSON 安全整数 | `eq`、`gt`、`gte`、`lt`、`lte`、`in`、`between`、`isNull` |
+| `decimal` | 十进制精确数值字符串 | 同 `integer` |
+| `date` | `YYYY-MM-DD` / `YYYYMMDD`（可自动适配源文本日期格式） | 同 `integer`，支持 `dateStartOfDay` 转换（按 `Asia/Shanghai` 零点） |
+| `timestamp` | RFC 3339、本地日期时间或 Unix 毫秒时间戳 | 同 `integer` |
 
-登记阶段确认物理类型能映射到约定类型。遇到超范围的整数或不兼容的数据值时报告配置不可用，避免静默舍入。条件节点为 `{"all":[...]}`、`{"any":[...]}` 或比较叶子。显式分组至少有一个子条件。比较叶子写 `{"fieldId":"fld_priority","operator":"in","value":["P1","P2"]}`。`in` 要求非空同类型数组，`isNull` 省略值。数据为 `null` 时仅匹配 `isNull`。连接器下推和 Go 行级执行使用相同的比较语义。
+### 确定性发布与版本语义
 
-逻辑阶段可以设置已声明派生字段、设置分类、追加去重标签及移除行。标签字段默认值为数组，分类默认值和赋值须在 `allowedValues` 中。所有派生默认值进入每一行，后续逻辑规则按顺序读取前序动作结果。样式阶段只能应用[接口文档](api-contract.md#读取场景规则)中的样式属性，可读取逻辑结果。逻辑、样式、列投影顺序及覆盖规则见[查询执行](#查询与规则执行)。
-
-## 参数声明、绑定与适用范围
-
-参数定义含 `name`、`type`、`required`，可选 `default`、`enum`、`min`、`max`。`min`、`max` 为包含端点的限制，适用于数值或时间类型。输入先补默认值，再校验必填、类型和限制。未知参数、显式 `null` 和失败的跨参数约束都返回字段级错误。工单示例的 `startDate < endDateExclusive` 在触发场景或主题查询前校验。游标比较使用规范化值，等价的默认补值或同一时间点产生相同的有效参数。
-
-场景中的参数绑定内联参数定义各属性，另含 `fieldId`、`operator` 和可选 `transform`。同名参数绑定在场景内唯一。绑定运算符使用字段支持的 `eq` 或大小比较。支持同类型标量绑定及 `dateStartOfDay` 转换，默认将日期转为 `Asia/Shanghai` 零点。日期区间采用左闭右开。固定过滤可写 `{"fieldId":"fld_region","operator":"eq","parameter":"region"}`，引用值来自同名参数在该字段上的绑定，供支持标量值的运算符使用。参数归一化后仍缺省时，其绑定谓词和引用它的固定条件叶子都跳过。逐层移除因此没有子条件的分组，包括 `any`。根节点被移除视为无固定条件。保留的条件仍按原组运算。绑定谓词、固定过滤、行级授权分别求值后以 `AND` 合并。
-
-服务发布时，可在规则服务的参数上用 `sceneCodes` 声明适用的场景，在数据服务的参数上用 `sectionCodes` 声明适用的章节。省略范围表示适用服务内全部目标，显式范围至少包含一个有效且无重复的目标。发布检查每个适用目标的绑定、输入类型、限制与可用字段，确认同名参数跨章的业务含义一致。服务声明的约束须落在各适用场景绑定允许的范围内，场景必填绑定须由必填或带默认值的适用服务声明覆盖。场景预览按场景绑定校验参数，主题预览从当前章节合并输入声明，同名参数声明冲突时指出章节。对外请求以服务声明决定有效值。若只查询一个章节，该请求仍按服务级参数声明校验，再将有效值传给适用章节。
-
-## 快照、权限和审计
-
-- `draftRevision`、发布指针、版本状态及实时授权以 PostgreSQL 为准。Redis 只保存可重建缓存及有时效的运行状态。缓存键、索引及执行上下文包含租户范围。
-- 已发布场景的字段和参数快照固定，运行时仍校验当前表、授权与字段状态。表级 `usableFieldIds` 和 `readableFieldIds` 只含已登记物理字段。派生字段在场景内授权计算，其依赖的源字段须获准用在规则中。返回派生值时，其直接和间接源字段还须获准读取，派生字段本身须在可见列内，数据服务还须将该字段列入章节的 `publicFieldIds`。工单示例中，`urgency` 的值依赖 `priority`。样式和命中详情需要核对条件与动作关联字段的可见性。
-- 外部规则发布时核对规则动作和条件引用的每个字段是否可公开，运行时按调用方当前授权复查。公开规则返回 `field` 别名，样式结果按可返回的列同步投影。
-- 审计记录包含 `requestId`、租户、操作者或调用身份、动作、对象和版本、结果及时间。请求日志可记录章节、耗时、行数和错误码。业务参数原值、连接凭据及原始模型上下文留在各自受控流程中。
-
-### 外部访问令牌
-
-- 签发表单按 30 天预填，要求提交显式 `expiresAt`。Go 以服务器签发时刻校验 `0 < expiresAt - issuedAt ≤ 90 × 24 小时`，统一按实际时间点计算。管理台对 7 天内到期的令牌提示安排轮换。每个外部系统及部署环境分别配置 `callerId`。
-- Go 使用密码学安全随机数生成至少 32 字节的随机值，将其编码为不透明访问令牌。平台库以唯一的 SHA-256 摘要查找令牌，记录 `tenantId`、`callerId`、`tokenId`、签发时间、到期时间和撤销时间，并校验令牌与调用方归属同一租户。由租户管理员签发或撤销，审计记录操作者、调用方及令牌 ID。明文随签发响应返回一次，日志和常规列表仅使用非敏感标识及状态。
-- 认证从平台库读取令牌有效期及撤销状态，再检查调用方、租户、服务版本和数据权限。签发、撤销及审计按相应事务提交。撤销提交后，之后开始的请求及续页按最新状态校验。
-- 轮换时签发同一调用方的新令牌，调用方完成替换及验证后撤销旧令牌。疑似泄漏立即撤销。游标以 `callerId` 作为身份约束，新令牌可在同一调用方当前授权下继续使用原有游标。令牌管理、响应及错误码见[接口文档](api-contract.md#成员邀请与调用授权)。
-
-## 查询与规则执行
-
-1. 依据管理会话或外部服务身份验证当前授权，解析草稿、发布版本或游标绑定版本。用同一执行器处理管理预览、助手试跑和对外查数。
-2. 规范化参数，解析已登记的字段、映射及排序键。取候选行时将行级数据授权、场景固定条件和业务参数相交。达到查询时限、扫描预算或候选行读尽时停止读取。
-3. 初始化派生字段，按 `order` 执行已启用的逻辑规则。命中 `dropRow` 后停止处理该行。多条规则赋值时最后一次命中生效，标签按追加顺序去重。
-4. 对保留行按顺序执行样式。样式条件可读取逻辑结果，同一目标、属性以最后一次命中为准。按配置顺序返回列，依据本次可见字段裁剪值、样式及命中详情。
-5. 主题按章节顺序组装。某章失败则返回整次错误及章节信息。正式查询按最后一条已处理的候选行推进游标。确认存在后续候选行时可返回空页和游标，已读尽则返回空游标。提前读到的下一条候选行不能推进当前游标。
-
-### 跨参数约束
-
-场景与服务配置可选 `parameterConstraints`，首期支持同类型可比较参数之间的严格小于关系。工单配置示例为 `{"parameterConstraints":[{"left":"startDate","operator":"lt","right":"endDateExclusive"}]}`。校验作用于补默认值后的归一值，任一值仍缺省时按该参数的必填规则处理。约束的参数、类型和适用目标在发布时核验；场景约束继续作用于对应章节，服务约束作用于全量请求。主题预览采用各章节有效约束，冲突应指明章节。符合业务区间的日期端点按各自的字段映射转换后再用于查询。
-
-## 写入与变更验证
-
-- 保存使用读取时的 `draftRevision`。服务端依据权威草稿检查实际变更和可写范围，响应中的脱敏缺省不能解释为删除。无法安全编辑完整草稿时，将该配置保持只读并拒绝整体替换。
-- 企业 IAM 验证管理端用户，Go 用已验证的签发方和稳定主体关联平台账号。外部请求由 Go 校验平台访问令牌并关联调用方。平台管理员权限与租户成员关系独立存储，每名成员在同一租户内仅有一个角色。有效能力由角色、当前对象和数据授权及资源状态计算。租户管理员可按权限发布内部版本，创建邀请及发布对外服务还须校验租户已转正。[管理端接口](api-contract.md#管理端接口)
-- 发布、下线、授权撤销及租户状态变更使用最新的权威记录。并发发布与下线在同一依赖上协调读写检查。发布仅使用已保存草稿，在事务内写入新快照、引用、指针、幂等记录和审计。失败保持前一次成功的状态。
-- 迁移按顺序编号，既有快照要能从当前代码读取。新增必填字段或更改枚举时，先定义历史读取、数据回填及新旧版本共存策略，再提交会启用新格式的写入路径。上线按[部署文档](deployment-guide.md)处理迁移和应用回退。
-- 页面助手每次回答前由 Go 校验当前用户对该对象及配置的读取权限，并核对已保存的草稿修订。快捷问题由 Go 直接回答。开放问题交给 Pi 时只提供问题与本页已授权的配置说明，Go 校验返回的说明标识并生成答复。相关边界及可复现测试见[项目架构](project-architecture.md#页面助手与分析单元搜索)和[测试文档](test-plan.md)。
+- **分析单元发布版本**：校验数据范围、结果表、字段与参数绑定后，在事务内递增版本号并冻结快照。
+- **规则配置发布版本**：不再编译或试跑 JS 加工脚本。发布时确定性校验已绑定的分析单元发布版本、数据集范围及已启用的规则结构，并冻结单元引用与已确认的润色规则快照。若当前 `ruleOptimization` 存在未解决的 `conflicts`，返回 HTTP 422 `RULE_OPTIMIZATION_CONFLICTS` 阻断发布；若缺少任何已启用的逻辑/样式规则，返回 HTTP 422 `INVALID_CONFIGURATION`。
+- **分析主题发布版本**：校验各章节引用的规则配置或分析单元版本、统一检索参数与跨参数约束，仅允许输出类型为结论（`outputs: { conclusions: true }`；历史数据库记录中的旧字段静默兼容反序列化）。
+- **并发与幂等**：所有保存携带 `draftRevision` 做乐观锁控制；所有发布携带 `expectedCurrentVersion` 与 `Idempotency-Key` 保证并发重试幂等；历史版本可恢复为新草稿后递增发布新版本，不影响已固定引用旧版本的下游主题或 API 订阅。
+- **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额、当日缓存与执行归档逻辑，重取 `executionId` 时实时复查当前凭据与表级数据授权。

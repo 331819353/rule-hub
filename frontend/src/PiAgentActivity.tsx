@@ -40,9 +40,10 @@ export function PiAgentActivity({ pages, running, task }: { pages: PiActivity[];
     const element = list.current
     if (element && following.current) element.scrollTop = element.scrollHeight
   }, [pages.length, latest?.message])
-  return <section className="rule-polish-activity" aria-label={'Pi Agent ' + task + '工作日志'}>
+  const title = task === '润色' ? '规则润色进度' : 'Pi Agent 工作日志'
+  return <section className="rule-polish-activity" aria-label={task === '润色' ? '规则润色进度' : 'Pi Agent 效果预览工作日志'}>
     <div className="inline-heading">
-      <strong>{running && <ProgressSpinner />}Pi Agent 工作日志</strong>
+      <strong>{running && <ProgressSpinner />}{title}</strong>
       {pages.length > 0 && <span className="muted">{pages.length} 条</span>}
     </div>
     {pages.length ? <ol ref={list} className="rule-polish-log" aria-live="polite"
@@ -52,7 +53,7 @@ export function PiAgentActivity({ pages, running, task }: { pages: PiActivity[];
       }}>
       {pages.map((entry, index) => <li key={index} data-stage={entry.stage}>
         {entry.timestamp && <time dateTime={entry.timestamp}>{logTime.format(new Date(entry.timestamp))}</time>}
-        <span>{entry.message || `Pi Agent · ${entry.stage}`}</span>
+        <span>{entry.message || `${title} · ${entry.stage}`}</span>
       </li>)}
     </ol> : <p className="rule-polish-log muted" role="status">{'等待' + task + '服务响应…'}</p>}
   </section>

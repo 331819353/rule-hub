@@ -21,10 +21,10 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 		wantCode     string
 		wantFeedback string
 	}{
-		{"validation exhausted", 502, `{"error":"model_output_invalid"}`, 0, 2, "", "optimization_scope"},
+		{"validation exhausted", 502, `{"error":"model_output_invalid"}`, 0, 2, "", "retry_validation"},
 		{"rate limited", 429, `{}`, 0, 2, "", ""},
-		{"invalid response", 200, `{"first":"invalid","unknown":1}`, 0, 2, "", "optimization_scope"},
-		{"platform validation feedback", 200, `{"first":"invalid"}`, 0, 2, "", "optimization_scope"},
+		{"invalid response", 200, `not-json`, 0, 2, "", "retry_validation"},
+		{"platform validation feedback", 200, `{"first":"invalid"}`, 0, 2, "", "retry_validation"},
 		{"service credentials rejected", 403, `{}`, 0, 1, "PI_PROTOCOL_ERROR", ""},
 		{"model provider rejected request", 502, `{"error":"model_provider_rejected"}`, 0, 1, "PI_PROTOCOL_ERROR", ""},
 		{"model not configured", 503, `{"error":"model_not_configured"}`, 0, 1, "PI_NOT_CONFIGURED", ""},
@@ -63,7 +63,7 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 				defer cancel()
 			}
 			var output struct{ First, Final string }
-			err := s.piAgent.run(ctx, "optimize", body{}, &output, func() error {
+			err := s.piAgent.runSkill(ctx, unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &output, func() error {
 				if output.First == "invalid" {
 					return invalidPiOutput()
 				}

@@ -153,17 +153,15 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   const publish = (path: string, draftRevision: number) => post(admin + path + '/publish', {
     draftRevision, expectedCurrentVersion: null, changeNote: '可控参数契约回归' }, 200)
   const scene = await publish('/scenes/' + code, saved.draftRevision)
-  const topic = await post(admin + '/topics', { config: { name: '可控参数接口文档', sections: [
-    { sectionCode: 'main', title: '参数回显', sceneCode: code, sceneVersion: scene.currentVersion },
-  ] } })
+  const topic = await post(admin + '/topics', { config: { name: '可控参数接口文档',
+    outputs: { conclusions: true },
+    sections: [
+      { sectionCode: 'main', title: '参数回显', sceneCode: code, sceneVersion: scene.currentVersion },
+    ] } })
   await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=outputs')
   const preview = page.getByRole('form', { name: '预览检索条件' })
   for (const name of ['year', 'subject', 'quarter']) await expect(preview.locator('[name="' + name + '"]')).toBeVisible()
-  const released = await publish('/topics/' + topic.code, topic.draftRevision)
-  const service = await post(admin + '/data-services', { code: 'joined_input_data', config: { name: '可控参数查询', topicCode: topic.code,
-    topicVersion: released.currentVersion, useTopicParameters: true,
-    sections: [{ sectionCode: 'main', publicFieldIds: fields.map((field: { fieldId: string }) => field.fieldId) }] } })
-  await publish('/data-services/' + service.code, service.draftRevision)
+  await publish('/topics/' + topic.code, topic.draftRevision)
   await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=api-document')
   const parameters = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '必填' }) })
   await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
@@ -174,20 +172,14 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await page.getByRole('button', { name: '生成分享链接' }).click()
   await page.goto(await page.getByRole('textbox', { name: '分享链接' }).inputValue())
   await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
-  const { apiKey } = await post('/api/v1/admin/api-keys', { name: '可控参数回归', topics: [{ scope: contentScope, code: topic.code }] })
+  const { apiKey } = await post('/api/v1/admin/api-keys', { name: '可控参数回归', topics: [{ scope: contentScope, code: topic.code, outputTypes: ['conclusions'] }] })
   const auth = { 'X-API-Key': apiKey }
   const root = '/api/v1/topics/' + topic.code
-  const contract = await (await page.request.get(root + '/data/parameters', { headers: auth })).json()
+  const contract = await (await page.request.get(root + '/conclusions/parameters', { headers: auth })).json()
   expect(contract.parameters.map((p: { name: string }) => p.name)).toEqual(['year', 'subject', 'quarter'])
   const spec = await (await page.request.get(root + '/openapi.json', { headers: auth })).json()
-  const schema = spec.paths[root + '/data'].post.requestBody.content['application/json'].schema.properties.params
+  const schema = spec.paths[root + '/conclusions'].post.requestBody.content['application/json'].schema.properties.params
   expect(schema.properties.subject).toMatchObject({ title: '科目', description: '科目查询条件' })
-  for (const [params, expected] of [[{ quarter: 3, subject: '销售', year: 2026 }, '2026,销售,3'],
-    [{ quarter: 3, year: 2026 }, '2026,3'], [{}, 'default']] as const) {
-    const response = await page.request.post(root + '/data', { headers: auth, data: { params } })
-    expect(response.status(), await response.text()).toBe(200)
-    expect((await response.json()).sections[0].rows[0].data.received).toBe(expected)
-  }
 })
 
 function dataset(page: Page, name: string | RegExp) {

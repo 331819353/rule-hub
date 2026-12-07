@@ -1,6 +1,36 @@
 package platform
 
-// topicConclusionEvidence is one processed record a conclusion cites.
+import "strings"
+
+// conclusionPart is one styled run of conclusion text. Text remains available
+// for plain-text consumers; rich clients render the tone.
+type conclusionPart struct {
+	Text       string `json:"text"`
+	Tone       string `json:"tone,omitempty"`
+	EvidenceID string `json:"evidenceId,omitempty"`
+	Field      string `json:"field,omitempty"`
+}
+
+// partsText joins the plain text of styled runs.
+func partsText(parts []conclusionPart) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+// hasStyledText reports whether any run carries a tone.
+func hasStyledText(parts []conclusionPart) bool {
+	for _, p := range parts {
+		if p.Tone != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// topicConclusionEvidence is one verified record a conclusion cites.
 type topicConclusionEvidence struct {
 	ID               string            `json:"id"`
 	DatasetID        string            `json:"datasetId,omitempty"`

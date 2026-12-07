@@ -14,10 +14,10 @@ from rulehub import RuleHub, RuleHubError, Topic
 
 Code = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Version = Annotated[int, Field(gt=0)]
-Output = Literal["rules", "conclusions"]
+Output = Literal["conclusions"]
 
 client = RuleHub(os.environ["RULEHUB_URL"], os.environ["RULEHUB_API_KEY"], max_response_bytes=256 * 1024)
-server = MCPServer("rule-hub", instructions="Discover topics first and pass the advertised output-specific service version. "
+server = MCPServer("rule-hub", instructions="Discover topics first and pass the advertised conclusions service version. "
                    "Each response is limited to 256 KiB. Narrow the request if it exceeds that size.", log_level="WARNING")
 readonly = ToolAnnotations(read_only_hint=True)
 
@@ -36,36 +36,18 @@ def read_tool(function):
 
 @read_tool
 def discover_topics() -> dict[str, Any]:
-    """List authorized topics, available outputs and their service versions."""
+    """List authorized topics and their conclusions service versions."""
     return {"items": client.topics()}
 
 
 @read_tool
 def get_contract(topic_code: Code, output: Output, service_version: Version) -> dict[str, Any]:
-    """Get the OpenAPI contract at the selected version, including query parameter schemas."""
+    """Get the conclusions OpenAPI contract at the selected version, including query parameter schemas."""
     return Topic(client, topic_code, {output: service_version}).openapi(output)
 
 
 @read_tool
-def list_rules(topic_code: Code, service_version: Version,
-               limit: Annotated[int, Field(ge=1, le=100)] = 20, cursor: str | None = None) -> dict[str, Any]:
-    """List a page of authorized rule units. Continue using the returned nextCursor and the same limit."""
-    topic = Topic(client, topic_code, {"rules": service_version})
-    options = {"limit": limit}
-    if cursor:
-        options["cursor"] = cursor
-    return topic.rules(**options)
-
-
-@read_tool
-def read_rule(topic_code: Code, service_version: Version, scene_code: Code, dataset_id: str | None = None) -> dict[str, Any]:
-    """Read one rule unit and its published execution contract for an optional dataset."""
-    topic = Topic(client, topic_code, {"rules": service_version})
-    return topic.rule(scene_code, **({"datasetId": dataset_id} if dataset_id else {}))
-
-
-@read_tool
-def query_output(topic_code: Code, output: Literal["conclusions"], service_version: Version,
+def query_output(topic_code: Code, output: Output, service_version: Version,
                  params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None) -> dict[str, Any]:
     """Read conclusions for the supplied search parameters and optional dataset or section."""
     topic = Topic(client, topic_code, {output: service_version})
@@ -75,6 +57,7 @@ def query_output(topic_code: Code, output: Literal["conclusions"], service_versi
     if dataset_id:
         selection["datasetId"] = dataset_id
     return topic.query(output, params, **selection)
+
 
 @read_tool
 def get_execution(topic_code: Code, execution_id: Code) -> dict[str, Any]:

@@ -219,7 +219,7 @@
   background: var(--surface);
   overflow-wrap: anywhere;
 }
-.topic-conclusion-unit, .rule-preview-html { line-height: 1.72; }
+.topic-conclusion-unit { line-height: 1.72; }
 .topic-conclusion-unit h4 { margin: 0; font: var(--weight-medium) var(--font-subheading)/var(--line-heading) var(--font-family); }
 .topic-conclusion-unit table :is(th, td):not(.numeric) { white-space: normal; overflow-wrap: anywhere; min-width: min(7rem, 30vw); }
 .preview-data-table td.numeric { white-space: nowrap; overflow-wrap: normal; }

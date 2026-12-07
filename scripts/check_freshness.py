@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an authorized business watermark in a pinned Rule Hub output (macOS/Linux, Python 3.9+)."""
+"""Check an authorized business watermark in a pinned Rule Hub conclusions output (macOS/Linux, Python 3.9+)."""
 
 import ipaddress
 import json
@@ -31,25 +31,22 @@ def config_file(path):
         raise ValueError
     cfg = json.loads(raw)
     allowed = {"topicCode", "output", "serviceVersion", "watermarkPath", "aggregation", "maxAgeSeconds",
-               "params", "sceneCode", "sectionCode", "datasetId"}
+               "params", "sectionCode", "datasetId"}
     if not isinstance(cfg, dict) or cfg.keys() - allowed:
         raise ValueError
-    for name in ("topicCode", "sceneCode", "sectionCode"):
+    for name in ("topicCode", "sectionCode"):
         if name == "topicCode" or name in cfg:
             if not isinstance(cfg.get(name), str) or not CODE.fullmatch(cfg[name]):
                 raise ValueError
     if "datasetId" in cfg and (not isinstance(cfg["datasetId"], str) or not cfg["datasetId"].strip()):
         raise ValueError
-    if (cfg.get("output") not in ("rules", "data", "conclusions")
+    if (cfg.get("output") != "conclusions"
             or cfg.get("aggregation") not in ("oldest", "latest")
             or type(cfg.get("serviceVersion")) is not int or cfg["serviceVersion"] < 1
             or type(cfg.get("maxAgeSeconds")) is not int or cfg["maxAgeSeconds"] < 0
             or not isinstance(cfg.get("params", {}), dict)):
         raise ValueError
-    if cfg["output"] == "rules":
-        if "sectionCode" in cfg or (cfg.get("params") or "datasetId" in cfg) and "sceneCode" not in cfg:
-            raise ValueError
-    elif "sceneCode" in cfg or "datasetId" in cfg and "sectionCode" not in cfg:
+    if "datasetId" in cfg and "sectionCode" not in cfg:
         raise ValueError
     path = cfg.get("watermarkPath")
     if (not isinstance(path, str) or not path.startswith("/") or len(path) > 1024
@@ -70,15 +67,9 @@ def client_from_env():
 
 
 def fetch(client, cfg):
-    output = cfg["output"]
-    topic = Topic(client, cfg["topicCode"], {output: cfg["serviceVersion"]})
-    if output == "rules":
-        if "sceneCode" in cfg:
-            selection = {"datasetId": cfg["datasetId"]} if "datasetId" in cfg else {}
-            return topic.rule(cfg["sceneCode"], params=cfg.get("params", {}), **selection)
-        return topic.rules()
+    topic = Topic(client, cfg["topicCode"], {"conclusions": cfg["serviceVersion"]})
     selection = {k: cfg[k] for k in ("sectionCode", "datasetId") if k in cfg}
-    return topic.query(output, cfg.get("params", {}), **selection)
+    return topic.query("conclusions", cfg.get("params", {}), **selection)
 
 
 def watermarks(payload, path):

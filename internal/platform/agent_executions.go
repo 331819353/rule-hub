@@ -83,16 +83,10 @@ func (s *Server) dataGrantScope(t *tenantState, grants map[string]grant) string 
 }
 
 func outputServiceKind(operation string) string {
-	switch strings.SplitN(operation, "/", 2)[0] {
-	case "rules":
-		return "rule-services"
-	case "data":
-		return "data-services"
-	case "conclusions":
+	if strings.SplitN(operation, "/", 2)[0] == "conclusions" {
 		return "conclusion-services"
-	default:
-		return ""
 	}
+	return ""
 }
 
 func (s *Server) recordAgentResult(rq *request, key, topic, operation, code string, v *version, c *caller, result body) error {
@@ -174,8 +168,8 @@ func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDige
 	if err != nil {
 		return nil, err
 	}
-	// Existing execution records remain stored while data output is unavailable.
-	if kind == "data-services" {
+	// Existing execution records remain stored while legacy data/rule outputs are unavailable.
+	if kind != "conclusion-services" {
 		return nil, missing()
 	}
 	rq.tx = tx

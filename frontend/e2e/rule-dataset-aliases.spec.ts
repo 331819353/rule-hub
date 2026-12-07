@@ -102,7 +102,7 @@ test('发布规则前核验单元草稿修订并固定通过校验的版本', as
     const saved = await request('PUT', rules + '/draft', { draftRevision: 0, config: { analysisUnitUseDraft: true } })
     const revision = { draftRevision: saved.draftRevision }
     const first = { ...revision, expectedCurrentVersion: null }
-    for (const [action, payload] of [['execution-plan', {}], ['validate', revision], ['publish', first]] as const) {
+    for (const [action, payload] of [['validate', revision], ['publish', first]] as const) {
       const error = await request('POST', rules + '/' + action, payload, 422)
       expect(error.details).toMatchObject({ reason: 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED', analysisUnitDraftRevision: unit.draftRevision })
     }
