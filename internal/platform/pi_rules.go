@@ -36,11 +36,6 @@ const datasetProcessingBudget = 5 * time.Minute
 // window cut them off mid-work and delivered an empty card instead.
 const piTopicReportBudget = 180 * time.Second
 
-// piDelegatedReportBudget is one attempt of a conclusion written with dataset
-// sub-agents: their parallel analysis runs before the writer's own work, so it
-// keeps a wider window than one dataset's report.
-const piDelegatedReportBudget = 240 * time.Second
-
 // conclusionServiceBudget bounds one published conclusion call: every dataset is
 // processed first and the report is written afterwards, inside one request.
 const conclusionServiceBudget = 8 * time.Minute
@@ -162,7 +157,7 @@ func (client *piAgentClient) runWithActivity(ctx context.Context, operation stri
 	}
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
-	const attempts = 2
+	attempts := piAttempts(operation)
 	feedback, _ := ctx.Value(piRetryFeedbackKey{}).(string)
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && activity != nil {
@@ -257,20 +252,37 @@ func piValidationFeedback(operation string, err error) string {
 	case "topic-synthesis":
 		return "topic_synthesis"
 	case "processed-conclusion":
+		if failure.Code == "PI_EMPTY_RESULT" {
+			return "report_empty"
+		}
 		return "processed_evidence"
 	default:
 		return ""
 	}
 }
 
-// piOperationBudget is the time one Pi attempt may take. Drafting, repairing
-// evidence references and reviewing a report need the longer budget. It is a
-// variable so tests can shorten it.
+// piOperationBudget is the time one Pi attempt may take. A dataset preview
+// drafts a card from up to 50 sample rows under every scoped rule, which is the
+// same work as writing a conclusion: measured runs need more than a minute with
+// real rules, so the short call budget cut them off before they delivered.
 var piOperationBudget = func(operation string) time.Duration {
-	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "generate-analysis", "repair-analysis", "processed-conclusion"}, operation) {
+	if slices.Contains([]string{"optimize", "bind-data-rules", "topic-synthesis", "preview", "topic-preview",
+		"generate-analysis", "repair-analysis", "processed-conclusion", "execute-analysis"}, operation) {
 		return piTopicReportBudget
 	}
 	return piCallBudget
+}
+
+// piAttempts is how many times one operation may ask the model. Writing a
+// conclusion keeps asking until the model delivers something usable; the
+// request deadline still decides whether a retry can start. A dataset preview
+// retries once, because three full attempts outlast one preview's budget.
+func piAttempts(operation string) int {
+	switch operation {
+	case "processed-conclusion", "topic-synthesis":
+		return 3
+	}
+	return 2
 }
 
 // waitPiRetry pauses before a retry. It refuses when the request has been

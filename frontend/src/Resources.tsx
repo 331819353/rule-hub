@@ -605,7 +605,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     if (!attempt.current || JSON.stringify(attempt.current.body) !== JSON.stringify(body)) {
       attempt.current = { key: crypto.randomUUID(), body }
     }
-    const result = await admin<{ currentVersion: number | null; version: number; capabilityGaps?: RuleDiagnostic[] }>(path + '/publish', {
+    const result = await admin<{ currentVersion: number | null; version: number; capabilityGaps?: RuleDiagnostic[]; notices?: { name?: string; code: string; version: number; warning?: string }[] }>(path + '/publish', {
       method: 'POST', csrf, key: attempt.current.key, body,
     })
     setSaved(previous => ({ ...previous, currentVersion: result.currentVersion, issues: [] }))
@@ -615,7 +615,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     publishDialog.current?.close()
     diagnosticsRequest.current?.abort()
     setPublishedDiagnostics(result.capabilityGaps)
-    setFeedback('已发布 v' + result.version + (body.expectedAnalysisUnitVersion ? '，绑定分析单元 v' + body.expectedAnalysisUnitVersion : '') + '。')
+    setFeedback('已发布 v' + result.version + (body.expectedAnalysisUnitVersion ? '，绑定分析单元 v' + body.expectedAnalysisUnitVersion : '') + '。' +
+      (result.notices?.length ? `有 ${result.notices.length} 个自动跟随的下游版本需要修复或重新发布才能继续使用：${result.notices.map(item => `${item.name || item.code} · v${item.version}`).join('、')}。` : ''))
     previewVersions.reload()
   }
 
@@ -800,11 +801,11 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
             if (next.draftRevision !== saved.draftRevision) setLatest(next)
           }
         }}
-        onSwitched={({ resource, affected, draftBackedUp }) => {
+        onSwitched={({ resource, affected, draftBackedUp, notices }) => {
           updateResource(resource)
           setErrors(new Set())
           setError(undefined)
-          setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}`)
+          setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}${notices?.length ? `其中 ${notices.length} 个下游版本需要修复或重新发布才能继续使用。` : ''}`)
           previewVersions.reload()
         }} />}
       {exists && type === 'scenes' && !ruleConfiguration && permitted(capabilities, 'scene.create') &&

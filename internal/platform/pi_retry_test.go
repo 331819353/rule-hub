@@ -80,21 +80,9 @@ func TestRequestDeadlineBoundsContext(t *testing.T) {
 	}
 }
 
-// Sub-agents are offered only for several datasets with time for the longer attempt.
-func TestDelegateConclusionNeedsDatasetsAndTime(t *testing.T) {
-	if delegateConclusion(t.Context(), 1) || !delegateConclusion(t.Context(), 2) {
-		t.Fatal("delegation must depend on the dataset count")
-	}
-	short, cancel := context.WithTimeout(t.Context(), piDelegatedReportBudget-time.Second)
-	defer cancel()
-	long, cancelLong := context.WithTimeout(t.Context(), piDelegatedReportBudget+time.Second)
-	defer cancelLong()
-	if delegateConclusion(short, 3) || !delegateConclusion(long, 3) {
-		t.Fatal("delegation must fit the request deadline")
-	}
-}
-
-// A delegated conclusion runs with its longer attempt budget.
+// An operation may tighten its own attempt budget through the request context.
+// The conclusion writer no longer does: dataset sub-agents measured slower than
+// writing alone, so the whole conclusion runs inside the topic report budget.
 func TestPiBudgetOverrideExtendsAttempt(t *testing.T) {
 	shortPiBudget(t, 100*time.Millisecond)
 	var calls atomic.Int32

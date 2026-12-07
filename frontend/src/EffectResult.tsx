@@ -79,6 +79,10 @@ type UnitConclusionResponse = {
   unitConclusion: TopicConclusionReport | null
   fallback?: PreviewFallback & { message?: string }
   datasets?: DatasetOutcome[]
+  // Set when the datasets were processed but the conclusion could not be
+  // written. The processed data is still returned with this reason.
+  conclusionError?: string
+  conclusionCode?: string
 }
 type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
 
@@ -148,6 +152,10 @@ export function RuleEffectResults({ path, csrf, input, datasets }: {
       {!conclusion ? <Loading label="正在并行加工各数据集并汇总结论" />
         : 'error' in conclusion ? <PreviewProcessingNotice error={conclusion.error} fallback="综合结论暂未生成。" />
         : conclusion.data.unitConclusion ? <TopicConclusion report={conclusion.data.unitConclusion} label="综合结论" />
+        : conclusion.data.conclusionError ? <Guidance tone="warning">
+            <p role="status">各数据集已加工完成，综合结论本次未能生成。</p>
+            <p>原因：{conclusion.data.conclusionError}</p>
+          </Guidance>
         : <Empty>{conclusion.data.fallback?.message || '本次加工结果没有符合规则的结论。'}</Empty>}
     </section>}
     {issues.length > 0 && <section aria-label="数据集问题">

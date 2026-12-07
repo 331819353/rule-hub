@@ -331,11 +331,11 @@ X-CSRF-Token: <session-token>
 | `DELETE /{resource}/{code}` | 租户管理员删除场景、主题或服务。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT`。已删除对象不出现在管理列表，原编码保留以防版本引用指向其他对象 |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。比较后整体保存，返回新 `draftRevision` 和配置诊断 |
 | `POST /{resource}/{code}/validate` | `{draftRevision,config?}`。对保存草稿或当前编辑内容执行发布前配置校验，成功返回 `{issues,dependencies}`，规则配置另返回 `executionPlan.datasets`。存在配置或编译阻塞时返回 `422` 和诊断 |
-| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。`changeNote` 为可选的版本变更说明。成功返回新版本及更新后的 `currentVersion`，规则配置另返回本次记录的 `capabilityGaps` |
+| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。`changeNote` 为可选的版本变更说明。成功返回新版本及更新后的 `currentVersion`，规则配置另返回本次记录的 `capabilityGaps`。自动跟随的下游版本若在目标版本下需要修复或重新发布，响应另带 `notices:[{kind,code,name,version,warning}]`；下游引用从不阻断发布 |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照。含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`，各可取正整数版本号或 `draft`，草稿比较响应带对应 `draftRevision`。返回结构化增删改、顺序变化和引用影响 |
-| `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged`、跟随影响 `affected` 和兼容性状态 `blocked` |
-| `POST /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | `{expectedCurrentVersion,expectedDraftRevision}`。事务内校验引用、备份已有草稿改动、更新发布指针并从目标版本重置本对象草稿。返回 `{resource,affected,draftBackedUp}`。跟随引用随当前版本生效，下游草稿独立。版本或草稿冲突返回 409，兼容性冲突码为 `FOLLOWING_DEPENDENCY_CONFLICT` |
+| `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged` 和跟随影响 `affected`。`affected[].warning` 说明该下游版本在切换后需要修复或重新发布；下游引用从不阻断切换，`blocked` 只反映目标版本自身的问题 |
+| `POST /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | `{expectedCurrentVersion,expectedDraftRevision}`。事务内校验引用、备份已有草稿改动、更新发布指针并从目标版本重置本对象草稿。返回 `{resource,affected,draftBackedUp,notices?}`。跟随引用随当前版本生效，下游草稿独立。版本或草稿冲突返回 409；下游引用不兼容只会出现在 `notices` 中，不阻断切换 |
 | `GET /{scenes,rule-configurations,topics}/{code}/draft-backups`、`GET /{scenes,rule-configurations,topics}/{code}/draft-backups/{id}` | 有编辑权限时返回草稿备份列表或单份备份，单份附原配置 |
 | `GET /release-state` | 返回工作区发布变更修订号，用于刷新页面显示的实际引用版本 |
 | `POST /{resource}/{code}/versions/{version}/restore` | `{draftRevision,apply}`。`apply=false` 读取恢复候选和诊断，现有草稿保留。`apply=true` 时按原修订比较后写入恢复草稿，记录 `restoredFromVersion`，失效依赖可在草稿中修复 |

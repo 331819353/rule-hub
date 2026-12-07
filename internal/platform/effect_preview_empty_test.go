@@ -2,8 +2,9 @@ package platform
 
 import "testing"
 
-// A rendering the author cannot read must be reported, not stored as a card.
-func TestEmptyRenderingIsAFailure(t *testing.T) {
+// A rendering without text, cited rows or notes is detected, so the platform
+// asks the writer instead of showing the author a blank panel.
+func TestEmptyRenderingIsDetected(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		preview *ruleAgentPreview
@@ -23,9 +24,9 @@ func TestEmptyRenderingIsAFailure(t *testing.T) {
 	}
 }
 
-// The empty result is retryable and tells the model what was wrong, so one more
-// attempt can still produce a usable card.
-func TestEmptyRenderingIsReportedAndRetryable(t *testing.T) {
+// The platform never writes the conclusion itself: an empty model answer is
+// retried with feedback, then reported.
+func TestEmptyModelAnswerIsRetriedThenReported(t *testing.T) {
 	err := emptyPiResult()
 	p := asProblem(err)
 	if p.Code != "PI_EMPTY_RESULT" || p.Status != 502 || p.Message == "" {
@@ -34,7 +35,37 @@ func TestEmptyRenderingIsReportedAndRetryable(t *testing.T) {
 	if p.Details["responsibility"] != "platform" || !datasetProcessingFailure(err) || !retryableDatasetFailure(err) {
 		t.Fatalf("an empty result must fail only its dataset and be retried: %+v", p)
 	}
+	if recoverablePiFailure(err) {
+		t.Fatalf("an empty model answer must be reported, not replaced by a fallback: %+v", p)
+	}
 	if got := piValidationFeedback("preview", err); got != "preview_contract" {
 		t.Fatalf("retry feedback = %q, want preview_contract", got)
+	}
+}
+
+// A dataset with rows always gets a model-written conclusion: the writer is
+// asked when the script only processed data. Only data-free or rule-free cards
+// skip that call.
+func TestProcessedRowsWithoutTextAskTheWriter(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		planned     *ruleAgentPreview
+		rows        int
+		sampleOnly  bool
+		processOnly bool
+		asksWriter  bool
+	}{
+		{"data-only script without text", &ruleAgentPreview{Title: "全球利润", SampleRows: []int{}, Notes: []string{}}, 16, false, false, true},
+		{"data-only script inside a rule configuration", &ruleAgentPreview{Title: "全球利润", SampleRows: []int{}, Notes: []string{}}, 16, false, true, false},
+		{"script with its own text", &ruleAgentPreview{Title: "全球利润", HTML: "<span>收入 +8%</span>", SampleRows: []int{}, Notes: []string{}}, 16, false, false, false},
+		{"no rules applied", nil, 16, true, false, false},
+		{"no rows", &ruleAgentPreview{Title: "全球利润", SampleRows: []int{}, Notes: []string{}}, 0, false, false, false},
+		{"source rows without a script", nil, 16, false, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := datasetEffectNeedsWriter(test.planned, test.rows, test.sampleOnly, test.processOnly); got != test.asksWriter {
+				t.Fatalf("asksWriter=%v, want %v", got, test.asksWriter)
+			}
+		})
 	}
 }

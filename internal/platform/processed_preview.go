@@ -214,7 +214,14 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 	}
 	report, err := s.synthesizeProcessed(ctx, cfg.Name, design, included)
 	if err != nil {
-		return nil, 0, err
+		// The processed datasets took minutes to build. A failed last model call
+		// must not throw them away: return what was computed and the reason the
+		// conclusion is missing, so the author sees the data and the failure.
+		if ctx.Err() != nil || !recoverablePiFailure(err) {
+			return nil, 0, err
+		}
+		p := asProblem(err)
+		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code}, 200, nil
 	}
 	if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 		return nil, 0, err
@@ -223,6 +230,16 @@ func (s *Server) previewUnitConclusion(rq *request, kind string, scene *object, 
 		return nil, 0, denied()
 	}
 	return body{"unitConclusion": report, "datasets": statuses}, 200, nil
+}
+
+// conclusionFailureMessage names the stage that failed, so the message is not
+// mistaken for "this data has no findings".
+func conclusionFailureMessage(p *problem) string {
+	message := p.Message
+	if len(p.Issues) > 0 {
+		message += " · " + p.Issues[0].Message
+	}
+	return message
 }
 
 // assembleConclusionInputs turns dataset outcomes into the writer's inputs.
@@ -306,16 +323,21 @@ func assembleConclusionInputs(inputs []conclusionDatasetInput, outcomes []previe
 }
 
 // previewDatasetConcurrency caps how many datasets one preview processes at
-// once, so the model provider's rate limit is not hit by a single preview.
-const previewDatasetConcurrency = 3
+// once. Each dataset reads its source and then waits on the model, so a unit
+// preview's wall time is the model time divided by this number: 15 datasets at
+// 3 in parallel spent over three minutes on authoring alone.
+const previewDatasetConcurrency = 6
 
-// previewWorkers is how many datasets run at once. Each holds a database
-// transaction while it is processed, so at most half the pool is used.
+// previewWorkers is how many datasets run at once. A dataset holds one pool
+// connection only while it reads its source and then waits on the model, so the
+// pool bounds this number apart from one connection kept for the request and one
+// spare: the previous half-pool cap ran 15 datasets four at a time and spent
+// extra minutes waiting.
 func (s *Server) previewWorkers() int {
 	if s.store.db == nil {
 		return previewDatasetConcurrency
 	}
-	return max(1, min(previewDatasetConcurrency, int(s.store.db.Config().MaxConns)/2))
+	return max(1, min(previewDatasetConcurrency, int(s.store.db.Config().MaxConns)-2))
 }
 
 // previewDatasetOutcome is one dataset's processing result or failure.

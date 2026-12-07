@@ -3,10 +3,12 @@ package platform
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"rulehub/internal/engine"
@@ -17,7 +19,19 @@ type releaseImpact struct {
 	Code    string `json:"code"`
 	Name    string `json:"name"`
 	Version int    `json:"version"`
-	Problem string `json:"problem,omitempty"`
+	// Warning tells what the downstream release has to repair or publish again.
+	// Nothing downstream ever blocks a release: every read resolves its own
+	// published state and checks it when it is called.
+	Warning string `json:"warning,omitempty"`
+}
+
+// releaseNotices lists the downstream releases that need attention.
+func releaseNotices(affected []releaseImpact) []releaseImpact {
+	notices := slices.DeleteFunc(slices.Clone(affected), func(item releaseImpact) bool { return item.Warning == "" })
+	if notices == nil {
+		return []releaseImpact{}
+	}
+	return notices
 }
 
 // A fixed reference can lead to a version that follows another resource.
@@ -69,10 +83,13 @@ func liveReleaseReferences(t *tenantState) map[reference]*version {
 	return live
 }
 
-func (s *Server) releaseImpact(rq *request, kind string, o *object, target *version) ([]releaseImpact, *problem) {
+// releaseImpact lists the live releases that follow the prepared version and
+// what each of them has to repair or publish again. It never blocks: reads
+// resolve their own published state and reject what no longer fits.
+func (s *Server) releaseImpact(rq *request, kind string, o *object, target *version) []releaseImpact {
 	affected := []releaseImpact{}
 	if isService(kind) {
-		return affected, nil
+		return affected
 	}
 	proposed := *rq.tenant
 	proposed.Resources = maps.Clone(proposed.Resources)
@@ -98,82 +115,187 @@ func (s *Server) releaseImpact(rq *request, kind string, o *object, target *vers
 		if !followsRelease(rq.tenant, related.Kind, v.Config, source) {
 			continue
 		}
-		impact := releaseImpact{Kind: related.Kind, Code: related.Code, Name: nameOf(v.Config), Version: v.Version}
-		err := s.validate(&proposedRequest, related.Kind, v.Config)
-		if err == nil && related.Kind == ruleConfigurations {
-			err = s.validateFollowedRuleFields(rq.tenant, &proposed, v.Config)
-		}
-		if err == nil && related.Kind == "topics" {
-			err = validateTopicReleaseSearch(&proposed, v.Config)
-		}
-		if err != nil {
-			p := asProblem(err)
-			impact.Problem = p.Message
-			if len(p.Issues) > 0 {
-				impact.Problem += " · " + p.Issues[0].Message
-			}
-		}
+		impact := releaseImpact{Kind: related.Kind, Code: related.Code, Name: nameOf(v.Config), Version: v.Version,
+			Warning: s.followedReleaseWarning(&proposedRequest, rq.tenant, &proposed, related.Kind, v)}
 		affected = append(affected, impact)
 	}
 	slices.SortFunc(affected, func(a, b releaseImpact) int {
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Code, b.Code), cmp.Compare(a.Version, b.Version))
 	})
-	blocked := slices.DeleteFunc(slices.Clone(affected), func(item releaseImpact) bool { return item.Problem == "" })
-	if len(blocked) == 0 {
-		return affected, nil
-	}
-	p := issue(409, "FOLLOWING_DEPENDENCY_CONFLICT", "目标版本与自动跟随的下游配置不兼容", "")
-	p.Details = body{"affected": blocked}
-	return affected, p
+	return affected
 }
 
-// Enabled text rules can refer to any field supplied to them.
-func (s *Server) validateFollowedRuleFields(before, after *tenantState, raw json.RawMessage) error {
-	oldRaw, err := effectiveRuleConfig(before, raw)
-	if err != nil {
-		return nil
+// followedReleaseWarning describes what one following release has to repair or
+// publish again once the prepared version becomes current.
+func (s *Server) followedReleaseWarning(rq *request, before, proposed *tenantState, kind string, v *version) string {
+	message := ""
+	if err := s.validate(rq, kind, v.Config); err != nil {
+		p := asProblem(err)
+		message = p.Message
+		if len(p.Issues) > 0 {
+			message += " · " + p.Issues[0].Message
+		}
+	} else if kind == ruleConfigurations {
+		message = s.followedRuleReleaseNotice(before, proposed, v)
+	} else if kind == "topics" {
+		if err := validateTopicReleaseSearch(proposed, v.Config); err != nil {
+			message = asProblem(err).Message
+		}
 	}
-	newRaw, err := effectiveRuleConfig(after, raw)
+	if message == "" {
+		return ""
+	}
+	return message + "。发布后该下游版本需要修复或重新发布才能继续使用。"
+}
+
+// A rule configuration that follows the unit release keeps running the package
+// it published. Changing datasets, fields or field types therefore never blocks
+// the unit release: every read checks the published plan and answers with
+// RULE_PACKAGE_SCHEMA_CHANGED or RULE_PACKAGE_UNAVAILABLE until the rules are
+// published again. This notice only names what has to be published again.
+func (s *Server) followedRuleReleaseNotice(before, after *tenantState, v *version) string {
+	oldRaw, err := effectiveRuleConfig(before, v.Config)
 	if err != nil {
-		return err
+		return ""
+	}
+	newRaw, err := effectiveRuleConfig(after, v.Config)
+	if err != nil {
+		return ""
 	}
 	oldCfg, err := engine.DecodeConfig(oldRaw)
 	if err != nil {
-		return err
+		return ""
 	}
 	nextCfg, err := engine.DecodeConfig(newRaw)
 	if err != nil {
-		return err
+		return ""
 	}
 	rules := append(slices.Clone(oldCfg.AgentLogicRules), oldCfg.AgentStyleRules...)
-	for _, dataset := range sceneDatasets(oldCfg) {
+	reports, omitted := []string{}, 0
+	for _, dataset := range followedRuleDatasets(oldCfg, nextCfg) {
 		scope := rulePreviewScope(oldCfg, dataset.DatasetID)
 		if !slices.ContainsFunc(rules, func(rule engine.AgentRule) bool {
 			return rule.Enabled && rule.AppliesToDataset(scope)
 		}) {
 			continue
 		}
-		oldColumns, oldOK := s.effectRuleColumns(before, oldCfg, dataset.DatasetID)
-		newColumns, newOK := s.effectRuleColumns(after, nextCfg, dataset.DatasetID)
-		if !oldOK {
+		report, changed := s.followedDatasetNotice(before, after, oldCfg, nextCfg, v, dataset)
+		if !changed {
 			continue
 		}
-		label := dataset.Name
-		if label == "" {
-			label = dataset.DatasetID
+		if len(reports) == followedDatasetLimit {
+			omitted++
+			continue
 		}
-		if !newOK {
-			return badConfig("/config/datasets", "目标版本缺少规则使用的数据集 "+label)
-		}
-		for _, oldColumn := range oldColumns {
-			if !slices.ContainsFunc(newColumns, func(newColumn engine.Column) bool {
-				return newColumn.Field == oldColumn.Field && newColumn.Type == oldColumn.Type
-			}) {
-				return badConfig("/config/datasets", "目标版本缺少规则可能使用的字段 "+oldColumn.Label)
-			}
+		reports = append(reports, report)
+	}
+	if len(reports) == 0 {
+		return ""
+	}
+	message := strings.Join(reports, "；")
+	if omitted > 0 {
+		message += fmt.Sprintf("；另有 %d 个数据集需要重新发布", omitted)
+	}
+	return message
+}
+
+// followedRuleDatasets lists the datasets of both unit versions, previous ones
+// first, so removed and added datasets are reported as well.
+func followedRuleDatasets(oldCfg, nextCfg engine.Config) []engine.Dataset {
+	datasets := slices.Clone(sceneDatasets(oldCfg))
+	for _, dataset := range sceneDatasets(nextCfg) {
+		if !slices.ContainsFunc(datasets, func(known engine.Dataset) bool { return known.DatasetID == dataset.DatasetID }) {
+			datasets = append(datasets, dataset)
 		}
 	}
-	return nil
+	return datasets
+}
+
+// followedDatasetNotice reports why the published script of one dataset can no
+// longer run against the target unit version.
+func (s *Server) followedDatasetNotice(before, after *tenantState, oldCfg, nextCfg engine.Config, v *version, dataset engine.Dataset) (string, bool) {
+	label := dataset.Name
+	if label == "" {
+		label = dataset.DatasetID
+	}
+	newColumns, newOK := s.effectRuleColumns(after, nextCfg, dataset.DatasetID)
+	if !newOK {
+		return "数据集「" + label + "」在目标版本中不可用", true
+	}
+	script := v.RulePackage.script(dataset.DatasetID)
+	if script == nil {
+		return "数据集「" + label + "」没有已发布的加工脚本", true
+	}
+	if script.Plan == nil || !script.Plan.checkFields(newColumns) {
+		oldColumns, oldOK := s.effectRuleColumns(before, oldCfg, dataset.DatasetID)
+		if oldOK {
+			if missing, retyped := followedFieldChanges(oldColumns, newColumns); len(missing) > 0 || len(retyped) > 0 {
+				return followedFieldReport(label, missing, retyped), true
+			}
+		}
+		return "数据集「" + label + "」的已发布执行计划与目标版本的字段不兼容", true
+	}
+	return "", false
+}
+
+// followedFieldChange is one column of the previous unit version that the
+// target version no longer supplies with the same type.
+type followedFieldChange struct {
+	Name    string
+	OldType string
+	NewType string
+}
+
+const (
+	followedDatasetLimit = 3
+	followedFieldLimit   = 6
+)
+
+// followedFieldChanges separates disappeared columns from columns whose type
+// changed, so the report never calls an existing field missing.
+func followedFieldChanges(oldColumns, newColumns []engine.Column) ([]string, []followedFieldChange) {
+	missing, retyped := []string{}, []followedFieldChange{}
+	for _, oldColumn := range oldColumns {
+		name := oldColumn.Label
+		if name == "" {
+			name = oldColumn.Field
+		}
+		index := slices.IndexFunc(newColumns, func(newColumn engine.Column) bool { return newColumn.Field == oldColumn.Field })
+		if index < 0 {
+			missing = append(missing, name)
+			continue
+		}
+		if newColumns[index].Type != oldColumn.Type {
+			retyped = append(retyped, followedFieldChange{Name: name, OldType: oldColumn.Type, NewType: newColumns[index].Type})
+		}
+	}
+	return missing, retyped
+}
+
+func followedFieldReport(label string, missing []string, retyped []followedFieldChange) string {
+	clauses := []string{}
+	if len(missing) > 0 {
+		clauses = append(clauses, "缺少已发布规则使用的字段 "+followedFieldNames(missing, func(name string) string { return name }))
+	}
+	if len(retyped) > 0 {
+		clauses = append(clauses, "字段类型已变化 "+followedFieldNames(retyped, func(change followedFieldChange) string {
+			return change.Name + "（" + fieldTypeLabel(change.OldType) + "→" + fieldTypeLabel(change.NewType) + "）"
+		}))
+	}
+	return "数据集「" + label + "」" + strings.Join(clauses, "，")
+}
+
+// followedFieldNames lists at most followedFieldLimit entries and counts the rest.
+func followedFieldNames[T any](items []T, name func(T) string) string {
+	shown := make([]string, 0, followedFieldLimit)
+	for _, item := range items[:min(len(items), followedFieldLimit)] {
+		shown = append(shown, name(item))
+	}
+	list := strings.Join(shown, "、")
+	if len(items) > len(shown) {
+		list += fmt.Sprintf(" 等 %d 个", len(items))
+	}
+	return list
 }
 
 func (s *Server) effectRuleColumns(t *tenantState, cfg engine.Config, datasetID string) ([]engine.Column, bool) {
@@ -236,7 +358,7 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 		}
 	}
 	if rq.r.Method == http.MethodGet {
-		affected, blocked := s.releaseImpact(rq, kind, o, target)
+		affected := s.releaseImpact(rq, kind, o, target)
 		targetProblem := ""
 		if err := s.validate(rq, kind, draft); err != nil {
 			targetProblem = asProblem(err).Message
@@ -249,7 +371,7 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 			}
 		}
 		return body{"version": target.Version, "currentVersion": *o.CurrentVersion, "draftRevision": o.DraftRevision,
-			"draftChanged": draftChanged, "affected": affected, "blocked": blocked != nil || targetProblem != "", "targetProblem": targetProblem}, 200, nil
+			"draftChanged": draftChanged, "affected": affected, "blocked": targetProblem != "", "targetProblem": targetProblem}, 200, nil
 	}
 
 	var input struct {
@@ -271,10 +393,7 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 	if err := s.validate(rq, kind, draft); err != nil {
 		return nil, 0, err
 	}
-	affected, blocked := s.releaseImpact(rq, kind, o, target)
-	if blocked != nil {
-		return nil, 0, blocked
-	}
+	affected := s.releaseImpact(rq, kind, o, target)
 	if kind == "topics" {
 		if err := validateTopicReleaseSearch(rq.tenant, target.Config); err != nil {
 			return nil, 0, err
@@ -293,7 +412,11 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 	o.DraftRevision++
 	rq.tenant.ReleaseRevision++
 	rq.audit(objectTypes[kind]+".version.switch", o.Code)
-	return body{"resource": s.objectView(rq, kind, o), "affected": len(affected), "draftBackedUp": draftChanged}, 200, nil
+	response := body{"resource": s.objectView(rq, kind, o), "affected": len(affected), "draftBackedUp": draftChanged}
+	if notices := releaseNotices(affected); len(notices) > 0 {
+		response["notices"] = notices
+	}
+	return response, 200, nil
 }
 
 func sameDraft(a, b json.RawMessage) bool {

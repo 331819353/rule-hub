@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { APIError, admin, collect, formatTime, resources, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { Button, Empty, ErrorNotice, Guidance, InfoPairs, Loading, Status, useLoad } from './ui'
 
-type ReleaseImpact = { kind: ResourceType; code: string; name: string; version: number; problem?: string }
+type ReleaseImpact = { kind: ResourceType; code: string; name: string; version: number; warning?: string }
 type SwitchPlan = {
   version: number
   currentVersion: number
@@ -14,7 +14,7 @@ type SwitchPlan = {
   targetProblem?: string
 }
 type DraftBackup = { id: string; draftRevision: number; baseVersion: number; createdAt: string }
-type SwitchResponse = { resource: Resource; affected: number; draftBackedUp: boolean }
+type SwitchResponse = { resource: Resource; affected: number; draftBackedUp: boolean; notices?: ReleaseImpact[] }
 
 function downloadDraft(code: string, draftRevision: number, data: unknown) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
@@ -112,10 +112,7 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
       dialog.current?.close()
     } catch (problem) {
       setError(problem)
-      if (problem instanceof APIError) {
-        if (problem.body.code === 'FOLLOWING_DEPENDENCY_CONFLICT') plan.reload()
-        else if ([404, 409].includes(problem.status)) await refreshVersions()
-      }
+      if (problem instanceof APIError && [404, 409].includes(problem.status)) await refreshVersions()
     } finally {
       setPending(false)
     }
@@ -224,10 +221,11 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
               <ul className="version-switch-options">
                 {ready.affected.map(item => <li key={item.kind + '/' + item.code + '/' + item.version}>
                   <strong>{resources[item.kind].label} · {item.name || item.code} · v{item.version}</strong>
-                  {item.problem && <p className="field-error">{item.problem}</p>}
+                  {item.warning && <p className="muted">{item.warning}</p>}
                 </li>)}
               </ul>}
-            {ready.blocked && !!ready.affected.some(item => item.problem) && <Guidance tone="warning">请先处理下游的兼容性问题。</Guidance>}
+            {ready.affected.some(item => item.warning) &&
+              <Guidance tone="warning">切换后这些下游版本需要修复或重新发布才能继续使用。</Guidance>}
           </fieldset>
         </>}
         <ErrorNotice error={error} />

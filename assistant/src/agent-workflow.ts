@@ -6,6 +6,10 @@ import { arr, int, obj, str } from '@earendil-works/pi-schema'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const maxTurns = 12
+// An open-ended business workflow may revise until delivery, but a model that
+// keeps answering without submitting must not burn the whole request window.
+// One conclusion run was measured at 23 turns and delivered nothing.
+const maxOpenTurns = 24
 const maxSubmissions = 3
 const maxModelRetries = 2
 const modelInactivityTimeoutMs = 20_000
@@ -185,6 +189,9 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   let providerRejected = false
   let toolErrors = 0
   let steps: string[] = []
+  // Consecutive turns whose response called no tool: the model is explaining
+  // instead of executing.
+  let textOnlyTurns = 0
   const validationFailures: Record<string, number> = {}
   const availableTasks = new Map(planFirst ? tasks.map(task => [task.id, task]) : [])
   const assignedTasks = new Map<string, Assignment>()
@@ -445,6 +452,9 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     },
   }
 
+  // Tools that change the run's state: they must be called one per turn so each
+  // outcome is checked before the next step.
+  const businessTools = new Set([plan.name, assign.name, execute.name, review.name])
   const planning = planFirst ? '先调用 plan_task 拟定本次任务的执行步骤。' : '在提交前梳理业务要求和证据。'
   const delivery = verification !== undefined
     ? '通过检查后，结合工具反馈核对候选是否覆盖已知的业务要求、证据和口径。发现遗漏则修订并重交，确认可交付后调用 complete_task，使用最近一次成功提交的候选编号，简述复核结论。'
@@ -468,12 +478,18 @@ export async function runWorkflow<Parameters extends object, Result extends obje
     prepareRequest: () => { turns++ },
     beforeToolCall: async ({ assistantMessage, toolCall: { name } }) => {
       const block = (reason: string) => ({ block: true, reason })
-      if (assistantMessage.content.filter(part => part.type === 'toolCall').length !== 1) {
-        return block('每轮只能调用一个工具。请按当前阶段选择下一步。')
+      // Reading tools are independent lookups, so one response may call several
+      // of them. A workflow tool changes the run's state and stays alone: the
+      // writer used to batch four lookups, every one was blocked and the turn
+      // was lost.
+      if (businessTools.has(name)) {
+        if (assistantMessage.content.filter(part => part.type === 'toolCall' && businessTools.has(part.name)).length > 1) {
+          return block('每轮只能调用一个业务工具，读取工具可以一次调用多个。')
+        }
+        if (stage === 'planning' && name !== plan.name) return block('请先调用 plan_task 制定执行步骤。')
+        if (stage !== 'planning' && stage !== 'repairing' && name === plan.name) return block('计划已经记录，请继续执行。')
+        if (!unlimitedRounds && name === execute.name && submissions >= maxSubmissions) return block('候选提交次数已达上限。')
       }
-      if (stage === 'planning' && name !== plan.name) return block('请先调用 plan_task 制定执行步骤。')
-      if (stage !== 'planning' && stage !== 'repairing' && name === plan.name) return block('计划已经记录，请继续执行。')
-      if (!unlimitedRounds && name === execute.name && submissions >= maxSubmissions) return block('候选提交次数已达上限。')
     },
     finishTurn: ({ message, toolResults }) => {
       toolErrors += toolResults.filter(result => result.isError).length
@@ -490,7 +506,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
           return { action: 'end' }
         }
       }
-      if (!unlimitedRounds && turns >= maxTurns) {
+      if (unlimitedRounds ? turns >= maxOpenTurns : turns >= maxTurns) {
         if (deliverAvailable('已达到复核轮次上限')) return { action: 'end' }
         failure = 'turn_limit'
         return { action: 'end' }
@@ -498,7 +514,18 @@ export async function runWorkflow<Parameters extends object, Result extends obje
       if (!toolResults.length || message.stopReason === 'length') {
         const next = stage === 'planning' ? plan.name : stage === 'reviewing' ? review.name : execute.name
         const hint = message.stopReason === 'length' ? '上一轮超出输出长度，请精简内容并保留完整工具参数。' : ''
-        agent.steer({ role: 'user', content: `${hint}请继续当前任务并调用 ${next}。结果以工具提交为准。`, timestamp: Date.now() })
+        // A model that only writes text is not making progress: one conclusion
+        // attempt spent twelve such turns and 42k output tokens, then the whole
+        // attempt was cut off without ever submitting.
+        textOnlyTurns++
+        if (textOnlyTurns >= 2) {
+          agent.steer({ role: 'user', content: `${hint}不要再用文字说明。立即调用 ${next} 提交一个最小可行结果` +
+            '（至少一个有内容的板块和一条引用），之后再补充细节。', timestamp: Date.now() })
+        } else {
+          agent.steer({ role: 'user', content: `${hint}请继续当前任务并调用 ${next}。结果以工具提交为准。`, timestamp: Date.now() })
+        }
+      } else {
+        textOnlyTurns = 0
       }
       return { action: 'continue' }
     },
@@ -507,7 +534,7 @@ export async function runWorkflow<Parameters extends object, Result extends obje
   // Relay tool calls and tool problems as they happen; the model's own stream
   // is logged by the retry wrapper. Workflow tools log their own outcomes.
   for (const tool of [plan, assign, execute, review, ...tools]) labels.set(tool.name, tool.label)
-  const workflowTools = new Set([plan.name, assign.name, execute.name, review.name])
+  const workflowTools = businessTools
   if (onActivity) agent.subscribe(event => {
     const label = 'toolName' in event ? labels.get(event.toolName) ?? event.toolName : ''
     if (event.type === 'tool_execution_start' && !workflowTools.has(event.toolName)) {

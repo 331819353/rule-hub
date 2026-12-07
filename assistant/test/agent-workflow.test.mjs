@@ -42,7 +42,10 @@ function completionChunk(turn, delta, finishReason = null) {
 }
 
 function writeCompletion(response, turn, completion) {
-  const delta = typeof completion === 'string' ? { content: completion } : {
+  // Several tool calls in one response model a batch of independent lookups.
+  const delta = typeof completion === 'string' ? { content: completion } : Array.isArray(completion) ? {
+    tool_calls: completion.map((call, index) => ({ index, id: `call_${turn}_${index}`, type: 'function', function: call })),
+  } : {
     tool_calls: [{ index: 0, id: `call_${turn}`, type: 'function', function: completion }],
   }
   if (!response.headersSent) response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -479,7 +482,9 @@ test('retains a polish at its service deadline and honors cancellation after the
 
 test('keeps the model-turn limit on the page assistant', { timeout: 12_000 }, async t => {
   const service = await startService(t, (payload, turn) => {
-    if (turn > 1) assert.match(messageText(payload.messages.at(-1)), /请继续当前任务并调用 select_page_facts/)
+    // The first nudge asks for the tool; repeated text-only turns demand a
+    // submission without further explanation.
+    if (turn > 1) assert.match(messageText(payload.messages.at(-1)), /请继续当前任务并调用 select_page_facts|不要再用文字说明/)
     return '可以继续。'
   })
   const response = await service.run('page-help', { question: '怎样预览？', facts: [] }, undefined, 'invalid request id')
@@ -642,7 +647,8 @@ test('plans, diagnoses, revises and reviews a chunked API transformation against
 
 test('a processed conclusion reads both complete datasets and resolves references past the model examples', async t => {
   const source = '({datasets})=>{const picks=datasets.map(d=>({dataset:d.id,row:d.rows.length}));return {title:"比较",sections:[{heading:"结果",layout:"table",columns:["来源","指标"],rows:datasets.map(d=>[d.name,String(d.rows.at(-1).value)])}],references:picks,tones:{"/sections/0/rows/1/1":"emphasis"}}}'
-  const actions = [tool('plan_task',{steps:['核对两套口径']}),tool('run_conclusion',{script:source.replace('row:d.rows.length','row:d.rows.length+1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
+  // The writer starts executing directly: only a delegated conclusion plans.
+  const actions = [tool('run_conclusion',{script:source.replace('row:d.rows.length','row:d.rows.length+1')}),tool('run_conclusion',{script:source}),tool('complete_task',{candidate:'v2',checks:['核对来源行号和样式位置']})]
   const service = await startService(t, (_payload,turn)=>actions[turn-1])
   const datasets = ['A','B'].map((name,i)=>({id:'d'+(i+1),datasetId:name,name,unit:'比较',
     rule:{logic:[name + '观察末项'], style:i ? ['强调末项'] : []}, rows:[{value:1},{value:2},{value:i?'late-b':'late-a'}]}))
@@ -651,7 +657,7 @@ test('a processed conclusion reads both complete datasets and resolves reference
   assert.equal(resp.status, 200)
   assert.equal(resp.headers.get('content-type'), 'application/x-ndjson')
   const frames = (await resp.text()).trim().split('\n').map(line => JSON.parse(line))
-  assert.equal(frames[0].data.stage, 'planning')
+  assert.equal(frames[0].data.stage, 'executing')
   assert.match(frames[0].data.message, /第 1 轮：已向模型发出请求/)
   assert.ok(frames.some(frame => frame.type === 'data' && /未通过校验，退回修正：.+/.test(frame.data.message)))
   assert.ok(frames.some(frame => frame.type === 'data' && frame.data.stage === 'repairing'))
@@ -777,4 +783,24 @@ test('clips activity text by bytes and summarizes tool arguments', async () => {
   assert.equal(clipActivity(' a \n b '), 'a b')
   assert.equal(summarizeArgs({ dataset: 'd1', steps: ['甲', '乙', '丙', '丁'], script: 'x'.repeat(100) }),
     'dataset=d1；steps=[甲、乙、丙 等 4 项]；script=' + 'x'.repeat(60) + '…（100 字）')
+})
+
+// Reading tools are independent lookups: a response may call several of them.
+// Only business tools (plan, submit, review, assign) must stay one per turn.
+test('a turn may read several datasets at once but only one business tool', async t => {
+  const source = '({datasets})=>({title:"合计",sections:[{heading:"合计金额",layout:"bullets",items:["两集合计金额 "+datasets.reduce((s,d)=>s+d.rows.length,0)+" 元"]}],references:[{dataset:"d1",row:1}]})'
+  const service = await startService(t, (_payload, turn) => {
+    if (turn === 1) return [tool('inspect_data', { dataset: 'd1' }), tool('inspect_data', { dataset: 'd2' })]
+    if (turn === 2) return tool('run_conclusion', { script: source })
+    return tool('complete_task', { candidate: 'v1', checks: ['两集均已读取'] })
+  })
+  const datasets = ['A', 'B'].map((name, i) => ({ id: 'd' + (i + 1), datasetId: name, name, unit: '比较', rule: { logic: [], style: [] },
+    rows: [{ value: 1 + i }] }))
+  const resp = await service.run('processed-conclusion', { title: '比较', design: '合计', datasets })
+  assert.equal(resp.status, 200)
+  const report = await resp.json()
+  assert.equal(report.title, '合计')
+  assert.deepEqual(report.references, [{ dataset: 'd1', row: 1 }])
+  // Both lookups ran in the first turn instead of being blocked one by one.
+  assert.equal(service.turns.length, 3)
 })

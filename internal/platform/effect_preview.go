@@ -202,6 +202,12 @@ func (s *Server) runEffectPreview(ctx context.Context, operation string, payload
 		if !preview.validate(samples) {
 			return invalidPiOutput()
 		}
+		// An answer that says nothing is rejected here, so the run is retried
+		// with contract feedback instead of storing a blank card. The platform
+		// never writes the text itself.
+		if preview.empty() {
+			return emptyPiResult()
+		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -210,16 +216,29 @@ func (s *Server) runEffectPreview(ctx context.Context, operation string, payload
 	return preview, nil
 }
 
+// datasetEffectNeedsWriter reports whether this dataset card still needs the
+// writer's conclusion. Rows without text always get one, so a script that only
+// processes data cannot leave the author with a blank card. A card that applies
+// no rule (sampleOnly), has no rows, or belongs to a rule configuration, whose
+// text is the unit conclusion over every dataset, asks for no text.
+func datasetEffectNeedsWriter(planned *ruleAgentPreview, rows int, sampleOnly, processOnly bool) bool {
+	if sampleOnly || rows == 0 {
+		return false
+	}
+	if planned != nil && !planned.empty() {
+		return false
+	}
+	return !processOnly
+}
+
 // empty reports a rendering without text, without a note and without a cited
-// sample row, so the author would only see a blank panel. A planned or authored
-// script reaches the card without the Pi answer being checked again, which is how
-// such a card was once stored.
+// sample row, so the author would only see a blank panel.
 func (preview *ruleAgentPreview) empty() bool {
 	return strings.TrimSpace(preview.HTML) == "" && len(preview.SampleRows) == 0 && len(preview.Notes) == 0
 }
 
 func emptyPiResult() *problem {
-	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出可展示的结论（没有正文、要点或样例行），请重试，或把规则拆细后再试", "")
+	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出可展示的结论（没有正文、要点或样例行）", "")
 }
 
 func samplePreviewFallback() *processingFallback {
@@ -238,9 +257,11 @@ func conclusionPreviewFallback(fallback *processingFallback) *processingFallback
 
 // renderDatasetEffect finishes one dataset's preview: it runs an authored
 // script when the plan has one, then asks Pi to write the dataset's own
-// effect text, unless sampleOnly (no rules applied) or processOnly. A rule
-// configuration's draft preview is processOnly: its single conclusion is the
-// unit conclusion written over all datasets, so no per-dataset text is made.
+// effect text. A script that only processes data (dataOnly) never writes text
+// itself, so an empty pre-rendered card is not a result: the writer is asked to
+// describe the processed rows. sampleOnly skips the writer because no rule was
+// applied, and processOnly (a rule configuration's dataset card) leaves the text
+// to the unit conclusion. Both only apply where the card has no text of its own.
 func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, design string, rule body, cacheScope string, sampleOnly, processOnly bool, recheck func() error) (ruleEffectResult, error) {
 	ctx := rq.r.Context()
 	var err error
@@ -254,19 +275,21 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 			return ruleEffectResult{}, err
 		}
 	}
-	switch {
-	case sample.plannedPreview != nil:
-		preview = sample.plannedPreview
-	case sampleOnly:
-		fallback = samplePreviewFallback()
-	case processOnly:
-		// The processed rows are the result; the unit conclusion is written from them.
-	case len(sample.Rows) != 0:
+	describe := func() error {
 		// Without rules or an authored design the default business-operations
 		// design still gives the sample a meaningful preview.
 		payload := sample.modelData()
 		payload["scene"], payload["analysisMarkdown"], payload["rule"] = name, unitDesignOrDefault(design), rule
 		preview, err = s.runEffectPreview(ctx, "preview", payload, len(sample.Rows))
+		return err
+	}
+	switch {
+	case sample.plannedPreview != nil && !sample.plannedPreview.empty():
+		preview = sample.plannedPreview
+	case sampleOnly:
+		fallback = samplePreviewFallback()
+	case datasetEffectNeedsWriter(sample.plannedPreview, len(sample.Rows), sampleOnly, processOnly):
+		err = describe()
 	}
 	if err != nil {
 		if ctx.Err() != nil || !recoverablePiFailure(err) {
@@ -279,12 +302,6 @@ func (s *Server) renderDatasetEffect(rq *request, sample effectSample, name, des
 	}
 	if err := s.verifyEffectSample(rq, sample); err != nil {
 		return ruleEffectResult{}, err
-	}
-	// A planned, grouped or row-wise rendering reaches the card without a second
-	// Pi check, so an answer that describes nothing is reported here instead of
-	// being stored as a blank card that silently leaves the conclusion.
-	if preview != nil && preview.empty() {
-		return ruleEffectResult{}, emptyPiResult()
 	}
 	card := ruleEffectCard{Preview: preview, SampleCount: len(sample.Rows), Truncated: sample.Truncated, ScanLimited: sample.ScanLimited}
 	sampleKind := "source"

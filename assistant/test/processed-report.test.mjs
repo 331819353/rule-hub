@@ -28,7 +28,13 @@ test('keeps the hard checks on title and citations', () => {
   assert.throws(() => checkReport({ title: 't', sections, references: [] }, datasets))
   assert.throws(() => checkReport({ title: 't', sections, references: [{ dataset: 'd1', row: 9 }] }, datasets))
   assert.throws(() => checkReport({ title: 't', sections, references: [{ dataset: 'd9', row: 1 }] }, datasets))
-  assert.deepEqual(checkReport({ title: '无发现', sections: [], references: [] }, datasets), { title: '无发现', sections: [], references: [] })
+  // A model that wrote nothing gets it back to fix: with processed rows there is
+  // always something to report, so an empty report is never a valid answer.
+  assert.throws(() => checkReport({ title: '无发现', sections: [], references: [] }, datasets),
+    /报告不能为空/)
+  // Only a run with no rows at all may conclude that there is nothing to report.
+  assert.deepEqual(checkReport({ title: '无发现', sections: [], references: [] }, [{ id: 'd1', rows: [] }]),
+    { title: '无发现', sections: [], references: [] })
 })
 
 test('the writer never receives the analysis unit name, section code or per-dataset design', async () => {
@@ -103,4 +109,70 @@ test('a dataset states its unit through its unit columns', async () => {
   assert.match(processedReportPrompt, /不换算成/)
   const { datasetBriefPrompt } = await import('../dist/dataset-brief.js')
   assert.match(datasetBriefPrompt, /units/)
+})
+
+test('a diagnostic dump of dataset ids and row counts is rejected', () => {
+  const dumps = {
+    title: '数据诊断',
+    sections: [
+      { heading: 'd1 全球利润-国内 行数=3', layout: 'table', columns: ['行数'], rows: [['3']] },
+      { heading: 'd2 行数=4', layout: 'table', columns: ['行数'], rows: [['4']] },
+    ],
+    references: [{ dataset: 'd1', row: 1 }],
+  }
+  assert.throws(() => checkReport(dumps, datasets), /罗列数据集或行数/)
+})
+
+test('the outline shows the writer what its own script produced', async () => {
+  const { reportOutline } = await import('../dist/processed-report.js')
+  const outline = reportOutline({
+    title: '达成分析',
+    sections: [
+      { heading: '经营概况', items: ['完成率 85.9%'] },
+      { heading: '明细', columns: ['对象', '收入'], rows: [['制冷', '-0.7%'], ['厨电', '-7.5%']] },
+    ],
+    references: [{ dataset: 'd1', row: 1 }, { dataset: 'd1', row: 3 }, { dataset: 'd2', row: 2 }],
+  })
+  assert.match(outline, /报告标题：达成分析/)
+  assert.match(outline, /板块 1「经营概况」正文 完成率 85\.9%/)
+  assert.match(outline, /板块 2「明细」表格 2 行，首行 制冷 \/ -0\.7%/)
+  assert.match(outline, /引用加工记录：d1=2 行、d2=1 行/)
+})
+
+test('a section titled with a dataset and its row count is a dump, not a finding', () => {
+  for (const heading of ['全球利润-国内（3行）', '产品收入 (4 rows)', 'd7 产品收入 行数=4', '明细 rows=12 partial=undefined']) {
+    assert.throws(() => checkReport({
+      title: '数据通读',
+      sections: [{ heading, layout: 'table', columns: ['对象'], rows: [['制冷']] }],
+      references: [{ dataset: 'd1', row: 1 }],
+    }, datasets), /罗列数据集或行数/, heading)
+  }
+  // A business heading that happens to name a dataset stays valid.
+  const ok = checkReport({ title: '达成', sections: [{ heading: '全球利润-国内 完成率', layout: 'bullets', items: ['82.1%'] }],
+    references: [{ dataset: 'd1', row: 1 }] }, datasets)
+  assert.equal(ok.sections[0].heading, '全球利润-国内 完成率')
+})
+
+test('raw machine-precision numbers must be formatted before delivery', () => {
+  assert.throws(() => checkReport({
+    title: '达成',
+    sections: [{ heading: '收入', layout: 'bullets', items: ['年累实际 3519854.0087032844 元'] }],
+    references: [{ dataset: 'd1', row: 1 }],
+  }, datasets), /未整理的原始数值/)
+  // Two decimals and percentages stay valid.
+  const ok = checkReport({ title: '达成', sections: [{ heading: '收入', layout: 'bullets', items: ['年累实际 351.99 万元，完成率 82.15%'] }],
+    references: [{ dataset: 'd1', row: 1 }] }, datasets)
+  assert.equal(ok.sections.length, 1)
+})
+
+test('a long record dump and an exploration title are rejected', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ['对象' + i, '100'])
+  assert.throws(() => checkReport({
+    title: '达成', sections: [{ heading: '明细', layout: 'table', columns: ['对象', '金额'], rows }],
+    references: [{ dataset: 'd1', row: 1 }],
+  }, datasets), /像是把加工记录直接列出来/)
+  assert.throws(() => checkReport({
+    title: '数据勘察', sections: [{ heading: '概览', layout: 'bullets', items: ['收入 100 元'] }],
+    references: [{ dataset: 'd1', row: 1 }],
+  }, datasets), /是在勘察数据/)
 })

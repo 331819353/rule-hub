@@ -45,7 +45,29 @@ func TestUnitReportNormalizesPresentationAndKeepsCitationChecks(t *testing.T) {
 			t.Errorf("%s: expected rejection", name)
 		}
 	}
-	if r, err := (processedReportCandidate{Title: "无发现"}).finish(inputs); r != nil || err != nil {
-		t.Fatalf("an empty report means no findings: %+v (%v)", r, err)
+	if r, err := (processedReportCandidate{Title: "无发现"}).finish(inputs); r != nil || asProblem(err).Code != "PI_EMPTY_RESULT" {
+		t.Fatalf("an empty report is a failed attempt, not a conclusion: %+v (%v)", r, err)
+	}
+	if got := piValidationFeedback("processed-conclusion", emptyReport()); got != "report_empty" {
+		t.Fatalf("an empty report must be retried with its own feedback, got %q", got)
+	}
+	// Without processed rows there is nothing to report on, and nothing to ask for.
+	if r, err := (processedReportCandidate{Title: "无发现"}).finish([]conclusionDatasetInput{{ID: "d1", Dataset: "sales", Name: "销售"}}); r != nil || err != nil {
+		t.Fatalf("no rows means no conclusion to write: %+v (%v)", r, err)
+	}
+}
+
+// Several minutes of dataset processing must survive a failed last model call:
+// the processed data is returned with the reason the conclusion is missing,
+// instead of discarding the whole preview.
+func TestConclusionFailureKeepsProcessedData(t *testing.T) {
+	// A writer that answers with nothing is reported, not silently accepted.
+	p := asProblem(emptyReport())
+	message := conclusionFailureMessage(p)
+	if p.Code != "PI_EMPTY_RESULT" || message == "" || message != p.Message {
+		t.Fatalf("a failed conclusion must name its reason: %q (%+v)", message, p)
+	}
+	if recoverablePiFailure(p) {
+		t.Fatal("an empty report is retried by the writer, not carried as a fallback")
 	}
 }

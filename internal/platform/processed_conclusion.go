@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"rulehub/internal/engine"
 )
@@ -59,8 +58,14 @@ type processedReportCandidate struct {
 // text clipped, unknown style paths and duplicate citations removed.
 func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
 	title := strings.TrimSpace(w.Title)
-	if title != "" && len(w.Sections) == 0 && len(w.References) == 0 {
+	// Without processed rows there is nothing to report on, and nothing to ask for.
+	if !slices.ContainsFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }) {
 		return nil, nil
+	}
+	if title != "" && len(w.Sections) == 0 && len(w.References) == 0 {
+		// A model that ran and wrote nothing is a failed attempt, never a
+		// conclusion: the run is retried with feedback that names what is missing.
+		return nil, emptyReport()
 	}
 	if title == "" {
 		return nil, invalidPiOutput()
@@ -158,6 +163,13 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 	return report, nil
 }
 
+// emptyReport marks an answer that ran but delivered no body, no section and
+// no citation. It is never accepted as "no findings": the platform keeps asking
+// the model until it produces a conclusion grounded in the processed rows.
+func emptyReport() *problem {
+	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出结论内容（没有板块、要点或引用行）", "")
+}
+
 // nonBlank keeps up to limit non-empty strings, each clipped to 8000 bytes.
 func nonBlank(values []string, limit int) []string {
 	var out []string
@@ -190,17 +202,6 @@ func clipBytes(text string, limit int) string {
 
 // synthesizeProcessed makes all selected processed rows available to one read-only
 // conclusion script. Keep transport numbers exact when JavaScript decodes the request.
-// delegateConclusion lets the conclusion writer use dataset sub-agents when
-// there are several datasets and the request still has room for the longer
-// attempt; otherwise it writes alone within the usual budget.
-func delegateConclusion(ctx context.Context, datasets int) bool {
-	if datasets < 2 {
-		return false
-	}
-	deadline, ok := ctx.Deadline()
-	return !ok || time.Until(deadline) >= piDelegatedReportBudget
-}
-
 func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
 	// A blank unit design falls back to the default business-operations design.
 	design = unitDesignOrDefault(design)
@@ -237,13 +238,7 @@ func (s *Server) synthesizeProcessed(ctx context.Context, title, design string, 
 	var candidate processedReportCandidate
 	var report *topicConclusionReport
 	payload := body{"title": title, "design": design, "datasets": wire}
-	writeCtx := ctx
-	if delegateConclusion(ctx, len(wire)) {
-		// The writer may hand each dataset to a sub-agent first, which needs a longer attempt.
-		payload["delegate"] = true
-		writeCtx = context.WithValue(ctx, piBudgetKey{}, piDelegatedReportBudget)
-	}
-	err := s.piAgent.run(writeCtx, "processed-conclusion", payload, &candidate, func() error {
+	err := s.piAgent.run(ctx, "processed-conclusion", payload, &candidate, func() error {
 		var err error
 		report, err = candidate.finish(inputs)
 		return err

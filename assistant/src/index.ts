@@ -11,7 +11,7 @@ import {
   maxResultBytes, runWorkflow, type Workflow, type WorkflowActivity, type WorkflowTask,
 } from './agent-workflow.js'
 import { topicSynthesisParameters, topicSynthesisPrompt, validateTopicSynthesis, type SynthesisUnit } from './topic-synthesis.js'
-import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, reportContradictions, runProcessedReport, writerDatasets, type ProcessedDataset } from './processed-report.js'
+import { chunkReportPrompt, trialReport, processedManifest, processedReportPrompt, readabilityNotes, reportContradictions, runProcessedReport, writerDatasets, type ProcessedDataset, reportOutline } from './processed-report.js'
 import { datasetBriefPrompt, groupDatasets, runDatasetBrief } from './dataset-brief.js'
 import { executeStep, freezeRecipe, inspectDataTool, profileRows, readRecipe, stepDigest, verifyRecipe, type Row, type StepInput } from './dataset-reducer.js'
 import { SandboxCapacityError } from './sandbox.js'
@@ -136,6 +136,7 @@ const repairFeedback = {
   data_rule_bindings: '上次对应关系仍无法执行。请按原始规则的业务词、统计口径和授权列重新核对。',
   preview_contract: '请检查标题、正文片段和备注的结构与大小。样本行号须对应实际输入，主题预览的行号数组应为空。',
   processed_evidence: '请核对报告布局、实际存在的样式路径和逐数据集的证据行号。通过工具验证后复核，再交付。',
+  report_empty: '上次交付的报告没有内容。本次有加工记录，必须写出至少一个有内容的板块，并引用至少一行加工记录；规则未命中时如实写出数据呈现的事实。',
   topic_synthesis: '请按主题设计组织至少一个有内容的板块，并引用输入中实际存在的单元 id 或证据 id。',
   // Sent when the platform retries a run that ended without a result.
   retry_turn_limit: '上次运行在允许的轮次内没有完成。请先简要确定字段和统计口径，直接提交最简单可行的结果，避免反复修改。',
@@ -465,12 +466,22 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
           return { script }
         } } })
   }
-  const tasks = input.delegate === true && datasets.length >= 2 ? datasetBriefTasks(title, design, datasets, signal) : []
+  // Dataset sub-agents are opt-in. Measured on a 15-dataset unit, delegation
+  // doubled the conclusion time: three briefs ran up front and the writer still
+  // spent its full window before the retry delivered. The writer computes every
+  // figure from the complete rows through the sandbox, so it writes alone.
+  const tasks = input.delegate === true && datasets.length >= 2 && datasets.length <= 4
+    ? datasetBriefTasks(title, design, datasets, signal) : []
   // A report that contradicts itself is repaired once before it is delivered.
   // The second answer is kept even if a contradiction remains, because a usable
   // report matters more than a perfect one and the deadline is already spent.
   let contradictionsReported = 0
   return runAgent({
+    // No planning stage unless sub-tasks must be assigned to plan steps: the
+    // design already orders the sections, and a model that had to plan first
+    // spent turns on blocked tool calls instead of writing. Measured runs
+    // reached the turn limit twice without ever submitting.
+    planFirst: tasks.length > 0,
     operation: 'processed-conclusion', systemPrompt: tasks.length ? processedReportPrompt + delegatedReportPrompt : processedReportPrompt,
     signal, tools, tasks,
     input: { title, design, datasets: processedManifest(datasets) },
@@ -487,7 +498,10 @@ async function writeProcessedReport(input: Record<string, unknown>, signal: Abor
         return report
       },
       advisoryReview: report => readabilityNotes(report, datasets, unitNames),
-      verification: '数据集范围、加工记录引用与展示规则' },
+      // Show the produced report back to the writer: it cannot see the sandbox
+      // output otherwise, and a writer that cannot verify its own result once
+      // delivered a diagnostic table of dataset row counts instead of findings.
+      verification: report => reportOutline(report) },
   })
 }
 
@@ -661,8 +675,13 @@ createServer({ headersTimeout: 5000, requestTimeout: 15000 }, async (request, re
   // platform asks for it only when its own request has that time left. Both
   // windows stay just under the platform's own attempt budget, so the platform
   // reports the failure instead of the service dying silently.
+  // A dataset preview drafts a card under every scoped rule over up to 50 rows,
+  // which takes as long as a conclusion: measured real-rule runs needed over a
+  // minute, so the short window cut them off before they delivered.
+  const longRun = ['optimize', 'bind-data-rules', 'topic-synthesis', 'preview', 'topic-preview',
+    'generate-analysis', 'repair-analysis', 'processed-conclusion'].includes(operation)
   const deadline = AbortSignal.timeout(operation === 'processed-conclusion' && input.delegate === true ? 330_000
-    : ['optimize','bind-data-rules','topic-synthesis','generate-analysis','repair-analysis','processed-conclusion'].includes(operation) ? 175_000 : 47_000)
+    : longRun ? 175_000 : 47_000)
   try {
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestId = request.headers['x-request-id']

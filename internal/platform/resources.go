@@ -968,10 +968,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	_, blocked := s.releaseImpact(rq, kind, o, next)
-	if blocked != nil {
-		return nil, 0, blocked
-	}
+	affected := s.releaseImpact(rq, kind, o, next)
 	if kind == "topics" {
 		outputs, err := s.prepareTopicOutputs(rq, o.Code, next)
 		if err != nil {
@@ -1002,6 +999,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		rq.audit(objectTypes[kind]+".capability_gaps", o.Code)
 	}
 	response := body{"version": number, "currentVersion": number}
+	if notices := releaseNotices(affected); len(notices) > 0 {
+		response["notices"] = notices
+	}
 	if gaps := capabilityGapView2(checked.gaps); len(gaps) > 0 {
 		response["capabilityGaps"] = gaps
 	}

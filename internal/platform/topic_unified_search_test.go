@@ -471,11 +471,12 @@ func TestTopicUnifiedSearchFollowCompatibility(t *testing.T) {
 	}}
 	server := &Server{tables: map[string]engine.Table{"sales_table": {ID: "sales_table", Fields: []engine.Field{{ID: "region", Type: "string"}}}}}
 	rq := &request{tenant: tenant, account: session{user: "admin"}}
-	if _, err := server.releaseImpact(rq, "scenes", unit, unit.Versions[2]); err != nil {
-		t.Fatalf("ordering distinct value mappings is compatible: %v (%+v)", err, err.Details)
+	if affected := server.releaseImpact(rq, "scenes", unit, unit.Versions[2]); len(affected) != 1 || affected[0].Warning != "" {
+		t.Fatalf("ordering distinct value mappings is compatible: %+v", affected)
 	}
-	if _, err := server.releaseImpact(rq, "scenes", unit, unit.Versions[3]); err == nil || err.Code != "FOLLOWING_DEPENDENCY_CONFLICT" {
-		t.Fatalf("expected to block an incompatible unit switch, got %v", err)
+	affected := server.releaseImpact(rq, "scenes", unit, unit.Versions[3])
+	if len(affected) != 1 || !strings.Contains(affected[0].Warning, "统一参数") {
+		t.Fatalf("an incompatible unit switch must only warn the following topic: %+v", affected)
 	}
 	unitCurrent = 3
 	if err := published.validatePublishedUnifiedSearch(tenant); err == nil {

@@ -268,7 +268,6 @@ export function ErrorNotice({ error, retry, readOnlyRetry = false, operation = '
   if (!error) return null
   const message = error instanceof Error ? error.message : '操作暂时无法完成。'
   const dependents = apiError?.body.details?.dependents
-  const affected = apiError?.body.details?.affected
   const datasetName = apiError?.body.details?.datasetName
   const rule = apiError?.body.field?.match(/^\/config\/agent(Logic|Style)Rules\/(\d+)(?:\/|$)/)
   return <div className="notice notice-error" role="alert" ref={node}>
@@ -284,10 +283,6 @@ export function ErrorNotice({ error, retry, readOnlyRetry = false, operation = '
       {Array.isArray(dependents) && dependents.length > 0 && <ul>
         {dependents.slice(0, 8).map((item, index) => <li key={index}>{item.code} · {item.version ? 'v' + item.version : '草稿'}</li>)}
         {dependents.length > 8 && <li>另有 {dependents.length - 8} 项引用</li>}
-      </ul>}
-      {Array.isArray(affected) && affected.length > 0 && <ul>
-        {affected.slice(0, 8).map((item, index) => <li key={index}>{item.name || item.code} · v{item.version} · {item.problem}</li>)}
-        {affected.length > 8 && <li>另有 {affected.length - 8} 项受影响</li>}
       </ul>}
       {apiError?.requestId && <small>请求 ID {apiError.requestId}</small>}
       <IssueList issues={apiError?.body.issues} />
