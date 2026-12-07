@@ -195,7 +195,7 @@ function ParameterTarget({ base, target, asset, table, takenInputs, readOnly, la
       </Select>
     </div>
     {(target.operator === 'in' || target.operator === 'notIn') &&
-      <small className="muted">调用方可传 JSON 数组或逗号分隔的多个值。</small>}
+      <small className="muted">调用方可传逗号分隔的多个值（如 a,b,c）或 JSON 数组。</small>}
     {field && (legacy ? <div className="control-row">
       <small className="muted">此关联仍使用历史转换规则。</small>
       {!readOnly && supportsField(asset, field.type) && <Button onClick={() => configure(field, 'raw')}>改用原值自动转换</Button>}

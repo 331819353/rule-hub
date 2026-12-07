@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check an authorized business watermark in a pinned Rule Hub conclusions output (macOS/Linux, Python 3.9+)."""
+"""Check an authorized business watermark in a pinned Rule Hub SSE conclusions output (macOS/Linux, Python 3.9+)."""
 
 import ipaddress
 import json
@@ -55,15 +55,26 @@ def config_file(path):
     return cfg
 
 
+def _valid_secret(value):
+    return bool(value) and value.isascii() and value.isprintable() and not any(ch.isspace() for ch in value)
+
+
 def client_from_env():
-    url, key = os.environ.get("RULEHUB_URL", ""), os.environ.get("RULEHUB_API_KEY", "")
+    url = os.environ.get("RULEHUB_URL", "")
     parsed = urlsplit(url)
     host = parsed.hostname or ""
     if parsed.scheme != "https" and host != "localhost" and not ipaddress.ip_address(host).is_loopback:
         raise ValueError
-    if not key or not key.isascii() or not key.isprintable() or any(ch.isspace() for ch in key):
+    username = os.environ.get("RULEHUB_USERNAME", "")
+    password = os.environ.get("RULEHUB_PASSWORD", "")
+    access_token = os.environ.get("RULEHUB_ACCESS_TOKEN", "")
+    if username or password:
+        if not (_valid_secret(username) and _valid_secret(password)):
+            raise ValueError
+        return RuleHub(url, username=username, password=password, timeout=TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
+    if not _valid_secret(access_token):
         raise ValueError
-    return RuleHub(url, key, timeout=TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
+    return RuleHub(url, access_token=access_token, timeout=TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
 
 
 def fetch(client, cfg):
@@ -101,11 +112,13 @@ def watermarks(payload, path):
 
 
 def evaluate(payload, cfg, now):
-    if not isinstance(payload, dict) or type(payload.get("serviceVersion")) is not int or payload["serviceVersion"] != cfg["serviceVersion"]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("sections"), list):
         return {"status": "query_error", "reason": "unexpected_response"}
-    sections = payload.get("sections", [])
+    if "serviceVersion" in payload and (type(payload.get("serviceVersion")) is not int or payload["serviceVersion"] != cfg["serviceVersion"]):
+        return {"status": "query_error", "reason": "unexpected_response"}
+    sections = payload["sections"]
     if (payload.get("complete") is False or payload.get("nextCursor")
-            or isinstance(sections, list) and any(isinstance(s, dict) and s.get("nextCursor") for s in sections)):
+            or any(isinstance(s, dict) and s.get("nextCursor") for s in sections)):
         return {"status": "unknown", "reason": "incomplete_result"}
     try:
         values = list(watermarks(payload, cfg["watermarkPath"]))
@@ -141,7 +154,12 @@ def check(path):
         payload = fetch(client, cfg)
         return evaluate(payload, cfg, datetime.now(timezone.utc))
     except RuleHubError as exc:
-        reason = "response_too_large" if exc.code == "RESPONSE_TOO_LARGE" else "http_error"
+        if exc.code == "RESPONSE_TOO_LARGE":
+            reason = "response_too_large"
+        elif getattr(exc, "stream_error", False):
+            reason = "stream_error"
+        else:
+            reason = "http_error"
         return {"status": "query_error", "reason": reason, "httpStatus": exc.status}
     except TimeoutError:
         return {"status": "query_error", "reason": "timeout"}
@@ -154,7 +172,7 @@ def check(path):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--help"]:
-        print("Usage: python3 scripts/check_freshness.py CONFIG.json\nSet RULEHUB_URL and RULEHUB_API_KEY.")
+        print("Usage: python3 scripts/check_freshness.py CONFIG.json\nSet RULEHUB_URL and RULEHUB_USERNAME/RULEHUB_PASSWORD (or RULEHUB_ACCESS_TOKEN).")
         sys.exit(0)
     result = check(sys.argv[1]) if len(sys.argv) == 2 else {"status": "config_error", "reason": "expected_config_file"}
     print(json.dumps(result, separators=(",", ":")))

@@ -33,7 +33,7 @@ export function TypedValue({ label, type, value, change, readOnly, choices }: {
   if (type === 'stringList') {
     const items = arrayValue<string>(value)
     return <TextInput label={label} hint="用逗号分隔" value={items.join(',')} readOnly={readOnly}
-      onChange={e => change(e.target.value.split(',').map(entry => entry.trim()))} />
+      onChange={e => change(e.target.value.split(/[,，]/).map(entry => entry.trim()))} />
   }
   const input = String(value ?? '')
   if (type === 'date') return <DateInput label={label} value={input} onValueChange={change} readOnly={readOnly} />

@@ -1,7 +1,7 @@
-import { Check, Copy, KeyRound, Plus, RefreshCw } from 'lucide-react'
+import { Check, Copy, KeyRound, Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
-import { admin, collect, formatTime, type Collection, type Resource } from './api'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, TableScroll, TextInput, useLoad } from './ui'
+import { admin, collect, formatTime, withBase, type Collection, type Resource } from './api'
+import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Status, TableScroll, TextInput, useLoad } from './ui'
 
 type Output = 'conclusions'
 type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>> }
@@ -14,13 +14,22 @@ function formatServiceOutputs(services: Record<string, object>) {
 type APIKey = {
   keyId: string
   name: string
-  prefix: string
+  username?: string
+  password?: string
+  prefix?: string
+  tokenEndpoint?: string
   topics: Record<string, string>
   createdAt: string
-  expiresAt?: string
   bindings?: Record<string, { callerId?: string; services: Record<string, object> }>
   revokedAt?: string
-  apiKey?: string
+}
+type IssuedCredential = {
+  keyId: string
+  name: string
+  username: string
+  password: string
+  tokenEndpoint: string
+  reset?: boolean
 }
 
 type KeyCall = {
@@ -146,61 +155,110 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const result = useLoad(signal => collect<APIKey>('/api-keys', signal), '/api-keys')
   const catalog = useLoad(signal => collect<Topic>('/catalog/topics', signal), '/catalog/topics')
   const [name, setName] = useState('')
+  const [username, setUsername] = useState('')
   const callers = useLoad(signal => collect<Caller>('/catalog/callers', signal), '/catalog/callers')
   const [selected, setSelected] = useState<Topic[]>([])
-  const [validDays, setValidDays] = useState('30')
   const [accounts, setAccounts] = useState<Record<string, string>>({})
-  const [issued, setIssued] = useState<APIKey>()
+  const [issued, setIssued] = useState<IssuedCredential>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  const [copied, setCopied] = useState(false)
+  const [copiedField, setCopiedField] = useState<'username' | 'password' | 'curl' | ''>('')
   const [copyError, setCopyError] = useState<unknown>()
   const [active, setActive] = useState<APIKey>()
   const dialog = useRef<HTMLDialogElement>(null)
   const dialogTitle = useId()
   const available = catalog.data?.filter(topic => !!topic.scope && topic.apiCallable === true) ?? []
 
+  async function copyText(field: 'username' | 'password' | 'curl', value: string, fallback: string) {
+    setCopyError(undefined)
+    setCopiedField('')
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopiedField(field)
+    } catch {
+      setCopyError(new Error(fallback))
+    }
+  }
+
+  const tokenEndpointPath = issued?.tokenEndpoint || '/api/v1/auth/token'
+  const tokenEndpointUrl = new URL(withBase(tokenEndpointPath), window.location.origin).href
+  const tokenCurl = issued ? [
+    `curl -sS -X POST '${tokenEndpointUrl}' \\`,
+    `  -H 'Content-Type: application/json' \\`,
+    `  -d '${JSON.stringify({ username: issued.username, password: issued.password }).replaceAll("'", "'\\''")}'`,
+  ].join('\n') : ''
+
   return <>
     <PageHead title="API Key 管理" actions={<Button primary aria-haspopup="dialog" onClick={() => {
-      setName(''); setValidDays('30'); setSelected([]); setAccounts({}); setError(undefined); dialog.current?.showModal()
+      setName(''); setUsername(''); setSelected([]); setAccounts({}); setError(undefined); dialog.current?.showModal()
     }}><Plus size={16} />新建 API Key</Button>} />
     <div className="card-stack">
-      {issued && <Card title="新签发的 API Key" subtitle="密钥只在创建后显示一次。" tone="highlight">
-        <div className="control-row management-toolbar">
-          <label className="search"><span className="sr-only">API Key</span>
-            <input type="text" className="monospace" value={issued.apiKey} readOnly onFocus={event => event.currentTarget.select()} />
-          </label>
-          <div className="actions">
-            <Button onClick={async () => {
-              setCopyError(undefined)
-              setCopied(false)
-              try { await navigator.clipboard.writeText(issued.apiKey ?? ''); setCopied(true) } catch {
-                setCopyError(new Error('请选中密钥并手动复制。'))
-              }
-            }}>{copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied ? '已复制' : '复制'}</Button>
-            <Button onClick={() => { setIssued(undefined); setCopyError(undefined) }}>关闭</Button>
+      {issued && <Card title={issued.reset ? `已重置换票密码 · ${issued.name}` : `新签发的换票凭据 · ${issued.name}`}
+        subtitle="换票密码仅显示一次，请妥善保存。凭据长期有效，直至手动撤销。" tone="highlight"
+        actions={<Button onClick={() => { setIssued(undefined); setCopyError(undefined); setCopiedField('') }}>关闭</Button>}>
+        <div className="fields">
+          <div className="actions topic-api-toolbar">
+            <TextInput label="换票账号" className="monospace" value={issued.username} readOnly onFocus={event => event.currentTarget.select()} />
+            <Button onClick={() => void copyText('username', issued.username, '请选中换票账号并手动复制。')}>
+              {copiedField === 'username' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+              {copiedField === 'username' ? '已复制账号' : '复制账号'}
+            </Button>
+          </div>
+          <div className="actions topic-api-toolbar">
+            <TextInput label="换票密码" className="monospace" value={issued.password} readOnly onFocus={event => event.currentTarget.select()} />
+            <Button onClick={() => void copyText('password', issued.password, '请选中换票密码并手动复制。')}>
+              {copiedField === 'password' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+              {copiedField === 'password' ? '已复制密码' : '复制密码'}
+            </Button>
+          </div>
+          <div className="control-row management-toolbar">
+            <p className="topic-api-path">换票接口 <code>POST {tokenEndpointPath}</code></p>
+            <Button className="compact-button" onClick={() => void copyText('curl', tokenCurl, '请手动复制换票命令。')}>
+              {copiedField === 'curl' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+              {copiedField === 'curl' ? '已复制换票 cURL' : '复制换票 cURL'}
+            </Button>
           </div>
         </div>
-        <span className="sr-only" role="status">{copied ? '密钥已复制。' : ''}</span>
+        <span className="sr-only" role="status">{copiedField ? '内容已复制。' : ''}</span>
         <ErrorNotice error={copyError} />
       </Card>}
       <Card>
         {result.loading && <Loading />}
         <ErrorNotice error={result.error} retry={result.reload} />
         {result.data?.length ? <TableScroll label="API Key 列表"><table className="management-list-table">
-          <thead><tr><th scope="col">名称</th><th scope="col">授权主题</th><th scope="col">到期时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">名称</th><th scope="col">换票账号</th><th scope="col">授权主题</th><th scope="col">有效期</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
           <tbody>{result.data.map(key => <tr key={key.keyId}>
-            <th scope="row" className="management-description">{key.name}<code className="subline">{key.prefix}…</code></th>
+            <th scope="row" className="management-description">{key.name}</th>
+            <td data-label="换票账号" className="management-description"><code>{key.username || (key.prefix ? key.prefix + '…' : '—')}</code></td>
             <td data-label="授权主题" className="management-description row-description">{Object.keys(key.topics).map(code => {
               const binding = key.bindings?.[code]
               return <div key={code}>{code}<small className="subline">{binding?.callerId
                 ? formatServiceOutputs(binding.services) + ' · ' + binding.callerId
                 : '历史凭据 · 使用主题所有者授权'}</small></div>
-            })}</td><td data-label="到期时间" className="management-date">{key.expiresAt ? formatTime(key.expiresAt) : '长期有效'}</td>
-            <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : key.expiresAt && Date.parse(key.expiresAt) <= Date.now() ? 'expired' : 'active'} /></td>
+            })}</td>
+            <td data-label="有效期" className="management-date">{key.revokedAt ? '已撤销' : '长期有效（账号密码换票）'}</td>
+            <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : 'active'} /></td>
             <td className="row-actions"><div className="actions management-table-actions">
               <Button className="compact-button" onClick={() => setActive(key)}>调用记录</Button>
-              {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key" description={key.name}
+              {!key.revokedAt && <ConfirmAction compact title="重置换票密码"
+                description={`重置「${key.name}」的换票密码后，旧密码和此前已换取的所有访问票据都将立即失效。`}
+                confirmLabel="确认重置" pendingLabel="正在重置…" action={async () => {
+                  const rotated = await admin<{ keyId: string; username: string; password: string; tokenEndpoint?: string }>(
+                    '/api-keys/' + encodeURIComponent(key.keyId) + '/reset-password', { method: 'POST', csrf, body: {} })
+                  setIssued({
+                    keyId: rotated.keyId,
+                    name: key.name,
+                    username: rotated.username,
+                    password: rotated.password,
+                    tokenEndpoint: rotated.tokenEndpoint || '/api/v1/auth/token',
+                    reset: true,
+                  })
+                  setCopiedField('')
+                  setCopyError(undefined)
+                  result.reload()
+                }}><RotateCcw size={14} aria-hidden="true" />重置密码</ConfirmAction>}
+              {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key"
+                description={`撤销「${key.name}」后，该换票账号及此前已换取的所有访问票据将立即失效。`}
                 confirmLabel="确认撤销" pendingLabel="正在撤销…" action={async () => {
                   await admin('/api-keys/' + encodeURIComponent(key.keyId), { method: 'DELETE', csrf })
                   if (issued?.keyId === key.keyId) setIssued(undefined)
@@ -220,12 +278,20 @@ export function APIKeys({ csrf }: { csrf: string }) {
         if (busy || !name.trim() || !selected.length) return
         setBusy(true); setError(undefined)
         try {
-          setIssued(await admin<APIKey>('/api-keys', { method: 'POST', csrf, body: {
-            name, expiresAt: new Date(Date.now() + Number(validDays) * 86400000).toISOString(),
+          const created = await admin<APIKey>('/api-keys', { method: 'POST', csrf, body: {
+            name: name.trim(),
+            ...(username.trim() ? { username: username.trim() } : {}),
             topics: selected.map(topic => ({ code: topic.code, scope: topic.scope, callerId: accounts[topic.code],
               outputTypes: ['conclusions'] })),
-          } }))
-          setCopied(false)
+          } })
+          setIssued({
+            keyId: created.keyId,
+            name: created.name,
+            username: created.username || '',
+            password: created.password || '',
+            tokenEndpoint: created.tokenEndpoint || '/api/v1/auth/token',
+          })
+          setCopiedField('')
           setCopyError(undefined)
           result.reload()
           dialog.current?.close()
@@ -237,10 +303,11 @@ export function APIKeys({ csrf }: { csrf: string }) {
       }}>
         <h2 id={dialogTitle}>新建 API Key</h2>
         <div className="fields dialog-body">
+          <Guidance>凭据长期有效（直至手动撤销）。调用方使用换票账号与密码调用 <code>POST /api/v1/auth/token</code> 获取临时访问票据（Bearer Token）。</Guidance>
           <div className="field-grid key-identity">
             <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
-            <TextInput label="有效天数" type="number" min={1} max={90} step={1} required value={validDays}
-              onChange={event => setValidDays(event.target.value)} />
+            <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._-]{3,64}"
+              hint="选填，3–64 位字母、数字、点、下划线或连字符。" readOnly={busy} onChange={event => setUsername(event.target.value)} />
           </div>
           {catalog.loading && <Loading label="正在读取主题" />}
           <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />

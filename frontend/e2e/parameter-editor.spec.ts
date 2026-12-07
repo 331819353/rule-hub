@@ -328,6 +328,11 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
 
     const selectedLabels = page.getByRole('form', { name: '预览检索条件' }).locator('[name="selected_labels"]')
     await expect(selectedLabels).toBeVisible()
+    const commaPreview = page.waitForResponse(response => isTopicPreview(response) &&
+      response.request().postDataJSON().params?.selected_labels === 'EAST,WEST')
+    await selectedLabels.fill('EAST， WEST, ')
+    expect((await commaPreview).status()).toBe(200)
+
     const filteredPreview = page.waitForResponse(response => isTopicPreview(response) &&
       Array.isArray(response.request().postDataJSON().params?.selected_labels))
     await selectedLabels.fill(JSON.stringify(['East, Inc.', 'WEST']))

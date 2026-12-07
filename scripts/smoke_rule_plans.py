@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from five_source_fixtures import api_fixture, command, database_containers, platform_fixture, provision
-from smoke import Client, publish, require, save
+from smoke import Client, exchange_ticket, publish, require, save
 from smoke_five_sources import register_fixture_table
 
 
@@ -106,34 +106,37 @@ def exercise(client, ports):
         "name": "inventory-agent",
         "topics": [{"scope": scope, "code": topic_code, "outputTypes": ["conclusions"]}],
     }, status=201)
-    key = issued["apiKey"]
+    key = exchange_ticket(client, issued["username"], issued["password"])
     path = "/api/v1/topics/" + topic_code
 
-    discovered, _ = client.request("GET", "/api/v1/topics", extra_headers={"X-API-Key": key})
+    discovered, _ = client.request("GET", "/api/v1/topics", token=key)
     matched = [item for item in discovered["items"] if item["topicCode"] == topic_code]
     require(len(matched) == 1 and matched[0]["outputs"] == {"conclusions": 1},
             "topic discovery exposes conclusions version 1 only")
 
-    contract, _ = client.request("GET", path + "/openapi.json?serviceVersion=1", extra_headers={"X-API-Key": key})
-    require(path + "/conclusions" in contract["paths"]
+    contract, _ = client.request("GET", path + "/openapi.json?serviceVersion=1", token=key)
+    require("/api/v1/auth/token" in contract["paths"]
+            and path + "/conclusions" in contract["paths"]
             and path + "/rules" not in contract["paths"]
             and path + "/data" not in contract["paths"],
-            "OpenAPI advertises conclusions endpoint only")
-    client.request("GET", path + "/rules", extra_headers={"X-API-Key": key}, status=404, error="RESOURCE_NOT_FOUND")
-    client.request("POST", path + "/data", {"params": {}}, extra_headers={"X-API-Key": key}, status=404, error="RESOURCE_NOT_FOUND")
+            "OpenAPI advertises ticket exchange and conclusions endpoint only")
+    require("text/event-stream" in contract["paths"][path + "/conclusions"]["post"]["responses"]["200"]["content"],
+            "OpenAPI conclusions endpoint advertises SSE text/event-stream")
+    client.request("GET", path + "/rules", token=key, status=404, error="RESOURCE_NOT_FOUND")
+    client.request("POST", path + "/data", {"params": {}}, token=key, status=404, error="RESOURCE_NOT_FOUND")
 
     # Publish v2 and verify pinned v1 vs latest version resolution on parameter contract.
     current = client.admin("GET", topic_path)
     rev2 = save(client, topic_path, current["draftRevision"], {**topic_config, "description": "第二版"})
     publish(client, topic_path, rev2, previous=1)
-    v1_params, _ = client.request("GET", path + "/conclusions/parameters?serviceVersion=1", extra_headers={"X-API-Key": key})
-    latest_params, _ = client.request("GET", path + "/conclusions/parameters", extra_headers={"X-API-Key": key})
+    v1_params, _ = client.request("GET", path + "/conclusions/parameters?serviceVersion=1", token=key)
+    latest_params, _ = client.request("GET", path + "/conclusions/parameters", token=key)
     require(v1_params["serviceVersion"] == 1 and latest_params["serviceVersion"] == 2,
             "pinned v1 and latest v2 resolve independently after publishing v2")
 
     client.admin("DELETE", f"/api-keys/{issued['keyId']}")
-    client.request("GET", path + "/conclusions/parameters", extra_headers={"X-API-Key": key},
-                   status=401, error="UNAUTHENTICATED")
+    client.request("GET", path + "/conclusions/parameters", token=key,
+                   status=401, error="INVALID_TICKET")
     print("PASS deterministic rule-config publish, conflict gating, and conclusion-only topic contract on MySQL + HTTP", flush=True)
 
 
@@ -186,11 +189,12 @@ def main():
                 issued = client.admin("POST", "/api-keys", {"name": "synthetic-release-check", "topics": [
                     {"scope": scope, "code": topic["code"], "outputTypes": ["conclusions"]},
                 ]}, status=201)
-                path, key = "/api/v1/topics/" + topic["code"], issued["apiKey"]
+                path, creds = "/api/v1/topics/" + topic["code"], (issued["username"], issued["password"])
             with platform_fixture(directory, release, ports) as url:
                 reader = Client(url)
-                reader.request("GET", path + "/rules", extra_headers={"X-API-Key": key}, status=404, error="RESOURCE_NOT_FOUND")
-                params, _ = reader.request("GET", path + "/conclusions/parameters?serviceVersion=1", extra_headers={"X-API-Key": key})
+                key = exchange_ticket(reader, creds[0], creds[1])
+                reader.request("GET", path + "/rules", token=key, status=404, error="RESOURCE_NOT_FOUND")
+                params, _ = reader.request("GET", path + "/conclusions/parameters?serviceVersion=1", token=key)
                 require(params["serviceVersion"] == 1, "release executable serves pinned conclusion parameters")
             require(release_digest(release) == digest, "the checked release executable changed during verification")
             print(f"PASS production executable sha256={digest}; conclusion-only contract verified", flush=True)

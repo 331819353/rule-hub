@@ -2,7 +2,7 @@ import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { admin, collect, recordPath, textValue } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
-import { parameterShapes, parameterTypeLabel, parameterTypes, parseShapedParameter, rangeParameterTypes, type ParameterAsset, type ParameterShape, type ParameterType } from './parameterAssetConfig'
+import { formatParameterValue, parameterShapes, parameterTypeLabel, parameterTypes, parseShapedParameter, rangeParameterTypes, type ParameterAsset, type ParameterShape, type ParameterType } from './parameterAssetConfig'
 import { Button, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 const blankParameter = { name: '', code: '', description: '', type: 'string' as ParameterType, shape: 'scalar' as ParameterShape, defaultText: '' }
@@ -26,7 +26,7 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
   // Load the stored value into the editor, preserving zero and false as text.
   function open(item?: ParameterAsset) {
     setCurrent(item)
-    setForm(item ? { ...item, shape: item.shape ?? 'scalar', defaultText: textValue(item.default) } : blankParameter)
+    setForm(item ? { ...item, shape: item.shape ?? 'scalar', defaultText: formatParameterValue(item.default, item.shape ?? 'scalar') } : blankParameter)
     setError(undefined)
     dialog.current?.showModal()
   }
@@ -75,7 +75,7 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
           {canManage && <th scope="col">操作</th>}</tr></thead>
         <tbody>{visible.map(item => <tr key={(item.scope ?? base) + '/' + item.parameterId}>
           <th scope="row" className="management-description">{item.name}</th><td data-label="编码" className="management-description"><code>{item.code}</code></td><td data-label="类型">{parameterTypeLabel(item)}</td>
-          <td data-label="默认值" className="management-description">{textValue(item.default) || '—'}</td><td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
+          <td data-label="默认值" className="management-description">{formatParameterValue(item.default, item.shape) || '—'}</td><td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
           {canManage && <td className="row-actions"><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
             <DeleteParameter item={item} path={item.scope ? recordPath(item.scope) : base} csrf={csrf} disabled={busy}
               onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload() }} />
@@ -136,7 +136,7 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
 
 // Give list and range defaults the same input syntax as the preview editor.
 function defaultHint(type: ParameterType, shape: ParameterShape) {
-  const shapeHint = shape === 'list' ? '逗号分隔或 JSON 数组。' : shape === 'range' ? '输入下界,上界，或包含 min、max 的 JSON 对象。' : ''
+  const shapeHint = shape === 'list' ? '多个值用逗号分隔，例如 冰箱,洗衣机,空调。' : shape === 'range' ? '输入下界,上界，或包含 min、max 的 JSON 对象。' : ''
   const formatHint = type === 'date' ? '日期格式为 YYYY-MM-DD。' : type === 'timestamp' ? '时间戳使用 RFC3339 或本地日期时间。' : ''
   return '预览未填写此参数时使用。' + shapeHint + formatHint
 }

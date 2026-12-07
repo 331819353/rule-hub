@@ -282,6 +282,14 @@ def check_temporary_sample(client, tenant, prefix, details_config, daily_config)
             f"{tenant} only reads its own synthetic aggregates")
 
 
+def exchange_ticket(client, username, password):
+    result, _ = client.request("POST", "/api/v1/auth/token", {"username": username, "password": password})
+    token = result.get("accessToken", "")
+    require(result.get("tokenType") == "Bearer" and token.startswith("rht_") and result.get("expiresIn", 0) > 0,
+            "ticket exchange returns a short-lived Bearer rht_ ticket")
+    return token
+
+
 def query(client, path, token, payload, **kwargs):
     return client.request("POST", path, payload, token=token, **kwargs)[0]
 
@@ -461,39 +469,57 @@ def run(base_url):
     blocked_scene = client.admin("DELETE", details, status=409, error="DEPENDENCY_CONFLICT")
     require(blocked_scene["error"]["details"]["dependents"], "scene deletion reports referencing resources")
 
-    # External API is converged to conclusions only.
+    # External API uses long-lived username/password ticket exchange and SSE conclusions only.
     issued = client.admin("POST", "/api-keys", {
         "name": f"工单结论冒烟 {suffix}",
         "topics": [{"scope": scope, "code": topic_code, "outputTypes": ["conclusions"]}],
     }, status=201)
-    api_key = issued["apiKey"]
     key_id = issued["keyId"]
+    username = issued["username"]
+    password = issued["password"]
+    require(username and password and issued.get("expiresAt") is None,
+            "issued API key is long-lived with username and one-time password")
+    client.request("POST", "/api/v1/auth/token", {"username": username, "password": "wrong-password-123"},
+                   status=401, error="INVALID_CREDENTIALS")
+    ticket = exchange_ticket(client, username, password)
+    # Raw password is rejected on topic routes.
+    client.request("GET", "/api/v1/topics", token=password, status=401, error="INVALID_TICKET")
+
     topic_api = f"/api/v1/topics/{topic_code}"
-    discovered, _ = client.request("GET", "/api/v1/topics", extra_headers={"X-API-Key": api_key})
+    discovered, _ = client.request("GET", "/api/v1/topics", token=ticket)
     matched = [item for item in discovered["items"] if item["topicCode"] == topic_code]
     require(len(matched) == 1 and matched[0]["outputs"] == {"conclusions": topic_v},
             "topic discovery exposes conclusions output only")
-    contract, _ = client.request("GET", topic_api + f"/openapi.json?serviceVersion={topic_v}",
-                                 extra_headers={"X-API-Key": api_key})
-    require(topic_api + "/conclusions" in contract["paths"]
+    contract, _ = client.request("GET", topic_api + f"/openapi.json?serviceVersion={topic_v}", token=ticket)
+    require("/api/v1/auth/token" in contract["paths"]
+            and topic_api + "/conclusions" in contract["paths"]
             and topic_api + "/rules" not in contract["paths"]
             and topic_api + "/data" not in contract["paths"],
-            "OpenAPI contract exposes conclusions endpoint only")
-    params_doc, _ = client.request("GET", topic_api + f"/conclusions/parameters?serviceVersion={topic_v}",
-                                   extra_headers={"X-API-Key": api_key})
+            "OpenAPI contract exposes ticket exchange and conclusions endpoint only")
+    conclusions_200 = contract["paths"][topic_api + "/conclusions"]["post"]["responses"]["200"]["content"]
+    require("text/event-stream" in conclusions_200, "OpenAPI conclusions endpoint advertises SSE text/event-stream")
+    params_doc, _ = client.request("GET", topic_api + f"/conclusions/parameters?serviceVersion={topic_v}", token=ticket)
     require(params_doc["serviceVersion"] == topic_v, "conclusions parameters report pinned service version")
     client.request("POST", topic_api + "/conclusions", {"params": PARAMS}, status=401, error="UNAUTHENTICATED")
     client.request("POST", topic_api + "/conclusions",
                    {"params": {**PARAMS, "endDateExclusive": PARAMS["startDate"]}},
-                   extra_headers={"X-API-Key": api_key}, status=400, error="INVALID_PARAMETERS")
-    client.request("GET", topic_api + "/rules", extra_headers={"X-API-Key": api_key},
-                   status=404, error="RESOURCE_NOT_FOUND")
-    client.request("POST", topic_api + "/data", {"params": PARAMS}, extra_headers={"X-API-Key": api_key},
-                   status=404, error="RESOURCE_NOT_FOUND")
+                   token=ticket, status=400, error="INVALID_PARAMETERS")
+    client.request("GET", topic_api + "/rules", token=ticket, status=404, error="RESOURCE_NOT_FOUND")
+    client.request("POST", topic_api + "/data", {"params": PARAMS}, token=ticket, status=404, error="RESOURCE_NOT_FOUND")
+
+    # Resetting password immediately invalidates previously exchanged tickets.
+    rotated = client.admin("POST", f"/api-keys/{key_id}/reset-password", {})
+    require(rotated["username"] == username and rotated["password"] and rotated["password"] != password,
+            "reset-password rotates credential secret")
+    client.request("GET", "/api/v1/topics", token=ticket, status=401, error="INVALID_TICKET")
+    new_ticket = exchange_ticket(client, username, rotated["password"])
+    client.request("GET", "/api/v1/topics", token=new_ticket)
+
     client.admin("DELETE", f"/api-keys/{key_id}")
-    client.request("GET", "/api/v1/topics", extra_headers={"X-API-Key": api_key},
-                   status=401, error="UNAUTHENTICATED")
-    print("PASS conclusion-only external topic discovery, OpenAPI, parameter validation and API key revocation")
+    client.request("GET", "/api/v1/topics", token=new_ticket, status=401, error="INVALID_TICKET")
+    client.request("POST", "/api/v1/auth/token", {"username": username, "password": rotated["password"]},
+                   status=401, error="INVALID_CREDENTIALS")
+    print("PASS long-lived ticket exchange, password reset, SSE conclusion OpenAPI, parameter validation and revocation")
 
     other = Client(base_url)
     other.login("secondary")

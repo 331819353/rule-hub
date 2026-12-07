@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS rulehub_api_keys (
 
 ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS expires_at timestamptz;
 ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS bindings jsonb;
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS username text;
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS password_hash text;
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 1;
+CREATE UNIQUE INDEX IF NOT EXISTS rulehub_api_keys_username_unique
+    ON rulehub_api_keys (username) WHERE username IS NOT NULL AND username <> '';
 
 CREATE TABLE IF NOT EXISTS rulehub_api_key_calls (
     request_id text PRIMARY KEY,

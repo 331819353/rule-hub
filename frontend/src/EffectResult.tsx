@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { adminPreviewStream, APIError, defaultBusinessTimeZone, formatTime, textValue, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
-import { type ParameterAsset } from './parameterAssetConfig'
+import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
@@ -220,7 +220,8 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
     const values = Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, textValue(value)]))
     const overrides = definitions.filter(parameter => {
       const value = values[textValue(parameter.name)]
-      return value?.trim() && value !== textValue(parameter.default)
+      const defaultText = formatParameterValue(parameter.default, textValue(parameter.shape))
+      return value?.trim() && value.trim() !== defaultText
     })
     debounceSearch.current = debounce
     setPreviewSearch({ key: searchKey, ...makeParams(overrides, values) })
@@ -279,7 +280,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
           const format = textValue(param.inputFormat) || (param.type === 'timestamp' ? 'RFC3339' : 'YYYYMMDD')
           const shape = textValue(param.shape)
           const shaped = shape === 'list' || shape === 'range'
-          const defaultValue = textValue(param.default)
+          const defaultValue = formatParameterValue(param.default, shape)
           const options = Array.isArray(param.enum) ? param.enum : param.type === 'boolean' ? [true, false] : []
           const datePattern = format === 'YYYYMMDD' ? '[0-9]{8}' : format === 'YYYY/MM/DD'
             ? '[0-9]{4}/[0-9]{2}/[0-9]{2}' : '[0-9]{4}-[0-9]{2}-[0-9]{2}'
@@ -290,7 +291,7 @@ export function TopicEffectPreview({ path, csrf, active, config, draftRevision, 
           </Select> : <TextInput key={index} name={name} label={label}
             defaultValue={defaultValue}
             inputMode={shaped ? undefined : param.type === 'integer' || (param.type === 'date' && format === 'YYYYMMDD') ? 'numeric' : param.type === 'decimal' ? 'decimal' : undefined}
-            placeholder={shape === 'list' ? '逗号分隔或 JSON 数组' : shape === 'range' ? '下界,上界 或 JSON 对象'
+            placeholder={shape === 'list' ? '多个值用逗号分隔，例如 a,b,c' : shape === 'range' ? '下界,上界 或 JSON 对象'
               : param.type === 'date' || param.type === 'timestamp' ? format : undefined}
             pattern={!shaped && param.type === 'date' ? datePattern : undefined} />
         })}

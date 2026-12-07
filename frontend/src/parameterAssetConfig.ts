@@ -1,4 +1,4 @@
-import { arrayValue, collect, type JsonObject } from './api'
+import { arrayValue, collect, textValue, type JsonObject } from './api'
 
 export const parameterTypes = { string: '文本', date: '日期', timestamp: '时间戳', integer: '整数', decimal: '小数', boolean: '布尔值' }
 export type ParameterType = keyof typeof parameterTypes
@@ -89,13 +89,50 @@ export function parameterAssetDefault(asset: ParameterAsset | undefined, shape?:
   return { default: value, usesAssetDefault: true }
 }
 
+function isPlainCommaListItem(value: unknown): value is string | number | boolean {
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return false
+  const text = String(value)
+  if (!text || text !== text.trim()) return false
+  return !/[,，"\r\n]/.test(text)
+}
+
+// Format parameter values for display and text inputs. List/array values render
+// as clean comma-separated text (e.g. `冰箱,洗衣机,空调`), falling back to JSON
+// only when an element contains delimiters that would be ambiguous in CSV form.
+export function formatParameterValue(value: unknown, shape?: string): string {
+  if (value === undefined || value === null) return ''
+  if (shape === 'list' || Array.isArray(value)) {
+    const items = Array.isArray(value) ? value : [value]
+    if (items.length > 0 && items.every(isPlainCommaListItem) && !String(items[0]).startsWith('[')) {
+      return items.map(String).join(',')
+    }
+    return JSON.stringify(items)
+  }
+  return textValue(value)
+}
+
+// Format list parameter values for JSON request examples using clean `a,b,c`
+// strings when unambiguous, otherwise preserving the array form.
+export function formatListExampleValue(value: unknown): unknown {
+  const items = Array.isArray(value) ? value : [value]
+  if (items.length > 0 && items.every(isPlainCommaListItem) && !String(items[0]).startsWith('[')) {
+    return items.map(String).join(',')
+  }
+  return items
+}
+
 // Parse list and range fields shared by the catalog editor and preview inputs.
 // Numeric JSON members stay as text when precision would otherwise be lost.
 export function parseShapedParameter(raw: string, shape: string, type: string): unknown {
   const text = raw.trim()
-  if (shape === 'list' && !text.startsWith('[')) return raw
+  if (shape === 'list' && !text.startsWith('[')) {
+    if (text.includes('"')) return raw
+    const items = text.split(/[,，]/).map(item => item.trim()).filter(Boolean)
+    if (!items.length) throw new Error('请至少输入一项值。')
+    return items.join(',')
+  }
   if (shape === 'range' && !text.startsWith('{')) {
-    const bounds = text.split(',').map(value => value.trim())
+    const bounds = text.split(/[,，]/).map(value => value.trim())
     if (bounds.length !== 2 || !bounds.some(Boolean)) throw new Error('请用逗号分隔上下界，可留空其中一端。')
     return { min: bounds[0] || undefined, max: bounds[1] || undefined }
   }

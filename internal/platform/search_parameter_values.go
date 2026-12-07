@@ -115,7 +115,7 @@ func parseSearchList(input any) ([]any, error) {
 			values = append(values, item)
 		}
 	case string:
-		reader := csv.NewReader(strings.NewReader(list))
+		reader := csv.NewReader(strings.NewReader(normalizeFullWidthListCommas(list)))
 		reader.TrimLeadingSpace = true
 		fields, err := reader.Read()
 		if err != nil {
@@ -138,6 +138,30 @@ func parseSearchList(input any) ([]any, error) {
 		return nil, errors.New("清单须包含 1 至 500 项")
 	}
 	return values, nil
+}
+
+// normalizeFullWidthListCommas converts unquoted full-width Chinese commas (，)
+// into ASCII commas so list inputs accept both "a,b,c" and "a，b，c" while
+// keeping quoted literals intact.
+func normalizeFullWidthListCommas(raw string) string {
+	if !strings.ContainsRune(raw, '，') {
+		return raw
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	inQuotes := false
+	for _, r := range raw {
+		switch {
+		case r == '"':
+			inQuotes = !inQuotes
+			out.WriteRune(r)
+		case r == '，' && !inQuotes:
+			out.WriteByte(',')
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }
 
 func (p topicSearchParameter) normalizeScalar(input any, field string, nullable bool) (any, error) {

@@ -55,6 +55,7 @@ type Server struct {
 	haierGrants                                haierSessions
 	sceneSearch                                *sceneSearch
 	dailyCache                                 *redis.Client
+	tokenLimiter                               authTokenLimiter
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -151,8 +152,12 @@ type request struct {
 	sessionDigest          string
 	ownerMode              bool
 	apiKeyID, apiTopicCode string
+	apiTokenVersion        int
 	agentBodyDigest        string
 	previewStream          *previewStream
+	sseStarted             bool
+	rawResponse            bool
+	executionRecorded      bool
 	// apiInputScopes caches writable API request parameters per source for one request.
 	apiInputScopes map[string][]string
 }
@@ -222,6 +227,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, body{"status": "ready"})
 		return
 	}
+	if r.URL.Path == authTokenPath {
+		if r.Method != http.MethodPost {
+			rq.fail(issue(http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "请使用 POST 调用换票接口", ""))
+			return
+		}
+		data, err := s.exchangeAuthToken(rq)
+		if err != nil {
+			rq.fail(err)
+			return
+		}
+		respond(w, http.StatusOK, data)
+		return
+	}
 	if r.URL.Path == mcpRuleConfigPath {
 		s.serveMCP(w, r, mcpRuleConfigDomain)
 		return
@@ -287,8 +305,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == topicAPI || strings.HasPrefix(r.URL.Path, topicAPI+"/") {
 		data, err := s.externalTopic(rq)
+		if rq.sseStarted {
+			return
+		}
 		if err != nil {
 			rq.fail(err)
+			return
+		}
+		status := http.StatusOK
+		if rq.status != 0 {
+			status = rq.status
+		}
+		if rq.rawResponse {
+			respond(w, status, data)
 			return
 		}
 		if _, isSpec := data["openapi"]; isSpec {
@@ -296,15 +325,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			data["requestId"] = rq.id
 		}
-		status := http.StatusOK
-		if rq.status != 0 {
-			status = rq.status
-		}
 		respond(w, status, data)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/conclusion-services/") {
 		data, err := s.external(rq)
+		if rq.sseStarted {
+			return
+		}
 		if err != nil {
 			rq.fail(err)
 			return

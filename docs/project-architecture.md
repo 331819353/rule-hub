@@ -81,7 +81,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 | 平台用户与会话 | PostgreSQL 保存 IAM 主体、平台角色、停用状态及管理会话。降级或停用操作强约束保留至少一名有效平台管理员 |
 | 内容与所有者 | 管理请求按内容所有权隔离：普通用户管理自有对象，平台管理员可全局查看与转移所有权 |
 | 结果表与数据授权 | 平台库存储连接配置（密码/令牌经部署密钥加密）、结果表登记及成员/服务账号的组织范围、可计算字段和可返回字段。Go 在查询和 MCP 工具执行前实时校验 |
-| 外部服务账号与 API Key | 平台库存储主题结论订阅（仅 `conclusions`）、服务版本绑定与密钥 SHA-256 摘要。默认 30 天、最长 90 天，明文仅签发时展示一次 |
+| 外部服务账号与 API Key | 平台库存储主题结论订阅（仅 `conclusions`）、服务版本绑定、长期换票账号（`username`）、加盐密码哈希（`password_hash`）与 `token_version`（无固定过期时间，有效直至撤销）。密码仅在创建或重置时展示一次；重置密码或撤销立即递增 `token_version` 作废所有已签发票据 |
 | 草稿、发布指针、版本快照及审计 | PostgreSQL 事务内递增值版本号并冻结配置快照。分析单元、规则配置、分析主题独立发布编号；规则配置发布时冻结分析单元引用与规则/润色快照，阻断未解决的 `conflicts`（422 `RULE_OPTIMIZATION_CONFLICTS`）。新审计事件与业务变更同事务写入独立审计表 |
 | 分析单元搜索 | 对当前账号可见的候选单元按关键词和标签检索；配置 `RULEHUB_EMBEDDING_*` 时复用 pgvector 补充业务描述语义排序 |
 
@@ -90,7 +90,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 1. **管理端用户**：Go 验证企业 IAM 身份并建立管理会话，写请求校验同源 `Origin` 与 CSRF Token。
 2. **确定性样本预览与规则润色**：分析单元的「效果预览」直接在 Go 引擎执行授权查询并返回样本行；规则润色由 Go 固定 LLM 客户端仅基于规则草稿与登记字段字典执行，不传输原始业务行。
 3. **结论推理与 MCP 隔离**：规则配置效果预览、分析主题效果预览及对外结论 API 均由 Go 先完成身份、版本、参数与表级权限核验，再签发单次任务 `Scoped Execution Token` 调度全局 Pi Agent。所有业务数据读取与聚合均在 Go MCP Server 内按该令牌的实时授权裁剪。
-4. **外部调用与重取**：外部请求通过 `X-API-Key` 或 `Authorization: Bearer` 访问 `/api/v1/topics/*` 结论接口。支持同步调用与 `Prefer: respond-async` 异步作业；按 `executionId` 取回历史结果时重新核验凭据、订阅与当前表级数据授权。
+4. **外部调用与换票认证**：外部调用方先以长期 `username` + `password` 调用 `POST /api/v1/auth/token` 换取短时签名加密票据（`rht_...`），再持 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics/*` 结论接口（默认 SSE 流式仅输出纯净结论）。支持 `Prefer: respond-async` 异步作业；按 `executionId` 取回历史结果时重新核验票据、`token_version`、订阅与当前表级数据授权。
 
 ## 故障范围与运行取舍
 

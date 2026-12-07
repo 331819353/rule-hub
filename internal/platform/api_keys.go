@@ -13,27 +13,31 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const topicAPI = "/api/v1/topics"
 
 type apiKey struct {
-	ID         string                `json:"keyId"`
-	Name       string                `json:"name"`
-	Prefix     string                `json:"prefix"`
-	Topics     map[string]string     `json:"topics"`
-	CreatedAt  time.Time             `json:"createdAt"`
-	RevokedAt  *time.Time            `json:"revokedAt,omitempty"`
-	ExpiresAt  *time.Time            `json:"expiresAt,omitempty"`
-	Bindings   map[string]keyBinding `json:"bindings,omitempty"`
-	Credential string                `json:"apiKey,omitempty"`
+	ID            string                `json:"keyId"`
+	Name          string                `json:"name"`
+	Username      string                `json:"username,omitempty"`
+	Prefix        string                `json:"prefix"`
+	Topics        map[string]string     `json:"topics"`
+	CreatedAt     time.Time             `json:"createdAt"`
+	RevokedAt     *time.Time            `json:"revokedAt,omitempty"`
+	ExpiresAt     *time.Time            `json:"expiresAt"`
+	TokenVersion  int                   `json:"tokenVersion"`
+	Bindings      map[string]keyBinding `json:"bindings,omitempty"`
+	Password      string                `json:"password,omitempty"`
+	TokenEndpoint string                `json:"tokenEndpoint,omitempty"`
 }
 
-const apiKeyColumns = "key_id,label,key_prefix,topic_scopes,created_at,revoked_at,expires_at,bindings"
+const apiKeyColumns = "key_id,label,COALESCE(username,''),key_prefix,topic_scopes,created_at,revoked_at,expires_at,token_version,bindings"
 
 func scanAPIKey(row pgx.Row) (apiKey, error) {
 	var key apiKey
-	err := row.Scan(&key.ID, &key.Name, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt, &key.ExpiresAt, &key.Bindings)
+	err := row.Scan(&key.ID, &key.Name, &key.Username, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt, &key.ExpiresAt, &key.TokenVersion, &key.Bindings)
 	return key, err
 }
 
@@ -65,6 +69,9 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 	if len(parts) == 2 && method == http.MethodDelete {
 		return s.revokeAPIKey(rq, parts[1])
 	}
+	if len(parts) == 3 && parts[2] == "reset-password" && method == http.MethodPost {
+		return s.resetAPIKeyPassword(rq, parts[1])
+	}
 	if len(parts) == 3 && (parts[2] == "metrics" || parts[2] == "logs") && method == http.MethodGet {
 		var exists bool
 		if err := s.store.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rulehub_api_keys WHERE key_id=$1)`, parts[1]).Scan(&exists); err != nil {
@@ -84,7 +91,9 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	var input struct {
 		Name      string            `json:"name"`
-		ExpiresAt *time.Time        `json:"expiresAt"`
+		Username  string            `json:"username"`
+		Password  string            `json:"password"`
+		ExpiresAt *time.Time        `json:"expiresAt"` // ignored; credentials are always long-lived
 		Topics    []keyTopicRequest `json:"topics"`
 	}
 	if err := rq.decode(&input); err != nil {
@@ -97,13 +106,21 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	if len(input.Topics) < 1 || len(input.Topics) > 100 {
 		return nil, 0, invalid("请选择 1 至 100 个已发布的分析主题", "/topics")
 	}
-	now := time.Now().UTC()
-	expiry := now.Add(30 * 24 * time.Hour)
-	if input.ExpiresAt != nil {
-		expiry = input.ExpiresAt.UTC()
-		if !expiry.After(now) || expiry.After(now.Add(90*24*time.Hour)) {
-			return nil, 0, invalid("过期时间须在签发后 90 天以内", "/expiresAt")
-		}
+	username := strings.TrimSpace(input.Username)
+	if username == "" {
+		username = generateAPIUsername()
+	} else if !apiUsernamePattern.MatchString(username) {
+		return nil, 0, invalid("换票账号须为 3 至 64 位字母、数字或 . _ - 组合", "/username")
+	}
+	password := input.Password
+	if password == "" {
+		password = generateAPIPassword()
+	} else if err := validateCustomPassword(password); err != nil {
+		return nil, 0, err
+	}
+	passwordHash, err := hashPassword(password)
+	if err != nil {
+		return nil, 0, err
 	}
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
@@ -147,19 +164,90 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 			return nil, 0, err
 		}
 	}
-	secret := "rh_" + randomToken()
 	keyID := "key_" + randomToken()[:16]
-	key, err := scanAPIKey(tx.QueryRow(ctx, `INSERT INTO rulehub_api_keys (key_id,secret_digest,key_prefix,label,topic_scopes,created_by,expires_at,bindings)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING `+apiKeyColumns, keyID, digest(secret), secret[:11], name, topics, rq.account.user, expiry, bindings))
+	prefix := username
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	internalDigest := digest("key:" + keyID + ":" + randomToken())
+	key, err := scanAPIKey(tx.QueryRow(ctx, `INSERT INTO rulehub_api_keys
+		(key_id,secret_digest,key_prefix,label,topic_scopes,created_by,expires_at,bindings,username,password_hash,token_version)
+		VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,1) RETURNING `+apiKeyColumns,
+		keyID, internalDigest, prefix, name, topics, rq.account.user, bindings, username, passwordHash))
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && strings.Contains(pgErr.ConstraintName, "username") {
+			return nil, 0, issue(http.StatusConflict, "USERNAME_TAKEN", "该换票账号已被占用，请更换账号名称", "/username")
+		}
+		return nil, 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	key.Password = password
+	key.TokenEndpoint = authTokenPath
+	rq.w.Header().Set("Cache-Control", "no-store")
+	return key, http.StatusCreated, nil
+}
+
+func (s *Server) resetAPIKeyPassword(rq *request, keyID string) (any, int, error) {
+	var input struct {
+		Password string `json:"password"`
+	}
+	if rq.r.Body != nil && rq.r.ContentLength != 0 {
+		if err := rq.decode(&input); err != nil {
+			return nil, 0, err
+		}
+	}
+	password := input.Password
+	if password == "" {
+		password = generateAPIPassword()
+	} else if err := validateCustomPassword(password); err != nil {
+		return nil, 0, err
+	}
+	passwordHash, err := hashPassword(password)
+	if err != nil {
+		return nil, 0, err
+	}
+	fallbackUsername := generateAPIUsername()
+	ctx := rq.r.Context()
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback(ctx)
+	var existing apiKey
+	existing, err = scanAPIKey(tx.QueryRow(ctx, `SELECT `+apiKeyColumns+` FROM rulehub_api_keys WHERE key_id=$1 FOR UPDATE`, keyID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, missing()
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if existing.RevokedAt != nil {
+		return nil, 0, issue(http.StatusConflict, "KEY_REVOKED", "已撤销的凭据无法重置密码", "")
+	}
+	key, err := scanAPIKey(tx.QueryRow(ctx, `UPDATE rulehub_api_keys
+		SET password_hash=$2, token_version=token_version+1, expires_at=NULL,
+		    username=COALESCE(NULLIF(username,''), $3),
+		    key_prefix=CASE WHEN COALESCE(username,'')='' THEN LEFT($3, 16) ELSE key_prefix END
+		WHERE key_id=$1 AND revoked_at IS NULL RETURNING `+apiKeyColumns,
+		keyID, passwordHash, fallbackUsername))
 	if err != nil {
 		return nil, 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	key.Credential = secret
 	rq.w.Header().Set("Cache-Control", "no-store")
-	return key, http.StatusCreated, nil
+	return body{
+		"keyId":         key.ID,
+		"name":          key.Name,
+		"username":      key.Username,
+		"password":      password,
+		"tokenVersion":  key.TokenVersion,
+		"tokenEndpoint": authTokenPath,
+	}, http.StatusOK, nil
 }
 
 func (s *Server) revokeAPIKey(rq *request, keyID string) (any, int, error) {
@@ -169,7 +257,8 @@ func (s *Server) revokeAPIKey(rq *request, keyID string) (any, int, error) {
 		return nil, 0, err
 	}
 	defer tx.Rollback(ctx)
-	key, err := scanAPIKey(tx.QueryRow(ctx, `UPDATE rulehub_api_keys SET revoked_at=COALESCE(revoked_at,now())
+	key, err := scanAPIKey(tx.QueryRow(ctx, `UPDATE rulehub_api_keys
+		SET revoked_at=COALESCE(revoked_at,now()), token_version=token_version+1
 		WHERE key_id=$1 RETURNING `+apiKeyColumns, keyID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, 0, missing()
@@ -256,10 +345,10 @@ func currentTopicService(t *tenantState, topic *object, kind string) (*object, *
 	return selected, release, config
 }
 
-func (s *Server) topicKeyAccess(rq *request, t *tenantState, keyID, tokenDigest, topicCode, kind string, version int) (*caller, *object, *version, serviceConfig, error) {
-	key, err := scanAPIKey(rq.tx.QueryRow(rq.r.Context(), "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE key_id=$1 AND secret_digest=$2", keyID, tokenDigest))
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !key.active(time.Now()) {
-		return nil, nil, nil, serviceConfig{}, invalidAPIKey()
+func (s *Server) topicKeyAccess(rq *request, t *tenantState, keyID string, tokenVersion int, topicCode, kind string, version int) (*caller, *object, *version, serviceConfig, error) {
+	key, err := scanAPIKey(rq.tx.QueryRow(rq.r.Context(), "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE key_id=$1", keyID))
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!key.active() || (tokenVersion > 0 && key.TokenVersion != tokenVersion)) {
+		return nil, nil, nil, serviceConfig{}, invalidTicket()
 	}
 	if err != nil {
 		return nil, nil, nil, serviceConfig{}, err
@@ -267,12 +356,8 @@ func (s *Server) topicKeyAccess(rq *request, t *tenantState, keyID, tokenDigest,
 	return key.access(rq, t, topicCode, kind, version)
 }
 
-func invalidAPIKey() *problem {
-	return issue(401, "INVALID_API_KEY", "API Key 无效、已过期或已撤销", "")
-}
-
-func (k apiKey) active(now time.Time) bool {
-	return k.RevokedAt == nil && (k.ExpiresAt == nil || now.Before(*k.ExpiresAt))
+func (k apiKey) active() bool {
+	return k.RevokedAt == nil
 }
 
 // Inspect only the cursor for dispatch. The selected handler validates the complete
@@ -299,23 +384,26 @@ func (s *Server) topicReadVersion(rq *request, kind string) (int, error) {
 }
 
 func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
-	auth := strings.Fields(rq.r.Header.Get("Authorization"))
-	credential := rq.r.Header.Get("X-API-Key")
-	const keyLength = len("rh_") + 43
-	if credential == "" && len(auth) == 2 && strings.EqualFold(auth[0], "Bearer") {
-		credential = auth[1]
+	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	// Only conclusion endpoints are active; legacy data/rules paths return 404.
+	if len(parts) >= 2 && (parts[1] == "data" || parts[1] == "rules") {
+		return nil, missing()
 	}
-	noKey := invalidAPIKey()
-	if len(credential) != keyLength || !strings.HasPrefix(credential, "rh_") {
-		return nil, noKey
+	credential := extractBearerOrAPIKey(rq.r)
+	if credential == "" {
+		return nil, invalidTicket()
 	}
-	return s.externalTopicDigest(rq, digest(credential))
+	claims, err := s.parseTicket(credential, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return s.externalTopicKey(rq, claims.KeyID, claims.TokenVersion)
 }
 
-// The worker resolves the original Key server-side for each attempt. External
-// requests can enter this path only after presenting the full credential.
-func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result body, resultErr error) {
-	noKey := invalidAPIKey()
+// externalTopicKey authenticates an active long-lived API Key by its verified
+// ticket claims (keyID + tokenVersion) or server-side async worker identity.
+func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (result body, resultErr error) {
 	start := time.Now().UTC()
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
@@ -336,19 +424,18 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	}
 
 	ctx := rq.r.Context()
-	key, err := scanAPIKey(s.store.db.QueryRow(ctx, "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE secret_digest=$1", tokenDigest))
+	key, err := scanAPIKey(s.store.db.QueryRow(ctx, "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE key_id=$1", keyID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, noKey
+		return nil, invalidTicket()
 	}
 	if err != nil {
 		return nil, err
 	}
-	keyID := key.ID
 	if rq.agentJob == nil {
-		defer func() { s.logAPIKeyCall(rq, keyID, topicCode, operation, start, result, resultErr) }()
+		defer func() { s.logAPIKeyCall(rq, key.ID, topicCode, operation, start, result, resultErr) }()
 	}
-	if !key.active(time.Now()) {
-		return nil, noKey
+	if !key.active() || (tokenVersion > 0 && key.TokenVersion != tokenVersion) {
+		return nil, invalidTicket()
 	}
 	discovery := rq.r.Method == http.MethodGet && (path == "" || path == "/")
 	if !discovery && topicCode == "" {
@@ -358,7 +445,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if !discovery && scope == "" {
 		return nil, denied()
 	}
-	releaseQuota, err := s.acquireAgentQuota(ctx, keyID, rq.agentJob == nil)
+	releaseQuota, err := s.acquireAgentQuota(ctx, key.ID, rq.agentJob == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +461,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	}
 	if len(parts) == 3 && parts[1] == "executions" && rq.r.Method == http.MethodGet && strings.HasPrefix(parts[2], "run_") && codePattern.MatchString(parts[2]) {
 		operation = "executions"
-		return s.getAgentExecution(rq, keyID, scope, topicCode, parts[2], tokenDigest)
+		return s.getAgentExecution(rq, key.ID, key.TokenVersion, scope, topicCode, parts[2])
 	}
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, missing()
@@ -406,7 +493,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	if err != nil {
 		return nil, err
 	}
-	rq.apiKeyID, rq.apiTopicCode = keyID, topicCode
+	rq.apiKeyID, rq.apiTopicCode, rq.apiTokenVersion = key.ID, topicCode, key.TokenVersion
 	allowed := []int{release.Version}
 	explicit = release.Version
 	if rq.agentJob != nil && service.Code != rq.agentJob.serviceCode {
@@ -416,14 +503,14 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 		return s.enqueueAgentJob(rq, key, scope, topicCode, parts[1], service.Code, explicit)
 	}
 	defer func() {
-		if resultErr != nil {
+		if resultErr != nil || rq.executionRecorded {
 			return
 		}
 		latest, err := s.store.load(ctx, tx, scope, false)
 		if err == nil {
 			var current *caller
 			var currentService *object
-			current, currentService, _, _, err = s.topicKeyAccess(rq, latest, keyID, tokenDigest, topicCode, kind, explicit)
+			current, currentService, _, _, err = s.topicKeyAccess(rq, latest, key.ID, key.TokenVersion, topicCode, kind, explicit)
 			if err == nil && (currentService.Code != service.Code || s.dataGrantScope(latest, current.Data) != s.dataGrantScope(t, c.Data)) {
 				err = denied()
 			}
@@ -433,7 +520,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 			}
 		}
 		if err == nil {
-			err = s.recordAgentResult(rq, keyID, topicCode, operation, service.Code, release, c, result)
+			err = s.recordAgentResult(rq, key.ID, topicCode, operation, service.Code, release, c, result)
 		}
 		if err != nil {
 			result, resultErr = nil, err
@@ -444,7 +531,7 @@ func (s *Server) externalTopicDigest(rq *request, tokenDigest string) (result bo
 	case len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet:
 		return s.serviceSearchContract(rq, service, allowed, explicit, topicCode)
 	case len(parts) == 2 && kind == "conclusion-services" && rq.r.Method == http.MethodPost:
-		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, tokenDigest, outputConclusions)
+		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, "", outputConclusions)
 	default:
 		return nil, missing()
 	}

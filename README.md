@@ -31,7 +31,7 @@ docker compose up --build -d --wait
 1. **资产管理与分析单元**：登记数据库或 HTTP API 数据源，配置结果表及成员/服务账号的组织与字段权限。在分析单元的「数据范围」「统一参数」配置筛选与参数绑定，「效果预览」由 Go 引擎直接返回授权样本数据。
 2. **规则配置与固定 LLM 规则润色**：绑定已发布分析单元，编写自然语言逻辑规则和样式规则。点击「生成润色」或「重新润色」由 Go 内置的固定 LLM 润色能力（`temperature=0` + 字段字典核对 + 当日 Redis 缓存）整理规则并标出待确认冲突与字段提示。「效果预览」经由 Go 调度全局 Pi Agent（装载 `rule-configuration` Skill + MCP）生成统一的结构化单元结论（标题、板块、表格/要点、强调色与证据行溯源）。点击「发布版本」确定性校验单元绑定、数据集范围与规则结构，冻结单元引用与已确认的润色规则快照（存在未解决的阻断冲突时提示先处理）。
 3. **分析主题与对外结论 API**：组合多个已发布规则配置或分析单元并填写主题 Markdown 设计思路，「效果预览」经由 Go 调度全局 Pi Agent（装载 `analysis-topic` Skill + MCP）基于各单元结论综合生成主题最终结论。对外输出仅保留「结论」。
-4. **外部调用与 SDK**：平台管理员在「API Key」为服务账号签发结论访问凭据。外部业务方或 Agent 可发现授权主题、读取结论 OpenAPI 契约、按固定版本同步查询或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回结果。Python SDK 和可选的只读 MCP stdio 适配器位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
+4. **外部调用与 SDK**：平台管理员在「API Key」为服务账号签发**长期有效**的换票凭据（`username` + `password`，无 30/90 天自动失效，支持随时重置密码或撤销）。外部业务方先调用 `POST /api/v1/auth/token` 换取短时票据（`accessToken: "rht_..."`，默认 3600 秒有效），携带 `Authorization: Bearer <accessToken>` 发现授权主题、读取结论 OpenAPI 契约、调用 `POST /api/v1/topics/{topicCode}/conclusions` 通过 **SSE（`text/event-stream`）** 仅接收纯净结论事件（`event: conclusion` 的 `title` 与 `section` + `event: done`，不泄露原始明细行、证据表或内部元数据），或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回纯净结论（`{"title","sections"}`）。Python SDK（`RuleHub(url, username=..., password=...)` 自动换票、缓存并在到期或 `401` 时自动刷新，自动解析 SSE 流并提供 `stream_conclusions()`）和可选的只读 MCP stdio 适配器（读取 `RULEHUB_USERNAME`/`RULEHUB_PASSWORD`）位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
 
 ## 项目文档
 

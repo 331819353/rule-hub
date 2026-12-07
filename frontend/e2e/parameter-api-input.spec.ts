@@ -172,8 +172,9 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await page.getByRole('button', { name: '生成分享链接' }).click()
   await page.goto(await page.getByRole('textbox', { name: '分享链接' }).inputValue())
   await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
-  const { apiKey } = await post('/api/v1/admin/api-keys', { name: '可控参数回归', topics: [{ scope: contentScope, code: topic.code, outputTypes: ['conclusions'] }] })
-  const auth = { 'X-API-Key': apiKey }
+  const { username, password } = await post('/api/v1/admin/api-keys', { name: '可控参数回归', topics: [{ scope: contentScope, code: topic.code, outputTypes: ['conclusions'] }] })
+  const { accessToken } = await (await page.request.post('/api/v1/auth/token', { data: { username, password } })).json()
+  const auth = { Authorization: 'Bearer ' + accessToken }
   const root = '/api/v1/topics/' + topic.code
   const contract = await (await page.request.get(root + '/conclusions/parameters', { headers: auth })).json()
   expect(contract.parameters.map((p: { name: string }) => p.name)).toEqual(['year', 'subject', 'quarter'])

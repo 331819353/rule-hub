@@ -122,44 +122,89 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		return schemaObject(fields, "requestId", "serviceVersion")
 	}
 
+	tokenReqSchema := schemaObject(body{"username": str, "password": str}, "username", "password")
+	tokenReqSchema["additionalProperties"] = false
+	tokenRespSchema := schemaObject(body{
+		"accessToken": str,
+		"tokenType":   body{"type": "string", "const": "Bearer"},
+		"expiresIn":   body{"type": "integer", "minimum": 1},
+		"expiresAt":   body{"type": "string", "format": "date-time"},
+	}, "accessToken", "tokenType", "expiresIn", "expiresAt")
+	tokenOp := apiOperation("exchangeToken", nil, tokenReqSchema, tokenRespSchema)
+	tokenOp["security"] = []body{}
+	tokenOp["summary"] = "使用长期账号密码换取短期访问票据"
+	paths[authTokenPath] = body{"post": tokenOp}
+
 	const output = string(outputConclusions)
 	path := base + "/" + output
 	paths[path+"/parameters"] = body{"get": apiOperation(output+"Parameters", versions, nil, envelope(body{"parameters": objectList}))}
 	props := body{"params": params, "sectionCode": str, "datasetId": str}
-	principal, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version)
-	if err != nil {
+	if _, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version); err != nil {
 		return nil, err
-	}
-	sections := schemaArray(obj)
-	if shapes := s.topicSectionSchemas(&view, principal, cfg, topic, outputConclusions); len(shapes) > 0 {
-		sections = schemaArray(body{"oneOf": shapes})
 	}
 	requestSchema := schemaObject(props, "params")
 	requestSchema["additionalProperties"] = false
 	requestSchema["dependentRequired"] = body{"datasetId": []string{"sectionCode"}}
-	responseFields := body{
-		"queriedAt":       body{"type": "string", "format": "date-time"},
-		"sections":        sections,
-		"complete":        body{"type": "boolean"},
-		"sourceRowCount":  body{"type": "integer", "minimum": 0},
-		"outputType":      body{"const": output},
-		"topicConclusion": processedReportSchema(),
+	errorContent := body{"application/json": body{"schema": body{"$ref": "#/components/schemas/Error"}}}
+	queryOp := body{
+		"operationId": "queryConclusions",
+		"parameters": append(versions,
+			endpointParam("Accept", "header", body{"type": "string", "default": sseContentType}),
+			endpointParam("Prefer", "header", body{"type": "string", "enum": []string{"respond-async"}}),
+			endpointParam("Idempotency-Key", "header", str),
+		),
+		"requestBody": body{"required": true, "content": body{"application/json": body{"schema": requestSchema}}},
+		"responses": body{
+			"200": body{
+				"description": "SSE 结论事件流（仅输出最终结论内容）",
+				"content": body{
+					sseContentType: body{"schema": conclusionSSEStreamSchema()},
+				},
+			},
+			"202": body{
+				"description": "请求已排队（Prefer: respond-async）",
+				"headers":     body{"Location": body{"description": "任务状态路径", "schema": str}},
+				"content":     body{"application/json": body{"schema": schemaObject(body{"jobId": str, "status": str}, "jobId", "status")}},
+			},
+			"default": body{"description": "流启动前校验、鉴权或限流失败", "content": errorContent},
+		},
 	}
-	result := envelope(responseFields)
-	queryOp := apiOperation("queryConclusions", append(versions, endpointParam("Prefer", "header", body{"type": "string", "enum": []string{"respond-async"}}), endpointParam("Idempotency-Key", "header", str)), requestSchema, result)
-	queryOp["responses"].(body)["202"] = body{"description": "请求已排队", "headers": body{"Location": body{"description": "任务状态路径", "schema": str}}, "content": body{"application/json": body{"schema": schemaObject(body{"jobId": str, "status": str}, "jobId", "status")}}}
 	paths[path] = body{"post": queryOp}
 	paths[base+"/jobs/{jobId}"] = body{"get": apiOperation("getJob", []body{endpointParam("jobId", "path", str)}, nil, schemaObject(body{"jobId": str, "status": body{"enum": []string{"queued", "running", "succeeded", "failed"}}, "executionId": str, "error": obj}, "jobId", "status"))}
-	paths[base+"/executions/{executionId}"] = body{"get": apiOperation("getExecution", []body{endpointParam("executionId", "path", str)}, nil, schemaObject(body{"executionId": str, "result": obj}, "executionId", "result"))}
+	execOp := body{
+		"operationId": "getExecution",
+		"parameters": []body{
+			endpointParam("executionId", "path", str),
+			endpointParam("Accept", "header", body{"type": "string", "enum": []string{"application/json", sseContentType}}),
+		},
+		"responses": body{
+			"200": body{
+				"description": "最终结论（默认 JSON 仅含 title/sections；请求头带 Accept: text/event-stream 时返回 SSE 结论流）",
+				"content": body{
+					"application/json": body{"schema": conclusionPayloadSchema()},
+					sseContentType:     body{"schema": conclusionSSEStreamSchema()},
+				},
+			},
+			"default": body{"description": "请求失败", "content": errorContent},
+		},
+	}
+	paths[base+"/executions/{executionId}"] = body{"get": execOp}
 
 	return body{
 		"openapi": "3.1.0",
 		"info":    body{"title": "Rule Hub · " + topicCode, "version": "1"},
 		"paths":   paths,
 		"components": body{
-			"securitySchemes": body{"apiKey": body{"type": "apiKey", "in": "header", "name": "X-API-Key"}},
-			"schemas":         body{"Error": schemaObject(body{"requestId": str, "error": schemaObject(body{"code": str, "message": str}, "code", "message")}, "requestId", "error")},
+			"securitySchemes": body{
+				"bearerAuth": body{
+					"type":         "http",
+					"scheme":       "bearer",
+					"bearerFormat": "RuleHubTicket",
+					"description":  "先调用 POST /api/v1/auth/token 提交长期有效的 username/password 换取 accessToken，再通过 Authorization: Bearer <accessToken> 调用接口",
+				},
+			},
+			"schemas": body{"Error": schemaObject(body{"requestId": str, "error": schemaObject(body{"code": str, "message": str}, "code", "message")}, "requestId", "error")},
 		},
-		"security": []body{{"apiKey": []string{}}},
+		"security": []body{{"bearerAuth": []string{}}},
 	}, nil
 }

@@ -273,7 +273,7 @@
 
 .topic-api-path code { min-width: 0; }
 .topic-api-auth code { display: inline-block; margin-block-start: var(--space-1); }
-.topic-api-example { margin: 0; padding: var(--space-3) var(--space-4); overflow: auto; max-block-size: 18rem; background: var(--surface-subtle); border: 1px solid var(--line); border-radius: var(--radius-control); }
+.topic-api-example, .topic-api-code-block { margin: 0; padding: var(--space-3) var(--space-4); overflow: auto; max-block-size: 18rem; background: var(--surface-subtle); border: 1px solid var(--line); border-radius: var(--radius-control); }
 .topic-api-section { min-width: 0; border-block-start: 1px solid var(--line); padding-block-start: var(--gap); }
 .topic-api-section ul { margin-block: 0; padding-inline-start: var(--space-5); }
 .topic-api-feedback { color: var(--muted); }
@@ -307,7 +307,7 @@
 @media print {
   .shared-topic-api-document { padding: 0; }
   .topic-api-document .button, .topic-effect-card .card-heading .actions { display: none; }
-  .topic-screen, .topic-api-document .table-scroll, .topic-effect-card .table-scroll, .topic-api-example {
+  .topic-screen, .topic-api-document .table-scroll, .topic-effect-card .table-scroll, .topic-api-example, .topic-api-code-block {
     max-block-size: none !important;
     overflow: visible !important;
   }
@@ -316,7 +316,7 @@
   }
   .topic-preview-layout[data-preview-open="true"] > .topic-screen,
   .topic-report-sections > section { margin-block: var(--gap); }
-  :is(.topic-screen, .topic-api-document) :is(.card, .topic-report-title, .topic-conclusion-unit, .topic-api-example) {
+  :is(.topic-screen, .topic-api-document) :is(.card, .topic-report-title, .topic-conclusion-unit, .topic-api-example, .topic-api-code-block) {
     color: #161616;
     background: white;
     box-shadow: none;
@@ -324,7 +324,7 @@
   :is(.topic-effect-card, .topic-api-document) :is(h2, h3, h4, h5, h6) { break-after: avoid; }
   :is(.topic-effect-card, .topic-api-document) :is(tr) { break-inside: avoid; }
   :is(.topic-effect-card, .topic-api-document) :is(th, td) { min-width: 0 !important; white-space: normal; overflow-wrap: anywhere; }
-  .topic-api-example { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .topic-api-example, .topic-api-code-block { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 /* Unit conclusions listed under the topic conclusion for traceability. */

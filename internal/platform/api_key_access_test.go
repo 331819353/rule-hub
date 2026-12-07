@@ -78,11 +78,16 @@ func TestKeySubjectAndHistoricalRelease(t *testing.T) {
 	}
 }
 
-func TestKeyExpiryAndVersionParam(t *testing.T) {
+func TestLongLivedKeyAndVersionParam(t *testing.T) {
+	past := time.Now().Add(-24 * time.Hour)
+	longLived := apiKey{ExpiresAt: &past}
+	if !longLived.active() {
+		t.Fatal("long-lived API keys must not expire by expiresAt")
+	}
 	now := time.Now()
-	key := apiKey{ExpiresAt: &now}
-	if key.active(now) || !key.active(now.Add(-time.Second)) {
-		t.Fatal("key expiry boundary")
+	revoked := apiKey{RevokedAt: &now}
+	if revoked.active() {
+		t.Fatal("revoked API key must not be active")
 	}
 	server := Server{cursorKey: make([]byte, 32)}
 	rq := &request{r: httptest.NewRequest("POST", "/example?serviceVersion=4", strings.NewReader(`{"params":{}}`)), w: httptest.NewRecorder()}

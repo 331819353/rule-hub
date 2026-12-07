@@ -2,9 +2,7 @@ package platform
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
 	"slices"
 	"time"
 
@@ -16,36 +14,35 @@ type resultDatasetProof struct {
 	tableID, scope string
 }
 
-// processedTopicResult holds the cached or freshly computed topic conclusion output.
-type processedTopicResult[Section any] struct {
-	QueriedAt       time.Time              `json:"queriedAt"`
-	SourceRowCount  int                    `json:"sourceRowCount"`
-	Sections        []Section              `json:"sections"`
-	Skills          []string               `json:"skills"`
-	TopicConclusion *topicConclusionReport `json:"topicConclusion,omitempty"`
+// cachedConclusionResult stores only the final conclusion in daily Redis cache.
+type cachedConclusionResult struct {
+	QueriedAt  time.Time         `json:"queriedAt"`
+	Conclusion conclusionPayload `json:"conclusion"`
 }
 
-func (data processedTopicResult[Section]) response(serviceVersion, topicVersion int, topicCode string, output serviceOutput) body {
-	result := body{
-		"serviceVersion": serviceVersion,
-		"topicCode":      topicCode,
-		"topicVersion":   topicVersion,
-		"queriedAt":      data.QueriedAt,
-		"complete":       true,
-		"sourceRowCount": data.SourceRowCount,
-		"sections":       data.Sections,
-		"outputType":     outputConclusions,
-		"skills":         data.Skills,
-	}
-	if data.TopicConclusion != nil {
-		result["topicConclusion"] = data.TopicConclusion
-	}
-	return result
+type plannedConclusionDataset struct {
+	dataset       engine.Dataset
+	datasetConfig engine.Config
+	binding       registeredTable
+	name          string
+	public        *publicDataset
+	applied       map[string]any
+	unavailable   error
 }
 
-// queryRuleResults resolves the published conclusion service contract, checks
-// the daily cache, reads authorized dataset rows, and invokes the unified Pi
-// Agent via analysis-topic Skill+MCP to generate unit and topic conclusions.
+type plannedConclusionSection struct {
+	entry    section
+	rule     *version
+	scene    engine.Config
+	datasets []plannedConclusionDataset
+}
+
+// queryRuleResults validates the request and authorization up front (returning
+// standard JSON errors before streaming), checks the daily cache, and streams
+// ONLY the final conclusion via Server-Sent Events (text/event-stream) with
+// periodic ": keep-alive" heartbeats while generating. Async worker jobs
+// (rq.agentJob != nil) compute and persist the same conclusion-only payload
+// without writing SSE events.
 func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, allowed []int, explicit int, topicCode, tokenDigest string, output serviceOutput) (body, error) {
 	var input struct {
 		Params      map[string]any `json:"params"`
@@ -87,34 +84,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-v1", outputConclusions, service.Code, v.Version,
-		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
+
 	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
-	var cached processedTopicResult[json.RawMessage]
-	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) {
-		if err := s.recheckRuleResultAccess(rq, caller, service.Code, v.Version, tokenDigest, outputConclusions, resolved, nil, cache); err != nil {
-			return nil, err
-		}
-		return cached.response(v.Version, topicVersion.Version, topicCode, outputConclusions), nil
-	}
-
-	timeout := conclusionServiceBudget
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(now.Add(timeout + 5*time.Second))
-	requestCtx := rq.r.Context()
-	ctx, cancel := context.WithTimeout(requestCtx, timeout)
-	defer cancel()
-	resultRequest := *rq
-	resultRequest.r = rq.r.WithContext(ctx)
-	rq = &resultRequest
-
-	sourceRows := 0
-	sections := []body{}
-	var unitOutcomes []topicUnitConclusion
-	var firstFailure error
-	degraded := false
-	proofs := []resultDatasetProof{}
-	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
+	planned := make([]plannedConclusionSection, 0, len(topic.Sections))
+	hasReadableDataset := false
+	var firstUnavailable error
 
 	for _, entry := range topic.Sections {
 		if input.SectionCode != "" && input.SectionCode != entry.Code {
@@ -138,7 +112,121 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 
 		declared := cfg.Sections[index].Datasets
 		datasets := sceneDatasets(scene)
-		results := []body{}
+		plan := plannedConclusionSection{entry: entry, rule: rule, scene: scene}
+		for datasetIndex, dataset := range datasets {
+			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
+				continue
+			}
+			datasetConfig, _ := scene.ForDataset(dataset.DatasetID)
+			binding, _ := s.resolveTable(rq.tenant, datasetConfig.DataScope.TableID)
+			name := effectDatasetName(dataset, binding.Table.Name, datasetIndex)
+			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
+			if i < 0 {
+				unavailable := sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "数据集缺少公开字段配置", ""), entry.Code, true)
+				if firstUnavailable == nil {
+					firstUnavailable = unavailable
+				}
+				plan.datasets = append(plan.datasets, plannedConclusionDataset{
+					dataset:     dataset,
+					name:        name,
+					unavailable: unavailable,
+				})
+				continue
+			}
+			access, ok := caller.Data[binding.Table.ID]
+			if binding.Disabled || !ok || access.Revoked || len(declared[i].Fields) == 0 {
+				return nil, sectionError(denied(), entry.Code, true)
+			}
+			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code)), datasetConfig.Parameters())
+			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, params, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
+			if err != nil {
+				return nil, sectionError(err, entry.Code, true)
+			}
+			pub := declared[i]
+			hasReadableDataset = true
+			plan.datasets = append(plan.datasets, plannedConclusionDataset{
+				dataset:       dataset,
+				datasetConfig: datasetConfig,
+				binding:       binding,
+				name:          name,
+				public:        &pub,
+				applied:       applied,
+			})
+		}
+		if len(plan.datasets) == 0 {
+			return nil, missing()
+		}
+		planned = append(planned, plan)
+	}
+	if len(planned) == 0 {
+		return nil, missing()
+	}
+	if !hasReadableDataset && firstUnavailable != nil {
+		return nil, firstUnavailable
+	}
+
+	now := time.Now().UTC()
+	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v1", outputConclusions, service.Code, v.Version,
+		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
+	logMeta := body{
+		"serviceVersion": v.Version,
+		"topicVersion":   topicVersion.Version,
+	}
+
+	var cached cachedConclusionResult
+	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) {
+		if err := s.recheckRuleResultAccess(rq, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, nil, cache); err != nil {
+			return nil, err
+		}
+		if rq.apiKeyID != "" {
+			if err := s.recordAgentResult(rq, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, cached.Conclusion.asBody()); err != nil {
+				return nil, err
+			}
+			rq.executionRecorded = true
+		}
+		if rq.agentJob != nil {
+			return logMeta, nil
+		}
+		sse := newConclusionSSEStream(rq.w)
+		sse.start(30 * time.Second)
+		rq.sseStarted = true
+		_ = sse.finishConclusion(cached.Conclusion)
+		return logMeta, nil
+	}
+
+	timeout := conclusionServiceBudget
+	requestCtx := rq.r.Context()
+	ctx, cancel := context.WithTimeout(requestCtx, timeout)
+	defer cancel()
+	workRQ := *rq
+	workRQ.r = rq.r.WithContext(ctx)
+
+	var sse *conclusionSSEStream
+	if rq.agentJob == nil {
+		sse = newConclusionSSEStream(rq.w)
+		sse.start(timeout + 15*time.Second)
+		rq.sseStarted = true
+		sse.startHeartbeat(ctx)
+		defer sse.stopHeartbeat()
+	}
+	failStream := func(err error) (body, error) {
+		if sse != nil {
+			sse.finishError(err)
+		}
+		return logMeta, err
+	}
+
+	sourceRows := 0
+	var unitOutcomes []topicUnitConclusion
+	var firstFailure error
+	degraded := false
+	proofs := []resultDatasetProof{}
+
+	for _, plan := range planned {
+		entry := plan.entry
+		rule := plan.rule
+		scene := plan.scene
 		unitDesign := rulePreviewAnalysis(scene, rule.Config)
 		opt := publishedEffectRules(scene)
 		job := &unitAnalysisJob{
@@ -148,93 +236,61 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			style:        scene.AgentStyleRules,
 			optimization: &opt,
 			meta: mcpSessionMeta{
-				TenantID:      rq.tenant.ID,
+				TenantID:      workRQ.tenant.ID,
 				Actor:         caller.ID,
 				Mode:          "service",
 				GrantScope:    callerGrantScope,
 				ParamsDigest:  fingerprint(params),
 				PinnedVersion: rule.Version,
 			},
-			cache: s.unitConclusionCacheEntry(now, rq.tenant.ID, caller.ID, entry.Code, rule.Version, rule.Config, callerGrantScope, params, topic.DailyCacheEnabled && input.DatasetID == ""),
+			cache: s.unitConclusionCacheEntry(now, workRQ.tenant.ID, caller.ID, entry.Code, rule.Version, rule.Config, callerGrantScope, params, topic.DailyCacheEnabled && input.DatasetID == ""),
 		}
 		var failures []datasetFailure
 		var partials []datasetPartial
+		succeededDatasets := 0
 
-		for datasetIndex, dataset := range datasets {
-			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
-				continue
-			}
-			datasetConfig, _ := scene.ForDataset(dataset.DatasetID)
-			binding, _ := s.resolveTable(rq.tenant, datasetConfig.DataScope.TableID)
-			name := effectDatasetName(dataset, binding.Table.Name, datasetIndex)
+		for _, ds := range plan.datasets {
 			skip := func(err error) bool {
 				if !degradableDatasetError(ctx, err) {
 					return false
 				}
-				failures = append(failures, newDatasetFailure(dataset.DatasetID, name, err))
+				failures = append(failures, newDatasetFailure(ds.dataset.DatasetID, ds.name, err))
 				if firstFailure == nil {
 					firstFailure = sectionError(err, entry.Code, true)
 				}
 				return true
 			}
-			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
-			if i < 0 {
-				unavailable := issue(409, "CONFIGURATION_UNAVAILABLE", "数据集缺少公开字段配置", "")
-				if skip(unavailable) {
+			if ds.unavailable != nil {
+				if skip(ds.unavailable) {
 					continue
 				}
-				return nil, sectionError(unavailable, entry.Code, true)
+				return failStream(ds.unavailable)
 			}
-			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code)), datasetConfig.Parameters())
-			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, params, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
-			if err != nil {
-				return nil, sectionError(err, entry.Code, true)
-			}
-			sample, proof, partial, err := s.publishedRawSample(rq, caller, datasetConfig, binding, declared[i], applied)
+			sample, proof, partial, err := s.publishedRawSample(&workRQ, caller, ds.datasetConfig, ds.binding, *ds.public, ds.applied)
 			if err != nil {
 				if skip(err) {
 					continue
 				}
-				return nil, sectionError(err, entry.Code, true)
+				return failStream(sectionError(err, entry.Code, true))
 			}
-			results = append(results, body{
-				"datasetId":      dataset.DatasetID,
-				"name":           name,
-				"sourceRowCount": len(sample.Rows),
-				"truncated":      sample.Truncated,
-				"method":         "unit-analysis",
-			})
+			succeededDatasets++
 			if partial != nil {
-				partials = append(partials, datasetPartial{DatasetID: dataset.DatasetID, Name: name, partialRead: *partial})
+				partials = append(partials, datasetPartial{DatasetID: ds.dataset.DatasetID, Name: ds.name, partialRead: *partial})
 			}
 			proofs = append(proofs, proof)
 			sourceRows += len(sample.Rows)
-			job.add(entry.Code, entry.Title, rulePreviewScope(scene, dataset.DatasetID), name, sample)
+			job.add(entry.Code, entry.Title, rulePreviewScope(scene, ds.dataset.DatasetID), ds.name, sample)
 		}
 
 		for _, failure := range failures {
 			job.missing = append(job.missing, failure.note())
 		}
-		if len(results) == 0 && len(failures) == 0 {
-			return nil, missing()
+		if succeededDatasets == 0 && len(failures) == 0 {
+			return failStream(missing())
 		}
-		section := body{
-			"sectionCode":         entry.Code,
-			"title":               entry.Title,
-			"sceneCode":           entry.Scene,
-			"ruleVersion":         rule.Version,
-			"analysisUnitVersion": scene.AnalysisUnitVersion,
-			"datasets":            results,
-		}
-		if len(failures) > 0 {
-			section["failedDatasets"] = failures
+		if len(failures) > 0 || len(partials) > 0 {
 			degraded = true
 		}
-		if len(partials) > 0 {
-			section["partialDatasets"] = partials
-			degraded = true
-		}
-		sections = append(sections, section)
 
 		outcome := topicUnitConclusion{
 			SectionCode: entry.Code,
@@ -257,75 +313,91 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		unitOutcomes = append(unitOutcomes, outcome)
 	}
 
-	if len(sections) == 0 {
-		return nil, missing()
-	}
+	logMeta["sourceRowCount"] = sourceRows
 	if len(proofs) == 0 && firstFailure != nil {
-		return nil, firstFailure
+		return failStream(firstFailure)
 	}
 
-	topicMeta := mcpSessionMeta{
-		TenantID:      rq.tenant.ID,
-		Actor:         caller.ID,
-		Mode:          "service",
-		GrantScope:    callerGrantScope,
-		ParamsDigest:  fingerprint(params),
-		PinnedVersion: topicVersion.Version,
-	}
-	report, reportErr := s.synthesizeTopicFromUnits(ctx, topicMeta, topic.Name, topic.DesignMarkdown, unitOutcomes)
-	for i, unit := range unitOutcomes {
-		if unit.Report != nil {
-			sections[i]["unitConclusion"] = unit.Report
+	var report *topicConclusionReport
+	if input.SectionCode != "" && len(unitOutcomes) == 1 {
+		if unitOutcomes[0].analysis != nil && unitOutcomes[0].analysis.hasRows() {
+			if err := s.writeUnitConclusions(ctx, unitOutcomes); err != nil {
+				return failStream(err)
+			}
+			report = unitOutcomes[0].Report
+			if report == nil && unitOutcomes[0].Status == unitStatusFailed {
+				return failStream(issue(502, "CONCLUSION_UNAVAILABLE", "该章节分析结论生成失败，请稍后重试", ""))
+			}
 		}
-		if unit.Status != unitStatusComplete {
-			sections[i]["unitConclusionStatus"] = unit.Status
+	} else {
+		topicMeta := mcpSessionMeta{
+			TenantID:      workRQ.tenant.ID,
+			Actor:         caller.ID,
+			Mode:          "service",
+			GrantScope:    callerGrantScope,
+			ParamsDigest:  fingerprint(params),
+			PinnedVersion: topicVersion.Version,
 		}
-	}
-	if reportErr != nil && !recoverableConclusionFailure(reportErr) {
-		return nil, reportErr
+		var reportErr error
+		report, reportErr = s.synthesizeTopicFromUnits(ctx, topicMeta, topic.Name, topic.DesignMarkdown, unitOutcomes)
+		if reportErr != nil {
+			return failStream(reportErr)
+		}
 	}
 
-	skills := []string{mcpRuleConfigDomain, mcpAnalysisDomain}
+	var payload conclusionPayload
+	if report != nil {
+		payload = conclusionPayloadFromReport(report)
+	} else {
+		fallbackTitle := topic.Name
+		if input.SectionCode != "" && len(unitOutcomes) == 1 && unitOutcomes[0].Unit != "" {
+			fallbackTitle = unitOutcomes[0].Unit
+		}
+		payload = emptyConclusionPayload(fallbackTitle)
+	}
+
 	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
 	defer stopVerify()
-	rq.r = rq.r.WithContext(verifyCtx)
-	if err := s.recheckRuleResultAccess(rq, caller, service.Code, v.Version, tokenDigest, outputConclusions, resolved, proofs, cache); err != nil {
-		return nil, err
+	workRQ.r = rq.r.WithContext(verifyCtx)
+	if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs, cache); err != nil {
+		return failStream(err)
 	}
-	data := processedTopicResult[body]{
-		QueriedAt:       now,
-		SourceRowCount:  sourceRows,
-		Sections:        sections,
-		Skills:          skills,
-		TopicConclusion: report,
+	rq.tenant = workRQ.tenant
+
+	if rq.apiKeyID != "" {
+		if err := s.recordAgentResult(&workRQ, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, payload.asBody()); err != nil {
+			return failStream(err)
+		}
+		rq.executionRecorded = true
 	}
-	result := data.response(v.Version, topicVersion.Version, topicCode, outputConclusions)
-	if degraded {
-		result["complete"] = false
+
+	if !degraded {
+		cache.write(&workRQ, cachedConclusionResult{
+			QueriedAt:  now,
+			Conclusion: payload,
+		})
 	}
-	if reportErr != nil {
-		result["topicConclusionStatus"] = "unavailable"
-		result["fallback"] = body{"mode": "unit-conclusions", "message": "主题综合结论暂未生成，可查看已生成的单元结论。"}
-	} else if !degraded {
-		cache.write(rq, data)
+	if sse != nil {
+		_ = sse.finishConclusion(payload)
 	}
-	return result, nil
+	return logMeta, nil
 }
 
-func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, serviceCode string, serviceVersion int, tokenDigest string,
+func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, initialGrantScope, serviceCode string, release *version, tokenDigest string,
 	output serviceOutput, resolved []reference, proofs []resultDatasetProof, cache topicCacheEntry) error {
 	latest, err := s.store.load(rq.r.Context(), rq.tx, rq.tenant.ID, false)
 	if err != nil {
 		return err
 	}
+	serviceVersion := release.Version
 	const kind = "conclusion-services"
 	var current *caller
 	if rq.apiKeyID != "" {
-		access, service, release, _, err := s.topicKeyAccess(rq, latest, rq.apiKeyID, tokenDigest, rq.apiTopicCode, kind, serviceVersion)
+		access, service, currentRelease, _, err := s.topicKeyAccess(rq, latest, rq.apiKeyID, rq.apiTokenVersion, rq.apiTopicCode, kind, serviceVersion)
 		if err != nil {
 			return err
 		}
-		if service.Code != serviceCode || release.Version != serviceVersion {
+		if service.Code != serviceCode || currentRelease.Version != serviceVersion {
 			return denied()
 		}
 		current = access
@@ -348,11 +420,17 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ser
 	if err := requireResultOutput(latest, current, serviceCode, serviceVersion, outputConclusions); err != nil {
 		return err
 	}
+	if s.dataGrantScope(latest, current.Data) != initialGrantScope {
+		return denied()
+	}
+	view := request{tenant: latest}
+	if err := view.useReleaseManifest(release); err != nil {
+		return err
+	}
 	if cache.client != nil {
 		if s.dataGrantScope(latest, current.Data) != cache.dataScope {
 			return denied()
 		}
-		view := request{tenant: latest}
 		if err := view.useReleaseManifest(&version{Manifest: cache.manifest}); err != nil {
 			return err
 		}

@@ -16,7 +16,7 @@ from five_source_fixtures import (
     API_TOKEN, DB_NAME, DB_PASSWORD, FIELDS, IMAGES, READER, ROW_COUNT,
     api_fixture, command, database_containers, platform_fixture, provision, sql_command,
 )
-from smoke import Client, publish, require
+from smoke import Client, exchange_ticket, publish, require
 
 
 SOURCES = (*IMAGES, "api")
@@ -214,20 +214,23 @@ def configure_theme(client, scope, base, user, ports):
         "name": "五源结论回归调用方",
         "topics": [{"scope": scope, "code": topic_code, "outputTypes": ["conclusions"]}],
     }, status=201)
-    api_key = issued["apiKey"]
+    ticket = exchange_ticket(client, issued["username"], issued["password"])
     key_id = issued["keyId"]
     external_path = f"/api/v1/topics/{topic_code}"
-    response, _ = client.request("GET", external_path + "/conclusions/parameters", extra_headers={"X-API-Key": api_key})
+    response, _ = client.request("GET", external_path + "/conclusions/parameters", token=ticket)
     expected = {p.code: (p.kind, "list" if p.operator in ("in", "notIn") else p.shape,
                          p.input_format or {"date": "YYYYMMDD", "timestamp": "RFC3339"}.get(p.kind)) for p in PARAMETERS}
     actual = {p["name"]: (p["type"], p.get("shape", "scalar"), p.get("inputFormat")) for p in response["parameters"]}
     require(response["serviceVersion"] == topic_version and actual == expected,
             "the published conclusion service exposes the shared input contract")
+    contract, _ = client.request("GET", external_path + "/openapi.json", token=ticket)
+    require("text/event-stream" in contract["paths"][external_path + "/conclusions"]["post"]["responses"]["200"]["content"],
+            "the published conclusion OpenAPI advertises SSE text/event-stream")
     # Narrow the member grant to READABLE_FIELDS (excluding amount) to verify field projection on topic previews.
     registry = base + "/result-table-registrations"
     for source in sources:
         client.admin("PUT", f"{registry}/{source.table_id}/grants/member/{user}", source.grant())
-    return topic_code, topic_version, api_key, key_id, external_path, sources
+    return topic_code, topic_version, ticket, key_id, external_path, sources
 
 
 def verify_sections(sections, expected_sections, ids, label):
@@ -343,7 +346,7 @@ def regression(client, base, user, sources, topic_code, topic_version, api_key, 
                    {"active": 2}, {"active_numeric": 2},
                    {"instant": "2026-11-29T25:00:00"}, {"rfc_text": "2026-11-29T25:00:00"}, {"from_day_text": "20260230"}):
         client.request("POST", external_path + "/conclusions", {"params": params},
-                       extra_headers={"X-API-Key": api_key}, status=400, error="INVALID_PARAMETERS")
+                       token=api_key, status=400, error="INVALID_PARAMETERS")
     print("PASS external conclusion authentication and invalid input errors", flush=True)
 
     registry = base + "/result-table-registrations"
@@ -362,8 +365,8 @@ def regression(client, base, user, sources, topic_code, topic_version, api_key, 
 
     verify_source_projection(client, preview_path, topic_version, postgres_container)
     client.admin("DELETE", f"/api-keys/{key_id}")
-    client.request("GET", external_path + "/conclusions/parameters", extra_headers={"X-API-Key": api_key},
-                   status=401, error="UNAUTHENTICATED")
+    client.request("GET", external_path + "/conclusions/parameters", token=api_key,
+                   status=401, error="INVALID_TICKET")
     print("PASS API key revocation blocks conclusion contract access", flush=True)
 
 

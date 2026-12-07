@@ -2,7 +2,7 @@ import { Eraser, Search } from 'lucide-react'
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type PropsWithChildren } from 'react'
 import { APIError, admin, arrayValue, defaultBusinessTimeZone, formatTime, objectValue, textValue, type JsonObject, type SourceTable, type Version } from './api'
 import { datasetAPIParameterIds, sceneDatasetNames, sceneDatasets } from './SceneFields'
-import { isParameterDate, isParameterDecimal, parameterAssetDefault, parameterDatasetId, parameterDeclaration, parseParameterInteger, parseShapedParameter, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
+import { formatParameterValue, isParameterDate, isParameterDecimal, parameterAssetDefault, parameterDatasetId, parameterDeclaration, parseParameterInteger, parseShapedParameter, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
 import { Badge, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, type useLoad } from './ui'
 
 export type PreviewColumn = { fieldId?: string; field: string; label?: string; type?: string }
@@ -50,16 +50,17 @@ export function ParameterInputs({ declarations, values, setValues, children }: P
         const dateFormat = type === 'date' ? textValue(parameter.inputFormat) : ''
         const options = Array.isArray(parameter.enum) ? parameter.enum : type === 'boolean' ? [true, false] : []
         const required = parameter.required === true && !parameter.usesAssetDefault
-        const value = Object.hasOwn(values, name) ? values[name] : textValue(parameter.default)
+        const defaultText = formatParameterValue(parameter.default, shape)
+        const value = Object.hasOwn(values, name) ? values[name] : defaultText
         const onChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setValues({ ...values, [name]: event.target.value })
-        const defaultHint = parameter.default == null ? '' : '默认值 ' + textValue(parameter.default)
+        const defaultHint = parameter.default == null ? '' : '默认值 ' + defaultText
         if (!shaped && options.length) return <Select label={label} key={name} value={value} required={required} onChange={onChange}>
           <option value="">选择{label}</option>
           {options.map(option => <option value={textValue(option)} key={textValue(option)}>{textValue(option)}
-            {defaultHint && textValue(parameter.default) === textValue(option) ? '（默认）' : ''}</option>)}
+            {defaultHint && defaultText === textValue(option) ? '（默认）' : ''}</option>)}
         </Select>
         const format = dateFormat || (type === 'timestamp' ? textValue(parameter.inputFormat) || 'RFC3339' : '')
-        const placeholder = shape === 'list' ? '逗号分隔或 JSON 数组' : shape === 'range' ? '下界,上界 或 JSON 对象'
+        const placeholder = shape === 'list' ? '多个值用逗号分隔，例如 a,b,c' : shape === 'range' ? '下界,上界 或 JSON 对象'
           : format === 'RFC3339' ? 'YYYY-MM-DD HH:mm:ss' : format
         const hint = [format === 'RFC3339' ? '无偏移时按北京时间' : shaped && format, defaultHint, textValue(parameter.description)].filter(Boolean).join(' · ') || undefined
         if (!shaped && type === 'date' && (!dateFormat || ['YYYY-MM-DD', 'YYYYMMDD', 'YYYY/MM/DD'].includes(dateFormat))) return <DateInput key={name} label={label} required={required}
@@ -84,14 +85,15 @@ export function makeParams(declarations: JsonObject[], values: Record<string, st
     const name = textValue(parameter.name)
     if (!name) continue
     const label = parameterLabel(parameter)
-    const raw = Object.hasOwn(values, name) ? values[name] : textValue(parameter.default)
-    if (parameter.usesAssetDefault && (!raw.trim() || raw === textValue(parameter.default))) continue
+    const shape = textValue(parameter.shape)
+    const defaultText = formatParameterValue(parameter.default, shape)
+    const raw = Object.hasOwn(values, name) ? values[name] : defaultText
+    if (parameter.usesAssetDefault && (!raw.trim() || raw.trim() === defaultText)) continue
     if (!raw) {
       if (parameter.required === true) return { error: '请填写' + label + '。' }
       continue
     }
     const type = textValue(parameter.type)
-    const shape = textValue(parameter.shape)
     if (shape === 'list' || shape === 'range') {
       try {
         result[name] = parseShapedParameter(raw, shape, type)
@@ -331,7 +333,7 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
   const previous = !!shown && (result?.key !== queryKey || !!problem || !ready)
   const hasValues = declarations.some(parameter => {
     const name = textValue(parameter.name)
-    return (Object.hasOwn(previewValues, name) ? previewValues[name] : textValue(parameter.default)) !== ''
+    return (Object.hasOwn(previewValues, name) ? previewValues[name] : formatParameterValue(parameter.default, textValue(parameter.shape))) !== ''
   })
   const hasDefaults = declarations.some(parameter => parameter.default != null)
   const waitingText = !dataset?.tableId ? '请先在数据集配置中选择结果表。'
@@ -378,7 +380,7 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
         <Badge tone={previous ? 'warning' : 'primary'}>{previous ? '上次成功结果' : describeSource(shown.source)}</Badge>
         <span>{formatTime(shown.queriedAt)}</span>
         {shown.appliedParams && <span>{Object.entries(shown.appliedParams).map(([name, value]) =>
-          parameterLabel(declarations.find(parameter => parameter.name === name) || { name }) + ' ' + textValue(value)).join(' · ')}</span>}
+          parameterLabel(declarations.find(parameter => parameter.name === name) || { name }) + ' ' + formatParameterValue(value)).join(' · ')}</span>}
       </div>
       {output.map(chunk => <div className="preview-section" key={chunk.sectionCode ?? 'scene'}>
         {(chunk.title || chunk.sectionCode) && <div className="inline-heading"><h3>{chunk.title || chunk.sectionCode}</h3><Badge>{chunk.sceneCode} · v{chunk.sceneVersion}</Badge></div>}

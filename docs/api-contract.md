@@ -6,18 +6,19 @@
 
 ## 当前登录和主题 API
 
-管理台通过 `GET /api/v1/admin/auth/login` 发起海尔 IAM 登录。IAM 回调到 `/idp/callback` 后，服务端校验一次性登录状态，换取 access token，并向 IAM 的账号接口核实工号后创建会话。管理会话有效期为 12 小时，有效管理请求每隔至少 30 分钟可续期一次，沿用原会话和 CSRF 令牌。管理员在平台管理的 **API Key** 页面按已发布的分析主题发放结论访问密钥，明文仅在创建时展示。
+管理台通过 `GET /api/v1/admin/auth/login` 发起海尔 IAM 登录。IAM 回调到 `/idp/callback` 后，服务端校验一次性登录状态，换取 access token，并向 IAM 的账号接口核实工号后创建会话。管理会话有效期为 12 小时，有效管理请求每隔至少 30 分钟可续期一次，沿用原会话和 CSRF 令牌。管理员在平台管理的 **API Key** 页面按已发布的分析主题签发**长期有效**的换票账号与密码（`username` + `password`，无 30/90 天自动过期，密码仅在创建或重置时展示一次）。
 
-外部请求携带 `X-API-Key: <API_KEY>`（或 `Authorization: Bearer <API_KEY>`），对外输出全面收敛为「**仅结论**」：
+外部调用采用「**长期账号密码换票 + 短时 Bearer 票据**」两步认证：先调用 `POST /api/v1/auth/token` 换取短时票据 `rht_...`，再携带 `Authorization: Bearer <accessToken>`（同时兼容 `X-API-Key: <accessToken>`）访问对外结论接口：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
+| POST | `/api/v1/auth/token` | 提交长期 `username` 与 `password` 换取短时票据（`accessToken`、`tokenType: "Bearer"`、`expiresIn`、`expiresAt`） |
 | GET | `/api/v1/topics` | 发现当前凭据获授权的分析主题及结论服务版本 |
 | GET | `/api/v1/topics/{topicCode}/openapi.json` | 获取主题结论接口的 OpenAPI 3.1 契约 |
 | GET | `/api/v1/topics/{topicCode}/conclusions/parameters` | 获取结论接口参数定义 |
-| POST | `/api/v1/topics/{topicCode}/conclusions` | 同步或异步（`Prefer: respond-async`）查询主题最终结论 |
+| POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 流式仅输出结论（`event: conclusion` + `event: done`）；传 `Prefer: respond-async` 异步提交返回 `202` |
 | GET | `/api/v1/topics/{topicCode}/jobs/{jobId}` | 查询异步结论任务状态 |
-| GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成结论结果（实时复查凭据与表级权限） |
+| GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
 
 > 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、加工数据服务（`/api/v1/topics/{code}/data*`、`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发布版本生成结论接口参数、示例与分享链接。
 
@@ -48,7 +49,7 @@ GET /api/v1/examples/orders?category=a,b,c&region=east,west&status=open&minAmoun
 | 调用方 | 路径前缀 | 认证与成功响应 |
 | --- | --- | --- |
 | React 管理台 | `/api/v1/admin`（租户/工作区业务使用 `/api/v1/admin/records/{scope}` 或 `/api/v1/admin/tenants/{tenantId}`） | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`；流式润色与结论预览支持 `Accept: application/x-ndjson` |
-| 外部结论调用方 | `/api/v1/topics` | `X-API-Key` 或 `Authorization: Bearer <API_KEY>`。成功返回 `200`（异步提交返回 `202`）并携带 `requestId` 与 `serviceVersion` |
+| 外部结论调用方 | `/api/v1/auth/token`、`/api/v1/topics` | 先以长期 `username` + `password` 调 `POST /api/v1/auth/token` 换取短时票据 `rht_...`，再带 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics`。流式结论默认返回 `200 text/event-stream`（`event: conclusion` + `event: done`），仅输出结论正文；异步提交返回 `202` JSON；流开始前校验错误返回标准 JSON 错误 |
 | Go ↔ 全局统一 Pi Agent | Pi：`POST /internal/v1/agent/run`<br>Go MCP：`POST /internal/v1/mcp/rule-config`、`POST /internal/v1/mcp/analysis-topic` | Go 调 Pi 使用 `Authorization: Bearer <RULEHUB_PI_TOKEN>`（JSON 或 NDJSON）；Pi 调 Go MCP 使用任务级短时 `Authorization: Bearer <executionToken>`（JSON-RPC 2.0 over HTTP） |
 
 JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
@@ -518,63 +519,142 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 ## 对外结论服务接口与 Agent 主题订阅
 
-对外服务仅开放「**结论**」输出。管理员在「平台管理 → API Key」按已发布分析主题签发凭据，默认有效 30 天、最长 90 天，明文仅创建时返回一次。
+对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「平台管理 → API Key」按已发布分析主题签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
 
-`POST /api/v1/admin/api-keys` 请求示例（`outputTypes` 仅接受 `["conclusions"]`，省略时默认订阅 `["conclusions"]`）：
+### 管理端凭据签发、密码重置与撤销
+
+- `POST /api/v1/admin/api-keys`：提交 `{ name, username?, topics }`（`username` 可选，满足 `[A-Za-z0-9._-]{3,64}`，留空时自动生成如 `ak_<random>`；`outputTypes` 仅接受 `["conclusions"]`，省略时默认 `["conclusions"]`）。返回 `{ keyId, name, username, password, prefix, topics, bindings, createdAt, expiresAt: null, tokenEndpoint: "/api/v1/auth/token" }`，密码仅展示一次、库内仅存加盐强哈希。
 
 ```json
 {
   "name": "库存结论助手",
+  "username": "inventory_agent",
   "topics": [
     {"code": "inventory", "scope": "tenant_local_a", "outputTypes": ["conclusions"], "callerId": "caller_example"}
   ]
 }
 ```
 
-### 对外结论接口清单
+- `POST /api/v1/admin/api-keys/{keyId}/reset-password`：轮换密码并递增 `token_version`，立即作废该账号此前换取的全部票据，返回新 `{ keyId, username, password }`（仅展示一次）。
+- `DELETE /api/v1/admin/api-keys/{keyId}`：撤销凭据、递增 `token_version` 并清理自动创建的机器调用方，立即作废所有已签发票据并拒绝后续换票。
 
-所有请求携带 `X-API-Key: <API_KEY>` 或 `Authorization: Bearer <API_KEY>`。查询参数 `serviceVersion` 为正整数（省略或传 `latest` 使用当前发布版本）。
+### 两步认证：换票与对外结论接口清单
+
+#### 第一步：账号密码换票（`POST /api/v1/auth/token`）
+
+公开外部接口（无需管理端会话或 CSRF，内置防爆破限流）：
+
+```json
+{
+  "username": "inventory_agent",
+  "password": "<long-lived-password>"
+}
+```
+
+成功返回 `200 OK`：
+
+```json
+{
+  "accessToken": "rht_<signed-encrypted-ticket>",
+  "tokenType": "Bearer",
+  "expiresIn": 3600,
+  "expiresAt": "2026-12-07T22:30:00Z"
+}
+```
+
+#### 第二步：持票据访问结论接口
+
+所有 `/api/v1/topics/*` 请求携带 `Authorization: Bearer <accessToken>`（亦兼容 `X-API-Key: <accessToken>`；直接传入原始密码或非票据凭据将返回 `401` 并提示先调用 `/api/v1/auth/token` 换票）。查询参数 `serviceVersion` 为正整数（省略或传 `latest` 使用当前发布版本）。
 
 | 操作 | 方法与路径 | 说明 |
 | --- | --- | --- |
 | 发现授权主题与版本 | `GET /api/v1/topics` | 返回 `{items:[{topicCode,name,outputs:{conclusions:<version>}}]}` |
 | 读取结论 OpenAPI 契约 | `GET /api/v1/topics/{topicCode}/openapi.json` | 可选 `?serviceVersion=N`，仅声明 `/conclusions` 相关路径与参数 Schema |
 | 读取结论参数定义 | `GET /api/v1/topics/{topicCode}/conclusions/parameters` | 返回该版本声明的检索参数名称、类型、形态（`scalar`/`list`/`range`）、格式与约束 |
-| 同步 / 异步查询结论 | `POST /api/v1/topics/{topicCode}/conclusions` | 请求体 `{params,sectionCode?,datasetId?}`。同步返回 `200`（含 `serviceVersion`、`topicVersion`、`executionId`、`complete`、`queriedAt`、`releaseEvidence`、`sections`、`topicConclusion`）；附请求头 `Prefer: respond-async`（可选 `Idempotency-Key`）返回 `202` 与任务 `Location` |
+| 同步（SSE）/ 异步查询结论 | `POST /api/v1/topics/{topicCode}/conclusions` | 请求体 `{params,sectionCode?,datasetId?}`。流开始前鉴权/限流/参数校验失败仍返回标准 JSON 错误（401/403/404/400/409/429）。默认同步调用返回 HTTP `200`、`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`，**仅输出结论本身**（不返回 `evidence`、`datasets`、`skills`、`sourceRowCount`、`serviceVersion`、`topicCode`、`topicVersion`、`queriedAt` 等内部或原始数据字段）；附请求头 `Prefer: respond-async`（可选 `Idempotency-Key`）返回 `202` JSON 与任务 `Location` |
 | 查询异步任务状态 | `GET /api/v1/topics/{topicCode}/jobs/{jobId}` | 返回任务状态 `queued`、`running`、`succeeded` 或 `failed`，成功后附 `executionId` |
-| 重取已完成结论 | `GET /api/v1/topics/{topicCode}/executions/{executionId}` | 按当前凭据、订阅与表级数据权限复核后返回原执行结果 `{executionId,result}`（归档保留 24 小时） |
+| 重取已完成结论 | `GET /api/v1/topics/{topicCode}/executions/{executionId}` | 按当前凭据、订阅与表级数据权限复核后，默认返回纯净结论 JSON `{"title":"...","sections":[...]}`；携带 `Accept: text/event-stream` 时以相同 SSE 事件流输出（归档保留 24 小时） |
 
-- **鉴权与错误**：凭据缺失、过期或撤销返回 `401 UNAUTHENTICATED`；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
-- **当日结论缓存**：主题开启 `dailyCacheEnabled: true` 后，同版本、同参数、同权限的成功结论在 `Asia/Shanghai` 当日 23:59:59 前自动复用 Redis 缓存，响应头 `X-RuleHub-Cache` 返回 `HIT`、`MISS` 或 `BYPASS`，`releaseEvidence.sourceDataPolicy` 标明 `dailyCache` 或 `queryTime`。部分单元或数据集失败时返回 `complete: false` 并在限制说明中披露，不写入当日缓存。
+#### SSE 结论事件格式（`text/event-stream`）
+
+生成期间（缓存未命中）服务端按需发送 SSE 注释心跳 `: keep-alive\n\n`（绝不输出内部 Agent 思考或原始明细）；结论就绪或命中当日缓存后依次推送纯净结论事件：
+
+```text
+: keep-alive
+
+event: conclusion
+data: {"type":"title","title":"库存风险结论"}
+
+event: conclusion
+data: {"type":"section","index":0,"heading":"总体概况","layout":"paragraphs","items":["本周东区有效工单共 3 笔，其中 P1 紧急工单 1 笔。"]}
+
+event: conclusion
+data: {"type":"section","index":1,"heading":"明细汇总","layout":"table","columns":["指标","数值"],"rows":[["风险SKU","3"]]}
+
+event: done
+data: {"done":true}
+```
+
+若在 SSE 响应头已刷出后发生运行时错误，服务端推送：
+
+```text
+event: error
+data: {"code":"ANALYSIS_FAILED","message":"..."}
+```
+
+命令行两步调用示例（先换票，再流式查询；多值列表参数使用逗号分隔 `a,b,c`）：
+
+```sh
+ACCESS_TOKEN=$(curl -fsS -X POST "$RULEHUB_URL/api/v1/auth/token" \
+  -H "Content-Type: application/json" \
+  -d "{\"username\":\"$RULEHUB_USERNAME\",\"password\":\"$RULEHUB_PASSWORD\"}" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["accessToken"])')
+
+curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Accept: text/event-stream" \
+  -H "Content-Type: application/json" \
+  -d '{"params":{"categories":"冰箱,空调,洗衣机"}}'
+```
+
+- **鉴权与错误**：流开始前票据缺失、无效、被密码重置/撤销作废或已过期返回 `401`（`UNAUTHENTICATED` / `INVALID_TICKET` / `TICKET_EXPIRED`，提示重新调用 `POST /api/v1/auth/token` 换票）；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
+- **当日结论缓存**：主题开启 `dailyCacheEnabled: true` 后，同版本、同参数、同权限的成功结论在 `Asia/Shanghai` 当日 23:59:59 前自动复用 Redis 缓存并立即以相同 SSE 事件流输出，响应头 `X-RuleHub-Cache` 返回 `HIT`、`MISS` 或 `BYPASS`。部分单元或数据集失败时不写入当日缓存。
 
 ### Python SDK 与只读 MCP 适配器
 
-仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，收敛为结论专用客户端：
+仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，传入长期 `username`/`password` 后自动调用 `POST /api/v1/auth/token` 换票并缓存，临近过期或收到 `401` 时自动重新换票重试（也支持直接传入已换取的 `access_token`），自动消费 `text/event-stream` SSE 响应并重组为纯净结论 `{"title", "sections"}`：
 
 ```python
 import os
 from rulehub import RuleHub, RuleHubError
 
-client = RuleHub(os.environ["RULEHUB_URL"], os.environ["RULEHUB_API_KEY"])
+client = RuleHub(
+    os.environ["RULEHUB_URL"],
+    username=os.environ["RULEHUB_USERNAME"],
+    password=os.environ["RULEHUB_PASSWORD"],
+)
 topic = client.topic("inventory")
 try:
     contract = topic.openapi("conclusions")
     definitions = topic.parameters("conclusions")
-    response = topic.query("conclusions", params={})
-    saved = topic.execution(response["executionId"])
+    # 消费 SSE 流并重组为 {"title": "...", "sections": [...]}
+    conclusion = topic.conclusions(params={"categories": "冰箱,空调"})
+    # 或逐条消费 SSE 事件：(event_name, data)
+    for event_name, data in topic.stream_conclusions(params={"categories": "冰箱,空调"}):
+        print(event_name, data)
 except RuleHubError as exc:
     print(exc.status, exc.code, exc.request_id)
 ```
 
-对于耗时结论查询，可使用 `topic.query("conclusions", params={}, respond_async=True, idempotency_key="...")`（或便捷方法 `topic.conclusions(...)`），再通过 `topic.job(job["jobId"])` 轮询状态并用 `topic.execution(execution_id)` 取回结果。
+对于耗时结论查询，可使用 `topic.query("conclusions", params={}, respond_async=True, idempotency_key="...")`（返回 `202` 任务），再通过 `topic.job(job["jobId"])` 轮询状态并用 `topic.execution(execution_id)` 取回纯净结论 `{"title", "sections"}`。
 
-`sdk/mcp_server.py` 通过 stdio 提供只读结论 MCP 工具（需 Python 3.10+ 与 `pip install -r sdk/requirements-mcp.txt`），启动时注入环境变量 `RULEHUB_URL` 和 `RULEHUB_API_KEY`，单次响应上限 256 KiB：
+`sdk/mcp_server.py` 通过 stdio 提供只读结论 MCP 工具（需 Python 3.10+ 与 `pip install -r sdk/requirements-mcp.txt`），启动时注入环境变量 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或 `RULEHUB_ACCESS_TOKEN`），单次响应（含 SSE 流字节）上限 256 KiB：
 
 | 工具名 | 说明 |
 | --- | --- |
 | `discover_topics` | 列出获授权的分析主题及结论服务版本号 |
 | `get_contract` | 按 `output="conclusions"` 与 `service_version` 获取 OpenAPI 3.1 契约 |
-| `query_output` | 按 `output="conclusions"`、`service_version` 与 `params`（可选 `section_code`/`dataset_id`）查询业务结论 |
-| `get_execution` | 按 `topic_code` 与 `execution_id` 重取已完成执行的结果 |
+| `query_output` | 按 `output="conclusions"`、`service_version` 与 `params`（可选 `section_code`/`dataset_id`）消费 SSE 并返回纯净结论 `{"title","sections"}` |
+| `get_execution` | 按 `topic_code` 与 `execution_id` 重取已完成执行的纯净结论 |
 
 运行 `python3 -m unittest discover -s sdk` 可执行 SDK 客户端与工具契约回归（已安装 `requirements-mcp.txt` 时自动执行完整 stdio MCP 协议回归）。

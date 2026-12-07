@@ -106,7 +106,7 @@ func TestSharedTextParameterUsesAllSelectedValues(t *testing.T) {
 
 func TestInvalidShapedSearchParameters(t *testing.T) {
 	for _, tc := range []struct{ shape, raw, field string }{
-		{"list", `[]`, "params.value"}, {"list", `"1,,2"`, "params.value"}, {"list", `[1,"a"]`, "params.value[1]"},
+		{"list", `[]`, "params.value"}, {"list", `"1,,2"`, "params.value"}, {"list", `"1，，2"`, "params.value"}, {"list", `[1,"a"]`, "params.value[1]"},
 		{"range", `{"min":20,"max":10}`, "params.value"}, {"range", `{"min":10,"exclusiveMax":true}`, "params.value"},
 		{"range", `{"min":null}`, "params.value.min"}, {"range", `{"from":10}`, "params.value.from"},
 	} {
@@ -118,6 +118,22 @@ func TestInvalidShapedSearchParameters(t *testing.T) {
 		_, err = (topicConfig{SearchParameters: []topicSearchParameter{p}}).normalizeSearch(nil, nil, input)
 		if err == nil || asProblem(err).Code != "INVALID_PARAMETERS" || asProblem(err).Field != tc.field {
 			t.Errorf("%s %s: expected %s, got %v", tc.shape, tc.raw, tc.field, err)
+		}
+	}
+}
+
+func TestSearchListSupportsFullWidthCommas(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want []any
+	}{
+		{raw: "冰箱，洗衣机，空调", want: []any{"冰箱", "洗衣机", "空调"}},
+		{raw: "冰箱, 洗衣机， 空调", want: []any{"冰箱", "洗衣机", "空调"}},
+		{raw: `"华东，总仓"，华南`, want: []any{"华东，总仓", "华南"}},
+	} {
+		got, err := parseSearchList(tc.raw)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("parseSearchList(%q) = (%v, %v), want %v", tc.raw, got, err, tc.want)
 		}
 	}
 }

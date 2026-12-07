@@ -16,8 +16,15 @@ Code = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Version = Annotated[int, Field(gt=0)]
 Output = Literal["conclusions"]
 
-client = RuleHub(os.environ["RULEHUB_URL"], os.environ["RULEHUB_API_KEY"], max_response_bytes=256 * 1024)
+client = RuleHub(
+    os.environ["RULEHUB_URL"],
+    access_token=os.environ.get("RULEHUB_ACCESS_TOKEN"),
+    username=os.environ.get("RULEHUB_USERNAME"),
+    password=os.environ.get("RULEHUB_PASSWORD"),
+    max_response_bytes=256 * 1024,
+)
 server = MCPServer("rule-hub", instructions="Discover topics first and pass the advertised conclusions service version. "
+                   "Conclusions are streamed via SSE and returned as clean {title, sections} JSON. "
                    "Each response is limited to 256 KiB. Narrow the request if it exceeds that size.", log_level="WARNING")
 readonly = ToolAnnotations(read_only_hint=True)
 
@@ -49,7 +56,7 @@ def get_contract(topic_code: Code, output: Output, service_version: Version) -> 
 @read_tool
 def query_output(topic_code: Code, output: Output, service_version: Version,
                  params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None) -> dict[str, Any]:
-    """Read conclusions for the supplied search parameters and optional dataset or section."""
+    """Read structured conclusions (title and sections) streamed via SSE for the supplied search parameters."""
     topic = Topic(client, topic_code, {output: service_version})
     selection = {}
     if section_code:
@@ -61,7 +68,7 @@ def query_output(topic_code: Code, output: Output, service_version: Version,
 
 @read_tool
 def get_execution(topic_code: Code, execution_id: Code) -> dict[str, Any]:
-    """Retrieve a completed execution by ID, under the current credential and data grants."""
+    """Retrieve a completed conclusion execution by ID, under the current credential and data grants."""
     return Topic(client, topic_code, {}).execution(execution_id)
 
 

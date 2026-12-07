@@ -1,89 +1,30 @@
 package platform
 
-import (
-	"slices"
-
-	"rulehub/internal/engine"
-)
-
-func conclusionPartsSchema() body {
-	str := body{"type": "string"}
-	return schemaArray(schemaObject(body{
-		"text":       str,
-		"field":      str,
-		"evidenceId": str,
-		"tone":       body{"enum": []string{"met", "below", "info", "warning", "critical", "emphasis"}},
-	}, "text"))
-}
-
-// processedReportSchema covers unit and topic structured conclusions.
-func processedReportSchema() body {
+func conclusionSectionSchema() body {
 	str := body{"type": "string"}
 	return schemaObject(body{
-		"method":     str,
-		"title":      str,
-		"sections":   schemaArray(body{"type": "object"}),
-		"styledText": body{"type": "object", "additionalProperties": conclusionPartsSchema()},
-		"evidence": schemaArray(schemaObject(body{
-			"id":               str,
-			"datasetId":        str,
-			"sectionCode":      str,
-			"row":              body{"type": "integer", "minimum": 1},
-			"data":             body{"type": "object"},
-			"sourceDatasetIds": schemaArray(str),
-			"partial":          body{"type": "boolean"},
-		})),
+		"heading": str,
+		"layout":  body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
+		"items":   schemaArray(str),
+		"columns": schemaArray(str),
+		"rows":    schemaArray(schemaArray(str)),
+	}, "heading", "layout")
+}
+
+// conclusionPayloadSchema describes the conclusion-only JSON payload returned
+// by completed execution retrieval (GET .../executions/{executionId}).
+func conclusionPayloadSchema() body {
+	return schemaObject(body{
+		"title":    body{"type": "string"},
+		"sections": schemaArray(conclusionSectionSchema()),
 	}, "title", "sections")
 }
 
-func conclusionDatasetSchema(datasetID string) body {
-	str := body{"type": "string"}
-	count := body{"type": "integer", "minimum": 0}
-	return schemaObject(body{
-		"datasetId":      body{"const": datasetID},
-		"name":           str,
-		"sourceRowCount": count,
-		"truncated":      body{"type": "boolean"},
-		"method":         str,
-	}, "datasetId", "sourceRowCount")
-}
-
-func (s *Server) topicSectionSchemas(rq *request, principal *caller, cfg serviceConfig, topic topicConfig, output serviceOutput) []body {
-	shapes := []body{}
-	for _, unit := range topic.Sections {
-		idx := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == unit.Code })
-		release := unit.reference().snapshot(rq.tenant)
-		if idx < 0 || release == nil {
-			continue
-		}
-		scene, err := engine.DecodeConfig(release.Config)
-		if err != nil {
-			continue
-		}
-		public := cfg.Sections[idx]
-		datasets := sceneDatasets(scene)
-		var dsSchemas []body
-		for _, d := range datasets {
-			if _, _, _, err := s.sceneForDataset(rq.tenant, principal, unit.reference(), d.DatasetID); err != nil {
-				continue
-			}
-			if !slices.ContainsFunc(public.Datasets, func(ds publicDataset) bool { return ds.DatasetID == d.DatasetID && len(ds.Fields) > 0 }) {
-				continue
-			}
-			dsSchemas = append(dsSchemas, conclusionDatasetSchema(d.DatasetID))
-		}
-		if len(dsSchemas) > 0 {
-			section := body{
-				"sectionCode":         body{"const": unit.Code},
-				"title":               body{"type": "string"},
-				"sceneCode":           body{"type": "string"},
-				"ruleVersion":         body{"type": "integer"},
-				"analysisUnitVersion": body{"type": "integer"},
-				"datasets":            schemaArray(body{"oneOf": dsSchemas}),
-				"unitConclusion":      processedReportSchema(),
-			}
-			shapes = append(shapes, schemaObject(section, "sectionCode", "datasets"))
-		}
+// conclusionSSEStreamSchema describes the text/event-stream response emitted by
+// POST /api/v1/topics/{topicCode}/conclusions and SSE execution retrieval.
+func conclusionSSEStreamSchema() body {
+	return body{
+		"type":        "string",
+		"description": "Server-Sent Events (text/event-stream) 结论流。等待生成期间定期发送 `: keep-alive` 注释心跳；结论就绪后依次推送 `event: conclusion`（`{\"type\":\"title\",\"title\":\"...\"}` 与 `{\"type\":\"section\",\"index\":0,\"heading\":\"...\",\"layout\":\"paragraphs|bullets|table\",...}`）以及 `event: done`（`{\"done\":true}`）；流启动后发生运行时错误时推送 `event: error`（`{\"code\":\"...\",\"message\":\"...\"}`）。仅包含最终结论内容，不包含原始数据、证据或内部元数据。",
 	}
-	return shapes
 }

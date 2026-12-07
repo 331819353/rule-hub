@@ -67,7 +67,7 @@ npm start --prefix assistant
 | 联调与验收 | 独立平台库、凭据与服务账号，逐一验证数据库/HTTP 源、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
 | 生产 | 单机容器拓扑：反向代理终止 HTTPS 并转发管理台与对外结论 API；Go、Pi、PostgreSQL 与 Redis 位于容器私网 |
 
-- 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保规则润色、单元/主题结论预览的 NDJSON 活动流不被缓冲截断。
+- 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保对外结论 SSE（`text/event-stream`）及管理台 NDJSON 活动流不被缓冲截断。
 - 若使用子路径部署（如 `/rulehub/`），前端构建设 `RULEHUB_BASE=/rulehub/`，Go 设 `RULEHUB_PUBLIC_ORIGIN=https://rules.example.org/rulehub` 与 `RULEHUB_TRUSTED_PROXIES`，并同步更新 `HAIER_IAM_REDIRECT_URI`。
 
 ```nginx
@@ -96,7 +96,7 @@ location / {
 
 ### 已发布结论输出的新鲜度检查
 
-在 macOS 或 Linux（Python 3.9+）上注入 `RULEHUB_URL` 和 `RULEHUB_API_KEY`，使用 `scripts/check_freshness.py` 检查指定版本结论输出中的授权业务水位时间（仅支持 `output: "conclusions"`）：
+在 macOS 或 Linux（Python 3.9+）上注入 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或已换取的 `RULEHUB_ACCESS_TOKEN`），使用 `scripts/check_freshness.py` 检查指定版本 SSE 结论输出中的授权业务水位时间（仅支持 `output: "conclusions"`，通过 `sdk/rulehub.py` 自动完成换票并消费 `text/event-stream` 重组为 `{"title","sections"}`）：
 
 ```json
 {
@@ -106,7 +106,7 @@ location / {
   "sectionCode": "devices",
   "datasetId": "inventory",
   "params": {},
-  "watermarkPath": "/topicConclusion/evidence/*/data/updated_at",
+  "watermarkPath": "/sections/0/rows/*/1",
   "aggregation": "oldest",
   "maxAgeSeconds": 3600
 }
@@ -116,5 +116,5 @@ location / {
 python3 scripts/check_freshness.py freshness.json
 ```
 
-- `watermarkPath` 从响应根开始，支持 JSON Pointer 转义、数组下标与 `*`，水位须为带 `Z` 或明确 UTC 偏移的 RFC 3339 时间戳（不能指向 `queriedAt` 或 `releaseEvidence`）。
-- 退出码：`0` 新鲜、`1` 过期、`2` 未知（缺失/非法/未来时间或结果不完整）、`3` 查询失败（鉴权失败、超时、响应超过 1 MiB）、`4` 配置或凭据无效。离线回归运行 `python3 -m unittest scripts/test_check_freshness.py`。
+- `watermarkPath` 从重组后的结论根对象（`{"title","sections"}`）开始，支持 JSON Pointer 转义、数组下标与 `*`，水位须为带 `Z` 或明确 UTC 偏移的 RFC 3339 时间戳。
+- 退出码：`0` 新鲜、`1` 过期、`2` 未知（缺失/非法/未来时间）、`3` 查询失败（鉴权失败、SSE 流错误、超时、响应超过 1 MiB）、`4` 配置或凭据无效。离线回归运行 `python3 -m unittest scripts/test_check_freshness.py`。

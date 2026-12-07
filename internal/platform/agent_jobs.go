@@ -16,9 +16,9 @@ import (
 )
 
 type agentJob struct {
-	id, attempt, topic, operation, serviceCode, digest string
-	version                                            int
-	payload                                            []byte
+	id, attempt, keyID, topic, operation, serviceCode string
+	version, tokenVersion                             int
+	payload                                           []byte
 }
 
 func (s *Server) enqueueAgentJob(rq *request, credential apiKey, scope, topic, op, serviceCode string, version int) (body, error) {
@@ -183,7 +183,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 		ORDER BY available_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
 	) UPDATE rulehub_agent_jobs j SET status='running',attempt_id=$1,available_at=now()+interval '3 minutes'
 	FROM candidate c,rulehub_api_keys k WHERE j.job_id=c.job_id AND j.key_id=k.key_id
-	RETURNING j.job_id,j.topic_code,j.operation,j.service_code,j.service_version,j.payload,k.secret_digest`, j.attempt).Scan(&j.id, &j.topic, &j.operation, &j.serviceCode, &j.version, &j.payload, &j.digest)
+	RETURNING j.job_id,j.key_id,j.topic_code,j.operation,j.service_code,j.service_version,j.payload,k.token_version`, j.attempt).Scan(&j.id, &j.keyID, &j.topic, &j.operation, &j.serviceCode, &j.version, &j.payload, &j.tokenVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -200,7 +200,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 	r = r.WithContext(context.WithValue(r.Context(), piRequestIDKey{}, id))
 	r.Header.Set("Content-Type", "application/json")
 	started := time.Now()
-	_, err = s.externalTopicDigest(&request{r: r, id: id, w: &jobResponse{header: make(http.Header)}, agentJob: &j}, j.digest)
+	_, err = s.externalTopicKey(&request{r: r, id: id, w: &jobResponse{header: make(http.Header)}, agentJob: &j}, j.keyID, j.tokenVersion)
 	if err == nil {
 		slog.Info("Agent job completed", "jobId", j.id, "requestId", id, "durationMs", time.Since(started).Milliseconds())
 		return nil

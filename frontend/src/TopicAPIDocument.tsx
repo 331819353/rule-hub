@@ -1,6 +1,7 @@
 import { Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
+import { formatListExampleValue, formatParameterValue } from './parameterAssetConfig'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
 type Parameter = {
@@ -8,18 +9,63 @@ type Parameter = {
   default?: unknown; enum?: unknown[]; min?: unknown; max?: unknown; sectionCodes?: string[]
 }
 type Field = { path: string; type: string; description: string }
-type Section = { code: string; title: string; datasets?: Array<{ id: string; name: string; grain?: string }>; fields?: Field[]
-  parameterGroups?: Array<{ datasetId: string; parameters: string[] }> }
+type Section = { code: string; title: string; parameterGroups?: Array<{ datasetId: string; parameters: string[] }> }
 type Operation = {
-  title: string; method: 'GET' | 'POST'; path: string; parameterEndpoint?: string; parameters?: Parameter[]
+  title: string; method: 'GET' | 'POST'; path: string; responseContentType?: string; parameterEndpoint?: string; parameters?: Parameter[]
   constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]
 }
 type TopicDocument = { name: string; topicCode: string; topicVersion: number; operations: Operation[] }
 type ManagedDocument = { document: TopicDocument; sharePath: string }
 
+const legacyFieldPattern = /(?:^|\.)(?:evidence|datasets|failedDatasets|partialDatasets|sourceRowCount|serviceVersion|topicVersion|topicCode|queriedAt|requestId|complete|outputType|skills|unitConclusion|unitConclusionStatus|topicConclusionStatus)$/i
+
+const defaultSSEFields: Field[] = [
+  { path: 'event: conclusion (type="title")', type: 'SSE / object', description: '结论标题事件，仅含 title 字段。' },
+  { path: 'event: conclusion (type="section")', type: 'SSE / object', description: '结论章节事件，含 index、heading、layout（paragraphs / bullets / table）、items 或 columns/rows。' },
+  { path: 'event: done', type: 'SSE / object', description: '结论流结束事件，data 为 {"done":true}。' },
+  { path: 'event: error', type: 'SSE / object', description: '流式生成期间发生异常时返回，含 code 与 message。' },
+]
+
+const sseResponseExample = [
+  'event: conclusion',
+  'data: {"type":"title","title":"分析结论标题"}',
+  '',
+  'event: conclusion',
+  'data: {"type":"section","index":0,"heading":"核心结论","layout":"paragraphs","items":["关键业务结论摘要..."]}',
+  '',
+  'event: conclusion',
+  'data: {"type":"section","index":1,"heading":"重点指标对比","layout":"table","columns":["维度","指标"],"rows":[["华东","104.7%"]]}',
+  '',
+  'event: done',
+  'data: {"done":true}',
+].join('\n')
+
+function isSSEOperation(operation: Operation) {
+  return operation.responseContentType?.includes('text/event-stream') || operation.path.endsWith('/conclusions')
+}
+
+function buildCurlExample(apiBase: string, operation: Operation, example: JsonObject, sse: boolean) {
+  const tokenUrl = new URL('api/v1/auth/token', apiBase).href
+  const url = new URL(operation.path.replace(/^\//, ''), apiBase).href
+  const payload = JSON.stringify(example)
+  return [
+    '# 1. 使用长期账号密码换取临时访问票据（Bearer Token）',
+    `ACCESS_TOKEN=$(curl -sS -X POST '${tokenUrl}' \\`,
+    `  -H 'Content-Type: application/json' \\`,
+    `  -d '{"username":"<USERNAME>","password":"<PASSWORD>"}' | jq -r '.accessToken')`,
+    '',
+    sse ? '# 2. 携带票据流式获取结论（SSE）' : '# 2. 携带票据调用接口',
+    `curl -N -X ${operation.method} '${url}' \\`,
+    `  -H "Authorization: Bearer \${ACCESS_TOKEN}" \\`,
+    ...(sse ? [`  -H 'Accept: text/event-stream' \\`] : []),
+    `  -H 'Content-Type: application/json' \\`,
+    `  -d '${payload.replaceAll("'", "'\\''")}'`,
+  ].join('\n')
+}
+
 function ResponseFields({ fields, label }: { fields: Field[]; label: string }) {
   return <TableScroll label={label}><table>
-    <thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">说明</th></tr></thead>
+    <thead><tr><th scope="col">事件 / 字段</th><th scope="col">类型</th><th scope="col">说明</th></tr></thead>
     <tbody>{fields.map(field => <tr key={field.path}>
       <th scope="row"><code>{field.path}</code></th><td>{field.type}</td><td>{field.description}</td>
     </tr>)}</tbody>
@@ -37,7 +83,7 @@ function ParameterTable({ parameters }: { parameters: Parameter[] }) {
       <td>{parameter.required && parameter.default === undefined ? '是' : '否'}</td>
       <td>{parameter.label && <strong>{parameter.label}</strong>}
         {parameter.description && parameter.description !== parameter.label && <div>{parameter.description}</div>}
-        {parameter.default !== undefined && <div>默认值 <code>{JSON.stringify(parameter.default)}</code></div>}
+        {parameter.default !== undefined && <div>默认值 <code>{parameter.shape === 'list' ? formatParameterValue(parameter.default, 'list') : JSON.stringify(parameter.default)}</code></div>}
         {!!parameter.enum?.length && <div>可选值 <code>{parameter.enum.map(value => JSON.stringify(value)).join('、')}</code></div>}
         {parameter.min !== undefined && <div>最小值 <code>{JSON.stringify(parameter.min)}</code></div>}
         {parameter.max !== undefined && <div>最大值 <code>{JSON.stringify(parameter.max)}</code></div>}
@@ -50,7 +96,9 @@ function ParameterTable({ parameters }: { parameters: Parameter[] }) {
 // Use published defaults where available, then generate a value in the declared
 // wire format so optional inputs can be copied from the same example as required ones.
 function exampleValue(parameter: Parameter): unknown {
-  if (parameter.default !== undefined) return parameter.default
+  if (parameter.default !== undefined) {
+    return parameter.shape === 'list' ? formatListExampleValue(parameter.default) : parameter.default
+  }
   let value = parameter.enum?.[0] ?? parameter.min ?? parameter.max
   if (value === undefined) {
     switch (parameter.type) {
@@ -63,7 +111,7 @@ function exampleValue(parameter: Parameter): unknown {
       default: value = '<' + parameter.name + '>'; break
     }
   }
-  if (parameter.shape === 'list') return [value]
+  if (parameter.shape === 'list') return formatListExampleValue([value])
   if (parameter.shape === 'range') return { min: value }
   return value
 }
@@ -72,6 +120,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   const codeId = useId()
   const codeInput = useRef<HTMLInputElement>(null)
   const [copyFeedback, setCopyFeedback] = useState('')
+  const [copiedCurl, setCopiedCurl] = useState('')
 
   const apiBase = new URL(withBase('/'), window.location.origin).href
 
@@ -83,6 +132,15 @@ function DocumentContent({ document }: { document: TopicDocument }) {
       codeInput.current?.focus()
       codeInput.current?.select()
       setCopyFeedback('已选中分析主题编码，可手动复制。')
+    }
+  }
+
+  async function copyCurl(key: string, command: string) {
+    try {
+      await navigator.clipboard.writeText(command)
+      setCopiedCurl(key)
+    } catch {
+      setCopiedCurl('')
     }
   }
 
@@ -103,20 +161,35 @@ function DocumentContent({ document }: { document: TopicDocument }) {
           <p className="topic-api-path">接口基址 <code>{apiBase}</code></p>
         </div>
         <Guidance className="topic-api-auth">
-          <p>调用时请使用获准访问该主题结论接口的 API Key。返回内容取决于服务账号的数据授权范围。</p>
-          <code>X-API-Key: &lt;API_KEY&gt;</code>
+          <p>接口采用<strong>长期账号密码换票</strong>鉴权（无固定过期天数，直至手动撤销）：</p>
+          <p>1. 调用 <code>POST /api/v1/auth/token</code> 提交 <code>{'{"username":"<USERNAME>","password":"<PASSWORD>"}'}</code>，获取临时访问票据 <code>accessToken</code>（默认 1 小时有效，到期可重新换票）。</p>
+          <p>2. 调用结论接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）；结论接口默认以 SSE（<code>text/event-stream</code>）流式仅输出最终结论内容，不包含原始明细行、证据快照或内部元数据。</p>
         </Guidance>
       </div>
     </Card>
     {document.operations.map(operation => {
       const parameters = operation.parameters ?? []
+      const sse = isSSEOperation(operation)
       const example: JsonObject = { params: Object.fromEntries(parameters.map(parameter => [parameter.name, exampleValue(parameter)])) }
-      return <Card key={`${operation.method} ${operation.path}`} title={operation.title} className="topic-api-operation" actions={
-        <p className="topic-api-path"><Badge tone={operation.method === 'POST' ? 'primary' : 'neutral'}>{operation.method}</Badge><code>{operation.path}</code></p>
+      const opKey = `${operation.method} ${operation.path}`
+      const curlCommand = buildCurlExample(apiBase, operation, example, sse)
+      const visibleFields = sse
+        ? operation.fields.filter(field => !legacyFieldPattern.test(field.path))
+        : operation.fields
+      const fields = sse && !visibleFields.length ? defaultSSEFields : visibleFields
+      return <Card key={opKey} title={operation.title} className="topic-api-operation" actions={
+        <p className="topic-api-path">
+          <Badge tone={operation.method === 'POST' ? 'primary' : 'neutral'}>{operation.method}</Badge>
+          {sse && <Badge>SSE · text/event-stream</Badge>}
+          <code>{operation.path}</code>
+        </p>
       }>
         <div className="fields">
-          {(operation.notes.length > 0 || operation.parameterEndpoint) && <div className="topic-api-operation-notes">
-            {operation.notes.length > 0 && <div>{operation.notes.map(note => <p className="muted" key={note}>{note}</p>)}</div>}
+          {(operation.notes.length > 0 || operation.parameterEndpoint || sse) && <div className="topic-api-operation-notes">
+            <div>
+              {operation.notes.map(note => <p className="muted" key={note}>{note}</p>)}
+              {sse && <p className="muted">流式响应头为 <code>Content-Type: text/event-stream; charset=utf-8</code>，生成期间发送心跳注释 <code>: keep-alive</code>，就绪后依次推送 <code>event: conclusion</code>（<code>title</code>、<code>section</code>）与 <code>event: done</code>；校验失败（400/401/403/404/409/429）仍在建流前返回 JSON 错误。</p>}
+            </div>
             {operation.parameterEndpoint && <p className="topic-api-path">读取参数定义 <code>GET {operation.parameterEndpoint}</code></p>}
           </div>}
           <div className="topic-api-contract">
@@ -125,25 +198,33 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               {parameters.length > 0 ? <ParameterTable parameters={parameters} /> : <p className="muted">此接口的 params 对象可以为空。</p>}
               {operation.constraints?.map(({ left, right }) => <p className="muted" key={`${left}/${right}`}><code>{left}</code> 须早于或小于 <code>{right}</code>。</p>)}
               <h3>请求格式示例</h3>
-              <p className="muted">{parameters.length ? '在 params 中按编码分别传值，选填参数可省略。' : '发送 JSON 请求体。'}</p>
+              <p className="muted">{parameters.length ? '在 params 中按编码分别传值，清单参数支持英文或中文逗号分隔（如 a,b,c），选填参数可省略。' : '发送 JSON 请求体。'}</p>
               <pre className="topic-api-example">{JSON.stringify(example, null, 2)}</pre>
+              <div className="inline-heading">
+                <h3>{sse ? 'cURL 流式调用示例' : 'cURL 调用示例'}</h3>
+                <Button className="compact-button" onClick={() => void copyCurl(opKey, curlCommand)}>
+                  <Copy size={14} aria-hidden="true" />{copiedCurl === opKey ? '已复制 cURL' : '复制 cURL'}
+                </Button>
+              </div>
+              <pre className="topic-api-code-block">{curlCommand}</pre>
             </div>}
             <div className="fields">
-              <h3>返回字段</h3>
-              <ResponseFields fields={operation.fields} label={operation.title + '返回字段'} />
+              <h3>{sse ? 'SSE 返回事件与结论字段' : '返回字段'}</h3>
+              <ResponseFields fields={fields} label={operation.title + (sse ? ' SSE 返回事件与结论字段' : '返回字段')} />
+              {sse && <>
+                <h3>SSE 响应示例</h3>
+                <p className="muted">仅返回最终结论的标题（<code>title</code>）与章节（<code>sections</code>），不附带原始数据、证据明细或内部元信息。</p>
+                <pre className="topic-api-code-block">{sseResponseExample}</pre>
+              </>}
             </div>
           </div>
           {!!operation.sections?.length && <div className="fields">
-            <h3>章节和数据清单</h3>
+            <h3>可选章节清单</h3>
+            <p className="muted">如需仅获取单个分析单元的结论，可在请求体传入对应的 <code>sectionCode</code>，响应同样以 SSE 仅输出该章节结论。</p>
             {operation.sections.map(section => <section key={section.code} className="fields topic-api-section">
               <h4>{section.title} <code>{section.code}</code></h4>
               {section.parameterGroups?.map((group, index) => <p key={index}>数据集 <code>{group.datasetId}</code> 将
                 {' '}<code>{group.parameters.join(' → ')}</code> 中已传入的值按此顺序以英文逗号拼接。</p>)}
-              {!!section.datasets?.length && <ul>{section.datasets.map(dataset => <li key={dataset.id}>
-                {dataset.name && `${dataset.name} `}<code>{dataset.id || '默认数据集'}</code>
-                {dataset.grain === 'day' ? ' · 日度' : dataset.grain === 'month' ? ' · 月度' : ''}
-              </li>)}</ul>}
-              {!!section.fields?.length && <ResponseFields fields={section.fields} label={section.title + '明细字段'} />}
             </section>)}
           </div>}
         </div>

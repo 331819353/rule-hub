@@ -90,14 +90,18 @@ func checkExpiry(state *cursorState) error {
 	return nil
 }
 
-// external handles conclusion-service bearer token endpoints only.
+// external handles conclusion-service external endpoints using exchanged tickets
+// (Authorization: Bearer <accessToken> or X-API-Key: <accessToken>) or legacy caller tokens.
 func (s *Server) external(rq *request) (result body, resultErr error) {
 	start := time.Now().UTC()
 	ctx := rq.r.Context()
+	credential := extractBearerOrAPIKey(rq.r)
+	if strings.HasPrefix(credential, ticketPrefix) {
+		return s.externalWithTicket(rq, credential, start)
+	}
 	bearer := strings.Fields(rq.r.Header.Get("Authorization"))
-	notLoggedIn := issue(401, "UNAUTHENTICATED", "访问令牌无效或已失效", "")
 	if len(bearer) != 2 || !strings.EqualFold(bearer[0], "Bearer") {
-		return nil, notLoggedIn
+		return nil, invalidTicket()
 	}
 	key := digest(bearer[1])
 	tx, err := s.store.db.Begin(ctx)
@@ -108,7 +112,7 @@ func (s *Server) external(rq *request) (result body, resultErr error) {
 	var tenantID string
 	err = tx.QueryRow(ctx, "SELECT tenant_id FROM rulehub_token_lookup WHERE digest=$1", key).Scan(&tenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, notLoggedIn
+		return nil, invalidTicket()
 	}
 	if err != nil {
 		return nil, err
@@ -119,7 +123,7 @@ func (s *Server) external(rq *request) (result body, resultErr error) {
 	}
 	token := t.Tokens[key]
 	if token == nil || token.RevokedAt != nil || !time.Now().Before(token.ExpiresAt) {
-		return nil, notLoggedIn
+		return nil, invalidTicket()
 	}
 	c := t.Callers[token.CallerID]
 	if c == nil || c.Status != "active" || t.Status == "frozen" {
@@ -164,6 +168,70 @@ func (s *Server) external(rq *request) (result body, resultErr error) {
 		return s.serviceSearchContract(rq, obj, allowed, serviceVersion, parts[3])
 	case len(parts) == 5 && parts[2] == "topics" && parts[4] == string(outputConclusions) && rq.r.Method == http.MethodPost:
 		return s.queryRuleResults(rq, c, obj, allowed, serviceVersion, parts[3], key, outputConclusions)
+	}
+	return nil, missing()
+}
+
+func (s *Server) externalWithTicket(rq *request, rawTicket string, start time.Time) (result body, resultErr error) {
+	claims, err := s.parseTicket(rawTicket, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(strings.TrimPrefix(rq.r.URL.Path, "/api/v1/"), "/")
+	if len(parts) != 5 || parts[0] != "conclusion-services" || parts[2] != "topics" {
+		return nil, missing()
+	}
+	kind, code, topicCode, action := parts[0], parts[1], parts[3], parts[4]
+	ctx := rq.r.Context()
+	key, err := scanAPIKey(s.store.db.QueryRow(ctx, "SELECT "+apiKeyColumns+" FROM rulehub_api_keys WHERE key_id=$1", claims.KeyID))
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (!key.active() || key.TokenVersion != claims.TokenVersion)) {
+		return nil, invalidTicket()
+	}
+	if err != nil {
+		return nil, err
+	}
+	scope := key.Topics[topicCode]
+	if scope == "" {
+		return nil, denied()
+	}
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	t, err := s.store.load(ctx, tx, scope, false)
+	if err != nil {
+		return nil, err
+	}
+	rq.tenant, rq.tx = t, tx
+	serviceVersion := 0
+	if values, found := rq.r.URL.Query()["serviceVersion"]; found {
+		var valid bool
+		if len(values) == 1 {
+			serviceVersion, valid = positive(values[0])
+		}
+		if !valid {
+			return nil, issue(400, "INVALID_PARAMETERS", "服务版本须为正整数", "serviceVersion")
+		}
+	}
+	c, service, release, _, err := key.access(rq, t, topicCode, kind, serviceVersion)
+	if err != nil {
+		return nil, err
+	}
+	if service.Code != code {
+		return nil, denied()
+	}
+	rq.apiKeyID, rq.apiTopicCode, rq.apiTokenVersion = key.ID, topicCode, key.TokenVersion
+	defer func() {
+		_ = tx.Rollback(ctx)
+		s.logCall(rq, kind, code, c.ID, start, result, resultErr)
+	}()
+	allowed := []int{release.Version}
+	switch {
+	case action == "parameters" && rq.r.Method == http.MethodGet:
+		return s.serviceSearchContract(rq, service, allowed, release.Version, topicCode)
+	case action == string(outputConclusions) && rq.r.Method == http.MethodPost:
+		return s.queryRuleResults(rq, c, service, allowed, release.Version, topicCode, "", outputConclusions)
 	}
 	return nil, missing()
 }

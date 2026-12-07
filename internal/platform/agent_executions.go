@@ -104,31 +104,34 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 		}
 		mode = "resolvedAtQuery"
 	}
-	result["executionId"] = "run_" + randomToken()
-	result["requestId"] = rq.id
-	// Only the rule list has URL filters. Use the resolved version for every
-	// selector so an async worker and the caller describe the same request.
-	filters := url.Values{}
-	if operation == "rules" {
-		query := rq.r.URL.Query()
-		for _, name := range []string{"sceneCode", "tag", "name", "limit", "cursor"} {
-			if query.Has(name) {
-				filters.Set(name, query.Get(name))
+	executionID := "run_" + randomToken()
+	if operation != "conclusions" {
+		result["executionId"] = executionID
+		result["requestId"] = rq.id
+		// Only the rule list has URL filters. Use the resolved version for every
+		// selector so an async worker and the caller describe the same request.
+		filters := url.Values{}
+		if operation == "rules" {
+			query := rq.r.URL.Query()
+			for _, name := range []string{"sceneCode", "tag", "name", "limit", "cursor"} {
+				if query.Has(name) {
+					filters.Set(name, query.Get(name))
+				}
 			}
 		}
-	}
-	sourcePolicy := "queryTime"
-	if rq.w.Header().Get(cacheStatusHeader) == "HIT" {
-		sourcePolicy = "dailyCache"
-	}
-	result["releaseEvidence"] = body{
-		"dependencyPolicy": mode, "manifestSha256": fingerprint(manifest), "serviceConfigSha256": jsonDigest(v.Config),
-		"inputSha256": fingerprint([]any{topic, code, operation, v.Version, filters.Encode(), rq.agentBodyDigest}), "sourceDataPolicy": sourcePolicy,
+		sourcePolicy := "queryTime"
+		if rq.w.Header().Get(cacheStatusHeader) == "HIT" {
+			sourcePolicy = "dailyCache"
+		}
+		result["releaseEvidence"] = body{
+			"dependencyPolicy": mode, "manifestSha256": fingerprint(manifest), "serviceConfigSha256": jsonDigest(v.Config),
+			"inputSha256": fingerprint([]any{topic, code, operation, v.Version, filters.Encode(), rq.agentBodyDigest}), "sourceDataPolicy": sourcePolicy,
+		}
 	}
 	ctx := rq.r.Context()
 	_, err := rq.tx.Exec(ctx, `INSERT INTO rulehub_agent_executions
 	(execution_id,key_id,scope_id,topic_code,service_kind,service_code,service_version,authorization_digest,dependencies,result)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, result["executionId"], key, rq.tenant.ID, topic, kind, code, v.Version, s.dataGrantScope(rq.tenant, c.Data), manifest, result)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, executionID, key, rq.tenant.ID, topic, kind, code, v.Version, s.dataGrantScope(rq.tenant, c.Data), manifest, result)
 	if err != nil {
 		return err
 	}
@@ -138,7 +141,7 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 		return err
 	}
 	if job := rq.agentJob; job != nil {
-		tag, err := rq.tx.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='succeeded',execution_id=$3,payload='{}'::jsonb WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, job.id, job.attempt, result["executionId"])
+		tag, err := rq.tx.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='succeeded',execution_id=$3,payload='{}'::jsonb WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, job.id, job.attempt, executionID)
 		if err != nil {
 			return err
 		}
@@ -149,7 +152,7 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 	return rq.tx.Commit(ctx)
 }
 
-func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDigest string) (body, error) {
+func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, scope, topic, id string) (body, error) {
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
@@ -177,7 +180,7 @@ func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDige
 	if err != nil {
 		return nil, err
 	}
-	c, service, _, _, err := s.topicKeyAccess(rq, rq.tenant, key, tokenDigest, topic, kind, number)
+	c, service, _, _, err := s.topicKeyAccess(rq, rq.tenant, key, tokenVersion, topic, kind, number)
 	if err != nil {
 		return nil, err
 	}
@@ -187,5 +190,17 @@ func (s *Server) getAgentExecution(rq *request, key, scope, topic, id, tokenDige
 	if err = rq.useReleaseManifest(&version{Manifest: &manifest}); err != nil {
 		return nil, err
 	}
-	return body{"executionId": id, "result": result}, nil
+	payload, ok := extractConclusionPayload(result)
+	if !ok {
+		return nil, missing()
+	}
+	if acceptsSSE(rq.r) {
+		sse := newConclusionSSEStream(rq.w)
+		sse.start(30 * time.Second)
+		rq.sseStarted = true
+		_ = sse.finishConclusion(payload)
+		return body{}, nil
+	}
+	rq.rawResponse = true
+	return payload.asBody(), nil
 }
