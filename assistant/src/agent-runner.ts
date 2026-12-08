@@ -96,8 +96,14 @@ const knownToolLabels: Record<string, string> = {
 
 const activityBytes = 1800
 
+const inlineHtmlTagPattern = /<\/?(?:span|strong|b|em|i|u|s|del|mark)\b[^>]*>/gi
+
+export function stripInlineHtmlTags(text: string): string {
+  return text.replace(inlineHtmlTagPattern, '')
+}
+
 export function clipActivity(text: string, keep: 'head' | 'tail' = 'head', limit = activityBytes): string {
-  const clean = text.replace(/\s+/g, ' ').trim()
+  const clean = stripInlineHtmlTags(text).replace(/\s+/g, ' ').trim()
   if (Buffer.byteLength(clean) <= limit) return clean
   const chars = [...clean]
   const out: string[] = []
@@ -113,7 +119,10 @@ export function clipActivity(text: string, keep: 'head' | 'tail' = 'head', limit
 export function summarizeArgs(args: unknown): string {
   if (!args || typeof args !== 'object') return ''
   const value = (v: unknown): string => {
-    if (typeof v === 'string') return v.length > 80 ? `${v.slice(0, 60).replace(/\s+/g, ' ')}…（${v.length} 字）` : v
+    if (typeof v === 'string') {
+      const plain = stripInlineHtmlTags(v).replace(/\s+/g, ' ').trim()
+      return plain.length > 80 ? `${plain.slice(0, 60)}…（${plain.length} 字）` : plain
+    }
     if (Array.isArray(v)) {
       return v.length && v.every(item => typeof item === 'string')
         ? `[${v.slice(0, 3).map(value).join('、')}${v.length > 3 ? ` 等 ${v.length} 项` : ''}]`
@@ -423,13 +432,15 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     }
   })
 
-  const live = new Map<number, { id: number; prefix: string; text: string; at: number; tool?: string }>()
+  const live = new Map<number, { id: number; prefix: string; text: string; at: number; tool?: string; isSubmit?: boolean }>()
   const flush = (index: number, final = false) => {
     const entry = live.get(index)
     if (!entry || !entry.text.trim()) return
     entry.at = performance.now()
     const body = entry.tool !== undefined
-      ? `（已写 ${entry.text.length} 字）${final ? '' : '：' + clipActivity(entry.text, 'tail', 240)}`
+      ? (entry.isSubmit || final
+          ? `（已写 ${entry.text.length} 字）`
+          : `（已写 ${entry.text.length} 字）：${clipActivity(entry.text, 'tail', 240)}`)
       : clipActivity(entry.text, final ? 'head' : 'tail', activityBytes - 200)
     log(entry.prefix + body, entry.id)
   }
@@ -455,6 +466,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
           text: '',
           at: -Infinity,
           tool,
+          isSubmit: name === submitToolName,
         })
         return
       }

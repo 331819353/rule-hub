@@ -138,7 +138,10 @@ func run() error {
 	frontend := http.NewServeMux()
 	frontend.Handle("/assets/", static)
 	frontend.Handle("/favicon.svg", static)
-	frontend.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.ServeFile(w, r, filepath.Join(dist, "index.html")) })
+	frontend.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, filepath.Join(dist, "index.html"))
+	})
 	mux.Handle("/", api.FrontendHandler(frontend))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {

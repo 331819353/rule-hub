@@ -131,8 +131,13 @@ test('extractAcceptedConclusion handles accepted, direct, and rejected payloads'
 
 test('clipActivity and summarizeArgs format readable bounded strings', () => {
   assert.equal(clipActivity('  a\n\nb  '), 'a b')
+  assert.equal(clipActivity('达成率 <span style="color:#d93025">77.77%</span>，<strong>高危</strong>'), '达成率 77.77%，高危')
   assert.ok(Buffer.byteLength(clipActivity('中文测试'.repeat(50), 'head', 40)) <= 40)
   assert.equal(summarizeArgs({ dataset: 'orders', groupBy: ['region', 'channel'] }), 'dataset=orders；groupBy=[region、channel]')
+  assert.equal(
+    summarizeArgs({ title: '简报：<span class="badge critical">东区断货</span>与<strong>北区积压</strong>' }),
+    'title=简报：东区断货与北区积压',
+  )
 })
 
 test('runUnifiedAgent repairs rejected submission and handles text-only steering', async t => {
