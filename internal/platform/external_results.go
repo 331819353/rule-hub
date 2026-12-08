@@ -166,7 +166,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 
 	now := time.Now().UTC()
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v5", outputConclusions, service.Code, v.Version,
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v6", outputConclusions, service.Code, v.Version,
 		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
 	logMeta := body{
 		"serviceVersion": v.Version,

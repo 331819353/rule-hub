@@ -44,9 +44,20 @@ func TestExtractDesignSections(t *testing.T) {
 ## 二、库存健康度
 1. 周转率：低于 7 天预警。
 2. 滞销额：高于 60 天预警。`
+	// Bare Markdown headings are analysis requirements, not output titles.
+	if got := extractDesignSections(mdHeadingsWithSublist); len(got) != 0 {
+		t.Fatalf("instruction headings must not define sections, got %v", got)
+	}
+
+	declaredHeadings := `## 展示标题
+### 一、销售表现
+1. 华东地区表现：重点关注增速。
+
+### 二、库存健康度
+1. 周转率：低于 7 天预警。`
 	wantMD := []string{"销售表现", "库存健康度"}
-	if got := extractDesignSections(mdHeadingsWithSublist); !slices.Equal(got, wantMD) {
-		t.Fatalf("markdown headings = %v, want %v", got, wantMD)
+	if got := extractDesignSections(declaredHeadings); !slices.Equal(got, wantMD) {
+		t.Fatalf("declared markdown headings = %v, want %v", got, wantMD)
 	}
 
 	plainNumbered := "1. 经营概况：汇总总量。\n2. 区域对比：比较四大区。"
@@ -73,8 +84,16 @@ func TestExtractDesignSections(t *testing.T) {
 			want:   []string{"销售达成汇总"},
 		},
 		"single h1 section": {
-			design: "# 销售达成汇总\n只汇报四大区营收与达成率。",
+			design: "## 展示标题\n# 销售达成汇总\n只汇报四大区营收与达成率。",
 			want:   []string{"销售达成汇总"},
+		},
+		"inline title label": {
+			design: "## 输出标题：经营概况\n汇总各区域收入与达标率。\n\n## 输出标题：区域对比\n比较四大区。",
+			want:   []string{"经营概况", "区域对比"},
+		},
+		"plain title labels": {
+			design: "展示标题：经营概况\n汇总总量。\n展示标题：区域对比\n比较四大区。",
+			want:   []string{"经营概况", "区域对比"},
 		},
 		"two bulleted items under container": {
 			design: "## 输出板块\n- 营收表现：对比四大区营收\n- 库存预警：列出异常周转组合",
@@ -251,8 +270,77 @@ func TestExtractDesignSectionSpecsCapturesRequirements(t *testing.T) {
 	}
 
 	md := extractDesignSectionSpecs("## 一、销售表现\n1. 华东：重点关注增速。\n\n## 二、库存健康度\n周转低于 7 天预警。")
-	if len(md) != 2 || !strings.Contains(md[0].Requirement, "华东") || strings.Contains(md[0].Requirement, "库存") {
-		t.Fatalf("markdown specs = %+v", md)
+	if len(md) != 0 {
+		t.Fatalf("bare markdown headings must not define sections, got %+v", md)
+	}
+
+	declared := extractDesignSectionSpecs("## 展示标题\n### 一、销售表现\n1. 华东：重点关注增速。\n\n### 二、库存健康度\n周转低于 7 天预警。")
+	if len(declared) != 2 || !strings.Contains(declared[0].Requirement, "华东") || strings.Contains(declared[0].Requirement, "库存") {
+		t.Fatalf("declared markdown specs = %+v", declared)
+	}
+}
+
+// TestExtractDesignSectionsIgnoresInstructionHeadings guards the real monthly
+// operations designs: their Markdown headings are analysis instructions (output
+// rules, format constraints, templates, examples), not display titles.
+func TestExtractDesignSectionsIgnoresInstructionHeadings(t *testing.T) {
+	unitDesign := `# 第一批分析单元（A0 / A1+A2 / C1+C2+C3）
+
+## 输出方式
+本单元按规则顺序依次输出结论。
+
+## 对象行顺序（单元内）
+【国内】→【海尔海外】
+
+## 文案模板（逐字套用）
+1. 【国内】{产业}国内收入{X}%
+
+## 输出示例（仅此形态，一行一个对象）
+【国内】国内收入+2%，利润-5%
+
+## 金额格式
+数值为万元。`
+	if got := extractDesignSections(unitDesign); len(got) != 0 {
+		t.Fatalf("unit instruction headings must not define sections, got %v", got)
+	}
+
+	topicDesign := `# 月度经营分析主题（单产业模式，最高约束）
+
+## 〇、主题模式说明
+一个主题实例只输出一个产业的结论。
+
+## 一、结论生成方式（最高约束）
+主题输出 = 各分析单元结论按固定顺序拼接。
+
+## 二、对象行顺序（产业内部，每产业一致）
+【国内】→【海尔海外】
+
+## 三、格式约束
+每对象行固定输出为一行。
+
+## 四、边界
+无规则命中时仅输出A0基础展示。
+
+## 五、主题级职责声明
+单元层只负责按规则依次输出结论。`
+	if got := extractDesignSections(topicDesign); len(got) != 0 {
+		t.Fatalf("topic instruction headings must not define sections, got %v", got)
+	}
+}
+
+func TestDesignEchoIssuesRejectsCopiedDesign(t *testing.T) {
+	design := "## 输出方式\n本单元按规则顺序依次输出结论，每个规则命中什么输出什么，未命中跳过。"
+	copied := []topicConclusionBlock{{Heading: "分析结论", Layout: "paragraphs", Items: []string{
+		"本单元按规则顺序依次输出结论，每个规则命中什么输出什么，未命中跳过。",
+	}}}
+	if errs := designEchoIssues(copied, design); len(errs) == 0 {
+		t.Fatalf("expected copied design text to be rejected")
+	}
+	dataBased := []topicConclusionBlock{{Heading: "分析结论", Layout: "paragraphs", Items: []string{
+		"全球收入完成率 87.50%，国内收入 89.84%，均落在 80%~100% 区间。",
+	}}}
+	if errs := designEchoIssues(dataBased, design); len(errs) != 0 {
+		t.Fatalf("expected data-based text to pass, got %v", errs)
 	}
 }
 

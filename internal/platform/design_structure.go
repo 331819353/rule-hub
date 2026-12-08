@@ -34,6 +34,13 @@ var (
 	explicitBlockLinePattern = regexp.MustCompile(`^(?:第[一二三四五六七八九十\d]+个?)?(?:板块|板塊|分块|分塊|模块|模塊|部分|章节|章節)\s*[一二三四五六七八九十\d]*\s*[：:]\s*([^\r\n：:。；;]{2,36})`)
 	explicitSectionCountExpr = regexp.MustCompile(`(?:只|仅|僅|严格|嚴格)?(?:输出|輸出|保留|展示|包含|设计了?|設計了?|配置了?|分为|分為|分成|写成|寫成)\s*([1-9一二两兩三四五六七八九十])\s*个?(?:板块|板塊|分块|分塊|模块|模塊|部分|章节|章節)`)
 	leadingSectionPrefix     = regexp.MustCompile(`^(?:第[一二三四五六七八九十\d]+[章节部分项步]\s*[：:、. ]*|[\(（][一二三四五六七八九十\d]+[\)）]\s*|[一二三四五六七八九十]+[、.．]\s*|\d+[.、．)）]\s*)`)
+	// explicitTitleLabelPattern matches a line or heading that names an output
+	// section title explicitly, e.g. "展示标题：经营概况" or
+	// "## 输出标题：库存健康度".
+	explicitTitleLabelPattern = regexp.MustCompile(`^(?:展示标题|顯示標題|显示标题|輸出標題|输出标题|板块标题|板塊標題|章节标题|章節標題|结论标题|結論標題|标题列表|標題列表)\s*[：:]\s*(\S.*)$`)
+	// explicitTitleDeclarationLine matches a standalone declaration such as
+	// "展示标题如下：" or "## 输出标题" that introduces a list of titles.
+	explicitTitleDeclarationLine = regexp.MustCompile(`^(?:展示标题|顯示標題|显示标题|輸出標題|输出标题|板块标题|板塊標題|章节标题|章節標題|结论标题|結論標題|标题列表|標題列表)(?:如下|列表|清单|清單)?\s*[：:]?\s*$`)
 )
 
 var metaDesignHeadingSuffixes = []string{
@@ -50,6 +57,10 @@ var sectionContainerHeadingTerms = []string{
 	"报告结构", "報告結構", "输出结构", "輸出結構", "板块结构", "板塊結構", "章节结构", "章節結構",
 	"分析框架", "分析重点", "分析重點", "核心板块", "核心板塊", "输出板块", "輸出板塊",
 	"结论结构", "結論結構", "结构设计", "結構設計", "分析内容", "分析內容", "报告框架", "報告框架",
+	"展示标题", "顯示標題", "显示标题", "输出标题", "輸出標題", "板块标题", "板塊標題",
+	"章节标题", "章節標題", "结论标题", "結論標題", "标题列表", "標題列表",
+	"展示板块", "展示板塊", "展示章节", "展示章節", "输出章节", "輸出章節",
+	"展示结构", "展示結構",
 }
 
 func cleanSectionHeading(raw string) string {
@@ -98,10 +109,12 @@ type designSectionSpec struct {
 	Requirement string `json:"requirement,omitempty"`
 }
 
-// extractDesignSections parses explicit output section headings from an author's
-// Markdown design. It recognizes both structured outlines under container
-// headings (e.g. "## 核心分析维度\n1. **库存周转健康度**：...") and explicit
-// Markdown section headings (e.g. "## 一、经营概况"). Free-form prose returns nil.
+// extractDesignSections parses explicit output section titles from an author's
+// Markdown design. The design body is normally an analysis requirement, not
+// output text: plain Markdown headings only become output sections when the
+// design explicitly declares display titles (e.g. "## 展示标题" followed by a
+// title list, "## 输出标题：经营概况", or an outline under a container heading
+// such as "## 核心分析维度"). Free-form prose and instruction headings return nil.
 func extractDesignSections(design string) []string {
 	specs := extractDesignSectionSpecs(design)
 	if len(specs) == 0 {
@@ -114,17 +127,22 @@ func extractDesignSections(design string) []string {
 	return out
 }
 
-// extractDesignSectionSpecs parses the design outline and returns each declared
-// section together with its requirement text.
+// extractDesignSectionSpecs parses explicitly declared output titles together
+// with the requirement text that follows each title.
 //
-// Implementation: the design is first flattened into meaningful lines (fenced
-// code skipped). Candidate sections are recorded by line index from four
-// sources — Markdown headings (levels 1–3), list items under a container
-// heading such as "## 综合结构与分析重点", and top-level list items when the
-// design has no heading at all. The same precedence as before chooses which
-// source defines the outline; each chosen section's requirement is then the
-// remainder of its own line (text after "：") plus every following line up to
-// the next sibling section boundary.
+// Design content is analysis guidance. Candidate titles are therefore only
+// recorded from:
+//   - list items under an explicit container heading such as
+//     "## 综合结构与分析重点" or "## 展示标题";
+//   - headings that follow a title declaration ("## 展示标题") or carry one
+//     inline ("## 输出标题：经营概况");
+//   - explicit title labels ("展示标题：经营概况") and block labels
+//     ("板块1：营收表现");
+//   - top-level list items when the design has no headings at all.
+//
+// Bare Markdown headings (e.g. "## 输出方式" / "## 格式约束") are instruction
+// sections and return no output titles unless the design declares them to be
+// display titles.
 func extractDesignSectionSpecs(design string) []designSectionSpec {
 	design = strings.TrimSpace(design)
 	if design == "" {
@@ -141,22 +159,28 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 		rest  string // requirement text on the same line (list items only)
 	}
 	var (
-		lines          []designLine
-		inFence        bool
-		inContainer    bool
-		inMetaNonList  bool
-		sawAnyHeading  bool
-		mdHeadings     []candidate
-		containerItems []candidate
-		topLevelItems  []candidate
-		seenContainer  = map[string]bool{}
-		seenTopLevel   = map[string]bool{}
+		lines               []designLine
+		inFence             bool
+		inContainer         bool
+		inMetaNonList       bool
+		sawAnyHeading       bool
+		sawTitleDeclaration bool
+		mdHeadings          []candidate
+		declaredTitles      []candidate
+		containerItems      []candidate
+		topLevelItems       []candidate
+		seenDeclared        = map[string]bool{}
+		seenContainer       = map[string]bool{}
+		seenTopLevel        = map[string]bool{}
 	)
 
 	// addUnique records a list-item candidate once per cleaned title, skipping
 	// meta headings (背景/目标/要求…) and container headings.
 	addUnique := func(dst *[]candidate, seen map[string]bool, raw string, lineIdx int, rest string) {
 		title := cleanSectionHeading(raw)
+		if m := explicitTitleLabelPattern.FindStringSubmatch(title); m != nil {
+			title = cleanSectionHeading(m[1])
+		}
 		if title == "" || isMetaDesignHeading(title) || isSectionContainerHeading(title) {
 			return
 		}
@@ -185,7 +209,17 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 			lines = append(lines, designLine{text: line, headingLevel: level})
 			title := cleanSectionHeading(m[2])
 			sawAnyHeading = true
+			if tm := explicitTitleLabelPattern.FindStringSubmatch(title); tm != nil {
+				sawTitleDeclaration = true
+				inContainer = false
+				inMetaNonList = false
+				if inner := cleanSectionHeading(tm[1]); inner != "" && len([]rune(inner)) >= 2 && len([]rune(inner)) <= 36 {
+					mdHeadings = append(mdHeadings, candidate{title: inner, line: idx, level: level})
+				}
+				continue
+			}
 			if isSectionContainerHeading(title) {
+				sawTitleDeclaration = true
 				inContainer = true
 				inMetaNonList = false
 				continue
@@ -203,6 +237,18 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 			continue
 		}
 		lines = append(lines, designLine{text: line})
+
+		if explicitTitleDeclarationLine.MatchString(line) {
+			sawTitleDeclaration = true
+			inContainer = true
+			inMetaNonList = false
+			continue
+		}
+		if tm := explicitTitleLabelPattern.FindStringSubmatch(line); tm != nil {
+			sawTitleDeclaration = true
+			addUnique(&declaredTitles, seenDeclared, tm[1], idx, "")
+			continue
+		}
 
 		// Ignore indented sub-bullets; only top-level list items define sections.
 		if strings.HasPrefix(rawLine, "  ") || strings.HasPrefix(rawLine, "\t") {
@@ -279,20 +325,27 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 	}
 
 	inRange := func(n int) bool { return n >= 1 && n <= 10 }
-	if l2 := headingSpecs(2); inRange(len(l2)) {
-		return l2
-	}
-	if l3 := headingSpecs(3); inRange(len(l3)) && len(containerItems) == 0 {
-		return l3
-	}
+	// Explicit title lists win over headings: a trailing instruction heading
+	// must not override the titles declared under a container heading.
 	if inRange(len(containerItems)) {
 		return itemSpecs(containerItems)
 	}
+	if inRange(len(declaredTitles)) {
+		return itemSpecs(declaredTitles)
+	}
+	if sawTitleDeclaration {
+		if l2 := headingSpecs(2); inRange(len(l2)) {
+			return l2
+		}
+		if l3 := headingSpecs(3); inRange(len(l3)) {
+			return l3
+		}
+		if l1 := headingSpecs(1); inRange(len(l1)) {
+			return l1
+		}
+	}
 	if inRange(len(topLevelItems)) {
 		return itemSpecs(topLevelItems)
-	}
-	if l1 := headingSpecs(1); inRange(len(l1)) {
-		return l1
 	}
 	return nil
 }
@@ -528,6 +581,77 @@ func validateDesignSectionAlignment(sections []topicConclusionBlock, design stri
 			errs = append(errs, designSectionCoverageIssues(sections[secIdx], specs[j])...)
 		}
 	}
+	errs = append(errs, designEchoIssues(sections, design)...)
+	return errs
+}
+
+// designEchoMinRunes is the shortest contiguous run of design text treated as
+// a copied passage. Shorter requirement phrases are common business wording.
+const designEchoMinRunes = 24
+
+func normalizedCopyText(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(stripConclusionInlineHTML(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// designEchoIssues rejects conclusion passages that are copied verbatim from
+// the design. The design is analysis guidance; conclusions must be written from
+// the actual unit conclusions and evidence, not re-emitted as output text.
+func designEchoIssues(sections []topicConclusionBlock, design string) []string {
+	if strings.TrimSpace(design) == "" || len(sections) == 0 {
+		return nil
+	}
+	designNorm := normalizedCopyText(design)
+	if designNorm == "" {
+		return nil
+	}
+	var passages []string
+	for _, raw := range strings.FieldsFunc(design, func(r rune) bool {
+		return r == '\n' || r == '。' || r == '；' || r == ';'
+	}) {
+		if p := normalizedCopyText(raw); len([]rune(p)) >= designEchoMinRunes {
+			passages = append(passages, p)
+		}
+	}
+	var errs []string
+	seen := map[string]bool{}
+	check := func(label, text string) {
+		norm := normalizedCopyText(text)
+		if len([]rune(norm)) < designEchoMinRunes || seen[norm] {
+			return
+		}
+		copied := strings.Contains(designNorm, norm)
+		if !copied {
+			for _, p := range passages {
+				if strings.Contains(norm, p) {
+					copied = true
+					break
+				}
+			}
+		}
+		if copied {
+			seen[norm] = true
+			errs = append(errs, label+" 与设计思路原文高度重合，设计思路是分析要求与依据，不能原样复述；请改用单元结论与证据中的真实数据重新撰写")
+		}
+	}
+	for i, sec := range sections {
+		for j, item := range sec.Items {
+			check(fmt.Sprintf("sections[%d].items[%d]", i, j), item)
+		}
+		for r, row := range sec.Rows {
+			for c, cell := range row {
+				check(fmt.Sprintf("sections[%d].rows[%d][%d]", i, r, c), cell)
+			}
+		}
+	}
+	if len(errs) > 6 {
+		errs = errs[:6]
+	}
 	return errs
 }
 
@@ -625,13 +749,14 @@ func designSectionCoverageIssues(sec topicConclusionBlock, spec designSectionSpe
 
 // designStructureRequirement returns the structure instruction sent to the
 // agent, the expected section headings, and per-section requirement specs.
-// The instruction constrains both sides: no unrequested sections, and full
-// coverage of everything each designed section asks for.
+// The design body is analysis guidance: expected section titles are only sent
+// when the design explicitly declares display titles. The instruction also
+// forbids re-emitting the design text as the conclusion.
 func designStructureRequirement(design string) (string, []string, []designSectionSpec) {
 	if strings.TrimSpace(design) == "" {
 		return "", nil, nil
 	}
-	const coverage = "每个板块内必须完整覆盖设计思路对该板块列出的全部要素（指标、维度、对比、示例链路、分级、预警类型与命名标签），依据单元结论中的具体数值逐项展开，不得只写一句概括或遗漏任一要素；设计要求的要素若因数据缺失无法给出，在该板块正文中注明暂缺。"
+	const coverage = "每个板块内必须完整覆盖设计思路对该板块列出的全部要素（指标、维度、对比、示例链路、分级、预警类型与命名标签），依据单元结论中的具体数值逐项展开，不得只写一句概括或遗漏任一要素；设计要求的要素若因数据缺失无法给出，在该板块正文中注明暂缺。结论正文必须依据单元结论与证据中的真实数据重新撰写，严禁原样复述设计思路正文；设计中的文案模板与输出示例只用于约定格式与口径，必须用查数得到的真实数据替换占位符与示例数值，不得把模板原文或示例数值当作结论输出。"
 	specs := extractDesignSectionSpecs(design)
 	if len(specs) > 0 {
 		expected := make([]string, len(specs))
@@ -639,15 +764,15 @@ func designStructureRequirement(design string) (string, []string, []designSectio
 			expected[i] = spec.Heading
 		}
 		return fmt.Sprintf(
-			"一切输出信息必须严格按照设计思路执行，严禁擅作主张。设计思路明确规定了 %d 个板块（「%s」），必须且只能输出这 %d 个 section（顺序与标题严格对齐），严禁遗漏、打乱顺序、拆分多余板块或新增设计思路未要求的板块与分析维度。%s各板块的具体要求见 sectionRequirements，请逐条对照自检。",
-			len(specs), strings.Join(expected, "」→「"), len(specs), coverage,
+			"设计思路已明确声明展示标题。必须且只能输出这 %d 个 section（「%s」，顺序与标题严格对齐），严禁遗漏、打乱顺序、拆分多余板块或新增展示标题未要求的板块与分析维度。%s各板块的具体要求见 sectionRequirements，请逐条对照自检。设计思路正文是分析要求与依据，不是要原样输出的内容。",
+			len(specs), strings.Join(expected, "」→「"), coverage,
 		), expected, specs
 	}
 	if explicitCount := extractExplicitSectionCount(design); explicitCount > 0 {
 		return fmt.Sprintf(
-			"一切输出信息必须严格按照设计思路执行，严禁擅作主张。设计思路要求严格输出 %d 个板块，严禁擅自增减板块或补充设计思路未要求的板块与分析维度。%s",
+			"设计思路是分析要求与判断依据，不是要原样输出的文本。设计思路要求严格输出 %d 个板块，请基于单元结论按实际数据自行提炼板块标题与内容，严禁擅自增减板块、照搬设计思路中的小标题，或补充设计思路未要求的板块与分析维度。%s",
 			explicitCount, coverage,
 		), nil, nil
 	}
-	return "一切输出信息必须严格按照设计思路执行，严禁擅作主张。只输出设计思路明确要求的板块与分析维度，严禁擅自新增未要求的板块、维度、风险提示、行动建议或口径局限说明。" + coverage, nil, nil
+	return "设计思路正文是分析要求与判断依据，不是要原样输出的文本，设计思路中的小标题也不等于结论板块标题。请基于单元结论与证据按实际数据自行组织 1 至 10 个业务板块并重新撰写正文，只输出设计思路明确要求的分析内容；严禁擅自新增未要求的板块、维度、风险提示、行动建议或口径局限说明。" + coverage, nil, nil
 }
