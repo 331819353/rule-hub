@@ -149,6 +149,18 @@ CREATE TABLE IF NOT EXISTS rulehub_scene_effect_cards (
     PRIMARY KEY (tenant_id, scene_code, scene_version, config_hash, dataset_id, scope_hash)
 );
 
+CREATE TABLE IF NOT EXISTS rulehub_effect_preview_history (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    kind text NOT NULL,
+    object_code text NOT NULL,
+    actor text NOT NULL,
+    grant_scope text NOT NULL,
+    result jsonb NOT NULL CHECK (jsonb_typeof(result) = 'object'),
+    meta jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(meta) = 'object'),
+    generated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, kind, object_code, actor)
+);
+
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN

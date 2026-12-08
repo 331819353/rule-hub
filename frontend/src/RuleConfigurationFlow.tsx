@@ -1,8 +1,8 @@
 import { ChevronDown } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
-import { adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
+import { admin, adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
 import { published } from './ConfigFields'
-import { RuleEffectResults } from './EffectResult'
+import { RuleEffectResults, type PreviewHistoryMeta, type PreviewHistoryResponse, type RulePreviewRunRequest, type UnitConclusionResponse } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
@@ -170,14 +170,47 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
   const activePolish = useRef<AbortController | undefined>(undefined)
-  const [openedPreview, setOpenedPreview] = useState<string>()
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewHistory, setPreviewHistory] = useState<{ data: UnitConclusionResponse; generatedAt?: string; meta?: PreviewHistoryMeta }>()
+  const [previewHistoryLoading, setPreviewHistoryLoading] = useState(false)
+  const [previewRunning, setPreviewRunning] = useState(false)
+  const [previewRun, setPreviewRun] = useState<RulePreviewRunRequest>()
+  const nextPreviewRunId = useRef(1)
   const previewId = useId()
   const drafts = ruleDrafts(config)
   const draftKey = JSON.stringify(drafts)
-  // An open preview belongs to the snapshot the reader explicitly requested.
-  const previewScope = JSON.stringify([path, draftRevision, unsignedDraftKey(config)])
-  const previewOpen = openedPreview === previewScope
-  useEffect(() => { setOpenedPreview(undefined) }, [previewScope])
+
+  // Load persisted historical preview once per rule configuration so reopening
+  // shows the previous result immediately without generating a new one.
+  useEffect(() => {
+    setPreviewRun(undefined)
+    setPreviewRunning(false)
+    if (!canPreview) {
+      setPreviewHistory(undefined)
+      setPreviewHistoryLoading(false)
+      return
+    }
+    const controller = new AbortController()
+    setPreviewHistoryLoading(true)
+    admin<PreviewHistoryResponse<UnitConclusionResponse>>(path + '/rule-conclusion-preview', { signal: controller.signal })
+      .then(response => {
+        if (controller.signal.aborted) return
+        if (response.exists && response.result) {
+          setPreviewHistory({ data: response.result, generatedAt: response.generatedAt, meta: response.meta })
+          setPreviewOpen(true)
+        } else {
+          setPreviewHistory(undefined)
+          setPreviewOpen(false)
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPreviewHistory(undefined)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPreviewHistoryLoading(false)
+      })
+    return () => controller.abort()
+  }, [path, canPreview])
   const savedDraftKey = savedConfig && JSON.stringify(ruleDrafts(savedConfig))
   const draftsEdited = savedDraftKey !== undefined && savedDraftKey !== draftKey
   const active = [...drafts.logic, ...drafts.style].filter(rule => rule.enabled === true)
@@ -230,7 +263,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   // A late response cannot replace newer edits.
   const polish = useCallback(async (revision: number, refresh: boolean) => {
     const before = ruleSnapshot.current
-    setOpenedPreview(undefined)
     activePolish.current?.abort()
     const controller = activePolish.current = new AbortController()
     const { signal } = controller
@@ -363,26 +395,47 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             <div className="rule-disclosure-content"><PiAgentActivity key={settled.revision} pages={settled.pages} running={false} task="润色" /></div>
           </details>}
       </Card>
-      <Card title="效果预览" className="rule-flow-preview" actions={<Button className="compact-button"
-        aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview || readOnly}
-        onClick={() => setOpenedPreview(previewOpen ? undefined : previewScope)}>
-        {previewOpen ? '收起预览' : '开始预览'}<ChevronDown size={16} aria-hidden="true" />
-      </Button>}>
+      <Card title="效果预览" className="rule-flow-preview" actions={<>
+        {!readOnly && canPreview && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
+          disabled={!previewInput || previewRunning || !datasets.some(dataset => dataset.tableId)}
+          tooltip={draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可生成预览' : !complete ? '请先补全已启用的规则草稿' : undefined}
+          onClick={() => {
+            if (!previewInput) return
+            setPreviewOpen(true)
+            setPreviewRun({ id: nextPreviewRunId.current++, input: previewInput, refresh: Boolean(previewHistory) })
+          }}>
+          {previewRunning ? '正在生成…' : previewHistory ? '重新生成预览' : '生成预览'}
+        </Button>}
+        {(previewOpen || previewHistory) && <Button className="compact-button"
+          aria-expanded={previewOpen} aria-controls={previewId} disabled={!canPreview}
+          onClick={() => setPreviewOpen(open => !open)}>
+          {previewOpen ? '收起预览' : '查看历史预览'}<ChevronDown size={16} aria-hidden="true" />
+        </Button>}
+      </>}>
         {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
+        {canPreview && !previewOpen && !previewHistoryLoading && !previewHistory && <Empty>尚未生成效果预览，点击「生成预览」开始生成。</Empty>}
+        {canPreview && previewHistoryLoading && !previewOpen && <Loading label="正在读取历史预览" />}
         <div id={previewId} hidden={!previewOpen}>
-          {previewOpen && <>
-            <small>预览使用分析单元最新保存的草稿（设计思路、数据集与过滤），无需先发布分析单元；发布规则时仍按所选的单元版本。</small>
+          {(previewOpen || previewHistory || previewRun) && <>
+            <small>预览基于分析单元最新保存草稿的全量授权数据，无需先发布分析单元；发布规则时仍按所选的单元版本。</small>
+            {previewHistory && (draftsEdited || stalePolish || (previewHistory.meta?.draftRevision && previewHistory.meta.draftRevision !== draftRevision)) && !previewRunning &&
+              <Guidance className="spaced">当前展示的是上次生成的历史预览；规则草稿已有变更，保存后可点击「重新生成预览」更新。</Guidance>}
             {optimization && datasets.length > 0 &&
               <ConclusionRuleScopes optimization={optimization} datasets={datasets} datasetNames={datasetNames} />}
-            {!datasets.length ? <Empty>当前分析单元还没有数据集。</Empty>
-              : missingScope ? <Empty>请先修正规则草稿引用的数据集。</Empty>
-              : !previewInput && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
-              : !previewInput && polishing ? <Loading label="正在润色规则，完成后开始预览" />
-              : !previewInput ? <Empty>{!active.length ? '添加规则后可预览结论。'
+            {!datasets.length && !previewHistory ? <Empty>当前分析单元还没有数据集。</Empty>
+              : missingScope && !previewHistory ? <Empty>请先修正规则草稿引用的数据集。</Empty>
+              : !previewInput && !previewHistory && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
+              : !previewInput && !previewHistory && polishing ? <Loading label="正在润色规则，完成后可生成预览" />
+              : !previewInput && !previewHistory ? <Empty>{!active.length ? '添加规则后可预览结论。'
                 : !complete ? '请先补全已启用的规则草稿。'
                 : draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可预览结论。'
                 : '正在准备规则预览。'}</Empty>
-              : <RuleEffectResults key={previewInput} path={path} csrf={csrf} input={previewInput}
+              : <RuleEffectResults path={path} csrf={csrf}
+                history={previewHistory}
+                historyLoading={previewHistoryLoading}
+                runRequest={previewRun}
+                onRunningChange={setPreviewRunning}
+                onComplete={(data, generatedAt) => setPreviewHistory({ data, generatedAt, meta: { draftRevision } })}
                 datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
                   status: !dataset.tableId ? 'unconfigured' : 'ready',

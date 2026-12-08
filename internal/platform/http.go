@@ -469,11 +469,14 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	}
 	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
 		(parts[4] == "rule-optimization" || parts[4] == "rule-conclusion-preview")
+	scenePreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
+		parts[4] == "rule-conclusion-preview"
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
+	topicPreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && parts[2] == "topics" && parts[4] == "effect-preview"
 	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
 	writesState := write && !scenePreview && !topicPreview && !rulePreflight
 	txOptions := pgx.TxOptions{}
-	if rulePreflight {
+	if rulePreflight || scenePreviewHistory || topicPreviewHistory {
 		txOptions.AccessMode = pgx.ReadOnly
 	}
 	tx, err := s.store.db.BeginTx(ctx, txOptions)
@@ -492,12 +495,18 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	if scenePreview {
 		return s.sceneAgentRequest(rq, parts[2], parts[3], parts[4])
 	}
+	if scenePreviewHistory {
+		return s.getRulePreviewHistory(rq, parts[2], parts[3])
+	}
 	if topicPreview {
 		code := ""
 		if len(parts) == 5 {
 			code = parts[3]
 		}
 		return s.topicEffectPreview(rq, code)
+	}
+	if topicPreviewHistory {
+		return s.getTopicPreviewHistory(rq, parts[3])
 	}
 	data, status, err := s.tenantRequest(rq, parts[2:])
 	if err != nil {

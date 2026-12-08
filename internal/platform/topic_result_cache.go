@@ -14,7 +14,7 @@ type topicCacheEntry struct {
 // normalized search values and the current data authorization. Operation and
 // selectors distinguish samples, full results, individual datasets and pages.
 func (s *Server) topicCacheEntry(rq *request, at time.Time, topic topicConfig, code string, principal *caller, params map[string]any, operation string, selectors ...any) topicCacheEntry {
-	if !topic.DailyCacheEnabled || s.dailyCache == nil {
+	if s.dailyCache == nil {
 		return topicCacheEntry{}
 	}
 	refs := make([]reference, 0, len(topic.Sections))
@@ -34,8 +34,11 @@ func (s *Server) topicCacheEntry(rq *request, at time.Time, topic topicConfig, c
 		actor, grants = rq.account.user, rq.userDataGrants()
 	}
 	scope := s.dataGrantScope(rq.tenant, grants)
-	// Publication choices and descriptive text are independent of the analysis.
-	topic.Outputs, topic.Description = nil, ""
+	if len(params) == 0 {
+		params = nil
+	}
+	// Publication choices, descriptive text, and legacy cache toggles are independent of the analysis.
+	topic.Outputs, topic.Description, topic.DailyCacheEnabled = nil, "", false
 	identity := fingerprint([]any{fingerprint(s.cursorKey), rq.tenant.ID, code, operation, selectors,
 		actor, rq.account.issuer, rq.ownerMode, rq.admin(), rq.apiKeyID, scope, topic, manifest, params, rq.tenant.ParameterAssets})
 	entry := newDailyCacheEntry(s.dailyCache, at, "topic-result", identity)

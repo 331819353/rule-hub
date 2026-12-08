@@ -53,12 +53,15 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	}
 	const op = "data"
 	regions := []any{"east", "west"}
-	if key(start, op, regions) != "" {
-		t.Fatal("legacy topics must bypass Redis")
+	original := key(start, op, regions)
+	if original == "" {
+		t.Fatal("daily cache must be enabled by default without configuration")
 	}
 	topic.DailyCacheEnabled = true
-	original := key(start, op, regions)
-	if original == "" || original != key(start.Add(-time.Hour), op, []any{"west", "east", "east"}) {
+	if key(start, op, regions) != original {
+		t.Fatal("legacy dailyCacheEnabled flag must not alter cache key")
+	}
+	if original != key(start.Add(-time.Hour), op, []any{"west", "east", "east"}) {
 		t.Fatal("equivalent normalized requests on the same day must match")
 	}
 	assertChanged := func(label, got string) {

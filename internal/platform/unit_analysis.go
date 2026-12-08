@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -42,6 +41,7 @@ type unitAnalysisJob struct {
 	missing []string
 	meta    mcpSessionMeta
 	cache   dailyCacheEntry
+	refresh bool
 }
 
 // add appends one dataset's authorized rows.
@@ -104,13 +104,17 @@ func readDailyCacheContext[T any](ctx context.Context, entry dailyCacheEntry, ta
 	return false
 }
 
-func writeDailyCacheContext(ctx context.Context, entry dailyCacheEntry, value any) {
+func writeDailyCacheContext(ctx context.Context, entry dailyCacheEntry, value any, replace bool) {
 	if entry.client == nil || !time.Now().Before(entry.expires) || ctx.Err() != nil {
 		return
 	}
 	data, err := json.Marshal(struct{ Value any }{value})
 	if err == nil {
-		err = entry.client.SetArgs(ctx, entry.key, data, redis.SetArgs{Mode: "NX", ExpireAt: entry.expires}).Err()
+		args := redis.SetArgs{ExpireAt: entry.expires}
+		if !replace {
+			args.Mode = "NX"
+		}
+		err = entry.client.SetArgs(ctx, entry.key, data, args).Err()
 	}
 	if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() == nil {
 		slog.Warn("unit conclusion cache write unavailable", "error", err)
@@ -124,9 +128,10 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	if !job.hasRows() {
 		return nil, nil
 	}
-	if job.cache.client != nil && job.isComplete() {
+	if job.cache.client != nil && job.isComplete() && !job.refresh {
 		var cached topicConclusionReport
 		if readDailyCacheContext(ctx, job.cache, &cached) && strings.TrimSpace(cached.Title) != "" && len(cached.Sections) > 0 {
+			_ = rulePreviewActivity(ctx, "cached", "已命中当日缓存结论。")
 			return &cached, nil
 		}
 	}
@@ -171,15 +176,35 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	if report != nil {
 		report.Method = "unit-analysis"
 		if job.cache.client != nil && job.isComplete() {
-			writeDailyCacheContext(ctx, job.cache, report)
+			writeDailyCacheContext(ctx, job.cache, report, job.refresh)
 		}
 	}
 	return report, nil
 }
 
+type cachedUnitPreview struct {
+	QueriedAt   time.Time              `json:"queriedAt"`
+	Report      *topicConclusionReport `json:"report"`
+	Datasets    []body                 `json:"datasets"`
+	TableScopes map[string]string      `json:"tableScopes,omitempty"`
+}
+
+func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code string, unitConfig json.RawMessage, drafts ruleDrafts, opt *engine.RuleOptimization, grantScope string, parameterAssets map[string]parameterAsset) dailyCacheEntry {
+	if s.dailyCache == nil {
+		return dailyCacheEntry{}
+	}
+	identity := fingerprint([]any{
+		fingerprint(s.cursorKey), tenantID, actor, kind, code,
+		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets,
+	})
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview", identity)
+}
+
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
-// configuration draft using the global unified Pi Agent via rule-configuration Skill+MCP.
+// configuration draft using the global unified Pi Agent via rule-configuration Skill+MCP
+// over full authorized datasets, reusing today's daily cache unless refresh is requested.
 func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
+	started := time.Now()
 	datasets := sceneDatasets(cfg)
 	design := rulePreviewAnalysis(cfg, scene.Config)
 	ctx := rq.r.Context()
@@ -189,9 +214,6 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	defer requestDeadline(rq, unitAnalysisBudget)()
 	ctx = rq.r.Context()
 	originalScope := s.previewGrantScope(rq, datasets)
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的授权数据。", len(datasets))); err != nil {
-		return nil, 0, err
-	}
 	var opt *engine.RuleOptimization
 	if input.Optimization != nil && currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
 		executed := executedRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)
@@ -199,6 +221,32 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	} else {
 		draftOpt := draftRuleOptimization(input.Drafts)
 		opt = &draftOpt
+	}
+
+	previewCache := s.unitPreviewCacheEntry(started, rq.tenant.ID, rq.account.user, kind, scene.Code, scene.Config, input.Drafts, opt, originalScope, rq.tenant.ParameterAssets)
+	var cached cachedUnitPreview
+	if !input.Refresh && readDailyCache(previewCache, rq, &cached, nil) && cached.Report != nil {
+		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
+			return nil, 0, err
+		}
+		if originalScope != s.previewGrantScope(rq, datasets) {
+			return nil, 0, denied()
+		}
+		result := body{
+			"unitConclusion": cached.Report,
+			"datasets":       cached.Datasets,
+			"cachedAt":       cached.QueriedAt,
+			"generatedAt":    cached.QueriedAt,
+		}
+		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, kind, scene.Code, rq.account.user, originalScope, result, previewHistoryMeta{
+			DraftRevision: scene.DraftRevision,
+			TableScopes:   cached.TableScopes,
+		}, cached.QueriedAt)
+		return result, 200, nil
+	}
+
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
+		return nil, 0, err
 	}
 	job := &unitAnalysisJob{
 		title:        cfg.Name,
@@ -212,6 +260,8 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			Mode:       "preview",
 			GrantScope: originalScope,
 		},
+		cache:   s.unitConclusionCacheEntry(started, rq.tenant.ID, rq.account.user, scene.Code, 0, scene.Config, originalScope, nil, rq.tenant.ParameterAssets, true),
+		refresh: input.Refresh,
 	}
 	var (
 		samples  []effectSample
@@ -229,7 +279,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			job.missing = append(job.missing, "「"+name+"」（尚未配置结果表）")
 			continue
 		}
-		sample, err := s.readAnalysisSample(rq, cfg, ds.DatasetID)
+		sample, partial, err := s.readAnalysisDataset(rq, cfg, ds.DatasetID)
 		if err != nil {
 			if ctx.Err() != nil || asProblem(err).Status == 403 {
 				return nil, 0, err
@@ -241,6 +291,10 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 				first = err
 			}
 			continue
+		}
+		if partial != nil {
+			dsPartial := datasetPartial{DatasetID: ds.DatasetID, Name: name, partialRead: *partial}
+			job.missing = append(job.missing, dsPartial.note())
 		}
 		job.add(scene.Code, cfg.Name, scope, name, sample)
 		samples = append(samples, sample)
@@ -258,7 +312,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if s.piAgent == nil {
 		return nil, 0, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集，Pi Agent 正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，Pi Agent 正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
@@ -280,21 +334,43 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if originalScope != s.previewGrantScope(rq, datasets) {
 		return nil, 0, denied()
 	}
-	return body{"unitConclusion": report, "datasets": statuses}, 200, nil
+	generatedAt := started.UTC()
+	result := body{"unitConclusion": report, "datasets": statuses, "generatedAt": generatedAt}
+	tableScopes := s.collectEffectTableScopes(rq, samples)
+	if report != nil {
+		if job.isComplete() {
+			cacheVal := cachedUnitPreview{
+				QueriedAt:   generatedAt,
+				Report:      report,
+				Datasets:    statuses,
+				TableScopes: tableScopes,
+			}
+			if input.Refresh {
+				previewCache.overwrite(rq, cacheVal)
+			} else {
+				previewCache.write(rq, cacheVal)
+			}
+		}
+		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, kind, scene.Code, rq.account.user, originalScope, result, previewHistoryMeta{
+			DraftRevision: scene.DraftRevision,
+			TableScopes:   tableScopes,
+		}, generatedAt)
+	}
+	return result, 200, nil
 }
 
-// readAnalysisSample reads one dataset's authorized rows in its own short transaction.
-func (s *Server) readAnalysisSample(rq *request, cfg engine.Config, datasetID string) (effectSample, error) {
+// readAnalysisDataset reads one dataset's complete authorized rows in its own short transaction.
+func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID string) (effectSample, *partialRead, error) {
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
-		return effectSample{}, err
+		return effectSample{}, nil, err
 	}
 	defer tx.Rollback(ctx)
 	part := *rq
 	part.tx = tx
 	part.apiInputScopes = nil
-	return s.collectEffectSample(&part, cfg, datasetID, dbconnection.MaxLocalResultRows)
+	return s.collectCompleteEffectDataset(&part, cfg, datasetID)
 }
 
 func conclusionFailureMessage(p *problem) string {

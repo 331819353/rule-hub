@@ -2,11 +2,9 @@ package platform
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"time"
 
-	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
 
@@ -243,7 +241,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				ParamsDigest:  fingerprint(params),
 				PinnedVersion: rule.Version,
 			},
-			cache: s.unitConclusionCacheEntry(now, workRQ.tenant.ID, caller.ID, entry.Code, rule.Version, rule.Config, callerGrantScope, params, topic.DailyCacheEnabled && input.DatasetID == ""),
+			cache: s.unitConclusionCacheEntry(now, workRQ.tenant.ID, caller.ID, entry.Scene, rule.Version, rule.Config, callerGrantScope, params, workRQ.tenant.ParameterAssets, input.DatasetID == ""),
 		}
 		var failures []datasetFailure
 		var partials []datasetPartial
@@ -266,7 +264,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				}
 				return failStream(ds.unavailable)
 			}
-			sample, proof, partial, err := s.publishedRawSample(&workRQ, caller, ds.datasetConfig, ds.binding, *ds.public, ds.applied)
+			sample, proof, partial, err := s.publishedRawDataset(&workRQ, caller, ds.datasetConfig, ds.binding, *ds.public, ds.applied)
 			if err != nil {
 				if skip(err) {
 					continue
@@ -451,9 +449,7 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ini
 	return nil
 }
 
-var errEnoughRows = errors.New("enough rows")
-
-func (s *Server) publishedRawSample(rq *request, actor *caller, cfg engine.Config, binding registeredTable, public publicDataset,
+func (s *Server) publishedRawDataset(rq *request, actor *caller, cfg engine.Config, binding registeredTable, public publicDataset,
 	params map[string]any) (effectSample, resultDatasetProof, *partialRead, error) {
 	access, ok := actor.Data[binding.Table.ID]
 	if binding.Disabled || !ok || access.Revoked || len(public.Fields) == 0 {
@@ -462,26 +458,21 @@ func (s *Server) publishedRawSample(rq *request, actor *caller, cfg engine.Confi
 	proof := resultDatasetProof{binding.Table.ID, sourceEffectScope(rq, binding, access)}
 	partial := &partialRead{}
 	var sample effectSample
-	limit := dbconnection.MaxLocalResultRows
 	err := s.walkDataset(rq, cfg, public.DatasetID, actor.Data, params, engine.Options{ReadableFieldIDs: access.Readable, PublicFieldIDs: public.Fields},
 		partial, func(batch engine.Result) error {
 			if sample.Columns == nil {
 				sample.Columns = batch.Columns
 			}
-			for _, row := range batch.Rows {
-				if len(sample.Rows) == limit {
-					sample.Truncated = true
-					return errEnoughRows
-				}
-				sample.Rows = append(sample.Rows, row)
-			}
+			sample.Rows = append(sample.Rows, batch.Rows...)
 			return nil
 		})
-	if err != nil && !errors.Is(err, errEnoughRows) {
+	if err != nil {
 		return effectSample{}, resultDatasetProof{}, nil, err
 	}
 	if partial.PagesRead == 0 {
 		partial = nil
+	} else {
+		sample.Truncated = true
 	}
 	return sample, proof, partial, nil
 }

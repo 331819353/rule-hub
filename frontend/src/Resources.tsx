@@ -698,7 +698,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       return [version?.version, version?.config?.analysisUnitVersion]
     })) : ''
   const topicConfiguration = isTopic && <div hidden={!editingTopic}>
-    {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(backAction, closeAction, visible) => <TopicEffectPreview path={path} csrf={csrf} config={config}
+    {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(backAction, closeAction, visible) => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
       draftRevision={saved.draftRevision || undefined} active={editingTopic && visible} valid={!errors.size} units={unitVersions} assets={parameterAssets}
       editorId={previewEditorId} versionKey={unitVersionKey} backAction={backAction} closeAction={closeAction} />}>{topicEditor}</EffectPreviewLayout> : topicEditor}
   </div>

@@ -68,12 +68,26 @@ func readDailyCache[T any](entry dailyCacheEntry, rq *request, target *T, accept
 // write stores a completed result with an absolute expiry. Concurrent fills
 // preserve the first successful snapshot and cache hits never extend its life.
 func (entry dailyCacheEntry) write(rq *request, value any) {
+	entry.store(rq, value, false)
+}
+
+// overwrite replaces the current day's cached snapshot after an explicit
+// manual refresh while preserving the same business-day midnight expiry.
+func (entry dailyCacheEntry) overwrite(rq *request, value any) {
+	entry.store(rq, value, true)
+}
+
+func (entry dailyCacheEntry) store(rq *request, value any, replace bool) {
 	if entry.client == nil || rq.w.Header().Get(cacheStatusHeader) == "BYPASS" || !time.Now().Before(entry.expires) || rq.r.Context().Err() != nil {
 		return
 	}
 	data, err := json.Marshal(struct{ Value any }{value})
 	if err == nil {
-		err = entry.client.SetArgs(rq.r.Context(), entry.key, data, redis.SetArgs{Mode: "NX", ExpireAt: entry.expires}).Err()
+		args := redis.SetArgs{ExpireAt: entry.expires}
+		if !replace {
+			args.Mode = "NX"
+		}
+		err = entry.client.SetArgs(rq.r.Context(), entry.key, data, args).Err()
 	}
 	if err != nil && !errors.Is(err, redis.Nil) && rq.r.Context().Err() == nil {
 		slog.Warn("daily result cache write unavailable", "request_id", rq.id)

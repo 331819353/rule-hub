@@ -684,6 +684,9 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 		if err := deleteTopicAttachments(rq, o.Code, []string{}); err != nil {
 			return nil, 0, err
 		}
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind='topics' AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
+			return nil, 0, err
+		}
 		for _, outputKind := range managedTopicOutputKinds {
 			if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
 				now := time.Now().UTC()
@@ -693,6 +696,14 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 	}
 	if kind == "scenes" {
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_scene_effect_cards WHERE tenant_id=$1 AND scene_code=$2", rq.tenant.ID, o.Code); err != nil {
+			return nil, 0, err
+		}
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind IN ('scenes', 'rule-configurations') AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
+			return nil, 0, err
+		}
+	}
+	if kind == ruleConfigurations {
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind=$2 AND object_code=$3", rq.tenant.ID, kind, o.Code); err != nil {
 			return nil, 0, err
 		}
 	}

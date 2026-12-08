@@ -23,11 +23,8 @@ function previewMarkdown(value: string) {
   </div>
 }
 
-// Keep the cache choice on the topic draft so previews use current edits and
-// published services inherit the setting of their selected topic version.
 export function TopicOverview({ config, change, readOnly, canEdit, path }: EditProps & { canEdit: boolean; path: string }) {
   const attachments = arrayValue<Attachment>(config.designAttachments)
-  const cacheHint = useId()
 
   return <div className="fields">
     <div className="topic-overview-fields">
@@ -35,14 +32,6 @@ export function TopicOverview({ config, change, readOnly, canEdit, path }: EditP
         onChange={event => change({ ...config, name: event.target.value })} />
       <TextArea label="描述" value={textValue(config.description)} readOnly={readOnly} rows={2}
         onChange={event => change({ ...config, description: event.target.value })} />
-    </div>
-    <div className="field">
-      <label className="check">
-        <input type="checkbox" checked={config.dailyCacheEnabled === true} disabled={readOnly}
-          aria-describedby={cacheHint} onChange={event => change({ ...config, dailyCacheEnabled: event.target.checked })} />
-        缓存当天的结论
-      </label>
-      <small id={cacheHint}>分析单元设计、规则优化、主题思路和检索条件相同时，复用结果至当天 23:59:59（UTC+8）。</small>
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
       hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后以您的设计思路为准。"
