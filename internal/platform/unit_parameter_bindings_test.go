@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -551,5 +552,110 @@ func TestUnifiedParameterBindsSeveralAPIInputsOfOneDataset(t *testing.T) {
 	err = server.validateUnitParameterBindings(rq, again)
 	if err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/1/bindings/0/apiInput" {
 		t.Fatalf("a controllable input accepts one unified parameter, got %v", err)
+	}
+}
+
+func TestDatabaseFieldBindingDatasetDefaultsValidationAndPriority(t *testing.T) {
+	fields := []engine.Field{
+		{ID: "region", Type: "string"},
+		{ID: "amount", Type: "integer"},
+		{ID: "stat_date", Type: "date"},
+	}
+	table := engine.Table{ID: "tbl_sales", SourceID: "src_db", Kind: "table", Fields: fields}
+	server := &Server{tables: map[string]engine.Table{"tbl_sales": table}}
+	tenant := &tenantState{
+		ParameterAssets: map[string]parameterAsset{
+			"param_region": {ID: "param_region", Code: "region", Name: "大区", Type: "string", Shape: "list", Default: json.RawMessage(`["EAST","SOUTH"]`)},
+			"param_amount": {ID: "param_amount", Code: "min_amount", Name: "最低金额", Type: "integer"},
+			"param_day":    {ID: "param_day", Code: "stat_date", Name: "日期", Type: "date", Shape: "range"},
+		},
+		MemberGrants: map[string]map[string]grant{"analyst": {"tbl_sales": {Usable: []string{"region", "amount", "stat_date"}, Readable: []string{"region", "amount", "stat_date"}}}},
+	}
+	rq := &request{tenant: tenant, account: session{user: "analyst"}}
+
+	cfg, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[
+			{"datasetId":"north_ds","sourceId":"src_db","tableId":"tbl_sales"},
+			{"datasetId":"default_ds","sourceId":"src_db","tableId":"tbl_sales"}
+		],
+		"unifiedParameterBindings":[
+			{"parameterId":"param_region","bindings":[
+				{"datasetId":"north_ds","fieldId":"region","operator":"in","valueSource":"raw","transform":"auto","default":"NORTH,WEST"},
+				{"datasetId":"default_ds","fieldId":"region","operator":"in","valueSource":"raw","transform":"auto"}
+			]},
+			{"parameterId":"param_amount","bindings":[
+				{"datasetId":"north_ds","fieldId":"amount","operator":"gte","valueSource":"raw","transform":"auto","default":"100"}
+			]},
+			{"parameterId":"param_day","bindings":[
+				{"datasetId":"north_ds","fieldId":"stat_date","operator":"between","valueSource":"raw","transform":"auto","default":"2026-11-01,2026-11-30"}
+			]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.validateUnitParameterBindings(rq, cfg); err != nil {
+		t.Fatalf("expected valid database binding defaults, got %v", err)
+	}
+
+	// Priority 1: dataset default overrides asset default when caller omits parameter,
+	// and applies even when asset has no default at all.
+	northSelected, _ := cfg.ForDataset("north_ds")
+	prepared, _, applied, err := server.prepareUnitPreview(rq, cfg, northSelected, "north_ds", nil)
+	if err != nil {
+		t.Fatalf("prepareUnitPreview(north_ds, nil): %v", err)
+	}
+	if len(prepared.SearchConditions) != 3 {
+		t.Fatalf("expected 3 search conditions from dataset defaults, got %+v", prepared.SearchConditions)
+	}
+	if len(prepared.SearchConditions[0].Any) != 1 || !reflect.DeepEqual(prepared.SearchConditions[0].Any[0].Value, []any{"NORTH", "WEST"}) {
+		t.Fatalf("expected dataset default [NORTH WEST] to override asset default, got %+v", prepared.SearchConditions[0])
+	}
+	if prepared.SearchConditions[1].Value != int64(100) {
+		t.Fatalf("expected dataset integer default 100, got %#v", prepared.SearchConditions[1].Value)
+	}
+	if len(prepared.SearchConditions[2].All) != 2 || prepared.SearchConditions[2].All[0].Value != "2026-11-01" || prepared.SearchConditions[2].All[1].Value != "2026-11-30" {
+		t.Fatalf("expected dataset date range default 2026-11-01..2026-11-30, got %+v", prepared.SearchConditions[2])
+	}
+	if !reflect.DeepEqual(applied["region"], []any{"NORTH", "WEST"}) || applied["min_amount"] != int64(100) {
+		t.Fatalf("expected appliedParams to reflect dataset defaults, got %#v", applied)
+	}
+
+	// Priority 2: dataset without its own default still falls back to asset default.
+	defaultSelected, _ := cfg.ForDataset("default_ds")
+	preparedFallback, _, _, err := server.prepareUnitPreview(rq, cfg, defaultSelected, "default_ds", nil)
+	if err != nil {
+		t.Fatalf("prepareUnitPreview(default_ds, nil): %v", err)
+	}
+	if len(preparedFallback.SearchConditions) != 1 || len(preparedFallback.SearchConditions[0].Any) != 1 || !reflect.DeepEqual(preparedFallback.SearchConditions[0].Any[0].Value, []any{"EAST", "SOUTH"}) {
+		t.Fatalf("expected asset default [EAST SOUTH] fallback, got %+v", preparedFallback.SearchConditions)
+	}
+
+	// Priority 3: explicit caller value overrides dataset default.
+	preparedCaller, _, _, err := server.prepareUnitPreview(rq, cfg, northSelected, "north_ds", map[string]any{"region": "CENTRAL", "min_amount": "500"})
+	if err != nil {
+		t.Fatalf("prepareUnitPreview(north_ds, caller): %v", err)
+	}
+	if len(preparedCaller.SearchConditions[0].Any) != 1 || !reflect.DeepEqual(preparedCaller.SearchConditions[0].Any[0].Value, []any{"CENTRAL"}) {
+		t.Fatalf("expected caller value [CENTRAL] to override dataset default, got %+v", preparedCaller.SearchConditions[0])
+	}
+	if preparedCaller.SearchConditions[1].Value != int64(500) {
+		t.Fatalf("expected caller value 500 to override dataset default, got %#v", preparedCaller.SearchConditions[1].Value)
+	}
+
+	// Invalid dataset default is rejected on validation.
+	badCfg, err := engine.DecodeConfig(json.RawMessage(`{
+		"datasets":[{"datasetId":"north_ds","sourceId":"src_db","tableId":"tbl_sales"}],
+		"unifiedParameterBindings":[
+			{"parameterId":"param_amount","bindings":[
+				{"datasetId":"north_ds","fieldId":"amount","operator":"gte","valueSource":"raw","transform":"auto","default":"not_an_int"}
+			]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.validateUnitParameterBindings(rq, badCfg); err == nil || asProblem(err).Field != "/config/unifiedParameterBindings/0/bindings/0/default" {
+		t.Fatalf("expected invalid dataset default error at /default, got %v", err)
 	}
 }

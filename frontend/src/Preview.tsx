@@ -251,8 +251,19 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
     const asset = assets.data?.find(parameter => parameter.parameterId === item.parameterId)
     if (!asset) return []
     const declaration = parameterDeclaration(asset, undefined, item.bindings)
+    const datasetBindings = (item.bindings ?? []).filter(binding => (binding.datasetId ?? '') === wireDatasetId)
+    const fieldDefault = datasetBindings.find(binding => binding.default != null)?.default
+    const apiDefault = dataset?.apiInputParams?.find(param => param.defaults && Object.hasOwn(param.defaults, item.parameterId))?.defaults?.[item.parameterId]
+    const datasetDefault = fieldDefault ?? apiDefault
+    if (datasetDefault != null) {
+      Object.assign(declaration, parameterAssetDefault(
+        { ...asset, default: datasetDefault },
+        declaration.shape as ParameterAsset['shape'],
+        textValue(declaration.inputFormat) || undefined,
+      ))
+    }
     if (asset.type === 'string' && (!declaration.shape || declaration.shape === 'scalar')) {
-      const mapped = (item.bindings ?? []).filter(binding => (binding.datasetId ?? '') === wireDatasetId && binding.valueSource !== 'raw')
+      const mapped = datasetBindings.filter(binding => binding.valueSource !== 'raw')
         .flatMap(binding => (binding.valueMap ?? []).map(pair => pair.from)).filter((value): value is string => typeof value === 'string' && value !== '')
       if (mapped.length) declaration.suggestions = [...new Set(mapped)]
     }

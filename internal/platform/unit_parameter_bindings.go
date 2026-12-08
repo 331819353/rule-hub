@@ -1,13 +1,16 @@
 package platform
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"rulehub/internal/engine"
@@ -342,10 +345,111 @@ func validateAPIInputBinding(s *Server, rq *request, table engine.Table, binding
 	if !permitsAPIInput(s, rq, table, binding.APIInput) {
 		return badConfig(path+"/apiInput", "请选择该数据源固定查询参数中的入参位置")
 	}
-	if binding.FieldID != "" || binding.Operator != "" || binding.Transform != "" || binding.ValueSource != "" || len(binding.ValueMap) != 0 || binding.FallbackToRaw {
+	if binding.FieldID != "" || binding.Operator != "" || binding.Transform != "" || binding.ValueSource != "" || len(binding.ValueMap) != 0 || binding.FallbackToRaw || binding.Default != nil {
 		return badConfig(path, "API 入参关联只需选择入参位置。字段筛选请单独添加字段关联")
 	}
 	return nil
+}
+
+// normalizeBindingDefault parses a dataset-level field default using the
+// parameter's type and effective binding shape (scalar, list, or range).
+// Accepts canonical JSON values as well as the text forms entered in the UI
+// (comma-separated lists, "min,max" ranges, and common date layouts).
+func normalizeBindingDefault(asset parameterAsset, binding engine.UnifiedParameterFieldBinding, field string) (any, error) {
+	p := topicSearchParameter{
+		ParameterID: asset.ID,
+		Name:        asset.Code,
+		Type:        asset.Type,
+		Shape:       asset.Shape,
+	}
+	if asset.Type == "string" && asset.Shape == "" && isSearchListOperator(binding.Operator) {
+		p.Shape = "list"
+	}
+	return normalizeTopicBindingDefault(p, topicSearchBinding{
+		Operator: binding.Operator,
+		Default:  binding.Default,
+	}, field)
+}
+
+func normalizeTopicBindingDefault(p topicSearchParameter, binding topicSearchBinding, field string) (any, error) {
+	if binding.Default == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(binding.Default)
+	if err != nil {
+		return nil, invalid("默认值无法编码", field)
+	}
+	if len(encoded) == 0 || string(encoded) == "null" {
+		return nil, nil
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, invalid("默认值的 JSON 格式无效", field)
+	}
+	if value == nil {
+		return nil, nil
+	}
+	shape := p.Shape
+	if p.Type == "string" && shape == "" && isSearchListOperator(binding.Operator) {
+		shape = "list"
+	}
+	if text, ok := value.(string); ok {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return nil, nil
+		}
+		if p.Type != "string" || shape != "" {
+			value = trimmed
+		}
+		switch shape {
+		case "list":
+			if strings.HasPrefix(trimmed, "[") {
+				var items []any
+				dec := json.NewDecoder(strings.NewReader(trimmed))
+				dec.UseNumber()
+				if err := dec.Decode(&items); err == nil && dec.Decode(new(any)) == io.EOF {
+					value = items
+				}
+			}
+		case "range":
+			if strings.HasPrefix(trimmed, "{") {
+				var bounds map[string]any
+				dec := json.NewDecoder(strings.NewReader(trimmed))
+				dec.UseNumber()
+				if err := dec.Decode(&bounds); err == nil && dec.Decode(new(any)) == io.EOF {
+					value = bounds
+				}
+			} else if parts := strings.Split(normalizeFullWidthListCommas(trimmed), ","); len(parts) == 2 {
+				bounds := map[string]any{}
+				if min := strings.TrimSpace(parts[0]); min != "" {
+					bounds["min"] = min
+				}
+				if max := strings.TrimSpace(parts[1]); max != "" {
+					bounds["max"] = max
+				}
+				if len(bounds) > 0 {
+					value = bounds
+				}
+			}
+		}
+	}
+	declaration := topicSearchParameter{Type: p.Type, Shape: shape, InputFormat: "YYYY-MM-DD"}
+	if p.Type == "timestamp" {
+		declaration.InputFormat = "RFC3339"
+	}
+	if p.Type == "date" {
+		if text, ok := value.(string); ok && shape == "" {
+			for format, layout := range topicDateFormats {
+				if _, valid := parseSearchDate(text, layout); valid {
+					declaration.InputFormat = format
+					break
+				}
+			}
+		}
+	}
+	return declaration.normalizeInput(value, field)
 }
 
 // isAPIResultTable reports whether the table is backed by an HTTP interface. Such
@@ -441,6 +545,11 @@ func (s *Server) validateUnitParameterBindings(rq *request, cfg engine.Config) e
 			if fieldPath, message := unitParameterShapeIssue(target, asset.Type, asset.Shape, table.Table.Fields[fieldIndex]); message != "" {
 				return badConfig(path+fieldPath, message)
 			}
+			if target.Default != nil {
+				if _, err := normalizeBindingDefault(asset, target, path+"/default"); err != nil {
+					return badConfig(path+"/default", "数据集默认值无效："+err.Error())
+				}
+			}
 			if multiText && isOrderedParameterComparison(target.Operator) {
 				return badConfig(path+"/operator", "同一参数启用多选后不支持大小比较")
 			}
@@ -492,6 +601,8 @@ func datasetAPIDefaults(dataset engine.Dataset) map[string]bool {
 func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, datasetID string, input map[string]any) (engine.Config, map[string]any, map[string]any, error) {
 	var search topicConfig
 	values := map[string]any{}
+	explicit := map[string]bool{}
+	datasetDefaults := map[string]any{}
 	legacy := make(map[string]any, len(input))
 	maps.Copy(legacy, input)
 	legacyDefinitions := selected.Parameters()
@@ -501,17 +612,24 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 	for _, declaration := range cfg.UnifiedParameterBindings {
 		asset, exists := rq.tenant.ParameterAssets[declaration.ParameterID]
 		value, present := input[asset.Code]
-		if !exists || (!present && len(asset.Default) == 0) {
+		if !exists {
 			continue
 		}
 		p := (topicUnifiedParameter{ParameterID: declaration.ParameterID}).declaration(asset)
 		if textUsesList(asset, declaration.Bindings) {
 			p.Shape = "list"
 		}
+		hasDatasetDefault := false
 		for _, field := range declaration.Bindings {
 			if field.DatasetID == datasetID {
 				p.Bindings = append(p.Bindings, unifiedSearchBinding("", field, cfg.DataScope.BusinessTimeZone))
+				if field.Default != nil {
+					hasDatasetDefault = true
+				}
 			}
+		}
+		if !present && len(asset.Default) == 0 && !hasDatasetDefault {
+			continue
 		}
 		index := legacyIndex(asset.Code)
 		if index < 0 {
@@ -524,6 +642,17 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 		}
 		if present {
 			values[asset.Code] = value
+			explicit[asset.Code] = true
+		} else if hasDatasetDefault {
+			// Record the first dataset-level default for appliedParams visibility.
+			for _, b := range p.Bindings {
+				if b.Default != nil {
+					if resolved, err := normalizeTopicBindingDefault(p, b, "params."+asset.Code); err == nil && resolved != nil {
+						datasetDefaults[asset.Code] = resolved
+						break
+					}
+				}
+			}
 		}
 		search.SearchParameters = append(search.SearchParameters, p)
 	}
@@ -550,6 +679,7 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 			}
 			if present {
 				values[asset.Code] = value
+				explicit[asset.Code] = true
 			}
 			search.SearchParameters = append(search.SearchParameters, p)
 		}
@@ -569,6 +699,18 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 			legacy[name] = value
 		}
 	}
-	selected, _, err = search.datasetSearch(selected, "", datasetID, normalized, nil, s.automaticParameters(rq, selected, rq.userDataGrants()))
+	selected, _, err = search.datasetSearchWithExplicit(selected, "", datasetID, normalized, explicit, nil, s.automaticParameters(rq, selected, rq.userDataGrants()))
+	if err == nil && len(datasetDefaults) > 0 {
+		applied := maps.Clone(normalized)
+		if applied == nil {
+			applied = make(map[string]any, len(datasetDefaults))
+		}
+		for name, value := range datasetDefaults {
+			if !explicit[name] {
+				applied[name] = value
+			}
+		}
+		normalized = applied
+	}
 	return selected, legacy, normalized, err
 }

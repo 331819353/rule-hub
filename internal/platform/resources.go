@@ -1865,6 +1865,10 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
+	explicitParams := make(map[string]bool, len(input.Params))
+	for name := range input.Params {
+		explicitParams[name] = true
+	}
 	normalized, err := topic.normalizeSearchWithPreviewDefaults(decl, nil, input.Params, rq.tenant.ParameterAssets)
 	if err != nil {
 		return nil, 0, err
@@ -1900,7 +1904,7 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 		for _, dataset := range datasets {
 			selected, _ := cfg.ForDataset(dataset.DatasetID)
 			grants := rq.userDataGrants()
-			selected, params, err := topic.datasetSearch(selected, section.Code, dataset.DatasetID, normalized, subsetParams(normalized, selected.Parameters()), s.automaticParameters(rq, selected, grants))
+			selected, params, err := topic.datasetSearchWithExplicit(selected, section.Code, dataset.DatasetID, normalized, explicitParams, subsetParams(normalized, selected.Parameters()), s.automaticParameters(rq, selected, grants))
 			if err != nil {
 				return nil, 0, sectionError(err, section.Code, false)
 			}

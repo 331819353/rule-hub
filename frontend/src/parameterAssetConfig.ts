@@ -27,6 +27,7 @@ export type UnitParameterTarget = {
   transform: string
   valueMap?: ParameterValuePair[]
   fallbackToRaw?: boolean
+  default?: unknown
 }
 
 export type ParameterValuePair = { from?: unknown; to?: unknown }
@@ -82,9 +83,17 @@ export function parameterAssetDefault(asset: ParameterAsset | undefined, shape?:
   }
   let value: unknown = scalar(asset.default)
   if (shape === 'list') {
-    value = (Array.isArray(asset.default) ? asset.default : [asset.default]).map(scalar)
+    if (typeof asset.default === 'string' && (/[,，]/.test(asset.default) || asset.default.trim().startsWith('['))) {
+      value = asset.default
+    } else {
+      value = (Array.isArray(asset.default) ? asset.default : [asset.default]).map(scalar)
+    }
   } else if (shape === 'range') {
-    value = Object.fromEntries(Object.entries(asset.default as JsonObject).map(([key, bound]) => [key, scalar(bound)]))
+    if (typeof asset.default === 'object' && asset.default !== null && !Array.isArray(asset.default)) {
+      value = Object.fromEntries(Object.entries(asset.default as JsonObject).map(([key, bound]) => [key, scalar(bound)]))
+    } else {
+      value = asset.default
+    }
   }
   return { default: value, usesAssetDefault: true }
 }

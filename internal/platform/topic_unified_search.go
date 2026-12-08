@@ -34,6 +34,7 @@ func unifiedSearchBinding(section string, field engine.UnifiedParameterFieldBind
 	binding := topicSearchBinding{
 		SectionCode: section, DatasetID: field.DatasetID, FieldID: field.FieldID, APIInput: field.APIInput,
 		Operator: field.Operator, ValueSource: field.ValueSource, Transform: field.Transform, ValueMap: field.ValueMap, FallbackToRaw: field.FallbackToRaw,
+		Default: field.Default,
 	}
 	if usesParameterBusinessTimeZone(field.Transform) {
 		binding.TimeZone = timezone

@@ -305,7 +305,7 @@ func (topic topicConfig) normalizeEffectParams(input map[string]any, assets map[
 }
 
 func (s *Server) collectTopicCompleteDataset(rq *request, topic topicConfig, cfg engine.Config, sectionCode, datasetID string,
-	params map[string]any) (effectSample, *partialRead, error) {
+	params map[string]any, explicit map[string]bool) (effectSample, *partialRead, error) {
 	selected, ok := cfg.ForDataset(datasetID)
 	if !ok {
 		return effectSample{}, nil, invalid("数据集不可用", "/datasetId")
@@ -315,7 +315,7 @@ func (s *Server) collectTopicCompleteDataset(rq *request, topic topicConfig, cfg
 		selected.ParameterBindings[i].Required = false
 	}
 	grants := rq.userDataGrants()
-	selected, applied, err := topic.datasetSearch(selected, sectionCode, datasetID, params, nil, s.automaticParameters(rq, selected, grants))
+	selected, applied, err := topic.datasetSearchWithExplicit(selected, sectionCode, datasetID, params, explicit, nil, s.automaticParameters(rq, selected, grants))
 	if err != nil {
 		return effectSample{}, nil, err
 	}
@@ -323,7 +323,7 @@ func (s *Server) collectTopicCompleteDataset(rq *request, topic topicConfig, cfg
 }
 
 func (s *Server) collectTopicEffectSample(rq *request, topic topicConfig, cfg engine.Config, sectionCode, datasetID string,
-	params map[string]any, limit int) (effectSample, error) {
+	params map[string]any, explicit map[string]bool, limit int) (effectSample, error) {
 	selected, ok := cfg.ForDataset(datasetID)
 	if !ok {
 		return effectSample{}, invalid("数据集不可用", "/datasetId")
@@ -333,7 +333,7 @@ func (s *Server) collectTopicEffectSample(rq *request, topic topicConfig, cfg en
 		selected.ParameterBindings[i].Required = false
 	}
 	grants := rq.userDataGrants()
-	selected, applied, err := topic.datasetSearch(selected, sectionCode, datasetID, params, nil, s.automaticParameters(rq, selected, grants))
+	selected, applied, err := topic.datasetSearchWithExplicit(selected, sectionCode, datasetID, params, explicit, nil, s.automaticParameters(rq, selected, grants))
 	if err != nil {
 		return effectSample{}, err
 	}
@@ -448,6 +448,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		return nil, 0, err
 	}
 	var params map[string]any
+	explicitParams := make(map[string]bool, len(input.Params))
+	for name := range input.Params {
+		explicitParams[name] = true
+	}
 	if topic.hasSearchParameters() {
 		if err := s.validateTopicSearch(rq, topic); err != nil {
 			return nil, 0, err
@@ -563,7 +567,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			binding, _ := s.resolveTable(rq.tenant, dataset.TableID)
 			name := effectDatasetName(dataset, binding.Table.Name, i)
 			queryStarted := time.Now()
-			sample, partial, err := s.topicRawDataset(rq, topic, unit, cfg, dataset, params)
+			sample, partial, err := s.topicRawDataset(rq, topic, unit, cfg, dataset, params, explicitParams)
 			timing.query += time.Since(queryStarted)
 			if err != nil {
 				if !degradableDatasetError(ctx, err) {
@@ -712,13 +716,13 @@ func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicE
 	return nil
 }
 
-func (s *Server) topicRawDataset(rq *request, topic topicConfig, unit section, cfg engine.Config, ds engine.Dataset, params map[string]any) (effectSample, *partialRead, error) {
+func (s *Server) topicRawDataset(rq *request, topic topicConfig, unit section, cfg engine.Config, ds engine.Dataset, params map[string]any, explicit map[string]bool) (effectSample, *partialRead, error) {
 	binding, found := s.resolveTable(rq.tenant, ds.TableID)
 	access, ok := rq.userDataGrants()[ds.TableID]
 	if !found || binding.Disabled || !ok || access.Revoked {
 		return effectSample{}, nil, denied()
 	}
-	sample, partial, err := s.collectTopicCompleteDataset(rq, topic, cfg, unit.Code, ds.DatasetID, params)
+	sample, partial, err := s.collectTopicCompleteDataset(rq, topic, cfg, unit.Code, ds.DatasetID, params, explicit)
 	if err != nil {
 		return effectSample{}, nil, datasetProblem(err, cfg, ds.DatasetID)
 	}
@@ -726,13 +730,13 @@ func (s *Server) topicRawDataset(rq *request, topic topicConfig, unit section, c
 	return sample, partial, nil
 }
 
-func (s *Server) topicRawSample(rq *request, topic topicConfig, unit section, cfg engine.Config, ds engine.Dataset, params map[string]any, limit int) (effectSample, error) {
+func (s *Server) topicRawSample(rq *request, topic topicConfig, unit section, cfg engine.Config, ds engine.Dataset, params map[string]any, explicit map[string]bool, limit int) (effectSample, error) {
 	binding, found := s.resolveTable(rq.tenant, ds.TableID)
 	access, ok := rq.userDataGrants()[ds.TableID]
 	if !found || binding.Disabled || !ok || access.Revoked {
 		return effectSample{}, denied()
 	}
-	sample, err := s.collectTopicEffectSample(rq, topic, cfg, unit.Code, ds.DatasetID, params, limit)
+	sample, err := s.collectTopicEffectSample(rq, topic, cfg, unit.Code, ds.DatasetID, params, explicit, limit)
 	if err != nil {
 		return effectSample{}, datasetProblem(err, cfg, ds.DatasetID)
 	}

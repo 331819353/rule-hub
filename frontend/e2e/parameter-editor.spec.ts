@@ -26,17 +26,20 @@ type Fixture = { tenantId: string; tableId: string; fields: Record<string, strin
 type Draft = { code: string; draftRevision: number }
 type Row = { id: number; display_day: string }
 
-function panel(page: Page, asset: Asset, index: number) {
-  return page.getByRole('group', { name: `${asset.name}（${asset.code}）`, exact: true })
-    .getByRole('group', { name: `字段关联 ${index + 1}`, exact: true })
+function fieldRow(page: Page, fieldRowIndex: number) {
+  return page.getByRole('group', { name: `postgresql events 可控字段 ${fieldRowIndex + 1}`, exact: true })
 }
 
-async function checkBinding(page: Page, asset: Asset, index: number, fieldId: string) {
-  const binding = panel(page, asset, index)
-  await expect(binding.getByRole('combobox', { name: '结果表字段', exact: true })).toHaveValue(fieldId)
+function panel(page: Page, fieldRowIndex: number, asset: Asset) {
+  return fieldRow(page, fieldRowIndex).getByRole('group', { name: `${asset.name}（${asset.code}）`, exact: true })
+}
+
+async function checkBinding(page: Page, fieldRowIndex: number, asset: Asset, fieldNameKey: string, fieldId: string) {
+  await expect(fieldRow(page, fieldRowIndex).getByRole('combobox', { name: `postgresql events 可控字段 ${fieldRowIndex + 1}`, exact: true })).toHaveValue(fieldId)
+  const binding = panel(page, fieldRowIndex, asset)
   const source = binding.getByRole('combobox', { name: '值来源', exact: true })
   await expect(source).toHaveValue(asset.mappings ? 'valueMap' : 'raw')
-  const textToText = asset.type === 'string' && asset.fields[index] !== 'event_at'
+  const textToText = asset.type === 'string' && fieldNameKey !== 'event_at'
   if (textToText) {
     await expect(source).toBeEnabled()
     await expect(source.locator('option')).toHaveText(['原值', '按值映射'])
@@ -194,15 +197,31 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   const sceneCode = new URL(page.url()).pathname.split('/').at(-1)!
   await test.step('逐类配置原值和文本按值映射，保存后刷新', async () => {
     await page.getByRole('link', { name: '统一参数', exact: true }).click()
+    // Group expected bindings by result-table field to match the field-first layout.
+    const fieldOrder: string[] = []
+    const assetsByField = new Map<string, Asset[]>()
     for (const asset of assets) {
-      // Each dataset card carries its own picker; adding a parameter immediately
-      // creates the first link, so the association is edited in place.
-      await page.getByRole('combobox', { name: 'postgresql events 添加统一参数', exact: true }).selectOption(asset.id)
-      const group = page.getByRole('group', { name: `${asset.name}（${asset.code}）`, exact: true })
-      for (const [index, field] of asset.fields.entries()) {
-        if (index > 0) await group.getByRole('button', { name: '添加字段关联', exact: true }).click()
-        const binding = panel(page, asset, index)
-        await binding.getByRole('combobox', { name: '结果表字段', exact: true }).selectOption(fixture.fields[field])
+      for (const field of asset.fields) {
+        if (!assetsByField.has(field)) {
+          fieldOrder.push(field)
+          assetsByField.set(field, [])
+        }
+        assetsByField.get(field)!.push(asset)
+      }
+    }
+    for (const [rowIndex, field] of fieldOrder.entries()) {
+      await page.getByRole('button', { name: '添加可控字段', exact: true }).click()
+      const row = fieldRow(page, rowIndex)
+      await row.getByRole('combobox', { name: `postgresql events 可控字段 ${rowIndex + 1}`, exact: true }).selectOption(fixture.fields[field])
+      const fieldAssets = assetsByField.get(field)!
+      await row.getByRole('button', { name: `postgresql events 可控字段 ${rowIndex + 1} 添加统一参数`, exact: true }).click()
+      const picker = page.getByRole('dialog', { name: /添加统一参数$/ })
+      for (const asset of fieldAssets) {
+        await picker.getByRole('checkbox', { name: `${asset.name}（${asset.code}）`, exact: true }).check()
+      }
+      await picker.getByRole('button', { name: `添加所选参数（${fieldAssets.length}）`, exact: true }).click()
+      for (const asset of fieldAssets) {
+        const binding = panel(page, rowIndex, asset)
         if (asset.operator) {
           await binding.getByRole('combobox', { name: '比较方式', exact: true }).selectOption(asset.operator)
         }
@@ -224,7 +243,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
             await expect(table.getByRole('textbox', { name: 'C-102 对应的参数值', exact: true })).toHaveValue('')
           }
         }
-        await checkBinding(page, asset, index, fixture.fields[field])
+        await checkBinding(page, rowIndex, asset, field, fixture.fields[field])
       }
     }
     await expect(page.getByRole('combobox', { name: '参数转换', exact: true })).toHaveCount(0)
@@ -232,14 +251,16 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await page.getByRole('button', { name: '保存', exact: true }).click()
     await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
     await page.reload()
-    for (const asset of assets) {
-      for (const [index, field] of asset.fields.entries()) await checkBinding(page, asset, index, fixture.fields[field])
-      const binding = panel(page, asset, 0)
-      for (const [value, input] of asset.mappings ?? []) {
-        await expect(binding.getByRole('textbox', { name: `${value} 对应的参数值`, exact: true })).toHaveValue(input)
+    for (const [rowIndex, field] of fieldOrder.entries()) {
+      for (const asset of assetsByField.get(field)!) {
+        await checkBinding(page, rowIndex, asset, field, fixture.fields[field])
+        const binding = panel(page, rowIndex, asset)
+        for (const [value, input] of asset.mappings ?? []) {
+          await expect(binding.getByRole('textbox', { name: `${value} 对应的参数值`, exact: true })).toHaveValue(input)
+        }
+        if (asset.code === 'label_code') await expect(binding.getByRole('textbox', { name: '华东 对应的参数值', exact: true })).toHaveValue('')
+        if (asset.code === 'lookup_choice') await expect(binding.getByRole('textbox', { name: 'C-102 对应的参数值', exact: true })).toHaveValue('')
       }
-      if (asset.code === 'label_code') await expect(binding.getByRole('textbox', { name: '华东 对应的参数值', exact: true })).toHaveValue('')
-      if (asset.code === 'lookup_choice') await expect(binding.getByRole('textbox', { name: 'C-102 对应的参数值', exact: true })).toHaveValue('')
     }
     await expect(page.getByRole('textbox', { name: '业务时区', exact: true })).toHaveCount(0)
     await expect(page.getByRole('button', { name: '保存', exact: true })).toBeDisabled()

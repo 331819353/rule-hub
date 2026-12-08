@@ -121,6 +121,10 @@ type UnifiedParameterFieldBinding struct {
 	Transform     string                  `json:"transform"`
 	ValueMap      []ParameterValueMapping `json:"valueMap,omitempty"`
 	FallbackToRaw bool                    `json:"fallbackToRaw,omitempty"`
+	// Default supplies the filter value for this dataset field when the caller
+	// omits the parameter. A dataset default is more specific than the asset's
+	// own default.
+	Default any `json:"default,omitempty"`
 }
 
 func (b UnifiedParameterFieldBinding) UsesValueMap() bool {

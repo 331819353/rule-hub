@@ -37,6 +37,7 @@ type topicSearchBinding struct {
 	TimeZone       string                         `json:"timeZone,omitempty"`
 	ValueMap       []engine.ParameterValueMapping `json:"valueMap,omitempty"`
 	FallbackToRaw  bool                           `json:"fallbackToRaw,omitempty"`
+	Default        any                            `json:"default,omitempty"`
 	autoFieldType  string
 	autoDateFormat automaticDateFormat
 }
@@ -60,6 +61,7 @@ func (b topicSearchBinding) unitBinding() engine.UnifiedParameterFieldBinding {
 	return engine.UnifiedParameterFieldBinding{
 		DatasetID: b.DatasetID, FieldID: b.FieldID, Operator: b.Operator, APIInput: b.APIInput,
 		ValueSource: b.ValueSource, Transform: b.Transform, ValueMap: b.ValueMap, FallbackToRaw: b.FallbackToRaw,
+		Default: b.Default,
 	}
 }
 
@@ -281,11 +283,15 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 				return badConfig(bindingPath, "请选择有效字段，并匹配比较方式及转换格式")
 			}
 			if p.ParameterID == "" {
-				if b.TimeZone != "" || b.ValueSource != "" || len(b.ValueMap) != 0 || !b.supports(p, table.Table.Fields[field]) {
+				if b.TimeZone != "" || b.ValueSource != "" || len(b.ValueMap) != 0 || b.Default != nil || !b.supports(p, table.Table.Fields[field]) {
 					return badConfig(bindingPath, "请选择有效字段，并匹配比较方式及转换格式")
 				}
 			} else if suffix, message := unitParameterShapeIssue(b.unitBinding(), p.Type, p.Shape, table.Table.Fields[field]); message != "" {
 				return sectionError(badConfig(bindingPath+suffix, message), key.section, false)
+			} else if b.Default != nil {
+				if _, err := normalizeTopicBindingDefault(p, b, bindingPath+"/default"); err != nil {
+					return sectionError(badConfig(bindingPath+"/default", "数据集默认值无效："+err.Error()), key.section, false)
+				}
 			}
 			if promotedList {
 				if isOrderedParameterComparison(b.Operator) {
@@ -361,6 +367,13 @@ func (topic topicConfig) datasetAPIInputs(section, dataset string, normalized ma
 }
 
 func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset string, normalized, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
+	return topic.datasetSearchWithExplicit(cfg, section, dataset, normalized, nil, legacy, automatic)
+}
+
+// datasetSearchWithExplicit applies caller values, dataset-level defaults, and
+// preview asset defaults in priority order: caller value > dataset default > asset default.
+// When explicit is nil, every key in normalized is treated as caller-supplied.
+func (topic topicConfig) datasetSearchWithExplicit(cfg engine.Config, section, dataset string, normalized map[string]any, explicit map[string]bool, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
 	// Local fields consume the legacy subset. Dataset request inputs use the
 	// normalized values of their own referenced parameters on the final read.
 	cfg.APIParameterValues = normalized
@@ -377,12 +390,29 @@ func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset strin
 	var conditions []engine.Condition
 	cfg.APIInputValues = topic.datasetAPIInputs(section, dataset, normalized)
 	for _, p := range topic.SearchParameters {
-		value, ok := normalized[p.Name]
-		if !ok {
-			continue
-		}
+		callerValue, hasNormalized := normalized[p.Name]
+		callerExplicit := hasNormalized && (explicit == nil || explicit[p.Name])
 		for _, binding := range p.Bindings {
 			if binding.SectionCode != section || binding.DatasetID != dataset || binding.APIInput != "" {
+				continue
+			}
+			var value any
+			var hasValue bool
+			switch {
+			case callerExplicit:
+				value, hasValue = callerValue, true
+			case binding.Default != nil:
+				resolved, err := normalizeTopicBindingDefault(p, binding, "params."+p.Name)
+				if err != nil {
+					return cfg, nil, err
+				}
+				if resolved != nil {
+					value, hasValue = resolved, true
+				}
+			case hasNormalized:
+				value, hasValue = callerValue, true
+			}
+			if !hasValue {
 				continue
 			}
 			binding, err := automatic.bind(binding, p, value, cfg.APIInputValues)
@@ -574,6 +604,9 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 				item := body{"name": p.Name, "datasetId": b.DatasetID, "fieldId": b.FieldID, "operator": b.Operator, "transform": b.Transform}
 				if b.ValueSource != "" {
 					item["valueSource"] = b.ValueSource
+				}
+				if b.Default != nil {
+					item["default"] = b.Default
 				}
 				if usesParameterBusinessTimeZone(b.Transform) {
 					item["timeZone"] = b.effectiveTimeZone(selected.DataScope.BusinessTimeZone)

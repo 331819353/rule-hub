@@ -265,9 +265,20 @@
 }
 /* A parameter's default value needs the whole row, so it wraps under the name
    instead of competing with the status and the remove button. */
-.bound-parameter-default {
+.bound-parameter-default,
+.bound-parameter-extra {
   flex: 1 1 100%;
   min-width: 0;
+}
+.bound-parameter-controls {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+.bound-parameters > li.bound-parameter-wide {
+  grid-column: 1 / -1;
 }
 /* Move the status below a long name before breaking its code. The remove button
    keeps its own space at the trailing edge in either layout. */
