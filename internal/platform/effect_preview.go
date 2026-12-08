@@ -419,7 +419,7 @@ func (s *Server) unitConclusionCacheEntry(at time.Time, tenantID, actor, unitCod
 		fingerprint(s.cursorKey), tenantID, actor, unitCode, unitVersion,
 		fingerprint(unitConfig), grantScope, params, parameterAssets,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-conclusion-v2", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-conclusion-v4", identity)
 }
 
 // topicEffectPreview reuses an authorized daily result or invokes the unified
@@ -490,7 +490,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		unitGrantScopes = append(unitGrantScopes, grantScope)
 	}
 
-	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-mcp-v4", input.Version, input.UseDrafts, resolvedUnits, unitGrantScopes)
+	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-mcp-v6", input.Version, input.UseDrafts, resolvedUnits, unitGrantScopes)
 	var cached cachedTopicPreview
 	if !input.Refresh && readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
 		if err := s.reloadPreviewAccess(rq); err != nil {
@@ -510,7 +510,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			currentUnits = append(currentUnits, v.Config)
 			currentScopes = append(currentScopes, s.previewGrantScope(rq, sceneDatasets(cfg)))
 		}
-		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-mcp-v4", input.Version, input.UseDrafts, currentUnits, currentScopes).key {
+		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-mcp-v6", input.Version, input.UseDrafts, currentUnits, currentScopes).key {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "主题配置或数据权限已变化，请刷新预览", "")
 		}
 		cached.Result["cachedAt"] = cached.QueriedAt
@@ -636,7 +636,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if input.Version != nil {
 			meta.PinnedVersion = *input.Version
 		}
-		topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, meta, topic.Name, topic.DesignMarkdown, unitOutcomes)
+		topicDesign := s.effectiveTopicDesign(processingCtx, rq.tenant.ID, code, topic)
+		topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, meta, topic.Name, topicDesign, unitOutcomes)
 		if topicConclusion != nil && !completeInputs {
 			notices = append(notices, "部分单元本次没有完整数据，主题结论已注明相应限制。")
 		}

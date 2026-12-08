@@ -53,7 +53,20 @@ func (stream *previewStream) sendPiActivity(event piActivity) error {
 
 // readPiActivity forwards known public fields as each frame arrives.
 func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
-	scanner := bufio.NewScanner(io.LimitReader(reader, piOutputLimit+(64<<10)))
+	return readPiStream(reader, activity, nil)
+}
+
+const piDeltaStreamLimit = 4 << 20
+const piMaxDeltaChars = 16 * 1024
+
+// readPiStream consumes NDJSON frames from Pi, forwarding public activity logs
+// and/or incremental conclusion deltas as each frame arrives.
+func readPiStream(reader io.Reader, activity func(piActivity) error, deltas conclusionDeltaSink) ([]byte, error) {
+	limit := int64(piOutputLimit + (64 << 10))
+	if deltas != nil {
+		limit = piDeltaStreamLimit
+	}
+	scanner := bufio.NewScanner(io.LimitReader(reader, limit))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
 	for scanner.Scan() {
 		var frame struct {
@@ -68,6 +81,9 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 		}
 		switch frame.Type {
 		case "data":
+			if activity == nil {
+				continue
+			}
 			var update piActivity
 			if json.Unmarshal(frame.Data, &update) != nil || len(update.Message) > 2048 || update.ModelAttempt < 0 {
 				return nil, invalidPiOutput()
@@ -79,6 +95,28 @@ func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, 
 				}
 			default:
 				return nil, invalidPiOutput()
+			}
+		case "delta":
+			if deltas == nil {
+				continue
+			}
+			var delta conclusionStreamDelta
+			if json.Unmarshal(frame.Data, &delta) != nil || len(delta.Delta) > piMaxDeltaChars {
+				return nil, invalidPiOutput()
+			}
+			if err := deltas.SendDelta(delta); err != nil {
+				return nil, err
+			}
+		case "reset":
+			if deltas == nil {
+				continue
+			}
+			var reset struct {
+				Reason string `json:"reason"`
+			}
+			_ = json.Unmarshal(frame.Data, &reset)
+			if err := deltas.SendReset(reset.Reason); err != nil {
+				return nil, err
 			}
 		case "complete":
 			return frame.Data, nil

@@ -127,3 +127,61 @@ func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 		t.Fatalf("unexpected stream: %v %v", stages, messages)
 	}
 }
+
+type recordingDeltaSink struct {
+	onFirstDelta func()
+	deltas       []conclusionStreamDelta
+	resets       []string
+}
+
+func (r *recordingDeltaSink) SendDelta(delta conclusionStreamDelta) error {
+	r.deltas = append(r.deltas, delta)
+	if len(r.deltas) == 1 && r.onFirstDelta != nil {
+		r.onFirstDelta()
+	}
+	return nil
+}
+
+func (r *recordingDeltaSink) SendReset(reason string) error {
+	r.resets = append(r.resets, reason)
+	return nil
+}
+
+// External SSE conclusion streaming receives incremental deltas before Pi finishes.
+func TestPiConclusionDeltasStreamedBeforeComplete(t *testing.T) {
+	firstDelivered := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != previewStreamType {
+			t.Errorf("expected Accept=%q, got %q", previewStreamType, r.Header.Get("Accept"))
+		}
+		if r.Header.Get(piStreamDeltasHeader) != "1" {
+			t.Errorf("expected %s=1, got %q", piStreamDeltasHeader, r.Header.Get(piStreamDeltasHeader))
+		}
+		if r.Header.Get(piStreamActivityHeader) != "0" {
+			t.Errorf("expected %s=0, got %q", piStreamActivityHeader, r.Header.Get(piStreamActivityHeader))
+		}
+		w.Header().Set("Content-Type", previewStreamType)
+		out := json.NewEncoder(w)
+		_ = out.Encode(body{"type": "delta", "data": body{"type": "title", "delta": "华东"}})
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-firstDelivered:
+			_ = out.Encode(body{"type": "delta", "data": body{"type": "title", "delta": "结论"}})
+			_ = out.Encode(body{"type": "complete", "data": body{"title": "华东结论", "sections": []any{}}})
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	sink := &recordingDeltaSink{onFirstDelta: func() { close(firstDelivered) }}
+	var result topicConclusionReport
+	ctx := withConclusionDeltaSink(t.Context(), sink)
+	err := client.runSkill(ctx, unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result)
+	if err != nil {
+		t.Fatalf("runSkill failed: %v", err)
+	}
+	if result.Title != "华东结论" || len(sink.deltas) != 2 || sink.deltas[0].Delta != "华东" || sink.deltas[1].Delta != "结论" {
+		t.Fatalf("unexpected result=%+v deltas=%+v", result, sink.deltas)
+	}
+}

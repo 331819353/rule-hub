@@ -197,7 +197,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v2", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v4", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule

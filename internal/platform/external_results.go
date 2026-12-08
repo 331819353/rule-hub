@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -165,7 +166,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 
 	now := time.Now().UTC()
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v3", outputConclusions, service.Code, v.Version,
+	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v5", outputConclusions, service.Code, v.Version,
 		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
 	logMeta := body{
 		"serviceVersion": v.Version,
@@ -207,6 +208,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		rq.sseStarted = true
 		sse.startHeartbeat(ctx)
 		defer sse.stopHeartbeat()
+		_ = sse.SendStatus(conclusionStatus{
+			Stage:   "loading_data",
+			Message: "正在准备分析数据…",
+		})
 	}
 	failStream := func(err error) (body, error) {
 		if sse != nil {
@@ -221,7 +226,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	degraded := false
 	proofs := []resultDatasetProof{}
 
-	for _, plan := range planned {
+	for planIdx, plan := range planned {
 		entry := plan.entry
 		rule := plan.rule
 		scene := plan.scene
@@ -309,6 +314,14 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			outcome.Status = unitStatusFailed
 		}
 		unitOutcomes = append(unitOutcomes, outcome)
+		if sse != nil && len(planned) > 1 {
+			_ = sse.SendStatus(conclusionStatus{
+				Stage:     "loading_data",
+				Message:   fmt.Sprintf("数据准备进度：%d/%d", planIdx+1, len(planned)),
+				Completed: planIdx + 1,
+				Total:     len(planned),
+			})
+		}
 	}
 
 	logMeta["sourceRowCount"] = sourceRows
@@ -316,10 +329,21 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return failStream(firstFailure)
 	}
 
+	streamCtx := ctx
+	if sse != nil {
+		streamCtx = withConclusionDeltaSink(ctx, sse)
+	}
+
 	var report *topicConclusionReport
 	if input.SectionCode != "" && len(unitOutcomes) == 1 {
 		if unitOutcomes[0].analysis != nil && unitOutcomes[0].analysis.hasRows() {
-			if err := s.writeUnitConclusions(ctx, unitOutcomes); err != nil {
+			if sse != nil {
+				_ = sse.SendStatus(conclusionStatus{
+					Stage:   "analyzing",
+					Message: "正在分析数据并核对指标…",
+				})
+			}
+			if err := s.writeUnitConclusions(streamCtx, unitOutcomes); err != nil {
 				return failStream(err)
 			}
 			report = unitOutcomes[0].Report
@@ -336,8 +360,17 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			ParamsDigest:  fingerprint(params),
 			PinnedVersion: topicVersion.Version,
 		}
+		topicStreamCtx := streamCtx
+		if sse != nil {
+			topicStreamCtx = withConclusionStatusSink(topicStreamCtx, sse)
+			_ = sse.SendStatus(conclusionStatus{
+				Stage:   "planning",
+				Message: "正在读取分析主题并规划任务…",
+			})
+		}
 		var reportErr error
-		report, reportErr = s.synthesizeTopicFromUnits(ctx, topicMeta, topic.Name, topic.DesignMarkdown, unitOutcomes)
+		topicDesign := s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic)
+		report, reportErr = s.synthesizeTopicFromUnits(topicStreamCtx, topicMeta, topic.Name, topicDesign, unitOutcomes)
 		if reportErr != nil {
 			return failStream(reportErr)
 		}

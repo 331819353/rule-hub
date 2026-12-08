@@ -49,7 +49,11 @@ func requestDeadline(rq *request, budget time.Duration) context.CancelFunc {
 	return cancel
 }
 
-const piFeedbackHeader = "X-RuleHub-Pi-Feedback"
+const (
+	piFeedbackHeader       = "X-RuleHub-Pi-Feedback"
+	piStreamDeltasHeader   = "X-RuleHub-Pi-Stream-Deltas"
+	piStreamActivityHeader = "X-RuleHub-Pi-Stream-Activity"
+)
 
 type piRequestIDKey struct{}
 type piDatasetLabelKey struct{}
@@ -116,10 +120,15 @@ func (client *piAgentClient) runSkill(ctx context.Context, reqBody unifiedAgentR
 			}
 		}
 	}
-	return client.runSkillWithActivity(ctx, reqBody, output, activity, checks...)
+	deltas := conclusionDeltaSinkFromContext(ctx)
+	return client.runSkillWithStreams(ctx, reqBody, output, activity, deltas, checks...)
 }
 
 func (client *piAgentClient) runSkillWithActivity(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, checks ...func() error) error {
+	return client.runSkillWithStreams(ctx, reqBody, output, activity, nil, checks...)
+}
+
+func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, deltas conclusionDeltaSink, checks ...func() error) error {
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
@@ -133,14 +142,21 @@ func (client *piAgentClient) runSkillWithActivity(ctx context.Context, reqBody u
 	attempts := 2
 	feedback, _ := ctx.Value(piRetryFeedbackKey{}).(string)
 	for attempt := 1; attempt <= attempts; attempt++ {
-		if attempt > 1 && activity != nil {
-			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
-				return err
+		if attempt > 1 {
+			if deltas != nil {
+				if err := deltas.SendReset("retry"); err != nil {
+					return err
+				}
+			}
+			if activity != nil {
+				if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
+					return err
+				}
 			}
 		}
 		started := time.Now()
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
-		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity))
+		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity), deltas)
 		cancelAttempt()
 		if timing != nil {
 			timing.recordPi(reqBody.Skill, time.Since(started))
@@ -250,14 +266,21 @@ func piTransportFailure(err error) error {
 	return issue(503, "PI_UNAVAILABLE", "分析结果暂不可用", "")
 }
 
-func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error) error {
+func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error, deltas conclusionDeltaSink) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+"/internal/v1/agent/run", bytes.NewReader(encoded))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if activity != nil {
+	streaming := activity != nil || deltas != nil
+	if streaming {
 		req.Header.Set("Accept", previewStreamType)
+		if deltas != nil {
+			req.Header.Set(piStreamDeltasHeader, "1")
+		}
+		if activity == nil {
+			req.Header.Set(piStreamActivityHeader, "0")
+		}
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
@@ -280,8 +303,8 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback st
 	}
 	var result []byte
 	format, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
-	if activity != nil && strings.TrimSpace(format) == previewStreamType {
-		result, err = readPiActivity(response.Body, activity)
+	if streaming && strings.TrimSpace(format) == previewStreamType {
+		result, err = readPiStream(response.Body, activity, deltas)
 		if err != nil {
 			return err
 		}

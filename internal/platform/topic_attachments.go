@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +21,7 @@ const (
 	topicDesignMarkdownLimit = 256 << 10
 	topicAttachmentCount     = 10
 	topicAttachmentSize      = 10 << 20
+	topicAttachmentTextLimit = 64 << 10
 	topicUploadLimit         = topicAttachmentCount*topicAttachmentSize + 2*adminJSONLimit
 )
 
@@ -215,6 +217,74 @@ func (s *Server) topicAttachmentForRead(rq *request, o *object, id string) (topi
 		}
 	}
 	return topicAttachment{}, false
+}
+
+func isTextDesignAttachment(name string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return ext == ".md" || ext == ".markdown" || ext == ".txt"
+}
+
+// effectiveTopicDesign combines topic.DesignMarkdown with any UTF-8 text
+// attachments (.md/.markdown/.txt) uploaded on the topic so Pi Agent sees the
+// complete design specification.
+func (s *Server) effectiveTopicDesign(ctx context.Context, tenantID, topicCode string, topic topicConfig) string {
+	base := strings.TrimSpace(topic.DesignMarkdown)
+	if len(topic.DesignAttachments) == 0 || s == nil || s.store.db == nil || tenantID == "" || topicCode == "" {
+		return base
+	}
+	var ids []string
+	for _, att := range topic.DesignAttachments {
+		if isTextDesignAttachment(att.Name) && att.ID != "" {
+			ids = append(ids, att.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return base
+	}
+	rows, err := s.store.db.Query(ctx, `
+		SELECT attachment_id, content FROM rulehub_topic_attachments
+		WHERE tenant_id=$1 AND topic_code=$2 AND attachment_id=ANY($3::text[])`,
+		tenantID, topicCode, ids)
+	if err != nil {
+		return base
+	}
+	defer rows.Close()
+	contents := map[string]string{}
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if rows.Scan(&id, &raw) != nil || len(raw) == 0 || !utf8.Valid(raw) {
+			continue
+		}
+		text := strings.TrimSpace(strings.TrimPrefix(string(raw), "\uFEFF"))
+		if text != "" {
+			contents[id] = text
+		}
+	}
+	if len(contents) == 0 {
+		return base
+	}
+	var parts []string
+	if base != "" {
+		parts = append(parts, base)
+	}
+	remaining := topicAttachmentTextLimit
+	for _, att := range topic.DesignAttachments {
+		text, ok := contents[att.ID]
+		if !ok || remaining <= 0 {
+			continue
+		}
+		if len(text) > remaining {
+			text = clipBytes(text, remaining)
+		}
+		remaining -= len(text)
+		if base == "" && len(parts) == 0 {
+			parts = append(parts, text)
+		} else {
+			parts = append(parts, "### 设计思路附件："+att.Name+"\n\n"+text)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (s *Server) downloadTopicAttachment(rq *request, o *object, id string) (any, int, error) {

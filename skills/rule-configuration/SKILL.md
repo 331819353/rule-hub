@@ -12,14 +12,17 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
 你必须严格按以下顺序开展工作，工具的具体参数结构以当前会话动态挂载的 MCP 工具定义为准：
 
 1. **获取上下文（必做第一步）**
-   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、润色后的规则（`polishedRules`，含 `summary`、`logicCards`、`styleCards`、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行）。
+   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、是否使用默认思路（`defaultDesign`）、期望板块清单（`expectedSections`，如存在）、各板块具体要求（`sectionRequirements`，如存在）、结构约束（`structureRequirement`）、润色后的规则（`polishedRules`，含 `summary`、`logicCards`、`styleCards`、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行）。
    - 切勿猜测数据集标识、字段名或业务口径，一切以 `get_unit_context` 返回为准。
 
-2. **确定分析框架与规则口径**
-   - 以 `designMarkdown` 决定本次结论需要回答的核心问题、板块结构与先后顺序；若未提供设计思路，则围绕单元标题与规则聚焦的核心指标组织结论。
+2. **确定分析框架与规则口径（明确设计思路优先级）**
+   - **板块结构与内容严格以 `designMarkdown` 为第一权威（严禁擅作主张）**：
+     - 当 `defaultDesign` 为 `false` 时，**一切输出信息必须严格按照 `designMarkdown`（及 `expectedSections`）执行**：设计思路只定义 1 个板块就只输出 1 个板块，定义 2 个板块就只输出 2 个板块，定义 N 个板块就严格按顺序输出这 N 个板块。**严禁**遗漏、打乱顺序、将单个设计板块拆成多个板块，或擅自新增「数据范围与口径说明」「口径与数据说明」「口径与局限说明」「关键推论与风险提示」「行动建议」等设计思路未要求的内容与板块。
+     - **设计要求的内容必须写全写透**：`sectionRequirements[i].requirement` 是第 i 个板块的内容清单，该板块须逐项覆盖其中列出的每个指标、维度、对比、分级与预警类型，并以查数得到的具体数值展开，不得只写一句概括；“不擅作主张”约束的是不新增未要求的内容，而不是把设计要求的内容写得更少。
+     - 若 `designMarkdown` 与 `styleCards` 同时存在，**板块划分、内容范围与先后顺序始终服从 `designMarkdown`**，`styleCards` 仅负责颜色标签、高亮强调、排序重点与视觉样式，不得因 `styleCards` 另起额外板块；仅当 `defaultDesign` 为 `true`（未填写设计思路）时，才按默认思路与 `styleCards` 组织板块。
    - 逐条阅读 `polishedRules`：
      - `logicCards` 决定筛选条件、分组维度、统计口径、阈值判定和例外处理；
-     - `styleCards` 决定排序方式、强调重点、展示版式与风险/达标分级；
+     - `styleCards` 决定排序方式、强调重点、颜色标签、字体/加粗与风险/达标分级；
      - 严格遵守每条规则声明的适用数据集范围（`datasetIds` / `excludedDatasetIds`），不把仅适用于某数据集的规则套用到其他数据集。
    - 若 `fieldNotes` 提示存在字段缺失或口径限制，在分析与结论中予以留意，不要臆造缺失字段的值。
 
@@ -59,11 +62,13 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
   - **禁止使用 Markdown 语法**（如 `**加粗**`），重点加粗一律使用 `<strong>...</strong>` 或 `<span style="font-weight:bold">...</span>`；**不要**仅依赖整段 `tones` 把整大段文字刷成同一种颜色，应优先用行内 HTML 精准标注关键指标、异常值、状态标签与核心小标题。
   - `tones` 可作为整项/单元格辅助样式按需配合使用，路径精确对应已提交内容（如 `/title`、`/sections/0/rows/0/1`），取值为 `info`、`warning`、`critical`、`emphasis`、`met`、`below`。
 
-## 三、空数据、局部数据与缺口处理
+## 三、空数据、局部数据与缺口处理（不得擅自另起说明板块）
 
-- **局部/样本数据（`partial: true`）**：必须在相关板块或口径说明中明确提示当前结论基于部分或样本数据，不得外推为全量结论。
+- **局部/样本数据（`partial: true`）与未纳入数据集（`missingDatasets`）**：
+  - 当 `defaultDesign` 为 `false` 时，必须将局部数据限制或缺失数据集说明**简短融入涉及该数据的对应 `designMarkdown` 板块正文中**，**禁止**为此另起「数据范围与口径说明」「口径与数据说明」「口径与局限说明」等设计思路未定义的独立板块（除非 `designMarkdown` 本身明确要求设置此类板块）。
+  - 凡基于部分数据得出的判断须明确标注，不得外推为全量结论；缺失的数据集不得推测其数值。
 - **空数据集或规则筛空**：若授权数据集行数为 0，或应用逻辑规则后无命中记录，须如实写明“当前条件下无符合要求的记录”及相关业务背景，不得编造任何数值，且不要伪造不存在的 `references` 行号。
-- **设计缺口**：若设计思路中的某项问题因缺少对应字段或数据为空而无法回答，必须如实说明无法分析的部分及具体原因（可通过说明板块或工具支持的 `gaps` 字段表达），绝不编造数据，也不静默跳过。
+- **设计缺口**：若设计思路中的某项问题因缺少对应字段或数据为空而无法回答，须在该问题对应的设计板块内如实说明无法分析的部分及具体原因，绝不编造数据，也不静默跳过，且不另起额外说明板块。
 
 ## 四、安全与协议边界
 

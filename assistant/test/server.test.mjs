@@ -257,6 +257,8 @@ test('POST /internal/v1/agent/run executes rule-configuration skill over MCP and
   // Verify SKILL.md content was loaded into the system prompt and MCP tools were declared
   const systemMsg = modelRequests[0].messages.find(m => m.role === 'system')
   assert.ok(systemMsg.content.includes('规则配置分析技能'))
+  assert.ok(systemMsg.content.includes('expectedSections'))
+  assert.ok(systemMsg.content.includes('简体中文'))
   assert.deepEqual(modelRequests[0].tools.map(tool => tool.function.name).sort(), [
     'get_unit_context',
     'query_dataset',
@@ -414,4 +416,111 @@ test('returns 503 when model is not configured and NDJSON 504 error frame on tim
   assert.equal(last.status, 504)
   assert.equal(last.error, 'model_run_failed')
   assert.equal(last.reason, 'timeout')
+})
+
+test('POST /internal/v1/agent/run streams incremental conclusion deltas and reset on validation retry', async t => {
+  const canonicalTopic = {
+    method: 'unit-conclusions',
+    title: '经营月报综合结论',
+    sections: [
+      { heading: '核心判断', layout: 'paragraphs', items: ['收入增长 12%。'] },
+    ],
+  }
+
+  let submitAttempts = 0
+  const mcp = await startMockMcpServer(t, {
+    expectedToken: 'scoped-delta-token',
+    tools: [
+      { name: 'get_topic_context', description: 'ctx', inputSchema: { type: 'object', properties: {} } },
+      { name: 'get_unit_conclusions', description: 'units', inputSchema: { type: 'object', properties: {} } },
+      { name: 'submit_topic_conclusion', description: 'submit', inputSchema: { type: 'object', properties: { title: { type: 'string' }, sections: { type: 'array' }, references: { type: 'array' } }, required: ['title', 'sections'] } },
+    ],
+    onToolCall: name => {
+      if (name === 'get_topic_context') {
+        return { content: [{ type: 'text', text: JSON.stringify({ title: '经营月报' }) }], isError: false }
+      }
+      if (name === 'get_unit_conclusions') {
+        return { content: [{ type: 'text', text: JSON.stringify([{ id: 'u1', unit: '收入', status: 'complete' }]) }], isError: false }
+      }
+      if (name === 'submit_topic_conclusion') {
+        submitAttempts++
+        if (submitAttempts === 1) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ accepted: false, feedback: '请补充有效引用' }) }],
+            structuredContent: { accepted: false, feedback: '请补充有效引用' },
+            isError: true,
+          }
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ accepted: true, conclusion: canonicalTopic }) }],
+          structuredContent: { accepted: true, conclusion: canonicalTopic },
+          isError: false,
+        }
+      }
+      throw new Error('Unexpected tool ' + name)
+    },
+  })
+
+  const { origin } = await startPiProcess(t, {
+    reply: (_payload, turn, res) => {
+      if (turn === 1) return { name: 'get_topic_context', args: {} }
+      if (turn === 2) return { name: 'get_unit_conclusions', args: {} }
+      const argsJson = JSON.stringify(
+        turn === 3
+          ? { title: '草稿标题', sections: [{ heading: '草稿', layout: 'paragraphs', items: ['待修正'] }], references: ['bad'] }
+          : { title: canonicalTopic.title, sections: canonicalTopic.sections, references: ['u1'] },
+      )
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      // Emit tool call arguments in small incremental chunks to verify real token streaming
+      let first = true
+      for (let i = 0; i < argsJson.length; i += 6) {
+        const piece = argsJson.slice(i, i + 6)
+        const fn = first ? { name: 'submit_topic_conclusion', arguments: piece } : { arguments: piece }
+        const tc = first
+          ? { index: 0, id: `call_${turn}`, type: 'function', function: fn }
+          : { index: 0, function: fn }
+        res.write(completionChunk(turn, first ? { role: 'assistant', tool_calls: [tc] } : { tool_calls: [tc] }))
+        first = false
+      }
+      res.write(completionChunk(turn, {}, 'tool_calls'))
+      res.end('data: [DONE]\n\n')
+      return undefined
+    },
+  })
+
+  const res = await fetch(`${origin}/internal/v1/agent/run`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${piToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
+      'X-RuleHub-Pi-Stream-Deltas': '1',
+      'X-RuleHub-Pi-Stream-Activity': '0',
+    },
+    body: JSON.stringify({
+      skill: 'analysis-topic',
+      mcpUrl: mcp.url,
+      executionToken: 'scoped-delta-token',
+      task: { title: '经营月报', mode: 'service' },
+    }),
+  })
+
+  assert.equal(res.status, 200)
+  const frames = (await res.text()).trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(frames.filter(f => f.type === 'data').length, 0, 'activity frames should be suppressed when Stream-Activity=0')
+
+  const resetIndex = frames.findIndex(f => f.type === 'reset')
+  assert.ok(resetIndex > 0, 'expected reset frame after rejected submission deltas')
+  assert.equal(frames[resetIndex].data.reason, 'retry')
+
+  const postResetDeltas = frames.slice(resetIndex + 1).filter(f => f.type === 'delta').map(f => f.data)
+  assert.ok(postResetDeltas.length > 3, 'expected multiple incremental delta frames')
+  const titleText = postResetDeltas.filter(d => d.type === 'title').map(d => d.delta).join('')
+  const itemText = postResetDeltas.filter(d => d.type === 'section_item' && d.index === 0 && d.itemIndex === 0).map(d => d.delta).join('')
+  assert.equal(titleText, canonicalTopic.title)
+  assert.equal(itemText, '收入增长 12%。')
+
+  const last = frames.at(-1)
+  assert.equal(last.type, 'complete')
+  assert.deepEqual(last.data, canonicalTopic)
 })

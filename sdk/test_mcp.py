@@ -88,6 +88,22 @@ class Fixture(BaseHTTPRequestHandler):
             )
             return
         params = request.get("params") or {}
+        if params.get("deltas"):
+            self.reply_sse([
+                f'event: status\ndata: {json.dumps({"stage": "loading_data", "message": "正在准备分析数据…"}, ensure_ascii=False)}\n\n',
+                f'event: status\ndata: {json.dumps({"stage": "analyzing_units", "message": "已完成 1/2 个业务模块分析", "completed": 1, "total": 2}, ensure_ascii=False)}\n\n',
+                ": keep-alive\n\n",
+                f'event: status\ndata: {json.dumps({"stage": "writing", "message": "正在撰写最终结论…"}, ensure_ascii=False)}\n\n',
+                f'event: delta\ndata: {json.dumps({"type": "title", "delta": "草稿"}, ensure_ascii=False)}\n\n',
+                'event: reset\ndata: {"reason":"retry"}\n\n',
+                f'event: status\ndata: {json.dumps({"stage": "retrying", "message": "结论校验未通过，正在重新生成…"}, ensure_ascii=False)}\n\n',
+                f'event: delta\ndata: {json.dumps({"type": "title", "delta": "库存结论"}, ensure_ascii=False)}\n\n',
+                f'event: delta\ndata: {json.dumps({"type": "section_item", "index": 0, "itemIndex": 0, "delta": "实时增量"}, ensure_ascii=False)}\n\n',
+                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "库存结论"}, ensure_ascii=False)}\n\n',
+                f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 0, "heading": "总览", "layout": "paragraphs", "items": ["实时增量"]}, ensure_ascii=False)}\n\n',
+                'event: done\ndata: {"done":true}\n\n',
+            ])
+            return
         if params.get("large"):
             self.reply_sse([
                 ": keep-alive\n\n",
@@ -184,6 +200,19 @@ class SDKClientTest(unittest.TestCase):
             events = list(topic.stream_conclusions({"day": 3}))
             self.assertEqual([name for name, _ in events], ["conclusion", "conclusion", "conclusion", "done"])
             self.assertEqual(events[0][1], {"type": "title", "title": "库存结论 D3"})
+
+            delta_events = list(topic.stream_conclusions({"deltas": True}))
+            self.assertEqual(
+                [name for name, _ in delta_events],
+                ["status", "status", "status", "delta", "reset", "status", "delta", "delta", "conclusion", "conclusion", "done"],
+            )
+            self.assertEqual(delta_events[0][1]["stage"], "loading_data")
+            self.assertEqual(delta_events[1][1]["completed"], 1)
+            self.assertEqual(delta_events[4][1], {"reason": "retry"})
+            self.assertEqual(delta_events[7][1]["delta"], "实时增量")
+            assembled_with_deltas = topic.conclusions({"deltas": True})
+            self.assertEqual(assembled_with_deltas["title"], "库存结论")
+            self.assertEqual(assembled_with_deltas["sections"][0]["items"], ["实时增量"])
 
             # Pre-exchanged access_token mode works without calling /api/v1/auth/token.
             direct = RuleHub(url, access_token=api.active_ticket)

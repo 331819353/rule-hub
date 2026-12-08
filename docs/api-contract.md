@@ -577,10 +577,43 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 #### SSE 结论事件格式（`text/event-stream`）
 
-生成期间（缓存未命中）服务端按需发送 SSE 注释心跳 `: keep-alive\n\n`（绝不输出内部 Agent 思考或原始明细）；结论就绪或命中当日缓存后依次推送纯净结论事件：
+前置数据准备与模块分析期间（缓存未命中）服务端按需发送 SSE 注释心跳 `: keep-alive\n\n` 与脱敏进度提示 `event: status`（仅包含阶段标识 `stage`、中文提示 `message` 及可选 `completed`/`total`，绝不泄露表名、原始明细、SQL 或内部 Agent 思考）；进入最终结论撰写后逐 token 实时推送 `event: delta`（若单次提交未通过平台校验触发重写，会推送 `event: reset` 通知调用方清空重绘）；校验完成后依次推送规范化的 `event: conclusion` 与 `event: done`（命中当日缓存时直接推送 `event: conclusion` 与 `event: done`）：
 
 ```text
+event: status
+data: {"stage":"loading_data","message":"正在准备分析数据…"}
+
+event: status
+data: {"stage":"analyzing_units","message":"正在并发分析 4 个业务模块…","completed":0,"total":4}
+
+event: status
+data: {"stage":"analyzing_units","message":"已完成 1/4 个业务模块分析","completed":1,"total":4}
+
 : keep-alive
+
+event: status
+data: {"stage":"synthesizing","message":"各模块分析已完成，正在综合汇总最终结论…"}
+
+event: status
+data: {"stage":"writing","message":"正在撰写最终结论…"}
+
+event: delta
+data: {"type":"title","delta":"库存风险"}
+
+event: delta
+data: {"type":"title","delta":"结论"}
+
+event: delta
+data: {"type":"section_heading","index":0,"delta":"总体概况"}
+
+event: delta
+data: {"type":"section_layout","index":0,"layout":"paragraphs"}
+
+event: delta
+data: {"type":"section_item","index":0,"itemIndex":0,"delta":"本周东区有效工单共 3 笔，"}
+
+event: delta
+data: {"type":"section_item","index":0,"itemIndex":0,"delta":"其中 P1 紧急工单 1 笔。"}
 
 event: conclusion
 data: {"type":"title","title":"库存风险结论"}

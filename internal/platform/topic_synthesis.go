@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Unit status values passed to the topic writer. Anything other than complete
@@ -80,7 +81,8 @@ type topicSynthesisCandidate struct {
 // rule-configuration Skill+MCP. A unit without rows is marked missing; a unit
 // whose run fails is marked failed. Neither stops the others.
 func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConclusion) error {
-	var wg sync.WaitGroup
+	statusSink := conclusionStatusSinkFromContext(ctx)
+	var pending []*topicUnitConclusion
 	for i := range units {
 		unit := &units[i]
 		if unit.Report != nil {
@@ -96,8 +98,22 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 			}
 			continue
 		}
+		pending = append(pending, unit)
+	}
+	total := len(pending)
+	if statusSink != nil && total > 0 {
+		_ = statusSink.SendStatus(conclusionStatus{
+			Stage:     "analyzing_units",
+			Message:   fmt.Sprintf("正在并发分析 %d 个业务模块…", total),
+			Completed: 0,
+			Total:     total,
+		})
+	}
+	var completed atomic.Int32
+	var wg sync.WaitGroup
+	for _, unit := range pending {
 		wg.Add(1)
-		go func() {
+		go func(unit *topicUnitConclusion) {
 			defer wg.Done()
 			var report *topicConclusionReport
 			var err error
@@ -114,7 +130,16 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 			default:
 				unit.Report = report
 			}
-		}()
+			if statusSink != nil && total > 0 {
+				done := int(completed.Add(1))
+				_ = statusSink.SendStatus(conclusionStatus{
+					Stage:     "analyzing_units",
+					Message:   fmt.Sprintf("已完成 %d/%d 个业务模块分析", done, total),
+					Completed: done,
+					Total:     total,
+				})
+			}
+		}(unit)
 	}
 	wg.Wait()
 	return ctx.Err()
@@ -166,7 +191,24 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用主题结论服务", "")
 	}
 
-	handler := newAnalysisTopicMCPHandler(s, title, topicDesign, units, s.writeUnitConclusions)
+	statusSink := conclusionStatusSinkFromContext(ctx)
+	var synthNotified sync.Once
+	handler := newAnalysisTopicMCPHandler(s, title, topicDesign, units, func(unitCtx context.Context, target []topicUnitConclusion) error {
+		runCtx := withoutConclusionDeltaSink(unitCtx)
+		if statusSink != nil {
+			runCtx = withConclusionStatusSink(runCtx, statusSink)
+		}
+		err := s.writeUnitConclusions(runCtx, target)
+		if err == nil && statusSink != nil {
+			synthNotified.Do(func() {
+				_ = statusSink.SendStatus(conclusionStatus{
+					Stage:   "synthesizing",
+					Message: "各模块分析已完成，正在综合汇总最终结论…",
+				})
+			})
+		}
+		return err
+	})
 	token, cleanup := s.mcp.register(mcpAnalysisDomain, meta, handler, mcpDefaultTokenTTL)
 	defer cleanup()
 

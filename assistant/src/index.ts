@@ -109,12 +109,16 @@ function respond(response: ServerResponse, status: number, data: unknown) {
   response.end(JSON.stringify(data))
 }
 
-function writeActivity(response: ServerResponse, activity: WorkflowActivity) {
+function writeNdjsonFrame(response: ServerResponse, frame: object) {
   if (response.destroyed) return
   if (!response.headersSent) {
     response.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' })
   }
-  response.write(JSON.stringify({ type: 'data', data: activity }) + '\n')
+  response.write(JSON.stringify(frame) + '\n')
+}
+
+function writeActivity(response: ServerResponse, activity: WorkflowActivity) {
+  writeNdjsonFrame(response, { type: 'data', data: activity })
 }
 
 function finishAgentRun(response: ServerResponse, status: number, data: object) {
@@ -268,6 +272,9 @@ export function createPiServer(options: PiServerOptions): Server {
       ? repairFeedback[feedbackHeader as keyof typeof repairFeedback]
       : undefined
     const activeModel = options.model
+    const streamNdjson = acceptsNdjson(request.headers.accept)
+    const streamActivity = streamNdjson && request.headers['x-rulehub-pi-stream-activity'] !== '0'
+    const streamDeltas = streamNdjson && request.headers['x-rulehub-pi-stream-deltas'] === '1'
 
     try {
       const result = await runUnifiedAgent({
@@ -281,8 +288,14 @@ export function createPiServer(options: PiServerOptions): Server {
         model: activeModel,
         modelInactivityTimeoutMs: options.modelInactivityTimeoutMs,
         signal,
-        onActivity: acceptsNdjson(request.headers.accept)
+        onActivity: streamActivity
           ? activity => writeActivity(response, activity)
+          : undefined,
+        onConclusionDelta: streamDeltas
+          ? delta => writeNdjsonFrame(response, { type: 'delta', data: delta })
+          : undefined,
+        onConclusionReset: streamDeltas
+          ? reason => writeNdjsonFrame(response, { type: 'reset', data: { reason } })
           : undefined,
         streamFn: (_model, context, streamOptions) => streamSimple(activeModel, context, {
           ...streamOptions,

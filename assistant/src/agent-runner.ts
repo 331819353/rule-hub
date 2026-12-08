@@ -5,7 +5,10 @@ import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { McpClient, McpError, type McpToolCallResult, type McpToolDefinition } from './mcp-client.js'
+import { ConclusionStreamParser, type ConclusionStreamDelta } from './conclusion-stream-parser.js'
 import { loadSkill, type SkillName } from './skills.js'
+
+export type { ConclusionStreamDelta }
 
 const defaultMaxTurns = 24
 const defaultMaxSubmissions = 5
@@ -63,6 +66,8 @@ export type AgentRunOptions = {
   streamFn: StreamFn
   signal: AbortSignal
   onActivity?: (activity: WorkflowActivity) => void
+  onConclusionDelta?: (delta: ConclusionStreamDelta) => void
+  onConclusionReset?: (reason: string) => void
   fetchImpl?: typeof fetch
   maxTurns?: number
   maxSubmissions?: number
@@ -272,6 +277,8 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     streamFn,
     signal,
     onActivity,
+    onConclusionDelta,
+    onConclusionReset,
     fetchImpl,
     maxTurns = defaultMaxTurns,
     maxSubmissions = defaultMaxSubmissions,
@@ -346,6 +353,15 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   const internalAbort = new AbortController()
   const runSignal = AbortSignal.any([signal, internalAbort.signal])
 
+  let streamedConclusion = false
+  let submitParser: { contentIndex: number; parser: ConclusionStreamParser } | undefined
+  const resetStreamedConclusion = (reason: string) => {
+    submitParser = undefined
+    if (!streamedConclusion) return
+    streamedConclusion = false
+    if (!runSignal.aborted) onConclusionReset?.(reason)
+  }
+
   const agentTools: AgentTool<any>[] = discoveredTools.map(def => {
     const label = knownToolLabels[def.name] ?? def.name
     labels.set(def.name, label)
@@ -378,6 +394,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
           if (isSubmit) {
             rejected++
             stage = 'repairing'
+            resetStreamedConclusion('retry')
             log(`第 ${submissions} 次提交调用失败：${message}`, undefined, 'repairing')
           }
           return { content: [{ type: 'text' as const, text: message }], details: null, isError: true }
@@ -399,6 +416,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         if (!extracted.accepted) {
           rejected++
           stage = 'repairing'
+          resetStreamedConclusion('retry')
           log(`第 ${submissions} 次提交未通过校验，退回修正：${extracted.feedback}`, undefined, 'repairing')
           return {
             content: [{ type: 'text' as const, text: extracted.feedback }],
@@ -411,6 +429,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         if (encodedBytes > maxResultBytes) {
           rejected++
           stage = 'repairing'
+          resetStreamedConclusion('retry')
           const feedbackText = `提交的结论体积（${encodedBytes} 字节）超出上限（${maxResultBytes} 字节），请精简后重新提交。`
           log(`第 ${submissions} 次提交未通过校验，退回修正：${feedbackText}`, undefined, 'repairing')
           return {
@@ -497,6 +516,47 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     }
   }
 
+  const ensureSubmitParser = (contentIndex: number, name: string) => {
+    if (!onConclusionDelta || name !== submitToolName) return undefined
+    if (submitParser?.contentIndex === contentIndex) return submitParser.parser
+    if (streamedConclusion) resetStreamedConclusion('retry')
+    const parser = new ConclusionStreamParser(delta => {
+      if (runSignal.aborted) return
+      streamedConclusion = true
+      onConclusionDelta(delta)
+    })
+    submitParser = { contentIndex, parser }
+    return parser
+  }
+
+  const streamConclusionEvent = (event: AssistantMessageEvent) => {
+    if (!onConclusionDelta || runSignal.aborted) return
+    switch (event.type) {
+      case 'toolcall_start': {
+        const call = event.partial.content[event.contentIndex]
+        const name = call?.type === 'toolCall' ? call.name : ''
+        ensureSubmitParser(event.contentIndex, name)
+        return
+      }
+      case 'toolcall_delta': {
+        const call = event.partial.content[event.contentIndex]
+        const name = call?.type === 'toolCall' ? call.name : ''
+        const parser = submitParser?.contentIndex === event.contentIndex
+          ? submitParser.parser
+          : ensureSubmitParser(event.contentIndex, name)
+        parser?.push(event.delta)
+        return
+      }
+      case 'toolcall_end': {
+        if (submitParser?.contentIndex === event.contentIndex) {
+          submitParser.parser.finish()
+          submitParser = undefined
+        }
+        return
+      }
+    }
+  }
+
   const streamWithRetry: StreamFn = async (reqModel, context, reqOptions) => {
     for (;;) {
       let response: ProviderResponse | undefined
@@ -524,8 +584,10 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         for await (const event of stream) {
           events.push(event)
           if (onActivity && !runSignal.aborted) logResponse(event)
+          if (onConclusionDelta && !runSignal.aborted) streamConclusionEvent(event)
         }
         live.clear()
+        submitParser = undefined
         message = await stream.result()
         const replay = createAssistantMessageEventStream()
         for (const event of events) replay.push(event)
@@ -552,6 +614,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         return stream
       }
       if (modelRetries >= maxModelRetries) return stream
+      resetStreamedConclusion('retry')
       log(
         `第 ${turns} 轮模型请求中断（${message.errorMessage ? clipActivity(message.errorMessage, 'head', 300) : '无响应'}），${wait / 1000} 秒后开始第 ${modelRetries + 1} 次重试。`,
         undefined,
@@ -567,9 +630,9 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   }
 
   const feedbackSuffix = feedback?.trim() ? `\n\n平台对上次运行的补充反馈：${feedback.trim()}` : ''
-  const topicStructureConstraint = skill === 'analysis-topic'
-    ? '\n- 当 get_topic_context 返回 defaultDesign=false 时，sections 的板块划分、标题、顺序与版式必须严格遵循 topicDesign，严禁擅自新增「关键推论与风险提示」「口径与数据局限」「行动建议」等设计思路未要求的附加板块；非完整单元的限制仅简短融入涉及该单元的对应板块内。'
-    : ''
+  const structureConstraint = skill === 'analysis-topic'
+    ? '\n- 当 get_topic_context 返回 defaultDesign=false 时，一切输出信息必须严格按 topicDesign（及 expectedSections）执行，严禁擅作主张：设计 1 个板块就只输出 1 个板块，设计 2 个板块就只输出 2 个板块，数量、标题、顺序与内容范围必须 1 对 1 对齐；严禁遗漏、拆分或擅自新增任何未要求板块、分析维度、风险提示、建议或口径局限说明（未涉及的单元无需提及；仅涉及到的非完整单元在对应板块正文内简短注明）。同时每个板块必须对照 sectionRequirements 逐项覆盖设计列出的全部指标、示例链路、分级与预警类型，并以单元结论中的具体数值展开，严禁只写一句概括。'
+    : '\n- 当 get_unit_context 返回 defaultDesign=false 时，一切输出信息必须严格按 designMarkdown（及 expectedSections）执行，严禁擅作主张：设计 1 个板块就只输出 1 个板块，设计 2 个板块就只输出 2 个板块，数量、标题、顺序与内容范围必须 1 对 1 对齐；styleCards 仅负责视觉样式与重点强调；严禁遗漏、拆分或擅自新增任何未要求板块或口径说明；每个板块须对照 sectionRequirements 逐项覆盖设计列出的全部要素并以查数得到的具体数值展开。'
   const systemPrompt = `${loadedInstructions}
 
 运行约束：
@@ -577,7 +640,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
 - 读取/查询类工具可按需多次或同轮组合调用；提交类工具 ${submitToolName} 每轮仅调用一次。
 - 若 ${submitToolName} 返回校验错误，请根据反馈逐项核查并重新提交，不要仅用纯文本结束。
 - 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。
-- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class="badge critical">高危</span>、<span style="color:#d93025;font-weight:bold">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。${topicStructureConstraint}${feedbackSuffix}`
+- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class="badge critical">高危</span>、<span style="color:#d93025;font-weight:bold">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。${structureConstraint}${feedbackSuffix}`
 
   const agent = new Agent({
     sessionId,
@@ -595,9 +658,11 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
       if (name === submitToolName) {
         const allCalls = assistantMessage.content.filter(part => part.type === 'toolCall')
         if (allCalls.length > 1) {
+          resetStreamedConclusion('retry')
           return { block: true, reason: `请先完成其他工具查询并查看返回结果，再单独调用 ${submitToolName} 提交结论。` }
         }
         if (submissions >= maxSubmissions) {
+          resetStreamedConclusion('retry')
           return { block: true, reason: '结论提交次数已达上限。' }
         }
       }
@@ -668,8 +733,8 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     notes: Array.isArray(task.notes) ? task.notes : [],
   }
   const initialPrompt = skill === 'analysis-topic'
-    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 topicDesign，再获取各单元结论，严格按照 topicDesign 规定的分块与结构完成综合后通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增设计思路未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
-    : `请执行本次「${skillLabels[skill]}」任务，先调用 ${contextToolName} 读取完整上下文，完成分析后通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
+    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 topicDesign，再获取各单元结论，严格按照 topicDesign（及 expectedSections）规定的分块数量、标题与顺序完成综合后通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增或拆分未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
+    : `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 designMarkdown，通过工具查数核对后严格按照 designMarkdown（及 expectedSections）规定的分块数量、标题与顺序通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增或拆分未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
 
   try {
     await agent.prompt(initialPrompt)
