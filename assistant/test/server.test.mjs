@@ -356,6 +356,10 @@ test('POST /internal/v1/agent/run streams NDJSON activity frames for analysis-to
 
   const systemMsg = modelRequests[0].messages.find(m => m.role === 'system')
   assert.ok(systemMsg.content.includes('分析主题综合技能'))
+  assert.ok(systemMsg.content.includes('defaultDesign=false'))
+  assert.ok(systemMsg.content.includes('简体中文'))
+  assert.ok(systemMsg.content.includes('行内 HTML'))
+  assert.equal(modelRequests[0].temperature, 0)
 })
 
 test('returns 503 when model is not configured and NDJSON 504 error frame on timeout', async t => {

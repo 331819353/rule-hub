@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"rulehub/internal/engine"
@@ -272,5 +273,182 @@ func TestAnalysisTopicMCPEndToEndWithNestedUnitMCP(t *testing.T) {
 	}
 	if units[0].Report == nil || units[0].Report.Title != "销售单元结论" || units[1].Status != unitStatusMissing {
 		t.Fatalf("unexpected unit outcomes: %+v", units)
+	}
+}
+
+func TestAnalysisTopicMCPRejectsUnrequestedBoilerplateSections(t *testing.T) {
+	units := []topicUnitConclusion{
+		{
+			SectionCode: "sales",
+			Unit:        "销售",
+			Status:      unitStatusComplete,
+			Report: &topicConclusionReport{
+				Title:    "销售单元结论",
+				Sections: []topicConclusionBlock{{Heading: "概况", Layout: "bullets", Items: []string{"销售额 350 万元"}}},
+				Evidence: []topicConclusionEvidence{{ID: "d1.1", SectionCode: "sales", Data: body{"amount": "350"}}},
+			},
+		},
+	}
+
+	customDesign := "## 经营概况\n总结各渠道表现\n## 区域对比\n对比华东与华南"
+	handler := newAnalysisTopicMCPHandler(nil, "经营总览", customDesign, units, nil)
+
+	// get_topic_context should carry structureRequirement and omit defaultUnitDesign for blank unit design
+	ctxRes := handler.call(t.Context(), "get_topic_context", nil)
+	ctxBody := ctxRes.StructuredContent.(body)
+	if ctxBody["defaultDesign"] != false || ctxBody["structureRequirement"] == "" {
+		t.Fatalf("expected custom design structureRequirement, got %+v", ctxBody)
+	}
+	ctxUnits := ctxBody["units"].([]body)
+	if _, hasDesign := ctxUnits[0]["design"]; hasDesign {
+		t.Fatalf("expected blank unit design to be omitted in topic context, got %+v", ctxUnits[0])
+	}
+
+	// get_unit_conclusions should echo topicDesign and structureRequirement
+	unitRes := handler.call(t.Context(), "get_unit_conclusions", nil)
+	unitBody := unitRes.StructuredContent.(body)
+	if unitBody["topicDesign"] != customDesign || unitBody["defaultDesign"] != false || unitBody["structureRequirement"] == "" {
+		t.Fatalf("expected topicDesign echoed in get_unit_conclusions, got %+v", unitBody)
+	}
+
+	// Rejects unrequested boilerplate headings (both Simplified and Traditional Chinese)
+	for _, heading := range []string{"关键推论与风险提示", "口径与数据局限", "關鍵推論與風險提示", "口徑與數據局限", "管理洞察与行动建议"} {
+		args, _ := json.Marshal(body{
+			"title": "经营总览",
+			"sections": []body{
+				{"heading": "经营概况", "layout": "bullets", "items": []string{"销售额 350 万元"}},
+				{"heading": heading, "layout": "bullets", "items": []string{"附加说明"}},
+			},
+			"references": []string{"u1.e1"},
+		})
+		res := handler.call(t.Context(), "submit_topic_conclusion", args)
+		if !res.IsError {
+			t.Fatalf("expected heading %q to be rejected when not requested in topicDesign", heading)
+		}
+	}
+
+	// Accepts sections aligned with customDesign
+	okArgs, _ := json.Marshal(body{
+		"title": "经营总览",
+		"sections": []body{
+			{"heading": "经营概况", "layout": "bullets", "items": []string{"销售额 350 万元"}},
+			{"heading": "区域对比", "layout": "bullets", "items": []string{"华东领先"}},
+		},
+		"references": []string{"u1.e1"},
+	})
+	if res := handler.call(t.Context(), "submit_topic_conclusion", okArgs); res.IsError || handler.acceptedReport() == nil {
+		t.Fatalf("expected aligned sections to be accepted, got %+v", res)
+	}
+
+	// Allows risk/limitation sections when explicitly requested in topicDesign
+	explicitHandler := newAnalysisTopicMCPHandler(nil, "经营总览", "## 经营概况\n## 风险提示\n## 口径与数据局限", units, nil)
+	_ = explicitHandler.call(t.Context(), "get_unit_conclusions", nil)
+	explicitArgs, _ := json.Marshal(body{
+		"title": "经营总览",
+		"sections": []body{
+			{"heading": "经营概况", "layout": "bullets", "items": []string{"销售额 350 万元"}},
+			{"heading": "关键推论与风险提示", "layout": "bullets", "items": []string{"关注库存波动"}},
+			{"heading": "口径与数据局限", "layout": "bullets", "items": []string{"口径一致"}},
+		},
+		"references": []string{"u1.e1"},
+	})
+	if res := explicitHandler.call(t.Context(), "submit_topic_conclusion", explicitArgs); res.IsError || explicitHandler.acceptedReport() == nil {
+		t.Fatalf("expected explicitly requested risk/limitation sections to be accepted, got %+v", res)
+	}
+
+	// Allows default sections when topicDesign is blank (defaultDesign=true)
+	defaultHandler := newAnalysisTopicMCPHandler(nil, "经营总览", "", units, nil)
+	_ = defaultHandler.call(t.Context(), "get_unit_conclusions", nil)
+	if res := defaultHandler.call(t.Context(), "submit_topic_conclusion", explicitArgs); res.IsError || defaultHandler.acceptedReport() == nil {
+		t.Fatalf("expected default design to allow risk/limitation sections, got %+v", res)
+	}
+}
+
+func TestInlineHTMLStylesPropagateFromUnitToTopicAndSSE(t *testing.T) {
+	styleCards := []engine.RuleCard{{
+		Title:       "异常警示标注",
+		Instruction: "达成率低于90%使用红色加粗与警示标签标出",
+	}}
+	salesJob := &unitAnalysisJob{
+		title:        "销售达成",
+		optimization: &engine.RuleOptimization{StyleCards: styleCards},
+	}
+	salesJob.add("sales", "销售达成", "orders", "销售表", effectSample{Result: engine.Result{
+		Columns: []engine.Column{{Field: "region", Label: "大区", Type: "string"}, {Field: "rate", Label: "达成率", Type: "decimal"}},
+		Rows:    []engine.Row{{Data: map[string]any{"region": "华北", "rate": json.Number("77.77")}}},
+	}})
+
+	// 1. Unit conclusion preserves allowlisted inline HTML and strips XSS.
+	unitHandler := newRuleConfigMCPHandler(salesJob)
+	unitSubmitArgs, _ := json.Marshal(body{
+		"title": `销售达成：<span class="badge critical">低达成预警</span>`,
+		"sections": []body{{
+			"heading": "核心发现",
+			"layout":  "bullets",
+			"items":   []string{`**华北**：达成率 <span style="color:#d93025;font-weight:bold">77.77%</span><script>alert(1)</script>`},
+		}},
+		"references": []body{{"dataset": "d1", "row": 1}},
+	})
+	unitRes := unitHandler.call(t.Context(), "submit_unit_conclusion", unitSubmitArgs)
+	if unitRes.IsError || unitHandler.acceptedReport() == nil {
+		t.Fatalf("unit submission failed: %+v", unitRes)
+	}
+	unitReport := unitHandler.acceptedReport()
+	wantItem := `<strong>华北</strong>：达成率 <span style="color:#d93025;font-weight:bold">77.77%</span>`
+	if unitReport.Sections[0].Items[0] != wantItem {
+		t.Fatalf("unit inline HTML = %q, want %q", unitReport.Sections[0].Items[0], wantItem)
+	}
+
+	// 2. Topic MCP exposes unit styleRules and unit inline HTML, blocks styled boilerplate heading, and preserves inline HTML through SSE.
+	units := []topicUnitConclusion{{
+		SectionCode: "sales",
+		Unit:        "销售达成",
+		Status:      unitStatusComplete,
+		Report:      unitReport,
+		analysis:    salesJob,
+	}}
+	topicHandler := newAnalysisTopicMCPHandler(nil, "经营总览", "## 执行摘要\n展示整体达成与异常标红", units, nil)
+	ctxBody := topicHandler.call(t.Context(), "get_topic_context", nil).StructuredContent.(body)
+	ctxUnits := ctxBody["units"].([]body)
+	if ctxUnits[0]["styleRules"] == nil {
+		t.Fatalf("expected unit styleRules in get_topic_context, got %+v", ctxUnits[0])
+	}
+	conclBody := topicHandler.call(t.Context(), "get_unit_conclusions", nil).StructuredContent.(body)
+	conclUnits := conclBody["units"].([]body)
+	if conclUnits[0]["styleRules"] == nil {
+		t.Fatalf("expected unit styleRules in get_unit_conclusions, got %+v", conclUnits[0])
+	}
+
+	// Boilerplate heading wrapped in HTML tags is still rejected.
+	badStyledArgs, _ := json.Marshal(body{
+		"title": "经营总览",
+		"sections": []body{
+			{"heading": "执行摘要", "layout": "paragraphs", "items": []string{"华北达成率 77.77%"}},
+			{"heading": `<span style="color:red">口径与数据局限</span>`, "layout": "paragraphs", "items": []string{"说明"}},
+		},
+		"references": []string{"u1.e1"},
+	})
+	if res := topicHandler.call(t.Context(), "submit_topic_conclusion", badStyledArgs); !res.IsError {
+		t.Fatalf("expected HTML-wrapped unrequested boilerplate heading to be rejected")
+	}
+
+	// Valid styled topic conclusion passes and flows into SSE payload intact.
+	okTopicArgs, _ := json.Marshal(body{
+		"title": `经营总览：<span class="badge critical">需关注</span>`,
+		"sections": []body{{
+			"heading": "执行摘要",
+			"layout":  "table",
+			"columns": []string{"大区", "达成率", "状态"},
+			"rows":    [][]string{{"<strong>华北</strong>", `<span style="color:#d93025;font-weight:bold">77.77%</span>`, `<span class="badge critical">低达成</span>`}},
+		}},
+		"references": []string{"u1.e1"},
+	})
+	if res := topicHandler.call(t.Context(), "submit_topic_conclusion", okTopicArgs); res.IsError || topicHandler.acceptedReport() == nil {
+		t.Fatalf("valid styled topic submission failed: %+v", res)
+	}
+	ssePayload := conclusionPayloadFromReport(topicHandler.acceptedReport())
+	if !strings.Contains(ssePayload.Title, `<span class="badge critical">需关注</span>`) ||
+		!strings.Contains(ssePayload.Sections[0].Rows[0][1], `color:#d93025;font-weight:bold`) {
+		t.Fatalf("SSE payload lost inline HTML styles: %+v", ssePayload)
 	}
 }

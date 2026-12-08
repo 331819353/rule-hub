@@ -1,13 +1,34 @@
+import { Fragment, createElement, type ReactNode } from 'react'
 import { FileBarChart2 } from 'lucide-react'
 import { textValue } from './api'
+import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
 import { TableScroll } from './ui'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
+function renderInlineNodes(nodes: InlineHtmlNode[], prefix = ''): ReactNode[] {
+  return nodes.map((node, index) => {
+    const key = `${prefix}${index}`
+    if (typeof node === 'string') return <Fragment key={key}>{node}</Fragment>
+    return createElement(
+      node.tag,
+      { key, className: node.className, style: node.style },
+      ...renderInlineNodes(node.children, `${key}-`),
+    )
+  })
+}
+
+function renderInlineText(text: string): ReactNode {
+  const nodes = parseInlineHtml(text)
+  if (nodes.length === 1 && typeof nodes[0] === 'string') return nodes[0]
+  return renderInlineNodes(nodes)
+}
+
 export function ConclusionText({ text, parts }: { text: string; parts?: ConclusionPart[] }) {
-  if (!parts?.length || parts.map(part => part.text).join('') !== text) return text
+  if (!parts?.length || parts.map(part => part.text).join('') !== text) return renderInlineText(text)
   return parts.map((part, index) => part.tone
-    ? <span key={index} className={'report-' + part.tone}>{part.text}</span> : part.text)
+    ? <span key={index} className={'report-' + part.tone}>{renderInlineText(part.text)}</span>
+    : <Fragment key={index}>{renderInlineText(part.text)}</Fragment>)
 }
 
 type TopicConclusionSection = {
@@ -43,11 +64,12 @@ function ConclusionTable({ section, index, styled }: {
 }) {
   const { columns = [], rows = [] } = section
   const numeric = columns.map((column, col) => {
-    if (/(?:编码|编号|代码|ID$)/i.test(column)) return false
-    const values = rows.map(row => row[col]?.trim()).filter(value => value && value !== '—')
+    const plainCol = stripInlineHtml(column)
+    if (/(?:编码|编号|代码|ID$)/i.test(plainCol)) return false
+    const values = rows.map(row => stripInlineHtml(row[col] ?? '').trim()).filter(value => value && value !== '—')
     return values.length > 0 && values.every(value => /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?%?$/.test(value))
   })
-  return <TableScroll label={section.heading}><table>
+  return <TableScroll label={stripInlineHtml(section.heading)}><table>
     <thead><tr>{columns.map((column, col) => <th className={numeric[col] ? 'numeric' : undefined} key={col} scope="col">
       {styled(column, `/sections/${index}/columns/${col}`)}</th>)}</tr></thead>
     <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>

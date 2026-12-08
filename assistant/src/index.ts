@@ -287,6 +287,7 @@ export function createPiServer(options: PiServerOptions): Server {
         streamFn: (_model, context, streamOptions) => streamSimple(activeModel, context, {
           ...streamOptions,
           apiKey: modelKey,
+          temperature: 0,
           maxTokens: activeModel.maxTokens,
           cacheRetention: 'none',
           maxRetries: 0,

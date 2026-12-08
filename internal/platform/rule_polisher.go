@@ -97,8 +97,8 @@ const rulePolisherSystemPrompt = `你是 Rule Hub 的固定规则润色引擎。
    - logicCards 的 sourceRuleIds 只能引用 drafts.logic 中的 ruleId；styleCards 的 sourceRuleIds 只能引用 drafts.style 中的 ruleId。
    - 仅当多条规则属于同一分组且具有完全相同的数据集适用范围（datasetIds 与 excludedDatasetIds 完全一致）时，才可合并到同一张卡片；范围不同必须拆分为独立卡片。
 4. 业务保真：
-   - 完整保留原草稿中的阈值、比较方向、公式口径、维度和样式要求，不得擅自更改数值或编造不存在的指标。
-   - 全部使用自然中文业务语言表达，不得泄露技术字段名（如 fieldId、datasetId）到业务结论说明中，也不要在卡片中输出 fieldBindings。
+   - 完整保留原草稿中的阈值、比较方向、公式口径、维度和样式要求（含颜色、标签、加粗、字体/字号等呈现细节），不得擅自更改数值或编造不存在的指标。
+   - 全部严格使用自然简体中文业务语言表达（不得输出繁体中文），不得泄露技术字段名（如 fieldId、datasetId）到业务结论说明中，也不要在卡片中输出 fieldBindings。
 5. 字段核对（fieldNotes）：
    - 仅依据输入的 datasetFields 元数据进行只读核对：若规则提到的指标/维度在对应数据集字段字典中找不到合适字段，或枚举值明显不一致，或规则筛选条件已由接口 apiInputs 固有参数覆盖，则在 fieldNotes 中提醒业务人员。
    - 若某数据集标记 unavailable，则只按文本润色，不误报字段缺失。

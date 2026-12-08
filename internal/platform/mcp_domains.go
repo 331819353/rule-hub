@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,54 @@ import (
 
 	"rulehub/internal/engine"
 )
+
+const topicDesignStructureRequirement = "严格按照 topicDesign 规定的分块结构、标题、顺序与版式输出 sections，禁止擅自新增「关键推论与风险提示」「口径与数据局限」「行动建议」等设计思路未要求的板块；如存在非 complete 单元，请将简短限制融入涉及该单元的对应板块正文内。"
+
+type topicBoilerplateRule struct {
+	headingPattern *regexp.Regexp
+	designKeywords []string
+}
+
+var unrequestedTopicSectionRules = []topicBoilerplateRule{
+	{
+		headingPattern: regexp.MustCompile(`(?i)(?:口[径徑][与與].*局限|[数數][据據]局限|口[径徑][说說]明|口[径徑]提示|局限性?[说說]明|局限性?[与與]口[径徑]|局限性?[与與][边邊]界|完整度[说說]明|[数數][据據]完整度|[数數][据據][范範][围圍][与與]局限|[数數][据據]缺失[说說]明|口[径徑][与與][边邊]界|[边邊]界[与與]局限|[说說]明[与與]局限)`),
+		designKeywords: []string{"口径", "口徑", "局限", "完整度", "数据缺失", "數據缺失", "边界说明", "邊界說明", "数据说明", "數據說明"},
+	},
+	{
+		headingPattern: regexp.MustCompile(`(?i)(?:[关關][键鍵]推[论論]|核心推[论論]|推[论論][与與][风風][险險]|[风風][险險]提示|[风風][险險][预預]警|[风風][险險][与與]提示|[风風][险險][与與]建[议議]|[风風][险險][与與][关關]注|[潜潛]在[风風][险險]|主要[风風][险險])`),
+		designKeywords: []string{"推论", "推論", "风险", "風險", "预警", "預警", "隐患", "隱患", "警示"},
+	},
+	{
+		headingPattern: regexp.MustCompile(`(?i)(?:管理洞察[与與]行[动動]建[议議]|行[动動]建[议議]|[业業][务務]建[议議]|[后後][续續]建[议議]|管理建[议議]|改[进進]建[议議]|[优優]化建[议議]|[结結][论論][与與]建[议議])`),
+		designKeywords: []string{"建议", "建議", "举措", "舉措", "措施", "行动", "行動", "对策", "對策", "改进", "改進", "优化", "優化", "方案"},
+	},
+}
+
+func isUnrequestedTopicSection(heading, topicDesign string) bool {
+	if strings.TrimSpace(topicDesign) == "" {
+		return false
+	}
+	heading = strings.TrimSpace(heading)
+	if heading == "" {
+		return false
+	}
+	for _, rule := range unrequestedTopicSectionRules {
+		if !rule.headingPattern.MatchString(heading) {
+			continue
+		}
+		authorized := false
+		for _, kw := range rule.designKeywords {
+			if strings.Contains(topicDesign, kw) {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return true
+		}
+	}
+	return false
+}
 
 const mcpContextSampleRowLimit = 5
 
@@ -97,13 +146,14 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "提交结构化分析单元结论并进行行号范围与结构校验。校验通过后返回规范结论；未通过时返回具体错误以便修正后重新提交。",
+			Description: "提交结构化分析单元结论并进行行号范围与结构校验。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），请严格按 styleCards 落实样式规则并统一使用简体中文输出。校验通过后返回规范结论；未通过时返回具体错误以便修正后重新提交。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"title": body{"type": "string", "description": "结论标题"},
+					"title": body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
-						"type": "array",
+						"type":        "array",
+						"description": "结构化板块列表；items、columns 与 rows 单元格支持安全白名单行内 HTML（span/strong/em/u/s/mark 及 color/background-color/font-weight/font-style/font-size/font-family/text-decoration/class）",
 						"items": body{
 							"type": "object",
 							"properties": body{
@@ -303,15 +353,15 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 		errs = append(errs, "references 至少须包含 1 条指向真实数据行（1-based _row）的有效证据引用")
 	}
 	// Check for internal identifier leakage in title/headings/items.
-	if previewImplementationNote.MatchString(candidate.Title) {
-		errs = append(errs, "title 包含内部技术字段名，请使用自然中文业务表达")
+	if previewImplementationNote.MatchString(stripConclusionInlineHTML(candidate.Title)) {
+		errs = append(errs, "title 包含内部技术字段名，请使用自然简体中文业务表达")
 	}
 	for i, sec := range candidate.Sections {
-		if previewImplementationNote.MatchString(sec.Heading) {
+		if previewImplementationNote.MatchString(stripConclusionInlineHTML(sec.Heading)) {
 			errs = append(errs, fmt.Sprintf("sections[%d].heading 包含内部技术字段名", i))
 		}
 		for _, item := range sec.Items {
-			if previewImplementationNote.MatchString(item) {
+			if previewImplementationNote.MatchString(stripConclusionInlineHTML(item)) {
 				errs = append(errs, fmt.Sprintf("sections[%d].items 包含内部技术字段名", i))
 				break
 			}
@@ -408,13 +458,14 @@ func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_topic_conclusion",
-			Description: "提交主题级最终综合结论，并校验引用的单元/证据标识与样式路径。校验通过后返回规范结论；未通过时返回具体错误以便修正。",
+			Description: "提交主题级最终综合结论，并校验是否严格遵循主题设计思路（topicDesign）的分块结构、引用的单元/证据标识与样式路径。当 defaultDesign=false 时，sections 必须严格按 topicDesign 的分块与顺序组织，严禁擅自新增未要求的附加板块（如关键推论与风险提示、口径与数据局限等）。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。校验通过后返回规范结论；未通过时返回具体错误以便修正。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"title": body{"type": "string", "description": "主题结论标题"},
+					"title": body{"type": "string", "description": "简体中文主题结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
-						"type": "array",
+						"type":        "array",
+						"description": "严格按 topicDesign 规定的分块结构与顺序组织的板块列表；defaultDesign=false 时禁止擅自新增设计思路未要求的附加板块；items 与表格单元格支持安全白名单行内 HTML 样式",
 						"items": body{
 							"type": "object",
 							"properties": body{
@@ -459,19 +510,30 @@ func (h *analysisTopicMCPHandler) call(ctx context.Context, name string, rawArgs
 func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 	units := make([]body, 0, len(h.units))
 	for i, u := range h.units {
-		units = append(units, body{
+		entry := body{
 			"id":          fmt.Sprintf("u%d", i+1),
 			"sectionCode": u.SectionCode,
 			"title":       u.Unit,
-			"design":      truncateRunes(unitDesignOrDefault(u.design), 2000),
-		})
+		}
+		if design := truncateRunes(u.design, 2000); design != "" {
+			entry["design"] = design
+		}
+		if styleRules := unitStyleRules(u); len(styleRules) > 0 {
+			entry["styleRules"] = styleRules
+		}
+		units = append(units, entry)
 	}
-	return mcpToolOK(body{
+	isDefault := strings.TrimSpace(h.topicDesign) == ""
+	payload := body{
 		"title":         h.title,
 		"topicDesign":   topicDesignOrDefault(h.topicDesign),
-		"defaultDesign": strings.TrimSpace(h.topicDesign) == "",
+		"defaultDesign": isDefault,
 		"units":         units,
-	})
+	}
+	if !isDefault {
+		payload["structureRequirement"] = topicDesignStructureRequirement
+	}
+	return mcpToolOK(payload)
 }
 
 func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToolResult {
@@ -509,14 +571,28 @@ func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToo
 			"unit":        w.Unit,
 			"status":      w.Status,
 			"notes":       w.Notes,
-			"design":      w.Design,
+		}
+		if w.Design != "" {
+			item["design"] = w.Design
+		}
+		if len(w.StyleRules) > 0 {
+			item["styleRules"] = w.StyleRules
 		}
 		if w.Conclusion != nil {
 			item["conclusion"] = w.Conclusion
 		}
 		items = append(items, item)
 	}
-	return mcpToolOK(body{"units": items})
+	isDefault := strings.TrimSpace(h.topicDesign) == ""
+	payload := body{
+		"units":         items,
+		"topicDesign":   topicDesignOrDefault(h.topicDesign),
+		"defaultDesign": isDefault,
+	}
+	if !isDefault {
+		payload["structureRequirement"] = topicDesignStructureRequirement
+	}
+	return mcpToolOK(payload)
 }
 
 func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage) mcpToolResult {
@@ -549,6 +625,24 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 	}
 	if len(candidate.Sections) == 0 {
 		errs = append(errs, "sections 不能为空，至少需要 1 个有效内容板块")
+	}
+	if previewImplementationNote.MatchString(stripConclusionInlineHTML(candidate.Title)) {
+		errs = append(errs, "title 包含内部技术字段名，请使用自然简体中文业务表达")
+	}
+	for i, sec := range candidate.Sections {
+		plainHeading := stripConclusionInlineHTML(sec.Heading)
+		if isUnrequestedTopicSection(plainHeading, h.topicDesign) {
+			errs = append(errs, fmt.Sprintf("sections[%d]「%s」属于设计思路未要求的附加板块，请删除该板块并严格按 topicDesign 规定的板块结构与顺序输出（非完整单元的限制请简短融入对应板块正文内，不要另起板块）", i, strings.TrimSpace(plainHeading)))
+		}
+		if previewImplementationNote.MatchString(plainHeading) {
+			errs = append(errs, fmt.Sprintf("sections[%d].heading 包含内部技术字段名", i))
+		}
+		for _, item := range sec.Items {
+			if previewImplementationNote.MatchString(stripConclusionInlineHTML(item)) {
+				errs = append(errs, fmt.Sprintf("sections[%d].items 包含内部技术字段名", i))
+				break
+			}
+		}
 	}
 	validUnitIDs := map[string]bool{}
 	for i := 0; i < unitCount; i++ {

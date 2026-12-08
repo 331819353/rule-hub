@@ -231,10 +231,57 @@
 .unit-processed-conclusion { order: -1; grid-row: 1; }
 .report-critical { color: var(--danger-text); font-weight: 600; }
 .report-warning { color: var(--warning-text); font-weight: 600; }
-.report-info { color: var(--accent-text, var(--text)); }
+.report-info { color: var(--accent-text, var(--accent)); }
 .report-emphasis { font-weight: 700; }
 .report-below { color: var(--danger-text); font-weight: 600; }
 .report-met { color: var(--success-text); font-weight: 600; }
+.report-muted { color: var(--muted); }
+.report-badge,
+.report-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin-inline: 2px;
+  border-radius: var(--radius-pill);
+  font-size: 0.88em;
+  line-height: 1.45;
+  font-weight: 600;
+  vertical-align: baseline;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+.report-badge.report-critical,
+.report-tag.report-critical,
+.report-badge.report-below,
+.report-tag.report-below {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+}
+.report-badge.report-warning,
+.report-tag.report-warning {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border-color: var(--warning-line);
+}
+.report-badge.report-met,
+.report-tag.report-met {
+  color: var(--success-text);
+  background: var(--success-bg);
+  border-color: var(--success-line);
+}
+.report-badge.report-info,
+.report-tag.report-info {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.topic-conclusion-report mark {
+  background: var(--warning-bg);
+  color: inherit;
+  padding: 0 3px;
+  border-radius: 4px;
+}
 
 /* Published interface documentation */
 .shared-topic-api-document { width: 100%; margin-inline: auto; padding: var(--page-padding); }

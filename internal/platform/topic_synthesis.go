@@ -37,6 +37,11 @@ type topicUnitConclusion struct {
 	analysis *unitAnalysisJob
 }
 
+type topicSynthesisStyleRule struct {
+	Title       string `json:"title,omitempty"`
+	Instruction string `json:"instruction"`
+}
+
 // topicSynthesisUnit is the wire form exposed by analysis-topic MCP get_unit_conclusions.
 type topicSynthesisUnit struct {
 	ID         string                    `json:"id"`
@@ -44,13 +49,15 @@ type topicSynthesisUnit struct {
 	Status     string                    `json:"status"`
 	Notes      []string                  `json:"notes,omitempty"`
 	Design     string                    `json:"design,omitempty"`
+	StyleRules []topicSynthesisStyleRule `json:"styleRules,omitempty"`
 	Conclusion *topicSynthesisConclusion `json:"conclusion,omitempty"`
 }
 
 type topicSynthesisConclusion struct {
-	Title    string                   `json:"title"`
-	Sections []topicConclusionBlock   `json:"sections"`
-	Evidence []topicSynthesisEvidence `json:"evidence,omitempty"`
+	Title      string                      `json:"title"`
+	Sections   []topicConclusionBlock      `json:"sections"`
+	StyledText map[string][]conclusionPart `json:"styledText,omitempty"`
+	Evidence   []topicSynthesisEvidence    `json:"evidence,omitempty"`
 }
 
 type topicSynthesisEvidence struct {
@@ -196,6 +203,41 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	return report, nil
 }
 
+func unitStyleRules(unit topicUnitConclusion) []topicSynthesisStyleRule {
+	if unit.analysis == nil {
+		return nil
+	}
+	if unit.analysis.optimization != nil && len(unit.analysis.optimization.StyleCards) > 0 {
+		out := make([]topicSynthesisStyleRule, 0, len(unit.analysis.optimization.StyleCards))
+		for _, card := range unit.analysis.optimization.StyleCards {
+			if strings.TrimSpace(card.Instruction) == "" {
+				continue
+			}
+			out = append(out, topicSynthesisStyleRule{
+				Title:       strings.TrimSpace(card.Title),
+				Instruction: strings.TrimSpace(card.Instruction),
+			})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if len(unit.analysis.style) == 0 {
+		return nil
+	}
+	out := make([]topicSynthesisStyleRule, 0, len(unit.analysis.style))
+	for _, rule := range unit.analysis.style {
+		if !rule.Enabled || strings.TrimSpace(rule.Instruction) == "" {
+			continue
+		}
+		out = append(out, topicSynthesisStyleRule{
+			Title:       strings.TrimSpace(rule.Name),
+			Instruction: strings.TrimSpace(rule.Instruction),
+		})
+	}
+	return out
+}
+
 // topicSynthesisRequest assigns stable ids to units ("u1") and their evidence
 // ("u1.e1") and returns the evidence index used to resolve the writer's citations.
 func topicSynthesisRequest(units []topicUnitConclusion) ([]topicSynthesisUnit, map[string]topicConclusionEvidence) {
@@ -203,9 +245,20 @@ func topicSynthesisRequest(units []topicUnitConclusion) ([]topicSynthesisUnit, m
 	evidence := map[string]topicConclusionEvidence{}
 	for i, unit := range units {
 		id := fmt.Sprintf("u%d", i+1)
-		item := topicSynthesisUnit{ID: id, Unit: unit.Unit, Status: unit.Status, Notes: unit.Notes, Design: truncateRunes(unitDesignOrDefault(unit.design), 2000)}
+		item := topicSynthesisUnit{
+			ID:         id,
+			Unit:       unit.Unit,
+			Status:     unit.Status,
+			Notes:      unit.Notes,
+			Design:     truncateRunes(unit.design, 2000),
+			StyleRules: unitStyleRules(unit),
+		}
 		if unit.Report != nil {
-			conclusion := &topicSynthesisConclusion{Title: unit.Report.Title, Sections: unit.Report.Sections}
+			conclusion := &topicSynthesisConclusion{
+				Title:      unit.Report.Title,
+				Sections:   unit.Report.Sections,
+				StyledText: unit.Report.StyledText,
+			}
 			for j, e := range unit.Report.Evidence {
 				if j >= maxSynthesisEvidencePerUnit {
 					break
@@ -234,52 +287,68 @@ func truncateRunes(text string, limit int) string {
 }
 
 func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvidence, units int) (*topicConclusionReport, error) {
-	title := strings.TrimSpace(c.Title)
-	if title == "" {
+	title := sanitizeAndClipConclusionText(c.Title, 400)
+	if strings.TrimSpace(stripConclusionInlineHTML(title)) == "" {
 		return nil, invalidPiOutput()
 	}
-	title = clipBytes(title, 400)
 	report := &topicConclusionReport{Method: "unit-conclusions", Title: title}
 	texts := map[string]string{"/title": title}
 	for _, block := range c.Sections {
 		if len(report.Sections) >= 10 {
 			break
 		}
-		block.Heading = strings.TrimSpace(block.Heading)
-		if block.Heading == "" {
+		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)
+		if strings.TrimSpace(stripConclusionInlineHTML(block.Heading)) == "" {
 			continue
 		}
 		path := fmt.Sprintf("/sections/%d", len(report.Sections))
 		switch block.Layout {
 		case "table":
-			if len(block.Columns) == 0 || len(block.Rows) == 0 {
+			columns := nonBlankStyled(block.Columns, 12)
+			if len(columns) == 0 || len(block.Rows) == 0 {
 				continue
 			}
-			for j, row := range block.Rows {
-				fitted := make([]string, len(block.Columns))
+			var rows [][]string
+			for _, row := range block.Rows {
+				if len(rows) >= 60 {
+					break
+				}
+				fitted := make([]string, len(columns))
+				filled := false
 				for k := range fitted {
 					fitted[k] = "—"
-					if k < len(row) && strings.TrimSpace(row[k]) != "" {
-						fitted[k] = row[k]
+					if k < len(row) {
+						cell := sanitizeAndClipConclusionText(row[k], 8000)
+						if strings.TrimSpace(stripConclusionInlineHTML(cell)) != "" {
+							fitted[k], filled = cell, true
+						}
 					}
 				}
-				block.Rows[j], row = fitted, fitted
+				if filled {
+					rows = append(rows, fitted)
+				}
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			block.Columns, block.Rows, block.Items = columns, rows, nil
+			for j, label := range columns {
+				texts[fmt.Sprintf("%s/columns/%d", path, j)] = label
+			}
+			for j, row := range rows {
 				for k, cell := range row {
 					texts[fmt.Sprintf("%s/rows/%d/%d", path, j, k)] = cell
 				}
 			}
-			for j, label := range block.Columns {
-				texts[fmt.Sprintf("%s/columns/%d", path, j)] = label
-			}
-			block.Items = nil
 		case "paragraphs", "bullets":
-			if len(block.Items) == 0 {
+			items := nonBlankStyled(block.Items, 24)
+			if len(items) == 0 {
 				continue
 			}
-			for j, item := range block.Items {
+			block.Items, block.Columns, block.Rows = items, nil, nil
+			for j, item := range items {
 				texts[fmt.Sprintf("%s/items/%d", path, j)] = item
 			}
-			block.Columns, block.Rows = nil, nil
 		default:
 			continue
 		}

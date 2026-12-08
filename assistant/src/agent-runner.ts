@@ -555,12 +555,17 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   }
 
   const feedbackSuffix = feedback?.trim() ? `\n\n平台对上次运行的补充反馈：${feedback.trim()}` : ''
+  const topicStructureConstraint = skill === 'analysis-topic'
+    ? '\n- 当 get_topic_context 返回 defaultDesign=false 时，sections 的板块划分、标题、顺序与版式必须严格遵循 topicDesign，严禁擅自新增「关键推论与风险提示」「口径与数据局限」「行动建议」等设计思路未要求的附加板块；非完整单元的限制仅简短融入涉及该单元的对应板块内。'
+    : ''
   const systemPrompt = `${loadedInstructions}
 
 运行约束：
 - 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 ${submitToolName} 并通过平台校验。
 - 读取/查询类工具可按需多次或同轮组合调用；提交类工具 ${submitToolName} 每轮仅调用一次。
-- 若 ${submitToolName} 返回校验错误，请根据反馈逐项核查并重新提交，不要仅用纯文本结束。${feedbackSuffix}`
+- 若 ${submitToolName} 返回校验错误，请根据反馈逐项核查并重新提交，不要仅用纯文本结束。
+- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。
+- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class="badge critical">高危</span>、<span style="color:#d93025;font-weight:bold">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。${topicStructureConstraint}${feedbackSuffix}`
 
   const agent = new Agent({
     sessionId,
@@ -650,7 +655,9 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     mode: task.mode ?? 'preview',
     notes: Array.isArray(task.notes) ? task.notes : [],
   }
-  const initialPrompt = `请执行本次「${skillLabels[skill]}」任务，先调用 ${contextToolName} 读取完整上下文，完成分析后通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
+  const initialPrompt = skill === 'analysis-topic'
+    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 topicDesign，再获取各单元结论，严格按照 topicDesign 规定的分块与结构完成综合后通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增设计思路未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
+    : `请执行本次「${skillLabels[skill]}」任务，先调用 ${contextToolName} 读取完整上下文，完成分析后通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
 
   try {
     await agent.prompt(initialPrompt)

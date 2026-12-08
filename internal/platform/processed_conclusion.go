@@ -40,31 +40,30 @@ type processedReportCandidate struct {
 }
 
 func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
-	title := strings.TrimSpace(w.Title)
+	title := sanitizeAndClipConclusionText(w.Title, 400)
 	if !slices.ContainsFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }) {
 		return nil, nil
 	}
-	if title != "" && len(w.Sections) == 0 && len(w.References) == 0 {
+	if strings.TrimSpace(stripConclusionInlineHTML(title)) != "" && len(w.Sections) == 0 && len(w.References) == 0 {
 		return nil, emptyReport()
 	}
-	if title == "" {
+	if strings.TrimSpace(stripConclusionInlineHTML(title)) == "" {
 		return nil, invalidPiOutput()
 	}
-	report := &topicConclusionReport{Method: "unit-analysis", Title: clipBytes(title, 400)}
+	report := &topicConclusionReport{Method: "unit-analysis", Title: title}
 	texts := map[string]string{"/title": report.Title}
 	for _, block := range w.Sections {
 		if len(report.Sections) >= 10 {
 			break
 		}
-		block.Heading = strings.TrimSpace(block.Heading)
-		if block.Heading == "" {
+		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)
+		if strings.TrimSpace(stripConclusionInlineHTML(block.Heading)) == "" {
 			continue
 		}
-		block.Heading = clipBytes(block.Heading, 8000)
 		path := fmt.Sprintf("/sections/%d", len(report.Sections))
 		switch block.Layout {
 		case "table":
-			columns := nonBlank(block.Columns, 12)
+			columns := nonBlankStyled(block.Columns, 12)
 			if len(columns) == 0 {
 				continue
 			}
@@ -77,8 +76,11 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 				filled := false
 				for k := range columns {
 					fitted[k] = "—"
-					if k < len(row) && strings.TrimSpace(row[k]) != "" {
-						fitted[k], filled = clipBytes(row[k], 8000), true
+					if k < len(row) {
+						cell := sanitizeAndClipConclusionText(row[k], 8000)
+						if strings.TrimSpace(stripConclusionInlineHTML(cell)) != "" {
+							fitted[k], filled = cell, true
+						}
 					}
 				}
 				if filled {
@@ -98,7 +100,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 				}
 			}
 		default:
-			items := nonBlank(block.Items, 24)
+			items := nonBlankStyled(block.Items, 24)
 			if len(items) == 0 {
 				continue
 			}
@@ -161,6 +163,20 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 
 func emptyReport() *problem {
 	return issue(502, "PI_EMPTY_RESULT", "分析模型未产出结论内容（没有板块、要点或引用行）", "")
+}
+
+func nonBlankStyled(values []string, limit int) []string {
+	var out []string
+	for _, v := range values {
+		if len(out) == limit {
+			break
+		}
+		clean := sanitizeAndClipConclusionText(v, 8000)
+		if strings.TrimSpace(stripConclusionInlineHTML(clean)) != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
 }
 
 func nonBlank(values []string, limit int) []string {
