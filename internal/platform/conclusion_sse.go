@@ -161,250 +161,52 @@ func conclusionStatusSinkFromContext(ctx context.Context) conclusionStatusSink {
 	return sink
 }
 
-type conclusionStreamDelta struct {
-	Type        string `json:"type"`
-	Delta       string `json:"delta,omitempty"`
-	Index       *int   `json:"index,omitempty"`
-	ItemIndex   *int   `json:"itemIndex,omitempty"`
-	ColumnIndex *int   `json:"columnIndex,omitempty"`
-	RowIndex    *int   `json:"rowIndex,omitempty"`
-	Layout      string `json:"layout,omitempty"`
+// conclusionRelay forwards the Pi agent's own SSE events to the conclusion
+// API caller without re-encoding them. The platform does not sanitize, merge
+// or rewrite the agent's delta/reset/conclusion/done/error events; it only
+// writes each complete event block to the caller as it arrives.
+type conclusionRelay interface {
+	// RelayEvent writes one complete SSE event block (including its trailing
+	// blank line) to the caller. "done" and "error" end the response.
+	RelayEvent(event string, block []byte) error
+	// Relayed reports whether any agent event already reached the caller, after
+	// which the platform can no longer retry the agent transparently.
+	Relayed() bool
 }
 
-type conclusionDeltaSink interface {
-	SendDelta(delta conclusionStreamDelta) error
-	SendReset(reason string) error
-}
+type conclusionRelayKey struct{}
 
-type conclusionDeltaSinkKey struct{}
-
-func withConclusionDeltaSink(ctx context.Context, sink conclusionDeltaSink) context.Context {
-	if sink == nil {
+// withConclusionRelay routes the Pi agent's SSE output for this run straight
+// to the given caller stream.
+func withConclusionRelay(ctx context.Context, relay conclusionRelay) context.Context {
+	if relay == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, conclusionDeltaSinkKey{}, sink)
+	return context.WithValue(ctx, conclusionRelayKey{}, relay)
 }
 
-func withoutConclusionDeltaSink(ctx context.Context) context.Context {
-	return context.WithValue(ctx, conclusionDeltaSinkKey{}, nil)
+// withoutConclusionRelay keeps nested agent runs (unit conclusions gathered by
+// a topic synthesis) from writing into the caller stream.
+func withoutConclusionRelay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, conclusionRelayKey{}, nil)
 }
 
-func conclusionDeltaSinkFromContext(ctx context.Context) conclusionDeltaSink {
+// conclusionRelayFromContext returns the caller stream for this run, if any.
+func conclusionRelayFromContext(ctx context.Context) conclusionRelay {
 	if ctx == nil {
 		return nil
 	}
-	sink, _ := ctx.Value(conclusionDeltaSinkKey{}).(conclusionDeltaSink)
-	return sink
-}
-
-// streamingHTMLSanitizer buffers partial inline HTML tags across token chunks
-// and enforces the same tag/class/style allowlist as sanitizeConclusionInlineHTML,
-// so streaming deltas never flash raw half-tags or emit unsafe HTML.
-type streamingHTMLSanitizer struct {
-	pending     string
-	stack       []string
-	discardTag  string
-	discardNest int
-}
-
-const maxPendingHTMLTagBytes = 512
-
-func newStreamingHTMLSanitizer() *streamingHTMLSanitizer {
-	return &streamingHTMLSanitizer{}
-}
-
-func (s *streamingHTMLSanitizer) Push(chunk string) string {
-	if chunk == "" {
-		return ""
-	}
-	s.pending += chunk
-	var out strings.Builder
-	i, n := 0, len(s.pending)
-	for i < n {
-		if s.pending[i] != '<' {
-			next := strings.IndexByte(s.pending[i:], '<')
-			var seg string
-			if next == -1 {
-				seg = s.pending[i:]
-				i = n
-			} else {
-				seg = s.pending[i : i+next]
-				i += next
-			}
-			if s.discardTag == "" {
-				out.WriteString(seg)
-			}
-			continue
-		}
-
-		// Need at least 1 character after '<' to distinguish literal "< 80%" from a tag.
-		if i+1 == n {
-			break
-		}
-
-		// HTML comment: <!-- ... -->
-		if s.pending[i+1] == '!' {
-			if n-i < 4 {
-				if strings.HasPrefix("<!--", s.pending[i:]) {
-					break
-				}
-			} else if strings.HasPrefix(s.pending[i:], "<!--") {
-				end := strings.Index(s.pending[i+4:], "-->")
-				if end == -1 {
-					if n-i < maxPendingHTMLTagBytes {
-						break
-					}
-					i = n
-					break
-				}
-				i = i + 4 + end + 3
-				continue
-			}
-		}
-
-		nextChar := s.pending[i+1]
-		if !isASCIILetter(nextChar) && nextChar != '/' {
-			// Literal comparison like "< 90%" or "<90%".
-			if s.discardTag == "" {
-				out.WriteByte('<')
-			}
-			i++
-			continue
-		}
-
-		end := findTagEnd(s.pending, i+1)
-		if end == -1 {
-			if n-i < maxPendingHTMLTagBytes {
-				break
-			}
-			// Excessively long unclosed '<': treat '<' as literal and advance.
-			if s.discardTag == "" {
-				out.WriteByte('<')
-			}
-			i++
-			continue
-		}
-
-		s.processTag(&out, s.pending[i+1:end])
-		i = end + 1
-	}
-	s.pending = s.pending[i:]
-	return out.String()
-}
-
-func (s *streamingHTMLSanitizer) processTag(out *strings.Builder, inner string) {
-	pos := 0
-	closing := false
-	if pos < len(inner) && inner[pos] == '/' {
-		closing = true
-		pos++
-	}
-	nameStart := pos
-	for pos < len(inner) && isTagNameChar(inner[pos]) {
-		pos++
-	}
-	rawName := strings.ToLower(inner[nameStart:pos])
-	if rawName == "" {
-		return
-	}
-
-	if s.discardTag != "" {
-		if rawName == s.discardTag {
-			if closing {
-				s.discardNest--
-				if s.discardNest <= 0 {
-					s.discardTag = ""
-					s.discardNest = 0
-				}
-			} else {
-				s.discardNest++
-			}
-		}
-		return
-	}
-
-	if !closing && dangerousHTMLBlockTags[rawName] {
-		s.discardTag = rawName
-		s.discardNest = 1
-		return
-	}
-
-	tag, allowed := canonicalConclusionTag(rawName)
-	if !allowed {
-		return
-	}
-
-	if closing {
-		for k := len(s.stack) - 1; k >= 0; k-- {
-			if s.stack[k] == tag {
-				for m := len(s.stack) - 1; m >= k; m-- {
-					out.WriteString("</")
-					out.WriteString(s.stack[m])
-					out.WriteByte('>')
-				}
-				s.stack = s.stack[:k]
-				return
-			}
-		}
-		return
-	}
-
-	if len(s.stack) >= maxConclusionHTMLDepth {
-		return
-	}
-	attrRaw := strings.TrimSpace(inner[pos:])
-	selfClosing := strings.HasSuffix(attrRaw, "/")
-	attrs := parseTagAttributes(attrRaw)
-	out.WriteByte('<')
-	out.WriteString(tag)
-	if cls := sanitizeConclusionClasses(attrs["class"]); cls != "" {
-		out.WriteString(` class="`)
-		out.WriteString(cls)
-		out.WriteByte('"')
-	}
-	if style := sanitizeConclusionStyle(attrs["style"]); style != "" {
-		out.WriteString(` style="`)
-		out.WriteString(style)
-		out.WriteByte('"')
-	}
-	out.WriteByte('>')
-	if selfClosing {
-		out.WriteString("</")
-		out.WriteString(tag)
-		out.WriteByte('>')
-		return
-	}
-	s.stack = append(s.stack, tag)
-}
-
-func (s *streamingHTMLSanitizer) Flush() string {
-	var out strings.Builder
-	if s.discardTag == "" && s.pending == "<" {
-		out.WriteByte('<')
-	}
-	s.pending = ""
-	for k := len(s.stack) - 1; k >= 0; k-- {
-		out.WriteString("</")
-		out.WriteString(s.stack[k])
-		out.WriteByte('>')
-	}
-	s.stack = nil
-	s.discardTag = ""
-	s.discardNest = 0
-	return out.String()
+	relay, _ := ctx.Value(conclusionRelayKey{}).(conclusionRelay)
+	return relay
 }
 
 type conclusionSSEStream struct {
-	mu              sync.Mutex
-	w               http.ResponseWriter
-	started         bool
-	closed          bool
-	stopHB          func()
-	streamedDeltas  bool
-	writingNotified bool
-	activeField     string
-	activeMeta      conclusionStreamDelta
-	htmlSanitizer   *streamingHTMLSanitizer
+	mu      sync.Mutex
+	w       http.ResponseWriter
+	started bool
+	closed  bool
+	stopHB  func()
+	relayed bool
 }
 
 func newConclusionSSEStream(w http.ResponseWriter) *conclusionSSEStream {
@@ -502,52 +304,6 @@ func (st *conclusionSSEStream) sendEventLocked(event string, data any) error {
 	return nil
 }
 
-func deltaFieldKey(delta conclusionStreamDelta) (string, bool) {
-	switch delta.Type {
-	case "title":
-		return "title", true
-	case "section_heading":
-		if delta.Index == nil || *delta.Index < 0 {
-			return "", false
-		}
-		return fmt.Sprintf("heading:%d", *delta.Index), true
-	case "section_item":
-		if delta.Index == nil || *delta.Index < 0 || delta.ItemIndex == nil || *delta.ItemIndex < 0 {
-			return "", false
-		}
-		return fmt.Sprintf("item:%d:%d", *delta.Index, *delta.ItemIndex), true
-	case "section_column":
-		if delta.Index == nil || *delta.Index < 0 || delta.ColumnIndex == nil || *delta.ColumnIndex < 0 {
-			return "", false
-		}
-		return fmt.Sprintf("col:%d:%d", *delta.Index, *delta.ColumnIndex), true
-	case "section_cell":
-		if delta.Index == nil || *delta.Index < 0 || delta.RowIndex == nil || *delta.RowIndex < 0 || delta.ColumnIndex == nil || *delta.ColumnIndex < 0 {
-			return "", false
-		}
-		return fmt.Sprintf("cell:%d:%d:%d", *delta.Index, *delta.RowIndex, *delta.ColumnIndex), true
-	default:
-		return "", false
-	}
-}
-
-func (st *conclusionSSEStream) flushActiveDeltaLocked() error {
-	if st.htmlSanitizer == nil {
-		return nil
-	}
-	tail := st.htmlSanitizer.Flush()
-	st.htmlSanitizer = nil
-	meta := st.activeMeta
-	st.activeField = ""
-	st.activeMeta = conclusionStreamDelta{}
-	if tail == "" {
-		return nil
-	}
-	meta.Delta = tail
-	st.streamedDeltas = true
-	return st.sendEventLocked("delta", meta)
-}
-
 func (st *conclusionSSEStream) SendStatus(status conclusionStatus) error {
 	if strings.TrimSpace(status.Stage) == "" || strings.TrimSpace(status.Message) == "" {
 		return nil
@@ -568,103 +324,41 @@ func (st *conclusionSSEStream) SendStatus(status conclusionStatus) error {
 	return st.sendEventLocked("status", payload)
 }
 
-func (st *conclusionSSEStream) notifyWritingLocked() error {
-	if st.writingNotified {
-		return nil
-	}
-	st.writingNotified = true
-	return st.sendEventLocked("status", body{
-		"stage":   "writing",
-		"message": "正在撰写最终结论…",
-	})
-}
-
-func (st *conclusionSSEStream) SendDelta(delta conclusionStreamDelta) error {
+// RelayEvent writes one Pi SSE event block to the caller unchanged and flushes
+// it. A terminal "done" or "error" event closes the stream so later platform
+// writes (heartbeats, finishConclusion, finishError) become no-ops.
+func (st *conclusionSSEStream) RelayEvent(event string, block []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
 		return nil
 	}
-	if delta.Type == "section_layout" {
-		if delta.Index == nil || *delta.Index < 0 {
-			return nil
-		}
-		switch delta.Layout {
-		case "paragraphs", "bullets", "table":
-		default:
-			return nil
-		}
-		if err := st.notifyWritingLocked(); err != nil {
-			return err
-		}
-		if err := st.flushActiveDeltaLocked(); err != nil {
-			return err
-		}
-		st.streamedDeltas = true
-		return st.sendEventLocked("delta", conclusionStreamDelta{
-			Type:   "section_layout",
-			Index:  delta.Index,
-			Layout: delta.Layout,
-		})
-	}
-
-	fieldKey, ok := deltaFieldKey(delta)
-	if !ok || delta.Delta == "" {
-		return nil
-	}
-	if err := st.notifyWritingLocked(); err != nil {
+	if _, err := st.w.Write(block); err != nil {
 		return err
 	}
-	if fieldKey != st.activeField {
-		if err := st.flushActiveDeltaLocked(); err != nil {
-			return err
-		}
-		st.activeField = fieldKey
-		st.activeMeta = delta
-		st.activeMeta.Delta = ""
-		st.htmlSanitizer = newStreamingHTMLSanitizer()
+	_ = http.NewResponseController(st.w).Flush()
+	st.relayed = true
+	if event == "done" || event == "error" {
+		st.closed = true
 	}
-	clean := st.htmlSanitizer.Push(delta.Delta)
-	if clean == "" {
-		return nil
-	}
-	out := st.activeMeta
-	out.Delta = clean
-	st.streamedDeltas = true
-	return st.sendEventLocked("delta", out)
+	return nil
 }
 
-func (st *conclusionSSEStream) SendReset(reason string) error {
+// Relayed reports whether any Pi event has been written to the caller.
+func (st *conclusionSSEStream) Relayed() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.activeField = ""
-	st.activeMeta = conclusionStreamDelta{}
-	st.htmlSanitizer = nil
-	st.writingNotified = false
-	if st.closed || !st.streamedDeltas {
-		return nil
-	}
-	st.streamedDeltas = false
-	if reason == "" {
-		reason = "retry"
-	}
-	if err := st.sendEventLocked("reset", body{"reason": reason}); err != nil {
-		return err
-	}
-	return st.sendEventLocked("status", body{
-		"stage":   "retrying",
-		"message": "结论校验未通过，正在重新生成…",
-	})
+	return st.relayed
 }
 
 func (st *conclusionSSEStream) finishConclusion(c conclusionPayload) error {
 	st.stopHeartbeat()
 	st.mu.Lock()
-	if err := st.flushActiveDeltaLocked(); err != nil {
-		st.mu.Unlock()
-		return err
-	}
+	closed := st.closed
 	st.mu.Unlock()
+	if closed {
+		return nil
+	}
 	normalized := conclusionPayloadFromReport(&topicConclusionReport{
 		Title:    c.Title,
 		Sections: c.Sections,
@@ -698,11 +392,6 @@ func (st *conclusionSSEStream) finishConclusion(c conclusionPayload) error {
 
 func (st *conclusionSSEStream) finishError(err error) {
 	st.stopHeartbeat()
-	st.mu.Lock()
-	st.activeField = ""
-	st.activeMeta = conclusionStreamDelta{}
-	st.htmlSanitizer = nil
-	st.mu.Unlock()
 	p := asProblem(err)
 	_ = st.sendEvent("error", body{"code": p.Code, "message": p.Message})
 	st.mu.Lock()

@@ -502,6 +502,7 @@ X-CSRF-Token: <session-token>
     - 过程事件：`{"type":"data","data":{"stage":"planning|executing|validating|repairing|reviewing|retrying","message":"...","modelAttempt":1}}`
     - 完成事件：`{"type":"complete","data":{...canonical conclusion...}}`
     - 错误事件：`{"type":"error","status":502,"error":"model_run_failed","reason":"timeout|turn_limit|model_stopped|incomplete|validation_limit"}`
+  - `Accept: text/event-stream`（对外结论接口专用）：Pi 直接输出对外 SSE 结论契约（`status` → `delta`/`reset` → `conclusion` → `done`，失败时 `error {code,message}`），Go 不做清洗、合并或重编码，按事件块原样转发给调用方，仅从 `conclusion` 事件还原结论用于执行记录与当日缓存。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
 - 统一错误码：`unauthorized`、`invalid_input`、`model_not_configured`、`model_provider_rejected`、`model_output_invalid`、`model_run_failed`。
 
 ### 2. Go 双域 MCP Server（JSON-RPC 2.0 over HTTP）
@@ -512,10 +513,10 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 | --- | --- | --- |
 | `POST /internal/v1/mcp/rule-config` | `get_unit_context` | 返回单元 `title`、`designMarkdown`、`polishedRules`（`summary`、`logicCards`、`styleCards`、`fieldNotes`）及各授权数据集元数据（`id`、`datasetId`、`name`、`rowCount`、`partial`、`columns`、有界 `sampleRows`） |
 | `POST /internal/v1/mcp/rule-config` | `query_dataset` | 在 Go 内对授权数据集执行确定性筛选、分组（`groupBy`）、指标聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）或采样，明细行带 1-based `_row` 行号 |
-| `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 校验 `{ title, sections, references: [{ dataset, row }], tones? }` 的行号边界与数字溯源。通过返回 `{ accepted: true, conclusion }`（`isError: false`）；失败返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
+| `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收 `{ title, sections, references?: [{ dataset, row }], tones? }`，不做业务校验（不校验设计板块对齐、照抄设计思路、内部字段名、引用有效性），仅做结构规范化：无效引用直接忽略。返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
 | `POST /internal/v1/mcp/analysis-topic` | `get_topic_context` | 返回主题 `title`、`topicDesign` 与有序单元列表 `[{ id, sectionCode, title, design }]` |
 | `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusions` | 并发查当日 Redis 缓存或调度全局 Pi Agent（`rule-configuration`）生成各单元结论，返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，不暴露原始明细行 |
-| `POST /internal/v1/mcp/analysis-topic` | `submit_topic_conclusion` | 校验 `{ title, sections, references: [string], tones? }` 的单元与证据 ID 引用及样式路径。通过返回 `{ accepted: true, conclusion }`（`isError: false`）；失败返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
+| `POST /internal/v1/mcp/analysis-topic` | `submit_topic_conclusion` | 接收 `{ title, sections, references?: [string], tones? }`，不做业务校验（不要求先调用 `get_unit_conclusions`，不校验设计板块对齐、照抄、内部字段名或引用 ID），无效引用直接忽略，仅做结构规范化。返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
 
 ## 对外结论服务接口与 Agent 主题订阅
 
@@ -577,7 +578,7 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 #### SSE 结论事件格式（`text/event-stream`）
 
-前置数据准备与模块分析期间（缓存未命中）服务端按需发送 SSE 注释心跳 `: keep-alive\n\n` 与脱敏进度提示 `event: status`（仅包含阶段标识 `stage`、中文提示 `message` 及可选 `completed`/`total`，绝不泄露表名、原始明细、SQL 或内部 Agent 思考）；进入最终结论撰写后逐 token 实时推送 `event: delta`（若单次提交未通过平台校验触发重写，会推送 `event: reset` 通知调用方清空重绘）；校验完成后依次推送规范化的 `event: conclusion` 与 `event: done`（命中当日缓存时直接推送 `event: conclusion` 与 `event: done`）：
+前置数据准备与模块分析期间（缓存未命中）服务端按需发送 SSE 注释心跳 `: keep-alive\n\n` 与脱敏进度提示 `event: status`（仅包含阶段标识 `stage`、中文提示 `message` 及可选 `completed`/`total`，绝不泄露表名、原始明细、SQL 或内部 Agent 思考）；进入最终结论撰写后，Pi Agent 输出的 `event: status`（`writing`）、`event: delta`、`event: reset`（模型重新提交时通知调用方清空重绘）、`event: conclusion`、`event: done` 与运行时 `event: error` 由平台**原样直通**给调用方，平台不对增量做 HTML 清洗或合并，也不在结论送出前复查权限（复查改在送出后进行，失败时仅不记录执行、不写缓存）。增量中的行内 HTML 未经清洗，调用方渲染前须自行按白名单处理。命中当日缓存时由平台直接推送 `event: conclusion` 与 `event: done`：
 
 ```text
 event: status

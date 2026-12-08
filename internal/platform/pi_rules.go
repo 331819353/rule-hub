@@ -50,9 +50,7 @@ func requestDeadline(rq *request, budget time.Duration) context.CancelFunc {
 }
 
 const (
-	piFeedbackHeader       = "X-RuleHub-Pi-Feedback"
-	piStreamDeltasHeader   = "X-RuleHub-Pi-Stream-Deltas"
-	piStreamActivityHeader = "X-RuleHub-Pi-Stream-Activity"
+	piFeedbackHeader = "X-RuleHub-Pi-Feedback"
 )
 
 type piRequestIDKey struct{}
@@ -120,15 +118,19 @@ func (client *piAgentClient) runSkill(ctx context.Context, reqBody unifiedAgentR
 			}
 		}
 	}
-	deltas := conclusionDeltaSinkFromContext(ctx)
-	return client.runSkillWithStreams(ctx, reqBody, output, activity, deltas, checks...)
+	relay := conclusionRelayFromContext(ctx)
+	return client.runSkillWithStreams(ctx, reqBody, output, activity, relay, checks...)
 }
 
 func (client *piAgentClient) runSkillWithActivity(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, checks ...func() error) error {
 	return client.runSkillWithStreams(ctx, reqBody, output, activity, nil, checks...)
 }
 
-func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, deltas conclusionDeltaSink, checks ...func() error) error {
+// runSkillWithStreams runs one skill with up to two attempts. When relay is set,
+// Pi answers in SSE and its events go straight to the conclusion caller; once
+// any event has been relayed the run is no longer retried, because the caller
+// already holds that attempt's output.
+func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, relay conclusionRelay, checks ...func() error) error {
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
@@ -143,11 +145,6 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 	feedback, _ := ctx.Value(piRetryFeedbackKey{}).(string)
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
-			if deltas != nil {
-				if err := deltas.SendReset("retry"); err != nil {
-					return err
-				}
-			}
 			if activity != nil {
 				if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
 					return err
@@ -156,7 +153,7 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 		}
 		started := time.Now()
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
-		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity), deltas)
+		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity), relay)
 		cancelAttempt()
 		if timing != nil {
 			timing.recordPi(reqBody.Skill, time.Since(started))
@@ -177,7 +174,7 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 			slog.WarnContext(ctx, "unified pi agent attempt failed", "request_id", requestID, "skill", reqBody.Skill,
 				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
-		if attempt == attempts || !retryablePiFailure(err) || !waitPiRetry(ctx, budget/2) {
+		if attempt == attempts || !retryablePiFailure(err) || (relay != nil && relay.Relayed()) || !waitPiRetry(ctx, budget/2) {
 			break
 		}
 		feedback = validationFeedback
@@ -266,21 +263,20 @@ func piTransportFailure(err error) error {
 	return issue(503, "PI_UNAVAILABLE", "分析结果暂不可用", "")
 }
 
-func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error, deltas conclusionDeltaSink) error {
+// runOnce performs one Pi request. With a relay, Pi is asked for an SSE
+// conclusion stream that is forwarded verbatim; otherwise activity uses NDJSON
+// and the plain result is JSON.
+func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error, relay conclusionRelay) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+"/internal/v1/agent/run", bytes.NewReader(encoded))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	streaming := activity != nil || deltas != nil
-	if streaming {
+	streaming := activity != nil
+	if relay != nil {
+		req.Header.Set("Accept", sseContentType)
+	} else if streaming {
 		req.Header.Set("Accept", previewStreamType)
-		if deltas != nil {
-			req.Header.Set(piStreamDeltasHeader, "1")
-		}
-		if activity == nil {
-			req.Header.Set(piStreamActivityHeader, "0")
-		}
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
@@ -303,8 +299,13 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback st
 	}
 	var result []byte
 	format, _, _ := strings.Cut(response.Header.Get("Content-Type"), ";")
-	if streaming && strings.TrimSpace(format) == previewStreamType {
-		result, err = readPiStream(response.Body, activity, deltas)
+	if relay != nil && strings.TrimSpace(format) == sseContentType {
+		result, err = relayPiSSE(response.Body, relay)
+		if err != nil {
+			return err
+		}
+	} else if streaming && strings.TrimSpace(format) == previewStreamType {
+		result, err = readPiStream(response.Body, activity)
 		if err != nil {
 			return err
 		}

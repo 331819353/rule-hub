@@ -172,7 +172,7 @@ function formatRejectionFeedback(payload: unknown, fallbackText: string): string
     }
     if (parts.length) return parts.join('：')
   }
-  return fallbackText.trim() || '提交的结论未通过平台校验，请核对后重新提交。'
+  return fallbackText.trim() || '提交的结论没有可输出的内容，请补全后重新提交。'
 }
 
 export type SubmitExtraction =
@@ -377,7 +377,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         const effectiveSignal = toolSignal ? AbortSignal.any([runSignal, toolSignal]) : runSignal
         if (isSubmit) {
           submissions++
-          log(`第 ${submissions} 次提交「${label}」，平台校验中。`, undefined, 'validating')
+          log(`第 ${submissions} 次提交「${label}」。`, undefined, 'validating')
         }
         let result: McpToolCallResult
         try {
@@ -417,7 +417,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
           rejected++
           stage = 'repairing'
           resetStreamedConclusion('retry')
-          log(`第 ${submissions} 次提交未通过校验，退回修正：${extracted.feedback}`, undefined, 'repairing')
+          log(`第 ${submissions} 次提交被退回：${extracted.feedback}`, undefined, 'repairing')
           return {
             content: [{ type: 'text' as const, text: extracted.feedback }],
             details: null,
@@ -441,7 +441,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
 
         completed = extracted.conclusion
         stage = 'completed'
-        log(`第 ${submissions} 次提交已通过平台校验并交付。`, undefined, 'reviewing')
+        log(`第 ${submissions} 次提交已交付。`, undefined, 'reviewing')
         return {
           content: [{ type: 'text' as const, text: '结论已通过校验并交付。' }],
           details: null,
@@ -640,9 +640,9 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   const systemPrompt = `${loadedInstructions}
 
 运行约束：
-- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 ${submitToolName} 并通过平台校验。
+- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 ${submitToolName} 提交，提交即交付。
 - 读取/查询类工具可按需多次或同轮组合调用；提交类工具 ${submitToolName} 每轮仅调用一次。
-- 若 ${submitToolName} 返回校验错误，请根据反馈逐项核查并重新提交，不要仅用纯文本结束。
+- 若 ${submitToolName} 返回错误，请根据反馈补全内容后重新提交，不要仅用纯文本结束。
 - 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。
 - 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class="badge critical">高危</span>、<span style="color:#d93025;font-weight:bold">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。${structureConstraint}${feedbackSuffix}`
 
@@ -658,12 +658,22 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     identity: { attribution: null },
     streamFn: streamWithRetry,
     prepareRequest: () => { turns++ },
-    beforeToolCall: async ({ assistantMessage, toolCall: { name } }) => {
+    // Gate submit calls by what else the same assistant message asked for:
+    // - submit mixed with read/query tools: block every call, because the
+    //   conclusion was written before the model saw those results;
+    // - several submit calls only (the model restarted its draft mid-message):
+    //   keep the last one, whose deltas are the ones currently streamed, and
+    //   skip the earlier drafts without a reset, so the caller is not made to
+    //   redraw and the model does not have to rewrite the same conclusion.
+    beforeToolCall: async ({ assistantMessage, toolCall: { id, name } }) => {
       if (name === submitToolName) {
         const allCalls = assistantMessage.content.filter(part => part.type === 'toolCall')
-        if (allCalls.length > 1) {
+        if (allCalls.some(call => call.name !== submitToolName)) {
           resetStreamedConclusion('retry')
           return { block: true, reason: `请先完成其他工具查询并查看返回结果，再单独调用 ${submitToolName} 提交结论。` }
+        }
+        if (allCalls.at(-1)?.id !== id) {
+          return { block: true, reason: `同一轮内多次调用 ${submitToolName}，已忽略此前的草稿，仅采用最后一次提交。` }
         }
         if (submissions >= maxSubmissions) {
           resetStreamedConclusion('retry')

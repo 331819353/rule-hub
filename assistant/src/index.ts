@@ -20,7 +20,7 @@ const inputLimit = 256 * 1024
 
 const repairFeedback = {
   retry_turn_limit: '上次运行在允许的轮次内没有完成。请先快速读取上下文与核心汇总，尽早提交最小可校验的结论，避免反复修改。',
-  retry_validation: '上次提交的结论连续未通过平台校验。请逐条对照工具返回的校验反馈，核对数值溯源、行号或引用 ID 后重新提交。',
+  retry_validation: '上次提交的结论没有可输出的内容。请确保提交包含非空标题和至少一个有内容的板块。',
   retry_timeout: '上次运行未在时限内完成。请精简查询步骤与推理，优先提交准确且可校验的结论。',
   retry_incomplete: '上次运行未提交最终结论。请简化流程，确保通过提交工具完成交付。',
 } as const
@@ -117,13 +117,78 @@ function writeNdjsonFrame(response: ServerResponse, frame: object) {
   response.write(JSON.stringify(frame) + '\n')
 }
 
+/**
+ * Writes one SSE event in the public conclusion API format. Go relays these
+ * blocks verbatim to the external caller, so the event names and payloads here
+ * are the published contract (status/delta/reset/conclusion/done/error).
+ */
+function writeSseEvent(response: ServerResponse, event: string, data: unknown) {
+  if (response.destroyed) return
+  if (!response.headersSent) {
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' })
+  }
+  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+type ConclusionBlock = { heading: string; layout: string; items?: string[]; columns?: string[]; rows?: string[][] }
+
+/**
+ * Reduces the accepted conclusion to the public {title, sections} shape (the
+ * same projection Go used before): no evidence, styled text or method, layout
+ * defaults to paragraphs, and table/list fields are always arrays.
+ */
+export function publicConclusion(report: Record<string, unknown>): { title: string; sections: ConclusionBlock[] } {
+  const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+  const sections = (Array.isArray(report.sections) ? report.sections : []).map(raw => {
+    const section = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const layout = typeof section.layout === 'string' && section.layout ? section.layout : 'paragraphs'
+    const heading = typeof section.heading === 'string' ? section.heading : ''
+    if (layout === 'table') {
+      const rows = Array.isArray(section.rows) ? section.rows.map(strings) : []
+      return { heading, layout, columns: strings(section.columns), rows }
+    }
+    return { heading, layout, items: strings(section.items) }
+  })
+  return { title: typeof report.title === 'string' ? report.title : '', sections }
+}
+
+/** Emits the final conclusion as title/section events followed by done. */
+function finishSseConclusion(response: ServerResponse, report: Record<string, unknown>) {
+  const conclusion = publicConclusion(report)
+  writeSseEvent(response, 'conclusion', { type: 'title', title: conclusion.title })
+  conclusion.sections.forEach((section, index) => {
+    writeSseEvent(response, 'conclusion', { type: 'section', index, ...section })
+  })
+  writeSseEvent(response, 'done', { done: true })
+  response.end()
+}
+
+/**
+ * Maps a failed run to the public error codes Go used to emit, so callers see
+ * the same codes whether the error comes from the platform or from Pi.
+ */
+export function publicRunError(status: number, error: string): { code: string; message: string } {
+  if (status === 504) return { code: 'PI_TIMEOUT', message: '分析结果暂未生成' }
+  if (error === 'model_not_configured') return { code: 'PI_NOT_CONFIGURED', message: '分析模型尚未配置' }
+  if (error === 'model_provider_rejected') return { code: 'PI_PROTOCOL_ERROR', message: '分析结果暂不可用' }
+  if (error === 'model_output_invalid') return { code: 'INVALID_PI_OUTPUT', message: '分析结果暂未生成' }
+  return { code: 'PI_RUN_FAILED', message: '分析结果暂未生成' }
+}
+
 function writeActivity(response: ServerResponse, activity: WorkflowActivity) {
   writeNdjsonFrame(response, { type: 'data', data: activity })
 }
 
-function finishAgentRun(response: ServerResponse, status: number, data: object) {
+function finishAgentRun(response: ServerResponse, status: number, data: object, sse = false) {
   if (response.destroyed) return
   if (!response.headersSent) return respond(response, status, data)
+  if (sse) {
+    // Headers are out, so the failure travels as a public SSE error event.
+    const failure = data as { error?: string }
+    writeSseEvent(response, 'error', publicRunError(status, failure.error ?? ''))
+    response.end()
+    return
+  }
   const frame = status === 200 ? { type: 'complete', data } : { type: 'error', status, ...data }
   response.end(JSON.stringify(frame) + '\n')
 }
@@ -190,6 +255,11 @@ function parseRunRequest(body: Record<string, unknown>): ValidatedRunRequest {
     executionToken: body.executionToken.trim(),
     task,
   }
+}
+
+function acceptsSse(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader) return false
+  return acceptHeader.toLowerCase().includes('text/event-stream')
 }
 
 function acceptsNdjson(acceptHeader: string | undefined): boolean {
@@ -272,9 +342,11 @@ export function createPiServer(options: PiServerOptions): Server {
       ? repairFeedback[feedbackHeader as keyof typeof repairFeedback]
       : undefined
     const activeModel = options.model
-    const streamNdjson = acceptsNdjson(request.headers.accept)
-    const streamActivity = streamNdjson && request.headers['x-rulehub-pi-stream-activity'] !== '0'
-    const streamDeltas = streamNdjson && request.headers['x-rulehub-pi-stream-deltas'] === '1'
+    // SSE: the conclusion API stream that Go relays verbatim to the caller.
+    // NDJSON: the editor preview activity log. Plain JSON otherwise.
+    const streamSse = acceptsSse(request.headers.accept)
+    const streamActivity = !streamSse && acceptsNdjson(request.headers.accept)
+    let writingAnnounced = false
 
     try {
       const result = await runUnifiedAgent({
@@ -291,11 +363,21 @@ export function createPiServer(options: PiServerOptions): Server {
         onActivity: streamActivity
           ? activity => writeActivity(response, activity)
           : undefined,
-        onConclusionDelta: streamDeltas
-          ? delta => writeNdjsonFrame(response, { type: 'delta', data: delta })
+        onConclusionDelta: streamSse
+          ? delta => {
+              if (!writingAnnounced) {
+                writingAnnounced = true
+                writeSseEvent(response, 'status', { stage: 'writing', message: '正在撰写最终结论…' })
+              }
+              writeSseEvent(response, 'delta', delta)
+            }
           : undefined,
-        onConclusionReset: streamDeltas
-          ? reason => writeNdjsonFrame(response, { type: 'reset', data: { reason } })
+        onConclusionReset: streamSse
+          ? reason => {
+              writingAnnounced = false
+              writeSseEvent(response, 'reset', { reason })
+              writeSseEvent(response, 'status', { stage: 'retrying', message: '结论正在重新生成…' })
+            }
           : undefined,
         streamFn: (_model, context, streamOptions) => streamSimple(activeModel, context, {
           ...streamOptions,
@@ -308,23 +390,24 @@ export function createPiServer(options: PiServerOptions): Server {
           fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
         }),
       })
-      finishAgentRun(response, 200, result)
+      if (streamSse) finishSseConclusion(response, result)
+      else finishAgentRun(response, 200, result)
     } catch (error) {
       if (response.destroyed) return
       if (deadline.aborted) {
-        finishAgentRun(response, 504, { error: 'model_run_failed', reason: 'timeout' })
+        finishAgentRun(response, 504, { error: 'model_run_failed', reason: 'timeout' }, streamSse)
       } else if (error instanceof ModelNotConfiguredError) {
-        finishAgentRun(response, 503, { error: 'model_not_configured' })
+        finishAgentRun(response, 503, { error: 'model_not_configured' }, streamSse)
       } else if (error instanceof ModelProviderRejectedError) {
-        finishAgentRun(response, 502, { error: 'model_provider_rejected' })
+        finishAgentRun(response, 502, { error: 'model_provider_rejected' }, streamSse)
       } else if (error instanceof CandidateValidationLimitError) {
-        finishAgentRun(response, 502, { error: 'model_output_invalid', reason: 'validation_limit' })
+        finishAgentRun(response, 502, { error: 'model_output_invalid', reason: 'validation_limit' }, streamSse)
       } else if (error instanceof WorkflowIncompleteError) {
-        finishAgentRun(response, 502, { error: 'model_run_failed', reason: error.reason })
+        finishAgentRun(response, 502, { error: 'model_run_failed', reason: error.reason }, streamSse)
       } else if (error instanceof McpError) {
-        finishAgentRun(response, 502, { error: 'model_run_failed', reason: 'incomplete' })
+        finishAgentRun(response, 502, { error: 'model_run_failed', reason: 'incomplete' }, streamSse)
       } else {
-        finishAgentRun(response, 502, { error: 'model_run_failed' })
+        finishAgentRun(response, 502, { error: 'model_run_failed' }, streamSse)
       }
     }
   })

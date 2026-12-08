@@ -62,7 +62,6 @@ func rulePreviewAnalysis(cfg engine.Config, raw json.RawMessage) string {
 }
 
 var previewColor = regexp.MustCompile(`^(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|black|white|red|green|blue|orange|gray|purple)$`)
-var previewImplementationNote = regexp.MustCompile(`(?i)\b(rule\.(logic|style|summary)|analysisMarkdown|designMarkdown|datasetId|sceneCode|logicCards|styleCards|sourceRuleIds|sampleRows)\b`)
 
 // Rebuilds the model's span fragment with only the inline formatting used by the
 // preview. Treat the data and the model response as untrusted.

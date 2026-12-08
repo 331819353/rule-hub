@@ -43,7 +43,7 @@ description: Synthesize a topic-level final business conclusion across multiple 
    - 调用 `submit_topic_conclusion` 提交主题最终结论（含 `title`、`sections`、`references` 及可选 `tones`）。
    - 提交前自检：正文是否基于单元结论的真实数据写成、而不是复述设计思路原文或示例数值（平台会拒收与设计原文高度重合的内容）；存在 `expectedSections` 时是否包含了这些板块并保持顺序。
    - `references` 必须列出支撑主题结论的已知单元 ID（如 `u1`）或单元证据 ID（如 `u1.e2`），确保可追溯到上游单元成果。
-   - 若平台校验返回修改意见（如与设计原文高度重合、缺少声明的展示标题、引用 ID 无效、板块为空、表格列数不一致或样式路径无效），根据反馈修正后重新调用 `submit_topic_conclusion`，直至平台接受并返回最终结论。
+   - 平台不做业务校验，提交即交付；仅当结论没有任何可输出板块时会返回错误，此时补全内容后重新调用 `submit_topic_conclusion`。
 
 ## 二、数值忠实与完整度边界
 

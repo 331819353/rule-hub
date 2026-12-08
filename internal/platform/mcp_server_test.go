@@ -140,21 +140,21 @@ func TestMCPDualDomainProtocolAndTokenIsolation(t *testing.T) {
 	if status != 200 || len(listResp["result"].(map[string]any)["tools"].([]any)) != 3 {
 		t.Fatalf("tools/list unexpected: %d %+v", status, listResp)
 	}
-	// submit_unit_conclusion with out-of-bounds row -> isError: true + feedback
+	// submit_unit_conclusion with no renderable section -> isError: true + feedback
 	_, badSubmit := callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": body{
 			"name": "submit_unit_conclusion",
 			"arguments": body{
 				"title":      "销售结论",
-				"sections":   []body{{"heading": "概况", "layout": "bullets", "items": []string{"线上 120"}}},
+				"sections":   []body{{"heading": "概况", "layout": "bullets", "items": []string{}}},
 				"references": []body{{"dataset": "d1", "row": 99}},
 			},
 		},
 	})
 	badResult := badSubmit["result"].(map[string]any)
 	if badResult["isError"] != true {
-		t.Fatalf("expected isError=true for out-of-bounds row, got %+v", badResult)
+		t.Fatalf("expected isError=true for a submission without content, got %+v", badResult)
 	}
 	// Valid submit_unit_conclusion -> accepted: true
 	_, okSubmit := callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{

@@ -60,7 +60,7 @@ flowchart TD
 | React + TypeScript 管理台 | 提供资产管理、分析单元编辑与样本预览、规则配置与固定 LLM 润色确认、结构化单元/主题结论预览、版本与 API Key 管理。所有写操作和推理调度均经由 Go 发起 |
 | Go 系统能力底座 | 承载管理端 HTTP API、对外结论网关、数据源连接器、固定 LLM 规则润色客户端（`internal/platform/rule_polisher.go`）、双域 MCP Server、版本快照事务、限流、异步作业与审计 |
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
-| 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 校验通过 |
+| 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，Pi 直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
 | Redis | 保存固定 LLM 规则润色结果的当日缓存，以及分析主题按需启用的单元/主题结论当日缓存（`Asia/Shanghai` 次日 00:00 到期）。Redis 不可用时降级为直连执行 |
 | 业务数据源 | 已登记的 PostgreSQL、Oracle、MySQL、StarRocks 或 HTTP API 结果集。Go 连接器按登记的只读目标、字段类型、组织范围和稳定排序键读取数据 |
@@ -71,8 +71,8 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 
 | 能力域 | Skill 文件 | Go MCP 端点与工具 | 底层 Go Service 职责 |
 | --- | --- | --- | --- |
-| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `query_dataset`<br>3. `submit_unit_conclusion` | 返回单元设计思路、润色后逻辑/样式规则及数据集元数据与有界样本；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；校验提交结论的行号边界与数字溯源，组装规范化单元结论 |
-| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发查询各分析单元当日结论缓存或以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；校验跨单元引用与样式路径，组装主题最终结论 |
+| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `query_dataset`<br>3. `submit_unit_conclusion` | 返回单元设计思路、润色后逻辑/样式规则及数据集元数据与有界样本；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；接收提交结论（不做业务校验，无效引用忽略），组装规范化单元结论 |
+| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发查询各分析单元当日结论缓存或以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
 
 ## 权威状态与版本依赖
 

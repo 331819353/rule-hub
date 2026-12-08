@@ -120,68 +120,13 @@ func TestExtractDesignSections(t *testing.T) {
 	}
 
 	// A section count in prose is guidance for the agent, not a hard rule.
-	if errs := validateDesignSectionAlignment([]topicConclusionBlock{
-		{Heading: "销售表现", Layout: "bullets", Items: []string{"ok"}},
-		{Heading: "库存表现", Layout: "bullets", Items: []string{"extra"}},
-	}, "只输出一个板块，总结各区域营收与达成率"); len(errs) != 0 {
-		t.Fatalf("section count in prose must not reject submissions, got %v", errs)
-	}
 	req, _, _ := designStructureRequirement("只输出一个板块，总结各区域营收与达成率")
 	if !strings.Contains(req, "1 个板块") {
 		t.Fatalf("expected section count to be passed as guidance, got %s", req)
 	}
 }
 
-func TestValidateDesignSectionAlignment(t *testing.T) {
-	design := `## 核心分析维度
-1. **库存周转健康度**：评估周转与积压。
-2. **售后履约与质量缺陷**：评估投诉与工单。
-3. **供应链与品控建议**：提出整改措施。`
-
-	block := func(h string) topicConclusionBlock {
-		return topicConclusionBlock{Heading: h, Layout: "bullets", Items: []string{"内容"}}
-	}
-
-	// Exact & minor wording expansion pass.
-	okSections := []topicConclusionBlock{
-		block("库存周转健康度"),
-		block("售后履约与质量缺陷"),
-		block("供应链与品控整改建议"),
-	}
-	if errs := validateDesignSectionAlignment(okSections, design); len(errs) != 0 {
-		t.Fatalf("expected aligned sections to pass, got %v", errs)
-	}
-
-	// Additional sections chosen by the agent are allowed.
-	withExtra := append([]topicConclusionBlock{block("数据范围与口径说明")}, okSections...)
-	if errs := validateDesignSectionAlignment(withExtra, design); len(errs) != 0 {
-		t.Fatalf("expected extra section to be allowed, got %v", errs)
-	}
-
-	// Missing section rejected.
-	if errs := validateDesignSectionAlignment(okSections[:2], design); len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "供应链与品控建议") {
-		t.Fatalf("expected missing section rejection, got %v", errs)
-	}
-
-	// Out-of-order sections rejected.
-	outOfOrder := []topicConclusionBlock{okSections[0], okSections[2], okSections[1]}
-	if errs := validateDesignSectionAlignment(outOfOrder, design); len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "顺序") {
-		t.Fatalf("expected out-of-order rejection, got %v", errs)
-	}
-
-	// Splitting one declared section into several is the agent's choice.
-	dupSplit := []topicConclusionBlock{block("库存周转健康度"), block("库存周转健康度明细"), block("售后履约与质量缺陷"), block("供应链与品控建议")}
-	if errs := validateDesignSectionAlignment(dupSplit, design); len(errs) != 0 {
-		t.Fatalf("expected split section to be allowed, got %v", errs)
-	}
-
-	// Free-form designs never constrain headings, including risk or advice sections.
-	if errs := validateDesignSectionAlignment([]topicConclusionBlock{block("关键推论与风险提示")}, "分析各区域销售表现"); len(errs) != 0 {
-		t.Fatalf("free-form design must not reject headings, got %v", errs)
-	}
-}
-
-func TestRuleConfigMCPEnforcesUnitDesignAlignmentAndMissingDatasetNotice(t *testing.T) {
+func TestRuleConfigMCPAcceptsSubmissionWithoutDesignChecksAndKeepsMissingDatasetNotice(t *testing.T) {
 	design := `## 核心分析维度
 1. **库存周转健康度**：评估周转天数。
 2. **售后履约与质量缺陷**：评估维修与投诉。
@@ -209,7 +154,7 @@ func TestRuleConfigMCPEnforcesUnitDesignAlignmentAndMissingDatasetNotice(t *test
 		t.Fatalf("expected 3 expectedSections, got %+v", ctxBody["expectedSections"])
 	}
 
-	// Missing a declared title fails validation.
+	// Business checks are gone: missing a declared title is still accepted.
 	badArgs, _ := json.Marshal(body{
 		"title": "库存与售后结论",
 		"sections": []body{
@@ -218,11 +163,17 @@ func TestRuleConfigMCPEnforcesUnitDesignAlignmentAndMissingDatasetNotice(t *test
 		},
 		"references": []body{{"dataset": "d1", "row": 1}},
 	})
-	if res := handler.call(t.Context(), "submit_unit_conclusion", badArgs); !res.IsError {
-		t.Fatalf("expected unit submission missing a declared title to be rejected")
+	if res := handler.call(t.Context(), "submit_unit_conclusion", badArgs); res.IsError || handler.acceptedReport() == nil {
+		t.Fatalf("expected unit submission missing a declared title to be accepted, got %+v", res)
 	}
 
-	// Submitting exact 3 aligned sections passes.
+	// A submission with no renderable section is still refused: nothing to deliver.
+	emptyArgs, _ := json.Marshal(body{"title": "库存与售后结论", "sections": []body{}})
+	if res := handler.call(t.Context(), "submit_unit_conclusion", emptyArgs); !res.IsError {
+		t.Fatalf("expected empty unit submission to be refused")
+	}
+
+	// Invalid evidence references are dropped instead of rejecting the submission.
 	okArgs, _ := json.Marshal(body{
 		"title": "库存与售后结论",
 		"sections": []body{
@@ -230,10 +181,10 @@ func TestRuleConfigMCPEnforcesUnitDesignAlignmentAndMissingDatasetNotice(t *test
 			{"heading": "售后履约与质量缺陷", "layout": "bullets", "items": []string{"售后API读取失败暂缺明细，仅看宽表"}},
 			{"heading": "供应链与品控建议", "layout": "bullets", "items": []string{"NORTH 停止补货"}},
 		},
-		"references": []body{{"dataset": "d1", "row": 1}},
+		"references": []body{{"dataset": "d1", "row": 1}, {"dataset": "d9", "row": 99}},
 	})
 	if res := handler.call(t.Context(), "submit_unit_conclusion", okArgs); res.IsError || handler.acceptedReport() == nil {
-		t.Fatalf("expected aligned 3-section unit submission to succeed, got %+v", res)
+		t.Fatalf("expected unit submission with an unknown reference to succeed, got %+v", res)
 	}
 }
 
@@ -321,54 +272,5 @@ func TestExtractDesignSectionsIgnoresInstructionHeadings(t *testing.T) {
 单元层只负责按规则依次输出结论。`
 	if got := extractDesignSections(topicDesign); len(got) != 0 {
 		t.Fatalf("topic instruction headings must not define sections, got %v", got)
-	}
-}
-
-func TestDesignEchoIssuesRejectsCopiedDesign(t *testing.T) {
-	design := "## 输出方式\n本单元按规则顺序依次输出结论，每个规则命中什么输出什么，未命中跳过。"
-	copied := []topicConclusionBlock{{Heading: "分析结论", Layout: "paragraphs", Items: []string{
-		"本单元按规则顺序依次输出结论，每个规则命中什么输出什么，未命中跳过。",
-	}}}
-	if errs := designEchoIssues(copied, design); len(errs) == 0 {
-		t.Fatalf("expected copied design text to be rejected")
-	}
-	dataBased := []topicConclusionBlock{{Heading: "分析结论", Layout: "paragraphs", Items: []string{
-		"全球收入完成率 87.50%，国内收入 89.84%，均落在 80%~100% 区间。",
-	}}}
-	if errs := designEchoIssues(dataBased, design); len(errs) != 0 {
-		t.Fatalf("expected data-based text to pass, got %v", errs)
-	}
-}
-
-// TestValidateDesignSectionDoesNotEnforceCoverage checks that short sections
-// with the declared titles are accepted: the design guides the analysis, and
-// the platform no longer demands that every requirement phrase be restated.
-func TestValidateDesignSectionDoesNotEnforceCoverage(t *testing.T) {
-	short := []topicConclusionBlock{
-		{Heading: "执行摘要与整体经营判定", Layout: "paragraphs", Items: []string{"整体营收160,085,395.62元，达成103.09%，同比11.72%。"}},
-		{Heading: "跨单元归因联动", Layout: "paragraphs", Items: []string{"北方大区空调线下渠道达成与毛利双低，叠加库存滞销。"}},
-		{Heading: "分域诊断要点", Layout: "paragraphs", Items: []string{"销售预算达成整体103.09%，NORTH为唯一负缺口大区。"}},
-		{Heading: "分层级行动建议", Layout: "paragraphs", Items: []string{"限期整改北方空调线下门店。"}},
-	}
-	if errs := validateDesignSectionAlignment(short, realTopicDesign); len(errs) != 0 {
-		t.Fatalf("expected data-based short sections to pass, got %v", errs)
-	}
-
-	copied := append([]topicConclusionBlock(nil), short...)
-	copied[2] = topicConclusionBlock{Heading: "分域诊断要点", Layout: "paragraphs", Items: []string{
-		"提炼销售预算达成、全渠道促销ROI、库存与售后质量的关键数据结论，不遗漏任何低达成（<90%）、低ROI（<3.0）、断货（<7天）/滞销（>60天）或高严重度投诉预警。",
-	}}
-	if errs := validateDesignSectionAlignment(copied, realTopicDesign); len(errs) == 0 {
-		t.Fatalf("expected copied design requirement to be rejected")
-	}
-
-	req, expected, specs := designStructureRequirement(realTopicDesign)
-	if len(expected) != 4 || len(specs) != 4 || specs[2].Requirement == "" {
-		t.Fatalf("designStructureRequirement specs = %v / %+v", expected, specs)
-	}
-	for _, banned := range []string{"严禁擅作主张", "必须且只能", "逐项覆盖"} {
-		if strings.Contains(req, banned) {
-			t.Fatalf("guidance must not contain hard constraint %q: %s", banned, req)
-		}
 	}
 }

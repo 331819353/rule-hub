@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -332,128 +333,38 @@ func TestOpenAPIAndTopicAPIDocumentDescribeSSEConclusionOnly(t *testing.T) {
 	}
 }
 
-func TestConclusionSSEStreamDeltasHTMLSanitizationAndReset(t *testing.T) {
+// TestConclusionSSEStreamRelayIsVerbatimAndTerminal checks that relayed Pi
+// events reach the caller byte for byte (no HTML cleaning) and that a relayed
+// done closes the stream so the platform's own final events are suppressed.
+func TestConclusionSSEStreamRelayIsVerbatimAndTerminal(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sse := newConclusionSSEStream(rec)
 	sse.start(5 * time.Second)
-
-	intPtr := func(v int) *int { return &v }
-
-	// Reset before any deltas should be a no-op
-	if err := sse.SendReset("retry"); err != nil {
-		t.Fatal(err)
+	if sse.Relayed() {
+		t.Fatal("fresh stream must not report relayed events")
 	}
-
-	// Sanitized progress status events during pre-generation wait
 	if err := sse.SendStatus(conclusionStatus{Stage: "loading_data", Message: "正在准备分析数据…"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := sse.SendStatus(conclusionStatus{Stage: "analyzing_units", Message: "已完成 1/2 个业务模块分析", Completed: 1, Total: 2}); err != nil {
+	delta := []byte("event: delta\ndata: {\"type\":\"title\",\"delta\":\"<script>x</script>华东\"}\n\n")
+	done := []byte("event: done\ndata: {\"done\":true}\n\n")
+	if err := sse.RelayEvent("delta", delta); err != nil {
 		t.Fatal(err)
 	}
-
-	// Stream tentative draft then reset
-	if err := sse.SendDelta(conclusionStreamDelta{Type: "title", Delta: "草稿"}); err != nil {
+	if !sse.Relayed() {
+		t.Fatal("stream must report relayed events")
+	}
+	if err := sse.RelayEvent("done", done); err != nil {
 		t.Fatal(err)
 	}
-	if err := sse.SendReset("retry"); err != nil {
-		t.Fatal(err)
-	}
+	_ = sse.finishConclusion(conclusionPayload{Title: "平台结论"})
+	sse.finishError(errors.New("late"))
 
-	// Stream final conclusion with split HTML tags, unsafe attributes, script injection, and literal '<'
-	chunks := []conclusionStreamDelta{
-		{Type: "title", Delta: "华东"},
-		{Type: "title", Delta: "经营结论"},
-		{Type: "section_heading", Index: intPtr(0), Delta: "核心"},
-		{Type: "section_heading", Index: intPtr(0), Delta: "判断"},
-		{Type: "section_layout", Index: intPtr(0), Layout: "paragraphs"},
-		{Type: "section_item", Index: intPtr(0), ItemIndex: intPtr(0), Delta: "达成率 <span class=\"badge critical evil\" sty"},
-		{Type: "section_item", Index: intPtr(0), ItemIndex: intPtr(0), Delta: "le=\"color:#d93025;position:fixed\">77.77%</sp"},
-		{Type: "section_item", Index: intPtr(0), ItemIndex: intPtr(0), Delta: "an><script>alert(1)</script>，门店 < 90% 共 3 家"},
-		{Type: "section_layout", Index: intPtr(1), Layout: "table"},
-		{Type: "section_column", Index: intPtr(1), ColumnIndex: intPtr(0), Delta: "渠道"},
-		{Type: "section_cell", Index: intPtr(1), RowIndex: intPtr(0), ColumnIndex: intPtr(0), Delta: "直营"},
+	out := rec.Body.String()
+	if !strings.Contains(out, string(delta)) || !strings.HasSuffix(out, string(done)) {
+		t.Fatalf("relayed events must be written verbatim and last, got %q", out)
 	}
-	for _, ch := range chunks {
-		if err := sse.SendDelta(ch); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	report := &topicConclusionReport{
-		Title: "华东经营结论",
-		Sections: []topicConclusionBlock{
-			{Heading: "核心判断", Layout: "paragraphs", Items: []string{`达成率 <span class="badge critical" style="color:#d93025">77.77%</span>，门店 < 90% 共 3 家`}},
-			{Heading: "明细", Layout: "table", Columns: []string{"渠道"}, Rows: [][]string{{"直营"}}},
-		},
-	}
-	if err := sse.finishConclusion(conclusionPayloadFromReport(report)); err != nil {
-		t.Fatal(err)
-	}
-
-	raw := rec.Body.String()
-	if strings.Contains(raw, "<script>") || strings.Contains(raw, "alert(1)") || strings.Contains(raw, "position:fixed") || strings.Contains(raw, "evil") {
-		t.Fatalf("unsafe HTML leaked in SSE delta stream:\n%s", raw)
-	}
-
-	events, _ := parseSSEStream(t, raw)
-	var statusStages []string
-	resetIdx := -1
-	for i, ev := range events {
-		if ev.Event == "status" {
-			statusStages = append(statusStages, ev.Data["stage"].(string))
-		}
-		if ev.Event == "reset" && resetIdx == -1 {
-			resetIdx = i
-		}
-	}
-	if resetIdx <= 0 {
-		t.Fatalf("expected reset event after draft delta, got events: %+v", events)
-	}
-	wantStages := []string{"loading_data", "analyzing_units", "writing", "retrying", "writing"}
-	if len(statusStages) != len(wantStages) {
-		t.Fatalf("unexpected status stages %v, want %v", statusStages, wantStages)
-	}
-	for i := range wantStages {
-		if statusStages[i] != wantStages[i] {
-			t.Fatalf("status stage[%d] = %q, want %q (all=%v)", i, statusStages[i], wantStages[i], statusStages)
-		}
-	}
-
-	var titleBuf, headingBuf, itemBuf, colBuf, cellBuf strings.Builder
-	var layoutVal string
-	for _, ev := range events[resetIdx+1:] {
-		if ev.Event != "delta" {
-			continue
-		}
-		switch ev.Data["type"] {
-		case "title":
-			titleBuf.WriteString(ev.Data["delta"].(string))
-		case "section_heading":
-			headingBuf.WriteString(ev.Data["delta"].(string))
-		case "section_layout":
-			if ev.Data["index"] == float64(0) {
-				layoutVal = ev.Data["layout"].(string)
-			}
-		case "section_item":
-			itemBuf.WriteString(ev.Data["delta"].(string))
-		case "section_column":
-			colBuf.WriteString(ev.Data["delta"].(string))
-		case "section_cell":
-			cellBuf.WriteString(ev.Data["delta"].(string))
-		}
-	}
-	if titleBuf.String() != "华东经营结论" {
-		t.Fatalf("unexpected title deltas: %q", titleBuf.String())
-	}
-	if headingBuf.String() != "核心判断" || layoutVal != "paragraphs" {
-		t.Fatalf("unexpected heading/layout deltas: %q / %q", headingBuf.String(), layoutVal)
-	}
-	wantItem := `达成率 <span class="badge critical" style="color:#d93025">77.77%</span>，门店 < 90% 共 3 家`
-	if itemBuf.String() != wantItem {
-		t.Fatalf("unexpected item deltas: got %q, want %q", itemBuf.String(), wantItem)
-	}
-	if colBuf.String() != "渠道" || cellBuf.String() != "直营" {
-		t.Fatalf("unexpected table deltas: col=%q cell=%q", colBuf.String(), cellBuf.String())
+	if strings.Contains(out, "平台结论") || strings.Contains(out, "event: error") {
+		t.Fatalf("platform events after a relayed done must be suppressed, got %q", out)
 	}
 }

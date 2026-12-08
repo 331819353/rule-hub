@@ -331,7 +331,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 
 	streamCtx := ctx
 	if sse != nil {
-		streamCtx = withConclusionDeltaSink(ctx, sse)
+		streamCtx = withConclusionRelay(ctx, sse)
 	}
 
 	var report *topicConclusionReport

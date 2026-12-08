@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -97,7 +96,7 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "提交结构化分析单元结论，平台校验行号范围与结构。designMarkdown 是分析指引，结论须用查数结果自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "提交结构化分析单元结论，平台仅做结构规范化后直接交付。designMarkdown 是分析指引，结论须用查数结果自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -279,68 +278,34 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 	return mcpToolOK(res)
 }
 
+// submitUnitConclusion accepts the agent's unit conclusion as submitted. The
+// platform no longer applies business checks (design alignment, evidence
+// row bounds, verbatim design copies or internal field names): it only parses
+// the JSON, keeps the references that point at real dataset rows so evidence
+// can still be attached, and normalizes the structure into a canonical report.
+// A submission is refused only when it carries no renderable section at all,
+// because there would be nothing to deliver.
 func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcpToolResult {
 	var candidate processedReportCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
-			"feedback": "请按 { title, sections, references: [{dataset, row}], tones? } 格式提交有效 JSON。",
+			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
 		})
 	}
-	var errs []string
-	if strings.TrimSpace(candidate.Title) == "" {
-		errs = append(errs, "title 不能为空")
-	}
-	if len(candidate.Sections) == 0 {
-		errs = append(errs, "sections 不能为空，至少需要 1 个有效内容板块")
-	} else {
-		errs = append(errs, validateDesignSectionAlignment(candidate.Sections, h.job.design)...)
-	}
-	// Normalize dataset selectors in references to canonical d1/d2 IDs and validate row bounds.
-	hasRows := h.job.hasRows()
+	// Resolve dataset selectors to canonical d1/d2 IDs; unresolvable references
+	// are dropped silently instead of rejecting the submission.
 	validRefs := make([]processedCitation, 0, len(candidate.References))
 	for _, ref := range candidate.References {
-		ds, ok := h.resolveDataset(ref.Dataset)
-		if !ok {
-			errs = append(errs, fmt.Sprintf("引用了不存在的数据集 %q", ref.Dataset))
-			continue
+		if ds, ok := h.resolveDataset(ref.Dataset); ok && ref.Row >= 1 && ref.Row <= len(ds.Rows) {
+			validRefs = append(validRefs, processedCitation{Dataset: ds.ID, Row: ref.Row})
 		}
-		if ref.Row < 1 || ref.Row > len(ds.Rows) {
-			errs = append(errs, fmt.Sprintf("数据集 %s 的引用行号 %d 超出有效范围 [1, %d]", ds.ID, ref.Row, len(ds.Rows)))
-			continue
-		}
-		validRefs = append(validRefs, processedCitation{Dataset: ds.ID, Row: ref.Row})
-	}
-	if hasRows && len(validRefs) == 0 {
-		errs = append(errs, "references 至少须包含 1 条指向真实数据行（1-based _row）的有效证据引用")
-	}
-	// Check for internal identifier leakage in title/headings/items.
-	if previewImplementationNote.MatchString(stripConclusionInlineHTML(candidate.Title)) {
-		errs = append(errs, "title 包含内部技术字段名，请使用自然简体中文业务表达")
-	}
-	for i, sec := range candidate.Sections {
-		if previewImplementationNote.MatchString(stripConclusionInlineHTML(sec.Heading)) {
-			errs = append(errs, fmt.Sprintf("sections[%d].heading 包含内部技术字段名", i))
-		}
-		for _, item := range sec.Items {
-			if previewImplementationNote.MatchString(stripConclusionInlineHTML(item)) {
-				errs = append(errs, fmt.Sprintf("sections[%d].items 包含内部技术字段名", i))
-				break
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return mcpToolError(body{
-			"accepted": false,
-			"errors":   errs,
-			"feedback": "提交未通过校验：" + strings.Join(errs, "；") + "。请修正后重新调用 submit_unit_conclusion。",
-		})
 	}
 	candidate.References = validRefs
 	report, err := candidate.finish(h.job.inputs)
 	if err != nil || report == nil {
-		msg := "结论结构不完整：请确保至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
+		msg := "结论没有可输出的内容：请提供非空 title，并至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{msg},
@@ -421,7 +386,7 @@ func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_topic_conclusion",
-			Description: "提交主题级最终综合结论，平台校验引用的单元/证据标识与样式路径。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。校验通过后返回规范结论；未通过时返回具体错误以便修正。",
+			Description: "提交主题级最终综合结论，平台仅做结构规范化后直接交付。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -568,99 +533,51 @@ func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToo
 	return mcpToolOK(payload)
 }
 
+// submitTopicConclusion accepts the agent's topic conclusion as submitted.
+// Business checks (calling get_unit_conclusions first, design alignment,
+// verbatim design copies, internal field names and reference validity) are
+// not applied: references that match known unit or evidence IDs are expanded
+// into evidence, unknown ones are ignored, and the structure is normalized.
+// Only a submission with no renderable section is refused.
 func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage) mcpToolResult {
 	h.mu.Lock()
-	resolved := h.resolved
 	evMap := h.evidenceMap
 	unitEv := h.unitEv
 	unitCount := len(h.units)
 	h.mu.Unlock()
-
-	if !resolved {
-		return mcpToolError(body{
-			"accepted": false,
-			"errors":   []string{"尚未获取各分析单元结论"},
-			"feedback": "请先调用 get_unit_conclusions 获取各分析单元结论后，再调用 submit_topic_conclusion。",
-		})
-	}
 
 	var candidate topicSynthesisCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
-			"feedback": "请按 { title, sections, references: [\"u1.e1\", ...], tones? } 格式提交有效 JSON。",
+			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
 		})
-	}
-	var errs []string
-	if strings.TrimSpace(candidate.Title) == "" {
-		errs = append(errs, "title 不能为空")
-	}
-	if len(candidate.Sections) == 0 {
-		errs = append(errs, "sections 不能为空，至少需要 1 个有效内容板块")
-	} else {
-		errs = append(errs, validateDesignSectionAlignment(candidate.Sections, h.topicDesign)...)
-	}
-	if previewImplementationNote.MatchString(stripConclusionInlineHTML(candidate.Title)) {
-		errs = append(errs, "title 包含内部技术字段名，请使用自然简体中文业务表达")
-	}
-	for i, sec := range candidate.Sections {
-		plainHeading := stripConclusionInlineHTML(sec.Heading)
-		if previewImplementationNote.MatchString(plainHeading) {
-			errs = append(errs, fmt.Sprintf("sections[%d].heading 包含内部技术字段名", i))
-		}
-		for _, item := range sec.Items {
-			if previewImplementationNote.MatchString(stripConclusionInlineHTML(item)) {
-				errs = append(errs, fmt.Sprintf("sections[%d].items 包含内部技术字段名", i))
-				break
-			}
-		}
-	}
-	validUnitIDs := map[string]bool{}
-	for i := 0; i < unitCount; i++ {
-		validUnitIDs["u"+strconv.Itoa(i+1)] = true
 	}
 	expandedRefs := make([]string, 0, len(candidate.References))
 	for _, ref := range candidate.References {
 		ref = strings.TrimSpace(ref)
-		if ref == "" {
-			continue
-		}
 		if _, ok := evMap[ref]; ok {
 			expandedRefs = append(expandedRefs, ref)
 			continue
 		}
-		if validUnitIDs[ref] {
-			// A unit-level citation ("u1") maps to that unit's evidence entries (up to 3).
-			count := 0
-			for j := range unitEv[ref] {
-				if count >= 3 {
-					break
-				}
-				evID := fmt.Sprintf("%s.e%d", ref, j+1)
-				if _, ok := evMap[evID]; ok {
-					expandedRefs = append(expandedRefs, evID)
-					count++
-				}
+		// A unit-level citation ("u1") maps to that unit's evidence entries (up to 3).
+		count := 0
+		for j := range unitEv[ref] {
+			if count >= 3 {
+				break
 			}
-			continue
+			evID := fmt.Sprintf("%s.e%d", ref, j+1)
+			if _, ok := evMap[evID]; ok {
+				expandedRefs = append(expandedRefs, evID)
+				count++
+			}
 		}
-		errs = append(errs, fmt.Sprintf("引用标识 %q 无效（有效单元为 u1..u%d，证据标识形如 u1.e1）", ref, unitCount))
-	}
-	if len(evMap) > 0 && len(candidate.References) == 0 {
-		errs = append(errs, "references 不能为空，请至少引用一个已存在的单元或证据标识（如 u1 或 u1.e1）")
-	}
-	if len(errs) > 0 {
-		return mcpToolError(body{
-			"accepted": false,
-			"errors":   errs,
-			"feedback": "提交未通过校验：" + strings.Join(errs, "；") + "。请修正后重新调用 submit_topic_conclusion。",
-		})
 	}
 	candidate.References = expandedRefs
 	report, err := candidate.finish(evMap, unitCount)
 	if err != nil || report == nil {
-		msg := "主题结论结构不完整：请确保至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
+		msg := "主题结论没有可输出的内容：请提供非空 title，并至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
 		return mcpToolError(body{
 			"accepted": false,
 			"errors":   []string{msg},

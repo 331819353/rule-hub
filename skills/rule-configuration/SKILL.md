@@ -45,8 +45,8 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
 
 5. **提交并修正结构化结论**
    - 调用 `submit_unit_conclusion` 提交最终单元结论（含 `title`、`sections`、`references` 及可选的 `tones`、`gaps`）。
-   - 平台会对提交结果进行严格校验（包括行号边界、数字溯源 Grounding、板块结构与样式路径）。
-   - 若工具返回校验失败或修正反馈，必须逐条核对反馈内容，必要时重新调用 `query_dataset` 补查数据或核对行号，修正后重新调用 `submit_unit_conclusion`，直至平台接受并返回最终结论。
+   - 平台不做业务校验，提交即交付，请在提交前自行确认数字与行号来自 `query_dataset` 的查询结果。
+   - 仅当结论没有任何可输出板块时工具会返回错误，此时补全内容后重新调用 `submit_unit_conclusion`。
 
 ## 二、业务写作与呈现规范
 

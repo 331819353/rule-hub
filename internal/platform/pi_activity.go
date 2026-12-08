@@ -2,10 +2,12 @@ package platform
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -53,19 +55,16 @@ func (stream *previewStream) sendPiActivity(event piActivity) error {
 
 // readPiActivity forwards known public fields as each frame arrives.
 func readPiActivity(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
-	return readPiStream(reader, activity, nil)
+	return readPiStream(reader, activity)
 }
 
-const piDeltaStreamLimit = 4 << 20
-const piMaxDeltaChars = 16 * 1024
+// piRelayStreamLimit bounds the bytes of one relayed Pi SSE conclusion stream.
+const piRelayStreamLimit = 4 << 20
 
 // readPiStream consumes NDJSON frames from Pi, forwarding public activity logs
-// and/or incremental conclusion deltas as each frame arrives.
-func readPiStream(reader io.Reader, activity func(piActivity) error, deltas conclusionDeltaSink) ([]byte, error) {
+// as each frame arrives and returning the final completion payload.
+func readPiStream(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
 	limit := int64(piOutputLimit + (64 << 10))
-	if deltas != nil {
-		limit = piDeltaStreamLimit
-	}
 	scanner := bufio.NewScanner(io.LimitReader(reader, limit))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
 	for scanner.Scan() {
@@ -95,28 +94,6 @@ func readPiStream(reader io.Reader, activity func(piActivity) error, deltas conc
 				}
 			default:
 				return nil, invalidPiOutput()
-			}
-		case "delta":
-			if deltas == nil {
-				continue
-			}
-			var delta conclusionStreamDelta
-			if json.Unmarshal(frame.Data, &delta) != nil || len(delta.Delta) > piMaxDeltaChars {
-				return nil, invalidPiOutput()
-			}
-			if err := deltas.SendDelta(delta); err != nil {
-				return nil, err
-			}
-		case "reset":
-			if deltas == nil {
-				continue
-			}
-			var reset struct {
-				Reason string `json:"reason"`
-			}
-			_ = json.Unmarshal(frame.Data, &reset)
-			if err := deltas.SendReset(reset.Reason); err != nil {
-				return nil, err
 			}
 		case "complete":
 			return frame.Data, nil
@@ -160,4 +137,81 @@ func piResponseProblem(status int, code string) error {
 	default:
 		return issue(502, "PI_RUN_FAILED", "分析结果暂未生成", "")
 	}
+}
+
+// relayPiSSE forwards Pi's SSE conclusion stream to the caller block by block,
+// exactly as Pi wrote it, and rebuilds the delivered {title, sections} from the
+// "conclusion" events so the platform can record and cache what the caller
+// received. A relayed "error" event is returned as the matching problem.
+func relayPiSSE(reader io.Reader, relay conclusionRelay) ([]byte, error) {
+	scanner := bufio.NewScanner(io.LimitReader(reader, piRelayStreamLimit))
+	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
+	var (
+		block    bytes.Buffer
+		event    string
+		data     strings.Builder
+		title    string
+		sections []topicConclusionBlock
+	)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) > 0 {
+			// Accumulate the block verbatim and remember its event name and data.
+			block.Write(line)
+			block.WriteByte('\n')
+			if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+				event = strings.TrimSpace(string(name))
+			} else if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+				if data.Len() > 0 {
+					data.WriteByte('\n')
+				}
+				data.Write(bytes.TrimPrefix(value, []byte(" ")))
+			}
+			continue
+		}
+		if block.Len() == 0 {
+			continue
+		}
+		block.WriteByte('\n')
+		if err := relay.RelayEvent(event, block.Bytes()); err != nil {
+			return nil, err
+		}
+		switch event {
+		case "conclusion":
+			var part struct {
+				Type  string `json:"type"`
+				Title string `json:"title"`
+				topicConclusionBlock
+			}
+			if json.Unmarshal([]byte(data.String()), &part) == nil {
+				if part.Type == "title" {
+					title = part.Title
+				} else if part.Type == "section" {
+					sections = append(sections, part.topicConclusionBlock)
+				}
+			}
+		case "done":
+			if sections == nil {
+				sections = []topicConclusionBlock{}
+			}
+			return json.Marshal(conclusionPayload{Title: title, Sections: sections})
+		case "error":
+			var failure struct{ Code, Message string }
+			_ = json.Unmarshal([]byte(data.String()), &failure)
+			if failure.Code == "" {
+				failure.Code = "PI_RUN_FAILED"
+			}
+			if failure.Message == "" {
+				failure.Message = "分析结果暂未生成"
+			}
+			return nil, issue(502, failure.Code, failure.Message, "")
+		}
+		block.Reset()
+		data.Reset()
+		event = ""
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, piTransportFailure(err)
+	}
+	return nil, invalidPiOutput()
 }

@@ -214,6 +214,108 @@ test('runUnifiedAgent repairs rejected submission and handles text-only steering
   assert.ok(activities.some(a => a.stage === 'reviewing'))
 })
 
+// Streams a message whose tool calls arrive as incremental argument chunks, so
+// conclusion deltas and resets run exactly as with a real provider stream.
+function streamToolCallsIncrementally(message) {
+  return () => {
+    const stream = createAssistantMessageEventStream()
+    queueMicrotask(() => {
+      stream.push({ type: 'start', partial: message })
+      message.content.forEach((call, contentIndex) => {
+        stream.push({ type: 'toolcall_start', contentIndex, partial: message })
+        const json = JSON.stringify(call.arguments)
+        for (let i = 0; i < json.length; i += 8) {
+          stream.push({ type: 'toolcall_delta', contentIndex, delta: json.slice(i, i + 8), partial: message })
+        }
+        stream.push({ type: 'toolcall_end', contentIndex, toolCall: call, partial: message })
+      })
+      stream.push({ type: 'done', reason: message.stopReason, message })
+      stream.end(message)
+    })
+    return stream
+  }
+}
+
+test('runUnifiedAgent keeps only the last of several submit calls in one turn without a reset or extra turn', async t => {
+  const submitted = []
+  const canonical = { title: '主题结论', sections: [{ heading: '核心判断', layout: 'bullets', items: ['完整版'] }] }
+  const mcpUrl = await startMockMcp(t, {
+    tools: [
+      { name: 'get_topic_context', description: 'ctx', inputSchema: { type: 'object', properties: {} } },
+      { name: 'submit_topic_conclusion', description: 'submit', inputSchema: { type: 'object', properties: { title: { type: 'string' }, sections: { type: 'array' } }, required: ['title', 'sections'] } },
+    ],
+    onCall: (name, args) => {
+      if (name === 'get_topic_context') return { content: [{ type: 'text', text: '{}' }], isError: false }
+      submitted.push(args)
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: { accepted: true, conclusion: canonical }, isError: false }
+    },
+  })
+
+  let turn = 0
+  const resets = []
+  const deltas = []
+  const streamFn = (_m, _ctx, opts) => {
+    turn++
+    if (turn === 1) {
+      return streamFromMessage(makeAssistantMessage([{ type: 'toolCall', id: 'c1', name: 'get_topic_context', arguments: {} }]))(_m, _ctx, opts)
+    }
+    // The model abandons a partial draft and restarts the submission in the same message.
+    return streamToolCallsIncrementally(makeAssistantMessage([
+      { type: 'toolCall', id: 'draft', name: 'submit_topic_conclusion', arguments: { title: '草稿', sections: [{ heading: '核心判断', layout: 'bullets', items: ['半成品'] }] } },
+      { type: 'toolCall', id: 'final', name: 'submit_topic_conclusion', arguments: canonical },
+    ]))(_m, _ctx, opts)
+  }
+
+  const result = await runUnifiedAgent({
+    skill: 'analysis-topic',
+    mcpUrl,
+    executionToken: 'tok',
+    model: testModel,
+    streamFn,
+    signal: AbortSignal.timeout(10_000),
+    onConclusionDelta: delta => deltas.push(delta),
+    onConclusionReset: reason => resets.push(reason),
+  })
+
+  assert.deepEqual(result, canonical)
+  assert.equal(turn, 2, 'no extra model turn is needed to resubmit')
+  assert.deepEqual(submitted, [canonical], 'only the last submit call reaches the platform')
+  assert.deepEqual(resets, ['retry'], 'only the in-message restart resets; skipping the earlier draft does not')
+  const finalTitle = deltas.slice(deltas.findLastIndex(d => d.type === 'title' && d.delta.startsWith('主'))).filter(d => d.type === 'title').map(d => d.delta).join('')
+  assert.equal(finalTitle, canonical.title)
+})
+
+test('runUnifiedAgent still blocks a submit call mixed with query tools in one turn', async t => {
+  const submitted = []
+  const canonical = { title: '单元结论', sections: [{ heading: '发现', layout: 'bullets', items: ['ok'] }] }
+  const mcpUrl = await startMockMcp(t, {
+    tools: [
+      { name: 'get_unit_context', description: 'ctx', inputSchema: { type: 'object', properties: {} } },
+      { name: 'query_dataset', description: 'query', inputSchema: { type: 'object', properties: {} } },
+      { name: 'submit_unit_conclusion', description: 'submit', inputSchema: { type: 'object', properties: { title: { type: 'string' }, sections: { type: 'array' } }, required: ['title', 'sections'] } },
+    ],
+    onCall: (name, args) => {
+      if (name !== 'submit_unit_conclusion') return { content: [{ type: 'text', text: '{}' }], isError: false }
+      submitted.push(args)
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: { accepted: true, conclusion: canonical }, isError: false }
+    },
+  })
+  let turn = 0
+  const streamFn = (_m, _ctx, opts) => {
+    turn++
+    const content = turn === 1
+      ? [{ type: 'toolCall', id: 'q', name: 'query_dataset', arguments: {} }, { type: 'toolCall', id: 's1', name: 'submit_unit_conclusion', arguments: canonical }]
+      : [{ type: 'toolCall', id: 's2', name: 'submit_unit_conclusion', arguments: canonical }]
+    return streamFromMessage(makeAssistantMessage(content))(_m, _ctx, opts)
+  }
+  const result = await runUnifiedAgent({
+    skill: 'rule-configuration', mcpUrl, executionToken: 'tok', model: testModel, streamFn, signal: AbortSignal.timeout(10_000),
+  })
+  assert.deepEqual(result, canonical)
+  assert.equal(turn, 2, 'the mixed submit is blocked and resubmitted alone')
+  assert.equal(submitted.length, 1)
+})
+
 test('runUnifiedAgent enforces validation limit, turn limit, provider rejection, and fatal MCP 401', async t => {
   const baseTools = [
     { name: 'get_topic_context', description: 'Context', inputSchema: { type: 'object', properties: {} } },

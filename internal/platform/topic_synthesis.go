@@ -194,7 +194,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	statusSink := conclusionStatusSinkFromContext(ctx)
 	var synthNotified sync.Once
 	handler := newAnalysisTopicMCPHandler(s, title, topicDesign, units, func(unitCtx context.Context, target []topicUnitConclusion) error {
-		runCtx := withoutConclusionDeltaSink(unitCtx)
+		runCtx := withoutConclusionRelay(unitCtx)
 		if statusSink != nil {
 			runCtx = withConclusionStatusSink(runCtx, statusSink)
 		}

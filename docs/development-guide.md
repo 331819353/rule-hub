@@ -45,13 +45,13 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 
 - `get_unit_context`：返回单元名称、Markdown `designMarkdown`、润色后的逻辑/样式规则及字段提示、各数据集元数据（`id`、`datasetId`、`name`、`rowCount`、`partial`、`columns` 及有界 `sampleRows`）。
 - `query_dataset`：在 Go 侧对已授权数据行执行确定性筛选、分组（`groupBy`）、精确数值聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）和采样，每条明细行附 1-based `_row` 行号供证据引用。所有算术聚合均在 Go 内完成，禁止模型心算。
-- `submit_unit_conclusion`：校验 `{ title, sections, references: [{ dataset, row }], tones? }` 的行号边界与数字溯源。校验通过返回 `{ accepted: true, conclusion }`，否则返回 `{ accepted: false, errors, feedback }`（`isError: true`）引导 Pi Agent 修正重交。
+- `submit_unit_conclusion`：接收 `{ title, sections, references?: [{ dataset, row }], tones? }`，不做业务校验，仅结构规范化（无效引用忽略）后返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`）。
 
 ### 3. 分析主题域（`/internal/v1/mcp/analysis-topic`）
 
 - `get_topic_context`：返回主题名称、`topicDesign` 以及按章节排序的单元清单 `[{ id, sectionCode, title, design }]`。
 - `get_unit_conclusions`：并发检查各单元的当日 Redis 结论缓存；未命中时由 Go 为该单元签发独立的 `rule-config` 执行令牌并并发调度全局 Pi Agent（`skill="rule-configuration"`）生成单元结论。向主题层仅返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，严格屏蔽底层原始明细行。
-- `submit_topic_conclusion`：校验 `{ title, sections, references: [string], tones? }` 中的单元与证据 ID 合法性及样式 JSON Pointer 路径，通过后返回规范化主题结论。
+- `submit_topic_conclusion`：接收 `{ title, sections, references?: [string], tones? }`，不做业务校验，无效的单元/证据 ID 直接忽略，结构规范化后返回主题结论；仅当没有任何可输出板块时返回错误。
 
 ## 业务配置、字段类型与版本发布
 

@@ -252,7 +252,7 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 		Fields: []topicAPIField{
 			{"event: status", "object", "前置准备与模块分析阶段的脱敏进度提示：{\"stage\":\"loading_data|planning|analyzing|analyzing_units|synthesizing|writing|retrying\",\"message\":\"...\",\"completed\"?:1,\"total\"?:4}"},
 			{"event: delta", "object", "结论撰写阶段逐字流式增量：type 支持 title / section_heading / section_layout / section_item / section_column / section_cell（含对应 index 与 delta）"},
-			{"event: reset", "object", "若流式草稿未通过平台校验触发重写，推送 {\"reason\":\"retry\"} 通知客户端清空重绘"},
+			{"event: reset", "object", "模型重新提交结论时由 Pi Agent 推送 {\"reason\":\"retry\"}，通知客户端清空重绘（平台原样直通）"},
 			{"event: conclusion (type=title)", "object", "校验完成后的规范结论标题事件：{\"type\":\"title\",\"title\":\"...\"}"},
 			{"event: conclusion (type=section)", "object", "校验完成后的规范结论分段事件：含 index（序号）、heading（分段标题）、layout（paragraphs / bullets / table）"},
 			{"section.items[]", "string[]", "layout 为 paragraphs 或 bullets 时的结论正文条目"},

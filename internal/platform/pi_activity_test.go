@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -128,60 +129,75 @@ func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 	}
 }
 
-type recordingDeltaSink struct {
-	onFirstDelta func()
-	deltas       []conclusionStreamDelta
-	resets       []string
+// recordingRelay captures relayed Pi SSE blocks in order.
+type recordingRelay struct {
+	onFirst func()
+	events  []string
+	blocks  []string
 }
 
-func (r *recordingDeltaSink) SendDelta(delta conclusionStreamDelta) error {
-	r.deltas = append(r.deltas, delta)
-	if len(r.deltas) == 1 && r.onFirstDelta != nil {
-		r.onFirstDelta()
+func (r *recordingRelay) RelayEvent(event string, block []byte) error {
+	r.events = append(r.events, event)
+	r.blocks = append(r.blocks, string(block))
+	if len(r.events) == 1 && r.onFirst != nil {
+		r.onFirst()
 	}
 	return nil
 }
 
-func (r *recordingDeltaSink) SendReset(reason string) error {
-	r.resets = append(r.resets, reason)
-	return nil
-}
+func (r *recordingRelay) Relayed() bool { return len(r.events) > 0 }
 
-// External SSE conclusion streaming receives incremental deltas before Pi finishes.
-func TestPiConclusionDeltasStreamedBeforeComplete(t *testing.T) {
+// External SSE conclusions: Pi's SSE events are forwarded verbatim before Pi
+// finishes, and the delivered conclusion is rebuilt from the relayed events.
+func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 	firstDelivered := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Accept") != previewStreamType {
-			t.Errorf("expected Accept=%q, got %q", previewStreamType, r.Header.Get("Accept"))
+		if r.Header.Get("Accept") != sseContentType {
+			t.Errorf("expected Accept=%q, got %q", sseContentType, r.Header.Get("Accept"))
 		}
-		if r.Header.Get(piStreamDeltasHeader) != "1" {
-			t.Errorf("expected %s=1, got %q", piStreamDeltasHeader, r.Header.Get(piStreamDeltasHeader))
-		}
-		if r.Header.Get(piStreamActivityHeader) != "0" {
-			t.Errorf("expected %s=0, got %q", piStreamActivityHeader, r.Header.Get(piStreamActivityHeader))
-		}
-		w.Header().Set("Content-Type", previewStreamType)
-		out := json.NewEncoder(w)
-		_ = out.Encode(body{"type": "delta", "data": body{"type": "title", "delta": "华东"}})
+		w.Header().Set("Content-Type", sseContentType+"; charset=utf-8")
+		_, _ = io.WriteString(w, "event: delta\ndata: {\"type\":\"title\",\"delta\":\"<b>华东</b>\"}\n\n")
 		_ = http.NewResponseController(w).Flush()
 		select {
 		case <-firstDelivered:
-			_ = out.Encode(body{"type": "delta", "data": body{"type": "title", "delta": "结论"}})
-			_ = out.Encode(body{"type": "complete", "data": body{"title": "华东结论", "sections": []any{}}})
+			_, _ = io.WriteString(w, "event: conclusion\ndata: {\"type\":\"title\",\"title\":\"华东结论\"}\n\n")
+			_, _ = io.WriteString(w, "event: conclusion\ndata: {\"type\":\"section\",\"index\":0,\"heading\":\"概览\",\"layout\":\"bullets\",\"items\":[\"增长\"]}\n\n")
+			_, _ = io.WriteString(w, "event: done\ndata: {\"done\":true}\n\n")
 		case <-r.Context().Done():
 		}
 	}))
 	defer upstream.Close()
 
 	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
-	sink := &recordingDeltaSink{onFirstDelta: func() { close(firstDelivered) }}
+	relay := &recordingRelay{onFirst: func() { close(firstDelivered) }}
 	var result topicConclusionReport
-	ctx := withConclusionDeltaSink(t.Context(), sink)
-	err := client.runSkill(ctx, unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result)
-	if err != nil {
+	ctx := withConclusionRelay(t.Context(), relay)
+	if err := client.runSkill(ctx, unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result); err != nil {
 		t.Fatalf("runSkill failed: %v", err)
 	}
-	if result.Title != "华东结论" || len(sink.deltas) != 2 || sink.deltas[0].Delta != "华东" || sink.deltas[1].Delta != "结论" {
-		t.Fatalf("unexpected result=%+v deltas=%+v", result, sink.deltas)
+	if !slices.Equal(relay.events, []string{"delta", "conclusion", "conclusion", "done"}) ||
+		relay.blocks[0] != "event: delta\ndata: {\"type\":\"title\",\"delta\":\"<b>华东</b>\"}\n\n" {
+		t.Fatalf("unexpected relay: %v %q", relay.events, relay.blocks)
+	}
+	if result.Title != "华东结论" || len(result.Sections) != 1 || result.Sections[0].Items[0] != "增长" {
+		t.Fatalf("unexpected rebuilt conclusion: %+v", result)
+	}
+}
+
+// A relayed Pi error ends the run without a platform retry.
+func TestPiConclusionSSERelayedErrorIsNotRetried(t *testing.T) {
+	calls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", sseContentType)
+		_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"PI_RUN_FAILED\",\"message\":\"分析结果暂未生成\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	relay := &recordingRelay{}
+	err := client.runSkill(withConclusionRelay(t.Context(), relay), unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &topicConclusionReport{})
+	if asProblem(err).Code != "PI_RUN_FAILED" || calls != 1 || !slices.Equal(relay.events, []string{"error"}) {
+		t.Fatalf("err=%v calls=%d events=%v", err, calls, relay.events)
 	}
 }

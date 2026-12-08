@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { publicConclusion, publicRunError } from '../dist/index.js'
 
 const host = '127.0.0.1'
 const piToken = 'unified-pi-test-token'
@@ -418,7 +419,7 @@ test('returns 503 when model is not configured and NDJSON 504 error frame on tim
   assert.equal(last.reason, 'timeout')
 })
 
-test('POST /internal/v1/agent/run streams incremental conclusion deltas and reset on validation retry', async t => {
+test('POST /internal/v1/agent/run streams the public SSE conclusion contract with deltas, reset, conclusion and done', async t => {
   const canonicalTopic = {
     method: 'unit-conclusions',
     title: '经营月报综合结论',
@@ -493,9 +494,7 @@ test('POST /internal/v1/agent/run streams incremental conclusion deltas and rese
     headers: {
       Authorization: `Bearer ${piToken}`,
       'Content-Type': 'application/json',
-      Accept: 'application/x-ndjson',
-      'X-RuleHub-Pi-Stream-Deltas': '1',
-      'X-RuleHub-Pi-Stream-Activity': '0',
+      Accept: 'text/event-stream',
     },
     body: JSON.stringify({
       skill: 'analysis-topic',
@@ -506,21 +505,50 @@ test('POST /internal/v1/agent/run streams incremental conclusion deltas and rese
   })
 
   assert.equal(res.status, 200)
-  const frames = (await res.text()).trim().split('\n').map(line => JSON.parse(line))
-  assert.equal(frames.filter(f => f.type === 'data').length, 0, 'activity frames should be suppressed when Stream-Activity=0')
+  assert.match(res.headers.get('content-type'), /^text\/event-stream/)
+  const raw = await res.text()
+  assert.ok(raw.endsWith('\n\n'), 'every SSE event block ends with a blank line')
+  const events = raw.trim().split('\n\n').map(block => {
+    const lines = block.split('\n')
+    const event = lines.find(line => line.startsWith('event: ')).slice(7)
+    const data = JSON.parse(lines.find(line => line.startsWith('data: ')).slice(6))
+    return { event, data }
+  })
+  assert.equal(events.filter(e => e.event === 'data' || e.data?.stage === 'executing').length, 0, 'no internal activity leaks into the public stream')
+  assert.deepEqual(events[0], { event: 'status', data: { stage: 'writing', message: '正在撰写最终结论…' } })
 
-  const resetIndex = frames.findIndex(f => f.type === 'reset')
-  assert.ok(resetIndex > 0, 'expected reset frame after rejected submission deltas')
-  assert.equal(frames[resetIndex].data.reason, 'retry')
+  const resetIndex = events.findIndex(e => e.event === 'reset')
+  assert.ok(resetIndex > 0, 'expected reset event after rejected submission deltas')
+  assert.equal(events[resetIndex].data.reason, 'retry')
 
-  const postResetDeltas = frames.slice(resetIndex + 1).filter(f => f.type === 'delta').map(f => f.data)
-  assert.ok(postResetDeltas.length > 3, 'expected multiple incremental delta frames')
+  const postResetDeltas = events.slice(resetIndex + 1).filter(e => e.event === 'delta').map(e => e.data)
+  assert.ok(postResetDeltas.length > 3, 'expected multiple incremental delta events')
   const titleText = postResetDeltas.filter(d => d.type === 'title').map(d => d.delta).join('')
   const itemText = postResetDeltas.filter(d => d.type === 'section_item' && d.index === 0 && d.itemIndex === 0).map(d => d.delta).join('')
   assert.equal(titleText, canonicalTopic.title)
   assert.equal(itemText, '收入增长 12%。')
 
-  const last = frames.at(-1)
-  assert.equal(last.type, 'complete')
-  assert.deepEqual(last.data, canonicalTopic)
+  const tail = events.slice(-3)
+  assert.deepEqual(tail, [
+    { event: 'conclusion', data: { type: 'title', title: canonicalTopic.title } },
+    { event: 'conclusion', data: { type: 'section', index: 0, heading: '核心判断', layout: 'paragraphs', items: ['收入增长 12%。'] } },
+    { event: 'done', data: { done: true } },
+  ])
+})
+
+test('publicConclusion and publicRunError keep the published SSE payload shapes', () => {
+  assert.deepEqual(publicConclusion({
+    method: 'x', evidence: [1], title: 'T',
+    sections: [{ heading: 'A', items: ['a'] }, { heading: 'B', layout: 'table', columns: ['c'], rows: [['1']], items: ['drop'] }, { heading: 'C', layout: 'bullets' }],
+  }), {
+    title: 'T',
+    sections: [
+      { heading: 'A', layout: 'paragraphs', items: ['a'] },
+      { heading: 'B', layout: 'table', columns: ['c'], rows: [['1']] },
+      { heading: 'C', layout: 'bullets', items: [] },
+    ],
+  })
+  assert.deepEqual(publicRunError(504, 'model_run_failed'), { code: 'PI_TIMEOUT', message: '分析结果暂未生成' })
+  assert.deepEqual(publicRunError(502, 'model_output_invalid'), { code: 'INVALID_PI_OUTPUT', message: '分析结果暂未生成' })
+  assert.deepEqual(publicRunError(502, 'model_run_failed'), { code: 'PI_RUN_FAILED', message: '分析结果暂未生成' })
 })
