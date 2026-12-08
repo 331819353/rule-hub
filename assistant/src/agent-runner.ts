@@ -630,9 +630,13 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   }
 
   const feedbackSuffix = feedback?.trim() ? `\n\n平台对上次运行的补充反馈：${feedback.trim()}` : ''
-  const structureConstraint = skill === 'analysis-topic'
-    ? '\n- 当 get_topic_context 返回 defaultDesign=false 时，一切输出信息必须严格按 topicDesign（及 expectedSections）执行，严禁擅作主张：设计 1 个板块就只输出 1 个板块，设计 2 个板块就只输出 2 个板块，数量、标题、顺序与内容范围必须 1 对 1 对齐；严禁遗漏、拆分或擅自新增任何未要求板块、分析维度、风险提示、建议或口径局限说明（未涉及的单元无需提及；仅涉及到的非完整单元在对应板块正文内简短注明）。同时每个板块必须对照 sectionRequirements 逐项覆盖设计列出的全部指标、示例链路、分级与预警类型，并以单元结论中的具体数值展开，严禁只写一句概括。'
-    : '\n- 当 get_unit_context 返回 defaultDesign=false 时，一切输出信息必须严格按 designMarkdown（及 expectedSections）执行，严禁擅作主张：设计 1 个板块就只输出 1 个板块，设计 2 个板块就只输出 2 个板块，数量、标题、顺序与内容范围必须 1 对 1 对齐；styleCards 仅负责视觉样式与重点强调；严禁遗漏、拆分或擅自新增任何未要求板块或口径说明；每个板块须对照 sectionRequirements 逐项覆盖设计列出的全部要素并以查数得到的具体数值展开。'
+  // How the design guides the run. The design is an analysis brief (what to
+  // look at, which metrics and thresholds matter), not text to re-emit, so the
+  // prompt asks the agent to understand it and write from data, and leaves the
+  // section layout to the agent unless the author declared display titles.
+  const designName = skill === 'analysis-topic' ? 'topicDesign' : 'designMarkdown'
+  const evidenceSource = skill === 'analysis-topic' ? '各单元结论与证据' : 'query_dataset 查到的数据'
+  const structureConstraint = `\n- 当 defaultDesign=false 时，${designName} 是作者给你的分析指引：说明要分析什么、关注哪些指标与维度、按什么口径与阈值判断。请先理解其意图，再依据${evidenceSource}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n- 板块的数量、标题与版式按分析结果自行组织；仅当上下文返回 expectedSections（作者明确声明的展示标题）时，需包含这些板块并保持顺序，sectionRequirements 只用于理解各板块要回答什么。\n- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。`
   const systemPrompt = `${loadedInstructions}
 
 运行约束：
@@ -733,8 +737,8 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     notes: Array.isArray(task.notes) ? task.notes : [],
   }
   const initialPrompt = skill === 'analysis-topic'
-    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 topicDesign，再获取各单元结论，严格按照 topicDesign（及 expectedSections）规定的分块数量、标题与顺序完成综合后通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增或拆分未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
-    : `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取完整上下文与 designMarkdown，通过工具查数核对后严格按照 designMarkdown（及 expectedSections）规定的分块数量、标题与顺序通过 ${submitToolName} 提交结论（defaultDesign=false 时严禁擅自新增或拆分未要求的板块）。\n任务信息：${JSON.stringify(taskPayload)}`
+    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，围绕该意图做跨单元综合，并通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
+    : `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取上下文与 designMarkdown，按作者的分析意图通过工具查数，再依据查数结果撰写结论并通过 ${submitToolName} 提交。\n任务信息：${JSON.stringify(taskPayload)}`
 
   try {
     await agent.prompt(initialPrompt)

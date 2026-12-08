@@ -97,14 +97,14 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "提交结构化分析单元结论并进行设计思路板块对齐、行号范围与结构校验。当 defaultDesign=false 时，sections 必须严格按 designMarkdown（及 expectedSections）规定的板块数量、标题与顺序输出，严禁遗漏、打乱顺序或擅自新增未要求板块（如数据范围与口径说明等），且每个板块须逐项覆盖 sectionRequirements 列出的全部要素；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "提交结构化分析单元结论，平台校验行号范围与结构。designMarkdown 是分析指引，结论须用查数结果自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"title": body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
-						"description": "严格按 designMarkdown（及 expectedSections）规定的板块结构与顺序组织的板块列表；defaultDesign=false 时严禁擅自新增或拆分未要求板块；items、columns 与 rows 单元格支持安全白名单行内 HTML",
+						"description": "按分析结果组织的板块列表（存在 expectedSections 时包含其声明的展示标题并保持顺序）；items、columns 与 rows 单元格支持安全白名单行内 HTML",
 						"items": body{
 							"type": "object",
 							"properties": body{
@@ -194,7 +194,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		"datasets":        datasets,
 	}
 	if len(job.missing) > 0 {
-		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，请在涉及这些数据的对应板块正文中简短说明缺口，不要为此另起「数据范围与口径说明」等独立板块，也不要推测缺失数据。"
+		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"
 	}
 	if structureReq != "" {
 		payload["structureRequirement"] = structureReq
@@ -421,14 +421,14 @@ func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_topic_conclusion",
-			Description: "提交主题级最终综合结论，并校验是否严格遵循主题设计思路（topicDesign）的分块结构、引用的单元/证据标识与样式路径。当 defaultDesign=false 时，sections 必须严格按 topicDesign 的分块与顺序组织，严禁擅自新增未要求的附加板块（如关键推论与风险提示、口径与数据局限等）；同时每个板块须逐项覆盖 sectionRequirements 列出的全部要素（指标、示例链路、分级如 P0/P1/P2、命名标签与预警类型），缺少明确要素或内容只有一句概括的板块会被拒收。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。校验通过后返回规范结论；未通过时返回具体错误以便修正。",
+			Description: "提交主题级最终综合结论，平台校验引用的单元/证据标识与样式路径。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。校验通过后返回规范结论；未通过时返回具体错误以便修正。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"title": body{"type": "string", "description": "简体中文主题结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
-						"description": "严格按 topicDesign 规定的分块结构与顺序组织的板块列表；defaultDesign=false 时禁止擅自新增设计思路未要求的附加板块；items 与表格单元格支持安全白名单行内 HTML 样式",
+						"description": "按综合分析结果组织的板块列表（存在 expectedSections 时包含其声明的展示标题并保持顺序）；items 与表格单元格支持安全白名单行内 HTML 样式",
 						"items": body{
 							"type": "object",
 							"properties": body{

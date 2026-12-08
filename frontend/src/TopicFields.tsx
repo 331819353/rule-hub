@@ -34,7 +34,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path }: EditP
         onChange={event => change({ ...config, description: event.target.value })} />
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
-      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后作为分析要求与判断依据，正文不会原样输出。需要固定结论板块标题时，请用「展示标题」明确声明。"
+      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明。"
       renderPreview={previewMarkdown} onChange={designMarkdown => change({ ...config, designMarkdown })}
       savedFiles={attachments.map(({ attachmentId, name, size }) => ({
         id: attachmentId, name, size, href: adminPath + path + '/attachments/' + encodeURIComponent(attachmentId),

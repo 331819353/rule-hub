@@ -7,26 +7,6 @@ import (
 	"unicode"
 )
 
-type designBoilerplateRule struct {
-	headingPattern *regexp.Regexp
-	designKeywords []string
-}
-
-var unrequestedSectionRules = []designBoilerplateRule{
-	{
-		headingPattern: regexp.MustCompile(`(?i)(?:口[径徑][与與].*局限|[数數][据據]局限|口[径徑][说說]明|口[径徑]提示|局限性?[说說]明|局限性?[与與]口[径徑]|局限性?[与與][边邊]界|完整度[说說]明|[数數][据據]完整度|[数數][据據][范範][围圍][与與]口[径徑]|[数數][据據][范範][围圍][与與]局限|[数數][据據]缺失[说說]明|口[径徑][与與][数數][据據][说說]明|口[径徑][与與][边邊]界|[边邊]界[与與]局限|[说說]明[与與]局限)`),
-		designKeywords: []string{"口径", "口徑", "局限", "完整度", "数据缺失", "數據缺失", "边界说明", "邊界說明", "数据说明", "數據說明", "数据范围", "數據範圍"},
-	},
-	{
-		headingPattern: regexp.MustCompile(`(?i)(?:[关關][键鍵]推[论論]|核心推[论論]|推[论論][与與][风風][险險]|[风風][险險]提示|[风風][险險][预預]警|[风風][险險][与與]提示|[风風][险險][与與]建[议議]|[风風][险險][与與][关關]注|[潜潛]在[风風][险險]|主要[风風][险險])`),
-		designKeywords: []string{"推论", "推論", "风险", "風險", "预警", "預警", "隐患", "隱患", "警示"},
-	},
-	{
-		headingPattern: regexp.MustCompile(`(?i)(?:管理洞察[与與]行[动動]建[议議]|行[动動]建[议議]|[业業][务務]建[议議]|[后後][续續]建[议議]|管理建[议議]|改[进進]建[议議]|[优優]化建[议議]|[结結][论論][与與]建[议議])`),
-		designKeywords: []string{"建议", "建議", "举措", "舉措", "措施", "行动", "行動", "对策", "對策", "改进", "改進", "优化", "優化", "方案"},
-	},
-}
-
 var (
 	mdHeadingLinePattern     = regexp.MustCompile(`^(#{1,3})\s+(.+?)\s*#*$`)
 	numberedBoldItemPattern  = regexp.MustCompile(`^(?:\d+[.、)）]|[一二三四五六七八九十]+[、.）)]|[-*•])\s*\*\*([^*\r\n]{2,36}?)\*\*(?:\s*[：:（(—–-]|$)`)
@@ -386,32 +366,6 @@ func extractExplicitSectionCount(design string) int {
 	}
 }
 
-func isUnrequestedBoilerplateSection(heading, design string) bool {
-	if strings.TrimSpace(design) == "" {
-		return false
-	}
-	plain := strings.TrimSpace(stripConclusionInlineHTML(heading))
-	if plain == "" {
-		return false
-	}
-	for _, rule := range unrequestedSectionRules {
-		if !rule.headingPattern.MatchString(plain) {
-			continue
-		}
-		authorized := false
-		for _, kw := range rule.designKeywords {
-			if strings.Contains(design, kw) {
-				authorized = true
-				break
-			}
-		}
-		if !authorized {
-			return true
-		}
-	}
-	return false
-}
-
 func significantRunes(s string) []rune {
 	var out []rune
 	for _, r := range strings.ToLower(cleanSectionHeading(s)) {
@@ -478,107 +432,54 @@ func headingMatchesExpected(actual, expected string) bool {
 	return false
 }
 
-// validateDesignSectionAlignment verifies that submitted conclusion sections
-// strictly align with the author's custom design:
-//   - When design declares an explicit section outline (extractDesignSections),
-//     every expected section must be present in order with no extra unrequested sections.
-//   - When design is free-form prose, common unrequested boilerplate sections
-//     (口径与数据局限 / 关键推论与风险提示 / 行动建议) are rejected unless mentioned in design.
+// validateDesignSectionAlignment checks a submitted conclusion against the
+// author's design with as few hard rules as possible. The design is guidance
+// for what to analyze, not an output template, so only two things are
+// enforced:
+//   - when the design explicitly declares display titles (extractDesignSections),
+//     every declared title must appear, in the declared order; additional
+//     sections chosen by the agent are allowed;
+//   - conclusion text must not copy the design body verbatim (designEchoIssues).
+//
+// Section counts, per-section element coverage, minimum lengths and
+// "unrequested" headings are deliberately not validated: they pushed the agent
+// to restate the design instead of analyzing data.
 func validateDesignSectionAlignment(sections []topicConclusionBlock, design string) []string {
 	if strings.TrimSpace(design) == "" || len(sections) == 0 {
 		return nil
 	}
 	var errs []string
-	expected := extractDesignSections(design)
-	if len(expected) == 0 {
-		if explicitCount := extractExplicitSectionCount(design); explicitCount > 0 && len(sections) != explicitCount {
-			errs = append(errs, fmt.Sprintf("设计思路要求严格输出 %d 个板块，但当前提交了 %d 个板块，请严格按设计思路规定的板块数量与内容输出，不得擅自增减", explicitCount, len(sections)))
-		}
-		for i, sec := range sections {
-			plain := strings.TrimSpace(stripConclusionInlineHTML(sec.Heading))
-			if isUnrequestedBoilerplateSection(plain, design) {
-				errs = append(errs, fmt.Sprintf("sections[%d]「%s」属于设计思路未要求的附加板块，请删除该板块并严格按设计思路输出（缺失或局部数据的限制仅在涉及对应内容时简短融入正文内，不要另起板块）", i, plain))
-			}
-		}
-		return errs
-	}
-
-	// Map each submitted section to the best matching expected index.
-	matchedExpected := make([]int, len(expected))
-	for i := range matchedExpected {
-		matchedExpected[i] = -1
-	}
-	var unrequested []string
-	var duplicateFor []string
-	for i, sec := range sections {
-		plain := strings.TrimSpace(stripConclusionInlineHTML(sec.Heading))
-		best := -1
+	if expected := extractDesignSections(design); len(expected) > 0 {
+		// Map each declared title to the first unused submitted section that
+		// matches it; -1 means the title is missing.
+		position := make([]int, len(expected))
+		used := make([]bool, len(sections))
+		var missing []string
 		for j, exp := range expected {
-			if headingMatchesExpected(plain, exp) {
-				if matchedExpected[j] == -1 {
-					best = j
+			position[j] = -1
+			for i, sec := range sections {
+				if !used[i] && headingMatchesExpected(strings.TrimSpace(stripConclusionInlineHTML(sec.Heading)), exp) {
+					position[j], used[i] = i, true
 					break
 				}
-				if best == -1 {
-					best = j
+			}
+			if position[j] == -1 {
+				missing = append(missing, "「"+exp+"」")
+			}
+		}
+		expectedList := strings.Join(expected, "」→「")
+		if len(missing) > 0 {
+			errs = append(errs, fmt.Sprintf(
+				"设计思路明确声明了展示标题，缺少：%s。请补上这些板块（按「%s」的顺序），内容依据查数结果撰写",
+				strings.Join(missing, "、"), expectedList,
+			))
+		} else {
+			for j := 1; j < len(position); j++ {
+				if position[j] < position[j-1] {
+					errs = append(errs, fmt.Sprintf("声明的展示标题顺序为「%s」，请按此顺序排列对应板块", expectedList))
+					break
 				}
 			}
-		}
-		if best == -1 {
-			unrequested = append(unrequested, fmt.Sprintf("「%s」", plain))
-			continue
-		}
-		if matchedExpected[best] != -1 {
-			duplicateFor = append(duplicateFor, fmt.Sprintf("「%s」（与「%s」重复拆分）", plain, expected[best]))
-			continue
-		}
-		matchedExpected[best] = i
-	}
-
-	var missing []string
-	for j, exp := range expected {
-		if matchedExpected[j] == -1 {
-			missing = append(missing, fmt.Sprintf("「%s」", exp))
-		}
-	}
-
-	expectedList := strings.Join(expected, "」→「")
-	if len(unrequested) > 0 {
-		errs = append(errs, fmt.Sprintf(
-			"设计思路明确规定了 %d 个板块（「%s」），以下板块不在设计思路结构内：%s。请删除多余板块并严格按设计思路输出这 %d 个板块（非完整或缺失数据的说明请简短融入对应板块正文内，不要另起板块）",
-			len(expected), expectedList, strings.Join(unrequested, "、"), len(expected),
-		))
-	}
-	if len(duplicateFor) > 0 {
-		errs = append(errs, fmt.Sprintf(
-			"设计思路明确规定了 %d 个板块（「%s」），请勿将单个设计板块拆分为多个板块（重复拆分：%s），请合并归位",
-			len(expected), expectedList, strings.Join(duplicateFor, "、"),
-		))
-	}
-	if len(missing) > 0 {
-		errs = append(errs, fmt.Sprintf(
-			"缺少设计思路规定的板块：%s。请按顺序完整输出这 %d 个板块：「%s」",
-			strings.Join(missing, "、"), len(expected), expectedList,
-		))
-	}
-	if len(errs) == 0 && len(sections) == len(expected) {
-		for j := 1; j < len(matchedExpected); j++ {
-			if matchedExpected[j] < matchedExpected[j-1] {
-				errs = append(errs, fmt.Sprintf(
-					"板块顺序与设计思路不一致，请严格按顺序输出这 %d 个板块：「%s」",
-					len(expected), expectedList,
-				))
-				break
-			}
-		}
-	}
-	if len(errs) == 0 {
-		specs := extractDesignSectionSpecs(design)
-		for j, secIdx := range matchedExpected {
-			if secIdx < 0 || j >= len(specs) {
-				continue
-			}
-			errs = append(errs, designSectionCoverageIssues(sections[secIdx], specs[j])...)
 		}
 	}
 	errs = append(errs, designEchoIssues(sections, design)...)
@@ -655,124 +556,34 @@ func designEchoIssues(sections []topicConclusionBlock, design string) []string {
 	return errs
 }
 
-var (
-	// requirementCodePattern matches short ASCII codes the author uses as
-	// explicit markers, such as P0/P1/P2 tiers or Q3/Q4 periods.
-	requirementCodePattern = regexp.MustCompile(`\b[A-Z]{1,3}[0-9]{1,2}\b`)
-	// requirementQuotedPattern matches short quoted labels the author asks the
-	// conclusion to name explicitly, e.g. “增长引擎” or 「头号短板」.
-	requirementQuotedPattern = regexp.MustCompile(`[“「『"]([^“”「」『』"\r\n]{2,8})[”」』"]`)
-)
-
-// sectionPlainText concatenates the visible text of a submitted section
-// (items, table header and cells) with inline HTML removed.
-func sectionPlainText(sec topicConclusionBlock) string {
-	var b strings.Builder
-	for _, item := range sec.Items {
-		b.WriteString(stripConclusionInlineHTML(item))
-		b.WriteString("\n")
-	}
-	for _, col := range sec.Columns {
-		b.WriteString(stripConclusionInlineHTML(col))
-		b.WriteString(" ")
-	}
-	for _, row := range sec.Rows {
-		for _, cell := range row {
-			b.WriteString(stripConclusionInlineHTML(cell))
-			b.WriteString(" ")
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
-// requirementMarkers lists the explicit markers in a section requirement that
-// the submitted section must name verbatim: tier/period codes and short
-// quoted labels. Markers are de-duplicated in order of appearance.
-func requirementMarkers(requirement string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(m string) {
-		m = strings.TrimSpace(m)
-		if m != "" && !seen[m] {
-			seen[m] = true
-			out = append(out, m)
-		}
-	}
-	for _, m := range requirementCodePattern.FindAllString(requirement, -1) {
-		add(m)
-	}
-	for _, m := range requirementQuotedPattern.FindAllStringSubmatch(requirement, -1) {
-		if !strings.ContainsAny(m[1], "，,。；;：:（）()—-/") {
-			add(m[1])
-		}
-	}
-	return out
-}
-
-// designSectionCoverageIssues checks that a submitted section actually covers
-// what the design asks of it, not just its heading:
-//   - every explicit marker in the requirement (P0/P1/P2, quoted labels) appears;
-//   - the section is not a one-line placeholder: its visible text must be at
-//     least as long as the requirement's meaningful text, clamped to 40–120 runes.
-func designSectionCoverageIssues(sec topicConclusionBlock, spec designSectionSpec) []string {
-	requirement := strings.TrimSpace(spec.Requirement)
-	if requirement == "" {
-		return nil
-	}
-	var errs []string
-	text := sectionPlainText(sec)
-	var missing []string
-	for _, marker := range requirementMarkers(requirement) {
-		if !strings.Contains(strings.ToUpper(text), strings.ToUpper(marker)) {
-			missing = append(missing, "「"+marker+"」")
-		}
-	}
-	if len(missing) > 0 {
-		errs = append(errs, fmt.Sprintf(
-			"板块「%s」缺少设计思路明确要求的要素：%s。请对照该板块的设计要求（%s）逐项补全",
-			spec.Heading, strings.Join(missing, "、"), requirement,
-		))
-	}
-	reqRunes := len(significantRunes(requirement))
-	if reqRunes >= 20 {
-		minRunes := min(max(reqRunes, 40), 120)
-		if got := len(significantRunes(text)); got < minRunes {
-			errs = append(errs, fmt.Sprintf(
-				"板块「%s」内容过于单薄（仅 %d 字），未充分覆盖设计思路对该板块的要求：%s。请依据各单元结论中的具体数值与发现，逐项覆盖该要求列出的每个指标、维度、示例链路、分级与预警类型（数据缺失的要素在正文中注明暂缺），不要只写一句概括",
-				spec.Heading, got, requirement,
-			))
-		}
-	}
-	return errs
-}
-
-// designStructureRequirement returns the structure instruction sent to the
-// agent, the expected section headings, and per-section requirement specs.
-// The design body is analysis guidance: expected section titles are only sent
-// when the design explicitly declares display titles. The instruction also
-// forbids re-emitting the design text as the conclusion.
+// designStructureRequirement returns the guidance sent to the agent, the
+// explicitly declared display titles, and the notes the design gives for each
+// declared title.
+//
+// The design body tells the agent what to analyze and how to judge it; it is
+// not output text. The guidance therefore only asks the agent to use the design
+// as direction, write every sentence from queried data, and — when the author
+// explicitly declared display titles — keep those titles in order. Everything
+// else (section count, headings, layout, extra observations) is left to the
+// agent's judgment.
 func designStructureRequirement(design string) (string, []string, []designSectionSpec) {
 	if strings.TrimSpace(design) == "" {
 		return "", nil, nil
 	}
-	const coverage = "每个板块内必须完整覆盖设计思路对该板块列出的全部要素（指标、维度、对比、示例链路、分级、预警类型与命名标签），依据单元结论中的具体数值逐项展开，不得只写一句概括或遗漏任一要素；设计要求的要素若因数据缺失无法给出，在该板块正文中注明暂缺。结论正文必须依据单元结论与证据中的真实数据重新撰写，严禁原样复述设计思路正文；设计中的文案模板与输出示例只用于约定格式与口径，必须用查数得到的真实数据替换占位符与示例数值，不得把模板原文或示例数值当作结论输出。"
+	const guidance = "设计思路说明本次要分析什么、关注哪些指标与维度、按什么口径和阈值判断，用来指导你查数与分析，不是要输出的文本。请先理解设计意图，再用工具取得真实数据，用自己的话写出数据呈现的发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值只说明格式与口径，须换成真实结果。板块的数量、标题与版式按分析结果自行组织，便于业务读者阅读即可。"
 	specs := extractDesignSectionSpecs(design)
 	if len(specs) > 0 {
 		expected := make([]string, len(specs))
 		for i, spec := range specs {
 			expected[i] = spec.Heading
 		}
-		return fmt.Sprintf(
-			"设计思路已明确声明展示标题。必须且只能输出这 %d 个 section（「%s」，顺序与标题严格对齐），严禁遗漏、打乱顺序、拆分多余板块或新增展示标题未要求的板块与分析维度。%s各板块的具体要求见 sectionRequirements，请逐条对照自检。设计思路正文是分析要求与依据，不是要原样输出的内容。",
-			len(specs), strings.Join(expected, "」→「"), coverage,
+		return guidance + fmt.Sprintf(
+			"作者明确声明了展示标题（「%s」），请包含这些板块并保持该顺序；sectionRequirements 是各板块的分析要点，用来理解要回答什么，不要照抄。如确有必要，可在其后补充其他板块。",
+			strings.Join(expected, "」→「"),
 		), expected, specs
 	}
 	if explicitCount := extractExplicitSectionCount(design); explicitCount > 0 {
-		return fmt.Sprintf(
-			"设计思路是分析要求与判断依据，不是要原样输出的文本。设计思路要求严格输出 %d 个板块，请基于单元结论按实际数据自行提炼板块标题与内容，严禁擅自增减板块、照搬设计思路中的小标题，或补充设计思路未要求的板块与分析维度。%s",
-			explicitCount, coverage,
-		), nil, nil
+		return guidance + fmt.Sprintf("设计思路提到希望输出 %d 个板块，请尽量按此组织。", explicitCount), nil, nil
 	}
-	return "设计思路正文是分析要求与判断依据，不是要原样输出的文本，设计思路中的小标题也不等于结论板块标题。请基于单元结论与证据按实际数据自行组织 1 至 10 个业务板块并重新撰写正文，只输出设计思路明确要求的分析内容；严禁擅自新增未要求的板块、维度、风险提示、行动建议或口径局限说明。" + coverage, nil, nil
+	return guidance, nil, nil
 }

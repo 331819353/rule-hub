@@ -119,17 +119,16 @@ func TestExtractDesignSections(t *testing.T) {
 		t.Fatalf("expected 0 explicit count, got %d", got)
 	}
 
-	// Explicit count prose locks exact section count even without headings.
+	// A section count in prose is guidance for the agent, not a hard rule.
 	if errs := validateDesignSectionAlignment([]topicConclusionBlock{
 		{Heading: "销售表现", Layout: "bullets", Items: []string{"ok"}},
 		{Heading: "库存表现", Layout: "bullets", Items: []string{"extra"}},
-	}, "只输出一个板块，总结各区域营收与达成率"); len(errs) == 0 {
-		t.Fatalf("expected 2 sections to be rejected when design requests 1 section")
-	}
-	if errs := validateDesignSectionAlignment([]topicConclusionBlock{
-		{Heading: "销售表现", Layout: "bullets", Items: []string{"ok"}},
 	}, "只输出一个板块，总结各区域营收与达成率"); len(errs) != 0 {
-		t.Fatalf("expected 1 section to pass, got %v", errs)
+		t.Fatalf("section count in prose must not reject submissions, got %v", errs)
+	}
+	req, _, _ := designStructureRequirement("只输出一个板块，总结各区域营收与达成率")
+	if !strings.Contains(req, "1 个板块") {
+		t.Fatalf("expected section count to be passed as guidance, got %s", req)
 	}
 }
 
@@ -153,10 +152,10 @@ func TestValidateDesignSectionAlignment(t *testing.T) {
 		t.Fatalf("expected aligned sections to pass, got %v", errs)
 	}
 
-	// Extra unrequested section (e.g. 数据范围与口径说明) rejected.
+	// Additional sections chosen by the agent are allowed.
 	withExtra := append([]topicConclusionBlock{block("数据范围与口径说明")}, okSections...)
-	if errs := validateDesignSectionAlignment(withExtra, design); len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "数据范围与口径说明") {
-		t.Fatalf("expected extra section rejection, got %v", errs)
+	if errs := validateDesignSectionAlignment(withExtra, design); len(errs) != 0 {
+		t.Fatalf("expected extra section to be allowed, got %v", errs)
 	}
 
 	// Missing section rejected.
@@ -170,10 +169,15 @@ func TestValidateDesignSectionAlignment(t *testing.T) {
 		t.Fatalf("expected out-of-order rejection, got %v", errs)
 	}
 
-	// Duplicate split of one section rejected.
+	// Splitting one declared section into several is the agent's choice.
 	dupSplit := []topicConclusionBlock{block("库存周转健康度"), block("库存周转健康度明细"), block("售后履约与质量缺陷"), block("供应链与品控建议")}
-	if errs := validateDesignSectionAlignment(dupSplit, design); len(errs) == 0 {
-		t.Fatalf("expected duplicate split rejection")
+	if errs := validateDesignSectionAlignment(dupSplit, design); len(errs) != 0 {
+		t.Fatalf("expected split section to be allowed, got %v", errs)
+	}
+
+	// Free-form designs never constrain headings, including risk or advice sections.
+	if errs := validateDesignSectionAlignment([]topicConclusionBlock{block("关键推论与风险提示")}, "分析各区域销售表现"); len(errs) != 0 {
+		t.Fatalf("free-form design must not reject headings, got %v", errs)
 	}
 }
 
@@ -205,19 +209,17 @@ func TestRuleConfigMCPEnforcesUnitDesignAlignmentAndMissingDatasetNotice(t *test
 		t.Fatalf("expected 3 expectedSections, got %+v", ctxBody["expectedSections"])
 	}
 
-	// Submitting extra "数据范围与口径说明" section must fail validation.
+	// Missing a declared title fails validation.
 	badArgs, _ := json.Marshal(body{
 		"title": "库存与售后结论",
 		"sections": []body{
-			{"heading": "数据范围与口径说明", "layout": "paragraphs", "items": []string{"售后API缺失"}},
 			{"heading": "库存周转健康度", "layout": "bullets", "items": []string{"NORTH 周转 78.8 天"}},
 			{"heading": "售后履约与质量缺陷", "layout": "bullets", "items": []string{"售后API缺失，仅看宽表"}},
-			{"heading": "供应链与品控建议", "layout": "bullets", "items": []string{"NORTH 停止补货"}},
 		},
 		"references": []body{{"dataset": "d1", "row": 1}},
 	})
 	if res := handler.call(t.Context(), "submit_unit_conclusion", badArgs); !res.IsError {
-		t.Fatalf("expected unit submission with extra section to be rejected")
+		t.Fatalf("expected unit submission missing a declared title to be rejected")
 	}
 
 	// Submitting exact 3 aligned sections passes.
@@ -261,12 +263,6 @@ func TestExtractDesignSectionSpecsCapturesRequirements(t *testing.T) {
 	}
 	if !strings.Contains(specs[3].Requirement, "P2") || strings.Contains(specs[3].Requirement, "**") {
 		t.Fatalf("spec[3] requirement = %q", specs[3].Requirement)
-	}
-	if got := requirementMarkers(specs[3].Requirement); !slices.Equal(got, []string{"P0", "P1", "P2"}) {
-		t.Fatalf("markers = %v", got)
-	}
-	if got := requirementMarkers(specs[0].Requirement); !slices.Contains(got, "增长引擎") || !slices.Contains(got, "头号短板") {
-		t.Fatalf("quoted markers = %v", got)
 	}
 
 	md := extractDesignSectionSpecs("## 一、销售表现\n1. 华东：重点关注增速。\n\n## 二、库存健康度\n周转低于 7 天预警。")
@@ -344,52 +340,35 @@ func TestDesignEchoIssuesRejectsCopiedDesign(t *testing.T) {
 	}
 }
 
-// TestValidateDesignSectionCoverage reproduces the thin one-line topic output
-// (correct headings, missing content) and checks it is rejected, while a
-// section-complete submission passes.
-func TestValidateDesignSectionCoverage(t *testing.T) {
-	thin := []topicConclusionBlock{
-		{Heading: "执行摘要与整体经营判定", Layout: "paragraphs", Items: []string{"整体营收160,085,395.62元，达成103.09%，同比11.72%。", "促销投放效率数据未能读取。"}},
+// TestValidateDesignSectionDoesNotEnforceCoverage checks that short sections
+// with the declared titles are accepted: the design guides the analysis, and
+// the platform no longer demands that every requirement phrase be restated.
+func TestValidateDesignSectionDoesNotEnforceCoverage(t *testing.T) {
+	short := []topicConclusionBlock{
+		{Heading: "执行摘要与整体经营判定", Layout: "paragraphs", Items: []string{"整体营收160,085,395.62元，达成103.09%，同比11.72%。"}},
 		{Heading: "跨单元归因联动", Layout: "paragraphs", Items: []string{"北方大区空调线下渠道达成与毛利双低，叠加库存滞销。"}},
 		{Heading: "分域诊断要点", Layout: "paragraphs", Items: []string{"销售预算达成整体103.09%，NORTH为唯一负缺口大区。"}},
-		{Heading: "分层级行动建议", Layout: "paragraphs", Items: []string{"P0立即止血：限期整改北方空调线下门店。"}},
+		{Heading: "分层级行动建议", Layout: "paragraphs", Items: []string{"限期整改北方空调线下门店。"}},
 	}
-	errs := strings.Join(validateDesignSectionAlignment(thin, realTopicDesign), ";")
-	for _, want := range []string{"「P1」", "「P2」", "增长引擎", "过于单薄"} {
-		if !strings.Contains(errs, want) {
-			t.Fatalf("expected %q in errors, got %s", want, errs)
-		}
+	if errs := validateDesignSectionAlignment(short, realTopicDesign); len(errs) != 0 {
+		t.Fatalf("expected data-based short sections to pass, got %v", errs)
 	}
 
-	full := []topicConclusionBlock{
-		{Heading: "执行摘要与整体经营判定", Layout: "bullets", Items: []string{
-			"整体营收 160,085,395.62 元，预算达成 103.09%，同比增长 11.72%，整体毛利率 38.6%。",
-			"<span class=\"badge met\">增长引擎</span>：华东大区线上渠道冰箱与洗衣机，达成率 121.4%。",
-			"<span class=\"badge critical\">头号短板</span>：北方大区线下空调，达成率 77.77%，毛利率偏低。",
-			"促销 ROI 本次暂缺数据；库存与售后整体健康度承压，滞销与高严重度投诉并存。",
-		}},
-		{Heading: "跨单元归因联动", Layout: "bullets", Items: []string{
-			"北方大区线下空调：预算达成 77.77%、毛利偏低、同比下滑，同时渠道库存周转 78.8 天超 60 天滞销线，形成压货—降价—毛利下滑链路。",
-			"华东大区冰箱/洗衣机：高增长叠加周转低于 7 天，存在断货风险。",
-		}},
-		{Heading: "分域诊断要点", Layout: "bullets", Items: []string{
-			"销售预算：NORTH 为唯一低达成（<90%）大区，达成 77.77%。",
-			"全渠道促销 ROI：数据本次暂缺，无法判定低 ROI（<3.0）项。",
-			"库存：华东冰箱周转 5.2 天断货预警；北方空调周转 78.8 天滞销预警。",
-			"售后：高严重度质量投诉集中在压缩机故障。",
-		}},
-		{Heading: "分层级行动建议", Layout: "bullets", Items: []string{
-			"P0 立即止血：北方空调线下停止补货并限期去化 78.8 天库存。",
-			"P1 经营提效：华东冰箱洗衣机提高安全库存，避免断货。",
-			"P2 长效机制：建立周转与达成联动预警机制，按月复盘。",
-		}},
-	}
-	if errs := validateDesignSectionAlignment(full, realTopicDesign); len(errs) != 0 {
-		t.Fatalf("expected full submission to pass, got %v", errs)
+	copied := append([]topicConclusionBlock(nil), short...)
+	copied[2] = topicConclusionBlock{Heading: "分域诊断要点", Layout: "paragraphs", Items: []string{
+		"提炼销售预算达成、全渠道促销ROI、库存与售后质量的关键数据结论，不遗漏任何低达成（<90%）、低ROI（<3.0）、断货（<7天）/滞销（>60天）或高严重度投诉预警。",
+	}}
+	if errs := validateDesignSectionAlignment(copied, realTopicDesign); len(errs) == 0 {
+		t.Fatalf("expected copied design requirement to be rejected")
 	}
 
-	_, expected, specs := designStructureRequirement(realTopicDesign)
+	req, expected, specs := designStructureRequirement(realTopicDesign)
 	if len(expected) != 4 || len(specs) != 4 || specs[2].Requirement == "" {
 		t.Fatalf("designStructureRequirement specs = %v / %+v", expected, specs)
+	}
+	for _, banned := range []string{"严禁擅作主张", "必须且只能", "逐项覆盖"} {
+		if strings.Contains(req, banned) {
+			t.Fatalf("guidance must not contain hard constraint %q: %s", banned, req)
+		}
 	}
 }

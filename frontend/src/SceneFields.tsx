@@ -19,7 +19,7 @@ export function SceneAnalysis({ config, change, readOnly }: SceneEditProps) {
   ].filter(Boolean).join('\n\n')).join('\n\n') : textValue(config.analysisMarkdown)
   return <DesignMarkdown value={markdown} readOnly={readOnly}
     hint={legacy ? '原有分析说明已转换为可编辑的 Markdown。'
-      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后作为分析要求与判断依据，正文不会原样输出。需要固定结论板块标题时，请用「展示标题」明确声明。'}
+      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明。'}
     onChange={analysisMarkdown => change({ ...config, analysisMarkdown })} />
 }
 

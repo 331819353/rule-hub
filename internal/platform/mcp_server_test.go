@@ -276,7 +276,7 @@ func TestAnalysisTopicMCPEndToEndWithNestedUnitMCP(t *testing.T) {
 	}
 }
 
-func TestAnalysisTopicMCPRejectsUnrequestedBoilerplateSections(t *testing.T) {
+func TestAnalysisTopicMCPAllowsAgentChosenSections(t *testing.T) {
 	units := []topicUnitConclusion{
 		{
 			SectionCode: "sales",
@@ -311,8 +311,11 @@ func TestAnalysisTopicMCPRejectsUnrequestedBoilerplateSections(t *testing.T) {
 		t.Fatalf("expected topicDesign echoed in get_unit_conclusions, got %+v", unitBody)
 	}
 
-	// Rejects unrequested boilerplate headings (both Simplified and Traditional Chinese)
-	for _, heading := range []string{"关键推论与风险提示", "口径与数据局限", "關鍵推論與風險提示", "口徑與數據局限", "管理洞察与行动建议"} {
+	// Plain Markdown headings in the design are guidance, so the agent may
+	// choose its own sections, including risk or advice sections.
+	for _, heading := range []string{"关键推论与风险提示", "口径与数据局限", "管理洞察与行动建议"} {
+		h := newAnalysisTopicMCPHandler(nil, "经营总览", customDesign, units, nil)
+		_ = h.call(t.Context(), "get_unit_conclusions", nil)
 		args, _ := json.Marshal(body{
 			"title": "经营总览",
 			"sections": []body{
@@ -321,9 +324,8 @@ func TestAnalysisTopicMCPRejectsUnrequestedBoilerplateSections(t *testing.T) {
 			},
 			"references": []string{"u1.e1"},
 		})
-		res := handler.call(t.Context(), "submit_topic_conclusion", args)
-		if !res.IsError {
-			t.Fatalf("expected heading %q to be rejected when not requested in topicDesign", heading)
+		if res := h.call(t.Context(), "submit_topic_conclusion", args); res.IsError {
+			t.Fatalf("expected heading %q to be accepted, got %+v", heading, res)
 		}
 	}
 
@@ -417,19 +419,6 @@ func TestInlineHTMLStylesPropagateFromUnitToTopicAndSSE(t *testing.T) {
 	conclUnits := conclBody["units"].([]body)
 	if conclUnits[0]["styleRules"] == nil {
 		t.Fatalf("expected unit styleRules in get_unit_conclusions, got %+v", conclUnits[0])
-	}
-
-	// Boilerplate heading wrapped in HTML tags is still rejected.
-	badStyledArgs, _ := json.Marshal(body{
-		"title": "经营总览",
-		"sections": []body{
-			{"heading": "执行摘要", "layout": "paragraphs", "items": []string{"华北达成率 77.77%"}},
-			{"heading": `<span style="color:red">口径与数据局限</span>`, "layout": "paragraphs", "items": []string{"说明"}},
-		},
-		"references": []string{"u1.e1"},
-	})
-	if res := topicHandler.call(t.Context(), "submit_topic_conclusion", badStyledArgs); !res.IsError {
-		t.Fatalf("expected HTML-wrapped unrequested boilerplate heading to be rejected")
 	}
 
 	// Valid styled topic conclusion passes and flows into SSE payload intact.
