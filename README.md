@@ -4,10 +4,10 @@
 
 ## 核心架构特性
 
-- **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源、全局与局部参数、结果表登记、字段与组织级权限控制）、分析单元（数据范围、过滤绑定与授权样本预览）、固定专用 LLM 规则润色（字段字典核对 + 当日 Redis 缓存）及对外结论网关（API Key 鉴权、限流、结论缓存、异步作业与审计）。
+- **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源、全局与局部参数、结果表登记、字段与组织级权限控制）、分析单元（数据范围、过滤绑定与授权样本预览）、固定专用 LLM 规则润色（字段字典核对 + 当日 Redis 缓存）及对外结论网关（API Key 鉴权、限流、异步作业与审计）。
 - **双域 `Skills + MCP + Service`**：
   - **规则配置（单元结论）**：方法论规范位于 [skills/rule-configuration/SKILL.md](skills/rule-configuration/SKILL.md)，Go 提供 `/internal/v1/mcp/rule-config`（JSON-RPC 2.0 over HTTP），暴露 `get_unit_context`、`query_dataset`（Go 侧确定性筛选、分组聚合与带行号采样）和 `submit_unit_conclusion`（证据行与数字溯源校验）。
-  - **分析主题（最终结论）**：方法论规范位于 [skills/analysis-topic/SKILL.md](skills/analysis-topic/SKILL.md)，Go 提供 `/internal/v1/mcp/analysis-topic`，暴露 `get_topic_context`、`get_unit_conclusions`（并发复用缓存或调度单元结论，向主题层屏蔽原始明细行）和 `submit_topic_conclusion`。
+  - **分析主题（最终结论）**：方法论规范位于 [skills/analysis-topic/SKILL.md](skills/analysis-topic/SKILL.md)，Go 提供 `/internal/v1/mcp/analysis-topic`，暴露 `get_topic_context`、`get_unit_conclusions`（并发实时调度单元结论，向主题层屏蔽原始明细行）和 `submit_topic_conclusion`。
 - **全局统一 Pi Agent（`assistant/`）**：单一运行时暴露 `GET /healthz` 与 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 实时活动流），内置 Skill Loader 与 MCP HTTP Client，按请求装载对应域 Skill 并动态挂载 MCP 工具完成结论生成。
 - **聚焦与收敛**：
   - 移除预编译 JS 加工脚本与发布试跑管线，规则配置发布改为确定性校验与快照冻结；
@@ -50,7 +50,7 @@ docker compose up --build -d --wait
 - **数据库与 API 连接**：数据库支持 PostgreSQL、MySQL、StarRocks 和 Oracle（Oracle 数据库填服务名、可选 Schema，默认远程 TCPS / 回环 TCP）。API 连接支持「无鉴权」「令牌 / API Key（请求头）」和「海尔 IAM（用户授权）」，测试通过后可自动识别记录路径、字段类型与排序键并生成结果表。连接凭据使用部署密钥加密保存在平台库中。
 - **局部参数与统一参数**：同一分析单元多个数据集共用条件可在「数据范围 → 局部参数」批量绑定；对外检索参数在「统一参数」关联，支持标量、清单、区间、按值映射、日期与时间戳自动转换，以及 API URL/JSON 固定查询参数映射。
 - **分析单元语义搜索**：默认支持名称、描述与多标签筛选；配置 `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`（及可选 `RULEHUB_EMBEDDING_API_KEY`）后通过 PostgreSQL pgvector 补充语义检索。
-- **当日 Redis 缓存**：规则润色按编辑人、草稿指纹、数据集元数据与字段字典自动复用当日缓存（UTC+8 午夜到期）。分析主题勾选「缓存当天的结论」后，单元结论与主题结论在相同版本、权限与参数下复用当日缓存；Redis 不可用时平滑降级直连执行。
+- **当日 Redis 缓存**：规则润色按编辑人、草稿指纹、数据集元数据与字段字典自动复用当日缓存（UTC+8 午夜到期）。分析主题的单元结论与主题结论不缓存，每次调用均实时生成；Redis 不可用时润色等缓存平滑降级直连执行。
 
 ## 在宿主机运行和测试
 
