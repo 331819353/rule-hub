@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
@@ -164,7 +163,10 @@ func TestVerifyPreviewTableScopesInvalidatesGrantChanges(t *testing.T) {
 	}
 }
 
-func TestUnitAnalysisDailyCacheHitAndRefreshOverwrite(t *testing.T) {
+// TestUnitAnalysisAlwaysGeneratesFreshConclusion verifies that analysis-unit
+// conclusions used by topics are never served from a result cache: every run
+// invokes the Pi Agent again, even with Redis configured.
+func TestUnitAnalysisAlwaysGeneratesFreshConclusion(t *testing.T) {
 	client := testDailyRedis(t)
 	s := &Server{dailyCache: client}
 	mcpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -218,16 +220,11 @@ func TestUnitAnalysisDailyCacheHitAndRefreshOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cacheEntry := newDailyCacheEntry(client, time.Now(), "unit-conclusion-test", randomToken())
-	defer client.Del(context.Background(), cacheEntry.key)
-
-	makeJob := func(refresh bool) *unitAnalysisJob {
+	makeJob := func() *unitAnalysisJob {
 		job := &unitAnalysisJob{
-			title:   "销售分析",
-			design:  "## 摘要",
-			meta:    mcpSessionMeta{TenantID: "t1", Actor: "u1", Mode: "preview"},
-			cache:   cacheEntry,
-			refresh: refresh,
+			title:  "销售分析",
+			design: "## 摘要",
+			meta:   mcpSessionMeta{TenantID: "t1", Actor: "u1", Mode: "preview"},
 		}
 		job.add("s1", "销售分析", "d1", "销售表", effectSample{Result: engine.Result{
 			Columns: []engine.Column{{Field: "amount", Label: "金额", Type: "integer"}},
@@ -236,23 +233,13 @@ func TestUnitAnalysisDailyCacheHitAndRefreshOverwrite(t *testing.T) {
 		return job
 	}
 
-	r1, err := s.runUnitAnalysis(t.Context(), makeJob(false))
+	r1, err := s.runUnitAnalysis(t.Context(), makeJob())
 	if err != nil || r1 == nil || r1.Title != "初次结论" || calls.Load() != 1 {
 		t.Fatalf("first run unexpected: report=%+v calls=%d err=%v", r1, calls.Load(), err)
 	}
-	// Second run without refresh must hit Redis cache without calling Pi Agent.
-	r2, err := s.runUnitAnalysis(t.Context(), makeJob(false))
-	if err != nil || r2 == nil || r2.Title != "初次结论" || calls.Load() != 1 {
-		t.Fatalf("second run should hit cache: report=%+v calls=%d err=%v", r2, calls.Load(), err)
-	}
-	// Manual refresh must call Pi Agent and overwrite Redis cache.
-	r3, err := s.runUnitAnalysis(t.Context(), makeJob(true))
-	if err != nil || r3 == nil || r3.Title != "刷新后结论" || calls.Load() != 2 {
-		t.Fatalf("refresh run unexpected: report=%+v calls=%d err=%v", r3, calls.Load(), err)
-	}
-	// Subsequent non-refresh run must see the overwritten refreshed value.
-	r4, err := s.runUnitAnalysis(t.Context(), makeJob(false))
-	if err != nil || r4 == nil || r4.Title != "刷新后结论" || calls.Load() != 2 {
-		t.Fatalf("post-refresh cached run unexpected: report=%+v calls=%d err=%v", r4, calls.Load(), err)
+	// An identical second run must call the Pi Agent again and return the new conclusion.
+	r2, err := s.runUnitAnalysis(t.Context(), makeJob())
+	if err != nil || r2 == nil || r2.Title != "刷新后结论" || calls.Load() != 2 {
+		t.Fatalf("second run should regenerate: report=%+v calls=%d err=%v", r2, calls.Load(), err)
 	}
 }

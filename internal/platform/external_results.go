@@ -13,12 +13,6 @@ type resultDatasetProof struct {
 	tableID, scope string
 }
 
-// cachedConclusionResult stores only the final conclusion in daily Redis cache.
-type cachedConclusionResult struct {
-	QueriedAt  time.Time         `json:"queriedAt"`
-	Conclusion conclusionPayload `json:"conclusion"`
-}
-
 type plannedConclusionDataset struct {
 	dataset       engine.Dataset
 	datasetConfig engine.Config
@@ -37,7 +31,8 @@ type plannedConclusionSection struct {
 }
 
 // queryRuleResults validates the request and authorization up front (returning
-// standard JSON errors before streaming), checks the daily cache, and streams
+// standard JSON errors before streaming), then always generates a fresh
+// conclusion on every call (topic conclusions are never cached) and streams
 // ONLY the final conclusion via Server-Sent Events (text/event-stream) with
 // periodic ": keep-alive" heartbeats while generating. Async worker jobs
 // (rq.agentJob != nil) compute and persist the same conclusion-only payload
@@ -164,34 +159,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, firstUnavailable
 	}
 
-	now := time.Now().UTC()
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
-	cache := s.topicCacheEntry(rq, now, topic, topicCode, caller, params, "mcp-conclusions-sse-v7", outputConclusions, service.Code, v.Version,
-		topicVersion.Version, cfg, input.SectionCode, input.DatasetID)
 	logMeta := body{
 		"serviceVersion": v.Version,
 		"topicVersion":   topicVersion.Version,
-	}
-
-	var cached cachedConclusionResult
-	if readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) {
-		if err := s.recheckRuleResultAccess(rq, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, nil, cache); err != nil {
-			return nil, err
-		}
-		if rq.apiKeyID != "" {
-			if err := s.recordAgentResult(rq, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, cached.Conclusion.asBody()); err != nil {
-				return nil, err
-			}
-			rq.executionRecorded = true
-		}
-		if rq.agentJob != nil {
-			return logMeta, nil
-		}
-		sse := newConclusionSSEStream(rq.w)
-		sse.start(30 * time.Second)
-		rq.sseStarted = true
-		_ = sse.finishConclusion(cached.Conclusion)
-		return logMeta, nil
 	}
 
 	timeout := conclusionServiceBudget
@@ -223,7 +194,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	sourceRows := 0
 	var unitOutcomes []topicUnitConclusion
 	var firstFailure error
-	degraded := false
 	proofs := []resultDatasetProof{}
 
 	for planIdx, plan := range planned {
@@ -246,7 +216,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				ParamsDigest:  fingerprint(params),
 				PinnedVersion: rule.Version,
 			},
-			cache: s.unitConclusionCacheEntry(now, workRQ.tenant.ID, caller.ID, entry.Scene, rule.Version, rule.Config, callerGrantScope, params, workRQ.tenant.ParameterAssets, input.DatasetID == ""),
 		}
 		var failures []datasetFailure
 		var partials []datasetPartial
@@ -291,10 +260,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		if succeededDatasets == 0 && len(failures) == 0 {
 			return failStream(missing())
 		}
-		if len(failures) > 0 || len(partials) > 0 {
-			degraded = true
-		}
-
 		outcome := topicUnitConclusion{
 			SectionCode: entry.Code,
 			Unit:        entry.Title,
@@ -390,7 +355,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
 	defer stopVerify()
 	workRQ.r = rq.r.WithContext(verifyCtx)
-	if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs, cache); err != nil {
+	if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
 		return failStream(err)
 	}
 	rq.tenant = workRQ.tenant
@@ -402,12 +367,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		rq.executionRecorded = true
 	}
 
-	if !degraded {
-		cache.write(&workRQ, cachedConclusionResult{
-			QueriedAt:  now,
-			Conclusion: payload,
-		})
-	}
 	if sse != nil {
 		_ = sse.finishConclusion(payload)
 	}
@@ -415,7 +374,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 }
 
 func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, initialGrantScope, serviceCode string, release *version, tokenDigest string,
-	output serviceOutput, resolved []reference, proofs []resultDatasetProof, cache topicCacheEntry) error {
+	output serviceOutput, resolved []reference, proofs []resultDatasetProof) error {
 	latest, err := s.store.load(rq.r.Context(), rq.tx, rq.tenant.ID, false)
 	if err != nil {
 		return err
@@ -457,14 +416,6 @@ func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, ini
 	view := request{tenant: latest}
 	if err := view.useReleaseManifest(release); err != nil {
 		return err
-	}
-	if cache.client != nil {
-		if s.dataGrantScope(latest, current.Data) != cache.dataScope {
-			return denied()
-		}
-		if err := view.useReleaseManifest(&version{Manifest: cache.manifest}); err != nil {
-			return err
-		}
 	}
 	for _, ref := range resolved {
 		if ref.storedSnapshot(latest) == nil {

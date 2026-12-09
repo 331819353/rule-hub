@@ -68,6 +68,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
   - 严格依据 `styleCards` 要求的警示、颜色标签、加粗、字体/字号和分级高亮，在 `title`、`sections[].heading`、`sections[].items[]` 和 `sections[].rows[][]` 中**直接使用安全白名单行内 HTML** 精准呈现样式，不要在正文中解释“按照样式规则标红”。
   - **允许使用的行内 HTML 标签与属性**：
     - 标签：`<span>`、`<strong>`、`<em>`、`<u>`、`<s>`、`<mark>`；
+    - 换行与版式：同一要点或单元格内需要分行时使用 `<br>`；需要分段、小标题或列表时可用 `<p>`、`<h4>`、`<ul><li>` 或 `<span class="line">`、`<span class="heading">`（平台统一渲染为独立行、小标题与列表项，不会产生多余空行）。板块整体版式仍优先通过 `sections[].layout` 选择 `paragraphs`、`bullets` 或 `table`，不要把整个板块塞进一个长字符串；
     - 语义类名（`class`）：`badge`、`tag`、`critical`（高危红）、`warning`（预警橙）、`below`（未达标红）、`met`（达标绿）、`info`（提示蓝）、`emphasis`（加粗强调）、`muted`（弱化灰），支持组合如 `<span class="badge critical">高危预警</span>`、`<span class="badge warning">断货预警</span>`、`<span class="badge met">达标</span>`；
     - 行内样式（`style`）：`color`、`background-color`、`font-weight`、`font-style`、`text-decoration`、`font-size`（`11px`–`24px`）、`font-family`、`padding`、`border-radius`，例如 `<span style="color:#d93025;font-weight:bold">77.77%</span>`、`<span style="color:#137333;font-weight:bold">109.24%</span>`。
   - **禁止使用 Markdown 语法**（如 `**加粗**`），重点加粗一律使用 `<strong>...</strong>` 或 `<span style="font-weight:bold">...</span>`；**不要**仅依赖整段 `tones` 把整大段文字刷成同一种颜色，应优先用行内 HTML 精准标注关键指标、异常值、状态标签与核心小标题。

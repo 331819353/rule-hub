@@ -1,19 +1,15 @@
 package platform
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"rulehub/internal/engine"
 )
 
@@ -40,8 +36,6 @@ type unitAnalysisJob struct {
 	// missing names datasets left out of this unit, with the reason.
 	missing []string
 	meta    mcpSessionMeta
-	cache   dailyCacheEntry
-	refresh bool
 }
 
 // add appends one dataset's authorized rows.
@@ -80,60 +74,12 @@ func (job *unitAnalysisJob) isComplete() bool {
 	return !slices.ContainsFunc(job.inputs, func(d conclusionDatasetInput) bool { return d.Partial })
 }
 
-func readDailyCacheContext[T any](ctx context.Context, entry dailyCacheEntry, target *T) bool {
-	if entry.client == nil || !time.Now().Before(entry.expires) {
-		return false
-	}
-	data, err := entry.client.Get(ctx, entry.key).Bytes()
-	if err != nil {
-		if !errors.Is(err, redis.Nil) && ctx.Err() == nil {
-			slog.Warn("unit conclusion cache read unavailable", "error", err)
-		}
-		return false
-	}
-	if !json.Valid(data) {
-		return false
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	var record struct{ Value *T }
-	if decoder.Decode(&record) == nil && record.Value != nil {
-		*target = *record.Value
-		return true
-	}
-	return false
-}
-
-func writeDailyCacheContext(ctx context.Context, entry dailyCacheEntry, value any, replace bool) {
-	if entry.client == nil || !time.Now().Before(entry.expires) || ctx.Err() != nil {
-		return
-	}
-	data, err := json.Marshal(struct{ Value any }{value})
-	if err == nil {
-		args := redis.SetArgs{ExpireAt: entry.expires}
-		if !replace {
-			args.Mode = "NX"
-		}
-		err = entry.client.SetArgs(ctx, entry.key, data, args).Err()
-	}
-	if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() == nil {
-		slog.Warn("unit conclusion cache write unavailable", "error", err)
-	}
-}
-
 // runUnitAnalysis invokes the global unified Pi Agent with the
 // "rule-configuration" skill and a freshly minted scoped MCP execution token
 // bound to /internal/v1/mcp/rule-config.
 func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
 	if !job.hasRows() {
 		return nil, nil
-	}
-	if job.cache.client != nil && job.isComplete() && !job.refresh {
-		var cached topicConclusionReport
-		if readDailyCacheContext(ctx, job.cache, &cached) && strings.TrimSpace(cached.Title) != "" && len(cached.Sections) > 0 {
-			_ = rulePreviewActivity(ctx, "cached", "已命中当日缓存结论。")
-			return &cached, nil
-		}
 	}
 	if s.piAgent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
@@ -175,9 +121,6 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	}
 	if report != nil {
 		report.Method = "unit-analysis"
-		if job.cache.client != nil && job.isComplete() {
-			writeDailyCacheContext(ctx, job.cache, report, job.refresh)
-		}
 	}
 	return report, nil
 }
@@ -202,7 +145,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
 // configuration draft using the global unified Pi Agent via rule-configuration Skill+MCP
-// over full authorized datasets, reusing today's daily cache unless refresh is requested.
+// over full authorized datasets, reusing today's whole-preview cache unless refresh is requested.
 func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	started := time.Now()
 	datasets := sceneDatasets(cfg)
@@ -260,8 +203,6 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			Mode:       "preview",
 			GrantScope: originalScope,
 		},
-		cache:   s.unitConclusionCacheEntry(started, rq.tenant.ID, rq.account.user, scene.Code, 0, scene.Config, originalScope, nil, rq.tenant.ParameterAssets, true),
-		refresh: input.Refresh,
 	}
 	var (
 		samples  []effectSample

@@ -13,7 +13,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 - 默认通过 `http://127.0.0.1:8080` 访问管理台，`/healthz` 返回 `{"status":"ready"}` 表示平台库就绪。
 - 宿主机默认映射端口：管理台与对外 API `8080`、PostgreSQL `55432`、Redis `56379`。Pi Agent 在 Compose 内网 `http://pi:8091` 运行，Go 在 Compose 内网通过 `RULEHUB_INTERNAL_URL=http://rulehub:8080` 向 Pi 提供 MCP 回调地址。
-- 规则润色自动使用当日 Redis 缓存，分析主题可按需开启当日结论缓存。Compose 默认连接 `redis://redis:6379/0`，宿主机直接运行 Go 时默认连接 `redis://127.0.0.1:56379/0`，均可通过 `RULEHUB_REDIS_URL` 覆盖。Redis 暂时不可用时自动降级直连执行。
+- 规则润色自动使用当日 Redis 缓存；分析主题结论不缓存，每次调用实时生成。Compose 默认连接 `redis://redis:6379/0`，宿主机直接运行 Go 时默认连接 `redis://127.0.0.1:56379/0`，均可通过 `RULEHUB_REDIS_URL` 覆盖。Redis 暂时不可用时自动降级直连执行。
 
 ### 环境变量与配置矩阵
 

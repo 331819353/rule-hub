@@ -6,7 +6,7 @@
 
 | 分层 | 代码位置 | 职责 |
 | --- | --- | --- |
-| Go 系统能力底座 | `cmd/rulehub`、`internal/platform`、`internal/engine`、`internal/connectors` | 身份与会话、数据源与结果表连接器、字段/组织授权、分析单元样本预览、固定 LLM 规则润色（`rule_polisher.go`）、规则配置与主题发布事务、对外结论网关（限流/缓存/异步作业/审计） |
+| Go 系统能力底座 | `cmd/rulehub`、`internal/platform`、`internal/engine`、`internal/connectors` | 身份与会话、数据源与结果表连接器、字段/组织授权、分析单元样本预览、固定 LLM 规则润色（`rule_polisher.go`）、规则配置与主题发布事务、对外结论网关（限流/异步作业/审计） |
 | 双域 MCP Server | `internal/platform/`（`/internal/v1/mcp/rule-config`、`/internal/v1/mcp/analysis-topic`） | 签发短时 `Scoped Execution Token`，按 JSON-RPC 2.0 over HTTP 暴露确定性工具：`get_unit_context`、`query_dataset`、`submit_unit_conclusion` 与 `get_topic_context`、`get_unit_conclusions`、`submit_topic_conclusion` |
 | 双域标准 Skills | `skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
 | 全局统一 Pi Agent | `assistant/src/` | 单一 Node.js + TypeScript 服务，基于 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai` 暴露 `POST /internal/v1/agent/run`，内置 Skill Loader 与 MCP HTTP JSON-RPC 2.0 Client（无 QuickJS 沙箱或预编译脚本执行器） |
@@ -50,7 +50,7 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 ### 3. 分析主题域（`/internal/v1/mcp/analysis-topic`）
 
 - `get_topic_context`：返回主题名称、`topicDesign` 以及按章节排序的单元清单 `[{ id, sectionCode, title, design }]`。
-- `get_unit_conclusions`：并发检查各单元的当日 Redis 结论缓存；未命中时由 Go 为该单元签发独立的 `rule-config` 执行令牌并并发调度全局 Pi Agent（`skill="rule-configuration"`）生成单元结论。向主题层仅返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，严格屏蔽底层原始明细行。
+- `get_unit_conclusions`：每次调用都由 Go 为各单元签发独立的 `rule-config` 执行令牌并并发调度全局 Pi Agent（`skill="rule-configuration"`）生成单元结论。向主题层仅返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，严格屏蔽底层原始明细行。
 - `submit_topic_conclusion`：接收 `{ title, sections, references?: [string], tones? }`，不做业务校验，无效的单元/证据 ID 直接忽略，结构规范化后返回主题结论；仅当没有任何可输出板块时返回错误。
 
 ## 业务配置、字段类型与版本发布
@@ -72,4 +72,4 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 - **规则配置发布版本**：不再编译或试跑 JS 加工脚本。发布时确定性校验已绑定的分析单元发布版本、数据集范围及已启用的规则结构，并冻结单元引用与已确认的润色规则快照。若当前 `ruleOptimization` 存在未解决的 `conflicts`，返回 HTTP 422 `RULE_OPTIMIZATION_CONFLICTS` 阻断发布；若缺少任何已启用的逻辑/样式规则，返回 HTTP 422 `INVALID_CONFIGURATION`。
 - **分析主题发布版本**：校验各章节引用的规则配置或分析单元版本、统一检索参数与跨参数约束，仅允许输出类型为结论（`outputs: { conclusions: true }`；历史数据库记录中的旧字段静默兼容反序列化）。
 - **并发与幂等**：所有保存携带 `draftRevision` 做乐观锁控制；所有发布携带 `expectedCurrentVersion` 与 `Idempotency-Key` 保证并发重试幂等；历史版本可恢复为新草稿后递增发布新版本，不影响已固定引用旧版本的下游主题或 API 订阅。
-- **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额、当日缓存与执行归档逻辑，重取 `executionId` 时实时复查当前凭据与表级数据授权。
+- **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额与执行归档逻辑（主题结论不缓存，每次调用实时生成），重取 `executionId` 时实时复查当前凭据与表级数据授权。

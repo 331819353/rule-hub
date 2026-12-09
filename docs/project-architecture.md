@@ -23,7 +23,7 @@ flowchart TD
         Assets["资产管理 (数据源 / 参数 / 结果表与行列授权)"]
         Units["分析单元 (数据范围 / 筛选绑定 / 样本预览)"]
         Polisher["固定 LLM 规则润色 (OpenAI 兼容接口 + 字段字典核对 + 当日缓存)"]
-        Gateway["对外结论接口网关 (API Key 鉴权 / 限流 / 结论缓存 / 异步作业 / 审计)"]
+        Gateway["对外结论接口网关 (API Key 鉴权 / 限流 / 异步作业 / 审计)"]
     end
 
     subgraph Capabilities["双域标准能力封装 (Service + MCP + Skills)"]
@@ -49,10 +49,10 @@ flowchart TD
     Svc1 --> Units
     Units --> Assets
     Svc1 --> Polisher
-    Svc2 -->|"并发查缓存或调度单元结论"| Gateway
+    Svc2 -->|"并发调度单元结论"| Gateway
     Assets -->|"只读连接器"| Sources["PostgreSQL / MySQL / StarRocks / Oracle / HTTP API"]
     SystemBase -->|"持久化与语义索引"| PG[(PostgreSQL + pgvector)]
-    SystemBase -->|"当日润色与结论缓存"| Redis[(Redis)]
+    SystemBase -->|"当日润色缓存"| Redis[(Redis)]
 ```
 
 | 组件 | 职责与边界 |
@@ -62,7 +62,7 @@ flowchart TD
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，Pi 直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
-| Redis | 保存固定 LLM 规则润色结果的当日缓存，以及分析主题按需启用的单元/主题结论当日缓存（`Asia/Shanghai` 次日 00:00 到期）。Redis 不可用时降级为直连执行 |
+| Redis | 保存固定 LLM 规则润色结果与规则配置预览的当日缓存（`Asia/Shanghai` 次日 00:00 到期）；分析主题的单元/主题结论不缓存，每次实时生成。Redis 不可用时降级为直连执行 |
 | 业务数据源 | 已登记的 PostgreSQL、Oracle、MySQL、StarRocks 或 HTTP API 结果集。Go 连接器按登记的只读目标、字段类型、组织范围和稳定排序键读取数据 |
 
 ## 双域 `Skills + MCP + Service` 边界
@@ -72,7 +72,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 | 能力域 | Skill 文件 | Go MCP 端点与工具 | 底层 Go Service 职责 |
 | --- | --- | --- | --- |
 | **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `query_dataset`<br>3. `submit_unit_conclusion` | 返回单元设计思路、润色后逻辑/样式规则及数据集元数据与有界样本；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；接收提交结论（不做业务校验，无效引用忽略），组装规范化单元结论 |
-| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发查询各分析单元当日结论缓存或以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
+| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
 
 ## 权威状态与版本依赖
 
@@ -97,7 +97,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 | 故障或取舍 | 影响与处理 |
 | --- | --- |
 | 平台 PostgreSQL 不可用 | `/healthz` 失败，无法核验身份、权限、配置、配额或版本，相关请求失败 |
-| Redis 不可用 | 规则润色自动回退直连固定 LLM，主题与单元结论自动跳过当日缓存直连生成，不阻断主流程 |
+| Redis 不可用 | 规则润色自动回退直连固定 LLM，主题与单元结论本就实时生成，不受影响 |
 | 固定润色 LLM 不可用 | 规则润色返回 `fallback`（保留原草稿），分析单元、样本预览与已有发布版本不受影响 |
 | 全局 Pi Agent 或推理模型故障 | 影响规则配置结论预览、分析主题结论预览与对外结论生成；资产管理、分析单元样本预览和固定 LLM 规则润色保持可用。主题中个别单元失败或无数据时，以 `missing`/`failed` 状态记录限制说明，不阻断其余单元 |
 | 业务源不可用、超时或字段漂移 | 返回明确的源错误或配置不可用错误；主题结论生成时跳过故障数据集/单元并在结论限制说明中披露，全部失败时返回错误 |

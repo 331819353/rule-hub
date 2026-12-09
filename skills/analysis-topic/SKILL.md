@@ -68,6 +68,7 @@ description: Synthesize a topic-level final business conclusion across multiple 
   - `sections` 按综合分析结果组织为 1 至 10 个板块，合理选用 `paragraphs`、`bullets` 或 `table`（表格每行列数须与表头一致）。
   - **继承并落实样式规则**：结合 `topicDesign` 中的视觉强调要求与各单元的 `styleRules`（样式规则），在 `title`、`sections[].heading`、`sections[].items[]` 和 `sections[].rows[][]` 中**使用安全白名单行内 HTML** 精准呈现颜色、标签、加粗、斜体、下划线、字号或字体样式：
     - 允许标签：`<span>`、`<strong>`、`<em>`、`<u>`、`<s>`、`<mark>`；
+    - 换行与版式：同一要点或单元格内需要分行时使用 `<br>`；需要分段、小标题或列表时可用 `<p>`、`<h4>`、`<ul><li>` 或 `<span class="line">`、`<span class="heading">`（平台统一渲染为独立行、小标题与列表项，不会产生多余空行）。板块整体版式仍优先通过 `sections[].layout` 选择 `paragraphs`、`bullets` 或 `table`，不要把整个板块塞进一个长字符串；
     - 允许类名（`class`）：`badge`、`tag`、`critical`（高危红）、`warning`（预警橙）、`below`（未达标红）、`met`（达标绿）、`info`（提示蓝）、`emphasis`（加粗强调）、`muted`（弱化灰），例如 `<span class="badge critical">P0 立即止血</span>`、`<span class="badge warning">断货预警</span>`、`<span class="badge met">超预算达标</span>`；
     - 允许行内样式（`style`）：`color`、`background-color`、`font-weight`、`font-style`、`text-decoration`、`font-size`（`11px`–`24px`）、`font-family`、`padding`、`border-radius`，例如 `<span style="color:#d93025;font-weight:bold">77.77%</span>`、`<span style="color:#137333;font-weight:bold">109.24%</span>`。
   - **禁止使用裸 Markdown 语法**（如 `**加粗**`），重点加粗一律写为 `<strong>...</strong>` 或 `<span style="font-weight:bold">...</span>`；不要仅靠 `tones` 把整大段文字刷成单色，优先通过行内 HTML 精准突出关键数字、风险标签与小标题。

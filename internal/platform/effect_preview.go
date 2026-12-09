@@ -402,29 +402,9 @@ func (sample effectSample) emptyPreviewNotice(unit string) string {
 	return label + "在当前数据范围和筛选条件下没有匹配记录。"
 }
 
-type cachedTopicPreview struct {
-	QueriedAt   time.Time         `json:"queriedAt"`
-	Result      body              `json:"result"`
-	TableScopes map[string]string `json:"tableScopes,omitempty"`
-}
-
-func (s *Server) unitConclusionCacheEntry(at time.Time, tenantID, actor, unitCode string, unitVersion int, unitConfig json.RawMessage, grantScope string, params map[string]any, parameterAssets map[string]parameterAsset, enabled bool) dailyCacheEntry {
-	if !enabled || s.dailyCache == nil {
-		return dailyCacheEntry{}
-	}
-	if len(params) == 0 {
-		params = nil
-	}
-	identity := fingerprint([]any{
-		fingerprint(s.cursorKey), tenantID, actor, unitCode, unitVersion,
-		fingerprint(unitConfig), grantScope, params, parameterAssets,
-	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-conclusion-v6", identity)
-}
-
-// topicEffectPreview reuses an authorized daily result or invokes the unified
-// Pi Agent via analysis-topic Skill+MCP to generate unit and topic conclusions
-// from full authorized datasets.
+// topicEffectPreview always invokes the unified Pi Agent via analysis-topic
+// Skill+MCP to generate fresh unit and topic conclusions from full authorized
+// datasets; topic conclusions are never served from a result cache.
 func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) {
 	started := time.Now()
 	timing := new(topicPreviewTiming)
@@ -471,7 +451,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	}
 	resolvedList := make([]resolvedTopicUnit, 0, len(topic.Sections))
 	resolvedUnits := make([]json.RawMessage, 0, len(topic.Sections))
-	unitGrantScopes := make([]string, 0, len(topic.Sections))
 	for _, unit := range topic.Sections {
 		v, cfg, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
 		if err != nil {
@@ -487,53 +466,16 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			grantScope: grantScope,
 		})
 		resolvedUnits = append(resolvedUnits, v.Config)
-		unitGrantScopes = append(unitGrantScopes, grantScope)
 	}
 
-	cache := s.topicCacheEntry(rq, started, topic, code, nil, params, "effect-preview-mcp-v8", input.Version, input.UseDrafts, resolvedUnits, unitGrantScopes)
-	var cached cachedTopicPreview
-	if !input.Refresh && readDailyCache(cache.dailyCacheEntry, rq, &cached, nil) && cached.Result != nil {
-		if err := s.reloadPreviewAccess(rq); err != nil {
-			return nil, 0, err
-		}
-		current, err := s.resolveEffectTopic(rq, code, input)
-		if err != nil {
-			return nil, 0, err
-		}
-		currentUnits := make([]json.RawMessage, 0, len(current.Sections))
-		currentScopes := make([]string, 0, len(current.Sections))
-		for _, unit := range current.Sections {
-			v, cfg, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
-			if err != nil {
-				return nil, 0, sectionError(err, unit.Code, false)
-			}
-			currentUnits = append(currentUnits, v.Config)
-			currentScopes = append(currentScopes, s.previewGrantScope(rq, sceneDatasets(cfg)))
-		}
-		if cache.key != s.topicCacheEntry(rq, started, current, code, nil, params, "effect-preview-mcp-v8", input.Version, input.UseDrafts, currentUnits, currentScopes).key {
-			return nil, 0, issue(409, "VERSION_CONFLICT", "主题配置或数据权限已变化，请刷新预览", "")
-		}
-		cached.Result["cachedAt"] = cached.QueriedAt
-		if _, hasGen := cached.Result["generatedAt"]; !hasGen {
-			cached.Result["generatedAt"] = cached.QueriedAt
-		}
-		if code != "" {
-			useDrafts := input.UseDrafts
-			s.saveEffectPreviewHistory(ctx, rq.tenant.ID, "topics", code, rq.account.user, cache.dataScope, cached.Result, previewHistoryMeta{
-				DraftRevision: input.DraftRevision,
-				UseDrafts:     &useDrafts,
-				Params:        params,
-				TableScopes:   cached.TableScopes,
-			}, cached.QueriedAt)
-		}
-		return cached.Result, 200, nil
-	}
+	// The grant scope fingerprint is kept for execution metadata and history
+	// ownership; it no longer keys any cached conclusion.
+	dataScope := s.dataGrantScope(rq.tenant, rq.userDataGrants())
 
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
 	samples := []effectSample{}
 	notices := []string{}
 	completeInputs := true
-	hasFailuresOrPartial := false
 	unitOutcomes := make([]topicUnitConclusion, 0, len(resolvedList))
 	for _, item := range resolvedList {
 		unit, v, cfg, configured, unitGrantScope := item.unit, item.version, item.cfg, item.configured, item.grantScope
@@ -553,8 +495,6 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				ParamsDigest:  fingerprint(params),
 				PinnedVersion: v.Version,
 			},
-			cache:   s.unitConclusionCacheEntry(started, rq.tenant.ID, rq.account.user, unit.Scene, v.Version, v.Config, unitGrantScope, params, rq.tenant.ParameterAssets, true),
-			refresh: input.Refresh,
 		}
 		outcome := topicUnitConclusion{SectionCode: unit.Code, Unit: unit.Title, design: unitDesign, analysis: job}
 		unitComplete := true
@@ -578,7 +518,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				outcome.Notes = append(outcome.Notes, failure.note())
 				notices = append(notices, unit.Title+" · "+failure.note())
 				job.missing = append(job.missing, "「"+name+"」（读取失败："+datasetFailureSummary(err)+"）")
-				completeInputs, unitComplete, hasFailuresOrPartial = false, false, true
+				completeInputs, unitComplete = false, false
 				continue
 			}
 			samples = append(samples, sample)
@@ -588,7 +528,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				dsPartial := datasetPartial{DatasetID: dataset.DatasetID, Name: name, partialRead: *partial}
 				outcome.Notes = append(outcome.Notes, dsPartial.note())
 				notices = append(notices, unit.Title+" · "+dsPartial.note())
-				completeInputs, unitComplete, hasFailuresOrPartial = false, false, true
+				completeInputs, unitComplete = false, false
 			}
 			if len(sample.Rows) == 0 {
 				notices = append(notices, sample.emptyPreviewNotice(unit.Title))
@@ -630,7 +570,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			TenantID:     rq.tenant.ID,
 			Actor:        rq.account.user,
 			Mode:         "preview",
-			GrantScope:   cache.dataScope,
+			GrantScope:   dataScope,
 			ParamsDigest: fingerprint(params),
 		}
 		if input.Version != nil {
@@ -667,19 +607,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		result["conclusionError"] = "主题结论暂未生成，可查看已有的单元结论。"
 	}
 	tableScopes := s.collectEffectTableScopes(rq, samples)
-	anyUnitFailed := slices.ContainsFunc(unitOutcomes, func(u topicUnitConclusion) bool { return u.Status == unitStatusFailed })
-	if !hasFailuresOrPartial && !anyUnitFailed && fallback == nil {
-		entry := cachedTopicPreview{QueriedAt: generatedAt, Result: result, TableScopes: tableScopes}
-		if input.Refresh {
-			cache.overwrite(rq, entry)
-		} else {
-			cache.write(rq, entry)
-		}
-	}
 	hasConclusion := topicConclusion != nil || slices.ContainsFunc(unitOutcomes, func(u topicUnitConclusion) bool { return u.Report != nil })
 	if code != "" && hasConclusion && fallback == nil {
 		useDrafts := input.UseDrafts
-		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, "topics", code, rq.account.user, cache.dataScope, result, previewHistoryMeta{
+		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, "topics", code, rq.account.user, dataScope, result, previewHistoryMeta{
 			DraftRevision: input.DraftRevision,
 			UseDrafts:     &useDrafts,
 			Params:        params,

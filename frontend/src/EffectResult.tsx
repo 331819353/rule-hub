@@ -218,6 +218,7 @@ function UnitOutcomes({ units, collapsed }: { units: UnitOutcome[]; collapsed: b
 }
 
 type TopicPreviewResponse = {
+  /** Only present on history saved before topic conclusions stopped being cached. */
   cachedAt?: string
   generatedAt?: string
   fallback?: PreviewFallback
@@ -257,9 +258,7 @@ function TopicPreviewResults({ result, pending, fromHistory, generatedAt }: {
   return <div className="fields topic-preview-results">
     {!pending && (fromHistory
       ? <small>历史预览{timestamp ? ' · 生成于 ' + formatTime(timestamp) : ''}</small>
-      : result.cachedAt
-        ? <small>已使用当天缓存 · 生成于 {formatTime(result.cachedAt)}</small>
-        : timestamp ? <small>生成于 {formatTime(timestamp)}</small> : null)}
+      : timestamp ? <small>生成于 {formatTime(timestamp)}</small> : null)}
     {pending && <Loading label="正在按全量数据生成分析结论" />}
     {!pending && limited && <Guidance><p role="status">{hasConclusions
       ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p></Guidance>}

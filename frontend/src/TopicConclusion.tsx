@@ -111,6 +111,19 @@ function EvidenceRows({ items }: { items: ConclusionEvidence[] }) {
   </details>
 }
 
+/** Text sections whose plain content exceeds this many characters span the full row. */
+const WIDE_TEXT_LENGTH = 320
+
+/**
+ * Decides whether a section should take a full row: large tables, or text
+ * sections long enough that a narrow column would force cramped wrapping.
+ */
+function isWideSection(section: TopicConclusionSection): boolean {
+  if (section.layout === 'table') return (section.columns?.length ?? 0) > 4 || (section.rows?.length ?? 0) > 6
+  const length = (section.items ?? []).reduce((sum, item) => sum + stripInlineHtml(item).length, 0)
+  return length > WIDE_TEXT_LENGTH
+}
+
 export function TopicConclusion({ report, label = '主题结论' }: { report: TopicConclusionReport; label?: string }) {
   const styled = (text: string, path: string) => <ConclusionText text={text} parts={report.styledText?.[path]} />
   return <article className="card-stack topic-conclusion-report" aria-label={label}>
@@ -121,7 +134,7 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
       </div>
     </header>
     <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}
-      data-wide={section.layout === 'table' && ((section.columns?.length ?? 0) > 4 || (section.rows?.length ?? 0) > 6) || undefined}>
+      data-wide={isWideSection(section) || undefined}>
       <h4>{styled(section.heading, `/sections/${index}/heading`)}</h4>
       {section.layout === 'table' ? <ConclusionTable section={section} index={index} styled={styled} /> : section.layout === 'bullets'
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>

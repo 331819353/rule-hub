@@ -206,8 +206,11 @@
   background: var(--accent-gradient);
   box-shadow: var(--shadow-raised-small);
 }
-.topic-report-paragraphs, .topic-conclusion-unit > ul { max-inline-size: 72ch; }
-.topic-report-paragraphs > p + p { margin-block-start: var(--space-2); }
+/* Long-form text reads best around 80 characters; wide sections may use more. */
+.topic-report-paragraphs, .topic-conclusion-unit > ul { max-inline-size: 80ch; }
+.topic-conclusion-unit[data-wide="true"] :is(.topic-report-paragraphs, ul) { max-inline-size: 110ch; }
+.topic-report-paragraphs > p { margin: 0; }
+.topic-report-paragraphs > p + p { margin-block-start: var(--space-3); }
 .topic-conclusion-unit {
   display: grid;
   align-content: start;
@@ -220,8 +223,10 @@
   overflow-wrap: anywhere;
 }
 .topic-conclusion-unit { line-height: 1.72; }
+/* Keep model line breaks (<br> and newlines) while collapsing other spacing. */
+.topic-conclusion-unit :is(h4, p, li, th, td), .topic-report-title h3 { white-space: pre-line; }
 .topic-conclusion-unit h4 { margin: 0; font: var(--weight-medium) var(--font-subheading)/var(--line-heading) var(--font-family); }
-.topic-conclusion-unit table :is(th, td):not(.numeric) { white-space: normal; overflow-wrap: anywhere; min-width: min(7rem, 30vw); }
+.topic-conclusion-unit table :is(th, td):not(.numeric) { white-space: pre-line; overflow-wrap: anywhere; min-width: min(7rem, 30vw); }
 .preview-data-table td.numeric { white-space: nowrap; overflow-wrap: normal; }
 
 .topic-conclusion-unit ul { margin-block: var(--space-1) 0; padding-inline-start: var(--space-5); }
@@ -229,6 +234,40 @@
 .topic-conclusion-unit li + li { margin-block-start: var(--space-1); }
 
 .unit-processed-conclusion { order: -1; grid-row: 1; }
+
+/* Line-level layout from <p>/<div>/<h*>/<li> or class="line|heading" in conclusions. */
+.topic-conclusion-report .report-line { display: block; }
+.topic-conclusion-report .report-line + .report-line { margin-block-start: var(--space-1); }
+.topic-conclusion-report .report-heading {
+  display: block;
+  margin-block: var(--space-2) var(--space-1);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+.topic-conclusion-report .report-heading:first-child { margin-block-start: 0; }
+.topic-conclusion-report .report-item {
+  position: relative;
+  padding-inline-start: 1.1em;
+}
+.topic-conclusion-report .report-item::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0.2em;
+  inset-block-start: 0.72em;
+  inline-size: 0.38em;
+  block-size: 0.38em;
+  border-radius: 50%;
+  background: var(--accent);
+}
+/* A bullet whose content is itself a list keeps only the inner item markers. */
+.topic-conclusion-unit li:has(> .report-item:first-child) { list-style: none; }
+.topic-conclusion-unit li:has(> .report-item:first-child) > .report-item { margin-inline-start: -1.1em; }
+.topic-conclusion-report .report-quote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: 3px solid var(--accent-line);
+  color: var(--muted);
+}
+.topic-conclusion-report td .report-line + .report-line { margin-block-start: 2px; }
 .report-critical { color: var(--danger-text); font-weight: 600; }
 .report-warning { color: var(--warning-text); font-weight: 600; }
 .report-info { color: var(--accent-text, var(--accent)); }

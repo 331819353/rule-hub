@@ -62,6 +62,70 @@ const ALLOWED_FONTS: Record<string, string> = {
 
 const DANGEROUS_BLOCK_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math'])
 
+/**
+ * Block-level tags the model may use for layout. They are never rendered as
+ * real block elements; each becomes a `<span>` carrying a layout class that
+ * CSS displays as its own line, so paragraphs, sub-headings and list items
+ * keep their line structure while the output stays within the inline allowlist.
+ */
+const BLOCK_LAYOUT_CLASSES: Record<string, string> = {
+  p: 'report-line',
+  div: 'report-line',
+  section: 'report-line',
+  article: 'report-line',
+  blockquote: 'report-line report-quote',
+  h1: 'report-line report-heading',
+  h2: 'report-line report-heading',
+  h3: 'report-line report-heading',
+  h4: 'report-line report-heading',
+  h5: 'report-line report-heading',
+  h6: 'report-line report-heading',
+  li: 'report-line report-item',
+}
+
+/** List containers only group items; their own tags carry no output. */
+const TRANSPARENT_TAGS = new Set(['ul', 'ol'])
+
+/** Line-level classes: elements carrying one start on a new line. */
+const LINE_CLASS = /(?:^|\s)report-(?:line|heading|item|quote)(?:\s|$)/
+
+/** Reports whether a parsed node is rendered on its own line. */
+function isLineNode(node: InlineHtmlNode | undefined): node is InlineHtmlElement {
+  return typeof node === 'object' && Boolean(node.className && LINE_CLASS.test(node.className))
+}
+
+/** Merges two class lists, keeping the first occurrence of each token. */
+function mergeClassNames(...lists: Array<string | undefined>): string | undefined {
+  const out: string[] = []
+  for (const list of lists) {
+    for (const token of list?.split(/\s+/) ?? []) {
+      if (token && !out.includes(token)) out.push(token)
+    }
+  }
+  return out.length ? out.join(' ') : undefined
+}
+
+/**
+ * Removes the whitespace (including source newlines) that only separates
+ * line-level elements, so `<p>a</p>\n<p>b</p>` does not render an extra blank
+ * line under `white-space: pre-line`. Text inside a line keeps its newlines.
+ */
+function trimAroundLines(nodes: InlineHtmlNode[]): InlineHtmlNode[] {
+  const out: InlineHtmlNode[] = []
+  nodes.forEach((node, index) => {
+    if (typeof node !== 'string') {
+      out.push({ ...node, children: trimAroundLines(node.children) })
+      return
+    }
+    let text = node
+    if (index === 0 || isLineNode(nodes[index - 1])) text = text.replace(/^[ \t]*\n\s*/, '')
+    if (index === nodes.length - 1 || isLineNode(nodes[index + 1])) text = text.replace(/\s*\n[ \t]*$/, '')
+    if ((index === 0 || isLineNode(nodes[index - 1])) && (index === nodes.length - 1 || isLineNode(nodes[index + 1])) && !text.trim()) return
+    if (text) out.push(text)
+  })
+  return out
+}
+
 function canonicalTag(name: string): InlineHtmlTag | undefined {
   switch (name.toLowerCase()) {
     case 'span': return 'span'
@@ -310,6 +374,11 @@ function replaceMarkdownBoldOutsideTags(input: string): string {
   return out
 }
 
+/**
+ * Parses model-authored conclusion text into a safe node tree. Inline styling
+ * tags are allowlisted; block tags become line-level spans; `<br>` and source
+ * newlines are kept as `\n` for the renderer's `white-space: pre-line`.
+ */
 export function parseInlineHtml(input: string): InlineHtmlNode[] {
   if (!input) return []
   const text = replaceMarkdownBoldOutsideTags(input)
@@ -317,6 +386,8 @@ export function parseInlineHtml(input: string): InlineHtmlNode[] {
 
   const root: InlineHtmlNode[] = []
   const stack: InlineHtmlElement[] = []
+  // Source tag names parallel to `stack`, used to pair closing tags.
+  const sources: string[] = []
   let discardTag = ''
   let discardDepth = 0
 
@@ -406,18 +477,23 @@ export function parseInlineHtml(input: string): InlineHtmlNode[] {
       continue
     }
 
+    // <br> is an explicit line break; rendered via `white-space: pre-line`.
     if (tagName === 'br') {
-      pushText(' ')
+      pushText('\n')
       continue
     }
+    if (TRANSPARENT_TAGS.has(tagName)) continue
 
-    const canonical = canonicalTag(tagName)
+    const blockClass = BLOCK_LAYOUT_CLASSES[tagName]
+    const canonical = blockClass ? 'span' : canonicalTag(tagName)
     if (!canonical) continue
 
     if (closing) {
+      // Match on the source tag name so `</p>` never closes an inner <span>.
       for (let k = stack.length - 1; k >= 0; k--) {
-        if (stack[k].tag === canonical) {
+        if (sources[k] === tagName || (!blockClass && !BLOCK_LAYOUT_CLASSES[sources[k]] && stack[k].tag === canonical)) {
           stack.length = k
+          sources.length = k
           break
         }
       }
@@ -427,7 +503,7 @@ export function parseInlineHtml(input: string): InlineHtmlNode[] {
     if (selfClosing || stack.length >= MAX_DEPTH) continue
 
     const attrs = parseAttributes(rawAttrs)
-    const className = sanitizeClassNames(attrs.class)
+    const className = mergeClassNames(blockClass, sanitizeClassNames(attrs.class))
     const style = sanitizeInlineStyle(attrs.style)
     const node: InlineHtmlElement = {
       tag: canonical,
@@ -437,9 +513,10 @@ export function parseInlineHtml(input: string): InlineHtmlNode[] {
     }
     currentChildren().push(node)
     stack.push(node)
+    sources.push(tagName)
   }
 
-  return root
+  return trimAroundLines(root)
 }
 
 function collectPlainText(nodes: InlineHtmlNode[]): string {
