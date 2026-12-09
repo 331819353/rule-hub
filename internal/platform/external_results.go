@@ -208,6 +208,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			logic:        scene.AgentLogicRules,
 			style:        scene.AgentStyleRules,
 			optimization: &opt,
+			params:       resolveUnitParameters(scene, workRQ.tenant.ParameterAssets, params),
 			meta: mcpSessionMeta{
 				TenantID:      workRQ.tenant.ID,
 				Actor:         caller.ID,

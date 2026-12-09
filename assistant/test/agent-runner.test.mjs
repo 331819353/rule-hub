@@ -140,6 +140,78 @@ test('clipActivity and summarizeArgs format readable bounded strings', () => {
   )
 })
 
+test('runUnifiedAgent tells the model when it repeats an identical failing call', async t => {
+  const seen = []
+  const canonical = { title: 'ok', sections: [{ heading: 'h', layout: 'bullets', items: ['x'] }], evidence: [] }
+  const mcpUrl = await startMockMcp(t, {
+    tools: [
+      { name: 'get_unit_context', description: 'ctx', inputSchema: { type: 'object', properties: {} } },
+      { name: 'process_dataset', description: 'process', inputSchema: { type: 'object', properties: { dataset: { type: 'string' } } } },
+      { name: 'submit_unit_conclusion', description: 'submit', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+    ],
+    onCall: name => {
+      if (name === 'get_unit_context') return { content: [{ type: 'text', text: '{}' }], isError: false }
+      if (name === 'process_dataset') return { content: [{ type: 'text', text: 'unknown field {YLTQ}' }], isError: true }
+      return { content: [{ type: 'text', text: JSON.stringify({ accepted: true, conclusion: canonical }) }], structuredContent: { accepted: true, conclusion: canonical }, isError: false }
+    },
+  })
+  let turn = 0
+  const streamFn = (_m, ctx, opts) => {
+    turn++
+    const last = ctx.messages.at(-1)
+    if (last?.role === 'toolResult') seen.push(last.content[0].text)
+    const call = turn === 1
+      ? { type: 'toolCall', id: 'c1', name: 'get_unit_context', arguments: {} }
+      : turn <= 4
+        ? { type: 'toolCall', id: 'c' + turn, name: 'process_dataset', arguments: { dataset: 'p1' } }
+        : { type: 'toolCall', id: 'c' + turn, name: 'submit_unit_conclusion', arguments: { title: 'ok' } }
+    return streamFromMessage(makeAssistantMessage([call]))(_m, ctx, opts)
+  }
+  await runUnifiedAgent({ skill: 'rule-configuration', mcpUrl, executionToken: 'tok', task: { title: 't', mode: 'preview' }, model: testModel, streamFn, signal: AbortSignal.timeout(10_000) })
+  // Results of the 1st and 2nd identical failure are plain; the 3rd warns.
+  assert.equal(seen[1].includes('不要原样重试'), false)
+  assert.equal(seen[2].includes('不要原样重试'), false)
+  assert.ok(seen[3].includes('第 3 次'))
+})
+
+test('runUnifiedAgent grants repair turns after a gate rejection', async t => {
+  // The turn limit is 2, and the only submission is rejected on turn 2: the
+  // rejection buys repair turns, so the corrected submission on turn 4 lands.
+  let submitCount = 0
+  const canonical = { title: '制冷快报', sections: [{ heading: '海外', layout: 'bullets', items: ['GEA收入同增-1%'] }], evidence: [] }
+  const mcpUrl = await startMockMcp(t, {
+    tools: [
+      { name: 'get_unit_context', description: 'Read unit context', inputSchema: { type: 'object', properties: {} } },
+      { name: 'submit_unit_conclusion', description: 'Submit conclusion', inputSchema: { type: 'object', properties: { title: { type: 'string' }, sections: { type: 'array' } }, required: ['title', 'sections'] } },
+    ],
+    onCall: name => {
+      if (name === 'get_unit_context') return { content: [{ type: 'text', text: '{}' }], isError: false }
+      submitCount++
+      if (submitCount === 1) {
+        return { content: [{ type: 'text', text: '结论表述与规则不符' }], structuredContent: { accepted: false, feedback: '结论表述与规则不符' }, isError: true }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ accepted: true, conclusion: canonical }) }], structuredContent: { accepted: true, conclusion: canonical }, isError: false }
+    },
+  })
+  let turn = 0
+  const streamFn = (_m, _ctx, opts) => {
+    turn++
+    const call = turn === 1
+      ? { type: 'toolCall', id: 'c1', name: 'get_unit_context', arguments: {} }
+      : turn === 3
+        ? { type: 'toolCall', id: 'c3', name: 'get_unit_context', arguments: {} }
+        : { type: 'toolCall', id: 'c' + turn, name: 'submit_unit_conclusion', arguments: { title: canonical.title, sections: canonical.sections } }
+    return streamFromMessage(makeAssistantMessage([call]))(_m, _ctx, opts)
+  }
+  const result = await runUnifiedAgent({
+    skill: 'rule-configuration', mcpUrl, executionToken: 'tok', task: { title: '制冷', mode: 'preview' },
+    model: testModel, maxTurns: 2, streamFn, signal: AbortSignal.timeout(10_000),
+  })
+  assert.deepEqual(result, canonical)
+  assert.equal(submitCount, 2)
+  assert.equal(turn, 4)
+})
+
 test('runUnifiedAgent repairs rejected submission and handles text-only steering', async t => {
   let submitCount = 0
   const canonical = { title: '销售毛利单元结论', sections: [{ heading: '核心发现', layout: 'bullets', items: ['华东区毛利合计 120 万元。'] }], evidence: [{ id: 'e1', dataset: 'ds1', row: 1 }] }
@@ -388,5 +460,103 @@ test('runUnifiedAgent enforces validation limit, turn limit, provider rejection,
       streamFn: streamFromMessage(makeAssistantMessage([{ type: 'toolCall', id: 'g1', name: 'get_topic_context', arguments: {} }])),
     }),
     err => err instanceof McpError && err.status === 401,
+  )
+})
+
+test('runUnifiedAgent prunes older tool results once the conversation exceeds the context budget', async t => {
+  const big = 'r'.repeat(40_000)
+  const mcpUrl = await startMockMcp(t, {
+    tools: [
+      { name: 'get_unit_context', description: 'Context', inputSchema: { type: 'object', properties: {} } },
+      { name: 'query_dataset', description: 'Query', inputSchema: { type: 'object', properties: { dataset: { type: 'string' } } } },
+      { name: 'submit_unit_conclusion', description: 'Submit', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+    ],
+    onCall: name => name === 'submit_unit_conclusion'
+      ? { content: [], structuredContent: { accepted: true, conclusion: { title: '结论', sections: [{ heading: '概览', layout: 'paragraphs', items: ['完成'] }] } }, isError: false }
+      : { content: [{ type: 'text', text: big }], isError: false },
+  })
+  const sent = []
+  const script = [
+    [{ type: 'toolCall', id: 'c0', name: 'get_unit_context', arguments: {} }],
+    ...Array.from({ length: 6 }, (_, i) => [{ type: 'toolCall', id: 'q' + i, name: 'query_dataset', arguments: { dataset: 'd' + i } }]),
+    [{ type: 'toolCall', id: 's1', name: 'submit_unit_conclusion', arguments: { title: '结论' } }],
+  ]
+  let turn = 0
+  const activity = []
+  const result = await runUnifiedAgent({
+    skill: 'rule-configuration',
+    mcpUrl,
+    executionToken: 'tok',
+    model: { ...testModel, contextWindow: 65_536, maxTokens: 4096 },
+    signal: AbortSignal.timeout(10_000),
+    onActivity: a => activity.push(a.message),
+    streamFn: (model, context, options) => {
+      sent.push(context.messages)
+      return streamFromMessage(makeAssistantMessage(script[Math.min(turn++, script.length - 1)]))(model, context, options)
+    },
+  })
+  assert.equal(result.title, '结论')
+  const last = sent.at(-1)
+  const texts = last.filter(m => m.role === 'toolResult').map(m => m.content[0].text)
+  assert.ok(texts.some(text => text.includes('已省略这次「query_dataset」')), 'older queries become placeholders')
+  // The context read is pinned and the latest results stay whole.
+  assert.equal(texts[0].length, big.length)
+  assert.equal(texts.at(-1).length, big.length)
+  assert.ok(activity.some(message => message.includes('已省略')))
+})
+
+test('runUnifiedAgent re-sends a turn with older results pruned after a context overflow, and reports context_overflow when it cannot shrink', async t => {
+  const tools = [
+    { name: 'get_topic_context', description: 'Context', inputSchema: { type: 'object', properties: {} } },
+    { name: 'get_unit_conclusions', description: 'Units', inputSchema: { type: 'object', properties: {} } },
+    { name: 'submit_topic_conclusion', description: 'Submit', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+  ]
+  const mcpUrl = await startMockMcp(t, {
+    tools,
+    onCall: name => name === 'submit_topic_conclusion'
+      ? { content: [], structuredContent: { accepted: true, conclusion: { title: '主题', sections: [{ heading: '综合', layout: 'paragraphs', items: ['完成'] }] } }, isError: false }
+      : { content: [{ type: 'text', text: 'u'.repeat(6000) }], isError: false },
+  })
+  const overflow = makeAssistantMessage([], 'error', { errorMessage: "This model's maximum context length is 65536 tokens. However, you requested about 90000 tokens" })
+  const script = [
+    [{ type: 'toolCall', id: 'g1', name: 'get_topic_context', arguments: {} }],
+    [{ type: 'toolCall', id: 'g2', name: 'get_unit_conclusions', arguments: {} }],
+    [{ type: 'toolCall', id: 'g3', name: 'get_unit_conclusions', arguments: {} }],
+    [{ type: 'toolCall', id: 'g4', name: 'get_unit_conclusions', arguments: {} }],
+    [{ type: 'toolCall', id: 'g5', name: 'get_unit_conclusions', arguments: {} }],
+    'overflow',
+    [{ type: 'toolCall', id: 's1', name: 'submit_topic_conclusion', arguments: { title: '主题' } }],
+  ]
+  let turn = 0
+  const sent = []
+  const result = await runUnifiedAgent({
+    skill: 'analysis-topic',
+    mcpUrl,
+    executionToken: 'tok',
+    model: testModel,
+    signal: AbortSignal.timeout(10_000),
+    streamFn: (model, context, options) => {
+      sent.push(context.messages)
+      const step = script[Math.min(turn++, script.length - 1)]
+      return streamFromMessage(step === 'overflow' ? overflow : makeAssistantMessage(step), step === 'overflow' ? { status: 400, headers: {} } : undefined)(model, context, options)
+    },
+  })
+  assert.equal(result.title, '主题')
+  // The retry after the overflow carried placeholders instead of the oldest results.
+  const retried = sent[6].filter(m => m.role === 'toolResult').map(m => m.content[0].text)
+  assert.ok(retried.some(text => text.includes('已省略')))
+
+  // A conversation with nothing left to prune ends as context_overflow, not as
+  // a provider rejection, so the platform retries it with feedback.
+  await assert.rejects(
+    () => runUnifiedAgent({
+      skill: 'analysis-topic',
+      mcpUrl,
+      executionToken: 'tok',
+      model: testModel,
+      signal: AbortSignal.timeout(10_000),
+      streamFn: streamFromMessage(overflow, { status: 400, headers: {} }),
+    }),
+    err => err instanceof WorkflowIncompleteError && err.reason === 'context_overflow',
   )
 })

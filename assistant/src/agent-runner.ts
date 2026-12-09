@@ -1,21 +1,45 @@
 import { Agent, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core'
 import { type AssistantMessage, type AssistantMessageEvent, type Model, type ProviderResponse } from '@earendil-works/pi-ai'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
+import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow'
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { McpClient, McpError, type McpToolCallResult, type McpToolDefinition } from './mcp-client.js'
 import { ConclusionStreamParser, type ConclusionStreamDelta } from './conclusion-stream-parser.js'
+import { contextBudget, pruneToolResults, type PruneOptions } from './context-budget.js'
 import { loadSkill, type SkillName } from './skills.js'
 
 export type { ConclusionStreamDelta }
 
 const defaultMaxTurns = 24
+/**
+ * Extra turns granted for each submission the platform sends back (processing
+ * verification, statement checks, number reconciliation). A rejection late in
+ * the run must still leave room to re-process, recompute and resubmit; the
+ * gates themselves cap how many rejections there can be.
+ */
+const repairTurnsPerRejection = 6
+/** Upper bound on the extra repair turns, whatever the number of rejections. */
+const maxRepairTurns = 18
+
 const defaultMaxSubmissions = 5
 const defaultMaxModelRetries = 2
 const defaultModelInactivityTimeoutMs = 25_000
 const maxRetryDelayMs = 2_000
 const maxToolTextChars = 48_000
+/**
+ * Times one turn is re-sent with a tighter context after the provider reports
+ * a context overflow; each retry shrinks the message budget to
+ * overflowShrinkRatio of what was sent.
+ */
+const maxOverflowRetries = 2
+const overflowShrinkRatio = 0.6
+/**
+ * Context reads: pruned only after every other older tool result, since the
+ * rules and design they return guide the whole run.
+ */
+const contextReadTools = ['get_unit_context', 'get_unit_context_part', 'get_group_findings', 'get_topic_context', 'get_unit_conclusion_detail']
 export const maxResultBytes = 128 * 1024
 
 export class CandidateValidationLimitError extends Error {
@@ -33,7 +57,7 @@ export class ModelProviderRejectedError extends Error {
 }
 
 export class WorkflowIncompleteError extends Error {
-  constructor(readonly reason: 'model_stopped' | 'turn_limit' | 'incomplete') {
+  constructor(readonly reason: 'model_stopped' | 'turn_limit' | 'incomplete' | 'context_overflow') {
     super('Pi Agent workflow did not complete: ' + reason)
     this.name = 'WorkflowIncompleteError'
   }
@@ -95,10 +119,14 @@ const knownToolLabels: Record<string, string> = {
   process_dataset: '加工数据集',
   declare_assertions: '声明规则断言',
   verify_processing: '核验加工结果',
+  compute: '精确计算',
   query_dataset: '查询聚合数据',
   submit_unit_conclusion: '提交单元结论',
+  get_unit_context_part: '分批读取单元上下文',
+  get_group_findings: '读取分组分析发现',
   get_topic_context: '读取分析主题上下文',
   get_unit_conclusions: '获取分析单元结论',
+  get_unit_conclusion_detail: '读取单元结论详情',
   submit_topic_conclusion: '提交主题结论',
 }
 
@@ -308,7 +336,13 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   let completed: Record<string, unknown> | undefined
   let mcpFatalError: McpError | undefined
   // Cast prevents TypeScript from narrowing across Agent callbacks.
-  let failure = 'incomplete' as 'incomplete' | 'model_stopped' | 'turn_limit' | 'provider_rejected' | 'validation_limit' | 'mcp_error'
+  let failure = 'incomplete' as 'incomplete' | 'model_stopped' | 'turn_limit' | 'provider_rejected' | 'validation_limit' | 'mcp_error' | 'context_overflow'
+  // Context budget state: set once the system prompt and tools are known.
+  let budgetTokens = Number.POSITIVE_INFINITY
+  let pruneOptions: PruneOptions = {}
+  let prunedResults = 0
+  let overflowRetries = 0
+  let contextOverflow = false
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   const labels = new Map<string, string>()
 
@@ -365,6 +399,23 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     if (!runSignal.aborted) onConclusionReset?.(reason)
   }
 
+  // Repeated identical failing calls: the model retrying the same arguments
+  // after the same error learns nothing; after the second repeat the error it
+  // gets back says so, so it changes the arguments or its approach.
+  const failedCalls = new Map<string, number>()
+  const repeatNotice = (name: string, args: unknown, failed: boolean): string => {
+    const key = name + '\u0000' + JSON.stringify(args ?? null)
+    if (!failed) {
+      failedCalls.delete(key)
+      return ''
+    }
+    const count = (failedCalls.get(key) ?? 0) + 1
+    failedCalls.set(key, count)
+    return count >= 3
+      ? `\n\n注意：这是第 ${count} 次用完全相同的参数调用并得到同样的错误。不要原样重试：请按错误信息修改参数（例如改用错误中列出的可用字段，或换用包含所需字段的数据集），或换一种加工方式。`
+      : ''
+  }
+
   const agentTools: AgentTool<any>[] = discoveredTools.map(def => {
     const label = knownToolLabels[def.name] ?? def.name
     labels.set(def.name, label)
@@ -407,7 +458,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
           if (!result.isError && def.name.startsWith('get_')) {
             contextLoaded = true
           }
-          const text = truncateToolText(result.text || (result.isError ? '工具执行失败' : '{}'))
+          const text = truncateToolText(result.text || (result.isError ? '工具执行失败' : '{}')) + repeatNotice(def.name, args, result.isError)
           return {
             content: [{ type: 'text' as const, text }],
             details: null,
@@ -560,7 +611,8 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     }
   }
 
-  const streamWithRetry: StreamFn = async (reqModel, context, reqOptions) => {
+  const streamWithRetry: StreamFn = async (reqModel, requestContext, reqOptions) => {
+    let context = requestContext
     for (;;) {
       let response: ProviderResponse | undefined
       const attemptDeadline = new AbortController()
@@ -608,6 +660,29 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
       }
 
       if (runSignal.aborted) return stream
+      // Context overflow: re-send the turn with older tool results replaced by
+      // placeholders, under a tighter budget kept for the rest of the run.
+      // When nothing is left to prune the run ends as context_overflow, which
+      // the platform retries with feedback instead of treating it as a
+      // provider rejection.
+      if (isContextOverflow(message, model.contextWindow)) {
+        providerRejected = false
+        const sent = pruneToolResults(context.messages, Number.POSITIVE_INFINITY).tokens
+        budgetTokens = Math.min(budgetTokens, Math.floor(sent * overflowShrinkRatio))
+        const pruned = overflowRetries < maxOverflowRetries
+          ? pruneToolResults(context.messages, budgetTokens, pruneOptions)
+          : undefined
+        if (!pruned?.pruned) {
+          contextOverflow = true
+          return stream
+        }
+        overflowRetries++
+        prunedResults += pruned.pruned
+        context = { ...context, messages: pruned.messages }
+        resetStreamedConclusion('retry')
+        log(`第 ${turns} 轮请求超出模型上下文长度，已省略 ${pruned.pruned} 条较早的工具结果后重新发送。`, undefined, 'retrying')
+        continue
+      }
       const reason = modelFailure(message, response, attemptDeadline.signal.aborted)
       providerRejected = reason === 'rejected'
       if (reason !== 'retryable') return stream
@@ -649,6 +724,17 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
 - 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。
 - 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class="badge critical">高危</span>、<span style="color:#d93025;font-weight:bold">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。${structureConstraint}${feedbackSuffix}`
 
+  budgetTokens = contextBudget(
+    model.contextWindow,
+    model.maxTokens,
+    systemPrompt + JSON.stringify(agentTools.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))),
+  ).messageTokens
+  pruneOptions = {
+    pinnedTools: new Set([contextToolName, ...contextReadTools]),
+    keptTools: new Set([submitToolName]),
+    describeArgs: summarizeArgs,
+  }
+
   const agent = new Agent({
     sessionId,
     initialState: {
@@ -660,6 +746,20 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     toolExecution: 'sequential',
     identity: { attribution: null },
     streamFn: streamWithRetry,
+    // Keep each request within the context budget (see context-budget.ts).
+    // Must not throw: on any error the messages go out unchanged.
+    transformContext: async messages => {
+      try {
+        const result = pruneToolResults(messages, budgetTokens, pruneOptions)
+        if (result.pruned > prunedResults) {
+          log(`对话内容接近模型上下文上限，已省略 ${result.pruned} 条较早的工具结果（数据仍可重新读取）。`, undefined, 'executing')
+        }
+        prunedResults = Math.max(prunedResults, result.pruned)
+        return result.messages
+      } catch {
+        return messages
+      }
+    },
     prepareRequest: () => { turns++ },
     // Gate submit calls by what else the same assistant message asked for:
     // - submit mixed with read/query tools: block every call, because the
@@ -688,18 +788,27 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
       toolErrors += toolResults.filter(result => result.isError).length
       if (completed || runSignal.aborted) return { action: 'end' }
       if (message.stopReason === 'error' || message.stopReason === 'aborted') {
-        failure = providerRejected ? 'provider_rejected' : 'model_stopped'
+        failure = contextOverflow ? 'context_overflow' : providerRejected ? 'provider_rejected' : 'model_stopped'
         return { action: 'end' }
       }
       if (submissions >= maxSubmissions) {
         failure = 'validation_limit'
         return { action: 'end' }
       }
-      if (turns >= maxTurns) {
+      // Each rejection by a platform gate buys repair turns, bounded overall.
+      if (turns >= maxTurns + Math.min(rejected * repairTurnsPerRejection, maxRepairTurns)) {
         failure = 'turn_limit'
         return { action: 'end' }
       }
       if (!toolResults.length || message.stopReason === 'length') {
+        // Record why the turn produced no tool result, so a run that stalls
+        // (output budget exhausted, empty replies) can be diagnosed from the
+        // activity log rather than guessed.
+        log(
+          `第 ${turns} 轮未产生工具调用（结束原因 ${message.stopReason}，输出 ${message.usage?.output ?? 0} tokens）${message.stopReason === 'length' ? '：已达单轮输出上限，参数被截断' : ''}。`,
+          undefined,
+          stage === 'completed' ? 'executing' : stage,
+        )
         const nextTool = contextLoaded ? submitToolName : contextToolName
         const hint = message.stopReason === 'length' ? '上一轮超出输出长度，请精简内容并保持工具参数完整。' : ''
         textOnlyTurns++
@@ -760,7 +869,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     if (failure === 'validation_limit') throw new CandidateValidationLimitError()
     if (failure === 'provider_rejected') throw new ModelProviderRejectedError()
     if (!completed) {
-      throw new WorkflowIncompleteError(failure === 'model_stopped' || failure === 'turn_limit' ? failure : 'incomplete')
+      throw new WorkflowIncompleteError(failure === 'model_stopped' || failure === 'turn_limit' || failure === 'context_overflow' ? failure : 'incomplete')
     }
     return completed
   } catch (error) {
@@ -787,6 +896,8 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
       rejected,
       toolErrors,
       modelRetries,
+      prunedResults,
+      overflowRetries,
       durationMs: Math.round(performance.now() - started),
     }))
   }

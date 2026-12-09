@@ -27,6 +27,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 | Go ↔ Pi 内部通信与鉴权 | `RULEHUB_PI_URL`、`RULEHUB_INTERNAL_URL`、`RULEHUB_PI_TOKEN`（或 `RULEHUB_PI_TOKEN_FILE`） | Compose 自动生成持久化共享令牌。`RULEHUB_INTERNAL_URL` 告诉 Go 应传给 Pi 的 MCP 端点基地址（Compose 为 `http://rulehub:8080`，本地宿主机默认为 `http://127.0.0.1:<port>`） |
 | Pi Skills 路径与监听 | `RULEHUB_PI_SKILLS_DIR`、`RULEHUB_PI_HOST`、`RULEHUB_PI_PORT` | Compose 镜像内置 `skills/` 并设 `RULEHUB_PI_SKILLS_DIR=/app/skills`；宿主机默认解析仓库根 `skills/` 并监听 `127.0.0.1:8091` |
 | 语义检索（可选） | `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`、`RULEHUB_EMBEDDING_API_KEY` | 启用后通过 pgvector 补充分析单元业务描述语义搜索 |
+| Pi 单轮输出上限（可选） | `RULEHUB_PI_MODEL_MAX_TOKENS` | 模型单轮可输出的 token 数（含推理内容），1024–131072，默认 32768；推理模型在长规则集下需足够额度才能完整写出修正后的结论 |
+| Pi 上下文窗口（可选） | `RULEHUB_PI_MODEL_CONTEXT_WINDOW` | 模型上下文窗口 token 数，16384–1048576，默认 131072；每轮输出上限会被压到「窗口 − 已有输入」以内，设得比模型实际窗口小会使长运行后期每轮只能输出极少内容。Pi 也以它计算上下文预算：对话超出约窗口的 90%（扣除输出预留与系统提示）时省略较早的工具结果，因此设得比实际窗口大会使省略来得太晚、更依赖服务商报错后的重发 |
 | 推理成本统计（可选） | `RULEHUB_PI_USD_PER_MILLION` | JSON 对象（`input`、`output`、`cacheRead`、`cacheWrite` 单价），用于 `pi_agent_run` 日志估算费用 |
 
 仅在隔离的合成样例测试实例中，可启用测试登录构建并省略海尔 IAM 配置：
@@ -57,7 +59,7 @@ npm start --prefix assistant
 - 仅暴露两个内部 HTTP 端点：`GET /healthz`（返回 `{"status":"ok",...}`）与 `POST /internal/v1/agent/run`（要求 `Authorization: Bearer <RULEHUB_PI_TOKEN>`）。
 - 每次调用传入 `{ skill: "rule-configuration" | "analysis-topic", mcpUrl, executionToken, task }`，支持 `application/json` 和 `Accept: application/x-ndjson` 实时活动流。
 - Pi Agent 根据 `skill` 加载对应的 `skills/<skill>/SKILL.md`，通过内置 MCP HTTP JSON-RPC 2.0 客户端以 `Authorization: Bearer <executionToken>` 访问 Go 的 `/internal/v1/mcp/rule-config` 或 `/internal/v1/mcp/analysis-topic`，完成 `initialize`、`tools/list` 和按需 `tools/call`，并在 `submit_*` 工具校验通过后返回规范化结论 JSON。
-- `pi_agent_run` 结构化日志记录 `skill`、终态、模型轮次、MCP 工具调用次数、校验重试次数、token 用量与耗时，可按请求 ID 关联 Go 侧审计与错误日志。
+- `pi_agent_run` 结构化日志记录 `skill`、终态、模型轮次、MCP 工具调用次数、校验重试次数、token 用量与耗时，以及因上下文预算省略的工具结果数 `prunedResults` 与上下文超限后的重发次数 `overflowRetries`（终态 `context_overflow` 表示省略后仍超限），可按请求 ID 关联 Go 侧审计与错误日志。Go 侧 `unit group stage failed` / `unit merge stage failed; delivering joined group findings` 警告标识大型单元的分组或汇总阶段失败。
 
 ## 环境与单机容器拓扑
 
@@ -86,7 +88,7 @@ location / {
 2. **应用迁移与备份**：先备份平台库并记录当前构建标识，由单一迁移入口执行向后兼容的数据库迁移。
 3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
-5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
+5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
 
 ## 观察、回退与恢复
 

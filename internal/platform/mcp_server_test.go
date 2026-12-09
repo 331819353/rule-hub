@@ -137,7 +137,7 @@ func TestMCPDualDomainProtocolAndTokenIsolation(t *testing.T) {
 		t.Fatalf("notifications/initialized status = %d, want 202", status)
 	}
 	status, listResp := callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-	if status != 200 || len(listResp["result"].(map[string]any)["tools"].([]any)) != 6 {
+	if status != 200 || len(listResp["result"].(map[string]any)["tools"].([]any)) != 8 {
 		t.Fatalf("tools/list unexpected: %d %+v", status, listResp)
 	}
 	// submit_unit_conclusion with no renderable section -> isError: true + feedback

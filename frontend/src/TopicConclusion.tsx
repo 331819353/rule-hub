@@ -3,7 +3,7 @@ import { FileBarChart2 } from 'lucide-react'
 import { textValue } from './api'
 import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
 import { TableScroll } from './ui'
-import { ProcessedDatasets, VerificationSummary, type ProcessedDataset, type ProcessingVerification } from './ProcessedDatasets'
+import { NumberCheckSummary, ProcessedDatasets, VerificationSummary, type NumberCheck, type ProcessedDataset, type ProcessingVerification } from './ProcessedDatasets'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
@@ -52,6 +52,8 @@ export type ConclusionEvidence = {
   sourceDataset?: string
   sourceRows?: number[]
   sourceRowCount?: number
+  /** Rows of other datasets a join step took fields from: dataset id → rows. */
+  joinedSources?: Record<string, number[]>
 }
 
 export type TopicConclusionReport = {
@@ -62,6 +64,7 @@ export type TopicConclusionReport = {
   evidence?: ConclusionEvidence[]
   processedDatasets?: ProcessedDataset[]
   verification?: ProcessingVerification
+  numberCheck?: NumberCheck
 }
 
 function ConclusionTable({ section, index, styled }: {
@@ -110,6 +113,7 @@ function EvidenceRows({ items }: { items: ConclusionEvidence[] }) {
         item.sourceDataset && item.sourceRows?.length
           ? `源自 ${item.sourceDataset} 第 ${item.sourceRows.join('、')} 行${(item.sourceRowCount ?? 0) > item.sourceRows.length ? `等 ${item.sourceRowCount} 行` : ''}`
           : '',
+        ...Object.entries(item.joinedSources ?? {}).map(([id, rows]) => `关联 ${id} 第 ${rows.join('、')} 行`),
       ].filter(Boolean).join(' · ')
       return <li key={item.id ?? index}>
         {locator && <strong>{locator}</strong>}
@@ -150,6 +154,7 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}
     </section>)}</div>
+    {report.numberCheck && <NumberCheckSummary check={report.numberCheck} />}
     {report.verification && <VerificationSummary report={report.verification} />}
     {!!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}
     {!!report.evidence?.length && <EvidenceRows items={report.evidence} />}

@@ -67,6 +67,9 @@ type ruleVerification struct {
 	Implementations []string           `json:"implementations,omitempty"`
 	Waivers         []processingWaiver `json:"waivers,omitempty"`
 	Assertions      []assertionResult  `json:"assertions,omitempty"`
+	// Statements are the results of the rule's statement assertions on the
+	// submitted conclusion (wording, figures, order, presence).
+	Statements []assertionResult `json:"statements,omitempty"`
 }
 
 // assertionResult is the outcome of one assertion on one processed dataset.
@@ -79,6 +82,8 @@ type assertionResult struct {
 	Processed   string `json:"processed,omitempty"`
 	Status      string `json:"status"`
 	Detail      string `json:"detail,omitempty"`
+	// Object names the object a statement result is about (e.g. 海尔海外).
+	Object string `json:"object,omitempty"`
 }
 
 // processingWaiver records the agent's reason for not processing a rule on
@@ -103,6 +108,10 @@ type logicCardRef struct {
 	Datasets        []string
 	Assertions      []engine.RuleAssertion
 	AssertionSource string
+	// Statements check the conclusion text (polisher-generated, datasets
+	// mapped to d-ids); StatementSource is "polish" or empty.
+	Statements      []engine.StatementAssertion
+	StatementSource string
 }
 
 // verifyProcessing runs the unified checks and every assertion over the
@@ -418,7 +427,22 @@ func sampleRowList(rows []int) string {
 // agent when its conclusion submission is held back.
 func (r verificationReport) gateFeedback() string {
 	var b strings.Builder
-	b.WriteString("加工核验未通过，结论暂不交付。请先修正加工（用 process_dataset 重新加工，并用 replaces 指明被替换的结果集），必要时调用 verify_processing 复核，再重新提交结论：")
+	processing, statements := false, false
+	for _, f := range r.Failures {
+		if strings.HasPrefix(f.Code, "STATEMENT_") {
+			statements = true
+		} else {
+			processing = true
+		}
+	}
+	switch {
+	case processing && statements:
+		b.WriteString("加工核验与结论表述核对均有未通过项，结论暂不交付。加工问题请用 process_dataset 重新加工（replaces 指明被替换的结果集）；表述问题请按规则修正对应对象的文字、数值、正负号或红色标注（数值须取自加工结果或 compute），然后重新提交结论：")
+	case statements:
+		b.WriteString("结论表述与规则不符，结论暂不交付。平台按数据判定了每个对象应命中的规则分支，请逐条修正对应对象的表述（关键词、数值、正负号、红色标注、对象顺序），数值须取自加工结果或 compute；若是加工本身判错了分支，先修正加工。然后重新提交结论：")
+	default:
+		b.WriteString("加工核验未通过，结论暂不交付。请先修正加工（用 process_dataset 重新加工，并用 replaces 指明被替换的结果集），必要时调用 verify_processing 复核，再重新提交结论：")
+	}
 	for i, f := range r.Failures {
 		if i == 10 {
 			fmt.Fprintf(&b, "\n…另有 %d 项未通过", len(r.Failures)-10)

@@ -92,6 +92,27 @@ func (s *Server) FrontendHandler(next http.Handler) http.Handler {
 	})
 }
 
+// ConfigureNumberCheck sets how unit conclusions' figures are reconciled
+// against the numbers each execution processed, queried or computed: off,
+// audit (record only) or enforce (default; send back, then mark unverified).
+func (s *Server) ConfigureNumberCheck(mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "", numberCheckOff, numberCheckAudit, numberCheckEnforce:
+		s.numberCheck = mode
+		return nil
+	}
+	return errors.New("RULEHUB_NUMBER_CHECK must be off, audit or enforce")
+}
+
+// numberCheckMode returns the configured number check mode, enforce by default.
+func (s *Server) numberCheckMode() string {
+	if s.numberCheck == "" {
+		return numberCheckEnforce
+	}
+	return s.numberCheck
+}
+
 func (s *Server) ConfigureAgentLimits(rate, concurrent string) error {
 	for _, entry := range []struct {
 		raw    string

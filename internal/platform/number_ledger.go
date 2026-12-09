@@ -1,0 +1,472 @@
+package platform
+
+import (
+	"fmt"
+	"math"
+	"math/big"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Number check modes (RULEHUB_NUMBER_CHECK). off skips reconciliation; audit
+// records untraceable numbers without blocking; enforce sends a conclusion
+// with untraceable numbers back to the agent, at most numberGateMaxRejects
+// times, then delivers it marked unverified.
+const (
+	numberCheckOff     = "off"
+	numberCheckAudit   = "audit"
+	numberCheckEnforce = "enforce"
+)
+
+// Number check statuses.
+const (
+	numberCheckPassed     = "passed"     // every checked number has a source
+	numberCheckUnmatched  = "unmatched"  // some numbers have no source (audit)
+	numberCheckUnverified = "unverified" // enforce gave up after its retries
+)
+
+// Limits of the ledger, the check report and the compute tool.
+const (
+	numberGateMaxRejects   = 2
+	numberLedgerMaxEntries = 200000
+	numberCheckMaxFindings = 300
+	numberContextRunes     = 14
+	computeMaxItems        = 20
+	computeMaxResults      = 200
+)
+
+// Ledger source kinds, from most to least preferred when a conclusion number
+// matches several entries.
+const (
+	ledgerCompute   = "compute"   // compute tool results
+	ledgerProcessed = "processed" // cells and row counts of processed datasets
+	ledgerQuery     = "query"     // query_dataset results
+	ledgerContext   = "context"   // row counts and sample rows get_unit_context showed
+	ledgerRule      = "rule"      // thresholds written in the design or rules
+)
+
+var ledgerKindRank = map[string]int{ledgerCompute: 0, ledgerProcessed: 1, ledgerQuery: 2, ledgerContext: 3, ledgerRule: 4}
+
+// ledgerEntry is one number the agent legitimately saw or computed in this
+// execution, with a human-readable label saying where it came from.
+type ledgerEntry struct {
+	abs   float64
+	kind  string
+	label string
+}
+
+// numberLedger holds every number a conclusion may cite. Matching compares
+// absolute values, since conclusions write signs in words ("下降 5%").
+type numberLedger struct {
+	entries []ledgerEntry
+	sealed  bool
+}
+
+// add records one exact value.
+func (l *numberLedger) add(v *big.Rat, kind, label string) {
+	if v == nil || len(l.entries) >= numberLedgerMaxEntries {
+		return
+	}
+	f, _ := new(big.Rat).Abs(v).Float64()
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return
+	}
+	l.entries = append(l.entries, ledgerEntry{abs: f, kind: kind, label: label})
+	l.sealed = false
+}
+
+// addValue records a cell when it is numeric; text, dates and nulls are skipped.
+func (l *numberLedger) addValue(v any, kind, label string) {
+	if _, isBool := v.(bool); isBool || isMCPNull(v) {
+		return
+	}
+	if r, ok := parseMCPRat(v); ok {
+		l.add(r, kind, label)
+	}
+}
+
+// addRows records every numeric cell of rows, labelled with the row number
+// and the column label. The internal lineage column _src is not a number a
+// conclusion should cite, and _row is an index.
+func (l *numberLedger) addRows(rows []body, labels map[string]string, kind, prefix string) {
+	for i, row := range rows {
+		for field, v := range row {
+			if field == "_src" || field == "_row" {
+				continue
+			}
+			name := field
+			if label := labels[field]; label != "" {
+				name = label
+			}
+			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
+		}
+	}
+}
+
+// addText records the numbers written in design or rule text (thresholds
+// such as 28% or 90%), in every scale a conclusion may restate them.
+func (l *numberLedger) addText(text, kind, label string) {
+	for _, n := range extractNumbers(text, false) {
+		for _, c := range n.candidates() {
+			l.add(new(big.Rat).SetFloat64(c.center), kind, label)
+		}
+	}
+}
+
+// seal sorts the entries by value, then by source preference.
+func (l *numberLedger) seal() {
+	if l.sealed {
+		return
+	}
+	slices.SortFunc(l.entries, func(a, b ledgerEntry) int {
+		if a.abs != b.abs {
+			if a.abs < b.abs {
+				return -1
+			}
+			return 1
+		}
+		return ledgerKindRank[a.kind] - ledgerKindRank[b.kind]
+	})
+	l.sealed = true
+}
+
+// find returns the most preferred entry whose value lies in [lo, hi].
+func (l *numberLedger) find(lo, hi float64) (ledgerEntry, bool) {
+	l.seal()
+	i, _ := slices.BinarySearchFunc(l.entries, lo, func(e ledgerEntry, t float64) int {
+		if e.abs < t {
+			return -1
+		}
+		if e.abs > t {
+			return 1
+		}
+		return 0
+	})
+	// i is the first entry not below lo; scan up to hi.
+	var best ledgerEntry
+	found := false
+	for ; i < len(l.entries) && l.entries[i].abs <= hi; i++ {
+		if !found || ledgerKindRank[l.entries[i].kind] < ledgerKindRank[best.kind] {
+			best, found = l.entries[i], true
+		}
+	}
+	return best, found
+}
+
+// match finds the ledger source of a displayed number, if any.
+func (l *numberLedger) match(n displayedNumber) (ledgerEntry, bool) {
+	for _, c := range n.candidates() {
+		if e, ok := l.find(c.center-c.half, c.center+c.half); ok {
+			return e, true
+		}
+	}
+	return ledgerEntry{}, false
+}
+
+// displayedNumber is one number as written in conclusion or rule text.
+type displayedNumber struct {
+	text     string  // as written, with its unit: "1.6亿", "23.5%"
+	value    float64 // the digits' value
+	decimals int     // digits after the decimal point, the display precision
+	percent  bool    // followed by % (or ‰ with permille)
+	permille bool
+	scale    float64 // unit multiplier: 1, or 1e3/1e4/1e6/1e7/1e8/1e12
+	start    int     // rune offset in the text
+	end      int
+}
+
+type numberCandidate struct{ center, half float64 }
+
+// candidates lists the source values the displayed number may stand for,
+// each with the rounding window its display precision allows: the digits
+// themselves, the ratio behind a percent (23.5% ↔ 0.235), and the base value
+// behind a unit (1.6亿 ↔ 160,000,000).
+func (n displayedNumber) candidates() []numberCandidate {
+	half := 0.5 * math.Pow10(-n.decimals)
+	// A bare small integer (no decimals, unit or percent) is a count: it must
+	// equal a ledger value rather than round from one, or "12 个组合" would
+	// trace to any 12.x figure by coincidence.
+	if n.decimals == 0 && !n.percent && !n.permille && n.scale == 1 && n.value < 1000 {
+		half = 0
+	}
+	half += 1e-12 * math.Max(1, n.value) // float64 slack only, far below any display unit
+	out := []numberCandidate{{n.value, half}}
+	switch {
+	case n.percent:
+		out = append(out, numberCandidate{n.value / 100, half / 100})
+	case n.permille:
+		out = append(out, numberCandidate{n.value / 1000, half / 1000})
+	case n.scale != 1:
+		out = append(out, numberCandidate{n.value * n.scale, half * n.scale})
+	}
+	return out
+}
+
+var numberPattern = regexp.MustCompile(`\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?`)
+
+// Units that scale a number, longest first so 万亿 wins over 万.
+var numberUnits = []struct {
+	word  string
+	scale float64
+}{{"万亿", 1e12}, {"千万", 1e7}, {"百万", 1e6}, {"亿", 1e8}, {"万", 1e4}, {"千", 1e3}}
+
+// Words after a number that make it a date, time, rank or version rather
+// than a quantity.
+var numberNonQuantitySuffixes = []string{"个月", "年", "月", "日", "号", "名", "季", "周", "时", "点", "期", "级", "版", "星"}
+
+// Words before a number that make it an ordinal or rank (第 3、前 5、后 2).
+// Totals such as 共 36021 单 stay checked.
+var numberNonQuantityPrefixes = []rune{'第', '前', '后'}
+
+// extractNumbers finds the quantities in text. Dates, times, ordinals and
+// ranks, identifiers (L1, p2, Q3, TOP5) and — when skipSmall is set — bare
+// integers from 0 to 10 are left out: they are wording, not figures.
+func extractNumbers(text string, skipSmall bool) []displayedNumber {
+	runes := []rune(text)
+	// Map byte offsets of the regexp to rune offsets.
+	byteToRune := make([]int, len(text)+1)
+	r := 0
+	for i := range text {
+		byteToRune[i] = r
+		r++
+	}
+	byteToRune[len(text)] = r
+
+	var out []displayedNumber
+	for _, loc := range numberPattern.FindAllStringIndex(text, -1) {
+		start, end := byteToRune[loc[0]], byteToRune[loc[1]]
+		raw := strings.ReplaceAll(text[loc[0]:loc[1]], ",", "")
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			continue
+		}
+		decimals := 0
+		if dot := strings.IndexByte(raw, '.'); dot >= 0 {
+			decimals = len(raw) - dot - 1
+		}
+		prev, next := rune(0), rune(0)
+		if start > 0 {
+			prev = runes[start-1]
+		}
+		if end < len(runes) {
+			next = runes[end]
+		}
+		// Identifiers and codes: L1, p2, Q3, TOP5, v1.2, #d93025.
+		if prev < utf8.RuneSelf && (unicode.IsLetter(prev) || prev == '_' || prev == '#') {
+			continue
+		}
+		if next < utf8.RuneSelf && (unicode.IsLetter(next) || next == '_') && next != 'k' && next != 'K' {
+			continue
+		}
+		// Dates and times: 2026-11-01, 2026/11, 11-01, 09:30.
+		if (next == '-' || next == '/' || next == ':') && end+1 < len(runes) && unicode.IsDigit(runes[end+1]) {
+			continue
+		}
+		if (prev == '-' || prev == '/' || prev == ':') && start >= 2 && unicode.IsDigit(runes[start-2]) {
+			continue
+		}
+		if slices.Contains(numberNonQuantityPrefixes, prev) {
+			continue
+		}
+		rest := strings.TrimLeft(string(runes[end:]), "  ")
+		if slices.ContainsFunc(numberNonQuantitySuffixes, func(s string) bool { return strings.HasPrefix(rest, s) }) {
+			continue
+		}
+		n := displayedNumber{value: value, decimals: decimals, scale: 1, start: start, end: end}
+		suffix := ""
+		switch {
+		case strings.HasPrefix(rest, "%"), strings.HasPrefix(rest, "％"):
+			n.percent, suffix = true, "%"
+		case strings.HasPrefix(rest, "‰"):
+			n.permille, suffix = true, "‰"
+		case strings.HasPrefix(rest, "个百分点"):
+			suffix = "个百分点"
+		default:
+			for _, u := range numberUnits {
+				if strings.HasPrefix(rest, u.word) {
+					n.scale, suffix = u.scale, u.word
+					break
+				}
+			}
+			if n.scale == 1 && (strings.HasPrefix(rest, "k") || strings.HasPrefix(rest, "K")) {
+				n.scale, suffix = 1e3, "k"
+			}
+		}
+		n.text = string(runes[start:end]) + suffix
+		if skipSmall && decimals == 0 && suffix == "" && value <= 10 {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// numberCheckReport is the reconciliation of a conclusion's numbers against
+// the ledger: how many were checked, which have a source and which do not.
+type numberCheckReport struct {
+	Mode       string          `json:"mode"`
+	Status     string          `json:"status"`
+	Total      int             `json:"total"`
+	Matched    int             `json:"matched"`
+	Unmatched  []numberFinding `json:"unmatched,omitempty"`
+	Traced     []numberFinding `json:"traced,omitempty"`
+	Rejections int             `json:"rejections,omitempty"`
+}
+
+// numberFinding is one number in the conclusion, where it appears and, when
+// traced, its source.
+type numberFinding struct {
+	Path    string `json:"path"`
+	Text    string `json:"text"`
+	Context string `json:"context"`
+	Source  string `json:"source,omitempty"`
+}
+
+// conclusionTexts lists the visible plain text of a report by JSON path.
+func conclusionTexts(report *topicConclusionReport) [][2]string {
+	out := [][2]string{{"/title", report.Title}}
+	for i, s := range report.Sections {
+		base := fmt.Sprintf("/sections/%d", i)
+		out = append(out, [2]string{base + "/heading", s.Heading})
+		for j, item := range s.Items {
+			out = append(out, [2]string{fmt.Sprintf("%s/items/%d", base, j), item})
+		}
+		for j, col := range s.Columns {
+			out = append(out, [2]string{fmt.Sprintf("%s/columns/%d", base, j), col})
+		}
+		for r, row := range s.Rows {
+			for c, cell := range row {
+				out = append(out, [2]string{fmt.Sprintf("%s/rows/%d/%d", base, r, c), cell})
+			}
+		}
+	}
+	for i := range out {
+		out[i][1] = stripConclusionInlineHTML(out[i][1])
+	}
+	return out
+}
+
+// checkConclusionNumbers reconciles every quantity in the report's visible
+// text against the ledger.
+func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger, mode string) *numberCheckReport {
+	check := &numberCheckReport{Mode: mode, Status: numberCheckPassed}
+	for _, pt := range conclusionTexts(report) {
+		path, text := pt[0], pt[1]
+		runes := []rune(text)
+		for _, n := range extractNumbers(text, true) {
+			check.Total++
+			finding := numberFinding{Path: path, Text: n.text, Context: numberContext(runes, n.start, n.end)}
+			if e, ok := ledger.match(n); ok {
+				check.Matched++
+				finding.Source = e.label
+				if len(check.Traced) < numberCheckMaxFindings {
+					check.Traced = append(check.Traced, finding)
+				}
+				continue
+			}
+			if len(check.Unmatched) < numberCheckMaxFindings {
+				check.Unmatched = append(check.Unmatched, finding)
+			}
+		}
+	}
+	if check.Total > check.Matched {
+		check.Status = numberCheckUnmatched
+	}
+	return check
+}
+
+// numberContext is the text around a number, for locating it in feedback.
+func numberContext(runes []rune, start, end int) string {
+	from, to := max(0, start-numberContextRunes), min(len(runes), end+numberContextRunes)
+	prefix, suffix := "", ""
+	if from > 0 {
+		prefix = "…"
+	}
+	if to < len(runes) {
+		suffix = "…"
+	}
+	return prefix + strings.TrimSpace(string(runes[from:to])) + suffix
+}
+
+// gateFeedback tells the agent which numbers lack a source and how to fix it.
+func (c *numberCheckReport) gateFeedback() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "结论中有 %d 个数字无法在本次加工结果集、查询结果或 compute 计算结果中找到出处，结论暂不交付：", c.Total-c.Matched)
+	for i, f := range c.Unmatched {
+		if i == 10 {
+			fmt.Fprintf(&b, "\n…另有 %d 个", len(c.Unmatched)-10)
+			break
+		}
+		fmt.Fprintf(&b, "\n- 「%s」中的 %s", f.Context, f.Text)
+	}
+	b.WriteString("\n请从加工结果集或查询结果取数；占比、差额、增速、均值等派生数字先用 compute 计算再写入（展示时可四舍五入）；无法溯源的数字请删除或改写后重新提交。")
+	return b.String()
+}
+
+// computeLiteralAllowed reports whether a literal may appear in a compute
+// expression without a ledger source: small integers (round places, simple
+// multipliers) and powers of ten (unit conversion).
+func computeLiteralAllowed(v *big.Rat) bool {
+	if !v.IsInt() || v.Sign() < 0 {
+		return false
+	}
+	n := v.Num()
+	if n.Cmp(big.NewInt(12)) <= 0 {
+		return true
+	}
+	ten := big.NewInt(10)
+	p := new(big.Int).Set(n)
+	for p.Cmp(big.NewInt(1)) > 0 {
+		q, m := new(big.Int).QuoRem(p, ten, new(big.Int))
+		if m.Sign() != 0 {
+			return false
+		}
+		p = q
+	}
+	return n.Cmp(big.NewInt(1_000_000_000_000)) <= 0
+}
+
+// exprLiterals collects the numeric literals of a compiled expression; the
+// decimal places of round and the bounds of range_min/range_max are settings,
+// not figures, and are skipped.
+func exprLiterals(n mcpExprNode, out *[]mcpExprNumber) {
+	switch x := n.(type) {
+	case mcpExprNumber:
+		*out = append(*out, x)
+	case mcpExprNegate:
+		exprLiterals(x.inner, out)
+	case mcpExprBinary:
+		exprLiterals(x.left, out)
+		exprLiterals(x.right, out)
+	case mcpExprCompare:
+		exprLiterals(x.left, out)
+		exprLiterals(x.right, out)
+	case mcpExprLogic:
+		exprLiterals(x.left, out)
+		exprLiterals(x.right, out)
+	case mcpExprNot:
+		exprLiterals(x.inner, out)
+	case mcpExprCall:
+		for i, arg := range x.args {
+			// Decimal places and range bounds are settings, not figures.
+			if (x.name == "round" && i == 1) || (strings.HasPrefix(x.name, "range_") && i < 2) || (x.name == "pick" && i == 0) {
+				continue
+			}
+			exprLiterals(arg, out)
+		}
+	}
+}
+
+// literalNumber reads a literal as a displayed number at its written precision.
+func literalNumber(lit mcpExprNumber) displayedNumber {
+	f, _ := lit.value.Float64()
+	decimals := 0
+	if dot := strings.IndexByte(lit.text, '.'); dot >= 0 {
+		decimals = len(lit.text) - dot - 1
+	}
+	return displayedNumber{text: lit.text, value: math.Abs(f), decimals: decimals, scale: 1}
+}

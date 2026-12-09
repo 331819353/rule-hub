@@ -1,0 +1,441 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"rulehub/internal/engine"
+)
+
+// lossDatasets returns an overseas profit dataset (d1) and a monthly trend
+// dataset (d2) for 制冷 product groups, plus one 热水器 row (Kwikot) that is
+// not part of 制冷. The analysis month is March (M3 is the current month).
+func lossDatasets() []conclusionDatasetInput {
+	n := func(s string) json.Number { return json.Number(s) }
+	profitCols := []engine.Column{{Field: "ENTITY_NAME", Type: "string"}, {Field: "YL_SJ", Type: "decimal"}, {Field: "YL_TQ", Type: "decimal"},
+		{Field: "YLJ_MB", Type: "decimal"}, {Field: "YL_TB", Type: "decimal"}}
+	trendCols := []engine.Column{{Field: "ENTITY_NAME", Type: "string"}, {Field: "M1", Type: "decimal"}, {Field: "M2", Type: "decimal"}, {Field: "M3", Type: "decimal"}}
+	return []conclusionDatasetInput{
+		{ID: "d1", Dataset: "profit", Name: "产品利润-海外", Columns: profitCols, Rows: []body{
+			{"ENTITY_NAME": "Haier-制冷", "YL_SJ": n("-5980"), "YL_TQ": n("-5761"), "YLJ_MB": n("-5000"), "YL_TB": n("12")},
+			{"ENTITY_NAME": "GEA-制冷", "YL_SJ": n("-6563"), "YL_TQ": n("-7000"), "YLJ_MB": n("-6000"), "YL_TB": n("-1")},
+			{"ENTITY_NAME": "FPA-制冷", "YL_SJ": n("1200"), "YL_TQ": n("1090"), "YLJ_MB": n("1714"), "YL_TB": n("-19")},
+			{"ENTITY_NAME": "Candy-制冷", "YL_SJ": n("-981"), "YL_TQ": n("450"), "YLJ_MB": n("300"), "YL_TB": n("23")},
+			{"ENTITY_NAME": "Kwikot-热水器", "YL_SJ": n("-420"), "YL_TQ": n("-600"), "YLJ_MB": n("-380"), "YL_TB": n("5")},
+		}},
+		{ID: "d2", Dataset: "trend", Name: "产业利润趋势-海外", Columns: trendCols, Rows: []body{
+			{"ENTITY_NAME": "Haier-制冷", "M1": n("100"), "M2": n("-50"), "M3": n("-5980")},
+			{"ENTITY_NAME": "GEA-制冷", "M1": n("-1"), "M2": n("20"), "M3": n("-6563")},
+			{"ENTITY_NAME": "FPA-制冷", "M1": n("90"), "M2": n("80"), "M3": n("1200")},
+			{"ENTITY_NAME": "Candy-制冷", "M1": n("100"), "M2": n("200"), "M3": n("-981")},
+		}},
+	}
+}
+
+// lossObjects are the product groups of the current industry, located by
+// "{品牌}-{ctx:产业名称}" — the industry name the agent works out.
+func lossObjects() []engine.StatementObject {
+	obj := func(name, brand string, aliases ...string) engine.StatementObject {
+		return engine.StatementObject{Name: name, Aliases: aliases, Conditions: []engine.AssertionCondition{
+			{Field: "ENTITY_NAME", Op: "eq", Value: brand + "-{ctx:产业名称}"}}}
+	}
+	return []engine.StatementObject{obj("海尔海外", "Haier", "Haier"), obj("GEA", "GEA"), obj("FPA", "FPA"), obj("CANDY", "Candy"), obj("Kwikot", "Kwikot")}
+}
+
+// lossStatements encodes rule A0 (revenue growth with sign, current profit)
+// and rules C1–C3 (loss branches by priority), plus order and presence.
+func lossStatements() []engine.StatementAssertion {
+	const loss = "{YL_SJ} < 0"
+	return []engine.StatementAssertion{
+		{Kind: "statement", DatasetID: "trend", Description: "年内首次亏损", Objects: lossObjects(), Group: "亏损", Priority: 1,
+			When:     "pick({param:month.month}, {M1}, {M2}, {M3}) < 0 and range_min(1, {param:month.month} - 1, {M1}, {M2}, {M3}) >= 0",
+			Keywords: []string{"年内首次亏损"}},
+		{Kind: "statement", DatasetID: "profit", Description: "增亏且超目标：较目标增亏", Objects: lossObjects(), Group: "亏损", Priority: 2,
+			When:     loss + " and {YL_TQ} < 0 and abs({YL_SJ}) > abs({YL_TQ}) and {YLJ_MB} < 0 and abs({YL_SJ}) > abs({YLJ_MB})",
+			Keywords: []string{"较目标增亏"}, Values: []engine.StatementValue{{Label: "较目标增亏额", Expr: "abs({YL_SJ}) - abs({YLJ_MB})", Unit: "万", Red: true}}},
+		{Kind: "statement", DatasetID: "profit", Description: "增亏", Objects: lossObjects(), Group: "亏损", Priority: 3,
+			When:     loss + " and {YL_TQ} < 0 and abs({YL_SJ}) > abs({YL_TQ})",
+			Keywords: []string{"增亏"}, Forbidden: []string{"较目标"}, Values: []engine.StatementValue{{Label: "增亏额", Expr: "abs({YL_SJ}) - abs({YL_TQ})", Unit: "万", Red: true}}},
+		{Kind: "statement", DatasetID: "profit", Description: "减亏但仍超目标", Objects: lossObjects(), Group: "亏损", Priority: 4,
+			When:     loss + " and {YL_TQ} < 0 and abs({YL_SJ}) < abs({YL_TQ}) and {YLJ_MB} < 0 and abs({YL_SJ}) > abs({YLJ_MB})",
+			Keywords: []string{"减亏", "较目标增亏"},
+			Values: []engine.StatementValue{{Label: "减亏比例", Expr: "(abs({YL_TQ}) - abs({YL_SJ})) / abs({YL_TQ}) * 100", Unit: "%"},
+				{Label: "较目标增亏额", Expr: "abs({YL_SJ}) - abs({YLJ_MB})", Unit: "万", Red: true}}},
+		{Kind: "statement", DatasetID: "profit", Description: "增亏（同期盈利）", Objects: lossObjects(), Group: "亏损", Priority: 5,
+			When: loss + " and {YL_TQ} >= 0 and abs({YL_SJ}) > {YL_TQ}", Keywords: []string{"增亏", "同期盈利"}},
+		{Kind: "statement", DatasetID: "profit", Description: "盈利不输出亏损文案", Objects: lossObjects(), Group: "亏损", Priority: 9,
+			When: "{YL_SJ} >= 0", Expect: "absent", Keywords: []string{"增亏", "减亏", "首次亏损"}},
+		{Kind: "statement", DatasetID: "profit", Description: "收入同比带正负号、当月利润", Objects: lossObjects(),
+			Keywords: []string{"收入"}, Values: []engine.StatementValue{{Label: "收入同比", Expr: "{YL_TB}", Unit: "%", Signed: true},
+				{Label: "当月利润", Expr: "abs({YL_SJ})", Unit: "万"}}},
+		{Kind: "order", DatasetID: "profit", Description: "海尔海外→GEA→FPA→CANDY→Kwikot", Objects: lossObjects()},
+		{Kind: "presence", DatasetID: "profit", Description: "对象行按实际存在输出", Objects: lossObjects()},
+	}
+}
+
+// lossConclusion is a correct conclusion for the loss datasets.
+func lossConclusion() []string {
+	return []string{
+		`<strong>海尔海外</strong>：收入+12%，当月亏损5980万（同期-5761万），<span style="color:#d93025;font-weight:bold">较目标增亏980万</span>`,
+		`<strong>GEA</strong>：收入同增-1%，当月亏损6563万，较同期减亏6.24%，但<span class="badge critical">较目标增亏563万</span>`,
+		`<strong>FPA</strong>：收入同增-19%，当月利润1200万`,
+		`<strong>CANDY</strong>：收入同增+23%，当月亏损981万，年内首次亏损`,
+	}
+}
+
+// lossScope returns the statement scope with the March analysis month.
+func lossScope(ctx map[string]string) (*statementScope, []logicCardRef) {
+	inputs := lossDatasets()
+	sc := &statementScope{
+		params:  []unitParameter{{Code: "month", Name: "分析月份", Value: "2026-03"}},
+		ctx:     ctx,
+		ctxDefs: []engine.StatementContextVar{{Name: "产业名称", Description: "当前产业的中文名称"}},
+		inputs:  map[string]conclusionDatasetInput{},
+	}
+	ids := map[string]string{"profit": "d1", "trend": "d2"}
+	for _, in := range inputs {
+		sc.inputs[in.ID] = in
+	}
+	var statements []engine.StatementAssertion
+	for i, st := range lossStatements() {
+		st.Normalize()
+		st.ID = "s" + string(rune('1'+i))
+		st.DatasetID = ids[st.DatasetID]
+		statements = append(statements, st)
+	}
+	return sc, []logicCardRef{{ID: "L1", Datasets: []string{"d1", "d2"}, Statements: statements, StatementSource: "polish"}}
+}
+
+// runLossCheck checks bullet items and returns failures by assertion id.
+func runLossCheck(t *testing.T, items []string, ctx map[string]string) (map[string]string, map[string][]assertionResult) {
+	t.Helper()
+	sc, cards := lossScope(ctx)
+	report := &topicConclusionReport{Title: "制冷快报", Sections: []topicConclusionBlock{{Heading: "海外产品组", Layout: "bullets", Items: items}}}
+	results, failures, warnings := checkConclusionStatements(cards, sc, report)
+	if len(warnings) > 0 {
+		t.Fatalf("unexpected warnings: %+v", warnings)
+	}
+	out := map[string]string{}
+	for _, f := range failures {
+		out[f.Assertion] += f.Message + "\n"
+	}
+	return out, results
+}
+
+// TestStatementChecksAcceptCorrectConclusion: every branch is decided from
+// the data and the correct wording passes, including figures shown in 万 and
+// percent, signs, red runs and the industry the agent supplied as context.
+func TestStatementChecksAcceptCorrectConclusion(t *testing.T) {
+	failures, results := runLossCheck(t, lossConclusion(), map[string]string{"产业名称": "制冷"})
+	if len(failures) > 0 {
+		t.Fatalf("correct conclusion failed: %v", failures)
+	}
+	passed := map[string]bool{}
+	for _, r := range results["L1"] {
+		if r.Status != assertionPassed {
+			t.Fatalf("unexpected result %+v", r)
+		}
+		passed[r.ID+"/"+r.Object] = true
+	}
+	// Branches: Haier s2, GEA s4, CANDY s1, FPA s6 (absent); signs s7 for all
+	// four; Kwikot (热水器) is not part of 制冷 and is skipped.
+	for _, want := range []string{"s2/海尔海外", "s4/GEA", "s1/CANDY", "s6/FPA", "s7/海尔海外", "s7/FPA", "s8/", "s9/"} {
+		if !passed[want] {
+			t.Fatalf("missing passed result %s in %v", want, passed)
+		}
+	}
+	for key := range passed {
+		if strings.HasSuffix(key, "Kwikot") || strings.HasPrefix(key, "s3/") || strings.HasPrefix(key, "s5/") {
+			t.Fatalf("non-applicable branch was checked: %s", key)
+		}
+	}
+}
+
+// TestStatementChecksDetectInjectedErrors: each kind of mistake the rules
+// forbid is caught by the assertion that covers it.
+func TestStatementChecksDetectInjectedErrors(t *testing.T) {
+	ctx := map[string]string{"产业名称": "制冷"}
+	replace := func(i int, old, new string) []string {
+		items := lossConclusion()
+		items[i] = strings.Replace(items[i], old, new, 1)
+		return items
+	}
+	cases := []struct {
+		name  string
+		items []string
+		id    string
+		want  string
+	}{
+		{"wrong formula", replace(0, "较目标增亏980万", "较目标增亏219万"), "s2", "应为 980万"},
+		{"wrong branch", replace(0, "较目标增亏980万", "增亏219万"), "s2", "缺少「较目标增亏」"},
+		{"wrong field", replace(0, "当月亏损5980万", "当月亏损5761万（同期-5761万）"), "s7", "当月利润应为 5980万"},
+		{"missing red", replace(1, `<span class="badge critical">较目标增亏563万</span>`, "较目标增亏563万"), "s4", "须用红色字体"},
+		{"missing sign", replace(0, "收入+12%", "收入12%"), "s7", "须带正负号"},
+		{"wrong priority", replace(3, "年内首次亏损", "增亏981万（同期盈利）"), "s1", "缺少「年内首次亏损」"},
+		{"loss wording on a profit", replace(2, "当月利润1200万", "当月利润1200万，增亏110万"), "s6", "不应输出"},
+		{"extra Ferroli-like row", append(lossConclusion(), "Kwikot：当月亏损420万"), "s9", "本期数据中没有「Kwikot」"},
+		{"missing object", append(lossConclusion()[:2:2], lossConclusion()[3]), "s9", "结论没有提到「FPA」"},
+		{"wrong order", []string{lossConclusion()[1], lossConclusion()[0], lossConclusion()[2], lossConclusion()[3]}, "s8", "「海尔海外」排在「GEA」之后"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failures, _ := runLossCheck(t, tc.items, ctx)
+			if !strings.Contains(failures[tc.id], tc.want) {
+				t.Fatalf("want %s failure containing %q, got %v", tc.id, tc.want, failures)
+			}
+		})
+	}
+
+	// Without the industry name the objects cannot be located: the agent is
+	// told which context value to provide.
+	failures, _ := runLossCheck(t, lossConclusion(), nil)
+	if !strings.Contains(failures["s2"], "缺少上下文「产业名称」") || !strings.Contains(failures["s2"], "context") {
+		t.Fatalf("missing context not reported: %v", failures)
+	}
+}
+
+// TestStatementUnitsTablesAndTones checks table rows carry column labels and
+// red detection covers colour names, hex, rgb and tone classes.
+func TestStatementUnitsTablesAndTones(t *testing.T) {
+	report := &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "完成率", Layout: "table",
+		Columns: []string{"对象", "收入完成率"}, Rows: [][]string{{"海尔海外", `<span style="color:rgb(200,30,30)">仅78.4%</span>`}}}}}
+	units := conclusionStatementUnits(report)
+	if len(units) != 1 || string(units[0].text) != "对象：海尔海外；收入完成率：仅78.4%" || units[0].lead != len([]rune("对象：海尔海外")) {
+		t.Fatalf("unexpected units: %q", string(units[0].text))
+	}
+	if !units[0].red[len(units[0].red)-1] || units[0].red[0] {
+		t.Fatal("red flags not applied to the coloured run only")
+	}
+	for color, red := range map[string]bool{"#d93025": true, "#c00": true, "red": true, "crimson": true, "#137333": false, "#1a73e8": false, "orange": false} {
+		if isRedColor(color) != red {
+			t.Fatalf("isRedColor(%s) = %v", color, !red)
+		}
+	}
+	if !redTag(`span class="badge below"`) || redTag(`span style="background-color:#d93025;color:#ffffff"`) {
+		t.Fatal("redTag misreads classes or background colours")
+	}
+}
+
+// TestSubmitGateRejectsWrongStatements runs the handler: a conclusion that
+// breaks a statement is sent back with feedback naming the object and the
+// expected figure, and the corrected one is accepted with results attached.
+func TestSubmitGateRejectsWrongStatements(t *testing.T) {
+	inputs := lossDatasets()
+	statements := lossStatements()
+	for i := range statements {
+		statements[i].Normalize()
+		statements[i].ID = "s" + string(rune('1'+i))
+	}
+	opt := engine.RuleOptimization{
+		LogicCards:       []engine.RuleCard{{Title: "亏损判定", Instruction: "按优先级判定亏损", Statements: statements}},
+		StatementContext: []engine.StatementContextVar{{Name: "产业名称", Description: "当前产业的中文名称"}},
+	}
+	job := &unitAnalysisJob{title: "制冷", design: "亏损快报", inputs: inputs, optimization: &opt,
+		ids: map[string]string{"profit": "d1", "trend": "d2"}, params: []unitParameter{{Code: "month", Name: "分析月份", Value: "2026-03"}}}
+	h := newRuleConfigMCPHandler(job)
+	ctx := context.Background()
+
+	unitCtx := h.call(ctx, "get_unit_context", json.RawMessage(`{}`)).StructuredContent.(body)
+	polished := unitCtx["polishedRules"].(body)
+	if polished["statementContext"] == nil || polished["logicCards"].([]body)[0]["statements"] == nil {
+		t.Fatalf("context lacks statements: %+v", polished)
+	}
+	// The rule only constrains wording here: waive processing.
+	if r := h.call(ctx, "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":"只约束结论表述"}],"context":{"产业名称":"制冷"}}`)); r.IsError {
+		t.Fatalf("verify failed: %+v", r.StructuredContent)
+	}
+
+	submit := func(items []string) mcpToolResult {
+		raw, _ := json.Marshal(body{"title": "制冷快报", "sections": []body{{"heading": "海外产品组", "layout": "bullets", "items": items}}, "references": []body{}})
+		return h.call(ctx, "submit_unit_conclusion", raw)
+	}
+	wrong := lossConclusion()
+	wrong[0] = strings.Replace(wrong[0], "较目标增亏980万", "较目标增亏219万", 1)
+	r := submit(wrong)
+	if !r.IsError {
+		t.Fatal("wrong statement accepted")
+	}
+	feedback := r.StructuredContent.(body)["feedback"].(string)
+	if !strings.Contains(feedback, "结论表述与规则不符") || !strings.Contains(feedback, "海尔海外") || !strings.Contains(feedback, "980万") {
+		t.Fatalf("feedback lacks object or expected figure: %s", feedback)
+	}
+	if r := submit(lossConclusion()); r.IsError {
+		t.Fatalf("corrected conclusion rejected: %+v", r.StructuredContent)
+	}
+	report := h.acceptedReport()
+	if report.Verification.Status != verificationPassed || len(report.Verification.Rules[0].Statements) == 0 || report.Verification.GateRejections != 1 {
+		t.Fatalf("unexpected verification: %+v", report.Verification)
+	}
+}
+
+// TestSanitizeRuleStatements binds datasets, normalizes field names in
+// conditions and expressions, and drops statements with unknown fields or
+// broken expressions.
+func TestSanitizeRuleStatements(t *testing.T) {
+	fields := map[string]optimizationDataset{"ds1": {Name: "利润", Fields: []optimizationField{
+		{Field: "YLSJ", Label: "当月利润", SourceName: "YL_SJ", Type: "decimal"}, {Field: "ENTITYNAME", SourceName: "ENTITY_NAME", Type: "string"}}}}
+	obj := []engine.StatementObject{{Name: "GEA", Conditions: []engine.AssertionCondition{{Field: "ENTITY_NAME", Op: "eq", Value: "GEA-{ctx:产业名称}"}}}}
+	result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "亏损", Statements: []engine.StatementAssertion{
+		{Kind: "statement", Description: "亏损额", Objects: obj, When: "{YL_SJ} < 0", Keywords: []string{"亏损"}, Values: []engine.StatementValue{{Expr: "abs({当月利润})", Unit: "万"}}},
+		{Kind: "statement", Description: "未知字段", Objects: obj, When: "{NOPE} < 0", Keywords: []string{"亏损"}},
+		{Kind: "statement", Description: "坏表达式", Objects: obj, When: "{YL_SJ} <", Keywords: []string{"亏损"}},
+	}}}}
+	result.DropInvalidStatements()
+	if dropped := sanitizeRuleStatements(&result, fields); dropped != 2 {
+		t.Fatalf("dropped %d, want 2", dropped)
+	}
+	st := result.LogicCards[0].Statements
+	if len(st) != 1 || st[0].DatasetID != "ds1" || st[0].When != "{YLSJ} < 0" || st[0].Values[0].Expr != "abs({YLSJ})" ||
+		st[0].Objects[0].Conditions[0].Field != "ENTITYNAME" || st[0].ID != "s1" || st[0].Expect != "present" {
+		t.Fatalf("unexpected sanitized statement: %+v", st)
+	}
+}
+
+// TestStatementLocatorAndAbsentMasking: a statement whose locator finds no
+// object at all is reported rather than silently passed, and a broad
+// forbidden word inside wording another applicable branch requires (「亏损」
+// in 「当月亏损」) is not a violation.
+func TestStatementLocatorAndAbsentMasking(t *testing.T) {
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	wrong := engine.StatementAssertion{ID: "s20", Kind: "statement", DatasetID: "d1", Description: "编码误作名称", Expect: "present",
+		Objects:  []engine.StatementObject{{Name: "GEA", Conditions: []engine.AssertionCondition{{Field: "ENTITY_NAME", Op: "eq", Value: "GEA-BU0102"}}}},
+		Keywords: []string{"收入"}}
+	display := engine.StatementAssertion{ID: "s21", Kind: "statement", DatasetID: "d1", Description: "亏损时写当月亏损", Expect: "present",
+		Objects: lossObjects()[:1], When: "{YL_SJ} < 0", Keywords: []string{"当月亏损"}}
+	quiet := engine.StatementAssertion{ID: "s22", Kind: "statement", DatasetID: "d1", Description: "不输出亏损归因", Expect: "absent",
+		Objects: lossObjects()[:1], When: "{YL_SJ} < 0", Keywords: []string{"亏损"}}
+	cards[0].Statements = []engine.StatementAssertion{wrong, display, quiet}
+	report := &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "海外", Layout: "bullets", Items: []string{"海尔海外：收入+12%，当月亏损5980万"}}}}
+	results, failures, warnings := checkConclusionStatements(cards, sc, report)
+	if len(failures) > 0 {
+		t.Fatalf("masked wording reported: %+v", failures)
+	}
+	if len(warnings) != 1 || warnings[0].Assertion != "s20" || !strings.Contains(warnings[0].Message, "没有找到任何对象") {
+		t.Fatalf("unlocatable statement not reported: %+v", warnings)
+	}
+	if len(results["L1"]) != 3 {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	report.Sections[0].Items[0] += "，亏损扩大"
+	if _, failures, _ := checkConclusionStatements(cards, sc, report); len(failures) != 1 || failures[0].Assertion != "s22" {
+		t.Fatalf("unmasked forbidden word not reported: %+v", failures)
+	}
+}
+
+// TestOrderFlagsObjectsWithoutData: an order assertion lists the rule's full
+// roster, so an object of it that has no data this period (Kwikot in 制冷)
+// but is given figures fails even without a presence assertion.
+func TestOrderFlagsObjectsWithoutData(t *testing.T) {
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	var order []engine.StatementAssertion
+	for _, st := range cards[0].Statements {
+		if st.Kind == engine.StatementOrder {
+			order = append(order, st)
+		}
+	}
+	cards[0].Statements = order
+	items := append(lossConclusion(), "Kwikot：当月亏损420万")
+	_, failures, _ := checkConclusionStatements(cards, sc, &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "海外", Layout: "bullets", Items: items}}})
+	if len(failures) != 1 || !strings.Contains(failures[0].Message, "本期数据中没有「Kwikot」") {
+		t.Fatalf("phantom object not flagged by order: %+v", failures)
+	}
+	// A roster spanning datasets: the order statement sits on a dataset that
+	// holds only the domestic row (d3); objects found in another dataset of
+	// the analysis still exist this period and are not flagged.
+	sc.inputs["d3"] = conclusionDatasetInput{ID: "d3", Name: "产业收入-国内", Columns: []engine.Column{{Field: "ENTITY_NAME", Type: "string"}},
+		Rows: []body{{"ENTITY_NAME": "制冷"}}}
+	for i := range cards[0].Statements {
+		cards[0].Statements[i].DatasetID = "d3"
+	}
+	if _, failures, _ := checkConclusionStatements(cards, sc, &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "海外", Layout: "bullets", Items: lossConclusion()}}}); len(failures) > 0 {
+		t.Fatalf("objects in another dataset flagged as missing: %+v", failures)
+	}
+	for i := range cards[0].Statements {
+		cards[0].Statements[i].DatasetID = order[i].DatasetID
+	}
+	// Naming it without figures is fine.
+	items[len(items)-1] = "制冷产业不涉及 Kwikot。"
+	if _, failures, _ := checkConclusionStatements(cards, sc, &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "海外", Layout: "bullets", Items: items}}}); len(failures) > 0 {
+		t.Fatalf("mention without figures flagged: %+v", failures)
+	}
+}
+
+// TestStatementValueFromAnotherDataset: one statement about an object can
+// show figures from two datasets; each value is computed on the object's row
+// in its own dataset, and sanitization checks its fields there.
+func TestStatementValueFromAnotherDataset(t *testing.T) {
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	st := engine.StatementAssertion{ID: "s30", Kind: "statement", DatasetID: "d2", Description: "趋势+利润", Expect: "present",
+		Objects:  lossObjects()[:1],
+		Keywords: []string{"当月亏损"},
+		Values: []engine.StatementValue{{Label: "当月亏损", Expr: "abs({M3})", Unit: "万"},
+			{Label: "收入同比", DatasetID: "d1", Expr: "{YL_TB}", Unit: "%", Signed: true}}}
+	cards[0].Statements = []engine.StatementAssertion{st}
+	report := func(text string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "海外", Layout: "bullets", Items: []string{text}}}}
+	}
+	if _, failures, warnings := checkConclusionStatements(cards, sc, report("海尔海外：收入+12%，当月亏损5980万")); len(failures)+len(warnings) > 0 {
+		t.Fatalf("cross-dataset value failed: %+v %+v", failures, warnings)
+	}
+	if _, failures, _ := checkConclusionStatements(cards, sc, report("海尔海外：收入+11%，当月亏损5980万")); len(failures) != 1 || !strings.Contains(failures[0].Message, "收入同比应为 +12%") && !strings.Contains(failures[0].Message, "收入同比应为 12%") {
+		t.Fatalf("wrong cross-dataset value not caught: %+v", failures)
+	}
+
+	fields := map[string]optimizationDataset{
+		"rev":    {Name: "收入", Fields: []optimizationField{{Field: "ENTITYNAME", Type: "string"}, {Field: "YLTB", Type: "decimal"}}},
+		"profit": {Name: "利润", Fields: []optimizationField{{Field: "ENTITYNAME", Type: "string"}, {Field: "YLSJ", Type: "decimal"}}},
+	}
+	obj := []engine.StatementObject{{Name: "GEA", Conditions: []engine.AssertionCondition{{Field: "ENTITYNAME", Op: "eq", Value: "GEA-{ctx:产业名称}"}}}}
+	result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "A0", Statements: []engine.StatementAssertion{
+		{Kind: "statement", DatasetID: "rev", Description: "跨数据集", Objects: obj, Keywords: []string{"收入"},
+			Values: []engine.StatementValue{{Expr: "{YLTB}", Unit: "%"}, {DatasetID: "profit", Expr: "{YLSJ}", Unit: "万"}}},
+		{Kind: "statement", DatasetID: "rev", Description: "利润字段写进收入", Objects: obj, Keywords: []string{"收入"},
+			Values: []engine.StatementValue{{Expr: "{YLSJ}", Unit: "万"}}},
+	}}}}
+	result.DropInvalidStatements()
+	if dropped := sanitizeRuleStatements(&result, fields); dropped != 1 || len(result.LogicCards[0].Statements) != 1 || result.LogicCards[0].Statements[0].Values[1].DatasetID != "profit" {
+		t.Fatalf("unexpected sanitize result: dropped=%d %+v", dropped, result.LogicCards[0].Statements)
+	}
+}
+
+// TestRepairConditionField: a name written on the code column is moved to the
+// one column that holds it; correct conditions, numbers, unresolved
+// placeholders and ambiguous cases are left alone.
+func TestRepairConditionField(t *testing.T) {
+	in := conclusionDatasetInput{ID: "d1",
+		Columns: []engine.Column{{Field: "ENTITY", Type: "string"}, {Field: "ENTITY_NAME", Type: "string"}, {Field: "ALIAS", Type: "string"}},
+		Rows: []body{
+			{"ENTITY": "HR0102", "ENTITY_NAME": "Haier-制冷", "ALIAS": "海尔"},
+			{"ENTITY": "GE0102", "ENTITY_NAME": "GEA-制冷", "ALIAS": "GEA-制冷"},
+		}}
+	cases := []struct {
+		cond engine.AssertionCondition
+		want string
+	}{
+		{engine.AssertionCondition{Field: "ENTITY", Op: "eq", Value: "Haier-制冷"}, "ENTITY_NAME"},
+		{engine.AssertionCondition{Field: "ENTITY", Op: "in", Value: []any{"Haier-制冷", "GEA-制冷"}}, "ENTITY_NAME"},
+		{engine.AssertionCondition{Field: "ENTITY", Op: "eq", Value: "HR0102"}, "ENTITY"},
+		{engine.AssertionCondition{Field: "ENTITY", Op: "eq", Value: "GEA-制冷"}, "ENTITY"}, // two columns hold it
+		{engine.AssertionCondition{Field: "ENTITY", Op: "eq", Value: "Haier-{ctx:产业名称}"}, "ENTITY"},
+		{engine.AssertionCondition{Field: "ENTITY", Op: "contains", Value: "Haier"}, "ENTITY"},
+		{engine.AssertionCondition{Field: "ENTITY", Op: "eq", Value: "FPA-制冷"}, "ENTITY"},
+	}
+	for _, c := range cases {
+		if got := repairConditionField(in, c.cond); got != c.want {
+			t.Errorf("%+v: got %s, want %s", c.cond, got, c.want)
+		}
+	}
+	// conditionFieldBySamples does the same at polish time from samples.
+	ds := optimizationDataset{Fields: []optimizationField{
+		{Field: "ENTITY", Type: "string", SampleValues: []string{"HR0102", "GE0102"}},
+		{Field: "ENTITY_NAME", Type: "string", SampleValues: []string{"Haier-制冷", "GEA-洗涤"}},
+	}}
+	if got := conditionFieldBySamples(ds, "ENTITY", "in", []any{"Haier-{ctx:产业名称}", "GEA-{ctx:产业名称}"}); got != "ENTITY_NAME" {
+		t.Errorf("sample repair: got %s", got)
+	}
+	if got := conditionFieldBySamples(ds, "ENTITY", "eq", "HR{param:x}"); got != "ENTITY" {
+		t.Errorf("sample repair moved a matching code: got %s", got)
+	}
+}

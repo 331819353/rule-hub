@@ -137,7 +137,7 @@ func TestProcessDatasetRejectsInvalidSteps(t *testing.T) {
 		step mcpProcessStep
 		want string
 	}{
-		{"unknown op", mcpProcessStep{Op: "join"}, "unsupported op"},
+		{"unknown op", mcpProcessStep{Op: "pivot"}, "unsupported op"},
 		{"unknown filter field", mcpProcessStep{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "nope", Op: "eq", Value: 1}}}, "unknown field"},
 		{"derive existing field", mcpProcessStep{Op: "derive", Field: "金额", Expr: "{金额} * 2"}, "already exists"},
 		{"derive bad expr", mcpProcessStep{Op: "derive", Field: "x", Expr: "{金额} * "}, "expr"},
@@ -274,5 +274,35 @@ func TestRuleConfigHandlerProcessQueryAndCiteProcessedRows(t *testing.T) {
 	encoded, _ := json.Marshal(conclusionPayloadFromReport(report))
 	if strings.Contains(string(encoded), "processedDatasets") {
 		t.Fatalf("public payload leaked processed datasets: %s", encoded)
+	}
+}
+
+// TestMCPExprTextLiterals: quoted text compares a field's category by == or
+// != (ASCII or Chinese quotes); other uses are rejected at compile time.
+func TestMCPExprTextLiterals(t *testing.T) {
+	cols := []engine.Column{{Field: "flag", Label: "首亏判定"}, {Field: "v", Label: "利润"}}
+	resolve := func(name string) (string, bool) { return resolveDatasetColumn(cols, nil, name) }
+	row := body{"flag": "年内首次亏损", "v": "-981"}
+	for expr, want := range map[string]bool{
+		`{利润} < 0 and {首亏判定} == "年内首次亏损"`: true,
+		`{首亏判定} != '年内首次亏损'`:              false,
+		`"年内首次亏损" = {首亏判定}`:               true,
+		`{首亏判定} == “增亏”`:                  false,
+	} {
+		node, _, err := compileMCPExpr(expr, resolve)
+		if err != nil {
+			t.Fatalf("%s: %v", expr, err)
+		}
+		if got := mcpExprHolds(node.eval(row)); got != want {
+			t.Fatalf("%s = %v, want %v", expr, got, want)
+		}
+	}
+	if node, _, _ := compileMCPExpr(`{首亏判定} == "x"`, resolve); mcpExprHolds(node.eval(body{"flag": nil})) {
+		t.Fatal("null field must not equal text")
+	}
+	for _, bad := range []string{`{首亏判定} > "a"`, `"a" == "b"`, `{利润} + "a" == 1`, `{首亏判定} == "a`} {
+		if _, _, err := compileMCPExpr(bad, resolve); err == nil {
+			t.Fatalf("%s should not compile", bad)
+		}
 	}
 }

@@ -33,6 +33,8 @@ const (
 //	sort      orderBy
 //	select    fields
 //	limit     count
+//	join      with + on (+ fields, prefix, how): bring fields of another
+//	          dataset (d1… or p1…, even the same one) into each row by key
 //
 // RuleRef names the polished logic rule (e.g. "L1") the step implements, so
 // every processed dataset records which rule produced which change.
@@ -51,6 +53,17 @@ type mcpProcessStep struct {
 	OrderBy    []mcpDatasetOrder  `json:"orderBy,omitempty"`
 	Fields     []string           `json:"fields,omitempty"`
 	Count      int                `json:"count,omitempty"`
+	With       string             `json:"with,omitempty"`
+	On         []mcpJoinKey       `json:"on,omitempty"`
+	Prefix     string             `json:"prefix,omitempty"`
+	How        string             `json:"how,omitempty"`
+}
+
+// mcpJoinKey pairs a key field of the working rows (Left) with one of the
+// joined dataset (Right; the same name when empty).
+type mcpJoinKey struct {
+	Left  string `json:"left"`
+	Right string `json:"right,omitempty"`
 }
 
 // mcpDeriveCase is one branch of a categorizing derive step: the first case
@@ -109,14 +122,47 @@ type processedDataset struct {
 	InputSource  []int
 	Replaces     string
 	SupersededBy string
+	// JoinedLineage records, per row, the rows of other source datasets that
+	// join steps took fields from; JoinedNames names those datasets.
+	JoinedLineage []map[string][]int
+	JoinedNames   map[string]string
 }
 
-// processedRow is a working row during processing: its values and the source
-// row numbers it came from.
-type processedRow struct {
-	data body
-	src  []int
+// hasJoined reports whether any row took fields from another source.
+func (p *processedDataset) hasJoined() bool {
+	for _, j := range p.JoinedLineage {
+		if len(j) > 0 {
+			return true
+		}
+	}
+	return false
 }
+
+// processedRow is a working row during processing: its values, the source
+// row numbers it came from and, after a join, the rows of other source
+// datasets it took fields from (keyed by source dataset id).
+type processedRow struct {
+	data   body
+	src    []int
+	joined map[string][]int
+}
+
+// mergeJoined unions joined lineage maps (nil when both are empty).
+func mergeJoined(into map[string][]int, from map[string][]int) map[string][]int {
+	if len(from) == 0 {
+		return into
+	}
+	if into == nil {
+		into = map[string][]int{}
+	}
+	for ds, rows := range from {
+		into[ds] = uniqueSortedInts(append(into[ds], rows...))
+	}
+	return into
+}
+
+// mcpProcessResolver looks up another dataset for a join step.
+type mcpProcessResolver func(selector string) (conclusionDatasetInput, bool)
 
 // processedDatasetSummary is the bounded, serializable view of a processed
 // dataset attached to a unit conclusion for preview and later topic use.
@@ -133,8 +179,11 @@ type processedDatasetSummary struct {
 	Truncated    bool               `json:"truncated,omitempty"`
 	Columns      []processedColumn  `json:"columns"`
 	Steps        []processedStepLog `json:"steps"`
-	Rows         []body             `json:"rows"`
-	RowSources   [][]int            `json:"rowSources,omitempty"`
+	// RowJoinedSources lists, per row, the rows of joined source datasets.
+	RowJoinedSources []map[string][]int `json:"rowJoinedSources,omitempty"`
+	JoinedNames      map[string]string  `json:"joinedNames,omitempty"`
+	Rows             []body             `json:"rows"`
+	RowSources       [][]int            `json:"rowSources,omitempty"`
 }
 
 type processedColumn struct {
@@ -158,6 +207,8 @@ func (p *processedDataset) asInput() conclusionDatasetInput {
 		lineage:           p.Lineage,
 		lineageSource:     p.Source,
 		lineageSourceName: p.SourceName,
+		joinedLineage:     p.JoinedLineage,
+		joinedNames:       p.JoinedNames,
 	}
 }
 
@@ -179,6 +230,18 @@ func (p *processedDataset) summary() processedDatasetSummary {
 		src := p.Lineage[i]
 		sources = append(sources, slices.Clone(src[:min(len(src), processedSummarySourceLimit)]))
 	}
+	var joined []map[string][]int
+	if p.hasJoined() {
+		joined = make([]map[string][]int, n)
+		for i := 0; i < n; i++ {
+			for ds, rows := range p.JoinedLineage[i] {
+				if joined[i] == nil {
+					joined[i] = map[string][]int{}
+				}
+				joined[i][ds] = slices.Clone(rows[:min(len(rows), processedSummarySourceLimit)])
+			}
+		}
+	}
 	return processedDatasetSummary{
 		ID:           p.ID,
 		Name:         p.Name,
@@ -194,6 +257,9 @@ func (p *processedDataset) summary() processedDatasetSummary {
 		Steps:        p.Steps,
 		Rows:         rows,
 		RowSources:   sources,
+
+		RowJoinedSources: joined,
+		JoinedNames:      p.JoinedNames,
 	}
 }
 
@@ -201,6 +267,12 @@ func (p *processedDataset) summary() processedDatasetSummary {
 // processed dataset. Input may be an authorized dataset or an earlier
 // processed dataset; lineage always points at the original source rows.
 func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessDatasetArgs) (*processedDataset, error) {
+	return executeMCPProcessWith(id, input, args, nil)
+}
+
+// executeMCPProcessWith is executeMCPProcess with a resolver for the datasets
+// join steps name; without one, join steps are rejected.
+func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver) (*processedDataset, error) {
 	if len(args.Steps) == 0 {
 		return nil, fmt.Errorf("steps must contain at least one processing step")
 	}
@@ -223,7 +295,14 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 			src = []int{i + 1}
 		}
 		rows[i] = processedRow{data: r, src: src}
+		if i < len(input.joinedLineage) {
+			rows[i].joined = input.joinedLineage[i]
+		}
 		inputSource = append(inputSource, src...)
+	}
+	joinedNames := map[string]string{}
+	for ds, name := range input.joinedNames {
+		joinedNames[ds] = name
 	}
 	inputSource = uniqueSortedInts(inputSource)
 	columns := slices.Clone(input.Columns)
@@ -242,6 +321,9 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 			detail body
 			err    error
 		)
+		// Steps return nil columns on error; keep the step's input columns
+		// so an error can list the fields that were available.
+		stepColumns := columns
 		switch op {
 		case "filter":
 			rows, detail, err = processFilter(rows, columns, step)
@@ -255,10 +337,17 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 			rows, columns, detail, err = processSelect(rows, columns, step)
 		case "limit":
 			rows, detail, err = processLimit(rows, step)
+		case "join":
+			rows, columns, detail, err = processJoin(rows, columns, step, resolve, source, joinedNames)
 		default:
-			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit)", step.Op)
+			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join)", step.Op)
 		}
 		if err != nil {
+			// A wrong field name is the commonest mistake once a result set
+			// has been narrowed by select/aggregate; name what the step sees.
+			if strings.Contains(err.Error(), "unknown field") {
+				return nil, fmt.Errorf("step %d (%s): %w; fields available at this step (input %s): %s", i+1, cmp.Or(op, "?"), err, input.ID, columnFieldList(stepColumns, 40))
+			}
 			return nil, fmt.Errorf("step %d (%s): %w", i+1, cmp.Or(op, "?"), err)
 		}
 		log.OutputRows = len(rows)
@@ -287,24 +376,56 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 		InputSource: inputSource,
 		Replaces:    strings.TrimSpace(args.Replaces),
 	}
+	joined := false
 	for i, r := range rows {
 		out.Rows[i] = r.data
 		out.Lineage[i] = r.src
+		joined = joined || len(r.joined) > 0
+	}
+	if joined {
+		out.JoinedLineage = make([]map[string][]int, len(rows))
+		for i, r := range rows {
+			out.JoinedLineage[i] = r.joined
+		}
+		out.JoinedNames = joinedNames
 	}
 	return out, nil
 }
 
-// compiledCondition is one resolved filter condition.
+// compiledCondition is one resolved filter condition: a field comparison,
+// or (when expr is set) an expression that must hold.
 type compiledCondition struct {
 	field string
 	op    string
 	value any
+	expr  mcpExprNode
+	text  string
 }
 
+// compileConditions resolves conditions against a working dataset.
 func compileConditions(columns []engine.Column, rows []processedRow, conditions []mcpDatasetFilter) ([]compiledCondition, error) {
-	sample := sampleBodies(rows)
+	return compileFilterConditions(columns, sampleBodies(rows), conditions)
+}
+
+// compileFilterConditions resolves field conditions and compiles expression
+// conditions against the given columns (sample rows help resolve fields that
+// are not declared columns). A condition has either field + op or expr.
+func compileFilterConditions(columns []engine.Column, sample []body, conditions []mcpDatasetFilter) ([]compiledCondition, error) {
 	out := make([]compiledCondition, 0, len(conditions))
 	for _, c := range conditions {
+		if expr := strings.TrimSpace(c.Expr); expr != "" {
+			if strings.TrimSpace(c.Field) != "" {
+				return nil, fmt.Errorf("a condition takes either field + op or expr, not both")
+			}
+			node, _, err := compileMCPExpr(expr, func(name string) (string, bool) {
+				return resolveDatasetColumn(columns, sample, name)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("condition expr %q: %w", expr, err)
+			}
+			out = append(out, compiledCondition{expr: node, text: expr})
+			continue
+		}
 		field, ok := resolveDatasetColumn(columns, sample, c.Field)
 		if !ok {
 			return nil, fmt.Errorf("unknown field %q", c.Field)
@@ -324,7 +445,12 @@ func matchConditions(row body, conds []compiledCondition, anyMatch bool) bool {
 		return true
 	}
 	for _, c := range conds {
-		hit := matchMCPFilter(row[c.field], c.op, c.value)
+		var hit bool
+		if c.expr != nil {
+			hit = mcpExprHolds(c.expr.eval(row))
+		} else {
+			hit = matchMCPFilter(row[c.field], c.op, c.value)
+		}
 		if anyMatch && hit {
 			return true
 		}
@@ -373,6 +499,10 @@ func processFilter(rows []processedRow, columns []engine.Column, step mcpProcess
 func describeConditions(conds []compiledCondition) []body {
 	out := make([]body, 0, len(conds))
 	for _, c := range conds {
+		if c.expr != nil {
+			out = append(out, body{"expr": c.text})
+			continue
+		}
 		entry := body{"field": c.field, "op": c.op}
 		if c.value != nil {
 			entry["value"] = c.value
@@ -417,7 +547,7 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 				data[field] = nil
 				nulls++
 			}
-			out[i] = processedRow{data: data, src: r.src}
+			out[i] = processedRow{data: data, src: r.src, joined: r.joined}
 		}
 		colType = "decimal"
 		detail["expr"] = step.Expr
@@ -475,7 +605,7 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 			} else {
 				data[field] = caseValue(r.data, step.Default, defaultRef)
 			}
-			out[i] = processedRow{data: data, src: r.src}
+			out[i] = processedRow{data: data, src: r.src, joined: r.joined}
 		}
 		if allNumeric(values) {
 			colType = "decimal"
@@ -596,9 +726,10 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 	}
 
 	type bucket struct {
-		keys []any
-		rows []indexedRow
-		src  []int
+		keys   []any
+		rows   []indexedRow
+		src    []int
+		joined map[string][]int
 	}
 	buckets := map[string]*bucket{}
 	order := make([]*bucket, 0)
@@ -618,6 +749,7 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 		}
 		b.rows = append(b.rows, indexedRow{rowNum: i + 1, data: r.data})
 		b.src = append(b.src, r.src...)
+		b.joined = mergeJoined(b.joined, r.joined)
 	}
 	// An ungrouped aggregate over zero rows still yields one total row.
 	if len(groupFields) == 0 && len(order) == 0 {
@@ -637,7 +769,7 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			}
 			data[m.alias] = v
 		}
-		out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src)})
+		out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src), joined: b.joined})
 	}
 
 	newCols := make([]engine.Column, 0, len(groupFields)+len(metrics))
@@ -736,7 +868,7 @@ func processSelect(rows []processedRow, columns []engine.Column, step mcpProcess
 		for _, f := range fields {
 			data[f] = r.data[f]
 		}
-		out[i] = processedRow{data: data, src: r.src}
+		out[i] = processedRow{data: data, src: r.src, joined: r.joined}
 	}
 	return out, newCols, body{"fields": fields}, nil
 }
@@ -785,6 +917,13 @@ func processedDatasetResponse(p *processedDataset, limit int) body {
 		src := p.Lineage[i]
 		row["_src"] = slices.Clone(src[:min(len(src), mcpProcessSourceRefsPerRow)])
 		row["_srcCount"] = len(src)
+		if i < len(p.JoinedLineage) && len(p.JoinedLineage[i]) > 0 {
+			joined := body{}
+			for ds, rows := range p.JoinedLineage[i] {
+				joined[ds] = slices.Clone(rows[:min(len(rows), mcpProcessSourceRefsPerRow)])
+			}
+			row["_joinedSrc"] = joined
+		}
 		rows = append(rows, row)
 	}
 	cols := make([]body, 0, len(p.Columns))
@@ -809,3 +948,189 @@ func processedDatasetResponse(p *processedDataset, limit int) body {
 
 // nextProcessedID returns "p1", "p2", ... for the n-th processed dataset.
 func nextProcessedID(n int) string { return "p" + strconv.Itoa(n+1) }
+
+// processJoin brings fields of another dataset into each working row by key.
+// The joined dataset may be an authorized dataset (d2), a processed one (p3)
+// or the input itself. Each key must match at most one joined row, so a join
+// never multiplies rows: aggregate or filter the other dataset first when its
+// keys repeat. how "left" (default) keeps unmatched rows with empty fields,
+// "inner" drops them. Lineage: joined rows from the main source are added to
+// the row's source rows; rows of another source are recorded under that
+// source's id, so evidence traces both datasets.
+func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessStep, resolve mcpProcessResolver,
+	mainSource string, names map[string]string) ([]processedRow, []engine.Column, body, error) {
+	if resolve == nil {
+		return nil, nil, nil, fmt.Errorf("join is not available here")
+	}
+	if strings.TrimSpace(step.With) == "" || len(step.On) == 0 {
+		return nil, nil, nil, fmt.Errorf("join requires with (a dataset id) and on (key fields)")
+	}
+	inner := false
+	switch strings.ToLower(strings.TrimSpace(step.How)) {
+	case "", "left":
+	case "inner":
+		inner = true
+	default:
+		return nil, nil, nil, fmt.Errorf("how must be \"left\" or \"inner\"")
+	}
+	right, ok := resolve(step.With)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("unknown dataset %q", step.With)
+	}
+	rightSource, rightName := right.ID, right.Name
+	if right.lineageSource != "" {
+		rightSource, rightName = right.lineageSource, right.lineageSourceName
+	}
+
+	// Resolve the key pairs on both sides.
+	sample := sampleBodies(rows)
+	leftKeys := make([]string, len(step.On))
+	rightKeys := make([]string, len(step.On))
+	on := make([]body, len(step.On))
+	for i, k := range step.On {
+		l, ok := resolveDatasetColumn(columns, sample, k.Left)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("unknown key field %q", k.Left)
+		}
+		r, ok := resolveDatasetColumn(right.Columns, right.Rows, cmp.Or(strings.TrimSpace(k.Right), k.Left))
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("unknown key field %q in %s", cmp.Or(k.Right, k.Left), right.ID)
+		}
+		leftKeys[i], rightKeys[i] = l, r
+		on[i] = body{"left": l, "right": r}
+	}
+	keyOf := func(row body, fields []string) string {
+		parts := make([]string, len(fields))
+		for i, f := range fields {
+			parts[i] = canonicalKeyString(row[f])
+		}
+		return strings.Join(parts, "\x00")
+	}
+
+	// Fields to bring in: the requested ones, or every non-key column.
+	var fields []string
+	if len(step.Fields) == 0 {
+		for _, c := range right.Columns {
+			if !slices.Contains(rightKeys, c.Field) {
+				fields = append(fields, c.Field)
+			}
+		}
+	} else {
+		for _, f := range step.Fields {
+			r, ok := resolveDatasetColumn(right.Columns, right.Rows, f)
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("unknown field %q in %s", f, right.ID)
+			}
+			fields = append(fields, r)
+		}
+	}
+	if len(fields) == 0 {
+		return nil, nil, nil, fmt.Errorf("join brings no fields from %s", right.ID)
+	}
+	prefix := strings.TrimSpace(step.Prefix)
+	outField := make(map[string]string, len(fields))
+	newCols := slices.Clone(columns)
+	for _, f := range fields {
+		name := prefix + f
+		if slices.ContainsFunc(newCols, func(c engine.Column) bool { return c.Field == name }) {
+			return nil, nil, nil, fmt.Errorf("field %q already exists; set prefix (e.g. \"趋势_\") to rename joined fields", name)
+		}
+		outField[f] = name
+		col := engine.Column{Field: name, Label: prefix + f}
+		if i := slices.IndexFunc(right.Columns, func(c engine.Column) bool { return c.Field == f }); i >= 0 {
+			col.Label = prefix + cmp.Or(right.Columns[i].Label, f)
+			col.Type = right.Columns[i].Type
+		}
+		newCols = append(newCols, col)
+	}
+
+	// Index the joined rows by key; a repeated key is an error.
+	index := make(map[string]int, len(right.Rows))
+	for i, r := range right.Rows {
+		k := keyOf(r, rightKeys)
+		if j, dup := index[k]; dup {
+			return nil, nil, nil, fmt.Errorf("key %s matches rows %d and %d of %s; aggregate or filter %s first so each key is unique",
+				describeKey(r, rightKeys), j+1, i+1, right.ID, right.ID)
+		}
+		index[k] = i
+	}
+
+	out := make([]processedRow, 0, len(rows))
+	matched := 0
+	for _, r := range rows {
+		j, hit := index[keyOf(r.data, leftKeys)]
+		if !hit && inner {
+			continue
+		}
+		data := cloneBody(r.data)
+		row := processedRow{data: data, src: r.src, joined: mergeJoined(nil, r.joined)}
+		if !hit {
+			for _, f := range fields {
+				data[outField[f]] = nil
+			}
+			out = append(out, row)
+			continue
+		}
+		matched++
+		for _, f := range fields {
+			data[outField[f]] = right.Rows[j][f]
+		}
+		rsrc := []int{j + 1}
+		if right.lineage != nil {
+			rsrc = right.lineage[j]
+		}
+		if rightSource == mainSource {
+			row.src = uniqueSortedInts(append(slices.Clone(r.src), rsrc...))
+		} else {
+			row.joined = mergeJoined(row.joined, map[string][]int{rightSource: rsrc})
+		}
+		if j < len(right.joinedLineage) {
+			row.joined = mergeJoined(row.joined, right.joinedLineage[j])
+		}
+		out = append(out, row)
+	}
+	if rightSource != mainSource {
+		names[rightSource] = rightName
+	}
+	for ds, name := range right.joinedNames {
+		if ds != mainSource {
+			names[ds] = name
+		}
+	}
+	return out, newCols, body{
+		"with":          right.ID,
+		"source":        rightSource,
+		"on":            on,
+		"how":           map[bool]string{false: "left", true: "inner"}[inner],
+		"fields":        outField,
+		"matchedRows":   matched,
+		"unmatchedRows": len(rows) - matched,
+	}, nil
+}
+
+// describeKey renders a key for error messages, e.g. 产业=BU0102.
+func describeKey(row body, fields []string) string {
+	parts := make([]string, len(fields))
+	for i, f := range fields {
+		parts[i] = fmt.Sprintf("%s=%v", f, row[f])
+	}
+	return strings.Join(parts, ", ")
+}
+
+// columnFieldList lists column fields (with labels where they differ) for
+// error messages, at most limit of them.
+func columnFieldList(columns []engine.Column, limit int) string {
+	parts := make([]string, 0, min(len(columns), limit))
+	for i, c := range columns {
+		if i == limit {
+			parts = append(parts, fmt.Sprintf("…（共 %d 个）", len(columns)))
+			break
+		}
+		if c.Label != "" && c.Label != c.Field {
+			parts = append(parts, c.Field+"("+c.Label+")")
+		} else {
+			parts = append(parts, c.Field)
+		}
+	}
+	return strings.Join(parts, ", ")
+}

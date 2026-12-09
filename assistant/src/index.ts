@@ -24,6 +24,7 @@ const repairFeedback = {
   retry_validation: '上次提交的结论没有可输出的内容。请确保提交包含非空标题和至少一个有内容的板块。',
   retry_timeout: '上次运行未在时限内完成。请精简查询步骤与推理，优先提交准确且可校验的结论。',
   retry_incomplete: '上次运行未提交最终结论。请简化流程，确保通过提交工具完成交付。',
+  retry_context_overflow: '上次运行的对话超出了模型上下文长度。请分批读取上下文（只读取当前要处理的规则或单元），查询时使用筛选、聚合与较小的 limit，读过的内容不要重复读取，尽早提交结论。',
 } as const
 
 export class ModelNotConfiguredError extends Error {
@@ -80,6 +81,36 @@ function modelPrices() {
   return rates
 }
 
+/** Default per-turn output budget. Reasoning models spend part of it on
+ * reasoning, so long rule sets need room for reasoning plus a full
+ * conclusion; 8192 left resubmissions after a gate rejection truncated. */
+const defaultModelMaxTokens = 32_768
+
+/**
+ * Reads RULEHUB_PI_MODEL_MAX_TOKENS (1024–131072), the most tokens the model
+ * may produce in one turn including reasoning; defaults when unset or invalid.
+ */
+export function modelMaxTokens(): number {
+  const raw = process.env.RULEHUB_PI_MODEL_MAX_TOKENS?.trim()
+  const value = raw ? Number(raw) : NaN
+  return Number.isInteger(value) && value >= 1024 && value <= 131_072 ? value : defaultModelMaxTokens
+}
+
+/** Default context window. The output budget of each turn is clamped to the
+ * window minus the input so far, so a window smaller than the provider's
+ * real one (65,536 before) cut late turns down to a single token. */
+const defaultModelContextWindow = 131_072
+
+/**
+ * Reads RULEHUB_PI_MODEL_CONTEXT_WINDOW (16384–1048576), the model's context
+ * window in tokens; defaults when unset or invalid.
+ */
+export function modelContextWindow(): number {
+  const raw = process.env.RULEHUB_PI_MODEL_CONTEXT_WINDOW?.trim()
+  const value = raw ? Number(raw) : NaN
+  return Number.isInteger(value) && value >= 16_384 && value <= 1_048_576 ? value : defaultModelContextWindow
+}
+
 export function configureModel(): Model<'openai-completions'> | undefined {
   const modelId = process.env.RULEHUB_PI_MODEL?.trim()
   const configuredModelUrl = process.env.RULEHUB_PI_MODEL_URL?.trim()
@@ -99,8 +130,8 @@ export function configureModel(): Model<'openai-completions'> | undefined {
     reasoning: false,
     input: ['text'],
     cost: modelPrices(),
-    contextWindow: 65_536,
-    maxTokens: 8192,
+    contextWindow: modelContextWindow(),
+    maxTokens: modelMaxTokens(),
     compat: { supportsStore: false, supportsDeveloperRole: false },
   }
 }

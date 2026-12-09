@@ -14,7 +14,9 @@ import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, use
 
 /** A check the polisher derived from a logic rule; the platform runs it on the processed data. */
 type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string }
-type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[] }
+/** A check of the conclusion's wording per object; the platform runs it on the submitted conclusion. */
+type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; group?: string; priority?: number }
+type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[]; statements?: RuleStatement[] }
 type Optimization = {
   draftFingerprint: string
   summary?: string
@@ -25,6 +27,8 @@ type Optimization = {
   conflicts: { sourceRuleIds: string[]; message: string }[]
   /** Advisory findings from checking rule wording against registered fields. Never blocking. */
   fieldNotes?: { sourceRuleIds: string[]; datasetIds?: string[]; message: string }[]
+  /** Values the analysing agent works out from the data for statement checks. */
+  statementContext?: { name: string; description: string }[]
 }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
 type OptimizationState = PolishScope & { pages: PiActivity[] } &
@@ -84,6 +88,37 @@ function RuleAssertions({ cards, datasetNames }: { cards: RuleCard[]; datasetNam
             {item.description}{item.datasetId && datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
           </li>)}</ul>
           : <p className="muted">未生成断言</p>}
+      </li>)}</ol>
+    </div>
+  </details>
+}
+
+const statementKindLabels: Record<string, string> = { statement: '表述', order: '顺序', presence: '对象' }
+
+/**
+ * Lists the statement checks of each logic card: what the conclusion must
+ * say per object (branch wording, figures, red, order, presence), plus the
+ * values the agent must work out from the data for them.
+ */
+function RuleStatements({ cards, context, datasetNames }: {
+  cards: RuleCard[]; context?: Optimization['statementContext']; datasetNames: Map<string, string>
+}) {
+  const total = cards.reduce((sum, card) => sum + (card.statements?.length ?? 0), 0)
+  if (!total) return null
+  return <details className="rule-flow-disclosure">
+    <summary>结论表述断言（{total}）</summary>
+    <div className="rule-disclosure-content">
+      <p className="muted">效果预览提交结论时，平台按数据为每个对象判定应命中的规则分支，并核对结论中该对象的文案、数值、正负号、红色标注、顺序与对象范围；不符的结论会被退回修正。</p>
+      {!!context?.length && <p className="muted">需由 Agent 从数据中判断并提供：{context.map(item => `${item.name}（${item.description}）`).join('；')}</p>}
+      <ol className="rule-assertion-list">{cards.map((card, index) => !!card.statements?.length && <li key={index}>
+        <strong>L{index + 1} · {card.title}</strong>
+        <ul className="rule-flow-notes">{card.statements.map((item, i) => <li key={i}>
+          <Badge tone="primary">{statementKindLabels[item.kind] ?? item.kind}</Badge>{' '}
+          {item.description}
+          {item.objects?.length ? `（${item.objects.map(o => o.name).join('、')}）` : ''}
+          {item.group ? ` · 互斥组「${item.group}」优先级 ${item.priority ?? 0}` : ''}
+          {item.datasetId && datasetNames.size > 1 ? ` · ${datasetNames.get(item.datasetId) ?? item.datasetId}` : ''}
+        </li>)}</ul>
       </li>)}</ol>
     </div>
   </details>
@@ -409,6 +444,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             </li>)}</ul>
           </details>}
           <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames} />
+          <RuleStatements cards={optimization.logicCards} context={optimization.statementContext} datasetNames={datasetNames} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>

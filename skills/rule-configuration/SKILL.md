@@ -1,6 +1,6 @@
 ---
 name: rule-configuration
-description: Execute unit-level business analysis for a Rule Hub rule configuration using MCP tools (get_unit_context, declare_assertions, process_dataset, verify_processing, query_dataset, submit_unit_conclusion): process each dataset by the polished logic rules into traceable result sets, pass the platform's processing verification, then write a grounded structured conclusion from them.
+description: Execute unit-level business analysis for a Rule Hub rule configuration using MCP tools (get_unit_context, declare_assertions, process_dataset, verify_processing, query_dataset, compute, submit_unit_conclusion): process each dataset by the polished logic rules into traceable result sets, pass the platform's processing verification, then write a structured conclusion whose every figure traces to a processed, queried or computed number.
 ---
 
 # 规则配置分析技能（Rule Configuration）
@@ -12,8 +12,14 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
 你必须严格按以下顺序开展工作，工具的具体参数结构以当前会话动态挂载的 MCP 工具定义为准：
 
 1. **获取上下文（必做第一步）**
-   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、是否使用默认思路（`defaultDesign`）、期望板块清单（`expectedSections`，如存在）、各板块具体要求（`sectionRequirements`，如存在）、结构约束（`structureRequirement`）、润色后的规则（`polishedRules`，含 `summary`、带编号的 `logicCards`（`L1`、`L2`…，每张附平台将核对的断言 `assertions` 与断言来源 `assertionSource`）与 `styleCards`（`S1`、`S2`…）、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行）。
+   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、是否使用默认思路（`defaultDesign`）、期望板块清单（`expectedSections`，如存在）、各板块具体要求（`sectionRequirements`，如存在）、结构约束（`structureRequirement`）、润色后的规则（`polishedRules`，含 `summary`、带编号的 `logicCards`（`L1`、`L2`…，每张附平台将核对的断言 `assertions` 与断言来源 `assertionSource`）与 `styleCards`（`S1`、`S2`…）、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行），以及本次请求生效的参数值 `parameters`（`code`、`name`、`value`，`source` 为 `input` 表示调用方传入、`default` 表示参数默认值）。
    - 切勿猜测数据集标识、字段名或业务口径，一切以 `get_unit_context` 返回为准。
+   - **上下文较大时分批读取**：若返回 `contextPaging`，说明内容已分层返回——`designMarkdown` 可能只是开头部分（附 `designOutline` 标题大纲与 `designPaging.nextOffset`），`polishedRules` 可能只是规则索引（编号、标题、断言数量），`datasets` 可能省略样例行。此时用 `get_unit_context_part` 按需读取：`part="design"` + `offset` 续读设计思路；`part="logicCards"`/`"styleCards"` + `ids`（如 `["L3","L4"]`）读取规则的完整说明与断言；`part="fieldNotes"` 读取字段提示。**处理某条规则前先读取它的完整内容**，读过的内容不要重复读取；返回 `nextOffset` 表示还有后续内容。
+   - **分组子任务与汇总阶段**：规则很多的单元会被平台拆成多个分组子任务和一个汇总阶段，`get_unit_context` 的 `stage` 字段会说明当前所处阶段：
+     - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。
+     - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings` 索引，用 `get_group_findings(group)` 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后提交；分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可直接查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
+   - 对话较长时，平台可能把较早的工具结果替换为一行「已省略」说明；其中的数据仍保存在平台，需要时用相同工具重新读取，**不要凭记忆引用被省略结果中的数字**。
+   - **规则中的“当前产业”“分析月份”“本次请求的组织”等以 `parameters` 为准**，不要从数据里猜：条件值写 `"{param:编码}"`（`in` 可写成列表），表达式与 `compute` 中写 `{param:编码}`；日期类参数可用 `{param:编码.year}`、`{param:编码.month}`、`{param:编码.day}` 取年、月、日（例如当前月份的序号）。
 
 2. **理解设计意图与规则口径**
    - **`designMarkdown` 是作者给你的分析指引，不是要输出的文本**：它说明这个单元要回答什么问题、看哪些指标与维度、按什么口径与阈值判断。请据此决定要查哪些数、做哪些对比，再用查到的真实数据写出发现与判断。
@@ -26,17 +32,24 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - `styleCards` 决定排序方式、强调重点、颜色标签、字体/加粗与风险/达标分级；
      - 严格遵守每条规则声明的适用数据集范围（`datasetIds` / `excludedDatasetIds`），不把仅适用于某数据集的规则套用到其他数据集。
    - 若 `fieldNotes` 提示存在字段缺失或口径限制，在分析与结论中予以留意，不要臆造缺失字段的值。
+   - **先弄清维度层级**：组织/产业类数据集常以「编码 + 父编码」（例如 `产业`、`父产业`）表示树形层级，平台不会替你判断。先用 `query_dataset` 查看编码与父编码的取值，弄清哪一层是产业、哪一层是产品组/品牌、哪些是合计节点，再据此筛选对象；需要父节点的名称或指标时，用 `join` 把数据集按「父编码 = 编码」关联到自身。
 
 3. **按逻辑规则加工数据集（`process_dataset`，写结论之前完成）**
    - 逐个数据集、逐条 `logicCards` 规划加工：规则涉及的筛选、分类/标签、派生指标、分组汇总、排序与 Top-N，都用 `process_dataset` 的声明式步骤表达，由服务端确定性执行，**不要在脑中加工数据**。
      - `filter`：`conditions` + `match`（`all` 同时满足 / `any` 满足任一）；
-     - `derive`：`field` + `expr`（算术表达式，用 `{字段}` 引用字段，支持 `+ - * / ( )`、`round(x,n)`、`abs(x)`、`days_between({开始},{结束})`、`hours_between({开始},{结束})`），或 `field` + `cases`/`default`（按条件分类、打标签）；
+     - `derive`：`field` + `expr`（表达式，用 `{字段}` 引用字段，支持 `+ - * / ( )`、`round(x,n)`、`abs(x)`、`pct(a,b)`、`growth(a,b)`、`min(…)`、`max(…)`、`range_min(i,j,v1,…,vn)` / `range_max(…)`、`if(条件,a,b)`、`days_between({开始},{结束})`、`hours_between({开始},{结束})`），或 `field` + `cases`/`default`（按条件分类、打标签）；
      - `aggregate`：`groupBy` + `metrics`（`count`、`sum`、`avg`、`min`、`max`、`count_distinct`）；
-     - `sort`：`orderBy`；`select`：`fields`；`limit`：`count`。
+     - `sort`：`orderBy`；`select`：`fields`；`limit`：`count`；
+     - `join`：`with`（另一个数据集 `d2…` 或加工结果集 `p2…`，也可以是自身）+ `on`（`left` 当前字段、`right` 对方字段）+ 可选 `fields`、`prefix`、`how`（`left` 默认保留未匹配行 / `inner`）。用于把收入表与利润表按产业编码合并、把父节点名称带到子节点等；对方每个键最多一行，键重复时先 `aggregate` 或 `filter` 对方。关联带入的字段会同时记录两侧数据集的来源行。
+   - **条件可以是表达式**：`filter` 的 `conditions`、`cases` 的 `when`、`query_dataset` 的 `filters` 除 `field` + `op` + `value` 外，也可写 `{"expr": "…"}`，表达式支持比较 `> >= < <= == !=` 与 `and` / `or` / `not`，可比较字段之间的值；分类字段可与带引号的文本用 `==` / `!=` 比较（如 `{首亏判定} == "年内首次亏损"`）。加工结果集同时在用的至多 20 个，修正时用 `replaces` 替换旧结果集，被替换的不占名额。规则里的分支判断（例如「亏损且亏损额大于同期」「完成率 ≤ 80%」「年内首次亏损：此前各月都不亏」）都这样写成 `cases` 分支，由服务端判定，**不要自己逐行判断**：
+     - 有优先级的多分支规则，按优先级从高到低排列 `cases`，取第一个命中的分支；分支命中后需要的数值（差额、增减幅）再用 `derive` + `expr` 算出；
+     - 「此前各月」类判断用 `range_min(1, {param:月份参数.month} - 1, {1月}, …, {12月}) >= 0`；范围为空（例如 1 月）时结果为空，条件不成立，需要时用 `or {param:…month} == 1` 单独处理；
+     - 某个分支不输出时，把它也写成一个分类值（例如 `不输出`），不要直接丢掉，以便核对分支是否判对。
+   - 结论要展示的值（带符号的百分比、换算成万/亿、取绝对值的亏损额等）也先用 `derive` 算出，写结论时只做格式化（加 `+`/`-`、`%`、单位），不要在脑中换算。
    - **每个步骤用 `ruleRef` 标注它实现的逻辑规则编号**（如 `L2`）；一条规则可由多个步骤实现，不对应具体规则的辅助步骤（如为展示排序）可留空。只把规则用于其声明的适用数据集。
    - 一个数据集可以产出多个加工结果集（例如先得到「本月已结案明细」`p1`，再以 `p1` 为输入汇总出「按区域统计」`p2`）；`process_dataset` 的 `dataset` 可填授权数据集 `d1…` 或已有加工结果集 `p1…`。为加工结果集起清楚的业务名称（`name`）。
    - **先看断言**：逻辑卡片的 `assertions` 是平台独立核对加工的检查项（在加工结果背后的原始数据行上检查）。加工须让这些断言成立；不要为了通过断言而偏离规则原意。
-   - **`assertionSource` 为 `none` 的规则，先声明断言再加工**：调用 `declare_assertions`，把规则要求写成可检查的断言（`rows_match` 筛选口径、`rows_exclude` 排除要求、`covers` 完整纳入、`total` 汇总量独立重算），之后再用 `process_dataset` 实现该规则；已加工过的规则不能再声明。断言只依据规则原文，不要按你打算的加工方式去写。
+   - **`assertionSource` 为 `none` 的规则，先声明断言再加工**：调用 `declare_assertions`，把规则要求写成可检查的断言（`rows_match` 筛选口径、`rows_exclude` 排除要求、`covers` 完整纳入、`total` 汇总量独立重算），之后再用 `process_dataset` 实现该规则；已加工过的规则不能再声明。断言只依据规则原文，不要按你打算的加工方式去写；条件取值涉及本次参数时直接写 `{param:编码}`，涉及你从数据中判断出的上下文（如产业名称）时写 `{ctx:名称}` 并在 `verify_processing` 的 `context` 中提供，平台核对时会替换。
    - 实现规则的加工结果集只承载规则要求的加工；为展示而取前 N（`limit`）请另建结果集，以免影响完整性与合计核对。
    - 规则确实不涉及数据加工（例如只约束结论表述），或规则在某个数据集上没有可加工的字段时，不要硬造加工步骤，在 `verify_processing` 的 `waivers` 中写明理由；只针对某个数据集时填写 `datasetId`。豁免只免除「未实现」，已实现的加工仍按断言核对。
    - **加工后自查，不对就调整**：
@@ -58,12 +71,20 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
 5. **按结构撰写结论（严禁心算）**
    - 结论中的数字优先直接取自加工结果集；需要新的汇总、占比、比较或排名时，用 `process_dataset`（`derive`/`aggregate`）或 `query_dataset` 计算后再引用。
    - **禁止心算**：即便数据集行数很少或样本行已展示在上下文中，所有合计、均值、极值、占比、差值、排名和筛选计数都必须以工具返回结果为准，并保留与工具返回值一致的精度。
+   - **派生数字用 `compute`**：占比、差额、增速、均值、跨结果集的合计等，调用 `compute` 计算（`pct(a,b)`、`growth(a,b)`、`round(x,n)` 与四则运算）。表达式中的数字须原样取自加工结果集或查询结果，之前的计算结果以 `{c1}` 引用；只有 0–12 的整数与 10 的整数次幂可直接书写。
+   - **平台会逐个对账结论中的数字**：每个数字须能在本次加工结果集、查询结果、`compute` 结果或设计思路与规则中的阈值里找到。展示时可以四舍五入、加千分位，或用「%」「万」「亿」等单位（例如 160085395.62 写成「1.60 亿」、0.2345 写成「23.45%」），平台按展示精度对账；日期、序号、排名（第 3、前 5）和 10 以内的整数不参与对账。提交被退回并列出无法溯源的数字时，改为取数或用 `compute` 计算后再写，或删除该数字，不要只调整措辞。
+   - **平台会核对按对象输出的表述**：逻辑卡片的 `statements` 列出表述断言（例如「亏损且超目标时写较目标增亏额，红色」「收入同比带正负号」「对象按 海尔海外 → GEA → FPA → CANDY 的顺序」「没有数据的对象不输出数值」）。提交时平台按数据为每个对象判定应命中的分支，检查该对象的表述是否含规则的固定文案、数值（按展示精度，可换算万/亿）、正负号、红色标注，是否混入其他分支的文案，以及对象顺序与范围。因此：
+     - 每个对象的表述里写明对象称呼（如「海尔海外」「GEA」），规则的固定文案（如「较目标增亏」「收入完成率仅」）照原样写出，变量换成加工得到的值；一句话写一个对象，多个对象在同一句中时各自紧跟自己的数值；
+     - 规则要求红色的数值放进红色样式（`<span style="color:#d93025;font-weight:bold">…</span>` 或 `critical` 标签），要求保留正负号时正数写「+」；
+     - 规则规定的显示顺序同样用于表格行与要点顺序；本期没有数据的对象不要编造数值行；
+     - 若 `polishedRules.statementContext` 列出了上下文（例如「产业名称」），先按其说明从数据层级中查出取值，并在 `submit_unit_conclusion`（或 `verify_processing`）的 `context` 中提供，例如 `{"产业名称": "制冷"}`；缺少时提交会被退回。
+     - 被退回时，反馈会指出对象、应命中的分支、缺少的文案或应有的数值：先检查加工是否判错了分支，再修正对应表述，不要只改措辞去迎合。
    - **提取代表性证据行**：在 `references` 中引用支撑核心结论的行，优先引用加工结果集的行（`{ "dataset": "p1", "row": 3 }`，`row` 即返回的 `_row`），平台会自动关联到原始数据行；也可引用原始数据集的行。
 
 6. **提交并修正结构化结论**
-   - 调用 `submit_unit_conclusion` 提交最终单元结论（含 `title`、`sections`、`references` 及可选的 `tones`）。平台会把本次的加工结果集与核验结果随结论一并保存，供预览核对。
+   - 调用 `submit_unit_conclusion` 提交最终单元结论（含 `title`、`sections`、`references`，以及可选的 `tones` 与表述核对所需的 `context`）。平台会把本次的加工结果集与核验结果随结论一并保存，供预览核对。
    - **提交时平台自动执行加工核验**：未通过时提交会被退回并给出未通过项，请修正加工、复核通过后再重新提交，不要只改结论文字。
-   - 提交前自行确认：每个数字都来自加工结果集或查询结果，引用的行号真实存在。
+   - 提交前自行确认：每个数字都来自加工结果集、查询结果或 `compute` 结果，引用的行号真实存在。
    - 仅当结论没有任何可输出板块时工具会返回错误，此时补全内容后重新调用 `submit_unit_conclusion`。
 
 ## 二、业务写作与呈现规范

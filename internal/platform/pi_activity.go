@@ -112,6 +112,7 @@ func readPiStream(reader io.Reader, activity func(piActivity) error) ([]byte, er
 // piFailureReasons are the run outcomes Pi may report with a failure.
 var piFailureReasons = map[string]bool{
 	"timeout": true, "turn_limit": true, "model_stopped": true, "incomplete": true, "validation_limit": true,
+	"context_overflow": true,
 }
 
 func piResponseFailure(status int, code, reason string) error {

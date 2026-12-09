@@ -29,6 +29,10 @@ type conclusionDatasetInput struct {
 	lineage           [][]int
 	lineageSource     string
 	lineageSourceName string
+	// joinedLineage maps each row to the rows of other source datasets that
+	// join steps took fields from; joinedNames names those datasets.
+	joinedLineage []map[string][]int
+	joinedNames   map[string]string
 }
 
 // processedCitation points into a specific dataset row (1-based).
@@ -166,6 +170,12 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 			ev.SourceDataset = d.lineageSource
 			ev.SourceRows = slices.Clone(src[:min(len(src), evidenceSourceRowLimit)])
 			ev.SourceRowCount = len(src)
+			if ref.Row-1 < len(d.joinedLineage) && len(d.joinedLineage[ref.Row-1]) > 0 {
+				ev.JoinedSources = map[string][]int{}
+				for ds, rows := range d.joinedLineage[ref.Row-1] {
+					ev.JoinedSources[ds] = slices.Clone(rows[:min(len(rows), evidenceSourceRowLimit)])
+				}
+			}
 		}
 		report.Evidence = append(report.Evidence, ev)
 	}

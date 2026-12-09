@@ -28,6 +28,19 @@ export type ProcessedDataset = {
   steps: ProcessedStep[]
   rows: Record<string, unknown>[]
   rowSources?: number[][]
+  /** Per row: rows of other source datasets that join steps took fields from. */
+  rowJoinedSources?: (Record<string, number[]> | null)[]
+  joinedNames?: Record<string, string>
+}
+
+/** Formats one row's lineage: its own source rows, then any joined datasets. */
+function lineageText(dataset: ProcessedDataset, index: number): string {
+  const sources = dataset.rowSources?.[index] ?? []
+  const parts = sources.length ? [`${dataset.source}: ${sources.join('、')}`] : []
+  for (const [id, rows] of Object.entries(dataset.rowJoinedSources?.[index] ?? {})) {
+    if (rows.length) parts.push(`${id}: ${rows.join('、')}`)
+  }
+  return parts.join('；') || '—'
 }
 
 const opLabels: Record<string, string> = {
@@ -37,6 +50,7 @@ const opLabels: Record<string, string> = {
   sort: '排序',
   select: '选取字段',
   limit: '截取',
+  join: '关联',
 }
 
 /** Rows shown per processed dataset before the reader scrolls the table. */
@@ -75,6 +89,14 @@ function describeStep(step: ProcessedStep): string {
       return `保留 ${list(d.fields).length} 个字段`
     case 'limit':
       return `保留前 ${textValue(d.count)} 行`
+    case 'join': {
+      const fields = Object.values((d.fields ?? {}) as Record<string, unknown>).map(textValue).join('、')
+      const keys = list(d.on).map(k => {
+        const key = k as Record<string, unknown>
+        return key.left === key.right ? textValue(key.left) : `${textValue(key.left)}=${textValue(key.right)}`
+      }).join('、')
+      return `按 ${keys} 关联 ${textValue(d.with)}，带入 ${fields}；匹配 ${textValue(d.matchedRows)} 行，未匹配 ${textValue(d.unmatchedRows)} 行`
+    }
     default:
       return ''
   }
@@ -102,11 +124,10 @@ function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
         <th scope="col">来源行</th>
       </tr></thead>
       <tbody>{shown.map((row, index) => {
-        const sources = dataset.rowSources?.[index] ?? []
         return <tr key={index}>
           <td className="numeric">{index + 1}</td>
           {dataset.columns.map(column => <td key={column.field}>{textValue(row[column.field]) || '—'}</td>)}
-          <td>{sources.length ? `${dataset.source}: ${sources.join('、')}` : '—'}</td>
+          <td>{lineageText(dataset, index)}</td>
         </tr>
       })}</tbody>
     </table></TableScroll>}
@@ -133,6 +154,8 @@ type AssertionResult = {
   processed?: string
   status: 'passed' | 'failed' | 'not_applicable' | 'unchecked' | string
   detail?: string
+  /** For statement results: the object the statement is about. */
+  object?: string
 }
 
 /** The platform's check of a unit's processing against its logic rules. */
@@ -148,6 +171,8 @@ export type ProcessingVerification = {
     implementations?: string[]
     waivers?: { ruleRef: string; datasetId?: string; reason: string }[]
     assertions?: AssertionResult[]
+    /** Statement checks of the submitted conclusion (wording, figures, order). */
+    statements?: AssertionResult[]
   }[]
   gateRejections?: number
 }
@@ -174,9 +199,12 @@ export function VerificationSummary({ report }: { report: ProcessingVerification
   const label = verificationLabels[report.status] ?? { text: report.status, tone: 'info' }
   const checked = report.rules.reduce((sum, rule) => sum + (rule.assertions?.length ?? 0), 0)
   const passed = report.rules.reduce((sum, rule) => sum + (rule.assertions?.filter(a => a.status === 'passed').length ?? 0), 0)
+  const statements = report.rules.reduce((sum, rule) => sum + (rule.statements?.length ?? 0), 0)
+  const statementsPassed = report.rules.reduce((sum, rule) => sum + (rule.statements?.filter(a => a.status === 'passed').length ?? 0), 0)
   return <details className="rule-flow-disclosure" open={report.status === 'unverified' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
       {' '}{report.rules.length} 条逻辑规则 · 断言 {passed}/{checked} 通过
+      {statements > 0 ? ` · 表述 ${statementsPassed}/${statements} 符合` : ''}
       {report.gateRejections ? ` · 退回修正 ${report.gateRejections} 次` : ''}</summary>
     <div className="processed-datasets">
       {!!report.failures?.length && <section className="processed-dataset">
@@ -197,7 +225,60 @@ export function VerificationSummary({ report }: { report: ProcessingVerification
           <span className={`badge verify-${item.status === 'passed' ? 'met' : item.status === 'failed' ? 'critical' : 'muted'}`}>{assertionLabels[item.status] ?? item.status}</span>
           {' '}{item.description}{item.processed ? ` · ${item.processed}` : ''}{item.detail ? `：${item.detail}` : ''}
         </li>)}</ul>}
+        {!!rule.statements?.length && <ul className="rule-flow-notes verification-assertions">{rule.statements.map((item, i) => <li key={`s${i}`}>
+          <span className={`badge verify-${item.status === 'passed' ? 'met' : item.status === 'failed' ? 'critical' : 'muted'}`}>{item.status === 'passed' ? '表述符合' : item.status === 'failed' ? '表述不符' : assertionLabels[item.status] ?? item.status}</span>
+          {' '}{item.object ? `${item.object} · ` : ''}{item.description}{item.detail ? `：${item.detail}` : ''}
+        </li>)}</ul>}
       </li>)}</ol>
+    </div>
+  </details>
+}
+
+type NumberFinding = { path: string; text: string; context: string; source?: string }
+
+/** Reconciliation of a conclusion's figures against what the execution processed, queried or computed. */
+export type NumberCheck = {
+  mode: 'audit' | 'enforce' | string
+  status: 'passed' | 'unmatched' | 'unverified' | string
+  total: number
+  matched: number
+  unmatched?: NumberFinding[]
+  traced?: NumberFinding[]
+  rejections?: number
+}
+
+const numberCheckLabels: Record<string, { text: string; tone: string }> = {
+  passed: { text: '数字全部可溯源', tone: 'met' },
+  unmatched: { text: '存在无法溯源的数字', tone: 'warning' },
+  unverified: { text: '数字未完全验证', tone: 'critical' },
+}
+
+/**
+ * Shows how many figures in the conclusion trace back to a processed dataset,
+ * query result or compute result, lists the ones that do not (with their
+ * surrounding text), and lets reviewers expand each traced figure's source.
+ */
+export function NumberCheckSummary({ check }: { check: NumberCheck }) {
+  const label = numberCheckLabels[check.status] ?? { text: check.status, tone: 'info' }
+  const rate = check.total ? Math.round(check.matched / check.total * 1000) / 10 : 100
+  return <details className="rule-flow-disclosure" open={check.status !== 'passed' || undefined}>
+    <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
+      {' '}数字溯源 {check.matched}/{check.total}（{rate}%）
+      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 退回修正 ${check.rejections} 次` : ''}</summary>
+    <div className="processed-datasets">
+      {!!check.unmatched?.length && <section className="processed-dataset">
+        <strong>无法溯源（{check.total - check.matched}）</strong>
+        <ul className="rule-flow-notes">{check.unmatched.map((item, i) => <li key={i}>
+          <span className="badge verify-warning">{item.text}</span> {item.context}
+        </li>)}</ul>
+      </section>}
+      {!!check.traced?.length && <details className="processed-dataset">
+        <summary>已溯源（{check.matched}）</summary>
+        <ul className="rule-flow-notes">{check.traced.map((item, i) => <li key={i}>
+          <span className="badge verify-met">{item.text}</span> {item.context}
+          <span className="muted"> ← {item.source}</span>
+        </li>)}</ul>
+      </details>}
     </div>
   </details>
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -205,6 +206,8 @@ func piReasonFeedback(err error) string {
 	switch {
 	case reason == "turn_limit":
 		return "retry_turn_limit"
+	case reason == "context_overflow":
+		return "retry_context_overflow"
 	case reason == "validation_limit" || failure.Code == "INVALID_PI_OUTPUT":
 		return "retry_validation"
 	case reason == "timeout" || failure.Code == "PI_TIMEOUT":
@@ -517,7 +520,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v2", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v3", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 func optimizationRuleText(rules []engine.AgentRule) []body {
@@ -584,6 +587,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		"drafts":        body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)},
 		"datasets":      names,
 		"datasetFields": fields,
+		"parameters":    polishParameters(cfg, rq.tenant.ParameterAssets),
 	}
 	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
 	var result engine.RuleOptimization
@@ -629,6 +633,9 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		if dropped := sanitizeRuleAssertions(&result, fields); dropped > 0 {
 			slog.InfoContext(ctx, "rule polisher assertions dropped", "dropped", dropped)
 		}
+		if dropped := sanitizeRuleStatements(&result, fields); dropped > 0 {
+			slog.InfoContext(ctx, "rule polisher statements dropped", "dropped", dropped)
+		}
 		result.DraftFingerprint = draftFingerprint
 		if !refresh {
 			cache.write(rq, result)
@@ -636,6 +643,93 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	}
 	return result, 200, nil
 }
+
+// conditionFieldBySamples repairs a common polish mistake: a text condition
+// put on the wrong one of two parallel fields (a name such as
+// "Haier-{ctx:产业名称}" on the code field ENTITY instead of ENTITY_NAME).
+// When the field has sample values and none of them fits the condition's
+// value(s), but every value fits the samples of exactly one other field of
+// the dataset, that field is returned; otherwise field is kept. {param:…} and
+// {ctx:…} placeholders match any text. Only eq / ne / in / not_in with text
+// values are considered.
+func conditionFieldBySamples(ds optimizationDataset, field, op string, value any) string {
+	switch op {
+	case "eq", "ne", "in", "not_in":
+	default:
+		return field
+	}
+	var patterns []*regexp.Regexp
+	addPattern := func(v any) bool {
+		text, ok := v.(string)
+		if !ok || strings.TrimSpace(text) == "" {
+			return false
+		}
+		parts := placeholderPattern.Split(text, -1)
+		for i := range parts {
+			parts[i] = regexp.QuoteMeta(parts[i])
+		}
+		patterns = append(patterns, regexp.MustCompile("^"+strings.Join(parts, ".*")+"$"))
+		return true
+	}
+	switch v := value.(type) {
+	case []any:
+		for _, item := range v {
+			if !addPattern(item) {
+				return field
+			}
+		}
+	default:
+		if !addPattern(v) {
+			return field
+		}
+	}
+	if len(patterns) == 0 {
+		return field
+	}
+	// fits: every pattern matches at least one known value of the field.
+	fits := func(f optimizationField) (known, ok bool) {
+		values := slices.Clone(f.SampleValues)
+		for _, e := range f.Enum {
+			if t, isText := e.(string); isText {
+				values = append(values, t)
+			}
+		}
+		if len(values) == 0 {
+			return false, false
+		}
+		for _, p := range patterns {
+			if !slices.ContainsFunc(values, p.MatchString) {
+				return true, false
+			}
+		}
+		return true, true
+	}
+	var current optimizationField
+	for _, f := range ds.Fields {
+		if f.Field == field {
+			current = f
+		}
+	}
+	if known, ok := fits(current); !known || ok {
+		return field
+	}
+	var candidates []string
+	for _, f := range ds.Fields {
+		if f.Field == field {
+			continue
+		}
+		if _, ok := fits(f); ok {
+			candidates = append(candidates, f.Field)
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	return field
+}
+
+// placeholderPattern matches {param:…} and {ctx:…} references in a value.
+var placeholderPattern = regexp.MustCompile(`\{(?:param|ctx):[^{}]+\}`)
 
 // sanitizeRuleAssertions keeps only assertions the field dictionary supports:
 // a dataset the card applies to with fields available, and condition and
@@ -683,7 +777,7 @@ func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]o
 					dropped++
 					continue next
 				}
-				a.Conditions[j].Field = field
+				a.Conditions[j].Field = conditionFieldBySamples(ds, field, c.Op, c.Value)
 			}
 			if a.Kind == engine.AssertionTotal && a.Metric != "count" {
 				field, ok := resolve(ds, a.SourceField)
@@ -700,6 +794,130 @@ func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]o
 			kept = nil
 		}
 		card.Assertions = kept
+	}
+	return dropped
+}
+
+// polishParameters describes the unit's parameters to the polisher (code,
+// name and description, not values), so statements can refer to the
+// request's values as {param:code}.
+func polishParameters(cfg engine.Config, assets map[string]parameterAsset) []body {
+	params := resolveUnitParameters(cfg, assets, nil)
+	out := make([]body, 0, len(params))
+	for _, p := range params {
+		entry := body{"code": p.Code, "name": p.Name, "description": p.Description}
+		if p.Value != nil {
+			// An example value shows what kind of value {param:code} stands
+			// for (e.g. a code such as BU0102 rather than a Chinese name).
+			entry["exampleValue"] = p.Value
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// statementFieldRef matches {字段} references (not {param:…} or {ctx:…}).
+var statementFieldRef = regexp.MustCompile(`\{([^{}:]+)\}`)
+
+// sanitizeRuleStatements keeps only statement assertions the field
+// dictionary supports: bound to a dataset the card applies to (the card's
+// only dataset when unset), object condition fields and expression field
+// references that exist (normalized to the field), and expressions that
+// parse. It renumbers each card's statements and returns how many it dropped.
+func sanitizeRuleStatements(result *engine.RuleOptimization, fields map[string]optimizationDataset) int {
+	dropped := 0
+	resolve := func(ds optimizationDataset, name string) (string, bool) {
+		name = strings.TrimSpace(name)
+		for _, f := range ds.Fields {
+			if f.Field == name {
+				return f.Field, true
+			}
+		}
+		for _, f := range ds.Fields {
+			if f.Label == name || strings.EqualFold(f.Field, name) || f.SourceName != "" && strings.EqualFold(f.SourceName, name) {
+				return f.Field, true
+			}
+		}
+		return "", false
+	}
+	rewrite := func(ds optimizationDataset, expr string) (string, bool) {
+		if strings.TrimSpace(expr) == "" {
+			return expr, true
+		}
+		ok := true
+		out := statementFieldRef.ReplaceAllStringFunc(expr, func(m string) string {
+			field, found := resolve(ds, m[1:len(m)-1])
+			if !found {
+				ok = false
+				return m
+			}
+			return "{" + field + "}"
+		})
+		if !ok {
+			return "", false
+		}
+		_, _, err := compileMCPExpr(out, func(name string) (string, bool) { return name, true })
+		return out, err == nil
+	}
+	for i := range result.LogicCards {
+		card := &result.LogicCards[i]
+		var scopes []string
+		for id, ds := range fields {
+			if card.AppliesToDataset(id) && ds.Unavailable == "" {
+				scopes = append(scopes, id)
+			}
+		}
+		kept := make([]engine.StatementAssertion, 0, len(card.Statements))
+	next:
+		for _, a := range card.Statements {
+			if a.DatasetID == "" && len(scopes) == 1 {
+				a.DatasetID = scopes[0]
+			}
+			ds, ok := fields[a.DatasetID]
+			if !ok || ds.Unavailable != "" || !card.AppliesToDataset(a.DatasetID) {
+				dropped++
+				continue
+			}
+			for j := range a.Objects {
+				for k, c := range a.Objects[j].Conditions {
+					field, ok := resolve(ds, c.Field)
+					if !ok {
+						dropped++
+						continue next
+					}
+					a.Objects[j].Conditions[k].Field = conditionFieldBySamples(ds, field, c.Op, c.Value)
+				}
+			}
+			if a.When, ok = rewrite(ds, a.When); !ok {
+				dropped++
+				continue
+			}
+			for j := range a.Values {
+				// A value may take its figure from another dataset the card
+				// applies to; its field references are checked against that one.
+				vds := ds
+				if vid := a.Values[j].DatasetID; vid != "" && vid != a.DatasetID {
+					other, ok := fields[vid]
+					if !ok || other.Unavailable != "" || !card.AppliesToDataset(vid) {
+						dropped++
+						continue next
+					}
+					vds = other
+				} else {
+					a.Values[j].DatasetID = ""
+				}
+				if a.Values[j].Expr, ok = rewrite(vds, a.Values[j].Expr); !ok {
+					dropped++
+					continue next
+				}
+			}
+			a.ID = "s" + strconv.Itoa(len(kept)+1)
+			kept = append(kept, a)
+		}
+		if len(kept) == 0 {
+			kept = nil
+		}
+		card.Statements = kept
 	}
 	return dropped
 }

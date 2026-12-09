@@ -16,6 +16,10 @@ type RuleCard struct {
 	// evaluated against the processed datasets that implement the card, so the
 	// agent that processes the data is checked by rules it did not write.
 	Assertions []RuleAssertion `json:"assertions,omitempty"`
+	// Statements are checks of what the conclusion says about each object the
+	// rule covers: the wording a branch requires, the figures it shows, their
+	// colour, which branch applies, object order and presence.
+	Statements []StatementAssertion `json:"statements,omitempty"`
 }
 
 // Assertion kinds. Each is evaluated on the original source rows behind a
@@ -177,6 +181,10 @@ type RuleOptimization struct {
 	Conflicts        []RuleConflict  `json:"conflicts"`
 	FieldNotes       []RuleFieldNote `json:"fieldNotes,omitempty"`
 	ValidationNotes  []string        `json:"validationNotes,omitempty"`
+	// StatementContext lists values the analysing agent must work out from
+	// the data (e.g. the current industry's name from the code/parent-code
+	// hierarchy) and pass with its conclusion; statements use them as {ctx:名称}.
+	StatementContext []StatementContextVar `json:"statementContext,omitempty"`
 }
 
 // ValidateRuleOptimization accepts the original scope or an explicit narrowing

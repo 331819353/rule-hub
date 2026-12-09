@@ -20,10 +20,13 @@ const (
 	mcpMaxSampleRowRefs  = 5
 )
 
+// mcpDatasetFilter is one condition: field + op + value, or an expression
+// that holds or not (e.g. abs({当月利润}) > abs({同期利润})).
 type mcpDatasetFilter struct {
-	Field string `json:"field"`
-	Op    string `json:"op"`
+	Field string `json:"field,omitempty"`
+	Op    string `json:"op,omitempty"`
 	Value any    `json:"value,omitempty"`
+	Expr  string `json:"expr,omitempty"`
 }
 
 type mcpDatasetMetric struct {
@@ -112,35 +115,15 @@ func executeMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs)
 		return nil, fmt.Errorf("sample must be between 1 and %d", mcpQueryMaxLimit)
 	}
 
-	// Resolve filters
-	type compiledFilter struct {
-		field string
-		op    string
-		value any
-	}
-	filters := make([]compiledFilter, 0, len(args.Filters))
-	for _, f := range args.Filters {
-		col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, f.Field)
-		if !ok {
-			return nil, fmt.Errorf("unknown filter field %q", f.Field)
-		}
-		op, ok := normalizeFilterOp(f.Op)
-		if !ok {
-			return nil, fmt.Errorf("unsupported filter operator %q", f.Op)
-		}
-		filters = append(filters, compiledFilter{field: col, op: op, value: f.Value})
+	// Resolve filters (field conditions and expression conditions alike).
+	filters, err := compileFilterConditions(ds.Columns, ds.Rows, args.Filters)
+	if err != nil {
+		return nil, fmt.Errorf("filters: %w", err)
 	}
 
 	matched := make([]indexedRow, 0, len(ds.Rows))
 	for idx, row := range ds.Rows {
-		keep := true
-		for _, f := range filters {
-			if !matchMCPFilter(row[f.field], f.op, f.value) {
-				keep = false
-				break
-			}
-		}
-		if keep {
+		if matchConditions(row, filters, false) {
 			matched = append(matched, indexedRow{rowNum: idx + 1, data: row})
 		}
 	}
@@ -661,6 +644,11 @@ func parseMCPRat(v any) (*big.Rat, bool) {
 	case json.Number:
 		r, ok := new(big.Rat).SetString(strings.TrimSpace(x.String()))
 		return r, ok
+	case *big.Rat:
+		if x == nil {
+			return nil, false
+		}
+		return new(big.Rat).Set(x), true
 	case string:
 		s := strings.TrimSpace(strings.ReplaceAll(x, ",", ""))
 		if s == "" {

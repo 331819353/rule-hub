@@ -23,6 +23,8 @@ description: Synthesize a topic-level final business conclusion across multiple 
 2. **获取各分析单元结论（不接触原始明细行）**
    - 调用 `get_unit_conclusions`，批量获取所有关联分析单元的结构化结论（含单元自身行内样式与 `styledText`）、样式规则（`styleRules`）、完整度状态（`status`：`complete` | `partial` | `missing` | `failed`）、补充备注（`notes`）及单元核心证据列表（证据 ID 形如 `u1.e2`）。
    - 分析主题层全程面向单元结论与已提炼证据开展综合，不访问也不重新计算底层原始数据行。
+   - **单元结论较多时分批读取**：若返回 `contextPaging`，`units` 只列出各单元摘要（`conclusionSummary`：标题、板块标题、证据数量）。按 `topicDesign` 的分析意图决定阅读顺序，用 `get_unit_conclusion_detail(ids=[...])` 每次读取少量单元的完整结论与证据，读完一批再读下一批；返回 `remaining` 时用其中的编号继续读取。引用编号（`u1`、`u1.e2`）与完整结论一致。`get_topic_context` 返回 `contextPaging` 时，`units` 中的设计思路已截短、样式规则已省略，完整内容同样在单元详情中。
+   - 对话较长时，平台可能把较早的工具结果替换为一行「已省略」说明；需要时用相同工具重新读取，**不要凭记忆引用被省略结果中的数字**。
    - 各分析单元自身结论中的板块拆分仅作为上游事实素材，不必机械照搬到主题结论中；主题结论围绕 `topicDesign` 的分析意图重新组织。
 
 3. **结合单元结论与设计意图，确定要展示的结构层级（写正文之前完成）**

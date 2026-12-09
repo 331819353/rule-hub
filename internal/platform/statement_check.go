@@ -1,0 +1,1063 @@
+package platform
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"math"
+	"math/big"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"rulehub/internal/engine"
+)
+
+// Statement checks verify the delivered conclusion text, not the processing:
+// for every object a logic rule covers (国内, 海尔海外, GEA…) the platform
+// locates the object's row in the source dataset, decides which branch of the
+// rule applies from the data, and checks that the conclusion says what that
+// branch requires — the keywords, the figures (unit, sign, red) and no
+// forbidden wording — that objects appear in the required order, and that
+// objects without data are not given figures. The conclusion stays the
+// agent's own writing; only its claims are checked.
+
+// Statement result codes recorded in the verification report.
+const (
+	statementFailedCode   = "STATEMENT_FAILED"
+	statementUncheckCode  = "STATEMENT_UNCHECKED"
+	statementContextCode  = "STATEMENT_CONTEXT_MISSING"
+	statementLeadRunes    = 16
+	statementExcerptRunes = 90
+)
+
+// statementUnit is one piece of conclusion text that can carry a statement:
+// a paragraph/bullet item or a table row (cells prefixed with their column
+// labels). red marks the runes shown in red; lead is how many leading runes
+// name the unit's subject (the first cell of a row, or the item's start).
+type statementUnit struct {
+	section int
+	heading string
+	path    string
+	text    []rune
+	lower   []rune
+	red     []bool
+	lead    int
+}
+
+// statementMention is one occurrence of an object name in a unit.
+type statementMention struct {
+	start, end int
+	key        string
+}
+
+// statementSegment is the part of a unit that talks about one object: from
+// its name to the next other object's name.
+type statementSegment struct {
+	unit       *statementUnit
+	start, end int
+}
+
+// text returns the segment's runes.
+func (s statementSegment) text() []rune { return s.unit.text[s.start:s.end] }
+
+// excerpt returns a short quote of the segment for feedback.
+func (s statementSegment) excerpt() string {
+	t := s.text()
+	if len(t) > statementExcerptRunes {
+		return string(t[:statementExcerptRunes]) + "…"
+	}
+	return string(t)
+}
+
+// errMissingContext reports a {ctx:…} value the agent has not supplied.
+type errMissingContext struct{ name string }
+
+func (e errMissingContext) Error() string { return "缺少上下文「" + e.name + "」" }
+
+// statementScope carries what statement checks resolve references with.
+type statementScope struct {
+	params  []unitParameter
+	ctx     map[string]string
+	ctxDefs []engine.StatementContextVar
+	inputs  map[string]conclusionDatasetInput
+}
+
+var ctxPattern = regexp.MustCompile(`\{ctx:([^{}]+)\}`)
+
+// substText replaces {param:…} and {ctx:…} in display text and condition
+// values.
+func (sc *statementScope) substText(s string) (string, error) {
+	v, err := substituteParamValue(s, sc.params)
+	if err != nil {
+		return "", err
+	}
+	s = fmt.Sprint(v)
+	var failure error
+	out := ctxPattern.ReplaceAllStringFunc(s, func(m string) string {
+		name := strings.TrimSpace(ctxPattern.FindStringSubmatch(m)[1])
+		val, ok := sc.ctx[name]
+		if !ok || strings.TrimSpace(val) == "" {
+			failure = errMissingContext{name}
+			return m
+		}
+		return val
+	})
+	return out, failure
+}
+
+// substValue applies substText to a condition value (strings and lists).
+func (sc *statementScope) substValue(v any) (any, error) {
+	switch x := v.(type) {
+	case string:
+		// A value that is exactly one parameter keeps the parameter's type.
+		if m := paramRefPattern.FindStringSubmatch(x); m != nil && m[0] == strings.TrimSpace(x) {
+			return paramValue(sc.params, m[1])
+		}
+		return sc.substText(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			sub, err := sc.substValue(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = sub
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+// substExpr replaces {param:…} and {ctx:…} in an expression with numbers.
+func (sc *statementScope) substExpr(expr string) (string, error) {
+	expr, err := substituteParamExpr(expr, sc.params)
+	if err != nil {
+		return "", err
+	}
+	var failure error
+	out := ctxPattern.ReplaceAllStringFunc(expr, func(m string) string {
+		name := strings.TrimSpace(ctxPattern.FindStringSubmatch(m)[1])
+		val, ok := sc.ctx[name]
+		if !ok || strings.TrimSpace(val) == "" {
+			failure = errMissingContext{name}
+			return m
+		}
+		r, ok := parseMCPRat(val)
+		if !ok {
+			failure = fmt.Errorf("上下文「%s」= %s 不是数字", name, val)
+			return m
+		}
+		return "(" + r.FloatString(ratDecimals(r)) + ")"
+	})
+	return out, failure
+}
+
+// compileExpr compiles an expression against a source dataset.
+func (sc *statementScope) compileExpr(in conclusionDatasetInput, expr string) (mcpExprNode, error) {
+	expr, err := sc.substExpr(expr)
+	if err != nil {
+		return nil, err
+	}
+	node, _, err := compileMCPExpr(expr, func(name string) (string, bool) {
+		return resolveDatasetColumn(in.Columns, firstRow(in.Rows), name)
+	})
+	return node, err
+}
+
+// locate finds the rows of a dataset that satisfy an object's conditions;
+// without conditions every row matches.
+// locatedElsewhere reports whether conds locate at least one row in a
+// dataset of the analysis other than skip. Unresolvable conditions (a missing
+// context value, a field another dataset lacks) simply do not match there.
+func (sc *statementScope) locatedElsewhere(skip string, conds []engine.AssertionCondition) bool {
+	ids := make([]string, 0, len(sc.inputs))
+	for id := range sc.inputs {
+		if id != skip {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if rows, err := sc.locate(sc.inputs[id], conds); err == nil && len(rows) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// repairConditionField corrects a text condition written on the wrong one of
+// two parallel columns (a name like "Haier-制冷" on the code column ENTITY
+// instead of ENTITY_NAME), a mistake the rule polisher makes when a table
+// carries both. It uses the analysis's actual rows: when no row has any of
+// the condition's values in field, but exactly one other column holds every
+// one of them, that column is returned; otherwise field is kept. Only eq /
+// ne / in / not_in with resolved text values are considered.
+func repairConditionField(in conclusionDatasetInput, c engine.AssertionCondition) string {
+	switch c.Op {
+	case "eq", "ne", "in", "not_in":
+	default:
+		return c.Field
+	}
+	var values []string
+	switch v := c.Value.(type) {
+	case string:
+		values = []string{v}
+	case []any:
+		for _, item := range v {
+			text, ok := item.(string)
+			if !ok {
+				return c.Field
+			}
+			values = append(values, text)
+		}
+	case []string:
+		values = v
+	}
+	if len(values) == 0 || len(in.Rows) == 0 {
+		return c.Field
+	}
+	for _, v := range values {
+		// An unresolved placeholder cannot be matched; leave it to fail.
+		if strings.Contains(v, "{") {
+			return c.Field
+		}
+	}
+	// holds reports whether column has, for every value, a row with it
+	// (all) or for at least one value (any).
+	holds := func(column string, all bool) bool {
+		for _, v := range values {
+			found := slices.ContainsFunc(in.Rows, func(r body) bool {
+				x, ok := r[column]
+				return ok && x != nil && strings.TrimSpace(fmt.Sprint(x)) == strings.TrimSpace(v)
+			})
+			if found && !all {
+				return true
+			}
+			if !found && all {
+				return false
+			}
+		}
+		return all
+	}
+	if holds(c.Field, false) {
+		return c.Field
+	}
+	var candidates []string
+	for _, col := range in.Columns {
+		if col.Field != c.Field && holds(col.Field, true) {
+			candidates = append(candidates, col.Field)
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	return c.Field
+}
+
+func (sc *statementScope) locate(in conclusionDatasetInput, conds []engine.AssertionCondition) ([]body, error) {
+	filters := make([]mcpDatasetFilter, 0, len(conds))
+	for _, c := range conds {
+		v, err := sc.substValue(c.Value)
+		if err != nil {
+			return nil, err
+		}
+		field := repairConditionField(in, engine.AssertionCondition{Field: c.Field, Op: c.Op, Value: v})
+		filters = append(filters, mcpDatasetFilter{Field: field, Op: c.Op, Value: v})
+	}
+	compiled, err := compileFilterConditions(in.Columns, firstRow(in.Rows), filters)
+	if err != nil {
+		return nil, err
+	}
+	var out []body
+	for _, row := range in.Rows {
+		if matchConditions(row, compiled, false) {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+// objectNames resolves an object's name and aliases.
+func (sc *statementScope) objectNames(o engine.StatementObject) (string, []string, error) {
+	name, err := sc.substText(o.Name)
+	if err != nil {
+		return "", nil, err
+	}
+	names := []string{name}
+	for _, a := range o.Aliases {
+		alias, err := sc.substText(a)
+		if err != nil {
+			return "", nil, err
+		}
+		names = append(names, alias)
+	}
+	return name, names, nil
+}
+
+// contextHelp explains a missing context value to the agent.
+func (sc *statementScope) contextHelp(name string) string {
+	for _, d := range sc.ctxDefs {
+		if d.Name == name {
+			return fmt.Sprintf("请在 submit_unit_conclusion 的 context 中提供「%s」（%s）", name, d.Description)
+		}
+	}
+	return fmt.Sprintf("请在 submit_unit_conclusion 的 context 中提供「%s」", name)
+}
+
+// toneRunes returns the visible text of sanitized inline HTML and, per rune,
+// whether it is shown in red (a critical/below class or a red colour).
+func toneRunes(input string) ([]rune, []bool) {
+	clean := sanitizeConclusionInlineHTML(input)
+	var text []rune
+	var red []bool
+	stack := []bool{false}
+	for i := 0; i < len(clean); {
+		if clean[i] == '<' {
+			if end := findTagEnd(clean, i+1); end != -1 && i+1 < end && (isASCIILetter(clean[i+1]) || clean[i+1] == '/') {
+				tag := clean[i+1 : end]
+				switch {
+				case strings.HasPrefix(tag, "/"):
+					if len(stack) > 1 {
+						stack = stack[:len(stack)-1]
+					}
+				case !strings.HasSuffix(tag, "/"):
+					stack = append(stack, stack[len(stack)-1] || redTag(tag))
+				}
+				i = end + 1
+				continue
+			}
+		}
+		chunk := clean[i:]
+		if next := strings.IndexByte(clean[i+1:], '<'); next != -1 {
+			chunk = clean[i : i+1+next]
+		}
+		for _, r := range html.UnescapeString(chunk) {
+			text = append(text, r)
+			red = append(red, stack[len(stack)-1])
+		}
+		i += len(chunk)
+	}
+	return text, red
+}
+
+var (
+	tagClassPattern = regexp.MustCompile(`class\s*=\s*"([^"]*)"`)
+	tagColorPattern = regexp.MustCompile(`(?:^|[^-a-z])color\s*:\s*([^;"']+)`)
+)
+
+// redTag reports whether an opening tag shows its content in red.
+func redTag(tag string) bool {
+	lower := strings.ToLower(tag)
+	if m := tagClassPattern.FindStringSubmatch(lower); m != nil {
+		for _, c := range strings.Fields(m[1]) {
+			if c == "critical" || c == "below" {
+				return true
+			}
+		}
+	}
+	if m := tagColorPattern.FindStringSubmatch(lower); m != nil {
+		return isRedColor(strings.TrimSpace(m[1]))
+	}
+	return false
+}
+
+// isRedColor reports whether a CSS colour reads as red: a red name, or a hex
+// or rgb() value whose red channel clearly dominates.
+func isRedColor(v string) bool {
+	switch v {
+	case "red", "crimson", "darkred", "maroon", "firebrick", "orangered":
+		return true
+	}
+	var r, g, b int
+	switch {
+	case strings.HasPrefix(v, "#") && len(v) == 4:
+		n, err := strconv.ParseUint(v[1:], 16, 16)
+		if err != nil {
+			return false
+		}
+		r, g, b = int(n>>8&0xf)*17, int(n>>4&0xf)*17, int(n&0xf)*17
+	case strings.HasPrefix(v, "#") && len(v) >= 7:
+		n, err := strconv.ParseUint(v[1:7], 16, 32)
+		if err != nil {
+			return false
+		}
+		r, g, b = int(n>>16&0xff), int(n>>8&0xff), int(n&0xff)
+	default:
+		m := conclusionRGBColor.FindStringSubmatch(v)
+		if m == nil {
+			return false
+		}
+		r, _ = strconv.Atoi(m[1])
+		g, _ = strconv.Atoi(m[2])
+		b, _ = strconv.Atoi(m[3])
+	}
+	return r >= 150 && g <= 120 && b <= 120 && r-max(g, b) >= 60
+}
+
+// styledRunes returns a text path's runes and red flags: from its styled
+// runs when it has them (critical/below tones are red), else from its HTML.
+func styledRunes(report *topicConclusionReport, path, text string) ([]rune, []bool) {
+	if parts, ok := report.StyledText[path]; ok && len(parts) > 0 {
+		var runes []rune
+		var red []bool
+		for _, p := range parts {
+			isRed := p.Tone == "critical" || p.Tone == "below"
+			for _, r := range stripConclusionInlineHTML(p.Text) {
+				runes = append(runes, r)
+				red = append(red, isRed)
+			}
+		}
+		return runes, red
+	}
+	return toneRunes(text)
+}
+
+// conclusionStatementUnits splits the report body into statement units.
+// The title and headings are summaries and are not used as statements.
+func conclusionStatementUnits(report *topicConclusionReport) []*statementUnit {
+	var out []*statementUnit
+	add := func(u *statementUnit) {
+		u.lower = make([]rune, len(u.text))
+		for i, r := range u.text {
+			u.lower[i] = unicode.ToLower(r)
+		}
+		out = append(out, u)
+	}
+	for i, s := range report.Sections {
+		heading := stripConclusionInlineHTML(s.Heading)
+		for j, item := range s.Items {
+			path := fmt.Sprintf("/sections/%d/items/%d", i, j)
+			text, red := styledRunes(report, path, item)
+			add(&statementUnit{section: i, heading: heading, path: path, text: text, red: red, lead: min(len(text), statementLeadRunes)})
+		}
+		for r, row := range s.Rows {
+			u := &statementUnit{section: i, heading: heading, path: fmt.Sprintf("/sections/%d/rows/%d", i, r)}
+			for c, cell := range row {
+				if c > 0 {
+					u.text = append(u.text, '；')
+					u.red = append(u.red, false)
+				}
+				if c < len(s.Columns) {
+					if label := strings.TrimSpace(stripConclusionInlineHTML(s.Columns[c])); label != "" {
+						for _, ch := range label + "：" {
+							u.text = append(u.text, ch)
+							u.red = append(u.red, false)
+						}
+					}
+				}
+				text, red := styledRunes(report, fmt.Sprintf("/sections/%d/rows/%d/%d", i, r, c), cell)
+				u.text = append(u.text, text...)
+				u.red = append(u.red, red...)
+				if c == 0 {
+					u.lead = len(u.text)
+				}
+			}
+			add(u)
+		}
+	}
+	return out
+}
+
+// statementNames is the set of object names used to split units into
+// per-object segments, keyed by the object's canonical (lower-case) name.
+type statementNames map[string][][]rune
+
+// add registers a name (and aliases) for an object key.
+func (n statementNames) add(key string, names []string) {
+	for _, name := range names {
+		r := []rune(strings.ToLower(strings.TrimSpace(name)))
+		if len(r) > 0 && !slices.ContainsFunc(n[key], func(x []rune) bool { return string(x) == string(r) }) {
+			n[key] = append(n[key], r)
+		}
+	}
+}
+
+// mentions finds object names in a unit, longest match first at each
+// position, without overlaps.
+func (n statementNames) mentions(u *statementUnit) []statementMention {
+	var out []statementMention
+	for pos := 0; pos < len(u.lower); {
+		best, bestKey := 0, ""
+		for key, names := range n {
+			for _, name := range names {
+				if len(name) > best && pos+len(name) <= len(u.lower) && string(u.lower[pos:pos+len(name)]) == string(name) {
+					best, bestKey = len(name), key
+				}
+			}
+		}
+		if best == 0 {
+			pos++
+			continue
+		}
+		out = append(out, statementMention{start: pos, end: pos + best, key: bestKey})
+		pos += best
+	}
+	return out
+}
+
+// segments returns the parts of every unit that talk about an object: from
+// each of its mentions to the next mention of a different object.
+func (n statementNames) segments(units []*statementUnit, key string) []statementSegment {
+	var out []statementSegment
+	for _, u := range units {
+		ms := n.mentions(u)
+		for i := 0; i < len(ms); i++ {
+			if ms[i].key != key {
+				continue
+			}
+			end := len(u.text)
+			j := i + 1
+			for ; j < len(ms); j++ {
+				if ms[j].key != key {
+					end = ms[j].start
+					break
+				}
+			}
+			out = append(out, statementSegment{unit: u, start: ms[i].start, end: end})
+			i = j - 1
+		}
+	}
+	return out
+}
+
+// normalizedText lower-cases and drops whitespace for keyword matching.
+func normalizedText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, s)
+}
+
+// unitScale is the multiplier of a statement value's unit.
+func unitScale(unit string) float64 {
+	switch unit {
+	case "万":
+		return 1e4
+	case "亿":
+		return 1e8
+	}
+	return 1
+}
+
+// statementNumberMatches reports whether a displayed number shows the value:
+// a number written with 万/亿 is compared in base units, a bare number in the
+// value's own unit; both within the display precision.
+func statementNumberMatches(n displayedNumber, v *big.Rat, unit string) bool {
+	fv, _ := new(big.Rat).Abs(v).Float64()
+	half := 0.5*math.Pow10(-n.decimals) + 1e-9*math.Max(1, n.value)
+	if n.scale != 1 {
+		return math.Abs(n.value*n.scale-fv*unitScale(unit)) <= half*n.scale
+	}
+	return math.Abs(n.value-fv) <= half
+}
+
+// numberSign returns -1, +1 or 0 (no sign written) for a displayed number.
+func numberSign(text []rune, start int) int {
+	if start == 0 {
+		return 0
+	}
+	switch text[start-1] {
+	case '-', '−', '－':
+		return -1
+	case '+', '＋':
+		return 1
+	}
+	return 0
+}
+
+// formatExpected renders an expected value for feedback.
+func formatExpected(v *big.Rat, unit string) string {
+	s := v.FloatString(2)
+	s = strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+	if unit == "%" {
+		return s + "%"
+	}
+	return s + unit
+}
+
+// statementTarget is one statement applied to one object.
+type statementTarget struct {
+	card string
+	a    engine.StatementAssertion
+	// obj is the statement's object, kept to locate it in the datasets of
+	// values that take their figure from another dataset.
+	obj     engine.StatementObject
+	name    string
+	key     string
+	row     body
+	holds   bool
+	result  *assertionResult
+	dataset conclusionDatasetInput
+}
+
+// checkConclusionStatements evaluates every statement, order and presence
+// assertion of the cards against the conclusion. It returns, per logic card,
+// the results worth showing (passed, failed and unchecked) and the failures
+// and warnings to add to the verification report.
+func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report *topicConclusionReport) (map[string][]assertionResult, []verificationIssue, []verificationIssue) {
+	results := map[string][]assertionResult{}
+	var failures, warnings []verificationIssue
+	units := conclusionStatementUnits(report)
+	names := statementNames{}
+
+	record := func(card string, res assertionResult) {
+		results[card] = append(results[card], res)
+		msg := fmt.Sprintf("规则 %s 表述断言 %s「%s」", card, res.ID, res.Description)
+		if res.Object != "" {
+			msg += "（对象「" + res.Object + "」）"
+		}
+		switch res.Status {
+		case assertionFailed:
+			code := statementFailedCode
+			if strings.HasPrefix(res.Detail, "缺少上下文") {
+				code = statementContextCode
+			}
+			failures = append(failures, verificationIssue{Code: code, RuleRef: card, Dataset: res.Dataset, Assertion: res.ID, Message: msg + "未通过：" + res.Detail})
+		case assertionUnchecked:
+			warnings = append(warnings, verificationIssue{Code: statementUncheckCode, RuleRef: card, Dataset: res.Dataset, Assertion: res.ID, Message: msg + "无法检查：" + res.Detail})
+		}
+	}
+	base := func(card logicCardRef, a engine.StatementAssertion, object string) assertionResult {
+		return assertionResult{ID: a.ID, Kind: a.Kind, Description: a.Description, Source: card.StatementSource, Dataset: a.DatasetID, Object: object}
+	}
+	fail := func(res assertionResult, err error) assertionResult {
+		res.Status = assertionFailed
+		var missing errMissingContext
+		if errors.As(err, &missing) {
+			res.Detail = err.Error() + "：" + sc.contextHelp(missing.name)
+		} else {
+			res.Detail = err.Error()
+		}
+		return res
+	}
+
+	// Pass 1: resolve every object and register its names, so segments split
+	// on every object any rule talks about.
+	var targets []*statementTarget
+	type located struct {
+		card  logicCardRef
+		a     engine.StatementAssertion
+		obj   engine.StatementObject
+		name  string
+		key   string
+		rows  []body
+		err   error
+		input conclusionDatasetInput
+	}
+	var objects []located
+	for _, card := range cards {
+		for _, a := range card.Statements {
+			in, ok := sc.inputs[a.DatasetID]
+			for _, o := range a.Objects {
+				name, all, err := sc.objectNames(o)
+				l := located{card: card, a: a, obj: o, name: orText(name, o.Name), input: in}
+				if err != nil {
+					l.err = err
+					objects = append(objects, l)
+					continue
+				}
+				l.key = strings.ToLower(name)
+				names.add(l.key, all)
+				if !ok {
+					l.err = fmt.Errorf("数据集 %s 未纳入本次分析", a.DatasetID)
+				} else {
+					l.rows, l.err = sc.locate(in, o.Conditions)
+				}
+				objects = append(objects, l)
+			}
+		}
+	}
+
+	// A statement none of whose objects locates any row, in a dataset that
+	// has rows, most likely has a wrong locator (e.g. a code compared with a
+	// name field). Skipping it silently would pass it, so warn instead.
+	type stKey struct{ card, id string }
+	found, seen := map[stKey]bool{}, map[stKey]bool{}
+	for _, l := range objects {
+		k := stKey{l.card.ID, l.a.ID}
+		seen[k] = true
+		if l.err != nil || len(l.rows) > 0 || len(l.input.Rows) == 0 {
+			found[k] = true
+		}
+	}
+	for _, card := range cards {
+		for _, a := range card.Statements {
+			if k := (stKey{card.ID, a.ID}); seen[k] && !found[k] {
+				res := base(card, a, "")
+				res.Status = assertionUnchecked
+				res.Detail = "定位条件在本期数据中没有找到任何对象（" + describeLocators(a) + "），可能是润色生成的定位条件与数据不符，请核对后重新润色规则"
+				record(card.ID, res)
+			}
+		}
+	}
+
+	// Pass 2: statements — decide the branch per object, then check.
+	for _, l := range objects {
+		if l.a.Kind != engine.StatementKind {
+			continue
+		}
+		res := base(l.card, l.a, l.name)
+		switch {
+		case l.err != nil:
+			r := fail(res, l.err)
+			if !errors.As(l.err, new(errMissingContext)) {
+				r.Status, r.Detail = assertionUnchecked, "无法定位对象："+l.err.Error()
+			}
+			record(l.card.ID, r)
+			continue
+		case len(l.rows) == 0:
+			continue // the object has no row this period: nothing to say
+		case len(l.rows) > 1:
+			res.Status, res.Detail = assertionUnchecked, fmt.Sprintf("对象条件定位到 %d 行，无法确定对象行", len(l.rows))
+			record(l.card.ID, res)
+			continue
+		}
+		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: l.rows[0], dataset: l.input, holds: true}
+		if l.a.When != "" {
+			node, err := sc.compileExpr(l.input, l.a.When)
+			if err != nil {
+				r := fail(res, err)
+				if !errors.As(err, new(errMissingContext)) {
+					r.Status, r.Detail = assertionUnchecked, "判定条件无法计算："+err.Error()
+				}
+				record(l.card.ID, r)
+				continue
+			}
+			t.holds = mcpExprHolds(node.eval(t.row))
+		}
+		t.result = &res
+		targets = append(targets, t)
+	}
+	// Exclusive groups: per card, group and object only the applicable
+	// statement with the smallest priority stays applicable.
+	type groupKey struct{ card, group, key string }
+	chosen := map[groupKey]*statementTarget{}
+	for _, t := range targets {
+		if t.a.Group == "" || !t.holds {
+			continue
+		}
+		k := groupKey{t.card, t.a.Group, t.key}
+		if c := chosen[k]; c == nil || t.a.Priority < c.a.Priority {
+			chosen[k] = t
+		}
+	}
+	required := map[string][]string{}
+	for _, t := range targets {
+		if t.a.Group != "" && t.holds && chosen[groupKey{t.card, t.a.Group, t.key}] != t {
+			t.holds = false
+		}
+		if t.holds && t.a.Expect != engine.StatementAbsent {
+			required[t.key] = append(required[t.key], t.a.Keywords...)
+		}
+	}
+	for _, t := range targets {
+		if !t.holds {
+			continue
+		}
+		res := *t.result
+		if t.a.Expect == engine.StatementAbsent {
+			res = checkAbsent(res, t, names.segments(units, t.key), required[t.key])
+		} else {
+			res = checkPresent(res, t, sc, names.segments(units, t.key))
+		}
+		record(t.card, res)
+	}
+
+	// Pass 3: order and presence.
+	done := map[string]bool{}
+	for _, l := range objects {
+		if l.a.Kind == engine.StatementKind || done[l.card.ID+"|"+l.a.ID] {
+			continue
+		}
+		done[l.card.ID+"|"+l.a.ID] = true
+		var present, absent []located
+		var ctxErr error
+		for _, o := range objects {
+			if o.card.ID != l.card.ID || o.a.ID != l.a.ID {
+				continue
+			}
+			switch {
+			case o.err != nil:
+				ctxErr = o.err
+			case len(o.rows) > 0 || sc.locatedElsewhere(o.input.ID, o.obj.Conditions):
+				// A roster can span datasets (domestic in one, the overseas
+				// subsidiaries in another): an object found in any dataset of
+				// the analysis exists this period.
+				present = append(present, o)
+			default:
+				absent = append(absent, o)
+			}
+		}
+		res := base(l.card, l.a, "")
+		if ctxErr != nil {
+			r := fail(res, ctxErr)
+			if !errors.As(ctxErr, new(errMissingContext)) {
+				r.Status, r.Detail = assertionUnchecked, "无法定位对象："+ctxErr.Error()
+			}
+			record(l.card.ID, r)
+			continue
+		}
+		// Objects the rule lists but the period has no data for must not be
+		// given figures (e.g. a Ferroli row outside 热水器). Both order and
+		// presence list the rule's full roster, so both check this.
+		var phantom []string
+		for _, o := range absent {
+			for _, seg := range names.segments(units, o.key) {
+				if len(extractNumbers(string(seg.text()), true)) > 0 {
+					phantom = append(phantom, fmt.Sprintf("本期数据中没有「%s」，结论却给出了它的数值：「%s」", o.name, seg.excerpt()))
+					break
+				}
+			}
+		}
+		if l.a.Kind == engine.StatementOrder {
+			r := checkOrder(res, present, func(o located) string { return o.key }, func(o located) string { return o.name }, names, units)
+			if len(phantom) > 0 {
+				r.Status = assertionFailed
+				if r.Detail != "" && !strings.HasPrefix(r.Detail, "检查了") {
+					phantom = append([]string{r.Detail}, phantom...)
+				}
+				r.Detail = strings.Join(phantom, "；")
+			}
+			record(l.card.ID, r)
+			continue
+		}
+		problems := phantom
+		for _, o := range present {
+			if len(names.segments(units, o.key)) == 0 {
+				problems = append(problems, "结论没有提到「"+o.name+"」")
+			}
+		}
+		if len(problems) > 0 {
+			res.Status, res.Detail = assertionFailed, strings.Join(problems, "；")
+		} else {
+			res.Status = assertionPassed
+			res.Detail = fmt.Sprintf("%d 个有数据的对象均已提及", len(present))
+		}
+		record(l.card.ID, res)
+	}
+	return results, failures, warnings
+}
+
+// orText returns a unless it is empty.
+func orText(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// checkPresent requires one segment of the object that has every keyword,
+// every figure (with sign and red where required) and no forbidden word.
+func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, segs []statementSegment) assertionResult {
+	if len(segs) == 0 {
+		res.Status, res.Detail = assertionFailed, "结论没有提到「"+t.name+"」"
+		return res
+	}
+	type expected struct {
+		v     *big.Rat
+		value engine.StatementValue
+	}
+	var values []expected
+	for _, v := range t.a.Values {
+		// A value from another dataset is computed on the object's row there.
+		in, row := t.dataset, t.row
+		if v.DatasetID != "" && v.DatasetID != t.dataset.ID {
+			other, ok := sc.inputs[v.DatasetID]
+			if !ok {
+				res.Status, res.Detail = assertionUnchecked, fmt.Sprintf("数值「%s」的数据集 %s 未纳入本次分析", orText(v.Label, v.Expr), v.DatasetID)
+				return res
+			}
+			rows, err := sc.locate(other, t.obj.Conditions)
+			if err != nil || len(rows) != 1 {
+				detail := fmt.Sprintf("在数据集 %s 中定位到 %d 行", v.DatasetID, len(rows))
+				if err != nil {
+					detail = err.Error()
+				}
+				res.Status, res.Detail = assertionUnchecked, "数值「"+orText(v.Label, v.Expr)+"」无法取对象行："+detail
+				return res
+			}
+			in, row = other, rows[0]
+		}
+		node, err := sc.compileExpr(in, v.Expr)
+		if err != nil {
+			res.Status, res.Detail = assertionUnchecked, "数值表达式无法计算："+err.Error()
+			return res
+		}
+		r, ok := node.eval(row)
+		if !ok {
+			res.Status, res.Detail = assertionUnchecked, "数值「"+orText(v.Label, v.Expr)+"」在对象行上为空"
+			return res
+		}
+		values = append(values, expected{r, v})
+	}
+	bestScore, bestDetail := -1, ""
+	for _, seg := range segs {
+		text := seg.text()
+		norm := normalizedText(string(text))
+		var problems []string
+		score := 0
+		for _, k := range t.a.Keywords {
+			if strings.Contains(norm, normalizedText(k)) {
+				score++
+			} else {
+				problems = append(problems, "缺少「"+k+"」")
+			}
+		}
+		for _, f := range t.a.Forbidden {
+			if strings.Contains(norm, normalizedText(f)) {
+				problems = append(problems, "不应出现「"+f+"」")
+			}
+		}
+		numbers := extractNumbers(string(text), false)
+		for _, e := range values {
+			found, signOK, redOK := false, false, false
+			for _, n := range numbers {
+				if !statementNumberMatches(n, e.v, e.value.Unit) {
+					continue
+				}
+				found = true
+				sign := numberSign(seg.unit.text, seg.start+n.start)
+				s := e.v.Sign()
+				ok := !e.value.Signed || s == 0 || sign == s
+				red := !e.value.Red || slices.Contains(seg.unit.red[seg.start+n.start:seg.start+n.end], true)
+				if ok && red {
+					signOK, redOK = true, true
+					break
+				}
+				signOK, redOK = signOK || ok, redOK || red
+			}
+			label := orText(e.value.Label, "数值")
+			want := formatExpected(e.v, e.value.Unit)
+			switch {
+			case !found:
+				problems = append(problems, fmt.Sprintf("%s应为 %s，未找到", label, want))
+			case !signOK:
+				problems = append(problems, fmt.Sprintf("%s %s 须带正负号（正数写「+」）", label, want))
+			case !redOK:
+				problems = append(problems, fmt.Sprintf("%s %s 须用红色字体", label, want))
+			default:
+				score++
+			}
+		}
+		if len(problems) == 0 {
+			res.Status, res.Detail = assertionPassed, "「"+seg.excerpt()+"」"
+			return res
+		}
+		if score > bestScore {
+			bestScore, bestDetail = score, strings.Join(problems, "；")+"（最接近的表述：「"+seg.excerpt()+"」）"
+		}
+	}
+	res.Status, res.Detail = assertionFailed, bestDetail
+	return res
+}
+
+// checkAbsent fails when any segment of the object has any of the keywords.
+//
+// required lists the wording other applicable branches require of the same
+// object (e.g. 「当月亏损」 from the display rule); it is masked first, so a
+// broad forbidden word such as 「亏损」 does not contradict another rule.
+func checkAbsent(res assertionResult, t *statementTarget, segs []statementSegment, required []string) assertionResult {
+	for _, seg := range segs {
+		norm := normalizedText(string(seg.text()))
+		for _, r := range required {
+			if r = normalizedText(r); r != "" {
+				norm = strings.ReplaceAll(norm, r, "\x00")
+			}
+		}
+		for _, k := range t.a.Keywords {
+			if strings.Contains(norm, normalizedText(k)) {
+				res.Status = assertionFailed
+				res.Detail = fmt.Sprintf("按数据本分支不应输出，但结论写了「%s」：「%s」", k, seg.excerpt())
+				return res
+			}
+		}
+	}
+	res.Status, res.Detail = assertionPassed, "未输出"
+	return res
+}
+
+// checkOrder requires, within each section, that units whose subject is one
+// of the listed objects follow the listed order.
+func checkOrder[T any](res assertionResult, present []T, keyOf, nameOf func(T) string, names statementNames, units []*statementUnit) assertionResult {
+	rank := map[string]int{}
+	label := map[string]string{}
+	for i, o := range present {
+		rank[keyOf(o)] = i
+		label[keyOf(o)] = nameOf(o)
+	}
+	checked := 0
+	for i := 0; i < len(units); {
+		section := units[i].section
+		last, lastKey := -1, ""
+		for ; i < len(units) && units[i].section == section; i++ {
+			u := units[i]
+			ms := names.mentions(u)
+			if len(ms) == 0 || ms[0].start >= u.lead {
+				continue
+			}
+			r, ok := rank[ms[0].key]
+			if !ok || ms[0].key == lastKey {
+				continue
+			}
+			checked++
+			if r < last {
+				res.Status = assertionFailed
+				res.Detail = fmt.Sprintf("板块「%s」中「%s」排在「%s」之后，应按 %s 的顺序", u.heading, label[ms[0].key], label[lastKey], orderList(present, nameOf))
+				return res
+			}
+			last, lastKey = r, ms[0].key
+		}
+	}
+	res.Status, res.Detail = assertionPassed, fmt.Sprintf("检查了 %d 处对象行", checked)
+	return res
+}
+
+// orderList joins object names with arrows.
+func orderList[T any](objects []T, nameOf func(T) string) string {
+	parts := make([]string, len(objects))
+	for i, o := range objects {
+		parts[i] = nameOf(o)
+	}
+	return strings.Join(parts, " → ")
+}
+
+// addStatementResults merges statement results into the verification report
+// and recomputes its status.
+func (r *verificationReport) addStatementResults(results map[string][]assertionResult, failures, warnings []verificationIssue) {
+	for i := range r.Rules {
+		r.Rules[i].Statements = append(r.Rules[i].Statements, results[r.Rules[i].RuleRef]...)
+	}
+	for _, f := range failures {
+		r.fail(f.Code, f.RuleRef, f.Dataset, f.Assertion, f.Message)
+	}
+	for _, w := range warnings {
+		r.warn(w.Code, w.RuleRef, w.Dataset, w.Assertion, w.Message)
+	}
+	switch {
+	case len(r.Failures) > 0:
+		r.Status = verificationFailed
+	case len(r.Warnings) > 0:
+		r.Status = verificationWarnings
+	default:
+		r.Status = verificationPassed
+	}
+}
+
+// describeLocators summarises a statement's object conditions for feedback.
+func describeLocators(a engine.StatementAssertion) string {
+	parts := make([]string, 0, 2)
+	for _, o := range a.Objects {
+		for _, c := range o.Conditions {
+			parts = append(parts, fmt.Sprintf("%s %s %v", c.Field, c.Op, c.Value))
+		}
+		if len(parts) >= 2 {
+			break
+		}
+	}
+	return strings.Join(parts, "；")
+}

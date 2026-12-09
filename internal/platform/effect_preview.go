@@ -487,6 +487,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			logic:        cfg.AgentLogicRules,
 			style:        cfg.AgentStyleRules,
 			optimization: &opt,
+			params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, params),
 			meta: mcpSessionMeta{
 				TenantID:      rq.tenant.ID,
 				Actor:         rq.account.user,

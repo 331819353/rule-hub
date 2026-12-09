@@ -24,16 +24,32 @@ const mcpExprMaxLength = 500
 //	+ - * / ( )               arithmetic with the usual precedence
 //	round(x[, n])             round half away from zero to n decimals (default 0)
 //	abs(x)                    absolute value
+//	pct(a, b)                 a / b * 100 (share of a in b, in percent)
+//	growth(a, b)              (a - b) / b * 100 (change of a over base b, in percent)
+//	min(a, …) / max(a, …)     smallest / largest of the arguments
+//	range_min(i, j, a1, …, an) smallest of a_i … a_j (1-based, inclusive),
+//	range_max(i, j, a1, …, an) largest: e.g. the months before the current one
+//	pick(i, a1, …, an)        the i-th value (1-based), e.g. the current month's column
+//	if(cond, a, b)            a when cond holds, else b
+//	> >= < <= == !=           comparisons, giving 1 (true) or 0 (false)
+//	and  or  not              logic over comparisons
 //	days_between(a, b)        (b - a) in days, fractional, from dates/timestamps
 //	hours_between(a, b)       (b - a) in hours, fractional
 //
 // Any null operand (empty cell, unparsable number, division by zero) makes the
-// whole expression null rather than inventing a value.
+// whole expression null rather than inventing a value; a null comparison is
+// null too, and conditions treat null as "does not hold". and/or treat a null
+// operand as false, so "a or b" holds when either side holds.
 type mcpExprNode interface {
 	eval(row body) (*big.Rat, bool)
 }
 
-type mcpExprNumber struct{ value *big.Rat }
+// mcpExprNumber is a numeric literal; text keeps how it was written so the
+// compute tool can check it against the number ledger at its own precision.
+type mcpExprNumber struct {
+	value *big.Rat
+	text  string
+}
 
 func (n mcpExprNumber) eval(body) (*big.Rat, bool) { return n.value, true }
 
@@ -45,6 +61,41 @@ func (n mcpExprField) eval(row body) (*big.Rat, bool) {
 		return nil, false
 	}
 	return parseMCPRat(v)
+}
+
+// mcpExprString is a quoted text literal. It has no numeric value; it is only
+// meaningful compared with a field by == or != (mcpExprTextCompare), e.g.
+// {首亏判定} == "年内首次亏损" against a category a derive step produced.
+type mcpExprString struct{ text string }
+
+func (mcpExprString) eval(body) (*big.Rat, bool) { return nil, false }
+
+// rejectText refuses quoted text where a number is needed (arithmetic,
+// logic, function arguments): text only works in an == / != comparison.
+func rejectText(nodes ...mcpExprNode) error {
+	for _, n := range nodes {
+		if _, ok := n.(mcpExprString); ok {
+			return fmt.Errorf("quoted text can only be compared with a field by == or !=")
+		}
+	}
+	return nil
+}
+
+// mcpExprTextCompare compares a field's text with a literal; a null field
+// makes the comparison null (false in conditions), like numeric comparisons.
+type mcpExprTextCompare struct {
+	equal bool
+	field string
+	text  string
+}
+
+func (n mcpExprTextCompare) eval(row body) (*big.Rat, bool) {
+	v := row[n.field]
+	if isMCPNull(v) {
+		return nil, false
+	}
+	same := strings.TrimSpace(fmt.Sprint(v)) == n.text
+	return mcpExprTruth(same == n.equal), true
 }
 
 type mcpExprNegate struct{ inner mcpExprNode }
@@ -87,6 +138,84 @@ func (n mcpExprBinary) eval(row body) (*big.Rat, bool) {
 	return nil, false
 }
 
+// Truth values of comparisons and logic.
+var (
+	mcpExprTrue  = big.NewRat(1, 1)
+	mcpExprFalse = new(big.Rat)
+)
+
+// mcpExprTruth converts a boolean into the expression's numeric truth value.
+func mcpExprTruth(b bool) *big.Rat {
+	if b {
+		return mcpExprTrue
+	}
+	return mcpExprFalse
+}
+
+// mcpExprHolds reports whether a value is a non-null, non-zero truth value.
+func mcpExprHolds(v *big.Rat, ok bool) bool { return ok && v.Sign() != 0 }
+
+// mcpExprCompare compares two numbers exactly.
+type mcpExprCompare struct {
+	op          string
+	left, right mcpExprNode
+}
+
+func (n mcpExprCompare) eval(row body) (*big.Rat, bool) {
+	l, ok := n.left.eval(row)
+	if !ok {
+		return nil, false
+	}
+	r, ok := n.right.eval(row)
+	if !ok {
+		return nil, false
+	}
+	c := l.Cmp(r)
+	switch n.op {
+	case ">":
+		return mcpExprTruth(c > 0), true
+	case ">=":
+		return mcpExprTruth(c >= 0), true
+	case "<":
+		return mcpExprTruth(c < 0), true
+	case "<=":
+		return mcpExprTruth(c <= 0), true
+	case "==":
+		return mcpExprTruth(c == 0), true
+	case "!=":
+		return mcpExprTruth(c != 0), true
+	}
+	return nil, false
+}
+
+// mcpExprLogic is "and" / "or"; a null operand counts as false.
+type mcpExprLogic struct {
+	or          bool
+	left, right mcpExprNode
+}
+
+func (n mcpExprLogic) eval(row body) (*big.Rat, bool) {
+	l := mcpExprHolds(n.left.eval(row))
+	if n.or && l {
+		return mcpExprTrue, true
+	}
+	if !n.or && !l {
+		return mcpExprFalse, true
+	}
+	return mcpExprTruth(mcpExprHolds(n.right.eval(row))), true
+}
+
+// mcpExprNot negates a truth value; null stays null.
+type mcpExprNot struct{ inner mcpExprNode }
+
+func (n mcpExprNot) eval(row body) (*big.Rat, bool) {
+	v, ok := n.inner.eval(row)
+	if !ok {
+		return nil, false
+	}
+	return mcpExprTruth(v.Sign() == 0), true
+}
+
 // mcpExprCall evaluates one whitelisted function.
 type mcpExprCall struct {
 	name string
@@ -118,6 +247,49 @@ func (n mcpExprCall) eval(row body) (*big.Rat, bool) {
 			places = p.Num().Int64()
 		}
 		return roundRat(v, places), true
+	case "min", "max":
+		return extremeRat(n.name == "max", n.args, row)
+	case "range_min", "range_max":
+		from, ok := n.args[0].eval(row)
+		if !ok || !from.IsInt() {
+			return nil, false
+		}
+		to, ok := n.args[1].eval(row)
+		if !ok || !to.IsInt() {
+			return nil, false
+		}
+		values := n.args[2:]
+		i, j := from.Num().Int64(), to.Num().Int64()
+		// An empty or out-of-bounds range has no extreme value.
+		if i < 1 || j > int64(len(values)) || i > j {
+			return nil, false
+		}
+		return extremeRat(n.name == "range_max", values[i-1:j], row)
+	case "pick":
+		i, ok := n.args[0].eval(row)
+		if !ok || !i.IsInt() || i.Sign() <= 0 || i.Num().Int64() > int64(len(n.args)-1) {
+			return nil, false
+		}
+		return n.args[i.Num().Int64()].eval(row)
+	case "if":
+		if mcpExprHolds(n.args[0].eval(row)) {
+			return n.args[1].eval(row)
+		}
+		return n.args[2].eval(row)
+	case "pct", "growth":
+		a, ok := n.args[0].eval(row)
+		if !ok {
+			return nil, false
+		}
+		b, ok := n.args[1].eval(row)
+		if !ok || b.Sign() == 0 {
+			return nil, false
+		}
+		if n.name == "growth" {
+			a = new(big.Rat).Sub(a, b)
+		}
+		out := new(big.Rat).Quo(a, b)
+		return out.Mul(out, big.NewRat(100, 1)), true
 	case "days_between", "hours_between":
 		from, ok := mcpExprTime(row[n.fields[0]])
 		if !ok {
@@ -135,6 +307,22 @@ func (n mcpExprCall) eval(row body) (*big.Rat, bool) {
 		return big.NewRat(seconds, unit), true
 	}
 	return nil, false
+}
+
+// extremeRat returns the smallest (or largest) argument; any null argument
+// makes the result null, so a missing month never passes as "all ≥ 0".
+func extremeRat(largest bool, args []mcpExprNode, row body) (*big.Rat, bool) {
+	var best *big.Rat
+	for _, arg := range args {
+		v, ok := arg.eval(row)
+		if !ok {
+			return nil, false
+		}
+		if best == nil || (largest && v.Cmp(best) > 0) || (!largest && v.Cmp(best) < 0) {
+			best = v
+		}
+	}
+	return best, best != nil
 }
 
 // roundRat rounds half away from zero to the given number of decimal places.
@@ -206,7 +394,7 @@ func compileMCPExpr(expr string, resolve func(string) (string, bool)) (mcpExprNo
 		return nil, nil, fmt.Errorf("expr exceeds %d characters", mcpExprMaxLength)
 	}
 	p := &mcpExprParser{src: []rune(expr), resolve: resolve}
-	node, err := p.parseSum()
+	node, err := p.parseOr()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -219,10 +407,14 @@ func compileMCPExpr(expr string, resolve func(string) (string, bool)) (mcpExprNo
 
 // mcpExprParser is a recursive-descent parser over the expression grammar:
 //
+//	or      = and { "or" and }
+//	and     = not { "and" not }
+//	not     = "not" not | compare
+//	compare = sum [ (">" | ">=" | "<" | "<=" | "==" | "=" | "!=" | "<>") sum ]
 //	sum     = product { ("+" | "-") product }
 //	product = unary { ("*" | "/") unary }
 //	unary   = "-" unary | primary
-//	primary = number | "{" field "}" | name "(" args ")" | "(" sum ")"
+//	primary = number | "{" field "}" | name "(" args ")" | "(" or ")"
 type mcpExprParser struct {
 	src     []rune
 	pos     int
@@ -245,6 +437,120 @@ func (p *mcpExprParser) peek() rune {
 	return p.src[p.pos]
 }
 
+// keyword consumes the word w (and/or/not) when it stands alone at the
+// current position.
+func (p *mcpExprParser) keyword(w string) bool {
+	p.skipSpace()
+	end := p.pos + len(w)
+	if end > len(p.src) || !strings.EqualFold(string(p.src[p.pos:end]), w) {
+		return false
+	}
+	if end < len(p.src) && (unicode.IsLetter(p.src[end]) || unicode.IsDigit(p.src[end]) || p.src[end] == '_') {
+		return false
+	}
+	p.pos = end
+	return true
+}
+
+func (p *mcpExprParser) parseOr() (mcpExprNode, error) {
+	left, err := p.parseAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.keyword("or") {
+		right, err := p.parseAnd()
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectText(left, right); err != nil {
+			return nil, err
+		}
+		left = mcpExprLogic{or: true, left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *mcpExprParser) parseAnd() (mcpExprNode, error) {
+	left, err := p.parseNot()
+	if err != nil {
+		return nil, err
+	}
+	for p.keyword("and") {
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectText(left, right); err != nil {
+			return nil, err
+		}
+		left = mcpExprLogic{left: left, right: right}
+	}
+	return left, nil
+}
+
+func (p *mcpExprParser) parseNot() (mcpExprNode, error) {
+	if p.keyword("not") {
+		inner, err := p.parseNot()
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectText(inner); err != nil {
+			return nil, err
+		}
+		return mcpExprNot{inner: inner}, nil
+	}
+	return p.parseCompare()
+}
+
+// parseCompare reads one optional comparison; "=" and "<>" are accepted as
+// spellings of "==" and "!=".
+func (p *mcpExprParser) parseCompare() (mcpExprNode, error) {
+	left, err := p.parseSum()
+	if err != nil {
+		return nil, err
+	}
+	p.skipSpace()
+	rest := string(p.src[p.pos:min(p.pos+2, len(p.src))])
+	op := ""
+	switch {
+	case strings.HasPrefix(rest, ">="), strings.HasPrefix(rest, "<="), strings.HasPrefix(rest, "=="), strings.HasPrefix(rest, "!="), strings.HasPrefix(rest, "<>"):
+		op = rest[:2]
+	case strings.HasPrefix(rest, ">"), strings.HasPrefix(rest, "<"), strings.HasPrefix(rest, "="):
+		op = rest[:1]
+	default:
+		return left, nil
+	}
+	p.pos += len(op)
+	switch op {
+	case "=":
+		op = "=="
+	case "<>":
+		op = "!="
+	}
+	right, err := p.parseSum()
+	if err != nil {
+		return nil, err
+	}
+	// Text literals compare a field's text, by equality only.
+	ls, lIsText := left.(mcpExprString)
+	rs, rIsText := right.(mcpExprString)
+	if lIsText || rIsText {
+		if op != "==" && op != "!=" {
+			return nil, fmt.Errorf("text can only be compared with == or != (got %s)", op)
+		}
+		text, other := rs.text, left
+		if lIsText {
+			text, other = ls.text, right
+		}
+		field, ok := other.(mcpExprField)
+		if !ok {
+			return nil, fmt.Errorf("a quoted text can only be compared with a field, e.g. {分类} == \"值\"")
+		}
+		return mcpExprTextCompare{equal: op == "==", field: field.field, text: strings.TrimSpace(text)}, nil
+	}
+	return mcpExprCompare{op: op, left: left, right: right}, nil
+}
+
 func (p *mcpExprParser) parseSum() (mcpExprNode, error) {
 	left, err := p.parseProduct()
 	if err != nil {
@@ -258,6 +564,9 @@ func (p *mcpExprParser) parseSum() (mcpExprNode, error) {
 		p.pos++
 		right, err := p.parseProduct()
 		if err != nil {
+			return nil, err
+		}
+		if err := rejectText(left, right); err != nil {
 			return nil, err
 		}
 		left = mcpExprBinary{op: byte(c), left: left, right: right}
@@ -279,6 +588,9 @@ func (p *mcpExprParser) parseProduct() (mcpExprNode, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := rejectText(left, right); err != nil {
+			return nil, err
+		}
 		left = mcpExprBinary{op: byte(c), left: left, right: right}
 	}
 }
@@ -288,6 +600,9 @@ func (p *mcpExprParser) parseUnary() (mcpExprNode, error) {
 		p.pos++
 		inner, err := p.parseUnary()
 		if err != nil {
+			return nil, err
+		}
+		if err := rejectText(inner); err != nil {
 			return nil, err
 		}
 		return mcpExprNegate{inner: inner}, nil
@@ -307,7 +622,7 @@ func (p *mcpExprParser) parsePrimary() (mcpExprNode, error) {
 		return nil, fmt.Errorf("unexpected end of expr")
 	case c == '(':
 		p.pos++
-		inner, err := p.parseSum()
+		inner, err := p.parseOr()
 		if err != nil {
 			return nil, err
 		}
@@ -316,6 +631,19 @@ func (p *mcpExprParser) parsePrimary() (mcpExprNode, error) {
 		}
 		p.pos++
 		return inner, nil
+	case c == '"' || c == '\'' || c == '“' || c == '‘':
+		closing := map[rune]rune{'"': '"', '\'': '\'', '“': '”', '‘': '’'}[c]
+		p.pos++
+		start := p.pos
+		for p.pos < len(p.src) && p.src[p.pos] != closing {
+			p.pos++
+		}
+		if p.pos >= len(p.src) {
+			return nil, fmt.Errorf("unterminated text starting at position %d", start)
+		}
+		text := string(p.src[start:p.pos])
+		p.pos++
+		return mcpExprString{text: text}, nil
 	case c == '{':
 		field, err := p.parseFieldRef()
 		if err != nil {
@@ -332,7 +660,7 @@ func (p *mcpExprParser) parsePrimary() (mcpExprNode, error) {
 		if !ok {
 			return nil, fmt.Errorf("invalid number %q", text)
 		}
-		return mcpExprNumber{value: r}, nil
+		return mcpExprNumber{value: r, text: text}, nil
 	case unicode.IsLetter(c) || c == '_':
 		start := p.pos
 		for p.pos < len(p.src) && (unicode.IsLetter(p.src[p.pos]) || unicode.IsDigit(p.src[p.pos]) || p.src[p.pos] == '_') {
@@ -366,7 +694,7 @@ func (p *mcpExprParser) parseFieldRef() (string, error) {
 
 func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 	if p.peek() != '(' {
-		return nil, fmt.Errorf("unknown identifier %q (reference fields as {字段}, functions: round, abs, days_between, hours_between)", name)
+		return nil, fmt.Errorf("unknown identifier %q (reference fields as {字段}, functions: round, abs, pct, growth, min, max, range_min, range_max, if, days_between, hours_between; logic: and, or, not)", name)
 	}
 	p.pos++
 	switch name {
@@ -393,10 +721,10 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		}
 		p.pos++
 		return mcpExprCall{name: name, fields: fields}, nil
-	case "round", "abs":
+	case "round", "abs", "pct", "growth", "min", "max", "range_min", "range_max", "if", "pick":
 		var args []mcpExprNode
 		for {
-			arg, err := p.parseSum()
+			arg, err := p.parseOr()
 			if err != nil {
 				return nil, err
 			}
@@ -417,7 +745,22 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		if name == "round" && (len(args) < 1 || len(args) > 2) {
 			return nil, fmt.Errorf("round takes one or two arguments")
 		}
+		if (name == "pct" || name == "growth") && len(args) != 2 {
+			return nil, fmt.Errorf("%s takes exactly two arguments", name)
+		}
+		if (name == "range_min" || name == "range_max") && len(args) < 3 {
+			return nil, fmt.Errorf("%s takes a start, an end and at least one value", name)
+		}
+		if name == "pick" && len(args) < 2 {
+			return nil, fmt.Errorf("pick takes an index and at least one value")
+		}
+		if name == "if" && len(args) != 3 {
+			return nil, fmt.Errorf("if takes a condition and two values")
+		}
+		if err := rejectText(args...); err != nil {
+			return nil, err
+		}
 		return mcpExprCall{name: name, args: args}, nil
 	}
-	return nil, fmt.Errorf("unsupported function %q (allowed: round, abs, days_between, hours_between)", name)
+	return nil, fmt.Errorf("unsupported function %q (allowed: round, abs, pct, growth, min, max, range_min, range_max, pick, if, days_between, hours_between)", name)
 }

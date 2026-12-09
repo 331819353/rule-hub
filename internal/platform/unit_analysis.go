@@ -35,7 +35,9 @@ type unitAnalysisJob struct {
 	ids map[string]string
 	// missing names datasets left out of this unit, with the reason.
 	missing []string
-	meta    mcpSessionMeta
+	// params are the unit's parameter values in effect for this request.
+	params []unitParameter
+	meta   mcpSessionMeta
 }
 
 // add appends one dataset's authorized rows.
@@ -85,44 +87,64 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
 	handler := newRuleConfigMCPHandler(job)
-	token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, handler, mcpDefaultTokenTTL)
-	defer cleanup()
+	handler.numberMode = s.numberCheckMode()
 
-	reqBody := unifiedAgentRequest{
-		Skill:          mcpRuleConfigDomain,
-		MCPURL:         s.mcpEndpointURL(mcpRuleConfigDomain),
-		ExecutionToken: token,
-		Task: &unifiedAgentTask{
-			Title: job.title,
-			Mode:  cmp.Or(job.meta.Mode, "preview"),
-			Notes: job.missing,
-		},
-	}
-
-	var returned topicConclusionReport
-	var report *topicConclusionReport
-	err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
-		if accepted := handler.acceptedReport(); accepted != nil {
-			report = accepted
-			return nil
+	// runStage executes one agent session against a stage handler with its
+	// own scoped token. label names the stage in activity messages; notes go
+	// to the agent with the task.
+	runStage := func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
+		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, mcpDefaultTokenTTL)
+		defer cleanup()
+		if label != "" {
+			name, _ := ctx.Value(piDatasetLabelKey{}).(string)
+			ctx = context.WithValue(ctx, piDatasetLabelKey{}, strings.TrimSpace(name+" · "+label))
 		}
-		if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
-			r := returned
-			if r.Method == "" {
-				r.Method = "unit-analysis"
+		reqBody := unifiedAgentRequest{
+			Skill:          mcpRuleConfigDomain,
+			MCPURL:         s.mcpEndpointURL(mcpRuleConfigDomain),
+			ExecutionToken: token,
+			Task: &unifiedAgentTask{
+				Title: job.title,
+				Mode:  cmp.Or(job.meta.Mode, "preview"),
+				Notes: notes,
+			},
+		}
+		var returned topicConclusionReport
+		var report *topicConclusionReport
+		err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
+			// A group stage delivers its draft to the shared state only.
+			if stage.stage == unitStageGroup {
+				if stage.groupFinding(stage.group) != nil {
+					return nil
+				}
+				return invalidPiOutput()
 			}
-			report = &r
-			return nil
+			if accepted := stage.acceptedReport(); accepted != nil {
+				report = accepted
+				return nil
+			}
+			if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
+				r := returned
+				report = &r
+				return nil
+			}
+			return invalidPiOutput()
+		})
+		if err != nil {
+			return nil, err
 		}
-		return invalidPiOutput()
-	})
-	if err != nil {
-		return nil, err
+		if report != nil {
+			report.Method = "unit-analysis"
+		}
+		return report, nil
 	}
-	if report != nil {
-		report.Method = "unit-analysis"
+
+	// Units whose logic rules are too many for one session run as group
+	// stages plus a merge stage (see unit_context_paging.go).
+	if plans := handler.planUnitGroups(); len(plans) > 0 {
+		return s.runStagedUnitAnalysis(ctx, job, handler, plans, runStage)
 	}
-	return report, nil
+	return runStage(ctx, handler, "", job.missing)
 }
 
 type cachedUnitPreview struct {
@@ -197,6 +219,8 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		logic:        input.Drafts.Logic,
 		style:        input.Drafts.Style,
 		optimization: opt,
+		// A configuration preview reads datasets with parameter defaults.
+		params: resolveUnitParameters(cfg, rq.tenant.ParameterAssets, nil),
 		meta: mcpSessionMeta{
 			TenantID:   rq.tenant.ID,
 			Actor:      rq.account.user,

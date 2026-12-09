@@ -45,6 +45,9 @@ type topicConclusionEvidence struct {
 	SourceDataset  string `json:"sourceDataset,omitempty"`
 	SourceRows     []int  `json:"sourceRows,omitempty"`
 	SourceRowCount int    `json:"sourceRowCount,omitempty"`
+	// JoinedSources traces fields a join step brought in: source dataset id →
+	// its rows.
+	JoinedSources map[string][]int `json:"joinedSources,omitempty"`
 }
 
 // topicConclusionReport is a unit or topic conclusion: a title, laid-out
@@ -62,6 +65,9 @@ type topicConclusionReport struct {
 	// Verification is the platform's check of that processing against the
 	// logic rules (internal only, like ProcessedDatasets).
 	Verification *verificationReport `json:"verification,omitempty"`
+	// NumberCheck reconciles the conclusion's figures against the numbers the
+	// execution processed, queried or computed (internal only).
+	NumberCheck *numberCheckReport `json:"numberCheck,omitempty"`
 }
 
 type topicConclusionBlock struct {

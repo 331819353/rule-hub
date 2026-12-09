@@ -311,3 +311,47 @@ func TestPolisherAssertionsAreSanitizedNotFatal(t *testing.T) {
 		t.Fatal("sanitized result must validate")
 	}
 }
+
+// TestAssertionConditionsResolveParameters: an assertion may name the request
+// parameter ({param:code}) just like the processing it checks; it is resolved
+// before checking instead of being compared literally.
+func TestAssertionConditionsResolveParameters(t *testing.T) {
+	card := closedTicketCard()
+	card.Assertions = nil
+	job := verificationJob(card)
+	job.params = []unitParameter{{Code: "state", Name: "状态", Value: "clo"}}
+	h := newRuleConfigMCPHandler(job)
+	ctx := context.Background()
+	if r := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含参数指定的状态","conditions":[{"field":"状态","op":"eq","value":"{param:state}{ctx:后缀}"}]}]}`)); r.IsError {
+		t.Fatalf("declare_assertions failed: %+v", r.StructuredContent)
+	}
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}})
+	// {ctx:…} comes from the context the agent supplies with verification.
+	report := verify(t, h, `{"context":{"后缀":"sed"}}`)
+	rules := report["rules"].([]ruleVerification)
+	if rules[0].Assertions[0].Status != assertionPassed {
+		t.Fatalf("parameter in assertion not resolved: %v %+v", report["status"], rules[0].Assertions)
+	}
+	// The declared assertion itself keeps its reference for later runs.
+	if h.declared["L1"][0].Conditions[0].Value != "{param:state}{ctx:后缀}" {
+		t.Fatalf("declared assertion was mutated: %+v", h.declared["L1"])
+	}
+}
+
+// TestProcessCapCountsActiveSets: replaced result sets stop counting toward
+// the cap, so a correction with replaces always goes through.
+func TestProcessCapCountsActiveSets(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	step := []mcpProcessStep{{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}
+	for range mcpProcessMaxDatasets {
+		process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: step})
+	}
+	raw, _ := json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: step})
+	if r := h.call(context.Background(), "process_dataset", raw); !r.IsError {
+		t.Fatal("cap not enforced for a new result set")
+	}
+	raw, _ = json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: step, Replaces: "p3"})
+	if r := h.call(context.Background(), "process_dataset", raw); r.IsError {
+		t.Fatalf("correction blocked by the cap: %+v", r.StructuredContent)
+	}
+}

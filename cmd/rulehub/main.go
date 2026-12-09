@@ -83,6 +83,9 @@ func run() error {
 	if err := api.ConfigureAgentLimits(os.Getenv("RULEHUB_AGENT_REQUESTS_PER_MINUTE"), os.Getenv("RULEHUB_AGENT_MAX_CONCURRENT")); err != nil {
 		return err
 	}
+	if err := api.ConfigureNumberCheck(os.Getenv("RULEHUB_NUMBER_CHECK")); err != nil {
+		return err
+	}
 	api.ConfigureIAMAdministrator(os.Getenv("HAIER_IAM_ADMIN_ACCOUNT"))
 	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
 		return err

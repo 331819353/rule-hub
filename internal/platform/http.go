@@ -40,22 +40,24 @@ type Server struct {
 	publicHost                                 string
 	trustedProxies                             []netip.Prefix
 	agentRequestsPerMinute, agentMaxConcurrent int
-	store                                      store
-	source                                     SampleSource
-	tables                                     map[string]engine.Table
-	cursorKey                                  []byte
-	apiTester                                  *apiconnection.Tester
-	credentials                                connectionCredentials
-	rulePolisher                               *rulePolisher
-	piAgent                                    *piAgentClient
-	mcp                                        mcpRegistry
-	internalURL                                string
-	haierIAM                                   *haieriam.Client
-	iamAdmin                                   string
-	haierGrants                                haierSessions
-	sceneSearch                                *sceneSearch
-	dailyCache                                 *redis.Client
-	tokenLimiter                               authTokenLimiter
+	// numberCheck is the conclusion number check mode; empty means enforce.
+	numberCheck  string
+	store        store
+	source       SampleSource
+	tables       map[string]engine.Table
+	cursorKey    []byte
+	apiTester    *apiconnection.Tester
+	credentials  connectionCredentials
+	rulePolisher *rulePolisher
+	piAgent      *piAgentClient
+	mcp          mcpRegistry
+	internalURL  string
+	haierIAM     *haieriam.Client
+	iamAdmin     string
+	haierGrants  haierSessions
+	sceneSearch  *sceneSearch
+	dailyCache   *redis.Client
+	tokenLimiter authTokenLimiter
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
