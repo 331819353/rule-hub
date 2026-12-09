@@ -34,15 +34,17 @@ func parseSSEStream(t *testing.T, raw string) ([]parsedSSEEvent, int) {
 			}
 			continue
 		}
+		// Every public event is one data line naming itself in data.event.
 		var ev parsedSSEEvent
 		for _, line := range strings.Split(chunk, "\n") {
 			if strings.HasPrefix(line, "event:") {
-				ev.Event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				t.Fatalf("public SSE events must not use an event: line: %q", chunk)
 			} else if strings.HasPrefix(line, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 				if err := json.Unmarshal([]byte(payload), &ev.Data); err != nil {
 					t.Fatalf("invalid SSE data JSON %q: %v", payload, err)
 				}
+				ev.Event, _ = ev.Data["event"].(string)
 			}
 		}
 		if ev.Event != "" {
@@ -122,25 +124,22 @@ func TestConclusionSSEStreamEventsHeartbeatAndNoLeakage(t *testing.T) {
 	if heartbeats < 1 {
 		t.Fatalf("expected at least 1 keep-alive heartbeat, got %d (raw=%q)", heartbeats, raw)
 	}
-	if len(events) != 4 {
-		t.Fatalf("expected 4 events (title, 2 sections, done), got %d: %+v", len(events), events)
+	wantAnswer := "<h3>华东区域经营结论</h3>" +
+		"<section><h4>核心结论</h4><p>整体达成率达 104.2%，超出目标。</p></section>" +
+		"<section><h4>分渠道表现</h4><table><thead><tr><th>渠道</th><th>实际收入</th><th>达成率</th></tr></thead>" +
+		"<tbody><tr><td>直营</td><td>1200</td><td>105%</td></tr><tr><td>分销</td><td>800</td><td>103%</td></tr></tbody></table></section>"
+	if len(events) != 1 || events[0].Event != "message" || events[0].Data["answer"] != wantAnswer || len(events[0].Data) != 2 {
+		t.Fatalf("expected exactly one message event with the full answer, got %+v", events)
 	}
-	if events[0].Event != "conclusion" || events[0].Data["type"] != "title" || events[0].Data["title"] != "华东区域经营结论" {
-		t.Fatalf("unexpected title event: %+v", events[0])
-	}
-	if events[1].Event != "conclusion" || events[1].Data["type"] != "section" || events[1].Data["index"] != float64(0) ||
-		events[1].Data["heading"] != "核心结论" || events[1].Data["layout"] != "paragraphs" {
-		t.Fatalf("unexpected first section event: %+v", events[1])
-	}
-	if events[2].Event != "conclusion" || events[2].Data["type"] != "section" || events[2].Data["index"] != float64(1) ||
-		events[2].Data["heading"] != "分渠道表现" || events[2].Data["layout"] != "table" {
-		t.Fatalf("unexpected second section event: %+v", events[2])
-	}
-	if _, hasItems := events[2].Data["items"]; hasItems {
-		t.Fatalf("table section event must not include items key: %+v", events[2].Data)
-	}
-	if events[3].Event != "done" || events[3].Data["done"] != true {
-		t.Fatalf("unexpected done event: %+v", events[3])
+}
+
+func TestConclusionAnswerHTMLKeepsLineBreaksAndBullets(t *testing.T) {
+	got := conclusionAnswerHTML(conclusionPayload{Title: "结论", Sections: []topicConclusionBlock{
+		{Heading: "建议", Layout: "bullets", Items: []string{"补货\n促销", "<span class=\"warning\">复盘</span>"}},
+	}})
+	want := `<h3>结论</h3><section><h4>建议</h4><ul><li>补货<br>促销</li><li><span class="warning">复盘</span></li></ul></section>`
+	if got != want {
+		t.Fatalf("conclusionAnswerHTML = %q, want %q", got, want)
 	}
 }
 
@@ -151,11 +150,8 @@ func TestConclusionSSEStreamRuntimeError(t *testing.T) {
 	sse.finishError(issue(503, "PI_UNAVAILABLE", "模型服务暂时不可用", ""))
 
 	events, _ := parseSSEStream(t, rec.Body.String())
-	if len(events) != 1 {
-		t.Fatalf("expected exactly 1 error event, got %d: %+v", len(events), events)
-	}
-	if events[0].Event != "error" || events[0].Data["code"] != "PI_UNAVAILABLE" || events[0].Data["message"] != "模型服务暂时不可用" {
-		t.Fatalf("unexpected error event: %+v", events[0])
+	if len(events) != 1 || events[0].Event != "message" || events[0].Data["answer"] != "<p>模型服务暂时不可用，请稍后重试。</p>" {
+		t.Fatalf("runtime errors must arrive as one message event, got %+v", events)
 	}
 }
 
@@ -284,7 +280,7 @@ func TestOpenAPIAndTopicAPIDocumentDescribeSSEConclusionOnly(t *testing.T) {
 	}
 	docJSON, _ := json.Marshal(doc.Operations[0])
 	docText := string(docJSON)
-	if !strings.Contains(docText, "text/event-stream") || !strings.Contains(docText, "event: conclusion") || !strings.Contains(docText, "event: done") {
+	if !strings.Contains(docText, "text/event-stream") || !strings.Contains(docText, "message") || !strings.Contains(docText, "answer") || strings.Contains(docText, "message_end") {
 		t.Fatalf("API document must describe SSE conclusion events: %s", docText)
 	}
 	for _, legacy := range []string{"sourceRowCount", "unitConclusion", "failedDatasets", "partialDatasets", "topicConclusionStatus"} {
@@ -334,8 +330,8 @@ func TestOpenAPIAndTopicAPIDocumentDescribeSSEConclusionOnly(t *testing.T) {
 }
 
 // TestConclusionSSEStreamRelayIsVerbatimAndTerminal checks that relayed Pi
-// events reach the caller byte for byte (no HTML cleaning) and that a relayed
-// done closes the stream so the platform's own final events are suppressed.
+// message events reach the caller byte for byte (no HTML cleaning), that
+// status and message_end stay internal, and that message_end closes the stream so the platform's own final events are suppressed.
 func TestConclusionSSEStreamRelayIsVerbatimAndTerminal(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sse := newConclusionSSEStream(rec)
@@ -343,28 +339,43 @@ func TestConclusionSSEStreamRelayIsVerbatimAndTerminal(t *testing.T) {
 	if sse.Relayed() {
 		t.Fatal("fresh stream must not report relayed events")
 	}
+	// Progress is accepted but never written: only message events are public.
 	if err := sse.SendStatus(conclusionStatus{Stage: "loading_data", Message: "正在准备分析数据…"}); err != nil {
 		t.Fatal(err)
 	}
-	delta := []byte("event: delta\ndata: {\"type\":\"title\",\"delta\":\"<script>x</script>华东\"}\n\n")
-	done := []byte("event: done\ndata: {\"done\":true}\n\n")
-	if err := sse.RelayEvent("delta", delta); err != nil {
+	delta := []byte("data: {\"event\":\"message\",\"answer\":\"<h3><script>x</script>华东\"}\n\n")
+	done := []byte("data: {\"event\":\"message_end\",\"answer\":\"\",\"conclusion\":{\"title\":\"华东\",\"sections\":[]}}\n\n")
+	if err := sse.RelayEvent("message", delta); err != nil {
 		t.Fatal(err)
 	}
 	if !sse.Relayed() {
 		t.Fatal("stream must report relayed events")
 	}
-	if err := sse.RelayEvent("done", done); err != nil {
+	if err := sse.RelayEvent("message_end", done); err != nil {
 		t.Fatal(err)
 	}
 	_ = sse.finishConclusion(conclusionPayload{Title: "平台结论"})
 	sse.finishError(errors.New("late"))
 
 	out := rec.Body.String()
-	if !strings.Contains(out, string(delta)) || !strings.HasSuffix(out, string(done)) {
-		t.Fatalf("relayed events must be written verbatim and last, got %q", out)
+	if out != string(delta) {
+		t.Fatalf("only the relayed message must reach the caller (verbatim), got %q", out)
 	}
-	if strings.Contains(out, "平台结论") || strings.Contains(out, "event: error") {
-		t.Fatalf("platform events after a relayed done must be suppressed, got %q", out)
+}
+
+// TestConclusionSSEStreamRelayedErrorBecomesMessage checks that a Pi runtime
+// error reaches the caller as a message (the only public event type).
+func TestConclusionSSEStreamRelayedErrorBecomesMessage(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sse := newConclusionSSEStream(rec)
+	sse.start(5 * time.Second)
+	block := []byte("data: {\"event\":\"error\",\"code\":\"PI_TIMEOUT\",\"message\":\"分析结果<暂未>生成\"}\n\n")
+	if err := sse.RelayEvent("error", block); err != nil {
+		t.Fatal(err)
+	}
+	sse.finishError(errors.New("late"))
+	events, _ := parseSSEStream(t, rec.Body.String())
+	if len(events) != 1 || events[0].Event != "message" || events[0].Data["answer"] != "<p>分析结果&lt;暂未&gt;生成，请稍后重试。</p>" {
+		t.Fatalf("unexpected events: %+v", events)
 	}
 }

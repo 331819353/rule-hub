@@ -16,7 +16,7 @@
 | GET | `/api/v1/topics` | 发现当前凭据获授权的分析主题及结论服务版本 |
 | GET | `/api/v1/topics/{topicCode}/openapi.json` | 获取主题结论接口的 OpenAPI 3.1 契约 |
 | GET | `/api/v1/topics/{topicCode}/conclusions/parameters` | 获取结论接口参数定义 |
-| POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 流式仅输出结论（`event: conclusion` + `event: done`）；传 `Prefer: respond-async` 异步提交返回 `202` |
+| POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 逐 token 流式输出结论 HTML（只推送 `{"event":"message","answer":...}`，连接关闭即结束）；传 `Prefer: respond-async` 异步提交返回 `202` |
 | GET | `/api/v1/topics/{topicCode}/jobs/{jobId}` | 查询异步结论任务状态 |
 | GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
 
@@ -49,7 +49,7 @@ GET /api/v1/examples/orders?category=a,b,c&region=east,west&status=open&minAmoun
 | 调用方 | 路径前缀 | 认证与成功响应 |
 | --- | --- | --- |
 | React 管理台 | `/api/v1/admin`（租户/工作区业务使用 `/api/v1/admin/records/{scope}` 或 `/api/v1/admin/tenants/{tenantId}`） | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`；流式润色与结论预览支持 `Accept: application/x-ndjson` |
-| 外部结论调用方 | `/api/v1/auth/token`、`/api/v1/topics` | 先以长期 `username` + `password` 调 `POST /api/v1/auth/token` 换取短时票据 `rht_...`，再带 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics`。流式结论默认返回 `200 text/event-stream`（`event: conclusion` + `event: done`），仅输出结论正文；异步提交返回 `202` JSON；流开始前校验错误返回标准 JSON 错误 |
+| 外部结论调用方 | `/api/v1/auth/token`、`/api/v1/topics` | 先以长期 `username` + `password` 调 `POST /api/v1/auth/token` 换取短时票据 `rht_...`，再带 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics`。流式结论默认返回 `200 text/event-stream`（只推送 `message` 增量），仅输出结论正文；异步提交返回 `202` JSON；流开始前校验错误返回标准 JSON 错误 |
 | Go ↔ 全局统一 Pi Agent | Pi：`POST /internal/v1/agent/run`<br>Go MCP：`POST /internal/v1/mcp/rule-config`、`POST /internal/v1/mcp/analysis-topic` | Go 调 Pi 使用 `Authorization: Bearer <RULEHUB_PI_TOKEN>`（JSON 或 NDJSON）；Pi 调 Go MCP 使用任务级短时 `Authorization: Bearer <executionToken>`（JSON-RPC 2.0 over HTTP） |
 
 JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
@@ -502,7 +502,7 @@ X-CSRF-Token: <session-token>
     - 过程事件：`{"type":"data","data":{"stage":"planning|executing|validating|repairing|reviewing|retrying","message":"...","modelAttempt":1}}`
     - 完成事件：`{"type":"complete","data":{...canonical conclusion...}}`
     - 错误事件：`{"type":"error","status":502,"error":"model_run_failed","reason":"timeout|turn_limit|model_stopped|incomplete|validation_limit"}`
-  - `Accept: text/event-stream`（对外结论接口专用）：Pi 直接输出对外 SSE 结论契约（`status` → `delta`/`reset` → `conclusion` → `done`，失败时 `error {code,message}`），Go 不做清洗、合并或重编码，按事件块原样转发给调用方，仅从 `conclusion` 事件还原结论用于执行记录。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
+  - `Accept: text/event-stream`（对外结论接口专用）：Pi 输出单行 `data:` JSON 事件：`message`（HTML 增量）、结束时的 `message_end`（含 `conclusion` 结构化结论，供 Go 记录执行）与失败时的 `error {code,message}`。Go 只把 `message` 原样转发给调用方（不清洗、不合并），`message_end` 不对外输出，`error` 转为一条含错误提示的 `message`。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
 - 统一错误码：`unauthorized`、`invalid_input`、`model_not_configured`、`model_provider_rejected`、`model_output_invalid`、`model_run_failed`。
 
 ### 2. Go 双域 MCP Server（JSON-RPC 2.0 over HTTP）
@@ -578,62 +578,30 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 #### SSE 结论事件格式（`text/event-stream`）
 
-前置数据准备与模块分析期间服务端按需发送 SSE 注释心跳 `: keep-alive\n\n` 与脱敏进度提示 `event: status`（仅包含阶段标识 `stage`、中文提示 `message` 及可选 `completed`/`total`，绝不泄露表名、原始明细、SQL 或内部 Agent 思考）；进入最终结论撰写后，Pi Agent 输出的 `event: status`（`writing`）、`event: delta`、`event: reset`（模型重新提交时通知调用方清空重绘）、`event: conclusion`、`event: done` 与运行时 `event: error` 由平台**原样直通**给调用方，平台不对增量做 HTML 清洗或合并，也不在结论送出前复查权限（复查改在送出后进行，失败时仅不记录执行）。增量中的行内 HTML 未经清洗，调用方渲染前须自行按白名单处理（可能包含 `<br>` 换行与 `<p>`/`<h4>`/`<li>` 等版式标签，建议按独立行渲染）。完整事件示例：
+流中**只有一种事件** `message`，每个事件是单行 `data:` JSON：`{"event":"message","answer":"HTML 增量"}`，不使用 SSE 的 `event:` 行（`EventSource` 的 `onmessage` 即可收到）。
+
+- **逐 token 推送**：进入结论撰写后，模型每输出一小段文字（通常 1–3 个字）即推送一条 `message`，平台立即转发、不合并。按到达顺序拼接全部 `answer` 即得完整结论 HTML。
+- **结束**：最后一条 `message` 补齐闭合标签，随后服务端正常关闭连接，连接关闭即表示结束。
+- **不推送进度**：前置数据准备与模块分析期间不推送事件，只发送 SSE 注释心跳 `: keep-alive\n\n`（不是事件，可忽略）防止代理超时。
+- **运行时错误**：流开始后如发生错误，以一条 `message` 推送错误提示（如 `<p>分析结果暂未生成，请稍后重试。</p>`）后关闭连接；流开始前的校验错误仍返回标准 JSON 错误。
+- **模型重新生成**：若模型在撰写中途重新提交结论，平台暂停逐字推送，待新结论完成后只补发尚未送出的部分；若新结论与已送出内容不连续，则补发完整结论（此时已拼接的内容会包含旧草稿，概率很低）。
+
+`answer` 的 HTML 结构固定为：`<h3>` 标题；每个板块一个 `<section>`，内含 `<h4>` 板块标题，以及 `<p>` 段落、`<ul><li>` 要点或 `<table><thead><tr><th>…</th></tr></thead><tbody><tr><td>…</td></tr></tbody></table>` 表格；正文换行转为 `<br>`。标签在对应文字开始时打开、切换到下一字段时闭合，拼接过程中尾部可能有尚未闭合的标签（浏览器可直接容错渲染）。正文中模型书写的行内 HTML（`<span class="badge critical">` 等）未经清洗，调用方渲染前须自行按白名单处理。完整事件示例：
 
 ```text
-event: status
-data: {"stage":"loading_data","message":"正在准备分析数据…"}
-
-event: status
-data: {"stage":"analyzing_units","message":"正在并发分析 4 个业务模块…","completed":0,"total":4}
-
-event: status
-data: {"stage":"analyzing_units","message":"已完成 1/4 个业务模块分析","completed":1,"total":4}
-
 : keep-alive
 
-event: status
-data: {"stage":"synthesizing","message":"各模块分析已完成，正在综合汇总最终结论…"}
+data: {"event":"message","answer":"<h3>库存风险"}
 
-event: status
-data: {"stage":"writing","message":"正在撰写最终结论…"}
+data: {"event":"message","answer":"结论"}
 
-event: delta
-data: {"type":"title","delta":"库存风险"}
+data: {"event":"message","answer":"</h3><section><h4>总体概况"}
 
-event: delta
-data: {"type":"title","delta":"结论"}
+data: {"event":"message","answer":"</h4><p>本周东区有效工单共 3 笔，"}
 
-event: delta
-data: {"type":"section_heading","index":0,"delta":"总体概况"}
+data: {"event":"message","answer":"其中 P1 紧急工单 1 笔。"}
 
-event: delta
-data: {"type":"section_layout","index":0,"layout":"paragraphs"}
-
-event: delta
-data: {"type":"section_item","index":0,"itemIndex":0,"delta":"本周东区有效工单共 3 笔，"}
-
-event: delta
-data: {"type":"section_item","index":0,"itemIndex":0,"delta":"其中 P1 紧急工单 1 笔。"}
-
-event: conclusion
-data: {"type":"title","title":"库存风险结论"}
-
-event: conclusion
-data: {"type":"section","index":0,"heading":"总体概况","layout":"paragraphs","items":["本周东区有效工单共 3 笔，其中 P1 紧急工单 1 笔。"]}
-
-event: conclusion
-data: {"type":"section","index":1,"heading":"明细汇总","layout":"table","columns":["指标","数值"],"rows":[["风险SKU","3"]]}
-
-event: done
-data: {"done":true}
-```
-
-若在 SSE 响应头已刷出后发生运行时错误，服务端推送：
-
-```text
-event: error
-data: {"code":"ANALYSIS_FAILED","message":"..."}
+data: {"event":"message","answer":"</p></section>"}
 ```
 
 命令行两步调用示例（先换票，再流式查询；多值列表参数使用逗号分隔 `a,b,c`）：
@@ -656,7 +624,7 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 
 ### Python SDK 与只读 MCP 适配器
 
-仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，传入长期 `username`/`password` 后自动调用 `POST /api/v1/auth/token` 换票并缓存，临近过期或收到 `401` 时自动重新换票重试（也支持直接传入已换取的 `access_token`），自动消费 `text/event-stream` SSE 响应并重组为纯净结论 `{"title", "sections"}`：
+仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，传入长期 `username`/`password` 后自动调用 `POST /api/v1/auth/token` 换票并缓存，临近过期或收到 `401` 时自动重新换票重试（也支持直接传入已换取的 `access_token`），自动消费 `text/event-stream` SSE 响应并拼接为结论 HTML `{"answer": "..."}`：
 
 ```python
 import os
@@ -671,11 +639,11 @@ topic = client.topic("inventory")
 try:
     contract = topic.openapi("conclusions")
     definitions = topic.parameters("conclusions")
-    # 消费 SSE 流并重组为 {"title": "...", "sections": [...]}
+    # 消费 SSE 流并拼接为 {"answer": "<h3>…</h3><section>…</section>"}
     conclusion = topic.conclusions(params={"categories": "冰箱,空调"})
-    # 或逐条消费 SSE 事件：(event_name, data)
-    for event_name, data in topic.stream_conclusions(params={"categories": "冰箱,空调"}):
-        print(event_name, data)
+    # 逐 token 获取结论 HTML 片段，按序拼接即可
+    for fragment in topic.stream_answer(params={"categories": "冰箱,空调"}):
+        print(fragment, end="", flush=True)
 except RuleHubError as exc:
     print(exc.status, exc.code, exc.request_id)
 ```

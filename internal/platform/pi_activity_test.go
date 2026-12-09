@@ -148,7 +148,7 @@ func (r *recordingRelay) RelayEvent(event string, block []byte) error {
 func (r *recordingRelay) Relayed() bool { return len(r.events) > 0 }
 
 // External SSE conclusions: Pi's SSE events are forwarded verbatim before Pi
-// finishes, and the delivered conclusion is rebuilt from the relayed events.
+// finishes, and the delivered conclusion is read from the relayed message_end.
 func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 	firstDelivered := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -156,13 +156,12 @@ func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 			t.Errorf("expected Accept=%q, got %q", sseContentType, r.Header.Get("Accept"))
 		}
 		w.Header().Set("Content-Type", sseContentType+"; charset=utf-8")
-		_, _ = io.WriteString(w, "event: delta\ndata: {\"type\":\"title\",\"delta\":\"<b>华东</b>\"}\n\n")
+		_, _ = io.WriteString(w, "data: {\"event\":\"message\",\"answer\":\"<h3><b>华东</b>\"}\n\n")
 		_ = http.NewResponseController(w).Flush()
 		select {
 		case <-firstDelivered:
-			_, _ = io.WriteString(w, "event: conclusion\ndata: {\"type\":\"title\",\"title\":\"华东结论\"}\n\n")
-			_, _ = io.WriteString(w, "event: conclusion\ndata: {\"type\":\"section\",\"index\":0,\"heading\":\"概览\",\"layout\":\"bullets\",\"items\":[\"增长\"]}\n\n")
-			_, _ = io.WriteString(w, "event: done\ndata: {\"done\":true}\n\n")
+			_, _ = io.WriteString(w, "data: {\"event\":\"message\",\"answer\":\"结论</h3>\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"event\":\"message_end\",\"answer\":\"<h3>华东结论</h3>\",\"conclusion\":{\"title\":\"华东结论\",\"sections\":[{\"heading\":\"概览\",\"layout\":\"bullets\",\"items\":[\"增长\"]}]}}\n\n")
 		case <-r.Context().Done():
 		}
 	}))
@@ -175,8 +174,8 @@ func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 	if err := client.runSkill(ctx, unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result); err != nil {
 		t.Fatalf("runSkill failed: %v", err)
 	}
-	if !slices.Equal(relay.events, []string{"delta", "conclusion", "conclusion", "done"}) ||
-		relay.blocks[0] != "event: delta\ndata: {\"type\":\"title\",\"delta\":\"<b>华东</b>\"}\n\n" {
+	if !slices.Equal(relay.events, []string{"message", "message", "message_end"}) ||
+		relay.blocks[0] != "data: {\"event\":\"message\",\"answer\":\"<h3><b>华东</b>\"}\n\n" {
 		t.Fatalf("unexpected relay: %v %q", relay.events, relay.blocks)
 	}
 	if result.Title != "华东结论" || len(result.Sections) != 1 || result.Sections[0].Items[0] != "增长" {
@@ -184,13 +183,14 @@ func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 	}
 }
 
-// A relayed Pi error ends the run without a platform retry.
+// A relayed Pi error ends the run without a platform retry; the caller sees it
+// as a message (see TestConclusionSSEStreamRelayedErrorBecomesMessage).
 func TestPiConclusionSSERelayedErrorIsNotRetried(t *testing.T) {
 	calls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.Header().Set("Content-Type", sseContentType)
-		_, _ = io.WriteString(w, "event: error\ndata: {\"code\":\"PI_RUN_FAILED\",\"message\":\"分析结果暂未生成\"}\n\n")
+		_, _ = io.WriteString(w, "data: {\"event\":\"error\",\"code\":\"PI_RUN_FAILED\",\"message\":\"分析结果暂未生成\"}\n\n")
 	}))
 	defer upstream.Close()
 

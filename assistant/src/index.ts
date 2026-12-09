@@ -13,6 +13,7 @@ import {
   type AgentTaskInput,
   type WorkflowActivity,
 } from './agent-runner.js'
+import { ConclusionHtmlStream, conclusionAnswerHtml } from './conclusion-html-stream.js'
 import { McpError, validateMcpUrl } from './mcp-client.js'
 import { isSkillName, type SkillName } from './skills.js'
 
@@ -118,16 +119,17 @@ function writeNdjsonFrame(response: ServerResponse, frame: object) {
 }
 
 /**
- * Writes one SSE event in the public conclusion API format. Go relays these
- * blocks verbatim to the external caller, so the event names and payloads here
- * are the published contract (status/delta/reset/conclusion/done/error).
+ * Writes one SSE event as a single `data:` line carrying
+ * `{"event": name, ...fields}`. Go forwards only `message` events to the
+ * external caller (the public contract); `message_end` (the structured
+ * conclusion Go records) and `error` are internal to the Pi → Go stream.
  */
-function writeSseEvent(response: ServerResponse, event: string, data: unknown) {
+function writeSseEvent(response: ServerResponse, event: string, data: Record<string, unknown> = {}) {
   if (response.destroyed) return
   if (!response.headersSent) {
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' })
   }
-  response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  response.write(`data: ${JSON.stringify({ event, ...data })}\n\n`)
 }
 
 type ConclusionBlock = { heading: string; layout: string; items?: string[]; columns?: string[]; rows?: string[][] }
@@ -152,14 +154,26 @@ export function publicConclusion(report: Record<string, unknown>): { title: stri
   return { title: typeof report.title === 'string' ? report.title : '', sections }
 }
 
-/** Emits the final conclusion as title/section events followed by done. */
-function finishSseConclusion(response: ServerResponse, report: Record<string, unknown>) {
+/**
+ * Returns what the full HTML answer still lacks beyond the streamed text:
+ * normally just the closing tags; after a model resubmission (when live
+ * streaming was paused) the rest of the new answer. If the new answer does
+ * not continue the streamed text, the whole answer is returned.
+ */
+export function remainingAnswer(sent: string, full: string): string {
+  return full.startsWith(sent) ? full.slice(sent.length) : full
+}
+
+/**
+ * Completes the caller's answer with one last `message` (the caller only sees
+ * message events), then hands Go the structured conclusion via message_end.
+ */
+function finishSseConclusion(response: ServerResponse, report: Record<string, unknown>, sent: string) {
   const conclusion = publicConclusion(report)
-  writeSseEvent(response, 'conclusion', { type: 'title', title: conclusion.title })
-  conclusion.sections.forEach((section, index) => {
-    writeSseEvent(response, 'conclusion', { type: 'section', index, ...section })
-  })
-  writeSseEvent(response, 'done', { done: true })
+  const answer = conclusionAnswerHtml(conclusion)
+  const rest = remainingAnswer(sent, answer)
+  if (rest) writeSseEvent(response, 'message', { answer: rest })
+  writeSseEvent(response, 'message_end', { answer, conclusion })
   response.end()
 }
 
@@ -346,7 +360,12 @@ export function createPiServer(options: PiServerOptions): Server {
     // NDJSON: the editor preview activity log. Plain JSON otherwise.
     const streamSse = acceptsSse(request.headers.accept)
     const streamActivity = !streamSse && acceptsNdjson(request.headers.accept)
-    let writingAnnounced = false
+    // Converts structured conclusion deltas into HTML answer fragments. The
+    // public stream cannot retract text, so after a model resubmission live
+    // fragments pause and the final message sends only what is still missing.
+    const answerStream = new ConclusionHtmlStream()
+    let sentAnswer = ''
+    let streamPaused = false
 
     try {
       const result = await runUnifiedAgent({
@@ -365,18 +384,16 @@ export function createPiServer(options: PiServerOptions): Server {
           : undefined,
         onConclusionDelta: streamSse
           ? delta => {
-              if (!writingAnnounced) {
-                writingAnnounced = true
-                writeSseEvent(response, 'status', { stage: 'writing', message: '正在撰写最终结论…' })
-              }
-              writeSseEvent(response, 'delta', delta)
+              if (streamPaused) return
+              const answer = answerStream.push(delta)
+              if (!answer) return
+              sentAnswer += answer
+              writeSseEvent(response, 'message', { answer })
             }
           : undefined,
         onConclusionReset: streamSse
-          ? reason => {
-              writingAnnounced = false
-              writeSseEvent(response, 'reset', { reason })
-              writeSseEvent(response, 'status', { stage: 'retrying', message: '结论正在重新生成…' })
+          ? () => {
+              streamPaused = true
             }
           : undefined,
         streamFn: (_model, context, streamOptions) => streamSimple(activeModel, context, {
@@ -390,7 +407,7 @@ export function createPiServer(options: PiServerOptions): Server {
           fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
         }),
       })
-      if (streamSse) finishSseConclusion(response, result)
+      if (streamSse) finishSseConclusion(response, result, sentAnswer)
       else finishAgentRun(response, 200, result)
     } catch (error) {
       if (response.destroyed) return

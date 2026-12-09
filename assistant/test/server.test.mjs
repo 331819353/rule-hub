@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { publicConclusion, publicRunError } from '../dist/index.js'
+import { publicConclusion, publicRunError, remainingAnswer } from '../dist/index.js'
 
 const host = '127.0.0.1'
 const piToken = 'unified-pi-test-token'
@@ -510,30 +510,30 @@ test('POST /internal/v1/agent/run streams the public SSE conclusion contract wit
   assert.ok(raw.endsWith('\n\n'), 'every SSE event block ends with a blank line')
   const events = raw.trim().split('\n\n').map(block => {
     const lines = block.split('\n')
-    const event = lines.find(line => line.startsWith('event: ')).slice(7)
-    const data = JSON.parse(lines.find(line => line.startsWith('data: ')).slice(6))
-    return { event, data }
+    assert.equal(lines.some(line => line.startsWith('event:')), false, 'events carry their name in data.event only')
+    assert.equal(lines.length, 1, 'each event is a single data line')
+    return JSON.parse(lines[0].slice('data: '.length))
   })
-  assert.equal(events.filter(e => e.event === 'data' || e.data?.stage === 'executing').length, 0, 'no internal activity leaks into the public stream')
-  assert.deepEqual(events[0], { event: 'status', data: { stage: 'writing', message: '正在撰写最终结论…' } })
+  // Pi → Go stream: only message events plus a final message_end for Go's records.
+  assert.deepEqual([...new Set(events.map(e => e.event))], ['message', 'message_end'])
+  const expectedAnswer = `<h3>${canonicalTopic.title}</h3><section><h4>核心判断</h4><p>收入增长 12%。</p></section>`
+  const fragments = events.filter(e => e.event === 'message').map(e => e.answer)
+  assert.ok(fragments.length > 3, 'expected multiple incremental message events')
+  // The rejected first submission streamed a draft; live fragments then pause
+  // and the final message carries the new answer, since text cannot be retracted.
+  assert.ok(fragments[0].startsWith('<h3>草稿'), 'first submission streams live')
+  assert.equal(fragments.at(-1), expectedAnswer)
+  assert.deepEqual(events.at(-1), {
+    event: 'message_end',
+    answer: expectedAnswer,
+    conclusion: { title: canonicalTopic.title, sections: [{ heading: '核心判断', layout: 'paragraphs', items: ['收入增长 12%。'] }] },
+  })
+})
 
-  const resetIndex = events.findIndex(e => e.event === 'reset')
-  assert.ok(resetIndex > 0, 'expected reset event after rejected submission deltas')
-  assert.equal(events[resetIndex].data.reason, 'retry')
-
-  const postResetDeltas = events.slice(resetIndex + 1).filter(e => e.event === 'delta').map(e => e.data)
-  assert.ok(postResetDeltas.length > 3, 'expected multiple incremental delta events')
-  const titleText = postResetDeltas.filter(d => d.type === 'title').map(d => d.delta).join('')
-  const itemText = postResetDeltas.filter(d => d.type === 'section_item' && d.index === 0 && d.itemIndex === 0).map(d => d.delta).join('')
-  assert.equal(titleText, canonicalTopic.title)
-  assert.equal(itemText, '收入增长 12%。')
-
-  const tail = events.slice(-3)
-  assert.deepEqual(tail, [
-    { event: 'conclusion', data: { type: 'title', title: canonicalTopic.title } },
-    { event: 'conclusion', data: { type: 'section', index: 0, heading: '核心判断', layout: 'paragraphs', items: ['收入增长 12%。'] } },
-    { event: 'done', data: { done: true } },
-  ])
+test('remainingAnswer sends only the unsent tail of a continued answer', () => {
+  assert.equal(remainingAnswer('<h3>标题</h3><section><h4>A', '<h3>标题</h3><section><h4>A</h4></section>'), '</h4></section>')
+  assert.equal(remainingAnswer('<h3>草稿', '<h3>正式</h3>'), '<h3>正式</h3>')
+  assert.equal(remainingAnswer('', '<h3>正式</h3>'), '<h3>正式</h3>')
 })
 
 test('publicConclusion and publicRunError keep the published SSE payload shapes', () => {

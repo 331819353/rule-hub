@@ -24,7 +24,7 @@ client = RuleHub(
     max_response_bytes=256 * 1024,
 )
 server = MCPServer("rule-hub", instructions="Discover topics first and pass the advertised conclusions service version. "
-                   "Conclusions are streamed via SSE and returned as clean {title, sections} JSON. "
+                   "Conclusions are streamed via SSE and returned as {answer} with the complete HTML conclusion. "
                    "Each response is limited to 256 KiB. Narrow the request if it exceeds that size.", log_level="WARNING")
 readonly = ToolAnnotations(read_only_hint=True)
 
@@ -56,7 +56,7 @@ def get_contract(topic_code: Code, output: Output, service_version: Version) -> 
 @read_tool
 def query_output(topic_code: Code, output: Output, service_version: Version,
                  params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None) -> dict[str, Any]:
-    """Read structured conclusions (title and sections) streamed via SSE for the supplied search parameters."""
+    """Read the HTML conclusion ({answer}) streamed via SSE for the supplied search parameters."""
     topic = Topic(client, topic_code, {output: service_version})
     selection = {}
     if section_code:

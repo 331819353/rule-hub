@@ -12,6 +12,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rulehub import RuleHub, RuleHubError, Topic
 
+
+def sse(payload):
+    """Encodes one public SSE event: a single data line naming itself in data.event."""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
 try:
     from mcp import Client, StdioServerParameters
 except ImportError:  # pragma: no cover - optional dependency on hosts without requirements-mcp.txt
@@ -90,46 +95,24 @@ class Fixture(BaseHTTPRequestHandler):
         params = request.get("params") or {}
         if params.get("deltas"):
             self.reply_sse([
-                f'event: status\ndata: {json.dumps({"stage": "loading_data", "message": "正在准备分析数据…"}, ensure_ascii=False)}\n\n',
-                f'event: status\ndata: {json.dumps({"stage": "analyzing_units", "message": "已完成 1/2 个业务模块分析", "completed": 1, "total": 2}, ensure_ascii=False)}\n\n',
                 ": keep-alive\n\n",
-                f'event: status\ndata: {json.dumps({"stage": "writing", "message": "正在撰写最终结论…"}, ensure_ascii=False)}\n\n',
-                f'event: delta\ndata: {json.dumps({"type": "title", "delta": "草稿"}, ensure_ascii=False)}\n\n',
-                'event: reset\ndata: {"reason":"retry"}\n\n',
-                f'event: status\ndata: {json.dumps({"stage": "retrying", "message": "结论校验未通过，正在重新生成…"}, ensure_ascii=False)}\n\n',
-                f'event: delta\ndata: {json.dumps({"type": "title", "delta": "库存结论"}, ensure_ascii=False)}\n\n',
-                f'event: delta\ndata: {json.dumps({"type": "section_item", "index": 0, "itemIndex": 0, "delta": "实时增量"}, ensure_ascii=False)}\n\n',
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "库存结论"}, ensure_ascii=False)}\n\n',
-                f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 0, "heading": "总览", "layout": "paragraphs", "items": ["实时增量"]}, ensure_ascii=False)}\n\n',
-                'event: done\ndata: {"done":true}\n\n',
+                sse({"event": "message", "answer": "<h3>库存"}),
+                sse({"event": "message", "answer": "结论</h3><section><h4>总览</h4><p>实时"}),
+                sse({"event": "message", "answer": "增量</p></section>"}),
             ])
             return
         if params.get("large"):
             self.reply_sse([
                 ": keep-alive\n\n",
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "large"})}\n\n',
-                f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 0, "heading": "s", "layout": "paragraphs", "items": ["x" * 262144]})}\n\n',
-                'event: done\ndata: {"done":true}\n\n',
-            ])
-            return
-        if params.get("stream_error"):
-            self.reply_sse([
-                ": keep-alive\n\n",
-                'event: error\ndata: {"code":"ANALYSIS_FAILED","message":"upstream timeout"}\n\n',
-            ])
-            return
-        if params.get("truncated"):
-            self.reply_sse([
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "incomplete"})}\n\n',
+                sse({"event": "message", "answer": "x" * 262144}),
             ])
             return
         day = params.get("day", 0)
         self.reply_sse([
             ": keep-alive\n\n",
-            f'event: conclusion\ndata: {json.dumps({"type": "title", "title": f"库存结论 D{day}"}, ensure_ascii=False)}\n\n',
-            f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 1, "heading": "明细", "layout": "table", "columns": ["指标", "数值"], "rows": [["风险SKU", "3"]]}, ensure_ascii=False)}\n\n',
-            f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 0, "heading": "总览", "layout": "paragraphs", "items": [f"第 {day} 天库存整体可控"]}, ensure_ascii=False)}\n\n',
-            'event: done\ndata: {"done":true}\n\n',
+            sse({"event": "message", "answer": f"<h3>库存结论 D{day}"}),
+            sse({"event": "message", "answer": "</h3><section><h4>总览</h4><p>"}),
+            sse({"event": "message", "answer": f"第 {day} 天库存整体可控</p></section>"}),
         ])
 
     def reply_json(self, payload, status=200):
@@ -184,35 +167,23 @@ class SDKClientTest(unittest.TestCase):
             self.assertEqual(api.token_requests, 1)
 
             result = topic.query("conclusions", {"day": 1})
-            self.assertEqual(set(result.keys()), {"title", "sections"})
-            self.assertEqual(result["title"], "库存结论 D1")
-            self.assertEqual([s["heading"] for s in result["sections"]], ["总览", "明细"])
-            self.assertEqual(result["sections"][0]["items"], ["第 1 天库存整体可控"])
-            self.assertEqual(result["sections"][1]["rows"], [["风险SKU", "3"]])
+            self.assertEqual(result, {"answer": "<h3>库存结论 D1</h3><section><h4>总览</h4><p>第 1 天库存整体可控</p></section>"})
             self.assertEqual(api.token_requests, 1)
 
             # Simulate server-side ticket expiry: SDK automatically exchanges a fresh ticket on 401 and retries.
             api.active_ticket = "rht_rotated_elsewhere"
             convenience = topic.conclusions({"day": 2})
-            self.assertEqual(convenience["title"], "库存结论 D2")
+            self.assertTrue(convenience["answer"].startswith("<h3>库存结论 D2</h3>"))
             self.assertEqual(api.token_requests, 2)
 
             events = list(topic.stream_conclusions({"day": 3}))
-            self.assertEqual([name for name, _ in events], ["conclusion", "conclusion", "conclusion", "done"])
-            self.assertEqual(events[0][1], {"type": "title", "title": "库存结论 D3"})
+            self.assertEqual({name for name, _ in events}, {"message"})
+            self.assertEqual(events[0][1], {"event": "message", "answer": "<h3>库存结论 D3"})
 
-            delta_events = list(topic.stream_conclusions({"deltas": True}))
-            self.assertEqual(
-                [name for name, _ in delta_events],
-                ["status", "status", "status", "delta", "reset", "status", "delta", "delta", "conclusion", "conclusion", "done"],
-            )
-            self.assertEqual(delta_events[0][1]["stage"], "loading_data")
-            self.assertEqual(delta_events[1][1]["completed"], 1)
-            self.assertEqual(delta_events[4][1], {"reason": "retry"})
-            self.assertEqual(delta_events[7][1]["delta"], "实时增量")
-            assembled_with_deltas = topic.conclusions({"deltas": True})
-            self.assertEqual(assembled_with_deltas["title"], "库存结论")
-            self.assertEqual(assembled_with_deltas["sections"][0]["items"], ["实时增量"])
+            # stream_answer yields the HTML fragments as they arrive.
+            fragments = list(topic.stream_answer({"deltas": True}))
+            self.assertEqual(fragments, ["<h3>库存", "结论</h3><section><h4>总览</h4><p>实时", "增量</p></section>"])
+            self.assertEqual(topic.conclusions({"deltas": True})["answer"], "".join(fragments))
 
             # Pre-exchanged access_token mode works without calling /api/v1/auth/token.
             direct = RuleHub(url, access_token=api.active_ticket)
@@ -246,15 +217,6 @@ class SDKClientTest(unittest.TestCase):
                 topic.query("conclusions", {"large": True})
             self.assertEqual(ctx.exception.code, "RESPONSE_TOO_LARGE")
 
-            with self.assertRaises(RuleHubError) as err_ctx:
-                topic.query("conclusions", {"stream_error": True})
-            self.assertEqual(err_ctx.exception.code, "ANALYSIS_FAILED")
-            self.assertTrue(err_ctx.exception.stream_error)
-
-            with self.assertRaises(RuleHubError) as trunc_ctx:
-                topic.query("conclusions", {"truncated": True})
-            self.assertEqual(trunc_ctx.exception.code, "INCOMPLETE_STREAM")
-            self.assertTrue(trunc_ctx.exception.stream_error)
         finally:
             api.shutdown()
             api.server_close()
@@ -302,9 +264,7 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("/api/v1/topics/stock/conclusions", contract.structured_content["paths"])
                 args = {"topic_code": "stock", "output": "conclusions", "service_version": 3, "params": {"day": 1}}
                 response = await client.call_tool("query_output", args)
-                self.assertEqual(set(response.structured_content.keys()), {"title", "sections"})
-                self.assertEqual(response.structured_content["title"], "库存结论 D1")
-                self.assertEqual([s["heading"] for s in response.structured_content["sections"]], ["总览", "明细"])
+                self.assertEqual(response.structured_content, {"answer": "<h3>库存结论 D1</h3><section><h4>总览</h4><p>第 1 天库存整体可控</p></section>"})
                 replay = await client.call_tool("get_execution", {"topic_code": "stock", "execution_id": "run_1"})
                 self.assertEqual(replay.structured_content["title"], "库存风险结论")
                 oversized = await client.call_tool("query_output", {**args, "params": {"large": True}})

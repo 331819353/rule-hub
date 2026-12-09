@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"strings"
 	"sync"
@@ -74,6 +76,74 @@ func emptyConclusionPayload(title string) conclusionPayload {
 			},
 		},
 	}
+}
+
+// conclusionAnswerText converts model text to the HTML answer: inline HTML is
+// kept as authored (callers sanitize with their allowlist) and newlines become
+// <br>, matching the Pi agent's streamed message fragments.
+func conclusionAnswerText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.ReplaceAll(text, "\n", "<br>")
+}
+
+// conclusionAnswerHTML renders the conclusion as the HTML answer carried by
+// message_end. The markup mirrors assistant/src/conclusion-html-stream.ts so a
+// platform-generated answer looks the same as one streamed by the Pi agent:
+// <h3> title, one <section> per block with an <h4> heading and <p> paragraphs,
+// a <ul> list or a <table> with <thead>/<tbody>.
+func conclusionAnswerHTML(c conclusionPayload) string {
+	var out strings.Builder
+	if c.Title != "" {
+		out.WriteString("<h3>" + conclusionAnswerText(c.Title) + "</h3>")
+	}
+	for _, sec := range conclusionPayloadFromReport(&topicConclusionReport{Title: c.Title, Sections: c.Sections}).Sections {
+		out.WriteString("<section>")
+		if sec.Heading != "" {
+			out.WriteString("<h4>" + conclusionAnswerText(sec.Heading) + "</h4>")
+		}
+		switch sec.Layout {
+		case "table":
+			if len(sec.Columns) == 0 && len(sec.Rows) == 0 {
+				break
+			}
+			out.WriteString("<table>")
+			if len(sec.Columns) > 0 {
+				out.WriteString("<thead><tr>")
+				for _, column := range sec.Columns {
+					out.WriteString("<th>" + conclusionAnswerText(column) + "</th>")
+				}
+				out.WriteString("</tr></thead>")
+			}
+			if len(sec.Rows) > 0 {
+				out.WriteString("<tbody>")
+				for _, row := range sec.Rows {
+					out.WriteString("<tr>")
+					for _, cell := range row {
+						out.WriteString("<td>" + conclusionAnswerText(cell) + "</td>")
+					}
+					out.WriteString("</tr>")
+				}
+				out.WriteString("</tbody>")
+			}
+			out.WriteString("</table>")
+		case "bullets":
+			if len(sec.Items) == 0 {
+				break
+			}
+			out.WriteString("<ul>")
+			for _, item := range sec.Items {
+				out.WriteString("<li>" + conclusionAnswerText(item) + "</li>")
+			}
+			out.WriteString("</ul>")
+		default:
+			for _, item := range sec.Items {
+				out.WriteString("<p>" + conclusionAnswerText(item) + "</p>")
+			}
+		}
+		out.WriteString("</section>")
+	}
+	return out.String()
 }
 
 func (c conclusionPayload) asBody() body {
@@ -161,13 +231,13 @@ func conclusionStatusSinkFromContext(ctx context.Context) conclusionStatusSink {
 	return sink
 }
 
-// conclusionRelay forwards the Pi agent's own SSE events to the conclusion
-// API caller without re-encoding them. The platform does not sanitize, merge
-// or rewrite the agent's delta/reset/conclusion/done/error events; it only
-// writes each complete event block to the caller as it arrives.
+// conclusionRelay forwards the Pi agent's SSE output to the conclusion API
+// caller. The public stream carries only `message` events: those blocks are
+// written unchanged as they arrive; Pi's internal message_end ends the stream
+// silently and an error is rewritten as a message with the error text.
 type conclusionRelay interface {
 	// RelayEvent writes one complete SSE event block (including its trailing
-	// blank line) to the caller. "done" and "error" end the response.
+	// blank line) to the caller. "message_end" and "error" end the response.
 	RelayEvent(event string, block []byte) error
 	// Relayed reports whether any agent event already reached the caller, after
 	// which the platform can no longer retry the agent transparently.
@@ -283,65 +353,81 @@ func (st *conclusionSSEStream) stopHeartbeat() {
 	}
 }
 
-func (st *conclusionSSEStream) sendEvent(event string, data any) error {
+func (st *conclusionSSEStream) sendEvent(event string, data body) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.sendEventLocked(event, data)
 }
 
-func (st *conclusionSSEStream) sendEventLocked(event string, data any) error {
+// sendEventLocked writes one public SSE event as a single `data:` line whose
+// JSON object names the event in its "event" field (no SSE `event:` line).
+func (st *conclusionSSEStream) sendEventLocked(event string, data body) error {
 	if st.closed {
 		return nil
 	}
-	encoded, err := json.Marshal(data)
+	payload := body{"event": event}
+	for key, value := range data {
+		if key != "event" {
+			payload[key] = value
+		}
+	}
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(st.w, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
+	if _, err := fmt.Fprintf(st.w, "data: %s\n\n", encoded); err != nil {
 		return err
 	}
 	_ = http.NewResponseController(st.w).Flush()
 	return nil
 }
 
-func (st *conclusionSSEStream) SendStatus(status conclusionStatus) error {
-	if strings.TrimSpace(status.Stage) == "" || strings.TrimSpace(status.Message) == "" {
-		return nil
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.closed {
-		return nil
-	}
-	payload := body{
-		"stage":   status.Stage,
-		"message": status.Message,
-	}
-	if status.Total > 0 {
-		payload["completed"] = status.Completed
-		payload["total"] = status.Total
-	}
-	return st.sendEventLocked("status", payload)
+// SendStatus accepts progress updates from the analysis pipeline but writes
+// nothing: the public stream carries only `message` events, and keep-alive
+// comments keep the connection open while units are analysed.
+func (st *conclusionSSEStream) SendStatus(conclusionStatus) error {
+	return nil
 }
 
-// RelayEvent writes one Pi SSE event block to the caller unchanged and flushes
-// it. A terminal "done" or "error" event closes the stream so later platform
-// writes (heartbeats, finishConclusion, finishError) become no-ops.
+// RelayEvent passes one Pi SSE event block to the caller. Only `message`
+// blocks are written (unchanged) and flushed; Pi's terminal message_end
+// closes the stream without output, and a terminal error is written as a
+// message carrying the error text. Once closed, later platform writes
+// (heartbeats, finishConclusion, finishError) become no-ops.
 func (st *conclusionSSEStream) RelayEvent(event string, block []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
 		return nil
 	}
-	if _, err := st.w.Write(block); err != nil {
+	st.relayed = true
+	switch event {
+	case "message":
+		if _, err := st.w.Write(block); err != nil {
+			return err
+		}
+		_ = http.NewResponseController(st.w).Flush()
+	case "message_end":
+		st.closed = true
+	case "error":
+		var failure struct{ Message string }
+		if value, ok := bytes.CutPrefix(bytes.TrimSpace(block), []byte("data:")); ok {
+			_ = json.Unmarshal(bytes.TrimSpace(value), &failure)
+		}
+		err := st.sendEventLocked("message", body{"answer": conclusionErrorAnswer(failure.Message)})
+		st.closed = true
 		return err
 	}
-	_ = http.NewResponseController(st.w).Flush()
-	st.relayed = true
-	if event == "done" || event == "error" {
-		st.closed = true
-	}
 	return nil
+}
+
+// conclusionErrorAnswer renders a runtime failure as the HTML answer of the
+// only event type the public stream carries.
+func conclusionErrorAnswer(message string) string {
+	if strings.TrimSpace(message) == "" {
+		message = "分析结果暂未生成"
+	}
+	return "<p>" + html.EscapeString(message) + "，请稍后重试。</p>"
 }
 
 // Relayed reports whether any Pi event has been written to the caller.
@@ -363,27 +449,10 @@ func (st *conclusionSSEStream) finishConclusion(c conclusionPayload) error {
 		Title:    c.Title,
 		Sections: c.Sections,
 	})
-	if err := st.sendEvent("conclusion", body{"type": "title", "title": normalized.Title}); err != nil {
-		return err
-	}
-	for i, sec := range normalized.Sections {
-		eventData := body{
-			"type":    "section",
-			"index":   i,
-			"heading": sec.Heading,
-			"layout":  sec.Layout,
-		}
-		if sec.Layout == "table" {
-			eventData["columns"] = sec.Columns
-			eventData["rows"] = sec.Rows
-		} else {
-			eventData["items"] = sec.Items
-		}
-		if err := st.sendEvent("conclusion", eventData); err != nil {
-			return err
-		}
-	}
-	err := st.sendEvent("done", body{"done": true})
+	// Platform-generated conclusions (empty data, execution replay) are
+	// delivered as one message with the full HTML answer; closing the
+	// connection marks the end of the stream.
+	err := st.sendEvent("message", body{"answer": conclusionAnswerHTML(normalized)})
 	st.mu.Lock()
 	st.closed = true
 	st.mu.Unlock()
@@ -393,7 +462,7 @@ func (st *conclusionSSEStream) finishConclusion(c conclusionPayload) error {
 func (st *conclusionSSEStream) finishError(err error) {
 	st.stopHeartbeat()
 	p := asProblem(err)
-	_ = st.sendEvent("error", body{"code": p.Code, "message": p.Message})
+	_ = st.sendEvent("message", body{"answer": conclusionErrorAnswer(p.Message)})
 	st.mu.Lock()
 	st.closed = true
 	st.mu.Unlock()

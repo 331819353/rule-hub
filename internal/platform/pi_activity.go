@@ -140,28 +140,25 @@ func piResponseProblem(status int, code string) error {
 }
 
 // relayPiSSE forwards Pi's SSE conclusion stream to the caller block by block,
-// exactly as Pi wrote it, and rebuilds the delivered {title, sections} from the
-// "conclusion" events so the platform can record and cache what the caller
-// received. A relayed "error" event is returned as the matching problem.
+// exactly as Pi wrote it. Every event is a `data:` line whose JSON names the
+// event in its "event" field (status/message/message_replace/message_end/
+// error). The delivered {title, sections} is read from message_end's
+// "conclusion" so the platform can record what the caller received. A relayed
+// "error" event is returned as the matching problem.
 func relayPiSSE(reader io.Reader, relay conclusionRelay) ([]byte, error) {
 	scanner := bufio.NewScanner(io.LimitReader(reader, piRelayStreamLimit))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
 	var (
-		block    bytes.Buffer
-		event    string
-		data     strings.Builder
-		title    string
-		sections []topicConclusionBlock
+		block bytes.Buffer
+		data  strings.Builder
 	)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) > 0 {
-			// Accumulate the block verbatim and remember its event name and data.
+			// Accumulate the block verbatim and remember its data.
 			block.Write(line)
 			block.WriteByte('\n')
-			if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
-				event = strings.TrimSpace(string(name))
-			} else if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 				if data.Len() > 0 {
 					data.WriteByte('\n')
 				}
@@ -173,42 +170,34 @@ func relayPiSSE(reader io.Reader, relay conclusionRelay) ([]byte, error) {
 			continue
 		}
 		block.WriteByte('\n')
-		if err := relay.RelayEvent(event, block.Bytes()); err != nil {
+		var event struct {
+			Event      string             `json:"event"`
+			Code       string             `json:"code"`
+			Message    string             `json:"message"`
+			Conclusion *conclusionPayload `json:"conclusion"`
+		}
+		_ = json.Unmarshal([]byte(data.String()), &event)
+		if err := relay.RelayEvent(event.Event, block.Bytes()); err != nil {
 			return nil, err
 		}
-		switch event {
-		case "conclusion":
-			var part struct {
-				Type  string `json:"type"`
-				Title string `json:"title"`
-				topicConclusionBlock
+		switch event.Event {
+		case "message_end":
+			payload := conclusionPayload{Sections: []topicConclusionBlock{}}
+			if event.Conclusion != nil {
+				payload = conclusionPayloadFromReport(&topicConclusionReport{Title: event.Conclusion.Title, Sections: event.Conclusion.Sections})
 			}
-			if json.Unmarshal([]byte(data.String()), &part) == nil {
-				if part.Type == "title" {
-					title = part.Title
-				} else if part.Type == "section" {
-					sections = append(sections, part.topicConclusionBlock)
-				}
-			}
-		case "done":
-			if sections == nil {
-				sections = []topicConclusionBlock{}
-			}
-			return json.Marshal(conclusionPayload{Title: title, Sections: sections})
+			return json.Marshal(payload)
 		case "error":
-			var failure struct{ Code, Message string }
-			_ = json.Unmarshal([]byte(data.String()), &failure)
-			if failure.Code == "" {
-				failure.Code = "PI_RUN_FAILED"
+			if event.Code == "" {
+				event.Code = "PI_RUN_FAILED"
 			}
-			if failure.Message == "" {
-				failure.Message = "分析结果暂未生成"
+			if event.Message == "" {
+				event.Message = "分析结果暂未生成"
 			}
-			return nil, issue(502, failure.Code, failure.Message, "")
+			return nil, issue(502, event.Code, event.Message, "")
 		}
 		block.Reset()
 		data.Reset()
-		event = ""
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, piTransportFailure(err)

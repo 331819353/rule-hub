@@ -140,12 +140,6 @@ class RuleHub:
             content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if content_type != "text/event-stream":
                 payload = self._read_json(response)
-                if isinstance(payload, dict) and "title" in payload:
-                    yield ("conclusion", {"type": "title", "title": payload["title"]})
-                    for idx, section in enumerate(payload.get("sections", [])):
-                        yield ("conclusion", {"type": "section", "index": idx, **section})
-                    yield ("done", {"done": True})
-                    return
                 raise RuleHubError(response.status, "Expected text/event-stream response",
                                    "UNEXPECTED_CONTENT_TYPE", response.headers.get("X-Request-ID"))
             yield from self._iter_sse_events(response)
@@ -162,7 +156,7 @@ class RuleHub:
                 event_name = None
                 return None
             raw = "\n".join(data_lines)
-            name = event_name or "message"
+            line_name = event_name
             event_name = None
             data_lines = []
             try:
@@ -170,6 +164,8 @@ class RuleHub:
             except ValueError as exc:
                 raise RuleHubError(502, "Malformed JSON payload in SSE event", "INVALID_SSE_EVENT",
                                    request_id, stream_error=True) from exc
+            # The event name travels in data.event; an SSE event: line is only a fallback.
+            name = parsed.get("event") if isinstance(parsed, dict) and parsed.get("event") else (line_name or "message")
             return (name, parsed)
 
         while True:
@@ -201,31 +197,18 @@ class RuleHub:
             yield trailing
 
     def _assemble_conclusion_stream(self, response):
-        request_id = response.headers.get("X-Request-ID")
-        title = ""
-        indexed_sections = []
-        completed = False
-        for event_name, data in self._iter_sse_events(response):
-            if event_name == "error":
-                details = data if isinstance(data, dict) else {}
-                raise RuleHubError(502, details.get("message", "Conclusion stream error"),
-                                   details.get("code", "STREAM_ERROR"), request_id, stream_error=True)
-            if event_name == "done":
-                completed = True
-                break
-            if event_name == "conclusion" and isinstance(data, dict):
-                kind = data.get("type")
-                if kind == "title":
-                    title = data.get("title", "")
-                elif kind == "section":
-                    index = data.get("index", len(indexed_sections))
-                    section = {k: v for k, v in data.items() if k not in ("type", "index")}
-                    indexed_sections.append((index, section))
-        if not completed:
-            raise RuleHubError(502, "Conclusion stream ended before completion", "INCOMPLETE_STREAM",
-                               request_id, stream_error=True)
-        indexed_sections.sort(key=lambda item: item[0])
-        return {"title": title, "sections": [section for _, section in indexed_sections]}
+        """Consume the SSE stream and return {"answer": html}.
+
+        The stream carries only message events; concatenating their answer
+        fragments in order gives the complete HTML conclusion. The stream ends
+        when the server closes the connection.
+        """
+        answer = "".join(
+            data.get("answer", "")
+            for event_name, data in self._iter_sse_events(response)
+            if event_name == "message" and isinstance(data, dict)
+        )
+        return {"answer": answer}
 
     def _read_json(self, response):
         if self.max_response_bytes is None:
@@ -255,9 +238,15 @@ class Topic:
         return self._call(output, output + "/parameters")
 
     def stream_conclusions(self, params, **selection):
-        """Yield parsed (event_name, data) tuples from the SSE conclusion stream."""
+        """Yield parsed (event_name, data) tuples; the stream only carries "message" events."""
         query = {"serviceVersion": self.versions["conclusions"]} if "conclusions" in self.versions else None
         yield from self._client._stream_sse(self._path + "/conclusions", query=query, body={**selection, "params": params})
+
+    def stream_answer(self, params, **selection):
+        """Yield the HTML answer fragments as they are written, token by token."""
+        for event_name, data in self.stream_conclusions(params, **selection):
+            if event_name == "message":
+                yield data.get("answer", "")
 
     def conclusions(self, params, *, respond_async=False, idempotency_key=None, **selection):
         return self.query("conclusions", params, respond_async=respond_async,

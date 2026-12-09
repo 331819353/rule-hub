@@ -250,15 +250,7 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 			"请求体提交 params 对象，可选 sectionCode（及对应 datasetId）聚焦单个章节结论；支持 Prefer: respond-async 异步排队，完成后通过 GET /executions/{executionId} 获取仅含 title 与 sections 的 JSON 结论（或带 Accept: text/event-stream 以相同 SSE 事件流读取）。",
 		},
 		Fields: []topicAPIField{
-			{"event: status", "object", "前置准备与模块分析阶段的脱敏进度提示：{\"stage\":\"loading_data|planning|analyzing|analyzing_units|synthesizing|writing|retrying\",\"message\":\"...\",\"completed\"?:1,\"total\"?:4}"},
-			{"event: delta", "object", "结论撰写阶段逐字流式增量：type 支持 title / section_heading / section_layout / section_item / section_column / section_cell（含对应 index 与 delta）"},
-			{"event: reset", "object", "模型重新提交结论时由 Pi Agent 推送 {\"reason\":\"retry\"}，通知客户端清空重绘（平台原样直通）"},
-			{"event: conclusion (type=title)", "object", "校验完成后的规范结论标题事件：{\"type\":\"title\",\"title\":\"...\"}"},
-			{"event: conclusion (type=section)", "object", "校验完成后的规范结论分段事件：含 index（序号）、heading（分段标题）、layout（paragraphs / bullets / table）"},
-			{"section.items[]", "string[]", "layout 为 paragraphs 或 bullets 时的结论正文条目"},
-			{"section.columns[] / section.rows[][]", "string[] / string[][]", "layout 为 table 时的表头列名与表格行内容"},
-			{"event: done", "object", "流结束标记：{\"done\":true}"},
-			{"event: error", "object", "流启动后发生运行时错误时推送：{\"code\":\"...\",\"message\":\"...\"}"},
+			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，结论撰写期间逐 token 推送 HTML 增量，按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
 		},
 	}
 	for _, entry := range topic.Sections {

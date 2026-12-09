@@ -20,24 +20,19 @@ type ManagedDocument = { document: TopicDocument; sharePath: string }
 const legacyFieldPattern = /(?:^|\.)(?:evidence|datasets|failedDatasets|partialDatasets|sourceRowCount|serviceVersion|topicVersion|topicCode|queriedAt|requestId|complete|outputType|skills|unitConclusion|unitConclusionStatus|topicConclusionStatus)$/i
 
 const defaultSSEFields: Field[] = [
-  { path: 'event: conclusion (type="title")', type: 'SSE / object', description: '结论标题事件，仅含 title 字段。' },
-  { path: 'event: conclusion (type="section")', type: 'SSE / object', description: '结论章节事件，含 index、heading、layout（paragraphs / bullets / table）、items 或 columns/rows。' },
-  { path: 'event: done', type: 'SSE / object', description: '结论流结束事件，data 为 {"done":true}。' },
-  { path: 'event: error', type: 'SSE / object', description: '流式生成期间发生异常时返回，含 code 与 message。' },
+  { path: 'data.event = message', type: 'SSE / object', description: '唯一的事件类型：逐 token 推送结论 HTML 增量 answer，按到达顺序拼接即得完整结论；连接关闭即结束，运行时错误也以 message 推送提示。' },
 ]
 
 const sseResponseExample = [
-  'event: conclusion',
-  'data: {"type":"title","title":"分析结论标题"}',
+  'data: {"event":"message","answer":"<h3>分析"}',
   '',
-  'event: conclusion',
-  'data: {"type":"section","index":0,"heading":"核心结论","layout":"paragraphs","items":["关键业务结论摘要..."]}',
+  'data: {"event":"message","answer":"结论</h3><section><h4>核心"}',
   '',
-  'event: conclusion',
-  'data: {"type":"section","index":1,"heading":"重点指标对比","layout":"table","columns":["维度","指标"],"rows":[["华东","104.7%"]]}',
+  'data: {"event":"message","answer":"结论</h4><p>关键业务"}',
   '',
-  'event: done',
-  'data: {"done":true}',
+  'data: {"event":"message","answer":"结论摘要…"}',
+  '',
+  'data: {"event":"message","answer":"</p></section>"}',
 ].join('\n')
 
 function isSSEOperation(operation: Operation) {
@@ -188,7 +183,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
           {(operation.notes.length > 0 || operation.parameterEndpoint || sse) && <div className="topic-api-operation-notes">
             <div>
               {operation.notes.map(note => <p className="muted" key={note}>{note}</p>)}
-              {sse && <p className="muted">流式响应头为 <code>Content-Type: text/event-stream; charset=utf-8</code>，生成期间发送心跳注释 <code>: keep-alive</code>，就绪后依次推送 <code>event: conclusion</code>（<code>title</code>、<code>section</code>）与 <code>event: done</code>；校验失败（400/401/403/404/409/429）仍在建流前返回 JSON 错误。</p>}
+              {sse && <p className="muted">流式响应头为 <code>Content-Type: text/event-stream; charset=utf-8</code>，生成期间发送心跳注释 <code>: keep-alive</code>，只推送 <code>message</code> 事件（单行 <code>data:</code> JSON），撰写期间逐 token 推送 HTML 增量 <code>answer</code>，按序拼接即可，连接关闭即结束；校验失败（400/401/403/404/409/429）仍在建流前返回 JSON 错误。</p>}
             </div>
             {operation.parameterEndpoint && <p className="topic-api-path">读取参数定义 <code>GET {operation.parameterEndpoint}</code></p>}
           </div>}
