@@ -668,7 +668,195 @@ func TestStatementObjectRowsSharingANameAreGrouped(t *testing.T) {
 	if judged["s1/南京店"] != assertionPassed {
 		t.Fatalf("new-store statement not judged per store: %+v", results["L1"])
 	}
-	if len(warnings) != 2 || !strings.Contains(fmt.Sprint(warnings), "需先汇总") {
+	if len(warnings) != 2 || !strings.Contains(fmt.Sprint(warnings), "按对象汇总") {
 		t.Fatalf("warnings=%+v", warnings)
+	}
+}
+
+// regionScope is store sales by category: a region and a store each span
+// several rows, and the floor area repeats on each of a store's rows.
+func regionScope(statements ...engine.StatementAssertion) (*statementScope, []logicCardRef) {
+	in := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{
+		{Field: "REGION", Type: "string"}, {Field: "STORECODE", Type: "string"}, {Field: "CATEGORY", Type: "string"},
+		{Field: "STOREAREA", Type: "integer"}, {Field: "SALESAMT", Type: "decimal"}, {Field: "COSTAMT", Type: "decimal"},
+	}, Rows: []body{
+		{"REGION": "华东", "STORECODE": "S1", "CATEGORY": "生鲜", "STOREAREA": 1000, "SALESAMT": 600, "COSTAMT": 500},
+		{"REGION": "华东", "STORECODE": "S1", "CATEGORY": "食品", "STOREAREA": 1000, "SALESAMT": 400, "COSTAMT": 330},
+		{"REGION": "华东", "STORECODE": "S2", "CATEGORY": "生鲜", "STOREAREA": 500, "SALESAMT": 1000, "COSTAMT": 800},
+		{"REGION": "华北", "STORECODE": "S3", "CATEGORY": "生鲜", "STOREAREA": 800, "SALESAMT": 1000, "COSTAMT": 850},
+	}}
+	sc := &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}
+	for i := range statements {
+		statements[i].Kind, statements[i].DatasetID = engine.StatementKind, "d1"
+		statements[i].ID = "s" + string(rune('1'+i))
+	}
+	return sc, []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, Statements: statements, StatementSource: "polish"}}
+}
+
+func TestStatementObjectAggregatesOverItsRows(t *testing.T) {
+	// 华东 margin = (2000-1630)/2000 = 18.50%, 华北 = 15.00% (< 18: 偏低).
+	margin := "round((sum({SALESAMT}) - sum({COSTAMT})) / sum({SALESAMT}) * 100, 2)"
+	low := func(objs []engine.StatementObject) []engine.StatementAssertion {
+		return []engine.StatementAssertion{
+			{Description: "毛利率偏低", Objects: objs, When: margin + " < 18", Group: "毛利", Priority: 1, Keywords: []string{"毛利率偏低"},
+				Values: []engine.StatementValue{{Label: "毛利率", Expr: margin, Unit: "%"}}},
+			{Description: "毛利率正常", Objects: objs, Group: "毛利", Priority: 2, Expect: engine.StatementAbsent, Keywords: []string{"毛利率偏低"}},
+		}
+	}
+	report := func(items ...string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "大区", Layout: "bullets", Items: items}}}
+	}
+	good := report("华东毛利率18.50%。", "华北毛利率15.00%，毛利率偏低。")
+	bad := report("华东毛利率18.50%，毛利率偏低。", "华北毛利率15.10%，毛利率偏低。")
+	for name, objs := range map[string][]engine.StatementObject{
+		// A template over every row, grouped by region …
+		"template": {{Name: "{REGION}"}},
+		// … and named regions, each located by its own condition.
+		"named": {
+			{Name: "华东", Conditions: []engine.AssertionCondition{{Field: "REGION", Op: "eq", Value: "华东"}}},
+			{Name: "华北", Conditions: []engine.AssertionCondition{{Field: "REGION", Op: "eq", Value: "华北"}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sc, cards := regionScope(low(objs)...)
+			results, failures, warnings := checkConclusionStatements(cards, sc, good)
+			if len(failures) > 0 || len(warnings) > 0 {
+				t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+			}
+			judged := map[string]bool{}
+			for _, r := range results["L1"] {
+				judged[r.Object] = true
+			}
+			if !judged["华东"] || !judged["华北"] {
+				t.Fatalf("results=%+v", results["L1"])
+			}
+			_, failures, _ = checkConclusionStatements(cards, sc, bad)
+			if text := fmt.Sprint(failures); len(failures) != 2 || !strings.Contains(text, "华东") || !strings.Contains(text, "华北") {
+				t.Fatalf("failures=%+v", failures)
+			}
+		})
+	}
+	// Floor area counts once per store: 华东 sales per m² = 2000 / 1500.
+	sc, cards := regionScope(engine.StatementAssertion{Description: "坪效", Objects: []engine.StatementObject{{Name: "{REGION}"}}, Group: "坪效", Priority: 1,
+		Values: []engine.StatementValue{{Label: "坪效", Expr: "round(sum({SALESAMT}) / sum_once({STORECODE}, {STOREAREA}), 2)"}}})
+	_, failures, warnings := checkConclusionStatements(cards, sc, report("华东坪效1.33。", "华北坪效1.25。"))
+	if len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+	}
+}
+
+func TestObjectAggregatesOnlyInStatements(t *testing.T) {
+	resolve := func(name string) (string, bool) { return name, true }
+	if _, _, err := compileMCPExpr("sum({A})", resolve); err == nil {
+		t.Fatal("derive expressions must not take object aggregates")
+	}
+	if _, _, err := compileStatementExpr("sum(sum({A}))", resolve); err == nil {
+		t.Fatal("nested aggregates must be rejected")
+	}
+	node, _, err := compileStatementExpr("sum({A}) / count() + avg({A}) - min_of({A}) + max_of({A})", resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rows 2, 4, empty: sum 6 / count 3 + avg 3 - min 2 + max 4 = 7.
+	v, ok := node.eval(groupedRow([]body{{"A": 2}, {"A": 4}, {"A": nil}}))
+	if !ok || v.RatString() != "7" {
+		t.Fatalf("got %v %v", v, ok)
+	}
+}
+
+func TestStatementReferencesAnotherDataset(t *testing.T) {
+	// Sales are per category row in d1, targets per store in d2: a store's
+	// completion compares its total sales with its own target, found by the
+	// store code both datasets share (the amount columns are not keys).
+	sc, cards := regionScope(
+		engine.StatementAssertion{Description: "未达标", Objects: []engine.StatementObject{{Name: "{STORECODE}"}}, Group: "完成", Priority: 1,
+			When: "sum({SALESAMT}) / {d2:TARGETAMT} * 100 < 90", Keywords: []string{"未达标"},
+			Values: []engine.StatementValue{{Label: "完成率", Expr: "round(sum({SALESAMT}) / {d2:TARGETAMT} * 100, 2)", Unit: "%"}}},
+		engine.StatementAssertion{Description: "达标", Objects: []engine.StatementObject{{Name: "{STORECODE}"}}, Group: "完成", Priority: 2,
+			Expect: engine.StatementAbsent, Keywords: []string{"未达标"}},
+	)
+	sc.inputs["d2"] = conclusionDatasetInput{ID: "d2", Columns: []engine.Column{
+		{Field: "STORE_CODE", Type: "string"}, {Field: "CATEGORY", Type: "string"}, {Field: "SALESAMT", Type: "decimal"}, {Field: "TARGETAMT", Type: "decimal"},
+	}, Rows: []body{
+		// CATEGORY means something else here: it must not be taken as a key.
+		{"STORE_CODE": "S1", "CATEGORY": "全部", "SALESAMT": 1, "TARGETAMT": 1200},
+		{"STORE_CODE": "S2", "CATEGORY": "全部", "SALESAMT": 1, "TARGETAMT": 1000},
+		{"STORE_CODE": "S3", "CATEGORY": "全部", "SALESAMT": 1, "TARGETAMT": 1000},
+	}}
+	cards[0].Datasets = []string{"d1", "d2"}
+	report := func(items ...string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "门店", Layout: "bullets", Items: items}}}
+	}
+	results, failures, warnings := checkConclusionStatements(cards, sc, report("S1完成率83.33%，未达标。", "S2完成率100%。", "S3完成率100%。"))
+	if len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+	}
+	if len(results["L1"]) != 3 {
+		t.Fatalf("results=%+v", results["L1"])
+	}
+	_, failures, _ = checkConclusionStatements(cards, sc, report("S1完成率83.33%。", "S2完成率100%，未达标。", "S3完成率100%。"))
+	if text := fmt.Sprint(failures); len(failures) != 2 || !strings.Contains(text, "S1") || !strings.Contains(text, "S2") {
+		t.Fatalf("failures=%+v", failures)
+	}
+}
+
+func TestSanitizeKeepsReferencesToAnotherDataset(t *testing.T) {
+	fields := map[string]optimizationDataset{
+		"sales":  {Name: "销售", Fields: []optimizationField{{Field: "SALESAMT", Label: "销售额", Type: "decimal"}, {Field: "STORENAME", Type: "string"}}},
+		"target": {Name: "目标", Fields: []optimizationField{{Field: "TARGETAMT", Label: "目标额", Type: "decimal"}}},
+	}
+	st := func(when string) engine.StatementAssertion {
+		return engine.StatementAssertion{Kind: "statement", DatasetID: "sales", Description: "完成率", Objects: []engine.StatementObject{{Name: "{STORENAME}"}},
+			When: when, Keywords: []string{"未达标"}}
+	}
+	result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "完成", Statements: []engine.StatementAssertion{
+		st("sum({销售额}) / {target:目标额} < 0.9"), st("{target:NOPE} > 0"), st("{other:TARGETAMT} > 0"),
+	}}}}
+	result.DropInvalidStatements()
+	if dropped := sanitizeRuleStatements(&result, fields); dropped != 2 {
+		t.Fatalf("dropped %d, want 2", dropped)
+	}
+	if got := result.LogicCards[0].Statements[0].When; got != "sum({SALESAMT}) / {target:TARGETAMT} < 0.9" {
+		t.Fatalf("when = %q", got)
+	}
+}
+
+func TestSanitizeDropsGroupsShadowedByAnUnconditionalBranch(t *testing.T) {
+	fields := map[string]optimizationDataset{"ds1": {Name: "销售", Fields: []optimizationField{
+		{Field: "SALESAMT", Type: "decimal"}, {Field: "GROSSPROFIT", Type: "decimal"}, {Field: "REGION", Type: "string"}}}}
+	obj := []engine.StatementObject{{Name: "{REGION}"}}
+	margin := "sum({GROSSPROFIT}) / sum({SALESAMT}) * 100"
+	result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "毛利", Statements: []engine.StatementAssertion{
+		// The 偏低 branch lost its condition: it would shadow the absent one.
+		{Kind: "statement", Description: "偏低", Objects: obj, Group: "毛利", Priority: 1, Keywords: []string{"毛利率偏低"}},
+		{Kind: "statement", Description: "正常", Objects: obj, When: margin + " >= 18", Group: "毛利", Priority: 2, Expect: "absent", Keywords: []string{"毛利率偏低"}},
+		// A catch-all as the last branch is fine.
+		{Kind: "statement", Description: "超额", Objects: obj, When: margin + " >= 30", Group: "高毛利", Priority: 1, Keywords: []string{"高毛利"}},
+		{Kind: "statement", Description: "其余", Objects: obj, Group: "高毛利", Priority: 2, Expect: "absent", Keywords: []string{"高毛利"}},
+	}}}}
+	result.DropInvalidStatements()
+	if dropped := sanitizeRuleStatements(&result, fields); dropped != 2 {
+		t.Fatalf("dropped %d, want 2", dropped)
+	}
+	st := result.LogicCards[0].Statements
+	if len(st) != 2 || st[0].Group != "高毛利" || st[0].ID != "s1" || st[1].ID != "s2" {
+		t.Fatalf("kept %+v", st)
+	}
+}
+
+func TestSanitizeDropsTotalsOfRatiosAndAverages(t *testing.T) {
+	fields := map[string]optimizationDataset{"ds1": {Name: "科室", Fields: []optimizationField{
+		{Field: "DRUGREVENUE", Label: "药品收入", Type: "decimal"}, {Field: "AVGLOS", Label: "平均住院日", Type: "decimal"}}}}
+	total := func(result, source string) engine.RuleAssertion {
+		return engine.RuleAssertion{Kind: engine.AssertionTotal, DatasetID: "ds1", Description: result, ResultField: result, SourceField: source, Metric: "sum"}
+	}
+	result := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "科室", Assertions: []engine.RuleAssertion{
+		total("药品收入合计", "DRUGREVENUE"), total("药占比", "DRUGREVENUE"), total("住院日合计", "AVGLOS"), total("bed_usage_rate", "DRUGREVENUE"),
+	}}}}
+	if dropped := sanitizeRuleAssertions(&result, fields); dropped != 3 {
+		t.Fatalf("dropped %d, want 3: %+v", dropped, result.LogicCards[0].Assertions)
+	}
+	if a := result.LogicCards[0].Assertions; len(a) != 1 || a[0].ResultField != "药品收入合计" {
+		t.Fatalf("kept %+v", a)
 	}
 }

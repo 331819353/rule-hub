@@ -351,7 +351,8 @@ test('runUnifiedAgent keeps only the last of several submit calls in one turn wi
 
   assert.deepEqual(result, canonical)
   assert.equal(turn, 2, 'no extra model turn is needed to resubmit')
-  assert.deepEqual(submitted, [canonical], 'only the last submit call reaches the platform')
+  // The runner adds its own platformFinalSubmission flag to submit calls.
+  assert.deepEqual(submitted.map(({ platformFinalSubmission, ...rest }) => rest), [canonical], 'only the last submit call reaches the platform')
   assert.deepEqual(resets, ['retry'], 'only the in-message restart resets; skipping the earlier draft does not')
   const finalTitle = deltas.slice(deltas.findLastIndex(d => d.type === 'title' && d.delta.startsWith('主'))).filter(d => d.type === 'title').map(d => d.delta).join('')
   assert.equal(finalTitle, canonical.title)
@@ -559,4 +560,31 @@ test('runUnifiedAgent re-sends a turn with older results pruned after a context 
     }),
     err => err instanceof WorkflowIncompleteError && err.reason === 'context_overflow',
   )
+})
+
+test('runUnifiedAgent marks only the last possible submission as final, overriding the model', async t => {
+  const tools = [
+    { name: 'get_topic_context', description: 'Context', inputSchema: { type: 'object', properties: {} } },
+    { name: 'submit_topic_conclusion', description: 'Submit', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+  ]
+  const flags = []
+  const mcpUrl = await startMockMcp(t, {
+    tools,
+    onCall: (_name, args) => {
+      flags.push(args.platformFinalSubmission)
+      // The platform delivers the final submission instead of rejecting it.
+      if (args.platformFinalSubmission) {
+        return { content: [{ type: 'text', text: '{}' }], structuredContent: { accepted: true, conclusion: { title: 'ok' } } }
+      }
+      return { content: [{ type: 'text', text: 'invalid' }], structuredContent: { accepted: false, feedback: 'invalid' }, isError: true }
+    },
+  })
+  // The model tries to set the flag itself; the runner overrides it.
+  const result = await runUnifiedAgent({
+    skill: 'analysis-topic', mcpUrl, executionToken: 'tok', model: testModel, maxSubmissions: 3,
+    signal: AbortSignal.timeout(10_000),
+    streamFn: streamFromMessage(makeAssistantMessage([{ type: 'toolCall', id: 's1', name: 'submit_topic_conclusion', arguments: { title: 'x', platformFinalSubmission: true } }])),
+  })
+  assert.deepEqual(result, { title: 'ok' })
+  assert.deepEqual(flags, [false, false, true])
 })

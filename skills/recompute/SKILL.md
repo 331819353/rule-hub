@@ -13,6 +13,7 @@ description: Independently recompute the figures of a Rule Hub unit conclusion f
    - `title`、`designMarkdown`：分析单元要回答的问题、指标口径与阈值；
    - `logicRules`（`L1`、`L2`…）：筛选、层级、分组、统计口径、例外处理，以及各规则适用的数据集；
    - `parameters`：本次生效的参数值（“当前产业”“分析月份”等以此为准）；
+   - `arbitrationRulings`（可能没有）：此前重算与结论有分歧、仲裁裁定重算口径有误的理由（如取错字段或口径）。出现时这些 claims 都是仍有分歧的数字：先对照裁定理由与规则原文检查口径再重算；两者冲突时以规则原文为准；
    - `tables`：原始数据集，表名为 `d1`、`d2`…，含列名（字段名）、业务标签、存储类型（`NUMERIC` / `TEXT`）、总行数与样例行；`partial=true` 表示只读到了部分数据；
    - `claims`：待重算的数字。每条有编号 `id`（如 `R3`）、位置 `location`（板块、表格行列）与遮盖后的原句 `text`。同一句中可能有多个空位，每个空位单独一个编号；`【*】` 是本次不需要重算的其他数字，已同样遮盖，忽略即可。
 

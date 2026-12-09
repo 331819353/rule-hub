@@ -171,3 +171,43 @@ func TestArbitrationMissingRunnerKeepsDispute(t *testing.T) {
 		t.Fatalf("report = %+v", rep)
 	}
 }
+
+func TestRecomputeFollowsArbitrationRulingsForRemainingFigures(t *testing.T) {
+	// The recompute misreads the rule for both figures. The main agent
+	// disputes only R1; arbitration upholds the conclusion, and R2 — the same
+	// misreading — is recomputed once more following the ruling instead of
+	// staying mismatched.
+	var tasks []*recomputeTask
+	run := func(ctx context.Context, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
+		tasks = append(tasks, task)
+		out := map[string]recomputeAnswer{}
+		for _, c := range task.Claims {
+			wrong, right := "170", "180"
+			if strings.Contains(c.Masked, "占比 【"+c.ID+"】") {
+				wrong, right = "30", "37"
+			}
+			v := wrong
+			if len(task.Rulings) > 0 {
+				v = right
+			}
+			out[c.ID] = recomputeAnswer{Value: mustRat(t, v), SQL: "SELECT " + v}
+		}
+		return out, nil
+	}
+	var arbitrations []*arbitrationTask
+	h := recomputeGateHandler(t, recomputeEnforce, run)
+	h.arbitrationRun = fakeArbiter(t, verdictConclusion, &arbitrations)
+	if res := submitSales(h, "180", "37.0", nil); !res.IsError {
+		t.Fatal("expected a rejection")
+	}
+	if res := submitSales(h, "180", "37.0", []body{{"claim": "R1", "reason": "L1 口径含退款冲回 10 元"}}); res.IsError {
+		t.Fatalf("rejected: %+v", res.StructuredContent)
+	}
+	rep := h.acceptedReport().Recompute
+	if len(tasks) != 2 || len(tasks[1].Claims) != 1 || tasks[1].Claims[0].ID != "R2" || len(tasks[1].Rulings) != 1 {
+		t.Fatalf("recompute tasks = %+v", tasks)
+	}
+	if rep.Status != recomputePassed && rep.Status != recomputePartial || rep.Upheld != 1 || rep.Matched != 1 || rep.Mismatched != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+}

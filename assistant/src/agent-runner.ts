@@ -30,6 +30,9 @@ const maxRepairTurns = 18
 const recomputeWrapUpTurns = 4
 
 const defaultMaxSubmissions = 5
+// finalSubmissionArg marks a submit call as the run's last chance; the
+// platform then delivers instead of rejecting (see execute below).
+const finalSubmissionArg = 'platformFinalSubmission'
 const defaultMaxModelRetries = 2
 const defaultModelInactivityTimeoutMs = 25_000
 const maxRetryDelayMs = 2_000
@@ -452,8 +455,19 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
           log(`第 ${submissions} 次提交「${label}」。`, undefined, 'validating')
         }
         let result: McpToolCallResult
+        // The platform must not send back the last submission this run can
+        // make (the submission cap, or no turn left to repair after another
+        // rejection): it delivers it with its checks marked unverified rather
+        // than losing the conclusion. The flag is always set here, so the
+        // model cannot set it itself.
+        let callArgs = asRecord(args)
+        if (isSubmit) {
+          const lastChance = submissions >= maxSubmissions ||
+            turns >= maxTurns + Math.min((rejected + 1) * repairTurnsPerRejection, maxRepairTurns)
+          callArgs = { ...callArgs, [finalSubmissionArg]: lastChance }
+        }
         try {
-          result = await mcp.callTool(def.name, asRecord(args), effectiveSignal)
+          result = await mcp.callTool(def.name, callArgs, effectiveSignal)
         } catch (error) {
           if (signal.aborted) throw error
           if (error instanceof McpError && (error.status === 401 || error.status === 403)) {

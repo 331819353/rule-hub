@@ -121,6 +121,10 @@ type recomputeTask struct {
 	Missing []string
 	Inputs  []conclusionDatasetInput
 	Claims  []recomputeClaim
+	// Rulings are the reasons of arbitration verdicts that found the
+	// conclusion right and an earlier recompute wrong (a misread column or
+	// rule): a rerun for the figures still in disagreement follows them.
+	Rulings []string
 	// thresholds holds the numbers written in the design and rules; a claim
 	// may be answered as a threshold only when its figure is one of them.
 	thresholds *numberLedger
@@ -156,6 +160,8 @@ type recomputeState struct {
 	verdicts     map[string]*arbitrationVerdict
 	arbitrated   map[string]bool
 	arbitrations int
+	// rerun marks claim keys recomputed again following arbitration rulings.
+	rerun map[string]bool
 }
 
 // recomputeReport is the outcome of the recompute gate, saved with the
@@ -754,12 +760,97 @@ func (h *ruleConfigMCPHandler) checkRecompute(ctx context.Context, report *topic
 		rep = compareRecompute(h.recomputeMode, claims, figures, st, byID)
 		h.mu.Unlock()
 	}
+	// When arbitration found the recompute misread the rules, the figures it
+	// still disagrees on are likely the same misreading: they are recomputed
+	// once more following the rulings, instead of each needing a dispute.
+	if h.recomputeWithRulings(ctx, claims, rep) {
+		h.mu.Lock()
+		rep = compareRecompute(h.recomputeMode, claims, figures, st, byID)
+		h.mu.Unlock()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if n := rep.notSelected(); n > 0 {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("结论共 %d 个数字，按优先级（计算得出的数字优先、各板块轮流）选取 %d 个重算，%d 个未选取", figures, rep.Total, n))
 	}
 	return rep
+}
+
+// recomputeMaxRulings caps the arbitration rulings given to a rerun.
+const recomputeMaxRulings = 12
+
+// recomputeWithRulings reruns the recompute for the claims rep still finds
+// mismatched (not arbitrated) once arbitration has upheld the conclusion
+// against the recompute, giving the run the rulings' reasons. Each claim is
+// rerun at most once; the usual run limit and time budget apply. It reports
+// whether any answer was replaced.
+func (h *ruleConfigMCPHandler) recomputeWithRulings(ctx context.Context, claims []recomputeClaim, rep *recomputeReport) bool {
+	h.mu.Lock()
+	st := h.recompute
+	var rulings []string
+	seen := map[string]bool{}
+	keys := make([]string, 0, len(st.verdicts))
+	for k := range st.verdicts {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		v := st.verdicts[k]
+		reason := strings.TrimSpace(v.Reason)
+		if v.Side != verdictConclusion || reason == "" || seen[reason] || len(rulings) >= recomputeMaxRulings {
+			continue
+		}
+		seen[reason] = true
+		rulings = append(rulings, clipBytes(reason, 600))
+	}
+	var pending []recomputeClaim
+	for i, res := range rep.Claims {
+		if i >= len(claims) || res.Status != recomputeMismatched || res.Verdict != "" || st.rerun[claims[i].key] {
+			continue
+		}
+		pending = append(pending, claims[i])
+	}
+	runs := st.runs
+	h.mu.Unlock()
+	if len(rulings) == 0 || len(pending) == 0 || h.recomputeRun == nil {
+		return false
+	}
+	budget := h.recomputeBudget()
+	switch {
+	case runs >= recomputeMaxRuns:
+		h.addRecomputeNote(fmt.Sprintf("已达到 %d 次重算上限，%d 个不一致的数字未按仲裁口径复算", recomputeMaxRuns, len(pending)))
+		return false
+	case budget < recomputeMinBudget:
+		h.addRecomputeNote(fmt.Sprintf("剩余时间不足，%d 个不一致的数字未按仲裁口径复算", len(pending)))
+		return false
+	}
+	h.mu.Lock()
+	st.runs++
+	if st.rerun == nil {
+		st.rerun = map[string]bool{}
+	}
+	for _, c := range pending {
+		st.rerun[c.key] = true
+	}
+	n := st.runs
+	h.mu.Unlock()
+	task := h.recomputeTaskFor(pending)
+	task.Rulings = rulings
+	answers, err := h.recomputeRun(ctx, task, budget)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	replaced := false
+	for _, c := range pending {
+		if a, ok := answers[c.ID]; ok {
+			a := a
+			st.results[c.key] = &a
+			replaced = true
+		}
+	}
+	if err != nil {
+		st.notes = append(st.notes, fmt.Sprintf("第 %d 次重算（按仲裁口径复算）未完成：%s", n, clipBytes(err.Error(), 200)))
+	}
+	return replaced
 }
 
 // reusable returns, for a claim not yet recomputed, a copy of a value

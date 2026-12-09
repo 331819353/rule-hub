@@ -387,13 +387,27 @@ func mcpExprTime(v any) (time.Time, bool) {
 // the current columns so unknown fields fail at compile time, not per row.
 // It returns the root node and the referenced field names.
 func compileMCPExpr(expr string, resolve func(string) (string, bool)) (mcpExprNode, []string, error) {
+	return compileMCPExprWith(expr, resolve, false)
+}
+
+// compileStatementExpr parses an expression of a statement assertion, which
+// may also use the object aggregates (sum, avg, count, min_of, max_of,
+// sum_once): an object that spans several rows (a region over its stores'
+// category rows) is judged on its totals.
+func compileStatementExpr(expr string, resolve func(string) (string, bool)) (mcpExprNode, []string, error) {
+	return compileMCPExprWith(expr, resolve, true)
+}
+
+// compileMCPExprWith parses an expression; aggregates enables the object
+// aggregates, which only statement assertions evaluate over an object's rows.
+func compileMCPExprWith(expr string, resolve func(string) (string, bool), aggregates bool) (mcpExprNode, []string, error) {
 	if strings.TrimSpace(expr) == "" {
 		return nil, nil, fmt.Errorf("expr must not be empty")
 	}
 	if len([]rune(expr)) > mcpExprMaxLength {
 		return nil, nil, fmt.Errorf("expr exceeds %d characters", mcpExprMaxLength)
 	}
-	p := &mcpExprParser{src: []rune(expr), resolve: resolve}
+	p := &mcpExprParser{src: []rune(expr), resolve: resolve, aggregates: aggregates}
 	node, err := p.parseOr()
 	if err != nil {
 		return nil, nil, err
@@ -421,6 +435,9 @@ type mcpExprParser struct {
 	resolve func(string) (string, bool)
 	fields  []string
 	depth   int
+	// aggregates enables the object aggregates; inAggregate rejects nesting.
+	aggregates  bool
+	inAggregate bool
 }
 
 func (p *mcpExprParser) skipSpace() {
@@ -697,6 +714,9 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		return nil, fmt.Errorf("unknown identifier %q (reference fields as {字段}, functions: round, abs, pct, growth, min, max, range_min, range_max, if, days_between, hours_between; logic: and, or, not)", name)
 	}
 	p.pos++
+	if mcpAggregateNames[name] {
+		return p.parseAggregate(name)
+	}
 	switch name {
 	case "days_between", "hours_between":
 		var fields []string
@@ -763,4 +783,140 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		return mcpExprCall{name: name, args: args}, nil
 	}
 	return nil, fmt.Errorf("unsupported function %q (allowed: round, abs, pct, growth, min, max, range_min, range_max, pick, if, days_between, hours_between)", name)
+}
+
+// mcpGroupRowsKey is the reserved key under which a statement check attaches
+// all rows of a multi-row object to the row it evaluates (see groupedRow).
+// Field names never start with a NUL byte, so it cannot clash with a column.
+const mcpGroupRowsKey = "\x00rows"
+
+// mcpAggregateNames are the object aggregates of statement expressions.
+var mcpAggregateNames = map[string]bool{"sum": true, "avg": true, "count": true, "min_of": true, "max_of": true, "sum_once": true}
+
+// groupedRow returns the row a multi-row object is evaluated on: its first
+// row (fields outside aggregates read it) carrying all rows for aggregates.
+// A single row is returned unchanged.
+func groupedRow(rows []body) body {
+	if len(rows) == 1 {
+		return rows[0]
+	}
+	out := make(body, len(rows[0])+1)
+	for k, v := range rows[0] {
+		out[k] = v
+	}
+	out[mcpGroupRowsKey] = rows
+	return out
+}
+
+// mcpGroupRows returns the rows an aggregate runs over: the object's rows
+// attached by groupedRow, or the row itself for a single-row object.
+func mcpGroupRows(row body) []body {
+	if rows, ok := row[mcpGroupRowsKey].([]body); ok {
+		return rows
+	}
+	return []body{row}
+}
+
+// mcpExprAggregate aggregates a per-row expression over an object's rows:
+// sum/avg/min_of/max_of over the non-empty values (empty when none), count of
+// rows, and sum_once(key, x) summing x once per distinct key (an attribute
+// such as a store's floor area repeated on each of its category rows).
+type mcpExprAggregate struct {
+	name  string
+	key   string // sum_once: the field whose distinct values count once
+	inner mcpExprNode
+}
+
+// eval computes the aggregate over the rows of row's object.
+func (n mcpExprAggregate) eval(row body) (*big.Rat, bool) {
+	rows := mcpGroupRows(row)
+	if n.name == "count" {
+		return new(big.Rat).SetInt64(int64(len(rows))), true
+	}
+	var acc *big.Rat
+	count := 0
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if n.name == "sum_once" {
+			k := cellText(r[n.key])
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+		}
+		v, ok := n.inner.eval(r)
+		if !ok {
+			continue
+		}
+		count++
+		switch {
+		case acc == nil:
+			acc = new(big.Rat).Set(v)
+		case n.name == "min_of":
+			if v.Cmp(acc) < 0 {
+				acc.Set(v)
+			}
+		case n.name == "max_of":
+			if v.Cmp(acc) > 0 {
+				acc.Set(v)
+			}
+		default:
+			acc.Add(acc, v)
+		}
+	}
+	if acc == nil {
+		return nil, false
+	}
+	if n.name == "avg" {
+		acc.Quo(acc, new(big.Rat).SetInt64(int64(count)))
+	}
+	return acc, true
+}
+
+// parseAggregate parses the arguments of an object aggregate after "name(":
+// count() takes none, sum_once a key field and a value, the others a value.
+func (p *mcpExprParser) parseAggregate(name string) (mcpExprNode, error) {
+	if !p.aggregates {
+		return nil, fmt.Errorf("%s 只能用于表述断言（按对象的多行汇总），加工步骤请用 aggregate", name)
+	}
+	if p.inAggregate {
+		return nil, fmt.Errorf("%s 不能嵌套在另一个汇总函数中", name)
+	}
+	p.inAggregate = true
+	defer func() { p.inAggregate = false }()
+	n := mcpExprAggregate{name: name}
+	if name == "count" {
+		if p.peek() != ')' {
+			return nil, fmt.Errorf("count() takes no arguments")
+		}
+		p.pos++
+		return n, nil
+	}
+	if name == "sum_once" {
+		if p.peek() != '{' {
+			return nil, fmt.Errorf("sum_once 的第一个参数须为字段，如 sum_once({门店编码}, {经营面积})")
+		}
+		key, err := p.parseFieldRef()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek() != ',' {
+			return nil, fmt.Errorf("sum_once takes a key field and a value")
+		}
+		p.pos++
+		n.key = key
+	}
+	inner, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectText(inner); err != nil {
+		return nil, err
+	}
+	if p.peek() != ')' {
+		return nil, fmt.Errorf("%s takes exactly one value", name)
+	}
+	p.pos++
+	n.inner = inner
+	return n, nil
 }

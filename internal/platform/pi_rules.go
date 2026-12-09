@@ -774,6 +774,40 @@ func conditionFieldBySamples(ds optimizationDataset, field, op string, value any
 // placeholderPattern matches {param:…} and {ctx:…} references in a value.
 var placeholderPattern = regexp.MustCompile(`\{(?:param|ctx):[^{}]+\}`)
 
+// nonAdditiveName reports whether a field name or label names a ratio,
+// share or average — a figure whose total is not the sum of its rows.
+func nonAdditiveName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, w := range []string{"率", "占比", "比例", "比重", "比值", "平均", "均值", "人均", "单价", "%"} {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	tokens := strings.FieldsFunc(lower, func(r rune) bool { return r < 'a' || r > 'z' })
+	for _, t := range tokens {
+		switch {
+		case t == "rate" || t == "ratio" || t == "pct" || t == "percent" || t == "share" || t == "mean" || t == "average":
+			return true
+		case strings.HasPrefix(t, "avg") || strings.HasPrefix(t, "pct") || strings.HasSuffix(t, "rate") || strings.HasSuffix(t, "ratio") || strings.HasSuffix(t, "pct"):
+			return true
+		}
+	}
+	return false
+}
+
+// fieldText is a field's name with its label, for nonAdditiveName.
+func fieldText(ds optimizationDataset, field string) string {
+	for _, f := range ds.Fields {
+		if f.Field == field {
+			return f.Field + " " + f.Label
+		}
+	}
+	return field
+}
+
 // sanitizeRuleAssertions keeps only assertions the field dictionary supports:
 // a dataset the card applies to with fields available, and condition and
 // source fields that exist in it (by field or label, normalized to the field).
@@ -830,6 +864,13 @@ func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]o
 				}
 				a.SourceField = field
 			}
+			// A total adds the result field up; a ratio or an average (药占比,
+			// 床位使用率, 平均住院日) does not add up, so such an assertion
+			// would always fail and push a correct conclusion back.
+			if a.Kind == engine.AssertionTotal && (nonAdditiveName(a.ResultField) || a.Metric != "count" && nonAdditiveName(fieldText(ds, a.SourceField))) {
+				dropped++
+				continue
+			}
 			a.ID = "a" + strconv.Itoa(len(kept)+1)
 			kept = append(kept, a)
 		}
@@ -862,6 +903,40 @@ func polishParameters(cfg engine.Config, assets map[string]parameterAsset) []bod
 // statementFieldRef matches {字段} references (not {param:…} or {ctx:…}).
 var statementFieldRef = regexp.MustCompile(`\{([^{}:]+)\}`)
 
+// dropShadowedGroups removes the branches of every group in which a branch
+// without a condition (when) comes before, or ties with, another branch: the
+// platform takes the first applicable branch by priority, so that branch
+// would apply to every object and the later ones never could — e.g. a
+// 「毛利率偏低」 branch missing its「< 18%」 condition ahead of the「≥ 18%
+// 不输出」 branch, which would make the platform demand 「偏低」 of every
+// region. Such a group contradicts itself; checking it would push wrong
+// wording into the conclusion, so the whole group is dropped. It returns
+// the statements kept and how many were dropped.
+func dropShadowedGroups(statements []engine.StatementAssertion) ([]engine.StatementAssertion, int) {
+	bad := map[string]bool{}
+	for i, a := range statements {
+		if a.Kind != engine.StatementKind || a.Group == "" || strings.TrimSpace(a.When) != "" {
+			continue
+		}
+		for j, b := range statements {
+			if i != j && b.Kind == engine.StatementKind && b.Group == a.Group && b.Priority >= a.Priority {
+				bad[a.Group] = true
+			}
+		}
+	}
+	if len(bad) == 0 {
+		return statements, 0
+	}
+	kept := statements[:0:0]
+	for _, a := range statements {
+		if a.Kind == engine.StatementKind && bad[a.Group] {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, len(statements) - len(kept)
+}
+
 // sanitizeRuleStatements keeps only statement assertions the field
 // dictionary supports: bound to a dataset the card applies to (the card's
 // only dataset when unset), object condition fields and expression field
@@ -883,11 +958,32 @@ func sanitizeRuleStatements(result *engine.RuleOptimization, fields map[string]o
 		}
 		return "", false
 	}
+	// card is the card whose statements are being rewritten: references to
+	// another dataset ({数据集ID:字段}) must name one it applies to.
+	var card *engine.RuleCard
 	rewrite := func(ds optimizationDataset, expr string) (string, bool) {
 		if strings.TrimSpace(expr) == "" {
 			return expr, true
 		}
 		ok := true
+		expr = foreignFieldRef.ReplaceAllStringFunc(expr, func(m string) string {
+			sub := foreignFieldRef.FindStringSubmatch(m)
+			id := strings.TrimSpace(sub[1])
+			if id == "param" || id == "ctx" {
+				return m
+			}
+			other, found := fields[id]
+			if !found || other.Unavailable != "" || card == nil || !card.AppliesToDataset(id) {
+				ok = false
+				return m
+			}
+			field, found := resolve(other, sub[2])
+			if !found {
+				ok = false
+				return m
+			}
+			return "{" + id + ":" + field + "}"
+		})
 		out := statementFieldRef.ReplaceAllStringFunc(expr, func(m string) string {
 			field, found := resolve(ds, m[1:len(m)-1])
 			if !found {
@@ -899,11 +995,11 @@ func sanitizeRuleStatements(result *engine.RuleOptimization, fields map[string]o
 		if !ok {
 			return "", false
 		}
-		_, _, err := compileMCPExpr(out, func(name string) (string, bool) { return name, true })
+		_, _, err := compileStatementExpr(out, func(name string) (string, bool) { return name, true })
 		return out, err == nil
 	}
 	for i := range result.LogicCards {
-		card := &result.LogicCards[i]
+		card = &result.LogicCards[i]
 		var scopes []string
 		for id, ds := range fields {
 			if card.AppliesToDataset(id) && ds.Unavailable == "" {
@@ -956,6 +1052,11 @@ func sanitizeRuleStatements(result *engine.RuleOptimization, fields map[string]o
 			}
 			a.ID = "s" + strconv.Itoa(len(kept)+1)
 			kept = append(kept, a)
+		}
+		kept, shadowed := dropShadowedGroups(kept)
+		dropped += shadowed
+		for j := range kept {
+			kept[j].ID = "s" + strconv.Itoa(j+1)
 		}
 		if len(kept) == 0 {
 			kept = nil

@@ -158,6 +158,10 @@ func (h *recomputeMCPHandler) getContext() mcpToolResult {
 	if len(t.Missing) > 0 {
 		payload["missingDatasets"] = t.Missing
 	}
+	if len(t.Rulings) > 0 {
+		payload["arbitrationRulings"] = t.Rulings
+		payload["notice"] = payload["notice"].(string) + "此前重算与结论有分歧，仲裁对照规则与原始数据裁定结论正确、重算口径有误，arbitrationRulings 是裁定理由（例如取错了字段或口径）。这些 claims 是仍有分歧的数字，请先对照裁定理由与规则原文检查口径，再独立重算；裁定理由与规则原文冲突时以规则原文为准。"
+	}
 	return mcpToolOK(payload)
 }
 

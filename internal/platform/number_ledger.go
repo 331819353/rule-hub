@@ -450,6 +450,10 @@ func exprLiterals(n mcpExprNode, out *[]mcpExprNumber) {
 		exprLiterals(x.right, out)
 	case mcpExprNot:
 		exprLiterals(x.inner, out)
+	case mcpExprAggregate:
+		if x.inner != nil {
+			exprLiterals(x.inner, out)
+		}
 	case mcpExprCall:
 		for i, arg := range x.args {
 			// Decimal places and range bounds are settings, not figures.

@@ -647,3 +647,23 @@ func TestRecomputeReusesResultsForRewordedSentence(t *testing.T) {
 		t.Fatalf("claims = %+v", rep.Claims)
 	}
 }
+
+func TestFinalSubmissionIsDeliveredUnverified(t *testing.T) {
+	// The assistant marks the run's last possible submission: the gate
+	// delivers it as unverified instead of sending it back and losing it.
+	runs := 0
+	var seen []recomputeClaim
+	h := recomputeGateHandler(t, recomputeEnforce, fakeRecomputeAgent(t, &runs, &seen))
+	raw, _ := json.Marshal(body{
+		"title":                   "渠道销售结论",
+		"sections":                []body{{"heading": "概况", "layout": "bullets", "items": []string{"线上销售额 180 元，占比 37.0%"}}},
+		"references":              []body{{"dataset": "d1", "row": 1}},
+		"platformFinalSubmission": true,
+	})
+	if res := h.call(context.Background(), "submit_unit_conclusion", raw); res.IsError {
+		t.Fatalf("final submission rejected: %+v", res.StructuredContent)
+	}
+	if rep := h.acceptedReport().Recompute; rep.Status != recomputeUnverified || rep.Mismatched != 1 {
+		t.Fatalf("report = %+v", rep)
+	}
+}

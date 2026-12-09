@@ -515,6 +515,19 @@ func (h *ruleConfigMCPHandler) cardDatasets(card engine.RuleCard) []string {
 	return ids
 }
 
+// mapForeignRefs rewrites {数据集ID:字段} references of a statement
+// expression from the rule's dataset scopes to the agent's ids (d1…); an
+// unknown scope is left as is and the check reports it as unchecked.
+func (h *ruleConfigMCPHandler) mapForeignRefs(expr string) string {
+	return foreignFieldRef.ReplaceAllStringFunc(expr, func(m string) string {
+		sub := foreignFieldRef.FindStringSubmatch(m)
+		if id, ok := h.job.ids[strings.TrimSpace(sub[1])]; ok {
+			return "{" + id + ":" + sub[2] + "}"
+		}
+		return m
+	})
+}
+
 // logicCardRefs numbers the logic cards L1, L2… and attaches their
 // assertions with dataset scopes mapped to d-ids: the polisher's when the card
 // has any, otherwise those the agent declared before processing.
@@ -540,9 +553,12 @@ func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
 			}
 			st.DatasetID = id
 			// Values that take their figure from another dataset: map it too
-			// (an unmapped one is left as is and reported as unchecked).
+			// (an unmapped one is left as is and reported as unchecked), and
+			// so are {数据集ID:字段} references in the expressions.
+			st.When = h.mapForeignRefs(st.When)
 			st.Values = slices.Clone(st.Values)
 			for k, v := range st.Values {
+				st.Values[k].Expr = h.mapForeignRefs(v.Expr)
 				if v.DatasetID != "" {
 					if vid, ok := h.job.ids[v.DatasetID]; ok {
 						st.Values[k].DatasetID = vid
@@ -1183,8 +1199,14 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	var extra struct {
 		Context           map[string]any     `json:"context"`
 		RecomputeDisputes []recomputeDispute `json:"recomputeDisputes"`
+		// PlatformFinalSubmission is set by the assistant runner (never the
+		// model) on the run's last possible submission: the gates then
+		// deliver it marked unverified instead of sending it back, so a
+		// conclusion is never lost to the sum of the gates' retries.
+		PlatformFinalSubmission bool `json:"platformFinalSubmission"`
 	}
 	_ = json.Unmarshal(rawArgs, &extra)
+	final := extra.PlatformFinalSubmission
 	h.recordContext(extra.Context)
 	report, err := candidate.finish(h.groundingInputs())
 	if err != nil || report == nil {
@@ -1208,7 +1230,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 		return h.acceptGroupFinding(report, verification)
 	}
 	h.mu.Lock()
-	if verification.Status == verificationFailed && allowGateRejection(h.gateRejections, h.gateLastFailures, len(verification.Failures)) {
+	if verification.Status == verificationFailed && !final && allowGateRejection(h.gateRejections, h.gateLastFailures, len(verification.Failures)) {
 		h.gateRejections++
 		h.gateLastFailures = len(verification.Failures)
 		h.mu.Unlock()
@@ -1229,7 +1251,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 		numbers = checkConclusionNumbers(report, h.numberLedger(), h.numberMode)
 		if numbers.Status == numberCheckUnmatched && h.numberMode == numberCheckEnforce {
 			h.mu.Lock()
-			if h.numberRejections < numberGateMaxRejects {
+			if h.numberRejections < numberGateMaxRejects && !final {
 				h.numberRejections++
 				h.mu.Unlock()
 				feedback := numbers.gateFeedback()
@@ -1248,7 +1270,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	recomputed := h.checkRecompute(ctx, report, extra.RecomputeDisputes)
 	if recomputed != nil && recomputed.Status == recomputeMismatched && h.recomputeMode == recomputeEnforce {
 		h.mu.Lock()
-		if h.recompute.rejections < recomputeGateMaxRejects {
+		if h.recompute.rejections < recomputeGateMaxRejects && !final {
 			h.recompute.rejections++
 			h.mu.Unlock()
 			feedback := recomputed.gateFeedback()

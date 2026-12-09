@@ -162,10 +162,152 @@ func (sc *statementScope) compileExpr(in conclusionDatasetInput, expr string) (m
 	if err != nil {
 		return nil, err
 	}
-	node, _, err := compileMCPExpr(expr, func(name string) (string, bool) {
+	node, _, err := compileStatementExpr(expr, func(name string) (string, bool) {
+		if ds, field, ok := sc.foreignRef(in, name); ok {
+			return ds + ":" + field, true
+		}
 		return resolveDatasetColumn(in.Columns, firstRow(in.Rows), name)
 	})
 	return node, err
+}
+
+// foreignFieldRef matches {数据集ID:字段} in a statement expression; the
+// param: and ctx: prefixes are substituted before and never reach it.
+var foreignFieldRef = regexp.MustCompile(`\{([^{}:]+):([^{}]+)\}`)
+
+// foreignRef resolves "数据集ID:字段" naming a column of another dataset of
+// the analysis to that dataset and field. The key "d2:TARGETAMT" is what the
+// evaluated row carries (see withLinkedFields).
+func (sc *statementScope) foreignRef(in conclusionDatasetInput, name string) (string, string, bool) {
+	ds, field, ok := strings.Cut(name, ":")
+	ds, field = strings.TrimSpace(ds), strings.TrimSpace(field)
+	if !ok || ds == in.ID {
+		return "", "", false
+	}
+	other, found := sc.inputs[ds]
+	if !found {
+		return "", "", false
+	}
+	col, found := resolveDatasetColumn(other.Columns, firstRow(other.Rows), field)
+	return ds, col, found
+}
+
+// withLinkedFields attaches to an object's rows the other-dataset fields its
+// expressions reference ({d2:目标}): each such dataset's rows for the object
+// (linkedRows) must agree on every referenced field, whose value is then set
+// on each of the object's rows under "d2:目标". Without such references the
+// rows are returned as they are.
+func (sc *statementScope) withLinkedFields(in conclusionDatasetInput, obj engine.StatementObject, rows []body, exprs ...string) ([]body, error) {
+	refs := map[string][]string{}
+	var order []string
+	for _, expr := range exprs {
+		expr, err := sc.substExpr(expr)
+		if err != nil {
+			continue // reported when the expression itself is compiled
+		}
+		for _, m := range foreignFieldRef.FindAllStringSubmatch(expr, -1) {
+			ds, field, ok := sc.foreignRef(in, m[1]+":"+m[2])
+			if !ok {
+				continue
+			}
+			if _, seen := refs[ds]; !seen {
+				order = append(order, ds)
+			}
+			if !slices.Contains(refs[ds], field) {
+				refs[ds] = append(refs[ds], field)
+			}
+		}
+	}
+	if len(order) == 0 {
+		return rows, nil
+	}
+	extra := body{}
+	for _, ds := range order {
+		linked, err := sc.linkedRows(in, rows, sc.inputs[ds], obj.Conditions)
+		if err != nil {
+			return nil, err
+		}
+		if len(linked) == 0 {
+			return nil, fmt.Errorf("在数据集 %s 中找不到与对象对应的行（按对象条件与两表共有的编码、名称、期间等字段对应）", ds)
+		}
+		for _, field := range refs[ds] {
+			v := linked[0][field]
+			for _, r := range linked[1:] {
+				if cellText(r[field]) != cellText(v) {
+					return nil, fmt.Errorf("在数据集 %s 中对应到 %d 行且「%s」取值不同，无法确定对象的取值", ds, len(linked), field)
+				}
+			}
+			extra[ds+":"+field] = v
+		}
+	}
+	out := make([]body, len(rows))
+	for i, row := range rows {
+		r := make(body, len(row)+len(extra))
+		for k, v := range row {
+			r[k] = v
+		}
+		for k, v := range extra {
+			r[k] = v
+		}
+		out[i] = r
+	}
+	return out, nil
+}
+
+// linkedRows finds an object's rows in another dataset: rows meeting the
+// object's conditions on the fields that dataset also has, and equal to the
+// object on the text columns the two datasets share (by field or label,
+// ignoring case and underscores) whose value is the same on all of the
+// object's rows: its code, name, period and so on. The shared columns only
+// narrow a match the conditions leave ambiguous, and a column that would
+// leave no row is not a key (two tables can name different things alike).
+// Numeric columns are not keys, so a shared amount never narrows the match.
+func (sc *statementScope) linkedRows(in conclusionDatasetInput, rows []body, other conclusionDatasetInput, conds []engine.AssertionCondition) ([]body, error) {
+	var usable []engine.AssertionCondition
+	for _, c := range conds {
+		if col := statementColumn(other, c.Field); col != "" {
+			c.Field = col
+			usable = append(usable, c)
+		}
+	}
+	cand, err := sc.locate(other, usable)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range in.Columns {
+		if len(cand) <= 1 {
+			break
+		}
+		value, ok := rows[0][col.Field].(string)
+		value = strings.TrimSpace(value)
+		if !ok || value == "" {
+			continue
+		}
+		same := true
+		for _, r := range rows[1:] {
+			if v, ok := r[col.Field].(string); !ok || !strings.EqualFold(strings.TrimSpace(v), value) {
+				same = false
+				break
+			}
+		}
+		ocol := statementColumn(other, col.Field)
+		if col.Label != "" && ocol == "" {
+			ocol = statementColumn(other, col.Label)
+		}
+		if !same || ocol == "" {
+			continue
+		}
+		kept := cand[:0:0]
+		for _, r := range cand {
+			if v, ok := r[ocol].(string); ok && strings.EqualFold(strings.TrimSpace(v), value) {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) > 0 {
+			cand = kept
+		}
+	}
+	return cand, nil
 }
 
 // locate finds the rows of a dataset that satisfy an object's conditions;
@@ -351,6 +493,38 @@ func rowObjectNames(in conclusionDatasetInput, name string, rows []body, conclus
 	return out
 }
 
+// multiRowError explains why a multi-row object's statement is not checked.
+func multiRowError(name string, rows int) error {
+	return fmt.Errorf("对象「%s」在数据中有 %d 行，判定条件或数值直接引用了逐行不同的字段，需用 sum()/avg()/count()/sum_once() 等按对象汇总后才能判断，平台暂不核对这一条", name, rows)
+}
+
+// objectSpansRows reports whether an object is one entity spread over rows:
+// some column holds the object's name (or an alias) on every row, as a
+// region's name on each of its stores' category rows.
+func objectSpansRows(in conclusionDatasetInput, names []string, rows []body) bool {
+	for _, col := range in.Columns {
+		match := true
+		for _, row := range rows {
+			v := strings.TrimSpace(cellText(row[col.Field]))
+			hit := false
+			for _, n := range names {
+				if v != "" && strings.EqualFold(v, strings.TrimSpace(n)) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // statementColumn resolves a {字段} placeholder to a column: its field, or
 // the field or label equal to it ignoring case and underscores.
 func statementColumn(in conclusionDatasetInput, ref string) string {
@@ -368,9 +542,12 @@ func statementColumn(in conclusionDatasetInput, ref string) string {
 	return ""
 }
 
-// sameOutcome reports whether a statement comes out the same on every row:
-// its condition and each value it shows from its own dataset. Expressions
-// that do not compile count as the same, so the check reports them itself.
+// sameOutcome reports whether a statement comes out the same whichever of an
+// object's rows its fields outside aggregates read: its condition and each
+// value it shows from its own dataset. Aggregates see all rows either way,
+// so a statement written on totals (sum({销售额})) is the same; one reading
+// a per-row figure directly is not. Expressions that do not compile count as
+// the same, so the check reports them itself.
 func (sc *statementScope) sameOutcome(in conclusionDatasetInput, a engine.StatementAssertion, rows []body) bool {
 	exprs := []string{}
 	if a.When != "" {
@@ -386,9 +563,12 @@ func (sc *statementScope) sameOutcome(in conclusionDatasetInput, a engine.Statem
 		if err != nil {
 			continue
 		}
-		first, firstOK := node.eval(rows[0])
-		for _, row := range rows[1:] {
-			r, ok := node.eval(row)
+		// Each row in turn is the one fields outside aggregates read.
+		first, firstOK := node.eval(groupedRow(rows))
+		for i := 1; i < len(rows); i++ {
+			order := append([]body{rows[i]}, rows[:i]...)
+			order = append(order, rows[i+1:]...)
+			r, ok := node.eval(groupedRow(order))
 			if ok != firstOK || ok && r.Cmp(first) != 0 {
 				return false
 			}
@@ -719,10 +899,13 @@ type statementTarget struct {
 	a    engine.StatementAssertion
 	// obj is the statement's object, kept to locate it in the datasets of
 	// values that take their figure from another dataset.
-	obj     engine.StatementObject
-	name    string
-	key     string
-	row     body
+	obj  engine.StatementObject
+	name string
+	key  string
+	row  body
+	// rows are the object's rows (several for a multi-row object), used to
+	// find it in another dataset by the keys they share.
+	rows    []body
 	holds   bool
 	result  *assertionResult
 	dataset conclusionDatasetInput
@@ -773,15 +956,18 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 	// on every object any rule talks about.
 	var targets []*statementTarget
 	type located struct {
-		card  logicCardRef
-		a     engine.StatementAssertion
-		obj   engine.StatementObject
-		name  string
-		key   string
-		all   []string // name and aliases, registered once objects are final
-		rows  []body
-		err   error
-		input conclusionDatasetInput
+		card logicCardRef
+		a    engine.StatementAssertion
+		obj  engine.StatementObject
+		name string
+		key  string
+		all  []string // name and aliases, registered once objects are final
+		rows []body
+		// grouped marks an object that spans all of rows (a region over its
+		// stores' rows): it is evaluated on groupedRow(rows).
+		grouped bool
+		err     error
+		input   conclusionDatasetInput
 	}
 	var objects []located
 	for _, card := range cards {
@@ -851,14 +1037,24 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			expanded = append(expanded, l)
 			continue
 		}
+		// The object's own name on every row (「华东」 in REGION on each of
+		// the region's rows) means one object spanning all of them.
+		if objectSpansRows(l.input, l.all, l.rows) {
+			l.grouped = true
+			if !sc.sameOutcome(l.input, l.a, l.rows) {
+				l.err = multiRowError(l.name, len(l.rows))
+			}
+			expanded = append(expanded, l)
+			continue
+		}
 		rowNames := rowObjectNames(l.input, l.name, l.rows, allText)
 		if rowNames == nil {
 			expanded = append(expanded, l)
 			continue
 		}
 		// Rows sharing a name (a store on each of its category rows) are one
-		// object when the statement comes out the same on each of them;
-		// otherwise it needs a total the rows do not hold.
+		// object spanning them: its fields outside aggregates must be the
+		// same on each row, totals come from sum()/avg()/… over its rows.
 		var order []string
 		groups := map[string][]body{}
 		display := map[string]string{}
@@ -872,9 +1068,9 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		}
 		for _, key := range order {
 			e := l
-			e.rows, e.name, e.key, e.all = groups[key][:1], display[key], key, []string{display[key]}
+			e.rows, e.name, e.key, e.all, e.grouped = groups[key], display[key], key, []string{display[key]}, true
 			if rows := groups[key]; len(rows) > 1 && !sc.sameOutcome(l.input, l.a, rows) {
-				e.err = fmt.Errorf("对象「%s」在数据中有 %d 行且判定条件或数值逐行不同，需先汇总才能判断，平台暂不核对这一条", display[key], len(rows))
+				e.err = multiRowError(display[key], len(rows))
 			}
 			expanded = append(expanded, e)
 		}
@@ -943,12 +1139,24 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			continue
 		case len(l.rows) == 0:
 			continue // the object has no row this period: nothing to say
-		case len(l.rows) > 1:
+		case len(l.rows) > 1 && !l.grouped:
 			res.Status, res.Detail = assertionUnchecked, fmt.Sprintf("对象条件定位到 %d 行，无法确定对象行", len(l.rows))
 			record(l.card.ID, res)
 			continue
 		}
-		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: l.rows[0], dataset: l.input, holds: true}
+		exprs := []string{l.a.When}
+		for _, v := range l.a.Values {
+			if v.DatasetID == "" || v.DatasetID == l.input.ID {
+				exprs = append(exprs, v.Expr)
+			}
+		}
+		rows, err := sc.withLinkedFields(l.input, l.obj, l.rows, exprs...)
+		if err != nil {
+			res.Status, res.Detail = assertionUnchecked, "无法取对象在其他数据集中的数值："+err.Error()
+			record(l.card.ID, res)
+			continue
+		}
+		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: groupedRow(rows), rows: rows, dataset: l.input, holds: true}
 		if l.a.When != "" {
 			node, err := sc.compileExpr(l.input, l.a.When)
 			if err != nil {
@@ -1106,6 +1314,12 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 				return res
 			}
 			rows, err := sc.locate(other, t.obj.Conditions)
+			if err == nil && len(rows) != 1 && len(t.rows) > 0 {
+				// A per-row or multi-row object: its rows there by shared keys.
+				if linked, lerr := sc.linkedRows(t.dataset, t.rows, other, t.obj.Conditions); lerr == nil && len(linked) > 0 {
+					rows = []body{groupedRow(linked)}
+				}
+			}
 			if err != nil || len(rows) != 1 {
 				detail := fmt.Sprintf("在数据集 %s 中定位到 %d 行", v.DatasetID, len(rows))
 				if err != nil {
