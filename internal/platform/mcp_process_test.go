@@ -137,7 +137,7 @@ func TestProcessDatasetRejectsInvalidSteps(t *testing.T) {
 		step mcpProcessStep
 		want string
 	}{
-		{"unknown op", mcpProcessStep{Op: "pivot"}, "unsupported op"},
+		{"unknown op", mcpProcessStep{Op: "unpivot"}, "unsupported op"},
 		{"unknown filter field", mcpProcessStep{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "nope", Op: "eq", Value: 1}}}, "unknown field"},
 		{"derive existing field", mcpProcessStep{Op: "derive", Field: "金额", Expr: "{金额} * 2"}, "already exists"},
 		{"derive bad expr", mcpProcessStep{Op: "derive", Field: "x", Expr: "{金额} * "}, "expr"},

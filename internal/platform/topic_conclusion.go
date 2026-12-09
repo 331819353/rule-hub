@@ -71,6 +71,12 @@ type topicConclusionReport struct {
 	// Recompute compares the conclusion's figures with an independent
 	// recomputation from the rules and raw data (internal only).
 	Recompute *recomputeReport `json:"recompute,omitempty"`
+	// Unverified lists why the conclusion was delivered without passing
+	// every check (processing verification, number reconciliation,
+	// independent recompute, trust downgrade of SQL steps). Unlike the
+	// internal reports above it is part of every payload, so formal (SDK /
+	// published) consumers see the mark too; each case is also audited.
+	Unverified []string `json:"unverified,omitempty"`
 }
 
 type topicConclusionBlock struct {

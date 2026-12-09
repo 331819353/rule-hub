@@ -2,7 +2,9 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"fmt"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +37,16 @@ const (
 //	limit     count
 //	join      with + on (+ fields, prefix, how): bring fields of another
 //	          dataset (d1… or p1…, even the same one) into each row by key
+//	window    partitionBy + orderBy + windows: row_number, rank, cumsum,
+//	          lag/lead, share, partition totals (mcp_process_ops.go)
+//	compare_period  period + mode (mom|yoy) + partitionBy + fields: the
+//	          previous period's value and the change in percent
+//	pivot     groupBy + field + one metric: field's values become columns
+//	sql       sql (+ tables): one read-only DuckDB SELECT over table input;
+//	          escape hatch with downgraded trust (mcp_process_sql.go)
+//
+// aggregate (and pivot) metrics also take ratio_of_sums: sum(field) /
+// sum(denominator) * scale, the overall rate of a group.
 //
 // RuleRef names the polished logic rule (e.g. "L1") the step implements, so
 // every processed dataset records which rule produced which change.
@@ -57,6 +69,16 @@ type mcpProcessStep struct {
 	On         []mcpJoinKey       `json:"on,omitempty"`
 	Prefix     string             `json:"prefix,omitempty"`
 	How        string             `json:"how,omitempty"`
+	// PartitionBy and Windows apply to window (PartitionBy also to
+	// compare_period); Period and Mode to compare_period.
+	PartitionBy []string        `json:"partitionBy,omitempty"`
+	Windows     []mcpWindowFunc `json:"windows,omitempty"`
+	Period      string          `json:"period,omitempty"`
+	Mode        string          `json:"mode,omitempty"`
+	// SQL and Tables apply to sql: the query and the extra datasets it
+	// reads (each as a table named by its id).
+	SQL    string   `json:"sql,omitempty"`
+	Tables []string `json:"tables,omitempty"`
 }
 
 // mcpJoinKey pairs a key field of the working rows (Left) with one of the
@@ -126,6 +148,9 @@ type processedDataset struct {
 	// join steps took fields from; JoinedNames names those datasets.
 	JoinedLineage []map[string][]int
 	JoinedNames   map[string]string
+	// Metamorphic lists the relations the dataset violated when its steps
+	// were re-run on transformed inputs (metamorphic.go).
+	Metamorphic []metamorphicFinding
 }
 
 // hasJoined reports whether any row took fields from another source.
@@ -167,18 +192,21 @@ type mcpProcessResolver func(selector string) (conclusionDatasetInput, bool)
 // processedDatasetSummary is the bounded, serializable view of a processed
 // dataset attached to a unit conclusion for preview and later topic use.
 type processedDatasetSummary struct {
-	ID           string             `json:"id"`
-	Name         string             `json:"name"`
-	Input        string             `json:"input"`
-	Replaces     string             `json:"replaces,omitempty"`
-	SupersededBy string             `json:"supersededBy,omitempty"`
-	Source       string             `json:"source"`
-	SourceName   string             `json:"sourceName,omitempty"`
-	Partial      bool               `json:"partial,omitempty"`
-	RowCount     int                `json:"rowCount"`
-	Truncated    bool               `json:"truncated,omitempty"`
-	Columns      []processedColumn  `json:"columns"`
-	Steps        []processedStepLog `json:"steps"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Input        string `json:"input"`
+	Replaces     string `json:"replaces,omitempty"`
+	SupersededBy string `json:"supersededBy,omitempty"`
+	Source       string `json:"source"`
+	SourceName   string `json:"sourceName,omitempty"`
+	Partial      bool   `json:"partial,omitempty"`
+	// Trust is "downgraded" when a sql step built the dataset: its rows
+	// carry no row-level lineage.
+	Trust     string             `json:"trust,omitempty"`
+	RowCount  int                `json:"rowCount"`
+	Truncated bool               `json:"truncated,omitempty"`
+	Columns   []processedColumn  `json:"columns"`
+	Steps     []processedStepLog `json:"steps"`
 	// RowJoinedSources lists, per row, the rows of joined source datasets.
 	RowJoinedSources []map[string][]int `json:"rowJoinedSources,omitempty"`
 	JoinedNames      map[string]string  `json:"joinedNames,omitempty"`
@@ -251,6 +279,7 @@ func (p *processedDataset) summary() processedDatasetSummary {
 		Source:       p.Source,
 		SourceName:   p.SourceName,
 		Partial:      p.Partial,
+		Trust:        p.trust(),
 		RowCount:     len(p.Rows),
 		Truncated:    len(p.Rows) > n,
 		Columns:      cols,
@@ -339,8 +368,16 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 			rows, detail, err = processLimit(rows, step)
 		case "join":
 			rows, columns, detail, err = processJoin(rows, columns, step, resolve, source, joinedNames)
+		case "window":
+			rows, columns, detail, err = processWindow(rows, columns, step)
+		case "compare_period":
+			rows, columns, detail, err = processComparePeriod(rows, columns, step)
+		case "pivot":
+			rows, columns, detail, err = processPivot(rows, columns, step)
+		case "sql":
+			rows, columns, detail, err = processSQL(context.Background(), rows, columns, step, resolve, source, joinedNames)
 		default:
-			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join)", step.Op)
+			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, sql)", step.Op)
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set
@@ -685,7 +722,10 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			groupFields = append(groupFields, field)
 		}
 	}
-	type metric struct{ alias, op, field string }
+	type metric struct {
+		alias, op, field, denominator string
+		scale                         *big.Rat
+	}
 	metrics := make([]metric, 0, len(step.Metrics))
 	used := map[string]bool{}
 	for _, f := range groupFields {
@@ -697,12 +737,19 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			op = "count_distinct"
 		}
 		switch op {
-		case "count", "sum", "avg", "min", "max", "count_distinct":
+		case "count", "sum", "avg", "min", "max", "count_distinct", "ratio_of_sums":
 		default:
-			return nil, nil, nil, fmt.Errorf("unsupported metric op %q (allowed: count, sum, avg, min, max, count_distinct)", m.Op)
+			return nil, nil, nil, fmt.Errorf("unsupported metric op %q (allowed: count, sum, avg, min, max, count_distinct, ratio_of_sums)", m.Op)
 		}
 		field := ""
-		if raw := strings.TrimSpace(m.Field); raw != "" && raw != "*" {
+		var denominator string
+		var scale *big.Rat
+		if op == "ratio_of_sums" {
+			var err error
+			if field, denominator, scale, err = resolveRatioOfSums(columns, sample, m); err != nil {
+				return nil, nil, nil, err
+			}
+		} else if raw := strings.TrimSpace(m.Field); raw != "" && raw != "*" {
 			f, ok := resolveDatasetColumn(columns, sample, raw)
 			if !ok {
 				return nil, nil, nil, fmt.Errorf("unknown metric field %q", m.Field)
@@ -722,7 +769,7 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			return nil, nil, nil, fmt.Errorf("duplicate output column %q; give the metric a unique alias", alias)
 		}
 		used[alias] = true
-		metrics = append(metrics, metric{alias: alias, op: op, field: field})
+		metrics = append(metrics, metric{alias: alias, op: op, field: field, denominator: denominator, scale: scale})
 	}
 
 	type bucket struct {
@@ -763,6 +810,10 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			data[f] = b.keys[j]
 		}
 		for _, m := range metrics {
+			if m.op == "ratio_of_sums" {
+				data[m.alias] = ratioOfSums(b.rows, m.field, m.denominator, m.scale)
+				continue
+			}
 			v, err := computeMCPMetric(b.rows, m.op, m.field)
 			if err != nil {
 				return nil, nil, nil, err
@@ -794,6 +845,9 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 		entry := body{"alias": m.alias, "op": m.op}
 		if m.field != "" {
 			entry["field"] = m.field
+		}
+		if m.denominator != "" {
+			entry["denominator"] = m.denominator
 		}
 		metricDetail = append(metricDetail, entry)
 	}

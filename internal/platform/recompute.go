@@ -336,6 +336,9 @@ type recomputeCandidate struct {
 	text    int  // index of the text it appears in
 	section int  // section index, for spreading the selection
 	derived bool // not a raw dataset cell as displayed: computed or converted
+	// tier orders selection: 0 figures from sql (trust-downgraded) results,
+	// 1 other derived figures, 2 figures copied from the data.
+	tier int
 }
 
 // extractRecomputeClaims turns the conclusion's figures into claims and
@@ -350,6 +353,13 @@ type recomputeCandidate struct {
 // raw holds every raw dataset cell (nil: treat all figures as derived).
 // assign returns the stable id of a claim key.
 func extractRecomputeClaims(report *topicConclusionReport, ledger, raw *numberLedger, assign func(key string) string) ([]recomputeClaim, int) {
+	return extractRecomputeClaimsWith(report, ledger, raw, nil, assign)
+}
+
+// extractRecomputeClaimsWith is extractRecomputeClaims with the numbers of
+// trust-downgraded (sql) results: figures found there are selected before
+// every other figure, since no row-level check covered them.
+func extractRecomputeClaimsWith(report *topicConclusionReport, ledger, raw, downgraded *numberLedger, assign func(key string) string) ([]recomputeClaim, int) {
 	texts := recomputeTexts(report)
 	var cands []recomputeCandidate
 	nums := make([][]displayedNumber, len(texts))
@@ -379,23 +389,34 @@ func extractRecomputeClaims(report *topicConclusionReport, ledger, raw *numberLe
 				_, inRaw := raw.match(n)
 				derived = !inRaw
 			}
+			tier := 2
+			if derived {
+				tier = 1
+			}
+			if downgraded != nil {
+				if _, inSQL := downgraded.match(n); inSQL {
+					tier = 0
+				}
+			}
 			cands = append(cands, recomputeCandidate{
 				claim:   recomputeClaim{ID: assign(key), Location: t.location, key: key, path: t.path, shown: n.text, number: n},
 				text:    ti,
 				section: section,
 				derived: derived,
+				tier:    tier,
 			})
 		}
 	}
 
-	// Select: derived first, then copied figures; within each, sections in
-	// turn (round robin), each section's figures in document order.
+	// Select: sql-result figures, then derived, then copied figures; within
+	// each tier, sections in turn (round robin), each section's figures in
+	// document order.
 	selected := map[int]bool{}
-	for _, derived := range []bool{true, false} {
+	for tier := 0; tier <= 2; tier++ {
 		bySection := map[int][]int{}
 		var order []int
 		for i, c := range cands {
-			if c.derived != derived {
+			if c.tier != tier {
 				continue
 			}
 			if _, ok := bySection[c.section]; !ok {
@@ -452,6 +473,24 @@ func rawRecomputeLedger(inputs []conclusionDatasetInput) *numberLedger {
 	l := &numberLedger{}
 	for _, in := range inputs {
 		l.addRows(in.Rows, nil, ledgerContext, in.ID)
+	}
+	return l
+}
+
+// downgradedLedger holds the values of the active processed datasets built
+// by sql steps (nil when there are none), for recompute priority.
+func (h *ruleConfigMCPHandler) downgradedLedger() *numberLedger {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var l *numberLedger
+	for _, p := range h.processed {
+		if p.SupersededBy != "" || !p.sqlDowngraded() {
+			continue
+		}
+		if l == nil {
+			l = &numberLedger{}
+		}
+		l.addRows(p.Rows, nil, ledgerContext, p.ID)
 	}
 	return l
 }
@@ -680,12 +719,13 @@ func (h *ruleConfigMCPHandler) checkRecompute(ctx context.Context, report *topic
 		return nil
 	}
 	ledger := h.numberLedger()
+	downgraded := h.downgradedLedger()
 	h.mu.Lock()
 	if h.recompute == nil {
 		h.recompute = &recomputeState{results: map[string]*recomputeAnswer{}, attempted: map[string]bool{}}
 	}
 	st := h.recompute
-	claims, figures := extractRecomputeClaims(report, ledger, rawRecomputeLedger(h.job.inputs), st.recomputeID)
+	claims, figures := extractRecomputeClaimsWith(report, ledger, rawRecomputeLedger(h.job.inputs), downgraded, st.recomputeID)
 	var pending []recomputeClaim
 	for _, c := range claims {
 		if st.attempted[c.key] {

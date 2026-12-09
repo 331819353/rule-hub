@@ -29,6 +29,50 @@ type Optimization = {
   fieldNotes?: { sourceRuleIds: string[]; datasetIds?: string[]; message: string }[]
   /** Values the analysing agent works out from the data for statement checks. */
   statementContext?: { name: string; description: string }[]
+  /** How each card's row assertions were admitted (independent author, boundary data, mutation testing). */
+  assertionQualification?: AssertionQualification[]
+}
+type AssertionQualification = {
+  card: string; cardTitle?: string; datasetId: string; source: string; status: string
+  rounds: number; boundaryRows: number; mutants: number; killed: number; equivalent?: number
+  survivors?: string[]; disagreements?: string[]; note?: string
+}
+
+const qualificationLabels: Record<string, { text: string; tone: string }> = {
+  qualified: { text: '合格', tone: 'met' },
+  weak: { text: '覆盖不足', tone: 'warning' },
+  disputed: { text: '理解分歧', tone: 'critical' },
+  invalid: { text: '自相矛盾', tone: 'critical' },
+  unavailable: { text: '未独立复核', tone: 'warning' },
+}
+
+/**
+ * Lists how each rule's assertions were admitted: written from the rule text
+ * alone, tested on generated boundary rows against deliberately broken
+ * implementations (mutants), and compared with the polisher's reading.
+ */
+function AssertionQualifications({ items, datasetNames }: { items?: AssertionQualification[]; datasetNames: Map<string, string> }) {
+  if (!items?.length) return null
+  const qualified = items.filter(item => item.status === 'qualified').length
+  return <details className="rule-flow-disclosure">
+    <summary>断言入库复核（{qualified}/{items.length} 合格）</summary>
+    <div className="rule-disclosure-content">
+      <p className="muted">断言由独立编写者仅依据规则原文重写，并在自动生成的边界数据上运行：既要通过按规则实现的结果，也要识别出故意写错的实现（变异）；与润色时的理解不一致或识别不全时自动退回重写。</p>
+      <ol className="rule-assertion-list">{items.map((item, i) => {
+        const label = qualificationLabels[item.status] ?? { text: item.status, tone: 'info' }
+        return <li key={i}>
+          <strong>{item.card} · {item.cardTitle}</strong>{datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
+          {' '}<span className={`badge verify-${label.tone}`}>{label.text}</span>
+          <small className="muted"> 边界数据 {item.boundaryRows} 行 · 识别错误实现 {item.killed}/{item.mutants}{item.rounds > 1 ? ` · 重写 ${item.rounds - 1} 次` : ''}{item.source === 'polisher' ? ' · 沿用润色断言' : ''}</small>
+          {(!!item.survivors?.length || !!item.disagreements?.length || item.note) && <ul className="rule-flow-notes">
+            {item.survivors?.map((s, j) => <li key={`s${j}`}>未识别：{s}</li>)}
+            {item.disagreements?.map((s, j) => <li key={`d${j}`}>{s}</li>)}
+            {item.note && <li>{item.note}</li>}
+          </ul>}
+        </li>
+      })}</ol>
+    </div>
+  </details>
 }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
 type OptimizationState = PolishScope & { pages: PiActivity[] } &
@@ -444,6 +488,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             </li>)}</ul>
           </details>}
           <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames} />
+          <AssertionQualifications items={optimization.assertionQualification} datasetNames={datasetNames} />
           <RuleStatements cards={optimization.logicCards} context={optimization.statementContext} datasetNames={datasetNames} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>

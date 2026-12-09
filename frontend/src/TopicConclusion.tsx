@@ -66,6 +66,8 @@ export type TopicConclusionReport = {
   verification?: ProcessingVerification
   numberCheck?: NumberCheck
   recompute?: RecomputeCheck
+  /** Why the conclusion was delivered without passing every check. */
+  unverified?: string[]
 }
 
 function ConclusionTable({ section, index, styled }: {
@@ -146,6 +148,7 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
       <span className="topic-report-symbol"><FileBarChart2 size={22} aria-hidden="true" /></span>
       <div><h3>{styled(report.title, '/title')}</h3>
         {report.evidence?.some(item => item.partial) && <small>部分结论基于本次预览样本。</small>}
+        {!!report.unverified?.length && <small><span className="badge verify-critical">未验证</span> {report.unverified.join('；')}</small>}
       </div>
     </header>
     <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}

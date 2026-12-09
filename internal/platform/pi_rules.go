@@ -679,6 +679,18 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		if dropped := sanitizeRuleStatements(&result, fields); dropped > 0 {
 			slog.InfoContext(ctx, "rule polisher statements dropped", "dropped", dropped)
 		}
+		// Admission: assertions are rewritten independently from the rule
+		// text, tested on boundary data and mutants, and compared with the
+		// polisher's reading (assertion_qualification.go).
+		var activity func(piActivity) error
+		if stream := rq.previewStream; stream != nil {
+			activity = stream.sendPiActivity
+		}
+		var author assertionAuthor
+		if s.rulePolisher != nil {
+			author = s.rulePolisher
+		}
+		qualifyRuleAssertions(ctx, &result, fields, author, activity)
 		result.DraftFingerprint = draftFingerprint
 		if !refresh {
 			cache.write(rq, result)

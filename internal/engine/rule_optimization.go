@@ -185,6 +185,42 @@ type RuleOptimization struct {
 	// the data (e.g. the current industry's name from the code/parent-code
 	// hierarchy) and pass with its conclusion; statements use them as {ctx:名称}.
 	StatementContext []StatementContextVar `json:"statementContext,omitempty"`
+	// AssertionQualification records how each logic card's row assertions
+	// were admitted: written independently from the rule text alone, tested
+	// against generated boundary data and mutated implementations, compared
+	// with the polisher's reading, and rewritten when they fell short.
+	AssertionQualification []AssertionQualification `json:"assertionQualification,omitempty"`
+}
+
+// Assertion qualification statuses.
+const (
+	QualificationQualified   = "qualified"   // passes the reference, kills the mutants, readings agree
+	QualificationWeak        = "weak"        // passes, but some mutated implementations go unnoticed
+	QualificationDisputed    = "disputed"    // the two readings of the rule select different rows
+	QualificationInvalid     = "invalid"     // fails its own reference implementation
+	QualificationUnavailable = "unavailable" // no independent reading could be obtained
+)
+
+// AssertionQualification is the admission record of one logic card's
+// assertions on one dataset.
+type AssertionQualification struct {
+	Card      string `json:"card"` // L1, L2… in card order
+	CardTitle string `json:"cardTitle,omitempty"`
+	DatasetID string `json:"datasetId"`
+	// Source is "independent" (the rule-text-only author) or "polisher".
+	Source string `json:"source"`
+	Status string `json:"status"`
+	// Rounds counts the independent author's attempts (1 = no rewrite).
+	Rounds       int `json:"rounds"`
+	BoundaryRows int `json:"boundaryRows"`
+	Mutants      int `json:"mutants"`
+	Killed       int `json:"killed"`
+	// Equivalent counts mutants that select the same boundary rows as the
+	// reference (they cannot be told apart and are left out of the score).
+	Equivalent    int      `json:"equivalent,omitempty"`
+	Survivors     []string `json:"survivors,omitempty"`
+	Disagreements []string `json:"disagreements,omitempty"`
+	Note          string   `json:"note,omitempty"`
 }
 
 // ValidateRuleOptimization accepts the original scope or an explicit narrowing

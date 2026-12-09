@@ -860,3 +860,13 @@ func TestSanitizeDropsTotalsOfRatiosAndAverages(t *testing.T) {
 		t.Fatalf("kept %+v", a)
 	}
 }
+
+func TestForeignRefToOwnDatasetBecomesPlainField(t *testing.T) {
+	h := newRuleConfigMCPHandler(&unitAnalysisJob{ids: map[string]string{"ds_rev": "d1", "ds_profit": "d2"}})
+	if got := h.mapForeignRefs("{ds_profit:YLSJ} - {ds_rev:SR}", "d2"); got != "{YLSJ} - {d1:SR}" {
+		t.Fatalf("got %q", got)
+	}
+	if got := h.mapForeignRefs("{ds_profit:YLSJ}", "d1"); got != "{d2:YLSJ}" {
+		t.Fatalf("got %q", got)
+	}
+}

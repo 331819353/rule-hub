@@ -243,15 +243,32 @@ func (p *rulePolisher) polish(ctx context.Context, input body, sent ruleDrafts, 
 }
 
 func (p *rulePolisher) callChatCompletions(ctx context.Context, requestID, userJSON, feedback string, useJSONFormat bool) (string, int, error) {
-	messages := []chatCompletionMessage{
-		{Role: "system", Content: rulePolisherSystemPrompt},
-		{Role: "user", Content: userJSON},
-	}
+	var followups []string
 	if feedback != "" {
-		messages = append(messages, chatCompletionMessage{
-			Role:    "user",
-			Content: "上一次输出未通过平台结构校验：" + feedback + "。请严格按 JSON 结构重新输出完整结果。",
-		})
+		followups = append(followups, "上一次输出未通过平台结构校验："+feedback+"。请严格按 JSON 结构重新输出完整结果。")
+	}
+	return p.chatOnce(ctx, requestID, rulePolisherSystemPrompt, userJSON, followups, useJSONFormat)
+}
+
+// chat sends one JSON-mode conversation (system prompt, user message and
+// follow-up user messages) to the polisher's model and returns the reply,
+// retrying once without response_format when the provider rejects it.
+func (p *rulePolisher) chat(ctx context.Context, requestID, system, user string, followups []string, useJSONFormat bool) (string, error) {
+	raw, status, err := p.chatOnce(ctx, requestID, system, user, followups, useJSONFormat)
+	if err != nil && status == http.StatusBadRequest && useJSONFormat {
+		raw, _, err = p.chatOnce(ctx, requestID, system, user, followups, false)
+	}
+	return raw, err
+}
+
+// chatOnce performs one Chat Completions request at temperature 0.
+func (p *rulePolisher) chatOnce(ctx context.Context, requestID, system, user string, followups []string, useJSONFormat bool) (string, int, error) {
+	messages := []chatCompletionMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: user},
+	}
+	for _, f := range followups {
+		messages = append(messages, chatCompletionMessage{Role: "user", Content: f})
 	}
 	payload := chatCompletionRequest{
 		Model:       p.model,

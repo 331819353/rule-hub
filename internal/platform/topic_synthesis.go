@@ -129,6 +129,9 @@ func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConc
 				unit.Notes = append(unit.Notes, "该单元在本次数据中没有符合规则的发现。")
 			default:
 				unit.Report = report
+				if len(report.Unverified) > 0 {
+					unit.Notes = append(unit.Notes, "该单元结论未通过全部核验，已标注为未验证："+strings.Join(report.Unverified, "；"))
+				}
 			}
 			if statusSink != nil && total > 0 {
 				done := int(completed.Add(1))

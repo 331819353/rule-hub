@@ -391,3 +391,39 @@ func TestGateFeedbackGroupsStatementFailuresByObject(t *testing.T) {
 		t.Fatalf("feedback = %s", fb)
 	}
 }
+
+func TestTotalAssertionIsCheckedWhereItsColumnIs(t *testing.T) {
+	// The rule is implemented twice: a filtered detail (no total column)
+	// and the per-region total. The total is checked on the latter only;
+	// the detail is not reported as a warning.
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()[:1]})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	report := verify(t, h, `{}`)
+	if report["status"] != verificationPassed {
+		t.Fatalf("want passed, got %v warnings=%+v", report["status"], report["warnings"])
+	}
+	totals := 0
+	for _, a := range report["rules"].([]ruleVerification)[0].Assertions {
+		if a.ID == "a4" {
+			totals++
+			if a.Status != assertionPassed || a.Processed != "p2" {
+				t.Fatalf("total checked on %s: %s %s", a.Processed, a.Status, a.Detail)
+			}
+		}
+	}
+	if totals != 1 {
+		t.Fatalf("total reported %d times", totals)
+	}
+
+	// When no result has the column, one warning names every result.
+	h = newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()[:1]})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{correctSteps()[0],
+		{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "总额", Op: "sum", Field: "amount"}}}}})
+	report = verify(t, h, `{}`)
+	warnings := report["warnings"].([]verificationIssue)
+	if report["status"] != verificationWarnings || len(warnings) != 1 || !strings.Contains(warnings[0].Message, "p1、p2") {
+		t.Fatalf("status=%v warnings=%+v", report["status"], warnings)
+	}
+}

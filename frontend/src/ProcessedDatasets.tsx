@@ -22,6 +22,8 @@ export type ProcessedDataset = {
   source: string
   sourceName?: string
   partial?: boolean
+  /** "downgraded" when a SQL step built the dataset: rows carry no row-level lineage. */
+  trust?: string
   rowCount: number
   truncated?: boolean
   columns: { field: string; label?: string; type?: string }[]
@@ -51,6 +53,10 @@ const opLabels: Record<string, string> = {
   select: '选取字段',
   limit: '截取',
   join: '关联',
+  window: '窗口计算',
+  compare_period: '同比环比',
+  pivot: '行转列',
+  sql: 'SQL',
 }
 
 /** Rows shown per processed dataset before the reader scrolls the table. */
@@ -89,6 +95,17 @@ function describeStep(step: ProcessedStep): string {
       return `保留 ${list(d.fields).length} 个字段`
     case 'limit':
       return `保留前 ${textValue(d.count)} 行`
+    case 'window': {
+      const parts = list(d.partitionBy).map(textValue).join('、')
+      const fns = list(d.windows).map(w => textValue((w as Record<string, unknown>).alias)).join('、')
+      return `${parts ? `按 ${parts} 分区，` : ''}新增 ${fns}`
+    }
+    case 'compare_period':
+      return `按 ${textValue(d.period)} 计算${d.mode === 'yoy' ? '同比' : '环比'}（${list(d.fields).map(textValue).join('、')}），匹配到基期 ${textValue(d.matched)} 行`
+    case 'pivot':
+      return `按 ${list(d.groupBy).map(textValue).join('、')} 分组，把「${textValue(d.pivot)}」展开为 ${list(d.columns).length} 列`
+    case 'sql':
+      return `SQL 查询得到 ${textValue(d.rows)} 行（结果无逐行血缘，信任降级）`
     case 'join': {
       const fields = Object.values((d.fields ?? {}) as Record<string, unknown>).map(textValue).join('、')
       const keys = list(d.on).map(k => {
@@ -109,6 +126,7 @@ function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
     <header className="processed-dataset-head">
       <strong>{dataset.id} · {dataset.name}</strong>
       <small>输入 {source} · 结果 {dataset.rowCount} 行{dataset.partial ? ' · 基于局部数据' : ''}
+        {dataset.trust === 'downgraded' ? ' · SQL 生成，信任降级' : ''}
         {dataset.replaces ? ` · 修正 ${dataset.replaces}` : ''}{dataset.supersededBy ? ` · 已被 ${dataset.supersededBy} 替换，不参与核验` : ''}</small>
     </header>
     <ol className="processed-dataset-steps">{dataset.steps.map(step => <li key={step.index}>
@@ -175,6 +193,14 @@ export type ProcessingVerification = {
     statements?: AssertionResult[]
   }[]
   gateRejections?: number
+  /** Processed datasets built by SQL steps (no row lineage). */
+  downgraded?: number
+  coverage?: {
+    rules: number; implemented: number; waived: number; unimplemented: number
+    withAssertions: number; assertions: number; passed: number
+    statements: number; statementsPassed: number
+    applicableRows: number; coveredRows: number
+  }
 }
 
 const verificationLabels: Record<string, { text: string; tone: string }> = {
@@ -207,6 +233,16 @@ export function VerificationSummary({ report }: { report: ProcessingVerification
       {statements > 0 ? ` · 表述 ${statementsPassed}/${statements} 符合` : ''}
       {report.gateRejections ? ` · 退回修正 ${report.gateRejections} 次` : ''}</summary>
     <div className="processed-datasets">
+      {report.coverage && <section className="processed-dataset">
+        <strong>规则覆盖</strong>
+        <ul className="rule-flow-notes">
+          <li>逻辑规则 {report.coverage.rules} 条：已实现 {report.coverage.implemented}，说明无需加工 {report.coverage.waived}，未实现 {report.coverage.unimplemented}</li>
+          <li>有断言的规则 {report.coverage.withAssertions} 条，断言 {report.coverage.passed}/{report.coverage.assertions} 通过
+            {report.coverage.statements > 0 ? `，表述 ${report.coverage.statementsPassed}/${report.coverage.statements} 符合` : ''}</li>
+          {report.coverage.applicableRows > 0 && <li>规则适用的源数据 {report.coverage.applicableRows} 行，加工实际使用 {report.coverage.coveredRows} 行（{Math.round(report.coverage.coveredRows / report.coverage.applicableRows * 100)}%）</li>}
+          {!!report.downgraded && <li>{report.downgraded} 个加工结果由 SQL 生成，无法逐行追溯，相关规则未做逐行核对</li>}
+        </ul>
+      </section>}
       {!!report.failures?.length && <section className="processed-dataset">
         <strong>未通过（{report.failures.length}）</strong>
         <ul className="rule-flow-notes">{report.failures.map((item, i) => <li key={i}>{item.message}</li>)}</ul>

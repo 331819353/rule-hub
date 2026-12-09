@@ -132,7 +132,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "process_dataset",
-			Description: "按润色后的逻辑规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。",
+			Description: "按润色后的逻辑规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）、window（partitionBy + orderBy + windows：分区内名次、累计和、前后行取值、占比、分区合计，保留全部行）、compare_period（period + mode + partitionBy + fields：按期间格式自动找上一期或上年同期，生成基期值与变化率；先保留两期数据，比较后再筛选本期）、pivot（groupBy + field + 一个 metric：把字段取值变为列）、sql（逃生口：一条只读 DuckDB SELECT，输入为表 input；结果无逐行血缘，信任降级，结论标注未完全验证，只在以上步骤确实无法表达时使用）。aggregate 与 pivot 的指标还支持 ratio_of_sums（denominator + scale）：分组整体比率 = sum(分子)/sum(分母)*scale，比率类指标汇总时用它，不要对各行比率求和或取平均。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -147,7 +147,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join"}},
+								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot", "sql"}},
 								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后逻辑规则编号（如 L1）；不对应具体规则的辅助步骤可留空"},
 								"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
 								"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
@@ -156,7 +156,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 									"description": "filter：筛选条件",
 									"items":       mcpConditionSchema(),
 								},
-								"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）"},
+								"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）；pivot：其取值变为列的字段"},
 								"expr":  body{"type": "string", "description": "derive：算术表达式，例如 round({实际金额} / {目标金额} * 100, 2)"},
 								"cases": body{
 									"type":        "array",
@@ -172,20 +172,40 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 									},
 								},
 								"default": body{"description": "derive：所有分支都未命中时的取值"},
-								"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate：分组字段"},
+								"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate / pivot：分组字段"},
 								"metrics": body{
 									"type":        "array",
-									"description": "aggregate：聚合指标",
+									"description": "aggregate：聚合指标；pivot：恰好一个，作为每个新列的取值",
 									"items": body{
 										"type": "object",
 										"properties": body{
-											"alias": body{"type": "string"},
-											"op":    body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "count_distinct"}},
-											"field": body{"type": "string"},
+											"alias":       body{"type": "string"},
+											"op":          body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "count_distinct", "ratio_of_sums"}},
+											"field":       body{"type": "string", "description": "统计字段；ratio_of_sums 为分子字段"},
+											"denominator": body{"type": "string", "description": "ratio_of_sums：分母字段。结果 = sum(分子) / sum(分母) * scale，是分组的整体比率（不同于各行比率的平均）"},
+											"scale":       body{"type": "number", "description": "ratio_of_sums：倍数，默认 1；百分比写 100"},
 										},
 										"required": []string{"op"},
 									},
 								},
+								"partitionBy": body{"type": "array", "items": body{"type": "string"}, "description": "window：分区字段（省略为全部行一个分区）；compare_period：对象键字段（如渠道、门店），本期与基期按这些字段对应"},
+								"windows": body{
+									"type":        "array",
+									"description": "window：窗口函数，每个生成一列，保留全部行",
+									"items": body{
+										"type": "object",
+										"properties": body{
+											"alias":  body{"type": "string", "description": "新列名称"},
+											"fn":     body{"type": "string", "enum": []string{"row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share", "partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count"}, "description": "row_number/rank/dense_rank：按 orderBy 在分区内的名次；cumsum：累计和；lag/lead：前/后第 offset 行的 field；share：field 占分区合计的比例 * scale（默认 100）；partition_*：分区合计/平均/最小/最大/行数"},
+											"field":  body{"type": "string"},
+											"offset": body{"type": "integer", "minimum": 1, "description": "lag/lead：偏移行数，默认 1"},
+											"scale":  body{"type": "number", "description": "share：倍数，默认 100（百分比）"},
+										},
+										"required": []string{"alias", "fn"},
+									},
+								},
+								"period": body{"type": "string", "description": "compare_period：期间字段，取值如 2026-11、202611、2026年11月、2026-W48、2026Q3、2026、2026-11-30"},
+								"mode":   body{"type": "string", "enum": []string{"mom", "yoy"}, "description": "compare_period：mom 与上一期比较（生成 <字段>_上期、<字段>_环比），yoy 与上年同期比较（生成 <字段>_同期、<字段>_同比）；变化率 = (本期-基期)/|基期|*100"},
 								"orderBy": body{
 									"type": "array",
 									"items": body{
@@ -197,7 +217,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 										"required": []string{"field"},
 									},
 								},
-								"fields": body{"type": "array", "items": body{"type": "string"}, "description": "select：保留的字段及顺序；join：要带入的对方字段（默认对方全部非键字段）"},
+								"fields": body{"type": "array", "items": body{"type": "string"}, "description": "select：保留的字段及顺序；join：要带入的对方字段（默认对方全部非键字段）；compare_period：要比较的数值字段"},
 								"with":   body{"type": "string", "description": "join：要关联的数据集（d2… 或加工结果集 p2…，也可以是当前输入本身）"},
 								"on": body{
 									"type":        "array",
@@ -211,9 +231,11 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 										"required": []string{"left"},
 									},
 								},
-								"prefix": body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\""},
+								"prefix": body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
 								"how":    body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
 								"count":  body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
+								"sql":    body{"type": "string", "description": "sql：一条只读 SELECT（DuckDB 语法），当前输入行为表 input，tables 中列出的数据集以其编号为表名（如 d2、p1）。数值列为精确小数，时间列为文本（需要时 CAST）。仅在其他步骤无法表达时使用：SQL 结果无法逐行追溯血缘，逐行断言（rows_match/rows_exclude/covers）不再执行，结论会标注为未完全验证，独立重算优先核对这些数字"},
+								"tables": body{"type": "array", "items": body{"type": "string"}, "description": "sql：查询中要用到的其他数据集编号（d1…、p1…），最多 5 个"},
 							},
 							"required": []string{"op"},
 						},
@@ -517,11 +539,17 @@ func (h *ruleConfigMCPHandler) cardDatasets(card engine.RuleCard) []string {
 
 // mapForeignRefs rewrites {数据集ID:字段} references of a statement
 // expression from the rule's dataset scopes to the agent's ids (d1…); an
-// unknown scope is left as is and the check reports it as unchecked.
-func (h *ruleConfigMCPHandler) mapForeignRefs(expr string) string {
+// unknown scope is left as is and the check reports it as unchecked. A
+// reference to the expression's own dataset (own, a d-id) is an ordinary
+// field and becomes {字段}: the polisher sometimes qualifies fields of the
+// dataset a value already names.
+func (h *ruleConfigMCPHandler) mapForeignRefs(expr, own string) string {
 	return foreignFieldRef.ReplaceAllStringFunc(expr, func(m string) string {
 		sub := foreignFieldRef.FindStringSubmatch(m)
 		if id, ok := h.job.ids[strings.TrimSpace(sub[1])]; ok {
+			if id == own {
+				return "{" + sub[2] + "}"
+			}
 			return "{" + id + ":" + sub[2] + "}"
 		}
 		return m
@@ -555,15 +583,17 @@ func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
 			// Values that take their figure from another dataset: map it too
 			// (an unmapped one is left as is and reported as unchecked), and
 			// so are {数据集ID:字段} references in the expressions.
-			st.When = h.mapForeignRefs(st.When)
+			st.When = h.mapForeignRefs(st.When, id)
 			st.Values = slices.Clone(st.Values)
 			for k, v := range st.Values {
-				st.Values[k].Expr = h.mapForeignRefs(v.Expr)
+				own := id
 				if v.DatasetID != "" {
 					if vid, ok := h.job.ids[v.DatasetID]; ok {
 						st.Values[k].DatasetID = vid
+						own = vid
 					}
 				}
+				st.Values[k].Expr = h.mapForeignRefs(v.Expr, own)
 			}
 			ref.Statements = append(ref.Statements, st)
 		}
@@ -737,6 +767,7 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
+	result.Metamorphic = metamorphicCheck(input, args, h.resolveDataset, result)
 	h.mu.Lock()
 	replaced, quotaErr = h.processQuota(args.Replaces)
 	if quotaErr != "" {
@@ -753,7 +784,39 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 		replaced.SupersededBy = result.ID
 	}
 	h.mu.Unlock()
-	return mcpToolOK(processedDatasetResponse(result, limit))
+	resp := processedDatasetResponse(result, limit)
+	// Invariants are checked on every processed dataset as it is made, so
+	// the agent sees a double count or a summed rate at once instead of at
+	// verify_processing or submission (where they are checked again).
+	if issues := h.immediateInvariants(result); issues != nil {
+		resp["invariants"] = issues
+	}
+	if len(result.Metamorphic) > 0 {
+		resp["metamorphic"] = body{"notice": "蜕变测试：把输入换序、加入无关行或整体缩放后重新加工，结果不符合应有的关系。请确认并修正（用 replaces 替换该结果集）。", "findings": result.Metamorphic}
+	}
+	return mcpToolOK(resp)
+}
+
+// immediateInvariants runs the processing invariants on one new processed
+// dataset and returns its failures and warnings (nil when there are none).
+func (h *ruleConfigMCPHandler) immediateInvariants(p *processedDataset) body {
+	src, ok := h.resolveDataset(p.Source)
+	if !ok {
+		return nil
+	}
+	var report verificationReport
+	checkProcessingInvariants(p, src, &report)
+	if len(report.Failures) == 0 && len(report.Warnings) == 0 {
+		return nil
+	}
+	out := body{"notice": "通用不变量检查发现问题：failures 必须修正（用 process_dataset 重新加工并以 replaces 指明被替换的结果集），否则核验与提交会被退回；warnings 请确认是否符合规则。"}
+	if len(report.Failures) > 0 {
+		out["failures"] = report.Failures
+	}
+	if len(report.Warnings) > 0 {
+		out["warnings"] = report.Warnings
+	}
+	return out
 }
 
 // datasetChoices lists the dataset ids the agent may address, for errors.

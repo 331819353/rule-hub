@@ -33,6 +33,10 @@ type mcpDatasetMetric struct {
 	Alias string `json:"alias,omitempty"`
 	Op    string `json:"op"`
 	Field string `json:"field,omitempty"`
+	// Denominator and Scale apply to ratio_of_sums (process_dataset):
+	// sum(Field) / sum(Denominator) * Scale.
+	Denominator string `json:"denominator,omitempty"`
+	Scale       any    `json:"scale,omitempty"`
 }
 
 type mcpDatasetOrder struct {

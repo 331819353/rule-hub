@@ -297,6 +297,17 @@ func (s store) save(ctx context.Context, tx pgx.Tx, tenant *tenantState) error {
 	return nil
 }
 
+// auditConclusionUnverified is the audit action of a conclusion delivered
+// without passing every verification gate.
+const auditConclusionUnverified = "conclusion.unverified"
+
+// audit writes one audit event outside a tenant-state transaction, for
+// background work (agent runs) that holds no request transaction.
+func (s store) audit(ctx context.Context, tenantID, requestID, actor, action, object string) error {
+	_, err := s.db.Exec(ctx, `INSERT INTO rulehub_audit_events(scope_id,request_id,actor,action,object_code,occurred_at) VALUES($1,$2,$3,$4,$5,$6)`, tenantID, requestID, actor, action, object, time.Now().UTC())
+	return err
+}
+
 func randomToken() string {
 	var b [32]byte
 	rand.Read(b[:])

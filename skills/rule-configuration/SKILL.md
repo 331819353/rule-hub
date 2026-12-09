@@ -38,8 +38,12 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - 逐个数据集、逐条 `logicCards` 规划加工：规则涉及的筛选、分类/标签、派生指标、分组汇总、排序与 Top-N，都用 `process_dataset` 的声明式步骤表达，由服务端确定性执行，**不要在脑中加工数据**。
      - `filter`：`conditions` + `match`（`all` 同时满足 / `any` 满足任一）；
      - `derive`：`field` + `expr`（表达式，用 `{字段}` 引用字段，支持 `+ - * / ( )`、`round(x,n)`、`abs(x)`、`pct(a,b)`、`growth(a,b)`、`min(…)`、`max(…)`、`range_min(i,j,v1,…,vn)` / `range_max(…)`、`if(条件,a,b)`、`days_between({开始},{结束})`、`hours_between({开始},{结束})`），或 `field` + `cases`/`default`（按条件分类、打标签）；
-     - `aggregate`：`groupBy` + `metrics`（`count`、`sum`、`avg`、`min`、`max`、`count_distinct`）；
+     - `aggregate`：`groupBy` + `metrics`（`count`、`sum`、`avg`、`min`、`max`、`count_distinct`、`ratio_of_sums`）。**比率类指标（转化率、毛利率、完成率、不良率）汇总到分组时用 `ratio_of_sums`**：`field` 为分子、`denominator` 为分母、`scale` 为倍数（百分比写 100），得到 sum(分子)/sum(分母)*scale 的整体比率；不要对各行比率 `sum` 或 `avg`，平台会判为失败或提示；
      - `sort`：`orderBy`；`select`：`fields`；`limit`：`count`；
+     - `window`：`partitionBy`（可省略）+ `orderBy` + `windows`（每个 `{alias, fn, field?, offset?, scale?}` 新增一列，保留全部行）：`row_number` / `rank` / `dense_rank` 分区内名次，`cumsum` 累计和，`lag` / `lead` 前/后第 `offset` 行的值，`share` 占分区合计的比例（默认 ×100），`partition_sum` / `partition_avg` / `partition_min` / `partition_max` / `partition_count` 分区合计。排名、Top-N 的排序键有并列值时，在 `orderBy` 里加上编码等能区分并列的字段，否则结果依赖原始行序（平台的蜕变测试会提示）；
+     - `compare_period`：`period`（期间字段，支持 2026-11、202611、2026年11月、2026-W48、2026Q3、2026、2026-11-30）+ `mode`（`mom` 上一期 / `yoy` 上年同期）+ `partitionBy`（对象键，如渠道、门店）+ `fields`（要比较的数值字段）。生成 `<字段>_上期`、`<字段>_环比`（或 `_同期`、`_同比`），变化率 = (本期-基期)/|基期|×100，基期缺失或为 0 时为空。**输入要同时包含本期和基期的行**，比较之后再 `filter` 出本期；同一对象同一期间只能有一行，否则先 `aggregate`；
+     - `pivot`：`groupBy` + `field`（其取值变成列）+ 恰好一个 `metrics`（可用 `ratio_of_sums`）+ 可选 `prefix`，列按取值排序；
+     - `sql`（逃生口）：`sql` 为一条只读 DuckDB `SELECT`，当前输入是表 `input`，`tables` 中列出的数据集以编号为表名。**只在以上步骤确实无法表达时使用**（如中位数、分位数）：SQL 结果无法逐行追溯血缘，平台对其信任降级——逐行断言不执行、结论标注为未完全验证、独立重算优先核对来自它的数字；
      - `join`：`with`（另一个数据集 `d2…` 或加工结果集 `p2…`，也可以是自身）+ `on`（`left` 当前字段、`right` 对方字段）+ 可选 `fields`、`prefix`、`how`（`left` 默认保留未匹配行 / `inner`）。用于把收入表与利润表按产业编码合并、把父节点名称带到子节点等；对方每个键最多一行，键重复时先 `aggregate` 或 `filter` 对方。关联带入的字段会同时记录两侧数据集的来源行。
    - **条件可以是表达式**：`filter` 的 `conditions`、`cases` 的 `when`、`query_dataset` 的 `filters` 除 `field` + `op` + `value` 外，也可写 `{"expr": "…"}`，表达式支持比较 `> >= < <= == !=` 与 `and` / `or` / `not`，可比较字段之间的值；分类字段可与带引号的文本用 `==` / `!=` 比较（如 `{首亏判定} == "年内首次亏损"`）。加工结果集同时在用的至多 20 个，修正时用 `replaces` 替换旧结果集，被替换的不占名额。规则里的分支判断（例如「亏损且亏损额大于同期」「完成率 ≤ 80%」「年内首次亏损：此前各月都不亏」）都这样写成 `cases` 分支，由服务端判定，**不要自己逐行判断**：
      - 有优先级的多分支规则，按优先级从高到低排列 `cases`，取第一个命中的分支；分支命中后需要的数值（差额、增减幅）再用 `derive` + `expr` 算出；
@@ -53,6 +57,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - 实现规则的加工结果集只承载规则要求的加工；为展示而取前 N（`limit`）请另建结果集，以免影响完整性与合计核对。
    - 规则确实不涉及数据加工（例如只约束结论表述），或规则在某个数据集上没有可加工的字段时，不要硬造加工步骤，在 `verify_processing` 的 `waivers` 中写明理由；只针对某个数据集时填写 `datasetId`。豁免只免除「未实现」，已实现的加工仍按断言核对。
    - **加工后自查，不对就调整**：
+     - 看返回的 `invariants` 与 `metamorphic`：平台在每次加工后立即检查通用不变量（层级重复计数、比率求和、合计行混入、单位混用、未排序取前 N 等）并做蜕变测试（输入换序、加入无关行、数值整体缩放后重跑，结果应保持应有关系）。`failures` 必须用 `replaces` 修正；提示类问题确认是否符合规则；
      - 看返回的 `steps`：每一步的 `inputRows → outputRows` 是否符合规则预期（例如筛选不应把数据筛空、分组数应与维度取值数量相当）；`derive` 的 `nullRows` 偏多时检查字段与表达式。
      - 看返回的样例行与 `_src`（对应的原始行号）：抽查结果是否与规则描述一致。
      - 发现问题（字段选错、条件写反、口径不符、漏了某条规则）时，修正步骤重新调用 `process_dataset`，并用 `replaces` 填写被替换的结果集编号（如 `p1`）；被替换的结果集不再参与核验，后续只使用修正后的结果集。

@@ -57,11 +57,17 @@ func allowGateRejection(rejections, last, failures int) bool {
 // verificationReport is the outcome of checking a unit's processing against
 // its logic rules: unified checks plus every rule assertion.
 type verificationReport struct {
-	Status         string              `json:"status"`
+	Status string `json:"status"`
+	// Downgraded counts processed datasets built with SQL steps: their rows
+	// carry no row lineage, so lineage-based assertions are skipped and the
+	// conclusion is marked unverified (see mcp_process_sql.go).
+	Downgraded     int                 `json:"downgraded,omitempty"`
 	Failures       []verificationIssue `json:"failures,omitempty"`
 	Warnings       []verificationIssue `json:"warnings,omitempty"`
 	Rules          []ruleVerification  `json:"rules"`
 	GateRejections int                 `json:"gateRejections,omitempty"`
+	// Coverage rolls up rule implementation, assertion and data coverage.
+	Coverage *coverageSummary `json:"coverage,omitempty"`
 }
 
 // verificationIssue is one failure or warning, located by rule, dataset and
@@ -90,6 +96,9 @@ type ruleVerification struct {
 	// Statements are the results of the rule's statement assertions on the
 	// submitted conclusion (wording, figures, order, presence).
 	Statements []assertionResult `json:"statements,omitempty"`
+	// Coverage is, per dataset, the source rows the rule applies to and how
+	// many of them its implementations used.
+	Coverage []ruleCoverage `json:"coverage,omitempty"`
 }
 
 // assertionResult is the outcome of one assertion on one processed dataset.
@@ -104,6 +113,9 @@ type assertionResult struct {
 	Detail      string `json:"detail,omitempty"`
 	// Object names the object a statement result is about (e.g. 海尔海外).
 	Object string `json:"object,omitempty"`
+	// missingField marks a total assertion found not applicable because the
+	// processed result has no column for its total (not serialized).
+	missingField bool
 }
 
 // processingWaiver records the agent's reason for not processing a rule on
@@ -165,6 +177,15 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
 			}
 		}
+		// Metamorphic relations the dataset violated (metamorphic.go).
+		for _, f := range p.Metamorphic {
+			report.warn("METAMORPHIC_"+strings.ToUpper(f.Relation), "", p.ID, "", p.ID+"："+f.Message)
+		}
+		// Trust downgrade: SQL results carry no row lineage.
+		if p.sqlDowngraded() {
+			report.Downgraded++
+			report.warn("TRUST_DOWNGRADED", "", p.ID, "", fmt.Sprintf("%s 由 sql 步骤生成，结果无法逐行追溯到源数据：逐行断言不执行，结论将标注为未完全验证，独立重算会优先核对来自它的数字。能用 filter/derive/aggregate/window/compare_period/pivot 表达时请改用它们。", p.ID))
+		}
 		// Rule-independent invariants (processing_invariants.go).
 		if src, ok := byID[p.Source]; ok {
 			checkProcessingInvariants(p, src, &report)
@@ -220,9 +241,30 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 						Source: card.AssertionSource, Dataset: ds, Status: assertionUnchecked, Detail: "没有实现该规则的加工结果集"})
 					continue
 				}
-				for _, p := range impls {
-					res := evaluateAssertion(a, in, p)
-					res.Source = card.AssertionSource
+				// A total is checked on the results that carry its column: a
+				// rule is often implemented by several results (a per-channel
+				// detail and a total), and only one of them holds the total.
+				// The others are not reported; a warning is due only when no
+				// result has the column.
+				results := make([]assertionResult, len(impls))
+				carried := false
+				for i, p := range impls {
+					results[i] = evaluateAssertion(a, in, p)
+					results[i].Source = card.AssertionSource
+					if !results[i].missingField {
+						carried = true
+					}
+				}
+				var lacking []string
+				for i, p := range impls {
+					res := results[i]
+					if res.missingField {
+						if !carried {
+							lacking = append(lacking, p.ID)
+							rv.Assertions = append(rv.Assertions, res)
+						}
+						continue
+					}
 					rv.Assertions = append(rv.Assertions, res)
 					switch res.Status {
 					case assertionFailed:
@@ -231,6 +273,12 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 						report.warn("ASSERTION_NOT_APPLICABLE", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s 无法在 %s 上检查：%s", card.ID, a.ID, p.ID, res.Detail))
 					}
 				}
+				if len(lacking) > 0 {
+					report.warn("ASSERTION_NOT_APPLICABLE", card.ID, strings.Join(lacking, ","), a.ID, fmt.Sprintf("规则 %s 断言 %s 无法检查：实现该规则的加工结果（%s）中都没有字段「%s」，请在汇总结果中以该名称输出合计", card.ID, a.ID, strings.Join(lacking, "、"), a.ResultField))
+				}
+			}
+			if len(impls) > 0 {
+				rv.Coverage = append(rv.Coverage, computeRuleCoverage(card, in, impls))
 			}
 			if in.Partial && len(impls) > 0 {
 				report.warn("SOURCE_PARTIAL", card.ID, ds, "", fmt.Sprintf("数据集 %s 为局部数据，规则 %s 的核对结果只代表已读取的部分。", ds, card.ID))
@@ -239,6 +287,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 		report.Rules = append(report.Rules, rv)
 	}
 
+	summarizeCoverage(&report)
 	switch {
 	case len(report.Failures) > 0:
 		report.Status = verificationFailed
@@ -303,6 +352,13 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 	limited := slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.Op == "limit" })
 
 	switch a.Kind {
+	case engine.AssertionRowsMatch, engine.AssertionRowsExclude, engine.AssertionCovers:
+		if p.sqlDowngraded() {
+			res.Status, res.Detail = assertionNotApplicable, "结果由 sql 步骤生成，没有逐行血缘（信任降级），无法逐行核对"
+			return res
+		}
+	}
+	switch a.Kind {
 	case engine.AssertionRowsMatch, engine.AssertionRowsExclude:
 		want := a.Kind == engine.AssertionRowsMatch
 		var offenders []int
@@ -353,6 +409,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		resultField, ok := resolveDatasetColumn(p.Columns, firstRow(p.Rows), a.ResultField)
 		if !ok {
 			res.Status, res.Detail = assertionNotApplicable, fmt.Sprintf("加工结果中没有字段「%s」", a.ResultField)
+			res.missingField = true
 			return res
 		}
 		actual := new(big.Rat)

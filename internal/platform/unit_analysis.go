@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,6 +81,54 @@ func (job *unitAnalysisJob) isComplete() bool {
 // "rule-configuration" skill and a freshly minted scoped MCP execution token
 // bound to /internal/v1/mcp/rule-config.
 func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
+	report, err := s.runUnitAnalysisStages(ctx, job)
+	if err == nil && report != nil {
+		// A conclusion that did not pass every check is still delivered, but
+		// marked and written to the audit log with the reasons.
+		if reasons := unverifiedReasons(report); len(reasons) > 0 {
+			report.Unverified = reasons
+			s.auditUnverified(ctx, job, reasons)
+		}
+	}
+	return report, err
+}
+
+// unverifiedReasons lists the checks a delivered conclusion did not pass.
+func unverifiedReasons(r *topicConclusionReport) []string {
+	var out []string
+	if v := r.Verification; v != nil {
+		if v.Status == verificationUnverified || v.Status == verificationFailed {
+			out = append(out, fmt.Sprintf("加工核验未通过（%d 项失败）", len(v.Failures)))
+		}
+		if v.Downgraded > 0 {
+			out = append(out, fmt.Sprintf("%d 个加工结果集使用 SQL 步骤，缺少逐行血缘，按规则的逐行断言未能执行", v.Downgraded))
+		}
+	}
+	if n := r.NumberCheck; n != nil && (n.Status == numberCheckUnverified || n.Status == numberCheckUnmatched) {
+		out = append(out, fmt.Sprintf("%d 个数字未能对应到加工或查询结果", len(n.Unmatched)))
+	}
+	if rc := r.Recompute; rc != nil && (rc.Status == recomputeUnverified || rc.Status == recomputeMismatched) {
+		out = append(out, "独立重算与结论数字不一致")
+	}
+	return out
+}
+
+// auditUnverified writes one audit event for a conclusion delivered
+// unverified. Failure to write is logged, never fails the analysis.
+func (s *Server) auditUnverified(ctx context.Context, job *unitAnalysisJob, reasons []string) {
+	if s.store.db == nil || job.meta.TenantID == "" {
+		return
+	}
+	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
+	object := clipBytes(fmt.Sprintf("%s：%s", cmp.Or(job.title, "单元结论"), strings.Join(reasons, "；")), 1000)
+	if err := s.store.audit(context.WithoutCancel(ctx), job.meta.TenantID, cmp.Or(requestID, "unit-analysis"), cmp.Or(job.meta.Actor, "system"), auditConclusionUnverified, object); err != nil {
+		slog.Warn("write unverified conclusion audit", "error", err)
+	}
+}
+
+// runUnitAnalysisStages runs the unit's agent stages and returns the
+// accepted conclusion.
+func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
 	if !job.hasRows() {
 		return nil, nil
 	}

@@ -58,11 +58,13 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 		switch step.Op {
 		case "sort":
 			sorted = true
-		case "aggregate":
+		case "aggregate", "pivot":
 			// An aggregate yields one row per group; a later limit on it
 			// without a sort still depends on group order.
 			sorted = false
 			checkAggregateMetrics(p, step, columns, report)
+		case "window":
+			checkWindowMetrics(p, step, columns, report)
 		case "limit":
 			if !sorted && step.InputRows > step.OutputRows {
 				report.warn(invariantLimitSort, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步取前 %d 行，但之前没有排序，结果取决于原始行序；取前 N 名请先 sort。", p.ID, step.Index, step.OutputRows))
@@ -81,7 +83,7 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 // aggregatesRows reports whether p summed or counted several rows into one.
 func aggregatesRows(p *processedDataset) bool {
 	for _, step := range p.Steps {
-		if step.Op != "aggregate" {
+		if step.Op != "aggregate" && step.Op != "pivot" {
 			continue
 		}
 		metrics, _ := step.Detail["metrics"].([]body)
@@ -118,6 +120,24 @@ func checkAggregateMetrics(p *processedDataset, step processedStepLog, columns [
 			report.fail(invariantRateSummed, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步对比率字段「%s」求和，比率相加没有意义；请分别汇总分子、分母后再相除（或直接取对象行上的比率）。", p.ID, step.Index, field))
 		case "avg":
 			report.warn(invariantRateAvg, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步对比率字段「%s」取简单平均，各行权重不同时结果不等于整体比率；规则要求整体比率时请先汇总分子、分母再相除。", p.ID, step.Index, field))
+		}
+	}
+}
+
+// checkWindowMetrics flags window functions that add rates up (a running or
+// partition sum, or a share of a rate) and plain partition averages of rates.
+func checkWindowMetrics(p *processedDataset, step processedStepLog, columns []engine.Column, report *verificationReport) {
+	windows, _ := step.Detail["windows"].([]body)
+	for _, w := range windows {
+		field, _ := w["field"].(string)
+		if field == "" || !ratePattern.MatchString(columnText(columns, field)) {
+			continue
+		}
+		switch w["fn"] {
+		case "cumsum", "partition_sum", "share":
+			report.fail(invariantRateSummed, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步的窗口函数 %v 对比率字段「%s」求和或求占比，比率相加没有意义；请对分子、分母分别计算后再相除。", p.ID, step.Index, w["fn"], field))
+		case "partition_avg":
+			report.warn(invariantRateAvg, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步对比率字段「%s」取分区简单平均，各行权重不同时不等于整体比率；需要整体比率时用 aggregate 的 ratio_of_sums。", p.ID, step.Index, field))
 		}
 	}
 }

@@ -1523,6 +1523,7 @@ func (r *verificationReport) addStatementResults(results map[string][]assertionR
 	for i := range r.Rules {
 		r.Rules[i].Statements = append(r.Rules[i].Statements, results[r.Rules[i].RuleRef]...)
 	}
+	summarizeCoverage(r)
 	for _, f := range failures {
 		r.fail(f.Code, f.RuleRef, f.Dataset, f.Assertion, f.Message)
 	}
