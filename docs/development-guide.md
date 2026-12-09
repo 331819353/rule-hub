@@ -7,7 +7,7 @@
 | 分层 | 代码位置 | 职责 |
 | --- | --- | --- |
 | Go 系统能力底座 | `cmd/rulehub`、`internal/platform`、`internal/engine`、`internal/connectors` | 身份与会话、数据源与结果表连接器、字段/组织授权、分析单元样本预览、固定 LLM 规则润色（`rule_polisher.go`）、规则配置与主题发布事务、对外结论网关（限流/异步作业/审计） |
-| 双域 MCP Server | `internal/platform/`（`/internal/v1/mcp/rule-config`、`/internal/v1/mcp/analysis-topic`） | 签发短时 `Scoped Execution Token`，按 JSON-RPC 2.0 over HTTP 暴露确定性工具：`get_unit_context`、`query_dataset`、`submit_unit_conclusion` 与 `get_topic_context`、`get_unit_conclusions`、`submit_topic_conclusion` |
+| 双域 MCP Server | `internal/platform/`（`/internal/v1/mcp/rule-config`、`/internal/v1/mcp/analysis-topic`） | 签发短时 `Scoped Execution Token`，按 JSON-RPC 2.0 over HTTP 暴露确定性工具：`get_unit_context`、`process_dataset`、`query_dataset`、`submit_unit_conclusion` 与 `get_topic_context`、`get_unit_conclusions`、`submit_topic_conclusion` |
 | 双域标准 Skills | `skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
 | 全局统一 Pi Agent | `assistant/src/` | 单一 Node.js + TypeScript 服务，基于 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai` 暴露 `POST /internal/v1/agent/run`，内置 Skill Loader 与 MCP HTTP JSON-RPC 2.0 Client（无 QuickJS 沙箱或预编译脚本执行器） |
 | React 管理台 | `frontend/src/` | 资产管理、分析单元、规则配置（固定 LLM 润色 + 结构化单元结论预览）、分析主题（仅结论输出 + 主题结论预览）、版本与 API Key 管理（无工作区排错助手） |
@@ -43,9 +43,10 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 
 ### 2. 规则配置域（`/internal/v1/mcp/rule-config`）
 
-- `get_unit_context`：返回单元名称、Markdown `designMarkdown`、润色后的逻辑/样式规则及字段提示、各数据集元数据（`id`、`datasetId`、`name`、`rowCount`、`partial`、`columns` 及有界 `sampleRows`）。
+- `get_unit_context`：返回单元名称、Markdown `designMarkdown`、润色后的逻辑/样式规则（逻辑规则编号 `L1…`、样式规则编号 `S1…`，供加工步骤的 `ruleRef` 引用）及字段提示、各数据集元数据（`id`、`datasetId`、`name`、`rowCount`、`partial`、`columns` 及有界 `sampleRows`）。
+- `process_dataset`（`internal/platform/mcp_process.go`、表达式求值 `mcp_expr.go`）：接收 `{ dataset, name?, steps: [...], limit? }`，`dataset` 为授权数据集 `d1…` 或已有加工结果集 `p1…`。按顺序执行声明式步骤：`filter`（`conditions` + `match: all|any`）、`derive`（`field` + `expr` 算术表达式，`{字段}` 引用字段，支持 `+ - * / ( )`、`round`、`abs`、`days_between`、`hours_between`，基于 `big.Rat` 精确计算，任一操作数为空或除零时结果为空；或 `field` + `cases`/`default` 分类）、`aggregate`（`groupBy` + `metrics`）、`sort`、`select`、`limit`。每步可带 `ruleRef`（对应逻辑规则编号）与 `note`，并记录 `inputRows`/`outputRows` 与步骤明细。结果保存为本次执行内的加工结果集 `p1、p2…`，每行保留对原始授权数据集 1-based 行号的映射（链式加工时仍映射到最初的数据集）。返回步骤日志、字段与预览行（每行附 `_row`、`_src` 与 `_srcCount`）。单次执行至多 20 个加工结果集、每次至多 20 个步骤。
 - `query_dataset`：在 Go 侧对已授权数据行执行确定性筛选、分组（`groupBy`）、精确数值聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）和采样，每条明细行附 1-based `_row` 行号供证据引用。所有算术聚合均在 Go 内完成，禁止模型心算。
-- `submit_unit_conclusion`：接收 `{ title, sections, references?: [{ dataset, row }], tones? }`，不做业务校验，仅结构规范化（无效引用忽略）后返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`）。
+- `submit_unit_conclusion`：接收 `{ title, sections, references?: [{ dataset, row }], tones? }`（`dataset` 可为 `d1…` 或 `p1…`；引用加工结果集的行时证据附 `sourceDataset`、`sourceRows`、`sourceRowCount` 指向原始数据行），不做业务校验，仅结构规范化（无效引用忽略）后返回 `{ accepted: true, conclusion }`。平台保存的单元结论另附 `processedDatasets`（每个加工结果集的步骤日志、字段及至多 100 行预览与来源行号），仅供管理端预览，返回给 Agent 的结论与对外结论接口均不包含；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`）。
 
 ### 3. 分析主题域（`/internal/v1/mcp/analysis-topic`）
 

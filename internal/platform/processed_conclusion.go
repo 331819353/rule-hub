@@ -22,6 +22,13 @@ type conclusionDatasetInput struct {
 	Columns          []engine.Column `json:"columns,omitempty"`
 	Partial          bool            `json:"partial,omitempty"`
 	Rows             []body          `json:"rows"`
+
+	// lineage maps each row of a processed dataset (p1) to the 1-based rows of
+	// the original authorized dataset lineageSource it was derived from; nil
+	// for authorized datasets, whose rows are their own source.
+	lineage           [][]int
+	lineageSource     string
+	lineageSourceName string
 }
 
 // processedCitation points into a specific dataset row (1-based).
@@ -142,7 +149,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 		}
 		d := inputs[i]
 		seen[ref] = true
-		report.Evidence = append(report.Evidence, topicConclusionEvidence{
+		ev := topicConclusionEvidence{
 			ID:               ref.Dataset + "." + strconv.Itoa(ref.Row),
 			DatasetID:        d.Dataset,
 			SectionCode:      d.Section,
@@ -151,7 +158,16 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 			Data:             d.Rows[ref.Row-1],
 			Partial:          d.Partial,
 			Values:           map[string]string{"dataset": d.Name, "unit": d.Unit},
-		})
+		}
+		// A processed row also records the original authorized rows it came
+		// from, so the evidence can be traced back to source data.
+		if d.lineage != nil {
+			src := d.lineage[ref.Row-1]
+			ev.SourceDataset = d.lineageSource
+			ev.SourceRows = slices.Clone(src[:min(len(src), evidenceSourceRowLimit)])
+			ev.SourceRowCount = len(src)
+		}
+		report.Evidence = append(report.Evidence, ev)
 	}
 	for path, tone := range w.Tones {
 		if texts[path] != "" && slices.Contains([]string{"emphasis", "info", "warning", "critical", "met", "below"}, tone) {

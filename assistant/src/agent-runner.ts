@@ -92,6 +92,7 @@ const expectedContextTools: Record<SkillName, string> = {
 
 const knownToolLabels: Record<string, string> = {
   get_unit_context: '读取分析单元上下文',
+  process_dataset: '加工数据集',
   query_dataset: '查询聚合数据',
   submit_unit_conclusion: '提交单元结论',
   get_topic_context: '读取分析主题上下文',
@@ -635,7 +636,7 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   // prompt asks the agent to understand it and write from data, and leaves the
   // section layout to the agent unless the author declared display titles.
   const designName = skill === 'analysis-topic' ? 'topicDesign' : 'designMarkdown'
-  const evidenceSource = skill === 'analysis-topic' ? '各单元结论与证据' : 'query_dataset 查到的数据'
+  const evidenceSource = skill === 'analysis-topic' ? '各单元结论与证据' : 'process_dataset 加工结果与 query_dataset 查到的数据'
   const structureConstraint = `\n- 当 defaultDesign=false 时，${designName} 是作者给你的分析指引：说明要分析什么、关注哪些指标与维度、按什么口径与阈值判断。请先理解其意图，再依据${evidenceSource}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n- 板块的数量、标题与版式按分析结果自行组织；仅当上下文返回 expectedSections（作者明确声明的展示标题）时，需包含这些板块并保持顺序，sectionRequirements 只用于理解各板块要回答什么。\n- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。`
   const systemPrompt = `${loadedInstructions}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -20,6 +21,9 @@ type ruleConfigMCPHandler struct {
 
 	mu       sync.Mutex
 	accepted *topicConclusionReport
+	// processed holds the datasets built by process_dataset in this execution,
+	// addressable as p1, p2, ... by later queries, processing and citations.
+	processed []*processedDataset
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -44,12 +48,89 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 			},
 		},
 		{
+			Name:        "process_dataset",
+			Description: "按润色后的逻辑规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段，支持 + - * / ( )、round(x,n)、abs(x)、days_between({开始},{结束})、hours_between({开始},{结束})；任一操作数为空或除以 0 时结果为空。",
+			InputSchema: body{
+				"type": "object",
+				"properties": body{
+					"dataset": body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…"},
+					"name":    body{"type": "string", "description": "加工结果集的业务名称，例如「本月已结案工单」"},
+					"steps": body{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    mcpProcessMaxSteps,
+						"description": "按顺序执行的加工步骤",
+						"items": body{
+							"type": "object",
+							"properties": body{
+								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit"}},
+								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后逻辑规则编号（如 L1）；不对应具体规则的辅助步骤可留空"},
+								"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
+								"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
+								"conditions": body{
+									"type":        "array",
+									"description": "filter：筛选条件",
+									"items":       mcpConditionSchema(),
+								},
+								"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）"},
+								"expr":  body{"type": "string", "description": "derive：算术表达式，例如 round({实际金额} / {目标金额} * 100, 2)"},
+								"cases": body{
+									"type":        "array",
+									"description": "derive：分类规则，按顺序取第一个命中的分支",
+									"items": body{
+										"type": "object",
+										"properties": body{
+											"when":  body{"type": "array", "items": mcpConditionSchema()},
+											"match": body{"type": "string", "enum": []string{"all", "any"}},
+											"value": body{"description": "命中时的取值；写成 \"{字段}\" 时取该字段的值"},
+										},
+										"required": []string{"when", "value"},
+									},
+								},
+								"default": body{"description": "derive：所有分支都未命中时的取值"},
+								"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate：分组字段"},
+								"metrics": body{
+									"type":        "array",
+									"description": "aggregate：聚合指标",
+									"items": body{
+										"type": "object",
+										"properties": body{
+											"alias": body{"type": "string"},
+											"op":    body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "count_distinct"}},
+											"field": body{"type": "string"},
+										},
+										"required": []string{"op"},
+									},
+								},
+								"orderBy": body{
+									"type": "array",
+									"items": body{
+										"type": "object",
+										"properties": body{
+											"field":     body{"type": "string"},
+											"direction": body{"type": "string", "enum": []string{"asc", "desc"}},
+										},
+										"required": []string{"field"},
+									},
+								},
+								"fields": body{"type": "array", "items": body{"type": "string"}, "description": "select：保留的字段及顺序"},
+								"count":  body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
+							},
+							"required": []string{"op"},
+						},
+					},
+					"limit": body{"type": "integer", "minimum": 1, "maximum": mcpQueryMaxLimit, "description": "返回预览的行数（默认 50）；完整结果已保存，可用 query_dataset 分页读取"},
+				},
+				"required": []string{"dataset", "steps"},
+			},
+		},
+		{
 			Name:        "query_dataset",
 			Description: "对指定数据集在服务端执行确定性筛选、分组聚合（count/sum/avg/min/max/count_distinct）、排序、分页或抽样查询，返回精确数值与 1-based _row 行号用于证据引用。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"dataset": body{"type": "string", "description": "数据集标识，例如 d1、datasetId 或数据集名称"},
+					"dataset": body{"type": "string", "description": "数据集标识，例如 d1、datasetId、数据集名称，或加工结果集 p1"},
 					"filters": body{
 						"type": "array",
 						"items": body{
@@ -142,6 +223,8 @@ func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs js
 	switch name {
 	case "get_unit_context":
 		return h.getUnitContext()
+	case "process_dataset":
+		return h.processDataset(rawArgs)
 	case "query_dataset":
 		return h.queryDataset(rawArgs)
 	case "submit_unit_conclusion":
@@ -213,10 +296,12 @@ func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 	} else {
 		opt = draftRuleOptimization(ruleDrafts{Logic: job.logic, Style: job.style})
 	}
-	mapCards := func(cards []engine.RuleCard) []body {
+	// Each card gets a stable id (L1, L2… for logic, S1, S2… for style) that
+	// process_dataset steps cite as ruleRef.
+	mapCards := func(prefix string, cards []engine.RuleCard) []body {
 		out := make([]body, 0, len(cards))
-		for _, card := range cards {
-			entry := body{"title": card.Title, "instruction": card.Instruction}
+		for i, card := range cards {
+			entry := body{"id": prefix + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}
 			var dsIDs []string
 			for scope, id := range job.ids {
 				if card.AppliesToDataset(scope) {
@@ -237,14 +322,22 @@ func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 	}
 	return body{
 		"summary":    opt.Summary,
-		"logicCards": mapCards(opt.LogicCards),
-		"styleCards": mapCards(opt.StyleCards),
+		"logicCards": mapCards("L", opt.LogicCards),
+		"styleCards": mapCards("S", opt.StyleCards),
 		"fieldNotes": notes,
 	}
 }
 
 func (h *ruleConfigMCPHandler) resolveDataset(selector string) (conclusionDatasetInput, bool) {
 	selector = strings.TrimSpace(selector)
+	h.mu.Lock()
+	for _, p := range h.processed {
+		if strings.EqualFold(p.ID, selector) {
+			h.mu.Unlock()
+			return p.asInput(), true
+		}
+	}
+	h.mu.Unlock()
 	for _, ds := range h.job.inputs {
 		if ds.ID == selector || ds.Dataset == selector || ds.Name == selector {
 			return ds, true
@@ -258,6 +351,81 @@ func (h *ruleConfigMCPHandler) resolveDataset(selector string) (conclusionDatase
 	return conclusionDatasetInput{}, false
 }
 
+// processDataset runs process_dataset: it executes the declared steps on an
+// authorized or processed dataset and stores the result as the next p-id.
+func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolResult {
+	var args mcpProcessDatasetArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return mcpToolError(body{"error": "invalid process_dataset arguments: " + err.Error()})
+	}
+	limit := mcpProcessDefaultLimit
+	if args.Limit != nil {
+		if *args.Limit < 1 || *args.Limit > mcpQueryMaxLimit {
+			return mcpToolError(body{"error": fmt.Sprintf("limit must be between 1 and %d", mcpQueryMaxLimit)})
+		}
+		limit = *args.Limit
+	}
+	input, ok := h.resolveDataset(args.Dataset)
+	if !ok {
+		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q; available: %s", args.Dataset, strings.Join(h.datasetChoices(), ", "))})
+	}
+	h.mu.Lock()
+	count := len(h.processed)
+	h.mu.Unlock()
+	if count >= mcpProcessMaxDatasets {
+		return mcpToolError(body{"error": fmt.Sprintf("at most %d processed datasets per analysis; reuse an existing one", mcpProcessMaxDatasets)})
+	}
+	result, err := executeMCPProcess(nextProcessedID(count), input, args)
+	if err != nil {
+		return mcpToolError(body{"error": err.Error()})
+	}
+	h.mu.Lock()
+	result.ID = nextProcessedID(len(h.processed))
+	h.processed = append(h.processed, result)
+	h.mu.Unlock()
+	return mcpToolOK(processedDatasetResponse(result, limit))
+}
+
+// datasetChoices lists the dataset ids the agent may address, for errors.
+func (h *ruleConfigMCPHandler) datasetChoices() []string {
+	out := make([]string, 0, len(h.job.inputs))
+	for _, item := range h.job.inputs {
+		out = append(out, fmt.Sprintf("%s (%s)", item.ID, item.Name))
+	}
+	h.mu.Lock()
+	for _, p := range h.processed {
+		out = append(out, fmt.Sprintf("%s (%s)", p.ID, p.Name))
+	}
+	h.mu.Unlock()
+	return out
+}
+
+// processedSummaries returns the bounded views of every processed dataset.
+func (h *ruleConfigMCPHandler) processedSummaries() []processedDatasetSummary {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.processed) == 0 {
+		return nil
+	}
+	out := make([]processedDatasetSummary, 0, len(h.processed))
+	for _, p := range h.processed {
+		out = append(out, p.summary())
+	}
+	return out
+}
+
+// groundingInputs returns the authorized datasets followed by the processed
+// ones, so citations may point at either.
+func (h *ruleConfigMCPHandler) groundingInputs() []conclusionDatasetInput {
+	out := slices.Clone(h.job.inputs)
+	h.mu.Lock()
+	for _, p := range h.processed {
+		out = append(out, p.asInput())
+	}
+	h.mu.Unlock()
+	return out
+}
+
 func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResult {
 	var args mcpQueryDatasetArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -265,11 +433,7 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 	}
 	ds, ok := h.resolveDataset(args.Dataset)
 	if !ok {
-		available := make([]string, 0, len(h.job.inputs))
-		for _, item := range h.job.inputs {
-			available = append(available, fmt.Sprintf("%s (%s)", item.ID, item.Name))
-		}
-		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q; available: %s", args.Dataset, strings.Join(available, ", "))})
+		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q; available: %s", args.Dataset, strings.Join(h.datasetChoices(), ", "))})
 	}
 	res, err := executeMCPDatasetQuery(ds, args)
 	if err != nil {
@@ -303,7 +467,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 		}
 	}
 	candidate.References = validRefs
-	report, err := candidate.finish(h.job.inputs)
+	report, err := candidate.finish(h.groundingInputs())
 	if err != nil || report == nil {
 		msg := "结论没有可输出的内容：请提供非空 title，并至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
 		return mcpToolError(body{
@@ -313,13 +477,31 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 		})
 	}
 	report.Method = "unit-analysis"
+	// The accepted report keeps the processed datasets for preview; the copy
+	// returned to the agent omits them so the tool result stays small.
+	returned := *report
+	report.ProcessedDatasets = h.processedSummaries()
 	h.mu.Lock()
 	h.accepted = report
 	h.mu.Unlock()
 	return mcpToolOK(body{
 		"accepted":   true,
-		"conclusion": report,
+		"conclusion": &returned,
 	})
+}
+
+// mcpConditionSchema is the JSON schema of one filter condition, shared by
+// process_dataset filter steps and derive cases.
+func mcpConditionSchema() body {
+	return body{
+		"type": "object",
+		"properties": body{
+			"field": body{"type": "string"},
+			"op":    body{"type": "string", "enum": []string{"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "not_contains", "starts_with", "ends_with", "is_null", "is_not_null"}},
+			"value": body{},
+		},
+		"required": []string{"field", "op"},
+	}
 }
 
 // analysisTopicMCPHandler serves the analysis-topic MCP domain tools for a

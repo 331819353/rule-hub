@@ -6,7 +6,7 @@
 
 - **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源、全局与局部参数、结果表登记、字段与组织级权限控制）、分析单元（数据范围、过滤绑定与授权样本预览）、固定专用 LLM 规则润色（字段字典核对 + 当日 Redis 缓存）及对外结论网关（API Key 鉴权、限流、异步作业与审计）。
 - **双域 `Skills + MCP + Service`**：
-  - **规则配置（单元结论）**：方法论规范位于 [skills/rule-configuration/SKILL.md](skills/rule-configuration/SKILL.md)，Go 提供 `/internal/v1/mcp/rule-config`（JSON-RPC 2.0 over HTTP），暴露 `get_unit_context`、`query_dataset`（Go 侧确定性筛选、分组聚合与带行号采样）和 `submit_unit_conclusion`（证据行与数字溯源校验）。
+  - **规则配置（单元结论）**：方法论规范位于 [skills/rule-configuration/SKILL.md](skills/rule-configuration/SKILL.md)，Go 提供 `/internal/v1/mcp/rule-config`（JSON-RPC 2.0 over HTTP），暴露 `get_unit_context`（带编号的润色规则 `L1…`/`S1…`）、`process_dataset`（按润色后的逻辑规则执行声明式加工步骤：筛选、派生、分组汇总、排序、选取与截取，由 Go 确定性计算并保存为带原始行映射的加工结果集 `p1…`，每步标注 `ruleRef` 并记录输入/输出行数）、`query_dataset`（Go 侧确定性筛选、分组聚合与带行号采样，可查询原始数据集与加工结果集）和 `submit_unit_conclusion`（结构规范化、证据行关联原始数据行，并随结论保存加工结果集供预览核对）。
   - **分析主题（最终结论）**：方法论规范位于 [skills/analysis-topic/SKILL.md](skills/analysis-topic/SKILL.md)，Go 提供 `/internal/v1/mcp/analysis-topic`，暴露 `get_topic_context`、`get_unit_conclusions`（并发实时调度单元结论，向主题层屏蔽原始明细行）和 `submit_topic_conclusion`。
 - **全局统一 Pi Agent（`assistant/`）**：单一运行时暴露 `GET /healthz` 与 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 实时活动流），内置 Skill Loader 与 MCP HTTP Client，按请求装载对应域 Skill 并动态挂载 MCP 工具完成结论生成。
 - **聚焦与收敛**：

@@ -40,6 +40,11 @@ type topicConclusionEvidence struct {
 	SourceDatasetIDs []string          `json:"sourceDatasetIds,omitempty"`
 	Values           map[string]string `json:"values"`
 	Partial          bool              `json:"partial,omitempty"`
+	// SourceDataset and SourceRows trace a processed-dataset row (p1.3) back to
+	// the original authorized rows it was derived from.
+	SourceDataset  string `json:"sourceDataset,omitempty"`
+	SourceRows     []int  `json:"sourceRows,omitempty"`
+	SourceRowCount int    `json:"sourceRowCount,omitempty"`
 }
 
 // topicConclusionReport is a unit or topic conclusion: a title, laid-out
@@ -50,6 +55,10 @@ type topicConclusionReport struct {
 	Sections   []topicConclusionBlock      `json:"sections"`
 	Evidence   []topicConclusionEvidence   `json:"evidence,omitempty"`
 	StyledText map[string][]conclusionPart `json:"styledText,omitempty"`
+	// ProcessedDatasets are the processed result sets the unit analysis built
+	// with process_dataset, kept with the conclusion for preview and review.
+	// Internal only: the public conclusion payload never includes them.
+	ProcessedDatasets []processedDatasetSummary `json:"processedDatasets,omitempty"`
 }
 
 type topicConclusionBlock struct {
