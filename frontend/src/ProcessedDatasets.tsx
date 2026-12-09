@@ -282,3 +282,113 @@ export function NumberCheckSummary({ check }: { check: NumberCheck }) {
     </div>
   </details>
 }
+
+/** One figure of the conclusion as the independent recompute saw and checked it. */
+type RecomputeClaim = {
+  id: string
+  location: string
+  text: string
+  displayed: string
+  status: 'matched' | 'mismatched' | 'disputed' | 'upheld' | 'threshold' | 'unresolved' | 'unchecked' | string
+  recomputed?: string
+  sql?: string
+  note?: string
+  dispute?: string
+  /** Set when the result was recomputed for an earlier wording of the sentence (claim id). */
+  reusedFrom?: string
+  /** Arbitration of a disputed figure: which side follows the rules, why, and the SQL that shows it. */
+  verdict?: 'conclusion' | 'recompute' | 'undetermined' | string
+  verdictReason?: string
+  verdictSql?: string
+}
+
+/** Comparison of the conclusion's figures with an independent recomputation from the rules and raw data. */
+export type RecomputeCheck = {
+  mode: 'audit' | 'enforce' | string
+  status: 'passed' | 'partial' | 'mismatched' | 'disputed' | 'unverified' | 'skipped' | string
+  /** Figures in the conclusion; total is how many were selected for recompute. */
+  figures?: number
+  total: number
+  matched: number
+  mismatched: number
+  thresholds?: number
+  disputed?: number
+  /** Disputed figures that arbitration found right. */
+  upheld?: number
+  unchecked?: number
+  runs: number
+  arbitrations?: number
+  rejections?: number
+  notes?: string[]
+  claims: RecomputeClaim[]
+}
+
+const recomputeLabels: Record<string, { text: string; tone: string }> = {
+  passed: { text: '独立重算一致', tone: 'met' },
+  partial: { text: '独立重算部分覆盖', tone: 'info' },
+  mismatched: { text: '独立重算存在差异', tone: 'warning' },
+  disputed: { text: '独立重算存在争议', tone: 'warning' },
+  unverified: { text: '独立重算未通过', tone: 'critical' },
+  skipped: { text: '未执行独立重算', tone: 'info' },
+}
+
+const recomputeClaimLabels: Record<string, { text: string; tone: string }> = {
+  matched: { text: '一致', tone: 'met' },
+  mismatched: { text: '不一致', tone: 'critical' },
+  disputed: { text: '有争议', tone: 'warning' },
+  upheld: { text: '仲裁维持', tone: 'met' },
+  threshold: { text: '规则阈值', tone: 'info' },
+  unresolved: { text: '无法推导', tone: 'info' },
+  unchecked: { text: '未核对', tone: 'info' },
+}
+
+const verdictLabels: Record<string, string> = {
+  conclusion: '结论正确',
+  recompute: '重算正确，结论须修正',
+  undetermined: '规则不足以判定',
+}
+
+/**
+ * Shows how the conclusion's figures compare with an independent recompute:
+ * a separate agent derived each masked figure from the rules and raw data with
+ * SQL. Disagreements and disputes are listed first and open by default; each
+ * claim can be expanded to see the recompute SQL and its stated basis.
+ */
+export function RecomputeSummary({ check }: { check: RecomputeCheck }) {
+  const label = recomputeLabels[check.status] ?? { text: check.status, tone: 'info' }
+  const order = ['mismatched', 'disputed', 'upheld', 'unresolved', 'unchecked', 'matched', 'threshold']
+  const claims = [...check.claims].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status))
+  return <details className="rule-flow-disclosure" open={(check.status !== 'passed' && check.status !== 'skipped') || undefined}>
+    <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
+      {' '}独立重算 {check.matched + (check.upheld ?? 0)}/{check.total - (check.thresholds ?? 0)} 一致
+      {check.figures && check.figures > check.total ? ` · 覆盖 ${check.total}/${check.figures} 个数字` : ''}
+      {check.thresholds ? ` · 规则阈值 ${check.thresholds}` : ''}
+      {check.mismatched ? ` · 差异 ${check.mismatched}` : ''}{check.disputed ? ` · 争议 ${check.disputed}` : ''}
+      {check.upheld ? ` · 仲裁维持 ${check.upheld}` : ''}
+      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 退回修正 ${check.rejections} 次` : ''}</summary>
+    <div className="processed-datasets">
+      {!!check.notes?.length && <ul className="rule-flow-notes">{check.notes.map((note, i) => <li key={i} className="muted">{note}</li>)}</ul>}
+      {!!claims.length && <ul className="rule-flow-notes">{claims.map(claim => {
+        const tone = recomputeClaimLabels[claim.status] ?? { text: claim.status, tone: 'info' }
+        return <li key={claim.id}>
+          <span className={`badge verify-${tone.tone}`}>{claim.id} {tone.text}</span>
+          {' '}{claim.location}：结论 <strong>{claim.displayed}</strong>
+          {claim.recomputed !== undefined && <> · 重算 <strong>{claim.recomputed}</strong></>}
+          {claim.reusedFrom && <> · 沿用改写前 {claim.reusedFrom} 的重算</>}
+          <div className="muted">{claim.text}</div>
+          {claim.dispute && <div>主分析的争议理由：{claim.dispute}</div>}
+          {claim.verdict && <div>仲裁：{verdictLabels[claim.verdict] ?? claim.verdict}{claim.verdictReason ? `——${claim.verdictReason}` : ''}</div>}
+          {claim.verdictSql && <details>
+            <summary className="muted">仲裁依据 SQL</summary>
+            <pre className="recompute-sql">{claim.verdictSql}</pre>
+          </details>}
+          {(claim.sql || claim.note) && <details>
+            <summary className="muted">重算口径</summary>
+            {claim.note && <div>{claim.note}</div>}
+            {claim.sql && <pre className="recompute-sql">{claim.sql}</pre>}
+          </details>}
+        </li>
+      })}</ul>}
+    </div>
+  </details>
+}

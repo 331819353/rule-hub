@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { publicConclusion, publicRunError, remainingAnswer } from '../dist/index.js'
+import { publicConclusion, publicRunError, remainingAnswer, requestBudgetMs } from '../dist/index.js'
 
 const host = '127.0.0.1'
 const piToken = 'unified-pi-test-token'
@@ -551,4 +551,15 @@ test('publicConclusion and publicRunError keep the published SSE payload shapes'
   assert.deepEqual(publicRunError(504, 'model_run_failed'), { code: 'PI_TIMEOUT', message: '分析结果暂未生成' })
   assert.deepEqual(publicRunError(502, 'model_output_invalid'), { code: 'INVALID_PI_OUTPUT', message: '分析结果暂未生成' })
   assert.deepEqual(publicRunError(502, 'model_run_failed'), { code: 'PI_RUN_FAILED', message: '分析结果暂未生成' })
+})
+
+test('requestBudgetMs reads the per-attempt budget the platform sends', () => {
+  assert.equal(requestBudgetMs('295000'), 295000)
+  assert.equal(requestBudgetMs(' 175000 '), 175000)
+  assert.equal(requestBudgetMs(undefined), undefined)
+  assert.equal(requestBudgetMs(['1000', '2000']), undefined)
+  assert.equal(requestBudgetMs('500'), undefined)
+  assert.equal(requestBudgetMs('abc'), undefined)
+  assert.equal(requestBudgetMs('-5000'), undefined)
+  assert.equal(requestBudgetMs('99999999'), 900000)
 })

@@ -262,7 +262,7 @@ type ValidatedRunRequest = {
 
 function parseRunRequest(body: Record<string, unknown>): ValidatedRunRequest {
   if (!isSkillName(body.skill)) {
-    throw new Error('skill must be "rule-configuration" or "analysis-topic"')
+    throw new Error('skill must be "rule-configuration", "analysis-topic", "recompute" or "arbitration"')
   }
   if (typeof body.mcpUrl !== 'string' || !body.mcpUrl.trim()) {
     throw new Error('mcpUrl is required')
@@ -317,11 +317,32 @@ function isJsonContentType(contentType: string | undefined): boolean {
   return contentType.split(';')[0].trim().toLowerCase() === 'application/json'
 }
 
+// Upper bound for the per-request budget the platform may grant one run.
+const maxRequestBudgetMs = 900_000
+
+/**
+ * Reads the run budget the platform sends for this attempt
+ * (X-RuleHub-Pi-Budget-Ms, already short of its own deadline). The platform
+ * gives a first attempt longer than a retry, so this takes precedence over
+ * the per-skill default; an invalid value is ignored and a huge one capped.
+ */
+export function requestBudgetMs(header: string | string[] | undefined): number | undefined {
+  if (typeof header !== 'string' || !/^\d{1,9}$/.test(header.trim())) return undefined
+  const ms = Number(header.trim())
+  if (ms < 1000) return undefined
+  return Math.min(ms, maxRequestBudgetMs)
+}
+
 function runTimeoutMs(skill: SkillName): number {
   const configured = Number(process.env.RULEHUB_PI_RUN_TIMEOUT_MS || '')
   if (Number.isFinite(configured) && configured >= 1000) return configured
-  // analysis-topic may fan out into multiple unit conclusions via get_unit_conclusions.
-  return skill === 'analysis-topic' ? 330_000 : 175_000
+  // analysis-topic may fan out into multiple unit conclusions via get_unit_conclusions;
+  // recompute runs inside a unit's submission gate, so it gets a shorter default
+  // (Go normally passes its own budget in the request header).
+  if (skill === 'analysis-topic') return 330_000
+  if (skill === 'recompute') return 140_000
+  if (skill === 'arbitration') return 85_000
+  return 175_000
 }
 
 export type PiServerOptions = {
@@ -375,7 +396,7 @@ export function createPiServer(options: PiServerOptions): Server {
       return
     }
 
-    const timeout = options.runTimeoutMs ?? runTimeoutMs(parsedRequest.skill)
+    const timeout = options.runTimeoutMs ?? requestBudgetMs(request.headers['x-rulehub-pi-budget-ms']) ?? runTimeoutMs(parsedRequest.skill)
     const deadline = AbortSignal.timeout(timeout)
     const signal = AbortSignal.any([disconnect.signal, deadline])
     const requestIdHeader = request.headers['x-request-id']

@@ -15,8 +15,12 @@ import (
 const (
 	mcpRuleConfigPath    = "/internal/v1/mcp/rule-config"
 	mcpAnalysisTopicPath = "/internal/v1/mcp/analysis-topic"
+	mcpRecomputePath     = "/internal/v1/mcp/recompute"
+	mcpArbitrationPath   = "/internal/v1/mcp/arbitration"
 	mcpRuleConfigDomain  = "rule-configuration"
 	mcpAnalysisDomain    = "analysis-topic"
+	mcpRecomputeDomain   = "recompute"
+	mcpArbitrationDomain = "arbitration"
 	mcpProtocolVersion   = "2025-03-26"
 	mcpDefaultTokenTTL   = 15 * time.Minute
 	mcpRequestBodyLimit  = 512 << 10
@@ -131,8 +135,13 @@ func (s *Server) mcpEndpointURL(domain string) string {
 	if base == "" {
 		base = "http://127.0.0.1:8080"
 	}
-	if domain == mcpAnalysisDomain {
+	switch domain {
+	case mcpAnalysisDomain:
 		return base + mcpAnalysisTopicPath
+	case mcpRecomputeDomain:
+		return base + mcpRecomputePath
+	case mcpArbitrationDomain:
+		return base + mcpArbitrationPath
 	}
 	return base + mcpRuleConfigPath
 }

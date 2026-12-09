@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"rulehub/internal/engine"
 )
@@ -31,6 +32,17 @@ type ruleConfigMCPHandler struct {
 
 	// numberMode is the number check mode (off, audit, enforce); empty is off.
 	numberMode string
+	// recomputeMode is the independent recompute mode (off, audit, enforce);
+	// empty is off. recomputeRun starts a recompute agent session (nil: no
+	// recompute service). See recompute.go.
+	recomputeMode string
+	recomputeRun  recomputeRunner
+	// arbitrationRun starts an arbitration agent session for disputed
+	// figures (nil: disputes stay disputed). See mcp_arbitration.go.
+	arbitrationRun arbitrationRunner
+	// stageDeadline is when this stage's agent run is expected to end; the
+	// recompute gate keeps its run inside it. Zero means unknown.
+	stageDeadline time.Time
 	// stage is unitStageSingle (""), unitStageGroup or unitStageMerge.
 	stage string
 	// group is the 1-based group number of a group stage.
@@ -53,8 +65,10 @@ type ruleConfigShared struct {
 	// declared holds assertions the agent wrote for cards without polisher
 	// assertions, before processing them (the fallback path).
 	declared map[string][]engine.RuleAssertion
-	// gateRejections counts submissions held back by failed verification.
-	gateRejections int
+	// gateRejections counts submissions held back by failed verification;
+	// gateLastFailures is the failure count of the last one held back.
+	gateRejections   int
+	gateLastFailures int
 	// recorded holds ledger entries from query_dataset and compute results.
 	recorded []ledgerEntry
 	// computed holds compute results by id (c1, c2…) for later references.
@@ -79,6 +93,8 @@ type ruleConfigShared struct {
 	// computedLabels holds the label of each compute result, so the merge
 	// stage can reuse a group's results by id.
 	computedLabels map[string]string
+	// recompute is the independent recompute gate's cache and counters.
+	recompute *recomputeState
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -372,6 +388,18 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"description":          "表述核对所需的上下文取值（见 get_unit_context 中 polishedRules.statementContext），由你分析数据层级后填写，例如 {\"产业名称\": \"制冷\"}",
 						"additionalProperties": body{"type": "string"},
 					},
+					"recomputeDisputes": body{
+						"type":        "array",
+						"description": "仅在提交被独立重算退回后使用：对核对后仍确认正确的数字，按重算编号（如 R3）写明依据的规则与理由；有争议的数字照常交付并标记为有争议",
+						"items": body{
+							"type": "object",
+							"properties": body{
+								"claim":  body{"type": "string", "description": "独立重算反馈中的编号，如 R3"},
+								"reason": body{"type": "string", "description": "依据的规则编号与口径说明"},
+							},
+							"required": []string{"claim", "reason"},
+						},
+					},
 				},
 				"required": []string{"title", "sections", "references"},
 			},
@@ -401,7 +429,7 @@ func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs js
 		}
 		return h.getGroupFindings(rawArgs)
 	case "submit_unit_conclusion":
-		return h.submitUnitConclusion(rawArgs)
+		return h.submitUnitConclusion(ctx, rawArgs)
 	default:
 		return mcpToolError(body{"error": "unknown tool: " + name})
 	}
@@ -1134,7 +1162,7 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 // can still be attached, and normalizes the structure into a canonical report.
 // A submission is refused only when it carries no renderable section at all,
 // because there would be nothing to deliver.
-func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcpToolResult {
+func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
 	var candidate processedReportCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{
@@ -1153,7 +1181,8 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 	}
 	candidate.References = validRefs
 	var extra struct {
-		Context map[string]any `json:"context"`
+		Context           map[string]any     `json:"context"`
+		RecomputeDisputes []recomputeDispute `json:"recomputeDisputes"`
 	}
 	_ = json.Unmarshal(rawArgs, &extra)
 	h.recordContext(extra.Context)
@@ -1179,8 +1208,9 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 		return h.acceptGroupFinding(report, verification)
 	}
 	h.mu.Lock()
-	if verification.Status == verificationFailed && h.gateRejections < processingGateMaxRejects {
+	if verification.Status == verificationFailed && allowGateRejection(h.gateRejections, h.gateLastFailures, len(verification.Failures)) {
 		h.gateRejections++
+		h.gateLastFailures = len(verification.Failures)
 		h.mu.Unlock()
 		feedback := verification.gateFeedback()
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
@@ -1210,10 +1240,29 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 			h.mu.Unlock()
 		}
 	}
+	// Independent recompute: a separate agent derives the conclusion's figures
+	// from the rules and raw data with SQL; enforce sends disagreements back
+	// (at most recomputeGateMaxRejects times), audit only records them. It
+	// runs last, so it only spends a run on conclusions the cheaper gates
+	// already accept.
+	recomputed := h.checkRecompute(ctx, report, extra.RecomputeDisputes)
+	if recomputed != nil && recomputed.Status == recomputeMismatched && h.recomputeMode == recomputeEnforce {
+		h.mu.Lock()
+		if h.recompute.rejections < recomputeGateMaxRejects {
+			h.recompute.rejections++
+			h.mu.Unlock()
+			feedback := recomputed.gateFeedback()
+			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+		}
+		recomputed.Rejections = h.recompute.rejections
+		recomputed.Status = recomputeUnverified
+		h.mu.Unlock()
+	}
 	// The accepted report keeps the processed datasets for preview; the copy
 	// returned to the agent omits them so the tool result stays small.
 	returned := *report
 	report.NumberCheck = numbers
+	report.Recompute = recomputed
 	report.ProcessedDatasets = h.processedSummaries()
 	report.Verification = &verification
 	h.mu.Lock()

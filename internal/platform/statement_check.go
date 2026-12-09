@@ -28,6 +28,7 @@ import (
 const (
 	statementFailedCode   = "STATEMENT_FAILED"
 	statementUncheckCode  = "STATEMENT_UNCHECKED"
+	ruleWordingCode       = "RULE_WORDING"
 	statementContextCode  = "STATEMENT_CONTEXT_MISSING"
 	statementLeadRunes    = 16
 	statementExcerptRunes = 90
@@ -673,6 +674,40 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		}
 	}
 
+	// An object whose locator matches several rows (e.g. every row under the
+	// industry code of a hierarchy table) is narrowed with the locator the
+	// same object has in another statement, when its fields exist here (a
+	// code or name column shared by the tables). Locators that pin one row
+	// are tried first; one that finds no row (the object has no data this
+	// period, like Kwikot outside 热水器) may narrow it to none.
+	for i := range objects {
+		l := &objects[i]
+		if l.err != nil || len(l.rows) < 2 {
+			continue
+		}
+	siblings:
+		for _, want := range []int{1, 0} {
+			for _, o := range objects {
+				if o.err != nil || len(o.rows) != want || o.key != l.key || o.card.ID == l.card.ID && o.a.ID == l.a.ID {
+					continue
+				}
+				conds := slices.Clone(l.obj.Conditions)
+				for _, c := range o.obj.Conditions {
+					if hasStatementField(l.input, c.Field) {
+						conds = append(conds, c)
+					}
+				}
+				if len(conds) == len(l.obj.Conditions) {
+					continue
+				}
+				if rows, err := sc.locate(l.input, conds); err == nil && len(rows) <= 1 {
+					l.rows = rows
+					break siblings
+				}
+			}
+		}
+	}
+
 	// A statement none of whose objects locates any row, in a dataset that
 	// has rows, most likely has a wrong locator (e.g. a code compared with a
 	// name field). Skipping it silently would pass it, so warn instead.
@@ -685,9 +720,27 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			found[k] = true
 		}
 	}
+	// Objects the card's order/presence roster lists and that roster found
+	// others of are known to be absent this period (Kwikot outside 热水器):
+	// a statement only about them has nothing to check, not a bad locator.
+	rosterAbsent := map[string]bool{}
+	for _, l := range objects {
+		if l.a.Kind == engine.StatementKind || l.err != nil || len(l.rows) > 0 || !found[stKey{l.card.ID, l.a.ID}] {
+			continue
+		}
+		rosterAbsent[l.card.ID+"|"+l.key] = true
+	}
+	onlyRosterAbsent := func(card logicCardRef, a engine.StatementAssertion) bool {
+		for _, l := range objects {
+			if l.card.ID == card.ID && l.a.ID == a.ID && !rosterAbsent[card.ID+"|"+l.key] {
+				return false
+			}
+		}
+		return true
+	}
 	for _, card := range cards {
 		for _, a := range card.Statements {
-			if k := (stKey{card.ID, a.ID}); seen[k] && !found[k] {
+			if k := (stKey{card.ID, a.ID}); seen[k] && !found[k] && !onlyRosterAbsent(card, a) {
 				res := base(card, a, "")
 				res.Status = assertionUnchecked
 				res.Detail = "定位条件在本期数据中没有找到任何对象（" + describeLocators(a) + "），可能是润色生成的定位条件与数据不符，请核对后重新润色规则"
@@ -840,6 +893,8 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		}
 		record(l.card.ID, res)
 	}
+	failures = append(failures, checkRuleWording(units)...)
+	failures = append(failures, checkTextComparisons(units)...)
 	return results, failures, warnings
 }
 
@@ -1001,13 +1056,15 @@ func checkOrder[T any](res assertionResult, present []T, keyOf, nameOf func(T) s
 				continue
 			}
 			r, ok := rank[ms[0].key]
-			if !ok || ms[0].key == lastKey {
+			if !ok || ms[0].key == lastKey || mentionsSeveral(ms) {
+				// A sentence naming several objects (「整体看，收入端仅国内落后，
+				// 利润端则是 FPA、CANDY…」) is a summary, not an object's row.
 				continue
 			}
 			checked++
 			if r < last {
 				res.Status = assertionFailed
-				res.Detail = fmt.Sprintf("板块「%s」中「%s」排在「%s」之后，应按 %s 的顺序", u.heading, label[ms[0].key], label[lastKey], orderList(present, nameOf))
+				res.Detail = fmt.Sprintf("板块「%s」中「%s」排在「%s」之后（「%s」），应按 %s 的顺序", u.heading, label[ms[0].key], label[lastKey], clipRunes(string(u.text), 40), orderList(present, nameOf))
 				return res
 			}
 			last, lastKey = r, ms[0].key
@@ -1015,6 +1072,48 @@ func checkOrder[T any](res assertionResult, present []T, keyOf, nameOf func(T) s
 	}
 	res.Status, res.Detail = assertionPassed, fmt.Sprintf("检查了 %d 处对象行", checked)
 	return res
+}
+
+// mentionsSeveral reports whether mentions name more than one object.
+func mentionsSeveral(ms []statementMention) bool {
+	for _, m := range ms[1:] {
+		if m.key != ms[0].key {
+			return true
+		}
+	}
+	return false
+}
+
+// clipRunes shortens s to at most n runes, marking a cut with "…".
+func clipRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// hasStatementField reports whether a dataset has a column with this field.
+func hasStatementField(in conclusionDatasetInput, field string) bool {
+	return slices.ContainsFunc(in.Columns, func(c engine.Column) bool { return c.Field == field })
+}
+
+// ruleWordingPattern matches rule-internal wording that a conclusion must
+// not contain: the rule's 「不输出…文案」 means writing nothing about the
+// object, not saying that nothing is output.
+var ruleWordingPattern = regexp.MustCompile(`(不|按[^，。；]{0,12})输出[^，。；]{0,8}文案|不(作|予)提示|不输出(本规则|相关|任何)?(内容|结论)`)
+
+// checkRuleWording rejects conclusion sentences that repeat rule-internal
+// wording, one issue per sentence.
+func checkRuleWording(units []*statementUnit) []verificationIssue {
+	var out []verificationIssue
+	for _, u := range units {
+		if m := ruleWordingPattern.FindString(string(u.text)); m != "" {
+			out = append(out, verificationIssue{Code: ruleWordingCode, Message: fmt.Sprintf(
+				"结论中出现了规则内部表述「%s」：「%s」。规则写「不输出」的对象应直接不写这部分内容，请删除这类说明，不要告诉读者某段文案未输出", m, clipRunes(string(u.text), 60))})
+		}
+	}
+	return out
 }
 
 // orderList joins object names with arrows.

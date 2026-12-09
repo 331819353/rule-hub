@@ -6,7 +6,7 @@ import test from 'node:test'
 import { ALLOWED_SKILLS, isSkillName, loadSkill, parseSkillMarkdown, resolveSkillsDir } from '../dist/skills.js'
 
 test('loads rule-configuration and analysis-topic skills from repo skills/', () => {
-  assert.deepEqual([...ALLOWED_SKILLS], ['rule-configuration', 'analysis-topic'])
+  assert.deepEqual([...ALLOWED_SKILLS], ['rule-configuration', 'analysis-topic', 'recompute', 'arbitration'])
   assert.equal(isSkillName('rule-configuration'), true)
   assert.equal(isSkillName('analysis-topic'), true)
   assert.equal(isSkillName('page-help'), false)
@@ -42,6 +42,19 @@ test('loads rule-configuration and analysis-topic skills from repo skills/', () 
   assert.match(topicSkill.instructions, /确定要展示的结构层级/)
   assert.match(topicSkill.instructions, /简体中文/)
   assert.match(topicSkill.instructions, /安全白名单行内 HTML/)
+
+  const recomputeSkill = loadSkill('recompute')
+  assert.equal(recomputeSkill.name, 'recompute')
+  assert.ok(recomputeSkill.description.length > 0)
+  assert.match(recomputeSkill.instructions, /get_recompute_context/)
+  assert.match(recomputeSkill.instructions, /run_sql/)
+  assert.match(recomputeSkill.instructions, /submit_recomputation/)
+  assert.match(recomputeSkill.instructions, /record_recomputation/)
+  const arbitrationSkill = loadSkill('arbitration')
+  assert.equal(arbitrationSkill.name, 'arbitration')
+  assert.match(arbitrationSkill.instructions, /get_arbitration_context/)
+  assert.match(arbitrationSkill.instructions, /submit_verdicts/)
+  assert.match(recomputeSkill.instructions, /不接受手写数字/)
 })
 
 test('parseSkillMarkdown handles frontmatter, BOM, CRLF, and mismatches', () => {

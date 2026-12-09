@@ -210,6 +210,95 @@ func (a StatementAssertion) Valid() bool {
 	return false
 }
 
+// MergeObjectStatements normalizes statements and merges those that differ
+// only in their objects into one statement listing all of them, in first-seen
+// order (at most MaxStatementObject objects each). Polishers tend to write a
+// full branch set per object (「海尔海外收入完成率」「GEA收入完成率」…), which
+// multiplies the count by the number of objects and lets MaxCardStatements
+// cut off the last objects; the platform decides the branch per object
+// anyway. A group or description that names the object counts as the same
+// once the object's names are removed. Other kinds are kept as they are.
+func MergeObjectStatements(in []StatementAssertion) []StatementAssertion {
+	out := make([]StatementAssertion, 0, len(in))
+	at := map[string]int{}
+	for _, a := range in {
+		a.Normalize()
+		if a.Kind != StatementKind || len(a.Objects) == 0 {
+			out = append(out, a)
+			continue
+		}
+		var names []string
+		for _, o := range a.Objects {
+			names = append(names, o.Name)
+			names = append(names, o.Aliases...)
+		}
+		group := withoutNames(a.Group, names)
+		keywords, forbidden := wordsWithoutNames(a.Keywords, names), wordsWithoutNames(a.Forbidden, names)
+		key := strings.Join([]string{a.DatasetID, a.When, group, strconv.Itoa(a.Priority), a.Expect,
+			strings.Join(keywords, "\x1f"), strings.Join(forbidden, "\x1f"), statementValuesKey(a.Values, names)}, "\x1e")
+		if i, ok := at[key]; ok && len(out[i].Objects)+len(a.Objects) <= MaxStatementObject {
+			for _, o := range a.Objects {
+				if !slices.ContainsFunc(out[i].Objects, func(x StatementObject) bool { return x.Name == o.Name }) {
+					out[i].Objects = append(out[i].Objects, o)
+				}
+			}
+			continue
+		}
+		// The first of a merged set keeps its own group and description,
+		// rewritten without its object names when they named it.
+		if g := withoutNames(a.Group, names); g != "" {
+			a.Group = g
+		}
+		if d := withoutNames(a.Description, names); d != "" {
+			a.Description = d
+		}
+		// Keywords such as 「海尔海外收入完成率仅」 become 「收入完成率仅」: the
+		// object's segment of the text still contains it, for every object.
+		a.Keywords, a.Forbidden = keywords, forbidden
+		a.Values = slices.Clone(a.Values)
+		for i := range a.Values {
+			if l := withoutNames(a.Values[i].Label, names); l != "" {
+				a.Values[i].Label = l
+			}
+		}
+		at[key] = len(out)
+		out = append(out, a)
+	}
+	return out
+}
+
+// withoutNames removes object names from s and trims what is left.
+func withoutNames(s string, names []string) string {
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n != "" {
+			s = strings.ReplaceAll(s, n, "")
+		}
+	}
+	return strings.Trim(strings.TrimSpace(s), "：:、，,-—_ ")
+}
+
+// wordsWithoutNames removes object names from each word, dropping words that
+// were only a name.
+func wordsWithoutNames(words, names []string) []string {
+	var out []string
+	for _, w := range words {
+		if w = withoutNames(w, names); w != "" && !slices.Contains(out, w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// statementValuesKey is a comparable form of a statement's values, with the
+// object names taken out of the labels.
+func statementValuesKey(values []StatementValue, names []string) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = strings.Join([]string{withoutNames(v.Label, names), v.Expr, v.Unit, v.DatasetID, strconv.FormatBool(v.Signed), strconv.FormatBool(v.Red)}, "\x1f")
+	}
+	return strings.Join(parts, "\x1d")
+}
+
 // DropInvalidStatements normalizes the statements of every logic card,
 // removes invalid ones, those bound to a dataset the card does not apply to
 // and any on style cards, keeps at most MaxCardStatements per card and
@@ -224,8 +313,7 @@ func (result *RuleOptimization) DropInvalidStatements() int {
 	for i := range result.LogicCards {
 		card := &result.LogicCards[i]
 		kept := make([]StatementAssertion, 0, len(card.Statements))
-		for _, a := range card.Statements {
-			a.Normalize()
+		for _, a := range MergeObjectStatements(card.Statements) {
 			if !a.Valid() || len(kept) >= MaxCardStatements || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
 				dropped++
 				continue

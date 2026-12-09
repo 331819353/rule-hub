@@ -27,8 +27,19 @@ const piInputLimit = 512 << 10
 const piOutputLimit = 256 << 10
 const piCallBudget = 52 * time.Second
 
-// piTopicReportBudget is one attempt for a unit-level analysis run.
+// piTopicReportBudget is one attempt for a unit-level analysis run; the
+// first attempt gets piFirstAttemptBudget instead (see piAttemptBudget).
 const piTopicReportBudget = 180 * time.Second
+
+// piFirstAttemptBudget is the first attempt of a unit-level run. It is longer
+// than a retry: slower models need the time to read, process, verify and
+// write in one go, and a first attempt cut off by the clock throws all of
+// that work away, while a retry starts with repair feedback and is shorter.
+const piFirstAttemptBudget = 300 * time.Second
+
+// piBudgetMargin is how much earlier than the platform's own attempt deadline
+// Pi is told to stop, so it can report a timeout before the call is cut.
+const piBudgetMargin = 5 * time.Second
 
 // piAnalysisTopicBudget bounds a topic-level synthesis run including concurrent
 // unit conclusion calls inside get_unit_conclusions.
@@ -39,6 +50,11 @@ const conclusionServiceBudget = 8 * time.Minute
 
 // piBudgetKey overrides the attempt budget for one Pi call (used in tests).
 type piBudgetKey struct{}
+
+// piBudgetAllowanceKey adds time to every attempt of one Pi call, on top of
+// its normal or overridden budget: a unit stage whose submissions run the
+// recompute gate gets that gate's time this way (see recomputeStageAllowance).
+type piBudgetAllowanceKey struct{}
 
 const piRetryDelay = 300 * time.Millisecond
 const requestResponseMargin = 3 * time.Second
@@ -53,6 +69,8 @@ func requestDeadline(rq *request, budget time.Duration) context.CancelFunc {
 
 const (
 	piFeedbackHeader = "X-RuleHub-Pi-Feedback"
+	// piBudgetHeader tells Pi how long this attempt may run (milliseconds).
+	piBudgetHeader = "X-RuleHub-Pi-Budget-Ms"
 )
 
 type piRequestIDKey struct{}
@@ -137,10 +155,8 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 	if err != nil {
 		return err
 	}
-	budget := piSkillBudget(reqBody.Skill)
-	if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
-		budget = override
-	}
+	override, overridden := ctx.Value(piBudgetKey{}).(time.Duration)
+	allowance, _ := ctx.Value(piBudgetAllowanceKey{}).(time.Duration)
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	attempts := 2
@@ -154,6 +170,11 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 			}
 		}
 		started := time.Now()
+		budget := piAttemptBudget(reqBody.Skill, attempt)
+		if overridden {
+			budget = override
+		}
+		budget += allowance
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
 		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity), relay)
 		cancelAttempt()
@@ -176,7 +197,12 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 			slog.WarnContext(ctx, "unified pi agent attempt failed", "request_id", requestID, "skill", reqBody.Skill,
 				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
-		if attempt == attempts || !retryablePiFailure(err) || (relay != nil && relay.Relayed()) || !waitPiRetry(ctx, budget/2) {
+		retryBudget := piAttemptBudget(reqBody.Skill, attempt+1)
+		if overridden {
+			retryBudget = override
+		}
+		retryBudget += allowance
+		if attempt == attempts || !retryablePiFailure(err) || (relay != nil && relay.Relayed()) || !waitPiRetry(ctx, retryBudget/2) {
 			break
 		}
 		feedback = validationFeedback
@@ -216,6 +242,16 @@ func piReasonFeedback(err error) string {
 		return "retry_incomplete"
 	}
 	return ""
+}
+
+// piAttemptBudget is the time one attempt of a skill run may take: a
+// unit-level run's first attempt gets the longer piFirstAttemptBudget.
+func piAttemptBudget(skill string, attempt int) time.Duration {
+	budget := piSkillBudget(skill)
+	if attempt == 1 && skill != mcpAnalysisDomain && budget == piTopicReportBudget {
+		return piFirstAttemptBudget
+	}
+	return budget
 }
 
 var piSkillBudget = func(skill string) time.Duration {
@@ -290,6 +326,13 @@ func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback st
 	}
 	if feedback != "" {
 		req.Header.Set(piFeedbackHeader, feedback)
+	}
+	// Pi stops its run a little before the attempt's deadline so it can
+	// still report what happened; without a deadline Pi uses its default.
+	if deadline, ok := ctx.Deadline(); ok {
+		if ms := (time.Until(deadline) - piBudgetMargin).Milliseconds(); ms >= 1000 {
+			req.Header.Set(piBudgetHeader, strconv.FormatInt(ms, 10))
+		}
 	}
 	response, err := client.http.Do(req)
 	if err != nil {

@@ -68,6 +68,9 @@ type topicConclusionReport struct {
 	// NumberCheck reconciles the conclusion's figures against the numbers the
 	// execution processed, queried or computed (internal only).
 	NumberCheck *numberCheckReport `json:"numberCheck,omitempty"`
+	// Recompute compares the conclusion's figures with an independent
+	// recomputation from the rules and raw data (internal only).
+	Recompute *recomputeReport `json:"recompute,omitempty"`
 }
 
 type topicConclusionBlock struct {

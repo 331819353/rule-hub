@@ -178,7 +178,13 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
 	process(t, h2, mcpProcessDatasetArgs{Dataset: "d1", Steps: append(correctSteps(), mcpProcessStep{Op: "limit", RuleRef: "L1", Count: 1})})
 	report := verify(t, h2, `{}`)
-	if report["status"] != verificationWarnings || len(report["warnings"].([]verificationIssue)) != 2 {
+	notApplicable := 0
+	for _, w := range report["warnings"].([]verificationIssue) {
+		if w.Code == "ASSERTION_NOT_APPLICABLE" {
+			notApplicable++
+		}
+	}
+	if report["status"] != verificationWarnings || notApplicable != 2 {
 		t.Fatalf("want two not-applicable warnings, got %v %+v", report["status"], report["warnings"])
 	}
 
@@ -353,5 +359,35 @@ func TestProcessCapCountsActiveSets(t *testing.T) {
 	raw, _ = json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: step, Replaces: "p3"})
 	if r := h.call(context.Background(), "process_dataset", raw); r.IsError {
 		t.Fatalf("correction blocked by the cap: %+v", r.StructuredContent)
+	}
+}
+
+func TestGateRejectionsContinueWhileFailuresFall(t *testing.T) {
+	cases := []struct {
+		rejections, last, failures int
+		want                       bool
+	}{
+		{0, 0, 9, true},
+		{1, 9, 9, true},  // within the base limit, regardless of progress
+		{2, 5, 3, true},  // progress: one more chance
+		{2, 3, 3, false}, // no progress: deliver as unverified
+		{3, 3, 1, true},
+		{4, 2, 1, false}, // hard cap
+	}
+	for _, c := range cases {
+		if got := allowGateRejection(c.rejections, c.last, c.failures); got != c.want {
+			t.Errorf("allowGateRejection(%d, %d, %d) = %v", c.rejections, c.last, c.failures, got)
+		}
+	}
+}
+
+func TestGateFeedbackGroupsStatementFailuresByObject(t *testing.T) {
+	r := verificationReport{}
+	r.fail(statementFailedCode, "L1", "d1", "s1", "规则 L1 表述断言 s1「国内行」（对象「国内」）未通过：国内利润同比应为 8.82%，未找到（最接近的表述：「国内；收入同比：+2.13%」）")
+	r.fail(statementFailedCode, "L1", "d3", "s3", "规则 L1 表述断言 s3「GEA行」（对象「GEA」）未通过：GEA年累同比应为 -6%，未找到")
+	r.fail(statementFailedCode, "L2", "d1", "s4", "规则 L2 表述断言 s4「国内利润」（对象「国内」）未通过：缺少「利润当月完成目标」")
+	fb := r.gateFeedback()
+	if !strings.Contains(fb, "- 「国内」：国内利润同比应为 8.82%，未找到；缺少「利润当月完成目标」") || !strings.Contains(fb, "- 「GEA」：GEA年累同比应为 -6%，未找到") {
+		t.Fatalf("feedback = %s", fb)
 	}
 }

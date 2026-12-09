@@ -45,6 +45,8 @@ func TestPiClientSendsUnifiedAgentRunRequest(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := &Server{cursorKey: []byte("test key")}
+	// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
+	_ = s.ConfigureRecompute(recomputeOff)
 	if err := s.ConfigurePiAgent(upstream.URL, "test-token"); err != nil {
 		t.Fatal(err)
 	}

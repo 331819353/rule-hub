@@ -41,7 +41,9 @@ type Server struct {
 	trustedProxies                             []netip.Prefix
 	agentRequestsPerMinute, agentMaxConcurrent int
 	// numberCheck is the conclusion number check mode; empty means enforce.
-	numberCheck  string
+	numberCheck string
+	// recompute is the independent recompute mode (RULEHUB_RECOMPUTE).
+	recompute    string
 	store        store
 	source       SampleSource
 	tables       map[string]engine.Table
@@ -248,6 +250,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == mcpAnalysisTopicPath {
 		s.serveMCP(w, r, mcpAnalysisDomain)
+		return
+	}
+	if r.URL.Path == mcpRecomputePath {
+		s.serveMCP(w, r, mcpRecomputeDomain)
+		return
+	}
+	if r.URL.Path == mcpArbitrationPath {
+		s.serveMCP(w, r, mcpArbitrationDomain)
 		return
 	}
 	if s.publicHost == "" && r.URL.Path == exampleOrdersPath {
