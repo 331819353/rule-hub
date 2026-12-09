@@ -98,7 +98,7 @@ location / {
 
 ### 已发布结论输出的新鲜度检查
 
-在 macOS 或 Linux（Python 3.9+）上注入 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或已换取的 `RULEHUB_ACCESS_TOKEN`），使用 `scripts/check_freshness.py` 检查指定版本 SSE 结论输出中的授权业务水位时间（仅支持 `output: "conclusions"`，通过 `sdk/rulehub.py` 自动完成换票并消费 `text/event-stream` 重组为 `{"title","sections"}`）：
+在 macOS 或 Linux（Python 3.9+）上注入 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或已换取的 `RULEHUB_ACCESS_TOKEN`），使用 `scripts/check_freshness.py` 检查指定版本结论输出中的授权业务水位时间（仅支持 `output: "conclusions"`）。SSE 流只推送结论 HTML，因此脚本通过 `sdk/rulehub.py` 自动换票后以 `Prefer: respond-async` 异步提交，每 2 秒轮询任务状态，成功后按 `executionId` 取回结构化结论 `{"title","sections"}`：
 
 ```json
 {
@@ -110,7 +110,8 @@ location / {
   "params": {},
   "watermarkPath": "/sections/0/rows/*/1",
   "aggregation": "oldest",
-  "maxAgeSeconds": 3600
+  "maxAgeSeconds": 3600,
+  "timeoutSeconds": 600
 }
 ```
 
@@ -118,5 +119,6 @@ location / {
 python3 scripts/check_freshness.py freshness.json
 ```
 
-- `watermarkPath` 从重组后的结论根对象（`{"title","sections"}`）开始，支持 JSON Pointer 转义、数组下标与 `*`，水位须为带 `Z` 或明确 UTC 偏移的 RFC 3339 时间戳。
-- 退出码：`0` 新鲜、`1` 过期、`2` 未知（缺失/非法/未来时间）、`3` 查询失败（鉴权失败、SSE 流错误、超时、响应超过 1 MiB）、`4` 配置或凭据无效。离线回归运行 `python3 -m unittest scripts/test_check_freshness.py`。
+- `watermarkPath` 从取回的结论根对象（`{"title","sections"}`）开始，支持 JSON Pointer 转义、数组下标与 `*`，水位须为带 `Z` 或明确 UTC 偏移的 RFC 3339 时间戳。
+- `timeoutSeconds`（可选，1–3600，默认 600）限制提交、轮询与取回的总时长；单次 HTTP 请求另有 20 秒超时。
+- 退出码：`0` 新鲜、`1` 过期、`2` 未知（缺失/非法/未来时间）、`3` 查询失败（鉴权失败 `http_error`、任务失败 `job_failed`、响应结构不符 `unexpected_response`、超时 `timeout`、响应超过 1 MiB `response_too_large`）、`4` 配置或凭据无效。离线回归运行 `python3 -m unittest scripts/test_check_freshness.py`。

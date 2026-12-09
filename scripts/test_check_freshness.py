@@ -1,4 +1,4 @@
-"""Offline CLI regression for the authorized SSE freshness check with ticket exchange."""
+"""Offline CLI regression for the freshness check: ticket exchange, async job polling and execution JSON."""
 
 import json
 import os
@@ -47,17 +47,46 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(encoded)
             return
 
-        self.server.calls.append((self.command, route.path, route.query, body))
-        case = body.get("params", {}).get("case", "")
-        if self.headers.get("Authorization") != f"Bearer {TICKET}" or case == "denied":
-            encoded = json.dumps({"error": {"code": PRIVATE, "message": PASSWORD}}).encode("utf-8")
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
+        self.server.calls.append((self.command, route.path, route.query, body, self.headers.get("Prefer")))
+        if self.headers.get("Authorization") != f"Bearer {TICKET}":
+            self.reply(403, {"error": {"code": PRIVATE, "message": PASSWORD}})
             return
 
+        # POST /conclusions submits an async job named after the case.
+        if self.command == "POST" and route.path == "/api/v1/topics/fixture/conclusions":
+            case = body.get("params", {}).get("case", "") or "ok"
+            if case == "denied":
+                self.reply(403, {"error": {"code": PRIVATE, "message": PASSWORD}})
+                return
+            if self.headers.get("Prefer") != "respond-async":
+                self.reply(400, {"error": {"code": "SYNC_NOT_EXPECTED", "message": "fixture serves async only"}})
+                return
+            self.reply(202, {"jobId": "job_" + case, "status": "queued", "serviceVersion": 7})
+            return
+
+        # GET /jobs/{id}: "slow" runs once before succeeding, "hang" never ends.
+        prefix = "/api/v1/topics/fixture/jobs/job_"
+        if self.command == "GET" and route.path.startswith(prefix):
+            case = route.path[len(prefix):]
+            polls = self.server.polls[case] = self.server.polls.get(case, 0) + 1
+            if case == "hang" or (case == "slow" and polls == 1):
+                self.reply(200, {"jobId": "job_" + case, "status": "running", "serviceVersion": 7})
+            elif case == "job_failed":
+                self.reply(200, {"jobId": "job_" + case, "status": "failed", "serviceVersion": 7,
+                                 "error": {"code": "ANALYSIS_FAILED", "message": PRIVATE}})
+            elif case == "bad_job":
+                self.reply(200, {"jobId": "job_" + case, "status": "exploded"})
+            else:
+                self.reply(200, {"jobId": "job_" + case, "status": "succeeded", "serviceVersion": 7,
+                                 "executionId": "exec_" + case})
+            return
+
+        # GET /executions/{id} returns the structured conclusion.
+        prefix = "/api/v1/topics/fixture/executions/exec_"
+        if self.command != "GET" or not route.path.startswith(prefix):
+            self.reply(404, {"error": {"code": "NOT_FOUND", "message": route.path}})
+            return
+        case = route.path[len(prefix):]
         now = datetime.now(timezone.utc)
         iso = lambda delta: (now + timedelta(seconds=delta)).isoformat()
         stamps = [iso(-10), (now - timedelta(seconds=130)).astimezone(timezone(timedelta(hours=8))).isoformat()]
@@ -71,39 +100,24 @@ class Fixture(BaseHTTPRequestHandler):
             stamps[1] = iso(3600)
         if case == "empty":
             stamps = []
+        if case == "truncated":
+            self.reply(200, {"title": "fixture"})
+            return
+        if case == "oversize":
+            self.reply(200, {"title": "fixture", "sections": [{"heading": "pad", "layout": "paragraphs", "items": [PRIVATE * 70000]}]})
+            return
+        rows = [[f"item_{idx}", stamp] for idx, stamp in enumerate(stamps, start=1)]
+        self.reply(200, {"title": "fixture", "sections": [
+            {"heading": "水位", "layout": "table", "columns": ["对象", "时间"], "rows": rows}]})
 
-        if case == "stream_error":
-            chunks = [
-                ": keep-alive\n\n",
-                f'event: error\ndata: {json.dumps({"code": "ANALYSIS_FAILED", "message": PRIVATE})}\n\n',
-            ]
-        elif case == "truncated":
-            chunks = [
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "fixture"})}\n\n',
-            ]
-        elif case == "oversize":
-            chunks = [
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "fixture"})}\n\n',
-                f'event: conclusion\ndata: {json.dumps({"type": "section", "index": 0, "heading": "pad", "layout": "paragraphs", "items": [PRIVATE * 70000]})}\n\n',
-                'event: done\ndata: {"done":true}\n\n',
-            ]
-        else:
-            rows = [[f"item_{idx}", stamp] for idx, stamp in enumerate(stamps, start=1)]
-            section = {"type": "section", "index": 0, "heading": "水位", "layout": "table", "columns": ["对象", "时间"], "rows": rows}
-            chunks = [
-                ": keep-alive\n\n",
-                f'event: conclusion\ndata: {json.dumps({"type": "title", "title": "fixture"})}\n\n',
-                f'event: conclusion\ndata: {json.dumps(section, ensure_ascii=False)}\n\n',
-                'event: done\ndata: {"done":true}\n\n',
-            ]
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
+    def reply(self, status, payload):
+        """Send payload as a JSON response with the given status."""
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(chunk.encode("utf-8"))
-            self.wfile.flush()
+        self.wfile.write(encoded)
 
     do_GET = do_POST = answer
 
@@ -113,6 +127,7 @@ class FreshnessTests(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         cls.server.calls = []
+        cls.server.polls = {}
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -137,7 +152,7 @@ class FreshnessTests(unittest.TestCase):
                 NO_PROXY="127.0.0.1",
             )
             proc = subprocess.run([sys.executable, str(SCRIPT), str(path)], env=env,
-                                  capture_output=True, text=True, timeout=25)
+                                  capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.stderr, "")
         self.assertNotIn(PRIVATE, proc.stdout)
         self.assertNotIn(PASSWORD, proc.stdout)
@@ -150,8 +165,14 @@ class FreshnessTests(unittest.TestCase):
 
     def test_fresh_latest_and_stale_oldest(self):
         result = self.run_check(0, sectionCode="main", datasetId="device")
-        self.assertEqual(self.server.calls[-1], ("POST", "/api/v1/topics/fixture/conclusions", "serviceVersion=7",
-                                                 {"sectionCode": "main", "datasetId": "device", "params": {}}))
+        self.assertEqual([call[:2] for call in self.server.calls[-3:]], [
+            ("POST", "/api/v1/topics/fixture/conclusions"),
+            ("GET", "/api/v1/topics/fixture/jobs/job_ok"),
+            ("GET", "/api/v1/topics/fixture/executions/exec_ok"),
+        ])
+        self.assertEqual(self.server.calls[-3][2:], ("serviceVersion=7",
+                                                     {"sectionCode": "main", "datasetId": "device", "params": {}},
+                                                     "respond-async"))
         self.assertEqual((result["status"], result["sampleCount"]), ("fresh", 2))
         self.assertLessEqual(10, result["lagSeconds"])
         self.assertLessEqual(result["lagSeconds"], 60)
@@ -175,16 +196,27 @@ class FreshnessTests(unittest.TestCase):
 
     def test_query_failures(self):
         for case, reason in (("denied", "http_error"), ("oversize", "response_too_large"),
-                             ("stream_error", "stream_error"), ("truncated", "stream_error")):
+                             ("job_failed", "job_failed"), ("bad_job", "unexpected_response"),
+                             ("truncated", "unexpected_response")):
             with self.subTest(case=case):
                 result = self.run_check(3, params={"case": case})
                 self.assertEqual((result["status"], result["reason"]), ("query_error", reason))
                 if case == "denied":
                     self.assertEqual(result["httpStatus"], 403)
 
+    def test_polls_until_job_finishes(self):
+        result = self.run_check(0, params={"case": "slow"})
+        self.assertEqual(result["status"], "fresh")
+        self.assertEqual(self.server.polls["slow"], 2)
+
+    def test_overall_timeout(self):
+        result = self.run_check(3, params={"case": "hang"}, timeoutSeconds=3)
+        self.assertEqual((result["status"], result["reason"]), ("query_error", "timeout"))
+
     def test_invalid_config_before_request(self):
         calls = len(self.server.calls)
-        for fields in ({"watermarkPath": "/queriedAt"}, {"maxAgeSeconds": -1}, {"serviceVersion": False}):
+        for fields in ({"watermarkPath": "/queriedAt"}, {"maxAgeSeconds": -1}, {"serviceVersion": False},
+                       {"timeoutSeconds": 0}, {"timeoutSeconds": 3601}, {"timeoutSeconds": "60"}):
             with self.subTest(fields=fields):
                 self.assertEqual(self.run_check(4, **fields)["status"], "config_error")
         self.assertEqual(calls, len(self.server.calls))

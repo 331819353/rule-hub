@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Check an authorized business watermark in a pinned Rule Hub SSE conclusions output (macOS/Linux, Python 3.9+)."""
+"""Check an authorized business watermark in a pinned Rule Hub conclusions output (macOS/Linux, Python 3.9+).
+
+The SSE stream of POST /conclusions carries only HTML answer fragments, so the
+check submits the query asynchronously (Prefer: respond-async), polls the job,
+and reads the finished execution as structured JSON {"title","sections"},
+which watermarkPath addresses.
+"""
 
 import ipaddress
 import json
@@ -8,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import sys
+import time
 from datetime import datetime, timezone
 from http.client import HTTPException
 from urllib.error import URLError
@@ -17,7 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk"))
 from rulehub import RuleHub, RuleHubError, Topic
 
 MAX_RESPONSE = 1024 * 1024
-TIMEOUT_SECONDS = 20
+REQUEST_TIMEOUT_SECONDS = 20   # one HTTP request (socket timeout)
+DEFAULT_TIMEOUT_SECONDS = 600  # the whole check: submit, poll, fetch
+MAX_TIMEOUT_SECONDS = 3600
+POLL_SECONDS = 2
 EXIT = {"fresh": 0, "stale": 1, "unknown": 2, "query_error": 3, "config_error": 4}
 CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 STAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
@@ -25,13 +35,14 @@ STAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
 
 
 def config_file(path):
+    """Read and validate the check configuration; raise ValueError when it is invalid."""
     with open(path, "rb") as stream:
         raw = stream.read(65537)
     if len(raw) > 65536:
         raise ValueError
     cfg = json.loads(raw)
     allowed = {"topicCode", "output", "serviceVersion", "watermarkPath", "aggregation", "maxAgeSeconds",
-               "params", "sectionCode", "datasetId"}
+               "params", "sectionCode", "datasetId", "timeoutSeconds"}
     if not isinstance(cfg, dict) or cfg.keys() - allowed:
         raise ValueError
     for name in ("topicCode", "sectionCode"):
@@ -46,6 +57,9 @@ def config_file(path):
             or type(cfg.get("maxAgeSeconds")) is not int or cfg["maxAgeSeconds"] < 0
             or not isinstance(cfg.get("params", {}), dict)):
         raise ValueError
+    timeout = cfg.get("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS)
+    if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+        raise ValueError
     if "datasetId" in cfg and "sectionCode" not in cfg:
         raise ValueError
     path = cfg.get("watermarkPath")
@@ -56,10 +70,12 @@ def config_file(path):
 
 
 def _valid_secret(value):
+    """Report whether value is a non-empty secret without whitespace or control characters."""
     return bool(value) and value.isascii() and value.isprintable() and not any(ch.isspace() for ch in value)
 
 
 def client_from_env():
+    """Build the SDK client from RULEHUB_URL and the username/password or access token variables."""
     url = os.environ.get("RULEHUB_URL", "")
     parsed = urlsplit(url)
     host = parsed.hostname or ""
@@ -71,19 +87,49 @@ def client_from_env():
     if username or password:
         if not (_valid_secret(username) and _valid_secret(password)):
             raise ValueError
-        return RuleHub(url, username=username, password=password, timeout=TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
+        return RuleHub(url, username=username, password=password, timeout=REQUEST_TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
     if not _valid_secret(access_token):
         raise ValueError
-    return RuleHub(url, access_token=access_token, timeout=TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
+    return RuleHub(url, access_token=access_token, timeout=REQUEST_TIMEOUT_SECONDS, max_response_bytes=MAX_RESPONSE)
+
+
+class JobFailed(Exception):
+    """The asynchronous conclusion job ended in the failed state."""
+
+
+class UnexpectedResponse(Exception):
+    """A job or execution response did not have the documented shape."""
 
 
 def fetch(client, cfg):
+    """Return the finished conclusion {"title","sections"} for cfg.
+
+    Submits the query asynchronously, polls the job every POLL_SECONDS until
+    it succeeds or fails, then reads the execution as JSON. The caller bounds
+    the total time with an alarm; each request has its own socket timeout.
+    """
     topic = Topic(client, cfg["topicCode"], {"conclusions": cfg["serviceVersion"]})
     selection = {k: cfg[k] for k in ("sectionCode", "datasetId") if k in cfg}
-    return topic.query("conclusions", cfg.get("params", {}), **selection)
+    job = topic.query("conclusions", cfg.get("params", {}), respond_async=True, **selection)
+    while True:
+        if not isinstance(job, dict) or not isinstance(job.get("jobId"), str) or not job["jobId"]:
+            raise UnexpectedResponse
+        status = job.get("status")
+        if status == "succeeded":
+            execution = job.get("executionId")
+            if not isinstance(execution, str) or not execution:
+                raise UnexpectedResponse
+            return topic.execution(execution)
+        if status == "failed":
+            raise JobFailed
+        if status not in ("queued", "running"):
+            raise UnexpectedResponse
+        time.sleep(POLL_SECONDS)
+        job = topic.job(job["jobId"])
 
 
 def watermarks(payload, path):
+    """Yield the UTC instants at the JSON Pointer path (with * over arrays); KeyError if missing, ValueError if malformed."""
     nodes = [payload]
     for part in path[1:].split("/"):
         key = part.replace("~1", "/").replace("~0", "~")
@@ -112,6 +158,7 @@ def watermarks(payload, path):
 
 
 def evaluate(payload, cfg, now):
+    """Classify the conclusion as fresh, stale or unknown from its watermarks at time now."""
     if not isinstance(payload, dict) or not isinstance(payload.get("sections"), list):
         return {"status": "query_error", "reason": "unexpected_response"}
     if "serviceVersion" in payload and (type(payload.get("serviceVersion")) is not int or payload["serviceVersion"] != cfg["serviceVersion"]):
@@ -138,6 +185,7 @@ def evaluate(payload, cfg, now):
 
 
 def check(path):
+    """Run the whole check for the configuration file at path and return the result object."""
     try:
         cfg = config_file(path)
         client = client_from_env()
@@ -149,18 +197,17 @@ def check(path):
         raise TimeoutError
 
     old_handler = signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(TIMEOUT_SECONDS)
+    signal.alarm(cfg.get("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS))
     try:
         payload = fetch(client, cfg)
         return evaluate(payload, cfg, datetime.now(timezone.utc))
     except RuleHubError as exc:
-        if exc.code == "RESPONSE_TOO_LARGE":
-            reason = "response_too_large"
-        elif getattr(exc, "stream_error", False):
-            reason = "stream_error"
-        else:
-            reason = "http_error"
+        reason = "response_too_large" if exc.code == "RESPONSE_TOO_LARGE" else "http_error"
         return {"status": "query_error", "reason": reason, "httpStatus": exc.status}
+    except JobFailed:
+        return {"status": "query_error", "reason": "job_failed"}
+    except UnexpectedResponse:
+        return {"status": "query_error", "reason": "unexpected_response"}
     except TimeoutError:
         return {"status": "query_error", "reason": "timeout"}
     except (URLError, OSError, HTTPException, ValueError, RecursionError, AttributeError):

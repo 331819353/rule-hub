@@ -10,7 +10,7 @@
 | 全局统一 Pi Agent 测试 | `npm run build --prefix assistant && npm test --prefix assistant` | `GET /healthz`、`POST /internal/v1/agent/run`（JSON 与 NDJSON 活动流）、Skill 加载（`rule-configuration` / `analysis-topic`）、MCP HTTP JSON-RPC Client（Mock MCP + Mock OpenAI 模型端点）、校验重试与错误处理 |
 | 前端类型检查与构建 | `npx tsc --noEmit && npm run build --prefix frontend` | 无工作区助手残留、仅结论输出与 API Key UI、规则润色与结构化单元结论预览、分析主题结论预览 |
 | Python SDK 与 MCP 适配器测试 | `python3 -m unittest discover -s sdk` | 仅结论 Python SDK 客户端（`discover_topics`、`openapi`、`parameters`、`query`/`conclusions`、异步 `job`/`execution`、拒绝 `rules`/`data`）与只读 stdio MCP 工具协议回归（安装 `sdk/requirements-mcp.txt` 时运行完整协议测试） |
-| 结论新鲜度脚本离线回归 | `python3 -m unittest scripts/test_check_freshness.py` | `check_freshness.py` 对 `output: "conclusions"` 的新鲜/过期/缺失/非法/未来/分页未完判定及拒绝旧版 `rules`/`data` 配置 |
+| 结论新鲜度脚本离线回归 | `python3 -m unittest scripts/test_check_freshness.py` | `check_freshness.py` 以异步任务（提交、轮询、取回执行结果）查询 `output: "conclusions"`，覆盖新鲜/过期/缺失/非法/未来判定、任务失败、响应结构不符、总时长超时及拒绝旧版 `rules`/`data` 配置 |
 | 本地工单闭环冒烟 | `python3 scripts/smoke.py` | 结果表登记与权限、数据库连接生命周期、分析单元预览与发布、规则配置确定性发布、仅结论主题发布、API Key 发现/OpenAPI/参数/撤权、所有权转移，以及确认助手和旧版 `rules`/`data`/`execution-plan` 已下线 |
 | 五源端到端参数与权限回归 | `python3 scripts/smoke_five_sources.py` | PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 五种数据源（各 12,004 条合成记录）的 31 项统一参数类型/映射/区间/空值、组织与字段权限、PostgreSQL 物理列裁剪及仅结论外部参数契约 |
 | 规则配置发布与结论契约回归 | `python3 scripts/smoke_rule_plans.py` | MySQL + HTTP 双源下规则配置空规则拒绝、未解决润色冲突阻断（`422 RULE_OPTIMIZATION_CONFLICTS`）、无脚本确定性发布、仅结论 API Key 与多版本固定读取（支持 `--release-binary` 复验正式构建） |
