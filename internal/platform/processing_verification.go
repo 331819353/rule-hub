@@ -1,0 +1,431 @@
+package platform
+
+import (
+	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+
+	"rulehub/internal/engine"
+)
+
+// Verification statuses of a unit's processing.
+const (
+	verificationPassed     = "passed"     // no failures and no warnings
+	verificationWarnings   = "warnings"   // no failures, some warnings
+	verificationFailed     = "failed"     // failures found (during the run)
+	verificationUnverified = "unverified" // accepted with failures after the gate's retries
+)
+
+// Assertion result statuses.
+const (
+	assertionPassed        = "passed"
+	assertionFailed        = "failed"
+	assertionNotApplicable = "not_applicable"
+	assertionUnchecked     = "unchecked"
+)
+
+// Limits that keep a verification report readable and bounded.
+const (
+	verificationSampleRows   = 5
+	verificationMaxIssues    = 40
+	derivedNullWarningRatio  = 0.5
+	processingGateMaxRejects = 2
+)
+
+// verificationReport is the outcome of checking a unit's processing against
+// its logic rules: unified checks plus every rule assertion.
+type verificationReport struct {
+	Status         string              `json:"status"`
+	Failures       []verificationIssue `json:"failures,omitempty"`
+	Warnings       []verificationIssue `json:"warnings,omitempty"`
+	Rules          []ruleVerification  `json:"rules"`
+	GateRejections int                 `json:"gateRejections,omitempty"`
+}
+
+// verificationIssue is one failure or warning, located by rule, dataset and
+// assertion where it applies.
+type verificationIssue struct {
+	Code      string `json:"code"`
+	RuleRef   string `json:"ruleRef,omitempty"`
+	Dataset   string `json:"dataset,omitempty"`
+	Assertion string `json:"assertion,omitempty"`
+	Message   string `json:"message"`
+}
+
+// ruleVerification summarizes one logic rule: where it applies, which
+// processed datasets implement it, whether it was waived and how each of its
+// assertions fared. Level says who wrote the assertions: "polish" (the
+// independent polisher), "agent" (declared by the agent before processing) or
+// "none".
+type ruleVerification struct {
+	RuleRef         string             `json:"ruleRef"`
+	Title           string             `json:"title"`
+	Level           string             `json:"level"`
+	Datasets        []string           `json:"datasets"`
+	Implementations []string           `json:"implementations,omitempty"`
+	Waivers         []processingWaiver `json:"waivers,omitempty"`
+	Assertions      []assertionResult  `json:"assertions,omitempty"`
+}
+
+// assertionResult is the outcome of one assertion on one processed dataset.
+type assertionResult struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
+	Dataset     string `json:"dataset"`
+	Processed   string `json:"processed,omitempty"`
+	Status      string `json:"status"`
+	Detail      string `json:"detail,omitempty"`
+}
+
+// processingWaiver records the agent's reason for not processing a rule on
+// one dataset (DatasetID) or, when DatasetID is empty, on every dataset it
+// applies to. A waiver only excuses a missing implementation: wherever the
+// rule is implemented, its assertions are still checked.
+type processingWaiver struct {
+	RuleRef   string `json:"ruleRef"`
+	DatasetID string `json:"datasetId,omitempty"`
+	Reason    string `json:"reason"`
+}
+
+// waiverKey indexes waivers by rule and dataset ("" for the whole rule).
+func waiverKey(rule, dataset string) string { return rule + "|" + dataset }
+
+// logicCardRef is one logic card as the agent sees it: its id (L1…), the
+// authorized datasets (d1…) it applies to and its assertions, which are the
+// polisher's or, failing that, the agent's own declared before processing.
+type logicCardRef struct {
+	ID              string
+	Card            engine.RuleCard
+	Datasets        []string
+	Assertions      []engine.RuleAssertion
+	AssertionSource string
+}
+
+// verifyProcessing runs the unified checks and every assertion over the
+// non-superseded processed datasets. It is deterministic and cheap, so it runs
+// both on demand (verify_processing) and at every conclusion submission.
+func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, processed []*processedDataset, waivers map[string]processingWaiver) verificationReport {
+	report := verificationReport{Rules: make([]ruleVerification, 0, len(cards))}
+	byID := map[string]conclusionDatasetInput{}
+	for _, in := range inputs {
+		byID[in.ID] = in
+	}
+	active := slices.DeleteFunc(slices.Clone(processed), func(p *processedDataset) bool { return p.SupersededBy != "" })
+	known := map[string]logicCardRef{}
+	for _, c := range cards {
+		known[c.ID] = c
+	}
+
+	// Unified check: every step's ruleRef names a known rule that applies to
+	// the processed dataset's source.
+	for _, p := range active {
+		for _, step := range p.Steps {
+			ref := step.RuleRef
+			if ref == "" || strings.HasPrefix(ref, "S") {
+				continue
+			}
+			card, ok := known[ref]
+			switch {
+			case !ok:
+				report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的逻辑规则编号。", p.ID, step.Index, ref))
+			case !slices.Contains(card.Datasets, p.Source):
+				report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
+			}
+		}
+		// Unified warnings: derived fields that came out mostly empty.
+		for _, step := range p.Steps {
+			if step.Op != "derive" || step.InputRows == 0 {
+				continue
+			}
+			if nulls, ok := step.Detail["nullRows"].(int); ok && float64(nulls)/float64(step.InputRows) > derivedNullWarningRatio {
+				report.warn("DERIVED_MOSTLY_NULL", step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步派生字段「%v」有 %d/%d 行为空，请检查表达式引用的字段。", p.ID, step.Index, step.Detail["field"], nulls, step.InputRows))
+			}
+		}
+	}
+
+	for _, card := range cards {
+		rv := ruleVerification{RuleRef: card.ID, Title: card.Card.Title, Level: "none", Datasets: card.Datasets}
+		if len(card.Assertions) > 0 {
+			rv.Level = card.AssertionSource
+		}
+		for _, ds := range card.Datasets {
+			in, ok := byID[ds]
+			if !ok {
+				continue
+			}
+			waiver, waived := waivers[waiverKey(card.ID, ds)]
+			if !waived {
+				waiver, waived = waivers[waiverKey(card.ID, "")]
+			}
+			impls := implementations(active, card.ID, ds)
+			if waived && len(impls) == 0 {
+				waiver.DatasetID = ds
+				rv.Waivers = append(rv.Waivers, waiver)
+				continue
+			}
+			for _, p := range impls {
+				rv.Implementations = append(rv.Implementations, p.ID)
+				if len(p.Rows) == 0 && len(p.InputSource) > 0 {
+					report.warn("RULE_RESULT_EMPTY", card.ID, p.ID, "", fmt.Sprintf("%s 实现规则 %s 后结果为空（输入 %d 行），请确认条件没有写反或取值是否与数据一致。", p.ID, card.ID, len(p.InputSource)))
+				}
+			}
+			// Unified check: a rule that applies to a dataset with rows must be
+			// implemented or explicitly waived with a reason.
+			if len(impls) == 0 && len(in.Rows) > 0 {
+				report.fail("RULE_NOT_IMPLEMENTED", card.ID, ds, "", fmt.Sprintf("规则 %s「%s」适用于数据集 %s，但没有任何加工步骤以 ruleRef=%s 实现它；请用 process_dataset 实现，或在 verify_processing 的 waivers 中说明无需加工的理由。", card.ID, card.Card.Title, ds, card.ID))
+			}
+			for _, a := range card.Assertions {
+				if a.DatasetID != "" && a.DatasetID != ds {
+					continue
+				}
+				if len(impls) == 0 {
+					rv.Assertions = append(rv.Assertions, assertionResult{ID: a.ID, Kind: a.Kind, Description: a.Description,
+						Source: card.AssertionSource, Dataset: ds, Status: assertionUnchecked, Detail: "没有实现该规则的加工结果集"})
+					continue
+				}
+				for _, p := range impls {
+					res := evaluateAssertion(a, in, p)
+					res.Source = card.AssertionSource
+					rv.Assertions = append(rv.Assertions, res)
+					switch res.Status {
+					case assertionFailed:
+						report.fail("ASSERTION_FAILED", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s「%s」在 %s 上未通过：%s", card.ID, a.ID, a.Description, p.ID, res.Detail))
+					case assertionNotApplicable:
+						report.warn("ASSERTION_NOT_APPLICABLE", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s 无法在 %s 上检查：%s", card.ID, a.ID, p.ID, res.Detail))
+					}
+				}
+			}
+			if in.Partial && len(impls) > 0 {
+				report.warn("SOURCE_PARTIAL", card.ID, ds, "", fmt.Sprintf("数据集 %s 为局部数据，规则 %s 的核对结果只代表已读取的部分。", ds, card.ID))
+			}
+		}
+		report.Rules = append(report.Rules, rv)
+	}
+
+	switch {
+	case len(report.Failures) > 0:
+		report.Status = verificationFailed
+	case len(report.Warnings) > 0:
+		report.Status = verificationWarnings
+	default:
+		report.Status = verificationPassed
+	}
+	return report
+}
+
+func (r *verificationReport) fail(code, rule, dataset, assertion, message string) {
+	if len(r.Failures) < verificationMaxIssues {
+		r.Failures = append(r.Failures, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
+	}
+}
+
+func (r *verificationReport) warn(code, rule, dataset, assertion, message string) {
+	if len(r.Warnings) < verificationMaxIssues {
+		r.Warnings = append(r.Warnings, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
+	}
+}
+
+// implementations returns the active processed datasets over the source
+// dataset whose own steps cite the rule.
+func implementations(active []*processedDataset, rule, source string) []*processedDataset {
+	var out []*processedDataset
+	for _, p := range active {
+		if p.Source != source {
+			continue
+		}
+		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.RuleRef == rule }) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// evaluateAssertion checks one assertion on one processed dataset over the
+// original source rows: the rows that contributed to the result (lineage) and
+// the rows the processing started from (InputSource).
+func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *processedDataset) assertionResult {
+	res := assertionResult{ID: a.ID, Kind: a.Kind, Description: a.Description, Dataset: src.ID, Processed: p.ID}
+	conds, err := compileAssertionConditions(src, a.Conditions)
+	if err != nil {
+		res.Status, res.Detail = assertionNotApplicable, err.Error()
+		return res
+	}
+	anyMatch := strings.EqualFold(strings.TrimSpace(a.Match), "any")
+	matches := func(row int) bool {
+		if row < 1 || row > len(src.Rows) {
+			return false
+		}
+		return matchConditions(src.Rows[row-1], conds, anyMatch)
+	}
+	contributing := map[int]bool{}
+	for _, lineage := range p.Lineage {
+		for _, r := range lineage {
+			contributing[r] = true
+		}
+	}
+	limited := slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.Op == "limit" })
+
+	switch a.Kind {
+	case engine.AssertionRowsMatch, engine.AssertionRowsExclude:
+		want := a.Kind == engine.AssertionRowsMatch
+		var offenders []int
+		for r := range contributing {
+			if matches(r) != want {
+				offenders = append(offenders, r)
+			}
+		}
+		slices.Sort(offenders)
+		if len(offenders) == 0 {
+			res.Status = assertionPassed
+			res.Detail = fmt.Sprintf("参与结果的 %d 行源数据全部符合", len(contributing))
+			return res
+		}
+		res.Status = assertionFailed
+		verb := "不满足条件"
+		if !want {
+			verb = "命中了应排除的条件"
+		}
+		res.Detail = fmt.Sprintf("参与结果的 %d 行源数据中有 %d 行%s（源行 %s）", len(contributing), len(offenders), verb, sampleRowList(offenders))
+	case engine.AssertionCovers:
+		if limited {
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit），无法核对完整性"
+			return res
+		}
+		var missing []int
+		expected := 0
+		for _, r := range p.InputSource {
+			if matches(r) || len(conds) == 0 {
+				expected++
+				if !contributing[r] {
+					missing = append(missing, r)
+				}
+			}
+		}
+		if len(missing) == 0 {
+			res.Status = assertionPassed
+			res.Detail = fmt.Sprintf("应纳入的 %d 行源数据均已纳入", expected)
+			return res
+		}
+		res.Status = assertionFailed
+		res.Detail = fmt.Sprintf("应纳入 %d 行源数据，遗漏 %d 行（源行 %s）", expected, len(missing), sampleRowList(missing))
+	case engine.AssertionTotal:
+		if limited {
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit），合计无法与全量重算对比"
+			return res
+		}
+		resultField, ok := resolveDatasetColumn(p.Columns, firstRow(p.Rows), a.ResultField)
+		if !ok {
+			res.Status, res.Detail = assertionNotApplicable, fmt.Sprintf("加工结果中没有字段「%s」", a.ResultField)
+			return res
+		}
+		actual := new(big.Rat)
+		for _, row := range p.Rows {
+			if v, ok := parseMCPRat(row[resultField]); ok {
+				actual.Add(actual, v)
+			}
+		}
+		expected := new(big.Rat)
+		count := a.Metric == "count"
+		var sourceField string
+		if !count {
+			sourceField, ok = resolveDatasetColumn(src.Columns, firstRow(src.Rows), a.SourceField)
+			if !ok {
+				res.Status, res.Detail = assertionNotApplicable, fmt.Sprintf("源数据集中没有字段「%s」", a.SourceField)
+				return res
+			}
+		}
+		for _, r := range p.InputSource {
+			if len(conds) > 0 && !matches(r) {
+				continue
+			}
+			if count {
+				expected.Add(expected, big.NewRat(1, 1))
+			} else if v, ok := parseMCPRat(src.Rows[r-1][sourceField]); ok {
+				expected.Add(expected, v)
+			}
+		}
+		if ratClose(actual, expected) {
+			res.Status = assertionPassed
+			res.Detail = fmt.Sprintf("结果合计 %s 与独立重算 %s 一致", formatRatValue(actual), formatRatValue(expected))
+			return res
+		}
+		res.Status = assertionFailed
+		res.Detail = fmt.Sprintf("结果中「%s」合计为 %s，按规则从源数据独立重算应为 %s", a.ResultField, formatRatValue(actual), formatRatValue(expected))
+	default:
+		res.Status, res.Detail = assertionNotApplicable, "未知的断言类型"
+	}
+	return res
+}
+
+// compileAssertionConditions resolves assertion conditions against the source
+// dataset's columns.
+func compileAssertionConditions(src conclusionDatasetInput, conditions []engine.AssertionCondition) ([]compiledCondition, error) {
+	out := make([]compiledCondition, 0, len(conditions))
+	for _, c := range conditions {
+		field, ok := resolveDatasetColumn(src.Columns, firstRow(src.Rows), c.Field)
+		if !ok {
+			return nil, fmt.Errorf("源数据集中没有字段「%s」", c.Field)
+		}
+		op, ok := normalizeFilterOp(c.Op)
+		if !ok {
+			return nil, fmt.Errorf("不支持的运算符「%s」", c.Op)
+		}
+		out = append(out, compiledCondition{field: field, op: op, value: c.Value})
+	}
+	return out, nil
+}
+
+// ratClose compares exactly, allowing only a relative difference of 1e-9 for
+// values that went through floating point at the source.
+func ratClose(a, b *big.Rat) bool {
+	if a.Cmp(b) == 0 {
+		return true
+	}
+	diff := new(big.Rat).Sub(a, b)
+	diff.Abs(diff)
+	scale := new(big.Rat).Abs(b)
+	if scale.Cmp(big.NewRat(1, 1)) < 0 {
+		scale = big.NewRat(1, 1)
+	}
+	return diff.Cmp(new(big.Rat).Mul(scale, big.NewRat(1, 1_000_000_000))) <= 0
+}
+
+func firstRow(rows []body) []body {
+	if len(rows) == 0 {
+		return nil
+	}
+	return rows[:1]
+}
+
+// sampleRowList formats the first few row numbers, with an ellipsis when more.
+func sampleRowList(rows []int) string {
+	parts := make([]string, 0, verificationSampleRows)
+	for i, r := range rows {
+		if i == verificationSampleRows {
+			parts = append(parts, "…")
+			break
+		}
+		parts = append(parts, strconv.Itoa(r))
+	}
+	return strings.Join(parts, "、")
+}
+
+// gateFeedback turns verification failures into the feedback returned to the
+// agent when its conclusion submission is held back.
+func (r verificationReport) gateFeedback() string {
+	var b strings.Builder
+	b.WriteString("加工核验未通过，结论暂不交付。请先修正加工（用 process_dataset 重新加工，并用 replaces 指明被替换的结果集），必要时调用 verify_processing 复核，再重新提交结论：")
+	for i, f := range r.Failures {
+		if i == 10 {
+			fmt.Fprintf(&b, "\n…另有 %d 项未通过", len(r.Failures)-10)
+			break
+		}
+		b.WriteString("\n- ")
+		b.WriteString(f.Message)
+	}
+	return b.String()
+}

@@ -78,7 +78,12 @@ const rulePolisherSystemPrompt = `你是 Rule Hub 的固定规则润色引擎。
 {
   "summary": "用简洁业务语言总结整体规则要点（可为空字符串）",
   "logicCards": [
-    { "title": "卡片标题", "instruction": "润色后的明确业务执行指令", "sourceRuleIds": ["原始逻辑规则ID"] }
+    { "title": "卡片标题", "instruction": "润色后的明确业务执行指令", "sourceRuleIds": ["原始逻辑规则ID"],
+      "assertions": [
+        { "kind": "rows_match | rows_exclude | covers | total", "datasetId": "数据集ID", "description": "用业务语言说明检查什么",
+          "conditions": [ { "field": "字段", "op": "eq", "value": "取值" } ], "match": "all | any",
+          "resultField": "仅 total：加工结果中的字段名", "sourceField": "仅 total 求和：源数据字段", "metric": "仅 total：sum | count" }
+      ] }
   ],
   "styleCards": [
     { "title": "卡片标题", "instruction": "润色后的明确样式呈现指令", "sourceRuleIds": ["原始样式规则ID"] }
@@ -102,7 +107,16 @@ const rulePolisherSystemPrompt = `你是 Rule Hub 的固定规则润色引擎。
 5. 字段核对（fieldNotes）：
    - 仅依据输入的 datasetFields 元数据进行只读核对：若规则提到的指标/维度在对应数据集字段字典中找不到合适字段，或枚举值明显不一致，或规则筛选条件已由接口 apiInputs 固有参数覆盖，则在 fieldNotes 中提醒业务人员。
    - 若某数据集标记 unavailable，则只按文本润色，不误报字段缺失。
-6. 无冲突时 conflicts 返回空数组 []；无字段提示时 fieldNotes 返回空数组 []；无改动说明时 changes 返回空数组 []。`
+6. 无冲突时 conflicts 返回空数组 []；无字段提示时 fieldNotes 返回空数组 []；无改动说明时 changes 返回空数组 []。
+7. 规则断言（assertions，仅逻辑卡片）：
+   - 目的：分析时由另一个执行者按卡片加工数据，平台用你写的断言独立核对加工是否符合规则原意。断言只描述规则要求的结果性质，不描述加工步骤。
+   - 每张逻辑卡片按其适用的每个数据集给出 0–6 条断言，datasetId 必须是 datasetFields 中该卡片适用的数据集 ID；conditions、sourceField 的 field 必须使用该数据集 datasetFields 中的 field 原值（不要用 label），op 取 eq、ne、gt、gte、lt、lte、in、not_in、contains、not_contains、starts_with、ends_with、is_null、is_not_null（in/not_in 的 value 为数组）。所有断言都基于参与加工结果的原始数据行检查，分组汇总后同样有效。
+   - 断言类型：
+     - rows_match：参与结果的每一行原始数据都满足 conditions（用于规则中的筛选口径，如「只统计已结案工单」→ status eq 已结案）。
+     - rows_exclude：参与结果的原始数据都不满足 conditions（用于排除要求，如「排除测试工单」）。
+     - covers：输入中满足 conditions 的原始数据都被纳入结果（用于防止漏数，如「全部华东区域订单都要纳入」）；规则含取前 N、抽样或只看部分记录时不要使用。
+     - total：结果字段 resultField 的合计，等于输入中满足 conditions 的原始数据按 sourceField 求和（metric=sum，默认）或计数（metric=count）。仅用于规则明确要求某个汇总量时（如「按区域汇总营收」→ resultField 写规则中的指标名称如「营收合计」，sourceField 写营收字段）；resultField 是加工结果中的列名，未知时写规则中的业务指标名称。
+   - 只写规则文本能直接推出、且字段字典能支持的断言；规则含糊、字段缺失或数据集 unavailable 时不写断言，不要臆造取值、阈值或字段。`
 
 type chatCompletionRequest struct {
 	Model          string                  `json:"model"`
@@ -340,6 +354,23 @@ func parsePolisherOutput(raw string, sent ruleDrafts) (engine.RuleOptimization, 
 			group[i].FieldBindings = nil
 		}
 	}
+	// Scopes are inherited with the assertions set aside, so each assertion is
+	// then checked against the scope its card will actually have; an unusable
+	// assertion is dropped rather than failing the whole polish.
+	held := make([][]engine.RuleAssertion, len(result.LogicCards))
+	for i := range result.LogicCards {
+		held[i], result.LogicCards[i].Assertions = result.LogicCards[i].Assertions, nil
+	}
+	for i := range result.StyleCards {
+		result.StyleCards[i].Assertions = nil
+	}
+	if !result.InheritDatasetScopes(sent.Logic, sent.Style) {
+		return engine.RuleOptimization{}, "每条启用草稿的 ruleId 必须被同分组的卡片或 conflicts 覆盖，且合并到同一卡片的规则必须具有相同数据集范围", false
+	}
+	for i := range result.LogicCards {
+		result.LogicCards[i].Assertions = held[i]
+	}
+	result.DropInvalidAssertions()
 	if !result.InheritDatasetScopes(sent.Logic, sent.Style) {
 		return engine.RuleOptimization{}, "每条启用草稿的 ruleId 必须被同分组的卡片或 conflicts 覆盖，且合并到同一卡片的规则必须具有相同数据集范围", false
 	}

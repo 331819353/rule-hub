@@ -59,6 +59,9 @@ type topicConclusionReport struct {
 	// with process_dataset, kept with the conclusion for preview and review.
 	// Internal only: the public conclusion payload never includes them.
 	ProcessedDatasets []processedDatasetSummary `json:"processedDatasets,omitempty"`
+	// Verification is the platform's check of that processing against the
+	// logic rules (internal only, like ProcessedDatasets).
+	Verification *verificationReport `json:"verification,omitempty"`
 }
 
 type topicConclusionBlock struct {

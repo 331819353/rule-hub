@@ -93,6 +93,8 @@ const expectedContextTools: Record<SkillName, string> = {
 const knownToolLabels: Record<string, string> = {
   get_unit_context: '读取分析单元上下文',
   process_dataset: '加工数据集',
+  declare_assertions: '声明规则断言',
+  verify_processing: '核验加工结果',
   query_dataset: '查询聚合数据',
   submit_unit_conclusion: '提交单元结论',
   get_topic_context: '读取分析主题上下文',

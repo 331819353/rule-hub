@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -516,7 +517,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v2", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 func optimizationRuleText(rules []engine.AgentRule) []body {
@@ -625,10 +626,80 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			}
 		}
 	} else {
+		if dropped := sanitizeRuleAssertions(&result, fields); dropped > 0 {
+			slog.InfoContext(ctx, "rule polisher assertions dropped", "dropped", dropped)
+		}
 		result.DraftFingerprint = draftFingerprint
 		if !refresh {
 			cache.write(rq, result)
 		}
 	}
 	return result, 200, nil
+}
+
+// sanitizeRuleAssertions keeps only assertions the field dictionary supports:
+// a dataset the card applies to with fields available, and condition and
+// source fields that exist in it (by field or label, normalized to the field).
+// An assertion without a dataset is bound to the card's only dataset, or
+// dropped when the card spans several. It returns how many were dropped.
+func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]optimizationDataset) int {
+	dropped := 0
+	resolve := func(ds optimizationDataset, name string) (string, bool) {
+		name = strings.TrimSpace(name)
+		for _, f := range ds.Fields {
+			if f.Field == name {
+				return f.Field, true
+			}
+		}
+		for _, f := range ds.Fields {
+			if f.Label == name || strings.EqualFold(f.Field, name) {
+				return f.Field, true
+			}
+		}
+		return "", false
+	}
+	for i := range result.LogicCards {
+		card := &result.LogicCards[i]
+		var scopes []string
+		for id, ds := range fields {
+			if card.AppliesToDataset(id) && ds.Unavailable == "" {
+				scopes = append(scopes, id)
+			}
+		}
+		kept := make([]engine.RuleAssertion, 0, len(card.Assertions))
+	next:
+		for _, a := range card.Assertions {
+			if a.DatasetID == "" && len(scopes) == 1 {
+				a.DatasetID = scopes[0]
+			}
+			ds, ok := fields[a.DatasetID]
+			if !ok || ds.Unavailable != "" || !card.AppliesToDataset(a.DatasetID) {
+				dropped++
+				continue
+			}
+			for j, c := range a.Conditions {
+				field, ok := resolve(ds, c.Field)
+				if !ok {
+					dropped++
+					continue next
+				}
+				a.Conditions[j].Field = field
+			}
+			if a.Kind == engine.AssertionTotal && a.Metric != "count" {
+				field, ok := resolve(ds, a.SourceField)
+				if !ok {
+					dropped++
+					continue
+				}
+				a.SourceField = field
+			}
+			a.ID = "a" + strconv.Itoa(len(kept)+1)
+			kept = append(kept, a)
+		}
+		if len(kept) == 0 {
+			kept = nil
+		}
+		card.Assertions = kept
+	}
+	return dropped
 }

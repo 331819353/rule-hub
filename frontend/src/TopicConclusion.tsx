@@ -3,7 +3,7 @@ import { FileBarChart2 } from 'lucide-react'
 import { textValue } from './api'
 import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
 import { TableScroll } from './ui'
-import { ProcessedDatasets, type ProcessedDataset } from './ProcessedDatasets'
+import { ProcessedDatasets, VerificationSummary, type ProcessedDataset, type ProcessingVerification } from './ProcessedDatasets'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
@@ -61,6 +61,7 @@ export type TopicConclusionReport = {
   styledText?: Record<string, ConclusionPart[]>
   evidence?: ConclusionEvidence[]
   processedDatasets?: ProcessedDataset[]
+  verification?: ProcessingVerification
 }
 
 function ConclusionTable({ section, index, styled }: {
@@ -149,6 +150,7 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}
     </section>)}</div>
+    {report.verification && <VerificationSummary report={report.verification} />}
     {!!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}
     {!!report.evidence?.length && <EvidenceRows items={report.evidence} />}
   </article>

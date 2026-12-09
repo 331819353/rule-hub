@@ -17,6 +17,8 @@ export type ProcessedDataset = {
   id: string
   name: string
   input: string
+  replaces?: string
+  supersededBy?: string
   source: string
   sourceName?: string
   partial?: boolean
@@ -84,7 +86,8 @@ function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
   return <section className="processed-dataset" aria-label={dataset.name}>
     <header className="processed-dataset-head">
       <strong>{dataset.id} · {dataset.name}</strong>
-      <small>输入 {source} · 结果 {dataset.rowCount} 行{dataset.partial ? ' · 基于局部数据' : ''}</small>
+      <small>输入 {source} · 结果 {dataset.rowCount} 行{dataset.partial ? ' · 基于局部数据' : ''}
+        {dataset.replaces ? ` · 修正 ${dataset.replaces}` : ''}{dataset.supersededBy ? ` · 已被 ${dataset.supersededBy} 替换，不参与核验` : ''}</small>
     </header>
     <ol className="processed-dataset-steps">{dataset.steps.map(step => <li key={step.index}>
       <span className="processed-step-op">{opLabels[step.op] ?? step.op}</span>
@@ -117,5 +120,84 @@ export function ProcessedDatasets({ items }: { items: ProcessedDataset[] }) {
   return <details className="rule-flow-disclosure">
     <summary>加工结果集（{items.length}）</summary>
     <div className="processed-datasets">{items.map(item => <ProcessedDatasetCard key={item.id} dataset={item} />)}</div>
+  </details>
+}
+
+type VerificationIssue = { code: string; ruleRef?: string; dataset?: string; assertion?: string; message: string }
+type AssertionResult = {
+  id: string
+  kind: string
+  description: string
+  source: 'polish' | 'agent' | string
+  dataset: string
+  processed?: string
+  status: 'passed' | 'failed' | 'not_applicable' | 'unchecked' | string
+  detail?: string
+}
+
+/** The platform's check of a unit's processing against its logic rules. */
+export type ProcessingVerification = {
+  status: 'passed' | 'warnings' | 'failed' | 'unverified' | string
+  failures?: VerificationIssue[]
+  warnings?: VerificationIssue[]
+  rules: {
+    ruleRef: string
+    title: string
+    level: 'polish' | 'agent' | 'none' | string
+    datasets: string[]
+    implementations?: string[]
+    waivers?: { ruleRef: string; datasetId?: string; reason: string }[]
+    assertions?: AssertionResult[]
+  }[]
+  gateRejections?: number
+}
+
+const verificationLabels: Record<string, { text: string; tone: string }> = {
+  passed: { text: '加工核验通过', tone: 'met' },
+  warnings: { text: '加工核验通过（有提示）', tone: 'warning' },
+  unverified: { text: '加工核验未通过，结论未经验证', tone: 'critical' },
+  failed: { text: '加工核验未通过', tone: 'critical' },
+}
+
+const levelLabels: Record<string, string> = { polish: '润色断言', agent: 'Agent 自声明断言', none: '无断言' }
+
+const assertionLabels: Record<string, string> = {
+  passed: '通过', failed: '未通过', not_applicable: '无法检查', unchecked: '未检查',
+}
+
+/**
+ * Shows whether the processing behind a conclusion passed the platform's
+ * checks: the overall status, any failures and warnings, and each rule's
+ * implementations and assertion outcomes.
+ */
+export function VerificationSummary({ report }: { report: ProcessingVerification }) {
+  const label = verificationLabels[report.status] ?? { text: report.status, tone: 'info' }
+  const checked = report.rules.reduce((sum, rule) => sum + (rule.assertions?.length ?? 0), 0)
+  const passed = report.rules.reduce((sum, rule) => sum + (rule.assertions?.filter(a => a.status === 'passed').length ?? 0), 0)
+  return <details className="rule-flow-disclosure" open={report.status === 'unverified' || undefined}>
+    <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
+      {' '}{report.rules.length} 条逻辑规则 · 断言 {passed}/{checked} 通过
+      {report.gateRejections ? ` · 退回修正 ${report.gateRejections} 次` : ''}</summary>
+    <div className="processed-datasets">
+      {!!report.failures?.length && <section className="processed-dataset">
+        <strong>未通过（{report.failures.length}）</strong>
+        <ul className="rule-flow-notes">{report.failures.map((item, i) => <li key={i}>{item.message}</li>)}</ul>
+      </section>}
+      {!!report.warnings?.length && <section className="processed-dataset">
+        <strong>提示（{report.warnings.length}）</strong>
+        <ul className="rule-flow-notes">{report.warnings.map((item, i) => <li key={i}>{item.message}</li>)}</ul>
+      </section>}
+      <ol className="processed-dataset-steps">{report.rules.map(rule => <li key={rule.ruleRef}>
+        <span className="processed-step-op">{rule.ruleRef}</span>
+        <span className="processed-step-text">{rule.title}
+          {rule.implementations?.length ? `（由 ${rule.implementations.join('、')} 实现）` : !rule.waivers?.length ? '（未实现）' : ''}
+          {rule.waivers?.map((w, i) => <span key={i} className="muted">（{w.datasetId ? `${w.datasetId} ` : ''}无需加工：{w.reason}）</span>)}</span>
+        <span className="processed-step-rule">{levelLabels[rule.level] ?? rule.level}</span>
+        {!!rule.assertions?.length && <ul className="rule-flow-notes verification-assertions">{rule.assertions.map((item, i) => <li key={i}>
+          <span className={`badge verify-${item.status === 'passed' ? 'met' : item.status === 'failed' ? 'critical' : 'muted'}`}>{assertionLabels[item.status] ?? item.status}</span>
+          {' '}{item.description}{item.processed ? ` · ${item.processed}` : ''}{item.detail ? `：${item.detail}` : ''}
+        </li>)}</ul>}
+      </li>)}</ol>
+    </div>
   </details>
 }

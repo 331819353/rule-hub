@@ -1,0 +1,313 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"rulehub/internal/engine"
+)
+
+// closedTicketCard is a logic rule "按区域统计已结案工单（不含华北）的金额" with
+// the assertions the polisher would derive from it.
+func closedTicketCard() engine.RuleCard {
+	return engine.RuleCard{
+		Title:         "已结案工单按区域汇总",
+		Instruction:   "只统计已结案工单，排除华北，按区域汇总金额",
+		SourceRuleIDs: []string{"r1"},
+		Assertions: []engine.RuleAssertion{
+			{ID: "a1", Kind: engine.AssertionRowsMatch, DatasetID: "tickets", Description: "只含已结案工单",
+				Conditions: []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "closed"}}},
+			{ID: "a2", Kind: engine.AssertionRowsExclude, DatasetID: "tickets", Description: "不含华北",
+				Conditions: []engine.AssertionCondition{{Field: "region", Op: "eq", Value: "华北"}}},
+			{ID: "a3", Kind: engine.AssertionCovers, DatasetID: "tickets", Description: "已结案且非华北的工单全部纳入",
+				Conditions: []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "ne", Value: "华北"}}},
+			{ID: "a4", Kind: engine.AssertionTotal, DatasetID: "tickets", Description: "金额合计与源数据一致",
+				Conditions:  []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "ne", Value: "华北"}},
+				ResultField: "金额合计", SourceField: "amount"},
+		},
+	}
+}
+
+// verificationJob returns a unit job over ticketDataset with one logic card.
+func verificationJob(card engine.RuleCard) *unitAnalysisJob {
+	opt := engine.RuleOptimization{LogicCards: []engine.RuleCard{card}, StyleCards: []engine.RuleCard{}, Changes: []string{}, Conflicts: []engine.RuleConflict{}}
+	return &unitAnalysisJob{
+		title:        "工单分析",
+		optimization: &opt,
+		inputs:       []conclusionDatasetInput{ticketDataset()},
+		ids:          map[string]string{"tickets": "d1"},
+	}
+}
+
+// process runs process_dataset through the handler and fails the test on error.
+func process(t *testing.T, h *ruleConfigMCPHandler, args mcpProcessDatasetArgs) body {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	res := h.call(context.Background(), "process_dataset", raw)
+	if res.IsError {
+		t.Fatalf("process_dataset failed: %+v", res.StructuredContent)
+	}
+	return res.StructuredContent.(body)
+}
+
+func verify(t *testing.T, h *ruleConfigMCPHandler, raw string) body {
+	t.Helper()
+	res := h.call(context.Background(), "verify_processing", json.RawMessage(raw))
+	if res.IsError {
+		t.Fatalf("verify_processing failed: %+v", res.StructuredContent)
+	}
+	return res.StructuredContent.(body)
+}
+
+// correctSteps implement the closed-ticket rule correctly.
+func correctSteps() []mcpProcessStep {
+	return []mcpProcessStep{
+		{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "ne", Value: "华北"}}},
+		{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "amount"}}},
+	}
+}
+
+func failureCodes(report body) []string {
+	var codes []string
+	for _, f := range report["failures"].([]verificationIssue) {
+		codes = append(codes, f.Code+":"+f.Assertion)
+	}
+	return codes
+}
+
+func TestVerifyProcessingPassesCorrectProcessing(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	report := verify(t, h, `{}`)
+	if report["status"] != verificationPassed {
+		t.Fatalf("want passed, got %v failures=%+v warnings=%+v", report["status"], report["failures"], report["warnings"])
+	}
+	rules := report["rules"].([]ruleVerification)
+	if len(rules) != 1 || rules[0].Level != "polish" || len(rules[0].Assertions) != 4 {
+		t.Fatalf("unexpected rule summary: %+v", rules)
+	}
+	for _, a := range rules[0].Assertions {
+		if a.Status != assertionPassed {
+			t.Fatalf("assertion %s: %s %s", a.ID, a.Status, a.Detail)
+		}
+	}
+}
+
+// Each injected processing error must be caught by the assertion that guards it.
+func TestVerifyProcessingCatchesInjectedErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		steps []mcpProcessStep
+		want  []string
+	}{
+		{
+			name: "condition reversed",
+			steps: []mcpProcessStep{
+				{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "ne", Value: "closed"}}},
+				{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "amount"}}},
+			},
+			want: []string{"ASSERTION_FAILED:a1", "ASSERTION_FAILED:a3", "ASSERTION_FAILED:a4"},
+		},
+		{
+			name: "exclusion missed",
+			steps: []mcpProcessStep{
+				{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}},
+				{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "amount"}}},
+			},
+			want: []string{"ASSERTION_FAILED:a2", "ASSERTION_FAILED:a4"},
+		},
+		{
+			name: "wrong field summed",
+			steps: []mcpProcessStep{
+				{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "ne", Value: "华北"}}},
+				{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "target"}}},
+			},
+			want: []string{"ASSERTION_FAILED:a4"},
+		},
+		{
+			name: "rows dropped",
+			steps: []mcpProcessStep{
+				{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "eq", Value: "华东"}}},
+				{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "amount"}}},
+			},
+			want: []string{"ASSERTION_FAILED:a3", "ASSERTION_FAILED:a4"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+			process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: tc.steps})
+			report := verify(t, h, `{}`)
+			got := failureCodes(report)
+			if report["status"] != verificationFailed || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("failures = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+
+	// Nothing processed: the rule is not implemented.
+	if codes := failureCodes(verify(t, h, `{}`)); len(codes) != 1 || codes[0] != "RULE_NOT_IMPLEMENTED:" {
+		t.Fatalf("want RULE_NOT_IMPLEMENTED, got %v", codes)
+	}
+
+	// An unknown ruleRef fails; a wrong implementation fails its assertions.
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "sort", RuleRef: "L9", OrderBy: []mcpDatasetOrder{{Field: "amount"}}}}})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}})
+	codes := failureCodes(verify(t, h, `{}`))
+	if !strings.Contains(strings.Join(codes, ","), "RULE_REF_UNKNOWN") || !strings.Contains(strings.Join(codes, ","), "ASSERTION_FAILED:a2") {
+		t.Fatalf("want unknown ref and a2 failures, got %v", codes)
+	}
+
+	// Replacing both datasets with correct processing clears every failure.
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p1", Steps: []mcpProcessStep{{Op: "sort", OrderBy: []mcpDatasetOrder{{Field: "amount"}}}}})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p2", Steps: correctSteps()})
+	if report := verify(t, h, `{}`); report["status"] != verificationPassed {
+		t.Fatalf("want passed after replacement, got %v %v", report["status"], failureCodes(report))
+	}
+	if h.processed[1].SupersededBy != "p4" {
+		t.Fatalf("p2 should be superseded by p4, got %q", h.processed[1].SupersededBy)
+	}
+
+	// A limited result cannot be checked for completeness or totals.
+	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h2, mcpProcessDatasetArgs{Dataset: "d1", Steps: append(correctSteps(), mcpProcessStep{Op: "limit", RuleRef: "L1", Count: 1})})
+	report := verify(t, h2, `{}`)
+	if report["status"] != verificationWarnings || len(report["warnings"].([]verificationIssue)) != 2 {
+		t.Fatalf("want two not-applicable warnings, got %v %+v", report["status"], report["warnings"])
+	}
+
+	// A waiver with a reason clears an unimplemented rule.
+	h3 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	if res := h3.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":""}]}`)); !res.IsError {
+		t.Fatal("waiver without reason must be rejected")
+	}
+	if report := verify(t, h3, `{"waivers":[{"ruleRef":"L1","reason":"仅约束结论表述"}]}`); report["status"] != verificationPassed {
+		t.Fatalf("waived rule should pass, got %v", failureCodes(report))
+	}
+
+	// A waiver never hides assertions where the rule was implemented: a
+	// rule-wide waiver plus a wrong implementation still fails.
+	h4 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h4, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "ne", Value: "closed"}}}}})
+	if report := verify(t, h4, `{"waivers":[{"ruleRef":"L1","reason":"不需要"}]}`); report["status"] != verificationFailed {
+		t.Fatalf("waiver must not hide failed assertions, got %v", report["status"])
+	}
+	// A dataset-scoped waiver must name a dataset the rule applies to.
+	if res := h4.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","datasetId":"d9","reason":"x"}]}`)); !res.IsError {
+		t.Fatal("waiver on a dataset outside the rule's scope must be rejected")
+	}
+}
+
+func TestSubmitGateRejectsThenMarksUnverified(t *testing.T) {
+	submit := func(h *ruleConfigMCPHandler) mcpToolResult {
+		return h.call(context.Background(), "submit_unit_conclusion", json.RawMessage(`{
+			"title":"结案情况","sections":[{"heading":"概况","layout":"bullets","items":["已结案"]}],"references":[]}`))
+	}
+
+	// Failing processing is held back twice, then delivered as unverified.
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}})
+	for i := 0; i < processingGateMaxRejects; i++ {
+		res := submit(h)
+		if !res.IsError || !strings.Contains(res.StructuredContent.(body)["feedback"].(string), "加工核验未通过") {
+			t.Fatalf("submission %d should be held back: %+v", i+1, res.StructuredContent)
+		}
+	}
+	if res := submit(h); res.IsError {
+		t.Fatalf("third submission should be delivered: %+v", res.StructuredContent)
+	}
+	if v := h.acceptedReport().Verification; v == nil || v.Status != verificationUnverified || v.GateRejections != 2 {
+		t.Fatalf("want unverified report after 2 rejections, got %+v", v)
+	}
+
+	// Correct processing is accepted at once and the agent's copy omits the report.
+	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h2, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	res := submit(h2)
+	if res.IsError {
+		t.Fatalf("correct processing should be accepted: %+v", res.StructuredContent)
+	}
+	if res.StructuredContent.(body)["conclusion"].(*topicConclusionReport).Verification != nil {
+		t.Fatal("conclusion returned to the agent must not carry the verification report")
+	}
+	if v := h2.acceptedReport().Verification; v == nil || v.Status != verificationPassed {
+		t.Fatalf("want passed verification, got %+v", v)
+	}
+}
+
+func TestDeclareAssertionsFallback(t *testing.T) {
+	card := closedTicketCard()
+	card.Assertions = nil
+	h := newRuleConfigMCPHandler(verificationJob(card))
+	ctx := context.Background()
+
+	// get_unit_context reports the missing assertions.
+	cards := h.call(ctx, "get_unit_context", json.RawMessage(`{}`)).StructuredContent.(body)["polishedRules"].(body)["logicCards"].([]body)
+	if cards[0]["assertionSource"] != "none" {
+		t.Fatalf("want assertionSource none, got %+v", cards[0])
+	}
+
+	bad := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"x","conditions":[{"field":"nope","op":"eq","value":1}]}]}`))
+	if !bad.IsError {
+		t.Fatal("assertion on an unknown field must be rejected")
+	}
+	ok := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含已结案","conditions":[{"field":"状态","op":"eq","value":"closed"}]}]}`))
+	if ok.IsError {
+		t.Fatalf("declare_assertions failed: %+v", ok.StructuredContent)
+	}
+
+	// The declared assertion is enforced with the agent level.
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "ne", Value: "closed"}}}}})
+	report := verify(t, h, `{}`)
+	rules := report["rules"].([]ruleVerification)
+	if report["status"] != verificationFailed || rules[0].Level != "agent" || rules[0].Assertions[0].ID != "x1" {
+		t.Fatalf("declared assertion not enforced: %v %+v", report["status"], rules)
+	}
+
+	// Once the rule is processed, assertions can no longer be declared.
+	late := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`))
+	if !late.IsError || !strings.Contains(late.StructuredContent.(body)["error"].(string), "之前声明") {
+		t.Fatalf("late declaration must be rejected: %+v", late.StructuredContent)
+	}
+
+	// Cards with polisher assertions do not accept agent ones.
+	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	if res := h2.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`)); !res.IsError {
+		t.Fatal("cards with polisher assertions must reject declarations")
+	}
+}
+
+func TestPolisherAssertionsAreSanitizedNotFatal(t *testing.T) {
+	sent := ruleDrafts{Logic: []engine.AgentRule{{RuleID: "r1", Enabled: true, Instruction: "只统计已结案工单"}}}
+	raw := `{"summary":"","logicCards":[{"title":"结案","instruction":"只统计已结案工单","sourceRuleIds":["r1"],
+		"assertions":[
+			{"kind":"rows_match","datasetId":"tickets","description":"只含已结案","conditions":[{"field":"状态","op":"eq","value":"closed"}]},
+			{"kind":"bogus","description":"无效类型"},
+			{"kind":"rows_match","datasetId":"tickets","description":"未知字段","conditions":[{"field":"nope","op":"eq","value":1}]},
+			{"kind":"total","description":"缺少字段的合计"}
+		]}],"styleCards":[],"changes":[],"conflicts":[],"fieldNotes":[]}`
+	result, feedback, ok := parsePolisherOutput(raw, sent)
+	if !ok {
+		t.Fatalf("polish with bad assertions must still parse: %s", feedback)
+	}
+	if n := len(result.LogicCards[0].Assertions); n != 2 {
+		t.Fatalf("structural pass should keep 2 assertions, got %d", n)
+	}
+	fields := map[string]optimizationDataset{"tickets": {Name: "工单", Fields: []optimizationField{{Field: "status", Label: "状态", Type: "string"}}}}
+	if dropped := sanitizeRuleAssertions(&result, fields); dropped != 1 {
+		t.Fatalf("field pass should drop 1 assertion, dropped %d", dropped)
+	}
+	kept := result.LogicCards[0].Assertions
+	if len(kept) != 1 || kept[0].ID != "a1" || kept[0].Conditions[0].Field != "status" {
+		t.Fatalf("unexpected kept assertions: %+v", kept)
+	}
+	if !engine.ValidateRuleOptimization(result, sent.Logic, sent.Style, "tickets") {
+		t.Fatal("sanitized result must validate")
+	}
+}

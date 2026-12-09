@@ -63,10 +63,13 @@ type mcpDeriveCase struct {
 }
 
 type mcpProcessDatasetArgs struct {
-	Dataset string           `json:"dataset"`
-	Name    string           `json:"name,omitempty"`
-	Steps   []mcpProcessStep `json:"steps"`
-	Limit   *int             `json:"limit,omitempty"`
+	Dataset string `json:"dataset"`
+	Name    string `json:"name,omitempty"`
+	// Replaces names an earlier processed dataset this one corrects; the
+	// replaced dataset is no longer verified or treated as a rule result.
+	Replaces string           `json:"replaces,omitempty"`
+	Steps    []mcpProcessStep `json:"steps"`
+	Limit    *int             `json:"limit,omitempty"`
 }
 
 // processedStepLog records what one step did, for the agent's own checks and
@@ -100,6 +103,12 @@ type processedDataset struct {
 	Columns    []engine.Column
 	Rows       []body
 	Lineage    [][]int
+	// InputSource lists the source rows the steps started from: every row
+	// of an authorized input, or the lineage union of a processed input.
+	// Assertions recompute expected values over these rows.
+	InputSource  []int
+	Replaces     string
+	SupersededBy string
 }
 
 // processedRow is a working row during processing: its values and the source
@@ -112,18 +121,20 @@ type processedRow struct {
 // processedDatasetSummary is the bounded, serializable view of a processed
 // dataset attached to a unit conclusion for preview and later topic use.
 type processedDatasetSummary struct {
-	ID         string             `json:"id"`
-	Name       string             `json:"name"`
-	Input      string             `json:"input"`
-	Source     string             `json:"source"`
-	SourceName string             `json:"sourceName,omitempty"`
-	Partial    bool               `json:"partial,omitempty"`
-	RowCount   int                `json:"rowCount"`
-	Truncated  bool               `json:"truncated,omitempty"`
-	Columns    []processedColumn  `json:"columns"`
-	Steps      []processedStepLog `json:"steps"`
-	Rows       []body             `json:"rows"`
-	RowSources [][]int            `json:"rowSources,omitempty"`
+	ID           string             `json:"id"`
+	Name         string             `json:"name"`
+	Input        string             `json:"input"`
+	Replaces     string             `json:"replaces,omitempty"`
+	SupersededBy string             `json:"supersededBy,omitempty"`
+	Source       string             `json:"source"`
+	SourceName   string             `json:"sourceName,omitempty"`
+	Partial      bool               `json:"partial,omitempty"`
+	RowCount     int                `json:"rowCount"`
+	Truncated    bool               `json:"truncated,omitempty"`
+	Columns      []processedColumn  `json:"columns"`
+	Steps        []processedStepLog `json:"steps"`
+	Rows         []body             `json:"rows"`
+	RowSources   [][]int            `json:"rowSources,omitempty"`
 }
 
 type processedColumn struct {
@@ -169,18 +180,20 @@ func (p *processedDataset) summary() processedDatasetSummary {
 		sources = append(sources, slices.Clone(src[:min(len(src), processedSummarySourceLimit)]))
 	}
 	return processedDatasetSummary{
-		ID:         p.ID,
-		Name:       p.Name,
-		Input:      p.Input,
-		Source:     p.Source,
-		SourceName: p.SourceName,
-		Partial:    p.Partial,
-		RowCount:   len(p.Rows),
-		Truncated:  len(p.Rows) > n,
-		Columns:    cols,
-		Steps:      p.Steps,
-		Rows:       rows,
-		RowSources: sources,
+		ID:           p.ID,
+		Name:         p.Name,
+		Input:        p.Input,
+		Replaces:     p.Replaces,
+		SupersededBy: p.SupersededBy,
+		Source:       p.Source,
+		SourceName:   p.SourceName,
+		Partial:      p.Partial,
+		RowCount:     len(p.Rows),
+		Truncated:    len(p.Rows) > n,
+		Columns:      cols,
+		Steps:        p.Steps,
+		Rows:         rows,
+		RowSources:   sources,
 	}
 }
 
@@ -201,6 +214,7 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 		sourceName = input.lineageSourceName
 	}
 	rows := make([]processedRow, len(input.Rows))
+	inputSource := make([]int, 0, len(input.Rows))
 	for i, r := range input.Rows {
 		var src []int
 		if input.lineage != nil {
@@ -209,7 +223,9 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 			src = []int{i + 1}
 		}
 		rows[i] = processedRow{data: r, src: src}
+		inputSource = append(inputSource, src...)
 	}
+	inputSource = uniqueSortedInts(inputSource)
 	columns := slices.Clone(input.Columns)
 
 	logs := make([]processedStepLog, 0, len(args.Steps))
@@ -255,19 +271,21 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 		name = cmp.Or(input.Name, input.ID) + "（加工结果）"
 	}
 	out := &processedDataset{
-		ID:         id,
-		Name:       clipBytes(name, 200),
-		Input:      input.ID,
-		Source:     source,
-		SourceName: sourceName,
-		Dataset:    input.Dataset,
-		Section:    input.Section,
-		Unit:       input.Unit,
-		Partial:    input.Partial,
-		Steps:      logs,
-		Columns:    columns,
-		Rows:       make([]body, len(rows)),
-		Lineage:    make([][]int, len(rows)),
+		ID:          id,
+		Name:        clipBytes(name, 200),
+		Input:       input.ID,
+		Source:      source,
+		SourceName:  sourceName,
+		Dataset:     input.Dataset,
+		Section:     input.Section,
+		Unit:        input.Unit,
+		Partial:     input.Partial,
+		Steps:       logs,
+		Columns:     columns,
+		Rows:        make([]body, len(rows)),
+		Lineage:     make([][]int, len(rows)),
+		InputSource: inputSource,
+		Replaces:    strings.TrimSpace(args.Replaces),
 	}
 	for i, r := range rows {
 		out.Rows[i] = r.data
@@ -784,6 +802,7 @@ func processedDatasetResponse(p *processedDataset, limit int) body {
 		"columns":      cols,
 		"steps":        p.Steps,
 		"rows":         rows,
+		"replaces":     p.Replaces,
 		"hint":         "加工结果集 " + p.ID + " 已保存；可用 query_dataset 以 dataset=\"" + p.ID + "\" 继续查询，或作为 process_dataset 的输入；引用证据时使用 {dataset:\"" + p.ID + "\", row:_row}。",
 	}
 }

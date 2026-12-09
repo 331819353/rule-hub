@@ -12,7 +12,9 @@ import { appliesToDataset, boundDatasetIds, describeDatasetScope, type RuleDatas
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, useLoad } from './ui'
 
-type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[] }
+/** A check the polisher derived from a logic rule; the platform runs it on the processed data. */
+type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string }
+type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[] }
 type Optimization = {
   draftFingerprint: string
   summary?: string
@@ -59,6 +61,32 @@ function RuleSteps({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: M
     <div className="rule-flow-text">{card.instruction}</div>
     <small>{describeDatasetScope(card, datasetNames)}</small>
   </li>)}</ol>
+}
+
+/**
+ * Lists the checks the polisher derived from each logic rule (L1, L2…). The
+ * platform runs them on the processed data at preview time; rules without
+ * checks get agent-declared ones, which count as a lower verification level.
+ */
+function RuleAssertions({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: Map<string, string> }) {
+  if (!cards.length) return null
+  const total = cards.reduce((sum, card) => sum + (card.assertions?.length ?? 0), 0)
+  const missing = cards.filter(card => !card.assertions?.length).length
+  return <details className="rule-flow-disclosure">
+    <summary>加工核验断言（{total}）</summary>
+    <div className="rule-disclosure-content">
+      <p className="muted">效果预览时，平台按以下断言独立核对 Agent 的数据加工是否符合规则，未通过的加工会被退回修正。
+        {missing > 0 && ` ${missing} 条规则未生成断言，分析时由 Agent 在加工前自行声明（核验等级较低），重新润色可生成。`}</p>
+      <ol className="rule-assertion-list">{cards.map((card, index) => <li key={index}>
+        <strong>L{index + 1} · {card.title}</strong>
+        {card.assertions?.length
+          ? <ul className="rule-flow-notes">{card.assertions.map((item, i) => <li key={i}>
+            {item.description}{item.datasetId && datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
+          </li>)}</ul>
+          : <p className="muted">未生成断言</p>}
+      </li>)}</ol>
+    </div>
+  </details>
 }
 
 // Explain which rules drive each dataset's processing and the combined conclusion.
@@ -380,6 +408,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               {!!item.datasetIds?.length && <> · {item.datasetIds.map(id => datasetNames.get(id) ?? id).join('、')}</>} · {item.message}
             </li>)}</ul>
           </details>}
+          <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>

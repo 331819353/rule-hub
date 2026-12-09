@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +25,13 @@ type ruleConfigMCPHandler struct {
 	// processed holds the datasets built by process_dataset in this execution,
 	// addressable as p1, p2, ... by later queries, processing and citations.
 	processed []*processedDataset
+	// waivers are the agent's reasons for leaving a logic rule unprocessed.
+	waivers map[string]processingWaiver
+	// declared holds assertions the agent wrote for cards without polisher
+	// assertions, before processing them (the fallback path).
+	declared map[string][]engine.RuleAssertion
+	// gateRejections counts submissions held back by failed verification.
+	gateRejections int
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -53,8 +61,9 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"dataset": body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…"},
-					"name":    body{"type": "string", "description": "加工结果集的业务名称，例如「本月已结案工单」"},
+					"dataset":  body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…"},
+					"name":     body{"type": "string", "description": "加工结果集的业务名称，例如「本月已结案工单」"},
+					"replaces": body{"type": "string", "description": "修正已有加工结果集时填写被替换的编号（如 p1）；被替换的结果集不再参与核验"},
 					"steps": body{
 						"type":        "array",
 						"minItems":    1,
@@ -122,6 +131,58 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 					"limit": body{"type": "integer", "minimum": 1, "maximum": mcpQueryMaxLimit, "description": "返回预览的行数（默认 50）；完整结果已保存，可用 query_dataset 分页读取"},
 				},
 				"required": []string{"dataset", "steps"},
+			},
+		},
+		{
+			Name:        "verify_processing",
+			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条逻辑规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由。",
+			InputSchema: body{
+				"type": "object",
+				"properties": body{
+					"waivers": body{
+						"type":        "array",
+						"description": "无需加工的逻辑规则及理由（例如该规则只约束结论表述，不涉及数据加工）",
+						"items": body{
+							"type": "object",
+							"properties": body{
+								"ruleRef":   body{"type": "string"},
+								"datasetId": body{"type": "string", "description": "规则在哪个数据集上无需加工（d1…）；留空表示该规则在所有适用数据集上都无需加工。已实现的数据集上断言仍会核对"},
+								"reason":    body{"type": "string"},
+							},
+							"required": []string{"ruleRef", "reason"},
+						},
+					},
+				},
+			},
+		},
+		{
+			Name:        "declare_assertions",
+			Description: "仅用于 assertionSource 为 none（润色未生成断言）的逻辑规则：在加工该规则之前，先把规则要求写成可检查的断言，加工后平台按断言核对。已加工过的规则不能再声明。断言类型：rows_match（参与结果的每一行源数据都满足 conditions）、rows_exclude（参与结果的源数据都不满足 conditions）、covers（输入中满足 conditions 的源数据行都被纳入结果，不适用于取前 N）、total（结果字段 resultField 的合计 = 输入中满足 conditions 的源数据按 sourceField 求和，或 metric=count 时为行数）。conditions 使用源数据集字段。",
+			InputSchema: body{
+				"type": "object",
+				"properties": body{
+					"ruleRef": body{"type": "string", "description": "逻辑规则编号（如 L1）"},
+					"assertions": body{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": engine.MaxCardAssertions,
+						"items": body{
+							"type": "object",
+							"properties": body{
+								"kind":        body{"type": "string", "enum": []string{engine.AssertionRowsMatch, engine.AssertionRowsExclude, engine.AssertionCovers, engine.AssertionTotal}},
+								"datasetId":   body{"type": "string", "description": "适用的数据集（d1…）；留空表示规则适用的全部数据集"},
+								"description": body{"type": "string", "description": "用业务语言说明这条断言检查什么"},
+								"conditions":  body{"type": "array", "items": mcpConditionSchema()},
+								"match":       body{"type": "string", "enum": []string{"all", "any"}},
+								"resultField": body{"type": "string", "description": "total：加工结果中的字段"},
+								"sourceField": body{"type": "string", "description": "total：源数据集中用于独立重算求和的字段"},
+								"metric":      body{"type": "string", "enum": []string{"sum", "count"}},
+							},
+							"required": []string{"kind", "description"},
+						},
+					},
+				},
+				"required": []string{"ruleRef", "assertions"},
 			},
 		},
 		{
@@ -225,6 +286,10 @@ func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs js
 		return h.getUnitContext()
 	case "process_dataset":
 		return h.processDataset(rawArgs)
+	case "declare_assertions":
+		return h.declareAssertions(rawArgs)
+	case "verify_processing":
+		return h.verifyProcessing(rawArgs)
 	case "query_dataset":
 		return h.queryDataset(rawArgs)
 	case "submit_unit_conclusion":
@@ -288,33 +353,95 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	return mcpToolOK(payload)
 }
 
-func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
+// ruleOptimization returns the rules this run applies: the polish result
+// when present, otherwise the enabled drafts as one card each.
+func (h *ruleConfigMCPHandler) ruleOptimization() engine.RuleOptimization {
 	job := h.job
-	var opt engine.RuleOptimization
 	if job.optimization != nil && len(job.optimization.LogicCards)+len(job.optimization.StyleCards) > 0 {
-		opt = *job.optimization
-	} else {
-		opt = draftRuleOptimization(ruleDrafts{Logic: job.logic, Style: job.style})
+		return *job.optimization
 	}
-	// Each card gets a stable id (L1, L2… for logic, S1, S2… for style) that
-	// process_dataset steps cite as ruleRef.
-	mapCards := func(prefix string, cards []engine.RuleCard) []body {
-		out := make([]body, 0, len(cards))
-		for i, card := range cards {
-			entry := body{"id": prefix + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}
-			var dsIDs []string
-			for scope, id := range job.ids {
-				if card.AppliesToDataset(scope) {
-					dsIDs = append(dsIDs, id)
-				}
-			}
-			slices.SortFunc(dsIDs, func(a, b string) int { return datasetOrdinal(a) - datasetOrdinal(b) })
-			if len(dsIDs) > 0 && len(dsIDs) < len(job.inputs) {
-				entry["datasets"] = dsIDs
-			}
-			out = append(out, entry)
+	return draftRuleOptimization(ruleDrafts{Logic: job.logic, Style: job.style})
+}
+
+// cardDatasets maps a card's dataset scope to the agent's dataset ids (d1…).
+func (h *ruleConfigMCPHandler) cardDatasets(card engine.RuleCard) []string {
+	var ids []string
+	for scope, id := range h.job.ids {
+		if card.AppliesToDataset(scope) {
+			ids = append(ids, id)
 		}
-		return out
+	}
+	slices.SortFunc(ids, func(a, b string) int { return datasetOrdinal(a) - datasetOrdinal(b) })
+	return ids
+}
+
+// logicCardRefs numbers the logic cards L1, L2… and attaches their
+// assertions with dataset scopes mapped to d-ids: the polisher's when the card
+// has any, otherwise those the agent declared before processing.
+func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
+	opt := h.ruleOptimization()
+	out := make([]logicCardRef, 0, len(opt.LogicCards))
+	for i, card := range opt.LogicCards {
+		ref := logicCardRef{ID: "L" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)}
+		for _, a := range card.Assertions {
+			if a.DatasetID != "" {
+				id, ok := h.job.ids[a.DatasetID]
+				if !ok {
+					continue
+				}
+				a.DatasetID = id
+			}
+			ref.Assertions = append(ref.Assertions, a)
+		}
+		if len(ref.Assertions) > 0 {
+			ref.AssertionSource = "polish"
+		} else {
+			h.mu.Lock()
+			declared := slices.Clone(h.declared[ref.ID])
+			h.mu.Unlock()
+			if len(declared) > 0 {
+				ref.Assertions, ref.AssertionSource = declared, "agent"
+			}
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+// effectivePolishedRules is the polishedRules payload of get_unit_context.
+// Each card gets a stable id (L1, L2… for logic, S1, S2… for style) that
+// process_dataset steps cite as ruleRef; logic cards also list the assertions
+// verify_processing will check.
+func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
+	opt := h.ruleOptimization()
+	scoped := func(entry body, ids []string) body {
+		if len(ids) > 0 && len(ids) < len(h.job.inputs) {
+			entry["datasets"] = ids
+		}
+		return entry
+	}
+	logic := make([]body, 0, len(opt.LogicCards))
+	for _, ref := range h.logicCardRefs() {
+		entry := scoped(body{"id": ref.ID, "title": ref.Card.Title, "instruction": ref.Card.Instruction}, ref.Datasets)
+		if len(ref.Assertions) > 0 {
+			checks := make([]body, 0, len(ref.Assertions))
+			for _, a := range ref.Assertions {
+				check := body{"id": a.ID, "kind": a.Kind, "description": a.Description}
+				if a.DatasetID != "" {
+					check["dataset"] = a.DatasetID
+				}
+				checks = append(checks, check)
+			}
+			entry["assertions"] = checks
+			entry["assertionSource"] = ref.AssertionSource
+		} else {
+			entry["assertionSource"] = "none"
+		}
+		logic = append(logic, entry)
+	}
+	style := make([]body, 0, len(opt.StyleCards))
+	for i, card := range opt.StyleCards {
+		style = append(style, scoped(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, h.cardDatasets(card)))
 	}
 	notes := make([]body, 0, len(opt.FieldNotes))
 	for _, n := range opt.FieldNotes {
@@ -322,8 +449,8 @@ func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 	}
 	return body{
 		"summary":    opt.Summary,
-		"logicCards": mapCards("L", opt.LogicCards),
-		"styleCards": mapCards("S", opt.StyleCards),
+		"logicCards": logic,
+		"styleCards": style,
 		"fieldNotes": notes,
 	}
 }
@@ -375,6 +502,20 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if count >= mcpProcessMaxDatasets {
 		return mcpToolError(body{"error": fmt.Sprintf("at most %d processed datasets per analysis; reuse an existing one", mcpProcessMaxDatasets)})
 	}
+	var replaced *processedDataset
+	if r := strings.TrimSpace(args.Replaces); r != "" {
+		h.mu.Lock()
+		for _, p := range h.processed {
+			if strings.EqualFold(p.ID, r) {
+				replaced = p
+			}
+		}
+		h.mu.Unlock()
+		if replaced == nil {
+			return mcpToolError(body{"error": fmt.Sprintf("replaces: unknown processed dataset %q", r)})
+		}
+		args.Replaces = replaced.ID
+	}
 	result, err := executeMCPProcess(nextProcessedID(count), input, args)
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})
@@ -382,6 +523,9 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	h.mu.Lock()
 	result.ID = nextProcessedID(len(h.processed))
 	h.processed = append(h.processed, result)
+	if replaced != nil {
+		replaced.SupersededBy = result.ID
+	}
 	h.mu.Unlock()
 	return mcpToolOK(processedDatasetResponse(result, limit))
 }
@@ -426,6 +570,141 @@ func (h *ruleConfigMCPHandler) groundingInputs() []conclusionDatasetInput {
 	return out
 }
 
+// runVerification checks the current processing against the logic rules.
+func (h *ruleConfigMCPHandler) runVerification() verificationReport {
+	cards := h.logicCardRefs()
+	h.mu.Lock()
+	processed := slices.Clone(h.processed)
+	waivers := maps.Clone(h.waivers)
+	h.mu.Unlock()
+	return verifyProcessing(cards, h.job.inputs, processed, waivers)
+}
+
+type mcpVerifyProcessingArgs struct {
+	Waivers []processingWaiver `json:"waivers,omitempty"`
+}
+
+// verifyProcessing records waivers and returns the verification report, so
+// the agent can fix its processing before submitting.
+func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpToolResult {
+	var args mcpVerifyProcessingArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpToolError(body{"error": "invalid verify_processing arguments: " + err.Error()})
+		}
+	}
+	known := map[string][]string{}
+	for _, c := range h.logicCardRefs() {
+		known[c.ID] = c.Datasets
+	}
+	for _, w := range args.Waivers {
+		w.RuleRef, w.Reason = strings.TrimSpace(w.RuleRef), clipBytes(strings.TrimSpace(w.Reason), 600)
+		w.DatasetID = strings.TrimSpace(w.DatasetID)
+		datasets, ok := known[w.RuleRef]
+		if !ok {
+			return mcpToolError(body{"error": fmt.Sprintf("waiver for unknown rule %q", w.RuleRef)})
+		}
+		if w.DatasetID != "" && !slices.Contains(datasets, w.DatasetID) {
+			return mcpToolError(body{"error": fmt.Sprintf("waiver: %s does not apply to dataset %q", w.RuleRef, w.DatasetID)})
+		}
+		if w.Reason == "" {
+			return mcpToolError(body{"error": fmt.Sprintf("waiver for %s needs a reason", w.RuleRef)})
+		}
+		h.mu.Lock()
+		if h.waivers == nil {
+			h.waivers = map[string]processingWaiver{}
+		}
+		h.waivers[waiverKey(w.RuleRef, w.DatasetID)] = w
+		h.mu.Unlock()
+	}
+	report := h.runVerification()
+	out := body{"status": report.Status, "failures": report.Failures, "warnings": report.Warnings, "rules": report.Rules}
+	switch report.Status {
+	case verificationFailed:
+		out["hint"] = "存在未通过项：请按失败说明修正加工（process_dataset 的 replaces 指明被替换的结果集），再次调用 verify_processing 直到通过后再提交结论。"
+	case verificationWarnings:
+		out["hint"] = "核验已通过，但有提示项：请确认提示是否反映加工问题，如有问题修正后再提交。"
+	default:
+		out["hint"] = "核验通过，可以基于加工结果撰写并提交结论。"
+	}
+	return mcpToolOK(out)
+}
+
+type mcpDeclareAssertionsArgs struct {
+	RuleRef    string                 `json:"ruleRef"`
+	Assertions []engine.RuleAssertion `json:"assertions"`
+}
+
+// declareAssertions is the fallback for logic rules without polisher
+// assertions: the agent writes the checks first, and they are accepted only
+// while no processing step has implemented the rule yet.
+func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToolResult {
+	var args mcpDeclareAssertionsArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return mcpToolError(body{"error": "invalid declare_assertions arguments: " + err.Error()})
+	}
+	ruleRef := strings.TrimSpace(args.RuleRef)
+	var card *logicCardRef
+	for _, c := range h.logicCardRefs() {
+		if c.ID == ruleRef {
+			card = &c
+			break
+		}
+	}
+	switch {
+	case card == nil:
+		return mcpToolError(body{"error": fmt.Sprintf("unknown logic rule %q", args.RuleRef)})
+	case card.AssertionSource == "polish":
+		return mcpToolError(body{"error": fmt.Sprintf("%s 已有润色生成的断言，无需自行声明", ruleRef)})
+	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions:
+		return mcpToolError(body{"error": fmt.Sprintf("assertions must contain 1 to %d entries", engine.MaxCardAssertions)})
+	}
+	h.mu.Lock()
+	for _, p := range h.processed {
+		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.RuleRef == ruleRef }) {
+			h.mu.Unlock()
+			return mcpToolError(body{"error": fmt.Sprintf("%s 已在 %s 中加工；断言须在加工该规则之前声明", ruleRef, p.ID)})
+		}
+	}
+	h.mu.Unlock()
+	accepted := make([]engine.RuleAssertion, 0, len(args.Assertions))
+	for i, a := range args.Assertions {
+		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+		a.Metric = strings.ToLower(strings.TrimSpace(a.Metric))
+		a.DatasetID = strings.TrimSpace(a.DatasetID)
+		if !a.Valid() {
+			return mcpToolError(body{"error": fmt.Sprintf("assertion %d is invalid: check kind, description, conditions and resultField/sourceField", i+1)})
+		}
+		targets := card.Datasets
+		if a.DatasetID != "" {
+			if !slices.Contains(card.Datasets, a.DatasetID) {
+				return mcpToolError(body{"error": fmt.Sprintf("assertion %d: %s does not apply to dataset %q", i+1, ruleRef, a.DatasetID)})
+			}
+			targets = []string{a.DatasetID}
+		}
+		for _, ds := range targets {
+			in, _ := h.resolveDataset(ds)
+			if _, err := compileAssertionConditions(in, a.Conditions); err != nil {
+				return mcpToolError(body{"error": fmt.Sprintf("assertion %d on %s: %s", i+1, ds, err.Error())})
+			}
+			if a.Kind == engine.AssertionTotal && a.Metric != "count" {
+				if _, ok := resolveDatasetColumn(in.Columns, firstRow(in.Rows), a.SourceField); !ok {
+					return mcpToolError(body{"error": fmt.Sprintf("assertion %d on %s: unknown sourceField %q", i+1, ds, a.SourceField)})
+				}
+			}
+		}
+		a.ID = "x" + strconv.Itoa(i+1)
+		accepted = append(accepted, a)
+	}
+	h.mu.Lock()
+	if h.declared == nil {
+		h.declared = map[string][]engine.RuleAssertion{}
+	}
+	h.declared[ruleRef] = accepted
+	h.mu.Unlock()
+	return mcpToolOK(body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，加工完成后 verify_processing 与结论提交都会按这些断言核对。"})
+}
+
 func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResult {
 	var args mcpQueryDatasetArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -467,6 +746,22 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 		}
 	}
 	candidate.References = validRefs
+	// Gate: the processing behind the conclusion must pass verification. A
+	// failing run is sent back to fix its processing; after the gate's
+	// retries the conclusion is delivered but marked unverified.
+	verification := h.runVerification()
+	h.mu.Lock()
+	if verification.Status == verificationFailed && h.gateRejections < processingGateMaxRejects {
+		h.gateRejections++
+		h.mu.Unlock()
+		feedback := verification.gateFeedback()
+		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+	}
+	verification.GateRejections = h.gateRejections
+	h.mu.Unlock()
+	if verification.Status == verificationFailed {
+		verification.Status = verificationUnverified
+	}
 	report, err := candidate.finish(h.groundingInputs())
 	if err != nil || report == nil {
 		msg := "结论没有可输出的内容：请提供非空 title，并至少包含 1 个有效板块（table 须有非空 columns 和 rows；paragraphs/bullets 须有非空 items）"
@@ -481,6 +776,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(rawArgs json.RawMessage) mcp
 	// returned to the agent omits them so the tool result stays small.
 	returned := *report
 	report.ProcessedDatasets = h.processedSummaries()
+	report.Verification = &verification
 	h.mu.Lock()
 	h.accepted = report
 	h.mu.Unlock()

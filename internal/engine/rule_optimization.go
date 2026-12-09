@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -11,6 +12,124 @@ type RuleCard struct {
 	RuleDatasetScope
 	SourceRuleIDs []string           `json:"sourceRuleIds"`
 	FieldBindings []RuleFieldBinding `json:"fieldBindings,omitempty"`
+	// Assertions are checks the polisher derived from a logic rule. They are
+	// evaluated against the processed datasets that implement the card, so the
+	// agent that processes the data is checked by rules it did not write.
+	Assertions []RuleAssertion `json:"assertions,omitempty"`
+}
+
+// Assertion kinds. Each is evaluated on the original source rows behind a
+// processed dataset (its lineage), so it holds through aggregation:
+//
+//	rows_match    every contributing source row satisfies the conditions
+//	rows_exclude  no contributing source row satisfies the conditions
+//	covers        every input row satisfying the conditions contributes
+//	total         the sum of resultField over result rows equals the same
+//	              metric recomputed independently over the input rows that
+//	              satisfy the conditions (sum of sourceField, or a row count)
+const (
+	AssertionRowsMatch   = "rows_match"
+	AssertionRowsExclude = "rows_exclude"
+	AssertionCovers      = "covers"
+	AssertionTotal       = "total"
+)
+
+// Assertion limits keep a polish result and its checks bounded.
+const (
+	MaxCardAssertions      = 8
+	MaxAssertionConditions = 10
+)
+
+// RuleAssertion is one declarative check of a logic rule on one dataset.
+type RuleAssertion struct {
+	ID          string               `json:"id,omitempty"`
+	Kind        string               `json:"kind"`
+	DatasetID   string               `json:"datasetId,omitempty"`
+	Description string               `json:"description"`
+	Conditions  []AssertionCondition `json:"conditions,omitempty"`
+	Match       string               `json:"match,omitempty"`
+	ResultField string               `json:"resultField,omitempty"`
+	SourceField string               `json:"sourceField,omitempty"`
+	Metric      string               `json:"metric,omitempty"`
+}
+
+// AssertionCondition compares one source field with a value using the same
+// operators as dataset filters.
+type AssertionCondition struct {
+	Field string `json:"field"`
+	Op    string `json:"op"`
+	Value any    `json:"value,omitempty"`
+}
+
+// assertionOps are the condition operators an assertion may use.
+var assertionOps = []string{"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "not_contains",
+	"starts_with", "ends_with", "is_null", "is_not_null"}
+
+// Valid reports whether the assertion is structurally usable: a known kind,
+// a description, conditions where the kind needs them and a result field for
+// totals. Field names are checked against the dataset elsewhere.
+func (a RuleAssertion) Valid() bool {
+	if strings.TrimSpace(a.Description) == "" || len(a.Description) > 1200 || len(a.Conditions) > MaxAssertionConditions {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Match)) {
+	case "", "all", "any":
+	default:
+		return false
+	}
+	for _, c := range a.Conditions {
+		if strings.TrimSpace(c.Field) == "" || !slices.Contains(assertionOps, strings.ToLower(strings.TrimSpace(c.Op))) {
+			return false
+		}
+	}
+	switch a.Kind {
+	case AssertionRowsMatch, AssertionRowsExclude:
+		return len(a.Conditions) > 0
+	case AssertionCovers:
+		return true
+	case AssertionTotal:
+		if strings.TrimSpace(a.ResultField) == "" {
+			return false
+		}
+		switch a.Metric {
+		case "count":
+			return true
+		case "", "sum":
+			return strings.TrimSpace(a.SourceField) != ""
+		}
+	}
+	return false
+}
+
+// DropInvalidAssertions removes structurally invalid assertions, assertions on
+// style cards and assertions bound to a dataset the card does not apply to,
+// keeps at most MaxCardAssertions per card and numbers the rest a1, a2, ...
+// It returns how many were dropped.
+func (result *RuleOptimization) DropInvalidAssertions() int {
+	dropped := 0
+	for i := range result.StyleCards {
+		dropped += len(result.StyleCards[i].Assertions)
+		result.StyleCards[i].Assertions = nil
+	}
+	for i := range result.LogicCards {
+		card := &result.LogicCards[i]
+		kept := make([]RuleAssertion, 0, len(card.Assertions))
+		for _, a := range card.Assertions {
+			a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+			a.Metric = strings.ToLower(strings.TrimSpace(a.Metric))
+			if !a.Valid() || len(kept) >= MaxCardAssertions || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
+				dropped++
+				continue
+			}
+			a.ID = "a" + strconv.Itoa(len(kept)+1)
+			kept = append(kept, a)
+		}
+		if len(kept) == 0 {
+			kept = nil
+		}
+		card.Assertions = kept
+	}
+	return dropped
 }
 
 // RuleFieldBinding records Pi's interpretation of a business term for one
@@ -164,7 +283,7 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 				}
 				covered[id] = true
 			}
-			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) {
+			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) || !card.validAssertions(kind == 1) {
 				return false
 			}
 		}
@@ -211,6 +330,20 @@ func (card RuleCard) validFieldBindings(style bool) bool {
 			return false
 		}
 		seen[key] = true
+	}
+	return true
+}
+
+// validAssertions accepts saved assertions only on logic cards, within the
+// card's datasets and within the per-card limit.
+func (card RuleCard) validAssertions(style bool) bool {
+	if style && len(card.Assertions) > 0 || len(card.Assertions) > MaxCardAssertions {
+		return false
+	}
+	for _, a := range card.Assertions {
+		if !a.Valid() || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
+			return false
+		}
 	}
 	return true
 }

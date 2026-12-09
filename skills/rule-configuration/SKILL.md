@@ -1,6 +1,6 @@
 ---
 name: rule-configuration
-description: Execute unit-level business analysis for a Rule Hub rule configuration using MCP tools (get_unit_context, process_dataset, query_dataset, submit_unit_conclusion): process each dataset by the polished logic rules into traceable result sets, then write a grounded structured conclusion from them.
+description: Execute unit-level business analysis for a Rule Hub rule configuration using MCP tools (get_unit_context, declare_assertions, process_dataset, verify_processing, query_dataset, submit_unit_conclusion): process each dataset by the polished logic rules into traceable result sets, pass the platform's processing verification, then write a grounded structured conclusion from them.
 ---
 
 # 规则配置分析技能（Rule Configuration）
@@ -12,7 +12,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
 你必须严格按以下顺序开展工作，工具的具体参数结构以当前会话动态挂载的 MCP 工具定义为准：
 
 1. **获取上下文（必做第一步）**
-   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、是否使用默认思路（`defaultDesign`）、期望板块清单（`expectedSections`，如存在）、各板块具体要求（`sectionRequirements`，如存在）、结构约束（`structureRequirement`）、润色后的规则（`polishedRules`，含 `summary`、带编号的 `logicCards`（`L1`、`L2`…）与 `styleCards`（`S1`、`S2`…）、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行）。
+   - 首先调用 `get_unit_context`，读取当前分析单元的标题、设计思路（`designMarkdown`）、是否使用默认思路（`defaultDesign`）、期望板块清单（`expectedSections`，如存在）、各板块具体要求（`sectionRequirements`，如存在）、结构约束（`structureRequirement`）、润色后的规则（`polishedRules`，含 `summary`、带编号的 `logicCards`（`L1`、`L2`…，每张附平台将核对的断言 `assertions` 与断言来源 `assertionSource`）与 `styleCards`（`S1`、`S2`…）、`fieldNotes`）以及各授权数据集元信息（数据集标识、名称、总行数、是否局部数据 `partial`、字段字典 `columns` 与少量样本行）。
    - 切勿猜测数据集标识、字段名或业务口径，一切以 `get_unit_context` 返回为准。
 
 2. **理解设计意图与规则口径**
@@ -35,12 +35,16 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - `sort`：`orderBy`；`select`：`fields`；`limit`：`count`。
    - **每个步骤用 `ruleRef` 标注它实现的逻辑规则编号**（如 `L2`）；一条规则可由多个步骤实现，不对应具体规则的辅助步骤（如为展示排序）可留空。只把规则用于其声明的适用数据集。
    - 一个数据集可以产出多个加工结果集（例如先得到「本月已结案明细」`p1`，再以 `p1` 为输入汇总出「按区域统计」`p2`）；`process_dataset` 的 `dataset` 可填授权数据集 `d1…` 或已有加工结果集 `p1…`。为加工结果集起清楚的业务名称（`name`）。
-   - 没有逻辑规则、或规则不涉及加工的数据集，可以不加工，直接用 `query_dataset` 查询。
+   - **先看断言**：逻辑卡片的 `assertions` 是平台独立核对加工的检查项（在加工结果背后的原始数据行上检查）。加工须让这些断言成立；不要为了通过断言而偏离规则原意。
+   - **`assertionSource` 为 `none` 的规则，先声明断言再加工**：调用 `declare_assertions`，把规则要求写成可检查的断言（`rows_match` 筛选口径、`rows_exclude` 排除要求、`covers` 完整纳入、`total` 汇总量独立重算），之后再用 `process_dataset` 实现该规则；已加工过的规则不能再声明。断言只依据规则原文，不要按你打算的加工方式去写。
+   - 实现规则的加工结果集只承载规则要求的加工；为展示而取前 N（`limit`）请另建结果集，以免影响完整性与合计核对。
+   - 规则确实不涉及数据加工（例如只约束结论表述），或规则在某个数据集上没有可加工的字段时，不要硬造加工步骤，在 `verify_processing` 的 `waivers` 中写明理由；只针对某个数据集时填写 `datasetId`。豁免只免除「未实现」，已实现的加工仍按断言核对。
    - **加工后自查，不对就调整**：
      - 看返回的 `steps`：每一步的 `inputRows → outputRows` 是否符合规则预期（例如筛选不应把数据筛空、分组数应与维度取值数量相当）；`derive` 的 `nullRows` 偏多时检查字段与表达式。
      - 看返回的样例行与 `_src`（对应的原始行号）：抽查结果是否与规则描述一致。
-     - 发现问题（字段选错、条件写反、口径不符、漏了某条规则）时，修正步骤重新调用 `process_dataset`（会生成新的 `p` 编号），后续只使用修正后的结果集。
+     - 发现问题（字段选错、条件写反、口径不符、漏了某条规则）时，修正步骤重新调用 `process_dataset`，并用 `replaces` 填写被替换的结果集编号（如 `p1`）；被替换的结果集不再参与核验，后续只使用修正后的结果集。
      - 工具返回错误时，按错误信息修正参数后重试，不要跳过该规则。
+   - **加工完成后调用 `verify_processing` 核验**：平台确定性检查每条逻辑规则是否已实现或已说明无需加工、`ruleRef` 是否有效、断言是否通过，并提示结果为空、派生字段大量为空等异常。`status` 为 `failed` 时按 `failures` 修正加工后再次核验，直到通过；`warnings` 逐条确认是否反映真实的加工问题。
 
 4. **基于加工结果集，确定要展示的结构层级（写正文之前完成）**
    - 用 `query_dataset` 在加工结果集（`p1…`）上做少量概览查询，必要时回到原始数据集（`d1…`）补充背景，了解结果实际有什么、哪里有明显差异或异常。
@@ -57,7 +61,8 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - **提取代表性证据行**：在 `references` 中引用支撑核心结论的行，优先引用加工结果集的行（`{ "dataset": "p1", "row": 3 }`，`row` 即返回的 `_row`），平台会自动关联到原始数据行；也可引用原始数据集的行。
 
 6. **提交并修正结构化结论**
-   - 调用 `submit_unit_conclusion` 提交最终单元结论（含 `title`、`sections`、`references` 及可选的 `tones`）。平台会把本次的加工结果集随结论一并保存，供预览核对。
+   - 调用 `submit_unit_conclusion` 提交最终单元结论（含 `title`、`sections`、`references` 及可选的 `tones`）。平台会把本次的加工结果集与核验结果随结论一并保存，供预览核对。
+   - **提交时平台自动执行加工核验**：未通过时提交会被退回并给出未通过项，请修正加工、复核通过后再重新提交，不要只改结论文字。
    - 提交前自行确认：每个数字都来自加工结果集或查询结果，引用的行号真实存在。
    - 仅当结论没有任何可输出板块时工具会返回错误，此时补全内容后重新调用 `submit_unit_conclusion`。
 

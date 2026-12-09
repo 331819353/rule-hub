@@ -71,7 +71,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 
 | 能力域 | Skill 文件 | Go MCP 端点与工具 | 底层 Go Service 职责 |
 | --- | --- | --- | --- |
-| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `process_dataset`<br>3. `query_dataset`<br>4. `submit_unit_conclusion` | 返回单元设计思路、带编号的润色后逻辑/样式规则及数据集元数据与有界样本；按 Agent 依逻辑规则声明的步骤（筛选、派生、分组汇总、排序、选取、截取）确定性加工数据集，保存为带原始行映射与步骤日志的加工结果集 `p1…`；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；接收提交结论（不做业务校验，无效引用忽略），组装规范化单元结论 |
+| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `declare_assertions`<br>3. `process_dataset`<br>4. `verify_processing`<br>5. `query_dataset`<br>6. `submit_unit_conclusion` | 返回单元设计思路、带编号的润色后逻辑/样式规则及数据集元数据与有界样本；按 Agent 依逻辑规则声明的步骤（筛选、派生、分组汇总、排序、选取、截取）确定性加工数据集，保存为带原始行映射与步骤日志的加工结果集 `p1…`；按润色生成（或 Agent 加工前自声明）的规则断言与统一检查确定性核验加工，提交结论时强制执行核验，未通过退回修正；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；接收提交结论（不做业务校验，无效引用忽略），组装规范化单元结论 |
 | **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
 
 ## 权威状态与版本依赖

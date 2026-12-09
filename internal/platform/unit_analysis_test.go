@@ -67,6 +67,12 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 		if structured["designMarkdown"] != "## 地区" {
 			t.Errorf("unexpected unit context: %+v", structured)
 		}
+		// Implement logic rule L1 so the submission passes processing verification.
+		rpcCall("tools/call", body{"name": "process_dataset", "arguments": body{
+			"dataset": "d1",
+			"steps": []body{{"op": "aggregate", "ruleRef": "L1", "groupBy": []string{"region"},
+				"metrics": []body{{"alias": "金额合计", "op": "sum", "field": "amount"}}}},
+		}})
 		submitResp := rpcCall("tools/call", body{
 			"name": "submit_unit_conclusion",
 			"arguments": body{

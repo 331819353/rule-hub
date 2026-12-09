@@ -137,7 +137,7 @@ func TestMCPDualDomainProtocolAndTokenIsolation(t *testing.T) {
 		t.Fatalf("notifications/initialized status = %d, want 202", status)
 	}
 	status, listResp := callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-	if status != 200 || len(listResp["result"].(map[string]any)["tools"].([]any)) != 4 {
+	if status != 200 || len(listResp["result"].(map[string]any)["tools"].([]any)) != 6 {
 		t.Fatalf("tools/list unexpected: %d %+v", status, listResp)
 	}
 	// submit_unit_conclusion with no renderable section -> isError: true + feedback
@@ -156,6 +156,11 @@ func TestMCPDualDomainProtocolAndTokenIsolation(t *testing.T) {
 	if badResult["isError"] != true {
 		t.Fatalf("expected isError=true for a submission without content, got %+v", badResult)
 	}
+	// Waive the logic rule so this protocol test passes processing verification.
+	callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": body{"name": "verify_processing", "arguments": body{"waivers": []body{{"ruleRef": "L1", "reason": "协议测试不涉及加工"}}}},
+	})
 	// Valid submit_unit_conclusion -> accepted: true
 	_, okSubmit := callRPC(s.mcpEndpointURL(mcpRuleConfigDomain), token, body{
 		"jsonrpc": "2.0", "id": 4, "method": "tools/call",

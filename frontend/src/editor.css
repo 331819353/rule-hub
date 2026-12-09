@@ -451,3 +451,6 @@
 .version-switch-options { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .version-switch-options li { min-width: 0; overflow-wrap: anywhere; }
 .version-switch-options li > p { margin-block-start: 4px; }
+.rule-assertion-list { display: grid; gap: var(--space-3); margin: var(--space-3) 0 0; padding-inline-start: 20px; }
+.rule-assertion-list > li { display: grid; gap: var(--space-1); }
+.rule-assertion-list p { margin: 0; }

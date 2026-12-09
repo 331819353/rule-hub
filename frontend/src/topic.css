@@ -433,3 +433,7 @@
 .processed-step-rule { padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--surface-subtle); color: var(--muted); font-size: var(--font-small); }
 .processed-step-text { flex: 1 1 16rem; min-width: 0; }
 .processed-step-rows { color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.verification-assertions { flex-basis: 100%; }
+.badge.verify-met { color: var(--success-text); background: var(--success-bg); border-color: var(--success-line); }
+.badge.verify-warning { color: var(--warning-text); background: var(--warning-bg); border-color: var(--warning-line); }
+.badge.verify-critical { color: var(--danger-text); background: var(--danger-bg); border-color: var(--danger-line); }
