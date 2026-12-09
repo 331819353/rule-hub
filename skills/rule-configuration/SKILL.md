@@ -16,8 +16,8 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - 切勿猜测数据集标识、字段名或业务口径，一切以 `get_unit_context` 返回为准。
    - **上下文较大时分批读取**：若返回 `contextPaging`，说明内容已分层返回——`designMarkdown` 可能只是开头部分（附 `designOutline` 标题大纲与 `designPaging.nextOffset`），`polishedRules` 可能只是规则索引（编号、标题、断言数量），`datasets` 可能省略样例行。此时用 `get_unit_context_part` 按需读取：`part="design"` + `offset` 续读设计思路；`part="logicCards"`/`"styleCards"` + `ids`（如 `["L3","L4"]`）读取规则的完整说明与断言；`part="fieldNotes"` 读取字段提示。**处理某条规则前先读取它的完整内容**，读过的内容不要重复读取；返回 `nextOffset` 表示还有后续内容。
    - **分组子任务与汇总阶段**：规则很多的单元会被平台拆成多个分组子任务和一个汇总阶段，`get_unit_context` 的 `stage` 字段会说明当前所处阶段：
-     - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。
-     - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings` 索引，用 `get_group_findings(group)` 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后提交；分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可直接查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
+     - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 20 个自己建立的结果集，`replaces` 只能替换本组建立的结果集，不要替换其他分组的。
+     - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings` 索引，用 `get_group_findings(group)` 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后提交；分组发现中的数字已登记在数字台账中，可直接沿用，不必重新查询或重算；分组的计算结果（`get_group_findings` 返回的 `computed`）可直接以 `{c…}` 引用，只为整合时新出现的派生数字调用 `compute`。分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可在需要核对或补充时查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
    - 对话较长时，平台可能把较早的工具结果替换为一行「已省略」说明；其中的数据仍保存在平台，需要时用相同工具重新读取，**不要凭记忆引用被省略结果中的数字**。
    - **规则中的“当前产业”“分析月份”“本次请求的组织”等以 `parameters` 为准**，不要从数据里猜：条件值写 `"{param:编码}"`（`in` 可写成列表），表达式与 `compute` 中写 `{param:编码}`；日期类参数可用 `{param:编码.year}`、`{param:编码.month}`、`{param:编码.day}` 取年、月、日（例如当前月份的序号）。
 

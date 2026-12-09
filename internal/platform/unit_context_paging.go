@@ -148,6 +148,122 @@ func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) veri
 	return report
 }
 
+// processQuota decides whether this stage may store one more processed
+// dataset, replacing the one named by replaces (if any), and returns that
+// dataset. It must be called with h.mu held; the error is the message for the
+// agent, empty when allowed.
+//
+//   - Replacing: a group stage may only replace the datasets it built itself,
+//     since the others implement another group's rules; the merge stage and
+//     single-session runs may replace any.
+//   - In-use cap: mcpProcessMaxDatasets active (not replaced) datasets per
+//     stage, counting only the stage's own. A replacement does not add one,
+//     so repairing processing is never blocked.
+//   - Hard ceiling: three times the cap per stage, replaced ones included,
+//     bounding the memory of one unit analysis.
+func (h *ruleConfigMCPHandler) processQuota(replaces string) (*processedDataset, string) {
+	owner := func(p *processedDataset) int { return h.owners[p.ID] }
+	var replaced *processedDataset
+	if r := strings.TrimSpace(replaces); r != "" {
+		for _, p := range h.processed {
+			if strings.EqualFold(p.ID, r) {
+				replaced = p
+			}
+		}
+		if replaced == nil {
+			return nil, fmt.Sprintf("replaces: unknown processed dataset %q", r)
+		}
+		if h.stage == unitStageGroup && owner(replaced) != h.group {
+			return nil, fmt.Sprintf("replaces: %s 由%s建立，实现的是其他分组的规则，本组不能替换；请新建结果集，或替换本组建立的结果集（%s）",
+				replaced.ID, stageName(owner(replaced)), strings.Join(h.ownActiveIDs(), "、"))
+		}
+	}
+	active := 0
+	for _, p := range h.processed {
+		if p.SupersededBy == "" && owner(p) == h.group {
+			active++
+		}
+	}
+	if replaced == nil && active >= mcpProcessMaxDatasets {
+		scope := "analysis"
+		if h.stage == unitStageGroup {
+			scope = "group"
+		}
+		return nil, fmt.Sprintf("at most %d processed datasets in use per %s; reuse an existing one, or pass replaces to correct one of yours (%s)",
+			mcpProcessMaxDatasets, scope, strings.Join(h.ownActiveIDs(), ", "))
+	}
+	stages := 1
+	if len(h.groupPlans) > 0 {
+		stages = len(h.groupPlans) + 1
+	}
+	if ceiling := mcpProcessMaxDatasets * 3 * stages; len(h.processed) >= ceiling {
+		return nil, fmt.Sprintf("at most %d processed datasets per analysis, replaced ones included; reuse the existing ones", ceiling)
+	}
+	return replaced, ""
+}
+
+// computeQuota decides whether this stage may add n compute results. Like
+// processed datasets, the cap of computeMaxResults counts only the stage's
+// own results, and the total is bounded per stage. It must be called with
+// h.mu held; the error is the message for the agent, empty when allowed.
+func (h *ruleConfigMCPHandler) computeQuota(n int) string {
+	own := 0
+	for id := range h.computed {
+		if h.owners[id] == h.group {
+			own++
+		}
+	}
+	if own+n > computeMaxResults {
+		hint := ""
+		if h.stage == unitStageMerge {
+			hint = "；分组的计算结果（见 get_group_findings 的 computed）已在台账中，可直接以 {c…} 引用，不必重算"
+		}
+		return fmt.Sprintf("compute supports at most %d results per execution stage (this stage has %d)%s", computeMaxResults, own, hint)
+	}
+	return ""
+}
+
+// groupComputed lists the compute results a group produced, in id order.
+func (h *ruleConfigMCPHandler) groupComputed(group int) []body {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var ids []string
+	for id := range h.computed {
+		if h.owners[id] == group {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b string) int { return cardOrdinal(a) - cardOrdinal(b) })
+	out := make([]body, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, body{"id": id, "label": h.computedLabels[id], "value": formatRatValue(h.computed[id])})
+	}
+	return out
+}
+
+// ownActiveIDs lists the active processed datasets this stage built. It
+// must be called with h.mu held.
+func (h *ruleConfigMCPHandler) ownActiveIDs() []string {
+	var out []string
+	for _, p := range h.processed {
+		if p.SupersededBy == "" && h.owners[p.ID] == h.group {
+			out = append(out, p.ID)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"无"}
+	}
+	return out
+}
+
+// stageName names the stage that built a processed dataset, for messages.
+func stageName(group int) string {
+	if group == 0 {
+		return "汇总阶段"
+	}
+	return fmt.Sprintf("分组 %d", group)
+}
+
 // stageContext adds what a group or merge stage needs to know to the
 // get_unit_context payload.
 func (h *ruleConfigMCPHandler) stageContext(payload body) body {
@@ -161,12 +277,15 @@ func (h *ruleConfigMCPHandler) stageContext(payload body) body {
 			"rules": ids,
 			"notice": fmt.Sprintf("本单元逻辑规则较多，已拆分为多个分组子任务。本次为第 %d 组，只负责规则 %s：polishedRules.logicCards 仅列出这些规则。"+
 				"请只为这些规则加工、核验（verify_processing 只核验本组规则），再用 submit_unit_conclusion 提交本组的分析发现（标题写本组主题，板块写本组规则的结论与数据）。"+
-				"本组提交是中间稿，样式规则与最终结构由汇总阶段处理；不要处理其他规则。", h.group, cardRange(ids)),
+				"本组提交是中间稿，样式规则与最终结构由汇总阶段处理；不要处理其他规则。"+
+				"其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 %d 个自己建立的结果集，replaces 只能替换本组建立的结果集。", h.group, cardRange(ids), mcpProcessMaxDatasets),
 		}
 	case unitStageMerge:
 		payload["stage"] = body{
-			"kind":   unitStageMerge,
-			"notice": "本单元逻辑规则较多，已由分组子任务分别加工、核验并起草了分组发现。请先查看 groupFindings 索引，用 get_group_findings 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后用 submit_unit_conclusion 提交。分组建立的加工结果集（processedDatasets 中的 p 编号）可直接查询与引用；提交会按全部规则核验。",
+			"kind": unitStageMerge,
+			"notice": "本单元逻辑规则较多，已由分组子任务分别加工、核验并起草了分组发现。请先查看 groupFindings 索引，用 get_group_findings 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后用 submit_unit_conclusion 提交。" +
+				"分组发现中的数字都来自分组的加工、查询或计算，已登记在本次数字台账中，可直接沿用，不需要重新查询或重算；分组的计算结果（get_group_findings 的 computed）可直接以 {c…} 引用。" +
+				"只为整合时新出现的派生数字（例如跨组比较）调用 compute，只在需要核对或补充时查询加工结果集（processedDatasets 中的 p 编号）。提交会按全部规则核验。",
 		}
 		payload["groupFindings"] = h.groupFindingIndex()
 		if failed := h.missingGroups(); len(failed) > 0 {
@@ -196,7 +315,7 @@ func (h *ruleConfigMCPHandler) compactProcessed() []body {
 				rules = append(rules, step.RuleRef)
 			}
 		}
-		out = append(out, body{"id": p.ID, "name": p.Name, "source": p.Source, "rowCount": len(p.Rows), "rules": rules})
+		out = append(out, body{"id": p.ID, "name": p.Name, "source": p.Source, "rowCount": len(p.Rows), "rules": rules, "builtBy": stageName(h.owners[p.ID])})
 	}
 	return out
 }
@@ -629,6 +748,7 @@ func (h *ruleConfigMCPHandler) getGroupFindings(rawArgs json.RawMessage) mcpTool
 		"sections":     sections,
 		"references":   refs,
 		"verification": body{"status": f.Verification.Status, "failures": f.Verification.Failures},
+		"computed":     h.groupComputed(f.Group),
 	}
 	for len(sections) > 1 && encodedSize(out) > unitContextPartBudget {
 		sections = sections[:len(sections)-1]
@@ -694,7 +814,7 @@ func (h *ruleConfigMCPHandler) mergeFindingsFallback() *topicConclusionReport {
 
 // cardOrdinal is the number of a card id (L12 → 12), for ordering.
 func cardOrdinal(id string) int {
-	n, _ := strconv.Atoi(strings.TrimLeft(id, "LSF"))
+	n, _ := strconv.Atoi(strings.TrimLeft(id, "LSFc"))
 	return n
 }
 

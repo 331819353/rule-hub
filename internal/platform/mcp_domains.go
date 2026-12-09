@@ -71,6 +71,14 @@ type ruleConfigShared struct {
 	// groupPlans are the planned group stages, so the merge stage can name
 	// the groups that produced no findings.
 	groupPlans []unitGroupPlan
+	// owners records which stage built each processed dataset (p…) and
+	// computed each result (c…): the group number, or 0 for the merge stage
+	// and single-session runs. Quotas and replacement rights are per stage
+	// (see processQuota and computeQuota).
+	owners map[string]int
+	// computedLabels holds the label of each compute result, so the merge
+	// stage can reuse a group's results by id.
+	computedLabels map[string]string
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -668,35 +676,17 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if err := substituteParamSteps(args.Steps, h.job.params); err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
-	// The cap counts result sets still in use: one replaced by a correction
-	// (replaces) no longer counts, so repairing processing is never blocked.
-	// A hard ceiling on all sets, replaced ones included, bounds memory.
+	// Quota and replacement rules are checked before the (possibly costly)
+	// processing and again, atomically, when the result is stored: group
+	// stages run concurrently and share the processed datasets.
 	h.mu.Lock()
-	count, active := len(h.processed), 0
-	for _, p := range h.processed {
-		if p.SupersededBy == "" {
-			active++
-		}
-	}
+	replaced, quotaErr := h.processQuota(args.Replaces)
+	count := len(h.processed)
 	h.mu.Unlock()
-	if strings.TrimSpace(args.Replaces) == "" && active >= mcpProcessMaxDatasets {
-		return mcpToolError(body{"error": fmt.Sprintf("at most %d processed datasets in use per analysis; reuse an existing one, or pass replaces to correct one", mcpProcessMaxDatasets)})
+	if quotaErr != "" {
+		return mcpToolError(body{"error": quotaErr})
 	}
-	if count >= mcpProcessMaxDatasets*3 {
-		return mcpToolError(body{"error": fmt.Sprintf("at most %d processed datasets per analysis, replaced ones included; reuse the existing ones", mcpProcessMaxDatasets*3)})
-	}
-	var replaced *processedDataset
-	if r := strings.TrimSpace(args.Replaces); r != "" {
-		h.mu.Lock()
-		for _, p := range h.processed {
-			if strings.EqualFold(p.ID, r) {
-				replaced = p
-			}
-		}
-		h.mu.Unlock()
-		if replaced == nil {
-			return mcpToolError(body{"error": fmt.Sprintf("replaces: unknown processed dataset %q", r)})
-		}
+	if replaced != nil {
 		args.Replaces = replaced.ID
 	}
 	result, err := executeMCPProcessWith(nextProcessedID(count), input, args, h.resolveDataset)
@@ -704,8 +694,17 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 		return mcpToolError(body{"error": err.Error()})
 	}
 	h.mu.Lock()
+	replaced, quotaErr = h.processQuota(args.Replaces)
+	if quotaErr != "" {
+		h.mu.Unlock()
+		return mcpToolError(body{"error": quotaErr})
+	}
 	result.ID = nextProcessedID(len(h.processed))
 	h.processed = append(h.processed, result)
+	if h.owners == nil {
+		h.owners = map[string]int{}
+	}
+	h.owners[result.ID] = h.group
 	if replaced != nil {
 		replaced.SupersededBy = result.ID
 	}
@@ -1035,15 +1034,19 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		return mcpToolError(body{"error": fmt.Sprintf("items must contain 1 to %d expressions", computeMaxItems)})
 	}
 	ledger := h.numberLedger()
+	// The whole call runs under the lock: group stages compute concurrently,
+	// and the ids an item refers to ({c3} of an earlier item in this call)
+	// must be the ids it is stored under. Evaluation is exact arithmetic on
+	// small expressions, so holding the lock is cheap.
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	values := body{}
 	for id, v := range h.computed {
 		values[id] = v
 	}
 	next := len(h.computed)
-	h.mu.Unlock()
-	if next+len(args.Items) > computeMaxResults {
-		return mcpToolError(body{"error": fmt.Sprintf("compute supports at most %d results per execution", computeMaxResults)})
+	if msg := h.computeQuota(len(args.Items)); msg != "" {
+		return mcpToolError(body{"error": msg})
 	}
 	results := make([]body, 0, len(args.Items))
 	added := map[string]*big.Rat{}
@@ -1085,13 +1088,22 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		entries = append(entries, l.entries...)
 		results = append(results, body{"id": id, "label": label, "value": formatRatValue(v)})
 	}
-	h.mu.Lock()
 	if h.computed == nil {
 		h.computed = map[string]*big.Rat{}
 	}
+	if h.owners == nil {
+		h.owners = map[string]int{}
+	}
+	if h.computedLabels == nil {
+		h.computedLabels = map[string]string{}
+	}
 	maps.Copy(h.computed, added)
+	for _, r := range results {
+		id := r["id"].(string)
+		h.owners[id] = h.group
+		h.computedLabels[id] = r["label"].(string)
+	}
 	h.recorded = append(h.recorded, entries...)
-	h.mu.Unlock()
 	return mcpToolOK(body{"results": results, "hint": "结论中可按展示精度四舍五入使用这些结果；后续计算以 {c1} 形式引用。"})
 }
 

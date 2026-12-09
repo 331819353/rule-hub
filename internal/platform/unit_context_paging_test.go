@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"rulehub/internal/engine"
@@ -390,5 +391,164 @@ func TestStagedRunFallsBackToJoinedFindings(t *testing.T) {
 	}
 	if _, err := s.runStagedUnitAnalysis(context.Background(), empty.job, empty, plans[:2], fail); err == nil {
 		t.Fatalf("all groups failing should fail the unit")
+	}
+}
+
+// southSteps implement the 华南 rule (L2).
+func southSteps() []mcpProcessStep {
+	return []mcpProcessStep{{Op: "filter", RuleRef: "L2", Conditions: []mcpDatasetFilter{{Field: "region", Op: "eq", Value: "华南"}}}}
+}
+
+func processRaw(h *ruleConfigMCPHandler, args mcpProcessDatasetArgs) mcpToolResult {
+	raw, _ := json.Marshal(args)
+	return h.call(context.Background(), "process_dataset", raw)
+}
+
+func TestProcessedDatasetQuotaIsPerStage(t *testing.T) {
+	// A single-session run keeps the unit-wide cap.
+	single := newRuleConfigMCPHandler(twoRuleJob())
+	for i := range mcpProcessMaxDatasets {
+		process(t, single, mcpProcessDatasetArgs{Dataset: "d1", Name: fmt.Sprintf("s%d", i), Steps: correctSteps()})
+	}
+	if res := processRaw(single, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()}); !res.IsError {
+		t.Fatalf("single-session run should stop at %d datasets", mcpProcessMaxDatasets)
+	}
+
+	h := newRuleConfigMCPHandler(twoRuleJob())
+	plans := []unitGroupPlan{{Group: 1, Cards: []string{"L1"}}, {Group: 2, Cards: []string{"L2"}}}
+	h.groupPlans = plans
+	g1, g2 := h.groupView(plans[0]), h.groupView(plans[1])
+
+	// Group 2 fills its quota first; group 1 still gets its own full quota.
+	for i := range mcpProcessMaxDatasets {
+		process(t, g2, mcpProcessDatasetArgs{Dataset: "d1", Name: fmt.Sprintf("g2-%d", i), Steps: southSteps()})
+	}
+	first := process(t, g1, mcpProcessDatasetArgs{Dataset: "d1", Name: "g1-0", Steps: correctSteps()})
+	own := first["dataset"].(string)
+	for i := 1; i < mcpProcessMaxDatasets; i++ {
+		process(t, g1, mcpProcessDatasetArgs{Dataset: "d1", Name: fmt.Sprintf("g1-%d", i), Steps: correctSteps()})
+	}
+	res := processRaw(g1, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	if !res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "per group") || !strings.Contains(fmt.Sprint(res.StructuredContent), own) {
+		t.Fatalf("group 1 over quota should be told its own sets: %+v", res.StructuredContent)
+	}
+
+	// Group 1 cannot replace group 2's datasets, only its own.
+	res = processRaw(g1, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps(), Replaces: "p1"})
+	if !res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "分组 2") {
+		t.Fatalf("replacing another group's dataset should fail: %+v", res.StructuredContent)
+	}
+	replacement := process(t, g1, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps(), Replaces: own})
+	// Group 2's work is intact and still passes its own verification.
+	if report := verify(t, g2, `{}`); report["status"] == verificationFailed {
+		t.Fatalf("group 2 verification broke: %+v", report["failures"])
+	}
+
+	// The merge stage has its own quota and may replace any group's dataset.
+	merge := h.mergeView()
+	process(t, merge, mcpProcessDatasetArgs{Dataset: "d1", Name: "merge", Steps: southSteps(), Replaces: "p1"})
+	process(t, merge, mcpProcessDatasetArgs{Dataset: "d1", Name: "merge-new", Steps: correctSteps()})
+	summaries := okBody(t, merge.getUnitContext())["processedDatasets"].([]body)
+	byID := map[string]string{}
+	for _, s := range summaries {
+		byID[s["id"].(string)] = s["builtBy"].(string)
+	}
+	if byID[replacement["dataset"].(string)] != "分组 1" || byID["p2"] != "分组 2" {
+		t.Fatalf("processed datasets should name the stage that built them: %v", byID)
+	}
+}
+
+func TestConcurrentGroupProcessingRespectsQuota(t *testing.T) {
+	h := newRuleConfigMCPHandler(twoRuleJob())
+	plans := []unitGroupPlan{{Group: 1, Cards: []string{"L1"}}, {Group: 2, Cards: []string{"L2"}}}
+	h.groupPlans = plans
+	var wg sync.WaitGroup
+	for _, plan := range plans {
+		stage := h.groupView(plan)
+		steps := correctSteps()
+		if plan.Group == 2 {
+			steps = southSteps()
+		}
+		for range mcpProcessMaxDatasets + 5 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				processRaw(stage, mcpProcessDatasetArgs{Dataset: "d1", Steps: steps})
+			}()
+		}
+	}
+	wg.Wait()
+	counts := map[int]int{}
+	for _, p := range h.processed {
+		counts[h.owners[p.ID]]++
+	}
+	if counts[1] != mcpProcessMaxDatasets || counts[2] != mcpProcessMaxDatasets {
+		t.Fatalf("each group should store exactly its quota, got %v", counts)
+	}
+}
+
+func TestConcurrentGroupComputeKeepsIDsAndValuesApart(t *testing.T) {
+	h := newRuleConfigMCPHandler(twoRuleJob())
+	plans := []unitGroupPlan{{Group: 1, Cards: []string{"L1"}}, {Group: 2, Cards: []string{"L2"}}}
+	h.groupPlans = plans
+	g1, g2 := h.groupView(plans[0]), h.groupView(plans[1])
+	var wg sync.WaitGroup
+	for i := range 40 {
+		stage, expr := g1, "1 + 1"
+		if i%2 == 1 {
+			stage, expr = g2, "3 + 4"
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Each call computes a value and one that refers to it by the
+			// id it predicts; that id must be the one it gets.
+			res := callTool(t, stage, "compute", body{"items": []body{{"label": "base", "expr": expr}}})
+			if res.IsError {
+				t.Errorf("compute failed: %+v", res.StructuredContent)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(h.computed) != 40 {
+		t.Fatalf("expected 40 distinct results, got %d", len(h.computed))
+	}
+	for id, v := range h.computed {
+		want := map[int]string{1: "2", 2: "7"}[h.owners[id]]
+		if v.RatString() != want {
+			t.Fatalf("%s owned by group %d holds %s, want %s", id, h.owners[id], v.RatString(), want)
+		}
+	}
+
+	// References within one call resolve to the ids the call stores.
+	res := okBody(t, callTool(t, g1, "compute", body{"items": []body{{"label": "a", "expr": "5"}, {"label": "b", "expr": "{c41} * 2"}}}))
+	got := res["results"].([]body)
+	if got[0]["id"] != "c41" || got[1]["value"] != "10" {
+		t.Fatalf("in-call reference: %+v", got)
+	}
+
+	// The cap is per stage: group 2 is unaffected by group 1 filling its quota.
+	items := make([]body, 0, computeMaxItems)
+	for range computeMaxItems {
+		items = append(items, body{"label": "x", "expr": "1"})
+	}
+	for {
+		if r := callTool(t, g1, "compute", body{"items": items}); r.IsError {
+			if !strings.Contains(fmt.Sprint(r.StructuredContent), "per execution stage") {
+				t.Fatalf("unexpected error: %+v", r.StructuredContent)
+			}
+			break
+		}
+	}
+	if r := callTool(t, g2, "compute", body{"items": items}); r.IsError {
+		t.Fatalf("group 2 should still have its own quota: %+v", r.StructuredContent)
+	}
+
+	// The merge stage sees each group's results to reuse them by id.
+	h.groupFindings = map[int]*unitGroupFinding{2: {Group: 2, Cards: []string{"L2"}, Report: &topicConclusionReport{Title: "华南", Sections: []topicConclusionBlock{{Heading: "h", Layout: "bullets", Items: []string{"x"}}}}}}
+	found := okBody(t, callTool(t, h.mergeView(), "get_group_findings", body{"group": 2}))
+	computed := found["computed"].([]body)
+	if len(computed) < 20 || computed[0]["label"] != "base" || computed[0]["value"] != "7" {
+		t.Fatalf("merge should see group 2's results: %d %+v", len(computed), computed[:1])
 	}
 }
