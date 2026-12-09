@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -568,5 +569,106 @@ func TestStatementAboutRosterAbsentObjectIsNotWarned(t *testing.T) {
 	cards[0].Statements = append(cards[0].Statements, wrong)
 	if _, _, warnings := checkConclusionStatements(cards, sc, report); len(warnings) != 1 || warnings[0].Assertion != "s21" {
 		t.Fatalf("warnings = %+v", warnings)
+	}
+}
+
+// lineScope is a production-line dataset whose rules talk about every line:
+// the polisher writes one object (「{LINENAME}」 or 「产线」) located by the
+// plant, which matches every line row.
+func lineScope(name string) (*statementScope, []logicCardRef) {
+	in := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{
+		{Field: "PLANTCODE", Type: "string"}, {Field: "LINECODE", Type: "string"},
+		{Field: "LINENAME", Label: "产线名称", Type: "string"}, {Field: "PLANQTY", Type: "integer"}, {Field: "ACTUALQTY", Type: "integer"},
+	}, Rows: []body{
+		{"PLANTCODE": "P1", "LINECODE": "L11", "LINENAME": "总装一线", "PLANQTY": 50000, "ACTUALQTY": 48600},
+		{"PLANTCODE": "P1", "LINECODE": "L12", "LINENAME": "总装二线", "PLANQTY": 40000, "ACTUALQTY": 37000},
+		{"PLANTCODE": "P1", "LINECODE": "L13", "LINENAME": "钣金线", "PLANQTY": 30000, "ACTUALQTY": 30300},
+	}}
+	sc := &statementScope{params: []unitParameter{{Code: "plant", Value: "P1"}}, inputs: map[string]conclusionDatasetInput{"d1": in}}
+	obj := []engine.StatementObject{{Name: name, Conditions: []engine.AssertionCondition{{Field: "PLANTCODE", Op: "eq", Value: "{param:plant}"}}}}
+	statements := []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1", Description: "达成率<95%输出未达成", Objects: obj,
+			When: "{ACTUALQTY} / {PLANQTY} * 100 < 95", Group: "达成", Priority: 1, Expect: "present", Keywords: []string{"产量未达成"},
+			Values: []engine.StatementValue{{Label: "达成率", Expr: "round({ACTUALQTY} / {PLANQTY} * 100, 2)", Unit: "%"}}},
+		{ID: "s2", Kind: engine.StatementKind, DatasetID: "d1", Description: "达成率≥95%不输出", Objects: obj,
+			When: "{ACTUALQTY} / {PLANQTY} * 100 >= 95", Group: "达成", Priority: 2, Expect: "absent", Keywords: []string{"产量未达成"}},
+	}
+	return sc, []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, Statements: statements, StatementSource: "polish"}}
+}
+
+func TestStatementObjectStandsForEveryMatchedRow(t *testing.T) {
+	for _, name := range []string{"{LINENAME}", "{line_name}", "产线", "{NO_SUCH_FIELD}"} {
+		t.Run(name, func(t *testing.T) {
+			sc, cards := lineScope(name)
+			report := func(items ...string) *topicConclusionReport {
+				return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "产线", Layout: "bullets", Items: items}}}
+			}
+			// Correct: only 总装二线 (92.50%) is flagged.
+			results, failures, warnings := checkConclusionStatements(cards, sc, report(
+				"总装一线产量达成率97.20%。", "总装二线产量达成率92.50%，产量未达成。", "钣金线产量达成率101.00%。"))
+			if name == "{NO_SUCH_FIELD}" {
+				// An unknown placeholder cannot name the rows: unchecked, not passed.
+				if len(warnings) == 0 {
+					t.Fatalf("expected unchecked warnings, results=%+v", results)
+				}
+				return
+			}
+			if len(failures) > 0 || len(warnings) > 0 {
+				t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+			}
+			objects := map[string]bool{}
+			for _, r := range results["L1"] {
+				objects[r.Object] = true
+			}
+			if !objects["总装一线"] || !objects["总装二线"] || !objects["钣金线"] {
+				t.Fatalf("objects=%v", objects)
+			}
+			// Wrong value for 总装二线 and a branch written for 钣金线.
+			_, failures, _ = checkConclusionStatements(cards, sc, report(
+				"总装一线产量达成率97.20%。", "总装二线产量达成率92.40%，产量未达成。", "钣金线产量达成率101.00%，产量未达成。"))
+			text := fmt.Sprint(failures)
+			if len(failures) != 2 || !strings.Contains(text, "总装二线") || !strings.Contains(text, "钣金线") {
+				t.Fatalf("failures=%+v", failures)
+			}
+		})
+	}
+}
+
+func TestStatementObjectRowsSharingANameAreGrouped(t *testing.T) {
+	// Store attributes repeat on each category row: a statement on them is
+	// checked once per store; one on sales (which differ per row and need a
+	// total) is reported as unchecked, not judged on a single row.
+	in := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{
+		{Field: "STORENAME", Type: "string"}, {Field: "CATEGORY", Type: "string"},
+		{Field: "SAMESTOREFLAG", Type: "string"}, {Field: "SALESAMT", Type: "decimal"},
+	}, Rows: []body{
+		{"STORENAME": "南京店", "CATEGORY": "生鲜", "SAMESTOREFLAG": "N", "SALESAMT": 100},
+		{"STORENAME": "南京店", "CATEGORY": "食品", "SAMESTOREFLAG": "N", "SALESAMT": 200},
+		{"STORENAME": "上海店", "CATEGORY": "生鲜", "SAMESTOREFLAG": "Y", "SALESAMT": 300},
+		{"STORENAME": "上海店", "CATEGORY": "食品", "SAMESTOREFLAG": "Y", "SALESAMT": 400},
+	}}
+	sc := &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}
+	obj := []engine.StatementObject{{Name: "{STORENAME}"}}
+	cards := []logicCardRef{{ID: "L1", Datasets: []string{"d1"}, StatementSource: "polish", Statements: []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1", Description: "新店不考核", Objects: obj,
+			When: "{SAMESTOREFLAG} = 'N'", Group: "新店", Priority: 1, Expect: "present", Keywords: []string{"新店"}},
+		{ID: "s2", Kind: engine.StatementKind, DatasetID: "d1", Description: "销售额", Objects: obj,
+			Group: "销售", Priority: 1, Expect: "present", Values: []engine.StatementValue{{Label: "销售额", Expr: "{SALESAMT}"}}},
+	}}}
+	report := &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "门店", Layout: "bullets",
+		Items: []string{"南京店为新店，本月不考核，销售额300元。", "上海店销售额700元。"}}}}
+	results, failures, warnings := checkConclusionStatements(cards, sc, report)
+	if len(failures) > 0 {
+		t.Fatalf("failures=%+v", failures)
+	}
+	judged := map[string]string{}
+	for _, r := range results["L1"] {
+		judged[r.ID+"/"+r.Object] = r.Status
+	}
+	if judged["s1/南京店"] != assertionPassed {
+		t.Fatalf("new-store statement not judged per store: %+v", results["L1"])
+	}
+	if len(warnings) != 2 || !strings.Contains(fmt.Sprint(warnings), "需先汇总") {
+		t.Fatalf("warnings=%+v", warnings)
 	}
 }

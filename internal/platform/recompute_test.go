@@ -129,7 +129,7 @@ func TestExtractRecomputeClaimsMasksFiguresAndSkipsThresholds(t *testing.T) {
 	if want := "线上销售额 【R1】 元，占比 【R2】%，低于 40% 的目标线"; claims[0].Masked != want || claims[1].Masked != want {
 		t.Fatalf("masked = %q", claims[0].Masked)
 	}
-	if claims[2].Masked != "【R3】" || !strings.Contains(claims[2].Location, "「线下」") || !strings.Contains(claims[2].Location, "列「金额」") {
+	if claims[2].Masked != "【R3】" || !strings.Contains(claims[2].Location, "「渠道：线下」") || !strings.Contains(claims[2].Location, "列「金额」") {
 		t.Fatalf("table claim = %+v", claims[2])
 	}
 	// Same wording with a corrected value keeps its ids (the cache key ignores

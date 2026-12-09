@@ -261,17 +261,14 @@ func recomputeTexts(report *topicConclusionReport) []recomputeText {
 			})
 		}
 		for r, row := range s.Rows {
-			rowLabel := ""
-			if len(row) > 0 {
-				rowLabel = strings.TrimSpace(stripConclusionInlineHTML(row[0]))
-			}
+			rowLabel := recomputeRowLabel(s.Columns, row)
 			for c, cell := range row {
 				col := ""
 				if c < len(s.Columns) {
 					col = strings.TrimSpace(stripConclusionInlineHTML(s.Columns[c]))
 				}
 				loc := fmt.Sprintf("板块「%s」表格第 %d 行", heading, r+1)
-				if rowLabel != "" && c > 0 {
+				if rowLabel != "" {
 					loc += "「" + rowLabel + "」"
 				}
 				if col != "" {
@@ -286,6 +283,30 @@ func recomputeTexts(report *topicConclusionReport) []recomputeText {
 		}
 	}
 	return append(items, cells...)
+}
+
+// recomputeRowLabel identifies a table row for the recompute agent by its
+// text cells (no digits), with their column names, e.g. 「门店：广州天河店；
+// 大区：华南」: a rank or other number in the first column does not say
+// which object the row is. Without text cells it falls back to the first cell.
+func recomputeRowLabel(columns []string, row []string) string {
+	var parts []string
+	for c, cell := range row {
+		text := strings.TrimSpace(stripConclusionInlineHTML(cell))
+		if text == "" || strings.ContainsAny(text, "0123456789") {
+			continue
+		}
+		if c < len(columns) {
+			if col := strings.TrimSpace(stripConclusionInlineHTML(columns[c])); col != "" {
+				text = col + "：" + text
+			}
+		}
+		parts = append(parts, text)
+	}
+	if len(parts) == 0 && len(row) > 0 {
+		return strings.TrimSpace(stripConclusionInlineHTML(row[0]))
+	}
+	return strings.Join(parts, "；")
 }
 
 // maskRecomputeText replaces the digits of the given numbers with masks; the

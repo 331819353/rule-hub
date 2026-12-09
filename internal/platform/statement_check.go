@@ -281,6 +281,138 @@ func (sc *statementScope) locate(in conclusionDatasetInput, conds []engine.Asser
 	return out, nil
 }
 
+// statementRowObjectsMax caps how many rows one object may stand for.
+const statementRowObjectsMax = 100
+
+var rowFieldPattern = regexp.MustCompile(`\{([^{}:]+)\}`)
+
+// rowObjectNames names each of rows as an object, or returns nil when that is
+// not possible. A name with {字段} placeholders is filled from each row; a
+// generic name (分行, 各科室) takes the row's name column: a column present on
+// every row whose distinct values the conclusion mentions the most (name-like,
+// then more specific columns first on a tie). Rows may share a name (a store
+// on each of its category rows); the caller groups them.
+func rowObjectNames(in conclusionDatasetInput, name string, rows []body, conclusion string) []string {
+	if len(rows) > statementRowObjectsMax {
+		return nil
+	}
+	out := make([]string, len(rows))
+	if rowFieldPattern.MatchString(name) {
+		for i, row := range rows {
+			ok := true
+			out[i] = rowFieldPattern.ReplaceAllStringFunc(name, func(m string) string {
+				col := statementColumn(in, rowFieldPattern.FindStringSubmatch(m)[1])
+				text := strings.TrimSpace(cellText(row[col]))
+				if col == "" || text == "" {
+					ok = false
+				}
+				return text
+			})
+			if !ok {
+				return nil
+			}
+		}
+		return out
+	}
+	best, bestScore, bestDistinct, bestNamed := "", 0, 0, false
+	for _, col := range in.Columns {
+		seen := map[string]bool{}
+		score, complete := 0, true
+		for _, row := range rows {
+			v := strings.ToLower(strings.TrimSpace(cellText(row[col.Field])))
+			if v == "" {
+				complete = false
+				break
+			}
+			if !seen[v] {
+				seen[v] = true
+				if strings.Contains(conclusion, v) {
+					score++
+				}
+			}
+		}
+		if !complete || score == 0 || len(seen) < 2 {
+			continue
+		}
+		named := nameLikeColumn(col)
+		better := score > bestScore ||
+			score == bestScore && named && !bestNamed ||
+			score == bestScore && named == bestNamed && len(seen) > bestDistinct
+		if better {
+			best, bestScore, bestDistinct, bestNamed = col.Field, score, len(seen), named
+		}
+	}
+	if best == "" {
+		return nil
+	}
+	for i, row := range rows {
+		out[i] = strings.TrimSpace(cellText(row[best]))
+	}
+	return out
+}
+
+// statementColumn resolves a {字段} placeholder to a column: its field, or
+// the field or label equal to it ignoring case and underscores.
+func statementColumn(in conclusionDatasetInput, ref string) string {
+	key := func(s string) string { return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), "_", "")) }
+	for _, col := range in.Columns {
+		if col.Field == ref {
+			return col.Field
+		}
+	}
+	for _, col := range in.Columns {
+		if key(col.Field) == key(ref) || col.Label != "" && key(col.Label) == key(ref) {
+			return col.Field
+		}
+	}
+	return ""
+}
+
+// sameOutcome reports whether a statement comes out the same on every row:
+// its condition and each value it shows from its own dataset. Expressions
+// that do not compile count as the same, so the check reports them itself.
+func (sc *statementScope) sameOutcome(in conclusionDatasetInput, a engine.StatementAssertion, rows []body) bool {
+	exprs := []string{}
+	if a.When != "" {
+		exprs = append(exprs, a.When)
+	}
+	for _, v := range a.Values {
+		if v.DatasetID == "" || v.DatasetID == a.DatasetID {
+			exprs = append(exprs, v.Expr)
+		}
+	}
+	for _, expr := range exprs {
+		node, err := sc.compileExpr(in, expr)
+		if err != nil {
+			continue
+		}
+		first, firstOK := node.eval(rows[0])
+		for _, row := range rows[1:] {
+			r, ok := node.eval(row)
+			if ok != firstOK || ok && r.Cmp(first) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// nameLikeColumn reports whether a column looks like an object's name.
+func nameLikeColumn(col engine.Column) bool {
+	text := strings.ToLower(col.Field + " " + col.Label)
+	return strings.Contains(text, "name") || strings.Contains(text, "名称") || strings.Contains(text, "名")
+}
+
+// unitsText joins the conclusion's units, for finding which names it uses.
+func unitsText(units []*statementUnit) string {
+	var b strings.Builder
+	for _, u := range units {
+		b.WriteString(string(u.text))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // objectNames resolves an object's name and aliases.
 func (sc *statementScope) objectNames(o engine.StatementObject) (string, []string, error) {
 	name, err := sc.substText(o.Name)
@@ -646,6 +778,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		obj   engine.StatementObject
 		name  string
 		key   string
+		all   []string // name and aliases, registered once objects are final
 		rows  []body
 		err   error
 		input conclusionDatasetInput
@@ -662,8 +795,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 					objects = append(objects, l)
 					continue
 				}
-				l.key = strings.ToLower(name)
-				names.add(l.key, all)
+				l.key, l.all = strings.ToLower(name), all
 				if !ok {
 					l.err = fmt.Errorf("数据集 %s 未纳入本次分析", a.DatasetID)
 				} else {
@@ -705,6 +837,52 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 					break siblings
 				}
 			}
+		}
+	}
+
+	// An object of a per-object statement that still matches several rows
+	// stands for each of them (「{LINENAME}」 over every production line,
+	// 「分行」 over every branch row): it becomes one object per row, named
+	// from the row. Order and presence lists keep their objects as written.
+	allText := strings.ToLower(unitsText(units))
+	expanded := make([]located, 0, len(objects))
+	for _, l := range objects {
+		if l.err != nil || len(l.rows) < 2 || l.a.Kind != engine.StatementKind {
+			expanded = append(expanded, l)
+			continue
+		}
+		rowNames := rowObjectNames(l.input, l.name, l.rows, allText)
+		if rowNames == nil {
+			expanded = append(expanded, l)
+			continue
+		}
+		// Rows sharing a name (a store on each of its category rows) are one
+		// object when the statement comes out the same on each of them;
+		// otherwise it needs a total the rows do not hold.
+		var order []string
+		groups := map[string][]body{}
+		display := map[string]string{}
+		for i, row := range l.rows {
+			key := strings.ToLower(rowNames[i])
+			if _, ok := groups[key]; !ok {
+				order = append(order, key)
+				display[key] = rowNames[i]
+			}
+			groups[key] = append(groups[key], row)
+		}
+		for _, key := range order {
+			e := l
+			e.rows, e.name, e.key, e.all = groups[key][:1], display[key], key, []string{display[key]}
+			if rows := groups[key]; len(rows) > 1 && !sc.sameOutcome(l.input, l.a, rows) {
+				e.err = fmt.Errorf("对象「%s」在数据中有 %d 行且判定条件或数值逐行不同，需先汇总才能判断，平台暂不核对这一条", display[key], len(rows))
+			}
+			expanded = append(expanded, e)
+		}
+	}
+	objects = expanded
+	for _, l := range objects {
+		if l.all != nil {
+			names.add(l.key, l.all)
 		}
 	}
 
