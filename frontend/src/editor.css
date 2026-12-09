@@ -110,6 +110,17 @@
   .rule-flow-step { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 .rule-flow-notes { display: grid; gap: 4px; margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+/* Independent recompute: the SQL behind a recomputed figure. */
+.recompute-sql {
+  margin: 4px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .rule-flow-disclosure {
   margin-block-start: var(--gap);
   border: 1px solid var(--line);

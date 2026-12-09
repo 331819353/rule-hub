@@ -439,3 +439,134 @@ func TestRepairConditionField(t *testing.T) {
 		t.Errorf("sample repair moved a matching code: got %s", got)
 	}
 }
+
+func TestStatementLocatorNarrowedBySiblingLocator(t *testing.T) {
+	// The trend table now carries the industry code on every row, and the
+	// first-loss statement is located by it: four rows per object. The
+	// profit statements of the same objects locate by ENTITY_NAME, which the
+	// trend table also has, so the platform narrows to the object's own row.
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	trend := sc.inputs["d2"]
+	trend.Columns = append(trend.Columns, engine.Column{Field: "PART_CODE", Type: "string"})
+	for _, r := range trend.Rows {
+		r["PART_CODE"] = "BU0102"
+	}
+	sc.inputs["d2"] = trend
+	for i, o := range cards[0].Statements[0].Objects {
+		o.Conditions = []engine.AssertionCondition{{Field: "PART_CODE", Op: "eq", Value: "BU0102"}}
+		cards[0].Statements[0].Objects[i] = o
+	}
+	report := &topicConclusionReport{Title: "制冷快报", Sections: []topicConclusionBlock{{Heading: "海外产品组", Layout: "bullets", Items: lossConclusion()}}}
+	results, failures, warnings := checkConclusionStatements(cards, sc, report)
+	if len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+	}
+	// CANDY's first loss was judged from its own trend row.
+	judged := false
+	for _, r := range results["L1"] {
+		if r.ID == "s1" && r.Object == "CANDY" && r.Status == assertionPassed {
+			judged = true
+		}
+	}
+	if !judged {
+		t.Fatalf("first-loss statement not judged: %+v", results["L1"])
+	}
+}
+
+func TestStatementOrderSkipsSummarySentences(t *testing.T) {
+	// A closing summary that names several objects does not count as an
+	// object row out of order.
+	items := append(lossConclusion(), "整体看，海尔海外与 GEA 亏损额均超目标，CANDY 首次转亏")
+	if failures, _ := runLossCheck(t, items, map[string]string{"产业名称": "制冷"}); len(failures) > 0 {
+		t.Fatalf("failures = %v", failures)
+	}
+	// A real object row out of order still fails, naming the sentence.
+	items = append(lossConclusion()[1:], lossConclusion()[0])
+	failures, _ := runLossCheck(t, items, map[string]string{"产业名称": "制冷"})
+	if !strings.Contains(failures["s8"], "排在") || !strings.Contains(failures["s8"], "海尔海外：收入") {
+		t.Fatalf("failures = %v", failures)
+	}
+}
+
+func TestStatementCheckRejectsRuleInternalWording(t *testing.T) {
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	for _, extra := range []string{
+		"国内当期利润为正，不输出亏损文案。",
+		"海尔海外收入完成率95.2%，均在80%~100%区间，不输出完成率文案。",
+		"CANDY利润完成率为-327%，按亏损判定口径输出归因文案。",
+		"GEA利润完成率90.62%，处于区间内不作提示。",
+	} {
+		report := &topicConclusionReport{Title: "制冷快报", Sections: []topicConclusionBlock{
+			{Heading: "海外产品组", Layout: "bullets", Items: lossConclusion()},
+			{Heading: "说明", Layout: "bullets", Items: []string{extra}},
+		}}
+		_, failures, _ := checkConclusionStatements(cards, sc, report)
+		if len(failures) != 1 || failures[0].Code != ruleWordingCode {
+			t.Errorf("%q: failures = %+v", extra, failures)
+		}
+	}
+	// Ordinary prose with 「输出」 is fine.
+	report := &topicConclusionReport{Title: "制冷快报", Sections: []topicConclusionBlock{
+		{Heading: "海外产品组", Layout: "bullets", Items: lossConclusion()},
+		{Heading: "说明", Layout: "bullets", Items: []string{"制冷产品产量输出稳定，出口订单增加。"}},
+	}}
+	if _, failures, _ := checkConclusionStatements(cards, sc, report); len(failures) > 0 {
+		t.Fatalf("plain prose rejected: %+v", failures)
+	}
+}
+
+func TestPolishedPerObjectStatementsAreMerged(t *testing.T) {
+	// The polisher wrote each completion-rate branch once per object; five
+	// objects × three branches is 15 statements, plus order. Merged, the
+	// three branches cover all five objects and CANDY is not cut off.
+	objects := []string{"海尔海外", "GEA", "FPA", "CANDY", "Kwikot"}
+	var statements []engine.StatementAssertion
+	for _, name := range objects {
+		obj := engine.StatementObject{Name: name, Conditions: []engine.AssertionCondition{{Field: "ENTITY_NAME", Op: "eq", Value: name}}}
+		statements = append(statements,
+			engine.StatementAssertion{Kind: "statement", DatasetID: "d1", Description: name + "利润完成率≤80%", Objects: []engine.StatementObject{obj},
+				When: "{WCL} <= 80", Group: name + "利润完成率", Priority: 1, Keywords: []string{name + "利润完成率仅"},
+				Values: []engine.StatementValue{{Label: name + "利润完成率", Expr: "{WCL}", Unit: "%"}}},
+			engine.StatementAssertion{Kind: "statement", DatasetID: "d1", Description: name + "利润完成率≥100%", Objects: []engine.StatementObject{obj},
+				When: "{WCL} >= 100", Group: name + "利润完成率", Priority: 2, Keywords: []string{"利润当月完成目标"}},
+			engine.StatementAssertion{Kind: "statement", DatasetID: "d1", Description: name + "利润完成率在区间内不输出", Objects: []engine.StatementObject{obj},
+				When: "{WCL} > 80 and {WCL} < 100", Group: name + "利润完成率", Priority: 3, Expect: "absent", Keywords: []string{"利润完成率仅", "利润当月完成目标"}})
+	}
+	statements = append(statements, engine.StatementAssertion{Kind: "order", DatasetID: "d1", Description: "顺序"})
+	merged := engine.MergeObjectStatements(statements)
+	if len(merged) != 4 {
+		t.Fatalf("merged into %d statements: %+v", len(merged), merged)
+	}
+	first := merged[0]
+	if len(first.Objects) != 5 || first.Group != "利润完成率" || first.Description != "利润完成率≤80%" || first.Values[0].Label != "利润完成率" ||
+		strings.Join(first.Keywords, ",") != "利润完成率仅" {
+		t.Fatalf("first = %+v", first)
+	}
+	// A branch that differs (another threshold) is not merged.
+	statements[3].When = "{WCL} <= 70"
+	if got := engine.MergeObjectStatements(statements); len(got) != 5 {
+		t.Fatalf("different branches merged: %d", len(got))
+	}
+}
+
+func TestStatementAboutRosterAbsentObjectIsNotWarned(t *testing.T) {
+	// Kwikot is on the order roster but has no 制冷 row: a statement only
+	// about it has nothing to check and is not reported as a bad locator.
+	sc, cards := lossScope(map[string]string{"产业名称": "制冷"})
+	kwikot := lossObjects()[4]
+	only := engine.StatementAssertion{ID: "s20", Kind: "statement", DatasetID: "d1", Description: "Kwikot 行（仅热水器）", Objects: []engine.StatementObject{kwikot}, Keywords: []string{"收入"}}
+	only.Normalize()
+	cards[0].Statements = append(cards[0].Statements, only)
+	report := &topicConclusionReport{Title: "制冷快报", Sections: []topicConclusionBlock{{Heading: "海外产品组", Layout: "bullets", Items: lossConclusion()}}}
+	if _, failures, warnings := checkConclusionStatements(cards, sc, report); len(failures)+len(warnings) > 0 {
+		t.Fatalf("failures=%+v warnings=%+v", failures, warnings)
+	}
+	// A wrong locator for an object the roster does find is still reported.
+	wrong := only
+	wrong.ID = "s21"
+	wrong.Objects = []engine.StatementObject{{Name: "GEA", Conditions: []engine.AssertionCondition{{Field: "ENTITY_NAME", Op: "eq", Value: "GEA制冷"}}}}
+	cards[0].Statements = append(cards[0].Statements, wrong)
+	if _, _, warnings := checkConclusionStatements(cards, sc, report); len(warnings) != 1 || warnings[0].Assertion != "s21" {
+		t.Fatalf("warnings = %+v", warnings)
+	}
+}

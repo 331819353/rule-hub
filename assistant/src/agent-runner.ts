@@ -23,6 +23,12 @@ const repairTurnsPerRejection = 6
 /** Upper bound on the extra repair turns, whatever the number of rejections. */
 const maxRepairTurns = 18
 
+/**
+ * Turns before the turn limit at which a recompute run that has not finished
+ * is told to save what it has and submit, so the results it proved are kept.
+ */
+const recomputeWrapUpTurns = 4
+
 const defaultMaxSubmissions = 5
 const defaultMaxModelRetries = 2
 const defaultModelInactivityTimeoutMs = 25_000
@@ -102,16 +108,22 @@ export type AgentRunOptions = {
 const skillLabels: Record<SkillName, string> = {
   'rule-configuration': '规则配置分析',
   'analysis-topic': '分析主题综合',
+  recompute: '独立重算核对',
+  arbitration: '争议仲裁',
 }
 
 const expectedSubmitTools: Record<SkillName, string> = {
   'rule-configuration': 'submit_unit_conclusion',
   'analysis-topic': 'submit_topic_conclusion',
+  recompute: 'submit_recomputation',
+  arbitration: 'submit_verdicts',
 }
 
 const expectedContextTools: Record<SkillName, string> = {
   'rule-configuration': 'get_unit_context',
   'analysis-topic': 'get_topic_context',
+  recompute: 'get_recompute_context',
+  arbitration: 'get_arbitration_context',
 }
 
 const knownToolLabels: Record<string, string> = {
@@ -128,6 +140,12 @@ const knownToolLabels: Record<string, string> = {
   get_unit_conclusions: '获取分析单元结论',
   get_unit_conclusion_detail: '读取单元结论详情',
   submit_topic_conclusion: '提交主题结论',
+  get_recompute_context: '读取独立重算任务',
+  run_sql: '执行只读 SQL',
+  record_recomputation: '保存重算结果',
+  get_arbitration_context: '读取仲裁任务',
+  submit_verdicts: '提交仲裁裁定',
+  submit_recomputation: '提交重算结果',
 }
 
 const activityBytes = 1800
@@ -715,7 +733,23 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
   const designName = skill === 'analysis-topic' ? 'topicDesign' : 'designMarkdown'
   const evidenceSource = skill === 'analysis-topic' ? '各单元结论与证据' : 'process_dataset 加工结果与 query_dataset 查到的数据'
   const structureConstraint = `\n- 当 defaultDesign=false 时，${designName} 是作者给你的分析指引：说明要分析什么、关注哪些指标与维度、按什么口径与阈值判断。请先理解其意图，再依据${evidenceSource}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n- 板块的数量、标题与版式按分析结果自行组织；仅当上下文返回 expectedSections（作者明确声明的展示标题）时，需包含这些板块并保持顺序，sectionRequirements 只用于理解各板块要回答什么。\n- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。`
-  const systemPrompt = `${loadedInstructions}
+  // The recompute skill derives figures with SQL and writes no conclusion, so
+  // it gets its own run constraints instead of the conclusion-writing ones.
+  const recomputeConstraints = `${loadedInstructions}
+
+运行约束：
+- 只通过当前挂载的 MCP 工具工作：先调用 ${contextToolName}，用少量 run_sql 弄清数据结构，然后把每个编号的 SQL 直接写进 record_recomputation 分批保存（每批 10–15 个，平台会执行并返回取值，不必先用 run_sql 试算同一条 SQL），全部保存后调用 ${submitToolName} 结束。
+- 轮数有限：尽早开始保存，算出一批就保存一批；已保存的结果在任何情况下都会被采用。
+- 数字只能来自 SQL 的执行结果，不要心算、估算或手写数字；平台会重新执行你提交的 SQL 取值。
+- 若 ${submitToolName} 返回错误，只需按反馈补交缺少或出错的编号，不要仅用纯文本结束。${feedbackSuffix}`
+  // The arbitration skill judges disputed figures and writes no conclusion.
+  const arbitrationConstraints = `${loadedInstructions}
+
+运行约束：
+- 只通过当前挂载的 MCP 工具工作：先调用 ${contextToolName}，用 run_sql 在原始数据上核对双方口径，最后调用 ${submitToolName} 一次性提交全部编号的裁定。
+- 只依据规则原文、设计思路、参数与原始数据裁定；裁定结论方正确时必须附上得出该数字的 SQL。
+- 若 ${submitToolName} 返回错误，请按反馈修正后重新提交全部编号，不要仅用纯文本结束。${feedbackSuffix}`
+  const systemPrompt = skill === 'recompute' ? recomputeConstraints : skill === 'arbitration' ? arbitrationConstraints : `${loadedInstructions}
 
 运行约束：
 - 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 ${submitToolName} 提交，提交即交付。
@@ -796,9 +830,20 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         return { action: 'end' }
       }
       // Each rejection by a platform gate buys repair turns, bounded overall.
-      if (turns >= maxTurns + Math.min(rejected * repairTurnsPerRejection, maxRepairTurns)) {
+      const turnLimit = maxTurns + Math.min(rejected * repairTurnsPerRejection, maxRepairTurns)
+      if (turns >= turnLimit) {
         failure = 'turn_limit'
         return { action: 'end' }
+      }
+      // A recompute run close to its limit saves what it has and finishes;
+      // whatever it recorded is kept even if it then runs out.
+      if (skill === 'recompute' && turns === turnLimit - recomputeWrapUpTurns) {
+        log(`剩余 ${recomputeWrapUpTurns} 轮，提示保存已算出的结果并结束。`, undefined, 'executing')
+        agent.steer({
+          role: 'user',
+          content: `只剩 ${recomputeWrapUpTurns} 轮：请立即停止探查，用 record_recomputation 保存所有已能写出 SQL 的编号，其余编号填写 unresolved 说明原因，然后调用 ${submitToolName} 结束。`,
+          timestamp: Date.now(),
+        })
       }
       if (!toolResults.length || message.stopReason === 'length') {
         // Record why the turn produced no tool result, so a run that stalls
@@ -858,7 +903,11 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
     mode: task.mode ?? 'preview',
     notes: Array.isArray(task.notes) ? task.notes : [],
   }
-  const initialPrompt = skill === 'analysis-topic'
+  const initialPrompt = skill === 'arbitration'
+    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 ${submitToolName} 为每个编号提交裁定。\n任务信息：${JSON.stringify(taskPayload)}`
+    : skill === 'recompute'
+    ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取规则、设计思路、原始数据表与待重算的数字，按规则口径独立推导每个被遮盖的数字：用少量 run_sql 弄清数据结构后，把得出各编号的 SQL 用 record_recomputation 分批保存，全部保存后调用 ${submitToolName} 结束。\n任务信息：${JSON.stringify(taskPayload)}`
+    : skill === 'analysis-topic'
     ? `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，围绕该意图做跨单元综合，并通过 ${submitToolName} 提交结论。\n任务信息：${JSON.stringify(taskPayload)}`
     : `请执行本次「${skillLabels[skill]}」任务：先调用 ${contextToolName} 读取上下文与 designMarkdown，按作者的分析意图通过工具查数，再依据查数结果撰写结论并通过 ${submitToolName} 提交。\n任务信息：${JSON.stringify(taskPayload)}`
 

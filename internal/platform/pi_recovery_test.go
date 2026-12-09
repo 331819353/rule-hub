@@ -53,6 +53,8 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 			}))
 			defer pi.Close()
 			s := &Server{}
+			// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
+			_ = s.ConfigureRecompute(recomputeOff)
 			if err := s.ConfigurePiAgent(pi.URL, "test-token"); err != nil {
 				t.Fatal(err)
 			}

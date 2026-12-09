@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const ALLOWED_SKILLS = ['rule-configuration', 'analysis-topic'] as const
+export const ALLOWED_SKILLS = ['rule-configuration', 'analysis-topic', 'recompute', 'arbitration'] as const
 export type SkillName = (typeof ALLOWED_SKILLS)[number]
 
 export type LoadedSkill = {

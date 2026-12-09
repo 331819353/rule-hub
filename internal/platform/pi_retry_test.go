@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,5 +104,42 @@ func TestPiBudgetOverrideExtendsAttempt(t *testing.T) {
 	req := unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}
 	if err := client.runSkill(ctx, req, &result); err != nil || !result.OK || calls.Load() != 1 {
 		t.Fatalf("result %+v, error %v, calls %d", result, err, calls.Load())
+	}
+}
+
+// TestPiAttemptBudget: a unit-level run's first attempt gets the longer
+// budget, its retry the standard one; topic-level runs are unchanged.
+func TestPiAttemptBudget(t *testing.T) {
+	if got := piAttemptBudget("rule-configuration", 1); got != piFirstAttemptBudget {
+		t.Fatalf("first attempt = %s", got)
+	}
+	if got := piAttemptBudget("rule-configuration", 2); got != piTopicReportBudget {
+		t.Fatalf("retry = %s", got)
+	}
+	if got := piAttemptBudget(mcpAnalysisDomain, 1); got != piAnalysisTopicBudget {
+		t.Fatalf("topic first attempt = %s", got)
+	}
+	if unitAnalysisBudget < piFirstAttemptBudget+piTopicReportBudget {
+		t.Fatalf("preview budget %s cannot hold both attempts", unitAnalysisBudget)
+	}
+}
+
+// TestPiBudgetHeaderSent: each attempt tells Pi its budget, short of the
+// platform's own deadline by the margin.
+func TestPiBudgetHeaderSent(t *testing.T) {
+	got := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get(piBudgetHeader)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	client := &piAgentClient{endpoint: server.URL, token: "t", http: *server.Client()}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var out body
+	_ = client.runOnce(ctx, "", "", []byte(`{}`), &out, nil, nil)
+	ms, err := strconv.Atoi(<-got)
+	if err != nil || ms > 55_000 || ms < 50_000 {
+		t.Fatalf("budget header = %d (%v), want about 55000", ms, err)
 	}
 }

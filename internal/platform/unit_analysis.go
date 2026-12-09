@@ -15,7 +15,7 @@ import (
 
 // unitAnalysisBudget bounds one rule-configuration conclusion preview: reading
 // the scoped datasets, then running the unified Pi Agent via rule-configuration MCP.
-const unitAnalysisBudget = 2*piTopicReportBudget + 30*time.Second
+const unitAnalysisBudget = piFirstAttemptBudget + piTopicReportBudget + 30*time.Second
 
 // datasetOrdinal reads the number of a dataset id such as d2.
 func datasetOrdinal(id string) int {
@@ -88,6 +88,17 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	}
 	handler := newRuleConfigMCPHandler(job)
 	handler.numberMode = s.numberCheckMode()
+	// Independent recompute: the gate in submit_unit_conclusion starts a
+	// separate recompute agent session on the raw data (see recompute.go).
+	handler.recomputeMode = s.recomputeMode()
+	if handler.recomputeMode != recomputeOff {
+		handler.recomputeRun = func(ctx context.Context, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
+			return s.runRecompute(ctx, job.meta, task, budget)
+		}
+		handler.arbitrationRun = func(ctx context.Context, task *arbitrationTask, budget time.Duration) (map[string]arbitrationVerdict, error) {
+			return s.runArbitration(ctx, job.meta, task, budget)
+		}
+	}
 
 	// runStage executes one agent session against a stage handler with its
 	// own scoped token. label names the stage in activity messages; notes go
@@ -95,6 +106,20 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	runStage := func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
 		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, mcpDefaultTokenTTL)
 		defer cleanup()
+		// The first attempt's budget bounds the stage; the recompute gate keeps
+		// its own run inside it.
+		stageBudget := piAttemptBudget(mcpRuleConfigDomain, 1)
+		if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
+			stageBudget = override
+		} else if stage.stage != unitStageGroup && stage.recomputeRun != nil &&
+			stage.recomputeMode != "" && stage.recomputeMode != recomputeOff {
+			// The recompute gate runs inside this stage's submissions, so each
+			// attempt gets its allowance on top; it reaches both the Go attempt
+			// timeout and Pi's run budget.
+			stageBudget += recomputeStageAllowance
+			ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, recomputeStageAllowance)
+		}
+		stage.stageDeadline = time.Now().Add(stageBudget)
 		if label != "" {
 			name, _ := ctx.Value(piDatasetLabelKey{}).(string)
 			ctx = context.WithValue(ctx, piDatasetLabelKey{}, strings.TrimSpace(name+" · "+label))

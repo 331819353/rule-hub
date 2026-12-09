@@ -216,6 +216,8 @@ func TestUnitAnalysisAlwaysGeneratesFreshConclusion(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(accepted["conclusion"])
 	}))
 	defer piServer.Close()
+	// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
+	_ = s.ConfigureRecompute(recomputeOff)
 	if err := s.ConfigurePiAgent(piServer.URL, "test"); err != nil {
 		t.Fatal(err)
 	}

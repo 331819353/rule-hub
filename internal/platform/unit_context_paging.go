@@ -103,14 +103,14 @@ func (h *ruleConfigMCPHandler) groupView(plan unitGroupPlan) *ruleConfigMCPHandl
 		focus[id] = true
 	}
 	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, numberMode: h.numberMode,
-		stage: unitStageGroup, group: plan.Group, focus: focus}
+		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageGroup, group: plan.Group, focus: focus}
 }
 
 // mergeView returns the handler of the merge stage, sharing this handler's
 // execution state.
 func (h *ruleConfigMCPHandler) mergeView() *ruleConfigMCPHandler {
 	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, numberMode: h.numberMode,
-		stage: unitStageMerge}
+		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageMerge}
 }
 
 // scopedCardRefs returns the logic cards this stage is responsible for: the

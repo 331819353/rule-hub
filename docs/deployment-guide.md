@@ -88,7 +88,7 @@ location / {
 2. **应用迁移与备份**：先备份平台库并记录当前构建标识，由单一迁移入口执行向后兼容的数据库迁移。
 3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
-5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
+5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。单元结论的独立重算由 `RULEHUB_RECOMPUTE` 控制：`enforce`（默认）在提交闸门内另起一个 Pi 会话（技能 `recompute`，MCP 端点 `/internal/v1/mcp/recompute`），只依据规则与原始数据用 SQL 重算结论数字，存在差异时退回修正至多 2 次后标记为未通过；`audit` 只记录；`off` 关闭。每个单元至多 2 次重算运行，每次不超过 150 秒且为主 Agent 修正预留 45 秒，时间不足时跳过并在结果中说明，因此开启后单元结论耗时会增加。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
 
 ## 观察、回退与恢复
 

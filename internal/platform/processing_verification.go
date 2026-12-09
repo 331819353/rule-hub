@@ -3,6 +3,7 @@ package platform
 import (
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,7 +33,26 @@ const (
 	verificationMaxIssues    = 40
 	derivedNullWarningRatio  = 0.5
 	processingGateMaxRejects = 2
+	// processingGateProgressRejects bounds the extra rejections granted while
+	// each resubmission still fixes something (fewer failures than the last
+	// rejected one): an agent that is converging gets to finish the job.
+	processingGateProgressRejects = 4
 )
+
+// allowGateRejection decides whether a failed submission is sent back:
+// always within processingGateMaxRejects, and beyond that up to
+// processingGateProgressRejects while the failure count keeps falling.
+// rejections and last are the counts so far and the previous rejected
+// submission's failure count (0 before any).
+func allowGateRejection(rejections, last, failures int) bool {
+	switch {
+	case rejections < processingGateMaxRejects:
+		return true
+	case rejections < processingGateProgressRejects:
+		return failures < last
+	}
+	return false
+}
 
 // verificationReport is the outcome of checking a unit's processing against
 // its logic rules: unified checks plus every rule assertion.
@@ -144,6 +164,10 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 			case !slices.Contains(card.Datasets, p.Source):
 				report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
 			}
+		}
+		// Rule-independent invariants (processing_invariants.go).
+		if src, ok := byID[p.Source]; ok {
+			checkProcessingInvariants(p, src, &report)
 		}
 		// Unified warnings: derived fields that came out mostly empty.
 		for _, step := range p.Steps {
@@ -450,6 +474,50 @@ func (r verificationReport) gateFeedback() string {
 		}
 		b.WriteString("\n- ")
 		b.WriteString(f.Message)
+	}
+	// A per-object checklist: an object's problems are often spread over
+	// several rules, and fixing them together avoids another round.
+	if list := objectChecklist(r.Failures); list != "" {
+		b.WriteString("\n\n按对象汇总（请一次改全，修改后逐项自查再提交）：")
+		b.WriteString(list)
+	}
+	return b.String()
+}
+
+// objectChecklistPattern takes the object and the problem out of a
+// statement failure message (see checkConclusionStatements).
+var objectChecklistPattern = regexp.MustCompile(`（对象「([^」]+)」）未通过：(.+)$`)
+
+// objectChecklist groups statement failures by object, in first-seen order,
+// one line per object. It returns "" when fewer than two failures name an
+// object, since the list above already says it all.
+func objectChecklist(failures []verificationIssue) string {
+	var order []string
+	items := map[string][]string{}
+	n := 0
+	for _, f := range failures {
+		m := objectChecklistPattern.FindStringSubmatch(f.Message)
+		if m == nil {
+			continue
+		}
+		if _, ok := items[m[1]]; !ok {
+			order = append(order, m[1])
+		}
+		// Keep the problem itself; the closest-text hint is long and is
+		// already in the list above.
+		problem := m[2]
+		if i := strings.Index(problem, "（最接近的表述"); i > 0 {
+			problem = problem[:i]
+		}
+		items[m[1]] = append(items[m[1]], problem)
+		n++
+	}
+	if n < 2 {
+		return ""
+	}
+	var b strings.Builder
+	for _, o := range order {
+		fmt.Fprintf(&b, "\n- 「%s」：%s", o, strings.Join(items[o], "；"))
 	}
 	return b.String()
 }
