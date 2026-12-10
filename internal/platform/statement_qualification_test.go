@@ -249,3 +249,35 @@ func TestStatementQualificationFlagsBranchesWithTheSameCheck(t *testing.T) {
 		t.Fatalf("q %+v", q)
 	}
 }
+
+// TestDropUnconditionalAgainstReading checks the guard for a condition the
+// polisher could not express: a lone conditional present branch (or present
+// plus absent branches) in the reading removes a stand-alone unconditional
+// present statement; several conditional present branches without absent
+// ones, an unconditional reader branch, grouped and absent statements are
+// left alone.
+func TestDropUnconditionalAgainstReading(t *testing.T) {
+	sts := []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, Description: "升级客户输出升级文案", Expect: "present"},
+		{ID: "s2", Kind: engine.StatementKind, Description: "分组分支", Group: "g", Expect: "present"},
+		{ID: "s3", Kind: engine.StatementKind, Description: "不输出", Expect: "absent"},
+	}
+	upgrade := []statementBranchSpec{{When: "nth_last(1, {P}, {L}) > nth_last(2, {P}, {L})", Expect: "present"}}
+	kept, dropped := dropUnconditionalAgainstReading(sts, upgrade)
+	if len(kept) != 2 || len(dropped) != 1 || dropped[0] != "升级客户输出升级文案" {
+		t.Fatalf("kept=%+v dropped=%v", kept, dropped)
+	}
+	withAbsent := []statementBranchSpec{{When: "{x} > 1", Expect: "present"}, {When: "{x} > 2", Expect: "present"}, {When: "{x} <= 1", Expect: "absent"}}
+	if _, dropped := dropUnconditionalAgainstReading(sts, withAbsent); len(dropped) != 1 {
+		t.Fatalf("present+absent reading: dropped=%v", dropped)
+	}
+	for name, spec := range map[string][]statementBranchSpec{
+		"split cover":   {{When: "{x} >= 90", Expect: "present"}, {When: "{x} < 90", Expect: "present"}},
+		"unconditional": {{When: "", Expect: "present"}, {When: "{x} < 90", Expect: "present"}},
+		"absent only":   {{When: "{x} < 90", Expect: "absent"}},
+	} {
+		if kept, dropped := dropUnconditionalAgainstReading(sts, spec); len(dropped) != 0 || len(kept) != 3 {
+			t.Fatalf("%s: dropped=%v", name, dropped)
+		}
+	}
+}

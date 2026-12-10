@@ -193,3 +193,44 @@ func TestInvariantsCatchRatesInNewOperatorsImmediately(t *testing.T) {
 		t.Fatalf("ratio_of_sums flagged: %+v", inv)
 	}
 }
+
+// TestWindowRuns checks run_id / run_length on the energy scene's 东郊站
+// (capacity 100, heavy at >= 80%): runs 9–11 (3 hours) and 18–21 (4 hours).
+// The hour after a run (12, 22) is not part of it — the off-by-one a
+// cumsum-built segmentation made — and a filter plus aggregate gives each
+// run's length and its first and last hour.
+func TestWindowRuns(t *testing.T) {
+	loads := []int{40, 35, 32, 30, 30, 34, 45, 60, 72, 82, 85, 80, 70, 66, 64, 68, 74, 78, 81, 90, 88, 84, 60, 48}
+	in := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{
+		{Field: "STATION", Type: "string"}, {Field: "HOUR", Type: "integer"}, {Field: "LOAD", Type: "decimal"}, {Field: "CAP", Type: "decimal"},
+	}}
+	for _, h := range []int{23, 5, 12, 9, 22, 18, 0, 11, 21, 10, 20, 19, 1, 2, 3, 4, 6, 7, 8, 13, 14, 15, 16, 17} {
+		in.Rows = append(in.Rows, body{"STATION": "东郊站", "HOUR": json.Number(fmt.Sprint(h)), "LOAD": json.Number(fmt.Sprint(loads[h])), "CAP": json.Number("100")})
+	}
+	p := runSteps(t, in,
+		mcpProcessStep{Op: "derive", Field: "重载", Expr: "{LOAD} / {CAP} * 100 >= 80"},
+		mcpProcessStep{Op: "window", PartitionBy: []string{"STATION"}, OrderBy: []mcpDatasetOrder{{Field: "HOUR"}},
+			Windows: []mcpWindowFunc{{Alias: "段号", Fn: "run_id", Field: "重载"}, {Alias: "段长", Fn: "run_length", Field: "重载"}}},
+	)
+	for hour, want := range map[string][2]string{"9": {"1", "3"}, "11": {"1", "3"}, "12": {"", ""}, "18": {"2", "4"}, "21": {"2", "4"}, "22": {"", ""}} {
+		at := body{"STATION": "东郊站", "HOUR": hour}
+		if got := [2]string{cell(t, p, at, "段号"), cell(t, p, at, "段长")}; got != want {
+			t.Errorf("hour %s: run %v, want %v", hour, got, want)
+		}
+	}
+	runs := runSteps(t, in,
+		mcpProcessStep{Op: "derive", Field: "重载", Expr: "{LOAD} / {CAP} * 100 >= 80"},
+		mcpProcessStep{Op: "window", PartitionBy: []string{"STATION"}, OrderBy: []mcpDatasetOrder{{Field: "HOUR"}},
+			Windows: []mcpWindowFunc{{Alias: "段号", Fn: "run_id", Field: "重载"}}},
+		mcpProcessStep{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "段号", Op: "is_not_null"}}},
+		mcpProcessStep{Op: "aggregate", GroupBy: []string{"STATION", "段号"}, Metrics: []mcpDatasetMetric{
+			{Op: "count", Alias: "小时数"}, {Op: "min", Field: "HOUR", Alias: "起"}, {Op: "max", Field: "HOUR", Alias: "止"}}},
+	)
+	if got := [3]string{cell(t, runs, body{"段号": "2"}, "小时数"), cell(t, runs, body{"段号": "2"}, "起"), cell(t, runs, body{"段号": "2"}, "止")}; got != [3]string{"4", "18", "21"} {
+		t.Fatalf("second run %v", got)
+	}
+	if _, err := executeMCPProcess("p1", in, mcpProcessDatasetArgs{Steps: []mcpProcessStep{
+		{Op: "window", Windows: []mcpWindowFunc{{Alias: "n", Fn: "run_id", Field: "LOAD"}}}}}); err == nil {
+		t.Fatal("run_id without orderBy accepted")
+	}
+}

@@ -63,7 +63,7 @@ const statementAuthorSystemPrompt = `你是规则判定逻辑的独立阅读者�
 - 同一 group 内的分支互斥，按 priority 从小到大取第一个 when 成立的分支；when 留空表示兜底（只能放在该组 priority 最大的位置）。
 - 规则写明「否则不输出」或只写了命中时才输出时，补一条 expect=absent 的分支覆盖其余情况，使每组覆盖所有情况。
 - 可同时成立、分别判断的条件放在不同 group。
-- 表达式中用 {字段} 引用字段（字段字典中的 field 原值），{param:参数编码} 引用参数，{ctx:名称} 只能引用输入 statementContext 中列出的名称（能由字段计算的指标直接写计算式，不要写成 ctx）；字段只写字段名本身，不要加数据集前缀；支持 + - * / ( )、abs、round、min、max、pct(a,b)、growth(a,b)、range_min/range_max、比较 > >= < <= == != 与 and/or/not，字段与带引号的文本只能用 == / != 比较；按对象汇总可用 sum(x)、avg(x)、count()、median(x)、all_sum/all_avg/all_median/all_min/all_max(x) 与 all_count()（整个数据集的汇总，用于与整体比较）、nth_last(k, {排序字段}, x)（按排序字段倒数第 k 行的 x，1 为最后一行，用于按期间先后判断）；两个时间字段可直接比较先后。字段一律写成 {字段}，不要写不带花括号的名称。
+- 表达式中用 {字段} 引用字段（字段字典中的 field 原值），{param:参数编码} 引用参数，{ctx:名称} 只能引用输入 statementContext 中列出的名称（能由字段计算的指标直接写计算式，不要写成 ctx）；字段只写字段名本身，不要加数据集前缀；支持 + - * / ( )、abs、round、min、max、pct(a,b)、growth(a,b)、range_min/range_max、比较 > >= < <= == != 与 and/or/not，字段与带引号的文本只能用 == / != 比较；按对象汇总可用 sum(x)、avg(x)、count()、median(x)、all_sum/all_avg/all_median/all_min/all_max(x) 与 all_count()（整个数据集的汇总，用于与整体比较）、nth_last(k, {排序字段}, x)（按排序字段倒数第 k 行的 x，1 为最后一行，用于按期间先后判断）、max_streak({排序字段}, 条件)（条件连续成立的最长行数，用于「连续 N 小时/期」）与 streak_start/streak_end({排序字段}, 条件)（该段首/末行的排序字段值）、rank_desc/rank_asc(值, {分区字段}, 参与条件)（对象在同分区参与对象中的名次，并列同名次）；跨期比较同一对象时用 {param:编码.prev_month}（上月）、{param:编码.prev_year}（去年同期）与 nth_last(1/2, {期间}, x)，文本等级用 if({字段} == "值", 3, …) 映射为数字后比较，不要把字段与文本直接比大小；两个时间字段可直接比较先后。字段一律写成 {字段}，不要写不带花括号的名称。
 - 阈值、比较方向（低于还是不高于、超过还是不低于）、并且还是或者，严格按规则文字。不要添加规则没有要求的数据质量条件（不为空、大于 0 等）。
 - 规则没有按条件区分输出（只规定格式或固定文案）时，branches 为空数组；不论条件、总是输出的内容（如先输出一个总体指标）不写成分支。`
 
@@ -197,6 +197,15 @@ func qualifyRuleStatements(ctx context.Context, result *engine.RuleOptimization,
 			nq.Card, nq.CardTitle, nq.Rounds, nq.Revised = c.ID, card.Title, round, true
 			q = nq
 		}
+		if q.Status == engine.QualificationUnavailable && len(spec) > 0 {
+			var dropped []string
+			if best, dropped = dropUnconditionalAgainstReading(best, spec); len(dropped) > 0 {
+				q.Note = strings.TrimSpace(q.Note + "；已去除没有判定条件的表述：" + strings.Join(dropped, "、"))
+				if len(result.ValidationNotes) < 20 {
+					result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf("规则「%s」的表述「%s」没有判定条件，会要求每个对象都写该表述，而独立阅读认为规则只在满足条件时输出；已去除，请确认规则表述后重新润色。", card.Title, strings.Join(dropped, "」「")), 600))
+				}
+			}
+		}
 		card.Statements = best
 		if q.Status == engine.QualificationDisputed && len(result.ValidationNotes) < 20 {
 			result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf("规则「%s」的表述判定存在两种理解（%s），暂按润色时的理解核对，请确认规则表述。", card.Title, strings.Join(q.Disagreements[:min(1, len(q.Disagreements))], "；")), 600))
@@ -204,6 +213,44 @@ func qualifyRuleStatements(ctx context.Context, result *engine.RuleOptimization,
 		records = append(records, q)
 	}
 	result.StatementQualification = records
+}
+
+// dropUnconditionalAgainstReading removes the stand-alone statements (no
+// group, no condition) that require every object to be mentioned, when the
+// independent reading — which could not be compiled, so no sampled
+// comparison ran — says the rule speaks only under a condition: all its
+// present branches have a when, and either there is a single one or the
+// reading also lists absent branches. Such a statement is a condition the
+// polisher could not express (「套餐升级的客户输出…」 written without when)
+// and would fail every object the condition excludes. A reading that splits
+// "every object" into several conditional present branches without absent
+// ones is left alone: their union may well cover every object. It returns
+// the statements kept and the descriptions of those dropped.
+func dropUnconditionalAgainstReading(sts []engine.StatementAssertion, spec []statementBranchSpec) ([]engine.StatementAssertion, []string) {
+	present, absent := 0, 0
+	for _, b := range spec {
+		switch {
+		case b.Expect == "absent":
+			absent++
+		case strings.TrimSpace(b.When) == "":
+			return sts, nil // the reading also says something unconditionally
+		default:
+			present++
+		}
+	}
+	if present == 0 || present > 1 && absent == 0 {
+		return sts, nil
+	}
+	kept := make([]engine.StatementAssertion, 0, len(sts))
+	var dropped []string
+	for _, st := range sts {
+		if st.Kind == engine.StatementKind && st.Group == "" && strings.TrimSpace(st.When) == "" && st.Expect != "absent" {
+			dropped = append(dropped, st.Description)
+			continue
+		}
+		kept = append(kept, st)
+	}
+	return kept, dropped
 }
 
 // stmtScore orders admission outcomes: disagreements weigh most, then gaps,

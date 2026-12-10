@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"rulehub/internal/engine"
 )
@@ -34,6 +35,40 @@ var paramRefPattern = regexp.MustCompile(`\{param:([^{}]+)\}`)
 // paramDatePattern recognizes date-like values whose year, month and day
 // can be addressed as {param:code.year}, {param:code.month}, {param:code.day}.
 var paramDatePattern = regexp.MustCompile(`^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?`)
+
+// paramShiftParts are the parts that shift a date-like parameter back by a
+// number of months, keeping its format: {param:month.prev_month} is the
+// month before (上月, 环比), {param:month.prev_year} the same period a year
+// earlier (去年同期, 同比). They let a rule compare periods without the
+// agent or a check doing text arithmetic on periods.
+var paramShiftParts = map[string]int{"prevmonth": 1, "prevyear": 12}
+
+// paramParts are every part a {param:code.part} reference may name.
+var paramParts = map[string]bool{"year": true, "month": true, "day": true, "prevmonth": true, "prevyear": true}
+
+// normalizeParamPart lowercases a part and drops '_' / '-', so prev_month,
+// prevMonth and prev-month name the same part.
+func normalizeParamPart(part string) string {
+	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(strings.TrimSpace(part)))
+}
+
+// shiftParamDate moves the date-like text v (matched by paramDatePattern as
+// m) back by months, keeping the widths of its year, month and day and
+// whatever follows the date; a day past the end of the target month is
+// clamped to its last day (2026-03-31 → 2026-02-28).
+func shiftParamDate(v string, m []string, months int) string {
+	y, _ := strconv.Atoi(m[1])
+	mo, _ := strconv.Atoi(m[2])
+	total := y*12 + (mo - 1) - months
+	y, mo = total/12, total%12+1
+	out := fmt.Sprintf("%04d-%0*d", y, len(m[2]), mo)
+	if m[3] != "" {
+		d, _ := strconv.Atoi(m[3])
+		last := time.Date(y, time.Month(mo)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		out += fmt.Sprintf("-%0*d", len(m[3]), min(d, last))
+	}
+	return out + v[len(m[0]):]
+}
 
 // resolveUnitParameters lists the parameters a unit configuration binds
 // (unifiedParameterBindings, including context-only bindings without
@@ -93,9 +128,12 @@ func paramValue(params []unitParameter, ref string) (any, error) {
 	if m == nil {
 		return nil, fmt.Errorf("parameter %q = %v is not a date; .%s is not available", code, v, part)
 	}
+	if months, ok := paramShiftParts[normalizeParamPart(part)]; ok {
+		return shiftParamDate(fmt.Sprint(v), m, months), nil
+	}
 	idx := map[string]int{"year": 1, "month": 2, "day": 3}[strings.ToLower(part)]
 	if idx == 0 || m[idx] == "" {
-		return nil, fmt.Errorf("parameter %q has no part %q (use year, month or day)", code, part)
+		return nil, fmt.Errorf("parameter %q has no part %q (use year, month, day, prev_month or prev_year)", code, part)
 	}
 	n, _ := strconv.Atoi(m[idx])
 	return json.Number(strconv.Itoa(n)), nil

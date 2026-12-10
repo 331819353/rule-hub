@@ -588,3 +588,32 @@ test('runUnifiedAgent marks only the last possible submission as final, overridi
   assert.deepEqual(result, { title: 'ok' })
   assert.deepEqual(flags, [false, false, true])
 })
+
+test('runUnifiedAgent tells a run that has not submitted to submit before its turn limit', async t => {
+  const tools = [
+    { name: 'get_topic_context', description: 'Context', inputSchema: { type: 'object', properties: {} } },
+    { name: 'query_dataset', description: 'Query', inputSchema: { type: 'object', properties: {} } },
+    { name: 'submit_topic_conclusion', description: 'Submit', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+  ]
+  const mcpUrl = await startMockMcp(t, {
+    tools,
+    onCall: name => name === 'submit_topic_conclusion'
+      ? { content: [{ type: 'text', text: '{}' }], structuredContent: { accepted: true, conclusion: { title: 'ok' } } }
+      : { content: [{ type: 'text', text: '{"rows":[]}' }] },
+  })
+  // The model keeps querying until it is told to submit, then submits.
+  let told = false
+  const streamFn = (model, context, options) => {
+    told ||= context.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('只剩 4 轮且尚未提交'))
+    const call = told
+      ? { type: 'toolCall', id: `s${context.messages.length}`, name: 'submit_topic_conclusion', arguments: { title: 'x' } }
+      : { type: 'toolCall', id: `q${context.messages.length}`, name: 'query_dataset', arguments: {} }
+    return streamFromMessage(makeAssistantMessage([call]))(model, context, options)
+  }
+  const result = await runUnifiedAgent({
+    skill: 'analysis-topic', mcpUrl, executionToken: 'tok', model: testModel, maxTurns: 8,
+    signal: AbortSignal.timeout(10_000), streamFn,
+  })
+  assert.equal(told, true)
+  assert.deepEqual(result, { title: 'ok' })
+})

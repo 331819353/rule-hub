@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -959,5 +960,227 @@ func TestStatementAbsentCheckStopsAtTheObjectsSentence(t *testing.T) {
 		"钣金线产量达成率101.00%。钣金线产量未达成。"))
 	if len(failures) != 1 {
 		t.Fatalf("failures=%+v", failures)
+	}
+}
+
+// TestStatementMaxStreak checks the longest-run aggregates on the energy
+// scene's 西城站 loads (capacity 120, heavy at >= 80%): two 3-hour runs,
+// 10–12 and 14–16, so the earliest wins; rows arrive out of hour order.
+func TestStatementMaxStreak(t *testing.T) {
+	resolve := func(n string) (string, bool) { return n, true }
+	loads := map[int]int{9: 92, 10: 96, 11: 100, 12: 97, 13: 90, 14: 98, 15: 99, 16: 100, 17: 94}
+	var rows []body
+	for _, h := range []int{16, 9, 12, 14, 10, 17, 13, 11, 15} {
+		rows = append(rows, body{"H": json.Number(strconv.Itoa(h)), "L": json.Number(strconv.Itoa(loads[h])), "C": json.Number("120")})
+	}
+	cond := "{L} / {C} * 100 >= 80"
+	for expr, want := range map[string]string{
+		"max_streak({H}, " + cond + ")":   "3",
+		"streak_start({H}, " + cond + ")": "10",
+		"streak_end({H}, " + cond + ")":   "12",
+	} {
+		node, _, err := compileStatementExpr(expr, resolve)
+		if err != nil {
+			t.Fatal(expr, err)
+		}
+		if v, ok := node.eval(groupedRow(rows)); !ok || v.RatString() != want {
+			t.Fatalf("%s = %v %v, want %s", expr, v, ok, want)
+		}
+	}
+	// No qualifying row: the length is 0 and the start is empty.
+	none := "{L} > 1000"
+	if n, _, _ := compileStatementExpr("max_streak({H}, "+none+") == 0", resolve); !mcpExprHolds(n.eval(groupedRow(rows))) {
+		t.Fatal("no run must have length 0")
+	}
+	if n, _, _ := compileStatementExpr("streak_start({H}, "+none+") >= 0", resolve); mcpExprHolds(n.eval(groupedRow(rows))) {
+		t.Fatal("no run must have an empty start")
+	}
+	for _, bad := range []string{"max_streak(" + cond + ")", "max_streak({H})"} {
+		if _, _, err := compileStatementExpr(bad, resolve); err == nil {
+			t.Fatalf("%s must not compile", bad)
+		}
+	}
+}
+
+// classScope is the education scene's 一班: three subject rows per student,
+// 杨帆 absent from English; totals 张伟 275, 刘洋 275, 王芳 255, 黄敏 255,
+// 李娜 200, 陈静 183, 赵磊 176. Top three with shared ranks (1, 1, 3, 3),
+// students with a missing subject excluded, is 张伟 刘洋 王芳 黄敏.
+func classScope() (*statementScope, []logicCardRef) {
+	scores := []struct {
+		name string
+		s    [3]any
+	}{
+		{"张伟", [3]any{92, 95, 88}}, {"王芳", [3]any{85, 90, 80}}, {"李娜", [3]any{78, 40, 82}}, {"刘洋", [3]any{88, 92, 95}},
+		{"陈静", [3]any{60, 58, 65}}, {"杨帆", [3]any{72, 85, nil}}, {"赵磊", [3]any{55, 62, 59}}, {"黄敏", [3]any{90, 84, 81}},
+	}
+	in := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{
+		{Field: "CLASSNAME", Type: "string"}, {Field: "STUDENTNAME", Type: "string"}, {Field: "SUBJECT", Type: "string"}, {Field: "SCORE", Type: "decimal"},
+	}}
+	for _, st := range scores {
+		for i, subj := range []string{"语文", "数学", "英语"} {
+			in.Rows = append(in.Rows, body{"CLASSNAME": "一班", "STUDENTNAME": st.name, "SUBJECT": subj, "SCORE": st.s[i]})
+		}
+	}
+	sc := &statementScope{inputs: map[string]conclusionDatasetInput{"d1": in}}
+	obj := []engine.StatementObject{{Name: "{STUDENTNAME}", Conditions: []engine.AssertionCondition{{Field: "CLASSNAME", Op: "eq", Value: "一班"}}}}
+	rank := "rank_desc(sum({SCORE}), {CLASSNAME}, count({SCORE}) == 3)"
+	statements := []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, DatasetID: "d1", Description: "前三名（并列同名次）列出", Objects: obj,
+			When: rank + " <= 3", Group: "前三", Priority: 1, Expect: "present", Keywords: []string{"前三名"}},
+		{ID: "s2", Kind: engine.StatementKind, DatasetID: "d1", Description: "其余不列入前三", Objects: obj,
+			When: rank + " > 3", Group: "前三", Priority: 2, Expect: "absent", Keywords: []string{"前三名"}},
+	}
+	return sc, []logicCardRef{{ID: "L3", Datasets: []string{"d1"}, Statements: statements, StatementSource: "polish"}}
+}
+
+// TestStatementRankSharesTiesAmongObjects checks rank_desc end to end: the
+// row_number reading that drops 黄敏 (tied third) fails, listing a student
+// outside the top three fails, the competition-rank list passes, and 杨帆
+// (a missing subject) takes no part either way.
+func TestStatementRankSharesTiesAmongObjects(t *testing.T) {
+	sc, cards := classScope()
+	report := func(line string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "各班总分前三名", Layout: "bullets", Items: []string{line}}}}
+	}
+	_, failures, warnings := checkConclusionStatements(cards, sc, report("一班前三名：张伟（275分）、刘洋（275分）、王芳（255分）、黄敏（255分）。"))
+	if len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("correct list: failures=%+v warnings=%+v", failures, warnings)
+	}
+	_, failures, _ = checkConclusionStatements(cards, sc, report("一班前三名：刘洋（275分）、张伟（275分）、王芳（255分）。"))
+	if len(failures) != 1 || !strings.Contains(failures[0].Message, "黄敏") {
+		t.Fatalf("dropped tie: failures=%+v", failures)
+	}
+	_, failures, _ = checkConclusionStatements(cards, sc, report("一班前三名：张伟、刘洋、王芳、黄敏、李娜。"))
+	if len(failures) != 1 || !strings.Contains(failures[0].Message, "李娜") {
+		t.Fatalf("extra student: failures=%+v", failures)
+	}
+	// Expression level: ranks and the excluded student.
+	resolve := func(n string) (string, bool) { return n, true }
+	node, _, err := compileStatementExpr("rank_desc(sum({SCORE}), {CLASSNAME}, count({SCORE}) == 3)", resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := sc.inputs["d1"]
+	byName := map[string][]body{}
+	var order []string
+	for _, r := range in.Rows {
+		n := r["STUDENTNAME"].(string)
+		if byName[n] == nil {
+			order = append(order, n)
+		}
+		byName[n] = append(byName[n], r)
+	}
+	var peers [][]body
+	for _, n := range order {
+		peers = append(peers, byName[n])
+	}
+	for name, want := range map[string]string{"张伟": "1", "刘洋": "1", "王芳": "3", "黄敏": "3", "李娜": "5", "赵磊": "7"} {
+		if v, ok := node.eval(withPeers(groupedRow(byName[name]), peers)); !ok || v.RatString() != want {
+			t.Fatalf("%s rank %v %v, want %s", name, v, ok, want)
+		}
+	}
+	if _, ok := node.eval(withPeers(groupedRow(byName["杨帆"]), peers)); ok {
+		t.Fatal("a student with a missing subject has no rank")
+	}
+	for _, bad := range []string{"rank_desc()", "rank_desc(sum({SCORE}), {CLASSNAME}, 1, 2)", "sum(rank_desc({SCORE}))"} {
+		if _, _, err := compileStatementExpr(bad, resolve); err == nil {
+			t.Fatalf("%s must not compile", bad)
+		}
+	}
+}
+
+// TestStatementListLeadIn checks the list lead-in: an object listed under
+// 「产量未达成的产线：」 is described by it (钣金线 listed there fails), but a
+// colon closed off by a semicolon or a lead-in naming another object hands
+// nothing on.
+func TestStatementListLeadIn(t *testing.T) {
+	sc, cards := lineScope("{LINENAME}")
+	report := func(items ...string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "产线", Layout: "bullets", Items: items}}}
+	}
+	ok := []string{
+		"产量未达成的产线：总装二线（达成率92.50%）。总装一线达成率97.20%，钣金线达成率101.00%。",
+		"总装二线产量未达成：达成率92.50%；钣金线：达成率101.00%；总装一线：达成率97.20%。",
+	}
+	for _, line := range ok {
+		if _, failures, _ := checkConclusionStatements(cards, sc, report(line)); len(failures) > 0 {
+			t.Fatalf("%s: failures=%+v", line, failures)
+		}
+	}
+	_, failures, _ := checkConclusionStatements(cards, sc, report("产量未达成的产线：总装二线（92.50%）、钣金线（101.00%）。总装一线达成率97.20%。"))
+	if len(failures) != 1 || !strings.Contains(failures[0].Message, "钣金线") {
+		t.Fatalf("listed under the lead-in: failures=%+v", failures)
+	}
+}
+
+// TestStatementRankInTable checks a ranking written as a table: the heading
+// 「各班总分前三名」 says why every student in it is listed, so 李娜 (rank 5)
+// in the third-place column fails and the correct table passes.
+func TestStatementRankInTable(t *testing.T) {
+	sc, cards := classScope()
+	table := func(third string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "各班总分前三名", Layout: "table",
+			Columns: []string{"班级", "第 1 名", "第 2 名", "第 3 名"},
+			Rows:    [][]string{{"一班", "刘洋 275 分、张伟 275 分（并列第 1）", "—", third}}}}}
+	}
+	if _, failures, warnings := checkConclusionStatements(cards, sc, table("王芳 255 分、黄敏 255 分（并列第 3）")); len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("correct table: failures=%+v warnings=%+v", failures, warnings)
+	}
+	_, failures, _ := checkConclusionStatements(cards, sc, table("王芳 255 分、黄敏 255 分、李娜 200 分"))
+	if len(failures) != 1 || !strings.Contains(failures[0].Message, "李娜") {
+		t.Fatalf("李娜 listed: failures=%+v", failures)
+	}
+}
+
+// TestStatementPlanUpgradeAcrossPeriods checks the expression the polisher
+// is shown for 「套餐等级高于上月」: ordinal levels through if(), the two
+// periods through nth_last, and count() == 2 for customers present in both.
+func TestStatementPlanUpgradeAcrossPeriods(t *testing.T) {
+	resolve := func(n string) (string, bool) { return n, true }
+	level := `if({PLAN} == "企业版", 3, if({PLAN} == "专业版", 2, 1))`
+	expr := "count() == 2 and nth_last(1, {P}, " + level + ") > nth_last(2, {P}, " + level + ")"
+	node, _, err := compileStatementExpr(expr, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := func(prev, cur string) []body {
+		var out []body
+		if cur != "" {
+			out = append(out, body{"P": "2026-11", "PLAN": cur})
+		}
+		if prev != "" {
+			out = append(out, body{"P": "2026-10", "PLAN": prev})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		prev, cur string
+		want      bool
+	}{{"专业版", "企业版", true}, {"基础版", "专业版", true}, {"企业版", "专业版", false}, {"基础版", "基础版", false}, {"", "企业版", false}} {
+		if got := mcpExprHolds(node.eval(groupedRow(rows(c.prev, c.cur)))); got != c.want {
+			t.Errorf("%s→%s: %v, want %v", c.prev, c.cur, got, c.want)
+		}
+	}
+}
+
+// TestStatementValuesReadHoursAndRanks checks that a statement value may be
+// an hour or a rank: 「18时至21时」 answers 起始小时 18 and 结束小时 21,
+// while the figure ledger still treats them as wording.
+func TestStatementValuesReadHoursAndRanks(t *testing.T) {
+	got := map[float64]bool{}
+	for _, n := range extractStatementNumbers("东郊站连续重载4小时（18时至21时），排第3名，2026-11-20") {
+		got[n.value] = true
+	}
+	for _, want := range []float64{4, 18, 21, 3} {
+		if !got[want] {
+			t.Errorf("missing %v in %v", want, got)
+		}
+	}
+	if got[2026] || got[20] {
+		t.Errorf("date parts read as values: %v", got)
+	}
+	for _, n := range extractNumbers("18时至21时，第3名", false) {
+		t.Errorf("ledger reads %v", n.value)
 	}
 }

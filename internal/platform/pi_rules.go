@@ -673,6 +673,10 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			}
 		}
 	} else {
+		// Placeholders must name declared parameters (param_refs.go).
+		if dropped := resolveParamRefs(&result, polishParameters(cfg, rq.tenant.ParameterAssets)); dropped > 0 {
+			slog.InfoContext(ctx, "rule polisher checks with unknown parameters dropped", "dropped", dropped)
+		}
 		if dropped := sanitizeRuleAssertions(&result, fields); dropped > 0 {
 			slog.InfoContext(ctx, "rule polisher assertions dropped", "dropped", dropped)
 		}

@@ -427,3 +427,19 @@ func TestTotalAssertionIsCheckedWhereItsColumnIs(t *testing.T) {
 		t.Fatalf("status=%v warnings=%+v", report["status"], warnings)
 	}
 }
+
+// TestTruncatedStepsSeesRankFilters checks that a filter on a ranking
+// column counts as truncation like limit, and a filter on another column
+// does not.
+func TestTruncatedStepsSeesRankFilters(t *testing.T) {
+	window := processedStepLog{Op: "window", Detail: body{"windows": []body{{"alias": "名次", "fn": "rank"}, {"alias": "累计", "fn": "cumsum"}}}}
+	byRank := processedStepLog{Op: "filter", Detail: body{"conditions": []body{{"field": "名次", "op": "lte", "value": 3}}}}
+	byExpr := processedStepLog{Op: "filter", Detail: body{"conditions": []body{{"expr": "{名次} <= 3"}}}}
+	other := processedStepLog{Op: "filter", Detail: body{"conditions": []body{{"field": "累计", "op": "lte", "value": 3}}}}
+	if !truncatedSteps([]processedStepLog{window, byRank}) || !truncatedSteps([]processedStepLog{window, byExpr}) || !truncatedSteps([]processedStepLog{{Op: "limit"}}) {
+		t.Fatal("rank filter or limit not seen as truncation")
+	}
+	if truncatedSteps([]processedStepLog{window, other}) || truncatedSteps([]processedStepLog{byRank}) {
+		t.Fatal("non-rank filter seen as truncation")
+	}
+}

@@ -456,6 +456,8 @@ type mcpExprParser struct {
 	// aggregates enables the object aggregates; inAggregate rejects nesting.
 	aggregates  bool
 	inAggregate bool
+	// inRank rejects a rank inside another rank's arguments.
+	inRank bool
 }
 
 func (p *mcpExprParser) skipSpace() {
@@ -735,6 +737,9 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 	if mcpAggregateNames[name] {
 		return p.parseAggregate(name)
 	}
+	if name == "rank_desc" || name == "rank_asc" {
+		return p.parseRank(name)
+	}
 	switch name {
 	case "days_between", "hours_between":
 		var fields []string
@@ -813,7 +818,13 @@ const mcpGroupRowsKey = "\x00rows"
 // last of the object's rows ordered by that field (1 = the latest), which
 // expresses "the last N periods" rules (连续 3 个月下降) when the object's
 // conditions keep the periods up to the requested one.
+// max_streak({排序字段}, 条件) is the length of the longest run of adjacent
+// rows (ordered by that field) on which the condition holds — 连续重载 N
+// 小时, 连续 N 期达标 — and streak_start / streak_end the ordering field's
+// value on the first / last row of that run (the earliest run on ties);
+// they are empty when no row qualifies or the field is not numeric.
 var mcpAggregateNames = map[string]bool{"sum": true, "avg": true, "count": true, "min_of": true, "max_of": true, "sum_once": true, "median": true, "nth_last": true,
+	"max_streak": true, "streak_start": true, "streak_end": true,
 	"all_sum": true, "all_avg": true, "all_count": true, "all_median": true, "all_min": true, "all_max": true}
 
 // mcpAllRowsKey carries every row of the statement's dataset (as fetched for
@@ -865,7 +876,7 @@ func mcpGroupRows(row body) []body {
 // such as a store's floor area repeated on each of its category rows).
 type mcpExprAggregate struct {
 	name  string
-	key   string // sum_once: the field whose distinct values count once; nth_last: the ordering field
+	key   string // sum_once: the field whose distinct values count once; nth_last and the streaks: the ordering field
 	inner mcpExprNode
 	k     int // nth_last: position from the end, 1 = last
 }
@@ -884,7 +895,17 @@ func (n mcpExprAggregate) eval(row body) (*big.Rat, bool) {
 	}
 	rows := mcpGroupRows(row)
 	if n.name == "count" {
-		return new(big.Rat).SetInt64(int64(len(rows))), true
+		if n.inner == nil {
+			return new(big.Rat).SetInt64(int64(len(rows))), true
+		}
+		// count(x): the rows on which x has a value (缺考不计).
+		c := 0
+		for _, r := range rows {
+			if _, ok := n.inner.eval(r); ok {
+				c++
+			}
+		}
+		return new(big.Rat).SetInt64(int64(c)), true
 	}
 	if n.name == "nth_last" {
 		ordered := slices.Clone(rows)
@@ -893,6 +914,9 @@ func (n mcpExprAggregate) eval(row body) (*big.Rat, bool) {
 			return nil, false
 		}
 		return n.inner.eval(ordered[len(ordered)-n.k])
+	}
+	if n.name == "max_streak" || n.name == "streak_start" || n.name == "streak_end" {
+		return n.streak(rows)
 	}
 	if n.name == "median" {
 		var vals []*big.Rat
@@ -943,6 +967,174 @@ func (n mcpExprAggregate) eval(row body) (*big.Rat, bool) {
 	return acc, true
 }
 
+// mcpPeersKey carries the rows of every object the statement located (one
+// slice per object) for rank_desc / rank_asc, which place an object among
+// the others (班级总分前三名, 排名后 20% 的门店).
+const mcpPeersKey = "\x00peers"
+
+// withPeers returns row carrying the statement's objects for the ranks; row
+// itself is not modified.
+func withPeers(row body, peers [][]body) body {
+	out := make(body, len(row)+1)
+	for k, v := range row {
+		out[k] = v
+	}
+	out[mcpPeersKey] = peers
+	return out
+}
+
+// mcpExprRank is rank_desc(值, {分区字段}, 参与条件) / rank_asc: the
+// competition rank of the object's value among the statement's objects
+// with the same partition field value that meet the condition — 1 plus the
+// number of those whose value is strictly higher (desc) or lower (asc), so
+// ties share a rank and the next rank is skipped (1, 1, 3). The partition
+// and the condition are optional. Peers whose value is empty do not take
+// part; the rank is empty when the object's own value is empty or it does
+// not meet the condition. Without attached objects (admission sampling)
+// every dataset row counts as one object.
+type mcpExprRank struct {
+	desc  bool
+	value mcpExprNode
+	part  string
+	cond  mcpExprNode
+}
+
+// eval computes the object's rank among its peers.
+func (n mcpExprRank) eval(row body) (*big.Rat, bool) {
+	mine, ok := n.value.eval(row)
+	if !ok || n.cond != nil && !mcpExprHolds(n.cond.eval(row)) {
+		return nil, false
+	}
+	peers, attached := row[mcpPeersKey].([][]body)
+	all, _ := row[mcpAllRowsKey].([]body)
+	if !attached {
+		for _, r := range all {
+			peers = append(peers, []body{r})
+		}
+	}
+	if len(peers) == 0 {
+		return nil, false
+	}
+	myPart := ""
+	if n.part != "" {
+		myPart = cellText(row[n.part])
+	}
+	better := 0
+	for _, rows := range peers {
+		if len(rows) == 0 {
+			continue
+		}
+		pr := groupedRow(rows)
+		if all != nil {
+			pr = withAllRows(pr, all)
+		}
+		if n.part != "" && cellText(pr[n.part]) != myPart {
+			continue
+		}
+		if n.cond != nil && !mcpExprHolds(n.cond.eval(pr)) {
+			continue
+		}
+		v, ok := n.value.eval(pr)
+		if !ok {
+			continue
+		}
+		if c := v.Cmp(mine); n.desc && c > 0 || !n.desc && c < 0 {
+			better++
+		}
+	}
+	return new(big.Rat).SetInt64(int64(better + 1)), true
+}
+
+// parseRank parses rank_desc / rank_asc after "name(": a value (which may use
+// the object aggregates), then optionally a partition field and a
+// participation condition. A second argument that is a lone {字段} followed
+// by ',' or ')' is the partition; anything else is the condition.
+func (p *mcpExprParser) parseRank(name string) (mcpExprNode, error) {
+	if !p.aggregates {
+		return nil, fmt.Errorf("%s 只能用于表述断言（对象之间排名），加工步骤请用 window 的 rank", name)
+	}
+	if p.inAggregate || p.inRank {
+		return nil, fmt.Errorf("%s 不能嵌套在汇总函数或另一个排名中", name)
+	}
+	p.inRank = true
+	defer func() { p.inRank = false }()
+	n := mcpExprRank{desc: name == "rank_desc"}
+	value, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectText(value); err != nil {
+		return nil, err
+	}
+	n.value = value
+	if p.peek() == ',' {
+		p.pos++
+		if p.peek() == '{' {
+			save := p.pos
+			field, err := p.parseFieldRef()
+			if err == nil && (p.peek() == ',' || p.peek() == ')') {
+				n.part = field
+				if p.peek() == ',' {
+					p.pos++
+					if n.cond, err = p.parseOr(); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				p.pos = save
+				if n.cond, err = p.parseOr(); err != nil {
+					return nil, err
+				}
+			}
+		} else if n.cond, err = p.parseOr(); err != nil {
+			return nil, err
+		}
+	}
+	if p.peek() != ')' {
+		return nil, fmt.Errorf("%s 的参数为 值、可选的分区字段与可选的参与条件，如 rank_desc(sum({成绩}), {班级}, count() == 3)", name)
+	}
+	p.pos++
+	return n, nil
+}
+
+// streak finds the longest run of adjacent rows, ordered by n.key, on which
+// n.inner holds (a non-zero value; an empty value breaks the run). The
+// earliest run wins a tie. max_streak returns its length (0 when no row
+// qualifies); streak_start / streak_end the ordering field on its first /
+// last row, empty when there is no run or the field is not a number.
+func (n mcpExprAggregate) streak(rows []body) (*big.Rat, bool) {
+	ordered := slices.Clone(rows)
+	slices.SortStableFunc(ordered, func(a, b body) int { return compareMCPValues(a[n.key], b[n.key]) })
+	bestLen, bestStart, run, start := 0, -1, 0, 0
+	for i, r := range ordered {
+		if v, ok := n.inner.eval(r); ok && v.Sign() != 0 {
+			if run == 0 {
+				start = i
+			}
+			run++
+			if run > bestLen {
+				bestLen, bestStart = run, start
+			}
+		} else {
+			run = 0
+		}
+	}
+	switch n.name {
+	case "max_streak":
+		return new(big.Rat).SetInt64(int64(bestLen)), true
+	case "streak_start":
+		if bestStart < 0 {
+			return nil, false
+		}
+		return parseMCPRat(ordered[bestStart][n.key])
+	default:
+		if bestStart < 0 {
+			return nil, false
+		}
+		return parseMCPRat(ordered[bestStart+bestLen-1][n.key])
+	}
+}
+
 // parseAggregate parses the arguments of an object aggregate after "name(":
 // count() takes none, sum_once a key field and a value, the others a value.
 func (p *mcpExprParser) parseAggregate(name string) (mcpExprNode, error) {
@@ -955,7 +1147,7 @@ func (p *mcpExprParser) parseAggregate(name string) (mcpExprNode, error) {
 	p.inAggregate = true
 	defer func() { p.inAggregate = false }()
 	n := mcpExprAggregate{name: name}
-	if name == "count" || name == "all_count" {
+	if name == "all_count" || name == "count" && p.peek() == ')' {
 		if p.peek() != ')' {
 			return nil, fmt.Errorf("%s() takes no arguments", name)
 		}
@@ -986,6 +1178,21 @@ func (p *mcpExprParser) parseAggregate(name string) (mcpExprNode, error) {
 		}
 		p.pos++
 		n.key, n.k = key, k
+	}
+	if name == "max_streak" || name == "streak_start" || name == "streak_end" {
+		// max_streak({排序字段}, 条件) and the start / end of that run.
+		if p.peek() != '{' {
+			return nil, fmt.Errorf("%s 的第一个参数须为排序字段，如 max_streak({小时}, {负荷} / {容量} >= 0.8)", name)
+		}
+		key, err := p.parseFieldRef()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek() != ',' {
+			return nil, fmt.Errorf("%s takes an ordering field and a condition", name)
+		}
+		p.pos++
+		n.key = key
 	}
 	if name == "sum_once" {
 		if p.peek() != '{' {

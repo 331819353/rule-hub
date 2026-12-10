@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -349,7 +350,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 			contributing[r] = true
 		}
 	}
-	limited := slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.Op == "limit" })
+	limited := truncatedSteps(p.Steps)
 
 	switch a.Kind {
 	case engine.AssertionRowsMatch, engine.AssertionRowsExclude, engine.AssertionCovers:
@@ -381,7 +382,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		res.Detail = fmt.Sprintf("参与结果的 %d 行源数据中有 %d 行%s（源行 %s）", len(contributing), len(offenders), verb, sampleRowList(offenders))
 	case engine.AssertionCovers:
 		if limited {
-			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit），无法核对完整性"
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），无法核对完整性"
 			return res
 		}
 		var missing []int
@@ -403,7 +404,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		res.Detail = fmt.Sprintf("应纳入 %d 行源数据，遗漏 %d 行（源行 %s）", expected, len(missing), sampleRowList(missing))
 	case engine.AssertionTotal:
 		if limited {
-			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit），合计无法与全量重算对比"
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），合计无法与全量重算对比"
 			return res
 		}
 		resultField, ok := resolveDatasetColumn(p.Columns, firstRow(p.Rows), a.ResultField)
@@ -471,6 +472,51 @@ func compileAssertionConditions(src conclusionDatasetInput, conditions []engine.
 
 // ratClose compares exactly, allowing only a relative difference of 1e-9 for
 // values that went through floating point at the source.
+// truncatedSteps reports whether a processing keeps only part of what it
+// computed: a limit step, or a filter on a ranking column (row_number, rank,
+// dense_rank) made by an earlier window step — 「取前三名」 written as a
+// rank followed by 名次 <= 3. Completeness (covers) and totals cannot be
+// checked against the full input after either.
+func truncatedSteps(steps []processedStepLog) bool {
+	ranks := map[string]bool{}
+	for _, s := range steps {
+		raw, _ := json.Marshal(s.Detail)
+		var d struct {
+			Windows []struct {
+				Alias string `json:"alias"`
+				Fn    string `json:"fn"`
+			} `json:"windows"`
+			Conditions []struct {
+				Field string `json:"field"`
+				Expr  string `json:"expr"`
+			} `json:"conditions"`
+		}
+		_ = json.Unmarshal(raw, &d)
+		switch s.Op {
+		case "limit":
+			return true
+		case "window":
+			for _, w := range d.Windows {
+				if w.Fn == "row_number" || w.Fn == "rank" || w.Fn == "dense_rank" {
+					ranks[w.Alias] = true
+				}
+			}
+		case "filter":
+			for _, c := range d.Conditions {
+				if ranks[c.Field] {
+					return true
+				}
+				for alias := range ranks {
+					if strings.Contains(c.Expr, "{"+alias+"}") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func ratClose(a, b *big.Rat) bool {
 	if a.Cmp(b) == 0 {
 		return true

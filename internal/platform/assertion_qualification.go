@@ -64,9 +64,9 @@ const assertionAuthorSystemPrompt = `你是规则断言编写者。输入是一�
 
 断言格式：{"kind":"rows_match|rows_exclude|covers|total","datasetId":"该规则适用的数据集ID","description":"一句业务描述","conditions":[{"field":"字段原值","op":"运算符","value":值}],"match":"all|any","resultField":"total：结果中的合计列名","sourceField":"total：被求和的字段","metric":"sum|count"}
 - op 取 eq、ne、gt、gte、lt、lte、in、not_in、contains、not_contains、starts_with、ends_with、is_null、is_not_null；in/not_in 的 value 为数组；field 必须是该数据集字段字典中的 field 原值。
-- rows_match：参与结果的每一行原始数据都满足 conditions（规则的筛选口径，如「只统计已结案工单」）。
+- rows_match：参与结果的每一行原始数据都满足 conditions（规则的筛选口径，如「只统计已结案工单」）。比率、占比、达标率中定义分子的条件（如「及格指成绩不低于60分」「准时指妥投不晚于承诺时间」）不是筛选口径：不满足它的行仍在分母中参与结果，不要写成 rows_match 或 rows_exclude；只有决定分母范围的条件才是筛选口径。
 - rows_exclude：参与结果的原始数据都不满足 conditions（规则的排除要求，如「排除测试工单」）。
-- covers：输入中满足 conditions 的原始数据都必须纳入结果（规则要求全部纳入时；规则含取前 N、抽样时不要写）。
+- covers：输入中满足 conditions 的原始数据都必须纳入结果（规则要求全部纳入时；规则含取前 N、排名取前几、抽样时不要写；规则按对象整体排除——如「任一科缺考的学生不参与」——时，单行条件说不清哪些行应纳入，也不要写）。
 - total：结果列 resultField 的合计等于满足 conditions 的原始数据按 sourceField 求和（或 metric=count 计数）。只用于能直接相加的金额与数量，比率、占比、平均值不要写 total。
 - 阈值、比较方向（大于还是大于等于、低于还是不高于）、包含还是排除，严格按规则文字；文字没有说清时不写该条，在 notes 中说明。
 - 不要添加规则文字没有要求的数据质量条件：例如「字段不为空」「分母大于 0」「金额大于 0」，规则原文明确写出时才写。数据缺失、除零由平台另行处理。

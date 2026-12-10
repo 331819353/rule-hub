@@ -196,7 +196,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 										"type": "object",
 										"properties": body{
 											"alias":  body{"type": "string", "description": "新列名称"},
-											"fn":     body{"type": "string", "enum": []string{"row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share", "partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count"}, "description": "row_number/rank/dense_rank：按 orderBy 在分区内的名次；cumsum：累计和；lag/lead：前/后第 offset 行的 field；share：field 占分区合计的比例 * scale（默认 100）；partition_*：分区合计/平均/最小/最大/行数"},
+											"fn":     body{"type": "string", "enum": []string{"row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share", "partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count", "run_id", "run_length"}, "description": "row_number/rank/dense_rank：按 orderBy 在分区内的名次（rank 并列同名次、下一名次跳过，即 1、1、3；规则要求并列同名次时 orderBy 只写排名依据，不要加姓名、编码等区分并列的字段）；run_id/run_length：field 为 0/1 标记（先用 derive 写出，如 {负荷} / {容量} * 100 >= 80），按 orderBy 相邻且标记为 1 的行组成一段，run_id 为段号、run_length 为该段行数，标记为 0 的行两者为空，用于「连续 N 小时/期」：过滤 run_length 非空后按分区与 run_id 汇总即得每段的长度与起止；cumsum：累计和；lag/lead：前/后第 offset 行的 field；share：field 占分区合计的比例 * scale（默认 100）；partition_*：分区合计/平均/最小/最大/行数"},
 											"field":  body{"type": "string"},
 											"offset": body{"type": "integer", "minimum": 1, "description": "lag/lead：偏移行数，默认 1"},
 											"scale":  body{"type": "number", "description": "share：倍数，默认 100（百分比）"},
@@ -500,7 +500,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		"parameters":      job.params,
 	}
 	if len(job.params) > 0 {
-		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在 process_dataset / query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日。"
+		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在 process_dataset / query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
 	}
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"

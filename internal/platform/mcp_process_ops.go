@@ -53,10 +53,11 @@ type mcpWindowFunc struct {
 var windowFnNeedsField = map[string]bool{
 	"cumsum": true, "lag": true, "lead": true, "share": true,
 	"partition_sum": true, "partition_avg": true, "partition_min": true, "partition_max": true,
+	"run_id": true, "run_length": true,
 }
 
 // windowFnNames lists every supported window function, for errors.
-const windowFnNames = "row_number, rank, dense_rank, cumsum, lag, lead, share, partition_sum, partition_avg, partition_min, partition_max, partition_count"
+const windowFnNames = "row_number, rank, dense_rank, cumsum, lag, lead, share, partition_sum, partition_avg, partition_min, partition_max, partition_count, run_id, run_length"
 
 // processWindow adds window-function columns: rows are split into partitions
 // by partitionBy (one partition when empty) and ordered within each by
@@ -92,7 +93,7 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 		name := strings.ToLower(strings.TrimSpace(w.Fn))
 		switch name {
 		case "row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share",
-			"partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count":
+			"partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count", "run_id", "run_length":
 		default:
 			return nil, nil, nil, fmt.Errorf("unsupported window fn %q (allowed: %s)", w.Fn, windowFnNames)
 		}
@@ -111,7 +112,7 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 			}
 			f.field = field
 		}
-		if (name == "row_number" || name == "rank" || name == "dense_rank" || name == "cumsum" || name == "lag" || name == "lead") && len(order) == 0 {
+		if (name == "row_number" || name == "rank" || name == "dense_rank" || name == "cumsum" || name == "lag" || name == "lead" || name == "run_id" || name == "run_length") && len(order) == 0 {
 			return nil, nil, nil, fmt.Errorf("window fn %s requires orderBy (row order is otherwise arbitrary)", name)
 		}
 		if name == "lag" || name == "lead" {
@@ -179,7 +180,7 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 	for _, f := range fns {
 		typ := "decimal"
 		switch f.name {
-		case "row_number", "rank", "dense_rank", "partition_count":
+		case "row_number", "rank", "dense_rank", "partition_count", "run_id", "run_length":
 			typ = "integer"
 		case "lag", "lead", "partition_min", "partition_max":
 			if i := slices.IndexFunc(columns, func(c engine.Column) bool { return c.Field == f.field }); i >= 0 {
@@ -223,6 +224,38 @@ func computeWindow(rows []processedRow, idx []int, order []orderSpec, name, fiel
 				values[i][alias] = nil
 			}
 		}
+	case "run_id", "run_length":
+		// Runs of adjacent rows (in orderBy order) whose field is a non-zero
+		// number — a 0/1 flag such as {负载率} >= 80 derived beforehand.
+		// run_id numbers the runs 1, 2, … within the partition; run_length
+		// is the number of rows in the row's run. Rows outside every run
+		// (flag 0 or empty) get null in both, so a filter on "not null"
+		// keeps exactly the runs: 连续重载 N 小时, 连续 N 期达标.
+		runs, start := 0, -1
+		flush := func(end int) {
+			if start < 0 {
+				return
+			}
+			for p := start; p < end; p++ {
+				if name == "run_id" {
+					values[idx[p]][alias] = runs
+				} else {
+					values[idx[p]][alias] = end - start
+				}
+			}
+			start = -1
+		}
+		for pos, i := range idx {
+			if v, ok := parseMCPRat(rows[i].data[field]); ok && v.Sign() != 0 {
+				if start < 0 {
+					start, runs = pos, runs+1
+				}
+				continue
+			}
+			flush(pos)
+			values[i][alias] = nil
+		}
+		flush(len(idx))
 	case "lag", "lead":
 		for pos, i := range idx {
 			j := pos - offset

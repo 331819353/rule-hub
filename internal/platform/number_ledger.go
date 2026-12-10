@@ -226,6 +226,22 @@ var numberNonQuantityPrefixes = []rune{'第', '前', '后'}
 // ranks, identifiers (L1, p2, Q3, TOP5) and — when skipSmall is set — bare
 // integers from 0 to 10 are left out: they are wording, not figures.
 func extractNumbers(text string, skipSmall bool) []displayedNumber {
+	return extractNumbersWith(text, skipSmall, false)
+}
+
+// extractStatementNumbers finds the numbers a statement value may be written
+// as: the quantities, plus the hours, months, ranks and periods that
+// extractNumbers leaves out as wording (18时、第3名、11月) — a statement
+// asking for 起始小时 18 or 名次 3 is answered by exactly those. Identifiers
+// and dates stay out.
+func extractStatementNumbers(text string) []displayedNumber {
+	return extractNumbersWith(text, false, true)
+}
+
+// extractNumbersWith is extractNumbers; keepLabelled keeps numbers that only
+// an ordinal prefix (第、前、后) or a date/time/rank suffix (时、月、名…)
+// would leave out.
+func extractNumbersWith(text string, skipSmall, keepLabelled bool) []displayedNumber {
 	runes := []rune(text)
 	// Map byte offsets of the regexp to rune offsets.
 	byteToRune := make([]int, len(text)+1)
@@ -269,11 +285,11 @@ func extractNumbers(text string, skipSmall bool) []displayedNumber {
 		if (prev == '-' || prev == '/' || prev == ':') && start >= 2 && unicode.IsDigit(runes[start-2]) {
 			continue
 		}
-		if slices.Contains(numberNonQuantityPrefixes, prev) {
+		if !keepLabelled && slices.Contains(numberNonQuantityPrefixes, prev) {
 			continue
 		}
 		rest := strings.TrimLeft(string(runes[end:]), "  ")
-		if slices.ContainsFunc(numberNonQuantitySuffixes, func(s string) bool { return strings.HasPrefix(rest, s) }) {
+		if !keepLabelled && slices.ContainsFunc(numberNonQuantitySuffixes, func(s string) bool { return strings.HasPrefix(rest, s) }) {
 			continue
 		}
 		n := displayedNumber{value: value, decimals: decimals, scale: 1, start: start, end: end}

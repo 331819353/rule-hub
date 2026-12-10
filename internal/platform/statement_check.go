@@ -46,6 +46,9 @@ type statementUnit struct {
 	lower   []rune
 	red     []bool
 	lead    int
+	// table marks a table row; its section heading says what the table
+	// lists (「各班总分前三名」) and counts as every row's list lead-in.
+	table bool
 }
 
 // statementMention is one occurrence of an object name in a unit.
@@ -59,7 +62,15 @@ type statementMention struct {
 type statementSegment struct {
 	unit       *statementUnit
 	start, end int
+	// lead is the list lead-in the segment's object is listed under, when
+	// there is one (「一班前三名：」 before 「张伟（275分）、刘洋…」); its
+	// words count for the keyword checks, its numbers do not.
+	lead []rune
 }
+
+// keywordText is the text keywords are looked for in: the lead-in and the
+// segment itself.
+func (s statementSegment) keywordText() string { return string(s.lead) + string(s.text()) }
 
 // text returns the segment's runes.
 func (s statementSegment) text() []rune { return s.unit.text[s.start:s.end] }
@@ -747,7 +758,7 @@ func conclusionStatementUnits(report *topicConclusionReport) []*statementUnit {
 			add(&statementUnit{section: i, heading: heading, path: path, text: text, red: red, lead: min(len(text), statementLeadRunes)})
 		}
 		for r, row := range s.Rows {
-			u := &statementUnit{section: i, heading: heading, path: fmt.Sprintf("/sections/%d/rows/%d", i, r)}
+			u := &statementUnit{section: i, heading: heading, path: fmt.Sprintf("/sections/%d/rows/%d", i, r), table: true}
 			for c, cell := range row {
 				if c > 0 {
 					u.text = append(u.text, '；')
@@ -856,6 +867,62 @@ func (n statementNames) sentenceBounded(segs []statementSegment, key string) []s
 			}
 		}
 		out[i] = seg
+	}
+	return out
+}
+
+// withLeadIns attaches to each segment the lead-in of the list its object is
+// part of. In a table row it starts with the section heading (the table
+// lists its rows' objects under it). Within the text it is
+// the text from the sentence start up to the last colon (：or :)
+// before the object, when no sentence end or semicolon lies between that
+// colon and the object (so 「华东未达标：准时率90%；华南：…」 gives 华南 no
+// lead-in) and the lead-in names no object itself (so 「华东：准时率90%，
+// 华南…」 does not hand 华东's words to 华南). Chinese reports list objects
+// that way (「流失客户：北辰医疗（…）、远航货运（…）」), and the keyword
+// that says why they are listed is in the lead-in, not next to each name.
+func (n statementNames) withLeadIns(segs []statementSegment) []statementSegment {
+	stops := func(r rune) bool { return strings.ContainsRune("。！？!?；;\n", r) }
+	out := make([]statementSegment, len(segs))
+	for i, seg := range segs {
+		out[i] = seg
+		text := seg.unit.text
+		colon := -1
+		for p := seg.start - 1; p >= 0; p-- {
+			if stops(text[p]) {
+				break
+			}
+			if text[p] == '：' || text[p] == ':' {
+				colon = p
+				break
+			}
+		}
+		// A table's heading says why each row's objects are listed.
+		var heading []rune
+		if seg.unit.table && strings.TrimSpace(seg.unit.heading) != "" {
+			heading = []rune(seg.unit.heading + "：")
+			out[i].lead = heading
+		}
+		if colon < 0 {
+			continue
+		}
+		from := 0
+		for p := colon - 1; p >= 0; p-- {
+			if stops(text[p]) {
+				from = p + 1
+				break
+			}
+		}
+		named := false
+		for _, m := range n.mentions(seg.unit) {
+			if m.start >= from && m.start < colon {
+				named = true
+				break
+			}
+		}
+		if !named {
+			out[i].lead = append(slices.Clone(heading), text[from:colon+1]...)
+		}
 	}
 	return out
 }
@@ -1147,6 +1214,15 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		}
 	}
 
+	// The objects each statement located, for rank_desc / rank_asc.
+	peers := map[stKey][][]body{}
+	for _, l := range objects {
+		if l.a.Kind == engine.StatementKind && l.err == nil && len(l.rows) > 0 {
+			k := stKey{l.card.ID, l.a.ID}
+			peers[k] = append(peers[k], l.rows)
+		}
+	}
+
 	// Pass 2: statements — decide the branch per object, then check.
 	for _, l := range objects {
 		if l.a.Kind != engine.StatementKind {
@@ -1180,7 +1256,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			record(l.card.ID, res)
 			continue
 		}
-		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: withAllRows(groupedRow(rows), l.input.Rows), rows: rows, dataset: l.input, holds: true}
+		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: withPeers(withAllRows(groupedRow(rows), l.input.Rows), peers[stKey{l.card.ID, l.a.ID}]), rows: rows, dataset: l.input, holds: true}
 		if l.a.When != "" {
 			node, err := sc.compileExpr(l.input, l.a.When)
 			if err != nil {
@@ -1228,9 +1304,9 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			// sentences: the next sentence of the same line may already be
 			// about other objects without naming them (「…处于达标区间。
 			// 未达标门店集中在华东」).
-			res = checkAbsent(res, t, names.sentenceBounded(names.segments(units, t.key), t.key), required[t.key])
+			res = checkAbsent(res, t, names.withLeadIns(names.sentenceBounded(names.segments(units, t.key), t.key)), required[t.key])
 		} else {
-			res = checkPresent(res, t, sc, names.segments(units, t.key))
+			res = checkPresent(res, t, sc, names.withLeadIns(names.segments(units, t.key)))
 		}
 		record(t.card, res)
 	}
@@ -1374,10 +1450,11 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 	for _, seg := range segs {
 		text := seg.text()
 		norm := normalizedText(string(text))
+		withLead := normalizedText(seg.keywordText())
 		var problems []string
 		score := 0
 		for _, k := range t.a.Keywords {
-			if strings.Contains(norm, normalizedText(k)) {
+			if strings.Contains(withLead, normalizedText(k)) {
 				score++
 			} else {
 				problems = append(problems, "缺少「"+k+"」")
@@ -1388,7 +1465,7 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 				problems = append(problems, "不应出现「"+f+"」")
 			}
 		}
-		numbers := extractNumbers(string(text), false)
+		numbers := extractStatementNumbers(string(text))
 		for _, e := range values {
 			found, signOK, redOK := false, false, false
 			for _, n := range numbers {
@@ -1438,7 +1515,7 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 // broad forbidden word such as 「亏损」 does not contradict another rule.
 func checkAbsent(res assertionResult, t *statementTarget, segs []statementSegment, required []string) assertionResult {
 	for _, seg := range segs {
-		norm := normalizedText(string(seg.text()))
+		norm := normalizedText(seg.keywordText())
 		for _, r := range required {
 			if r = normalizedText(r); r != "" {
 				norm = strings.ReplaceAll(norm, r, "\x00")

@@ -29,6 +29,16 @@ const maxRepairTurns = 18
  */
 const recomputeWrapUpTurns = 4
 
+/**
+ * Turns before the turn limit at which any other run that has not submitted
+ * yet is told to stop adjusting and submit what it has. Without it a run
+ * stuck on a check it cannot satisfy (for example an assertion that
+ * misreads the rule) spends every turn retrying and delivers nothing; once
+ * submitted, the platform's last-chance rule delivers the conclusion with
+ * the failed checks marked unverified.
+ */
+const submitWrapUpTurns = 4
+
 const defaultMaxSubmissions = 5
 // finalSubmissionArg marks a submit call as the run's last chance; the
 // platform then delivers instead of rejecting (see execute below).
@@ -856,6 +866,14 @@ export async function runUnifiedAgent(options: AgentRunOptions): Promise<Record<
         agent.steer({
           role: 'user',
           content: `只剩 ${recomputeWrapUpTurns} 轮：请立即停止探查，用 record_recomputation 保存所有已能写出 SQL 的编号，其余编号填写 unresolved 说明原因，然后调用 ${submitToolName} 结束。`,
+          timestamp: Date.now(),
+        })
+      }
+      if (skill !== 'recompute' && submissions === 0 && turns === turnLimit - submitWrapUpTurns) {
+        log(`剩余 ${submitWrapUpTurns} 轮仍未提交，提示用已有结果提交。`, undefined, 'executing')
+        agent.steer({
+          role: 'user',
+          content: `只剩 ${submitWrapUpTurns} 轮且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 ${submitToolName} 提交。仍未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；平台会把未通过的核验标注为未完全验证，而不是丢弃结论。`,
           timestamp: Date.now(),
         })
       }
