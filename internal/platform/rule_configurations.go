@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -35,7 +36,7 @@ func unitReference(raw json.RawMessage) reference {
 }
 
 // mergeRuleConfiguration takes the complete ordered dataset list from the unit.
-// Only the rule fields and binding policy belong to the rule configuration.
+// Only the rule fields, optional independent ruleName/ruleDescription, and binding policy belong to the rule configuration.
 func mergeRuleConfiguration(code string, number int, unit, rules json.RawMessage) (json.RawMessage, error) {
 	cfg, err := configDecode[map[string]json.RawMessage](unit)
 	if err != nil {
@@ -45,11 +46,22 @@ func mergeRuleConfiguration(code string, number int, unit, rules json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"agentLogicRules", "agentStyleRules", "ruleOptimization"} {
+	for _, key := range []string{"agentLogicRules", "agentStyleRules", "ruleOptimization", "ruleName", "ruleDescription"} {
 		delete(cfg, key)
 		if value := ruleFields[key]; value != nil {
 			cfg[key] = value
 		}
+	}
+	var customMeta struct {
+		RuleName        string `json:"ruleName"`
+		RuleDescription string `json:"ruleDescription"`
+	}
+	_ = json.Unmarshal(rules, &customMeta)
+	if strings.TrimSpace(customMeta.RuleName) != "" {
+		cfg["name"], _ = json.Marshal(strings.TrimSpace(customMeta.RuleName))
+	}
+	if strings.TrimSpace(customMeta.RuleDescription) != "" {
+		cfg["description"], _ = json.Marshal(strings.TrimSpace(customMeta.RuleDescription))
 	}
 	cfg["analysisUnitCode"], _ = json.Marshal(code)
 	cfg["analysisUnitVersion"], _ = json.Marshal(number)
@@ -102,9 +114,27 @@ func previewRuleConfig(t *tenantState, code string, raw json.RawMessage) (json.R
 	return mergeRuleConfiguration(unitCode, 0, unit.Config, raw)
 }
 
+func ruleConfigurationUnitCode(t *tenantState, code string) string {
+	if t != nil {
+		if o := t.Resources[ruleConfigurations][code]; o != nil {
+			if bound := strings.TrimSpace(ruleUnitBinding(o.Config).Code); bound != "" {
+				return bound
+			}
+		}
+	}
+	return code
+}
+
 func ruleConfigurationAccess(rq *request, code string) string {
-	unit := rq.tenant.Resources["scenes"][code]
-	if rq.tenant.Resources[ruleConfigurations][code] != nil && rq.tenant.Resources[ruleConfigurations][code].DeletedAt != nil {
+	if o := rq.tenant.Resources[ruleConfigurations][code]; o != nil && o.DeletedAt != nil {
+		return ""
+	}
+	unitCode := ruleConfigurationUnitCode(rq.tenant, code)
+	unit := rq.tenant.Resources["scenes"][unitCode]
+	if unit == nil || unit.DeletedAt != nil {
+		if o := rq.tenant.Resources[ruleConfigurations][code]; o != nil {
+			return rq.objectAccess(o)
+		}
 		return ""
 	}
 	return rq.objectAccess(unit)
@@ -114,12 +144,16 @@ func ruleConfigurationAccess(rq *request, code string) string {
 // draft selection works even after a release, while older callers that omit a
 // binding still get the current release when one exists.
 func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.RawMessage) (json.RawMessage, error) {
-	unit := rq.tenant.Resources["scenes"][code]
-	if ruleConfigurationAccess(rq, code) != "edit" {
+	binding := ruleUnitBinding(raw)
+	unitCode := cmp.Or(strings.TrimSpace(binding.Code), ruleConfigurationUnitCode(rq.tenant, code))
+	unit := rq.tenant.Resources["scenes"][unitCode]
+	if unit == nil || unit.DeletedAt != nil {
+		return nil, invalid("请选择可用的分析单元", "/config/analysisUnitCode")
+	}
+	if rq.objectAccess(unit) != "edit" {
 		return nil, denied()
 	}
-	binding := ruleUnitBinding(raw)
-	if (binding.Code != "" && binding.Code != code) || binding.Version < 0 {
+	if binding.Version < 0 {
 		return nil, invalid("请选择所属分析单元的发布版本", "/config/analysisUnitVersion")
 	}
 	number, base := binding.Version, unit.Config
@@ -132,7 +166,7 @@ func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.Raw
 		return nil, badConfig("/config/analysisUnitVersion", "分析单元没有可用的当前发布版本")
 	}
 	if number > 0 {
-		v := snapshot(rq.tenant, "scenes", code, number)
+		v := snapshot(rq.tenant, "scenes", unitCode, number)
 		if v == nil {
 			return nil, badConfig("/config/analysisUnitVersion", "请选择可用的分析单元发布版本")
 		}
@@ -141,7 +175,7 @@ func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.Raw
 	if !s.editableConfig(rq, "scenes", base) {
 		return nil, denied()
 	}
-	return mergeRuleConfiguration(code, number, base, raw)
+	return mergeRuleConfiguration(unitCode, number, base, raw)
 }
 
 // publishedUnitDraft checks the revision that produced the unit release. Before
@@ -204,9 +238,13 @@ func (s *Server) ruleConfigurationResource(rq *request, code string, parts []str
 		return nil, missing()
 	}
 	if o := rq.tenant.Resources[ruleConfigurations][code]; o != nil {
-		// Rule drafts and releases inherit access from their analysis unit.
-		o.Grants = rq.tenant.Resources["scenes"][code].Grants
-		o.OwnerID = rq.tenant.Resources["scenes"][code].OwnerID
+		unitCode := ruleConfigurationUnitCode(rq.tenant, code)
+		if unit := rq.tenant.Resources["scenes"][unitCode]; unit != nil {
+			o.Grants = unit.Grants
+			if o.OwnerID == "" || code == unitCode {
+				o.OwnerID = unit.OwnerID
+			}
+		}
 		return o, nil
 	}
 	method := rq.r.Method

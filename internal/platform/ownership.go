@@ -86,7 +86,7 @@ func (rq *request) dataGrantsFor(user string, admin bool) map[string]grant {
 	}
 	for id, entry := range rq.tenant.ResultRegistrations {
 		source, ok := rq.tenant.Sources[entry.Table.SourceID]
-		if _, assigned := existing[id]; assigned || !ok || (!admin && source.OwnerID != user) {
+		if _, assigned := existing[id]; assigned || !ok || source.Disabled {
 			continue
 		}
 		fields := make([]string, 0, len(entry.Table.Fields))
@@ -364,7 +364,7 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 		}
 		parameter.OwnerID = input.OwnerID
 		rq.tenant.ParameterAssets[code] = parameter
-	case "scenes", "topics":
+	case "scenes", ruleConfigurations, "topics":
 		o := rq.tenant.Resources[kind][code]
 		if o == nil || o.DeletedAt != nil {
 			return nil, 0, missing()

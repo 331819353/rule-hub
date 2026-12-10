@@ -2,10 +2,11 @@ import { Trash2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
-import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextInput } from './ui'
+import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TableScroll, TextInput } from './ui'
 
 export const operationNames: Record<string, string> = {
   eq: '等于', neq: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于',
+  contains: '包含（模糊匹配）', notContains: '不包含',
   isNull: '为空', isNotNull: '不为空', in: '在列表中', notIn: '不在列表中',
 }
 const fieldName = (field: Field) => field.label || field.alias || field.columnName || field.fieldId
@@ -15,7 +16,8 @@ export function operators(field?: Field) {
   const common = ['isNull', 'isNotNull']
   if (type === 'stringList') return common
   const ordered = type && ['integer', 'decimal', 'date', 'timestamp'].includes(type)
-  return ['eq', 'neq', ...(ordered ? ['gt', 'gte', 'lt', 'lte'] : []), ...common, 'in', 'notIn']
+  const textFuzzy = type === 'string' ? ['contains', 'notContains'] : []
+  return ['eq', 'neq', ...textFuzzy, ...(ordered ? ['gt', 'gte', 'lt', 'lte'] : []), ...common, 'in', 'notIn']
 }
 
 // Use the field's wire type when editing a literal or a unit-local parameter value.
@@ -59,13 +61,19 @@ const groupConnectors = { all: 'AND', any: 'OR' }
 type ValueSource = 'fieldValue' | 'fixedValue'
 
 const groupOperator = (condition: JsonObject): GroupMode | undefined => Array.isArray(condition.all) ? 'all' : Array.isArray(condition.any) ? 'any' : undefined
-const newCondition = () => ({ fieldId: '', operator: 'eq', valueSource: 'fieldValue' })
+const newCondition = () => ({ fieldId: '', operator: 'eq' })
 const membershipOperator = (operator: string) => operator === 'in' || operator === 'notIn'
+const fuzzyOperator = (operator: string) => operator === 'contains' || operator === 'notContains'
 const emptyOperator = (operator: string) => operator === 'isNull' || operator === 'isNotNull'
-const parameterOperator = (operator: string) => ['eq', 'gt', 'gte', 'lt', 'lte'].includes(operator)
+const parameterOperator = (operator: string) => ['eq', 'gt', 'gte', 'lt', 'lte', 'contains'].includes(operator)
+
+function preferredValueSource(field?: Field): ValueSource {
+  return field?.type && ['integer', 'decimal', 'date', 'timestamp'].includes(field.type) ? 'fixedValue' : 'fieldValue'
+}
 
 const sqlOperators: Record<string, string | undefined> = {
   eq: '=', neq: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=',
+  contains: 'LIKE', notContains: 'NOT LIKE',
   isNull: 'IS NULL', isNotNull: 'IS NOT NULL', in: 'IN', notIn: 'NOT IN',
 }
 
@@ -156,6 +164,9 @@ function ConditionPreview({ value, fields, bindings, localParameters, connectorT
       return prefix + ' ' + (bound ? ':' + parameter : pending())
     }
     const literal = condition.localParameterId ? local?.values.length === 1 ? local.values[0] : undefined : condition.value
+    if (fuzzyOperator(operator) && typeof literal === 'string' && literal !== '') {
+      return prefix + " '%" + literal.replaceAll("'", "''") + "%'"
+    }
     return prefix + ' ' + (sqlLiteral(literal, field?.type, connectorType) ?? pending())
   }
 
@@ -312,7 +323,14 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
   const hasParameter = typeof config.parameter === 'string'
   const hasLocal = typeof config.localParameterId === 'string'
   const localChoices = localParameters?.filter(parameter => parameter.type === field?.type && (membership || parameter.values.length === 1)) ?? []
-  const valueSource: ValueSource = config.valueSource === 'fieldValue' ? 'fieldValue' : 'fixedValue'
+  const defaultSource = fuzzyOperator(operator) ? 'fixedValue' : preferredValueSource(field)
+  const valueSource: ValueSource = fuzzyOperator(operator)
+    ? 'fixedValue'
+    : config.valueSource === 'fieldValue' || config.valueSource === 'fixedValue'
+      ? config.valueSource
+      : config.value !== undefined
+        ? 'fixedValue'
+        : defaultSource
   const valueMode = hasLocal ? 'local' : rightField ? 'field' : hasParameter ? 'parameter' : valueSource
   const candidate = valueMode === 'fieldValue'
   const fieldValues = useFieldValues(field, takesValue && candidate && !readOnly, loadFieldValues)
@@ -330,7 +348,8 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
     const value = membershipOperator(next) === membership ? previous
       : membershipOperator(next) ? previous === undefined ? [] : [previous]
       : list.length === 1 ? list[0] : undefined
-    change({ ...condition, value, valueSource })
+    const nextSource: ValueSource = fuzzyOperator(next) ? 'fixedValue' : valueSource
+    change({ ...condition, value, valueSource: nextSource })
   }
 
   function changeMode(next: string) {
@@ -380,18 +399,21 @@ function ConditionLeaf({ config, fields, bindings, change, readOnly, allowParame
       <FieldSelect label="筛选字段" placeholder="选择字段" value={textValue(config.fieldId)} fields={fields} readOnly={readOnly} change={fieldId => {
         const nextField = fields.find(item => item.fieldId === fieldId)
         const nextOperator = operators(nextField).includes(operator) ? operator : nextField?.type === 'stringList' ? 'isNull' : 'eq'
-        change(emptyOperator(nextOperator) ? { fieldId, operator: nextOperator } : { fieldId, operator: nextOperator, valueSource })
+        const nextSource = fuzzyOperator(nextOperator) ? 'fixedValue'
+          : (config.value === undefined && !config.fieldId) ? preferredValueSource(nextField)
+          : preferredValueSource(nextField)
+        change(emptyOperator(nextOperator) ? { fieldId, operator: nextOperator } : { fieldId, operator: nextOperator, valueSource: nextSource })
       }} />
       <Select label="运算符" value={operator} disabled={readOnly || !field} onChange={event => changeOperator(event.target.value)}>
         <option value="">请选择</option>{operators(field).map(op => <option value={op} key={op}>{operationNames[op]}</option>)}
       </Select>
       {takesValue && <Select label="值来源" value={valueMode} disabled={readOnly || !field}
         onChange={event => changeMode(event.target.value)}>
-        <option value="fieldValue">字段值</option>
+        <option value="fieldValue" disabled={fuzzyOperator(operator)}>字段值</option>
         <option value="fixedValue">固定值</option>
-        <option value="field" disabled={membership || (!comparisonFields.length && !rightField)}>字段</option>
+        <option value="field" disabled={membership || fuzzyOperator(operator) || (!comparisonFields.length && !rightField)}>字段</option>
         {(bindingChoices.length > 0 || hasParameter) && <option value="parameter">已绑定参数</option>}
-        {(localChoices.length > 0 || hasLocal) && <option value="local">局部参数</option>}
+        {(localChoices.length > 0 || hasLocal) && <option value="local" disabled={fuzzyOperator(operator)}>局部参数</option>}
       </Select>}
       {comparison}
     </div>
@@ -456,25 +478,72 @@ export function ColumnEditor({ value, fields, change, readOnly }: {
 }) {
   const columns = arrayValue<JsonObject>(value)
   function edit(index: number, column: JsonObject) { change(columns.map((current, i) => i === index ? column : current)) }
+  const missingFields = fields.filter(option => !columns.some(column => column.fieldId === option.fieldId))
+
   return <div className="fields">
-    <div className="inline-heading"><h3>展示列</h3>{!readOnly && <AddButton onClick={() => {
-      const field = fields.find(option => !columns.some(column => column.fieldId === option.fieldId))
-      if (field) change([...columns, { fieldId: field.fieldId, label: fieldName(field), visible: true }])
-    }}>添加展示列</AddButton>}</div>
-    {!columns.length && <Empty>还没有配置展示列。</Empty>}
-    {columns.map((column, index) => <div className="editor-item" key={index}>
-      <div className="inline-heading"><h4>{textValue(column.label) || '列 ' + (index + 1)}</h4>{!readOnly && <div className="actions">
-        <OrderButtons name={textValue(column.label) || '列'} index={index} length={columns.length} move={(from, to) => {
-          const next = [...columns]; const [item] = next.splice(from, 1); next.splice(to, 0, item); change(next)
-        }} /><RemoveButton name="移除展示列" onClick={() => change(columns.filter((_, i) => i !== index))} /></div>}</div>
-      <div className="field-grid">
-        <FieldSelect label="来源字段" value={textValue(column.fieldId)} fields={fields} readOnly={readOnly}
-          change={fieldId => edit(index, { ...column, fieldId })} />
-        <TextInput label="列标题" value={textValue(column.label)} readOnly={readOnly} onChange={e => edit(index, { ...column, label: e.target.value })} />
-      </div>
-      <label className="check"><input type="checkbox" checked={column.visible === true} disabled={readOnly}
-        onChange={e => edit(index, { ...column, visible: e.target.checked })} />显示此列</label>
-    </div>)}
+    <div className="inline-heading">
+      <h3>展示列配置</h3>
+      {!readOnly && <div className="actions">
+        {columns.length > 0 && <>
+          <Button className="compact-button" disabled={columns.every(col => col.visible === true)}
+            onClick={() => change(columns.map(col => ({ ...col, visible: true })))}>全部显示</Button>
+          <Button className="compact-button" disabled={columns.every(col => col.visible !== true)}
+            onClick={() => change(columns.map(col => ({ ...col, visible: false })))}>全部隐藏</Button>
+        </>}
+        {missingFields.length > 0 && <Button className="compact-button" onClick={() => change([
+          ...columns,
+          ...missingFields.map(field => ({ fieldId: field.fieldId, label: fieldName(field), visible: true })),
+        ])}>补齐剩余字段（{missingFields.length}）</Button>}
+        <AddButton onClick={() => {
+          const field = missingFields[0] ?? fields[0]
+          if (field) change([...columns, { fieldId: field.fieldId, label: fieldName(field), visible: true }])
+        }}>添加展示列</AddButton>
+      </div>}
+    </div>
+    {!columns.length ? <Empty>还没有配置展示列。</Empty> : <TableScroll label="展示列配置">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col" style={{ width: '4.5rem' }}>显示</th>
+            <th scope="col">来源字段</th>
+            <th scope="col">展示列标题</th>
+            {!readOnly && <th scope="col" style={{ width: '9rem' }}>顺序与操作</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {columns.map((column, index) => {
+            const labelText = textValue(column.label) || '列 ' + (index + 1)
+            return <tr key={index}>
+              <td>
+                <label className="check" aria-label={`显示 ${labelText}`}>
+                  <input type="checkbox" checked={column.visible === true} disabled={readOnly}
+                    onChange={e => edit(index, { ...column, visible: e.target.checked })} />
+                </label>
+              </td>
+              <td>
+                <FieldSelect label={`第 ${index + 1} 列来源字段`} value={textValue(column.fieldId)} fields={fields} readOnly={readOnly}
+                  change={fieldId => {
+                    const matched = fields.find(f => f.fieldId === fieldId)
+                    edit(index, { ...column, fieldId, ...(matched && !textValue(column.label) ? { label: fieldName(matched) } : {}) })
+                  }} />
+              </td>
+              <td>
+                <TextInput label={`第 ${index + 1} 列标题`} value={textValue(column.label)} readOnly={readOnly}
+                  onChange={e => edit(index, { ...column, label: e.target.value })} />
+              </td>
+              {!readOnly && <td>
+                <div className="actions">
+                  <OrderButtons name={labelText} index={index} length={columns.length} move={(from, to) => {
+                    const next = [...columns]; const [item] = next.splice(from, 1); next.splice(to, 0, item); change(next)
+                  }} />
+                  <RemoveButton name={`移除展示列 ${labelText}`} onClick={() => change(columns.filter((_, i) => i !== index))} />
+                </div>
+              </td>}
+            </tr>
+          })}
+        </tbody>
+      </table>
+    </TableScroll>}
   </div>
 }
 

@@ -37,6 +37,7 @@ type StatementAssertion struct {
 	Kind        string            `json:"kind"`
 	DatasetID   string            `json:"datasetId,omitempty"`
 	Description string            `json:"description"`
+	Disabled    bool              `json:"disabled,omitempty"`
 	Objects     []StatementObject `json:"objects"`
 	// When is an expression on the object's row; the statement applies only
 	// when it holds (empty: always).

@@ -50,6 +50,7 @@ type RuleAssertion struct {
 	Kind        string               `json:"kind"`
 	DatasetID   string               `json:"datasetId,omitempty"`
 	Description string               `json:"description"`
+	Disabled    bool                 `json:"disabled,omitempty"`
 	Conditions  []AssertionCondition `json:"conditions,omitempty"`
 	Match       string               `json:"match,omitempty"`
 	ResultField string               `json:"resultField,omitempty"`
@@ -189,6 +190,7 @@ func (b RuleFieldBinding) AcceptsType(kind string) bool {
 type RuleConflict struct {
 	SourceRuleIDs []string `json:"sourceRuleIds"`
 	Message       string   `json:"message"`
+	Ignored       bool     `json:"ignored,omitempty"`
 }
 
 // RuleFieldNote is an advisory finding from comparing rule wording with the
@@ -456,6 +458,9 @@ func (result RuleOptimization) CardsForDataset(datasetID string) (logic, style [
 func (result RuleOptimization) HasConflictForDataset(datasetID string, logic, style []AgentRule) bool {
 	conflicted := make(map[string]bool)
 	for _, conflict := range result.Conflicts {
+		if conflict.Ignored {
+			continue
+		}
 		for _, id := range conflict.SourceRuleIDs {
 			conflicted[id] = true
 		}
@@ -464,4 +469,14 @@ func (result RuleOptimization) HasConflictForDataset(datasetID string, logic, st
 		return rule.Enabled && conflicted[rule.RuleID] && rule.AppliesToDataset(datasetID)
 	}
 	return slices.ContainsFunc(logic, applies) || slices.ContainsFunc(style, applies)
+}
+
+func (result RuleOptimization) ActiveConflicts() []RuleConflict {
+	var out []RuleConflict
+	for _, conflict := range result.Conflicts {
+		if !conflict.Ignored {
+			out = append(out, conflict)
+		}
+	}
+	return out
 }

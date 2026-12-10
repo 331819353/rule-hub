@@ -552,6 +552,9 @@ func (s *Server) allVersions(rq *request) (any, int, error) {
 			continue
 		}
 		for _, o := range objects {
+			if isService(kind) && o.ManagedTopic != "" && !params.Has("objectType") {
+				continue
+			}
 			access := rq.objectAccess(o)
 			if kind == ruleConfigurations {
 				access = ruleConfigurationAccess(rq, o.Code)

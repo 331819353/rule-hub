@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"rulehub/internal/engine"
@@ -195,5 +197,34 @@ func auditLogs(rq *request) (any, int, error) {
 	if len(rq.tenant.Audit) > 0 {
 		slices.SortStableFunc(items, func(a, b auditEntry) int { return b.At.Compare(a.At) })
 	}
-	return listing(items), http.StatusOK, nil
+	if kw := strings.ToLower(strings.TrimSpace(query.Get("q"))); kw != "" {
+		filtered := make([]auditEntry, 0, len(items))
+		for _, item := range items {
+			if strings.Contains(strings.ToLower(item.RequestID+" "+item.Actor+" "+item.Action+" "+item.Object), kw) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	total := len(items)
+	if limitText := query.Get("limit"); limitText != "" {
+		limit, ok := positive(limitText)
+		if ok && limit <= 500 {
+			offset := 0
+			if off, valid := positive(query.Get("offset")); valid {
+				offset = off
+			}
+			if offset >= len(items) {
+				items = []auditEntry{}
+			} else {
+				endIdx := min(offset+limit, len(items))
+				var next any
+				if endIdx < total {
+					next = strconv.Itoa(endIdx)
+				}
+				return body{"items": items[offset:endIdx], "nextCursor": next, "total": total}, http.StatusOK, nil
+			}
+		}
+	}
+	return body{"items": items, "nextCursor": nil, "total": total}, http.StatusOK, nil
 }

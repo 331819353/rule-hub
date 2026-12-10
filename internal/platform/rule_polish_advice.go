@@ -72,6 +72,26 @@ func draftRuleOptimization(drafts ruleDrafts) engine.RuleOptimization {
 func executedRuleOptimization(polished engine.RuleOptimization, logic, style []engine.AgentRule) engine.RuleOptimization {
 	out := polished
 	out.LogicCards, out.StyleCards = slices.Clone(polished.LogicCards), slices.Clone(polished.StyleCards)
+	for i := range out.LogicCards {
+		if len(out.LogicCards[i].Assertions) > 0 {
+			active := make([]engine.RuleAssertion, 0, len(out.LogicCards[i].Assertions))
+			for _, a := range out.LogicCards[i].Assertions {
+				if !a.Disabled {
+					active = append(active, a)
+				}
+			}
+			out.LogicCards[i].Assertions = active
+		}
+		if len(out.LogicCards[i].Statements) > 0 {
+			active := make([]engine.StatementAssertion, 0, len(out.LogicCards[i].Statements))
+			for _, st := range out.LogicCards[i].Statements {
+				if !st.Disabled {
+					active = append(active, st)
+				}
+			}
+			out.LogicCards[i].Statements = active
+		}
+	}
 	out.Conflicts = []engine.RuleConflict{}
 	covered := map[string]bool{}
 	for _, card := range append(slices.Clone(polished.LogicCards), polished.StyleCards...) {
@@ -145,9 +165,9 @@ func requireNoRuleConflicts(raw json.RawMessage) error {
 	if cfg.RuleOptimization == nil || !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
 		return nil
 	}
-	if len(cfg.RuleOptimization.Conflicts) > 0 {
-		p := issue(422, "RULE_OPTIMIZATION_CONFLICTS", "规则润色结果仍存在未解决的规则冲突，请先修改草稿并重新润色后再发布", "/config/ruleOptimization/conflicts")
-		p.Details = body{"conflicts": cfg.RuleOptimization.Conflicts}
+	if active := cfg.RuleOptimization.ActiveConflicts(); len(active) > 0 {
+		p := issue(422, "RULE_OPTIMIZATION_CONFLICTS", "规则润色结果仍存在未解决的规则冲突，请先修改草稿并重新润色（或人工确认无冲突）后再发布", "/config/ruleOptimization/conflicts")
+		p.Details = body{"conflicts": active}
 		return p
 	}
 	return nil

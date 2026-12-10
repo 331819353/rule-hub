@@ -19,8 +19,9 @@ import (
 
 type apiResultInput struct {
 	apiconnection.ResultEndpoint
-	Columns []dbconnection.ResultColumn `json:"columns"`
-	SortKey []string                    `json:"sortKeyColumnNames"`
+	Columns      []dbconnection.ResultColumn `json:"columns"`
+	SortKey      []string                    `json:"sortKeyColumnNames"`
+	NonUniqueKey bool                        `json:"nonUniqueKey,omitempty"`
 	// samples holds discovered sample values by column name. It is filled only
 	// by automatic registration and is never read from a request body.
 	samples map[string][]string
@@ -48,7 +49,7 @@ func (s *Server) apiResultSettings(rq *request, id string) (apiconnection.Config
 }
 
 func apiResultDescription(input apiResultInput, endpoint apiconnection.ResultEndpoint) (dbconnection.ResultTable, error) {
-	relation := dbconnection.ResultTable{Relation: dbconnection.Relation{Schema: "api", Table: endpoint.Path}, Columns: input.Columns, SortKey: input.SortKey}
+	relation := dbconnection.ResultTable{Relation: dbconnection.Relation{Schema: "api", Table: endpoint.Path}, Columns: input.Columns, SortKey: input.SortKey, NonUniqueKey: input.NonUniqueKey}
 	if relation.Table == "" {
 		relation.Table = "/"
 	}
@@ -172,7 +173,7 @@ func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []
 			key = append(key, row[id])
 		}
 		identity := fingerprint(key)
-		if seen[identity] {
+		if !table.NonUniqueSortKey && seen[identity] {
 			return &apiDuplicateKey{row: authorized}
 		}
 		seen[identity] = true

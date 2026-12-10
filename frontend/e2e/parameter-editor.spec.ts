@@ -188,7 +188,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     const picker = page.getByRole('dialog', { name: '批量添加数据集' })
     await picker.getByRole('checkbox', { name: /postgresql events/ }).check()
     await picker.getByRole('button', { name: '添加所选数据集', exact: true }).click()
-    await expect(page.getByRole('combobox', { name: '结果表', exact: true })).toHaveValue(fixture.tableId)
+    await expect(page.getByRole('combobox', { name: '数据集', exact: true })).toHaveValue(fixture.tableId)
     await page.getByRole('button', { name: '保存', exact: true }).click()
     await expect(page).toHaveURL(/\/scenes\/scene_[a-zA-Z0-9_-]+\?tab=scope$/)
     await expect(page.getByRole('button', { name: '发布版本', exact: true })).toBeEnabled()

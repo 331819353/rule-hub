@@ -436,6 +436,8 @@ type ruleAgentInput struct {
 	DraftRevision int                      `json:"draftRevision"`
 	Drafts        ruleDrafts               `json:"drafts"`
 	Optimization  *engine.RuleOptimization `json:"optimization,omitempty"`
+	Params        map[string]any           `json:"params,omitempty"`
+	UseBoundUnit  bool                     `json:"useBoundUnit,omitempty"`
 	DatasetID     string                   `json:"datasetId,omitempty"`
 	SampleOnly    bool                     `json:"sampleOnly,omitempty"`
 	PrepareData   bool                     `json:"prepareData,omitempty"`
@@ -517,15 +519,25 @@ func (s *Server) reloadPreviewAccess(rq *request) error {
 	return nil
 }
 
-func (s *Server) recheckAgentScene(rq *request, kind string, scene *object) error {
+func (s *Server) recheckAgentSceneWithMode(rq *request, kind string, scene *object, useBoundUnit bool) error {
 	if err := s.reloadPreviewAccess(rq); err != nil {
 		return err
 	}
-	current, err := s.previewAgentScene(rq, kind, scene.Code, scene.DraftRevision)
+	var current *object
+	var err error
+	if useBoundUnit {
+		current, err = s.agentScene(rq, kind, scene.Code, scene.DraftRevision)
+	} else {
+		current, err = s.previewAgentScene(rq, kind, scene.Code, scene.DraftRevision)
+	}
 	if err == nil && !sameDraft(current.Config, scene.Config) {
 		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
 	}
 	return err
+}
+
+func (s *Server) recheckAgentScene(rq *request, kind string, scene *object) error {
+	return s.recheckAgentSceneWithMode(rq, kind, scene, false)
 }
 
 func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (any, int, error) {
@@ -533,7 +545,13 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
-	scene, err := s.previewAgentScene(rq, kind, code, input.DraftRevision)
+	var scene *object
+	var err error
+	if input.UseBoundUnit && operation != "rule-optimization" {
+		scene, err = s.agentScene(rq, kind, code, input.DraftRevision)
+	} else {
+		scene, err = s.previewAgentScene(rq, kind, code, input.DraftRevision)
+	}
 	if err != nil {
 		return nil, 0, err
 	}

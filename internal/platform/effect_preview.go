@@ -94,11 +94,15 @@ func datasetProblem(err error, cfg engine.Config, datasetID string) error {
 }
 
 func (s *Server) collectCompleteEffectDataset(rq *request, cfg engine.Config, datasetID string) (effectSample, *partialRead, error) {
+	return s.collectCompleteEffectDatasetWithParams(rq, cfg, datasetID, nil)
+}
+
+func (s *Server) collectCompleteEffectDatasetWithParams(rq *request, cfg engine.Config, datasetID string, rawParams map[string]any) (effectSample, *partialRead, error) {
 	selected, ok := cfg.ForDataset(datasetID)
 	if !ok {
 		return effectSample{}, nil, invalid("数据集不可用", "/datasetId")
 	}
-	selected, params, _, err := s.prepareUnitPreview(rq, cfg, selected, datasetID, nil)
+	selected, params, _, err := s.prepareUnitPreview(rq, cfg, selected, datasetID, rawParams)
 	if err != nil {
 		return effectSample{}, nil, datasetProblem(err, cfg, datasetID)
 	}

@@ -7,10 +7,9 @@ import type { PreviewSettings } from './Preview'
 import { NewRuleConfiguration, ResourceEditor, ResourceList, isSceneRuleTab, resourceHref } from './Resources'
 import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
-import { ResultTables } from './ResultTables'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
-import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Status, TableScroll, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, TableScroll, useLoad } from './ui'
 import './theme.css'
 import './styles.css'
 import './management.css'
@@ -189,10 +188,14 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (!session || segments.length) return
-    const entry = navModules.find(module => canNavigate(module, session.capabilities))?.key || 'sources'
-    navigate('/' + entry, { replace: true, force: true })
-  }, [session, segments.length, navigate])
+    if (!session) return
+    if (!segments.length) {
+      const entry = navModules.find(module => canNavigate(module, session.capabilities))?.key || 'sources'
+      navigate('/' + entry, { replace: true, force: true })
+    } else if (currentKey === 'result-tables') {
+      navigate((pathScope ? recordPath(pathScope) : '') + '/sources', { replace: true, force: true })
+    }
+  }, [session, segments.length, currentKey, pathScope, navigate])
 
   function follow(event: MouseEvent<HTMLAnchorElement>, address: string, keepForm = false) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
@@ -232,7 +235,7 @@ function App() {
         <div className="login-content">
           <Brand compact />
           <div className="login-heading"><h1>登录规则管理平台</h1>
-            <p className="muted">登录后管理数据源、规则和发布版本。</p>
+            <p className="muted">登录后管理数据源、统一参数、分析单元、规则配置与分析主题。</p>
           </div>
           {probed.loading && <Loading label="正在检查登录状态" />}
           {isUnauthorized && <a className="button button-primary login-action" href={withBase(adminPath + '/auth/login?returnTo=' + encodeURIComponent(withBase(targetPath)))}>
@@ -258,13 +261,10 @@ function App() {
     const assetNavigation = <nav className="route-tabs" aria-label="资产管理页签">
       {link('/sources', '数据源')}{link('/parameter-assets', '参数管理')}
     </nav>
-    if (currentKey === 'sources') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
-      navigation={assetNavigation} sourceId={detail} key={base + '/' + (detail || '')} />
+    if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
+      navigation={assetNavigation} sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
       canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={assetNavigation} key={base} />
-    if (currentKey === 'result-tables' && permitted(capabilities, 'resultTable.manage')) return <ResultTables {...common}
-      tableId={detail} userId={session!.user.userId} canGrant={session!.user.role === 'admin'} sourceId={route.searchParams.get('sourceId') || undefined}
-      key={base + '/result-tables/' + (detail || '')} />
     if (managementPage) {
       if (!management.some(module => module.key === managementKey)) return <Card><Empty>当前账号没有此管理页面的访问权限。</Empty></Card>
       switch (managementKey) {
@@ -303,9 +303,9 @@ function App() {
       <div className="topbar-brand"><Button ref={menuTrigger} className="mobile-toggle icon-button" aria-label={menu ? '关闭导航' : '打开导航'}
         aria-expanded={menu} aria-controls="workspace-navigation" onClick={() => menu ? dismissMenu() : setMenu(true)}>
         {menu ? <X size={20} /> : <Menu size={20} />}
-      </Button><Brand /></div>
+      </Button><Brand href="/sources" onNavigate={event => follow(event, '/sources')} /></div>
       <div className="topbar-actions" inert={menu || undefined}>
-        <AccountMenu displayName={displayName} user={session.user} onLogout={requestLogout} />
+        <AccountMenu displayName={displayName} user={session.user} scope={scope} onLogout={requestLogout} />
       </div>
     </header>
     <div className="workspace-shell">
@@ -336,15 +336,26 @@ function App() {
   </div>
 }
 
-function Brand({ compact = false }: { compact?: boolean }) {
-  return <div className="brand">
+function Brand({ compact = false, href, onNavigate }: { compact?: boolean; href?: string; onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void }) {
+  const content = <>
     <img className="brand-symbol" src={brandMark} alt="" width={36} height={36} />
     <strong lang="en">Rule Hub</strong>
     {!compact && <span className="brand-name">规则管理平台</span>}
-  </div>
+  </>
+  if (href) {
+    return <a className="brand" href={withBase(href)} onClick={onNavigate} title="返回首页（资产管理）" style={{ textDecoration: 'none', color: 'inherit' }}>
+      {content}
+    </a>
+  }
+  return <div className="brand">{content}</div>
 }
 
-function AccountMenu({ displayName, user, onLogout }: { displayName: string; user: Session['user']; onLogout: () => void }) {
+function AccountMenu({ displayName, user, scope, onLogout }: {
+  displayName: string
+  user: Session['user']
+  scope?: string
+  onLogout: () => void
+}) {
   const details = useRef<HTMLDetailsElement>(null)
   useEffect(() => {
     function closeOutside(event: PointerEvent) {
@@ -364,7 +375,9 @@ function AccountMenu({ displayName, user, onLogout }: { displayName: string; use
   }}>
     <summary aria-label="账号菜单"><span className="avatar"><UserRound size={16} aria-hidden="true" /></span><span className="account-name">{displayName}</span><ChevronDown size={14} aria-hidden="true" /></summary>
     <div className="account-menu"><strong>{displayName}</strong>
-      <small>{user.role === 'admin' ? '管理员' : '普通用户'}</small>
+      <small>角色：{user.role === 'admin' ? '管理员' : '普通用户'}</small>
+      <small>账号 ID：<code>{user.userId}</code></small>
+      {scope && <small>工作空间：<code>{scope}</code></small>}
       {user.email && <small>{user.email}</small>}
       <Button onClick={onLogout}><LogOut size={16} aria-hidden="true" />退出登录</Button>
     </div>
@@ -377,9 +390,18 @@ type VersionRecord = Version & {
   publisherCurrentBinding?: { account: string; name?: string }
 }
 
+const friendlyAccountLabels: Record<string, string> = {
+  primary: '本地管理员',
+  secondary: '本地协作成员',
+  user_support_a: '本地管理员',
+  user_support_b: '本地协作成员',
+}
+
 function ReleasePublisher({ version }: { version: VersionRecord }) {
   const { publishedBy, publishedByName, publishedByAccount, publisherCurrentBinding } = version
-  return <>{publishedByName || publishedByAccount || publishedBy || '历史记录未留存'}
+  const rawActor = publishedByName || publishedByAccount || publishedBy || ''
+  const friendly = friendlyAccountLabels[rawActor] ? `${friendlyAccountLabels[rawActor]}（${rawActor}）` : (rawActor || '历史记录未留存')
+  return <>{friendly}
     {publishedByName && publishedByAccount && publishedByName !== publishedByAccount && <small className="subline">{publishedByAccount}</small>}
     {publisherCurrentBinding && <small className="subline">当前绑定 {[publisherCurrentBinding.name, publisherCurrentBinding.account].filter(Boolean).join(' · ')}</small>}
   </>
@@ -388,23 +410,52 @@ function ReleasePublisher({ version }: { version: VersionRecord }) {
 function VersionIndex({ link }: { link: (href: string, label: string) => ReactNode }) {
   const result = useLoad(signal => collect<VersionRecord>('/catalog/versions', signal), '/catalog/versions')
   const [search, setSearch] = useState('')
-  const visible = result.data?.filter(item => !search || [item.code, item.name, item.changeNote].some(value => value?.toLowerCase().includes(search.toLowerCase())))
+  const [kindFilter, setKindFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const allValid = result.data?.filter(item => item.objectType !== 'conclusionService')
+  const visible = allValid?.filter(item => {
+    if (kindFilter !== 'all' && item.objectType !== kindFilter) return false
+    if (statusFilter !== 'all' && item.status !== statusFilter) return false
+    if (search.trim()) {
+      const q = search.trim().toLowerCase()
+      return [item.code, item.name, item.changeNote, item.publishedBy, item.publishedByName].some(value => value?.toLowerCase().includes(q))
+    }
+    return true
+  })
+  const filtered = Boolean(search.trim() || kindFilter !== 'all' || statusFilter !== 'all')
   return <>
-    <PageHead title="版本记录" />
-    <Card title="发布历史" actions={<SearchInput label="筛选版本" value={search} placeholder="按编码或说明筛选" onChange={event => setSearch(event.target.value)} />}>
+    <PageHead title="版本记录" description="统一检索分析单元、规则配置与分析主题的发布历史及当前生效状态。" />
+    <Card title="发布历史" actions={<>
+      <SearchInput label="筛选版本" value={search} placeholder="按名称、编码或变更说明筛选" onChange={event => setSearch(event.target.value)} />
+      <Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>
+        <option value="all">全部类型</option>
+        <option value="scene">分析单元</option>
+        <option value="ruleConfiguration">规则配置</option>
+        <option value="topic">分析主题</option>
+      </Select>
+      <Select label="版本状态" value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
+        <option value="all">全部状态</option>
+        <option value="current">当前生效</option>
+        <option value="historical">历史版本</option>
+        <option value="retired">已下线</option>
+      </Select>
+    </>}>
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
       {visible && (visible.length ? <TableScroll label="发布历史"><table>
         <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发版人</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
         <tbody>{visible.map((item, index) => {
-          const type = (Object.entries(resources) as [ResourceType, { capability: string; label: string }][]).find(([, metadata]) => metadata.capability === item.objectType)?.[0]
+          const type: ResourceType | undefined = item.objectType === 'ruleConfiguration'
+            ? 'rule-configurations'
+            : (Object.entries(resources) as [ResourceType, { capability: string; label: string }][]).find(([k, metadata]) => k !== 'rule-configurations' && metadata.capability === item.objectType)?.[0]
+          const typeLabel = item.objectType === 'ruleConfiguration' ? '规则配置' : type ? resources[type].label : item.objectType
           return <tr key={index}>
-            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code) + (type === 'topics' || type === 'scenes' ? '' : '?tab=versions'), item.name || item.code) : textValue(item.code)}
-              {type && <small className="subline">{resources[type].label}</small>}</td>
+            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code, type === 'rule-configurations'), item.name || item.code) : textValue(item.code)}
+              <small className="subline">{typeLabel}{item.code && item.name ? ` · ${item.code}` : ''}</small></td>
             <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}</td>
           </tr>
         })}</tbody>
-      </table></TableScroll> : <Empty>{search ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}
+      </table></TableScroll> : <Empty>{filtered ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}
     </Card>
   </>
 }

@@ -92,7 +92,19 @@ function ConclusionTable({ section, index, styled }: {
   </table></TableScroll>
 }
 
-function EvidenceRows({ items }: { items: ConclusionEvidence[] }) {
+function humanTechnicalLabel(prefix: string, raw: string | undefined, names?: Map<string, string>) {
+  if (!raw) return ''
+  const mapped = names?.get(raw)
+  if (mapped) return `${prefix}「${mapped}」`
+  if (/^(?:section|ds)_[0-9a-f-]{8,}$/i.test(raw)) return ''
+  return `${prefix} ${raw}`
+}
+
+function EvidenceRows({ items, datasetNames, sectionNames }: {
+  items: ConclusionEvidence[]
+  datasetNames?: Map<string, string>
+  sectionNames?: Map<string, string>
+}) {
   const detailed = items.filter(item =>
     (item.values && Object.keys(item.values).length > 0) ||
     (item.data && Object.keys(item.data).length > 0) ||
@@ -104,25 +116,28 @@ function EvidenceRows({ items }: { items: ConclusionEvidence[] }) {
   return <details className="rule-flow-disclosure">
     <summary>依据证据（{detailed.length}）</summary>
     <ul className="rule-flow-notes">{detailed.map((item, index) => {
-      const pairs = item.values && Object.keys(item.values).length
+      const pairs = (item.values && Object.keys(item.values).length
         ? Object.entries(item.values)
         : item.data && Object.keys(item.data).length
           ? Object.entries(item.data).map(([k, v]) => [k, textValue(v)] as const)
           : []
+      ).filter(([k, v]) => k.trim() !== '' || String(v).trim() !== '')
+      const resolveDataset = (id?: string) => id ? (datasetNames?.get(id) ?? (/^ds_[0-9a-f-]{8,}$/i.test(id) ? '数据集' : id)) : ''
       const locator = [
-        item.sectionCode && `章节 ${item.sectionCode}`,
-        item.datasetId && `数据集 ${item.datasetId}`,
+        humanTechnicalLabel('章节', item.sectionCode, sectionNames),
+        humanTechnicalLabel('数据集', item.datasetId, datasetNames),
         item.row ? `第 ${item.row} 行` : '',
         item.sourceDataset && item.sourceRows?.length
-          ? `源自 ${item.sourceDataset} 第 ${item.sourceRows.join('、')} 行${(item.sourceRowCount ?? 0) > item.sourceRows.length ? `等 ${item.sourceRowCount} 行` : ''}`
+          ? `源自 ${resolveDataset(item.sourceDataset)} 第 ${item.sourceRows.join('、')} 行${(item.sourceRowCount ?? 0) > item.sourceRows.length ? `等 ${item.sourceRowCount} 行` : ''}`
           : '',
-        ...Object.entries(item.joinedSources ?? {}).map(([id, rows]) => `关联 ${id} 第 ${rows.join('、')} 行`),
+        ...Object.entries(item.joinedSources ?? {}).map(([id, rows]) => `关联 ${resolveDataset(id)} 第 ${rows.join('、')} 行`),
       ].filter(Boolean).join(' · ')
+      const formattedPairs = pairs.map(([k, v]) => k ? `${k}=${v}` : String(v)).filter(Boolean).join('，')
       return <li key={item.id ?? index}>
         {locator && <strong>{locator}</strong>}
-        {locator && pairs.length > 0 ? '：' : ''}
-        {pairs.map(([k, v]) => `${k}=${v}`).join('，')}
-        {!locator && !pairs.length && (item.id || `证据 ${index + 1}`)}
+        {locator && formattedPairs ? '：' : ''}
+        {formattedPairs}
+        {!locator && !formattedPairs && `证据记录 #${index + 1}`}
       </li>
     })}</ul>
   </details>
@@ -141,8 +156,18 @@ function isWideSection(section: TopicConclusionSection): boolean {
   return length > WIDE_TEXT_LENGTH
 }
 
-export function TopicConclusion({ report, label = '主题结论' }: { report: TopicConclusionReport; label?: string }) {
+export function TopicConclusion({ report, label = '主题结论', datasetNames, sectionNames }: {
+  report: TopicConclusionReport; label?: string; datasetNames?: Map<string, string>; sectionNames?: Map<string, string>
+}) {
   const styled = (text: string, path: string) => <ConclusionText text={text} parts={report.styledText?.[path]} />
+  const mergedDatasets = new Map<string, string>(datasetNames)
+  for (const ds of report.processedDatasets ?? []) {
+    if (ds.id && ds.name && !mergedDatasets.has(ds.id)) mergedDatasets.set(ds.id, ds.name)
+    if (ds.source && (ds.sourceName || ds.name) && !mergedDatasets.has(ds.source)) mergedDatasets.set(ds.source, ds.sourceName || ds.name)
+    for (const [jid, jname] of Object.entries(ds.joinedNames ?? {})) {
+      if (jid && jname && !mergedDatasets.has(jid)) mergedDatasets.set(jid, jname)
+    }
+  }
   return <article className="card-stack topic-conclusion-report" aria-label={label}>
     <header className="topic-report-title">
       <span className="topic-report-symbol"><FileBarChart2 size={22} aria-hidden="true" /></span>
@@ -162,6 +187,6 @@ export function TopicConclusion({ report, label = '主题结论' }: { report: To
     {report.recompute && <RecomputeSummary check={report.recompute} />}
     {report.verification && <VerificationSummary report={report.verification} />}
     {!!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}
-    {!!report.evidence?.length && <EvidenceRows items={report.evidence} />}
+    {!!report.evidence?.length && <EvidenceRows items={report.evidence} datasetNames={mergedDatasets} sectionNames={sectionNames} />}
   </article>
 }

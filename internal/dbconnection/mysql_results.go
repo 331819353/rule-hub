@@ -69,7 +69,7 @@ func catalogMySQLResults(ctx context.Context, cfg Config, password, search strin
 	result := []Relation{}
 	err := withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
 		rows, err := q.QueryContext(ctx, `SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.tables
-			WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE' AND INSTR(LOWER(TABLE_NAME),LOWER(?))>0
+			WHERE TABLE_SCHEMA=? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') AND INSTR(LOWER(TABLE_NAME),LOWER(?))>0
 			ORDER BY TABLE_NAME LIMIT 200`, cfg.Database, search)
 		if err != nil {
 			return err
@@ -121,9 +121,13 @@ func mysqlResultDescription(ctx context.Context, q mysqlQueryer, cfg Config, rel
 	if cfg.ConnectorType == "starrocks" {
 		err = q.QueryRowContext(ctx, `SELECT TABLE_MODEL, CAST(TABLE_ID AS VARCHAR) FROM information_schema.tables_config
 			WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, args...).Scan(&model, &result.Identity)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = q.QueryRowContext(ctx, `SELECT TABLE_TYPE FROM information_schema.tables
+				WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')`, args...).Scan(&result.Identity)
+		}
 	} else {
 		err = q.QueryRowContext(ctx, `SELECT CONCAT(COALESCE(ENGINE,''), ':', COALESCE(CAST(CREATE_TIME AS CHAR),'')) FROM information_schema.tables
-			WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'`, args...).Scan(&result.Identity)
+			WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')`, args...).Scan(&result.Identity)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, ErrResultTableNotFound
@@ -164,14 +168,24 @@ func mysqlResultDescription(ctx context.Context, q mysqlQueryer, cfg Config, rel
 	if err := rows.Close(); err != nil {
 		return result, err
 	}
+	if len(result.Columns) == 0 {
+		return result, ErrResultTableNotFound
+	}
 	if cfg.ConnectorType == "starrocks" {
-		if !slices.Contains([]string{"PRIMARY_KEYS", "PRI_KEYS", "UNIQUE_KEYS", "UNQ_KEYS"}, model) || !mysqlKeyAvailable(result.Columns, keys) {
-			return result, ErrResultTableKey
+		if slices.Contains([]string{"PRIMARY_KEYS", "PRI_KEYS", "UNIQUE_KEYS", "UNQ_KEYS"}, model) && mysqlKeyAvailable(result.Columns, keys) {
+			result.SortKey = keys
+			return result, nil
 		}
-		result.SortKey = keys
+		result.SortKey = fallbackSortKey(result.Columns)
+		result.NonUniqueKey = true
 		return result, nil
 	}
 	result.SortKey, err = mysqlStableKey(ctx, q, args, result.Columns)
+	if errors.Is(err, ErrResultTableKey) {
+		result.SortKey = fallbackSortKey(result.Columns)
+		result.NonUniqueKey = true
+		return result, nil
+	}
 	return result, err
 }
 

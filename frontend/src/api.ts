@@ -227,7 +227,16 @@ export type ResultTable = {
   sortKeyFieldIds?: string[]
   organizationFieldId?: string
 }
-export type SourceTable = ResultTable & { sourceId: string; sourceName: string; connectorType?: string; queryInputs?: string[] }
+export type SourceTable = ResultTable & {
+  sourceId: string
+  sourceName: string
+  connectorType?: string
+  queryInputs?: string[]
+  schema?: string
+  table?: string
+  registered?: boolean
+  sampleValues?: Record<string, string[]>
+}
 
 // Use the registered API result kind when an older table listing omits its
 // connector type, so that editing still offers the dataset's controllable inputs.
@@ -237,6 +246,27 @@ export function isAPITable(table?: SourceTable) {
 
 export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
   return collect<SourceTable>(base + '/result-tables', signal)
+}
+
+export function listSourceDatasets(base: string, sourceId: string, q = '', signal?: AbortSignal): Promise<SourceTable[]> {
+  const query = q.trim() ? '?q=' + encodeURIComponent(q.trim()) : ''
+  return collect<SourceTable>(base + '/sources/' + encodeURIComponent(sourceId) + '/datasets' + query, signal)
+}
+
+export async function ensureSourceDatasets(
+  base: string,
+  sourceId: string,
+  csrf: string,
+  body: { items?: { schema: string; table: string; name?: string }[]; refresh?: boolean },
+  signal?: AbortSignal,
+): Promise<SourceTable[]> {
+  const res = await admin<Collection<SourceTable>>(base + '/sources/' + encodeURIComponent(sourceId) + '/datasets/ensure', {
+    method: 'POST',
+    csrf,
+    body,
+    signal,
+  })
+  return res.items ?? []
 }
 
 export const resources = {

@@ -1,4 +1,4 @@
-import { ArrowUp, PanelRightOpen, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, PanelRightOpen, X } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Button } from './ui'
 
@@ -22,12 +22,16 @@ export function EffectPreviewLayout({ children, editorTab, editorLabel = '主题
   }
 
   return <div className="topic-preview-layout" data-preview-open={visible} data-editor-tab={editorTab}>
-    {!visible && <div className="topic-preview-toolbar">
-      <Button ref={restorePreview} className="icon-button" aria-label="恢复效果预览" title="恢复效果预览"
+    {!visible ? <div className="topic-preview-toolbar">
+      <Button ref={restorePreview} className="compact-button" aria-label="恢复效果预览" title="展开效果预览"
         aria-expanded={false} aria-controls={previewId} onClick={() => {
           setVisible(true)
           window.requestAnimationFrame(() => goTo(previewScreen.current))
-        }}><PanelRightOpen size={17} aria-hidden="true" /></Button>
+        }}><PanelRightOpen size={17} aria-hidden="true" />展开效果预览</Button>
+    </div> : <div className="topic-preview-toolbar topic-preview-jump">
+      <Button className="compact-button" onClick={() => goTo(previewScreen.current)}>
+        <ArrowDown size={16} aria-hidden="true" />跳至效果预览
+      </Button>
     </div>}
     <section className="topic-screen" aria-label={editorLabel} ref={editor} tabIndex={-1}>
       {children}

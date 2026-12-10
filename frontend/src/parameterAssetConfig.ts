@@ -6,6 +6,13 @@ export const parameterShapes = { scalar: '单值', list: '清单', range: '区�
 export type ParameterShape = keyof typeof parameterShapes
 export const rangeParameterTypes: readonly string[] = ['date', 'timestamp', 'integer', 'decimal']
 
+export type ParameterReference = {
+  kind: string
+  code: string
+  name?: string
+  versions?: number[]
+}
+
 export type ParameterAsset = {
   scope?: string
   ownerId?: string
@@ -16,6 +23,7 @@ export type ParameterAsset = {
   type: ParameterType
   shape?: ParameterShape
   default?: unknown
+  references?: ParameterReference[]
 }
 
 export type UnitParameterTarget = {

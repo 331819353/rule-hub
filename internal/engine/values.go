@@ -31,6 +31,8 @@ func supportedOperator(kind, operator string) bool {
 		return supportedType(kind)
 	case "eq", "neq", "in", "notIn":
 		return supportedType(kind) && kind != "stringList"
+	case "contains", "notContains":
+		return kind == "string"
 	}
 	return orderedType(kind) && slices.Contains([]string{"gt", "gte", "lt", "lte"}, operator)
 }
@@ -186,6 +188,15 @@ func matchOperator(kind, operator string, left, right any) bool {
 	if operator == "in" || operator == "notIn" {
 		found := slices.ContainsFunc(right.([]any), func(item any) bool { return compare(kind, left, item) == 0 })
 		return found == (operator == "in")
+	}
+	if operator == "contains" || operator == "notContains" {
+		ls, lok := left.(string)
+		rs, rok := right.(string)
+		if !lok || !rok {
+			return false
+		}
+		found := strings.Contains(strings.ToLower(ls), strings.ToLower(rs))
+		return found == (operator == "contains")
 	}
 	result := compare(kind, left, right)
 	switch operator {

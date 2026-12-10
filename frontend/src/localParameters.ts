@@ -104,3 +104,30 @@ export function bindLocalTarget(row: DatasetTargets, targetId: string | undefine
   if (linked) return { ...dataset, filter: linked }
   return { ...dataset, filter: { all: [...(Array.isArray(existing.all) ? existing.all : [existing]), clause] } }
 }
+
+function stripLocalCondition(value: unknown, id: string): JsonObject | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const cond = objectValue(value)
+  if (cond.localParameterId === id) return undefined
+  const group = Array.isArray(cond.all) ? 'all' : Array.isArray(cond.any) ? 'any' : undefined
+  if (!group) return cond
+  const kept = arrayValue<unknown>(cond[group]).map(child => stripLocalCondition(child, id)).filter((c): c is JsonObject => c !== undefined)
+  if (!kept.length) return undefined
+  if (kept.length === 1 && !Array.isArray(kept[0].all) && !Array.isArray(kept[0].any)) return kept[0]
+  return { ...cond, [group]: kept }
+}
+
+export function unbindLocalParameter(datasets: SceneDataset[], id: string): SceneDataset[] {
+  return datasets.map(dataset => {
+    if (!datasetUsesLocal(dataset, id)) return dataset
+    const nextFilter = dataset.filter ? stripLocalCondition(dataset.filter, id) : undefined
+    const nextAPIFilters = dataset.apiInputFilters
+      ?.map(filter => ({ ...filter, values: filter.values.filter(v => v.localParameterId !== id) }))
+      .filter(filter => filter.values.length > 0)
+    return {
+      ...dataset,
+      filter: nextFilter,
+      apiInputFilters: nextAPIFilters?.length ? nextAPIFilters : undefined,
+    }
+  })
+}

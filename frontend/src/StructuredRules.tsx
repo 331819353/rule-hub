@@ -1,30 +1,92 @@
+import { useState } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject, type SourceTable } from './api'
 import { ActionEditor, ColumnEditor, ConditionEditor, DerivedFieldEditor } from './RuleEditor'
-import { datasetAlias, sceneDatasets, type SceneEditProps } from './SceneFields'
-import { AddButton, Guidance, OrderButtons, RemoveButton, TextInput } from './ui'
+import { datasetAlias, sceneDatasetNames, sceneDatasets, withSceneDatasets, type SceneEditProps } from './SceneFields'
+import { AddButton, OrderButtons, RemoveButton, Select, TextInput } from './ui'
 
 export function StructuredRules({ config, change, readOnly, tables }: SceneEditProps & { tables?: SourceTable[] }) {
-  const first = sceneDatasets(config, tables)[0]
-  const table = tables?.find(item => item.tableId === first?.tableId)
+  const allDatasets = sceneDatasets(config, tables)
+  const configuredDatasets = allDatasets.filter(ds => {
+    const t = tables?.find(item => item.tableId === ds.tableId)
+    return Boolean(t?.fields?.length)
+  })
+  const [selectedDatasetId, setSelectedDatasetId] = useState('')
+  if (!configuredDatasets.length) return null
+
+  const activeDataset = configuredDatasets.find(ds => ds.datasetId === selectedDatasetId) ?? configuredDatasets[0]
+  const activeIndex = allDatasets.findIndex(ds => ds.datasetId === activeDataset.datasetId)
+  const table = tables?.find(item => item.tableId === activeDataset.tableId)
   if (!table?.fields?.length) return null
+
+  const datasetNames = sceneDatasetNames(allDatasets, tables)
   const scope = objectValue(config.dataScope)
-  if (scope.tableId && scope.tableId !== table.tableId) {
-    return <Guidance>原有结构化规则绑定了另一张表。将对应结果表设为首个数据集后可编辑。</Guidance>
-  }
+  const hasPerDatasetRules = Boolean(
+    activeDataset.derivedFields?.length || activeDataset.columns?.length || activeDataset.logicRules?.length || activeDataset.styleRules?.length,
+  )
+  const inheritsLegacyTopLevel = !hasPerDatasetRules && scope.tableId === table.tableId
+
   const physical = table.fields
-  const derived = arrayValue<Field & { allowedValues?: unknown[] }>(config.derivedFields)
+  const derived = hasPerDatasetRules
+    ? arrayValue<Field & { allowedValues?: unknown[] }>(activeDataset.derivedFields)
+    : inheritsLegacyTopLevel
+      ? arrayValue<Field & { allowedValues?: unknown[] }>(config.derivedFields)
+      : []
   const fields = [...physical, ...derived]
-  const columns = scope.tableId ? arrayValue<JsonObject>(config.columns)
-    : physical.map(field => ({ fieldId: field.fieldId, label: field.alias || field.fieldId, visible: true }))
-  const patch = (updates: JsonObject) => change({ ...config, dataScope: { ...scope, tableId: table.tableId }, columns, ...updates })
-  return <details className="card rule-flow-disclosure"><summary>结构化条件与派生字段</summary>
+  const columns = activeDataset.columns?.length
+    ? arrayValue<JsonObject>(activeDataset.columns)
+    : inheritsLegacyTopLevel && arrayValue<JsonObject>(config.columns).length
+      ? arrayValue<JsonObject>(config.columns)
+      : physical.map(field => ({ fieldId: field.fieldId, label: field.alias || field.fieldId, visible: true }))
+  const rawLogicRules = hasPerDatasetRules ? activeDataset.logicRules : inheritsLegacyTopLevel ? config.logicRules : []
+  const rawStyleRules = hasPerDatasetRules ? activeDataset.styleRules : inheritsLegacyTopLevel ? config.styleRules : []
+
+  function patch(updates: JsonObject) {
+    if (Array.isArray(config.datasets) && activeIndex >= 0) {
+      const updatedDataset = {
+        ...activeDataset,
+        derivedFields: derived as unknown as JsonObject[],
+        columns,
+        logicRules: arrayValue<JsonObject>(rawLogicRules),
+        styleRules: arrayValue<JsonObject>(rawStyleRules),
+        ...updates,
+      }
+      const nextDatasets = allDatasets.map((ds, idx) => idx === activeIndex ? updatedDataset : ds)
+      const nextConfig = withSceneDatasets(config, nextDatasets)
+      if (activeIndex === 0 && (!scope.tableId || scope.tableId === table!.tableId)) {
+        change({
+          ...nextConfig,
+          dataScope: { ...scope, tableId: table!.tableId },
+          derivedFields: updatedDataset.derivedFields,
+          columns: updatedDataset.columns,
+          logicRules: updatedDataset.logicRules,
+          styleRules: updatedDataset.styleRules,
+        })
+      } else {
+        change(nextConfig)
+      }
+      return
+    }
+    change({ ...config, dataScope: { ...scope, tableId: table!.tableId }, columns, ...updates })
+  }
+
+  return <details className="card rule-flow-disclosure"><summary>结构化条件、派生字段与展示列</summary>
     <div className="fields rule-disclosure-content">
-      <p className="muted">以下设置作用于首个数据集「{datasetAlias(first) || table.name || table.tableId}」。逻辑规则按顺序执行，随后应用样式规则。</p>
+      {configuredDatasets.length > 1 ? <div className="field-grid">
+        <Select label="目标数据集" value={activeDataset.datasetId} onChange={event => setSelectedDatasetId(event.target.value)}>
+          {configuredDatasets.map(ds => {
+            const count = (ds.logicRules?.length ?? 0) + (ds.styleRules?.length ?? 0) + (ds.derivedFields?.length ?? 0)
+            return <option key={ds.datasetId} value={ds.datasetId}>
+              {datasetNames.get(ds.datasetId) || datasetAlias(ds) || ds.datasetId}{count > 0 ? `（已配 ${count} 项）` : ''}
+            </option>
+          })}
+        </Select>
+      </div> : <p className="muted">以下结构化条件、派生字段与展示列作用于数据集「{datasetAlias(activeDataset) || table.name || table.tableId}」。</p>}
       <DerivedFieldEditor value={derived} change={derivedFields => patch({ derivedFields })} readOnly={readOnly} />
       {(['logicRules', 'styleRules'] as const).map(key => {
         const style = key === 'styleRules'
         const label = style ? '结构化样式' : '结构化逻辑'
-        const rules = [...arrayValue<JsonObject>(config[key])].sort((a, b) => Number(a.order) - Number(b.order))
+        const sourceRules = style ? rawStyleRules : rawLogicRules
+        const rules = [...arrayValue<JsonObject>(sourceRules)].sort((a, b) => Number(a.order) - Number(b.order))
         const replace = (items: JsonObject[]) => patch({ [key]: items.map((rule, i) => ({ ...rule, order: i + 1 })) })
         return <section className="fields" key={key}>
           <div className="inline-heading"><h3>{label}</h3>{!readOnly && <AddButton onClick={() => replace([...rules, {
@@ -52,7 +114,11 @@ export function StructuredRules({ config, change, readOnly, tables }: SceneEditP
           })}
         </section>
       })}
-      <details className="rule-flow-disclosure"><summary>展示列（{columns.length}）</summary><div className="rule-disclosure-content"><ColumnEditor fields={fields} value={columns} change={columns => patch({ columns })} readOnly={readOnly} /></div></details>
+      <details className="rule-flow-disclosure"><summary>展示列（已显示 {columns.filter(c => c.visible === true).length}/{columns.length}）</summary>
+        <div className="rule-disclosure-content">
+          <ColumnEditor fields={fields} value={columns} change={nextCols => patch({ columns: nextCols })} readOnly={readOnly} />
+        </div>
+      </details>
     </div>
   </details>
 }

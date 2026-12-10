@@ -24,6 +24,7 @@ type Table struct {
 	MetadataRevision    int      `json:"metadataRevision"`
 	Fields              []Field  `json:"fields"`
 	SortKeyFieldIDs     []string `json:"sortKeyFieldIds"`
+	NonUniqueSortKey    bool     `json:"nonUniqueSortKey,omitempty"`
 	OrganizationFieldID string   `json:"organizationFieldId,omitempty"`
 }
 
@@ -52,6 +53,11 @@ type Dataset struct {
 	// parameter library. Several parameters are joined with commas into the one
 	// value the input receives.
 	APIInputParams []DatasetAPIInputParam `json:"apiInputParams,omitempty"`
+	// Per-dataset structured derived fields, rules, and display columns (L-03).
+	DerivedFields []DerivedField `json:"derivedFields,omitempty"`
+	Columns       []ConfigColumn `json:"columns,omitempty"`
+	LogicRules    []Rule         `json:"logicRules,omitempty"`
+	StyleRules    []Rule         `json:"styleRules,omitempty"`
 }
 
 // DatasetAPIInputParam assigns library parameters to one controllable input.

@@ -332,6 +332,17 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 			return nil, nil, nil, empty, err
 		}
 		data = principal.Data
+		if binding.Provisioned {
+			view := *rq
+			view.tenant, view.ownerMode = t, true
+			live := view.dataGrantsFor(topic.OwnerID, true)
+			merged := make(map[string]grant, len(live)+len(principal.Data))
+			maps.Copy(merged, live)
+			for tableID, g := range principal.Data {
+				merged[tableID] = g
+			}
+			data = merged
+		}
 	} else {
 		view := *rq
 		view.tenant, view.ownerMode = t, true

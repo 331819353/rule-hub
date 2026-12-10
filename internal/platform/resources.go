@@ -127,10 +127,10 @@ func objectCaps(rq *request, kind string, o *object) []string {
 		if !rq.ownerMode && !isService(kind) && kind != ruleConfigurations {
 			caps = append(caps, prefix+"grant")
 		}
-		if rq.ownerMode && rq.admin() && (kind == "scenes" || kind == "topics") {
+		if rq.ownerMode && rq.admin() && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
 			caps = append(caps, "content.transfer")
 		}
-		if isService(kind) {
+		if isService(kind) || kind == "scenes" || kind == ruleConfigurations || kind == "topics" {
 			caps = append(caps, prefix+"enable", prefix+"disable")
 		}
 	}
@@ -361,8 +361,9 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				access := rq.objectAccess(o)
 				if kind == ruleConfigurations {
 					access = ruleConfigurationAccess(rq, code)
-					if access != "" {
-						o.Grants = rq.tenant.Resources["scenes"][code].Grants
+					unitCode := ruleConfigurationUnitCode(rq.tenant, code)
+					if access != "" && rq.tenant.Resources["scenes"][unitCode] != nil {
+						o.Grants = rq.tenant.Resources["scenes"][unitCode].Grants
 					}
 				}
 				if access == "" || (q.Get("code") != "" && q.Get("code") != code) || !strings.Contains(nameOf(o.Config), q.Get("name")) ||
@@ -376,9 +377,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			return listing(matches), 200, nil
 		case http.MethodPost:
-			if kind == ruleConfigurations {
-				return nil, 0, missing()
-			}
 			var input struct {
 				Code   string          `json:"code"`
 				Config json.RawMessage `json:"config"`
@@ -390,19 +388,30 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if err != nil {
 				return nil, 0, err
 			}
-			if (kind == "scenes" || kind == "topics") && input.Code == "" {
+			input.Code = strings.TrimSpace(input.Code)
+			if (kind == "scenes" || kind == ruleConfigurations || kind == "topics") && input.Code == "" {
+				prefix := objectTypes[kind]
+				if kind == ruleConfigurations {
+					prefix = "rule"
+				}
 				for {
-					input.Code = objectTypes[kind] + "_" + randomToken()[:16]
+					input.Code = prefix + "_" + randomToken()[:16]
 					if _, exists := items[input.Code]; !exists {
 						break
 					}
 				}
 			}
 			if !codePattern.MatchString(input.Code) {
-				return nil, 0, invalid("编码须为 1 至 64 位字母、数字、连字符或下划线", "/code")
+				return nil, 0, invalid("编码须为 1 至 64 位字母、数字、连字符或下划线，且以字母或数字开头", "/code")
 			}
-			if _, exists := items[input.Code]; exists {
+			if existing, exists := items[input.Code]; exists && existing.DeletedAt == nil {
 				return nil, 0, issue(409, "DUPLICATE_CODE", "编码已存在", "/code")
+			}
+			if kind == ruleConfigurations {
+				input.Config, err = s.prepareRuleConfiguration(rq, input.Code, input.Config)
+				if err != nil {
+					return nil, 0, err
+				}
 			}
 			input.Config = dropStaleRuleOptimization(kind, input.Config)
 			if err := s.configShape(kind, input.Config); err != nil {
@@ -643,16 +652,29 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return response, 200, nil
 	case action == "publish" && method == http.MethodPost:
 		return s.publish(rq, kind, o)
-	case isService(kind) && (action == "enable" || action == "disable") && method == http.MethodPost:
+	case (isService(kind) || kind == "scenes" || kind == ruleConfigurations || kind == "topics") && (action == "enable" || action == "disable") && method == http.MethodPost:
+		if !rq.canManageObject(kind, o) {
+			return nil, 0, denied()
+		}
 		if action == "enable" {
 			if o.CurrentVersion == nil {
 				return nil, 0, missing()
 			}
-			if err := s.validate(rq, kind, o.Versions[*o.CurrentVersion].Config); err != nil {
-				return nil, 0, err
+			if isService(kind) {
+				if err := s.validate(rq, kind, o.Versions[*o.CurrentVersion].Config); err != nil {
+					return nil, 0, err
+				}
 			}
 		}
 		o.Disabled = action == "disable"
+		if kind == "topics" {
+			for _, outputKind := range managedTopicOutputKinds {
+				if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
+					generated.Disabled = o.Disabled
+				}
+			}
+			rq.tenant.ReleaseRevision++
+		}
 		rq.audit(objectTypes[kind]+"."+action, o.Code)
 		return s.objectView(rq, kind, o), 200, nil
 	}

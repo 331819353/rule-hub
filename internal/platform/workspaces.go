@@ -28,6 +28,49 @@ func (s *Server) activeUser(rq *request, user string) error {
 func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 	ctx, method := rq.r.Context(), rq.r.Method
 	if method == http.MethodGet && len(parts) <= 2 {
+		ownedByUser := map[string]body{}
+		if tenantRows, tErr := s.store.db.Query(ctx, "SELECT state FROM rulehub_tenants"); tErr == nil {
+			if scopes, cErr := pgx.CollectRows(tenantRows, pgx.RowTo[tenantState]); cErr == nil {
+				counts := map[string]map[string]int{}
+				bump := func(uid, k string) {
+					if uid == "" {
+						return
+					}
+					if counts[uid] == nil {
+						counts[uid] = map[string]int{}
+					}
+					counts[uid][k]++
+				}
+				for i := range scopes {
+					sc := &scopes[i]
+					for _, src := range sc.Sources {
+						bump(src.OwnerID, "sources")
+					}
+					for _, param := range sc.ParameterAssets {
+						bump(param.OwnerID, "parameters")
+					}
+					for _, kind := range []string{"scenes", ruleConfigurations, "topics"} {
+						for _, obj := range sc.Resources[kind] {
+							if obj != nil && obj.DeletedAt == nil {
+								bump(obj.OwnerID, kind)
+							}
+						}
+					}
+				}
+				for uid, m := range counts {
+					total := m["sources"] + m["parameters"] + m["scenes"] + m[ruleConfigurations] + m["topics"]
+					ownedByUser[uid] = body{
+						"sources":            m["sources"],
+						"parameters":         m["parameters"],
+						"scenes":             m["scenes"],
+						"rules":              m[ruleConfigurations],
+						"ruleConfigurations": m[ruleConfigurations],
+						"topics":             m["topics"],
+						"total":              total,
+					}
+				}
+			}
+		}
 		filter := ""
 		if len(parts) == 2 {
 			filter = parts[1]
@@ -54,7 +97,11 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 			if administrator {
 				role = "admin"
 			}
-			items = append(items, body{"userId": user, "subject": subject, "displayName": displayName, "role": role, "status": status})
+			entry := body{"userId": user, "subject": subject, "displayName": displayName, "role": role, "status": status}
+			if owned, ok := ownedByUser[user]; ok {
+				entry["ownedAssets"] = owned
+			}
+			items = append(items, entry)
 		}
 		if err := rows.Err(); err != nil {
 			return nil, 0, err

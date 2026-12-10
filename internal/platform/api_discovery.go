@@ -95,7 +95,14 @@ func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organization
 		samples:        samples,
 	}
 	if len(input.SortKey) == 0 {
-		return nil, 0, invalid("接口响应中没有可用于分页的稳定字段，请确认返回数据", "/name")
+		if endpoint.NextCursorPath != "" {
+			return nil, 0, invalid("接口响应中没有可用于分页的稳定字段，请确认返回数据", "/name")
+		}
+		limit := min(len(input.Columns), 4)
+		for i := 0; i < limit; i++ {
+			input.SortKey = append(input.SortKey, input.Columns[i].Name)
+		}
+		input.NonUniqueKey = true
 	}
 	view, status, err := s.registerAPIResult(rq, sourceID, name, input, fields, organizationColumn, organizations)
 	if err != nil {

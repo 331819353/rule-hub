@@ -145,6 +145,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
     ? history?.generatedAt ?? history?.data.generatedAt ?? history?.data.cachedAt
     : shown && 'data' in shown ? shown.data.generatedAt ?? shown.data.cachedAt : undefined
   const shownCachedAt = shown && 'data' in shown ? shown.data.cachedAt : undefined
+  const datasetNameMap = new Map(datasets.map(d => [d.id, d.name]))
 
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
     {running ? <PiAgentActivity pages={pages} running task="效果预览" /> : pages.length > 0 &&
@@ -164,7 +165,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
         : historyLoading && !shown ? <Loading label="正在读取历史预览" />
         : !shown ? <Empty>尚未生成效果预览，点击「生成预览」开始生成。</Empty>
         : 'error' in shown ? <PreviewProcessingNotice error={shown.error} fallback="分析单元结论暂未生成。" />
-        : shown.data.unitConclusion ? <TopicConclusion report={shown.data.unitConclusion} label="综合结论" />
+        : shown.data.unitConclusion ? <TopicConclusion report={shown.data.unitConclusion} label="综合结论" datasetNames={datasetNameMap} />
         : shown.data.conclusionError ? <Guidance tone="warning">
             <p role="status">本次未能生成分析单元结论。</p>
             <p>原因：{shown.data.conclusionError}</p>
@@ -174,7 +175,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
     {issues.length > 0 && <section aria-label="数据集问题">
       <ul className="dataset-processing">{issues.map(issue => <li key={issue.key}>
         <strong>{issue.name}</strong>
-        {'unconfigured' in issue ? <span className="muted">还没有配置结果表，未参与综合结论</span>
+        {'unconfigured' in issue ? <span className="muted">还没有选择数据集，未参与综合结论</span>
           : issue.item.error ? <PreviewProcessingNotice fallback="此数据集未能读取，未参与综合结论。"
             error={new APIError(issue.item.errorStatus ?? 502, issue.item.requestId ?? '', issue.item.error)} />
           : <span className="muted">此数据集未能读取，未参与综合结论。</span>}
@@ -202,7 +203,7 @@ const unitStatusLabels: Record<UnitOutcome['status'], { label: string; tone: 'su
 /** Lists each unit's conclusion below the topic conclusion so the reader can
  * trace the topic findings back to the units. Collapsed when a topic
  * conclusion exists, expanded when it is the only result. */
-function UnitOutcomes({ units, collapsed }: { units: UnitOutcome[]; collapsed: boolean }) {
+function UnitOutcomes({ units, collapsed, sectionNames }: { units: UnitOutcome[]; collapsed: boolean; sectionNames?: Map<string, string> }) {
   return <section className="card-stack topic-unit-outcomes" aria-label="各单元结论">
     <h3>各单元结论</h3>
     {units.map(unit => {
@@ -210,7 +211,7 @@ function UnitOutcomes({ units, collapsed }: { units: UnitOutcome[]; collapsed: b
       return <details className="topic-unit-outcome" key={unit.sectionCode} open={!collapsed || undefined}>
         <summary><span>{unit.unit}</span><Badge tone={status.tone}>{status.label}</Badge></summary>
         {!!unit.notes?.length && <ul className="muted">{unit.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
-        {unit.conclusion ? <TopicConclusion report={unit.conclusion} label={unit.unit + '结论'} />
+        {unit.conclusion ? <TopicConclusion report={unit.conclusion} label={unit.unit + '结论'} sectionNames={sectionNames} />
           : !unit.notes?.length && <p className="muted">该单元本次没有可展示的结论。</p>}
       </details>
     })}
@@ -245,11 +246,12 @@ type TopicHistoryState =
   | { status: 'loaded'; exists: false }
   | { status: 'loaded'; exists: true; data: TopicPreviewResponse; generatedAt?: string; meta?: PreviewHistoryMeta }
 
-function TopicPreviewResults({ result, pending, fromHistory, generatedAt }: {
+function TopicPreviewResults({ result, pending, fromHistory, generatedAt, sectionNames }: {
   result: TopicPreviewResponse
   pending: boolean
   fromHistory?: boolean
   generatedAt?: string
+  sectionNames?: Map<string, string>
 }) {
   const limited = Boolean(result.fallback || result.conclusionError)
   const unitOutcomes = result.unitConclusions ?? []
@@ -263,8 +265,8 @@ function TopicPreviewResults({ result, pending, fromHistory, generatedAt }: {
     {!pending && limited && <Guidance><p role="status">{hasConclusions
       ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p></Guidance>}
     {!pending && <section className="card-stack" aria-label="分析结论">
-      {result.topicConclusion && <TopicConclusion report={result.topicConclusion} />}
-      {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} />}
+      {result.topicConclusion && <TopicConclusion report={result.topicConclusion} sectionNames={sectionNames} />}
+      {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} sectionNames={sectionNames} />}
       {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
     </section>}
     {!!result.notices?.length && <Guidance><ul className="topic-preview-notes">{result.notices.map((notice, index) => <li key={index}>{notice}</li>)}</ul></Guidance>}
@@ -421,6 +423,11 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
       : undefined)
   const hasHistory = historyState.status === 'loaded' && historyState.exists
   const hasDisplayedResult = displayed?.status === 'complete'
+  const sectionNames = new Map(
+    (Array.isArray(config.sections) ? config.sections as JsonObject[] : [])
+      .map(s => [textValue(s.sectionCode), textValue(s.title) || textValue(s.sceneCode)] as const)
+      .filter(([k, v]) => Boolean(k && v)),
+  )
 
   return <Card title="效果预览" className="topic-effect-card" actions={<>
     <Button primary={names.length === 0} className="compact-button" busy={running} disabled={!body || running}
@@ -483,7 +490,8 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
         : displayed.status === 'error' ? <PreviewProcessingNotice error={displayed.error} fallback="本次暂无可展示的主题预览。" />
         : <TopicPreviewResults result={displayed.data} pending={displayed.status === 'data'}
             fromHistory={displayed.status === 'complete' ? displayed.fromHistory : undefined}
-            generatedAt={displayed.status === 'complete' ? displayed.generatedAt : undefined} />}
+            generatedAt={displayed.status === 'complete' ? displayed.generatedAt : undefined}
+            sectionNames={sectionNames} />}
     </div>
   </Card>
 }

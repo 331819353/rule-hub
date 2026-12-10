@@ -4,10 +4,23 @@ import type { useLoad } from './ui'
 
 export type UnitVersions = ReturnType<typeof useLoad<PublishedResource[]>>
 
-export function newTopicSection(unit: PublishedResource): JsonObject {
-  return { sectionCode: 'section_' + crypto.randomUUID().slice(0, 8),
+export function newTopicSection(unit: PublishedResource, usedCodes?: Set<string>): JsonObject {
+  const base = unit.code.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '') || 'section'
+  let sectionCode = base
+  if (usedCodes?.has(sectionCode)) {
+    let seq = 2
+    while (usedCodes.has(`${base}_${seq}`)) seq++
+    sectionCode = `${base}_${seq}`
+  }
+  usedCodes?.add(sectionCode)
+  const isRule = unit.kind === 'rule-configurations'
+  return {
+    sectionCode,
     title: textValue(unit.config?.name).trim() || '未命名分析单元',
-    sceneCode: unit.code, sceneVersion: unit.version, ruleConfiguration: true }
+    sceneCode: unit.code,
+    sceneVersion: unit.version,
+    ...(isRule ? { ruleConfiguration: true, followCurrent: true } : {}),
+  }
 }
 
 export function topicUnitName(section: JsonObject, index: number) {

@@ -228,15 +228,15 @@ type cachedUnitPreview struct {
 	TableScopes map[string]string      `json:"tableScopes,omitempty"`
 }
 
-func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code string, unitConfig json.RawMessage, drafts ruleDrafts, opt *engine.RuleOptimization, grantScope string, parameterAssets map[string]parameterAsset) dailyCacheEntry {
+func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code string, unitConfig json.RawMessage, drafts ruleDrafts, opt *engine.RuleOptimization, grantScope string, parameterAssets map[string]parameterAsset, params map[string]any, useBoundUnit bool) dailyCacheEntry {
 	if s.dailyCache == nil {
 		return dailyCacheEntry{}
 	}
 	identity := fingerprint([]any{
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
-		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets,
+		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v4", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v5", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
@@ -262,10 +262,10 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		opt = &draftOpt
 	}
 
-	previewCache := s.unitPreviewCacheEntry(started, rq.tenant.ID, rq.account.user, kind, scene.Code, scene.Config, input.Drafts, opt, originalScope, rq.tenant.ParameterAssets)
+	previewCache := s.unitPreviewCacheEntry(started, rq.tenant.ID, rq.account.user, kind, scene.Code, scene.Config, input.Drafts, opt, originalScope, rq.tenant.ParameterAssets, input.Params, input.UseBoundUnit)
 	var cached cachedUnitPreview
 	if !input.Refresh && readDailyCache(previewCache, rq, &cached, nil) && cached.Report != nil {
-		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
+		if err := s.recheckAgentSceneWithMode(rq, kind, scene, input.UseBoundUnit); err != nil {
 			return nil, 0, err
 		}
 		if originalScope != s.previewGrantScope(rq, datasets) {
@@ -293,13 +293,13 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		logic:        input.Drafts.Logic,
 		style:        input.Drafts.Style,
 		optimization: opt,
-		// A configuration preview reads datasets with parameter defaults.
-		params: resolveUnitParameters(cfg, rq.tenant.ParameterAssets, nil),
+		params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, input.Params),
 		meta: mcpSessionMeta{
-			TenantID:   rq.tenant.ID,
-			Actor:      rq.account.user,
-			Mode:       "preview",
-			GrantScope: originalScope,
+			TenantID:     rq.tenant.ID,
+			Actor:        rq.account.user,
+			Mode:         "preview",
+			GrantScope:   originalScope,
+			ParamsDigest: fingerprint(input.Params),
 		},
 	}
 	var (
@@ -318,7 +318,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			job.missing = append(job.missing, "「"+name+"」（尚未配置结果表）")
 			continue
 		}
-		sample, partial, err := s.readAnalysisDataset(rq, cfg, ds.DatasetID)
+		sample, partial, err := s.readAnalysisDataset(rq, cfg, ds.DatasetID, input.Params)
 		if err != nil {
 			if ctx.Err() != nil || asProblem(err).Status == 403 {
 				return nil, 0, err
@@ -399,7 +399,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 }
 
 // readAnalysisDataset reads one dataset's complete authorized rows in its own short transaction.
-func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID string) (effectSample, *partialRead, error) {
+func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID string, params map[string]any) (effectSample, *partialRead, error) {
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
@@ -409,7 +409,7 @@ func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID s
 	part := *rq
 	part.tx = tx
 	part.apiInputScopes = nil
-	return s.collectCompleteEffectDataset(&part, cfg, datasetID)
+	return s.collectCompleteEffectDatasetWithParams(&part, cfg, datasetID, params)
 }
 
 func conclusionFailureMessage(p *problem) string {

@@ -40,7 +40,7 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
       if (index > 0) {
         await page.getByRole('button', { name: '添加数据集', exact: true }).click()
         await page.getByRole('combobox', { name: '数据源', exact: true }).nth(index).selectOption(sourceId)
-        await page.getByRole('combobox', { name: '结果表', exact: true }).nth(index).selectOption(tableId)
+        await page.getByRole('combobox', { name: '数据集', exact: true }).nth(index).selectOption(tableId)
       }
       await page.getByRole('textbox', { name: '数据集 ' + (index + 1) + '的别名', exact: true }).fill(alias)
     }

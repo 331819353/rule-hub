@@ -23,11 +23,27 @@ func (cfg Config) ForDataset(id string) (Config, bool) {
 		}
 	}
 	dataset := cfg.Datasets[index]
-	if index != 0 || cfg.DataScope.TableID == "" || cfg.DataScope.TableID != dataset.TableID {
+	hasDatasetRules := len(dataset.DerivedFields)+len(dataset.Columns)+len(dataset.LogicRules)+len(dataset.StyleRules) > 0
+	if hasDatasetRules {
+		if index != 0 || cfg.DataScope.TableID == "" || cfg.DataScope.TableID != dataset.TableID {
+			cfg.DataScope = Scope{}
+			cfg.ParameterBindings = nil
+			cfg.ParameterConstraints = nil
+		}
+		cfg.DerivedFields = dataset.DerivedFields
+		cfg.Columns = dataset.Columns
+		cfg.LogicRules = dataset.LogicRules
+		cfg.StyleRules = dataset.StyleRules
+		cfg.defaultDatasetColumns = len(dataset.Columns) == 0
+	} else if cfg.DataScope.TableID == "" || cfg.DataScope.TableID != dataset.TableID {
 		cfg.DataScope = Scope{}
 		cfg.ParameterBindings = nil
 		cfg.ParameterConstraints = nil
 		cfg = cfg.ForSourceRows()
+	} else if index != 0 {
+		// Reordered dataset still matches legacy dataScope.tableId: keep structured rules, clear index-0 parameter bindings.
+		cfg.ParameterBindings = nil
+		cfg.ParameterConstraints = nil
 	}
 	cfg.DataScope.TableID = dataset.TableID
 	cfg.DataScope.FixedFilter = cfg.resolveLocalFilter(dataset.Filter)

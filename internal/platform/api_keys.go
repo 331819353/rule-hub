@@ -69,6 +69,9 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 	if len(parts) == 2 && method == http.MethodDelete {
 		return s.revokeAPIKey(rq, parts[1])
 	}
+	if len(parts) == 2 && method == http.MethodPatch {
+		return s.updateAPIKey(rq, parts[1])
+	}
 	if len(parts) == 3 && parts[2] == "reset-password" && method == http.MethodPost {
 		return s.resetAPIKeyPassword(rq, parts[1])
 	}
@@ -188,6 +191,122 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	key.TokenEndpoint = authTokenPath
 	rq.w.Header().Set("Cache-Control", "no-store")
 	return key, http.StatusCreated, nil
+}
+
+func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
+	var input struct {
+		Name   *string           `json:"name"`
+		Topics []keyTopicRequest `json:"topics"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	ctx := rq.r.Context()
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback(ctx)
+	existing, err := scanAPIKey(tx.QueryRow(ctx, `SELECT `+apiKeyColumns+` FROM rulehub_api_keys WHERE key_id=$1 FOR UPDATE`, keyID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, missing()
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if existing.RevokedAt != nil {
+		return nil, 0, issue(http.StatusConflict, "KEY_REVOKED", "已撤销的凭据无法修改", "")
+	}
+	name := existing.Name
+	if input.Name != nil {
+		name = strings.TrimSpace(*input.Name)
+		if name == "" || utf8.RuneCountInString(name) > 100 || strings.ContainsFunc(name, unicode.IsControl) {
+			return nil, 0, invalid("名称须为 1 至 100 个字符", "/name")
+		}
+	}
+	nextTopics := existing.Topics
+	nextBindings := existing.Bindings
+	if input.Topics != nil {
+		if len(input.Topics) < 1 || len(input.Topics) > 100 {
+			return nil, 0, invalid("请选择 1 至 100 个已发布的分析主题", "/topics")
+		}
+		scopeSet := map[string]bool{}
+		for _, sc := range existing.Topics {
+			if sc != "" {
+				scopeSet[sc] = true
+			}
+		}
+		for _, entry := range input.Topics {
+			if !codePattern.MatchString(entry.Scope) || !codePattern.MatchString(entry.Code) {
+				return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
+			}
+			scopeSet[entry.Scope] = true
+		}
+		scopeIDs := make([]string, 0, len(scopeSet))
+		for sc := range scopeSet {
+			scopeIDs = append(scopeIDs, sc)
+		}
+		slices.Sort(scopeIDs)
+		scopes := map[string]*tenantState{}
+		for _, sc := range scopeIDs {
+			loaded, loadErr := s.store.load(ctx, tx, sc, true)
+			if errors.Is(loadErr, pgx.ErrNoRows) {
+				return nil, 0, missing()
+			}
+			if loadErr != nil {
+				return nil, 0, loadErr
+			}
+			scopes[sc] = loaded
+		}
+		nextTopics = make(map[string]string, len(input.Topics))
+		nextBindings = make(map[string]keyBinding, len(input.Topics))
+		for _, entry := range input.Topics {
+			if nextTopics[entry.Code] != "" {
+				return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
+			}
+			scope := scopes[entry.Scope]
+			topic := scope.Resources["topics"][entry.Code]
+			if !topicHasAPIOutput(scope, topic) {
+				return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "请为所选主题发布至少一种对外输出", "/topics")
+			}
+			if prevBinding, kept := existing.Bindings[entry.Code]; kept && existing.Topics[entry.Code] == entry.Scope && (entry.CallerID == "" || entry.CallerID == prevBinding.CallerID) {
+				nextBindings[entry.Code] = prevBinding
+				nextTopics[entry.Code] = entry.Scope
+				continue
+			}
+			binding, provErr := provisionKeyCaller(rq, scope, topic, entry, name)
+			if provErr != nil {
+				return nil, 0, provErr
+			}
+			nextBindings[entry.Code] = binding
+			nextTopics[entry.Code] = entry.Scope
+		}
+		// Clean up provisioned callers for removed topics
+		removed := apiKey{Name: existing.Name, Topics: map[string]string{}, Bindings: map[string]keyBinding{}}
+		for oldCode, oldScope := range existing.Topics {
+			if nextTopics[oldCode] != oldScope {
+				removed.Topics[oldCode] = oldScope
+				removed.Bindings[oldCode] = existing.Bindings[oldCode]
+			}
+		}
+		for _, scope := range scopes {
+			revokeKeyCallers(scope, removed)
+			if err := s.store.save(ctx, tx, scope); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	updated, err := scanAPIKey(tx.QueryRow(ctx, `UPDATE rulehub_api_keys
+		SET label=$2, topic_scopes=$3, bindings=$4
+		WHERE key_id=$1 AND revoked_at IS NULL RETURNING `+apiKeyColumns,
+		keyID, name, nextTopics, nextBindings))
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	return updated, http.StatusOK, nil
 }
 
 func (s *Server) resetAPIKeyPassword(rq *request, keyID string) (any, int, error) {
@@ -578,11 +697,19 @@ func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 		cursorTime, cursorID = &at, id
 	}
 	const pageSize = 50
+	reqFilter := strings.TrimSpace(query.Get("requestId"))
+	topicFilter := strings.TrimSpace(query.Get("topicCode"))
+	statusFilter := strings.TrimSpace(query.Get("statusGroup"))
+	kwFilter := strings.ToLower(strings.TrimSpace(query.Get("q")))
 	rows, err := s.store.db.Query(ctx, `SELECT request_id,key_id,topic_code,operation,method,service_version,topic_version,
 		status,error_code,duration_ms,called_at FROM rulehub_api_key_calls
-		WHERE ($1='' OR key_id=$1) AND ($2='' OR request_id=$2)
-		  AND ($3::timestamptz IS NULL OR (called_at,request_id)<($3,$4))
-		ORDER BY called_at DESC,request_id DESC LIMIT $5`, keyID, query.Get("requestId"), cursorTime, cursorID, pageSize+1)
+		WHERE ($1='' OR key_id=$1)
+		  AND ($2='' OR request_id=$2 OR strpos(lower(request_id), lower($2))>0)
+		  AND ($3='' OR topic_code=$3 OR strpos(lower(topic_code), lower($3))>0)
+		  AND ($4='' OR ($4='2xx' AND status>=200 AND status<300) OR ($4='4xx' AND status>=400 AND status<500) OR ($4='5xx' AND status>=500))
+		  AND ($5='' OR strpos(lower(request_id||' '||key_id||' '||topic_code||' '||operation||' '||coalesce(error_code,'')), $5)>0)
+		  AND ($6::timestamptz IS NULL OR (called_at,request_id)<($6,$7))
+		ORDER BY called_at DESC,request_id DESC LIMIT $8`, keyID, reqFilter, topicFilter, statusFilter, kwFilter, cursorTime, cursorID, pageSize+1)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -21,6 +21,7 @@ type parameterAsset struct {
 	Type        string          `json:"type"`
 	Shape       string          `json:"shape,omitempty"`
 	Default     json.RawMessage `json:"default,omitempty"`
+	References  []body          `json:"references,omitempty"`
 }
 
 // normalizeDefault uses the asset's storage format, independent of the date
@@ -71,6 +72,7 @@ func (s *Server) parameterAssets(rq *request, parts []string) (any, int, error) 
 		items := make([]parameterAsset, 0, len(rq.tenant.ParameterAssets))
 		for _, asset := range rq.tenant.ParameterAssets {
 			if !rq.ownerMode || rq.admin() || rq.owns(asset.OwnerID) || linked[asset.ID] {
+				asset.References = parameterAssetReferences(rq, asset.ID)
 				items = append(items, asset)
 			}
 		}
@@ -150,6 +152,11 @@ func parameterAssetReferences(rq *request, id string) []body {
 	var references []body
 	record := func(kind, code string, versions ...int) {
 		entry := body{"kind": kind, "code": code}
+		if o := rq.tenant.Resources[kind][code]; o != nil {
+			if n := nameOf(o.Config); n != "" {
+				entry["name"] = n
+			}
+		}
 		if len(versions) > 0 {
 			entry["versions"] = versions
 		}

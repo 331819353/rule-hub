@@ -40,10 +40,21 @@ type ResultColumn struct {
 
 type ResultTable struct {
 	Relation
-	OID      uint32         `json:"oid"`
-	Identity string         `json:"identity,omitempty"`
-	Columns  []ResultColumn `json:"columns"`
-	SortKey  []string       `json:"sortKeyColumnNames"`
+	OID          uint32         `json:"oid"`
+	Identity     string         `json:"identity,omitempty"`
+	Columns      []ResultColumn `json:"columns"`
+	SortKey      []string       `json:"sortKeyColumnNames"`
+	NonUniqueKey bool           `json:"nonUniqueKey,omitempty"`
+	relkind      string
+}
+
+func fallbackSortKey(columns []ResultColumn) []string {
+	limit := min(len(columns), 8)
+	key := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		key = append(key, columns[i].Name)
+	}
+	return key
 }
 
 // ResultTarget holds the normalized connection used to read registered tables.
@@ -84,7 +95,7 @@ func withPostgresResult(ctx context.Context, cfg Config, password string, run fu
 	return run(tx)
 }
 
-const eligibleRelation = `c.relkind IN ('r','p') AND NOT starts_with(n.nspname, 'pg_') AND n.nspname <> 'information_schema'
+const eligibleRelation = `c.relkind IN ('r','p','v','m') AND NOT starts_with(n.nspname, 'pg_') AND n.nspname <> 'information_schema'
 	AND has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')`
 
 func (target ResultTarget) Catalog(ctx context.Context, password, search string) ([]Relation, error) {
@@ -138,8 +149,8 @@ func (target ResultTarget) Describe(ctx context.Context, password string, relati
 func describeLocalResult(ctx context.Context, tx pgx.Tx, relation Relation) (ResultTable, error) {
 	result := ResultTable{Relation: relation, Columns: []ResultColumn{}}
 	err := tx.QueryRow(ctx, `
-		SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-		WHERE `+eligibleRelation+` AND n.nspname=$1 AND c.relname=$2`, relation.Schema, relation.Table).Scan(&result.OID)
+		SELECT c.oid, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+		WHERE `+eligibleRelation+` AND n.nspname=$1 AND c.relname=$2`, relation.Schema, relation.Table).Scan(&result.OID, &result.relkind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResultTable{}, ErrResultTableNotFound
 	}
@@ -201,7 +212,12 @@ func describeLocalResult(ctx context.Context, tx pgx.Tx, relation Relation) (Res
 	if err := keys.Err(); err != nil {
 		return ResultTable{}, err
 	}
-	return ResultTable{}, ErrResultTableKey
+	if len(result.Columns) == 0 {
+		return ResultTable{}, ErrResultTableNotFound
+	}
+	result.SortKey = fallbackSortKey(result.Columns)
+	result.NonUniqueKey = true
+	return result, nil
 }
 
 func postgresResultType(oid uint32) string {
@@ -216,7 +232,7 @@ func postgresResultType(oid uint32) string {
 		return "date"
 	case 1114, 1184: // timestamp, timestamptz
 		return "timestamp"
-	case 1700: // numeric
+	case 700, 701, 1700: // float4, float8, numeric
 		return "decimal"
 	}
 	return ""
@@ -255,7 +271,7 @@ func (target ResultTarget) ReadPage(ctx context.Context, password string, regist
 // Only keys the source declares as never null qualify, because cursor paging
 // compares key values in SQL; a nullable key falls back to a full ordered read.
 func HasIntegerPageKey(table engine.Table) bool {
-	if len(table.SortKeyFieldIDs) == 0 || len(table.SortKeyFieldIDs) > 8 {
+	if table.NonUniqueSortKey || len(table.SortKeyFieldIDs) == 0 || len(table.SortKeyFieldIDs) > 8 {
 		return false
 	}
 	for _, id := range table.SortKeyFieldIDs {
@@ -427,9 +443,6 @@ func (target ResultTarget) ReadValues(ctx context.Context, password string, regi
 
 func lockLocalResult(ctx context.Context, tx pgx.Tx, registered ResultTable, table engine.Table) (string, ResultTable, error) {
 	relation := pgx.Identifier{registered.Schema, registered.Table}.Sanitize()
-	if _, err := tx.Exec(ctx, "LOCK TABLE "+relation+" IN ACCESS SHARE MODE"); err != nil {
-		return "", ResultTable{}, err
-	}
 	current, err := describeLocalResult(ctx, tx, registered.Relation)
 	if errors.Is(err, ErrResultTableNotFound) || errors.Is(err, ErrResultTableKey) {
 		return "", ResultTable{}, ErrResultTableChanged
@@ -437,12 +450,19 @@ func lockLocalResult(ctx context.Context, tx pgx.Tx, registered ResultTable, tab
 	if err != nil {
 		return "", ResultTable{}, err
 	}
+	if current.relkind != "v" {
+		if _, err := tx.Exec(ctx, "LOCK TABLE "+relation+" IN ACCESS SHARE MODE"); err != nil {
+			return "", ResultTable{}, err
+		}
+	}
 	return relation, current, ValidateResultDefinition(registered, current, table)
 }
 
 func ValidateResultDefinition(registered, current ResultTable, table engine.Table) error {
-	if current.OID != registered.OID || current.Identity != registered.Identity || !slices.Equal(current.SortKey, registered.SortKey) {
-		return ErrResultTableChanged
+	for _, sortCol := range registered.SortKey {
+		if !slices.ContainsFunc(current.Columns, func(col ResultColumn) bool { return col.Name == sortCol }) {
+			return ErrResultTableChanged
+		}
 	}
 	for _, field := range table.Fields {
 		index := slices.IndexFunc(current.Columns, func(col ResultColumn) bool { return col.Name == field.ColumnName })

@@ -63,7 +63,7 @@ func (s *sortedSource) close() {
 }
 
 func (s *sortedSource) sortBuffer() {
-	slices.SortFunc(s.buffer, func(a, b sourceItem) int { return compareKey(s.order, a.key, b.key) })
+	slices.SortStableFunc(s.buffer, func(a, b sourceItem) int { return compareKey(s.order, a.key, b.key) })
 }
 
 func (s *sortedSource) writeRun(write func(func(sourceItem) error) error) error {
@@ -244,8 +244,11 @@ func WalkSourceRows(ctx context.Context, table Table, orgs []string, knownOrder 
 		if err := ctx.Err(); err != nil {
 			return queryError(err)
 		}
-		if last != nil && compareKey(order, last, item.key) >= 0 {
-			return sourceConfigurationError("源端稳定键重复或顺序不符合登记契约")
+		if last != nil {
+			cmp := compareKey(order, last, item.key)
+			if (!table.NonUniqueSortKey && cmp >= 0) || (table.NonUniqueSortKey && cmp > 0) {
+				return sourceConfigurationError("源端稳定键重复或顺序不符合登记契约")
+			}
 		}
 		last = item.key
 		return visit(item.row)

@@ -1,11 +1,11 @@
 import { GripVertical, Plus } from 'lucide-react'
-import { lazy, Suspense, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useContext, useEffect, useId, useRef, useState } from 'react'
 import { adminPath, arrayValue, objectValue, textValue, type JsonObject } from './api'
 import type { PublishedResource } from './ConfigFields'
 import { DesignMarkdown } from './DesignMarkdown'
 import { RuleSummary } from './RuleSummary'
 import { newTopicSection, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
-import { Badge, Button, Card, Empty, ErrorNotice, Loading, OrderButtons, RemoveButton, SearchInput, TextArea, TextInput } from './ui'
+import { Badge, Button, Card, Empty, ErrorNotice, FormValidityContext, Loading, OrderButtons, RemoveButton, SearchInput, Select, TextArea, TextInput } from './ui'
 
 type EditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 type Attachment = { attachmentId: string; name: string; size: number }
@@ -23,18 +23,27 @@ function previewMarkdown(value: string) {
   </div>
 }
 
-export function TopicOverview({ config, change, readOnly, canEdit, path }: EditProps & { canEdit: boolean; path: string }) {
+export function TopicOverview({ config, change, readOnly, canEdit, path, code, setCode, isNew }: EditProps & {
+  canEdit: boolean; path: string; code: string; setCode: (code: string) => void; isNew: boolean
+}) {
   const attachments = arrayValue<Attachment>(config.designAttachments)
 
   return <div className="fields">
     <div className="topic-overview-fields">
-      <TextInput label="名称" value={textValue(config.name)} readOnly={readOnly} required maxLength={120}
-        onChange={event => change({ ...config, name: event.target.value })} />
+      <div className="field-grid">
+        <TextInput label={isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
+          pattern="[a-zA-Z0-9_-]+" autoComplete="off"
+          placeholder={isNew ? '留空自动生成，如 appliance_ops_monthly' : undefined}
+          hint={isNew ? '将作为对外结论接口 URL 中的主题标识（/api/v1/topics/{编码}/conclusions），创建后不可更改。' : undefined}
+          onChange={event => setCode(event.target.value)} />
+        <TextInput label="名称" value={textValue(config.name)} readOnly={readOnly} required maxLength={120}
+          onChange={event => change({ ...config, name: event.target.value })} />
+      </div>
       <TextArea label="描述" value={textValue(config.description)} readOnly={readOnly} rows={2}
         onChange={event => change({ ...config, description: event.target.value })} />
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
-      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明。"
+      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明（例如：## 展示标题：整体经营概况）。"
       renderPreview={previewMarkdown} onChange={designMarkdown => change({ ...config, designMarkdown })}
       savedFiles={attachments.map(({ attachmentId, name, size }) => ({
         id: attachmentId, name, size, href: adminPath + path + '/attachments/' + encodeURIComponent(attachmentId),
@@ -54,6 +63,16 @@ function UnitCardContent({ unit, heading: Heading = 'h4' }: {
   unit: PublishedResource; heading?: 'h3' | 'h4'
 }) {
   const id = useId()
+  if (unit.kind === 'scenes') {
+    const datasets = arrayValue<JsonObject>(unit.config?.datasets)
+    const description = textValue(unit.config?.description).trim()
+    return <div className="topic-unit-content">
+      <section aria-labelledby={id + '-scene'}>
+        <Heading id={id + '-scene'}>数据单元概览</Heading>
+        <p className="muted">{description || `包含 ${datasets.length || 1} 个数据集，按分析单元设计思路直接参与主题综合结论。`}</p>
+      </section>
+    </div>
+  }
   const optimization = objectValue(unit.config?.ruleOptimization)
   const summary = textValue(optimization.summary).trim() ||
     [...arrayValue<JsonObject>(optimization.logicCards), ...arrayValue<JsonObject>(optimization.styleCards)]
@@ -74,9 +93,13 @@ function UnitCardDetails({ unit, compact }: { unit: PublishedResource; compact: 
   const [open, setOpen] = useState(false)
   if (!compact) return <UnitCardContent unit={unit} />
   return <details className="topic-unit-details" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>查看规则摘要</summary>
+    <summary>{unit.kind === 'scenes' ? '查看单元说明' : '查看规则摘要'}</summary>
     {open && <UnitCardContent unit={unit} />}
   </details>
+}
+
+function pickerUnitKey(unit: PublishedResource) {
+  return unit.kind + ':' + unit.code
 }
 
 export function TopicUnitConfiguration({ config, change, readOnly, result }: EditProps & {
@@ -84,15 +107,37 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
   base?: string
 }) {
   const versions = result.data ?? []
-  const available = versions.filter(version => version.kind === 'rule-configurations' && version.status === 'current')
-    .sort((a, b) => textValue(a.config?.name).localeCompare(textValue(b.config?.name), 'zh-CN', { numeric: true }))
+  const available = versions.filter(version => (version.kind === 'rule-configurations' || version.kind === 'scenes') && version.status === 'current')
+    .sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'rule-configurations' ? -1 : 1
+      return textValue(a.config?.name).localeCompare(textValue(b.config?.name), 'zh-CN', { numeric: true })
+    })
   const sections = arrayValue<JsonObject>(config.sections)
   const [position, setPosition] = useState('')
   const [dropTarget, setDropTarget] = useState<number | null>(null)
   const [choosing, setChoosing] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [query, setQuery] = useState('')
-  const visible = available.filter(unit => (textValue(unit.config?.name) + ' ' + unit.code).toLowerCase().includes(query.trim().toLowerCase()))
+  const [kindFilter, setKindFilter] = useState<'all' | 'rule-configurations' | 'scenes'>('all')
+  const reportValidity = useContext(FormValidityContext)
+  const validityId = useId()
+
+  const sectionCodes = sections.map(section => textValue(section.sectionCode).trim())
+  const invalidSectionCode = sections.some((_, idx) => {
+    const c = sectionCodes[idx]
+    return !c || !/^[A-Za-z0-9_-]+$/.test(c) || sectionCodes.indexOf(c) !== idx
+  })
+  useEffect(() => {
+    reportValidity(validityId, invalidSectionCode)
+    return () => reportValidity(validityId, false)
+  }, [invalidSectionCode, reportValidity, validityId])
+
+  const addedKeys = new Set(sections.map(section => (section.ruleConfiguration ? 'rule-configurations:' : 'scenes:') + textValue(section.sceneCode)))
+  const visible = available.filter(unit =>
+    (kindFilter === 'all' || unit.kind === kindFilter) &&
+    (textValue(unit.config?.name) + ' ' + unit.code).toLowerCase().includes(query.trim().toLowerCase()),
+  )
+  const unaddedVisible = visible.filter(unit => !addedKeys.has(pickerUnitKey(unit)))
   const dialog = useRef<HTMLDialogElement>(null)
   const dialogTitle = useId()
   const dragging = useRef<number | null>(null)
@@ -103,36 +148,46 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
     setPosition(topicUnitName(sections[from], from) + '已移至第 ' + (to + 1) + ' 位')
   }
 
+  function updateSection(index: number, patch: JsonObject) {
+    if (readOnly) return
+    change({ ...config, sections: sections.map((item, pos) => pos === index ? { ...item, ...patch } : item) })
+  }
+
   function add(units: PublishedResource[]) {
     if (readOnly || !units.length) return
-    change({ ...config, sections: [...sections, ...units.map(newTopicSection)] })
+    const usedCodes = new Set(sections.map(item => textValue(item.sectionCode).trim()).filter(Boolean))
+    change({ ...config, sections: [...sections, ...units.map(u => newTopicSection(u, usedCodes))] })
     dialog.current?.close()
   }
 
   return <Card title="单元配置" actions={!readOnly && <Button aria-haspopup="dialog" disabled={!available.length} onClick={() => {
     setChoosing(true)
     setQuery('')
+    setKindFilter('all')
     setPicked([])
     dialog.current?.showModal()
   }}><Plus size={16} aria-hidden="true" />添加单元</Button>}>
     <div className="fields">
       <span className="sr-only" role="status">{position}</span>
-      {result.loading && <Loading label="正在读取已发布的分析单元" />}
+      {result.loading && <Loading label="正在读取已发布的规则配置与分析单元" />}
       <ErrorNotice error={result.error} retry={result.reload} />
       {sections.length === 0 && !result.loading && !result.error && <Empty>
-        {readOnly ? '暂无分析单元。' : available.length ? '添加已发布的规则配置查看预览。' : '规则配置发布后可添加到主题。'}
+        {readOnly ? '暂无分析单元。' : available.length ? '点击右上角「添加单元」，选择已发布的规则配置或分析单元编排到主题中。' : '发布规则配置或分析单元后可添加到主题。'}
       </Empty>}
       {sections.length > 0 && <ol className="topic-units" aria-label="已添加的分析单元">
         {sections.map((section, index) => {
           const name = topicUnitName(section, index)
           const code = textValue(section.sectionCode)
+          const trimmedCode = code.trim()
+          const duplicateCode = trimmedCode !== '' && sectionCodes.indexOf(trimmedCode) !== index
+          const patternBad = trimmedCode !== '' && !/^[A-Za-z0-9_-]+$/.test(trimmedCode)
+          const codeInvalid = !trimmedCode || duplicateCode || patternBad
           const unit = topicUnitVersion(versions, section)
           const releases = topicUnitReleases(versions, section)
           const latest = releases.find(version => version.status === 'current')
           const selectedVersion = section.followCurrent ? 'current'
             : section.sceneVersion === 0 ? String(latest?.version ?? '') : String(section.sceneVersion ?? '')
-          const uniqueCode = code && sections.findIndex(item => item.sectionCode === code) === index ? code : index
-          return <li className="editor-item topic-unit-preview" key={uniqueCode} data-drop-target={dropTarget === index && dragging.current !== index}
+          return <li className="editor-item topic-unit-preview" key={index} data-drop-target={dropTarget === index && dragging.current !== index}
             onDragOver={event => {
               if (dragging.current === null || readOnly) return
               event.preventDefault()
@@ -156,7 +211,9 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 event.dataTransfer.effectAllowed = 'move'
                 event.dataTransfer.setData('text/plain', name)
               }} onDragEnd={() => { dragging.current = null; setDropTarget(null) }} title="拖动调整单元顺序"><GripVertical size={16} aria-hidden="true" /></span>}
-              {name}</h3>
+              {name}{' '}
+              <Badge tone={section.ruleConfiguration ? 'primary' : 'neutral'}>{section.ruleConfiguration ? '规则配置' : '分析单元'}</Badge>
+            </h3>
               <div className="actions topic-unit-tools">
                 {!readOnly && sections.length > 1 && <OrderButtons name={name} index={index} length={sections.length} move={move} />}
                 <div className="topic-version-actions">
@@ -165,18 +222,26 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                     : <select aria-label={name + '的引用版本'} value={selectedVersion} onChange={event => {
                       const followCurrent = event.target.value === 'current'
                       const sceneVersion = followCurrent ? 0 : Number(event.target.value)
-                      change({ ...config, sections: sections.map((item, position) => position === index
-                        ? { ...item, sceneVersion, followCurrent: followCurrent || undefined } : item) })
+                      updateSection(index, { sceneVersion, followCurrent: followCurrent || undefined })
                     }}>
-                      {section.ruleConfiguration === true && <option value="current" disabled={!latest}>
+                      <option value="current" disabled={!latest}>
                         跟随当前发布版本{latest ? ' · v' + latest.version : '（不可用）'}
-                      </option>}
+                      </option>
                       {!unit && selectedVersion !== 'current' && <option value={selectedVersion} disabled>{selectedVersion ? 'v' + selectedVersion + '（已不可用）' : '请选择版本'}</option>}
                       {releases.map(release => <option key={release.version} value={release.version}>指定 v{release.version}</option>)}
                     </select>}
                   {!readOnly && <RemoveButton name={'移除' + name} onClick={() => change({ ...config, sections: sections.filter((_, position) => position !== index) })} />}
                 </div>
               </div>
+            </div>
+            <div className="field-grid">
+              <TextInput label="章节展示标题" value={textValue(section.title)} readOnly={readOnly} maxLength={120}
+                placeholder={textValue(unit?.config?.name) || textValue(section.sceneCode)}
+                onChange={event => updateSection(index, { title: event.target.value })} />
+              <TextInput label="章节编码（sectionCode）" value={code} readOnly={readOnly} required pattern="[A-Za-z0-9_-]+"
+                aria-invalid={codeInvalid || undefined}
+                hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '外部接口按 sectionCode 指定单章节查询时使用。'}
+                onChange={event => updateSection(index, { sectionCode: event.target.value })} />
             </div>
             {unit ? <UnitCardDetails unit={unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
           </li>
@@ -187,25 +252,37 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
       <h2 id={dialogTitle}>添加单元</h2>
       {choosing && <div className="topic-picker-body">
         <div className="actions topic-picker-toolbar">
-          <SearchInput label="搜索已发布单元" placeholder="搜索已发布单元" autoFocus value={query} onChange={event => setQuery(event.target.value)} />
-          <Button disabled={!visible.length || visible.every(unit => picked.includes(unit.code))}
-            onClick={() => setPicked([...new Set([...picked, ...visible.map(unit => unit.code)])])}>全选当前结果</Button>
+          <SearchInput label="搜索已发布单元" placeholder="按名称或编码搜索" autoFocus value={query} onChange={event => setQuery(event.target.value)} />
+          <Select label="单元类型" value={kindFilter} onChange={event => setKindFilter(event.target.value as 'all' | 'rule-configurations' | 'scenes')}>
+            <option value="all">全部已发布（{available.length}）</option>
+            <option value="rule-configurations">已发布规则配置</option>
+            <option value="scenes">已发布纯分析单元</option>
+          </Select>
+          <Button disabled={!unaddedVisible.length || unaddedVisible.every(unit => picked.includes(pickerUnitKey(unit)))}
+            onClick={() => setPicked([...new Set([...picked, ...unaddedVisible.map(pickerUnitKey)])])}>全选未添加结果</Button>
           <Button disabled={!picked.length} onClick={() => setPicked([])}>清空选择</Button>
         </div>
         <ul className="topic-picker-results">{visible.map(unit => {
           const name = textValue(unit.config?.name).trim() || '未命名分析单元'
-          return <li className="topic-picker-item" key={unit.code}>
+          const key = pickerUnitKey(unit)
+          const alreadyAdded = addedKeys.has(key)
+          return <li className="topic-picker-item" key={key}>
             <div className="topic-picker-item-heading">
               <label className="topic-checkbox">
-                <input type="checkbox" aria-label={'选择' + name} checked={picked.includes(unit.code)} onChange={event =>
-                  setPicked(current => event.target.checked ? [...current, unit.code] : current.filter(code => code !== unit.code))} />
+                <input type="checkbox" aria-label={'选择' + name} checked={picked.includes(key)} onChange={event =>
+                  setPicked(current => event.target.checked ? [...current, key] : current.filter(item => item !== key))} />
                 <strong>{name}</strong>
               </label>
               <div className="actions">
+                <Badge tone={unit.kind === 'rule-configurations' ? 'primary' : 'neutral'}>{unit.kind === 'rule-configurations' ? '规则配置' : '分析单元'}</Badge>
                 <Badge>v{unit.version}</Badge>
-                <Button aria-label={'添加' + name} onClick={() => add([unit])}><Plus size={16} aria-hidden="true" />添加</Button>
+                {alreadyAdded && <Badge tone="warning">已添加</Badge>}
+                <Button aria-label={(alreadyAdded ? '再次添加' : '添加') + name} onClick={() => add([unit])}>
+                  <Plus size={16} aria-hidden="true" />{alreadyAdded ? '再次添加' : '添加'}
+                </Button>
               </div>
             </div>
+            <small className="subline"><code>{unit.code}</code></small>
             <UnitCardDetails unit={unit} compact={available.length > 3} />
           </li>
         })}
@@ -214,8 +291,8 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
       </div>}
       <div className="dialog-actions">
         <Button onClick={() => dialog.current?.close()}>取消</Button>
-        <Button primary disabled={!picked.length} onClick={() => add(picked.flatMap(code => {
-          const unit = available.find(option => option.code === code)
+        <Button primary disabled={!picked.length} onClick={() => add(picked.flatMap(key => {
+          const unit = available.find(option => pickerUnitKey(option) === key)
           return unit ? [unit] : []
         }))}>
           添加所选单元{picked.length > 0 ? '（' + picked.length + '）' : ''}

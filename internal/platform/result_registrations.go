@@ -299,7 +299,7 @@ func (s *Server) registerLocalResult(rq *request) (any, int, error) {
 
 func registrationMetadata(sourceID, name string, relation dbconnection.ResultTable, fields []resultFieldInput, orgColumn string) (engine.Table, error) {
 	identity := randomToken()[:16]
-	table := engine.Table{ID: "tbl_local_" + identity, SourceID: sourceID, Name: name, Kind: "table", MetadataRevision: 1}
+	table := engine.Table{ID: "tbl_local_" + identity, SourceID: sourceID, Name: name, Kind: "table", MetadataRevision: 1, NonUniqueSortKey: relation.NonUniqueKey}
 	if len(fields) == 0 {
 		for _, column := range relation.Columns {
 			fields = append(fields, resultFieldInput{ColumnName: column.Name})

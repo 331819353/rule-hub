@@ -1,10 +1,10 @@
 # 规则管理平台（Rule Hub）
 
-业务人员在管理台登记数据源与结果表、配置分析单元和规则、按业务思路编排分析主题，并对外提供结构化业务结论接口。平台采用「**确定性 Go 系统能力底座 + 固定 LLM 规则润色 + 雙域 Skills/MCP/Service + 全局统一 Pi Agent**」架构：管理端使用 React，业务底座与 MCP Service 使用 Go，平台数据保存于 PostgreSQL，规则与主题结论推理统一由单个 Pi Agent 运行时通过标准 MCP 工具按需拉取上下文与聚合数据完成。
+业务人员在管理台连接数据库或 API 接口数据源并直接选用底层数据集、配置分析单元和规则方案、按业务思路编排分析主题，并对外提供结构化业务结论接口。平台采用「**确定性 Go 系统能力底座 + 固定 LLM 规则润色 + 雙域 Skills/MCP/Service + 全局统一 Pi Agent**」架构：管理端使用 React，业务底座与 MCP Service 使用 Go，平台数据保存于 PostgreSQL，规则与主题结论推理统一由单个 Pi Agent 运行时通过标准 MCP 工具按需拉取上下文与聚合数据完成。
 
 ## 核心架构特性
 
-- **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源、全局与局部参数、结果表登记、字段与组织级权限控制）、分析单元（数据范围、过滤绑定与授权样本预览）、固定专用 LLM 规则润色（字段字典核对 + 当日 Redis 缓存）及对外结论网关（API Key 鉴权、限流、异步作业与审计）。
+- **系统能力底座（Go）**：确定性实现资产管理（PostgreSQL / MySQL / StarRocks / Oracle / HTTP API 数据源连接即直出全部表、分区表、视图与接口数据集，无需手工登记结果表或逐表字段授权；全局参数引用契约保护与局部参数批量绑定）、分析单元（多数据集范围、每数据集独立结构化条件/派生字段/展示列、过滤绑定与样本预览）、1:N 独立规则配置与固定专用 LLM 规则润色（字段字典核对 + 人工微调/断言启停/冲突确认放行 + 当日 Redis 缓存）及对外结论网关（API Key 主题级动态授权、限流、异步作业与审计）。
 - **双域 `Skills + MCP + Service`**：
   - **规则配置（单元结论）**：方法论规范位于 [skills/rule-configuration/SKILL.md](skills/rule-configuration/SKILL.md)，Go 提供 `/internal/v1/mcp/rule-config`（JSON-RPC 2.0 over HTTP），暴露 `get_unit_context`（带编号的润色规则 `L1…`/`S1…`）、`process_dataset`（按润色后的逻辑规则执行声明式加工步骤：筛选、派生、分组汇总、排序、选取、截取与跨数据集关联（`join`，两侧来源行均可溯源），条件与分类分支可写比较/逻辑表达式，并可通过 `{param:编码}` 引用 `get_unit_context` 返回的本次参数值，由 Go 确定性计算并保存为带原始行映射的加工结果集 `p1…`，每步标注 `ruleRef` 并记录输入/输出行数）、`declare_assertions`（润色未生成断言的规则，由 Agent 在加工前先声明断言）、`verify_processing`（平台确定性核验加工：规则是否已实现或说明无需加工、`ruleRef` 是否有效，并在加工结果背后的原始数据行上执行润色生成的规则断言，含条件符合、排除、完整纳入与独立重算合计）、`query_dataset`（Go 侧确定性筛选、分组聚合与带行号采样，可查询原始数据集与加工结果集）、`compute`（以有理数精确计算占比、差额、增速等派生数字，运算数须取自本次加工、查询或计算结果）和 `submit_unit_conclusion`（提交时对账结论中的每个数字：按展示精度、百分比与万/亿单位，在本次加工结果集、查询结果、`compute` 结果与设计/规则阈值组成的数字台账中查找出处；`RULEHUB_NUMBER_CHECK=enforce`（默认）退回无法溯源的数字至多 2 次后标记为未完全验证，`audit` 只记录，`off` 关闭；并自动执行加工核验，未通过退回修正，最多退回 2 次后标记为未经验证交付；最后执行独立重算：另起一个 Pi 会话（[skills/recompute/SKILL.md](skills/recompute/SKILL.md)，`/internal/v1/mcp/recompute`），只拿到规则、设计思路、参数、原始数据集与遮盖了数字的结论句子，在原始数据的只读 SQLite 副本上用 SQL 独立推导每个数字，平台自行执行其 SQL 取值并按显示精度比对，差异退回主 Agent 修正或按编号说明争议，`RULEHUB_RECOMPUTE=enforce`（默认）/`audit`/`off`；结构规范化、证据行关联原始数据行，并随结论保存加工结果集与核验结果供预览核对）。固定 LLM 规则润色同时为每条逻辑规则生成加工核验断言（字段经字典核对后随润色结果保存），并为规定了输出表述的规则生成结论表述断言（`statements`：按对象定位数据行、按互斥组与优先级判定应命中的分支，核对固定文案、数值（展示精度、万/亿）、正负号、红色标注、对象顺序与范围；维度层级等需分析得出的取值以 `{ctx:名称}` 声明，由 Agent 分析后随提交的 `context` 提供），提交结论时与加工核验共用退回闸门。
   - **分析主题（最终结论）**：方法论规范位于 [skills/analysis-topic/SKILL.md](skills/analysis-topic/SKILL.md)，Go 提供 `/internal/v1/mcp/analysis-topic`，暴露 `get_topic_context`、`get_unit_conclusions`（并发实时调度单元结论，向主题层屏蔽原始明细行；总量较大时先返回单元摘要）、`get_unit_conclusion_detail`（按单元读取完整结论）和 `submit_topic_conclusion`。
@@ -29,10 +29,10 @@ docker compose up --build -d --wait
 
 ## 配置、发布与 Agent 接入
 
-1. **资产管理与分析单元**：登记数据库或 HTTP API 数据源，配置结果表及成员/服务账号的组织与字段权限。在分析单元的「数据范围」「统一参数」配置筛选与参数绑定，「效果预览」由 Go 引擎直接返回授权样本数据。
-2. **规则配置与固定 LLM 规则润色**：绑定已发布分析单元，编写自然语言逻辑规则和样式规则。点击「生成润色」或「重新润色」由 Go 内置的固定 LLM 润色能力（`temperature=0` + 字段字典核对 + 当日 Redis 缓存）整理规则并标出待确认冲突与字段提示。「效果预览」经由 Go 调度全局 Pi Agent（装载 `rule-configuration` Skill + MCP）生成统一的结构化单元结论（标题、板块、表格/要点、强调色与证据行溯源）。点击「发布版本」确定性校验单元绑定、数据集范围与规则结构，冻结单元引用与已确认的润色规则快照（存在未解决的阻断冲突时提示先处理）。
-3. **分析主题与对外结论 API**：组合多个已发布规则配置或分析单元并填写主题 Markdown 设计思路，「效果预览」经由 Go 调度全局 Pi Agent（装载 `analysis-topic` Skill + MCP）基于各单元结论综合生成主题最终结论。对外输出仅保留「结论」。
-4. **外部调用与 SDK**：平台管理员在「API Key」为服务账号签发**长期有效**的换票凭据（`username` + `password`，无 30/90 天自动失效，支持随时重置密码或撤销）。外部业务方先调用 `POST /api/v1/auth/token` 换取短时票据（`accessToken: "rht_..."`，默认 3600 秒有效），携带 `Authorization: Bearer <accessToken>` 发现授权主题、读取结论 OpenAPI 契约、调用 `POST /api/v1/topics/{topicCode}/conclusions` 通过 **SSE（`text/event-stream`）** 仅接收纯净结论事件（`event: conclusion` 的 `title` 与 `section` + `event: done`，不泄露原始明细行、证据表或内部元数据），或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回纯净结论（`{"title","sections"}`）。Python SDK（`RuleHub(url, username=..., password=...)` 自动换票、缓存并在到期或 `401` 时自动刷新，自动解析 SSE 流并提供 `stream_conclusions()`）和可选的只读 MCP stdio 适配器（读取 `RULEHUB_USERNAME`/`RULEHUB_PASSWORD`）位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
+1. **资产管理与分析单元**：连接数据库数据源（保存前自动校验连通性）即可直接在分析单元中检索并选用该库下的全部表、分区表与视图（含无唯一主键的汇总宽表）；添加或更新 HTTP API 接口即自动探测并同步对应的数据集与可过滤入参，无需额外手工配置结果表。支持可选自定义语义化编码，在分析单元的「数据范围」「统一参数」配置多数据集筛选、结构化派生与参数绑定，「效果预览」由 Go 引擎直接返回样本数据。
+2. **规则配置与固定 LLM 规则润色**：支持同一分析单元下创建多套独立命名的规则配置（1:N），支持重绑单元、拖拽/序号调整规则优先级。点击「生成润色」或「重新润色」由 Go 内置固定 LLM 润色能力（`temperature=0` + 字段字典核对 + 当日 Redis 缓存）整理规则；业务专家可对润色指令进行微调、按需启停单条加工/表述断言，或人工确认放行误判冲突。「效果预览」支持试填参数与切换「最新单元草稿 / 所绑发布版本」数据基准，经由全局 Pi Agent 生成统一的结构化单元结论。
+3. **分析主题与对外结论 API**：组合多个已发布规则配置或纯分析单元（支持自定义语义化章节编码 `sectionCode` 与章节展示标题），填写主题 Markdown 设计思路，「效果预览」经由全局 Pi Agent 基于各单元结论综合生成主题最终结论。对外输出仅保留「结论」，支持已发布对象随时停用/重新启用。
+4. **外部调用与 SDK**：平台管理员在「API Key」按已发布分析主题签发**长期有效**的换票凭据（`username` + `password`，支持随时在线编辑名称与增删授权主题而无需重置密码，获授主题即自动放行关联底层数据集；也支持随时重置密码或撤销）。外部业务方先调用 `POST /api/v1/auth/token` 换取短时票据（`accessToken: "rht_..."`，默认 3600 秒有效），携带 `Authorization: Bearer <accessToken>` 发现授权主题、读取结论 OpenAPI 契约、调用 `POST /api/v1/topics/{topicCode}/conclusions` 通过 **SSE（`text/event-stream`）** 仅接收纯净结论事件，或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回纯净结论（`{"title","sections"}`）。Python SDK 和只读 MCP stdio 适配器位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
 
 ## 项目文档
 

@@ -281,10 +281,12 @@ func candidateRows(ctx context.Context, input []RawRow, table Table, filters []p
 			candidates = append(candidates, candidate{row: row, key: key})
 		}
 	}
-	slices.SortFunc(candidates, func(a, b candidate) int { return compareKey(keys, a.key, b.key) })
-	for i := 1; i < len(candidates); i++ {
-		if compareKey(keys, candidates[i-1].key, candidates[i].key) == 0 {
-			return nil, sourceConfigurationError("结果表的排序键不唯一")
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return compareKey(keys, a.key, b.key) })
+	if !table.NonUniqueSortKey {
+		for i := 1; i < len(candidates); i++ {
+			if compareKey(keys, candidates[i-1].key, candidates[i].key) == 0 {
+				return nil, sourceConfigurationError("结果表的排序键不唯一")
+			}
 		}
 	}
 	return candidates, nil

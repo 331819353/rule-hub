@@ -228,7 +228,9 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   </div>
 }
 
-export function TopicAPIDocumentPanel({ path, csrf, version }: { path: string; csrf: string; version: number | null }) {
+export function TopicAPIDocumentPanel({ path, csrf, version, draftOutputDisabled }: {
+  path: string; csrf: string; version: number | null; draftOutputDisabled?: boolean
+}) {
   const endpoint = path + '/api-document'
   const result = useLoad(signal => admin<ManagedDocument>(endpoint, { signal }), endpoint + ':' + version)
   const [busy, setBusy] = useState(false)
@@ -255,6 +257,9 @@ export function TopicAPIDocumentPanel({ path, csrf, version }: { path: string; c
   }
 
   return <div className="card-stack">
+    {draftOutputDisabled && <Guidance tone="warning">
+      <p>当前草稿在「对外输出」中未勾选结论接口。若按此草稿发布新版本，外部接口与当前文档将被停用。</p>
+    </Guidance>}
     <Card title="接口文档" actions={!share && <Button disabled={!available || busy || result.loading}
       onClick={() => void updateShare('POST')}><Link2 size={16} aria-hidden="true" />生成分享链接</Button>}>
       <ErrorNotice error={result.error} retry={result.reload} />
@@ -277,7 +282,7 @@ export function TopicAPIDocumentPanel({ path, csrf, version }: { path: string; c
         <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前发布版本的接口文档。</p>
       </div>}
       {feedback && <p className="topic-api-feedback" role="status">{feedback}</p>}
-      {document && !available && <Empty>发布开启结论输出的主题后，此处会自动生成接口文档。</Empty>}
+      {document && !available && <Empty>在「对外输出」页签开启结论接口并发布版本后，此处会自动生成接口文档。</Empty>}
     </Card>
     {available && document && <DocumentContent document={document} />}
   </div>
@@ -296,7 +301,9 @@ export function SharedTopicAPIDocument() {
   const unavailable = !valid || result.error instanceof APIError && result.error.status === 404
 
   return <main className="shared-topic-api-document">
-    <PageHead title="接口文档" />
+    <PageHead title="Rule Hub · 对外结论接口文档"
+      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题对外流式结论接口契约'}
+      actions={<a className="button" href={withBase('/topics')}>进入 Rule Hub 管理台</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
       : result.loading ? <Loading label="正在读取接口文档" />
       : result.error ? <ErrorNotice error={result.error} retry={result.reload} />

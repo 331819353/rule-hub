@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { Trash2, Unlink } from 'lucide-react'
+import { useContext, useEffect, useId, useRef, useState } from 'react'
 import { type SourceTable } from './api'
 import { dataTypes, TypedValue } from './RuleEditor'
 import type { SceneDataset } from './SceneFields'
-import { bindLocalTarget, datasetUsesLocal, localBindingTargets, type SceneLocalParameter } from './localParameters'
-import { AddButton, Button, Card, RemoveButton, Select, TextInput } from './ui'
+import { bindLocalTarget, datasetUsesLocal, localBindingTargets, unbindLocalParameter, type SceneLocalParameter } from './localParameters'
+import { AddButton, Button, Card, ConfirmAction, FormValidityContext, Guidance, RemoveButton, Select, TextInput } from './ui'
 
 type DatasetScope = { datasets: SceneDataset[]; tables: SourceTable[]; names: Map<string, string> }
 
@@ -64,12 +65,29 @@ function LocalBindingDialog({ parameter, datasets, tables, names, apply, close }
 
 // Maintain definitions in the unit document and protect IDs already referenced by filters.
 // Changing a value updates all referencing cards without rewriting their bindings.
-export function SceneLocalParameters({ parameters, change, bind, readOnly, ...scope }: DatasetScope & {
+export function SceneLocalParameters({ parameters, change, bind, updateBoth, readOnly, ...scope }: DatasetScope & {
   parameters: SceneLocalParameter[]; change: (values: SceneLocalParameter[]) => void
-  bind: (datasets: SceneDataset[]) => void; readOnly: boolean
+  bind: (datasets: SceneDataset[]) => void
+  updateBoth?: (parameters: SceneLocalParameter[], datasets: SceneDataset[]) => void
+  readOnly: boolean
 }) {
   const [editing, setEditing] = useState<string>()
   const active = parameters.find(parameter => parameter.localParameterId === editing)
+  const reportValidity = useContext(FormValidityContext)
+  const validityId = useId()
+
+  const trimmedNames = parameters.map(p => p.name.trim())
+  const hasIncomplete = parameters.some((p, idx) => {
+    const name = trimmedNames[idx]
+    if (!name || trimmedNames.indexOf(name) !== idx) return true
+    if (!p.values.length) return true
+    return p.values.some(v => v === undefined || v === null || (typeof v === 'string' && v.trim() === ''))
+  })
+
+  useEffect(() => {
+    reportValidity(validityId, hasIncomplete)
+    return () => reportValidity(validityId, false)
+  }, [hasIncomplete, reportValidity, validityId])
 
   // Replace just the edited properties, preserving the parameter ID and every other definition.
   function patch(id: string, fields: Partial<SceneLocalParameter>) {
@@ -80,17 +98,38 @@ export function SceneLocalParameters({ parameters, change, bind, readOnly, ...sc
     actions={!readOnly && <AddButton onClick={() => change([...parameters, {
       localParameterId: 'local_' + crypto.randomUUID(), name: '', type: 'string', values: [''],
     }])}>添加局部参数</AddButton>}>
+    {hasIncomplete && !readOnly && <Guidance>请填写局部参数的名称与取值（且名称不重复）；填完前暂停自动刷新预览，避免无效请求报错。</Guidance>}
     {!!parameters.length && <div className="adaptive-grid local-parameter-grid">{parameters.map((parameter, index) => {
       const id = parameter.localParameterId
       const used = scope.datasets.filter(dataset => datasetUsesLocal(dataset, id))
       const title = parameter.name || '局部参数 ' + (index + 1)
+      const duplicateName = Boolean(parameter.name.trim()) && trimmedNames.indexOf(parameter.name.trim()) !== index
       return <section className="editor-item fields" key={id} aria-label={title}>
         <div className="inline-heading"><h3>{title}</h3>
-          {!readOnly && !used.length && <RemoveButton name={'删除局部参数 ' + title}
-            onClick={() => change(parameters.filter(item => item.localParameterId !== id))} />}
+          {!readOnly && (used.length > 0 ? <div className="actions">
+            <Button className="compact-button" title="从所有数据集中移除该局部参数的绑定，解绑后可修改取值类型"
+              onClick={() => bind(unbindLocalParameter(scope.datasets, id))}>
+              <Unlink size={14} aria-hidden="true" />解除绑定
+            </Button>
+            <ConfirmAction compact danger title={`解绑并删除「${title}」`}
+              description={`将自动从已绑定的 ${used.length} 个数据集中移除该局部参数的过滤条件，并删除此局部参数定义。`}
+              confirmLabel="确认解绑并删除" pendingLabel="正在删除…"
+              action={async () => {
+                const nextDatasets = unbindLocalParameter(scope.datasets, id)
+                const nextParams = parameters.filter(item => item.localParameterId !== id)
+                if (updateBoth) updateBoth(nextParams, nextDatasets)
+                else {
+                  bind(nextDatasets)
+                  change(nextParams)
+                }
+              }}><Trash2 size={14} aria-hidden="true" />解绑并删除</ConfirmAction>
+          </div> : <RemoveButton name={'删除局部参数 ' + title}
+            onClick={() => change(parameters.filter(item => item.localParameterId !== id))} />)}
         </div>
         <div className="field-grid">
           <TextInput label="参数名称" value={parameter.name} readOnly={readOnly} placeholder="例如：科目"
+            aria-invalid={duplicateName || undefined}
+            hint={duplicateName ? '局部参数名称重复，请修改。' : undefined}
             required onChange={event => patch(id, { name: event.target.value })} />
           <Select label="取值类型" value={parameter.type} disabled={readOnly || used.length > 0}
             onChange={event => patch(id, { type: event.target.value, values: [undefined] })}>
@@ -108,7 +147,7 @@ export function SceneLocalParameters({ parameters, change, bind, readOnly, ...sc
           <Button disabled={!scope.datasets.length} onClick={() => setEditing(id)}>批量绑定</Button>
         </div>}
         <small className="muted">{used.length
-          ? '已绑定 ' + used.length + ' 个数据集 · ' + used.map(dataset => scope.names.get(dataset.datasetId)).join('、')
+          ? '已绑定 ' + used.length + ' 个数据集（' + used.map(dataset => scope.names.get(dataset.datasetId)).join('、') + '）· 如需修改类型可先点击「解除绑定」'
           : '尚未绑定数据集'}</small>
       </section>
     })}</div>}

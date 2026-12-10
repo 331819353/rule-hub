@@ -389,7 +389,9 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 	}
 
 	registration, ok := s.sourceRegistration(rq.tenant, parts[1])
-	if !ok || !s.sourceVisible(rq, registration) || method != http.MethodGet && !rq.canManageSource(registration) {
+	isDatasetRead := (len(parts) == 3 && parts[2] == "datasets" && method == http.MethodGet) ||
+		(len(parts) == 4 && parts[2] == "datasets" && parts[3] == "ensure" && method == http.MethodPost)
+	if !ok || !s.sourceVisible(rq, registration) || (!isDatasetRead && method != http.MethodGet && !rq.canManageSource(registration)) {
 		return nil, 0, missing()
 	}
 	if len(parts) == 2 && method == http.MethodDelete {
@@ -417,6 +419,10 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 		// in upstream request logs and in every recorded call. Return it so editing
 		// a source shows the values that were saved instead of an empty box.
 		return body{"parameters": fields, "queryParams": credentials.QueryParams}, http.StatusOK, apiValidationProblem(err)
+	case len(parts) == 3 && parts[2] == "datasets" && method == http.MethodGet:
+		return s.listSourceDatasets(rq, registration, settings)
+	case len(parts) == 4 && parts[2] == "datasets" && parts[3] == "ensure" && method == http.MethodPost:
+		return s.ensureSourceDatasets(rq, registration, settings)
 	case len(parts) == 3 && parts[2] == "test" && method == http.MethodPost:
 		return s.testSavedConnection(rq, registration, settings)
 	case len(parts) == 3 && (parts[2] == "enable" || parts[2] == "disable") && method == http.MethodPost:
@@ -574,8 +580,18 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	sourceID := "src_" + randomToken()[:16]
+	if customCode := strings.TrimSpace(fieldValue(input.Code, "")); customCode != "" {
+		if !codePattern.MatchString(customCode) {
+			return nil, 0, invalid("数据源编码须为 1 至 64 位字母、数字、连字符或下划线，且以字母或数字开头", "/code")
+		}
+		if _, exists := s.sourceRegistration(rq.tenant, customCode); exists {
+			return nil, 0, issue(http.StatusConflict, "DUPLICATE_CODE", "该数据源编码已存在，请更换编码", "/code")
+		}
+		sourceID = customCode
+	}
 	now := time.Now().UTC()
-	registration := sourceRegistration{ID: "src_" + randomToken()[:16], OwnerID: rq.account.user, Name: name, UpdatedAt: &now}
+	registration := sourceRegistration{ID: sourceID, OwnerID: rq.account.user, Name: name, UpdatedAt: &now}
 	if settings.API != nil {
 		err = s.putAPICredentials(rq, &registration, apiCredentials)
 		registration.API = settings.API
@@ -597,6 +613,7 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 }
 
 type sourceInput struct {
+	Code           *string                `json:"code,omitempty"`
 	Name           *string                `json:"name"`
 	ConnectorType  *string                `json:"connectorType"`
 	Host           *string                `json:"host"`
@@ -714,6 +731,9 @@ func (s *Server) editSource(rq *request, registration sourceRegistration, settin
 		registration.Name, registration.UpdatedAt = name, &now
 		rq.tenant.putSource(registration)
 		rq.audit("source.edit", registration.ID)
+		if settings.API != nil && settings.API.AuthType != "haier_iam" {
+			s.syncAPISourceDataset(rq, registration.ID, settingsChanged)
+		}
 	}
 	return s.sourceSummary(rq, registration, settings), http.StatusOK, nil
 }
@@ -725,9 +745,12 @@ func (s *Server) editDatabaseConnection(rq *request, registration *sourceRegistr
 		return false, err
 	}
 	credentialChanged := input.Password != nil && *input.Password != ""
-	if (settings.ConnectorType != previous.ConnectorType || settings.Host != previous.Host || settings.Port != previous.Port || settings.Database != previous.Database) &&
-		s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
-		return false, issue(409, "DEPENDENCY_CONFLICT", "此连接已登记结果表。更换连接目标时请新建连接", "/host")
+	if settings.ConnectorType != previous.ConnectorType && s.sourceReferencedByScenes(rq.tenant, registration.ID) {
+		return false, issue(409, "DEPENDENCY_CONFLICT", "此数据源已被分析单元引用。更换数据库引擎时请新建数据源", "/connectorType")
+	}
+	if (settings.Host != previous.Host || settings.Port != previous.Port || settings.Database != previous.Database) &&
+		s.sourceReferencedByScenes(rq.tenant, registration.ID) {
+		return false, issue(409, "DEPENDENCY_CONFLICT", "此连接已被分析单元引用。更换连接目标时请新建连接", "/host")
 	}
 	if settings != previous && !credentialChanged {
 		return false, invalid("更改连接参数时请重新输入密码", "/password")
@@ -766,6 +789,17 @@ func (s *Server) testNewConnection(rq *request) (any, int, error) {
 func (s *Server) testSavedConnection(rq *request, registration sourceRegistration, settings sourceConnection) (any, int, error) {
 	if !rq.canManageSource(registration) {
 		return nil, 0, denied()
+	}
+	var draft sourceInput
+	hasDraft := false
+	if rq.r.Body != nil && rq.r.ContentLength != 0 {
+		if err := rq.decode(&draft); err != nil {
+			return nil, 0, err
+		}
+		hasDraft = draft.ConnectorType != nil || draft.databaseFieldsProvided() || draft.apiFieldsProvided()
+	}
+	if hasDraft && !registration.managed() {
+		return s.testDraftOnSavedSource(rq, registration, settings, draft)
 	}
 	ctx := rq.r.Context()
 	var check sourceCheck
@@ -811,6 +845,64 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 	}
 	rq.audit("source.test", registration.ID)
 	return check, http.StatusOK, nil
+}
+
+func (s *Server) testDraftOnSavedSource(rq *request, registration sourceRegistration, current sourceConnection, input sourceInput) (any, int, error) {
+	if current.API != nil {
+		previous := *current.API
+		nextSettings, query, err := input.apiSettings(previous)
+		if err != nil {
+			return nil, 0, err
+		}
+		sameTarget := nextSettings.BaseURL == previous.BaseURL
+		keepToken := sameTarget && previous.AuthType == "standard" && nextSettings.AuthType == "standard" && (input.Token == nil || *input.Token == "") && registration.TokenConfigured
+		keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
+		keepQuery := sameTarget && nextSettings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
+		var credentials apiconnection.Credentials
+		if keepToken || keepHeaders || keepQuery {
+			credentials, err = s.getAPICredentials(rq, registration.ID)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if !keepToken {
+			credentials.Token = fieldValue(input.Token, "")
+		}
+		if !keepHeaders {
+			credentials.Headers = fieldValue(input.Headers, nil)
+		}
+		if !keepQuery {
+			credentials.QueryParams = fieldValue(query, "")
+		}
+		var retained []string
+		if sameTarget && query == nil {
+			retained = previous.QueryInputs
+		}
+		credentials, err = apiconnection.NormalizeSourceCredentials(nextSettings, credentials, retained)
+		if err != nil {
+			return nil, 0, apiValidationProblem(err)
+		}
+		check, err := s.checkAPIConnection(rq, nextSettings, credentials)
+		return check, http.StatusOK, err
+	}
+	previous := current.Config
+	nextConfig, err := input.databaseSettings(previous)
+	if err != nil {
+		return nil, 0, err
+	}
+	password := fieldValue(input.Password, "")
+	if password == "" {
+		sameTarget := nextConfig.Host == previous.Host && nextConfig.Port == previous.Port &&
+			nextConfig.Database == previous.Database && nextConfig.Username == previous.Username
+		if !sameTarget {
+			return nil, 0, invalid("更改连接地址或用户名时请输入密码", "/password")
+		}
+		password, err = s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, registration.ID)
+		if err != nil {
+			return nil, 0, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的连接凭据不可用，请重新设置密码", "")
+		}
+	}
+	return checkConnection(rq.r.Context(), nextConfig, password), http.StatusOK, nil
 }
 
 func checkConnection(ctx context.Context, settings dbconnection.Config, password string) sourceCheck {

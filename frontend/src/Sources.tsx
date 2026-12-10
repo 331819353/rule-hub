@@ -1,7 +1,7 @@
-import { Cable, Database, Layers3, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Cable, Database, Layers3, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useId, useMemo, useRef, useState } from 'react'
 import { FixedQueryInputs, parseFixedQuery, queryInputLabel } from './FixedQueryInputs'
-import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, type OracleProtocol, type Source, type SourceAuthType, type SourceConnectionTest } from './api'
+import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type OracleProtocol, type Source, type SourceAuthType, type SourceConnectionTest, type SourceTable } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
@@ -115,7 +115,9 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, naviga
 
   return <>
     <PageHead title={navigation ? '资产管理' : '数据源'}
-      actions={permitted(capabilities, 'source.create') && <Button primary onClick={() => navigate(root + '/sources/new')}><Plus size={17} />新增数据源</Button>} />
+      actions={permitted(capabilities, 'source.create') && <CreateSourceDialog base={base} root={root} csrf={csrf}
+        canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
+        onCreated={created => navigate(sourceHref(root, created.sourceId))} />} />
     {navigation}
     <div className="card-stack">
       {items && <ManagementMetrics label="数据源概况" metrics={[
@@ -176,7 +178,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
     <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" data-connector={api ? 'api' : 'database'} aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
       {link(sourceHref(root, source.sourceId), source.name)}<code className="subline">{source.sourceId}</code>
     </div></div></th>
-    <td data-label="类型"><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护</Badge>}</div></td>
+    <td data-label="类型"><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护 · 内置样例</Badge>}</div></td>
     <td data-label="连接地址" className="source-address"><code>{connectionAddress(source)}</code>{source.database && <small className="subline">{source.database}</small>}</td>
     <td data-label="启用状态"><Status status={sourceStatus(source)} /></td>
     <td data-label="最近测试"><div aria-live="polite"><Status status={testing ? 'testing' : source.lastTest?.status} />
@@ -186,6 +188,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
       {!!error && <div className="source-test-error"><SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} /></div>}
     </td>
     {hasActions && <td className="row-actions"><div className="actions management-table-actions">
+      <span className="management-link-actions">{link(sourceHref(root, source.sourceId), '查看数据集')}</span>
       {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured} disabled={testing} compact
         onSavedTest={check => { clearError(); onUpdate({ ...source, lastTest: check }) }}
         onSave={updated => { clearError(); onUpdate(updated, '已保存「' + updated.name + '」的连接配置。') }} />}
@@ -199,6 +202,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
 }
 
 type ConnectionFields = {
+  code: string
   name: string
   connectorType: string
   host: string
@@ -226,8 +230,26 @@ type ConnectionFieldProps = {
   readOnly: boolean
 }
 
+function decodeQueryForDisplay(raw: string): string {
+  if (!raw || !raw.includes('%')) return raw
+  return raw.split('&').map(part => {
+    const eq = part.indexOf('=')
+    if (eq < 0) {
+      try { return decodeURIComponent(part.replaceAll('+', ' ')) } catch { return part }
+    }
+    const k = part.slice(0, eq)
+    const v = part.slice(eq + 1)
+    try {
+      return decodeURIComponent(k.replaceAll('+', ' ')) + '=' + decodeURIComponent(v.replaceAll('+', ' '))
+    } catch {
+      return part
+    }
+  }).join('&')
+}
+
 function initialFields(source?: Source): ConnectionFields {
   return {
+    code: source?.sourceId ?? '',
     name: source?.name ?? '',
     connectorType: source?.connectorType ?? 'postgresql',
     host: source?.host ?? '',
@@ -319,7 +341,10 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const [action, setAction] = useState<'test' | 'save'>()
   const [error, setError] = useState<unknown>()
   const [check, setCheck] = useState<SourceConnectionTest>()
+  const [testFailedOnSave, setTestFailedOnSave] = useState(false)
   const managed = source?.settingsManaged === true
+  const customCode = fields.code.trim()
+  const codeInvalid = !source && !!customCode && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(customCode)
   const name = fields.name.trim()
   const nameTooLong = Array.from(name).length > 100
   const api = fields.connectorType === 'api'
@@ -327,13 +352,11 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const address = apiAddress(fields)
   const savedPath = source ? sourceHref(base, source.sourceId) : undefined
   const baseChanged = !!source && address.baseUrl !== initial.baseUrl
-  // Editing a source shows the fixed query parameters that were saved. Only the
-  // text is restored; saving it again means the field was left untouched and the
-  // stored value is kept, so the form never re-writes credentials by accident.
+  // Editing a source shows the fixed query parameters that were saved (URL-decoded for readability).
   const savedQuery = useLoad(signal => source?.connectorType === 'api' && source.queryParamsConfigured && savedPath
     ? admin<{ queryParams?: string }>(savedPath + '/query-parameters', { signal })
     : Promise.resolve({ queryParams: '' }), savedPath ?? '')
-  const savedQueryText = savedQuery.data?.queryParams ?? ''
+  const savedQueryText = useMemo(() => decodeQueryForDisplay(savedQuery.data?.queryParams ?? ''), [savedQuery.data?.queryParams])
   const retainQuery = !!source && !baseChanged && address.queryParams === undefined
   const queryText = address.queryParams ?? (retainQuery && !baseChanged ? savedQueryText : undefined)
   const draftQuery = useMemo(() => parseFixedQuery(queryText), [queryText])
@@ -354,18 +377,17 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     : !!fields.host.trim() && !!fields.database.trim() && !!fields.username.trim() && validPort(fields.port)
   const sourcesPath = base + '/sources'
   const savedTestPath = savedPath && !connectionChanged && !secretsChanged && headers.valid ? savedPath + '/test' : undefined
-  const draftNeedsHeaders = api && !baseChanged && !!source?.headersConfigured && !headers.value
-  const draftNeedsQuery = api && fields.authType !== 'haier_iam' && !baseChanged && !!source?.queryParamsConfigured && address.queryParams === undefined
-  const readyToTest = !!savedTestPath || (ready && !secretTooLong && (api && !needsToken || !!secret) && !draftNeedsHeaders && !draftNeedsQuery)
+  const readyToTest = !!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret))
   const writeConnection = !source || (!managed && (settingsChanged || secretsChanged))
-  const canSave = !!name && !nameTooLong && (writeConnection || name !== source?.name)
+  const canSave = !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
     && (!api || headers.valid) && (!writeConnection || ready && !secretTooLong && (!secretRequired || !!secret))
   const fieldPath = error instanceof APIError ? error.body.field : undefined
 
   function change(updates: Partial<ConnectionFields>) {
     setFields(current => ({ ...current, ...updates }))
     setError(undefined)
-    if (!('name' in updates)) setCheck(undefined)
+    setTestFailedOnSave(false)
+    if (!('name' in updates) && !('code' in updates)) setCheck(undefined)
   }
 
   function begin(kind: 'test' | 'save') {
@@ -379,11 +401,23 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     onBusy?.(false)
   }
 
-  async function save() {
+  async function save(skipAutoTest = false) {
     if (action || !canSave) return
     begin('save')
     try {
-      const body = writeConnection ? { name, ...settings, ...secretPayload } : { name }
+      if (!skipAutoTest && writeConnection && canTest && check?.status !== 'passed' && (!api || fields.authType !== 'haier_iam')) {
+        const testEndpoint = savedPath ? savedPath + '/test' : sourcesPath + '/test'
+        const precheck = await admin<SourceConnectionTest>(testEndpoint, {
+          method: 'POST', csrf, body: savedTestPath ? {} : { ...settings, ...secretPayload },
+        })
+        if (precheck.status === 'failed') {
+          setTestFailedOnSave(true)
+          throw new Error(testFailure(precheck))
+        }
+        setCheck(precheck)
+      }
+      const codeField = !source && customCode ? { code: customCode } : {}
+      const body = writeConnection ? { ...codeField, name, ...settings, ...secretPayload } : { name }
       const saved = await admin<Source>(savedPath ?? sourcesPath, { method: source ? 'PATCH' : 'POST', csrf, body })
       setFields(current => ({ ...current, password: '', token: '', headers: '', queryParams: undefined }))
       onSave(saved)
@@ -398,8 +432,10 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     if (action || !canTest || !readyToTest) return
     begin('test')
     setCheck(undefined)
+    setTestFailedOnSave(false)
     try {
-      const result = await admin<SourceConnectionTest>(savedTestPath ?? sourcesPath + '/test', {
+      const testEndpoint = savedPath ? savedPath + '/test' : sourcesPath + '/test'
+      const result = await admin<SourceConnectionTest>(testEndpoint, {
         method: 'POST', csrf, body: savedTestPath ? {} : { ...settings, ...secretPayload },
       })
       if (savedTestPath) onSavedTest?.(result)
@@ -415,13 +451,13 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const readOnly = managed || !!action
   const fieldProps = { fields, change, fieldPath, readOnly }
 
-  return <form className={source ? 'dialog-form' : 'fields'} autoComplete="off" aria-busy={!!action} onSubmit={event => { event.preventDefault(); void save() }}>
+  return <form className={source ? 'dialog-form' : 'fields'} autoComplete="off" aria-busy={!!action} onSubmit={event => { event.preventDefault(); void save(false) }}>
     <div className={source ? 'fields connection-fields dialog-body' : 'fields connection-fields'}>
       <div className="field-grid management-pair">
         <TextInput label="数据源名称" name="name" required value={fields.name} autoFocus={!!source} readOnly={!!action}
           aria-invalid={fieldPath === '/name' || nameTooLong} onChange={event => change({ name: event.target.value })}
           hint={nameTooLong ? '数据源名称最多 100 个字符。' : undefined} />
-        <Select label="数据源类型" name="connectorType" value={fields.connectorType} disabled={readOnly || !!source && api} aria-invalid={fieldPath === '/connectorType'}
+        <Select label="数据源类型" name="connectorType" value={fields.connectorType} disabled={readOnly || !!source} aria-invalid={fieldPath === '/connectorType'}
           onChange={event => {
             const connectorType = event.target.value
             change({ connectorType, port: databases[connectorType as DatabaseConnector]?.port ?? '' })
@@ -431,23 +467,35 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
           {(!source || api) && <option value="api">API 接口</option>}
         </Select>
       </div>
+      <TextInput label={source ? '数据源编码' : '数据源编码（选填）'} name="code" value={fields.code}
+        readOnly={!!source || !!action} placeholder={source ? undefined : '留空自动生成，例如 erp_sales_db'}
+        spellCheck={false} autoCapitalize="none" maxLength={64} aria-invalid={fieldPath === '/code' || codeInvalid}
+        hint={codeInvalid ? '编码须以字母或数字开头，仅含字母、数字、下划线或连字符（最长 64 位）。'
+          : source ? '数据源编码与类型在创建后固定不可修改。' : '选填语义化标识，创建后锁定不可修改；留空自动生成。'}
+        onChange={event => change({ code: event.target.value })} />
       {api
         ? <APIConnectionFields {...fieldProps} source={source} baseChanged={baseChanged} validHeaders={headers.valid} haierIAMConfigured={haierIAMConfigured}
             queryInvalid={!!draftQuery.error} savedQueryText={queryText ?? ''}
             queryChoices={<FixedQueryInputs draft={draftQuery} disabled={readOnly}
               savedPath={retainQuery && source?.queryParamsConfigured ? savedPath : undefined} />}
-            tokenConfigured={tokenConfigured} tokenRequired={secretRequired} tokenTooLong={secretTooLong} draftTest={canTest && !savedTestPath} />
+            tokenConfigured={tokenConfigured} tokenRequired={secretRequired} tokenTooLong={secretTooLong} draftTest={false} />
         : <DatabaseConnectionFields {...fieldProps} source={source} managed={managed} passwordRequired={secretRequired}
             passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
       <ErrorNotice error={error} />
-      {check && <Success>连接测试成功。{check.generatedTableId ? '已自动生成结果表，可在分析单元中直接选择。' : check.generateMessage ? '未能自动生成结果表：' + check.generateMessage : ''}{testedRequest(check)}{check.testedAt && ' ' + formatTime(check.testedAt)}</Success>}
+      {testFailedOnSave && <Guidance tone="warning">
+        <div className="control-row">
+          <span>连接测试未通过，建议核对地址与凭据后再保存。如目标库暂未开放网络，也可强制保存配置。</span>
+          <Button className="compact-button" disabled={!!action} onClick={() => void save(true)}>跳过测试直接保存</Button>
+        </div>
+      </Guidance>}
+      {check && <Success>连接测试成功。{check.generatedTableId ? '已自动获取接口数据集，可在分析单元中直接选择。' : check.generateMessage ? '暂未自动识别接口数据集：' + check.generateMessage : api ? '' : '连接就绪，可在分析单元直接选用该库下所有表与视图。'}{testedRequest(check)}{check.testedAt && ' ' + formatTime(check.testedAt)}</Success>}
       {check && <GenerateNotes notes={check.generateNotes} />}
     </div>
     <div className={source ? 'dialog-actions connection-actions' : 'actions management-form-actions connection-actions'}>
       {canTest && <Button className="connection-test" busy={action === 'test'} disabled={!!action || !readyToTest} onClick={() => void test()}>
         {action !== 'test' && <Cable size={16} aria-hidden="true" />}{action === 'test' ? '正在测试…' : '测试连接'}</Button>}
       <Button disabled={!!action} onClick={onCancel}>取消</Button>
-      <Button primary type="submit" busy={action === 'save'} disabled={!!action || !canSave}>{action === 'save' ? '正在保存…' : source ? '保存' : '新增数据源'}</Button>
+      <Button primary type="submit" busy={action === 'save'} disabled={!!action || !canSave}>{action === 'save' ? '正在测试并保存…' : source ? '保存' : '新增数据源'}</Button>
     </div>
   </form>
 }
@@ -565,16 +613,46 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, base
       <TextArea label="固定查询参数（选填）" name="queryParams" value={fields.queryParams ?? savedQueryText}
         placeholder="region=east&year=2026" rows={2}
         readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/queryParams' || queryInvalid}
-        hint={savedQuery ? (draftTest ? '测试未保存的修改时，请重新填写参数或勾选清除。' : '修改后保存即替换原参数。')
+        hint={savedQuery ? '已显示当前保存的参数（自动解码便于阅读），直接修改或清空后保存即可生效；测试连接会自动沿用未修改参数。'
           : '填写 URL 中 ? 后的内容。这些参数默认都可关联统一参数，未映射时使用这里的固定值。'}
-        onChange={event => change({ queryParams: event.target.value || undefined })} />
-      {savedQuery && <label className="check"><input type="checkbox" checked={fields.queryParams === ''} disabled={readOnly}
-        onChange={event => change({ queryParams: event.target.checked ? '' : undefined })} />清除已保存的固定查询参数</label>}
+        onChange={event => change({ queryParams: event.target.value })} />
       {queryChoices}
     </div>}
     <TextArea label="公共请求头（选填）" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={3}
       className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
       onChange={event => change({ headers: event.target.value })} />
+  </>
+}
+
+function CreateSourceDialog({ base, csrf, canTest, haierIAMConfigured, onCreated }: {
+  base: string
+  root: string
+  csrf: string
+  canTest: boolean
+  haierIAMConfigured: boolean
+  onCreated: (source: Source) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  function close() {
+    dialog.current?.close()
+    setOpen(false)
+  }
+
+  return <>
+    <Button primary aria-haspopup="dialog" onClick={() => {
+      setOpen(true)
+      dialog.current?.showModal()
+    }}><Plus size={17} />新增数据源</Button>
+    <dialog className="dialog dialog-panes management-form-dialog" ref={dialog} aria-labelledby={titleId}
+      onClose={() => setOpen(false)} onCancel={event => { if (busy) event.preventDefault() }}>
+      <h2 id={titleId}>新增数据源</h2>
+      {open && <div className="dialog-body"><ConnectionForm base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured}
+        onBusy={setBusy} onCancel={close} onSave={created => { close(); onCreated(created) }} /></div>}
+    </dialog>
   </>
 }
 
@@ -753,19 +831,17 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
     if (source) setUpdated({ ...source, lastTest: check })
     setNotes(check.status !== 'failed' ? check.generateNotes : undefined)
     if (check.status !== 'failed') setFeedback((check.generatedTableId
-      ? '连接测试成功，已自动生成结果表，可在分析单元的数据范围中选择。'
-      : check.generateMessage ? '连接测试成功，但暂时无法自动生成结果表：' + check.generateMessage : '连接测试成功。') + testedRequest(check))
+      ? '连接测试成功，已自动获取接口数据集，可在分析单元的数据范围中直接选择。'
+      : check.generateMessage ? '连接测试成功，但暂时无法自动获取接口数据集：' + check.generateMessage
+      : source?.connectorType === 'api' ? '连接测试成功。' : '连接测试成功，可在分析单元的数据范围中直接选用该库下所有表与视图。') + testedRequest(check))
   })
 
   return <>
     <PageHead title={source?.name || '数据源详情'} description={sourceId} breadcrumb={link('/sources', '数据源')}
-      status={source && <>{source.settingsManaged && <Badge>平台维护</Badge>}<Status status={sourceStatus(source)} /></>}
+      status={source && <>{source.settingsManaged && <Badge>平台维护 · 内置样例</Badge>}<Status status={sourceStatus(source)} /></>}
       actions={source && <>
         {permitted(allowed, 'content.transfer') && <OwnerTransfer base={base} kind="sources" code={source.sourceId}
           ownerId={source.ownerId} csrf={csrf} disabled={testing} onTransfer={ownerId => setUpdated({ ...source, ownerId })} />}
-        {permitted(allowed, 'source.registerResults') && <Button onClick={() => navigate(
-          root + '/result-tables/new?' + new URLSearchParams({ sourceId: source.sourceId })
-        )}><Database size={16} />登记结果表</Button>}
         {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} haierIAMConfigured={haierIAMConfigured} disabled={testing}
           canTest={permitted(allowed, 'source.test')} onSavedTest={check => {
             setUpdated({ ...source, lastTest: check })
@@ -810,8 +886,88 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
       <Card title="连接配置" className="management-connection-summary">
         <InfoPairs rows={connectionRows(source)} />
       </Card>
+      <SourceDatasetsCard base={base} root={root} csrf={csrf} source={source} link={link} revision={source.updatedAt || source.lastTest?.testedAt || ''} />
     </div>}
   </>
+}
+
+function SourceDatasetsCard({ base, root, csrf, source, link, revision }: {
+  base: string
+  root: string
+  csrf: string
+  source: Source
+  link: (href: string, label: string) => React.ReactNode
+  revision: string
+}) {
+  const [search, setSearch] = useState('')
+  const [syncing, setSyncing] = useState(false)
+  const [syncError, setSyncError] = useState<unknown>()
+  const [syncFeedback, setSyncFeedback] = useState('')
+  const api = source.connectorType === 'api'
+  const disabled = source.status === 'disabled'
+  const datasets = useLoad(
+    signal => disabled ? Promise.resolve([] as SourceTable[]) : listSourceDatasets(base, source.sourceId, '', signal),
+    `${base}/sources/${source.sourceId}/datasets:${revision}:${disabled}`,
+  )
+  const term = search.trim().toLowerCase()
+  const visible = datasets.data?.filter(item => !term || [item.name, item.schema, item.table, item.tableId].some(v => v?.toLowerCase().includes(term)))
+
+  async function syncAPI() {
+    if (syncing) return
+    setSyncing(true)
+    setSyncError(undefined)
+    setSyncFeedback('')
+    try {
+      await ensureSourceDatasets(base, source.sourceId, csrf, { refresh: true })
+      setSyncFeedback('已同步接口返回的数据集与字段结构。')
+      datasets.reload()
+    } catch (err) {
+      setSyncError(err)
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  return <Card title={api ? '接口数据集' : '可用数据集（表与视图）'} className="full-span"
+    subtitle={api ? '添加或保存接口后自动识别数据集与字段，可在分析单元「数据范围」中直接选用。'
+      : '连接就绪后自动发现该数据源下全部表与视图（含无主键宽表），在分析单元「数据范围」中选择即可使用。'}
+    actions={<>
+      {!api && !disabled && (datasets.data?.length ?? 0) > 5 && <SearchInput label="筛选数据集" placeholder="按表名或模式筛选"
+        value={search} onChange={e => setSearch(e.target.value)} />}
+      {api && !disabled && source.authType !== 'haier_iam' && <Button className="compact-button" busy={syncing} onClick={() => void syncAPI()}>
+        {!syncing && <RefreshCw size={15} aria-hidden="true" />}{syncing ? '正在同步…' : '重新同步接口字段'}
+      </Button>}
+      {!disabled && <Button className="compact-button" onClick={datasets.reload}><RefreshCw size={15} aria-hidden="true" />刷新列表</Button>}
+      {link(root + '/scenes/new', '前往新建分析单元')}
+    </>}>
+    {syncFeedback && <Success>{syncFeedback}</Success>}
+    <ErrorNotice error={syncError ?? datasets.error} retry={datasets.reload} />
+    {disabled && <Empty>数据源已停用，启用后可读取其下的数据集。</Empty>}
+    {!disabled && datasets.loading && <Loading label={api ? '正在识别接口数据集' : '正在读取数据库表与视图目录'} />}
+    {!disabled && visible && (visible.length > 0 ? (
+      api ? <div className="fields">
+        {visible.map(ds => <div key={ds.tableId || ds.name} className="fields">
+          <p><strong>{ds.name || source.name}</strong> · 共 {ds.fields?.length ?? 0} 个字段</p>
+          {!!ds.fields?.length && <TableScroll label="接口数据集字段"><table className="management-list-table">
+            <thead><tr><th scope="col">字段名</th><th scope="col">别名</th><th scope="col">类型</th><th scope="col">样本取值</th></tr></thead>
+            <tbody>{ds.fields.map(field => <tr key={field.fieldId}>
+              <th scope="row"><code>{field.columnName || field.fieldId}</code></th>
+              <td>{field.alias || field.columnName}</td>
+              <td>{field.type}</td>
+              <td className="management-description">{ds.sampleValues?.[field.fieldId]?.join('、') ?? '—'}</td>
+            </tr>)}</tbody>
+          </table></TableScroll>}
+        </div>)}
+      </div> : <TableScroll label="数据库数据集列表"><table className="management-list-table">
+        <thead><tr><th scope="col">数据集名称</th><th scope="col">模式 / 来源</th><th scope="col">状态</th></tr></thead>
+        <tbody>{visible.map(ds => <tr key={(ds.schema || '') + '.' + (ds.table || ds.tableId)}>
+          <th scope="row"><code>{ds.name || ds.table}</code></th>
+          <td><code>{ds.schema ? `${ds.schema}.${ds.table}` : ds.table || ds.tableId}</code></td>
+          <td><Badge tone="success">可直接选用</Badge></td>
+        </tr>)}</tbody>
+      </table></TableScroll>
+    ) : !datasets.loading && !datasets.error && <Empty>{term ? '没有匹配的数据集。' : api ? '点击上方「重新同步接口字段」或「测试连接」获取接口数据集。' : '当前数据库下暂无可读取的表或视图。'}</Empty>)}
+  </Card>
 }
 
 /**

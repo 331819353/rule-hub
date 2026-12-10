@@ -62,10 +62,11 @@ const oracleCurrentSchema = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
 func catalogOracleResults(ctx context.Context, cfg Config, password, search string) ([]Relation, error) {
 	result := []Relation{}
 	err := withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
-		return query(`SELECT owner, table_name FROM all_tables
+		return query(`SELECT owner, object_name FROM all_objects
 			WHERE owner = `+oracleCurrentSchema+`
-			  AND INSTR(LOWER(owner || '.' || table_name), LOWER(COALESCE(:1, table_name))) > 0
-			ORDER BY table_name FETCH FIRST 200 ROWS ONLY`, []any{search}, func(row []driver.Value) error {
+			  AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
+			  AND INSTR(LOWER(owner || '.' || object_name), LOWER(COALESCE(:1, object_name))) > 0
+			ORDER BY object_name FETCH FIRST 200 ROWS ONLY`, []any{search}, func(row []driver.Value) error {
 			relation := Relation{Schema: row[0].(string), Table: row[1].(string)}
 			if validOracleIdentifier(relation.Table) && validOracleIdentifier(relation.Schema) {
 				result = append(result, relation)
@@ -82,9 +83,9 @@ func describeOracleResult(query oracleQuery, relation Relation) (ResultTable, er
 		return result, ErrResultTableNotFound
 	}
 	args := []any{relation.Schema, relation.Table}
-	err := query(`SELECT o.object_id FROM all_tables t
-		JOIN all_objects o ON o.owner = t.owner AND o.object_name = t.table_name AND o.object_type = 'TABLE'
-		WHERE t.owner = `+oracleCurrentSchema+` AND t.owner = :1 AND t.table_name = :2`, args, func(row []driver.Value) error {
+	err := query(`SELECT o.object_id FROM all_objects o
+		WHERE o.owner = `+oracleCurrentSchema+` AND o.owner = :1 AND o.object_name = :2
+		  AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')`, args, func(row []driver.Value) error {
 		id, err := strconv.ParseUint(fmt.Sprint(row[0]), 10, 32)
 		result.OID = uint32(id)
 		return err
@@ -141,7 +142,12 @@ func describeOracleResult(query oracleQuery, relation Relation) (ResultTable, er
 			return result, nil
 		}
 	}
-	return result, ErrResultTableKey
+	if len(result.Columns) == 0 {
+		return result, ErrResultTableNotFound
+	}
+	result.SortKey = fallbackSortKey(result.Columns)
+	result.NonUniqueKey = true
+	return result, nil
 }
 
 func oracleResultType(kind string, precision int, scale string) string {

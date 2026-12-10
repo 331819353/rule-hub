@@ -1,5 +1,6 @@
-import { type ComponentProps, type ReactNode, useId, useMemo, useRef, useState } from 'react'
-import { admin, arrayValue, isAPITable, objectValue, textValue, withBase, type JsonObject, type SourceTable } from './api'
+import { ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
+import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { admin, arrayValue, collect, ensureSourceDatasets, isAPITable, listSourceDatasets, objectValue, textValue, withBase, type JsonObject, type Source, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { controllableQueryInputs, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
@@ -12,14 +13,27 @@ import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderBu
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
+const Markdown = lazy(() => import('react-markdown'))
+
+function previewSceneMarkdown(value: string) {
+  return <div className="topic-markdown-preview" aria-label="设计思路预览">
+    {value.trim() ? <Suspense fallback={<Loading label="正在渲染 Markdown" />}>
+      <Markdown skipHtml components={{
+        a: ({ href, children }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
+        img: ({ alt }) => <span>{alt}</span>,
+      }}>{value}</Markdown>
+    </Suspense> : <p className="muted">尚未填写设计思路。</p>}
+  </div>
+}
+
 export function SceneAnalysis({ config, change, readOnly }: SceneEditProps) {
   const legacy = typeof config.analysisMarkdown !== 'string' && arrayValue<JsonObject>(config.analysisNotes).length > 0
   const markdown = legacy ? arrayValue<JsonObject>(config.analysisNotes).map(note => [
     textValue(note.title) ? '## ' + textValue(note.title) : '', textValue(note.description),
   ].filter(Boolean).join('\n\n')).join('\n\n') : textValue(config.analysisMarkdown)
-  return <DesignMarkdown value={markdown} readOnly={readOnly}
+  return <DesignMarkdown value={markdown} readOnly={readOnly} renderPreview={previewSceneMarkdown}
     hint={legacy ? '原有分析说明已转换为可编辑的 Markdown。'
-      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明。'}
+      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后作为指导 Agent 分析的思路，结论由 Agent 依据数据撰写。需要固定结论板块标题时，请使用二级标题明确声明，例如：## 展示标题：经营概况 或 ## 输出标题：异常与风险。'}
     onChange={analysisMarkdown => change({ ...config, analysisMarkdown })} />
 }
 
@@ -31,6 +45,10 @@ export type SceneDataset = {
   filter?: unknown
   apiInputFilters?: SceneDatasetAPIInputFilter[]
   apiInputParams?: SceneDatasetAPIInputParam[]
+  derivedFields?: JsonObject[]
+  columns?: JsonObject[]
+  logicRules?: JsonObject[]
+  styleRules?: JsonObject[]
 }
 
 // A controllable input of an interface source holds the parameters attached to it.
@@ -275,72 +293,300 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
   </section>
 }
 
-// Render each dataset with the filter editor appropriate for its result table.
-export function SceneDatasets({ config, change, readOnly, tableResult, assets, base, loadFieldValues }: SceneEditProps & {
+function DatasetSourceTargetFields({ base, csrf, dataset, sourceOptions, knownSources, tables, table, readOnly, patch, onMaterialized }: {
+  base: string
+  csrf?: string
+  dataset: SceneDataset
+  sourceOptions: [string, string][]
+  knownSources: Source[]
+  tables: SourceTable[]
+  table?: SourceTable
+  readOnly: boolean
+  patch: (fields: Partial<SceneDataset>) => void
+  onMaterialized: (items: SourceTable[]) => void
+}) {
+  const [ensuring, setEnsuring] = useState(false)
+  const [ensureError, setEnsureError] = useState<unknown>()
+  const [search, setSearch] = useState('')
+  const sourceMeta = knownSources.find(item => item.sourceId === dataset.sourceId)
+  const isAPI = sourceMeta?.connectorType === 'api' || isAPITable(table)
+  const cachedForSource = tables.filter(item => item.sourceId === dataset.sourceId)
+  const shouldDiscover = Boolean(base && csrf && dataset.sourceId && !readOnly)
+  const discovered = useLoad(
+    signal => shouldDiscover
+      ? listSourceDatasets(base, dataset.sourceId, '', signal).catch(() => [] as SourceTable[])
+      : Promise.resolve([] as SourceTable[]),
+    `${base}/discover/${dataset.sourceId}/${shouldDiscover}`,
+  )
+
+  // Merge live discovered tables/views with any cached tables for this source.
+  const choices = useMemo(() => {
+    const out: SourceTable[] = []
+    const seenIds = new Set<string>()
+    const seenRels = new Set<string>()
+    for (const item of discovered.data ?? []) {
+      const relKey = item.schema && item.table ? `${item.schema}.${item.table}` : ''
+      if (item.tableId) seenIds.add(item.tableId)
+      if (relKey) seenRels.add(relKey)
+      out.push(item)
+    }
+    for (const item of cachedForSource) {
+      const relKey = item.schema && item.table ? `${item.schema}.${item.table}` : ''
+      if ((item.tableId && seenIds.has(item.tableId)) || (relKey && seenRels.has(relKey))) continue
+      out.push(item)
+    }
+    return out
+  }, [discovered.data, cachedForSource])
+
+  // Auto-select the corresponding dataset as soon as an API interface source is chosen.
+  useEffect(() => {
+    if (readOnly || !isAPI || !dataset.sourceId || dataset.tableId || ensuring) return
+    const existing = choices.find(item => item.tableId)
+    if (existing?.tableId) {
+      onMaterialized([existing])
+      patch({ tableId: existing.tableId })
+      return
+    }
+    if (!base || !csrf || discovered.loading) return
+    let cancelled = false
+    setEnsuring(true)
+    setEnsureError(undefined)
+    ensureSourceDatasets(base, dataset.sourceId, csrf, { refresh: true })
+      .then(items => {
+        if (cancelled || !items.length) return
+        onMaterialized(items)
+        patch({ tableId: items[0].tableId })
+      })
+      .catch(err => {
+        if (!cancelled) setEnsureError(err)
+      })
+      .finally(() => {
+        if (!cancelled) setEnsuring(false)
+      })
+    return () => { cancelled = true }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAPI, dataset.sourceId, dataset.tableId, choices.length, discovered.loading, readOnly])
+
+  async function selectDatasetOption(value: string) {
+    setEnsureError(undefined)
+    if (!value) {
+      patch({ tableId: '' })
+      return
+    }
+    if (!value.startsWith('rel:')) {
+      const picked = choices.find(item => item.tableId === value)
+      if (picked) onMaterialized([picked])
+      patch({ tableId: value })
+      return
+    }
+    if (!base || !csrf) return
+    const payload = JSON.parse(value.slice(4)) as { schema: string; table: string; name?: string }
+    setEnsuring(true)
+    try {
+      const ensured = await ensureSourceDatasets(base, dataset.sourceId, csrf, { items: [payload] })
+      if (ensured.length > 0) {
+        onMaterialized(ensured)
+        patch({ tableId: ensured[0].tableId })
+      }
+    } catch (err) {
+      setEnsureError(err)
+    } finally {
+      setEnsuring(false)
+    }
+  }
+
+  const term = search.trim().toLowerCase()
+  const filteredChoices = choices.filter(item =>
+    item.tableId === dataset.tableId || !term || [item.name, item.schema, item.table, item.tableId].some(v => v?.toLowerCase().includes(term)))
+
+  return <>
+    <div className="field-grid dataset-source-grid">
+      <Select label="数据源" value={dataset.sourceId} disabled={readOnly || ensuring} required
+        onChange={event => { setSearch(''); setEnsureError(undefined); patch({ sourceId: event.target.value, tableId: '' }) }}>
+        <option value="">选择数据源</option>
+        {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) && <option value={dataset.sourceId}>当前数据源不可用</option>}
+        {sourceOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
+      </Select>
+      <Select label="数据集" value={dataset.tableId} disabled={readOnly || !dataset.sourceId || ensuring} required
+        onChange={event => void selectDatasetOption(event.target.value)}>
+        <option value="">{ensuring ? '正在获取数据集字段…' : discovered.loading && !choices.length ? '正在读取数据源下的数据集…' : isAPI ? '自动获取接口数据集' : '选择表或视图'}</option>
+        {dataset.tableId && !table && !filteredChoices.some(c => c.tableId === dataset.tableId) && <option value={dataset.tableId}>当前数据集不可用</option>}
+        {filteredChoices.map(item => {
+          const val = item.tableId || 'rel:' + JSON.stringify({ schema: item.schema ?? '', table: item.table ?? '', name: item.name })
+          const title = item.name || item.table || item.tableId
+          const detail = item.schema && item.table && item.name !== `${item.schema}.${item.table}` ? `（${item.schema}.${item.table}）` : ''
+          return <option value={val} key={val}>{title}{detail}</option>
+        })}
+      </Select>
+    </div>
+    {!readOnly && !isAPI && choices.length > 10 && <TextInput label="快速筛选该源下的表或视图" value={search}
+      placeholder={`在 ${choices.length} 个数据集中按名称搜索…`} onChange={e => setSearch(e.target.value)} />}
+    <ErrorNotice error={ensureError} />
+  </>
+}
+
+// Render each dataset with the filter editor appropriate for its dataset source.
+export function SceneDatasets({ config, change, readOnly, tableResult, assets, base, csrf, loadFieldValues }: SceneEditProps & {
   tableResult: { data?: SourceTable[]; loading: boolean; error?: unknown; reload: () => void }
   assets: ParameterAssetList
   base: string
+  csrf?: string
   loadFieldValues?: DatasetValueLoader
 }) {
-  const tables = tableResult.data ?? []
+  const [extraTables, setExtraTables] = useState<Record<string, SourceTable>>({})
+  const tables = useMemo(() => {
+    const map = new Map<string, SourceTable>()
+    for (const item of tableResult.data ?? []) map.set(item.tableId, item)
+    for (const [id, item] of Object.entries(extraTables)) map.set(id, item)
+    return [...map.values()]
+  }, [tableResult.data, extraTables])
+  const allSources = useLoad(
+    signal => base && csrf ? collect<Source>(base + '/sources', signal).catch(() => [] as Source[]) : Promise.resolve([] as Source[]),
+    `${base}/all-active-sources/${Boolean(csrf)}`,
+  )
+  const activeSources = useMemo(() => (allSources.data ?? []).filter(s => s.status !== 'disabled'), [allSources.data])
   const datasets = sceneDatasets(config, tables)
   const localParameters = arrayValue<SceneLocalParameter>(config.localParameters)
-  const sourceOptions = [...new Map(tables.map(table => [table.sourceId, table.sourceName || table.sourceId]))]
+  const sourceOptions = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const src of activeSources) map.set(src.sourceId, src.name || src.sourceId)
+    for (const table of tables) if (!map.has(table.sourceId)) map.set(table.sourceId, table.sourceName || table.sourceId)
+    return [...map.entries()]
+  }, [activeSources, tables])
   const legacyTable = textValue(objectValue(config.dataScope).tableId)
   const update = (next: SceneDataset[]) => change(withSceneDatasets(config, next))
   const picker = useRef<HTMLDialogElement>(null)
   const pickerTitle = useId()
-  const [selectedTables, setSelectedTables] = useState<string[]>([])
-  const selected = tables.filter(table => selectedTables.includes(table.tableId))
+  const [batchSourceId, setBatchSourceId] = useState('')
+  const [batchSearch, setBatchSearch] = useState('')
+  const [selectedBatchKeys, setSelectedBatchKeys] = useState<string[]>([])
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchError, setBatchError] = useState<unknown>()
   const datasetId = () => 'ds_' + crypto.randomUUID().slice(0, 12)
 
+  const effectiveBatchSource = batchSourceId || sourceOptions[0]?.[0] || ''
+  const batchDiscovered = useLoad(
+    signal => base && csrf && effectiveBatchSource
+      ? listSourceDatasets(base, effectiveBatchSource, '', signal).catch(() => [] as SourceTable[])
+      : Promise.resolve([] as SourceTable[]),
+    `${base}/batch-discover/${effectiveBatchSource}/${Boolean(csrf)}`,
+  )
+  const batchPool = useMemo(() => {
+    if (!effectiveBatchSource) return tables
+    const fromSource = batchDiscovered.data?.length ? batchDiscovered.data : tables.filter(t => t.sourceId === effectiveBatchSource)
+    return fromSource
+  }, [effectiveBatchSource, batchDiscovered.data, tables])
+  const batchKey = (item: SourceTable) => item.tableId || `rel:${item.schema ?? ''}:${item.table ?? ''}`
+  const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.schema, item.table].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
+
+  function recordMaterialized(items: SourceTable[]) {
+    if (!items.length) return
+    setExtraTables(prev => {
+      const next = { ...prev }
+      for (const item of items) if (item.tableId) next[item.tableId] = item
+      return next
+    })
+  }
+
+  function openBatchPicker() {
+    setSelectedBatchKeys([])
+    setBatchSearch('')
+    setBatchError(undefined)
+    if (!batchSourceId && sourceOptions[0]) setBatchSourceId(sourceOptions[0][0])
+    picker.current?.showModal()
+  }
+
   function addDataset() {
-    if (datasets.length > 0) {
+    if (datasets.length > 0 || (!csrf && !tables.length)) {
       update([...datasets, { datasetId: datasetId(), sourceId: '', tableId: '' }])
       return
     }
-    setSelectedTables([])
-    picker.current?.showModal()
+    if (!csrf) {
+      openBatchPicker()
+      return
+    }
+    update([...datasets, { datasetId: datasetId(), sourceId: sourceOptions.length === 1 ? sourceOptions[0][0] : '', tableId: '' }])
+  }
+
+  async function confirmBatchAdd() {
+    if (!selectedBatchKeys.length || batchBusy) return
+    const chosen = batchPool.filter(item => selectedBatchKeys.includes(batchKey(item)))
+    const readyTables: SourceTable[] = chosen.filter(item => !!item.tableId)
+    const pendingRels = chosen.filter(item => !item.tableId && item.table).map(item => ({
+      schema: item.schema ?? '', table: item.table ?? '', name: item.name,
+    }))
+    setBatchBusy(true)
+    setBatchError(undefined)
+    try {
+      if (pendingRels.length > 0 && base && csrf && effectiveBatchSource) {
+        const ensured = await ensureSourceDatasets(base, effectiveBatchSource, csrf, { items: pendingRels })
+        recordMaterialized(ensured)
+        readyTables.push(...ensured)
+      }
+      picker.current?.close()
+      update([...datasets, ...readyTables.map(t => ({
+        datasetId: datasetId(), name: t.name, sourceId: t.sourceId, tableId: t.tableId,
+      }))])
+      if (pendingRels.length > 0) tableResult.reload()
+    } catch (err) {
+      setBatchError(err)
+    } finally {
+      setBatchBusy(false)
+    }
   }
 
   return <>
     <SceneLocalParameters parameters={localParameters} datasets={datasets} names={sceneDatasetNames(datasets, tables)} tables={tables}
-      readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update} />
-    <Card title="数据范围" actions={!readOnly && <AddButton onClick={addDataset}>添加数据集</AddButton>}>
+      readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update}
+      updateBoth={(nextParameters, nextDatasets) => change({ ...withSceneDatasets(config, nextDatasets), localParameters: nextParameters })} />
+    <Card title="数据范围" actions={!readOnly && <>
+      {sourceOptions.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
+      <AddButton onClick={addDataset}>添加数据集</AddButton>
+    </>}>
     <div className="fields">
-      {tableResult.loading && <Loading label="正在读取可用结果表" />}
+      {tableResult.loading && !tables.length && <Loading label="正在读取可用数据集" />}
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
-      {!readOnly && !datasets.length && <dialog className="dialog" ref={picker} aria-labelledby={pickerTitle}>
+      {!readOnly && <dialog className="dialog dialog-panes" ref={picker} aria-labelledby={pickerTitle}>
         <h2 id={pickerTitle}>批量添加数据集</h2>
-        {tables.length > 0 ? <>
-          <div className="control-row">
-            <Button onClick={() => setSelectedTables(tables.map(table => table.tableId))} disabled={selected.length === tables.length}>全选结果表</Button>
-            <span className="muted" role="status">已选 {selected.length} 张表</span>
-          </div>
-          <div className="choice-grid dataset-batch-picker">
-            {tables.map(table => <label className="check" key={table.tableId}>
-              <input type="checkbox" checked={selectedTables.includes(table.tableId)} onChange={event => {
-                setSelectedTables(current => event.target.checked ? [...current, table.tableId] : current.filter(id => id !== table.tableId))
-              }} />
-              <span>{table.name || table.tableId}<small className="subline">{table.sourceName}</small></span>
-            </label>)}
-          </div>
-        </> : tableResult.loading ? <Loading label="正在读取可用结果表" />
-          : tableResult.error ? <ErrorNotice error={tableResult.error} retry={tableResult.reload} /> : <Empty>暂无可添加的结果表。</Empty>}
+        <div className="fields dialog-body">
+          {sourceOptions.length > 1 && <Select label="数据源" value={effectiveBatchSource} disabled={batchBusy}
+            onChange={e => { setBatchSourceId(e.target.value); setSelectedBatchKeys([]) }}>
+            {sourceOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </Select>}
+          {batchPool.length > 5 && <TextInput label="筛选数据集" placeholder="按表名或视图名筛选" value={batchSearch}
+            onChange={e => setBatchSearch(e.target.value)} />}
+          {batchDiscovered.loading ? <Loading label="正在读取数据源下的数据集" /> : visibleBatchPool.length > 0 ? <>
+            <div className="control-row">
+              <Button onClick={() => setSelectedBatchKeys([...new Set([...selectedBatchKeys, ...visibleBatchPool.map(batchKey)])])}
+                disabled={visibleBatchPool.every(t => selectedBatchKeys.includes(batchKey(t)))}>全选当前列表</Button>
+              {selectedBatchKeys.length > 0 && <Button onClick={() => setSelectedBatchKeys([])}>清空选择</Button>}
+              <span className="muted" role="status">已选 {selectedBatchKeys.length} 个数据集</span>
+            </div>
+            <div className="choice-grid dataset-batch-picker">
+              {visibleBatchPool.map(item => {
+                const k = batchKey(item)
+                return <label className="check" key={k}>
+                  <input type="checkbox" checked={selectedBatchKeys.includes(k)} onChange={event => {
+                    setSelectedBatchKeys(current => event.target.checked ? [...current, k] : current.filter(id => id !== k))
+                  }} />
+                  <span>{item.name || item.table || item.tableId}<small className="subline">{item.schema ? `${item.schema}.${item.table}` : item.sourceName}</small></span>
+                </label>
+              })}
+            </div>
+          </> : <Empty>当前数据源下暂无匹配的数据集。</Empty>}
+          <ErrorNotice error={batchError} />
+        </div>
         <div className="dialog-actions">
-          <Button onClick={() => picker.current?.close()}>取消</Button>
-          <Button primary disabled={!selected.length} onClick={() => {
-            picker.current?.close()
-            update(selected.map(table => ({
-              datasetId: datasetId(), name: table.name, sourceId: table.sourceId, tableId: table.tableId,
-            })))
-          }}>添加所选数据集</Button>
+          <Button disabled={batchBusy} onClick={() => picker.current?.close()}>取消</Button>
+          <Button primary busy={batchBusy} disabled={!selectedBatchKeys.length} onClick={() => void confirmBatchAdd()}>
+            {batchBusy ? '正在加载字段…' : '添加所选数据集'}
+          </Button>
         </div>
       </dialog>}
-      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用结果表名称。别名不要求唯一，规则作用范围按数据集标识识别。</p>}
-      {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>暂无数据集。</Empty>
+      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用源表或接口名称。连接数据源后可直接选用该源下全部表、视图或接口数据集。</p>}
+      {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>暂无数据集，点击右上角「添加数据集」或「批量选择数据集」从已连接的数据源中选取。</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
-        const table = tables.find(item => item.tableId === dataset.tableId && item.sourceId === dataset.sourceId)
+        const table = tables.find(item => item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
         const available = new Set(table?.fields?.map(field => field.fieldId))
         const missing = table ? [...new Set(filterFields(dataset.filter))].filter(field => !available.has(field)) : []
         const legacy = index === 0 && !!legacyTable && dataset.tableId === legacyTable
@@ -352,21 +598,11 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         return <section className="editor-item" data-wide={Boolean(dataset.filter) || undefined} key={dataset.datasetId}>
           <div className="inline-heading"><h3>{name}{alias && <small className="subline">{alias}</small>}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
           <TextInput label={name + '的别名'} value={dataset.name ?? ''} maxLength={maxDatasetAliasLength} placeholder={table?.name || '例如：工单明细'} readOnly={readOnly}
-            hint={'留空时使用结果表名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
+            hint={'留空时使用数据集原名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
             onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
-          <div className="field-grid dataset-source-grid">
-            <Select label="数据源" value={dataset.sourceId} disabled={readOnly} required onChange={event => patch({ sourceId: event.target.value, tableId: '' })}>
-              <option value="">选择数据源</option>
-              {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) && <option value={dataset.sourceId}>当前数据源不可用</option>}
-              {sourceOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
-            </Select>
-            <Select label="结果表" value={dataset.tableId} disabled={readOnly || !dataset.sourceId} required onChange={event => patch({ tableId: event.target.value })}>
-              <option value="">选择结果表</option>
-              {dataset.tableId && !table && <option value={dataset.tableId}>当前结果表不可用</option>}
-              {tables.filter(item => item.sourceId === dataset.sourceId).map(item => <option value={item.tableId} key={item.tableId}>{item.name || item.tableId}</option>)}
-            </Select>
-          </div>
-          {missing.length > 0 && <ErrorNotice error={new Error('当前结果表缺少筛选条件引用的字段，请更新筛选条件。')} />}
+          <DatasetSourceTargetFields base={base} csrf={csrf} dataset={dataset} sourceOptions={sourceOptions}
+            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patch} onMaterialized={recordMaterialized} />
+          {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
             change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
             : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
@@ -475,38 +711,92 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const rules = rulesInPriorityOrder(arrayValue<JsonObject>(config[key]))
   const datasetNames = sceneDatasetNames(sceneDatasets(config), tables)
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set())
+  const [dropTarget, setDropTarget] = useState<number | null>(null)
+  const dragging = useRef<number | null>(null)
   // Keep the stored polish on the form so reverting a rule edit restores it.
   // The flow hides it while the rules differ and drops it when those edits are saved.
   const update = (next: JsonObject[]) => change({ ...config, [key]: withListPriority(next) })
+  const moveRule = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= rules.length) return
+    const sorted = [...rules]
+    sorted.splice(to, 0, ...sorted.splice(from, 1))
+    update(sorted)
+  }
+  const allCollapsed = rules.length > 0 && rules.every(r => collapsedIds.has(textValue(r.ruleId)))
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
-      <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高。</p></div>
-      {!readOnly && <AddButton onClick={() => update([...rules, {
-        ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12),
-        name, type: 'other', enabled: true, instruction: '',
-      }])}>添加{label}</AddButton>}
+      <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高（支持拖拽、选择目标序号或折叠卡片）。</p></div>
+      <div className="actions">
+        {rules.length > 2 && <Button className="compact-button" onClick={() => {
+          if (allCollapsed) setCollapsedIds(new Set())
+          else setCollapsedIds(new Set(rules.map(r => textValue(r.ruleId)).filter(Boolean)))
+        }}>{allCollapsed ? '展开全部' : '折叠全部'}</Button>}
+        {!readOnly && <AddButton onClick={() => update([...rules, {
+          ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12),
+          name, type: 'other', enabled: true, instruction: '',
+        }])}>添加{label}</AddButton>}
+      </div>
     </div>
     <div className="fields">
       {!rules.length && <Empty>还没有{label}。</Empty>}
       {rules.map((rule, index) => {
+        const rid = textValue(rule.ruleId) || String(index)
+        const collapsed = collapsedIds.has(rid)
         const rowLabel = label + ' ' + (index + 1)
         const instruction = textValue(rule.instruction)
+        const previewLine = defaultRuleName(instruction, '（尚未填写内容）')
         const editRule = (next: JsonObject) => update(rules.map((item, position) => position === index ? next : item))
-        return <section className="editor-item" key={textValue(rule.ruleId) || index}>
-          <TextArea label={rowLabel} value={instruction} rows={3} required readOnly={readOnly} onChange={event => {
+        return <section className="editor-item" key={rid} data-drop-target={dropTarget === index && dragging.current !== index || undefined}
+          onDragOver={event => {
+            if (dragging.current === null || readOnly) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            setDropTarget(index)
+          }}
+          onDragLeave={event => {
+            if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+            setDropTarget(current => current === index ? null : current)
+          }}
+          onDrop={event => {
+            if (dragging.current === null || readOnly) return
+            event.preventDefault()
+            moveRule(dragging.current, index)
+            dragging.current = null
+            setDropTarget(null)
+          }}>
+          {rules.length > 1 && <div className="inline-heading">
+            <div className="actions" data-control-size="small">
+              {!readOnly && <span className="drag-handle" draggable onDragStart={event => {
+                dragging.current = index
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('text/plain', rowLabel)
+              }} onDragEnd={() => { dragging.current = null; setDropTarget(null) }} title="拖动调整规则优先级"><GripVertical size={15} aria-hidden="true" /></span>}
+              <Button className="compact-button" aria-expanded={!collapsed} aria-label={(collapsed ? '展开' : '折叠') + rowLabel}
+                onClick={() => setCollapsedIds(prev => {
+                  const next = new Set(prev)
+                  if (!next.delete(rid)) next.add(rid)
+                  return next
+                })}>
+                {collapsed ? <ChevronRight size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+                {collapsed ? `${rowLabel}：${previewLine}` : '收起'}
+              </Button>
+            </div>
+            {!readOnly && <select aria-label={`${rowLabel}优先级序号`} value={index}
+              onChange={e => moveRule(index, Number(e.target.value))}>
+              {rules.map((_, pos) => <option key={pos} value={pos}>优先级 #{pos + 1}</option>)}
+            </select>}
+          </div>}
+          {!collapsed && <TextArea label={rowLabel} value={instruction} rows={3} required readOnly={readOnly} onChange={event => {
             const value = event.target.value
             const ruleName = !savedIDs.has(rule.ruleId) && (!rule.name || rule.name === defaultRuleName(instruction, name))
               ? defaultRuleName(value, name) : rule.name
             editRule({ ...rule, name: ruleName, instruction: value })
-          }} />
+          }} />}
           <div className="control-row editor-rule-toolbar">
             <label className="check"><input type="checkbox" checked={rule.enabled === true} disabled={readOnly}
               onChange={e => editRule({ ...rule, enabled: e.target.checked })} />启用</label>
-            {!readOnly && <><OrderButtons name={rowLabel} index={index} length={rules.length} move={(from, to) => {
-              const sorted = [...rules]
-              sorted.splice(to, 0, ...sorted.splice(from, 1))
-              update(sorted)
-            }} /><Button onClick={() => update([...rules.slice(0, index + 1), { ...structuredClone(rule),
+            {!readOnly && <><OrderButtons name={rowLabel} index={index} length={rules.length} move={moveRule} /><Button onClick={() => update([...rules.slice(0, index + 1), { ...structuredClone(rule),
               ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12), name: textValue(rule.name) + ' 副本' }, ...rules.slice(index + 1)])}>复制</Button></>}
           </div>
           <RuleDatasetPicker rule={rule} label={rowLabel} names={datasetNames} readOnly={readOnly}

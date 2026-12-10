@@ -1,21 +1,23 @@
-import { ChevronDown } from 'lucide-react'
-import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
+import { ChevronDown, Pencil } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { admin, adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
 import { published } from './ConfigFields'
 import { RuleEffectResults, type PreviewHistoryMeta, type PreviewHistoryResponse, type RulePreviewRunRequest, type UnitConclusionResponse } from './EffectResult'
+import { ParameterInputs, makeParams } from './Preview'
+import { parameterAssetDefault, parameterDeclaration, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
-import { SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
-import { analysisUnitSelection, ruleDraftValues } from './Resources'
+import { datasetAPIParameterIds, SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
+import { ruleDraftValues } from './Resources'
 import { appliesToDataset, boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, useLoad } from './ui'
+import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextArea, useLoad } from './ui'
 
 /** A check the polisher derived from a logic rule; the platform runs it on the processed data. */
-type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string }
+type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string; disabled?: boolean }
 /** A check of the conclusion's wording per object; the platform runs it on the submitted conclusion. */
-type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; group?: string; priority?: number }
+type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; group?: string; priority?: number; disabled?: boolean }
 type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[]; statements?: RuleStatement[] }
 type Optimization = {
   draftFingerprint: string
@@ -24,7 +26,7 @@ type Optimization = {
   styleCards: RuleCard[]
   changes: string[]
   validationNotes?: string[]
-  conflicts: { sourceRuleIds: string[]; message: string }[]
+  conflicts: { sourceRuleIds: string[]; message: string; ignored?: boolean }[]
   /** Advisory findings from checking rule wording against registered fields. Never blocking. */
   fieldNotes?: { sourceRuleIds: string[]; datasetIds?: string[]; message: string }[]
   /** Values the analysing agent works out from the data for statement checks. */
@@ -140,11 +142,40 @@ function polishScope(revision: number, rules: string): PolishScope {
   return { revision, rules }
 }
 
-// Show the exact scope validated by the platform beside each instruction.
-function RuleSteps({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: Map<string, string> }) {
-  return <ol className="rule-flow-steps">{cards.map((card, index) => <li key={index}>
-    <div className="rule-flow-text">{card.instruction}</div>
-    <small>{describeDatasetScope(card, datasetNames)}</small>
+// Show the exact scope validated by the platform beside each instruction, with optional inline editing.
+function RuleSteps({ logicCards, styleCards, datasetNames, onEditCard }: {
+  logicCards: RuleCard[]
+  styleCards: RuleCard[]
+  datasetNames: Map<string, string>
+  onEditCard?: (group: 'logic' | 'style', index: number, instruction: string) => void
+}) {
+  const [editingKey, setEditingKey] = useState<string>()
+  const [draftText, setDraftText] = useState('')
+  const entries = [
+    ...logicCards.map((card, index) => ({ group: 'logic' as const, index, card, key: `L:${index}` })),
+    ...styleCards.map((card, index) => ({ group: 'style' as const, index, card, key: `S:${index}` })),
+  ]
+  return <ol className="rule-flow-steps">{entries.map(({ group, index, card, key }) => <li key={key}>
+    {editingKey === key ? <div className="fields" style={{ gap: 'var(--space-2)' }}>
+      <TextArea label={`编辑${group === 'logic' ? '逻辑' : '样式'}润色指令`} rows={3} value={draftText}
+        onChange={event => setDraftText(event.target.value)} />
+      <div className="actions">
+        <Button primary className="compact-button" disabled={!draftText.trim()} onClick={() => {
+          onEditCard?.(group, index, draftText.trim())
+          setEditingKey(undefined)
+        }}>确认修改</Button>
+        <Button className="compact-button" onClick={() => setEditingKey(undefined)}>取消</Button>
+      </div>
+    </div> : <>
+      <div className="rule-flow-text">{card.instruction}</div>
+      <div className="actions" style={{ justifyContent: 'space-between' }}>
+        <small>{describeDatasetScope(card, datasetNames)}</small>
+        {onEditCard && <button type="button" className="text-button" onClick={() => {
+          setEditingKey(key)
+          setDraftText(card.instruction)
+        }}><Pencil size={13} aria-hidden="true" />微调指令</button>}
+      </div>
+    </>}
   </li>)}</ol>
 }
 
@@ -153,20 +184,29 @@ function RuleSteps({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: M
  * platform runs them on the processed data at preview time; rules without
  * checks get agent-declared ones, which count as a lower verification level.
  */
-function RuleAssertions({ cards, datasetNames }: { cards: RuleCard[]; datasetNames: Map<string, string> }) {
+function RuleAssertions({ cards, datasetNames, onToggle }: {
+  cards: RuleCard[]; datasetNames: Map<string, string>; onToggle?: (cardIndex: number, assertionIndex: number) => void
+}) {
   if (!cards.length) return null
   const total = cards.reduce((sum, card) => sum + (card.assertions?.length ?? 0), 0)
+  const enabledCount = cards.reduce((sum, card) => sum + (card.assertions?.filter(item => !item.disabled).length ?? 0), 0)
   const missing = cards.filter(card => !card.assertions?.length).length
   return <details className="rule-flow-disclosure">
-    <summary>加工核验断言（{total}）</summary>
+    <summary>加工核验断言（{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}）</summary>
     <div className="rule-disclosure-content">
-      <p className="muted">效果预览时，平台按以下断言独立核对 Agent 的数据加工是否符合规则，未通过的加工会被退回修正。
+      <p className="muted">效果预览时，平台按已启用的断言独立核对 Agent 的数据加工是否符合规则；若某条自动生成的断言与业务意图不符，可取消勾选停用该断言。
         {missing > 0 && ` ${missing} 条规则未生成断言，分析时由 Agent 在加工前自行声明（核验等级较低），重新润色可生成。`}</p>
       <ol className="rule-assertion-list">{cards.map((card, index) => <li key={index}>
         <strong>L{index + 1} · {card.title}</strong>
         {card.assertions?.length
-          ? <ul className="rule-flow-notes">{card.assertions.map((item, i) => <li key={i}>
-            {item.description}{item.datasetId && datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
+          ? <ul className="rule-flow-notes">{card.assertions.map((item, i) => <li key={i} style={item.disabled ? { opacity: 0.65 } : undefined}>
+            {onToggle ? <label className="check" style={{ display: 'inline-flex', verticalAlign: 'middle', marginInlineEnd: 6 }}>
+              <input type="checkbox" checked={!item.disabled} aria-label={`启用断言 ${item.description}`} onChange={() => onToggle(index, i)} />
+            </label> : null}
+            <span style={item.disabled ? { textDecoration: 'line-through' } : undefined}>
+              {item.description}{item.datasetId && datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
+            </span>
+            {item.disabled && <> {' '}<Badge>已停用</Badge></>}
           </li>)}</ul>
           : <p className="muted">未生成断言</p>}
       </li>)}</ol>
@@ -181,24 +221,32 @@ const statementKindLabels: Record<string, string> = { statement: '表述', order
  * say per object (branch wording, figures, red, order, presence), plus the
  * values the agent must work out from the data for them.
  */
-function RuleStatements({ cards, context, datasetNames }: {
+function RuleStatements({ cards, context, datasetNames, onToggle }: {
   cards: RuleCard[]; context?: Optimization['statementContext']; datasetNames: Map<string, string>
+  onToggle?: (cardIndex: number, statementIndex: number) => void
 }) {
   const total = cards.reduce((sum, card) => sum + (card.statements?.length ?? 0), 0)
+  const enabledCount = cards.reduce((sum, card) => sum + (card.statements?.filter(item => !item.disabled).length ?? 0), 0)
   if (!total) return null
   return <details className="rule-flow-disclosure">
-    <summary>结论表述断言（{total}）</summary>
+    <summary>结论表述断言（{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}）</summary>
     <div className="rule-disclosure-content">
-      <p className="muted">效果预览提交结论时，平台按数据为每个对象判定应命中的规则分支，并核对结论中该对象的文案、数值、正负号、红色标注、顺序与对象范围；不符的结论会被退回修正。</p>
+      <p className="muted">效果预览提交结论时，平台按数据为每个对象判定应命中的规则分支，并核对结论中该对象的文案、数值、正负号、红色标注、顺序与对象范围；如某条断言过于严苛，可取消勾选停用。</p>
       {!!context?.length && <p className="muted">需由 Agent 从数据中判断并提供：{context.map(item => `${item.name}（${item.description}）`).join('；')}</p>}
       <ol className="rule-assertion-list">{cards.map((card, index) => !!card.statements?.length && <li key={index}>
         <strong>L{index + 1} · {card.title}</strong>
-        <ul className="rule-flow-notes">{card.statements.map((item, i) => <li key={i}>
+        <ul className="rule-flow-notes">{card.statements.map((item, i) => <li key={i} style={item.disabled ? { opacity: 0.65 } : undefined}>
+          {onToggle ? <label className="check" style={{ display: 'inline-flex', verticalAlign: 'middle', marginInlineEnd: 6 }}>
+            <input type="checkbox" checked={!item.disabled} aria-label={`启用表述断言 ${item.description}`} onChange={() => onToggle(index, i)} />
+          </label> : null}
           <Badge tone="primary">{statementKindLabels[item.kind] ?? item.kind}</Badge>{' '}
-          {item.description}
-          {item.objects?.length ? `（${item.objects.map(o => o.name).join('、')}）` : ''}
-          {item.group ? ` · 互斥组「${item.group}」优先级 ${item.priority ?? 0}` : ''}
-          {item.datasetId && datasetNames.size > 1 ? ` · ${datasetNames.get(item.datasetId) ?? item.datasetId}` : ''}
+          <span style={item.disabled ? { textDecoration: 'line-through' } : undefined}>
+            {item.description}
+            {item.objects?.length ? `（${item.objects.map(o => o.name).join('、')}）` : ''}
+            {item.group ? ` · 互斥组「${item.group}」优先级 ${item.priority ?? 0}` : ''}
+            {item.datasetId && datasetNames.size > 1 ? ` · ${datasetNames.get(item.datasetId) ?? item.datasetId}` : ''}
+          </span>
+          {item.disabled && <> {' '}<Badge>已停用</Badge></>}
         </li>)}</ul>
       </li>)}</ol>
     </div>
@@ -209,20 +257,36 @@ function RuleStatements({ cards, context, datasetNames }: {
 function ConclusionRuleScopes({ optimization, datasets, datasetNames }: {
   optimization: Optimization; datasets: SceneDataset[]; datasetNames: Map<string, string>
 }) {
+  const perDataset = datasets.map(({ datasetId }) => ({
+    datasetId,
+    name: datasetNames.get(datasetId) ?? datasetId,
+    logic: optimization.logicCards.filter(card => appliesToDataset(card, datasetId)),
+    style: optimization.styleCards.filter(card => appliesToDataset(card, datasetId)),
+  }))
+  const firstSignature = perDataset.length > 0
+    ? JSON.stringify([perDataset[0].logic.map(c => c.instruction), perDataset[0].style.map(c => c.instruction)])
+    : ''
+  const allIdentical = perDataset.length > 1 && perDataset.every(item =>
+    JSON.stringify([item.logic.map(c => c.instruction), item.style.map(c => c.instruction)]) === firstSignature,
+  )
+
   return <details className="rule-flow-disclosure spaced">
     <summary>各数据集的加工规则与结论样式</summary>
-    {datasets.map(({ datasetId }) => {
-      const logic = optimization.logicCards.filter(card => appliesToDataset(card, datasetId))
-      const style = optimization.styleCards.filter(card => appliesToDataset(card, datasetId))
-      return <section key={datasetId} className="spaced">
-        <h4>{datasetNames.get(datasetId) ?? datasetId}</h4>
-        {([['逻辑规则', logic], ['样式规则', style]] as const).map(([label, cards]) => cards.length > 0 &&
-          <div key={label}><strong>{label}</strong>
-            <ol>{cards.map((rule, index) => <li key={index}>{rule.instruction}</li>)}</ol>
-          </div>)}
-        {!logic.length && !style.length && <p className="muted">此数据集没有适用的草稿规则。</p>}
-      </section>
-    })}
+    {allIdentical ? <section className="spaced">
+      <h4>全部数据集通用规则（适用 {perDataset.map(d => d.name).join('、')}）</h4>
+      {([['逻辑规则', perDataset[0].logic], ['样式规则', perDataset[0].style]] as const).map(([label, cards]) => cards.length > 0 &&
+        <div key={label}><strong>{label}</strong>
+          <ol>{cards.map((rule, index) => <li key={index}>{rule.instruction}</li>)}</ol>
+        </div>)}
+      {!perDataset[0].logic.length && !perDataset[0].style.length && <p className="muted">当前没有适用的草稿规则。</p>}
+    </section> : perDataset.map(({ datasetId, name, logic, style }) => <section key={datasetId} className="spaced">
+      <h4>{name}</h4>
+      {([['逻辑规则', logic], ['样式规则', style]] as const).map(([label, cards]) => cards.length > 0 &&
+        <div key={label}><strong>{label}</strong>
+          <ol>{cards.map((rule, index) => <li key={index}>{rule.instruction}</li>)}</ol>
+        </div>)}
+      {!logic.length && !style.length && <p className="muted">此数据集没有适用的草稿规则。</p>}
+    </section>)}
   </details>
 }
 
@@ -297,7 +361,52 @@ function RuleDraftReuse({ base, path, config, change, empty }: {
   </>
 }
 
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, openDataScope, actions, saveBridge, persistPolish }: Omit<SceneEditProps, 'change'> & {
+function collectUnitPreviewDeclarations(config: JsonObject, catalogAssets?: ParameterAsset[]): JsonObject[] {
+  const datasets = sceneDatasets(config)
+  const selections = [...unitParameterBindings(config)]
+  const boundIds = new Set(selections.map(item => item.parameterId))
+  for (const ds of datasets) {
+    for (const id of datasetAPIParameterIds(ds)) {
+      if (!boundIds.has(id)) {
+        boundIds.add(id)
+        selections.push({ parameterId: id, bindings: [] })
+      }
+    }
+  }
+  const unified = selections.flatMap(item => {
+    const asset = catalogAssets?.find(parameter => parameter.parameterId === item.parameterId)
+    if (!asset) return []
+    const declaration = parameterDeclaration(asset, undefined, item.bindings)
+    const fieldDefault = (item.bindings ?? []).find(binding => binding.default != null)?.default
+    const apiDefault = datasets.flatMap(ds => ds.apiInputParams ?? [])
+      .find(param => param.defaults && Object.hasOwn(param.defaults, item.parameterId))?.defaults?.[item.parameterId]
+    const datasetDefault = fieldDefault ?? apiDefault
+    if (datasetDefault != null) {
+      Object.assign(declaration, parameterAssetDefault(
+        { ...asset, default: datasetDefault },
+        declaration.shape as ParameterAsset['shape'],
+        textValue(declaration.inputFormat) || undefined,
+      ))
+    }
+    return [declaration]
+  })
+  const legacy = arrayValue<JsonObject>(config.parameterBindings)
+  return [
+    ...legacy.map(parameter => {
+      const shared = unified.find(item => item.name === parameter.name)
+      const asset = catalogAssets?.find(item => item.parameterId === shared?.parameterId)
+      return shared ? {
+        ...parameter,
+        label: parameter.label || shared.label,
+        description: parameter.description || shared.description,
+        ...parameterAssetDefault(asset, undefined, textValue(parameter.inputFormat)),
+      } : parameter
+    }),
+    ...unified.filter(item => !legacy.some(parameter => parameter.name === item.name)),
+  ].filter(item => textValue(item.name))
+}
+
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, boundUnitVersion, useUnitDraft, openDataScope, actions, saveBridge, persistPolish }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -308,6 +417,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   canPreview: boolean
   previewUnavailable?: string
   tables?: SourceTable[]
+  assets?: ReturnType<typeof useLoad<ParameterAsset[]>>
+  boundUnitVersion?: number
+  useUnitDraft?: boolean
   openDataScope?: () => void
   actions?: ReactNode
   persistPolish?: (config: JsonObject) => Promise<Resource>
@@ -319,6 +431,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const [previewHistoryLoading, setPreviewHistoryLoading] = useState(false)
   const [previewRunning, setPreviewRunning] = useState(false)
   const [previewRun, setPreviewRun] = useState<RulePreviewRunRequest>()
+  const [previewParamValues, setPreviewParamValues] = useState<Record<string, string>>({})
+  const [previewBasis, setPreviewBasis] = useState<'bound' | 'draft'>('draft')
   const nextPreviewRunId = useRef(1)
   const previewId = useId()
   const drafts = ruleDrafts(config)
@@ -383,9 +497,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     ...rulesInPriorityOrder(drafts.logic).map((rule, i) => [textValue(rule.ruleId), '逻辑草稿 ' + (i + 1)] as const),
     ...rulesInPriorityOrder(drafts.style).map((rule, i) => [textValue(rule.ruleId), '样式草稿 ' + (i + 1)] as const),
   ])
-  // Conflicts and the other notes are comments the author may ignore; the
-  // polished rules still run (a draft left with only a conflict runs as written).
-  const conflicted = !!optimization?.conflicts.length
+  const activeConflicts = optimization?.conflicts.filter(item => !item.ignored) ?? []
+  const conflicted = activeConflicts.length > 0
+  const allConflictsIgnored = Boolean(optimization?.conflicts.length) && !conflicted
   const settled = canPreview && optimizationResult &&
     optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey ? optimizationResult : undefined
   const polishing = settled?.status === 'running'
@@ -396,12 +510,27 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   // A polish result, when there is one, is what the preview runs. Without one
   // the stored drafts are previewed as written. A running polish is awaited.
   const storedDrafts = canPreview && complete && !missingScope && !draftsEdited && !stalePolish && draftRevision > 0
-  const previewInput = !storedDrafts || polishing ? undefined
-    : optimization ? JSON.stringify({ draftRevision, drafts, optimization })
-    : JSON.stringify({ draftRevision, drafts, useDrafts: true })
+  const previewDeclarations = useMemo(() => collectUnitPreviewDeclarations(config, assets?.data), [config, assets?.data])
+  const parsedPreviewParams = useMemo(() => makeParams(previewDeclarations, previewParamValues, arrayValue<JsonObject>(config.parameterConstraints)), [previewDeclarations, previewParamValues, config.parameterConstraints])
+  const canChooseBoundBasis = !useUnitDraft && (boundUnitVersion ?? 0) > 0
+  const useBoundUnitInPreview = canChooseBoundBasis && previewBasis === 'bound'
+  const extraPreviewFields = {
+    ...(parsedPreviewParams.params && Object.keys(parsedPreviewParams.params).length > 0 ? { params: parsedPreviewParams.params } : {}),
+    ...(useBoundUnitInPreview ? { useBoundUnit: true } : {}),
+  }
+  const previewInput = !storedDrafts || polishing || Boolean(parsedPreviewParams.error) ? undefined
+    : optimization ? JSON.stringify({ draftRevision, drafts, optimization, ...extraPreviewFields })
+    : JSON.stringify({ draftRevision, drafts, useDrafts: true, ...extraPreviewFields })
   const ruleProps = { config, change, readOnly, savedConfig, draft: true, tables, openDataScope }
   const ruleSnapshot = useRef(config)
   ruleSnapshot.current = config
+
+  function updateOptimization(updater: (current: Optimization) => Optimization) {
+    if (readOnly || !optimization) return
+    const next = updater(optimization)
+    if (settledScope) polishedRules.set(next, settledScope)
+    change(current => ({ ...current, ruleOptimization: next }))
+  }
 
   // Polish the stored snapshot for this revision when the author asks for it.
   // A late response cannot replace newer edits.
@@ -489,7 +618,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     </Card>
     <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
       <Card title="规则润色" className="rule-flow-optimized" actions={<>
-        {optimization ? conflicted ? <Badge tone="warning">已润色 · 存在冲突</Badge> : <Badge tone="success">已润色</Badge>
+        {optimization ? conflicted ? <Badge tone="warning">已润色 · 存在冲突</Badge>
+          : allConflictsIgnored ? <Badge tone="success">已润色 · 冲突已放行</Badge>
+          : <Badge tone="success">已润色</Badge>
           : usingDrafts ? <Badge tone="warning">按原草稿执行</Badge> : null}
         {!readOnly && <Button className="compact-button" busy={polishing} disabled={!polishable || polishing}
           tooltip={draftsEdited ? '保存草稿后可润色' : !complete ? '填写所有启用的草稿后可润色' : undefined}
@@ -504,15 +635,34 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           {optimization.summary?.trim() ? <>
             <RuleSummary text={optimization.summary} />
             {!!steps.length && <details className="rule-flow-disclosure">
-              <summary>查看规则适用范围</summary>
-              <RuleSteps cards={steps} datasetNames={datasetNames} />
+              <summary>查看规则适用范围与指令微调</summary>
+              <RuleSteps logicCards={optimization.logicCards} styleCards={optimization.styleCards} datasetNames={datasetNames}
+                onEditCard={!readOnly ? (group, cardIdx, instruction) => updateOptimization(curr => ({
+                  ...curr,
+                  logicCards: group === 'logic' ? curr.logicCards.map((c, idx) => idx === cardIdx ? { ...c, instruction } : c) : curr.logicCards,
+                  styleCards: group === 'style' ? curr.styleCards.map((c, idx) => idx === cardIdx ? { ...c, instruction } : c) : curr.styleCards,
+                })) : undefined} />
             </details>}
-          </> : steps.length > 0 && <RuleSteps cards={steps} datasetNames={datasetNames} />}
+          </> : steps.length > 0 && <RuleSteps logicCards={optimization.logicCards} styleCards={optimization.styleCards} datasetNames={datasetNames}
+            onEditCard={!readOnly ? (group, cardIdx, instruction) => updateOptimization(curr => ({
+              ...curr,
+              logicCards: group === 'logic' ? curr.logicCards.map((c, idx) => idx === cardIdx ? { ...c, instruction } : c) : curr.logicCards,
+              styleCards: group === 'style' ? curr.styleCards.map((c, idx) => idx === cardIdx ? { ...c, instruction } : c) : curr.styleCards,
+            })) : undefined} />}
           {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">
-            <h3>规则冲突（{optimization.conflicts.length}）</h3>
-            <p>存在阻断发布的规则冲突。请修改草稿、保存并重新润色以消除冲突后再发布版本。</p>
-            <ul className="rule-flow-notes">{optimization.conflicts.map((item, i) => <li key={i}>
-              <strong>{item.sourceRuleIds.map(id => draftLabels.get(id) ?? id).join('、')}</strong> · {item.message}
+            <h3>规则冲突（{conflicted ? `${activeConflicts.length} 项待处理` : '已人工确认放行'}）</h3>
+            <p>{conflicted
+              ? '存在阻断发布的规则冲突。可修改草稿重新润色，或核实业务口径无冲突后点击「确认无冲突（放行发布）」。'
+              : '全部冲突提示已由人工确认无冲突，现可直接发布版本（保存或发布时将持久化此确认状态）。'}</p>
+            <ul className="rule-flow-notes">{optimization.conflicts.map((item, i) => <li key={i} style={item.ignored ? { opacity: 0.7 } : undefined}>
+              <span style={item.ignored ? { textDecoration: 'line-through' } : undefined}>
+                <strong>{item.sourceRuleIds.map(id => draftLabels.get(id) ?? id).join('、')}</strong> · {item.message}
+              </span>
+              {item.ignored && <> {' '}<Badge>已放行</Badge></>}
+              {!readOnly && <> {' '}<Button className="compact-button" onClick={() => updateOptimization(curr => ({
+                ...curr,
+                conflicts: curr.conflicts.map((c, idx) => idx === i ? { ...c, ignored: !c.ignored } : c),
+              }))}>{item.ignored ? '恢复冲突提示' : '确认无冲突（放行发布）'}</Button></>}
             </li>)}</ul>
           </div>}
           {(!!optimization.fieldNotes?.length || !!optimization.validationNotes?.length) &&
@@ -524,10 +674,24 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               {!!item.datasetIds?.length && <> · {item.datasetIds.map(id => datasetNames.get(id) ?? id).join('、')}</>} · {item.message}
             </li>)}</ul>
           </details>}
-          <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames} />
+          <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames}
+            onToggle={!readOnly ? (cardIdx, assertIdx) => updateOptimization(curr => ({
+              ...curr,
+              logicCards: curr.logicCards.map((card, ci) => ci === cardIdx ? {
+                ...card,
+                assertions: card.assertions?.map((a, ai) => ai === assertIdx ? { ...a, disabled: !a.disabled } : a),
+              } : card),
+            })) : undefined} />
           <AssertionQualifications items={optimization.assertionQualification} datasetNames={datasetNames} />
           <StatementQualifications items={optimization.statementQualification} />
-          <RuleStatements cards={optimization.logicCards} context={optimization.statementContext} datasetNames={datasetNames} />
+          <RuleStatements cards={optimization.logicCards} context={optimization.statementContext} datasetNames={datasetNames}
+            onToggle={!readOnly ? (cardIdx, stmtIdx) => updateOptimization(curr => ({
+              ...curr,
+              logicCards: curr.logicCards.map((card, ci) => ci === cardIdx ? {
+                ...card,
+                statements: card.statements?.map((st, si) => si === stmtIdx ? { ...st, disabled: !st.disabled } : st),
+              } : card),
+            })) : undefined} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>
             <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
@@ -560,12 +724,24 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           {previewOpen ? '收起预览' : '查看历史预览'}<ChevronDown size={16} aria-hidden="true" />
         </Button>}
       </>}>
+        {(canPreview && (previewDeclarations.length > 0 || canChooseBoundBasis)) && <div className="fields spaced">
+          <ParameterInputs declarations={previewDeclarations} values={previewParamValues} setValues={setPreviewParamValues}>
+            {canChooseBoundBasis && <Select label="预览数据基准" value={previewBasis}
+              onChange={event => setPreviewBasis(event.target.value as 'bound' | 'draft')}>
+              <option value="draft">分析单元最新保存草稿</option>
+              <option value="bound">所绑发布版本（v{boundUnitVersion}，与发布一致）</option>
+            </Select>}
+          </ParameterInputs>
+          {parsedPreviewParams.error && <Guidance tone="warning">{parsedPreviewParams.error}</Guidance>}
+        </div>}
         {!canPreview && <Empty>{previewUnavailable ?? '当前账号没有此分析单元的预览权限。'}</Empty>}
         {canPreview && !previewOpen && !previewHistoryLoading && !previewHistory && <Empty>尚未生成效果预览，点击「生成预览」开始生成。</Empty>}
         {canPreview && previewHistoryLoading && !previewOpen && <Loading label="正在读取历史预览" />}
         <div id={previewId} hidden={!previewOpen}>
           {(previewOpen || previewHistory || previewRun) && <>
-            <small>预览基于分析单元最新保存草稿的全量授权数据，无需先发布分析单元；发布规则时仍按所选的单元版本。</small>
+            <small>{useBoundUnitInPreview
+              ? `预览基于所绑分析单元发布版本 v${boundUnitVersion} 的全量数据（与发布后运行基准一致）。`
+              : '预览基于分析单元最新保存草稿的全量数据，无需先发布分析单元；也可在上方切换为所绑发布版本。'}</small>
             {previewHistory && (draftsEdited || stalePolish || (previewHistory.meta?.draftRevision && previewHistory.meta.draftRevision !== draftRevision)) && !previewRunning &&
               <Guidance className="spaced">当前展示的是上次生成的历史预览；规则草稿已有变更，保存后可点击「重新生成预览」更新。</Guidance>}
             {optimization && datasets.length > 0 &&
