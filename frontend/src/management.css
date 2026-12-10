@@ -386,3 +386,7 @@ tbody th.management-description {
 @container list-record (max-width: 26rem) {
   .source-list-table .management-table-actions:has(> button:nth-of-type(4)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.field-legend { display: flex; flex-wrap: wrap; gap: 6px; }
+.field-legend .badge { white-space: nowrap; }
+

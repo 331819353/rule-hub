@@ -21,9 +21,10 @@ const (
 	mcpAnalysisDomain    = "analysis-topic"
 	mcpRecomputeDomain   = "recompute"
 	mcpArbitrationDomain = "arbitration"
-	mcpProtocolVersion   = "2025-03-26"
-	mcpDefaultTokenTTL   = 15 * time.Minute
-	mcpRequestBodyLimit  = 512 << 10
+	mcpProtocolVersion      = "2025-03-26"
+	mcpDefaultTokenTTL      = 15 * time.Minute
+	mcpRequestBodyLimit     = 512 << 10
+	mcpSSEKeepaliveInterval = 15 * time.Second
 )
 
 type mcpToolDefinition struct {
@@ -191,11 +192,84 @@ func writeJSONRPC(w http.ResponseWriter, status int, resp jsonRPCResponse) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func acceptsEventStream(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+func writeJSONRPCSSEStream(w http.ResponseWriter, r *http.Request, id json.RawMessage, interval time.Duration, fn func(context.Context) mcpToolResult) {
+	if interval <= 0 {
+		interval = mcpSSEKeepaliveInterval
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, ": keepalive\n\n")
+	_ = rc.Flush()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	type toolOutcome struct {
+		result mcpToolResult
+		panic  any
+	}
+	done := make(chan toolOutcome, 1)
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- toolOutcome{panic: p}
+			}
+		}()
+		done <- toolOutcome{result: fn(ctx)}
+	}()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case out := <-done:
+			if out.panic != nil {
+				panic(out.panic)
+			}
+			encoded, err := json.Marshal(jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result:  out.result,
+			})
+			if err != nil {
+				encoded, _ = json.Marshal(jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      id,
+					Error:   &jsonRPCError{Code: -32603, Message: "failed to encode tool result"},
+				})
+			}
+			_, _ = io.WriteString(w, "data: "+string(encoded)+"\n\n")
+			_ = rc.Flush()
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				cancel()
+				return
+			}
+			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				cancel()
+				return
+			}
+		case <-r.Context().Done():
+			cancel()
+			return
+		}
+	}
+}
+
 func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string) {
 	if domain == mcpAnalysisDomain {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(piAnalysisTopicBudget + 15*time.Second))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(conclusionServiceBudget + 15*time.Second))
 	} else {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(piTopicReportBudget + 15*time.Second))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(unitAnalysisBudget + 15*time.Second))
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -282,6 +356,12 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &jsonRPCError{Code: -32602, Message: "tools/call requires name"},
+			})
+			return
+		}
+		if acceptsEventStream(r) {
+			writeJSONRPCSSEStream(w, r, req.ID, s.mcpKeepaliveInterval, func(ctx context.Context) mcpToolResult {
+				return sess.handler.call(ctx, params.Name, params.Arguments)
 			})
 			return
 		}

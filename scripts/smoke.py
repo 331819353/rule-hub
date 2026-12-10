@@ -2,7 +2,8 @@
 """Run the ticket workflow against a running local development server."""
 
 import argparse
-import copy
+from contextlib import contextmanager
+import subprocess
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -113,22 +114,93 @@ def result_tables(client, tenant):
     return {table["tableId"]: table for table in items}
 
 
-def check_connection_settings(client, tenant, suffix):
+@contextmanager
+def ephemeral_smoke_databases(client, tenant, suffix):
+    details_db = f"rulehub_smoke_details_{suffix}"
+    daily_db = f"rulehub_smoke_daily_{suffix}"
+    details_user = f"smoke_details_{suffix}"
+    daily_user = f"smoke_daily_{suffix}"
+    details_pw = "ticket-details-local"
+    daily_pw = "ticket-daily-local"
+    setup_sql = f"""
+CREATE ROLE {details_user} LOGIN PASSWORD '{details_pw}';
+CREATE ROLE {daily_user} LOGIN PASSWORD '{daily_pw}';
+CREATE DATABASE {details_db};
+CREATE DATABASE {daily_db};
+GRANT CONNECT ON DATABASE {details_db} TO {details_user};
+GRANT CONNECT ON DATABASE {daily_db} TO {daily_user};
+ALTER ROLE {details_user} SET default_transaction_read_only = on;
+ALTER ROLE {daily_user} SET default_transaction_read_only = on;
+\\connect {details_db}
+CREATE SCHEMA fixture;
+CREATE TABLE fixture.ticket_details (
+    ticket_id text PRIMARY KEY,
+    organization_id text NOT NULL,
+    region_code text NOT NULL,
+    created_at timestamptz NOT NULL,
+    priority text NOT NULL,
+    is_test boolean NOT NULL
+);
+INSERT INTO fixture.ticket_details VALUES
+    ('T100', 'org_a', 'east', '2026-11-03 10:15:00+08', 'P1', false),
+    ('T101', 'org_a', 'east', '2026-11-03 11:00:00+08', 'P2', false),
+    ('T102', 'org_a', 'west', '2026-11-03 12:00:00+08', 'P1', false),
+    ('T103', 'org_a', 'east', '2026-11-03 13:00:00+08', 'P1', true),
+    ('T104', 'org_b', 'east', '2026-11-03 14:00:00+08', 'P1', false),
+    ('T105', 'org_a', 'east', '2026-11-08 00:00:00+08', 'P1', false),
+    ('T106', 'org_a', 'east', '2026-11-01 00:00:00+08', 'P2', false);
+GRANT USAGE ON SCHEMA fixture TO {details_user};
+GRANT SELECT ON fixture.ticket_details TO {details_user};
+\\connect {daily_db}
+CREATE SCHEMA fixture;
+CREATE TABLE fixture.ticket_daily (
+    stat_date date NOT NULL,
+    organization_id text NOT NULL,
+    area text NOT NULL,
+    is_test boolean NOT NULL,
+    ticket_count bigint NOT NULL CHECK (ticket_count > 0),
+    PRIMARY KEY (stat_date, organization_id, area, is_test)
+);
+INSERT INTO fixture.ticket_daily VALUES
+    ('2026-11-01', 'org_a', 'east', false, 1),
+    ('2026-11-03', 'org_a', 'east', false, 2),
+    ('2026-11-03', 'org_a', 'east', true, 1),
+    ('2026-11-03', 'org_a', 'west', false, 1),
+    ('2026-11-03', 'org_b', 'east', false, 1),
+    ('2026-11-08', 'org_a', 'east', false, 1);
+GRANT USAGE ON SCHEMA fixture TO {daily_user};
+GRANT SELECT ON fixture.ticket_daily TO {daily_user};
+"""
+    subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres"],
+                   input=setup_sql, text=True, check=True, stdout=subprocess.DEVNULL)
+    try:
+        sources = tenant + "/sources"
+        host, port = "127.0.0.1", 55432
+        probe = client.admin("POST", sources + "/test", {
+            "connectorType": "postgresql", "host": host, "port": port,
+            "database": details_db, "username": details_user, "password": details_pw,
+        })
+        if probe["status"] != "passed":
+            host, port = "postgres", 5432
+        details_settings = {"connectorType": "postgresql", "host": host, "port": port, "database": details_db, "username": details_user}
+        daily_settings = {"connectorType": "postgresql", "host": host, "port": port, "database": daily_db, "username": daily_user}
+        yield (details_settings, details_pw), (daily_settings, daily_pw)
+    finally:
+        cleanup_sql = f"""
+DROP DATABASE IF EXISTS {details_db} WITH (FORCE);
+DROP DATABASE IF EXISTS {daily_db} WITH (FORCE);
+DROP ROLE IF EXISTS {details_user};
+DROP ROLE IF EXISTS {daily_user};
+"""
+        subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres"],
+                       input=cleanup_sql, text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def check_connection_settings(client, tenant, suffix, details_conn, daily_conn):
     sources = tenant + "/sources"
-    existing = client.admin("GET", sources + "/src_ticket_details")
-    daily = client.admin("GET", sources + "/src_ticket_daily")
-    keys = ("connectorType", "host", "port", "database", "username")
-    settings = {key: existing[key] for key in keys}
-    daily_settings = {key: daily[key] for key in keys}
-    password = "ticket-details-local"
-    daily_password = "ticket-daily-local"
+    settings, password = details_conn
+    daily_settings, daily_password = daily_conn
     wrong_password = "invalid-local-fixture-password-" + suffix
-    require(settings["connectorType"] == "postgresql" and settings["database"] == "rulehub_ticket_details",
-            "pre-provisioned source has its local database connection settings")
-    require_connection_secrets_hidden(existing, password)
-    require_connection_secrets_hidden(daily, daily_password)
-    check_source_test(client, sources + "/src_ticket_details/test", {}, "passed", password)
-    check_source_test(client, sources + "/src_ticket_daily/test", {}, "passed", daily_password)
 
     check_source_test(client, sources + "/test", {**settings, "password": password}, "passed", password)
     check_source_test(client, sources + "/test", {**settings, "password": wrong_password}, "failed", wrong_password)
@@ -141,7 +213,7 @@ def check_connection_settings(client, tenant, suffix):
     created = client.admin("POST", sources, {"name": name, **settings, "password": password}, status=201)
     source_id = created["sourceId"]
     path = sources + "/" + source_id
-    require(source_id != "src_ticket_details" and created["name"] == name, "saving creates a distinct connection")
+    require(created["name"] == name, "saving creates a distinct connection")
     require_connection_secrets_hidden(created, password)
     check_source_test(client, path + "/test", {}, "passed", password)
 
@@ -311,11 +383,9 @@ def check_ownership(client, other, scope, suffix):
     print("PASS account roles, ownership isolation and administrator transfers")
 
 
-def check_registered_result(client, tenant, suffix, user_id):
+def check_registered_result(client, tenant, suffix, user_id, details_conn, daily_db):
     sources = tenant + "/sources"
-    existing = client.admin("GET", sources + "/src_ticket_details")
-    settings = {key: existing[key] for key in ("connectorType", "host", "port", "database", "username")}
-    password = "ticket-details-local"
+    settings, password = details_conn
     connection = client.admin("POST", sources, {
         "name": "本地结果表验收 " + suffix, **settings, "password": password,
     }, status=201)
@@ -374,7 +444,7 @@ def check_registered_result(client, tenant, suffix, user_id):
     client.admin("POST", scene_path + "/preview", {"draftRevision": revision, "params": PARAMS},
                  status=409, error="CONFIGURATION_UNAVAILABLE")
     require(client.admin("POST", source + "/enable")["status"] == "active", "the same registration can be enabled")
-    client.admin("PATCH", source, {"database": "rulehub_ticket_daily", "password": password},
+    client.admin("PATCH", source, {"database": daily_db, "password": password},
                  status=409, error="DEPENDENCY_CONFLICT")
     client.admin("PATCH", source, {"password": "invalid-registered-table-password"})
     client.admin("POST", scene_path + "/preview", {"draftRevision": revision, "params": PARAMS},
@@ -402,11 +472,30 @@ def run(base_url):
     scope = session["contentScope"]
     tenant = "/records/" + scope
     suffix = uuid4().hex[:10]
-    check_registered_result(client, tenant, suffix, session["user"]["userId"])
-    registered_source, _ = check_connection_settings(client, tenant, suffix)
-    tables = result_tables(client, tenant)
-    details_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_list"]["fields"]}
-    daily_fields = {field["columnName"]: field["fieldId"] for field in tables["tbl_ticket_daily"]["fields"]}
+    with ephemeral_smoke_databases(client, tenant, suffix) as (details_conn, daily_conn):
+        run_with_databases(client, session, scope, tenant, suffix, details_conn, daily_conn)
+
+
+def run_with_databases(client, session, scope, tenant, suffix, details_conn, daily_conn):
+    sources = tenant + "/sources"
+    registry = tenant + "/result-table-registrations"
+    check_registered_result(client, tenant, suffix, session["user"]["userId"], details_conn, daily_conn[0]["database"])
+    registered_source, _ = check_connection_settings(client, tenant, suffix, details_conn, daily_conn)
+
+    details_src = client.admin("POST", sources, {"name": f"工单明细连接 {suffix}", **details_conn[0], "password": details_conn[1]}, status=201)["sourceId"]
+    daily_src = client.admin("POST", sources, {"name": f"每日工单连接 {suffix}", **daily_conn[0], "password": daily_conn[1]}, status=201)["sourceId"]
+    details_reg = client.admin("POST", registry, {
+        "schema": "fixture", "table": "ticket_details", "name": f"工单明细 {suffix}", "sourceId": details_src,
+        "organizationColumn": "organization_id", "organizationIds": ["org_a"],
+    }, status=201)
+    daily_reg = client.admin("POST", registry, {
+        "schema": "fixture", "table": "ticket_daily", "name": f"每日工单量 {suffix}", "sourceId": daily_src,
+        "organizationColumn": "organization_id", "organizationIds": ["org_a"],
+    }, status=201)
+    details_table_id = details_reg["tableId"]
+    daily_table_id = daily_reg["tableId"]
+    details_fields = {field["columnName"]: field["fieldId"] for field in details_reg["fields"]}
+    daily_fields = {field["columnName"]: field["fieldId"] for field in daily_reg["fields"]}
     print("PASS database connections, credential replacement, unreachable hosts and independent result tables")
 
     # Workspace troubleshooting assistant is removed.
@@ -417,8 +506,8 @@ def run(base_url):
     details_code, daily_code, topic_code = [
         f"{code}_{suffix}" for code in ("ticket_list", "ticket_daily", "ticket_ops")
     ]
-    details_config = scene("tbl_ticket_list", details_fields)
-    daily_config = scene("tbl_ticket_daily", daily_fields, daily=True)
+    details_config = scene(details_table_id, details_fields)
+    daily_config = scene(daily_table_id, daily_fields, daily=True)
     details, details_rev = create(client, tenant + "/scenes", details_code, details_config)
     daily, daily_rev = create(client, tenant + "/scenes", daily_code, daily_config)
     details_config["description"] = "已保存业务日期与规则配置"
@@ -521,15 +610,11 @@ def run(base_url):
                    status=401, error="INVALID_CREDENTIALS")
     print("PASS long-lived ticket exchange, password reset, SSE conclusion OpenAPI, parameter validation and revocation")
 
-    other = Client(base_url)
+    other = Client(client.base_url)
     other.login("secondary")
     other.admin("GET", details, status=404, error="RESOURCE_NOT_FOUND")
     source_path = tenant + "/sources/" + registered_source
     other.admin("DELETE", source_path, status=404, error="RESOURCE_NOT_FOUND")
-    preset = tenant + "/sources/src_ticket_details"
-    require("source.delete" not in client.admin("GET", preset)["capabilities"], "built-in source has no deletion capability")
-    denied = client.admin("DELETE", preset, status=403, error="FORBIDDEN")
-    require_reason(denied, "PLATFORM_MANAGED_SOURCE", "built-in source is protected against deletion")
     require("source.delete" in client.admin("GET", source_path)["capabilities"], "custom connection can be deleted")
     tables_before_deletion = result_tables(client, tenant)
     require(client.admin("POST", source_path + "/disable")["status"] == "disabled", "custom source can be disabled")
@@ -541,11 +626,13 @@ def run(base_url):
     require(all(item["sourceId"] != registered_source for item in client.admin("GET", tenant + "/sources")["items"]),
             "deleted connection no longer appears in the list")
     require(result_tables(client, tenant) == tables_before_deletion, "deleting a connection leaves independent result tables intact")
-    print("PASS delete custom source, ownership isolation and built-in source protection")
+    print("PASS delete custom source and ownership isolation")
     check_ownership(client, other, tenant, suffix)
     for resource in (topic, rule_path, details, daily):
         client.admin("DELETE", resource)
         client.admin("GET", resource, status=404, error="RESOURCE_NOT_FOUND")
+    for src in (details_src, daily_src):
+        client.admin("DELETE", sources + "/" + src)
     print(f"PASS ownership isolation, resource lifecycle and publishing boundaries (sample {suffix})")
 
 

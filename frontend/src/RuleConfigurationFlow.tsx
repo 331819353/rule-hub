@@ -553,6 +553,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         appendPiActivity(pages, event)
         setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
       }), signal, () => pages.length === 0)
+      if (activePolish.current === controller) activePolish.current = undefined
       if (signal.aborted) return
       if ('fallback' in data) {
         setOptimizationResult({ ...sent, status: 'fallback', pages })
@@ -694,7 +695,16 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             })) : undefined} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>
-            <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => <li key={index}>{note}</li>)}</ul>
+            <ul className="rule-flow-notes">{optimization.validationNotes.map((note, index) => {
+              let readable = note
+              for (const [id, label] of draftLabels) {
+                if (id) readable = readable.replaceAll(id, `「${label}」`)
+              }
+              for (const [id, name] of datasetNames) {
+                if (id) readable = readable.replaceAll(id, `「${name}」`)
+              }
+              return <li key={index}>{readable}</li>
+            })}</ul>
           </details>}
           {!optimization.summary?.trim() && !steps.length && !optimization.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
         </> : !settled && <Empty>{!canPreview ? previewUnavailable ?? '当前账号无法润色此规则配置。'

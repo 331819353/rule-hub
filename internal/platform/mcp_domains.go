@@ -1037,6 +1037,36 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 		a.ID = "x" + strconv.Itoa(i+1)
 		accepted = append(accepted, a)
 	}
+	for _, ds := range card.Datasets {
+		var onDs []engine.RuleAssertion
+		for _, a := range accepted {
+			if a.DatasetID == "" || a.DatasetID == ds {
+				onDs = append(onDs, a)
+			}
+		}
+		if len(onDs) < 2 {
+			continue
+		}
+		in, ok := h.resolveDataset(ds)
+		if !ok || len(in.Rows) == 0 {
+			continue
+		}
+		clauses, _ := readingClauses(onDs)
+		sel, err := clauseSelector(in, clauses)
+		if err != nil || len(clauses) == 0 {
+			continue
+		}
+		ref := selectedRows(in, sel)
+		if len(ref) == 0 {
+			continue
+		}
+		impl := implementReading(in, ref, onDs)
+		for _, a := range onDs {
+			if res := evaluateAssertion(a, in, impl); res.Status == assertionFailed {
+				return mcpToolError(body{"error": fmt.Sprintf("声明的断言在数据集 %s 上自相矛盾：断言 %s「%s」与其余 rows_match/rows_exclude 筛选口径不一致（%s）。total 与 covers 的 conditions 必须完整包含该规则全部的筛选、排除与期间条件。", ds, a.ID, a.Description, res.Detail)})
+			}
+		}
+	}
 	h.mu.Lock()
 	if h.declared == nil {
 		h.declared = map[string][]engine.RuleAssertion{}

@@ -63,7 +63,7 @@ const statementAuthorSystemPrompt = `你是规则判定逻辑的独立阅读者�
 - 同一 group 内的分支互斥，按 priority 从小到大取第一个 when 成立的分支；when 留空表示兜底（只能放在该组 priority 最大的位置）。
 - 规则写明「否则不输出」或只写了命中时才输出时，补一条 expect=absent 的分支覆盖其余情况，使每组覆盖所有情况。
 - 可同时成立、分别判断的条件放在不同 group。
-- 表达式中用 {字段} 引用字段（字段字典中的 field 原值），{param:参数编码} 引用参数，{ctx:名称} 只能引用输入 statementContext 中列出的名称（能由字段计算的指标直接写计算式，不要写成 ctx）；字段只写字段名本身，不要加数据集前缀；支持 + - * / ( )、abs、round、min、max、pct(a,b)、growth(a,b)、range_min/range_max、比较 > >= < <= == != 与 and/or/not，字段与带引号的文本只能用 == / != 比较；按对象汇总可用 sum(x)、avg(x)、count()、median(x)、all_sum/all_avg/all_median/all_min/all_max(x) 与 all_count()（整个数据集的汇总，用于与整体比较）、nth_last(k, {排序字段}, x)（按排序字段倒数第 k 行的 x，1 为最后一行，用于按期间先后判断）、max_streak({排序字段}, 条件)（条件连续成立的最长行数，用于「连续 N 小时/期」）与 streak_start/streak_end({排序字段}, 条件)（该段首/末行的排序字段值）、rank_desc/rank_asc(值, {分区字段}, 参与条件)（对象在同分区参与对象中的名次，并列同名次）；跨期比较同一对象时用 {param:编码.prev_month}（上月）、{param:编码.prev_year}（去年同期）与 nth_last(1/2, {期间}, x)，文本等级用 if({字段} == "值", 3, …) 映射为数字后比较，不要把字段与文本直接比大小；两个时间字段可直接比较先后。字段一律写成 {字段}，不要写不带花括号的名称。
+- 表达式中用 {字段} 引用字段（字段字典中的 field 原值），{param:参数编码} 引用参数，{ctx:名称} 只能引用输入 statementContext 中列出的名称（能由字段计算的指标直接写计算式，不要写成 ctx）；字段只写字段名本身，不要加数据集前缀；支持 + - * / ( )、abs、round、min、max、pct(a,b)、growth(a,b)、range_min/range_max、比较 > >= < <= == != 与 and/or/not，字段与带引号的文本只能用 == / != 比较；按对象汇总可用 sum(x)、avg(x)、count()、median(x)、all_sum/all_avg/all_median/all_min/all_max(x) 与 all_count()（整个数据集的汇总，用于与整体比较）、nth_last(k, {排序字段}, x)（按排序字段倒数第 k 行的 x，1 为最后一行，仅用于每期只有一行时按期间先后判断）、max_streak({排序字段}, 条件)（条件连续成立的最长行数，用于「连续 N 小时/期」）与 streak_start/streak_end({排序字段}, 条件)（该段首/末行的排序字段值）、rank_desc/rank_asc(值, {分区字段}, 参与条件)（对象在同分区参与对象中的名次，并列同名次）；跨期比较同一对象（同比、环比，无论是 {param:编码.prev_month}/{param:编码.prev_year} 还是规则写明的固定期间如 2026-10 与 2025-10）且对象在每期可能有多行明细或按汇总值算同比/环比时，用 sum(if({期间字段} == "本期", {数值字段}, 0)) 与 sum(if({期间字段} == "基期", {数值字段}, 0)) 分别表达当期与同期汇总，再用 (当期汇总 - 同期汇总) / abs(同期汇总) * 100 或 growth(当期汇总, 同期汇总) 表达增长率（此时同一条件中的当期利润、当期收入等也一律用 sum(if({期间字段} == "本期", {字段}, 0))，不要写成混加多期的 sum({字段})）；文本等级用 if({字段} == "值", 3, …) 映射为数字后比较，不要把字段与文本直接比大小；两个时间字段可直接比较先后。字段一律写成 {字段}，不要写不带花括号的名称。
 - 阈值、比较方向（低于还是不高于、超过还是不低于）、并且还是或者，严格按规则文字。不要添加规则没有要求的数据质量条件（不为空、大于 0 等）。
 - 规则没有按条件区分输出（只规定格式或固定文案）时，branches 为空数组；不论条件、总是输出的内容（如先输出一个总体指标）不写成分支。`
 
@@ -125,6 +125,10 @@ type stmtVars struct {
 	// guards are "field > 0"-style conditions either reading adds; rows
 	// violating one are not compared, like reconcileGuards for rows.
 	guards []mcpExprNode
+	// multiRowFields are text/period fields discriminated inside object
+	// aggregates (e.g. sum(if({periodYm} == "2026-10", ...)) or nth_last),
+	// requiring multi-row grouped object samples across their values.
+	multiRowFields []string
 }
 
 // qualifyRuleStatements runs statement admission over the polished result in
@@ -500,11 +504,38 @@ func conditionOnSample(cell any, op string, value any) bool {
 	return true
 }
 
+// scopedRow filters a multi-row sampled object down to the child rows matching
+// one of the branch's object conditions (mirroring statementScope.locate at
+// verification time). Single-row samples behave identically to inScope.
+func (b stmtBranch) scopedRow(row body) (body, bool) {
+	children := mcpGroupRows(row)
+	if len(children) <= 1 {
+		return row, b.inScope(row)
+	}
+	if len(b.conds) == 0 {
+		return row, true
+	}
+	var kept []body
+	for _, child := range children {
+		if b.inScope(child) {
+			kept = append(kept, child)
+		}
+	}
+	if len(kept) == 0 {
+		return nil, false
+	}
+	g := groupedRow(kept)
+	if all, ok := row[mcpAllRowsKey].([]body); ok {
+		g = withAllRows(g, all)
+	}
+	return g, true
+}
+
 // inAnyScope reports whether row belongs to an object of some branch.
 func (r *stmtReading) inAnyScope(row body) bool {
 	for _, g := range r.names {
 		for _, b := range r.groups[g] {
-			if b.inScope(row) {
+			if _, ok := b.scopedRow(row); ok {
 				return true
 			}
 		}
@@ -512,14 +543,32 @@ func (r *stmtReading) inAnyScope(row body) bool {
 	return false
 }
 
-// scopeFields lists the fields the object conditions locate rows by.
-func (r *stmtReading) scopeFields() []string {
+// violatedScopeFields lists the object-condition fields that fail on row.
+func (r *stmtReading) violatedScopeFields(row body) []string {
 	var out []string
+	children := mcpGroupRows(row)
 	for _, g := range r.names {
 		for _, b := range r.groups[g] {
 			for _, conds := range b.conds {
 				for _, c := range conds {
-					if !slices.Contains(out, c.Field) {
+					if slices.Contains(out, c.Field) || strings.Contains(cellText(c.Value), "{") {
+						continue
+					}
+					op, _ := normalizeFilterOp(c.Op)
+					matchedAny := false
+					sampledAny := false
+					for _, child := range children {
+						cell, sampled := child[c.Field]
+						if !sampled {
+							continue
+						}
+						sampledAny = true
+						if conditionOnSample(cell, op, c.Value) {
+							matchedAny = true
+							break
+						}
+					}
+					if sampledAny && !matchedAny {
 						out = append(out, c.Field)
 					}
 				}
@@ -555,14 +604,15 @@ func (r *stmtReading) namesScopeField(row body, fields []string) bool {
 // the round-free conditions used for comparing readings.
 func (r *stmtReading) choose(group string, row body, cmp bool) int {
 	for i, b := range r.groups[group] {
-		if !b.inScope(row) {
+		scoped, ok := b.scopedRow(row)
+		if !ok {
 			continue
 		}
 		when := b.when
 		if cmp {
 			when = b.cmp
 		}
-		if when == nil || mcpExprHolds(when.eval(row)) {
+		if when == nil || mcpExprHolds(when.eval(scoped)) {
 			return i
 		}
 	}
@@ -606,14 +656,15 @@ func (r *stmtReading) describe(row body) string {
 func (r *stmtReading) defined(row body) bool {
 	for _, g := range r.names {
 		for _, b := range r.groups[g] {
-			if b.when == nil || !b.inScope(row) {
+			scoped, inScope := b.scopedRow(row)
+			if b.when == nil || !inScope {
 				continue
 			}
 			ok := true
 			walkStatementExpr(b.when, func(n mcpExprNode) {
 				switch n.(type) {
 				case mcpExprCompare, mcpExprTextCompare:
-					if _, has := n.eval(row); !has {
+					if _, has := n.eval(scoped); !has {
 						ok = false
 					}
 				}
@@ -696,6 +747,15 @@ func collectStatementVars(known map[string][]string, readings ...*stmtReading) s
 						if f, ok := x.right.(mcpExprField); ok && x.op == '/' && !slices.Contains(v.denominators, f.field) {
 							v.denominators = append(v.denominators, f.field)
 						}
+					case mcpExprAggregate:
+						if x.key != "" && !slices.Contains(v.multiRowFields, x.key) {
+							v.multiRowFields = append(v.multiRowFields, x.key)
+						}
+						walkStatementExpr(x.inner, func(inNode mcpExprNode) {
+							if tc, ok := inNode.(mcpExprTextCompare); ok && !slices.Contains(v.multiRowFields, tc.field) {
+								v.multiRowFields = append(v.multiRowFields, tc.field)
+							}
+						})
 					case mcpExprCall:
 						if x.name == "pct" && len(x.args) == 2 {
 							if f, ok := x.args[1].(mcpExprField); ok && !slices.Contains(v.denominators, f.field) {
@@ -733,9 +793,11 @@ func guardConjuncts(n mcpExprNode) []mcpExprNode {
 // degenerate reports rows whose data makes a rate meaningless: a divisor
 // that is not positive.
 func (v stmtVars) degenerate(row body) bool {
-	for _, f := range v.denominators {
-		if r, ok := parseMCPRat(row[f]); ok && r.Sign() <= 0 {
-			return true
+	for _, child := range mcpGroupRows(row) {
+		for _, f := range v.denominators {
+			if r, ok := parseMCPRat(child[f]); ok && r.Sign() <= 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -879,11 +941,65 @@ func sampleStatementRows(v stmtVars, seed int64) []body {
 		}
 		add(row)
 	}
+	for _, mf := range v.multiRowFields {
+		if v.numeric[mf] {
+			continue
+		}
+		tp := v.textPool(mf)
+		if len(tp) < 2 {
+			continue
+		}
+		for i := 0; i < stmtRandomRows; i++ {
+			shared := body{}
+			for _, name := range v.order {
+				if name == mf {
+					continue
+				}
+				if !v.numeric[name] {
+					otherPool := v.textPool(name)
+					shared[name] = otherPool[rnd.Intn(len(otherPool))]
+				} else if slices.Contains(v.denominators, name) {
+					shared[name] = pool[rnd.Intn(len(pool))]
+				}
+			}
+			children := make([]body, len(tp))
+			var keyParts []string
+			for k, pval := range tp {
+				child := clone(shared)
+				child[mf] = pval
+				for _, name := range v.order {
+					if name == mf || !v.numeric[name] || slices.Contains(v.denominators, name) {
+						continue
+					}
+					child[name] = pool[rnd.Intn(len(pool))]
+				}
+				children[k] = child
+				keyParts = append(keyParts, rowKey(child, v.order))
+			}
+			gkey := "grp:" + strings.Join(keyParts, "||")
+			if !seen[gkey] {
+				seen[gkey] = true
+				rows = append(rows, groupedRow(children))
+			}
+		}
+	}
 	return rows
 }
 
 // describeStatementRow renders a sampled row by its variables.
 func describeStatementRow(v stmtVars, row body) string {
+	children := mcpGroupRows(row)
+	if len(children) > 1 {
+		lines := make([]string, 0, len(children))
+		for idx, child := range children {
+			parts := make([]string, 0, len(v.order))
+			for _, name := range v.order {
+				parts = append(parts, fmt.Sprintf("%s=%s", strings.TrimPrefix(name, "param:"), cellText(child[name])))
+			}
+			lines = append(lines, fmt.Sprintf("行%d(%s)", idx+1, strings.Join(parts, "，")))
+		}
+		return strings.Join(lines, "；")
+	}
 	parts := make([]string, 0, len(v.order))
 	for _, name := range v.order {
 		parts = append(parts, fmt.Sprintf("%s=%s", strings.TrimPrefix(name, "param:"), cellText(row[name])))
@@ -983,7 +1099,7 @@ func qualifyStatements(sts []engine.StatementAssertion, spec []statementBranchSp
 	if other != nil {
 		var judged []body
 		for _, row := range rows {
-			if !vars.degenerate(row) && vars.guarded(row) && mine.defined(row) && other.defined(row) && (mine.inAnyScope(row) || other.namesScopeField(row, mine.scopeFields())) {
+			if !vars.degenerate(row) && vars.guarded(row) && mine.defined(row) && other.defined(row) && (mine.inAnyScope(row) || other.namesScopeField(row, mine.violatedScopeFields(row))) {
 				judged = append(judged, row)
 			}
 		}

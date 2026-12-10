@@ -1,4 +1,6 @@
-# 规则管理平台（Rule Hub）
+# 业务分析管理平台
+
+> 面向业务人员，通过规则配置与多 Agent 协同核验，保障分析数据精准可信。
 
 业务人员在管理台连接数据库或 API 接口数据源并直接选用底层数据集、配置分析单元和规则方案、按业务思路编排分析主题，并对外提供结构化业务结论接口。平台采用「**确定性 Go 系统能力底座 + 固定 LLM 规则润色 + 雙域 Skills/MCP/Service + 全局统一 Pi Agent**」架构：管理端使用 React，业务底座与 MCP Service 使用 Go，平台数据保存于 PostgreSQL，规则与主题结论推理统一由单个 Pi Agent 运行时通过标准 MCP 工具按需拉取上下文与聚合数据完成。
 
@@ -78,8 +80,6 @@ npm start --prefix assistant
 ```sh
 export RULEHUB_LOCAL_MODE=1
 export RULEHUB_DATABASE_URL='postgres://rulehub:rulehub-local@127.0.0.1:55432/rulehub?sslmode=disable'
-export RULEHUB_TICKET_DETAILS_URL='postgres://ticket_details_reader:ticket-details-local@127.0.0.1:55432/rulehub_ticket_details?sslmode=disable'
-export RULEHUB_TICKET_DAILY_URL='postgres://ticket_daily_reader:ticket-daily-local@127.0.0.1:55432/rulehub_ticket_daily?sslmode=disable'
 export RULEHUB_PI_URL='http://127.0.0.1:8091'
 export RULEHUB_PI_TOKEN='local-dev-token'
 export RULEHUB_INTERNAL_URL='http://127.0.0.1:8080'

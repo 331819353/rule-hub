@@ -178,7 +178,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
     <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" data-connector={api ? 'api' : 'database'} aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
       {link(sourceHref(root, source.sourceId), source.name)}<code className="subline">{source.sourceId}</code>
     </div></div></th>
-    <td data-label="类型"><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>{source.settingsManaged && <Badge>平台维护 · 内置样例</Badge>}</div></td>
+    <td data-label="类型"><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge></div></td>
     <td data-label="连接地址" className="source-address"><code>{connectionAddress(source)}</code>{source.database && <small className="subline">{source.database}</small>}</td>
     <td data-label="启用状态"><Status status={sourceStatus(source)} /></td>
     <td data-label="最近测试"><div aria-live="polite"><Status status={testing ? 'testing' : source.lastTest?.status} />
@@ -188,7 +188,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
       {!!error && <div className="source-test-error"><SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} /></div>}
     </td>
     {hasActions && <td className="row-actions"><div className="actions management-table-actions">
-      <span className="management-link-actions">{link(sourceHref(root, source.sourceId), '查看数据集')}</span>
+      <span className="management-link-actions" style={{ whiteSpace: 'nowrap' }}>{link(sourceHref(root, source.sourceId), '查看数据集')}</span>
       {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured} disabled={testing} compact
         onSavedTest={check => { clearError(); onUpdate({ ...source, lastTest: check }) }}
         onSave={updated => { clearError(); onUpdate(updated, '已保存「' + updated.name + '」的连接配置。') }} />}
@@ -342,7 +342,6 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const [error, setError] = useState<unknown>()
   const [check, setCheck] = useState<SourceConnectionTest>()
   const [testFailedOnSave, setTestFailedOnSave] = useState(false)
-  const managed = source?.settingsManaged === true
   const customCode = fields.code.trim()
   const codeInvalid = !source && !!customCode && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(customCode)
   const name = fields.name.trim()
@@ -361,7 +360,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const queryText = address.queryParams ?? (retainQuery && !baseChanged ? savedQueryText : undefined)
   const draftQuery = useMemo(() => parseFixedQuery(queryText), [queryText])
   const settings = api ? apiPayload(fields) : databasePayload(fields)
-  const connectionChanged = !!source && !managed && JSON.stringify(settings) !== JSON.stringify(api ? apiPayload(initial) : databasePayload(initial))
+  const connectionChanged = !!source && JSON.stringify(settings) !== JSON.stringify(api ? apiPayload(initial) : databasePayload(initial))
   const settingsChanged = connectionChanged
   const headers = parseHeaders(fields.headers)
   const needsToken = fields.authType === 'standard'
@@ -378,7 +377,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const sourcesPath = base + '/sources'
   const savedTestPath = savedPath && !connectionChanged && !secretsChanged && headers.valid ? savedPath + '/test' : undefined
   const readyToTest = !!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret))
-  const writeConnection = !source || (!managed && (settingsChanged || secretsChanged))
+  const writeConnection = !source || settingsChanged || secretsChanged
   const canSave = !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
     && (!api || headers.valid) && (!writeConnection || ready && !secretTooLong && (!secretRequired || !!secret))
   const fieldPath = error instanceof APIError ? error.body.field : undefined
@@ -418,7 +417,14 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
       }
       const codeField = !source && customCode ? { code: customCode } : {}
       const body = writeConnection ? { ...codeField, name, ...settings, ...secretPayload } : { name }
-      const saved = await admin<Source>(savedPath ?? sourcesPath, { method: source ? 'PATCH' : 'POST', csrf, body })
+      let saved = await admin<Source>(savedPath ?? sourcesPath, { method: source ? 'PATCH' : 'POST', csrf, body })
+      if (!source && !skipAutoTest && canTest && (!api || fields.authType !== 'haier_iam')) {
+        const persistedTest = await admin<SourceConnectionTest>(
+          sourcesPath + '/' + encodeURIComponent(saved.sourceId) + '/test',
+          { method: 'POST', csrf, body: {} },
+        ).catch(() => undefined)
+        if (persistedTest) saved = { ...saved, lastTest: persistedTest }
+      }
       setFields(current => ({ ...current, password: '', token: '', headers: '', queryParams: undefined }))
       onSave(saved)
     } catch (problem) {
@@ -448,7 +454,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     }
   }
 
-  const readOnly = managed || !!action
+  const readOnly = !!action
   const fieldProps = { fields, change, fieldPath, readOnly }
 
   return <form className={source ? 'dialog-form' : 'fields'} autoComplete="off" aria-busy={!!action} onSubmit={event => { event.preventDefault(); void save(false) }}>
@@ -479,7 +485,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
             queryChoices={<FixedQueryInputs draft={draftQuery} disabled={readOnly}
               savedPath={retainQuery && source?.queryParamsConfigured ? savedPath : undefined} />}
             tokenConfigured={tokenConfigured} tokenRequired={secretRequired} tokenTooLong={secretTooLong} draftTest={false} />
-        : <DatabaseConnectionFields {...fieldProps} source={source} managed={managed} passwordRequired={secretRequired}
+        : <DatabaseConnectionFields {...fieldProps} source={source} passwordRequired={secretRequired}
             passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
       <ErrorNotice error={error} />
       {testFailedOnSave && <Guidance tone="warning">
@@ -500,9 +506,8 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   </form>
 }
 
-function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source, managed, passwordRequired, passwordTooLong, settingsChanged }: ConnectionFieldProps & {
+function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source, passwordRequired, passwordTooLong, settingsChanged }: ConnectionFieldProps & {
   source?: Source
-  managed: boolean
   passwordRequired: boolean
   passwordTooLong: boolean
   settingsChanged: boolean
@@ -510,11 +515,11 @@ function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source,
   const oracle = fields.connectorType === 'oracle'
   return <>
     <div className="field-grid management-connection-address">
-      <TextInput label="主机" name="host" value={fields.host} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
+      <TextInput label="主机" name="host" value={fields.host} readOnly={readOnly} required spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/host'} onChange={event => change({ host: event.target.value })} />
-      <TextInput label="端口" name="port" type="number" value={fields.port} min={1} max={65535} readOnly={readOnly} required={!managed}
+      <TextInput label="端口" name="port" type="number" value={fields.port} min={1} max={65535} readOnly={readOnly} required
         aria-invalid={fieldPath === '/port' || !!fields.port && !validPort(fields.port)} onChange={event => change({ port: event.target.value })} />
-      <TextInput label={oracle ? '数据库（服务名）' : '数据库名称'} name="database" value={fields.database} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
+      <TextInput label={oracle ? '数据库（服务名）' : '数据库名称'} name="database" value={fields.database} readOnly={readOnly} required spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/database'} onChange={event => change({ database: event.target.value })} />
     </div>
     {oracle && <div className="field-grid management-pair">
@@ -526,14 +531,13 @@ function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source,
         aria-invalid={fieldPath === '/schema'} onChange={event => change({ schema: event.target.value })} />
     </div>}
     <div className="field-grid management-credentials">
-      <TextInput label="用户名" name="username" value={fields.username} readOnly={readOnly} required={!managed} spellCheck={false} autoCapitalize="none"
+      <TextInput label="用户名" name="username" value={fields.username} readOnly={readOnly} required spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/username'} onChange={event => change({ username: event.target.value })} />
-      {!managed && <TextInput label="密码" name="password" type="password" required={passwordRequired} autoComplete="new-password"
+      <TextInput label="密码" name="password" type="password" required={passwordRequired} autoComplete="new-password"
         value={fields.password} readOnly={readOnly} aria-invalid={fieldPath === '/password' || passwordTooLong} onChange={event => change({ password: event.target.value })}
         hint={passwordTooLong ? '密码最多 4096 字节。' : settingsChanged ? '连接参数已变更，请输入此连接的密码。'
-          : source?.credentialConfigured ? '留空沿用已保存的密码。' : undefined} />}
+          : source?.credentialConfigured ? '留空沿用已保存的密码。' : undefined} />
     </div>
-    {managed && <Guidance>连接参数和凭据由平台维护。</Guidance>}
   </>
 }
 
@@ -783,7 +787,7 @@ function useSourceTest(path: string, csrf: string, onResult: (check: SourceConne
 }
 
 function connectionRows(source: Source): [string, React.ReactNode][] {
-  const credential = source.settingsManaged ? '平台维护' : source.credentialConfigured ? '已配置' : '未配置'
+  const credential = source.credentialConfigured ? '已配置' : '未配置'
   const type: [string, string] = ['类型', connectorName(source.connectorType)]
   if (source.connectorType === 'api') {
     const apiRows: [string, string][] = []
@@ -838,7 +842,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
 
   return <>
     <PageHead title={source?.name || '数据源详情'} description={sourceId} breadcrumb={link('/sources', '数据源')}
-      status={source && <>{source.settingsManaged && <Badge>平台维护 · 内置样例</Badge>}<Status status={sourceStatus(source)} /></>}
+      status={source && <Status status={sourceStatus(source)} />}
       actions={source && <>
         {permitted(allowed, 'content.transfer') && <OwnerTransfer base={base} kind="sources" code={source.sourceId}
           ownerId={source.ownerId} csrf={csrf} disabled={testing} onTransfer={ownerId => setUpdated({ ...source, ownerId })} />}
@@ -903,6 +907,8 @@ function SourceDatasetsCard({ base, root, csrf, source, link, revision }: {
   const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState<unknown>()
   const [syncFeedback, setSyncFeedback] = useState('')
+  const [expandedSchemas, setExpandedSchemas] = useState<Record<string, SourceTable>>({})
+  const [loadingSchemaKey, setLoadingSchemaKey] = useState('')
   const api = source.connectorType === 'api'
   const disabled = source.status === 'disabled'
   const datasets = useLoad(
@@ -911,6 +917,35 @@ function SourceDatasetsCard({ base, root, csrf, source, link, revision }: {
   )
   const term = search.trim().toLowerCase()
   const visible = datasets.data?.filter(item => !term || [item.name, item.schema, item.table, item.tableId].some(v => v?.toLowerCase().includes(term)))
+
+  async function toggleDBSchema(ds: SourceTable) {
+    const key = (ds.schema || '') + '.' + (ds.table || ds.tableId)
+    if (expandedSchemas[key]) {
+      setExpandedSchemas(curr => {
+        const next = { ...curr }
+        delete next[key]
+        return next
+      })
+      return
+    }
+    if (ds.fields?.length) {
+      setExpandedSchemas(curr => ({ ...curr, [key]: ds }))
+      return
+    }
+    if (loadingSchemaKey || !ds.table) return
+    setLoadingSchemaKey(key)
+    setSyncError(undefined)
+    try {
+      const items = await ensureSourceDatasets(base, source.sourceId, csrf, {
+        items: [{ schema: ds.schema ?? '', table: ds.table, name: ds.name }],
+      })
+      if (items[0]) setExpandedSchemas(curr => ({ ...curr, [key]: items[0] }))
+    } catch (err) {
+      setSyncError(err)
+    } finally {
+      setLoadingSchemaKey('')
+    }
+  }
 
   async function syncAPI() {
     if (syncing) return
@@ -959,12 +994,25 @@ function SourceDatasetsCard({ base, root, csrf, source, link, revision }: {
           </table></TableScroll>}
         </div>)}
       </div> : <TableScroll label="数据库数据集列表"><table className="management-list-table">
-        <thead><tr><th scope="col">数据集名称</th><th scope="col">模式 / 来源</th><th scope="col">状态</th></tr></thead>
-        <tbody>{visible.map(ds => <tr key={(ds.schema || '') + '.' + (ds.table || ds.tableId)}>
-          <th scope="row"><code>{ds.name || ds.table}</code></th>
-          <td><code>{ds.schema ? `${ds.schema}.${ds.table}` : ds.table || ds.tableId}</code></td>
-          <td><Badge tone="success">可直接选用</Badge></td>
-        </tr>)}</tbody>
+        <thead><tr><th scope="col">数据集名称</th><th scope="col">模式 / 来源</th><th scope="col">字段结构</th><th scope="col">状态</th></tr></thead>
+        <tbody>{visible.map(ds => {
+          const key = (ds.schema || '') + '.' + (ds.table || ds.tableId)
+          const loaded = expandedSchemas[key]
+          const fields = loaded?.fields ?? ds.fields
+          return <tr key={key}>
+            <th scope="row"><code>{ds.name || ds.table}</code></th>
+            <td><code>{ds.schema ? `${ds.schema}.${ds.table}` : ds.table || ds.tableId}</code></td>
+            <td className="management-description">
+              <Button className="compact-button" busy={loadingSchemaKey === key} onClick={() => void toggleDBSchema(ds)}>
+                {loaded ? '收起字段' : fields?.length ? `查看字段（${fields.length}）` : '查看字段结构'}
+              </Button>
+              {loaded && !!loaded.fields?.length && <div className="field-legend" style={{ marginTop: 6 }}>
+                {loaded.fields.map(f => <Badge key={f.fieldId}><code>{f.columnName || f.fieldId}</code> · {f.type}</Badge>)}
+              </div>}
+            </td>
+            <td><Badge tone="success">可直接选用</Badge></td>
+          </tr>
+        })}</tbody>
       </table></TableScroll>
     ) : !datasets.loading && !datasets.error && <Empty>{term ? '没有匹配的数据集。' : api ? '点击上方「重新同步接口字段」或「测试连接」获取接口数据集。' : '当前数据库下暂无可读取的表或视图。'}</Empty>)}
   </Card>

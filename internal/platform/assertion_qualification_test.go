@@ -201,3 +201,46 @@ func TestQualificationRewritesGuessedFlagValue(t *testing.T) {
 		t.Fatalf("qualification %+v", q)
 	}
 }
+
+func TestQualificationEquatesComplementaryKnownValues(t *testing.T) {
+	fields := map[string]optimizationDataset{"ds_channel": {Name: "渠道实绩", Fields: []optimizationField{
+		{Field: "orderStatus", Type: "string", SampleValues: []string{"CANCELLED", "SETTLED"}},
+		{Field: "regionCode", Type: "string", SampleValues: []string{"EAST", "INTERNAL", "NORTH", "SOUTH", "WEST"}},
+		{Field: "isValid", Type: "boolean"},
+		{Field: "revenueWan", Type: "decimal"},
+	}}}
+	polisher := []engine.RuleAssertion{
+		{Kind: engine.AssertionRowsExclude, DatasetID: "ds_channel", Description: "剔除作废单",
+			Conditions: []engine.AssertionCondition{{Field: "orderStatus", Op: "eq", Value: "CANCELLED"}}},
+		{Kind: engine.AssertionRowsExclude, DatasetID: "ds_channel", Description: "剔除内部抵销",
+			Conditions: []engine.AssertionCondition{{Field: "regionCode", Op: "eq", Value: "INTERNAL"}}},
+		{Kind: engine.AssertionRowsMatch, DatasetID: "ds_channel", Description: "仅有效记录",
+			Conditions: []engine.AssertionCondition{{Field: "isValid", Op: "eq", Value: true}}},
+	}
+	independent := []engine.RuleAssertion{
+		{Kind: engine.AssertionRowsMatch, DatasetID: "ds_channel", Description: "仅已结算",
+			Conditions: []engine.AssertionCondition{{Field: "orderStatus", Op: "eq", Value: "SETTLED"}}},
+		{Kind: engine.AssertionRowsMatch, DatasetID: "ds_channel", Description: "仅四大外部大区",
+			Conditions: []engine.AssertionCondition{{Field: "regionCode", Op: "in", Value: []any{"EAST", "NORTH", "SOUTH", "WEST"}}}},
+		{Kind: engine.AssertionRowsExclude, DatasetID: "ds_channel", Description: "排除无效记录",
+			Conditions: []engine.AssertionCondition{{Field: "isValid", Op: "eq", Value: false}}},
+		{Kind: engine.AssertionCovers, DatasetID: "ds_channel", Description: "全部纳入",
+			Conditions: []engine.AssertionCondition{
+				{Field: "orderStatus", Op: "eq", Value: "SETTLED"},
+				{Field: "regionCode", Op: "ne", Value: "INTERNAL"},
+				{Field: "isValid", Op: "eq", Value: true},
+			}},
+	}
+	result := &engine.RuleOptimization{LogicCards: []engine.RuleCard{{
+		Title: "有效外部结算汇总", Instruction: "剔除作废单与内部抵销，仅保留已结算外部有效记录",
+		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"ds_channel"}},
+		Assertions:       polisher,
+	}}}
+	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": independent}}}
+	qualifyRuleAssertions(context.Background(), result, fields, nil, author, nil)
+	q := result.AssertionQualification[0]
+	if q.Status != engine.QualificationQualified || len(q.Disagreements) > 0 || author.calls != 1 {
+		t.Fatalf("expected qualified in 1 round with 0 disagreements, got calls=%d q=%+v", author.calls, q)
+	}
+}
+

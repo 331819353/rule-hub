@@ -15,8 +15,9 @@ import (
 )
 
 // unitAnalysisBudget bounds one rule-configuration conclusion preview: reading
-// the scoped datasets, then running the unified Pi Agent via rule-configuration MCP.
-const unitAnalysisBudget = piFirstAttemptBudget + piTopicReportBudget + 30*time.Second
+// the scoped datasets, then running the unified Pi Agent via rule-configuration MCP
+// (including the independent SQL recompute gate allowance and one retry).
+const unitAnalysisBudget = piFirstAttemptBudget + recomputeStageAllowance + piTopicReportBudget + 30*time.Second
 
 // datasetOrdinal reads the number of a dataset id such as d2.
 func datasetOrdinal(id string) int {

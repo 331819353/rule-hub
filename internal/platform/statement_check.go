@@ -321,9 +321,63 @@ func (sc *statementScope) linkedRows(in conclusionDatasetInput, rows []body, oth
 	return cand, nil
 }
 
-// locate finds the rows of a dataset that satisfy an object's conditions;
-// without conditions every row matches.
 // locatedElsewhere reports whether conds locate at least one row in a
+// cardScopedInput filters a source dataset by the card's own rows_match and
+// rows_exclude assertions on that dataset, so statement assertions do not
+// aggregate over cancelled/internal rows that the card's row assertions exclude.
+func (sc *statementScope) cardScopedInput(card logicCardRef, ds string) (conclusionDatasetInput, bool) {
+	in, ok := sc.inputs[ds]
+	if !ok || len(in.Rows) == 0 || len(card.Assertions) == 0 {
+		return in, ok
+	}
+	var clauses []selectionClause
+	for _, a := range card.Assertions {
+		if a.DatasetID != "" && a.DatasetID != ds {
+			continue
+		}
+		if a.Kind != engine.AssertionRowsMatch && a.Kind != engine.AssertionRowsExclude {
+			continue
+		}
+		conds := make([]engine.AssertionCondition, 0, len(a.Conditions))
+		valid := true
+		for _, c := range a.Conditions {
+			val, err := sc.substValue(c.Value)
+			if err != nil {
+				valid = false
+				break
+			}
+			c.Value = val
+			conds = append(conds, c)
+		}
+		if !valid || len(conds) == 0 {
+			continue
+		}
+		clauses = append(clauses, selectionClause{
+			conds:  conds,
+			any:    strings.EqualFold(strings.TrimSpace(a.Match), "any"),
+			negate: a.Kind == engine.AssertionRowsExclude,
+		})
+	}
+	if len(clauses) == 0 {
+		return in, true
+	}
+	sel, err := clauseSelector(in, clauses)
+	if err != nil {
+		return in, true
+	}
+	var filtered []body
+	for _, r := range in.Rows {
+		if sel(r) {
+			filtered = append(filtered, r)
+		}
+	}
+	if len(filtered) == 0 {
+		return in, true
+	}
+	scoped := in
+	scoped.Rows = filtered
+	return scoped, true
+}
 // dataset of the analysis other than skip. Unresolvable conditions (a missing
 // context value, a field another dataset lacks) simply do not match there.
 func (sc *statementScope) locatedElsewhere(skip string, conds []engine.AssertionCondition) bool {
@@ -1063,10 +1117,11 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 	var objects []located
 	for _, card := range cards {
 		for _, a := range card.Statements {
-			in, ok := sc.inputs[a.DatasetID]
+			rawIn, ok := sc.inputs[a.DatasetID]
+			scopedIn, _ := sc.cardScopedInput(card, a.DatasetID)
 			for _, o := range a.Objects {
 				name, all, err := sc.objectNames(o)
-				l := located{card: card, a: a, obj: o, name: orText(name, o.Name), input: in}
+				l := located{card: card, a: a, obj: o, name: orText(name, o.Name), input: scopedIn}
 				if err != nil {
 					l.err = err
 					objects = append(objects, l)
@@ -1076,7 +1131,12 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 				if !ok {
 					l.err = fmt.Errorf("数据集 %s 未纳入本次分析", a.DatasetID)
 				} else {
-					l.rows, l.err = sc.locate(in, o.Conditions)
+					l.rows, l.err = sc.locate(scopedIn, o.Conditions)
+					if l.err == nil && len(l.rows) == 0 && !strings.Contains(o.Name, "{") && len(scopedIn.Rows) != len(rawIn.Rows) {
+						if fallbackRows, ferr := sc.locate(rawIn, o.Conditions); ferr == nil && len(fallbackRows) > 0 {
+							l.input, l.rows = rawIn, fallbackRows
+						}
+					}
 				}
 				objects = append(objects, l)
 			}

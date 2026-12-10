@@ -516,8 +516,6 @@ func (s *Server) dataGrants(rq *request, parts []string, grants map[string]grant
 	var ceiling []string
 	if binding.Registration != nil {
 		ceiling = binding.Registration.Organizations
-	} else if org := syntheticOrg(rq.tenant.ID); org != "" {
-		ceiling = []string{org}
 	}
 	seenOrgs := map[string]bool{}
 	for _, org := range input.Organizations {

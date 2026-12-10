@@ -83,7 +83,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
   const canStartRuleConfiguration = ruleConfiguration && (permitted(capabilities, 'scene.create') || permitted(capabilities, 'scene.edit')
     || items?.some(item => permitted(item.capabilities, 'scene.edit')))
   const newButton = () => <Button primary onClick={() => navigate(href + '/new')}>
-    <FilePlus2 size={17} />新建{ruleConfiguration ? '规则配置' : metadata.label}
+    <FilePlus2 size={17} aria-hidden="true" />新建{ruleConfiguration ? '规则配置' : metadata.label}
   </Button>
   const nextModule: Record<ResourceType, [string, string]> = {
     scenes: ['/rule-configurations', '配置规则方案'],
@@ -285,7 +285,7 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
                 </option>
               })}
             </Select>
-            <TextInput label="规则配置编码（选填）" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_-]+" autoComplete="off"
+            <TextInput label="规则配置编码（选填）" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
               placeholder="留空自动生成，如 ticket_sla_strict"
               hint="支持字母、数字、下划线与连字符；创建后不可更改。"
               onChange={event => setCustomCode(event.target.value)} />
@@ -1070,7 +1070,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       {validation && <Success>{checkedUnitVersion ? '已核实分析单元草稿发布为 v' + checkedUnitVersion + '。' : '配置校验通过。'}</Success>}
       <IssueList issues={validation?.issues} />
       {!checkUnitDraft && validation?.dependencies && Object.keys(validation.dependencies).length > 0
-        && <div className="fields"><h3>发布依赖</h3><DependencySummary dependencies={validation.dependencies} /></div>}
+        && <div className="fields"><h3>发布依赖</h3><DependencySummary dependencies={validation.dependencies}
+          knownNames={new Map((unitVersions.data ?? []).map(u => [u.code, textValue(u.config?.name)] as const).filter(([, v]) => Boolean(v)))} /></div>}
       {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} /> : <>
         <ErrorNotice error={publishError} retry={!validation && !busy && publishable ? () => void validateForPublish() : undefined} />
         {checkUnitDraft && publishError instanceof APIError && publishError.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' &&
@@ -1111,16 +1112,18 @@ const configFieldLabels: Record<string, string> = {
   outputs: '对外输出配置',
 }
 
-function DependencySummary({ dependencies }: { dependencies: JsonObject[] | JsonObject }) {
+function DependencySummary({ dependencies, knownNames }: { dependencies: JsonObject[] | JsonObject; knownNames?: Map<string, string> }) {
   const items: JsonObject[] = Array.isArray(dependencies) ? dependencies : Object.entries(dependencies).map(([k, v]) =>
     typeof v === 'object' && v !== null ? { key: k, ...(v as JsonObject) } : { key: k, value: v })
   return <div className="fields">
     <ul className="rule-flow-notes">{items.map((item, index) => {
       const kindStr = textValue(item.kind)
       const kindLabel = (resources as Record<string, { label: string } | undefined>)[kindStr]?.label || (kindStr === 'sources' ? '数据源' : kindStr || textValue(item.key) || '依赖项')
-      const name = textValue(item.name) || textValue(item.tableName) || textValue(item.code) || textValue(item.tableId) || textValue(item.sourceId)
-      const ver = typeof item.version === 'number' && item.version > 0 ? ` · v${item.version}` : ''
-      return <li key={index}><strong>{kindLabel}</strong>：{name || '已就绪'}{ver}</li>
+      const rawCode = textValue(item.code) || textValue(item.tableId) || textValue(item.sourceId)
+      const human = textValue(item.name) || textValue(item.tableName) || (rawCode ? knownNames?.get(rawCode) : '')
+      const target = human && rawCode && human !== rawCode ? `${human}（${rawCode}）` : (human || rawCode || '已就绪')
+      const ver = typeof item.version === 'number' ? (item.version > 0 ? ` · v${item.version}` : ' · 跟随当前发布版本') : ''
+      return <li key={index}><strong>{kindLabel}</strong>：{target}{ver}</li>
     })}</ul>
     <details className="rule-flow-disclosure">
       <summary>查看原始依赖明细（JSON）</summary>

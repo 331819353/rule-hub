@@ -224,6 +224,25 @@ export function scenePreviewDataset(config: JsonObject | undefined, datasetId?: 
     constraints: legacyRuntime ? arrayValue<JsonObject>(config?.parameterConstraints) : [] }
 }
 
+function filterConditionComplete(condition: unknown): boolean {
+  if (condition === undefined || condition === null) return true
+  if (typeof condition !== 'object') return false
+  const cond = objectValue(condition)
+  if (Array.isArray(cond.all)) return cond.all.length > 0 && cond.all.every(filterConditionComplete)
+  if (Array.isArray(cond.any)) return cond.any.length > 0 && cond.any.every(filterConditionComplete)
+  const fieldId = textValue(cond.fieldId).trim()
+  const operator = textValue(cond.operator).trim()
+  if (!fieldId || !operator) return false
+  if (operator === 'isNull' || operator === 'isNotNull') return true
+  if (typeof cond.rightFieldId === 'string') return cond.rightFieldId.trim() !== ''
+  if (typeof cond.parameter === 'string') return cond.parameter.trim() !== ''
+  if (typeof cond.localParameterId === 'string') return cond.localParameterId.trim() !== ''
+  if (operator === 'in' || operator === 'notIn') {
+    return Array.isArray(cond.value) && cond.value.length > 0 && cond.value.every(v => v !== undefined && v !== null)
+  }
+  return cond.value !== undefined && cond.value !== null && !(typeof cond.value === 'string' && cond.value === '' && cond.valueSource === 'fieldValue')
+}
+
 export function SceneDataPreview({ path, csrf, active, config, draftRevision, dirty, formInvalid, versions, tables, assets, settings, setSettings }: PreviewProps) {
   const { values, datasetId, limit } = settings
   const [version, setVersion] = useState('')
@@ -290,7 +309,8 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
   const params = makeParams(declarations, previewValues, constraints)
   const selection = explicitDatasets && dataset ? { datasetId: dataset.datasetId } : {}
   const validLimit = Number.isInteger(limit) && limit >= 1 && limit <= 100
-  const ready = Boolean(selectedConfig) && !assetsUnavailable && !incompatibleLegacy && !params.error && (version || !formInvalid) && !!dataset?.tableId
+  const filterComplete = Boolean(version) || filterConditionComplete(dataset?.filter)
+  const ready = Boolean(selectedConfig) && !assetsUnavailable && !incompatibleLegacy && !params.error && (version || !formInvalid) && filterComplete && !!dataset?.tableId
     && validLimit
   const body = version ? { version: Number(version), params: params.params, limit, ...selection }
     : { ...(draftRevision ? { draftRevision } : {}), ...(!draftRevision || dirty ? { config } : {}), params: params.params, limit, ...selection }
@@ -347,7 +367,8 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
     return (Object.hasOwn(previewValues, name) ? previewValues[name] : formatParameterValue(parameter.default, textValue(parameter.shape))) !== ''
   })
   const hasDefaults = declarations.some(parameter => parameter.default != null)
-  const waitingText = !dataset?.tableId ? '请先在数据集配置中选择结果表。'
+  const waitingText = !dataset?.tableId ? '请先在数据范围中选择数据集。'
+    : !filterComplete ? '请补全当前数据集筛选条件的字段与比较值后自动刷新预览。'
     : ready ? '正在准备预览。' : '请补齐查询条件后预览数据。'
 
   return <div className="scene-data-preview">

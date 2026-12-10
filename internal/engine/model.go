@@ -246,7 +246,9 @@ type Config struct {
 	AnalysisUnitFollowCurrent bool               `json:"analysisUnitFollowCurrent,omitempty"`
 	AnalysisUnitUseDraft      bool               `json:"analysisUnitUseDraft,omitempty"` // Use the saved unit scope while drafting rules.
 	Name                      string             `json:"name"`
+	RuleName                  string             `json:"ruleName,omitempty"`
 	Description               string             `json:"description"`
+	RuleDescription           string             `json:"ruleDescription,omitempty"`
 	AnalysisNotes             []AnalysisNote     `json:"analysisNotes"`
 	AnalysisMarkdown          string             `json:"analysisMarkdown,omitempty"`
 	Tags                      []string           `json:"tags"`

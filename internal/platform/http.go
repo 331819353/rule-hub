@@ -51,9 +51,10 @@ type Server struct {
 	apiTester    *apiconnection.Tester
 	credentials  connectionCredentials
 	rulePolisher *rulePolisher
-	piAgent      *piAgentClient
-	mcp          mcpRegistry
-	internalURL  string
+	piAgent              *piAgentClient
+	mcp                  mcpRegistry
+	mcpKeepaliveInterval time.Duration
+	internalURL          string
 	haierIAM     *haieriam.Client
 	iamAdmin     string
 	haierGrants  haierSessions
@@ -71,17 +72,12 @@ func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
 	return nil
 }
 
-func New(ctx context.Context, db *pgxpool.Pool, source SampleSource, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client, dailyCache *redis.Client) (*Server, error) {
+func New(ctx context.Context, db *pgxpool.Pool, apiTester *apiconnection.Tester, connectionKey []byte, haierIAM *haieriam.Client, dailyCache *redis.Client) (*Server, error) {
 	credentials, err := newConnectionCredentials(connectionKey)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{store: store{db}, source: source, tables: make(map[string]engine.Table), apiTester: apiTester, credentials: credentials, haierIAM: haierIAM, dailyCache: dailyCache}
-	if source != nil {
-		for _, table := range engine.FixtureTables() {
-			s.tables[table.ID] = table
-		}
-	}
+	s := &Server{store: store{db}, tables: make(map[string]engine.Table), apiTester: apiTester, credentials: credentials, haierIAM: haierIAM, dailyCache: dailyCache}
 	if err := s.store.migrate(ctx); err != nil {
 		return nil, err
 	}
@@ -382,11 +378,7 @@ func (s *Server) fixtureLogin(rq *request) {
 		rq.fail(err)
 		return
 	}
-	grants := make(map[string]grant, len(s.tables))
-	for id, table := range s.tables {
-		grants[id] = syntheticDataGrant(table, syntheticOrg("tenant_support_a"))
-	}
-	_, secret, err := s.store.login(rq.r.Context(), account, grants)
+	_, secret, err := s.store.login(rq.r.Context(), account, map[string]grant{})
 	if err != nil {
 		rq.fail(err)
 		return

@@ -42,11 +42,12 @@ const piFirstAttemptBudget = 300 * time.Second
 const piBudgetMargin = 5 * time.Second
 
 // piAnalysisTopicBudget bounds a topic-level synthesis run including concurrent
-// unit conclusion calls inside get_unit_conclusions.
-const piAnalysisTopicBudget = 2 * piTopicReportBudget
+// unit conclusion calls inside get_unit_conclusions (must hold a unit's full
+// recompute-enabled run plus topic synthesis).
+const piAnalysisTopicBudget = unitAnalysisBudget + 60*time.Second
 
 // conclusionServiceBudget bounds one published conclusion call.
-const conclusionServiceBudget = 8 * time.Minute
+const conclusionServiceBudget = piAnalysisTopicBudget + 30*time.Second
 
 // piBudgetKey overrides the attempt budget for one Pi call (used in tests).
 type piBudgetKey struct{}
@@ -565,7 +566,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	}
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
-		defer requestDeadline(rq, rulePolisherBudget+10*time.Second)()
+		defer requestDeadline(rq, rulePolisherBudget+qualifyTotalBudget+stmtQualifyBudget+15*time.Second)()
 		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts, input.Refresh)
 	}
@@ -626,11 +627,11 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		}
 	}
 	ctx := rq.r.Context()
-	if err := rq.tx.Commit(ctx); err != nil {
-		return nil, 0, err
-	}
 	datasetIDs := cfg.RuleDatasetIDs()
 	if saved := cfg.RuleOptimization; !refresh && saved != nil && currentRuleOptimization(*saved, drafts.Logic, drafts.Style, datasetIDs) {
+		if err := rq.tx.Commit(ctx); err != nil {
+			return nil, 0, err
+		}
 		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 			return nil, 0, err
 		}
@@ -643,7 +644,11 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	}
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
-	fields := s.optimizationDatasetFields(rq, cfg)
+	metaFields := s.optimizationDatasetFields(rq, cfg)
+	fields := s.enrichOptimizationDatasetSamples(rq, cfg, metaFields)
+	if err := rq.tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
 	input := body{
 		"drafts":        body{"logic": optimizationRuleText(sent.Logic), "style": optimizationRuleText(sent.Style)},
 		"datasets":      names,
@@ -681,7 +686,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		return body{"fallback": processingFallback{Mode: "original-drafts", Message: "规则暂未润色，原始草稿已保留，规则冲突仍待核查。"},
 			"drafts": drafts}, 200, nil
 	}
-	if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) || !reflect.DeepEqual(fields, s.optimizationDatasetFields(rq, cfg)) {
+	if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) || !reflect.DeepEqual(metaFields, s.optimizationDatasetFields(rq, cfg)) {
 		return nil, 0, issue(409, "VERSION_CONFLICT", "数据集名称或字段已更新，请重新润色规则", "")
 	}
 	if hit {
@@ -1060,16 +1065,35 @@ func sanitizeRuleStatements(result *engine.RuleOptimization, fields map[string]o
 				dropped++
 				continue
 			}
+			known := knownFieldValues(ds)
+			keptObjects := make([]engine.StatementObject, 0, len(a.Objects))
 			for j := range a.Objects {
+				impossible := false
 				for k, c := range a.Objects[j].Conditions {
 					field, ok := resolve(ds, c.Field)
 					if !ok {
 						dropped++
 						continue next
 					}
-					a.Objects[j].Conditions[k].Field = conditionFieldBySamples(ds, field, c.Op, c.Value)
+					mapped := conditionFieldBySamples(ds, field, c.Op, c.Value)
+					a.Objects[j].Conditions[k].Field = mapped
+					op, _ := normalizeFilterOp(c.Op)
+					if vals, hasDomain := known[mapped]; hasDomain && op == "eq" {
+						txt := strings.TrimSpace(cellText(c.Value))
+						if txt != "" && !strings.Contains(txt, "{") && !slices.Contains(vals, txt) {
+							impossible = true
+						}
+					}
+				}
+				if !impossible {
+					keptObjects = append(keptObjects, a.Objects[j])
 				}
 			}
+			if len(a.Objects) > 0 && len(keptObjects) == 0 {
+				dropped++
+				continue
+			}
+			a.Objects = keptObjects
 			if a.When, ok = rewrite(ds, a.When); !ok {
 				dropped++
 				continue

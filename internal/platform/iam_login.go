@@ -131,11 +131,7 @@ func (s *Server) completeIAMLogin(rq *request) {
 		rq.fail(issue(503, "IAM_LOGIN_UNAVAILABLE", "暂时无法核实海尔 IAM 账号，请稍后重试", ""))
 		return
 	}
-	grants := make(map[string]grant, len(s.tables))
-	for id, table := range s.tables {
-		grants[id] = syntheticDataGrant(table, syntheticOrg(defaultContentScope))
-	}
-	secret, err := s.store.loginIAM(rq, profile, s.iamAdmin, grants)
+	secret, err := s.store.loginIAM(rq, profile, s.iamAdmin, map[string]grant{})
 	if err != nil {
 		rq.fail(err)
 		return
@@ -149,13 +145,9 @@ func (s *Server) completeIAMLogin(rq *request) {
 }
 
 func ensureContentScope(ctx context.Context, tx pgx.Tx, grants map[string]grant) error {
-	name := "本地项目"
-	if len(grants) != 0 {
-		name = "工单运营（本地合成）"
-	}
 	_, err := tx.Exec(ctx, `INSERT INTO rulehub_tenants (tenant_id,state)
 		VALUES ($1,$2) ON CONFLICT DO NOTHING`, defaultContentScope,
-		newTenant(defaultContentScope, name, "formal", localAdminUserID, grants))
+		newTenant(defaultContentScope, "本地项目", "formal", localAdminUserID, grants))
 	return err
 }
 

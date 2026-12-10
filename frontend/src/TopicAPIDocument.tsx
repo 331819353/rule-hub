@@ -1,6 +1,7 @@
 import { Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
+import { PLATFORM_TITLE } from './Brand'
 import { formatListExampleValue, formatParameterValue } from './parameterAssetConfig'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
@@ -301,9 +302,9 @@ export function SharedTopicAPIDocument() {
   const unavailable = !valid || result.error instanceof APIError && result.error.status === 404
 
   return <main className="shared-topic-api-document">
-    <PageHead title="Rule Hub · 对外结论接口文档"
+    <PageHead title={`${PLATFORM_TITLE} · 对外结论接口文档`}
       description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题对外流式结论接口契约'}
-      actions={<a className="button" href={withBase('/topics')}>进入 Rule Hub 管理台</a>} />
+      actions={<a className="button" href={withBase('/topics')}>进入{PLATFORM_TITLE}</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
       : result.loading ? <Loading label="正在读取接口文档" />
       : result.error ? <ErrorNotice error={result.error} retry={result.reload} />

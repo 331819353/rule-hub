@@ -468,7 +468,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           <Guidance>凭据长期有效（直至手动撤销）。调用方使用换票账号与密码调用 <code>POST /api/v1/auth/token</code> 获取临时访问票据（Bearer Token），获授主题后自动放行其关联的全部底层数据集。</Guidance>
           <div className="field-grid key-identity">
             <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
-            <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._-]{3,64}"
+            <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._\-]{3,64}"
               hint="选填，3–64 位字母、数字、点、下划线或连字符。" readOnly={busy} onChange={event => setUsername(event.target.value)} />
           </div>
           {catalog.loading && <Loading label="正在读取主题" />}

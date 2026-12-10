@@ -82,22 +82,27 @@ CREATE TABLE IF NOT EXISTS rulehub_token_lookup (
     tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id)
 );
 
--- Re-scope grants created by earlier local builds of the ticket fixture.
-DO $$
-DECLARE
-    fixture_table text;
-BEGIN
-    FOREACH fixture_table IN ARRAY ARRAY['tbl_ticket_list', 'tbl_ticket_daily']
-    LOOP
-        UPDATE rulehub_tenants AS tenant
-        SET state = jsonb_set(state, ARRAY['memberGrants', entry.user_id, fixture_table, 'organizationIds'],
-                              jsonb_build_array(entry.org_id), false)
-        FROM (VALUES ('tenant_local_a', 'user_support_a', 'org_local_a'),
-                     ('tenant_local_b', 'user_support_b', 'org_local_b')) AS entry(tenant_id, user_id, org_id)
-        WHERE tenant.tenant_id = entry.tenant_id
-          AND state #> ARRAY['memberGrants', entry.user_id, fixture_table, 'organizationIds'] = '["org_a"]'::jsonb;
-    END LOOP;
-END $$;
+-- Clean up removed built-in ticket sample source checks and grants.
+UPDATE rulehub_tenants
+SET state = jsonb_set(
+    state #- '{sources,src_ticket_details}'
+          #- '{sources,src_ticket_daily}'
+          #- '{sourceChecks,src_ticket_details}'
+          #- '{sourceChecks,src_ticket_daily}',
+    '{memberGrants}',
+    COALESCE(
+        (SELECT jsonb_object_agg(u, g - 'tbl_ticket_list' - 'tbl_ticket_daily')
+         FROM jsonb_each(COALESCE(state->'memberGrants', '{}'::jsonb)) AS m(u, g)),
+        '{}'::jsonb
+    ),
+    true
+)
+WHERE state->'sources' ?| ARRAY['src_ticket_details', 'src_ticket_daily']
+   OR state->'sourceChecks' ?| ARRAY['src_ticket_details', 'src_ticket_daily']
+   OR EXISTS (
+       SELECT 1 FROM jsonb_each(COALESCE(state->'memberGrants', '{}'::jsonb)) AS m(u, g)
+       WHERE g ?| ARRAY['tbl_ticket_list', 'tbl_ticket_daily']
+   );
 
 CREATE TABLE IF NOT EXISTS rulehub_call_logs (
     request_id text PRIMARY KEY,

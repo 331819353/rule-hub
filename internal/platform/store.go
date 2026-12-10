@@ -193,6 +193,9 @@ func (s store) cursorKey(ctx context.Context) ([]byte, error) {
 }
 
 func newTenant(id, name, status, user string, grants map[string]grant) tenantState {
+	if grants == nil {
+		grants = map[string]grant{}
+	}
 	return tenantState{
 		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
 		MemberGrants: map[string]map[string]grant{user: grants},

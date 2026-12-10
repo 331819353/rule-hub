@@ -122,6 +122,9 @@ func TestPiAttemptBudget(t *testing.T) {
 	if unitAnalysisBudget < piFirstAttemptBudget+piTopicReportBudget {
 		t.Fatalf("preview budget %s cannot hold both attempts", unitAnalysisBudget)
 	}
+	if piAnalysisTopicBudget < unitAnalysisBudget || conclusionServiceBudget < piAnalysisTopicBudget {
+		t.Fatalf("topic/service budget (%s / %s) cannot hold full unit retry budget %s", piAnalysisTopicBudget, conclusionServiceBudget, unitAnalysisBudget)
+	}
 }
 
 // TestPiBudgetHeaderSent: each attempt tells Pi its budget, short of the

@@ -80,7 +80,7 @@ function ConclusionTable({ section, index, styled }: {
     const plainCol = stripInlineHtml(column)
     if (/(?:编码|编号|代码|ID$)/i.test(plainCol)) return false
     const values = rows.map(row => stripInlineHtml(row[col] ?? '').trim()).filter(value => value && value !== '—')
-    return values.length > 0 && values.every(value => /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?%?$/.test(value))
+    return values.length > 0 && values.every(value => /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:\s*(?:%|万元|亿元|万|亿|元|台|件|单|人|次|个|百分点|pp))?$/i.test(value))
   })
   return <TableScroll label={stripInlineHtml(section.heading)}><table>
     <thead><tr>{columns.map((column, col) => <th className={numeric[col] ? 'numeric' : undefined} key={col} scope="col">
@@ -116,15 +116,30 @@ function EvidenceRows({ items, datasetNames, sectionNames }: {
   return <details className="rule-flow-disclosure">
     <summary>依据证据（{detailed.length}）</summary>
     <ul className="rule-flow-notes">{detailed.map((item, index) => {
-      const pairs = (item.values && Object.keys(item.values).length
+      const rawPairs = (item.values && Object.keys(item.values).length
         ? Object.entries(item.values)
         : item.data && Object.keys(item.data).length
           ? Object.entries(item.data).map(([k, v]) => [k, textValue(v)] as const)
           : []
       ).filter(([k, v]) => k.trim() !== '' || String(v).trim() !== '')
-      const resolveDataset = (id?: string) => id ? (datasetNames?.get(id) ?? (/^ds_[0-9a-f-]{8,}$/i.test(id) ? '数据集' : id)) : ''
+      const inlineDatasetName = rawPairs.find(([k]) => k === 'dataset')?.[1]
+      const inlineUnitName = rawPairs.find(([k]) => k === 'unit')?.[1]
+      const resolveDataset = (id?: string) => {
+        if (!id) return ''
+        const known = datasetNames?.get(id)
+        if (known) return `「${known}」`
+        if (/^(?:d|p)\d+$/i.test(id) && inlineDatasetName) return `「${inlineDatasetName}」`
+        if (/^ds_[0-9a-f-]{8,}$/i.test(id)) return inlineDatasetName ? `「${inlineDatasetName}」` : '数据集'
+        return id
+      }
+      const pairs = rawPairs.flatMap(([k, v]) => {
+        if (k === 'dataset' && (item.sourceDataset || (item.datasetId && datasetNames?.get(item.datasetId) === String(v)))) return []
+        if (k === 'unit') return []
+        if (k === 'dataset') return [['结果集', String(v)] as const]
+        return [[k, String(v)] as const]
+      })
       const locator = [
-        humanTechnicalLabel('章节', item.sectionCode, sectionNames),
+        inlineUnitName ? `单元「${inlineUnitName}」` : humanTechnicalLabel('章节', item.sectionCode, sectionNames),
         humanTechnicalLabel('数据集', item.datasetId, datasetNames),
         item.row ? `第 ${item.row} 行` : '',
         item.sourceDataset && item.sourceRows?.length

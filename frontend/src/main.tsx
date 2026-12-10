@@ -10,6 +10,7 @@ import { ParameterAssets } from './ParameterAssets'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
 import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, TableScroll, useLoad } from './ui'
+import { Brand, PLATFORM_DESCRIPTION, PLATFORM_TITLE } from './Brand'
 import './theme.css'
 import './styles.css'
 import './management.css'
@@ -233,9 +234,12 @@ function App() {
       <Card className="login-card">
         <img className="login-art" src={ruleLayers} alt="" width={704} height={704} />
         <div className="login-content">
-          <Brand compact />
-          <div className="login-heading"><h1>登录规则管理平台</h1>
-            <p className="muted">登录后管理数据源、统一参数、分析单元、规则配置与分析主题。</p>
+          <div className="login-heading">
+            <div className="login-brand-row">
+              <img className="brand-symbol" src={brandMark} alt="" width={42} height={42} />
+              <h1>{PLATFORM_TITLE}</h1>
+            </div>
+            <p className="muted">{PLATFORM_DESCRIPTION}</p>
           </div>
           {probed.loading && <Loading label="正在检查登录状态" />}
           {isUnauthorized && <a className="button button-primary login-action" href={withBase(adminPath + '/auth/login?returnTo=' + encodeURIComponent(withBase(targetPath)))}>
@@ -334,20 +338,6 @@ function App() {
       onConfirm={() => { setDiscardRequest(undefined); discardRequest?.proceed() }}
       onDismiss={() => { setDiscardRequest(undefined); discardRequest?.cancel?.() }} />
   </div>
-}
-
-function Brand({ compact = false, href, onNavigate }: { compact?: boolean; href?: string; onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void }) {
-  const content = <>
-    <img className="brand-symbol" src={brandMark} alt="" width={36} height={36} />
-    <strong lang="en">Rule Hub</strong>
-    {!compact && <span className="brand-name">规则管理平台</span>}
-  </>
-  if (href) {
-    return <a className="brand" href={withBase(href)} onClick={onNavigate} title="返回首页（资产管理）" style={{ textDecoration: 'none', color: 'inherit' }}>
-      {content}
-    </a>
-  }
-  return <div className="brand">{content}</div>
 }
 
 function AccountMenu({ displayName, user, scope, onLogout }: {

@@ -476,7 +476,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	// ownership; it no longer keys any cached conclusion.
 	dataScope := s.dataGrantScope(rq.tenant, rq.userDataGrants())
 
-	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(110 * time.Second))
+	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(piAnalysisTopicBudget + 15*time.Second))
 	samples := []effectSample{}
 	notices := []string{}
 	completeInputs := true

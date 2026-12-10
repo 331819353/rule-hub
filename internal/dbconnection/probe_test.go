@@ -47,6 +47,9 @@ func TestRemoteMySQLRequiresVerifiedTLS(t *testing.T) {
 	if tls == nil || tls.ServerName != "db.example" || tls.InsecureSkipVerify || verifiedTLS("localhost") != nil {
 		t.Fatal("unexpected TLS configuration for local or remote connections")
 	}
+	if err := classifyFailure(Config{ConnectorType: "postgresql", Host: "db.example"}, errors.New("failed to connect: server refused TLS connection")); !errors.Is(err, ErrTLSHandshake) {
+		t.Fatalf("expected ErrTLSHandshake for refused TLS, got %v", err)
+	}
 }
 
 func TestConnectionErrorsDoNotExposeCredentials(t *testing.T) {

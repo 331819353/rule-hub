@@ -2,11 +2,14 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"rulehub/internal/engine"
 )
@@ -446,5 +449,96 @@ func TestInlineHTMLStylesPropagateFromUnitToTopicAndSSE(t *testing.T) {
 	if !strings.Contains(ssePayload.Title, `<span class="badge critical">需关注</span>`) ||
 		!strings.Contains(ssePayload.Sections[0].Rows[0][1], `color:#d93025;font-weight:bold`) {
 		t.Fatalf("SSE payload lost inline HTML styles: %+v", ssePayload)
+	}
+}
+
+type slowTestMCPHandler struct {
+	delay time.Duration
+}
+
+func (h slowTestMCPHandler) tools() []mcpToolDefinition {
+	return []mcpToolDefinition{{Name: "slow_tool", Description: "slow tool", InputSchema: body{"type": "object"}}}
+}
+
+func (h slowTestMCPHandler) call(ctx context.Context, name string, _ json.RawMessage) mcpToolResult {
+	select {
+	case <-time.After(h.delay):
+		return mcpToolOK(body{"tool": name, "status": "completed"})
+	case <-ctx.Done():
+		return mcpToolError(body{"error": ctx.Err().Error()})
+	}
+}
+
+func TestServeMCPToolsCallStreamsSSEKeepalive(t *testing.T) {
+	s := &Server{mcpKeepaliveInterval: 10 * time.Millisecond}
+	mcpHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.ServeHTTP(w, r)
+	}))
+	defer mcpHTTP.Close()
+	if err := s.ConfigureInternalURL(mcpHTTP.URL); err != nil {
+		t.Fatal(err)
+	}
+
+	token, cleanup := s.mcp.register(mcpAnalysisDomain, mcpSessionMeta{TenantID: "t1", Actor: "u1", Mode: "service"}, slowTestMCPHandler{delay: 45 * time.Millisecond}, mcpDefaultTokenTTL)
+	defer cleanup()
+
+	rawReq, _ := json.Marshal(body{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params":  body{"name": "slow_tool", "arguments": body{}},
+	})
+	req, err := http.NewRequest(http.MethodPost, s.mcpEndpointURL(mcpAnalysisDomain), bytes.NewReader(rawReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+	rawBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyStr := string(rawBody)
+	if count := strings.Count(bodyStr, ": keepalive\n\n"); count < 2 {
+		t.Fatalf("expected at least 2 SSE keepalive frames, got %d in %q", count, bodyStr)
+	}
+	var dataLine string
+	for _, block := range strings.Split(bodyStr, "\n\n") {
+		for _, line := range strings.Split(block, "\n") {
+			if after, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLine = strings.TrimSpace(after)
+			}
+		}
+	}
+	if dataLine == "" {
+		t.Fatalf("missing SSE data line in %q", bodyStr)
+	}
+	var envelope struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Result  struct {
+			IsError           bool           `json:"isError"`
+			StructuredContent map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(dataLine), &envelope); err != nil {
+		t.Fatalf("invalid JSON-RPC SSE payload %q: %v", dataLine, err)
+	}
+	if envelope.JSONRPC != "2.0" || envelope.ID != 7 || envelope.Result.IsError || envelope.Result.StructuredContent["status"] != "completed" {
+		t.Fatalf("unexpected decoded SSE envelope: %+v", envelope)
 	}
 }

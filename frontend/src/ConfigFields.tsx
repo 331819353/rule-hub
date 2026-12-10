@@ -70,7 +70,7 @@ export function OverviewFields({ config, change, readOnly, type, code, setCode, 
   return <div className="fields">
     <div className="field-grid">
       <TextInput label={type === 'scenes' && isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
-        required={type !== 'scenes'} pattern="[a-zA-Z0-9_-]+" autoComplete="off"
+        required={type !== 'scenes'} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
         placeholder={type === 'scenes' && isNew ? '留空自动生成，如 ticket_daily_ops' : undefined}
         hint={type === 'scenes' && isNew ? '支持字母、数字、下划线与连字符；创建后不可更改。' : undefined}
         onChange={event => setCode(event.target.value)} />

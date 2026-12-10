@@ -443,3 +443,53 @@ func TestTruncatedStepsSeesRankFilters(t *testing.T) {
 		t.Fatal("non-rank filter seen as truncation")
 	}
 }
+
+func TestVerifyProcessingSkipsTruncatedSiblingWhenFullSummaryPasses(t *testing.T) {
+	// A rule asking for both a full summary and a top-1 peak row is often
+	// implemented by two processed datasets (p1 full summary, p2 top-1 peak).
+	// Completeness and total assertions are already verified on p1, so p2's
+	// limit truncation must not raise spurious ASSERTION_NOT_APPLICABLE warnings.
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: append(append([]mcpProcessStep{}, correctSteps()...),
+		mcpProcessStep{Op: "sort", RuleRef: "L1", OrderBy: []mcpDatasetOrder{{Field: "金额合计", Direction: "desc"}}},
+		mcpProcessStep{Op: "limit", RuleRef: "L1", Count: 1},
+	)})
+	report := verify(t, h, `{}`)
+	if report["status"] != verificationPassed {
+		t.Fatalf("want passed without warnings, got status=%v failures=%+v warnings=%+v", report["status"], report["failures"], report["warnings"])
+	}
+	rules := report["rules"].([]ruleVerification)
+	for _, a := range rules[0].Assertions {
+		if a.Status != assertionPassed {
+			t.Fatalf("expected all recorded assertions to be passed, got %+v", a)
+		}
+	}
+}
+
+func TestDeclareAssertionsRejectsContradictoryTotalScope(t *testing.T) {
+	// L1 has no polished assertions, so the agent declares its own. If total
+	// omits the region exclusion required by rows_exclude, declare_assertions
+	// must reject the contradictory set upfront rather than locking it in.
+	card := engine.RuleCard{Title: "全盘汇总", Instruction: "统计已结算且不含华北的工单金额", SourceRuleIDs: []string{"r1"}}
+	h := newRuleConfigMCPHandler(verificationJob(card))
+	contradictory := `{"ruleRef":"L1","assertions":[
+		{"kind":"rows_match","description":"只含已结案","conditions":[{"field":"status","op":"eq","value":"closed"}]},
+		{"kind":"rows_exclude","description":"排除华北","conditions":[{"field":"region","op":"eq","value":"华北"}]},
+		{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount","conditions":[{"field":"status","op":"eq","value":"closed"}]}
+	]}`
+	res := h.call(context.Background(), "declare_assertions", json.RawMessage(contradictory))
+	if !res.IsError || !strings.Contains(res.StructuredContent.(body)["error"].(string), "自相矛盾") {
+		t.Fatalf("expected self-contradiction error, got %+v", res.StructuredContent)
+	}
+	consistent := `{"ruleRef":"L1","assertions":[
+		{"kind":"rows_match","description":"只含已结案","conditions":[{"field":"status","op":"eq","value":"closed"}]},
+		{"kind":"rows_exclude","description":"排除华北","conditions":[{"field":"region","op":"eq","value":"华北"}]},
+		{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount","conditions":[{"field":"status","op":"eq","value":"closed"},{"field":"region","op":"ne","value":"华北"}]}
+	]}`
+	if ok := h.call(context.Background(), "declare_assertions", json.RawMessage(consistent)); ok.IsError {
+		t.Fatalf("expected consistent assertions to succeed, got %+v", ok.StructuredContent)
+	}
+}
+
+

@@ -89,6 +89,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
     if (!runRequest || !anyReady) return
     const controller = new AbortController()
     const { signal } = controller
+    let finished = false
     const historyPages: PiActivity[] = []
     setConclusion(undefined)
     setPages([])
@@ -118,6 +119,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
       } catch (error) {
         if (!signal.aborted) setConclusion({ error })
       } finally {
+        finished = true
         if (!signal.aborted) {
           setRunning(false)
           onRunningRef.current?.(false)
@@ -127,7 +129,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
 
     queueMicrotask(() => void run())
     return () => {
-      controller.abort()
+      if (!finished) controller.abort()
       onRunningRef.current?.(false)
     }
   }, [path, csrf, runRequest, anyReady])
@@ -273,7 +275,7 @@ function TopicPreviewResults({ result, pending, fromHistory, generatedAt, sectio
   </div>
 }
 
-export function TopicEffectPreview({ path, exists, csrf, active, config, draftRevision, valid, units, assets, editorId, backAction, closeAction }: {
+export function TopicEffectPreview({ path, exists, csrf, active: _active, config, draftRevision, valid, units, assets, editorId, backAction, closeAction }: {
   path: string
   exists: boolean
   csrf: string
@@ -296,7 +298,6 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
   const [runState, setRunState] = useState<TopicPreviewState>()
   const [runRequest, setRunRequest] = useState<TopicPreviewRun>()
   const nextRunId = useRef(1)
-  const autoTriggered = useRef(false)
   const hasUnits = Array.isArray(config.sections) && config.sections.length > 0
   const { definitions, assetsUnavailable } = topicPreviewDefinitions(config, assets.data ?? [], units.data ?? [])
   const searchKey = JSON.stringify(definitions)
@@ -328,7 +329,6 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
   // Load persisted historical preview once per saved topic. When history exists,
   // display it immediately without generating a new preview until manually clicked.
   useEffect(() => {
-    autoTriggered.current = false
     setRunRequest(undefined)
     setRunState(undefined)
     if (!exists) {
@@ -352,19 +352,12 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
     return () => controller.abort()
   }, [path, exists])
 
-  // Generate once automatically only if this saved topic has never been previewed before.
-  useEffect(() => {
-    if (!exists || !active || !body || historyState.status !== 'loaded' || historyState.exists || autoTriggered.current || runRequest) return
-    autoTriggered.current = true
-    const id = nextRunId.current++
-    setRunRequest({ id, body, refresh: false })
-  }, [exists, active, body, historyState, runRequest])
-
   // Execute only explicitly triggered preview runs (never on incidental edits or re-opens).
   useEffect(() => {
     if (!runRequest) return
     const controller = new AbortController()
     const { signal } = controller
+    let finished = false
     setRunState({ status: 'running' })
     let retained: TopicPreviewResponse | undefined
     async function run() {
@@ -394,10 +387,14 @@ export function TopicEffectPreview({ path, exists, csrf, active, config, draftRe
         } else {
           setRunState({ status: 'error', error })
         }
+      } finally {
+        finished = true
       }
     }
     queueMicrotask(() => void run())
-    return () => controller.abort()
+    return () => {
+      if (!finished) controller.abort()
+    }
   }, [path, csrf, editorId, runRequest])
 
   function readFormParams(form: HTMLFormElement) {

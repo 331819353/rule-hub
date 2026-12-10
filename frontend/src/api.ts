@@ -122,6 +122,12 @@ export async function adminPreviewStream<Result, Update = Result>(path: string, 
           onData(message.data)
         } else if (message?.type === 'complete' && message.data != null) {
           complete = true
+          // Drain trailing chunks until EOF so the browser closes the stream cleanly without ERR_ABORTED.
+          if (!done) {
+            while (!(await reader.read().catch(() => ({ done: true }))).done) {
+              // ignore trailing whitespace/EOF packets
+            }
+          }
           return message.data
         } else {
           throw interrupted()
@@ -194,8 +200,6 @@ export type Source = {
   queryParamsConfigured?: boolean
   queryInputs?: string[]
   options?: { testPath?: string }
-  settingsManaged?: boolean
-  synthetic?: boolean
   credentialConfigured?: boolean
   lastTest?: SourceConnectionTest
   updatedAt?: string

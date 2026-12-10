@@ -30,13 +30,13 @@ func (s *Server) apiKeyMetrics(rq *request, keyID string) (any, int, error) {
 		FROM rulehub_api_key_calls c LEFT JOIN rulehub_api_keys k USING (key_id)
 		WHERE c.called_at >= $1 AND c.called_at < $2 AND ($3 = '' OR c.key_id = $3)
 	)
-	SELECT caller_id, CASE WHEN caller_id = '' THEN key_id ELSE '' END AS fallback_key,
+	SELECT caller_id, key_id,
 	       scope, topic_code, count(*),
 	       round(100.0 * count(*) FILTER (WHERE status BETWEEN 200 AND 299) / count(*), 2)::float8,
 	       percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),
 	       count(*) FILTER (WHERE status IN (408, 504)), count(*) FILTER (WHERE status = 429)
-	FROM attributed GROUP BY caller_id, fallback_key, scope, topic_code
-	ORDER BY count(*) DESC, caller_id, fallback_key, scope, topic_code`, start, end, keyID)
+	FROM attributed GROUP BY caller_id, key_id, scope, topic_code
+	ORDER BY count(*) DESC, caller_id, key_id, scope, topic_code`, start, end, keyID)
 	if err != nil {
 		return nil, 0, err
 	}

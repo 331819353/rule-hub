@@ -281,3 +281,71 @@ func TestDropUnconditionalAgainstReading(t *testing.T) {
 		}
 	}
 }
+
+func TestQualifyStatementsMultiPeriodConditionalSum(t *testing.T) {
+	fields := map[string]optimizationDataset{
+		"ds_actual": {Name: "实绩", Fields: []optimizationField{
+			{Field: "periodYm", Type: "string", SampleValues: []string{"2025-10", "2026-10"}},
+			{Field: "orderStatus", Type: "string", SampleValues: []string{"CANCELLED", "SETTLED"}},
+			{Field: "regionCode", Type: "string", SampleValues: []string{"EAST", "INTERNAL", "SOUTH"}},
+			{Field: "regionName", Type: "string"},
+			{Field: "revenueWan", Type: "decimal"},
+			{Field: "profitWan", Type: "decimal"},
+		}},
+		"ds_target": {Name: "目标", Fields: []optimizationField{
+			{Field: "regionCode", Type: "string"},
+			{Field: "targetRevenueWan", Type: "decimal"},
+		}},
+	}
+	env := newStmtEnv(fields, []string{"ds_actual", "ds_target"}, nil)
+	spec := []statementBranchSpec{
+		{Group: "分级", Priority: 1, Expect: "present", Description: "亏损预警",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) < 0`},
+		{Group: "分级", Priority: 2, Expect: "present", Description: "规模未达标",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {targetRevenueWan} * 100 < 100`},
+		{Group: "分级", Priority: 3, Expect: "present", Description: "增收不增利",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {targetRevenueWan} * 100 >= 100 and (sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100 <= 0`},
+		{Group: "分级", Priority: 4, Expect: "present", Description: "高质量达标",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {targetRevenueWan} * 100 >= 100 and (sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100 > 0`},
+	}
+	// Broken polisher statements filtering only 2026-10 and checking sum({profitWan}) <= 0 must be caught.
+	brokenObj := []engine.StatementObject{{Name: "{regionName}", Conditions: []engine.AssertionCondition{
+		{Field: "periodYm", Op: "eq", Value: "2026-10"},
+		{Field: "orderStatus", Op: "eq", Value: "SETTLED"},
+	}}}
+	broken := []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 1, Expect: "present",
+			When: "sum({profitWan}) < 0", Objects: brokenObj, Keywords: []string{"亏损红线预警"}, Forbidden: []string{"规模未达标", "增收不增利", "高质量达标"}},
+		{ID: "s2", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 2, Expect: "present",
+			When: "sum({profitWan}) >= 0 and sum({revenueWan}) / {ds_target:targetRevenueWan} * 100 < 100", Objects: brokenObj, Keywords: []string{"规模未达标"}, Forbidden: []string{"亏损红线预警", "增收不增利", "高质量达标"}},
+		{ID: "s3", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 3, Expect: "present",
+			When: "sum({profitWan}) >= 0 and sum({revenueWan}) / {ds_target:targetRevenueWan} * 100 >= 100 and sum({profitWan}) <= 0", Objects: brokenObj, Keywords: []string{"增收不增利"}, Forbidden: []string{"亏损红线预警", "规模未达标", "高质量达标"}},
+		{ID: "s4", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 4, Expect: "present",
+			When: "sum({profitWan}) >= 0 and sum({revenueWan}) / {ds_target:targetRevenueWan} * 100 >= 100 and sum({profitWan}) > 0", Objects: brokenObj, Keywords: []string{"高质量达标"}, Forbidden: []string{"亏损红线预警", "规模未达标", "增收不增利"}},
+	}
+	bq, _ := qualifyStatements(broken, spec, env, 1)
+	if bq.Status != engine.QualificationDisputed || len(bq.Disagreements) == 0 {
+		t.Fatalf("expected broken single-period statement to be disputed, got %+v", bq)
+	}
+
+	// Correct two-period statements must qualify cleanly with 0 disagreements and 0 gaps.
+	twoPeriodObj := []engine.StatementObject{{Name: "{regionName}", Conditions: []engine.AssertionCondition{
+		{Field: "periodYm", Op: "in", Value: []any{"2026-10", "2025-10"}},
+		{Field: "orderStatus", Op: "eq", Value: "SETTLED"},
+	}}}
+	good := []engine.StatementAssertion{
+		{ID: "s1", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 1, Expect: "present",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) < 0`, Objects: twoPeriodObj, Keywords: []string{"亏损红线预警"}, Forbidden: []string{"规模未达标", "增收不增利", "高质量达标"}},
+		{ID: "s2", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 2, Expect: "present",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and round(sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {ds_target:targetRevenueWan} * 100, 2) < 100`, Objects: twoPeriodObj, Keywords: []string{"规模未达标"}, Forbidden: []string{"亏损红线预警", "增收不增利", "高质量达标"}},
+		{ID: "s3", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 3, Expect: "present",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and round(sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {ds_target:targetRevenueWan} * 100, 2) >= 100 and round((sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100, 2) <= 0`, Objects: twoPeriodObj, Keywords: []string{"增收不增利"}, Forbidden: []string{"亏损红线预警", "规模未达标", "高质量达标"}},
+		{ID: "s4", Kind: engine.StatementKind, DatasetID: "ds_actual", Group: "分级", Priority: 4, Expect: "present",
+			When: `sum(if({periodYm} == "2026-10", {profitWan}, 0)) >= 0 and round(sum(if({periodYm} == "2026-10", {revenueWan}, 0)) / {ds_target:targetRevenueWan} * 100, 2) >= 100 and round((sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100, 2) > 0`, Objects: twoPeriodObj, Keywords: []string{"高质量达标"}, Forbidden: []string{"亏损红线预警", "规模未达标", "增收不增利"}},
+	}
+	gq, gfindings := qualifyStatements(good, spec, env, 1)
+	if gq.Status != engine.QualificationQualified || len(gfindings) > 0 {
+		t.Fatalf("expected good multi-period statements to qualify cleanly, got q=%+v findings=%v", gq, gfindings)
+	}
+}
+

@@ -24,8 +24,6 @@ services:
       RULEHUB_HOST: 0.0.0.0
       RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@postgres:5432/rulehub?sslmode=disable
       RULEHUB_REDIS_URL: ${RULEHUB_REDIS_URL:-redis://redis:6379/0}
-      RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@postgres:5432/rulehub_ticket_details?sslmode=disable
-      RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@postgres:5432/rulehub_ticket_daily?sslmode=disable
       RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key
       RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
       RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
@@ -93,8 +91,7 @@ services:
       - "127.0.0.1:${RULEHUB_POSTGRES_PORT:-55432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./internal/fixtures/init.sql:/docker-entrypoint-initdb.d/10-ticket-fixtures.sql:ro
-      - ./internal/fixtures/temporary-tenants.sql:/docker-entrypoint-initdb.d/20-temporary-tenants.sql:ro
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/10-postgres-init.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rulehub", "-d", "rulehub"]
       interval: 2s

@@ -227,7 +227,9 @@
 /* Keep model line breaks (<br> and newlines) while collapsing other spacing. */
 .topic-conclusion-unit :is(h4, p, li, th, td), .topic-report-title h3 { white-space: pre-line; }
 .topic-conclusion-unit h4 { margin: 0; font: var(--weight-medium) var(--font-subheading)/var(--line-heading) var(--font-family); }
-.topic-conclusion-unit table :is(th, td):not(.numeric) { white-space: pre-line; overflow-wrap: anywhere; min-width: min(7rem, 30vw); }
+.topic-conclusion-unit table :is(th, td):not(.numeric) { white-space: pre-line; word-break: keep-all; overflow-wrap: break-word; min-width: min(6.5rem, 30vw); }
+.topic-conclusion-unit table :is(th, td).numeric,
+.topic-conclusion-unit table :is(mark, .badge) { white-space: nowrap; overflow-wrap: normal; }
 .preview-data-table td.numeric { white-space: nowrap; overflow-wrap: normal; }
 
 .topic-conclusion-unit ul { margin-block: var(--space-1) 0; padding-inline-start: var(--space-5); }
@@ -329,8 +331,9 @@
 .topic-api-contract { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); gap: var(--section-gap); }
 .topic-api-contract > .fields { gap: var(--space-2); align-content: start; min-width: 0; }
 .topic-api-contract > .fields > h3:not(:first-child) { margin-block-start: var(--space-1); }
-.topic-api-document .table-scroll :is(td, th) { min-width: 4rem; white-space: normal; overflow-wrap: anywhere; }
-.topic-api-document .table-scroll :is(td, th):last-child { min-width: 10rem; }
+.topic-api-document .table-scroll :is(td, th) { min-width: 5rem; white-space: normal; overflow-wrap: break-word; }
+.topic-api-document .table-scroll :is(td, th):is(:nth-child(1), :nth-child(2)) { white-space: nowrap; overflow-wrap: normal; }
+.topic-api-document .table-scroll :is(td, th):last-child { min-width: 12rem; white-space: normal; }
 .topic-api-document .table-scroll tbody th { color: var(--text); background: transparent; }
 .topic-api-meta, .topic-api-operation-notes { display: flex; flex-wrap: wrap; gap: var(--action-gap); min-width: 0; }
 .topic-api-meta { align-items: end; }

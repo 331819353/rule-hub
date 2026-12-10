@@ -311,7 +311,7 @@ export function SearchInput({ label, ...props }: React.InputHTMLAttributes<HTMLI
 export function Select({ label, children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string }) {
   return <label className="field">
     <span>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
-    <select {...props}>{children}</select>
+    <span className="select-control"><select {...props}>{children}</select></span>
   </label>
 }
 

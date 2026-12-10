@@ -17,7 +17,7 @@ export function TopicOutputs({ config, change, readOnly, canPublish, code }: {
         <span><strong>对外开放结论流式接口（结论）</strong></span>
       </label>
       {enabled ? <Guidance>
-        <p>发布版本后将自动开放结论接口 <code>POST /api/v1/topics/{endpointCode}/conclusions</code> 及参数查询接口 <code>GET /api/v1/topics/{endpointCode}/parameters</code>。</p>
+        <p>发布版本后将自动开放结论流式接口 <code>POST /api/v1/topics/{endpointCode}/conclusions</code> 及参数契约接口 <code>GET /api/v1/topics/{endpointCode}/conclusions/parameters</code>。</p>
         <p>可在「接口文档」页签复制调用示例与外部分享链接，并在「平台管理 → API Key」中将此主题授权给调用方账号（底层数据集权限随主题自动放行）。</p>
       </Guidance> : <Guidance tone="warning">
         <p><strong>当前未开启对外结论接口。</strong>保存并发布后，此主题仅可在平台内预览，外部 API Key 将无法订阅或调用此主题，对应的对外接口文档也会停用。</p>

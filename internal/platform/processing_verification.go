@@ -117,6 +117,10 @@ type assertionResult struct {
 	// missingField marks a total assertion found not applicable because the
 	// processed result has no column for its total (not serialized).
 	missingField bool
+	// truncatedSkip marks a completeness or total assertion found not
+	// applicable because the processed result was truncated by limit/rank
+	// filtering (not serialized).
+	truncatedSkip bool
 }
 
 // processingWaiver records the agent's reason for not processing a rule on
@@ -244,16 +248,21 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				}
 				// A total is checked on the results that carry its column: a
 				// rule is often implemented by several results (a per-channel
-				// detail and a total), and only one of them holds the total.
-				// The others are not reported; a warning is due only when no
-				// result has the column.
+				// detail, a top-N ranking, and a full total), and only one of
+				// them holds the full total or full row set. Sibling results
+				// lacking the column or truncated by limit/rank are omitted when
+				// another sibling evaluated the assertion on the full result.
 				results := make([]assertionResult, len(impls))
 				carried := false
+				evaluated := false
 				for i, p := range impls {
 					results[i] = evaluateAssertion(a, in, p)
 					results[i].Source = card.AssertionSource
 					if !results[i].missingField {
 						carried = true
+						if !results[i].truncatedSkip {
+							evaluated = true
+						}
 					}
 				}
 				var lacking []string
@@ -264,6 +273,9 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 							lacking = append(lacking, p.ID)
 							rv.Assertions = append(rv.Assertions, res)
 						}
+						continue
+					}
+					if res.truncatedSkip && evaluated {
 						continue
 					}
 					rv.Assertions = append(rv.Assertions, res)
@@ -383,6 +395,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 	case engine.AssertionCovers:
 		if limited {
 			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），无法核对完整性"
+			res.truncatedSkip = true
 			return res
 		}
 		var missing []int
@@ -403,14 +416,15 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		res.Status = assertionFailed
 		res.Detail = fmt.Sprintf("应纳入 %d 行源数据，遗漏 %d 行（源行 %s）", expected, len(missing), sampleRowList(missing))
 	case engine.AssertionTotal:
-		if limited {
-			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），合计无法与全量重算对比"
-			return res
-		}
 		resultField, ok := resolveDatasetColumn(p.Columns, firstRow(p.Rows), a.ResultField)
 		if !ok {
 			res.Status, res.Detail = assertionNotApplicable, fmt.Sprintf("加工结果中没有字段「%s」", a.ResultField)
 			res.missingField = true
+			return res
+		}
+		if limited {
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），合计无法与全量重算对比"
+			res.truncatedSkip = true
 			return res
 		}
 		actual := new(big.Rat)

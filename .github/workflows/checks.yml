@@ -22,8 +22,6 @@ jobs:
           RULEHUB_LOCAL_MODE: "1"
           RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@127.0.0.1:55432/rulehub?sslmode=disable
           RULEHUB_TEST_REDIS_URL: redis://127.0.0.1:56379/15
-          RULEHUB_TICKET_DETAILS_URL: postgres://ticket_details_reader:ticket-details-local@127.0.0.1:55432/rulehub_ticket_details?sslmode=disable
-          RULEHUB_TICKET_DAILY_URL: postgres://ticket_daily_reader:ticket-daily-local@127.0.0.1:55432/rulehub_ticket_daily?sslmode=disable
         run: |
           docker compose up -d --wait postgres redis
           RULEHUB_TEST_DATABASE_URL="$RULEHUB_DATABASE_URL" go test -count=1 ./...

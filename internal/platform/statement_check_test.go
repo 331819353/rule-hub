@@ -1184,3 +1184,55 @@ func TestStatementValuesReadHoursAndRanks(t *testing.T) {
 		t.Errorf("ledger reads %v", n.value)
 	}
 }
+
+func TestStatementCheckHonorsCardRowAssertions(t *testing.T) {
+	// Card L3 excludes CANCELLED rows via rows_match (orderStatus == SETTLED).
+	// Even if statement s1's object locator only specifies regionName == 华南大区,
+	// statement evaluation must inherit L3's row assertions so the CANCELLED
+	// 2025-10 row (profit 18) is excluded and YoY profit drop is -20.00% ((48-60)/60),
+	// not -38.46% ((48-78)/78).
+	d1 := conclusionDatasetInput{
+		ID:   "d1",
+		Name: "实绩",
+		Columns: []engine.Column{
+			{Field: "periodYm", Type: "string"},
+			{Field: "regionName", Type: "string"},
+			{Field: "orderStatus", Type: "string"},
+			{Field: "profitWan", Type: "decimal"},
+		},
+		Rows: []body{
+			{"periodYm": "2026-10", "regionName": "华南大区", "orderStatus": "SETTLED", "profitWan": "48"},
+			{"periodYm": "2025-10", "regionName": "华南大区", "orderStatus": "SETTLED", "profitWan": "60"},
+			{"periodYm": "2025-10", "regionName": "华南大区", "orderStatus": "CANCELLED", "profitWan": "18"},
+		},
+	}
+	cards := []logicCardRef{{
+		ID:       "L3",
+		Datasets: []string{"d1"},
+		Assertions: []engine.RuleAssertion{{
+			ID: "a1", Kind: engine.AssertionRowsMatch, DatasetID: "d1",
+			Conditions: []engine.AssertionCondition{{Field: "orderStatus", Op: "eq", Value: "SETTLED"}},
+		}},
+		Statements: []engine.StatementAssertion{{
+			ID: "s1", Kind: engine.StatementKind, DatasetID: "d1", Expect: "present",
+			Objects:  []engine.StatementObject{{Name: "华南大区", Conditions: []engine.AssertionCondition{{Field: "regionName", Op: "eq", Value: "华南大区"}}}},
+			When:     `(sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100 <= 0`,
+			Keywords: []string{"增收不增利"},
+			Values: []engine.StatementValue{{
+				Label: "利润同比下滑幅度",
+				Expr:  `(sum(if({periodYm} == "2026-10", {profitWan}, 0)) - sum(if({periodYm} == "2025-10", {profitWan}, 0))) / abs(sum(if({periodYm} == "2025-10", {profitWan}, 0))) * 100`,
+				Unit:  "%",
+				Red:   true,
+			}},
+		}},
+	}}
+	sc := &statementScope{inputs: map[string]conclusionDatasetInput{"d1": d1}}
+	rep := &topicConclusionReport{Sections: []topicConclusionBlock{{
+		Heading: "分级", Layout: "bullets",
+		Items: []string{`华南大区：利润同比下滑幅度 <span style="color:#c62828">-20.00%</span>，判定为增收不增利。`},
+	}}}
+	if _, failures, warnings := checkConclusionStatements(cards, sc, rep); len(failures) > 0 || len(warnings) > 0 {
+		t.Fatalf("expected 0 failures and 0 warnings with card row filter inherited, got failures=%+v warnings=%+v", failures, warnings)
+	}
+}
+

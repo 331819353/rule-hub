@@ -18,7 +18,6 @@ func TestArchivedAuthorizationTracksEverySourceBinding(t *testing.T) {
 		source sourceRegistration
 	}{
 		{table.ID, sourceRegistration{ID: table.SourceID}},
-		{"tbl_copy", sourceRegistration{ID: "src_copy", DatasetID: "ds_ticket_details"}},
 		{"tbl_external", sourceRegistration{ID: "src_external"}},
 	}
 	for _, tc := range cases {

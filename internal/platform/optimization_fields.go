@@ -218,3 +218,82 @@ func optimizationAPIInputs(rq *request, cfg engine.Config, ds engine.Dataset) []
 	}
 	return out
 }
+
+// enrichOptimizationDatasetSamples attaches distinct column values from small
+// database tables (<= 200 rows, non-truncated) during rule polishing when no
+// registered enum or discovery sample exists. optimizationDatasetFields stays
+// metadata-only for version-conflict equality checks.
+func (s *Server) enrichOptimizationDatasetSamples(rq *request, cfg engine.Config, base map[string]optimizationDataset) map[string]optimizationDataset {
+	if s == nil || s.store.db == nil || rq == nil || rq.tenant == nil {
+		return base
+	}
+	grants := rq.userDataGrants()
+	out := make(map[string]optimizationDataset, len(base))
+	for k, v := range base {
+		cloned := v
+		cloned.Fields = slices.Clone(v.Fields)
+		out[k] = cloned
+	}
+	const sampleRowLimit = 200
+	for _, ds := range sceneDatasets(cfg) {
+		scope := rulePreviewScope(cfg, ds.DatasetID)
+		entry, ok := out[scope]
+		if !ok || entry.Kind != "table" || entry.Unavailable != "" {
+			continue
+		}
+		needsSample := false
+		for _, f := range entry.Fields {
+			if isLowCardinalityCandidateType(f.Type) && len(f.Enum) == 0 && len(f.SampleValues) == 0 {
+				needsSample = true
+				break
+			}
+		}
+		if !needsSample {
+			continue
+		}
+		res, err := s.executeDatasetQuery(rq, cfg, ds.DatasetID, grants, nil, engine.Options{Limit: sampleRowLimit}, true)
+		if err != nil || res.Truncated || res.ScanLimited || len(res.Rows) == 0 {
+			continue
+		}
+		for fi := range entry.Fields {
+			f := &entry.Fields[fi]
+			if !isLowCardinalityCandidateType(f.Type) || len(f.Enum) > 0 || len(f.SampleValues) > 0 {
+				continue
+			}
+			seen := map[string]bool{}
+			var vals []string
+			tooMany := false
+			for _, row := range res.Rows {
+				v, exists := row.Data[f.Field]
+				if !exists || v == nil {
+					continue
+				}
+				txt := strings.TrimSpace(cellText(v))
+				if txt == "" || seen[txt] {
+					continue
+				}
+				seen[txt] = true
+				vals = append(vals, txt)
+				if len(vals) > maxOptimizationEnumValues {
+					tooMany = true
+					break
+				}
+			}
+			if !tooMany && len(vals) > 0 {
+				slices.Sort(vals)
+				f.SampleValues = vals
+			}
+		}
+		out[scope] = entry
+	}
+	return out
+}
+
+func isLowCardinalityCandidateType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "string", "boolean", "date", "timestamp":
+		return true
+	}
+	return false
+}
+

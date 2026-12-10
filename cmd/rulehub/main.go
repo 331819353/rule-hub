@@ -18,7 +18,6 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"rulehub/internal/apiconnection"
-	"rulehub/internal/fixtures"
 	"rulehub/internal/haieriam"
 	"rulehub/internal/platform"
 )
@@ -47,15 +46,6 @@ func run() error {
 		return errors.New("invalid platform database configuration")
 	}
 	defer db.Close()
-	var source platform.SampleSource
-	detailsURL, dailyURL := os.Getenv("RULEHUB_TICKET_DETAILS_URL"), os.Getenv("RULEHUB_TICKET_DAILY_URL")
-	if detailsURL != "" || dailyURL != "" {
-		tickets, err := fixtures.Open(detailsURL, dailyURL)
-		if err != nil {
-			return err
-		}
-		source = tickets
-	}
 	connectionKey, err := localConnectionKey()
 	if err != nil {
 		return err
@@ -73,7 +63,7 @@ func run() error {
 		return err
 	}
 	defer cache.Close()
-	api, err := platform.New(initCtx, db, source, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam, cache)
+	api, err := platform.New(initCtx, db, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam, cache)
 	if err != nil {
 		return err
 	}

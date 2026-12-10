@@ -67,7 +67,7 @@ const assertionAuthorSystemPrompt = `你是规则断言编写者。输入是一�
 - rows_match：参与结果的每一行原始数据都满足 conditions（规则的筛选口径，如「只统计已结案工单」）。比率、占比、达标率中定义分子的条件（如「及格指成绩不低于60分」「准时指妥投不晚于承诺时间」）不是筛选口径：不满足它的行仍在分母中参与结果，不要写成 rows_match 或 rows_exclude；只有决定分母范围的条件才是筛选口径。
 - rows_exclude：参与结果的原始数据都不满足 conditions（规则的排除要求，如「排除测试工单」）。
 - covers：输入中满足 conditions 的原始数据都必须纳入结果（规则要求全部纳入时；规则含取前 N、排名取前几、抽样时不要写；规则按对象整体排除——如「任一科缺考的学生不参与」——时，单行条件说不清哪些行应纳入，也不要写）。
-- total：结果列 resultField 的合计等于满足 conditions 的原始数据按 sourceField 求和（或 metric=count 计数）。只用于能直接相加的金额与数量，比率、占比、平均值不要写 total。
+- total：结果列 resultField 的合计等于满足 conditions 的原始数据按 sourceField 求和（或 metric=count 计数）。只用于能直接相加的金额与数量，比率、占比、平均值不要写 total。当数据集含多个期间（见期间字段 sampleValues）而本条规则只汇总某一指定期间（如「汇总 2026-10 当期整体营业收入合计」，本条规则不计算跨期同比/环比）时，该指定期间也是筛选口径，rows_match、covers 和 total 的 conditions 都必须包含该期间条件（如 periodYm eq "2026-10"），不要漏写期间条件把历史同期数据混入合计；只有本条规则自身需要同时读取当期与同期计算同比/环比时，才不限制为单一期间。
 - 阈值、比较方向（大于还是大于等于、低于还是不高于）、包含还是排除，严格按规则文字；文字没有说清时不写该条，在 notes 中说明。
 - 不要添加规则文字没有要求的数据质量条件：例如「字段不为空」「分母大于 0」「金额大于 0」，规则原文明确写出时才写。数据缺失、除零由平台另行处理。
 - 规则没有筛选、排除或汇总口径（例如只规定文案或颜色）时，assertions 为空数组。
@@ -795,11 +795,15 @@ func describeBoundaryRow(src conclusionDatasetInput, i int, readings ...[]engine
 func boundaryDataset(ds optimizationDataset, datasetID string, readings ...[]engine.RuleAssertion) conclusionDatasetInput {
 	src := conclusionDatasetInput{ID: datasetID, Name: ds.Name}
 	numeric := map[string]bool{}
+	boolean := map[string]bool{}
+	knownVals := knownFieldValues(ds)
 	for _, f := range ds.Fields {
 		typ := "string"
 		switch f.Type {
 		case "integer", "decimal", "number", "float", "double":
 			typ, numeric[f.Field] = "decimal", true
+		case "boolean":
+			typ, boolean[f.Field] = "boolean", true
 		}
 		src.Columns = append(src.Columns, engine.Column{Field: f.Field, Label: f.Label, Type: typ})
 	}
@@ -838,7 +842,7 @@ func boundaryDataset(ds optimizationDataset, datasetID string, readings ...[]eng
 		if _, ok := cands[c.Field]; !ok {
 			fields = append(fields, c.Field)
 		}
-		for _, v := range boundaryValues(c, numeric[c.Field]) {
+		for _, v := range boundaryValuesWithDomain(c, numeric[c.Field], boolean[c.Field], knownVals[c.Field]) {
 			addCand(c.Field, v)
 		}
 	}
@@ -922,8 +926,14 @@ func fieldSatisfies(src conclusionDatasetInput, f string, v any, clauses []selec
 	return true
 }
 
-// boundaryValues lists the values on both sides of one condition.
+// boundaryValues lists the values on both sides of one condition without known domain hints.
 func boundaryValues(c engine.AssertionCondition, numericField bool) []any {
+	return boundaryValuesWithDomain(c, numericField, false, nil)
+}
+
+// boundaryValuesWithDomain lists the values on both sides of one condition,
+// constraining low-cardinality text or boolean fields to their known domain.
+func boundaryValuesWithDomain(c engine.AssertionCondition, numericField, boolField bool, known []string) []any {
 	op, _ := normalizeFilterOp(c.Op)
 	var values []any
 	if list, ok := c.Value.([]any); ok {
@@ -937,8 +947,15 @@ func boundaryValues(c engine.AssertionCondition, numericField bool) []any {
 		if numericField {
 			return []any{nil, json.Number("1")}
 		}
+		if boolField {
+			return []any{nil, true}
+		}
 		return []any{nil, "有值"}
 	}
+	if boolField && (op == "eq" || op == "ne" || op == "in" || op == "not_in") {
+		return []any{true, false}
+	}
+	useKnownDomain := !numericField && len(known) >= 2 && (op == "eq" || op == "ne" || op == "in" || op == "not_in")
 	for _, v := range values {
 		if rat, ok := parseMCPRat(v); ok && (numericField || op == "gt" || op == "gte" || op == "lt" || op == "lte") {
 			delta := big.NewRat(1, 1)
@@ -961,6 +978,12 @@ func boundaryValues(c engine.AssertionCondition, numericField bool) []any {
 		default:
 			out = append(out, text)
 		}
+	}
+	if useKnownDomain {
+		for _, kv := range known {
+			out = append(out, kv)
+		}
+		return out
 	}
 	if numericField {
 		out = append(out, json.Number("-999999"))

@@ -138,7 +138,8 @@ func classifyFailure(settings Config, err error) error {
 	var certificate *tls.CertificateVerificationError
 	var record tls.RecordHeaderError
 	if errors.As(err, &certificate) || errors.As(err, &record) ||
-		strings.Contains(err.Error(), "tls:") || strings.Contains(err.Error(), "first record does not look like a TLS handshake") {
+		strings.Contains(err.Error(), "tls:") || strings.Contains(err.Error(), "first record does not look like a TLS handshake") ||
+		strings.Contains(err.Error(), "server refused TLS") {
 		return fmt.Errorf("%w: %w", ErrTLSHandshake, err)
 	}
 	message := strings.ToUpper(err.Error())

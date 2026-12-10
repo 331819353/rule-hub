@@ -198,3 +198,36 @@ func TestPreviewsFollowTheLatestUnitDraft(t *testing.T) {
 		t.Fatalf("the default topic preview keeps the bound release: %+v, %v", v, err)
 	}
 }
+
+func TestIndependentRuleConfigurationWithCustomMetaDecodesAndValidates(t *testing.T) {
+	unitCfg := json.RawMessage(`{"name":"工单分析单元","description":"单元说明","datasets":[{"datasetId":"ds1","name":"工单明细","sourceId":"src","tableId":"tickets"}]}`)
+	number := 1
+	unit := &object{Code: "e2e_ticket_ops_unit", Config: unitCfg, DraftRevision: 1, CurrentVersion: &number,
+		Versions: map[int]*version{1: {Version: 1, Config: unitCfg, SourceDraftRevision: 1}}}
+	tenant := &tenantState{
+		Members:      map[string]string{"admin": "tenant_admin"},
+		MemberGrants: map[string]map[string]grant{"admin": {"tickets": {Usable: []string{"status"}, Readable: []string{"status"}}}},
+		Resources:    map[string]map[string]*object{"scenes": {unit.Code: unit}, ruleConfigurations: {}},
+	}
+	rq := &request{r: httptest.NewRequest("POST", "/rule-configurations", nil), account: session{user: "admin"}, tenant: tenant}
+	s := &Server{tables: map[string]engine.Table{"tickets": {ID: "tickets", SourceID: "src", Fields: []engine.Field{{ID: "status", ColumnName: "status", Type: "string"}}}}}
+
+	input := json.RawMessage(`{"analysisUnitCode":"e2e_ticket_ops_unit","name":"工单运营统计方案","ruleName":"工单运营统计方案","description":"验证说明","ruleDescription":"验证说明","agentLogicRules":[{"ruleId":"r1","name":"统计","type":"aggregation","enabled":true,"instruction":"按 status 分组统计行数"}],"agentStyleRules":[]}`)
+	prepared, err := s.prepareRuleConfiguration(rq, "e2e_ticket_ops_rules", input)
+	if err != nil {
+		t.Fatalf("prepareRuleConfiguration failed: %v", err)
+	}
+	if err := s.configShape(ruleConfigurations, prepared); err != nil {
+		t.Fatalf("configShape rejected ruleName/ruleDescription: %v", err)
+	}
+	decoded, err := engine.DecodeConfig(prepared)
+	if err != nil {
+		t.Fatalf("DecodeConfig failed: %v", err)
+	}
+	if decoded.Name != "工单运营统计方案" || decoded.RuleName != "工单运营统计方案" || decoded.RuleDescription != "验证说明" || decoded.AnalysisUnitCode != "e2e_ticket_ops_unit" {
+		t.Fatalf("unexpected decoded rule config metadata: %+v", decoded)
+	}
+	if err := s.validate(rq, ruleConfigurations, prepared); err != nil {
+		t.Fatalf("validate failed on valid 1:N rule configuration: %v", err)
+	}
+}

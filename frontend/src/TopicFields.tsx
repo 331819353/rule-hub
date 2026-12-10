@@ -32,7 +32,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
     <div className="topic-overview-fields">
       <div className="field-grid">
         <TextInput label={isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
-          pattern="[a-zA-Z0-9_-]+" autoComplete="off"
+          pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
           placeholder={isNew ? '留空自动生成，如 appliance_ops_monthly' : undefined}
           hint={isNew ? '将作为对外结论接口 URL 中的主题标识（/api/v1/topics/{编码}/conclusions），创建后不可更改。' : undefined}
           onChange={event => setCode(event.target.value)} />
@@ -238,7 +238,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
               <TextInput label="章节展示标题" value={textValue(section.title)} readOnly={readOnly} maxLength={120}
                 placeholder={textValue(unit?.config?.name) || textValue(section.sceneCode)}
                 onChange={event => updateSection(index, { title: event.target.value })} />
-              <TextInput label="章节编码（sectionCode）" value={code} readOnly={readOnly} required pattern="[A-Za-z0-9_-]+"
+              <TextInput label="章节编码（sectionCode）" value={code} readOnly={readOnly} required pattern="[A-Za-z0-9_\-]+"
                 aria-invalid={codeInvalid || undefined}
                 hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '外部接口按 sectionCode 指定单章节查询时使用。'}
                 onChange={event => updateSection(index, { sectionCode: event.target.value })} />

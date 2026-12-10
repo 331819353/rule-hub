@@ -97,17 +97,6 @@ func (s *Server) listSourceDatasets(rq *request, registration sourceRegistration
 	}
 	search := strings.TrimSpace(rq.r.URL.Query().Get("q"))
 	lowerSearch := strings.ToLower(search)
-	if registration.managed() {
-		dataset, ok := s.dataset(registration.DatasetID)
-		if !ok {
-			return listing([]body{}), http.StatusOK, nil
-		}
-		table := tableForSource(registration, dataset).Table
-		if lowerSearch != "" && !strings.Contains(strings.ToLower(table.Name+" "+table.ID), lowerSearch) {
-			return listing([]body{}), http.StatusOK, nil
-		}
-		return listing([]body{s.datasetItemView(rq, registration, settings, table, "public", table.ID, nil)}), http.StatusOK, nil
-	}
 	if settings.API != nil {
 		if settings.API.AuthType != "haier_iam" && !s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
 			s.autoRegisterAfterTest(rq, registration.ID)
@@ -205,14 +194,6 @@ func (s *Server) ensureSourceDatasets(rq *request, registration sourceRegistrati
 		if err := rq.decode(&input); err != nil {
 			return nil, 0, err
 		}
-	}
-	if registration.managed() {
-		dataset, ok := s.dataset(registration.DatasetID)
-		if !ok {
-			return listing([]body{}), http.StatusOK, nil
-		}
-		table := tableForSource(registration, dataset).Table
-		return listing([]body{s.datasetItemView(rq, registration, settings, table, "public", table.ID, nil)}), http.StatusOK, nil
 	}
 	if settings.API != nil {
 		s.syncAPISourceDataset(rq, registration.ID, input.Refresh)
