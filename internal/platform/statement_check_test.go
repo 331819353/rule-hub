@@ -764,6 +764,75 @@ func TestObjectAggregatesOnlyInStatements(t *testing.T) {
 	}
 }
 
+func TestStatementMedianNthLastAndTimeComparison(t *testing.T) {
+	resolve := func(n string) (string, bool) { return n, true }
+	// Rows out of period order: nth_last orders by P, so the latest period
+	// is 2026-11 (rate 87) and the streak 95 > 93 > 90 > 87 holds.
+	rows := []body{
+		{"P": "2026-10", "R": json.Number("90")}, {"P": "2026-08", "R": json.Number("95")},
+		{"P": "2026-11", "R": json.Number("87")}, {"P": "2026-09", "R": json.Number("93")},
+	}
+	streak := "nth_last(1, {P}, {R}) < nth_last(2, {P}, {R}) and nth_last(2, {P}, {R}) < nth_last(3, {P}, {R}) and nth_last(3, {P}, {R}) < nth_last(4, {P}, {R})"
+	node, _, err := compileStatementExpr(streak, resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mcpExprHolds(node.eval(groupedRow(rows))) {
+		t.Fatal("streak should hold")
+	}
+	rows[3]["R"] = json.Number("89") // 2026-09 below 2026-10: broken
+	if mcpExprHolds(node.eval(groupedRow(rows))) {
+		t.Fatal("broken streak must not hold")
+	}
+	// Beyond the rows: null, so the condition does not hold.
+	if far, _, _ := compileStatementExpr("nth_last(5, {P}, {R}) > 0", resolve); mcpExprHolds(far.eval(groupedRow(rows))) {
+		t.Fatal("nth_last past the first row must be null")
+	}
+	for _, bad := range []string{"nth_last(0, {P}, {R})", "nth_last({P}, {R})", "nth_last(1, 2, {R})"} {
+		if _, _, err := compileStatementExpr(bad, resolve); err == nil {
+			t.Fatalf("%s must be rejected", bad)
+		}
+	}
+	// Median: odd and even counts, nulls skipped.
+	med, _, _ := compileStatementExpr("median({R})", resolve)
+	if v, ok := med.eval(groupedRow([]body{{"R": 3}, {"R": 1}, {"R": nil}, {"R": 2}})); !ok || v.RatString() != "2" {
+		t.Fatalf("median odd = %v", v)
+	}
+	if v, ok := med.eval(groupedRow([]body{{"R": 4}, {"R": 1}, {"R": 2}, {"R": 3}})); !ok || v.RatString() != "5/2" {
+		t.Fatalf("median even = %v", v)
+	}
+	// Two timestamp fields compare by instant; count on-time rows.
+	ontime, _, _ := compileStatementExpr("sum({D} <= {PR})", resolve)
+	orders := []body{
+		{"D": "2026-11-03 08:00:00", "PR": "2026-11-03 09:00:00"}, {"D": "2026-11-04 10:00:00", "PR": "2026-11-03 09:00:00"},
+		{"D": "2026-11-05 09:00:00", "PR": "2026-11-05 09:00:00"}, {"D": nil, "PR": "2026-11-05 09:00:00"},
+	}
+	if v, ok := ontime.eval(groupedRow(orders)); !ok || v.RatString() != "2" {
+		t.Fatalf("on-time count = %v %v", v, ok)
+	}
+	// Dataset-wide aggregates: a hub's median against the network median.
+	hubs := []body{{"H": "北", "X": 3}, {"H": "北", "X": 3.2}, {"H": "南", "X": 2}, {"H": "南", "X": 2.2}, {"H": "西", "X": 2.4}}
+	high, _, err := compileStatementExpr("median({X}) > 1.2 * all_median({X})", resolve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	north := withAllRows(groupedRow(hubs[:2]), hubs) // 3.1 > 1.2 * 2.4
+	south := withAllRows(groupedRow(hubs[2:4]), hubs)
+	if !mcpExprHolds(high.eval(north)) || mcpExprHolds(high.eval(south)) {
+		t.Fatal("all_median comparison wrong")
+	}
+	if c, _, _ := compileStatementExpr("all_count()", resolve); func() bool { v, ok := c.eval(north); return !ok || v.RatString() != "5" }() {
+		t.Fatal("all_count wrong")
+	}
+	// Without the dataset the value is unknown, never the object's own.
+	if _, ok := high.eval(groupedRow(hubs[:2])); ok {
+		t.Fatal("all_median without dataset rows must be null")
+	}
+	if hubs[0][mcpAllRowsKey] != nil {
+		t.Fatal("withAllRows must not modify source rows")
+	}
+}
+
 func TestStatementReferencesAnotherDataset(t *testing.T) {
 	// Sales are per category row in d1, targets per store in d2: a store's
 	// completion compares its total sales with its own target, found by the
@@ -868,5 +937,27 @@ func TestForeignRefToOwnDatasetBecomesPlainField(t *testing.T) {
 	}
 	if got := h.mapForeignRefs("{ds_profit:YLSJ}", "d1"); got != "{d2:YLSJ}" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestStatementAbsentCheckStopsAtTheObjectsSentence(t *testing.T) {
+	// 钣金线 met its plan; the next sentence of the same line talks about
+	// other lines without naming them and must not count against it — but a
+	// second sentence that names 钣金线 again still does.
+	sc, cards := lineScope("{LINENAME}")
+	report := func(items ...string) *topicConclusionReport {
+		return &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "产线", Layout: "bullets", Items: items}}}
+	}
+	_, failures, _ := checkConclusionStatements(cards, sc, report(
+		"总装一线产量达成率97.20%。", "总装二线产量达成率92.50%，产量未达成。",
+		"钣金线产量达成率101.00%，表现最好。产量未达成的产线集中在总装车间。"))
+	if len(failures) > 0 {
+		t.Fatalf("failures=%+v", failures)
+	}
+	_, failures, _ = checkConclusionStatements(cards, sc, report(
+		"总装一线产量达成率97.20%。", "总装二线产量达成率92.50%，产量未达成。",
+		"钣金线产量达成率101.00%。钣金线产量未达成。"))
+	if len(failures) != 1 {
+		t.Fatalf("failures=%+v", failures)
 	}
 }

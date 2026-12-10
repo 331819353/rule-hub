@@ -155,6 +155,7 @@ func (a *StatementAssertion) Normalize() {
 		for j := range a.Objects[i].Conditions {
 			c := &a.Objects[i].Conditions[j]
 			c.Field, c.Op = strings.TrimSpace(c.Field), strings.ToLower(strings.TrimSpace(c.Op))
+			c.Value = NormalizeConditionValue(c.Value)
 		}
 	}
 }

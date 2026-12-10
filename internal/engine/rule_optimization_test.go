@@ -129,3 +129,20 @@ func TestOptimizationKeepsAnInferredScopeThatOnlyNarrows(t *testing.T) {
 		t.Fatal("an exclusion-only card must not switch to a dataset outside its source")
 	}
 }
+
+func TestNormalizeConditionValueTurnsPlaceholderObjectsIntoText(t *testing.T) {
+	// A model may write {"param": "month"}; the checks substitute the text
+	// form, and an object left as is matches no row.
+	result := RuleOptimization{LogicCards: []RuleCard{{Title: "t", Assertions: []RuleAssertion{{Kind: AssertionCovers, Description: "d",
+		Conditions: []AssertionCondition{{Field: "PERIOD", Op: "eq", Value: map[string]any{"param": "month"}},
+			{Field: "BU", Op: "in", Value: []any{map[string]any{"ctx": "产业"}, "X"}}}}}}}}
+	result.DropInvalidAssertions()
+	conds := result.LogicCards[0].Assertions[0].Conditions
+	if conds[0].Value != "{param:month}" || conds[1].Value.([]any)[0] != "{ctx:产业}" || conds[1].Value.([]any)[1] != "X" {
+		t.Fatalf("conditions = %#v", conds)
+	}
+	other := map[string]any{"a": 1, "b": 2}
+	if got := NormalizeConditionValue(other); len(got.(map[string]any)) != 2 {
+		t.Fatal("unrelated objects must stay")
+	}
+}

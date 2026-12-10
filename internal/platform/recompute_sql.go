@@ -180,9 +180,7 @@ func recomputeSQLValue(v any, numeric bool) any {
 		if !ok {
 			return nil
 		}
-		if r.IsInt() && r.Num().IsInt64() {
-			return r.Num().Int64()
-		}
+		// Always a float, so arithmetic is never integer arithmetic.
 		f, _ := r.Float64()
 		return f
 	}
@@ -219,7 +217,11 @@ func loadRecomputeTable(ctx context.Context, db *sql.DB, in conclusionDatasetInp
 		numeric[i] = recomputeNumericColumn(in.Rows, c[0])
 		typ := "TEXT"
 		if numeric[i] {
-			typ = "NUMERIC"
+			// REAL, not NUMERIC: with NUMERIC affinity SQLite stores whole
+			// numbers as integers and 60 / 24 is 2 (integer division), so
+			// every ratio of integer-valued columns (运费/重量 where both
+			// happen to be whole, 准时单量/发运单量) would come out wrong.
+			typ = "REAL"
 		}
 		table.Columns = append(table.Columns, recomputeColumn{Column: c[0], Label: c[1], Type: typ})
 		defs = append(defs, quoteSQLIdent(c[0])+" "+typ)

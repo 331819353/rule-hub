@@ -46,8 +46,23 @@ func TestRecomputeDBLoadsDatasetsAndQueries(t *testing.T) {
 		types[c.Column] = c.Type
 	}
 	// Amounts are numeric; codes with leading zeros stay text.
-	if types["金额"] != "NUMERIC" || types["门店编码"] != "TEXT" || types["渠道"] != "TEXT" {
+	if types["金额"] != "REAL" || types["门店编码"] != "TEXT" || types["渠道"] != "TEXT" {
 		t.Fatalf("column types = %v", types)
+	}
+	// Whole-number cells divide exactly as decimals: 60 / 24 is 2.5, not
+	// SQLite's integer 2 (the freight-per-kg median a recompute got wrong).
+	ratio := conclusionDatasetInput{ID: "d2", Name: "运费", Columns: []engine.Column{{Field: "F", Type: "decimal"}, {Field: "W", Type: "decimal"}},
+		Rows: []body{{"F": json.Number("60"), "W": json.Number("24")}, {"F": json.Number("71.3"), "W": json.Number("31")}}}
+	db2, err := openRecomputeDB(ctx, []conclusionDatasetInput{ratio})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.close()
+	if v, err := db2.scalar(ctx, `SELECT "F" / "W" FROM d2 WHERE _row = 1`, ""); err != nil || v.FloatString(2) != "2.50" {
+		t.Fatalf("60/24 = %v, %v", v, err)
+	}
+	if v, err := db2.scalar(ctx, `SELECT SUM("F") FROM d2`, ""); err != nil || v.FloatString(2) != "131.30" {
+		t.Fatalf("sum = %v, %v", v, err)
 	}
 	res, err := db.query(ctx, `SELECT "渠道", SUM("金额") AS total, MIN("门店编码") AS code FROM d1 GROUP BY "渠道" ORDER BY total DESC`, 10)
 	if err != nil {
@@ -604,7 +619,7 @@ func TestRecomputeKeepsPartialResultsWhenRunEnds(t *testing.T) {
 	}
 	// A later check retries only the claim the first run did not reach and
 	// reuses the recorded one.
-	again := h.checkRecompute(context.Background(), h.acceptedReport(), nil)
+	again := h.checkRecompute(context.Background(), h.acceptedReport(), nil, false)
 	if runs != 2 || again.Matched != 2 || again.Status != recomputePassed {
 		t.Fatalf("runs=%d second report = %+v", runs, again)
 	}

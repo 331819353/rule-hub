@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -109,5 +110,19 @@ func TestRuleCoverageCountsApplicableRowsUsed(t *testing.T) {
 	s := report.Coverage
 	if s == nil || s.Rules != 1 || s.Implemented != 1 || s.Assertions != 1 || s.Passed != 1 || s.ApplicableRows != 3 || s.CoveredRows != 2 {
 		t.Fatalf("summary %+v", s)
+	}
+}
+
+func TestScaledCloseAllowsStorageRounding(t *testing.T) {
+	// avg(1.0833, 2.0833, 0.4167) is stored as 1.194433; the scaled run
+	// stores avg(7.5831, 14.5831, 2.9169) = 8.361033.
+	a, _ := new(big.Rat).SetString("1.194433")
+	b, _ := new(big.Rat).SetString("8.361033")
+	if !scaledClose(a, big.NewRat(7, 1), b) {
+		t.Fatal("rounding of stored averages must not count as non-linear")
+	}
+	c, _ := new(big.Rat).SetString("8.3611")
+	if scaledClose(a, big.NewRat(7, 1), c) {
+		t.Fatal("a real difference must still be caught")
 	}
 }

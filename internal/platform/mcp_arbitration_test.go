@@ -211,3 +211,28 @@ func TestRecomputeFollowsArbitrationRulingsForRemainingFigures(t *testing.T) {
 		t.Fatalf("report = %+v", rep)
 	}
 }
+
+func TestFinalSubmissionArbitratesUndisputedMismatches(t *testing.T) {
+	// The recompute misreads the rule; the agent's last submission keeps its
+	// figure without a dispute. Instead of standing as an unexamined
+	// mismatch, it is arbitrated — and upheld here.
+	runs := 0
+	var seen []recomputeClaim
+	var tasks []*arbitrationTask
+	h := recomputeGateHandler(t, recomputeEnforce, fakeRecomputeAgent(t, &runs, &seen))
+	h.arbitrationRun = fakeArbiter(t, verdictConclusion, &tasks)
+	args := body{
+		"title":                   "渠道销售结论",
+		"sections":                []body{{"heading": "概况", "layout": "bullets", "items": []string{"线上销售额 180 元，占比 37.0%"}}},
+		"references":              []body{{"dataset": "d1", "row": 1}},
+		"platformFinalSubmission": true,
+	}
+	raw, _ := json.Marshal(args)
+	if res := h.call(context.Background(), "submit_unit_conclusion", raw); res.IsError {
+		t.Fatalf("final submission rejected: %+v", res.StructuredContent)
+	}
+	rep := h.acceptedReport().Recompute
+	if len(tasks) != 1 || rep.Upheld == 0 || rep.Arbitrations != 1 || !strings.Contains(tasks[0].Cases[0].ConclusionReason, "未对该差异提出说明") {
+		t.Fatalf("tasks=%d report=%+v", len(tasks), rep)
+	}
+}

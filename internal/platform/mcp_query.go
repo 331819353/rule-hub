@@ -260,7 +260,7 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, a
 			op = "count_distinct"
 		}
 		switch op {
-		case "count", "sum", "avg", "min", "max", "count_distinct":
+		case "count", "sum", "avg", "min", "max", "count_distinct", "median":
 		default:
 			return nil, fmt.Errorf("unsupported metric op %q (allowed: count, sum, avg, min, max, count_distinct)", m.Op)
 		}
@@ -462,6 +462,20 @@ func computeMCPMetric(rows []indexedRow, op, field string) (any, error) {
 		}
 		avg := new(big.Rat).Quo(total, big.NewRat(int64(count), 1))
 		return formatRatValue(avg), nil
+	case "median":
+		// The middle value of the non-null numbers; the mean of the two
+		// middle values when their count is even.
+		var vals []*big.Rat
+		for _, r := range rows {
+			if rat, ok := parseMCPRat(r.data[field]); ok {
+				vals = append(vals, rat)
+			}
+		}
+		m, ok := medianRat(vals)
+		if !ok {
+			return nil, nil
+		}
+		return formatRatValue(m), nil
 	case "min", "max":
 		var best any
 		hasBest := false
@@ -736,4 +750,19 @@ func deterministicSampleRows(rows []indexedRow, n int) []indexedRow {
 		out = append(out, rows[idx])
 	}
 	return out
+}
+
+// medianRat returns the median of vals (the mean of the two middle values
+// for an even count); false when vals is empty. vals is sorted in place.
+func medianRat(vals []*big.Rat) (*big.Rat, bool) {
+	if len(vals) == 0 {
+		return nil, false
+	}
+	slices.SortFunc(vals, func(a, b *big.Rat) int { return a.Cmp(b) })
+	mid := len(vals) / 2
+	if len(vals)%2 == 1 {
+		return new(big.Rat).Set(vals[mid]), true
+	}
+	sum := new(big.Rat).Add(vals[mid-1], vals[mid])
+	return sum.Quo(sum, big.NewRat(2, 1)), true
 }

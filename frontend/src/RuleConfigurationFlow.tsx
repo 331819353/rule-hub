@@ -31,11 +31,18 @@ type Optimization = {
   statementContext?: { name: string; description: string }[]
   /** How each card's row assertions were admitted (independent author, boundary data, mutation testing). */
   assertionQualification?: AssertionQualification[]
+  /** How each card's statement assertions were admitted (independent branch reading, sampled data, wrong-branch mutants). */
+  statementQualification?: StatementQualification[]
 }
 type AssertionQualification = {
   card: string; cardTitle?: string; datasetId: string; source: string; status: string
   rounds: number; boundaryRows: number; mutants: number; killed: number; equivalent?: number
   survivors?: string[]; disagreements?: string[]; note?: string
+}
+type StatementQualification = {
+  card: string; cardTitle?: string; status: string; rounds: number; revised?: boolean
+  sampleRows: number; branches: number; mutants: number; killed: number
+  gaps?: string[]; survivors?: string[]; disagreements?: string[]; note?: string
 }
 
 const qualificationLabels: Record<string, { text: string; tone: string }> = {
@@ -44,6 +51,36 @@ const qualificationLabels: Record<string, { text: string; tone: string }> = {
   disputed: { text: '理解分歧', tone: 'critical' },
   invalid: { text: '自相矛盾', tone: 'critical' },
   unavailable: { text: '未独立复核', tone: 'warning' },
+}
+
+/**
+ * Lists how each rule's statement assertions were admitted: the branch logic
+ * read independently from the rule text and compared on sampled data, groups
+ * that leave cases undecided, and wrong-branch wordings the checks would miss.
+ */
+function StatementQualifications({ items }: { items?: StatementQualification[] }) {
+  if (!items?.length) return null
+  const qualified = items.filter(item => item.status === 'qualified').length
+  return <details className="rule-flow-disclosure">
+    <summary>表述断言入库复核（{qualified}/{items.length} 合格）</summary>
+    <div className="rule-disclosure-content">
+      <p className="muted">独立阅读者仅依据规则原文梳理分支判定逻辑，平台在围绕各阈值抽样生成的数据上与表述断言逐行比较，检查分组是否覆盖全部情况、写错分支能否被发现；有问题时自动修订，修订版问题更少且保留全部对象时才采用。</p>
+      <ol className="rule-assertion-list">{items.map((item, i) => {
+        const label = qualificationLabels[item.status] ?? { text: item.status, tone: 'info' }
+        return <li key={i}>
+          <strong>{item.card} · {item.cardTitle}</strong>
+          {' '}<span className={`badge verify-${label.tone}`}>{label.text}</span>
+          <small className="muted"> 抽样 {item.sampleRows} 行 · {item.branches} 个分支 · 识别错分支 {item.killed}/{item.mutants}{item.rounds ? ` · 修订 ${item.rounds} 次${item.revised ? '（已采用）' : '（未采用）'}` : ''}</small>
+          {(!!item.gaps?.length || !!item.survivors?.length || !!item.disagreements?.length || item.note) && <ul className="rule-flow-notes">
+            {item.disagreements?.map((s, j) => <li key={`d${j}`}>{s}</li>)}
+            {item.gaps?.map((s, j) => <li key={`g${j}`}>{s}</li>)}
+            {item.survivors?.map((s, j) => <li key={`s${j}`}>未识别：{s}</li>)}
+            {item.note && <li>{item.note}</li>}
+          </ul>}
+        </li>
+      })}</ol>
+    </div>
+  </details>
 }
 
 /**
@@ -489,6 +526,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           </details>}
           <RuleAssertions cards={optimization.logicCards} datasetNames={datasetNames} />
           <AssertionQualifications items={optimization.assertionQualification} datasetNames={datasetNames} />
+          <StatementQualifications items={optimization.statementQualification} />
           <RuleStatements cards={optimization.logicCards} context={optimization.statementContext} datasetNames={datasetNames} />
           {!!optimization.validationNotes?.length && <details className="rule-flow-disclosure">
             <summary>校验意见（{optimization.validationNotes.length}）</summary>

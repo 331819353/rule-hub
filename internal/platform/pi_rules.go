@@ -690,7 +690,16 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		if s.rulePolisher != nil {
 			author = s.rulePolisher
 		}
-		qualifyRuleAssertions(ctx, &result, fields, author, activity)
+		params, _ := input["parameters"].([]body)
+		qualifyRuleAssertions(ctx, &result, fields, params, author, activity)
+		// The same admission for statement assertions: independent branch
+		// logic, sampled comparison, gaps, wrong-branch mutants and
+		// revisions (statement_qualification.go).
+		var reader statementReader
+		if s.rulePolisher != nil {
+			reader = s.rulePolisher
+		}
+		qualifyRuleStatements(ctx, &result, fields, params, reader, activity)
 		result.DraftFingerprint = draftFingerprint
 		if !refresh {
 			cache.write(rq, result)

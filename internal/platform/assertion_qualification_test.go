@@ -17,7 +17,7 @@ type scriptedAuthor struct {
 	err      error
 }
 
-func (a *scriptedAuthor) author(_ context.Context, cards []qualifyCard, _ map[string]optimizationDataset, feedback map[string][]string, _ map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error) {
+func (a *scriptedAuthor) author(_ context.Context, cards []qualifyCard, _ map[string]optimizationDataset, _ []body, feedback map[string][]string, _ map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error) {
 	if a.err != nil {
 		return nil, a.err
 	}
@@ -59,7 +59,7 @@ func orderResult(polisher []engine.RuleAssertion) *engine.RuleOptimization {
 func TestQualificationAdmitsAgreeingStrongReading(t *testing.T) {
 	result := orderResult(bigOrders("gt", true))
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": bigOrders("gt", true)}}}
-	qualifyRuleAssertions(context.Background(), result, orderFields(), author, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, author, nil)
 	q := result.AssertionQualification
 	if len(q) != 1 || q[0].Status != engine.QualificationQualified || q[0].Source != "independent" || q[0].Rounds != 1 {
 		t.Fatalf("qualification %+v", q)
@@ -82,7 +82,7 @@ func TestQualificationRewritesBoundaryMisreading(t *testing.T) {
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{
 		{"L1": bigOrders("gte", true)}, {"L1": bigOrders("gt", true)},
 	}}
-	qualifyRuleAssertions(context.Background(), result, orderFields(), author, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, author, nil)
 	if author.calls != 2 {
 		t.Fatalf("calls = %d", author.calls)
 	}
@@ -99,7 +99,7 @@ func TestQualificationRewritesBoundaryMisreading(t *testing.T) {
 func TestQualificationDropsPersistentDispute(t *testing.T) {
 	result := orderResult(bigOrders("gt", true))
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": bigOrders("gte", true)}}}
-	qualifyRuleAssertions(context.Background(), result, orderFields(), author, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, author, nil)
 	q := result.AssertionQualification[0]
 	if author.calls != qualifyMaxRounds || q.Status != engine.QualificationDisputed || len(q.Disagreements) == 0 {
 		t.Fatalf("calls %d qualification %+v", author.calls, q)
@@ -117,7 +117,7 @@ func TestQualificationReportsWeakAssertions(t *testing.T) {
 	weak := bigOrders("gt", false)
 	result := orderResult(weak)
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": weak}}}
-	qualifyRuleAssertions(context.Background(), result, orderFields(), author, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, author, nil)
 	q := result.AssertionQualification[0]
 	if q.Status != engine.QualificationWeak || len(q.Survivors) == 0 || author.calls != 2 {
 		t.Fatalf("calls %d qualification %+v", author.calls, q)
@@ -133,7 +133,7 @@ func TestQualificationReportsWeakAssertions(t *testing.T) {
 
 func TestQualificationWithoutAuthorTestsPolisherAssertions(t *testing.T) {
 	result := orderResult(bigOrders("gt", true))
-	qualifyRuleAssertions(context.Background(), result, orderFields(), &scriptedAuthor{err: errors.New("down")}, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, &scriptedAuthor{err: errors.New("down")}, nil)
 	q := result.AssertionQualification[0]
 	if q.Status != engine.QualificationUnavailable || q.Source != "polisher" || q.Killed == 0 || len(result.LogicCards[0].Assertions) != 3 {
 		t.Fatalf("qualification %+v", q)
@@ -164,7 +164,7 @@ func TestQualificationIgnoresGuardsOnlyOneReadingAdds(t *testing.T) {
 		Conditions: []engine.AssertionCondition{{Field: "AMOUNT", Op: "gte", Value: 0.0}}})
 	result := orderResult(bigOrders("gt", true))
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": guarded}}}
-	qualifyRuleAssertions(context.Background(), result, orderFields(), author, nil)
+	qualifyRuleAssertions(context.Background(), result, orderFields(), nil, author, nil)
 	q := result.AssertionQualification[0]
 	if q.Status != engine.QualificationQualified || author.calls != 1 || !strings.Contains(q.Note, "CHANNEL 不为空") {
 		t.Fatalf("calls %d qualification %+v", author.calls, q)
@@ -193,7 +193,7 @@ func TestQualificationRewritesGuessedFlagValue(t *testing.T) {
 	}
 	result := orderResult(flag("Y"))
 	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": flag("是")}, {"L1": flag("Y")}}}
-	qualifyRuleAssertions(context.Background(), result, fields, author, nil)
+	qualifyRuleAssertions(context.Background(), result, fields, nil, author, nil)
 	if author.calls != 2 || !strings.Contains(strings.Join(author.feedback[1]["L1"], ""), "已知取值：Y、N") {
 		t.Fatalf("calls %d feedback %v", author.calls, author.feedback)
 	}

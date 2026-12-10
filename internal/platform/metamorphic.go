@@ -209,6 +209,23 @@ func linearPipeline(steps []mcpProcessStep) bool {
 	return true
 }
 
+// scaledClose reports whether b is a times k up to the storage rounding of
+// processed values (formatRatValue keeps 6 decimals): a carries up to half a
+// millionth of error, multiplied by k, and b its own half millionth. Without
+// this an average like 3.5833 / 3 = 1.194433 (stored) would fail: times 7 is
+// 8.361031, the scaled run stores 8.361033.
+func scaledClose(a, k, b *big.Rat) bool {
+	want := new(big.Rat).Mul(a, k)
+	if ratClose(want, b) {
+		return true
+	}
+	diff := new(big.Rat).Sub(want, b)
+	diff.Abs(diff)
+	limit := new(big.Rat).Add(k, big.NewRat(1, 1))
+	limit.Mul(limit, big.NewRat(1, 2_000_000))
+	return diff.Cmp(limit) <= 0
+}
+
 // scalingFinding re-runs with every numeric input times metamorphicScale and
 // checks each output column scales by it or stays unchanged throughout.
 func scalingFinding(input conclusionDatasetInput, p *processedDataset, rerun func([]body) (*processedDataset, error)) (metamorphicFinding, bool) {
@@ -244,7 +261,7 @@ func scalingFinding(input conclusionDatasetInput, p *processedDataset, rerun fun
 				}
 				continue
 			}
-			if !ratClose(new(big.Rat).Mul(a, k), b) {
+			if !scaledClose(a, k, b) {
 				scaled = false
 			}
 			if !ratClose(a, b) {

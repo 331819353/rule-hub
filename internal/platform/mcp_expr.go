@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -163,12 +165,15 @@ type mcpExprCompare struct {
 
 func (n mcpExprCompare) eval(row body) (*big.Rat, bool) {
 	l, ok := n.left.eval(row)
-	if !ok {
-		return nil, false
-	}
-	r, ok := n.right.eval(row)
-	if !ok {
-		return nil, false
+	r, ok2 := n.right.eval(row)
+	if !ok || !ok2 {
+		// Two timestamp fields (妥投时间 <= 承诺时间) compare by instant.
+		var lt, rt bool
+		l, lt = timeOperand(n.left, row)
+		r, rt = timeOperand(n.right, row)
+		if !lt || !rt {
+			return nil, false
+		}
 	}
 	c := l.Cmp(r)
 	switch n.op {
@@ -381,6 +386,19 @@ func mcpExprTime(v any) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Time{}, false
+}
+
+// timeOperand reads a field holding a timestamp as Unix seconds.
+func timeOperand(n mcpExprNode, row body) (*big.Rat, bool) {
+	f, ok := n.(mcpExprField)
+	if !ok {
+		return nil, false
+	}
+	t, ok := mcpExprTime(row[f.field])
+	if !ok {
+		return nil, false
+	}
+	return new(big.Rat).SetInt64(t.Unix()), true
 }
 
 // compileMCPExpr parses a derive expression, resolving every {field} against
@@ -791,7 +809,31 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 const mcpGroupRowsKey = "\x00rows"
 
 // mcpAggregateNames are the object aggregates of statement expressions.
-var mcpAggregateNames = map[string]bool{"sum": true, "avg": true, "count": true, "min_of": true, "max_of": true, "sum_once": true}
+// median is the middle value; nth_last(k, {排序字段}, x) is x on the k-th
+// last of the object's rows ordered by that field (1 = the latest), which
+// expresses "the last N periods" rules (连续 3 个月下降) when the object's
+// conditions keep the periods up to the requested one.
+var mcpAggregateNames = map[string]bool{"sum": true, "avg": true, "count": true, "min_of": true, "max_of": true, "sum_once": true, "median": true, "nth_last": true,
+	"all_sum": true, "all_avg": true, "all_count": true, "all_median": true, "all_min": true, "all_max": true}
+
+// mcpAllRowsKey carries every row of the statement's dataset (as fetched for
+// the request) for the dataset-wide aggregates all_sum … all_max, which
+// compare an object with the whole (高于全网中位数, 低于全院平均).
+const mcpAllRowsKey = "\x00all"
+
+// allAggregateBase maps a dataset-wide aggregate to its per-object form.
+var allAggregateBase = map[string]string{"all_sum": "sum", "all_avg": "avg", "all_count": "count", "all_median": "median", "all_min": "min_of", "all_max": "max_of"}
+
+// withAllRows returns row carrying the dataset's rows for the all_*
+// aggregates; row itself (possibly a source row) is not modified.
+func withAllRows(row body, all []body) body {
+	out := make(body, len(row)+1)
+	for k, v := range row {
+		out[k] = v
+	}
+	out[mcpAllRowsKey] = all
+	return out
+}
 
 // groupedRow returns the row a multi-row object is evaluated on: its first
 // row (fields outside aggregates read it) carrying all rows for aggregates.
@@ -823,15 +865,43 @@ func mcpGroupRows(row body) []body {
 // such as a store's floor area repeated on each of its category rows).
 type mcpExprAggregate struct {
 	name  string
-	key   string // sum_once: the field whose distinct values count once
+	key   string // sum_once: the field whose distinct values count once; nth_last: the ordering field
 	inner mcpExprNode
+	k     int // nth_last: position from the end, 1 = last
 }
 
 // eval computes the aggregate over the rows of row's object.
 func (n mcpExprAggregate) eval(row body) (*big.Rat, bool) {
+	if base, ok := allAggregateBase[n.name]; ok {
+		all, ok := row[mcpAllRowsKey].([]body)
+		if !ok || len(all) == 0 {
+			// Not evaluated against a dataset: unknown, not a guess.
+			return nil, false
+		}
+		inner := n
+		inner.name = base
+		return inner.eval(groupedRow(all))
+	}
 	rows := mcpGroupRows(row)
 	if n.name == "count" {
 		return new(big.Rat).SetInt64(int64(len(rows))), true
+	}
+	if n.name == "nth_last" {
+		ordered := slices.Clone(rows)
+		slices.SortStableFunc(ordered, func(a, b body) int { return compareMCPValues(a[n.key], b[n.key]) })
+		if n.k > len(ordered) {
+			return nil, false
+		}
+		return n.inner.eval(ordered[len(ordered)-n.k])
+	}
+	if n.name == "median" {
+		var vals []*big.Rat
+		for _, r := range rows {
+			if v, ok := n.inner.eval(r); ok {
+				vals = append(vals, v)
+			}
+		}
+		return medianRat(vals)
 	}
 	var acc *big.Rat
 	count := 0
@@ -885,12 +955,37 @@ func (p *mcpExprParser) parseAggregate(name string) (mcpExprNode, error) {
 	p.inAggregate = true
 	defer func() { p.inAggregate = false }()
 	n := mcpExprAggregate{name: name}
-	if name == "count" {
+	if name == "count" || name == "all_count" {
 		if p.peek() != ')' {
-			return nil, fmt.Errorf("count() takes no arguments")
+			return nil, fmt.Errorf("%s() takes no arguments", name)
 		}
 		p.pos++
 		return n, nil
+	}
+	if name == "nth_last" {
+		// nth_last(k, {排序字段}, 值): k is a positive integer literal.
+		start := p.pos
+		for p.pos < len(p.src) && unicode.IsDigit(p.src[p.pos]) {
+			p.pos++
+		}
+		k, err := strconv.Atoi(strings.TrimSpace(string(p.src[start:p.pos])))
+		p.skipSpace()
+		if err != nil || k < 1 || p.peek() != ',' {
+			return nil, fmt.Errorf("nth_last 的第一个参数须为正整数（1 表示最后一行），如 nth_last(2, {期间}, {准时率})")
+		}
+		p.pos++
+		if p.peek() != '{' {
+			return nil, fmt.Errorf("nth_last 的第二个参数须为排序字段，如 nth_last(2, {期间}, {准时率})")
+		}
+		key, err := p.parseFieldRef()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek() != ',' {
+			return nil, fmt.Errorf("nth_last takes a position, an ordering field and a value")
+		}
+		p.pos++
+		n.key, n.k = key, k
 	}
 	if name == "sum_once" {
 		if p.peek() != '{' {

@@ -611,7 +611,7 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 	var scale *big.Rat
 	switch op {
 	case "count":
-	case "sum", "avg", "min", "max":
+	case "sum", "avg", "min", "max", "median":
 		f, ok := resolveDatasetColumn(columns, sample, m.Field)
 		if !ok {
 			return nil, nil, nil, fmt.Errorf("unknown metric field %q", m.Field)
@@ -622,7 +622,7 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 			return nil, nil, nil, err
 		}
 	default:
-		return nil, nil, nil, fmt.Errorf("unsupported pivot metric op %q (allowed: count, sum, avg, min, max, ratio_of_sums)", m.Op)
+		return nil, nil, nil, fmt.Errorf("unsupported pivot metric op %q (allowed: count, sum, avg, min, max, median, ratio_of_sums)", m.Op)
 	}
 	type bucket struct {
 		keys   []any

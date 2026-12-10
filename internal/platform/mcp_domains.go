@@ -180,7 +180,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 										"type": "object",
 										"properties": body{
 											"alias":       body{"type": "string"},
-											"op":          body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "count_distinct", "ratio_of_sums"}},
+											"op":          body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "median", "count_distinct", "ratio_of_sums"}, "description": "median 为中位数（偶数个取中间两个的平均）"},
 											"field":       body{"type": "string", "description": "统计字段；ratio_of_sums 为分子字段"},
 											"denominator": body{"type": "string", "description": "ratio_of_sums：分母字段。结果 = sum(分子) / sum(分母) * scale，是分组的整体比率（不同于各行比率的平均）"},
 											"scale":       body{"type": "number", "description": "ratio_of_sums：倍数，默认 1；百分比写 100"},
@@ -234,7 +234,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 								"prefix": body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
 								"how":    body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
 								"count":  body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
-								"sql":    body{"type": "string", "description": "sql：一条只读 SELECT（DuckDB 语法），当前输入行为表 input，tables 中列出的数据集以其编号为表名（如 d2、p1）。数值列为精确小数，时间列为文本（需要时 CAST）。仅在其他步骤无法表达时使用：SQL 结果无法逐行追溯血缘，逐行断言（rows_match/rows_exclude/covers）不再执行，结论会标注为未完全验证，独立重算优先核对这些数字"},
+								"sql":    body{"type": "string", "description": "sql：一条只读 SELECT（DuckDB 语法），当前输入行为表 input，tables 中列出的数据集以其编号为表名（如 d2、p1）。数值列为精确小数，时间列为文本（需要时 CAST）。仅在其他步骤无法表达时使用（中位数用 aggregate 的 median，排名、累计、占比用 window）：SQL 结果无法逐行追溯血缘，逐行断言（rows_match/rows_exclude/covers）不再执行，结论会标注为未完全验证，独立重算优先核对这些数字"},
 								"tables": body{"type": "array", "items": body{"type": "string"}, "description": "sql：查询中要用到的其他数据集编号（d1…、p1…），最多 5 个"},
 							},
 							"required": []string{"op"},
@@ -343,7 +343,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 							"type": "object",
 							"properties": body{
 								"alias": body{"type": "string"},
-								"op":    body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "count_distinct"}},
+								"op":    body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "median", "count_distinct"}},
 								"field": body{"type": "string"},
 							},
 							"required": []string{"op"},
@@ -1330,7 +1330,10 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	// (at most recomputeGateMaxRejects times), audit only records them. It
 	// runs last, so it only spends a run on conclusions the cheaper gates
 	// already accept.
-	recomputed := h.checkRecompute(ctx, report, extra.RecomputeDisputes)
+	h.mu.Lock()
+	lastChance := final || h.recompute != nil && h.recompute.rejections >= recomputeGateMaxRejects
+	h.mu.Unlock()
+	recomputed := h.checkRecompute(ctx, report, extra.RecomputeDisputes, lastChance)
 	if recomputed != nil && recomputed.Status == recomputeMismatched && h.recomputeMode == recomputeEnforce {
 		h.mu.Lock()
 		if h.recompute.rejections < recomputeGateMaxRejects && !final {

@@ -564,11 +564,11 @@ func (sc *statementScope) sameOutcome(in conclusionDatasetInput, a engine.Statem
 			continue
 		}
 		// Each row in turn is the one fields outside aggregates read.
-		first, firstOK := node.eval(groupedRow(rows))
+		first, firstOK := node.eval(withAllRows(groupedRow(rows), in.Rows))
 		for i := 1; i < len(rows); i++ {
 			order := append([]body{rows[i]}, rows[:i]...)
 			order = append(order, rows[i+1:]...)
-			r, ok := node.eval(groupedRow(order))
+			r, ok := node.eval(withAllRows(groupedRow(order), in.Rows))
 			if ok != firstOK || ok && r.Cmp(first) != 0 {
 				return false
 			}
@@ -832,6 +832,30 @@ func (n statementNames) segments(units []*statementUnit, key string) []statement
 			out = append(out, statementSegment{unit: u, start: ms[i].start, end: end})
 			i = j - 1
 		}
+	}
+	return out
+}
+
+// sentenceBounded cuts each segment at the first sentence end (。！？!?)
+// after its object's last mention, so a following sentence that names no
+// object is not read as part of the object's statement.
+func (n statementNames) sentenceBounded(segs []statementSegment, key string) []statementSegment {
+	out := make([]statementSegment, len(segs))
+	for i, seg := range segs {
+		text := seg.unit.text
+		from := seg.start
+		for _, m := range n.mentions(seg.unit) {
+			if m.key == key && m.start >= seg.start && m.start < seg.end {
+				from = m.start
+			}
+		}
+		for p := from; p < seg.end && p < len(text); p++ {
+			if r := text[p]; r == '。' || r == '！' || r == '？' || r == '!' || r == '?' {
+				seg.end = p + 1
+				break
+			}
+		}
+		out[i] = seg
 	}
 	return out
 }
@@ -1156,7 +1180,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			record(l.card.ID, res)
 			continue
 		}
-		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: groupedRow(rows), rows: rows, dataset: l.input, holds: true}
+		t := &statementTarget{card: l.card.ID, a: l.a, obj: l.obj, name: l.name, key: l.key, row: withAllRows(groupedRow(rows), l.input.Rows), rows: rows, dataset: l.input, holds: true}
 		if l.a.When != "" {
 			node, err := sc.compileExpr(l.input, l.a.When)
 			if err != nil {
@@ -1200,7 +1224,11 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 		}
 		res := *t.result
 		if t.a.Expect == engine.StatementAbsent {
-			res = checkAbsent(res, t, names.segments(units, t.key), required[t.key])
+			// What must not be said is looked for in the object's own
+			// sentences: the next sentence of the same line may already be
+			// about other objects without naming them (「…处于达标区间。
+			// 未达标门店集中在华东」).
+			res = checkAbsent(res, t, names.sentenceBounded(names.segments(units, t.key), t.key), required[t.key])
 		} else {
 			res = checkPresent(res, t, sc, names.segments(units, t.key))
 		}
@@ -1317,7 +1345,7 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 			if err == nil && len(rows) != 1 && len(t.rows) > 0 {
 				// A per-row or multi-row object: its rows there by shared keys.
 				if linked, lerr := sc.linkedRows(t.dataset, t.rows, other, t.obj.Conditions); lerr == nil && len(linked) > 0 {
-					rows = []body{groupedRow(linked)}
+					rows = []body{withAllRows(groupedRow(linked), other.Rows)}
 				}
 			}
 			if err != nil || len(rows) != 1 {
@@ -1328,7 +1356,7 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 				res.Status, res.Detail = assertionUnchecked, "数值「"+orText(v.Label, v.Expr)+"」无法取对象行："+detail
 				return res
 			}
-			in, row = other, rows[0]
+			in, row = other, withAllRows(rows[0], other.Rows)
 		}
 		node, err := sc.compileExpr(in, v.Expr)
 		if err != nil {

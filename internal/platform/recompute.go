@@ -714,7 +714,10 @@ func (h *ruleConfigMCPHandler) recomputeBudget() time.Duration {
 // checkRecompute runs the recompute gate on a submitted conclusion: claims
 // without a cached answer are sent to a recompute run (when runs and time
 // allow), then every claim is compared. It returns nil when recompute is off.
-func (h *ruleConfigMCPHandler) checkRecompute(ctx context.Context, report *topicConclusionReport, disputes []recomputeDispute) *recomputeReport {
+// last means the analysing agent gets no further chance to answer a
+// mismatch (final submission, rejections used up, or audit mode): undisputed
+// mismatches are then arbitrated rather than left standing unexamined.
+func (h *ruleConfigMCPHandler) checkRecompute(ctx context.Context, report *topicConclusionReport, disputes []recomputeDispute, last bool) *recomputeReport {
 	if h.recomputeMode == "" || h.recomputeMode == recomputeOff {
 		return nil
 	}
@@ -790,7 +793,7 @@ func (h *ruleConfigMCPHandler) checkRecompute(ctx context.Context, report *topic
 	}
 	h.mu.Lock()
 	rep := compareRecompute(h.recomputeMode, claims, figures, st, byID)
-	cases := h.arbitrationCases(claims, rep)
+	cases := h.arbitrationCases(claims, rep, last || h.recomputeMode != recomputeEnforce)
 	h.mu.Unlock()
 	// Disputed figures go to an arbitration agent; its verdicts settle them.
 	// The report is rebuilt for its verdicts and any note on a skipped run.
@@ -920,12 +923,22 @@ func (st *recomputeState) reusable(c recomputeClaim) *recomputeAnswer {
 
 // arbitrationCases lists the disputed claims of rep not yet arbitrated with
 // their current figure. The caller holds h.mu.
-func (h *ruleConfigMCPHandler) arbitrationCases(claims []recomputeClaim, rep *recomputeReport) []arbitrationCase {
+// With last, undisputed mismatches are included (see checkRecompute).
+func (h *ruleConfigMCPHandler) arbitrationCases(claims []recomputeClaim, rep *recomputeReport, last bool) []arbitrationCase {
 	st := h.recompute
 	var cases []arbitrationCase
 	for i, res := range rep.Claims {
-		if res.Status != recomputeDisputed || i >= len(claims) {
+		// On the last chance, a mismatch the analysing agent did not dispute
+		// is arbitrated too:
+		// the recompute can misread a rule (ignore its rounding, say) as
+		// easily as the conclusion can, and only a ruling against the rule
+		// text tells which. A recompute found right keeps it mismatched.
+		undisputed := last && res.Status == recomputeMismatched && res.Verdict == ""
+		if res.Status != recomputeDisputed && !undisputed || i >= len(claims) {
 			continue
+		}
+		if undisputed {
+			res.Dispute = "结论方未对该差异提出说明，请仅依据规则原文与源数据独立判断哪个数值符合规则"
 		}
 		c := claims[i]
 		ans := st.results[c.key]

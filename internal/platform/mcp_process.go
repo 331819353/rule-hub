@@ -737,9 +737,9 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 			op = "count_distinct"
 		}
 		switch op {
-		case "count", "sum", "avg", "min", "max", "count_distinct", "ratio_of_sums":
+		case "count", "sum", "avg", "min", "max", "count_distinct", "ratio_of_sums", "median":
 		default:
-			return nil, nil, nil, fmt.Errorf("unsupported metric op %q (allowed: count, sum, avg, min, max, count_distinct, ratio_of_sums)", m.Op)
+			return nil, nil, nil, fmt.Errorf("unsupported metric op %q (allowed: count, sum, avg, min, max, median, count_distinct, ratio_of_sums)", m.Op)
 		}
 		field := ""
 		var denominator string

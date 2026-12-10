@@ -121,6 +121,9 @@ func (result *RuleOptimization) DropInvalidAssertions() int {
 		for _, a := range card.Assertions {
 			a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
 			a.Metric = strings.ToLower(strings.TrimSpace(a.Metric))
+			for j := range a.Conditions {
+				a.Conditions[j].Value = NormalizeConditionValue(a.Conditions[j].Value)
+			}
 			if !a.Valid() || len(kept) >= MaxCardAssertions || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
 				dropped++
 				continue
@@ -134,6 +137,32 @@ func (result *RuleOptimization) DropInvalidAssertions() int {
 		card.Assertions = kept
 	}
 	return dropped
+}
+
+// NormalizeConditionValue turns a placeholder written as a JSON object —
+// {"param": "month"} or {"ctx": "产业名称"} — into the text form the
+// checks substitute ("{param:month}"), in lists too. A model may write
+// either; left as an object it matches no row and every check fails.
+func NormalizeConditionValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if len(x) == 1 {
+			for k, inner := range x {
+				name, ok := inner.(string)
+				key := strings.ToLower(strings.TrimSpace(k))
+				if ok && (key == "param" || key == "ctx") && strings.TrimSpace(name) != "" {
+					return "{" + key + ":" + strings.TrimSpace(name) + "}"
+				}
+			}
+		}
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = NormalizeConditionValue(e)
+		}
+		return out
+	}
+	return v
 }
 
 // RuleFieldBinding records Pi's interpretation of a business term for one
@@ -190,6 +219,33 @@ type RuleOptimization struct {
 	// against generated boundary data and mutated implementations, compared
 	// with the polisher's reading, and rewritten when they fell short.
 	AssertionQualification []AssertionQualification `json:"assertionQualification,omitempty"`
+	// StatementQualification records the same admission for each logic
+	// card's statement assertions: an independent reading of the branch
+	// logic compared on sampled data, branch gaps, wrong-branch mutants and
+	// the revisions it led to.
+	StatementQualification []StatementQualification `json:"statementQualification,omitempty"`
+}
+
+// StatementQualification is the admission record of one logic card's
+// statement assertions. Status uses the Qualification* values.
+type StatementQualification struct {
+	Card      string `json:"card"`
+	CardTitle string `json:"cardTitle,omitempty"`
+	Status    string `json:"status"`
+	// Rounds counts revisions requested; Revised reports whether one was
+	// adopted (it must score better and keep every object).
+	Rounds     int  `json:"rounds"`
+	Revised    bool `json:"revised,omitempty"`
+	SampleRows int  `json:"sampleRows"`
+	Branches   int  `json:"branches"`
+	// Mutants are wrong-branch outputs (branch B written where branch A is
+	// due); Killed counts those the statement checks would catch.
+	Mutants       int      `json:"mutants"`
+	Killed        int      `json:"killed"`
+	Gaps          []string `json:"gaps,omitempty"`
+	Survivors     []string `json:"survivors,omitempty"`
+	Disagreements []string `json:"disagreements,omitempty"`
+	Note          string   `json:"note,omitempty"`
 }
 
 // Assertion qualification statuses.

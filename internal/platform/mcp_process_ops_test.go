@@ -145,6 +145,16 @@ func TestRatioOfSumsAndPivot(t *testing.T) {
 	if got := cell(t, p, body{"CHANNEL": "搜索"}, "整体转化率"); !strings.HasPrefix(got, "2.5333") {
 		t.Fatalf("ratio_of_sums = %s", got)
 	}
+	// Median: 直播 GMV 100, 150, 120 → 120; 搜索 200, 180, 0 → 180; the
+	// pivot takes median too.
+	md := runSteps(t, channelWeeks(), mcpProcessStep{Op: "aggregate", GroupBy: []string{"CHANNEL"}, Metrics: []mcpDatasetMetric{{Alias: "中位GMV", Op: "median", Field: "GMV"}}})
+	if a, b := cell(t, md, body{"CHANNEL": "直播"}, "中位GMV"), cell(t, md, body{"CHANNEL": "搜索"}, "中位GMV"); a != "120" || b != "180" {
+		t.Fatalf("median = %s, %s", a, b)
+	}
+	all := runSteps(t, channelWeeks(), mcpProcessStep{Op: "aggregate", Metrics: []mcpDatasetMetric{{Alias: "m", Op: "median", Field: "GMV"}}})
+	if got := all.Rows[0]["m"]; cellText(got) != "135" { // 0,100,120,150,180,200 → (120+150)/2
+		t.Fatalf("overall median = %v", got)
+	}
 	pv := runSteps(t, channelWeeks(), mcpProcessStep{Op: "pivot", GroupBy: []string{"CHANNEL"}, Field: "WEEK", Prefix: "GMV_",
 		Metrics: []mcpDatasetMetric{{Op: "sum", Field: "GMV"}}})
 	if got := cell(t, pv, body{"CHANNEL": "搜索"}, "GMV_2026-W01"); got != "180" {

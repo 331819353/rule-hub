@@ -58,7 +58,7 @@ const (
 
 // assertionAuthorSystemPrompt instructs the independent assertion author. It
 // mirrors the polisher's assertion rules so both readings are comparable.
-const assertionAuthorSystemPrompt = `你是规则断言编写者。输入是一组已经润色好的业务逻辑规则（只有规则文字）和各数据集的字段字典。你的任务是只根据规则文字，为每条规则写出用于核对数据加工是否符合规则原意的断言。你看不到任何数据，也看不到其他人写的断言。
+const assertionAuthorSystemPrompt = `你是规则断言编写者。输入是一组已经润色好的业务逻辑规则（只有规则文字）、各数据集的字段字典和本次请求的参数说明（parameters）。规则提到「分析月份」「当前工厂」等请求参数时，条件值写 {param:参数编码}（日期参数可用 {param:编码.year} 等），不要写参数的名称或示例值。你的任务是只根据规则文字，为每条规则写出用于核对数据加工是否符合规则原意的断言。你看不到任何数据，也看不到其他人写的断言。
 
 只输出 JSON：{"cards":[{"id":"规则编号","assertions":[断言…],"notes":"可选：说明为什么没有写某类断言"}]}
 
@@ -88,7 +88,9 @@ type qualifyCard struct {
 // card assertions are replaced by the admitted ones and the records are
 // stored in result.AssertionQualification. author is nil when no
 // independent author is configured.
-func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization, fields map[string]optimizationDataset, author assertionAuthor, activity func(piActivity) error) {
+// params are the request parameters (code, type, example value), so the
+// author writes {param:…} where the rule means the requested value.
+func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization, fields map[string]optimizationDataset, params []body, author assertionAuthor, activity func(piActivity) error) {
 	ctx, cancel := context.WithTimeout(ctx, qualifyTotalBudget)
 	defer cancel()
 	var cards []qualifyCard
@@ -126,7 +128,7 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 		} else {
 			notify(fmt.Sprintf("边界数据与变异测试发现 %d 条规则的断言需要修正，正在进行第 %d 轮重写。", len(pending), round))
 		}
-		out, err := author.author(ctx, pending, fields, feedback, readings)
+		out, err := author.author(ctx, pending, fields, params, feedback, readings)
 		if err != nil {
 			slog.WarnContext(ctx, "assertion author failed", "round", round, "error", err)
 			break
@@ -522,19 +524,7 @@ const knownValuesLimit = 12
 // that are not among the field's known values. Placeholders ({param:…},
 // {ctx:…}) and fields without a small known value set are not checked.
 func unknownConditionValues(ds optimizationDataset, as []engine.RuleAssertion) []string {
-	known := map[string][]string{}
-	for _, f := range ds.Fields {
-		var vals []string
-		for _, e := range f.Enum {
-			vals = append(vals, cellText(e))
-		}
-		if len(vals) == 0 {
-			vals = f.SampleValues
-		}
-		if len(vals) > 0 && len(vals) <= knownValuesLimit {
-			known[f.Field] = vals
-		}
-	}
+	known := knownFieldValues(ds)
 	var out []string
 	for _, a := range as {
 		for _, c := range a.Conditions {
@@ -565,6 +555,25 @@ func unknownConditionValues(ds optimizationDataset, as []engine.RuleAssertion) [
 		}
 	}
 	return out
+}
+
+// knownFieldValues maps each field with a small complete value set (an
+// enum, or at most knownValuesLimit sample values) to those values.
+func knownFieldValues(ds optimizationDataset) map[string][]string {
+	known := map[string][]string{}
+	for _, f := range ds.Fields {
+		var vals []string
+		for _, e := range f.Enum {
+			vals = append(vals, cellText(e))
+		}
+		if len(vals) == 0 {
+			vals = f.SampleValues
+		}
+		if len(vals) > 0 && len(vals) <= knownValuesLimit {
+			known[f.Field] = vals
+		}
+	}
+	return known
 }
 
 // appendCapped appends while the list is shorter than qualifyMaxListed.
@@ -965,20 +974,20 @@ func boundaryValues(c engine.AssertionCondition, numericField bool) []any {
 // feedback holds platform findings per card id, previous the card's
 // assertions of the last round.
 type assertionAuthor interface {
-	author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error)
+	author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, params []body, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error)
 }
 
 // author implements assertionAuthor with the polisher's model endpoint and a
 // separate prompt: the request carries only the rule text and the field
 // dictionary.
-func (p *rulePolisher) author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error) {
+func (p *rulePolisher) author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, params []body, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error) {
 	dsFields := map[string]optimizationDataset{}
 	for _, c := range cards {
 		for _, ds := range c.Datasets {
 			dsFields[ds] = fields[ds]
 		}
 	}
-	input := body{"cards": cards, "datasetFields": dsFields}
+	input := body{"cards": cards, "datasetFields": dsFields, "parameters": params}
 	user, err := json.Marshal(input)
 	if err != nil {
 		return nil, err
