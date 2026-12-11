@@ -3,6 +3,9 @@ package platform
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +28,73 @@ type apiResultInput struct {
 	// samples holds discovered sample values by column name. It is filled only
 	// by automatic registration and is never read from a request body.
 	samples map[string][]string
+}
+
+// apiRowKeyFieldID is the platform-owned identity column appended to every API
+// result read. Business columns are data, not identities: an identifier can be
+// unique in the scope used for discovery and repeat in another scope. Hashing
+// the complete normalized row keeps reads deterministic without borrowing a
+// business field as the key. The field is never registered or shown to users.
+const apiRowKeyFieldID = "__rulehub_row_key"
+
+// apiResultReadTable returns a read-time copy with the platform row identity as
+// the final sort key component. Identical rows share a hash; NonUniqueSortKey
+// keeps them instead of failing the whole read, so both duplicates and
+// different rows with the same business key are preserved.
+func apiResultReadTable(table engine.Table) engine.Table {
+	if slices.ContainsFunc(table.Fields, func(field engine.Field) bool {
+		return field.ID == apiRowKeyFieldID || field.ColumnName == apiRowKeyFieldID
+	}) {
+		return table
+	}
+	fields := append([]engine.Field(nil), table.Fields...)
+	fields = append(fields, engine.Field{ID: apiRowKeyFieldID, Alias: "__rowKey", ColumnName: apiRowKeyFieldID, Type: "string", Nullable: false})
+	keys := append([]string(nil), table.SortKeyFieldIDs...)
+	keys = append(keys, apiRowKeyFieldID)
+	table.Fields = fields
+	table.SortKeyFieldIDs = keys
+	table.NonUniqueSortKey = true
+	return table
+}
+
+// apiRowIdentity hashes the normalized registered fields in registration order.
+// Field ids and value type tags are part of the input so two different records
+// cannot produce the same canonical text by concatenation.
+func apiRowIdentity(table engine.Table, row engine.RawRow) string {
+	h := sha256.New()
+	var length [8]byte
+	for _, field := range table.Fields {
+		if field.ID == apiRowKeyFieldID {
+			continue
+		}
+		h.Write([]byte(field.ID))
+		h.Write([]byte{0})
+		var encoded []byte
+		switch value := row[field.ID].(type) {
+		case nil:
+			encoded = []byte("null")
+		case string:
+			encoded = append([]byte("s"), value...)
+		case int64:
+			encoded = strconv.AppendInt([]byte("i"), value, 10)
+		case bool:
+			if value {
+				encoded = []byte("b1")
+			} else {
+				encoded = []byte("b0")
+			}
+		default:
+			raw, err := json.Marshal(value)
+			if err != nil {
+				raw = []byte("?")
+			}
+			encoded = append([]byte("j"), raw...)
+		}
+		binary.LittleEndian.PutUint64(length[:], uint64(len(encoded)))
+		h.Write(length[:])
+		h.Write(encoded)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (s *Server) apiResultSettings(rq *request, id string) (apiconnection.Config, apiconnection.Credentials, error) {
@@ -147,6 +217,7 @@ func (s *Server) validateAPIResult(ctx context.Context, table engine.Table, orgs
 // checkAPIResultRows is validateAPIResult before source errors are mapped to
 // problems, so a caller can still inspect the row mismatch that failed.
 func (s *Server) checkAPIResultRows(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) error {
+	table = apiResultReadTable(table)
 	read := func(yield func(engine.RawRow) error) error {
 		return s.scanAPIResult(ctx, table, orgs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
 			keys := make(engine.RawRow, len(table.SortKeyFieldIDs)+1)
@@ -163,6 +234,7 @@ func (s *Server) checkAPIResultRows(ctx context.Context, table engine.Table, org
 }
 
 func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
+	table = apiResultReadTable(table)
 	rows := []engine.RawRow{}
 	seen := map[string]bool{}
 	authorized := 0
@@ -209,6 +281,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 	if complete {
 		reader = s.apiTester.ScanResult
 	}
+	hasRowKey := slices.ContainsFunc(table.Fields, func(field engine.Field) bool { return field.ID == apiRowKeyFieldID })
 	authorizedRows := 0
 	return reader(ctx, settings, credentials, endpoint, func(record map[string]json.RawMessage) error {
 		if orgColumn != "" {
@@ -233,6 +306,9 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 				return &apiRowMismatch{row: authorizedRows, reason: "字段值与登记类型不符", column: field.ColumnName}
 			}
 			row[field.ID] = value
+		}
+		if hasRowKey {
+			row[apiRowKeyFieldID] = apiRowIdentity(table, row)
 		}
 		return visit(row)
 	})

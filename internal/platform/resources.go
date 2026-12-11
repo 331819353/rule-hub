@@ -1684,6 +1684,7 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 	}
 	table := binding.Table
 	if entry := binding.Registration; entry != nil && entry.API != nil {
+		table = apiResultReadTable(table)
 		// These business interfaces answer in 0.1-1.1s, but the shared gateway
 		// occasionally stalls under several parallel dataset reads. An 8 second
 		// budget turned that into a failed preview or release.

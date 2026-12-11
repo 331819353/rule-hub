@@ -54,10 +54,15 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 		return err
 	}
 	table := binding.Table
+	entry := binding.Registration
+	if entry != nil && entry.API != nil {
+		// API reads carry a platform row identity so a business column that
+		// repeats in a wider query scope cannot fail the whole dataset.
+		table = apiResultReadTable(table)
+	}
 	ctx := rq.r.Context()
 	knownOrder := false
 	var read func(func(engine.RawRow) error) error
-	entry := binding.Registration
 	switch {
 	case entry != nil && entry.API != nil:
 		settings, credentials, err := s.apiResultSettings(rq, table.SourceID)

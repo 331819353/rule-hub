@@ -669,6 +669,11 @@ func (s *Server) logAPIKeyCall(rq *request, keyID, topic, operation string, star
 	if callErr != nil {
 		p := asProblem(callErr)
 		status, errorCode = p.Status, p.Code
+		// The HTTP status of a streaming call is already 200, so the table alone
+		// cannot explain why the caller received no data. Keep the diagnostic
+		// message next to the request id so a repeated failure is actionable.
+		slog.Warn("API Key call failed", "requestId", rq.id, "topic", topic, "operation", operation,
+			"status", p.Status, "code", p.Code, "message", p.Message)
 	}
 	method := rq.r.Method
 	if len(method) > 20 {

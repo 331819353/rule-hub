@@ -7,3 +7,6 @@ assistant/dist/
 .playwright-cli/
 output/playwright/
 __pycache__/
+
+# Local test credential (never commit)
+.secret

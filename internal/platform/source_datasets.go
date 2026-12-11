@@ -409,8 +409,34 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 			samples[colIDs[col.Name]] = col.SampleValues
 		}
 	}
+	// Keep an existing sort key when every one of its columns still comes back:
+	// it may be a deliberate choice (for example the report row order) that a
+	// narrow discovery response would not reproduce. Only missing columns fall
+	// back to the key inferred from this response.
 	sortCols := found.SortKey
-	nonUnique := false
+	preservedKey := false
+	if len(entry.Table.SortKeyFieldIDs) > 0 {
+		existing := make([]string, 0, len(entry.Table.SortKeyFieldIDs))
+		for _, id := range entry.Table.SortKeyFieldIDs {
+			name := ""
+			for column, fid := range colIDs {
+				if fid == id {
+					name = column
+					break
+				}
+			}
+			if name == "" {
+				existing = nil
+				break
+			}
+			existing = append(existing, name)
+		}
+		if len(existing) == len(entry.Table.SortKeyFieldIDs) {
+			sortCols = existing
+			preservedKey = true
+		}
+	}
+	nonUnique := preservedKey && entry.Table.NonUniqueSortKey
 	if len(sortCols) == 0 {
 		limit := min(len(found.Columns), 4)
 		for i := 0; i < limit; i++ {

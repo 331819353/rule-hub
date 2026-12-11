@@ -45,9 +45,9 @@ func TestUnifiedAPIInputsAreScopedToDatasetAndKeepFieldFilters(t *testing.T) {
 	}
 }
 
-func TestFetchAPIResultNamesDuplicateSortKeyAndUpstreamError(t *testing.T) {
+func TestFetchAPIResultKeepsRepeatedBusinessSortKeyAndNamesUpstreamError(t *testing.T) {
 	duplicated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"rows":[{"id":1},{"id":1}]}`)
+		_, _ = io.WriteString(w, `{"rows":[{"id":1,"name":"a"},{"id":1,"name":"b"},{"id":1,"name":"a"}]}`)
 	}))
 	defer duplicated.Close()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,17 +55,51 @@ func TestFetchAPIResultNamesDuplicateSortKeyAndUpstreamError(t *testing.T) {
 	}))
 	defer upstream.Close()
 	s := &Server{apiTester: apiconnection.NewTester(true)}
-	table := engine.Table{SortKeyFieldIDs: []string{"id"}, Fields: []engine.Field{{ID: "id", ColumnName: "id", Type: "integer"}}}
+	table := engine.Table{SortKeyFieldIDs: []string{"id"}, Fields: []engine.Field{
+		{ID: "id", ColumnName: "id", Type: "integer"},
+		{ID: "name", ColumnName: "name", Type: "string"},
+	}}
 	endpoint := apiconnection.ResultEndpoint{RecordsPath: "rows"}
 
-	_, err := s.fetchAPIResult(context.Background(), table, nil, apiconnection.Config{BaseURL: duplicated.URL}, apiconnection.Credentials{}, endpoint)
-	if p := asProblem(err); p.Status != 409 || !strings.Contains(p.Message, "第 2 条授权记录的排序键") {
-		t.Fatalf("duplicate sort key diagnostic: %+v", p)
+	rows, err := s.fetchAPIResult(context.Background(), table, nil, apiconnection.Config{BaseURL: duplicated.URL}, apiconnection.Credentials{}, endpoint)
+	if err != nil {
+		t.Fatalf("repeated business key must stay readable: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected all three rows, got %d", len(rows))
+	}
+	identities := map[string]bool{}
+	for _, row := range rows {
+		identity, ok := row[apiRowKeyFieldID].(string)
+		if !ok || identity == "" {
+			t.Fatalf("row identity missing: %#v", row)
+		}
+		identities[identity] = true
+	}
+	// The two identical rows share a hash, the different row gets its own.
+	if len(identities) != 2 {
+		t.Fatalf("expected two content identities, got %d", len(identities))
 	}
 
 	_, err = s.fetchAPIResult(context.Background(), table, nil, apiconnection.Config{BaseURL: upstream.URL}, apiconnection.Credentials{}, endpoint)
 	if p := asProblem(err); p.Status != 409 || !strings.Contains(p.Message, "行维度为空") {
 		t.Fatalf("upstream error diagnostic: %+v", p)
+	}
+}
+
+func TestAPIRowIdentityIsDeterministicAndContentSpecific(t *testing.T) {
+	table := engine.Table{Fields: []engine.Field{
+		{ID: "a", ColumnName: "a", Type: "string"},
+		{ID: "b", ColumnName: "b", Type: "integer"},
+	}}
+	first := apiRowIdentity(table, engine.RawRow{"a": "x", "b": int64(1)})
+	again := apiRowIdentity(table, engine.RawRow{"a": "x", "b": int64(1)})
+	other := apiRowIdentity(table, engine.RawRow{"a": "x", "b": int64(2)})
+	if first != again {
+		t.Fatalf("identity is not deterministic: %q != %q", first, again)
+	}
+	if first == other {
+		t.Fatalf("different content produced the same identity")
 	}
 }
 
@@ -149,5 +183,39 @@ func TestAPIResultDescriptionAcceptsNullableSortKey(t *testing.T) {
 	unregistered.SortKey = []string{"missing"}
 	if _, err := apiResultDescription(unregistered, apiconnection.ResultEndpoint{RecordsPath: "$.rows"}); err == nil {
 		t.Fatal("a sort key outside the registration must still be refused")
+	}
+}
+
+func TestAPIResultReadTableKeepsRepeatedBusinessKeys(t *testing.T) {
+	table := apiResultReadTable(engine.Table{SortKeyFieldIDs: []string{"id"}, Fields: []engine.Field{
+		{ID: "id", ColumnName: "id", Type: "integer"},
+		{ID: "name", ColumnName: "name", Type: "string"},
+	}})
+	if !table.NonUniqueSortKey || len(table.SortKeyFieldIDs) != 2 || table.SortKeyFieldIDs[1] != apiRowKeyFieldID {
+		t.Fatalf("read table contract: nonUnique=%v keys=%v", table.NonUniqueSortKey, table.SortKeyFieldIDs)
+	}
+	rows := make([]engine.RawRow, 0, 3)
+	for _, name := range []string{"a", "b", "a"} {
+		row := engine.RawRow{"id": int64(1), "name": name}
+		row[apiRowKeyFieldID] = apiRowIdentity(table, row)
+		rows = append(rows, row)
+	}
+	got := []string{}
+	err := engine.WalkSourceRows(context.Background(), table, nil, false, func(yield func(engine.RawRow) error) error {
+		for _, row := range rows {
+			if err := yield(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func(row engine.RawRow) error {
+		got = append(got, row["name"].(string))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("repeated business key must not fail the read: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected all three rows, got %v", got)
 	}
 }
