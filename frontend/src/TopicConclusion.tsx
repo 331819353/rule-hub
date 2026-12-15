@@ -5,7 +5,7 @@ import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclus
 import { TableScroll } from './ui'
 import { NumberCheckSummary, ProcessedDatasets, RecomputeSummary, VerificationSummary, type NumberCheck, type ProcessedDataset, type ProcessingVerification, type RecomputeCheck } from './ProcessedDatasets'
 
-export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'info' | 'warning' | 'critical' | 'emphasis' }
+export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'muted' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
 function renderInlineNodes(nodes: InlineHtmlNode[], prefix = ''): ReactNode[] {
   return nodes.map((node, index) => {

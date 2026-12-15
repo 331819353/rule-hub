@@ -1,0 +1,11 @@
+#!/bin/sh
+# 仅把共用 PostgreSQL 密码交给 Compose 的 secret 提供者，其余连接与模型设置沿用项目配置。
+set -eu
+cd "$(dirname "$0")/.."
+settings="$HOME/.config/local-mock-db/connections.env"
+test -r "$settings" || { echo "找不到共用数据库连接设置" >&2; exit 1; }
+MOCK_PGVECTOR_PASSWORD="$(. "$settings"; printf '%s' "${MOCK_PGVECTOR_PASSWORD:?}")"
+# 读取现有共享实例的公开证书，不启动容器。缺少指纹时驱动保留标准 TLS 校验。
+MOCK_MYSQL_CERT_SHA256="$(podman exec mock-mysql openssl x509 -in /var/lib/mysql/server-cert.pem -outform der 2>/dev/null | openssl dgst -sha256 | awk '{print $NF}')"
+export MOCK_PGVECTOR_PASSWORD MOCK_MYSQL_CERT_SHA256
+exec podman compose "$@"

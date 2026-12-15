@@ -2,8 +2,6 @@
 """Run the ticket workflow against a running local development server."""
 
 import argparse
-from contextlib import contextmanager
-import subprocess
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -80,6 +78,10 @@ class Client:
                 f" (request {result.get('requestId', 'unknown')}): {problem.get('message', '')}"
                 f" {problem.get('details', '')}")
         id_field = "x-request-id" if "openapi" in result else "requestId"
+        # 票据接口直接返回 OAuth 字段，关联号只在 HTTP 头中提供。
+        if path == "/api/v1/auth/token" and actual == 200:
+            require(bool(response_headers.get("X-Request-ID")), "ticket exchange includes the request ID")
+            return result, response_headers
         require(result.get(id_field) and result[id_field] == response_headers.get("X-Request-ID"),
                 f"{method} {path} includes the request ID returned in the HTTP header")
         return result, response_headers
@@ -112,88 +114,6 @@ def require_connection_secrets_hidden(result, secret):
 def result_tables(client, tenant):
     items = client.admin("GET", tenant + "/result-tables")["items"]
     return {table["tableId"]: table for table in items}
-
-
-@contextmanager
-def ephemeral_smoke_databases(client, tenant, suffix):
-    details_db = f"rulehub_smoke_details_{suffix}"
-    daily_db = f"rulehub_smoke_daily_{suffix}"
-    details_user = f"smoke_details_{suffix}"
-    daily_user = f"smoke_daily_{suffix}"
-    details_pw = "ticket-details-local"
-    daily_pw = "ticket-daily-local"
-    setup_sql = f"""
-CREATE ROLE {details_user} LOGIN PASSWORD '{details_pw}';
-CREATE ROLE {daily_user} LOGIN PASSWORD '{daily_pw}';
-CREATE DATABASE {details_db};
-CREATE DATABASE {daily_db};
-GRANT CONNECT ON DATABASE {details_db} TO {details_user};
-GRANT CONNECT ON DATABASE {daily_db} TO {daily_user};
-ALTER ROLE {details_user} SET default_transaction_read_only = on;
-ALTER ROLE {daily_user} SET default_transaction_read_only = on;
-\\connect {details_db}
-CREATE SCHEMA fixture;
-CREATE TABLE fixture.ticket_details (
-    ticket_id text PRIMARY KEY,
-    organization_id text NOT NULL,
-    region_code text NOT NULL,
-    created_at timestamptz NOT NULL,
-    priority text NOT NULL,
-    is_test boolean NOT NULL
-);
-INSERT INTO fixture.ticket_details VALUES
-    ('T100', 'org_a', 'east', '2026-11-03 10:15:00+08', 'P1', false),
-    ('T101', 'org_a', 'east', '2026-11-03 11:00:00+08', 'P2', false),
-    ('T102', 'org_a', 'west', '2026-11-03 12:00:00+08', 'P1', false),
-    ('T103', 'org_a', 'east', '2026-11-03 13:00:00+08', 'P1', true),
-    ('T104', 'org_b', 'east', '2026-11-03 14:00:00+08', 'P1', false),
-    ('T105', 'org_a', 'east', '2026-11-08 00:00:00+08', 'P1', false),
-    ('T106', 'org_a', 'east', '2026-11-01 00:00:00+08', 'P2', false);
-GRANT USAGE ON SCHEMA fixture TO {details_user};
-GRANT SELECT ON fixture.ticket_details TO {details_user};
-\\connect {daily_db}
-CREATE SCHEMA fixture;
-CREATE TABLE fixture.ticket_daily (
-    stat_date date NOT NULL,
-    organization_id text NOT NULL,
-    area text NOT NULL,
-    is_test boolean NOT NULL,
-    ticket_count bigint NOT NULL CHECK (ticket_count > 0),
-    PRIMARY KEY (stat_date, organization_id, area, is_test)
-);
-INSERT INTO fixture.ticket_daily VALUES
-    ('2026-11-01', 'org_a', 'east', false, 1),
-    ('2026-11-03', 'org_a', 'east', false, 2),
-    ('2026-11-03', 'org_a', 'east', true, 1),
-    ('2026-11-03', 'org_a', 'west', false, 1),
-    ('2026-11-03', 'org_b', 'east', false, 1),
-    ('2026-11-08', 'org_a', 'east', false, 1);
-GRANT USAGE ON SCHEMA fixture TO {daily_user};
-GRANT SELECT ON fixture.ticket_daily TO {daily_user};
-"""
-    subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-v", "ON_ERROR_STOP=1", "-U", "postgres"],
-                   input=setup_sql, text=True, check=True, stdout=subprocess.DEVNULL)
-    try:
-        sources = tenant + "/sources"
-        host, port = "127.0.0.1", 55432
-        probe = client.admin("POST", sources + "/test", {
-            "connectorType": "postgresql", "host": host, "port": port,
-            "database": details_db, "username": details_user, "password": details_pw,
-        })
-        if probe["status"] != "passed":
-            host, port = "postgres", 5432
-        details_settings = {"connectorType": "postgresql", "host": host, "port": port, "database": details_db, "username": details_user}
-        daily_settings = {"connectorType": "postgresql", "host": host, "port": port, "database": daily_db, "username": daily_user}
-        yield (details_settings, details_pw), (daily_settings, daily_pw)
-    finally:
-        cleanup_sql = f"""
-DROP DATABASE IF EXISTS {details_db} WITH (FORCE);
-DROP DATABASE IF EXISTS {daily_db} WITH (FORCE);
-DROP ROLE IF EXISTS {details_user};
-DROP ROLE IF EXISTS {daily_user};
-"""
-        subprocess.run(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres"],
-                       input=cleanup_sql, text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def check_connection_settings(client, tenant, suffix, details_conn, daily_conn):
@@ -315,6 +235,10 @@ def save(client, path, revision, config):
 def publish(client, path, revision, previous=None, *, retry=False):
     payload = {"draftRevision": revision, "expectedCurrentVersion": previous, "changeNote": "工单冒烟验收"}
     key = uuid4().hex
+    if "/rule-configurations/" in path:
+        # Only auto-confirm these local test fixtures. Real releases require a business review.
+        review = client.admin("POST", path + "/validate", {"draftRevision": revision})["ruleReview"]
+        payload["ruleReviewDigest"] = review["digest"]
     endpoint = path + "/publish"
     if retry:
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -467,13 +391,8 @@ def check_registered_result(client, tenant, suffix, user_id, details_conn, daily
 
 
 def run(base_url):
-    client = Client(base_url)
-    session = client.login()
-    scope = session["contentScope"]
-    tenant = "/records/" + scope
-    suffix = uuid4().hex[:10]
-    with ephemeral_smoke_databases(client, tenant, suffix) as (details_conn, daily_conn):
-        run_with_databases(client, session, scope, tenant, suffix, details_conn, daily_conn)
+    """已移除工单验收中自动建库、建用户和删库的逻辑，旧入口不改动既有数据。"""
+    raise SystemExit("旧工单验收依赖独立数据库。请在既有本机实例运行 scripts/smoke_rulehub_review.py。")
 
 
 def run_with_databases(client, session, scope, tenant, suffix, details_conn, daily_conn):

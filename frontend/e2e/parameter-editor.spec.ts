@@ -404,9 +404,13 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   await test.step('未保存主题各自使用独立的预览身份', async () => {
     const rulesPath = `/rule-configurations/${sceneCode}`
     const draft = await admin<Draft>('PUT', rulesPath + '/draft', {
-      draftRevision: 0, config: { analysisUnitVersion: 1 },
+      draftRevision: 0, config: { analysisUnitVersion: 1, agentLogicRules: [{
+        ruleId: 'count', type: 'aggregation', weight: 50, name: '总数', instruction: '统计记录总数', enabled: true,
+      }] },
     })
+    const { ruleReview } = await admin<{ ruleReview: { digest: string } }>('POST', rulesPath + '/validate', { draftRevision: draft.draftRevision })
     await admin('POST', rulesPath + '/publish', {
+      ruleReviewDigest: ruleReview.digest,
       draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '预览身份回归',
     }, 200, randomUUID())
     const ruleEditor = await page.context().newPage()

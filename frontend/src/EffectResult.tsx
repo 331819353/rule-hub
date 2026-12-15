@@ -292,6 +292,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
 }) {
   // Preview the latest saved drafts of every unit's rules and analysis unit by
   // default, so edits show without publishing and rebinding versions first.
+  const compiled = !!config.executionMode || !!config.compiledTopicPlan
   const [useDrafts, setUseDrafts] = useState(true)
   const previewHintId = useId()
   const [historyState, setHistoryState] = useState<TopicHistoryState>(() => exists ? { status: 'loading' } : { status: 'loaded', exists: false })
@@ -313,7 +314,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
       draftRevision,
       config: topicPreviewSearchConfig(config),
       params: overrideParams && Object.keys(overrideParams).length ? overrideParams : undefined,
-      useDrafts: useDrafts || undefined,
+      useDrafts: !compiled && useDrafts || undefined,
     })
   }
 
@@ -434,10 +435,11 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     {backAction}{closeAction}
   </>}>
     <div className="fields topic-preview-body">
-      <label className="check" title="开启时使用各规则配置及其分析单元最新保存的草稿；关闭时使用主题绑定的发布版本">
+      {compiled ? <p className="muted">按已核对的规则发布版本预览。草稿中的规则需通过试算并发布后才会生效。</p>
+        : <label className="check" title="开启时使用各规则配置及其分析单元最新保存的草稿；关闭时使用主题绑定的发布版本">
         <input type="checkbox" checked={useDrafts} onChange={event => setUseDrafts(event.target.checked)} />
         使用最新草稿预览（未发布的规则与分析单元修改也会生效）
-      </label>
+      </label>}
       {!duplicate && !assetsUnavailable && definitions.length > 0 && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
         onChange={event => {
           if (!(event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) updateParameters(event.currentTarget)

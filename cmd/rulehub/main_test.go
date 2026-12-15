@@ -13,18 +13,20 @@ func TestDailyCacheClient(t *testing.T) {
 		}
 	}
 
-	t.Setenv("RULEHUB_REDIS_URL", "redis://cache:6379/2")
+	t.Setenv("RULEHUB_REDIS_URL", "redis://mock-redis:6379/0")
 	client, err := dailyCacheClient()
 	if err != nil || client == nil {
 		t.Fatalf("expected a client for a configured cache, got %v", err)
 	}
 	defer client.Close()
-	if opts := client.Options(); opts.Addr != "cache:6379" || opts.DB != 2 {
+	if opts := client.Options(); opts.Addr != "mock-redis:6379" || opts.DB != 0 {
 		t.Fatal("configured cache address or database was ignored")
 	}
 
-	t.Setenv("RULEHUB_REDIS_URL", "invalid")
-	if _, err := dailyCacheClient(); err == nil {
-		t.Fatal("invalid cache URL should fail at startup")
+	for _, reject := range []string{"invalid", "redis://mock-redis:6379/2", "redis://cache:6379/0", "redis://other@127.0.0.1:6379/0"} {
+		t.Setenv("RULEHUB_REDIS_URL", reject)
+		if _, err := dailyCacheClient(); err == nil {
+			t.Fatal("invalid cache target accepted")
+		}
 	}
 }

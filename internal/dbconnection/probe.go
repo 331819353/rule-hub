@@ -2,6 +2,7 @@ package dbconnection
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -88,6 +90,9 @@ func Check(ctx context.Context, cfg Config, password string) error {
 	cfg, err := Normalize(cfg)
 	if err != nil {
 		return err
+	}
+	if !SharedBusinessTarget(cfg) {
+		return ErrUnsupported
 	}
 	if len(password) == 0 || len(password) > 4096 || strings.ContainsRune(password, 0) {
 		return ErrInvalidConfig
@@ -266,6 +271,27 @@ func mysqlOptions(cfg Config, password string) *mysql.Config {
 	options.Net, options.Addr = "tcp", networkAddress(cfg.Host, cfg.Port)
 	options.DBName, options.User, options.Passwd = cfg.Database, cfg.Username, password
 	options.TLS = verifiedTLS(cfg.Host)
+	// 共用 StarRocks 的本机 MySQL 协议端口不启用 TLS。仅使用白名单内的既有容器网络。
+	if SharedBusinessTarget(cfg) && cfg.Host == "mock-starrocks" {
+		options.TLS = nil
+	}
+	// 共用 MySQL 使用自动签发的无域名证书。通过 Podman 读取的服务端证书指纹替代域名验证。
+	if SharedBusinessTarget(cfg) && cfg.Host == "mock-mysql" {
+		pin := os.Getenv("MOCK_MYSQL_CERT_SHA256")
+		if len(pin) == 64 {
+			options.TLS = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return ErrTLSHandshake
+				}
+				cert := cs.PeerCertificates[0]
+				now := time.Now()
+				if now.Before(cert.NotBefore) || now.After(cert.NotAfter) || fmt.Sprintf("%x", sha256.Sum256(cert.Raw)) != pin {
+					return ErrTLSHandshake
+				}
+				return nil
+			}}
+		}
+	}
 	options.Timeout, options.ReadTimeout, options.WriteTimeout = probeTimeout, probeTimeout, probeTimeout
 	options.Logger = &mysql.NopLogger{}
 	if cfg.Host == "localhost" {

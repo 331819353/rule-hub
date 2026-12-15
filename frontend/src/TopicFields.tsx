@@ -27,6 +27,8 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
   canEdit: boolean; path: string; code: string; setCode: (code: string) => void; isNew: boolean
 }) {
   const attachments = arrayValue<Attachment>(config.designAttachments)
+  const mode = textValue(config.executionMode)
+  const optional = mode === 'deep' || mode === 'synthesis'
 
   return <div className="fields">
     <div className="topic-overview-fields">
@@ -39,11 +41,29 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
         <TextInput label="名称" value={textValue(config.name)} readOnly={readOnly} required maxLength={120}
           onChange={event => change({ ...config, name: event.target.value })} />
       </div>
+      <div className="field-grid">
+        <Select label="结论生成方式" value={mode} disabled={readOnly} onChange={e => {
+          const executionMode = e.target.value
+          change({ ...config, executionMode, executionBudget: ['deep','synthesis'].includes(executionMode) ? (config.executionBudget || 48000) : 0 })
+        }}>
+          {!mode && <option value="" disabled>原有版本 · 选择方式后迁移</option>}
+          <option value="direct">直接组装 · 不调用模型</option>
+          <option value="template">固定模板 · 汇总业务提示</option>
+          <option value="synthesis">智慧综合 · 最多一次</option>
+          <option value="deep">深度分析 · 独立复核，最多三次</option>
+        </Select>
+        {optional && <TextInput label="单次请求总令牌上限" type="number" min={mode === 'deep' ? 3072 : 1024} max={300000}
+          value={String(config.executionBudget ?? 48000)} required readOnly={readOnly}
+          onChange={e => change({ ...config, executionBudget: Number(e.target.value) })} />}
+        {optional && <TextInput label="美元上限（选填）" type="number" min={0} step="any" readOnly={readOnly}
+          value={String(config.executionUSD || '')} placeholder="需配置模型单价" onChange={e => change({ ...config, executionUSD: Number(e.target.value) })} />}
+      </div>
+      {mode && <p className="muted">发布时固定各章节的已验证规则版本。{optional ? '模型只能选取已核验的重点，证据或预算不足时使用固定模板。' : '只按已批准的业务口径生成报告。'}</p>}
       <TextArea label="描述" value={textValue(config.description)} readOnly={readOnly} rows={2}
         onChange={event => change({ ...config, description: event.target.value })} />
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
-      hint="留空时按后台默认思路综合各单元结论，分析整体经营情况；填写后作为指导 Agent 分析的思路（分析什么、看哪些指标、如何判断），结论由 Agent 依据数据撰写，不会原样输出设计内容。需要固定结论板块标题时，请用「展示标题」明确声明（例如：## 展示标题：整体经营概况）。"
+      hint={mode ? (optional ? '可指定关注的对象或指标，前 1000 个字作为综合重点。模型只能选择已核对事实，附件仅用于审核和版本追溯。' : '固定模式按章节顺序和已核对的规则展示。设计说明及附件供审核与版本追溯。') : '填写业务关注点、指标和判断方式。'}
       renderPreview={previewMarkdown} onChange={designMarkdown => change({ ...config, designMarkdown })}
       savedFiles={attachments.map(({ attachmentId, name, size }) => ({
         id: attachmentId, name, size, href: adminPath + path + '/attachments/' + encodeURIComponent(attachmentId),
@@ -69,7 +89,7 @@ function UnitCardContent({ unit, heading: Heading = 'h4' }: {
     return <div className="topic-unit-content">
       <section aria-labelledby={id + '-scene'}>
         <Heading id={id + '-scene'}>数据单元概览</Heading>
-        <p className="muted">{description || `包含 ${datasets.length || 1} 个数据集，按分析单元设计思路直接参与主题综合结论。`}</p>
+        <p className="muted">{description || `包含 ${datasets.length || 1} 个数据集，编制主题时仅展示各数据集的授权记录数。`}</p>
       </section>
     </div>
   }

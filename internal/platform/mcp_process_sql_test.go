@@ -7,30 +7,10 @@ import (
 	"rulehub/internal/engine"
 )
 
-func TestSQLStepComputesExactlyWithDowngradedLineage(t *testing.T) {
-	// Median per channel: no declarative operator computes it.
-	p := runSteps(t, channelWeeks(), mcpProcessStep{Op: "sql", RuleRef: "L1",
-		SQL: `SELECT CHANNEL, median(GMV) AS 中位GMV, sum(PAYUSERS) / sum(VISITORS) * 100 AS 转化率 FROM input GROUP BY CHANNEL ORDER BY CHANNEL`})
-	if len(p.Rows) != 2 || !p.sqlDowngraded() || p.trust() != "downgraded" {
-		t.Fatalf("rows %v", p.Rows)
-	}
-	if got := cell(t, p, body{"CHANNEL": "直播"}, "中位GMV"); got != "120" {
-		t.Fatalf("median = %s", got)
-	}
-	if got := cell(t, p, body{"CHANNEL": "搜索"}, "转化率"); !strings.HasPrefix(got, "2.5333") {
-		t.Fatalf("rate = %s", got)
-	}
-	// Every row's lineage is the whole input: it cannot be traced further.
-	for _, l := range p.Lineage {
-		if len(l) != 6 {
-			t.Fatalf("lineage %v", p.Lineage)
-		}
-	}
-}
-
+// 任何新 SQL 步骤都要被拒绝，包括只读查询。历史证据仍按旧降级语义展示。
 func TestSQLStepRefusesWritesAndOutsideAccess(t *testing.T) {
 	for _, q := range []string{
-		"DELETE FROM input",
+		"SELECT * FROM input", "DELETE FROM input",
 		"SELECT * FROM input; DROP TABLE input",
 		"SELECT * FROM read_csv('/etc/passwd')",
 		"COPY input TO '/tmp/x.csv'",
@@ -43,16 +23,14 @@ func TestSQLStepRefusesWritesAndOutsideAccess(t *testing.T) {
 			t.Errorf("accepted %q", q)
 		}
 	}
-	// A forbidden word inside a string literal is only a value.
-	p := runSteps(t, channelWeeks(), mcpProcessStep{Op: "sql", SQL: `SELECT 'delete' AS 标记, count(*) AS n FROM input`})
-	if cellText(p.Rows[0]["n"]) != "6" {
-		t.Fatalf("rows %v", p.Rows)
-	}
 }
 
+// TestSQLStepDowngradesVerification 使用同一批输入通过 Go 求和，重放已归档的降级标记。
 func TestSQLStepDowngradesVerification(t *testing.T) {
 	in := channelWeeks()
-	p := runSteps(t, in, mcpProcessStep{Op: "sql", RuleRef: "L1", SQL: `SELECT CHANNEL, sum(GMV) AS GMV FROM input WHERE CHANNEL = '直播' GROUP BY CHANNEL`})
+	p := runSteps(t, in, mcpProcessStep{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "CHANNEL", Op: "eq", Value: "直播"}}},
+		mcpProcessStep{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"CHANNEL"}, Metrics: []mcpDatasetMetric{{Op: "sum", Field: "GMV", Alias: "GMV"}}})
+	p.Steps[len(p.Steps)-1].Op = "sql"
 	card := logicCardRef{ID: "L1", Datasets: []string{"d1"}, AssertionSource: "polisher", Assertions: []engine.RuleAssertion{
 		{ID: "a1", Kind: engine.AssertionRowsMatch, Conditions: []engine.AssertionCondition{{Field: "CHANNEL", Op: "eq", Value: "直播"}}},
 		{ID: "a2", Kind: engine.AssertionTotal, ResultField: "GMV", Metric: "sum", SourceField: "GMV", Conditions: []engine.AssertionCondition{{Field: "CHANNEL", Op: "eq", Value: "直播"}}},

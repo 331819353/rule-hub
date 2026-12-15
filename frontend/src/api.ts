@@ -176,6 +176,7 @@ export type Session = {
   csrfToken: string
   capabilities: string[]
   haierIAMConfigured?: boolean
+  httpApiEnabled?: boolean
 }
 
 export type Source = {

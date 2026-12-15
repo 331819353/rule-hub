@@ -95,18 +95,10 @@ type arbitrationMCPHandler struct {
 	verdicts map[string]arbitrationVerdict // accepted submission; nil before
 }
 
-// newArbitrationMCPHandler loads the task's datasets into a private SQLite
-// database. The caller must close the handler.
-func newArbitrationMCPHandler(ctx context.Context, task *arbitrationTask) (*arbitrationMCPHandler, error) {
-	db, err := openRecomputeDB(ctx, task.Inputs)
-	if err != nil {
-		return nil, err
-	}
-	return &arbitrationMCPHandler{task: task, db: db}, nil
+// 新执行不得再建立旧协议的重算或仲裁会话，已有记录仍可读取。
+func newArbitrationMCPHandler(context.Context, *arbitrationTask) (*arbitrationMCPHandler, error) {
+	return nil, errEmbeddedSQLRetired
 }
-
-// close releases the SQLite database.
-func (h *arbitrationMCPHandler) close() { h.db.close() }
 
 // accepted returns the accepted verdicts, or nil before acceptance.
 func (h *arbitrationMCPHandler) accepted() map[string]arbitrationVerdict {
@@ -122,18 +114,6 @@ func (h *arbitrationMCPHandler) tools() []mcpToolDefinition {
 			Name:        "get_arbitration_context",
 			Description: "读取仲裁任务：分析单元标题、设计思路、逻辑规则（L1…）、本次参数值、原始数据集表结构（表名 d1…、列名、业务标签、样例行），以及待裁定的争议（cases：编号、位置、原句、结论方的数值与理由、重算方的数值、SQL 与口径）。",
 			InputSchema: body{"type": "object", "properties": body{}, "additionalProperties": false},
-		},
-		{
-			Name:        "run_sql",
-			Description: "在原始数据集的只读 SQLite 副本上执行一条 SELECT/WITH 查询，用于核对双方口径。表名为 d1、d2…，中文列名用双引号，整数相除请写 1.0 * a / b。",
-			InputSchema: body{
-				"type": "object",
-				"properties": body{
-					"sql":   body{"type": "string", "description": "一条只读 SQL"},
-					"limit": body{"type": "integer", "minimum": 1, "maximum": recomputeSQLMaxRows, "description": "最多返回的行数（默认 50）"},
-				},
-				"required": []string{"sql"},
-			},
 		},
 		{
 			Name: "submit_verdicts",
@@ -169,8 +149,6 @@ func (h *arbitrationMCPHandler) call(ctx context.Context, name string, rawArgs j
 	switch name {
 	case "get_arbitration_context":
 		return h.getContext()
-	case "run_sql":
-		return runReadOnlySQL(ctx, h.db, rawArgs)
 	case "submit_verdicts":
 		return h.submit(ctx, rawArgs)
 	default:
@@ -301,7 +279,7 @@ func (s *Server) runArbitration(ctx context.Context, meta mcpSessionMeta, task *
 	if err != nil {
 		return nil, err
 	}
-	defer handler.close()
+
 	token, cleanup := s.mcp.register(mcpArbitrationDomain, meta, handler, budget+time.Minute)
 	defer cleanup()
 	ctx = withoutConclusionRelay(ctx)

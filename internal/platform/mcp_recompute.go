@@ -28,18 +28,10 @@ type recomputeMCPHandler struct {
 	finalized bool
 }
 
-// newRecomputeMCPHandler loads the task's datasets into a private SQLite
-// database. The caller must close the handler.
-func newRecomputeMCPHandler(ctx context.Context, task *recomputeTask) (*recomputeMCPHandler, error) {
-	db, err := openRecomputeDB(ctx, task.Inputs)
-	if err != nil {
-		return nil, err
-	}
-	return &recomputeMCPHandler{task: task, db: db, answers: map[string]recomputeAnswer{}}, nil
+// 新执行不得再建立旧协议的重算或仲裁会话，已有记录仍可读取。
+func newRecomputeMCPHandler(context.Context, *recomputeTask) (*recomputeMCPHandler, error) {
+	return nil, errEmbeddedSQLRetired
 }
-
-// close releases the SQLite database.
-func (h *recomputeMCPHandler) close() { h.db.close() }
 
 // accepted returns the answers once submit_recomputation accepted a complete
 // set, or nil before that.
@@ -67,18 +59,6 @@ func (h *recomputeMCPHandler) tools() []mcpToolDefinition {
 			Name:        "get_recompute_context",
 			Description: "读取独立重算任务：分析单元标题、设计思路、逻辑规则（L1…）、本次参数值、原始数据集表结构（表名 d1…、列名、业务标签、存储类型、总行数与样例行），以及待重算的数字（claims：编号 R…、所在位置、把数字遮盖为【R…】的原句，空位后的单位如 %、亿、个百分点 保留）。",
 			InputSchema: body{"type": "object", "properties": body{}, "additionalProperties": false},
-		},
-		{
-			Name:        "run_sql",
-			Description: "在原始数据集的只读 SQLite 副本上执行一条 SELECT/WITH 查询，用于探查数据与验证口径。表名为数据集标识（d1、d2…），列名为字段名（中文列名请用双引号，如 \"实际金额\"），隐藏列 _row 为 1-based 原始行号。支持 SQLite 全部查询能力：WHERE、GROUP BY、HAVING、JOIN、子查询、CTE、窗口函数（RANK/ROW_NUMBER/LAG/SUM() OVER）、CASE、ROUND、ABS、NULLIF、COALESCE 等。整数相除会截断，算比例时请写 1.0 * a / b。",
-			InputSchema: body{
-				"type": "object",
-				"properties": body{
-					"sql":   body{"type": "string", "description": "一条只读 SQL"},
-					"limit": body{"type": "integer", "minimum": 1, "maximum": recomputeSQLMaxRows, "description": "最多返回的行数（默认 50）"},
-				},
-				"required": []string{"sql"},
-			},
 		},
 		{
 			Name:        "record_recomputation",
@@ -130,8 +110,6 @@ func (h *recomputeMCPHandler) call(ctx context.Context, name string, rawArgs jso
 	switch name {
 	case "get_recompute_context":
 		return h.getContext()
-	case "run_sql":
-		return h.runSQL(ctx, rawArgs)
 	case "record_recomputation":
 		return h.record(ctx, rawArgs)
 	case "submit_recomputation":
@@ -192,36 +170,6 @@ func recomputeTables(db *recomputeDB, inputs []conclusionDatasetInput) []body {
 		})
 	}
 	return tables
-}
-
-// runReadOnlySQL executes one exploratory query for run_sql (recompute and
-// arbitration domains).
-func runReadOnlySQL(ctx context.Context, db *recomputeDB, rawArgs json.RawMessage) mcpToolResult {
-	var args mcpRunSQLArgs
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return mcpToolError(body{"error": "invalid run_sql arguments: " + err.Error()})
-	}
-	limit := args.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	limit = min(limit, recomputeSQLMaxRows)
-	res, err := db.query(ctx, args.SQL, limit)
-	if err != nil {
-		return mcpToolError(body{"error": "SQL 执行失败：" + err.Error()})
-	}
-	return mcpToolOK(res)
-}
-
-// mcpRunSQLArgs are run_sql's arguments.
-type mcpRunSQLArgs struct {
-	SQL   string `json:"sql"`
-	Limit int    `json:"limit"`
-}
-
-// runSQL executes one exploratory read-only query.
-func (h *recomputeMCPHandler) runSQL(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
-	return runReadOnlySQL(ctx, h.db, rawArgs)
 }
 
 // mcpRecomputeResult is one entry of submit_recomputation.
@@ -413,7 +361,7 @@ func (s *Server) runRecompute(ctx context.Context, meta mcpSessionMeta, task *re
 	if err != nil {
 		return nil, err
 	}
-	defer handler.close()
+
 	token, cleanup := s.mcp.register(mcpRecomputeDomain, meta, handler, budget+time.Minute)
 	defer cleanup()
 	ctx = withoutConclusionRelay(ctx)

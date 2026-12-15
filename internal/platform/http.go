@@ -43,24 +43,24 @@ type Server struct {
 	// numberCheck is the conclusion number check mode; empty means enforce.
 	numberCheck string
 	// recompute is the independent recompute mode (RULEHUB_RECOMPUTE).
-	recompute    string
-	store        store
-	source       SampleSource
-	tables       map[string]engine.Table
-	cursorKey    []byte
-	apiTester    *apiconnection.Tester
-	credentials  connectionCredentials
-	rulePolisher *rulePolisher
+	recompute            string
+	store                store
+	source               SampleSource
+	tables               map[string]engine.Table
+	cursorKey            []byte
+	apiTester            *apiconnection.Tester
+	credentials          connectionCredentials
+	rulePolisher         *rulePolisher
 	piAgent              *piAgentClient
 	mcp                  mcpRegistry
 	mcpKeepaliveInterval time.Duration
 	internalURL          string
-	haierIAM     *haieriam.Client
-	iamAdmin     string
-	haierGrants  haierSessions
-	sceneSearch  *sceneSearch
-	dailyCache   *redis.Client
-	tokenLimiter authTokenLimiter
+	haierIAM             *haieriam.Client
+	iamAdmin             string
+	haierGrants          haierSessions
+	sceneSearch          *sceneSearch
+	dailyCache           *redis.Client
+	tokenLimiter         authTokenLimiter
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -248,16 +248,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMCP(w, r, mcpAnalysisDomain)
 		return
 	}
-	if r.URL.Path == mcpRecomputePath {
-		s.serveMCP(w, r, mcpRecomputeDomain)
-		return
-	}
-	if r.URL.Path == mcpArbitrationPath {
-		s.serveMCP(w, r, mcpArbitrationDomain)
-		return
-	}
-	if s.publicHost == "" && r.URL.Path == exampleOrdersPath {
-		rq.serveExampleOrders()
+	// 旧数值重算及示例数据入口不再提供运行服务。
+	if r.URL.Path == mcpRecomputePath || r.URL.Path == mcpArbitrationPath || r.URL.Path == exampleOrdersPath {
+		rq.fail(missing())
 		return
 	}
 	if r.URL.Path == adminPath+"/auth/login" && r.Method == http.MethodGet {
@@ -442,6 +435,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		}
 		value := s.sessionView(account)
 		value["haierIAMConfigured"] = s.haierIAM != nil
+		value["httpApiEnabled"] = s.apiTester.HasEndpoints()
 		return value, 200, nil
 	case "/auth/logout":
 		if rq.r.Method != http.MethodPost {
@@ -477,7 +471,8 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		parts[4] == "rule-conclusion-preview"
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
 	topicPreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && parts[2] == "topics" && parts[4] == "effect-preview"
-	rulePreflight := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
+	ruleTrial := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify")
+	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
 	writesState := write && !scenePreview && !topicPreview && !rulePreflight
 	txOptions := pgx.TxOptions{}
 	if rulePreflight || scenePreviewHistory || topicPreviewHistory {
@@ -496,6 +491,12 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	rq.tx, rq.tenant = tx, tenant
+	if ruleTrial {
+		if parts[4] != "rule-trial" {
+			return s.compileRequest(rq, parts[3], parts[4])
+		}
+		return s.oracleRuleTrial(rq, parts[3])
+	}
 	if scenePreview {
 		return s.sceneAgentRequest(rq, parts[2], parts[3], parts[4])
 	}

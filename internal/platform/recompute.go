@@ -12,30 +12,7 @@ import (
 	"time"
 )
 
-// Independent recomputation ("重算") checks a unit conclusion's figures by a
-// second, isolated path before the conclusion is delivered:
-//
-//  1. The figures of the submitted conclusion are turned into claims: each
-//     number in a paragraph, bullet or table cell is masked as a slot
-//     (【R3】%), with its location (section, row, column).
-//  2. A separate recompute agent gets only the logic rules, the design, the
-//     parameters, the authorized datasets (d1…) and the masked claims. It
-//     never sees the main agent's processing, processed datasets or values,
-//     so it cannot copy them; it derives each figure on its own with SQL over
-//     an in-memory SQLite copy of the raw data (recompute_sql.go).
-//  3. For each claim it submits the SQL that yields the figure; the platform
-//     runs that SQL itself and takes the value from the result, so no figure
-//     is typed by a model.
-//  4. The platform compares each recomputed value with the displayed number
-//     at its display precision and unit (the number ledger's rounding
-//     windows). Disagreements go back to the main agent with the recompute
-//     SQL, through the same gate as processing verification; the main agent
-//     fixes its figures or disputes a claim with a reason. Results are cached
-//     by claim, so a resubmission only recomputes new or reworded claims.
-//
-// Mode (RULEHUB_RECOMPUTE): off, audit (record only) or enforce (default:
-// send disagreements back at most recomputeGateMaxRejects times, then deliver
-// marked unverified).
+// 原数字重算的状态与比对逻辑保留供历史报告使用。线上不再构造独立数据库。
 const (
 	recomputeOff     = "off"
 	recomputeAudit   = "audit"
@@ -215,24 +192,14 @@ type recomputeDispute struct {
 	Reason string `json:"reason"`
 }
 
-// ConfigureRecompute sets the independent recompute gate's mode: off, audit
-// or enforce (default).
+// ConfigureRecompute 拒绝开启已退役的临时数据库重算，避免误以为仍有双路保障。
 func (s *Server) ConfigureRecompute(mode string) error {
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	switch mode {
-	case "", recomputeOff, recomputeAudit, recomputeEnforce:
-		s.recompute = mode
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", recomputeOff:
 		return nil
+	default:
+		return errors.New("embedded recomputation is retired; RULEHUB_RECOMPUTE must be off")
 	}
-	return errors.New("RULEHUB_RECOMPUTE must be off, audit or enforce")
-}
-
-// recomputeMode returns the configured recompute mode, enforce by default.
-func (s *Server) recomputeMode() string {
-	if s.recompute == "" {
-		return recomputeEnforce
-	}
-	return s.recompute
 }
 
 // recomputeSlot is the mask a claim's digits are replaced with.

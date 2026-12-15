@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"rulehub/internal/engine"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ const maxSynthesisEvidencePerUnit = 40
 // topicUnitConclusion is one analysis unit's outcome as seen by the topic layer:
 // the unit's own conclusion (if any) plus how complete the data behind it was.
 type topicUnitConclusion struct {
+	facts       []engine.VerifiedFact
 	SectionCode string                 `json:"sectionCode"`
 	Unit        string                 `json:"unit"`
 	Status      string                 `json:"status"`

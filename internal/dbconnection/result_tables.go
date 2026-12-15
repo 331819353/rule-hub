@@ -64,7 +64,13 @@ type ResultTarget struct {
 
 func NewResultTarget(cfg Config) (ResultTarget, error) {
 	cfg, err := Normalize(cfg)
-	return ResultTarget{config: cfg}, err
+	if err != nil {
+		return ResultTarget{}, err
+	}
+	if !SharedBusinessTarget(cfg) {
+		return ResultTarget{}, ErrUnsupported
+	}
+	return ResultTarget{config: cfg}, nil
 }
 
 func withPostgresResult(ctx context.Context, cfg Config, password string, run func(pgx.Tx) error) error {

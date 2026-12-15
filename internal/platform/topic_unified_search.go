@@ -217,9 +217,10 @@ func (topic *topicConfig) discardResolvedSearch() bool {
 
 func topicDraftConfig(raw json.RawMessage) (json.RawMessage, error) {
 	topic, err := configDecode[topicConfig](raw)
-	if err != nil || !topic.discardResolvedSearch() {
+	if err != nil || !topic.discardResolvedSearch() && topic.Compiled == nil {
 		return raw, err
 	}
+	topic.Compiled = nil
 	return json.Marshal(topic)
 }
 

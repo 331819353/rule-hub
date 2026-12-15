@@ -20,7 +20,7 @@ func arbitrationTestTask(t *testing.T) *arbitrationTask {
 		Cases: []arbitrationCase{{
 			ID: "R1", Location: "概况", Text: "线上销售额 180 元",
 			ConclusionValue: "180", ConclusionReason: "含退款冲回",
-			RecomputeValue: "170", RecomputeSQL: `SELECT SUM("金额") FROM d1 WHERE "渠道" = '线上'`,
+			RecomputeValue: "170", RecomputeSQL: "online",
 			number: nums[0], recompute: mustRat(t, "170"),
 		}},
 	}
@@ -44,11 +44,8 @@ func submitVerdicts(h *arbitrationMCPHandler, verdicts ...body) mcpToolResult {
 
 func TestArbitrationSubmitValidatesVerdicts(t *testing.T) {
 	ctx := context.Background()
-	h, err := newArbitrationMCPHandler(ctx, arbitrationTestTask(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.close()
+	task := arbitrationTestTask(t)
+	h := &arbitrationMCPHandler{task: task, db: salesEvidence(task.Inputs)}
 	if res := h.call(ctx, "get_arbitration_context", nil); res.IsError {
 		t.Fatalf("context: %+v", res)
 	}
@@ -59,8 +56,8 @@ func TestArbitrationSubmitValidatesVerdicts(t *testing.T) {
 		want    string
 	}{
 		{"conclusion without SQL", body{"claim": "R1", "side": "conclusion", "reason": reason}, "须附上"},
-		{"conclusion SQL disagrees", body{"claim": "R1", "side": "conclusion", "reason": reason, "sql": `SELECT SUM("金额") FROM d1 WHERE "渠道" = '线上'`}, "不符"},
-		{"recompute SQL disagrees", body{"claim": "R1", "side": "recompute", "reason": reason, "sql": `SELECT SUM("金额") FROM d1`}, "与重算值"},
+		{"conclusion SQL disagrees", body{"claim": "R1", "side": "conclusion", "reason": reason, "sql": "online"}, "不符"},
+		{"recompute SQL disagrees", body{"claim": "R1", "side": "recompute", "reason": reason, "sql": "total"}, "与重算值"},
 		{"short reason", body{"claim": "R1", "side": "recompute", "reason": "对"}, "reason"},
 		{"unknown id", body{"claim": "R9", "side": "recompute", "reason": reason}, "缺少裁定"},
 	}
@@ -74,7 +71,7 @@ func TestArbitrationSubmitValidatesVerdicts(t *testing.T) {
 		}
 	}
 	res := submitVerdicts(h, body{"claim": "r1", "side": "conclusion", "reason": reason + "，另含退款冲回 10 元",
-		"sql": `SELECT SUM("金额") + 10 FROM d1 WHERE "渠道" = '线上'`})
+		"sql": "adjusted"})
 	if res.IsError {
 		t.Fatalf("valid verdict rejected: %+v", res.StructuredContent)
 	}
@@ -88,16 +85,12 @@ func TestArbitrationSubmitValidatesVerdicts(t *testing.T) {
 func fakeArbiter(t *testing.T, side string, seen *[]*arbitrationTask) arbitrationRunner {
 	return func(ctx context.Context, task *arbitrationTask, budget time.Duration) (map[string]arbitrationVerdict, error) {
 		*seen = append(*seen, task)
-		h, err := newArbitrationMCPHandler(ctx, task)
-		if err != nil {
-			return nil, err
-		}
-		defer h.close()
+		h := &arbitrationMCPHandler{task: task, db: salesEvidence(task.Inputs)}
 		var verdicts []body
 		for _, c := range task.Cases {
 			v := body{"claim": c.ID, "side": side, "reason": "L1 线上占比按金额口径计算"}
 			if side == verdictConclusion {
-				v["sql"] = `SELECT SUM("金额") + 10 FROM d1 WHERE "渠道" = '线上'`
+				v["sql"] = "adjusted"
 			}
 			verdicts = append(verdicts, v)
 		}

@@ -94,6 +94,9 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	if err != nil {
 		return false, err
 	}
+	if _, err = s.apiTester.Validate(settings); err != nil {
+		return false, apiValidationProblem(err)
+	}
 	sameTarget := settings.BaseURL == previous.BaseURL
 	if !sameTarget && input.QueryInputs == nil {
 		settings.QueryInputs = nil
@@ -145,6 +148,9 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 }
 
 func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, credentials apiconnection.Credentials) (sourceCheck, error) {
+	if _, err := s.apiTester.Validate(settings); err != nil {
+		return sourceCheck{}, apiValidationProblem(err)
+	}
 	if settings.AuthType == "haier_iam" {
 		return s.checkHaierConnection(rq, settings)
 	}

@@ -1,0 +1,132 @@
+{
+  "retail": [
+    {
+      "ruleId": "L1",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "同月销售与目标",
+      "instruction": "按门店和月份合计各品类销售额，将元换算成万元，再核对同月唯一的门店目标。",
+      "datasetIds": [],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "L2",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "同店完成率",
+      "instruction": "完成率按百分比四舍五入至两位，低于 90% 提醒未达标，达到 110% 提醒超额。新店免考核，目标缺失或为零时不计算。",
+      "datasetIds": [],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "L3",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "每平方米销售额",
+      "instruction": "销售额（元）除以门店面积。面积必须一致且大于零，否则留空并提示。",
+      "datasetIds": [
+        "sales"
+      ],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "S1",
+      "type": "highlight",
+      "weight": 50,
+      "enabled": true,
+      "name": "门店排序与提醒",
+      "instruction": "按每平方米销售额从高到低排列，缺值放最后。未达标标红加粗，超额标绿，新店弱化。",
+      "datasetIds": [],
+      "excludedDatasetIds": []
+    }
+  ],
+  "domestic": [
+    {
+      "ruleId": "R1",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "限定产业",
+      "instruction": "按父子编码定位所选产业，趋势按所属产业匹配，父级与子级不能相加。",
+      "datasetIds": [],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "R2",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "区分当月与累计",
+      "instruction": "按所选月份分别读取当月金额和年累计金额。",
+      "datasetIds": [],
+      "excludedDatasetIds": [
+        "trend"
+      ]
+    },
+    {
+      "ruleId": "R3",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "收入完成率",
+      "instruction": "以实际收入除以收入目标。不高于 80% 时提示，达到 100% 时提示完成目标，其余省略。",
+      "datasetIds": [
+        "revenue"
+      ],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "R4",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "利润完成率",
+      "instruction": "正目标按实际利润除以目标，负目标用 2 减去这个比值。目标为零时不计算。",
+      "datasetIds": [
+        "profit"
+      ],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "R5",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "检查历史完整性",
+      "instruction": "逐月检查年初至上月的利润，缺失不能当作零。一月无需前月。",
+      "datasetIds": [
+        "trend"
+      ],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "R6",
+      "type": "other",
+      "weight": 50,
+      "enabled": true,
+      "name": "判断年内首次亏损",
+      "instruction": "当月亏损且年内此前各月均完整、没有亏损才提示首亏。有历史亏损时排除首亏。",
+      "datasetIds": [
+        "profit",
+        "trend"
+      ],
+      "excludedDatasetIds": []
+    },
+    {
+      "ruleId": "R7",
+      "type": "layout",
+      "weight": 50,
+      "enabled": true,
+      "name": "金额与顺序",
+      "instruction": "按收入、利润的顺序展示，金额使用万元，省略未命中的提示。",
+      "datasetIds": [
+        "revenue",
+        "profit"
+      ],
+      "excludedDatasetIds": []
+    }
+  ]
+}

@@ -32,7 +32,7 @@ func dailyCacheDeadline(at time.Time) time.Time {
 // Pinning the day at request start keeps late completions out of tomorrow's cache.
 func newDailyCacheEntry(client *redis.Client, at time.Time, namespace, identity string) dailyCacheEntry {
 	expires := dailyCacheDeadline(at)
-	key := "rulehub:" + namespace + ":v1:" + at.In(expires.Location()).Format(time.DateOnly) + ":" + identity
+	key := "rulehub:local:" + namespace + ":v1:" + at.In(expires.Location()).Format(time.DateOnly) + ":" + identity
 	return dailyCacheEntry{client: client, key: key, expires: expires}
 }
 

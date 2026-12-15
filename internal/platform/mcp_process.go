@@ -2,7 +2,7 @@ package platform
 
 import (
 	"cmp"
-	"context"
+
 	"fmt"
 	"math/big"
 	"slices"
@@ -42,14 +42,6 @@ const (
 //	compare_period  period + mode (mom|yoy) + partitionBy + fields: the
 //	          previous period's value and the change in percent
 //	pivot     groupBy + field + one metric: field's values become columns
-//	sql       sql (+ tables): one read-only DuckDB SELECT over table input;
-//	          escape hatch with downgraded trust (mcp_process_sql.go)
-//
-// aggregate (and pivot) metrics also take ratio_of_sums: sum(field) /
-// sum(denominator) * scale, the overall rate of a group.
-//
-// RuleRef names the polished logic rule (e.g. "L1") the step implements, so
-// every processed dataset records which rule produced which change.
 type mcpProcessStep struct {
 	Op         string             `json:"op"`
 	RuleRef    string             `json:"ruleRef,omitempty"`
@@ -75,8 +67,7 @@ type mcpProcessStep struct {
 	Windows     []mcpWindowFunc `json:"windows,omitempty"`
 	Period      string          `json:"period,omitempty"`
 	Mode        string          `json:"mode,omitempty"`
-	// SQL and Tables apply to sql: the query and the extra datasets it
-	// reads (each as a table named by its id).
+	// 仅为读取历史记录保留字段。执行器拒绝 sql。
 	SQL    string   `json:"sql,omitempty"`
 	Tables []string `json:"tables,omitempty"`
 }
@@ -375,9 +366,9 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		case "pivot":
 			rows, columns, detail, err = processPivot(rows, columns, step)
 		case "sql":
-			rows, columns, detail, err = processSQL(context.Background(), rows, columns, step, resolve, source, joinedNames)
+			err = fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤")
 		default:
-			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, sql)", step.Op)
+			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot)", step.Op)
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set

@@ -24,27 +24,27 @@ type store struct{ db *pgxpool.Pool }
 type tenantState struct {
 	pendingAudit           []auditEntry
 	release                *releaseManifest
-	ID                     string                           `json:"tenantId"`
-	Name                   string                           `json:"name"`
-	Status                 string                           `json:"status"`
-	Members                map[string]string                `json:"members"`
-	MemberDisabled         map[string]bool                  `json:"memberDisabled,omitempty"`
-	Invitations            json.RawMessage                  `json:"invitations,omitempty"`
-	PreviousStatus         string                           `json:"previousStatus,omitempty"`
-	MemberGrants           map[string]map[string]grant      `json:"memberGrants"`
-	Resources              map[string]map[string]*object    `json:"resources"`
-	Callers                map[string]*caller               `json:"callers"`
-	Tokens                 map[string]*tokenRecord          `json:"tokens"`
-	Sources                map[string]sourceRegistration    `json:"sources,omitempty"`
-	ResultRegistrations    map[string]resultRegistration    `json:"resultRegistrations,omitempty"`
-	ParameterAssets        map[string]parameterAsset        `json:"parameterAssets,omitempty"`
-	SourceChecks           map[string]sourceCheck           `json:"sourceChecks"`
-	Audit                  []auditEntry                     `json:"audit"`
-	VersionReferencePolicy int                              `json:"versionReferencePolicy,omitempty"`
-	ReleaseRevision        int                              `json:"releaseRevision,omitempty"`
-	OutputServicePolicy    int                              `json:"outputServicePolicy,omitempty"`
-	OwnershipPolicy        int                              `json:"ownershipPolicy,omitempty"`
-	CapabilityGaps         json.RawMessage                  `json:"capabilityGaps,omitempty"`
+	ID                     string                        `json:"tenantId"`
+	Name                   string                        `json:"name"`
+	Status                 string                        `json:"status"`
+	Members                map[string]string             `json:"members"`
+	MemberDisabled         map[string]bool               `json:"memberDisabled,omitempty"`
+	Invitations            json.RawMessage               `json:"invitations,omitempty"`
+	PreviousStatus         string                        `json:"previousStatus,omitempty"`
+	MemberGrants           map[string]map[string]grant   `json:"memberGrants"`
+	Resources              map[string]map[string]*object `json:"resources"`
+	Callers                map[string]*caller            `json:"callers"`
+	Tokens                 map[string]*tokenRecord       `json:"tokens"`
+	Sources                map[string]sourceRegistration `json:"sources,omitempty"`
+	ResultRegistrations    map[string]resultRegistration `json:"resultRegistrations,omitempty"`
+	ParameterAssets        map[string]parameterAsset     `json:"parameterAssets,omitempty"`
+	SourceChecks           map[string]sourceCheck        `json:"sourceChecks"`
+	Audit                  []auditEntry                  `json:"audit"`
+	VersionReferencePolicy int                           `json:"versionReferencePolicy,omitempty"`
+	ReleaseRevision        int                           `json:"releaseRevision,omitempty"`
+	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
+	OwnershipPolicy        int                           `json:"ownershipPolicy,omitempty"`
+	CapabilityGaps         json.RawMessage               `json:"capabilityGaps,omitempty"`
 }
 
 type object struct {
@@ -71,17 +71,18 @@ type publication struct {
 }
 
 type version struct {
-	Manifest    *releaseManifest      `json:"releaseManifest,omitempty"`
-	Version     int                   `json:"version"`
-	Config      json.RawMessage       `json:"config"`
-	ChangeNote  string                `json:"changeNote"`
-	By          string                `json:"publishedBy"`
-	ByAccount   string                `json:"publishedByAccount,omitempty"`
-	ByName      string                `json:"publishedByName,omitempty"`
-	At          time.Time             `json:"publishedAt"`
-	Retired     bool                  `json:"retired"`
-	Restored    *int            `json:"restoredFromVersion,omitempty"`
-	RulePackage json.RawMessage `json:"rulePackage,omitempty"`
+	Manifest    *releaseManifest `json:"releaseManifest,omitempty"`
+	Version     int              `json:"version"`
+	Config      json.RawMessage  `json:"config"`
+	ChangeNote  string           `json:"changeNote"`
+	By          string           `json:"publishedBy"`
+	ByAccount   string           `json:"publishedByAccount,omitempty"`
+	ByName      string           `json:"publishedByName,omitempty"`
+	At          time.Time        `json:"publishedAt"`
+	Retired     bool             `json:"retired"`
+	Restored    *int             `json:"restoredFromVersion,omitempty"`
+	RuleReview  *ruleReview      `json:"ruleReview,omitempty"`
+	RulePackage json.RawMessage  `json:"rulePackage,omitempty"`
 
 	// The saved analysis-unit revision used to create this release.
 	SourceDraftRevision int `json:"sourceDraftRevision,omitempty"`

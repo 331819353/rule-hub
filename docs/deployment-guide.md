@@ -1,23 +1,30 @@
 # 部署文档
 
+## 当前本机部署边界
+
+Go 服务使用 `rulehub` Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。开发机的 HTTP API 连接器可见，`RULEHUB_HTTP_API_BASES` 保持空白，后端在保存、测试和取数前均拒绝未授权基址。只有经明确授权才可加入完整基址，多个基址以逗号分隔，不含查询串或凭据。未部署 HTTP 模拟服务。
+
+MySQL 的共享容器证书没有主机名。包装脚本从已有容器读取公开证书指纹供 Go 核对，证书更新后重新部署应用。StarRocks 在本机专用容器网络中使用既有 MySQL 协议端口。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
+
 本文说明 Rule Hub 的本地容器编排、环境变量配置、单机容器生产拓扑、发布检查及备份恢复流程。系统组件边界见[项目架构文档](project-architecture.md)，验收回归见[测试文档](test-plan.md)。
 
 ## 本地 Compose 部署
 
-在仓库根目录使用 Podman 和支持 `--wait` 的 Compose 提供程序。macOS 上先运行 `podman machine list`。若虚拟磁盘位于外接盘，先确认磁盘已挂载，再按需运行 `podman machine start`。
+macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机。使用现有 `mock-data` 网络，平台仅连接 `mock-pgvector:5432/mock_data`，账号为 `mock_app`。启动前核对 PostgreSQL 17、`public.vector` 扩展和已授权创建的 `rulehub` Schema。应用将搜索路径固定为 `rulehub,public`，身份不匹配时在迁移前退出。
 
 ```sh
 podman image ls
-podman compose config --services
-podman compose up --build -d --wait
-podman compose ps
-curl -fsS http://127.0.0.1:8080/healthz
+scripts/rulehub-compose config --services
+scripts/rulehub-compose build pi rulehub
+scripts/rulehub-compose up --no-deps --no-build -d --wait pi rulehub
+scripts/rulehub-compose ps
+curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-- 仅启动 `rulehub`（Go 与 React 静态资源）、`pi`（内置 `skills/`）和 `postgres`（PostgreSQL 与 pgvector）。初次启动使用新卷，初始化平台库和表结构，不导入业务数据或连接其他数据库。
-- 宿主机仅在回环地址发布管理台与 API（默认 `8080`）和 PostgreSQL（默认 `55432`）。上面的健康检查端口应与 `RULEHUB_HTTP_PORT` 一致，返回 `{"status":"ready"}` 表示平台库就绪。
-- Pi 仅在容器内网监听 `http://pi:8091`，通过 `RULEHUB_INTERNAL_URL=http://rulehub:8080` 回调 Go。规则润色直接请求模型，部署不依赖 Redis。
-- 复用本机镜像时，可在 `compose.override.yaml` 中为两个应用的 `build.args.NODE_IMAGE` 指定同一个完整镜像名，为 `rulehub` 设置 `build.args.GO_IMAGE`。PostgreSQL 的镜像主版本须与数据卷一致。
+- Compose 只管理 `rulehub` 和 `pi` 两个应用。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
+- 连接配置来自 `~/.config/local-mock-db/connections.env`。Compose 通过 secret 挂载平台库密码，宿主机直接运行可传入 `MOCK_PGVECTOR_{HOST,PORT,DATABASE,USER,PASSWORD}`。移除旧的 `RULEHUB_DATABASE_URL` 设置，保留原库停用状态及数据卷。
+- Pi 仅在容器内网监听 `http://pi:8091`。Redis 默认关闭，若单独启用仅允许共用 Redis 7.4 的 DB 0，键前缀为 `rulehub:local:`。嵌入式数据库重算保持 `off`。
+- 旧版本地覆盖文件若含 `postgres` 服务，移除这一配置项后再检查服务列表。保留两个应用原有的镜像选择和连接密钥，勿用清卷或清理孤立容器选项。
 
 ### 环境变量与配置矩阵
 
@@ -35,20 +42,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 | Pi 上下文窗口（可选） | `RULEHUB_PI_MODEL_CONTEXT_WINDOW` | 模型上下文窗口 token 数，16384–1048576，默认 131072；每轮输出上限会被压到「窗口 − 已有输入」以内，设得比模型实际窗口小会使长运行后期每轮只能输出极少内容。Pi 也以它计算上下文预算：对话超出约窗口的 90%（扣除输出预留与系统提示）时省略较早的工具结果，因此设得比实际窗口大会使省略来得太晚、更依赖服务商报错后的重发 |
 | 推理成本统计（可选） | `RULEHUB_PI_USD_PER_MILLION` | JSON 对象（`input`、`output`、`cacheRead`、`cacheWrite` 单价），用于 `pi_agent_run` 日志估算费用 |
 
-仅在隔离的合成样例测试实例中，可启用测试登录构建并省略海尔 IAM 配置：
-
-```sh
-RULEHUB_ENABLE_TEST_LOGIN=1 podman compose up --build -d --wait
-```
-
-多实例并存时指定独立项目名和空闲端口（保留原实例的数据卷与连接加密密钥）：
-
-```sh
-RULEHUB_HTTP_PORT=18080 RULEHUB_POSTGRES_PORT=55433 \
-  podman compose -p rule-hub-compose up --build -d --wait
-```
-
-使用 `podman compose stop` 暂停服务，使用 `podman compose up -d --wait` 恢复运行（带 `-p` 时保持一致）。PostgreSQL 数据、连接加密密钥与自动生成的 Pi 令牌保存在命名卷中，重建容器后继续沿用。
+测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub pi`，恢复使用上面的定向启动命令。
 
 ## 全局统一 Pi Agent 服务
 
@@ -69,8 +63,8 @@ npm start --prefix assistant
 
 | 环境 | 依赖与隔离 |
 | --- | --- |
-| 本地开发 | Podman Compose 启动 PostgreSQL（pgvector）、Go（含前端静态资源）与全局统一 Pi Agent。新实例从空白项目开始 |
-| 联调与验收 | 独立平台库、凭据与服务账号，逐一验证数据库/HTTP 源、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
+| 本地开发 | Podman Compose 启动 Go 与 Pi，平台库使用共享 PostgreSQL 的 rulehub Schema |
+| 联调与验收 | 共用同一批已批准实例，使用专属表和验收版本，逐一验证业务数据库、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
 | 生产 | 单机容器拓扑：反向代理终止 HTTPS 并转发管理台与对外结论 API；Go、Pi 和 PostgreSQL 位于容器私网 |
 
 - 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保对外结论 SSE（`text/event-stream`）及管理台 NDJSON 活动流不被缓冲截断。
@@ -88,11 +82,11 @@ location / {
 
 ## 生产发布流程与限流配额
 
-1. **准备依赖**：初始化平台 PostgreSQL（含 pgvector），配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
+1. **准备依赖**：核对共享 PostgreSQL 的项目 Schema 和 pgvector，配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
 2. **应用迁移与备份**：先备份平台库并记录当前构建标识，由单一迁移入口执行向后兼容的数据库迁移。
 3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
-5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。单元结论的独立重算由 `RULEHUB_RECOMPUTE` 控制：`enforce`（默认）在提交闸门内另起一个 Pi 会话（技能 `recompute`，MCP 端点 `/internal/v1/mcp/recompute`），只依据规则与原始数据用 SQL 重算结论数字，存在差异时退回修正至多 2 次后标记为未通过；`audit` 只记录；`off` 关闭。每个单元至多 2 次重算运行，每次不超过 150 秒且为主 Agent 修正预留 45 秒，时间不足时跳过并在结果中说明，因此开启后单元结论耗时会增加。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
+5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。旧版独立重算已停用，`RULEHUB_RECOMPUTE` 只接受 `off` 或未设置。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
 
 ## 观察、回退与恢复
 

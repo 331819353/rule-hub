@@ -6,22 +6,27 @@
 
 | 层级 | 命令 | 覆盖范围 |
 | --- | --- | --- |
-| Go 后端单元与集成测试 | `go test ./...` | 资产连接器、结果表与行列授权、分析单元预览、固定 LLM 规则润色（含 `RULEHUB_POLISH_MODEL_*` 回退与缓存）、双域 MCP Server（`rule-config` & `analysis-topic`）、确定性规则发布、结论网关、限流、异步作业、审计与 `docs` 检索 |
-| 全局统一 Pi Agent 测试 | `npm run build --prefix assistant && npm test --prefix assistant` | `GET /healthz`、`POST /internal/v1/agent/run`（JSON 与 NDJSON 活动流）、Skill 加载（`rule-configuration` / `analysis-topic`）、MCP HTTP JSON-RPC Client（Mock MCP + Mock OpenAI 模型端点）、校验重试与错误处理 |
-| 前端类型检查与构建 | `npx tsc --noEmit && npm run build --prefix frontend` | 无工作区助手残留、仅结论输出与 API Key UI、规则润色与结构化单元结论预览、分析主题结论预览 |
-| Python SDK 与 MCP 适配器测试 | `python3 -m unittest discover -s sdk` | 仅结论 Python SDK 客户端（`discover_topics`、`openapi`、`parameters`、`query`/`conclusions`、异步 `job`/`execution`、拒绝 `rules`/`data`）与只读 stdio MCP 工具协议回归（安装 `sdk/requirements-mcp.txt` 时运行完整协议测试） |
-| 结论新鲜度脚本离线回归 | `python3 -m unittest scripts/test_check_freshness.py` | `check_freshness.py` 以异步任务（提交、轮询、取回执行结果）查询 `output: "conclusions"`，覆盖新鲜/过期/缺失/非法/未来判定、任务失败、响应结构不符、总时长超时及拒绝旧版 `rules`/`data` 配置 |
-| 本地工单闭环冒烟 | `python3 scripts/smoke.py` | 结果表登记与权限、数据库连接生命周期、分析单元预览与发布、规则配置确定性发布、仅结论主题发布、API Key 发现/OpenAPI/参数/撤权、所有权转移，以及确认助手和旧版 `rules`/`data`/`execution-plan` 已下线 |
-| 五源端到端参数与权限回归 | `python3 scripts/smoke_five_sources.py` | PostgreSQL、Oracle、MySQL、StarRocks 和 HTTP API 五种数据源（各 12,004 条合成记录）的 31 项统一参数类型/映射/区间/空值、组织与字段权限、PostgreSQL 物理列裁剪及仅结论外部参数契约 |
-| 规则配置发布与结论契约回归 | `python3 scripts/smoke_rule_plans.py` | MySQL + HTTP 双源下规则配置空规则拒绝、未解决润色冲突阻断（`422 RULE_OPTIMIZATION_CONFLICTS`）、无脚本确定性发布、仅结论 API Key 与多版本固定读取（支持 `--release-binary` 复验正式构建） |
-| 统一参数前端 E2E 与 IAM 回归 | `npm run test:e2e --prefix frontend`（调用 `scripts/smoke_parameter_editor.py`） | Playwright 浏览器配置与发布统一参数、海尔 IAM OAuth 回调与会话续期、并发管理员降级保护、24 小时调用指标与混合审计日志 |
+| 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建全部 Go 包 |
+| Oracle 试点 | `python3 -B scripts/seed_rulehub_pilots.py --apply` | 仅对已核准的共享实例装载项目表。复跑不覆盖已有行，先核对表身份和预期行数 |
+| 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `MOCK_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
+| 本机管理端验收 | `python3 -B scripts/smoke_rulehub_review.py` | 见 [README](../README.md) 的连接配置。首次仅创建两个本机验收版本，验证必填确认、过期摘要和幂等。以后复用已发布对象核对范围、试算和版本，不重复发布 |
+| 业务审阅页面 | `npm run test:e2e --prefix frontend` | 用 `RULEHUB_E2E_BASE_URL` 指定已运行的本机测试登录实例。双路编制、两次确认、窄屏、退出重开和 HTTP API 未授权状态，浏览器不实际发布 |
+| 管理台与全局 Pi | `npm run build --prefix frontend` 及 `npm test --prefix assistant` | 前端类型检查和构建，Pi 协议与工具回归 |
+
+进一步验收仅对标明本机验收的编号运行。编制和可选模式会调用配置的模型，固定模式不会。
+
+- `python3 -B scripts/smoke_compiled.py --count 20 --delivery --optional` 检查固定报告、智慧综合、深度筛选、SSE、章节查询、异步幂等和历史取回。交付检查只为验收主题签发短暂使用的凭据，并在结束时撤销。
+- `scripts/seed_rulehub_metrics.py --apply` 需由 Python 3 执行。用已接入共享网络的 Go 构建环境传入两种密码、MySQL 公开证书指纹和 `RULEHUB_VERIFY_DIALECTS=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestSharedMeasureDialects$'`。对照两种单源及两个跨源方向的产线、银行、电商和住院日口径。随后按 README 执行 `smoke_cross_source.py`。
+- `python3 -B scripts/verify_rulehub_switch.py` 盘点当前版本。附加 `--drill` 只允许指定零售验收主题按 v1、v2、v1 演练回切并比较报告，重复运行保留原有版本。
+
+旧版临时建库、自动部署五源及 HTTP 数据模拟入口已停用。以下工单及多行业场景保留为待迁移的业务验收参考。线上路径以部署文档为准。共享实例的验收在本机单独执行，托管 CI 不启动数据库。
 
 ## 新架构关键验收矩阵
 
 | 验收项 | 操作 | 预期结果 |
 | --- | --- | --- |
 | 固定 LLM 规则润色 | 触发 `POST .../rule-configurations/{code}/rule-optimization`（分别验证独立 `RULEHUB_POLISH_MODEL_*` 与回退 `RULEHUB_PI_MODEL_*`） | 由 Go 固定 LLM 客户端执行（`temperature=0`），不调用 Pi Agent；返回 `summary`、`logicCards`、`styleCards`、`fieldNotes` 与 `conflicts`；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
-| 无脚本确定性发布 | 保存合法规则草稿后调用 `POST .../rule-configurations/{code}/publish`；另测试含未解决 `conflicts` 的草稿与旧 `/execution-plan` 路由 | 合法草稿直接冻结分析单元版本引用与规则/润色快照发布成功，无需编译或试跑 JS 脚本；存在未解决冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`；`/execution-plan` 返回 `404` |
+| 无脚本确定性发布 | 保存规则草稿，经 `/validate`、`/rule-compile`、`/rule-verify` 核对并携带 `ruleReviewDigest` 和 `verifiedDigest` 调用 `POST .../rule-configurations/{code}/publish`；另测试含未解决 `conflicts` 的草稿与旧 `/execution-plan` 路由 | 合法草稿直接冻结分析单元版本引用与规则/润色快照发布成功，无需编译或试跑 JS 脚本；存在未解决冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`；`/execution-plan` 返回 `404` |
 | 规则配置单元结论预览 | 调用 `POST .../rule-configurations/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度全局 Pi Agent（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，逐 token 推送 HTML 增量，连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
 | 对外接口仅保留结论 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`、`conclusions/parameters`，以及尝试访问 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | 仅返回 `outputs: { conclusions: <v> }` 与结论 OpenAPI 契约；旧规则与数据服务路由均返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |
@@ -53,4 +58,4 @@
 
 ## 多行业场景回归
 
-`scripts/industry_fixtures.py` 生成零售（门店销售与目标）、制造（产线产量、良率与停机）、银行（分支机构贷款质量，总行→分行→支行层级）、电商（渠道周度转化与投放）、医院（科室运营与标准）五个行业的 Oracle 测试数据（`scripts/industry-scenes.sql`），`--expected` 按各场景规则输出期望结论数字与分支。各场景使用不同的参数（月份、工厂、周次）、数据形态（明细行重复属性、合计行、层级汇总、零值分母、加权平均）与规则写法，用于验证润色、表述断言（逐行对象）、独立重算与仲裁不依赖某一场景。将 SQL 以 HA_ANALYST 执行后注册结果表、配置场景与规则，再对比预览结论与期望值。
+首批在共享 Oracle 上运行门店及预算试点。保留历史样例构造逻辑，禁止直接执行会删除或重建对象的旧样例 SQL。制造、银行、电商、医院等待方言和跨源执行阶段迁移。

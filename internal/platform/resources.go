@@ -28,17 +28,21 @@ type section struct {
 	FollowCurrent     bool   `json:"followCurrent,omitempty"`
 }
 type topicConfig struct {
-	Name                    string                  `json:"name"`
-	Description             string                  `json:"description"`
-	DesignMarkdown          string                  `json:"designMarkdown,omitempty"`
-	DailyCacheEnabled       bool                    `json:"dailyCacheEnabled,omitempty"`
-	DesignAttachments       []topicAttachment       `json:"designAttachments,omitempty"`
-	Sections                []section               `json:"sections"`
-	SearchParameters        []topicSearchParameter  `json:"searchParameters,omitempty"`
-	UnifiedSearchParameters []topicUnifiedParameter `json:"unifiedSearchParameters,omitempty"`
-	AutomaticSearch         *topicAutomaticSearch   `json:"automaticSearch,omitempty"`
-	DatasetInputsResolved   bool                    `json:"datasetInputsResolved,omitempty"`
-	Outputs                 *topicOutputs           `json:"outputs,omitempty"`
+	ExecutionUSD            float64                   `json:"executionUSD,omitempty"`
+	ExecutionMode           string                    `json:"executionMode,omitempty"`
+	ExecutionBudget         int                       `json:"executionBudget,omitempty"`
+	Compiled                *engine.CompiledTopicPlan `json:"compiledTopicPlan,omitempty"`
+	Name                    string                    `json:"name"`
+	Description             string                    `json:"description"`
+	DesignMarkdown          string                    `json:"designMarkdown,omitempty"`
+	DailyCacheEnabled       bool                      `json:"dailyCacheEnabled,omitempty"`
+	DesignAttachments       []topicAttachment         `json:"designAttachments,omitempty"`
+	Sections                []section                 `json:"sections"`
+	SearchParameters        []topicSearchParameter    `json:"searchParameters,omitempty"`
+	UnifiedSearchParameters []topicUnifiedParameter   `json:"unifiedSearchParameters,omitempty"`
+	AutomaticSearch         *topicAutomaticSearch     `json:"automaticSearch,omitempty"`
+	DatasetInputsResolved   bool                      `json:"datasetInputsResolved,omitempty"`
+	Outputs                 *topicOutputs             `json:"outputs,omitempty"`
 }
 type ruleBinding struct {
 	SectionCode       string   `json:"sectionCode,omitempty"`
@@ -174,7 +178,7 @@ func versionView(o *object, v *version) body {
 		view["releaseManifest"] = v.Manifest
 	}
 	if len(v.RulePackage) > 0 && string(v.RulePackage) != "null" {
-		view["rulePackage"] = v.RulePackage
+		view["rulePackage"] = body{"compiled": true, "digest": jsonDigest(v.RulePackage)}
 	}
 	return view
 }
@@ -323,6 +327,16 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		// suggestion: it never blocks a save, and every reader falls back to
 		// the drafts (see publishedEffectRules). Saves drop it.
 	case "topics":
+		if cfg, e := configDecode[topicConfig](raw); e == nil {
+			if cfg.Compiled != nil {
+				return invalid("计算计划须由服务端生成", "/config/compiledTopicPlan")
+			}
+			if cfg.ExecutionMode != "" {
+				if _, err := (engine.CompiledTopicPlan{Mode: cfg.ExecutionMode}).CallLimit(); err != nil {
+					return invalid(err.Error(), "/config/executionMode")
+				}
+			}
+		}
 		return topicConfigShape(raw)
 	case "rule-services", "data-services", "conclusion-services":
 		cfg, err := configDecode[serviceConfig](raw)
@@ -587,9 +601,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, 0, err
 		}
+		// 一并发布未保存的润色时，校验的是下一次保存后的修订。
+		reviewRevision := o.DraftRevision
 		if len(input.Config) == 0 {
 			input.Config = o.Config
 		} else if kind == ruleConfigurations {
+			reviewRevision++
 			prepared, err := s.prepareRuleConfiguration(rq, o.Code, input.Config)
 			if err != nil {
 				return nil, 0, err
@@ -631,6 +648,11 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if err := requireNoRuleConflicts(input.Config); err != nil {
 				return nil, 0, err
 			}
+			review, err := s.prepareRuleReview(rq, o, input.Config, reviewRevision)
+			if err != nil {
+				return nil, 0, err
+			}
+			response["ruleReview"] = review
 		}
 		if kind == "topics" {
 			number := 1
@@ -644,6 +666,13 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			raw, err := topic.releaseConfig(rq.tenant, input.Config)
 			if err != nil {
 				return nil, 0, err
+			}
+			raw, review, err := s.compileTopic(rq, o, raw)
+			if err != nil {
+				return nil, 0, err
+			}
+			if review != nil {
+				response["topicReview"] = review
 			}
 			if _, err := s.prepareTopicOutputs(rq, o.Code, &version{Version: number, Config: raw}); err != nil {
 				return nil, 0, err
@@ -800,10 +829,13 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		return nil, 0, invalid("发布需要有效的 Idempotency-Key", "")
 	}
 	var input struct {
-		DraftRevision int             `json:"draftRevision"`
-		Expected      json.RawMessage `json:"expectedCurrentVersion"`
-		ChangeNote    string          `json:"changeNote"`
-		ExpectedUnit  *int            `json:"expectedAnalysisUnitVersion"`
+		DraftRevision     int             `json:"draftRevision"`
+		Expected          json.RawMessage `json:"expectedCurrentVersion"`
+		ChangeNote        string          `json:"changeNote"`
+		ExpectedUnit      *int            `json:"expectedAnalysisUnitVersion"`
+		VerifiedDigest    string          `json:"verifiedDigest"`
+		TopicReviewDigest string          `json:"topicReviewDigest"`
+		RuleReviewDigest  string          `json:"ruleReviewDigest"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -816,6 +848,16 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		return nil, 0, invalid("请输入已校验的分析单元发布版本", "/expectedAnalysisUnitVersion")
 	}
 	hash := publicationFingerprint(input.DraftRevision, expected, input.ChangeNote, input.ExpectedUnit)
+	// 旧版发布回执仍可重放，同一幂等键不能替换已确认内容。
+	if input.VerifiedDigest != "" || input.TopicReviewDigest != "" {
+		hash = fingerprint([]string{hash, input.VerifiedDigest, input.TopicReviewDigest})
+	}
+	if input.RuleReviewDigest != "" {
+		if kind != ruleConfigurations {
+			return nil, 0, invalid("仅规则发布可确认口径", "/ruleReviewDigest")
+		}
+		hash = fingerprint([]string{hash, input.RuleReviewDigest})
+	}
 	scope := rq.account.user + ":" + key
 	check := func(o *object) (body, error) {
 		if existing, ok := o.Publications[scope]; ok {
@@ -837,6 +879,8 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if result, err := check(o); err != nil || result != nil {
 		return result, 200, err
 	}
+	var review *ruleReview
+	var packageRaw json.RawMessage
 	publishedConfig := o.Config
 	if kind == "scenes" {
 		var err error
@@ -864,6 +908,24 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if err := s.validate(rq, kind, publishedConfig); err != nil {
 		return nil, 0, err
 	}
+	if kind == ruleConfigurations {
+		var err error
+		review, err = s.prepareRuleReview(rq, o, publishedConfig, o.DraftRevision)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := confirmRuleReview(review, input.RuleReviewDigest); err != nil {
+			return nil, 0, err
+		}
+		candidate, err := s.loadCandidate(rq, o.Code, input.VerifiedDigest, review, true)
+		if err != nil {
+			return nil, 0, err
+		}
+		packageRaw, err = json.Marshal(candidate.Package)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 	if kind == "scenes" || kind == ruleConfigurations {
 		if err := s.validateLocalResultAtPublish(rq, publishedConfig); err != nil {
 			return nil, 0, err
@@ -878,13 +940,21 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		if err != nil {
 			return nil, 0, err
 		}
+		var confirmed body
+		publishedConfig, confirmed, err = s.compileTopic(rq, o, publishedConfig)
+		if err != nil {
+			return nil, 0, err
+		}
+		if confirmed != nil && confirmed["digest"] != input.TopicReviewDigest {
+			return nil, 0, issue(409, "TOPIC_REVIEW_STALE", "请重新核对主题版本、执行模式和预算", "/topicReviewDigest")
+		}
 	}
 	number := 1
 	for published := range o.Versions {
 		number = max(number, published+1)
 	}
 	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC(),
-		Restored: o.RestoredFrom}
+		Restored: o.RestoredFrom, RuleReview: review, RulePackage: packageRaw}
 	if kind == "scenes" {
 		next.SourceDraftRevision = o.DraftRevision
 	}
@@ -971,6 +1041,10 @@ func (r reference) snapshot(t *tenantState) *version {
 	}
 	raw, err := effectiveRuleConfig(t, v.Config)
 	if err != nil {
+		return nil
+	}
+	// 已确认的版本不可静默跟随新的分析单元。已发布服务仍从自己的清单取绑定版本。
+	if v.RuleReview != nil && ruleUnitBinding(raw).Version != v.RuleReview.UnitVersion {
 		return nil
 	}
 	effective := *v
@@ -1816,7 +1890,12 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 			source["unsaved"] = true
 		}
 	}
-	if err := s.configShape(kind, raw); err != nil {
+	// 正式快照包含服务端编制结果。只对用户提交的配置执行禁止写入计划的检查。
+	if kind == "topics" && input.Version != nil {
+		if err := topicConfigShape(raw); err != nil {
+			return nil, 0, err
+		}
+	} else if err := s.configShape(kind, raw); err != nil {
 		return nil, 0, err
 	}
 	now := time.Now().UTC()

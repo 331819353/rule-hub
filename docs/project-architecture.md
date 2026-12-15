@@ -1,5 +1,11 @@
 # 项目架构
 
+## 已编制版本的执行路径
+
+[规则编制](../internal/platform/compiled_release.go)读取完整适用表，使用配置好的结构化模型接口发起隔离的两次请求。通用计算只接受逻辑字段和有界算子。Oracle 试点由固定业务定义和独立公式检查决定能否套用模板。查询文本由 Go 生成，授权、试算和正式执行使用同一套数据源登记。跨源结果先聚合再按业务键与期间关联。
+
+[主题执行](../internal/platform/compiled_topic.go)在发布时锁定章节与预算。预览、同步和异步读取 [同一执行器](../internal/platform/compiled_runtime.go)。直接模式交付已核实指标，模板按规则汇总提示。可选模型只提交事实编号与动作，最终数字和样式由服务端组装。调用预留按执行和角色去重，失败不重发。下文的 Pi 交互路径用于旧版和编辑过程，不负责新执行包的正式取数与计算。
+
 Rule Hub 采用「**确定性 Go 系统能力底座 + 固定 LLM 规则润色 + 雙域 Skills/MCP/Service + 全局统一 Pi Agent**」架构。Go 负责身份与授权、资产与分析单元管理、固定 LLM 规则润色、版本发布、MCP 工具执行与对外结论网关；全局统一的 Pi Agent 按任务装载对应领域的标准 `SKILL.md`，通过 MCP JSON-RPC 工具按需拉取上下文与确定性聚合结果，输出经过溯源校验的结构化业务结论。
 
 ## 核心控制流与设计取舍
@@ -50,7 +56,7 @@ flowchart TD
     Units --> Assets
     Svc1 --> Polisher
     Svc2 -->|"并发调度单元结论"| Gateway
-    Assets -->|"只读连接器"| Sources["PostgreSQL / MySQL / StarRocks / Oracle / HTTP API"]
+    Assets -->|"只读连接器"| Sources["Oracle / MySQL / StarRocks"]
     SystemBase -->|"持久化与语义索引"| PG[(PostgreSQL + pgvector)]
     SystemBase -.->|"可选的当日润色缓存"| Redis[(Redis)]
 ```
@@ -63,7 +69,7 @@ flowchart TD
 | 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，Pi 直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
 | Redis（可选，默认关闭） | 保存固定 LLM 规则润色结果与规则配置预览的当日缓存（`Asia/Shanghai` 次日 00:00 到期）；分析主题的单元/主题结论不缓存，每次实时生成。Redis 不可用时降级为直连执行 |
-| 业务数据源 | 已登记的 PostgreSQL、Oracle、MySQL、StarRocks 或 HTTP API 结果集。Go 连接器按登记的只读目标、字段类型、组织范围和稳定排序键读取数据 |
+| 业务数据源 | 共享 Oracle、MySQL 或 StarRocks。查询按数据集、字段和组织授权取数，Oracle 试点仅接受全字段可读且无附加行限制的指定表 |
 
 ## 双域 `Skills + MCP + Service` 边界
 
@@ -71,7 +77,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 
 | 能力域 | Skill 文件 | Go MCP 端点与工具 | 底层 Go Service 职责 |
 | --- | --- | --- | --- |
-| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config`<br>1. `get_unit_context`<br>2. `declare_assertions`<br>3. `process_dataset`<br>4. `verify_processing`<br>5. `query_dataset`<br>6. `compute`<br>7. `submit_unit_conclusion` | 返回单元设计思路、带编号的润色后逻辑/样式规则、数据集元数据与有界样本及本次生效的参数值；上下文过大时分层返回，其余内容经 `get_unit_context_part` 按需读取；逻辑规则过多时拆为共享执行状态的分组子任务与汇总阶段（汇总阶段经 `get_group_findings` 读取分组发现）；按 Agent 依逻辑规则声明的步骤（筛选、派生、分组汇总、排序、选取、截取、跨数据集关联，条件可为表达式并可引用参数）确定性加工数据集，保存为带原始行映射与步骤日志的加工结果集 `p1…`；按润色生成（或 Agent 加工前自声明）的规则断言与统一检查确定性核验加工，提交结论时强制执行核验，并按润色生成的表述断言逐对象核对结论文案、数值、正负号、红色、顺序与对象范围（`{ctx:…}` 由 Agent 随提交提供），未通过退回修正；结论中的数字按数字台账（加工结果集、查询结果、`compute` 结果与规则阈值）对账；再由独立重算会话（技能 `recompute`，`POST /internal/v1/mcp/recompute`，看不到加工过程与结论数值）依据规则与原始数据用只读 SQLite 重算被遮盖的数字并比对，差异退回修正或由主 Agent 按编号说明争议，争议交由仲裁会话（技能 `arbitration`，`POST /internal/v1/mcp/arbitration`）依据规则与原始数据裁定；在 Go 内对授权行执行确定性筛选、分组聚合（`count/sum/avg/min/max/count_distinct`）、排序与带 1-based `_row` 的采样；接收提交结论（不做业务校验，无效引用忽略），组装规范化单元结论 |
+| **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config` | 使用结构化加工、规则验证和数字台账。发布口径核对与 Oracle 固定试算由管理接口单独完成 |
 | **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用全局 Pi Agent（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；单元结论总量较大时先返回摘要，完整结论经 `get_unit_conclusion_detail` 按单元读取；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
 
 ## 权威状态与版本依赖

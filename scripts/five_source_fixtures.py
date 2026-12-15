@@ -4,14 +4,11 @@ import json
 import os
 import re
 import subprocess
-import threading
 import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 
@@ -80,33 +77,9 @@ def wait_for(label, ready, timeout=120):
     raise RuntimeError(f"{label} did not become ready within {timeout} seconds")
 
 
-@contextmanager
 def database_containers(prefix, kinds=IMAGES):
-    options = {
-        "postgresql": ["-e", f"POSTGRES_PASSWORD={DB_PASSWORD}", "-e", f"POSTGRES_DB={DB_NAME}"],
-        "oracle": ["-e", f"ORACLE_PASSWORD={DB_PASSWORD}"],
-        "mysql": ["-e", f"MYSQL_ROOT_PASSWORD={DB_PASSWORD}", "-e", f"MYSQL_DATABASE={DB_NAME}"],
-        "starrocks": ["--ulimit", "nofile=65536:65536"],
-    }
-    names = {}
-    try:
-        for kind in kinds:
-            name = f"{prefix}-{kind}"
-            print(f"Starting {kind} fixture", flush=True)
-            command(["docker", "create", "--name", name, "-p", f"127.0.0.1::{PORTS[kind]}", "-e", "TZ=UTC", *options[kind], IMAGES[kind]], timeout=900)
-            names[kind] = name
-            command(["docker", "start", name])
-        yield names
-    except BaseException:
-        for name in names.values():
-            logs = command(["docker", "logs", "--tail", "15", name], check=False)
-            print(f"Last container logs for {name}\n{logs.stdout}{logs.stderr}", flush=True)
-        raise
-    finally:
-        if names:
-            result = command(["docker", "rm", "-f", "-v", *names.values()], check=False)
-            if result.returncode:
-                print(f"Could not remove all fixture containers\n{result.stderr.strip()}", flush=True)
+    """禁止历史五源脚本自行启动或删除临时数据库，保留导入兼容。"""
+    raise SystemExit("已停用临时数据库。请在既有实例运行 scripts/smoke_rulehub_review.py。")
 
 
 def sql_command(kind, name):
@@ -268,51 +241,9 @@ def api_record(number):
             "lookup_code": f"C-{number % 103:03d}"}
 
 
-@contextmanager
 def api_fixture():
-    pages = {}
-    cursor = ""
-    for start in range(0, ROW_COUNT, 3000):
-        end = min(start + 3000, ROW_COUNT)
-        next_cursor = f"offset={end}&scope=fixture" if end in (3000, 9000) else end
-        if end == ROW_COUNT:
-            next_cursor = None
-        data = {"result": {"records": [api_record(n) for n in range(start + 1, end + 1)]}, "page": {"next": next_cursor}}
-        pages[cursor] = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
-        cursor = str(next_cursor)
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            target = urlsplit(self.path)
-            query = parse_qs(target.query)
-            if target.path != "/v1/events":
-                self.send_error(404)
-                return
-            if self.headers.get("Authorization") != "Bearer " + API_TOKEN or self.headers.get("X-Fixture") != "five-sources":
-                self.send_error(401)
-                return
-            cursor = query.get("after", [""])
-            if set(query) - {"after"} or len(cursor) != 1 or cursor[0] not in pages:
-                self.send_error(400)
-                return
-            body = pages[cursor[0]]
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        try:
-            yield server.server_address[1]
-        finally:
-            server.shutdown()
-            thread.join()
+    """历史 HTTP 数据服务已退役，阻止旧脚本绕过共用实例约束。"""
+    raise SystemExit("已停用临时 HTTP 数据源。请使用既有 Oracle 试点。")
 
 
 @contextmanager

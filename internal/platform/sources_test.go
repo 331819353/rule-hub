@@ -82,7 +82,12 @@ func TestEditAPIInputWithoutLegacyDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{}
+	// 仅校验编辑逻辑，不发请求。显式授权这两个测试基址以便进入参数检查。
+	tester, err := apiconnection.NewRestrictedTester(false, "https://reports.example,https://other.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{apiTester: tester}
 	rq := &request{tenant: &tenantState{}}
 	for _, tc := range []struct {
 		name  string
@@ -109,7 +114,7 @@ func TestEditAPIInputWithoutLegacyDefault(t *testing.T) {
 }
 
 func TestEditOracleProtocol(t *testing.T) {
-	previous := dbconnection.Config{ConnectorType: "oracle", Host: "warehouse", Port: 1521, Database: "reports", Username: "reader", OracleProtocol: "tcp"}
+	previous := dbconnection.Config{ConnectorType: "oracle", Host: "mock-oracle", Port: 1521, Database: "FREEPDB1", Username: "MOCK_APP", OracleProtocol: "tcp"}
 	for _, tc := range []struct {
 		name  string
 		input sourceInput
@@ -118,7 +123,7 @@ func TestEditOracleProtocol(t *testing.T) {
 		{"omitted", sourceInput{}, "tcp"},
 		{"explicit", sourceInput{OracleProtocol: new("TCPS")}, "tcps"},
 		{"reset to default", sourceInput{OracleProtocol: new("")}, ""},
-		{"switch connector", sourceInput{ConnectorType: new("mysql")}, ""},
+		{"switch connector", sourceInput{ConnectorType: new("mysql"), Host: new("mock-mysql"), Port: new(3306), Database: new("mock_data"), Username: new("mock_app")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.input.databaseSettings(previous)

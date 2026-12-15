@@ -132,11 +132,12 @@ func TestOracleConnectionProtocol(t *testing.T) {
 		{"[::1]", "", "tcp"},
 	} {
 		t.Run(tc.host+"/"+tc.protocol, func(t *testing.T) {
-			target, err := NewResultTarget(Config{ConnectorType: "oracle", Host: tc.host, Database: "FREEPDB1", Username: "reader", OracleProtocol: tc.protocol})
+			// 协议规范化只检查驱动选项，不创建指向未授权地址的查询目标。
+			normalized, err := Normalize(Config{ConnectorType: "oracle", Host: tc.host, Database: "FREEPDB1", Username: "reader", OracleProtocol: tc.protocol})
 			if err != nil {
 				t.Fatal(err)
 			}
-			options, err := oracleConfig(target.config, "fixture")
+			options, err := oracleConfig(normalized, "fixture")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,7 +145,7 @@ func TestOracleConnectionProtocol(t *testing.T) {
 			if options.Protocol != tc.want || options.SSL != wantTLS || (options.TLSConfig != nil) != wantTLS {
 				t.Fatalf("driver protocol=%q, SSL=%v, TLS configured=%v", options.Protocol, options.SSL, options.TLSConfig != nil)
 			}
-			if wantTLS && (!options.SSLVerify || options.TLSConfig.InsecureSkipVerify || options.TLSConfig.ServerName != target.config.Host || options.TLSConfig.MinVersion < tls.VersionTLS12) {
+			if wantTLS && (!options.SSLVerify || options.TLSConfig.InsecureSkipVerify || options.TLSConfig.ServerName != normalized.Host || options.TLSConfig.MinVersion < tls.VersionTLS12) {
 				t.Fatal("TCPS must verify the certificate for the configured host")
 			}
 		})

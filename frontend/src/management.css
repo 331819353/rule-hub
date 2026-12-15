@@ -390,3 +390,59 @@ tbody th.management-description {
 .field-legend { display: flex; flex-wrap: wrap; gap: 6px; }
 .field-legend .badge { white-space: nowrap; }
 
+
+/* 将规则范围、业务说明和原文放在同一张卡内。窄屏允许长指令及数据集名称换行。 */
+.dialog.management-form-dialog.rule-publish-dialog { --dialog-width: 52rem; }
+.rule-scope-review, .rule-scope-review .review-rows {
+  display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere;
+}
+.rule-scope-review header, .rule-scope-review .review-filter, .rule-scope-review h4 {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
+}
+.rule-scope-review header { justify-content: space-between; }
+.rule-scope-review :is(h3, h4, p, ul) { margin: 0; }
+.rule-scope-review header p { margin-top: 4px; color: var(--muted); }
+.rule-scope-review header span, .rule-scope-review h4 span {
+  color: var(--accent-ink); background: var(--accent-soft); border-radius: var(--radius-control);
+  padding: 4px 8px; font-size: .8125rem; font-weight: 600;
+}
+.rule-scope-review .review-filter select { width: auto; max-width: 100%; flex: 1 1 10rem; min-width: 0; }
+.rule-scope-review article {
+  display: grid; align-content: start; gap: 8px; min-width: 0; padding: 16px;
+  border: 1px solid var(--line); border-radius: var(--radius-card, 12px);
+}
+.rule-scope-review .review-instruction { border-top: 1px solid var(--line); padding-top: 8px; }
+.rule-scope-review .review-instruction p, .rule-scope-review details p { white-space: pre-wrap; line-height: 1.65; }
+.rule-scope-review summary { cursor: pointer; color: var(--accent-ink); }
+.rule-scope-review .review-excluded { color: #92400e; }
+.rule-scope-review .review-muted, .rule-scope-review small { display: block; color: var(--muted); }
+.rule-scope-review .review-confirm {
+  display: flex; align-items: center; gap: 10px; padding: 12px 16px; background: var(--accent-soft);
+  border-radius: var(--radius-control); cursor: pointer; font-weight: 600;
+}
+.rule-scope-review .review-confirm input { flex: none; width: 18px; height: 18px; accent-color: var(--accent); }
+
+/* 试点结果按对象组织，较窄的容器自动把完成率和例外提示换行。 */
+.review-trial { display: grid; gap: 16px; min-width: 0; container-type: inline-size; }
+.review-trial .trial-controls, .review-trial .trial-controls label {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+}
+.review-trial .trial-controls label { flex: 1 1 12rem; min-width: 0; }
+.review-trial .trial-controls :is(select, button) { height: 40px; min-width: 0; }
+.review-trial .trial-controls select { width: auto; flex: 1; }
+.trial-results { font-variant-numeric: tabular-nums; }
+.trial-results > strong { display: block; color: #126054; padding-bottom: 12px; }
+.trial-results > div {
+  display: grid; gap: 4px 16px; grid-template-columns: minmax(0, 1fr) auto;
+  border-top: 1px solid var(--line); padding: 12px 0;
+}
+.trial-results div > span { color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.trial-results div > span span { white-space: normal; word-break: keep-all; }
+.trial-results :is(b, strong:last-child) { text-align: right; }
+.trial-results [data-tone="warning"] :is(b, strong:last-child) { color: #a52938; }
+.trial-results [data-tone="positive"] :is(b, strong:last-child) { color: #116354; }
+.trial-results [data-tone="muted"] { color: var(--muted); }
+@container (max-width: 32rem) {
+  .trial-results > div { grid-template-columns: 1fr; }
+  .trial-results :is(b, strong:last-child) { text-align: left; }
+}

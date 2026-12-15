@@ -265,7 +265,7 @@ function App() {
     const assetNavigation = <nav className="route-tabs" aria-label="资产管理页签">
       {link('/sources', '数据源')}{link('/parameter-assets', '参数管理')}
     </nav>
-    if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
+    if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} httpApiEnabled={session!.httpApiEnabled === true} haierIAMConfigured={session!.haierIAMConfigured === true}
       navigation={assetNavigation} sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
       canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={assetNavigation} key={base} />

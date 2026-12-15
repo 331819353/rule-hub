@@ -1,0 +1,119 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+)
+
+// CompiledRulePlan 固定配置期的计算定义。这里只包含结构与参数名，禁止储存用户授权或试跑数据。
+type CompiledRulePlan struct {
+	Format      string       `json:"format"`
+	Compiler    string       `json:"compiler"`
+	InputDigest string       `json:"inputDigest"`
+	QueryBlocks []QueryBlock `json:"queryBlocks"`
+}
+
+// QueryBlock 对应单一粒度的唯读结果。参数按位置绑定，依赖仅用稳定的逻辑编号。
+type QueryBlock struct {
+	ID         string              `json:"blockId"`
+	DatasetIDs []string            `json:"datasetIds"`
+	RuleInputs map[string][]string `json:"ruleInputs"`
+	Grain      []string            `json:"grain"`
+	Parameters []string            `json:"parameters"`
+	Input      *MeasureInput       `json:"input,omitempty"`
+	Scoped     bool                `json:"scoped,omitempty"`
+	SQL        string              `json:"sql"`
+}
+
+// CheckCoverage 校验绑定和执行范围的交集。一个查询块内不同规则可以分别依赖不同的数据集，
+// 但任何实际读取的数据集都要有规则依据，每个启用规则的每个适用对象都要被覆盖。
+func (p CompiledRulePlan) CheckCoverage(rows []RuleCoverage) error {
+	if p.Format != "rule-plan/v1" || p.Compiler == "" || p.InputDigest == "" || len(p.QueryBlocks) == 0 || len(rows) == 0 {
+		return errors.New("缺少计算计划或版本依据")
+	}
+	required := map[string][]string{}
+	covered := map[[2]string]bool{}
+	for _, r := range rows {
+		if r.RuleID == "" || len(r.Applied) == 0 || required[r.RuleID] != nil {
+			return errors.New("规则编号或范围无效")
+		}
+		for i, id := range r.Applied {
+			if id == "" || slices.Contains(r.Applied[:i], id) || slices.Contains(r.Excluded, id) || slices.Contains(r.NotSelected, id) {
+				return fmt.Errorf("规则 %s 的适用范围重复或存在冲突", r.RuleID)
+			}
+		}
+		required[r.RuleID] = r.Applied
+	}
+	blocks := map[string]bool{}
+	for _, b := range p.QueryBlocks {
+		if b.ID == "" || blocks[b.ID] || len(b.Grain) == 0 || len(b.DatasetIDs) == 0 || b.SQL == "" && (!b.Scoped || b.Input == nil) || b.Scoped && b.SQL != "" {
+			return errors.New("查询块不完整或编号重复")
+		}
+		blocks[b.ID] = true
+		used := map[string]bool{}
+		// 按每个实际计算节点声明的输入核对，不能把同块中其他规则用到的表算作已覆盖。
+		for rule, ids := range b.RuleInputs {
+			if len(ids) == 0 {
+				return fmt.Errorf("查询块 %s 的规则 %s 未指定输入", b.ID, rule)
+			}
+			for i, ds := range ids {
+				if !slices.Contains(required[rule], ds) || !slices.Contains(b.DatasetIDs, ds) || slices.Contains(ids[:i], ds) {
+					return fmt.Errorf("查询块 %s 的规则 %s 引用了无效数据集 %s", b.ID, rule, ds)
+				}
+				used[ds], covered[[2]string{rule, ds}] = true, true
+			}
+		}
+		if len(used) != len(b.DatasetIDs) {
+			return fmt.Errorf("查询块 %s 的数据集重复或没有适用规则", b.ID)
+		}
+	}
+	for _, r := range rows {
+		for _, ds := range r.Applied {
+			if !covered[[2]string{r.RuleID, ds}] {
+				return fmt.Errorf("规则 %s 在 %s 缺少查询节点", r.RuleID, ds)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifiedFact 区分内部判定值与展示值，保留对象、期间、口径、证据及完整性，不依赖 HTML 反向解析。
+type VerifiedFact struct {
+	ID            string   `json:"factId"`
+	Section       string   `json:"sectionCode"`
+	Block         string   `json:"blockId"`
+	Object        string   `json:"objectId"`
+	Period        string   `json:"period"`
+	Metric        string   `json:"metricId"`
+	Definition    string   `json:"definition"`
+	DecisionValue string   `json:"decisionValue"`
+	DisplayValue  string   `json:"displayValue"`
+	Unit          string   `json:"unit"`
+	Branch        string   `json:"branch"`
+	Evidence      []string `json:"evidence"`
+	Complete      bool     `json:"complete"`
+}
+
+// CompiledTopicPlan 绑定主題章节及执行模式，按整个请求限制调用次数，不按章节重复分配。
+type CompiledTopicPlan struct {
+	Format      string            `json:"format"`
+	Mode        string            `json:"mode"`
+	InputDigest string            `json:"inputDigest"`
+	Sections    []string          `json:"sections"`
+	Bindings    map[string]string `json:"bindings,omitempty"`
+	ModelDigest string            `json:"modelDigest,omitempty"`
+}
+
+// CallLimit 对运行模式执行显式白名单校验。可选模式另须通过各自的上线验收。
+func (p CompiledTopicPlan) CallLimit() (int, error) {
+	switch p.Mode {
+	case "direct", "template":
+		return 0, nil
+	case "synthesis":
+		return 1, nil
+	case "deep":
+		return 3, nil
+	}
+	return 0, errors.New("不支持的主题执行模式")
+}

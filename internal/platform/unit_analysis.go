@@ -138,17 +138,8 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	}
 	handler := newRuleConfigMCPHandler(job)
 	handler.numberMode = s.numberCheckMode()
-	// Independent recompute: the gate in submit_unit_conclusion starts a
-	// separate recompute agent session on the raw data (see recompute.go).
-	handler.recomputeMode = s.recomputeMode()
-	if handler.recomputeMode != recomputeOff {
-		handler.recomputeRun = func(ctx context.Context, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
-			return s.runRecompute(ctx, job.meta, task, budget)
-		}
-		handler.arbitrationRun = func(ctx context.Context, task *arbitrationTask, budget time.Duration) (map[string]arbitrationVerdict, error) {
-			return s.runArbitration(ctx, job.meta, task, budget)
-		}
-	}
+	// 新请求禁止启动内嵌数据库重算或数值仲裁。保留原有数字台账和行级核验。
+	handler.recomputeMode = recomputeOff
 
 	// runStage executes one agent session against a stage handler with its
 	// own scoped token. label names the stage in activity messages; notes go

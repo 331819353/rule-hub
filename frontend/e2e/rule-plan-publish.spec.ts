@@ -27,7 +27,7 @@ async function ruleFixture(page: Page, baseURL: string, name: string) {
   return { fixture, base, admin, unit, rules, publishBody }
 }
 
-test('确定性发布规则配置，弹窗取消不触发请求且支持幂等发布', async ({ page, baseURL }) => {
+test('确定性发布规则配置，弹窗取消只校验且支持幂等发布', async ({ page, baseURL }) => {
   const { fixture, base, admin, unit, rules } = await ruleFixture(page, baseURL!, '规则确定性发布验收')
   const saveRule = (draftRevision: number, instruction: string) => admin('PUT', rules + '/draft', { draftRevision, config: {
     analysisUnitCode: unit.code, analysisUnitVersion: 1, agentLogicRules: [{
@@ -55,15 +55,18 @@ test('确定性发布规则配置，弹窗取消不触发请求且支持幂等�
   for (const closeWithEscape of [false, true]) {
     await publish.click()
     await expect(note).toHaveValue('')
+    await expect(dialog.getByRole('checkbox', { name: /我已核对全部/ })).toBeVisible()
+    await expect(confirm).toBeDisabled()
     await note.fill('将被取消的说明')
     if (closeWithEscape) await page.keyboard.press('Escape')
     else await dialog.getByRole('button', { name: '返回编辑', exact: true }).click()
     await expect(dialog).toBeHidden()
   }
-  expect({ publishes: attempts.length, validations, saves }).toEqual({ publishes: 0, validations: 0, saves: 0 })
+  expect({ publishes: attempts.length, validations, saves }).toEqual({ publishes: 0, validations: 2, saves: 0 })
 
   await publish.click()
   await note.fill('库存规则首次发布')
+  await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
   await confirm.click({ clickCount: 2 })
   await expect(dialog).toBeHidden()
   await expect(page.getByText('已发布 v1。', { exact: true })).toBeVisible()
@@ -89,7 +92,8 @@ test('旧权重按执行顺序显示，移动、复制和添加后的顺序用�
     instruction: '样式' + weight, enabled: false, weight }))
   const draft = await admin('PUT', rules + '/draft', { draftRevision: (await admin('GET', rules)).draftRevision,
     config: { analysisUnitCode: unit.code, analysisUnitVersion: 1, agentLogicRules: logic, agentStyleRules: style } })
-  await admin('POST', rules + '/publish', publishBody(draft.draftRevision))
+  const { ruleReview } = await admin('POST', rules + '/validate', { draftRevision: draft.draftRevision })
+  await admin('POST', rules + '/publish', { ...publishBody(draft.draftRevision), ruleReviewDigest: ruleReview.digest })
 
   await page.goto('/records/' + fixture.tenantId + rules)
   const panel = page.getByRole('region', { name: '逻辑规则草稿', exact: true })
@@ -121,6 +125,7 @@ test('旧权重按执行顺序显示，移动、复制和添加后的顺序用�
   await page.getByRole('button', { name: '发布版本', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '发布规则配置', exact: true })
   await expect(dialog.getByRole('textbox', { name: '变更说明', exact: true })).toHaveValue('')
+  await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
   await dialog.getByRole('button', { name: '确认发布', exact: true }).click()
   await expect(page.getByText('已发布 v2。', { exact: true })).toBeVisible()
   const version = await admin('GET', rules + '/versions/2')
@@ -146,6 +151,7 @@ test('确认前草稿被更新时不会发布旧版本，加载最新草稿后�
   const confirm = dialog.getByRole('button', { name: '确认发布', exact: true })
   await publish.click()
   await dialog.getByRole('textbox', { name: '变更说明', exact: true }).fill('首次核对')
+  await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
   await save(draft.draftRevision, 9)
   const stale = page.waitForResponse(r => new URL(r.url()).pathname === base + rules + '/publish')
   await confirm.click()
@@ -159,6 +165,7 @@ test('确认前草稿被更新时不会发布旧版本，加载最新草稿后�
   await expect(page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })).toHaveValue('当 amount 小于 9 时，标记为 关注')
   await publish.click()
   await dialog.getByRole('textbox', { name: '变更说明', exact: true }).fill('已核对最新阈值')
+  await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
   await confirm.click()
   await expect(page.getByText('已发布 v1。', { exact: true })).toBeVisible()
   const version = await admin('GET', rules + '/versions/1')

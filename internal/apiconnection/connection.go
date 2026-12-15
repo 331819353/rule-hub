@@ -354,7 +354,29 @@ func validRecordsPath(path string) bool {
 	return true
 }
 
+// NewRestrictedTester 保留 HTTP API 完整连接能力，只有部署端明确指定的基址可以发出请求。
+// 空名单不授权任何端点，错误配置直接阻止启动，不接受通配模式。
+func NewRestrictedTester(localMode bool, bases string) (*Tester, error) {
+	p := NewTester(localMode)
+	p.approved = make(map[string]bool)
+	for _, entry := range strings.Split(bases, ",") {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		base, err := parseBaseURL(strings.TrimSpace(entry))
+		if err != nil || strings.Contains(base.Host, "*") {
+			return nil, errors.New("invalid RULEHUB_HTTP_API_BASES")
+		}
+		p.approved[base.String()] = true
+	}
+	return p, nil
+}
+
+// HasEndpoints 仅暴露是否存在可用基址，避免把地址或凭据交给无关用户。
+func (p *Tester) HasEndpoints() bool { return p != nil && (p.approved == nil || len(p.approved) > 0) }
+
 type Tester struct {
+	approved  map[string]bool
 	client    *http.Client
 	localMode bool
 }
@@ -403,6 +425,9 @@ func (p *Tester) Validate(cfg Config) (Config, error) {
 	cfg, err := Normalize(cfg)
 	if err != nil {
 		return Config{}, err
+	}
+	if p == nil || p.approved != nil && !p.approved[cfg.BaseURL] {
+		return Config{}, invalid("/baseUrl", "此 HTTP API 基址尚未授权，未发出请求。请联系管理员开通。")
 	}
 	if !p.localMode && cfg.AuthType != "haier_iam" && strings.HasPrefix(cfg.BaseURL, "http://") {
 		return Config{}, invalid("/baseUrl", "企业入口下的 API 连接须使用 HTTPS")
@@ -501,6 +526,18 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 }
 
 func (p *Tester) get(ctx context.Context, cfg Config, credentials Credentials, target *url.URL) (*http.Response, error) {
+	// 发送前再次校验基址及相对路径，覆盖连接测试、接口发现、分页与正式查询。
+	if p == nil || p.approved != nil {
+		checked, err := p.Validate(cfg)
+		if err != nil {
+			return nil, err
+		}
+		base, err := url.Parse(checked.BaseURL)
+		if err != nil || target == nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host || !validURLPath(target.Path) ||
+			target.Path != base.Path && !strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/") {
+			return nil, ErrConnectionFailed
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return nil, ErrConnectionFailed

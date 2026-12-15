@@ -51,7 +51,7 @@ func TestMetamorphicRelationsHoldForEveryOperator(t *testing.T) {
 		"window":         {{Op: "window", PartitionBy: []string{"CHANNEL"}, OrderBy: []mcpDatasetOrder{{Field: "WEEK"}}, Windows: []mcpWindowFunc{{Alias: "cum", Fn: "cumsum", Field: "GMV"}, {Alias: "prev", Fn: "lag", Field: "GMV"}, {Alias: "share", Fn: "share", Field: "GMV"}}}},
 		"compare_period": {{Op: "compare_period", Period: "WEEK", Mode: "mom", PartitionBy: []string{"CHANNEL"}, Fields: []string{"GMV"}}, {Op: "filter", Conditions: []mcpDatasetFilter{week}}},
 		"derive+sort":    {{Op: "derive", Field: "客单价", Expr: "round({GMV} / {PAYUSERS}, 2)"}, {Op: "sort", OrderBy: []mcpDatasetOrder{{Field: "客单价", Direction: "desc"}, {Field: "CHANNEL"}, {Field: "WEEK"}}}, {Op: "limit", Count: 3}},
-		"sql":            {{Op: "sql", SQL: "SELECT CHANNEL, sum(GMV) AS GMV FROM input GROUP BY CHANNEL"}},
+		"group":          {{Op: "aggregate", GroupBy: []string{"CHANNEL"}, Metrics: []mcpDatasetMetric{{Op: "sum", Field: "GMV", Alias: "GMV"}}}},
 	}
 	for name, steps := range pipelines {
 		if f := metamorphicRun(t, channelWeeks(), steps...); len(f) != 0 {

@@ -33,94 +33,50 @@ func recomputeSalesInput() conclusionDatasetInput {
 	}
 }
 
-func TestRecomputeDBLoadsDatasetsAndQueries(t *testing.T) {
-	ctx := context.Background()
-	db, err := openRecomputeDB(ctx, []conclusionDatasetInput{recomputeSalesInput()})
-	if err != nil {
+// TestEmbeddedSQLRetired 保证旧环境变量、重算与仲裁入口均无法开启临时数据库。
+func TestEmbeddedSQLRetired(t *testing.T) {
+	s := &Server{}
+	if s.ConfigureRecompute("enforce") == nil || s.ConfigureRecompute("audit") == nil || s.ConfigureRecompute("") != nil {
+		t.Fatal("invalid legacy configuration accepted")
+	}
+	if _, err := newRecomputeMCPHandler(t.Context(), &recomputeTask{}); !errors.Is(err, errEmbeddedSQLRetired) {
 		t.Fatal(err)
 	}
-	defer db.close()
-
-	types := map[string]string{}
-	for _, c := range db.tables[0].Columns {
-		types[c.Column] = c.Type
-	}
-	// Amounts are numeric; codes with leading zeros stay text.
-	if types["金额"] != "REAL" || types["门店编码"] != "TEXT" || types["渠道"] != "TEXT" {
-		t.Fatalf("column types = %v", types)
-	}
-	// Whole-number cells divide exactly as decimals: 60 / 24 is 2.5, not
-	// SQLite's integer 2 (the freight-per-kg median a recompute got wrong).
-	ratio := conclusionDatasetInput{ID: "d2", Name: "运费", Columns: []engine.Column{{Field: "F", Type: "decimal"}, {Field: "W", Type: "decimal"}},
-		Rows: []body{{"F": json.Number("60"), "W": json.Number("24")}, {"F": json.Number("71.3"), "W": json.Number("31")}}}
-	db2, err := openRecomputeDB(ctx, []conclusionDatasetInput{ratio})
-	if err != nil {
+	if _, err := newArbitrationMCPHandler(t.Context(), &arbitrationTask{}); !errors.Is(err, errEmbeddedSQLRetired) {
 		t.Fatal(err)
-	}
-	defer db2.close()
-	if v, err := db2.scalar(ctx, `SELECT "F" / "W" FROM d2 WHERE _row = 1`, ""); err != nil || v.FloatString(2) != "2.50" {
-		t.Fatalf("60/24 = %v, %v", v, err)
-	}
-	if v, err := db2.scalar(ctx, `SELECT SUM("F") FROM d2`, ""); err != nil || v.FloatString(2) != "131.30" {
-		t.Fatalf("sum = %v, %v", v, err)
-	}
-	res, err := db.query(ctx, `SELECT "渠道", SUM("金额") AS total, MIN("门店编码") AS code FROM d1 GROUP BY "渠道" ORDER BY total DESC`, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.RowCount != 2 || res.Rows[0][0] != "线下" || res.Rows[1][2] != "0012" {
-		t.Fatalf("query result = %+v", res)
-	}
-	v, err := db.scalar(ctx, `SELECT ROUND(100.0 * SUM(CASE WHEN "渠道" = '线上' THEN "金额" ELSE 0 END) / SUM("金额"), 4) FROM d1`, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := v.FloatString(4); got != "36.9565" {
-		t.Fatalf("share = %s, want 36.9565", got)
-	}
-	// _row keeps the 1-based source row.
-	if v, err := db.scalar(ctx, `SELECT _row FROM d1 WHERE "门店编码" = '0101'`, ""); err != nil || v.Cmp(big.NewRat(3, 1)) != 0 {
-		t.Fatalf("_row = %v, %v", v, err)
 	}
 }
 
-func TestRecomputeDBRejectsWritesLiteralsAndAmbiguousResults(t *testing.T) {
-	ctx := context.Background()
-	db, err := openRecomputeDB(ctx, []conclusionDatasetInput{recomputeSalesInput()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.close()
-	bad := map[string]string{
-		`DELETE FROM d1`:           "只允许",
-		`SELECT 1; DELETE FROM d1`: "一条",
-		`SELECT 170`:               "必须读取",
-		`SELECT 170 AS d1x`:        "必须读取",
-		`WITH x AS (SELECT 1) INSERT INTO d1 VALUES (1)`: "",
-	}
-	for q, want := range bad {
-		_, err := db.query(ctx, q, 10)
-		if err == nil {
-			t.Errorf("%q: expected an error", q)
-			continue
+// salesEvidence 用 Go 从现有单测的销售输入计算已知证据。只测试旧报告的核对逻辑，
+// 证据编号不解析为 SQL，不连接数据库，也不在部署构建中提供该实现。
+func salesEvidence(inputs []conclusionDatasetInput) *recomputeDB {
+	return &recomputeDB{scalar: func(_ context.Context, id, _ string) (*big.Rat, error) {
+		online, total := new(big.Rat), new(big.Rat)
+		for _, row := range inputs[0].Rows {
+			amount, ok := new(big.Rat).SetString(fmt.Sprint(row["金额"]))
+			if !ok {
+				return nil, errors.New("invalid amount")
+			}
+			total.Add(total, amount)
+			if row["渠道"] == "线上" {
+				online.Add(online, amount)
+			}
 		}
-		if want != "" && !strings.Contains(err.Error(), want) {
-			t.Errorf("%q: error %q does not mention %q", q, err, want)
+		switch id {
+		case "count":
+			return big.NewRat(int64(len(inputs[0].Rows)), 1), nil
+		case "total":
+			return total, nil
+		case "online":
+			return online, nil
+		case "adjusted":
+			return online.Add(online, big.NewRat(10, 1)), nil
+		case "share":
+			return online.Quo(online.Mul(online, big.NewRat(100, 1)), total), nil
+		default:
+			return nil, errors.New("证据未唯一匹配")
 		}
-	}
-	// The data is unchanged.
-	if v, err := db.scalar(ctx, `SELECT COUNT(*) FROM d1`, ""); err != nil || v.Cmp(big.NewRat(3, 1)) != 0 {
-		t.Fatalf("count after rejected writes = %v, %v", v, err)
-	}
-	if _, err := db.scalar(ctx, `SELECT "金额" FROM d1`, ""); err == nil || !strings.Contains(err.Error(), "恰好返回 1 行") {
-		t.Fatalf("multi-row scalar error = %v", err)
-	}
-	if _, err := db.scalar(ctx, `SELECT SUM("金额") AS a, COUNT(*) AS b FROM d1`, ""); err == nil || !strings.Contains(err.Error(), "column") {
-		t.Fatalf("multi-column scalar error = %v", err)
-	}
-	if v, err := db.scalar(ctx, `SELECT SUM("金额") AS a, COUNT(*) AS b FROM d1`, "b"); err != nil || v.Cmp(big.NewRat(3, 1)) != 0 {
-		t.Fatalf("named column scalar = %v, %v", v, err)
-	}
+	}}
 }
 
 func TestExtractRecomputeClaimsMasksFiguresAndSkipsThresholds(t *testing.T) {
@@ -195,17 +151,13 @@ func TestRecomputeMatchesAtDisplayPrecisionAndUnit(t *testing.T) {
 }
 
 // fakeRecomputeAgent stands in for the recompute agent: it opens the real
-// recompute MCP handler and answers each claim with SQL chosen by the text
+// recompute MCP handler and answers each claim with evidence chosen by the text
 // before the claim's slot, like an agent reading the masked sentence would.
 func fakeRecomputeAgent(t *testing.T, runs *int, seen *[]recomputeClaim) recomputeRunner {
 	return func(ctx context.Context, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
 		*runs++
 		*seen = append(*seen, task.Claims...)
-		h, err := newRecomputeMCPHandler(ctx, task)
-		if err != nil {
-			return nil, err
-		}
-		defer h.close()
+		h := &recomputeMCPHandler{task: task, db: salesEvidence(task.Inputs), answers: map[string]recomputeAnswer{}}
 		if res := h.call(ctx, "get_recompute_context", nil); res.IsError {
 			t.Fatalf("context: %+v", res)
 		}
@@ -214,9 +166,9 @@ func fakeRecomputeAgent(t *testing.T, runs *int, seen *[]recomputeClaim) recompu
 			prefix := c.Masked[:strings.Index(c.Masked, recomputeSlot(c.ID))]
 			switch {
 			case strings.HasSuffix(prefix, "占比 "):
-				results = append(results, body{"claim": c.ID, "note": "线上/全部", "sql": `SELECT 100.0 * SUM(CASE WHEN "渠道" = '线上' THEN "金额" END) / SUM("金额") FROM d1`})
+				results = append(results, body{"claim": c.ID, "note": "线上/全部", "sql": "share"})
 			case strings.HasSuffix(prefix, "销售额 "):
-				results = append(results, body{"claim": c.ID, "sql": `SELECT SUM("金额") FROM d1 WHERE "渠道" = '线上'`})
+				results = append(results, body{"claim": c.ID, "sql": "online"})
 			default:
 				results = append(results, body{"claim": c.ID, "unresolved": "无法判断含义"})
 			}
@@ -278,7 +230,7 @@ func TestRecomputeGateSendsBackDisagreementsThenAcceptsFix(t *testing.T) {
 		t.Fatalf("a wrong figure was accepted: %+v", res)
 	}
 	feedback := res.StructuredContent.(body)["feedback"].(string)
-	if !strings.Contains(feedback, "R1") || !strings.Contains(feedback, "独立重算为 170") || !strings.Contains(feedback, `SUM("金额")`) || strings.Contains(feedback, "R2（") {
+	if !strings.Contains(feedback, "R1") || !strings.Contains(feedback, "独立重算为 170") || !strings.Contains(feedback, "online") || strings.Contains(feedback, "R2（") {
 		t.Fatalf("feedback = %s", feedback)
 	}
 	// The recompute agent never saw the displayed figures.
@@ -368,14 +320,10 @@ func TestRecomputeSubmissionValidation(t *testing.T) {
 		Inputs: []conclusionDatasetInput{recomputeSalesInput()},
 		Claims: []recomputeClaim{{ID: "R1", Masked: "【R1】"}, {ID: "R2", Masked: "【R2】"}},
 	}
-	h, err := newRecomputeMCPHandler(ctx, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.close()
+	h := &recomputeMCPHandler{task: task, db: salesEvidence(task.Inputs), answers: map[string]recomputeAnswer{}}
 	raw, _ := json.Marshal(body{"results": []body{
-		{"claim": "R1", "sql": `SELECT "金额" FROM d1`},
-		{"claim": "R9", "sql": `SELECT 1 FROM d1`},
+		{"claim": "R1", "sql": "missing"},
+		{"claim": "R9", "sql": "missing"},
 	}})
 	res := h.call(ctx, "submit_recomputation", raw)
 	if !res.IsError || h.accepted() != nil {
@@ -383,11 +331,11 @@ func TestRecomputeSubmissionValidation(t *testing.T) {
 	}
 	errs := res.StructuredContent.(body)["errors"].([]string)
 	joined := strings.Join(errs, "\n")
-	if !strings.Contains(joined, "R1：SQL 必须恰好返回 1 行") || !strings.Contains(joined, "R9") || !strings.Contains(joined, "R2：缺少结果") {
+	if !strings.Contains(joined, "R1：证据未唯一匹配") || !strings.Contains(joined, "R9") || !strings.Contains(joined, "R2：缺少结果") {
 		t.Fatalf("errors = %v", errs)
 	}
 	raw, _ = json.Marshal(body{"results": []body{
-		{"claim": "r1", "sql": `SELECT COUNT(*) FROM d1`},
+		{"claim": "r1", "sql": "count"},
 		{"claim": "R2", "unresolved": "数据中没有退款字段"},
 	}})
 	if res := h.call(ctx, "submit_recomputation", raw); res.IsError {
@@ -457,35 +405,6 @@ func TestRecomputeSelectionPrefersDerivedFiguresAcrossSections(t *testing.T) {
 	}
 }
 
-func TestRecomputeRejectsConstantSelects(t *testing.T) {
-	ctx := context.Background()
-	db, err := openRecomputeDB(ctx, []conclusionDatasetInput{recomputeSalesInput()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.close()
-	for _, q := range []string{
-		`SELECT 80 AS v FROM d1 WHERE "渠道" = '线上'`,
-		`SELECT 80 FROM d1`,
-		`select distinct 100 as "上界" from d1`,
-		`WITH t AS (SELECT SUM("金额") AS s FROM d1) SELECT 80 * 1.0 FROM t, d1`,
-	} {
-		if _, err := db.query(ctx, q, 10); err == nil || !strings.Contains(err.Error(), "threshold") {
-			t.Errorf("%q: error = %v", q, err)
-		}
-	}
-	for _, q := range []string{
-		`SELECT COUNT(*) FROM d1`,
-		`SELECT ROUND(100.0 * SUM("金额") / 460, 2) AS pct FROM d1`,
-		`WITH t AS (SELECT 80 AS x FROM d1) SELECT SUM("金额") FROM d1`,
-		`SELECT "金额" * 1 FROM d1 WHERE _row = 1`,
-	} {
-		if _, err := db.query(ctx, q, 10); err != nil {
-			t.Errorf("%q: unexpected error %v", q, err)
-		}
-	}
-}
-
 func TestRecomputeThresholdAnswersAreCheckedAgainstRules(t *testing.T) {
 	ctx := context.Background()
 	num := func(text string) displayedNumber { return extractNumbers(text, true)[0] }
@@ -495,11 +414,7 @@ func TestRecomputeThresholdAnswersAreCheckedAgainstRules(t *testing.T) {
 		Claims:     []recomputeClaim{{ID: "R1", Masked: "【R1】%", number: num("80%")}, {ID: "R2", Masked: "【R2】%", number: num("37%")}},
 		thresholds: thresholdRecomputeLedger("按完成率判定", rules),
 	}
-	h, err := newRecomputeMCPHandler(ctx, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.close()
+	h := &recomputeMCPHandler{task: task, db: salesEvidence(task.Inputs), answers: map[string]recomputeAnswer{}}
 	raw, _ := json.Marshal(body{"results": []body{
 		{"claim": "R1", "threshold": "L2 区间下界"},
 		{"claim": "R2", "threshold": "L2"},
@@ -510,7 +425,7 @@ func TestRecomputeThresholdAnswersAreCheckedAgainstRules(t *testing.T) {
 	}
 	raw, _ = json.Marshal(body{"results": []body{
 		{"claim": "R1", "threshold": "L2 区间下界"},
-		{"claim": "R2", "sql": `SELECT ROUND(100.0 * SUM(CASE WHEN "渠道" = '线上' THEN "金额" END) / SUM("金额")) FROM d1`},
+		{"claim": "R2", "sql": "share"},
 	}})
 	if res := h.call(ctx, "submit_recomputation", raw); res.IsError {
 		t.Fatalf("valid submission rejected: %+v", res.StructuredContent)
@@ -534,11 +449,7 @@ func TestRecomputeRecordsBatchesAndKeepsValidItems(t *testing.T) {
 		Inputs: []conclusionDatasetInput{recomputeSalesInput()},
 		Claims: []recomputeClaim{{ID: "R1", Masked: "【R1】"}, {ID: "R2", Masked: "【R2】"}, {ID: "R3", Masked: "【R3】"}},
 	}
-	h, err := newRecomputeMCPHandler(ctx, task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.close()
+	h := &recomputeMCPHandler{task: task, db: salesEvidence(task.Inputs), answers: map[string]recomputeAnswer{}}
 	call := func(tool string, results []body) mcpToolResult {
 		raw, _ := json.Marshal(body{"results": results})
 		return h.call(ctx, tool, raw)
@@ -547,8 +458,8 @@ func TestRecomputeRecordsBatchesAndKeepsValidItems(t *testing.T) {
 	// One good item and one bad one: the good one is kept, the batch is not
 	// an error, and the reply says what is left.
 	res := call("record_recomputation", []body{
-		{"claim": "R1", "sql": `SELECT COUNT(*) FROM d1`},
-		{"claim": "R2", "sql": `SELECT "金额" FROM d1`},
+		{"claim": "R1", "sql": "count"},
+		{"claim": "R2", "sql": "missing"},
 	})
 	out := res.StructuredContent.(body)
 	if res.IsError || len(out["recorded"].([]body)) != 1 || strings.Join(out["remaining"].([]string), ",") != "R2,R3" {
@@ -558,7 +469,7 @@ func TestRecomputeRecordsBatchesAndKeepsValidItems(t *testing.T) {
 		t.Fatal("a partial record must not count as accepted")
 	}
 	// A batch with nothing valid is an error.
-	if res := call("record_recomputation", []body{{"claim": "R9", "sql": `SELECT 1`}}); !res.IsError {
+	if res := call("record_recomputation", []body{{"claim": "R9", "sql": "missing"}}); !res.IsError {
 		t.Fatalf("empty batch accepted: %+v", res.StructuredContent)
 	}
 	// Submitting early lists only what is missing; its valid items are kept.
@@ -569,7 +480,7 @@ func TestRecomputeRecordsBatchesAndKeepsValidItems(t *testing.T) {
 	}
 	// A later record replaces the earlier answer; an empty submit then finishes.
 	call("record_recomputation", []body{
-		{"claim": "R2", "sql": `SELECT SUM("金额") FROM d1 WHERE "渠道" = '线上'`},
+		{"claim": "R2", "sql": "online"},
 		{"claim": "R3", "unresolved": "数据中没有退款字段"},
 	})
 	if res := h.call(ctx, "submit_recomputation", json.RawMessage(`{"results":[]}`)); res.IsError {
@@ -587,18 +498,14 @@ func TestRecomputeKeepsPartialResultsWhenRunEnds(t *testing.T) {
 	// limit. Second run: everything.
 	run := func(ctx context.Context, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
 		runs++
-		h, err := newRecomputeMCPHandler(ctx, task)
-		if err != nil {
-			return nil, err
-		}
-		defer h.close()
+		h := &recomputeMCPHandler{task: task, db: salesEvidence(task.Inputs), answers: map[string]recomputeAnswer{}}
 		var results []body
 		for _, c := range task.Claims {
 			switch prefix := c.Masked[:strings.Index(c.Masked, recomputeSlot(c.ID))]; {
 			case strings.HasSuffix(prefix, "销售额 "):
-				results = append(results, body{"claim": c.ID, "sql": `SELECT SUM("金额") FROM d1 WHERE "渠道" = '线上'`})
+				results = append(results, body{"claim": c.ID, "sql": "online"})
 			case runs > 1:
-				results = append(results, body{"claim": c.ID, "sql": `SELECT 100.0 * SUM(CASE WHEN "渠道" = '线上' THEN "金额" END) / SUM("金额") FROM d1`})
+				results = append(results, body{"claim": c.ID, "sql": "share"})
 			}
 		}
 		raw, _ := json.Marshal(body{"results": results})

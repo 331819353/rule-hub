@@ -1,5 +1,7 @@
 # 接口文档
 
+> 本机可使用共用 Oracle、MySQL 和 StarRocks。HTTP API 连接器保留完整配置，基址须经部署端授权。当前名单为空。PostgreSQL 仅用于应用数据。
+
 本文约定 Rule Hub 的管理端、对外结论服务、双域内部 MCP Server（JSON-RPC 2.0 over HTTP）以及全局统一 Pi Agent 的接口契约。架构全景见[项目架构](project-architecture.md)，部署配置见[部署文档](deployment-guide.md)。
 
 [管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [规则润色与效果预览](#规则润色与效果预览) · [内部双域 MCP 与全局统一 Pi Agent 接口](#内部双域-mcp-与全局统一-pi-agent-接口) · [对外结论服务接口与 Agent 主题订阅](#对外结论服务接口与-agent-主题订阅)
@@ -320,6 +322,15 @@ X-CSRF-Token: <session-token>
 
 规则编辑器按分析单元中的 `datasetId` 和顺序列出数据集，同一结果表的多次引用各自保留别名和筛选条件。新建规则时，尚未发布的单元修订可作为草稿引用。设置 `config.analysisUnitUseDraft: true` 并将 `analysisUnitVersion` 设为 0 可保存这个选择，重新打开时会读取最新的分析单元草稿。
 
+**规则发布分两次确认。** 固定同一草稿修订号，按以下顺序执行。若校验提交待保存的润色配置，编制与试算传同一份配置，发布前原样保存并使用新修订号。两次确认均绑定当前用户、作用域、权限、草稿、版本和来源。
+
+1. 调用 `/validate`，核对 `ruleReview.datasets`、`changes` 和每条规则的 `applied`、`excluded`、`notSelected`、`steps`。
+2. 调用 `/rule-compile`，业务人员核对 `summary`、`checks`、期间和范围。两路提案失败或有疑问时不发放候选。
+3. 同意试算后调用 `/rule-verify`。核对返回的 `rows`，不一致或来源缺失时退回修改。候选有效期为 30 分钟，服务端不保存试算原始行。
+4. 最终确认后将 `ruleReview.digest` 和 `verifiedDigest` 原样送入 `/publish`。缺少有效试算返回 `409 COMPILATION_STALE`。幂等重试保持原请求正文与键。只有已发布版本才可供正式主题引用。版本接口只给出计算包摘要，不返回查询语句。
+
+**主题配置** 支持 `executionMode` 为 `direct`、`template`、`synthesis` 或 `deep`。后两种需设整次执行的 `executionBudget` 令牌上限，可用 `executionUSD` 设美元上限。配置金额须有对应单价。校验返回 `topicReview` 时，核对章节、模式、预算后提交 `topicReviewDigest`。内容变化返回 `409 TOPIC_REVIEW_STALE`。服务端生成 `compiledTopicPlan` 并锁定章节版本。单章节查询直接交付本章结果。只选一个数据集时不得读取其他数据集，无法构成完整指标时拒绝执行。
+
 发布引用草稿的规则时，服务端核验分析单元当前草稿修订的发布记录。未发布时返回 `422 INVALID_CONFIGURATION`，`details.reason` 为 `ANALYSIS_UNIT_DRAFT_UNPUBLISHED`，并给出单元编码及草稿修订。校验通过后，`/validate` 的 `dependencies` 给出具体单元版本。确认发布可传 `expectedAnalysisUnitVersion` 复核该版本，版本变更时返回 `409 VERSION_CONFLICT`。规则发布快照固定引用通过校验的版本，规则草稿仍可继续引用单元草稿。
 
 `{resource}` 取 `scenes`、`rule-configurations` 或 `topics`。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本；设置 `config.analysisUnitFollowCurrent:true` 时解析为分析单元当前发布版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。分析主题用 `sections` 维护顺序，章节中 `ruleConfiguration:true` 表示指向规则配置，另设 `followCurrent:true` 可跟随其当前发布版本。
@@ -331,8 +342,11 @@ X-CSRF-Token: <session-token>
 | `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
 | `DELETE /{resource}/{code}` | 租户管理员删除分析单元或分析主题。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT` |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。乐观锁校验后整体保存，返回新 `draftRevision` 和配置诊断 |
-| `POST /{resource}/{code}/validate` | `{draftRevision,config?}`。执行发布前确定性配置校验，成功返回 `{issues,dependencies}`；存在阻塞问题时返回 `422` 与诊断 |
-| `POST /{resource}/{code}/publish` | `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。规则配置确定性校验分析单元绑定、数据集范围与规则结构并冻结单元快照与润色规则快照（不再编译或试跑 JS 脚本）；若当前润色存在未解决的 `conflicts` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。下游跟随版本不阻断发布，仅在 `notices` 中提示 |
+| `POST /{resource}/{code}/validate` | 提交 `{draftRevision,config?}` 校验发布依赖。规则配置另返回 `ruleReview`，未覆盖全部适用数据集时返回 `422 RULE_SCOPE_INCOMPLETE` |
+| `POST /{resource}/{code}/publish` | 提交 `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。规则配置另须提交 `ruleReviewDigest` 和 `verifiedDigest`，可附 `expectedAnalysisUnitVersion`。缺少确认返回 `422 RULE_REVIEW_REQUIRED`，已确认内容变化返回 `409 RULE_REVIEW_CHANGED`，润色冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS` |
+| `POST /rule-configurations/{code}/rule-compile` | 提交 `{draftRevision,ruleReviewDigest,config?,period?,scope?}`，返回 `candidateDigest`、口径说明、核对点与可填写的试算参数。试点须指定期间与范围 |
+| `POST /rule-configurations/{code}/rule-verify` | 提交同一输入及 `candidateDigest`、可选 `params`。核对通过返回 `{rows,matches,verifiedDigest}` |
+| `POST /rule-configurations/{code}/rule-trial` | 对已保存且 `ruleReview.pilot` 可用的规则提交 `{draftRevision,ruleReviewDigest,period,scope}`。试点月份为 `2026-10` 或 `2026-11`，门店范围为华东、华北或华南，国内预算为 `BU01`，海外预算为 `OVS0102`、`OVS0103`、`OVS0105` 或 `OVS0107`。该旧接口只供单独核对，不能取得发布凭证。返回 `{mode,period,scope,rows,ruleReviewDigest}`，两路不一致或缺数据返回 `422 TRIAL_MISMATCH` |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照，含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`（版本号或 `draft`），返回结构化差异 |
 | `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged` 和跟随影响 `affected` |
@@ -519,9 +533,8 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 | `POST /internal/v1/mcp/rule-config` | `verify_processing` | 接收 `{ waivers?: [{ ruleRef, datasetId?, reason }], context?: { 名称: 取值 } }`（`context` 为表述断言所需的上下文，亦可随提交传入），确定性核验未被替换的加工结果集：规则实现或豁免、`ruleRef` 有效性与规则断言（在原始数据行上求值）。返回 `{ status: "passed"\|"warnings"\|"failed", failures, warnings, rules, hint }` |
 | `POST /internal/v1/mcp/rule-config` | `compute` | 接收 `{ items: [{ label, expr }] }`，以有理数精确计算派生数字（`+ - * / ( )`、`round`、`abs`、`pct`、`growth`，`{c1}` 引用之前结果，`{param:编码}` 引用本次参数值）；表达式中的数字须来自本次加工结果集、查询结果、计算结果或参数值，否则返回 `{ error }`。返回 `{ results: [{ id, label, value }], hint }` |
 | `POST /internal/v1/mcp/rule-config` | `query_dataset` | 在 Go 内对授权数据集或加工结果集（`p1…`）执行确定性筛选（`filters` 同 `process_dataset` 条件，支持 `{ expr }` 与 `{param:编码}`）、分组（`groupBy`）、指标聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）或采样，明细行带 1-based `_row` 行号 |
-| `POST /internal/v1/mcp/recompute` | `get_recompute_context` / `run_sql` / `submit_recomputation` | 独立重算会话专用（技能 `recompute`，由单元结论提交闸门发起，短时 Scoped Token 鉴权）。`get_recompute_context` 返回标题、设计思路、逻辑规则原文、参数、原始数据集表结构与样例行、待重算编号（`{ id, location, text }`，`text` 中数字遮盖为 `【R…】`）；`run_sql` 接收 `{ sql, limit? }`，在原始数据的只读 SQLite 副本上执行一条 `SELECT`/`WITH` 并返回 `{ columns, rows, rowCount, truncated }`；单元结论 `recompute.claims[]` 可带 `reusedFrom`（沿用改写前同一位置编号的重算结果）。`record_recomputation` 与 `submit_recomputation` 接收 `{ results: [{ claim, sql?, column?, note?, threshold?, unresolved? }] }`：前者分批保存（同一编号后提交的覆盖先提交的，返回 `recorded`、`errors`、`remaining`），后者附上最后一批并在每个编号都有结果后接受，平台执行 SQL（须恰好 1 行，结果列不能只是常量）取值，`threshold` 须为设计思路或规则中写明的数字，校验失败返回 `{ accepted: false, errors, feedback }` |
-| `POST /internal/v1/mcp/arbitration` | `get_arbitration_context` / `run_sql` / `submit_verdicts` | 争议仲裁会话专用（技能 `arbitration`，由重算闸门在主 Agent 提出 `recomputeDisputes` 时发起，短时 Scoped Token 鉴权）。`get_arbitration_context` 返回标题、设计思路、逻辑规则、参数、原始数据集表结构与 `cases[]`（`{ id, location, text, conclusionValue, conclusionReason, recomputeValue, recomputeSql, recomputeNote? }`）；`run_sql` 同重算域；`submit_verdicts` 接收 `{ verdicts: [{ claim, side: conclusion\|recompute\|undetermined, reason, sql?, column? }] }`，每个编号恰好一条，`side=conclusion` 须附上取值与结论数字一致的 SQL，`side=recompute` 附 SQL 时须得出重算值，校验失败返回 `{ accepted: false, errors, feedback }` |
-| `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收 `{ title, sections, references?: [{ dataset, row }], tones?, context? }`（`dataset` 可为 `d1…` 或 `p1…`，引用加工行时证据附 `sourceDataset`/`sourceRows`/`sourceRowCount`）。提交时先执行与 `verify_processing` 相同的加工核验，未通过时返回 `{ accepted: false, errors, feedback }`（`isError: true`），同一次执行至多退回 2 次，之后交付并将核验状态记为 `unverified`；同一闸门还执行润色生成的表述断言（`statements`：按数据为每个对象判定互斥组中应命中的分支，核对对象表述的固定文案、数值（按展示精度，可换算万/亿）、正负号、红色标注、禁用词，以及 `order` 顺序与 `presence` 对象范围；`{ctx:名称}` 取自 `context`，缺失时退回并提示应提供的上下文），结果写入 `verification.rules[].statements[]`（含 `object`）；随后按 `RULEHUB_NUMBER_CHECK` 对账结论数字，`enforce` 模式下存在无法溯源的数字时同样返回 `{ accepted: false, errors, feedback }`（列出数字及上下文），至多 2 次；随后按 `RULEHUB_RECOMPUTE` 执行独立重算（另一个 Agent 只依据规则与原始数据用 SQL 重算被遮盖的结论数字），`enforce` 模式下存在差异时返回 `{ accepted: false, errors, feedback }`（列出编号 `R…`、位置、重算值与 SQL），至多 2 次；对核对后仍确认正确的数字，可在提交参数 `recomputeDisputes: [{ claim, reason }]` 中说明理由，由仲裁会话裁定：结论方正确记为 `upheld` 交付，重算方正确则退回修正且不能再争议，无法判定标记为有争议后交付；除加工核验、数字对账与独立重算外不做业务校验（不校验设计板块对齐、照抄设计思路、内部字段名、引用有效性），仅做结构规范化：无效引用直接忽略。返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
+| `POST /internal/v1/mcp/recompute` 与 `/internal/v1/mcp/arbitration` | 已停用 | 返回 404。平台保留历史审计字段，不再执行内嵌 SQL |
+| `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收结构化单元结论，执行规则覆盖、加工、表述和数字台账检查，返回接受状态及待修复项。历史独立重算和数值仲裁不再参与新请求 |
 | `POST /internal/v1/mcp/analysis-topic` | `get_topic_context` | 返回主题 `title`、`topicDesign` 与有序单元列表 `[{ id, sectionCode, title, design }]` |
 | `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusions` | 并发调度全局 Pi Agent（`rule-configuration`）实时生成各单元结论，返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，不暴露原始明细行。结果超过 64 KiB 时改为每单元摘要（`conclusion` 换成 `conclusionSummary: { title, headings, evidence, sizeBytes }`，设计思路截至 300 字）并附 `contextPaging` |
 | `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusion_detail` | `{ ids: ["u1", …] }`（1–6 个，须先调用 `get_unit_conclusions`）。返回 `{ units: [完整单元条目], remaining?, unknown? }`；结果超过 48 KiB 时只返回前几个单元，其余编号列入 `remaining` |

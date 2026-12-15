@@ -219,3 +219,20 @@ CREATE TABLE IF NOT EXISTS rulehub_audit_events (
 );
 CREATE INDEX IF NOT EXISTS rulehub_audit_events_scope ON rulehub_audit_events(scope_id, occurred_at DESC, event_id DESC);
 CREATE INDEX IF NOT EXISTS rulehub_audit_events_request ON rulehub_audit_events(request_id);
+
+-- 审核候选按用户隔离，只存结构定义和校验摘要，试跑数据不入库。
+CREATE TABLE IF NOT EXISTS rulehub_compilation_candidates (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id),
+    actor text NOT NULL, code text NOT NULL, digest text NOT NULL,
+    payload jsonb NOT NULL, expires_at timestamptz NOT NULL,
+    PRIMARY KEY (tenant_id, actor, code, digest)
+);
+CREATE INDEX IF NOT EXISTS rulehub_compilation_expiry ON rulehub_compilation_candidates(expires_at);
+
+-- 每次执行的角色只能先预留一次。失败和超时也保留记录，禁止重试引起重复支出。
+CREATE TABLE IF NOT EXISTS rulehub_plan_calls (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id),
+    execution_id text NOT NULL, role text NOT NULL, digest text NOT NULL,
+    usage_info jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(tenant_id, execution_id, role)
+);

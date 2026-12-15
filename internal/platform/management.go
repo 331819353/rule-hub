@@ -19,8 +19,15 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			delete(view, "rulePackage")
 		} else {
 			if kind == ruleConfigurations {
-				if effective, err := effectiveRuleConfig(rq.tenant, v.Config); err == nil {
-					view["config"] = effective
+				// 仅向有权查看原配置的人展示该版本确认的范围。
+				if v.RuleReview != nil && rq.objectAccess(o) == "edit" {
+					view["ruleReview"] = v.RuleReview
+				}
+				// 已核对的版本只显示确认时的单元，避免将旧口径与新单元混在一起。
+				if v.RuleReview == nil {
+					if effective, err := effectiveRuleConfig(rq.tenant, v.Config); err == nil {
+						view["config"] = effective
+					}
 				}
 			}
 			visible := []reference{}

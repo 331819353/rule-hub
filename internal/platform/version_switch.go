@@ -347,6 +347,9 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 		if currentErr == nil && editErr == nil {
 			current.discardResolvedSearch()
 			edited.discardResolvedSearch()
+			// 服务端编译结果不是用户对草稿的修改。
+			current.Compiled = nil
+			edited.Compiled = nil
 			draftChanged = !reflect.DeepEqual(edited, current)
 		}
 	}

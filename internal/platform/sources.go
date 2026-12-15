@@ -424,6 +424,13 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	if settings.API != nil {
+		if _, err := s.apiTester.Validate(*settings.API); err != nil {
+			return nil, 0, apiValidationProblem(err)
+		}
+	} else if !dbconnection.SharedBusinessTarget(settings.Config) {
+		return nil, 0, invalid("请使用已配置的 Oracle、MySQL 或 StarRocks 实例", "/connectorType")
+	}
 	sourceID := "src_" + randomToken()[:16]
 	if customCode := strings.TrimSpace(fieldValue(input.Code, "")); customCode != "" {
 		if !codePattern.MatchString(customCode) {
@@ -509,7 +516,11 @@ func (p sourceInput) databaseSettings(settings dbconnection.Config) (dbconnectio
 	}
 	settings.Schema = fieldValue(p.Schema, settings.Schema)
 	settings.OracleProtocol = fieldValue(p.OracleProtocol, settings.OracleProtocol)
-	return connectionSettings(settings)
+	normalized, err := connectionSettings(settings)
+	if err == nil && !dbconnection.SharedBusinessTarget(normalized) {
+		return settings, invalid("连接地址或账号不属于允许的业务实例", "/host")
+	}
+	return normalized, err
 }
 
 func (p sourceInput) newConnection() (sourceConnection, string, apiconnection.Credentials, error) {

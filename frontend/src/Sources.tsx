@@ -1,5 +1,5 @@
 import { Cable, Database, Layers3, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { useId, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useId, useMemo, useRef, useState } from 'react'
 import { FixedQueryInputs, parseFixedQuery, queryInputLabel } from './FixedQueryInputs'
 import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type OracleProtocol, type Source, type SourceAuthType, type SourceConnectionTest, type SourceTable } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
@@ -8,7 +8,10 @@ import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoP
 
 import { databases, type DatabaseConnector } from './sourceDraft'
 
+const HttpApiEnabled = createContext(false)
+
 type Props = {
+  httpApiEnabled: boolean
   base: string
   root: string
   sourceId?: string
@@ -39,7 +42,7 @@ const authHelp: Record<SourceAuthType, string> = {
 }
 
 function connectorName(connector: string) {
-  if (connector === 'api') return 'API 接口'
+  if (connector === 'api') return 'HTTP API'
   return databases[connector as DatabaseConnector]?.label ?? connector
 }
 
@@ -80,7 +83,13 @@ function SourceTestError({ error, haierIAMConfigured }: { error: unknown; haierI
   </>
 }
 
+/** 统一为列表弹窗、独立创建页与编辑页提供服务端授权状态，仅服务端决定能否访问目标。 */
 export function Sources(props: Props) {
+  return <HttpApiEnabled.Provider value={props.httpApiEnabled}><SourceRoute {...props} /></HttpApiEnabled.Provider>
+}
+
+/** 按当前资源路径选择数据源页面。 */
+function SourceRoute(props: Props) {
   if (props.sourceId === 'new') {
     return permitted(props.capabilities, 'source.create') ? <SourceCreate {...props} /> : <>
       <PageHead title="新增数据源" breadcrumb={props.link(props.root + '/sources', '数据源')} />
@@ -247,18 +256,30 @@ function decodeQueryForDisplay(raw: string): string {
   }).join('&')
 }
 
+/** 新连接只提供本机已配置的业务实例。切换类型时清空凭据，避免带入上一实例的密码。 */
+function sharedDatabaseFields(connectorType: DatabaseConnector) {
+  const oracle = connectorType === 'oracle'
+  return {
+    connectorType, host: 'mock-' + connectorType, port: databases[connectorType].port,
+    database: oracle ? 'FREEPDB1' : 'mock_data', username: oracle ? 'MOCK_APP' : 'mock_app',
+    schema: oracle ? 'MOCK_APP' : '', oracleProtocol: (oracle ? 'tcp' : '') as OracleProtocol, password: '',
+  }
+}
+
+/** 编辑保留已登记的连接信息，新增从共用 Oracle 开始。 */
 function initialFields(source?: Source): ConnectionFields {
+  const defaults = sharedDatabaseFields('oracle')
   return {
     code: source?.sourceId ?? '',
     name: source?.name ?? '',
-    connectorType: source?.connectorType ?? 'postgresql',
-    host: source?.host ?? '',
-    port: source ? String(source.port || '') : databases.postgresql.port,
-    database: source?.database ?? '',
-    username: source?.username ?? '',
+    connectorType: source ? source.connectorType ?? '' : defaults.connectorType,
+    host: source ? source.host ?? '' : defaults.host,
+    port: source ? String(source.port || '') : defaults.port,
+    database: source ? source.database ?? '' : defaults.database,
+    username: source ? source.username ?? '' : defaults.username,
     password: '',
-    schema: source?.schema ?? '',
-    oracleProtocol: source?.oracleProtocol ?? '',
+    schema: source ? source.schema ?? '' : defaults.schema,
+    oracleProtocol: source ? source.oracleProtocol ?? '' : defaults.oracleProtocol,
     baseUrl: source?.baseUrl ?? '',
     authType: source?.authType ?? 'none',
     authHeader: source?.authType === 'standard' ? source.authHeader ?? '' : '',
@@ -347,6 +368,8 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const name = fields.name.trim()
   const nameTooLong = Array.from(name).length > 100
   const api = fields.connectorType === 'api'
+  const endpointsEnabled = useContext(HttpApiEnabled)
+  const lockedApi = api && !endpointsEnabled
   const initial = initialFields(source)
   const address = apiAddress(fields)
   const savedPath = source ? sourceHref(base, source.sourceId) : undefined
@@ -376,9 +399,9 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     : !!fields.host.trim() && !!fields.database.trim() && !!fields.username.trim() && validPort(fields.port)
   const sourcesPath = base + '/sources'
   const savedTestPath = savedPath && !connectionChanged && !secretsChanged && headers.valid ? savedPath + '/test' : undefined
-  const readyToTest = !!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret))
+  const readyToTest = !lockedApi && (!!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret)))
   const writeConnection = !source || settingsChanged || secretsChanged
-  const canSave = !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
+  const canSave = !lockedApi && !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
     && (!api || headers.valid) && (!writeConnection || ready && !secretTooLong && (!secretRequired || !!secret))
   const fieldPath = error instanceof APIError ? error.body.field : undefined
 
@@ -466,11 +489,15 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
         <Select label="数据源类型" name="connectorType" value={fields.connectorType} disabled={readOnly || !!source} aria-invalid={fieldPath === '/connectorType'}
           onChange={event => {
             const connectorType = event.target.value
-            change({ connectorType, port: databases[connectorType as DatabaseConnector]?.port ?? '' })
+            // 切换协议时同时清除两侧的口令、令牌、请求头和查询参数，名称与编码保持不变。
+            const reset = { ...initialFields(), code: fields.code, name: fields.name, queryParams: undefined }
+            change(connectorType === 'api'
+              ? { ...reset, connectorType, host: '', database: '', username: '', schema: '', port: '', oracleProtocol: '' }
+              : { ...reset, ...sharedDatabaseFields(connectorType as DatabaseConnector) })
           }}>
           {fields.connectorType !== 'api' && !Object.hasOwn(databases, fields.connectorType) && <option value={fields.connectorType}>{connectorName(fields.connectorType)}</option>}
-          {(!source || !api) && <optgroup label="数据库">{Object.entries(databases).map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}</optgroup>}
-          {(!source || api) && <option value="api">API 接口</option>}
+          {(!source || !api) && <optgroup label="数据库">{Object.entries(databases).filter(([value]) => !!source || value !== 'postgresql').map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}</optgroup>}
+          {(!source || api) && <option value="api">HTTP API</option>}
         </Select>
       </div>
       <TextInput label={source ? '数据源编码' : '数据源编码（选填）'} name="code" value={fields.code}
@@ -479,6 +506,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
         hint={codeInvalid ? '编码须以字母或数字开头，仅含字母、数字、下划线或连字符（最长 64 位）。'
           : source ? '数据源编码与类型在创建后固定不可修改。' : '选填语义化标识，创建后锁定不可修改；留空自动生成。'}
         onChange={event => change({ code: event.target.value })} />
+      {lockedApi && <p role="status" className="guidance">HTTP API 暂未开通外部端点。可查看和填写配置，测试与保存需先授权接口基址。</p>}
       {api
         ? <APIConnectionFields {...fieldProps} source={source} baseChanged={baseChanged} validHeaders={headers.valid} haierIAMConfigured={haierIAMConfigured}
             queryInvalid={!!draftQuery.error} savedQueryText={queryText ?? ''}

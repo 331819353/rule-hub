@@ -200,6 +200,18 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		entry := plan.entry
 		rule := plan.rule
 		scene := plan.scene
+		if topic.Compiled != nil {
+			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: params, actor: caller, selected: plan.datasets})
+			if e != nil {
+				return failStream(sectionError(e, entry.Code, true))
+			}
+			for _, sample := range samples {
+				proofs = append(proofs, resultDatasetProof{sample.table.ID, sample.sourceScope})
+			}
+			sourceRows += len(outcome.facts)
+			unitOutcomes = append(unitOutcomes, outcome)
+			continue
+		}
 		unitDesign := rulePreviewAnalysis(scene, rule.Config)
 		opt := publishedEffectRules(scene)
 		job := &unitAnalysisJob{
@@ -301,7 +313,15 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 
 	var report *topicConclusionReport
-	if input.SectionCode != "" && len(unitOutcomes) == 1 {
+	if topic.Compiled != nil {
+		if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
+			return failStream(err)
+		}
+		report, err = s.composeCompiled(streamCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "")
+		if err != nil {
+			return failStream(err)
+		}
+	} else if input.SectionCode != "" && len(unitOutcomes) == 1 {
 		if unitOutcomes[0].analysis != nil && unitOutcomes[0].analysis.hasRows() {
 			if sse != nil {
 				_ = sse.SendStatus(conclusionStatus{
@@ -343,7 +363,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 
 	var payload conclusionPayload
-	if report != nil {
+	if report != nil && topic.Compiled != nil {
+		payload = compiledPayload(report)
+	} else if report != nil {
 		payload = conclusionPayloadFromReport(report)
 	} else {
 		fallbackTitle := topic.Name

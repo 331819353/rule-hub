@@ -18,7 +18,7 @@ ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY}
 COPY go.mod go.sum ./
 RUN go mod download
-# 加工的 sql 步骤内嵌 DuckDB（cgo，静态链接 DuckDB 库），运行时需要 libstdc++。
+# 应用使用纯 Go 驱动，不链接临时数据库。
 COPY docs/ ./docs/
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
@@ -28,7 +28,7 @@ RUN case "$RULEHUB_ENABLE_TEST_LOGIN" in \
         1) set -- -tags rulehub_testlogin ;; \
         *) echo 'RULEHUB_ENABLE_TEST_LOGIN must be 0 or 1' >&2; exit 1 ;; \
     esac \
-    && CGO_ENABLED=1 go build -trimpath "$@" -o /out/rulehub ./cmd/rulehub
+    && CGO_ENABLED=0 go build -trimpath "$@" -o /out/rulehub ./cmd/rulehub
 
 FROM docker.io/library/debian:12.14-slim
 RUN apt-get update \

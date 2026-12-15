@@ -16,6 +16,7 @@ import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previe
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
 import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
+import { RuleScopeReview, type RuleReview } from './RuleScopeReview'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
@@ -354,7 +355,7 @@ function startingConfig(type: ResourceType): JsonObject {
       ...shared, tags: [], analysisMarkdown: '', datasets: [], agentLogicRules: [], agentStyleRules: [],
     }
     case 'rule-configurations': return { ...shared, agentLogicRules: [], agentStyleRules: [] }
-    case 'topics': return { ...shared, designMarkdown: '', designAttachments: [], sections: [], outputs: { conclusions: true } }
+    case 'topics': return { ...shared, executionMode: 'direct', designMarkdown: '', designAttachments: [], sections: [], outputs: { conclusions: true } }
     case 'conclusion-services': return { ...shared, topicCode: '', topicVersion: 0, sections: [], parameters: [] }
   }
 }
@@ -429,8 +430,8 @@ function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
   }, [active, base])
 }
 
-type Validation = { issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
-type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string; expectedAnalysisUnitVersion?: number } }
+type Validation = { topicReview?: { digest: string; mode: string; maxCalls: number; budget: number; maxUSD?: number; sections: string[] }; ruleReview?: RuleReview; issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
+type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string; expectedAnalysisUnitVersion?: number; ruleReviewDigest?: string; verifiedDigest?: string; topicReviewDigest?: string } }
 
 export function ResourceEditor(props: EditorProps) {
   const exists = props.routeCode !== 'new'
@@ -466,6 +467,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const [feedback, setFeedback] = useState('')
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
+  const [verifiedDigest, setVerifiedDigest] = useState<string>()
+  const [confirmedReview, setConfirmedReview] = useState<string>()
   const [publishError, setPublishError] = useState<unknown>()
   const publishing = useRef(false)
   const validationRequest = useRef<AbortController | null>(null)
@@ -556,7 +559,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const unitDependency = checkUnitDraft && Array.isArray(validation?.dependencies)
     ? validation.dependencies.find(item => item.kind === 'scenes' && item.code === boundUnitCode)?.version : undefined
   const checkedUnitVersion = typeof unitDependency === 'number' && unitDependency > 0 ? unitDependency : undefined
-  const canConfirmPublish = publishable && (checkUnitDraft ? !!checkedUnitVersion : ruleConfiguration || !!validation)
+  const canConfirmPublish = publishable && !!validation && (!checkUnitDraft || !!checkedUnitVersion) &&
+    (!ruleConfiguration || !!validation.ruleReview && confirmedReview === validation.ruleReview.digest && !!verifiedDigest) &&
+    (!validation.topicReview || confirmedReview === validation.topicReview.digest)
   const submitting = busy === 'publish' || busy === 'save-polish'
   useEffect(() => () => validationRequest.current?.abort(), [])
   useReleaseRefresh(base, isTopic || ruleConfiguration, () => {
@@ -772,7 +777,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     begin('publish')
     try {
       const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim(),
-        ...(checkedUnitVersion ? { expectedAnalysisUnitVersion: checkedUnitVersion } : {}) }
+        ...(checkedUnitVersion ? { expectedAnalysisUnitVersion: checkedUnitVersion } : {}),
+        ...(ruleConfiguration && confirmedReview ? { ruleReviewDigest: confirmedReview, verifiedDigest } : {}),
+        ...(validation?.topicReview ? { topicReviewDigest: confirmedReview } : {}) }
       const retrying = attempt.current && JSON.stringify(attempt.current.body) === JSON.stringify(body)
       if (onlyPolishChanged && !retrying) {
         setBusy('save-polish')
@@ -786,8 +793,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       await publishVersion(body)
     } catch (problem) {
       setPublishError(problem)
-      if (checkUnitDraft && problem instanceof APIError &&
-        (problem.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' || problem.body.field === '/expectedAnalysisUnitVersion')) {
+      if (ruleConfiguration && problem instanceof APIError &&
+        (problem.body.details?.reason === 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED' || problem.body.field === '/expectedAnalysisUnitVersion' || problem.body.field === '/ruleReviewDigest')) {
         setValidation(undefined)
         attempt.current = undefined
       } else await handleFailure(problem, false)
@@ -797,14 +804,18 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
+  // 审核内容来自服务端。每次重验先撤销旧勾选，防止依赖更新后复用。
   async function validateForPublish() {
+    setVerifiedDigest(undefined)
+    setConfirmedReview(undefined)
     const controller = new AbortController()
     validationRequest.current = controller
     setValidation(undefined)
     setPublishError(undefined)
     begin('validate')
     try {
-      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision } })
+      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision,
+        ...(onlyPolishChanged ? { config: withSceneRules(saved.config, config) } : {}) } })
       if (!controller.signal.aborted) setValidation(result)
     } catch (problem) {
       if (controller.signal.aborted) return
@@ -827,7 +838,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     setFeedback('')
     setError(undefined)
     publishDialog.current?.showModal()
-    if (!ruleConfiguration || checkUnitDraft) void validateForPublish()
+    void validateForPublish()
   }
 
   function closePublish() {
@@ -1056,7 +1067,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
         onRestore={updateResource} onError={setError} />}
     </div>}
-    <dialog className="dialog management-form-dialog" ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
+    <dialog className={'dialog management-form-dialog' + (ruleConfiguration ? ' rule-publish-dialog' : '')} ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
       event.preventDefault()
       closePublish()
     }}>
@@ -1068,8 +1079,23 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
       {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>{checkedUnitVersion ? '已核实分析单元草稿发布为 v' + checkedUnitVersion + '。' : '配置校验通过。'}</Success>}
+      {ruleConfiguration && validation?.ruleReview && <RuleScopeReview key={validation.ruleReview.digest} review={validation.ruleReview}
+        path={path} csrf={csrf} draftRevision={saved.draftRevision}
+        config={onlyPolishChanged ? withSceneRules(saved.config, config) : undefined} onVerified={setVerifiedDigest}
+        confirmed={confirmedReview === validation.ruleReview.digest} disabled={submitting}
+        onConfirm={checked => setConfirmedReview(checked ? validation.ruleReview?.digest : undefined)} />}
+      {validation?.topicReview && <section className="review-trial">
+        <h3>核对主题执行方式</h3>
+        <p>{({direct: '直接组装', template: '固定模板', synthesis: '智慧综合', deep: '深度分析'} as Record<string,string>)[validation.topicReview.mode]}
+          {' · '}{validation.topicReview.maxCalls ? '每次最多调用模型 ' + validation.topicReview.maxCalls + ' 次，合计上限 ' + validation.topicReview.budget + ' 个令牌' : '不调用模型'}{validation.topicReview.maxUSD ? ' · 最多 ' + validation.topicReview.maxUSD + ' 美元' : ''}</p>
+        <ul>{validation.topicReview.sections.map((section, i) => <li key={i}>{section}</li>)}</ul>
+        <label className="review-confirm"><input type="checkbox" disabled={submitting}
+          checked={confirmedReview === validation.topicReview.digest}
+          onChange={e => setConfirmedReview(e.target.checked ? validation.topicReview?.digest : undefined)} />
+          我已核对章节版本、范围和执行方式，确认发布</label>
+      </section>}
       <IssueList issues={validation?.issues} />
-      {!checkUnitDraft && validation?.dependencies && Object.keys(validation.dependencies).length > 0
+      {!ruleConfiguration && validation?.dependencies && Object.keys(validation.dependencies).length > 0
         && <div className="fields"><h3>发布依赖</h3><DependencySummary dependencies={validation.dependencies}
           knownNames={new Map((unitVersions.data ?? []).map(u => [u.code, textValue(u.config?.name)] as const).filter(([, v]) => Boolean(v)))} /></div>}
       {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : ruleConfiguration ? '正在校验并发布规则…' : '正在发布…'} /> : <>

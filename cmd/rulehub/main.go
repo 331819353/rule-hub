@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"rulehub/internal/apiconnection"
@@ -37,13 +36,9 @@ func run() error {
 	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" && publicOrigin == "" {
 		return errors.New("configure RULEHUB_PUBLIC_ORIGIN or set RULEHUB_LOCAL_MODE=1 for local use")
 	}
-	dbURL := os.Getenv("RULEHUB_DATABASE_URL")
-	if dbURL == "" {
-		return errors.New("RULEHUB_DATABASE_URL is required")
-	}
-	db, err := pgxpool.New(initCtx, dbURL)
+	db, err := openSharedPlatformDB(initCtx)
 	if err != nil {
-		return errors.New("invalid platform database configuration")
+		return err
 	}
 	defer db.Close()
 	connectionKey, err := localConnectionKey()
@@ -65,7 +60,11 @@ func run() error {
 	if cache != nil {
 		defer cache.Close()
 	}
-	api, err := platform.New(initCtx, db, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam, cache)
+	httpConnector, err := apiconnection.NewRestrictedTester(os.Getenv("RULEHUB_LOCAL_MODE") == "1", os.Getenv("RULEHUB_HTTP_API_BASES"))
+	if err != nil {
+		return err
+	}
+	api, err := platform.New(initCtx, db, httpConnector, connectionKey, iam, cache)
 	if err != nil {
 		return err
 	}
@@ -168,6 +167,9 @@ func dailyCacheClient() (*redis.Client, error) {
 	options, err := redis.ParseURL(address)
 	if err != nil {
 		return nil, errors.New("invalid RULEHUB_REDIS_URL")
+	}
+	if (options.Addr != "mock-redis:6379" && options.Addr != "127.0.0.1:6379") || options.DB != 0 || options.Username != "" && options.Username != "default" {
+		return nil, errors.New("only the shared Redis instance and DB 0 are supported")
 	}
 	options.MaxRetries = -1
 	options.DialerRetries = 1

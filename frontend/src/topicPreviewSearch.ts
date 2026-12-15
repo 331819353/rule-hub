@@ -8,6 +8,7 @@ import { topicUnitVersion } from './topicUnits'
 export function topicDraftSearchConfig(config: JsonObject) {
   const draft = { ...config }
   const manual = arrayValue<JsonObject>(draft.searchParameters).filter(parameter => !parameter.parameterId)
+  delete draft.compiledTopicPlan
   delete draft.automaticSearch
   delete draft.datasetInputsResolved
   if (manual.length) draft.searchParameters = manual

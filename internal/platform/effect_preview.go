@@ -379,6 +379,9 @@ func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectI
 		return topic, err
 	}
 	topic, _ = configDecode[topicConfig](raw)
+	if input.Version == nil && topic.Compiled != nil {
+		return topic, denied()
+	}
 	if len(topic.Sections) == 0 {
 		return topic, badConfig("/config/sections", "至少需要一个分析单元")
 	}
@@ -430,6 +433,29 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	topic, err := s.resolveEffectTopic(rq, code, input)
 	if err != nil {
 		return nil, 0, err
+	}
+	if input.Version == nil {
+		if obj := rq.tenant.Resources["topics"][code]; obj != nil {
+			prepared, e := json.Marshal(topic)
+			if e != nil {
+				return nil, 0, e
+			}
+			raw, review, e := s.compileTopic(rq, obj, prepared)
+			if e != nil {
+				return nil, 0, e
+			}
+			if review != nil {
+				topic, e = configDecode[topicConfig](raw)
+				if e != nil {
+					return nil, 0, e
+				}
+			}
+		} else if topic.ExecutionMode != "" {
+			return nil, 0, invalid("请先保存主题再预览计算计划", "/config")
+		}
+	}
+	if topic.Compiled != nil {
+		input.UseDrafts = false
 	}
 	var params map[string]any
 	explicitParams := make(map[string]bool, len(input.Params))
@@ -483,6 +509,17 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	unitOutcomes := make([]topicUnitConclusion, 0, len(resolvedList))
 	for _, item := range resolvedList {
 		unit, v, cfg, configured, unitGrantScope := item.unit, item.version, item.cfg, item.configured, item.grantScope
+		if topic.Compiled != nil {
+			outcome, markers, e := s.compiledUnit(rq, v, compiledRequest{cfg: cfg, topic: topic, unit: unit, params: params, explicit: explicitParams})
+			if e != nil {
+				return nil, 0, sectionError(e, unit.Code, false)
+			}
+			samples = append(samples, markers...)
+			timing.datasets += len(markers)
+			timing.rows += len(outcome.facts)
+			unitOutcomes = append(unitOutcomes, outcome)
+			continue
+		}
 		unitDesign := rulePreviewAnalysis(cfg, v.Config)
 		opt := publishedEffectRules(cfg)
 		job := &unitAnalysisJob{
@@ -570,7 +607,11 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			}
 		}
 	}
-	if err == nil {
+	if err == nil && topic.Compiled != nil {
+		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err == nil {
+			topicConclusion, err = s.composeCompiled(processingCtx, rq, topic, unitOutcomes, false)
+		}
+	} else if err == nil {
 		meta := mcpSessionMeta{
 			TenantID:     rq.tenant.ID,
 			Actor:        rq.account.user,

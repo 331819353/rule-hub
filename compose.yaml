@@ -7,20 +7,25 @@ services:
         RULEHUB_BASE: ${RULEHUB_BASE:-/}
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     depends_on:
-      postgres:
-        condition: service_healthy
       pi:
         condition: service_healthy
     environment:
       RULEHUB_LOCAL_MODE: "1"
+      RULEHUB_HTTP_API_BASES: ${RULEHUB_HTTP_API_BASES:-}
+      RULEHUB_PLAN_USD_PER_MILLION: ${RULEHUB_PLAN_USD_PER_MILLION:-}
       RULEHUB_PUBLIC_ORIGIN: ${RULEHUB_PUBLIC_ORIGIN:-}
       RULEHUB_TRUSTED_PROXIES: ${RULEHUB_TRUSTED_PROXIES:-}
       RULEHUB_AGENT_REQUESTS_PER_MINUTE: ${RULEHUB_AGENT_REQUESTS_PER_MINUTE:-120}
       RULEHUB_AGENT_MAX_CONCURRENT: ${RULEHUB_AGENT_MAX_CONCURRENT:-4}
       RULEHUB_NUMBER_CHECK: ${RULEHUB_NUMBER_CHECK:-enforce}
-      RULEHUB_RECOMPUTE: ${RULEHUB_RECOMPUTE:-enforce}
+      RULEHUB_RECOMPUTE: "off"
       RULEHUB_HOST: 0.0.0.0
-      RULEHUB_DATABASE_URL: postgres://rulehub:rulehub-local@postgres:5432/rulehub?sslmode=disable
+      MOCK_MYSQL_CERT_SHA256: ${MOCK_MYSQL_CERT_SHA256:-}
+      MOCK_PGVECTOR_HOST: mock-pgvector
+      MOCK_PGVECTOR_PORT: "5432"
+      MOCK_PGVECTOR_DATABASE: mock_data
+      MOCK_PGVECTOR_USER: mock_app
+      MOCK_PGVECTOR_PASSWORD_FILE: /etc/rulehub-pg-password
       RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key
       RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
       RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
@@ -43,6 +48,13 @@ services:
       HAIER_IAM_REDIRECT_URI: ${HAIER_IAM_REDIRECT_URI:-http://127.0.0.1:8080/idp/callback}
       HAIER_IAM_ADMIN_ACCOUNT: ${HAIER_IAM_ADMIN_ACCOUNT:-}
       HAIER_IAM_ACCOUNT_PATH: ${HAIER_IAM_ACCOUNT_PATH:-}
+    networks: [default, mock-data]
+    secrets:
+      - source: rulehub-pg-password
+        target: /etc/rulehub-pg-password
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
     ports:
       - "127.0.0.1:${RULEHUB_HTTP_PORT:-8080}:8080"
     volumes:
@@ -79,23 +91,14 @@ services:
       timeout: 2s
       retries: 30
 
-  postgres:
-    image: docker.io/pgvector/pgvector:0.8.7-pg17-bookworm
-    environment:
-      POSTGRES_PASSWORD: postgres-local
-      POSTGRES_DB: rulehub
-    ports:
-      - "127.0.0.1:${RULEHUB_POSTGRES_PORT:-55432}:5432"
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/10-postgres-init.sql:ro
-    healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rulehub", "-d", "rulehub"]
-      interval: 2s
-      timeout: 2s
-      retries: 30
+networks:
+  mock-data:
+    external: true
+
+secrets:
+  rulehub-pg-password:
+    environment: MOCK_PGVECTOR_PASSWORD
 
 volumes:
-  postgres-data:
   rulehub-key:
   pi-token:

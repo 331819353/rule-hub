@@ -107,7 +107,8 @@ test('发布规则前核验单元草稿修订并固定通过校验的版本', as
       expect(error.details).toMatchObject({ reason: 'ANALYSIS_UNIT_DRAFT_UNPUBLISHED', analysisUnitDraftRevision: unit.draftRevision })
     }
     await request('POST', scene + '/publish', { draftRevision: unit.draftRevision, expectedCurrentVersion: null })
-    await request('POST', rules + '/publish', first)
+    const { ruleReview } = await request('POST', rules + '/validate', revision)
+    await request('POST', rules + '/publish', { ...first, ruleReviewDigest: ruleReview.digest })
     const renamed = await request('PUT', scene + '/draft', { draftRevision: unit.draftRevision,
       config: { ...unit.config, datasets: [{ ...unit.config.datasets[0], name: '整體' }] } })
     const next = { ...revision, expectedCurrentVersion: 1 }
@@ -126,6 +127,7 @@ test('发布规则前核验单元草稿修订并固定通过校验的版本', as
     await expect(dialog.getByText('已核实分析单元草稿发布为 v2。')).toBeVisible()
     const edited = await request('PUT', scene + '/draft', { draftRevision: renamed.draftRevision,
       config: { ...renamed.config, description: '调整规则说明，数据集保持相同' } })
+    await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
     await confirm.click()
     await expect(dialog.getByRole('alert')).toContainText('草稿修订 ' + edited.draftRevision)
     await expect(confirm).toBeDisabled()
@@ -136,6 +138,7 @@ test('发布规则前核验单元草稿修订并固定通过校验的版本', as
     expect(conflict.field).toBe('/expectedAnalysisUnitVersion')
     await dialog.getByRole('button', { name: '重试', exact: true }).click()
     await expect(dialog.getByText('已核实分析单元草稿发布为 v3。')).toBeVisible()
+    await dialog.getByRole('checkbox', { name: /我已核对全部/ }).check()
     await confirm.click()
     await expect(dialog).toBeHidden()
     await expect(page.getByText('已发布 v2，绑定分析单元 v3。')).toBeVisible()
