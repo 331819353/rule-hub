@@ -27,5 +27,15 @@ frontend/**
 !frontend/src/**
 !frontend/e2e/
 !frontend/e2e/**
+# Podman 使用仓库根目录的忽略规则构建 Pi 镜像。
+!assistant/
+assistant/**
+!assistant/package.json
+!assistant/package-lock.json
+!assistant/tsconfig.json
+!assistant/src/
+!assistant/src/**
+!skills/
+!skills/**
 **/.DS_Store
 **/.env*

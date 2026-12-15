@@ -62,7 +62,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer cache.Close()
+	if cache != nil {
+		defer cache.Close()
+	}
 	api, err := platform.New(initCtx, db, apiconnection.NewTester(publicOrigin == ""), connectionKey, iam, cache)
 	if err != nil {
 		return err
@@ -155,12 +157,13 @@ func run() error {
 	return err
 }
 
-// dailyCacheClient connects lazily so an unavailable cache never prevents startup
-// or fresh analysis. Bound network waits and leave request retries to normal queries.
+// dailyCacheClient only creates a cache when explicitly configured. The platform
+// treats a nil client as disabled and skips both reads and writes. For an
+// optional external cache, keep the connection lazy and bound network waits.
 func dailyCacheClient() (*redis.Client, error) {
-	address := os.Getenv("RULEHUB_REDIS_URL")
+	address := strings.TrimSpace(os.Getenv("RULEHUB_REDIS_URL"))
 	if address == "" {
-		address = "redis://127.0.0.1:56379/0"
+		return nil, nil
 	}
 	options, err := redis.ParseURL(address)
 	if err != nil {

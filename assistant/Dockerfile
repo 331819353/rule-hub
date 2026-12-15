@@ -1,4 +1,6 @@
-FROM node:24-bookworm-slim AS build
+# 构建和运行使用同一 Node 镜像，确保依赖与运行时匹配。
+ARG NODE_IMAGE=docker.io/library/node:24-bookworm-slim
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY assistant/package*.json ./
 RUN npm ci
@@ -6,7 +8,7 @@ COPY assistant/tsconfig.json ./
 COPY assistant/src ./src
 RUN npm run build && npm prune --omit=dev
 
-FROM node:24-bookworm-slim
+FROM ${NODE_IMAGE}
 WORKDIR /app
 RUN install -d -m 0700 -o node -g node /var/lib/rulehub-pi
 COPY --from=build /app/package.json ./

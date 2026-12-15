@@ -1,4 +1,7 @@
-FROM node:24-bookworm-slim AS frontend-build
+# 使用完整镜像名，允许 Podman 直接复用本机镜像，无需额外的构建上下文。
+ARG NODE_IMAGE=docker.io/library/node:24-bookworm-slim
+ARG GO_IMAGE=docker.io/library/golang:1.26.1-bookworm
+FROM ${NODE_IMAGE} AS frontend-build
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -8,7 +11,7 @@ ARG RULEHUB_BASE=/
 ENV RULEHUB_BASE=${RULEHUB_BASE}
 RUN npm run build
 
-FROM golang:1.26.1-bookworm AS go-build
+FROM ${GO_IMAGE} AS go-build
 WORKDIR /src
 # 可经 --build-arg 覆盖以适配内网/镜像源
 ARG GOPROXY=https://proxy.golang.org,direct
@@ -27,7 +30,7 @@ RUN case "$RULEHUB_ENABLE_TEST_LOGIN" in \
     esac \
     && CGO_ENABLED=1 go build -trimpath "$@" -o /out/rulehub ./cmd/rulehub
 
-FROM debian:12.14-slim
+FROM docker.io/library/debian:12.14-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \

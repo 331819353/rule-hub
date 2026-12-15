@@ -52,7 +52,7 @@ flowchart TD
     Svc2 -->|"并发调度单元结论"| Gateway
     Assets -->|"只读连接器"| Sources["PostgreSQL / MySQL / StarRocks / Oracle / HTTP API"]
     SystemBase -->|"持久化与语义索引"| PG[(PostgreSQL + pgvector)]
-    SystemBase -->|"当日润色缓存"| Redis[(Redis)]
+    SystemBase -.->|"可选的当日润色缓存"| Redis[(Redis)]
 ```
 
 | 组件 | 职责与边界 |
@@ -62,7 +62,7 @@ flowchart TD
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，Pi 直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
-| Redis | 保存固定 LLM 规则润色结果与规则配置预览的当日缓存（`Asia/Shanghai` 次日 00:00 到期）；分析主题的单元/主题结论不缓存，每次实时生成。Redis 不可用时降级为直连执行 |
+| Redis（可选，默认关闭） | 保存固定 LLM 规则润色结果与规则配置预览的当日缓存（`Asia/Shanghai` 次日 00:00 到期）；分析主题的单元/主题结论不缓存，每次实时生成。Redis 不可用时降级为直连执行 |
 | 业务数据源 | 已登记的 PostgreSQL、Oracle、MySQL、StarRocks 或 HTTP API 结果集。Go 连接器按登记的只读目标、字段类型、组织范围和稳定排序键读取数据 |
 
 ## 双域 `Skills + MCP + Service` 边界

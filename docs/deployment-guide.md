@@ -4,16 +4,20 @@
 
 ## 本地 Compose 部署
 
-在仓库根目录运行以下命令。Compose 构建包含 Go 后端与 React 静态资源的 `rulehub` 镜像，以及以仓库根目录为构建上下文、内置 `skills/` 的全局统一 `pi` 镜像，并启动 PostgreSQL（含 pgvector）与 Redis。
+在仓库根目录使用 Podman 和支持 `--wait` 的 Compose 提供程序。macOS 上先运行 `podman machine list`。若虚拟磁盘位于外接盘，先确认磁盘已挂载，再按需运行 `podman machine start`。
 
 ```sh
-docker compose up --build -d --wait
+podman image ls
+podman compose config --services
+podman compose up --build -d --wait
+podman compose ps
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-- 默认通过 `http://127.0.0.1:8080` 访问管理台，`/healthz` 返回 `{"status":"ready"}` 表示平台库就绪。
-- 宿主机默认映射端口：管理台与对外 API `8080`、PostgreSQL `55432`、Redis `56379`。Pi Agent 在 Compose 内网 `http://pi:8091` 运行，Go 在 Compose 内网通过 `RULEHUB_INTERNAL_URL=http://rulehub:8080` 向 Pi 提供 MCP 回调地址。
-- 规则润色自动使用当日 Redis 缓存；分析主题结论不缓存，每次调用实时生成。Compose 默认连接 `redis://redis:6379/0`，宿主机直接运行 Go 时默认连接 `redis://127.0.0.1:56379/0`，均可通过 `RULEHUB_REDIS_URL` 覆盖。Redis 暂时不可用时自动降级直连执行。
+- 仅启动 `rulehub`（Go 与 React 静态资源）、`pi`（内置 `skills/`）和 `postgres`（PostgreSQL 与 pgvector）。初次启动使用新卷，初始化平台库和表结构，不导入业务数据或连接其他数据库。
+- 宿主机仅在回环地址发布管理台与 API（默认 `8080`）和 PostgreSQL（默认 `55432`）。上面的健康检查端口应与 `RULEHUB_HTTP_PORT` 一致，返回 `{"status":"ready"}` 表示平台库就绪。
+- Pi 仅在容器内网监听 `http://pi:8091`，通过 `RULEHUB_INTERNAL_URL=http://rulehub:8080` 回调 Go。规则润色直接请求模型，部署不依赖 Redis。
+- 复用本机镜像时，可在 `compose.override.yaml` 中为两个应用的 `build.args.NODE_IMAGE` 指定同一个完整镜像名，为 `rulehub` 设置 `build.args.GO_IMAGE`。PostgreSQL 的镜像主版本须与数据卷一致。
 
 ### 环境变量与配置矩阵
 
@@ -34,17 +38,17 @@ curl -fsS http://127.0.0.1:8080/healthz
 仅在隔离的合成样例测试实例中，可启用测试登录构建并省略海尔 IAM 配置：
 
 ```sh
-RULEHUB_ENABLE_TEST_LOGIN=1 docker compose up --build -d --wait
+RULEHUB_ENABLE_TEST_LOGIN=1 podman compose up --build -d --wait
 ```
 
 多实例并存时指定独立项目名和空闲端口（保留原实例的数据卷与连接加密密钥）：
 
 ```sh
-RULEHUB_HTTP_PORT=18080 RULEHUB_POSTGRES_PORT=55433 RULEHUB_REDIS_PORT=56380 \
-  docker compose -p rule-hub-compose up --build -d --wait
+RULEHUB_HTTP_PORT=18080 RULEHUB_POSTGRES_PORT=55433 \
+  podman compose -p rule-hub-compose up --build -d --wait
 ```
 
-使用 `docker compose down` 停止服务（带 `-p` 时保持一致）。PostgreSQL 数据、连接加密密钥与自动生成的 Pi 令牌保存在命名卷中，重建容器后继续沿用。
+使用 `podman compose stop` 暂停服务，使用 `podman compose up -d --wait` 恢复运行（带 `-p` 时保持一致）。PostgreSQL 数据、连接加密密钥与自动生成的 Pi 令牌保存在命名卷中，重建容器后继续沿用。
 
 ## 全局统一 Pi Agent 服务
 
@@ -65,9 +69,9 @@ npm start --prefix assistant
 
 | 环境 | 依赖与隔离 |
 | --- | --- |
-| 本地开发 | Compose 启动 PostgreSQL（pgvector）、Redis、Go（含前端静态资源）与全局统一 Pi Agent；默认含可重置合成工单数据 |
+| 本地开发 | Podman Compose 启动 PostgreSQL（pgvector）、Go（含前端静态资源）与全局统一 Pi Agent。新实例从空白项目开始 |
 | 联调与验收 | 独立平台库、凭据与服务账号，逐一验证数据库/HTTP 源、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
-| 生产 | 单机容器拓扑：反向代理终止 HTTPS 并转发管理台与对外结论 API；Go、Pi、PostgreSQL 与 Redis 位于容器私网 |
+| 生产 | 单机容器拓扑：反向代理终止 HTTPS 并转发管理台与对外结论 API；Go、Pi 和 PostgreSQL 位于容器私网 |
 
 - 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保对外结论 SSE（`text/event-stream`）及管理台 NDJSON 活动流不被缓冲截断。
 - 若使用子路径部署（如 `/rulehub/`），前端构建设 `RULEHUB_BASE=/rulehub/`，Go 设 `RULEHUB_PUBLIC_ORIGIN=https://rules.example.org/rulehub` 与 `RULEHUB_TRUSTED_PROXIES`，并同步更新 `HAIER_IAM_REDIRECT_URI`。
@@ -84,7 +88,7 @@ location / {
 
 ## 生产发布流程与限流配额
 
-1. **准备依赖**：初始化平台 PostgreSQL（含 pgvector）与 Redis，配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
+1. **准备依赖**：初始化平台 PostgreSQL（含 pgvector），配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
 2. **应用迁移与备份**：先备份平台库并记录当前构建标识，由单一迁移入口执行向后兼容的数据库迁移。
 3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。

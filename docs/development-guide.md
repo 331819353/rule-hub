@@ -33,7 +33,7 @@
 - 实现位于 Go 后端（`internal/platform/rule_polisher.go`），直接调用 OpenAI 兼容 Chat Completions 接口（固定 `temperature=0`、严格 JSON Schema 结构化输出），不经过 Pi Agent。
 - **配置回退**：优先读取 `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`）；任一项未配置时自动回退至 `RULEHUB_PI_MODEL_*`，并兼容带或不带 `/v1` 后缀的基础地址。
 - **输入与校验**：仅向模型提交逻辑/样式规则草稿、适用数据集范围与登记字段字典（不含任何原始业务行或凭据）；结果经过 `validateRuleOptimization` 校验并输出 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes` 与 `validationNotes`。
-- **缓存**：通过校验的润色结果按编辑人、草稿指纹、数据集元数据与字段字典写入当日 Redis 缓存（`Asia/Shanghai` 23:59:59 到期）；原稿回退结果不入缓存。
+- **缓存**：默认关闭。独立运行后端并设置 `RULEHUB_REDIS_URL` 后，通过校验的润色结果按编辑人、草稿指纹、数据集元数据与字段字典写入当日 Redis 缓存（`Asia/Shanghai` 23:59:59 到期）；原稿回退结果不入缓存。
 
 ## 双域 MCP 工具与确定性计算
 
