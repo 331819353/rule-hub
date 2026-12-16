@@ -203,7 +203,19 @@ type RuleFieldNote struct {
 	Message       string   `json:"message"`
 }
 
+// RuleChain 记录经授权字典解析的指标建议。只保存可读调用，发布时重新绑定输入及确切算子版本。
+type RuleChain struct {
+	Rules        []string `json:"rules"`
+	Label        string   `json:"label"`
+	Unit         string   `json:"unit,omitempty"`
+	Precision    int      `json:"precision"`
+	SameSnapshot bool     `json:"sameSnapshot,omitempty"`
+	Chain        string   `json:"chain"`
+}
+
 type RuleOptimization struct {
+	OperatorChains   []RuleChain     `json:"operatorChains,omitempty"`
+	ChainNote        string          `json:"chainNote,omitempty"`
 	DraftFingerprint string          `json:"draftFingerprint,omitempty"`
 	Summary          string          `json:"summary,omitempty"`
 	LogicCards       []RuleCard      `json:"logicCards"`

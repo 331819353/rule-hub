@@ -13,19 +13,26 @@ import (
 
 // MeasureInput 绑定逻辑字段，禁止模型传物理表名或 SQL。两侧按相同顺序的业务键对齐。
 type MeasureInput struct {
-	Dataset string      `json:"dataset"`
-	Field   string      `json:"field,omitempty"`
-	Op      string      `json:"op"`
-	By      []string    `json:"by,omitempty"`
-	Where   []Predicate `json:"where,omitempty"`
-	Month   string      `json:"month,omitempty"`
+	APIInputs []ChainInput    `json:"apiInputs,omitempty"`
+	Dataset   string          `json:"dataset"`
+	Field     string          `json:"field,omitempty"`
+	Op        string          `json:"op"`
+	By        []string        `json:"by,omitempty"`
+	Where     []Predicate     `json:"where,omitempty"`
+	Month     string          `json:"month,omitempty"`
+	Derive    *InputTransform `json:"derive,omitempty"`
+	// SplitMonthInput 只允许拆分已由数据集授权绑定给出的多个年月，不能推算或添加月份。
+	SplitMonthInput string    `json:"splitMonthInput,omitempty"`
+	Relation        *Relation `json:"relation,omitempty"`
+	SourceFields    []string  `json:"sourceFields,omitempty"`
 }
 
 // Predicate 使用枚举比较符和值，运行时按授权后的字段类型求值。
 type Predicate struct {
-	Field string `json:"field"`
-	Op    string `json:"op"`
-	Value string `json:"value"`
+	Param *ChainParam `json:"param,omitempty"`
+	Field string      `json:"field"`
+	Op    string      `json:"op"`
+	Value string      `json:"value"`
 }
 
 // Decision 明示每个区间的边界与呈现，未命中的值保留数值但不加提示。
@@ -38,17 +45,23 @@ type Decision struct {
 
 // Measure 只允许受控代数、聚合和期间运算。输入先聚合再对齐，避免一对多倍增。
 type Measure struct {
-	Rules     []string      `json:"rules"`
-	Label     string        `json:"label"`
-	Left      MeasureInput  `json:"left"`
-	Right     *MeasureInput `json:"right,omitempty"`
-	Formula   string        `json:"formula"`
-	Unit      string        `json:"unit,omitempty"`
-	Scale     string        `json:"scale,omitempty"`
-	Precision int           `json:"precision"`
-	Decisions []Decision    `json:"decisions,omitempty"`
-	Order     string        `json:"order,omitempty"`
-	Rank      bool          `json:"rank,omitempty"`
+	ScaleParam *ChainParam   `json:"scaleParam,omitempty"`
+	Rules      []string      `json:"rules"`
+	Label      string        `json:"label"`
+	Left       MeasureInput  `json:"left"`
+	Right      *MeasureInput `json:"right,omitempty"`
+	Formula    string        `json:"formula"`
+	Unit       string        `json:"unit,omitempty"`
+	Scale      string        `json:"scale,omitempty"`
+	Precision  int           `json:"precision"`
+	Decisions  []Decision    `json:"decisions,omitempty"`
+	Order      string        `json:"order,omitempty"`
+	Rank       bool          `json:"rank,omitempty"`
+	// Join 指定右侧按左侧分组键前缀对齐。Steps 在独立指标分支上按顺序执行。
+	Join  string         `json:"join,omitempty"`
+	Steps []OperatorStep `json:"steps,omitempty"`
+	// 只有能证明统一快照的读取才允许严格时点比较。现有多源连接器无法提供共同水位。
+	SameSnapshot bool `json:"sameSnapshot,omitempty"`
 }
 
 // MeasureValue 保留决定值、对象维度、期间及两侧的证据笔数。展示不重新求值。
@@ -62,6 +75,9 @@ type MeasureValue struct {
 	Rank       int      `json:"rank,omitempty"`
 	Rows       []int    `json:"rows"`
 	Components []string `json:"components"`
+	// Exact 仅新版用于比较与证据，显示精度仍由 Value 控制。
+	Exact string `json:"exact,omitempty"`
+	Side  int    `json:"side,omitempty"`
 }
 
 // Inputs 按公式顺序列出依赖，避免未声明的数据集混入当前指标。
@@ -104,6 +120,9 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 		}
 	}
 	for _, m := range ms {
+		if err := checkOperatorOptions(m, fields); err != nil {
+			return err
+		}
 		if strings.TrimSpace(m.Label) == "" || len([]rune(m.Label)) > 60 || len(m.Unit) > 32 || m.Precision < 0 || m.Precision > 8 || len(m.Decisions) > 12 || len(m.Rules) == 0 || !slices.Contains([]string{"", "asc", "desc"}, m.Order) {
 			return errors.New("指标名称、精度、排序或分支无效")
 		}
@@ -115,8 +134,8 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 			if m.Right != nil || m.Formula != "value" && m.Left.Month == "" {
 				return errors.New("单侧指标或比较期定义错误")
 			}
-		case "ratio", "percent", "difference", "sum", "profitPercent":
-			if m.Right == nil || len(m.Right.By) != len(m.Left.By) || (m.Left.Month == "") != (m.Right.Month == "") {
+		case "ratio", "percent", "difference", "sum", "profitPercent", "union", "unionAll":
+			if m.Right == nil || len(m.Right.By) != len(m.Left.By) && m.Join != "manyToOne" || (m.Left.Month == "") != (m.Right.Month == "") {
 				return errors.New("分子与分母缺少同粒度的关联键")
 			}
 		default:
@@ -128,7 +147,13 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 			}
 		}
 		for _, in := range m.Inputs() {
-			f := fields[in.Dataset]
+			f, err := in.outputFields(fields)
+			if err != nil {
+				return err
+			}
+			if len(in.SourceFields) > 0 {
+				return errors.New("指标不能直接指定取数投影")
+			}
 			if len(f) == 0 || len(in.By) > 6 || len(in.Where) > 12 || in.Month != "" && f[in.Month] == "" {
 				return fmt.Errorf("「%s」数据集或期间字段不可用", m.Label)
 			}
@@ -142,7 +167,7 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 					return errors.New("去重字段不存在")
 				}
 			case "sum", "avg", "min", "max", "unique":
-				if !slices.Contains([]string{"integer", "decimal"}, f[in.Field]) {
+				if !slices.Contains([]string{"integer", "decimal"}, f[in.Field]) && !(f[in.Field] == "string" && in.Derive != nil && in.Derive.Op == "cast") {
 					return fmt.Errorf("「%s」须使用可读数值字段", m.Label)
 				}
 			default:
@@ -158,6 +183,8 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 					return errors.New("筛选字段或条件无效")
 				}
 			}
+		}
+		for _, in := range m.SourceInputs() {
 			logic := false
 			for _, id := range m.Rules {
 				r, ok := byID[id]
@@ -268,50 +295,8 @@ rows:
 				return nil, errors.New("期间字段须为年月或日期")
 			}
 		}
-		key := measureKey(keys, month)
-		g := groups[key]
-		if g == nil {
-			if len(groups) >= 500 {
-				return nil, errors.New("结果超过 500 个对象，不能截断")
-			}
-			g = &groupValue{keys: keys, month: month, v: new(big.Rat)}
-			groups[key] = g
-		}
-		raw := row.Data[names[in.Field]]
-		if in.Field != "" && raw == nil {
-			if in.Op == "count" || in.Op == "distinct" {
-				continue
-			}
-			return nil, errors.New("必要数值缺失")
-		}
-		g.n++
-		switch in.Op {
-		case "count":
-			g.v.SetInt64(int64(g.n))
-		case "distinct":
-			if g.distinct == nil {
-				g.distinct = map[string]bool{}
-			}
-			g.distinct[fmt.Sprint(raw)] = true
-			g.v.SetInt64(int64(len(g.distinct)))
-		default:
-			v := decimalOperand(fmt.Sprint(raw))
-			if v == nil {
-				return nil, errors.New("来源值不是精确数值")
-			}
-			switch in.Op {
-			case "sum", "avg":
-				g.v.Add(g.v, v)
-			case "unique":
-				if g.n > 1 {
-					return nil, errors.New("一对一关联出现重复键")
-				}
-				g.v.Set(v)
-			case "min", "max":
-				if g.n == 1 || in.Op == "min" && v.Cmp(g.v) < 0 || in.Op == "max" && v.Cmp(g.v) > 0 {
-					g.v.Set(v)
-				}
-			}
+		if err := in.addGroup(groups, keys, month, row.Data[names[in.Field]]); err != nil {
+			return nil, err
 		}
 	}
 	if in.Op == "avg" {
@@ -324,7 +309,7 @@ rows:
 
 // FieldIDs 返回聚合、过滤和对齐实际依赖的字段，供授权和列裁剪使用。
 func (in MeasureInput) FieldIDs() []string {
-	ids := slices.Clone(in.By)
+	ids := append(slices.Clone(in.By), in.SourceFields...)
 	for _, k := range []string{in.Field, in.Month} {
 		if k != "" && !slices.Contains(ids, k) {
 			ids = append(ids, k)
@@ -334,6 +319,9 @@ func (in MeasureInput) FieldIDs() []string {
 		if !slices.Contains(ids, w.Field) {
 			ids = append(ids, w.Field)
 		}
+	}
+	if in.Derive != nil && in.Derive.When != nil && !slices.Contains(ids, in.Derive.When.Field) {
+		ids = append(ids, in.Derive.When.Field)
 	}
 	return ids
 }
@@ -356,6 +344,12 @@ func (in MeasureInput) InputKey() string { key, _ := json.Marshal(in); return st
 
 // Evaluate 同时处理已下推的分组和必须走授权引擎的派生数据集。
 func Evaluate(ms []Measure, data map[string]Result, totals map[string][]Rollup) ([]MeasureValue, error) {
+	// 带关系链的请求必须消费完整的源记录，不能在旧入口直接对原表聚合而跳过派生或关联。
+	for _, m := range ms {
+		if m.Left.Relation != nil || m.Right != nil && m.Right.Relation != nil {
+			return evaluateRelations(ms, data, totals)
+		}
+	}
 	cache := map[string]map[string]*groupValue{}
 	aggregate := func(in MeasureInput) (map[string]*groupValue, error) {
 		key, _ := json.Marshal(in)
@@ -521,4 +515,61 @@ func Evaluate(ms []Measure, data map[string]Result, totals map[string][]Rollup) 
 		}
 	}
 	return out, nil
+}
+
+// addGroup 将一行合并到跨批状态。平均值仅在全部输入完整后做除法，去重集合在同一查询中保留。
+func (in MeasureInput) addGroup(groups map[string]*groupValue, keys []string, month string, raw any) error {
+	key := measureKey(keys, month)
+	g := groups[key]
+	if g == nil {
+		if len(groups) >= 500 {
+			return errors.New("结果超过 500 个对象，不能截断")
+		}
+		g = &groupValue{keys: keys, month: month, v: new(big.Rat)}
+		groups[key] = g
+	}
+	return in.addValue(g, raw)
+}
+
+// addValue 统一单组的精确累计规则，供映射和外部有序流共用。
+func (in MeasureInput) addValue(g *groupValue, raw any) error {
+	if in.Field != "" && raw == nil {
+		if in.Op == "count" || in.Op == "distinct" {
+			return nil
+		}
+		return errors.New("必要数值缺失")
+	}
+	g.n++
+	switch in.Op {
+	case "count":
+		g.v.SetInt64(int64(g.n))
+	case "distinct":
+		if g.distinct == nil {
+			g.distinct = map[string]bool{}
+		}
+		g.distinct[fmt.Sprint(raw)] = true
+		g.v.SetInt64(int64(len(g.distinct)))
+	default:
+		v, precise := raw.(*big.Rat)
+		if !precise {
+			v = decimalOperand(fmt.Sprint(raw))
+		}
+		if v == nil {
+			return errors.New("来源值不是精确数值")
+		}
+		switch in.Op {
+		case "sum", "avg":
+			g.v.Add(g.v, v)
+		case "unique":
+			if g.n > 1 {
+				return errors.New("一对一关联出现重复键")
+			}
+			g.v.Set(v)
+		case "min", "max":
+			if g.n == 1 || in.Op == "min" && v.Cmp(g.v) < 0 || in.Op == "max" && v.Cmp(g.v) > 0 {
+				g.v.Set(v)
+			}
+		}
+	}
+	return nil
 }

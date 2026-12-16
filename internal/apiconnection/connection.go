@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -71,6 +72,7 @@ func (e *ResponseError) Unwrap() error { return ErrResponseInvalid }
 
 type Config struct {
 	BaseURL     string   `json:"baseUrl"`
+	Method      string   `json:"method,omitempty"`
 	AuthType    string   `json:"authType"`
 	AuthHeader  string   `json:"authHeader,omitempty"`
 	AuthPrefix  string   `json:"authPrefix,omitempty"`
@@ -80,13 +82,18 @@ type Config struct {
 }
 
 type Options struct {
-	TestPath string `json:"testPath,omitempty"`
+	Pagination      Pagination `json:"pagination,omitzero"`
+	TestPath        string     `json:"testPath,omitempty"`
+	ResultPath      string     `json:"resultPath,omitempty"`
+	NextCursorPath  string     `json:"nextCursorPath,omitempty"`
+	CursorParameter string     `json:"cursorParameter,omitempty"`
 }
 
 type Credentials struct {
 	Token       string            `json:"token,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	QueryParams string            `json:"queryParams,omitempty"`
+	RequestBody string            `json:"requestBody,omitempty"`
 }
 
 type ValidationError struct {
@@ -100,12 +107,26 @@ func invalid(field, message string) error {
 	return &ValidationError{Field: field, Message: message}
 }
 
+// RequestMethod 为尚未保存过请求方式的旧连接提供 GET 默认值，详情和实际调用共用。
+func (cfg Config) RequestMethod() string {
+	if cfg.Method == "" {
+		return http.MethodGet
+	}
+	return cfg.Method
+}
+
+// Normalize 规范化基址、请求方式、鉴权及分页配置。只允许查询型接口，IAM 仍使用账号信息 GET。
 func Normalize(cfg Config) (Config, error) {
 	base, err := parseBaseURL(strings.TrimSpace(cfg.BaseURL))
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.BaseURL = base.String()
+	cfg.Method = strings.ToUpper(strings.TrimSpace(cfg.Method))
+	cfg.Method = cfg.RequestMethod()
+	if cfg.Method != http.MethodGet && cfg.Method != http.MethodPost {
+		return Config{}, invalid("/method", "请求方式仅支持 GET 或 POST")
+	}
 	cfg.Options.TestPath, err = normalizeTestPath(cfg.Options.TestPath)
 	if err != nil {
 		return Config{}, err
@@ -119,6 +140,9 @@ func Normalize(cfg Config) (Config, error) {
 	case "", "none":
 		cfg.AuthType, cfg.AuthHeader, cfg.AuthPrefix = "none", "", ""
 	case "haier_iam":
+		if cfg.Method != http.MethodGet {
+			return Config{}, invalid("/method", "海尔 IAM 账号信息接口仅支持 GET")
+		}
 		cfg.AuthHeader, cfg.AuthPrefix = "", ""
 	case "standard":
 		cfg.AuthHeader = strings.TrimSpace(cfg.AuthHeader)
@@ -136,6 +160,25 @@ func Normalize(cfg Config) (Config, error) {
 	default:
 		return Config{}, invalid("/authType", "请选择支持的鉴权类型")
 	}
+	// 自动登记和读取共用同一套路径与游标校验。留空的记录路径在首个响应中识别。
+	if cfg.AuthType == "haier_iam" && (cfg.Options.Pagination != (Pagination{}) || cfg.Options.ResultPath != "" || cfg.Options.NextCursorPath != "" || cfg.Options.CursorParameter != "") {
+		return Config{}, invalid("/options", "海尔 IAM 仅支持当前用户测试连接，不能配置后台取数或分页")
+	}
+	endpoint, err := normalizeResultEndpoint(cfg, cfg.ResultEndpoint(), true)
+	if err != nil {
+		var validation *ValidationError
+		if errors.As(err, &validation) {
+			field := strings.Replace(validation.Field, "/api/", "/options/", 1)
+			if field == "/options/path" {
+				field = "/options/resultPath"
+			}
+			return Config{}, invalid(field, validation.Message)
+		}
+		return Config{}, err
+	}
+	cfg.Options.ResultPath = endpoint.Path
+	cfg.Options.NextCursorPath = endpoint.NextCursorPath
+	cfg.Options.CursorParameter = endpoint.CursorParameter
 	if err := validateQueryInputs(cfg); err != nil {
 		return Config{}, err
 	}
@@ -155,6 +198,22 @@ func NormalizeCredentials(cfg Config, credentials Credentials) (Credentials, err
 }
 
 func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string]any) (Credentials, error) {
+	// 保留原始 JSON 的数字精度和字段顺序。请求体只进入加密凭据，不进入连接摘要。
+	credentials.RequestBody = strings.TrimSpace(credentials.RequestBody)
+	if body := credentials.RequestBody; body != "" {
+		if cfg.Method != http.MethodPost || cfg.AuthType == "haier_iam" {
+			return Credentials{}, invalid("/requestBody", "只有 POST 请求可以配置请求体")
+		}
+		if len(body) > 64<<10 {
+			return Credentials{}, invalid("/requestBody", "JSON 请求体不能超过 64 KiB")
+		}
+		if (body[0] != '{' && body[0] != '[') || !json.Valid([]byte(body)) {
+			return Credentials{}, invalid("/requestBody", "请求体须为有效的 JSON 对象或数组")
+		}
+		if strings.EqualFold(cfg.AuthHeader, "Content-Type") {
+			return Credentials{}, invalid("/authHeader", "JSON 请求体的 Content-Type 不能用作鉴权请求头")
+		}
+	}
 	query, err := normalizeQueryParams(credentials.QueryParams)
 	if err != nil {
 		return Credentials{}, err
@@ -190,6 +249,12 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 		}
 		if cfg.AuthType == "haier_iam" && canonical == "Authorization" {
 			return Credentials{}, invalid("/headers", "海尔 IAM 的 Authorization 请求头由当前登录用户授权提供")
+		}
+		if credentials.RequestBody != "" && canonical == "Content-Type" {
+			media, _, err := mime.ParseMediaType(value)
+			if err != nil || media != "application/json" && !strings.HasSuffix(media, "+json") {
+				return Credentials{}, invalid("/headers", "JSON 请求体请使用 application/json 或省略 Content-Type")
+			}
 		}
 		names[canonical] = true
 		totalSize += len(name) + len(value)
@@ -435,6 +500,14 @@ func (p *Tester) Validate(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
+// testPath 允许单独指定探测请求。没有测试路径时，与自动登记使用同一个取数端点。
+func (cfg Config) testPath() string {
+	if cfg.Options.TestPath != "" {
+		return cfg.Options.TestPath
+	}
+	return cfg.Options.ResultPath
+}
+
 func endpointURL(baseURL, relativePath, query string) (*url.URL, error) {
 	target, err := url.Parse(baseURL)
 	if err != nil {
@@ -453,7 +526,7 @@ func endpointURL(baseURL, relativePath, query string) (*url.URL, error) {
 }
 
 // DescribeTestRequest 说明连接测试实际发出的请求，让用户确认 Base URL、测试路径与
-// 固定查询参数确已组合进同一个 GET 请求。实现上沿用 Test 的规范化与 endpointURL，
+// 固定查询参数确已组合进同一个请求。实现上沿用 Test 的规范化与 endpointURL，
 // 保证描述与真实请求一致；只列出查询参数名称而不列出取值，因为固定查询参数存放于
 // 加密凭据中，可能含有 API Key 等敏感值。配置无效时返回空字符串，由校验错误另行提示。
 func (p *Tester) DescribeTestRequest(cfg Config, credentials Credentials) string {
@@ -465,11 +538,14 @@ func (p *Tester) DescribeTestRequest(cfg Config, credentials Credentials) string
 	if err != nil {
 		return ""
 	}
-	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath, "")
+	target, err := endpointURL(cfg.BaseURL, cfg.testPath(), "")
 	if err != nil {
 		return ""
 	}
-	description := "GET " + target.String()
+	description := cfg.Method + " " + target.String()
+	if credentials.RequestBody != "" {
+		description += "（含 JSON 请求体）"
+	}
 	query, _ := url.ParseQuery(credentials.QueryParams) // 已在 NormalizeCredentials 中校验。
 	if len(query) == 0 {
 		return description + "（未带固定查询参数）"
@@ -494,23 +570,34 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	if cfg.AuthType == "haier_iam" {
 		return ErrUserAuthorizationUnavailable
 	}
-	target, err := endpointURL(cfg.BaseURL, cfg.Options.TestPath, credentials.QueryParams)
+	target, err := endpointURL(cfg.BaseURL, cfg.testPath(), credentials.QueryParams)
 	if err != nil {
 		return err
 	}
+	limit := int64(maxResponseSize)
+	// 业务地址试连使用与正式读取相同的起始位置和单页限额。独立探测地址维持原有配置。
+	if cfg.Options.TestPath == "" {
+		var state pageState
+		if err = state.setup(cfg.ResultEndpoint(), target); err != nil {
+			return err
+		}
+		if cfg.Options.Pagination != (Pagination{}) || cfg.Options.NextCursorPath != "" {
+			limit = maxResultBytes
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, responseTimeout)
 	defer cancel()
-	resp, err := p.get(ctx, cfg, credentials, target)
+	resp, err := p.send(ctx, cfg, credentials, target)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if cfg.RecordsPath != "" {
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if len(data) > maxResponseSize {
+		if int64(len(data)) > limit {
 			return ErrResponseTooLarge
 		}
 		if err != nil || !hasRecordArray(data, cfg.RecordsPath) {
@@ -525,7 +612,8 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 	return nil
 }
 
-func (p *Tester) get(ctx context.Context, cfg Config, credentials Credentials, target *url.URL) (*http.Response, error) {
+// send 统一构造测试、同步和取数请求。每页使用新的正文读取器，分页与统一参数仍通过 URL 传递。
+func (p *Tester) send(ctx context.Context, cfg Config, credentials Credentials, target *url.URL) (*http.Response, error) {
 	// 发送前再次校验基址及相对路径，覆盖连接测试、接口发现、分页与正式查询。
 	if p == nil || p.approved != nil {
 		checked, err := p.Validate(cfg)
@@ -538,11 +626,18 @@ func (p *Tester) get(ctx context.Context, cfg Config, credentials Credentials, t
 			return nil, ErrConnectionFailed
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	var body io.Reader
+	if cfg.Method == http.MethodPost && credentials.RequestBody != "" {
+		body = strings.NewReader(credentials.RequestBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, cfg.Method, target.String(), body)
 	if err != nil {
 		return nil, ErrConnectionFailed
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	for name, value := range credentials.Headers {
 		req.Header.Set(name, value)
 	}

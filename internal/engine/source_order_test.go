@@ -38,13 +38,17 @@ func TestCompleteSourceSortSpansRunsAndPreservesExactKeys(t *testing.T) {
 			return nil
 		}
 		seen := 0
-		err := WalkSourceRows(context.Background(), table, []string{"allowed"}, false, read, func(row RawRow) error {
+		var budget SourceOrderBudget
+		err := WalkSourceRowsWithBudget(context.Background(), table, []string{"allowed"}, false, read, func(row RawRow) error {
 			seen++
 			if row["amount"] != record(seen)["amount"] {
 				t.Fatalf("record %d out of order: %v", seen, row)
 			}
 			return nil
-		})
+		}, &budget)
+		if budget.activeBytes != 0 || budget.PeakBufferBytes == 0 || budget.PeakTempBytes == 0 {
+			t.Fatal("incorrect temporary file accounting", budget)
+		}
 		return seen, err
 	}
 	if n, err := run(false); err != nil || n != count {

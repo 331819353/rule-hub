@@ -20,7 +20,7 @@ func TestNormalizeAndValidateCredentials(t *testing.T) {
 		RecordsPath: " $.data.items ", Options: Options{TestPath: "records"},
 	})
 	if err != nil || !reflect.DeepEqual(cfg, Config{
-		BaseURL: "https://service.example/analytics", AuthType: "standard", AuthHeader: "Authorization", AuthPrefix: "Bearer",
+		BaseURL: "https://service.example/analytics", Method: http.MethodGet, AuthType: "standard", AuthHeader: "Authorization", AuthPrefix: "Bearer",
 		RecordsPath: "$.data.items", Options: Options{TestPath: "/records"},
 	}) {
 		t.Fatalf("Normalize = %+v, %v", cfg, err)
@@ -57,7 +57,7 @@ func TestNormalizeQueryParams(t *testing.T) {
 }
 
 func TestHaierIAMConfiguration(t *testing.T) {
-	cfg := Config{BaseURL: "https://service.example", AuthType: "haier_iam"}
+	cfg := Config{BaseURL: "https://service.example", Method: http.MethodGet, AuthType: "haier_iam"}
 	for _, input := range []Config{
 		cfg,
 		{BaseURL: cfg.BaseURL, AuthType: cfg.AuthType, AuthHeader: "X-IAM-Token", AuthPrefix: "Bearer"},

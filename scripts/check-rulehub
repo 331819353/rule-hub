@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 unset RULEHUB_VERIFY_PGVECTOR RULEHUB_VERIFY_REDIS RULEHUB_VERIFY_ORACLE RULEHUB_VERIFY_DIALECTS ARB_TASK ARB_CASES
-go test -count=1 ./internal/apiconnection -run '^TestRestrictedAPI$'
+# 覆盖连接校验、入参、推断、权限和错误传播。旧版监听 HTTP 端口的用例仍不执行。
+go test -count=1 ./internal/apiconnection -run '^Test(RestrictedAPI|SourceAPI|Normalize|HaierIAMConfiguration|RejectUnsafe|PublicAPI|Fixed|SelectedInputs|ResolveQuery|QueryInputs|ConfiguredQuery|DeclaredInputs|BindingsMust|InferColumns|ChooseSortKey|FlattenedRecords|CollectSampleValues)'
 go test -count=1 ./cmd/rulehub ./internal/sharedservices ./internal/engine ./internal/dbconnection ./internal/platform -skip '^Test(ConnectionErrorsDoNotExposeCredentials|OracleProbeRespectsCancellation|ConfiguredRemoteDatabase|UpstreamStatusesMap|FetchAPIResult|PartialScan|CompleteReadStillFailsOnALaterPage|FieldTypeValidationNamesTheFailingField)'
 go build ./...

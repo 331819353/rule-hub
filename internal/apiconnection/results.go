@@ -3,6 +3,7 @@ package apiconnection
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,17 +28,54 @@ var (
 )
 
 type ResultEndpoint struct {
-	Path            string `json:"path,omitempty"`
-	RecordsPath     string `json:"recordsPath,omitempty"`
-	NextCursorPath  string `json:"nextCursorPath,omitempty"`
-	CursorParameter string `json:"cursorParameter,omitempty"`
+	Pagination      Pagination `json:"pagination,omitzero"`
+	Path            string     `json:"path,omitempty"`
+	RecordsPath     string     `json:"recordsPath,omitempty"`
+	NextCursorPath  string     `json:"nextCursorPath,omitempty"`
+	CursorParameter string     `json:"cursorParameter,omitempty"`
 	// InputValues belongs to one query and is never stored in the registration.
 	InputValues map[string]any `json:"-"`
+	// Budget 由单次算子执行持有，所有分月请求共用。禁止把运行中的计数写入登记配置。
+	Budget *ScanBudget `json:"-"`
+	// SnapshotGuard 仅在相同端点的分片读取间共享，不能与另一来源串用。
+	SnapshotGuard *SnapshotGuard `json:"-"`
+}
+
+// SnapshotGuard 记录同一端点已验证的版本摘要，不持久化响应字段。
+type SnapshotGuard struct {
+	version     [32]byte
+	initialized bool
+}
+
+// ScanBudget 在解析业务记录前限制累计页数、响应体及行数。缺省的旧读取契约保持不变。
+type ScanBudget struct {
+	Pages, Bytes, Rows          int
+	MaxPages, MaxBytes, MaxRows int
+	OnPage                      func(pages, rows, bytes int)
+	// 仅由执行器指定。组织过滤后必须能区分登记字段缺失与合法的显式 null。
+	RequiredFields map[string]bool
+}
+
+// ResultEndpoint 只为数据源自动识别生成默认端点，手工登记的结果表保留各自的配置。
+func (cfg Config) ResultEndpoint() ResultEndpoint {
+	return ResultEndpoint{Pagination: cfg.Options.Pagination, Path: cfg.Options.ResultPath, RecordsPath: cfg.RecordsPath,
+		NextCursorPath: cfg.Options.NextCursorPath, CursorParameter: cfg.Options.CursorParameter}
+}
+
+// MappingChanged 仅比较决定取数范围的登记配置，忽略单次查询传入的参数值。
+func (endpoint ResultEndpoint) MappingChanged(other ResultEndpoint) bool {
+	return endpoint.Pagination != other.Pagination || endpoint.Path != other.Path || endpoint.RecordsPath != other.RecordsPath ||
+		endpoint.NextCursorPath != other.NextCursorPath || endpoint.CursorParameter != other.CursorParameter
 }
 
 // NormalizeResultEndpoint checks the paired pagination fields. A fixed query or
 // binding can seed the first page. Later pages follow the returned cursor.
 func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoint, error) {
+	return normalizeResultEndpoint(cfg, endpoint, false)
+}
+
+// normalizeResultEndpoint 仅在自动发现时允许暂时未知的数组位置，普通读取仍按根数组处理空路径。
+func normalizeResultEndpoint(cfg Config, endpoint ResultEndpoint, discover bool) (ResultEndpoint, error) {
 	path, err := normalizeTestPath(endpoint.Path)
 	if err != nil {
 		return endpoint, invalid("/api/path", "结果路径须为 Base URL 下的相对路径，固定查询参数在数据源中配置")
@@ -47,7 +85,7 @@ func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoin
 	if endpoint.RecordsPath == "" {
 		endpoint.RecordsPath = cfg.RecordsPath
 	}
-	if endpoint.RecordsPath == "" {
+	if endpoint.RecordsPath == "" && !discover {
 		endpoint.RecordsPath = "$"
 	}
 	if !validRecordsPath(endpoint.RecordsPath) {
@@ -55,26 +93,32 @@ func NormalizeResultEndpoint(cfg Config, endpoint ResultEndpoint) (ResultEndpoin
 	}
 	endpoint.NextCursorPath = strings.TrimSpace(endpoint.NextCursorPath)
 	endpoint.CursorParameter = strings.TrimSpace(endpoint.CursorParameter)
-	if endpoint.NextCursorPath != "" || endpoint.CursorParameter != "" {
-		if endpoint.NextCursorPath == "" || endpoint.NextCursorPath == "$" || !validRecordsPath(endpoint.NextCursorPath) ||
-			endpoint.RecordsPath == "$" || !cursorParameterName.MatchString(endpoint.CursorParameter) {
-			return endpoint, invalid("/api/nextCursorPath", "游标分页须填写响应中的游标字段和下页请求的查询参数")
+	if e := endpoint.validatePaging(cfg); e != nil {
+		return endpoint, e
+	}
+	if endpoint.Pagination.Mode == "" || endpoint.Pagination.Mode == "cursor" {
+		if endpoint.NextCursorPath != "" || endpoint.CursorParameter != "" || endpoint.Pagination.Mode == "cursor" {
+			if endpoint.NextCursorPath == "" || endpoint.NextCursorPath == "$" || !validRecordsPath(endpoint.NextCursorPath) ||
+				endpoint.RecordsPath == "$" || !cursorParameterName.MatchString(endpoint.CursorParameter) {
+				return endpoint, invalid("/api/nextCursorPath", "游标分页须使用对象内的记录数组，并同时填写下页游标字段和有效的游标查询参数")
+			}
 		}
 	}
 	return endpoint, nil
 }
 
 func (p *Tester) ReadResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, visit func(map[string]json.RawMessage) error) error {
-	return p.readResult(ctx, cfg, credentials, endpoint, false, visit)
+	return p.readResult(ctx, cfg, credentials, endpoint, false, visit, nil)
 }
 
 // ScanResult follows the registered cursor to its end. Individual responses
 // remain size-bounded, and the caller supplies the complete execution deadline.
 func (p *Tester) ScanResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, visit func(map[string]json.RawMessage) error) error {
-	return p.readResult(ctx, cfg, credentials, endpoint, true, visit)
+	return p.readResult(ctx, cfg, credentials, endpoint, true, visit, nil)
 }
 
-func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, complete bool, visit func(map[string]json.RawMessage) error) error {
+// readResult 在首次成功读取后按需识别记录位置。后续分页固定使用该路径，任何失败都保留原有错误分类。
+func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint, complete bool, visit func(map[string]json.RawMessage) error, discoveredPath *string) error {
 	cfg, err := p.Validate(cfg)
 	if err != nil {
 		return err
@@ -86,7 +130,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	if err != nil {
 		return err
 	}
-	endpoint, err = NormalizeResultEndpoint(cfg, endpoint)
+	endpoint, err = normalizeResultEndpoint(cfg, endpoint, discoveredPath != nil)
 	if err != nil {
 		return err
 	}
@@ -95,8 +139,33 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		return err
 	}
 	remaining, seenRows := int64(maxResultBytes), 0
-	seenCursors := map[string]bool{}
+	var state pageState
+	if err = state.setup(endpoint, target); err != nil {
+		return err
+	}
+	if complete && endpoint.Budget == nil {
+		endpoint.Budget = &ScanBudget{}
+	}
+	if b := endpoint.Budget; b != nil {
+		if b.MaxRows == 0 {
+			b.MaxRows = 10_000_000
+		}
+		if b.MaxPages == 0 {
+			b.MaxPages = 100_000
+		}
+		if b.MaxBytes == 0 {
+			b.MaxBytes = 10 << 30
+		}
+	}
+	seenCursors := map[[32]byte]bool{}
+	if seed := target.Query().Get(endpoint.CursorParameter); seed != "" {
+		// 绑定或固定查询串也可能指定首个游标，避免重复读取同一页。
+		seenCursors[sha256.Sum256([]byte(seed))] = true
+	}
 	for page := 0; complete || page < maxResultPages; page++ {
+		if endpoint.Budget != nil && endpoint.Budget.Pages >= endpoint.Budget.MaxPages {
+			return ErrResultLimit
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -109,12 +178,42 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			}
 			return err
 		}
+		if budget := endpoint.Budget; budget != nil {
+			budget.Pages++
+			budget.Bytes += len(data)
+			if budget.Bytes > budget.MaxBytes {
+				return ErrResultLimit
+			}
+		}
 		if !complete {
 			remaining -= int64(len(data))
 		}
 		if !json.Valid(data) {
 			return ErrResponseInvalid
 		}
+		if page == 0 && discoveredPath != nil {
+			if endpoint.RecordsPath == "" {
+				endpoint.RecordsPath, err = detectRecordsPath(data)
+				if err != nil {
+					return err
+				}
+				if endpoint.RecordsPath == "$" && endpoint.NextCursorPath != "" {
+					return ErrInvalidPagination
+				}
+			}
+			*discoveredPath = endpoint.RecordsPath
+		}
+		if err := state.begin(data); err != nil {
+			return err
+		}
+		if guard := endpoint.SnapshotGuard; guard != nil && state.snapshot != "" {
+			version := sha256.Sum256([]byte(state.snapshot))
+			if guard.initialized && guard.version != version {
+				return ErrSnapshotChanged
+			}
+			guard.version, guard.initialized = version, true
+		}
+		before := state.count
 		array := bytes.TrimSpace(resultPath(data, endpoint.RecordsPath))
 		if !bytes.HasPrefix(array, []byte("[")) {
 			if message := apiErrorMessage(data); message != "" {
@@ -125,6 +224,12 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		decoder := json.NewDecoder(bytes.NewReader(array))
 		_, _ = decoder.Token()
 		for decoder.More() {
+			if budget := endpoint.Budget; budget != nil {
+				budget.Rows++
+				if budget.Rows > budget.MaxRows {
+					return ErrResultLimit
+				}
+			}
 			if !complete && seenRows == maxResultRows {
 				return ErrResultLimit
 			}
@@ -133,20 +238,45 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			if err := decoder.Decode(&record); err != nil || record == nil {
 				return ErrResponseInvalid
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			flattenRecord(record)
+			if err := state.observe(record); err != nil {
+				return err
+			}
 			if err := visit(record); err != nil {
 				return err
 			}
 		}
+		if state.p.Size > 0 && state.count-before > state.p.Size {
+			return ErrInvalidPagination
+		}
+		if b := endpoint.Budget; b != nil && b.OnPage != nil {
+			b.OnPage(b.Pages, b.Rows, b.Bytes)
+		}
+		if state.p.Mode != "" && state.p.Mode != "cursor" {
+			next, e := state.advance(before)
+			if e != nil {
+				return e
+			}
+			if next == "" {
+				return state.finish()
+			}
+			q := target.Query()
+			q.Set(endpoint.CursorParameter, next)
+			target.RawQuery = q.Encode()
+			continue
+		}
 		if endpoint.NextCursorPath == "" {
-			return nil
+			return state.finish()
 		}
 		value := resultPath(data, endpoint.NextCursorPath)
 		if len(value) == 0 {
 			return ErrInvalidPagination
 		}
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return nil
+			return state.finish()
 		}
 		var cursor string
 		if err := json.Unmarshal(value, &cursor); err != nil {
@@ -160,12 +290,12 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			return ErrInvalidPagination
 		}
 		if cursor == "" {
-			return nil
+			return state.finish()
 		}
-		if seenCursors[cursor] {
+		if seenCursors[sha256.Sum256([]byte(cursor))] {
 			return ErrInvalidPagination
 		}
-		seenCursors[cursor] = true
+		seenCursors[sha256.Sum256([]byte(cursor))] = true
 		query := target.Query()
 		query.Set(endpoint.CursorParameter, cursor)
 		target.RawQuery = query.Encode()
@@ -193,7 +323,8 @@ func apiErrorMessage(data json.RawMessage) string {
 func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
-		if err == nil || attempt >= 2 || ctx.Err() != nil {
+		// POST 无法保证幂等性，遇到超时、限流或断流也不自动重复提交。
+		if err == nil || cfg.Method != http.MethodGet || attempt >= 2 || ctx.Err() != nil {
 			return data, err
 		}
 		var status *resultHTTPStatus
@@ -225,7 +356,7 @@ func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials 
 
 // readResultPage buffers one response so a truncated transport can be retried atomically.
 func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
-	resp, err := p.get(ctx, cfg, credentials, target)
+	resp, err := p.send(ctx, cfg, credentials, target)
 	if err != nil {
 		return nil, err
 	}

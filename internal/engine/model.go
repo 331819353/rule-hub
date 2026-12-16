@@ -270,6 +270,8 @@ type Config struct {
 	SearchConditions []Condition `json:"-"`
 	// APIInputValues contains only resolved bindings for the selected dataset and request.
 	APIInputValues map[string]any `json:"-"`
+	// ChainInputs 在原单元筛选组装后单独合入，避免把需要保留的 JSON 数组转换成逗号字符串。
+	ChainInputs map[string]any `json:"-"`
 	// APIParameterValues carries normalized caller values to dataset input bindings.
 	// Local field conditions and API inputs consume separate subsets of the request.
 	APIParameterValues map[string]any `json:"-"`

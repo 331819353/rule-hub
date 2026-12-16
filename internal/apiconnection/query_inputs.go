@@ -72,6 +72,16 @@ func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []
 // bindablePaths combines the supplied inputs with any saved legacy declaration. A
 // new position must exist in the fixed query, regardless of the name of its root key.
 func bindablePaths(cfg Config, fixed string, inputs map[string]any) ([]string, error) {
+	// 实际传入的路径也须互不覆盖，避免父级和子级写入顺序改变最终取值。
+	if len(inputs) > 0 {
+		actual := make([]string, 0, len(inputs))
+		for path := range inputs {
+			actual = append(actual, path)
+		}
+		if err := validateQueryInputs(Config{QueryInputs: actual}); err != nil {
+			return nil, err
+		}
+	}
 	paths := slices.Clone(cfg.QueryInputs)
 	for path := range inputs {
 		if slices.Contains(paths, path) {

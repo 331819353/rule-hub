@@ -47,69 +47,116 @@ type DiscoveredResult struct {
 	Columns       []DiscoveredColumn `json:"columns"`
 	SortKey       []string           `json:"sortKey"`
 	SortKeyReason string             `json:"sortKeyReason,omitempty"`
+	Sampled       bool               `json:"sampled,omitempty"`
 	RowCount      int                `json:"rowCount"`
 	Excluded      []ExcludedField    `json:"excludedFields,omitempty"`
 }
 
-// DiscoverResult reads up to two pages of a real response and derives the record
-// location, the field list with inferred types, and a stable sort key.
+// DiscoverResult 只发起一次分页扫描，从同一批记录推断字段、排序键和可用于命名的分类值。
+// 未指定记录位置时在首个响应内查找数组，避免对同一接口反复发请求，保留鉴权、限流和超时错误。
 func (p *Tester) DiscoverResult(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint) (DiscoveredResult, error) {
-	if strings.TrimSpace(endpoint.RecordsPath) == "" {
-		path, err := p.detectRecordsPath(ctx, cfg, credentials, endpoint)
-		if err != nil {
-			return DiscoveredResult{}, err
+	var result DiscoveredResult
+	var rows []map[string]json.RawMessage
+	stats := newInference()
+	sampleBytes := 0
+	err := p.readResult(ctx, cfg, credentials, endpoint, true, func(row map[string]json.RawMessage) error {
+		stats.observe(row)
+		if len(stats.seen) > 4096 {
+			return ErrResultLimit
 		}
-		endpoint.RecordsPath = path
-	}
-	type sample struct {
-		rows []map[string]json.RawMessage
-	}
-	collected := sample{}
-	// The sort key must identify rows in the complete result, not just the first
-	// page, so the whole result is read here. Registration validates it anyway,
-	// making the extra pass the same cost as a failed registration and retry.
-	err := p.ScanResult(ctx, cfg, credentials, endpoint, func(row map[string]json.RawMessage) error {
-		collected.rows = append(collected.rows, row)
+		// 类型和可空性统计覆盖全部页面。只有排序键建议和分类示例使用有界样本。
+		if len(rows) < 1024 && sampleBytes < 4<<20 {
+			for key, v := range row {
+				sampleBytes += len(key) + len(v) + 64
+			}
+			if sampleBytes <= 4<<20 || len(rows) == 0 {
+				rows = append(rows, row)
+			}
+		}
 		return nil
-	})
+	}, &result.RecordsPath)
 	if err != nil {
 		return DiscoveredResult{}, err
 	}
-	result := DiscoveredResult{RecordsPath: endpoint.RecordsPath, RowCount: len(collected.rows)}
-	result.Columns, result.Excluded = inferColumns(collected.rows)
+	result.RowCount = stats.count
+	result.Columns, result.Excluded = stats.columns()
 	usable := make([]string, 0, len(result.Columns))
 	for _, column := range result.Columns {
 		if column.Type != "" {
 			usable = append(usable, column.Name)
 		}
 	}
-	result.SortKey, result.SortKeyReason = chooseSortKey(collected.rows, result.Columns, usable)
-	// Values are collected after the sort key is known: a key identifies rows
-	// and is never a category.
-	collectSampleValues(collected.rows, result.Columns, result.SortKey)
+	result.SortKey, result.SortKeyReason = chooseSortKey(rows, result.Columns, usable)
+	if result.RowCount > len(rows) {
+		result.Sampled = true
+		result.SortKeyReason = "排序键依据有界样本推荐，不保证全局唯一。" + result.SortKeyReason
+	}
+	collectSampleValues(rows, result.Columns, result.SortKey)
 	return result, nil
 }
 
-// detectRecordsPath tries the configured path and then the shapes interfaces
-// actually use, so the user does not have to know that the array sits under
-// $.rows or $.data.list.
-func (p *Tester) detectRecordsPath(ctx context.Context, cfg Config, credentials Credentials, endpoint ResultEndpoint) (string, error) {
-	candidates := []string{"$", "$.rows", "$.data", "$.data.rows", "$.data.list", "$.data.items", "$.data.records",
-		"$.result", "$.result.rows", "$.result.list", "$.result.items", "$.result.records",
-		"$.list", "$.items", "$.records", "$.content", "$.data.content"}
-	for _, candidate := range candidates {
-		probe := endpoint
-		probe.RecordsPath = candidate
-		found := false
-		err := p.ReadResult(ctx, cfg, credentials, probe, func(map[string]json.RawMessage) error {
-			found = true
-			return nil
-		})
-		if err == nil && found {
-			return candidate, nil
+// detectRecordsPath 按既有优先级检查根数组和常见业务信封。每层对象只解析一次。
+// 优先选择含记录的数组，保留空数组的位置以便读取下一页或明确提示缺少可推断的记录。
+func detectRecordsPath(data json.RawMessage) (string, error) {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+		return "$", nil
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(data, &root) != nil {
+		return "", ErrResponseInvalid
+	}
+	var empty string
+	check := func(path string, raw json.RawMessage) string {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) < 2 || raw[0] != '[' {
+			return ""
+		}
+		switch bytes.TrimSpace(raw[1:])[0] {
+		case '{':
+			return path
+		case ']':
+			if empty == "" {
+				empty = path
+			}
+		}
+		return ""
+	}
+	if path := check("$.rows", root["rows"]); path != "" {
+		return path, nil
+	}
+	var content json.RawMessage
+	for _, name := range []string{"data", "result"} {
+		if path := check("$."+name, root[name]); path != "" {
+			return path, nil
+		}
+		var nested map[string]json.RawMessage
+		if json.Unmarshal(root[name], &nested) != nil {
+			continue
+		}
+		if name == "data" {
+			content = nested["content"]
+		}
+		for _, key := range []string{"rows", "list", "items", "records"} {
+			if path := check("$."+name+"."+key, nested[key]); path != "" {
+				return path, nil
+			}
 		}
 	}
-	return "", invalid("/api/recordsPath", "无法从接口响应中定位记录数组，请在数据源中确认返回结构")
+	for _, key := range []string{"list", "items", "records", "content"} {
+		if path := check("$."+key, root[key]); path != "" {
+			return path, nil
+		}
+	}
+	if path := check("$.data.content", content); path != "" {
+		return path, nil
+	}
+	if message := apiErrorMessage(data); message != "" {
+		return "", &ResponseError{Message: message}
+	}
+	if empty != "" {
+		return empty, nil
+	}
+	return "", invalid("/api/recordsPath", "无法从接口响应中定位记录数组，请在数据源中填写记录路径")
 }
 
 // inferColumns derives each field's type from the sampled values. A field whose
@@ -118,47 +165,70 @@ func (p *Tester) detectRecordsPath(ctx context.Context, cfg Config, credentials 
 // typed as numbers and dates, unless the field name marks it as a code. Fields
 // that cannot be registered are returned separately with the reason.
 func inferColumns(rows []map[string]json.RawMessage) ([]DiscoveredColumn, []ExcludedField) {
-	order := []string{}
-	seen := map[string]bool{}
-	kinds := map[string]string{}
-	nullable := map[string]bool{}
-	excluded := map[string]string{}
+	stats := newInference()
 	for _, row := range rows {
-		for name, raw := range row {
-			if !seen[name] {
-				seen[name] = true
-				order = append(order, name)
-			}
-			if isNullJSON(raw) {
-				nullable[name] = true
-				continue
-			}
-			kind := jsonKind(raw)
-			if kind == "" {
-				// Objects and arrays are not scalar fields, and a value that is an
-				// object in any sampled row disqualifies the field entirely.
-				if excluded[name] == "" {
-					excluded[name] = structuredFieldReason(name, raw)
-				}
-				continue
-			}
-			if kind == "string" && !looksLikeIdentifier(name) {
-				kind = textValueKind(raw)
-			}
-			if current, ok := kinds[name]; ok && current != kind {
-				// Mixed shapes are reported as text so no numeric rule silently
-				// applies to a column that is only sometimes a number.
-				if !(isNumericKind(current) && isNumericKind(kind)) {
-					kinds[name] = "string"
-					continue
-				}
-				if kind == "decimal" {
-					kinds[name] = "decimal"
-				}
-				continue
-			}
-			kinds[name] = kind
+		stats.observe(row)
+	}
+	return stats.columns()
+}
+
+// columnInference 只保存每列的类型、出现次数与排除原因。
+type columnInference struct {
+	count           int
+	seen            map[string]int
+	kinds, excluded map[string]string
+	nullable        map[string]bool
+}
+
+// newInference 为一次注册或重新推断建立私有统计。
+func newInference() *columnInference {
+	return &columnInference{seen: map[string]int{}, kinds: map[string]string{}, excluded: map[string]string{}, nullable: map[string]bool{}}
+}
+
+// observe 按记录合并类型；长尾缺失字段和新列也会影响最终契约。
+func (c *columnInference) observe(row map[string]json.RawMessage) {
+	c.count++
+	kinds, nullable, excluded := c.kinds, c.nullable, c.excluded
+	for name, raw := range row {
+		c.seen[name]++
+		if isNullJSON(raw) {
+			nullable[name] = true
+			continue
 		}
+		kind := jsonKind(raw)
+		if kind == "" {
+			// Objects and arrays are not scalar fields, and a value that is an
+			// object in any sampled row disqualifies the field entirely.
+			if excluded[name] == "" {
+				excluded[name] = structuredFieldReason(name, raw)
+			}
+			continue
+		}
+		if kind == "string" && !looksLikeIdentifier(name) {
+			kind = textValueKind(raw)
+		}
+		if current, ok := kinds[name]; ok && current != kind {
+			// Mixed shapes are reported as text so no numeric rule silently
+			// applies to a column that is only sometimes a number.
+			if !(isNumericKind(current) && isNumericKind(kind)) {
+				kinds[name] = "string"
+				continue
+			}
+			if kind == "decimal" {
+				kinds[name] = "decimal"
+			}
+			continue
+		}
+		kinds[name] = kind
+	}
+}
+
+// columns 读取完整统计，按稳定字段顺序输出。
+func (c *columnInference) columns() ([]DiscoveredColumn, []ExcludedField) {
+	kinds, nullable, excluded := c.kinds, c.nullable, c.excluded
+	order := make([]string, 0, len(c.seen))
+	for k := range c.seen {
+		order = append(order, k)
 	}
 	sort.Strings(order)
 	columns := make([]DiscoveredColumn, 0, len(order))
@@ -178,7 +248,7 @@ func inferColumns(rows []map[string]json.RawMessage) ([]DiscoveredColumn, []Excl
 		}
 		// A field absent from some row arrives as a missing key, which the reader
 		// rejects unless the field is nullable, so presence is checked per row.
-		if present := countPresent(rows, name); present < len(rows) {
+		if c.seen[name] < c.count {
 			nullable[name] = true
 		}
 		kind := kinds[name]

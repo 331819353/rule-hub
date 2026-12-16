@@ -69,6 +69,32 @@ func TestSharedMeasureDialects(t *testing.T) {
 			t.Fatal(kind, e)
 		}
 		maps.Copy(totals, rows)
+		// 对同一张既有表再执行一次有序明细扫描，逐组比较真实的 Go 状态与下推结果。
+		var direct []engine.Measure
+		for _, in := range fixtureMeasures(kind) {
+			direct = append(direct, engine.Measure{Left: in, Formula: "value", Precision: 4})
+		}
+		run, err := engine.NewOperatorRun(direct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = engine.ScanOperators(ctx, kind, func(push func(engine.Result) error) error {
+			var batch engine.Result
+			for _, f := range table.Fields {
+				batch.Columns = append(batch.Columns, engine.Column{FieldID: f.ID, Field: f.ID, Type: f.Type})
+			}
+			return target.ScanRows(ctx, password, r, table, engine.SourceProjection{}, nil, nil, func(row engine.RawRow) error {
+				batch.Rows = []engine.Row{{Data: row}}
+				return push(batch)
+			})
+		}, run)
+		if err != nil {
+			t.Fatal(kind, err)
+		}
+		if _, err = run.Finish(ctx, rows); err != nil {
+			t.Fatal(kind, err)
+		}
+		t.Logf("%s SQL vs Go groups verified, stats=%+v", kind, run.Stats)
 		checkIndustryMeasures(t, kind, kind, totals)
 	}
 	checkIndustryMeasures(t, "mysql", "starrocks", totals)
@@ -106,8 +132,16 @@ func checkIndustryMeasures(t *testing.T, a, b string, totals map[string][]engine
 	if err != nil || len(values) != 5 {
 		t.Fatal(a, b, err)
 	}
+	run, err := engine.NewOperatorRun(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := run.Finish(t.Context(), totals)
+	if err != nil || len(actual) != len(values) {
+		t.Fatal("v2 results", a, b, err)
+	}
 	for i, x := range []string{"25.00", "-10.00", "0.00", "8.33", "11.00"} {
-		if values[i].Value != x {
+		if values[i].Value != x || actual[i].Value != x || actual[i].Rank != values[i].Rank {
 			t.Fatalf("%s/%s %d: %v", a, b, i, values[i])
 		}
 	}

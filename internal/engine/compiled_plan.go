@@ -3,15 +3,17 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 )
 
 // CompiledRulePlan 固定配置期的计算定义。这里只包含结构与参数名，禁止储存用户授权或试跑数据。
 type CompiledRulePlan struct {
-	Format      string       `json:"format"`
-	Compiler    string       `json:"compiler"`
-	InputDigest string       `json:"inputDigest"`
-	QueryBlocks []QueryBlock `json:"queryBlocks"`
+	Format      string         `json:"format"`
+	Compiler    string         `json:"compiler"`
+	InputDigest string         `json:"inputDigest"`
+	QueryBlocks []QueryBlock   `json:"queryBlocks"`
+	Graph       *OperatorGraph `json:"graph,omitempty"`
 }
 
 // QueryBlock 对应单一粒度的唯读结果。参数按位置绑定，依赖仅用稳定的逻辑编号。
@@ -29,7 +31,14 @@ type QueryBlock struct {
 // CheckCoverage 校验绑定和执行范围的交集。一个查询块内不同规则可以分别依赖不同的数据集，
 // 但任何实际读取的数据集都要有规则依据，每个启用规则的每个适用对象都要被覆盖。
 func (p CompiledRulePlan) CheckCoverage(rows []RuleCoverage) error {
-	if p.Format != "rule-plan/v1" || p.Compiler == "" || p.InputDigest == "" || len(p.QueryBlocks) == 0 || len(rows) == 0 {
+	if p.Format == OperatorFormat {
+		if p.Compiler != OperatorCompiler || p.Graph == nil || p.Graph.validate() != nil {
+			return errors.New("算子图缺失、无法识别或依赖不完整")
+		}
+	} else if p.Format != "rule-plan/v1" || p.Graph != nil || p.Compiler == OperatorCompiler {
+		return errors.New("计算计划格式不受支持")
+	}
+	if p.Compiler == "" || p.InputDigest == "" || len(p.QueryBlocks) == 0 || len(rows) == 0 {
 		return errors.New("缺少计算计划或版本依据")
 	}
 	required := map[string][]string{}
@@ -88,11 +97,27 @@ type VerifiedFact struct {
 	Metric        string   `json:"metricId"`
 	Definition    string   `json:"definition"`
 	DecisionValue string   `json:"decisionValue"`
+	Precision     *int     `json:"precision,omitempty"`
 	DisplayValue  string   `json:"displayValue"`
 	Unit          string   `json:"unit"`
 	Branch        string   `json:"branch"`
 	Evidence      []string `json:"evidence"`
 	Complete      bool     `json:"complete"`
+}
+
+// ValidDisplay 旧事实要求判定值与展示文字相同。新版依据冻结的小数位数独立回算，防止改写数值或单位。
+func (f VerifiedFact) ValidDisplay() bool {
+	if f.DecisionValue == "" {
+		return false
+	}
+	if f.Precision == nil {
+		return f.DisplayValue == f.DecisionValue+f.Unit
+	}
+	if *f.Precision < 0 || *f.Precision > 8 || len(f.DecisionValue) > 512 {
+		return false
+	}
+	v, ok := new(big.Rat).SetString(f.DecisionValue)
+	return ok && v.RatString() == f.DecisionValue && f.DisplayValue == v.FloatString(*f.Precision)+f.Unit
 }
 
 // CompiledTopicPlan 绑定主題章节及执行模式，按整个请求限制调用次数，不按章节重复分配。

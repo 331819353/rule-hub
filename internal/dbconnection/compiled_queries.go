@@ -13,6 +13,10 @@ import (
 // CompileAggregation 只从登记字典取标识符。算子和比较符来自枚举，所有筛选值独立绑定。
 // 平均值传回总和与笔数，跨源运算在同一十进制引擎中完成。
 func CompileAggregation(kind string, r ResultTable, t engine.Table, in engine.MeasureInput) (string, []any, error) {
+	// 派生表达式及接口分月读取必须由已验证的 Go 路径处理，不能下推不完整的聚合。
+	if in.Derive != nil || in.SplitMonthInput != "" {
+		return "", nil, ErrUnsupported
+	}
 	quote := mysqlIdentifier
 	limit := " LIMIT 501"
 	if kind == "oracle" && r.Schema == "MOCK_APP" {

@@ -173,3 +173,29 @@ func TestBindingsMustStayInsideTheFixedQuery(t *testing.T) {
 		assertField(t, err, "/apiInput")
 	}
 }
+
+// TestQueryInputsCannotOverridePaging 验证实际提交的路径，即使旧配置未列 QueryInputs，也不能覆盖真实的分页键与认证字段。
+func TestQueryInputsCannotOverridePaging(t *testing.T) {
+	for _, pg := range []Pagination{{}, {Mode: "page", Size: 20, SizeKey: "pageSize", Total: "count"}, {Mode: "keyset", Key: "id", Size: 20, SizeKey: "pageSize", Total: "count"}} {
+		ep := ResultEndpoint{Pagination: pg, CursorParameter: "position", RecordsPath: "rows"}
+		if pg.Mode == "" {
+			ep.NextCursorPath = "next"
+		}
+		if _, err := NormalizeResultEndpoint(Config{}, ep); err != nil {
+			t.Fatal(err)
+		}
+		paths := []string{"/position", "/position/n", "/api_key", "/client-secret", "/auth/token", "/Authorization", "/password", "/data/access_token"}
+		if pg.Mode != "" {
+			paths = append(paths, "/pageSize")
+		}
+		for _, path := range paths {
+			ep.InputValues = map[string]any{path: "1"}
+			if _, err := NormalizeResultEndpoint(Config{}, ep); err == nil {
+				t.Errorf("accepted %s", path)
+			}
+		}
+	}
+	if _, e := bindablePaths(Config{}, "x=%7B%22y%22%3A1%7D", map[string]any{"/x": "1", "/x/y": "2"}); e == nil {
+		t.Fatal("overlapping inputs")
+	}
+}
