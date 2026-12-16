@@ -42,7 +42,7 @@ func TestSharedMeasureDialects(t *testing.T) {
 	totals := map[string][]engine.Rollup{}
 	for _, kind := range []string{"mysql", "starrocks"} {
 		cfg := Config{ConnectorType: kind, Host: "mock-" + kind, Database: "mock_data", Username: "mock_app", Port: map[string]int{"mysql": 3306, "starrocks": 9030}[kind]}
-		password := os.Getenv("MOCK_" + strings.ToUpper(kind) + "_PASSWORD")
+		password := os.Getenv("RULEHUB_" + strings.ToUpper(kind) + "_PASSWORD")
 		target, err := NewResultTarget(cfg)
 		if err != nil || password == "" {
 			t.Fatal("shared configuration", kind, err)

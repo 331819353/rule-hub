@@ -2,10 +2,7 @@ package platform
 
 import (
 	"net/http/httptest"
-	"os"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func TestReleaseActorRequiresExactPublicationEvidence(t *testing.T) {
@@ -25,18 +22,11 @@ func TestReleaseActorRequiresExactPublicationEvidence(t *testing.T) {
 	}
 }
 
+// TestHistoricalPublisherDirectoryUsesOnlyIdentifiedActors 在单个事务的临时表中核对发布人，退出即回滚。
 func TestHistoricalPublisherDirectoryUsesOnlyIdentifiedActors(t *testing.T) {
-	dsn := os.Getenv("RULEHUB_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set RULEHUB_TEST_DATABASE_URL to exercise directory resolution")
-	}
+	db := testSharedPostgres(t, "")
 	ctx := t.Context()
-	pg, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatal("could not connect to test PostgreSQL")
-	}
-	defer pg.Close(ctx)
-	tx, err := pg.Begin(ctx)
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -9,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"rulehub/internal/engine"
 )
 
@@ -117,27 +115,12 @@ func TestJSONDigestSurvivesPostgresNumberRepresentation(t *testing.T) {
 	}
 }
 
+// roundTripReleaseState 在共享验收时直接查询 JSONB 转换，不创建或修改任何表。
 func roundTripReleaseState(t *testing.T, raw []byte) []byte {
 	t.Helper()
-	if dsn := os.Getenv("RULEHUB_TEST_DATABASE_URL"); dsn != "" {
-		ctx := context.Background()
-		conn, err := pgx.Connect(ctx, dsn)
-		if err != nil {
-			t.Fatal("could not connect to test PostgreSQL")
-		}
-		defer conn.Close(ctx)
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback(ctx)
-		if _, err = tx.Exec(ctx, "CREATE TEMP TABLE manifest_roundtrip (state jsonb) ON COMMIT DROP"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = tx.Exec(ctx, "INSERT INTO manifest_roundtrip VALUES ($1)", json.RawMessage(raw)); err != nil {
-			t.Fatal(err)
-		}
-		if err = tx.QueryRow(ctx, "SELECT state FROM manifest_roundtrip").Scan(&raw); err != nil {
+	if os.Getenv("RULEHUB_VERIFY_PGVECTOR") == "1" {
+		db := testSharedPostgres(t, "")
+		if err := db.QueryRow(t.Context(), "SELECT $1::jsonb", json.RawMessage(raw)).Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
 		return raw

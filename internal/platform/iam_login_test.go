@@ -7,39 +7,23 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"rulehub/internal/haieriam"
 )
 
+// TestIAMLoginThroughPublicProxy 仅用当前测试连接内的临时表保存测试会话，避免写入实际成员或登录状态。
 func TestIAMLoginThroughPublicProxy(t *testing.T) {
-	dsn := os.Getenv("RULEHUB_TEST_DATABASE_URL")
-	if dsn == "" || fixtureLoginEnabled {
-		t.Skip("requires PostgreSQL and a production IAM build")
+	if fixtureLoginEnabled {
+		t.Skip("requires a production IAM build")
 	}
-	config, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatal("invalid test database configuration")
-	}
-	config.MaxConns = 1 // Keep the login and session tables private to this test.
-	db, err := pgxpool.NewWithConfig(t.Context(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	_, err = db.Exec(t.Context(), `
+	db := testSharedPostgres(t, `
 		CREATE TEMP TABLE rulehub_iam_login_states (state_hash text PRIMARY KEY, browser_hash text, return_path text, expires_at timestamptz);
 		CREATE TEMP TABLE rulehub_tenants (tenant_id text PRIMARY KEY, state jsonb);
 		CREATE TEMP TABLE rulehub_local_identities (user_id text PRIMARY KEY, issuer text, subject text, display_name text, disabled boolean DEFAULT false,
 			platform_admin boolean, temporary_tenant_id text, default_tenant_id text);
 		CREATE TEMP TABLE rulehub_sessions (digest text PRIMARY KEY, user_id text, active_tenant_id text, csrf text, expires_at timestamptz, login_issuer text);`)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -79,6 +63,7 @@ func TestIAMLoginThroughPublicProxy(t *testing.T) {
 			})))
 			defer proxy.Close()
 			base := proxy.URL + tc.prefix
+			var err error
 			api.haierIAM, err = haieriam.New(haieriam.Config{
 				Host: iam.URL, ClientID: "sample-client", ClientSecret: "sample-secret",
 				RedirectURI: base + HaierCallbackPath, AccountPath: "userName",

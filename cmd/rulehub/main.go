@@ -19,6 +19,7 @@ import (
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/haieriam"
 	"rulehub/internal/platform"
+	"rulehub/internal/sharedservices"
 )
 
 func main() {
@@ -36,7 +37,7 @@ func run() error {
 	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" && publicOrigin == "" {
 		return errors.New("configure RULEHUB_PUBLIC_ORIGIN or set RULEHUB_LOCAL_MODE=1 for local use")
 	}
-	db, err := openSharedPlatformDB(initCtx)
+	db, err := sharedservices.OpenPostgres(initCtx)
 	if err != nil {
 		return err
 	}
@@ -156,27 +157,12 @@ func run() error {
 	return err
 }
 
-// dailyCacheClient only creates a cache when explicitly configured. The platform
-// treats a nil client as disabled and skips both reads and writes. For an
-// optional external cache, keep the connection lazy and bound network waits.
+// dailyCacheClient 仅在验证共享服务配置后创建客户端。首次缓存操作时才建立连接。
 func dailyCacheClient() (*redis.Client, error) {
-	address := strings.TrimSpace(os.Getenv("RULEHUB_REDIS_URL"))
-	if address == "" {
-		return nil, nil
+	options, err := sharedservices.RedisOptions()
+	if err != nil || options == nil {
+		return nil, err
 	}
-	options, err := redis.ParseURL(address)
-	if err != nil {
-		return nil, errors.New("invalid RULEHUB_REDIS_URL")
-	}
-	if (options.Addr != "mock-redis:6379" && options.Addr != "127.0.0.1:6379") || options.DB != 0 || options.Username != "" && options.Username != "default" {
-		return nil, errors.New("only the shared Redis instance and DB 0 are supported")
-	}
-	options.MaxRetries = -1
-	options.DialerRetries = 1
-	options.DialTimeout = 500 * time.Millisecond
-	options.PoolTimeout = time.Second
-	options.ReadTimeout, options.WriteTimeout = time.Second, time.Second
-	options.ContextTimeoutEnabled = true
 	return redis.NewClient(options), nil
 }
 

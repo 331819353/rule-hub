@@ -2,15 +2,15 @@
 
 ## 当前本机部署边界
 
-Go 服务使用 `rulehub` Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。开发机的 HTTP API 连接器可见，`RULEHUB_HTTP_API_BASES` 保持空白，后端在保存、测试和取数前均拒绝未授权基址。只有经明确授权才可加入完整基址，多个基址以逗号分隔，不含查询串或凭据。未部署 HTTP 模拟服务。
+Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。开发机的 HTTP API 连接器可见，`RULEHUB_HTTP_API_BASES` 保持空白，后端在保存、测试和取数前均拒绝未授权基址。只有经明确授权才可加入完整基址，多个基址以逗号分隔，不含查询串或凭据。未部署 HTTP 模拟服务。
 
-MySQL 的共享容器证书没有主机名。包装脚本从已有容器读取公开证书指纹供 Go 核对，证书更新后重新部署应用。StarRocks 在本机专用容器网络中使用既有 MySQL 协议端口。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
+MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB_MYSQL_CERT_SHA256` 供 Go 核对，外部证书更换后同步更新指纹并重新部署应用。StarRocks 在本机专用容器网络中使用既有 MySQL 协议端口。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
 
 本文说明 Rule Hub 的本地容器编排、环境变量配置、单机容器生产拓扑、发布检查及备份恢复流程。系统组件边界见[项目架构文档](project-architecture.md)，验收回归见[测试文档](test-plan.md)。
 
 ## 本地 Compose 部署
 
-macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机。使用现有 `mock-data` 网络，平台仅连接 `mock-pgvector:5432/mock_data`，账号为 `mock_app`。启动前核对 PostgreSQL 17、`public.vector` 扩展和已授权创建的 `rulehub` Schema。应用将搜索路径固定为 `rulehub,public`，身份不匹配时在迁移前退出。
+macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机。核对已有 `mock-data` 网络、`mock-pgvector` 和 `mock-redis` 的状态。应用不管理这两个实例的镜像、容器、端口或数据卷。PostgreSQL 17 的 `mock_data` 须已包含项目专用 Schema 和 `public.vector` 扩展。启动前在仓库根目录的 `.env` 设置 `RULEHUB_DB_SCHEMA=rulehub`。新环境可从 [.env.example](../.env.example) 复制配置。连接池在每条连接上核对数据库、用户、版本、实际生效的 Schema 和扩展，校验失败即停止。
 
 ```sh
 podman image ls
@@ -22,9 +22,12 @@ curl -fsS http://127.0.0.1:18080/healthz
 ```
 
 - Compose 只管理 `rulehub` 和 `pi` 两个应用。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
-- 连接配置来自 `~/.config/local-mock-db/connections.env`。Compose 通过 secret 挂载平台库密码，宿主机直接运行可传入 `MOCK_PGVECTOR_{HOST,PORT,DATABASE,USER,PASSWORD}`。移除旧的 `RULEHUB_DATABASE_URL` 设置，保留原库停用状态及数据卷。
-- Pi 仅在容器内网监听 `http://pi:8091`。Redis 默认关闭，若单独启用仅允许共用 Redis 7.4 的 DB 0，键前缀为 `rulehub:local:`。嵌入式数据库重算保持 `off`。
-- 旧版本地覆盖文件若含 `postgres` 服务，移除这一配置项后再检查服务列表。保留两个应用原有的镜像选择和连接密钥，勿用清卷或清理孤立容器选项。
+- 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。本机容器使用已有网络中的 `mock-pgvector:5432` 和 `mock-redis:6379`。宿主机直接运行时从共享连接文件按需载入对应字段及密码，使用 `127.0.0.1` 和项目配置中的 Schema 名。
+- 部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
+- 外部提供已有数据库、项目 Schema、扩展和项目内的建表权限。Go 在启动时按原来的[迁移脚本](../internal/platform/migration.sql)自动建表、建索引、升级已有结构并初始化缺少的游标密钥。修改 Schema 配置只会改变访问位置，不会复制或迁移原 Schema 的内容。业务数据源的连接和授权配置仍各自独立。
+- Pi 仅在容器内网监听 `http://pi:8091`。本机应用的 Redis 使用 DB 0 和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
+- 启动前用 `scripts/rulehub-compose config --services` 确认服务只有 `pi` 和 `rulehub`。移除本机覆盖文件中的旧服务定义，保留已停用的专属 PostgreSQL 容器与卷。不要使用清卷或清理孤立容器选项。
+- 已有试点时运行 `python3 -B scripts/smoke_five_sources.py`。脚本核对平台库、Redis、三种业务连接、各数据集样本及样本缓存命中。单独的 `/healthz` 不能证明 Redis 已命中。
 
 ### 环境变量与配置矩阵
 
@@ -32,6 +35,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 
 | 用途 | 环境变量 | 说明 |
 | --- | --- | --- |
+| 平台项目 Schema | `RULEHUB_DB_SCHEMA` | 必填，本机为 `rulehub`。允许 1–63 个英文字母、数字或下划线，首字符不能为数字。保留大小写，禁止 `public`、`information_schema` 和 `pg_` 前缀。日常连接搜索顺序为项目 Schema、`public` |
 | 管理台 IAM 登录 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员 |
 | 全局 Pi Agent 推理模型 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。同时传给 `pi` 和 `rulehub` |
 | 固定 LLM 规则润色模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`、严格 JSON 输出）。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
@@ -63,9 +67,9 @@ npm start --prefix assistant
 
 | 环境 | 依赖与隔离 |
 | --- | --- |
-| 本地开发 | Podman Compose 启动 Go 与 Pi，平台库使用共享 PostgreSQL 的 rulehub Schema |
+| 本地开发 | Podman Compose 启动 Go 与 Pi，连接共享 PostgreSQL 的 `rulehub` Schema 与共享 Redis 的 DB 0 |
 | 联调与验收 | 共用同一批已批准实例，使用专属表和验收版本，逐一验证业务数据库、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
-| 生产 | 单机容器拓扑：反向代理终止 HTTPS 并转发管理台与对外结论 API；Go、Pi 和 PostgreSQL 位于容器私网 |
+| 生产 | 反向代理终止 HTTPS 并转发管理台与对外结论 API。Go 与 Pi 位于私网，平台使用既有获准的共享服务 |
 
 - 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保对外结论 SSE（`text/event-stream`）及管理台 NDJSON 活动流不被缓冲截断。
 - 若使用子路径部署（如 `/rulehub/`），前端构建设 `RULEHUB_BASE=/rulehub/`，Go 设 `RULEHUB_PUBLIC_ORIGIN=https://rules.example.org/rulehub` 与 `RULEHUB_TRUSTED_PROXIES`，并同步更新 `HAIER_IAM_REDIRECT_URI`。
@@ -83,7 +87,7 @@ location / {
 ## 生产发布流程与限流配额
 
 1. **准备依赖**：核对共享 PostgreSQL 的项目 Schema 和 pgvector，配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
-2. **应用迁移与备份**：先备份平台库并记录当前构建标识，由单一迁移入口执行向后兼容的数据库迁移。
+2. **应用迁移与备份**　外部运维人员先备份平台数据。核对项目 `.env` 的连接目标和 `RULEHUB_DB_SCHEMA`，应用启动时沿用原有的事务迁移流程。
 3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
 5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。旧版独立重算已停用，`RULEHUB_RECOMPUTE` 只接受 `off` 或未设置。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
@@ -92,7 +96,7 @@ location / {
 
 - 按请求 ID 关联管理端、对外结论接口、Go MCP 工具执行与 `pi_agent_run` 日志；日志脱敏凭据、连接密码、业务参数原值及原始明细行。
 - 应用异常时可基于兼容迁移回切上一镜像版本；业务配置回滚使用管理台版本历史恢复与重新发布流程。
-- 平台库定期异地备份并演练恢复，同时妥善保管连接加密密钥（`RULEHUB_CONNECTION_KEY_FILE` 或持久化卷）。
+- 外部运维人员定期备份平台数据并演练恢复，同时妥善保管连接加密密钥（`RULEHUB_CONNECTION_KEY_FILE` 或持久化卷）。
 
 ### 已发布结论输出的新鲜度检查
 

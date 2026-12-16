@@ -16,7 +16,7 @@ def register(c, base, kind, label):
     current = next((x for x in c.admin("GET", collection)["items"] if x["sourceId"] == name), None)
     if not current:
         current = c.admin("POST", collection, {**cfg, "name": "本机验收 · " + kind, "code": name,
-                                               "password": os.environ["MOCK_" + kind.upper() + "_PASSWORD"]}, status=201)
+                                               "password": os.environ["RULEHUB_" + kind.upper() + "_PASSWORD"]}, status=201)
     require(all(str(current[k]) == str(value) for k, value in cfg.items()), "shared connection identity")
     path = collection + "/" + name
     item = dict(schema="mock_data", table="rulehub_v3_metrics", name=label)

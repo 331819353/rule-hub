@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建全部 Go 包 |
 | Oracle 试点 | `python3 -B scripts/seed_rulehub_pilots.py --apply` | 仅对已核准的共享实例装载项目表。复跑不覆盖已有行，先核对表身份和预期行数 |
-| 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `MOCK_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
+| 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `RULEHUB_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
 | 本机管理端验收 | `python3 -B scripts/smoke_rulehub_review.py` | 见 [README](../README.md) 的连接配置。首次仅创建两个本机验收版本，验证必填确认、过期摘要和幂等。以后复用已发布对象核对范围、试算和版本，不重复发布 |
 | 业务审阅页面 | `npm run test:e2e --prefix frontend` | 用 `RULEHUB_E2E_BASE_URL` 指定已运行的本机测试登录实例。双路编制、两次确认、窄屏、退出重开和 HTTP API 未授权状态，浏览器不实际发布 |
 | 管理台与全局 Pi | `npm run build --prefix frontend` 及 `npm test --prefix assistant` | 前端类型检查和构建，Pi 协议与工具回归 |
@@ -19,7 +19,20 @@
 - `scripts/seed_rulehub_metrics.py --apply` 需由 Python 3 执行。用已接入共享网络的 Go 构建环境传入两种密码、MySQL 公开证书指纹和 `RULEHUB_VERIFY_DIALECTS=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestSharedMeasureDialects$'`。对照两种单源及两个跨源方向的产线、银行、电商和住院日口径。随后按 README 执行 `smoke_cross_source.py`。
 - `python3 -B scripts/verify_rulehub_switch.py` 盘点当前版本。附加 `--drill` 只允许指定零售验收主题按 v1、v2、v1 演练回切并比较报告，重复运行保留原有版本。
 
-旧版临时建库、自动部署五源及 HTTP 数据模拟入口已停用。以下工单及多行业场景保留为待迁移的业务验收参考。线上路径以部署文档为准。共享实例的验收在本机单独执行，托管 CI 不启动数据库。
+### 共享服务回归
+
+核对项目 `.env` 中的连接目标和 `RULEHUB_DB_SCHEMA`。确认 Compose 只管理 Go 与 Pi，应用重启沿用项目表、索引和游标密钥。预先完成三个本机试点的配置，复跑不需要加载种子数据，也不需要拉取数据库或缓存镜像。
+
+| 命令 | 验证范围 |
+| --- | --- |
+| `python3 -B scripts/smoke_five_sources.py` | 核对共享 PostgreSQL、Redis、Oracle、MySQL、StarRocks。确认七个数据集可读取，同一主题的样本预览可命中缓存，正式报告独立查询 |
+| `python3 -B scripts/smoke_parameter_editor.py` | 用现有数据集验证参数编辑、搜索、绑定、按数据集筛选和依赖保护 |
+| `python3 -B scripts/smoke_rule_plans.py` | 调用现有模型，验证确认拦截、双路编制、幂等发布、版本回切与启停 |
+| `python3 -B scripts/smoke_rule_polish_save.py` | 调用现有模型，检查润色的 `MISS` 和 `HIT`、保存后重读、主动刷新和规则预览缓存 |
+
+后三项只清理本次创建的验收对象。共享服务 Go 集成测试使用应用的连接校验，按需传入相应 `RULEHUB_DB_*` 或 `RULEHUB_REDIS_*` 环境变量及 `RULEHUB_VERIFY_PGVECTOR=1` 或 `RULEHUB_VERIFY_REDIS=1`。PostgreSQL 测试需传入项目 `RULEHUB_DB_SCHEMA`，仅使用只读查询或会话内临时表，Redis 测试键使用 `rulehub:test:` 前缀及到期时间，测试后按键清理。
+
+旧版临时建库、自动部署五源及 HTTP 数据模拟入口已移除。以下工单及多行业场景保留为业务验收参考。共享实例的验收在本机单独执行，托管 CI 不启动数据库。
 
 ## 新架构关键验收矩阵
 

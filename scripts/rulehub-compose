@@ -1,11 +1,14 @@
 #!/bin/sh
-# 仅把共用 PostgreSQL 密码交给 Compose 的 secret 提供者，其余连接与模型设置沿用项目配置。
+# 默认只读取项目 .env。可选的外部凭据文件由 Compose 解析，项目配置优先。
+# 只提取文件路径，不把 .env 当成 shell 脚本执行，也不管理外部数据库容器。
 set -eu
 cd "$(dirname "$0")/.."
-settings="$HOME/.config/local-mock-db/connections.env"
-test -r "$settings" || { echo "找不到共用数据库连接设置" >&2; exit 1; }
-MOCK_PGVECTOR_PASSWORD="$(. "$settings"; printf '%s' "${MOCK_PGVECTOR_PASSWORD:?}")"
-# 读取现有共享实例的公开证书，不启动容器。缺少指纹时驱动保留标准 TLS 校验。
-MOCK_MYSQL_CERT_SHA256="$(podman exec mock-mysql openssl x509 -in /var/lib/mysql/server-cert.pem -outform der 2>/dev/null | openssl dgst -sha256 | awk '{print $NF}')"
-export MOCK_PGVECTOR_PASSWORD MOCK_MYSQL_CERT_SHA256
+credentials="${RULEHUB_CREDENTIALS_ENV:-}"
+if [ -z "$credentials" ] && [ -f .env ]; then
+    credentials="$(sed -n 's/^RULEHUB_CREDENTIALS_ENV=//p' .env | tail -n 1)"
+fi
+if [ -n "$credentials" ]; then
+    test -r "$credentials" || { echo "无法读取 RULEHUB_CREDENTIALS_ENV" >&2; exit 1; }
+    set -- --env-file "$credentials" --env-file .env "$@"
+fi
 exec podman compose "$@"

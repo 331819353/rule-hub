@@ -57,8 +57,8 @@ flowchart TD
     Svc1 --> Polisher
     Svc2 -->|"并发调度单元结论"| Gateway
     Assets -->|"只读连接器"| Sources["Oracle / MySQL / StarRocks"]
-    SystemBase -->|"持久化与语义索引"| PG[(PostgreSQL + pgvector)]
-    SystemBase -.->|"可选的当日润色缓存"| Redis[(Redis)]
+    SystemBase -->|"持久化与语义索引"| PG[(外部 PostgreSQL + pgvector)]
+    SystemBase -.->|"当日润色与预览缓存"| Redis[(共享 Redis DB 0)]
 ```
 
 | 组件 | 职责与边界 |
@@ -68,8 +68,10 @@ flowchart TD
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | 全局统一 Pi Agent（`assistant/`） | 单一 Node.js + TypeScript 运行时，暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，Pi 直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
-| Redis（可选，默认关闭） | 保存固定 LLM 规则润色结果与规则配置预览的当日缓存（`Asia/Shanghai` 次日 00:00 到期）；分析主题的单元/主题结论不缓存，每次实时生成。Redis 不可用时降级为直连执行 |
+| 共享 Redis 7.4 | DB 0 保存固定模型规则润色、规则配置预览及主题样本预览的当日缓存。本机键以 `rulehub:local:` 开头，按 `Asia/Shanghai` 次日 00:00 到期。正式主题结论每次按当前授权重新取数 |
 | 业务数据源 | 共享 Oracle、MySQL 或 StarRocks。查询按数据集、字段和组织授权取数，Oracle 试点仅接受全字段可读且无附加行限制的指定表 |
+
+平台库和缓存是独立于项目的外部服务，连接参数由项目 `.env` 提供。Go 启动时在 `RULEHUB_DB_SCHEMA` 指定的 Schema 内自动创建表、索引并升级现有结构。业务数据源的连接与授权配置不受平台 Schema 影响。
 
 ## 双域 `Skills + MCP + Service` 边界
 
@@ -103,7 +105,7 @@ Go 在每次调度全局 Pi Agent 时签发短时 `Scoped Execution Token`，该
 | 故障或取舍 | 影响与处理 |
 | --- | --- |
 | 平台 PostgreSQL 不可用 | `/healthz` 失败，无法核验身份、权限、配置、配额或版本，相关请求失败 |
-| Redis 不可用 | 规则润色自动回退直连固定 LLM，主题与单元结论本就实时生成，不受影响 |
+| Redis 不可用 | 缓存读取失败时标记 `BYPASS`，直接执行润色或读取预览数据，无需启动其他实例 |
 | 固定润色 LLM 不可用 | 规则润色返回 `fallback`（保留原草稿），分析单元、样本预览与已有发布版本不受影响 |
 | 全局 Pi Agent 或推理模型故障 | 影响规则配置结论预览、分析主题结论预览与对外结论生成；资产管理、分析单元样本预览和固定 LLM 规则润色保持可用。主题中个别单元失败或无数据时，以 `missing`/`failed` 状态记录限制说明，不阻断其余单元 |
 | 业务源不可用、超时或字段漂移 | 返回明确的源错误或配置不可用错误；主题结论生成时跳过故障数据集/单元并在结论限制说明中披露，全部失败时返回错误 |

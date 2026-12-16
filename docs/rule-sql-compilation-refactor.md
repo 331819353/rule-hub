@@ -6,7 +6,7 @@
 
 ## 2026-12-16 實作進度與驗收結果
 
-本機已使用共用 PostgreSQL 17 的 `mock_data.rulehub` 全新配置。舊專屬 PostgreSQL 維持停用，未讀取或移動舊卷。現有 3 組「本机验收」規則及 3 個主題均已使用編譯結果。這些版本僅用於技術驗收。業務簽核、正式環境切換與深度分析全面推廣仍須各自決定。
+本機使用共用 PostgreSQL 17 的 `mock_data.rulehub` 與共用 Redis 7.4 的 DB 0。舊專屬 PostgreSQL 維持停用，未讀取或移動舊卷。現有 3 組「本机验收」規則及 3 個主題均已使用編譯結果。這些版本僅用於技術驗收。業務簽核、正式環境切換與深度分析全面推廣仍須各自決定。
 
 | 階段 | 已落地的功能 | 核對方式與適用邊界 |
 |---|---|---|
@@ -28,8 +28,9 @@
 
 - [Oracle 試點](../internal/dbconnection/oracle_rule_plan_test.go)在共用 Oracle 8 張專案表的 218 行上核對 2026 年 10、11 月，每月 7 家門店和 38 項國內外預算。[方言驗收](../internal/dbconnection/compiled_queries_test.go)使用兩個共用實例各 12 行的 `rulehub_v3_metrics`。跨實例沒有共同交易快照，兩路在同一批讀回的授權資料上獨立核對，並另行對照下推結果。來源發生變化而導致差異時不得放行。
 - [本機管理端與對外交付](../scripts/smoke_compiled.py)核對兩次確認、過期摘要、冪等發布、固定與可選模式、SSE、單章節、非同步重投及歷史取回。憑據限定驗收主題，用完撤銷。[瀏覽器測試](../frontend/e2e/oracle-rule-review.spec.ts)覆蓋兩個試點、窄屏確認、關閉重開與未開通的 HTTP API。
-- 最終部署後按主題各連續請求 20 次，不併發，包含管理端效果預覽及歷史寫入。零售直接組裝 P50 為 24 ms、P95 為 31 ms，預算固定模板 P50 為 29 ms、P95 為 34 ms。先前另一輪 P95 分別為 59 ms、94 ms。這些數字只說明本機小樣本結果。尚無正式負載下的併發、記憶體峰值與效能增益證據。
-- 本機離線範圍內 Go 測試含子測試 632 項通過，7 項跳過。另通過 `go vet ./...`、前端型別檢查及 3 項瀏覽器回歸。離線腳本未執行會啟動額外資料服務的舊測試。真實資料庫整合另行執行。主題表單在 390 與 1360 像素寬度均可操作。
+- 接入共用 Redis 後，兩個固定主題各連續請求 20 次，包含管理端效果預覽及歷史寫入。零售直接組裝 P50 為 32 ms、P95 為 43 ms，預算固定模板 P50 為 31 ms、P95 為 61 ms。這些數字只說明本機小樣本結果，尚無正式負載下的併發、記憶體峰值與效能增益證據。
+- 共用 PostgreSQL 的草稿保存與重讀、版本快照、發布人查詢及 10,003 行唯讀樣本測試通過。Redis 的規則潤色、規則預覽及主題樣本均驗證命中，並核對 `rulehub:local:` 鍵的到期時間。已發布主題的正式結論保持即時查詢。共用服務及 Pi 未重啟。
+- 本機通過 `scripts/check-rulehub`、`go vet ./...`、前端型別檢查、5 項瀏覽器回歸及 26 個管理台頁面的載入檢查。Python SDK 換票與串流、4 個唯讀 MCP 工具、密碼重設及撤權均以本機驗收主題測試。企業 IAM 僅測試登入協定，未接入企業帳戶。語意檢索未設定嵌入模型，關鍵字搜尋已驗證。
 - 已另驗證收入資料集的單獨交付不含利潤、偽造兩種確認摘要皆被拒絕、低令牌預算退回模板、純單元只展示筆數、還原草稿移除執行計畫。未授權 HTTP API 在新增與測試均被攔截，未發出外部請求。
 - 首次驗收曾攔截四捨五入邊界、負目標和父子層級判讀錯誤。調整後由模型選公式與次序，十進位計算與試點邊界由程式判定。兩個角色共用模型，仍有共同誤解的可能。通用規則的雙路比對不能取代業務確認。
 - 目前採用受限的重點選擇和提示，沒有放開無證據的自由歸因。設計附件納入版本核對，未自動把附件解讀成計算公式。純分析單元只列授權記錄數，需要業務指標時需綁定已編製的規則配置。
@@ -506,9 +507,9 @@ flowchart TD
 
 ### 啟動或測試前的檢查清單
 
-- [部署配置](../compose.yaml) 仍有專案專屬 PostgreSQL 依賴。[啟動入口](../cmd/rulehub/main.go) 使用平台資料庫連線，[遷移腳本](../internal/platform/migration.sql) 會修改應用結構。先核對本機覆寫、實例身分、Schema、既有資料及遷移影響。若舊實例仍承載必要資料，先取得明確遷移指示，保留舊資料及卷。禁止用重建或空庫替代遷移。
-- 連線資訊按需從 `~/.config/local-mock-db/connections.env` 載入，不寫入原始碼、日誌、提示或前端。容器按需加入既有 `mock-data` 網路。若啟用 [每日快取](../internal/platform/daily_cache.go)，先補齊環境前綴，並隔離租戶、授權、版本、候選摘要、參數及預覽資料基準。正式結論保持每次重新取數。
-- 檢查 [CI](../.github/workflows/checks.yml)、[規則回歸](../scripts/smoke_rule_plans.py)、[多來源回歸](../scripts/smoke_five_sources.py) 及 [參數回歸](../scripts/smoke_parameter_editor.py) 的資料庫啟動、測試替身與自動回退。未適配前不可直接執行會新增實例或暫存庫的流程。沒有核准實例可連時明示阻塞，不改用其他來源。
+- [部署配置](../compose.yaml)只管理 Rule Hub 與 Pi，已移除舊版專屬庫初始化腳本和資料庫映像依賴。[共用連線檢查](../internal/sharedservices/postgres.go)在每條連線進入池前確認實例身分、Schema 與擴充套件。外部服務提供既有資料庫、專案 Schema 和擴充套件，保留停用的專屬容器與卷。
+- [專案環境檔](../.env.example)指定共用網路、PostgreSQL 和 Redis 的主機、連接埠、帳號、資料庫與 `RULEHUB_DB_SCHEMA`。本機沿用 `rulehub`。[啟動腳本](../scripts/rulehub-compose)僅從外部連線檔取密碼，不操作資料庫容器。Go 啟動時沿用[原有遷移](../internal/platform/migration.sql)，在指定 Schema 內自動建表、建立索引並升級。[每日快取](../internal/platform/daily_cache.go)使用 `rulehub:local:` 前綴，保存規則潤色、規則預覽與主題樣本，於次日零點到期。正式結論每次重新取數。
+- [CI](../.github/workflows/checks.yml)不建立資料庫。[規則回歸](../scripts/smoke_rule_plans.py)、[多來源回歸](../scripts/smoke_five_sources.py)、[參數回歸](../scripts/smoke_parameter_editor.py)及[潤色回歸](../scripts/smoke_rule_polish_save.py)使用既有本機試點，缺少實例時停止，避免改接其他來源。
 - [行業 SQL](../scripts/industry-scenes.sql) 和 [預算 SQL](../scripts/sbase-budget.sql) 含按名稱前綴批量刪表的舊邏輯，禁止直接在共用環境執行。先核對既有表，按專案前綴及明確表名準備可重複執行的非破壞性建表和種子腳本，寫入後以實際查詢驗證。不得用前端常數、靜態結果或隨機值替代資料庫查詢。
 - 本期僅在三個既有業務庫上執行規則。HTTP 業務資料源及替身不在清單內，保留既有設定的讀取相容性，列出受影響規則並暫停其實際取數與遷移。Rule Hub 對外結論 API 仍是交付入口。
 - 從第一階段起，開發、回歸、比對及回滾都禁止啟動舊專屬 PostgreSQL、Redis、SQLite、DuckDB 或其他未核准資料庫。先隔離 [DuckDB 加工](../internal/platform/mcp_process_sql.go) 與 [SQLite 重算](../internal/platform/recompute_sql.go) 的所有入口及自動回退，再分批移除依賴。Go 算子只處理已授權的有界結果，不啟動記憶體資料庫。

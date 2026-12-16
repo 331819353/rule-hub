@@ -20,12 +20,18 @@ services:
       RULEHUB_NUMBER_CHECK: ${RULEHUB_NUMBER_CHECK:-enforce}
       RULEHUB_RECOMPUTE: "off"
       RULEHUB_HOST: 0.0.0.0
-      MOCK_MYSQL_CERT_SHA256: ${MOCK_MYSQL_CERT_SHA256:-}
-      MOCK_PGVECTOR_HOST: mock-pgvector
-      MOCK_PGVECTOR_PORT: "5432"
-      MOCK_PGVECTOR_DATABASE: mock_data
-      MOCK_PGVECTOR_USER: mock_app
-      MOCK_PGVECTOR_PASSWORD_FILE: /etc/rulehub-pg-password
+      RULEHUB_MYSQL_CERT_SHA256: ${RULEHUB_MYSQL_CERT_SHA256:-}
+      RULEHUB_DB_SCHEMA: ${RULEHUB_DB_SCHEMA:?Set RULEHUB_DB_SCHEMA in .env}
+      RULEHUB_DB_HOST: ${RULEHUB_DB_HOST:?Set RULEHUB_DB_HOST in .env}
+      RULEHUB_DB_PORT: ${RULEHUB_DB_PORT:?Set RULEHUB_DB_PORT in .env}
+      RULEHUB_DB_NAME: ${RULEHUB_DB_NAME:?Set RULEHUB_DB_NAME in .env}
+      RULEHUB_DB_USER: ${RULEHUB_DB_USER:?Set RULEHUB_DB_USER in .env}
+      RULEHUB_DB_PASSWORD_FILE: /etc/rulehub-pg-password
+      RULEHUB_REDIS_HOST: ${RULEHUB_REDIS_HOST:?Set RULEHUB_REDIS_HOST in .env}
+      RULEHUB_REDIS_PORT: ${RULEHUB_REDIS_PORT:?Set RULEHUB_REDIS_PORT in .env}
+      RULEHUB_REDIS_DB: ${RULEHUB_REDIS_DB:?Set RULEHUB_REDIS_DB in .env}
+      RULEHUB_REDIS_USER: ${RULEHUB_REDIS_USER:?Set RULEHUB_REDIS_USER in .env}
+      RULEHUB_REDIS_PASSWORD_FILE: /etc/rulehub-redis-password
       RULEHUB_CONNECTION_KEY_FILE: /var/lib/rulehub/connection.key
       RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
       RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
@@ -48,10 +54,14 @@ services:
       HAIER_IAM_REDIRECT_URI: ${HAIER_IAM_REDIRECT_URI:-http://127.0.0.1:8080/idp/callback}
       HAIER_IAM_ADMIN_ACCOUNT: ${HAIER_IAM_ADMIN_ACCOUNT:-}
       HAIER_IAM_ACCOUNT_PATH: ${HAIER_IAM_ACCOUNT_PATH:-}
-    networks: [default, mock-data]
     secrets:
       - source: rulehub-pg-password
         target: /etc/rulehub-pg-password
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+      - source: rulehub-redis-password
+        target: /etc/rulehub-redis-password
         uid: "1000"
         gid: "1000"
         mode: 0400
@@ -91,13 +101,11 @@ services:
       timeout: 2s
       retries: 30
 
-networks:
-  mock-data:
-    external: true
-
 secrets:
   rulehub-pg-password:
-    environment: MOCK_PGVECTOR_PASSWORD
+    environment: RULEHUB_DB_PASSWORD
+  rulehub-redis-password:
+    environment: RULEHUB_REDIS_PASSWORD
 
 volumes:
   rulehub-key:

@@ -1,52 +1,39 @@
 #!/usr/bin/env python3
-"""Run the rule-polish-on-save browser check against a disposable Rule Hub."""
-
-import json
-import os
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from uuid import uuid4
-
-from five_source_fixtures import ROOT, command, database_containers, platform_fixture, provision
-from smoke import Client, require
-from smoke_five_sources import register_fixture_table
+"""用现有本机模型与共享服务核对规则润色、当日缓存、保存和重新打开。"""
+from shared_pilots import cross_rule, local_pilot, temporary_resource
+from smoke import ADMIN, require, save
 
 
 def main():
-    for program in ("docker", "npm"):
-        require(shutil.which(program), f"{program} is required")
-    command(["docker", "info"], timeout=15)
-    print("Building the Rule Hub frontend", flush=True)
-    command(["npm", "run", "build", "--prefix", "frontend"], timeout=300)
-    with TemporaryDirectory(prefix="rulehub-polish-save-") as scratch:
-        directory = Path(scratch)
-        binary = directory / "rulehub"
-        # The host may not carry a Go toolchain; build with the pinned image instead.
-        command(["docker", "run", "--rm", "-v", f"{ROOT}:/src", "-w", "/src", "-v", f"{directory}:/out",
-                 "-e", "GOPROXY=" + os.environ.get("GOPROXY", "https://goproxy.cn,direct"),
-                 "docker.io/library/golang:1.26.1-bookworm",
-                 "go", "build", "-buildvcs=false", "-tags", "rulehub_testlogin", "-o", "/out/rulehub", "./cmd/rulehub"], timeout=900)
-        with database_containers("rulehub-polish-save-" + uuid4().hex[:8], ("postgresql",)) as names:
-            ports = provision(names)
-            with platform_fixture(directory, binary, ports) as url:
-                client = Client(url)
-                session = client.login()
-                tenant = session["contentScope"]
-                _, table = register_fixture_table(client, "/records/" + tenant, session["user"]["userId"],
-                                                  "postgresql", ports["postgresql"])
-                env = {**os.environ, "RULEHUB_E2E_BASE_URL": url, "RULEHUB_E2E_DATA": json.dumps({
-                    "tenantId": tenant, "tableId": table.table_id, "fields": table.fields,
-                })}
-                subprocess.run(["npm", "exec", "--", "playwright", "test", "e2e/rule-polish-on-save.spec.ts"],
-                               cwd=ROOT / "frontend", env=env, check=True, timeout=600)
+    """独立草稿第一次调用模型，第二次须命中缓存。保存后重新读取，确认使用持久化的润色结果。"""
+    client, base, _ = local_pilot()
+    cfg = cross_rule(client, base)
+    with temporary_resource(client, base + "/rule-configurations", cfg) as (path, draft):
+        args = dict(draftRevision=draft["draftRevision"],
+                    drafts=dict(logic=cfg["agentLogicRules"], style=cfg["agentStyleRules"]))
+        url = ADMIN + path + "/rule-optimization"
+        first, headers = client.request("POST", url, args, timeout=240)
+        result = first["data"]
+        require(headers.get("X-RuleHub-Cache") == "MISS" and result.get("logicCards") and not result.get("fallback"),
+                "new draft must call the polisher")
+        second, headers = client.request("POST", url, args, timeout=240)
+        require(headers.get("X-RuleHub-Cache") == "HIT" and second["data"] == result, "same-day polish replay")
+        rev = save(client, path, args["draftRevision"], dict(cfg, ruleOptimization=result))
+        saved = client.admin("GET", path)
+        require(saved["config"].get("ruleOptimization") == result, "saved polish")
+        args["draftRevision"] = rev
+        restored, headers = client.request("POST", url, args, timeout=240)
+        require(restored["data"] == result and not headers.get("X-RuleHub-Cache"), "persisted polish reuse")
+        preview = ADMIN + path + "/rule-conclusion-preview"
+        args["optimization"] = result
+        fresh, _ = client.request("POST", preview, dict(args, refresh=True), timeout=300)
+        conclusion = fresh["data"].get("unitConclusion")
+        require(conclusion and conclusion["sections"] and not fresh["data"].get("fallback"), "unit preview")
+        replay, headers = client.request("POST", preview, args, timeout=300)
+        require(headers.get("X-RuleHub-Cache") == "HIT" and replay["data"]["unitConclusion"] == conclusion,
+                "authorized unit preview replay")
+    print("PASS polish MISS/HIT, PostgreSQL save/reopen, Pi preview refresh and cache replay")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"FAIL {exc}", file=sys.stderr)
-        sys.exit(1)
+    main()

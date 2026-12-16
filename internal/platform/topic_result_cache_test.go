@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"rulehub/internal/sharedservices"
 )
 
 // Keep the last fractional second of the business day and roll the date even
@@ -54,8 +56,8 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	const op = "data"
 	regions := []any{"east", "west"}
 	original := key(start, op, regions)
-	if original == "" {
-		t.Fatal("daily cache must be enabled by default without configuration")
+	if !strings.HasPrefix(original, "rulehub:local:topic-result:v1:") {
+		t.Fatal("the application must isolate daily cache entries by project and environment")
 	}
 	topic.DailyCacheEnabled = true
 	if key(start, op, regions) != original {
@@ -92,17 +94,16 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	assertChanged("tenant", key(start, op, regions))
 }
 
-// testDailyRedis opens the integration Redis selected for this suite and keeps
-// it available until per-test cache entries have been cleaned up.
+// testDailyRedis 只在显式选择集成测试时连接共享 Redis，与应用复用同一目标检查。
+// 使用独立测试前缀，清理本次创建的键后再关闭连接。
 func testDailyRedis(t *testing.T) *redis.Client {
 	t.Helper()
-	address := os.Getenv("RULEHUB_TEST_REDIS_URL")
-	if address == "" {
-		t.Skip("set RULEHUB_TEST_REDIS_URL to exercise Redis expiry and replay")
+	if os.Getenv("RULEHUB_VERIFY_REDIS") != "1" {
+		t.Skip("set RULEHUB_VERIFY_REDIS=1 with the shared Redis settings to verify expiry and replay")
 	}
-	options, err := redis.ParseURL(address)
-	if err != nil {
-		t.Fatal("invalid test Redis address")
+	options, err := sharedservices.RedisOptions()
+	if err != nil || options == nil {
+		t.Fatal("missing or invalid shared Redis configuration")
 	}
 	client := redis.NewClient(options)
 	t.Cleanup(func() { _ = client.Close() })

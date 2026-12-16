@@ -11,7 +11,9 @@
 
 ## 用 Podman Compose 启动
 
-当前本机平台库是共享 PostgreSQL 17 的 `mock_data`，项目使用已创建的 `rulehub` Schema，搜索路径为 `rulehub,public`。先确认外接盘 SBHui 挂载、Podman 已运行、共享网络与依赖可用。包装脚本从本机连接配置中单独提取 PostgreSQL 凭据交给 Compose secret。
+Compose 只管理 `rulehub` 和 `pi`。PostgreSQL 和 Redis 由外部独立运行。连接参数在项目根目录的 `.env` 配置，参见 [.env.example](.env.example)。本机使用已有的 `mock-data` 网络、PostgreSQL 17 的 `mock_data` 数据库和 Redis 7.4 的 DB 0。通过安全环境提供 `RULEHUB_DB_PASSWORD` 和 `RULEHUB_REDIS_PASSWORD`，Compose 将其挂载为只读 secret。本机在 `.env` 通过 `RULEHUB_CREDENTIALS_ENV` 指向已有凭据文件，网络和外部凭据名称映射保留在本机覆盖文件中。
+
+保留原有启动流程。Rule Hub 在 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 内自动建表、建索引并执行升级。本机设为 `rulehub`。外部数据库须已提供该 Schema 和 `public.vector` 扩展。先确认外接盘 SBHui、Podman 和外部服务可用。
 
 ```sh
 podman image ls
@@ -44,16 +46,23 @@ curl -fsS http://127.0.0.1:18080/healthz
 
 ## 试点验收
 
-下列命令只用于本机测试登录和指定的共享实例。先确认 `mock-oracle` 在现有网络中可用。初始化脚本只处理 `MOCK_APP.RULEHUB_V3_*` 专属表，核对归属与行数，不清理既有业务数据。首次验收会登记试点连接和两个本机测试版本，不签发对外访问凭据。可选的交付验收会临时签发并撤销仅限本机验收主题的凭据。
+下列命令只用于本机测试登录和指定的共享实例。先确认 `mock-oracle` 在现有网络中可用。初始化脚本只处理 `MOCK_APP.RULEHUB_V3_*` 专属表，核对归属与行数，不清理既有业务数据。首次登记试点连接前通过安全环境注入 `RULEHUB_ORACLE_PASSWORD`、`RULEHUB_MYSQL_PASSWORD` 和 `RULEHUB_STARROCKS_PASSWORD`。首次验收会登记试点连接和两个本机测试版本，不签发对外访问凭据。可选的交付验收会临时签发并撤销仅限本机验收主题的凭据。
 
 ```sh
 scripts/check-rulehub
 python3 -B scripts/seed_rulehub_pilots.py --apply
-( . "$HOME/.config/local-mock-db/connections.env" && export MOCK_ORACLE_PASSWORD && python3 -B scripts/smoke_rulehub_review.py )
+python3 -B scripts/smoke_rulehub_review.py
 python3 -B scripts/smoke_compiled.py --count 20
 python3 -B scripts/seed_rulehub_metrics.py --apply
-( . "$HOME/.config/local-mock-db/connections.env" && export MOCK_MYSQL_PASSWORD MOCK_STARROCKS_PASSWORD && python3 -B scripts/smoke_cross_source.py )
+python3 -B scripts/smoke_cross_source.py
 python3 -B scripts/verify_rulehub_switch.py
+
+# 已有三组本机验收版本时可直接从这里复跑，无须加载种子数据
+python3 -B scripts/smoke_five_sources.py
+python3 -B scripts/smoke_parameter_editor.py
+# 下列两项调用现有模型，退出时清理本次创建的验收对象
+python3 -B scripts/smoke_rule_plans.py
+python3 -B scripts/smoke_rule_polish_save.py
 RULEHUB_E2E_BROWSER_CHANNEL=chrome RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080 npm run test:e2e --prefix frontend
 ```
 

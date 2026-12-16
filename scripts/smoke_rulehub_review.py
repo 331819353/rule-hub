@@ -22,7 +22,7 @@ def register(client, base):
     current = next((s for s in client.admin("GET", path)["items"] if s["sourceId"] == source), None)
     if current is None:
         current = client.admin("POST", path, {**settings, "name": "本机验收 · 共享 Oracle", "code": source,
-                                              "password": os.environ["MOCK_ORACLE_PASSWORD"]}, status=201)
+                                              "password": os.environ["RULEHUB_ORACLE_PASSWORD"]}, status=201)
     require(all(str(current.get(k)).lower() == str(v).lower() for k, v in settings.items()), "shared Oracle identity")
     check = client.admin("POST", path + "/" + source + "/test", {})
     require(check["status"] == "passed", "shared Oracle connection")

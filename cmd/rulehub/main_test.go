@@ -5,6 +5,9 @@ import "testing"
 // TestDailyCacheClient checks the PostgreSQL-only default and validates explicit
 // cache settings without opening a connection to an external service.
 func TestDailyCacheClient(t *testing.T) {
+	for _, suffix := range []string{"HOST", "PORT", "DB", "USER", "PASSWORD", "PASSWORD_FILE"} {
+		t.Setenv("RULEHUB_REDIS_"+suffix, "")
+	}
 	for _, address := range []string{"", "  "} {
 		t.Setenv("RULEHUB_REDIS_URL", address)
 		client, err := dailyCacheClient()

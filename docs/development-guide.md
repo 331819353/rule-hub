@@ -4,7 +4,7 @@
 
 规则计划的受限算子、精度和分组见 [calculation.go](../internal/engine/calculation.go)。新算子必须同时验证静态覆盖、授权明细路径、分组下推路径和业务解释。对外内容经 [compiledPayload](../internal/platform/compiled_runtime.go) 转义，不能向调用方暴露原始记录、内部 SQL 或模型文本。运行 [离线检查](../scripts/check-rulehub) 和 [本机验收](test-plan.md)，保留共用实例及项目 Schema。
 
-> 本机部署使用共享 PostgreSQL 的 `rulehub` Schema。现有的业务数据源白名单和测试入口见[部署说明](deployment-guide.md)与[验收说明](test-plan.md)。历史连接类型仍可解析。
+> 外部 PostgreSQL 和 Redis 的连接参数见 [.env.example](../.env.example)。本机 `RULEHUB_DB_SCHEMA=rulehub`，平台启动时在该 Schema 内执行原有的[应用迁移](../internal/platform/migration.sql)。现有的业务数据源白名单和测试入口见[部署说明](deployment-guide.md)与[验收说明](test-plan.md)。历史连接类型仍可解析。
 
 本文约定 Rule Hub 的核心模块边界、持久化模型、统一结果表连接器、固定 LLM 规则润色、双域 `Skills + MCP + Service` 实现以及并发发布语义。系统全景见[项目架构](project-architecture.md)，HTTP 与 MCP 协议细节见[接口文档](api-contract.md)，前端交互见[产品设计](product-design.md)。
 
@@ -39,7 +39,7 @@
 - 实现位于 Go 后端（`internal/platform/rule_polisher.go`），直接调用 OpenAI 兼容 Chat Completions 接口（固定 `temperature=0`、严格 JSON Schema 结构化输出），不经过 Pi Agent。
 - **配置回退**：优先读取 `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`）；任一项未配置时自动回退至 `RULEHUB_PI_MODEL_*`，并兼容带或不带 `/v1` 后缀的基础地址。
 - **输入与校验**：仅向模型提交逻辑/样式规则草稿、适用数据集范围与登记字段字典（不含任何原始业务行或凭据）；结果经过 `validateRuleOptimization` 校验并输出 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes` 与 `validationNotes`。
-- **缓存**：默认关闭。独立运行后端并设置 `RULEHUB_REDIS_URL` 后，通过校验的润色结果按编辑人、草稿指纹、数据集元数据与字段字典写入当日 Redis 缓存（`Asia/Shanghai` 23:59:59 到期）；原稿回退结果不入缓存。
+- **缓存**　本机 Compose 默认使用共享 Redis 7.4 的 DB 0。按人员、数据授权、草稿及字段字典隔离润色和预览，使用 `rulehub:local:` 前缀及 `Asia/Shanghai` 次日零点到期时间。正式主题结论不使用预览缓存。宿主机运行可直接传入 `RULEHUB_REDIS_*`。兼容旧的 `RULEHUB_REDIS_URL` 仅限同一共享实例，不可混用两组配置。
 
 ## 双域 MCP 工具与确定性计算
 
