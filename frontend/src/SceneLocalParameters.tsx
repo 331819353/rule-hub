@@ -1,10 +1,10 @@
-import { Trash2, Unlink } from 'lucide-react'
+import { SlidersHorizontal, Trash2, Unlink } from 'lucide-react'
 import { useContext, useEffect, useId, useRef, useState } from 'react'
 import { type SourceTable } from './api'
 import { dataTypes, TypedValue } from './RuleEditor'
 import type { SceneDataset } from './SceneFields'
 import { bindLocalTarget, datasetUsesLocal, localBindingTargets, unbindLocalParameter, type SceneLocalParameter } from './localParameters'
-import { AddButton, Button, Card, ConfirmAction, FormValidityContext, Guidance, RemoveButton, Select, TextInput } from './ui'
+import { DialogHeading, AddButton, Button, Card, ConfirmAction, FormValidityContext, Guidance, RemoveButton, Select, TextInput } from './ui'
 
 type DatasetScope = { datasets: SceneDataset[]; tables: SourceTable[]; names: Map<string, string> }
 
@@ -38,7 +38,7 @@ function LocalBindingDialog({ parameter, datasets, tables, names, apply, close }
   }
 
   return <dialog className="dialog" ref={dialog} aria-labelledby={heading} onClose={close}>
-    <h2 id={heading}>批量绑定「{parameter.name || '局部参数'}」</h2>
+    <DialogHeading id={heading}>批量绑定「{parameter.name || '局部参数'}」</DialogHeading>
     <Select label="批量选择同名字段或 API 入参" value="" onChange={event => chooseGroup(event.target.value)}>
       <option value="">选择要填入的目标</option>
       {[...groups].map(([id, group]) => <option key={id} value={id}>{group.label}（{group.count} 个数据集）</option>)}
@@ -94,7 +94,7 @@ export function SceneLocalParameters({ parameters, change, bind, updateBoth, rea
     change(parameters.map(parameter => parameter.localParameterId === id ? { ...parameter, ...fields } : parameter))
   }
 
-  return <Card title="局部参数" subtitle="在此设置本分析单元共用的科目等取值，可一次绑定到多个数据集。"
+  return <Card icon={SlidersHorizontal} title="局部参数" subtitle="在此设置本分析单元共用的科目等取值，可一次绑定到多个数据集。"
     actions={!readOnly && <AddButton onClick={() => change([...parameters, {
       localParameterId: 'local_' + crypto.randomUUID(), name: '', type: 'string', values: [''],
     }])}>添加局部参数</AddButton>}>

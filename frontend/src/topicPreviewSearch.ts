@@ -3,12 +3,16 @@ import type { PublishedResource } from './ConfigFields'
 import { datasetAPIParameterIds, sceneDatasets } from './SceneFields'
 import { parameterAssetDefault, parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
 import { scenePreviewDataset } from './Preview'
-import { topicUnitVersion } from './topicUnits'
+import { topicUnitRule, topicUnitVersion } from './topicUnits'
 
 export function topicDraftSearchConfig(config: JsonObject) {
   const draft = { ...config }
   const manual = arrayValue<JsonObject>(draft.searchParameters).filter(parameter => !parameter.parameterId)
   delete draft.compiledTopicPlan
+  // 从发布快照恢复为草稿时仅保留单元引用，发布时由服务端重新核对规则版本。
+  if (Array.isArray(draft.sections)) {
+    draft.sections = arrayValue<JsonObject>(draft.sections).map(({ boundRule: _boundRule, ...unit }) => unit)
+  }
   delete draft.automaticSearch
   delete draft.datasetInputsResolved
   if (manual.length) draft.searchParameters = manual
@@ -23,8 +27,18 @@ export function topicPreviewSearchConfig(config: JsonObject) {
 }
 
 export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAsset[], versions: PublishedResource[]) {
-  const units = arrayValue<JsonObject>(config.sections).map(section => topicUnitVersion(versions, section)?.config)
+  // 当前单元绑定的规则和加工数据集都可能声明仅用于算子的参数。
+  const required = new Map<string, boolean>()
+  const units = arrayValue<JsonObject>(config.sections).map(section => {
+    const unit = topicUnitVersion(versions, section)
+    const rule = topicUnitRule(versions, unit)
+    for (const version of [unit,rule]) {
+      for(const [id,needed] of Object.entries(version?.chainParameters ?? {})) required.set(id,needed||!!required.get(id))
+    }
+    return unit?.config
+  })
   const bindings = new Map<string, UnitParameterTarget[]>()
+  for(const id of required.keys()) bindings.set(id,[])
   for (const unit of units) {
     for (const declaration of unitParameterBindings(unit)) {
       if (declaration.bindings?.length) {
@@ -47,7 +61,11 @@ export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAss
   const assetsById = new Map(assets.map(asset => [asset.parameterId, asset]))
   const unified = selections.flatMap(selection => {
     const asset = assetsById.get(selection.parameterId)
-    return asset ? [parameterDeclaration(asset, { ...selection, required: false }, bindings.get(selection.parameterId))] : []
+    if(!asset)return []
+    const declaration = parameterDeclaration(asset, { ...selection, required: required.get(asset.parameterId) ?? false }, bindings.get(asset.parameterId))
+    // 算子默认值以已发布契约为准，不把参数库的当前值当作用户显式输入。
+    if(required.has(asset.parameterId))delete declaration.default
+    return [declaration]
   })
   const assetsUnavailable = unified.length !== selections.length
 

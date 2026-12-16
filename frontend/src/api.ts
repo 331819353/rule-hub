@@ -179,6 +179,18 @@ export type Session = {
   httpApiEnabled?: boolean
 }
 
+/** 只声明取数位置和完整性验证方法。快照和游标值仅在本次扫描中存在。 */
+export type Pagination = {
+  mode?: 'cursor' | 'page' | 'offset' | 'keyset'
+  sizeKey?: string
+  size?: number
+  total?: string
+  snapshot?: string
+  key?: string
+  immutable?: boolean
+  strict?: boolean
+}
+
 export type Source = {
   scope?: string
   ownerId?: string
@@ -193,6 +205,8 @@ export type Source = {
   schema?: string
   oracleProtocol?: OracleProtocol
   baseUrl?: string
+  method?: SourceMethod
+  requestBodyConfigured?: boolean
   authType?: SourceAuthType
   authHeader?: string
   authPrefix?: string
@@ -200,7 +214,10 @@ export type Source = {
   headersConfigured?: boolean
   queryParamsConfigured?: boolean
   queryInputs?: string[]
-  options?: { testPath?: string }
+  apiAuthorized?: boolean
+  datasetMessage?: string
+  datasetNotes?: string[]
+  options?: { testPath?: string; resultPath?: string; nextCursorPath?: string; cursorParameter?: string; pagination?: Pagination }
   credentialConfigured?: boolean
   lastTest?: SourceConnectionTest
   updatedAt?: string
@@ -208,6 +225,8 @@ export type Source = {
 }
 export type OracleProtocol = '' | 'tcp' | 'tcps'
 export type SourceAuthType = 'none' | 'standard' | 'haier_iam'
+export type SourceMethod = 'GET' | 'POST'
+export type BaseURLCheck = { reachable: boolean; httpStatus?: number; elapsedMs: number; message: string }
 export type SourceConnectionTest = { status: string; testedAt?: string; message?: string; request?: string; generatedTableId?: string; generateMessage?: string; generateNotes?: string[] }
 export type Field = {
   fieldId: string
@@ -233,6 +252,9 @@ export type ResultTable = {
   organizationFieldId?: string
 }
 export type SourceTable = ResultTable & {
+  assetKind?: 'base' | 'filtered' | 'processed'
+  assetCode?: string
+  current?: boolean
   sourceId: string
   sourceName: string
   connectorType?: string
@@ -284,6 +306,9 @@ export type ResourceType = keyof typeof resources
 export type ServiceType = 'conclusion-services'
 
 export type Resource = {
+  /** 规则草稿与当前发布版本分别占用的单元。仅在改绑尚未发布时返回后一项。 */
+  analysisUnitCode?: string
+  publishedAnalysisUnitCode?: string
   apiCallable?: boolean
   scope?: string
   ownerId?: string
@@ -299,6 +324,7 @@ export type Resource = {
   capabilities?: string[]
 }
 export type Version = {
+  chainParameters?: Record<string, boolean>
   version: number
   status: string
   publishedAt?: string

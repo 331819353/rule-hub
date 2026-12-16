@@ -1,7 +1,10 @@
-import { Check, Copy, Eye, KeyRound, Pencil, Plus, RefreshCw, RotateCcw } from 'lucide-react'
+import { Activity, AlarmClock, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { useId, useMemo, useRef, useState } from 'react'
 import { admin, collect, formatTime, withBase, type Collection, type Resource } from './api'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
+import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
+
+import { ManagementMetrics } from './ManagementMetrics'
+import { ComparisonChart } from './Visualization'
 
 type Output = 'conclusions'
 type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>> }
@@ -67,6 +70,52 @@ type KeyMetric = {
   rateLimited: number
 }
 
+/** 仅按同一工作空间与主题合计接口的互斥计数。成功率及 P95 保留逐调用方原值。 */
+function CallOverview({ items }: { items: KeyMetric[] }) {
+  const topics = new Map<string, { id: string; label: string; note: string; calls: number; timeouts: number; rateLimited: number }>()
+  for (const row of items) {
+    const id = JSON.stringify([row.scope, row.topicCode])
+    const topic = topics.get(id) ?? { id, label: row.topicCode || '未指定主题', note: row.scope, calls: 0, timeouts: 0, rateLimited: 0 }
+    topic.calls += row.calls
+    topic.timeouts += row.timeouts
+    topic.rateLimited += row.rateLimited
+    topics.set(id, topic)
+  }
+  const rows = [...topics.values()]
+  const total = (key: 'calls' | 'timeouts' | 'rateLimited') => rows.reduce((n, item) => n + item[key], 0)
+  return <>
+    <ManagementMetrics label="近 24 小时调用概况" metrics={[
+      {label: '调用量', value: total('calls'), icon: Activity, tint: 'blue'},
+      {label: '超时', value: total('timeouts'), icon: AlarmClock, tint: 'orange'},
+      {label: '限流', value: total('rateLimited'), icon: Gauge, tint: 'violet'},
+    ]}/>
+    <div className="call-insights">
+    <ComparisonChart title="按主题比较" unit="次" series={[
+      {label: '调用量', color: 'blue', rows: rows.map(row => ({...row, value: row.calls}))},
+      {label: '超时', color: 'orange', rows: rows.map(row => ({...row, value: row.timeouts}))},
+      {label: '限流', color: 'violet', rows: rows.map(row => ({...row, value: row.rateLimited}))},
+    ]} />
+    <div className="call-breakdown">
+    <h3>调用方明细</h3>
+    <TableScroll label="近 24 小时调用统计"><table>
+      <thead><tr><th scope="col">调用方</th><th scope="col">主题</th><th scope="col" className="numeric">调用量</th>
+        <th scope="col" className="numeric">成功率</th><th scope="col" className="numeric">P95 耗时</th>
+        <th scope="col" className="numeric">超时</th><th scope="col" className="numeric">限流</th></tr></thead>
+      <tbody>{items.map(metric => <tr key={JSON.stringify([metric.scope, metric.callerId, metric.keyId, metric.topicCode])}>
+        <th scope="row" className="management-description"><code>{metric.keyId || metric.callerId}</code>
+          <small className="subline">{metric.keyId ? 'API Key' : '服务账号'}</small></th>
+        <td className="management-description"><code>{metric.topicCode || '未指定主题'}</code>
+          {metric.scope && <small className="subline">{metric.scope}</small>}</td>
+        <td className="numeric">{metric.calls}</td><td className="numeric">{metric.successPercent}%</td>
+        <td className="numeric">{metric.p95Ms} ms</td><td className="numeric">{metric.timeouts}</td>
+        <td className="numeric">{metric.rateLimited}</td>
+      </tr>)}</tbody>
+    </table></TableScroll>
+    </div>
+    </div>
+  </>
+}
+
 export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; showKey?: boolean }) {
   const metrics = useLoad(signal => admin<{ items: KeyMetric[] }>(basePath + '/metrics', { signal }), basePath)
   const [input, setInput] = useState('')
@@ -116,24 +165,11 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
   }
 
   return <>
-    <h3>近 24 小时调用统计</h3>
+    <section className="call-overview"><h3>近 24 小时调用统计</h3>
     <ErrorNotice error={metrics.error} retry={metrics.reload} />
-    {metrics.loading && <Loading />}
-    {!!metrics.data?.items.length && <TableScroll label="近 24 小时调用统计"><table>
-      <thead><tr><th scope="col">调用方</th><th scope="col">主题</th><th scope="col" className="numeric">调用量</th>
-        <th scope="col" className="numeric">成功率</th><th scope="col" className="numeric">P95 耗时</th>
-        <th scope="col" className="numeric">超时</th><th scope="col" className="numeric">限流</th></tr></thead>
-      <tbody>{metrics.data.items.map(metric => <tr key={JSON.stringify([metric.scope, metric.callerId, metric.keyId, metric.topicCode])}>
-        <th scope="row" className="management-description"><code>{metric.keyId || metric.callerId}</code>
-          <small className="subline">{metric.keyId ? 'API Key' : '服务账号'}</small></th>
-        <td className="management-description"><code>{metric.topicCode || '未指定主题'}</code>
-          {metric.scope && <small className="subline">{metric.scope}</small>}</td>
-        <td className="numeric">{metric.calls}</td><td className="numeric">{metric.successPercent}%</td>
-        <td className="numeric">{metric.p95Ms} ms</td><td className="numeric">{metric.timeouts}</td>
-        <td className="numeric">{metric.rateLimited}</td>
-      </tr>)}</tbody>
-    </table></TableScroll>}
-    {metrics.data && !metrics.data.items.length && <Empty>近 24 小时没有调用。</Empty>}
+    {metrics.loading && <Loading shape="chart" />}
+    {!!metrics.data?.items.length && <CallOverview items={metrics.data.items} />}
+    {metrics.data && !metrics.data.items.length && <Empty>近 24 小时没有调用。</Empty>}</section>
     <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applySearch() }}>
       <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、接口或错误码" value={input} onChange={event => setInput(event.target.value)} />
       <TextInput label="主题编码" placeholder="按主题编码过滤" value={topicInput} onChange={event => setTopicInput(event.target.value)} />
@@ -148,13 +184,13 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
         <option value="5xx">5xx 服务端错误</option>
       </Select>
       <div className="actions">
-        <Button type="submit" disabled={loadingMore}>筛选</Button>
-        <Button disabled={loadingMore} onClick={() => { applySearch(appliedFilters); metrics.reload() }}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
+        <Button primary type="submit" busy={result.loading} disabled={loadingMore}>筛选</Button>
+        <Button busy={metrics.loading} disabled={loadingMore} onClick={() => { applySearch(appliedFilters); metrics.reload() }}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
       </div>
     </form>
     <ErrorNotice error={result.error} retry={result.reload} />
     <ErrorNotice error={error} />
-    {result.loading && <Loading />}
+    {result.loading && <Loading shape="table" />}
     {!!items.length && <TableScroll label="接口调用记录"><table>
       <thead><tr>
         <th scope="col">时间</th><th scope="col">主题编码</th><th scope="col">接口</th>
@@ -166,27 +202,27 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
           {call.topicVersion && <small className="subline">主题 v{call.topicVersion}</small>}</td>
         <td className="management-description"><code>{call.method} {call.operation}</code>
           {call.serviceVersion && <small className="subline">接口 v{call.serviceVersion}</small>}</td>
-        {showKey && <td className="management-description"><code style={{ whiteSpace: 'nowrap' }}>{call.keyId}</code></td>}
+        {showKey && <td className="management-description"><code className="request-id">{call.keyId}</code></td>}
         <td className="numeric"><Badge tone={callStatusTone(call.status)}>{call.status}</Badge>
           {call.errorCode && <small className="subline management-error-code">{call.errorCode}</small>}</td>
         <td className="numeric">{call.durationMs} ms</td>
-        <td className="management-description"><code style={{ whiteSpace: 'nowrap' }}>{call.requestId}</code></td>
+        <td className="management-description"><code className="request-id">{call.requestId}</code></td>
         <td><Button className="compact-button" onClick={() => { setDetailCall(call); setCopiedId(''); detailDialog.current?.showModal() }}>
-          <Eye size={14} aria-hidden="true" />查看
+          <Eye size={16} aria-hidden="true" />查看
         </Button></td>
       </tr>)}</tbody>
     </table></TableScroll>}
-    {result.data && !items.length && <Empty>没有匹配的调用记录。</Empty>}
+    {result.data && !items.length && <Empty kind="filter">没有匹配的调用记录。</Empty>}
     {next && <div className="actions spaced"><Button busy={loadingMore} onClick={() => void more()}>
       {loadingMore ? '正在加载…' : '加载更多'}</Button></div>}
     <dialog ref={detailDialog} className="dialog dialog-panes" aria-labelledby={detailTitleId} onClose={() => setDetailCall(undefined)}>
-      <h2 id={detailTitleId}>调用详情</h2>
+      <DialogHeading id={detailTitleId} icon={Eye}>调用详情</DialogHeading>
       {detailCall && <div className="fields dialog-body">
         <InfoPairs rows={[
-          ['请求 ID', <span className="actions"><code style={{ whiteSpace: 'nowrap' }}>{detailCall.requestId}</code>
+          ['请求 ID', <span className="actions"><code className="request-id">{detailCall.requestId}</code>
             <Button className="compact-button" onClick={async () => {
               try { await navigator.clipboard.writeText(detailCall.requestId); setCopiedId(detailCall.requestId) } catch { /* ignore */ }
-            }}><Copy size={13} aria-hidden="true" />{copiedId === detailCall.requestId ? '已复制' : '复制'}</Button></span>],
+            }}>{copiedId === detailCall.requestId ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}{copiedId === detailCall.requestId ? '已复制' : '复制'}</Button></span>],
           ['调用时间', formatTime(detailCall.calledAt)],
           ['API Key ID', <code>{detailCall.keyId || '—'}</code>],
           ['分析主题', <code>{detailCall.topicCode || '—'}{detailCall.topicVersion ? ` (v${detailCall.topicVersion})` : ''}</code>],
@@ -344,7 +380,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           <div className="control-row management-toolbar">
             <p className="topic-api-path">换票接口 <code>POST {tokenEndpointPath}</code></p>
             <Button className="compact-button" onClick={() => void copyText('curl', tokenCurl, '请手动复制换票命令。')}>
-              {copiedField === 'curl' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+              {copiedField === 'curl' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
               {copiedField === 'curl' ? '已复制换票 cURL' : '复制换票 cURL'}
             </Button>
           </div>
@@ -352,7 +388,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
         <span className="sr-only" role="status">{copiedField ? '内容已复制。' : ''}</span>
         <ErrorNotice error={copyError} />
       </Card>}
-      <Card title={`凭据列表（可用 ${counts.active} / 共 ${counts.all}）`} actions={<>
+      <Card icon={KeyRound} title={`凭据列表（可用 ${counts.active} / 共 ${counts.all}）`} actions={<>
         <SearchInput label="搜索凭据" placeholder="按名称、换票账号或主题搜索" value={filterText}
           onChange={event => setFilterText(event.target.value)} />
         <Select label="状态筛选" value={statusFilter} onChange={event => setStatusFilter(event.target.value as 'all' | 'active' | 'revoked')}>
@@ -362,7 +398,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
         </Select>
       </>}>
         {feedback && <Success>{feedback}</Success>}
-        {result.loading && <Loading />}
+        {result.loading && <Loading shape="table" />}
         <ErrorNotice error={result.error} retry={result.reload} />
         {visibleKeys.length ? <TableScroll label="API Key 列表"><table className="management-list-table">
           <thead><tr>
@@ -392,7 +428,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
               <td className="row-actions"><div className="actions management-table-actions">
                 <Button className="compact-button" aria-haspopup="dialog" onClick={() => openCallsDialog(key)}>调用记录</Button>
                 {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`编辑 ${key.name}`}
-                  onClick={() => openEditDialog(key)}><Pencil size={14} aria-hidden="true" />编辑</Button>}
+                  onClick={() => openEditDialog(key)}><Pencil size={16} aria-hidden="true" />编辑</Button>}
                 {!key.revokedAt && <ConfirmAction compact title="重置换票密码"
                   description={`重置「${key.name}」的换票密码后，旧密码和此前已换取的所有访问票据都将立即失效。`}
                   confirmLabel="确认重置" pendingLabel="正在重置…" action={async () => {
@@ -409,7 +445,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
                     setCopiedField('')
                     setCopyError(undefined)
                     result.reload()
-                  }}><RotateCcw size={14} aria-hidden="true" />重置密码</ConfirmAction>}
+                  }}><RotateCcw size={16} aria-hidden="true" />重置密码</ConfirmAction>}
                 {!key.revokedAt && <ConfirmAction compact danger title="撤销 API Key"
                   description={`撤销「${key.name}」后，该换票账号及此前已换取的所有访问票据将立即失效。`}
                   confirmLabel="确认撤销" pendingLabel="正在撤销…" action={async () => {
@@ -420,13 +456,13 @@ export function APIKeys({ csrf }: { csrf: string }) {
               </div></td>
             </tr>
           })}</tbody>
-        </table></TableScroll> : result.data && <Empty>{filterText.trim() || statusFilter !== 'all' ? '没有符合筛选条件的 API Key。' : '还没有 API Key。'}</Empty>}
+        </table></TableScroll> : result.data && <Empty kind={filterText.trim() || statusFilter !== 'all' ? 'filter' : 'empty'}>{filterText.trim() || statusFilter !== 'all' ? '没有符合筛选条件的 API Key。' : '还没有 API Key。'}</Empty>}
       </Card>
     </div>
 
-    <dialog ref={callsDialog} className="dialog dialog-panes" style={{ width: 'min(64rem, calc(100% - 2rem))' }}
+    <dialog ref={callsDialog} className="dialog dialog-panes" data-panel="calls"
       aria-labelledby={callsDialogTitle} onClose={() => setActive(undefined)}>
-      <h2 id={callsDialogTitle}>{active ? `${active.name} · 接口调用记录` : '接口调用记录'}</h2>
+      <DialogHeading id={callsDialogTitle} icon={KeyRound}>{active ? `${active.name} · 接口调用记录` : '接口调用记录'}</DialogHeading>
       <div className="fields dialog-body">
         {active && <APIKeyCalls basePath={'/api-keys/' + encodeURIComponent(active.keyId)} key={active.keyId} />}
       </div>
@@ -463,7 +499,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           setBusy(false)
         }
       }}>
-        <h2 id={dialogTitle}>新建 API Key</h2>
+        <DialogHeading id={dialogTitle} icon={KeyRound} pending={busy}>新建 API Key</DialogHeading>
         <div className="fields dialog-body">
           <Guidance>凭据长期有效（直至手动撤销）。调用方使用换票账号与密码调用 <code>POST /api/v1/auth/token</code> 获取临时访问票据（Bearer Token），获授主题后自动放行其关联的全部底层数据集。</Guidance>
           <div className="field-grid key-identity">
@@ -519,7 +555,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           setBusy(false)
         }
       }}>
-        <h2 id={editDialogTitle}>编辑 API Key 授权</h2>
+        <DialogHeading id={editDialogTitle} icon={Pencil} pending={busy}>编辑 API Key 授权</DialogHeading>
         <div className="fields dialog-body">
           <Guidance>修改名称或增删授权分析主题立即生效，<strong>不会重置换票密码</strong>，也不会使当前有效票据中断。</Guidance>
           <ErrorNotice error={error} />

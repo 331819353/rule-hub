@@ -1,12 +1,13 @@
-import { Copy, Eye, FolderOpen, RefreshCw } from 'lucide-react'
+import { ClipboardList, UsersRound, Activity, Check, Copy, Eye, FolderOpen, RefreshCw } from 'lucide-react'
 import { useId, useMemo, useRef, useState } from 'react'
 import { APIKeyCalls } from './APIKeys'
 import { admin, collect, formatTime, type Collection, type JsonObject, type Resource, type Source, type SourceTable } from './api'
 import type { ParameterAsset } from './parameterAssetConfig'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, JsonView, Loading, PageHead, SearchInput, Select, Status, TableScroll, useLoad } from './ui'
+import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, JsonView, Loading, PageHead, SearchInput, Select, Status, Tabs, TableScroll, useLoad } from './ui'
 
 type OwnedAssetsSummary = {
   sources: number
+  datasets?: number
   parameters: number
   scenes: number
   rules?: number
@@ -39,14 +40,16 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
   const userAssets = useLoad(async signal => {
     if (!viewingUser) return undefined
     const targetId = viewingUser.userId
-    const [sources, params, scenes, rules, topics] = await Promise.all([
+    const [sources, params, scenes, rules, topics, datasets] = await Promise.all([
       collect<Source>('/catalog/sources', signal).catch(() => [] as Source[]),
       collect<ParameterAsset>('/catalog/parameter-assets', signal).catch(() => [] as ParameterAsset[]),
       collect<Resource>('/catalog/scenes', signal).catch(() => [] as Resource[]),
       collect<Resource>('/catalog/rule-configurations', signal).catch(() => [] as Resource[]),
       collect<Resource>('/catalog/topics', signal).catch(() => [] as Resource[]),
+      collect<{asset:{name:string;code:string;revision:number;owner:string}}>('/catalog/datasets',signal),
     ])
     return {
+      datasets: datasets.filter(e=>e.asset.owner===targetId).map(({asset})=>({name:asset.name+' · v'+asset.revision,code:asset.code})),
       sources: sources.filter(s => s.ownerId === targetId),
       params: params.filter(p => p.ownerId === targetId),
       scenes: scenes.filter(s => s.ownerId === targetId),
@@ -68,9 +71,9 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
     <PageHead title="成员管理" description="查看已接入工作空间的成员账号、角色权限与名下持有的业务资产。" />
     <div className="card-stack">
       <Guidance>
-        <p>成员账号在首次通过海尔 IAM 登录平台时自动同步入库。管理员可在此调整成员角色、启停访问权限，或查看成员名下持有的数据源、参数、分析单元、规则配置与分析主题（可在各资产详情页通过「移交所属人」完成交接）。</p>
+        <p>成员账号在首次通过海尔 IAM 登录平台时自动同步入库。管理员可在此调整成员角色、启停访问权限，或查看成员名下持有的数据源、数据集、参数、分析单元、规则配置与分析主题（可在各资产详情页通过「移交所属人」完成交接）。</p>
       </Guidance>
-      <Card title={`平台成员（${visibleUsers.length}）`} actions={<>
+      <Card icon={UsersRound} title={`平台成员（${visibleUsers.length}）`} actions={<>
         <SearchInput label="搜索成员" placeholder="按姓名、账号或 ID 搜索" value={search} onChange={event => setSearch(event.target.value)} />
         <Select label="角色筛选" value={roleFilter} onChange={event => setRoleFilter(event.target.value as 'all' | 'admin' | 'user')}>
           <option value="all">全部角色</option>
@@ -78,7 +81,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
           <option value="user">普通用户</option>
         </Select>
       </>}>
-        {users.loading && <Loading />}
+        {users.loading && <Loading shape="table" />}
         <ErrorNotice error={users.error} retry={users.reload} />
         {visibleUsers.length ? <TableScroll label="平台成员"><table className="management-list-table">
           <thead><tr><th scope="col">成员</th><th scope="col">角色</th><th scope="col">名下持有资产</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
@@ -89,7 +92,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
             const isSelf = user.userId === userId
             const owned = user.ownedAssets
             const ownedRules = owned ? (owned.rules ?? owned.ruleConfigurations ?? 0) : 0
-            const ownedTotal = owned ? (owned.total ?? (owned.sources + owned.parameters + owned.scenes + ownedRules + owned.topics)) : 0
+            const ownedTotal = owned ? (owned.total ?? (owned.sources + (owned.datasets ?? 0) + owned.parameters + owned.scenes + ownedRules + owned.topics)) : 0
             return <tr key={user.userId}>
               <th scope="row" className="management-description">
                 <div>
@@ -98,13 +101,14 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
                 </div>
                 <small className="subline"><code>{user.userId}</code>{user.subject && user.subject !== user.userId ? ` · ${user.subject}` : ''}</small>
               </th>
-              <td data-label="角色">{roleName(user.role)}</td>
+              <td data-label="角色"><Badge tone={user.role === 'admin' ? 'processing' : 'neutral'}>{roleName(user.role)}</Badge></td>
               <td data-label="名下持有资产" className="management-description">
                 {owned && ownedTotal > 0 ? <>
                   <span>共 <strong>{ownedTotal}</strong> 项</span>
                   <small className="subline">
                     {[
                       owned.sources > 0 && `数据源 ${owned.sources}`,
+                      !!owned.datasets && `数据集修订 ${owned.datasets}`,
                       owned.parameters > 0 && `参数 ${owned.parameters}`,
                       owned.scenes > 0 && `分析单元 ${owned.scenes}`,
                       ownedRules > 0 && `规则 ${ownedRules}`,
@@ -116,7 +120,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
               <td data-label="状态"><Status status={user.status} /></td>
               <td className="row-actions"><div className="actions management-table-actions">
                 <Button className="compact-button" aria-haspopup="dialog" onClick={() => { setViewingUser(user); assetsDialog.current?.showModal() }}>
-                  <FolderOpen size={14} aria-hidden="true" />查看资产
+                  <FolderOpen size={16} aria-hidden="true" />查看资产
                 </Button>
                 {!isSelf && <>
                   <ConfirmAction compact title={'设为' + roleName(changeRole)} description={user.userId} confirmLabel="确认" pendingLabel="正在提交…"
@@ -124,7 +128,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
                       await admin(path + '/role', { method: 'POST', csrf, body: { role: changeRole } })
                       users.reload()
                     }}>设为{roleName(changeRole)}</ConfirmAction>
-                  <ConfirmAction compact title={changeStatus + '账号'} description={user.userId} confirmLabel={'确认' + changeStatus} pendingLabel="正在提交…"
+                  <ConfirmAction compact danger={user.status === 'active'} title={changeStatus + '账号'} description={user.userId} confirmLabel={'确认' + changeStatus} pendingLabel="正在提交…"
                     action={async () => {
                       await admin(path + (user.status === 'active' ? '/disable' : '/enable'), { method: 'POST', csrf })
                       users.reload()
@@ -138,13 +142,14 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
     </div>
 
     <dialog ref={assetsDialog} className="dialog dialog-panes" aria-labelledby={assetsTitleId} onClose={() => setViewingUser(undefined)}>
-      <h2 id={assetsTitleId}>{viewingUser ? `${viewingUser.displayName || viewingUser.userId} · 名下资产清单` : '名下资产清单'}</h2>
+      <DialogHeading id={assetsTitleId} icon={FolderOpen}>{viewingUser ? `${viewingUser.displayName || viewingUser.userId} · 名下资产清单` : '名下资产清单'}</DialogHeading>
       <div className="fields dialog-body">
         {userAssets.loading && <Loading label="正在盘点该成员持有的资产" />}
         <ErrorNotice error={userAssets.error} retry={userAssets.reload} />
         {userAssets.data && (() => {
           const groups: [string, { name: string; code: string }[]][] = [
             ['数据源与接口', userAssets.data.sources.map(s => ({ name: s.name || s.sourceId, code: s.sourceId }))],
+            ['数据集修订', userAssets.data.datasets],
             ['统一参数', userAssets.data.params.map(p => ({ name: p.name, code: p.code }))],
             ['分析单元', userAssets.data.scenes.map(s => ({ name: s.name || s.code, code: s.code }))],
             ['规则配置', userAssets.data.rules.map(r => ({ name: r.name || r.code, code: r.code }))],
@@ -168,7 +173,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
 }
 
 export function OwnerTransfer({ base, kind, code, ownerId, csrf, disabled, compact, onTransfer }: {
-  base: string; kind: 'scenes' | 'rule-configurations' | 'topics' | 'sources' | 'parameter-assets'; code: string; ownerId?: string
+  base: string; kind: 'scenes' | 'rule-configurations' | 'topics' | 'sources' | 'datasets' | 'parameter-assets'; code: string; ownerId?: string
   csrf: string; disabled?: boolean; compact?: boolean; onTransfer: (ownerId: string) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -204,10 +209,10 @@ export function OwnerTransfer({ base, kind, code, ownerId, csrf, disabled, compa
           setBusy(false)
         }
       }}>
-        <h2 id={title}>移交所属人</h2>
+        <DialogHeading id={title} pending={busy}>移交所属人</DialogHeading>
         <div className="fields dialog-body">
           <Guidance>当前所属人 <code>{ownerId || '—'}</code></Guidance>
-          {users.loading && <Loading />}
+          {users.loading && <Loading shape="table" />}
           <ErrorNotice error={error ?? users.error} retry={users.error ? users.reload : undefined} />
           <Select label="新所属人" required value={target} disabled={busy} onChange={event => setTarget(event.target.value)}>
             <option value="">选择账号</option>
@@ -284,12 +289,12 @@ function formatAuditAction(action: string): string {
   if (auditActionMap[action]) return auditActionMap[action]
   const [domain, verb] = action.split('.')
   const domainNames: Record<string, string> = {
-    source: '数据源', parameter_asset: '统一参数', result_table: '数据集',
+    dataset: '数据集', datasets:'数据集', operator:'算子', flow:'加工流程', source: '数据源', parameter_asset: '统一参数', result_table: '数据集',
     scene: '分析单元', ruleConfiguration: '规则配置', topic: '分析主题',
     conclusionService: '结论接口', apiKey: 'API Key', user: '成员账号', owner: '资产归属',
   }
   const verbNames: Record<string, string> = {
-    create: '创建', save: '保存草稿', update: '更新', delete: '删除',
+    transfer:'移交', test:'试算', deleteDraft:'删除草稿', create: '创建', save: '保存草稿', update: '更新', delete: '删除',
     publish: '发布版本', switch: '切换版本', restore: '恢复草稿', retire: '下线版本',
     enable: '启用', disable: '停用', revoke: '撤销', share: '管理分享链接',
   }
@@ -303,11 +308,11 @@ export function ActivityLogs() {
   const [mode, setMode] = useState<'call' | 'audit'>('call')
   return <>
     <PageHead title="操作日志" description="查看外部 API Key 调用统计与平台全量配置变更审计记录。" />
-    <div className="route-tabs" role="group" aria-label="日志类型">
+    <Tabs active={mode} buttons label="日志类型">
       <button type="button" aria-pressed={mode === 'call'} onClick={() => setMode('call')}>调用日志</button>
       <button type="button" aria-pressed={mode === 'audit'} onClick={() => setMode('audit')}>审计日志</button>
-    </div>
-    {mode === 'call' ? <Card title="调用记录"><APIKeyCalls basePath="/api-keys" showKey /></Card> : <AuditLogs />}
+    </Tabs>
+    {mode === 'call' ? <Card icon={Activity} title="调用记录"><APIKeyCalls basePath="/api-keys" showKey /></Card> : <AuditLogs />}
   </>
 }
 
@@ -317,6 +322,7 @@ function AuditLogs() {
   const [input, setInput] = useState('')
   const [category, setCategory] = useState('')
   const [applied, setApplied] = useState({ q: '', category: '' })
+  const [refreshing, setRefreshing] = useState(false)
   const [visibleLimit, setVisibleLimit] = useState(AUDIT_PAGE_SIZE)
   const [selectedRow, setSelectedRow] = useState<AuditLog>()
   const [copiedId, setCopiedId] = useState('')
@@ -334,13 +340,14 @@ function AuditLogs() {
   const shownItems = allItems.slice(0, visibleLimit)
   const hasMore = shownItems.length < allItems.length
 
-  function applyFilter(next = { q: input.trim(), category }) {
+  function applyFilter(next = { q: input.trim(), category }, refresh = false) {
+    setRefreshing(refresh)
     setVisibleLimit(AUDIT_PAGE_SIZE)
     if (JSON.stringify(next) === JSON.stringify(applied)) result.reload()
     else setApplied(next)
   }
 
-  return <Card title={`审计记录${result.data ? `（已显示 ${shownItems.length} / 共 ${totalCount} 条）` : ''}`}>
+  return <Card icon={ClipboardList} title={`审计记录${result.data ? `（已显示 ${shownItems.length} / 共 ${totalCount} 条）` : ''}`}>
     <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applyFilter() }}>
       <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、操作者、操作或对象编码" value={input} onChange={event => setInput(event.target.value)} />
       <Select label="操作分类" value={category} onChange={event => {
@@ -359,12 +366,12 @@ function AuditLogs() {
         <option value="owner.">资产移交</option>
       </Select>
       <div className="actions">
-        <Button type="submit">筛选</Button>
-        <Button onClick={() => applyFilter(applied)}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
+        <Button primary type="submit" disabled={result.loading} busy={result.loading && !refreshing}>筛选</Button>
+        <Button disabled={result.loading} busy={result.loading && refreshing} onClick={() => applyFilter(applied, true)}><RefreshCw size={16} aria-hidden="true" />刷新</Button>
       </div>
     </form>
     <ErrorNotice error={result.error} retry={result.reload} />
-    {result.loading && <Loading />}
+    {result.loading && <Loading shape="table" />}
     {shownItems.length > 0 ? <>
       <TableScroll label="日志记录"><table>
         <thead><tr><th scope="col">时间</th><th scope="col">操作</th><th scope="col">操作者</th><th scope="col">对象</th><th scope="col">请求 ID</th><th scope="col">详情</th></tr></thead>
@@ -376,9 +383,9 @@ function AuditLogs() {
           </td>
           <td className="management-description">{row.actor === 'primary' ? '本地管理员 (primary)' : row.actor === 'secondary' ? '本地协作成员 (secondary)' : row.actor}</td>
           <td className="management-description">{row.object ? <code>{row.object}</code> : '—'}</td>
-          <td className="management-description"><code style={{ whiteSpace: 'nowrap' }}>{row.requestId}</code></td>
+          <td className="management-description"><code className="request-id">{row.requestId}</code></td>
           <td><Button className="compact-button" onClick={() => { setSelectedRow(row); setCopiedId(''); detailDialog.current?.showModal() }}>
-            <Eye size={14} aria-hidden="true" />查看
+            <Eye size={16} aria-hidden="true" />查看
           </Button></td>
         </tr>)}</tbody>
       </table></TableScroll>
@@ -390,13 +397,13 @@ function AuditLogs() {
     </> : result.data && <Empty>没有匹配的审计记录。</Empty>}
 
     <dialog ref={detailDialog} className="dialog dialog-panes" aria-labelledby={detailTitleId} onClose={() => setSelectedRow(undefined)}>
-      <h2 id={detailTitleId}>审计日志详情</h2>
+      <DialogHeading id={detailTitleId} icon={Eye}>审计日志详情</DialogHeading>
       {selectedRow && <div className="fields dialog-body">
         <InfoPairs rows={[
-          ['请求 ID', <span className="actions"><code style={{ whiteSpace: 'nowrap' }}>{selectedRow.requestId}</code>
+          ['请求 ID', <span className="actions"><code className="request-id">{selectedRow.requestId}</code>
             <Button className="compact-button" onClick={async () => {
               try { await navigator.clipboard.writeText(selectedRow.requestId); setCopiedId(selectedRow.requestId) } catch { /* ignore */ }
-            }}><Copy size={13} aria-hidden="true" />{copiedId === selectedRow.requestId ? '已复制' : '复制'}</Button></span>],
+            }}>{copiedId === selectedRow.requestId ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}{copiedId === selectedRow.requestId ? '已复制' : '复制'}</Button></span>],
           ['记录时间', formatTime(selectedRow.at)],
           ['操作类型', <>{formatAuditAction(selectedRow.action)}（<code>{selectedRow.action}</code>）</>],
           ['操作者', <code>{selectedRow.actor}</code>],

@@ -1,6 +1,9 @@
+import { ClipboardCheck } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { admin, type JsonObject } from './api'
 import { Button, ErrorNotice } from './ui'
+import { BindingReport, type ChainBinding } from './ChainParameters'
+import { OperatorReview, type OperatorPlan } from './OperatorReview'
 
 /** 只接收服务端解析的业务说明。规则按稳定编号追踪，界面统一显示业务名称。 */
 export type RuleReview = {
@@ -43,7 +46,7 @@ export function RuleScopeReview({ review, confirmed, disabled, onConfirm, path, 
   return <section className="rule-scope-review" aria-label="核对规则口径">
     <header>
       <div>
-        <h3>核对规则口径</h3>
+        <h3><ClipboardCheck size={20} aria-hidden />核对规则口径</h3>
         <p>分析单元 v{review.unitVersion} · {datasets.length} 个数据集 · {review.rules.length} 条启用规则</p>
       </div>
       <span>{review.source === 'optimized' ? '采用润色后的规则' : '采用原始规则'}</span>
@@ -84,8 +87,10 @@ type ReviewRequest = {
   review: RuleReview; path: string; draftRevision: number; csrf: string; config?: JsonObject
   onVerified: (digest?: string) => void
 }
-type Candidate = { parameters?: Record<string, { name: string; type: string; shape?: string; required?: boolean }>; candidateDigest: string; summary: string; checks: string[]; roles: number }
+type Candidate = { operators?: OperatorPlan | null; parameters?: Record<string, { name: string; type: string; shape?: string; required?: boolean; min?: number; max?: number }>; candidateDigest: string; summary: string; checks: string[]; roles: number }
 type Trial = {
+  bindings?: ChainBinding[]
+  operators?: { reads: number; pages: number; batches: number; rows: number; groups: number; sqlBlocks: number; millis: number } | null
   verifiedDigest: string
   rows: { name: string; period?: string; values: string[]; rate: string; notice: string; tone: string }[]
 }
@@ -99,18 +104,20 @@ function RuleTrial({ review, path, draftRevision, csrf, disabled, config, onVeri
   const overseas = review.pilot === 'overseas'
   const [scope, setScope] = useState(stores ? '华东' : overseas ? 'OVS0102' : 'BU01')
   const [candidate, setCandidate] = useState<Candidate>()
+  const [active, setActive] = useState(0)
+  const [editing, setEditing] = useState<number>()
   const [params, setParams] = useState<Record<string, string>>({})
   const [approved, setApproved] = useState(false)
   const [result, setResult] = useState<Trial>()
+  const [history, setHistory] = useState<{ plan: Candidate; trial?: Trial; params: typeof params }[]>([])
+  const previous = history.at(-1)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
   const request = useRef<AbortController | null>(null)
   useEffect(() => () => request.current?.abort(), [])
 
-  /** 修改参数或重新编制时，清空前一份试算及其确认。 */
-  function reset() {
-    setParams({})
-    setCandidate(undefined)
+  /** 修改和撤销均不复用已验证摘要，保留的试算只供人对照。 */
+  function clearApproval() {
     setApproved(false)
     setError(undefined)
     setResult(undefined)
@@ -118,31 +125,69 @@ function RuleTrial({ review, path, draftRevision, csrf, disabled, config, onVeri
     onConfirm(false)
   }
 
+  /** 重新编制时丢弃本次会话的所有分支和参数。 */
+  function reset() {
+    setParams({})
+    setCandidate(undefined)
+    setEditing(undefined)
+    setActive(0)
+    setHistory([])
+    clearApproval()
+  }
+
+  /** 退回上一份服务端封存的候选，下一次试算仍须复核授权和依赖。 */
+  function undo() {
+    if (!previous || request.current) return
+    void submit('adjust')
+  }
+
   /** 只把候选摘要交回服务端，不传 SQL 和计算结果。关闭弹窗后忽略晚到的响应。 */
-  async function submit(step: 'compile' | 'verify') {
-    if (request.current || (step === 'verify' && (!approved || !candidate))) return
+  async function submit(step: 'compile' | 'verify' | 'adjust' | 'register' | 'retire', edit?: JsonObject) {
+    if (request.current || (step === 'verify' && (!approved || !candidate || editing !== undefined))) return
     const controller = new AbortController()
     request.current = controller
     setBusy(step)
     if (step === 'compile') reset()
+    if (step === 'adjust' || step === 'register' || step === 'retire') clearApproval()
     setError(undefined)
     try {
-      const trialParams = Object.fromEntries(Object.entries(params).filter(([, v]) => v.trim()).map(([k, v]) => {
+      const trialParams = Object.fromEntries(Object.entries(params).filter(([k, v]) => candidate?.parameters?.[k] && v.trim()).map(([k, v]) => {
         const spec = candidate?.parameters?.[k]
-        const convert = (x: string) => spec?.type === 'integer' || spec?.type === 'decimal' ? Number(x) : spec?.type === 'boolean' ? x === 'true' : x
+        // 十进制保留原始精度。错误的布尔和整数输入不能悄悄变成 false 或 null。
+        const convert = (x: string) => {
+          if (spec?.type === 'integer' && /^-?\d+$/.test(x) && Number.isSafeInteger(Number(x))) return Number(x)
+          if (spec?.type === 'boolean' && ['true','false'].includes(x)) return x === 'true'
+          return x
+        }
+        if (spec?.shape === 'range') return [k, JSON.parse(v)]
         return [k, spec?.shape === 'list' ? v.split(/[,，]/).map(x => convert(x.trim())) : convert(v.trim())]
       }))
       const body = { draftRevision, ruleReviewDigest: review.digest, config,
-        ...(review.pilot ? { period, scope } : {}), ...(step === 'verify' ? { candidateDigest: candidate?.candidateDigest, params: trialParams } : {}) }
+        ...(step === 'register' ? { candidateDigest: candidate?.candidateDigest, verifiedDigest: result?.verifiedDigest } : {}),
+        ...(step === 'retire' ? { candidateDigest: candidate?.candidateDigest, retire: edit } : {}),
+        ...(review.pilot ? { period, scope } : {}), ...(step === 'verify' ? { candidateDigest: candidate?.candidateDigest, params: trialParams } : {}),
+        ...(step === 'adjust' ? { candidateDigest: candidate?.candidateDigest, ...(edit ? { edit } : { undo: true }) } : {}) }
       const options = { method: 'POST', csrf, signal: controller.signal, body }
-      if (step === 'compile') {
-        const plan = await admin<Candidate>(path + '/rule-compile', options)
-        if (!controller.signal.aborted) setCandidate(plan)
+      if (step !== 'verify') {
+        const plan = await admin<Candidate>(path + '/rule-' + step, options)
+        if (!controller.signal.aborted) {
+          if (step === 'adjust' && candidate) {
+            setActive(edit?.fork ? (plan.operators?.metrics.length ?? 1) - 1 : Number(edit?.metric ?? 0))
+            if (previous && !edit) {
+              setHistory(history.slice(0, -1))
+              setParams(previous.params)
+            } else {
+              setHistory([...history, { plan: candidate, trial: result, params }])
+            }
+          }
+          setEditing(undefined)
+          setCandidate(plan)
+        }
       } else {
         const trial = await admin<Trial>(path + '/rule-verify', options)
         if (!controller.signal.aborted) {
           setResult(trial)
-          onVerified(trial.verifiedDigest)
+          if (!candidate?.operators?.draft) onVerified(trial.verifiedDigest)
         }
       }
     } catch (problem) {
@@ -165,25 +210,40 @@ function RuleTrial({ review, path, draftRevision, csrf, disabled, config, onVeri
           {stores ? ['华东', '华南', '华北'].map(region => <option key={region}>{region}</option>) : overseas ? ['OVS0102','OVS0103','OVS0105','OVS0107'].map(parent => <option key={parent}>{parent}</option>) : <option value="BU01">智家国内</option>}
         </select></label>
       </>}
-      <Button disabled={!!busy || disabled} onClick={() => void submit('compile')}>{busy === 'compile' ? '正在独立编制…' : candidate ? '重新编制' : '编制计算方案'}</Button>
+      <Button disabled={!!busy || disabled || editing !== undefined} busy={busy === 'compile'} onClick={() => void submit('compile')}>{busy === 'compile' ? '正在独立编制…' : candidate ? '重新编制' : '编制计算方案'}</Button>
     </div>
     {candidate && <>
       <article><p>{candidate.summary}</p><ul>{candidate.checks.map((check, index) => <li key={index}>{check}</li>)}</ul></article>
+      {candidate.operators && <OperatorReview key={candidate.candidateDigest} plan={candidate.operators} disabled={!!busy || disabled} active={active}
+        editing={editing} error={error} onEditing={index => { clearApproval(); setEditing(index) }}
+        onRetire={ref => void submit('retire', ref)}
+        onApply={edit => void submit('adjust', edit)} onUndo={previous ? undo : undefined} />}
+      {busy === 'adjust' && <small aria-live="polite">正在生成并校验算子链…</small>}
+      {previous && <details className="operator-before">
+        <summary>对照上次口径{previous.trial ? '与试算' : ''}</summary>
+        <ul>{previous.plan.checks.map((check, i) => <li key={i}>{check}</li>)}</ul>
+        {previous.trial && <>
+          <p>上次 {previous.trial.rows.length} 项{result && ' · 本次 ' + result.rows.length + ' 项'}。两次独立取数，来源数据可能变化。</p>
+          <ul>{previous.trial.rows.map((row, i) => <li key={i}>{row.values.join(' · ')} {row.name} {row.period} · {row.rate} {row.notice}</li>)}</ul>
+        </>}
+      </details>}
       {Object.entries(candidate.parameters ?? {}).map(([key, p]) => <label key={key} className="review-filter">
-        试算参数 · {p.name}{p.required ? '（必填）' : ''}
-        <input type={p.type === 'date' && p.shape !== 'list' ? 'date' : 'text'} disabled={!!busy || disabled || approved}
-          placeholder={p.shape === 'list' ? '多个值以逗号分隔' : p.type === 'boolean' ? 'true 或 false' : '留空采用默认设置'}
+        试算参数 · {p.name}{p.required ? '（必填）' : ''}{p.min !== undefined && p.max !== undefined && ' · '+p.min+' 至 '+p.max}
+        <input type={p.type === 'date' && !p.shape ? 'date' : 'text'} disabled={!!busy || disabled || approved}
+          placeholder={p.shape === 'range' ? '{"min":"1","max":"10"}' : p.shape === 'list' ? '多个值以逗号分隔' : p.type === 'boolean' ? 'true 或 false' : '留空采用默认设置'}
           value={params[key] ?? ''} onChange={e => setParams({ ...params, [key]: e.target.value })} />
       </label>)}
-      <label className="review-confirm"><input type="checkbox" checked={approved} disabled={disabled || !!busy}
+      <label className="review-confirm"><input type="checkbox" checked={approved} disabled={disabled || !!busy || editing !== undefined}
         onChange={e => { setApproved(e.target.checked); onConfirm(false); onVerified(undefined); setResult(undefined) }} />
         我已核对计算方式和例外条件，同意试算</label>
       {approved && <h4>第二步 · 核对试算结果</h4>}
-      {approved && !result && <Button disabled={!!busy || disabled} onClick={() => void submit('verify')}>{busy ? '正在核对…' : '试算并核对'}</Button>}
+      {approved && !result && <Button disabled={!!busy || disabled} busy={busy === 'verify'} onClick={() => void submit('verify')}>{busy ? '正在核对…' : '试算并核对'}</Button>}
     </>}
-    <ErrorNotice error={error} />
+    {editing === undefined && <ErrorNotice error={error} />}
     {result && <div className="trial-results">
       <strong role="status">{result.rows.length} 项结果核对一致 · {stores ? '门店明细' : review.pilot ? '预算月报' : '指标试算'}</strong>
+      <BindingReport bindings={result.bindings}/>
+      {result.operators && <p className="operator-stats">扫描 {result.operators.reads} 个数据集{result.operators.pages > 0 && ' · 接口 ' + result.operators.pages + ' 页'} · {result.operators.batches} 批 {result.operators.rows} 行 · {result.operators.groups} 组 · 比对 {result.operators.sqlBlocks} 条 SQL · {result.operators.millis} ms</p>}
       {result.rows.map((row, index) => <div key={index} data-tone={row.tone}>
         <strong>{row.name} {row.period}</strong>
         <b>{review.pilot ? '完成率 ' : ''}{row.rate}</b>
@@ -191,8 +251,12 @@ function RuleTrial({ review, path, draftRevision, csrf, disabled, config, onVeri
         {row.notice && <strong>{row.notice}</strong>}
       </div>)}
     </div>}
+    {result && candidate?.operators?.draft && <div className="operator-draft">
+      <p>试算已通过。注册后可在本账号的同单位指标上复用，当前规则需按发布版本重新试算。</p>
+      <Button primary type="button" disabled={!!busy || disabled} busy={busy === 'register'} onClick={() => void submit('register')}>注册并发布算子「{candidate.operators.draft.name}」</Button>
+    </div>}
     <label className="review-confirm">
-      <input type="checkbox" checked={confirmed} disabled={disabled || !!busy || !result} onChange={event => onConfirm(event.target.checked)} />
+      <input type="checkbox" checked={confirmed} disabled={disabled || !!busy || !result || !!candidate?.operators?.draft} onChange={event => onConfirm(event.target.checked)} />
       我已核对全部 {review.rules.length} 条规则、适用范围和试算结果，确认按以上内容发布
     </label>
   </section>

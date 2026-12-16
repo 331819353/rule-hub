@@ -1,0 +1,160 @@
+.hub-stack, .hub-grid, .hub-filter { display: grid; align-items: stretch; gap: 16px; min-width: 0; grid-template-columns: minmax(0,1fr); }
+.hub-fieldset { margin: 0; border: 0; padding: 0; width: 100%; }
+.hub-grid { grid-template-columns: repeat(auto-fit,minmax(min(100%,255px),1fr)); }
+.hub-line, .hub-chain { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; min-width: 0; }
+.hub-line > :not(button, .button, .order-buttons, a, span) { flex: 1 1 202px; min-width: 0; }
+.hub-line :is(input, select), .hub-line > .button, .hub-cell { min-height: 40px; }
+.hub-line input, .hub-line select, .hub-grid input, .hub-grid select { max-width: 100%; }
+.hub-cell { min-width: 110px; width: 100%; padding: 6px 10px; border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: var(--radius-control); }
+.hub-stack textarea, .hub-cell { font: inherit; }
+.hub-filter .hub-filter { border-inline-start: 3px solid var(--accent-line); padding-inline-start: clamp(6px,1vw,16px); }
+.hub-tile, .hub-chain button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 9px;
+  min-width: 0; padding: 18px; border: 1px solid var(--line); text-align: start; color: var(--text);
+  background: var(--surface); border-radius: var(--radius-group); font: inherit; overflow-wrap: anywhere;
+}
+.hub-tile p { margin: 0; }
+.hub-tile > span, .hub-tile small { color: var(--muted); }
+.hub-tile > .button, .hub-tile > .hub-code { margin-top: auto; }
+.hub-tile > .hub-code + .button { margin-top: 2px; }
+.hub-chain button { cursor: grab; max-width: 100%; align-items: center; flex-direction: row; padding: 9px 12px; }
+.hub-chain b { border-radius: 50%; padding: 2px 7px; background: var(--surface-subtle); color: var(--accent-ink); }
+button.hub-tile { cursor: pointer; }
+.hub-tile[aria-pressed=true], .hub-chain [aria-pressed=true], button.hub-tile:hover, .hub-chain button:hover {
+  color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-soft);
+}
+.hub-code { display: block; margin: 0; padding: 10px 12px; width: 100%; max-width: 100%; white-space: pre-wrap;
+  overflow-wrap: anywhere; color: var(--accent-ink); border-radius: var(--radius-control); background: var(--surface-subtle); }
+td .hub-code { min-width: 180px; max-width: 410px; }
+.hub-library { max-height: min(68dvh,700px); overflow: auto; padding: 4px; }
+.hub-products { margin-block: 16px; }
+.hub-products .actions { gap: 6px; }
+.hub-products article { border-inline-start: 3px solid var(--accent-line); padding-inline-start: 12px; min-width: 0; overflow-wrap: anywhere; }
+.hub-products article p { white-space: pre-wrap; margin: 6px 0; }
+.hub-products small { color: var(--muted); }
+@media (max-width: 800px) {
+  .hub-line > :not(button, .button, .order-buttons, a, span) { flex-basis: 100%; }
+  .hub-tile { padding: 14px; }
+}
+/* 搜索、阶段选择与列表操作按控制框底部对齐，避免带标签的下拉框将搜索框挤到半行位置。 */
+.card:has(.hub-grid,.hub-stack,.hub-filter) > .card-heading > .actions { align-items: flex-end; }
+.hub-library .hub-tile[draggable=true] { cursor: grab; }
+.hub-chain { scroll-margin-top: 90px; }
+.hub-stack .hub-line > .order-buttons { min-height: 40px; align-items: center; }
+
+/* 宽屏将清单固定在节点附近，拖动时无需跨过预览与试算表格。窄屏保留按钮插入。 */
+.hub-fieldset:has(.hub-composer) { container: studio / inline-size; }
+.hub-chain button[data-target] { outline: 2px solid var(--accent-hover); outline-offset: 3px; }
+.hub-chain button code { min-width: 0; overflow-wrap: anywhere; }
+.hub-library .hub-tile { user-select: none; }
+@container studio (min-width: 880px) {
+  .hub-composer { grid-template-columns: minmax(0, 1fr) clamp(316px, 32%, 414px); align-items: start; }
+  .hub-composer > .card:has(.hub-library) { position: sticky; top: 80px; }
+  .hub-composer .hub-library { max-height: max(230px, calc(100dvh - 338px)); grid-template-columns: minmax(0, 1fr); }
+  .hub-composer .hub-library .hub-tile { padding: 14px; }
+  .hub-composer .hub-library .hub-tile .button { width: 100%; }
+}
+
+/* 按算子阶段使用一致的标记；同排调用示例和插入操作对齐，后续行独立计算高度。 */
+.operator-grid { grid-template-columns: repeat(auto-fit,minmax(min(100%,286px),1fr)); }
+.hub-tile, .hub-chain button {
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background-color var(--motion-fast), scale var(--motion-fast);
+}
+.operator-grid .hub-tile { gap: 10px; }
+@supports (grid-template-rows: subgrid) {
+  .operator-grid > .hub-tile { display: grid; grid-template-rows: subgrid; grid-row: span 5; align-items: start; }
+  .operator-grid.hub-library > .hub-tile { grid-row: span 6; }
+  .operator-grid .hub-code { align-self: stretch; }
+}
+.operator-name { align-self: center; }
+.operator-name strong { flex: 1 1 6rem; color: var(--heading); font-size: var(--font-subheading); }
+.stage-icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius-icon); }
+.operator-name :is(.badge,.stage-icon) { color: var(--stage-ink,var(--accent-ink)); background: var(--stage-bg,var(--accent-soft)); }
+.hub-tile:is([data-stage=aggregate],[data-stage=relation]) { --stage-bg: var(--processing-bg); --stage-ink: var(--processing-text); }
+.hub-tile:is([data-stage=result],[data-stage=source]) { --stage-bg: var(--success-bg); --stage-ink: var(--success-text); }
+.hub-tile:is([data-stage=scale],[data-stage=formula]) { --stage-bg: var(--warning-bg); --stage-ink: var(--warning-text); }
+.hub-tile p { color: var(--secondary); }
+.hub-tile p b { color: var(--heading); }
+.hub-code { font-family: var(--font-mono, monospace); line-height: 1.6; }
+.hub-library .hub-tile:is(:hover,:focus-within), .hub-chain button:is(:hover,:focus-visible), button.hub-tile:hover {
+  border-color: var(--accent-line); box-shadow: var(--shadow-sm);
+}
+.hub-chain button:active, .hub-library .hub-tile:active { cursor: grabbing; }
+.hub-chain button[aria-pressed=true] b { background: var(--accent); color: var(--on-strong); }
+.hub-chain button > svg { color: var(--muted); flex: none; }
+.hub-chain button b { min-inline-size: 24px; text-align: center; }
+/* 整个节点作为唯一拖放目标，防止跨图标、序号和表达式时重复触发 dragleave。 */
+.hub-chain button { user-select: none; transition-property: background-color, border-color, box-shadow; }
+.hub-chain button > * { pointer-events: none; }
+.hub-chain button:active { border-color: var(--accent); box-shadow: var(--focus-ring); }
+button.hub-tile:active { scale: .98; }
+.hub-fieldset .studio-inputs { grid-template-columns: repeat(auto-fit,minmax(min(100%,215px),1fr)); align-items: end; }
+@container studio (min-width: 740px) and (max-width: 1420px) {
+  .hub-fieldset .studio-inputs { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+.studio-submit { border-top: 1px solid var(--line); padding-block-start: var(--gap); }
+.studio-drafts > .card-heading > .actions > a:not(.button) { color: var(--on-strong); background: var(--accent); border-color: transparent; box-shadow: var(--shadow-brand); }
+.studio-drafts > .card-heading > .actions > a:not(.button):hover { background: var(--accent-hover); }
+.version-comparison { margin-bottom: var(--gap); }
+.version-comparison article { border-color: var(--accent-line); }
+.version-comparison article + article { border-color: var(--violet); }
+tr[aria-selected=true] > td { background: var(--info-bg); }
+.service-list td:first-child, .versions-index td:first-child { font-weight: var(--weight-medium); }
+.service-list .actions { flex-wrap: nowrap; }
+.service-list .actions > * { white-space: nowrap; }
+
+/* 选择方式、血缘和修订均保留完整路径。长字段表只在自身区域滚动。 */
+.dataset-methods strong { display: flex; align-items: center; width: 100%; gap: var(--space-2); }
+.dataset-methods svg { flex: none; color: var(--accent); }
+.dataset-methods strong svg:last-child { margin-left: auto; visibility: hidden; }
+.dataset-methods [aria-pressed=true] strong svg:last-child { visibility: visible; }
+.dataset-methods button[aria-pressed=true] { border-color: var(--accent); }
+.dataset-methods button > span { padding-inline-start: 28px; }
+.card:has(> .dataset-definition), .dataset-columns { container: dataset / inline-size; }
+.dataset-definition { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); margin: 0; gap: var(--gap); }
+.dataset-definition div { min-width: 0; overflow-wrap: anywhere; }
+.dataset-definition div:last-child { grid-column: 1 / -1; }
+.dataset-definition dt { color: var(--muted); font-size: var(--font-caption); }
+.dataset-definition dd { margin: var(--space-1) 0 0; color: var(--heading); font-weight: var(--weight-medium); }
+.dataset-definition code { color: var(--accent-ink); }
+.dataset-columns .table-scroll { max-height: 65dvh; }
+.dataset-columns td:nth-child(3) { min-width: 160px; width: 24%; }
+.dataset-columns td:nth-child(4) { min-width: 112px; width: 15%; }
+.dataset-columns td:last-child { min-width: 264px; width: 42%; }
+.dataset-columns .hub-cell { min-width: 0; }
+.dataset-confirm { margin-block-start: var(--gap); cursor: pointer; }
+.dataset-confirm:has(:checked) { color: var(--success-text); }
+.dataset-trial-row { gap: var(--gap); }
+.dataset-trial-row .button, .dataset-trial-row :is(input,select) { height: var(--control-height); }
+.dataset-trial > section + section { padding-block-start: var(--gap); border-block-start: 1px solid var(--divider); }
+.dataset-trial details > .hub-grid { margin-block-start: var(--gap); }
+.dataset-group-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--gap); }
+.dataset-group-heading p { margin-block: var(--space-1) 0; color: var(--muted); }
+.dataset-sample-empty { margin: 0; text-align: center; padding: var(--space-6); color: var(--secondary); background: var(--surface-subtle); border-radius: var(--radius-control); }
+/* 窄容器中让每个字段的建议和勾选框在一屏内可见，保留原表头供读屏软件读取。 */
+@container dataset (max-width: 780px) {
+  .dataset-definition { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .dataset-columns :is(table,tbody) { display: block; }
+  .dataset-columns thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .dataset-columns tbody tr {
+    display: grid; grid-template-columns: auto minmax(0,1fr) minmax(0,.65fr); align-items: center;
+    gap: var(--space-3); padding: var(--gap); border-block-end: 1px solid var(--line);
+  }
+  .dataset-columns tbody tr[aria-selected=true] { background: var(--info-bg); }
+  .dataset-columns tbody tr td:nth-child(n) { width: auto; min-width: 0; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; background: transparent; }
+  .dataset-columns td:nth-child(2) { grid-column: 2 / -1; font-weight: var(--weight-medium); }
+  .dataset-columns td:nth-child(3) { grid-column: 1 / 3; }
+  .dataset-columns td:last-child { grid-column: 1 / -1; }
+  .dataset-columns td[data-label]::before { display: block; content: attr(data-label); color: var(--secondary); font-size: var(--font-caption); margin-bottom: var(--space-1); }
+}
+@container dataset (max-width: 400px) {
+  .dataset-definition { grid-template-columns: minmax(0,1fr); }
+}
+.lineage { color: var(--secondary); overflow-wrap: anywhere; padding: var(--gap); background: var(--surface-subtle); border-radius: var(--radius-group); }
+.lineage b, .revision-links a { display: inline-flex; padding: 6px 10px; border-radius: var(--radius-icon); background: var(--accent-soft); color: var(--accent-ink); }
+.lineage svg { color: var(--muted); }
+.revision-links a[aria-current=page] { background: var(--accent); color: var(--on-strong); }
+.filter-mode { align-items: flex-end; }
+.filter-mode > .field { flex: 1 1 220px; }
+.dataset-submit { justify-content: end; }
+.dataset-submit a { padding: var(--space-2); }

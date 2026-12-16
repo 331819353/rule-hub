@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { Database, Plus } from 'lucide-react'
 import { admin, collect, formatTime, objectValue, recordPath, type Source, type SourceTable } from './api'
 import { Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { PagingFields, type PagingDraft } from './PagingFields'
+import { inspectAPIRequest } from './apiSourceDraft'
 import { FieldChoices } from './WorkspaceAdmin'
 
 type Relation = { schema: string; table: string }
@@ -96,7 +98,7 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
   const [target, setTarget] = useState<Relation>()
   const detailsPath = catalogPath + '&' + new URLSearchParams({ schema: target?.schema || '', table: target?.table || '' })
   const details = useLoad(signal => target ? admin<Description>(detailsPath, { signal }) : Promise.resolve(undefined), detailsPath)
-  const [endpoint, setEndpoint] = useState({ path: '', recordsPath: '', nextCursorPath: '', cursorParameter: '' })
+  const [endpoint, setEndpoint] = useState<PagingDraft & {path:string;recordsPath:string}>({ path: '', recordsPath: '', nextCursorPath: '', cursorParameter: '' })
   const [apiFields, setAPIFields] = useState(exampleAPIFields)
   const [apiSort, setAPISort] = useState('id')
   const apiColumns = api ? parseAPIFields(apiFields) : undefined
@@ -113,9 +115,10 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
   const requiredColumns = [...(detail?.sortKeyColumnNames ?? []), ...(range === 'organization' && organizationColumn ? [organizationColumn] : [])]
   const allowedColumns = new Set([...(selected ?? detail?.columns.map(column => column.columnName) ?? []), ...requiredColumns])
   const orgs = organizations.split(/[,，]/).map(org => org.trim()).filter(Boolean)
+  const paging = inspectAPIRequest(selectedSource?.baseUrl ?? '', {...endpoint, resultPath:endpoint.path, testPath:''})
   const apiValid = !!apiColumns && apiSortKey.length > 0 && new Set(apiSortKey).size === apiSortKey.length &&
     apiSortKey.every(key => apiColumns.some(column => column.columnName === key)) &&
-    Boolean(endpoint.nextCursorPath.trim()) === Boolean(endpoint.cursorParameter.trim())
+    !Object.keys(paging.issues).some(key=>key!=='baseUrl')
   const canSave = !!selectedSource && (api ? apiValid : !!target) && !!detail && !!name.trim() && allowedColumns.size > 0 &&
     (range === 'isolated' || (orgs.length > 0 && detail.columns.some(column => column.columnName === organizationColumn && column.type === 'string')))
   function choose(relation: Relation | undefined) {
@@ -148,7 +151,9 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
         <div className="fields">
           <Select label="已保存的连接" value={sourceId} disabled={pending} onChange={e => {
             setSourceId(e.target.value); choose(undefined); setSearch(''); setQuery('')
-            setEndpoint({ path: '', recordsPath: '', nextCursorPath: '', cursorParameter: '' }); setAPIFields(exampleAPIFields); setAPISort('id')
+            const source=eligible.find(item=>item.sourceId===e.target.value)
+            const options=source?.options
+            setEndpoint({ path: options?.resultPath ?? '', recordsPath: source?.recordsPath ?? '', nextCursorPath: options?.nextCursorPath ?? '', cursorParameter: options?.cursorParameter ?? '',pagination:options?.pagination }); setAPIFields(exampleAPIFields); setAPISort('id')
           }}>
             <option value="">选择数据源连接</option>
             {eligible.map(item => <option key={item.sourceId} value={item.sourceId}>{item.name} · {item.database || 'HTTP API'}</option>)}
@@ -176,12 +181,8 @@ function RegisterTable({ base, root, csrf, sourceId: preferredSource, link, navi
               <TextInput label="记录路径" value={endpoint.recordsPath} placeholder={selectedSource?.recordsPath || '$'} readOnly={pending}
                 onChange={event => setEndpoint({ ...endpoint, recordsPath: event.target.value })} />
             </div>
-            <div className="field-grid management-pair">
-              <TextInput label="下页游标字段（选填）" value={endpoint.nextCursorPath} placeholder="page.next" readOnly={pending}
-                onChange={event => setEndpoint({ ...endpoint, nextCursorPath: event.target.value })} />
-              <TextInput label="游标查询参数（选填）" value={endpoint.cursorParameter} placeholder="after" readOnly={pending}
-                onChange={event => setEndpoint({ ...endpoint, cursorParameter: event.target.value })} />
-            </div>
+            <PagingFields fields={endpoint} change={patch=>setEndpoint({...endpoint,...patch})} readOnly={pending} issues={paging.issues}/>
+            {(paging.issues.recordsPath||paging.issues.resultPath)&&<p role="alert">{paging.issues.recordsPath||paging.issues.resultPath}</p>}
             <TextArea label="接口字段定义" rows={5} value={apiFields} readOnly={pending} aria-invalid={!apiColumns} className="monospace"
               hint={'JSON 数组。每项包含 columnName 和 type，nullable 可省略；字段值允许为空。支持 ' + apiTypes.join('、') + '。'}
               onChange={event => { setAPIFields(event.target.value); setSelected(undefined) }} />

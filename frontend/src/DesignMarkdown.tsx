@@ -67,11 +67,11 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
       <div className="inline-heading">
         {preview ? <span>设计思路（Markdown）</span> : <label htmlFor={id}>设计思路（Markdown）</label>}
         {canEdit && <div className="actions" data-control-size="small">
-          {renderPreview && <Button className="compact-button" onClick={() => setShowPreview(!showPreview)}>
+          {renderPreview && <Button className="compact-button" aria-pressed={preview} onClick={() => setShowPreview(!showPreview)}>
             {preview ? '编辑 Markdown' : '预览 Markdown'}
           </Button>}
           {!readOnly && <Button className="icon-button" aria-label="导入设计思路文件"
-            title="导入 UTF-8 Markdown 或文本文件，替换当前正文（最多 256 KiB）" disabled={loading} onClick={() => fileInput.current?.click()}>
+            title="导入 UTF-8 Markdown 或文本文件，替换当前正文（最多 256 KiB）" busy={loading} onClick={() => fileInput.current?.click()}>
             <Paperclip size={17} aria-hidden="true" />
           </Button>}
         </div>}
@@ -92,7 +92,7 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
       <h4>已保存的附件</h4>
       <ul className="topic-attachments">
         {savedFiles.map(file => <li key={file.id}>
-          <a href={file.href} download={file.name}><Download size={15} aria-hidden="true" />{file.name}</a>
+          <a href={file.href} download={file.name}><Download size={16} aria-hidden="true" />{file.name}</a>
           {!readOnly && <div className="actions" data-control-size="small">
             {markdownExtension.test(file.name) && file.size <= markdownMaxBytes && <Button className="compact-button" disabled={loading}
               aria-label={'导入附件正文 ' + file.name} onClick={() => void importMarkdown(file.name, file.size, async () => {

@@ -1,4 +1,4 @@
-import { ChevronDown, Pencil } from 'lucide-react'
+import { FilePenLine, Sparkles, ChartNoAxesCombined, ChevronDown, Pencil } from 'lucide-react'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
 import { admin, adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
 import { published } from './ConfigFields'
@@ -6,20 +6,24 @@ import { RuleEffectResults, type PreviewHistoryMeta, type PreviewHistoryResponse
 import { ParameterInputs, makeParams } from './Preview'
 import { parameterAssetDefault, parameterDeclaration, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
+import { chainSteps } from './Studio'
 import { RuleSummary } from './RuleSummary'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 import { datasetAPIParameterIds, SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { ruleDraftValues } from './Resources'
 import { appliesToDataset, boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextArea, useLoad } from './ui'
+import { DialogHeading, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextArea, useLoad } from './ui'
 
 /** A check the polisher derived from a logic rule; the platform runs it on the processed data. */
 type RuleAssertion = { id?: string; kind: string; datasetId?: string; description: string; disabled?: boolean }
 /** A check of the conclusion's wording per object; the platform runs it on the submitted conclusion. */
-type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; group?: string; priority?: number; disabled?: boolean }
-type RuleCard = RuleDatasetScope & { title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[]; statements?: RuleStatement[] }
+type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; when?: string; expect?: string; group?: string; priority?: number; disabled?: boolean }
+type RuleCard = RuleDatasetScope & { fieldBindings?: {datasetId:string;term:string;fieldId?:string;aggregation?:string}[]; title: string; instruction: string; sourceRuleIds: string[]; assertions?: RuleAssertion[]; statements?: RuleStatement[] }
+type PolishedMetric = {rules:string[]; label:string; unit?:string; precision:number; chain:string}
 type Optimization = {
+  operatorChains?: PolishedMetric[]
+  chainNote?: string
   draftFingerprint: string
   summary?: string
   logicCards: RuleCard[]
@@ -45,6 +49,49 @@ type StatementQualification = {
   card: string; cardTitle?: string; status: string; rounds: number; revised?: boolean
   sampleRows: number; branches: number; mutants: number; killed: number
   gaps?: string[]; survivors?: string[]; disagreements?: string[]; note?: string
+}
+
+/** 四个视图来自同一份润色结果，保留规则编号、优先级、数据集和经过解析的真实调用。 */
+function RuleProducts({value,names,labels,onEdit}: {
+  value:Optimization; names:Map<string,string>; labels:Map<string,string>; onEdit?:(metrics:PolishedMetric[])=>void
+}) {
+  const [tab,setTab]=useState('计算规则')
+  const metrics=value.operatorChains??[]
+  const logic=value.logicCards
+  const branches=logic.flatMap(c=>(c.statements||[]).map(s=>({c,s})))
+  const sources=(ids:string[])=>ids.map(id=>(labels.get(id)||'原规则')+' · '+id).join(' / ')
+  const calls=metrics.flatMap(m=>chainSteps(m.chain).filter(step=>/^\.(threshold|having)\(/.test(step)).map(step=>({m,step})))
+  return <div className="hub-stack hub-products">
+    <div className="actions" role="group" aria-label="润色成果">{['计算规则','判断规则','展示规则','算子链'].map(t=><Button key={t} aria-pressed={tab===t} primary={tab===t} onClick={()=>setTab(t)}>{t}</Button>)}</div>
+    {tab==='计算规则' && <>
+      {logic.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p>
+        {c.fieldBindings?.map((b,j)=><div key={j}>{b.term} → {names.get(b.datasetId)||b.datasetId} · {b.fieldId||'待确认'} {b.aggregation}</div>)}
+        <small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small>
+      </article>)}
+      {metrics.map((m,i)=><article key={i}><b>{m.label}</b><p>{chainSteps(m.chain).filter(s=>!/^\.(threshold|having)\(/.test(s)).join(' → ')}</p><small>{sources(m.rules)}</small></article>)}
+      {!logic.length&&<Guidance>当前规则没有独立计算步骤。</Guidance>}
+    </>}
+    {tab==='判断规则'&&<>
+      {calls.map(({m,step},i)=><article key={i}><b>{m.label} · 按原值比较</b><code className="hub-code">{step}</code><small>{sources(m.rules)}</small></article>)}
+      {branches.map(({c,s},i)=><article key={i}><b>{s.group||c.title} · 优先级 {s.priority??0}</b>{s.disabled&&<Badge>停用</Badge>}
+        <p>{s.when||'无附加条件'} → {s.expect==='absent'?'隐藏':'展示'} · {s.description}</p>
+        <small>{sources(c.sourceRuleIds)} · {s.datasetId?names.get(s.datasetId):describeDatasetScope(c,names)}</small></article>)}
+      {!calls.length&&!branches.length&&<Guidance>没有独立的阈值或分支。若业务要求判断，请补充边界与命中结果再润色。</Guidance>}
+    </>}
+    {tab==='展示规则'&&<>
+      {value.styleCards.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p><small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small></article>)}
+      {metrics.map((m,i)=><article key={i}><b>{m.label}</b><p>{m.unit||'无单位'} · 保留 {m.precision} 位小数</p><small>{sources(m.rules)}</small></article>)}
+      {!value.styleCards.length&&!metrics.length&&<Guidance>尚未指定独立展示规则。</Guidance>}
+    </>}
+    {tab==='算子链'&&<>
+      {metrics.length?<Guidance>保存后按当前链编制。发布前会重新检查字段、算子版本并与独立方案试算比对。</Guidance>:<Guidance tone="warning">{value.chainNote||'该版本没有可用的算子链，请重新润色或在发布核验时编制。'}</Guidance>}
+      {metrics.map((m,i)=><article key={i}>
+        <TextArea label={m.label+' · 算子链'} value={m.chain} rows={4} spellCheck={false} readOnly={!onEdit}
+          onChange={e=>onEdit?.(metrics.map((item,n)=>n===i?{...item,chain:e.target.value}:item))}/>
+        <small>{sources(m.rules)} · {chainSteps(m.chain).length} 步</small>
+      </article>)}
+    </>}
+  </div>
 }
 
 const qualificationLabels: Record<string, { text: string; tone: string }> = {
@@ -336,7 +383,7 @@ function RuleDraftReuse({ base, path, config, change, empty }: {
   return <>
     {empty && <Button aria-haspopup="dialog" onClick={() => { setSource(''); setError(undefined); setOpen(true); dialog.current?.showModal() }}>复用已发布规则</Button>}
     <dialog className="dialog" aria-labelledby={title} ref={dialog} onClose={() => setOpen(false)}>
-      <h2 id={title}>复用已发布规则</h2>
+      <DialogHeading id={title}>复用已发布规则</DialogHeading>
       {versions.loading && <Loading label="正在读取已发布规则" />}
       <ErrorNotice error={error ?? versions.error} />
       {options.length > 0 && <Select label="来源规则配置" value={source} onChange={event => { setSource(event.target.value); setError(undefined) }}>
@@ -528,6 +575,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   function updateOptimization(updater: (current: Optimization) => Optimization) {
     if (readOnly || !optimization) return
     const next = updater(optimization)
+    // 调整计算或样式指令后不继续采用原链。断言开关不改变计算口径。
+    if (next.operatorChains && [...next.logicCards,...next.styleCards].some((c,i)=>c.instruction!==steps[i]?.instruction)) {
+      next.operatorChains=undefined
+      next.chainNote='指令已调整，请重新润色或在发布核验时重新编制。'
+    }
     if (settledScope) polishedRules.set(next, settledScope)
     change(current => ({ ...current, ruleOptimization: next }))
   }
@@ -597,7 +649,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   }, [saveBridge, settledScope?.rules])
 
   return <div className="rule-flow">
-    <Card title="规则草稿" actions={<>
+    <Card icon={FilePenLine} title="规则草稿" actions={<>
       {!readOnly && <RuleDraftReuse base={base} path={path} config={config} change={change} empty={!drafts.logic.length && !drafts.style.length} />}
       {actions}
     </>}>
@@ -618,7 +670,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，保存草稿后可重新润色规则。</Guidance> : null}
     </Card>
     <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
-      <Card title="规则润色" className="rule-flow-optimized" actions={<>
+      <Card icon={Sparkles} title="规则润色" className="rule-flow-optimized" actions={<>
         {optimization ? conflicted ? <Badge tone="warning">已润色 · 存在冲突</Badge>
           : allConflictsIgnored ? <Badge tone="success">已润色 · 冲突已放行</Badge>
           : <Badge tone="success">已润色</Badge>
@@ -633,6 +685,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {settled?.status === 'error' && <PreviewProcessingNotice error={settled.error}
           fallback={optimization ? '本次重新润色未生成结果，已保留原有润色。' : '本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。'} />}
         {optimization ? <>
+          <RuleProducts value={optimization} names={datasetNames} labels={draftLabels}
+            onEdit={readOnly || polishing ? undefined : operatorChains=>updateOptimization(curr=>({...curr,operatorChains}))}/>
           {optimization.summary?.trim() ? <>
             <RuleSummary text={optimization.summary} />
             {!!steps.length && <details className="rule-flow-disclosure">
@@ -717,7 +771,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
             <div className="rule-disclosure-content"><PiAgentActivity key={settled.revision} pages={settled.pages} running={false} task="润色" /></div>
           </details>}
       </Card>
-      <Card title="效果预览" className="rule-flow-preview" actions={<>
+      <Card icon={ChartNoAxesCombined} title="效果预览" className="rule-flow-preview" actions={<>
         {!readOnly && canPreview && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
           disabled={!previewInput || previewRunning || !datasets.some(dataset => dataset.tableId)}
           tooltip={draftsEdited || stalePolish || draftRevision === 0 ? '保存草稿后可生成预览' : !complete ? '请先补全已启用的规则草稿' : undefined}

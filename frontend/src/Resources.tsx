@@ -1,5 +1,5 @@
-import { Copy, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
+import { ChartNoAxesCombined, Copy, ClipboardList, Eye, SlidersHorizontal, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { APIError, admin, arrayValue, collect, formatTime, getTables, objectValue, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
@@ -7,18 +7,19 @@ import { TopicOutputs } from './TopicOutputs'
 import { TopicAPIDocumentPanel } from './TopicAPIDocument'
 import { topicDraftSearchConfig } from './topicPreviewSearch'
 import { StructuredRules } from './StructuredRules'
-import { SceneDatasets, sceneDatasets } from './SceneFields'
+import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
 import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { EffectPreviewLayout } from './EffectPreviewLayout'
 import { TopicEffectPreview } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
-import { topicUnitVersion } from './topicUnits'
+import { topicUnitRule, topicUnitVersion } from './topicUnits'
 import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
 import { RuleScopeReview, type RuleReview } from './RuleScopeReview'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
+import { DialogHeading, Tabs } from './ui'
 import { ManagementMetrics } from './ManagementMetrics'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
@@ -51,7 +52,7 @@ export function resourceHref(root: string, type: ResourceType, code?: string, ru
 
 export function ResourceList({ type, ruleConfiguration = false, base, root, capabilities, csrf, link, navigate }: ListProps) {
   const metadata = resources[type]
-  const ItemIcon = type === 'topics' ? Network : type.includes('services') ? Workflow : Layers3
+  const ItemIcon = ruleConfiguration ? SlidersHorizontal : type === 'topics' ? Network : type.includes('services') ? Workflow : Layers3
   const isScene = type === 'scenes' || ruleConfiguration
   const [filter, setFilter] = useState('')
   const [tags, setTags] = useState('')
@@ -72,22 +73,19 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
   const result = useLoad(signal => collect<Resource>(path, signal), path)
   const canDelete = (item: Resource) => permitted(item.capabilities ?? capabilities, metadata.capability + '.delete') ||
     (ruleConfiguration && (permitted(item.capabilities ?? capabilities, 'scene.delete') || permitted(item.capabilities ?? capabilities, 'scene.edit')))
-  const canDuplicateItem = (item: Resource) => ruleConfiguration
-    ? permitted(item.capabilities ?? capabilities, 'ruleConfiguration.edit') || permitted(item.capabilities ?? capabilities, 'scene.create') || permitted(item.capabilities ?? capabilities, 'scene.edit') || permitted(capabilities, 'scene.create')
-    : permitted(capabilities, metadata.capability + '.create')
-  const showActions = Boolean(result.data?.some(item => canDelete(item) || canDuplicateItem(item)))
+  const canCreate = !ruleConfiguration && permitted(capabilities, metadata.capability + '.create')
+  const showActions = canCreate || Boolean(result.data?.some(canDelete))
   const trimmed = filter.trim().toLowerCase()
   const filtered = isScene ? !!sceneQuery : !!trimmed
   const items = isScene ? result.data : result.data?.filter(item => [item.name || textValue(item.config?.name), item.code].some(value => value.toLowerCase().includes(trimmed)))
   const href = resourceHref(root, type, undefined, ruleConfiguration)
-  const canCreate = !ruleConfiguration && permitted(capabilities, metadata.capability + '.create')
   const canStartRuleConfiguration = ruleConfiguration && (permitted(capabilities, 'scene.create') || permitted(capabilities, 'scene.edit')
     || items?.some(item => permitted(item.capabilities, 'scene.edit')))
   const newButton = () => <Button primary onClick={() => navigate(href + '/new')}>
     <FilePlus2 size={17} aria-hidden="true" />新建{ruleConfiguration ? '规则配置' : metadata.label}
   </Button>
   const nextModule: Record<ResourceType, [string, string]> = {
-    scenes: ['/rule-configurations', '配置规则方案'],
+    scenes: ['/rule-configurations', '配置单元规则'],
     'rule-configurations': ['/topics', '编排分析主题'],
     topics: ['/api-keys', '管理 API Key'],
     'conclusion-services': ['/api-keys', '管理 API Key'],
@@ -106,19 +104,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
       const sourceConfig = full.config ?? {}
       const rawTitle = textValue(sourceConfig.ruleName) || full.name || textValue(sourceConfig.name) || item.code
       const copyTitle = Array.from(rawTitle.trim()).slice(0, 113).join('') + ' · 副本'
-      const bodyConfig: JsonObject = ruleConfiguration
-        ? {
-            analysisUnitCode: textValue(sourceConfig.analysisUnitCode) || item.code,
-            analysisUnitVersion: sourceConfig.analysisUnitVersion ?? 0,
-            ...(sourceConfig.analysisUnitFollowCurrent ? { analysisUnitFollowCurrent: true } : {}),
-            ...(sourceConfig.analysisUnitUseDraft ? { analysisUnitUseDraft: true } : {}),
-            ruleName: copyTitle,
-            name: copyTitle,
-            ...(textValue(sourceConfig.ruleDescription) ? { ruleDescription: textValue(sourceConfig.ruleDescription) } : {}),
-            agentLogicRules: arrayValue(sourceConfig.agentLogicRules),
-            agentStyleRules: arrayValue(sourceConfig.agentStyleRules),
-          }
-        : { ...sourceConfig, name: copyTitle }
+      const bodyConfig = { ...sourceConfig, name: copyTitle }
       const created = await admin<Resource>(itemBase + '/' + type, { method: 'POST', csrf, body: { config: bodyConfig } })
       navigate(resourceHref(itemRoot, type, created.code, ruleConfiguration))
     } catch (problem) {
@@ -130,17 +116,18 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
 
   return <>
     <PageHead title={ruleConfiguration ? '规则配置' : metadata.label}
-      description={ruleConfiguration ? '基于分析单元配置一套或多套独立的逻辑规则与样式规则方案。' : descriptions[type]}
+      description={ruleConfiguration ? '每个分析单元只能绑定一个规则配置，可在其中维护多条逻辑规则与样式规则。' : descriptions[type]}
       actions={(canStartRuleConfiguration || canCreate) && newButton()} />
     <div className="card-stack">
       <section className="management-overview" aria-label="发布状态">
         <div className="inline-heading"><h2>发布状态</h2><div className="management-link-actions">{link(root + nextModule[type][0], nextModule[type][1])}</div></div>
-        <ManagementMetrics label="发布状态" metrics={[
+        {result.loading ? <Loading shape="metrics"/> : <ManagementMetrics label="发布状态" metrics={[
+          { label: (ruleConfiguration ? '规则配置' : metadata.label) + '总数', value: result.data?.length, icon: ItemIcon, tint: 'blue' },
           { label: '已发布', value: result.data?.filter(item => item.currentVersion).length, icon: Rocket, tint: 'mint' },
           { label: '待首次发布', value: result.data?.filter(item => !item.currentVersion).length, icon: FileClock, tint: 'violet' },
-        ]} />
+        ]} />}
       </section>
-      <Card title={(ruleConfiguration ? '规则配置' : metadata.label) + '列表'} actions={
+      <Card icon={ClipboardList} title={(ruleConfiguration ? '规则配置' : metadata.label) + '列表'} actions={
         <>
           <SearchInput label={'搜索' + (ruleConfiguration ? '规则配置' : metadata.label)} placeholder={isScene ? '搜索名称、编码或说明' : '按名称或编码查找'} value={filter}
             onChange={event => { setFilter(event.target.value); setFeedback('') }} />
@@ -148,13 +135,13 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
             onChange={event => { setTags(event.target.value); setFeedback('') }} />}
         </>
       }>
-        {result.loading && <Loading />}
+        {result.loading && <Loading shape="table" />}
         <ErrorNotice error={listError ?? result.error} retry={result.error ? result.reload : undefined} />
         {feedback && <Success>{feedback}</Success>}
         {items && (items.length ? <TableScroll label={(ruleConfiguration ? '规则配置' : metadata.label) + '列表'}><table className="management-list-table resource-list-table">
           <thead><tr><th scope="col">名称</th><th scope="col">状态</th><th scope="col" className="numeric">草稿修订</th><th scope="col" className="numeric">当前版本</th>{showActions && <th scope="col">操作</th>}</tr></thead>
           <tbody>{items.map(item => {
-            const boundUnit = ruleConfiguration ? textValue(item.config?.analysisUnitCode) : ''
+            const boundUnit = ruleConfiguration ? item.analysisUnitCode : ''
             return <tr key={(item.scope ?? base) + '/' + item.code}>
               <th scope="row" className="management-description"><div className="item-name"><span className="item-icon"><ItemIcon size={17} aria-hidden="true" /></span><div className={isScene ? 'scene-list-description' : undefined}>
                 {link(resourceHref(item.scope ? recordPath(item.scope) : root, type, item.code, ruleConfiguration), item.name || textValue(item.config?.name) || (ruleConfiguration ? '未命名规则配置' : isScene ? '未命名分析单元' : item.code))}
@@ -167,20 +154,27 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
               <td data-label="状态"><Status status={item.status || (item.currentVersion ? 'published' : 'draft')} /></td>
               <td data-label="草稿修订" className="numeric">{item.draftRevision}</td><td data-label="当前版本" className="numeric">{item.currentVersion ? 'v' + item.currentVersion : '—'}</td>
               {showActions && <td className="row-actions"><div className="actions management-table-actions">
-                {canDuplicateItem(item) && type !== 'conclusion-services' && <Button className="compact-button" busy={duplicatingCode === item.code} disabled={!!duplicatingCode}
-                  onClick={() => void duplicateRow(item)}><Copy size={15} aria-hidden="true" />复制</Button>}
+                {canCreate && type !== 'conclusion-services' && <Button className="compact-button" busy={duplicatingCode === item.code} disabled={!!duplicatingCode}
+                  onClick={() => void duplicateRow(item)}><Copy size={16} aria-hidden="true" />复制</Button>}
                 {canDelete(item) && <ResourceDelete type={type} ruleConfiguration={ruleConfiguration} item={item} compact
                   path={(item.scope ? recordPath(item.scope) : base) + '/' + type + '/' + encodeURIComponent(item.code)} csrf={csrf}
                   onDelete={() => { setFeedback('已删除「' + (item.name || textValue(item.config?.name) || item.code) + '」。'); result.reload() }} />}
               </div></td>}
             </tr>
           })}</tbody>
-        </table></TableScroll> : <Empty action={!filtered && (ruleConfiguration ? canStartRuleConfiguration && newButton() : canCreate && newButton())}>{filtered ? '没有符合筛选条件的记录。' : '还没有已创建的' + (ruleConfiguration ? '规则配置' : metadata.label) + '。'}</Empty>)}
+        </table></TableScroll> : <Empty kind={filtered ? 'filter' : 'empty'} action={!filtered && (ruleConfiguration ? canStartRuleConfiguration && newButton() : canCreate && newButton())}>{filtered ? '没有符合筛选条件的记录。' : '还没有已创建的' + (ruleConfiguration ? '规则配置' : metadata.label) + '。'}</Empty>)}
       </Card>
     </div>
   </>
 }
 
+/** 规则编码可以自定义。按所属范围与真实绑定识别占用，改绑草稿发布前也保留原单元。 */
+function ruleUnitKeys(rule: Resource, base: string) {
+  const prefix = (rule.scope ? recordPath(rule.scope) : base) + '/'
+  return [rule.analysisUnitCode || rule.code, rule.publishedAnalysisUnitCode].filter(Boolean).map(code => prefix + code)
+}
+
+/** 新建时先核对已占用的单元。已有配置只提供查看入口，禁止创建第二个配置。 */
 export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 'type' | 'ruleConfiguration' | 'routeCode' | 'tab' | 'inlineRules'> & { sceneCode: string }) {
   const { base, root, capabilities, csrf, link, navigate } = props
   const scenesPath = '/catalog/scenes'
@@ -189,33 +183,22 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
   const existingRules = useLoad(signal => collect<Resource>(rulesPath, signal), rulesPath)
   const editable = scenes.data?.filter(scene => permitted(scene.capabilities ?? capabilities, 'scene.edit'))
     .map(scene => ({ code: scene.code, name: scene.name || '未命名分析单元', scope: scene.scope, key: (scene.scope ? recordPath(scene.scope) : base) + '/' + scene.code }))
-  const rulesByUnit = new Map<string, Resource[]>()
-  for (const rule of existingRules.data ?? []) {
-    const unitCode = textValue(rule.config?.analysisUnitCode) || rule.code
-    const list = rulesByUnit.get(unitCode) ?? []
-    list.push(rule)
-    rulesByUnit.set(unitCode, list)
-  }
   const selected = editable?.find(scene => scene.key === sceneCode) ?? editable?.find(scene => scene.code === sceneCode && scene.key.startsWith(base + '/'))
-  const existingForSelected = selected ? (rulesByUnit.get(selected.code) ?? []) : []
+  const rulesByUnit = new Map<string, Resource>()
+  for (const rule of existingRules.data ?? []) {
+    for (const key of ruleUnitKeys(rule, base)) rulesByUnit.set(key, rule)
+  }
+  const existingForSelected = selected && rulesByUnit.get(selected.key)
+  const available = !!selected && !!existingRules.data && !existingRules.error && !existingForSelected
   const [ruleName, setRuleName] = useState('')
   const [customCode, setCustomCode] = useState('')
   const [ruleDescription, setRuleDescription] = useState('')
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<unknown>()
-  const lastSelectedKey = useRef('')
   useEffect(() => {
-    const currentKey = selected?.key ?? ''
-    if (currentKey === lastSelectedKey.current) return
-    lastSelectedKey.current = currentKey
-    if (!selected) {
-      setRuleName('')
-      return
-    }
-    const count = (rulesByUnit.get(selected.code) ?? []).length
-    setRuleName(count === 0 ? selected.name : `${selected.name} · 规则方案 ${count + 1}`)
+    setRuleName(selected?.name ?? '')
     setCreateError(undefined)
-  }, [selected, rulesByUnit])
+  }, [selected?.key, selected?.name])
 
   const canCreate = permitted(capabilities, 'scene.create')
   const href = resourceHref(root, 'scenes', undefined, true)
@@ -223,7 +206,7 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
 
   async function createRuleConfig(event: React.FormEvent) {
     event.preventDefault()
-    if (!selected || creating) return
+    if (!selected || !available || creating) return
     const trimmedName = ruleName.trim()
     const trimmedCode = customCode.trim()
     if (!trimmedName) {
@@ -264,49 +247,41 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
 
   return <>
     <PageHead title="新建规则配置" breadcrumb={link(href, '规则配置列表')}
-      description="支持为同一分析单元创建多套独立命名的规则配置方案，不会覆盖已有规则。"
+      description="每个分析单元只能绑定一个规则配置。已绑定的单元可直接打开已有配置。"
       actions={<Button onClick={() => navigate(href)}>取消</Button>} />
     <div className="card-stack rule-configuration-workflow">
-      <Card title="选择分析单元与命名规则配置">
+      <Card icon={ChartNoAxesCombined} title="选择分析单元与命名规则配置">
         {(scenes.loading || existingRules.loading) && <Loading label="正在加载分析单元与已有规则" />}
         <ErrorNotice error={createError ?? scenes.error ?? existingRules.error} retry={scenes.error ? scenes.reload : existingRules.error ? existingRules.reload : undefined} />
         {!!editable?.length && <form className="fields" onSubmit={event => void createRuleConfig(event)}>
           <div className="field-grid">
-            <Select label="绑定分析单元" required
+            <Select label="绑定分析单元" required disabled={creating || !existingRules.data}
               aria-controls="rule-configuration-editor" value={selected?.key ?? sceneCode} onChange={event => {
                 const code = event.target.value
                 navigate(href + '/new' + (code ? '?scene=' + encodeURIComponent(code) : ''))
               }}>
               <option value="">请选择分析单元</option>
               {unavailable && <option value={sceneCode} disabled>当前分析单元不可编辑</option>}
-              {editable.map(scene => {
-                const count = rulesByUnit.get(scene.code)?.length ?? 0
-                return <option key={scene.key} value={scene.key}>
-                  {scene.name}（{scene.code}）{count > 0 ? ` · 已有 ${count} 套规则` : ' · 未配置规则'}
-                </option>
-              })}
+              {editable.map(scene => <option key={scene.key} value={scene.key}>
+                {scene.name}（{scene.code}）{rulesByUnit.has(scene.key) ? ' · 已绑定' : ''}
+              </option>)}
             </Select>
-            <TextInput label="规则配置编码（选填）" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
+            {available && <TextInput label="规则配置编码（选填）" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
               placeholder="留空自动生成，如 ticket_sla_strict"
               hint="支持字母、数字、下划线与连字符；创建后不可更改。"
-              onChange={event => setCustomCode(event.target.value)} />
+              onChange={event => setCustomCode(event.target.value)} />}
           </div>
-          {selected && existingForSelected.length > 0 && <Guidance>
-            <p>该分析单元下已存在 {existingForSelected.length} 套规则配置（新建将创建独立的新规则方案，不会覆盖原配置）：</p>
-            <div className="actions" style={{ marginTop: 6 }}>
-              {existingForSelected.map(item => <span key={item.code}>
-                {link(resourceHref(item.scope ? recordPath(item.scope) : root, 'rule-configurations', item.code, true),
-                  `打开已有规则：${item.name || item.code}（${item.code}）`)}
-              </span>)}
-            </div>
+          {existingForSelected && <Guidance>
+            该分析单元已绑定规则配置。{link(resourceHref(existingForSelected.scope ? recordPath(existingForSelected.scope) : root,
+              'rule-configurations', existingForSelected.code, true), '打开已有配置「' + (existingForSelected.name || existingForSelected.code) + '」')}
           </Guidance>}
-          {selected && <>
+          {available && <>
             <div className="field-grid">
               <TextInput label="规则配置名称" required maxLength={120} value={ruleName} readOnly={creating}
                 placeholder="例如：售后工单月度考核口径"
                 onChange={event => setRuleName(event.target.value)} />
               <TextInput label="规则说明（选填）" value={ruleDescription} readOnly={creating}
-                placeholder="说明该套规则适用的业务场景或考核口径"
+                placeholder="说明规则适用的业务场景或考核口径"
                 onChange={event => setRuleDescription(event.target.value)} />
             </div>
             <div className="actions">
@@ -447,7 +422,7 @@ export function ResourceEditor(props: EditorProps) {
   if (!result.data) return <>
     <PageHead title={!exists ? '新建' + label : label}
       breadcrumb={props.link(resourceHref(props.root, props.type, undefined, props.ruleConfiguration), label + '列表')} />
-    {result.loading && <Loading />}
+    {result.loading && <Loading shape="detail" />}
     <ErrorNotice error={result.error} retry={result.reload} />
   </>
   return <EditorBody {...props} initial={result.data} path={path} exists={exists} />
@@ -457,7 +432,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   initial: Resource; path: string; exists: boolean
 }) {
   const [saved, setSaved] = useState(initial)
-  const [config, setConfig] = useState(initial.config ?? startingConfig(type))
+  const [formConfig, setConfig] = useState(initial.config ?? startingConfig(type))
   const [code, setCode] = useState(initial.code)
   const [previewEditorId] = useState(() => type === 'topics' && !exists ? crypto.randomUUID() : undefined)
   const [previewSettings, setPreviewSettings] = useState<PreviewSettings>(initialPreview ?? { values: {}, limit: 100 })
@@ -483,6 +458,9 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const resourceCapabilities = saved.capabilities ?? capabilities
   const capability = resources[type].capability
   const canEdit = permitted(resourceCapabilities, capability + (exists ? '.edit' : '.create'))
+  // 修复仅作用于可编辑的单元表单。保留服务端草稿供差异比较，预览立即用修复后的配置，保存时才写回。
+  const config = useMemo(() => type === 'scenes' && canEdit ? repairSceneDatasetBindings(formConfig) : formConfig,
+    [type, canEdit, formConfig])
   const canPreview = (type === 'scenes' || ruleConfiguration || type === 'topics') && (permitted(resourceCapabilities, capability + '.preview') || !exists && canEdit)
   const canPublish = exists && permitted(resourceCapabilities, capability + '.publish')
   const canDelete = exists && (permitted(resourceCapabilities, capability + '.delete') ||
@@ -491,13 +469,15 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const isScene = type === 'scenes' || ruleConfiguration
   const isTopic = type === 'topics'
   const unitVersions = useLoad(signal => isTopic ? Promise.all([
-    published(base, 'rule-configurations', signal), published(base, 'scenes', signal),
+    // 已有引用补齐历史记录。同一版本以资源列表为准，保留单元和规则各自的停用状态。
     exists ? collect<PublishedResource>(path + '/unit-versions', signal) : Promise.resolve([]),
+    published(base, 'rule-configurations', signal), published(base, 'scenes', signal),
   ]).then(groups => [...new Map(groups.flat().map(version => [version.kind + '/' + version.code + '/' + version.version, version])).values()])
     : Promise.resolve([]), path + '/unit-versions/' + isTopic)
-  const dirty = (exists ? code !== saved.code : false) || errors.size > 0 || (ruleConfiguration
+  // 新表单以初始值为基线。浏览页签不产生改动，自定义编码也属于需要保护的输入。
+  const dirty = code !== saved.code || errors.size > 0 || (ruleConfiguration
     ? JSON.stringify(ruleDraftValues(config)) !== JSON.stringify(ruleDraftValues(saved.config))
-    : !exists || JSON.stringify(config) !== JSON.stringify(saved.config))
+    : JSON.stringify(config) !== JSON.stringify(saved.config))
   const onlyPolishChanged = ruleConfiguration && dirty && !!config.ruleOptimization && saved.draftRevision > 0 &&
     JSON.stringify(ruleDraftValues(config, false)) === JSON.stringify(ruleDraftValues(saved.config, false))
   const href = resourceHref(root, type, undefined, ruleConfiguration)
@@ -514,8 +494,15 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const configuringUnits = isTopic && selectedTab === 'sections'
   const editingTopic = isTopic && selectedTab !== 'api-document'
   const boundUnitCode = ruleConfiguration ? (textValue(config.analysisUnitCode) || code) : code
-  const editableUnits = useLoad(signal => ruleConfiguration ? collect<Resource>('/catalog/scenes', signal) : Promise.resolve([]),
-    base + '/rule-editable-units/' + ruleConfiguration)
+  // 仅在同一内容范围内改绑，排除已被其他配置的草稿或发布版本占用的单元。
+  const editableUnits = useLoad(async signal => {
+    if (!ruleConfiguration) return []
+    const [scenes, rules] = await Promise.all([
+      collect<Resource>(base + '/scenes', signal), collect<Resource>(base + '/rule-configurations', signal),
+    ])
+    const occupied = new Set(rules.filter(rule => rule.code !== code).flatMap(rule => ruleUnitKeys(rule, base)))
+    return scenes.filter(scene => !occupied.has(base + '/' + scene.code))
+  }, base + '/rule-editable-units/' + ruleConfiguration + '/' + code)
   const unitPath = base + '/scenes/' + encodeURIComponent(boundUnitCode)
   const unitDraft = useLoad(signal => ruleConfiguration && boundUnitCode
     ? withPreviewConnectionRecovery(() => admin<Resource>(unitPath, { signal }), signal) : Promise.resolve(undefined),
@@ -731,19 +718,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     try {
       const baseTitle = textValue(saved.config.ruleName) || textValue(saved.config.name) || saved.name || code
       const copyTitle = Array.from(baseTitle.trim()).slice(0, 113).join('') + ' · 副本'
-      const bodyConfig: JsonObject = ruleConfiguration
-        ? {
-            analysisUnitCode: boundUnitCode,
-            analysisUnitVersion: saved.config.analysisUnitVersion ?? 0,
-            ...(saved.config.analysisUnitFollowCurrent ? { analysisUnitFollowCurrent: true } : {}),
-            ...(saved.config.analysisUnitUseDraft ? { analysisUnitUseDraft: true } : {}),
-            ruleName: copyTitle,
-            name: copyTitle,
-            ...(textValue(saved.config.ruleDescription) ? { ruleDescription: textValue(saved.config.ruleDescription) } : {}),
-            agentLogicRules: arrayValue(saved.config.agentLogicRules),
-            agentStyleRules: arrayValue(saved.config.agentStyleRules),
-          }
-        : { ...saved.config, name: copyTitle }
+      const bodyConfig = { ...saved.config, name: copyTitle }
       const copy = await admin<Resource>(base + '/' + type, { method: 'POST', csrf, body: { config: bodyConfig } })
       navigate(resourceHref(root, type, copy.code, ruleConfiguration) + (ruleConfiguration ? '' : '?tab=overview'), { force: true })
     } catch (problem) {
@@ -874,7 +849,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const displayName = (ruleConfiguration ? textValue(config.ruleName) : '') || textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
   const description = exists ? (isService || ruleConfiguration ? code : undefined)
     : ruleConfiguration ? undefined : descriptions[type]
-  const overview = <Card title="基本信息">{isTopic
+  const overview = <Card icon={ClipboardList} title="基本信息">{isTopic
     ? <TopicOverview {...shared} canEdit={canEdit} path={path} code={code} setCode={setCode} isNew={!exists} />
     : <OverviewFields {...shared} type={type} code={code} setCode={setCode} isNew={!exists} />}</Card>
   const sceneEditor = <>
@@ -886,7 +861,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {selectedTab === 'parameters' && <SceneParameters {...shared} base={base} tableResult={tables}
       assets={parameterAssets} catalogHref={catalogHref} />}
   </>
-  const draftSummary = <Card title="草稿与发布">
+  const draftSummary = <Card icon={GitBranch} title="草稿与发布">
     <InfoPairs rows={[
       ['草稿修订', saved.draftRevision || '未保存'],
       ['当前发布', saved.currentVersion ? 'v' + saved.currentVersion : '待发布'],
@@ -903,7 +878,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   const unitVersionKey = isTopic ? JSON.stringify(arrayValue<JsonObject>(config.sections)
     .map(unit => {
       const version = topicUnitVersion(unitVersions.data ?? [], unit)
-      return [version?.version, version?.config?.analysisUnitVersion]
+      const rule = topicUnitRule(unitVersions.data ?? [], version)
+      return [version?.version, version?.config?.analysisUnitVersion, rule?.code, rule?.version]
     })) : ''
   const topicConfiguration = isTopic && <div hidden={!editingTopic}>
     {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(backAction, closeAction, visible) => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
@@ -915,9 +891,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {saved.currentVersion ? <Badge tone="success">已发布 v{saved.currentVersion}</Badge> : exists && !isScene && <Badge>草稿</Badge>}
     {saved.status === 'disabled' && <Status status="disabled" />}
   </>
-  const canDuplicateCurrent = exists && !isService && (ruleConfiguration
-    ? permitted(capabilities, 'scene.create') || permitted(resourceCapabilities, 'scene.edit')
-    : permitted(capabilities, capability + '.create'))
+  const canDuplicateCurrent = exists && !isService && !ruleConfiguration && permitted(capabilities, capability + '.create')
   const canToggleDisable = exists && !!saved.currentVersion &&
     permitted(resourceCapabilities, capability + (saved.status === 'disabled' ? '.enable' : '.disable'))
   // Keep resource management together and reserve the trailing group for draft and release actions.
@@ -950,7 +924,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         <Button onClick={() => void duplicateCurrentResource()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
           {busy === 'duplicate' ? '正在复制…' : type === 'scenes' && !ruleConfiguration ? '复制为新单元' : '复制为新' + label}</Button>}
       {canToggleDisable &&
-        <ConfirmAction title={(saved.status === 'disabled' ? '启用' : '停用') + label}
+        <ConfirmAction danger={saved.status !== 'disabled'} title={(saved.status === 'disabled' ? '启用' : '停用') + label}
           description={saved.status === 'disabled'
             ? `启用后，「${displayName}」的当前发布版本将恢复生效。`
             : `停用后，「${displayName}」的当前生效版本将暂停对外提供调用与下游引用，草稿与历史版本仍会保留，可随时重新启用。`}
@@ -965,8 +939,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
     </div>
     <div className="actions editor-save-actions">
-      {!exists && <Button disabled={!!busy} onClick={() => { setDirty(false); navigate(href, { force: true }) }}>取消</Button>}
-      {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || dirty}>
+      {!exists && <Button disabled={!!busy} onClick={() => navigate(href)}>取消</Button>}
+      {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={(!dirty && (!ruleConfiguration || saved.draftRevision > 0)) || !!busy || errors.size > 0} primary={!canPublish || (dirty && !onlyPolishChanged)}>
         {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene && !ruleConfiguration ? '保存' : '保存草稿'}
       </Button>}
       {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}
@@ -978,9 +952,10 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   return <FormValidityContext.Provider value={reportValidity}>
     {!inlineRules && <PageHead title={displayName} description={description} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />}
-    {!inlineRules && !showRuleFlow && <nav className="route-tabs" aria-label={label + '页签'}>{tabs.map(item => tabLink(item))}</nav>}
+    {!inlineRules && !showRuleFlow && <Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>}
     <ErrorNotice error={error} />
     {feedback && <Success>{feedback}</Success>}
+    {config !== formConfig && <Guidance tone="warning">当前表单已清理指向已移除数据集的统一参数关联，请核对后保存。</Guidance>}
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
@@ -1005,14 +980,15 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {isTopic && selectedTab === 'api-document' && <TopicAPIDocumentPanel path={path} csrf={csrf} version={saved.currentVersion}
       draftOutputDisabled={objectValue(config.outputs).conclusions !== true} />}
     {showRuleFlow ? <>
-      <Card title="规则信息与绑定分析单元">
+      <Card icon={SlidersHorizontal} title="规则信息与绑定分析单元">
         {analyzedUnitVersions.loading && <Loading label="正在读取分析单元版本" />}
+        <PreviewProcessingNotice error={editableUnits.error} fallback="当前无法读取可绑定的分析单元。" />
         <PreviewProcessingNotice error={analyzedUnitVersions.error} fallback="当前无法读取可绑定的分析单元版本。" />
         <PreviewProcessingNotice error={unitDraft.error} fallback="当前无法读取分析单元草稿。" />
         <div className="fields">
           <div className="field-grid">
             <TextInput label="规则配置名称" value={textValue(config.ruleName) || textValue(config.name)} readOnly={!canEdit || !!busy} maxLength={120}
-              placeholder="填写规则方案名称"
+              placeholder="填写规则配置名称"
               onChange={event => setConfig(current => ({ ...current, ruleName: event.target.value, name: event.target.value }))} />
             <TextInput label="规则说明（选填）" value={textValue(config.ruleDescription) || textValue(config.description)} readOnly={!canEdit || !!busy}
               placeholder="说明适用业务口径"
@@ -1052,7 +1028,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
         actions={inlineRules ? <>{editorStatus}{editorActions}</> : undefined} /></> : null}
     {isScene && !ruleConfiguration && (canPreview
       ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" preview={(backAction, closeAction, visible) =>
-        <Card title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
+        <Card icon={Eye} title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
           <SceneDataPreview path={path} csrf={csrf} active={visible}
             config={config} draftRevision={saved.draftRevision || undefined} dirty={dirty} formInvalid={errors.size > 0}
             versions={previewVersions.data} assets={parameterAssets} tables={tables.data} settings={previewSettings} setSettings={setPreviewSettings} />
@@ -1061,7 +1037,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     {isService && <div className="bento">
       <div className="primary-span management-card-column" hidden={selectedTab === 'versions'}>
         <div hidden={selectedTab !== 'overview'}>{overview}</div>
-        <div hidden={selectedTab !== 'bindings'}><Card title="服务绑定"><ServiceFields {...shared} base={base} type={type} /></Card></div>
+        <div hidden={selectedTab !== 'bindings'}><Card icon={Network} title="服务绑定"><ServiceFields {...shared} base={base} type={type} /></Card></div>
       </div>
       {selectedTab !== 'versions' && <div className="secondary-span management-card-column">{draftSummary}</div>}
       {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
@@ -1071,7 +1047,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       event.preventDefault()
       closePublish()
     }}>
-      <h2 id="publish-heading">发布{label}</h2>
+      <DialogHeading id="publish-heading" icon={Rocket} pending={submitting}>发布{label}</DialogHeading>
       <p id="publish-description"><strong>{displayName}</strong> · 草稿修订 {saved.draftRevision} · {saved.currentVersion ? '当前版本 v' + saved.currentVersion : '首次发布'}
         {ruleConfiguration && analysisUnitVersion > 0 && ' · 绑定分析单元 v' + analysisUnitVersion}</p>
       <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
@@ -1136,6 +1112,10 @@ const configFieldLabels: Record<string, string> = {
   analysisUnitFollowCurrent: '分析单元版本跟随策略',
   sections: '编排单元章节',
   outputs: '对外输出配置',
+  automaticSearch: '自动生成的查询条件',
+  compiledTopicPlan: '发布时生成的主题执行方案',
+  datasetInputsResolved: '已解析的数据集输入',
+  searchParameters: '查询参数',
 }
 
 function DependencySummary({ dependencies, knownNames }: { dependencies: JsonObject[] | JsonObject; knownNames?: Map<string, string> }) {
@@ -1180,6 +1160,7 @@ function ConfigHumanSummary({ config }: { config: JsonObject }) {
   </div>
 }
 
+/** 比较保留全部原始差异。明确区分自动生成的发布内容与用户编辑，避免把发布过程解释成误改草稿。 */
 function ComparisonHumanSummary({ comparison }: { comparison: JsonObject }) {
   const leftCfg = objectValue(objectValue(comparison.left).config ?? comparison.leftConfig)
   const rightCfg = objectValue(objectValue(comparison.right).config ?? comparison.rightConfig)
@@ -1192,12 +1173,15 @@ function ComparisonHumanSummary({ comparison }: { comparison: JsonObject }) {
     const p = textValue(item.path).replace(/^\/(?:config\/)?/, '').split('/')[0]
     if (p) changedKeys.add(p)
   }
-  const labels = [...changedKeys].map(key => configFieldLabels[key] ?? key)
+  const generated = ['automaticSearch','compiledTopicPlan','datasetInputsResolved']
+  const labels = [...changedKeys].filter(key => !generated.includes(key)).map(key => configFieldLabels[key] ?? key)
+  const derived = generated.filter(key => changedKeys.has(key)).map(key => configFieldLabels[key])
   return <div className="fields">
     {labels.length > 0 ? <>
       <p>检测到以下配置模块发生变化：</p>
       <div className="field-legend">{labels.map(item => <Badge key={item} tone="warning">{item}</Badge>)}</div>
-    </> : <p className="muted">对比结果已生成，未检测到顶层业务字段差异（可展开下方明细核对）。</p>}
+    </> : !derived.length && <p className="muted">对比结果已生成，未检测到顶层业务字段差异（可展开下方明细核对）。</p>}
+    {!!derived.length && <p className="muted">系统生成内容的差异包括{derived.join('、')}。发布时会固定引用版本并整理配置，即使未再次编辑，草稿与发布版本也可能不同。</p>}
     <details className="rule-flow-disclosure">
       <summary>查看底层差异明细（JSON）</summary>
       <JsonView value={comparison} label="版本差异" />

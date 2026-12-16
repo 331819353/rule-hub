@@ -1,4 +1,4 @@
-import { Copy, ExternalLink, Link2 } from 'lucide-react'
+import { BookOpen, FileCode2, Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
 import { PLATFORM_TITLE } from './Brand'
@@ -141,7 +141,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   }
 
   return <div className="card-stack topic-api-document">
-    <Card title={document.name} actions={<Badge>主题 v{document.topicVersion}</Badge>}>
+    <Card icon={BookOpen} title={document.name} actions={<Badge>主题 v{document.topicVersion}</Badge>}>
       <div className="fields">
         <div className="topic-api-meta">
           <div className="topic-api-code-field">
@@ -173,7 +173,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
         ? operation.fields.filter(field => !legacyFieldPattern.test(field.path))
         : operation.fields
       const fields = sse && !visibleFields.length ? defaultSSEFields : visibleFields
-      return <Card key={opKey} title={operation.title} className="topic-api-operation" actions={
+      return <Card icon={FileCode2} key={opKey} title={operation.title} className="topic-api-operation" actions={
         <p className="topic-api-path">
           <Badge tone={operation.method === 'POST' ? 'primary' : 'neutral'}>{operation.method}</Badge>
           {sse && <Badge>SSE · text/event-stream</Badge>}
@@ -261,11 +261,11 @@ export function TopicAPIDocumentPanel({ path, csrf, version, draftOutputDisabled
     {draftOutputDisabled && <Guidance tone="warning">
       <p>当前草稿在「对外输出」中未勾选结论接口。若按此草稿发布新版本，外部接口与当前文档将被停用。</p>
     </Guidance>}
-    <Card title="接口文档" actions={!share && <Button disabled={!available || busy || result.loading}
+    <Card icon={BookOpen} title="接口文档" actions={!share && <Button disabled={!available || busy || result.loading}
       onClick={() => void updateShare('POST')}><Link2 size={16} aria-hidden="true" />生成分享链接</Button>}>
       <ErrorNotice error={result.error} retry={result.reload} />
       <ErrorNotice error={error} />
-      {result.loading && <Loading label="正在读取已发布接口" />}
+      {result.loading && <Loading shape="detail" label="正在读取已发布接口" />}
       {share && <div className="topic-api-share">
         <div className="actions topic-api-toolbar">
           <label className="field" htmlFor={shareId}><span>分享链接</span>
@@ -306,7 +306,7 @@ export function SharedTopicAPIDocument() {
       description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题对外流式结论接口契约'}
       actions={<a className="button" href={withBase('/topics')}>进入{PLATFORM_TITLE}</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
-      : result.loading ? <Loading label="正在读取接口文档" />
+      : result.loading ? <Loading shape="detail" label="正在读取接口文档" />
       : result.error ? <ErrorNotice error={result.error} retry={result.reload} />
       : result.data && <DocumentContent document={result.data} />}
   </main>

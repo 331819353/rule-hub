@@ -1,9 +1,10 @@
+import { SlidersHorizontal, TriangleAlert } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, isAPITable, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { formatParameterValue, parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
 import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, withSceneDatasets, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
-import { AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, TextInput, useLoad } from './ui'
+import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, TextInput, useLoad } from './ui'
 
 const comparisons = { eq: '等于', neq: '不等于', gte: '大于等于', gt: '大于', lte: '小于等于', lt: '小于' }
 const bindingComparisons: Record<string, string> = { ...comparisons, in: '属于清单（多选）', notIn: '不属于清单（多选）', between: '落在区间内' }
@@ -219,11 +220,11 @@ function FieldBoundParameter({ base, item, asset, table, field, legacyScope, leg
         onChange={event => change({ ...target, default: event.target.value.trim() ? event.target.value : undefined })} />
     </div>}
     {!readOnly && <dialog className="dialog" ref={dialog} aria-labelledby={dialogTitle} aria-describedby={dialogTitle + '-description'} onClose={() => setPending(undefined)}>
-      <h2 id={dialogTitle}>清除当前值映射？</h2>
+      <h2 id={dialogTitle} className="dialog-heading" data-danger><TriangleAlert size={21} aria-hidden />清除当前值映射？</h2>
       <p id={dialogTitle + '-description'}>此更改会从草稿中移除当前关联已配置的值映射。</p>
       <div className="dialog-actions">
         <Button autoFocus onClick={() => dialog.current?.close()}>取消</Button>
-        <Button primary onClick={() => {
+        <Button className="button-danger" onClick={() => {
           if (pending) change(pending)
           dialog.current?.close()
         }}>清除并继续</Button>
@@ -299,11 +300,11 @@ function FieldParameterRow({ base, fieldId, rowLabel, table, allFields, availabl
       </ol>}
     </div>}
     {!readOnly && <dialog className="dialog" ref={dialog} aria-labelledby={dialogTitle} aria-describedby={dialogTitle + '-description'} onClose={() => setPendingField(undefined)}>
-      <h2 id={dialogTitle}>清除当前值映射？</h2>
+      <h2 id={dialogTitle} className="dialog-heading" data-danger><TriangleAlert size={21} aria-hidden />清除当前值映射？</h2>
       <p id={dialogTitle + '-description'}>切换字段会清除当前字段关联下已配置的值映射。</p>
       <div className="dialog-actions">
         <Button autoFocus onClick={() => dialog.current?.close()}>取消</Button>
-        <Button primary onClick={() => {
+        <Button className="button-danger" onClick={() => {
           if (pendingField !== undefined) onChangeField(pendingField)
           dialog.current?.close()
         }}>清除并继续</Button>
@@ -472,7 +473,7 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
     change(withSceneDatasets({ ...config, unifiedParameterBindings: bindings }, next))
   }
 
-  return <Card title="统一参数" className="scene-parameters" actions={<>{catalogHref}
+  return <Card icon={SlidersHorizontal} title="统一参数" className="scene-parameters" actions={<>{catalogHref}
     {!readOnly && <Button disabled={assets.loading} onClick={assets.reload}>刷新参数列表</Button>}</>}>
     <div className="fields">
       {tableResult.loading && <Loading label="正在读取可用结果表" />}
@@ -525,7 +526,7 @@ function InputParameterPicker({ available, incompatible = [], targetLabel, label
     }}>{buttonLabel}</Button>
     <dialog ref={dialog} className="dialog" aria-labelledby={title} onClose={() => setSelection(null)}>
       {selection && <>
-        <h2 id={title}>为 {targetLabel} 添加统一参数</h2>
+        <DialogHeading id={title}>为 {targetLabel} 添加统一参数</DialogHeading>
         <p>可勾选多项，参数按勾选顺序追加。</p>
         <div className="choice-grid">
           {available.map(asset => <label key={asset.parameterId} className="check">

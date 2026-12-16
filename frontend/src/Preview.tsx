@@ -161,7 +161,7 @@ export function ResultsTable({ section, label, timestampFormat }: { section: Pre
   const rows = section.rows ?? []
   const columns = section.columns ?? []
   const hasHits = rows.some(row => row.hits?.length)
-  if (rows.length === 0) return <Empty>当前参数下没有匹配数据。</Empty>
+  if (rows.length === 0) return <Empty kind="filter">当前参数下没有匹配数据。</Empty>
   const numericColumns = new Set(columns.filter(column => column.type === 'integer' || column.type === 'decimal' ||
     (!column.type && rows.some(row => typeof row.data[column.field] === 'number') &&
       rows.every(row => row.data[column.field] == null || typeof row.data[column.field] === 'number'))).map(column => column.field))
@@ -392,7 +392,7 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
       {formInvalid && !version && <Guidance tone="warning">修正当前表单中标记的问题后可预览。</Guidance>}
       {params.error && <Guidance tone="warning">{params.error}</Guidance>}
       <div className="actions scene-preview-actions">
-        <Button primary type="submit" disabled={!ready} tooltip={!ready ? waitingText : undefined}><Search size={16} aria-hidden="true" />查询预览</Button>
+        <Button primary busy={running} type="submit" disabled={!ready} tooltip={!ready ? waitingText : undefined}><Search size={16} aria-hidden="true" />查询预览</Button>
         {declarations.length > 0 && <Button disabled={!hasValues} onClick={() => {
           const cleared = { ...values }
           for (const parameter of declarations) cleared[textValue(parameter.name)] = ''
@@ -405,7 +405,7 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
         }}>恢复默认值</Button>}
       </div>
     </form>
-    {running && <Loading label="正在刷新预览" />}
+    {running && <Loading shape={!shown ? 'table' : undefined} label="正在刷新预览" />}
     <ErrorNotice error={problem} retry={ready ? queryNow : undefined} />
     {shown ? <div className="preview-results">
       <div className="preview-summary">

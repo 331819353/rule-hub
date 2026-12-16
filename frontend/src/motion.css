@@ -1,0 +1,97 @@
+/* 过渡只作用于交互属性。较长的列表仅观察外框，避免给每一行创建动画。 */
+@keyframes rise { from { opacity: 0; transform: translateY(var(--rise, 8px)); } to { opacity: 1; transform: translateY(0); } }
+@keyframes appear { from { opacity: 0; } }
+@keyframes check-path { from { stroke-dashoffset: 28; } to { stroke-dashoffset: 0; } }
+@keyframes pulse-once { 0% { transform: scale(.75); } 65% { transform: scale(1.1); } }
+@keyframes sweep { from { background-position: 150% 0; } to { background-position: -100% 0; } }
+@keyframes fill-bar { from { transform: scaleX(0); } }
+@keyframes draw-ring { from { stroke-dasharray: 0 100; } }
+.animated-number { position: relative; display: inline-block; white-space: nowrap; }
+.animated-number[data-frame] > span { opacity: 0; }
+.animated-number[data-frame]::after { position: absolute; inset: 0 auto auto 0; content: attr(data-frame) / ""; }
+.number-unit { font-weight: var(--weight-label); font-size: var(--font-body); margin-inline-start: var(--space-1); }
+@media screen and (prefers-reduced-motion: no-preference) {
+  .login-card, .page-top { --rise: 12px; animation: rise var(--motion-medium) var(--ease-out); }
+  /* 输入和拖放区域在首帧即可操作，进入时只改变透明度，避免动态改变命中坐标。 */
+  .card[data-revealed] { animation: appear var(--motion-normal) var(--ease-out); }
+  .card[data-revealed]:focus-within { animation: none; }
+  .management-metrics[data-revealed] > * {
+    animation: rise var(--motion-medium) var(--ease-out) backwards;
+    animation-delay: var(--stagger);
+  }
+  .management-metrics[data-revealed] > :nth-child(2) { animation-delay: calc(2 * var(--stagger)); }
+  .management-metrics[data-revealed] > :nth-child(3) { animation-delay: calc(3 * var(--stagger)); }
+  .management-metrics[data-revealed] > :nth-child(4) { animation-delay: calc(4 * var(--stagger)); }
+  .topic-screen:not([hidden]), .dialog-body { animation: appear var(--motion-normal) var(--ease-out); }
+  .guidance, .notice, .field-error, .empty, .calendar-days {
+    animation: rise var(--motion-normal) var(--ease-out);
+  }
+  .account-menu, .tooltip:popover-open, .calendar-panel:popover-open, select::picker(select):popover-open {
+    animation: rise var(--motion-fast) var(--ease-out); --rise: 4px;
+  }
+  .notice-success path, .button .lucide-check path {
+    stroke-dasharray: 28; animation: check-path var(--motion-medium) var(--ease-out);
+  }
+  .notice-success > svg, input:is([type="checkbox"],[type="radio"]):enabled:checked:focus {
+    animation: pulse-once var(--motion-normal) var(--ease-out);
+  }
+  .button svg, .search-input svg, .account summary > svg, .select-control::after, .center-nav button svg:last-child,
+  .rule-flow-preview .button[aria-expanded] > svg {
+    transition: transform var(--motion-fast) var(--ease-standard), color var(--motion-fast), rotate var(--motion-fast);
+  }
+  :is(.button,.text-button):hover:not(:disabled,[aria-disabled=true]) { translate: 0 -1px; }
+  :is(.button,.text-button):active:not(:disabled,[aria-disabled=true]), .calendar-days button:active {
+    scale: .98; translate: none; transition-duration: var(--motion-instant);
+  }
+  :is(.button,a):hover:not(:disabled,[aria-disabled=true]) .lucide-download { transform: translateY(2px); }
+  .button:hover:enabled :is(.lucide-upload,.lucide-arrow-up) { transform: translateY(-2px); }
+  .button:hover:enabled .lucide-arrow-down { transform: translateY(2px); }
+  .button:hover:enabled :is(.lucide-arrow-left,.lucide-chevron-left) { transform: translateX(-2px); }
+  .button:hover:not(:disabled) :is(.lucide-arrow-right,.lucide-chevron-right) { transform: translateX(2px); }
+  .center-nav button:hover .lucide-settings-2 { transform: rotate(-10deg); }
+  .dialog {
+    opacity: 0; transform: scale(.98);
+    transition: opacity var(--motion-fast), transform var(--motion-fast) var(--ease-standard),
+      overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete;
+  }
+  .dialog[open] { opacity: 1; transform: none; transition-duration: var(--motion-normal); }
+  .dialog::backdrop { opacity: 0; transition: opacity var(--motion-normal), display var(--motion-normal) allow-discrete, overlay var(--motion-normal) allow-discrete; }
+  .dialog[open]::backdrop { opacity: 1; }
+  @starting-style {
+    .dialog[open] { opacity: 0; transform: scale(.97); }
+    .dialog[open]::backdrop { opacity: 0; }
+  }
+  /* 矮屏保留淡入和遮罩过渡，操作栏不随弹窗缩放位移。 */
+  @media (max-height: 560px) {
+    .dialog, .dialog[open] { transform: none !important; }
+  }
+  details:not(.account)::details-content {
+    interpolate-size: allow-keywords;
+    block-size: 0;
+    transition: block-size var(--motion-normal) var(--ease-standard), content-visibility var(--motion-normal) allow-discrete;
+    overflow: clip;
+    overflow-clip-margin: 5px;
+  }
+  details:not(.account)[open]::details-content { block-size: auto; }
+  .skeleton > i { animation: sweep var(--motion-shimmer) linear infinite; }
+  .chart-panel[data-revealed] .series-fill { animation: fill-bar var(--motion-chart) var(--ease-out); }
+  .management-metrics[data-revealed] .ring-value { animation: draw-ring var(--motion-chart) var(--ease-out); }
+}
+@media (prefers-reduced-motion: reduce), print {
+  :root { --motion-instant: 0ms; --motion-fast: 0ms; --motion-normal: 0ms; --motion-medium: 0ms; --motion-slow: 0ms; --motion-chart: 0ms; --motion-number: 0ms; }
+  .animated-number[data-frame] > span { opacity: 1; }
+  .animated-number[data-frame]::after { content: none; }
+}
+@media print {
+  :root { background: white; }
+  .loading, .skeleton, .tooltip, .progress-spinner, .navigation-scrim { display: none; }
+  .page-head > .actions, .card-heading > .actions, .chart-panel button[aria-pressed=false] { display: none; }
+  .chart-panel button[aria-pressed=true] { color: var(--heading); background: transparent; box-shadow: none; }
+  .management-metric, .topic-report-title, .card { box-shadow: none; }
+  .card, .management-metric, .topic-conclusion-unit, .table-scroll { box-shadow: none; }
+  .management-metric, .topic-conclusion-unit, tr, .chart-panel { break-inside: avoid; }
+  h1, h2, h3, h4, .card-heading { break-after: avoid; }
+  .table-scroll, .hub-library { overflow: visible; max-height: none; }
+  .table-scroll :is(td, th) { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+  .series-fill, .ring-value { print-color-adjust: exact; }
+}

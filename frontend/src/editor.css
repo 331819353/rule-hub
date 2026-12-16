@@ -15,12 +15,13 @@
 }
 @container (max-width: 37rem) {
   .editor-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .editor-tools > .actions:not(:empty) { display: grid; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); margin: 0; }
+  .editor-tools > .actions:not(:empty) { display: grid; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr)); margin: 0; }
   .editor-tools > .editor-context-actions:has(> button:nth-of-type(3)):not(:has(> button:nth-of-type(4))) { display: flex; }
-  .editor-context-actions > .button { flex: 1 1 max-content; padding-inline: var(--space-2); }
+  .editor-context-actions > .button { flex: 1 1 max-content; text-wrap: balance; padding-inline: var(--space-2); }
   .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-block-start: var(--space-3); border-block-start: 1px solid var(--line); }
 }
 :not(.card-stack) > .card + .rule-flow { margin-block-start: var(--section-gap); }
+.resource-identity { --column-min: 176px; align-items: start; }
 .scene-dataset-grid { --column-min: 28rem; }
 /* Leave room for a parameter's name and type while letting each row size to its tallest card. */
 .local-parameter-grid { --column-min: 20rem; }
@@ -77,7 +78,7 @@
 .rule-polish-log time { color: var(--muted); font-size: var(--font-small); }
 .rule-polish-log > li > span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .rule-polish-log > li[data-stage="repairing"] > span, .rule-polish-log > li[data-stage="retrying"] > span { color: var(--warning-text, var(--text)); }
-.rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--aurora-panel); }
+.rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--info-bg); }
 @container (min-width: 42rem) {
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] > .card > .card-heading { min-block-size: var(--control-height); }
@@ -92,8 +93,8 @@
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
-  background: var(--inset-fill);
-  box-shadow: var(--shadow-inset);
+  background: var(--surface-subtle);
+  box-shadow: none;
 }
 .rule-flow-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rule-flow-step {
@@ -344,7 +345,7 @@
   color: var(--accent-hover);
   font-size: 12px;
   font-weight: 600;
-  box-shadow: var(--shadow-inset);
+  box-shadow: none;
 }
 .condition-join { min-width: 0; }
 .condition-join .field { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
@@ -376,8 +377,8 @@
   padding: 8px var(--condition-inset, 12px);
   border-block-start: 1px solid var(--line);
   border-radius: 0 0 var(--radius-group) var(--radius-group);
-  background: var(--inset-fill);
-  box-shadow: var(--shadow-inset);
+  background: var(--surface-subtle);
+  box-shadow: none;
 }
 .condition-preview pre { max-height: 40dvh; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
@@ -396,8 +397,8 @@
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-control);
-  background: var(--inset-fill);
-  box-shadow: var(--shadow-inset);
+  background: var(--surface-subtle);
+  box-shadow: none;
 }
 .preview-section { display: grid; gap: 8px; min-width: 0; }
 .preview-section + .preview-section { border-block-start: 1px solid var(--line); padding-block-start: var(--gap); }
@@ -439,8 +440,8 @@
   list-style: none;
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
-  background: var(--inset-fill);
-  box-shadow: var(--shadow-inset);
+  background: var(--surface-subtle);
+  box-shadow: none;
   overflow: clip;
 }
 .version-switch-dialog details > .version-switch-releases { margin-block-start: 8px; }
@@ -456,7 +457,7 @@
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
-  background: var(--raised-fill);
+  background: var(--surface);
 }
 .version-switch-downstream legend { padding-inline: 4px; font-weight: 600; }
 .version-switch-options { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
@@ -465,3 +466,20 @@
 .rule-assertion-list { display: grid; gap: var(--space-3); margin: var(--space-3) 0 0; padding-inline-start: 20px; }
 .rule-assertion-list > li { display: grid; gap: var(--space-1); }
 .rule-assertion-list p { margin: 0; }
+
+/* 标签保留清晰的点击区域；分组内的字段获得焦点时带出所属范围。 */
+.tag-remove, .operator-branch li .operator-link > button {
+  display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; background: transparent;
+  color: var(--secondary); border-radius: var(--radius-icon); cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+.tag-remove:hover, .operator-branch li .operator-link > button:enabled:hover { background: var(--danger-bg); color: var(--danger-text); }
+.field-legend .badge:has(.tag-remove), .operator-branch li .operator-link:has(button) { padding: 2px 2px 2px 10px; }
+.editor-item, .rule-scope-review article { transition: border-color var(--motion-fast); }
+.editor-item:focus-within, .rule-scope-review article:focus-within { border-color: var(--accent-line); }
+.rule-scope-review .review-rows { grid-template-columns: repeat(auto-fit,minmax(min(100%,400px),1fr)); }
+.rule-scope-review h3 { display: flex; align-items: center; gap: var(--space-2); }
+.rule-scope-review h3 svg { color: var(--accent); }
+.rule-scope-review article { background: var(--surface); }
+.operator-branch .chain-expression { padding: var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
+.rule-flow-steps li::marker { color: var(--accent-ink); font-weight: var(--weight-medium); }

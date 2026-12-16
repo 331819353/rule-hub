@@ -120,6 +120,8 @@ function describeStep(step: ProcessedStep): string {
 }
 
 function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
+  // 仅对接口声明为数值的结果列右对齐，证据编号和原始值保持原样。
+  const columnClass = (type?: string) => type === 'integer' || type === 'decimal' ? 'numeric' : undefined
   const shown = dataset.rows.slice(0, PREVIEW_ROWS)
   const source = dataset.input === dataset.source ? dataset.source : `${dataset.input}（源自 ${dataset.source}）`
   return <section className="processed-dataset" aria-label={dataset.name}>
@@ -137,14 +139,14 @@ function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
     </li>)}</ol>
     {shown.length > 0 && <TableScroll label={`${dataset.name} 加工结果`}><table>
       <thead><tr>
-        <th scope="col">#</th>
-        {dataset.columns.map(column => <th key={column.field} scope="col">{column.label || column.field}</th>)}
+        <th scope="col" className="numeric">#</th>
+        {dataset.columns.map(column => <th key={column.field} scope="col" className={columnClass(column.type)}>{column.label || column.field}</th>)}
         <th scope="col">来源行</th>
       </tr></thead>
       <tbody>{shown.map((row, index) => {
         return <tr key={index}>
           <td className="numeric">{index + 1}</td>
-          {dataset.columns.map(column => <td key={column.field}>{textValue(row[column.field]) || '—'}</td>)}
+          {dataset.columns.map(column => <td key={column.field} className={columnClass(column.type)}>{textValue(row[column.field]) || '—'}</td>)}
           <td>{lineageText(dataset, index)}</td>
         </tr>
       })}</tbody>

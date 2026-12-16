@@ -1,9 +1,9 @@
-import { Lock, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Braces, Lock, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { admin, collect, objectValue, recordPath, textValue } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { formatParameterValue, parameterShapes, parameterTypeLabel, parameterTypes, parseShapedParameter, rangeParameterTypes, type ParameterAsset, type ParameterReference, type ParameterShape, type ParameterType } from './parameterAssetConfig'
-import { Badge, Button, Card, ConfirmAction, DateInput, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { DialogHeading, Badge, Button, Card, ConfirmAction, DateInput, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 const blankParameter = {
   name: '', code: '', description: '',
@@ -12,7 +12,7 @@ const blankParameter = {
 }
 
 const referenceKindLabels: Record<string, string> = {
-  scenes: '分析单元',
+  datasets: '数据集', scenes: '分析单元',
   'rule-configurations': '规则配置',
   topics: '分析主题',
 }
@@ -131,9 +131,9 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
   }
 
   return <>
-    <PageHead title="资产管理" actions={canManage && <Button primary aria-haspopup="dialog" onClick={() => open()}><Plus size={17} />新增参数</Button>} />
+    <PageHead title="参数与输出契约" actions={canManage && <Button primary aria-haspopup="dialog" onClick={() => open()}><Plus size={17} />新增参数</Button>} />
     {navigation}
-    <Card title="参数管理" actions={<SearchInput label="筛选参数" placeholder="按名称、编码或说明筛选" value={filter} onChange={event => setFilter(event.target.value)} />}>
+    <Card icon={Braces} title="参数管理" actions={<SearchInput label="筛选参数" placeholder="按名称、编码或说明筛选" value={filter} onChange={event => setFilter(event.target.value)} />}>
       {feedback && <Success>{feedback}</Success>}
       {result.loading && <Loading label="正在读取参数" />}
       <ErrorNotice error={result.error} retry={result.reload} />
@@ -159,11 +159,11 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
             </div></td>}
           </tr>
         })}</tbody>
-      </table></TableScroll> : visible && <Empty>{term ? '没有符合条件的参数。' : '还没有参数。'}</Empty>}
+      </table></TableScroll> : visible && <Empty kind={term ? 'filter' : 'empty'}>{term ? '没有符合条件的参数。' : '还没有参数。'}</Empty>}
     </Card>
     {canManage && <dialog ref={dialog} className="dialog dialog-panes" aria-labelledby={headingId} onCancel={event => { if (busy) event.preventDefault() }}>
       <form className="dialog-form" aria-busy={busy} onSubmit={event => void save(event)}>
-        <h2 id={headingId}>{current ? '编辑参数' : '新增参数'}</h2>
+        <DialogHeading id={headingId} pending={busy}>{current ? '编辑参数' : '新增参数'}</DialogHeading>
         <div className="fields dialog-body">
           <ErrorNotice error={error} />
           {currentRefs.length > 0 && <Guidance tone={unlockContract ? 'warning' : undefined}>

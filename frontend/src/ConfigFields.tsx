@@ -1,3 +1,4 @@
+import { X } from 'lucide-react'
 import { useState } from 'react'
 import { admin, arrayValue, collect, textValue, type JsonObject, type Resource, type ResourceType, type ServiceType, type Version } from './api'
 import { ticketConstraints, versionName } from './templates'
@@ -56,9 +57,8 @@ function SceneTagsField({ tags, readOnly, onChange }: { tags: string[]; readOnly
     {cleaned.length > 0 && <div className="field-legend" aria-label="已添加标签">
       {cleaned.map(tag => <Badge key={tag}>
         <span>{tag}</span>
-        {!readOnly && <button type="button" className="text-button" aria-label={`移除标签 ${tag}`}
-          style={{ marginInlineStart: 4, padding: 0, minHeight: 0, lineHeight: 1 }}
-          onClick={() => onChange(cleaned.filter(item => item !== tag))}>×</button>}
+        {!readOnly && <button type="button" className="tag-remove" title="移除标签" aria-label={`移除标签 ${tag}`}
+          onClick={() => onChange(cleaned.filter(item => item !== tag))}><X size={16} aria-hidden /></button>}
       </Badge>)}
     </div>}
   </div>
@@ -68,7 +68,7 @@ export function OverviewFields({ config, change, readOnly, type, code, setCode, 
   type: ResourceType; code: string; setCode: (code: string) => void; isNew: boolean
 }) {
   return <div className="fields">
-    <div className="field-grid">
+    <div className="adaptive-grid resource-identity">
       <TextInput label={type === 'scenes' && isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
         required={type !== 'scenes'} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
         placeholder={type === 'scenes' && isNew ? '留空自动生成，如 ticket_daily_ops' : undefined}
@@ -83,7 +83,7 @@ export function OverviewFields({ config, change, readOnly, type, code, setCode, 
   </div>
 }
 
-export type PublishedResource = Version & { kind: ResourceType; code: string }
+export type PublishedResource = Version & { kind: ResourceType; code: string; disabled?: boolean }
 
 export async function published(base: string, kind: ResourceType, signal: AbortSignal): Promise<PublishedResource[]> {
   const list = await collect<Resource>(base + '/' + kind, signal)
@@ -92,7 +92,8 @@ export async function published(base: string, kind: ResourceType, signal: AbortS
     const versions = await collect<Version>(path, signal)
     return Promise.all(versions.filter(version => version.status !== 'retired').map(async version => {
       const detail = version.config ? version : await admin<Version>(path + '/' + version.version, { signal })
-      return { ...detail, kind, code: item.code }
+      // 停用资源仍保留当前版本供旧引用回显。新增引用时还需检查资源本身的状态。
+      return { ...detail, kind, code: item.code, disabled: item.status === 'disabled' }
     }))
   }))).flat()
 }

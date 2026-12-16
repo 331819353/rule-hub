@@ -94,14 +94,14 @@ export function DateInput({ label, value, required, readOnly, hint, inputFormat,
         if (event.newState === 'open') activeDay.current?.focus({ preventScroll: true })
       }}>
       <div className="calendar-heading">
-        <button className="button icon-button" type="button" aria-label="上个月" disabled={year === 1 && month === 0}
+        <button className="button icon-button" type="button" title="上个月" aria-label="上个月" disabled={year === 1 && month === 0}
           onClick={() => setCursor(moveMonth(cursor, -1))}><ChevronLeft size={16} /></button>
         <strong aria-live="polite">{year} 年 {month + 1} 月</strong>
-        <button className="button icon-button" type="button" aria-label="下个月"
+        <button className="button icon-button" type="button" title="下个月" aria-label="下个月"
           onClick={() => setCursor(moveMonth(cursor, 1))}><ChevronRight size={16} /></button>
       </div>
       <div className="calendar-week" aria-hidden="true">{weekdays.map(day => <span key={day}>{day}</span>)}</div>
-      <div className="calendar-days" role="group" aria-label="日期" onKeyDown={onCalendarKey}>
+      <div className="calendar-days" key={year + '-' + month} role="group" aria-label="日期" onKeyDown={onCalendarKey}>
         {Array.from({ length: days }, (_, index) => {
           const day = index + 1
           const date = dateValue(calendarDate(year, month, day))

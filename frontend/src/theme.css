@@ -1,51 +1,83 @@
+/* 颜色只描述角色。报告正文中由业务指定的强调色继续由渲染器处理。 */
 :root {
   color-scheme: light;
   --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --font-small: 12px;
+  --font-caption: 13px;
   --font-body: 14px;
-  --font-subheading: 15px;
+  --font-subheading: 16px;
   --font-heading: 17px;
-  --font-display: clamp(24px, 2vw, 28px);
+  --font-display: clamp(24px, 1.7vw, 28px);
+  --font-report: clamp(28px, 2vw, 34px);
+  --font-kpi: clamp(32px, 2vw, 38px);
   --line-body: 1.55;
   --line-heading: 1.35;
   --weight-normal: 400;
+  --weight-label: 500;
   --weight-medium: 600;
   --weight-strong: 700;
 
-  --canvas: #f0eef8;
-  --surface: #f9f9fd;
-  --surface-subtle: #f1f1f8;
-  --surface-hover: #eeedf9;
-  --surface-pressed: #e3dff5;
-  --line: #daddea;
-  --line-highlight: rgb(255 255 255 / 90%);
-  --stroke: #b8bbce;
-  --stroke-strong: #81859f;
-  --text: #202331;
-  --muted: #5f6577;
-  --accent: #6759c7;
-  --accent-hover: #5043a3;
-  --accent-pressed: #403480;
-  --accent-soft: #ebe8fa;
-  --accent-line: #b4abdc;
-  --accent-ink: #302951;
-  --rh-aurora-blue: #bbd7ff;
-  --rh-aurora-purple: #ddd0ff;
-  --rh-aurora-mint: #d2eee8;
-  --rh-aurora-pink: #f5deeb;
-  --success-text: #226452;
-  --success-bg: #e5f4ee;
-  --success-line: #bbded0;
-  --warning-text: #7a511f;
-  --warning-bg: #fcf2df;
-  --warning-line: #e9d2a9;
-  --danger-text: #97334d;
-  --danger-bg: #fbeaf0;
-  --danger-line: #e9becb;
-  --danger-fill: #963956;
-  --danger-hover: #7d2b48;
+  --canvas: #f5f7fb;
+  --surface: #fff;
+  --surface-subtle: #f7f9fc;
+  --surface-hover: #f1f5ff;
+  --surface-pressed: #eaf0ff;
+  --line: #e5e9f2;
+  --divider: #edf0f5;
+  --stroke: #d3dbea;
+  --stroke-strong: #98a2b3;
+  --heading: #101828;
+  --text: #344054;
+  --secondary: #475467;
+  --muted: #667085;
+  --disabled: #98a2b3;
+  --accent: #3563f6;
+  --accent-hover: #2554e8;
+  --accent-pressed: #1942c7;
+  --accent-soft: var(--surface-pressed);
+  --accent-line: #b2c7ff;
+  --accent-ink: var(--accent-pressed);
+  --violet: #8055f6;
+  --blue: #1687ff;
+  --cyan: #06b6d4;
+  --mint: #10b981;
+  --orange: #f97316;
+  --pink: #f45b8d;
+  --success-text: #087a55;
+  --success-bg: #e9faf2;
+  --success-line: #b4ebd5;
+  --warning-text: #a65a05;
+  --warning-bg: #fff5e5;
+  --warning-line: #f8d69f;
+  --danger-text: #d92d20;
+  --danger-bg: #fff0f0;
+  --danger-line: #ffc7c3;
+  --danger-fill: var(--danger-text);
+  --danger-hover: #b42318;
+  --info-text: #2554d8;
+  --info-bg: #edf4ff;
+  --processing-text: #6941c6;
+  --processing-bg: #f2eeff;
+  --neutral-bg: #f2f4f7;
   --on-strong: #fff;
+  --chart-1: var(--accent);
+  --chart-2: var(--violet);
+  --chart-3: #0891b2;
+  --chart-4: #059669;
+  --chart-5: #ea7b16;
+  --chart-6: #e84d85;
+  --chart-7: #4f46e5;
+  --chart-8: #0d9488;
+  --chart-9: #c2410c;
+  --chart-10: #64748b;
+  --gradient-primary: linear-gradient(135deg, var(--accent), #7548ee);
+  --gradient-blue: linear-gradient(135deg, #2563eb, var(--blue));
+  --gradient-cyan: linear-gradient(135deg, #0284c7, var(--cyan));
+  --gradient-purple: linear-gradient(135deg, #7548ee, #a855f7);
+  --gradient-green: linear-gradient(135deg, #059669, #14b8a6);
+  --gradient-orange: linear-gradient(135deg, #ea580c, #f59e0b);
+  --gradient-highlight: linear-gradient(120deg, var(--info-bg), #f3efff);
 
   --space-1: 4px;
   --space-2: 8px;
@@ -54,64 +86,64 @@
   --space-5: 20px;
   --space-6: 24px;
   --space-8: 32px;
-  --radius-control: 11px;
-  --radius-group: 15px;
-  --radius-card: 20px;
-  --radius-dialog: 24px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --radius-tag: 6px;
+  --radius-icon: 8px;
+  --radius-control: 10px;
+  --radius-group: 12px;
+  --radius-card: 16px;
+  --radius-dialog: 20px;
   --radius-pill: 999px;
   --control-small: 32px;
   --control-medium: 40px;
   --control-large: 48px;
   --control-height: var(--control-medium);
-  --topbar-height: 64px;
+  --topbar-height: var(--space-16);
   --gap: var(--space-4);
   --section-gap: var(--space-6);
   --action-gap: var(--space-2);
-  --field-gap: var(--space-1);
+  --field-gap: 6px;
   --control-padding: var(--space-3);
   --card-padding: var(--space-6);
   --page-padding: var(--space-6);
-  --motion-quick: 140ms;
-  --motion-progress: 950ms;
-  --ease-standard: cubic-bezier(.2, .7, .3, 1);
   --mobile-breakpoint: 820px;
 
-  --aurora-canvas:
-    radial-gradient(ellipse 65% 29rem at 88% -10rem, rgb(187 215 255 / 44%), transparent),
-    radial-gradient(ellipse 48% 28rem at 5% -13rem, rgb(221 208 255 / 52%), transparent);
-  --aurora-panel:
-    radial-gradient(ellipse at 96% -22%, rgb(187 215 255 / 48%), transparent 58%),
-    radial-gradient(ellipse at 1% 112%, rgb(221 208 255 / 45%), transparent 65%), var(--surface);
-  --raised-fill: linear-gradient(145deg, #fdfdff, #f6f5fb);
-  --inset-fill: #eeedf5;
-  --input-fill: #f4f4fa;
-  --accent-gradient: linear-gradient(110deg, var(--rh-aurora-purple), #cecff9 54%, var(--rh-aurora-blue));
-  --shadow-raised: 6px 6px 16px rgb(160 164 190 / 16%), -5px -5px 14px rgb(255 255 255 / 68%), inset 0 1px var(--line-highlight);
-  --shadow-raised-small: 2px 3px 6px rgb(108 107 151 / 12%), inset 0 1px var(--line-highlight);
-  --shadow-inset: inset 1px 2px 4px rgb(114 117 150 / 10%), inset -1px -1px 3px rgb(255 255 255 / 80%);
-  --shadow-floating: 8px 16px 44px rgb(67 64 101 / 20%), 0 3px 8px rgb(85 81 114 / 9%), inset 0 1px var(--line-highlight);
-  --shadow-accent: 2px 4px 9px rgb(121 113 181 / 22%), inset 0 1px rgb(255 255 255 / 68%);
-  --overlay: rgb(42 41 65 / 29%);
+  --shadow-xs: 0 1px 2px rgb(16 24 40 / 4%);
+  --shadow-sm: 0 2px 4px rgb(16 24 40 / 5%);
+  --shadow-md: 0 4px 12px rgb(16 24 40 / 7%);
+  --shadow-lg: 0 12px 32px rgb(16 24 40 / 10%);
+  --shadow-xl: 0 20px 60px rgb(16 24 40 / 16%);
+  --shadow-brand: 0 6px 18px rgb(53 99 246 / 20%);
+  --focus-ring: 0 0 0 3px rgb(53 99 246 / 16%);
+  --overlay: rgb(16 24 40 / 38%);
+
+  --motion-instant: 80ms;
+  --motion-fast: 140ms;
+  --motion-normal: 220ms;
+  --motion-medium: 300ms;
+  --motion-slow: 420ms;
+  --motion-chart: 700ms;
+  --motion-number: 900ms;
+  --motion-progress: 950ms;
+  --motion-shimmer: 1600ms;
+  --stagger: 40ms;
+  --ease-standard: cubic-bezier(.2,0,0,1);
+  --ease-out: cubic-bezier(.16,1,.3,1);
+  --ease-in: cubic-bezier(.4,0,1,1);
+  --ease-spring: cubic-bezier(.34,1.56,.64,1);
+  --ease-emphasized: cubic-bezier(.22,1,.36,1);
 
   font: var(--font-body)/var(--line-body) var(--font-family);
   font-variant-numeric: tabular-nums;
   color: var(--text);
-  background: var(--aurora-canvas), var(--canvas);
-  background-attachment: fixed;
+  background: var(--canvas);
 }
 
 [data-control-size="small"] { --control-height: var(--control-small); }
 [data-control-size="medium"] { --control-height: var(--control-medium); }
 [data-control-size="large"] { --control-height: var(--control-large); }
-
 @media (max-width: 680px) {
-  :root {
-    --page-padding: var(--space-4);
-    --section-gap: var(--space-4);
-    --card-padding: var(--space-4);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :root { --motion-quick: 0ms; }
+  :root { --page-padding: var(--space-4); --section-gap: var(--space-4); --card-padding: var(--space-4); }
 }

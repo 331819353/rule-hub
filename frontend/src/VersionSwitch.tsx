@@ -1,7 +1,7 @@
-import { GitBranch } from 'lucide-react'
+import { Download, GitBranch } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { APIError, admin, collect, formatTime, resources, type JsonObject, type Resource, type ResourceType, type Version } from './api'
-import { Button, Empty, ErrorNotice, Guidance, InfoPairs, Loading, Status, useLoad } from './ui'
+import { DialogHeading, Button, Empty, ErrorNotice, Guidance, InfoPairs, Loading, Status, useLoad } from './ui'
 
 type ReleaseImpact = { kind: ResourceType; code: string; name: string; version: number; warning?: string }
 type SwitchPlan = {
@@ -137,10 +137,11 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
     }}><GitBranch size={16} aria-hidden="true" />版本</Button>
     <dialog className="dialog dialog-panes version-switch-dialog" ref={dialog} aria-labelledby={titleId}
       onClose={() => setOpen(false)} onCancel={event => {
-        if (pending || !showList) event.preventDefault()
-        if (!pending && !showList) selectVersion(null)
+        // 只读详情的关闭按钮与底部「关闭」一致。切换审核仍退回列表，提交中禁止关闭。
+        if (pending || chosen) event.preventDefault()
+        if (!pending && chosen) selectVersion(null)
       }}>
-      <h2 id={titleId} ref={listHeading} tabIndex={-1}>{label}版本</h2>
+      <DialogHeading id={titleId} headingRef={listHeading} icon={GitBranch} pending={pending}>{label}版本</DialogHeading>
       <div className="fields dialog-body">
         {versions.loading && <Loading label="正在加载发布版本" />}
         <ErrorNotice error={versions.error} retry={versions.reload} />
@@ -182,7 +183,7 @@ export function VersionSwitch({ label, path, csrf, saved, localConfig, dirty, ca
                 <strong>草稿修订 {item.draftRevision} · 基于 v{item.baseVersion}</strong>
                 <span className="muted">{formatTime(item.createdAt)}</span>
               </div>
-              <Button className="compact-button" onClick={() => void downloadSavedBackup(item)}>下载备份</Button>
+              <Button className="compact-button" onClick={() => void downloadSavedBackup(item)}><Download size={16} aria-hidden />下载备份</Button>
             </li>)}
           </ul>
         </details>}

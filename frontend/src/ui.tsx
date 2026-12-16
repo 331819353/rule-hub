@@ -1,24 +1,34 @@
-import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, Inbox, Info, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
+import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, Inbox, Info, SearchX, ShieldAlert, type LucideIcon, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
+import { useIndicator, useReveal } from './Motion'
 export { DateInput } from './DateInput'
 
-export function useLoad<T>(loader: (signal: AbortSignal) => Promise<T>, key: string) {
-  const [state, setState] = useState<{ data?: T; error?: unknown; loading: boolean }>({ loading: true })
+/** 仅在调用方明确要求时保留同一资源的上次结果，避免局部刷新卸载列表并使页面高度骤降。 */
+export function useLoad<T>(loader: (signal: AbortSignal) => Promise<T>, key: string,
+  { keepDataOnReload = false }: { keepDataOnReload?: boolean } = {}) {
+  const [state, setState] = useState<{ key: string; data?: T; error?: unknown; loading: boolean }>({ key, loading: true })
   const [revision, setRevision] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
-    setState({ loading: true })
+    setState(previous => ({ key, loading: true, data: keepDataOnReload && previous.key === key ? previous.data : undefined }))
     loader(controller.signal).then(data => {
-      if (!controller.signal.aborted) setState({ data, loading: false })
+      if (!controller.signal.aborted) setState({ key, data, loading: false })
     }).catch(error => {
-      if (!controller.signal.aborted) setState({ error, loading: false })
+      if (controller.signal.aborted) return
+      // 断网或服务暂时不可用时允许重试。权限变更或资源失效必须移除旧内容。
+      const temporary = error instanceof TypeError || (error instanceof APIError && error.status >= 500)
+      setState(previous => ({
+        key, error, loading: false,
+        data: keepDataOnReload && temporary && previous.key === key ? previous.data : undefined,
+      }))
     })
     return () => controller.abort()
   // Each key represents the input used by the loader.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, revision])
-  return { ...state, reload: () => setRevision(value => value + 1) }
+  }, [key, revision, keepDataOnReload])
+  const { key: loadedKey, ...result } = state
+  return { ...(keepDataOnReload && loadedKey !== key ? { loading: true } : result), reload: () => setRevision(value => value + 1) }
 }
 
 export function Button({
@@ -30,7 +40,7 @@ export function Button({
   tooltip?: string
   ref?: Ref<HTMLButtonElement>
 }) {
-  const hint = tooltip ?? title
+  const hint = tooltip ?? title ?? (className.includes('icon-button') ? props['aria-label'] : undefined)
   const hintId = useId()
   const bubble = useRef<HTMLSpanElement>(null)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -60,7 +70,7 @@ export function Button({
 
   function showHint(trigger: HTMLButtonElement) {
     const element = bubble.current
-    if (!element || trigger.getAttribute('aria-expanded') === 'true') return
+    if (!element || (trigger.hasAttribute('aria-haspopup') && trigger.getAttribute('aria-expanded') === 'true')) return
     window.clearTimeout(dismissTimer.current)
     if (element.matches(':popover-open')) return
     anchor.current = trigger
@@ -71,11 +81,11 @@ export function Button({
         hideHint()
         return
       }
-      const { width, height } = element.getBoundingClientRect()
+      const { offsetWidth: width, offsetHeight: height } = element
       const left = bounds.left + (bounds.width - width) / 2
       const top = bounds.bottom + height + 16 > window.innerHeight ? bounds.top - height - 8 : bounds.bottom + 8
       element.style.left = Math.max(8, Math.min(left, window.innerWidth - width - 8)) + 'px'
-      element.style.top = Math.max(8, top) + 'px'
+      element.style.top = Math.max(8, Math.min(top, window.innerHeight - height - 8)) + 'px'
     }
 
     listeners.current?.abort()
@@ -118,6 +128,22 @@ export function Button({
   </>
 }
 
+/** 共用原生弹窗标题栏。关闭按钮沿用取消事件，让发布、保存和版本回退仍能阻止关闭。 */
+export function DialogHeading({ id, children, icon: Icon, pending, headingRef }: {
+  id: string; children: ReactNode; icon?: LucideIcon; pending?: boolean; headingRef?: Ref<HTMLHeadingElement>
+}) {
+  return <div className="dialog-heading">
+    {Icon && <Icon size={20} aria-hidden />}
+    <h2 id={id} ref={headingRef} tabIndex={headingRef ? -1 : undefined}>{children}</h2>
+    <Button className="icon-button" aria-label="关闭窗口" disabled={pending} onClick={event => {
+      const dialog = event.currentTarget.closest('dialog')
+      if (!dialog) return
+      if (typeof dialog.requestClose === 'function') dialog.requestClose()
+      else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
+    }}><X size={18} aria-hidden /></Button>
+  </div>
+}
+
 export function ConfirmDialog({ open, title, description, confirmLabel, onConfirm, onDismiss, pending, pendingLabel, error, danger }: {
   open: boolean
   title: string
@@ -138,9 +164,11 @@ export function ConfirmDialog({ open, title, description, confirmLabel, onConfir
     if (open && element && !element.open) element.showModal()
     if (!open && element?.open) element.close()
   }, [open])
-  return <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={descriptionId}
+  return <dialog className="dialog confirm-dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={descriptionId}
     onCancel={event => { event.preventDefault(); if (!pending) onDismiss() }}>
-    <h2 id={titleId}>{title}</h2>
+    <h2 id={titleId} className="dialog-heading" data-danger={danger || undefined}>
+      {danger ? <TriangleAlert size={21} aria-hidden /> : <Info size={21} aria-hidden />}{title}
+    </h2>
     <p id={descriptionId}>{description}</p>
     <ErrorNotice error={error} />
     <div className="dialog-actions">
@@ -190,17 +218,28 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
 
 export function OrderButtons({ name, index, length, move }: { name: string; index: number; length: number; move: (from: number, to: number) => void }) {
   return <div className="order-buttons">
-    <Button aria-label={`上移${name}`} title="上移" aria-disabled={index === 0} onClick={() => index > 0 && move(index, index - 1)}><ArrowUp size={15} /></Button>
-    <Button aria-label={`下移${name}`} title="下移" aria-disabled={index === length - 1} onClick={() => index < length - 1 && move(index, index + 1)}><ArrowDown size={15} /></Button>
+    <Button aria-label={`上移${name}`} title="上移" aria-disabled={index === 0} onClick={() => index > 0 && move(index, index - 1)}><ArrowUp size={16} /></Button>
+    <Button aria-label={`下移${name}`} title="下移" aria-disabled={index === length - 1} onClick={() => index < length - 1 && move(index, index + 1)}><ArrowDown size={16} /></Button>
   </div>
 }
 
-export function Card({ title, subtitle, children, className = '', actions, tone }: {
-  title?: string; subtitle?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'
+/** 标签栏只处理选中指示条，链接和按钮仍使用页面提供的路由或切换函数。 */
+export function Tabs({ label, active, children, buttons = false }: {
+  label: string; active: string; children: ReactNode; buttons?: boolean
 }) {
-  return <section className={`card ${className}`} data-tone={tone}>
+  const ref = useRef<HTMLElement>(null)
+  useIndicator(ref, active)
+  return <nav ref={ref} className="route-tabs" aria-label={label} role={buttons ? 'group' : undefined}>{children}</nav>
+}
+
+/** 卡片的标题、操作和说明均按需呈现。保留子元素结构，兼容表格、编辑器和报告布局。 */
+export function Card({ title, subtitle, children, className = '', actions, tone, icon: Icon }: {
+  title?: string; subtitle?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'; icon?: LucideIcon
+}) {
+  const ref = useReveal<HTMLElement>()
+  return <section ref={ref} className={`card ${className}`} data-tone={tone}>
     {(title || subtitle || actions) && <div className="card-heading">
-      {(title || subtitle) && <div>{title && <h2>{title}</h2>}{subtitle && <p>{subtitle}</p>}</div>}
+      {(title || subtitle) && <div>{title && <h2>{Icon && <Icon size={20} aria-hidden />}{title}</h2>}{subtitle && <p>{subtitle}</p>}</div>}
       {actions && <div className="actions">{actions}</div>}
     </div>}
     {children}
@@ -217,7 +256,7 @@ export function PageHead({ title, description, breadcrumb, actions, status }: { 
   </header>
 }
 
-export function Badge({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'success' | 'warning' | 'primary' | 'danger' }) {
+export function Badge({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'success' | 'warning' | 'primary' | 'danger' | 'processing' }) {
   return <span className={`badge badge-${tone}`}>{children}</span>
 }
 
@@ -226,8 +265,14 @@ export function ProgressSpinner() {
   return <LoaderCircle className="progress-spinner" size={16} aria-hidden="true" />
 }
 
-export function Loading({ label = '正在加载' }: { label?: string }) {
-  return <div role="status" className="loading"><ProgressSpinner />{label}</div>
+/** 局部请求沿用紧凑提示。列表、指标与详情首次等待时以相应结构预留阅读空间。 */
+export function Loading({ label = '正在加载', shape }: {
+  label?: string; shape?: 'metrics' | 'table' | 'detail' | 'report' | 'library' | 'chart'
+}) {
+  return <div role="status" className="loading" data-shape={shape}>
+    <span className={shape ? 'sr-only' : 'loading-label'}>{!shape && <ProgressSpinner />}{label}</span>
+    {shape && <div aria-hidden className="skeleton"><i/><i/><i/></div>}
+  </div>
 }
 
 export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => void }) {
@@ -274,8 +319,19 @@ export function IssueList({ issues }: { issues?: Issue[] }) {
   return <ul className="issues">{issues.map((issue, index) => <li key={index}>{issue.message}{issue.field && <code>{issue.field}</code>}</li>)}</ul>
 }
 
-export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
-  return <div className="empty"><div className="empty-message"><Inbox size={17} aria-hidden="true" /><p>{children}</p></div>{action}</div>
+/** 通过不同图标和原有业务说明区分权限、筛选与空列表。按钮只由业务页传入。 */
+export function Empty({ children, action, kind = 'empty' }: {
+  children: ReactNode; action?: ReactNode; kind?: 'empty' | 'filter' | 'denied'
+}) {
+  const Icon = kind === 'denied' ? ShieldAlert : kind === 'filter' ? SearchX : Inbox
+  return <div className="empty" data-kind={kind}><div className="empty-message">
+    <span className="empty-symbol"><Icon size={32} aria-hidden /></span><p>{children}</p>
+  </div>{action}</div>
+}
+
+/** 只根据上游声明的数值类型右对齐。保留编码、原始精度、空值与业务格式。 */
+export function numericColumn(type?: string) {
+  return /^(number|integer|int|bigint|float|double|decimal|numeric|money)(?:$|\()/i.test(type || '') ? 'numeric' : undefined
 }
 
 export function TableScroll({ children, label }: { children: ReactNode; label: string }) {
@@ -291,12 +347,12 @@ export function TextInput({ label, hint, ...props }: React.InputHTMLAttributes<H
       aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
 }
 
-export function TextArea({ label, hint, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { label: string; hint?: string }) {
+export function TextArea({ label, hint, inputRef, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { label: string; hint?: string; inputRef?: Ref<HTMLTextAreaElement> }) {
   const labelId = useId()
   const hintId = labelId + '-hint'
   const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
   return <label className="field"><span id={labelId}>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
-    <textarea {...props} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
+    <textarea {...props} ref={inputRef} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
       aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
 }
 
@@ -375,8 +431,8 @@ export function Status({ status }: { status?: string }) {
     revoked: '已撤销', expired: '已过期', published: '已发布', registered: '已登记',
   }
   const tone = ['active', 'enabled', 'success', 'succeeded', 'passed', 'current', 'published', 'registered'].includes(status || '') ? 'success'
-    : ['failed', 'revoked', 'expired'].includes(status || '') ? 'danger' : 'neutral'
-  return <Badge tone={tone}>{status ? labels[status] || status : '未测试'}</Badge>
+    : ['failed', 'revoked', 'expired'].includes(status || '') ? 'danger' : status === 'testing' ? 'processing' : status === 'draft' ? 'warning' : 'neutral'
+  return <Badge tone={tone}><i className="status-dot" aria-hidden />{status ? labels[status] || status : '未测试'}</Badge>
 }
 
 export function JsonView({ value, label }: { value: JsonObject | unknown[]; label: string }) {
@@ -388,5 +444,5 @@ export function AddButton({ children, onClick }: { children: ReactNode; onClick:
 }
 
 export function RemoveButton({ name, onClick }: { name: string; onClick: () => void }) {
-  return <Button className="icon-button" title={name} aria-label={name} onClick={onClick}><X size={17} aria-hidden="true" /></Button>
+  return <Button className="icon-button" data-danger title={name} aria-label={name} onClick={onClick}><X size={17} aria-hidden="true" /></Button>
 }

@@ -1,11 +1,11 @@
 import { GripVertical, Plus } from 'lucide-react'
-import { lazy, Suspense, useContext, useEffect, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { adminPath, arrayValue, objectValue, textValue, type JsonObject } from './api'
 import type { PublishedResource } from './ConfigFields'
 import { DesignMarkdown } from './DesignMarkdown'
 import { RuleSummary } from './RuleSummary'
-import { newTopicSection, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
-import { Badge, Button, Card, Empty, ErrorNotice, FormValidityContext, Loading, OrderButtons, RemoveButton, SearchInput, Select, TextArea, TextInput } from './ui'
+import { newTopicSection, publishedTopicUnits, topicSectionUnitCode, topicUnitName, topicUnitReleases, topicUnitRule, topicUnitVersion, type UnitVersions } from './topicUnits'
+import { DialogHeading, Badge, Button, Card, Empty, ErrorNotice, FormValidityContext, Loading, OrderButtons, RemoveButton, SearchInput, Select, TextArea, TextInput } from './ui'
 
 type EditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 type Attachment = { attachmentId: string; name: string; size: number }
@@ -88,8 +88,8 @@ function UnitCardContent({ unit, heading: Heading = 'h4' }: {
     const description = textValue(unit.config?.description).trim()
     return <div className="topic-unit-content">
       <section aria-labelledby={id + '-scene'}>
-        <Heading id={id + '-scene'}>数据单元概览</Heading>
-        <p className="muted">{description || `包含 ${datasets.length || 1} 个数据集，编制主题时仅展示各数据集的授权记录数。`}</p>
+        <Heading id={id + '-scene'}>单元概览</Heading>
+        <p className="muted">{description || `包含 ${datasets.length || 1} 个数据集。`}</p>
       </section>
     </div>
   }
@@ -118,8 +118,12 @@ function UnitCardDetails({ unit, compact }: { unit: PublishedResource; compact: 
   </details>
 }
 
-function pickerUnitKey(unit: PublishedResource) {
-  return unit.kind + ':' + unit.code
+/** 旧章节仍按保存的单元版本回显，说明规则未发布、停用或版本不匹配的原因。 */
+function unitRuleSummary(rule: PublishedResource | undefined, compatible: boolean) {
+  if (!rule) return '暂无已发布的规则，按数据集展示授权记录数。'
+  if (rule.disabled) return '该单元的规则配置已停用，请先启用规则配置。'
+  if (!compatible) return `规则绑定的是分析单元 v${rule.config?.analysisUnitVersion}，请选择该版本或重新发布规则。`
+  return `自动应用「${textValue(rule.config?.name) || rule.code}」规则 v${rule.version}`
 }
 
 export function TopicUnitConfiguration({ config, change, readOnly, result }: EditProps & {
@@ -127,18 +131,13 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
   base?: string
 }) {
   const versions = result.data ?? []
-  const available = versions.filter(version => (version.kind === 'rule-configurations' || version.kind === 'scenes') && version.status === 'current')
-    .sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'rule-configurations' ? -1 : 1
-      return textValue(a.config?.name).localeCompare(textValue(b.config?.name), 'zh-CN', { numeric: true })
-    })
+  const published = useMemo(() => publishedTopicUnits(versions), [versions])
   const sections = arrayValue<JsonObject>(config.sections)
   const [position, setPosition] = useState('')
   const [dropTarget, setDropTarget] = useState<number | null>(null)
   const [choosing, setChoosing] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
   const [query, setQuery] = useState('')
-  const [kindFilter, setKindFilter] = useState<'all' | 'rule-configurations' | 'scenes'>('all')
   const reportValidity = useContext(FormValidityContext)
   const validityId = useId()
 
@@ -152,12 +151,16 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
     return () => reportValidity(validityId, false)
   }, [invalidSectionCode, reportValidity, validityId])
 
-  const addedKeys = new Set(sections.map(section => (section.ruleConfiguration ? 'rule-configurations:' : 'scenes:') + textValue(section.sceneCode)))
+  // 以本主题当前表单里的单元编码去重，改标题、章节编码或引用版本都不影响判断。
+  // 先排除已添加项，再执行搜索和选择，移除章节后对应单元立即恢复可选。
+  const addedKeys = new Set(sections.map(section => topicSectionUnitCode(versions, section)))
+  const available = published.filter(unit => !addedKeys.has(unit.code))
+  const allAdded = published.length > 0 && available.length === 0
   const visible = available.filter(unit =>
-    (kindFilter === 'all' || unit.kind === kindFilter) &&
     (textValue(unit.config?.name) + ' ' + unit.code).toLowerCase().includes(query.trim().toLowerCase()),
   )
-  const unaddedVisible = visible.filter(unit => !addedKeys.has(pickerUnitKey(unit)))
+  // 弹窗打开期间可能刷新发布状态。按最新候选还原选择，保留跨搜索的选择顺序。
+  const selectedUnits = picked.flatMap(key => available.find(unit => unit.code === key) ?? [])
   const dialog = useRef<HTMLDialogElement>(null)
   const dialogTitle = useId()
   const dragging = useRef<number | null>(null)
@@ -173,26 +176,29 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
     change({ ...config, sections: sections.map((item, pos) => pos === index ? { ...item, ...patch } : item) })
   }
 
+  /** 单选和批量添加共用入口，按单元编码拦截已存在的引用和同批次的重复选择。 */
   function add(units: PublishedResource[]) {
-    if (readOnly || !units.length) return
+    if (readOnly) return
+    const unique = new Map(units.filter(unit => !addedKeys.has(unit.code)).map(unit => [unit.code, unit]))
+    if (!unique.size) return
     const usedCodes = new Set(sections.map(item => textValue(item.sectionCode).trim()).filter(Boolean))
-    change({ ...config, sections: [...sections, ...units.map(u => newTopicSection(u, usedCodes))] })
+    change({ ...config, sections: [...sections, ...Array.from(unique.values(), unit => newTopicSection(unit, usedCodes))] })
     dialog.current?.close()
   }
 
-  return <Card title="单元配置" actions={!readOnly && <Button aria-haspopup="dialog" disabled={!available.length} onClick={() => {
+  return <Card className="topic-unit-list" title="单元配置" actions={!readOnly && <Button primary aria-haspopup="dialog" disabled={!available.length} onClick={() => {
     setChoosing(true)
     setQuery('')
-    setKindFilter('all')
     setPicked([])
     dialog.current?.showModal()
   }}><Plus size={16} aria-hidden="true" />添加单元</Button>}>
     <div className="fields">
       <span className="sr-only" role="status">{position}</span>
-      {result.loading && <Loading label="正在读取已发布的规则配置与分析单元" />}
+      {result.loading && <Loading label="正在读取分析单元和已发布规则" />}
       <ErrorNotice error={result.error} retry={result.reload} />
-      {sections.length === 0 && !result.loading && !result.error && <Empty>
-        {readOnly ? '暂无分析单元。' : available.length ? '点击右上角「添加单元」，选择已发布的规则配置或分析单元编排到主题中。' : '发布规则配置或分析单元后可添加到主题。'}
+      {!readOnly && allAdded && <p className="muted" role="status">当前可用的分析单元已全部添加。</p>}
+      {!result.loading && !result.error && (!sections.length || !readOnly && !published.length) && <Empty>
+        {readOnly ? '暂无分析单元。' : available.length ? '点击「添加单元」，选择已绑定并发布规则配置的分析单元。' : '暂无可添加的分析单元。请先发布分析单元，再为其当前版本绑定并发布规则配置。'}
       </Empty>}
       {sections.length > 0 && <ol className="topic-units" aria-label="已添加的分析单元">
         {sections.map((section, index) => {
@@ -205,8 +211,9 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
           const unit = topicUnitVersion(versions, section)
           const releases = topicUnitReleases(versions, section)
           const latest = releases.find(version => version.status === 'current')
-          const selectedVersion = section.followCurrent ? 'current'
-            : section.sceneVersion === 0 ? String(latest?.version ?? '') : String(section.sceneVersion ?? '')
+          const selectedVersion = section.followCurrent || section.sceneVersion === 0 ? 'current' : String(section.sceneVersion ?? '')
+          const rule = topicUnitRule(versions, unit)
+          const compatible = !!rule && !rule.disabled && !!unit && rule.config?.analysisUnitVersion === unit.version
           return <li className="editor-item topic-unit-preview" key={index} data-drop-target={dropTarget === index && dragging.current !== index}
             onDragOver={event => {
               if (dragging.current === null || readOnly) return
@@ -232,17 +239,18 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 event.dataTransfer.setData('text/plain', name)
               }} onDragEnd={() => { dragging.current = null; setDropTarget(null) }} title="拖动调整单元顺序"><GripVertical size={16} aria-hidden="true" /></span>}
               {name}{' '}
-              <Badge tone={section.ruleConfiguration ? 'primary' : 'neutral'}>{section.ruleConfiguration ? '规则配置' : '分析单元'}</Badge>
+              <Badge>分析单元</Badge>
             </h3>
               <div className="actions topic-unit-tools">
                 {!readOnly && sections.length > 1 && <OrderButtons name={name} index={index} length={sections.length} move={move} />}
                 <div className="topic-version-actions">
                   {readOnly || releases.length === 0
                     ? <Badge>{unit ? (section.followCurrent ? '跟随当前发布版本 · ' : '') + 'v' + unit.version : '版本不可用'}</Badge>
-                    : <select aria-label={name + '的引用版本'} value={selectedVersion} onChange={event => {
+                    : <select aria-label={name + (section.ruleConfiguration ? '的规则版本' : '的引用版本')} value={selectedVersion} onChange={event => {
                       const followCurrent = event.target.value === 'current'
                       const sceneVersion = followCurrent ? 0 : Number(event.target.value)
-                      updateSection(index, { sceneVersion, followCurrent: followCurrent || undefined })
+                      // 单元版本 0 在发布时固定，旧式规则引用才支持发布后继续跟随。
+                      updateSection(index, { sceneVersion, followCurrent: section.ruleConfiguration && followCurrent ? true : undefined })
                     }}>
                       <option value="current" disabled={!latest}>
                         跟随当前发布版本{latest ? ' · v' + latest.version : '（不可用）'}
@@ -263,29 +271,25 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '外部接口按 sectionCode 指定单章节查询时使用。'}
                 onChange={event => updateSection(index, { sectionCode: event.target.value })} />
             </div>
-            {unit ? <UnitCardDetails unit={unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
+            {unit?.kind === 'scenes' && <p className="muted">{unitRuleSummary(rule, compatible)}</p>}
+            {unit?.kind === 'rule-configurations' && <p className="muted">分析单元 {topicSectionUnitCode(versions, section)} · 沿用原规则版本 v{unit.version}</p>}
+            {unit ? <UnitCardDetails unit={compatible ? rule : unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
           </li>
         })}
       </ol>}
     </div>
     {!readOnly && <dialog className="dialog topic-unit-picker" ref={dialog} aria-labelledby={dialogTitle} onClose={() => setChoosing(false)}>
-      <h2 id={dialogTitle}>添加单元</h2>
+      <DialogHeading id={dialogTitle}>添加单元</DialogHeading>
       {choosing && <div className="topic-picker-body">
         <div className="actions topic-picker-toolbar">
           <SearchInput label="搜索已发布单元" placeholder="按名称或编码搜索" autoFocus value={query} onChange={event => setQuery(event.target.value)} />
-          <Select label="单元类型" value={kindFilter} onChange={event => setKindFilter(event.target.value as 'all' | 'rule-configurations' | 'scenes')}>
-            <option value="all">全部已发布（{available.length}）</option>
-            <option value="rule-configurations">已发布规则配置</option>
-            <option value="scenes">已发布纯分析单元</option>
-          </Select>
-          <Button disabled={!unaddedVisible.length || unaddedVisible.every(unit => picked.includes(pickerUnitKey(unit)))}
-            onClick={() => setPicked([...new Set([...picked, ...unaddedVisible.map(pickerUnitKey)])])}>全选未添加结果</Button>
+          <Button disabled={visible.every(unit => picked.includes(unit.code))}
+            onClick={() => setPicked([...new Set([...picked, ...visible.map(unit => unit.code)])])}>全选未添加结果</Button>
           <Button disabled={!picked.length} onClick={() => setPicked([])}>清空选择</Button>
         </div>
         <ul className="topic-picker-results">{visible.map(unit => {
           const name = textValue(unit.config?.name).trim() || '未命名分析单元'
-          const key = pickerUnitKey(unit)
-          const alreadyAdded = addedKeys.has(key)
+          const key = unit.code
           return <li className="topic-picker-item" key={key}>
             <div className="topic-picker-item-heading">
               <label className="topic-checkbox">
@@ -294,11 +298,9 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 <strong>{name}</strong>
               </label>
               <div className="actions">
-                <Badge tone={unit.kind === 'rule-configurations' ? 'primary' : 'neutral'}>{unit.kind === 'rule-configurations' ? '规则配置' : '分析单元'}</Badge>
                 <Badge>v{unit.version}</Badge>
-                {alreadyAdded && <Badge tone="warning">已添加</Badge>}
-                <Button aria-label={(alreadyAdded ? '再次添加' : '添加') + name} onClick={() => add([unit])}>
-                  <Plus size={16} aria-hidden="true" />{alreadyAdded ? '再次添加' : '添加'}
+                <Button aria-label={'添加' + name} onClick={() => add([unit])}>
+                  <Plus size={16} aria-hidden="true" />添加
                 </Button>
               </div>
             </div>
@@ -306,16 +308,13 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
             <UnitCardDetails unit={unit} compact={available.length > 3} />
           </li>
         })}
-        {!visible.length && <li className="topic-picker-empty"><Empty>没有匹配的已发布单元。</Empty></li>}
+        {!visible.length && <li className="topic-picker-empty"><Empty>没有匹配的分析单元。这里只显示本主题尚未添加且已绑定并发布规则配置的单元。</Empty></li>}
         </ul>
       </div>}
       <div className="dialog-actions">
         <Button onClick={() => dialog.current?.close()}>取消</Button>
-        <Button primary disabled={!picked.length} onClick={() => add(picked.flatMap(key => {
-          const unit = available.find(option => pickerUnitKey(option) === key)
-          return unit ? [unit] : []
-        }))}>
-          添加所选单元{picked.length > 0 ? '（' + picked.length + '）' : ''}
+        <Button primary disabled={!selectedUnits.length} onClick={() => add(selectedUnits)}>
+          添加所选单元{selectedUnits.length > 0 ? '（' + selectedUnits.length + '）' : ''}
         </Button>
       </div>
     </dialog>}

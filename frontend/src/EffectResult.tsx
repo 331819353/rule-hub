@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { admin, adminPreviewStream, APIError, formatTime, textValue, type JsonObject } from './api'
 import { makeParams } from './Preview'
+import { FileBarChart2, History } from 'lucide-react'
 import { Badge, Button, Card, Empty, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
 import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
@@ -164,7 +165,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
     </small>}
     {anyReady && <section className="unit-processed-conclusion" aria-label="综合结论">
       {running ? <Loading label="正在按规则分析全量数据并生成单元结论" />
-        : historyLoading && !shown ? <Loading label="正在读取历史预览" />
+        : historyLoading && !shown ? <Loading shape="report" label="正在读取历史预览" />
         : !shown ? <Empty>尚未生成效果预览，点击「生成预览」开始生成。</Empty>
         : 'error' in shown ? <PreviewProcessingNotice error={shown.error} fallback="分析单元结论暂未生成。" />
         : shown.data.unitConclusion ? <TopicConclusion report={shown.data.unitConclusion} label="综合结论" datasetNames={datasetNameMap} />
@@ -261,7 +262,7 @@ function TopicPreviewResults({ result, pending, fromHistory, generatedAt, sectio
   const timestamp = generatedAt ?? result.generatedAt ?? result.cachedAt
   return <div className="fields topic-preview-results">
     {!pending && (fromHistory
-      ? <small>历史预览{timestamp ? ' · 生成于 ' + formatTime(timestamp) : ''}</small>
+      ? <small className="history-stamp"><History size={16} aria-hidden />历史预览{timestamp ? ' · 生成于 ' + formatTime(timestamp) : ''}</small>
       : timestamp ? <small>生成于 {formatTime(timestamp)}</small> : null)}
     {pending && <Loading label="正在按全量数据生成分析结论" />}
     {!pending && limited && <Guidance><p role="status">{hasConclusions
@@ -269,7 +270,7 @@ function TopicPreviewResults({ result, pending, fromHistory, generatedAt, sectio
     {!pending && <section className="card-stack" aria-label="分析结论">
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} sectionNames={sectionNames} />}
       {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} sectionNames={sectionNames} />}
-      {!hasConclusions && !limited && <Empty>当前检索条件下暂无可展示的结论。</Empty>}
+      {!hasConclusions && !limited && <Empty kind="filter">当前检索条件下暂无可展示的结论。</Empty>}
     </section>}
     {!!result.notices?.length && <Guidance><ul className="topic-preview-notes">{result.notices.map((notice, index) => <li key={index}>{notice}</li>)}</ul></Guidance>}
   </div>
@@ -427,7 +428,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
       .filter(([k, v]) => Boolean(k && v)),
   )
 
-  return <Card title="效果预览" className="topic-effect-card" actions={<>
+  return <Card icon={FileBarChart2} title="效果预览" className="topic-effect-card" actions={<>
     <Button primary={names.length === 0} className="compact-button" busy={running} disabled={!body || running}
       onClick={() => triggerGenerate(hasHistory || hasDisplayedResult)}>
       {running ? '正在生成…' : hasHistory || hasDisplayedResult ? '重新生成预览' : '生成预览'}
@@ -478,7 +479,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
         <small id={previewHintId}>留空时使用已配置的默认值，修改后点击「按检索条件预览」更新。</small>
         {search?.error && <Guidance tone="warning"><span role="status">{search.error}</span></Guidance>}
       </form>}
-      {historyState.status === 'loading' && !displayed ? <Loading label="正在读取历史预览" />
+      {historyState.status === 'loading' && !displayed ? <Loading shape="report" label="正在读取历史预览" />
         : !hasUnits ? <Empty>添加分析单元后可生成主题预览。</Empty>
         : !valid && !displayed ? <Guidance tone="warning">当前主题配置有待完善。</Guidance>
         : assetsUnavailable && !displayed ? assets.loading ? <Loading label="正在读取检索参数" />

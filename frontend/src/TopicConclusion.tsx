@@ -2,6 +2,7 @@ import { Fragment, createElement, type ReactNode } from 'react'
 import { FileBarChart2 } from 'lucide-react'
 import { textValue } from './api'
 import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
+import { ComparisonChart, type ComparisonRow } from './Visualization'
 import { TableScroll } from './ui'
 import { NumberCheckSummary, ProcessedDatasets, RecomputeSummary, VerificationSummary, type NumberCheck, type ProcessedDataset, type ProcessingVerification, type RecomputeCheck } from './ProcessedDatasets'
 
@@ -70,26 +71,52 @@ export type TopicConclusionReport = {
   unverified?: string[]
 }
 
+/**
+ * 只比较报告中明确标注的同一完成率。缺列、混合口径、过长或无法安全绘制时只显示原表。
+ * 不分析自由文本、不排序、不推断达标状态，图中数值沿用原小数与百分号。
+ */
+function completionSeries(columns: string[], rows: string[][]) {
+  const headings = columns.map(stripInlineHtml)
+  const name = headings.indexOf('对象')
+  const result = headings.indexOf('结果')
+  const period = headings.indexOf('期间')
+  if (name < 0 || result < 0 || rows.length < 2 || rows.length > 12) return
+  const items: ComparisonRow[] = []
+  for (const row of rows) {
+    const label = stripInlineHtml(row[name] || '').trim()
+    const rate = /^完成率\s*(\d{1,8}(?:\.\d{1,6})?%)$/.exec(stripInlineHtml(row[result] || '').trim())
+    if (!label || !rate) return
+    items.push({id: String(items.length), label, value: parseFloat(rate[1]), text: rate[1], note: stripInlineHtml(row[period] || '')})
+  }
+  return items
+}
+
 function ConclusionTable({ section, index, styled }: {
   section: TopicConclusionSection
   index: number
   styled: (text: string, path: string) => React.ReactNode
 }) {
   const { columns = [], rows = [] } = section
+  // 仅省略完全空白的可选列。保留原始列序号，确保样式、证据和导出数据仍与源报告一致。
+  const hidden = columns.map((label, col) => ['期间','业务提示'].includes(stripInlineHtml(label)) &&
+    rows.length > 0 && rows.every(row => !(row[col] || '').trim()))
   const numeric = columns.map((column, col) => {
     const plainCol = stripInlineHtml(column)
     if (/(?:编码|编号|代码|ID$)/i.test(plainCol)) return false
     const values = rows.map(row => stripInlineHtml(row[col] ?? '').trim()).filter(value => value && value !== '—')
     return values.length > 0 && values.every(value => /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:\s*(?:%|万元|亿元|万|亿|元|台|件|单|人|次|个|百分点|pp))?$/i.test(value))
   })
-  return <TableScroll label={stripInlineHtml(section.heading)}><table>
-    <thead><tr>{columns.map((column, col) => <th className={numeric[col] ? 'numeric' : undefined} key={col} scope="col">
+  const series = completionSeries(columns, rows)
+  return <div className="report-comparison" data-chart={!!series}>
+    {series && <ComparisonChart title="完成率对比" series={[{label: '完成率', rows: series, color: 'blue'}]} unit="%" />}
+    <TableScroll label={stripInlineHtml(section.heading)}><table>
+    <thead><tr>{columns.map((column, col) => !hidden[col] && <th className={numeric[col] ? 'numeric' : undefined} key={col} scope="col">
       {styled(column, `/sections/${index}/columns/${col}`)}</th>)}</tr></thead>
     <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>
-      {row.map((value, col) => <td key={col} className={numeric[col] ? 'numeric' : undefined}>
+      {row.map((value, col) => !hidden[col] && <td key={col} className={numeric[col] ? 'numeric' : undefined}>
         {styled(value, `/sections/${index}/rows/${rowIndex}/${col}`)}</td>)}
     </tr>)}</tbody>
-  </table></TableScroll>
+  </table></TableScroll></div>
 }
 
 function humanTechnicalLabel(prefix: string, raw: string | undefined, names?: Map<string, string>) {
@@ -193,7 +220,7 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
     </header>
     <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}
       data-wide={isWideSection(section) || undefined}>
-      <h4>{styled(section.heading, `/sections/${index}/heading`)}</h4>
+      <h4><span className="section-number" aria-hidden>{String(index + 1).padStart(2, '0')}</span>{styled(section.heading, `/sections/${index}/heading`)}</h4>
       {section.layout === 'table' ? <ConclusionTable section={section} index={index} styled={styled} /> : section.layout === 'bullets'
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}

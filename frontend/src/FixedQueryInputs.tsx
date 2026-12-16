@@ -1,7 +1,3 @@
-import { admin } from './api'
-import { ErrorNotice, Loading, useLoad } from './ui'
-
-
 type QueryFields = Record<string, unknown>
 const controlCharacter = /[\u0000-\u001f\u007f-\u009f]/
 
@@ -85,23 +81,12 @@ function nestedInputs(base: string, value: unknown): string[] {
   return paths
 }
 
-// Preview which fixed parameters can be bound. Saving never needs an opt-in list.
-// An edit that keeps the saved query has no local text to parse, so the saved parameter
-// names come from the server; only names are returned, and defaults stay encrypted.
-export function FixedQueryInputs({ draft, savedPath, disabled }: {
-  draft: ReturnType<typeof parseFixedQuery>; savedPath?: string; disabled: boolean
+/** 编辑和新增都使用表单正在显示的同一份查询串，避免重复读取以及回填时覆盖用户输入。 */
+export function FixedQueryInputs({ draft, disabled }: {
+  draft: ReturnType<typeof parseFixedQuery>; disabled: boolean
 }) {
-  const saved = useLoad(signal => savedPath
-    ? admin<{ parameters: QueryFields }>(savedPath + '/query-parameters', { signal })
-    : Promise.resolve({ parameters: {} }), savedPath ?? '')
   if (draft.error) return <p className="field-error" role="alert">{draft.error}</p>
-  if (savedPath && !saved.data) {
-    return saved.error ? <ErrorNotice error={saved.error} retry={saved.reload} /> : <Loading label="正在读取已保存的参数名" />
-  }
-  // A locally edited query replaces the saved one, so its names take precedence.
-  const local = Object.entries(draft.parameters)
-  const fields = local.length || !savedPath ? draft.parameters : saved.data!.parameters
-  const paths = controllableQueryInputs(fields)
+  const paths = controllableQueryInputs(draft.parameters)
   if (!paths.length) return null
   return <fieldset className="query-choices" disabled={disabled}>
     <legend>可控参数</legend>

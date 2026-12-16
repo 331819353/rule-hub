@@ -1,6 +1,6 @@
-import { ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
+import { Database, ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
 import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { admin, arrayValue, collect, ensureSourceDatasets, isAPITable, listSourceDatasets, objectValue, textValue, withBase, type JsonObject, type Source, type SourceTable } from './api'
+import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type Source, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { controllableQueryInputs, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
@@ -9,7 +9,7 @@ import { SceneLocalParameters } from './SceneLocalParameters'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
+import { DialogHeading, AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -78,17 +78,39 @@ export function sceneDatasets(config: JsonObject | undefined, tables: SourceTabl
   return [{ datasetId: 'legacy_primary', name: table?.name, sourceId: table?.sourceId || '', tableId, filter: scope.fixedFilter }]
 }
 
-// On the first dataset edit, give legacy bindings their original dataset's explicit
-// ID. Both the scope editor and the unified-parameter editor use the same conversion.
+// 按数据集标识同步字段、API 入参和历史排除项。同一张表的不同别名各有独立绑定。
+// 旧单表的空标识仅指向原数据集，不能在删除后转给新的第一项。
 export function withSceneDatasets(config: JsonObject, next: SceneDataset[]): JsonObject {
   const parameters = unitParameterBindings(config)
+  if (!parameters.length) return { ...config, datasets: next }
+  const ids = new Set(next.map(dataset => dataset.datasetId))
   const legacyId = !Array.isArray(config.datasets) ? sceneDatasets(config)[0]?.datasetId : undefined
-  if (!legacyId || !parameters.length || !next.some(dataset => dataset.datasetId === legacyId)) return { ...config, datasets: next }
-  return { ...config, datasets: next, unifiedParameterBindings: parameters.map(parameter => ({
-    ...parameter,
-    bindings: (parameter.bindings ?? []).map(binding => ({ ...binding, datasetId: binding.datasetId || legacyId })),
-    excludedDatasetIds: parameter.excludedDatasetIds?.map(id => id || legacyId),
-  })) }
+  const unifiedParameterBindings = parameters.flatMap(parameter => {
+    const targets = parameter.bindings ?? []
+    const bindings = targets.flatMap(target => {
+      const datasetId = target.datasetId || legacyId
+      if (!datasetId || !ids.has(datasetId)) return []
+      return [target.datasetId ? target : { ...target, datasetId }]
+    })
+    // 与手动解除最后一个绑定一致。原本没有绑定的预留参数仍保留。
+    if (targets.length && !bindings.length) return []
+    const excluded = parameter.excludedDatasetIds?.map(id => id || legacyId || '').filter(id => ids.has(id))
+    if (!legacyId && bindings.length === targets.length && excluded?.length === parameter.excludedDatasetIds?.length) return [parameter]
+    return [{ ...parameter, bindings, excludedDatasetIds: excluded?.length ? excluded : undefined }]
+  })
+  return { ...config, datasets: next, unifiedParameterBindings }
+}
+
+// 旧版编辑器允许保存指向已移除数据集的绑定。只在存在失效目标时重建表单，
+// 正常草稿和未转换的旧单表保持原样，避免打开页面就被标记为未保存。
+export function repairSceneDatasetBindings(config: JsonObject): JsonObject {
+  const parameters = unitParameterBindings(config)
+  if (!Array.isArray(config.datasets) || !parameters.length) return config
+  const datasets = sceneDatasets(config)
+  const ids = new Set(datasets.map(dataset => dataset.datasetId))
+  const stale = parameters.some(parameter =>
+    parameter.bindings?.some(target => !!target.datasetId && !ids.has(target.datasetId)))
+  return stale ? withSceneDatasets(config, datasets) : config
 }
 
 // A parameter used by several filters or input bindings appears once in this dataset's preview.
@@ -293,9 +315,8 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
   </section>
 }
 
-function DatasetSourceTargetFields({ base, csrf, dataset, sourceOptions, knownSources, tables, table, readOnly, patch, onMaterialized }: {
-  base: string
-  csrf?: string
+/** 显示目录内的业务数据集并允许原有物理绑定沿用历史引用。 */
+function DatasetSourceTargetFields({ dataset, sourceOptions, knownSources, tables, table, readOnly, patch }: {
   dataset: SceneDataset
   sourceOptions: [string, string][]
   knownSources: Source[]
@@ -303,125 +324,34 @@ function DatasetSourceTargetFields({ base, csrf, dataset, sourceOptions, knownSo
   table?: SourceTable
   readOnly: boolean
   patch: (fields: Partial<SceneDataset>) => void
-  onMaterialized: (items: SourceTable[]) => void
 }) {
-  const [ensuring, setEnsuring] = useState(false)
-  const [ensureError, setEnsureError] = useState<unknown>()
   const [search, setSearch] = useState('')
-  const sourceMeta = knownSources.find(item => item.sourceId === dataset.sourceId)
-  const isAPI = sourceMeta?.connectorType === 'api' || isAPITable(table)
-  const cachedForSource = tables.filter(item => item.sourceId === dataset.sourceId)
-  const shouldDiscover = Boolean(base && csrf && dataset.sourceId && !readOnly)
-  const discovered = useLoad(
-    signal => shouldDiscover
-      ? listSourceDatasets(base, dataset.sourceId, '', signal).catch(() => [] as SourceTable[])
-      : Promise.resolve([] as SourceTable[]),
-    `${base}/discover/${dataset.sourceId}/${shouldDiscover}`,
-  )
-
-  // Merge live discovered tables/views with any cached tables for this source.
-  const choices = useMemo(() => {
-    const out: SourceTable[] = []
-    const seenIds = new Set<string>()
-    const seenRels = new Set<string>()
-    for (const item of discovered.data ?? []) {
-      const relKey = item.schema && item.table ? `${item.schema}.${item.table}` : ''
-      if (item.tableId) seenIds.add(item.tableId)
-      if (relKey) seenRels.add(relKey)
-      out.push(item)
-    }
-    for (const item of cachedForSource) {
-      const relKey = item.schema && item.table ? `${item.schema}.${item.table}` : ''
-      if ((item.tableId && seenIds.has(item.tableId)) || (relKey && seenRels.has(relKey))) continue
-      out.push(item)
-    }
-    return out
-  }, [discovered.data, cachedForSource])
-
-  // Auto-select the corresponding dataset as soon as an API interface source is chosen.
-  useEffect(() => {
-    if (readOnly || !isAPI || !dataset.sourceId || dataset.tableId || ensuring) return
-    const existing = choices.find(item => item.tableId)
-    if (existing?.tableId) {
-      onMaterialized([existing])
-      patch({ tableId: existing.tableId })
-      return
-    }
-    if (!base || !csrf || discovered.loading) return
-    let cancelled = false
-    setEnsuring(true)
-    setEnsureError(undefined)
-    ensureSourceDatasets(base, dataset.sourceId, csrf, { refresh: true })
-      .then(items => {
-        if (cancelled || !items.length) return
-        onMaterialized(items)
-        patch({ tableId: items[0].tableId })
-      })
-      .catch(err => {
-        if (!cancelled) setEnsureError(err)
-      })
-      .finally(() => {
-        if (!cancelled) setEnsuring(false)
-      })
-    return () => { cancelled = true }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAPI, dataset.sourceId, dataset.tableId, choices.length, discovered.loading, readOnly])
-
-  async function selectDatasetOption(value: string) {
-    setEnsureError(undefined)
-    if (!value) {
-      patch({ tableId: '' })
-      return
-    }
-    if (!value.startsWith('rel:')) {
-      const picked = choices.find(item => item.tableId === value)
-      if (picked) onMaterialized([picked])
-      patch({ tableId: value })
-      return
-    }
-    if (!base || !csrf) return
-    const payload = JSON.parse(value.slice(4)) as { schema: string; table: string; name?: string }
-    setEnsuring(true)
-    try {
-      const ensured = await ensureSourceDatasets(base, dataset.sourceId, csrf, { items: [payload] })
-      if (ensured.length > 0) {
-        onMaterialized(ensured)
-        patch({ tableId: ensured[0].tableId })
-      }
-    } catch (err) {
-      setEnsureError(err)
-    } finally {
-      setEnsuring(false)
-    }
-  }
-
+  // 新选择只提供目录中已生效的业务定义。保留当前绑定的物理标识和旧修订供历史配置继续运行。
+  const choices = tables.filter(item => item.sourceId === dataset.sourceId &&
+    (item.tableId === dataset.tableId || item.assetKind && item.current))
   const term = search.trim().toLowerCase()
-  const filteredChoices = choices.filter(item =>
-    item.tableId === dataset.tableId || !term || [item.name, item.schema, item.table, item.tableId].some(v => v?.toLowerCase().includes(term)))
-
+  const visible = choices.filter(item => item.tableId === dataset.tableId ||
+    [item.name, item.assetCode].some(value => value?.toLowerCase().includes(term)))
+  const source = knownSources.find(item => item.sourceId === dataset.sourceId)
   return <>
     <div className="field-grid dataset-source-grid">
-      <Select label="数据源" value={dataset.sourceId} disabled={readOnly || ensuring} required
-        onChange={event => { setSearch(''); setEnsureError(undefined); patch({ sourceId: event.target.value, tableId: '' }) }}>
+      <Select label="数据源" value={dataset.sourceId} disabled={readOnly} required
+        onChange={e => { setSearch(''); patch({ sourceId: e.target.value, tableId: '' }) }}>
         <option value="">选择数据源</option>
-        {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) && <option value={dataset.sourceId}>当前数据源不可用</option>}
+        {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) &&
+          <option value={dataset.sourceId}>{table?.sourceName || '当前数据源不可用'}</option>}
         {sourceOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
       </Select>
-      <Select label="数据集" value={dataset.tableId} disabled={readOnly || !dataset.sourceId || ensuring} required
-        onChange={event => void selectDatasetOption(event.target.value)}>
-        <option value="">{ensuring ? '正在获取数据集字段…' : discovered.loading && !choices.length ? '正在读取数据源下的数据集…' : isAPI ? '自动获取接口数据集' : '选择表或视图'}</option>
-        {dataset.tableId && !table && !filteredChoices.some(c => c.tableId === dataset.tableId) && <option value={dataset.tableId}>当前数据集不可用</option>}
-        {filteredChoices.map(item => {
-          const val = item.tableId || 'rel:' + JSON.stringify({ schema: item.schema ?? '', table: item.table ?? '', name: item.name })
-          const title = item.name || item.table || item.tableId
-          const detail = item.schema && item.table && item.name !== `${item.schema}.${item.table}` ? `（${item.schema}.${item.table}）` : ''
-          return <option value={val} key={val}>{title}{detail}</option>
-        })}
+      <Select label="数据集" value={dataset.tableId} disabled={readOnly || !dataset.sourceId} required
+        onChange={e => patch({ tableId: e.target.value })}>
+        <option value="">从数据集目录选择</option>
+        {dataset.tableId && !table && <option value={dataset.tableId}>当前数据集不可用</option>}
+        {visible.map(item => <option key={item.tableId} value={item.tableId}>{item.name} · {item.assetCode || '历史绑定'}{item.assetKind && !item.current ? ' · 历史修订' : ''}</option>)}
       </Select>
     </div>
-    {!readOnly && !isAPI && choices.length > 10 && <TextInput label="快速筛选该源下的表或视图" value={search}
-      placeholder={`在 ${choices.length} 个数据集中按名称搜索…`} onChange={e => setSearch(e.target.value)} />}
-    <ErrorNotice error={ensureError} />
+    {choices.length > 8 && <TextInput label="筛选可用数据集" value={search} onChange={e => setSearch(e.target.value)} />}
+    {dataset.sourceId && !choices.length && <Guidance>该来源尚无可用数据集。请先在数据集目录建立定义。</Guidance>}
+    {source?.apiAuthorized === false && <Guidance tone="warning">接口尚未获准访问。</Guidance>}
   </>
 }
 
@@ -433,15 +363,9 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   csrf?: string
   loadFieldValues?: DatasetValueLoader
 }) {
-  const [extraTables, setExtraTables] = useState<Record<string, SourceTable>>({})
-  const tables = useMemo(() => {
-    const map = new Map<string, SourceTable>()
-    for (const item of tableResult.data ?? []) map.set(item.tableId, item)
-    for (const [id, item] of Object.entries(extraTables)) map.set(id, item)
-    return [...map.values()]
-  }, [tableResult.data, extraTables])
+  const tables = tableResult.data ?? []
   const allSources = useLoad(
-    signal => base && csrf ? collect<Source>(base + '/sources', signal).catch(() => [] as Source[]) : Promise.resolve([] as Source[]),
+    signal => base && csrf ? collect<Source>(base + '/sources', signal) : Promise.resolve([] as Source[]),
     `${base}/all-active-sources/${Boolean(csrf)}`,
   )
   const activeSources = useMemo(() => (allSources.data ?? []).filter(s => s.status !== 'disabled'), [allSources.data])
@@ -449,10 +373,12 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   const localParameters = arrayValue<SceneLocalParameter>(config.localParameters)
   const sourceOptions = useMemo(() => {
     const map = new Map<string, string>()
-    for (const src of activeSources) map.set(src.sourceId, src.name || src.sourceId)
-    for (const table of tables) if (!map.has(table.sourceId)) map.set(table.sourceId, table.sourceName || table.sourceId)
+    // 只列能选到当前修订的来源。已有旧绑定单独显示，避免让用户逐个试空选项。
+    for (const table of tables) {
+      if (table.assetKind && table.current) map.set(table.sourceId, table.sourceName || table.sourceId)
+    }
     return [...map.entries()]
-  }, [activeSources, tables])
+  }, [tables])
   const legacyTable = textValue(objectValue(config.dataScope).tableId)
   const update = (next: SceneDataset[]) => change(withSceneDatasets(config, next))
   const picker = useRef<HTMLDialogElement>(null)
@@ -465,28 +391,11 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   const datasetId = () => 'ds_' + crypto.randomUUID().slice(0, 12)
 
   const effectiveBatchSource = batchSourceId || sourceOptions[0]?.[0] || ''
-  const batchDiscovered = useLoad(
-    signal => base && csrf && effectiveBatchSource
-      ? listSourceDatasets(base, effectiveBatchSource, '', signal).catch(() => [] as SourceTable[])
-      : Promise.resolve([] as SourceTable[]),
-    `${base}/batch-discover/${effectiveBatchSource}/${Boolean(csrf)}`,
-  )
-  const batchPool = useMemo(() => {
-    if (!effectiveBatchSource) return tables
-    const fromSource = batchDiscovered.data?.length ? batchDiscovered.data : tables.filter(t => t.sourceId === effectiveBatchSource)
-    return fromSource
-  }, [effectiveBatchSource, batchDiscovered.data, tables])
-  const batchKey = (item: SourceTable) => item.tableId || `rel:${item.schema ?? ''}:${item.table ?? ''}`
-  const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.schema, item.table].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
-
-  function recordMaterialized(items: SourceTable[]) {
-    if (!items.length) return
-    setExtraTables(prev => {
-      const next = { ...prev }
-      for (const item of items) if (item.tableId) next[item.tableId] = item
-      return next
-    })
-  }
+  // 批量选择与单个选择遵循同一目录约束，不在编辑单元时自动登记物理表。
+  const batchPool = tables.filter(t => t.assetKind && t.current && t.sourceId === effectiveBatchSource)
+  // 业务数据集始终具备独立标识，无需在选取时登记物理关系。
+  const batchKey = (item: SourceTable) => item.tableId
+  const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.assetCode, item.sourceName].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
 
   function openBatchPicker() {
     setSelectedBatchKeys([])
@@ -512,22 +421,13 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     if (!selectedBatchKeys.length || batchBusy) return
     const chosen = batchPool.filter(item => selectedBatchKeys.includes(batchKey(item)))
     const readyTables: SourceTable[] = chosen.filter(item => !!item.tableId)
-    const pendingRels = chosen.filter(item => !item.tableId && item.table).map(item => ({
-      schema: item.schema ?? '', table: item.table ?? '', name: item.name,
-    }))
     setBatchBusy(true)
     setBatchError(undefined)
     try {
-      if (pendingRels.length > 0 && base && csrf && effectiveBatchSource) {
-        const ensured = await ensureSourceDatasets(base, effectiveBatchSource, csrf, { items: pendingRels })
-        recordMaterialized(ensured)
-        readyTables.push(...ensured)
-      }
       picker.current?.close()
       update([...datasets, ...readyTables.map(t => ({
         datasetId: datasetId(), name: t.name, sourceId: t.sourceId, tableId: t.tableId,
       }))])
-      if (pendingRels.length > 0) tableResult.reload()
     } catch (err) {
       setBatchError(err)
     } finally {
@@ -539,23 +439,26 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     <SceneLocalParameters parameters={localParameters} datasets={datasets} names={sceneDatasetNames(datasets, tables)} tables={tables}
       readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update}
       updateBoth={(nextParameters, nextDatasets) => change({ ...withSceneDatasets(config, nextDatasets), localParameters: nextParameters })} />
-    <Card title="数据范围" actions={!readOnly && <>
+    <Card icon={Database} title="数据范围" actions={!readOnly && <>
+      <a href={withBase(base+'/datasets')} target="_blank" rel="noreferrer">数据集目录</a>
+      <Button type="button" onClick={tableResult.reload}>刷新目录</Button>
       {sourceOptions.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
-      <AddButton onClick={addDataset}>添加数据集</AddButton>
+      {!!sourceOptions.length && <AddButton onClick={addDataset}>添加数据集</AddButton>}
     </>}>
     <div className="fields">
       {tableResult.loading && !tables.length && <Loading label="正在读取可用数据集" />}
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
+      <ErrorNotice error={allSources.error} retry={allSources.reload} />
       {!readOnly && <dialog className="dialog dialog-panes" ref={picker} aria-labelledby={pickerTitle}>
-        <h2 id={pickerTitle}>批量添加数据集</h2>
+        <DialogHeading id={pickerTitle}>批量添加数据集</DialogHeading>
         <div className="fields dialog-body">
           {sourceOptions.length > 1 && <Select label="数据源" value={effectiveBatchSource} disabled={batchBusy}
             onChange={e => { setBatchSourceId(e.target.value); setSelectedBatchKeys([]) }}>
             {sourceOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </Select>}
-          {batchPool.length > 5 && <TextInput label="筛选数据集" placeholder="按表名或视图名筛选" value={batchSearch}
+          {batchPool.length > 5 && <TextInput label="筛选数据集" placeholder="按名称或数据集编码筛选" value={batchSearch}
             onChange={e => setBatchSearch(e.target.value)} />}
-          {batchDiscovered.loading ? <Loading label="正在读取数据源下的数据集" /> : visibleBatchPool.length > 0 ? <>
+          {tableResult.loading ? <Loading label="正在读取数据源下的数据集" /> : visibleBatchPool.length > 0 ? <>
             <div className="control-row">
               <Button onClick={() => setSelectedBatchKeys([...new Set([...selectedBatchKeys, ...visibleBatchPool.map(batchKey)])])}
                 disabled={visibleBatchPool.every(t => selectedBatchKeys.includes(batchKey(t)))}>全选当前列表</Button>
@@ -569,7 +472,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
                   <input type="checkbox" checked={selectedBatchKeys.includes(k)} onChange={event => {
                     setSelectedBatchKeys(current => event.target.checked ? [...current, k] : current.filter(id => id !== k))
                   }} />
-                  <span>{item.name || item.table || item.tableId}<small className="subline">{item.schema ? `${item.schema}.${item.table}` : item.sourceName}</small></span>
+                  <span>{item.name || item.table || item.tableId}<small className="subline">{item.assetCode} · v{item.metadataRevision} · {item.sourceName}</small></span>
                 </label>
               })}
             </div>
@@ -583,8 +486,10 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           </Button>
         </div>
       </dialog>}
-      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用源表或接口名称。连接数据源后可直接选用该源下全部表、视图或接口数据集。</p>}
-      {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>暂无数据集，点击右上角「添加数据集」或「批量选择数据集」从已连接的数据源中选取。</Empty>
+      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。</p>}
+      {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>{readOnly ? '未配置数据集。'
+        : sourceOptions.length ? '点击「添加数据集」或「批量选择数据集」选取数据。'
+        : '请先在「数据集目录」新建数据集，再回到这里点击「刷新目录」。'}</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
         const table = tables.find(item => item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
         const available = new Set(table?.fields?.map(field => field.fieldId))
@@ -600,8 +505,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           <TextInput label={name + '的别名'} value={dataset.name ?? ''} maxLength={maxDatasetAliasLength} placeholder={table?.name || '例如：工单明细'} readOnly={readOnly}
             hint={'留空时使用数据集原名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
             onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
-          <DatasetSourceTargetFields base={base} csrf={csrf} dataset={dataset} sourceOptions={sourceOptions}
-            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patch} onMaterialized={recordMaterialized} />
+          <DatasetSourceTargetFields key={dataset.sourceId} dataset={dataset} sourceOptions={sourceOptions}
+            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patch} />
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
             change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
@@ -671,7 +576,7 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
     <small className="rule-dataset-description">{missing.length > 0 && <span className="field-error">有数据集待修正 · </span>}{summary}</small>
     {actions}
     <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={titleId + '-description'}>
-      <h2 id={titleId}>{label}的数据集</h2>
+      <DialogHeading id={titleId}>{label}的数据集</DialogHeading>
       <p id={titleId + '-description'} className="muted">规则未绑定任何数据集时对全部数据集生效，排除优先。</p>
       <div className="route-tabs dataset-mode" role="group" aria-label="数据集操作">
         <Button aria-pressed={mode === 'bind'} primary={mode === 'bind'} onClick={() => setMode('bind')}>添加</Button>
@@ -728,7 +633,7 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
     <div className="inline-heading rule-draft-heading">
       <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高（支持拖拽、选择目标序号或折叠卡片）。</p></div>
       <div className="actions">
-        {rules.length > 2 && <Button className="compact-button" onClick={() => {
+        {rules.length > 2 && <Button onClick={() => {
           if (allCollapsed) setCollapsedIds(new Set())
           else setCollapsedIds(new Set(rules.map(r => textValue(r.ruleId)).filter(Boolean)))
         }}>{allCollapsed ? '展开全部' : '折叠全部'}</Button>}
