@@ -582,7 +582,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v3", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v4", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 func optimizationRuleText(rules []engine.AgentRule) []body {
@@ -645,6 +645,15 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
 	metaFields := s.optimizationDatasetFields(rq, cfg)
+	// 先在当前读取事务中取得算子版本，后续模型调用不持有租户锁。
+	var dict chainDictionary
+	if kind == ruleConfigurations && len(sent.Logic) > 0 {
+		list, e := rq.operatorCatalog()
+		if e != nil {
+			return nil, 0, e
+		}
+		dict, _ = s.modelDictionary(rq, cfg, &ruleReview{Datasets: names}, list)
+	}
 	fields := s.enrichOptimizationDatasetSamples(rq, cfg, metaFields)
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
@@ -655,7 +664,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		"datasetFields": fields,
 		"parameters":    polishParameters(cfg, rq.tenant.ParameterAssets),
 	}
-	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, input)
+	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, body{"request": input, "dictionary": dict})
 	var result engine.RuleOptimization
 	hit := !refresh && readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
 		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs)
@@ -728,6 +737,12 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		}
 		qualifyRuleStatements(ctx, &result, fields, params, reader, activity)
 		result.DraftFingerprint = draftFingerprint
+		if kind == ruleConfigurations {
+			s.polishChains(rq, cfg, dict, &result)
+			if err := s.recheckAgentScene(rq, kind, scene); err != nil {
+				return nil, 0, err
+			}
+		}
 		if !refresh {
 			cache.write(rq, result)
 		}

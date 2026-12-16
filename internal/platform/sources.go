@@ -24,11 +24,13 @@ type sourceRegistration struct {
 	TokenConfigured       bool                  `json:"tokenConfigured,omitempty"`
 	HeadersConfigured     bool                  `json:"headersConfigured,omitempty"`
 	QueryParamsConfigured bool                  `json:"queryParamsConfigured,omitempty"`
+	RequestBodyConfigured bool                  `json:"requestBodyConfigured,omitempty"`
 	Disabled              bool                  `json:"disabled,omitempty"`
 	UpdatedAt             *time.Time            `json:"updatedAt,omitempty"`
 }
 
 type registeredTable struct {
+	Asset        *businessAsset `json:",omitempty"`
 	Table        engine.Table
 	Physical     engine.Table
 	Disabled     bool
@@ -57,6 +59,9 @@ func (s *Server) sourceRegistrations(tenant *tenantState) []sourceRegistration {
 }
 
 func (s *Server) resolveTable(tenant *tenantState, id string) (registeredTable, bool) {
+	if a := tenant.Datasets[id]; a != nil {
+		return tenant.assetBinding(a), true
+	}
 	if entry, ok := tenant.ResultRegistrations[id]; ok {
 		source, exists := tenant.Sources[entry.Table.SourceID]
 		return registeredTable{Table: entry.Table, Disabled: !exists || source.Disabled, Registration: &entry}, true
@@ -125,7 +130,12 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		"connectorType": settings.connectorType(), "credentialConfigured": settings.API == nil || (!userAuthorization && registration.TokenConfigured)}
 	if settings.API != nil && rq.canManageSource(registration) {
 		cfg := settings.API
+		// 只报告本连接能否使用，不列出部署端另外授权的地址。
+		_, validationErr := s.apiTester.Validate(*cfg)
+		result["apiAuthorized"] = validationErr == nil
 		result["baseUrl"], result["authType"] = cfg.BaseURL, cfg.AuthType
+		result["method"] = cfg.RequestMethod()
+		result["requestBodyConfigured"] = registration.RequestBodyConfigured
 		if !userAuthorization {
 			result["authHeader"], result["authPrefix"] = cfg.AuthHeader, cfg.AuthPrefix
 		}
@@ -156,7 +166,7 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		caps = append(caps, "source.edit", "source.enable", "source.disable")
 		_, configErr := dbconnection.Normalize(settings.Config)
 		if !registration.Disabled && (registration.Connection != nil && configErr == nil ||
-			settings.API != nil && settings.API.AuthType != "haier_iam") {
+			settings.API != nil && settings.API.AuthType != "haier_iam" && result["apiAuthorized"] == true) {
 			caps = append(caps, "source.registerResults")
 		}
 		caps = append(caps, "source.delete")
@@ -250,6 +260,9 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 	if len(parts) == 2 && parts[1] == "test" && method == http.MethodPost {
 		return s.testNewConnection(rq)
 	}
+	if len(parts) == 2 && parts[1] == "test-base-url" && method == http.MethodPost {
+		return s.testAPIBaseURL(rq)
+	}
 
 	registration, ok := s.sourceRegistration(rq.tenant, parts[1])
 	isDatasetRead := (len(parts) == 3 && parts[2] == "datasets" && method == http.MethodGet) ||
@@ -294,9 +307,26 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 		}
 		disabled := parts[2] == "disable"
 		if registration.Disabled != disabled {
+			previous := registration
 			now := time.Now().UTC()
 			registration.Disabled, registration.UpdatedAt = disabled, &now
 			rq.tenant.putSource(registration)
+			if !disabled && settings.API != nil && settings.API.AuthType != "haier_iam" {
+				// 停用期间不自动探测。恢复使用前先检查基址，并验证停用期间改动的映射。
+				if err := s.requireAPIBaseURL(rq, *settings.API); err != nil {
+					rq.tenant.putSource(previous)
+					return nil, 0, err
+				}
+				for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
+					if rq.tenant.ResultRegistrations[id].PendingRefresh {
+						if err := s.syncAPISourceDataset(rq, registration.ID, true); err != nil {
+							rq.tenant.putSource(previous)
+							return nil, 0, err
+						}
+						break
+					}
+				}
+			}
 			rq.audit("source."+parts[2], registration.ID)
 		}
 		return s.sourceSummary(rq, registration, settings), http.StatusOK, nil
@@ -315,12 +345,17 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 	// Unreferenced tables are removed together with the connection below.
 	tableIDs := s.sourceRegisteredTableIDs(rq.tenant, registration.ID)
 	var blocking []string
+	grants := rq.userDataGrants()
 	for _, tableID := range tableIDs {
-		blocking = append(blocking, sceneReferencesToTable(rq.tenant.Resources["scenes"], tableID)...)
+		refs, restricted := rq.tenant.assetReferences(tableID, rq, grants)
+		if restricted {
+			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "此连接仍有受限引用，请联系数据负责人核对后再删除。", "")
+		}
+		blocking = append(blocking, refs...)
 	}
 	if len(blocking) > 0 {
 		slices.Sort(blocking)
-		p := issue(409, "DEPENDENCY_CONFLICT", "此连接登记的结果表仍被分析单元草稿或发布版本引用，请先处理引用", "")
+		p := issue(409, "DEPENDENCY_CONFLICT", "此连接仍有下游引用，请先处理引用", "")
 		p.Details = body{"sceneCodes": slices.Compact(blocking)}
 		return nil, 0, p
 	}
@@ -344,12 +379,6 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 	delete(rq.tenant.SourceChecks, registration.ID)
 	rq.audit("source.delete", registration.ID)
 	return body{"sourceId": registration.ID}, http.StatusOK, nil
-}
-
-// sourceHasRegisteredTables reports whether any result table is registered on
-// the given connection.
-func (s *Server) sourceHasRegisteredTables(t *tenantState, id string) bool {
-	return len(s.sourceRegisteredTableIDs(t, id)) > 0
 }
 
 // sourceRegisteredTableIDs lists, in a stable order, the result tables
@@ -444,6 +473,9 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 	now := time.Now().UTC()
 	registration := sourceRegistration{ID: sourceID, OwnerID: rq.account.user, Name: name, UpdatedAt: &now}
 	if settings.API != nil {
+		if err := s.requireAPIBaseURL(rq, *settings.API); err != nil {
+			return nil, 0, err
+		}
 		err = s.putAPICredentials(rq, &registration, apiCredentials)
 		registration.API = settings.API
 	} else {
@@ -455,12 +487,16 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 	}
 	rq.tenant.putSource(registration)
 	rq.audit("source.create", registration.ID)
+	result := s.sourceSummary(rq, registration, settings)
 	if settings.API != nil && settings.API.AuthType != "haier_iam" {
-		// Saving a working interface is enough to know what it returns, so the
-		// result table appears without a separate registration step.
-		s.autoRegisterAfterTest(rq, registration.ID)
+		// 保存连接与识别结构分别报告。允许先登记尚未返回业务记录的已授权接口。
+		if _, message, notes := s.autoRegisterAfterTest(rq, registration.ID); message != "" {
+			result["datasetMessage"] = message
+		} else if len(notes) > 0 {
+			result["datasetNotes"] = notes
+		}
 	}
-	return s.sourceSummary(rq, registration, settings), http.StatusCreated, nil
+	return result, http.StatusCreated, nil
 }
 
 type sourceInput struct {
@@ -475,6 +511,8 @@ type sourceInput struct {
 	Schema         *string                `json:"schema"`
 	OracleProtocol *string                `json:"oracleProtocol"`
 	BaseURL        *string                `json:"baseUrl"`
+	Method         *string                `json:"method"`
+	RequestBody    *string                `json:"requestBody"`
 	AuthType       *string                `json:"authType"`
 	AuthHeader     *string                `json:"authHeader"`
 	AuthPrefix     *string                `json:"authPrefix"`
@@ -530,7 +568,10 @@ func (p sourceInput) newConnection() (sourceConnection, string, apiconnection.Cr
 		if err != nil {
 			return sourceConnection{}, "", apiCredentials, err
 		}
-		apiCredentials = apiconnection.Credentials{Token: fieldValue(p.Token, ""), Headers: fieldValue(p.Headers, nil), QueryParams: fieldValue(query, "")}
+		apiCredentials = apiconnection.Credentials{
+			Token: fieldValue(p.Token, ""), Headers: fieldValue(p.Headers, nil),
+			QueryParams: fieldValue(query, ""), RequestBody: fieldValue(p.RequestBody, ""),
+		}
 		apiCredentials, err = apiconnection.NormalizeSourceCredentials(settings, apiCredentials, nil)
 		return sourceConnection{API: &settings}, "", apiCredentials, apiValidationProblem(err)
 	}
@@ -558,6 +599,7 @@ func (s *Server) editSource(rq *request, registration sourceRegistration, settin
 			return nil, 0, err
 		}
 	}
+	previous := registration
 	settingsChanged := false
 	if input.ConnectorType != nil || input.databaseFieldsProvided() || input.apiFieldsProvided() {
 		if (input.connectorType(settings.connectorType()) == "api") != (settings.API != nil) {
@@ -584,7 +626,35 @@ func (s *Server) editSource(rq *request, registration sourceRegistration, settin
 		rq.tenant.putSource(registration)
 		rq.audit("source.edit", registration.ID)
 		if settings.API != nil && settings.API.AuthType != "haier_iam" {
-			s.syncAPISourceDataset(rq, registration.ID, settingsChanged)
+			ids := s.sourceRegisteredTableIDs(rq.tenant, registration.ID)
+			// 请求方式和正文影响该来源的所有登记，包含手工选择了其他路径的结果表。
+			requestChanged := previous.API.RequestMethod() != settings.API.RequestMethod() || input.RequestBody != nil
+			mappingChanged := requestChanged || previous.API.ResultEndpoint().MappingChanged(settings.API.ResultEndpoint())
+			// 旧版单一自动登记尚未记录来源标记，只在与原连接配置吻合时继承。
+			for _, id := range ids {
+				entry := rq.tenant.ResultRegistrations[id]
+				if len(ids) == 1 && legacySourceDataset(entry, previous) {
+					entry.FollowsSource = true
+				}
+				if entry.FollowsSource {
+					entry.Table.Name = name
+				}
+				if registration.Disabled && (requestChanged || entry.FollowsSource && mappingChanged) {
+					entry.PendingRefresh = true
+				}
+				rq.tenant.ResultRegistrations[id] = entry
+			}
+			if settingsChanged && !registration.Disabled {
+				if err := s.syncAPISourceDataset(rq, registration.ID, true); err != nil {
+					// 请求或路径改变后不能继续用旧映射取数，和凭据写入一起回滚。
+					if len(ids) != 0 && mappingChanged {
+						return nil, 0, err
+					}
+					result := s.sourceSummary(rq, registration, settings)
+					result["datasetMessage"] = asProblem(err).Message
+					return result, http.StatusOK, nil
+				}
+			}
 		}
 	}
 	return s.sourceSummary(rq, registration, settings), http.StatusOK, nil
@@ -658,6 +728,9 @@ func (s *Server) testSavedConnection(rq *request, registration sourceRegistratio
 	if settings.API != nil {
 		var credentials apiconnection.Credentials
 		var err error
+		if _, err := s.apiTester.Validate(*settings.API); err != nil {
+			return nil, 0, apiValidationProblem(err)
+		}
 		if settings.API.AuthType != "haier_iam" {
 			credentials, err = s.getAPICredentials(rq, registration.ID)
 			if err != nil {
@@ -695,33 +768,16 @@ func (s *Server) testDraftOnSavedSource(rq *request, registration sourceRegistra
 		if err != nil {
 			return nil, 0, err
 		}
-		sameTarget := nextSettings.BaseURL == previous.BaseURL
-		keepToken := sameTarget && previous.AuthType == "standard" && nextSettings.AuthType == "standard" && (input.Token == nil || *input.Token == "") && registration.TokenConfigured
-		keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
-		keepQuery := sameTarget && nextSettings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
-		var credentials apiconnection.Credentials
-		if keepToken || keepHeaders || keepQuery {
-			credentials, err = s.getAPICredentials(rq, registration.ID)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-		if !keepToken {
-			credentials.Token = fieldValue(input.Token, "")
-		}
-		if !keepHeaders {
-			credentials.Headers = fieldValue(input.Headers, nil)
-		}
-		if !keepQuery {
-			credentials.QueryParams = fieldValue(query, "")
-		}
-		var retained []string
-		if sameTarget && query == nil {
-			retained = previous.QueryInputs
-		}
-		credentials, err = apiconnection.NormalizeSourceCredentials(nextSettings, credentials, retained)
-		if err != nil {
+		if _, err := s.apiTester.Validate(nextSettings); err != nil {
 			return nil, 0, apiValidationProblem(err)
+		}
+		// 历史表单以空令牌表示沿用。草稿只解析凭据，不能覆盖已保存的请求体。
+		if input.Token != nil && *input.Token == "" {
+			input.Token = nil
+		}
+		credentials, _, err := s.resolveAPICredentials(rq, registration, nextSettings, input, query)
+		if err != nil {
+			return nil, 0, err
 		}
 		check, err := s.checkAPIConnection(rq, nextSettings, credentials)
 		return check, http.StatusOK, err
@@ -785,6 +841,9 @@ func connectionFailureMessage(settings dbconnection.Config, err error) string {
 }
 
 type resultTable struct {
+	AssetKind string `json:"assetKind,omitempty"`
+	AssetCode string `json:"assetCode,omitempty"`
+	Current   bool   `json:"current,omitempty"`
 	engine.Table
 	SourceName    string   `json:"sourceName"`
 	ConnectorType string   `json:"connectorType,omitempty"`
@@ -793,6 +852,7 @@ type resultTable struct {
 
 func (s *Server) resultTables(rq *request) body {
 	items := []resultTable{}
+	grants := rq.userDataGrants()
 	add := func(table engine.Table, source sourceRegistration, access grant) {
 		settings, _ := s.sourceSettings(source)
 		item := resultTable{
@@ -805,9 +865,26 @@ func (s *Server) resultTables(rq *request) body {
 	}
 	for id, entry := range rq.tenant.ResultRegistrations {
 		source, exists := rq.tenant.Sources[entry.Table.SourceID]
-		access, allowed := rq.userDataGrants()[id]
+		access, allowed := grants[id]
 		if exists && !source.Disabled && allowed {
 			add(entry.Table, source, access)
+		}
+	}
+	latest := map[string]int{}
+	for _, a := range rq.tenant.Datasets {
+		latest[a.Code] = max(latest[a.Code], a.Revision)
+	}
+	for id, a := range rq.tenant.Datasets {
+		if g, ok := grants[id]; ok && !rq.tenant.assetBinding(a).Disabled {
+			add(a.Table, rq.tenant.Sources[a.Table.SourceID], g)
+			item := &items[len(items)-1]
+			item.AssetKind = a.Kind
+			item.AssetCode = a.Code
+			item.Current = a.Revision == latest[a.Code]
+			if a.Kind == "processed" {
+				item.ConnectorType = "flow"
+				item.QueryInputs = nil
+			}
 		}
 	}
 	slices.SortFunc(items, func(a, b resultTable) int { return strings.Compare(a.ID, b.ID) })

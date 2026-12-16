@@ -78,7 +78,7 @@ def preview(c, path, cfg, mode, count):
           "P95", samples[(95*count-1)//100], flush=True)
 
 
-def check_delivery(c, scope, code):
+def check_delivery(c, scope, code, *, section_code=None, expected="完成率", before_replay=None, limit_parameter=None):
     """只创建短暂的本机验收凭据，最终撤销。核对流式响应、异步重投和历史结果。"""
     issued = c.admin("POST", "/api-keys", {
         "name": "本机编译验收 " + uuid4().hex[:10],
@@ -88,7 +88,24 @@ def check_delivery(c, scope, code):
         topic = "/api/v1/topics/" + code
         headers = {"Authorization": "Bearer " + ticket, "Accept": "text/event-stream", "Content-Type": "application/json"}
         payload = {"params": {}}
-        selections = [{}, {"sectionCode": code.removeprefix("rulehub_v3_")}]
+        if limit_parameter:
+            contract, _ = c.request("GET", topic + "/conclusions/parameters", token=ticket)
+            entry = next(p for p in contract["parameters"] if p["name"] == limit_parameter)
+            require(entry["type"] == "integer" and entry["required"], "published operator parameter")
+            document, _ = c.request("GET", topic + "/openapi.json", token=ticket)
+            body = document["paths"][topic + "/conclusions"]["post"]["requestBody"]
+            schema = body["content"]["application/json"]["schema"]["properties"]["params"]
+            require(limit_parameter in schema["required"] and limit_parameter in schema["properties"], "OpenAPI input")
+            value = schema["properties"][limit_parameter]
+            require(entry["min"] == value["minimum"] == 1 and entry["max"] == value["maximum"] == 500,
+                    "consistent parameter bounds")
+            for invalid in ({}, {limit_parameter: 0}, {limit_parameter: 501}, {limit_parameter: "invalid"},
+                            {limit_parameter: 1, "unbound": 1}):
+                c.request("POST", topic + "/conclusions", {"params": invalid}, token=ticket, status=400,
+                          error="INVALID_PARAMETERS", extra_headers={"Accept": "text/event-stream"})
+            payload["params"][limit_parameter] = 1
+            print("PASS service parameters, OpenAPI, mandatory input, unknown, type and bounds")
+        selections = [{}, {"sectionCode": section_code or code.removeprefix("rulehub_v3_")}]
         if code.endswith("budget"):
             selections.append({"sectionCode": "budget", "datasetId": "revenue"})
         for selection in selections:
@@ -97,7 +114,9 @@ def check_delivery(c, scope, code):
                 stream = response.read().decode()
                 answers = [json.loads(line[5:]).get("answer", "") for line in stream.splitlines() if line.startswith("data:")]
                 answer = "".join(answers)
-                require("<table>" in answer and "完成率" in answer, "SSE complete report " + answer[:90])
+                require("<table>" in answer and expected in answer, "SSE complete report")
+                if limit_parameter:
+                    require("180.00元" not in answer, "dynamic top 1 in SSE")
                 if selection.get("datasetId"):
                     require("当月收入" in answer and "当月利润" not in answer, "dataset authorization boundary")
         opts = dict(token=ticket, status=202, key=uuid4().hex, extra_headers={"Prefer": "respond-async"})
@@ -110,11 +129,16 @@ def check_delivery(c, scope, code):
                 break
             time.sleep(0.25)
         require(state["status"] == "succeeded", "job status " + state.get("errorCode", state["status"]))
+        if before_replay is not None:
+            before_replay()
         history = Request(c.base_url + topic + "/executions/" + state["executionId"], headers=headers)
         with c.caller.open(history, timeout=30) as response:
             stream = response.read().decode()
-            require(any("<table>" in json.loads(line[5:]).get("answer", "") for line in stream.splitlines()
-                        if line.startswith("data:")), "replay")
+            answer = "".join(json.loads(line[5:]).get("answer", "") for line in stream.splitlines()
+                             if line.startswith("data:"))
+            require("<table>" in answer and expected in answer, "replay")
+            if limit_parameter:
+                require("180.00元" not in answer, "dynamic top 1 in replay")
         print("PASS", code, "SSE, section, idempotent job and authorized history")
     finally:
         c.admin("DELETE", "/api-keys/" + issued["keyId"])

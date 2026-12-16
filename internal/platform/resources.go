@@ -20,12 +20,13 @@ import (
 var objectTypes = map[string]string{"scenes": "scene", ruleConfigurations: "ruleConfiguration", "topics": "topic", "rule-services": "ruleService", "data-services": "dataService", "conclusion-services": "conclusionService"}
 
 type section struct {
-	Code              string `json:"sectionCode"`
-	Title             string `json:"title"`
-	Scene             string `json:"sceneCode"`
-	Version           int    `json:"sceneVersion"`
-	RuleConfiguration bool   `json:"ruleConfiguration,omitempty"`
-	FollowCurrent     bool   `json:"followCurrent,omitempty"`
+	Code              string        `json:"sectionCode"`
+	Title             string        `json:"title"`
+	Scene             string        `json:"sceneCode"`
+	Version           int           `json:"sceneVersion"`
+	RuleConfiguration bool          `json:"ruleConfiguration,omitempty"`
+	FollowCurrent     bool          `json:"followCurrent,omitempty"`
+	BoundRule         topicUnitRule `json:"boundRule,omitzero"`
 }
 type topicConfig struct {
 	ExecutionUSD            float64                   `json:"executionUSD,omitempty"`
@@ -209,7 +210,7 @@ func (s *Server) objectView(rq *request, kind string, o *object) body {
 
 func (s *Server) canViewConfig(rq *request, kind string, raw json.RawMessage) bool {
 	if kind == "scenes" || kind == ruleConfigurations {
-		if kind == ruleConfigurations && ruleConfigurationAccess(rq, unitReference(raw).Code) == "" {
+		if kind == ruleConfigurations && rq.objectAccess(rq.tenant.Resources["scenes"][unitReference(raw).Code]) == "" {
 			return false
 		}
 		if kind == ruleConfigurations {
@@ -231,8 +232,10 @@ func (s *Server) canViewConfig(rq *request, kind string, raw json.RawMessage) bo
 			return false
 		}
 		for _, section := range cfg.Sections {
-			if ref := section.reference(); rq.tenant.Resources[ref.Kind][ref.Code] != nil && !rq.canAccessReference(ref) {
-				return false
+			for _, ref := range section.dependencies() {
+				if rq.tenant.Resources[ref.Kind][ref.Code] != nil && !rq.canAccessReference(ref) {
+					return false
+				}
 			}
 		}
 	}
@@ -292,7 +295,7 @@ func (s *Server) editableConfig(rq *request, kind string, raw json.RawMessage) b
 	if kind != "scenes" && kind != ruleConfigurations {
 		return s.canViewConfig(rq, kind, raw)
 	}
-	if kind == ruleConfigurations && ruleConfigurationAccess(rq, unitReference(raw).Code) != "edit" {
+	if kind == ruleConfigurations && rq.objectAccess(rq.tenant.Resources["scenes"][unitReference(raw).Code]) != "edit" {
 		return false
 	}
 	if kind == ruleConfigurations {
@@ -330,6 +333,11 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		if cfg, e := configDecode[topicConfig](raw); e == nil {
 			if cfg.Compiled != nil {
 				return invalid("计算计划须由服务端生成", "/config/compiledTopicPlan")
+			}
+			for _, unit := range cfg.Sections {
+				if unit.hasBoundRule() {
+					return invalid("单元规则由服务端自动绑定", "/config/sections")
+				}
 			}
 			if cfg.ExecutionMode != "" {
 				if _, err := (engine.CompiledTopicPlan{Mode: cfg.ExecutionMode}).CallLimit(); err != nil {
@@ -387,6 +395,14 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				}
 				row := s.objectView(rq, kind, o)
 				delete(row, "config")
+				// 列表不返回完整配置，单独提供实际占用的单元，供新建和改绑时去重。
+				if kind == ruleConfigurations {
+					draft, published := occupiedRuleUnits(o)
+					row["analysisUnitCode"] = draft
+					if published != "" && published != draft && rq.objectAccess(rq.tenant.Resources["scenes"][published]) != "" {
+						row["publishedAnalysisUnitCode"] = published
+					}
+				}
 				matches = append(matches, row)
 			}
 			return listing(matches), 200, nil
@@ -667,6 +683,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if err != nil {
 				return nil, 0, err
 			}
+			response["dependencies"] = references(kind, raw)
 			raw, review, err := s.compileTopic(rq, o, raw)
 			if err != nil {
 				return nil, 0, err
@@ -702,6 +719,9 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 					generated.Disabled = o.Disabled
 				}
 			}
+		}
+		// 单元或规则启停会改变主题的可选范围，通知已打开的编辑页重新读取发布状态。
+		if kind == "topics" || kind == "scenes" || kind == ruleConfigurations {
 			rq.tenant.ReleaseRevision++
 		}
 		rq.audit(objectTypes[kind]+"."+action, o.Code)
@@ -760,6 +780,9 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 	}
 	now := time.Now().UTC()
 	o.DeletedAt = &now
+	if o.CurrentVersion != nil && (kind == "scenes" || kind == ruleConfigurations) {
+		rq.tenant.ReleaseRevision++
+	}
 	if isService(kind) {
 		for _, caller := range rq.tenant.Callers {
 			key := objectTypes[kind] + "/" + o.Code
@@ -890,6 +913,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 	}
 	if kind == ruleConfigurations {
+		if err := checkRuleUnitAvailable(rq.tenant, o.Code, ruleConfigurationUnitCode(rq.tenant, o.Code)); err != nil {
+			return nil, 0, err
+		}
 		var err error
 		publishedConfig, err = ruleReleaseConfig(rq.tenant, o.Config)
 		if err != nil {
@@ -917,9 +943,20 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		if err := confirmRuleReview(review, input.RuleReviewDigest); err != nil {
 			return nil, 0, err
 		}
-		candidate, err := s.loadCandidate(rq, o.Code, input.VerifiedDigest, review, true)
+		released, decodeErr := engine.DecodeConfig(publishedConfig)
+		if decodeErr != nil {
+			return nil, 0, blockedPlan("无法读取当前绑定配置")
+		}
+		candidate, err := s.loadCandidate(rq, o.Code, input.VerifiedDigest, review, released, true)
 		if err != nil {
 			return nil, 0, err
+		}
+		if err = rq.checkPublished(candidate.Package.Measures); err != nil {
+			return nil, 0, err
+		}
+		// 发布短事务内再次核对图、版本和取数依赖，拒绝验证后已过期的候选。
+		if !s.validExecutionPlan(rq.tenant, released, publishedConfig, candidate.Package, review.Rules) {
+			return nil, 0, blockedPlan("确认后计算依据已变化，请重新编制")
 		}
 		packageRaw, err = json.Marshal(candidate.Package)
 		if err != nil {
@@ -991,7 +1028,11 @@ type reference struct {
 	Version int    `json:"version"`
 }
 
+// reference 读取章节的实际执行对象。自动绑定与旧式直接引用都执行规则计算包。
 func (s section) reference() reference {
+	if s.hasBoundRule() {
+		return reference{ruleConfigurations, s.BoundRule.Code, s.BoundRule.Version}
+	}
 	if s.FollowCurrent {
 		s.Version = 0
 	}
@@ -1072,7 +1113,7 @@ func references(kind string, raw json.RawMessage) []reference {
 	case "topics":
 		cfg, _ := configDecode[topicConfig](raw)
 		for _, section := range cfg.Sections {
-			items = append(items, section.reference())
+			items = append(items, section.dependencies()...)
 		}
 	case "rule-services":
 		cfg, _ := configDecode[serviceConfig](raw)
@@ -1170,8 +1211,10 @@ func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
 			if !codePattern.MatchString(section.Code) || codes[section.Code] || strings.TrimSpace(section.Title) == "" {
 				return badConfig("/config/sections", "主题内单元须有唯一编码及标题")
 			}
-			if ref := section.reference(); !rq.canAccessReference(ref) || (ref.Version != 0 && ref.snapshot(rq.tenant) == nil) {
-				return badConfig("/config", "引用须指向可访问的已发布版本")
+			for _, ref := range section.dependencies() {
+				if !rq.canAccessReference(ref) || (ref.Version != 0 && ref.snapshot(rq.tenant) == nil) {
+					return badConfig("/config", "引用须指向可访问的已发布版本")
+				}
 			}
 			codes[section.Code] = true
 		}
@@ -1470,6 +1513,20 @@ func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID st
 		return cfg, err
 	}
 	s.assembleAPIInputValues(&cfg, shared, caller)
+	if len(cfg.ChainInputs) > 0 {
+		if cfg.APIInputValues == nil {
+			cfg.APIInputValues = map[string]any{}
+		}
+		for path, v := range cfg.ChainInputs {
+			for prior := range cfg.APIInputValues {
+				if overlapsInput(path, []string{prior}) {
+					return cfg, blockedPlan("接口入参与原有条件重叠")
+				}
+			}
+			cfg.APIInputValues[path] = v
+		}
+		cfg.ChainInputs = nil
+	}
 	return cfg, nil
 }
 
@@ -1757,18 +1814,61 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 		return engine.Result{}, err
 	}
 	table := binding.Table
-	if entry := binding.Registration; entry != nil && entry.API != nil {
-		table = apiResultReadTable(table)
-		// These business interfaces answer in 0.1-1.1s, but the shared gateway
-		// occasionally stalls under several parallel dataset reads. An 8 second
-		// budget turned that into a failed preview or release.
-		ctx, cancel := context.WithTimeout(rq.r.Context(), 20*time.Second)
+	if binding.Asset != nil || binding.Registration != nil && binding.Registration.API != nil {
+		ctx, cancel := context.WithTimeout(streamContext(rq.r.Context()), apiResultTimeout)
 		defer cancel()
-		rows, err := s.readAPIResult(ctx, rq, *entry, opts.OrganizationIDs, cfg.APIInputValues)
+		work := *rq
+		work.r = rq.r.WithContext(ctx)
+		rq = &work
+		// 跨批保留授权后的分页位置。整次上游仍须完成，后页错误不得伪装成有效预览。
+		var result engine.Result
+		if opts.Limit <= 0 {
+			opts.Limit = 100
+		}
+		if opts.ScanLimit <= 0 {
+			opts.ScanLimit = 1000
+		}
+		collectPage := func(rows []engine.RawRow) error {
+			if result.Truncated {
+				return nil
+			}
+			part := opts
+			part.Limit = max(1, opts.Limit-len(result.Rows))
+			part.ScanLimit = max(1, opts.ScanLimit-result.Examined)
+			b, e := engine.Execute(rq.r.Context(), cfg, apiResultReadTable(table), rows, params, part)
+			if e != nil {
+				return e
+			}
+			result.Columns = b.Columns
+			result.AppliedParams = b.AppliedParams
+			if b.Examined == 0 {
+				return nil
+			}
+			if len(result.Rows) >= opts.Limit || result.Examined >= opts.ScanLimit {
+				result.Truncated = true
+				result.ScanLimited = len(result.Rows) < opts.Limit
+				return nil
+			}
+			result.Rows = append(result.Rows, b.Rows...)
+			result.Examined += b.Examined
+			result.LastKey = b.LastKey
+			result.Truncated = b.Truncated
+			result.ScanLimited = b.ScanLimited
+			return nil
+		}
+		if binding.Asset != nil {
+			assetParams := rq.tenant.flowParams(binding.Table.ID, params, cfg.APIParameterValues)
+			err = s.walkAssetRows(rq, binding.Asset, g, assetParams, cfg.APIInputValues, nil, collectPage)
+		} else {
+			err = s.walkAPIPage(ctx, rq, *binding.Registration, opts.OrganizationIDs, cfg.APIInputValues, collectPage)
+		}
 		if err != nil {
 			return engine.Result{}, err
 		}
-		return engine.Execute(ctx, cfg, table, rows, params, opts)
+		if result.Rows == nil {
+			result.Rows = []engine.Row{}
+		}
+		return result, nil
 	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), 3*time.Second)
 	defer cancel()
@@ -1943,12 +2043,7 @@ func (s *Server) preview(rq *request, kind string, o *object) (any, int, error) 
 	if len(topic.Sections) == 0 {
 		return nil, 0, badConfig("/config/sections", "至少需要一个分析单元")
 	}
-	for _, section := range topic.Sections {
-		if !rq.canAccessReference(section.reference()) {
-			return nil, 0, sectionError(denied(), section.Code, false)
-		}
-	}
-	if err := topic.pinUnitVersions(rq.tenant); err != nil {
+	if err := topic.preparePreviewUnits(rq, input.Version == nil); err != nil {
 		return nil, 0, err
 	}
 	if input.Version == nil {

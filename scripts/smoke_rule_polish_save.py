@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """用现有本机模型与共享服务核对规则润色、当日缓存、保存和重新打开。"""
-from shared_pilots import cross_rule, local_pilot, temporary_resource
+from shared_pilots import cross_rule, local_pilot, temporary_cross_rule
 from smoke import ADMIN, require, save
 
 
 def main():
     """独立草稿第一次调用模型，第二次须命中缓存。保存后重新读取，确认使用持久化的润色结果。"""
     client, base, _ = local_pilot()
-    cfg = cross_rule(client, base)
-    with temporary_resource(client, base + "/rule-configurations", cfg) as (path, draft):
+    with temporary_cross_rule(client, base, cross_rule(client, base)) as (path, draft, cfg):
         args = dict(draftRevision=draft["draftRevision"],
                     drafts=dict(logic=cfg["agentLogicRules"], style=cfg["agentStyleRules"]))
         url = ADMIN + path + "/rule-optimization"

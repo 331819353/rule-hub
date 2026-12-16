@@ -162,6 +162,11 @@ func parameterAssetReferences(rq *request, id string) []body {
 		}
 		references = append(references, entry)
 	}
+	for _, a := range rq.tenant.Datasets {
+		if slices.Contains(filterParameters(a.Filter), id) || a.Flow != nil && slices.ContainsFunc(a.Flow.ParameterUses(), func(u engine.ParameterUse) bool { return u.Param.ID == id }) {
+			references = append(references, body{"kind": "datasets", "code": a.Code, "name": a.Name, "versions": []int{a.Revision}})
+		}
+	}
 	for code, unit := range rq.tenant.Resources["scenes"] {
 		if unit.DeletedAt != nil {
 			continue
@@ -276,7 +281,7 @@ func deleteParameterAsset(rq *request, id string) (any, int, error) {
 		return nil, 0, missing()
 	}
 	if references := parameterAssetReferences(rq, id); len(references) > 0 {
-		problem := issue(http.StatusConflict, "DEPENDENCY_CONFLICT", "仍有分析单元、主题或规则配置使用此参数，请先处理引用", "")
+		problem := issue(http.StatusConflict, "DEPENDENCY_CONFLICT", "仍有数据集、分析单元、主题或规则配置使用此参数，请先处理引用", "")
 		problem.Details = body{"dependents": references}
 		return nil, 0, problem
 	}
@@ -314,7 +319,7 @@ func ruleConfigurationVersionsReferencingParameter(rq *request, code, id string)
 	}
 	var versions []int
 	for number, released := range unit.Versions {
-		if released != nil && mentionsParameter(released.Config, id) {
+		if released != nil && (mentionsParameter(released.Config, id) || mentionsParameter(released.RulePackage, id)) {
 			versions = append(versions, number)
 		}
 	}

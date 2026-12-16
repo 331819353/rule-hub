@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -24,10 +25,127 @@ type plannedConclusionDataset struct {
 }
 
 type plannedConclusionSection struct {
+	params   map[string]any
 	entry    section
 	rule     *version
 	scene    engine.Config
 	datasets []plannedConclusionDataset
+}
+
+// conclusionQuery 是流式和后台调用共用的 JSON 请求结构。
+type conclusionQuery struct {
+	Params      map[string]any `json:"params"`
+	SectionCode string         `json:"sectionCode"`
+	DatasetID   string         `json:"datasetId"`
+}
+
+// conclusionPlan 保存当前请求校验后的查询、授权范围和版本证据，分支只读取各自的参数。
+type conclusionPlan struct {
+	topic    topicConfig
+	params   map[string]any
+	sections []plannedConclusionSection
+	resolved []reference
+}
+
+// planConclusion 在启动 SSE 或读取上游前一次性校验主题、公开字段、数据授权及所有选中章节的算子参数。
+func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, topicVersion *version, input conclusionQuery) (*conclusionPlan, error) {
+	topic, err := cfg.serviceSearchTopic(rq.tenant, topicVersion.Config)
+	if err != nil {
+		return nil, err
+	}
+	params, err := topic.normalizeSearch(cfg.Parameters, cfg.Constraints, input.Params)
+	if err != nil {
+		return nil, err
+	}
+
+	resolved := []reference{{"topics", cfg.Topic, topicVersion.Version}}
+	planned := make([]plannedConclusionSection, 0, len(topic.Sections))
+	hasReadableDataset := false
+	var firstUnavailable error
+
+	for _, entry := range topic.Sections {
+		if input.SectionCode != "" && input.SectionCode != entry.Code {
+			continue
+		}
+		index := slices.IndexFunc(cfg.Sections, func(section publicSection) bool { return section.Code == entry.Code })
+		rule := entry.reference().snapshot(rq.tenant)
+		if index < 0 || rule == nil || len(cfg.Sections[index].Datasets) == 0 {
+			return nil, sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "该章节未配置可用的已发布单元或公开字段", ""), entry.Code, true)
+		}
+		scene, err := engine.DecodeConfig(rule.Config)
+		if err != nil {
+			return nil, sectionError(err, entry.Code, true)
+		}
+		ruleRef := entry.reference()
+		ruleRef.Version = rule.Version
+		resolved = append(resolved, ruleRef)
+		if scene.AnalysisUnitCode != "" && scene.AnalysisUnitVersion > 0 {
+			resolved = append(resolved, reference{"scenes", scene.AnalysisUnitCode, scene.AnalysisUnitVersion})
+		}
+
+		declared := cfg.Sections[index].Datasets
+		datasets := sceneDatasets(scene)
+		sectionParams := params
+		if !cfg.usesTopicParameters() {
+			sectionParams = subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code))
+		}
+		plan := plannedConclusionSection{entry: entry, rule: rule, scene: scene, params: sectionParams}
+		for datasetIndex, dataset := range datasets {
+			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
+				continue
+			}
+			datasetConfig, _ := scene.ForDataset(dataset.DatasetID)
+			binding, _ := s.resolveTable(rq.tenant, datasetConfig.DataScope.TableID)
+			name := effectDatasetName(dataset, binding.Table.Name, datasetIndex)
+			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
+			if i < 0 {
+				unavailable := sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "数据集缺少公开字段配置", ""), entry.Code, true)
+				if firstUnavailable == nil {
+					firstUnavailable = unavailable
+				}
+				plan.datasets = append(plan.datasets, plannedConclusionDataset{
+					dataset:     dataset,
+					name:        name,
+					unavailable: unavailable,
+				})
+				continue
+			}
+			access, ok := caller.Data[binding.Table.ID]
+			if binding.Disabled || !ok || access.Revoked || len(declared[i].Fields) == 0 {
+				return nil, sectionError(denied(), entry.Code, true)
+			}
+			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code)), datasetConfig.Parameters())
+			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, sectionParams, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
+			if err != nil {
+				return nil, sectionError(err, entry.Code, true)
+			}
+			pub := declared[i]
+			hasReadableDataset = true
+			plan.datasets = append(plan.datasets, plannedConclusionDataset{
+				dataset:       dataset,
+				datasetConfig: datasetConfig,
+				binding:       binding,
+				name:          name,
+				public:        &pub,
+				applied:       applied,
+			})
+		}
+		if len(plan.datasets) == 0 {
+			return nil, missing()
+		}
+		if err := plan.validateChainParams(rq.tenant, topic.Compiled != nil); err != nil {
+			return nil, sectionError(err, entry.Code, true)
+		}
+		planned = append(planned, plan)
+	}
+	if len(planned) == 0 {
+		return nil, missing()
+	}
+	if !hasReadableDataset && firstUnavailable != nil {
+		return nil, firstUnavailable
+	}
+
+	return &conclusionPlan{topic: topic, params: params, sections: planned, resolved: resolved}, nil
 }
 
 // queryRuleResults validates the request and authorization up front (returning
@@ -38,11 +156,7 @@ type plannedConclusionSection struct {
 // (rq.agentJob != nil) compute and persist the same conclusion-only payload
 // without writing SSE events.
 func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, allowed []int, explicit int, topicCode, tokenDigest string, output serviceOutput) (body, error) {
-	var input struct {
-		Params      map[string]any `json:"params"`
-		SectionCode string         `json:"sectionCode"`
-		DatasetID   string         `json:"datasetId"`
-	}
+	var input conclusionQuery
 	if err := rq.decode(&input); err != nil || input.Params == nil {
 		return nil, issue(400, "INVALID_PARAMETERS", "请传入参数对象及可选的主题章节", "")
 	}
@@ -70,95 +184,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if topicVersion == nil {
 		return nil, missing()
 	}
-	topic, err := cfg.serviceSearchTopic(rq.tenant, topicVersion.Config)
+	execution, err := s.planConclusion(rq, caller, cfg, topicVersion, input)
 	if err != nil {
 		return nil, err
 	}
-	params, err := topic.normalizeSearch(cfg.Parameters, cfg.Constraints, input.Params)
-	if err != nil {
-		return nil, err
-	}
-
-	resolved := []reference{{"topics", topicCode, topicVersion.Version}}
-	planned := make([]plannedConclusionSection, 0, len(topic.Sections))
-	hasReadableDataset := false
-	var firstUnavailable error
-
-	for _, entry := range topic.Sections {
-		if input.SectionCode != "" && input.SectionCode != entry.Code {
-			continue
-		}
-		index := slices.IndexFunc(cfg.Sections, func(section publicSection) bool { return section.Code == entry.Code })
-		rule := entry.reference().snapshot(rq.tenant)
-		if index < 0 || rule == nil || len(cfg.Sections[index].Datasets) == 0 {
-			return nil, sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "该章节未配置可用的已发布单元或公开字段", ""), entry.Code, true)
-		}
-		scene, err := engine.DecodeConfig(rule.Config)
-		if err != nil {
-			return nil, sectionError(err, entry.Code, true)
-		}
-		ruleRef := entry.reference()
-		ruleRef.Version = rule.Version
-		resolved = append(resolved, ruleRef)
-		if scene.AnalysisUnitCode != "" && scene.AnalysisUnitVersion > 0 {
-			resolved = append(resolved, reference{"scenes", scene.AnalysisUnitCode, scene.AnalysisUnitVersion})
-		}
-
-		declared := cfg.Sections[index].Datasets
-		datasets := sceneDatasets(scene)
-		plan := plannedConclusionSection{entry: entry, rule: rule, scene: scene}
-		for datasetIndex, dataset := range datasets {
-			if input.DatasetID != "" && dataset.DatasetID != input.DatasetID {
-				continue
-			}
-			datasetConfig, _ := scene.ForDataset(dataset.DatasetID)
-			binding, _ := s.resolveTable(rq.tenant, datasetConfig.DataScope.TableID)
-			name := effectDatasetName(dataset, binding.Table.Name, datasetIndex)
-			i := slices.IndexFunc(declared, func(item publicDataset) bool { return item.DatasetID == dataset.DatasetID })
-			if i < 0 {
-				unavailable := sectionError(issue(409, "CONFIGURATION_UNAVAILABLE", "数据集缺少公开字段配置", ""), entry.Code, true)
-				if firstUnavailable == nil {
-					firstUnavailable = unavailable
-				}
-				plan.datasets = append(plan.datasets, plannedConclusionDataset{
-					dataset:     dataset,
-					name:        name,
-					unavailable: unavailable,
-				})
-				continue
-			}
-			access, ok := caller.Data[binding.Table.ID]
-			if binding.Disabled || !ok || access.Revoked || len(declared[i].Fields) == 0 {
-				return nil, sectionError(denied(), entry.Code, true)
-			}
-			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code)), datasetConfig.Parameters())
-			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, params, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
-			if err != nil {
-				return nil, sectionError(err, entry.Code, true)
-			}
-			pub := declared[i]
-			hasReadableDataset = true
-			plan.datasets = append(plan.datasets, plannedConclusionDataset{
-				dataset:       dataset,
-				datasetConfig: datasetConfig,
-				binding:       binding,
-				name:          name,
-				public:        &pub,
-				applied:       applied,
-			})
-		}
-		if len(plan.datasets) == 0 {
-			return nil, missing()
-		}
-		planned = append(planned, plan)
-	}
-	if len(planned) == 0 {
-		return nil, missing()
-	}
-	if !hasReadableDataset && firstUnavailable != nil {
-		return nil, firstUnavailable
-	}
-
+	topic, params, planned, resolved := execution.topic, execution.params, execution.sections, execution.resolved
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
 	logMeta := body{
 		"serviceVersion": v.Version,
@@ -166,6 +196,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 
 	timeout := conclusionServiceBudget
+	if rq.agentJob != nil {
+		timeout = asyncStreamTimeout
+	}
 	requestCtx := rq.r.Context()
 	ctx, cancel := context.WithTimeout(requestCtx, timeout)
 	defer cancel()
@@ -201,7 +234,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		rule := plan.rule
 		scene := plan.scene
 		if topic.Compiled != nil {
-			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: params, actor: caller, selected: plan.datasets})
+			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets})
 			if e != nil {
 				return failStream(sectionError(e, entry.Code, true))
 			}
@@ -482,4 +515,32 @@ func (s *Server) publishedRawDataset(rq *request, actor *caller, cfg engine.Conf
 		sample.Truncated = true
 	}
 	return sample, proof, partial, nil
+}
+
+// validateChainParams 在启动 SSE 或发出首个请求前校验本次可见分支及上游加工的参数。
+// 不对未选择的指标执行读取，也不接收调用者指定的 API 路径。
+func (plan plannedConclusionSection) validateChainParams(t *tenantState, compiled bool) error {
+	selected := map[string]bool{}
+	var ids []string
+	for _, ds := range plan.datasets {
+		if ds.unavailable != nil {
+			continue
+		}
+		selected[ds.dataset.DatasetID] = true
+		ids = append(ids, ds.dataset.TableID)
+	}
+	measures := t.assetFlows(ids...)
+	if compiled && len(plan.rule.RulePackage) > 0 {
+		var pack executionPackage
+		if json.Unmarshal(plan.rule.RulePackage, &pack) != nil {
+			return blockedPlan("无法读取已发布算子契约")
+		}
+		for _, m := range pack.Measures {
+			if !slices.ContainsFunc(m.SourceInputs(), func(src engine.MeasureInput) bool { return !selected[src.Dataset] }) {
+				measures = append(measures, m)
+			}
+		}
+	}
+	_, _, err := bindMeasures(measures, plan.params)
+	return err
 }

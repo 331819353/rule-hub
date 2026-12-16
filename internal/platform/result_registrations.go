@@ -22,6 +22,10 @@ type resultRegistration struct {
 	Organizations []string                      `json:"organizationIds"`
 	RegisteredAt  time.Time                     `json:"registeredAt"`
 	API           *apiconnection.ResultEndpoint `json:"api,omitempty"`
+	// FollowsSource 只标记连接自动生成的结果，手工登记的路径、游标和字段范围独立保留。
+	FollowsSource bool `json:"followsSource,omitempty"`
+	// PendingRefresh 记录停用期间对取数路径或分页的修改，重新启用前必须核对新响应。
+	PendingRefresh bool `json:"pendingRefresh,omitempty"`
 	// SampleValues keeps, per field id, the distinct values a low-cardinality
 	// text field showed when the interface was discovered. They only help
 	// naming and rule writing; the field is never restricted to them, which is
@@ -100,7 +104,8 @@ func (s *Server) resultRegistrationView(t *tenantState, entry resultRegistration
 		"organizationIds": organizationList(entry.Organizations), "registeredAt": entry.RegisteredAt, "status": sourceStatus(source),
 		"metadataRevision": entry.Table.MetadataRevision,
 	}
-	if len(entry.SampleValues) > 0 {
+	// 旧登记可能持有组织过滤前的取值，不能通过登记详情展示。
+	if entry.Table.OrganizationFieldID == "" && len(entry.SampleValues) > 0 {
 		view["sampleValues"] = entry.SampleValues
 	}
 	if entry.API != nil {
@@ -146,6 +151,8 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "数据库中的结果表定义已变更，请核对登记", "/table")
 	case errors.Is(err, dbconnection.ErrResultTableScanLimit):
 		return issue(422, "INVALID_CONFIGURATION", "组织范围内的数据超过本地 10000 行查数上限", "/config/dataScope")
+	case errors.Is(err, apiconnection.ErrSnapshotChanged), errors.Is(err, apiconnection.ErrTotalChanged):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口快照或总笔数不一致，已放弃本次结果", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResultLimit):
 		return issue(422, "INVALID_CONFIGURATION", "接口结果超过支持的记录数、分页数或响应大小", "/config/dataScope")
 	case errors.As(err, &validation):
@@ -160,7 +167,7 @@ func resultSourceError(ctx context.Context, err error) error {
 	case errors.As(err, &responseError):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回错误："+responseError.Message, "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrInvalidPagination):
-		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回的下页游标缺失、重复或格式错误，请核对分页配置", "/config/dataScope")
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口分页位置、升序唯一键或每页笔数不符合约定，请核对游标和分页设置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseStatus):
@@ -366,8 +373,12 @@ func defaultResultAlias(name string) string {
 
 func (s *Server) deleteLocalResult(rq *request, entry resultRegistration) (any, int, error) {
 	id := entry.Table.ID
-	if codes := sceneReferencesToTable(rq.tenant.Resources["scenes"], id); len(codes) > 0 {
-		p := issue(409, "DEPENDENCY_CONFLICT", "结果表仍被分析单元草稿或发布版本引用", "")
+	codes, restricted := rq.tenant.assetReferences(id, rq, rq.userDataGrants())
+	if restricted {
+		return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "结果表仍有受限引用，请联系数据负责人核对后再删除。", "")
+	}
+	if len(codes) > 0 {
+		p := issue(409, "DEPENDENCY_CONFLICT", "结果表仍有下游引用，请先处理引用", "")
 		p.Details = body{"sceneCodes": codes}
 		return nil, 0, p
 	}

@@ -319,6 +319,9 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 	}
 	draft := target.Config
 	if kind == ruleConfigurations {
+		if err := checkRuleUnitAvailable(rq.tenant, o.Code, unitReference(target.Config).Code); err != nil {
+			return nil, 0, err
+		}
 		var err error
 		draft, err = effectiveRuleConfig(rq.tenant, target.Config)
 		if err != nil {
@@ -345,11 +348,8 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 		current, currentErr := configDecode[topicConfig](previous.Config)
 		edited, editErr := configDecode[topicConfig](o.Config)
 		if currentErr == nil && editErr == nil {
-			current.discardResolvedSearch()
-			edited.discardResolvedSearch()
-			// 服务端编译结果不是用户对草稿的修改。
-			current.Compiled = nil
-			edited.Compiled = nil
+			current.discardReleaseFields()
+			edited.discardReleaseFields()
 			draftChanged = !reflect.DeepEqual(edited, current)
 		}
 	}

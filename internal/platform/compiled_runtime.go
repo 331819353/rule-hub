@@ -1,12 +1,15 @@
 package platform
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
@@ -30,9 +33,11 @@ type compiledRequest struct {
 
 // compiledResult 保存本次请求中的证据，授权复核只需要来源指纹，不保留原始行。
 type compiledResult struct {
-	rows    []body
-	facts   []engine.VerifiedFact
-	samples []effectSample
+	rows     []body
+	facts    []engine.VerifiedFact
+	samples  []effectSample
+	stats    *engine.OperatorStats
+	bindings []body
 }
 
 // blockedPlan 防止在数据缺口、版本不符、原始与下推结果不一致时输出推测结论。
@@ -46,6 +51,10 @@ func compareMeasures(ms []engine.Measure, vs []engine.MeasureValue) string {
 		m.Label = ""
 		m.Rules = slices.Sorted(slices.Values(m.Rules))
 		m.Decisions = slices.Clone(m.Decisions)
+		m.Steps = slices.Clone(m.Steps)
+		for j := range m.Steps {
+			m.Steps[j].Notice = ""
+		}
 		for j := range m.Decisions {
 			m.Decisions[j].Notice = ""
 		}
@@ -80,8 +89,20 @@ func (s *Server) compiledSource(rq *request, src sourceRegistration) (dbconnecti
 func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, error) {
 	var out compiledResult
 	p, cfg, ctx := in.p, in.cfg, rq.r.Context()
-	if in.review == nil || p.Plan.InputDigest == "" || p.Plan.InputDigest != s.planDependencies(rq.tenant, cfg, in.raw) || p.Plan.CheckCoverage(in.review.Rules) != nil || !in.trial && p.Verification == "" {
+	if in.review == nil || !s.validExecutionPlan(rq.tenant, cfg, in.raw, p, in.review.Rules) || !in.trial && p.Verification == "" {
 		return out, blockedPlan("发布依据或来源已变化，请重新编制")
+	}
+	operators := p.Plan.Format == engine.OperatorFormat
+	var runs []*engine.OperatorRun
+	complete := false
+	started := time.Now()
+	if operators {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(streamContext(ctx), rq.operatorTimeout())
+		defer cancel()
+		work := *rq
+		work.r = rq.r.WithContext(ctx)
+		rq = &work
 	}
 	grants := rq.userDataGrants()
 	selection := map[string]plannedConclusionDataset{}
@@ -101,14 +122,16 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 	revenueOnly := in.actor != nil && p.Profile != "" && p.Profile != "retail" && len(selection) == 1 && hasRevenue
 	needed := map[string]bool{}
 	measures := p.Measures
+	var bound *chainExecution
+	unitParams := in.params
 	if p.Profile == "" {
-		if p.Plan.Compiler != "measures/v1" {
+		if !operators && p.Plan.Compiler != "measures/v1" {
 			return out, blockedPlan("计算版本不受支持")
 		}
 		if in.actor != nil {
 			measures = nil
 			for _, m := range p.Measures {
-				if !slices.ContainsFunc(m.Inputs(), func(x engine.MeasureInput) bool { _, ok := selection[x.Dataset]; return !ok }) {
+				if !slices.ContainsFunc(m.SourceInputs(), func(x engine.MeasureInput) bool { _, ok := selection[x.Dataset]; return !ok }) {
 					measures = append(measures, m)
 				}
 			}
@@ -117,11 +140,61 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 			}
 		}
 		for _, m := range measures {
-			for _, x := range m.Inputs() {
+			for _, x := range m.SourceInputs() {
 				needed[x.InputKey()] = true
 			}
 		}
+		if operators {
+			resolved, execution, e := bindMeasures(measures, in.params)
+			if e != nil {
+				return out, e
+			}
+			bound = execution
+			out.bindings = bound.report
+			unitParams = rq.tenant.compiledParams(cfg, measures, in.params)
+			for _, ds := range sceneDatasets(cfg) {
+				if in.actor != nil {
+					if _, ok := selection[ds.DatasetID]; !ok {
+						continue
+					}
+				}
+				if _, flows, e := bindMeasures(rq.tenant.assetFlows(ds.TableID), in.params); e != nil {
+					return out, e
+				} else {
+					out.bindings = append(out.bindings, flows.report...)
+				}
+			}
+			run, e := engine.NewOperatorRun(resolved)
+			if e != nil {
+				return out, blockedPlan(e.Error())
+			}
+			defer run.Close()
+			runs = []*engine.OperatorRun{run}
+			if in.trial {
+				independent, _, e := bindMeasures(in.independent, in.params)
+				if e != nil {
+					return out, e
+				}
+				other, e := engine.NewOperatorRun(independent)
+				if e != nil {
+					return out, blockedPlan(e.Error())
+				}
+				defer other.Close()
+				runs = append(runs, other)
+			}
+			out.stats = &run.Stats
+			// 即使授权或后页失败也留下中断位置，日志不包含字段、取值、令牌或连接地址。
+			defer func() {
+				run.Stats.Millis = time.Since(started).Milliseconds()
+				slog.InfoContext(ctx, "operator execution", "request_id", rq.id, "format", p.Plan.Format, "trial", in.trial, "stats", run.Stats, "complete", complete)
+				for _, node := range run.Trace {
+					slog.DebugContext(ctx, "operator node", "request_id", rq.id, "node", *node)
+				}
+			}()
+		}
 	}
+	// 各数据集使用独立的认证与字段条件，但物理流量和页数合并计量。
+	var consumed operatorRead
 	for _, ds := range sceneDatasets(cfg) {
 		id := ds.DatasetID
 		if revenueOnly && id != "revenue" {
@@ -157,10 +230,11 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 			}
 		} else if in.trial {
 			var err error
-			part, applied, _, err = s.prepareUnitPreview(rq, cfg, part, id, in.params)
+			part, applied, _, err = s.prepareUnitPreview(rq, cfg, part, id, unitParams)
 			if err != nil {
 				return out, err
 			}
+			part.APIParameterValues = rq.tenant.flowParams(ds.TableID, part.APIParameterValues, in.params)
 			part, err = rulePreviewDefaultParameters(part, applied)
 			if err != nil {
 				return out, err
@@ -209,7 +283,35 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 				}
 			}
 		}
-		if in.trial || !push {
+		readStarted := time.Now()
+		if operators && (in.trial || !push) {
+			for _, group := range readGroups(blocks) {
+				key := group[0].Input.ScanKey()
+				readPart, e := bound.sourceConfig(part, key)
+				if e != nil {
+					return out, e
+				}
+				scan, e := planOperatorRead(ds, b, group)
+				if e != nil {
+					return out, e
+				}
+				scan.rows, scan.bytes = consumed.rows, consumed.bytes
+				scan.budget.Pages, scan.budget.Rows, scan.budget.Bytes = consumed.budget.Pages, consumed.budget.Rows, consumed.budget.Bytes
+				e = s.readOperators(rq, readPart, id, key, grants, applied, public, scan, in.trial, runs...)
+				runs[0].RecordRead(key, readStarted, time.Now())
+				readStarted = time.Now()
+				consumed = *scan
+				out.stats.Pages = scan.budget.Pages
+				out.stats.APIBytes = scan.budget.Bytes
+				out.stats.PeakBufferBytes = max(out.stats.PeakBufferBytes, scan.order.PeakBufferBytes)
+				out.stats.PeakTempBytes = max(out.stats.PeakTempBytes, scan.order.PeakTempBytes)
+				out.stats.SourceRows = scan.rows
+				out.stats.SourceBytes = scan.bytes
+				if e != nil {
+					return out, e
+				}
+			}
+		} else if in.trial || !push {
 			var raw effectSample
 			var partial *partialRead
 			if in.actor != nil {
@@ -233,6 +335,9 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 				return out, e
 			}
 			values, e := target.ReadRollups(ctx, password, b.Registration.Relation, b.Table, blocks)
+			if operators {
+				runs[0].RecordRead(id, readStarted, time.Now())
+			}
 			if e != nil {
 				return out, resultSourceError(ctx, e)
 			}
@@ -284,11 +389,24 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		}
 		return out, nil
 	}
-	vs, err := engine.Evaluate(measures, data, totals)
+	var vs []engine.MeasureValue
+	var err error
+	if operators {
+		vs, err = runs[0].Finish(ctx, totals)
+		if err == nil && in.trial {
+			var other []engine.MeasureValue
+			other, err = runs[1].Finish(ctx, nil)
+			if err == nil && compareMeasures(measures, vs) != compareMeasures(in.independent, other) {
+				return out, blockedPlan("两路对算子、输入、阈值或结果有分歧，请核对后重新编制")
+			}
+		}
+	} else {
+		vs, err = engine.Evaluate(measures, data, totals)
+	}
 	if err != nil {
 		return out, blockedPlan(err.Error())
 	}
-	if in.trial {
+	if in.trial && !operators {
 		a, e := engine.ExecuteMeasures(measures, data)
 		if e != nil {
 			return out, blockedPlan(e.Error())
@@ -311,23 +429,50 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 			name = fmt.Sprintf("第 %d 名 · %s", v.Rank, name)
 		}
 		key := jsonFingerprint([]any{v.Metric, v.Object, v.Period})
+		if v.Side != 0 {
+			key = jsonFingerprint([]any{v.Metric, v.Object, v.Period, v.Side})
+		}
 		f := engine.VerifiedFact{ID: key, Period: v.Period, Object: name, Metric: m.Label, Definition: name + " · " + m.Label, DecisionValue: v.Value, DisplayValue: v.Value + m.Unit, Unit: m.Unit, Branch: v.Notice, Complete: true}
+		if operators {
+			f.DecisionValue = v.Exact
+			f.Precision = &m.Precision
+		}
+		expect := len(m.Inputs())
+		if v.Side == 1 || v.Side == 2 {
+			expect = 1
+		}
 		for i, x := range m.Inputs() {
-			for _, block := range p.Plan.QueryBlocks {
-				if block.Input != nil && block.Input.InputKey() == x.InputKey() {
-					if f.Block == "" {
-						f.Block = block.ID
+			if v.Side == 1 && i == 1 || v.Side == 2 && i == 0 {
+				continue
+			}
+			rowIndex := i
+			if v.Side == 2 {
+				rowIndex = 0
+			}
+			sources := x.Sources()
+			expect += len(sources) - 1
+			for _, src := range sources {
+				for _, block := range p.Plan.QueryBlocks {
+					if block.Input != nil && block.Input.InputKey() == src.InputKey() {
+						if f.Block == "" {
+							f.Block = block.ID
+						}
+						f.Evidence = append(f.Evidence, fmt.Sprintf("%s/%s/%s/%d", src.Dataset, block.ID, key, v.Rows[rowIndex]))
+						if operators && (m.Formula == "yoy" || m.Formula == "mom") {
+							f.Evidence = append(f.Evidence, fmt.Sprintf("%s/%s/%s/base/%d", src.Dataset, block.ID, key, v.Rows[1]))
+							expect++
+						}
 					}
-					f.Evidence = append(f.Evidence, fmt.Sprintf("%s/%s/%s/%d", x.Dataset, block.ID, key, v.Rows[i]))
 				}
 			}
 		}
-		if len(f.Evidence) != len(m.Inputs()) {
+		if len(f.Evidence) != expect {
 			return out, blockedPlan("计算缺少完整证据")
 		}
 		out.facts = append(out.facts, f)
 		out.rows = append(out.rows, body{"name": name, "values": []string{m.Label}, "period": v.Period, "rate": f.DisplayValue, "notice": v.Notice, "tone": v.Tone})
 	}
+	complete = true
 	return out, nil
 }
 
@@ -338,7 +483,7 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	if plan == nil || !slices.Contains(plan.Sections, in.unit.Code) {
 		return unit, nil, blockedPlan("章节未获批准")
 	}
-	if !in.unit.RuleConfiguration {
+	if in.unit.reference().Kind == "scenes" {
 		if plan.Bindings[in.unit.Code] == "" || plan.Bindings[in.unit.Code] != s.planDependencies(rq.tenant, in.cfg, v.Config) {
 			return unit, nil, blockedPlan("纯单元绑定已变化")
 		}

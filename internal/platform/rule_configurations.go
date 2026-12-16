@@ -125,6 +125,33 @@ func ruleConfigurationUnitCode(t *tenantState, code string) string {
 	return code
 }
 
+// occupiedRuleUnits 同时保留草稿和当前发布版本占用的分析单元。改绑草稿时，
+// 旧单元仍在使用已发布的规则，直到新绑定发布才释放。历史版本不占用名额。
+func occupiedRuleUnits(o *object) (draft, published string) {
+	draft = cmp.Or(strings.TrimSpace(ruleUnitBinding(o.Config).Code), o.Code)
+	if o.CurrentVersion != nil {
+		if v := o.Versions[*o.CurrentVersion]; v != nil && !v.Retired {
+			published = cmp.Or(strings.TrimSpace(ruleUnitBinding(v.Config).Code), o.Code)
+		}
+	}
+	return draft, published
+}
+
+// checkRuleUnitAvailable 在租户写事务内按真实单元编码检查唯一性。允许更新同一配置
+// 的内容或版本，停用仍保留绑定，删除后才允许其他配置占用。
+func checkRuleUnitAvailable(t *tenantState, code, unitCode string) error {
+	for otherCode, other := range t.Resources[ruleConfigurations] {
+		if otherCode == code || other.DeletedAt != nil {
+			continue
+		}
+		draft, published := occupiedRuleUnits(other)
+		if draft == unitCode || published == unitCode {
+			return issue(http.StatusConflict, "ANALYSIS_UNIT_ALREADY_BOUND", "该分析单元已有规则配置，请直接编辑已有配置或选择其他分析单元。", "/config/analysisUnitCode")
+		}
+	}
+	return nil
+}
+
 func ruleConfigurationAccess(rq *request, code string) string {
 	if o := rq.tenant.Resources[ruleConfigurations][code]; o != nil && o.DeletedAt != nil {
 		return ""
@@ -152,6 +179,9 @@ func (s *Server) prepareRuleConfiguration(rq *request, code string, raw json.Raw
 	}
 	if rq.objectAccess(unit) != "edit" {
 		return nil, denied()
+	}
+	if err := checkRuleUnitAvailable(rq.tenant, code, unitCode); err != nil {
+		return nil, err
 	}
 	if binding.Version < 0 {
 		return nil, invalid("请选择所属分析单元的发布版本", "/config/analysisUnitVersion")

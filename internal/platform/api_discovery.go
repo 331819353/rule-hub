@@ -69,15 +69,21 @@ func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organization
 	if err != nil {
 		return nil, 0, err
 	}
-	endpoint := apiconnection.ResultEndpoint{RecordsPath: settings.RecordsPath}
+	endpoint := settings.ResultEndpoint()
 	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
 	found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)
 	if err != nil {
 		return nil, 0, resultSourceError(ctx, err)
 	}
-	if len(found.Columns) == 0 {
-		return nil, 0, invalid("接口响应中没有可登记的标量字段", "/name")
+	if err := checkDiscoveredFields(found); err != nil {
+		return nil, 0, err
+	}
+	// 发现阶段扫描了全部组织。限定组织的结果不保存这些样本，也不提示用户样本已登记。
+	if organizationColumn != "" {
+		for i := range found.Columns {
+			found.Columns[i].SampleValues = nil
+		}
 	}
 	fields := make([]resultFieldInput, 0, len(found.Columns))
 	aliases := discoveredAliases(found.Columns)
@@ -88,16 +94,15 @@ func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organization
 			samples[column.Name] = column.SampleValues
 		}
 	}
+	endpoint.RecordsPath = found.RecordsPath
 	input := apiResultInput{
-		ResultEndpoint: apiconnection.ResultEndpoint{Path: endpoint.Path, RecordsPath: found.RecordsPath},
+		ResultEndpoint: endpoint,
 		Columns:        discoveredColumns(found.Columns),
-		SortKey:        found.SortKey,
-		samples:        samples,
+		SortKey:        found.SortKey, NonUniqueKey: found.Sampled,
+		samples: samples,
 	}
 	if len(input.SortKey) == 0 {
-		if endpoint.NextCursorPath != "" {
-			return nil, 0, invalid("接口响应中没有可用于分页的稳定字段，请确认返回数据", "/name")
-		}
+		// 翻页由上游游标控制。业务键重复时仍沿用平台行身份，保留每一条授权记录。
 		limit := min(len(input.Columns), 4)
 		for i := 0; i < limit; i++ {
 			input.SortKey = append(input.SortKey, input.Columns[i].Name)
@@ -114,6 +119,17 @@ func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organization
 		}
 	}
 	return view, status, nil
+}
+
+// checkDiscoveredFields 区分没有记录和记录内没有可用字段，避免把空结果误报为同步成功。
+func checkDiscoveredFields(found apiconnection.DiscoveredResult) error {
+	if found.RowCount == 0 {
+		return issue(422, "DATASET_UNAVAILABLE", "接口返回空数组，无法识别字段。请调整固定查询参数，确保至少返回一条记录后重试", "/recordsPath")
+	}
+	if len(found.Columns) == 0 {
+		return issue(422, "DATASET_UNAVAILABLE", "接口记录中没有可登记的标量字段，请核对记录路径与返回结构", "/recordsPath")
+	}
+	return nil
 }
 
 // discoveredAliases gives every discovered column a unique field alias. Plain
@@ -202,13 +218,22 @@ func discoveredColumns(columns []apiconnection.DiscoveredColumn) []dbconnection.
 // list what registration left out or suggests to review, and are shown with
 // the passing test.
 func (s *Server) autoRegisterAfterTest(rq *request, sourceID string) (tableID string, message string, notes []string) {
+	id, notes, err := s.registerSourceDataset(rq, sourceID)
+	if err != nil {
+		return "", asProblem(err).Message, nil
+	}
+	return id, "", notes
+}
+
+// registerSourceDataset 给首次保存、已保存连接测试和手工同步共用。显式同步保留原始错误码和定位信息。
+func (s *Server) registerSourceDataset(rq *request, sourceID string) (string, []string, error) {
 	source, ok := rq.tenant.Sources[sourceID]
 	if !ok || source.API == nil || source.API.AuthType == "haier_iam" || source.Disabled {
-		return "", "", nil
+		return "", nil, nil
 	}
 	for _, entry := range rq.tenant.ResultRegistrations {
 		if entry.Table.SourceID == sourceID {
-			return "", "", nil
+			return "", nil, nil
 		}
 	}
 	name := strings.TrimSpace(source.Name)
@@ -217,15 +242,18 @@ func (s *Server) autoRegisterAfterTest(rq *request, sourceID string) (tableID st
 	}
 	view, _, err := s.autoRegisterAPIResult(rq, sourceID, name, "", nil, true)
 	if err != nil {
-		return "", asProblem(err).Message, nil
+		return "", nil, err
 	}
 	if table, ok := view.(body); ok {
 		notes, _ := table["discoveryNotes"].([]string)
 		if id, ok := table["tableId"].(string); ok {
-			return id, "", notes
+			entry := rq.tenant.ResultRegistrations[id]
+			entry.FollowsSource = true
+			rq.tenant.ResultRegistrations[id] = entry
+			return id, notes, nil
 		}
 	}
-	return "", "", nil
+	return "", nil, nil
 }
 
 // discoverSourceResult reports what an interface returns without registering it,
@@ -242,7 +270,7 @@ func (s *Server) discoverSourceResult(rq *request, sourceID string) (any, int, e
 	if err != nil {
 		return nil, 0, err
 	}
-	endpoint := apiconnection.ResultEndpoint{RecordsPath: settings.RecordsPath}
+	endpoint := settings.ResultEndpoint()
 	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
 	found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)

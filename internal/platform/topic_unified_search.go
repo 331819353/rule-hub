@@ -122,6 +122,52 @@ func (topic topicConfig) bindUnitSearchParameters(t *tenantState, parameters []t
 			}
 			parameters[index].Bindings = append(parameters[index].Bindings, use.binding)
 		}
+		// 算子引用只影响执行时的值，不隐式创建额外的字段过滤或向其他 API 转发。
+		var pack executionPackage
+		if len(unit.RulePackage) > 0 && json.Unmarshal(unit.RulePackage, &pack) != nil {
+			return nil, badConfig("/config/sections", "无法读取已发布算子契约")
+		}
+		for _, u := range t.sceneChainUses(cfg, pack.Measures) {
+			ref := u.Param
+			if ref.ID == "" {
+				continue
+			}
+			asset, ok := t.ParameterAssets[ref.ID]
+			if !ok || asset.Code != ref.Name || asset.Type != ref.Type || asset.Shape != ref.Shape && !(asset.Shape == "" && ref.Shape == "list" && asset.Type == "string") {
+				return nil, badConfig("/config/sections", "算子引用的统一参数已变化，请重新编制")
+			}
+			index, found := indexes[ref.ID]
+			if !found {
+				if !automatic {
+					if chainRequired(ref) {
+						return nil, badConfig("/config/unifiedSearchParameters", "请公开算子必填的统一参数 "+ref.Name)
+					}
+					continue
+				}
+				index = len(parameters)
+				indexes[ref.ID] = index
+				parameters = append(parameters, (topicUnifiedParameter{ParameterID: ref.ID}).declaration(asset))
+			}
+			p := &parameters[index]
+			if limits := parameterLimits(u.Method, u.Detail); limits != nil {
+				if p.limits != nil {
+					limits.Min = max(limits.Min, p.limits.Min)
+					limits.Max = min(limits.Max, p.limits.Max)
+				}
+				p.limits = limits
+			}
+			if chainRequired(ref) {
+				p.Required = true
+			}
+			if p.inputShape() != ref.Shape {
+				return nil, badConfig("/config/sections", "算子参数与主题检索形状不一致")
+			}
+			if !slices.ContainsFunc(p.Bindings, func(b topicSearchBinding) bool {
+				return b.Chain && b.SectionCode == section.Code && b.DatasetID == u.Dataset
+			}) {
+				p.Bindings = append(p.Bindings, topicSearchBinding{SectionCode: section.Code, DatasetID: u.Dataset, Chain: true})
+			}
+		}
 	}
 	return parameters, nil
 }
@@ -131,7 +177,8 @@ func (topic *topicConfig) resolveUnifiedSearch(t *tenantState) error {
 		return topic.resolveAutomaticSearch(t)
 	}
 	if len(topic.UnifiedSearchParameters) == 0 && !topic.hasResolvedUnifiedSearch() {
-		return nil
+		_, err := topic.bindUnitSearchParameters(t, topic.SearchParameters, false)
+		return err
 	}
 	// Regenerate bindings from the unit releases, including when a release is restored as a draft.
 	parameters := make([]topicSearchParameter, 0, len(topic.SearchParameters)+len(topic.UnifiedSearchParameters))
@@ -215,17 +262,34 @@ func (topic *topicConfig) discardResolvedSearch() bool {
 	return true
 }
 
+// discardReleaseFields 去掉服务端解析出的检索项、执行计划和规则版本，使恢复和
+// 比较草稿都以用户填写的单元配置为准。
+func (topic *topicConfig) discardReleaseFields() bool {
+	changed := topic.discardResolvedSearch() || topic.Compiled != nil
+	topic.Compiled = nil
+	for i := range topic.Sections {
+		if topic.Sections[i].hasBoundRule() {
+			topic.Sections[i].BoundRule = topicUnitRule{}
+			changed = true
+		}
+	}
+	return changed
+}
+
 func topicDraftConfig(raw json.RawMessage) (json.RawMessage, error) {
 	topic, err := configDecode[topicConfig](raw)
-	if err != nil || !topic.discardResolvedSearch() && topic.Compiled == nil {
+	if err != nil || !topic.discardReleaseFields() {
 		return raw, err
 	}
-	topic.Compiled = nil
 	return json.Marshal(topic)
 }
 
 func (topic topicConfig) releaseConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
-	changed := len(topic.SearchParameters) == 0 || len(topic.UnifiedSearchParameters) != 0 || topic.hasResolvedUnifiedSearch()
+	bound, err := topic.bindUnitRules(t)
+	if err != nil {
+		return nil, err
+	}
+	changed := bound || len(topic.SearchParameters) == 0 || len(topic.UnifiedSearchParameters) != 0 || topic.hasResolvedUnifiedSearch()
 	if topic.Outputs != nil && (topic.Outputs.Data || topic.Outputs.Rules || len(topic.Outputs.RuleSections) > 0) {
 		outputs := *topic.Outputs
 		outputs.Data = false
@@ -264,8 +328,11 @@ func (topic *topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 		return err
 	}
 	configured := make(map[string]topicSearchParameter, len(topic.SearchParameters))
-	for _, p := range topic.SearchParameters {
+	index := make(map[string]int)
+	topic.SearchParameters = slices.Clone(topic.SearchParameters)
+	for i, p := range topic.SearchParameters {
 		if p.ParameterID != "" {
+			index[p.ParameterID] = i
 			configured[p.ParameterID] = p
 		}
 	}
@@ -283,6 +350,9 @@ func (topic *topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 		}
 		if found && p.Name == before.Name && p.Type == before.Type && p.Shape == before.Shape && p.Required == before.Required && p.wireFormat() == before.wireFormat() &&
 			slices.Equal(sortedSearchBindingKeys(bindings), sortedSearchBindingKeys(before.Bindings)) {
+			// 只采纳通过完整依赖核对的参数边界，忽略外部提交的同名元数据。
+			before.limits = p.limits
+			topic.SearchParameters[index[p.ParameterID]].limits = p.limits
 			if !topic.DatasetInputsResolved {
 				// Older releases captured the description but not a separate business label.
 				before.Bindings = p.Bindings

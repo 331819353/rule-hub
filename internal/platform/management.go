@@ -18,6 +18,11 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			view["config"] = body{"name": nameOf(v.Config)}
 			delete(view, "rulePackage")
 		} else {
+			if kind == "scenes" || kind == ruleConfigurations {
+				if params := rq.tenant.versionChainParameters(v); len(params) > 0 {
+					view["chainParameters"] = params
+				}
+			}
 			if kind == ruleConfigurations {
 				// 仅向有权查看原配置的人展示该版本确认的范围。
 				if v.RuleReview != nil && rq.objectAccess(o) == "edit" {
@@ -155,6 +160,11 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		}
 		if !input.Apply {
 			return body{"config": config, "draftRevision": o.DraftRevision, "restoredFromVersion": v.Version, "issues": s.diagnostics(rq, kind, config)}, 200, nil
+		}
+		if kind == ruleConfigurations {
+			if err := checkRuleUnitAvailable(rq.tenant, o.Code, unitReference(config).Code); err != nil {
+				return nil, 0, err
+			}
 		}
 		if kind == "topics" {
 			if err := pruneTopicAttachments(rq, o, v.Config); err != nil {

@@ -27,9 +27,22 @@ func parameterObject(parameters []body) body {
 		if p["inputFormat"] == "epochSeconds" || p["inputFormat"] == "epochMilliseconds" {
 			schema["type"] = []string{"integer", "string"}
 		}
+		// 整数算子使用时声明同一组边界。保留旧契约接受整数文本的能力。
+		if p["type"] == "integer" {
+			if n, ok := normalizeSearchInteger(p["min"]); ok {
+				schema["minimum"] = n
+			}
+			if n, ok := normalizeSearchInteger(p["max"]); ok {
+				schema["maximum"] = n
+			}
+		}
 		switch p["shape"] {
 		case "list":
-			schema = body{"oneOf": []body{{"type": "string"}, {"type": "array", "minItems": 1, "maxItems": maxSearchListItems, "items": body{"anyOf": []body{schema, {"type": "null"}}}}}}
+			items := schema
+			if p["nullable"] != false {
+				items = body{"anyOf": []body{schema, {"type": "null"}}}
+			}
+			schema = body{"oneOf": []body{{"type": "string"}, {"type": "array", "minItems": 1, "maxItems": maxSearchListItems, "items": items}}}
 		case "range":
 			schema = schemaObject(body{"min": schema, "max": schema, "exclusiveMin": body{"type": "boolean"}, "exclusiveMax": body{"type": "boolean"}})
 			schema["anyOf"] = []body{{"required": []string{"min"}}, {"required": []string{"max"}}}

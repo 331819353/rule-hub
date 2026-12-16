@@ -15,7 +15,7 @@ import (
 
 func (s *Server) sourceReferencedByScenes(t *tenantState, sourceID string) bool {
 	for _, tableID := range s.sourceRegisteredTableIDs(t, sourceID) {
-		if len(sceneReferencesToTable(t.Resources["scenes"], tableID)) > 0 {
+		if len(t.assetChildren(tableID)) > 0 {
 			return true
 		}
 	}
@@ -85,8 +85,17 @@ func (s *Server) datasetItemView(rq *request, registration sourceRegistration, s
 			view["queryInputs"] = inputs
 		}
 	}
-	if len(sampleValues) > 0 {
-		view["sampleValues"] = sampleValues
+	// 组织列在用户投影中可能已隐藏，须按原表判断。仅可计算的字段不能回显实际取值。
+	if ok && !access.Revoked && table.OrganizationFieldID == "" && len(sampleValues) > 0 {
+		visible := map[string][]string{}
+		for _, field := range projected.Fields {
+			if values := sampleValues[field.ID]; len(values) > 0 && includes(access.Readable, field.ID) {
+				visible[field.ID] = values
+			}
+		}
+		if len(visible) != 0 {
+			view["sampleValues"] = visible
+		}
 	}
 	return view
 }
@@ -98,9 +107,7 @@ func (s *Server) listSourceDatasets(rq *request, registration sourceRegistration
 	search := strings.TrimSpace(rq.r.URL.Query().Get("q"))
 	lowerSearch := strings.ToLower(search)
 	if settings.API != nil {
-		if settings.API.AuthType != "haier_iam" && !s.sourceHasRegisteredTables(rq.tenant, registration.ID) {
-			s.autoRegisterAfterTest(rq, registration.ID)
-		}
+		// 列表只返回已登记的结构。避免刷新详情页时重复请求上游，或让 GET 产生登记副作用。
 		items := []body{}
 		for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 			entry := rq.tenant.ResultRegistrations[id]
@@ -196,7 +203,9 @@ func (s *Server) ensureSourceDatasets(rq *request, registration sourceRegistrati
 		}
 	}
 	if settings.API != nil {
-		s.syncAPISourceDataset(rq, registration.ID, input.Refresh)
+		if err := s.syncAPISourceDataset(rq, registration.ID, input.Refresh); err != nil {
+			return nil, 0, err
+		}
 		items := []body{}
 		for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 			entry := rq.tenant.ResultRegistrations[id]
@@ -332,141 +341,106 @@ func syncDatabaseEntrySchema(entry resultRegistration, current dbconnection.Resu
 	return entry
 }
 
-func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool) {
-	source, ok := rq.tenant.Sources[sourceID]
-	if !ok || source.API == nil || source.API.AuthType == "haier_iam" || source.Disabled {
-		return
-	}
+// legacySourceDataset 识别旧版自动登记的默认结果，独立路径、分页、组织或字段投影仍由原登记管理。
+func legacySourceDataset(entry resultRegistration, source sourceRegistration) bool {
+	return entry.API != nil && source.API != nil && entry.Table.Name == source.Name &&
+		entry.API.Path == "" && entry.API.NextCursorPath == "" && entry.Table.OrganizationFieldID == "" &&
+		len(entry.Table.Fields) == len(entry.Relation.Columns) &&
+		(source.API.RecordsPath == "" || entry.API.RecordsPath == source.API.RecordsPath)
+}
+
+// syncAPISourceDataset 按登记端点分别读取接口。所有结果均通过检查后才更新，失败保留原有结构。
+// 同步空连接时走首次登记逻辑，显式刷新不能把已有缓存当作上游成功响应。
+func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool) error {
 	ids := s.sourceRegisteredTableIDs(rq.tenant, sourceID)
+	source := rq.tenant.Sources[sourceID]
+	if source.API == nil || source.Disabled || source.API.AuthType == "haier_iam" {
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "请使用已启用且支持后台取数的接口连接", "/sourceId")
+	}
 	if len(ids) == 0 {
-		s.autoRegisterAfterTest(rq, sourceID)
-		return
+		_, _, err := s.registerSourceDataset(rq, sourceID)
+		return err
 	}
 	if !refresh {
-		for _, id := range ids {
-			entry := rq.tenant.ResultRegistrations[id]
-			if entry.Table.Name == "" {
-				entry.Table.Name = source.Name
-				rq.tenant.ResultRegistrations[id] = entry
-			}
-		}
-		return
+		return nil
 	}
 	settings, credentials, err := s.apiResultSettings(rq, sourceID)
 	if err != nil {
-		return
+		return err
 	}
-	endpoint := apiconnection.ResultEndpoint{RecordsPath: settings.RecordsPath}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
-	found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)
-	if err != nil || len(found.Columns) == 0 {
-		return
+	updates := make([]resultRegistration, 0, len(ids))
+	for _, id := range ids {
+		entry := rq.tenant.ResultRegistrations[id]
+		if entry.API == nil {
+			return badConfig("/sourceId", "接口结果缺少登记路径，请核对数据集配置")
+		}
+		endpoint := *entry.API
+		if len(ids) == 1 && legacySourceDataset(entry, source) {
+			entry.FollowsSource = true
+		}
+		if entry.FollowsSource {
+			endpoint = settings.ResultEndpoint()
+		}
+		found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)
+		if err != nil {
+			return resultSourceError(ctx, err)
+		}
+		updated, err := mergeAPIDiscovery(entry, endpoint, found)
+		if err != nil {
+			return err
+		}
+		if err := s.checkAPIResultRows(ctx, updated.Table, entry.Organizations, settings, credentials, *updated.API); err != nil {
+			return fieldTypeValidationError(ctx, updated.Table, err)
+		}
+		updates = append(updates, updated)
 	}
-	id := ids[0]
-	entry := rq.tenant.ResultRegistrations[id]
-	byColumn := make(map[string]engine.Field, len(entry.Table.Fields))
-	usedAliases := make(map[string]bool, len(entry.Table.Fields)+len(found.Columns))
-	for _, f := range entry.Table.Fields {
-		byColumn[f.ColumnName] = f
-		usedAliases[f.Alias] = true
+	for _, updated := range updates {
+		rq.tenant.ResultRegistrations[updated.Table.ID] = updated
+		rq.audit("resultTable.update", updated.Table.ID)
 	}
-	aliases := discoveredAliases(found.Columns)
-	prefix := strings.TrimPrefix(entry.Table.ID, "tbl_local_")
-	if prefix == "" || prefix == entry.Table.ID {
-		prefix = randomToken()[:12]
+	return nil
+}
+
+// mergeAPIDiscovery 复用重新推断的字段映射，保留字段标识、别名、排序和组织限制。
+// 暂缺的列不会被删除。手工登记只更新已选字段的样本，防止新列自动越过既有字段范围。
+func mergeAPIDiscovery(entry resultRegistration, endpoint apiconnection.ResultEndpoint, found apiconnection.DiscoveredResult) (resultRegistration, error) {
+	if err := checkDiscoveredFields(found); err != nil {
+		return entry, err
 	}
-	maxSuffix := len(entry.Table.Fields)
-	nextFields := make([]engine.Field, 0, len(found.Columns))
-	colIDs := make(map[string]string, len(found.Columns))
-	samples := map[string][]string{}
-	changed := false
-	for _, col := range found.Columns {
-		if existing, exists := byColumn[col.Name]; exists {
-			if existing.Type != col.Type {
-				existing.Type = col.Type
-				changed = true
+	plan := planReinference(entry, found)
+	for _, field := range entry.Table.Fields {
+		if field.ID == entry.Table.OrganizationFieldID && slices.Contains(plan.MissingColumns, field.ColumnName) {
+			return entry, badConfig("/organizationColumn", "接口响应缺少登记的组织字段，未更新数据集")
+		}
+	}
+	if len(plan.MissingColumns) == len(entry.Table.Fields) {
+		return entry, badConfig("/recordsPath", "接口响应与已登记字段完全不匹配，请核对取数路径和记录路径")
+	}
+	var changes []reinferChange
+	if entry.FollowsSource {
+		for _, change := range plan.Changes {
+			// 保留手工设定的列类型和枚举。新增列使用推断类型，旧列值不兼容时由完整读取报出列名。
+			if change.Kind == "added" {
+				changes = append(changes, change)
 			}
-			nextFields = append(nextFields, existing)
-			colIDs[col.Name] = existing.ID
-		} else {
-			changed = true
-			maxSuffix++
-			base := aliases[col.Name]
-			if base == "" {
-				base = col.Name
-			}
-			alias := base
-			for n := 2; usedAliases[alias]; n++ {
-				alias = base + strconv.Itoa(n)
-			}
-			usedAliases[alias] = true
-			fid := "fld_" + prefix + "_" + strconv.Itoa(maxSuffix)
-			nextFields = append(nextFields, engine.Field{ID: fid, Alias: alias, ColumnName: col.Name, Type: col.Type, Nullable: col.Nullable})
-			colIDs[col.Name] = fid
-		}
-		if len(col.SampleValues) > 0 {
-			samples[colIDs[col.Name]] = col.SampleValues
 		}
 	}
-	// Keep an existing sort key when every one of its columns still comes back:
-	// it may be a deliberate choice (for example the report row order) that a
-	// narrow discovery response would not reproduce. Only missing columns fall
-	// back to the key inferred from this response.
-	sortCols := found.SortKey
-	preservedKey := false
-	if len(entry.Table.SortKeyFieldIDs) > 0 {
-		existing := make([]string, 0, len(entry.Table.SortKeyFieldIDs))
-		for _, id := range entry.Table.SortKeyFieldIDs {
-			name := ""
-			for column, fid := range colIDs {
-				if fid == id {
-					name = column
-					break
-				}
-			}
-			if name == "" {
-				existing = nil
-				break
-			}
-			existing = append(existing, name)
-		}
-		if len(existing) == len(entry.Table.SortKeyFieldIDs) {
-			sortCols = existing
-			preservedKey = true
-		}
+	if plan.SampleValues == nil || entry.Table.OrganizationFieldID != "" {
+		// 结构发现先于组织过滤，不能展示来自其他组织的分类取值。
+		plan.SampleValues = map[string][]string{}
 	}
-	nonUnique := preservedKey && entry.Table.NonUniqueSortKey
-	if len(sortCols) == 0 {
-		limit := min(len(found.Columns), 4)
-		for i := 0; i < limit; i++ {
-			sortCols = append(sortCols, found.Columns[i].Name)
-		}
-		nonUnique = true
+	updated := applyReinference(entry, changes, plan.SampleValues)
+	updated.PendingRefresh = false
+	endpoint.RecordsPath = found.RecordsPath
+	updated.API = &endpoint
+	if len(changes) > 0 || entry.API.MappingChanged(endpoint) {
+		updated.Table.MetadataRevision++
 	}
-	var sortIDs []string
-	for _, col := range sortCols {
-		if fid := colIDs[col]; fid != "" {
-			sortIDs = append(sortIDs, fid)
-		}
+	updated.Relation.Table = endpoint.Path
+	if updated.Relation.Table == "" {
+		updated.Relation.Table = "/"
 	}
-	if len(nextFields) > 0 && len(sortIDs) > 0 {
-		entry.Table.Name = source.Name
-		entry.Table.Fields = nextFields
-		entry.Table.SortKeyFieldIDs = sortIDs
-		entry.Table.NonUniqueSortKey = nonUnique
-		if changed {
-			entry.Table.MetadataRevision++
-		}
-		entry.Relation.Columns = discoveredColumns(found.Columns)
-		entry.Relation.SortKey = sortCols
-		entry.Relation.NonUniqueKey = nonUnique
-		if entry.API != nil {
-			entry.API.RecordsPath = found.RecordsPath
-		}
-		if len(samples) > 0 {
-			entry.SampleValues = samples
-		}
-		rq.tenant.ResultRegistrations[id] = entry
-	}
+	return updated, nil
 }

@@ -229,6 +229,15 @@ CREATE TABLE IF NOT EXISTS rulehub_compilation_candidates (
 );
 CREATE INDEX IF NOT EXISTS rulehub_compilation_expiry ON rulehub_compilation_candidates(expires_at);
 
+-- 自定义算子目录仅保存经过试算的声明式定义和审批摘要。版本单调递增，停用不会改写已发布的规则。
+CREATE TABLE IF NOT EXISTS rulehub_operator_versions (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id),
+    owner_id text NOT NULL, code text NOT NULL, version integer NOT NULL CHECK (version > 0),
+    definition jsonb NOT NULL, digest text NOT NULL, verification text NOT NULL,
+    published_at timestamptz NOT NULL DEFAULT now(), retired_at timestamptz,
+    PRIMARY KEY (tenant_id,owner_id,code,version)
+);
+
 -- 每次执行的角色只能先预留一次。失败和超时也保留记录，禁止重试引起重复支出。
 CREATE TABLE IF NOT EXISTS rulehub_plan_calls (
     tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id),

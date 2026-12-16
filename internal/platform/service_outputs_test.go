@@ -54,6 +54,23 @@ func TestTopicOutputsPublishConclusionsOnlyWithoutRulePackage(t *testing.T) {
 	topic := &object{Code: "summary", CurrentVersion: &release.Version, Config: json.RawMessage(`{"name":"Unpublished"}`),
 		Versions: map[int]*version{release.Version: release}}
 	tenant.Resources["topics"] = map[string]*object{topic.Code: topic}
+	// 同一份主题只允许所有者预检。预演不得改变正式版本或借请求者身份授权。
+	t.Run("owner preflight", func(t *testing.T) {
+		member := &request{tenant: tenant, ownerMode: true, account: session{user: "author"}}
+		topic.OwnerID = member.account.user
+		tenant.Resources["scenes"]["sales"].OwnerID = member.account.user
+		candidate := &version{Version: 2, Config: raw}
+		if result, err := server.prepareTopicOutputs(member, topic.Code, candidate); err != nil || result["conclusion-services"] == nil {
+			t.Fatalf("owner could not validate the next release: %v", err)
+		}
+		member.account.user = "other"
+		if _, err := server.prepareTopicOutputs(member, topic.Code, &version{Version: 2, Config: raw}); err == nil {
+			t.Fatal("unrelated member could validate the release")
+		}
+		if *topic.CurrentVersion != 1 || topic.Versions[2] != nil || topic.OwnerID != "author" {
+			t.Fatal("preflight changed the original topic")
+		}
+	})
 	previous := &version{Version: 1}
 	retiredData := &object{Code: topic.Code, ManagedTopic: topic.Code, CurrentVersion: &previous.Version, Versions: map[int]*version{1: previous}}
 	retiredRules := &object{Code: topic.Code, ManagedTopic: topic.Code, CurrentVersion: &previous.Version, Versions: map[int]*version{1: previous}}

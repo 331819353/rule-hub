@@ -45,7 +45,12 @@ func (s *Server) acquireAgentQuota(ctx context.Context, key string, countRequest
 		return nil, issue(429, "CONCURRENCY_LIMITED", "同时执行的调用数已达上限", "")
 	}
 	id := randomToken()
-	if _, err = tx.Exec(ctx, `INSERT INTO rulehub_agent_leases VALUES ($1,$2,now()+interval '3 minutes')`, id, key); err != nil {
+	// 异步执行占用并发配额至任务结束，租约覆盖执行上限和提交余量。
+	leaseMinutes := 3
+	if !countRequest {
+		leaseMinutes = 31
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO rulehub_agent_leases VALUES ($1,$2,now()+make_interval(mins=>$3))`, id, key, leaseMinutes); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {

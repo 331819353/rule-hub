@@ -76,7 +76,7 @@ func (rq *request) userDataGrants() map[string]grant {
 func (rq *request) dataGrantsFor(user string, admin bool) map[string]grant {
 	existing := rq.tenant.MemberGrants[user]
 	if !rq.ownerMode {
-		return existing
+		return rq.tenant.assetGrants(existing)
 	}
 	grants := make(map[string]grant, len(existing))
 	for id, access := range existing {
@@ -95,7 +95,7 @@ func (rq *request) dataGrantsFor(user string, admin bool) map[string]grant {
 		}
 		grants[id] = grant{Organizations: entry.Organizations, Usable: fields, Readable: fields}
 	}
-	return grants
+	return rq.tenant.assetGrants(grants)
 }
 
 func (rq *request) referencesOwnedTopic(ref reference) bool {
@@ -151,6 +151,9 @@ func (rq *request) linkedParameterIDs() map[string]bool {
 		for _, ref := range references("topics", topic.Config) {
 			if snapshot := ref.snapshot(rq.tenant); snapshot != nil {
 				scanUnit(snapshot.Config)
+				for id := range rq.tenant.versionChainParameters(snapshot) {
+					ids[id] = true
+				}
 			}
 		}
 	}
@@ -181,6 +184,9 @@ func (s *Server) topicUnitVersions(rq *request, topic *object) body {
 			continue
 		}
 		view["config"] = effective.Config
+		if params := rq.tenant.versionChainParameters(effective); len(params) > 0 {
+			view["chainParameters"] = params
+		}
 		view["kind"] = key.Kind
 		items = append(items, view)
 	}
@@ -254,7 +260,7 @@ func (t *tenantState) assignLegacyOwners() {
 }
 
 func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
-	if !slices.Contains([]string{"scenes", ruleConfigurations, "topics", "sources", "parameter-assets", "result-table-registrations",
+	if !slices.Contains([]string{"scenes", ruleConfigurations, "topics", "sources", "datasets", "parameter-assets", "result-table-registrations",
 		"conclusion-services", "callers", "versions", "call-logs", "audit-logs"}, kind) {
 		return nil, 0, missing()
 	}
@@ -304,11 +310,14 @@ func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 					continue
 				}
 			}
-			if kind == "topics" && rq.admin() {
+			// 目录只为当前账号可见的主题标注服务状态。调用方及授权管理仍限管理员。
+			if kind == "topics" {
 				code, _ := entry["code"].(string)
 				outputs := topicServiceBindings(scope, scope.Resources["topics"][code])
 				entry["apiCallable"] = len(outputs) > 0
-				entry["apiOutputs"] = outputs
+				if rq.admin() {
+					entry["apiOutputs"] = outputs
+				}
 			}
 			entry["scope"] = scope.ID
 			items = append(items, entry)
@@ -357,6 +366,21 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 		}
 		source.OwnerID = input.OwnerID
 		rq.tenant.Sources[code] = source
+	case "datasets":
+		// 同一编码的全部历史修订一同移交。新负责人不能因此获得上游的数据读取授权。
+		a := rq.tenant.Datasets[code]
+		if a == nil {
+			return nil, 0, missing()
+		}
+		access := rq.dataGrantsFor(input.OwnerID, false)
+		for id, version := range rq.tenant.Datasets {
+			if version.Code == a.Code {
+				if _, ok := access[id]; !ok {
+					return nil, 0, badConfig("/ownerId", "新负责人缺少上游字段权限")
+				}
+				version.Owner = input.OwnerID
+			}
+		}
 	case "parameter-assets":
 		parameter, exists := rq.tenant.ParameterAssets[code]
 		if !exists {

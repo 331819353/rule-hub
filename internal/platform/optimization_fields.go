@@ -130,7 +130,8 @@ func (s *Server) optimizationDatasetFields(rq *request, cfg engine.Config) map[s
 				break
 			}
 			var samples map[string][]string
-			if binding.Registration != nil {
+			// 旧接口登记的样本取自整个响应。组织隔离时不能把这些值传给规则润色。
+			if binding.Registration != nil && binding.Table.OrganizationFieldID == "" {
 				samples = binding.Registration.SampleValues
 			}
 			entry.Fields = optimizationFields(binding.Table, columns, samples)
@@ -296,4 +297,3 @@ func isLowCardinalityCandidateType(typ string) bool {
 	}
 	return false
 }
-

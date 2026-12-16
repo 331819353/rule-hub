@@ -227,6 +227,10 @@ func (s *Server) reinferResultTable(rq *request, entry resultRegistration) (any,
 		return nil, 0, resultSourceError(ctx, err)
 	}
 	plan := planReinference(entry, found)
+	// 预览和应用都不能使用过滤组织之前收集的原始分类取值。
+	if entry.Table.OrganizationFieldID != "" {
+		plan.SampleValues = nil
+	}
 	if !input.Apply {
 		return plan, http.StatusOK, nil
 	}

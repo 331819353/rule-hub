@@ -94,7 +94,15 @@ func (s *Server) prepareTopicOutputs(rq *request, topicCode string, target *vers
 	if proposed.Resources["topics"] == nil {
 		proposed.Resources["topics"] = map[string]*object{}
 	}
-	proposed.Resources["topics"][topicCode] = &object{Code: topicCode, CurrentVersion: &target.Version, Versions: map[int]*version{target.Version: target}}
+	// 仅在副本中预演版本切换。沿用原主题的归属、授权和删除状态，
+	// 让自动生成的结论服务与正式发布走相同的访问校验，不能用申请人冒充所有者。
+	next := object{Code: topicCode}
+	if existing := rq.tenant.Resources["topics"][topicCode]; existing != nil {
+		next = *existing
+	}
+	next.CurrentVersion = &target.Version
+	next.Versions = map[int]*version{target.Version: target}
+	proposed.Resources["topics"][topicCode] = &next
 	candidate := *rq
 	candidate.tenant = &proposed
 	if target.Manifest == nil {

@@ -155,6 +155,7 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 	view := *rq
 	view.tenant, view.ownerMode = t, true
 	source := view.dataGrantsFor(topic.OwnerID, false)
+	ids := map[string]bool{}
 	release := (reference{"topics", topic.Code, 0}).storedSnapshot(t)
 	for _, ref := range references("topics", release.Config) {
 		unit := ref.snapshot(t)
@@ -166,9 +167,14 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 			return binding, err
 		}
 		for _, dataset := range sceneDatasets(config) {
-			if access, ok := source[dataset.TableID]; ok {
-				principal.Data[dataset.TableID] = access
+			if _, ok := source[dataset.TableID]; ok {
+				t.markAssetLineage(ids, dataset.TableID)
 			}
+		}
+	}
+	for id := range ids {
+		if access, ok := source[id]; ok {
+			principal.Data[id] = access
 		}
 	}
 	if t.Callers == nil {
@@ -348,8 +354,53 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 		view.tenant, view.ownerMode = t, true
 		data = view.dataGrantsFor(topic.OwnerID, false)
 	}
+	// 派生授权跟随目录出现和消失，仅保留此服务版本所需的部分，避免其他人建集打断执行或关闭历史回放。
+	if len(t.Datasets) != 0 {
+		var err error
+		data, err = t.serviceAssetGrants(kind, release, data)
+		if err != nil {
+			return nil, nil, nil, empty, err
+		}
+	}
 	// Page tokens stay bound to the particular credential, even across rotation.
 	return &caller{ID: k.ID, Status: "active", Services: map[string][]int{serviceKey: {versionNumber}}, Outputs: map[string][]serviceOutput{serviceKey: {output}}, Data: data}, service, release, cfg, nil
+}
+
+// serviceAssetGrants 按发布时固定的单元版本筛选派生授权，保留原有物理来源及其字段和行限制。
+// 旧服务没有清单时按同一套发布逻辑解析引用。仅过滤副本，绝不修改机器账号或放大原有授权。
+func (t *tenantState) serviceAssetGrants(kind string, release *version, grants map[string]grant) (map[string]grant, error) {
+	manifest := release.Manifest
+	if manifest == nil {
+		var err error
+		manifest, err = buildReleaseManifest(t, references(kind, release.Config))
+		if err != nil {
+			return nil, err
+		}
+	}
+	ids := map[string]bool{}
+	for _, dep := range manifest.Dependencies {
+		if dep.Kind != "scenes" {
+			continue
+		}
+		unit := dep.storedSnapshot(t)
+		if unit == nil {
+			return nil, issue(409, "RELEASE_DEPENDENCY_UNAVAILABLE", "发布清单中的分析单元已不可用", "")
+		}
+		cfg, err := engine.DecodeConfig(unit.Config)
+		if err != nil {
+			return nil, err
+		}
+		for _, ds := range sceneDatasets(cfg) {
+			t.markAssetLineage(ids, ds.TableID)
+		}
+	}
+	filtered := maps.Clone(grants)
+	for id := range filtered {
+		if t.Datasets[id] != nil && !ids[id] {
+			delete(filtered, id)
+		}
+	}
+	return filtered, nil
 }
 
 // A fixed subscription may deliberately exclude the latest version. Discovery

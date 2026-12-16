@@ -21,6 +21,11 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 	if topic.Compiled != nil {
 		return nil, nil, invalid("不能提交已编制计划", "/config")
 	}
+	for _, unit := range topic.Sections {
+		if unit.hasBoundRule() && !rq.canAccessReference(unit.reference()) {
+			return nil, nil, sectionError(denied(), unit.Code, false)
+		}
+	}
 	if topic.ExecutionMode == "" {
 		for _, section := range topic.Sections {
 			if v := section.reference().snapshot(rq.tenant); v != nil && len(v.RulePackage) > 0 {
@@ -71,7 +76,7 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 			return nil, nil, missing()
 		}
 		// 纯单元没有业务公式。固定按授权数据集计数，不擅自生成金额、比率或开放式结论。
-		if !unit.RuleConfiguration {
+		if unit.reference().Kind == "scenes" {
 			cfg, e := engine.DecodeConfig(v.Config)
 			if e != nil || len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules) != 0 {
 				return nil, nil, blockedPlan("含业务规则的单元须先发布规则配置")
@@ -91,13 +96,17 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无已验证计算包，请先发布对应规则配置")
 		}
 		cfg, e := engine.DecodeConfig(v.Config)
-		if e != nil || p.Plan.InputDigest != s.planDependencies(rq.tenant, cfg, v.Config) || p.Plan.CheckCoverage(v.RuleReview.Rules) != nil {
+		if e != nil || !s.validExecutionPlan(rq.tenant, cfg, v.Config, p, v.RuleReview.Rules) {
 			return nil, nil, blockedPlan("「" + unit.Title + "」版本或来源已变更，请重新编制")
 		}
 		plan.Bindings[unit.Code] = jsonDigest(v.RulePackage)
 		inputs["rule/"+unit.Code] = plan.Bindings[unit.Code]
 		plan.Sections = append(plan.Sections, unit.Code)
-		descriptions = append(descriptions, strings.TrimSpace(fmt.Sprintf("%s · v%d %s %s", unit.Title, v.Version, p.Period, p.Scope)))
+		versions := fmt.Sprintf("v%d", v.Version)
+		if unit.hasBoundRule() {
+			versions = fmt.Sprintf("单元 v%d · 规则 v%d", unit.Version, v.Version)
+		}
+		descriptions = append(descriptions, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s", unit.Title, versions, p.Period, p.Scope)))
 	}
 	for _, a := range topic.DesignAttachments {
 		var content []byte
@@ -247,7 +256,7 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 			return nil, blockedPlan("章节不完整或顺序发生变化")
 		}
 		for _, f := range u.facts {
-			if f.ID == "" || f.Block == "" || f.Definition == "" || f.DisplayValue != f.DecisionValue+f.Unit || f.DecisionValue == "" || !f.Complete || f.Section != u.SectionCode || len(f.Evidence) == 0 || seen[f.ID] {
+			if f.ID == "" || f.Block == "" || f.Definition == "" || !f.ValidDisplay() || !f.Complete || f.Section != u.SectionCode || len(f.Evidence) == 0 || seen[f.ID] {
 				return nil, blockedPlan("章节事实无法核验")
 			}
 			seen[f.ID] = true

@@ -192,14 +192,54 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 	return s.resultRegistrationView(rq.tenant, entry), http.StatusCreated, nil
 }
 
-func (s *Server) readAPIResult(ctx context.Context, rq *request, entry resultRegistration, orgs []string, inputs map[string]any) ([]engine.RawRow, error) {
-	settings, credentials, err := s.apiResultSettings(rq, entry.Table.SourceID)
-	if err != nil {
-		return nil, err
+// walkAPIPage 为旧物理表绑定提供按业务键全局排序的预览批次。必须读到末页并核对来源后才能返回。
+func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegistration, orgs []string, inputs map[string]any, visit func([]engine.RawRow) error) error {
+	cfg, credentials, e := s.apiResultSettings(rq, entry.Table.SourceID)
+	if e != nil {
+		return e
 	}
-	endpoint := *entry.API
-	endpoint.InputValues = inputs
-	return s.fetchAPIResult(ctx, entry.Table, orgs, settings, credentials, endpoint)
+	ep := *entry.API
+	ep.InputValues = inputs
+	table := apiResultReadTable(entry.Table)
+	limits := engine.ExecutionLimits(ctx)
+	ep.Budget = &apiconnection.ScanBudget{MaxRows: limits.Rows, MaxPages: limits.Pages, MaxBytes: limits.Bytes}
+	read := func(yield func(engine.RawRow) error) error {
+		return s.scanAPIResult(ctx, table, orgs, cfg, credentials, ep, true, yield)
+	}
+	var batch []engine.RawRow
+	var visitErr error
+	count := 0
+	e = engine.WalkSourceRows(ctx, table, orgs, apiAlreadyOrdered(table, ep), read, func(row engine.RawRow) error {
+		// 相同业务键与相同整行值仍是不同记录，游标可在连续重复记录之间继续。
+		row[apiRowKeyFieldID] = fmt.Sprintf("%v-%010d", row[apiRowKeyFieldID], count)
+		count++
+		batch = append(batch, row)
+		if len(batch) == 1024 {
+			visitErr = visit(batch)
+			batch = nil
+		}
+		return visitErr
+	})
+	if visitErr != nil {
+		return visitErr
+	}
+	if e != nil {
+		return resultSourceError(ctx, e)
+	}
+	if len(batch) > 0 || count == 0 {
+		return visit(batch)
+	}
+	return nil
+}
+
+// apiAlreadyOrdered 只有连接器逐条检查的唯一键与登记主序完全一致时，才允许省去外部排序。
+func apiAlreadyOrdered(table engine.Table, ep apiconnection.ResultEndpoint) bool {
+	if ep.Pagination.Key == "" || len(table.SortKeyFieldIDs) != 2 || table.SortKeyFieldIDs[1] != apiRowKeyFieldID {
+		return false
+	}
+	return slices.ContainsFunc(table.Fields, func(f engine.Field) bool {
+		return f.ID == table.SortKeyFieldIDs[0] && f.ColumnName == ep.Pagination.Key && (f.Type == "integer" || f.Type == "decimal" || f.Type == "string")
+	})
 }
 
 // Validate every authorized record, keeping only stable keys and the organization
@@ -230,7 +270,7 @@ func (s *Server) checkAPIResultRows(ctx context.Context, table engine.Table, org
 			return yield(keys)
 		})
 	}
-	return engine.WalkSourceRows(ctx, table, orgs, false, read, func(engine.RawRow) error { return nil })
+	return engine.WalkSourceRows(ctx, table, orgs, apiAlreadyOrdered(table, endpoint), read, func(engine.RawRow) error { return nil })
 }
 
 func (s *Server) fetchAPIResult(ctx context.Context, table engine.Table, orgs []string, settings apiconnection.Config, credentials apiconnection.Credentials, endpoint apiconnection.ResultEndpoint) ([]engine.RawRow, error) {
@@ -300,6 +340,9 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 		row := make(engine.RawRow, len(table.Fields))
 		for _, field := range table.Fields {
 			raw := record[field.ColumnName]
+			if endpoint.Budget != nil && endpoint.Budget.RequiredFields[field.ID] && len(raw) == 0 {
+				return &apiRowMismatch{row: authorizedRows, reason: "计算所需字段缺失，请核对接口结构", column: field.ColumnName}
+			}
 			value, valid := apiFieldValue(raw, field)
 			if !valid {
 				// Describe the defect without disclosing an unprojected column or value.

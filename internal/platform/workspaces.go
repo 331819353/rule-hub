@@ -46,6 +46,9 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 					for _, src := range sc.Sources {
 						bump(src.OwnerID, "sources")
 					}
+					for _, a := range sc.Datasets {
+						bump(a.Owner, "datasets")
+					}
 					for _, param := range sc.ParameterAssets {
 						bump(param.OwnerID, "parameters")
 					}
@@ -58,9 +61,10 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 					}
 				}
 				for uid, m := range counts {
-					total := m["sources"] + m["parameters"] + m["scenes"] + m[ruleConfigurations] + m["topics"]
+					total := m["datasets"] + m["sources"] + m["parameters"] + m["scenes"] + m[ruleConfigurations] + m["topics"]
 					ownedByUser[uid] = body{
 						"sources":            m["sources"],
+						"datasets":           m["datasets"],
 						"parameters":         m["parameters"],
 						"scenes":             m["scenes"],
 						"rules":              m[ruleConfigurations],

@@ -45,6 +45,12 @@ func acceptPartialScan(ctx context.Context, err error, rows int, partial *partia
 // Database and built-in sources are always read completely.
 func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, grants map[string]grant, params map[string]any, opts engine.Options,
 	partial *partialRead, visit func(engine.Result) error) error {
+	return s.walkDatasetPlan(rq, cfg, datasetID, grants, params, opts, partial, nil, visit)
+}
+
+// walkDatasetPlan 复用原授权和行级规则，算子路径额外约束物理扫描量，且不接受部分成功。
+func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID string, grants map[string]grant, params map[string]any, opts engine.Options,
+	partial *partialRead, plan *operatorRead, visit func(engine.Result) error) error {
 	cfg, err := s.datasetQueryConfig(rq, cfg, datasetID, params)
 	if err != nil {
 		return err
@@ -54,6 +60,20 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 		return err
 	}
 	table := binding.Table
+	if binding.Asset != nil {
+		opts.Limit, opts.ScanLimit, opts.After = engine.MaxOperatorRows, engine.MaxOperatorRows, nil
+		assetParams := rq.tenant.flowParams(table.ID, params, cfg.APIParameterValues)
+		return s.walkAssetRows(rq, binding.Asset, grants, assetParams, cfg.APIInputValues, plan, func(rows []engine.RawRow) error {
+			result, e := engine.Execute(rq.r.Context(), cfg, apiResultReadTable(table), rows, params, opts)
+			if e != nil {
+				return e
+			}
+			if result.Truncated || result.ScanLimited {
+				return blockedPlan("数据集结果超过读取上限")
+			}
+			return visit(result)
+		})
+	}
 	entry := binding.Registration
 	if entry != nil && entry.API != nil {
 		// API reads carry a platform row identity so a business column that
@@ -61,6 +81,10 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 		table = apiResultReadTable(table)
 	}
 	ctx := rq.r.Context()
+	if plan != nil {
+		limits := engine.ExecutionLimits(ctx)
+		plan.budget.MaxRows, plan.budget.MaxBytes, plan.budget.MaxPages = limits.Rows, limits.Bytes, limits.Pages
+	}
 	knownOrder := false
 	var read func(func(engine.RawRow) error) error
 	switch {
@@ -73,19 +97,45 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 		fields := opts.SourceProjection.Fields(table)
 		endpoint := *entry.API
 		endpoint.InputValues = cfg.APIInputValues
+		if plan != nil {
+			endpoint.Budget = &plan.budget
+		}
+		endpoint.SnapshotGuard = &apiconnection.SnapshotGuard{}
+		requests, err := plan.monthRequests(endpoint.InputValues)
+		if err != nil {
+			return err
+		}
+		// 单份响应已验证的严格升序唯一键可直接流过，仍由引擎逐行校验登记顺序。
+		knownOrder = len(requests) == 1 && apiAlreadyOrdered(table, endpoint)
 		read = func(yield func(engine.RawRow) error) error {
 			rows := 0
-			err := s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
-				// Validate the complete upstream record, then spool only the fields
-				// this authorized query needs.
-				projected := make(engine.RawRow, len(fields))
-				for _, f := range fields {
-					projected[f.ID] = row[f.ID]
+			for _, values := range requests {
+				endpoint.InputValues = values
+				found := false
+				err := s.scanAPIResult(ctx, table, opts.OrganizationIDs, settings, credentials, endpoint, true, func(row engine.RawRow) error {
+					if plan != nil && plan.path != "" {
+						if !plan.matchesMonth(row, values) {
+							return badConfig("/params", "接口响应的月份与请求不一致")
+						}
+						found = true
+					}
+					// Validate the complete upstream record, then spool only the fields
+					// this authorized query needs.
+					projected := make(engine.RawRow, len(fields))
+					for _, f := range fields {
+						projected[f.ID] = row[f.ID]
+					}
+					rows++
+					return yield(projected)
+				})
+				if err != nil {
+					return acceptPartialScan(ctx, err, rows, partial)
 				}
-				rows++
-				return yield(projected)
-			})
-			return acceptPartialScan(ctx, err, rows, partial)
+				if plan != nil && plan.path != "" && !found {
+					return badConfig("/params", "分月取数缺少获准月份的记录")
+				}
+			}
+			return nil
 		}
 	case entry != nil:
 		target, password, err := s.localResultCredentials(rq, table.SourceID)
@@ -117,7 +167,7 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 			return nil
 		}
 	}
-	const batchSize = 256
+	const batchSize = 1024
 	opts.After = nil
 	opts.Limit, opts.ScanLimit = batchSize, batchSize
 	batch := make([]engine.RawRow, 0, batchSize)
@@ -139,19 +189,34 @@ func (s *Server) walkDataset(rq *request, cfg engine.Config, datasetID string, g
 	// return value to abort its open result set. Only source faults are mapped.
 	checkedRead := func(yield func(engine.RawRow) error) error {
 		var visitErr error
-		err := read(func(row engine.RawRow) error { visitErr = yield(row); return visitErr })
+		err := read(func(row engine.RawRow) error {
+			if plan != nil {
+				if rq.task != nil && plan.rows%1024 == 0 {
+					rq.task.observe(plan.budget.Pages, plan.rows, plan.bytes)
+				}
+				if visitErr = plan.checkRow(row); visitErr != nil {
+					return visitErr
+				}
+			}
+			visitErr = yield(row)
+			return visitErr
+		})
 		if visitErr != nil {
 			return visitErr
 		}
 		return resultSourceError(ctx, err)
 	}
-	err = engine.WalkSourceRows(ctx, table, opts.OrganizationIDs, knownOrder, checkedRead, func(row engine.RawRow) error {
+	var order *engine.SourceOrderBudget
+	if plan != nil {
+		order = &plan.order
+	}
+	err = engine.WalkSourceRowsWithBudget(ctx, table, opts.OrganizationIDs, knownOrder, checkedRead, func(row engine.RawRow) error {
 		batch = append(batch, row)
 		if len(batch) == batchSize {
 			return flush()
 		}
 		return nil
-	})
+	}, order)
 	if err != nil {
 		return err
 	}

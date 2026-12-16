@@ -83,24 +83,8 @@ func (s *Server) prepareRuleReview(rq *request, o *object, raw json.RawMessage, 
 		Datasets: s.optimizationDatasetNames(rq, cfg), Rules: rows}
 	inputs := body{"tenant": t.ID, "actor": rq.account.user, "code": o.Code, "revision": revision, "base": o.CurrentVersion,
 		"config": jsonDigest(raw), "unit": jsonDigest(unit.Config)}
-	for _, ds := range sceneDatasets(cfg) {
-		b, ok := s.resolveTable(t, ds.TableID)
-		if !ok || b.Disabled {
-			return nil, badConfig("/config/datasets", "数据表或数据源已不可用，请重新核对")
-		}
-		inputs["table/"+ds.TableID] = b.Table
-		if b.Registration != nil {
-			inputs["relation/"+ds.TableID] = b.Registration.Relation
-		}
-		inputs["source/"+b.Table.SourceID] = t.Sources[b.Table.SourceID]
-	}
-	for _, b := range cfg.UnifiedParameterBindings {
-		asset, ok := t.ParameterAssets[b.ParameterID]
-		if !ok {
-			return nil, badConfig("/config/unifiedParameterBindings", "引用的参数已不可用")
-		}
-		asset.References = nil
-		inputs["parameter/"+b.ParameterID] = asset
+	if err := s.addDatasetDependencies(inputs, t, cfg, "parameter/"); err != nil {
+		return nil, err
 	}
 	if o.CurrentVersion != nil {
 		if v := o.Versions[*o.CurrentVersion]; v != nil {

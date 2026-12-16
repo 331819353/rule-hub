@@ -385,12 +385,7 @@ func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectI
 	if len(topic.Sections) == 0 {
 		return topic, badConfig("/config/sections", "至少需要一个分析单元")
 	}
-	for _, unit := range topic.Sections {
-		if !rq.canAccessReference(unit.reference()) {
-			return topic, sectionError(denied(), unit.Code, false)
-		}
-	}
-	if err := topic.pinUnitVersions(rq.tenant); err != nil {
+	if err := topic.preparePreviewUnits(rq, input.Version == nil); err != nil {
 		return topic, err
 	}
 	if input.Version != nil {

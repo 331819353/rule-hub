@@ -181,7 +181,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 	err := s.store.db.QueryRow(ctx, `WITH candidate AS (
 		SELECT job_id FROM rulehub_agent_jobs WHERE status IN ('queued','running') AND available_at<=now() AND expires_at>now()
 		ORDER BY available_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
-	) UPDATE rulehub_agent_jobs j SET status='running',attempt_id=$1,available_at=now()+interval '3 minutes'
+	) UPDATE rulehub_agent_jobs j SET status='running',attempt_id=$1,available_at=now()+interval '31 minutes'
 	FROM candidate c,rulehub_api_keys k WHERE j.job_id=c.job_id AND j.key_id=k.key_id
 	RETURNING j.job_id,j.key_id,j.topic_code,j.operation,j.service_code,j.service_version,j.payload,k.token_version`, j.attempt).Scan(&j.id, &j.keyID, &j.topic, &j.operation, &j.serviceCode, &j.version, &j.payload, &j.tokenVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -190,7 +190,7 @@ func (s *Server) workAgentJob(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	execCtx, cancel := context.WithTimeout(ctx, conclusionServiceBudget+15*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, asyncStreamTimeout+15*time.Second)
 	defer cancel()
 	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, topicAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
 	if err != nil {

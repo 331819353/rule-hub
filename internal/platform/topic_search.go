@@ -21,10 +21,12 @@ type topicSearchParameter struct {
 	Shape       string               `json:"shape,omitempty"`
 	Required    bool                 `json:"required"`
 	InputFormat string               `json:"inputFormat,omitempty"`
+	limits      *chainLimits         // 从已核验的单元版本计算，调用方不能自行指定范围。
 	Bindings    []topicSearchBinding `json:"bindings"`
 }
 
 type topicSearchBinding struct {
+	Chain          bool                           `json:"chain,omitempty"`
 	SectionCode    string                         `json:"sectionCode"`
 	DatasetID      string                         `json:"datasetId"`
 	APIInput       string                         `json:"apiInput,omitempty"`
@@ -110,7 +112,7 @@ func (topic topicConfig) normalizeSearchWithPreviewDefaults(fallback []engine.Pa
 			switch {
 			case present:
 				normalized, err = p.normalizeInput(value, field)
-			case len(asset.Default) > 0:
+			case len(asset.Default) > 0 && !slices.ContainsFunc(p.Bindings, func(b topicSearchBinding) bool { return b.Chain }):
 				normalized, err = asset.normalizeDefault(asset.Default, p.inputShape(), field)
 			default:
 				if p.Required {
@@ -119,6 +121,9 @@ func (topic topicConfig) normalizeSearchWithPreviewDefaults(fallback []engine.Pa
 				continue
 			}
 			if err != nil {
+				return nil, err
+			}
+			if err = p.limits.validate(&engine.ChainParam{Name: p.Name}, normalized); err != nil {
 				return nil, err
 			}
 			if topic.AutomaticSearch != nil && slices.ContainsFunc(defs, func(unit engine.Parameter) bool { return unit.Name == p.Name }) {
@@ -258,6 +263,12 @@ func (s *Server) validateTopicSearch(rq *request, topic topicConfig) error {
 			if !ok {
 				return denied()
 			}
+			if b.Chain {
+				if p.ParameterID == "" || fingerprint(b) != fingerprint(topicSearchBinding{SectionCode: b.SectionCode, DatasetID: b.DatasetID, Chain: true}) {
+					return badConfig(bindingPath, "算子参数只能由已发布链生成")
+				}
+				continue
+			}
 			if b.APIInput != "" {
 				inputKey := [3]string{b.SectionCode, b.DatasetID, b.APIInput}
 				if p.ParameterID == "" || b.TimeZone != "" {
@@ -393,7 +404,7 @@ func (topic topicConfig) datasetSearchWithExplicit(cfg engine.Config, section, d
 		callerValue, hasNormalized := normalized[p.Name]
 		callerExplicit := hasNormalized && (explicit == nil || explicit[p.Name])
 		for _, binding := range p.Bindings {
-			if binding.SectionCode != section || binding.DatasetID != dataset || binding.APIInput != "" {
+			if binding.SectionCode != section || binding.DatasetID != dataset || binding.APIInput != "" || binding.Chain {
 				continue
 			}
 			var value any
@@ -509,7 +520,14 @@ func (topic topicConfig) publicSearchContract() []body {
 		}
 		if unit, ok := unitParameters[p.Name]; ok {
 			maps.Copy(item, unit)
+			if p.Required {
+				item["required"] = true
+			}
 			delete(unitParameters, p.Name)
+		}
+		p.limits.addLimits(item)
+		if slices.ContainsFunc(p.Bindings, func(b topicSearchBinding) bool { return b.Chain }) {
+			item["nullable"] = false
 		}
 		if format := p.wireFormat(); format != "" {
 			item["inputFormat"] = format
@@ -587,6 +605,12 @@ func (s *Server) addRuleSearchContract(rq *request, c *caller, cfg serviceConfig
 				continue
 			}
 			selected, table, opts, err := s.sceneForDataset(rq.tenant, c, ref.reference(), b.DatasetID)
+			if b.Chain {
+				if err == nil {
+					bindings = append(bindings, body{"name": p.Name, "datasetId": b.DatasetID, "chain": true})
+				}
+				continue
+			}
 			if b.APIInput != "" {
 				if err == nil && permitsAPIInput(s, rq, table, b.APIInput) {
 					item := body{"name": p.Name, "datasetId": b.DatasetID, "apiInput": b.APIInput}

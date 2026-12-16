@@ -684,7 +684,15 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 			search.SearchParameters = append(search.SearchParameters, p)
 		}
 	}
+	// 已发布加工的形参归加工链消费。避免把这些参数交给单元的物理字段或遗漏必填值。
+	flowValues := rq.tenant.flowParams(selected.DataScope.TableID, nil, input)
+	for name := range flowValues {
+		if legacyIndex(name) < 0 {
+			delete(legacy, name)
+		}
+	}
 	if len(search.SearchParameters) == 0 {
+		selected.APIParameterValues = flowValues
 		return selected, legacy, nil, nil
 	}
 	if err := s.validateUnitParameterBindings(rq, cfg); err != nil {
@@ -700,6 +708,12 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 		}
 	}
 	selected, _, err = search.datasetSearchWithExplicit(selected, "", datasetID, normalized, explicit, nil, s.automaticParameters(rq, selected, rq.userDataGrants()))
+	if len(flowValues) > 0 {
+		if selected.APIParameterValues == nil {
+			selected.APIParameterValues = map[string]any{}
+		}
+		maps.Copy(selected.APIParameterValues, flowValues)
+	}
 	if err == nil && len(datasetDefaults) > 0 {
 		applied := maps.Clone(normalized)
 		if applied == nil {

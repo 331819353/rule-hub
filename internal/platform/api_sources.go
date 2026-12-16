@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
@@ -13,7 +14,7 @@ import (
 )
 
 func (p sourceInput) apiFieldsProvided() bool {
-	return p.BaseURL != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
+	return p.BaseURL != nil || p.Method != nil || p.RequestBody != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
 		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.QueryInputs != nil || p.Options != nil
 }
 
@@ -25,6 +26,7 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 		settings.AuthHeader, settings.AuthPrefix = "", ""
 	}
 	settings.BaseURL = fieldValue(p.BaseURL, settings.BaseURL)
+	settings.Method = fieldValue(p.Method, settings.Method)
 	// Keep query values in encrypted storage even when supplied as part of a full URL.
 	rawQuery := p.QueryParams
 	if base, query, found := strings.Cut(settings.BaseURL, "?"); found {
@@ -76,6 +78,7 @@ func (s *Server) putAPICredentials(rq *request, registration *sourceRegistration
 	registration.TokenConfigured = credentials.Token != ""
 	registration.HeadersConfigured = len(credentials.Headers) > 0
 	registration.QueryParamsConfigured = credentials.QueryParams != ""
+	registration.RequestBodyConfigured = credentials.RequestBody != ""
 	return nil
 }
 
@@ -83,11 +86,86 @@ func (s *Server) getAPICredentials(rq *request, id string) (apiconnection.Creden
 	var credentials apiconnection.Credentials
 	secret, err := s.credentials.get(rq.r.Context(), rq.tx, rq.tenant.ID, id)
 	if err != nil || json.Unmarshal([]byte(secret), &credentials) != nil {
-		return apiconnection.Credentials{}, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的接口凭据不可用，请重新填写此连接使用的鉴权、公共请求头和固定查询参数", "")
+		return apiconnection.Credentials{}, issue(409, "CONFIGURATION_UNAVAILABLE", "已保存的接口凭据不可用，请重新填写此连接使用的鉴权、公共请求头、固定查询参数和请求体", "")
 	}
 	return credentials, nil
 }
 
+// testAPIBaseURL 只接受基址，沿用新增连接的权限和 CSRF 校验。结果不覆盖数据源的业务测试记录。
+func (s *Server) testAPIBaseURL(rq *request) (any, int, error) {
+	if err := sourceWritePermission(rq); err != nil {
+		return nil, 0, err
+	}
+	var input struct {
+		BaseURL string `json:"baseUrl"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	check, err := s.apiTester.CheckBaseURL(rq.r.Context(), input.BaseURL)
+	return check, http.StatusOK, apiValidationProblem(err)
+}
+
+// requireAPIBaseURL 在持久化新地址前验证服务器可达，避免跳过表单测试后保存无法连接的地址。
+// IAM 有独立的固定账号接口和用户授权流程，无需对它另外发起匿名请求。
+func (s *Server) requireAPIBaseURL(rq *request, settings apiconnection.Config) error {
+	if settings.AuthType == "haier_iam" {
+		return nil
+	}
+	check, err := s.apiTester.CheckBaseURL(rq.r.Context(), settings.BaseURL)
+	if err != nil {
+		return apiValidationProblem(err)
+	}
+	if !check.Reachable {
+		return issue(http.StatusServiceUnavailable, "SOURCE_UNAVAILABLE", check.Message, "/baseUrl")
+	}
+	return nil
+}
+
+// resolveAPICredentials 供草稿试连和实际保存共用。只在同一基址复用缺省字段，切回 GET 会移除原正文。
+func (s *Server) resolveAPICredentials(rq *request, registration sourceRegistration, settings apiconnection.Config, input sourceInput, query *string) (apiconnection.Credentials, bool, error) {
+	previous := *registration.API
+	sameTarget := settings.BaseURL == previous.BaseURL
+	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
+	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
+	keepQuery := sameTarget && settings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
+	keepBody := sameTarget && previous.RequestMethod() == http.MethodPost && settings.Method == http.MethodPost &&
+		input.RequestBody == nil && registration.RequestBodyConfigured
+	var credentials apiconnection.Credentials
+	var err error
+	if keepToken || keepHeaders || keepQuery || keepBody {
+		credentials, err = s.getAPICredentials(rq, registration.ID)
+		if err != nil {
+			return apiconnection.Credentials{}, false, err
+		}
+	}
+	if !keepToken {
+		credentials.Token = fieldValue(input.Token, "")
+	}
+	if !keepHeaders {
+		credentials.Headers = fieldValue(input.Headers, nil)
+	}
+	if !keepQuery {
+		credentials.QueryParams = fieldValue(query, "")
+	}
+	if !keepBody {
+		credentials.RequestBody = fieldValue(input.RequestBody, "")
+	}
+	var retained []string
+	if sameTarget && query == nil {
+		retained = previous.QueryInputs
+	}
+	credentials, err = apiconnection.NormalizeSourceCredentials(settings, credentials, retained)
+	if err != nil {
+		return apiconnection.Credentials{}, false, apiValidationProblem(err)
+	}
+	credentialsChanged := input.RequestBody != nil || (registration.RequestBodyConfigured && !keepBody) ||
+		input.Token != nil || input.Headers != nil || query != nil ||
+		(registration.TokenConfigured && !keepToken) || (registration.HeadersConfigured && !keepHeaders) || (registration.QueryParamsConfigured && !keepQuery)
+	return credentials, credentialsChanged, nil
+}
+
+// editAPIConnection 先校验变更，再更新凭据和登记，避免无效的新地址覆盖原有可用连接。
 func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration, input sourceInput) (bool, error) {
 	previous := *registration.API
 	settings, query, err := input.apiSettings(previous)
@@ -104,40 +182,20 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	if (!sameTarget || settings.AuthType == "haier_iam") && s.sourceReferencedByScenes(rq.tenant, registration.ID) {
 		return false, issue(409, "DEPENDENCY_CONFLICT", "此接口已被分析单元引用。更换 Base URL 或改用浏览器用户授权时请新建连接", "/baseUrl")
 	}
-	if !sameTarget && !s.sourceReferencedByScenes(rq.tenant, registration.ID) {
+	credentials, credentialsChanged, err := s.resolveAPICredentials(rq, *registration, settings, input, query)
+	if err != nil {
+		return false, err
+	}
+	if !sameTarget {
+		if !registration.Disabled {
+			if err := s.requireAPIBaseURL(rq, settings); err != nil {
+				return false, err
+			}
+		}
 		for _, tableID := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 			delete(rq.tenant.ResultRegistrations, tableID)
 		}
 	}
-	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
-	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
-	keepQuery := sameTarget && settings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
-	var credentials apiconnection.Credentials
-	if keepToken || keepHeaders || keepQuery {
-		credentials, err = s.getAPICredentials(rq, registration.ID)
-		if err != nil {
-			return false, err
-		}
-	}
-	if !keepToken {
-		credentials.Token = fieldValue(input.Token, "")
-	}
-	if !keepHeaders {
-		credentials.Headers = fieldValue(input.Headers, nil)
-	}
-	if !keepQuery {
-		credentials.QueryParams = fieldValue(query, "")
-	}
-	var retained []string
-	if sameTarget && query == nil {
-		retained = previous.QueryInputs
-	}
-	credentials, err = apiconnection.NormalizeSourceCredentials(settings, credentials, retained)
-	if err != nil {
-		return false, apiValidationProblem(err)
-	}
-	credentialsChanged := input.Token != nil || input.Headers != nil || query != nil ||
-		(registration.TokenConfigured && !keepToken) || (registration.HeadersConfigured && !keepHeaders) || (registration.QueryParamsConfigured && !keepQuery)
 	if credentialsChanged {
 		if err := s.putAPICredentials(rq, registration, credentials); err != nil {
 			return false, err
@@ -180,7 +238,7 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	default:
 		// 上游已应答但状态码非 2xx 时带出状态码，便于区分是参数被拒（4xx）还是服务故障（5xx）。
 		if code, ok := apiconnection.ResponseStatusCode(err); ok {
-			check.Status, check.Message = "failed", "接口返回 HTTP "+strconv.Itoa(code)+"，请核对接口地址、测试路径、固定查询参数及鉴权配置"
+			check.Status, check.Message = "failed", "接口返回 HTTP "+strconv.Itoa(code)+"，请核对请求方式、接口路径、查询参数、请求体和鉴权配置"
 		} else {
 			check.Status, check.Message = "failed", "无法连接接口，请核对接口地址与网络"
 		}
@@ -219,6 +277,9 @@ func (rq *request) queryInputScope(s *Server, sourceID string) []string {
 		return scope
 	}
 	source, exists := rq.tenant.Sources[sourceID]
+	if rq.r == nil || rq.tx == nil {
+		return nil
+	}
 	if !exists || source.API == nil {
 		return nil
 	}

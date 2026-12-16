@@ -22,6 +22,9 @@ var migration string
 type store struct{ db *pgxpool.Pool }
 
 type tenantState struct {
+	Datasets               map[string]*businessAsset `json:"businessDatasets,omitempty"`
+	Workflows              map[string]*dataFlow      `json:"dataFlows,omitempty"`
+	StudioRuns             []studioRun               `json:"studioRuns,omitempty"`
 	pendingAudit           []auditEntry
 	release                *releaseManifest
 	ID                     string                        `json:"tenantId"`
@@ -116,9 +119,7 @@ type sourceCheck struct {
 	Status   string    `json:"status"`
 	TestedAt time.Time `json:"testedAt"`
 	Message  string    `json:"message,omitempty"`
-	// Request describes the GET request an interface test actually sent (endpoint
-	// and fixed query parameter names), so users can confirm Base URL, test path
-	// and fixed query parameters were all verified together.
+	// 保存请求方式、地址和固定参数名，省略参数值、请求头和 JSON 正文。
 	Request string `json:"request,omitempty"`
 	// GeneratedTableID records the result table the platform derived from a
 	// passing interface test, so the client can confirm what it can now select.
@@ -249,8 +250,15 @@ func (s store) login(ctx context.Context, subject string, grants map[string]gran
 }
 
 func (s store) session(ctx context.Context, secret string) (session, error) {
+	return loadSession(ctx, s.db, digest(secret))
+}
+
+// loadSession 后台任务只保留不可逆会话摘要，与浏览器共用失效和身份检查。
+func loadSession(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, sessionDigest string) (session, error) {
 	var v session
-	err := s.db.QueryRow(ctx, "SELECT user_id,csrf,platform_admin,issuer,subject,display_name,expires_at FROM rulehub_sessions JOIN rulehub_local_identities USING (user_id) WHERE digest=$1 AND expires_at>now() AND NOT disabled AND login_issuer=issuer AND (issuer=$2 OR ($3 AND issuer='rulehub-local'))", digest(secret), iamIssuer, fixtureLoginEnabled).Scan(&v.user, &v.csrf, &v.platformAdmin, &v.issuer, &v.subject, &v.displayName, &v.expiresAt)
+	err := db.QueryRow(ctx, "SELECT user_id,csrf,platform_admin,issuer,subject,display_name,expires_at FROM rulehub_sessions JOIN rulehub_local_identities USING (user_id) WHERE digest=$1 AND expires_at>now() AND NOT disabled AND login_issuer=issuer AND (issuer=$2 OR ($3 AND issuer='rulehub-local'))", sessionDigest, iamIssuer, fixtureLoginEnabled).Scan(&v.user, &v.csrf, &v.platformAdmin, &v.issuer, &v.subject, &v.displayName, &v.expiresAt)
 	return v, err
 }
 

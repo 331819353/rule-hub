@@ -37,6 +37,7 @@ type SampleSource interface {
 }
 
 type Server struct {
+	tasks                                      studioTasks
 	publicHost                                 string
 	trustedProxies                             []netip.Prefix
 	agentRequestsPerMinute, agentMaxConcurrent int
@@ -141,6 +142,7 @@ func respond(w http.ResponseWriter, status int, data any) {
 }
 
 type request struct {
+	task                   *studioTask
 	status                 int
 	agentJob               *agentJob
 	w                      http.ResponseWriter
@@ -248,13 +250,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMCP(w, r, mcpAnalysisDomain)
 		return
 	}
+	// 本机演示只接入显式授权的数据库查询接口，不恢复旧的内置样例。
+	if fixtureLoginEnabled && strings.HasPrefix(r.URL.Path, httpDemoPrefix) {
+		s.serveHTTPDemo(rq)
+		return
+	}
 	// 旧数值重算及示例数据入口不再提供运行服务。
 	if r.URL.Path == mcpRecomputePath || r.URL.Path == mcpArbitrationPath || r.URL.Path == exampleOrdersPath {
 		rq.fail(missing())
 		return
 	}
 	if r.URL.Path == adminPath+"/auth/login" && r.Method == http.MethodGet {
-		if fixtureLoginEnabled && s.haierIAM == nil {
+		if s.usesLocalLogin() {
 			s.fixtureLogin(rq)
 		} else {
 			s.beginIAMLogin(rq)
@@ -357,6 +364,20 @@ func localAddress(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// usesLocalLogin 让登录指引和实际跳转使用同一条件，配置企业 IAM 后即使是测试构建也只走 IAM。
+func (s *Server) usesLocalLogin() bool {
+	return fixtureLoginEnabled && s.haierIAM == nil
+}
+
+// signInRequired 仅向未登录的会话探测说明本机入口，不公开账号资料或改变授权判断。
+func (s *Server) signInRequired(r *http.Request, message string) *problem {
+	p := issue(http.StatusUnauthorized, "UNAUTHENTICATED", message, "")
+	if r.Method == http.MethodGet && r.URL.Path == adminPath+"/session" && s.usesLocalLogin() {
+		p.Details = body{"localLogin": true}
+	}
+	return p
+}
+
 func (s *Server) fixtureLogin(rq *request) {
 	account := rq.r.URL.Query().Get("account")
 	if account == "" {
@@ -393,11 +414,11 @@ func (s *Server) secureAdminSession(r *http.Request, issuer string) bool {
 func (s *Server) adminRequest(rq *request) (any, int, error) {
 	cookie, err := rq.r.Cookie(sessionCookie)
 	if err != nil {
-		return nil, 0, issue(401, "UNAUTHENTICATED", "请先登录", "")
+		return nil, 0, s.signInRequired(rq.r, "请先登录")
 	}
 	account, err := s.store.session(rq.r.Context(), cookie.Value)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, 0, issue(401, "UNAUTHENTICATED", "会话已失效", "")
+		return nil, 0, s.signInRequired(rq.r, "会话已失效")
 	}
 	if err != nil {
 		return nil, 0, err
@@ -471,11 +492,17 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		parts[4] == "rule-conclusion-preview"
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
 	topicPreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && parts[2] == "topics" && parts[4] == "effect-preview"
-	ruleTrial := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify")
+	ruleAction := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations
+	registryWrite := ruleAction && (parts[4] == "rule-register" || parts[4] == "rule-retire")
+	ruleTrial := registryWrite || ruleAction && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify" || parts[4] == "rule-adjust")
 	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
-	writesState := write && !scenePreview && !topicPreview && !rulePreflight
+	// 编排建议和语法验证只读取当前目录，不占用租户写锁。
+	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "design" || parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel")
+	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
+	baseProbe := len(parts) == 4 && parts[2] == "sources" && parts[3] == "test-base-url" && rq.r.Method == http.MethodPost
+	writesState := write && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && parts[3] == "preview" && rq.r.Method == http.MethodPost)
 	txOptions := pgx.TxOptions{}
-	if rulePreflight || scenePreviewHistory || topicPreviewHistory {
+	if baseProbe || rulePreflight && !registryWrite || scenePreviewHistory || topicPreviewHistory {
 		txOptions.AccessMode = pgx.ReadOnly
 	}
 	tx, err := s.store.db.BeginTx(ctx, txOptions)
@@ -483,7 +510,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	defer tx.Rollback(ctx)
-	tenant, err := s.store.load(ctx, tx, parts[1], writesState)
+	tenant, err := s.store.load(ctx, tx, parts[1], writesState || registryWrite)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !rq.canOpenScope(tenant)) {
 		return nil, 0, missing()
 	}
@@ -546,6 +573,10 @@ func (s *Server) sessionView(a session) body {
 
 func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 	switch parts[0] {
+	case "datasets":
+		return s.assetRequest(rq, parts)
+	case "studio":
+		return s.studioRequest(rq, parts)
 	case "owners":
 		return s.transferContent(rq, parts)
 	case "release-state":

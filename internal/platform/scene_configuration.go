@@ -384,20 +384,83 @@ func (s *Server) sceneFieldValues(rq *request, tableID string) (any, int, error)
 func (s *Server) readResultFieldValues(rq *request, binding registeredTable, field engine.Field, organizations []string, page dbconnection.ResultValuePage, apiInputs map[string]any) ([]any, error) {
 	table := binding.Table
 	timeout := 3 * time.Second
-	if binding.Registration != nil && binding.Registration.API != nil {
-		timeout = 8 * time.Second
+	if binding.Asset != nil || binding.Registration != nil && binding.Registration.API != nil {
+		timeout = apiResultTimeout
 	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), timeout)
 	defer cancel()
+	if binding.Asset != nil {
+		work := *rq
+		work.r = rq.r.WithContext(streamContext(ctx))
+		rq = &work
+		// 跨批仅保留当前枚举页所需的不同值，避免把大表全部加载到下拉选项中。
+		var values []any
+		seen := map[any]bool{}
+		e := s.walkAssetRows(rq, binding.Asset, rq.userDataGrants(), nil, apiInputs, nil, func(batch []engine.RawRow) error {
+			if len(values) >= page.Limit {
+				return nil
+			}
+			for _, v := range distinctFieldValues(batch, field, dbconnection.ResultValuePage{Sample: page.Sample, Limit: len(batch)}) {
+				if seen[v] {
+					continue
+				}
+				seen[v] = true
+				if len(seen) > page.Offset {
+					values = append(values, v)
+				}
+				if len(values) >= page.Limit {
+					break
+				}
+			}
+			return nil
+		})
+		return values, e
+	}
 	if entry := binding.Registration; entry != nil && entry.API != nil {
-		rows, err := s.readAPIResult(ctx, rq, *entry, organizations, apiInputs)
+		// 使用有界候选集合保留当前页和其前缀，按旧版字典序比较。后续批次只能让入选上界收紧。
+		n := page.Offset + page.Limit
+		values := make(map[any]bool)
+		trim := func() []any {
+			list := make([]any, 0, len(values))
+			for v := range values {
+				list = append(list, v)
+			}
+			slices.SortFunc(list, func(a, b any) int {
+				c := strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+				if c == 0 && a != b {
+					if a == nil {
+						return -1
+					}
+					return 1
+				}
+				return c
+			})
+			for _, v := range list[min(n, len(list)):] {
+				delete(values, v)
+			}
+			return list[:min(n, len(list))]
+		}
+		err := s.walkAPIPage(streamContext(ctx), rq, *entry, organizations, apiInputs, func(rows []engine.RawRow) error {
+			for _, row := range rows {
+				if x, ok := row[field.ID].(json.Number); ok {
+					if v, e := x.Int64(); e == nil {
+						row[field.ID] = v
+					}
+				}
+			}
+			for _, v := range distinctFieldValues(rows, field, dbconnection.ResultValuePage{Sample: page.Sample, Limit: len(rows)}) {
+				values[v] = true
+			}
+			if len(values) > 2*n {
+				trim()
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		slices.SortFunc(rows, func(a, b engine.RawRow) int {
-			return strings.Compare(fmt.Sprint(a[field.ID]), fmt.Sprint(b[field.ID]))
-		})
-		return distinctFieldValues(rows, field, page), nil
+		list := trim()
+		return list[min(page.Offset, len(list)):], nil
 	}
 	if binding.Registration != nil {
 		target, password, err := s.localResultCredentials(rq, table.SourceID)

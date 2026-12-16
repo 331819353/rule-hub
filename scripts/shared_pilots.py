@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from uuid import uuid4
 
-from smoke import Client, require
+from smoke import Client, publish, require
 
 CROSS = "rulehub_v3_cross"
 
@@ -41,3 +41,15 @@ def cross_rule(client, base):
             len(logic) == 1 and logic[0]["ruleId"] == "H1" and logic[0]["name"] == "平均住院日", "pilot rules")
     return dict(analysisUnitCode=CROSS, analysisUnitVersion=1, ruleName="本机验收 · 跨源规则回归",
                 agentLogicRules=logic, agentStyleRules=[])
+
+
+@contextmanager
+def temporary_cross_rule(client, base, config):
+    """在已有来源上发布独立的测试单元，再创建其唯一规则。按规则、单元的顺序清理。"""
+    pilot = client.admin("GET", base + "/scenes/" + CROSS + "/versions/1")["config"]
+    scene = dict(name="本机验收 · 跨源规则专用单元", datasets=pilot["datasets"])
+    with temporary_resource(client, base + "/scenes", scene) as (path, unit):
+        version = publish(client, path, unit["draftRevision"])
+        binding = dict(config, analysisUnitCode=unit["code"], analysisUnitVersion=version)
+        with temporary_resource(client, base + "/rule-configurations", binding) as (rule_path, rule):
+            yield rule_path, rule, binding

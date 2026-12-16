@@ -19,7 +19,7 @@ func (s *Server) topicCacheEntry(rq *request, at time.Time, topic topicConfig, c
 	}
 	refs := make([]reference, 0, len(topic.Sections))
 	for _, section := range topic.Sections {
-		refs = append(refs, section.reference())
+		refs = append(refs, section.dependencies()...)
 	}
 	manifest, err := buildReleaseManifest(rq.tenant, refs)
 	if err != nil {
