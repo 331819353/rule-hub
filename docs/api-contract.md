@@ -1,6 +1,6 @@
 # 接口文档
 
-> 本机可使用共用 Oracle、MySQL 和 StarRocks。HTTP API 连接器保留完整配置，基址须经部署端授权。当前名单为空。PostgreSQL 仅用于应用数据。
+> 本机可使用共用 Oracle、MySQL 和 StarRocks。HTTP API 基址须经部署端逐项授权。四个本机示例从共享 PostgreSQL 的项目 Schema 查询模拟数据。
 
 本文约定 Rule Hub 的管理端、对外结论服务、双域内部 MCP Server（JSON-RPC 2.0 over HTTP）以及全局统一 Pi Agent 的接口契约。架构全景见[项目架构](project-architecture.md)，部署配置见[部署文档](deployment-guide.md)。
 
@@ -24,27 +24,20 @@
 
 > 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、加工数据服务（`/api/v1/topics/{code}/data*`、`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发布版本生成结论接口参数、示例与分享链接。
 
-## 本地多参数订单示例
+## 本机 HTTP API 示例
 
-本地模式提供 `GET /api/v1/examples/orders`，返回六笔合成订单中的匹配记录。下面的查询会得到 `O-101` 和 `O-105`。
+在「数据源管理」搜索「HTTP 示例」。这些只读接口由本机 Rule Hub 提供，使用共享 PostgreSQL 中的 `rulehub.rulehub_http_demo_stores` 和 `rulehub.rulehub_http_demo_orders`。数据源填写容器内的完整基址 `http://127.0.0.1:8080/api/v1/local-demo/` 加下表路径。从宿主机直接访问使用端口 `18080`。
 
-```http
-GET /api/v1/examples/orders?category=a,b,c&region=east,west&status=open&minAmount=120
-```
+| 数据源 | 请求 | 筛选与分页 | 记录路径 |
+| --- | --- | --- | --- |
+| 门店清单 | `GET stores` | `region` 可选，如华东。默认返回 6 家门店 | `$` |
+| 订单明细 | `GET orders` | 可按 `storeId` 和 `status` 筛选。每页 `size=12`，将 `page.next` 作为下一页 `after`，末页为 null | `data.records` |
+| 门店销售汇总 | `POST store-sales` | JSON 正文 `{"startDate":"2026-10-01","endDate":"2026-11-30"}`，包含起止日。可按 `region` 筛选。页码 `page` 从 1 开始，每页 `size=2`，按 `result.total` 核对笔数 | `result.items` |
+| 商品销售排行 | `POST product-ranking` | JSON 正文 `{"limit":5}`，可按 `category` 筛选。需要独立的 `X-API-Key`，使用已保存连接测试 | `rows` |
 
-| 可选参数 | 输入方式 | 用途与取值示例 |
-| --- | --- | --- |
-| `id` | 单值 | 精确匹配订单号，如 `O-101` |
-| `minAmount` | 单值 | 金额大于或等于给定的十进制数，如 `120` 或 `120.50` |
-| `category` | 多值 | 类别可选 `a`、`b`、`c` |
-| `region` | 多值 | 地区可选 `east`、`west` |
-| `status` | 多值 | 状态可选 `open`、`closed` |
+各筛选条件接受一个值，省略或留空表示不限。每页笔数和排行笔数均为 1 至 100。72 笔模拟订单中有 61 笔已完成，汇总与排行仅统计已完成订单。默认期间销售额合计 361,399.00。门店编码与订单中的 `storeId` 可用于关联。
 
-单值参数只接受一个值。多值参数接受一个值、英文逗号分隔的清单或重复的同名参数，每个参数合计最多 500 项。同一清单匹配任一值，多个参数须同时满足。省略或留空的参数跳过筛选。单值参数重复或含逗号、清单中有空项（如 `a,,c`）、参数名未知或金额格式错误时返回 HTTP 400，`error.field` 指出参数名。
-
-成功响应包含 `requestId`、匹配数 `total` 和订单数组 `rows`。例如 `?id=O-101&category=a,b` 返回一笔订单，该行含 `id`、`category`、`region`、`status` 和 `amount`。没有匹配时数组为空。
-
-在本地 Compose 管理台登记 API 数据源时，Base URL 可填 `http://127.0.0.1:8080/api/v1/examples/orders`，固定查询参数可填 `category=a,b,c&region=east,west&status=open,closed&id=&minAmount=0`，鉴权选「无鉴权」，记录路径填 `$.rows`。从宿主机访问时使用 Compose 映射的 HTTP 端口。
+商品排行的基址验证返回 HTTP 401，表示服务已响应匿名请求。点击「测试连接」时，平台使用加密保存的凭据和请求体查询排行。其余三个基址验证返回 HTTP 204。[本机配置和复验](deployment-guide.md#本机-http-api-示例)
 
 ## 通用约定
 
@@ -74,7 +67,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 | `503`、`504` | `SOURCE_UNAVAILABLE`、`SOURCE_TIMEOUT` | 源连接不可用、业务查询超时 |
 | `502`、`503` | `SOURCE_REJECTED`、`SOURCE_RATE_LIMITED` | 上游接口拒绝本次请求参数（其他 4xx），或上游限流（429）且重试后仍未成功 |
 
-读取接口结果时，上游的非成功状态按类别说明，消息中附 HTTP 状态码：401、403 为访问凭证被拒，404 为接口地址不存在，均返回 `SOURCE_UNAVAILABLE`；408 返回 `SOURCE_TIMEOUT`；429 返回 `SOURCE_RATE_LIMITED`；其他 4xx 返回 `SOURCE_REJECTED`，提示核对分析单元的接口输入固定值和参数取值；5xx 返回 `SOURCE_UNAVAILABLE` 并说明是上游服务端出错。408、429 和 5xx 在交付行之前已按 `Retry-After` 重试。在主题预览和结论服务中，这些错误只影响对应数据集，按单数据集失败降级。
+读取接口结果时，上游的非成功状态按类别说明，消息中附 HTTP 状态码：401、403 为访问凭证被拒，404 为接口地址不存在，均返回 `SOURCE_UNAVAILABLE`；408 返回 `SOURCE_TIMEOUT`；429 返回 `SOURCE_RATE_LIMITED`；其他 4xx 返回 `SOURCE_REJECTED`，提示核对分析单元的接口输入固定值和参数取值；5xx 返回 `SOURCE_UNAVAILABLE` 并说明是上游服务端出错。GET 在交付行之前会对 408、429 和部分 5xx 按 `Retry-After` 有限重试。POST 失败时不自动重发。在主题预览和结论服务中，这些错误只影响对应数据集，按单数据集失败降级。
 
 调用权限、字段与参数的内部解析使用统一配置语义。文中的工单编码和版本来自验收基线。[开发文档](development-guide.md) · [测试文档](test-plan.md)
 
@@ -201,7 +194,7 @@ JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId
 | 类型 | 字段 |
 | --- | --- |
 | 数据库 | `connectorType` 取 `postgresql`、`mysql`、`starrocks` 或 `oracle`，配置 `host`、`port`、`database`、`username`、`password`。Oracle 的 `database` 为服务名，支持可选 `schema` 和 `oracleProtocol`（`tcp` 或 `tcps`） |
-| API | `connectorType` 为 `api`，配置 `baseUrl` 与 `authType`。按需填 `queryParams`（URL 查询串）、`recordsPath`、`headers`（字符串映射，例如 `{"Accept":"application/json"}`）和 `options.testPath` |
+| API | `connectorType` 为 `api`，配置 `baseUrl`、`method`（默认 GET，可选 POST）与 `authType`。按需填 `requestBody`（POST 的 JSON 文本）、`queryParams`（URL 查询串）、`recordsPath`、`headers`（字符串映射，例如 `{"Accept":"application/json"}`）以及 `options` 中的 `resultPath`、`testPath`、`nextCursorPath`、`cursorParameter` |
 
 Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址使用 TCPS，对回环地址使用 TCP。编辑时省略该字段会保留已保存的选择，提交空字符串可恢复默认。TCPS 校验服务器证书和主机名。Oracle 监听器可以把会话重定向到其他实例，SCAN 地址即依靠该机制分发到 RAC 节点；平台允许此类重定向，但目标须落在配置地址的同一网段（私有地址只可重定向到私有地址，回环只可重定向到回环），且仅限报文中的全局单播地址，不接受链路本地或未指定地址，单次连接最多跟随 4 跳，端口必须与配置一致。连接失败时平台按原因区分类别：监听端口不可达、TLS 握手失败、凭据被拒、服务名不可用，分别给出对应提示。
 
@@ -213,7 +206,11 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 请求头模式发送 Bearer 令牌时，设置 `authHeader` 为 `Authorization`，`authPrefix` 为 `Bearer`。通过 `X-API-Key` 发送 API Key 时，设置 `authHeader` 为 `X-API-Key`，`authPrefix` 为空字符串。
 
-普通 API 可以在 `baseUrl` 中提交完整 GET URL，或在 `queryParams` 中单独提交问号后的查询串，如 `region=east&tag=a&tag=b`。同一次请求选一种写法。参数使用 URL 表单编码，字面加号写作 `%2B`，值中的 `&` 写作 `%26`，支持重复键和空值。编码后上限为 16 KiB。平台把查询参数和连接地址分开保存。
+`POST /sources/test-base-url` 只接受不含查询串的 `{"baseUrl":"https://api.example.com/v1"}`。后端校验完整基址授权后，发送一次无凭据的 HEAD 请求，最长等待 8 秒，不跟随重定向。返回 `reachable`、`elapsedMs`、`message` 和有响应时的 `httpStatus`。收到 HTTP 401、404、405 或 5xx 也表示网络可达，界面会提示具体原因。未授权时返回 400，且不会发出上游请求。验证基址不会改写上次连接测试或登记数据。创建连接、更换启用中连接的基址以及重新启用时均检查可达性。海尔 IAM 使用独立的账号信息验证。
+
+普通 API 的 `method` 仅允许 GET 和 POST，旧连接沿用 GET。POST 仅用于只读查询，测试、字段同步和每页取数均使用配置的方法。可选的 `requestBody` 是 JSON 文本字符串，支持对象或数组，最大 64 KiB。平台默认使用 `application/json`，留空时不发送正文。正文随凭据加密保存，管理接口仅返回 `requestBodyConfigured`。同一基址的 POST 连接省略正文时保留现有值，传空字符串可移除。切换为 GET 或更换基址会清除原正文。固定查询参数、可控参数及分页参数始终通过 URL 传递。海尔 IAM 仅支持 GET。
+
+普通 API 可以在 `baseUrl` 中提交完整 URL，或在 `queryParams` 中单独提交问号后的查询串，如 `region=east&tag=a&tag=b`。同一次请求选一种写法。参数使用 URL 表单编码，字面加号写作 `%2B`，值中的 `&` 写作 `%26`，支持重复键和空值。编码后上限为 16 KiB。平台把查询参数和连接地址分开保存。
 
 普通 API 的固定查询参数默认都可以由统一参数控制，不需要保存时逐个勾选。每个位置是从 URL 参数名开始的 JSON Pointer，例如 `["/year","/paramCollection/0/value"]`，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一数据集的同一位置可配置一组统一参数，并可同时配置入参过滤。
 
@@ -227,7 +224,11 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 接口数据源的数据集以 `connectorType` 为 `api` 标识，只接受 `apiInput` 形式的统一参数关联、`datasets[].apiInputFilters` 入参过滤和 `datasets[].apiInputParams` 可控参数绑定。平台在读取上游前赋值，不会对返回记录再做本地筛选，因此这类数据集不支持筛选条件：分析单元的 `datasets[].filter`、旧版 `dataScope.fixedFilter` 以及字段关联均返回配置错误。数据库数据源的数据集可以同时使用筛选条件和字段关联。
 
-API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP 2xx。填写 `recordsPath` 时同时要求对应值为 JSON 数组，响应大小上限为 1 MiB。普通 API 使用连接配置中的 HTTPS 地址，本地模式也支持回环 HTTP 地址。
+`options.resultPath` 是授权 Base URL 下的相对取数路径，留空时读取基址。自动登记与后续取数共用该路径。分页接口同时填写 `options.nextCursorPath`（例如 `page.next`）与 `options.cursorParameter`（例如 `after`），末页游标返回空字符串或 null。留空 `recordsPath` 时从首个响应识别常用数组路径，后续页固定使用同一路径。根数组不能同时配置游标。手工登记保留各自的路径、游标和字段范围。海尔 IAM 仅用于当前用户连接测试。
+
+停用期间修改自动登记的取数路径、记录路径或分页方式时，保留原登记并推迟同步。再次启用时先验证新映射，失败则保持停用。带组织隔离的数据集不展示从整个响应采集的分类样本。数据集列表仅显示有读取权限的字段样本。
+
+API 测试默认向取数地址发出所选的 GET 或 POST 请求。若另填 `options.testPath`，则相对于 Base URL 单独构造测试地址。测试要求返回 HTTP 2xx。填写 `recordsPath` 时同时要求对应值为 JSON 数组，响应大小上限为 1 MiB。普通 API 使用连接配置中的 HTTPS 地址，本地模式也支持回环 HTTP 地址。
 
 海尔 IAM 的 `GET /auth/haier/start` 需要有效平台会话。用户在 IAM 完成授权后，通过登记的 `/idp/callback` 返回。Go 使用一次性状态绑定当前浏览器会话，交换授权码并在服务端暂存用户令牌。当前验证目标为部署配置的 IAM 主机上的 `/api/oauth/account/info`，`recordsPath` 留空。测试结果即时返回给当前用户。缺少部署配置时返回 `503 IAM_USER_AUTHORIZATION_UNAVAILABLE`，用户尚未授权或授权失效时返回 `401 IAM_USER_AUTHORIZATION_REQUIRED`。
 
@@ -247,8 +248,10 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 | --- | --- |
 | `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
 | `GET /result-table-registrations/discover?sourceId=…` | 调用接口一次并返回推断出的 `recordsPath`、字段清单（含推断类型与来源声明的可空性，仅供参考、不限制读取）、`sortKey` 及 `sortKeyReason`。不写入登记，供界面预览 |
+| `GET /sources/{sourceId}/datasets` | 接口来源只列出已登记的数据集和可用参数，刷新列表不请求上游。连接管理者可在数据源详情通过 `apiAuthorized` 查看本连接的授权状态 |
+| `POST /sources/{sourceId}/datasets/ensure` | 没有登记时识别接口结果。传 `{"refresh":true}` 时逐一读取已登记端点，全部通过后再更新。自动生成的数据集可增加新字段，保留原标识、别名、类型和排序键。空响应、未授权、游标错误或字段类型不符时保留原登记并返回错误 |
 | `POST /sources/{sourceId}/test` | 接口连接测试通过后自动生成结果表，响应中的 `generatedTableId` 为新建登记；生成失败时 `generateMessage` 说明原因且不影响测试结果本身。生成成功时 `generateNotes[]` 列出未登记的字段及原因、展开登记的嵌套字段，以及建议填写业务名称的少值文本字段。已有登记时不重复生成 |
-| `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、来源声明的可空性（不构成约束）和稳定排序键并完成登记。记录路径按常见包装（`$.rows`、`$.data.list` 等）依次尝试；排序键优先取标识类、无空值且每行唯一的字段，再取其他每行唯一的字段（含可空字段，空值参与唯一性判断），单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。以带引号文本返回的数值、`YYYY-MM-DD` 日期和带分隔符的时间戳按内容推断为数值、日期和时间戳，字段名表明是编码、带前导零或超过 15 位的数字保持文本。对象字段展开一层，登记为 `customer.region` 这样的点分字段，别名转为 `customerRegion`；若响应本身已有同名点分键，以原键为准。数组和更深层的对象不登记，响应的 `discoveryNotes[]` 和 `GET …/discover` 的 `excludedFields[]` 说明原因。取值不超过 20 个且平均每个至少出现两次的文本字段记录样本取值 `sampleValues`，只供规则润色参考，不作为字段枚举，也不限制取值。默认按租户独占登记 |
+| `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、来源声明的可空性（不构成约束）和稳定排序键并完成登记。记录路径在同一份响应中按常见包装（`$.rows`、`$.data.list` 等）依次识别；排序键优先取标识类、无空值且每行唯一的字段，再取其他每行唯一的字段（含可空字段，空值参与唯一性判断），单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。以带引号文本返回的数值、`YYYY-MM-DD` 日期和带分隔符的时间戳按内容推断为数值、日期和时间戳，字段名表明是编码、带前导零或超过 15 位的数字保持文本。对象字段展开一层，登记为 `customer.region` 这样的点分字段，别名转为 `customerRegion`；若响应本身已有同名点分键，以原键为准。数组和更深层的对象不登记，响应的 `discoveryNotes[]` 和 `GET …/discover` 的 `excludedFields[]` 说明原因。取值不超过 20 个且平均每个至少出现两次的文本字段记录样本取值 `sampleValues`，只供规则润色参考，不作为字段枚举，也不限制取值。默认按租户独占登记 |
 | `POST /result-table-registrations` | 提交 `sourceId` 和 `name`。数据库使用 `schema`、`table`。HTTP API 使用 `api` 对象。可通过 `fields` 选取公开和可筛选的来源字段并指定别名。共享结果须提供 `organizationColumn` 和 `organizationIds`，租户独占结果用 `isolated:true` |
 | `GET /result-table-registrations`、`GET /result-table-registrations/{tableId}` | 查询登记、字段、排序键、`metadataRevision`、可授予的组织范围，以及接口登记时记录的 `sampleValues`（按字段标识） |
 | `PATCH /result-table-registrations/{tableId}` | 修正接口结果表的字段类型，提交 `{metadataRevision,fields:[{fieldId,type}]}`，`type` 取 `string`、`integer`、`decimal`、`boolean`、`date` 或 `timestamp`。平台先按新类型读取一次完整的接口结果，所有授权记录都能读取才保存，否则返回 422 并指出第几条记录的哪个字段无法按该类型读取。保存后 `metadataRevision` 加一，改了类型的字段清除登记枚举，改为非文本的字段清除样本取值。`metadataRevision` 不是当前值时返回 409 `VERSION_CONFLICT`。组织字段须保持文本，数据库结果表的类型由数据库定义，不能修改。响应的 `affectedSceneCodes` 列出引用该结果表的分析单元，其中使用改动字段的已发布规则须重新发布，否则对应数据集返回 `RULE_PACKAGE_SCHEMA_CHANGED` |
@@ -263,9 +266,9 @@ API 测试向 Base URL 或其下的测试路径发出 GET，并要求返回 HTTP
 
 登记、发布和查数校验字段类型及稳定键。数据库查数会将可安全执行的转换和组织授权绑定到 SQL。API 读取获准来源，平台按登记字段类型、当前组织权限和同一套筛选规则处理响应。
 
-HTTP API 发起 GET 请求，使用已保存的免鉴权或请求头鉴权连接。`api.path` 相对来源 Base URL，留空读取 Base URL。固定查询参数随每页请求发送。分页游标与固定参数同名时，首个请求使用配置值，后续请求用上游返回的游标替换该键。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。字段值一律允许为空：记录缺省该键或返回 `null` 时一律读作空值，`nullable` 仅作记录、不限制读取。`api.sortKeyColumnNames` 按顺序指定唯一标识记录的键字段，键字段允许为空，空键值排在所有值之后；组织字段为空或非文本的记录不属于任何获准范围，直接跳过。
+HTTP API 按连接配置发起 GET 或 POST 查询，使用已保存的免鉴权或请求头鉴权连接。`api.path` 相对来源 Base URL，留空读取 Base URL。固定查询参数随每页请求发送。分页游标与固定参数同名时，首个请求使用配置值，后续请求用上游返回的游标替换该键。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。字段值一律允许为空：记录缺省该键或返回 `null` 时一律读作空值，`nullable` 仅作记录、不限制读取。`api.sortKeyColumnNames` 按顺序指定业务排序字段，平台在读取时补充行身份并保留重复记录，键字段允许为空，空键值排在所有值之后；组织字段为空或非文本的记录不属于任何获准范围，直接跳过。
 
-游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复、字段类型不符或排序键重复时返回配置错误。登记、发布契约校验以及完整加工查询一直读到末页，单页响应上限为 16 MiB，整个读取受超时约束。接口读取的超时按业务聚合耗时设定：连接测试和结果登记的 HTTP 请求等待 60 秒，登记校验与预览读取等待 90 秒；TCP/TLS 建连单独限制为 5 秒，因此不可达主机仍然快速失败。连接测试超时的响应会在 `message` 中给出实际等待时长。其他使用交互式读取的 API 明细和预览保留每次 100 页、50,000 条来源记录和总计 16 MiB 的预算。统计、规则以及调用方参数的筛选在平台完成。[数据源接入与联调](product-requirements.md#待决事项)
+游标分页配置 `api.nextCursorPath` 和 `api.cursorParameter`，平台把返回的字符串或数值游标作为查询参数读取下一页。末页返回 `null` 或空字符串。游标缺失、重复或字段类型不符时返回配置错误。登记、发布契约校验以及完整加工查询一直读到末页，单页响应上限为 16 MiB，整个读取受超时约束。接口读取的超时按业务聚合耗时设定：连接测试和结果登记的 HTTP 请求等待 60 秒，登记校验与预览读取等待 90 秒；TCP/TLS 建连单独限制为 5 秒，因此不可达主机仍然快速失败。连接测试超时的响应会在 `message` 中给出实际等待时长。旧连接器 ReadResult 仍只适用于小型交互读取。登记、算子和目录使用完整扫描。预览受展示行数限制。统计、规则以及调用方参数的筛选在平台完成。[数据源接入与联调](product-requirements.md#待决事项)
 
 ### 成员、邀请与调用授权
 
@@ -316,7 +319,7 @@ X-CSRF-Token: <session-token>
 
 列表、详情、版本与比较、依赖和引用、助手页面及检索均按当前对象读取权限过滤。跨租户对象、未知对象和无法读取的详情返回 `404 RESOURCE_NOT_FOUND`。有读取权限但无编辑、预览或所需数据权限时返回 `403 FORBIDDEN`。响应只列出当前可见的依赖，授权变化后不再返回该依赖配置。历史版本沿用对象当前授权。移除成员资格同时清除其对象授权，暂时停用按成员当前状态拒绝访问。
 
-主题章节选择器仅列出当前成员有 `scene.read` 权限的已发布场景及其可选版本。主题写入时校验新增或变更引用，预览时逐章复查当前 `scene.read` 及对应数据授权。具有主题权限但已失去某章场景读取权限时，预览返回 `403 FORBIDDEN`，以该主题的 `sectionCode` 定位，响应省略受限场景配置。外部规则和数据服务使用独立的服务版本授权、数据准入及调用方表级数据授权。[应用效果预览](#应用效果预览) · [对外服务接口](#对外服务接口)
+主题章节选择器仅列出当前成员有 `scene.read` 权限、当前发布版本已绑定生效规则配置的分析单元。规则发布快照的 `analysisUnitCode` 和 `analysisUnitVersion` 须与该单元匹配，停用的单元及规则不参与新增选择。主题写入时校验新增或变更引用，预览时逐章复查当前 `scene.read` 及对应数据授权。具有主题权限但已失去某章场景读取权限时，预览返回 `403 FORBIDDEN`，以该主题的 `sectionCode` 定位，响应省略受限场景配置。外部规则和数据服务使用独立的服务版本授权、数据准入及调用方表级数据授权。[应用效果预览](#应用效果预览) · [对外服务接口](#对外服务接口)
 
 ### 草稿、发布与版本
 
@@ -326,6 +329,7 @@ X-CSRF-Token: <session-token>
 
 1. 调用 `/validate`，核对 `ruleReview.datasets`、`changes` 和每条规则的 `applied`、`excluded`、`notSelected`、`steps`。
 2. 调用 `/rule-compile`，业务人员核对 `summary`、`checks`、期间和范围。两路提案失败或有疑问时不发放候选。
+   通用候选返回 `operators.format=rule-plan/v2`。可在同一草稿上反复调用 `/rule-adjust`，每次以新返回的候选为准。固定 Oracle 模板和已发布的 v1 保留原路径。
 3. 同意试算后调用 `/rule-verify`。核对返回的 `rows`，不一致或来源缺失时退回修改。候选有效期为 30 分钟，服务端不保存试算原始行。
 4. 最终确认后将 `ruleReview.digest` 和 `verifiedDigest` 原样送入 `/publish`。缺少有效试算返回 `409 COMPILATION_STALE`。幂等重试保持原请求正文与键。只有已发布版本才可供正式主题引用。版本接口只给出计算包摘要，不返回查询语句。
 
@@ -333,7 +337,7 @@ X-CSRF-Token: <session-token>
 
 发布引用草稿的规则时，服务端核验分析单元当前草稿修订的发布记录。未发布时返回 `422 INVALID_CONFIGURATION`，`details.reason` 为 `ANALYSIS_UNIT_DRAFT_UNPUBLISHED`，并给出单元编码及草稿修订。校验通过后，`/validate` 的 `dependencies` 给出具体单元版本。确认发布可传 `expectedAnalysisUnitVersion` 复核该版本，版本变更时返回 `409 VERSION_CONFLICT`。规则发布快照固定引用通过校验的版本，规则草稿仍可继续引用单元草稿。
 
-`{resource}` 取 `scenes`、`rule-configurations` 或 `topics`。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本；设置 `config.analysisUnitFollowCurrent:true` 时解析为分析单元当前发布版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。分析主题用 `sections` 维护顺序，章节中 `ruleConfiguration:true` 表示指向规则配置，另设 `followCurrent:true` 可跟随其当前发布版本。
+`{resource}` 取 `scenes`、`rule-configurations` 或 `topics`。同一内容范围内，每个分析单元至多绑定一个规则配置。规则列表的 `analysisUnitCode` 表示草稿绑定，改绑未发布时 `publishedAnalysisUnitCode` 标识仍在使用的单元。新建、保存、发布、恢复或切换版本时，重复绑定返回 `409 ANALYSIS_UNIT_ALREADY_BOUND`。停用保留占用，删除释放绑定。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本；设置 `config.analysisUnitFollowCurrent:true` 时解析为分析单元当前发布版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。主题按 `sections` 顺序添加分析单元。旧章节的 `ruleConfiguration:true` 与 `followCurrent:true` 仍按原规则引用解析。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
@@ -345,7 +349,8 @@ X-CSRF-Token: <session-token>
 | `POST /{resource}/{code}/validate` | 提交 `{draftRevision,config?}` 校验发布依赖。规则配置另返回 `ruleReview`，未覆盖全部适用数据集时返回 `422 RULE_SCOPE_INCOMPLETE` |
 | `POST /{resource}/{code}/publish` | 提交 `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。规则配置另须提交 `ruleReviewDigest` 和 `verifiedDigest`，可附 `expectedAnalysisUnitVersion`。缺少确认返回 `422 RULE_REVIEW_REQUIRED`，已确认内容变化返回 `409 RULE_REVIEW_CHANGED`，润色冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS` |
 | `POST /rule-configurations/{code}/rule-compile` | 提交 `{draftRevision,ruleReviewDigest,config?,period?,scope?}`，返回 `candidateDigest`、口径说明、核对点与可填写的试算参数。试点须指定期间与范围 |
-| `POST /rule-configurations/{code}/rule-verify` | 提交同一输入及 `candidateDigest`、可选 `params`。核对通过返回 `{rows,matches,verifiedDigest}` |
+| `POST /rule-configurations/{code}/rule-adjust` | 同一编制输入加 `candidateDigest` 和 `edit`，或提交 `undo:true` 撤销一次。返回新的未验证候选、业务口径和分支。调整和撤销都会使离开分支的试算凭证失效 |
+| `POST /rule-configurations/{code}/rule-verify` | 提交同一输入及 `candidateDigest`、可选 `params`。核对通过返回 `{rows,matches,verifiedDigest}`。新版另有 `operators` 记录读取、分组、分页、耗时和比对数量 |
 | `POST /rule-configurations/{code}/rule-trial` | 对已保存且 `ruleReview.pilot` 可用的规则提交 `{draftRevision,ruleReviewDigest,period,scope}`。试点月份为 `2026-10` 或 `2026-11`，门店范围为华东、华北或华南，国内预算为 `BU01`，海外预算为 `OVS0102`、`OVS0103`、`OVS0105` 或 `OVS0107`。该旧接口只供单独核对，不能取得发布凭证。返回 `{mode,period,scope,rows,ruleReviewDigest}`，两路不一致或缺数据返回 `422 TRIAL_MISMATCH` |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照，含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`（版本号或 `draft`），返回结构化差异 |
@@ -426,7 +431,7 @@ X-CSRF-Token: <session-token>
 | `name`、`description` | 名称和描述 |
 | `designMarkdown` | 可选的设计思路，最多 256 KiB 的 UTF-8 Markdown。留空时，主题结论按后台默认的经营情况综合分析思路合成；填写后只使用作者的设计思路。设计思路是给 Agent 的综合分析指引，不是要原样输出的内容：主题结论由 Agent 依据各单元结论与证据自行撰写，板块数量、标题与版式也由 Agent 组织，与设计原文高度重合的结论会被拒收。仅当设计明确声明展示标题（如 `## 展示标题` 下列出标题、`## 输出标题：经营概况` 或 `展示标题：经营概况`）时，主题结论需包含这些板块并保持顺序 |
 | `designAttachments[]` | 可选的附件列表，每项包含服务端分配的 `attachmentId`、文件名 `name` 和字节数 `size` |
-| `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览解析最新发布，发布快照记录解析后的实际版本。预览及发布均保留数组顺序 |
+| `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览和发布按单元编码自动解析当前已发布规则，规则所绑定的单元版本不匹配时拒绝执行。发布快照固定实际单元版本和只读的 `boundRule: {code,version}`，无已发布规则时省略后者。预览及发布均保留数组顺序 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
 | `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键。显式选中的参数在所有引用单元均无绑定时，主题校验返回错误 |
 | `outputs` | 仅支持 `{ "conclusions": true | false }`（新保存与发布仅允许启用结论输出；历史库内已存 `rules` / `data` 字段静默兼容反序列化，不再开放对外调用） |
@@ -542,7 +547,7 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 ## 对外结论服务接口与 Agent 主题订阅
 
-对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「平台管理 → API Key」按已发布分析主题签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
+对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「数据服务 → 服务授权」按已发布分析主题签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
 
 ### 管理端凭据签发、密码重置与撤销
 
@@ -682,3 +687,184 @@ except RuleHubError as exc:
 | `get_execution` | 按 `topic_code` 与 `execution_id` 重取已完成执行的纯净结论 |
 
 运行 `python3 -m unittest discover -s sdk` 可执行 SDK 客户端与工具契约回归（已安装 `requirements-mcp.txt` 时自动执行完整 stdio MCP 协议回归）。
+
+### 通用规则的算子编辑
+
+接口仅接受候选列出的指标序号、逻辑字段与受限参数，字段编号和指标顺序以当前候选为准。`operators.metrics` 按输出顺序列出名称、步骤、输入和路径。下列均为 `edit` 字段的值。
+
+| 操作 | 请求示例 |
+|---|---|
+| 从首个指标另开预警分支 | `{"metric":0,"fork":"降幅预警","step":{"op":"having","compare":"lt","value":"-10"}}` |
+| 在第二个指标按原值升序排名 | `{"metric":1,"step":{"op":"rank","order":"asc"}}` |
+| 保留第五名并列的结果 | `{"metric":1,"step":{"op":"limit","n":5,"ties":true}}` |
+| 在汇总之前排除退货，影响该输入数据集的全部分支 | `{"metric":0,"side":0,"shared":true,"filter":{"field":"status","op":"ne","value":"退货"}}` |
+
+`side` 默认左输入 0，右输入为 1。`shared` 仅用于明细条件，不可同时新增分支。每次只改一个步骤。比较符支持 `lt/lte/gt/gte/eq/ne`。数值用十进制字符串。`threshold` 还需提供 `notice`，可指定 `tone` 为 `warning/positive/muted`。排序、排名与连续编号分别为 `sort/rank/rowNumber`，均要求 `order` 为 `asc/desc`。排序后才可取前 1 至 500 项。月度窗口 `lag/lead` 需传 1 至 120 个月的 `n`，不跳过缺失月份。`distinct` 按键、月份及精确值去重。每个指标最多追加 16 步，每份候选最多调整 24 次。
+
+接口分月参数必须来自已绑定的输入。对缺失月份、未授权字段、游标错误、不完整记录、超限及双路不一致停止交付。明细不落库，正式执行按当前权限重新取数。指标按未舍入值判断，展示值最后格式化。
+
+### 配置整条算子链
+
+通用候选的 `operators.library` 列出可用内置算子和本人已发布且可用的版本。每项的 `name` 是算子名称，`description` 说明功能，`parameters` 说明参数，`application` 是可插入配置的调用样式。另有 `method` 和 `stage` 供分组。两个独立编制角色使用同一清单。核对 `operators.metrics[i].expression` 可查看第 i 个指标实际执行的完整链，`inputs` 提供逻辑数据集和字段的编号、名称。
+
+向 `/rule-adjust` 提交原候选摘要和以下两种 `edit` 之一。变更只作用于选中的指标，可附 `fork` 另建分支。不可同时指定单步修改。
+
+```json
+{"metric":0,"chain":"datasource(\"销售\").filter(\"field\",\"華東\").group(\"城市\").sum(\"金额\")"}
+```
+
+```json
+{"metric":0,"link":"保留当前计算，按结果降序取前五名，保留末位并列。"}
+```
+
+- `chain` 由服务端直接解析。`link` 让 Agent 依据当前链、单位、授权字典和清单生成完整配置，再走同一校验。两者均需重新核对、试算和确认。
+- 数据集和字段优先匹配逻辑编号，其次匹配唯一名称。明细等值条件可写成 `.filter("field","華東")`，其他比较如 `.filter("金额","gte","100")`。多个条件同时生效。分组后可调用 `.sum("金额")` 等聚合。链尾为 `.group("城市")` 时自动补 `.count()` 并按整数条数显示。
+- 跨源比值可写成 `datasource("销售").sum("金额").ratio(datasource("预算").sum("目标"))`。结果算子按顺序接在后面，例如 `.rank("desc").limit(5,true)` 或 `.use("delta_days",1)`。仅可选择当前授权范围内的精确版本，禁止执行任意代码。
+- 每条链最多 16 KiB、80 次调用。每侧最多 12 个条件、6 个分组字段。每个指标最多 16 个结果步骤。无效链不替换原候选。
+
+### 服务参数与上游 API 入参
+
+1. 在参数库建立业务参数，在规则链或数据加工中展开「引用参数与 API 入参」。`GET /studio`、候选的 `operators` 分别返回 `parameters` 字典和按输入数据集编号分组的 `apiInputs`。选择参数后，在链中选中待替换的值和引号，点击「插入参数引用」。在对应的 `datasource` 后插入 API 入参。
+2. 例如，订单接口的查询模板已包含 `year` 和 `filters=[{"name":"area","value":""}]`。下列链把年份和区域码交给上游，在本地按金额过滤，再对城市求和、排名和截取。`minAmount`、`topN` 不会发给订单接口。
+
+```text
+datasource("订单")
+  .input("year",param("year",2026))
+  .input("/filters/0/value",param("region"),{"华东":"E","华南":"S"})
+  .filter("金额","gte",param("minAmount"))
+  .group("城市").sum("金额").rank("desc").limit(param("topN",5))
+```
+
+3. 完整试算时传入 `params`，检查返回的 `bindings` 中的来源、方法、路径与默认状态。发布后从 `GET /api/v1/topics/{topicCode}/conclusions/parameters` 查询可用参数，从 `GET /api/v1/topics/{topicCode}/openapi.json` 获取调用契约。向 `POST /api/v1/topics/{topicCode}/conclusions` 提交 JSON。
+
+```json
+{"params":{"year":2025,"region":"华东","minAmount":"100.50","topN":3}}
+```
+
+4. 自动契约合并各章节、算子和上游加工流程使用的同一参数。手动选择时须包含所有必填引用。省略值时优先取该引用的默认值，再取发布时封存的参数库默认值。显式 `null`、错误类型、未知参数、未映射的码值或无效范围会被拒绝。有效的 `0` 和 `false` 保留原值。整数截取和窗口偏移的上下界随服务参数返回。多个位置共用时取范围交集。
+
+| 配置 | 行为 |
+|---|---|
+| `.input("year",2026)` | 设置本分支固定入参。只能填写已开放的查询位置，支持字符串、数字和布尔值。 |
+| `.input("month",param("day"),"YYYYMM")` | 对日期或时间戳使用 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY/MM/DD`、`YYYY-MM`、`YYYYMM`、`YYYY`。 |
+| `.input("cities",param("cities"))` | 清单去重排序，顶层查询键重复，嵌套 JSON 保留数组。第三个参数为 `"csv"` 时拼成一项，拒绝含逗号、换行或空值的成员。区间保留结构，仅支持原样传给上游。 |
+| `.in("城市",param("cities"))` | 清单最多 500 项。支持 `notIn`。单值还可用于 `filter`、`between`、`notBetween`、`like` 和 `notLike`。 |
+| `.scale(param("factor"))` | `coalesce`、`caseWhen`、`having` 和 `threshold` 支持相应的比较值或数值位置。 |
+| `.rank("desc").limit(param("topN",5))` | 结果截取 1 至 500，结果偏移 0 至 500，`lag` 和 `lead` 为 1 至 120 个月。明细 `limitRows` 和 `offset` 按明细上限校验。 |
+| `.use("sales_warning",1,{"threshold":param("warningAmount")})` | 在加工工作区用 `.threshold("gt",param("threshold"),"偏高")` 定义后缀，按形参名试算，通过后注册。引用时绑定全部同类型实参，默认值写在调用处。 |
+
+`.input` 必须紧跟来源或该来源的前一个 `.input`。名称为顶层键或已开放的 JSON Pointer。不能覆盖已经绑定的入参、固定过滤、分页、游标和认证配置。分支分别绑定，翻页和重试沿用该分支的参数。参数不能指定 URL、请求头、数据集、字段、表达式、算子名或版本。旧版无参数链仍沿用原有契约。
+
+### 串接和发布 Agent 自定义算子
+
+从目标指标的上一步接收精确数值 `value`，按顺序处理。默认追加到末尾。指定 `edit.at` 可在从零开始的位置插入，`{"metric":0,"remove":1}` 可移除第二步。顺序不合法的修改会被拒绝。公式 `{"op":"compute","expression":"max(0, value - 10)"}` 支持十进制数、括号、四则运算、`abs`、`min` 和 `max`。公式改变数值后清除上一步的提示和排名。月度指标可以追加 `{"op":"latest"}`。
+
+1. 在 `/rule-adjust` 的 `edit` 提交 `{"metric":0,"agent":{"code":"delta_days","name":"超过目标天数","instruction":"将输入减去 8，小于零时取零"}}`。服务端只发送算子名、设计要求、单位、月度能力和内置结果算子清单。生成结果为待核对的草稿，包含一到八步，无外部代码、外部输入或嵌套算子。
+2. 核对实际步骤，调用 `/rule-verify` 试算。草稿的试算凭证只用于登记。将同一编制输入以及 `candidateDigest`、`verifiedDigest` 提交到 `POST /rule-configurations/{code}/rule-register`。服务端核对两者关联、权限、修订和运行结果，按租户、账号、编号递增版本。
+3. 注册后返回绑定发布版本的新候选。再次试算并确认才可发布规则。其他同单位指标可通过 `edit` 提交 `{"metric":0,"use":{"code":"delta_days","version":1}}`，版本来自 `operators.catalog`。禁止在请求中内联自定义实现。
+4. 在当前有编辑权的规则上，向 `POST /rule-configurations/{code}/rule-retire` 提交同一编制输入及 `retire: {code,version}` 可停用本人目录中的版本。若同时提交候选摘要，返回刷新目录的候选。已发布规则保留批准的定义，不会自动换版。正式执行无须再调用设计 Agent。
+
+## 数据集目录和加工工作区
+
+以下路径相对于 `/api/v1/admin/records/{scope}`，使用原有管理会话及写请求 CSRF 校验。来源加载接口 `/sources/{sourceId}/datasets` 保留物理对象与字段同步语义，新建业务定义需要单独提交。
+
+| 方法和路径 | 输入与结果 |
+|---|---|
+| `GET /datasets` | 按权限列出定义、版本、上游、引用、负责人及可用状态。接口数据集的 `queryInputs` 列出可试算的业务入参路径。`previewParameters` 按业务编码列出过滤和加工参数的类型、形状与必填性。`GET /result-tables` 同时返回兼容旧单元的绑定。新选择使用带 `assetKind` 且 `current=true` 的项。 |
+| `GET /datasets/draft?parent={tableId}` | 根据已登记来源或已有修订生成名称、编码、分类、标签、业务说明和可用字段建议。只读取结构及表列注释，不读取业务记录或保存定义。过滤集继承上游的字段名称、单位和说明。接口草稿额外返回只读的 `queryInputs`，提交 `spec` 时移除此项。 |
+| `POST /datasets` | `{spec,previous?}`。基础定义 `kind=base` 以物理表、视图或接口的 `tableId` 为 `parent`。过滤定义 `kind=filtered` 以已有业务修订为 `parent`。新建时可同时省略名称和编码，服务端按保存时的目录生成业务定义并处理重名，字段采用用户确认的 `fields`。显式指定名称和编码的既有调用仍有效。指定 `previous` 为同编码最新表标识可新增修订。成功返回 201 和独立的 `table.tableId`。 |
+| `POST /datasets/preview` | 提交 `spec` 预览未保存定义，或提交 `id` 读取指定修订。数据库数据集可选 `fieldValues`，接口数据集可选 `apiInputs`。两者均可追加 `filters` 过滤返回结果，`params` 按已声明的过滤或加工参数编码覆盖本次默认值。统计匹配记录的行数、重复行和空值，最多返回 60 行。 |
+| `DELETE /datasets/{tableId}` | 检查场景历史、派生数据集和流程。还有引用返回 409。 |
+| `GET /studio` | 返回已授权的最新数据集及字段、各输入修订的 `datasetParameters`、可选算子、个人草稿、已注册版本和最近执行记录。 |
+| `POST /studio/design` | `{spec,instruction,designOperator}`。默认生成整链，`designOperator=true` 时生成可封装的结果步骤。此操作不保存、不发布。 |
+| `POST /studio/check`、`/studio/test` | `{spec,revision?,params?,mode?}`。检查返回规范化链和当前链实际使用的 `previewParameters`。试算返回 `run`、`trace` 及最多 100 行。检查 `run.error` 判断数据与首项预期，运行历史只存配置和统计。`mode=step` 的局部试算不能用于发布。 |
+| `POST /studio/save`、`/studio/publish` | `{spec,revision,proof?,params?,refreshParents?}`。新草稿修订填 0。发布须在 30 分钟内传回同一账号、定义、输入修订、授权以及参数的成功试算编号 `proof=run.id`，只可使用一次。切换到最新上游需明确指定 `refreshParents=true` 并重新核验。 |
+| `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
+
+基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`。局部参数指定 `valueSource=local`、`parameter` 编码和默认值，统一参数使用 `valueSource=shared`、`parameter` 资产标识。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
+
+试算按来源选择参数。数据库数据集的 `fieldValues` 可从当前集所有可读且可用的数据字段中选择，按字段标识精确匹配。接口数据集的 `apiInputs` 按 `queryInputs` 的路径传给上游，例如 `{"/region":"华东"}`。仅可选业务查询参数的叶子位置，不包含认证、分页和固定请求体。未填项沿用已有默认值。试算值不会写入定义。
+
+两类数据集均可按返回字段追加最多 32 个临时比较条件，例如 `filters:[{"fieldId":"amount","operator":"gt","value":"0"}]`。多个条件须同时满足。整数与布尔值使用原生类型，小数使用精确字符串，日期使用 `YYYY-MM-DD`，时间戳使用 RFC3339。先执行数据集原有的授权、过滤和加工，再按 `fieldValues` 和 `filters` 筛选全部输出，最后进行统计和采样。过滤条件尚未设置默认值时，可先用 `params` 试算，保存前仍需补齐默认值。
+
+加工定义示例
+
+```json
+{
+  "spec": {
+    "code": "city_sales",
+    "name": "城市销售额",
+    "chain": "datasource(\"sales\").filter(\"region\",\"华东\").group(\"city\").sum(\"amount\").sort(\"desc\")",
+    "precision": 2,
+    "unit": "元"
+  }
+}
+```
+
+将示例中的编码和字段替换为授权目录中的值。没有 `suffix` 时发布为加工数据集。添加 `"suffix":".compute(\"value * 2\").rank(\"desc\")"` 后只封装该后缀，输入链用于测试。自订或组合算子限 1 至 8 个内置结果步骤，以 `.use("编号",版本)` 引用。
+
+规则润色仍接收逻辑与样式草稿。计算、判断和展示通过 `logicCards`、`statements`、`styleCards`、字段及断言核对。`operatorChains` 按指标保存 `rules`、`label`、`unit`、`precision` 与 `chain`。无法明确表达时返回 `chainNote`。保存的建议不会替代正式编制和核验。
+
+### 多列运算、关联与窗口
+
+在 `spec.chain` 中串接授权算子。加工支持单独读取、过滤、输出多列，也能继续聚合成指标。规则链需要最后一个数值指标。`GET /studio` 返回的 `operators` 增加 `stage=relation` 类别，包含方法、名称、说明、参数和可插入的 `application`。已发布的自定义版本继续限定为结果步骤。
+
+```text
+datasource("销售").where("金额 IS NOT NULL").group("城市").aggregate("sum(金额) AS 总额","count(*) AS 笔数").having("笔数 >= 2").window("排序","dense_rank()","","总额 DESC").orderBy("排序 ASC","城市 ASC")
+```
+
+- `POST /studio/test` 的多列结果读取 `table.columns[]` 和 `table.rows[][]`。每列有 `id`、`name`、`type`，单元格依列序排列。十进制用字符串，空值为 JSON null。`run.count` 是总行数，试算只展示前 100 行。`spec.expected` 比较首行首列。空输出、断言未通过和步骤调试均不能发布。已发布的多列数据集按列序使用 `col1`、`col2` 等编号并保留业务别名，后续链可直接引用。
+- `select`、`derive`、`where`、`joinOn`、`having`、`qualify` 使用受限表达式。文本用单引号，含空格或与关键字同名的字段用双引号，链的外层参数按 JSON 转义。支持精确四则、余数、CASE、CAST、COALESCE、NULLIF、GREATEST、LEAST、ROUND、TRUNC、ABS、POWER、SQRT、TRIM、SUBSTR、REPLACE、CONCAT、SPLIT_PART、LIKE、日期提取、`date_add('month',1,日期)`、`datediff(结束,开始)`、`date_trunc('quarter',日期)` 和 `json_value(文本,'$.明细.0.金额')` 等。时间戳按绝对时刻排序，日历函数保留原时区。
+- 多指标使用 `.group("地区","部门").aggregate("sum(金额) FILTER (WHERE 已付) AS 已付额","count(distinct 客户) AS 客户数","percentile_cont(金额,0.9) AS P90")`。`.rollup("地区,部门","sum(金额) AS 总额")` 等多层分组直接指定键。条件聚合和窗口先起别名，后续节点按别名筛选。
+- `.join(datasource("预算").select("地区","目标"),"地区","地区","left","r_")` 按键匹配，`.joinOn(datasource("预算"),"地区 = r_地区 AND 金额 >= r_目标")` 支持复合条件。右表默认前缀为 `r_`，右侧别名冲突时用字段编号。`.with("全部").where("金额 > 0").except("全部")` 展示命名输入作用域。集合按列位置对齐。查询中任何一个输入不完整都不能用于核验。
+- `.window("近三笔均值","avg(金额)","客户","日期,订单号","ROWS BETWEEN 2 PRECEDING AND CURRENT ROW")` 追加列并保持原行序。分区和排序可留空，默认窗口包含当前并列组。`.qualify("排序 <= 3")` 过滤窗口结果。仅在需要改变交付顺序时追加 `orderBy`。`.offset(0).limitRows(20)` 在所有接口页完成后生效。
+- 上述步骤在 Go 内处理，API 无须支持 SQL。`.unionRows` 等明细集合与指标的 `.union` 分开选择。原有 `.rank` 并列后跳号，新增 `.denseRank` 连续排名。完整清单、限制及示例见[附录 C](rule-sql-compilation-refactor.md#附錄-c-唯讀-sql-功能對照與-api-驗收)。
+
+### 大规模 API 分页及完整性
+
+自动登记使用来源的 `options.pagination` 和 `options.cursorParameter`。手工登记在 `api` 下声明同名字段。页面将来源配置带入表单，保存后按登记版本读取。已登记的游标和单页配置可以继续使用。
+
+```json
+{
+  "recordsPath": "data.items",
+  "options": {
+    "resultPath": "orders",
+    "cursorParameter": "afterId",
+    "pagination": {
+      "mode": "keyset",
+      "sizeKey": "limit",
+      "size": 2000,
+      "key": "id",
+      "total": "data.total",
+      "snapshot": "data.version",
+      "strict": true
+    }
+  }
+}
+```
+
+| 模式 | 取数位置和结束条件 |
+|---|---|
+| 未提供 | 两个游标字段都留空时按单页读取，已配置的游标继续生效 |
+| `cursor` | 从 `nextCursorPath` 取字符串或数值游标，通过 `cursorParameter` 传回。末页返回 null 或空串。重复、缺失、无效类型都失败 |
+| `page` | 查询参数从 1 开始按页递增。需要每页笔数及总数 |
+| `offset` | 从 0 开始，按本次实际读取笔数递增。需要每页笔数及总数 |
+| `keyset` | 首次不传位置，之后传回最后一条的 `key` 值。需要升序唯一键、每页笔数及总数 |
+
+- `sizeKey` 和 `size` 成对提供，范围 1～50,000 笔。每次响应最多 16 MiB。大响应请减小页大小，或在上游提供分页或可授权的时间分片。总数为组织过滤前的本次查询记录数，分月单独核对，不能使用页数替代。
+- `key` 是记录中的单个字段名，数值按普通十进制比较，字符串按字典序比较。要求类型稳定且跨页严格递增。无唯一键约束时，合法的重复记录全部保留。
+- `strict=true` 要求分页提供 `total`，同时提供有固定版本语义的 `snapshot` 响应路径，或确认范围封闭且不可变的 `immutable=true` 及升序唯一键。分月读取时同一端点的快照也必须一致。版本是上游对快照的保证。该配置无法为多个独立来源生成共同时间点。
+- 数据集只会交付完整计算。分页不连续、快照或总数改变、授权所需字段缺失、类型冲突、超时、暂存或工作配额耗尽时，中止并丢弃计算。只有尚未消费的幂等 GET 页面允许按原位置重试。重新执行会从首个分片开始。
+- `GET /studio` 的算子包含 `execution`。其中 `strategy` 描述处理方式，`global`、`ordered`、`key` 和 `spill` 分别说明是否依赖完整分组或输入、顺序、键及是否需要可回读暂存。自订版本继承封存步骤的要求。实际处理仍以编译和权限校验为准。
+
+### 后台完整试算
+
+| 管理接口 | 输入及返回 |
+|---|---|
+| `POST /studio/start` | 与 `/studio/test` 相同的 `spec`、参数及修订。接受后返回 HTTP 202，包含 `job` 和 `status` |
+| `POST /studio/status` | 请求 `{"job":"任务编号"}`。返回 `status`、`pages`、`rows`、`bytes`、`peakTempBytes`、`millis`。成功时 `result` 与同步试算结构相同 |
+| `POST /studio/cancel` | 同一会话提交 `job`。等待 `cancelling` 转为 `cancelled`，已提交的成功结果不会被撤销 |
+
+状态还有 `running`、`succeeded`、`failed`。后台试算最多 30 分钟。仅发起会话可查询或取消，读取前、提交前和获取结果时复核授权及依赖。成功后使用 `result.run.id` 作为发布凭证。失败或取消没有可发布的结果。原始参数及试算样本只在当前进程短时保留，结束 5 分钟后释放。重启或失去会话后重新试算。执行记录继续按原策略保留 200 条统计，不保存明细。该任务与对外服务已有的持久化 Agent 作业相互独立。
+
+`run.stats` 包含来源行数和投影字节数、API 页数与累计响应字节数、缓冲段及加密暂存峰值。试算展示前 100 行，目录展示前 60 行，两者同时限制样本约 4 MiB，至少保留首项。指标最终交付仍限 500 个对象，多列加工发布保留定义，下游会重新读取全部授权结果。

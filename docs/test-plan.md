@@ -28,6 +28,8 @@
 | `python3 -B scripts/smoke_five_sources.py` | 核对共享 PostgreSQL、Redis、Oracle、MySQL、StarRocks。确认七个数据集可读取，同一主题的样本预览可命中缓存，正式报告独立查询 |
 | `python3 -B scripts/smoke_parameter_editor.py` | 用现有数据集验证参数编辑、搜索、绑定、按数据集筛选和依赖保护 |
 | `python3 -B scripts/smoke_rule_plans.py` | 调用现有模型，验证确认拦截、双路编制、幂等发布、版本回切与启停 |
+| `python3 -B scripts/smoke_rule_plans.py --operators` | 只用本机跨源试点的独立验收对象，追加预警分支，检查失效凭证、撤销、两个数据集共用读取、正式报告、SSE、异步重投、历史回放与回切，结束后撤销临时凭证并清理验收对象 |
+| `frontend/e2e/operator-review.spec.ts` | 在本机已发布试点核对编制、追加、试算、撤销与窄屏显示，随后退出发布窗口，保留原版本 |
 | `python3 -B scripts/smoke_rule_polish_save.py` | 调用现有模型，检查润色的 `MISS` 和 `HIT`、保存后重读、主动刷新和规则预览缓存 |
 
 后三项只清理本次创建的验收对象。共享服务 Go 集成测试使用应用的连接校验，按需传入相应 `RULEHUB_DB_*` 或 `RULEHUB_REDIS_*` 环境变量及 `RULEHUB_VERIFY_PGVECTOR=1` 或 `RULEHUB_VERIFY_REDIS=1`。PostgreSQL 测试需传入项目 `RULEHUB_DB_SCHEMA`，仅使用只读查询或会话内临时表，Redis 测试键使用 `rulehub:test:` 前缀及到期时间，测试后按键清理。
@@ -72,3 +74,78 @@
 ## 多行业场景回归
 
 首批在共享 Oracle 上运行门店及预算试点。保留历史样例构造逻辑，禁止直接执行会删除或重建对象的旧样例 SQL。制造、银行、电商、医院等待方言和跨源执行阶段迁移。
+
+
+### HTTP API 数据源回归
+
+- `scripts/check-rulehub` 覆盖基址授权、查询串编码、可控参数、字段推断、同步失败保护及编制依赖。API 数据源不走数据库聚合下推。记录路径、游标或数据集单独引用的参数资产改变后，需要重新核对试算。
+- 确认 `RULEHUB_DB_*` 指向现有共享 PostgreSQL 和项目 Schema 后，可运行 `RULEHUB_VERIFY_PGVECTOR=1 go test -count=1 ./internal/apiconnection -run '^TestSourceAPIWithSharedPostgres$'`。测试按请求游标执行只读序列查询，检查三页的鉴权、嵌套参数、重复键、字段映射、预览和完整读取，并确认第二页失败时不能完成登记。整个过程不监听 HTTP 端口，不访问外部接口，不写表。
+- 运行 `RULEHUB_E2E_BROWSER_CHANNEL=chrome RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080 npm run test:e2e --prefix frontend -- --grep 'HTTP API'`。验证完整地址粘贴、GET 和 POST 切换、JSON 正文校验、拒绝未授权基址、分页、请求预览、窄屏及凭据清理。已登记本机示例时另查 HTTP 204 与 401、保存凭据试连及不覆盖原配置的草稿试连。
+- [本机 HTTP 示例](deployment-guide.md#本机-http-api-示例)导入后，运行 `RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_VERIFY_HTTP_DEMO=1 go test -tags rulehub_testlogin ./internal/platform -run '^TestHTTPDemo'`。在共用 PostgreSQL 对照订单、门店、已完成金额、排行。运行 `python3 -B scripts/register_http_examples.py` 核对已登记的四个来源。
+
+### 算子执行核对
+
+- `TestOperatorLibraryApplications` 与 `TestOperatorChain*` 覆盖清单的四个属性、调用样式、引号转义、同名字段、分组计数、分月、跨源公式、两路提案、API 数据集授权与自定义固定版本。未授权字段、错误类型、超长链、内联实现和错误的串接顺序均须被拒绝。
+- `frontend/e2e/operator-review.spec.ts` 在已登记的跨源规则上验证清单选择、光标插入、错误保留、编辑时禁用试算、手写链试算和撤销。核对 390 像素宽度下的弹窗及字段列表。
+
+- 共享 PostgreSQL 测试增加 `./internal/engine` 包，运行 `-run '^(TestSourceAPIWithSharedPostgres|TestOperator.*)$'`。用数据库独立查询核对跨批平均、去重和计数。两个月份各三页，两份方案共六次进程内请求，月报保留十二组，预警取前五名。
+- 在现有 `mock-data` 网络使用共享连接运行 `TestSharedMeasureDialects` 和 `TestOraclePilotReadOnly`。前者对每侧九个输入逐组比较完整明细、SQL 及两个版本的公式。后者核对固定 Oracle 试点的两个期间。测试不创建数据源。
+- 旧版和新版的不可变摘要、修改授权、分月列表、资源边界、排序暂存释放和错误中断由 `scripts/check-rulehub` 覆盖。未授权的真实 HTTP 业务端点继续保持禁用。
+- `python3 -B scripts/smoke_rule_plans.py --operators --agent` 额外触发算子设计和从清单串接两次模型调用。通过独立验收编号检查草稿不可直接发布、试算后登记、按版本复用、串接与停用后的固定版本执行。结束后仅停用本次创建的算子版本，保留注册审计信息。
+
+### 数据中心整体验收
+
+对照[附录 B](rule-sql-compilation-refactor.md#附錄-b-數據中心整合改造計畫)逐项验收。以下命令面向本机已运行的 Rule Hub 和已登记的共享试点。运行前确认本机测试登录可用、试点身份匹配、前端依赖与 Chrome 已安装。模型相关用例使用已配置的 Pi 并消耗调用额度。不要用启动新数据源的方式补齐环境。
+
+```sh
+scripts/check-rulehub
+go vet ./...
+npm run typecheck --prefix frontend
+python3 -B scripts/smoke_centers.py --rules --agent
+python3 -B scripts/smoke_rule_plans.py --operators --count 3 --agent
+python3 -B scripts/smoke_rule_polish_save.py
+(
+  cd frontend
+  export RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080
+  export RULEHUB_E2E_BROWSER_CHANNEL=chrome RULEHUB_E2E_DESIGN_OPERATOR=1
+  node node_modules/@playwright/test/cli.js test centers.spec.ts operator-review.spec.ts oracle-rule-review.spec.ts \
+    scene-dataset-removal.spec.ts topic-unit-picker.spec.ts --trace off --reporter=line
+)
+```
+
+- `smoke_centers.py` 默认检查基础数据集、多层过滤、局部及统一参数、修订与删除保护、错误断言、单步凭证拒绝、发布加工结果、再次聚合、双侧公式及组合算子。加入 `--agent` 可从自然语言设计后缀。加入 `--rules` 可检查两个规则输入、四项润色成果、保存重开、独立试算、发布、服务调用及历史重播。重播前新建无关数据集，验证权限核对仍能通过。
+- `TestRuleGrantScope` 和 `TestServiceAssetGrants` 验证无关建集、旧版本、双侧依赖、已撤回的上游权限。`TestArchivedAuthorizationTracksEverySourceBinding` 验证停用来源后原授权失效。
+- Chrome 用例逐页遍历六组导航并在 1300 和 390 像素检查整页宽度。核对新建、过滤、分析单元选择、清单插入、拖动、修改后撤销试算凭证、服务契约和普通账号可见范围。其余用例覆盖单元与规则的一对一绑定、主题多选、移除数据集后的参数修复、Agent 版本复用、Oracle 和禁用外部 HTTP 端点的表单。
+- 本机写入验收使用独立编号。脚本结束时移除创建的业务对象、停用测试算子并撤销临时授权。版本、执行统计及审计记录按系统保留规则处理。
+
+### API 明细与 SQL 等价性
+
+- 核对现有共享 PostgreSQL 的连接和项目 Schema 后运行 `RULEHUB_VERIFY_PGVECTOR=1 go test -count=1 -v ./internal/apiconnection -run '^(TestOperatorRelationSQL|TestSourceAPIWithSharedPostgres)$'`。检查四页输入与 30 组 SQL 的列顺序、空值、重复次数、统计、关联、窗口及透视。另查中途失败、同源复用、超限、取消和按月完整读取。测试不启动 HTTP 服务或临时库。
+- `scripts/check-rulehub` 校验受限表达式和编译，包括三值逻辑、同名字段、授权、分月绑定、计划序列化与防篡改。`python3 -B scripts/smoke_centers.py --rules --agent` 对现有本机试点验证多列加工发布、再次聚合、子链关联、规则调整、服务调用及回放。`centers.spec.ts` 的目录建集用例在桌面和 390 像素视口核对多列表格，再切回原单指标流程。
+
+### 大规模 API 回归
+
+确认现有共享 PostgreSQL 连接、项目 Schema 与凭据后，在项目根目录执行。集成用例从既有 PostgreSQL 查询分页数据，在进程内传入连接器。无额外数据库或监听服务。
+
+```sh
+RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_LARGE_SCAN=1 go test -count=1 -timeout 30m -v ./internal/apiconnection -run '^TestOperator(LargeScan|RelationSQL|MetricPages|SnapshotScope|BrokenPages)$'
+go test -count=1 ./internal/engine ./internal/platform -run '^Test(OperatorSpillGuards|StudioTaskIsolationAndCancel|CompleteSource)'
+```
+
+- `LargeScan` 按 49,999、50,000、50,001、10 万、100 万、500 万和 1,000 万行核对扫描与求和。10 万使用宽文本，100 万使用高基数分组，两者都验证跨页关联、排序、窗口、精确分位和排名。
+- `RelationSQL` 在普通模式比较 18 行的小表、强制多段归并和独立 SQL。大规模模式对 50,001 行分 126 页读取，改变算子批次边界，逐格核对独立 SQL。
+- `MetricPages` 核对 13 个月、52,104 行的跨期、左右值、集合、发布版本组合算子和名次。`SnapshotScope` 核对样本外字段和分片快照。`BrokenPages` 确保异常页不产生可交付结果。`OperatorSpillGuards` 核对匿名文件、认证失败、预算、取消与空间回收。
+- 本地部署后复核 `/healthz`、`scripts/smoke_centers.py --rules --agent --relations`、Chrome 的 `centers.spec.ts` 和 `oracle-rule-review.spec.ts`。同步与后台结果必须逐行相等，后台凭证可发布，重复查询不重新执行。
+
+### 服务参数和算子链回归
+
+- 执行 `scripts/check-rulehub`，检查类型和默认值、固定入参、日期和码表、清单和区间、同源分支隔离、具名形参、非法位置与错误查询。用 `go test -race ./internal/platform -run '^TestOperatorParameter' -count=1` 检查并发调用。
+- 确认 `RULEHUB_DB_*` 指向既有共享 PostgreSQL 和 Rule Hub 项目 Schema 后运行下面的集成检查。测试仅在项目事务内临时写入加密查询模板，结束回滚。进程内检查正式连接器准备发出的请求，用共享库查询结果逐页应答。无监听端口、无外部请求，不注册新来源。
+
+```sh
+RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_LARGE_SCAN=1 go test -tags rulehub_integration ./internal/platform -count=1 -run '^TestOperatorParameterService$' -v
+```
+
+- 两条路径分别覆盖直接绑定和目录基础、过滤数据集。检查 JSON 解码、版本和章节、统一查询和必填约束、参数映射、每页取数、第二页暂时失败重试、同源两年份独立扫描、相同分支复用、聚合、自关联、阈值与结果行数。独立 SQL 校核交付表。错误参数不能触发任何读取。
+- 部署到当前本机实例后运行 `python3 -B scripts/smoke_centers.py --rules --agent --relations`。这会使用既有试点、调用配置的 Agent、发布临时业务对象并在验收后清理。检查试算凭证、异步任务、修改默认值后的历史版本、自定义算子参数、参数契约、OpenAPI、错误请求、SSE、幂等提交及历史回放。与浏览器验收分开运行。
+- `frontend/e2e/centers.spec.ts` 在真实编辑器选择参数并在光标处插入引用，输入取首项的参数后只应显示一行。试算明细应列出编码、使用步骤和取值来源，不显示实参值。

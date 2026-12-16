@@ -2,7 +2,7 @@
 
 ## 当前本机部署边界
 
-Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。开发机的 HTTP API 连接器可见，`RULEHUB_HTTP_API_BASES` 保持空白，后端在保存、测试和取数前均拒绝未授权基址。只有经明确授权才可加入完整基址，多个基址以逗号分隔，不含查询串或凭据。未部署 HTTP 模拟服务。
+Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。HTTP API 连接器默认可见。后端在验证、保存、测试和取数前检查 `RULEHUB_HTTP_API_BASES`。仅可加入明确授权的完整基址，多个基址以逗号分隔，不含查询串或凭据。
 
 MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB_MYSQL_CERT_SHA256` 供 Go 核对，外部证书更换后同步更新指纹并重新部署应用。StarRocks 在本机专用容器网络中使用既有 MySQL 协议端口。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
 
@@ -124,3 +124,24 @@ python3 scripts/check_freshness.py freshness.json
 - `watermarkPath` 从取回的结论根对象（`{"title","sections"}`）开始，支持 JSON Pointer 转义、数组下标与 `*`，水位须为带 `Z` 或明确 UTC 偏移的 RFC 3339 时间戳。
 - `timeoutSeconds`（可选，1–3600，默认 600）限制提交、轮询与取回的总时长；单次 HTTP 请求另有 20 秒超时。
 - 退出码：`0` 新鲜、`1` 过期、`2` 未知（缺失/非法/未来时间）、`3` 查询失败（鉴权失败 `http_error`、任务失败 `job_failed`、响应结构不符 `unexpected_response`、超时 `timeout`、响应超过 1 MiB `response_too_large`）、`4` 配置或凭据无效。离线回归运行 `python3 -m unittest scripts/test_check_freshness.py`。
+
+## 本机 HTTP API 示例
+
+四个示例使用当前 Rule Hub 的本机测试登录构建、现有应用端口及共享 PostgreSQL 17。正式构建不开放示例路由。每个地址单独授权，保留其他已批准项目，不放行整个回环服务。项目 `.env` 中这四项的配置如下。
+
+```dotenv
+RULEHUB_HTTP_API_BASES=http://127.0.0.1:8080/api/v1/local-demo/stores,http://127.0.0.1:8080/api/v1/local-demo/orders,http://127.0.0.1:8080/api/v1/local-demo/store-sales,http://127.0.0.1:8080/api/v1/local-demo/product-ranking
+```
+
+仅在已获授权的本机示例环境执行下列命令。先确认 SBHui 已挂载、`mock-pgvector` 与 `mock-redis` 健康，现有项目使用 `mock_data` 的 `rulehub` Schema。脚本会检查实例身份，种子表只补缺失的主键。应用启动不自动导入或登记示例。
+
+```sh
+podman image ls
+~/.config/local-mock-db/sql pgvector < scripts/seed_http_examples.sql
+scripts/rulehub-compose build rulehub
+scripts/rulehub-compose up -d --no-deps --no-build --wait rulehub
+curl -fsS http://127.0.0.1:18080/healthz
+python3 -B scripts/register_http_examples.py --apply
+```
+
+脚本使用本机管理员会话创建缺失连接，不覆盖已有连接。商品排行使用随机生成的独立密钥，原文由连接凭据加密保管，校验摘要写入 `rulehub_local_settings` 的 `http_demo_ranking_sha256`。去掉 `--apply` 可复查已保存连接、字段及各页总行数。[接口契约](api-contract.md#本机-http-api-示例)

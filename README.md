@@ -4,10 +4,15 @@
 
 ## 规则编制与主题执行
 
+- 数据中心的完整改造计划和验收清单见[附录 B](docs/rule-sql-compilation-refactor.md#附錄-b-數據中心整合改造計畫)。加载来源后，从「数据集目录」新建基础数据集或过滤数据集。需要分组、计算或排名时，用「数据加工」试算并发布加工结果。
+- [附录 C 的 SQL 功能对照与 API 验收](docs/rule-sql-compilation-refactor.md#附錄-c-唯讀-sql-功能對照與-api-驗收)列出 74 个内置方法的覆盖范围和边界。使用[多列运算、关联与窗口](docs/api-contract.md#多列运算关联与窗口)处理跨页数据，可在「可视化编排」试算并发布。
+- [附录 D 的大规模取数和执行计划](docs/rule-sql-compilation-refactor.md#附錄-d-大型-api-分頁與流式計算改造計畫)说明分页、完整性和资源限制。大查询可在「数据加工」选择「后台试算」，查看进度并取消。实际配置见[分页契约](docs/api-contract.md#大规模-api-分页及完整性)。
+- [附录 E 的服务参数和上游 API 传参](docs/rule-sql-compilation-refactor.md#附錄-e-服務參數算子鏈與上游-api)新增 `.input`，当前共 75 个内置方法。在数据源后使用 `.input("year",param("year",2026))` 传给上游，在排序后使用 `.limit(param("topN",5))` 控制返回项数。[参数配置与调用示例](docs/api-contract.md#服务参数与上游-api-入参)
 - [改造计划和本机验证记录](docs/rule-sql-compilation-refactor.md)覆盖配置、试算、发布、对外调用和版本回切。
 - 业务人员在发布前先核对公式、范围和例外，再核对实际授权数据的试算结果。两路独立提案不可互看。Go 负责生成只读语句、核验覆盖和计算结果，服务器只冻结通过验证的版本。
+- 在通用方案中点「编辑算子链」，可直接输入 `datasource("销售").filter("field","華東").group("城市").sum("金额")`。将示例名称换成已授权的字段。算子清单列出名称、功能、参数和调用样式，也可填入要求让 Agent 选择并串接。自定义算子试算通过后可以注册，引用时固定版本。[整条链的写法](docs/api-contract.md#配置整条算子链)
 - 直接组装与固定模板无需运行时模型。智慧综合最多一次，深度分析用两路独立筛选，重要分歧才允许一次复核。所有版本共用结论接口，原有历史版本保留。
-- HTTP API 连接器可在「新增数据源」选择。当前未授权外部端点，连接测试、保存和取数均受后端限制。现有业务数据库为共用 Oracle、MySQL、StarRocks。
+- 在「新增数据源」选择 HTTP API 和请求方式 GET 或 POST。先用「验证 Base URL」检查基址是否可达，再用「测试连接」验证鉴权、查询参数、POST 请求体和记录路径。可在数据源列表搜索「HTTP 示例」查看四种已配置的本机接口。[本机示例](docs/api-contract.md#本机-http-api-示例) · [接口配置与同步](docs/api-contract.md#数据源连接配置)
 
 ## 用 Podman Compose 启动
 
@@ -27,10 +32,10 @@ curl -fsS http://127.0.0.1:18080/healthz
 
 ## 配置、发布与 Agent 接入
 
-1. 在资产管理中登记共用 Oracle、MySQL 或 StarRocks 连接，选择授权数据集，定义分析单元及参数。
-2. 在规则配置中设置全局、专属及排除规则。保存后选择「发布版本」和「编制计算方案」，核对计算方式后试算，确认结果再发布。调整草稿、授权或来源后重新核对。
-3. 在分析主题中组合已发布规则，选择模式和预算，核对章节版本及输出。纯分析单元在新模式下仅按授权范围统计记录数。已编制预览固定使用发布版本。需要业务指标时选择对应的规则配置。
-4. **外部调用与 SDK**：平台管理员在「API Key」按已发布分析主题签发**长期有效**的换票凭据（`username` + `password`，支持随时在线编辑名称与增删授权主题而无需重置密码，获授主题即自动放行关联底层数据集；也支持随时重置密码或撤销）。外部业务方先调用 `POST /api/v1/auth/token` 换取短时票据（`accessToken: "rht_..."`，默认 3600 秒有效），携带 `Authorization: Bearer <accessToken>` 发现授权主题、读取结论 OpenAPI 契约、调用 `POST /api/v1/topics/{topicCode}/conclusions` 通过 **SSE（`text/event-stream`）** 仅接收纯净结论事件，或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回纯净结论（`{"title","sections"}`）。Python SDK 和只读 MCP stdio 适配器位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
+1. 在「数据源管理」检查共享连接并加载表或视图。在「数据集目录」建立业务字段、筛选条件和修订。分析单元按修订选用数据集。
+2. 在规则配置中设置全局、专属及排除规则。保存后可生成润色，查看计算规则、判断规则、展示规则及算子链。选择「发布版本」和「编制计算方案」，核对计算方式后试算，确认结果再发布。调整草稿、授权或来源后重新核对。
+3. 在分析主题中添加一个或多个分析单元，选择模式和预算，核对章节版本及输出。只有当前版本已绑定并发布规则配置的单元可供添加。每个单元至多绑定一个规则配置，预览与发布会自动应用该规则。旧主题已保存的无规则单元仍按授权范围统计记录数。
+4. **外部调用与 SDK**：平台管理员在「数据服务 → 服务授权」按已发布分析主题签发**长期有效**的换票凭据（`username` + `password`，支持随时在线编辑名称与增删授权主题而无需重置密码，获授主题即自动放行关联底层数据集；也支持随时重置密码或撤销）。外部业务方先调用 `POST /api/v1/auth/token` 换取短时票据（`accessToken: "rht_..."`，默认 3600 秒有效），携带 `Authorization: Bearer <accessToken>` 发现授权主题、读取结论 OpenAPI 契约、调用 `POST /api/v1/topics/{topicCode}/conclusions` 通过 **SSE（`text/event-stream`）** 仅接收纯净结论事件，或通过 `Prefer: respond-async` 异步提交长任务并按 `executionId` 取回纯净结论（`{"title","sections"}`）。Python SDK 和只读 MCP stdio 适配器位于 [sdk](sdk)。[调用契约](docs/api-contract.md)
 
 ## 项目文档
 
