@@ -568,3 +568,32 @@ func TestDivideByOnlyForSummedTotals(t *testing.T) {
 		}
 	}
 }
+
+// TestDeclareAssertionsScopesToTheDatasetHoldingItsFields checks that an
+// assertion without datasetId, on a rule over two datasets, is scoped to the
+// one dataset holding its fields instead of being refused, and that it is
+// refused when no dataset holds them.
+func TestDeclareAssertionsScopesToTheDatasetHoldingItsFields(t *testing.T) {
+	card := engine.RuleCard{Title: "金额与目标", Instruction: "工单金额对照区域目标", SourceRuleIDs: []string{"r1"}}
+	job := verificationJob(card)
+	job.inputs = append(job.inputs, conclusionDatasetInput{ID: "d2", Dataset: "targets", Section: "s1", Unit: "工单分析", Name: "区域目标",
+		Columns: []engine.Column{{Field: "region", Label: "区域", Type: "string"}, {Field: "goal", Label: "目标值", Type: "decimal"}},
+		Rows:    []body{{"region": "华东", "goal": json.Number("300")}}})
+	job.ids["targets"] = "d2"
+	h := newRuleConfigMCPHandler(job)
+	ctx := context.Background()
+	res := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount"}]}`))
+	if res.IsError {
+		t.Fatalf("assertion over d1's field must be scoped to d1, got %+v", res.StructuredContent)
+	}
+	if scoped, _ := res.StructuredContent.(body)["scoped"].([]string); len(scoped) != 1 || !strings.Contains(scoped[0], "d1") {
+		t.Fatalf("the scoping must be reported: %+v", res.StructuredContent)
+	}
+	if got := h.declared["L1"][0].DatasetID; got != "d1" {
+		t.Fatalf("assertion scoped to %q, want d1", got)
+	}
+	h = newRuleConfigMCPHandler(job)
+	if res := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"x","resultField":"x","sourceField":"nope"}]}`)); !res.IsError {
+		t.Fatal("an assertion no dataset can check must be refused")
+	}
+}

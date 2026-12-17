@@ -95,6 +95,10 @@ type ruleConfigShared struct {
 	computedLabels map[string]string
 	// recompute is the independent recompute gate's cache and counters.
 	recompute *recomputeState
+	// columnTotals caches the ledger entries for the whole-column totals of
+	// each source (d…) and processed (p…) dataset; both are immutable once
+	// built, so each is summed once per execution.
+	columnTotals map[string][]ledgerEntry
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -245,7 +249,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "compute",
-			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
+			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -1008,6 +1012,7 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	}
 	h.mu.Unlock()
 	accepted := make([]engine.RuleAssertion, 0, len(args.Assertions))
+	var scoped []string
 	for i, a := range args.Assertions {
 		a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
 		a.Metric = strings.ToLower(strings.TrimSpace(a.Metric))
@@ -1022,16 +1027,31 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 			}
 			targets = []string{a.DatasetID}
 		}
+		// Each target must hold the assertion's fields. An assertion left
+		// without datasetId on a rule over several datasets is scoped to the
+		// one dataset holding its fields: it could not be checked on the
+		// others anyway, and the agent need not resend the call.
+		var fits []string
+		var firstErr string
 		for _, ds := range targets {
 			in, _ := h.resolveDataset(ds)
-			if _, err := compileAssertionConditions(in, a.Conditions); err != nil {
-				return mcpToolError(body{"error": fmt.Sprintf("assertion %d on %s: %s", i+1, ds, err.Error())})
-			}
-			if a.Kind == engine.AssertionTotal && a.Metric != "count" {
-				if _, ok := resolveDatasetColumn(in.Columns, firstRow(in.Rows), a.SourceField); !ok {
-					return mcpToolError(body{"error": fmt.Sprintf("assertion %d on %s: unknown sourceField %q", i+1, ds, a.SourceField)})
+			if msg := assertionFieldProblem(in, a); msg != "" {
+				if firstErr == "" {
+					firstErr = fmt.Sprintf("assertion %d on %s: %s", i+1, ds, msg)
 				}
+				continue
 			}
+			fits = append(fits, ds)
+		}
+		switch {
+		case len(fits) == len(targets):
+		case len(fits) == 0:
+			return mcpToolError(body{"error": firstErr})
+		case len(fits) == 1:
+			a.DatasetID = fits[0]
+			scoped = append(scoped, fmt.Sprintf("x%d 只适用于 %s（其余数据集没有它引用的字段）", i+1, fits[0]))
+		default:
+			return mcpToolError(body{"error": fmt.Sprintf("%s；该断言的字段只在 %s 中，请按数据集拆成多条断言并分别设置 datasetId", firstErr, strings.Join(fits, "、"))})
 		}
 		a.ID = "x" + strconv.Itoa(i+1)
 		accepted = append(accepted, a)
@@ -1072,7 +1092,26 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	}
 	h.declared[ruleRef] = accepted
 	h.mu.Unlock()
-	return mcpToolOK(body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，加工完成后 verify_processing 与结论提交都会按这些断言核对。"})
+	out := body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，加工完成后 verify_processing 与结论提交都会按这些断言核对。"}
+	if len(scoped) > 0 {
+		out["scoped"] = scoped
+	}
+	return mcpToolOK(out)
+}
+
+// assertionFieldProblem says why an assertion cannot be checked on a
+// dataset (a condition or the summed field it names is missing there), or
+// returns "" when it can.
+func assertionFieldProblem(in conclusionDatasetInput, a engine.RuleAssertion) string {
+	if _, err := compileAssertionConditions(in, a.Conditions); err != nil {
+		return err.Error()
+	}
+	if a.Kind == engine.AssertionTotal && a.Metric != "count" {
+		if _, ok := resolveDatasetColumn(in.Columns, firstRow(in.Rows), a.SourceField); !ok {
+			return fmt.Sprintf("unknown sourceField %q", a.SourceField)
+		}
+	}
+	return ""
 }
 
 // recordQuery adds a query_dataset result to the number ledger: its counts
@@ -1099,11 +1138,33 @@ func (h *ruleConfigMCPHandler) recordQuery(ds conclusionDatasetInput, res body) 
 	h.mu.Unlock()
 }
 
+// cachedColumnTotals returns the whole-column total entries of one dataset,
+// summing it on first use. The sum runs outside the lock; two stages racing
+// on the same dataset compute the same entries, so either may be kept.
+func (h *ruleConfigMCPHandler) cachedColumnTotals(id string, columns []engine.Column, rows []body, kind, prefix string) []ledgerEntry {
+	h.mu.Lock()
+	cached, ok := h.columnTotals[id]
+	h.mu.Unlock()
+	if ok {
+		return cached
+	}
+	l := &numberLedger{}
+	l.addColumnTotals(rows, columns, kind, prefix)
+	h.mu.Lock()
+	if h.columnTotals == nil {
+		h.columnTotals = map[string][]ledgerEntry{}
+	}
+	h.columnTotals[id] = l.entries
+	h.mu.Unlock()
+	return l.entries
+}
+
 // numberLedger assembles every number this execution may cite: thresholds in
 // the design and rules, dataset row counts and the sample rows the context
 // showed, the cells and row counts of active processed datasets, query
-// results and compute results. Raw rows the agent never saw are left out, so
-// a figure cannot be "traced" to an unrelated cell by coincidence.
+// results, compute results, and the whole-column totals of the source and
+// processed datasets. Raw rows the agent never saw are left out, so a figure
+// cannot be "traced" to an unrelated cell by coincidence.
 func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 	l := &numberLedger{}
 	l.addText(h.job.design, ledgerRule, "设计思路")
@@ -1122,6 +1183,10 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			labels[c.Field] = c.Label
 		}
 		l.addRows(in.Rows[:min(len(in.Rows), mcpContextSampleRowLimit)], labels, ledgerContext, fmt.Sprintf("%s「%s」样例", in.ID, in.Name))
+		// A partial input is truncated: its column sums are not totals.
+		if !in.Partial {
+			l.entries = append(l.entries, h.cachedColumnTotals(in.ID, in.Columns, in.Rows, ledgerContext, fmt.Sprintf("%s「%s」", in.ID, in.Name))...)
+		}
 	}
 	h.mu.Lock()
 	processed := slices.Clone(h.processed)
@@ -1142,6 +1207,7 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			labels[c.Field] = c.Label
 		}
 		l.addRows(p.Rows, labels, ledgerProcessed, prefix)
+		l.entries = append(l.entries, h.cachedColumnTotals(p.ID, p.Columns, p.Rows, ledgerProcessed, prefix)...)
 	}
 	l.entries = append(l.entries, recorded...)
 	return l
@@ -1184,6 +1250,10 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	if msg := h.computeQuota(len(args.Items)); msg != "" {
 		return mcpToolError(body{"error": msg})
 	}
+	if problems := computeLiteralProblems(args.Items, values, next, h.job.params, ledger); len(problems) > 0 {
+		return mcpToolError(body{"error": strings.Join(problems, "\n") +
+			"\n以上数字不在本次加工结果集、查询结果、列合计或计算结果中；请从这些结果原样取数（合计可直接引用加工结果集或源数据的列合计，分组合计用 query_dataset 的 metrics 求出），或以 {c1} 引用之前的计算结果。本次调用未保存任何结果，修正后整批重新提交"})
+	}
 	results := make([]body, 0, len(args.Items))
 	added := map[string]*big.Rat{}
 	var entries []ledgerEntry
@@ -1202,16 +1272,6 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		})
 		if err != nil {
 			return mcpToolError(body{"error": fmt.Sprintf("item %d: %s (reference earlier results as {c1})", i+1, err.Error())})
-		}
-		var literals []mcpExprNumber
-		exprLiterals(node, &literals)
-		for _, lit := range literals {
-			if computeLiteralAllowed(lit.value) {
-				continue
-			}
-			if _, ok := ledger.match(literalNumber(lit)); !ok {
-				return mcpToolError(body{"error": fmt.Sprintf("item %d: %s 不在本次加工结果集、查询结果或计算结果中；请从这些结果原样取数，或以 {c1} 引用之前的计算结果", i+1, lit.text)})
-			}
 		}
 		v, ok := node.eval(values)
 		if !ok {
@@ -1241,6 +1301,48 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	}
 	h.recorded = append(h.recorded, entries...)
 	return mcpToolOK(body{"results": results, "hint": "结论中可按展示精度四舍五入使用这些结果；后续计算以 {c1} 形式引用。"})
+}
+
+// computeLiteralProblems checks the literals of every item before anything is
+// evaluated, so one error names all of them and a single retry can fix the
+// call. Items may reference the results of earlier items in the same call
+// ({c(next+1)} …), which are not computed yet: the resolver accepts those ids.
+// An item that does not compile is left to the evaluation pass, which
+// reports it with its own message.
+func computeLiteralProblems(items []mcpComputeItem, values body, next int, params []unitParameter, ledger *numberLedger) []string {
+	var problems []string
+	for i, item := range items {
+		expr, err := substituteParamExpr(item.Expr, params)
+		if err != nil {
+			continue
+		}
+		node, _, err := compileMCPExpr(expr, func(name string) (string, bool) {
+			if _, ok := values[name]; ok {
+				return name, true
+			}
+			n, err := strconv.Atoi(strings.TrimPrefix(name, "c"))
+			return name, strings.HasPrefix(name, "c") && err == nil && n > next && n <= next+i
+		})
+		if err != nil {
+			continue
+		}
+		var literals []mcpExprNumber
+		exprLiterals(node, &literals)
+		for _, lit := range literals {
+			if computeLiteralAllowed(lit.value) {
+				continue
+			}
+			if _, ok := ledger.match(literalNumber(lit)); ok {
+				continue
+			}
+			msg := fmt.Sprintf("item %d「%s」: %s", i+1, clipBytes(strings.TrimSpace(item.Label), 80), lit.text)
+			if hint := ledger.unitHint(lit.value); hint != "" {
+				msg += "；" + hint
+			}
+			problems = append(problems, msg)
+		}
+	}
+	return problems
 }
 
 func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResult {

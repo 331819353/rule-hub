@@ -6,6 +6,8 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+
+	"rulehub/internal/engine"
 )
 
 // numberTexts returns the written form of every quantity extracted from text.
@@ -197,9 +199,10 @@ func TestQueryResultsAndSupersededDatasetsInLedger(t *testing.T) {
 	if e, ok := find("200"); !ok || !strings.Contains(e.label, "p1") {
 		t.Fatalf("processed cell 200 should be in the ledger, got %+v", e)
 	}
-	// Once replaced, the wrong result is no longer a source.
+	// Once replaced, the wrong result is no longer a source. (200 is also the
+	// total of the new p2「金额合计」column, so only p1 must be gone.)
 	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p1", Steps: correctSteps()})
-	if e, ok := find("200"); ok {
+	if e, ok := find("200"); ok && strings.Contains(e.label, "p1") {
 		t.Fatalf("superseded p1 must leave the ledger, still found %+v", e)
 	}
 	raw, _ := json.Marshal(mcpQueryDatasetArgs{Dataset: "d1", Metrics: []mcpDatasetMetric{{Alias: "目标合计", Op: "sum", Field: "target"}}})
@@ -221,5 +224,81 @@ func TestNumberCheckConfiguration(t *testing.T) {
 	}
 	if err := s.ConfigureNumberCheck("strict"); err == nil {
 		t.Fatal("unknown mode must be rejected")
+	}
+}
+
+// TestComputeAcceptsColumnTotals checks that whole-column totals of source and
+// processed datasets are valid operands, while sums of rates and text-typed
+// numbers are not recorded.
+func TestComputeAcceptsColumnTotals(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	// 290 is the total of d1 金额, 300 of d1 目标, 200 of p1 金额合计.
+	res := h.call(context.Background(), "compute", json.RawMessage(`{"items":[{"label":"源金额合计","expr":"290"},{"label":"目标完成率","expr":"pct(290, 300)"},{"label":"已结案占比","expr":"pct(200, 290)"}]}`))
+	if res.IsError {
+		t.Fatalf("column totals must be valid operands: %+v", res.StructuredContent)
+	}
+
+	l := &numberLedger{}
+	l.addColumnTotals([]body{{"rate": "10", "period": "202610", "qty": "3"}, {"rate": "20", "period": "202611", "qty": "4"}},
+		[]engine.Column{{Field: "rate", Label: "完成率", Type: "decimal"}, {Field: "period", Label: "期间", Type: "string"}, {Field: "qty", Label: "数量", Type: "integer"}},
+		ledgerProcessed, "p1")
+	if len(l.entries) != 1 || l.entries[0].abs != 7 || !strings.Contains(l.entries[0].label, "数量") {
+		t.Fatalf("only the additive numeric column may be totalled: %+v", l.entries)
+	}
+}
+
+// TestComputeReportsEveryUnknownLiteral checks that one refusal names every
+// unknown number of the call, hints at a unit conversion when the number is
+// a ledger value scaled by a power of ten, and records nothing.
+func TestComputeReportsEveryUnknownLiteral(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	res := h.call(context.Background(), "compute", json.RawMessage(`{"items":[{"label":"甲","expr":"pct(150, 333)"},{"label":"乙","expr":"{c1} + 444"},{"label":"万元","expr":"0.029 * 2"}]}`))
+	if !res.IsError {
+		t.Fatal("unknown literals must be refused")
+	}
+	msg := res.StructuredContent.(body)["error"].(string)
+	for _, want := range []string{"333", "444", "0.029", "290 / 10000"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error must mention %q: %s", want, msg)
+		}
+	}
+	if len(h.computed) != 0 {
+		t.Fatalf("refused call must not record results, have %d", len(h.computed))
+	}
+}
+
+// TestNumberCheckReadsTableHeaders checks that integers in a rank column are
+// not reconciled, and that a bare cell takes the unit its column header
+// states, while a header without a unit leaves the cell as written.
+func TestNumberCheckReadsTableHeaders(t *testing.T) {
+	ledger := &numberLedger{}
+	ledger.add(big.NewRat(18130000, 1), ledgerProcessed, "p1 销售额元")
+	table := func(columns ...string) *topicConclusionReport {
+		return &topicConclusionReport{Title: "品类", Sections: []topicConclusionBlock{{Heading: "品类销售", Layout: "table",
+			Columns: columns, Rows: [][]string{{"11", "生鲜", "1813.00"}, {"12", "食品", "1813.00"}}}}}
+	}
+	check := checkConclusionNumbers(table("排名", "品类", "销售额（万元）"), ledger, numberCheckEnforce)
+	if check.Total != 2 || check.Matched != 2 {
+		t.Fatalf("rank cells skipped and 万元 cells traced: total=%d matched=%d unmatched=%+v", check.Total, check.Matched, check.Unmatched)
+	}
+	check = checkConclusionNumbers(table("门店数", "品类", "销售额"), ledger, numberCheckEnforce)
+	if check.Matched != 0 || len(check.Unmatched) != 4 {
+		t.Fatalf("without rank header or unit, cells are checked as written: matched=%d unmatched=%+v", check.Matched, check.Unmatched)
+	}
+	for header, want := range map[string]float64{"销售额（万元）": 1e4, "客流 (万人次)": 1e4, "营收亿元": 1e8, "目标完成率": 1, "万元以上门店数": 1} {
+		if got := headerUnitScale(header); got != want {
+			t.Errorf("headerUnitScale(%q) = %v, want %v", header, got, want)
+		}
+	}
+}
+
+// TestOrdinalsWithSpacesAreNotQuantities checks that 第/前/后 mark a rank even
+// when a space separates them from the number.
+func TestOrdinalsWithSpacesAreNotQuantities(t *testing.T) {
+	got := numberTexts("两家门店坪效分列第 5 与第 13 位，前 12 名中有 31 家达标")
+	if len(got) != 1 || got[0] != "31" {
+		t.Fatalf("only the count 31 is a quantity, got %v", got)
 	}
 }

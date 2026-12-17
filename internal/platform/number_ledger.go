@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"rulehub/internal/engine"
 )
 
 // Number check modes (RULEHUB_NUMBER_CHECK). off skips reconciliation; audit
@@ -105,6 +107,90 @@ func (l *numberLedger) addRows(rows []body, labels map[string]string, kind, pref
 			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
 		}
 	}
+}
+
+// nonAdditiveWords mark columns whose sum means nothing (rates, shares,
+// averages, ranks, codes); their totals are not recorded, so a coincidental
+// match cannot vouch for a wrong number.
+var nonAdditiveWords = []string{"率", "占比", "比重", "比例", "比值", "平均", "均值", "均价", "单价", "人均", "店均", "名次", "排名", "序号",
+	"编码", "代码", "编号", "%", "指数", "得分", "分数", "rate", "ratio", "pct", "percent", "avg", "mean", "rank", "code", "_id"}
+
+// additiveColumn reports whether a column's values may be added up: not
+// typed as text or time, and not named like a rate, average, rank or code.
+func additiveColumn(field string, col engine.Column) bool {
+	switch strings.ToLower(col.Type) {
+	case "string", "text", "date", "datetime", "timestamp", "time", "boolean", "bool":
+		return false
+	}
+	name := strings.ToLower(field + " " + col.Label)
+	for _, w := range nonAdditiveWords {
+		if strings.Contains(name, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// addColumnTotals records the total of every additive numeric column of rows,
+// labelled 「prefix列「X」合计」. A column with fewer than two numbers adds
+// nothing beyond its cell, and one holding any non-numeric value (codes,
+// periods written as text) is skipped. Columns are summed exactly.
+func (l *numberLedger) addColumnTotals(rows []body, columns []engine.Column, kind, prefix string) {
+	for _, col := range columns {
+		if col.Field == "_src" || col.Field == "_row" || !additiveColumn(col.Field, col) {
+			continue
+		}
+		total, count, numeric := new(big.Rat), 0, true
+		for _, row := range rows {
+			v, present := row[col.Field]
+			if !present || isMCPNull(v) {
+				continue
+			}
+			if _, isBool := v.(bool); isBool {
+				numeric = false
+				break
+			}
+			r, ok := parseMCPRat(v)
+			if !ok {
+				numeric = false
+				break
+			}
+			total.Add(total, r)
+			count++
+		}
+		if !numeric || count < 2 {
+			continue
+		}
+		name := col.Field
+		if col.Label != "" {
+			name = col.Label
+		}
+		l.add(total, kind, fmt.Sprintf("%s列「%s」合计", prefix, name))
+	}
+}
+
+// unitHint names a ledger value the literal equals after a power-of-ten unit
+// conversion (元↔万元, 个↔千), so a compute error can show the expression to
+// write instead; "" when there is none.
+func (l *numberLedger) unitHint(v *big.Rat) string {
+	f, _ := new(big.Rat).Abs(v).Float64()
+	if f == 0 || math.IsInf(f, 0) || math.IsNaN(f) {
+		return ""
+	}
+	for _, k := range []int{4, 8, 3, 2, 6} {
+		scale := math.Pow10(k)
+		for _, candidate := range []struct {
+			value float64
+			op    string
+		}{{f * scale, "/"}, {f / scale, "*"}} {
+			tol := candidate.value * 1e-9
+			if e, ok := l.find(candidate.value-tol, candidate.value+tol); ok {
+				return fmt.Sprintf("账中有 %s（%s），如需换算单位请写 %s %s %s",
+					strconv.FormatFloat(candidate.value, 'f', -1, 64), e.label, strconv.FormatFloat(candidate.value, 'f', -1, 64), candidate.op, strconv.FormatFloat(scale, 'f', -1, 64))
+			}
+		}
+	}
+	return ""
 }
 
 // addText records the numbers written in design or rule text (thresholds
@@ -285,7 +371,12 @@ func extractNumbersWith(text string, skipSmall, keepLabelled bool) []displayedNu
 		if (prev == '-' || prev == '/' || prev == ':') && start >= 2 && unicode.IsDigit(runes[start-2]) {
 			continue
 		}
-		if !keepLabelled && slices.Contains(numberNonQuantityPrefixes, prev) {
+		// 第 13、前 5: the ordinal word may be followed by a space.
+		lead := start - 1
+		for lead >= 0 && unicode.IsSpace(runes[lead]) {
+			lead--
+		}
+		if !keepLabelled && lead >= 0 && slices.Contains(numberNonQuantityPrefixes, runes[lead]) {
 			continue
 		}
 		rest := strings.TrimLeft(string(runes[end:]), "  ")
@@ -373,7 +464,21 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 	for _, pt := range conclusionTexts(report) {
 		path, text := pt[0], pt[1]
 		runes := []rune(text)
+		header, isCell := cellColumnHeader(report, path)
 		for _, n := range extractNumbers(text, true) {
+			if isCell {
+				// A rank or sequence column numbers rows; it cites nothing.
+				if rankColumn(header) && n.decimals == 0 && !n.percent && n.scale == 1 {
+					continue
+				}
+				// A bare cell takes the unit its column header states: 1813.00
+				// under 「销售额（万元）」 stands for 18,130,000.
+				if n.scale == 1 && !n.percent {
+					if scale := headerUnitScale(header); scale > 1 {
+						n.scale = scale
+					}
+				}
+			}
 			check.Total++
 			finding := numberFinding{Path: path, Text: n.text, Context: numberContext(runes, n.start, n.end)}
 			if e, ok := ledger.match(n); ok {
@@ -393,6 +498,42 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 		check.Status = numberCheckUnmatched
 	}
 	return check
+}
+
+// cellColumnHeader returns the column header of a table cell path
+// (/sections/i/rows/r/c); false for any other path.
+func cellColumnHeader(report *topicConclusionReport, path string) (string, bool) {
+	var i, r, c int
+	if n, err := fmt.Sscanf(path, "/sections/%d/rows/%d/%d", &i, &r, &c); err != nil || n != 3 {
+		return "", false
+	}
+	if i < 0 || i >= len(report.Sections) || c < 0 || c >= len(report.Sections[i].Columns) {
+		return "", true
+	}
+	return stripConclusionInlineHTML(report.Sections[i].Columns[c]), true
+}
+
+// rankColumnPattern matches headers of columns that number rows.
+var rankColumnPattern = regexp.MustCompile(`(?i)^\s*(排名|名次|排序|序号|编号|行号|no\.?|#|rank)\s*$`)
+
+// rankColumn reports whether a header names a rank or sequence column.
+func rankColumn(header string) bool { return rankColumnPattern.MatchString(header) }
+
+// headerUnitPattern finds the magnitude unit a header states at its end,
+// bracketed or not: 「销售额（万元）」「客流 (万人次)」「营收亿元」.
+var headerUnitPattern = regexp.MustCompile(`(万亿|千万|百万|亿|万|千)\s*(元|人次|人|件|个|台|户|笔|吨|次|辆|套|单)?\s*[)）]?\s*$`)
+
+// headerUnitScales maps the units headerUnitPattern finds to multipliers.
+var headerUnitScales = map[string]float64{"万亿": 1e12, "千万": 1e7, "百万": 1e6, "亿": 1e8, "万": 1e4, "千": 1e3}
+
+// headerUnitScale returns the multiplier of the unit a column header states,
+// or 1 when it states none.
+func headerUnitScale(header string) float64 {
+	m := headerUnitPattern.FindStringSubmatch(header)
+	if m == nil {
+		return 1
+	}
+	return headerUnitScales[m[1]]
 }
 
 // numberContext is the text around a number, for locating it in feedback.
