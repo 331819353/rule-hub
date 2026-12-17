@@ -19,7 +19,7 @@ import (
 // still applies. Any other content, and any config it cannot read, is
 // returned unchanged for the normal validation to judge.
 func dropStaleRuleOptimization(kind string, raw json.RawMessage) json.RawMessage {
-	if kind != "scenes" && kind != ruleConfigurations {
+	if kind != "scenes" {
 		return raw
 	}
 	cfg, err := engine.DecodeConfig(raw)
@@ -174,6 +174,12 @@ func requireEnabledRule(raw json.RawMessage) error {
 		}
 	}
 	return badConfig("/config/agentLogicRules", "请至少填写一条启用的逻辑规则或样式规则后再发布")
+}
+
+// sceneHasRules 判断分析单元是否带有至少一条启用且有内容的规则。
+// 有规则的单元发布时须核对口径并冻结计算包；没有规则的单元按纯单元发布。
+func sceneHasRules(raw json.RawMessage) bool {
+	return requireEnabledRule(raw) == nil
 }
 
 // requireNoRuleConflicts blocks rule configuration publication when the current

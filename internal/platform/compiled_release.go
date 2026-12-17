@@ -282,8 +282,8 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 	if (action == "rule-retire") != (input.Retire != nil) || (action == "rule-register") != (input.VerifiedDigest != "") {
 		return nil, 0, invalid("自定义算子操作参数不完整", "/verifiedDigest")
 	}
-	obj := rq.tenant.Resources[ruleConfigurations][code]
-	if obj == nil || obj.DeletedAt != nil || obj.Disabled || rq.objectAccess(obj) != "edit" || ruleConfigurationAccess(rq, code) != "edit" || !s.editableConfig(rq, ruleConfigurations, obj.Config) {
+	obj := rq.tenant.Resources["scenes"][code]
+	if obj == nil || obj.DeletedAt != nil || obj.Disabled || rq.objectAccess(obj) != "edit" || !s.editableConfig(rq, "scenes", obj.Config) {
 		return nil, 0, denied()
 	}
 	if err := checkRevision(obj, input.DraftRevision); err != nil {
@@ -293,20 +293,18 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 	rev := obj.DraftRevision
 	var err error
 	if len(input.Config) > 0 {
-		raw, err = s.prepareRuleConfiguration(rq, code, input.Config)
+		// 一并编制未保存的润色时，按下一次保存后的修订核对。
+		raw, err = s.prepareSceneConfig(rq.tenant, input.Config)
 		if err != nil {
 			return nil, 0, err
 		}
 		rev++
 	}
-	raw, err = ruleReleaseConfig(rq.tenant, dropStaleRuleOptimization(ruleConfigurations, raw))
-	if err != nil {
-		return nil, 0, err
-	}
-	if !s.editableConfig(rq, ruleConfigurations, raw) {
+	raw = dropStaleRuleOptimization("scenes", raw)
+	if !s.editableConfig(rq, "scenes", raw) {
 		return nil, 0, denied()
 	}
-	if err = s.validate(rq, ruleConfigurations, raw); err != nil {
+	if err = s.validate(rq, "scenes", raw); err != nil {
 		return nil, 0, err
 	}
 	if err = requireEnabledRule(raw); err != nil {
@@ -389,6 +387,8 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 	}
 	p := &c.Package
 	var rows []body
+	// tables 是试算得到的明细输出，只返回前 20 行供核对，完整行数随表返回。
+	var tables []body
 	var stats *engine.OperatorStats
 	var bindings []body
 	if action == "rule-adjust" {
@@ -450,15 +450,9 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 		}
 		p.Summary = seals[0].Proposal.Summary
 		if p.Profile == "" {
+			// 算子链由润色后的规则在此独立编制两路：第一路执行，第二路试算时核对。
+			// 润色只给出计算、过滤、展示三类规则，不再提供算子链；旧版润色中保存的链不再采用。
 			p.Measures = resolved[0]
-			// 保留两路独立编制。已采纳的链与手工修订都重新解析，并以独立方案核对正式试算结果。
-			if opt := cfg.RuleOptimization; review.Source == "optimized" && opt != nil && len(opt.OperatorChains) > 0 {
-				p.Measures, err = dict.verifiedChains(opt.OperatorChains, review.Rules)
-				if err != nil {
-					return nil, 0, badConfig("/ruleOptimization/operatorChains", err.Error())
-				}
-				p.Changes = append(p.Changes, "采用已核对的润色指标链，试算时与独立编制结果比对")
-			}
 			c.Independent = resolved[1]
 			err = s.freezeOperators(rq, cfg, raw, review, &c)
 			if err != nil {
@@ -480,6 +474,9 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 			return nil, 0, e
 		}
 		rows = result.rows
+		for _, d := range result.tables {
+			tables = append(tables, detailTableBody(d, 20))
+		}
 		stats = result.stats
 		bindings = result.bindings
 		if len(rows) == 0 {
@@ -492,8 +489,8 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 	if err = s.reloadPreviewAccess(rq); err != nil {
 		return nil, 0, err
 	}
-	obj = rq.tenant.Resources[ruleConfigurations][code]
-	if obj == nil || obj.Disabled || obj.DeletedAt != nil || rq.objectAccess(obj) != "edit" || ruleConfigurationAccess(rq, code) != "edit" || obj.DraftRevision != input.DraftRevision || c.Grants != s.ruleGrantScope(rq, cfg) || !s.validExecutionPlan(rq.tenant, cfg, raw, *p, review.Rules) {
+	obj = rq.tenant.Resources["scenes"][code]
+	if obj == nil || obj.Disabled || obj.DeletedAt != nil || rq.objectAccess(obj) != "edit" || obj.DraftRevision != input.DraftRevision || c.Grants != s.ruleGrantScope(rq, cfg) || !s.validExecutionPlan(rq.tenant, cfg, raw, *p, review.Rules) {
 		return nil, 0, denied()
 	}
 	fresh, err := s.prepareRuleReview(rq, obj, raw, rev)
@@ -505,7 +502,7 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 		return nil, 0, err
 	}
 	if action == "rule-verify" {
-		return body{"verifiedDigest": key, "rows": rows, "matches": len(rows), "operators": stats, "bindings": bindings}, 200, nil
+		return body{"verifiedDigest": key, "rows": rows, "tables": tables, "matches": len(rows), "operators": stats, "bindings": bindings}, 200, nil
 	}
 	if registryWrite {
 		if err = rq.tx.Commit(ctx); err != nil {

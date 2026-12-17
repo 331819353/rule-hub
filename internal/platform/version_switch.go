@@ -135,8 +135,6 @@ func (s *Server) followedReleaseWarning(rq *request, before, proposed *tenantSta
 		if len(p.Issues) > 0 {
 			message += " · " + p.Issues[0].Message
 		}
-	} else if kind == ruleConfigurations {
-		message = s.followedRuleReleaseNotice(before, proposed, v)
 	} else if kind == "topics" {
 		if err := validateTopicReleaseSearch(proposed, v.Config); err != nil {
 			message = asProblem(err).Message
@@ -146,69 +144,6 @@ func (s *Server) followedReleaseWarning(rq *request, before, proposed *tenantSta
 		return ""
 	}
 	return message + "。发布后该下游版本需要修复或重新发布才能继续使用。"
-}
-
-// A rule configuration that follows the unit release keeps running the package
-// it published. Changing datasets, fields or field types therefore never blocks
-// the unit release: every read checks the published plan and answers with
-// RULE_PACKAGE_SCHEMA_CHANGED or RULE_PACKAGE_UNAVAILABLE until the rules are
-// published again. This notice only names what has to be published again.
-func (s *Server) followedRuleReleaseNotice(before, after *tenantState, v *version) string {
-	oldRaw, err := effectiveRuleConfig(before, v.Config)
-	if err != nil {
-		return ""
-	}
-	newRaw, err := effectiveRuleConfig(after, v.Config)
-	if err != nil {
-		return ""
-	}
-	oldCfg, err := engine.DecodeConfig(oldRaw)
-	if err != nil {
-		return ""
-	}
-	nextCfg, err := engine.DecodeConfig(newRaw)
-	if err != nil {
-		return ""
-	}
-	rules := append(slices.Clone(oldCfg.AgentLogicRules), oldCfg.AgentStyleRules...)
-	reports, omitted := []string{}, 0
-	for _, dataset := range followedRuleDatasets(oldCfg, nextCfg) {
-		scope := rulePreviewScope(oldCfg, dataset.DatasetID)
-		if !slices.ContainsFunc(rules, func(rule engine.AgentRule) bool {
-			return rule.Enabled && rule.AppliesToDataset(scope)
-		}) {
-			continue
-		}
-		report, changed := s.followedDatasetNotice(before, after, oldCfg, nextCfg, v, dataset)
-		if !changed {
-			continue
-		}
-		if len(reports) == followedDatasetLimit {
-			omitted++
-			continue
-		}
-		reports = append(reports, report)
-	}
-	if len(reports) == 0 {
-		return ""
-	}
-	message := strings.Join(reports, "；")
-	if omitted > 0 {
-		message += fmt.Sprintf("；另有 %d 个数据集需要重新发布", omitted)
-	}
-	return message
-}
-
-// followedRuleDatasets lists the datasets of both unit versions, previous ones
-// first, so removed and added datasets are reported as well.
-func followedRuleDatasets(oldCfg, nextCfg engine.Config) []engine.Dataset {
-	datasets := slices.Clone(sceneDatasets(oldCfg))
-	for _, dataset := range sceneDatasets(nextCfg) {
-		if !slices.ContainsFunc(datasets, func(known engine.Dataset) bool { return known.DatasetID == dataset.DatasetID }) {
-			datasets = append(datasets, dataset)
-		}
-	}
-	return datasets
 }
 
 // followedDatasetNotice reports why the published script of one dataset can no
@@ -318,16 +253,6 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 		return nil, 0, missing()
 	}
 	draft := target.Config
-	if kind == ruleConfigurations {
-		if err := checkRuleUnitAvailable(rq.tenant, o.Code, unitReference(target.Config).Code); err != nil {
-			return nil, 0, err
-		}
-		var err error
-		draft, err = effectiveRuleConfig(rq.tenant, target.Config)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
 	if kind == "topics" {
 		var err error
 		draft, err = topicDraftConfig(draft)
@@ -337,13 +262,6 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 	}
 	previous := (reference{kind, o.Code, *o.CurrentVersion}).storedSnapshot(rq.tenant)
 	draftChanged := previous == nil || !sameDraft(o.Config, previous.Config)
-	if kind == ruleConfigurations && previous != nil {
-		current, currentErr := effectiveRuleConfig(rq.tenant, previous.Config)
-		edited, editErr := effectiveRuleConfig(rq.tenant, o.Config)
-		if currentErr == nil && editErr == nil {
-			draftChanged = !sameDraft(edited, current)
-		}
-	}
 	if kind == "topics" && previous != nil {
 		current, currentErr := configDecode[topicConfig](previous.Config)
 		edited, editErr := configDecode[topicConfig](o.Config)
@@ -444,12 +362,6 @@ func (s *Server) draftBackups(rq *request, kind string, o *object, parts []strin
 		backup := o.DraftBackups[i]
 		if !s.canViewConfig(rq, kind, backup.Config) {
 			continue
-		}
-		if kind == ruleConfigurations {
-			cfg, err := engine.DecodeConfig(backup.Config)
-			if err != nil || !s.sceneConfigAccess(rq, cfg, false) {
-				continue
-			}
 		}
 		if len(parts) == 1 {
 			if parts[0] == backup.ID {

@@ -59,20 +59,23 @@ SKILL_LABELS = {
     "analysis-topic": "分析主题综合",
     "recompute": "独立重算核对",
     "arbitration": "争议仲裁",
+    "rule-polish": "规则润色",
 }
 SUBMIT_TOOLS = {
     "rule-configuration": "submit_unit_conclusion",
     "analysis-topic": "submit_topic_conclusion",
     "recompute": "submit_recomputation",
     "arbitration": "submit_verdicts",
+    "rule-polish": "submit_polished_rules",
 }
 CONTEXT_TOOLS = {
     "rule-configuration": "get_unit_context",
     "analysis-topic": "get_topic_context",
     "recompute": "get_recompute_context",
     "arbitration": "get_arbitration_context",
+    "rule-polish": "get_polish_context",
 }
-CONTEXT_READ_TOOLS = {"get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+CONTEXT_READ_TOOLS = {"get_polish_context", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
     "process_dataset": "加工数据集",
@@ -93,6 +96,8 @@ TOOL_LABELS = {
     "get_arbitration_context": "读取仲裁任务",
     "submit_verdicts": "提交仲裁裁定",
     "submit_recomputation": "提交重算结果",
+    "get_polish_context": "读取规则草稿与字段字典",
+    "submit_polished_rules": "提交润色后的规则",
 }
 
 # 平台重试时通过 X-RuleHub-Pi-Feedback 传来的反馈代码 → 给模型的补充说明。
@@ -698,6 +703,12 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_sql 在原始数据上核对双方口径，"
                 f"最后调用 {submit} 一次性提交全部编号的裁定。\n- 只依据规则原文、设计思路、参数与原始数据裁定；裁定结论方正确时必须附上得出该数字的 SQL。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部编号，不要仅用纯文本结束。{suffix}")
+    if skill == "rule-polish":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取规则草稿与字段字典，"
+                f"把草稿润色为计算规则、过滤规则、展示规则三类卡片后调用 {submit} 一次性提交全部内容。\n"
+                "- 只整理规则，不设计算子链、不写 SQL，也不查询业务数据。\n"
+                "- 所有输出内容必须使用简体中文。\n"
+                f"- 若 {submit} 返回错误，请按反馈逐条修正后重新提交全部内容，不要仅用纯文本结束。{suffix}")
     design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
     evidence = "各单元结论与证据" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
     return (f"{instructions}\n\n运行约束：\n"
@@ -719,7 +730,9 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     """首条用户消息：说明本次任务的执行顺序并附任务信息。"""
     label, submit, context = SKILL_LABELS[skill], run.submit_tool, run.context_tool
     info = json.dumps(task, ensure_ascii=False)
-    if skill == "arbitration":
+    if skill == "rule-polish":
+        body = f"先调用 {context} 读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则或展示规则卡片，并通过 {submit} 提交。"
+    elif skill == "arbitration":
         body = f"先调用 {context} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 {submit} 为每个编号提交裁定。"
     elif skill == "recompute":
         body = (f"先调用 {context} 读取规则、设计思路、原始数据表与待重算的数字，按规则口径独立推导每个被遮盖的数字："

@@ -11,26 +11,19 @@ import (
 	"rulehub/internal/engine"
 )
 
-func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
+// TestManagedServicePinsFollowingUnitOnEachPublication 验证主题跟随分析单元当前版本时，
+// 每次发布都把单元版本固定进清单，旧服务版本继续读取当时的单元版本。
+func TestManagedServicePinsFollowingUnitOnEachPublication(t *testing.T) {
 	const code = "stock"
-	currentUnit, currentRule := 1, 1
+	currentUnit := 1
 	storeUnit := func(n int) *version {
-		return &version{Version: n, Config: json.RawMessage(fmt.Sprintf(`{"name":"Stock v%d","datasets":[{"datasetId":"stock","sourceId":"src","tableId":"inventory"}]}`, n))}
+		return &version{Version: n, Config: json.RawMessage(fmt.Sprintf(`{"name":"Stock v%d","datasets":[{"datasetId":"stock","sourceId":"src","tableId":"inventory"}],"agentLogicRules":[{"ruleId":"level","enabled":true,"instruction":"统计库存总量"}]}`, n))}
 	}
 	units := &object{Code: code, CurrentVersion: &currentUnit, Versions: map[int]*version{1: storeUnit(1), 2: storeUnit(2)}}
-	storeRule := func(n int) *version {
-		cfg, err := mergeRuleConfiguration(code, n, units.Versions[n].Config, json.RawMessage(`{"analysisUnitFollowCurrent":true,"agentLogicRules":[{"ruleId":"level","enabled":true,"instruction":"统计库存总量"}]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &version{Version: n, Config: cfg}
-	}
-	rules := &object{Code: code, CurrentVersion: &currentRule, Versions: map[int]*version{1: storeRule(1), 2: storeRule(2)}}
-	topic := &object{Code: "inventory", OwnerID: "owner", Config: json.RawMessage(`{"name":"Inventory","sections":[{"sectionCode":"main","title":"Main","sceneCode":"stock","ruleConfiguration":true,"followCurrent":true}],"outputs":{"conclusions":true}}`),
+	topic := &object{Code: "inventory", OwnerID: "owner", Config: json.RawMessage(`{"name":"Inventory","sections":[{"sectionCode":"main","title":"Main","sceneCode":"stock","followCurrent":true}],"outputs":{"conclusions":true}}`),
 		DraftRevision: 1, Versions: map[int]*version{}, Publications: map[string]publication{}}
 	scope := newTenant("workspace", "工作区", "formal", "owner", map[string]grant{"inventory": {Usable: []string{"amount"}, Readable: []string{"amount"}}})
 	scope.Resources["scenes"] = map[string]*object{code: units}
-	scope.Resources[ruleConfigurations] = map[string]*object{code: rules}
 	scope.Resources["topics"] = map[string]*object{topic.Code: topic}
 	scope.Sources = map[string]sourceRegistration{"src": {ID: "src"}}
 	scope.ResultRegistrations = map[string]resultRegistration{"inventory": {Table: engine.Table{ID: "inventory", SourceID: "src", Fields: []engine.Field{{ID: "amount", Alias: "amount", Type: "integer"}}}}}
@@ -59,7 +52,7 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := apiKey{ID: "agent", Topics: map[string]string{topic.Code: scope.ID}, Bindings: map[string]keyBinding{topic.Code: binding}}
-	currentUnit, currentRule = 2, 2
+	currentUnit = 2
 	topic.DraftRevision++
 	publish("1")
 	raw, err := json.Marshal(scope)
@@ -94,7 +87,7 @@ func TestManagedServicePinsFollowingRuleAndUnitOnEachPublication(t *testing.T) {
 		t.Fatal("disabled service served a pinned release")
 	}
 	service.Disabled = false
-	for _, kind := range []string{"scenes", ruleConfigurations} {
+	for _, kind := range []string{"scenes"} {
 		target := latest.Resources[kind][code].Versions[1]
 		target.Retired = true
 		if _, err := check(1); err == nil || asProblem(err).Code != "RELEASE_DEPENDENCY_UNAVAILABLE" {

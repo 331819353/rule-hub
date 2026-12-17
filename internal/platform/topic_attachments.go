@@ -40,8 +40,8 @@ func topicConfigShape(raw json.RawMessage) error {
 		return invalid("设计思路须为 UTF-8 文本，最多 256 KiB", "/config/designMarkdown")
 	}
 	for _, unit := range cfg.Sections {
-		if unit.Version < 0 || (unit.FollowCurrent && !unit.RuleConfiguration) {
-			return invalid("跟随当前发布版本仅适用于规则配置引用", "/config/sections")
+		if unit.Version < 0 {
+			return invalid("分析单元版本无效", "/config/sections")
 		}
 	}
 	if len(cfg.DesignAttachments) > topicAttachmentCount {

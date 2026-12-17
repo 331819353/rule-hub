@@ -2,13 +2,13 @@ package platform
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"rulehub/internal/engine"
 )
 
-// ruleReview 只记录业务口径和绑定，不代表已通过 SQL 试跑。运行时不能当作可执行包。
+// ruleReview 只记录业务口径和数据集范围，不代表已通过 SQL 试跑。运行时不能当作可执行包。
+// UnitVersion 是本次发布将生成的分析单元版本号，仅用于展示。
 type ruleReview struct {
 	Pilot       string                `json:"pilot,omitempty"`
 	Format      string                `json:"format"`
@@ -75,14 +75,14 @@ func (s *Server) prepareRuleReview(rq *request, o *object, raw json.RawMessage, 
 		return nil, err
 	}
 	t := rq.tenant
-	unit := unitReference(raw).storedSnapshot(t)
-	if unit == nil || unit.Version != cfg.AnalysisUnitVersion {
-		return nil, badConfig("/config/analysisUnitVersion", "分析单元绑定已改变，请重新校验")
+	next := 1
+	for published := range o.Versions {
+		next = max(next, published+1)
 	}
-	out := &ruleReview{Format: "rule-scope/v1", UnitVersion: unit.Version, Source: source,
+	out := &ruleReview{Format: "rule-scope/v1", UnitVersion: next, Source: source,
 		Datasets: s.optimizationDatasetNames(rq, cfg), Rules: rows}
 	inputs := body{"tenant": t.ID, "actor": rq.account.user, "code": o.Code, "revision": revision, "base": o.CurrentVersion,
-		"config": jsonDigest(raw), "unit": jsonDigest(unit.Config)}
+		"config": jsonDigest(raw)}
 	if err := s.addDatasetDependencies(inputs, t, cfg, "parameter/"); err != nil {
 		return nil, err
 	}
@@ -90,9 +90,7 @@ func (s *Server) prepareRuleReview(rq *request, o *object, raw json.RawMessage, 
 		if v := o.Versions[*o.CurrentVersion]; v != nil {
 			if v.RuleReview != nil {
 				out.Changes = reviewChanges(v.RuleReview.Rules, rows)
-				if v.RuleReview.UnitVersion != out.UnitVersion {
-					out.Changes = append(out.Changes, fmt.Sprintf("分析单元由 v%d 调整为 v%d，请核对数据范围", v.RuleReview.UnitVersion, out.UnitVersion))
-				} else if jsonFingerprint(v.RuleReview.Datasets) != jsonFingerprint(out.Datasets) {
+				if jsonFingerprint(v.RuleReview.Datasets) != jsonFingerprint(out.Datasets) {
 					out.Changes = append(out.Changes, "数据集名称或成员已调整，请重新核对")
 				}
 			} else if prev, err := engine.DecodeConfig(v.Config); err == nil {

@@ -1,7 +1,7 @@
 import { ClipboardCheck } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { admin, type JsonObject } from './api'
-import { Button, ErrorNotice } from './ui'
+import { Button, ErrorNotice, TableScroll } from './ui'
 import { BindingReport, type ChainBinding } from './ChainParameters'
 import { OperatorReview, type OperatorPlan } from './OperatorReview'
 
@@ -93,6 +93,8 @@ type Trial = {
   operators?: { reads: number; pages: number; batches: number; rows: number; groups: number; sqlBlocks: number; millis: number } | null
   verifiedDigest: string
   rows: { name: string; period?: string; values: string[]; rate: string; notice: string; tone: string }[]
+  /** 明细输出的试算结果：只返回前 20 行，total 为完整行数。 */
+  tables?: { label: string; columns: string[]; rows: string[][]; total: number }[]
 }
 
 /** 第一次只核对口径，第二次结合真实试算确认。任何输入变化都撤销后续许可。 */
@@ -249,6 +251,13 @@ function RuleTrial({ review, path, draftRevision, csrf, disabled, config, onVeri
         <b>{review.pilot ? '完成率 ' : ''}{row.rate}</b>
         <span>{row.values.map(value => <span key={value}>{value}</span>)}</span>
         {row.notice && <strong>{row.notice}</strong>}
+      </div>)}
+      {result.tables?.map((table, index) => <div key={'detail' + index} className="trial-detail">
+        <strong>{table.label} · 明细 {table.total} 条{table.total > table.rows.length ? `，以下为前 ${table.rows.length} 条` : ''}</strong>
+        <TableScroll label={table.label + '明细'}><table>
+          <thead><tr>{table.columns.map((column, i) => <th key={i} scope="col">{column}</th>)}</tr></thead>
+          <tbody>{table.rows.map((row, r) => <tr key={r}>{row.map((cell, c) => c === 0 ? <th key={c} scope="row">{cell}</th> : <td key={c}>{cell}</td>)}</tr>)}</tbody>
+        </table></TableScroll>
       </div>)}
     </div>}
     {result && candidate?.operators?.draft && <div className="operator-draft">

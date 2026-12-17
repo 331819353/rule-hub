@@ -40,9 +40,9 @@
 
 | 验收项 | 操作 | 预期结果 |
 | --- | --- | --- |
-| 固定 LLM 规则润色 | 触发 `POST .../rule-configurations/{code}/rule-optimization`（分别验证独立 `RULEHUB_POLISH_MODEL_*` 与回退 `RULEHUB_PI_MODEL_*`） | 由 Go 固定 LLM 客户端执行（`temperature=0`），不调用智能体服务；返回 `summary`、`logicCards`、`styleCards`、`fieldNotes` 与 `conflicts`；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
-| 无脚本确定性发布 | 保存规则草稿，经 `/validate`、`/rule-compile`、`/rule-verify` 核对并携带 `ruleReviewDigest` 和 `verifiedDigest` 调用 `POST .../rule-configurations/{code}/publish`；另测试含未解决 `conflicts` 的草稿与旧 `/execution-plan` 路由 | 合法草稿直接冻结分析单元版本引用与规则/润色快照发布成功，无需编译或试跑 JS 脚本；存在未解决冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`；`/execution-plan` 返回 `404` |
-| 规则配置单元结论预览 | 调用 `POST .../rule-configurations/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
+| 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示），样式卡片均为展示规则，结果不含算子链；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
+| 无脚本确定性发布 | 保存规则草稿，经 `/validate`、`/rule-compile`、`/rule-verify` 核对并携带 `ruleReviewDigest` 和 `verifiedDigest` 调用 `POST .../scenes/{code}/publish`；另测试含未解决 `conflicts` 的草稿与旧 `/execution-plan` 路由 | 合法草稿直接冻结分析单元版本引用与规则/润色快照发布成功，无需编译或试跑 JS 脚本；存在未解决冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`；`/execution-plan` 返回 `404` |
+| 分析单元规则结论预览 | 调用 `POST .../scenes/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，逐 token 推送 HTML 增量，连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
 | 对外接口仅保留结论 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`、`conclusions/parameters`，以及尝试访问 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | 仅返回 `outputs: { conclusions: <v> }` 与结论 OpenAPI 契约；旧规则与数据服务路由均返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |
 | 工作区排错助手彻底移除 | 检查前端页面顶栏/编辑页，并请求 `POST /api/v1/admin/records/{scope}/assistant/contexts` | 前端无任何助手按钮、聊天抽屉或诊断钩子；后端助手路由返回 `404` |
@@ -68,7 +68,7 @@
 ## 本地部署与发布门槛
 
 - 每次代码变更通过上述测试后，按当前本地服务管理方式重新构建并部署受影响组件（Go、前端静态资源、DeerFlow 智能体镜像与 `skills/`）。
-- 服务启动后必须检查 Go `/healthz`（`ready`）和智能体 `/healthz`（`ok`），并实测管理台页面与核心闭环接口（无工作区助手、分析单元样本预览、固定 LLM 规则润色与无脚本发布、单元结论预览、主题结论与仅结论对外 API）。
+- 服务启动后必须检查 Go `/healthz`（`ready`）和智能体 `/healthz`（`ok`），并实测管理台页面与核心闭环接口（无工作区助手、分析单元样本预览、规则润色技能与无脚本发布、单元结论预览、主题结论与仅结论对外 API）。
 - 权限绕过、数据越权、发布版本损坏、测试或部署验证失败均阻断交付，并需记录具体阻塞原因与请求 ID。
 
 ## 多行业场景回归

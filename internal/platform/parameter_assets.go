@@ -171,8 +171,10 @@ func parameterAssetReferences(rq *request, id string) []body {
 		if unit.DeletedAt != nil {
 			continue
 		}
-		if sceneReferencesParameter(unit.Config, id) {
-			record("scenes", code)
+		// 草稿引用或已发布版本（含冻结的计算包）引用都要列出，发布版本不能静默失去入参。
+		versions := sceneVersionsReferencingParameter(rq, code, id)
+		if sceneReferencesParameter(unit.Config, id) || len(versions) > 0 {
+			record("scenes", code, versions...)
 		}
 	}
 	for code, resource := range rq.tenant.Resources["topics"] {
@@ -189,11 +191,6 @@ func parameterAssetReferences(rq *request, id string) []body {
 		if slices.ContainsFunc(topic.SearchParameters, func(p topicSearchParameter) bool { return p.ParameterID == id }) ||
 			slices.ContainsFunc(topic.UnifiedSearchParameters, func(p topicUnifiedParameter) bool { return p.ParameterID == id }) {
 			record("topics", code)
-		}
-	}
-	for code := range rq.tenant.Resources[ruleConfigurations] {
-		if versions := ruleConfigurationVersionsReferencingParameter(rq, code, id); len(versions) > 0 {
-			record(ruleConfigurations, code, versions...)
 		}
 	}
 	return references
@@ -309,11 +306,11 @@ func mentionsParameter(raw json.RawMessage, id string) bool {
 	return len(raw) > 0 && strings.Contains(string(raw), `"`+id+`"`)
 }
 
-// ruleConfigurationVersionsReferencingParameter reports which published versions
-// embed a parameter id. A released contract cannot silently lose an input, so the
-// versions are named in the conflict details.
-func ruleConfigurationVersionsReferencingParameter(rq *request, code, id string) []int {
-	unit, ok := rq.tenant.Resources[ruleConfigurations][code]
+// sceneVersionsReferencingParameter reports which published analysis-unit versions
+// embed a parameter id in their config or frozen rule package. A released contract
+// cannot silently lose an input, so the versions are named in the conflict details.
+func sceneVersionsReferencingParameter(rq *request, code, id string) []int {
+	unit, ok := rq.tenant.Resources["scenes"][code]
 	if !ok || unit.DeletedAt != nil {
 		return nil
 	}

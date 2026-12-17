@@ -1304,7 +1304,7 @@ func (p *rulePolisher) reviseStatements(ctx context.Context, card qualifyCard, c
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	callCtx, cancel := context.WithTimeout(ctx, statementReviseBudget)
 	defer cancel()
-	raw, err := p.chat(callCtx, requestID, rulePolisherSystemPrompt, string(user), []string{followup}, true)
+	raw, err := p.chat(callCtx, requestID, statementFormatPrompt, string(user), []string{followup}, true)
 	if err != nil {
 		return nil, err
 	}

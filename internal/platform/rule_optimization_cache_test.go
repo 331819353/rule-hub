@@ -1,61 +1,73 @@
 package platform
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"rulehub/internal/engine"
 )
 
-func TestFixedLLMRulePolisherSuccessAndValidationRetry(t *testing.T) {
-	var calls atomic.Int32
-	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			t.Errorf("unexpected path %q", r.URL.Path)
-		}
-		if r.Header.Get("Authorization") != "Bearer polish-secret" {
-			t.Errorf("unexpected auth %q", r.Header.Get("Authorization"))
-		}
-		var req chatCompletionRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Errorf("decode request: %v", err)
-			http.Error(w, "bad", http.StatusBadRequest)
+// TestRulePolishSkillOverMCP 模拟 DeerFlow 规则润色技能：经 MCP 读取草稿与字段字典，
+// 第一次提交缺少类别、漏掉样式草稿而被逐条退回，修正后提交被接受；结果保留三类规则类别并继承草稿的数据集范围。
+func TestRulePolishSkillOverMCP(t *testing.T) {
+	s := new(Server)
+	mcpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.ServeHTTP(w, r) }))
+	defer mcpServer.Close()
+	if err := s.ConfigureInternalURL(mcpServer.URL); err != nil {
+		t.Fatal(err)
+	}
+	var feedback string
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req unifiedAgentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Skill != mcpRulePolishDomain || req.ExecutionToken == "" {
+			t.Errorf("unexpected agent request %+v %v", req, err)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if req.Temperature != 0 || req.Model != "polish-model" {
-			t.Errorf("expected temperature=0 and model=polish-model, got %+v", req)
+		call := func(name string, args any) map[string]any {
+			payload, _ := json.Marshal(body{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": body{"name": name, "arguments": args}})
+			httpReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, req.MCPURL, bytes.NewReader(payload))
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Authorization", "Bearer "+req.ExecutionToken)
+			resp, err := http.DefaultClient.Do(httpReq)
+			if err != nil {
+				t.Fatalf("mcp %s: %v", name, err)
+			}
+			defer resp.Body.Close()
+			var out map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&out)
+			return out["result"].(map[string]any)["structuredContent"].(map[string]any)
 		}
-		n := calls.Add(1)
-		if n == 1 {
-			// First attempt omits style rule id -> fails InheritDatasetScopes -> triggers retry with feedback
-			_ = json.NewEncoder(w).Encode(body{
-				"choices": []body{{"message": body{"content": `{"summary":"s","logicCards":[{"title":"库存","instruction":"库存不足3件补货","sourceRuleIds":["l1"]}],"styleCards":[],"changes":[],"conflicts":[]}`}}},
-			})
-			return
+		ctx := call("get_polish_context", body{})
+		if ctx["title"] != "库存" || ctx["drafts"] == nil || ctx["datasets"] == nil {
+			t.Errorf("unexpected context %+v", ctx)
 		}
-		// Second attempt covers both rules cleanly (even wrapped in markdown fence)
-		content := "```json\n" + `{
-			"summary": "库存不足 3 件时触发补货并加粗提示",
-			"logicCards": [{"title": "库存预警", "instruction": "库存小于 3 件时标记为需补货", "sourceRuleIds": ["l1"]}],
-			"styleCards": [{"title": "预警加粗", "instruction": "补货项使用加粗警示样式", "sourceRuleIds": ["s1"]}],
-			"changes": ["明确了库存阈值比较条件"],
-			"conflicts": [],
-			"fieldNotes": [{"sourceRuleIds": ["l1"], "datasetIds": ["stock"], "message": "已匹配库存数量字段"}]
-		}` + "\n```"
-		_ = json.NewEncoder(w).Encode(body{
-			"choices": []body{{"message": body{"content": content}}},
+		rejected := call("submit_polished_rules", body{
+			"logicCards": []body{{"title": "库存预警", "instruction": "库存小于 3 件时标记为需补货", "sourceRuleIds": []string{"l1"}}},
+			"styleCards": []body{}, "changes": []string{}, "conflicts": []body{},
 		})
+		feedback, _ = rejected["feedback"].(string)
+		accepted := call("submit_polished_rules", body{
+			"summary": "库存不足 3 件时补货并加粗提示",
+			"logicCards": []body{
+				{"title": "只看缺货商品", "category": "filter", "instruction": "只保留库存小于 3 件的商品", "sourceRuleIds": []string{"l1"}},
+				{"title": "补货件数", "category": "calculation", "instruction": "统计需补货的商品数量", "sourceRuleIds": []string{"l1"}},
+			},
+			"styleCards": []body{{"title": "预警加粗", "category": "display", "instruction": "需补货的商品名称加粗", "sourceRuleIds": []string{"s1"}}},
+			"changes":    []string{"把补货规则拆成过滤与计算两张卡片"}, "conflicts": []body{},
+		})
+		if accepted["accepted"] != true {
+			t.Errorf("valid submission rejected: %+v", accepted)
+		}
+		_ = json.NewEncoder(w).Encode(accepted["conclusion"])
 	}))
-	defer mockLLM.Close()
-
-	s := &Server{}
-	if err := s.ConfigureRulePolisher(mockLLM.URL+"/v1", "polish-model", "polish-secret"); err != nil {
+	defer agent.Close()
+	if err := s.ConfigureAgent(agent.URL, "test"); err != nil {
 		t.Fatal(err)
 	}
 	drafts := ruleDrafts{
@@ -68,26 +80,40 @@ func TestFixedLLMRulePolisherSuccessAndValidationRetry(t *testing.T) {
 		"datasets":      map[string]string{"stock": "库存表"},
 		"datasetFields": map[string]any{},
 	}
-	var stages []string
-	got, err := s.rulePolisher.polish(context.Background(), input, sent, func(ev piActivity) error {
-		stages = append(stages, ev.Stage)
-		return nil
-	})
+	got, err := s.runRulePolish(t.Context(), mcpSessionMeta{TenantID: "t1", Actor: "u1", Mode: "preview"}, rulePolishTask{Title: "库存", Input: input, Sent: sent}, nil)
 	if err != nil {
-		t.Fatalf("polish failed: %v", err)
+		t.Fatal(err)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("expected 2 attempts (1 retry), got %d", calls.Load())
+	for _, want := range []string{"缺少类别", "s1「样式」没有被任何卡片或冲突覆盖"} {
+		if !strings.Contains(feedback, want) {
+			t.Errorf("feedback %q missing %q", feedback, want)
+		}
 	}
-	if got.Summary != "库存不足 3 件时触发补货并加粗提示" || len(got.LogicCards) != 1 || len(got.StyleCards) != 1 || len(got.FieldNotes) != 1 {
-		t.Fatalf("unexpected optimization result: %+v", got)
+	if len(got.LogicCards) != 2 || got.LogicCards[0].Category != engine.CardFilter || got.LogicCards[1].Category != engine.CardCalculation ||
+		len(got.StyleCards) != 1 || got.StyleCards[0].Category != engine.CardDisplay || !got.Categorized() {
+		t.Fatalf("unexpected polish %+v", got)
 	}
-	// InheritDatasetScopes must have preserved the source dataset scope on l1's card.
 	if len(got.LogicCards[0].DatasetIDs) != 1 || got.LogicCards[0].DatasetIDs[0] != "stock" {
 		t.Fatalf("dataset scope not inherited: %+v", got.LogicCards[0])
 	}
-	if !strings.Contains(strings.Join(stages, ","), "retrying") {
-		t.Fatalf("expected retrying activity stage, got %v", stages)
+}
+
+// TestRuleCardCategory 样式卡片只能是展示规则，类别须为三类之一；旧版润色未标类别仍可读取。
+func TestRuleCardCategory(t *testing.T) {
+	logic := []engine.AgentRule{{RuleID: "l1", Name: "a", Enabled: true, Instruction: "x"}}
+	style := []engine.AgentRule{{RuleID: "s1", Name: "b", Enabled: true, Instruction: "y"}}
+	build := func(logicCategory, styleCategory string) engine.RuleOptimization {
+		return engine.RuleOptimization{Changes: []string{}, Conflicts: []engine.RuleConflict{},
+			LogicCards: []engine.RuleCard{{Title: "t", Instruction: "i", Category: logicCategory, SourceRuleIDs: []string{"l1"}}},
+			StyleCards: []engine.RuleCard{{Title: "t", Instruction: "i", Category: styleCategory, SourceRuleIDs: []string{"s1"}}}}
+	}
+	for _, c := range []struct {
+		logic, style string
+		ok           bool
+	}{{"", "", true}, {"filter", "display", true}, {"display", "display", true}, {"filter", "calculation", false}, {"other", "display", false}} {
+		if got := engine.ValidateRuleOptimization(build(c.logic, c.style), logic, style); got != c.ok {
+			t.Errorf("%s/%s: got %v", c.logic, c.style, got)
+		}
 	}
 }
 

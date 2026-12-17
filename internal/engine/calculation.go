@@ -80,6 +80,12 @@ type MeasureValue struct {
 	Side  int    `json:"side,omitempty"`
 }
 
+// Detail 判断是否为明细输出：只有一条明细链（筛选、派生、排序、截取等），不聚合成数值，
+// 结果按行列交付。明细输出不能带公式右侧、结果算子、换算、阈值或排名。
+func (m Measure) Detail() bool {
+	return m.Left.Op == "rows" && m.Left.Relation != nil
+}
+
 // Inputs 按公式顺序列出依赖，避免未声明的数据集混入当前指标。
 func (m Measure) Inputs() []MeasureInput {
 	if m.Right == nil {
@@ -129,6 +135,12 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 		if m.Scale != "" && decimalOperand(m.Scale) == nil {
 			return errors.New("单位换算倍数不明确")
 		}
+		if m.Left.Op == "rows" && !m.Detail() {
+			return errors.New("明细输出缺少明细链")
+		}
+		if m.Detail() && (m.Formula != "value" || m.Right != nil || len(m.Steps) > 0 || len(m.Decisions) > 0 || m.Scale != "" || m.ScaleParam != nil || m.Rank || m.Order != "") {
+			return fmt.Errorf("「%s」是明细输出，不能再接公式、结果算子、换算或阈值；排序与截取请用 orderBy、limitRows", m.Label)
+		}
 		switch m.Formula {
 		case "value", "mom", "yoy":
 			if m.Right != nil || m.Formula != "value" && m.Left.Month == "" {
@@ -158,6 +170,8 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 				return fmt.Errorf("「%s」数据集或期间字段不可用", m.Label)
 			}
 			switch in.Op {
+			case "rows":
+				// 明细输出的列由明细链确定，上面的 outputFields 已逐列校验。
 			case "count":
 				if in.Field != "" && f[in.Field] == "" {
 					return errors.New("计数字段不存在")

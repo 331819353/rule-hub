@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,11 +35,44 @@ type compiledRequest struct {
 
 // compiledResult 保存本次请求中的证据，授权复核只需要来源指纹，不保留原始行。
 type compiledResult struct {
-	rows     []body
+	rows []body
+	// tables 是明细输出，按指标顺序交付；报告中各占一个表格章节。
+	tables   []detailOutput
 	facts    []engine.VerifiedFact
 	samples  []effectSample
 	stats    *engine.OperatorStats
 	bindings []body
+}
+
+// detailOutput 是一个明细输出的交付内容：指标名称与明细表。
+type detailOutput struct {
+	Label string
+	Table engine.DetailTable
+}
+
+// detailCell 把明细取值转为报告中的文本，空值显示为空串。
+func detailCell(v any) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+// detailTableBody 生成接口返回的明细表：列名与行文本，最多 limit 行，并带完整行数。
+func detailTableBody(d detailOutput, limit int) body {
+	columns := make([]string, len(d.Table.Columns))
+	for i, c := range d.Table.Columns {
+		columns[i] = cmp.Or(c.Name, c.ID)
+	}
+	rows := make([][]string, 0, min(limit, len(d.Table.Rows)))
+	for _, row := range d.Table.Rows[:min(limit, len(d.Table.Rows))] {
+		cells := make([]string, len(row))
+		for j, v := range row {
+			cells[j] = detailCell(v)
+		}
+		rows = append(rows, cells)
+	}
+	return body{"label": d.Label, "columns": columns, "rows": rows, "total": d.Table.Total}
 }
 
 // blockedPlan 防止在数据缺口、版本不符、原始与下推结果不一致时输出推测结论。
@@ -45,7 +80,7 @@ func blockedPlan(msg string) error { return issue(422, "PLAN_VERIFICATION_FAILED
 
 // compareMeasures 用同一份只读输入独立计算，并按规则、粒度、数值、分支与证据笔数核对。
 // 文案不同不造成误报，数值或阈值不同即使恰好没有命中也不能发布。
-func compareMeasures(ms []engine.Measure, vs []engine.MeasureValue) string {
+func compareMeasures(ms []engine.Measure, vs []engine.MeasureValue, tables ...engine.DetailTable) string {
 	var keys []string
 	for i, m := range ms {
 		m.Label = ""
@@ -66,7 +101,21 @@ func compareMeasures(ms []engine.Measure, vs []engine.MeasureValue) string {
 				rows = append(rows, v)
 			}
 		}
-		keys = append(keys, jsonFingerprint([]any{m, rows}))
+		// 明细输出按列类型与逐行取值核对；列名可以不同，取值与行序必须一致。
+		var detail []any
+		for _, t := range tables {
+			if t.Metric == i {
+				types := make([]string, len(t.Columns))
+				for j, c := range t.Columns {
+					types[j] = c.Type
+				}
+				detail = append(detail, types, t.Rows, t.Total)
+			}
+		}
+		if m.Detail() {
+			m.Left.Relation = nil
+		}
+		keys = append(keys, jsonFingerprint([]any{m, rows, detail}))
 	}
 	slices.Sort(keys)
 	return jsonFingerprint(keys)
@@ -390,13 +439,15 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		return out, nil
 	}
 	var vs []engine.MeasureValue
+	var tables []engine.DetailTable
 	var err error
 	if operators {
 		vs, err = runs[0].Finish(ctx, totals)
+		tables = runs[0].Tables()
 		if err == nil && in.trial {
 			var other []engine.MeasureValue
 			other, err = runs[1].Finish(ctx, nil)
-			if err == nil && compareMeasures(measures, vs) != compareMeasures(in.independent, other) {
+			if err == nil && compareMeasures(measures, vs, tables...) != compareMeasures(in.independent, other, runs[1].Tables()...) {
 				return out, blockedPlan("两路对算子、输入、阈值或结果有分歧，请核对后重新编制")
 			}
 		}
@@ -472,6 +523,27 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		out.facts = append(out.facts, f)
 		out.rows = append(out.rows, body{"name": name, "values": []string{m.Label}, "period": v.Period, "rate": f.DisplayValue, "notice": v.Notice, "tone": v.Tone})
 	}
+	// 明细输出：以完整行数作为可核验事实，明细表另行交付；证据指向各来源的读取块。
+	for _, t := range tables {
+		m := measures[t.Metric]
+		count := strconv.Itoa(t.Total)
+		key := jsonFingerprint([]any{t.Metric, "rows"})
+		f := engine.VerifiedFact{ID: key, Object: m.Label, Metric: "rows", Definition: m.Label + " · 明细行数", DecisionValue: count, DisplayValue: count + " 条", Unit: " 条", Complete: true}
+		for _, src := range m.Left.Sources() {
+			for _, block := range p.Plan.QueryBlocks {
+				if block.Input != nil && block.Input.InputKey() == src.InputKey() {
+					f.Block = cmp.Or(f.Block, block.ID)
+					f.Evidence = append(f.Evidence, fmt.Sprintf("%s/%s/%s/%d", src.Dataset, block.ID, key, t.Total))
+				}
+			}
+		}
+		if len(f.Evidence) == 0 {
+			return out, blockedPlan("明细输出缺少读取证据")
+		}
+		out.facts = append(out.facts, f)
+		out.tables = append(out.tables, detailOutput{Label: m.Label, Table: t})
+		out.rows = append(out.rows, body{"name": m.Label, "values": []string{"明细"}, "rate": f.DisplayValue, "detail": true})
+	}
 	complete = true
 	return out, nil
 }
@@ -483,7 +555,7 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	if plan == nil || !slices.Contains(plan.Sections, in.unit.Code) {
 		return unit, nil, blockedPlan("章节未获批准")
 	}
-	if in.unit.reference().Kind == "scenes" {
+	if !hasRulePackage(v) {
 		if plan.Bindings[in.unit.Code] == "" || plan.Bindings[in.unit.Code] != s.planDependencies(rq.tenant, in.cfg, v.Config) {
 			return unit, nil, blockedPlan("纯单元绑定已变化")
 		}
@@ -505,7 +577,12 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	}
 	report := &topicConclusionReport{Title: in.unit.Title, Method: "compiled"}
 	block := topicConclusionBlock{Heading: in.unit.Title, Layout: "table", Columns: []string{"对象", "期间", "指标", "结果", "业务提示"}}
-	for i, r := range result.rows {
+	for _, r := range result.rows {
+		// 明细输出不进入指标表，下面按明细表单独成节。
+		if detail, _ := r["detail"].(bool); detail {
+			continue
+		}
+		i := len(block.Rows)
 		period, _ := r["period"].(string)
 		scope, _ := r["scope"].(string)
 		notice, _ := r["notice"].(string)
@@ -519,7 +596,13 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 			report.setStyledText(fmt.Sprintf("/sections/0/rows/%d/4", i), []conclusionPart{{Text: notice, Tone: map[string]string{"positive": "met", "warning": "below", "muted": "muted"}[tone]}})
 		}
 	}
-	report.Sections = []topicConclusionBlock{block}
+	// 指标表放在第一节（样式路径按第一节编排），只有明细输出时不建空的指标表。
+	if len(block.Rows) > 0 {
+		report.Sections = []topicConclusionBlock{block}
+	}
+	for _, d := range result.tables {
+		report.Sections = append(report.Sections, detailSection(d))
+	}
 	for _, f := range result.facts {
 		f.Section = unit.SectionCode
 		f.ID = unit.SectionCode + "/" + f.ID
@@ -528,6 +611,18 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	}
 	unit.Report = report
 	return unit, result.samples, nil
+}
+
+// detailSection 把明细输出排成表格章节；行数超过交付上限时在标题注明完整行数。
+func detailSection(d detailOutput) topicConclusionBlock {
+	t := detailTableBody(d, engine.DetailRowLimit)
+	heading := d.Label
+	if d.Table.Truncated() {
+		heading = fmt.Sprintf("%s（共 %d 条，展示前 %d 条）", d.Label, d.Table.Total, len(d.Table.Rows))
+	} else {
+		heading = fmt.Sprintf("%s（%d 条）", d.Label, d.Table.Total)
+	}
+	return topicConclusionBlock{Heading: heading, Layout: "table", Columns: t["columns"].([]string), Rows: t["rows"].([][]string)}
 }
 
 // countUnit 纯单元按当前组织和字段范围读取，公开报告仅交付已确认的笔数，不泄漏明细。

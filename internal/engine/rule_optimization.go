@@ -7,9 +7,19 @@ import (
 	"strings"
 )
 
+// 润色后规则的三种类别：计算规则定义指标、分组与公式；过滤规则决定哪些数据或对象参与；
+// 展示规则决定排序、强调、颜色、标签与文案。样式草稿只能润色为展示规则。
+const (
+	CardCalculation = "calculation"
+	CardFilter      = "filter"
+	CardDisplay     = "display"
+)
+
 type RuleCard struct {
 	Title       string `json:"title"`
 	Instruction string `json:"instruction"`
+	// Category 是卡片的规则类别（calculation、filter、display）。旧版润色没有类别，按所在分组展示。
+	Category string `json:"category,omitempty"`
 	RuleDatasetScope
 	SourceRuleIDs []string           `json:"sourceRuleIds"`
 	FieldBindings []RuleFieldBinding `json:"fieldBindings,omitempty"`
@@ -226,6 +236,8 @@ type RuleChain struct {
 }
 
 type RuleOptimization struct {
+	// OperatorChains / ChainNote 是旧版润色附带的算子链，仅为读取已保存的草稿与版本而保留。
+	// 润色不再生成算子链，发布时由规则独立编制，平台不再读取这两个字段。
 	OperatorChains   []RuleChain `json:"operatorChains,omitempty"`
 	ChainNote        string      `json:"chainNote,omitempty"`
 	DraftFingerprint string      `json:"draftFingerprint,omitempty"`
@@ -363,6 +375,31 @@ func (scope RuleDatasetScope) isInferredSubset(source RuleDatasetScope, allowed 
 	})
 }
 
+// validCategory 检查卡片类别：可以省略（旧版润色），填写时须为三类之一，样式卡片只能是展示规则。
+func (card RuleCard) validCategory(style bool) bool {
+	switch card.Category {
+	case "":
+		return true
+	case CardDisplay:
+		return true
+	case CardCalculation, CardFilter:
+		return !style
+	}
+	return false
+}
+
+// Categorized 判断全部卡片都已标注类别；润色技能提交的结果须满足这一点。
+func (result RuleOptimization) Categorized() bool {
+	for _, group := range [][]RuleCard{result.LogicCards, result.StyleCards} {
+		for _, card := range group {
+			if card.Category == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // checkRuleOptimization checks coverage and grouping before applying the caller's
 // scope policy to each card. Sources merged into one card must still have identical scopes.
 func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, checkScope func(*RuleCard, RuleDatasetScope) bool) bool {
@@ -403,7 +440,8 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 		for i := range group {
 			card := &group[i]
 			if strings.TrimSpace(card.Title) == "" || len(card.Title) > 400 || strings.TrimSpace(card.Instruction) == "" ||
-				len(card.Instruction) > 8000 || len(card.SourceRuleIDs) == 0 || len(card.SourceRuleIDs) > len(drafts) {
+				len(card.Instruction) > 8000 || len(card.SourceRuleIDs) == 0 || len(card.SourceRuleIDs) > len(drafts) ||
+				!card.validCategory(kind == 1) {
 				return false
 			}
 			source := drafts[card.SourceRuleIDs[0]].datasets

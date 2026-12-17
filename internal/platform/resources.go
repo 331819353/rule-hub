@@ -18,16 +18,15 @@ import (
 	"rulehub/internal/engine"
 )
 
-var objectTypes = map[string]string{"scenes": "scene", ruleConfigurations: "ruleConfiguration", "topics": "topic", "rule-services": "ruleService", "data-services": "dataService", "conclusion-services": "conclusionService"}
+var objectTypes = map[string]string{"scenes": "scene", "topics": "topic", "rule-services": "ruleService", "data-services": "dataService", "conclusion-services": "conclusionService"}
 
+// section 是主题中的一个章节，直接引用分析单元的发布版本；单元版本自带规则与计算包。
 type section struct {
-	Code              string        `json:"sectionCode"`
-	Title             string        `json:"title"`
-	Scene             string        `json:"sceneCode"`
-	Version           int           `json:"sceneVersion"`
-	RuleConfiguration bool          `json:"ruleConfiguration,omitempty"`
-	FollowCurrent     bool          `json:"followCurrent,omitempty"`
-	BoundRule         topicUnitRule `json:"boundRule,omitzero"`
+	Code          string `json:"sectionCode"`
+	Title         string `json:"title"`
+	Scene         string `json:"sceneCode"`
+	Version       int    `json:"sceneVersion"`
+	FollowCurrent bool   `json:"followCurrent,omitempty"`
 }
 type topicConfig struct {
 	ExecutionUSD            float64                   `json:"executionUSD,omitempty"`
@@ -47,12 +46,11 @@ type topicConfig struct {
 	Outputs                 *topicOutputs             `json:"outputs,omitempty"`
 }
 type ruleBinding struct {
-	SectionCode       string   `json:"sectionCode,omitempty"`
-	Scene             string   `json:"sceneCode"`
-	Version           int      `json:"sceneVersion"`
-	Public            []string `json:"publicRuleIds"`
-	RuleConfiguration bool     `json:"ruleConfiguration,omitempty"`
-	FollowCurrent     bool     `json:"followCurrent,omitempty"`
+	SectionCode   string   `json:"sectionCode,omitempty"`
+	Scene         string   `json:"sceneCode"`
+	Version       int      `json:"sceneVersion"`
+	Public        []string `json:"publicRuleIds"`
+	FollowCurrent bool     `json:"followCurrent,omitempty"`
 }
 type publicSection struct {
 	DetailDatasets []publicDataset `json:"detailDatasets,omitempty"`
@@ -130,13 +128,13 @@ func objectCaps(rq *request, kind string, o *object) []string {
 	}
 	if rq.canManageObject(kind, o) && (!isService(kind) || rq.tenant.Status == "formal" || rq.ownerMode) {
 		caps = append(caps, prefix+"publish", prefix+"retire", prefix+"delete")
-		if !rq.ownerMode && !isService(kind) && kind != ruleConfigurations {
+		if !rq.ownerMode && !isService(kind) {
 			caps = append(caps, prefix+"grant")
 		}
-		if rq.ownerMode && rq.admin() && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
+		if rq.ownerMode && rq.admin() && (kind == "scenes" || kind == "topics") {
 			caps = append(caps, "content.transfer")
 		}
-		if isService(kind) || kind == "scenes" || kind == ruleConfigurations || kind == "topics" {
+		if isService(kind) || kind == "scenes" || kind == "topics" {
 			caps = append(caps, prefix+"enable", prefix+"disable")
 		}
 	}
@@ -188,11 +186,6 @@ func versionView(o *object, v *version) body {
 func (s *Server) objectView(rq *request, kind string, o *object) body {
 	result := body{"code": o.Code, "name": nameOf(o.Config), "ownerId": o.OwnerID, "draftRevision": o.DraftRevision, "currentVersion": o.CurrentVersion, "status": objectStatus(o), "issues": s.diagnostics(rq, kind, o.Config), "capabilities": objectCaps(rq, kind, o)}
 	config := o.Config
-	if kind == ruleConfigurations {
-		if effective, err := effectiveRuleConfig(rq.tenant, config); err == nil {
-			config = effective
-		}
-	}
 	if s.canViewConfig(rq, kind, config) {
 		result["config"] = config
 	} else {
@@ -210,17 +203,7 @@ func (s *Server) objectView(rq *request, kind string, o *object) body {
 }
 
 func (s *Server) canViewConfig(rq *request, kind string, raw json.RawMessage) bool {
-	if kind == "scenes" || kind == ruleConfigurations {
-		if kind == ruleConfigurations && rq.objectAccess(rq.tenant.Resources["scenes"][unitReference(raw).Code]) == "" {
-			return false
-		}
-		if kind == ruleConfigurations {
-			var err error
-			raw, err = effectiveRuleConfig(rq.tenant, raw)
-			if err != nil {
-				return false
-			}
-		}
+	if kind == "scenes" {
 		cfg, err := engine.DecodeConfig(raw)
 		if err != nil {
 			return true
@@ -293,18 +276,8 @@ func grantsCoverScene(cfg engine.Config, table engine.Table, access grant, edit 
 	return true
 }
 func (s *Server) editableConfig(rq *request, kind string, raw json.RawMessage) bool {
-	if kind != "scenes" && kind != ruleConfigurations {
+	if kind != "scenes" {
 		return s.canViewConfig(rq, kind, raw)
-	}
-	if kind == ruleConfigurations && rq.objectAccess(rq.tenant.Resources["scenes"][unitReference(raw).Code]) != "edit" {
-		return false
-	}
-	if kind == ruleConfigurations {
-		var err error
-		raw, err = effectiveRuleConfig(rq.tenant, raw)
-		if err != nil {
-			return false
-		}
 	}
 	cfg, err := engine.DecodeConfig(raw)
 	if err != nil {
@@ -314,7 +287,7 @@ func (s *Server) editableConfig(rq *request, kind string, raw json.RawMessage) b
 }
 func (s *Server) configShape(kind string, raw json.RawMessage) error {
 	switch kind {
-	case "scenes", ruleConfigurations:
+	case "scenes":
 		cfg, err := engine.DecodeConfig(raw)
 		if err != nil {
 			return invalid("分析单元配置的 JSON 字段或类型无效", "/config")
@@ -334,11 +307,6 @@ func (s *Server) configShape(kind string, raw json.RawMessage) error {
 		if cfg, e := configDecode[topicConfig](raw); e == nil {
 			if cfg.Compiled != nil {
 				return invalid("计算计划须由服务端生成", "/config/compiledTopicPlan")
-			}
-			for _, unit := range cfg.Sections {
-				if unit.hasBoundRule() {
-					return invalid("单元规则由服务端自动绑定", "/config/sections")
-				}
 			}
 			if cfg.ExecutionMode != "" {
 				if _, err := (engine.CompiledTopicPlan{Mode: cfg.ExecutionMode}).CallLimit(); err != nil {
@@ -382,13 +350,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			for _, code := range codes {
 				o := items[code]
 				access := rq.objectAccess(o)
-				if kind == ruleConfigurations {
-					access = ruleConfigurationAccess(rq, code)
-					unitCode := ruleConfigurationUnitCode(rq.tenant, code)
-					if access != "" && rq.tenant.Resources["scenes"][unitCode] != nil {
-						o.Grants = rq.tenant.Resources["scenes"][unitCode].Grants
-					}
-				}
 				if access == "" || (q.Get("code") != "" && q.Get("code") != code) || !strings.Contains(nameOf(o.Config), q.Get("name")) ||
 					!strings.Contains(nameOf(o.Config), q.Get("q")) ||
 					(q.Get("status") != "" && q.Get("status") != objectStatus(o)) {
@@ -396,14 +357,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				}
 				row := s.objectView(rq, kind, o)
 				delete(row, "config")
-				// 列表不返回完整配置，单独提供实际占用的单元，供新建和改绑时去重。
-				if kind == ruleConfigurations {
-					draft, published := occupiedRuleUnits(o)
-					row["analysisUnitCode"] = draft
-					if published != "" && published != draft && rq.objectAccess(rq.tenant.Resources["scenes"][published]) != "" {
-						row["publishedAnalysisUnitCode"] = published
-					}
-				}
 				matches = append(matches, row)
 			}
 			return listing(matches), 200, nil
@@ -420,11 +373,8 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 				return nil, 0, err
 			}
 			input.Code = strings.TrimSpace(input.Code)
-			if (kind == "scenes" || kind == ruleConfigurations || kind == "topics") && input.Code == "" {
+			if (kind == "scenes" || kind == "topics") && input.Code == "" {
 				prefix := objectTypes[kind]
-				if kind == ruleConfigurations {
-					prefix = "rule"
-				}
 				for {
 					input.Code = prefix + "_" + randomToken()[:16]
 					if _, exists := items[input.Code]; !exists {
@@ -437,12 +387,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			if existing, exists := items[input.Code]; exists && existing.DeletedAt == nil {
 				return nil, 0, issue(409, "DUPLICATE_CODE", "编码已存在", "/code")
-			}
-			if kind == ruleConfigurations {
-				input.Config, err = s.prepareRuleConfiguration(rq, input.Code, input.Config)
-				if err != nil {
-					return nil, 0, err
-				}
 			}
 			input.Config = dropStaleRuleOptimization(kind, input.Config)
 			if err := s.configShape(kind, input.Config); err != nil {
@@ -486,13 +430,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return nil, 0, missing()
 	}
 	o := items[parts[1]]
-	if kind == ruleConfigurations {
-		var err error
-		o, err = s.ruleConfigurationResource(rq, parts[1], parts)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
 	access := rq.objectAccess(o)
 	if access == "" {
 		return nil, 0, missing()
@@ -525,7 +462,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if kind == "topics" && action == "legacy-outputs" && len(parts) == 3 && method == http.MethodGet {
 		return s.topicLegacyOutputs(rq, o)
 	}
-	if action == "draft-backups" && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
+	if action == "draft-backups" && (kind == "scenes" || kind == "topics") {
 		return s.draftBackups(rq, kind, o, parts[3:])
 	}
 	if action == "versions" {
@@ -533,9 +470,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	}
 	if action == "grants" {
 		if rq.ownerMode {
-			return nil, 0, missing()
-		}
-		if kind == ruleConfigurations {
 			return nil, 0, missing()
 		}
 		return s.objectGrants(rq, kind, o, parts[3:])
@@ -566,17 +500,6 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		}
 		if err := checkRevision(o, input.DraftRevision); err != nil {
 			return nil, 0, err
-		}
-		if kind == ruleConfigurations {
-			input.Config, err = s.prepareRuleConfiguration(rq, o.Code, input.Config)
-			if err != nil {
-				return nil, 0, err
-			}
-			if items == nil {
-				items = map[string]*object{}
-				rq.tenant.Resources[kind] = items
-			}
-			items[o.Code] = o
 		}
 		input.Config = dropStaleRuleOptimization(kind, input.Config)
 		if err := s.configShape(kind, input.Config); err != nil {
@@ -622,13 +545,8 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		reviewRevision := o.DraftRevision
 		if len(input.Config) == 0 {
 			input.Config = o.Config
-		} else if kind == ruleConfigurations {
+		} else if kind == "scenes" {
 			reviewRevision++
-			prepared, err := s.prepareRuleConfiguration(rq, o.Code, input.Config)
-			if err != nil {
-				return nil, 0, err
-			}
-			input.Config = prepared
 		}
 		input.Config = dropStaleRuleOptimization(kind, input.Config)
 		if err := s.configShape(kind, input.Config); err != nil {
@@ -647,21 +565,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 			input.Config = prepared
 		}
-		if kind == ruleConfigurations {
-			resolved, err := ruleReleaseConfig(rq.tenant, input.Config)
-			if err != nil {
-				return nil, 0, err
-			}
-			input.Config = resolved
-		}
 		if err := s.validate(rq, kind, input.Config); err != nil {
 			return nil, 0, err
 		}
 		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
-		if kind == ruleConfigurations {
-			if err := requireEnabledRule(input.Config); err != nil {
-				return nil, 0, err
-			}
+		// 含启用规则的分析单元在发布前核对规则口径；纯单元按原流程校验。
+		if kind == "scenes" && sceneHasRules(input.Config) {
 			if err := requireNoRuleConflicts(input.Config); err != nil {
 				return nil, 0, err
 			}
@@ -699,7 +608,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return response, 200, nil
 	case action == "publish" && method == http.MethodPost:
 		return s.publish(rq, kind, o)
-	case (isService(kind) || kind == "scenes" || kind == ruleConfigurations || kind == "topics") && (action == "enable" || action == "disable") && method == http.MethodPost:
+	case (isService(kind) || kind == "scenes" || kind == "topics") && (action == "enable" || action == "disable") && method == http.MethodPost:
 		if !rq.canManageObject(kind, o) {
 			return nil, 0, denied()
 		}
@@ -722,7 +631,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			}
 		}
 		// 单元或规则启停会改变主题的可选范围，通知已打开的编辑页重新读取发布状态。
-		if kind == "topics" || kind == "scenes" || kind == ruleConfigurations {
+		if kind == "topics" || kind == "scenes" {
 			rq.tenant.ReleaseRevision++
 		}
 		rq.audit(objectTypes[kind]+"."+action, o.Code)
@@ -770,18 +679,13 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_scene_effect_cards WHERE tenant_id=$1 AND scene_code=$2", rq.tenant.ID, o.Code); err != nil {
 			return nil, 0, err
 		}
-		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind IN ('scenes', 'rule-configurations') AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
-			return nil, 0, err
-		}
-	}
-	if kind == ruleConfigurations {
-		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind=$2 AND object_code=$3", rq.tenant.ID, kind, o.Code); err != nil {
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind='scenes' AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
 			return nil, 0, err
 		}
 	}
 	now := time.Now().UTC()
 	o.DeletedAt = &now
-	if o.CurrentVersion != nil && (kind == "scenes" || kind == ruleConfigurations) {
+	if o.CurrentVersion != nil && (kind == "scenes") {
 		rq.tenant.ReleaseRevision++
 	}
 	if isService(kind) {
@@ -868,8 +772,8 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if len(input.Expected) == 0 || json.Unmarshal(input.Expected, &expected) != nil || (expected != nil && *expected < 1) {
 		return nil, 0, invalid("请输入预期的当前版本", "/expectedCurrentVersion")
 	}
-	if input.ExpectedUnit != nil && (kind != ruleConfigurations || *input.ExpectedUnit < 1) {
-		return nil, 0, invalid("请输入已校验的分析单元发布版本", "/expectedAnalysisUnitVersion")
+	if input.ExpectedUnit != nil {
+		return nil, 0, invalid("分析单元直接发布，无需指定绑定版本", "/expectedAnalysisUnitVersion")
 	}
 	hash := publicationFingerprint(input.DraftRevision, expected, input.ChangeNote, input.ExpectedUnit)
 	// 旧版发布回执仍可重放，同一幂等键不能替换已确认内容。
@@ -877,8 +781,8 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		hash = fingerprint([]string{hash, input.VerifiedDigest, input.TopicReviewDigest})
 	}
 	if input.RuleReviewDigest != "" {
-		if kind != ruleConfigurations {
-			return nil, 0, invalid("仅规则发布可确认口径", "/ruleReviewDigest")
+		if kind != "scenes" {
+			return nil, 0, invalid("仅分析单元发布可确认规则口径", "/ruleReviewDigest")
 		}
 		hash = fingerprint([]string{hash, input.RuleReviewDigest})
 	}
@@ -913,21 +817,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	if kind == ruleConfigurations {
-		if err := checkRuleUnitAvailable(rq.tenant, o.Code, ruleConfigurationUnitCode(rq.tenant, o.Code)); err != nil {
-			return nil, 0, err
-		}
-		var err error
-		publishedConfig, err = ruleReleaseConfig(rq.tenant, o.Config)
-		if err != nil {
-			return nil, 0, err
-		}
-		if input.ExpectedUnit != nil && ruleUnitBinding(publishedConfig).Version != *input.ExpectedUnit {
-			return nil, 0, issue(409, "VERSION_CONFLICT", "分析单元发布版本已变更，请重新校验后发布规则。", "/expectedAnalysisUnitVersion")
-		}
-		if err := requireEnabledRule(publishedConfig); err != nil {
-			return nil, 0, err
-		}
+	// 含启用规则的单元随发布一并核对口径并冻结已试算的计算包。
+	withRules := kind == "scenes" && sceneHasRules(publishedConfig)
+	if withRules {
 		if err := requireNoRuleConflicts(publishedConfig); err != nil {
 			return nil, 0, err
 		}
@@ -935,7 +827,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if err := s.validate(rq, kind, publishedConfig); err != nil {
 		return nil, 0, err
 	}
-	if kind == ruleConfigurations {
+	if withRules {
 		var err error
 		review, err = s.prepareRuleReview(rq, o, publishedConfig, o.DraftRevision)
 		if err != nil {
@@ -964,7 +856,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	if kind == "scenes" || kind == ruleConfigurations {
+	if kind == "scenes" {
 		if err := s.validateLocalResultAtPublish(rq, publishedConfig); err != nil {
 			return nil, 0, err
 		}
@@ -1031,20 +923,17 @@ type reference struct {
 
 // reference 读取章节的实际执行对象。自动绑定与旧式直接引用都执行规则计算包。
 func (s section) reference() reference {
-	if s.hasBoundRule() {
-		return reference{ruleConfigurations, s.BoundRule.Code, s.BoundRule.Version}
-	}
 	if s.FollowCurrent {
 		s.Version = 0
 	}
-	return ruleTarget(s.Scene, s.Version, s.RuleConfiguration)
+	return reference{"scenes", s.Scene, s.Version}
 }
 
 func (b ruleBinding) reference() reference {
 	if b.FollowCurrent {
 		b.Version = 0
 	}
-	return ruleTarget(b.Scene, b.Version, b.RuleConfiguration)
+	return reference{"scenes", b.Scene, b.Version}
 }
 
 func (cfg serviceConfig) topicReference() reference {
@@ -1058,40 +947,16 @@ func (cfg serviceConfig) hasVerifiedOutput() bool {
 	return slices.ContainsFunc(cfg.Sections, func(section publicSection) bool { return len(section.Datasets) > 0 })
 }
 
-func ruleTarget(code string, number int, rules bool) reference {
-	kind := "scenes"
-	if rules {
-		kind = ruleConfigurations
-	}
-	return reference{kind, code, number}
-}
-
 func (rq *request) canAccessReference(ref reference) bool {
-	if rq.ownerMode && (ref.Kind == ruleConfigurations || ref.Kind == "scenes") && rq.referencesOwnedTopic(ref) {
+	if rq.ownerMode && ref.Kind == "scenes" && rq.referencesOwnedTopic(ref) {
 		return true
-	}
-	if ref.Kind == ruleConfigurations {
-		return ruleConfigurationAccess(rq, ref.Code) != ""
 	}
 	return rq.objectAccess(rq.tenant.Resources[ref.Kind][ref.Code]) != ""
 }
 
+// snapshot 读取引用的已发布版本；分析单元版本自带规则与计算包，无需再合并。
 func (r reference) snapshot(t *tenantState) *version {
-	v := r.storedSnapshot(t)
-	if v == nil || r.Kind != ruleConfigurations {
-		return v
-	}
-	raw, err := effectiveRuleConfig(t, v.Config)
-	if err != nil {
-		return nil
-	}
-	// 已确认的版本不可静默跟随新的分析单元。已发布服务仍从自己的清单取绑定版本。
-	if v.RuleReview != nil && ruleUnitBinding(raw).Version != v.RuleReview.UnitVersion {
-		return nil
-	}
-	effective := *v
-	effective.Config = raw
-	return &effective
+	return r.storedSnapshot(t)
 }
 
 func (r reference) storedSnapshot(t *tenantState) *version {
@@ -1109,8 +974,6 @@ func (r reference) storedSnapshot(t *tenantState) *version {
 func references(kind string, raw json.RawMessage) []reference {
 	items := []reference{}
 	switch kind {
-	case ruleConfigurations:
-		items = append(items, unitReference(raw))
 	case "topics":
 		cfg, _ := configDecode[topicConfig](raw)
 		for _, section := range cfg.Sections {
@@ -1184,14 +1047,7 @@ func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
 	if strings.TrimSpace(nameOf(raw)) == "" {
 		return badConfig("/config/name", "请输入名称")
 	}
-	if kind == "scenes" || kind == ruleConfigurations {
-		if kind == ruleConfigurations {
-			var err error
-			raw, err = ruleReleaseConfig(rq.tenant, raw)
-			if err != nil {
-				return err
-			}
-		}
+	if kind == "scenes" {
 		cfg, err := engine.DecodeConfig(raw)
 		if err != nil {
 			return err

@@ -422,11 +422,35 @@ func (d chainDictionary) compileChain(text string, base engine.Measure) (engine.
 		m.Unit = "条"
 		m.Precision = 0
 	}
-	in, rest, e := d.chainInput(calls)
-	if e != nil {
-		return m, e
+	// 只选数据集并按字段筛选的链也是明细输出：整条链绑定为明细关系，交付筛选后的行。
+	if !slices.ContainsFunc(calls[1:], func(c chainCall) bool { return c.Method != "filter" && c.Method != "input" }) {
+		q, err := d.bindRelation(calls)
+		if err != nil {
+			return m, err
+		}
+		m.Left = engine.MeasureInput{Dataset: q.Dataset, Op: "rows", Relation: q}
+	} else {
+		in, rest, e := d.chainInput(calls)
+		if e != nil {
+			return m, e
+		}
+		m.Left = in
+		if err := d.compileTail(&m, rest); err != nil {
+			return m, err
+		}
 	}
-	m.Left = in
+	// 明细输出按行列交付，不带数值单位与小数位。
+	if m.Detail() {
+		m.Unit, m.Precision = "", 0
+	}
+	if err := validateChainDefaults(m); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// compileTail 解析明细或聚合之后的公式、换算与结果步骤。
+func (d chainDictionary) compileTail(m *engine.Measure, rest []chainCall) error {
 	if len(rest) > 0 && rest[0].Stage == "formula" {
 		c := rest[0]
 		rest = rest[1:]
@@ -437,16 +461,16 @@ func (d chainDictionary) compileChain(text string, base engine.Measure) (engine.
 		if len(c.args) > 0 {
 			right, tail, e := d.chainInput(c.args[0].([]chainCall))
 			if e != nil {
-				return m, e
+				return e
 			}
 			if len(tail) != 0 || right.Op == "rows" {
-				return m, errors.New("右侧输入应在聚合后结束")
+				return errors.New("右侧输入应在聚合后结束")
 			}
 			m.Right = &right
 			if len(c.args) == 2 {
 				m.Join = c.str(1)
 				if m.Join != "manyToOne" {
-					return m, errors.New("可选关联方式仅限 manyToOne")
+					return errors.New("可选关联方式仅限 manyToOne")
 				}
 			}
 		}
@@ -455,15 +479,13 @@ func (d chainDictionary) compileChain(text string, base engine.Measure) (engine.
 		m.ScaleParam = rest[0].params[0]
 		m.Scale = rest[0].str(0)
 		if m.Scale == "" {
-			return m, errors.New("换算倍数不能为空")
+			return errors.New("换算倍数不能为空")
 		}
 		rest = rest[1:]
 	}
+	var err error
 	m.Steps, err = d.resultSteps(rest)
-	if err == nil {
-		err = validateChainDefaults(m)
-	}
-	return m, err
+	return err
 }
 
 // compileProposals 将每个指标分别解析，标出错误所属指标，保留规则绑定供 freezeOperators 检查覆盖范围。
@@ -539,4 +561,19 @@ func (d chainDictionary) datasetID(ref string) (string, error) {
 		return "", e
 	}
 	return "", err
+}
+
+// verifiedChains 要求每一条建议都能重新解析并通过覆盖矩阵、字段和单位检查。任何一条无效就拒绝整组。
+func (d chainDictionary) verifiedChains(items []engine.RuleChain, rules []engine.RuleCoverage) ([]engine.Measure, error) {
+	if len(items) == 0 || len(items) > 48 {
+		return nil, fmt.Errorf("需提供 1 至 48 条完整指标链")
+	}
+	ms, err := d.compileProposals(items)
+	if err != nil {
+		return nil, err
+	}
+	if err = engine.CheckMeasures(ms, rules, d.types); err != nil {
+		return nil, err
+	}
+	return ms, nil
 }

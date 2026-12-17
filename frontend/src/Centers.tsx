@@ -1,6 +1,6 @@
 import { useIndicator } from './Motion'
 import { type MouseEvent, type ReactNode, useRef, useState } from 'react'
-import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, SlidersHorizontal, GitBranch, Library, Boxes, Box, FlaskConical, History, ListTree, Waypoints, Bug, ListChecks, BookMarked, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
+import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, GitBranch, Library, Boxes, Box, FlaskConical, History, ListTree, Waypoints, Bug, ListChecks, BookMarked, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
 import { admin, collect, permitted, recordPath, withBase, type Resource } from './api'
 import { Badge, Button, Card, Empty, ErrorNotice, Loading, PageHead, SearchInput, TableScroll, useLoad } from './ui'
 import { TopicAPIDocumentPanel } from './TopicAPIDocument'
@@ -16,7 +16,7 @@ export type CenterProps = {
 // 路由、菜单和默认落点使用同一份权限表，旧链接继续指向原编辑器。
 const areas: [string, typeof Database, [string, string, ...string[]][]][] = [
   ['数据中心', Database, [['sources', '数据源管理', 'source.read'], ['datasets', '数据集目录', 'source.read']]],
-  ['分析中心', Layers3, [['scenes', '分析单元', 'scene.read'], ['rule-configurations', '规则配置', 'scene.read'],
+  ['分析中心', Layers3, [['scenes', '分析单元', 'scene.read'],
     ['topics', '分析主题', 'topic.read'], ['versions', '版本管理', 'scene.read', 'topic.read', 'conclusionService.read']]],
   ['算子中心', Blocks, [['operators', '内置算子', 'scene.read'], ['custom-operators', '自订算子', 'scene.read'],
     ['compositions', '组合算子', 'scene.read'], ['operator-tests', '算子测试', 'scene.read'], ['operator-versions', '版本管理', 'scene.read']]],
@@ -30,7 +30,7 @@ export const navModules = areas.flatMap(([area, , pages]) => pages.map(([key, la
 
 /** 折叠后各入口仍有独立图标和名称。每个键直接对应权限表中的页面。 */
 const symbols: Record<string, LucideIcon> = {
-  sources: DatabaseZap, datasets: Table2, scenes: Layers3, 'rule-configurations': SlidersHorizontal,
+  sources: DatabaseZap, datasets: Table2, scenes: Layers3,
   topics: BookOpen, versions: GitBranch, operators: Library, 'custom-operators': Box,
   compositions: Boxes, 'operator-tests': FlaskConical, 'operator-versions': History, flows: ListTree,
   designer: Waypoints, debug: Bug, runs: ListChecks, 'service-catalog': BookMarked,

@@ -48,8 +48,11 @@ type OperatorRun struct {
 	// 分组和去重键可排序回读，不把所有不同值放入常驻映射。
 	metric *spillScope
 	large  map[string]*rowStore
-	Stats  OperatorStats
-	Trace  map[string]*OperatorTrace
+	// details 按 relRows 节点保存明细输出；tables 在 Finish 结束后按指标顺序交付。
+	details map[string]*DetailTable
+	tables  []DetailTable
+	Stats   OperatorStats
+	Trace   map[string]*OperatorTrace
 }
 
 // NewOperatorRun 为通过审批的指标构造拓扑。请求裁剪后只构造被选中的分支，绝不复用上次状态。
@@ -66,7 +69,7 @@ func NewOperatorRun(ms []Measure) (*OperatorRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &OperatorRun{large: map[string]*rowStore{}, graph: g, measures: ms, groups: map[string]map[string]*groupValue{}, read: map[string]bool{}}
+	r := &OperatorRun{details: map[string]*DetailTable{}, large: map[string]*rowStore{}, graph: g, measures: ms, groups: map[string]map[string]*groupValue{}, read: map[string]bool{}}
 	r.Stats.Nodes = len(g.Nodes)
 	for _, m := range ms {
 		for _, in := range m.Inputs() {

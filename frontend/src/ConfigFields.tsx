@@ -104,9 +104,7 @@ function versionKey(code: string, version: unknown) {
 
 export function ServiceFields({ config, change, readOnly, base, type }: EditProps & { base: string; type: ServiceType }) {
   const versions = useLoad(signal => published(base, 'topics', signal), base + '/' + type + '/targets')
-  const scenes = useLoad(signal => Promise.all([
-    published(base, 'rule-configurations', signal), published(base, 'scenes', signal),
-  ]).then(groups => groups.flat()), base + '/' + type + '/scenes')
+  const scenes = useLoad(signal => published(base, 'scenes', signal), base + '/' + type + '/scenes')
   const targets = versions.data ?? []
   const dataSections = arrayValue<JsonObject>(config.sections)
   const topicKey = versionKey(textValue(config.topicCode), config.topicFollowCurrent ? 'current' : config.topicVersion)

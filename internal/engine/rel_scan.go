@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 )
 
 // outputFields 逐级校验所有来源和输出列，后续聚合只可引用明细链保留或生成的字段。
@@ -183,4 +184,88 @@ func evaluateRelations(ms []Measure, data map[string]Result, totals map[string][
 		}
 	}
 	return r.Finish(ctx, totals)
+}
+
+// DetailRowLimit 是一个明细输出最多交付的行数；超出部分只计入总数，报告注明已截取。
+const DetailRowLimit = 1000
+
+// DetailTable 是明细输出的交付结果：列按明细链的输出顺序，值已按列类型转换为可展示的值。
+// Total 是完整执行后的行数，Rows 最多保留 DetailRowLimit 行。
+type DetailTable struct {
+	Metric  int         `json:"metric"`
+	Columns []RelColumn `json:"columns"`
+	Rows    [][]any     `json:"rows"`
+	Total   int         `json:"total"`
+}
+
+// Truncated 表示还有未交付的行。
+func (t DetailTable) Truncated() bool { return t.Total > len(t.Rows) }
+
+// detailRows 在全部来源读取完成后执行明细链，逐页转换取值并只保留前 DetailRowLimit 行。
+// 与 consumeRelation 一样要求每个来源都已完整读取，避免用不完整的数据交付明细。
+func (r *OperatorRun) detailRows(ctx context.Context, n OperatorNode) (*DetailTable, error) {
+	in := *n.Input
+	for _, src := range in.Sources() {
+		if !r.read[src.ScanKey()] {
+			return nil, errors.New("缺少已完成的明细来源")
+		}
+	}
+	if r.stream == nil {
+		return nil, errors.New("未收到明细投影")
+	}
+	r.stream.scope.ctx = ctx
+	out := &DetailTable{}
+	err := r.stream.Walk(in.Relation, func(t RelTable) error {
+		out.Columns = t.Columns
+		out.Total += len(t.Rows)
+		for _, v := range t.Rows {
+			if len(out.Rows) >= DetailRowLimit {
+				break
+			}
+			row := make([]any, len(v))
+			for j := range v {
+				value, err := t.Value(v, j)
+				if err != nil {
+					return err
+				}
+				row[j] = value
+			}
+			out.Rows = append(out.Rows, row)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Tables 返回最近一次 Finish 交付的明细输出，按指标顺序排列；Metric 指向原指标下标。
+func (r *OperatorRun) Tables() []DetailTable { return r.tables }
+
+// EvaluateDetails 在一次性提供的完整数据上执行明细输出，供效果预览等已读取全量授权数据的调用方使用。
+// data 按数据集编号提供；带接口入参的扫描键也取同一数据集的结果。
+func EvaluateDetails(ctx context.Context, ms []Measure, data map[string]Result) ([]DetailTable, error) {
+	r, err := NewOperatorRun(ms)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	for _, node := range r.graph.Nodes {
+		if node.Op != "scan" {
+			continue
+		}
+		dataset, _, _ := strings.Cut(node.Dataset, "#")
+		input, ok := data[dataset]
+		if !ok {
+			return nil, errors.New("缺少明细输出所需的数据集")
+		}
+		if err = ScanOperators(ctx, node.Dataset, func(push func(Result) error) error { return push(input) }, r); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = r.Finish(ctx, nil); err != nil {
+		return nil, err
+	}
+	return r.Tables(), nil
 }

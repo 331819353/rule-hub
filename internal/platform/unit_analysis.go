@@ -229,7 +229,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v5", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v6", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
@@ -240,12 +240,6 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	datasets := sceneDatasets(cfg)
 	design := rulePreviewAnalysis(cfg, scene.Config)
 	ctx := rq.r.Context()
-	if err := rq.tx.Commit(ctx); err != nil {
-		return nil, 0, err
-	}
-	defer requestDeadline(rq, unitAnalysisBudget)()
-	ctx = rq.r.Context()
-	originalScope := s.previewGrantScope(rq, datasets)
 	var opt *engine.RuleOptimization
 	if executed, ok := standingPolish(input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()); ok {
 		opt = &executed
@@ -253,6 +247,12 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		draftOpt := draftRuleOptimization(input.Drafts)
 		opt = &draftOpt
 	}
+	if err := rq.tx.Commit(ctx); err != nil {
+		return nil, 0, err
+	}
+	defer requestDeadline(rq, unitAnalysisBudget)()
+	ctx = rq.r.Context()
+	originalScope := s.previewGrantScope(rq, datasets)
 
 	previewCache := s.unitPreviewCacheEntry(started, rq.tenant.ID, rq.account.user, kind, scene.Code, scene.Config, input.Drafts, opt, originalScope, rq.tenant.ParameterAssets, input.Params, input.UseBoundUnit)
 	var cached cachedUnitPreview
@@ -354,6 +354,12 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		p := asProblem(err)
 		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code}, 200, nil
 	}
+	return s.finishUnitPreview(rq, kind, scene, datasets, samples, statuses, job, report, originalScope, started, previewCache, input.Refresh)
+}
+
+// finishUnitPreview 复查版本与授权、核对样本后交付预览结果，并写入当日缓存与历史预览。
+func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, datasets []engine.Dataset, samples []effectSample, statuses []body, job *unitAnalysisJob, report *topicConclusionReport, originalScope string, started time.Time, previewCache dailyCacheEntry, refresh bool) (any, int, error) {
+	ctx := rq.r.Context()
 	if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 		return nil, 0, err
 	}
@@ -376,7 +382,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 				Datasets:    statuses,
 				TableScopes: tableScopes,
 			}
-			if input.Refresh {
+			if refresh {
 				previewCache.overwrite(rq, cacheVal)
 			} else {
 				previewCache.write(rq, cacheVal)

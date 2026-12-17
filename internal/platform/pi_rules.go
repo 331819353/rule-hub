@@ -448,9 +448,6 @@ func (s *Server) previewAgentScene(rq *request, kind, code string, revision int)
 func (s *Server) resolveAgentScene(rq *request, kind, code string, revision int, preview bool) (*object, error) {
 	obj := rq.tenant.Resources[kind][code]
 	access := rq.objectAccess(obj)
-	if kind == ruleConfigurations {
-		access = ruleConfigurationAccess(rq, code)
-	}
 	if obj == nil {
 		return nil, missing()
 	}
@@ -462,17 +459,7 @@ func (s *Server) resolveAgentScene(rq *request, kind, code string, revision int,
 			if err := checkRevision(obj, revision); err != nil {
 				return nil, err
 			}
-			if kind != ruleConfigurations {
-				return obj, nil
-			}
-			effective := *obj
-			var err error
-			if preview {
-				effective.Config, err = previewRuleConfig(rq.tenant, code, obj.Config)
-			} else {
-				effective.Config, err = effectiveRuleConfig(rq.tenant, obj.Config)
-			}
-			return &effective, err
+			return obj, nil
 		}
 	}
 	return nil, denied()
@@ -552,12 +539,12 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	}
 	rq.r = rq.r.WithContext(s.withAdminPiSession(rq, piRulePreview, kind, scene.Code, "draft"))
 	if operation == "rule-optimization" {
-		defer requestDeadline(rq, rulePolisherBudget+qualifyTotalBudget+stmtQualifyBudget+15*time.Second)()
+		defer requestDeadline(rq, 2*rulePolishAttemptBudget+qualifyTotalBudget+stmtQualifyBudget+15*time.Second)()
 		rq.acceptPreviewStream()
 		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts, input.Refresh)
 	}
 	input.Optimization = adoptedRuleOptimization(input)
-	if kind == ruleConfigurations {
+	if kind == "scenes" {
 		rq.acceptRulePreviewActivity()
 	}
 	return s.analyzeUnitPreview(rq, kind, scene, cfg, input)
@@ -568,7 +555,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v4", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v5", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 func optimizationRuleText(rules []engine.AgentRule) []body {
@@ -595,8 +582,9 @@ func (s *Server) optimizationDatasetNames(rq *request, cfg engine.Config) map[st
 	return names
 }
 
-// optimizeSceneRules uses Go's dedicated fixed-LLM rule polisher (temperature=0,
-// strict JSON output) with field dictionary verification and Redis daily cache.
+// optimizeSceneRules 通过 DeerFlow 规则润色技能（rule-polish，经 MCP 读取草稿与字段字典、提交结果）
+// 把逻辑与样式草稿整理为计算、过滤、展示三类规则卡片，平台校验覆盖与类别后，
+// 再由独立的固定模型复核断言，结果按天缓存。润色不生成算子链，算子链在发布时由规则独立编制。
 func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts, refresh bool) (any, int, error) {
 	started := time.Now()
 	sent := drafts.forOptimization()
@@ -633,15 +621,6 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
 	metaFields := s.optimizationDatasetFields(rq, cfg)
-	// 先在当前读取事务中取得算子版本，后续模型调用不持有租户锁。
-	var dict chainDictionary
-	if kind == ruleConfigurations && len(sent.Logic) > 0 {
-		list, e := rq.operatorCatalog()
-		if e != nil {
-			return nil, 0, e
-		}
-		dict, _ = s.modelDictionary(rq, cfg, &ruleReview{Datasets: names}, list)
-	}
 	fields := s.enrichOptimizationDatasetSamples(rq, cfg, metaFields)
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
@@ -652,26 +631,27 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		"datasetFields": fields,
 		"parameters":    polishParameters(cfg, rq.tenant.ParameterAssets),
 	}
-	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, body{"request": input, "dictionary": dict})
+	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, body{"request": input})
 	var result engine.RuleOptimization
 	hit := !refresh && readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
 		return currentRuleOptimization(candidate, drafts.Logic, drafts.Style, datasetIDs)
 	})
 	var optimizationErr error
 	switch {
-	case !hit && s.rulePolisher == nil:
-		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则润色模型", "")
+	case !hit && s.skillAgent() == nil:
+		optimizationErr = issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用规则润色智能体", "")
 	case !hit:
 		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
 			activity = stream.sendPiActivity
 			if err := activity(piActivity{Stage: "requested", Message: fmt.Sprintf(
-				"已读取「%s」的规则修订 %d，正在调用固定规则润色模型整理 %d 条逻辑草稿与 %d 条样式草稿。",
+				"已读取「%s」的规则修订 %d，正在由规则润色技能把 %d 条逻辑草稿与 %d 条样式草稿整理为计算、过滤、展示规则。",
 				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))}); err != nil {
 				return nil, 0, err
 			}
 		}
-		result, optimizationErr = s.rulePolisher.polish(ctx, input, sent, activity)
+		meta := mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}
+		result, optimizationErr = s.runRulePolish(ctx, meta, rulePolishTask{Title: cfg.Name, Input: input, Sent: sent}, activity)
 	}
 	if optimizationErr != nil && (ctx.Err() != nil || !recoverablePiFailure(optimizationErr)) {
 		return nil, 0, optimizationErr
@@ -727,12 +707,6 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		result.DraftFingerprint = draftFingerprint
 		// 记录来源草稿：之后修改草稿，这份润色仍按来源草稿校验并持续生效，直到再次润色。
 		result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
-		if kind == ruleConfigurations {
-			s.polishChains(rq, cfg, dict, &result)
-			if err := s.recheckAgentScene(rq, kind, scene); err != nil {
-				return nil, 0, err
-			}
-		}
 		if !refresh {
 			cache.write(rq, result)
 		}

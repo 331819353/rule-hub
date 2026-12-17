@@ -545,6 +545,11 @@ tbody th.management-description {
 .trial-results [data-tone="warning"] :is(b, strong:last-child) { color: var(--danger-hover); }
 .trial-results [data-tone="positive"] :is(b, strong:last-child) { color: var(--success-text); }
 .trial-results [data-tone="muted"] { color: var(--muted); }
+/* 明细输出的试算结果：整宽表格，首列左对齐、其余居中。 */
+.trial-results > .trial-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.trial-results > .trial-detail > strong { text-align: left; color: var(--text); }
+.trial-results .trial-detail :is(th, td) { text-align: center; }
+.trial-results .trial-detail :is(thead th:first-child, tbody th) { text-align: left; }
 @container (max-width: 32rem) {
   .trial-results > div { grid-template-columns: 1fr; }
   .trial-results :is(b, strong:last-child) { text-align: left; }

@@ -153,9 +153,6 @@ func (meta previewHistoryMeta) publicBody() body {
 func (s *Server) getRulePreviewHistory(rq *request, kind, code string) (any, int, error) {
 	obj := rq.tenant.Resources[kind][code]
 	access := rq.objectAccess(obj)
-	if kind == ruleConfigurations {
-		access = ruleConfigurationAccess(rq, code)
-	}
 	if obj == nil || access == "" {
 		return nil, 0, missing()
 	}

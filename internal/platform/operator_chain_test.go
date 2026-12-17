@@ -116,7 +116,8 @@ func TestOperatorChainRoundTrip(t *testing.T) {
 func TestOperatorChainRejectsInvalidInput(t *testing.T) {
 	d := chainTestDictionary()
 	for _, text := range []string{
-		"", `.count()`, `datasource("不可用").count()`, `datasource("sales").filter("field","x")`,
+		// 只筛选不聚合的链是明细输出，见 TestDetailOutputChain。
+		"", `.count()`, `datasource("不可用").count()`, `datasource("不可用").filter("field","x")`,
 		`datasource("sales").group("city").filter("field","x").count()`, `datasource("sales").sum("同名")`,
 		`datasource("sales").filter("hidden","x").count()`, `datasource("sales").count().sum("amount")`,
 		`datasource("sales").count(); DROP TABLE sales`, `datasource("sales").count().sql("select")`,

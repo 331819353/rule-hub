@@ -29,20 +29,18 @@ func TestTopicCacheBusinessMidnight(t *testing.T) {
 }
 
 // Exercise the same manifest, normalized search and grant scopes used on a live
-// request, including a rule configuration that follows the unit's current version.
+// request, including a section that follows the analysis unit's current version.
 func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	client := redis.NewClient(&redis.Options{})
 	defer client.Close()
 	s := &Server{dailyCache: client}
 	n := 1
-	unit := &version{Version: 1, Config: json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析"}`)}
-	rule := &version{Version: 1, Config: json.RawMessage(`{"analysisUnitCode":"sales","analysisUnitVersion":1,"analysisUnitFollowCurrent":true,"ruleOptimization":{"summary":"按地区汇总"}}`)}
+	unit := &version{Version: 1, Config: json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析","ruleOptimization":{"summary":"按地区汇总"}}`)}
 	tenant := &tenantState{ID: "scope", Resources: map[string]map[string]*object{
-		"scenes":           {"sales": {CurrentVersion: &n, Versions: map[int]*version{1: unit}}},
-		ruleConfigurations: {"sales": {CurrentVersion: &n, Versions: map[int]*version{1: rule}}},
+		"scenes": {"sales": {CurrentVersion: &n, Versions: map[int]*version{1: unit}}},
 	}}
 	rq := &request{tenant: tenant}
-	topic := topicConfig{Name: "销售", DesignMarkdown: "说明异常", Sections: []section{{Code: "a", Scene: "sales", RuleConfiguration: true, FollowCurrent: true}},
+	topic := topicConfig{Name: "销售", DesignMarkdown: "说明异常", Sections: []section{{Code: "a", Scene: "sales", FollowCurrent: true}},
 		SearchParameters: []topicSearchParameter{{ParameterID: "regions", Name: "region", Type: "string", Shape: "list"}}}
 	c := &caller{ID: "reporter", Data: map[string]grant{"sales": {Organizations: []string{"east"}}}}
 	start := time.Date(2026, 12, 31, 15, 59, 59, 0, time.UTC)
@@ -78,13 +76,12 @@ func TestTopicCacheMatchesOnlyEquivalentInputs(t *testing.T) {
 	topic.DesignMarkdown += "与上月比较"
 	assertChanged("topic design", key(start, op, regions))
 	topic.DesignMarkdown = "说明异常"
-	raw := rule.Config
-	rule.Config = json.RawMessage(`{"analysisUnitCode":"sales","analysisUnitVersion":1,"analysisUnitFollowCurrent":true,"ruleOptimization":{"summary":"新规则"}}`)
+	raw := unit.Config
+	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析","ruleOptimization":{"summary":"新规则"}}`)
 	assertChanged("rule optimization", key(start, op, regions))
-	rule.Config = raw
-	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"新的单元思路"}`)
+	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"新的单元思路","ruleOptimization":{"summary":"按地区汇总"}}`)
 	assertChanged("unit design", key(start, op, regions))
-	unit.Config = json.RawMessage(`{"name":"sales","analysisMarkdown":"按地区分析"}`)
+	unit.Config = raw
 	c.Data["sales"] = grant{Organizations: []string{"west"}}
 	assertChanged("row authorization", key(start, op, regions))
 	c.Data["sales"] = grant{Organizations: []string{"east"}}

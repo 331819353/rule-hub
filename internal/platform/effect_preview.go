@@ -254,12 +254,6 @@ func (s *Server) topicEffectUnit(rq *request, unit section, useDrafts bool) (*ve
 		return s.publishedEffectUnit(rq, ref)
 	}
 	raw := obj.Config
-	if ref.Kind == ruleConfigurations {
-		var err error
-		if raw, err = previewRuleConfig(rq.tenant, ref.Code, obj.Config); err != nil {
-			return nil, engine.Config{}, err
-		}
-	}
 	cfg, err := engine.DecodeConfig(raw)
 	if err == nil && !s.sceneConfigAccess(rq, cfg, false) {
 		err = denied()

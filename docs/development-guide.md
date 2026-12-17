@@ -14,9 +14,9 @@
 | --- | --- | --- |
 | Go 系统能力底座 | `cmd/rulehub`、`internal/platform`、`internal/engine`、`internal/connectors` | 身份与会话、数据源与结果表连接器、字段/组织授权、分析单元样本预览、固定 LLM 规则润色（`rule_polisher.go`）、规则配置与主题发布事务、对外结论网关（限流/异步作业/审计） |
 | 双域 MCP Server | `internal/platform/`（`/internal/v1/mcp/rule-config`、`/internal/v1/mcp/analysis-topic`） | 签发短时 `Scoped Execution Token`，按 JSON-RPC 2.0 over HTTP 暴露确定性工具：`get_unit_context`、`declare_assertions`、`process_dataset`、`verify_processing`、`query_dataset`、`compute`、`submit_unit_conclusion` 与 `get_topic_context`、`get_unit_conclusions`、`submit_topic_conclusion` |
-| 双域标准 Skills | `skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
+| 标准 Skills | `skills/rule-polish/SKILL.md`、`skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明规则润色（三类规则）、单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
 | DeerFlow 智能体服务 | `agent/rulehub_agent/`（底座 `agent/deerflow/`，固定上游版本） | Python + FastAPI 服务，暴露 `POST /internal/v1/agent/run`。`mcp_run.py` 以 DeerFlow 的 `create_deerflow_agent` 建图，中间件负责轮次与退回上限、上下文预算和顺序执行工具；`mcp_client.py` 为 MCP HTTP JSON-RPC 2.0 客户端；`conclusion_stream.py` 产生对外 SSE 结论流 |
-| React 管理台 | `frontend/src/` | 资产管理、分析单元、规则配置（固定 LLM 润色 + 结构化单元结论预览）、分析主题（仅结论输出 + 主题结论预览）、版本与 API Key 管理（无工作区排错助手） |
+| React 管理台 | `frontend/src/` | 资产管理、分析单元（含规则配置页签：固定 LLM 润色 + 结构化单元结论预览）、分析主题（仅结论输出 + 主题结论预览）、版本与 API Key 管理（无工作区排错助手） |
 | 外部 SDK 与 MCP 适配器 | `sdk/rulehub.py`、`sdk/mcp_server.py` | 零第三方依赖的 Python 仅结论客户端，以及基于官方 MCP Python SDK 的只读 stdio 适配器 |
 
 ## 数据源、登记与授权
@@ -34,11 +34,13 @@
 - 物理列裁剪在校验完整表结构后执行，仅读取本次查询所需的展示列、规则/过滤列、组织列与排序键列，防止未授权字段泄漏并及时发现列漂移（返回 `409 CONFIGURATION_UNAVAILABLE`）。
 - 授权条件（`organizationIds` 与可计算/可读字段）始终与固定过滤条件、业务参数条件取交集。
 
-## 固定 LLM 规则润色能力
+## 规则润色技能（rule-polish）
 
-- 实现位于 Go 后端（`internal/platform/rule_polisher.go`），直接调用 OpenAI 兼容 Chat Completions 接口（固定 `temperature=0`、严格 JSON Schema 结构化输出），不经过智能体服务。
-- **配置回退**：优先读取 `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`）；任一项未配置时自动回退至 `RULEHUB_PI_MODEL_*`，并兼容带或不带 `/v1` 后缀的基础地址。
-- **输入与校验**：仅向模型提交逻辑/样式规则草稿、适用数据集范围与登记字段字典（不含任何原始业务行或凭据）；结果经过 `validateRuleOptimization` 校验并输出 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes` 与 `validationNotes`。
+- 规则润色是 DeerFlow 智能体的一个 Skill + MCP 能力：技能说明在 `skills/rule-polish/SKILL.md`，MCP 端点 `POST /internal/v1/mcp/rule-polish`（`internal/platform/mcp_rule_polish.go`），每次润色签发一个短时执行令牌。
+- **只做规则整理**：技能把逻辑与样式草稿润色为三类卡片——计算规则（`category: calculation`，指标口径、统计方式、分组与公式）、过滤规则（`filter`，哪些数据或对象参与）、展示规则（`display`，排序、强调、颜色、标签与文案）。一条草稿同时含过滤与计算时拆成多张卡片；样式草稿只能润色为展示规则。润色不设计算子链、不查询业务数据，算子链在发布时由润色后的规则独立编制两路并试算核对。
+- **工具**：`get_polish_context` 返回单元名称、草稿（`ruleId`、名称、指令、适用数据集）、数据集名称、登记字段字典（含少量样例取值，不含业务数据行或凭据）与参数；`submit_polished_rules` 提交 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes`、`statementContext`。平台先逐条指出可修正的问题（缺少类别、类别与分组不符、引用不存在或其他分组的草稿、草稿未被覆盖），再按 `ValidateRuleOptimization` 的规则校验结构、数据集范围与断言字段，未通过时把反馈退回技能重新提交。
+- **独立复核仍用固定模型**：断言与表述断言的入库复核需要与润色者相互独立，由 Go 内置固定模型客户端（`internal/platform/rule_polisher.go`，OpenAI 兼容接口、`temperature=0`）执行；该客户端也用于发布时的算子链独立编制。配置优先读取 `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `_FILE`），未配置时回退至 `RULEHUB_PI_MODEL_*`。
+- 旧版润色保存的 `operatorChains` / `chainNote` 仅为读取已保存的草稿与版本而保留，平台不再使用；旧卡片没有 `category` 时，逻辑卡片按计算规则、样式卡片按展示规则展示，重新润色后按三类整理。
 - **缓存**　本机 Compose 默认使用共享 Redis 7.4 的 DB 0。按人员、数据授权、草稿及字段字典隔离润色和预览，使用 `rulehub:local:` 前缀及 `Asia/Shanghai` 次日零点到期时间。正式主题结论不使用预览缓存。宿主机运行可直接传入 `RULEHUB_REDIS_*`。兼容旧的 `RULEHUB_REDIS_URL` 仅限同一共享实例，不可混用两组配置。
 
 ## 双域 MCP 工具与确定性计算
@@ -99,7 +101,7 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 ### 确定性发布与版本语义
 
 - **分析单元发布版本**：校验数据范围、结果表、字段与参数绑定后，在事务内递增版本号并冻结快照。
-- **规则配置发布版本**：不再编译或试跑 JS 加工脚本。发布时确定性校验已绑定的分析单元发布版本、数据集范围及已启用的规则结构，并冻结单元引用与已确认的润色规则快照。若当前 `ruleOptimization` 存在未解决的 `conflicts`，返回 HTTP 422 `RULE_OPTIMIZATION_CONFLICTS` 阻断发布；若缺少任何已启用的逻辑/样式规则，返回 HTTP 422 `INVALID_CONFIGURATION`。
-- **分析主题发布版本**：校验各章节引用的规则配置或分析单元版本、统一检索参数与跨参数约束，仅允许输出类型为结论（`outputs: { conclusions: true }`；历史数据库记录中的旧字段静默兼容反序列化）。
+- **含规则的分析单元发布版本**：不再编译或试跑 JS 加工脚本。发布时确定性校验数据集范围及已启用的规则结构，并在单元版本中冻结规则口径核对与计算包。没有启用规则的单元按纯单元发布。若当前 `ruleOptimization` 存在未解决的 `conflicts`，返回 HTTP 422 `RULE_OPTIMIZATION_CONFLICTS` 阻断发布；若缺少任何已启用的逻辑/样式规则，返回 HTTP 422 `INVALID_CONFIGURATION`。
+- **分析主题发布版本**：校验各章节引用的分析单元版本（含规则的版本须已冻结计算包）、统一检索参数与跨参数约束，仅允许输出类型为结论（`outputs: { conclusions: true }`；历史数据库记录中的旧字段静默兼容反序列化）。
 - **并发与幂等**：所有保存携带 `draftRevision` 做乐观锁控制；所有发布携带 `expectedCurrentVersion` 与 `Idempotency-Key` 保证并发重试幂等；历史版本可恢复为新草稿后递增发布新版本，不影响已固定引用旧版本的下游主题或 API 订阅。
 - **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额与执行归档逻辑（主题结论不缓存，每次调用实时生成），重取 `executionId` 时实时复查当前凭据与表级数据授权。

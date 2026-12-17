@@ -18,22 +18,14 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			view["config"] = body{"name": nameOf(v.Config)}
 			delete(view, "rulePackage")
 		} else {
-			if kind == "scenes" || kind == ruleConfigurations {
+			if kind == "scenes" {
 				if params := rq.tenant.versionChainParameters(v); len(params) > 0 {
 					view["chainParameters"] = params
 				}
 			}
-			if kind == ruleConfigurations {
-				// 仅向有权查看原配置的人展示该版本确认的范围。
-				if v.RuleReview != nil && rq.objectAccess(o) == "edit" {
-					view["ruleReview"] = v.RuleReview
-				}
-				// 已核对的版本只显示确认时的单元，避免将旧口径与新单元混在一起。
-				if v.RuleReview == nil {
-					if effective, err := effectiveRuleConfig(rq.tenant, v.Config); err == nil {
-						view["config"] = effective
-					}
-				}
+			// 仅向有权编辑的人展示该版本发布时确认的规则口径。
+			if kind == "scenes" && v.RuleReview != nil && rq.objectAccess(o) == "edit" {
+				view["ruleReview"] = v.RuleReview
 			}
 			visible := []reference{}
 			for _, ref := range references(kind, v.Config) {
@@ -72,13 +64,6 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			}
 			if !s.canViewConfig(rq, kind, cfg) {
 				return nil, 0, denied()
-			}
-			if kind == ruleConfigurations {
-				effective, err := effectiveRuleConfig(rq.tenant, cfg)
-				if err != nil {
-					return nil, 0, err
-				}
-				cfg = effective
 			}
 			values = append(values, cfg)
 		}
@@ -122,7 +107,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 	if len(parts) == 1 && method == http.MethodGet {
 		return safeView(v), 200, nil
 	}
-	if len(parts) == 2 && parts[1] == "switch" && (kind == "scenes" || kind == ruleConfigurations || kind == "topics") {
+	if len(parts) == 2 && parts[1] == "switch" && (kind == "scenes" || kind == "topics") {
 		return s.switchVersion(rq, kind, o, v)
 	}
 	if len(parts) != 2 || method != http.MethodPost {
@@ -144,13 +129,6 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			return nil, 0, err
 		}
 		config := v.Config
-		if kind == ruleConfigurations {
-			var err error
-			config, err = effectiveRuleConfig(rq.tenant, config)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
 		if kind == "topics" {
 			var err error
 			config, err = topicDraftConfig(config)
@@ -160,11 +138,6 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		}
 		if !input.Apply {
 			return body{"config": config, "draftRevision": o.DraftRevision, "restoredFromVersion": v.Version, "issues": s.diagnostics(rq, kind, config)}, 200, nil
-		}
-		if kind == ruleConfigurations {
-			if err := checkRuleUnitAvailable(rq.tenant, o.Code, unitReference(config).Code); err != nil {
-				return nil, 0, err
-			}
 		}
 		if kind == "topics" {
 			if err := pruneTopicAttachments(rq, o, v.Config); err != nil {
@@ -571,9 +544,6 @@ func (s *Server) allVersions(rq *request) (any, int, error) {
 				continue
 			}
 			access := rq.objectAccess(o)
-			if kind == ruleConfigurations {
-				access = ruleConfigurationAccess(rq, o.Code)
-			}
 			if access == "" || (params.Has("code") && params.Get("code") != o.Code) {
 				continue
 			}

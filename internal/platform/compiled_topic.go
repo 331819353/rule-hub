@@ -21,11 +21,6 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 	if topic.Compiled != nil {
 		return nil, nil, invalid("不能提交已编制计划", "/config")
 	}
-	for _, unit := range topic.Sections {
-		if unit.hasBoundRule() && !rq.canAccessReference(unit.reference()) {
-			return nil, nil, sectionError(denied(), unit.Code, false)
-		}
-	}
 	if topic.ExecutionMode == "" {
 		for _, section := range topic.Sections {
 			if v := section.reference().snapshot(rq.tenant); v != nil && len(v.RulePackage) > 0 {
@@ -76,10 +71,11 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 			return nil, nil, missing()
 		}
 		// 纯单元没有业务公式。固定按授权数据集计数，不擅自生成金额、比率或开放式结论。
-		if unit.reference().Kind == "scenes" {
+		// 带规则的单元版本发布时已冻结计算包，走下方的规则路径。
+		if !hasRulePackage(v) {
 			cfg, e := engine.DecodeConfig(v.Config)
-			if e != nil || len(cfg.AgentLogicRules)+len(cfg.AgentStyleRules) != 0 {
-				return nil, nil, blockedPlan("含业务规则的单元须先发布规则配置")
+			if e != nil || sceneHasRules(v.Config) {
+				return nil, nil, blockedPlan("「" + unit.Title + "」的规则尚未随分析单元发布，请重新发布该分析单元")
 			}
 			digest := s.planDependencies(rq.tenant, cfg, v.Config)
 			if digest == "" {
@@ -93,7 +89,7 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 		}
 		var p executionPackage
 		if json.Unmarshal(v.RulePackage, &p) != nil || v.RuleReview == nil || p.Verification == "" {
-			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无已验证计算包，请先发布对应规则配置")
+			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无已验证计算包，请重新发布该分析单元")
 		}
 		cfg, e := engine.DecodeConfig(v.Config)
 		if e != nil || !s.validExecutionPlan(rq.tenant, cfg, v.Config, p, v.RuleReview.Rules) {
@@ -103,9 +99,6 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 		inputs["rule/"+unit.Code] = plan.Bindings[unit.Code]
 		plan.Sections = append(plan.Sections, unit.Code)
 		versions := fmt.Sprintf("v%d", v.Version)
-		if unit.hasBoundRule() {
-			versions = fmt.Sprintf("单元 v%d · 规则 v%d", unit.Version, v.Version)
-		}
 		descriptions = append(descriptions, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s", unit.Title, versions, p.Period, p.Scope)))
 	}
 	for _, a := range topic.DesignAttachments {
@@ -264,6 +257,10 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 		}
 		warnings = append(warnings, pairedBudgetFindings(u.facts)...)
 		for _, block := range u.Report.Sections {
+			// 只有指标表的「业务提示」列是规则提示；明细表的列由明细链决定，不能当作提示。
+			if len(block.Columns) != 5 || block.Columns[4] != "业务提示" {
+				continue
+			}
 			for _, row := range block.Rows {
 				if len(row) == 5 && row[4] != "" {
 					warnings = append(warnings, fmt.Sprintf("%s · %s %s，%s，%s", u.Unit, row[0], row[1], row[3], row[4]))

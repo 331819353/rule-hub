@@ -87,7 +87,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   await test.step('平台管理统一显示核心入口，普通用户只管理自己的内容', async () => {
     expect((await page.request.get('/api/v1/admin/tenants')).status()).toBe(404)
     const sidebar = page.getByRole('complementary', { name: '主导航' })
-    await expect(sidebar.getByRole('link')).toHaveText(['资产管理', '分析单元', '规则配置', '分析主题', '平台管理'])
+    await expect(sidebar.getByRole('link')).toHaveText(['资产管理', '分析单元', '分析主题', '平台管理'])
     const entry = sidebar.getByRole('link', { name: '平台管理', exact: true })
     await entry.click()
     await expect(page).toHaveURL('/platform')
@@ -402,24 +402,25 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   })
 
   await test.step('未保存主题各自使用独立的预览身份', async () => {
-    const rulesPath = `/rule-configurations/${sceneCode}`
+    const rulesPath = `/scenes/${sceneCode}`
+    const unitDraft = await admin<Draft & { config: object; currentVersion: number }>('GET', rulesPath, {})
     const draft = await admin<Draft>('PUT', rulesPath + '/draft', {
-      draftRevision: 0, config: { analysisUnitVersion: 1, agentLogicRules: [{
+      draftRevision: unitDraft.draftRevision, config: { ...unitDraft.config, agentLogicRules: [{
         ruleId: 'count', type: 'aggregation', weight: 50, name: '总数', instruction: '统计记录总数', enabled: true,
       }] },
     })
     const { ruleReview } = await admin<{ ruleReview: { digest: string } }>('POST', rulesPath + '/validate', { draftRevision: draft.draftRevision })
     await admin('POST', rulesPath + '/publish', {
       ruleReviewDigest: ruleReview.digest,
-      draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '预览身份回归',
+      draftRevision: draft.draftRevision, expectedCurrentVersion: unitDraft.currentVersion, changeNote: '预览身份回归',
     }, 200, randomUUID())
     const ruleEditor = await page.context().newPage()
     try {
-      await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}`)
-      await test.step('规则配置统一从版本入口查看详情，兼容原版本历史链接', async () => {
+      await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=rules`)
+      await test.step('分析单元统一从版本入口查看详情，兼容原版本历史链接', async () => {
         await expect(ruleEditor.getByRole('link', { name: '版本历史' })).toHaveCount(0)
         await ruleEditor.getByRole('button', { name: '版本', exact: true }).click()
-        const versions = ruleEditor.getByRole('dialog', { name: '规则配置版本' })
+        const versions = ruleEditor.getByRole('dialog', { name: '分析单元版本' })
         await versions.getByRole('button', { name: '查看 v1 详情' }).click()
         await versions.getByRole('button', { name: '比较差异' }).click()
         await expect(versions.getByRole('heading', { name: '版本差异' })).toBeVisible()
@@ -430,13 +431,14 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
         await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=versions`)
         await expect(versions.getByRole('button', { name: '查看 v1 详情' })).toBeVisible()
         await versions.getByRole('button', { name: '关闭' }).click()
+        await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=rules`)
       })
       await ruleEditor.getByRole('button', { name: '添加逻辑规则草稿', exact: true }).click()
       await expect(ruleEditor.getByText('条件、动作与验收样例', { exact: true })).toHaveCount(0)
       const instruction = '当 amount 小于 7 时，标记为 复核'
       await ruleEditor.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill(instruction)
-      await ruleEditor.getByRole('button', { name: '保存草稿', exact: true }).click()
-      await expect(ruleEditor.getByText(/已保存草稿修订/)).toBeVisible()
+      await ruleEditor.getByRole('button', { name: '保存', exact: true }).click()
+      await expect(ruleEditor.getByText('已保存。', { exact: true })).toBeVisible()
       const edited = await admin<{ config: { agentLogicRules: { instruction: string; testCases?: unknown }[] } }>('GET', rulesPath, {})
       expect(edited.config.agentLogicRules[0].instruction).toBe(instruction)
       expect(edited.config.agentLogicRules[0].testCases).toBeUndefined()

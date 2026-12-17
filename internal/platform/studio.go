@@ -265,7 +265,7 @@ func operatorConsumers(rq *request) map[string][]string {
 			add([]engine.Measure{*a.Flow}, a.Name+" · "+a.Code+" v"+strconv.Itoa(a.Revision))
 		}
 	}
-	for code, obj := range rq.tenant.Resources[ruleConfigurations] {
+	for code, obj := range rq.tenant.Resources["scenes"] {
 		if obj.DeletedAt != nil || !rq.owns(obj.OwnerID) {
 			continue
 		}
@@ -275,7 +275,7 @@ func operatorConsumers(rq *request) map[string][]string {
 			}
 			var p struct{ Measures []engine.Measure }
 			if json.Unmarshal(v.RulePackage, &p) == nil {
-				add(p.Measures, "规则 "+code+" v"+strconv.Itoa(number))
+				add(p.Measures, "分析单元 "+nameOf(obj.Config)+" · "+code+" v"+strconv.Itoa(number))
 			}
 		}
 	}

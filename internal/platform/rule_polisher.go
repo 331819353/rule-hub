@@ -5,29 +5,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"rulehub/internal/engine"
 )
 
 const (
-	// rulePolisherBudget bounds one polishing attempt. Statement assertions
-	// make the structured output several times longer than cards alone, so
-	// rule sets with many branches need minutes, not seconds.
-	rulePolisherBudget      = 240 * time.Second
 	rulePolisherOutputLimit = 256 << 10
-	rulePolisherMaxAttempts = 2
 )
 
-// rulePolisher calls a dedicated fixed OpenAI-compatible Chat Completions model
-// at temperature=0 to polish rule drafts into structured cards, conflicts and
-// field dictionary notes without involving the agent service.
+// rulePolisher 是独立于智能体的固定模型客户端（OpenAI 兼容 Chat Completions，temperature=0）。
+// 规则润色已改由 DeerFlow 规则润色技能完成（mcp_rule_polish.go）；这个固定模型只用于需要与润色者
+// 相互独立的环节：断言与表述断言的独立复核（assertion_qualification.go、statement_qualification.go）
+// 以及发布时的算子链独立编制。
 type rulePolisher struct {
 	endpoint string
 	model    string
@@ -73,7 +66,9 @@ func normalizeChatCompletionsURL(raw string) (string, error) {
 	return trimmed + "/chat/completions", nil
 }
 
-const rulePolisherSystemPrompt = `你是 Rule Hub 的固定规则润色引擎。你的职责是将业务人员编写的逻辑规则草稿与样式规则草稿，结合各数据集的字段字典，整理为结构清晰、无歧义、可直接用于分析执行的中文业务规则，并检查规则冲突与字段核对提示。
+// statementFormatPrompt 是润色结果（卡片、断言与表述断言）的格式与规则说明，供固定模型复核修订
+// 表述断言时作为系统提示；规则润色技能的同一套要求写在 skills/rule-polish/SKILL.md。
+const statementFormatPrompt = `你是 Rule Hub 的规则断言复核者。以下是规则润色结果的格式与要求，用于理解卡片、断言与表述断言的含义；具体任务见用户消息。
 
 严格遵守以下要求：
 1. 只输出一个合法的 JSON 对象，不要包含任何 Markdown 代码块或额外解释文字。
@@ -182,78 +177,6 @@ type chatCompletionResponse struct {
 	} `json:"error,omitempty"`
 }
 
-func (p *rulePolisher) polish(ctx context.Context, input body, sent ruleDrafts, activity func(piActivity) error) (engine.RuleOptimization, error) {
-	var zero engine.RuleOptimization
-	userPayload, err := json.Marshal(input)
-	if err != nil {
-		return zero, err
-	}
-	if len(userPayload) > piInputLimit {
-		return zero, issue(422, "PI_INPUT_TOO_LARGE", "规则草稿或字段字典超出处理上限", "")
-	}
-	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
-	var feedback string
-	useJSONFormat := true
-	var lastErr error
-	for attempt := 1; attempt <= rulePolisherMaxAttempts; attempt++ {
-		if attempt > 1 && activity != nil {
-			if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("固定润色模型输出未通过校验，正在进行第 %d 次重试。", attempt)}); err != nil {
-				return zero, err
-			}
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, rulePolisherBudget)
-		started := time.Now()
-		rawContent, status, callErr := p.callChatCompletions(attemptCtx, requestID, string(userPayload), feedback, useJSONFormat)
-		cancel()
-		if callErr != nil {
-			// Retry once without response_format if the provider rejected the parameter.
-			if status == http.StatusBadRequest && useJSONFormat {
-				useJSONFormat = false
-				attempt--
-				continue
-			}
-			lastErr = callErr
-			slog.WarnContext(ctx, "rule polisher request failed", "request_id", requestID, "attempt", attempt,
-				"error", callErr, "duration_ms", time.Since(started).Milliseconds())
-			if attempt == rulePolisherMaxAttempts || !retryablePiFailure(callErr) || !waitPiRetry(ctx, rulePolisherBudget/2) {
-				return zero, callErr
-			}
-			continue
-		}
-		if activity != nil {
-			if err := activity(piActivity{Stage: "validating", Message: "正在核验规则润色结果的结构与适用范围。"}); err != nil {
-				return zero, err
-			}
-		}
-		candidate, parseFeedback, ok := parsePolisherOutput(rawContent, sent)
-		if ok {
-			return candidate, nil
-		}
-		lastErr = invalidPiOutput()
-		feedback = parseFeedback
-		slog.WarnContext(ctx, "rule polisher output rejected", "request_id", requestID, "attempt", attempt,
-			"feedback", parseFeedback, "duration_ms", time.Since(started).Milliseconds())
-		if attempt == rulePolisherMaxAttempts || !waitPiRetry(ctx, rulePolisherBudget/2) {
-			return zero, lastErr
-		}
-	}
-	if lastErr == nil {
-		lastErr = invalidPiOutput()
-	}
-	return zero, lastErr
-}
-
-func (p *rulePolisher) callChatCompletions(ctx context.Context, requestID, userJSON, feedback string, useJSONFormat bool) (string, int, error) {
-	var followups []string
-	if feedback != "" {
-		followups = append(followups, "上一次输出未通过平台结构校验："+feedback+"。请严格按 JSON 结构重新输出完整结果。")
-	}
-	return p.chatOnce(ctx, requestID, rulePolisherSystemPrompt, userJSON, followups, useJSONFormat)
-}
-
-// chat sends one JSON-mode conversation (system prompt, user message and
-// follow-up user messages) to the polisher's model and returns the reply,
-// retrying once without response_format when the provider rejects it.
 func (p *rulePolisher) chat(ctx context.Context, requestID, system, user string, followups []string, useJSONFormat bool) (string, error) {
 	raw, status, err := p.chatOnce(ctx, requestID, system, user, followups, useJSONFormat)
 	if err != nil && status == http.StatusBadRequest && useJSONFormat {

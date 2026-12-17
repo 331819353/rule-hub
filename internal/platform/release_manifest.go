@@ -13,6 +13,12 @@ type releaseDependency struct {
 	PackageDigest string `json:"packageDigest,omitempty"`
 }
 
+// hasRulePackage 判断分析单元版本是否带有发布时冻结的计算包。
+// 带包的版本按规则执行；不带包的版本是纯单元，只按授权数据集计数。
+func hasRulePackage(v *version) bool {
+	return v != nil && len(v.RulePackage) > 0 && string(v.RulePackage) != "null"
+}
+
 func dependencyAt(ref reference, v *version) releaseDependency {
 	dep := releaseDependency{reference: ref, ConfigDigest: jsonDigest(v.Config)}
 	if len(v.RulePackage) > 0 && string(v.RulePackage) != "null" {

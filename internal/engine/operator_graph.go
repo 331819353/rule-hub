@@ -70,7 +70,7 @@ type operatorSpec struct {
 
 // operatorRegistry 在构建时注册白名单。变更语义须升版，未知版本禁止转用其他实现。
 var operatorRegistry = map[string]operatorSpec{
-	"relAggregate": {1, -1, "aggregate"}, "scan": {1, 0, "read"}, "project": {1, 1, "batch"}, "filter": {1, 1, "batch"},
+	"relAggregate": {1, -1, "aggregate"}, "relRows": {1, -1, "detail"}, "scan": {1, 0, "read"}, "project": {1, 1, "batch"}, "filter": {1, 1, "batch"},
 	"derive": {1, 1, "batch"}, "aggregate": {1, 1, "aggregate"},
 	"calculate": {1, 1, "formula"}, "period": {1, 1, "formula"}, "join": {1, 2, "formula"}, "union": {1, 2, "formula"},
 	"having": {1, 1, "result"}, "sort": {1, 1, "result"}, "limit": {1, 1, "result"},
@@ -266,6 +266,17 @@ func BuildOperatorGraph(ms []Measure) (*OperatorGraph, error) {
 	for _, m := range ms {
 		if err := checkStepOrder(m); err != nil {
 			return nil, err
+		}
+		// 明细输出：读取各来源后直接由 relRows 节点执行明细链，节点本身就是该输出的根。
+		if m.Detail() {
+			var inputs []string
+			for _, src := range m.Left.Sources() {
+				scan := add(OperatorNode{Op: "scan", Dataset: src.ScanKey()})
+				inputs = append(inputs, add(OperatorNode{Op: "project", Parents: []string{scan}, Dataset: src.ScanKey(), Fields: src.FieldIDs()}))
+			}
+			in := m.Left
+			g.Roots = append(g.Roots, add(OperatorNode{Op: "relRows", Parents: inputs, Input: &in}))
+			continue
 		}
 		parents := []string{}
 		for _, in := range m.Inputs() {

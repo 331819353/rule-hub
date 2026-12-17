@@ -43,15 +43,12 @@ func TestRuleReviewScope(t *testing.T) {
 
 // TestRuleReviewConfirmation 确认同一版本能稳定重建，字典、参数、用户或修订变化都要求重新核对。
 func TestRuleReviewConfirmation(t *testing.T) {
-	unit := &version{Version: 1, Config: json.RawMessage(`{"name":"月度分析","datasets":[{"datasetId":"ds","tableId":"sales","name":"销售"}],"unifiedParameterBindings":[{"parameterId":"period"}]}`)}
-	rules := json.RawMessage(`{"agentLogicRules":[{"ruleId":"total","enabled":true,"instruction":"金额合计"}]}`)
-	raw, err := mergeRuleConfiguration("unit", 1, unit.Config, rules)
-	if err != nil {
-		t.Fatal(err)
-	}
-	o := &object{Code: "summary", DraftRevision: 1, Config: raw}
+	// 分析单元直接携带规则，审阅对象就是单元本身。
+	raw := json.RawMessage(`{"name":"月度分析","datasets":[{"datasetId":"ds","tableId":"sales","name":"销售"}],"unifiedParameterBindings":[{"parameterId":"period"}],
+		"agentLogicRules":[{"ruleId":"total","enabled":true,"instruction":"金额合计"}]}`)
+	o := &object{Code: "summary", DraftRevision: 1, Config: raw, Versions: map[int]*version{}}
 	rq := &request{account: session{user: "reviewer"}, tenant: &tenantState{ID: "org", Resources: map[string]map[string]*object{
-		"scenes": {"unit": {Code: "unit", Versions: map[int]*version{1: unit}}}}, ParameterAssets: map[string]parameterAsset{"period": {ID: "period", Type: "date"}}}}
+		"scenes": {"summary": o}}, ParameterAssets: map[string]parameterAsset{"period": {ID: "period", Type: "date"}}}}
 	s := &Server{tables: map[string]engine.Table{"sales": {ID: "sales", Name: "销售", MetadataRevision: 1}}}
 	build := func() *ruleReview {
 		t.Helper()
@@ -70,7 +67,10 @@ func TestRuleReviewConfirmation(t *testing.T) {
 		func() { rq.account.user = "another" },
 		func() { rq.tenant.ParameterAssets["period"] = parameterAsset{ID: "period", Type: "string"} },
 		func() { s.tables["sales"] = engine.Table{ID: "sales", Name: "销售", MetadataRevision: 2} },
-		func() { unit.Config = json.RawMessage(`{"name":"月度分析","analysisMarkdown":"口径已变"}`) },
+		func() {
+			raw = json.RawMessage(`{"name":"月度分析","analysisMarkdown":"口径已变","datasets":[{"datasetId":"ds","tableId":"sales","name":"销售"}],
+				"unifiedParameterBindings":[{"parameterId":"period"}],"agentLogicRules":[{"ruleId":"total","enabled":true,"instruction":"金额合计"}]}`)
+		},
 	} {
 		before = build()
 		change()

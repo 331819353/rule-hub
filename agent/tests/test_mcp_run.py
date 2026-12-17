@@ -111,6 +111,8 @@ OTHER_SKILLS = {
     "analysis-topic": ("get_topic_context", "get_unit_conclusions", "submit_topic_conclusion"),
     "recompute": ("get_recompute_context", "record_recomputation", "submit_recomputation"),
     "arbitration": ("get_arbitration_context", "run_sql", "submit_verdicts"),
+    # 规则润色没有查数工具：第二轮重读上下文
+    "rule-polish": ("get_polish_context", "get_polish_context", "submit_polished_rules"),
 }
 
 
@@ -136,6 +138,8 @@ async def other_skills() -> None:
             assert "record_recomputation 分批保存" in system, system
         elif skill == "arbitration":
             assert "一次性提交全部编号的裁定" in system, system
+        elif skill == "rule-polish":
+            assert "计算规则、过滤规则、展示规则三类卡片" in system and "不设计算子链" in system, system
         else:
             assert "topicDesign 是作者给你的分析指引" in system, system
 

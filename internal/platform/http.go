@@ -251,6 +251,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveMCP(w, r, mcpAnalysisDomain)
 		return
 	}
+	if r.URL.Path == mcpRulePolishPath {
+		s.serveMCP(w, r, mcpRulePolishDomain)
+		return
+	}
 	// 本机演示只接入显式授权的数据库查询接口，不恢复旧的内置样例。
 	if fixtureLoginEnabled && strings.HasPrefix(r.URL.Path, httpDemoPrefix) {
 		s.serveHTTPDemo(rq)
@@ -487,16 +491,16 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	if len(parts) < 3 || (parts[0] != "tenants" && parts[0] != "records") {
 		return nil, 0, missing()
 	}
-	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
+	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes") &&
 		(parts[4] == "rule-optimization" || parts[4] == "rule-conclusion-preview")
-	scenePreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && (parts[2] == "scenes" || parts[2] == ruleConfigurations) &&
+	scenePreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && (parts[2] == "scenes") &&
 		parts[4] == "rule-conclusion-preview"
 	topicPreview := rq.r.Method == http.MethodPost && (len(parts) == 4 || len(parts) == 5) && parts[2] == "topics" && parts[len(parts)-1] == "effect-preview"
 	topicPreviewHistory := rq.r.Method == http.MethodGet && len(parts) == 5 && parts[2] == "topics" && parts[4] == "effect-preview"
-	ruleAction := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations
+	ruleAction := rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == "scenes" && strings.HasPrefix(parts[4], "rule-")
 	registryWrite := ruleAction && (parts[4] == "rule-register" || parts[4] == "rule-retire")
 	ruleTrial := registryWrite || ruleAction && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify" || parts[4] == "rule-adjust")
-	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == ruleConfigurations && parts[4] == "validate"
+	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == "scenes" && parts[4] == "validate"
 	// 编排建议和语法验证只读取当前目录，不占用租户写锁。
 	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "design" || parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel")
 	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
@@ -597,7 +601,7 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		return s.managedResults(rq, parts)
 	case "parameter-assets":
 		return s.parameterAssets(rq, parts)
-	case "scenes", ruleConfigurations, "topics", "conclusion-services":
+	case "scenes", "topics", "conclusion-services":
 		return s.resources(rq, parts)
 	case "callers":
 		return s.callers(rq, parts)

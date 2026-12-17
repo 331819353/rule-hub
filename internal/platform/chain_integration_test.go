@@ -171,8 +171,8 @@ func checkParameterService(t *testing.T, viaDataset bool) {
 	candidate.Package.Verification = "tested"
 	frozen, _ := json.Marshal(candidate.Package)
 	unit := &version{Version: 1, Config: raw, RuleReview: review, RulePackage: frozen}
-	state.Resources = map[string]map[string]*object{ruleConfigurations: {"sales": {Versions: map[int]*version{1: unit}}}}
-	topic := topicConfig{Sections: []section{{Scene: "sales", RuleConfiguration: true, Version: 1, Code: "section", Title: "销售"}}, Compiled: &engine.CompiledTopicPlan{Mode: "direct", Sections: []string{"section"}, Bindings: map[string]string{"section": jsonDigest(frozen)}}}
+	state.Resources = map[string]map[string]*object{"scenes": {"sales": {Versions: map[int]*version{1: unit}}}}
+	topic := topicConfig{Sections: []section{{Scene: "sales", Version: 1, Code: "section", Title: "销售"}}, Compiled: &engine.CompiledTopicPlan{Mode: "direct", Sections: []string{"section"}, Bindings: map[string]string{"section": jsonDigest(frozen)}}}
 	if err = topic.resolveUnifiedSearch(state); err != nil {
 		t.Fatal(err)
 	}

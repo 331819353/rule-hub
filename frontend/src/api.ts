@@ -317,7 +317,6 @@ export async function ensureSourceDatasets(
 
 export const resources = {
   scenes: { label: '分析单元', capability: 'scene' },
-  'rule-configurations': { label: '规则配置', capability: 'ruleConfiguration' },
   topics: { label: '分析主题', capability: 'topic' },
   'conclusion-services': { label: '结论服务', capability: 'conclusionService' },
 } as const
@@ -325,9 +324,6 @@ export type ResourceType = keyof typeof resources
 export type ServiceType = 'conclusion-services'
 
 export type Resource = {
-  /** 规则草稿与当前发布版本分别占用的单元。仅在改绑尚未发布时返回后一项。 */
-  analysisUnitCode?: string
-  publishedAnalysisUnitCode?: string
   apiCallable?: boolean
   scope?: string
   ownerId?: string
@@ -351,6 +347,8 @@ export type Version = {
   changeNote?: string
   dependencies?: { kind: string; code: string; version: number }[]
   config?: JsonObject
+  /** 发布时冻结的计算包摘要；含规则的分析单元版本才有。 */
+  rulePackage?: { compiled: boolean; digest: string }
 }
 
 export function permitted(capabilities: string[] | undefined, action: string) {

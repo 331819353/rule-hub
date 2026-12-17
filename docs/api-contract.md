@@ -334,7 +334,7 @@ X-CSRF-Token: <session-token>
 
 列表、详情、版本与比较、依赖和引用、助手页面及检索均按当前对象读取权限过滤。跨租户对象、未知对象和无法读取的详情返回 `404 RESOURCE_NOT_FOUND`。有读取权限但无编辑、预览或所需数据权限时返回 `403 FORBIDDEN`。响应只列出当前可见的依赖，授权变化后不再返回该依赖配置。历史版本沿用对象当前授权。移除成员资格同时清除其对象授权，暂时停用按成员当前状态拒绝访问。
 
-主题章节选择器仅列出当前成员有 `scene.read` 权限、当前发布版本已绑定生效规则配置的分析单元。规则发布快照的 `analysisUnitCode` 和 `analysisUnitVersion` 须与该单元匹配，停用的单元及规则不参与新增选择。主题写入时校验新增或变更引用，预览时逐章复查当前 `scene.read` 及对应数据授权。具有主题权限但已失去某章场景读取权限时，预览返回 `403 FORBIDDEN`，以该主题的 `sectionCode` 定位，响应省略受限场景配置。外部规则和数据服务使用独立的服务版本授权、数据准入及调用方表级数据授权。[应用效果预览](#应用效果预览) · [对外服务接口](#对外服务接口)
+主题章节选择器列出当前成员有 `scene.read` 权限、当前已发布且未停用的分析单元。规则随分析单元发布：含已启用规则的单元版本冻结规则计算包，主题按该包计算；没有规则的单元版本按数据集展示授权记录数。主题写入时校验新增或变更引用，预览时逐章复查当前 `scene.read` 及对应数据授权。具有主题权限但已失去某章场景读取权限时，预览返回 `403 FORBIDDEN`，以该主题的 `sectionCode` 定位，响应省略受限场景配置。外部规则和数据服务使用独立的服务版本授权、数据准入及调用方表级数据授权。[应用效果预览](#应用效果预览) · [对外服务接口](#对外服务接口)
 
 ### 草稿、发布与版本
 
@@ -352,7 +352,7 @@ X-CSRF-Token: <session-token>
 
 发布引用草稿的规则时，服务端核验分析单元当前草稿修订的发布记录。未发布时返回 `422 INVALID_CONFIGURATION`，`details.reason` 为 `ANALYSIS_UNIT_DRAFT_UNPUBLISHED`，并给出单元编码及草稿修订。校验通过后，`/validate` 的 `dependencies` 给出具体单元版本。确认发布可传 `expectedAnalysisUnitVersion` 复核该版本，版本变更时返回 `409 VERSION_CONFLICT`。规则发布快照固定引用通过校验的版本，规则草稿仍可继续引用单元草稿。
 
-`{resource}` 取 `scenes`、`rule-configurations` 或 `topics`。同一内容范围内，每个分析单元至多绑定一个规则配置。规则列表的 `analysisUnitCode` 表示草稿绑定，改绑未发布时 `publishedAnalysisUnitCode` 标识仍在使用的单元。新建、保存、发布、恢复或切换版本时，重复绑定返回 `409 ANALYSIS_UNIT_ALREADY_BOUND`。停用保留占用，删除释放绑定。规则配置使用独立的草稿修订、发布编号及当前版本。`config.analysisUnitVersion` 指定分析单元版本；设置 `config.analysisUnitFollowCurrent:true` 时解析为分析单元当前发布版本。首次保存规则草稿使用 `PUT /rule-configurations/{code}/draft` 和 `draftRevision:0`。主题按 `sections` 顺序添加分析单元。旧章节的 `ruleConfiguration:true` 与 `followCurrent:true` 仍按原规则引用解析。
+`{resource}` 取 `scenes` 或 `topics`。规则配置已并入分析单元：逻辑规则 `agentLogicRules`、样式规则 `agentStyleRules` 与润色成果 `ruleOptimization` 直接保存在分析单元配置中，随单元的草稿修订、发布编号和当前版本一起管理，不再有独立的 `rule-configurations` 资源。旧的规则配置在服务启动时迁移：每个规则版本追加为所绑分析单元的新版本，主题章节和结论服务的引用改写为对应单元版本。主题按 `sections` 顺序添加分析单元；章节 `followCurrent:true` 表示发布后继续跟随单元当前发布版本。
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
@@ -361,17 +361,17 @@ X-CSRF-Token: <session-token>
 | `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
 | `DELETE /{resource}/{code}` | 租户管理员删除分析单元或分析主题。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT` |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。乐观锁校验后整体保存，返回新 `draftRevision` 和配置诊断 |
-| `POST /{resource}/{code}/validate` | 提交 `{draftRevision,config?}` 校验发布依赖。规则配置另返回 `ruleReview`，未覆盖全部适用数据集时返回 `422 RULE_SCOPE_INCOMPLETE` |
-| `POST /{resource}/{code}/publish` | 提交 `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。规则配置另须提交 `ruleReviewDigest` 和 `verifiedDigest`，可附 `expectedAnalysisUnitVersion`。缺少确认返回 `422 RULE_REVIEW_REQUIRED`，已确认内容变化返回 `409 RULE_REVIEW_CHANGED`，润色冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS` |
-| `POST /rule-configurations/{code}/rule-compile` | 提交 `{draftRevision,ruleReviewDigest,config?,period?,scope?}`，返回 `candidateDigest`、口径说明、核对点与可填写的试算参数。试点须指定期间与范围 |
-| `POST /rule-configurations/{code}/rule-adjust` | 同一编制输入加 `candidateDigest` 和 `edit`，或提交 `undo:true` 撤销一次。返回新的未验证候选、业务口径和分支。调整和撤销都会使离开分支的试算凭证失效 |
-| `POST /rule-configurations/{code}/rule-verify` | 提交同一输入及 `candidateDigest`、可选 `params`。核对通过返回 `{rows,matches,verifiedDigest}`。新版另有 `operators` 记录读取、分组、分页、耗时和比对数量 |
-| `POST /rule-configurations/{code}/rule-trial` | 对已保存且 `ruleReview.pilot` 可用的规则提交 `{draftRevision,ruleReviewDigest,period,scope}`。试点月份为 `2026-10` 或 `2026-11`，门店范围为华东、华北或华南，国内预算为 `BU01`，海外预算为 `OVS0102`、`OVS0103`、`OVS0105` 或 `OVS0107`。该旧接口只供单独核对，不能取得发布凭证。返回 `{mode,period,scope,rows,ruleReviewDigest}`，两路不一致或缺数据返回 `422 TRIAL_MISMATCH` |
+| `POST /{resource}/{code}/validate` | 提交 `{draftRevision,config?}` 校验发布依赖。含已启用规则的分析单元另返回 `ruleReview`，未覆盖全部适用数据集时返回 `422 RULE_SCOPE_INCOMPLETE` |
+| `POST /{resource}/{code}/publish` | 提交 `{draftRevision,expectedCurrentVersion,changeNote?}`，须带 `Idempotency-Key`。含已启用规则的分析单元另须提交 `ruleReviewDigest` 和 `verifiedDigest`；发布版本冻结 `ruleReview` 与规则计算包。缺少确认返回 `422 RULE_REVIEW_REQUIRED`，已确认内容变化返回 `409 RULE_REVIEW_CHANGED`，润色冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`。没有规则的单元按纯单元发布 |
+| `POST /scenes/{code}/rule-compile` | 提交 `{draftRevision,ruleReviewDigest,config?,period?,scope?}`，返回 `candidateDigest`、口径说明、核对点与可填写的试算参数。试点须指定期间与范围 |
+| `POST /scenes/{code}/rule-adjust` | 同一编制输入加 `candidateDigest` 和 `edit`，或提交 `undo:true` 撤销一次。返回新的未验证候选、业务口径和分支。调整和撤销都会使离开分支的试算凭证失效 |
+| `POST /scenes/{code}/rule-verify` | 提交同一输入及 `candidateDigest`、可选 `params`。核对通过返回 `{rows,matches,verifiedDigest}`。新版另有 `operators` 记录读取、分组、分页、耗时和比对数量 |
+| `POST /scenes/{code}/rule-trial` | 对已保存且 `ruleReview.pilot` 可用的规则提交 `{draftRevision,ruleReviewDigest,period,scope}`。试点月份为 `2026-10` 或 `2026-11`，门店范围为华东、华北或华南，国内预算为 `BU01`，海外预算为 `OVS0102`、`OVS0103`、`OVS0105` 或 `OVS0107`。该旧接口只供单独核对，不能取得发布凭证。返回 `{mode,period,scope,rows,ruleReviewDigest}`，两路不一致或缺数据返回 `422 TRIAL_MISMATCH` |
 | `GET /{resource}/{code}/versions`、`GET /{resource}/{code}/versions/{version}` | 返回版本列表或指定快照，含发布状态、时间、发布人、说明、来源版本和经授权可见的引用 |
 | `GET /{resource}/{code}/versions/compare` | 查询 `left`、`right`（版本号或 `draft`），返回结构化差异 |
-| `GET /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged` 和跟随影响 `affected` |
-| `POST /{scenes,rule-configurations,topics}/{code}/versions/{version}/switch` | `{expectedCurrentVersion,expectedDraftRevision}`。事务内备份已有草稿、切换发布指针并重置草稿 |
-| `GET /{scenes,rule-configurations,topics}/{code}/draft-backups`、`GET /{scenes,rule-configurations,topics}/{code}/draft-backups/{id}` | 返回草稿备份列表或单份备份 |
+| `GET /{scenes,topics}/{code}/versions/{version}/switch` | 返回当前及目标版本、`draftRevision`、`draftChanged` 和跟随影响 `affected` |
+| `POST /{scenes,topics}/{code}/versions/{version}/switch` | `{expectedCurrentVersion,expectedDraftRevision}`。事务内备份已有草稿、切换发布指针并重置草稿 |
+| `GET /{scenes,topics}/{code}/draft-backups`、`GET /{scenes,topics}/{code}/draft-backups/{id}` | 返回草稿备份列表或单份备份 |
 | `GET /release-state` | 返回工作区发布变更修订号 |
 | `POST /{resource}/{code}/versions/{version}/restore` | `{draftRevision,apply}`。预检或将历史版本恢复为新草稿 |
 | `POST /{resource}/{code}/versions/{version}/retire` | `{reason}`。存在当前发布指针或仍可用的下游引用时返回 `DEPENDENCY_CONFLICT` |
@@ -411,7 +411,7 @@ X-CSRF-Token: <session-token>
 | `GET /parameter-assets` | 租户成员读取参数目录。每项包含 `parameterId`、`code`、`name`、`description`、`type` 和可选 `shape` |
 | `POST /parameter-assets` | 租户管理员提交 `{code,name,description,type,shape?}`。类型支持 `string`、`date`、`timestamp`、`integer`、`decimal`、`boolean`。入参形态支持 `scalar`、`list`、`range`，默认单值 |
 | `PUT /parameter-assets/{parameterId}` | 租户管理员修改 `{name,description,code?,type?,shape?}`。`parameterId` 永不变更，引用不受影响；编码改动沿用创建时的格式校验并在租户内保持唯一，冲突返回 `PARAMETER_CODE_CONFLICT`。`type` 和 `shape` 同步校验，把类型改成不支持区间的值时须同时取消 `range`。编码是主题的调用入参名，改动后调用方需使用新编码，已发布版本不会自动更新 |
-| `DELETE /parameter-assets/{parameterId}` | 租户管理员删除参数，返回 `{parameterId}`。被分析单元统一参数绑定、主题检索参数或规则配置发布版本引用时返回 `409 DEPENDENCY_CONFLICT`，`details.dependents` 列出 `kind`、`code` 和规则配置的 `versions`。解析分析单元配置采用容错策略：本版本无法识别的配置退回原文扫描参数标识，因此新版本平台保存的引用同样能拦截删除 |
+| `DELETE /parameter-assets/{parameterId}` | 租户管理员删除参数，返回 `{parameterId}`。被分析单元统一参数绑定、主题检索参数或分析单元规则发布版本引用时返回 `409 DEPENDENCY_CONFLICT`，`details.dependents` 列出 `kind`、`code` 和分析单元的 `versions`。解析分析单元配置采用容错策略：本版本无法识别的配置退回原文扫描参数标识，因此新版本平台保存的引用同样能拦截删除 |
 
 ### 分析单元检索与配置
 
@@ -481,13 +481,13 @@ X-CSRF-Token: <session-token>
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},refresh?}`，支持普通 JSON 与 `Accept: application/x-ndjson`。由 Go 内置固定 LLM 润色能力（`internal/platform/rule_polisher.go`，`temperature=0`、严格 JSON Schema 输出）直接调用 OpenAI 兼容接口执行（支持 `RULEHUB_POLISH_MODEL_*`，未配置时自动回退至 `RULEHUB_PI_MODEL_*`），不经过智能体服务。请求仅附各数据集登记字段字典（不含原始业务行或凭据）。返回 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes` 与 `draftFingerprint`；模型不可用时返回 `{fallback:{mode:"original-drafts",message},drafts}`。通过校验的结果自动写入当日 Redis 缓存（`X-RuleHub-Cache: HIT|MISS|BYPASS`）。若发布时当前润色仍存在未解决的 `conflicts`，`POST .../publish` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。 |
-| `POST /rule-configurations/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度 DeerFlow 智能体（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,conclusionError?,conclusionCode?}`，其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
+| `POST /scenes/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},refresh?}`，支持普通 JSON 与 `Accept: application/x-ndjson`。由 DeerFlow 规则润色技能（`rule-polish`，经 `POST /internal/v1/mcp/rule-polish` 的 `get_polish_context` / `submit_polished_rules`）执行，技能只读取规则草稿、数据集名称、登记字段字典（含少量样例取值，不含原始业务行或凭据）与参数。每张卡片带类别 `category`：`calculation` 计算规则、`filter` 过滤规则、`display` 展示规则（样式卡片只能是 `display`）。润色不生成算子链。返回 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes` 与 `draftFingerprint`；智能体不可用时返回 `{fallback:{mode:"original-drafts",message},drafts}`。通过校验的结果自动写入当日 Redis 缓存（`X-RuleHub-Cache: HIT|MISS|BYPASS`）。若发布时当前润色仍存在未解决的 `conflicts`，`POST .../publish` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。 |
+| `POST /scenes/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度 DeerFlow 智能体（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,conclusionError?,conclusionCode?}`，其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
 | `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?,useDrafts?}`，版本预览提交 `{version,params?}`；支持普通 JSON 与 `Accept: application/x-ndjson`。Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "analysis-topic"`），经 `/internal/v1/mcp/analysis-topic` 并发调度各单元结论（不使用结论缓存，每次请求实时生成），再综合生成主题结论。返回 `{preview?,notices,unitConclusions,topicConclusion?}`，其中 `unitConclusions[]` 包含 `{sectionCode,unit,status ("complete"|"partial"|"missing"|"failed"),notes,conclusion}`。 |
 | `POST /scenes/preview`、`POST /scenes/{sceneCode}/preview` | 分析单元确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,datasetId?,sourceRows?}`，直接由 Go 连接器按当前授权、固定筛选与参数读取样本行（默认上限 100），不经过 LLM 或 Pi Agent。 |
 | `POST /topics/preview`、`POST /topics/{topicCode}/preview` | 分析主题确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,sectionCode?}`，按章节顺序直接由 Go 连接器返回各授权分析单元的样本行。 |
 
-结构化结论对象（规则配置 `unitConclusion` 与分析主题 `topicConclusion` 共用同一结构）：
+结构化结论对象（分析单元 `unitConclusion` 与分析主题 `topicConclusion` 共用同一结构）：
 
 ```json
 {
@@ -778,9 +778,9 @@ datasource("订单")
 从目标指标的上一步接收精确数值 `value`，按顺序处理。默认追加到末尾。指定 `edit.at` 可在从零开始的位置插入，`{"metric":0,"remove":1}` 可移除第二步。顺序不合法的修改会被拒绝。公式 `{"op":"compute","expression":"max(0, value - 10)"}` 支持十进制数、括号、四则运算、`abs`、`min` 和 `max`。公式改变数值后清除上一步的提示和排名。月度指标可以追加 `{"op":"latest"}`。
 
 1. 在 `/rule-adjust` 的 `edit` 提交 `{"metric":0,"agent":{"code":"delta_days","name":"超过目标天数","instruction":"将输入减去 8，小于零时取零"}}`。服务端只发送算子名、设计要求、单位、月度能力和内置结果算子清单。生成结果为待核对的草稿，包含一到八步，无外部代码、外部输入或嵌套算子。
-2. 核对实际步骤，调用 `/rule-verify` 试算。草稿的试算凭证只用于登记。将同一编制输入以及 `candidateDigest`、`verifiedDigest` 提交到 `POST /rule-configurations/{code}/rule-register`。服务端核对两者关联、权限、修订和运行结果，按租户、账号、编号递增版本。
+2. 核对实际步骤，调用 `/rule-verify` 试算。草稿的试算凭证只用于登记。将同一编制输入以及 `candidateDigest`、`verifiedDigest` 提交到 `POST /scenes/{code}/rule-register`。服务端核对两者关联、权限、修订和运行结果，按租户、账号、编号递增版本。
 3. 注册后返回绑定发布版本的新候选。再次试算并确认才可发布规则。其他同单位指标可通过 `edit` 提交 `{"metric":0,"use":{"code":"delta_days","version":1}}`，版本来自 `operators.catalog`。禁止在请求中内联自定义实现。
-4. 在当前有编辑权的规则上，向 `POST /rule-configurations/{code}/rule-retire` 提交同一编制输入及 `retire: {code,version}` 可停用本人目录中的版本。若同时提交候选摘要，返回刷新目录的候选。已发布规则保留批准的定义，不会自动换版。正式执行无须再调用设计 Agent。
+4. 在当前有编辑权的规则上，向 `POST /scenes/{code}/rule-retire` 提交同一编制输入及 `retire: {code,version}` 可停用本人目录中的版本。若同时提交候选摘要，返回刷新目录的候选。已发布规则保留批准的定义，不会自动换版。正式执行无须再调用设计 Agent。
 
 ## 数据集目录和加工工作区
 
@@ -825,7 +825,7 @@ datasource("订单")
 
 将示例中的编码和字段替换为授权目录中的值。没有 `suffix` 时发布为加工数据集。添加 `"suffix":".compute(\"value * 2\").rank(\"desc\")"` 后只封装该后缀，输入链用于测试。自订或组合算子限 1 至 8 个内置结果步骤，以 `.use("编号",版本)` 引用。
 
-规则润色仍接收逻辑与样式草稿。计算、判断和展示通过 `logicCards`、`statements`、`styleCards`、字段及断言核对。`operatorChains` 按指标保存 `rules`、`label`、`unit`、`precision` 与 `chain`。无法明确表达时返回 `chainNote`。保存的建议不会替代正式编制和核验。
+规则润色只把逻辑与样式草稿整理为计算、过滤、展示三类卡片（`logicCards`、`styleCards` 的 `category`），并附断言与表述核对，不生成算子链。算子链在发布时由润色后的规则独立编制两路，试算比对一致后冻结。旧版润色保存的 `operatorChains`、`chainNote` 仍可读取，但不再参与编制。只筛选、排序或截取而不汇总的规则编制为明细输出：结果按行列交付（最多 1000 行，注明完整行数），试算时两路逐行核对，发布对话框展示前 20 行。
 
 ### 多列运算、关联与窗口
 

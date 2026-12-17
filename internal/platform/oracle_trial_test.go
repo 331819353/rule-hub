@@ -61,31 +61,6 @@ func TestOracleTrialEligibility(t *testing.T) {
 	}
 }
 
-// TestRuleReviewFollowCurrent 同一规则跟随新单元时要求重新确认，固定清单仍可读取旧单元。
-func TestRuleReviewFollowCurrent(t *testing.T) {
-	n := 1
-	u := &object{Code: "unit", CurrentVersion: &n, Versions: map[int]*version{
-		1: {Version: 1, Config: json.RawMessage(`{"name":"一"}`)}, 2: {Version: 2, Config: json.RawMessage(`{"name":"二"}`)}}}
-	raw, err := mergeRuleConfiguration("unit", 1, u.Versions[1].Config, json.RawMessage(`{"analysisUnitFollowCurrent":true}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &version{Version: 1, Config: raw, RuleReview: &ruleReview{UnitVersion: 1}}
-	state := &tenantState{Resources: map[string]map[string]*object{"scenes": {"unit": u}, ruleConfigurations: {"rule": {Code: "rule", Versions: map[int]*version{1: r}}}}}
-	ref := reference{ruleConfigurations, "rule", 1}
-	if ref.snapshot(state) == nil {
-		t.Fatal("reviewed version unavailable")
-	}
-	n = 2
-	if ref.snapshot(state) != nil {
-		t.Fatal("silently followed unreviewed version")
-	}
-	state.release = &releaseManifest{Current: map[string]int{"scenes/unit": 1}}
-	if ref.snapshot(state) == nil {
-		t.Fatal("pinned version unavailable")
-	}
-}
-
 // TestOracleTrialReportRejectsDrift 防止章节错配、缺失证据和不完整事实进入固定报告。
 func TestOracleTrialReportRejectsDrift(t *testing.T) {
 	plan := engine.CompiledTopicPlan{Format: "topic-plan/v1", Mode: "template", InputDigest: "digest", Sections: []string{"domestic"}}

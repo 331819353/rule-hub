@@ -13,7 +13,6 @@ const blankParameter = {
 
 const referenceKindLabels: Record<string, string> = {
   datasets: '数据集', scenes: '分析单元',
-  'rule-configurations': '规则配置',
   topics: '分析主题',
 }
 

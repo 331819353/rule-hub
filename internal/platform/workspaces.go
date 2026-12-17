@@ -52,7 +52,7 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 					for _, param := range sc.ParameterAssets {
 						bump(param.OwnerID, "parameters")
 					}
-					for _, kind := range []string{"scenes", ruleConfigurations, "topics"} {
+					for _, kind := range []string{"scenes", "topics"} {
 						for _, obj := range sc.Resources[kind] {
 							if obj != nil && obj.DeletedAt == nil {
 								bump(obj.OwnerID, kind)
@@ -61,16 +61,14 @@ func (s *Server) platformUsers(rq *request, parts []string) (any, int, error) {
 					}
 				}
 				for uid, m := range counts {
-					total := m["datasets"] + m["sources"] + m["parameters"] + m["scenes"] + m[ruleConfigurations] + m["topics"]
+					total := m["datasets"] + m["sources"] + m["parameters"] + m["scenes"] + m["topics"]
 					ownedByUser[uid] = body{
-						"sources":            m["sources"],
-						"datasets":           m["datasets"],
-						"parameters":         m["parameters"],
-						"scenes":             m["scenes"],
-						"rules":              m[ruleConfigurations],
-						"ruleConfigurations": m[ruleConfigurations],
-						"topics":             m["topics"],
-						"total":              total,
+						"sources":    m["sources"],
+						"datasets":   m["datasets"],
+						"parameters": m["parameters"],
+						"scenes":     m["scenes"],
+						"topics":     m["topics"],
+						"total":      total,
 					}
 				}
 			}

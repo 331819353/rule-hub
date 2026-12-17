@@ -6,12 +6,12 @@ test('通用算子 · 跨源试算、追加分支与撤销', async ({ page, base
   test.setTimeout(180000)
   const login = await page.request.get('/api/v1/admin/auth/login?account=primary&returnTo=%2Fapi%2Fv1%2Fadmin%2Fsession')
   const { data: { contentScope } } = await login.json()
-  const path = '/records/' + contentScope + '/rule-configurations/rulehub_v3_cross'
+  const path = '/records/' + contentScope + '/scenes/rulehub_v3_cross'
   const before = (await (await page.request.get('/api/v1/admin' + path)).json()).data
-  expect(before.config.analysisUnitCode).toBe('rulehub_v3_cross')
+  expect(before.config.agentLogicRules?.length).toBeGreaterThan(0)
   await page.goto(path)
   await page.getByRole('button', { name: '发布版本', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '发布规则配置' })
+  const dialog = page.getByRole('dialog', { name: '发布分析单元' })
   const trial = dialog.getByRole('region', { name: '试点数据核对' })
   const plan = trial.getByRole('region', { name: '计算步骤' })
   const publish = dialog.getByRole('button', { name: '确认发布', exact: true })
@@ -107,15 +107,15 @@ test('Agent 算子 · 浏览器设计、注册、复用与停用', async ({ page
   test.setTimeout(280000)
   const login = await page.request.get('/api/v1/admin/auth/login?account=primary&returnTo=%2Fapi%2Fv1%2Fadmin%2Fsession')
   const { data: session } = await login.json()
-  const path = '/records/' + session.contentScope + '/rule-configurations/rulehub_v3_cross'
+  const path = '/records/' + session.contentScope + '/scenes/rulehub_v3_cross'
   const api = '/api/v1/admin' + path
   const before = (await (await page.request.get(api)).json()).data
-  expect(before.config.analysisUnitCode).toBe('rulehub_v3_cross')
+  expect(before.config.agentLogicRules?.length).toBeGreaterThan(0)
   const code = 'check_ui_' + crypto.randomUUID().replaceAll('-', '').slice(0, 14)
   const name = '住院日翻倍验收'
   await page.goto(path)
   await page.getByRole('button', { name: '发布版本', exact: true }).click()
-  const dialog = page.getByRole('dialog', { name: '发布规则配置' })
+  const dialog = page.getByRole('dialog', { name: '发布分析单元' })
   const trial = dialog.getByRole('region', { name: '试点数据核对' })
   const plan = trial.getByRole('region', { name: '计算步骤' })
   const publish = dialog.getByRole('button', { name: '确认发布', exact: true })

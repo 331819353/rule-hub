@@ -43,7 +43,9 @@ async function ruleFixture(page: Page, baseURL: string, name: string, datasetIds
       name: datasetId === 'inventory' ? '库存样本' : '库存备份',
       filter: { fieldId: fixture.fields.id, operator: 'gte', value: 12000 } })) } }, 201)
   await admin('POST', '/scenes/' + unit.code + '/publish', { draftRevision: unit.draftRevision, expectedCurrentVersion: null, changeNote: '润色触发基线' })
-  const rules = '/rule-configurations/' + unit.code
+  // 规则保存在分析单元草稿中；页面入口是单元的「规则配置」页签。
+  const rules = '/scenes/' + unit.code
+  const published = await admin('GET', rules)
   // Match the platform's serialized rule fields, including its default weight,
   // so the saved candidate can travel through the real draft API.
   const logic = [{
@@ -52,8 +54,8 @@ async function ruleFixture(page: Page, baseURL: string, name: string, datasetIds
   const style = withStyle ? [{
     ruleId: 'style_polish', name: '差额强调', type: 'highlight', weight: 0, enabled: true, instruction: '差额使用粗体。',
   }] : []
-  const config = { analysisUnitCode: unit.code, analysisUnitVersion: 1, agentLogicRules: logic, ...(style.length ? { agentStyleRules: style } : {}) }
-  const saved = await admin('PUT', rules + '/draft', { draftRevision: 0, config })
+  const config = { ...published.config, agentLogicRules: logic, ...(style.length ? { agentStyleRules: style } : {}) }
+  const saved = await admin('PUT', rules + '/draft', { draftRevision: published.draftRevision, config })
   const storedPolish = { ...polished, draftFingerprint: createHash('sha256').update(JSON.stringify({ logic, style })).digest('hex') }
   return { fixture, base, rules, admin, saved, storedPolish, logic, style }
 }
@@ -88,7 +90,7 @@ test('重新打开草稿并多次预览时持续沿用已保存的润色', async
     previews.push('conclusion')
     return route.fulfill({ json: { data: { unitConclusion: null } } })
   })
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
   const start = page.getByRole('button', { name: '开始预览', exact: true })
   await start.click()
@@ -120,7 +122,7 @@ test('预览拒绝过期润色时保留结果，明确重新润色才发送请�
     refreshes.push(route.request().postDataJSON().refresh)
     return route.fulfill({ json: { data: { fallback: { mode: 'original-drafts' } } } })
   })
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   const start = page.getByRole('button', { name: '开始预览', exact: true })
   const refresh = page.getByRole('button', { name: '重新润色', exact: true })
   const summary = page.getByText(polished.summary, { exact: true })
@@ -153,7 +155,7 @@ test('重新润色期间编辑草稿时，旧的候选结果不会覆盖编辑',
     await gate
     await route.fulfill({ json: { data: { ...polished, summary: '旧规则的结果' } } })
   })
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '重新润色', exact: true }).click()
   await expect(page.getByRole('button', { name: '正在润色…', exact: true })).toBeVisible()
   const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
@@ -182,7 +184,7 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
     order.push('conclusion')
     await route.fulfill({ json: { data: { unitConclusion: null } } })
   })
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
   const step = page.getByRole('listitem').filter({ hasText: optimization.logicCards[0].instruction }).first()
   await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
@@ -204,7 +206,7 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
 })
 
 test('编辑和保存草稿后，只有点击生成才润色新修订', async ({ page, baseURL }) => {
-  const { fixture, base, rules, logic } = await ruleFixture(page, baseURL!, '规则润色手动触发验收')
+  const { fixture, base, rules, logic, saved } = await ruleFixture(page, baseURL!, '规则润色手动触发验收')
   const editedLogic = logic.map(rule => ({ ...rule, instruction: '当 amount 小于 4 时，标记为 复核' }))
   const editedFingerprint = createHash('sha256').update(JSON.stringify({ logic: editedLogic, style: [] })).digest('hex')
   const requests: number[] = []
@@ -213,7 +215,7 @@ test('编辑和保存草稿后，只有点击生成才润色新修订', async ({
     return route.fulfill({ json: { data: { ...polished, draftFingerprint: editedFingerprint } } })
   })
 
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
   const generate = page.getByRole('button', { name: '生成润色', exact: true })
   await expect(generate).toBeEnabled()
@@ -221,14 +223,14 @@ test('编辑和保存草稿后，只有点击生成才润色新修订', async ({
 
   await instruction.fill('当 amount 小于 4 时，标记为 复核')
   await expect(generate).toBeDisabled()
-  await page.getByRole('button', { name: '保存草稿', exact: true }).click()
-  await expect(page.getByText(/已保存草稿修订 2/)).toBeVisible()
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
   await expect(generate).toBeEnabled()
   expect(requests).toEqual([])
 
   await generate.click()
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
-  expect(requests).toEqual([2])
+  expect(requests).toEqual([saved.draftRevision + 1])
 })
 
 // Drive the negotiated browser stream one frame at a time while the real
@@ -251,7 +253,7 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   }, base + rules + '/rule-optimization')
   await page.setViewportSize({ width: 390, height: 800 })
   await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
   const progress = page.getByRole('region', { name: '规则润色进度' })
   const send = (type: string, data: unknown) => page.evaluate(frame => window.sendPolishFrame(frame), { type, data })
@@ -290,7 +292,7 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await expect(entries).toHaveCount(4)
   await expect(arc).toHaveCount(0)
   await page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill('当 amount 小于 5 时，标记为复核')
-  await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+  await page.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
   await expect(progress.getByRole('status')).toHaveText('等待润色服务响应…')
   await expect(progress.getByRole('listitem')).toHaveCount(0)
@@ -335,7 +337,7 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
       return Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }))
     }
   }, base + rules)
-  await page.goto('/records/' + fixture.tenantId + rules)
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
   const start = page.getByRole('button', { name: '开始预览', exact: true })
   await expect(start).toHaveAttribute('aria-expanded', 'false')

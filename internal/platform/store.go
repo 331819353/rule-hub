@@ -162,7 +162,7 @@ func (s store) migrate(ctx context.Context) error {
 	if _, err := tx.Exec(ctx, migration); err != nil {
 		return err
 	}
-	if err := migrateRuleConfigurations(ctx, tx); err != nil {
+	if err := migrateRulesIntoUnits(ctx, tx); err != nil {
 		return err
 	}
 	if err := migrateVersionReferences(ctx, tx); err != nil {
@@ -205,7 +205,7 @@ func newTenant(id, name, status, user string, grants map[string]grant) tenantSta
 	return tenantState{
 		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
 		MemberGrants: map[string]map[string]grant{user: grants},
-		Resources:    map[string]map[string]*object{ruleConfigurations: {}}, Callers: make(map[string]*caller),
+		Resources:    map[string]map[string]*object{}, Callers: make(map[string]*caller),
 		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, APIBasePolicy: 1, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1,
 	}
 }

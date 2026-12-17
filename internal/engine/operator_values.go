@@ -365,6 +365,11 @@ func (r *OperatorRun) Finish(ctx context.Context, totals map[string][]Rollup) ([
 			}
 		}
 		switch stage {
+		case "detail":
+			r.details[n.ID], err = r.detailRows(ctx, n)
+			if err == nil {
+				trace.Output = r.details[n.ID].Total
+			}
 		case "aggregate":
 			if n.Op == "relAggregate" {
 				err = r.consumeRelation(ctx, n)
@@ -422,8 +427,19 @@ func (r *OperatorRun) Finish(ctx context.Context, totals map[string][]Rollup) ([
 		}
 	}
 	var out []MeasureValue
+	r.tables = nil
 	for i, id := range r.graph.Roots {
 		m := r.measures[i]
+		if m.Detail() {
+			t := r.details[id]
+			if t == nil {
+				return nil, errors.New("明细输出未执行")
+			}
+			table := *t
+			table.Metric = i
+			r.tables = append(r.tables, table)
+			continue
+		}
 		if m.Precision < 0 || m.Precision > 8 {
 			return nil, errors.New("展示精度无效")
 		}

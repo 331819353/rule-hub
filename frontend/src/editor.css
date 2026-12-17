@@ -483,3 +483,8 @@
 .rule-scope-review article { background: var(--surface); }
 .operator-branch .chain-expression { padding: var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
 .rule-flow-steps li::marker { color: var(--accent-ink); font-weight: var(--weight-medium); }
+/* 分析单元共用效果预览：规则结论与数据样本切换，所选项用强调色标出。 */
+.preview-view-switch { display: flex; flex-wrap: wrap; gap: 8px; margin-block-end: 16px; }
+.preview-view-switch .button[aria-pressed="true"] { color: var(--accent-ink); border-color: var(--accent-line); background: var(--accent-soft); }
+.rule-shared-preview { display: grid; gap: 16px; min-width: 0; }
+.rule-shared-preview > .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }

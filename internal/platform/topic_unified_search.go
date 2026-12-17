@@ -262,17 +262,11 @@ func (topic *topicConfig) discardResolvedSearch() bool {
 	return true
 }
 
-// discardReleaseFields 去掉服务端解析出的检索项、执行计划和规则版本，使恢复和
+// discardReleaseFields 去掉服务端解析出的检索项和执行计划，使恢复和
 // 比较草稿都以用户填写的单元配置为准。
 func (topic *topicConfig) discardReleaseFields() bool {
 	changed := topic.discardResolvedSearch() || topic.Compiled != nil
 	topic.Compiled = nil
-	for i := range topic.Sections {
-		if topic.Sections[i].hasBoundRule() {
-			topic.Sections[i].BoundRule = topicUnitRule{}
-			changed = true
-		}
-	}
 	return changed
 }
 
@@ -285,11 +279,7 @@ func topicDraftConfig(raw json.RawMessage) (json.RawMessage, error) {
 }
 
 func (topic topicConfig) releaseConfig(t *tenantState, raw json.RawMessage) (json.RawMessage, error) {
-	bound, err := topic.bindUnitRules(t)
-	if err != nil {
-		return nil, err
-	}
-	changed := bound || len(topic.SearchParameters) == 0 || len(topic.UnifiedSearchParameters) != 0 || topic.hasResolvedUnifiedSearch()
+	changed := len(topic.SearchParameters) == 0 || len(topic.UnifiedSearchParameters) != 0 || topic.hasResolvedUnifiedSearch()
 	if topic.Outputs != nil && (topic.Outputs.Data || topic.Outputs.Rules || len(topic.Outputs.RuleSections) > 0) {
 		outputs := *topic.Outputs
 		outputs.Data = false

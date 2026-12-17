@@ -88,31 +88,22 @@ func TestTopicEffectPreviewResolvesPublishedSnapshot(t *testing.T) {
 	}
 }
 
+// TestExplicitFollowPolicySurvivesPublication 验证发布主题时保留“跟随单元当前版本”的选择：
+// 跟随的章节随单元新版本变化，指定版本的章节保持不变，且发布不改动已保存的草稿。
 func TestExplicitFollowPolicySurvivesPublication(t *testing.T) {
-	unitCurrent, ruleCurrent := 1, 1
+	unitCurrent := 1
 	first := json.RawMessage(`{"name":"营业统计","analysisMarkdown":"第一版设计"}`)
 	second := json.RawMessage(`{"name":"营业统计","analysisMarkdown":"第二版设计"}`)
-	unit := &object{Code: "sales", CurrentVersion: &unitCurrent, Versions: map[int]*version{
+	unit := &object{Code: "sales", CurrentVersion: &unitCurrent, Config: second, DraftRevision: 8, Versions: map[int]*version{
 		1: {Version: 1, Config: first}, 2: {Version: 2, Config: second},
 	}}
-	following, err := mergeRuleConfiguration("sales", 1, first, json.RawMessage(`{"analysisUnitFollowCurrent":true}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixed, err := mergeRuleConfiguration("sales", 1, first, first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules := &object{Code: unit.Code, CurrentVersion: &ruleCurrent, Config: following, DraftRevision: 8, Versions: map[int]*version{
-		1: {Version: 1, Config: fixed}, 2: {Version: 2, Config: following},
-	}}
 	draft := json.RawMessage(`{"name":"经营主题","sections":[
-		{"sectionCode":"live","title":"当前","sceneCode":"sales","sceneVersion":0,"ruleConfiguration":true,"followCurrent":true},
-		{"sectionCode":"fixed","title":"指定","sceneCode":"sales","sceneVersion":1,"ruleConfiguration":true}
+		{"sectionCode":"live","title":"当前","sceneCode":"sales","sceneVersion":0,"followCurrent":true},
+		{"sectionCode":"fixed","title":"指定","sceneCode":"sales","sceneVersion":1}
 	]}`)
 	topic := &object{Code: "operations", Config: draft, DraftRevision: 5, Versions: map[int]*version{}, Publications: map[string]publication{}}
 	tenant := &tenantState{Members: map[string]string{"admin": "tenant_admin"}, Resources: map[string]map[string]*object{
-		"scenes": {unit.Code: unit}, ruleConfigurations: {rules.Code: rules}, "topics": {topic.Code: topic},
+		"scenes": {unit.Code: unit}, "topics": {topic.Code: topic},
 	}}
 	req := httptest.NewRequest(http.MethodPost, "/topics/operations/publish", strings.NewReader(`{"draftRevision":5,"expectedCurrentVersion":null}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -122,19 +113,17 @@ func TestExplicitFollowPolicySurvivesPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	unitCurrent, ruleCurrent = 2, 2
+	unitCurrent = 2
 	published, err := configDecode[topicConfig](topic.Versions[1].Config)
 	if err != nil || !published.Sections[0].FollowCurrent {
 		t.Fatalf("publication lost the follow policy: %s (%v)", topic.Versions[1].Config, err)
 	}
 	live := published.Sections[0].reference().snapshot(tenant)
 	pinned := published.Sections[1].reference().snapshot(tenant)
-	if live == nil || live.Version != 2 || ruleUnitBinding(live.Config).Version != 2 ||
-		pinned == nil || pinned.Version != 1 || ruleUnitBinding(pinned.Config).Version != 1 {
+	if live == nil || live.Version != 2 || pinned == nil || pinned.Version != 1 {
 		t.Fatalf("unexpected effective snapshots: %+v / %+v", live, pinned)
 	}
-	if topic.DraftRevision != 5 || string(topic.Config) != string(draft) ||
-		rules.DraftRevision != 8 || string(rules.Config) != string(following) {
+	if topic.DraftRevision != 5 || string(topic.Config) != string(draft) || unit.DraftRevision != 8 || string(unit.Config) != string(second) {
 		t.Fatal("automatic following must not change either saved draft")
 	}
 }

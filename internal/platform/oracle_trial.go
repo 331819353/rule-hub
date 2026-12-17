@@ -115,21 +115,18 @@ func (s *Server) oracleRuleTrial(rq *request, code string) (any, int, error) {
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
-	obj := rq.tenant.Resources[ruleConfigurations][code]
-	if obj == nil || obj.DeletedAt != nil || obj.Disabled || ruleConfigurationAccess(rq, code) != "edit" || rq.objectAccess(obj) != "edit" || !s.editableConfig(rq, ruleConfigurations, obj.Config) {
+	obj := rq.tenant.Resources["scenes"][code]
+	if obj == nil || obj.DeletedAt != nil || obj.Disabled || rq.objectAccess(obj) != "edit" || !s.editableConfig(rq, "scenes", obj.Config) {
 		return nil, 0, denied()
 	}
 	if err := checkRevision(obj, input.DraftRevision); err != nil {
 		return nil, 0, err
 	}
-	raw, err := ruleReleaseConfig(rq.tenant, obj.Config)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !s.editableConfig(rq, ruleConfigurations, raw) {
+	raw := obj.Config
+	if !s.editableConfig(rq, "scenes", raw) {
 		return nil, 0, denied()
 	}
-	if err := s.validate(rq, ruleConfigurations, raw); err != nil {
+	if err := s.validate(rq, "scenes", raw); err != nil {
 		return nil, 0, err
 	}
 	review, err := s.prepareRuleReview(rq, obj, raw, obj.DraftRevision)

@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, stripBase, textValue, withBase, type ResourceType, type Session, type Version } from './api'
 import { APIKeys } from './APIKeys'
 import type { PreviewSettings } from './Preview'
-import { NewRuleConfiguration, ResourceEditor, ResourceList, isSceneRuleTab, resourceHref } from './Resources'
+import { ResourceEditor, ResourceList, resourceHref, sceneTabAlias } from './Resources'
 import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
@@ -35,12 +35,7 @@ function decode(segment: string) {
 }
 
 function editorLocation(url: URL) {
-  const path = isSceneRuleTab(url.searchParams.get('tab') ?? '')
-    ? url.pathname.replace(/^((?:\/(?:records|workspaces)\/[^/]+)?)\/scenes(\/[^/]+)\/?$/, '$1/rule-configurations$2')
-    : url.pathname
-  if (/^(?:\/(?:records|workspaces)\/[^/]+)?\/rule-configurations\/new\/?$/.test(path)) {
-    return path + '?scene=' + encodeURIComponent(url.searchParams.get('scene') ?? '')
-  }
+  const path = url.pathname
   // 数据集和流程编辑器通过查询参数选择对象，同页切换也需要确认未保存改动。
   if (/\/(datasets|designer|debug|operator-tests|custom-operators|compositions)$/.test(path)) return path+url.search
   return path
@@ -84,11 +79,10 @@ function App() {
   const pageSegments = hasScope ? segments.slice(2) : segments
   const currentKey = pageSegments[0] || 'sources'
   const detail = pageSegments[1]
-  const tab = route.searchParams.get('tab') || (currentKey === 'rule-configurations' ? 'workflow' : 'overview')
-  const isScene = currentKey === 'scenes' || currentKey === 'rule-configurations'
-  const ruleConfiguration = currentKey === 'rule-configurations' || currentKey === 'scenes' && !!detail && isSceneRuleTab(tab)
-  const currentModule = currentKey === 'result-tables' ? 'sources'
-    : ruleConfiguration ? 'rule-configurations' : currentKey
+  const tab = sceneTabAlias(route.searchParams.get('tab') || 'overview')
+  const isScene = currentKey === 'scenes'
+  // 规则配置已并入分析单元，旧入口在菜单中归到分析单元。
+  const currentModule = currentKey === 'result-tables' ? 'sources' : currentKey === 'rule-configurations' ? 'scenes' : currentKey
   const platformHome = currentKey === 'platform' || currentKey === 'callers'
   const managementPage = platformHome || managementModules.some(module => module.key === currentKey)
 
@@ -315,19 +309,18 @@ function App() {
         {detail === 'rule-services' ? '规则服务已停止提供，对外输出仅保留结论服务。' : '数据输出已停止提供，对外输出仅保留结论服务。'}
       </Empty></Card>
     }
+    if (currentKey === 'rule-configurations') {
+      return <Card><Empty action={link(root + '/scenes', '打开分析单元')}>
+        规则配置已并入分析单元，请在分析单元的「规则配置」页签中编写、润色和发布规则。
+      </Empty></Card>
+    }
     if (isScene || currentKey === 'topics' || currentKey === 'services') {
-      const type: ResourceType = currentKey === 'services'
-        ? 'conclusion-services'
-        : ruleConfiguration ? 'rule-configurations' : isScene ? 'scenes' : 'topics'
+      const type: ResourceType = currentKey === 'services' ? 'conclusion-services' : isScene ? 'scenes' : 'topics'
       const code = currentKey === 'services' ? pageSegments[2] : detail
       const editorProps = { ...common, setDirty, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
         carryPreview: (path: string, settings: PreviewSettings) => setPreviewHandoff({ path, settings }) }
-      if (ruleConfiguration && code === 'new') {
-        return <NewRuleConfiguration {...editorProps} sceneCode={route.searchParams.get('scene') ?? ''} key={base} />
-      }
-      const group = ruleConfiguration ? 'rule-configurations' : type
-      return code ? <ResourceEditor {...editorProps} type={type} ruleConfiguration={ruleConfiguration} routeCode={code} tab={tab} key={base + '/' + group + '/' + code} />
-        : <ResourceList {...common} type={type} ruleConfiguration={ruleConfiguration} key={base + '/' + group} />
+      return code ? <ResourceEditor {...editorProps} type={type} routeCode={code} tab={tab} key={base + '/' + type + '/' + code} />
+        : <ResourceList {...common} type={type} key={base + '/' + type} />
     }
     return <Card><Empty action={link('/sources', '返回数据源')}>页面不存在。</Empty></Card>
   }
@@ -445,13 +438,12 @@ function VersionIndex({ link, services }: { services?: boolean; link: (href: str
   })
   const filtered = Boolean(search.trim() || kindFilter !== 'all' || statusFilter !== 'all')
   return <>
-    <PageHead title={services ? "版本与发布" : "版本记录"} help={services ? "查看主题发布记录。打开主题可核对输出、比较历史并切换版本。" : "统一检索分析单元、规则配置与分析主题的发布历史及当前生效状态。"} actions={services && link("/topics","管理与发布主题")} />
+    <PageHead title={services ? "版本与发布" : "版本记录"} help={services ? "查看主题发布记录。打开主题可核对输出、比较历史并切换版本。" : "统一检索分析单元与分析主题的发布历史及当前生效状态。"} actions={services && link("/topics","管理与发布主题")} />
     <Card icon={History} className="versions-index" title="发布历史" actions={<>
       <SearchInput label="筛选版本" value={search} placeholder="按名称、编码或变更说明筛选" onChange={event => setSearch(event.target.value)} />
       {!services && <Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>
         <option value="all">全部类型</option>
         <option value="scene">分析单元</option>
-        <option value="ruleConfiguration">规则配置</option>
         <option value="topic">分析主题</option>
       </Select>}
       <Select label="版本状态" value={statusFilter} onChange={event => setStatusFilter(event.target.value)}>
@@ -466,14 +458,13 @@ function VersionIndex({ link, services }: { services?: boolean; link: (href: str
       {visible && (visible.length ? <TableScroll label="发布历史"><table>
         <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发版人</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
         <tbody>{visible.map((item, index) => {
-          const type: ResourceType | undefined = item.objectType === 'ruleConfiguration'
-            ? 'rule-configurations'
-            : (Object.entries(resources) as [ResourceType, { capability: string; label: string }][]).find(([k, metadata]) => k !== 'rule-configurations' && metadata.capability === item.objectType)?.[0]
-          const typeLabel = item.objectType === 'ruleConfiguration' ? '规则配置' : type ? resources[type].label : item.objectType
+          const type: ResourceType | undefined = (Object.entries(resources) as [ResourceType, { capability: string; label: string }][])
+            .find(([, metadata]) => metadata.capability === item.objectType)?.[0]
+          const typeLabel = type ? resources[type].label : item.objectType
           return <tr key={index}>
-            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code, type === 'rule-configurations'), item.name || item.code) : textValue(item.code)}
+            <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code), item.name || item.code) : textValue(item.code)}
               <small className="subline">{typeLabel}{item.code && item.name ? ` · ${item.code}` : ''}</small></td>
-            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}{type && item.code && <div className="actions">{link(resourceHref(recordPath(item.scope), type, item.code, type==='rule-configurations')+'?tab=versions','比较与切换')}{services&&link(recordPath(item.scope)+'/topics/'+encodeURIComponent(item.code)+'?tab=outputs','输出与发布')}</div>}</td>
+            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}{type && item.code && <div className="actions">{link(resourceHref(recordPath(item.scope), type, item.code)+'?tab=versions','比较与切换')}{services&&link(recordPath(item.scope)+'/topics/'+encodeURIComponent(item.code)+'?tab=outputs','输出与发布')}</div>}</td>
           </tr>
         })}</tbody>
       </table></TableScroll> : <Empty>{filtered ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}

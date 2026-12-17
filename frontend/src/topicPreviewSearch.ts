@@ -3,7 +3,7 @@ import type { PublishedResource } from './ConfigFields'
 import { datasetAPIParameterIds, sceneDatasets } from './SceneFields'
 import { parameterAssetDefault, parameterDeclaration, topicParameterSelections, unitParameterBindings, type ParameterAsset, type UnitParameterTarget } from './parameterAssetConfig'
 import { scenePreviewDataset } from './Preview'
-import { topicUnitRule, topicUnitVersion } from './topicUnits'
+import { topicUnitVersion } from './topicUnits'
 
 export function topicDraftSearchConfig(config: JsonObject) {
   const draft = { ...config }
@@ -27,14 +27,11 @@ export function topicPreviewSearchConfig(config: JsonObject) {
 }
 
 export function topicPreviewDefinitions(config: JsonObject, assets: ParameterAsset[], versions: PublishedResource[]) {
-  // 当前单元绑定的规则和加工数据集都可能声明仅用于算子的参数。
+  // 单元版本中的规则和加工数据集都可能声明仅用于算子的参数。
   const required = new Map<string, boolean>()
   const units = arrayValue<JsonObject>(config.sections).map(section => {
     const unit = topicUnitVersion(versions, section)
-    const rule = topicUnitRule(versions, unit)
-    for (const version of [unit,rule]) {
-      for(const [id,needed] of Object.entries(version?.chainParameters ?? {})) required.set(id,needed||!!required.get(id))
-    }
+    for(const [id,needed] of Object.entries(unit?.chainParameters ?? {})) required.set(id,needed||!!required.get(id))
     return unit?.config
   })
   const bindings = new Map<string, UnitParameterTarget[]>()

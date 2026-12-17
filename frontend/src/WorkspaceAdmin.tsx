@@ -10,8 +10,6 @@ type OwnedAssetsSummary = {
   datasets?: number
   parameters: number
   scenes: number
-  rules?: number
-  ruleConfigurations?: number
   topics: number
   total?: number
 }
@@ -40,11 +38,10 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
   const userAssets = useLoad(async signal => {
     if (!viewingUser) return undefined
     const targetId = viewingUser.userId
-    const [sources, params, scenes, rules, topics, datasets] = await Promise.all([
+    const [sources, params, scenes, topics, datasets] = await Promise.all([
       collect<Source>('/catalog/sources', signal).catch(() => [] as Source[]),
       collect<ParameterAsset>('/catalog/parameter-assets', signal).catch(() => [] as ParameterAsset[]),
       collect<Resource>('/catalog/scenes', signal).catch(() => [] as Resource[]),
-      collect<Resource>('/catalog/rule-configurations', signal).catch(() => [] as Resource[]),
       collect<Resource>('/catalog/topics', signal).catch(() => [] as Resource[]),
       collect<{asset:{name:string;code:string;revision:number;owner:string}}>('/catalog/datasets',signal),
     ])
@@ -53,7 +50,6 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
       sources: sources.filter(s => s.ownerId === targetId),
       params: params.filter(p => p.ownerId === targetId),
       scenes: scenes.filter(s => s.ownerId === targetId),
-      rules: rules.filter(r => r.ownerId === targetId),
       topics: topics.filter(t => t.ownerId === targetId),
     }
   }, `member-assets:${viewingUser?.userId ?? ''}`)
@@ -71,7 +67,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
     <PageHead title="成员管理" help="查看已接入工作空间的成员账号、角色权限与名下持有的业务资产。" />
     <div className="card-stack">
       <Guidance>
-        <p>成员账号在首次通过海尔 IAM 登录平台时自动同步入库。管理员可在此调整成员角色、启停访问权限，或查看成员名下持有的数据源、数据集、参数、分析单元、规则配置与分析主题（可在各资产详情页通过「移交所属人」完成交接）。</p>
+        <p>成员账号在首次通过海尔 IAM 登录平台时自动同步入库。管理员可在此调整成员角色、启停访问权限，或查看成员名下持有的数据源、数据集、参数、分析单元与分析主题（可在各资产详情页通过「移交所属人」完成交接）。</p>
       </Guidance>
       <Card icon={UsersRound} title={`平台成员（${visibleUsers.length}）`} actions={<>
         <SearchInput label="搜索成员" placeholder="按姓名、账号或 ID 搜索" value={search} onChange={event => setSearch(event.target.value)} />
@@ -91,8 +87,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
             const path = '/users/' + encodeURIComponent(user.userId)
             const isSelf = user.userId === userId
             const owned = user.ownedAssets
-            const ownedRules = owned ? (owned.rules ?? owned.ruleConfigurations ?? 0) : 0
-            const ownedTotal = owned ? (owned.total ?? (owned.sources + (owned.datasets ?? 0) + owned.parameters + owned.scenes + ownedRules + owned.topics)) : 0
+            const ownedTotal = owned ? (owned.total ?? (owned.sources + (owned.datasets ?? 0) + owned.parameters + owned.scenes + owned.topics)) : 0
             return <tr key={user.userId}>
               <th scope="row" className="management-description">
                 <div>
@@ -111,7 +106,6 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
                       !!owned.datasets && `数据集修订 ${owned.datasets}`,
                       owned.parameters > 0 && `参数 ${owned.parameters}`,
                       owned.scenes > 0 && `分析单元 ${owned.scenes}`,
-                      ownedRules > 0 && `规则 ${ownedRules}`,
                       owned.topics > 0 && `分析主题 ${owned.topics}`,
                     ].filter(Boolean).join(' · ')}
                   </small>
@@ -152,7 +146,6 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
             ['数据集修订', userAssets.data.datasets],
             ['统一参数', userAssets.data.params.map(p => ({ name: p.name, code: p.code }))],
             ['分析单元', userAssets.data.scenes.map(s => ({ name: s.name || s.code, code: s.code }))],
-            ['规则配置', userAssets.data.rules.map(r => ({ name: r.name || r.code, code: r.code }))],
             ['分析主题', userAssets.data.topics.map(t => ({ name: t.name || t.code, code: t.code }))],
           ]
           const nonEmpty = groups.filter(([, list]) => list.length > 0)
@@ -173,7 +166,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
 }
 
 export function OwnerTransfer({ base, kind, code, ownerId, csrf, disabled, compact, onTransfer }: {
-  base: string; kind: 'scenes' | 'rule-configurations' | 'topics' | 'sources' | 'datasets' | 'parameter-assets'; code: string; ownerId?: string
+  base: string; kind: 'scenes' | 'topics' | 'sources' | 'datasets' | 'parameter-assets'; code: string; ownerId?: string
   csrf: string; disabled?: boolean; compact?: boolean; onTransfer: (ownerId: string) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -359,7 +352,6 @@ function AuditLogs() {
         <option value="source.">数据源</option>
         <option value="parameter_asset.">统一参数</option>
         <option value="scene.">分析单元</option>
-        <option value="ruleConfiguration.">规则配置</option>
         <option value="topic.">分析主题</option>
         <option value="apiKey.">API Key</option>
         <option value="user.">成员管理</option>

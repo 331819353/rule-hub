@@ -239,11 +239,6 @@ func (t *tenantState) assignLegacyOwners() {
 			}
 		}
 	}
-	for code, o := range t.Resources[ruleConfigurations] {
-		if unit := t.Resources["scenes"][code]; unit != nil {
-			o.OwnerID = unit.OwnerID
-		}
-	}
 	for id, source := range t.Sources {
 		if source.OwnerID == "" {
 			source.OwnerID = creator("source", id)
@@ -260,7 +255,7 @@ func (t *tenantState) assignLegacyOwners() {
 }
 
 func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
-	if !slices.Contains([]string{"scenes", ruleConfigurations, "topics", "sources", "datasets", "parameter-assets", "result-table-registrations",
+	if !slices.Contains([]string{"scenes", "topics", "sources", "datasets", "parameter-assets", "result-table-registrations",
 		"conclusion-services", "callers", "versions", "call-logs", "audit-logs"}, kind) {
 		return nil, 0, missing()
 	}
@@ -388,7 +383,7 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 		}
 		parameter.OwnerID = input.OwnerID
 		rq.tenant.ParameterAssets[code] = parameter
-	case "scenes", ruleConfigurations, "topics":
+	case "scenes", "topics":
 		o := rq.tenant.Resources[kind][code]
 		if o == nil || o.DeletedAt != nil {
 			return nil, 0, missing()
@@ -401,11 +396,6 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 					if output := rq.tenant.Resources[outputKind][code]; output != nil && output.ManagedTopic == code {
 						output.OwnerID = input.OwnerID
 					}
-				}
-			}
-			if kind == "scenes" {
-				if rule := rq.tenant.Resources[ruleConfigurations][code]; rule != nil {
-					rule.OwnerID = input.OwnerID
 				}
 			}
 		}

@@ -4,7 +4,7 @@ import { adminPath, arrayValue, objectValue, textValue, type JsonObject } from '
 import type { PublishedResource } from './ConfigFields'
 import { DesignMarkdown } from './DesignMarkdown'
 import { RuleSummary } from './RuleSummary'
-import { newTopicSection, publishedTopicUnits, topicSectionUnitCode, topicUnitName, topicUnitReleases, topicUnitRule, topicUnitVersion, type UnitVersions } from './topicUnits'
+import { newTopicSection, publishedTopicUnits, topicSectionUnitCode, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
 import { DialogHeading, Badge, Button, Card, Empty, ErrorNotice, FormValidityContext, Loading, OrderButtons, RemoveButton, SearchInput, Select, TextArea, TextInput } from './ui'
 
 type EditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
@@ -120,11 +120,13 @@ function UnitCardDetails({ unit, compact }: { unit: PublishedResource; compact: 
 }
 
 /** 旧章节仍按保存的单元版本回显，说明规则未发布、停用或版本不匹配的原因。 */
-function unitRuleSummary(rule: PublishedResource | undefined, compatible: boolean) {
-  if (!rule) return '暂无已发布的规则，按数据集展示授权记录数。'
-  if (rule.disabled) return '该单元的规则配置已停用，请先启用规则配置。'
-  if (!compatible) return `规则绑定的是分析单元 v${rule.config?.analysisUnitVersion}，请选择该版本或重新发布规则。`
-  return `自动应用「${textValue(rule.config?.name) || rule.code}」规则 v${rule.version}`
+/** 说明所选单元版本如何参与主题：带已编制规则的按规则计算，没有规则的按数据集展示授权记录数。 */
+function unitRuleSummary(unit: PublishedResource) {
+  const enabled = (key: string) => arrayValue<JsonObject>(unit.config?.[key]).filter(rule => rule.enabled === true).length
+  const logic = enabled('agentLogicRules'), style = enabled('agentStyleRules')
+  if (!logic && !style) return '该版本没有规则，按数据集展示授权记录数。'
+  if (!unit.rulePackage) return '该版本的规则尚未编制计算包，请重新发布该分析单元。'
+  return `按规则计算：逻辑规则 ${logic} 条 · 样式规则 ${style} 条`
 }
 
 export function TopicUnitConfiguration({ config, change, readOnly, result }: EditProps & {
@@ -154,7 +156,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
 
   // 以本主题当前表单里的单元编码去重，改标题、章节编码或引用版本都不影响判断。
   // 先排除已添加项，再执行搜索和选择，移除章节后对应单元立即恢复可选。
-  const addedKeys = new Set(sections.map(section => topicSectionUnitCode(versions, section)))
+  const addedKeys = new Set(sections.map(section => topicSectionUnitCode(section)))
   const available = published.filter(unit => !addedKeys.has(unit.code))
   const allAdded = published.length > 0 && available.length === 0
   const visible = available.filter(unit =>
@@ -213,8 +215,6 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
           const releases = topicUnitReleases(versions, section)
           const latest = releases.find(version => version.status === 'current')
           const selectedVersion = section.followCurrent || section.sceneVersion === 0 ? 'current' : String(section.sceneVersion ?? '')
-          const rule = topicUnitRule(versions, unit)
-          const compatible = !!rule && !rule.disabled && !!unit && rule.config?.analysisUnitVersion === unit.version
           return <li className="editor-item topic-unit-preview" key={index} data-drop-target={dropTarget === index && dragging.current !== index}
             onDragOver={event => {
               if (dragging.current === null || readOnly) return
@@ -247,11 +247,11 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 <div className="topic-version-actions">
                   {readOnly || releases.length === 0
                     ? <Badge>{unit ? (section.followCurrent ? '跟随当前发布版本 · ' : '') + 'v' + unit.version : '版本不可用'}</Badge>
-                    : <select aria-label={name + (section.ruleConfiguration ? '的规则版本' : '的引用版本')} value={selectedVersion} onChange={event => {
+                    : <select aria-label={name + '的引用版本'} value={selectedVersion} onChange={event => {
                       const followCurrent = event.target.value === 'current'
                       const sceneVersion = followCurrent ? 0 : Number(event.target.value)
-                      // 单元版本 0 在发布时固定，旧式规则引用才支持发布后继续跟随。
-                      updateSection(index, { sceneVersion, followCurrent: section.ruleConfiguration && followCurrent ? true : undefined })
+                      // 选择“跟随当前发布版本”时，发布后的主题继续跟随单元的新版本。
+                      updateSection(index, { sceneVersion, followCurrent: followCurrent ? true : undefined })
                     }}>
                       <option value="current" disabled={!latest}>
                         跟随当前发布版本{latest ? ' · v' + latest.version : '（不可用）'}
@@ -272,9 +272,8 @@ export function TopicUnitConfiguration({ config, change, readOnly, result }: Edi
                 hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '外部接口按 sectionCode 指定单章节查询时使用。'}
                 onChange={event => updateSection(index, { sectionCode: event.target.value })} />
             </div>
-            {unit?.kind === 'scenes' && <p className="muted">{unitRuleSummary(rule, compatible)}</p>}
-            {unit?.kind === 'rule-configurations' && <p className="muted">分析单元 {topicSectionUnitCode(versions, section)} · 沿用原规则版本 v{unit.version}</p>}
-            {unit ? <UnitCardDetails unit={compatible ? rule : unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
+            {unit && <p className="muted">{unitRuleSummary(unit)}</p>}
+            {unit ? <UnitCardDetails unit={unit} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
           </li>
         })}
       </ol>}
