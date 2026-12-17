@@ -2,9 +2,9 @@
 
 > 本机可使用共用 Oracle、MySQL 和 StarRocks。HTTP API 基址须经部署端逐项授权。四个本机示例从共享 PostgreSQL 的项目 Schema 查询模拟数据。
 
-本文约定 Rule Hub 的管理端、对外结论服务、双域内部 MCP Server（JSON-RPC 2.0 over HTTP）以及全局统一 Pi Agent 的接口契约。架构全景见[项目架构](project-architecture.md)，部署配置见[部署文档](deployment-guide.md)。
+本文约定 Rule Hub 的管理端、对外结论服务、双域内部 MCP Server（JSON-RPC 2.0 over HTTP）以及 DeerFlow 智能体服务的接口契约。架构全景见[项目架构](project-architecture.md)，部署配置见[部署文档](deployment-guide.md)。
 
-[管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [规则润色与效果预览](#规则润色与效果预览) · [内部双域 MCP 与全局统一 Pi Agent 接口](#内部双域-mcp-与全局统一-pi-agent-接口) · [对外结论服务接口与 Agent 主题订阅](#对外结论服务接口与-agent-主题订阅)
+[管理端接口](#管理端接口) · [真实数据准入](#真实数据准入) · [场景与主题授权](#场景与主题授权) · [规则润色与效果预览](#规则润色与效果预览) · [内部双域 MCP 与 DeerFlow 智能体接口](#内部双域-mcp-与-deerflow-智能体接口) · [对外结论服务接口与 Agent 主题订阅](#对外结论服务接口与-agent-主题订阅)
 
 ## 当前登录和主题 API
 
@@ -45,7 +45,7 @@
 | --- | --- | --- |
 | React 管理台 | `/api/v1/admin`（租户/工作区业务使用 `/api/v1/admin/records/{scope}` 或 `/api/v1/admin/tenants/{tenantId}`） | 同源会话与 CSRF。JSON 成功为 `{requestId,data}`，创建返回 `201`，读取及其他操作返回 `200`；流式润色与结论预览支持 `Accept: application/x-ndjson` |
 | 外部结论调用方 | `/api/v1/auth/token`、`/api/v1/topics` | 先以长期 `username` + `password` 调 `POST /api/v1/auth/token` 换取短时票据 `rht_...`，再带 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics`。流式结论默认返回 `200 text/event-stream`（只推送 `message` 增量），仅输出结论正文；异步提交返回 `202` JSON；流开始前校验错误返回标准 JSON 错误 |
-| Go ↔ 全局统一 Pi Agent | Pi：`POST /internal/v1/agent/run`<br>Go MCP：`POST /internal/v1/mcp/rule-config`、`POST /internal/v1/mcp/analysis-topic` | Go 调 Pi 使用 `Authorization: Bearer <RULEHUB_PI_TOKEN>`（JSON 或 NDJSON）；Pi 调 Go MCP 使用任务级短时 `Authorization: Bearer <executionToken>`（JSON-RPC 2.0 over HTTP） |
+| Go ↔ DeerFlow 智能体 | 智能体：`POST /internal/v1/agent/run`<br>Go MCP：`POST /internal/v1/mcp/rule-config`、`POST /internal/v1/mcp/analysis-topic` | Go 调智能体使用 `Authorization: Bearer <RULEHUB_AGENT_TOKEN>`（JSON、NDJSON 或 SSE）；智能体调 Go MCP 使用任务级短时 `Authorization: Bearer <executionToken>`（JSON-RPC 2.0 over HTTP） |
 
 JSON 请求使用 `Content-Type: application/json`。错误响应为 `{requestId,error:{code,message,field?}}`。管理端可附 `issues` 和 `details`，字段路径使用 JSON Pointer，例如 `/config/logicRules/0/condition/fieldId`。外部业务参数沿用点路径，例如 `params.region`。管理端章节错误在 `error.details.sectionCode` 提供章节，外部在 `error.sectionCode` 提供章节。数据准入拒绝可在 `error.details.reason` 返回原因，两类接口使用相同原因值。外部响应仅提供原因和受影响的公开章节，准入及部署目录内部标识留在管理端。业务日期用 `YYYY-MM-DD`，时间点使用带偏移的 RFC 3339 字符串。
 
@@ -212,19 +212,34 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 普通 API 可以在 `baseUrl` 中提交完整 URL，或在 `queryParams` 中单独提交问号后的查询串，如 `region=east&tag=a&tag=b`。同一次请求选一种写法。参数使用 URL 表单编码，字面加号写作 `%2B`，值中的 `&` 写作 `%26`，支持重复键和空值。编码后上限为 16 KiB。平台把查询参数和连接地址分开保存。
 
-普通 API 的固定查询参数默认都可以由统一参数控制，不需要保存时逐个勾选。每个位置是从 URL 参数名开始的 JSON Pointer，例如 `["/year","/paramCollection/0/value"]`，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一数据集的同一位置可配置一组统一参数，并可同时配置入参过滤。
+普通 API 的固定业务查询参数默认可以由统一参数控制，不需要保存时逐个勾选。每个位置是从 URL 参数名开始的 JSON Pointer，例如 `["/year","/paramCollection/0/value"]`，数组下标从 0 开始，键名中的 `~` 和 `/` 分别写为 `~0` 和 `~1`。固定值可留空，例如 `year=`。单值 JSON 对象或数组可选择已有的子项，重复键可选择整个参数。同一数据集的同一位置可配置一组统一参数，并可同时配置入参过滤。
 
-结果表的 `queryInputs` 列出该数据源全部固定查询参数和可寻址的 JSON 子项，包括 `page`、`size`、`cursor`、`jspCode` 等名称。已有连接保存的 `queryInputs` 声明继续兼容。候选范围随固定查询参数更新。同一分析单元内，各数据集按自己的 `datasetId` 独立配置，可重复使用相同的入参和参数资产。
+普通 API 可用 `queryInputFormats` 为各位置指定发送格式，例如 `{"/tags":"array","/filter":"json","/paramCollection/0/value":"array","/region":"repeat"}`。在「编辑数据源」的「可控参数」中分别选择。父项和子项不能同时配置格式。GET 和只读 POST 共用 URL 查询参数规则，固定请求体保持原样。
 
-实际登记了游标分页的结果表，第一页使用映射值或连接默认值，后续页使用上游返回的游标。其他入参在续页时保持本次查询的取值。
+| 格式 | 输入示例 | 上游收到的查询值（URL 解码后） |
+| --- | --- | --- |
+| 文本 `text`（默认） | 多个业务值 A、B | `tags=A,B` |
+| 数组 `array` | `A,B` 或 `["A","B"]` | `tags=["A","B"]`。单值也组成数组，成员含逗号时请填 JSON 数组 |
+| `json` | `{"ids":[1,2]}` | `filter={"ids":[1,2]}`，要求完整对象或数组 |
+| 重复参数 `repeat` | `A,B` | `region=A&region=B`，仅用于顶层 |
+
+嵌套位置在原 JSON 内写入对应类型。未配置格式且没有动态取值时沿用原始固定查询串，包括已有重复键。配置格式后，非空固定值与运行时传值使用相同规则。
+
+结果表的 `queryInputs` 列出固定业务查询参数和可寻址的 JSON 子项，排除认证与已配置的分页参数。已有连接保存的 `queryInputs` 声明继续兼容。候选范围随固定查询参数更新。同一分析单元内，各数据集按自己的 `datasetId` 独立配置，可重复使用相同的入参和参数资产。
+
+实际登记了游标分页的结果表，第一页使用连接默认值，后续页使用上游返回的游标。其他入参在续页时保持本次查询的取值。
 
 拥有数据源管理权限的用户可以调用 `GET /sources/{sourceId}/query-parameters` 读取普通 API 的固定查询参数。返回的 `data` 为 `{"parameters":{"year":null,"paramCollection":[{"name":null,"value":null}]},"queryParams":"year=2026&jspCode=bcb4"}`。`parameters` 保留字段结构，对象保留字段名，数组保留元素位置，所有标量都返回 `null`；`queryParams` 是保存的原始查询串，供编辑表单回填。固定查询参数属于请求参数而非密钥，会出现在上游请求日志中，因此以明文返回；令牌、密码和公共请求头仍不回显。
 
-在分析单元的 `unifiedParameterBindings[].bindings` 中填 `{"datasetId":"sales","apiInput":"/paramCollection/0/value"}`。调用方按统一参数编码传值，例如 `{"params":{"region":"华北"}}`。该值在读取上游结果前写入指定位置，每个数据集独立解析其绑定。省略可选参数时保留保存的值。顶层清单使用重复键，嵌套清单使用 JSON 数组，区间使用含 `min` 或 `max` 的 JSON 对象。数值和布尔值按统一参数类型发送，日期使用 `YYYY-MM-DD`，时间戳使用 UTC 的 RFC 3339 格式。显式传入 `null` 时，顶层发送文本 `null`，嵌套位置写入 JSON 空值。
+在分析单元的 `unifiedParameterBindings[].bindings` 中填 `{"datasetId":"sales","apiInput":"/paramCollection/0/value"}`。调用方按统一参数编码传值，例如 `{"params":{"region":"华北"}}`。该值在读取上游结果前写入指定位置，每个数据集独立解析其绑定。省略可选参数时保留保存的值。清单按该位置的 `queryInputFormats` 发送，区间使用含 `min` 或 `max` 的 JSON 对象。数值和布尔值按统一参数类型发送，日期使用 `YYYY-MM-DD`，时间戳使用 UTC 的 RFC 3339 格式。显式传入 `null` 时，顶层发送文本 `null`，嵌套位置写入 JSON 空值。
 
 接口数据源的数据集以 `connectorType` 为 `api` 标识，只接受 `apiInput` 形式的统一参数关联、`datasets[].apiInputFilters` 入参过滤和 `datasets[].apiInputParams` 可控参数绑定。平台在读取上游前赋值，不会对返回记录再做本地筛选，因此这类数据集不支持筛选条件：分析单元的 `datasets[].filter`、旧版 `dataScope.fixedFilter` 以及字段关联均返回配置错误。数据库数据源的数据集可以同时使用筛选条件和字段关联。
 
 `options.resultPath` 是授权 Base URL 下的相对取数路径，留空时读取基址。自动登记与后续取数共用该路径。分页接口同时填写 `options.nextCursorPath`（例如 `page.next`）与 `options.cursorParameter`（例如 `after`），末页游标返回空字符串或 null。留空 `recordsPath` 时从首个响应识别常用数组路径，后续页固定使用同一路径。根数组不能同时配置游标。手工登记保留各自的路径、游标和字段范围。海尔 IAM 仅用于当前用户连接测试。
+
+普通接口成功登记结果后，平台按物理结果自动建立一个基础数据集，沿用来源负责人的可用字段和授权。升级时用已登记字段补建缺失的基础数据集，不访问上游。已有一份或多份基础定义时全部保留，不再补建。停用或还没有可用字段的接口在启用或同步成功后补建。新增可见字段时，系统维护的基础集生成同编码的新修订，原有修订和人工定义继续保留。
+
+同一响应可以同时含有 `data.orders` 和 `data.items` 等多组记录。在来源详情点「添加记录路径」明确选择其他数组，各自生成基础数据集，共用请求、查询参数与分页配置。平台不会把分页信息或字段中的普通数组自动登记成数据集。移除额外记录路径时，仅会一并移除未被引用且仍由来源负责人持有的自动基础集。人工定义或下游引用会阻止移除。
 
 停用期间修改自动登记的取数路径、记录路径或分页方式时，保留原登记并推迟同步。再次启用时先验证新映射，失败则保持停用。带组织隔离的数据集不展示从整个响应采集的分类样本。数据集列表仅显示有读取权限的字段样本。
 
@@ -248,8 +263,8 @@ API 测试默认向取数地址发出所选的 GET 或 POST 请求。若另填 `
 | --- | --- |
 | `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
 | `GET /result-table-registrations/discover?sourceId=…` | 调用接口一次并返回推断出的 `recordsPath`、字段清单（含推断类型与来源声明的可空性，仅供参考、不限制读取）、`sortKey` 及 `sortKeyReason`。不写入登记，供界面预览 |
-| `GET /sources/{sourceId}/datasets` | 接口来源只列出已登记的数据集和可用参数，刷新列表不请求上游。连接管理者可在数据源详情通过 `apiAuthorized` 查看本连接的授权状态 |
-| `POST /sources/{sourceId}/datasets/ensure` | 没有登记时识别接口结果。传 `{"refresh":true}` 时逐一读取已登记端点，全部通过后再更新。自动生成的数据集可增加新字段，保留原标识、别名、类型和排序键。空响应、未授权、游标错误或字段类型不符时保留原登记并返回错误 |
+| `GET /sources/{sourceId}/datasets` | 接口来源列出已登记的结果与可用参数，含记录路径 `recordsPath`、额外路径标志 `additionalRecords` 及可见基础集的最新修订 `baseDatasetIds`。刷新列表不请求上游。连接管理者可在数据源详情通过 `apiAuthorized` 查看本连接的授权状态 |
+| `POST /sources/{sourceId}/datasets/ensure` | 没有登记时识别接口结果，缺少基础数据集时自动补建。已有主路径时可传 `{"recordsPath":"data.items","name":"订单明细"}` 添加另一组记录，名称选填，重复路径返回 409。传 `{"refresh":true}` 时逐一读取已登记端点，全部通过后再更新。自动生成的数据集可增加新字段，保留原标识、别名、类型和排序键。空响应、未授权、游标错误或字段类型不符时保留原登记并返回错误 |
 | `POST /sources/{sourceId}/test` | 接口连接测试通过后自动生成结果表，响应中的 `generatedTableId` 为新建登记；生成失败时 `generateMessage` 说明原因且不影响测试结果本身。生成成功时 `generateNotes[]` 列出未登记的字段及原因、展开登记的嵌套字段，以及建议填写业务名称的少值文本字段。已有登记时不重复生成 |
 | `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、来源声明的可空性（不构成约束）和稳定排序键并完成登记。记录路径在同一份响应中按常见包装（`$.rows`、`$.data.list` 等）依次识别；排序键优先取标识类、无空值且每行唯一的字段，再取其他每行唯一的字段（含可空字段，空值参与唯一性判断），单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。以带引号文本返回的数值、`YYYY-MM-DD` 日期和带分隔符的时间戳按内容推断为数值、日期和时间戳，字段名表明是编码、带前导零或超过 15 位的数字保持文本。对象字段展开一层，登记为 `customer.region` 这样的点分字段，别名转为 `customerRegion`；若响应本身已有同名点分键，以原键为准。数组和更深层的对象不登记，响应的 `discoveryNotes[]` 和 `GET …/discover` 的 `excludedFields[]` 说明原因。取值不超过 20 个且平均每个至少出现两次的文本字段记录样本取值 `sampleValues`，只供规则润色参考，不作为字段枚举，也不限制取值。默认按租户独占登记 |
 | `POST /result-table-registrations` | 提交 `sourceId` 和 `name`。数据库使用 `schema`、`table`。HTTP API 使用 `api` 对象。可通过 `fields` 选取公开和可筛选的来源字段并指定别名。共享结果须提供 `organizationColumn` 和 `organizationIds`，租户独占结果用 `isolated:true` |
@@ -407,8 +422,8 @@ X-CSRF-Token: <session-token>
 | `analysisMarkdown` | 设计思路的 Markdown 文本，最多 256 KiB。管理台支持编辑或导入 UTF-8 的 `.md`、`.markdown`、`.txt` 文件，保存时随 `config` 提交文本。留空时，效果预览、单元结论和发布脚本使用后台默认的经营情况分析思路（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后只使用作者的设计思路。设计思路是给 Agent 的分析指引（分析什么、看哪些指标、按什么口径与阈值判断），不是要原样输出的内容：结论由 Agent 依据查数结果自行撰写，板块数量、标题与版式也由 Agent 按分析结果组织，与设计原文高度重合的结论会被拒收。仅当设计明确声明展示标题（如 `## 展示标题` 下列出标题、`## 输出标题：经营概况` 或 `展示标题：经营概况`）时，结论需包含这些板块并保持顺序 |
 | `localParameters[]` | 单元版本内共用的固定筛选值。每项含 `localParameterId`、`name`、`type` 与非空有序数组 `values`。标识和名称分别在本单元内唯一。类型支持 `string`、`integer`、`decimal`、`boolean`、`date`、`timestamp`，小数使用十进制字符串。数据集通过标识引用，重命名保留绑定。调用请求的 `params` 仅接受原有的对外参数 |
 | `datasets[]` | 按顺序记录数据集。每项包含场景内唯一的 `datasetId`、可选的 `name`、`sourceId`、`tableId`、可选的 `filter` 和可选的 `apiInputFilters`。`name` 是数据集别名，最多 40 个字符且不留首尾空白，用于管理台和响应中的展示；留空时回退到结果表名称。别名不要求唯一，各项标识与作用范围只按 `datasetId` 识别。结果表须属于指定数据源，并校验当前授权 |
-| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，声明数据源固定查询参数中可由调用方控制的位置。每项含 `input`（可控参数，只声明位置本身，不贡献取值；同一数据集内只配置一组，可与 `apiInputFilters` 共用）、`parameterIds[]`（统一参数，按配置顺序，不可重复）与可选的 `defaults`（按参数标识记录本数据集的默认值）。该位置最终下发一个英文逗号分隔的字符串，成员顺序为「入参过滤录入的取值」在前、「统一参数取值」在后：过滤值提供该页面的固定成员，调用方传入的统一参数依次接在其后。例如过滤值 `A03032`、`R0198` 与统一参数 `bu=BU09263` 下发为 `paramCollection=A03032,R0198,BU09263`。调用方未传统一参数时只下发过滤值；两者均无取值时保留数据源默认值。同一成员不重复下发。`defaults` 让本数据集在调用方未传该参数时下发指定取值，优先级为「调用方取值 > 数据集默认值 > 参数自身的默认值」，取值按参数类型校验，区间与清单形态保持其结构；留空表示该参数仍完全由调用方或参数默认值决定。同一参数在多个数据集上可设置不同默认值，便于共用一个统一参数而各数据集取不同口径。结构化统一参数值（区间、嵌套文档）保持原值不拼接。数据库数据源的数据集填写此项返回配置错误 |
-| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项仅指定一种来源。`fixed` 为无首尾空白的固定值，`parameterId` 引用全局参数，`localParameterId` 引用本单元的局部参数并按顺序展开取值。同一入参的多个取值按顺序合并，单个取值按原值发送，多个取值以数组发送，即上游的多值过滤。引用全局参数时使用当前请求中的取值，未传入时跳过该项。同一位置同时接收过滤值和统一参数值时，过滤值在前、统一参数值在后，拼成一个英文逗号分隔的值下发。顶层多值使用重复查询键，嵌套多值使用 JSON 数组。历史直接绑定的结构化区间保持其对象形态。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
+| `datasets[].apiInputParams[]` | 仅用于接口数据源的数据集，声明数据源固定查询参数中可由调用方控制的位置。每项含 `input`（可控参数，只声明位置本身，不贡献取值；同一数据集内只配置一组，可与 `apiInputFilters` 共用）、`parameterIds[]`（统一参数，按配置顺序，不可重复）与可选的 `defaults`（按参数标识记录本数据集的默认值）。该位置按数据源的 `queryInputFormats` 发送，默认用英文逗号分隔，成员顺序为「入参过滤录入的取值」在前、「统一参数取值」在后：过滤值提供该页面的固定成员，调用方传入的统一参数依次接在其后。例如过滤值 `A03032`、`R0198` 与统一参数 `bu=BU09263` 下发为 `paramCollection=A03032,R0198,BU09263`。调用方未传统一参数时只下发过滤值；两者均无取值时保留数据源默认值。同一成员不重复下发。`defaults` 让本数据集在调用方未传该参数时下发指定取值，优先级为「调用方取值 > 数据集默认值 > 参数自身的默认值」，取值按参数类型校验，区间与清单形态保持其结构；留空表示该参数仍完全由调用方或参数默认值决定。同一参数在多个数据集上可设置不同默认值，便于共用一个统一参数而各数据集取不同口径。结构化统一参数值（区间、嵌套文档）保持原值不拼接。数据库数据源的数据集填写此项返回配置错误 |
+| `datasets[].apiInputFilters[]` | 仅用于接口数据源的数据集，在读取上游前固定下发查询入参。每项含 `input`（数据源固定查询参数中的可绑定位置，同一数据集内唯一）与 `values[]`。`values` 每项仅指定一种来源。`fixed` 为无首尾空白的固定值，`parameterId` 引用全局参数，`localParameterId` 引用本单元的局部参数并按顺序展开取值。同一入参的多个取值按顺序合并，并按数据源的 `queryInputFormats` 发送。引用全局参数时使用当前请求中的取值，未传入时跳过该项。同一位置同时接收过滤值和统一参数值时，过滤值在前、统一参数值在后，默认用英文逗号分隔。历史直接绑定的结构化区间保持其对象形态。数据库数据源的数据集填写此项返回配置错误，请改用 `filter` |
 | `unifiedParameterBindings[]` | 引用 `parameterId`，用 `bindings:[{datasetId,fieldId,operator,valueSource?,transform,valueMap?}]` 配置各数据集的筛选。字段关联决定适用范围。新增数据集或删除其最后一条关联时，该参数自动不适用于该数据集，无需填写排除清单。所有数据集均无关联时，单元仍可保存和发布，主题自动推导时跳过该参数。历史 `excludedDatasetIds` 继续兼容，同一数据集同时被排除和绑定会返回校验错误。历史单表配置用空字符串表示数据集 |
 | `agentLogicRules[]`、`agentStyleRules[]` | 供规则服务发布的文本规则。每项含 `ruleId`、`name`、`type`、`weight`、`enabled`、`instruction`，可选绑定列表 `datasetIds`、排除列表 `excludedDatasetIds`、`before`、`after`。旧 `datasetId` 在绑定列表为空时仍作为单项绑定。无绑定时默认适用全部数据集，排除优先 |
 
@@ -466,9 +481,9 @@ X-CSRF-Token: <session-token>
 
 | 路径 | 请求与结果 |
 | --- | --- |
-| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},refresh?}`，支持普通 JSON 与 `Accept: application/x-ndjson`。由 Go 内置固定 LLM 润色能力（`internal/platform/rule_polisher.go`，`temperature=0`、严格 JSON Schema 输出）直接调用 OpenAI 兼容接口执行（支持 `RULEHUB_POLISH_MODEL_*`，未配置时自动回退至 `RULEHUB_PI_MODEL_*`），不经过 Pi Agent。请求仅附各数据集登记字段字典（不含原始业务行或凭据）。返回 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes` 与 `draftFingerprint`；模型不可用时返回 `{fallback:{mode:"original-drafts",message},drafts}`。通过校验的结果自动写入当日 Redis 缓存（`X-RuleHub-Cache: HIT|MISS|BYPASS`）。若发布时当前润色仍存在未解决的 `conflicts`，`POST .../publish` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。 |
-| `POST /rule-configurations/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度全局统一 Pi Agent（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,conclusionError?,conclusionCode?}`，其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
-| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?,useDrafts?}`，版本预览提交 `{version,params?}`；支持普通 JSON 与 `Accept: application/x-ndjson`。Go 签发短时 `Scoped Execution Token` 调度全局统一 Pi Agent（`skill: "analysis-topic"`），经 `/internal/v1/mcp/analysis-topic` 并发调度各单元结论（不使用结论缓存，每次请求实时生成），再综合生成主题结论。返回 `{preview?,notices,unitConclusions,topicConclusion?}`，其中 `unitConclusions[]` 包含 `{sectionCode,unit,status ("complete"|"partial"|"missing"|"failed"),notes,conclusion}`。 |
+| `POST /rule-configurations/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},refresh?}`，支持普通 JSON 与 `Accept: application/x-ndjson`。由 Go 内置固定 LLM 润色能力（`internal/platform/rule_polisher.go`，`temperature=0`、严格 JSON Schema 输出）直接调用 OpenAI 兼容接口执行（支持 `RULEHUB_POLISH_MODEL_*`，未配置时自动回退至 `RULEHUB_PI_MODEL_*`），不经过智能体服务。请求仅附各数据集登记字段字典（不含原始业务行或凭据）。返回 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes` 与 `draftFingerprint`；模型不可用时返回 `{fallback:{mode:"original-drafts",message},drafts}`。通过校验的结果自动写入当日 Redis 缓存（`X-RuleHub-Cache: HIT|MISS|BYPASS`）。若发布时当前润色仍存在未解决的 `conflicts`，`POST .../publish` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。 |
+| `POST /rule-configurations/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度 DeerFlow 智能体（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,conclusionError?,conclusionCode?}`，其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
+| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?,useDrafts?}`，版本预览提交 `{version,params?}`；支持普通 JSON 与 `Accept: application/x-ndjson`。Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "analysis-topic"`），经 `/internal/v1/mcp/analysis-topic` 并发调度各单元结论（不使用结论缓存，每次请求实时生成），再综合生成主题结论。返回 `{preview?,notices,unitConclusions,topicConclusion?}`，其中 `unitConclusions[]` 包含 `{sectionCode,unit,status ("complete"|"partial"|"missing"|"failed"),notes,conclusion}`。 |
 | `POST /scenes/preview`、`POST /scenes/{sceneCode}/preview` | 分析单元确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,datasetId?,sourceRows?}`，直接由 Go 连接器按当前授权、固定筛选与参数读取样本行（默认上限 100），不经过 LLM 或 Pi Agent。 |
 | `POST /topics/preview`、`POST /topics/{topicCode}/preview` | 分析主题确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,sectionCode?}`，按章节顺序直接由 Go 连接器返回各授权分析单元的样本行。 |
 
@@ -492,14 +507,16 @@ X-CSRF-Token: <session-token>
 
 `styledText` 的键为指向报告正文的 JSON Pointer（例如 `/sections/0/items/0` 或 `/sections/1/rows/0/1`），`tone` 支持 `emphasis`、`info`、`warning`、`critical`、`met`（达标）和 `below`（未达标）。
 
-## 内部双域 MCP 与全局统一 Pi Agent 接口
+## 内部双域 MCP 与 DeerFlow 智能体接口
 
-### 1. 全局统一 Pi Agent（`assistant/`）
+### 1. DeerFlow 智能体服务（`agent/`）
+
+该契约在迁移前由 pi 服务实现，迁移后原样保留：请求头 `X-RuleHub-Pi-Budget-Ms`、`X-RuleHub-Pi-Feedback` 与对外错误码 `PI_*` 的名称不变。
 
 - `GET /healthz`：健康检查，返回 `{"status":"ok",...}`。
-- `POST /internal/v1/agent/run`：统一推理入口，要求 `Authorization: Bearer <RULEHUB_PI_TOKEN>`。
+- `POST /internal/v1/agent/run`：统一推理入口，要求 `Authorization: Bearer <RULEHUB_AGENT_TOKEN>`。
 
-请求体：
+MCP 技能的请求体：
 
 ```json
 {
@@ -514,14 +531,15 @@ X-CSRF-Token: <session-token>
 }
 ```
 
-- `skill` 仅接受 `"rule-configuration"` 或 `"analysis-topic"`，Pi Agent 从 `RULEHUB_PI_SKILLS_DIR`（默认仓库根 `skills/`，Docker 内为 `/app/skills`）读取对应 `SKILL.md`。
+- MCP 技能为 `"rule-configuration"`、`"analysis-topic"`、`"recompute"`、`"arbitration"`，智能体从 `RULEHUB_AGENT_SKILLS_DIR`（镜像内为 `/app/rulehub-skills`，内容即仓库 `skills/`）读取对应 `SKILL.md`。同一轮的多个工具调用按顺序逐个执行。
+- 结构化技能 `"dataset-draft"` 的请求体为 `{"skill":"dataset-draft","input":{...}}`，只返回 JSON；其他技能名返回 `400 {"error":"invalid_input","reason":"skill_not_migrated"}`。
 - 响应协商：
   - `Accept: application/json`：直接返回经 `submit_*` 工具验收通过的规范化结论 JSON（`{method?,title,sections,evidence?,styledText?}`）。
   - `Accept: application/x-ndjson`：逐行推送实时活动帧：
     - 过程事件：`{"type":"data","data":{"stage":"planning|executing|validating|repairing|reviewing|retrying","message":"...","modelAttempt":1}}`
     - 完成事件：`{"type":"complete","data":{...canonical conclusion...}}`
     - 错误事件：`{"type":"error","status":502,"error":"model_run_failed","reason":"timeout|turn_limit|model_stopped|incomplete|validation_limit"}`
-  - `Accept: text/event-stream`（对外结论接口专用）：Pi 输出单行 `data:` JSON 事件：`message`（HTML 增量）、结束时的 `message_end`（含 `conclusion` 结构化结论，供 Go 记录执行）与失败时的 `error {code,message}`。Go 只把 `message` 原样转发给调用方（不清洗、不合并），`message_end` 不对外输出，`error` 转为一条含错误提示的 `message`。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
+  - `Accept: text/event-stream`（对外结论接口专用）：智能体输出单行 `data:` JSON 事件：`message`（HTML 增量）、结束时的 `message_end`（含 `conclusion` 结构化结论，供 Go 记录执行）与失败时的 `error {code,message}`。Go 只把 `message` 原样转发给调用方（不清洗、不合并），`message_end` 不对外输出，`error` 转为一条含错误提示的 `message`。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
 - 统一错误码：`unauthorized`、`invalid_input`、`model_not_configured`、`model_provider_rejected`、`model_output_invalid`、`model_run_failed`。
 
 ### 2. Go 双域 MCP Server（JSON-RPC 2.0 over HTTP）
@@ -534,14 +552,14 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 | `POST /internal/v1/mcp/rule-config` | `get_unit_context_part` | `{ part: "design"\|"logicCards"\|"styleCards"\|"fieldNotes", ids?, offset?, limit? }`。`design` 按字符偏移返回至多 8000 字（在换行处断开）及 `nextOffset`/`done`；规则与字段提示按 `ids`（至多 16 个）或 `offset`/`limit`（默认 8、至多 16）返回完整条目，单次结果约束在 40 KiB 内，未读完时返回 `nextOffset`。分组子任务中 `logicCards` 只含本组规则，`styleCards` 不可读 |
 | `POST /internal/v1/mcp/rule-config` | `get_group_findings` | 仅汇总阶段提供。`{ group, offset? }` 返回该分组提交的 `{ group, rules, title, sections, references: [{ dataset, row }], verification: { status, failures } }`；板块超出 40 KiB 时分批返回并附 `nextOffset` |
 | `POST /internal/v1/mcp/rule-config` | `process_dataset` | 接收 `{ dataset, name?, replaces?, steps, limit? }`，`dataset` 为 `d1…` 或 `p1…`，`replaces` 指明被本结果集修正替换的结果集；`steps[]` 每项 `{ op: "filter"\|"derive"\|"aggregate"\|"sort"\|"select"\|"limit"\|"join", ruleRef?, note?, ... }`（`filter`: `conditions`、`match`；`derive`: `field` + `expr` 或 `cases`/`default`；`aggregate`: `groupBy`、`metrics`；`sort`: `orderBy`；`select`: `fields`；`limit`: `count`；`join`: `with`、`on: [{ left, right? }]`、`fields?`、`prefix?`、`how?: "left"\|"inner"`，对方每个键至多一行）。条件（`conditions`、`cases[].when`）为 `{ field, op, value }` 或 `{ expr }`（比较 `> >= < <= == !=` 与 `and/or/not`）；表达式另支持 `min`、`max`、`range_min`、`range_max`、`if`；条件值、表达式中的 `{param:编码}`（日期参数另有 `.year/.month/.day`）在执行前替换为本次参数值。关联带入字段的行在 `_joinedSrc` 中记录对方源数据集行号，结果集摘要附 `rowJoinedSources`/`joinedNames`，证据行附 `joinedSources`。在 Go 内确定性执行并保存为加工结果集 `p1…`，返回 `{ dataset, name, input, source, rowCount, columns, steps: [{ index, op, ruleRef, inputRows, outputRows, detail }], rows: [{ _row, _src, _srcCount, ... }] }`；参数或字段错误时返回 `{ error }`（`isError: true`） |
-| `POST /internal/v1/mcp/rule-config` | `declare_assertions` | 接收 `{ ruleRef, assertions: [{ kind: "rows_match"\|"rows_exclude"\|"covers"\|"total", datasetId?, description, conditions?, match?, resultField?, sourceField?, metric? }] }`；仅限没有润色断言的逻辑规则，且须在该规则被任何加工步骤实现之前声明，否则返回 `{ error }`（`isError: true`） |
+| `POST /internal/v1/mcp/rule-config` | `declare_assertions` | 接收 `{ ruleRef, assertions: [{ kind: "rows_match"\|"rows_exclude"\|"covers"\|"total", datasetId?, description, conditions?, match?, resultField?, sourceField?, metric?, divideBy? }] }`（`divideBy`：total 求和的单位换算除数，如元→万元为 10000；未填时若结果字段名或说明写明「万/千/百万/千万/亿」，核对时按该单位换算后再比较）；仅限没有润色断言的逻辑规则，且须在该规则被任何加工步骤实现之前声明，否则返回 `{ error }`（`isError: true`） |
 | `POST /internal/v1/mcp/rule-config` | `verify_processing` | 接收 `{ waivers?: [{ ruleRef, datasetId?, reason }], context?: { 名称: 取值 } }`（`context` 为表述断言所需的上下文，亦可随提交传入），确定性核验未被替换的加工结果集：规则实现或豁免、`ruleRef` 有效性与规则断言（在原始数据行上求值）。返回 `{ status: "passed"\|"warnings"\|"failed", failures, warnings, rules, hint }` |
 | `POST /internal/v1/mcp/rule-config` | `compute` | 接收 `{ items: [{ label, expr }] }`，以有理数精确计算派生数字（`+ - * / ( )`、`round`、`abs`、`pct`、`growth`，`{c1}` 引用之前结果，`{param:编码}` 引用本次参数值）；表达式中的数字须来自本次加工结果集、查询结果、计算结果或参数值，否则返回 `{ error }`。返回 `{ results: [{ id, label, value }], hint }` |
 | `POST /internal/v1/mcp/rule-config` | `query_dataset` | 在 Go 内对授权数据集或加工结果集（`p1…`）执行确定性筛选（`filters` 同 `process_dataset` 条件，支持 `{ expr }` 与 `{param:编码}`）、分组（`groupBy`）、指标聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）或采样，明细行带 1-based `_row` 行号 |
 | `POST /internal/v1/mcp/recompute` 与 `/internal/v1/mcp/arbitration` | 已停用 | 返回 404。平台保留历史审计字段，不再执行内嵌 SQL |
 | `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收结构化单元结论，执行规则覆盖、加工、表述和数字台账检查，返回接受状态及待修复项。历史独立重算和数值仲裁不再参与新请求 |
 | `POST /internal/v1/mcp/analysis-topic` | `get_topic_context` | 返回主题 `title`、`topicDesign` 与有序单元列表 `[{ id, sectionCode, title, design }]` |
-| `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusions` | 并发调度全局 Pi Agent（`rule-configuration`）实时生成各单元结论，返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，不暴露原始明细行。结果超过 64 KiB 时改为每单元摘要（`conclusion` 换成 `conclusionSummary: { title, headings, evidence, sizeBytes }`，设计思路截至 300 字）并附 `contextPaging` |
+| `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusions` | 并发调度 DeerFlow 智能体（`rule-configuration`）实时生成各单元结论，返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，不暴露原始明细行。结果超过 64 KiB 时改为每单元摘要（`conclusion` 换成 `conclusionSummary: { title, headings, evidence, sizeBytes }`，设计思路截至 300 字）并附 `contextPaging` |
 | `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusion_detail` | `{ ids: ["u1", …] }`（1–6 个，须先调用 `get_unit_conclusions`）。返回 `{ units: [完整单元条目], remaining?, unknown? }`；结果超过 48 KiB 时只返回前几个单元，其余编号列入 `remaining` |
 | `POST /internal/v1/mcp/analysis-topic` | `submit_topic_conclusion` | 接收 `{ title, sections, references?: [string], tones? }`，不做业务校验（不要求先调用 `get_unit_conclusions`，不校验设计板块对齐、照抄、内部字段名或引用 ID），无效引用直接忽略，仅做结构规范化。返回 `{ accepted: true, conclusion }`；仅当没有任何可输出板块时返回 `{ accepted: false, errors, feedback }`（`isError: true`） |
 
@@ -766,13 +784,13 @@ datasource("订单")
 
 ## 数据集目录和加工工作区
 
-以下路径相对于 `/api/v1/admin/records/{scope}`，使用原有管理会话及写请求 CSRF 校验。来源加载接口 `/sources/{sourceId}/datasets` 保留物理对象与字段同步语义，新建业务定义需要单独提交。
+以下路径相对于 `/api/v1/admin/records/{scope}`，使用原有管理会话及写请求 CSRF 校验。来源加载接口 `/sources/{sourceId}/datasets` 保留物理对象与字段同步语义，接口登记会自动补建基础定义。数据库基础定义和其他业务定义按需提交。
 
 | 方法和路径 | 输入与结果 |
 |---|---|
 | `GET /datasets` | 按权限列出定义、版本、上游、引用、负责人及可用状态。接口数据集的 `queryInputs` 列出可试算的业务入参路径。`previewParameters` 按业务编码列出过滤和加工参数的类型、形状与必填性。`GET /result-tables` 同时返回兼容旧单元的绑定。新选择使用带 `assetKind` 且 `current=true` 的项。 |
-| `GET /datasets/draft?parent={tableId}` | 根据已登记来源或已有修订生成名称、编码、分类、标签、业务说明和可用字段建议。只读取结构及表列注释，不读取业务记录或保存定义。过滤集继承上游的字段名称、单位和说明。接口草稿额外返回只读的 `queryInputs`，提交 `spec` 时移除此项。 |
-| `POST /datasets` | `{spec,previous?}`。基础定义 `kind=base` 以物理表、视图或接口的 `tableId` 为 `parent`。过滤定义 `kind=filtered` 以已有业务修订为 `parent`。新建时可同时省略名称和编码，服务端按保存时的目录生成业务定义并处理重名，字段采用用户确认的 `fields`。显式指定名称和编码的既有调用仍有效。指定 `previous` 为同编码最新表标识可新增修订。成功返回 201 和独立的 `table.tableId`。 |
+| `GET /datasets/draft?parent={tableId}` | 根据已登记来源或已有修订生成名称、编码、分类、标签、业务说明和可用字段建议。只读取结构及表列注释，不读取业务记录或保存定义。过滤集继承上游的字段名称、单位和说明。直取（`kind=base`）草稿由 DeerFlow 智能体服务（`agent`，技能 `dataset-draft`）补齐名称、分类、标签、说明及字段名称、单位和说明，结果状态见 `assist.status`：`completed` 已补齐，`partial` 有空白项，`failed` 补齐报错、`unavailable` 未配置智能体，此时这些项留空由人工补全，不退回规则推断。接口草稿额外返回只读的 `queryInputs`，提交 `spec` 时移除此项与 `assist`。 |
+| `POST /datasets` | `{spec,previous?}`。基础定义 `kind=base` 以物理表、视图或接口的 `tableId` 为 `parent`。过滤定义 `kind=filtered` 以已有业务修订为 `parent`。新建时可同时省略名称和编码，服务端按保存时的目录生成业务定义并处理重名，字段采用用户确认的 `fields`。显式指定名称和编码的既有调用仍有效。指定 `previous` 为同编码最新表标识可新增修订。直取（`kind=base`）与来源对象一一对应：同一 `parent` 已有其他编码的直取定义时返回 409 `DATASET_EXISTS`，调整须在原数据集上新增修订，或以它为上游建立定制（`kind=filtered`）定义；预览不受此限制。成功返回 201 和独立的 `table.tableId`。 |
 | `POST /datasets/preview` | 提交 `spec` 预览未保存定义，或提交 `id` 读取指定修订。数据库数据集可选 `fieldValues`，接口数据集可选 `apiInputs`。两者均可追加 `filters` 过滤返回结果，`params` 按已声明的过滤或加工参数编码覆盖本次默认值。统计匹配记录的行数、重复行和空值，最多返回 60 行。 |
 | `DELETE /datasets/{tableId}` | 检查场景历史、派生数据集和流程。还有引用返回 409。 |
 | `GET /studio` | 返回已授权的最新数据集及字段、各输入修订的 `datasetParameters`、可选算子、个人草稿、已注册版本和最近执行记录。 |
@@ -783,7 +801,7 @@ datasource("订单")
 
 基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`。局部参数指定 `valueSource=local`、`parameter` 编码和默认值，统一参数使用 `valueSource=shared`、`parameter` 资产标识。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
 
-试算按来源选择参数。数据库数据集的 `fieldValues` 可从当前集所有可读且可用的数据字段中选择，按字段标识精确匹配。接口数据集的 `apiInputs` 按 `queryInputs` 的路径传给上游，例如 `{"/region":"华东"}`。仅可选业务查询参数的叶子位置，不包含认证、分页和固定请求体。未填项沿用已有默认值。试算值不会写入定义。
+试算按来源选择参数。数据库数据集的 `fieldValues` 可从当前集所有可读且可用的数据字段中选择，按字段标识精确匹配。接口数据集的 `apiInputs` 按 `queryInputs` 的路径传给上游，例如 `{"/region":"华东"}`。可以选择业务查询参数的叶子位置或显式配置格式的文档位置，不包含认证、分页和固定请求体。未填项沿用已有默认值。试算值不会写入定义。
 
 两类数据集均可按返回字段追加最多 32 个临时比较条件，例如 `filters:[{"fieldId":"amount","operator":"gt","value":"0"}]`。多个条件须同时满足。整数与布尔值使用原生类型，小数使用精确字符串，日期使用 `YYYY-MM-DD`，时间戳使用 RFC3339。先执行数据集原有的授权、过滤和加工，再按 `fieldValues` 和 `filters` 筛选全部输出，最后进行统计和采样。过滤条件尚未设置默认值时，可先用 `params` 试算，保存前仍需补齐默认值。
 

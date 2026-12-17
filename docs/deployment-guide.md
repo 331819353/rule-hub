@@ -15,18 +15,18 @@ macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机
 ```sh
 podman image ls
 scripts/rulehub-compose config --services
-scripts/rulehub-compose build pi rulehub
-scripts/rulehub-compose up --no-deps --no-build -d --wait pi rulehub
+scripts/rulehub-compose build agent rulehub
+scripts/rulehub-compose up --no-deps --no-build -d --wait agent rulehub
 scripts/rulehub-compose ps
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-- Compose 只管理 `rulehub` 和 `pi` 两个应用。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
+- Compose 只管理 `rulehub` 和 `agent`（DeerFlow 智能体服务）两个应用。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
 - 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。本机容器使用已有网络中的 `mock-pgvector:5432` 和 `mock-redis:6379`。宿主机直接运行时从共享连接文件按需载入对应字段及密码，使用 `127.0.0.1` 和项目配置中的 Schema 名。
 - 部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
 - 外部提供已有数据库、项目 Schema、扩展和项目内的建表权限。Go 在启动时按原来的[迁移脚本](../internal/platform/migration.sql)自动建表、建索引、升级已有结构并初始化缺少的游标密钥。修改 Schema 配置只会改变访问位置，不会复制或迁移原 Schema 的内容。业务数据源的连接和授权配置仍各自独立。
-- Pi 仅在容器内网监听 `http://pi:8091`。本机应用的 Redis 使用 DB 0 和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
-- 启动前用 `scripts/rulehub-compose config --services` 确认服务只有 `pi` 和 `rulehub`。移除本机覆盖文件中的旧服务定义，保留已停用的专属 PostgreSQL 容器与卷。不要使用清卷或清理孤立容器选项。
+- 智能体服务仅在容器内网监听 `http://agent:8092`，自身的表放在共享 PostgreSQL 的 `rulehub_agent` Schema（`RULEHUB_AGENT_POSTGRES_SCHEMA`），不使用 SQLite。本机应用的 Redis 使用 DB 0 和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
+- 启动前用 `scripts/rulehub-compose config --services` 确认服务只有 `agent` 和 `rulehub`。移除本机覆盖文件中的旧服务定义，保留已停用的专属 PostgreSQL 容器与卷。不要使用清卷或清理孤立容器选项。
 - 已有试点时运行 `python3 -B scripts/smoke_five_sources.py`。脚本核对平台库、Redis、三种业务连接、各数据集样本及样本缓存命中。单独的 `/healthz` 不能证明 Redis 已命中。
 
 ### 环境变量与配置矩阵
@@ -37,39 +37,37 @@ curl -fsS http://127.0.0.1:18080/healthz
 | --- | --- | --- |
 | 平台项目 Schema | `RULEHUB_DB_SCHEMA` | 必填，本机为 `rulehub`。允许 1–63 个英文字母、数字或下划线，首字符不能为数字。保留大小写，禁止 `public`、`information_schema` 和 `pg_` 前缀。日常连接搜索顺序为项目 Schema、`public` |
 | 管理台 IAM 登录 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员 |
-| 全局 Pi Agent 推理模型 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。同时传给 `pi` 和 `rulehub` |
+| 共用推理模型网关 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。变量名沿用迁移前的命名。同时传给 `agent` 和 `rulehub` |
+| 智能体专用模型（可选） | `RULEHUB_AGENT_MODEL_URL`、`RULEHUB_AGENT_MODEL`、`RULEHUB_AGENT_MODEL_API_KEY`（或 `_FILE`） | 未设置时逐项回退到上一行的 `RULEHUB_PI_MODEL_*`。单轮输出上限 32768、上下文窗口 131072 写在 `agent/config.yaml` |
 | 固定 LLM 规则润色模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`、严格 JSON 输出）。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
-| Go ↔ Pi 内部通信与鉴权 | `RULEHUB_PI_URL`、`RULEHUB_INTERNAL_URL`、`RULEHUB_PI_TOKEN`（或 `RULEHUB_PI_TOKEN_FILE`） | Compose 自动生成持久化共享令牌。`RULEHUB_INTERNAL_URL` 告诉 Go 应传给 Pi 的 MCP 端点基地址（Compose 为 `http://rulehub:8080`，本地宿主机默认为 `http://127.0.0.1:<port>`） |
-| Pi Skills 路径与监听 | `RULEHUB_PI_SKILLS_DIR`、`RULEHUB_PI_HOST`、`RULEHUB_PI_PORT` | Compose 镜像内置 `skills/` 并设 `RULEHUB_PI_SKILLS_DIR=/app/skills`；宿主机默认解析仓库根 `skills/` 并监听 `127.0.0.1:8091` |
+| Go ↔ 智能体内部通信与鉴权 | `RULEHUB_AGENT_URL`、`RULEHUB_INTERNAL_URL`、`RULEHUB_AGENT_TOKEN`（或 `RULEHUB_AGENT_TOKEN_FILE`） | Compose 自动生成持久化共享令牌（`agent-state` 卷）。`RULEHUB_AGENT_URL` 置空即停用智能体：直取补齐交人工，分析结论报告服务未启用。`RULEHUB_INTERNAL_URL` 告诉 Go 应传给智能体的 MCP 端点基地址（Compose 为 `http://rulehub:8080`，本地宿主机默认为 `http://127.0.0.1:<port>`） |
+| 智能体技能与监听 | `RULEHUB_AGENT_SKILLS_DIR`、`RULEHUB_AGENT_HOST`、`RULEHUB_AGENT_PORT` | 镜像内置仓库 `skills/` 于 `/app/rulehub-skills`（不在 DeerFlow 自身的技能扫描路径内），默认监听 8092 |
 | 语义检索（可选） | `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`、`RULEHUB_EMBEDDING_API_KEY` | 启用后通过 pgvector 补充分析单元业务描述语义搜索 |
-| Pi 单轮输出上限（可选） | `RULEHUB_PI_MODEL_MAX_TOKENS` | 模型单轮可输出的 token 数（含推理内容），1024–131072，默认 32768；推理模型在长规则集下需足够额度才能完整写出修正后的结论 |
-| Pi 上下文窗口（可选） | `RULEHUB_PI_MODEL_CONTEXT_WINDOW` | 模型上下文窗口 token 数，16384–1048576，默认 131072；每轮输出上限会被压到「窗口 − 已有输入」以内，设得比模型实际窗口小会使长运行后期每轮只能输出极少内容。Pi 也以它计算上下文预算：对话超出约窗口的 90%（扣除输出预留与系统提示）时省略较早的工具结果，因此设得比实际窗口大会使省略来得太晚、更依赖服务商报错后的重发 |
-| 推理成本统计（可选） | `RULEHUB_PI_USD_PER_MILLION` | JSON 对象（`input`、`output`、`cacheRead`、`cacheWrite` 单价），用于 `pi_agent_run` 日志估算费用 |
 
-测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub pi`，恢复使用上面的定向启动命令。
+测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub agent`，恢复使用上面的定向启动命令。
 
-## 全局统一 Pi Agent 服务
+## DeerFlow 智能体服务
 
-构建和启动命令（使用仓库锁定的 Node 依赖）：
+智能体服务位于 `agent/`：Python + FastAPI，底座为固定版本的 DeerFlow（上游 `bytedance/deer-flow`，版本记在 `agent/deerflow/VENDOR.md`，不要直接修改该目录）。镜像用 `agent/Dockerfile` 构建，测试随镜像打包：
 
 ```sh
-npm ci --prefix assistant
-npm run build --prefix assistant
-npm start --prefix assistant
+scripts/rulehub-compose build agent
+podman run --rm -w /app --entrypoint python rule-hub-agent -m agent_tests.test_contract
+podman run --rm -w /app --entrypoint python rule-hub-agent -m agent_tests.test_mcp_run
 ```
 
-- 仅暴露两个内部 HTTP 端点：`GET /healthz`（返回 `{"status":"ok",...}`）与 `POST /internal/v1/agent/run`（要求 `Authorization: Bearer <RULEHUB_PI_TOKEN>`）。
-- 每次调用传入 `{ skill: "rule-configuration" | "analysis-topic", mcpUrl, executionToken, task }`，支持 `application/json` 和 `Accept: application/x-ndjson` 实时活动流。
-- Pi Agent 根据 `skill` 加载对应的 `skills/<skill>/SKILL.md`，通过内置 MCP HTTP JSON-RPC 2.0 客户端以 `Authorization: Bearer <executionToken>` 访问 Go 的 `/internal/v1/mcp/rule-config` 或 `/internal/v1/mcp/analysis-topic`，完成 `initialize`、`tools/list` 和按需 `tools/call`，并在 `submit_*` 工具校验通过后返回规范化结论 JSON。
-- `pi_agent_run` 结构化日志记录 `skill`、终态、模型轮次、MCP 工具调用次数、校验重试次数、token 用量与耗时，以及因上下文预算省略的工具结果数 `prunedResults` 与上下文超限后的重发次数 `overflowRetries`（终态 `context_overflow` 表示省略后仍超限），可按请求 ID 关联 Go 侧审计与错误日志。Go 侧 `unit group stage failed` / `unit merge stage failed; delivering joined group findings` 警告标识大型单元的分组或汇总阶段失败。
+- 仅暴露两个内部 HTTP 端点：`GET /healthz`（返回 `{"status":"ok"}`）与 `POST /internal/v1/agent/run`（要求 `Authorization: Bearer <RULEHUB_AGENT_TOKEN>`）。
+- 结构化技能 `dataset-draft` 的请求体为 `{skill, input}`，直接返回 JSON。MCP 技能 `rule-configuration`、`analysis-topic`、`recompute`、`arbitration` 的请求体为 `{skill, mcpUrl, executionToken, task}`，按 `Accept` 返回 JSON、`application/x-ndjson` 实时活动流或 `text/event-stream` 结论流。
+- MCP 技能按 `skill` 读取 `skills/<skill>/SKILL.md`，以 `Authorization: Bearer <executionToken>` 访问 Go 的 MCP 端点（`initialize`、`tools/list`、按需 `tools/call`）。同一轮的多个工具调用按顺序逐个执行，`submit_*` 校验通过即交付。
+- `deerflow_agent_run` 结构化日志记录 `skill`、终态（`completed`、`turn_limit`、`timeout`、`validation_limit`、`context_overflow` 等）、轮次、工具调用、提交与退回次数、token 用量、耗时，以及上下文预算省略的工具结果数 `prunedResults` 与超长重发次数 `overflowRetries`，可按请求 ID 关联 Go 侧日志。
 
 ## 环境与单机容器拓扑
 
 | 环境 | 依赖与隔离 |
 | --- | --- |
-| 本地开发 | Podman Compose 启动 Go 与 Pi，连接共享 PostgreSQL 的 `rulehub` Schema 与共享 Redis 的 DB 0 |
-| 联调与验收 | 共用同一批已批准实例，使用专属表和验收版本，逐一验证业务数据库、企业 IAM、固定润色模型、全局 Pi 推理模型与表级权限边界 |
-| 生产 | 反向代理终止 HTTPS 并转发管理台与对外结论 API。Go 与 Pi 位于私网，平台使用既有获准的共享服务 |
+| 本地开发 | Podman Compose 启动 Go 与 DeerFlow 智能体，连接共享 PostgreSQL 的 `rulehub` Schema 与共享 Redis 的 DB 0 |
+| 联调与验收 | 共用同一批已批准实例，使用专属表和验收版本，逐一验证业务数据库、企业 IAM、固定润色模型、智能体推理模型与表级权限边界 |
+| 生产 | 反向代理终止 HTTPS 并转发管理台与对外结论 API。Go 与智能体服务位于私网，平台使用既有获准的共享服务 |
 
 - 反向代理须开启 `proxy_buffering off` 并配置合理的 `proxy_read_timeout`（例如 `150s`），确保对外结论 SSE（`text/event-stream`）及管理台 NDJSON 活动流不被缓冲截断。
 - 若使用子路径部署（如 `/rulehub/`），前端构建设 `RULEHUB_BASE=/rulehub/`，Go 设 `RULEHUB_PUBLIC_ORIGIN=https://rules.example.org/rulehub` 与 `RULEHUB_TRUSTED_PROXIES`，并同步更新 `HAIER_IAM_REDIRECT_URI`。
@@ -88,13 +86,13 @@ location / {
 
 1. **准备依赖**：核对共享 PostgreSQL 的项目 Schema 和 pgvector，配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
 2. **应用迁移与备份**　外部运维人员先备份平台数据。核对项目 `.env` 的连接目标和 `RULEHUB_DB_SCHEMA`，应用启动时沿用原有的事务迁移流程。
-3. **启动与健康检查**：启动 Go 和 Pi，检查 Go `/healthz` 返回 `ready`、Pi `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由 Pi 容器正常访问 Go MCP 端点。
+3. **启动与健康检查**：启动 Go 和智能体服务，检查 Go `/healthz` 返回 `ready`、智能体 `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由智能体容器正常访问 Go MCP 端点。
 4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
 5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。旧版独立重算已停用，`RULEHUB_RECOMPUTE` 只接受 `off` 或未设置。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
 
 ## 观察、回退与恢复
 
-- 按请求 ID 关联管理端、对外结论接口、Go MCP 工具执行与 `pi_agent_run` 日志；日志脱敏凭据、连接密码、业务参数原值及原始明细行。
+- 按请求 ID 关联管理端、对外结论接口、Go MCP 工具执行与 `deerflow_agent_run` 日志；日志脱敏凭据、连接密码、业务参数原值及原始明细行。
 - 应用异常时可基于兼容迁移回切上一镜像版本；业务配置回滚使用管理台版本历史恢复与重新发布流程。
 - 外部运维人员定期备份平台数据并演练恢复，同时妥善保管连接加密密钥（`RULEHUB_CONNECTION_KEY_FILE` 或持久化卷）。
 

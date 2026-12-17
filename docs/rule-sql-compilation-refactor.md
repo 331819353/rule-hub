@@ -407,7 +407,7 @@ ORDER BY SALES_PER_SQM DESC NULLS LAST, STORE_CODE ASC
 | 智慧綜合 | 事實已確定，需要歸納重點或撰寫管理摘要。單一 Agent 提出帶引用的摘要與銜接文字 | 1 次 |
 | 深度分析 | 多單元經營診斷、風險研判或有不同解讀的問題。A、B 並行獨立分析，重大分歧符合條件才啟動 C | 通常 2 次，最多 3 次 |
 
-深度分析須在主題配置明確啟用。單元多、表多或金額大不會自行觸發。固定模式未配置 Pi 服務也要可用。完整主題、指定章節、單元預覽與非同步工作共用同一套版本、事實及權限檢查。指定章節只使用該請求允許且依賴完整的事實，禁止為補足全主題敘事而擴大範圍。
+深度分析須在主題配置明確啟用。單元多、表多或金額大不會自行觸發。固定模式未配置智能體服務也要可用。完整主題、指定章節、單元預覽與非同步工作共用同一套版本、事實及權限檢查。指定章節只使用該請求允許且依賴完整的事實，禁止為補足全主題敘事而擴大範圍。
 
 ```mermaid
 flowchart TD
@@ -507,7 +507,7 @@ flowchart TD
 
 ### 啟動或測試前的檢查清單
 
-- [部署配置](../compose.yaml)只管理 Rule Hub 與 Pi，已移除舊版專屬庫初始化腳本和資料庫映像依賴。[共用連線檢查](../internal/sharedservices/postgres.go)在每條連線進入池前確認實例身分、Schema 與擴充套件。外部服務提供既有資料庫、專案 Schema 和擴充套件，保留停用的專屬容器與卷。
+- [部署配置](../compose.yaml)只管理 Rule Hub 與 DeerFlow 智能體服務（遷移前為 Pi），已移除舊版專屬庫初始化腳本和資料庫映像依賴。[共用連線檢查](../internal/sharedservices/postgres.go)在每條連線進入池前確認實例身分、Schema 與擴充套件。外部服務提供既有資料庫、專案 Schema 和擴充套件，保留停用的專屬容器與卷。
 - [專案環境檔](../.env.example)指定共用網路、PostgreSQL 和 Redis 的主機、連接埠、帳號、資料庫與 `RULEHUB_DB_SCHEMA`。本機沿用 `rulehub`。[啟動腳本](../scripts/rulehub-compose)僅從外部連線檔取密碼，不操作資料庫容器。Go 啟動時沿用[原有遷移](../internal/platform/migration.sql)，在指定 Schema 內自動建表、建立索引並升級。[每日快取](../internal/platform/daily_cache.go)使用 `rulehub:local:` 前綴，保存規則潤色、規則預覽與主題樣本，於次日零點到期。正式結論每次重新取數。
 - [CI](../.github/workflows/checks.yml)不建立資料庫。[規則回歸](../scripts/smoke_rule_plans.py)、[多來源回歸](../scripts/smoke_five_sources.py)、[參數回歸](../scripts/smoke_parameter_editor.py)及[潤色回歸](../scripts/smoke_rule_polish_save.py)使用既有本機試點，缺少實例時停止，避免改接其他來源。
 - [行業 SQL](../scripts/industry-scenes.sql) 和 [預算 SQL](../scripts/sbase-budget.sql) 含按名稱前綴批量刪表的舊邏輯，禁止直接在共用環境執行。先核對既有表，按專案前綴及明確表名準備可重複執行的非破壞性建表和種子腳本，寫入後以實際查詢驗證。不得用前端常數、靜態結果或隨機值替代資料庫查詢。
