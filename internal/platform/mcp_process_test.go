@@ -178,6 +178,13 @@ func TestMCPExprArithmeticRoundingAndNulls(t *testing.T) {
 		{"{甲} / {乙}", body{"a": "1", "b": "0"}, "", true},
 		{"{甲} + 1", body{"a": nil}, "", true},
 		{"hours_between({甲}, {乙})", body{"a": "2026-12-01 08:00:00", "b": "2026-12-01 20:30:00"}, "12.5", false},
+		// null is the empty value; is_null / is_not_null test for it and are never empty.
+		{"if({乙} == 0, null, {甲} / {乙})", body{"a": "1", "b": "0"}, "", true},
+		{"if({乙} == 0, null, {甲} / {乙})", body{"a": "1", "b": "4"}, "0.25", false},
+		{"is_null({甲} / {乙})", body{"a": "1", "b": "0"}, "1", false},
+		{"is_null({甲})", body{"a": "2"}, "0", false},
+		{"is_not_null({甲})", body{"a": nil}, "0", false},
+		{"if(is_not_null({甲}), {甲}, 0)", body{"a": "5"}, "5", false},
 	}
 	for _, tc := range cases {
 		node, _, err := compileMCPExpr(tc.expr, resolve)
@@ -194,6 +201,19 @@ func TestMCPExprArithmeticRoundingAndNulls(t *testing.T) {
 		if !ok || formatRatValue(v) != tc.want {
 			t.Fatalf("%s: got %v (ok=%v), want %s", tc.expr, v, ok, tc.want)
 		}
+	}
+}
+
+// TestMCPExprIsNullHint checks that SQL-style 「is null」 is refused with the
+// function form named, and that is_null takes exactly one argument.
+func TestMCPExprIsNullHint(t *testing.T) {
+	cols := []engine.Column{{Field: "a", Label: "甲"}}
+	resolve := func(name string) (string, bool) { return resolveDatasetColumn(cols, nil, name) }
+	if _, _, err := compileMCPExpr("{甲} is null", resolve); err == nil || !strings.Contains(err.Error(), "is_null({字段})") {
+		t.Fatalf("want is_null hint, got %v", err)
+	}
+	if _, _, err := compileMCPExpr("is_null({甲}, 1)", resolve); err == nil {
+		t.Fatal("is_null with two arguments must be refused")
 	}
 }
 

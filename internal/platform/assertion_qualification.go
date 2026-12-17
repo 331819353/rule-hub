@@ -627,6 +627,12 @@ func implementReading(src conclusionDatasetInput, rows []int, as []engine.RuleAs
 			}
 			if a.Metric == "count" {
 				data[a.ResultField] = "1"
+			} else if d := assertionDivisor(a); d != nil {
+				// Keep the declared unit, so the implementation's total
+				// matches the assertion's converted source sum.
+				if v, ok := parseMCPRat(src.Rows[r-1][a.SourceField]); ok {
+					data[a.ResultField] = formatRatValue(v.Quo(v, d))
+				}
 			} else {
 				data[a.ResultField] = src.Rows[r-1][a.SourceField]
 			}

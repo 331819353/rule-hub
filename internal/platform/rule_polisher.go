@@ -27,7 +27,7 @@ const (
 
 // rulePolisher calls a dedicated fixed OpenAI-compatible Chat Completions model
 // at temperature=0 to polish rule drafts into structured cards, conflicts and
-// field dictionary notes without involving Pi Agent.
+// field dictionary notes without involving the agent service.
 type rulePolisher struct {
 	endpoint string
 	model    string
@@ -85,7 +85,7 @@ const rulePolisherSystemPrompt = `你是 Rule Hub 的固定规则润色引擎。
       "assertions": [
         { "kind": "rows_match | rows_exclude | covers | total", "datasetId": "数据集ID", "description": "用业务语言说明检查什么",
           "conditions": [ { "field": "字段", "op": "eq", "value": "取值" } ], "match": "all | any",
-          "resultField": "仅 total：加工结果中的字段名", "sourceField": "仅 total 求和：源数据字段", "metric": "仅 total：sum | count" }
+          "resultField": "仅 total：加工结果中的字段名", "sourceField": "仅 total 求和：源数据字段", "metric": "仅 total：sum | count", "divideBy": "仅 total 求和且结果与源数据单位不同时：源合计除以该数后比较，如元→万元填 10000" }
       ],
       "statements": [
         { "kind": "statement | order | presence", "datasetId": "数据集ID", "description": "用业务语言说明核对什么",

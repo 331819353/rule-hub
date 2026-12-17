@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,6 +57,10 @@ type RuleAssertion struct {
 	ResultField string               `json:"resultField,omitempty"`
 	SourceField string               `json:"sourceField,omitempty"`
 	Metric      string               `json:"metric,omitempty"`
+	// DivideBy converts the source sum of a total assertion into the result's
+	// unit before comparing, e.g. 10000 when the source is in 元 and the result
+	// in 万元. Zero means no conversion; only total sums may set it.
+	DivideBy float64 `json:"divideBy,omitempty"`
 }
 
 // AssertionCondition compares one source field with a value using the same
@@ -76,6 +81,13 @@ var assertionOps = []string{"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in"
 func (a RuleAssertion) Valid() bool {
 	if strings.TrimSpace(a.Description) == "" || len(a.Description) > 1200 || len(a.Conditions) > MaxAssertionConditions {
 		return false
+	}
+	// A unit divisor must be a finite positive number, and only a summed
+	// total has a unit to convert.
+	if a.DivideBy != 0 {
+		if !(a.DivideBy > 0) || math.IsInf(a.DivideBy, 0) || a.Kind != AssertionTotal || a.Metric == "count" {
+			return false
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(a.Match)) {
 	case "", "all", "any":

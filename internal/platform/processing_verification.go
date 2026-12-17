@@ -453,10 +453,26 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 				expected.Add(expected, v)
 			}
 		}
+		if d := assertionDivisor(a); d != nil {
+			expected.Quo(expected, d)
+		}
 		if ratClose(actual, expected) {
 			res.Status = assertionPassed
 			res.Detail = fmt.Sprintf("结果合计 %s 与独立重算 %s 一致", formatRatValue(actual), formatRatValue(expected))
 			return res
+		}
+		// An assertion declared without divideBy may still name the result's
+		// unit (「销售额万元」, 「÷10000 折算为万元」); the result is then correct when
+		// it matches the source sum converted into that unit.
+		if a.DivideBy == 0 && !count {
+			if unit, d := impliedResultUnit(a); d != nil {
+				converted := new(big.Rat).Quo(expected, d)
+				if ratClose(actual, converted) {
+					res.Status = assertionPassed
+					res.Detail = fmt.Sprintf("结果合计 %s 与独立重算 %s 按「%s」换算（÷%s）后一致", formatRatValue(actual), formatRatValue(expected), unit, d.RatString())
+					return res
+				}
+			}
 		}
 		res.Status = assertionFailed
 		res.Detail = fmt.Sprintf("结果中「%s」合计为 %s，按规则从源数据独立重算应为 %s", a.ResultField, formatRatValue(actual), formatRatValue(expected))
@@ -529,6 +545,40 @@ func truncatedSteps(steps []processedStepLog) bool {
 		}
 	}
 	return false
+}
+
+// assertionDivisor returns the declared unit divisor of a total assertion,
+// or nil when it converts nothing.
+func assertionDivisor(a engine.RuleAssertion) *big.Rat {
+	if a.DivideBy <= 0 || a.Metric == "count" {
+		return nil
+	}
+	d := new(big.Rat)
+	if d.SetFloat64(a.DivideBy) == nil {
+		return nil
+	}
+	return d
+}
+
+// resultUnits are the Chinese magnitude units a result field may be stated in,
+// longest first so 「百万」 is not read as 「万」.
+var resultUnits = []struct {
+	word    string
+	divisor int64
+}{{"百万", 1_000_000}, {"千万", 10_000_000}, {"亿", 100_000_000}, {"万", 10_000}, {"千", 1_000}}
+
+// impliedResultUnit reads the magnitude unit a total assertion states for its
+// result, first from the result field name, then from the description, and
+// returns the unit with its divisor; nil when none is stated.
+func impliedResultUnit(a engine.RuleAssertion) (string, *big.Rat) {
+	for _, text := range []string{a.ResultField, a.Description} {
+		for _, u := range resultUnits {
+			if strings.Contains(text, u.word) {
+				return u.word, big.NewRat(u.divisor, 1)
+			}
+		}
+	}
+	return "", nil
 }
 
 func ratClose(a, b *big.Rat) bool {

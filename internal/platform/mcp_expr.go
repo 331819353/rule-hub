@@ -222,6 +222,12 @@ func (n mcpExprNot) eval(row body) (*big.Rat, bool) {
 }
 
 // mcpExprCall evaluates one whitelisted function.
+// mcpExprNull is the literal null: an empty value, like a missing field or a
+// division by zero.
+type mcpExprNull struct{}
+
+func (mcpExprNull) eval(body) (*big.Rat, bool) { return nil, false }
+
 type mcpExprCall struct {
 	name string
 	args []mcpExprNode
@@ -276,6 +282,13 @@ func (n mcpExprCall) eval(row body) (*big.Rat, bool) {
 			return nil, false
 		}
 		return n.args[i.Num().Int64()].eval(row)
+	case "is_null", "is_not_null":
+		// Emptiness test: 1 when the value is (not) empty, never itself empty.
+		_, ok := n.args[0].eval(row)
+		if ok == (n.name == "is_not_null") {
+			return big.NewRat(1, 1), true
+		}
+		return new(big.Rat), true
 	case "if":
 		if mcpExprHolds(n.args[0].eval(row)) {
 			return n.args[1].eval(row)
@@ -432,6 +445,10 @@ func compileMCPExprWith(expr string, resolve func(string) (string, bool), aggreg
 	}
 	p.skipSpace()
 	if p.pos < len(p.src) {
+		// SQL-style 「{字段} is null」 is a common slip: name the function form.
+		if rest := strings.ToLower(string(p.src[p.pos:])); strings.HasPrefix(rest, "is ") {
+			return nil, nil, fmt.Errorf("unexpected %q at position %d: write is_null({字段}) or is_not_null({字段}) instead of \"is null\"", string(p.src[p.pos]), p.pos+1)
+		}
 		return nil, nil, fmt.Errorf("unexpected %q at position %d", string(p.src[p.pos]), p.pos+1)
 	}
 	return node, p.fields, nil
@@ -704,6 +721,10 @@ func (p *mcpExprParser) parsePrimary() (mcpExprNode, error) {
 			p.pos++
 		}
 		name := strings.ToLower(string(p.src[start:p.pos]))
+		// null is the empty value, e.g. if({目标} == 0, null, {实际} / {目标}).
+		if name == "null" && p.peek() != '(' {
+			return mcpExprNull{}, nil
+		}
 		return p.parseCall(name)
 	}
 	return nil, fmt.Errorf("unexpected %q at position %d (reference fields as {字段})", string(c), p.pos+1)
@@ -731,7 +752,7 @@ func (p *mcpExprParser) parseFieldRef() (string, error) {
 
 func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 	if p.peek() != '(' {
-		return nil, fmt.Errorf("unknown identifier %q (reference fields as {字段}, functions: round, abs, pct, growth, min, max, range_min, range_max, if, days_between, hours_between; logic: and, or, not)", name)
+		return nil, fmt.Errorf("unknown identifier %q (reference fields as {字段}, functions: round, abs, pct, growth, min, max, range_min, range_max, if, is_null, is_not_null, days_between, hours_between; logic: and, or, not; empty value: null)", name)
 	}
 	p.pos++
 	if mcpAggregateNames[name] {
@@ -764,7 +785,7 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		}
 		p.pos++
 		return mcpExprCall{name: name, fields: fields}, nil
-	case "round", "abs", "pct", "growth", "min", "max", "range_min", "range_max", "if", "pick":
+	case "round", "abs", "pct", "growth", "min", "max", "range_min", "range_max", "if", "pick", "is_null", "is_not_null":
 		var args []mcpExprNode
 		for {
 			arg, err := p.parseOr()
@@ -782,8 +803,8 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 			return nil, fmt.Errorf("missing ')' after %s arguments", name)
 		}
 		p.pos++
-		if name == "abs" && len(args) != 1 {
-			return nil, fmt.Errorf("abs takes exactly one argument")
+		if (name == "abs" || name == "is_null" || name == "is_not_null") && len(args) != 1 {
+			return nil, fmt.Errorf("%s takes exactly one argument", name)
 		}
 		if name == "round" && (len(args) < 1 || len(args) > 2) {
 			return nil, fmt.Errorf("round takes one or two arguments")
@@ -805,7 +826,7 @@ func (p *mcpExprParser) parseCall(name string) (mcpExprNode, error) {
 		}
 		return mcpExprCall{name: name, args: args}, nil
 	}
-	return nil, fmt.Errorf("unsupported function %q (allowed: round, abs, pct, growth, min, max, range_min, range_max, pick, if, days_between, hours_between)", name)
+	return nil, fmt.Errorf("unsupported function %q (allowed: round, abs, pct, growth, min, max, range_min, range_max, pick, if, is_null, is_not_null, days_between, hours_between)", name)
 }
 
 // mcpGroupRowsKey is the reserved key under which a statement check attaches

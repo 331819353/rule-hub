@@ -16,7 +16,9 @@ import (
 // to the comparison: the percentage right before it (joined by punctuation
 // and a few connectives), or every earlier percentage of the sentence when
 // the comparison says 均/都/全部. A comparison whose subject is a word
-// (「利润率低于 5%」) has no number before it and is not checked.
+// (「利润率低于 5%」) has no number before it and is not checked. A percentage
+// quoted as the reference of a comparison with another object
+// (「85.11%，比华南 104.29% 低」) belongs to that object and is never a subject.
 
 const textComparisonCode = "TEXT_COMPARISON"
 
@@ -32,6 +34,25 @@ var textRangePattern = regexp.MustCompile(`(均|都|全部|皆)?\s*(处于|位�
 // textSubjectGap is what may stand between a percentage and the comparison
 // that is about it: punctuation, brackets and short connectives.
 var textSubjectGap = regexp.MustCompile(`^[\s，,、)）]*(?:仍|但|已|也|尚|且|则|还|依然|均|都)?[\s，,、]*$`)
+
+// textClauseStart finds where the clause holding a percentage begins: after
+// the last clause punctuation before it.
+var textClauseStart = regexp.MustCompile(`[，,、：:（(]`)
+
+// textReferenceClause matches a clause that opens a comparison with another
+// object (「比华南 104.29%」「较上月 3%」「与华东相比 …」), not 同比/环比, whose
+// clauses open with 同/环.
+var textReferenceClause = regexp.MustCompile(`^\s*(?:与|和|跟)?\s*(?:比|较|相比|对比)`)
+
+// isReferencePercent reports whether the percentage starting at byte offset
+// start sits in a clause that compares with another object.
+func isReferencePercent(s string, start int) bool {
+	prefix := s[:start]
+	if locs := textClauseStart.FindAllStringIndex(prefix, -1); len(locs) > 0 {
+		prefix = prefix[locs[len(locs)-1][1]:]
+	}
+	return textReferenceClause.MatchString(prefix)
+}
 
 // textSentenceSplit splits a unit's text into sentences.
 var textSentenceSplit = regexp.MustCompile(`[。；;！!？?\n]`)
@@ -126,7 +147,7 @@ func textContradiction(s string) string {
 	}
 	var percents []textPercent
 	for _, m := range textPercentPattern.FindAllStringSubmatchIndex(s, -1) {
-		if inSpan(m[0]) || inSpan(m[4]) {
+		if inSpan(m[0]) || inSpan(m[4]) || isReferencePercent(s, m[0]) {
 			continue
 		}
 		if v := parseSignedRat(s[m[2]:m[3]], s[m[4]:m[5]]); v != nil {

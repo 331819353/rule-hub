@@ -492,4 +492,79 @@ func TestDeclareAssertionsRejectsContradictoryTotalScope(t *testing.T) {
 	}
 }
 
+// unitTotalCard is the closed-ticket rule whose total is stated in 万元 while
+// the source amount is in 元; divideBy declares the conversion when set.
+func unitTotalCard(resultField, description string, divideBy float64) engine.RuleCard {
+	card := closedTicketCard()
+	a := &card.Assertions[3]
+	a.ResultField, a.Description, a.DivideBy = resultField, description, divideBy
+	return card
+}
 
+// tenThousandSteps sum the amount and convert it into 万元.
+func tenThousandSteps(field string) []mcpProcessStep {
+	return append(correctSteps(), mcpProcessStep{Op: "derive", RuleRef: "L1", Field: field, Expr: "{金额合计} / 10000"})
+}
+
+// totalStatus runs the steps and returns the status and detail of the total assertion a4.
+func totalStatus(t *testing.T, card engine.RuleCard, steps []mcpProcessStep) (string, string) {
+	t.Helper()
+	h := newRuleConfigMCPHandler(verificationJob(card))
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: steps})
+	report := verify(t, h, `{}`)
+	for _, a := range report["rules"].([]ruleVerification)[0].Assertions {
+		if a.ID == "a4" {
+			return a.Status, a.Detail
+		}
+	}
+	t.Fatal("total assertion not reported")
+	return "", ""
+}
+
+// TestTotalAssertionConvertsUnits checks that a total stated in another unit
+// than its source passes once converted: explicitly through divideBy, or by
+// the unit its result field or description names. A result that is wrong in
+// that unit still fails.
+func TestTotalAssertionConvertsUnits(t *testing.T) {
+	cases := []struct {
+		name, field, description string
+		divideBy                 float64
+		steps                    []mcpProcessStep
+		want                     string
+	}{
+		{"declared divisor", "金额折算", "金额合计折算后与源数据一致", 10000, tenThousandSteps("金额折算"), assertionPassed},
+		{"unit in field name", "金额万元", "金额合计与源数据一致", 0, tenThousandSteps("金额万元"), assertionPassed},
+		{"unit in description", "金额折算", "金额合计（万元）等于源数据金额（元）合计除以 10000", 0, tenThousandSteps("金额折算"), assertionPassed},
+		{"no unit stated", "金额折算", "金额合计与源数据一致", 0, tenThousandSteps("金额折算"), assertionFailed},
+		{"wrong value in the unit", "金额万元", "金额合计与源数据一致", 0,
+			append(correctSteps(), mcpProcessStep{Op: "derive", RuleRef: "L1", Field: "金额万元", Expr: "{金额合计} / 1000"}), assertionFailed},
+		{"declared divisor but unconverted result", "金额合计", "金额合计与源数据一致", 10000, correctSteps(), assertionFailed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			status, detail := totalStatus(t, unitTotalCard(c.field, c.description, c.divideBy), c.steps)
+			if status != c.want {
+				t.Fatalf("want %s, got %s: %s", c.want, status, detail)
+			}
+		})
+	}
+}
+
+// TestDivideByOnlyForSummedTotals checks the structural rule for divideBy.
+func TestDivideByOnlyForSummedTotals(t *testing.T) {
+	total := engine.RuleAssertion{Kind: engine.AssertionTotal, Description: "合计", ResultField: "金额万元", SourceField: "amount", DivideBy: 10000}
+	if !total.Valid() {
+		t.Fatal("summed total with divideBy must be valid")
+	}
+	count := total
+	count.Metric, count.SourceField = "count", ""
+	negative := total
+	negative.DivideBy = -1
+	rows := engine.RuleAssertion{Kind: engine.AssertionRowsMatch, Description: "条件", DivideBy: 10,
+		Conditions: []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "closed"}}}
+	for name, a := range map[string]engine.RuleAssertion{"count": count, "negative": negative, "rows_match": rows} {
+		if a.Valid() {
+			t.Fatalf("%s with divideBy must be invalid", name)
+		}
+	}
+}
