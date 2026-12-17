@@ -1,0 +1,98 @@
+# Rule Hub 智能体服务的 DeerFlow 运行配置。
+# 密钥、数据库口令不写入本文件：入口程序从挂载的机密文件读取后放入环境变量，配置以 $变量 引用。
+config_version: 70
+
+log_level: info
+
+# 只使用共用 PostgreSQL（mock_data）。DeerFlow 的表放在专用 Schema rulehub_agent，
+# 与 Rule Hub 自身的 rulehub_* 表分开；驱动会在 search_path 末尾追加 public。
+database:
+  backend: postgres
+  postgres_url: $RULEHUB_AGENT_POSTGRES_DSN
+  postgres_schema: $RULEHUB_AGENT_POSTGRES_SCHEMA
+
+run_events:
+  backend: db
+agent_storage:
+  backend: db
+dedupe_storage:
+  backend: postgres
+
+# 单进程内传递事件；关闭依赖本地 SQLite 的任务归档。
+stream_bridge:
+  type: memory
+task_continuity:
+  enabled: false
+
+logging:
+  enhance:
+    enabled: false
+    format: text
+
+token_usage:
+  enabled: true
+
+recursion_limit: 200
+max_recursion_limit: 400
+
+# 与 pi 共用同一个 OpenAI 兼容模型网关。结构化输出要求稳定，温度取 0。
+models:
+  - name: default-llm
+    display_name: Rule Hub 默认模型
+    use: langchain_openai:ChatOpenAI
+    model: $RULEHUB_AGENT_MODEL
+    base_url: $RULEHUB_AGENT_MODEL_URL
+    api_key: $RULEHUB_AGENT_MODEL_API_KEY
+    request_timeout: 120.0
+    max_retries: 2
+    max_tokens: 32768
+    context_window: 131072
+    temperature: 0
+    stream_usage: true
+    supports_thinking: false
+    supports_vision: false
+
+# 第一阶段的技能（dataset-draft）只基于请求中给出的结构推理，不需要任何工具。
+# 后续迁移的技能通过 Rule Hub MCP 按请求注入工具，不在此静态注册。
+tool_groups: []
+tools: []
+
+tool_search:
+  enabled: false
+
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+  prewarm: false
+
+skills:
+  container_path: /mnt/skills
+
+skill_scan:
+  enabled: false
+
+title:
+  enabled: false
+
+memory:
+  enabled: false
+  injection_enabled: false
+
+summarization:
+  enabled: false
+
+# 禁用执行类与文件上传类工具，智能体只能做推理和调用 Rule Hub 下发的工具。
+guardrails:
+  enabled: true
+  fail_closed: true
+  provider:
+    use: deerflow.guardrails.builtin:AllowlistProvider
+    config:
+      denied_tools:
+        - bash
+        - list_uploaded_files
+        - view_image
+        - write_file
+        - str_replace
+
+authorization:
+  enabled: false

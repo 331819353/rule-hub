@@ -15,7 +15,7 @@ import (
 )
 
 // unitAnalysisBudget bounds one rule-configuration conclusion preview: reading
-// the scoped datasets, then running the unified Pi Agent via rule-configuration MCP
+// the scoped datasets, then running the DeerFlow agent via rule-configuration MCP
 // (including the independent SQL recompute gate allowance and one retry).
 const unitAnalysisBudget = piFirstAttemptBudget + recomputeStageAllowance + piTopicReportBudget + 30*time.Second
 
@@ -78,7 +78,7 @@ func (job *unitAnalysisJob) isComplete() bool {
 	return !slices.ContainsFunc(job.inputs, func(d conclusionDatasetInput) bool { return d.Partial })
 }
 
-// runUnitAnalysis invokes the global unified Pi Agent with the
+// runUnitAnalysis invokes the DeerFlow agent with the
 // "rule-configuration" skill and a freshly minted scoped MCP execution token
 // bound to /internal/v1/mcp/rule-config.
 func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
@@ -133,7 +133,8 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	if !job.hasRows() {
 		return nil, nil
 	}
-	if s.piAgent == nil {
+	agent := s.skillAgent()
+	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
 	handler := newRuleConfigMCPHandler(job)
@@ -177,7 +178,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		}
 		var returned topicConclusionReport
 		var report *topicConclusionReport
-		err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
+		err := agent.runSkill(ctx, reqBody, &returned, func() error {
 			// A group stage delivers its draft to the shared state only.
 			if stage.stage == unitStageGroup {
 				if stage.groupFinding(stage.group) != nil {
@@ -232,7 +233,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
-// configuration draft using the global unified Pi Agent via rule-configuration Skill+MCP
+// configuration draft using the DeerFlow agent via rule-configuration Skill+MCP
 // over full authorized datasets, reusing today's whole-preview cache unless refresh is requested.
 func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
 	started := time.Now()
@@ -340,10 +341,10 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if !job.hasRows() {
 		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": "当前数据范围和过滤条件下没有数据，无法生成结论。"}, 200, nil
 	}
-	if s.piAgent == nil {
+	if s.skillAgent() == nil {
 		return nil, 0, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，Pi Agent 正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，智能体正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	report, err := s.runUnitAnalysis(ctx, job)

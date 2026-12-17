@@ -35,7 +35,7 @@ func TestArbitrationLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{}
-	if err := s.ConfigurePiAgent(os.Getenv("RULEHUB_PI_URL"), strings.TrimSpace(string(token))); err != nil {
+	if err := s.ConfigureAgent(os.Getenv("RULEHUB_PI_URL"), strings.TrimSpace(string(token))); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ConfigureInternalURL(os.Getenv("ARB_SELF_URL")); err != nil {

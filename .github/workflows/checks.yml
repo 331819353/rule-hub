@@ -20,18 +20,15 @@ jobs:
       - name: Test backend without provisioning data services
         run: scripts/check-rulehub
 
-  assistant:
+  agent:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: assistant/package-lock.json
-      - run: npm ci --prefix assistant
-      - run: npm test --prefix assistant
+      # The DeerFlow agent image carries its contract and run-loop tests (scripted model, fake MCP server).
+      - run: docker build -f agent/Dockerfile -t rulehub-agent .
+      - run: docker run --rm -w /app --entrypoint python rulehub-agent -m agent_tests.test_contract
+      - run: docker run --rm -w /app --entrypoint python rulehub-agent -m agent_tests.test_mcp_run
 
   frontend:
     runs-on: ubuntu-24.04

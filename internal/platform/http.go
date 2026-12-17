@@ -44,15 +44,16 @@ type Server struct {
 	// numberCheck is the conclusion number check mode; empty means enforce.
 	numberCheck string
 	// recompute is the independent recompute mode (RULEHUB_RECOMPUTE).
-	recompute            string
-	store                store
-	source               SampleSource
-	tables               map[string]engine.Table
-	cursorKey            []byte
-	apiTester            *apiconnection.Tester
-	credentials          connectionCredentials
-	rulePolisher         *rulePolisher
-	piAgent              *piAgentClient
+	recompute    string
+	store        store
+	source       SampleSource
+	tables       map[string]engine.Table
+	cursorKey    []byte
+	apiTester    *apiconnection.Tester
+	credentials  connectionCredentials
+	rulePolisher *rulePolisher
+	// deerflow 是 DeerFlow 智能体服务，与 pi 同契约；已迁移的技能经由它执行。
+	deerflow             *agentClient
 	mcp                  mcpRegistry
 	mcpKeepaliveInterval time.Duration
 	internalURL          string

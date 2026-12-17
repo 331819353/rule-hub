@@ -7,7 +7,7 @@ services:
         RULEHUB_BASE: ${RULEHUB_BASE:-/}
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     depends_on:
-      pi:
+      agent:
         condition: service_healthy
     environment:
       RULEHUB_LOCAL_MODE: "1"
@@ -43,10 +43,13 @@ services:
       RULEHUB_EMBEDDING_URL: ${RULEHUB_EMBEDDING_URL:-}
       RULEHUB_EMBEDDING_MODEL: ${RULEHUB_EMBEDDING_MODEL:-}
       RULEHUB_EMBEDDING_API_KEY: ${RULEHUB_EMBEDDING_API_KEY:-}
-      RULEHUB_PI_URL: http://pi:8091
-      RULEHUB_PI_TOKEN: ${RULEHUB_PI_TOKEN:-}
-      RULEHUB_PI_TOKEN_FILE: /var/lib/rulehub-pi/token
       RULEHUB_INTERNAL_URL: ${RULEHUB_INTERNAL_URL:-http://rulehub:8080}
+      # DeerFlow 智能体服务：数据集直取补齐与全部分析技能经由它执行。
+      # 置空（RULEHUB_AGENT_URL=）可停用：直取补齐交人工，分析结论报告服务未启用。
+      RULEHUB_AGENT_URL: ${RULEHUB_AGENT_URL-http://agent:8092}
+      RULEHUB_AGENT_TOKEN: ${RULEHUB_AGENT_TOKEN:-}
+      RULEHUB_AGENT_TOKEN_FILE: /var/lib/rulehub-agent/token
+      # 共用模型网关（沿用 RULEHUB_PI_MODEL* 变量名）：规则润色与主题编译的模型调用读取它们。
       RULEHUB_PI_MODEL_URL: ${RULEHUB_PI_MODEL_URL:-}
       RULEHUB_PI_MODEL: ${RULEHUB_PI_MODEL:-}
       RULEHUB_PI_MODEL_API_KEY: ${RULEHUB_PI_MODEL_API_KEY:-}
@@ -76,37 +79,46 @@ services:
       - "127.0.0.1:${RULEHUB_HTTP_PORT:-8080}:8080"
     volumes:
       - rulehub-key:/var/lib/rulehub
-      - pi-token:/var/lib/rulehub-pi:ro
+      - agent-state:/var/lib/rulehub-agent:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 2s
       timeout: 2s
       retries: 30
 
-  pi:
+  # DeerFlow 智能体服务（agent/）：承担全部 agent 技能。只连共用 PostgreSQL，表放在 rulehub_agent Schema。
+  # 模型配置未单独设置时沿用共用模型网关变量 RULEHUB_PI_MODEL*。
+  agent:
     build:
       context: .
-      dockerfile: assistant/Dockerfile
+      dockerfile: agent/Dockerfile
     environment:
-      RULEHUB_PI_HOST: 0.0.0.0
-      RULEHUB_PI_SKILLS_DIR: /app/skills
-      RULEHUB_PI_TOKEN: ${RULEHUB_PI_TOKEN:-}
-      RULEHUB_PI_TOKEN_FILE: /var/lib/rulehub-pi/token
-      RULEHUB_PI_GENERATE_TOKEN: "1"
-      RULEHUB_PI_ALLOW_NO_MODEL: "1"
-      RULEHUB_PI_MODEL_URL: ${RULEHUB_PI_MODEL_URL:-}
-      RULEHUB_PI_MODEL: ${RULEHUB_PI_MODEL:-}
-      RULEHUB_PI_USD_PER_MILLION: ${RULEHUB_PI_USD_PER_MILLION:-}
-      RULEHUB_PI_MODEL_API_KEY: ${RULEHUB_PI_MODEL_API_KEY:-}
-      RULEHUB_PI_MODEL_MAX_TOKENS: ${RULEHUB_PI_MODEL_MAX_TOKENS:-}
-      RULEHUB_PI_MODEL_CONTEXT_WINDOW: ${RULEHUB_PI_MODEL_CONTEXT_WINDOW:-}
+      RULEHUB_AGENT_HOST: 0.0.0.0
+      RULEHUB_AGENT_TOKEN: ${RULEHUB_AGENT_TOKEN:-}
+      RULEHUB_AGENT_TOKEN_FILE: /var/lib/rulehub-agent/token
+      RULEHUB_AGENT_GENERATE_TOKEN: "1"
+      RULEHUB_AGENT_MODEL_URL: ${RULEHUB_AGENT_MODEL_URL:-${RULEHUB_PI_MODEL_URL:-}}
+      RULEHUB_AGENT_MODEL: ${RULEHUB_AGENT_MODEL:-${RULEHUB_PI_MODEL:-}}
+      RULEHUB_AGENT_MODEL_API_KEY: ${RULEHUB_AGENT_MODEL_API_KEY:-${RULEHUB_PI_MODEL_API_KEY:-}}
+      RULEHUB_AGENT_POSTGRES_SCHEMA: ${RULEHUB_AGENT_POSTGRES_SCHEMA:-rulehub_agent}
+      RULEHUB_DB_HOST: ${RULEHUB_DB_HOST:?Set RULEHUB_DB_HOST in .env}
+      RULEHUB_DB_PORT: ${RULEHUB_DB_PORT:?Set RULEHUB_DB_PORT in .env}
+      RULEHUB_DB_NAME: ${RULEHUB_DB_NAME:?Set RULEHUB_DB_NAME in .env}
+      RULEHUB_DB_USER: ${RULEHUB_DB_USER:?Set RULEHUB_DB_USER in .env}
+      RULEHUB_DB_PASSWORD_FILE: /etc/rulehub-pg-password
+    secrets:
+      - source: rulehub-pg-password
+        target: /etc/rulehub-pg-password
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
     volumes:
-      - pi-token:/var/lib/rulehub-pi
+      - agent-state:/var/lib/rulehub-agent
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8091/healthz').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 2s
-      timeout: 2s
-      retries: 30
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=2).status == 200 else 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
 
 secrets:
   rulehub-pg-password:
@@ -116,4 +128,4 @@ secrets:
 
 volumes:
   rulehub-key:
-  pi-token:
+  agent-state:

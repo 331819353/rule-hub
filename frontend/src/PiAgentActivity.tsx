@@ -40,8 +40,8 @@ export function PiAgentActivity({ pages, running, task }: { pages: PiActivity[];
     const element = list.current
     if (element && following.current) element.scrollTop = element.scrollHeight
   }, [pages.length, latest?.message])
-  const title = task === '润色' ? '规则润色进度' : 'Pi Agent 工作日志'
-  return <section className="rule-polish-activity" aria-label={task === '润色' ? '规则润色进度' : 'Pi Agent 效果预览工作日志'}>
+  const title = task === '润色' ? '规则润色进度' : 'DeerFlow 智能体工作日志'
+  return <section className="rule-polish-activity" aria-label={task === '润色' ? '规则润色进度' : 'DeerFlow 智能体效果预览工作日志'}>
     <div className="inline-heading">
       <strong>{running && <ProgressSpinner />}{title}</strong>
       {pages.length > 0 && <span className="muted">{pages.length} 条</span>}

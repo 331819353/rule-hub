@@ -85,11 +85,13 @@ func run() error {
 	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
 		return err
 	}
-	piToken, err := localPiToken()
+	// DeerFlow 智能体服务：dataset-draft 与全部 MCP 技能（rule-configuration、analysis-topic、
+	// recompute、arbitration）经由它执行；地址为空时这些功能报告未启用。
+	agentToken, err := serviceToken("RULEHUB_AGENT_TOKEN", "RULEHUB_AGENT_TOKEN_FILE")
 	if err != nil {
 		return err
 	}
-	if err := api.ConfigurePiAgent(os.Getenv("RULEHUB_PI_URL"), piToken); err != nil {
+	if err := api.ConfigureAgent(os.Getenv("RULEHUB_AGENT_URL"), agentToken); err != nil {
 		return err
 	}
 	internalURL := strings.TrimSpace(os.Getenv("RULEHUB_INTERNAL_URL"))
@@ -166,19 +168,20 @@ func dailyCacheClient() (*redis.Client, error) {
 	return redis.NewClient(options), nil
 }
 
-func localPiToken() (string, error) {
-	token := strings.TrimSpace(os.Getenv("RULEHUB_PI_TOKEN"))
-	path := os.Getenv("RULEHUB_PI_TOKEN_FILE")
+// serviceToken 读取内部智能体服务的共享令牌：环境变量优先，否则读取权限仅限本用户的令牌文件。
+func serviceToken(tokenEnv, fileEnv string) (string, error) {
+	token := strings.TrimSpace(os.Getenv(tokenEnv))
+	path := os.Getenv(fileEnv)
 	if token != "" || path == "" {
 		return token, nil
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 4096 {
-		return "", errors.New("RULEHUB_PI_TOKEN_FILE must be a private regular file")
+		return "", errors.New(fileEnv + " must be a private regular file")
 	}
 	secret, err := os.ReadFile(path)
 	if err != nil || strings.TrimSpace(string(secret)) == "" {
-		return "", errors.New("cannot read the Pi Agent service token file")
+		return "", errors.New("cannot read the agent service token file " + fileEnv)
 	}
 	return strings.TrimSpace(string(secret)), nil
 }

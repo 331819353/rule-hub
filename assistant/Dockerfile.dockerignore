@@ -1,9 +1,0 @@
-**
-!assistant/package.json
-!assistant/package-lock.json
-!assistant/tsconfig.json
-!assistant/src/
-!assistant/src/**
-!skills/
-!skills/**
-**/.DS_Store

@@ -47,7 +47,7 @@ func TestPiClientSendsUnifiedAgentRunRequest(t *testing.T) {
 	s := &Server{cursorKey: []byte("test key")}
 	// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
 	_ = s.ConfigureRecompute(recomputeOff)
-	if err := s.ConfigurePiAgent(upstream.URL, "test-token"); err != nil {
+	if err := s.ConfigureAgent(upstream.URL, "test-token"); err != nil {
 		t.Fatal(err)
 	}
 	var output struct{}
@@ -57,7 +57,7 @@ func TestPiClientSendsUnifiedAgentRunRequest(t *testing.T) {
 		ExecutionToken: "mcp_tok_123",
 		Task:           &unifiedAgentTask{Title: "Demo Topic", Mode: "preview"},
 	}
-	if err := s.piAgent.runSkill(t.Context(), want, &output); err != nil {
+	if err := s.deerflow.runSkill(t.Context(), want, &output); err != nil {
 		t.Fatal(err)
 	}
 	actual := <-received

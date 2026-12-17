@@ -55,7 +55,7 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 			s := &Server{}
 			// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
 			_ = s.ConfigureRecompute(recomputeOff)
-			if err := s.ConfigurePiAgent(pi.URL, "test-token"); err != nil {
+			if err := s.ConfigureAgent(pi.URL, "test-token"); err != nil {
 				t.Fatal(err)
 			}
 			ctx := context.WithValue(t.Context(), piRequestIDKey{}, "req-local-test")
@@ -65,7 +65,7 @@ func TestPiAutomaticallyRecoversTransientFailures(t *testing.T) {
 				defer cancel()
 			}
 			var output struct{ First, Final string }
-			err := s.piAgent.runSkill(ctx, unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &output, func() error {
+			err := s.deerflow.runSkill(ctx, unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &output, func() error {
 				if output.First == "invalid" {
 					return invalidPiOutput()
 				}

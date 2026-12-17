@@ -1,0 +1,18 @@
+# 智能体镜像只需要 DeerFlow 副本、适配层、配置与技能。
+**
+!agent/
+agent/**
+!agent/deerflow/
+!agent/deerflow/**
+!agent/rulehub_agent/
+!agent/rulehub_agent/**
+!agent/config.yaml
+!agent/extensions_config.json
+!skills/
+!skills/**
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+**/.env*
+!agent/tests/
+!agent/tests/**

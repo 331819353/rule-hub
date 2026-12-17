@@ -342,7 +342,7 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
   expect(await page.evaluate(() => window.rulePreviewRequests)).toEqual([])
 
   await start.click()
-  const progress = page.getByRole('region', { name: 'Pi Agent 效果预览工作日志' })
+  const progress = page.getByRole('region', { name: 'DeerFlow 智能体效果预览工作日志' })
   const requests = () => page.evaluate(() => [...window.rulePreviewRequests])
   await expect.poll(requests).toEqual(['/rule-conclusion-preview'])
   await expect(progress.getByRole('status')).toHaveText('等待效果预览服务响应…')

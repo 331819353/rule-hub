@@ -27,15 +27,21 @@ frontend/**
 !frontend/src/**
 !frontend/e2e/
 !frontend/e2e/**
-# Podman 使用仓库根目录的忽略规则构建 Pi 镜像。
-!assistant/
-assistant/**
-!assistant/package.json
-!assistant/package-lock.json
-!assistant/tsconfig.json
-!assistant/src/
-!assistant/src/**
+# DeerFlow 智能体镜像读取技能说明（skills/<名称>/SKILL.md）。
 !skills/
 !skills/**
+# Podman Compose 也用根目录规则构建 DeerFlow 智能体镜像（agent/Dockerfile）。
+!agent/
+agent/**
+!agent/deerflow/
+!agent/deerflow/**
+!agent/rulehub_agent/
+!agent/rulehub_agent/**
+!agent/tests/
+!agent/tests/**
+!agent/config.yaml
+!agent/extensions_config.json
+**/__pycache__
+**/*.pyc
 **/.DS_Store
 **/.env*

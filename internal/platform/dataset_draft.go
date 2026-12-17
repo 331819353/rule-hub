@@ -170,7 +170,7 @@ func (s *Server) datasetDraft(rq *request, parent string) (assetSpec, error) {
 	}
 	settings, _ := s.sourceSettings(src)
 	spec := assetSpec{Kind: "base", Parent: parent, Category: draftCategory(title, source),
-		Tags:        strings.TrimSpace("基础数据集 " + strings.ToUpper(settings.connectorType())),
+		Tags:        strings.TrimSpace("直取数据集 " + strings.ToUpper(settings.connectorType())),
 		Description: fmt.Sprintf("从“%s”读取“%s”的业务明细。", source, title)}
 	inherited := map[string]assetField{}
 	stem := ""
@@ -179,7 +179,7 @@ func (s *Server) datasetDraft(rq *request, parent string) (assetSpec, error) {
 		if a.Category != "" {
 			spec.Category = a.Category
 		}
-		spec.Tags = "过滤数据集 " + a.Code
+		spec.Tags = "定制数据集 " + a.Code
 		spec.Description = fmt.Sprintf("保留“%s”第 %d 版中符合本次过滤条件的记录。", a.Name, a.Revision)
 		runes := []rune(title)
 		title = string(runes[:min(len(runes), 35)]) + " · 筛选"

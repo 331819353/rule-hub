@@ -31,7 +31,7 @@ def main():
         replay, headers = client.request("POST", preview, args, timeout=300)
         require(headers.get("X-RuleHub-Cache") == "HIT" and replay["data"]["unitConclusion"] == conclusion,
                 "authorized unit preview replay")
-    print("PASS polish MISS/HIT, PostgreSQL save/reopen, Pi preview refresh and cache replay")
+    print("PASS polish MISS/HIT, PostgreSQL save/reopen, agent preview refresh and cache replay")
 
 
 if __name__ == "__main__":

@@ -79,7 +79,7 @@ type topicSynthesisCandidate struct {
 }
 
 // writeUnitConclusions produces every unit's conclusion concurrently by
-// checking each unit's daily cache or invoking the unified Pi Agent via
+// checking each unit's daily cache or invoking the DeerFlow agent via
 // rule-configuration Skill+MCP. A unit without rows is marked missing; a unit
 // whose run fails is marked failed. Neither stops the others.
 func (s *Server) writeUnitConclusions(ctx context.Context, units []topicUnitConclusion) error {
@@ -169,9 +169,9 @@ func unitStatusFor(inputs []conclusionDatasetInput, complete bool) string {
 	return unitStatusComplete
 }
 
-// synthesizeTopicFromUnits invokes the global unified Pi Agent with the
+// synthesizeTopicFromUnits invokes the DeerFlow agent with the
 // "analysis-topic" skill and a scoped MCP execution token bound to
-// /internal/v1/mcp/analysis-topic. The Pi Agent calls get_topic_context,
+// /internal/v1/mcp/analysis-topic. The agent calls get_topic_context,
 // get_unit_conclusions (which concurrently resolves unit conclusions via cache
 // or rule-configuration Skill+MCP), and submit_topic_conclusion.
 func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMeta, title, topicDesign string, units []topicUnitConclusion) (*topicConclusionReport, error) {
@@ -192,7 +192,8 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		}
 		return nil, nil
 	}
-	if s.piAgent == nil {
+	agent := s.skillAgent()
+	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用主题结论服务", "")
 	}
 
@@ -229,7 +230,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 
 	var returned topicConclusionReport
 	var report *topicConclusionReport
-	err := s.piAgent.runSkill(ctx, reqBody, &returned, func() error {
+	err := agent.runSkill(ctx, reqBody, &returned, func() error {
 		if accepted := handler.acceptedReport(); accepted != nil {
 			report = accepted
 			return nil

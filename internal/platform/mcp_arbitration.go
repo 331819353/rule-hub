@@ -270,7 +270,8 @@ func (h *arbitrationMCPHandler) submit(ctx context.Context, rawArgs json.RawMess
 // returns its accepted verdicts by claim id. Like runRecompute, it has its
 // own scoped token and nothing of it reaches the caller's stream.
 func (s *Server) runArbitration(ctx context.Context, meta mcpSessionMeta, task *arbitrationTask, budget time.Duration) (map[string]arbitrationVerdict, error) {
-	if s.piAgent == nil {
+	agent := s.skillAgent()
+	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用仲裁服务", "")
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -294,7 +295,7 @@ func (s *Server) runArbitration(ctx context.Context, meta mcpSessionMeta, task *
 	}
 	started := time.Now()
 	var returned json.RawMessage
-	err = s.piAgent.runSkillWithActivity(ctx, reqBody, &returned, nil, func() error {
+	err = agent.runSkillWithActivity(ctx, reqBody, &returned, nil, func() error {
 		if handler.accepted() == nil {
 			return invalidPiOutput()
 		}

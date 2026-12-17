@@ -20,7 +20,7 @@ func shortPiBudget(t *testing.T, budget time.Duration) {
 
 // slowPiService fails its first call after delay and succeeds afterwards, so a
 // retry only succeeds when it gets a fresh budget of its own.
-func slowPiService(t *testing.T, delay time.Duration, calls *atomic.Int32) *piAgentClient {
+func slowPiService(t *testing.T, delay time.Duration, calls *atomic.Int32) *agentClient {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		select {
@@ -36,7 +36,7 @@ func slowPiService(t *testing.T, delay time.Duration, calls *atomic.Int32) *piAg
 		_ = json.NewEncoder(w).Encode(body{"ok": true})
 	}))
 	t.Cleanup(upstream.Close)
-	return &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	return &agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 }
 
 // A retry gets the full attempt budget instead of what the first attempt left.
@@ -98,7 +98,7 @@ func TestPiBudgetOverrideExtendsAttempt(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	client := &piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	client := &agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	var result struct{ OK bool }
 	ctx := context.WithValue(t.Context(), piBudgetKey{}, time.Second)
 	req := unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}
@@ -136,7 +136,7 @@ func TestPiBudgetHeaderSent(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	client := &piAgentClient{endpoint: server.URL, token: "t", http: *server.Client()}
+	client := &agentClient{endpoint: server.URL, token: "t", http: *server.Client()}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	var out body

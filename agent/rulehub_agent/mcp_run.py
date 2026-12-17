@@ -1,0 +1,832 @@
+"""MCP 技能运行：在 DeerFlow 上执行 rule-configuration 等「查数 → 提交」类技能。
+
+流程沿用已移除的 pi 服务（agent-runner）：
+1. 用 Go 端签发的执行令牌连接 Rule Hub MCP，列出本次作用域内的工具；
+2. 用 DeerFlow 的 create_deerflow_agent 组装智能体：工具即这些 MCP 工具，中间件链为
+   DeerFlow 的 DanglingToolCall 加上本模块的 RuleHubRunMiddleware（工具错误由后者统一转成错误结果，
+   不使用 ToolErrorHandling，以免它向系统提示追加英文的工具结果约定，保持提示与 pi 一致）；
+3. 中间件负责：轮次计数与上限、提交门禁（与查数混发、同轮多次提交、提交次数上限）、
+   最后一次提交标记 platformFinalSubmission、只写说明文字时的催促、临近上限的收尾提示、
+   上下文预算裁剪与超长重发、工具调用与结果的进度日志；
+4. 提交工具返回 accepted 即完成，下一次模型调用前结束运行；
+5. 流式输出模型增量：说明文字和工具参数写进进度日志，提交工具的参数交给结论流解析器。
+
+失败统一抛 RunFailure，status/error/reason 与 pi 的错误体一致，Go 端映射无需区分底座。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import hook_config
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import StructuredTool
+
+from .conclusion_stream import ConclusionStreamParser
+from .mcp_client import McpClient, McpError, McpTool
+
+log = logging.getLogger("rulehub_agent")
+
+# ---- 与 pi 保持一致的运行参数 ----
+MAX_TURNS = 24
+REPAIR_TURNS_PER_REJECTION = 6
+MAX_REPAIR_TURNS = 18
+WRAP_UP_TURNS = 4
+MAX_SUBMISSIONS = 5
+FINAL_SUBMISSION_ARG = "platformFinalSubmission"
+MAX_TOOL_TEXT_CHARS = 48_000
+MAX_RESULT_BYTES = 128 * 1024
+MAX_OVERFLOW_RETRIES = 2
+OVERFLOW_SHRINK_RATIO = 0.6
+ACTIVITY_BYTES = 1800
+CONTEXT_WINDOW = 131_072
+MAX_OUTPUT_TOKENS = 32_768
+KEEP_RECENT_RESULTS = 3
+MIN_PRUNABLE_CHARS = 600
+
+SKILL_LABELS = {
+    "rule-configuration": "规则配置分析",
+    "analysis-topic": "分析主题综合",
+    "recompute": "独立重算核对",
+    "arbitration": "争议仲裁",
+}
+SUBMIT_TOOLS = {
+    "rule-configuration": "submit_unit_conclusion",
+    "analysis-topic": "submit_topic_conclusion",
+    "recompute": "submit_recomputation",
+    "arbitration": "submit_verdicts",
+}
+CONTEXT_TOOLS = {
+    "rule-configuration": "get_unit_context",
+    "analysis-topic": "get_topic_context",
+    "recompute": "get_recompute_context",
+    "arbitration": "get_arbitration_context",
+}
+CONTEXT_READ_TOOLS = {"get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+TOOL_LABELS = {
+    "get_unit_context": "读取分析单元上下文",
+    "process_dataset": "加工数据集",
+    "declare_assertions": "声明规则断言",
+    "verify_processing": "核验加工结果",
+    "compute": "精确计算",
+    "query_dataset": "查询聚合数据",
+    "submit_unit_conclusion": "提交单元结论",
+    "get_unit_context_part": "分批读取单元上下文",
+    "get_group_findings": "读取分组分析发现",
+    "get_topic_context": "读取分析主题上下文",
+    "get_unit_conclusions": "获取分析单元结论",
+    "get_unit_conclusion_detail": "读取单元结论详情",
+    "submit_topic_conclusion": "提交主题结论",
+    "get_recompute_context": "读取独立重算任务",
+    "run_sql": "执行只读 SQL",
+    "record_recomputation": "保存重算结果",
+    "get_arbitration_context": "读取仲裁任务",
+    "submit_verdicts": "提交仲裁裁定",
+    "submit_recomputation": "提交重算结果",
+}
+
+# 平台重试时通过 X-RuleHub-Pi-Feedback 传来的反馈代码 → 给模型的补充说明。
+REPAIR_FEEDBACK = {
+    "retry_turn_limit": "上次运行在允许的轮次内没有完成。请先快速读取上下文与核心汇总，尽早提交最小可校验的结论，避免反复修改。",
+    "retry_validation": "上次提交的结论没有可输出的内容。请确保提交包含非空标题和至少一个有内容的板块。",
+    "retry_timeout": "上次运行未在时限内完成。请精简查询步骤与推理，优先提交准确且可校验的结论。",
+    "retry_incomplete": "上次运行未提交最终结论。请简化流程，确保通过提交工具完成交付。",
+    "retry_context_overflow": "上次运行的对话超出了模型上下文长度。请分批读取上下文（只读取当前要处理的规则或单元），查询时使用筛选、聚合与较小的 limit，读过的内容不要重复读取，尽早提交结论。",
+}
+
+STAGES = {"planning", "executing", "validating", "repairing", "reviewing", "retrying"}
+_INLINE_HTML = re.compile(r"</?(?:span|strong|b|em|i|u|s|del|mark)\b[^>]*>", re.I)
+
+
+class RunFailure(Exception):
+    """运行失败：status/error/reason 直接作为 pi 兼容的错误体返回。"""
+
+    def __init__(self, status: int, error: str, reason: str = "") -> None:
+        super().__init__(f"{status} {error} {reason}".strip())
+        self.status = status
+        self.error = error
+        self.reason = reason
+
+
+@dataclass
+class RunRequest:
+    """一次 MCP 技能运行的输入，与 pi 的请求体字段一一对应。"""
+
+    skill: str
+    mcp_url: str
+    token: str
+    title: str = ""
+    mode: str = "preview"
+    notes: list[str] = field(default_factory=list)
+    feedback: str = ""
+    request_id: str = ""
+
+
+@dataclass
+class RunEvents:
+    """运行过程的回调。均为可选：未设置时不产生对应输出。"""
+
+    activity: Callable[[str, str, int], None] | None = None  # (stage, message, modelAttempt)
+    delta: Callable[[dict[str, Any]], None] | None = None  # 结论结构化增量
+    reset: Callable[[], None] | None = None  # 已流出的结论作废（提交被退回）
+
+
+# ---------------------------------------------------------------------------
+# 文本工具
+# ---------------------------------------------------------------------------
+
+
+def clip_activity(text: str, keep: str = "head", limit: int = ACTIVITY_BYTES) -> str:
+    """去掉行内 HTML 与多余空白，按 UTF-8 字节截断，保留开头或结尾。"""
+    clean = re.sub(r"\s+", " ", _INLINE_HTML.sub("", text)).strip()
+    if len(clean.encode()) <= limit:
+        return clean
+    budget = limit - len("…".encode())
+    chars = clean if keep == "head" else clean[::-1]
+    out, used = [], 0
+    for ch in chars:
+        used += len(ch.encode())
+        if used > budget:
+            break
+        out.append(ch)
+    kept = "".join(out)
+    return kept + "…" if keep == "head" else "…" + kept[::-1]
+
+
+def summarize_args(args: Any) -> str:
+    """把工具参数压缩成一行摘要，供进度日志和裁剪占位符使用。"""
+    if not isinstance(args, dict):
+        return ""
+
+    def value(v: Any) -> str:
+        if isinstance(v, str):
+            plain = re.sub(r"\s+", " ", _INLINE_HTML.sub("", v)).strip()
+            return f"{plain[:60]}…（{len(plain)} 字）" if len(plain) > 80 else plain
+        if isinstance(v, list):
+            if v and all(isinstance(i, str) for i in v):
+                more = f" 等 {len(v)} 项" if len(v) > 3 else ""
+                return "[" + "、".join(value(i) for i in v[:3]) + more + "]"
+            return f"{len(v)} 项"
+        if isinstance(v, dict):
+            return "{" + "、".join(list(v)[:4]) + "}"
+        return json.dumps(v, ensure_ascii=False) if isinstance(v, bool) or v is None else str(v)
+
+    return "；".join(f"{k}={value(v)}" for k, v in args.items())
+
+
+def truncate_tool_text(text: str) -> str:
+    """单次工具结果的字符上限，超出部分提示缩小查询。"""
+    if len(text) <= MAX_TOOL_TEXT_CHARS:
+        return text
+    return text[:MAX_TOOL_TEXT_CHARS] + "…（结果过长已截断，请缩小查询范围或增加筛选/聚合条件）"
+
+
+def _rejection_feedback(payload: Any, fallback: str) -> str:
+    """提取平台退回提交时的反馈说明。"""
+    if isinstance(payload, dict):
+        parts = []
+        if isinstance(payload.get("feedback"), str) and payload["feedback"].strip():
+            parts.append(payload["feedback"].strip())
+        if isinstance(payload.get("errors"), list):
+            errs = [e for e in payload["errors"] if isinstance(e, str) and e.strip()]
+            if errs:
+                parts.append("；".join(errs))
+        if not parts and isinstance(payload.get("message"), str) and payload["message"].strip():
+            parts.append(payload["message"].strip())
+        if parts:
+            return "：".join(parts)
+    return fallback.strip() or "提交的结论没有可输出的内容，请补全后重新提交。"
+
+
+def extract_accepted(result) -> tuple[bool, Any]:
+    """解析提交工具的结果：返回 (True, 结论) 或 (False, 退回反馈)。与原 pi 的 extractAcceptedConclusion 相同。"""
+    parsed = result.structured
+    if parsed is None:
+        text = result.text.strip()
+        if text.startswith("{") or text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+    if result.is_error:
+        return False, _rejection_feedback(parsed, result.text)
+    if isinstance(parsed, dict):
+        if parsed.get("accepted") is False:
+            return False, _rejection_feedback(parsed, result.text)
+        if parsed.get("accepted") is True:
+            for key in ("conclusion", "report", "result"):
+                if isinstance(parsed.get(key), dict):
+                    return True, parsed[key]
+            return False, "平台返回 accepted=true 但缺少有效的 conclusion 结构。"
+        if isinstance(parsed.get("title"), str) and isinstance(parsed.get("sections"), list):
+            return True, parsed
+    return False, _rejection_feedback(parsed, result.text)
+
+
+def _message_text(message: Any) -> str:
+    """ToolMessage 等消息的纯文本内容。"""
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+
+
+def prune_tool_results(messages: list, budget: int, pinned: set[str], kept: set[str], call_args: dict[str, Any]) -> tuple[list, int, int]:
+    """超出预算时把较早的工具结果替换为占位符：先非上下文读取，再上下文读取；最近 3 条与提交结果不动。
+
+    返回 (消息列表, 估算 token 数, 替换条数)。不修改传入的消息对象。
+    """
+    sizes = [count_tokens_approximately([m]) for m in messages]
+    tokens = sum(sizes)
+    if tokens <= budget:
+        return messages, tokens, 0
+    results = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
+    protected = set(results[-KEEP_RECENT_RESULTS:])
+    out = list(messages)
+    pruned = 0
+    for pass_pinned in (False, True):
+        for i in results:
+            if tokens <= budget:
+                break
+            message = out[i]
+            name = message.name or ""
+            if i in protected or name in kept or (name in pinned) != pass_pinned:
+                continue
+            length = len(_message_text(message))
+            if length < MIN_PRUNABLE_CHARS:
+                continue
+            args = summarize_args(call_args.get(message.tool_call_id))
+            placeholder = message.model_copy(update={"content": (
+                f"[为控制上下文长度，已省略这次「{name}」调用的较早结果（约 {length} 字符）"
+                f"{'；调用参数：' + args if args else ''}。数据仍保存在平台，需要时请用相同工具重新读取"
+                "（加工结果集可按编号用 query_dataset 查询），不要凭记忆引用其中的数字。]")})
+            out[i] = placeholder
+            size = count_tokens_approximately([placeholder])
+            tokens += size - sizes[i]
+            sizes[i] = size
+            pruned += 1
+        if tokens <= budget:
+            break
+    return out, tokens, pruned
+
+
+def _is_context_overflow(exc: Exception) -> bool:
+    """模型网关返回的上下文超长错误。"""
+    text = str(exc).lower()
+    return any(k in text for k in ("context length", "context_length", "maximum context", "too many tokens", "prompt is too long", "context window"))
+
+
+def _is_provider_rejection(exc: Exception) -> bool:
+    """不可重试的网关拒绝：鉴权、权限、参数错误等 4xx（429 与超长除外）。"""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return 400 <= status < 500 and status not in (408, 409, 429)
+    name = type(exc).__name__.lower()
+    return "authentication" in name or "permission" in name
+
+
+# ---------------------------------------------------------------------------
+# 运行状态与中间件
+# ---------------------------------------------------------------------------
+
+
+class RunState:
+    """一次运行的计数器与输出。中间件、工具执行与流式处理共享同一个实例。"""
+
+    def __init__(self, req: RunRequest, events: RunEvents, client: McpClient, tools: list[McpTool]) -> None:
+        self.req = req
+        self.events = events
+        self.client = client
+        self.submit_tool = self._pick(SUBMIT_TOOLS[req.skill], "submit_", tools, required=True)
+        self.context_tool = self._pick(CONTEXT_TOOLS[req.skill], "get_", tools, required=False)
+        self.labels = {t.name: TOOL_LABELS.get(t.name, t.name) for t in tools}
+        self.stage = "planning"
+        self.turns = 0
+        self.tool_calls = 0
+        self.submissions = 0
+        self.rejected = 0
+        self.tool_errors = 0
+        self.text_only_turns = 0
+        self.context_loaded = False
+        self.completed: dict[str, Any] | None = None
+        self.failure = "incomplete"
+        self.mcp_fatal: McpError | None = None
+        self.entries = 0
+        self.failed_calls: dict[str, int] = {}
+        self.call_args: dict[str, Any] = {}
+        self.budget_tokens = 10**9
+        self.pruned = 0
+        self.overflow_retries = 0
+        self.streamed = False
+        self.started = time.monotonic()
+        self.tokens = {"input": 0, "output": 0}
+        # 同一轮的多个工具调用按模型给出的顺序逐个执行（与 pi 的 sequential 一致）：
+        # 加工结果集编号 p1、p2… 按调用顺序分配，模型引用时不会错位，平台侧状态也不会并发修改。
+        self.tool_lock = asyncio.Lock()
+
+    @staticmethod
+    def _pick(preferred: str, prefix: str, tools: list[McpTool], *, required: bool) -> str:
+        """优先使用约定名称的工具，否则退回同前缀的第一个。"""
+        names = [t.name for t in tools]
+        if preferred in names:
+            return preferred
+        fallback = next((n for n in names if n.startswith(prefix)), None)
+        if fallback:
+            return fallback
+        if required:
+            raise McpError(f"MCP server did not expose a {prefix}* tool", "missing_submit_tool")
+        return names[0] if names else preferred
+
+    def log(self, message: str, stage: str | None = None, attempt: int = 0) -> None:
+        """写一条进度日志（仅在调用方要求进度流时）。"""
+        at = stage or self.stage
+        if not self.events.activity or not message or at not in STAGES:
+            return
+        self.events.activity(at, clip_activity(message), attempt)
+
+    def reset_stream(self) -> None:
+        """已流出的结论作废：通知调用方暂停实时片段，最终消息补发完整答案。"""
+        if self.streamed:
+            self.streamed = False
+            if self.events.reset:
+                self.events.reset()
+
+    def turn_limit(self) -> int:
+        """当前轮次上限：每次被退回追加修复轮次，总量有上限。"""
+        return MAX_TURNS + min(self.rejected * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS)
+
+    def repeat_notice(self, name: str, args: Any, failed: bool) -> str:
+        """同一参数连续失败第三次起提示模型换参数或换方式。"""
+        key = name + "\0" + json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        if not failed:
+            self.failed_calls.pop(key, None)
+            return ""
+        count = self.failed_calls.get(key, 0) + 1
+        self.failed_calls[key] = count
+        if count < 3:
+            return ""
+        return (f"\n\n注意：这是第 {count} 次用完全相同的参数调用并得到同样的错误。不要原样重试：请按错误信息修改参数"
+                "（例如改用错误中列出的可用字段，或换用包含所需字段的数据集），或换一种加工方式。")
+
+
+class RuleHubRunMiddleware(AgentMiddleware):
+    """Rule Hub 的运行规则：轮次、提交门禁、催促、上下文预算与工具执行。"""
+
+    def __init__(self, run: RunState) -> None:
+        super().__init__()
+        self.run = run
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime) -> dict[str, Any] | None:
+        """每次请求模型前：已完成或超限则结束；临近上限时插入收尾提示。"""
+        run = self.run
+        if run.completed is not None or run.mcp_fatal is not None:
+            return {"jump_to": "end"}
+        if run.submissions >= MAX_SUBMISSIONS:
+            run.failure = "validation_limit"
+            return {"jump_to": "end"}
+        limit = run.turn_limit()
+        if run.turns >= limit:
+            run.failure = "turn_limit"
+            return {"jump_to": "end"}
+        run.turns += 1
+        steer = None
+        if run.req.skill == "recompute" and run.turns == limit - WRAP_UP_TURNS:
+            run.log(f"剩余 {WRAP_UP_TURNS} 轮，提示保存已算出的结果并结束。", "executing")
+            steer = (f"只剩 {WRAP_UP_TURNS} 轮：请立即停止探查，用 record_recomputation 保存所有已能写出 SQL 的编号，"
+                     f"其余编号填写 unresolved 说明原因，然后调用 {run.submit_tool} 结束。")
+        elif run.req.skill != "recompute" and run.submissions == 0 and run.turns == limit - WRAP_UP_TURNS:
+            run.log(f"剩余 {WRAP_UP_TURNS} 轮仍未提交，提示用已有结果提交。", "executing")
+            steer = (f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 "
+                     f"{run.submit_tool} 提交。仍未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；"
+                     "平台会把未通过的核验标注为未完全验证，而不是丢弃结论。")
+        run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
+        return {"messages": [HumanMessage(steer)]} if steer else None
+
+    @hook_config(can_jump_to=["model", "end"])
+    async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
+        """模型只写了说明文字（或输出被截断）时催促它调用工具，而不是让运行就此结束。"""
+        run = self.run
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        if not isinstance(last, AIMessage):
+            return None
+        usage_meta = last.usage_metadata or {}
+        run.tokens["input"] += usage_meta.get("input_tokens", 0)
+        run.tokens["output"] += usage_meta.get("output_tokens", 0)
+        truncated = (last.response_metadata or {}).get("finish_reason") == "length"
+        if last.tool_calls and not truncated:
+            run.text_only_turns = 0
+            return None
+        if run.completed is not None:
+            return {"jump_to": "end"}
+        usage = (last.usage_metadata or {}).get("output_tokens", 0)
+        run.log(f"第 {run.turns} 轮未产生工具调用（结束原因 {(last.response_metadata or {}).get('finish_reason', 'stop')}，输出 {usage} tokens）"
+                f"{'：已达单轮输出上限，参数被截断' if truncated else ''}。", "executing" if run.stage == "completed" else run.stage)
+        next_tool = run.submit_tool if run.context_loaded else run.context_tool
+        hint = "上一轮超出输出长度，请精简内容并保持工具参数完整。" if truncated else ""
+        run.text_only_turns += 1
+        text = (f"{hint}不要只输出说明文字，请立即调用 {next_tool} 推进或提交可校验的结论。" if run.text_only_turns >= 2
+                else f"{hint}请继续当前任务并调用 {next_tool}，结果以工具提交为准。")
+        # 截断的工具调用不能执行：去掉它们，换成催促消息后重新请求模型。
+        update: list[Any] = []
+        if last.tool_calls or last.invalid_tool_calls:
+            update.append(last.model_copy(update={"tool_calls": [], "invalid_tool_calls": []}))
+        return {"messages": update + [HumanMessage(text)], "jump_to": "model"}
+
+    async def awrap_model_call(self, request, handler):
+        """按上下文预算裁剪较早的工具结果；网关报告超长时收紧预算重发，最多两次。"""
+        run = self.run
+        pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
+        kept = {run.submit_tool}
+        messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
+        if pruned > run.pruned:
+            run.log(f"对话内容接近模型上下文上限，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
+            run.pruned = pruned
+        while True:
+            try:
+                return await handler(request.override(messages=messages))
+            except Exception as exc:
+                if not _is_context_overflow(exc):
+                    run.failure = "provider_rejected" if _is_provider_rejection(exc) else "model_stopped"
+                    raise
+                sent = count_tokens_approximately(messages)
+                run.budget_tokens = min(run.budget_tokens, int(sent * OVERFLOW_SHRINK_RATIO))
+                if run.overflow_retries >= MAX_OVERFLOW_RETRIES:
+                    run.failure = "context_overflow"
+                    raise
+                messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
+                if not pruned:
+                    run.failure = "context_overflow"
+                    raise
+                run.overflow_retries += 1
+                run.pruned = max(run.pruned, pruned)
+                run.reset_stream()
+                run.log(f"第 {run.turns} 轮请求超出模型上下文长度，已省略 {pruned} 条较早的工具结果后重新发送。", "retrying")
+
+    async def awrap_tool_call(self, request, handler):
+        """执行一次 MCP 工具调用（不经过 LangChain 工具本体）。同一轮的调用按顺序逐个执行。"""
+        async with self.run.tool_lock:
+            return await self._call_tool(request)
+
+    async def _call_tool(self, request):
+        """提交门禁、最后机会标记、MCP 调用、结果解析与日志。"""
+        run = self.run
+        call = request.tool_call
+        name, call_id, args = call["name"], call["id"], call.get("args") or {}
+        run.call_args[call_id] = args
+        label = run.labels.get(name, name)
+        is_submit = name == run.submit_tool
+
+        def reply(text: str, error: bool = False) -> ToolMessage:
+            if error:
+                run.tool_errors += 1
+            return ToolMessage(content=text, tool_call_id=call_id, name=name, status="error" if error else "success")
+
+        if is_submit:
+            blocked = self._gate_submit(request.state, call_id)
+            if blocked:
+                return reply(blocked, True)
+        run.tool_calls += 1
+        if is_submit:
+            run.submissions += 1
+            run.stage = "validating"
+            run.log(f"第 {run.submissions} 次提交「{label}」。", "validating")
+            last_chance = (run.submissions >= MAX_SUBMISSIONS or
+                           run.turns >= MAX_TURNS + min((run.rejected + 1) * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS))
+            args = {**args, FINAL_SUBMISSION_ARG: last_chance}
+        else:
+            run.stage = "executing"
+            summary = summarize_args(args)
+            run.log(f"调用「{label}」{'：' + summary if summary else ''}", "executing")
+        started = time.monotonic()
+        try:
+            result = await run.client.call_tool(name, args)
+        except McpError as exc:
+            if exc.status in (401, 403):
+                # 执行令牌失效：记下后返回错误结果，下一次请求模型前结束运行。
+                run.mcp_fatal = exc
+                run.failure = "mcp_error"
+                return reply("执行令牌已失效，运行终止。", True)
+            if is_submit:
+                return self._reject(f"第 {run.submissions} 次提交调用失败：{exc}", str(exc), call_id)
+            run.log(f"「{label}」调用出错：{clip_activity(str(exc), 'head', 400)}", "repairing")
+            return reply(str(exc), True)
+
+        if not is_submit:
+            if not result.is_error and name.startswith("get_"):
+                run.context_loaded = True
+            text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error)
+            if result.is_error:
+                run.log(f"「{label}」调用出错：{clip_activity(result.text, 'head', 400)}", "repairing")
+            else:
+                run.log(f"「{label}」返回（{time.monotonic() - started:.1f} 秒）：{clip_activity(result.text, 'head', 600)}", "executing")
+            return reply(text, result.is_error)
+
+        accepted, value = extract_accepted(result)
+        if not accepted:
+            return self._reject(f"第 {run.submissions} 次提交被退回：{value}", value, call_id)
+        size = len(json.dumps(value, ensure_ascii=False).encode())
+        if size > MAX_RESULT_BYTES:
+            feedback = f"提交的结论体积（{size} 字节）超出上限（{MAX_RESULT_BYTES} 字节），请精简后重新提交。"
+            return self._reject(f"第 {run.submissions} 次提交未通过校验，退回修正：{feedback}", feedback, call_id)
+        run.completed = value
+        run.log(f"第 {run.submissions} 次提交已交付。", "reviewing")
+        run.stage = "completed"
+        return reply("结论已通过校验并交付。")
+
+    def _reject(self, message: str, feedback: str, call_id: str) -> ToolMessage:
+        """提交被退回：计数、作废已流出的结论、把反馈交给模型修正。"""
+        run = self.run
+        run.rejected += 1
+        run.tool_errors += 1
+        run.stage = "repairing"
+        run.reset_stream()
+        run.log(message, "repairing")
+        return ToolMessage(content=feedback, tool_call_id=call_id, name=run.submit_tool, status="error")
+
+    def _gate_submit(self, state: Any, call_id: str) -> str:
+        """提交门禁：与查数混发全部拦下；同轮多次提交只采用最后一次；提交次数达上限。返回拦截原因或空串。"""
+        run = self.run
+        messages = (state or {}).get("messages") or []
+        last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        calls = list(last.tool_calls) if last else []
+        if any(c["name"] != run.submit_tool for c in calls):
+            run.reset_stream()
+            return f"请先完成其他工具查询并查看返回结果，再单独调用 {run.submit_tool} 提交结论。"
+        if calls and calls[-1]["id"] != call_id:
+            return f"同一轮内多次调用 {run.submit_tool}，已忽略此前的草稿，仅采用最后一次提交。"
+        if run.submissions >= MAX_SUBMISSIONS:
+            run.reset_stream()
+            return "结论提交次数已达上限。"
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 流式处理：模型增量 → 进度日志与结论流
+# ---------------------------------------------------------------------------
+
+
+class StreamTracker:
+    """跟踪当前模型回复的增量：说明文字每秒刷新一次进度，工具参数在结束时汇总，提交参数送入结论解析器。"""
+
+    def __init__(self, run: RunState) -> None:
+        self.run = run
+        self.message_id: str | None = None
+        self.text: dict[str, Any] | None = None
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.parser: ConclusionStreamParser | None = None
+        self.parser_index: int | None = None
+
+    def chunk(self, chunk: AIMessageChunk) -> None:
+        """处理一个模型增量。"""
+        if chunk.id != self.message_id:
+            self.finish()
+            self.message_id = chunk.id
+        content = chunk.content if isinstance(chunk.content, str) else "".join(
+            p.get("text", "") for p in chunk.content if isinstance(p, dict) and p.get("type") == "text")
+        if content:
+            if self.text is None:
+                self.run.entries += 1
+                self.text = {"id": self.run.entries, "text": "", "at": 0.0}
+            self.text["text"] += content
+            self._flush_text(False)
+        for part in chunk.tool_call_chunks or []:
+            index = part.get("index") or 0
+            entry = self.calls.get(index)
+            if entry is None:
+                self.run.entries += 1
+                entry = {"id": self.run.entries, "name": "", "args": "", "at": 0.0}
+                self.calls[index] = entry
+            if part.get("name"):
+                entry["name"] = part["name"]
+            delta = part.get("args") or ""
+            entry["args"] += delta
+            if entry["name"] == self.run.submit_tool:
+                self._submit_delta(index, delta)
+            elif delta and time.monotonic() - entry["at"] >= 1:
+                entry["at"] = time.monotonic()
+                label = self.run.labels.get(entry["name"], entry["name"] or "工具调用")
+                self.run.log(f"正在编写「{label}」的参数（已写 {len(entry['args'])} 字）：{clip_activity(entry['args'], 'tail', 240)}", attempt=entry["id"])
+
+    def _submit_delta(self, index: int, delta: str) -> None:
+        """提交工具的参数逐段送入结论解析器；新的提交草稿开始时作废已流出的结论。"""
+        if not self.run.events.delta:
+            return
+        if self.parser_index != index or self.parser is None:
+            if self.run.streamed:
+                self.run.reset_stream()
+
+            def emit(d: dict[str, Any]) -> None:
+                self.run.streamed = True
+                self.run.events.delta(d)
+
+            self.parser = ConclusionStreamParser(emit)
+            self.parser_index = index
+        if delta:
+            self.parser.push(delta)
+
+    def _flush_text(self, final: bool) -> None:
+        """说明文字：进行中每秒刷新一次（显示结尾），结束时显示开头。"""
+        entry = self.text
+        if not entry or not entry["text"].strip():
+            return
+        if not final and time.monotonic() - entry["at"] < 1:
+            return
+        entry["at"] = time.monotonic()
+        body = clip_activity(entry["text"], "head" if final else "tail", ACTIVITY_BYTES - 200)
+        self.run.log("说明：" + body, attempt=entry["id"])
+
+    def finish(self) -> None:
+        """一条模型回复结束：输出说明全文、汇总各工具参数、结束结论解析。"""
+        self._flush_text(True)
+        self.text = None
+        for entry in self.calls.values():
+            label = self.run.labels.get(entry["name"], entry["name"] or "工具调用")
+            try:
+                summary = summarize_args(json.loads(entry["args"])) if entry["args"] else ""
+            except ValueError:
+                summary = ""
+            self.run.log(f"已准备「{label}」参数（{len(entry['args'])} 字）{'：' + summary if summary else ''}", attempt=entry["id"])
+        self.calls = {}
+        if self.parser is not None:
+            self.parser.finish()
+        self.parser = None
+        self.parser_index = None
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def _tool_declaration(tool: McpTool) -> StructuredTool:
+    """把 MCP 工具声明为 LangChain 工具，只用于向模型声明参数；实际执行在中间件里完成。"""
+
+    async def _never(**_: Any) -> str:  # 中间件不会调用 handler
+        raise RuntimeError("MCP tools are executed by RuleHubRunMiddleware")
+
+    return StructuredTool(
+        name=tool.name,
+        description=tool.description.strip() or f"调用 MCP 工具 {tool.name}",
+        args_schema=tool.input_schema,
+        coroutine=_never,
+    )
+
+
+def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -> str:
+    """运行约束与 pi 相同：技能正文 + 按技能区分的约束 + 平台重试反馈。"""
+    suffix = f"\n\n平台对上次运行的补充反馈：{feedback}" if feedback else ""
+    submit, context = run.submit_tool, run.context_tool
+    if skill == "recompute":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用少量 run_sql 弄清数据结构，"
+                f"然后把每个编号的 SQL 直接写进 record_recomputation 分批保存（每批 10–15 个，平台会执行并返回取值，不必先用 run_sql 试算同一条 SQL），"
+                f"全部保存后调用 {submit} 结束。\n- 轮数有限：尽早开始保存，算出一批就保存一批；已保存的结果在任何情况下都会被采用。\n"
+                f"- 数字只能来自 SQL 的执行结果，不要心算、估算或手写数字；平台会重新执行你提交的 SQL 取值。\n"
+                f"- 若 {submit} 返回错误，只需按反馈补交缺少或出错的编号，不要仅用纯文本结束。{suffix}")
+    if skill == "arbitration":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_sql 在原始数据上核对双方口径，"
+                f"最后调用 {submit} 一次性提交全部编号的裁定。\n- 只依据规则原文、设计思路、参数与原始数据裁定；裁定结论方正确时必须附上得出该数字的 SQL。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部编号，不要仅用纯文本结束。{suffix}")
+    design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
+    evidence = "各单元结论与证据" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
+    return (f"{instructions}\n\n运行约束：\n"
+            f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
+            f"- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 {submit} 每轮仅调用一次。\n"
+            f"- 若 {submit} 返回错误，请根据反馈补全内容后重新提交，不要仅用纯文本结束。\n"
+            "- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。\n"
+            "- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、"
+            "<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。\n"
+            f"- 当 defaultDesign=false 时，{design} 是作者给你的分析指引：说明要分析什么、关注哪些指标与维度、按什么口径与阈值判断。"
+            f"请先理解其意图，再依据{evidence}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n"
+            "- 板块的数量、标题与版式按分析结果自行组织；仅当上下文返回 expectedSections（作者明确声明的展示标题）时，需包含这些板块并保持顺序，"
+            "sectionRequirements 只用于理解各板块要回答什么。\n"
+            "- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。"
+            f"{suffix}")
+
+
+def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
+    """首条用户消息：说明本次任务的执行顺序并附任务信息。"""
+    label, submit, context = SKILL_LABELS[skill], run.submit_tool, run.context_tool
+    info = json.dumps(task, ensure_ascii=False)
+    if skill == "arbitration":
+        body = f"先调用 {context} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 {submit} 为每个编号提交裁定。"
+    elif skill == "recompute":
+        body = (f"先调用 {context} 读取规则、设计思路、原始数据表与待重算的数字，按规则口径独立推导每个被遮盖的数字："
+                f"用少量 run_sql 弄清数据结构后，把得出各编号的 SQL 用 record_recomputation 分批保存，全部保存后调用 {submit} 结束。")
+    elif skill == "analysis-topic":
+        body = f"先调用 {context} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，围绕该意图做跨单元综合，并通过 {submit} 提交结论。"
+    else:
+        body = f"先调用 {context} 读取上下文与 designMarkdown，按作者的分析意图通过工具查数，再依据查数结果撰写结论并通过 {submit} 提交。"
+    return f"请执行本次「{label}」任务：{body}\n任务信息：{info}"
+
+
+def _create_model():
+    """用 DeerFlow 的模型工厂创建默认模型（config.yaml 中的 default-llm），关闭思考模式。"""
+    from deerflow.models import create_chat_model
+
+    return create_chat_model(name=None, thinking_enabled=False, attach_tracing=False)
+
+
+async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *, model=None, transport=None) -> dict[str, Any]:
+    """执行一次 MCP 技能运行，返回提交被接受的结论；失败抛 RunFailure。
+
+    model 与 transport 可注入替身，便于不连接模型网关和 Rule Hub 时测试。
+    """
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    session = "df_" + uuid.uuid4().hex
+    client = McpClient(req.mcp_url, req.token, transport=transport)
+    run: RunState | None = None
+    try:
+        if events.activity:
+            events.activity("planning", f"加载技能「{SKILL_LABELS[req.skill]}」并连接 MCP 工具服务。", 0)
+        try:
+            await client.initialize()
+            tools = await client.list_tools()
+        except McpError as exc:
+            log.info(json.dumps({"event": "deerflow_agent_run", "requestId": req.request_id, "sessionId": session,
+                                 "skill": req.skill, "status": "mcp_error", "error": str(exc)[:300]}, ensure_ascii=False))
+            raise RunFailure(502, "model_run_failed", "incomplete") from exc
+        if not tools:
+            raise RunFailure(502, "model_run_failed", "incomplete")
+        try:
+            run = RunState(req, events, client, tools)
+        except McpError as exc:
+            raise RunFailure(502, "model_run_failed", "incomplete") from exc
+        run.stage = "executing"
+        run.log(f"已挂载 {len(tools)} 个 MCP 工具（{'、'.join(run.labels[t.name] for t in tools)}）。", "executing")
+
+        prompt = system_prompt(req.skill, instructions, run, req.feedback)
+        declared = [_tool_declaration(t) for t in tools]
+        fixed = count_tokens_approximately([HumanMessage(prompt + json.dumps([t.input_schema for t in tools], ensure_ascii=False))])
+        reserved = min(MAX_OUTPUT_TOKENS, CONTEXT_WINDOW // 4)
+        run.budget_tokens = max(CONTEXT_WINDOW // 4, int(CONTEXT_WINDOW * 0.9) - reserved - fixed)
+
+        graph = create_deerflow_agent(
+            model or _create_model(),
+            declared,
+            system_prompt=prompt,
+            middleware=[DanglingToolCallMiddleware(), RuleHubRunMiddleware(run)],
+            name="rulehub-" + req.skill,
+        )
+        task = {"skill": req.skill, "title": req.title, "mode": req.mode, "notes": req.notes}
+        tracker = StreamTracker(run)
+        try:
+            async for chunk, _meta in graph.astream(
+                {"messages": [HumanMessage(initial_prompt(req.skill, run, task))]},
+                config={"recursion_limit": 4 * (MAX_TURNS + MAX_REPAIR_TURNS) + 20, "configurable": {"thread_id": session}},
+                stream_mode="messages",
+            ):
+                if isinstance(chunk, AIMessageChunk):
+                    tracker.chunk(chunk)
+                elif isinstance(chunk, ToolMessage) or isinstance(chunk, AIMessage):
+                    tracker.finish()
+            tracker.finish()
+        except McpError as exc:
+            raise RunFailure(502, "model_run_failed", "incomplete") from exc
+        except asyncio.CancelledError:
+            # 预算用尽（服务端 wait_for 取消）或调用方断开：日志记为 timeout，取消继续向上传递。
+            if run.completed is None:
+                run.failure = "timeout"
+            raise
+        except RunFailure:
+            raise
+        except Exception as exc:
+            if run.completed is None:
+                log.warning("deerflow run error session=%s error=%s detail=%s", session, type(exc).__name__, str(exc)[:300])
+                if run.failure == "provider_rejected":
+                    raise RunFailure(502, "model_provider_rejected") from exc
+                reason = run.failure if run.failure in ("context_overflow", "model_stopped") else "model_stopped"
+                raise RunFailure(502, "model_run_failed", reason) from exc
+        if run.mcp_fatal is not None:
+            raise RunFailure(502, "model_run_failed", "incomplete")
+        if run.completed is not None:
+            return run.completed
+        if run.failure == "validation_limit":
+            raise RunFailure(502, "model_output_invalid", "validation_limit")
+        if run.failure == "provider_rejected":
+            raise RunFailure(502, "model_provider_rejected")
+        reason = run.failure if run.failure in ("model_stopped", "turn_limit", "context_overflow") else "incomplete"
+        raise RunFailure(502, "model_run_failed", reason)
+    finally:
+        await client.aclose()
+        if run is not None:
+            status = "completed" if run.completed is not None else run.failure
+            log.info(json.dumps({
+                "event": "deerflow_agent_run", "requestId": req.request_id, "sessionId": session, "skill": req.skill,
+                "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
+                "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
+                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "tokens": run.tokens,
+                "durationMs": int((time.monotonic() - run.started) * 1000)}, ensure_ascii=False))

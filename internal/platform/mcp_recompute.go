@@ -352,7 +352,8 @@ func slicesContainsPrefix(list []string, prefix string) bool {
 // calling run are dropped, so nothing of the recompute reaches the caller's
 // stream or the main agent.
 func (s *Server) runRecompute(ctx context.Context, meta mcpSessionMeta, task *recomputeTask, budget time.Duration) (map[string]recomputeAnswer, error) {
-	if s.piAgent == nil {
+	agent := s.skillAgent()
+	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用独立重算服务", "")
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -377,7 +378,7 @@ func (s *Server) runRecompute(ctx context.Context, meta mcpSessionMeta, task *re
 	}
 	started := time.Now()
 	var returned json.RawMessage
-	err = s.piAgent.runSkillWithActivity(ctx, reqBody, &returned, nil, func() error {
+	err = agent.runSkillWithActivity(ctx, reqBody, &returned, nil, func() error {
 		if handler.accepted() == nil {
 			return invalidPiOutput()
 		}

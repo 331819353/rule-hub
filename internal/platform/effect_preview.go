@@ -404,7 +404,7 @@ func (sample effectSample) emptyPreviewNotice(unit string) string {
 	return label + "在当前数据范围和筛选条件下没有匹配记录。"
 }
 
-// topicEffectPreview always invokes the unified Pi Agent via analysis-topic
+// topicEffectPreview always invokes the DeerFlow agent via analysis-topic
 // Skill+MCP to generate fresh unit and topic conclusions from full authorized
 // datasets; topic conclusions are never served from a result cache.
 func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) {

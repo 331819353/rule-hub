@@ -91,7 +91,7 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 
 	// This mock Pi only serves the main skills; independent recompute has its own tests (recompute_test.go).
 	_ = s.ConfigureRecompute(recomputeOff)
-	if err := s.ConfigurePiAgent(piServer.URL, "test"); err != nil {
+	if err := s.ConfigureAgent(piServer.URL, "test"); err != nil {
 		t.Fatal(err)
 	}
 	job := &unitAnalysisJob{

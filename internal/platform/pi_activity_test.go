@@ -31,7 +31,7 @@ func TestPiOptimizationForwardsActivityBeforeResult(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	client := agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	var result struct{ Summary string }
 	var events []piActivity
 	err := client.runSkillWithActivity(t.Context(), unifiedAgentRequest{Skill: mcpRuleConfigDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &result, func(event piActivity) error {
@@ -94,7 +94,7 @@ func TestPiRulePreviewRelaysWorkflowBoundariesAndProgress(t *testing.T) {
 		_ = out.Encode(body{"type": "complete", "data": body{"ok": true}})
 	}))
 	defer upstream.Close()
-	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	client := agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	req := httptest.NewRequest(http.MethodPost, "/preview", nil).WithContext(t.Context())
 	req.Header.Set("Accept", previewStreamType)
 	w := httptest.NewRecorder()
@@ -167,7 +167,7 @@ func TestPiConclusionSSERelayedVerbatimBeforeDone(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	client := agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	relay := &recordingRelay{onFirst: func() { close(firstDelivered) }}
 	var result topicConclusionReport
 	ctx := withConclusionRelay(t.Context(), relay)
@@ -194,7 +194,7 @@ func TestPiConclusionSSERelayedErrorIsNotRetried(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	client := piAgentClient{endpoint: upstream.URL, http: *upstream.Client()}
+	client := agentClient{endpoint: upstream.URL, http: *upstream.Client()}
 	relay := &recordingRelay{}
 	err := client.runSkill(withConclusionRelay(t.Context(), relay), unifiedAgentRequest{Skill: mcpAnalysisDomain, MCPURL: "http://127.0.0.1/mcp", ExecutionToken: "tok"}, &topicConclusionReport{})
 	if asProblem(err).Code != "PI_RUN_FAILED" || calls != 1 || !slices.Equal(relay.events, []string{"error"}) {

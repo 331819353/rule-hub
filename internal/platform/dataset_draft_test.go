@@ -39,9 +39,14 @@ func TestDatasetDraft(t *testing.T) {
 	if err != nil || first.Code != draft.Code || first.Name != draft.Name || first.Category != draft.Category || first.Fields[1] != draft.Fields[1] {
 		t.Fatal("failed to preserve confirmed fields", first, err)
 	}
-	second, err := s.newBusinessAsset(rq, input, "")
-	if err != nil || second.Code == first.Code || second.Name == first.Name || utf8.RuneCountInString(second.Name) > 40 {
-		t.Fatal("duplicate draft not resolved", second, err)
+	// 同一来源对象只允许一份直取数据集，重复生成须返回 409，调整走原数据集的新修订。
+	if _, err = s.newBusinessAsset(rq, input, ""); err == nil || !strings.Contains(err.Error(), "直取") {
+		t.Fatal("duplicate direct dataset allowed", err)
+	}
+	revised := first.assetSpec
+	revised.Description = "修订说明"
+	if next, err := s.newBusinessAsset(rq, revised, first.Table.ID); err != nil || next.Revision != 2 || next.Code != first.Code {
+		t.Fatal("revision of direct dataset rejected", next, err)
 	}
 	child, err := s.datasetDraft(rq, first.Table.ID)
 	if err != nil || child.Kind != "filtered" || child.Category != first.Category || child.Fields[1] != first.Fields[1] || child.Code == first.Code {

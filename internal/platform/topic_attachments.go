@@ -225,7 +225,7 @@ func isTextDesignAttachment(name string) bool {
 }
 
 // effectiveTopicDesign combines topic.DesignMarkdown with any UTF-8 text
-// attachments (.md/.markdown/.txt) uploaded on the topic so Pi Agent sees the
+// attachments (.md/.markdown/.txt) uploaded on the topic so the agent sees the
 // complete design specification.
 func (s *Server) effectiveTopicDesign(ctx context.Context, tenantID, topicCode string, topic topicConfig) string {
 	base := strings.TrimSpace(topic.DesignMarkdown)

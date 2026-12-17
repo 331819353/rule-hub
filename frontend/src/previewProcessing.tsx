@@ -63,7 +63,7 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
   </Guidance>
 }
 
-/** Messages for the run outcome Pi reports in details.reason. */
+/** Messages for the run outcome the agent reports in details.reason. */
 const piReasonCauses: Record<string, string> = {
   timeout: '分析模型未在时限内完成，本次结果作废。可重新预览；反复出现时请把规则写得更具体，或减少一次预览的数据集。',
   turn_limit: '分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',

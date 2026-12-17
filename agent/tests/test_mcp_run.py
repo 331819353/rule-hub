@@ -1,0 +1,288 @@
+"""rule-configuration 运行循环测试：脚本化的假模型 + 假 Rule Hub MCP 服务，不连接模型网关。
+
+覆盖：工具发现与调用、只写说明时的催促、提交与查数混发被拦、提交被退回后修正、
+最后机会标记、结论增量流与作废、401 立即终止、轮次上限，以及三种响应格式。
+运行：python -m agent_tests.test_mcp_run（镜像内 /app/agent_tests）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+from rulehub_agent.conclusion_stream import ConclusionHtmlStream, ConclusionStreamParser, conclusion_answer_html, public_conclusion
+from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, run_mcp_skill
+
+CONCLUSION = {"title": "出院人次分析", "sections": [
+    {"heading": "总体", "layout": "bullets", "items": ["共 <strong>12</strong> 人", "环比上升"]},
+    {"heading": "明细", "layout": "table", "columns": ["科室", "人次"], "rows": [["内科", "7"], ["外科", "5"]]},
+]}
+
+
+class ScriptedModel(BaseChatModel):
+    """按脚本逐轮返回 AIMessage；流式时把工具参数切成小段，模拟真实增量。"""
+
+    script: list[Any]
+    seen: list[Any] = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools, **kwargs):
+        """测试模型忽略工具声明，直接按脚本返回。"""
+        return self
+
+    def _next(self, messages) -> AIMessage:
+        self.seen.append(list(messages))
+        step = self.script.pop(0) if self.script else {"text": "我想先想想。"}
+        calls = [{"name": n, "args": a, "id": f"call_{len(self.seen)}_{i}", "type": "tool_call"} for i, (n, a) in enumerate(step.get("calls", []))]
+        return AIMessage(content=step.get("text", ""), tool_calls=calls)
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        return ChatResult(generations=[ChatGeneration(message=self._next(messages))])
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        message = self._next(messages)
+        mid = f"run-{len(self.seen)}"
+        if message.content:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=message.content, id=mid))
+        for index, call in enumerate(message.tool_calls):
+            text = json.dumps(call["args"], ensure_ascii=False)
+            pieces = [text[i:i + 7] for i in range(0, len(text), 7)] or [""]
+            for n, piece in enumerate(pieces):
+                chunk = {"index": index, "args": piece, "type": "tool_call_chunk"}
+                if n == 0:
+                    chunk.update(name=call["name"], id=call["id"])
+                yield ChatGenerationChunk(message=AIMessageChunk(content="", id=mid, tool_call_chunks=[chunk]))
+
+
+class FakeMcp:
+    """最小的 Streamable HTTP MCP 服务：记录调用，按规则返回结果。"""
+
+    def __init__(self, reject_first_submit: bool = True, status: int = 200,
+                 tools: tuple[str, ...] = ("get_unit_context", "query_dataset", "submit_unit_conclusion")) -> None:
+        self.tools = tools
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.reject_first_submit = reject_first_submit
+        self.status = status
+        self.auth: set[str] = set()
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.auth.add(request.headers.get("authorization", ""))
+        body = json.loads(request.content)
+        method, rid = body["method"], body.get("id")
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {}}, headers={"mcp-session-id": "s1"})
+        if method == "tools/list":
+            tools = [{"name": n, "description": n, "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}}
+                     for n in self.tools]
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        self.calls.append((name, args))
+        if self.status != 200:
+            return httpx.Response(self.status, text="expired")
+        if name.startswith("submit_"):
+            if self.reject_first_submit and sum(1 for c in self.calls if c[0] == name) == 1:
+                result = {"content": [{"type": "text", "text": "退回"}], "structuredContent": {"accepted": False, "feedback": "缺少明细板块"}, "isError": True}
+            else:
+                result = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"accepted": True, "conclusion": {**CONCLUSION, "evidence": ["p1"]}}}
+        else:
+            result = {"content": [{"type": "text", "text": json.dumps({"tool": name, "rows": 3})}]}
+        # 用 SSE 返回 tools/call，覆盖两种响应体
+        return httpx.Response(200, text="event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n\n",
+                              headers={"content-type": "text/event-stream"})
+
+
+def request(skill: str = "rule-configuration") -> RunRequest:
+    return RunRequest(skill=skill, mcp_url="http://rulehub:8080/internal/v1/mcp/rule-config", token="tok-1", title="单元一")
+
+
+# 其余三个技能：各自的上下文、查数与提交工具
+OTHER_SKILLS = {
+    "analysis-topic": ("get_topic_context", "get_unit_conclusions", "submit_topic_conclusion"),
+    "recompute": ("get_recompute_context", "record_recomputation", "submit_recomputation"),
+    "arbitration": ("get_arbitration_context", "run_sql", "submit_verdicts"),
+}
+
+
+async def other_skills() -> None:
+    """三个技能都按同一循环运行：先读上下文、再查数、提交一次被退回后修正交付；系统提示带各自的运行约束。"""
+    for skill, (context, work, submit) in OTHER_SKILLS.items():
+        script = [
+            {"calls": [(context, {})]},
+            {"calls": [(work, {"x": "1"})]},
+            {"calls": [(submit, CONCLUSION)]},
+            {"calls": [(submit, CONCLUSION)]},
+        ]
+        model = ScriptedModel(script=script, seen=[])
+        mcp = FakeMcp(tools=(context, work, submit))
+        result = await run_mcp_skill(request(skill), "技能正文", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        assert result["title"] == CONCLUSION["title"], (skill, result)
+        assert [c[0] for c in mcp.calls] == [context, work, submit, submit], (skill, mcp.calls)
+        first = model.seen[0]
+        system = first[0].content if isinstance(first[0].content, str) else ""
+        prompt = first[1].content
+        assert f"先调用 {context}" in prompt and submit in prompt, (skill, prompt)
+        if skill == "recompute":
+            assert "record_recomputation 分批保存" in system, system
+        elif skill == "arbitration":
+            assert "一次性提交全部编号的裁定" in system, system
+        else:
+            assert "topicDesign 是作者给你的分析指引" in system, system
+
+
+async def recompute_wrap_up() -> None:
+    """recompute 临近轮次上限时提示保存已算出的结果（不论是否已提交）。"""
+    model = ScriptedModel(script=[], seen=[])
+    tools = OTHER_SKILLS["recompute"]
+    try:
+        await run_mcp_skill(request("recompute"), "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp(tools=tools).handler))
+    except RunFailure as failure:
+        assert failure.reason == "turn_limit", failure
+        texts = [getattr(m, "content", "") for m in model.seen[-1]]
+        assert any(isinstance(t, str) and "用 record_recomputation 保存所有已能写出 SQL 的编号" in t for t in texts)
+        return
+    raise AssertionError("expected failure")
+
+
+async def happy_path() -> None:
+    script = [
+        {"calls": [("get_unit_context", {})]},
+        {"text": "我已读取上下文，下一步查询。"},  # 只写说明 → 被催促
+        {"calls": [("query_dataset", {"x": "a"}), ("submit_unit_conclusion", CONCLUSION)]},  # 混发 → 提交被拦
+        {"calls": [("submit_unit_conclusion", {"title": "草稿", "sections": []})]},  # 被平台退回
+        {"calls": [("submit_unit_conclusion", CONCLUSION)]},
+    ]
+    model = ScriptedModel(script=script, seen=[])
+    mcp = FakeMcp()
+    activity, deltas, resets = [], [], []
+    events = RunEvents(activity=lambda s, m, a: activity.append((s, m, a)), delta=deltas.append, reset=lambda: resets.append(1))
+    result = await run_mcp_skill(request(), "技能正文", events, model=model, transport=httpx.MockTransport(mcp.handler))
+    assert result["title"] == "出院人次分析" and result["evidence"] == ["p1"], result
+    names = [c[0] for c in mcp.calls]
+    assert names == ["get_unit_context", "query_dataset", "submit_unit_conclusion", "submit_unit_conclusion"], names
+    assert all(c[1]["platformFinalSubmission"] is False for c in mcp.calls if c[0] == "submit_unit_conclusion")
+    assert mcp.auth == {"Bearer tok-1"}
+    # 催促消息与退回反馈都进入了后续请求
+    texts = [getattr(m, "content", "") for m in model.seen[-1]]
+    assert any("请继续当前任务并调用 submit_unit_conclusion" in t for t in texts if isinstance(t, str)), texts
+    assert any("缺少明细板块" in t for t in texts if isinstance(t, str))
+    assert any("请先完成其他工具查询" in t for t in texts if isinstance(t, str))
+    assert resets, "rejected stream must be reset"
+    stages = {s for s, _, _ in activity}
+    assert {"planning", "executing", "validating", "repairing", "reviewing"} <= stages, stages
+    assert any("已交付" in m for _, m, _ in activity)
+    # 最后一份提交的增量渲染出与完整结论一致的 HTML
+    stream, html = ConclusionHtmlStream(), ""
+    last = [d for d in deltas]
+    for d in last:
+        html += stream.push(d)
+    html += stream.finish()
+    assert conclusion_answer_html(public_conclusion(CONCLUSION)) in html, html
+
+
+async def unauthorized() -> None:
+    model = ScriptedModel(script=[{"calls": [("get_unit_context", {})]}, {"calls": [("get_unit_context", {})]}], seen=[])
+    mcp = FakeMcp(status=401)
+    try:
+        await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+    except RunFailure as failure:
+        assert (failure.status, failure.error, failure.reason) == (502, "model_run_failed", "incomplete"), failure
+        assert len(model.seen) == 1, "run must stop after 401"
+        return
+    raise AssertionError("expected failure")
+
+
+async def turn_limit() -> None:
+    model = ScriptedModel(script=[], seen=[])
+    try:
+        await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp().handler))
+    except RunFailure as failure:
+        assert failure.reason == "turn_limit", failure
+        assert len(model.seen) == 24, len(model.seen)
+        assert any("只剩 4 轮且尚未提交" in getattr(m, "content", "") for m in model.seen[-1] if isinstance(getattr(m, "content", ""), str))
+        return
+    raise AssertionError("expected failure")
+
+
+def parser_roundtrip() -> None:
+    """结论解析器：任意切分方式下增量拼接结果相同，转义与代理对正确。"""
+    text = json.dumps({"title": "a\\n\"b\" 😀", "sections": [{"heading": "h", "layout": "paragraphs", "items": ["x\ny"], "extra": [1, {"k": "v"}]}]})
+    expected = None
+    for size in (1, 3, 1000):
+        out = []
+        parser = ConclusionStreamParser(out.append)
+        for i in range(0, len(text), size):
+            parser.push(text[i:i + size])
+        parser.finish()
+        stream = ConclusionHtmlStream()
+        html = "".join(stream.push(d) for d in out) + stream.finish()
+        expected = expected or html
+        assert html == expected
+    assert expected == '<h3>a\\n"b" 😀</h3><section><h4>h</h4><p>x<br>y</p></section>', expected
+
+
+async def responses() -> None:
+    """服务端三种响应：SSE 先流片段再补全并给出 message_end；NDJSON 进度 + complete；首个事件前失败返回状态码。"""
+    from fastapi.testclient import TestClient
+    from pathlib import Path
+    import tempfile
+
+    from rulehub_agent.server import create_app
+    from rulehub_agent.settings import Settings
+
+    async def fake(req, instructions, events):
+        if req.title == "fail":
+            raise RunFailure(502, "model_run_failed", "turn_limit")
+        if events.activity:
+            events.activity("planning", "开始", 0)
+        if events.delta:
+            events.delta({"type": "title", "delta": "出院"})
+        return CONCLUSION
+
+    with tempfile.TemporaryDirectory() as tmp:
+        skill = Path(tmp) / "rule-configuration"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: x\n---\n正文", encoding="utf-8")
+        settings = Settings(host="127.0.0.1", port=0, token="t", skills_dir=Path(tmp), config_path=Path(tmp) / "c.yaml", model_ready=True)
+        client = TestClient(create_app(settings, runner=object(), mcp_runner=fake))
+        body = {"skill": "rule-configuration", "mcpUrl": "http://rulehub:8080/mcp", "executionToken": "e", "task": {"title": "t", "mode": "preview", "notes": []}}
+        auth = {"Authorization": "Bearer t"}
+        sse = client.post("/internal/v1/agent/run", json=body, headers={**auth, "Accept": "text/event-stream"})
+        events = [json.loads(line[6:]) for line in sse.text.split("\n\n") if line.startswith("data: ")]
+        assert [e["event"] for e in events] == ["message", "message", "message_end"], events
+        assert "".join(e["answer"] for e in events[:2]) == events[2]["answer"] == conclusion_answer_html(public_conclusion(CONCLUSION))
+        assert events[2]["conclusion"]["sections"][1]["rows"] == [["内科", "7"], ["外科", "5"]]
+        nd = client.post("/internal/v1/agent/run", json=body, headers={**auth, "Accept": "application/x-ndjson"})
+        frames = [json.loads(line) for line in nd.text.splitlines()]
+        assert frames[0] == {"type": "data", "data": {"stage": "planning", "message": "开始"}} and frames[-1]["type"] == "complete", frames
+        plain = client.post("/internal/v1/agent/run", json=body, headers=auth)
+        assert plain.json()["title"] == "出院人次分析"
+        failed = client.post("/internal/v1/agent/run", json={**body, "task": {"title": "fail"}}, headers={**auth, "Accept": "text/event-stream"})
+        assert failed.status_code == 502 and failed.json() == {"error": "model_run_failed", "reason": "turn_limit"}, failed.text
+        bad = client.post("/internal/v1/agent/run", json={**body, "mcpUrl": "http://u:p@x/"}, headers=auth)
+        assert bad.status_code == 400
+
+
+async def main() -> None:
+    parser_roundtrip()
+    await happy_path()
+    await unauthorized()
+    await turn_limit()
+    await other_skills()
+    await recompute_wrap_up()
+    await responses()
+    print("mcp run ok")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

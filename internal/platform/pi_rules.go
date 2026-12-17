@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
@@ -82,7 +81,11 @@ var piActivityLanes atomic.Int64
 
 const piActivityLaneSize = 10_000
 
-type piAgentClient struct {
+// agentClient calls the DeerFlow agent service (POST /internal/v1/agent/run).
+// The wire contract (headers, NDJSON activity, SSE conclusion stream, error
+// bodies) predates the migration from Pi and keeps its names, including the
+// public PI_* error codes.
+type agentClient struct {
 	endpoint string
 	token    string
 	http     http.Client
@@ -90,9 +93,11 @@ type piAgentClient struct {
 
 type unifiedAgentRequest struct {
 	Skill          string            `json:"skill"`
-	MCPURL         string            `json:"mcpUrl"`
-	ExecutionToken string            `json:"executionToken"`
+	MCPURL         string            `json:"mcpUrl,omitempty"`
+	ExecutionToken string            `json:"executionToken,omitempty"`
 	Task           *unifiedAgentTask `json:"task,omitempty"`
+	// Input 携带无需 MCP 工具的技能上下文（如 dataset-draft 的来源结构），仅 DeerFlow 服务读取。
+	Input any `json:"input,omitempty"`
 }
 
 type unifiedAgentTask struct {
@@ -101,28 +106,9 @@ type unifiedAgentTask struct {
 	Notes []string `json:"notes,omitempty"`
 }
 
-func (s *Server) ConfigurePiAgent(endpoint, token string) error {
-	if endpoint == "" && token == "" {
-		return nil
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.TrimSpace(token) == "" {
-		return errors.New("RULEHUB_PI_URL and RULEHUB_PI_TOKEN must identify the configured Pi service")
-	}
-	s.piAgent = &piAgentClient{
-		endpoint: strings.TrimRight(u.String(), "/"),
-		token:    token,
-		http: http.Client{
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}
-	return nil
-}
-
-// runSkill invokes the unified Pi Agent runtime at POST /internal/v1/agent/run
+// runSkill invokes the DeerFlow agent service at POST /internal/v1/agent/run
 // with a domain skill, MCP server URL, and short-lived scoped execution token.
-func (client *piAgentClient) runSkill(ctx context.Context, reqBody unifiedAgentRequest, output any, checks ...func() error) error {
+func (client *agentClient) runSkill(ctx context.Context, reqBody unifiedAgentRequest, output any, checks ...func() error) error {
 	var activity func(piActivity) error
 	if stream, ok := ctx.Value(piPreviewActivityKey{}).(*previewStream); ok {
 		if label := rulePreviewWorkflowLabels[reqBody.Skill]; label != "" {
@@ -130,7 +116,7 @@ func (client *piAgentClient) runSkill(ctx context.Context, reqBody unifiedAgentR
 			if name, _ := ctx.Value(piDatasetLabelKey{}).(string); name != "" {
 				prefix = "「" + name + "」"
 			}
-			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "Pi Agent · " + prefix + label}); err != nil {
+			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "DeerFlow 智能体 · " + prefix + label}); err != nil {
 				return err
 			}
 			activity = func(event piActivity) error {
@@ -143,7 +129,7 @@ func (client *piAgentClient) runSkill(ctx context.Context, reqBody unifiedAgentR
 	return client.runSkillWithStreams(ctx, reqBody, output, activity, relay, checks...)
 }
 
-func (client *piAgentClient) runSkillWithActivity(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, checks ...func() error) error {
+func (client *agentClient) runSkillWithActivity(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, checks ...func() error) error {
 	return client.runSkillWithStreams(ctx, reqBody, output, activity, nil, checks...)
 }
 
@@ -151,7 +137,7 @@ func (client *piAgentClient) runSkillWithActivity(ctx context.Context, reqBody u
 // Pi answers in SSE and its events go straight to the conclusion caller; once
 // any event has been relayed the run is no longer retried, because the caller
 // already holds that attempt's output.
-func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, relay conclusionRelay, checks ...func() error) error {
+func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unifiedAgentRequest, output any, activity func(piActivity) error, relay conclusionRelay, checks ...func() error) error {
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
@@ -165,7 +151,7 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
 			if activity != nil {
-				if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次 Pi Agent 请求。", attempt)}); err != nil {
+				if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次智能体请求。", attempt)}); err != nil {
 					return err
 				}
 			}
@@ -195,7 +181,7 @@ func (client *piAgentClient) runSkillWithStreams(ctx context.Context, reqBody un
 		validationFeedback := piReasonFeedback(err)
 		var failure *problem
 		if errors.As(err, &failure) {
-			slog.WarnContext(ctx, "unified pi agent attempt failed", "request_id", requestID, "skill", reqBody.Skill,
+			slog.WarnContext(ctx, "agent attempt failed", "request_id", requestID, "skill", reqBody.Skill,
 				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
 		retryBudget := piAttemptBudget(reqBody.Skill, attempt+1)
@@ -307,7 +293,7 @@ func piTransportFailure(err error) error {
 // runOnce performs one Pi request. With a relay, Pi is asked for an SSE
 // conclusion stream that is forwarded verbatim; otherwise activity uses NDJSON
 // and the plain result is JSON.
-func (client *piAgentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error, relay conclusionRelay) error {
+func (client *agentClient) runOnce(ctx context.Context, requestID, feedback string, encoded []byte, output any, activity func(piActivity) error, relay conclusionRelay) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+"/internal/v1/agent/run", bytes.NewReader(encoded))
 	if err != nil {
 		return err
