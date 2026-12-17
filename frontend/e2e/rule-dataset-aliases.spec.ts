@@ -35,13 +35,11 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
   const aliases = ['整體', '國內', '海外']
   try {
     await request('POST', scene + '/publish', { draftRevision: unit.draftRevision, expectedCurrentVersion: null, changeNote: '' })
+    // 数据范围只保留“批量选择数据集”；同一结果表的另外两个别名直接写入草稿，再在页面上逐个命名。
+    await request('PUT', scene + '/draft', { draftRevision: unit.draftRevision, config: { ...unit.config, datasets: [
+      unit.config.datasets[0], { datasetId: 'domestic', sourceId, tableId }, { datasetId: 'overseas', sourceId, tableId }] } })
     await page.goto(root + scene + '?tab=scope')
     for (const [index, alias] of aliases.entries()) {
-      if (index > 0) {
-        await page.getByRole('button', { name: '添加数据集', exact: true }).click()
-        await page.getByRole('combobox', { name: '数据源', exact: true }).nth(index).selectOption(sourceId)
-        await page.getByRole('combobox', { name: '数据集', exact: true }).nth(index).selectOption(tableId)
-      }
       await page.getByRole('textbox', { name: '数据集 ' + (index + 1) + '的别名', exact: true }).fill(alias)
     }
     await page.getByRole('button', { name: '保存', exact: true }).click()

@@ -226,9 +226,13 @@ type RuleChain struct {
 }
 
 type RuleOptimization struct {
-	OperatorChains   []RuleChain     `json:"operatorChains,omitempty"`
-	ChainNote        string          `json:"chainNote,omitempty"`
-	DraftFingerprint string          `json:"draftFingerprint,omitempty"`
+	OperatorChains   []RuleChain `json:"operatorChains,omitempty"`
+	ChainNote        string      `json:"chainNote,omitempty"`
+	DraftFingerprint string      `json:"draftFingerprint,omitempty"`
+	// SourceLogicRules / SourceStyleRules 记录生成本次润色时的草稿。润色结果一经生成即持续生效，
+	// 之后修改草稿不会让它失效，直到再次润色；校验与执行都以这份来源草稿为准。
+	SourceLogicRules []AgentRule     `json:"sourceLogicRules,omitempty"`
+	SourceStyleRules []AgentRule     `json:"sourceStyleRules,omitempty"`
 	Summary          string          `json:"summary,omitempty"`
 	LogicCards       []RuleCard      `json:"logicCards"`
 	StyleCards       []RuleCard      `json:"styleCards"`

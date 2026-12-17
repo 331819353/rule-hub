@@ -262,7 +262,20 @@ export function Card({ title, subtitle, help, children, className = '', actions,
 }
 
 /** 页头。description 显示标识等元数据，help 为页面说明，以标题旁的问号提示呈现。 */
+/**
+ * 子页面标题上报：带 breadcrumb 的 PageHead 是某个导航页的下级页面（新建、详情等），
+ * 把自身标题交给顶栏，顶栏据此显示「上级页面 › 当前页面」；离开时清除。
+ */
+export const SubPageTitle = createContext<((title?: string) => void) | undefined>(undefined)
+
 export function PageHead({ title, description, help, breadcrumb, actions, status }: { title: string; description?: string; help?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
+  const report = useContext(SubPageTitle)
+  const sub = !!breadcrumb
+  useEffect(() => {
+    if (!sub || !report) return
+    report(title)
+    return () => report(undefined)
+  }, [sub, title, report])
   return <header className="page-top">
     {breadcrumb && <nav className="breadcrumbs" aria-label="当前位置">{breadcrumb}<ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{title}</span></nav>}
     <div className="page-head">

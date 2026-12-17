@@ -799,7 +799,11 @@ datasource("订单")
 | `POST /studio/save`、`/studio/publish` | `{spec,revision,proof?,params?,refreshParents?}`。新草稿修订填 0。发布须在 30 分钟内传回同一账号、定义、输入修订、授权以及参数的成功试算编号 `proof=run.id`，只可使用一次。切换到最新上游需明确指定 `refreshParents=true` 并重新核验。 |
 | `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
 
-基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`。局部参数指定 `valueSource=local`、`parameter` 编码和默认值，统一参数使用 `valueSource=shared`、`parameter` 资产标识。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
+基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`；与同一数据集内另一同类型字段比较时填 `rightFieldId`。文本字段也可用 `gt`/`gte`/`lt`/`lte`，按字符逐位比较（适合定长编码、年月），不下推到数据库，读取后统一过滤。`in`/`notIn` 的 `value` 为同类型数组，按任一值精确匹配；`contains`/`notContains` 的 `value` 可为单个关键词或关键词数组，包含任一即“包含”，“不包含”要求全部不出现。多值运算符只接受固定值。参数只能使用统一参数：`valueSource=shared`、`parameter` 填资产标识。局部参数属于分析单元，数据集过滤提交 `valueSource=local` 会被拒绝；已有旧定义中的局部参数仍可读取。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
+
+`PATCH .../datasets/{tableId}` 就地修改业务资料，可提交 `name`、`category`、`tags`、`description` 中的任意几项，省略的项不变，不产生新修订：同一编码的全部修订一起更新，改名时下级定制数据集的取数逻辑文本同步更新。名称须为 1 至 40 个字符，且不能与其他数据集重名；加工结果的名称由加工流程决定，不能在此修改。字段、来源、对外参数和过滤条件会改变数据，通过 `POST .../datasets` 携带 `previous` 保存为新修订，除编码外均可调整。算子中的 `datasource(...)` 可填数据集编码或名称，编码优先。新建定制数据集时可同时提交 `name`、`category`、`tags`、`description`，留空的项沿用服务端建议，编码始终由服务端分配。
+
+`externalExcluded` 列出从“对外参数”中移除的字段标识，可省略。对外参数是数据集对外提供的参数清单，只作展示，不参与预览过滤：数据表默认为全部已选字段，只能移除已选字段；接口数据集固定为全部接口入参，提交非空的 `externalExcluded` 会被拒绝。管理台预览不再提交 `fieldValues` 或 `apiInputs`，只按 `filters` 追加比较条件，接口仍保留这两个字段以兼容调用方。
 
 试算按来源选择参数。数据库数据集的 `fieldValues` 可从当前集所有可读且可用的数据字段中选择，按字段标识精确匹配。接口数据集的 `apiInputs` 按 `queryInputs` 的路径传给上游，例如 `{"/region":"华东"}`。可以选择业务查询参数的叶子位置或显式配置格式的文档位置，不包含认证、分页和固定请求体。未填项沿用已有默认值。试算值不会写入定义。
 

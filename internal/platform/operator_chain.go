@@ -274,7 +274,7 @@ func (c chainCall) str(i int) string { return c.args[i].(string) }
 // input 将取数、明细条件、派生、分组与唯一聚合绑定成同一个输入，避免擅自挪动聚合后的筛选。
 func (d chainDictionary) input(calls []chainCall) (engine.MeasureInput, []chainCall, error) {
 	var in engine.MeasureInput
-	id, err := logicalID(d.Datasets, calls[0].str(0), "数据集")
+	id, err := d.datasetID(calls[0].str(0))
 	if err != nil {
 		return in, nil, err
 	}
@@ -524,4 +524,19 @@ func (s *Server) resolveChainEdit(rq *request, cfg engine.Config, review *ruleRe
 	}
 	edit.replacement = &m
 	return nil
+}
+
+// datasetID 把 datasource(...) 的参数解析为逻辑编号：先按编号与编码匹配，找不到再按展示名称匹配。
+// 名称在租户内唯一（改名时校验），同名时报错要求改用编码；编码优先，名称恰好等于某个编码时不会误指。
+func (d chainDictionary) datasetID(ref string) (string, error) {
+	id, err := logicalID(d.Datasets, ref, "数据集")
+	if err == nil || len(d.DatasetNames) == 0 {
+		return id, err
+	}
+	if byName, e := logicalID(d.DatasetNames, ref, "数据集"); e == nil {
+		return byName, nil
+	} else if strings.Contains(e.Error(), "重复") {
+		return "", e
+	}
+	return "", err
 }

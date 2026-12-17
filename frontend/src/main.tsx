@@ -9,7 +9,7 @@ import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
 import { SharedTopicAPIDocument } from './TopicAPIDocument'
 import { ActivityLogs, Users } from './WorkspaceAdmin'
-import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, TableScroll, Tabs, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmDialog, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, Status, SubPageTitle, TableScroll, Tabs, useLoad } from './ui'
 import { Brand, PLATFORM_DESCRIPTION, PLATFORM_TITLE } from './Brand'
 import './theme.css'
 import './styles.css'
@@ -60,6 +60,8 @@ function App() {
   const currentHref = useRef(href)
   // 正常导航和前进后退均建立独立的编排编辑器。首次保存只补上定位编码，不能丢失试算结果。
   const [studioVisit, setStudioVisit] = useState(0)
+  // 下级页面（带 breadcrumb 的 PageHead）上报的标题，顶栏显示为「上级页面 › 此标题」。
+  const [subTitle, setSubTitle] = useState<string>()
   const dirty = useRef(false)
   const [sessionRevision, setSessionRevision] = useState(0)
   const [actionError, setActionError] = useState<unknown>()
@@ -294,9 +296,9 @@ function App() {
     if (currentKey === 'service-catalog') return <ServiceCatalog {...center}/>
     const contracts = <Tabs active={tab} label="参数与输出契约">{link('/parameter-assets','统一参数')}{link('/parameter-assets?tab=output','输出契约')}</Tabs>
     if (currentKey === 'parameter-assets' && tab === 'output') return <ServiceCatalog {...center} output navigation={contracts}/>
-    const assetNavigation = <Tabs active={currentKey} label="数据中心">{link('/sources', '数据源管理')}{link('/datasets', '数据集目录')}</Tabs>
+    // 数据源管理与数据集目录各自独立，经侧栏进入，页内不再放互相跳转的标签页。
     if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} httpApiEnabled={session!.httpApiEnabled === true} haierIAMConfigured={session!.haierIAMConfigured === true}
-      navigation={assetNavigation} sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
+      sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
       canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={contracts} key={base} />
     if (managementPage) {
@@ -344,7 +346,9 @@ function App() {
           aria-label={compact ? '展开侧栏' : '收起侧栏'} aria-expanded={!compact} onClick={() => setCollapsed(value => !value)}>
           {compact ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}
         </Button>
-        {activePage && <span>{activePage.area}<ChevronRight size={15} aria-hidden /><strong>{activePage.label}</strong></span>}
+        {/* 顶栏只显示上级页面：导航页本身只显示页名；下级页面显示可点击的导航页 › 当前页标题。 */}
+        {activePage && <span>{subTitle ? <>{link('/' + activePage.key, activePage.label)}<ChevronRight size={15} aria-hidden /><strong>{subTitle}</strong></>
+          : <strong>{activePage.label}</strong>}</span>}
       </div>}
       <div className="topbar-actions" inert={menu || undefined}>
         <AccountMenu displayName={displayName} user={session.user} scope={scope} onLogout={requestLogout} />
@@ -357,7 +361,7 @@ function App() {
       </aside>
       <main ref={main} data-module={currentModule} tabIndex={-1} id="main-content" className="main-content" inert={menu || undefined}>
         <ErrorNotice error={actionError} />
-        {renderWorkspace()}
+        <SubPageTitle.Provider value={setSubTitle}>{renderWorkspace()}</SubPageTitle.Provider>
       </main>
     </div>
     <ConfirmDialog open={!!discardRequest} title="放弃未保存的改动？"

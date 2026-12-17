@@ -1,4 +1,4 @@
-import { ArrowRight, CheckCircle2, Database, FilePenLine, GitFork, ListFilter, Plus, Save, Table2 } from 'lucide-react'
+import { ArrowRight, CheckCircle2, Database, CloudDownload, FilePenLine, GitFork, PenLine, ListFilter, Plus, Save, Table2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { admin, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type QueryInputFormats, type Source, type SourceTable } from './api'
 import { Badge, Button, Card, ConfirmAction, ConfirmDialog, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextInput, useLoad } from './ui'
@@ -6,13 +6,16 @@ import { inputFormatHint } from './FixedQueryInputs'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import type { CenterProps } from './Centers'
 import { parseParameterInteger, type ParameterAsset } from './parameterAssetConfig'
-import { comparisonName, comparisonOptions, DatasetPreview, type TrialParameters } from './DatasetPreview'
+import { comparisonName, comparisonOptions, DatasetPreview, multiValueOperator, ValuesInput, type TrialParameters } from './DatasetPreview'
 
-type Condition = {all?: Condition[]; any?: Condition[]; fieldId?: string; operator?: string; value?: unknown; parameter?: string; valueSource?: string}
+/** rightFieldId：与同一数据集内另一同类型字段比较。 */
+type Condition = {all?: Condition[]; any?: Condition[]; fieldId?: string; operator?: string; value?: unknown; parameter?: string; valueSource?: string; rightFieldId?: string}
 type Column = {id: string; name: string; unit?: string; description?: string}
 type Spec = {
   code: string; name: string; parent: string; kind: 'base'|'filtered'|'processed'; fields: Column[]
   category?: string; description?: string; tags?: string; filter?: Condition; inputs?: Record<string,unknown>
+  /** 从对外参数中移除的字段标识；对外参数默认是全部已选字段，接口为全部入参。 */
+  externalExcluded?: string[]
 }
 type Asset = Spec & {table: SourceTable; chain: string; revision: number; created: string; parents: string[]; owner: string}
 // assist 为 DeerFlow 补齐结果：completed 已补齐，partial 有空白项，failed 报错，unavailable 未配置智能体。
@@ -53,18 +56,39 @@ function Filters({fields, assets, value, change, depth = 0}: {
       const noValue = op === 'isNull' || op === 'isNotNull'
       const choices = assets.filter(a=>a.type===field?.type && (!a.shape || a.shape==='scalar'))
       const shared = row.valueSource==='shared' ? choices.find(a=>a.parameterId===row.parameter) : undefined
+      // 与当前字段同类型的其他字段，可作为字段间比较的右侧。
+      const peers = fields.filter(f=>f.fieldId!==row.fieldId && f.type===field?.type)
+      const mode = row.rightFieldId!==undefined ? 'field' : row.valueSource||''
+      const multi = multiValueOperator(op)
       return <div className="hub-line" key={i}>
         <Select label="条件字段" value={row.fieldId} onChange={e=>replace({fieldId:e.target.value,operator:fields.find(f=>f.fieldId===e.target.value)?.type==='stringList'?'isNotNull':'eq'})}>
           {fields.map(f=><option key={f.fieldId} value={f.fieldId}>{f.alias || f.fieldId}</option>)}</Select>
-        <Select label="比较方式" value={op} onChange={e=>replace({fieldId:row.fieldId,operator:e.target.value})}>
+        {/* 切换比较方式时保留取值方式（比较字段、统一参数），只清空固定值；为空/非空不需要取值，一并清除。 */}
+        <Select label="比较方式" value={op} onChange={e=>{
+          const operator=e.target.value
+          // 多值运算符只能填固定值；单值与多值之间切换时清空取值，避免把单值误当列表。
+          if (operator==='isNull'||operator==='isNotNull'||multiValueOperator(operator)) replace({fieldId:row.fieldId,operator})
+          else replace({fieldId:row.fieldId,operator,rightFieldId:row.rightFieldId,valueSource:row.valueSource,parameter:row.parameter,
+            value:multiValueOperator(op)?undefined:row.value})
+        }}>
           {comparisonOptions(field?.type).map(([k,n])=><option key={k} value={k}>{n}</option>)}</Select>
         {!noValue && <>
-          <Select label="取值方式" value={row.valueSource||''} onChange={e=>replace({fieldId:row.fieldId,operator:op,valueSource:e.target.value||undefined})}>
-            <option value="">固定值</option><option value="local">局部参数</option><option value="shared">统一参数</option></Select>
-          {row.valueSource==='local' && <TextInput label="参数编码" value={row.parameter || ''} onChange={e=>replace({...row,parameter:e.target.value})}/>}
+          {/* 取值方式：固定值、同一数据集内的同类型字段（rightFieldId）或统一参数。
+              数据集没有局部参数定义（局部参数属于分析单元），不提供局部参数。 */}
+          <Select label="取值方式" value={mode} onChange={e=>{
+            const next=e.target.value
+            if (next==='field') replace({fieldId:row.fieldId,operator:op,rightFieldId:peers[0]?.fieldId??''})
+            else replace({fieldId:row.fieldId,operator:op,valueSource:next||undefined})
+          }}>
+            <option value="">固定值</option>{!multi && <><option value="field">字段</option><option value="shared">统一参数</option></>}</Select>
+          {mode==='field' && <Select label="比较字段" value={row.rightFieldId||''} onChange={e=>replace({fieldId:row.fieldId,operator:op,rightFieldId:e.target.value})}>
+            <option value="">{peers.length?'请选择':'暂无同类型字段'}</option>{peers.map(f=><option key={f.fieldId} value={f.fieldId}>{f.alias || f.fieldId}</option>)}</Select>}
           {row.valueSource==='shared' && <Select label="统一参数" value={row.parameter || ''} onChange={e=>replace({...row,parameter:e.target.value,value:undefined})}>
             <option value="">{choices.length?'请选择':'暂无同类型参数'}</option>{choices.map(a=><option key={a.parameterId} value={a.parameterId}>{a.name} · {a.code}</option>)}</Select>}
-          {shared?.default != null ? <span>默认值 {String(shared.default)}</span> : field?.type==='boolean' ?
+          {mode==='field' ? null : multi && !row.valueSource ?
+            <ValuesInput label="条件值" values={Array.isArray(row.value)?row.value.map(String):[]}
+              change={next=>replace({...row,value:next.length?next.map(v=>literal(v,field?.type)):undefined})}/> :
+            shared?.default != null ? <span>默认值 {String(shared.default)}</span> : field?.type==='boolean' ?
             <Select label="布尔值" value={String(row.value??'')} onChange={e=>replace({...row,value:literal(e.target.value,'boolean')})}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></Select> :
             <TextInput label={row.valueSource?'默认值':'条件值'} type={field?.type==='date'?'date':'text'} value={String(row.value??'')} onChange={e=>replace({...row,value:literal(e.target.value,field?.type)})}/>}
         </>}
@@ -87,8 +111,8 @@ function defaultInputText(value: unknown) {
 
 /** 仅发送允许编辑的配置，排除当前资产的权限、血缘和执行快照。 */
 function assetSpec(a: Asset): Spec {
-  const {code,name,kind,parent,fields,description,category,tags,filter,inputs}=a
-  return {code,name,kind,parent,fields,description,category,tags,filter,inputs}
+  const {code,name,kind,parent,fields,description,category,tags,filter,inputs,externalExcluded}=a
+  return {code,name,kind,parent,fields,description,category,tags,filter,inputs,externalExcluded}
 }
 
 /** 展开当前条件树，区分临时可填的参数和保存时必须具备的默认值。 */
@@ -112,18 +136,49 @@ function filterInputs(filter: Condition | undefined, fields: Field[], assets: Pa
 }
 
 /** 直取的业务定义由 DeerFlow 预先补齐，人工核对、修改或补全空白项后再保存；编码固定不可改。只读模式用于详情页和定制。 */
-function BusinessDefinition({spec,revision,patch,assist}: {spec:Spec; revision?:boolean; patch?:(change:Partial<Spec>)=>void; assist?:Assist}) {
+type Profile = Pick<Spec,'name'|'category'|'tags'|'description'>
+
+/**
+ * 业务定义卡片。表单模式（patch）下全部可编辑；详情模式默认只读，提供 save 时卡片右上角有“编辑”，
+ * 点开后名称、分类、标签、说明都可就地修改，保存只提交改动项，所有修订同步更新、不产生新修订。
+ * 编码是稳定标识，任何模式下都不可改。
+ */
+function BusinessDefinition({spec,revision,patch,assist,save}: {spec:Spec; revision?:boolean; patch?:(change:Partial<Spec>)=>void; assist?:Assist; save?:(changes:Partial<Profile>)=>Promise<void>}) {
+  const [draft,setDraft] = useState<Profile>()
+  const [saving,setSaving] = useState(false)
+  const [saveError,setSaveError] = useState<unknown>()
+  const editing = draft!==undefined
+  const values: Profile = draft || spec
+  /** 表单模式写回草稿；详情编辑模式只改本卡片的临时值。 */
+  const change = (c: Partial<Profile>) => patch ? patch(c) : setDraft(d=>d && {...d,...c})
+  const keys = ['name','category','tags','description'] as const
+  const changed = draft ? Object.fromEntries(keys.filter(k=>(draft[k]||'').trim()!==(spec[k]||'')).map(k=>[k,(draft[k]||'').trim()])) as Partial<Profile> : {}
+  /** 只提交有变化的项；失败时保留输入并展示原因。 */
+  async function submit() {
+    if (!save || !draft) return
+    setSaving(true); setSaveError(undefined)
+    try { await save(changed); setDraft(undefined) }
+    catch (e) { setSaveError(e) }
+    finally { setSaving(false) }
+  }
   const badge = assist && !revision && (assist.status==='completed'
     ? <Badge tone="primary">DeerFlow 已补齐 · 待确认</Badge>
     : <Badge tone="warning">{assist.status==='partial'?'部分补齐 · 待人工补全':'待人工补全'}</Badge>)
-  return <Card icon={FilePenLine} title="业务定义" actions={patch && badge}>
+  const actions = patch ? badge : save && (editing
+    ? <><Button onClick={()=>{setDraft(undefined);setSaveError(undefined)}}>取消</Button>
+        <Button primary busy={saving} disabled={!Object.keys(changed).length || !values.name.trim()} onClick={submit}><Save size={16} aria-hidden/>保存</Button></>
+    : <Button onClick={()=>setDraft({name:spec.name,category:spec.category||'',tags:spec.tags||'',description:spec.description||''})}><PenLine size={16} aria-hidden/>编辑</Button>)
+  return <Card icon={FilePenLine} title="业务定义" actions={actions}
+    help={save ? '名称、分类、标签和说明可随时修改，所有修订同步更新，不生成新修订；编码不可修改。' : undefined}>
     {assist?.message && !revision && <Guidance tone={assist.status==='partial'?'info':'warning'}>{assist.message}</Guidance>}
-    {patch ? <div className="hub-grid">
-      <TextInput label="数据集名称" required maxLength={40} value={spec.name} onChange={e=>patch({name:e.target.value})}/>
+    {saveError!==undefined && <ErrorNotice error={saveError}/>}
+    {patch || editing ? <div className="hub-grid">
+      <TextInput label="数据集名称" required maxLength={40} value={values.name} disabled={!patch && spec.kind==='processed'}
+        hint={!patch && spec.kind==='processed' ? '加工结果的名称在加工流程中修改' : undefined} onChange={e=>change({name:e.target.value})}/>
       <TextInput label="数据集编码" disabled value={spec.code}/>
-      <TextInput label="分类" value={spec.category||''} onChange={e=>patch({category:e.target.value})}/>
-      <TextInput label="标签" value={spec.tags||''} onChange={e=>patch({tags:e.target.value})}/>
-      <TextInput label="业务说明" value={spec.description||''} onChange={e=>patch({description:e.target.value})}/>
+      <TextInput label="分类" value={values.category||''} onChange={e=>change({category:e.target.value})}/>
+      <TextInput label="标签" value={values.tags||''} onChange={e=>change({tags:e.target.value})}/>
+      <TextInput label="业务说明" value={values.description||''} onChange={e=>change({description:e.target.value})}/>
     </div> : <dl className="dataset-definition">
       <div><dt>数据集名称</dt><dd>{spec.name}</dd></div>
       <div><dt>数据集编码</dt><dd><code>{spec.code}</code></dd></div>
@@ -152,13 +207,15 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
   const [excluded,setExcluded] = useState(()=>new Set(editingSameParent
     ? draft.fields.filter(f=>!old?.fields.some(c=>c.id===f.id)).map(f=>f.id) : []))
   const [search,setSearch] = useState('')
-  const [confirmed,setConfirmed] = useState(false)
   const [saving,setSaving] = useState(false)
   const [error,setError] = useState<unknown>()
   const byId = new Map((current.fields||[]).map(f=>[f.fieldId,f]))
   const fields = draft.fields.flatMap(col=>byId.get(col.id) || [])
   const columns = new Map(form.fields.map(f=>[f.id,f]))
-  const spec = {...form,fields:form.fields.filter(c=>!excluded.has(c.id))}
+  const kept = form.fields.filter(c=>!excluded.has(c.id))
+  // 只保留仍在所选字段中的对外参数移除项，取消保留的字段不再记作移除。
+  const externalExcluded = (form.externalExcluded||[]).filter(id=>kept.some(c=>c.id===id))
+  const spec = {...form,fields:kept,externalExcluded:externalExcluded.length?externalExcluded:undefined}
   const output = spec.fields.flatMap(c=>{
     const field = byId.get(c.id)
     return field ? [{...field,alias:c.name.trim() || field.alias}] : []
@@ -169,31 +226,30 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
   const {parameters,needsDefault} = filterInputs(spec.filter,fields,assets.data||[],parent?.previewParameters)
   const visible = fields.filter(f=>[f.alias,f.columnName,f.fieldId,columns.get(f.fieldId)?.name].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
 
-  /** 只要修改字段内容或范围，就须重新确认。变更试算值不影响已确认的字段。 */
+  /** 修改字段内容或范围后标记为未保存，保存时直接提交当前所选字段。 */
   function patch(changes: Partial<Spec>) {
     setForm(prev=>({...prev,...changes}))
-    if (changes.fields) setConfirmed(false)
     setError(undefined)
     setDirty(true)
   }
   /** 保留完整草稿及字段顺序，只在预览和保存时排除未选列。 */
   function select(next: Set<string>) {
     setExcluded(next)
-    setConfirmed(false)
     setError(undefined)
     setDirty(true)
   }
-  /** 直取新建时发送人工确认后的完整业务定义；定制新建只发送上游、字段和条件，由服务端继承上游资料并分配编码。 */
+  /** 直取新建时发送人工确认后的完整业务定义；定制新建发送上游、字段、条件和可编辑的业务资料，编码由服务端分配。 */
   async function save() {
     setBusy(true)
     setSaving(true)
     setError(undefined)
     try {
-      const {kind,parent,fields,inputs,filter} = spec
-      const definition = old || !filtered ? spec : {kind,parent,fields,inputs,filter}
+      const {kind,parent,fields,inputs,filter,externalExcluded,name,category,tags,description} = spec
+      const definition = old || !filtered ? spec : {kind,parent,fields,inputs,filter,externalExcluded,name,category,tags,description}
       const a = await admin<Asset>(base+'/datasets',{method:'POST',csrf,body:{spec:definition,previous:old?.table.tableId}})
       setDirty(false)
-      navigate(root+'/datasets?id='+a.table.tableId+'&saved=1',{force:true})
+      // 创建或修订成功后回到数据集清单，由清单顶部提示保存结果并提供详情入口。
+      navigate(root+'/datasets?saved='+encodeURIComponent(a.table.tableId),{force:true})
     } catch(e) {
       setError(e)
     } finally {
@@ -203,7 +259,7 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
   }
 
   return <>
-    <BusinessDefinition spec={spec} revision={!!old} patch={filtered && !old ? undefined : patch} assist={assist}/>
+    <BusinessDefinition spec={spec} revision={!!old} patch={patch} assist={assist}/>
     <Card className="dataset-columns" icon={Table2} title="业务字段"
       subtitle={'数据字段已选 '+spec.fields.length+' / '+fields.length} help="请核对名称、单位和说明，单位不适用时可留空。" actions={<>
       <SearchInput label="搜索字段" value={search} onChange={e=>setSearch(e.target.value)} placeholder="字段或别名"/>
@@ -232,10 +288,9 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
       </tbody></table></TableScroll> : <Empty kind="filter">没有匹配的字段。</Empty>}
       {invalidNames && <Guidance tone="warning">业务名称须非空且不重复，最长 80 个字符，不能使用 __rowKey。</Guidance>}
       {output.length!==spec.fields.length && <Guidance tone="warning">上游字段已变更，请重新选择需要保留的字段。</Guidance>}
-      <label className="check dataset-confirm"><input type="checkbox" disabled={!spec.fields.length||invalidNames} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
-        我已确认所选字段的业务名称、单位和说明</label>
     </Card>
     <DatasetPreview base={base} csrf={csrf} body={{spec}} fields={output} parameters={parameters} disabled={missing} queryInputs={paths} queryInputFormats={queryInputFormats}
+      external={spec.externalExcluded} onExternalChange={paths ? undefined : next=>patch({externalExcluded:next})}
       parameterFields={!filtered && !!paths?.length && <details>
         <summary>接口默认值（可选，随数据集保存）</summary>
         <div className="hub-grid">{paths.map(p=><TextInput label={'默认值 '+p} key={p} value={defaultInputText(spec.inputs?.[p])} hint={inputFormatHint(queryInputFormats?.[p])}
@@ -248,9 +303,9 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
       </>}/>
     <ErrorNotice error={error}/>
     <div className="actions dataset-submit">{link(root+'/datasets','取消')}
-      <Button busy={saving} primary disabled={missing || needsDefault || !spec.name.trim() || !confirmed} onClick={save}
+      <Button busy={saving} primary disabled={missing || needsDefault || !spec.name.trim()} onClick={save}
         tooltip={!spec.name.trim() ? '请填写数据集名称' : undefined}>
-        <Save size={16} aria-hidden />{old?'保存新修订':'创建数据集'}</Button>
+        <Save size={16} aria-hidden />{old?'保存修改':'创建数据集'}</Button>
     </div>
   </>
 }
@@ -288,7 +343,10 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   const current = filtered ? parent?.asset.table : loaded || target
   const existing = !filtered && current?.tableId ? direct.get(current.tableId) : undefined
   const id = existing ? undefined : current?.tableId
-  const draft = useLoad(signal=>id ? admin<Draft>(base+'/datasets/draft?parent='+encodeURIComponent(id),{signal}) : Promise.resolve(undefined),base+'/'+id)
+  // 编辑已保存的数据集且上游未变：沿用已保存的业务资料，只取上游字段清单，不再请 DeerFlow 补齐；
+  // 新建或改选了上游才需要补齐。
+  const keepSaved = !!old && old.parent===id
+  const draft = useLoad(signal=>id ? admin<Draft>(base+'/datasets/draft?parent='+encodeURIComponent(id)+(keepSaved?'&assist=0':''),{signal}) : Promise.resolve(undefined),base+'/'+id+keepSaved)
   useEffect(()=>()=>setDirty(false),[setDirty])
 
   /** 浏览上游不改动业务定义。只有切换会丢失编辑内容时才请求确认，取消后保留原表单。 */
@@ -324,8 +382,8 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   }
   if (query.has('edit')&&!old) return <Empty>数据集已不可用。</Empty>
   return <>
-    <PageHead title={old?'创建新修订':'新建数据集'} breadcrumb={link(root+'/datasets','数据集目录')}
-      help={old?'核对来源和业务字段，保存为新修订。':'直取：选择来源对象后自动补齐业务定义和字段说明，人工确认后生成，每个来源对象只能生成一份。定制：基于已有数据集，额外追加数据过滤条件。'}/>
+    <PageHead title={old?'编辑数据集':'新建数据集'} breadcrumb={link(root+'/datasets','数据集目录')}
+      help={old?'可修改名称、业务字段和过滤条件，保存后生成新修订，旧修订保留可查。':'直取：选择来源对象后自动补齐业务定义和字段说明，人工确认后生成，每个来源对象只能生成一份。定制：基于已有数据集，额外追加数据过滤条件。'}/>
     <fieldset disabled={busy} className="hub-stack hub-fieldset">
       <Card icon={Database} title="获取方式">
         <div className="hub-stack"><div className="hub-grid dataset-methods">
@@ -342,8 +400,11 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
             {[...sharedNames].map(([key,name])=><option key={key} value={key}>{name} · 已授权</option>)}</Select>
             <Select label="物理表、视图或接口" disabled={!source||loading||inventory.loading||!choices.length} value={picked || (current ? relation(current):'')} onChange={e=>reset({relation:e.target.value})}>
               <option value="">选择来源对象</option>{choices.map(t=><option value={relation(t)} key={relation(t)}>{t.name || t.table} {t.tableId&&direct.has(t.tableId)?'· 已生成':t.tableId||loaded&&relation(loaded)===relation(t)?'':'· 待加载字段'}</option>)}</Select>
-            {ownSource && target && !current?.tableId && <Button onClick={sync}>加载字段</Button>}
+            {/* 未登记的表必须先加载字段才能继续：用主按钮加图标突出，并在下方说明下一步。 */}
+            {ownSource && target && !current?.tableId && <Button primary busy={busy} onClick={sync}><CloudDownload size={16} aria-hidden/>加载字段</Button>}
           </div>
+          {ownSource && target && !current?.tableId && !busy && <Guidance className="dataset-load-hint">
+            「{target.name || target.table}」尚未加载字段。点击右侧「加载字段」读取表结构，之后会自动补齐业务名称和说明。</Guidance>}
           {(loading || inventory.loading) && <Loading label="正在读取可选来源"/>}
           <ErrorNotice error={sources.error||tables.error||inventory.error} retry={sources.error?sources.reload:tables.error?tables.reload:inventory.reload}/>
           {!loading && !inventory.loading && !sources.error && !tables.error && !inventory.error &&
@@ -371,7 +432,9 @@ function savedCondition(c:Condition, fields:Field[]):string {
   const group = c.any || c.all
   if (group) return '（'+group.map(child=>savedCondition(child,fields)).join(c.any?' 或 ':' 且 ')+'）'
   const field = fields.find(f=>f.fieldId===c.fieldId)
-  const value = c.parameter ? (c.valueSource==='shared'?'统一参数':'参数 '+c.parameter)+(c.value==null?'':'（默认 '+String(c.value)+'）') : String(c.value??'')
+  const right = c.rightFieldId ? fields.find(f=>f.fieldId===c.rightFieldId) : undefined
+  const value = Array.isArray(c.value) ? c.value.map(String).join('、') : c.rightFieldId ? '字段 '+(right?.alias || c.rightFieldId)
+    : c.parameter ? (c.valueSource==='shared'?'统一参数':'参数 '+c.parameter)+(c.value==null?'':'（默认 '+String(c.value)+'）') : String(c.value??'')
   return [field?.alias || c.fieldId,comparisonName(c.operator||'eq'),value].filter(Boolean).join(' ')
 }
 
@@ -399,16 +462,17 @@ export function DatasetCatalog(props: CenterProps) {
     const id=a.table.tableId
     const parent = entries.find(e=>e.asset.table.tableId===a.parent)?.asset
     const method = methods[a.kind]
+    // 可编辑：有写权限、是负责人或管理员、为最新修订；加工结果在加工流程中修改。
+    const editable = write&&current.editable&&latest(a)&&a.kind!=='processed'
     return <>
       <PageHead title={a.name} breadcrumb={link(href,'数据集目录')} status={<Badge tone={current.available?'success':'warning'}>{kinds[a.kind]} · v{a.revision}</Badge>}
         description={a.code+' · '+formatTime(a.created)} actions={<>
           {write&&current.available&&link(href+'?parent='+id,'基于此集定制')}
-          {write&&current.editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+id,'创建新修订')}
+          {editable&&link(href+'?edit='+id,'编辑')}
           {permitted(capabilities,'content.transfer')&&<OwnerTransfer base={base} csrf={csrf} kind="datasets" code={id} ownerId={a.owner} onTransfer={result.reload}/>}
           {current.editable&& <ConfirmAction danger title="删除该修订？" description="有下游引用时无法删除。上游来源不受影响。" confirmLabel="确认删除" pendingLabel="删除中" action={async()=>{await admin(path+'/'+id,{method:'DELETE',csrf});navigate(href)}}>删除</ConfirmAction>}
         </>}/>
-      {query.has('saved')&&<Success>数据集已保存。</Success>}
-      {!current.available&&<Guidance tone="warning">上游结构、状态或授权已变更。请核对后创建新修订。</Guidance>}
+      {!current.available&&<Guidance tone="warning">上游结构、状态或授权已变更。请点“编辑”核对后保存。</Guidance>}
       <Card icon={GitFork} title="获取方式" subtitle={method+' · '+current.sourceName}>
         <div className="hub-stack"><div className="actions lineage">{a.parents.map((p,i)=>{
           const name=current.parentNames[i]||p
@@ -428,33 +492,40 @@ export function DatasetCatalog(props: CenterProps) {
             })}</div>
         </div>
       </Card>
-      <BusinessDefinition spec={a}/>
-      <Card icon={Table2} title="业务字段" subtitle={'数据字段 · '+a.fields.length}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
+      <BusinessDefinition spec={a} save={write&&current.editable&&latest(a) ? async changes=>{
+        await admin(path+'/'+id,{method:'PATCH',csrf,body:changes}); result.reload()
+      } : undefined}/>
+      <Card icon={Table2} title="业务字段" subtitle={'数据字段 · '+a.fields.length}
+        help={editable ? '字段、单位、说明、对外参数和过滤条件会影响数据，点“编辑”修改后保存为新修订。' : undefined}
+        actions={editable && link(href+'?edit='+id,'编辑')}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
         {a.fields.map((f,i)=><tr key={f.id}><td>{f.name}</td><td>{f.id}</td><td>{a.table.fields?.[i]?.type}</td><td>{f.unit||'—'}</td><td>{f.description||'—'}</td></tr>)}
       </tbody></table></TableScroll></Card>
-      <DatasetPreview key={id} base={base} csrf={csrf} body={{id}} fields={a.table.fields||[]} parameters={current.previewParameters}
+      <DatasetPreview key={id} base={base} csrf={csrf} body={{id}} fields={a.table.fields||[]} parameters={current.previewParameters} external={a.externalExcluded}
         queryInputs={isAPITable(a.table)?current.queryInputs||[]:undefined} queryInputFormats={current.queryInputFormats}
         unavailable={!current.available}
         parameterFields={a.inputs && <div className="hub-grid">
-          {Object.entries(a.inputs).map(([path,value])=><TextInput key={path} readOnly label={'已保存的接口入参 '+path} value={defaultInputText(value)} hint={inputFormatHint(current.queryInputFormats?.[path])}/>)}
+          {Object.entries(a.inputs).map(([path,value])=><TextInput key={path} readOnly label={'默认值 '+path} value={defaultInputText(value)} hint={inputFormatHint(current.queryInputFormats?.[path])}/>)}
         </div>}
         savedFilter={a.filter && <Guidance>已保存的过滤条件　{savedCondition(a.filter,parent?.table.fields||[])}</Guidance>}/>
     </>
   }
   // 接口详情按物理结果限定目录，保留已有多份业务定义的选择权。
   const upstream=query.get('upstream')
+  // 保存成功后跳回清单时带上新修订标识，用于顶部的保存提示。
+  const saved=entries.find(e=>e.asset.table.tableId===query.get('saved'))
   const rows=entries.filter(({asset:a,sourceName})=>(!upstream || a.parent===upstream)&&(history||latest(a))&&(!kind||a.kind===kind)&&[a.name,a.code,a.category,a.tags,a.description,sourceName].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   return <>
-    <PageHead title="数据集目录" help="直取：从数据源获取，自动补齐信息并人工确认后生成，每个来源对象一份。定制：基于已有数据集追加数据过滤。加工结果由流程发布。" actions={<>{link(root+'/flows','加工流程')}{write&&<Button primary onClick={()=>navigate(href+'?new=base')}><Plus size={16} aria-hidden />新建数据集</Button>}</>}/>
+    <PageHead title="数据集目录" help="直取：从数据源获取，自动补齐信息并人工确认后生成，每个来源对象一份。定制：基于已有数据集追加数据过滤。加工结果由流程发布。" actions={<>{write&&<Button primary onClick={()=>navigate(href+'?new=base')}><Plus size={16} aria-hidden />新建数据集</Button>}</>}/>
+    {saved && <Success>数据集「{saved.asset.name}」已保存。{link(href+'?id='+saved.asset.table.tableId,'查看详情')}</Success>}
     <Card icon={Table2} title={'数据集 · '+rows.length} actions={<>
       {upstream && link(href,'查看全部数据集')}
       <SearchInput label="搜索数据集" placeholder="名称、编码、来源或标签" value={search} onChange={e=>setSearch(e.target.value)}/>
       <Select label="类型" value={kind} onChange={e=>setKind(e.target.value)}><option value="">全部类型</option>{Object.entries(kinds).map(([k,v])=><option value={k} key={k}>{v}</option>)}</Select>
       <label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/> 历史修订</label></>}>
-      {rows.length?<TableScroll label="数据集"><table><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available})=><tr key={a.table.tableId}>
+      {rows.length?<TableScroll label="数据集"><table><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available,editable})=><tr key={a.table.tableId}>
         <td>{link(href+'?id='+a.table.tableId,a.name)}<small className="subline">{[a.code,a.category,a.tags].filter(Boolean).join(' · ')}</small></td>
         <td>{sourceName}<small className="subline">{parentNames.join('、')}</small></td><td><Badge tone={available?'primary':'warning'}>{available?kinds[a.kind]:'上游不可用'}</Badge></td>
-        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{available&&write&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>
+        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{write&&editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+a.table.tableId,'编辑')}{available&&write&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>
       </tr>)}</tbody></table></TableScroll>:<Empty kind={entries.length?'filter':'empty'}>{entries.length?'没有匹配的数据集。':write?'还没有数据集。点击「新建数据集」选择已授权的来源，核对字段后即可创建。':'当前没有可用的数据集，请联系数据负责人核对授权。'}</Empty>}
     </Card>
   </>

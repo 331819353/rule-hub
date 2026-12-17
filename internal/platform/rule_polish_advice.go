@@ -23,8 +23,10 @@ func dropStaleRuleOptimization(kind string, raw json.RawMessage) json.RawMessage
 		return raw
 	}
 	cfg, err := engine.DecodeConfig(raw)
-	if err != nil || cfg.RuleOptimization == nil ||
-		currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
+	if err != nil || cfg.RuleOptimization == nil {
+		return raw
+	}
+	if _, ok := standingPolish(cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()); ok {
 		return raw
 	}
 	var fields map[string]json.RawMessage
@@ -131,11 +133,30 @@ func adoptedRuleOptimization(input ruleAgentInput) *engine.RuleOptimization {
 		drafts := draftRuleOptimization(input.Drafts)
 		return &drafts
 	}
-	if input.Optimization == nil || input.Optimization.DraftFingerprint != input.Drafts.fingerprint() {
-		return input.Optimization
+	if input.Optimization == nil {
+		return nil
 	}
-	executed := executedRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)
-	return &executed
+	if executed, ok := standingPolish(input.Optimization, input.Drafts.Logic, input.Drafts.Style, nil); ok {
+		return &executed
+	}
+	return input.Optimization
+}
+
+// standingPolish 判断润色结果是否仍然生效，并返回要执行的规则。
+// 润色一经生成即持续生效，直到再次润色：先按当前草稿校验（未改过草稿的情况，也兼容没有记录来源草稿的旧结果）；
+// 草稿改过后，按润色时记录的来源草稿校验，仍执行这份润色。两者都不通过（结构损坏、数据集已移除）才回退到草稿。
+func standingPolish(opt *engine.RuleOptimization, logic, style []engine.AgentRule, datasets []string) (engine.RuleOptimization, bool) {
+	if opt == nil {
+		return engine.RuleOptimization{}, false
+	}
+	if currentRuleOptimization(*opt, logic, style, datasets) {
+		return executedRuleOptimization(*opt, logic, style), true
+	}
+	if len(opt.SourceLogicRules)+len(opt.SourceStyleRules) > 0 &&
+		currentRuleOptimization(*opt, opt.SourceLogicRules, opt.SourceStyleRules, datasets) {
+		return executedRuleOptimization(*opt, opt.SourceLogicRules, opt.SourceStyleRules), true
+	}
+	return engine.RuleOptimization{}, false
 }
 
 // requireEnabledRule checks that the configuration carries at least one enabled
@@ -162,7 +183,7 @@ func requireNoRuleConflicts(raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if cfg.RuleOptimization == nil || !currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
+	if _, ok := standingPolish(cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()); !ok {
 		return nil
 	}
 	if active := cfg.RuleOptimization.ActiveConflicts(); len(active) > 0 {

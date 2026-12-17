@@ -722,3 +722,15 @@ tbody th.management-description {
   .management-list-table .source-fields-table tr > :first-child { text-align: start; }
   .management-list-table .source-fields-table tr > :not(:first-child) { text-align: center; }
 }
+
+/* 分析单元中的参数管理弹窗：列表较宽，内容超出时在弹窗内滚动；筛选框与新增按钮同行等高。 */
+.dialog.parameter-manager-dialog { --dialog-width: 1080px; }
+.parameter-manager-dialog .dialog-body { max-block-size: min(70vh, 720px); overflow: auto; }
+.parameter-manager-toolbar { justify-content: space-between; align-items: center; }
+.parameter-manager-toolbar .search-input { flex: 1 1 18rem; max-inline-size: 28rem; }
+
+/* 润色成果的解析步骤：算子名称加粗在前，参数随后，逐步编号便于对照算子链。 */
+.rule-product-steps { margin: var(--space-2) 0; padding-inline-start: 1.4em; display: grid; gap: 4px; }
+.rule-product-steps li { line-height: 1.6; }
+.rule-product-op { font-weight: 600; margin-inline-end: var(--space-2); }
+.rule-product-scope { display: inline-block; margin-inline-end: var(--space-2); padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--secondary); font-size: var(--font-caption); }

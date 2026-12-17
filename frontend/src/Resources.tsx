@@ -10,6 +10,7 @@ import { StructuredRules } from './StructuredRules'
 import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
 import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
+import { ParameterManagerDialog } from './ParameterAssets'
 import { EffectPreviewLayout } from './EffectPreviewLayout'
 import { TopicEffectPreview } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
@@ -84,12 +85,6 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
   const newButton = () => <Button primary onClick={() => navigate(href + '/new')}>
     <FilePlus2 size={17} aria-hidden="true" />新建{ruleConfiguration ? '规则配置' : metadata.label}
   </Button>
-  const nextModule: Record<ResourceType, [string, string]> = {
-    scenes: ['/rule-configurations', '配置单元规则'],
-    'rule-configurations': ['/topics', '编排分析主题'],
-    topics: ['/api-keys', '管理 API Key'],
-    'conclusion-services': ['/api-keys', '管理 API Key'],
-  }
 
   async function duplicateRow(item: Resource) {
     if (duplicatingCode) return
@@ -120,7 +115,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
       actions={(canStartRuleConfiguration || canCreate) && newButton()} />
     <div className="card-stack">
       <section className="management-overview" aria-label="发布状态">
-        <div className="inline-heading"><h2>发布状态</h2><div className="management-link-actions">{link(root + nextModule[type][0], nextModule[type][1])}</div></div>
+        <h2>发布状态</h2>
         {result.loading ? <Loading shape="metrics"/> : <ManagementMetrics label="发布状态" metrics={[
           { label: (ruleConfiguration ? '规则配置' : metadata.label) + '总数', value: result.data?.length, icon: ItemIcon, tint: 'blue' },
           { label: '已发布', value: result.data?.filter(item => item.currentVersion).length, icon: Rocket, tint: 'mint' },
@@ -635,7 +630,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     }
   }
 
-  async function persistDraft(stored: JsonObject, signal?: AbortSignal): Promise<Resource> {
+  /** 保存草稿。polishAfter 表示新建后跳转到正式地址时继续执行“生成润色”。 */
+  async function persistDraft(stored: JsonObject, signal?: AbortSignal, polishAfter = false): Promise<Resource> {
     const trimmedCode = code.trim()
     const body = exists
       ? { draftRevision: saved.draftRevision, config: stored }
@@ -648,7 +644,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     updateResource(complete)
     if (!exists) {
       const nextPath = resourceHref(root, type, complete.code, ruleConfiguration)
-      carryPreview(nextPath, previewSettings)
+      carryPreview(nextPath, polishAfter ? { ...previewSettings, polish: true } : previewSettings)
       navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
     } else setFeedback(isScene && !ruleConfiguration ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
     return complete
@@ -664,6 +660,28 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
     try {
       setConfig(stored)
       return await persistDraft(stored, controller.signal)
+    } catch (problem) {
+      await handleFailure(problem)
+      throw problem
+    } finally {
+      saving.current = undefined
+      setBusy('')
+    }
+  }
+
+  /**
+   * 点“生成润色”前自动保存当前表单（含分析单元绑定），不需要另点保存。
+   * 已有配置返回保存后的资源，按新修订继续润色；新建配置会跳转到正式地址并在那里自动继续，返回 undefined。
+   */
+  async function saveForPolish(stored: JsonObject): Promise<Resource | undefined> {
+    if (busy || !canEdit) throw new Error('当前无法保存规则草稿。')
+    begin('save')
+    const controller = new AbortController()
+    saving.current = controller
+    try {
+      const edited = withSceneRules(saved.config, stored)
+      const result = await persistDraft(edited, controller.signal, true)
+      return exists ? result : undefined
     } catch (problem) {
       await handleFailure(problem)
       throw problem
@@ -844,7 +862,8 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
   useEffect(() => () => saving.current?.abort(), [])
   const savingState = busy === 'save' || busy === 'save-polish' ? busy : undefined
   const shared = { config, change: setConfig, readOnly: !canEdit || !!busy }
-  const catalogHref = link(root + '/parameter-assets', '参数管理')
+  // 参数管理在弹窗中完成，新增或修改后刷新本页可选参数。
+  const parameterManager = <ParameterManagerDialog base={base} csrf={csrf} canManage={permitted(capabilities, 'parameter.manage')} onChange={parameterAssets.reload} />
   const label = ruleConfiguration ? '规则配置' : resources[type].label
   const displayName = (ruleConfiguration ? textValue(config.ruleName) : '') || textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
   const description = exists ? (isService || ruleConfiguration ? code : undefined)
@@ -859,7 +878,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <StructuredRules {...shared} tables={tables.data} />
     </div>
     {selectedTab === 'parameters' && <SceneParameters {...shared} base={base} tableResult={tables}
-      assets={parameterAssets} catalogHref={catalogHref} />}
+      assets={parameterAssets} manager={parameterManager} />}
   </>
   const draftSummary = <Card icon={GitBranch} title="草稿与发布">
     <InfoPairs rows={[
@@ -1021,9 +1040,11 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <RuleConfigurationFlow {...shared} base={base} config={ruleConfig} savedConfig={saved.config} tables={tables.data}
         assets={parameterAssets} boundUnitVersion={analysisUnitVersion} useUnitDraft={useUnitDraft} saveBridge={ruleSaveBridge}
         persistPolish={ruleConfiguration ? persistPolish : undefined}
+        saveForPolish={ruleConfiguration ? saveForPolish : undefined} autoPolish={initialPreview?.polish}
+        canPolish={canEdit && canPreview && (!!analysisUnitVersion || useUnitDraft)}
         path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision && unitBindingSaved && (!!analysisUnitVersion || useUnitDraft)}
         previewUnavailable={!analysisUnitVersion && !useUnitDraft ? '绑定已发布的分析单元版本后可预览。'
-          : !saved.draftRevision || !unitBindingSaved ? '保存草稿后可润色规则并查看效果预览。' : undefined}
+          : !saved.draftRevision || !unitBindingSaved ? '点击「生成润色」会先保存草稿再润色；保存后可查看效果预览。' : undefined}
         openDataScope={canEdit && boundUnitCode ? () => navigate(resourceHref(root, 'scenes', boundUnitCode) + '?tab=scope') : undefined}
         actions={inlineRules ? <>{editorStatus}{editorActions}</> : undefined} /></> : null}
     {isScene && !ruleConfiguration && (canPreview

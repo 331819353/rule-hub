@@ -156,12 +156,14 @@ type chainDictionary struct {
 	Parameters map[string]chainParameter `json:"parameters,omitempty"`
 	APIInputs  map[string][]string       `json:"apiInputs,omitempty"`
 	formal     bool
-	Datasets   map[string]string       `json:"datasets"`
-	Fields     map[string][]chainField `json:"fields"`
-	Months     map[string][]string     `json:"apiMonthInputs,omitempty"`
-	Library    []operatorEntry         `json:"operators"`
-	catalog    operatorCatalog
-	types      map[string]map[string]string
+	Datasets   map[string]string `json:"datasets"`
+	// DatasetNames 为逻辑编号到展示名称的映射，datasource(...) 可用编码或名称引用数据集。
+	DatasetNames map[string]string       `json:"datasetNames,omitempty"`
+	Fields       map[string][]chainField `json:"fields"`
+	Months       map[string][]string     `json:"apiMonthInputs,omitempty"`
+	Library      []operatorEntry         `json:"operators"`
+	catalog      operatorCatalog
+	types        map[string]map[string]string
 }
 
 // executionProfile 描述步骤对输入顺序和状态的要求。只用于选型和解释，不能覆盖封存算子的真实执行逻辑。

@@ -5,7 +5,6 @@ import { DesignMarkdown } from './DesignMarkdown'
 import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
-import { SceneLocalParameters } from './SceneLocalParameters'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
@@ -275,7 +274,7 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
       此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
     </Guidance>}
     <div className="inline-heading">
-      <h4>入参过滤<HelpTip label="入参过滤说明" text="固定值、局部参数和全局参数可按顺序混用。文本和数组可用英文逗号分隔。JSON 请填写完整对象或数组。" /></h4>
+      <h4>入参过滤<HelpTip label="入参过滤说明" text="固定值和全局参数可按顺序混用。文本和数组可用英文逗号分隔。JSON 请填写完整对象或数组。" /></h4>
       {!readOnly && !!available.length && <AddButton
         onClick={() => change([...filters, { input: available[0], values: [{ fixed: '' }] }])}>添加入参过滤</AddButton>}
     </div>
@@ -400,7 +399,9 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   const batchKey = (item: SourceTable) => item.tableId
   const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.assetCode, item.sourceName].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
 
+  /** 打开批量选择时重新读取数据集清单，刚新建的数据集无需另点“刷新”即可出现。 */
   function openBatchPicker() {
+    tableResult.reload()
     setSelectedBatchKeys([])
     setBatchSearch('')
     setBatchError(undefined)
@@ -408,17 +409,6 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     picker.current?.showModal()
   }
 
-  function addDataset() {
-    if (datasets.length > 0 || (!csrf && !tables.length)) {
-      update([...datasets, { datasetId: datasetId(), sourceId: '', tableId: '' }])
-      return
-    }
-    if (!csrf) {
-      openBatchPicker()
-      return
-    }
-    update([...datasets, { datasetId: datasetId(), ...sourceSelection(sourceOptions.length === 1 ? sourceOptions[0][0] : '', tables) }])
-  }
 
   async function confirmBatchAdd() {
     if (!selectedBatchKeys.length || batchBusy) return
@@ -439,14 +429,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   }
 
   return <>
-    <SceneLocalParameters parameters={localParameters} datasets={datasets} names={sceneDatasetNames(datasets, tables)} tables={tables}
-      readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update}
-      updateBoth={(nextParameters, nextDatasets) => change({ ...withSceneDatasets(config, nextDatasets), localParameters: nextParameters })} />
     <Card icon={Database} title="数据范围" help={datasets.length > 0 ? '别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。' : undefined} actions={!readOnly && <>
-      <a href={withBase(base+'/datasets')} target="_blank" rel="noreferrer">数据集目录</a>
-      <Button type="button" onClick={tableResult.reload}>刷新目录</Button>
       {sourceOptions.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
-      {!!sourceOptions.length && <AddButton onClick={addDataset}>添加数据集</AddButton>}
     </>}>
     <div className="fields">
       {tableResult.loading && !tables.length && <Loading label="正在读取可用数据集" />}
@@ -490,8 +474,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         </div>
       </dialog>}
       {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>{readOnly ? '未配置数据集。'
-        : sourceOptions.length ? '点击「添加数据集」或「批量选择数据集」选取数据。'
-        : '请先在「数据集目录」新建数据集，再回到这里点击「刷新目录」。'}</Empty>
+        : sourceOptions.length ? '点击「批量选择数据集」选取数据。'
+        : '暂无可用数据集，请先在数据集目录中新建。'}</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
         const table = tables.find(item => item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
         const available = new Set(table?.fields?.map(field => field.fieldId))

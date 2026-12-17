@@ -67,7 +67,7 @@ func (d chainDictionary) chainInput(calls []chainCall) (engine.MeasureInput, []c
 
 // bindRelation 为每个来源绑定权限字典和版本。命名引用由关系执行器按前向顺序检查，杜绝循环。
 func (d chainDictionary) bindRelation(calls []chainCall) (*engine.Relation, error) {
-	id, err := logicalID(d.Datasets, calls[0].str(0), "数据集")
+	id, err := d.datasetID(calls[0].str(0))
 	if err != nil {
 		return nil, err
 	}

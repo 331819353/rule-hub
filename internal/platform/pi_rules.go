@@ -626,7 +626,9 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 				return nil, 0, err
 			}
 		}
-		return saved, 200, nil
+		reused := *saved
+		reused.SourceLogicRules, reused.SourceStyleRules = drafts.Logic, drafts.Style
+		return &reused, 200, nil
 	}
 	draftFingerprint := drafts.fingerprint()
 	names := s.optimizationDatasetNames(rq, cfg)
@@ -723,6 +725,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		}
 		qualifyRuleStatements(ctx, &result, fields, params, reader, activity)
 		result.DraftFingerprint = draftFingerprint
+		// 记录来源草稿：之后修改草稿，这份润色仍按来源草稿校验并持续生效，直到再次润色。
+		result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
 		if kind == ruleConfigurations {
 			s.polishChains(rq, cfg, dict, &result)
 			if err := s.recheckAgentScene(rq, kind, scene); err != nil {
@@ -733,6 +737,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			cache.write(rq, result)
 		}
 	}
+	// 缓存命中的结果同样记录来源草稿（旧缓存可能没有）。
+	result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
 	return result, 200, nil
 }
 

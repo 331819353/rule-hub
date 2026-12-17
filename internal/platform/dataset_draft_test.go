@@ -85,12 +85,18 @@ func TestDatasetPreviewQuery(t *testing.T) {
 			t.Fatal("accepted an unavailable field or invalid type", invalid)
 		}
 	}
+	// 文本也可比较大小，包含可填多个关键词。
 	extra := []previewFilter{{FieldID: "amount", Operator: "gt", Value: "0.1"}, {FieldID: "region", Operator: "isNotNull"}}
+	for _, ok := range []previewFilter{{FieldID: "region", Operator: "gte", Value: "abc"}, {FieldID: "region", Operator: "contains", Value: []any{"东", "南"}}} {
+		if _, err := assetPreviewQuery(table, g, nil, []previewFilter{ok}); err != nil {
+			t.Fatal("valid preview filter rejected", ok, err)
+		}
+	}
 	filtered, err := assetPreviewQuery(table, g, values, extra)
 	if err != nil || len(filtered.DataScope.FixedFilter.All) != len(values)+2 {
 		t.Fatal("filter did not combine with parameters", err)
 	}
-	for _, bad := range []previewFilter{{FieldID: "hidden", Operator: "isNull"}, {FieldID: "region", Operator: "gt", Value: "abc"}, {FieldID: "amount", Operator: "isNull", Value: "100"}} {
+	for _, bad := range []previewFilter{{FieldID: "hidden", Operator: "isNull"}, {FieldID: "flag", Operator: "gt", Value: true}, {FieldID: "amount", Operator: "isNull", Value: "100"}} {
 		if _, err := assetPreviewQuery(table, g, nil, []previewFilter{bad}); err == nil {
 			t.Fatal("invalid preview filter", bad)
 		}
@@ -111,7 +117,9 @@ func TestDatasetDraftParameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := assetSpec{Code: "filtered", Name: "过滤", Kind: "filtered", Parent: base.Table.ID, Fields: []assetField{{ID: "n"}}, Filter: &engine.Condition{FieldID: "area", Operator: "eq", Parameter: "region", ValueSource: "local"}}
+	// 数据集过滤的参数使用统一参数（数据集没有局部参数定义），试算值按参数编码传入。
+	rq.tenant.ParameterAssets = map[string]parameterAsset{"p_region": {ID: "p_region", OwnerID: "analyst", Code: "region", Name: "区域", Type: "string"}}
+	input := assetSpec{Code: "filtered", Name: "过滤", Kind: "filtered", Parent: base.Table.ID, Fields: []assetField{{ID: "n"}}, Filter: &engine.Condition{FieldID: "area", Operator: "eq", Parameter: "p_region", ValueSource: "shared"}}
 	temp, err := s.prepareBusinessAsset(rq, input, "", map[string]any{"region": "华南"})
 	if err != nil || temp.Filter.Value != nil {
 		t.Fatal("preview parameter was ignored or persisted", err)

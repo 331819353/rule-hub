@@ -122,8 +122,6 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .dataset-columns td:nth-child(4) { min-width: 112px; width: 15%; }
 .dataset-columns td:last-child { min-width: 264px; width: 42%; }
 .dataset-columns .hub-cell { min-width: 0; }
-.dataset-confirm { margin-block-start: var(--gap); cursor: pointer; }
-.dataset-confirm:has(:checked) { color: var(--success-text); }
 .dataset-trial-row { gap: var(--gap); }
 /* 试算参数胶囊：每个参数一枚圆角胶囊（字段名 + 输入框 + 移除图标），输入框默认为空并随内容扩宽，排满一行自动换行。 */
 .dataset-trial-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -199,6 +197,42 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 /* 条件胶囊：字段、比较方式、值三个紧凑控件排成一枚胶囊，字段名称仅供读屏软件读取。 */
 .dataset-condition-pill .field-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .dataset-condition-pill { gap: 0; padding-inline-start: 6px; }
+/* 对外参数胶囊只展示名称（接口另附格式提示），不含输入框。 */
+.dataset-external-pill { gap: var(--space-1); padding-block: 4px; font-size: var(--font-small); }
+/* 基础胶囊右侧只留 4px 给移除按钮；没有移除按钮（接口入参、详情页）时左右内距对称。 */
+.dataset-external-pill:not(:has(.trial-pill-remove)) { padding-inline-end: 12px; }
+.dataset-external-pill small { font-size: var(--font-small); }
+.dataset-trial + .notice, .dataset-trial + .dataset-sample-empty { margin-block-start: var(--gap); }
 .dataset-condition-pill .field + .field { border-inline-start: 1px solid var(--divider); padding-inline-start: var(--space-1); margin-inline-start: var(--space-1); }
 .card-heading .dataset-trial-restore { align-items: center; }
 .card-heading .dataset-trial-restore .field { display: inline-flex; align-items: center; gap: var(--space-2); }
+
+/* 多值输入：一个框内排列取值标签，末尾是继续输入的文本框，外观与普通输入框一致。 */
+.values-input {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-block-size: var(--control-height); min-inline-size: 12rem;
+  padding: 3px 8px; border: 1px solid var(--stroke); border-radius: var(--radius-control); background: var(--surface);
+  font-weight: var(--weight-normal); cursor: text;
+}
+.values-input:focus-within { border-color: var(--accent); box-shadow: var(--focus-ring); }
+.values-input[data-disabled] { background: var(--surface-subtle); cursor: default; }
+/* 内部文本框不画边框：全局 input:focus 规则优先级更高，这里用 !important 让边框只由外框表现。 */
+.values-input input {
+  flex: 1; min-inline-size: 6ch; block-size: calc(var(--control-height) - 10px); padding: 0;
+  border: 0 !important; background: transparent !important; box-shadow: none !important; outline: 0;
+}
+.value-chip {
+  display: inline-flex; align-items: center; gap: 2px; padding: 1px 4px 1px 8px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent-text, var(--accent)); font-size: var(--font-small); line-height: 1.6;
+}
+.value-chip button {
+  display: inline-grid; place-items: center; inline-size: 16px; block-size: 16px; padding: 0; border: 0; border-radius: 999px;
+  background: transparent; color: inherit; cursor: pointer;
+}
+.value-chip button:hover, .value-chip button:focus-visible { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+/* 条件胶囊里的多值框去掉自身边框，融入胶囊。 */
+.dataset-condition-pill .values-input { border: 0; padding-block: 0; min-block-size: 0; box-shadow: none; background: transparent; min-inline-size: 8rem; }
+.dataset-condition-pill .values-field .field-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+
+
+/* 对外参数卡片里的接口默认值：与参数胶囊列表隔开一个标准间距。 */
+.dataset-external-defaults { margin-block-start: var(--gap); }

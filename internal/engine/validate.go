@@ -270,6 +270,14 @@ func conditionIssues(condition Condition, fields map[string]Field, bindings map[
 		if items, ok := normalizeMembers(field.Type, condition.Value); !ok || len(items) == 0 {
 			return []Issue{issue(path+"/value", "列表条件需要非空且元素同类型的数组")}
 		}
+	case "contains", "notContains":
+		// 包含可填一个关键词或关键词列表（任一命中即包含）。
+		if _, single := condition.Value.(string); single {
+			break
+		}
+		if items, ok := normalizeMembers(field.Type, condition.Value); !ok || len(items) == 0 {
+			return []Issue{issue(path+"/value", "包含条件需要关键词或非空的关键词列表")}
+		}
 	default:
 		if _, valid := normalized(field.Type, condition.Value); !valid {
 			return []Issue{issue(path+"/value", "比较值与条件字段类型不匹配")}

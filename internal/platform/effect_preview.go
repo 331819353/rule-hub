@@ -203,9 +203,8 @@ func rulePreviewScope(cfg engine.Config, datasetID string) string {
 // publishedEffectRules returns the effective rules to apply: the current polish
 // result when present, otherwise the enabled drafts as cards.
 func publishedEffectRules(cfg engine.Config) engine.RuleOptimization {
-	if cfg.RuleOptimization != nil &&
-		currentRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()) {
-		return executedRuleOptimization(*cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules)
+	if executed, ok := standingPolish(cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()); ok {
+		return executed
 	}
 	return draftRuleOptimization(ruleDrafts{Logic: cfg.AgentLogicRules, Style: cfg.AgentStyleRules})
 }

@@ -27,8 +27,8 @@ func reviewCoverage(cfg engine.Config) ([]engine.RuleCoverage, string, error) {
 	drafts := ruleDrafts{Logic: cfg.AgentLogicRules, Style: cfg.AgentStyleRules}
 	effective := draftRuleOptimization(drafts)
 	source := "draft"
-	if cfg.RuleOptimization != nil && currentRuleOptimization(*cfg.RuleOptimization, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()) {
-		effective = executedRuleOptimization(*cfg.RuleOptimization, drafts.Logic, drafts.Style)
+	if executed, ok := standingPolish(cfg.RuleOptimization, drafts.Logic, drafts.Style, cfg.RuleDatasetIDs()); ok {
+		effective = executed
 		source = "optimized"
 	}
 	rows, issues := cfg.CompileRuleCoverage(effective)

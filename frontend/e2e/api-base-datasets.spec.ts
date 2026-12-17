@@ -92,7 +92,12 @@ test('单数据集自动选取，多数据集按需选择', async ({page,baseURL
   await expect(page).toHaveURL(/datasets\?upstream=/)
   await expect(page.locator('main tbody tr')).toHaveCount(sales.length)
   await page.goto('/scenes/new?tab=scope')
-  await page.getByRole('button',{name:'添加数据集',exact:true}).click()
+  // 先用批量选择加入一个订单数据集，再在卡片上切换来源核对候选清单。
+  await page.getByRole('button',{name:'批量选择数据集',exact:true}).click()
+  const picker=page.getByRole('dialog',{name:'批量添加数据集'})
+  await picker.getByRole('combobox',{name:'数据源',exact:true}).selectOption('rulehub_http_orders')
+  await picker.getByRole('checkbox').first().check()
+  await picker.getByRole('button',{name:'添加所选数据集'}).click()
   const source = page.getByRole('combobox',{name:'数据源',exact:true}).first()
   const dataset = page.getByRole('combobox',{name:'数据集',exact:true}).first()
   await source.selectOption('rulehub_http_orders')

@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,10 @@ type assetSpec struct {
 	Fields      []assetField      `json:"fields,omitempty"`
 	Filter      *engine.Condition `json:"filter,omitempty"`
 	Inputs      map[string]any    `json:"inputs,omitempty"`
+	// ExternalExcluded 列出从“对外参数”中移除的字段标识。对外参数默认是数据表的全部
+	// 已选字段（接口则是全部入参，不可移除），只作展示与对外说明，不参与预览过滤。
+	// 记录移除项而非保留项，上游新增字段时默认对外。
+	ExternalExcluded []string `json:"externalExcluded,omitempty"`
 }
 type assetField struct {
 	ID          string `json:"id"`
@@ -467,6 +472,20 @@ func assetConditionText(c *engine.Condition, names map[string]string) string {
 		}
 		return " → (" + strings.Join(parts, op) + ")"
 	}
+	// 字段间比较（rightFieldId）以 where 表达式展示，例如 where("实际 > 目标")。
+	if c.RightFieldID != "" {
+		symbol := map[string]string{"eq": "=", "neq": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[c.Operator]
+		if symbol == "" {
+			symbol = c.Operator
+		}
+		// chainCallText 用 json.Marshal 会把 > < 转义成 \u003e；这里单独编码以保持可读，
+		// 不改动通用编码，避免影响已保存链文本的指纹。
+		var expr bytes.Buffer
+		enc := json.NewEncoder(&expr)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(chainName(names, c.FieldID) + " " + symbol + " " + chainName(names, c.RightFieldID))
+		return ".where(" + strings.TrimSpace(expr.String()) + ")"
+	}
 	value := fmt.Sprint(c.Value)
 	if c.Parameter != "" {
 		value = "$" + c.Parameter
@@ -485,7 +504,8 @@ func (s *Server) newBusinessAsset(rq *request, spec assetSpec, previous string) 
 	if err := rq.tenant.checkDirectUnique(rq, spec, previous); err != nil {
 		return nil, err
 	}
-	if previous == "" && spec.Code == "" && spec.Name == "" {
+	// 新建时未给编码：由服务端分配编码，名称、分类、标签、说明用户填了就保留，留空才沿用草稿建议。
+	if previous == "" && spec.Code == "" {
 		generated, err := s.datasetDraft(rq, spec.Parent)
 		if err != nil {
 			return nil, err
@@ -493,8 +513,16 @@ func (s *Server) newBusinessAsset(rq *request, spec assetSpec, previous string) 
 		if generated.Kind != spec.Kind {
 			return nil, invalid("数据集类型与上游不匹配", "/kind")
 		}
-		spec.Code, spec.Name = generated.Code, generated.Name
-		spec.Category, spec.Tags, spec.Description = generated.Category, generated.Tags, generated.Description
+		spec.Code = generated.Code
+		fill := func(v *string, suggested string) {
+			if strings.TrimSpace(*v) == "" {
+				*v = suggested
+			}
+		}
+		fill(&spec.Name, generated.Name)
+		fill(&spec.Category, generated.Category)
+		fill(&spec.Tags, generated.Tags)
+		fill(&spec.Description, generated.Description)
 	}
 	return s.prepareBusinessAsset(rq, spec, previous, nil)
 }
@@ -592,11 +620,18 @@ func (s *Server) prepareBusinessAsset(rq *request, spec assetSpec, previous stri
 			}
 		}
 	}
+	if err := checkExternalExcluded(&spec, b); err != nil {
+		return nil, err
+	}
 	// 统一参数只能使用当前账号能选择的标量，字段和参数必须有相同类型。
 	var checkParameter func(*engine.Condition) error
 	checkParameter = func(c *engine.Condition) error {
 		if c == nil {
 			return nil
+		}
+		// 局部参数属于分析单元，数据集没有局部参数定义，过滤只接受固定值或统一参数。
+		if c.ValueSource == "local" {
+			return invalid("数据集过滤不支持局部参数，请改用固定值或统一参数", "/filter")
 		}
 		if c.ValueSource == "shared" {
 			p, ok := t.ParameterAssets[c.Parameter]
@@ -691,8 +726,9 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 			return nil, 0, err
 		}
 		// 直取草稿交给 DeerFlow 补齐业务资料，失败时留空由人工补全；定制草稿沿用上游已确认的资料。
+		// assist=0 表示编辑已保存的数据集，表单沿用已保存内容，只需上游字段清单，跳过补齐。
 		var assist *datasetAssist
-		if spec.Kind == "base" {
+		if spec.Kind == "base" && rq.r.URL.Query().Get("assist") != "0" {
 			cancel := requestDeadline(rq, datasetAssistBudget+10*time.Second)
 			defer cancel()
 			var result datasetAssist
@@ -742,6 +778,17 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 			return b["asset"].(*businessAsset).Created.Compare(a["asset"].(*businessAsset).Created)
 		})
 		return listing(items), 200, nil
+	}
+	// PATCH datasets/{id} 就地修改业务资料（名称、分类、标签、说明），只改提交的项，不产生新修订。
+	if len(parts) == 2 && rq.r.Method == http.MethodPatch {
+		var input assetProfile
+		if err := rq.decode(&input); err != nil {
+			return nil, 0, err
+		}
+		if err := t.updateAssetProfile(rq, parts[1], input); err != nil {
+			return nil, 0, err
+		}
+		return t.Datasets[parts[1]], 200, nil
 	}
 	if len(parts) == 2 && rq.r.Method == http.MethodDelete {
 		id := parts[1]
@@ -1145,4 +1192,115 @@ func measureRows(m engine.Measure, vs []engine.MeasureValue) []engine.RawRow {
 		out = append(out, row)
 	}
 	return out
+}
+
+// checkExternalExcluded 校验对外参数的移除项：接口数据集的对外参数是全部入参，
+// 不可移除；数据表只能移除本数据集已选的字段。移除项去重并按字段顺序排列，
+// 同一组移除得到相同的定义指纹。
+func checkExternalExcluded(spec *assetSpec, b registeredTable) error {
+	if len(spec.ExternalExcluded) == 0 {
+		spec.ExternalExcluded = nil
+		return nil
+	}
+	if isAPIResultTable(b) {
+		return invalid("接口数据集的对外参数为全部入参，不能移除", "/externalExcluded")
+	}
+	removed := map[string]bool{}
+	for _, id := range spec.ExternalExcluded {
+		removed[id] = true
+	}
+	ordered := make([]string, 0, len(removed))
+	for _, f := range spec.Fields {
+		if removed[f.ID] {
+			ordered = append(ordered, f.ID)
+			delete(removed, f.ID)
+		}
+	}
+	if len(removed) > 0 {
+		return invalid("对外参数只能移除本数据集已选的字段", "/externalExcluded")
+	}
+	spec.ExternalExcluded = ordered
+	return nil
+}
+
+// assetProfile 是可就地修改的业务资料。字段为 nil 表示不修改该项。
+// 这些资料只用于展示、检索和按名称引用，不影响取数结果，因此不必生成新修订；
+// 字段、来源、过滤条件等会改变数据的配置，通过“编辑”保存为新修订。
+type assetProfile struct {
+	Name        *string `json:"name"`
+	Category    *string `json:"category"`
+	Tags        *string `json:"tags"`
+	Description *string `json:"description"`
+}
+
+// updateAssetProfile 就地修改数据集的业务资料：同一编码的全部修订一起更新，
+// 取数、指纹与下游绑定都使用编码与表标识，不受影响。改名时下级定制数据集
+// “查看取数逻辑”中的来源名称同步更新；为保证算子可按名称唯一引用，新名称不能与其他数据集重复。
+func (t *tenantState) updateAssetProfile(rq *request, id string, p assetProfile) error {
+	a := t.Datasets[id]
+	if a == nil || !rq.owns(a.Owner) && !rq.admin() {
+		return missing()
+	}
+	if p.Name == nil && p.Category == nil && p.Tags == nil && p.Description == nil {
+		return invalid("请提交要修改的业务资料", "")
+	}
+	if p.Name != nil {
+		if a.Flow != nil {
+			return invalid("加工结果的名称由加工流程决定，请在流程中修改", "/name")
+		}
+		name := strings.TrimSpace(*p.Name)
+		if name == "" || len([]rune(name)) > 40 {
+			return invalid("请填写 1 至 40 个字符的数据集名称", "/name")
+		}
+		for _, other := range t.Datasets {
+			if other.Code != a.Code && other.Name == name {
+				return invalid("已有数据集使用该名称，请换一个名称", "/name")
+			}
+		}
+		p.Name = &name
+	}
+	trim := func(v *string, limit int, field string) error {
+		if v == nil {
+			return nil
+		}
+		*v = strings.TrimSpace(*v)
+		if len([]rune(*v)) > limit {
+			return invalid(fmt.Sprintf("内容不能超过 %d 个字符", limit), field)
+		}
+		return nil
+	}
+	for _, e := range []error{trim(p.Category, 80, "/category"), trim(p.Tags, 200, "/tags"), trim(p.Description, 1000, "/description")} {
+		if e != nil {
+			return e
+		}
+	}
+	old := map[string]string{}
+	for key, v := range t.Datasets {
+		if v.Code != a.Code {
+			continue
+		}
+		if p.Name != nil {
+			old[key] = v.Table.Name
+			v.Name, v.Table.Name = *p.Name, *p.Name
+		}
+		if p.Category != nil {
+			v.Category = *p.Category
+		}
+		if p.Tags != nil {
+			v.Tags = *p.Tags
+		}
+		if p.Description != nil {
+			v.Description = *p.Description
+		}
+	}
+	for _, child := range t.Datasets {
+		if previous, ok := old[child.Parent]; ok {
+			prefix := chainCallText("datasource", previous)
+			if rest, found := strings.CutPrefix(child.Chain, prefix); found {
+				child.Chain = chainCallText("datasource", *p.Name) + rest
+			}
+		}
+	}
+	rq.audit("dataset.profile", a.Code)
+	return nil
 }

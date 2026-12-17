@@ -25,6 +25,9 @@ type Optimization = {
   operatorChains?: PolishedMetric[]
   chainNote?: string
   draftFingerprint: string
+  /** 生成这份润色时的草稿；润色据此持续生效，直到再次润色。 */
+  sourceLogicRules?: JsonObject[]
+  sourceStyleRules?: JsonObject[]
   summary?: string
   logicCards: RuleCard[]
   styleCards: RuleCard[]
@@ -51,37 +54,126 @@ type StatementQualification = {
   gaps?: string[]; survivors?: string[]; disagreements?: string[]; note?: string
 }
 
-/** 四个视图来自同一份润色结果，保留规则编号、优先级、数据集和经过解析的真实调用。 */
-function RuleProducts({value,names,labels,onEdit}: {
-  value:Optimization; names:Map<string,string>; labels:Map<string,string>; onEdit?:(metrics:PolishedMetric[])=>void
+/** 算子元数据：方法名到中文名称与业务用途类别，来自算子库检索接口。 */
+type OperatorMeta = { method: string; name: string; category: string }
+/** 润色产物中的一个解析步骤：所属指标、算子名称与参数。 */
+type ParsedStep = { metric: PolishedMetric; method: string; name: string; category: string; args: string; scope?: string }
+
+// 接口不可用时的兜底归类，覆盖润色链最常见的算子，保证三类规则仍能拆开。
+const fallbackCategory: Record<string, string> = {
+  datasource: 'read', input: 'read', filter: 'filter', where: 'filter', having: 'filter', threshold: 'annotate',
+  group: 'aggregate', sum: 'aggregate', count: 'aggregate', avg: 'aggregate', max: 'aggregate', min: 'aggregate',
+  sort: 'order', limit: 'order', rank: 'order', select: 'reshape', rename: 'reshape',
+}
+
+// 常见的比较符与排序方向译成中文，其余参数原样展示。
+const argWords: Record<string, string> = { desc: '降序', asc: '升序', eq: '等于', ne: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于' }
+
+/**
+ * 把调用参数还原为易读文字：去掉引号，字段编号换成当前数据集的业务名称，
+ * 比较符与排序方向译为中文，参数之间用中文逗号分隔。
+ */
+function readableArgs(text: string, fields?: Map<string, string>) {
+  return text.replace(/"((?:[^"\\]|\\.)*)"/g, (_, word: string) => fields?.get(word) ?? argWords[word] ?? word).replace(/,\s*/g, '，')
+}
+
+/**
+ * 按算子用途把润色后的算子链拆成三类规则：
+ * 计算规则：读取、聚合、时间、数值计算、关联、结构整理、窗口；
+ * 过滤规则：明细筛选、汇总后筛选，以及阈值判断（标注）；
+ * 展示规则：排序与取前几项，外加指标单位、小数位与条件表述、样式规则。
+ */
+function parseMetricSteps(metrics: PolishedMetric[], operators: Map<string, OperatorMeta>, fieldNames: Map<string, Map<string, string>>): ParsedStep[] {
+  /**
+   * 解析一条链；参数里嵌套的 datasource(...) 子链（如比值的分母、关联的另一侧）递归拆开，并标注来自哪个数据集。
+   * 每条链按其 datasource 找到数据集，后续步骤里的字段编号换成该数据集的业务名称。
+   */
+  const parse = (metric: PolishedMetric, chain: string, scope?: string): ParsedStep[] => {
+    let fields: Map<string, string> | undefined
+    return chainSteps(chain).flatMap(step => {
+    const match = /^\.?(\w+)\(([\s\S]*)\)$/.exec(step.trim())
+    if (!match) return []
+    const [, method, raw] = match
+    if (method === 'datasource') fields = fieldNames.get(/^"((?:[^"\\]|\\.)*)"/.exec(raw.trim())?.[1] ?? '')
+    const meta = operators.get(method)
+    const nestedAt = method === 'datasource' ? -1 : raw.indexOf('datasource(')
+    const nested = nestedAt >= 0 ? nestedChain(raw, nestedAt) : ''
+    const nestedSource = nested && /^datasource\("((?:[^"\\]|\\.)*)"/.exec(nested)?.[1]
+    const own: ParsedStep = { metric, method, name: meta?.name || method, category: meta?.category || fallbackCategory[method] || 'calculate',
+      args: nested ? readableArgs((raw.slice(0, nestedAt) + '「' + (nestedSource || '子查询') + '」的结果' + raw.slice(nestedAt + nested.length)).trim(), fields) : readableArgs(raw, fields), scope }
+    return [own, ...(nested ? parse(metric, nested, (scope ? scope + ' · ' : '') + own.name + '：' + (nestedSource || '子查询')) : [])]
+    })
+  }
+  return metrics.flatMap(metric => parse(metric, metric.chain))
+}
+
+/** 从 start 处的 datasource( 开始，截取到括号配平且后续链式调用结束的位置，得到完整的嵌套子链。 */
+function nestedChain(text: string, start: number) {
+  let depth = 0, quoted = false, escaped = false
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]
+    if (quoted) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === '"') quoted = false; continue }
+    if (c === '"') quoted = true
+    else if (c === '(') depth++
+    else if (c === ')') { depth--; if (depth < 0) return text.slice(start, i) }
+    else if (c === ',' && depth === 0) return text.slice(start, i)
+  }
+  return text.slice(start)
+}
+
+/** 四个视图来自同一份润色结果：按算子用途拆分计算、过滤、展示规则，保留规则编号、数据集和真实调用。 */
+function RuleProducts({value,names,labels,onEdit,base,fieldNames}: {
+  value:Optimization; names:Map<string,string>; labels:Map<string,string>; onEdit?:(metrics:PolishedMetric[])=>void; base:string
+  /** 数据集引用（名称或编号）到“字段编号 → 业务名称”的对照。 */
+  fieldNames:Map<string,Map<string,string>>
 }) {
   const [tab,setTab]=useState('计算规则')
+  const catalog=useLoad(signal=>admin<{operators:OperatorMeta[]}>(base+'/studio/operators',{signal}).catch(()=>({operators:[]})),base+'/studio/operators')
+  const operators=useMemo(()=>new Map((catalog.data?.operators??[]).map(o=>[o.method,o])),[catalog.data])
   const metrics=value.operatorChains??[]
+  const steps=parseMetricSteps(metrics,operators,fieldNames)
   const logic=value.logicCards
-  const branches=logic.flatMap(c=>(c.statements||[]).map(s=>({c,s})))
+  const statements=logic.flatMap(c=>(c.statements||[]).map(s=>({c,s})))
   const sources=(ids:string[])=>ids.map(id=>(labels.get(id)||'原规则')+' · '+id).join(' / ')
-  const calls=metrics.flatMap(m=>chainSteps(m.chain).filter(step=>/^\.(threshold|having)\(/.test(step)).map(step=>({m,step})))
+  const pick=(categories:string[])=>(m:PolishedMetric)=>steps.filter(s=>s.metric===m&&categories.includes(s.category))
+  const calcSteps=pick(['read','aggregate','time','calculate','combine','reshape','window'])
+  const filterSteps=pick(['filter','annotate'])
+  const orderSteps=pick(['order'])
+  /** 一条指标在某类规则下的步骤清单；没有步骤时不渲染。 */
+  const stepList=(m:PolishedMetric,list:ParsedStep[])=>list.length>0&&<article key={m.label+list[0].method}>
+    <b>{m.label}</b>
+    <ol className="rule-product-steps">{list.map((s,i)=><li key={i}>{s.scope&&<small className="rule-product-scope">{s.scope}</small>}<span className="rule-product-op">{s.name}</span>{s.args&&<span>{s.args}</span>}</li>)}</ol>
+    <small>{sources(m.rules)}</small>
+  </article>
+  const filters=metrics.map(m=>stepList(m,filterSteps(m))).filter(Boolean)
+  const orders=metrics.map(m=>stepList(m,orderSteps(m))).filter(Boolean)
   return <div className="hub-stack hub-products">
-    <div className="actions" role="group" aria-label="润色成果">{['计算规则','判断规则','展示规则','算子链'].map(t=><Button key={t} aria-pressed={tab===t} primary={tab===t} onClick={()=>setTab(t)}>{t}</Button>)}</div>
+    <div className="actions" role="group" aria-label="润色成果">{['计算规则','过滤规则','展示规则','算子链'].map(t=><Button key={t} aria-pressed={tab===t} primary={tab===t} onClick={()=>setTab(t)}>{t}</Button>)}</div>
+    {/* 拆分依据是算子链；旧版润色或编制失败时没有链，只能展示规则原文。 */}
+    {!metrics.length&&tab!=='算子链'&&<Guidance tone="warning">本次润色没有生成算子链，无法拆分为计算、过滤、展示规则，下方为规则原文。{value.chainNote?value.chainNote+' ':''}请点击「重新润色」生成。</Guidance>}
     {tab==='计算规则' && <>
-      {logic.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p>
+      {metrics.map(m=>stepList(m,calcSteps(m)))}
+      {!metrics.length&&logic.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p>
         {c.fieldBindings?.map((b,j)=><div key={j}>{b.term} → {names.get(b.datasetId)||b.datasetId} · {b.fieldId||'待确认'} {b.aggregation}</div>)}
         <small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small>
       </article>)}
-      {metrics.map((m,i)=><article key={i}><b>{m.label}</b><p>{chainSteps(m.chain).filter(s=>!/^\.(threshold|having)\(/.test(s)).join(' → ')}</p><small>{sources(m.rules)}</small></article>)}
-      {!logic.length&&<Guidance>当前规则没有独立计算步骤。</Guidance>}
+      {!!metrics.length&&!!logic.length&&<details className="rule-flow-disclosure"><summary>润色后的规则原文（{logic.length}）</summary>
+        {logic.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p><small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small></article>)}
+      </details>}
+      {!logic.length&&!metrics.length&&<Guidance>当前规则没有独立计算步骤。</Guidance>}
     </>}
-    {tab==='判断规则'&&<>
-      {calls.map(({m,step},i)=><article key={i}><b>{m.label} · 按原值比较</b><code className="hub-code">{step}</code><small>{sources(m.rules)}</small></article>)}
-      {branches.map(({c,s},i)=><article key={i}><b>{s.group||c.title} · 优先级 {s.priority??0}</b>{s.disabled&&<Badge>停用</Badge>}
-        <p>{s.when||'无附加条件'} → {s.expect==='absent'?'隐藏':'展示'} · {s.description}</p>
-        <small>{sources(c.sourceRuleIds)} · {s.datasetId?names.get(s.datasetId):describeDatasetScope(c,names)}</small></article>)}
-      {!calls.length&&!branches.length&&<Guidance>没有独立的阈值或分支。若业务要求判断，请补充边界与命中结果再润色。</Guidance>}
+    {tab==='过滤规则'&&<>
+      {filters}
+      {!filters.length&&<Guidance>没有过滤条件或阈值判断。若业务需要只看部分数据，请在逻辑规则中写明条件后重新润色。</Guidance>}
     </>}
     {tab==='展示规则'&&<>
-      {value.styleCards.map((c,i)=><article key={i}><b>{c.title}</b><p>{c.instruction}</p><small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small></article>)}
-      {metrics.map((m,i)=><article key={i}><b>{m.label}</b><p>{m.unit||'无单位'} · 保留 {m.precision} 位小数</p><small>{sources(m.rules)}</small></article>)}
-      {!value.styleCards.length&&!metrics.length&&<Guidance>尚未指定独立展示规则。</Guidance>}
+      {orders}
+      {metrics.map((m,i)=><article key={'fmt'+i}><b>{m.label} · 数值格式</b><p>{m.unit||'无单位'} · 保留 {m.precision} 位小数</p><small>{sources(m.rules)}</small></article>)}
+      {statements.map(({c,s},i)=><article key={'st'+i}><b>{s.group||c.title} · 优先级 {s.priority??0}</b>{s.disabled&&<Badge>停用</Badge>}
+        <p>{s.when?'当 '+s.when+' 时':'始终'}{s.expect==='absent'?'不出现':'表述'}：{s.description}</p>
+        <small>{sources(c.sourceRuleIds)} · {s.datasetId?names.get(s.datasetId):describeDatasetScope(c,names)}</small></article>)}
+      {value.styleCards.map((c,i)=><article key={'sc'+i}><b>{c.title}</b><p>{c.instruction}</p><small>{sources(c.sourceRuleIds)} · {describeDatasetScope(c,names)}</small></article>)}
+      {!orders.length&&!metrics.length&&!statements.length&&!value.styleCards.length&&<Guidance>尚未指定展示规则。</Guidance>}
     </>}
     {tab==='算子链'&&<>
       {metrics.length?<Guidance>保存后按当前链编制。发布前会重新检查字段、算子版本并与独立方案试算比对。</Guidance>:<Guidance tone="warning">{value.chainNote||'该版本没有可用的算子链，请重新润色或在发布核验时编制。'}</Guidance>}
@@ -184,6 +276,13 @@ function unsignedDraftKey(config: JsonObject) {
 // A polish answer belongs to the stored revision and the rules it was generated
 // from, so a later edit is recognised as an answer that still has to be polished.
 type PolishScope = { revision: number; rules: string }
+
+/** 草稿的业务签名：只看启用的规则编号与指令文本，忽略服务端重新序列化带来的字段顺序差异。 */
+function polishSignature(logic?: JsonObject[], style?: JsonObject[]) {
+  const sign = (group?: JsonObject[]) => (group ?? []).filter(rule => rule.enabled === true)
+    .map(rule => [textValue(rule.ruleId), textValue(rule.instruction).trim()])
+  return JSON.stringify([sign(logic), sign(style)])
+}
 
 function polishScope(revision: number, rules: string): PolishScope {
   return { revision, rules }
@@ -453,7 +552,7 @@ function collectUnitPreviewDeclarations(config: JsonObject, catalogAssets?: Para
   ].filter(item => textValue(item.name))
 }
 
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, boundUnitVersion, useUnitDraft, openDataScope, actions, saveBridge, persistPolish }: Omit<SceneEditProps, 'change'> & {
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, boundUnitVersion, useUnitDraft, openDataScope, actions, saveBridge, persistPolish, canPolish, saveForPolish, autoPolish }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -470,6 +569,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   openDataScope?: () => void
   actions?: ReactNode
   persistPolish?: (config: JsonObject) => Promise<Resource>
+  /** 可以润色（不要求已保存）：有编辑权限且已选择分析单元。 */
+  canPolish?: boolean
+  /** 润色前保存当前表单；新建时会跳转到正式地址，返回 undefined，由 autoPolish 在跳转后继续。 */
+  saveForPolish?: (config: JsonObject) => Promise<Resource | undefined>
+  /** 跳转后自动继续一次润色。 */
+  autoPolish?: boolean
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
   const activePolish = useRef<AbortController | undefined>(undefined)
@@ -531,10 +636,32 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     // association so a valid saved result can be previewed immediately.
     if (savedConfig?.ruleOptimization === polished && savedDraftKey !== undefined) return polishScope(draftRevision, savedDraftKey)
   })()
-  const stalePolish = !!config.ruleOptimization && settledScope?.rules !== draftKey
-  const optimization = (stalePolish ? undefined : config.ruleOptimization) as Optimization | undefined
+  // 润色一经生成即持续生效，直到再次润色：草稿改过后仍展示并执行这份润色，只提示可重新润色。
+  // 记录了来源草稿的结果由服务端按来源草稿校验；没有来源草稿的旧结果仍按原规则在草稿变化后失效。
+  const storedPolish = config.ruleOptimization as Optimization | undefined
+  const hasSource = !!storedPolish?.sourceLogicRules || !!storedPolish?.sourceStyleRules
+  // 有来源草稿时直接与之比较（保存后仍能判断）；旧结果沿用原来的会话内比较。
+  const draftsChangedSincePolish = !!storedPolish && (hasSource
+    ? polishSignature(storedPolish.sourceLogicRules, storedPolish.sourceStyleRules) !== polishSignature(arrayValue<JsonObject>(config.agentLogicRules), arrayValue<JsonObject>(config.agentStyleRules))
+    : settledScope?.rules !== draftKey)
+  const stalePolish = draftsChangedSincePolish && !hasSource
+  const optimization = (stalePolish ? undefined : storedPolish) as Optimization | undefined
   const steps = optimization ? [...optimization.logicCards, ...optimization.styleCards] : []
   const datasets = sceneDatasets(config, tables)
+  // 润色链按数据集名称或编号引用数据集、按字段编号引用字段；建立对照，展示时换成业务名称。
+  const fieldNames = useMemo(() => {
+    const names = sceneDatasetNames(datasets, tables)
+    const out = new Map<string, Map<string, string>>()
+    for (const dataset of datasets) {
+      const table = tables?.find(item => item.tableId === dataset.tableId)
+      const fields = new Map((table?.fields ?? []).flatMap(f => {
+        const label = f.alias || f.label
+        return label && label !== f.fieldId ? [[f.fieldId, label] as const] : []
+      }))
+      for (const key of [dataset.datasetId, names.get(dataset.datasetId), table?.name]) if (key) out.set(key, fields)
+    }
+    return out
+  }, [datasets, tables])
   const datasetNames = sceneDatasetNames(datasets, tables)
   const missingScope = [...drafts.logic, ...drafts.style].some(rule => {
     const scope = rule as RuleDatasetScope
@@ -551,12 +678,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey ? optimizationResult : undefined
   const polishing = settled?.status === 'running'
   const usingDrafts = !optimization && settled?.status === 'fallback'
-  // Polishing needs a stored draft: the unsaved editor form has no revision the
-  // server accepts, so edits must be saved before the button can polish them.
-  const polishable = canPreview && !readOnly && complete && !missingScope && draftRevision > 0 && !draftsEdited
+  // 点“生成润色”时未保存的草稿会先自动保存，再按保存后的修订润色，不需要另点保存。
+  const needsSave = draftRevision === 0 || draftsEdited || !canPreview
+  const polishable = (canPreview || !!canPolish && !!saveForPolish) && !readOnly && complete && !missingScope
   // A polish result, when there is one, is what the preview runs. Without one
   // the stored drafts are previewed as written. A running polish is awaited.
-  const storedDrafts = canPreview && complete && !missingScope && !draftsEdited && !stalePolish && draftRevision > 0
+  const storedDrafts = canPreview && complete && !missingScope && !draftsEdited && draftRevision > 0
   const previewDeclarations = useMemo(() => collectUnitPreviewDeclarations(config, assets?.data), [config, assets?.data])
   const parsedPreviewParams = useMemo(() => makeParams(previewDeclarations, previewParamValues, arrayValue<JsonObject>(config.parameterConstraints)), [previewDeclarations, previewParamValues, config.parameterConstraints])
   const canChooseBoundBasis = !useUnitDraft && (boundUnitVersion ?? 0) > 0
@@ -571,6 +698,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const ruleProps = { config, change, readOnly, savedConfig, draft: true, tables, openDataScope }
   const ruleSnapshot = useRef(config)
   ruleSnapshot.current = config
+  // 润色可能持续数分钟，期间先保存过草稿，修订号已变；保存润色结果时必须用最新的保存函数，
+  // 不能用润色开始时闭包里那份（它带着旧修订号，会报“草稿修订已更新”）。
+  const persistPolishRef = useRef(persistPolish)
+  persistPolishRef.current = persistPolish
 
   function updateOptimization(updater: (current: Optimization) => Optimization) {
     if (readOnly || !optimization) return
@@ -618,9 +749,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         (!current.ruleOptimization || current.ruleOptimization === before.ruleOptimization)
         ? { ...current, ruleOptimization: data } : current)
       // Persist the fresh result immediately so reopening the editor keeps it.
-      if (unchanged && persistPolish) {
+      const persistLatest = persistPolishRef.current
+      if (unchanged && persistLatest) {
         try {
-          const saved = await persistPolish({ ...ruleSnapshot.current, ruleOptimization: data })
+          const saved = await persistLatest({ ...ruleSnapshot.current, ruleOptimization: data })
           setOptimizationResult(current => current && current.status === 'complete' && current.rules === sent.rules
             ? { ...current, revision: saved.draftRevision } : current)
         } catch {
@@ -632,9 +764,30 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     } finally {
       if (activePolish.current === controller) activePolish.current = undefined
     }
-  }, [path, csrf, change, persistPolish])
+  }, [path, csrf, change])
 
   useEffect(() => () => activePolish.current?.abort(), [path])
+
+  /** “生成润色”：有未保存的改动时先保存，再按保存后的修订润色。 */
+  async function startPolish() {
+    let revision = draftRevision
+    if (needsSave) {
+      if (!saveForPolish) return
+      const saved = await saveForPolish(ruleSnapshot.current).catch(() => undefined)
+      // 新建时已跳转到正式地址，由 autoPolish 在新页面继续；保存失败时页面已展示原因。
+      if (!saved?.draftRevision) return
+      revision = saved.draftRevision
+    }
+    await polish(revision, !!optimization)
+  }
+
+  // 新建后跳转过来的页面：自动继续刚才点下的润色，只执行一次。
+  const autoPolished = useRef(false)
+  useEffect(() => {
+    if (!autoPolish || autoPolished.current || !canPreview || draftRevision === 0) return
+    autoPolished.current = true
+    void polish(draftRevision, false)
+  }, [autoPolish, canPreview, draftRevision, polish])
 
   // Saving goes through the flow so a polish result that still matches the
   // stored rules is kept with them, and one that no longer does is dropped.
@@ -642,11 +795,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     if (!saveBridge) return
     saveBridge.current = async request => {
       const current = ruleSnapshot.current
-      const keepPolish = settledScope?.rules === JSON.stringify(ruleDrafts(current))
-      await request(keepPolish ? current : { ...current, ruleOptimization: undefined })
+      // 润色持续有效：保存草稿时一并保留，只有无法按来源草稿校验的旧结果在草稿变化后丢弃。
+      await request(stalePolish ? { ...current, ruleOptimization: undefined } : current)
     }
     return () => { saveBridge.current = undefined }
-  }, [saveBridge, settledScope?.rules])
+  }, [saveBridge, stalePolish])
 
   return <div className="rule-flow">
     <Card icon={FilePenLine} title="规则草稿" actions={<>
@@ -667,7 +820,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       </div>
       {missingScope ? <Guidance tone="warning" className="spaced">请在对应草稿的作用范围中清除已移除的数据集。</Guidance>
         : active.length > 0 && !complete ? <Guidance className="spaced">填写所有启用的草稿后可润色规则。</Guidance>
-        : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，保存草稿后可重新润色规则。</Guidance> : null}
+        : stalePolish ? <Guidance tone="warning" className="spaced">草稿已修改，点击「重新润色」按新草稿生成规则。</Guidance>
+        : optimization && draftsChangedSincePolish ? <Guidance className="spaced">草稿已修改，当前仍按上次润色结果执行；点击「重新润色」后按新草稿生成。</Guidance> : null}
     </Card>
     <div className="rule-flow-results" data-has-results={Boolean(optimization)} data-preview-collapsed={!previewOpen}>
       <Card icon={Sparkles} title="规则润色" className="rule-flow-optimized" actions={<>
@@ -676,8 +830,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           : <Badge tone="success">已润色</Badge>
           : usingDrafts ? <Badge tone="warning">按原草稿执行</Badge> : null}
         {!readOnly && <Button className="compact-button" busy={polishing} disabled={!polishable || polishing}
-          tooltip={draftsEdited ? '保存草稿后可润色' : !complete ? '填写所有启用的草稿后可润色' : undefined}
-          onClick={() => void polish(draftRevision, !!optimization)}>{polishing ? '正在润色…' : optimization ? '重新润色' : '生成润色'}</Button>}
+          tooltip={!complete ? '填写所有启用的草稿后可润色' : needsSave ? '将先保存草稿再润色' : undefined}
+          onClick={() => void startPolish()}>{polishing ? '正在润色…' : optimization ? '重新润色' : '生成润色'}</Button>}
       </>}>
         {polishing && <PiAgentActivity key={settled.revision} pages={settled.pages} running task="润色" />}
         {usingDrafts && <Guidance><p role="status">润色未生成，效果预览与发布按原草稿执行，可稍后重新润色。</p></Guidance>}
@@ -685,7 +839,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {settled?.status === 'error' && <PreviewProcessingNotice error={settled.error}
           fallback={optimization ? '本次重新润色未生成结果，已保留原有润色。' : '本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。'} />}
         {optimization ? <>
-          <RuleProducts value={optimization} names={datasetNames} labels={draftLabels}
+          <RuleProducts base={base} fieldNames={fieldNames} value={optimization} names={datasetNames} labels={draftLabels}
             onEdit={readOnly || polishing ? undefined : operatorChains=>updateOptimization(curr=>({...curr,operatorChains}))}/>
           {optimization.summary?.trim() ? <>
             <RuleSummary text={optimization.summary} />
@@ -763,8 +917,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           {!optimization.summary?.trim() && !steps.length && !optimization.conflicts.length && <Empty>暂无已润色的规则。</Empty>}
         </> : !settled && <Empty>{!canPreview ? previewUnavailable ?? '当前账号无法润色此规则配置。'
           : missingScope ? '修正草稿的数据集范围后可润色规则。'
-          : !active.length ? '填写规则草稿并保存后，可点击「生成润色」。'
-          : draftsEdited || stalePolish ? '草稿已修改，保存草稿后可点击「生成润色」。'
+          : !active.length ? '填写规则草稿后，可点击「生成润色」。'
+          : draftsEdited || stalePolish ? '草稿已修改，点击「生成润色」会先保存再润色。'
           : '尚未润色，效果预览与发布按原草稿执行。点击「生成润色」整理规则。'}</Empty>}
         {settled && settled.status !== 'running' && settled.pages.length > 0 &&
           <details className="rule-flow-disclosure"><summary>查看本次润色进度</summary>

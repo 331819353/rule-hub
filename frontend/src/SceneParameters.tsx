@@ -315,8 +315,8 @@ function FieldParameterRow({ base, fieldId, rowLabel, table, allFields, availabl
 
 // The unified parameter page mirrors 「数据范围」: each dataset is one card laid out
 // target-first (controllable API input or controllable database field -> bound unified parameters).
-export function SceneParameters({ base, config, change, readOnly, tableResult, assets, catalogHref }: SceneEditProps & {
-  base: string; tableResult: ReturnType<typeof useLoad<SourceTable[]>>; assets: ReturnType<typeof useLoad<ParameterAsset[]>>; catalogHref: React.ReactNode
+export function SceneParameters({ base, config, change, readOnly, tableResult, assets, manager }: SceneEditProps & {
+  base: string; tableResult: ReturnType<typeof useLoad<SourceTable[]>>; assets: ReturnType<typeof useLoad<ParameterAsset[]>>; manager: React.ReactNode
 }) {
   const tables = tableResult.data ?? []
   const selected = unitParameterBindings(config)
@@ -474,8 +474,7 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
   }
 
   return <Card icon={SlidersHorizontal} title="统一参数" className="scene-parameters"
-    help={datasets.length > 0 ? '每个数据集只需关联用到的统一参数，也可以留空。调用方按参数编码传值，值会用于关联的字段或 API 入参。数据行过滤在「数据范围」中配置。' : undefined} actions={<>{catalogHref}
-    {!readOnly && <Button disabled={assets.loading} onClick={assets.reload}>刷新参数列表</Button>}</>}>
+    help={datasets.length > 0 ? '每个数据集只需关联用到的统一参数，也可以留空。调用方按参数编码传值，值会用于关联的字段或 API 入参。数据行过滤在「数据范围」中配置。' : undefined} actions={manager}>
     <div className="fields">
       {tableResult.loading && <Loading label="正在读取可用结果表" />}
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />

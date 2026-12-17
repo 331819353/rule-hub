@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"rulehub/internal/engine"
@@ -66,14 +67,20 @@ func TestBusinessAssetLayers(t *testing.T) {
 	if _, e = s.newBusinessAsset(rq, f, ""); e == nil {
 		t.Fatal("invisible field")
 	}
+	// 数据集没有局部参数定义，过滤中的局部参数在保存时拒绝，只接受固定值或统一参数。
 	f.Filter = &engine.Condition{FieldID: "city", Operator: "eq", Value: "杭州", Parameter: "place", ValueSource: "local"}
 	f.Fields = []assetField{{ID: "amount", Name: "销售收入"}}
+	if _, e = s.newBusinessAsset(rq, f, ""); e == nil {
+		t.Fatal("dataset filter accepted a local parameter")
+	}
+	// 运行时仍能解析旧定义中的局部参数，避免历史修订失效。
+	if c, err := tnt.filterBinding(f.Filter, map[string]any{"place": "宁波"}, 0); err != nil || c.Value != "宁波" || f.Filter.Value != "杭州" {
+		t.Fatal("parameter resolution", err)
+	}
+	f.Filter = &engine.Condition{FieldID: "city", Operator: "eq", Value: "杭州"}
 	second, e := s.newBusinessAsset(rq, f, "")
 	if e != nil {
 		t.Fatal(e)
-	}
-	if c, err := tnt.filterBinding(f.Filter, map[string]any{"place": "宁波"}, 0); err != nil || c.Value != "宁波" || f.Filter.Value != "杭州" {
-		t.Fatal("parameter resolution", err)
 	}
 	b, ok := s.resolveTable(tnt, second.Table.ID)
 	if !ok || b.Disabled || len(b.Table.Fields) != 1 || b.Registration.API == nil || len(tnt.assetChildren(east.Table.ID)) != 1 {
@@ -235,5 +242,14 @@ func TestServiceAssetGrants(t *testing.T) {
 	narrower, err := scope.serviceAssetGrants("conclusion-services", service, selected)
 	if _, added := narrower["first"]; added || err != nil {
 		t.Fatal("filter granted a missing upstream", err)
+	}
+}
+
+// TestAssetConditionTextShowsFieldComparison 字段间比较按 where 表达式展示两侧字段名。
+func TestAssetConditionTextShowsFieldComparison(t *testing.T) {
+	c := &engine.Condition{FieldID: "actual", Operator: "gt", RightFieldID: "target"}
+	got := assetConditionText(c, map[string]string{"actual": "实际", "target": "目标"})
+	if !strings.Contains(got, "where") || !strings.Contains(got, "实际 > 目标") {
+		t.Fatalf("field comparison text = %q", got)
 	}
 }

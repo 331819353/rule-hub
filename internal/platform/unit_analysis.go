@@ -247,8 +247,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	ctx = rq.r.Context()
 	originalScope := s.previewGrantScope(rq, datasets)
 	var opt *engine.RuleOptimization
-	if input.Optimization != nil && currentRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()) {
-		executed := executedRuleOptimization(*input.Optimization, input.Drafts.Logic, input.Drafts.Style)
+	if executed, ok := standingPolish(input.Optimization, input.Drafts.Logic, input.Drafts.Style, cfg.RuleDatasetIDs()); ok {
 		opt = &executed
 	} else {
 		draftOpt := draftRuleOptimization(input.Drafts)

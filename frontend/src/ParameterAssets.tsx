@@ -43,8 +43,12 @@ function formatReferenceSummary(refs?: ParameterReference[]): string {
   return refs.map(ref => `${referenceKindLabels[ref.kind] ?? ref.kind}「${ref.name || ref.code}」`).join('、')
 }
 
-export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation }: {
-  base: string; csrf: string; canManage: boolean; canTransfer: boolean; navigation: ReactNode
+/**
+ * 参数管理。页面模式带页头与导航；embedded 模式只渲染列表与新增、编辑弹窗，供分析单元等处在弹窗里直接管理参数。
+ * 新增、编辑、删除成功后调用 onChange，让调用方刷新自己持有的参数清单。
+ */
+export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation, embedded = false, onChange }: {
+  base: string; csrf: string; canManage: boolean; canTransfer: boolean; navigation?: ReactNode; embedded?: boolean; onChange?: () => void
 }) {
   const path = base + '/parameter-assets'
   const result = useLoad(signal => collect<ParameterAsset>('/catalog/parameter-assets', signal), '/catalog/parameter-assets')
@@ -123,6 +127,7 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
       dialog.current?.close()
       setFeedback('已保存「' + parameter.name + '」。')
       result.reload()
+      onChange?.()
     } catch (problem) {
       setError(problem)
     } finally {
@@ -130,10 +135,17 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
     }
   }
 
+  const addButton = canManage && <Button primary aria-haspopup="dialog" onClick={() => open()}><Plus size={17} />新增参数</Button>
+  const search = <SearchInput label="筛选参数" placeholder="按名称、编码或说明筛选" value={filter} onChange={event => setFilter(event.target.value)} />
+  // 弹窗内不再套卡片：筛选与新增并排放在顶部，列表直接跟随。
+  // 用普通函数而非组件包裹，避免每次渲染重建外层导致筛选框失焦。
+  const frame = (children: ReactNode) => embedded
+    ? <div className="fields parameter-manager"><div className="control-row parameter-manager-toolbar">{search}{addButton}</div>{children}</div>
+    : <Card icon={Braces} title="参数管理" actions={search}>{children}</Card>
   return <>
-    <PageHead title="参数与输出契约" actions={canManage && <Button primary aria-haspopup="dialog" onClick={() => open()}><Plus size={17} />新增参数</Button>} />
+    {!embedded && <PageHead title="参数与输出契约" actions={addButton} />}
     {navigation}
-    <Card icon={Braces} title="参数管理" actions={<SearchInput label="筛选参数" placeholder="按名称、编码或说明筛选" value={filter} onChange={event => setFilter(event.target.value)} />}>
+    {frame(<>
       {feedback && <Success>{feedback}</Success>}
       {result.loading && <Loading label="正在读取参数" />}
       <ErrorNotice error={result.error} retry={result.reload} />
@@ -153,14 +165,14 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
             <td data-label="说明" className="management-description row-description">{item.description || '—'}</td>
             {canManage && <td className="row-actions"><div className="actions management-table-actions"><Button className="compact-button" aria-label={'编辑' + item.name} aria-haspopup="dialog" onClick={() => open(item)}><Pencil size={15} />编辑</Button>
               <DeleteParameter item={item} path={item.scope ? recordPath(item.scope) : base} csrf={csrf} disabled={busy || refs.length > 0}
-                onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload() }} />
+                onDelete={() => { setFeedback('已删除「' + item.name + '」。'); result.reload(); onChange?.() }} />
               {canTransfer && <OwnerTransfer base={item.scope ? recordPath(item.scope) : base} kind="parameter-assets"
                 code={item.parameterId} ownerId={item.ownerId} csrf={csrf} compact onTransfer={result.reload} />}
             </div></td>}
           </tr>
         })}</tbody>
       </table></TableScroll> : visible && <Empty kind={term ? 'filter' : 'empty'}>{term ? '没有符合条件的参数。' : '还没有参数。'}</Empty>}
-    </Card>
+    </>)}
     {canManage && <dialog ref={dialog} className="dialog dialog-panes" aria-labelledby={headingId} onCancel={event => { if (busy) event.preventDefault() }}>
       <form className="dialog-form" aria-busy={busy} onSubmit={event => void save(event)}>
         <DialogHeading id={headingId} pending={busy}>{current ? '编辑参数' : '新增参数'}</DialogHeading>
@@ -276,4 +288,32 @@ function DeleteParameter({ item, path, csrf, disabled, onDelete }: {
     action={async () => { await admin(path + '/parameter-assets/' + encodeURIComponent(item.parameterId), { method: 'DELETE', csrf }); onDelete() }}>
     <Trash2 size={15} />删除
   </ConfirmAction>
+}
+
+/**
+ * “参数管理”按钮与弹窗：在当前页面打开参数清单，可直接新增、编辑参数，不跳转页面。
+ * 打开时与参数变更后都会调用 onChange，让调用方刷新可选参数。
+ */
+export function ParameterManagerDialog({ base, csrf, canManage, onChange }: {
+  base: string; csrf: string; canManage: boolean; onChange: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const headingId = useId()
+  const [opened, setOpened] = useState(false)
+  return <>
+    <Button aria-haspopup="dialog" onClick={() => { setOpened(true); dialog.current?.showModal() }}><Braces size={16} aria-hidden="true" />参数管理</Button>
+    <dialog ref={dialog} className="dialog dialog-wide parameter-manager-dialog" aria-labelledby={headingId}
+      onClose={event => {
+        // React 会把内层“新增/编辑参数”弹窗的 close 事件冒泡到这里，只处理外层弹窗自身的关闭。
+        if (event.target !== event.currentTarget) return
+        setOpened(false); onChange()
+      }}>
+      <DialogHeading id={headingId}>参数管理</DialogHeading>
+      <div className="dialog-body">
+        {/* 关闭后卸载，下次打开重新读取最新参数。 */}
+        {opened && <ParameterAssets base={base} csrf={csrf} canManage={canManage} canTransfer={false} embedded onChange={onChange} />}
+      </div>
+      <div className="dialog-actions"><Button onClick={() => dialog.current?.close()}>关闭</Button></div>
+    </dialog>
+  </>
 }

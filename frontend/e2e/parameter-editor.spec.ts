@@ -184,7 +184,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await page.locator('.page-head').getByRole('button', { name: '新建分析单元', exact: true }).click()
     await page.getByRole('textbox', { name: '名称', exact: true }).fill(sceneName)
     await page.getByRole('link', { name: '数据范围', exact: true }).click()
-    await page.getByRole('button', { name: '添加数据集', exact: true }).click()
+    await page.getByRole('button', { name: '批量选择数据集', exact: true }).click()
     const picker = page.getByRole('dialog', { name: '批量添加数据集' })
     await picker.getByRole('checkbox', { name: /postgresql events/ }).check()
     await picker.getByRole('button', { name: '添加所选数据集', exact: true }).click()

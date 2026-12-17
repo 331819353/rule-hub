@@ -34,7 +34,9 @@ func supportedOperator(kind, operator string) bool {
 	case "contains", "notContains":
 		return kind == "string"
 	}
-	return orderedType(kind) && slices.Contains([]string{"gt", "gte", "lt", "lte"}, operator)
+	// 文本也可比较大小，按字符逐位比较（适合定长编码、年月等），与数据库排序规则无关：
+	// 数据库不下推文本大小比较，统一在读取后按此规则过滤，结果一致。
+	return (orderedType(kind) || kind == "string") && slices.Contains([]string{"gt", "gte", "lt", "lte"}, operator)
 }
 
 func scalarComparisonOperator(operator string) bool {
@@ -191,11 +193,23 @@ func matchOperator(kind, operator string, left, right any) bool {
 	}
 	if operator == "contains" || operator == "notContains" {
 		ls, lok := left.(string)
-		rs, rok := right.(string)
-		if !lok || !rok {
+		if !lok {
 			return false
 		}
-		found := strings.Contains(strings.ToLower(ls), strings.ToLower(rs))
+		// 关键词可以是单个文本或文本列表：包含任一关键词即视为“包含”，不包含要求全部都不出现。
+		var words []any
+		switch r := right.(type) {
+		case string:
+			words = []any{r}
+		case []any:
+			words = r
+		default:
+			return false
+		}
+		found := slices.ContainsFunc(words, func(w any) bool {
+			ws, ok := w.(string)
+			return ok && strings.Contains(strings.ToLower(ls), strings.ToLower(ws))
+		})
 		return found == (operator == "contains")
 	}
 	result := compare(kind, left, right)

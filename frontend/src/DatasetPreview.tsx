@@ -8,20 +8,58 @@ import { Button, Card, DateInput, Empty, ErrorNotice, numericColumn, Select, Tab
 
 export type TrialParameter = {type: string; shape?: string; required?: boolean}
 export type TrialParameters = Record<string, TrialParameter>
-type TrialFilter = {id: string; value: string; operator: string}
+/** 预览条件。多值运算符（等于任一、包含任一关键词等）的取值放在 values，其余放在 value。 */
+type TrialFilter = {id: string; value: string; operator: string; values?: string[]}
 type Sample = {
   columns: {field: string; label: string; type: string}[]; rows: {data: Record<string,unknown>}[]
   count: number; nulls: Record<string,number>; duplicates: number; counts: number[]
 }
 
-const comparisons = {eq:'等于',neq:'不等于',gt:'大于',gte:'大于等于',lt:'小于',lte:'小于等于',contains:'包含',notContains:'不包含',isNull:'为空',isNotNull:'非空'}
+const comparisons = {eq:'等于',neq:'不等于',gt:'大于',gte:'大于等于',lt:'小于',lte:'小于等于',in:'等于任一',notIn:'不等于任一',contains:'包含任一关键词',notContains:'不含任何关键词',isNull:'为空',isNotNull:'非空'}
 
-/** 与查询引擎的类型约束对齐，文本和布尔字段不提供数值排序运算。 */
+/** 与查询引擎的类型约束对齐：文本也可比较大小（逐字比较，适合定长编码、年月）；布尔值只比较相等。 */
 function supportsComparison(type: string | undefined, operator: string) {
   if (operator==='isNull' || operator==='isNotNull') return true
   if (operator==='eq' || operator==='neq') return type!=='stringList'
+  if (operator==='in' || operator==='notIn') return type!=='stringList' && type!=='boolean'
   if (operator==='contains' || operator==='notContains') return type==='string'
-  return ['date','timestamp','integer','decimal'].includes(type||'')
+  return ['date','timestamp','integer','decimal','string'].includes(type||'')
+}
+
+/** 取多个值的运算符：等于任一、不等于任一按任一值精确匹配；包含任一关键词、不含任何关键词按子串匹配。 */
+export function multiValueOperator(operator?: string) {
+  return operator==='in' || operator==='notIn' || operator==='contains' || operator==='notContains'
+}
+
+/**
+ * 多值输入：一个输入框收集多个取值标签，不需要多个输入框。
+ * 回车、输入逗号（中英文）或粘贴多行文本即拆分为标签；点标签上的 × 或在空输入框按退格删除。
+ * 重复值自动忽略。
+ */
+export function ValuesInput({label, values, change, disabled, placeholder='输入后回车添加，可粘贴多行'}: {
+  label: string; values: string[]; change: (next: string[]) => void; disabled?: boolean; placeholder?: string
+}) {
+  const [draft,setDraft] = useState('')
+  /** 把一段文本按逗号与换行拆分，去空、去重后追加。 */
+  function add(text: string) {
+    const items = text.split(/[,，\n\r\t]/).map(v=>v.trim()).filter(Boolean)
+    setDraft('')
+    if (items.length) change([...values, ...items.filter((v,i)=>!values.includes(v) && items.indexOf(v)===i)])
+  }
+  return <label className="field values-field"><span className="field-label">{label}</span>
+    <span className="values-input" data-disabled={disabled || undefined}>
+      {values.map((v,i)=><span className="value-chip" key={v}>{v}
+        <button type="button" disabled={disabled} aria-label={'移除 '+v} onClick={e=>{e.preventDefault();change(values.filter((_,j)=>j!==i))}}><X size={12} aria-hidden/></button></span>)}
+      <input value={draft} disabled={disabled} aria-label={label} placeholder={values.length ? '' : placeholder} size={Math.max(8, contentSize(draft))}
+        onChange={e=>{ const text=e.target.value; if (/[,，]/.test(text)) add(text); else setDraft(text) }}
+        onPaste={e=>{ const text=e.clipboardData.getData('text'); if (/[,，\n\t]/.test(text)) { e.preventDefault(); add(draft+text) } }}
+        onKeyDown={e=>{
+          if (e.key==='Enter') { e.preventDefault(); add(draft) }
+          else if (e.key==='Backspace' && !draft && values.length) change(values.slice(0,-1))
+        }}
+        onBlur={()=>add(draft)}/>
+    </span>
+  </label>
 }
 
 /** 两种过滤表单共用运算符，避免页面提供引擎不支持的组合。 */
@@ -110,15 +148,18 @@ function inputField(path: string): Field {
   return {fieldId:path,alias,type:'string'}
 }
 
-/** 新建、修订及详情共用相同的试算口径。接口入参随上游请求发送，数据库字段按标识在返回数据中匹配。 */
-export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,queryInputFormats,disabled,parameterFields,filterFields,savedFilter,unavailable}: {
+/**
+ * 新建、修订及详情共用相同的试算口径。
+ * “对外参数”只作展示：接口数据集列出全部接口入参（不可操作），数据表列出全部已选字段，
+ * 提供 onExternalChange 时可移除并随数据集保存（external 为移除的字段标识）。对外参数不再
+ * 作为预览过滤项；预览时如需过滤，在“数据示例”中添加比较条件，只影响本次示例。
+ */
+export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,queryInputFormats,disabled,parameterFields,filterFields,savedFilter,unavailable,external=[],onExternalChange}: {
   base:string; csrf:string; body:{spec:unknown}|{id:string}; fields:Field[]; parameters?:TrialParameters; disabled?:boolean
   queryInputs?:string[]; queryInputFormats?:QueryInputFormats
   parameterFields?:ReactNode; filterFields?:ReactNode; savedFilter?:ReactNode; unavailable?:boolean
+  external?:string[]; onExternalChange?:(next:string[])=>void
 }) {
-  // 参数字段默认全部列出，只记录用户移除的字段和已填写的值，字段集合变化时自动跟随。
-  const [removed,setRemoved] = useState<string[]>([])
-  const [inputs,setInputs] = useState<Record<string,string>>({})
   const [filters,setFilters] = useState<TrialFilter[]>([])
   const [values,setValues] = useState<Record<string,string>>({})
   const [sample,setSample] = useState<Sample>()
@@ -128,27 +169,25 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
   const key = JSON.stringify([body,parameters,queryInputs,queryInputFormats])
   const api = queryInputs !== undefined
   const choices = queryInputs?.map(inputField) ?? fields
-  const rows = choices.filter(f=>!removed.includes(f.fieldId))
-  const hidden = choices.filter(f=>removed.includes(f.fieldId))
+  // 接口入参全部对外且不可移除；数据表按已保存的移除项分为对外和已移除两组。
+  const removable = !api && !!onExternalChange
+  const shown = api ? choices : choices.filter(f=>!external.includes(f.fieldId))
+  const hidden = api ? [] : choices.filter(f=>external.includes(f.fieldId))
   const canFilter = !!fields.length && filters.length<32 && filters.every(f=>f.id)
   const byId = new Map(fields.map(f=>[f.fieldId,f]))
 
-  // 取消过期请求，不能用前一份配置的结果覆盖当前反馈。取消保留的字段同时丢弃先前的试算值。
+  // 取消过期请求，不能用前一份配置的结果覆盖当前反馈；丢弃引用已不存在字段的条件与参数值。
   useEffect(()=>{
     setSample(undefined)
     setError(undefined)
     setBusy(false)
-    // 字段被取消保留或接口入参变化后，丢弃已不存在字段的试算值与移除记录。
-    const known = new Set(choices.map(f=>f.fieldId))
-    if (Object.keys(inputs).some(k=>!known.has(k))) setInputs(Object.fromEntries(Object.entries(inputs).filter(([k])=>known.has(k))))
-    if (removed.some(k=>!known.has(k))) setRemoved(removed.filter(k=>known.has(k)))
     if (filters.some(f=>f.id&&!byId.has(f.id))) setFilters(filters.filter(f=>!f.id||byId.has(f.id)))
     const stale = Object.keys(values).filter(k=>!Object.hasOwn(parameters,k))
     if (stale.length) setValues(Object.fromEntries(Object.entries(values).filter(([k])=>!stale.includes(k))))
     return ()=>request.current?.abort()
-  },[key,choices.map(f=>f.fieldId).join('\n'),inputs,removed,filters,values])
+  },[key,fields.map(f=>f.fieldId).join('\n'),filters,values])
 
-  /** 只提交已填写的参数字段，留空的字段不参与本次检索；已填写的值按字段类型校验。 */
+  /** 按当前定义读取示例，只追加本次填写的比较条件与试算参数，不修改已保存的定义。 */
   async function preview() {
     const controller = new AbortController()
     request.current = controller
@@ -156,21 +195,20 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
     setError(undefined)
     setSample(undefined)
     try {
-      const trial = Object.fromEntries(rows.flatMap(field=>{
-        const value = inputs[field.fieldId] ?? ''
-        if (!value.trim()) return []
-        return [[field.fieldId, trialValue('“'+(field.alias||field.fieldId)+'”的试算值',field,value)]]
-      }))
-      // 仅对本次数据示例追加比较条件，不修改上游保存的过滤定义。
-      const conditions = filters.map(({id,operator,value})=>{
+      const conditions = filters.map(({id,operator,value,values})=>{
         const field = byId.get(id)
         if (!field) throw new Error('请选择过滤字段，或移除未使用的条件。')
         const empty = operator==='isNull' || operator==='isNotNull'
-        return {fieldId:id,operator,value:empty ? undefined : trialValue('“'+(field.alias||id)+'”的过滤值', field, value)}
+        const label = '“'+(field.alias||id)+'”的过滤值'
+        if (multiValueOperator(operator)) {
+          const items = values || []
+          if (!items.length) throw new Error('请为'+label+'至少添加一个值。')
+          return {fieldId:id,operator,value:items.map(v=>trialValue(label, field, v))}
+        }
+        return {fieldId:id,operator,value:empty ? undefined : trialValue(label, field, value)}
       })
       const params = trialOverrides(parameters,values)
-      const payload = api ? {apiInputs:trial} : {fieldValues:trial}
-      const result = await admin<Sample>(base+'/datasets/preview',{method:'POST',csrf,signal:controller.signal,body:{...body,params,...payload,filters:conditions}})
+      const result = await admin<Sample>(base+'/datasets/preview',{method:'POST',csrf,signal:controller.signal,body:{...body,params,filters:conditions}})
       if (!controller.signal.aborted) setSample(result)
     } catch (e) {
       if (!controller.signal.aborted) setError(e)
@@ -179,12 +217,7 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
     }
   }
 
-  /** 移除字段时一并丢弃其试算值，恢复后从空值开始填写。 */
-  function remove(id:string) {
-    setRemoved(current=>[...current,id])
-    setInputs(current=>Object.fromEntries(Object.entries(current).filter(([k])=>k!==id)))
-  }
-  /** 字段的显示名称，与选择列表保持一致。 */
+  /** 对外参数的显示名称：接口入参显示可读层级，数据表字段附带类型。 */
   function fieldLabel(f:Field) {
     return (f.alias || f.columnName || f.fieldId)+(api ? '' : ' · '+(parameterTypes[f.type as ParameterType] || f.type))
   }
@@ -197,47 +230,55 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
   const subtitle = sample
     ? '读取 '+sample.counts[0]+' 行 · 输出 '+sample.count+' 行 · 重复 '+sample.duplicates+' 行 · 最多展示 60 行'
     : undefined
-  // 过滤参数统一为一组胶囊：接口数据集默认列出接口入参（随上游请求发送），数据库数据集默认列出全部字段（等值匹配）；
-  // 需要大于、包含、为空等比较时，再添加条件胶囊，作用于返回数据。
-  const filterHelp = (api
-    ? '已列出全部接口入参，留空的入参不随请求发送，沿用接口默认值。'
-    : '已列出当前数据集的全部字段，留空的字段不参与检索，多个值须同时匹配。')
-    + (filterFields ? '添加的条件会随数据集保存，可使用未保留的上游字段。' : '需要其他比较方式时可添加条件，条件只影响本次数据示例。')
+  const externalHelp = api
+    ? '接口数据集对外提供全部接口入参，仅作展示，不可移除，也不参与数据预览。'
+    : '数据表对外提供全部已选字段，仅作展示，不参与数据预览。'+(removable ? '可移除不需要对外的字段，随数据集保存。' : '')
+  // 数据过滤只属于定制数据集（过滤条件、统一参数）；直取接口的默认值是对外参数的取值，放在对外参数卡片里。
+  const definition = !!(savedFilter || filterFields || Object.keys(parameters).length)
   return <>
-    <Card icon={ListFilter} title="过滤参数" help={filterHelp}
+    <Card icon={ListFilter} title="对外参数" subtitle={(api?'接口入参 ':'字段 ')+shown.length+(hidden.length?' · 已移除 '+hidden.length:'')} help={externalHelp}
+      actions={removable && !!hidden.length && <div className="dataset-trial-restore">
+        <Select label="恢复字段" value="" onChange={e=>onExternalChange!(external.filter(k=>k!==e.target.value))}>
+          <option value="">{'已移除 '+hidden.length+' 项，选择后恢复'}</option>
+          {hidden.map(f=><option key={f.fieldId} value={f.fieldId}>{fieldLabel(f)}</option>)}
+        </Select>
+        <Button onClick={()=>onExternalChange!([])}><Plus size={16} aria-hidden/>恢复全部</Button>
+      </div>}>
+      {shown.length ? <ul className="dataset-trial-list" aria-label="对外参数">
+        {shown.map(f=>{
+          const label = fieldLabel(f)
+          return <li className="dataset-trial-pill dataset-external-pill" key={f.fieldId}>
+            <span>{label}</span>
+            {api && queryInputFormats?.[f.fieldId] && <small className="muted">{inputFormatHint(queryInputFormats[f.fieldId])}</small>}
+            {removable && <Button className="icon-button trial-pill-remove" aria-label={'移除对外参数 '+label} disabled={unavailable}
+              onClick={()=>onExternalChange!([...external,f.fieldId])}><X size={14} aria-hidden/></Button>}
+          </li>
+        })}
+      </ul> : <p className="muted" role="status">{api ? '该接口没有业务入参。' : '没有对外参数。'}</p>}
+      {parameterFields && <fieldset disabled={unavailable} className="hub-fieldset dataset-external-defaults">{parameterFields}</fieldset>}
+    </Card>
+    {definition && <Card icon={ListFilter} title="数据过滤" help={filterFields ? '过滤条件随数据集保存，可使用未保留的上游字段。' : '已保存的过滤条件；试算参数只影响本次数据示例。'}>
+      <fieldset disabled={unavailable} className="hub-fieldset hub-stack dataset-trial">
+        {savedFilter}
+        {filterFields}
+        <TrialOverrides parameters={parameters} values={values} change={setValues}/>
+      </fieldset>
+    </Card>}
+    <Card icon={Eye} title="数据示例" subtitle={subtitle} help="按当前设置读取数据，最多展示 60 行。需要过滤时添加比较条件，条件只影响本次数据示例。"
       actions={<>
-        {!!hidden.length && <div className="dataset-trial-restore">
-          <Select label={'恢复'+(api?'接口入参':'字段')} value="" onChange={e=>setRemoved(removed.filter(k=>k!==e.target.value))}>
-            <option value="">{'已移除 '+hidden.length+' 项，选择后恢复'}</option>
-            {hidden.map(f=><option key={f.fieldId} value={f.fieldId}>{fieldLabel(f)}</option>)}
-          </Select>
-          <Button onClick={()=>setRemoved([])}><Plus size={16} aria-hidden/>恢复全部</Button>
-        </div>}
         {!filterFields && <Button disabled={!canFilter || unavailable} onClick={()=>setFilters([...filters,{id:'',operator:'eq',value:''}])}>
           <Plus size={16} aria-hidden/>添加过滤条件</Button>}
+        <Button busy={busy} disabled={disabled||unavailable} onClick={preview}><Eye size={16} aria-hidden/>预览数据</Button>
       </>}>
-      <fieldset disabled={unavailable} className="hub-fieldset hub-stack dataset-trial">
-        {api && !choices.length && !filters.length && <p className="muted" role="status">该接口没有可填写的业务入参，可直接预览，或添加条件过滤返回数据。</p>}
-        {(!!rows.length || (!filterFields && !!filters.length)) && <ul className="dataset-trial-list" aria-label="过滤参数">
-          {rows.map(f=>{
-            const value = inputs[f.fieldId] ?? ''
-            const change = (next:string)=>setInputs(current=>({...current,[f.fieldId]:next}))
-            const label = fieldLabel(f)
-            // 参数胶囊：字段名 + 默认为空、随内容扩宽的输入框 + 移除图标；格式提示放在字段名旁的问号里。
-            return <li className="dataset-trial-pill" key={f.fieldId} data-filled={value.trim() ? '' : undefined}>
-              {api ? <TextInput label={label} value={value} size={contentSize(value)}
-                hint={(inputFormatHint(queryInputFormats?.[f.fieldId]) || '文本')+'。留空不传。'}
-                onChange={e=>change(e.target.value)}/> :
-                <TrialInput label={label} parameter={f} value={value} change={change} pill/>}
-              <Button className="icon-button trial-pill-remove" aria-label={'移除过滤参数 '+label} onClick={()=>remove(f.fieldId)}><X size={14} aria-hidden/></Button>
-            </li>
-          })}
-          {/* 条件胶囊：字段 · 比较方式 · 值，与参数胶囊排在同一组，控件名称仅供读屏软件读取。 */}
-          {!filterFields && filters.map((item,i)=>{
+      {!filterFields && !!filters.length && <fieldset disabled={unavailable} className="hub-fieldset dataset-trial">
+        <ul className="dataset-trial-list" aria-label="预览条件">
+          {/* 条件胶囊：字段 · 比较方式 · 值，控件名称仅供读屏软件读取。 */}
+          {filters.map((item,i)=>{
             const f = byId.get(item.id)
             const noValue = item.operator==='isNull' || item.operator==='isNotNull'
+            const filled = noValue || (multiValueOperator(item.operator) ? !!item.values?.length : !!item.value.trim())
             return <li className="dataset-trial-pill dataset-condition-pill" key={'condition-'+i}
-              data-filled={f && (noValue || item.value.trim()) ? '' : undefined}>
+              data-filled={f && filled ? '' : undefined}>
               <Select label="过滤字段" value={item.id} onChange={e=>{
                 const id=e.target.value
                 updateFilter(i,{id,operator:byId.get(id)?.type==='stringList'?'isNotNull':'eq',value:''})
@@ -245,23 +286,18 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
                 <option value="">选择字段</option>
                 {fields.map(field=><option key={field.fieldId} value={field.fieldId}>{field.alias||field.fieldId}</option>)}
               </Select>
-              <Select label="比较方式" value={item.operator} disabled={!f} onChange={e=>updateFilter(i,{...item,operator:e.target.value,value:''})}>
+              <Select label="比较方式" value={item.operator} disabled={!f} onChange={e=>updateFilter(i,{...item,operator:e.target.value,value:'',values:[]})}>
                 {comparisonOptions(f?.type).map(([k,n])=><option key={k} value={k}>{n}</option>)}
               </Select>
-              {!noValue && <TrialInput label="过滤值" parameter={f||{type:'string'}} disabled={!f} pill
-                value={item.value} change={value=>updateFilter(i,{...item,value})}/>}
+              {!noValue && (multiValueOperator(item.operator)
+                ? <ValuesInput label="过滤值" values={item.values||[]} disabled={!f} change={values=>updateFilter(i,{...item,values})}/>
+                : <TrialInput label="过滤值" parameter={f||{type:'string'}} disabled={!f} pill
+                  value={item.value} change={value=>updateFilter(i,{...item,value})}/>)}
               <Button className="icon-button trial-pill-remove" aria-label={'移除过滤字段 '+(i+1)} onClick={()=>updateFilter(i)}><X size={14} aria-hidden/></Button>
             </li>
           })}
-        </ul>}
-        {parameterFields}
-        {savedFilter}
-        {filterFields}
-        <TrialOverrides parameters={parameters} values={values} change={setValues}/>
-      </fieldset>
-    </Card>
-    <Card icon={Eye} title="数据示例" subtitle={subtitle} help="按当前设置读取数据，最多展示 60 行。"
-      actions={<Button busy={busy} disabled={disabled||unavailable} onClick={preview}><Eye size={16} aria-hidden/>预览数据</Button>}>
+        </ul>
+      </fieldset>}
       <ErrorNotice error={error}/>
       {unavailable ? <p className="muted">上游不可用，暂时无法预览。</p>
         : sample ? <SampleView sample={sample}/>

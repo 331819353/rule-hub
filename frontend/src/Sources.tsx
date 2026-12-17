@@ -20,7 +20,6 @@ type Props = {
   csrf: string
   capabilities: string[]
   haierIAMConfigured: boolean
-  navigation?: React.ReactNode
   link: (href: string, label: string) => React.ReactNode
   navigate: (href: string, options?: { replace?: boolean }) => void
 }
@@ -117,7 +116,7 @@ function sourceKey(source: Source) {
   return (source.scope || '') + '/' + source.sourceId
 }
 
-function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, navigation, link, navigate }: Props) {
+function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, link, navigate }: Props) {
   const path = '/catalog/sources'
   const result = useLoad(signal => collect<Source>(path, signal), path)
   const [filter, setFilter] = useState('')
@@ -141,7 +140,6 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, naviga
       actions={permitted(capabilities, 'source.create') && <CreateSourceDialog base={base} root={root} csrf={csrf}
         canTest={permitted(capabilities, 'source.test')} haierIAMConfigured={haierIAMConfigured}
         onCreated={created => navigate(sourceHref(root, created.sourceId))} />} />
-    {navigation}
     <div className="card-stack">
       {result.loading && <Loading shape="metrics" label="正在读取数据源概况" />}
       {items && <ManagementMetrics label="数据源概况" distribution={{
@@ -152,7 +150,7 @@ function SourceList({ base, root, csrf, capabilities, haierIAMConfigured, naviga
         { label: '数据库连接', value: items.filter(source => Object.hasOwn(databases, source.connectorType)).length, icon: Database, tint: 'violet' },
         { label: 'API 连接', value: items.filter(source => source.connectorType === 'api').length, icon: Cable, tint: 'mint' },
       ]} />}
-      <Card icon={Database} title={navigation ? '数据源' : undefined} actions={<SearchInput label="筛选数据源" ref={filterInput}
+      <Card icon={Database} title="数据源" actions={<SearchInput label="筛选数据源" ref={filterInput}
         placeholder="按名称、类型或地址筛选" value={filter} onChange={event => {
           setFilter(event.target.value)
           setFeedback('')

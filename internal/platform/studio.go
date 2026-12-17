@@ -48,7 +48,7 @@ type studioRun struct {
 
 // studioDictionary 以最新资产的业务编号解析输入，编译后始终改用不可变表标识。旧流程固定版本不走名称重绑定。
 func (s *Server) studioDictionary(rq *request, list operatorCatalog) chainDictionary {
-	d := chainDictionary{Parameters: availableParameters(rq, engine.Config{}), Datasets: map[string]string{}, Fields: map[string][]chainField{}, types: map[string]map[string]string{}, Library: list.cards(false), catalog: list}
+	d := chainDictionary{Parameters: availableParameters(rq, engine.Config{}), Datasets: map[string]string{}, DatasetNames: map[string]string{}, Fields: map[string][]chainField{}, types: map[string]map[string]string{}, Library: list.cards(false), catalog: list}
 	latest := map[string]*businessAsset{}
 	for _, a := range rq.tenant.Datasets {
 		if other := latest[a.Code]; other == nil || other.Revision < a.Revision {
@@ -62,6 +62,7 @@ func (s *Server) studioDictionary(rq *request, list operatorCatalog) chainDictio
 			continue
 		}
 		d.Datasets[id] = a.Code
+		d.DatasetNames[id] = a.Name
 		d.addInputScope(s, rq, engine.Config{}, engine.Dataset{DatasetID: id}, rq.tenant.assetBinding(a))
 		d.types[id] = map[string]string{}
 		for _, f := range a.Table.Fields {
@@ -366,7 +367,7 @@ func (d chainDictionary) studioGrouping(chain, instruction string) (string, stri
 			return "", ""
 		}
 	}
-	source, err := logicalID(d.Datasets, calls[0].str(0), "数据集")
+	source, err := d.datasetID(calls[0].str(0))
 	if err != nil {
 		return "", ""
 	}

@@ -190,6 +190,8 @@ export type PreviewSettings = {
   values: Record<string, string>
   datasetId?: string
   limit: number
+  /** 新建规则配置时点“生成润色”：先保存再跳转到正式地址，跳转后据此自动继续润色。 */
+  polish?: boolean
 }
 
 type PreviewProps = {
