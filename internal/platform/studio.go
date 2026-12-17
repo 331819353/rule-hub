@@ -332,7 +332,7 @@ func (s *Server) studioIndex(rq *request, d chainDictionary) (any, int, error) {
 			}
 		}
 	}
-	return body{"names": names, "operators": d.Library, "versions": versions, "flows": flows, "runs": runs, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters, "datasetParameters": datasetParameters}, 200, nil
+	return body{"names": names, "operators": d.Library, "operatorCategories": operatorCategories, "versions": versions, "flows": flows, "runs": runs, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters, "datasetParameters": datasetParameters}, 200, nil
 }
 
 // studioGrouping 只识别单表汇总要求中明确的分组。字段必须是所选数据集的
@@ -471,6 +471,12 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 	d := s.studioDictionary(rq, list)
 	if len(parts) == 1 && rq.r.Method == http.MethodGet {
 		return s.studioIndex(rq, d)
+	}
+	// GET studio/operators?category=&q= 按类别与关键词检索可用算子（含已发布的自订算子），
+	// 供 Agent 按用途查找算子，避免每次都读取完整清单。
+	if len(parts) == 2 && parts[1] == "operators" && rq.r.Method == http.MethodGet {
+		q := rq.r.URL.Query()
+		return body{"categories": operatorCategories, "operators": searchOperators(d.Library, q.Get("category"), q.Get("q"))}, 200, nil
 	}
 	if len(parts) != 2 || rq.r.Method != http.MethodPost {
 		return nil, 0, missing()

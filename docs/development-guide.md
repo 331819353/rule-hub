@@ -2,7 +2,7 @@
 
 ## 编制与回归入口
 
-规则计划的受限算子、精度和分组见 [calculation.go](../internal/engine/calculation.go)。新算子必须同时验证静态覆盖、授权明细路径、分组下推路径和业务解释。对外内容经 [compiledPayload](../internal/platform/compiled_runtime.go) 转义，不能向调用方暴露原始记录、内部 SQL 或模型文本。运行 [离线检查](../scripts/check-rulehub) 和 [本机验收](test-plan.md)，保留共用实例及项目 Schema。
+规则计划的受限算子、精度和分组见 [calculation.go](../internal/engine/calculation.go)。新算子必须同时验证静态覆盖、授权明细路径、分组下推路径和业务解释。每个算子都须归入一个用途类别（[operator_category.go](../internal/platform/operator_category.go) 的 `operatorCategoryOf`，漏填时 `TestEveryOperatorHasCategory` 失败）；已发布的自订与组合算子按首步推导类别，不写入定义，版本指纹不变。Agent 用 `GET /api/v1/studio/operators?category=<类别键或中文名>&q=<关键词>` 按用途检索，返回类别清单与匹配的算子卡片。对外内容经 [compiledPayload](../internal/platform/compiled_runtime.go) 转义，不能向调用方暴露原始记录、内部 SQL 或模型文本。运行 [离线检查](../scripts/check-rulehub) 和 [本机验收](test-plan.md)，保留共用实例及项目 Schema。
 
 > 外部 PostgreSQL 和 Redis 的连接参数见 [.env.example](../.env.example)。本机 `RULEHUB_DB_SCHEMA=rulehub`，平台启动时在该 Schema 内执行原有的[应用迁移](../internal/platform/migration.sql)。现有的业务数据源白名单和测试入口见[部署说明](deployment-guide.md)与[验收说明](test-plan.md)。历史连接类型仍可解析。
 

@@ -7,7 +7,7 @@ import { numericColumn, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, 
 import type { CenterProps } from './Centers'
 import { BindingReport, ChainParameters, type ChainBinding, type ChainDictionary } from './ChainParameters'
 import { TrialOverrides, trialOverrides, type TrialParameters } from './DatasetPreview'
-import type { OperatorEntry } from './OperatorChainEditor'
+import type { OperatorCategory, OperatorEntry } from './OperatorChainEditor'
 
 type Spec = {code:string; name:string; description?:string; chain:string; unit?:string; precision:number; suffix?:string; expected?:string}
 type Flow = Spec & {revision:number; updated:string; parents:string[]; output?:string}
@@ -17,7 +17,7 @@ type Trial = {bindings?:ChainBinding[];run:Run;table?:{columns:{id:string;name:s
 type Task = {job:string; status:string; message?:string; pages:number; rows:number; bytes:number; millis:number; peakTempBytes:number; result?:Trial}
 /** 流量和临时占用均以二进制单位显示，小响应保留精确字节数。 */
 function bytesLabel(n:number){return n>=1048576?(n/1048576).toFixed(1)+' MiB':(n||0).toLocaleString()+' B'}
-type Index = ChainDictionary & {names:Record<string,string>;datasets:Record<string,string>; datasetParameters:Record<string,TrialParameters>; fields:Record<string,{id:string;name:string;type:string}[]>;operators:OperatorEntry[];versions:Version[];flows:Flow[];runs:Run[]}
+type Index = ChainDictionary & {names:Record<string,string>;datasets:Record<string,string>; datasetParameters:Record<string,TrialParameters>; fields:Record<string,{id:string;name:string;type:string}[]>;operators:OperatorEntry[];operatorCategories?:OperatorCategory[];versions:Version[];flows:Flow[];runs:Run[]}
 type Props = CenterProps & {page:string; title:string; locateSavedFlow:(code:string)=>void}
 type Loaded = Props & {data:Index; reload:()=>void}
 const stages:Record<string,string>={source:'来源',relation:'多列与明细运算',input:'明细与分组',aggregate:'聚合',formula:'跨期与双侧',scale:'单位换算',result:'结果处理',custom:'已发布'}
@@ -53,17 +53,24 @@ function StageIcon({ stage }: { stage: string }) {
   return <span className="stage-icon" aria-hidden><Icon size={18} /></span>
 }
 
-/** 按业务词、方法、阶段及应用样式搜索授权清单，直接将真实调用样式传给编辑器。 */
-function Library({items,insert,drag}: {items:OperatorEntry[];insert?:(entry:OperatorEntry)=>void;drag?:(entry?:OperatorEntry)=>void}){
+/**
+ * 按业务词、方法、用途类别、阶段及应用样式搜索授权清单，直接将真实调用样式传给编辑器。
+ * 类别名称来自后端 operatorCategories；搜索词也匹配类别名，与 Agent 检索接口口径一致。
+ */
+function Library({items,categories=[],insert,drag}: {items:OperatorEntry[];categories?:OperatorCategory[];insert?:(entry:OperatorEntry)=>void;drag?:(entry?:OperatorEntry)=>void}){
   const [search,setSearch]=useState('')
   const [stage,setStage]=useState('')
-  const filtered=items.filter(o=>(!stage||stage===o.stage)&&[o.name,o.method,o.description,o.parameters,o.application].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
+  const [category,setCategory]=useState('')
+  const categoryName=(key?:string)=>categories.find(c=>c.key===key)?.name||''
+  const filtered=items.filter(o=>(!stage||stage===o.stage)&&(!category||category===o.category)&&[o.name,o.method,o.description,o.parameters,o.application,categoryName(o.category)].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   return <Card icon={Boxes} title={'算子清单 · '+filtered.length} actions={<>
     <SearchInput label="查找算子" placeholder="名称、方法或参数" value={search} onChange={e=>setSearch(e.target.value)}/>
+    <Select label="用途类别" value={category} onChange={e=>setCategory(e.target.value)}><option value="">全部类别</option>
+      {categories.filter(c=>items.some(o=>o.category===c.key)).map(c=><option key={c.key} value={c.key} title={c.description}>{c.name}</option>)}</Select>
     <Select label="处理阶段" value={stage} onChange={e=>setStage(e.target.value)}><option value="">全部阶段</option>
       {Object.entries(stages).filter(([key])=>items.some(o=>o.stage===key)).map(([key,v])=><option key={key} value={key}>{v}</option>)}</Select></>}>
     <div className={'hub-grid operator-grid'+(insert?' hub-library':'')}>{filtered.map(o=><article className="hub-tile" data-stage={o.stage} key={o.application} draggable={!!insert} onDragStart={e=>{drag?.(o);e.dataTransfer.effectAllowed='copy';e.dataTransfer.setData('text/plain',o.application)}} onDragEnd={()=>drag?.()}>
-      <div className="actions operator-name"><StageIcon stage={o.stage} /><strong>{o.name}</strong><Badge tone="primary">{stages[o.stage]}</Badge></div>
+      <div className="actions operator-name"><StageIcon stage={o.stage} /><strong>{o.name}</strong>{o.category&&<Badge tone="primary">{categoryName(o.category)}</Badge>}<Badge>{stages[o.stage]}</Badge></div>
       <small>{shapes[o.stage]}{o.execution && ' · '+o.execution.strategy}</small><p>{o.description}</p><p><b>参数</b>　{o.parameters}</p><code className="hub-code">{o.application}</code>
       {insert&&<Button onClick={()=>insert(o)}><Plus size={16} aria-hidden />{o.method==='datasource'?'设置来源':'插入 '+o.method}</Button>}
     </article>)}</div>{!filtered.length&&<Empty kind="filter">没有匹配的算子。</Empty>}
@@ -467,7 +474,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
         {saved&&!operatorEditor&&<small>可以从「加工流程」重新打开已保存的修订。</small>}
       </div>
     </Card>
-    <Library items={library} insert={entry=>insert(entry)} drag={drag}/>
+    <Library items={library} categories={data.operatorCategories} insert={entry=>insert(entry)} drag={drag}/>
     </div>
     {trial&&<TrialResult result={trial}/>}
   </fieldset>
@@ -511,7 +518,7 @@ export function Studio(props: Props) {
   return <>
     <PageHead title={title} help={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
       actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}{page==='runs'&&link(root+'/debug','执行调试')}{['designer','debug'].includes(page)&&link(root+'/flows','加工流程')}</>}/>
-    {page==='operators'?<Library items={index.data.operators.filter(o=>o.stage!=='custom')}/>:
+    {page==='operators'?<Library items={index.data.operators.filter(o=>o.stage!=='custom')} categories={index.data.operatorCategories}/>:
       page==='operator-versions'?<Versions {...context}/>:page==='runs'?<Runs {...context}/>:page==='flows'?<Drafts {...context}/>:
       custom&&!query.has('new')&&!query.has('code')?<><Drafts {...context}/><Versions {...context}/></>:<Editor {...context}/>}
   </>
