@@ -289,3 +289,56 @@ func TestSourceAPIWithSharedPostgres(t *testing.T) {
 		t.Fatal("page budget not enforced before request")
 	}
 }
+
+// TestSourceAPIMultipleRecordPaths 用同一条共享库查询生成门店和订单两个数组。
+// 在传输边界核对序列化和独立的路径推断，不创建连接登记、测试库或临时监听服务。
+func TestSourceAPIMultipleRecordPaths(t *testing.T) {
+	if os.Getenv("RULEHUB_VERIFY_PGVECTOR") != "1" {
+		t.Skip("requires configured project PostgreSQL")
+	}
+	db, err := sharedservices.OpenPostgres(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var stores, orders int
+	if err := db.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM rulehub_http_demo_stores),
+		(SELECT count(*) FROM rulehub_http_demo_orders)`).Scan(&stores, &orders); err != nil || stores == 0 || orders == 0 {
+		t.Fatal("existing project example tables are required", err)
+	}
+	const base = "https://records.example.invalid"
+	tester, err := NewRestrictedTester(false, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tester.client.Transport = apiTestTransport(func(req *http.Request) (*http.Response, error) {
+		q := req.URL.Query()
+		if len(q) != 4 || q.Get("areas") != "east,west" || len(q["areas"]) != 1 || q.Get("ids") != `[1,2]` ||
+			q.Get("opts") != `{"names":["a,b","c"]}` || !slices.Equal(q["tags"], []string{"a", "b"}) {
+			t.Fatal("unexpected query formats")
+		}
+		var data []byte
+		err := db.QueryRow(req.Context(), `SELECT json_build_object('data', json_build_object(
+			'orders',(SELECT json_agg(json_build_object('orderId',order_id,'quantity',quantity) ORDER BY order_id) FROM rulehub_http_demo_orders),
+			'stores',(SELECT json_agg(json_build_object('storeId',store_id,'city',city) ORDER BY store_id) FROM rulehub_http_demo_stores)))`).Scan(&data)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	cfg := Config{BaseURL: base, RecordsPath: "data.orders", QueryInputFormats: map[string]string{"/ids": "array", "/opts": "json", "/tags": "repeat"}}
+	cred := Credentials{QueryParams: "areas=&ids=&opts=&tags="}
+	for _, tc := range []struct {
+		path, field string
+		size        int
+	}{{"data.orders", "orderId", orders}, {"data.stores", "storeId", stores}} {
+		ep := cfg.ResultEndpoint()
+		ep.RecordsPath = tc.path
+		ep.InputValues = map[string]any{"/areas": []any{"east", "west"}, "/ids": []any{1, 2}, "/opts": `{"names":["a,b","c"]}`, "/tags": "a,b"}
+		result, err := tester.DiscoverResult(t.Context(), cfg, cred, ep)
+		if err != nil || result.RowCount != tc.size || result.RecordsPath != tc.path || !slices.ContainsFunc(result.Columns, func(col DiscoveredColumn) bool { return col.Name == tc.field }) {
+			t.Fatalf("wrong response at %s: rows=%d err=%v", tc.path, result.RowCount, err)
+		}
+		t.Logf("%s: %d rows", tc.path, result.RowCount)
+	}
+}

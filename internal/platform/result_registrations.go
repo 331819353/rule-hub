@@ -24,6 +24,8 @@ type resultRegistration struct {
 	API           *apiconnection.ResultEndpoint `json:"api,omitempty"`
 	// FollowsSource 只标记连接自动生成的结果，手工登记的路径、游标和字段范围独立保留。
 	FollowsSource bool `json:"followsSource,omitempty"`
+	// AdditionalRecords 复用来源的取数和分页配置，但保留此数组独立的名称和记录路径。
+	AdditionalRecords bool `json:"additionalRecords,omitempty"`
 	// PendingRefresh 记录停用期间对取数路径或分页的修改，重新启用前必须核对新响应。
 	PendingRefresh bool `json:"pendingRefresh,omitempty"`
 	// SampleValues keeps, per field id, the distinct values a low-cardinality
@@ -172,6 +174,8 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseStatus):
 		return upstreamStatusError(err)
+	case errors.Is(err, apiconnection.ErrTokenUnavailable):
+		return issue(503, "SOURCE_UNAVAILABLE", "令牌接口未返回可用令牌，请检查数据源的令牌请求内容与令牌字段", "")
 	default:
 		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果，请检查数据源连接和读取权限", "")
 	}
@@ -185,6 +189,10 @@ func resultSourceError(ctx context.Context, err error) error {
 func upstreamStatusError(err error) error {
 	code, ok := apiconnection.ResponseStatusCode(err)
 	status := fmt.Sprintf("（HTTP %d）", code)
+	// 带上上游错误说明（如 problem+json 的 title），便于定位被拒原因。
+	if message := apiconnection.ResponseStatusMessage(err); message != "" {
+		status = fmt.Sprintf("（HTTP %d：%s）", code, message)
+	}
 	switch {
 	case !ok:
 		return issue(503, "SOURCE_UNAVAILABLE", "接口返回了非成功状态，请检查数据源配置", "")
@@ -373,6 +381,7 @@ func defaultResultAlias(name string) string {
 
 func (s *Server) deleteLocalResult(rq *request, entry resultRegistration) (any, int, error) {
 	id := entry.Table.ID
+	rq.detachUnusedAPIBases(id)
 	codes, restricted := rq.tenant.assetReferences(id, rq, rq.userDataGrants())
 	if restricted {
 		return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "结果表仍有受限引用，请联系数据负责人核对后再删除。", "")

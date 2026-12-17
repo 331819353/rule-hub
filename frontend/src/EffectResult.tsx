@@ -56,7 +56,7 @@ export type RulePreviewRunRequest = {
 
 /**
  * Displays the historical unit conclusion preview or runs a manually requested
- * generation via Go's rule-configuration MCP service and the unified Pi Agent.
+ * generation via Go's rule-configuration MCP service and the DeerFlow agent.
  */
 export function RuleEffectResults({ path, csrf, datasets, history, historyLoading, runRequest, onRunningChange, onComplete }: {
   path: string
@@ -428,7 +428,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
       .filter(([k, v]) => Boolean(k && v)),
   )
 
-  return <Card icon={FileBarChart2} title="效果预览" className="topic-effect-card" actions={<>
+  return <Card icon={FileBarChart2} title="效果预览" className="topic-effect-card"
+    help={compiled ? '按已核对的规则发布版本预览。草稿中的规则需通过试算并发布后才会生效。' : undefined} actions={<>
     <Button primary={names.length === 0} className="compact-button" busy={running} disabled={!body || running}
       onClick={() => triggerGenerate(hasHistory || hasDisplayedResult)}>
       {running ? '正在生成…' : hasHistory || hasDisplayedResult ? '重新生成预览' : '生成预览'}
@@ -436,7 +437,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     {backAction}{closeAction}
   </>}>
     <div className="fields topic-preview-body">
-      {compiled ? <p className="muted">按已核对的规则发布版本预览。草稿中的规则需通过试算并发布后才会生效。</p>
+      {compiled ? null
         : <label className="check" title="开启时使用各规则配置及其分析单元最新保存的草稿；关闭时使用主题绑定的发布版本">
         <input type="checkbox" checked={useDrafts} onChange={event => setUseDrafts(event.target.checked)} />
         使用最新草稿预览（未发布的规则与分析单元修改也会生效）

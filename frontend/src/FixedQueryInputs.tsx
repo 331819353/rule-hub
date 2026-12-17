@@ -1,3 +1,6 @@
+import type { QueryInputFormat, QueryInputFormats } from './api'
+import { HelpTip } from './ui'
+
 type QueryFields = Record<string, unknown>
 const controlCharacter = /[\u0000-\u001f\u007f-\u009f]/
 
@@ -81,16 +84,67 @@ function nestedInputs(base: string, value: unknown): string[] {
   return paths
 }
 
-/** 编辑和新增都使用表单正在显示的同一份查询串，避免重复读取以及回填时覆盖用户输入。 */
-export function FixedQueryInputs({ draft, disabled }: {
-  draft: ReturnType<typeof parseFixedQuery>; disabled: boolean
+/** 与连接器保持相同的格式名称，试算、默认值和分析单元共享示例。 */
+export const inputFormatLabels: Record<QueryInputFormat, string> = {
+  text: '文本（逗号分隔）', array: '数组', json: 'JSON', repeat: '重复参数',
+}
+
+/** 仅展示格式示例，避免将保存的真实查询值带入分析页。 */
+export function inputFormatHint(format: QueryInputFormat = 'text') {
+  return {
+    text: '文本 · A,B', array: '数组 · ["A","B"]', json: 'JSON · {"codes":["A","B"]}', repeat: '重复参数 · key=A&key=B',
+  }[format]
+}
+
+/** 固定查询中分页和认证位置由连接器独占，不向用户提供格式选择。 */
+export function businessQueryInputs(fields: QueryFields, cursor?: string, size?: string) {
+  return controllableQueryInputs(fields).filter(path => {
+    const keys = queryInputKeys(path)
+    return keys[0] !== cursor?.trim() && keys[0] !== size?.trim() &&
+      !keys.some(key => /^(authorization|cookie|password|passwd|secret|clientsecret|apikey|accesskey|accesskeyid|accesstoken|refreshtoken|token|sign|signature|sessionid|bearer|auth|privatekey|secretkey)$/.test(key.toLowerCase().replace(/[-_.]/g, '')))
+  })
+}
+
+/** 保留原始固定查询文本，格式另存为路径映射。一个文档与子项不能同时设置转换规则。 */
+export function FixedQueryInputs({ draft, disabled, paths, formats, change }: {
+  draft: ReturnType<typeof parseFixedQuery>; disabled: boolean; paths: string[]
+  formats: QueryInputFormats; change: (value: QueryInputFormats) => void
 }) {
   if (draft.error) return <p className="field-error" role="alert">{draft.error}</p>
-  const paths = controllableQueryInputs(draft.parameters)
   if (!paths.length) return null
+
+  /** 选择默认文本时移除覆盖，让其下的嵌套位置可以单独配置。 */
+  function select(path: string, format: QueryInputFormat) {
+    const next = {...formats}
+    if (format === 'text') delete next[path]
+    else next[path] = format
+    change(next)
+  }
+
   return <fieldset className="query-choices" disabled={disabled}>
-    <legend>可控参数</legend>
-    <p className="muted">固定查询参数全部作为可控参数列出。未映射时使用这里的固定值，映射后使用统一参数或数据集配置的值。</p>
-    <ul>{paths.map(path => <li key={path}><span className="query-input-name">{queryInputLabel(path)}</span></li>)}</ul>
+    <legend>可控参数<HelpTip label="可控参数说明" text="按入参选择发送格式。文本用英文逗号分隔，数组可填 A,B 或 JSON 数组。JSON 请填完整对象或数组。" /></legend>
+    {/* 表格展示：名称、发送格式、示例三列，不设表头；参数较多时在表格内滚动。 */}
+    <div className="table-scroll query-choices-table" tabIndex={0} role="region" aria-label="可控参数列表">
+      <table>
+        <tbody>{paths.map(path => {
+          const format = formats[path] ?? 'text'
+          const overlap = Object.keys(formats).some(other => path.startsWith(other+'/') || other.startsWith(path+'/'))
+          const name = queryInputLabel(path)
+          return <tr key={path}>
+            <th scope="row" className="query-input-name">{name}</th>
+            <td>
+              <span className="select-control select-plain">
+                <select aria-label={name+' 的入参格式'} value={format} disabled={overlap}
+                  onChange={e=>select(path,e.target.value as QueryInputFormat)}>
+                  {Object.entries(inputFormatLabels).filter(([key])=>key!=='repeat'||!path.slice(1).includes('/')).map(([key,label])=>
+                    <option value={key} key={key}>{label}</option>)}
+                </select>
+              </span>
+            </td>
+            <td className="query-input-example">{overlap ? '已设置父项或子项格式' : <code>{inputFormatHint(format).replace(/^[^·]+·\s*/, '')}</code>}</td>
+          </tr>
+        })}</tbody>
+      </table>
+    </div>
   </fieldset>
 }

@@ -57,19 +57,19 @@ func (s *Server) autoRegisterLocalResult(rq *request) (any, int, error) {
 		orgs = nil
 		input.OrganizationColumn = ""
 	}
-	return s.autoRegisterAPIResult(rq, input.SourceID, name, input.OrganizationColumn, orgs, isolated)
+	return s.discoverAndRegister(rq, input.SourceID, name, input.OrganizationColumn, orgs, "")
 }
 
-// autoRegisterAPIResult reads a real response and registers what it finds. The
-// registration form asks for record paths, scalar types and a stable sort key --
-// none of which business users can answer. All three are already present in the
-// response, so the platform derives them and the user only reviews the result.
-func (s *Server) autoRegisterAPIResult(rq *request, sourceID, name, organizationColumn string, organizations []string, isolated bool) (any, int, error) {
+// discoverAndRegister 在验证过的同一端点上切换记录数组，主结果留空时仍按来源配置自动识别。
+func (s *Server) discoverAndRegister(rq *request, sourceID, name, organizationColumn string, organizations []string, records string) (any, int, error) {
 	settings, credentials, err := s.apiResultSettings(rq, sourceID)
 	if err != nil {
 		return nil, 0, err
 	}
 	endpoint := settings.ResultEndpoint()
+	if records != "" {
+		endpoint.RecordsPath = records
+	}
 	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
 	found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)
@@ -231,16 +231,14 @@ func (s *Server) registerSourceDataset(rq *request, sourceID string) (string, []
 	if !ok || source.API == nil || source.API.AuthType == "haier_iam" || source.Disabled {
 		return "", nil, nil
 	}
-	for _, entry := range rq.tenant.ResultRegistrations {
-		if entry.Table.SourceID == sourceID {
-			return "", nil, nil
-		}
+	if len(s.sourceRegisteredTableIDs(rq.tenant, sourceID)) > 0 {
+		return "", nil, s.ensureSourceBases(rq, sourceID)
 	}
 	name := strings.TrimSpace(source.Name)
 	if name == "" {
 		name = "接口结果"
 	}
-	view, _, err := s.autoRegisterAPIResult(rq, sourceID, name, "", nil, true)
+	view, _, err := s.discoverAndRegister(rq, sourceID, name, "", nil, "")
 	if err != nil {
 		return "", nil, err
 	}

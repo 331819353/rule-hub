@@ -157,7 +157,7 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 		return nil, 0, apiValidationProblem(err)
 	}
 	for _, registered := range rq.tenant.ResultRegistrations {
-		if registered.Table.SourceID == sourceID && registered.API != nil && registered.API.Path == endpoint.Path && registered.API.RecordsPath == endpoint.RecordsPath {
+		if registered.Table.SourceID == sourceID && registered.API != nil && apiResultKey(registered.API.Path, registered.API.RecordsPath) == apiResultKey(endpoint.Path, endpoint.RecordsPath) {
 			return nil, 0, issue(409, "DUPLICATE_CODE", "此连接的接口结果已登记", "/api/path")
 		}
 	}
@@ -188,6 +188,11 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 		rq.tenant.ResultRegistrations = make(map[string]resultRegistration)
 	}
 	rq.tenant.ResultRegistrations[table.ID] = entry
+	if _, err := s.ensureAPIBase(rq, table.ID); err != nil {
+		// 自动探测可能仅返回提示，因此失败时撤回本次未完整登记的结果。
+		delete(rq.tenant.ResultRegistrations, table.ID)
+		return nil, 0, err
+	}
 	rq.audit("resultTable.register", table.ID)
 	return s.resultRegistrationView(rq.tenant, entry), http.StatusCreated, nil
 }

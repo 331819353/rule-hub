@@ -191,6 +191,9 @@ export type Pagination = {
   strict?: boolean
 }
 
+export type QueryInputFormat = 'text' | 'array' | 'json' | 'repeat'
+export type QueryInputFormats = Record<string, QueryInputFormat>
+
 export type Source = {
   scope?: string
   ownerId?: string
@@ -210,10 +213,19 @@ export type Source = {
   authType?: SourceAuthType
   authHeader?: string
   authPrefix?: string
+  /** standard 鉴权的 API Key 位置，缺省为请求头。 */
+  authIn?: SourceAuthIn
+  /** HTTP Basic 鉴权的用户名，密码只保存在加密凭据中。 */
+  authUsername?: string
+  /** 动态令牌的令牌接口，令牌请求内容只保存在加密凭据中。 */
+  tokenEndpoint?: TokenEndpoint
+  /** POST 请求体格式，缺省为 JSON。 */
+  bodyFormat?: BodyFormat
   recordsPath?: string
   headersConfigured?: boolean
   queryParamsConfigured?: boolean
   queryInputs?: string[]
+  queryInputFormats?: QueryInputFormats
   apiAuthorized?: boolean
   datasetMessage?: string
   datasetNotes?: string[]
@@ -224,7 +236,10 @@ export type Source = {
   capabilities?: string[]
 }
 export type OracleProtocol = '' | 'tcp' | 'tcps'
-export type SourceAuthType = 'none' | 'standard' | 'haier_iam'
+export type SourceAuthType = 'none' | 'standard' | 'basic' | 'token' | 'haier_iam'
+export type SourceAuthIn = '' | 'header' | 'query' | 'cookie'
+export type BodyFormat = '' | 'json' | 'form' | 'xml'
+export type TokenEndpoint = { url?: string; method?: SourceMethod; format?: 'form' | 'json'; from?: 'body' | 'cookie'; field?: string; expiresField?: string }
 export type SourceMethod = 'GET' | 'POST'
 export type BaseURLCheck = { reachable: boolean; httpStatus?: number; elapsedMs: number; message: string }
 export type SourceConnectionTest = { status: string; testedAt?: string; message?: string; request?: string; generatedTableId?: string; generateMessage?: string; generateNotes?: string[] }
@@ -259,6 +274,10 @@ export type SourceTable = ResultTable & {
   sourceName: string
   connectorType?: string
   queryInputs?: string[]
+  queryInputFormats?: QueryInputFormats
+  recordsPath?: string
+  baseDatasetIds?: string[]
+  additionalRecords?: boolean
   schema?: string
   table?: string
   registered?: boolean
@@ -284,7 +303,7 @@ export async function ensureSourceDatasets(
   base: string,
   sourceId: string,
   csrf: string,
-  body: { items?: { schema: string; table: string; name?: string }[]; refresh?: boolean },
+  body: { items?: { schema: string; table: string; name?: string }[]; refresh?: boolean; recordsPath?: string; name?: string },
   signal?: AbortSignal,
 ): Promise<SourceTable[]> {
   const res = await admin<Collection<SourceTable>>(base + '/sources/' + encodeURIComponent(sourceId) + '/datasets/ensure', {

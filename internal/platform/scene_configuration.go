@@ -309,6 +309,11 @@ func (s *Server) datasetAPIInputIssues(rq *request, dataset engine.Dataset, bind
 		path := fmt.Sprintf("%s/apiInputFilters/%d", base, j)
 		checkInput(filter.Input, path)
 		for k, value := range filter.Values {
+			if value.Fixed != "" {
+				if err := rq.tenant.checkAPIValue(binding.Table.SourceID, filter.Input, value.Fixed, path); err != nil {
+					addIssue(fmt.Sprintf("%s/values/%d/fixed", path, k), asProblem(err).Message)
+				}
+			}
 			if value.ParameterID != "" {
 				checkAsset(value.ParameterID, fmt.Sprintf("%s/values/%d/parameterId", path, k))
 			}

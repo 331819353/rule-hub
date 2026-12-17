@@ -94,7 +94,7 @@ export function SceneLocalParameters({ parameters, change, bind, updateBoth, rea
     change(parameters.map(parameter => parameter.localParameterId === id ? { ...parameter, ...fields } : parameter))
   }
 
-  return <Card icon={SlidersHorizontal} title="局部参数" subtitle="在此设置本分析单元共用的科目等取值，可一次绑定到多个数据集。"
+  return <Card icon={SlidersHorizontal} title="局部参数" help="在此设置本分析单元共用的科目等取值，可一次绑定到多个数据集。"
     actions={!readOnly && <AddButton onClick={() => change([...parameters, {
       localParameterId: 'local_' + crypto.randomUUID(), name: '', type: 'string', values: [''],
     }])}>添加局部参数</AddButton>}>

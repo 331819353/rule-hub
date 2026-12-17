@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 )
@@ -1512,7 +1513,7 @@ func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID st
 	if err := s.applyDatasetAPIInputFilters(rq, &cfg, datasetID, params); err != nil {
 		return cfg, err
 	}
-	s.assembleAPIInputValues(&cfg, shared, caller)
+	s.assembleAPIInputValues(&cfg, shared, caller, rq.datasetFormats(cfg, datasetID))
 	if len(cfg.ChainInputs) > 0 {
 		if cfg.APIInputValues == nil {
 			cfg.APIInputValues = map[string]any{}
@@ -1534,7 +1535,7 @@ func (s *Server) datasetQueryConfig(rq *request, cfg engine.Config, datasetID st
 // caller's unified value and the values the controllable parameters supply. A
 // filter and a unified value on one position are concatenated rather than one
 // replacing the other, in that order.
-func (s *Server) assembleAPIInputValues(cfg *engine.Config, shared map[string]any, caller map[string][]any) {
+func (s *Server) assembleAPIInputValues(cfg *engine.Config, shared map[string]any, caller map[string][]any, formats map[string]string) {
 	if len(shared) == 0 && len(caller) == 0 && len(cfg.APIInputValues) == 0 {
 		return
 	}
@@ -1570,15 +1571,27 @@ func (s *Server) assembleAPIInputValues(cfg *engine.Config, shared map[string]an
 			members = append(members, inputMembers(unified)...)
 		}
 		members = appendUniqueMembers(members, caller[path])
+		_, wasList := filtered[path].([]any)
+		_, sharedList := unified.([]any)
 		if len(members) == 0 {
+			// 显式空数组仍覆盖连接默认值。只有调用方未提供取值时才沿用默认值。
+			if (wasList || sharedList) && (formats[path] == "array" || formats[path] == "json") {
+				cfg.APIInputValues[path] = []any{}
+				continue
+			}
 			delete(cfg.APIInputValues, path)
 			continue
 		}
-		concatenated := hasUnified || len(caller[path]) > 0
+		// 数组与 JSON 留到连接器一次性编码，提前拼接会破坏成员内部的逗号和数据类型。
+		concatenated := (formats[path] == "" || formats[path] == "text") && (hasUnified || len(caller[path]) > 0)
 		if cfg.APIInputValues == nil {
 			cfg.APIInputValues = make(map[string]any, len(filtered))
 		}
-		cfg.APIInputValues[path] = apiInputValue(members, concatenated)
+		if (wasList || sharedList || len(members) > 1) && formats[path] != "" && formats[path] != "text" {
+			cfg.APIInputValues[path] = members
+		} else {
+			cfg.APIInputValues[path] = apiInputValue(members, concatenated)
+		}
 	}
 }
 
@@ -1648,6 +1661,7 @@ func (s *Server) datasetAPIInputParamMembers(rq *request, cfg *engine.Config, da
 	if !ok || len(dataset.APIInputParams) == 0 {
 		return nil, nil
 	}
+	formats := rq.datasetFormats(*cfg, datasetID)
 	resolved := make(map[string][]any, len(dataset.APIInputParams))
 	for _, param := range dataset.APIInputParams {
 		for _, id := range param.ParameterIDs {
@@ -1668,6 +1682,11 @@ func (s *Server) datasetAPIInputParamMembers(rq *request, cfg *engine.Config, da
 					continue
 				}
 				value = fallback
+			}
+			if format := formats[param.Input]; format == "array" || format == "json" {
+				value = (topicSearchParameter{Type: asset.Type}).apiInputValue(value)
+				resolved[param.Input] = append(resolved[param.Input], inputMembers(value)...)
+				continue
 			}
 			if bounds, ok := value.(searchRange); ok {
 				encoded, err := json.Marshal((topicSearchParameter{Type: asset.Type}).apiInputValue(bounds))
@@ -1730,9 +1749,11 @@ func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, da
 	if !ok || len(dataset.APIInputFilters) == 0 {
 		return nil
 	}
+	formats := rq.datasetFormats(*cfg, datasetID)
 	values := make(map[string]any, len(dataset.APIInputFilters))
 	for _, filter := range dataset.APIInputFilters {
 		members := make([]any, 0, len(filter.Values))
+		explicitList := false
 		for _, value := range filter.Values {
 			if value.LocalParameterID != "" {
 				local := cfg.LocalParameter(value.LocalParameterID)
@@ -1744,6 +1765,21 @@ func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, da
 				continue
 			}
 			if value.ParameterID == "" {
+				// 只解析一次结构化固定值，保留 JSON 内部逗号、数组成员类型和顺序。
+				format := formats[filter.Input]
+				if format == "json" || format == "array" || format == "repeat" {
+					doc, err := apiconnection.QueryValue(format, value.Fixed)
+					if err != nil {
+						return badConfig("/config/datasets", err.Error())
+					}
+					if format == "json" {
+						members = append(members, doc)
+					} else {
+						explicitList = true
+						members = append(members, inputMembers(doc)...)
+					}
+					continue
+				}
 				// An author may type several values separated by commas in one field.
 				for _, member := range strings.Split(value.Fixed, ",") {
 					if member = strings.TrimSpace(member); member != "" {
@@ -1761,15 +1797,17 @@ func (s *Server) applyDatasetAPIInputFilters(rq *request, cfg *engine.Config, da
 				continue
 			}
 			if list, ok := resolved.([]any); ok {
+				explicitList = true
 				members = append(members, list...)
 				continue
 			}
 			members = append(members, resolved)
 		}
-		if len(members) == 0 {
+		structured := formats[filter.Input] == "array" || formats[filter.Input] == "json"
+		if len(members) == 0 && !(explicitList && structured) {
 			continue
 		}
-		if len(members) == 1 {
+		if len(members) == 1 && formats[filter.Input] != "array" && formats[filter.Input] != "repeat" && !(explicitList && structured) {
 			values[filter.Input] = members[0]
 		} else {
 			values[filter.Input] = members

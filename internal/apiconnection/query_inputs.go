@@ -56,7 +56,12 @@ func validateQueryInputs(cfg Config) error {
 // Every fixed parameter is bindable by default, so the saved query only has to contain
 // the key each declared position starts from.
 func NormalizeSourceCredentials(cfg Config, credentials Credentials, retained []string) (Credentials, error) {
+	// 测试和读取时按格式发送，持久化仍保存原始模板，以便更改格式或编辑嵌套位置。
+	raw := credentials.QueryParams
 	credentials, err := NormalizeCredentials(cfg, credentials)
+	if err == nil && len(cfg.QueryInputFormats) > 0 {
+		credentials.QueryParams, err = normalizeQueryParams(raw)
+	}
 	if err != nil || len(cfg.QueryInputs) == 0 {
 		return credentials, err
 	}
@@ -211,31 +216,42 @@ func resolveQueryInputs(paths []string, fixed string, inputs map[string]any) (st
 	return encoded, nil
 }
 
-func setJSONInput(node any, parts []string, value any, supplied bool) bool {
-	for i, part := range parts {
-		last := i == len(parts)-1
+// jsonInputAt 逐段读取已存在的 JSON 指针，拒绝越界、负数和非规范数组下标。
+func jsonInputAt(node any, parts []string) (any, bool) {
+	for _, part := range parts {
 		switch parent := node.(type) {
 		case map[string]any:
-			child, ok := parent[part]
+			var ok bool
+			node, ok = parent[part]
 			if !ok {
-				return false
+				return nil, false
 			}
-			if last && supplied {
-				parent[part] = value
-			}
-			node = child
 		case []any:
 			index, err := strconv.Atoi(part)
 			if err != nil || index < 0 || index >= len(parent) || strconv.Itoa(index) != part {
-				return false
-			}
-			if last && supplied {
-				parent[index] = value
+				return nil, false
 			}
 			node = parent[index]
 		default:
-			return false
+			return nil, false
 		}
+	}
+	return node, true
+}
+
+// setJSONInput 先验证完整路径，再仅替换最后一段。未传值时沿用已保存的原始位置。
+func setJSONInput(node any, parts []string, value any, supplied bool) bool {
+	if _, ok := jsonInputAt(node, parts); !ok || !supplied || len(parts) == 0 {
+		return ok
+	}
+	last := parts[len(parts)-1]
+	container, _ := jsonInputAt(node, parts[:len(parts)-1])
+	switch parent := container.(type) {
+	case map[string]any:
+		parent[last] = value
+	case []any:
+		index, _ := strconv.Atoi(last)
+		parent[index] = value
 	}
 	return true
 }

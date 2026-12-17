@@ -66,7 +66,7 @@ function ResultList({ base, root, link, navigate }: Props) {
   const [filter, setFilter] = useState('')
   const matches = result.data?.filter(row => [row.name, row.table, row.sourceName, row.schema].some(value => value?.toLowerCase().includes(filter.trim().toLowerCase())))
   return <>
-    <PageHead title="结果表" description="从已保存的连接登记结果表，并为分析单元和调用方配置访问范围。"
+    <PageHead title="结果表" help="从已保存的连接登记结果表，并为分析单元和调用方配置访问范围。"
       actions={<Button primary onClick={() => navigate(registrationUrl(root, 'new'))}><Plus size={16} />登记结果表</Button>} />
     <Card title="已登记结果表" actions={<SearchInput label="筛选结果表" placeholder="按表名、连接或模式筛选" value={filter} onChange={e => setFilter(e.target.value)} />}>
       {result.loading && <Loading />}
@@ -318,7 +318,7 @@ function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf
       setPlanning(false)
     }
   }
-  return <Card title="字段" className="full-span" subtitle={editable ? '类型由接口响应自动推断，推断不准时可在此修正。' : '字段类型由数据库定义。'}
+  return <Card title="字段" className="full-span" help={editable ? '类型由接口响应自动推断，推断不准时可在此修正。' : '字段类型由数据库定义。'}
     actions={editable && <>
       <Button className="compact-button" busy={planning} disabled={planning} onClick={() => void reinfer()}
         tooltip="按当前接口响应重新推断字段类型、嵌套字段和样本取值，确认后才会保存">{planning ? '正在推断…' : '重新推断'}</Button>

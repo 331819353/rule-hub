@@ -1,5 +1,5 @@
 import type { Pagination } from './api'
-import { Select, TextInput } from './ui'
+import { HelpTip, Select, TextInput } from './ui'
 
 export type PagingDraft = { cursorParameter: string; nextCursorPath: string; pagination?: Pagination }
 type Props = {
@@ -33,7 +33,7 @@ export function PagingFields({ fields, change, readOnly, fieldPath, issues }: Pr
   /** 独立更新取数契约，保持其他输入及鉴权配置。 */
   function update(values: Pagination) { change({ pagination: { ...p, ...values } }) }
   return <fieldset className="query-choices">
-    <legend>分页与完整性</legend>
+    <legend>分页与完整性<HelpTip label="分页与完整性说明" text={(p.strict ? '严格分页核对声明总数。快照版本必须固定，或确认数据不可变且唯一键始终递增。' : '按配置读到末页。来源可能变动时，请启用严格校验。') + '单页最多 16 MiB。'} /></legend>
     <div className="field-grid management-pair">
       <Select name="pageMode" label="分页方式" value={p.mode ?? ''} disabled={readOnly}
         onChange={e=>switchMode((e.target.value || undefined) as Pagination['mode'])}>
@@ -54,10 +54,12 @@ export function PagingFields({ fields, change, readOnly, fieldPath, issues }: Pr
       <TextInput label="总笔数字段" name="pageTotal" placeholder="data.total" value={p.total ?? ''} readOnly={readOnly} onChange={e=>update({total:e.target.value.trim()})}/>
       <TextInput label="快照版本字段" name="pageSnapshot" placeholder="data.snapshot" value={p.snapshot ?? ''} readOnly={readOnly} onChange={e=>update({snapshot:e.target.value.trim()})}/>
       <TextInput label="升序唯一键" name="pageKey" placeholder="id" value={p.key ?? ''} readOnly={readOnly} onChange={e=>update({key:e.target.value.trim()})}/>
-      <label><input type="checkbox" checked={!!p.immutable} disabled={readOnly} onChange={e=>update({immutable:e.target.checked})}/> 已确认范围封闭且数据不可变</label>
+    </div>
+    {/* 完整性声明与输入表单分开，以换行小标注呈现，不占用字段网格。 */}
+    <div className="paging-flags" role="group" aria-label="完整性声明">
       <label><input type="checkbox" checked={!!p.strict} disabled={readOnly} onChange={e=>update({strict:e.target.checked})}/> 严格校验完整性</label>
+      <label><input type="checkbox" checked={!!p.immutable} disabled={readOnly} onChange={e=>update({immutable:e.target.checked})}/> 已确认范围封闭且数据不可变</label>
     </div>
     {issues.pagination && <p role="alert">{issues.pagination}</p>}
-    <p className="muted">{p.strict ? '严格分页核对声明总数。快照版本必须固定，或确认数据不可变且唯一键始终递增。' : '按配置读到末页。来源可能变动时，请启用严格校验。'} 单页最多 16 MiB。</p>
   </fieldset>
 }

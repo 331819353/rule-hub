@@ -4,6 +4,7 @@ import type { Pagination, SourceMethod } from './api'
 type RequestFields = {
   method?: SourceMethod
   requestBody?: string
+  bodyFormat?: string
   resultPath: string
   testPath: string
   recordsPath: string
@@ -29,9 +30,14 @@ function validRecordsPath(path: string) {
     && path.replace(/^\$\./, '').split('.').every(key => key && !/[$\[\]\u0000-\u001f\u007f-\u009f]/.test(key)))
 }
 
-/** 只检查 JSON 语法和字节数。发送时保留输入文本，避免在浏览器中重新编码大整数。 */
-function requestBodyError(value: string) {
-  if (new TextEncoder().encode(value).length > 64 * 1024) return 'JSON 请求体不能超过 64 KiB。'
+/** 按请求体格式检查语法和字节数。发送时保留输入文本，避免在浏览器中重新编码大整数。 */
+function requestBodyError(value: string, format = '') {
+  if (new TextEncoder().encode(value).length > 64 * 1024) return '请求体不能超过 64 KiB。'
+  if (format === 'form') return /[\u0000-\u001f]/.test(value) ? '表单请求体须为 key=value&key2=value2 格式。' : undefined
+  if (format === 'xml') {
+    const doc = new DOMParser().parseFromString(value, 'application/xml')
+    return value.startsWith('<') && !doc.getElementsByTagName('parsererror').length ? undefined : '请填写格式正确的 XML 文档。'
+  }
   try {
     const parsed = JSON.parse(value)
     if (parsed !== null && typeof parsed === 'object') return
@@ -50,14 +56,15 @@ export function inspectAPIRequest(baseUrl: string, fields: RequestFields) {
     if (!match || match[1].includes('@') || match[1].endsWith(':') || url.username || url.password || /[\s\\]/.test(baseUrl)
         || new TextEncoder().encode(baseUrl).length > 2048
         || !validPath(match[2] ?? '') || url.port === '0') throw new Error()
-    if (url.protocol === 'http:' && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(url.hostname)) {
+    // 环回地址与容器宿主机网关（本机容器访问宿主机服务）允许 HTTP，与服务端校验一致。
+    if (url.protocol === 'http:' && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|host\.containers\.internal|host\.docker\.internal)$/.test(url.hostname)) {
       issues.baseUrl = '远程接口须使用 HTTPS。'
     }
   } catch {
     if (baseUrl) issues.baseUrl = '请输入有效的 HTTP 或 HTTPS 地址，凭据请填在鉴权配置中。'
   }
   if (fields.method === 'POST' && fields.requestBody?.trim()) {
-    const issue = requestBodyError(fields.requestBody.trim())
+    const issue = requestBodyError(fields.requestBody.trim(), fields.bodyFormat)
     if (issue) issues.requestBody = issue
   }
   const records = fields.recordsPath.trim()
@@ -84,8 +91,10 @@ export function inspectAPIRequest(baseUrl: string, fields: RequestFields) {
   else if ([p.snapshot,p.total].some(v=>v && (records === '$' || v === '$' || !validRecordsPath(v)))) issues.pagination = '快照和总笔数需要对象内的字段路径。'
   const ready = !!baseUrl && !Object.keys(issues).length
   const endpoint = (path: string) => path ? baseUrl.replace(/\/$/, '') + '/' + path.replace(/^\//, '') : baseUrl
+  // 路径中的 {name} 取自同名查询参数，发送前替换并从查询串移除。
+  const pathParameters = [...new Set([...(fields.resultPath + '/' + fields.testPath).matchAll(/\{([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})\}/g)].map(m => m[1]))]
   return {
-    issues, ready,
+    issues, ready, pathParameters,
     result: ready ? endpoint(fields.resultPath.trim()) : '',
     test: ready ? endpoint(fields.testPath.trim() || fields.resultPath.trim()) : '',
   }

@@ -139,8 +139,24 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		if !userAuthorization {
 			result["authHeader"], result["authPrefix"] = cfg.AuthHeader, cfg.AuthPrefix
 		}
+		// 新增的鉴权与请求体设置只在使用时返回，令牌请求内容和密码仍只保存在加密凭据中。
+		if cfg.AuthIn != "" {
+			result["authIn"] = cfg.AuthIn
+		}
+		if cfg.AuthUsername != "" {
+			result["authUsername"] = cfg.AuthUsername
+		}
+		if cfg.TokenEndpoint != (apiconnection.TokenEndpoint{}) {
+			result["tokenEndpoint"] = cfg.TokenEndpoint
+		}
+		if cfg.BodyFormat != "" {
+			result["bodyFormat"] = cfg.BodyFormat
+		}
 		result["recordsPath"], result["options"], result["headersConfigured"] = cfg.RecordsPath, cfg.Options, registration.HeadersConfigured
 		result["queryParamsConfigured"] = registration.QueryParamsConfigured
+		if len(cfg.QueryInputFormats) != 0 {
+			result["queryInputFormats"] = cfg.QueryInputFormats
+		}
 		if len(cfg.QueryInputs) != 0 {
 			result["queryInputs"] = cfg.QueryInputs
 		}
@@ -317,7 +333,8 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 					rq.tenant.putSource(previous)
 					return nil, 0, err
 				}
-				for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
+				ids := s.sourceRegisteredTableIDs(rq.tenant, registration.ID)
+				for _, id := range ids {
 					if rq.tenant.ResultRegistrations[id].PendingRefresh {
 						if err := s.syncAPISourceDataset(rq, registration.ID, true); err != nil {
 							rq.tenant.putSource(previous)
@@ -325,6 +342,9 @@ func (s *Server) sources(rq *request, parts []string) (any, int, error) {
 						}
 						break
 					}
+				}
+				if _, _, err := s.registerSourceDataset(rq, registration.ID); err != nil {
+					return nil, 0, err
 				}
 			}
 			rq.audit("source."+parts[2], registration.ID)
@@ -345,6 +365,9 @@ func (s *Server) deleteSource(rq *request, registration sourceRegistration) (any
 	// Unreferenced tables are removed together with the connection below.
 	tableIDs := s.sourceRegisteredTableIDs(rq.tenant, registration.ID)
 	var blocking []string
+	for _, id := range tableIDs {
+		rq.detachUnusedAPIBases(id)
+	}
 	grants := rq.userDataGrants()
 	for _, tableID := range tableIDs {
 		refs, restricted := rq.tenant.assetReferences(tableID, rq, grants)
@@ -500,28 +523,33 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 }
 
 type sourceInput struct {
-	Code           *string                `json:"code,omitempty"`
-	Name           *string                `json:"name"`
-	ConnectorType  *string                `json:"connectorType"`
-	Host           *string                `json:"host"`
-	Port           *int                   `json:"port"`
-	Database       *string                `json:"database"`
-	Username       *string                `json:"username"`
-	Password       *string                `json:"password"`
-	Schema         *string                `json:"schema"`
-	OracleProtocol *string                `json:"oracleProtocol"`
-	BaseURL        *string                `json:"baseUrl"`
-	Method         *string                `json:"method"`
-	RequestBody    *string                `json:"requestBody"`
-	AuthType       *string                `json:"authType"`
-	AuthHeader     *string                `json:"authHeader"`
-	AuthPrefix     *string                `json:"authPrefix"`
-	Token          *string                `json:"token"`
-	RecordsPath    *string                `json:"recordsPath"`
-	Headers        *map[string]string     `json:"headers"`
-	QueryParams    *string                `json:"queryParams"`
-	QueryInputs    *[]string              `json:"queryInputs"`
-	Options        *apiconnection.Options `json:"options"`
+	Code              *string                      `json:"code,omitempty"`
+	Name              *string                      `json:"name"`
+	ConnectorType     *string                      `json:"connectorType"`
+	Host              *string                      `json:"host"`
+	Port              *int                         `json:"port"`
+	Database          *string                      `json:"database"`
+	Username          *string                      `json:"username"`
+	Password          *string                      `json:"password"`
+	Schema            *string                      `json:"schema"`
+	OracleProtocol    *string                      `json:"oracleProtocol"`
+	BaseURL           *string                      `json:"baseUrl"`
+	Method            *string                      `json:"method"`
+	RequestBody       *string                      `json:"requestBody"`
+	AuthType          *string                      `json:"authType"`
+	AuthHeader        *string                      `json:"authHeader"`
+	AuthPrefix        *string                      `json:"authPrefix"`
+	AuthIn            *string                      `json:"authIn"`
+	AuthUsername      *string                      `json:"authUsername"`
+	TokenEndpoint     *apiconnection.TokenEndpoint `json:"tokenEndpoint"`
+	BodyFormat        *string                      `json:"bodyFormat"`
+	Token             *string                      `json:"token"`
+	RecordsPath       *string                      `json:"recordsPath"`
+	Headers           *map[string]string           `json:"headers"`
+	QueryParams       *string                      `json:"queryParams"`
+	QueryInputFormats *map[string]string           `json:"queryInputFormats"`
+	QueryInputs       *[]string                    `json:"queryInputs"`
+	Options           *apiconnection.Options       `json:"options"`
 }
 
 func (p sourceInput) databaseFieldsProvided() bool {
@@ -630,19 +658,29 @@ func (s *Server) editSource(rq *request, registration sourceRegistration, settin
 			// 请求方式和正文影响该来源的所有登记，包含手工选择了其他路径的结果表。
 			requestChanged := previous.API.RequestMethod() != settings.API.RequestMethod() || input.RequestBody != nil
 			mappingChanged := requestChanged || previous.API.ResultEndpoint().MappingChanged(settings.API.ResultEndpoint())
+			renames := map[string]bool{}
+			if name != previous.Name && !mappingChanged {
+				for _, id := range ids {
+					renames[id] = true
+				}
+			}
+			compatible := rq.tenant.compatibleAPIAssets(renames)
 			// 旧版单一自动登记尚未记录来源标记，只在与原连接配置吻合时继承。
 			for _, id := range ids {
 				entry := rq.tenant.ResultRegistrations[id]
 				if len(ids) == 1 && legacySourceDataset(entry, previous) {
 					entry.FollowsSource = true
 				}
-				if entry.FollowsSource {
+				if entry.FollowsSource && !entry.AdditionalRecords {
 					entry.Table.Name = name
 				}
 				if registration.Disabled && (requestChanged || entry.FollowsSource && mappingChanged) {
 					entry.PendingRefresh = true
 				}
 				rq.tenant.ResultRegistrations[id] = entry
+			}
+			for _, a := range compatible {
+				a.SourceDigest = rq.tenant.assetSourceDigest(a.Table.ID)
 			}
 			if settingsChanged && !registration.Disabled {
 				if err := s.syncAPISourceDataset(rq, registration.ID, true); err != nil {
@@ -845,9 +883,10 @@ type resultTable struct {
 	AssetCode string `json:"assetCode,omitempty"`
 	Current   bool   `json:"current,omitempty"`
 	engine.Table
-	SourceName    string   `json:"sourceName"`
-	ConnectorType string   `json:"connectorType,omitempty"`
-	QueryInputs   []string `json:"queryInputs,omitempty"`
+	SourceName        string            `json:"sourceName"`
+	ConnectorType     string            `json:"connectorType,omitempty"`
+	QueryInputs       []string          `json:"queryInputs,omitempty"`
+	QueryInputFormats map[string]string `json:"queryInputFormats,omitempty"`
 }
 
 func (s *Server) resultTables(rq *request) body {
@@ -860,6 +899,7 @@ func (s *Server) resultTables(rq *request) body {
 		}
 		if source.API != nil && table.Kind == "apiResult" {
 			item.QueryInputs = rq.queryInputScope(s, source.ID)
+			item.QueryInputFormats = source.API.QueryInputFormats
 		}
 		items = append(items, item)
 	}
@@ -884,6 +924,7 @@ func (s *Server) resultTables(rq *request) body {
 			if a.Kind == "processed" {
 				item.ConnectorType = "flow"
 				item.QueryInputs = nil
+				item.QueryInputFormats = nil
 			}
 		}
 	}

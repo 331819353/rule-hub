@@ -202,16 +202,16 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
           {form.shape === 'range' ? <div className="fields" style={{ gap: 'var(--space-2)' }}>
             <div className="field-grid management-pair">
               {form.type === 'date' ? <>
-                <DateInput label="默认值下界（起始日期，选填）" value={form.rangeMin} readOnly={busy}
+                <DateInput label="默认值下界（起始日期）" value={form.rangeMin} readOnly={busy}
                   onValueChange={rangeMin => setForm({ ...form, rangeMin })} />
-                <DateInput label="默认值上界（结束日期，选填）" value={form.rangeMax} readOnly={busy}
+                <DateInput label="默认值上界（结束日期）" value={form.rangeMax} readOnly={busy}
                   onValueChange={rangeMax => setForm({ ...form, rangeMax })} />
               </> : <>
-                <TextInput label="默认值下界（最小值，选填）" readOnly={busy} value={form.rangeMin}
+                <TextInput label="默认值下界（最小值）" readOnly={busy} value={form.rangeMin}
                   inputMode={form.type === 'integer' ? 'numeric' : form.type === 'decimal' ? 'decimal' : undefined}
                   placeholder={form.type === 'timestamp' ? '2026-01-01T00:00:00+08:00' : '留空表示不限下界'}
                   onChange={event => setForm({ ...form, rangeMin: event.target.value })} />
-                <TextInput label="默认值上界（最大值，选填）" readOnly={busy} value={form.rangeMax}
+                <TextInput label="默认值上界（最大值）" readOnly={busy} value={form.rangeMax}
                   inputMode={form.type === 'integer' ? 'numeric' : form.type === 'decimal' ? 'decimal' : undefined}
                   placeholder={form.type === 'timestamp' ? '2026-01-31T23:59:59+08:00' : '留空表示不限上界'}
                   onChange={event => setForm({ ...form, rangeMax: event.target.value })} />

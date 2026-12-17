@@ -4,7 +4,7 @@ import { admin, arrayValue, collect, textValue, type JsonObject, type Resource, 
 import { ticketConstraints, versionName } from './templates'
 import { SceneAnalysis } from './SceneFields'
 import { topicUnitVersion } from './topicUnits'
-import { Badge, ErrorNotice, JsonField, Loading, Select, TextArea, TextInput, useLoad } from './ui'
+import { Badge, ErrorNotice, HelpTip, JsonField, Loading, Select, TextArea, TextInput, useLoad } from './ui'
 
 import { ConstraintEditor, ParameterEditor } from './RuleEditor'
 
@@ -69,7 +69,7 @@ export function OverviewFields({ config, change, readOnly, type, code, setCode, 
 }) {
   return <div className="fields">
     <div className="adaptive-grid resource-identity">
-      <TextInput label={type === 'scenes' && isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
+      <TextInput label="编码" value={code} readOnly={readOnly || !isNew}
         required={type !== 'scenes'} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
         placeholder={type === 'scenes' && isNew ? '留空自动生成，如 ticket_daily_ops' : undefined}
         hint={type === 'scenes' && isNew ? '支持字母、数字、下划线与连字符；创建后不可更改。' : undefined}
@@ -167,8 +167,7 @@ export function ServiceFields({ config, change, readOnly, base, type }: EditProp
     {dataSections.length > 0 && <div className="adaptive-grid service-binding-grid">{dataSections.map((section, index) => {
       const binding = arrayValue<JsonObject>(selectedTopic?.config?.sections).find(item => item.sectionCode === section.sectionCode)
       return <div className="editor-item" key={textValue(section.sectionCode) || index}>
-        <h4>{textValue(binding?.title) || textValue(section.sectionCode)}</h4>
-        <p className="muted">对外输出由全局 Pi Agent 综合该单元结论生成。</p>
+        <h4>{textValue(binding?.title) || textValue(section.sectionCode)}<HelpTip label="章节说明" text="对外输出由 DeerFlow 智能体综合该单元结论生成。" /></h4>
       </div>
     })}</div>}
     <ParameterEditor value={config.parameters} readOnly={readOnly} scopeKey="sectionCodes"

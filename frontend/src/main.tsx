@@ -441,7 +441,7 @@ function VersionIndex({ link, services }: { services?: boolean; link: (href: str
   })
   const filtered = Boolean(search.trim() || kindFilter !== 'all' || statusFilter !== 'all')
   return <>
-    <PageHead title={services ? "版本与发布" : "版本记录"} description={services ? "查看主题发布记录。打开主题可核对输出、比较历史并切换版本。" : "统一检索分析单元、规则配置与分析主题的发布历史及当前生效状态。"} actions={services && link("/topics","管理与发布主题")} />
+    <PageHead title={services ? "版本与发布" : "版本记录"} help={services ? "查看主题发布记录。打开主题可核对输出、比较历史并切换版本。" : "统一检索分析单元、规则配置与分析主题的发布历史及当前生效状态。"} actions={services && link("/topics","管理与发布主题")} />
     <Card icon={History} className="versions-index" title="发布历史" actions={<>
       <SearchInput label="筛选版本" value={search} placeholder="按名称、编码或变更说明筛选" onChange={event => setSearch(event.target.value)} />
       {!services && <Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>

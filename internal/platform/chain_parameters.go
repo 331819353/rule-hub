@@ -115,9 +115,11 @@ func (s *Server) businessInputPaths(rq *request, b registeredTable) []string {
 			parents[path[:index]] = true
 		}
 	}
+	formats := rq.tenant.apiFormats(b.Table.SourceID)
 	paths := []string{}
 	for _, path := range all {
-		if !parents[path] && b.Registration.API.BusinessInput(path) {
+		// 显式声明的数组或 JSON 可整体覆盖。子项仍可独立使用，但一次请求不允许父子同时赋值。
+		if (!parents[path] || formats[path] == "array" || formats[path] == "json") && b.Registration.API.BusinessInput(path) {
 			paths = append(paths, path)
 		}
 	}

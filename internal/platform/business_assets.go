@@ -44,6 +44,7 @@ type businessAsset struct {
 	Parents      []string        `json:"parents"`
 	Flow         *engine.Measure `json:"flow,omitempty"`
 	Chain        string          `json:"chain,omitempty"`
+	AutoBase     bool            `json:"autoBase,omitempty"`
 	SourceDigest string          `json:"sourceDigest"`
 }
 
@@ -233,6 +234,12 @@ func (t *tenantState) assetSourceDigest(id string) string {
 		s, ok := t.Sources[r.Table.SourceID]
 		if !ok || s.Disabled || r.PendingRefresh {
 			return ""
+		}
+		// 格式只影响请求编码，不改变目录字段。规则编制仍通过完整来源配置校验格式变化。
+		if s.API != nil && len(s.API.QueryInputFormats) != 0 {
+			api := *s.API
+			api.QueryInputFormats = nil
+			s.API = &api
 		}
 		deps = append(deps, []any{r.Table, r.Relation, r.API, s.ID, s.Connection, s.API})
 	}
@@ -475,6 +482,9 @@ func assetConditionText(c *engine.Condition, names map[string]string) string {
 
 // newBusinessAsset 在保存时用默认值校验定义，禁止把临时试算参数当作已保存的默认值。
 func (s *Server) newBusinessAsset(rq *request, spec assetSpec, previous string) (*businessAsset, error) {
+	if err := rq.tenant.checkDirectUnique(rq, spec, previous); err != nil {
+		return nil, err
+	}
 	if previous == "" && spec.Code == "" && spec.Name == "" {
 		generated, err := s.datasetDraft(rq, spec.Parent)
 		if err != nil {
@@ -487,6 +497,45 @@ func (s *Server) newBusinessAsset(rq *request, spec assetSpec, previous string) 
 		spec.Category, spec.Tags, spec.Description = generated.Category, generated.Tags, generated.Description
 	}
 	return s.prepareBusinessAsset(rq, spec, previous, nil)
+}
+
+// directDataset 返回已从同一来源对象直取的数据集（任一修订），没有时返回 nil。
+// 直取数据集与来源对象一一对应：同一张表、视图或接口结果只保留一份业务定义，
+// 后续调整通过该数据集的新修订完成；排除编码为 except 的数据集，便于修订自身时跳过。
+func (t *tenantState) directDataset(parent, except string) *businessAsset {
+	var found *businessAsset
+	for _, a := range t.Datasets {
+		if a.Kind != "base" || a.Parent != parent || a.Code == except {
+			continue
+		}
+		// 多份历史定义或修订并存时，取最近创建的一份作为提示对象。
+		if found == nil || a.Created.After(found.Created) {
+			found = a
+		}
+	}
+	return found
+}
+
+// checkDirectUnique 只在保存时校验，预览不受限制。新建直取集时若来源对象已有直取集返回 409；
+// 修订已有数据集时只排除自身编码，防止把修订改挂到另一份直取集所用的来源对象上。
+// 当前账号看不到已有数据集时不透露其名称，只提示联系负责人。
+func (t *tenantState) checkDirectUnique(rq *request, spec assetSpec, previous string) error {
+	if spec.Kind != "base" {
+		return nil
+	}
+	except := ""
+	if old := t.Datasets[previous]; old != nil {
+		except = old.Code
+	}
+	existing := t.directDataset(spec.Parent, except)
+	if existing == nil {
+		return nil
+	}
+	_, visible := rq.userDataGrants()[existing.Table.ID]
+	if visible || rq.owns(existing.Owner) || rq.admin() {
+		return issue(409, "DATASET_EXISTS", "该来源对象已生成直取数据集「"+existing.Name+"」，请在原数据集上创建新修订，或基于它定制", "/parent")
+	}
+	return issue(409, "DATASET_EXISTS", "该来源对象已生成直取数据集，请联系其负责人授权后基于它定制", "/parent")
 }
 
 // prepareBusinessAsset 验证唯一编码、上游类型与投影。预览时允许尚未设默认值的条件使用本次传值。
@@ -520,23 +569,26 @@ func (s *Server) prepareBusinessAsset(rq *request, spec assetSpec, previous stri
 	switch spec.Kind {
 	case "base":
 		if b.Asset != nil || b.Registration == nil || spec.Filter != nil {
-			return nil, invalid("基础数据集必须选择已加载的物理表、视图或接口", "/parent")
+			return nil, invalid("直取数据集必须选择已加载的物理表、视图或接口", "/parent")
 		}
 	case "filtered":
 		if b.Asset == nil || spec.Filter == nil {
-			return nil, invalid("过滤数据集需要已有数据集及过滤条件", "/filter")
+			return nil, invalid("定制数据集需要已有数据集及过滤条件", "/filter")
 		}
 	default:
-		return nil, invalid("仅允许新建基础或过滤数据集", "/kind")
+		return nil, invalid("仅允许新建直取或定制数据集", "/kind")
 	}
 	if len(spec.Inputs) > 0 {
 		if b.Registration == nil || b.Registration.API == nil || spec.Kind != "base" {
-			return nil, invalid("仅基础接口可定义请求入参", "/inputs")
+			return nil, invalid("仅直取接口可定义请求入参", "/inputs")
 		}
 		paths := s.businessInputPaths(rq, b)
-		for path := range spec.Inputs {
+		for path, value := range spec.Inputs {
 			if !slices.Contains(paths, path) {
 				return nil, invalid("接口参数未声明", "/inputs")
+			}
+			if err := t.checkAPIValue(b.Table.SourceID, path, value, "/inputs"); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -638,12 +690,23 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 		if err != nil {
 			return nil, 0, err
 		}
+		// 直取草稿交给 DeerFlow 补齐业务资料，失败时留空由人工补全；定制草稿沿用上游已确认的资料。
+		var assist *datasetAssist
+		if spec.Kind == "base" {
+			cancel := requestDeadline(rq, datasetAssistBudget+10*time.Second)
+			defer cancel()
+			var result datasetAssist
+			spec, result = s.assistDatasetDraft(rq.r.Context(), rq, spec)
+			assist = &result
+		}
 		b, _ := s.resolveTable(t, spec.Parent)
 		// 仅返回表单所需的路径，不把试算配置混入可持久化的业务定义。
 		return struct {
 			assetSpec
-			QueryInputs []string `json:"queryInputs,omitempty"`
-		}{spec, s.businessInputPaths(rq, b)}, 200, nil
+			QueryInputs       []string          `json:"queryInputs,omitempty"`
+			QueryInputFormats map[string]string `json:"queryInputFormats,omitempty"`
+			Assist            *datasetAssist    `json:"assist,omitempty"`
+		}{spec, s.businessInputPaths(rq, b), t.apiFormats(b.Table.SourceID), assist}, 200, nil
 	}
 	grants := rq.userDataGrants()
 	if len(parts) == 1 && rq.r.Method == http.MethodGet {
@@ -667,6 +730,7 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 			if visible {
 				if isAPIResultTable(binding) {
 					entry["queryInputs"] = s.businessInputPaths(rq, binding)
+					entry["queryInputFormats"] = t.apiFormats(src.ID)
 				}
 				if params := t.previewParameters([]string{id}); len(params) != 0 {
 					entry["previewParameters"] = params
@@ -971,10 +1035,8 @@ func (s *Server) checkTrialInputs(rq *request, b registeredTable, values, inputs
 		if !slices.Contains(paths, path) {
 			return invalid("请选择当前接口可用的入参", "/apiInputs")
 		}
-		switch value.(type) {
-		case string, bool, json.Number:
-		default:
-			return invalid("接口试算值须为文本、数字或布尔值", "/apiInputs")
+		if err := rq.tenant.checkAPIValue(b.Table.SourceID, path, value, "/apiInputs"); err != nil {
+			return err
 		}
 	}
 	return nil

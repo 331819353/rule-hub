@@ -33,7 +33,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
   return <div className="fields">
     <div className="topic-overview-fields">
       <div className="field-grid">
-        <TextInput label={isNew ? '编码（选填）' : '编码'} value={code} readOnly={readOnly || !isNew}
+        <TextInput label="编码" value={code} readOnly={readOnly || !isNew}
           pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
           placeholder={isNew ? '留空自动生成，如 appliance_ops_monthly' : undefined}
           hint={isNew ? '将作为对外结论接口 URL 中的主题标识（/api/v1/topics/{编码}/conclusions），创建后不可更改。' : undefined}
@@ -42,7 +42,9 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
           onChange={event => change({ ...config, name: event.target.value })} />
       </div>
       <div className="field-grid">
-        <Select label="结论生成方式" value={mode} disabled={readOnly} onChange={e => {
+        <Select label="结论生成方式" value={mode} disabled={readOnly}
+          hint={mode ? '发布时固定各章节的已验证规则版本。' + (optional ? '模型只能选取已核验的重点，证据或预算不足时使用固定模板。' : '只按已批准的业务口径生成报告。') : undefined}
+          onChange={e => {
           const executionMode = e.target.value
           change({ ...config, executionMode, executionBudget: ['deep','synthesis'].includes(executionMode) ? (config.executionBudget || 48000) : 0 })
         }}>
@@ -55,10 +57,9 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
         {optional && <TextInput label="单次请求总令牌上限" type="number" min={mode === 'deep' ? 3072 : 1024} max={300000}
           value={String(config.executionBudget ?? 48000)} required readOnly={readOnly}
           onChange={e => change({ ...config, executionBudget: Number(e.target.value) })} />}
-        {optional && <TextInput label="美元上限（选填）" type="number" min={0} step="any" readOnly={readOnly}
+        {optional && <TextInput label="美元上限" type="number" min={0} step="any" readOnly={readOnly}
           value={String(config.executionUSD || '')} placeholder="需配置模型单价" onChange={e => change({ ...config, executionUSD: Number(e.target.value) })} />}
       </div>
-      {mode && <p className="muted">发布时固定各章节的已验证规则版本。{optional ? '模型只能选取已核验的重点，证据或预算不足时使用固定模板。' : '只按已批准的业务口径生成报告。'}</p>}
       <TextArea label="描述" value={textValue(config.description)} readOnly={readOnly} rows={2}
         onChange={event => change({ ...config, description: event.target.value })} />
     </div>

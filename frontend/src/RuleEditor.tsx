@@ -2,7 +2,7 @@ import { Trash2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { arrayValue, objectValue, textValue, type Field, type JsonObject } from './api'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
-import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TableScroll, TextInput } from './ui'
+import { AddButton, Button, DateInput, Empty, ErrorNotice, Guidance, HelpTip, Loading, OrderButtons, RemoveButton, Select, TableScroll, TextInput } from './ui'
 
 export const operationNames: Record<string, string> = {
   eq: '等于', neq: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于',
@@ -191,8 +191,7 @@ export function ConditionEditor({ value, change, connectorType, ...context }: Co
 
   return <section className="condition-builder" aria-label="筛选条件">
     <div className="condition-builder-header">
-      <h4>筛选条件</h4>
-      <p className="muted">分组相当于括号。同一层的条件共用一个连接词。</p>
+      <h4>筛选条件<HelpTip label="筛选条件说明" text="分组相当于括号。同一层的条件共用一个连接词。" /></h4>
     </div>
     <ConditionRows {...context} rows={rows} mode={mode} change={update}
       changeMode={next => change({ [next]: rows })} />

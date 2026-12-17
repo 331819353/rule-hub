@@ -43,6 +43,8 @@ var (
 type resultHTTPStatus struct {
 	code       int
 	retryAfter string
+	// message 为上游错误响应中的简短说明，不含请求地址或凭据。
+	message string
 }
 
 // Error and Unwrap preserve the public error classification used by connection tests.
@@ -52,6 +54,15 @@ func (e *resultHTTPStatus) Unwrap() error { return ErrResponseStatus }
 // ResponseStatusCode reports the HTTP status an interface answered a result
 // read with, so callers can tell a rejected request, a rate limit and a server
 // fault apart. It reports false for every other failure.
+// ResponseStatusMessage 返回上游错误响应中的简短说明，没有说明时返回空字符串。
+func ResponseStatusMessage(err error) string {
+	var status *resultHTTPStatus
+	if errors.As(err, &status) {
+		return status.message
+	}
+	return ""
+}
+
 func ResponseStatusCode(err error) (int, bool) {
 	var status *resultHTTPStatus
 	if errors.As(err, &status) {
@@ -71,14 +82,23 @@ func (e *ResponseError) Error() string { return "API response error: " + e.Messa
 func (e *ResponseError) Unwrap() error { return ErrResponseInvalid }
 
 type Config struct {
-	BaseURL     string   `json:"baseUrl"`
-	Method      string   `json:"method,omitempty"`
-	AuthType    string   `json:"authType"`
-	AuthHeader  string   `json:"authHeader,omitempty"`
-	AuthPrefix  string   `json:"authPrefix,omitempty"`
-	RecordsPath string   `json:"recordsPath,omitempty"`
-	QueryInputs []string `json:"queryInputs,omitempty"`
-	Options     Options  `json:"options,omitzero"`
+	BaseURL    string `json:"baseUrl"`
+	Method     string `json:"method,omitempty"`
+	AuthType   string `json:"authType"`
+	AuthHeader string `json:"authHeader,omitempty"`
+	AuthPrefix string `json:"authPrefix,omitempty"`
+	// AuthIn 为 standard 鉴权中 API Key 的位置：header（缺省）、query 或 cookie，名称沿用 AuthHeader。
+	AuthIn string `json:"authIn,omitempty"`
+	// AuthUsername 为 HTTP Basic 鉴权的用户名，密码保存在加密凭据的 Token 中。
+	AuthUsername string `json:"authUsername,omitempty"`
+	// TokenEndpoint 为动态令牌鉴权的令牌接口，令牌请求内容保存在加密凭据的 Token 中。
+	TokenEndpoint TokenEndpoint `json:"tokenEndpoint,omitzero"`
+	// BodyFormat 为 POST 请求体格式：缺省 JSON，form 为表单，xml 为 XML（如 SOAP）。
+	BodyFormat        string            `json:"bodyFormat,omitempty"`
+	RecordsPath       string            `json:"recordsPath,omitempty"`
+	QueryInputs       []string          `json:"queryInputs,omitempty"`
+	QueryInputFormats map[string]string `json:"queryInputFormats,omitempty"`
+	Options           Options           `json:"options,omitzero"`
 }
 
 type Options struct {
@@ -144,21 +164,15 @@ func Normalize(cfg Config) (Config, error) {
 			return Config{}, invalid("/method", "海尔 IAM 账号信息接口仅支持 GET")
 		}
 		cfg.AuthHeader, cfg.AuthPrefix = "", ""
-	case "standard":
-		cfg.AuthHeader = strings.TrimSpace(cfg.AuthHeader)
-		if cfg.AuthHeader == "" {
-			cfg.AuthHeader = "Authorization"
-		}
-		if !validHeaderName(cfg.AuthHeader) {
-			return Config{}, invalid("/authHeader", "请输入可用的鉴权请求头名称")
-		}
-		cfg.AuthHeader = http.CanonicalHeaderKey(cfg.AuthHeader)
-		cfg.AuthPrefix = strings.TrimSpace(cfg.AuthPrefix)
-		if !validHeaderValue(cfg.AuthPrefix, 128) {
-			return Config{}, invalid("/authPrefix", "鉴权前缀格式无效")
-		}
+	case "standard", "basic", "token":
 	default:
 		return Config{}, invalid("/authType", "请选择支持的鉴权类型")
+	}
+	if cfg, err = normalizeAuth(cfg); err != nil {
+		return Config{}, err
+	}
+	if cfg, err = normalizeBodyFormat(cfg); err != nil {
+		return Config{}, err
 	}
 	// 自动登记和读取共用同一套路径与游标校验。留空的记录路径在首个响应中识别。
 	if cfg.AuthType == "haier_iam" && (cfg.Options.Pagination != (Pagination{}) || cfg.Options.ResultPath != "" || cfg.Options.NextCursorPath != "" || cfg.Options.CursorParameter != "") {
@@ -179,8 +193,20 @@ func Normalize(cfg Config) (Config, error) {
 	cfg.Options.ResultPath = endpoint.Path
 	cfg.Options.NextCursorPath = endpoint.NextCursorPath
 	cfg.Options.CursorParameter = endpoint.CursorParameter
+	// 路径参数取自同名查询参数，不能与分页或鉴权使用的查询参数重名。
+	for _, name := range append(pathParameters(cfg.Options.ResultPath), pathParameters(cfg.Options.TestPath)...) {
+		if name == cfg.Options.CursorParameter || name == cfg.Options.Pagination.SizeKey || cfg.AuthIn == authInQuery && name == cfg.AuthHeader {
+			return Config{}, invalid("/options/resultPath", "路径参数 "+name+" 不能与分页或鉴权参数同名")
+		}
+	}
 	if err := validateQueryInputs(cfg); err != nil {
 		return Config{}, err
+	}
+	if err := cfg.validateInputFormats(); err != nil {
+		return Config{}, err
+	}
+	if len(cfg.QueryInputFormats) == 0 {
+		cfg.QueryInputFormats = nil
 	}
 	if len(cfg.QueryInputs) == 0 {
 		cfg.QueryInputs = nil
@@ -205,16 +231,20 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 			return Credentials{}, invalid("/requestBody", "只有 POST 请求可以配置请求体")
 		}
 		if len(body) > 64<<10 {
-			return Credentials{}, invalid("/requestBody", "JSON 请求体不能超过 64 KiB")
+			return Credentials{}, invalid("/requestBody", "请求体不能超过 64 KiB")
 		}
-		if (body[0] != '{' && body[0] != '[') || !json.Valid([]byte(body)) {
-			return Credentials{}, invalid("/requestBody", "请求体须为有效的 JSON 对象或数组")
+		if err := validateRequestBody(cfg, body); err != nil {
+			return Credentials{}, err
 		}
-		if strings.EqualFold(cfg.AuthHeader, "Content-Type") {
-			return Credentials{}, invalid("/authHeader", "JSON 请求体的 Content-Type 不能用作鉴权请求头")
+		if cfg.AuthIn == "" && strings.EqualFold(cfg.AuthHeader, "Content-Type") {
+			return Credentials{}, invalid("/authHeader", "请求体的 Content-Type 不能用作鉴权请求头")
 		}
 	}
 	query, err := normalizeQueryParams(credentials.QueryParams)
+	if err != nil {
+		return Credentials{}, err
+	}
+	inputs, err = cfg.formatQueryInputs(query, inputs)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -226,16 +256,28 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 	if err != nil {
 		return Credentials{}, err
 	}
-	token := credentials.Token
-	switch {
-	case cfg.AuthType == "none" && token != "":
-		return Credentials{}, invalid("/token", "请先选择适用的鉴权类型")
-	case cfg.AuthType == "haier_iam" && token != "":
-		return Credentials{}, invalid("/token", "海尔 IAM 使用当前登录用户授权")
-	case cfg.AuthType == "haier_iam" && credentials.QueryParams != "":
+	if err := validateAuthCredentials(cfg, credentials); err != nil {
+		return Credentials{}, err
+	}
+	if cfg.AuthType == "haier_iam" && credentials.QueryParams != "" {
 		return Credentials{}, invalid("/queryParams", "海尔 IAM 账号信息接口使用固定地址，请清空查询参数")
-	case cfg.AuthType == "standard" && (token == "" || strings.TrimSpace(token) != token || !validHeaderValue(token, 4096)):
-		return Credentials{}, invalid("/token", "请输入有效的令牌或 API Key")
+	}
+	resolved, _ := url.ParseQuery(credentials.QueryParams) // 已在上方解析校验。
+	if cfg.AuthIn == authInQuery && resolved.Has(cfg.AuthHeader) {
+		return Credentials{}, invalid("/queryParams", "固定查询参数中不能再填写鉴权参数 "+cfg.AuthHeader)
+	}
+	for _, name := range append(pathParameters(cfg.Options.ResultPath), pathParameters(cfg.Options.TestPath)...) {
+		if !resolved.Has(name) {
+			return Credentials{}, invalid("/queryParams", "路径参数 "+name+" 须在固定查询参数中提供默认值，例如 "+name+"=…")
+		}
+	}
+	// 只有放在请求头中的令牌会与公共请求头冲突；Basic 鉴权占用 Authorization。
+	authHeader := ""
+	switch {
+	case cfg.AuthType == "basic":
+		authHeader = "Authorization"
+	case cfg.AuthIn == "" && cfg.AuthHeader != "":
+		authHeader = cfg.AuthHeader
 	}
 	if len(credentials.Headers) > 32 {
 		return Credentials{}, invalid("/headers", "公共请求头最多可配置 32 项")
@@ -244,7 +286,7 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 	totalSize := 0
 	for name, value := range credentials.Headers {
 		canonical := http.CanonicalHeaderKey(name)
-		if !validHeaderName(name) || !validHeaderValue(value, 4096) || names[canonical] || canonical == cfg.AuthHeader {
+		if !validHeaderName(name) || !validHeaderValue(value, 4096) || names[canonical] || canonical == authHeader {
 			return Credentials{}, invalid("/headers", "公共请求头格式无效、名称重复或与鉴权请求头冲突")
 		}
 		if cfg.AuthType == "haier_iam" && canonical == "Authorization" {
@@ -252,8 +294,8 @@ func normalizeCredentials(cfg Config, credentials Credentials, inputs map[string
 		}
 		if credentials.RequestBody != "" && canonical == "Content-Type" {
 			media, _, err := mime.ParseMediaType(value)
-			if err != nil || media != "application/json" && !strings.HasSuffix(media, "+json") {
-				return Credentials{}, invalid("/headers", "JSON 请求体请使用 application/json 或省略 Content-Type")
+			if err != nil || !bodyMediaAllowed(cfg.BodyFormat, media) {
+				return Credentials{}, invalid("/headers", "公共请求头的 Content-Type 与请求体格式不一致，可省略由系统按格式设置")
 			}
 		}
 		names[canonical] = true
@@ -329,7 +371,7 @@ func parseBaseURL(value string) (*url.URL, error) {
 		}
 		port = strconv.Itoa(number)
 	}
-	if endpoint.Scheme == "http" && !isLoopback(host) {
+	if endpoint.Scheme == "http" && !isLoopback(host) && !isContainerHostGateway(host) {
 		return nil, invalid("/baseUrl", "非环回地址的 API 连接须使用 HTTPS")
 	}
 	if endpoint.Scheme == "https" && port == "443" || endpoint.Scheme == "http" && port == "80" {
@@ -370,6 +412,13 @@ func normalizedHost(host string) string {
 	return host
 }
 
+// isContainerHostGateway 识别容器运行时提供的宿主机网关名称。
+// 本机容器部署时，宿主机上的服务只能经由该名称访问，因此与环回地址一样允许使用 HTTP；
+// 仍须列入 RULEHUB_HTTP_API_BASES，且企业入口（非本机模式）下 Validate 依旧要求 HTTPS。
+func isContainerHostGateway(host string) bool {
+	return host == "host.containers.internal" || host == "host.docker.internal"
+}
+
 func isLoopback(host string) bool {
 	if host == "localhost" {
 		return true
@@ -389,7 +438,8 @@ func normalizeTestPath(value string) (string, error) {
 	}
 	u.Path = "/" + strings.TrimPrefix(u.Path, "/")
 	u.RawPath = ""
-	return u.EscapedPath(), nil
+	// 路径参数占位符 {name} 保留原样，便于展示与编辑；发送前再替换为实际取值。
+	return strings.NewReplacer("%7B", "{", "%7D", "}").Replace(u.EscapedPath()), nil
 }
 
 func validURLPath(path string) bool {
@@ -444,6 +494,8 @@ type Tester struct {
 	approved  map[string]bool
 	client    *http.Client
 	localMode bool
+	// tokens 缓存动态令牌，只存在于进程内存。
+	tokens tokenCache
 }
 
 func NewTester(localMode bool) *Tester {
@@ -497,6 +549,14 @@ func (p *Tester) Validate(cfg Config) (Config, error) {
 	if !p.localMode && cfg.AuthType != "haier_iam" && strings.HasPrefix(cfg.BaseURL, "http://") {
 		return Config{}, invalid("/baseUrl", "企业入口下的 API 连接须使用 HTTPS")
 	}
+	if cfg.AuthType == "token" {
+		if !p.tokenEndpointAllowed(cfg) {
+			return Config{}, invalid("/tokenEndpoint/url", "令牌接口须与 Base URL 同源，或已列入授权基址")
+		}
+		if !p.localMode && strings.HasPrefix(cfg.TokenEndpoint.URL, "http://") {
+			return Config{}, invalid("/tokenEndpoint/url", "企业入口下的令牌接口须使用 HTTPS")
+		}
+	}
 	return cfg, nil
 }
 
@@ -508,18 +568,26 @@ func (cfg Config) testPath() string {
 	return cfg.Options.ResultPath
 }
 
+// endpointURL 组合基址、相对路径与查询串。路径中的 {name} 由同名查询参数替换，并从查询串移除。
 func endpointURL(baseURL, relativePath, query string) (*url.URL, error) {
 	target, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
 	}
 	if relativePath != "" {
-		path, err := url.PathUnescape(relativePath)
+		relativePath, query, err = expandPathParameters(relativePath, query)
 		if err != nil {
 			return nil, err
 		}
-		target.Path = strings.TrimSuffix(target.Path, "/") + path
-		target.RawPath = ""
+		escaped := strings.TrimSuffix(target.EscapedPath(), "/") + relativePath
+		path, err := url.PathUnescape(escaped)
+		if err != nil {
+			return nil, err
+		}
+		target.Path, target.RawPath = path, ""
+		if target.EscapedPath() != escaped {
+			target.RawPath = escaped
+		}
 	}
 	target.RawQuery = query
 	return target, nil
@@ -538,15 +606,16 @@ func (p *Tester) DescribeTestRequest(cfg Config, credentials Credentials) string
 	if err != nil {
 		return ""
 	}
-	target, err := endpointURL(cfg.BaseURL, cfg.testPath(), "")
+	target, err := endpointURL(cfg.BaseURL, cfg.testPath(), credentials.QueryParams)
 	if err != nil {
 		return ""
 	}
+	query, _ := url.ParseQuery(target.RawQuery) // 已在 NormalizeCredentials 中校验，路径参数已移入路径。
+	target.RawQuery = ""
 	description := cfg.Method + " " + target.String()
 	if credentials.RequestBody != "" {
-		description += "（含 JSON 请求体）"
+		description += map[string]string{"": "（含 JSON 请求体）", bodyFormatForm: "（含表单请求体）", bodyFormatXML: "（含 XML 请求体）"}[cfg.BodyFormat]
 	}
-	query, _ := url.ParseQuery(credentials.QueryParams) // 已在 NormalizeCredentials 中校验。
 	if len(query) == 0 {
 		return description + "（未带固定查询参数）"
 	}
@@ -600,6 +669,16 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 		if int64(len(data)) > limit {
 			return ErrResponseTooLarge
 		}
+		format := responseFormat(resp.Header.Get("Content-Type"))
+		if err == nil {
+			data, err = decodeResponse(format, data)
+		}
+		if err == nil && format == responseXML {
+			if records := resultPath(data, cfg.RecordsPath); len(records) > 0 {
+				data = wrapSingleRecord(records)
+				cfg.RecordsPath = "$"
+			}
+		}
 		if err != nil || !hasRecordArray(data, cfg.RecordsPath) {
 			if err == nil {
 				if message := apiErrorMessage(data); message != "" {
@@ -613,61 +692,118 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 }
 
 // send 统一构造测试、同步和取数请求。每页使用新的正文读取器，分页与统一参数仍通过 URL 传递。
+// 动态令牌在发送前取得，遇到 401 丢弃缓存重取一次；只跟随 Base URL 之下的同源重定向，最多 5 次。
 func (p *Tester) send(ctx context.Context, cfg Config, credentials Credentials, target *url.URL) (*http.Response, error) {
-	// 发送前再次校验基址及相对路径，覆盖连接测试、接口发现、分页与正式查询。
-	if p == nil || p.approved != nil {
-		checked, err := p.Validate(cfg)
-		if err != nil {
+	var token cachedToken
+	if cfg.AuthType == "token" {
+		var err error
+		if token, err = p.accessToken(ctx, cfg, credentials, false); err != nil {
 			return nil, err
 		}
-		base, err := url.Parse(checked.BaseURL)
-		if err != nil || target == nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host || !validURLPath(target.Path) ||
-			target.Path != base.Path && !strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/") {
+	}
+	method, current := cfg.Method, target
+	refreshed := false
+	for redirects := 0; ; {
+		if err := p.checkTarget(cfg, current); err != nil {
+			return nil, err
+		}
+		var body io.Reader
+		if method == http.MethodPost && credentials.RequestBody != "" {
+			body = strings.NewReader(credentials.RequestBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, current.String(), body)
+		if err != nil {
 			return nil, ErrConnectionFailed
 		}
-	}
-	var body io.Reader
-	if cfg.Method == http.MethodPost && credentials.RequestBody != "" {
-		body = strings.NewReader(credentials.RequestBody)
-	}
-	req, err := http.NewRequestWithContext(ctx, cfg.Method, target.String(), body)
-	if err != nil {
-		return nil, ErrConnectionFailed
-	}
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for name, value := range credentials.Headers {
-		req.Header.Set(name, value)
-	}
-	if credentials.Token != "" {
-		value := credentials.Token
-		if cfg.AuthPrefix != "" {
-			value = cfg.AuthPrefix + " " + value
+		if cfg.BodyFormat == bodyFormatXML {
+			req.Header.Set("Accept", "text/xml, application/xml, application/json;q=0.9")
+		} else {
+			req.Header.Set("Accept", "application/json")
 		}
-		req.Header.Set(cfg.AuthHeader, value)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if body != nil {
+			req.Header.Set("Content-Type", bodyContentType(cfg.BodyFormat))
 		}
-		return nil, ErrConnectionFailed
+		for name, value := range credentials.Headers {
+			req.Header.Set(name, value)
+		}
+		applyAuth(req, cfg, credentials, token)
+		resp, err := p.client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, ErrConnectionFailed
+		}
+		switch code := resp.StatusCode; {
+		case code == http.StatusUnauthorized && cfg.AuthType == "token" && !refreshed:
+			// 令牌可能已被上游提前作废，重新换取一次后重试。
+			resp.Body.Close()
+			refreshed = true
+			if token, err = p.accessToken(ctx, cfg, credentials, true); err != nil {
+				return nil, err
+			}
+			continue
+		case code == http.StatusMovedPermanently || code == http.StatusFound || code == http.StatusSeeOther ||
+			code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect:
+			location := resp.Header.Get("Location")
+			resp.Body.Close()
+			next, err := current.Parse(location)
+			if location == "" || err != nil || redirects >= 5 || !withinBase(cfg.BaseURL, next) {
+				return nil, &resultHTTPStatus{code: code}
+			}
+			// 与浏览器一致：303 一律改用 GET，301/302 的 POST 改为 GET，307/308 保留方法和正文。
+			if code == http.StatusSeeOther || (code == http.StatusMovedPermanently || code == http.StatusFound) && method == http.MethodPost {
+				method = http.MethodGet
+			}
+			current = next
+			redirects++
+			continue
+		case code < 200 || code >= 300:
+			// 保留上游的错误说明（如 RFC 9457 problem+json 或 {"error": …}），便于排查。
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if message := apiErrorMessage(data); message != "" {
+				return nil, &resultHTTPStatus{code: code, retryAfter: resp.Header.Get("Retry-After"), message: message}
+			}
+			return nil, &resultHTTPStatus{code: code, retryAfter: resp.Header.Get("Retry-After")}
+		}
+		return resp, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		resp.Body.Close()
-		return nil, &resultHTTPStatus{code: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
-	}
-	return resp, nil
 }
 
+// withinBase 判断重定向目标是否与 Base URL 同源且仍在其路径之下。
+func withinBase(baseURL string, target *url.URL) bool {
+	base, err := url.Parse(baseURL)
+	if err != nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host || !validURLPath(target.Path) {
+		return false
+	}
+	return target.Path == base.Path || strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/")
+}
+
+// checkTarget 在发送前再次校验基址及相对路径，覆盖连接测试、接口发现、分页、重定向与正式查询。
+func (p *Tester) checkTarget(cfg Config, target *url.URL) error {
+	if p != nil && p.approved == nil {
+		return nil
+	}
+	checked, err := p.Validate(cfg)
+	if err != nil {
+		return err
+	}
+	base, err := url.Parse(checked.BaseURL)
+	if err != nil || target == nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host || !validURLPath(target.Path) ||
+		target.Path != base.Path && !strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/") {
+		return ErrConnectionFailed
+	}
+	return nil
+}
+
+// hasRecordArray 判断记录路径处是数组，或是不含错误说明的单个对象（一条记录）。
 func hasRecordArray(data []byte, path string) bool {
 	if !json.Valid(data) {
 		return false
 	}
-	value := resultPath(data, path)
-	return bytes.HasPrefix(bytes.TrimSpace(value), []byte("["))
+	value := bytes.TrimSpace(resultPath(data, path))
+	return bytes.HasPrefix(value, []byte("[")) || bytes.HasPrefix(value, []byte("{")) && apiErrorMessage(value) == ""
 }
 
 func resultPath(data json.RawMessage, path string) json.RawMessage {

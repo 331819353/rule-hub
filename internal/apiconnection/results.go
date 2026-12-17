@@ -169,7 +169,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := p.readPageWithRetry(ctx, cfg, credentials, target, remaining)
+		data, format, err := p.readPageWithRetry(ctx, cfg, credentials, target, remaining)
 		if err != nil {
 			if page > 0 && ctx.Err() == nil {
 				// Earlier pages were already delivered; a caller that accepts
@@ -193,8 +193,9 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		}
 		if page == 0 && discoveredPath != nil {
 			if endpoint.RecordsPath == "" {
-				endpoint.RecordsPath, err = detectRecordsPath(data)
-				if err != nil {
+				if path, found := detectXMLRecordsPath(data); format == responseXML && found {
+					endpoint.RecordsPath = path
+				} else if endpoint.RecordsPath, err = detectRecordsPath(data); err != nil {
 					return err
 				}
 				if endpoint.RecordsPath == "$" && endpoint.NextCursorPath != "" {
@@ -215,6 +216,11 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		}
 		before := state.count
 		array := bytes.TrimSpace(resultPath(data, endpoint.RecordsPath))
+		// 记录路径指向单个对象（详情类接口，或 XML 中只出现一次的元素）时按一条记录处理；
+		// 带错误说明的对象仍视为接口错误。
+		if bytes.HasPrefix(array, []byte("{")) && (format == responseXML || apiErrorMessage(array) == "") {
+			array = wrapSingleRecord(array)
+		}
 		if !bytes.HasPrefix(array, []byte("[")) {
 			if message := apiErrorMessage(data); message != "" {
 				return &ResponseError{Message: message}
@@ -303,15 +309,54 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 	return ErrResultLimit
 }
 
-// apiErrorMessage extracts a short upstream error description from a JSON object.
+// apiErrorMessage 从 JSON 错误响应中提取简短说明。依次识别 {"error": "…"}、
+// {"error": {"message": …}}、OAuth2 的 error_description、FastAPI 的 {"detail": …}、
+// RFC 9457 problem+json 的 detail/title，以及 GraphQL / JSON-RPC 的 errors / error.message。
 func apiErrorMessage(data json.RawMessage) string {
-	var envelope struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil || strings.TrimSpace(envelope.Error) == "" {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(data, &envelope); err != nil {
 		return ""
 	}
-	message := strings.TrimSpace(envelope.Error)
+	text := func(raw json.RawMessage) string {
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			return strings.TrimSpace(value)
+		}
+		var object map[string]json.RawMessage
+		if json.Unmarshal(raw, &object) == nil {
+			for _, key := range []string{"message", "error_description", "detail", "error"} {
+				if json.Unmarshal(object[key], &value) == nil && strings.TrimSpace(value) != "" {
+					return strings.TrimSpace(value)
+				}
+			}
+		}
+		return ""
+	}
+	message := ""
+	if described := text(envelope["error_description"]); described != "" {
+		message = described
+	}
+	for _, key := range []string{"error", "detail"} {
+		if message == "" {
+			message = text(envelope[key])
+		}
+	}
+	if message == "" {
+		var errs []json.RawMessage
+		if json.Unmarshal(envelope["errors"], &errs) == nil && len(errs) > 0 {
+			message = text(errs[0])
+		}
+	}
+	if message == "" {
+		var status json.Number
+		if json.Unmarshal(envelope["status"], &status) == nil && status != "" {
+			// 只有带状态码的 problem+json 才读取 title，避免把普通业务字段当作错误。
+			message = text(envelope["detail"])
+			if message == "" {
+				message = text(envelope["title"])
+			}
+		}
+	}
 	if runes := []rune(message); len(runes) > 200 {
 		return string(runes[:200]) + "…"
 	}
@@ -320,12 +365,12 @@ func apiErrorMessage(data json.RawMessage) string {
 
 // readPageWithRetry reissues only idempotent reads on the same cursor before any
 // rows are delivered. Authentication, schema and pagination failures are terminal.
-func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
+func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, string, error) {
 	for attempt := 0; ; attempt++ {
-		data, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
+		data, format, err := p.readResultPage(ctx, cfg, credentials, target, remaining)
 		// POST 无法保证幂等性，遇到超时、限流或断流也不自动重复提交。
 		if err == nil || cfg.Method != http.MethodGet || attempt >= 2 || ctx.Err() != nil {
-			return data, err
+			return data, format, err
 		}
 		var status *resultHTTPStatus
 		wait := time.Duration(100<<attempt) * time.Millisecond
@@ -333,7 +378,7 @@ func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials 
 			switch status.code {
 			case 408, 429, 500, 502, 503, 504:
 			default:
-				return nil, err
+				return nil, "", err
 			}
 			if seconds, e := strconv.ParseUint(status.retryAfter, 10, 31); e == nil {
 				wait = max(wait, time.Duration(seconds)*time.Second)
@@ -341,37 +386,42 @@ func (p *Tester) readPageWithRetry(ctx context.Context, cfg Config, credentials 
 				wait = max(wait, time.Until(at))
 			}
 			if wait > 5*time.Second {
-				return nil, err
+				return nil, "", err
 			}
 		} else if !errors.Is(err, ErrConnectionFailed) {
-			return nil, err
+			return nil, "", err
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		case <-time.After(wait):
 		}
 	}
 }
 
 // readResultPage buffers one response so a truncated transport can be retried atomically.
-func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, error) {
+// CSV、NDJSON、SSE 与 XML 响应按 Content-Type 转换为 JSON，并返回识别出的格式。
+func (p *Tester) readResultPage(ctx context.Context, cfg Config, credentials Credentials, target *url.URL, remaining int64) ([]byte, string, error) {
 	resp, err := p.send(ctx, cfg, credentials, target)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, remaining+1))
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, "", ctx.Err()
 	}
 	if int64(len(data)) > remaining {
-		return nil, ErrResultLimit
+		return nil, "", ErrResultLimit
 	}
 	if err != nil {
-		return nil, ErrConnectionFailed
+		return nil, "", ErrConnectionFailed
 	}
-	return data, nil
+	format := responseFormat(resp.Header.Get("Content-Type"))
+	if data, err = decodeResponse(format, data); err != nil {
+		return nil, "", err
+	}
+	return data, format, nil
 }
 
 // flattenRecord exposes the members of each object-valued field one level deep

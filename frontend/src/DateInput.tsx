@@ -1,5 +1,6 @@
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react'
 import { type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from 'react'
+import { HelpTip } from './ui'
 
 const weekdays = ['一', '二', '三', '四', '五', '六', '日']
 
@@ -78,7 +79,10 @@ export function DateInput({ label, value, required, readOnly, hint, inputFormat,
   }
 
   return <div className="field date-field">
-    <label htmlFor={id}>{label}{required && <span className="required" aria-hidden="true"> *</span>}</label>
+    <span className="field-label">
+      <label htmlFor={id}>{label}{required && <span className="required" aria-hidden="true"> *</span>}</label>
+      <HelpTip text={hint} label={label + '说明'} />
+    </span>
     <div className="date-control" data-picker={custom || undefined}>
       <input id={id} type={inputFormat ? 'text' : 'date'} required={required} readOnly={readOnly} value={value} aria-label={label}
         inputMode={inputFormat === 'YYYYMMDD' ? 'numeric' : undefined} placeholder={inputFormat}
@@ -88,7 +92,7 @@ export function DateInput({ label, value, required, readOnly, hint, inputFormat,
         <CalendarDays size={17} aria-hidden="true" />
       </button>}
     </div>
-    {hint && <small id={id + '-hint'}>{hint}</small>}
+    {hint && <small id={id + '-hint'} className="sr-only">{hint}</small>}
     {custom && <div popover="auto" className="calendar-panel" ref={panel} id={id + '-calendar'}
       role="dialog" aria-label={label + '日期选择'} onToggle={event => {
         if (event.newState === 'open') activeDay.current?.focus({ preventScroll: true })

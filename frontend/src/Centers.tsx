@@ -80,7 +80,7 @@ export function ServiceCatalog({base, csrf, link, capabilities, output, navigati
   const topicPath = (item: Resource) => (item.scope ? recordPath(item.scope) : base)+'/topics/'+encodeURIComponent(item.code)
   const picked = rows?.find(r => topicPath(r) === selected)
   return <>
-    <PageHead title={output ? '参数与输出契约' : '数据目录'} description={output ? '核对发布版本的入参、输出结构、错误与调用示例。' : '按已开放结论接口的分析主题查找服务。'}
+    <PageHead title={output ? '参数与输出契约' : '数据目录'} help={output ? '核对发布版本的入参、输出结构、错误与调用示例。' : '按已开放结论接口的分析主题查找服务。'}
       actions={permitted(capabilities, 'callLog.read') && link('/logs','调用记录')} />
     {navigation}
     <Card className="service-list" icon={output?Braces:BookMarked} title={output ? '主题契约' : '可调用服务'} actions={<SearchInput label="搜索主题" placeholder="名称、编码或说明" value={search} onChange={e=>setSearch(e.target.value)} />}>

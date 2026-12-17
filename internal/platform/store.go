@@ -43,6 +43,7 @@ type tenantState struct {
 	ParameterAssets        map[string]parameterAsset     `json:"parameterAssets,omitempty"`
 	SourceChecks           map[string]sourceCheck        `json:"sourceChecks"`
 	Audit                  []auditEntry                  `json:"audit"`
+	APIBasePolicy          int                           `json:"apiBasePolicy,omitempty"`
 	VersionReferencePolicy int                           `json:"versionReferencePolicy,omitempty"`
 	ReleaseRevision        int                           `json:"releaseRevision,omitempty"`
 	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
@@ -176,6 +177,9 @@ func (s store) migrate(ctx context.Context) error {
 	if err := migrateKeyBindings(ctx, tx); err != nil {
 		return err
 	}
+	if err := migrateAPIBaseDatasets(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -202,7 +206,7 @@ func newTenant(id, name, status, user string, grants map[string]grant) tenantSta
 		ID: id, Name: name, Status: status, Members: map[string]string{user: "tenant_admin"},
 		MemberGrants: map[string]map[string]grant{user: grants},
 		Resources:    map[string]map[string]*object{ruleConfigurations: {}}, Callers: make(map[string]*caller),
-		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1,
+		Tokens: make(map[string]*tokenRecord), SourceChecks: make(map[string]sourceCheck), Audit: []auditEntry{}, APIBasePolicy: 1, VersionReferencePolicy: 1, OutputServicePolicy: 1, OwnershipPolicy: 1,
 	}
 }
 

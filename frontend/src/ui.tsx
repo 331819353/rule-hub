@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, Inbox, Info, SearchX, ShieldAlert, type LucideIcon, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
+import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, CircleHelp, Inbox, Info, SearchX, ShieldAlert, type LucideIcon, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
 import { useIndicator, useReveal } from './Motion'
@@ -128,6 +128,20 @@ export function Button({
   </>
 }
 
+/**
+ * 说明提示：放在标题或字段名旁的问号图标。悬停或键盘聚焦时以浮层显示说明文字，不占用版面；
+ * 复用 Button 的 popover 提示，读屏软件通过 aria-describedby 读取同一段说明。
+ */
+export function HelpTip({ text, label = '说明' }: { text?: string; label?: string }) {
+  if (!text) return null
+  return <Button className="icon-button help-tip" aria-label={label} tooltip={text}><CircleHelp size={14} aria-hidden="true" /></Button>
+}
+
+/** 判断控件是否处于校验失败状态：失败时提示属于错误信息，需要直接显示在控件下方。 */
+function invalidState(value: React.AriaAttributes['aria-invalid']) {
+  return value === true || value === 'true' || value === 'grammar' || value === 'spelling'
+}
+
 /** 共用原生弹窗标题栏。关闭按钮沿用取消事件，让发布、保存和版本回退仍能阻止关闭。 */
 export function DialogHeading({ id, children, icon: Icon, pending, headingRef }: {
   id: string; children: ReactNode; icon?: LucideIcon; pending?: boolean; headingRef?: Ref<HTMLHeadingElement>
@@ -233,24 +247,26 @@ export function Tabs({ label, active, children, buttons = false }: {
 }
 
 /** 卡片的标题、操作和说明均按需呈现。保留子元素结构，兼容表格、编辑器和报告布局。 */
-export function Card({ title, subtitle, children, className = '', actions, tone, icon: Icon }: {
-  title?: string; subtitle?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'; icon?: LucideIcon
+/** 卡片容器。subtitle 显示元数据（如数量、来源），help 为说明文字，以标题旁的问号提示呈现。 */
+export function Card({ title, subtitle, help, children, className = '', actions, tone, icon: Icon }: {
+  title?: string; subtitle?: string; help?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'; icon?: LucideIcon
 }) {
   const ref = useReveal<HTMLElement>()
   return <section ref={ref} className={`card ${className}`} data-tone={tone}>
     {(title || subtitle || actions) && <div className="card-heading">
-      {(title || subtitle) && <div>{title && <h2>{Icon && <Icon size={20} aria-hidden />}{title}</h2>}{subtitle && <p>{subtitle}</p>}</div>}
+      {(title || subtitle) && <div>{title && <h2>{Icon && <Icon size={20} aria-hidden />}{title}<HelpTip text={help} label={title + '说明'} /></h2>}{subtitle && <p>{subtitle}</p>}</div>}
       {actions && <div className="actions">{actions}</div>}
     </div>}
     {children}
   </section>
 }
 
-export function PageHead({ title, description, breadcrumb, actions, status }: { title: string; description?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
+/** 页头。description 显示标识等元数据，help 为页面说明，以标题旁的问号提示呈现。 */
+export function PageHead({ title, description, help, breadcrumb, actions, status }: { title: string; description?: string; help?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
   return <header className="page-top">
     {breadcrumb && <nav className="breadcrumbs" aria-label="当前位置">{breadcrumb}<ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{title}</span></nav>}
     <div className="page-head">
-      <div><div className="heading-title"><h1>{title}</h1>{status}</div>{description && <p>{description}</p>}</div>
+      <div><div className="heading-title"><h1>{title}</h1><HelpTip text={help} label={title + '说明'} />{status}</div>{description && <p>{description}</p>}</div>
       {actions && <div className="actions">{actions}</div>}
     </div>
   </header>
@@ -338,22 +354,43 @@ export function TableScroll({ children, label }: { children: ReactNode; label: s
   return <div className="table-scroll" tabIndex={0} role="region" aria-label={label}>{children}</div>
 }
 
+/**
+ * 字段名行：字段名本身带 id 供输入框引用为名称；有说明且未处于错误状态时，在字段名旁放问号提示。
+ * 问号按钮放在名称元素之外，不会混入输入框的可访问名称。
+ */
+export function FieldLabel({ id, label, required, hint, invalid }: {
+  id: string; label: string; required?: boolean; hint?: string; invalid?: React.AriaAttributes['aria-invalid']
+}) {
+  return <span className="field-label">
+    <span id={id}>{label}{required && <span aria-hidden="true" className="required"> *</span>}</span>
+    {!invalidState(invalid) && <HelpTip text={hint} label={label + '说明'} />}
+  </span>
+}
+
+/**
+ * 字段说明文本：错误状态下直接显示在控件下方；其余情况仅供读屏软件读取（视觉上由问号提示呈现）。
+ */
+export function FieldHint({ id, hint, invalid }: { id: string; hint?: string; invalid?: React.AriaAttributes['aria-invalid'] }) {
+  if (!hint) return null
+  return <small id={id} className={invalidState(invalid) ? undefined : 'sr-only'}>{hint}</small>
+}
+
 export function TextInput({ label, hint, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { label: string; hint?: string }) {
   const labelId = useId()
   const hintId = labelId + '-hint'
   const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
-  return <label className="field"><span id={labelId}>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
+  return <label className="field"><FieldLabel id={labelId} label={label} required={props.required} hint={hint} invalid={props['aria-invalid']} />
     <input {...props} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
-      aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
+      aria-describedby={description} /><FieldHint id={hintId} hint={hint} invalid={props['aria-invalid']} /></label>
 }
 
 export function TextArea({ label, hint, inputRef, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { label: string; hint?: string; inputRef?: Ref<HTMLTextAreaElement> }) {
   const labelId = useId()
   const hintId = labelId + '-hint'
   const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
-  return <label className="field"><span id={labelId}>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
+  return <label className="field"><FieldLabel id={labelId} label={label} required={props.required} hint={hint} invalid={props['aria-invalid']} />
     <textarea {...props} ref={inputRef} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
-      aria-describedby={description} />{hint && <small id={hintId}>{hint}</small>}</label>
+      aria-describedby={description} /><FieldHint id={hintId} hint={hint} invalid={props['aria-invalid']} /></label>
 }
 
 export function SearchInput({ label, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { label: string; ref?: Ref<HTMLInputElement> }) {
@@ -364,10 +401,16 @@ export function SearchInput({ label, ...props }: React.InputHTMLAttributes<HTMLI
 }
 
 /** Render a labelled native select. The shared control style reserves space for its arrow. */
-export function Select({ label, children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string }) {
+/** 下拉框字段，可选 hint 说明以字段名旁的问号提示呈现。 */
+export function Select({ label, hint, children, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string; hint?: string }) {
+  const labelId = useId()
+  const hintId = labelId + '-hint'
+  const description = [props['aria-describedby'], hint && hintId].filter(Boolean).join(' ') || undefined
   return <label className="field">
-    <span>{label}{props.required && <span aria-hidden="true" className="required"> *</span>}</span>
-    <span className="select-control"><select {...props}>{children}</select></span>
+    <FieldLabel id={labelId} label={label} required={props.required} hint={hint} invalid={props['aria-invalid']} />
+    <span className="select-control"><select {...props} aria-labelledby={props['aria-labelledby'] ?? (props['aria-label'] ? undefined : labelId)}
+      aria-describedby={description}>{children}</select></span>
+    <FieldHint id={hintId} hint={hint} invalid={props['aria-invalid']} />
   </label>
 }
 

@@ -8,9 +8,8 @@ export function TopicOutputs({ config, change, readOnly, canPublish, code }: {
   const enabled = settings.conclusions === true
   const endpointCode = code?.trim() || '{主题编码}'
 
-  return <Card className="output-contract" title="对外输出" actions={<Badge tone={enabled ? 'success' : 'neutral'}>{enabled ? '已开启结论接口' : '仅内部预览'}</Badge>}>
+  return <Card className="output-contract" title="对外输出" help="配置当前分析主题发布后是否对外暴露标准结论 SSE 流式接口，供外部业务系统或 Agent 通过 API Key 换票调用。" actions={<Badge tone={enabled ? 'success' : 'neutral'}>{enabled ? '已开启结论接口' : '仅内部预览'}</Badge>}>
     <div className="fields">
-      <p className="muted">配置当前分析主题发布后是否对外暴露标准结论 SSE 流式接口，供外部业务系统或 Agent 通过 API Key 换票调用。</p>
       <label className="check">
         <input type="checkbox" checked={enabled} disabled={readOnly || !canPublish}
           onChange={event => change({ ...config, outputs: { conclusions: event.target.checked } })} />

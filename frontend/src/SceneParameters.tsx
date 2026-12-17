@@ -1,6 +1,6 @@
 import { SlidersHorizontal, TriangleAlert } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
-import { queryInputLabel } from './FixedQueryInputs'
+import { inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, isAPITable, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { formatParameterValue, parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
 import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, withSceneDatasets, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
@@ -473,7 +473,8 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
     change(withSceneDatasets({ ...config, unifiedParameterBindings: bindings }, next))
   }
 
-  return <Card icon={SlidersHorizontal} title="统一参数" className="scene-parameters" actions={<>{catalogHref}
+  return <Card icon={SlidersHorizontal} title="统一参数" className="scene-parameters"
+    help={datasets.length > 0 ? '每个数据集只需关联用到的统一参数，也可以留空。调用方按参数编码传值，值会用于关联的字段或 API 入参。数据行过滤在「数据范围」中配置。' : undefined} actions={<>{catalogHref}
     {!readOnly && <Button disabled={assets.loading} onClick={assets.reload}>刷新参数列表</Button>}</>}>
     <div className="fields">
       {tableResult.loading && <Loading label="正在读取可用结果表" />}
@@ -481,7 +482,6 @@ export function SceneParameters({ base, config, change, readOnly, tableResult, a
       {assets.loading && <Loading label="正在读取参数资产" />}
       <ErrorNotice error={assets.error} retry={assets.reload} />
       {!datasets.length && !tables.length && !assets.loading && <Empty>添加数据集后可配置统一参数。</Empty>}
-      {datasets.length > 0 && <p className="muted">每个数据集只需关联用到的统一参数，也可以留空。调用方按参数编码传值，值会用于关联的字段或 API 入参。数据行过滤在「数据范围」中配置。</p>}
       <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, datasetIndex) => {
         const id = parameterDatasetId(config, dataset.datasetId)
         return <DatasetParameterCard key={dataset.datasetId} dataset={dataset} config={config} base={base}
@@ -634,7 +634,7 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
         : canAddField && <AddButton onClick={() => addSlot(openFieldSlot!)}>添加可控字段</AddButton>)}
     </div>
     {apiTable ? <Guidance>{offered.length
-      ? '选择入参后可关联一个或多个统一参数。多个参数按添加顺序以英文逗号拼接。同一入参也可配置过滤值，两处的取值会一起发送。'
+      ? '选择入参后可关联一个或多个统一参数。按数据源配置的格式发送，过滤值在前，统一参数按添加顺序接在后面。'
       : '此数据源没有可关联的固定查询参数。如需对外传参，可在数据源中添加。'}</Guidance>
       : <Guidance>{allFields.length
         ? '选择结果表字段后可关联一个或多个统一参数。调用方按参数编码传值，可按比较方式、值映射和数据集默认值筛选该数据集。'
@@ -695,7 +695,7 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
               </li>
             })}
           </ol>}
-          {bound.length > 1 && <small>该可控参数将按此顺序以英文逗号拼接成一个值下发。</small>}
+          <small>传值格式　{inputFormatHint(table?.queryInputFormats?.[input])}</small>
         </div>}
       </section>
     })}

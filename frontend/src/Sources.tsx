@@ -1,10 +1,10 @@
-import { Activity, Cable, Power, Settings2, Table2, Database, Layers3, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Activity, Cable, ChevronRight, Power, Settings2, Table2, Database, Layers3, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { createContext, Fragment, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { FixedQueryInputs, parseFixedQuery, queryInputLabel } from './FixedQueryInputs'
-import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type BaseURLCheck, type OracleProtocol, type Source, type SourceAuthType, type SourceConnectionTest, type SourceMethod, type SourceTable } from './api'
+import { FixedQueryInputs, businessQueryInputs, inputFormatLabels, parseFixedQuery, queryInputLabel } from './FixedQueryInputs'
+import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type BaseURLCheck, type OracleProtocol, type QueryInputFormats, type Source, type SourceAuthType, type SourceAuthIn, type BodyFormat, type TokenEndpoint, type SourceConnectionTest, type SourceMethod, type SourceTable } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
-import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, ProgressSpinner, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { DialogHeading, Badge, Button, Card, HelpTip, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, ProgressSpinner, SearchInput, Select, Status, Success, TableScroll, Tabs, TextArea, TextInput, useLoad } from './ui'
 
 import { PagingFields, pagingSummary, type PagingDraft } from './PagingFields'
 import { inspectAPIRequest } from './apiSourceDraft'
@@ -28,8 +28,13 @@ type Props = {
 const authLabels: Record<SourceAuthType, string> = {
   none: '无鉴权',
   standard: '令牌 / API Key',
+  basic: 'HTTP Basic',
+  token: '动态令牌（OAuth2 / 登录换取）',
   haier_iam: '海尔 IAM',
 }
+
+const authInLabels: Record<string, string> = { '': '请求头', header: '请求头', query: '查询参数', cookie: 'Cookie' }
+const bodyFormatLabels: Record<string, string> = { '': 'JSON', json: 'JSON', form: '表单', xml: 'XML' }
 
 const oracleProtocolLabels: Record<OracleProtocol, string> = {
   '': '默认（远程 TCPS，回环 TCP）',
@@ -39,7 +44,9 @@ const oracleProtocolLabels: Record<OracleProtocol, string> = {
 
 const authHelp: Record<SourceAuthType, string> = {
   none: '适用于上游允许直接访问的接口。',
-  standard: '将上游已签发的令牌或 API Key 放在指定请求头中。',
+  standard: '将上游已签发的令牌或 API Key 放在请求头、查询参数或 Cookie 中。',
+  basic: '以用户名和密码发送 Authorization: Basic 请求头。',
+  token: '先请求令牌接口（如 OAuth2 client_credentials、账号密码登录），再携带取得的令牌取数；令牌按有效期缓存，失效时自动重取。',
   haier_iam: '以当前登录用户身份访问上游接口。连接测试需部署环境已接入海尔 IAM 用户授权。',
 }
 
@@ -243,9 +250,14 @@ type ConnectionFields = {
   method: SourceMethod
   requestBody?: string
   queryParams?: string
+  queryInputFormats: QueryInputFormats
   authType: SourceAuthType
   authHeader: string
   authPrefix: string
+  authIn: SourceAuthIn
+  authUsername: string
+  tokenEndpoint: TokenEndpoint
+  bodyFormat: BodyFormat
   token: string
   recordsPath: string
   headers: string
@@ -288,11 +300,16 @@ function initialFields(source?: Source): ConnectionFields {
     schema: source ? source.schema ?? '' : defaults.schema,
     oracleProtocol: source ? source.oracleProtocol ?? '' : defaults.oracleProtocol,
     baseUrl: source?.baseUrl ?? '',
+    queryInputFormats: source?.queryInputFormats ?? {},
     method: source?.method ?? 'GET',
     requestBody: undefined,
     authType: source?.authType ?? 'none',
-    authHeader: source?.authType === 'standard' ? source.authHeader ?? '' : '',
-    authPrefix: source?.authType === 'standard' ? source.authPrefix ?? '' : '',
+    authHeader: source?.authType === 'standard' || source?.authType === 'token' ? source.authHeader ?? '' : '',
+    authPrefix: source?.authType === 'standard' || source?.authType === 'token' ? source.authPrefix ?? '' : '',
+    authIn: source?.authIn ?? '',
+    authUsername: source?.authUsername ?? '',
+    tokenEndpoint: source?.tokenEndpoint ?? {},
+    bodyFormat: source?.bodyFormat ?? '',
     token: '',
     recordsPath: source?.recordsPath ?? '',
     headers: '',
@@ -334,8 +351,13 @@ function apiPayload(fields: ConnectionFields) {
     baseUrl: apiAddress(fields).baseUrl,
     method: fields.method,
     authType: fields.authType,
-    ...(fields.authType === 'standard' && { authHeader: fields.authHeader.trim(), authPrefix: fields.authPrefix.trim() }),
+    ...((fields.authType === 'standard' || fields.authType === 'token') && { authHeader: fields.authHeader.trim(), authPrefix: fields.authPrefix.trim() }),
+    ...(fields.authType === 'standard' && { authIn: fields.authIn }),
+    ...(fields.authType === 'basic' && { authUsername: fields.authUsername.trim() }),
+    ...(fields.authType === 'token' && { tokenEndpoint: { ...fields.tokenEndpoint, url: fields.tokenEndpoint.url?.trim() } }),
+    ...(fields.method === 'POST' && { bodyFormat: fields.bodyFormat }),
     recordsPath: fields.recordsPath.trim(),
+    queryInputFormats: fields.queryInputFormats,
     options: {
       testPath: fields.testPath.trim(),
       ...(fields.authType !== 'haier_iam' && {
@@ -398,15 +420,21 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const retainQuery = !!source && !baseChanged && address.queryParams === undefined
   const queryText = address.queryParams ?? (retainQuery ? savedQueryText : '')
   const draftQuery = useMemo(() => parseFixedQuery(queryText), [queryText])
-  const settings = api ? apiPayload(fields) : databasePayload(fields)
+  // 删除或更换查询位置后丢弃对应的旧格式。编辑表单回填期间保留已有选择。
+  const inputPaths = businessQueryInputs(draftQuery.parameters, fields.cursorParameter, fields.pagination?.sizeKey)
+  const formats = retainQuery && !savedQuery.data ? fields.queryInputFormats
+    : Object.fromEntries(Object.entries(fields.queryInputFormats).filter(([path])=>inputPaths.includes(path)))
+  const settings = api ? apiPayload({...fields, queryInputFormats: formats}) : databasePayload(fields)
   const connectionChanged = !!source && JSON.stringify(settings) !== JSON.stringify(api ? apiPayload(initial) : databasePayload(initial))
   const settingsChanged = connectionChanged
   const headers = parseHeaders(fields.headers)
-  const needsToken = fields.authType === 'standard'
-  const tokenConfigured = source?.authType === 'standard' && source.credentialConfigured === true
+  // 令牌、Basic 密码与令牌请求内容都作为加密凭据保存。动态令牌更换令牌接口时须重新填写。
+  const needsToken = fields.authType === 'standard' || fields.authType === 'basic' || fields.authType === 'token'
+  const tokenConfigured = needsToken && source?.authType === fields.authType && source.credentialConfigured === true
+    && (fields.authType !== 'token' || (source.tokenEndpoint?.url === fields.tokenEndpoint.url?.trim() && (source.tokenEndpoint?.format ?? 'form') === (fields.tokenEndpoint.format ?? 'form')))
   const token = needsToken ? fields.token : ''
   const secret = api ? token : fields.password
-  const secretTooLong = new TextEncoder().encode(secret).length > 4096
+  const secretTooLong = new TextEncoder().encode(secret).length > (api && fields.authType === 'token' ? 16384 : 4096)
   const requestBody = fields.method === 'POST' ? fields.requestBody?.trim() : undefined
   const secretsChanged = !!secret || (api && (headers.value !== undefined || address.queryParams !== undefined || requestBody !== undefined))
   const secretRequired = api ? needsToken && (!tokenConfigured || baseChanged) : !source || settingsChanged
@@ -507,7 +535,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     <div className={inDialog ? 'fields connection-fields dialog-body' : 'fields connection-fields'}>
       <section className="fields connection-identity">
       <h3>基本信息</h3>
-      <div className="field-grid management-pair">
+      <div className="field-grid management-pair connection-identity-grid">
         <TextInput label="数据源名称" name="name" required value={fields.name} autoFocus={!!source} readOnly={!!action}
           aria-invalid={fieldPath === '/name' || nameTooLong} onChange={event => change({ name: event.target.value })}
           hint={nameTooLong ? '数据源名称最多 100 个字符。' : undefined} />
@@ -521,16 +549,17 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
               : { ...reset, ...sharedDatabaseFields(connectorType as DatabaseConnector) })
           }}>
           {fields.connectorType !== 'api' && !Object.hasOwn(databases, fields.connectorType) && <option value={fields.connectorType}>{connectorName(fields.connectorType)}</option>}
-          {(!source || !api) && <optgroup label="数据库">{Object.entries(databases).filter(([value]) => !!source || value !== 'postgresql').map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}</optgroup>}
+          {/* 类型数量少，直接平铺类型值，不再分组。 */}
+          {(!source || !api) && Object.entries(databases).filter(([value]) => !!source || value !== 'postgresql').map(([value, connector]) => <option value={value} key={value}>{connector.label}</option>)}
           {(!source || api) && <option value="api">HTTP API</option>}
         </Select>
-      </div>
-      <TextInput label={source ? '数据源编码' : '数据源编码（选填）'} name="code" value={fields.code}
+      <TextInput label="数据源编码" name="code" value={fields.code}
         readOnly={!!source || !!action} placeholder={source ? undefined : '留空自动生成，例如 erp_sales_db'}
         spellCheck={false} autoCapitalize="none" maxLength={64} aria-invalid={fieldPath === '/code' || codeInvalid}
         hint={codeInvalid ? '编码须以字母或数字开头，仅含字母、数字、下划线或连字符（最长 64 位）。'
-          : source ? '数据源编码与类型在创建后固定不可修改。' : '选填语义化标识，创建后锁定不可修改；留空自动生成。'}
+          : source ? '编码与类型创建后不可修改。' : '创建后锁定，留空自动生成。'}
         onChange={event => change({ code: event.target.value })} />
+      </div>
       </section>
       <section className="fields connection-settings">
       <h3>{api ? '请求与认证' : '连接与凭据'}</h3>
@@ -544,7 +573,8 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
             request={request} queryInvalid={!!draftQuery.error} savedQueryText={queryText}
             queryChoices={retainQuery && source?.queryParamsConfigured && !savedQuery.data
               ? savedQuery.error ? <ErrorNotice error={savedQuery.error} retry={savedQuery.reload} /> : <Loading label="正在读取固定查询参数" />
-              : <FixedQueryInputs draft={draftQuery} disabled={readOnly} />}
+              : <FixedQueryInputs draft={draftQuery} disabled={readOnly} paths={inputPaths} formats={formats}
+                  change={queryInputFormats=>change({queryInputFormats})} />}
             tokenConfigured={tokenConfigured} tokenRequired={secretRequired} tokenTooLong={secretTooLong} />
         : <DatabaseConnectionFields {...fieldProps} source={source} passwordRequired={secretRequired}
             passwordTooLong={secretTooLong} settingsChanged={settingsChanged} />}
@@ -590,7 +620,7 @@ function DatabaseConnectionFields({ fields, change, fieldPath, readOnly, source,
         onChange={event => change({ oracleProtocol: event.target.value as OracleProtocol })}>
         {Object.entries(oracleProtocolLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </Select>
-      <TextInput label="Schema（选填）" name="schema" value={fields.schema} readOnly={readOnly} spellCheck={false} autoCapitalize="none"
+      <TextInput label="Schema" name="schema" value={fields.schema} readOnly={readOnly} spellCheck={false} autoCapitalize="none"
         aria-invalid={fieldPath === '/schema'} onChange={event => change({ schema: event.target.value })} />
     </div>}
     <div className="field-grid management-credentials">
@@ -678,118 +708,251 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, prob
   tokenTooLong: boolean
   request: ReturnType<typeof inspectAPIRequest>
 }) {
-  const authHelpId = useId()
+  const tabsId = useId()
   const baseHintId = useId()
   const { issues } = request
   const canAuthorize = haierIAMConfigured && fields.authType === 'haier_iam'
   const address = apiAddress(fields)
+  // 地址错误直接显示在请求行下方；正常情况下的填写说明收进 Base URL 字段名旁的问号提示。
+  const baseError = issues.baseUrl ?? issues.resultPath
+  const baseHelp = fields.authType === 'haier_iam' ? '填写 IAM 账号信息接口地址。'
+    : '远程接口使用 HTTPS，粘贴完整 URL 会自动分离查询参数。取数路径相对于 Base URL，可用 {参数名} 声明路径参数（如 orgs/{org_id}/members），留空直接读取基址。'
   const savedQuery = source?.queryParamsConfigured && !baseChanged
   const savedBody = source?.requestBodyConfigured && !baseChanged && fields.method === 'POST'
+  const bodyFormat = fields.bodyFormat || ''
   const bodyHint = savedBody && fields.requestBody === undefined
     ? '已加密保存，留空沿用。输入新内容可替换。'
     : savedBody && !fields.requestBody?.trim() ? '保存后将移除原请求体。'
+    : bodyFormat === 'form' ? '填写 key=value&key2=value2，以 application/x-www-form-urlencoded 发送，最多 64 KiB。'
+    : bodyFormat === 'xml' ? '填写完整 XML 文档（如 SOAP Envelope），以 text/xml 发送，最多 64 KiB；SOAPAction 等请求头在“请求头”中填写。'
     : '填写 JSON 对象或数组，最多 64 KiB。留空发送空请求。'
-  const tokenHint = tokenTooLong ? '令牌或 API Key 最多 4096 字节。'
-    : tokenRequired && baseChanged ? 'Base URL 已变更，请输入新地址使用的凭据。'
-    : tokenConfigured ? '留空沿用已保存的凭据。' : '填写凭据值，前缀在上方单独填写。'
+  const tokenHint = tokenTooLong ? (fields.authType === 'token' ? '令牌请求内容最多 16 KiB。' : '令牌或密码最多 4096 字节。')
+    : tokenRequired && baseChanged ? 'Base URL 已变更，请重新输入凭据。'
+    : tokenConfigured ? '已加密保存，留空沿用。' : fields.authType === 'basic' ? '密码加密保存，不回显。' : '加密保存，不回显。'
+  const tokenEndpoint = fields.tokenEndpoint
+  /** 更新令牌接口设置。令牌接口或格式变化时，已保存的令牌请求内容不再沿用。 */
+  const changeToken = (next: Partial<TokenEndpoint>) => change({ tokenEndpoint: { ...tokenEndpoint, ...next } })
+  const tokenCookie = tokenEndpoint.from === 'cookie'
+  const tokenJSON = tokenEndpoint.format === 'json'
+  const bodyPlaceholder = savedBody && fields.requestBody === undefined ? '已保存请求体，内容不回显'
+    : bodyFormat === 'form' ? 'startDate=2026-10-01&endDate=2026-11-30'
+    : bodyFormat === 'xml' ? '<?xml version="1.0"?>\n<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">…</soap:Envelope>'
+    : '{"startDate":"2026-10-01","endDate":"2026-11-30"}'
   const headersHint = !validHeaders ? '请输入 JSON 对象，所有请求头的值均须为字符串。'
     : source?.headersConfigured && baseChanged ? 'Base URL 已变更，留空保存将清除原请求头。'
     : source?.headersConfigured ? '留空沿用已配置的请求头。输入 {} 清除。'
     : '使用 JSON 对象填写公共请求头。'
 
+  const iam = fields.authType === 'haier_iam'
+  // 参考常见 API 调试工具：请求行固定在上方，其余配置按页签分组，只显示当前页签的内容。
+  type APITab = 'params' | 'body' | 'auth' | 'headers' | 'response' | 'settings'
+  const pagingConfigured = !!(fields.cursorParameter.trim() || fields.nextCursorPath.trim()
+    || Object.values(fields.pagination ?? {}).some(value => value !== undefined && value !== '' && value !== false))
+  type TabInfo = { id: APITab; label: string; configured: boolean; problem: boolean; paths: RegExp }
+  const allTabs: TabInfo[] = [
+    { id: 'params', label: '查询参数', configured: !!(fields.queryParams ?? savedQueryText).trim(), problem: queryInvalid, paths: /^\/(queryParams|queryInputFormats)/ },
+    ...(fields.method === 'POST' ? [{ id: 'body' as APITab, label: '请求体', configured: !!fields.requestBody?.trim() || !!savedBody, problem: !!issues.requestBody, paths: /^\/(requestBody|bodyFormat)/ }] : []),
+    { id: 'auth', label: '鉴权', configured: fields.authType !== 'none', problem: tokenTooLong, paths: /^\/(authType|authHeader|authPrefix|authIn|authUsername|tokenEndpoint|token)/ },
+    { id: 'headers', label: '请求头', configured: !!fields.headers.trim() || (!!source?.headersConfigured && !baseChanged), problem: !validHeaders, paths: /^\/headers/ },
+    { id: 'response', label: '响应与分页', configured: !!fields.recordsPath.trim() || pagingConfigured,
+      problem: !!(issues.recordsPath || issues.nextCursorPath || issues.cursorParameter || issues.pagination), paths: /^\/(recordsPath|options\/(nextCursorPath|cursorParameter|pagination))/ },
+    { id: 'settings', label: '测试设置', configured: !!fields.testPath.trim(), problem: !!issues.testPath, paths: /^\/options\/testPath/ },
+  ]
+  const tabs = allTabs.filter(tab => !iam || ['auth', 'headers', 'settings'].includes(tab.id))
+  const [tab, setTab] = useState<APITab>(iam ? 'auth' : 'params')
+  const current = tabs.some(item => item.id === tab) ? tab : tabs[0].id
+  // 保存失败时切到出错字段所在的页签，避免错误被隐藏在未选中的页签中。
+  useEffect(() => {
+    const target = fieldPath && tabs.find(item => item.paths.test(fieldPath))
+    if (target) setTab(target.id)
+  }, [fieldPath])
+  const panel = (id: APITab) => ({ id: tabsId + '-' + id, role: 'tabpanel', hidden: current !== id, className: 'api-tab-panel' })
+
   return <>
-    <div className="api-base-address">
-      <TextInput label="Base URL" name="baseUrl" type="url" required value={fields.baseUrl} placeholder="https://api.example.com/v1"
-        spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!issues.baseUrl}
-        aria-describedby={baseHintId}
-        onChange={event => change({ baseUrl: event.target.value })} onBlur={() => {
-          if (address.baseUrl !== fields.baseUrl.trim()) change(address)
-        }} />
-      {probe}
-      <small id={baseHintId} className={issues.baseUrl ? 'field-error' : 'muted'}>{issues.baseUrl ?? (fields.authType === 'haier_iam'
-        ? '填写 IAM 账号信息接口地址。' : '远程接口使用 HTTPS。粘贴完整 URL 会分离查询参数。验证基址只发送无凭据的 HEAD 请求。')}</small>
-    </div>
-    <div className="field-grid management-pair">
-      <Select label="请求方式" name="method" value={fields.method} disabled={readOnly || fields.authType === 'haier_iam'}
+    {/* 请求行：请求方式、Base URL、取数路径与基址验证并列。 */}
+    <div className="api-base-address api-request-line">
+      <Select label="请求方式" name="method" value={fields.method} disabled={readOnly || iam}
         aria-invalid={fieldPath === '/method'} onChange={event => change({ method: event.target.value as SourceMethod, requestBody: undefined })}>
         <option value="GET">GET</option>
         <option value="POST">POST</option>
       </Select>
-      <Select label="鉴权方式" name="authType" value={fields.authType} disabled={readOnly} aria-invalid={fieldPath === '/authType'} aria-describedby={authHelpId}
-        onChange={event => {
-          const authType = event.target.value as SourceAuthType
-          change({ authType, authHeader: authType === 'standard' ? 'Authorization' : '', authPrefix: authType === 'standard' ? 'Bearer' : '', token: '',
-            ...(authType === 'haier_iam' && { method: 'GET', requestBody: undefined, queryParams: undefined, recordsPath: '', resultPath: '', nextCursorPath: '', cursorParameter: '', pagination: undefined }) })
-        }}>
-        {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-      </Select>
-    </div>
-    <Guidance className="management-field-guidance">
-      <div className="management-help-actions">
-        <p id={authHelpId}>{canAuthorize
-          ? '以当前登录用户身份访问上游接口。完成授权后，返回本页测试连接。'
-          : authHelp[fields.authType]}</p>
-        {canAuthorize && <HaierAuthorizationLink />}
-      </div>
-    </Guidance>
-    {fields.authType === 'standard' && <>
-      <div className="field-grid management-pair">
-        <TextInput label="请求头名称" name="authHeader" value={fields.authHeader} readOnly={readOnly} spellCheck={false} placeholder="Authorization"
-          aria-invalid={fieldPath === '/authHeader'} hint="默认使用 Authorization。API Key 请按接口文档填写，例如 X-API-Key。"
-          onChange={event => change({ authHeader: event.target.value })} />
-        <TextInput label="凭据前缀（选填）" name="authPrefix" value={fields.authPrefix} readOnly={readOnly} spellCheck={false}
-          aria-invalid={fieldPath === '/authPrefix'} hint="Bearer 令牌填 Bearer。使用 X-API-Key 这类请求头时，通常留空。" onChange={event => change({ authPrefix: event.target.value })} />
-      </div>
-      <TextInput label="令牌 / API Key" name="token" type="password" value={fields.token} required={tokenRequired}
-        autoComplete="new-password" readOnly={readOnly} aria-invalid={fieldPath === '/token' || tokenTooLong} hint={tokenHint}
-        onChange={event => change({ token: event.target.value })} />
-    </>}
-    {fields.authType !== 'haier_iam' && <div className="field-grid management-pair">
-      <TextInput label="取数路径（选填）" name="resultPath" value={fields.resultPath} placeholder="orders"
+      <TextInput label="Base URL" name="baseUrl" type="url" required value={fields.baseUrl} placeholder="https://api.example.com/v1"
+        spellCheck={false} autoCapitalize="none" readOnly={readOnly} aria-invalid={fieldPath === '/baseUrl' || !!issues.baseUrl}
+        aria-describedby={baseError ? baseHintId : undefined} hint={baseError ? undefined : baseHelp}
+        onChange={event => change({ baseUrl: event.target.value })} onBlur={() => {
+          if (address.baseUrl !== fields.baseUrl.trim()) change(address)
+        }} />
+      {!iam && <TextInput label="取数路径" name="resultPath" value={fields.resultPath} placeholder="orders"
         readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/resultPath' || !!issues.resultPath}
-        hint={issues.resultPath ?? '相对于 Base URL，留空直接从基址读取。'} onChange={event => change({ resultPath: event.target.value })} />
-      <TextInput label="记录路径（选填）" name="recordsPath" value={fields.recordsPath} placeholder="data.records"
-        readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/recordsPath' || !!issues.recordsPath}
-        hint={issues.recordsPath ?? 'JSON 记录数组的位置。根数组使用 $，留空自动识别。'}
-        onChange={event => change({ recordsPath: event.target.value })} />
-    </div>}
-    {fields.method === 'POST' && <div className="api-request-body">
-      <TextArea label="JSON 请求体（选填）" name="requestBody" value={fields.requestBody ?? ''} rows={4}
-        className="monospace" readOnly={readOnly} spellCheck={false} autoCapitalize="none"
-        placeholder={savedBody && fields.requestBody === undefined ? '已保存请求体，内容不回显' : '{"startDate":"2026-10-01","endDate":"2026-11-30"}'}
-        aria-invalid={fieldPath === '/requestBody' || !!issues.requestBody} hint={issues.requestBody ?? bodyHint}
-        onChange={event => change({ requestBody: event.target.value })} />
-      {savedBody && <Button className="compact-button" disabled={readOnly}
-        onClick={() => change({ requestBody: fields.requestBody === undefined ? '' : undefined })}>
-        {fields.requestBody === undefined ? '移除已保存的请求体' : '沿用已保存的请求体'}
-      </Button>}
-      <small className="muted">仅用于只读查询。测试、同步和每页取数都会发送 POST，分页及可控参数仍通过 URL 传递。</small>
-    </div>}
-    {fields.authType !== 'haier_iam' && <PagingFields fields={fields} change={change} issues={issues} readOnly={readOnly} fieldPath={fieldPath}/>}
-    <TextInput label="测试请求路径（选填）" name="testPath" value={fields.testPath} placeholder="health"
-      readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/testPath' || !!issues.testPath}
-      hint={issues.testPath ?? '默认测试取数地址。单独填写时，相对于 Base URL，响应也须符合已填写的记录路径。'}
-      onChange={event => change({ testPath: event.target.value })} />
-    {fields.authType !== 'haier_iam' && <div className="fixed-query-parameters">
-      <TextArea label="固定查询参数（选填）" name="queryParams" value={fields.queryParams ?? savedQueryText}
-        placeholder="region=east&year=2026" rows={2}
-        readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/queryParams' || queryInvalid}
-        hint={savedQuery ? '保留 URL 编码。值中的加号写作 %2B，& 写作 %26。清空后保存可移除全部参数。'
-          : '填写 URL 中 ? 后的内容。这些参数默认都可关联统一参数，未映射时使用这里的固定值。'}
-        onChange={event => change({ queryParams: event.target.value })} />
-      {queryChoices}
-    </div>}
-    <TextArea label="公共请求头（选填）" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={3}
-      className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
-      onChange={event => change({ headers: event.target.value })} />
-    {request.ready && fields.authType !== 'haier_iam' && <Guidance className="api-request-preview">
+        aria-describedby={baseError ? baseHintId : undefined} onChange={event => change({ resultPath: event.target.value })} />}
+      {probe}
+      {baseError && <small id={baseHintId} className="field-error">{baseError}</small>}
+
+    </div>
+    <div className="api-tabs">
+      <Tabs active={current} buttons label="请求配置">
+        {tabs.map(item => <button type="button" key={item.id} aria-pressed={current === item.id} aria-controls={tabsId + '-' + item.id}
+          onClick={() => setTab(item.id)}>
+          {item.label}
+          {item.problem ? <i className="api-tab-mark" data-problem aria-label="有待修正的内容" />
+            : item.configured && <i className="api-tab-mark" aria-label="已配置" />}
+        </button>)}
+      </Tabs>
+      {!iam && <div {...panel('params')}>
+        <div className="fixed-query-parameters">
+          <TextArea label="固定查询参数" name="queryParams" value={fields.queryParams ?? savedQueryText}
+            placeholder="region=east&year=2026" rows={2}
+            readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/queryParams' || queryInvalid}
+            hint={(savedQuery ? '保留 URL 编码。值中的加号写作 %2B，& 写作 %26。清空后保存可移除全部参数。'
+              : '填写 URL 中 ? 后的内容。这些参数默认都可关联统一参数，未映射时使用这里的固定值。')
+              + (request.pathParameters.length ? '路径参数 ' + request.pathParameters.join('、') + ' 也在这里填写默认值，发送时替换路径中的 {…}，不再出现在查询串中。' : '')}
+            onChange={event => change({ queryParams: event.target.value })} />
+          {queryChoices}
+        </div>
+      </div>}
+      {fields.method === 'POST' && <div {...panel('body')}>
+        <div className="api-request-body">
+          <Select label="请求体格式" name="bodyFormat" value={bodyFormat} disabled={readOnly} aria-invalid={fieldPath === '/bodyFormat'}
+            hint="仅用于只读查询。测试、同步和每页取数都会发送 POST，分页及可控参数仍通过 URL 传递。"
+            onChange={event => change({ bodyFormat: event.target.value as BodyFormat })}>
+            <option value="">JSON（application/json）</option>
+            <option value="form">表单（x-www-form-urlencoded）</option>
+            <option value="xml">XML / SOAP（text/xml）</option>
+          </Select>
+          <TextArea label="请求体" name="requestBody" value={fields.requestBody ?? ''} rows={5}
+            className="monospace" readOnly={readOnly} spellCheck={false} autoCapitalize="none"
+            placeholder={bodyPlaceholder}
+            aria-invalid={fieldPath === '/requestBody' || !!issues.requestBody} hint={issues.requestBody ?? bodyHint}
+            onChange={event => change({ requestBody: event.target.value })} />
+          {savedBody && <Button className="compact-button" disabled={readOnly}
+            onClick={() => change({ requestBody: fields.requestBody === undefined ? '' : undefined })}>
+            {fields.requestBody === undefined ? '移除已保存的请求体' : '沿用已保存的请求体'}
+          </Button>}
+        </div>
+      </div>}
+      <div {...panel('auth')}>
+        <div className="field-grid management-pair">
+          <Select label="鉴权方式" name="authType" value={fields.authType} disabled={readOnly} aria-invalid={fieldPath === '/authType'}
+            hint={canAuthorize ? '以当前登录用户身份访问上游接口。完成授权后，返回本页测试连接。' : authHelp[fields.authType]}
+            onChange={event => {
+              const authType = event.target.value as SourceAuthType
+              // 切换鉴权方式时清空凭据并填入该方式的常用默认值。
+              const headerAuth = authType === 'standard' || authType === 'token'
+              let tokenDefaults: TokenEndpoint = {}
+              if (authType === 'token') {
+                let origin = ''
+                try { origin = new URL(address.baseUrl).origin } catch { /* Base URL 尚未填写 */ }
+                tokenDefaults = { url: origin ? origin + '/oauth/token' : '', method: 'POST', format: 'form', from: 'body', field: 'access_token', expiresField: 'expires_in' }
+              }
+              change({ authType, authHeader: headerAuth ? 'Authorization' : '', authPrefix: headerAuth ? 'Bearer' : '', authIn: '', authUsername: '',
+                tokenEndpoint: tokenDefaults, token: '',
+                ...(authType === 'haier_iam' && { method: 'GET', requestBody: undefined, queryParams: undefined, queryInputFormats: {}, recordsPath: '', resultPath: '', nextCursorPath: '', cursorParameter: '', pagination: undefined }) })
+            }}>
+            {Object.entries(authLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+          </Select>
+          {fields.authType === 'standard' && <TextInput label="令牌 / API Key" name="token" type="password" value={fields.token} required={tokenRequired}
+            autoComplete="new-password" readOnly={readOnly} aria-invalid={fieldPath === '/token' || tokenTooLong} hint={tokenHint}
+            onChange={event => change({ token: event.target.value })} />}
+        </div>
+        {canAuthorize && <div className="api-auth-help"><HaierAuthorizationLink /></div>}
+        {fields.authType === 'standard' && <div className="field-grid management-pair">
+          <Select label="API Key 位置" name="authIn" value={fields.authIn || ''} disabled={readOnly} aria-invalid={fieldPath === '/authIn'}
+            onChange={event => {
+              const authIn = event.target.value as SourceAuthIn
+              change({ authIn, authHeader: authIn ? 'api_key' : 'Authorization', authPrefix: authIn ? '' : 'Bearer' })
+            }}>
+            <option value="">请求头</option>
+            <option value="query">查询参数（?api_key=…）</option>
+            <option value="cookie">Cookie</option>
+          </Select>
+          <TextInput label={fields.authIn === 'query' ? '查询参数名' : fields.authIn === 'cookie' ? 'Cookie 名称' : '鉴权请求头名称'} name="authHeader"
+            value={fields.authHeader} required readOnly={readOnly} spellCheck={false} placeholder={fields.authIn ? 'api_key' : 'Authorization'}
+            aria-invalid={fieldPath === '/authHeader'} hint={fields.authIn ? '按接口文档填写，例如 api_key。' : '默认 Authorization。API Key 按接口文档填写，例如 X-API-Key。'}
+            onChange={event => change({ authHeader: event.target.value })} />
+          <TextInput label="凭据前缀" name="authPrefix" value={fields.authPrefix} readOnly={readOnly} spellCheck={false}
+            aria-invalid={fieldPath === '/authPrefix'} hint="Bearer 令牌填 Bearer，API Key 通常留空。" onChange={event => change({ authPrefix: event.target.value })} />
+        </div>}
+        {fields.authType === 'basic' && <div className="field-grid management-pair">
+          <TextInput label="用户名" name="authUsername" required value={fields.authUsername} readOnly={readOnly} spellCheck={false} autoComplete="off"
+            aria-invalid={fieldPath === '/authUsername'} hint="不能包含冒号。" onChange={event => change({ authUsername: event.target.value })} />
+          <TextInput label="密码" name="token" type="password" value={fields.token} required={tokenRequired}
+            autoComplete="new-password" readOnly={readOnly} aria-invalid={fieldPath === '/token' || tokenTooLong} hint={tokenHint}
+            onChange={event => change({ token: event.target.value })} />
+        </div>}
+        {fields.authType === 'token' && <fieldset className="query-choices api-token-endpoint">
+          <legend>令牌接口</legend>
+          <div className="api-base-address api-request-line">
+            <Select label="请求方式" name="tokenMethod" value={tokenEndpoint.method ?? 'POST'} disabled={readOnly}
+              onChange={event => changeToken({ method: event.target.value as SourceMethod, ...(event.target.value === 'GET' && { format: 'form' }) })}>
+              <option value="POST">POST</option>
+              <option value="GET">GET</option>
+            </Select>
+            <TextInput label="令牌接口地址" name="tokenUrl" type="url" required value={tokenEndpoint.url ?? ''} readOnly={readOnly} spellCheck={false}
+              placeholder="https://api.example.com/oauth/token" aria-invalid={fieldPath?.startsWith('/tokenEndpoint/url')}
+              hint="须与 Base URL 同源，或由管理员单独授权。"
+              onChange={event => changeToken({ url: event.target.value })} />
+          </div>
+          <div className="field-grid management-pair">
+            <Select label="请求内容格式" name="tokenFormat" value={tokenEndpoint.format ?? 'form'} disabled={readOnly || tokenEndpoint.method === 'GET'}
+              onChange={event => changeToken({ format: event.target.value as 'form' | 'json' })}>
+              <option value="form">表单（OAuth2 标准）</option>
+              <option value="json">JSON（账号密码登录）</option>
+            </Select>
+            <Select label="令牌来源" name="tokenFrom" value={tokenEndpoint.from ?? 'body'} disabled={readOnly}
+              hint={tokenCookie ? '登录响应中的 Set-Cookie 会随每次取数一并发送，会话失效（返回 401）时自动重新登录。' : '从令牌接口响应 JSON 中读取令牌，按下方请求头发送。'}
+              onChange={event => {
+                const from = event.target.value as 'body' | 'cookie'
+                change({ tokenEndpoint: { ...tokenEndpoint, from, field: from === 'body' ? 'access_token' : '', expiresField: from === 'body' ? 'expires_in' : '' },
+                  authHeader: from === 'body' ? 'Authorization' : '', authPrefix: from === 'body' ? 'Bearer' : '' })
+              }}>
+              <option value="body">响应 JSON 中的令牌</option>
+              <option value="cookie">登录返回的 Cookie（会话）</option>
+            </Select>
+          </div>
+          <TextArea label="令牌请求内容" name="token" value={fields.token} rows={3} className="monospace" required={tokenRequired}
+            readOnly={readOnly} spellCheck={false} autoCapitalize="none" aria-invalid={fieldPath === '/token' || tokenTooLong}
+            placeholder={tokenConfigured ? '已加密保存，内容不回显' : tokenJSON ? '{"username":"alice@example.com","password":"…"}' : 'grant_type=client_credentials&client_id=…&client_secret=…&scope=…'}
+            hint={tokenHint + (tokenJSON ? ' 以 JSON 发送。' : tokenEndpoint.method === 'GET' ? ' 作为查询串发送。' : ' 以表单发送。')}
+            onChange={event => change({ token: event.target.value })} />
+          {!tokenCookie && <div className="field-grid management-pair">
+            <TextInput label="令牌字段" name="tokenField" value={tokenEndpoint.field ?? ''} placeholder="access_token" readOnly={readOnly} spellCheck={false}
+              aria-invalid={fieldPath === '/tokenEndpoint/field'} hint="响应 JSON 中令牌的点分路径。" onChange={event => changeToken({ field: event.target.value })} />
+            <TextInput label="有效期字段" name="tokenExpiresField" value={tokenEndpoint.expiresField ?? ''} placeholder="expires_in" readOnly={readOnly} spellCheck={false}
+              aria-invalid={fieldPath === '/tokenEndpoint/expiresField'} hint="秒数；缺失时按 10 分钟缓存。" onChange={event => changeToken({ expiresField: event.target.value })} />
+            <TextInput label="发送请求头" name="authHeader" value={fields.authHeader} readOnly={readOnly} spellCheck={false} placeholder="Authorization"
+              aria-invalid={fieldPath === '/authHeader'} onChange={event => change({ authHeader: event.target.value })} />
+            <TextInput label="令牌前缀" name="authPrefix" value={fields.authPrefix} readOnly={readOnly} spellCheck={false}
+              aria-invalid={fieldPath === '/authPrefix'} hint="通常为 Bearer。" onChange={event => change({ authPrefix: event.target.value })} />
+          </div>}
+        </fieldset>}
+      </div>
+      <div {...panel('headers')}>
+        <TextArea label="公共请求头" name="headers" value={fields.headers} placeholder={'{"Accept":"application/json"}'} rows={4}
+          className="monospace" readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath?.startsWith('/headers') || !validHeaders} hint={headersHint}
+          onChange={event => change({ headers: event.target.value })} />
+      </div>
+      {!iam && <div {...panel('response')}>
+        <TextInput label="记录路径" name="recordsPath" value={fields.recordsPath} placeholder="data.records"
+          readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/recordsPath' || !!issues.recordsPath}
+          hint={issues.recordsPath ?? '记录数组的位置，根数组使用 $，留空自动识别。CSV、NDJSON、SSE 与 XML 响应按 Content-Type 自动转换为记录；XML 填元素路径，如 Products.Product。'}
+          onChange={event => change({ recordsPath: event.target.value })} />
+        <PagingFields fields={fields} change={change} issues={issues} readOnly={readOnly} fieldPath={fieldPath}/>
+      </div>}
+      <div {...panel('settings')}>
+        <TextInput label="测试请求路径" name="testPath" value={fields.testPath} placeholder="health"
+          readOnly={readOnly} spellCheck={false} aria-invalid={fieldPath === '/options/testPath' || !!issues.testPath}
+          hint={issues.testPath ?? '留空时测试取数地址。单独填写时相对于 Base URL，响应须符合已填写的记录路径。'}
+          onChange={event => change({ testPath: event.target.value })} />
+      </div>
+    </div>
+    {request.ready && !iam && <Guidance className="api-request-preview">
       <section aria-label="请求预览">
-        <strong>请求预览</strong>
+        <strong>请求预览<HelpTip label="请求预览说明" text="预览已隐藏查询参数值、请求头和请求体内容。" /></strong>
         <p>取数 <code>{fields.method} {request.result}</code></p>
         {request.test !== request.result && <p>测试 <code>{fields.method} {request.test}</code></p>}
-        {fields.method === 'POST' && <p>请求体 {fields.requestBody?.trim() ? 'JSON' : savedBody && fields.requestBody === undefined ? '沿用已保存的 JSON' : '无'}</p>}
+        {fields.method === 'POST' && <p>请求体 {fields.requestBody?.trim() ? bodyFormatLabels[bodyFormat] : savedBody && fields.requestBody === undefined ? '沿用已保存的' + bodyFormatLabels[bodyFormat] : '无'}</p>}
+        {request.pathParameters.length > 0 && <p>路径参数 {request.pathParameters.map(name => '{' + name + '}').join('、')} 取自同名查询参数</p>}
         <p>记录位置 {fields.recordsPath.trim() || '自动识别'} · {pagingSummary(fields)}</p>
-        <p className="muted">预览已隐藏查询参数值、请求头和请求体内容。</p>
       </section>
     </Guidance>}
   </>
@@ -889,7 +1052,7 @@ function DeleteSource({ source, path, csrf, disabled, compact, onDelete }: {
   onDelete: () => void
 }) {
   return <ConfirmAction title="删除数据源" confirmLabel="确认删除" pendingLabel="正在删除…" danger
-    description={'将删除「' + source.name + '」在平台中的连接配置、已保存凭据，以及此连接登记且未被分析单元引用的结果表。删除后需重新录入连接配置。'}
+    description={'将删除「' + source.name + '」在平台中的连接配置、已保存凭据，以及未被引用的自动直取数据集和结果表。手工定义或下游引用会阻止删除。'}
     compact={compact} disabled={disabled}
     label={compact ? '删除数据源 ' + source.name + '（' + source.sourceId + '）' : undefined}
     action={async () => { await admin(path, { method: 'DELETE', csrf }); onDelete() }}>
@@ -958,13 +1121,22 @@ function connectionRows(source: Source): [string, React.ReactNode][] {
   const type: [string, string] = ['类型', connectorName(source.connectorType)]
   if (source.connectorType === 'api') {
     const apiRows: [string, string][] = []
-    if (source.method === 'POST') apiRows.push(['JSON 请求体', source.requestBodyConfigured ? '已配置' : '未配置'])
+    if (source.method === 'POST') apiRows.push([bodyFormatLabels[source.bodyFormat ?? ''] + ' 请求体', source.requestBodyConfigured ? '已配置' : '未配置'])
     if (source.authType === 'standard') {
-      apiRows.push(['请求头名称', source.authHeader || '—'], ['凭据前缀', source.authPrefix || '—'], ['令牌 / API Key', credential])
+      apiRows.push(['API Key 位置', authInLabels[source.authIn ?? '']], [source.authIn === 'query' ? '查询参数名' : source.authIn === 'cookie' ? 'Cookie 名称' : '请求头名称', source.authHeader || '—'],
+        ['凭据前缀', source.authPrefix || '—'], ['令牌 / API Key', credential])
+    }
+    if (source.authType === 'basic') apiRows.push(['用户名', source.authUsername || '—'], ['密码', credential])
+    if (source.authType === 'token') {
+      const t = source.tokenEndpoint ?? {}
+      apiRows.push(['令牌接口', (t.method ?? 'POST') + ' ' + (t.url || '—')], ['令牌请求内容', credential],
+        ['令牌来源', t.from === 'cookie' ? '登录 Cookie' : (t.field || 'access_token') + ' → ' + (source.authHeader || 'Authorization') + (source.authPrefix ? ' ' + source.authPrefix : '')])
     }
     if (source.authType && source.authType !== 'haier_iam') {
       apiRows.push(['固定查询参数', source.queryParamsConfigured ? '已配置' : '未配置'])
       if (source.queryInputs?.length) apiRows.push(['可绑定入参', source.queryInputs.map(queryInputLabel).join('、')])
+      if (source.queryParamsConfigured) apiRows.push(['入参格式', Object.entries(source.queryInputFormats ?? {}).map(([path,format])=>
+        queryInputLabel(path)+' · '+inputFormatLabels[format]).join('、') || inputFormatLabels.text])
     }
     return [
       type,
@@ -1081,6 +1253,9 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
   const [syncing, setSyncing] = useState(false)
   const [syncError, setSyncError] = useState<unknown>()
   const [syncFeedback, setSyncFeedback] = useState('')
+  const [adding, setAdding] = useState(false)
+  const [recordsPath, setRecordsPath] = useState('')
+  const [recordsName, setRecordsName] = useState('')
   const [expandedSchemas, setExpandedSchemas] = useState<Record<string, SourceTable>>({})
   const [loadingSchemaKey, setLoadingSchemaKey] = useState('')
   const api = source.connectorType === 'api'
@@ -1125,14 +1300,22 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
   }
 
   /** 仅明确同步后显示成功状态，失败保留已登记字段，重试重新访问上游。 */
-  async function syncAPI() {
+  async function syncAPI(addPath = false) {
     if (syncing || !canSync) return
     setSyncing(true)
     setSyncError(undefined)
     setSyncFeedback('')
     try {
-      const updated = await ensureSourceDatasets(base, source.sourceId, csrf, { refresh: true })
-      setSyncFeedback('已核对 ' + updated.length + ' 个接口数据集，共 ' + updated.reduce((n, item) => n + (item.fields?.length ?? 0), 0) + ' 个已登记字段。')
+      const updated = await ensureSourceDatasets(base, source.sourceId, csrf, addPath
+        ? { recordsPath: recordsPath.trim(), name: recordsName.trim() } : { refresh: true })
+      if (addPath) {
+        setAdding(false)
+        setRecordsPath('')
+        setRecordsName('')
+        setSyncFeedback('已识别新记录路径并创建直取数据集。')
+      } else {
+        setSyncFeedback('已核对 ' + updated.length + ' 个接口结果，共 ' + updated.reduce((n, item) => n + (item.fields?.length ?? 0), 0) + ' 个已登记字段。')
+      }
       datasets.reload()
     } catch (err) {
       setSyncError(err)
@@ -1142,32 +1325,61 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
   }
 
   return <Card icon={Table2} title={api ? '接口数据集' : '可用数据集（表与视图）'} className="full-span"
-    subtitle={api ? source.authType === 'haier_iam' ? '当前用户授权仅供 IAM 连接测试。后台取数请使用无鉴权或令牌方式。'
-      : '同步保留原字段标识与别名。请新建数据集后在分析单元选用。'
-      : '加载物理表和视图后，可按业务用途建立多个数据集。'}
+    help={api ? source.authType === 'haier_iam' ? '当前用户授权仅供 IAM 连接测试。后台取数请使用无鉴权或令牌方式。'
+      : '每个记录路径自动建立直取数据集。同步保留已有字段标识和业务别名。'
+      : '点击行可展开字段详情。每张表或视图可直取生成一份数据集，需要不同业务口径时基于它定制。'}
     actions={<>
       {!api && !disabled && (datasets.data?.length ?? 0) > 5 && <SearchInput label="筛选数据集" placeholder="按表名或模式筛选"
         value={search} onChange={e => setSearch(e.target.value)} />}
-      {canSync && <Button busy={syncing} onClick={() => void syncAPI()}>
+      {canSync && !adding && datasets.data?.some(ds=>ds.recordsPath && ds.recordsPath !== '$') &&
+        <Button disabled={syncing} onClick={()=>{setAdding(true);setSyncError(undefined);setSyncFeedback('')}}><Plus size={15} aria-hidden />添加记录路径</Button>}
+      {canSync && !adding && <Button busy={syncing} onClick={() => void syncAPI()}>
         {!syncing && <RefreshCw size={15} aria-hidden="true" />}{syncing ? '正在同步…' : '重新同步接口字段'}
       </Button>}
       {/* 刷新时保留键盘焦点，仅暂停重复点击。图标等宽替换，不在表格上方插入加载行。 */}
       {!disabled && <Button aria-busy={datasets.loading} aria-disabled={datasets.loading} onClick={datasets.loading ? undefined : datasets.reload}>
         {datasets.loading ? <ProgressSpinner /> : <RefreshCw size={16} aria-hidden />}刷新列表
       </Button>}
-      {!disabled && link(base + '/datasets?source=' + encodeURIComponent(source.sourceId), '新建数据集')}
+      {!api && !disabled && link(root + '/datasets?source=' + encodeURIComponent(source.sourceId), '新建数据集')}
     </>}>
+    {canSync && adding && <div className="fields">
+      <form className="api-record-form" onSubmit={e=>{e.preventDefault();void syncAPI(true)}}>
+        <TextInput label="新增记录路径" placeholder="data.items" required value={recordsPath} maxLength={256} readOnly={syncing}
+          hint="同一响应包含多组记录时，可再指定一个数组。例如订单使用 data.orders，明细使用 data.items。各路径共用接口入参和分页设置。"
+          onChange={e=>{setRecordsPath(e.target.value);setSyncError(undefined)}}/>
+        <TextInput label="数据集名称" placeholder="默认使用数组名称" value={recordsName} maxLength={40} readOnly={syncing}
+          onChange={e=>setRecordsName(e.target.value)}/>
+        <div className="actions"><Button disabled={syncing} onClick={()=>{setAdding(false);setSyncError(undefined)}}>取消</Button>
+          <Button primary type="submit" busy={syncing} disabled={!recordsPath.trim() || syncing}>识别并添加</Button></div>
+      </form>
+    </div>}
     {syncFeedback && <Success>{syncFeedback}</Success>}
     {!syncFeedback && !syncError && canSync && (source.datasetMessage || !datasets.data?.length && source.lastTest?.generateMessage) &&
       <Guidance tone="warning">接口字段未同步。{source.datasetMessage || source.lastTest?.generateMessage}</Guidance>}
-    <ErrorNotice error={syncError ?? datasets.error} retry={syncError ? syncAPI : datasets.reload} />
+    <ErrorNotice error={syncError ?? datasets.error} retry={syncError ? adding ? undefined : () => void syncAPI() : datasets.reload} />
     {datasets.error != null && datasets.data && <p className="muted">刷新未完成，当前显示上次读取的列表。</p>}
     {disabled && <Empty>数据源已停用，启用后可读取其下的数据集。</Empty>}
     {!disabled && datasets.loading && !datasets.data && <Loading label={api ? '正在识别接口数据集' : '正在读取数据库表与视图目录'} />}
     {!disabled && visible && (visible.length > 0 ? (
       api ? <div className="fields">
         {visible.map(ds => <div key={ds.tableId || ds.name} className="fields">
-          <p><strong>{ds.name || source.name}</strong> · 共 {ds.fields?.length ?? 0} 个字段</p>
+          <div className="api-result-heading">
+            <p><strong>{ds.name || source.name}</strong> · <code>{ds.recordsPath || source.recordsPath || '$'}</code> · {ds.fields?.length ?? 0} 个字段</p>
+            <div className="actions">
+            {ds.baseDatasetIds?.length ? link(root+'/datasets?'+(ds.baseDatasetIds.length===1
+              ? 'id='+encodeURIComponent(ds.baseDatasetIds[0]) : 'upstream='+encodeURIComponent(ds.tableId)),
+              ds.baseDatasetIds.length===1 ? '查看数据集' : '查看数据集（'+ds.baseDatasetIds.length+'）')
+              : <Badge tone="warning">直取数据集待同步</Badge>}
+            {ds.additionalRecords && canSync && <ConfirmAction danger title="移除记录路径？" confirmLabel="确认移除" pendingLabel="移除中"
+              disabled={syncing || adding} description={'移除 '+ds.recordsPath+' 和未被引用的自动直取数据集。已有手工定义或下游引用时无法移除。'}
+              action={async()=>{
+                await admin(base+'/result-table-registrations/'+encodeURIComponent(ds.tableId),{method:'DELETE',csrf})
+                setSyncFeedback('已移除记录路径。')
+                setSyncError(undefined)
+                datasets.reload()
+              }}>移除路径</ConfirmAction>}
+            </div>
+          </div>
           {!!ds.fields?.length && <TableScroll label="接口数据集字段"><table className="management-list-table">
             <thead><tr><th scope="col">字段名</th><th scope="col">别名</th><th scope="col">类型</th><th scope="col">样本取值</th></tr></thead>
             <tbody>{ds.fields.map(field => <tr key={field.fieldId}>
@@ -1179,24 +1391,40 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
           </table></TableScroll>}
         </div>)}
       </div> : <TableScroll label="数据库数据集列表"><table className="management-list-table">
-        <thead><tr><th scope="col">数据集名称</th><th scope="col">模式 / 来源</th><th scope="col">字段结构</th><th scope="col">操作</th></tr></thead>
+        <thead><tr><th scope="col">数据集名称</th><th scope="col">模式 / 来源</th><th scope="col">字段</th><th scope="col">操作</th></tr></thead>
         <tbody>{visible.map(ds => {
           const key = (ds.schema || '') + '.' + (ds.table || ds.tableId)
           const loaded = expandedSchemas[key]
           const fields = loaded?.fields ?? ds.fields
-          return <tr key={key}>
-            <th scope="row"><code>{ds.name || ds.table}</code></th>
-            <td><code>{ds.schema ? `${ds.schema}.${ds.table}` : ds.table || ds.tableId}</code></td>
-            <td className="management-description">
-              <Button className="compact-button" busy={loadingSchemaKey === key} onClick={() => void toggleDBSchema(ds)}>
-                {loaded ? '收起字段' : fields?.length ? `查看字段（${fields.length}）` : '查看字段结构'}
-              </Button>
-              {loaded && !!loaded.fields?.length && <div className="field-legend" style={{ marginTop: 6 }}>
-                {loaded.fields.map(f => <Badge key={f.fieldId}><code>{f.columnName || f.fieldId}</code> · {f.type}</Badge>)}
-              </div>}
-            </td>
-            <td>{link(base + '/datasets?source=' + encodeURIComponent(source.sourceId) + '&relation=' + encodeURIComponent(key), '新建数据集')}</td>
-          </tr>
+          const title = ds.name || ds.table || ds.tableId
+          const toggle = () => void toggleDBSchema(ds)
+          // 整行可点击展开字段详情；行首按钮承载键盘操作与展开状态，操作列的链接不触发展开。
+          return <Fragment key={key}>
+            <tr className="expandable-row" data-expanded={!!loaded || undefined} onClick={toggle}>
+              <th scope="row">
+                <button type="button" className="row-toggle" aria-expanded={!!loaded} aria-controls={'fields-' + key}
+                  aria-label={(loaded ? '收起 ' : '展开 ') + title + ' 字段详情'} onClick={e => { e.stopPropagation(); toggle() }}>
+                  <ChevronRight size={16} aria-hidden="true" /><code>{title}</code>
+                </button>
+              </th>
+              <td><code>{ds.schema ? `${ds.schema}.${ds.table}` : ds.table || ds.tableId}</code></td>
+              <td>{loadingSchemaKey === key ? <ProgressSpinner /> : fields?.length ? `${fields.length} 个字段` : '点击加载'}</td>
+              <td onClick={e => e.stopPropagation()}>{link(root + '/datasets?source=' + encodeURIComponent(source.sourceId) + '&relation=' + encodeURIComponent(key), '新建数据集')}</td>
+            </tr>
+            {loaded && <tr className="expanded-detail" id={'fields-' + key}>
+              <td colSpan={4}>
+                {loaded.fields?.length ? <table className="source-fields-table" aria-label={title + ' 字段详情'}>
+                  <thead><tr><th scope="col">字段名</th><th scope="col">业务名称</th><th scope="col">类型</th><th scope="col">可为空</th></tr></thead>
+                  <tbody>{loaded.fields.map(f => <tr key={f.fieldId}>
+                    <td><code>{f.columnName || f.fieldId}</code></td>
+                    <td>{f.alias && f.alias !== f.columnName ? f.alias : '—'}</td>
+                    <td>{f.type}</td>
+                    <td>{f.nullable == null ? '—' : f.nullable ? '是' : '否'}</td>
+                  </tr>)}</tbody>
+                </table> : <p className="muted">该表或视图没有可读字段。</p>}
+              </td>
+            </tr>}
+          </Fragment>
         })}</tbody>
       </table></TableScroll>
     ) : <Empty kind={term ? 'filter' : 'empty'}>{term ? '没有匹配的数据集。' : api ? canSync ? '点击「重新同步接口字段」或「测试连接」获取接口数据集。' : '暂无已登记的接口数据集。' : '当前数据库下暂无可读取的表或视图。'}</Empty>)}

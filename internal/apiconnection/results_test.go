@@ -79,10 +79,12 @@ func TestBoundQueryValuesReachEveryPageOfPreviewAndCompleteReads(t *testing.T) {
 	tester := NewTester(false)
 	tester.client.Transport.(*http.Transport).TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	settings := Config{BaseURL: server.URL, QueryInputs: []string{"/year", "/paramCollection/0/value"}}
-	fixed := Credentials{QueryParams: url.Values{"year": {"2026"}, "report": {"sales"}, "after": {"default"},
+	// The starting cursor is part of the saved query: business inputs may not set
+	// paging parameters, only the declared positions /year and the nested region.
+	fixed := Credentials{QueryParams: url.Values{"year": {"2026"}, "report": {"sales"}, "after": {"bound-start"},
 		"paramCollection": {`[{"name":"region","value":"East"}]`}}.Encode()}
 	endpoint := ResultEndpoint{RecordsPath: "rows", NextCursorPath: "next", CursorParameter: "after",
-		InputValues: map[string]any{"/year": 2030, "/paramCollection/0/value": "A&B+沪", "/after": "bound-start"}}
+		InputValues: map[string]any{"/year": 2030, "/paramCollection/0/value": "A&B+沪"}}
 	for _, complete := range []bool{false, true} {
 		read := tester.ReadResult
 		if complete {

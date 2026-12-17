@@ -59,7 +59,8 @@ func uniqueAutoAliases(columns []dbconnection.ResultColumn) []resultFieldInput {
 }
 
 func (s *Server) datasetItemView(rq *request, registration sourceRegistration, settings sourceConnection, table engine.Table, schema, relTable string, sampleValues map[string][]string) body {
-	access, ok := rq.userDataGrants()[table.ID]
+	grants := rq.userDataGrants()
+	access, ok := grants[table.ID]
 	projected := table
 	if ok {
 		projected = sourceMetadata(table, access)
@@ -81,6 +82,12 @@ func (s *Server) datasetItemView(rq *request, registration sourceRegistration, s
 		view["table"] = relTable
 	}
 	if registration.API != nil && projected.Kind == "apiResult" {
+		entry := rq.tenant.ResultRegistrations[table.ID]
+		if entry.API != nil {
+			view["recordsPath"] = entry.API.RecordsPath
+			view["additionalRecords"] = entry.AdditionalRecords
+		}
+		view["baseDatasetIds"] = rq.tenant.apiBaseIDs(rq, table.ID, grants)
 		if inputs := rq.queryInputScope(s, registration.ID); len(inputs) > 0 {
 			view["queryInputs"] = inputs
 		}
@@ -195,7 +202,9 @@ func (s *Server) ensureSourceDatasets(rq *request, registration sourceRegistrati
 			Table  string `json:"table"`
 			Name   string `json:"name,omitempty"`
 		} `json:"items"`
-		Refresh bool `json:"refresh,omitempty"`
+		Refresh     bool    `json:"refresh,omitempty"`
+		RecordsPath *string `json:"recordsPath,omitempty"`
+		Name        string  `json:"name,omitempty"`
 	}
 	if rq.r.Body != nil && rq.r.ContentLength != 0 {
 		if err := rq.decode(&input); err != nil {
@@ -203,7 +212,11 @@ func (s *Server) ensureSourceDatasets(rq *request, registration sourceRegistrati
 		}
 	}
 	if settings.API != nil {
-		if err := s.syncAPISourceDataset(rq, registration.ID, input.Refresh); err != nil {
+		if input.RecordsPath != nil {
+			if err := s.addAPIRecords(rq, registration, *input.RecordsPath, input.Name); err != nil {
+				return nil, 0, err
+			}
+		} else if err := s.syncAPISourceDataset(rq, registration.ID, input.Refresh); err != nil {
 			return nil, 0, err
 		}
 		items := []body{}
@@ -362,7 +375,7 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 		return err
 	}
 	if !refresh {
-		return nil
+		return s.ensureSourceBases(rq, sourceID)
 	}
 	settings, credentials, err := s.apiResultSettings(rq, sourceID)
 	if err != nil {
@@ -371,6 +384,7 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 	ctx, cancel := context.WithTimeout(rq.r.Context(), apiResultTimeout)
 	defer cancel()
 	updates := make([]resultRegistration, 0, len(ids))
+	seen := map[[2]string]bool{}
 	for _, id := range ids {
 		entry := rq.tenant.ResultRegistrations[id]
 		if entry.API == nil {
@@ -382,11 +396,19 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 		}
 		if entry.FollowsSource {
 			endpoint = settings.ResultEndpoint()
+			if entry.AdditionalRecords {
+				endpoint.RecordsPath = entry.API.RecordsPath
+			}
 		}
 		found, err := s.apiTester.DiscoverResult(ctx, settings, credentials, endpoint)
 		if err != nil {
 			return resultSourceError(ctx, err)
 		}
+		key := apiResultKey(endpoint.Path, found.RecordsPath)
+		if seen[key] {
+			return invalid("不同结果不能指向同一个记录路径", "/recordsPath")
+		}
+		seen[key] = true
 		updated, err := mergeAPIDiscovery(entry, endpoint, found)
 		if err != nil {
 			return err
@@ -396,11 +418,27 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 		}
 		updates = append(updates, updated)
 	}
+	// 同步全部验证通过后再更新目录，不能让一个新路径顺带放行其他依赖变化。
+	additive := map[string]bool{}
+	for _, updated := range updates {
+		old := rq.tenant.ResultRegistrations[updated.Table.ID]
+		if old.API.MappingChanged(*updated.API) {
+			additive = nil
+			break
+		}
+		if len(updated.Table.Fields) > len(old.Table.Fields) {
+			additive[updated.Table.ID] = true
+		}
+	}
+	compatible := rq.tenant.compatibleAPIAssets(additive)
 	for _, updated := range updates {
 		rq.tenant.ResultRegistrations[updated.Table.ID] = updated
 		rq.audit("resultTable.update", updated.Table.ID)
 	}
-	return nil
+	if err := s.refreshAPIAssets(rq, compatible); err != nil {
+		return err
+	}
+	return s.ensureSourceBases(rq, sourceID)
 }
 
 // mergeAPIDiscovery 复用重新推断的字段映射，保留字段标识、别名、排序和组织限制。

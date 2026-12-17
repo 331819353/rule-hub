@@ -354,7 +354,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
   }, [available, editSelected])
 
   return <>
-    <PageHead title="API Key 管理" description="签发长期换票凭据并按分析主题授权；获授主题后自动放行其引用的全部底层数据集。"
+    <PageHead title="API Key 管理" help="签发长期换票凭据并按分析主题授权；获授主题后自动放行其引用的全部底层数据集。"
       actions={<Button primary aria-haspopup="dialog" onClick={() => {
         setName(''); setUsername(''); setSelected([]); setError(undefined); setFeedback(''); dialog.current?.showModal()
       }}><Plus size={16} />新建 API Key</Button>} />
@@ -505,7 +505,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           <div className="field-grid key-identity">
             <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
             <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._\-]{3,64}"
-              hint="选填，3–64 位字母、数字、点、下划线或连字符。" readOnly={busy} onChange={event => setUsername(event.target.value)} />
+              hint="3–64 位字母、数字、点、下划线或连字符。" readOnly={busy} onChange={event => setUsername(event.target.value)} />
           </div>
           {catalog.loading && <Loading label="正在读取主题" />}
           <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />

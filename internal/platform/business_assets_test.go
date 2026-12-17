@@ -176,8 +176,10 @@ func TestRuleGrantScope(t *testing.T) {
 	}
 	cfg := engine.Config{Datasets: []engine.Dataset{{DatasetID: "sales", SourceID: table.SourceID, TableID: first.Table.ID}}}
 	signature := s.ruleGrantScope(rq, cfg)
-	spec.Code = "other"
-	if _, err = s.newBusinessAsset(rq, spec, ""); err != nil {
+	// 同一来源对象不能再直取，改用定制集模拟无关的目录新增。
+	other := assetSpec{Code: "other", Name: "其他", Kind: "filtered", Parent: first.Table.ID, Fields: []assetField{{ID: "amount"}},
+		Filter: &engine.Condition{FieldID: "amount", Operator: "isNotNull"}}
+	if _, err = s.newBusinessAsset(rq, other, ""); err != nil {
 		t.Fatal(err)
 	}
 	if signature != s.ruleGrantScope(rq, cfg) {

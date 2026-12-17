@@ -96,25 +96,40 @@ tbody th.management-description {
 .query-choices { min-inline-size: 0; margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-control); }
 .query-choices legend { padding-inline: var(--space-1); font-weight: var(--weight-medium); }
 .query-choices p { font-size: var(--font-small); overflow-wrap: anywhere; }
-.query-choices ul {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  max-block-size: 19rem;
-  margin: var(--space-2) 0 0;
-  padding: var(--space-1) 0;
-  overflow: auto;
-  list-style: none;
+/* 分页完整性声明：位于字段网格下方的小字复选标注，与表单输入区分。 */
+.paging-flags { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); margin-block-start: var(--space-2); font-size: var(--font-small); color: var(--muted); }
+.paging-flags label { display: inline-flex; align-items: center; gap: var(--space-1); cursor: pointer; }
+.paging-flags input { inline-size: 14px; block-size: 14px; margin: 0; }
+.paging-flags + p { margin-block-start: var(--space-1); }
+/* 可控参数表格：名称、类型（发送格式）、示例三列，无表头；超过约 6 行时表内滚动。 */
+.query-choices-table { margin-block-start: var(--space-2); max-block-size: 19rem; overflow: auto; }
+.query-choices-table table { table-layout: fixed; }
+.query-choices-table :is(th, td) { padding: 6px 12px; height: auto; }
+.query-choices-table td:nth-of-type(1) { inline-size: 12rem; }
+.query-choices-table tbody th { font-size: var(--font-body); font-weight: var(--weight-medium); color: var(--text); background: none; white-space: normal; overflow-wrap: anywhere; }
+/* 无框下拉：只保留文字和下拉箭头表示可操作，悬停时浅底提示，键盘聚焦保留焦点环。 */
+.select-plain { display: inline-block; max-inline-size: 100%; }
+.select-plain > select:not([multiple], [size]) {
+  inline-size: auto; max-inline-size: 100%; height: auto; min-height: 0;
+  padding: 2px calc(var(--space-1) + 20px) 2px var(--space-1);
+  border-color: transparent; background-color: transparent; box-shadow: none;
+  color: var(--text); font-weight: var(--weight-medium); cursor: pointer;
 }
-.query-choices li { max-width: 100%; }
-.query-input-name {
-  display: block;
-  padding: 2px var(--space-2);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--surface);
-  overflow-wrap: anywhere;
-}
+.select-plain > select:hover:not(:disabled) { background-color: var(--surface-subtle); }
+.select-plain > select:disabled { cursor: default; color: var(--muted); }
+.select-plain::after { inset: 0 0 0 auto; width: 20px; background-position: right 2px center; }
+.select-plain:has(> select:disabled)::after { opacity: .4; }
+.query-choices-table .query-input-example { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.query-choices-table tbody tr:last-child > * { border-block-end: 0; }
+/* 表格对齐约定：首列左对齐，中间列居中，末列右对齐。 */
+.query-choices-table tr > :first-child { text-align: start; }
+.query-choices-table tr > :not(:first-child, :last-child) { text-align: center; }
+.query-choices-table tr > :last-child { text-align: end; }
+.api-result-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.api-result-heading p { margin: 0; overflow-wrap: anywhere; }
+.api-record-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-3); }
+.api-record-form > label { flex: 1 1 12rem; min-width: 0; }
+.api-record-form > .actions { align-self: flex-end; }
 
 .field-grid.management-connection-address,
 .field-grid.management-credentials {
@@ -556,6 +571,24 @@ tbody th.management-description {
 .api-request-preview section { display: grid; gap: var(--space-1); }
 .api-request-preview code { white-space: normal; }
 
+/* API 数据源：请求行固定在上方，其余配置按页签分组（参考常见 API 调试工具）。 */
+.api-request-line > .api-probe-button { align-self: end; }
+@container (min-width: 30rem) {
+  .api-base-address.api-request-line { grid-template-columns: 7rem minmax(0, 1fr); }
+  .api-base-address.api-request-line:has(> .field:nth-child(3)) { grid-template-columns: 7rem minmax(0, 2fr) minmax(0, 1fr); }
+  .api-base-address.api-request-line:has(.api-probe-button) { grid-template-columns: 7rem minmax(0, 1fr) max-content; }
+  .api-base-address.api-request-line:has(> .field:nth-child(3)):has(.api-probe-button) { grid-template-columns: 7rem minmax(0, 2fr) minmax(0, 1fr) max-content; }
+}
+.api-tabs { display: grid; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); }
+.api-tabs > .route-tabs { margin: 0; padding: var(--space-1) var(--space-3) 0; border-bottom: 1px solid var(--line); gap: var(--space-1); }
+.api-tabs > .route-tabs > button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.api-tab-mark { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent); }
+.api-tab-mark[data-problem] { background: var(--danger-text, #d92d20); }
+.api-tab-panel { display: grid; gap: var(--gap); padding: var(--space-4); min-width: 0; }
+.api-tab-panel[hidden] { display: none; }
+.api-auth-help { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.api-auth-help small { font-size: var(--font-small); }
+
 /* 两种链编辑器共用参数选择器。窄屏允许控制项换行，业务编码和查询路径保持完整可读。 */
 .chain-parameters {
   min-width: 0; padding: 12px 16px; border-radius: 10px; background: var(--accent-soft);
@@ -652,4 +685,40 @@ tbody th.management-description {
 @media print {
   .chart-body, .call-breakdown .table-scroll { max-height: none; overflow: visible; }
   .series-row:is(:hover,:focus-visible) .series-tip { display: none; }
+}
+
+/* 数据源详情：表与视图整行可点击，展开后在下一行显示字段详情。 */
+.management-list-table .expandable-row { cursor: pointer; }
+.management-list-table .expandable-row:hover > :is(th, td) { background: var(--surface-hover); }
+.row-toggle {
+  display: inline-flex; align-items: center; gap: var(--space-2, 8px);
+  padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: start;
+}
+.row-toggle > svg { flex: none; color: var(--muted); transition: transform .15s ease; }
+.row-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.row-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.management-list-table .expanded-detail > td { padding: 0 var(--space-4, 16px) var(--space-4, 16px); cursor: default; }
+.source-fields-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .875rem; border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface-subtle); }
+.source-fields-table :is(th, td) { padding: 6px 12px; border-bottom: 1px solid var(--line); }
+.source-fields-table tbody tr:last-child > td { border-bottom: 0; }
+/* 首列左对齐，其余列居中。 */
+.source-fields-table tr > :first-child { text-align: start; }
+.source-fields-table tr > :not(:first-child) { text-align: center; }
+@container list-card (max-width: 58rem) {
+  .management-list-table tbody tr.expanded-detail { display: block; grid-column: 1 / -1; }
+  .management-list-table tbody tr.expanded-detail > td { display: block; padding: 0; overflow-x: auto; }
+  /* 字段子表嵌在列表内，不能沿用外层的卡片化布局，恢复普通表格结构。 */
+  .management-list-table .source-fields-table { display: table; }
+  .management-list-table .source-fields-table thead {
+    position: static; width: auto; height: auto; overflow: visible; clip-path: none; display: table-header-group;
+  }
+  .management-list-table .source-fields-table tbody { display: table-row-group; }
+  .management-list-table .source-fields-table tr {
+    display: table-row; padding: 0; border: 0; border-radius: 0; background: none;
+  }
+  .management-list-table .source-fields-table :is(th, td) {
+    display: table-cell; padding: 6px 12px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  .management-list-table .source-fields-table tr > :first-child { text-align: start; }
+  .management-list-table .source-fields-table tr > :not(:first-child) { text-align: center; }
 }

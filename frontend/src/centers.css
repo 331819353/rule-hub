@@ -125,6 +125,35 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .dataset-confirm { margin-block-start: var(--gap); cursor: pointer; }
 .dataset-confirm:has(:checked) { color: var(--success-text); }
 .dataset-trial-row { gap: var(--gap); }
+/* 试算参数胶囊：每个参数一枚圆角胶囊（字段名 + 输入框 + 移除图标），输入框默认为空并随内容扩宽，排满一行自动换行。 */
+.dataset-trial-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.dataset-trial-pill {
+  display: inline-flex; align-items: center; gap: var(--space-1); max-inline-size: 100%; min-inline-size: 0;
+  padding: 3px 4px 3px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-subtle);
+  transition: border-color .15s, background-color .15s, box-shadow .15s;
+}
+.dataset-trial-pill[data-filled] { border-color: var(--accent); background: var(--accent-soft); }
+.dataset-trial-pill:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.dataset-trial-pill .field { display: inline-flex; align-items: center; gap: var(--space-1); min-inline-size: 0; font-weight: var(--weight-normal); }
+.dataset-trial-pill .field-label { flex: none; color: var(--secondary); font-size: var(--font-small); white-space: nowrap; }
+.dataset-trial-pill .field-label > :first-child { overflow-wrap: normal; }
+.dataset-trial-pill :is(input, select) {
+  field-sizing: content; min-inline-size: 3ch; max-inline-size: 100%; inline-size: auto;
+  height: 26px; min-height: 0; padding: 0 var(--space-1); border: 0; border-radius: 999px;
+  background: transparent; box-shadow: none; font-weight: var(--weight-medium); color: var(--text);
+}
+.dataset-trial-pill :is(input, select):focus, .dataset-trial-pill :is(input, select):focus-visible { outline: none; box-shadow: none; }
+.dataset-trial-pill .date-control { display: inline-flex; align-items: center; }
+.dataset-trial-pill .date-control input { min-inline-size: 10ch; }
+.dataset-trial-pill .select-control::after { inset: 0 0 0 auto; width: 18px; background-position: right 2px center; }
+.dataset-trial-pill .select-control > select:not([multiple], [size]) { padding-inline-end: 20px; }
+.button.icon-button.trial-pill-remove {
+  inline-size: 22px; block-size: 22px; min-height: 0; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; box-shadow: none; color: var(--muted);
+}
+.button.icon-button.trial-pill-remove:hover, .button.icon-button.trial-pill-remove:focus-visible { background: var(--surface); color: var(--danger-text, var(--text)); }
+.dataset-trial-restore { display: flex; align-items: flex-end; gap: var(--gap); flex-wrap: wrap; }
+.dataset-trial-restore .button, .dataset-trial-restore select { height: var(--control-height); }
 .dataset-trial-row .button, .dataset-trial-row :is(input,select) { height: var(--control-height); }
 .dataset-trial > section + section { padding-block-start: var(--gap); border-block-start: 1px solid var(--divider); }
 .dataset-trial details > .hub-grid { margin-block-start: var(--gap); }
@@ -151,10 +180,25 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
   .dataset-definition { grid-template-columns: minmax(0,1fr); }
 }
 .lineage { color: var(--secondary); overflow-wrap: anywhere; padding: var(--gap); background: var(--surface-subtle); border-radius: var(--radius-group); }
-.lineage b, .revision-links a { display: inline-flex; padding: 6px 10px; border-radius: var(--radius-icon); background: var(--accent-soft); color: var(--accent-ink); }
+.lineage b { display: inline-flex; padding: 6px 10px; border-radius: var(--radius-icon); background: var(--accent-soft); color: var(--accent-ink); }
+/* 修订记录：一行纯文字信息，标签弱化，当前修订为正文色文字，其他修订为普通文字链接。 */
+.revision-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-4); color: var(--secondary); }
+.revision-links-label { color: var(--muted); }
+.revision-current { color: var(--text); }
+.revision-links a { color: var(--accent-ink); text-decoration: none; font-weight: var(--weight-normal); }
+.revision-links a:hover, .revision-links a:focus-visible { text-decoration: underline; }
 .lineage svg { color: var(--muted); }
-.revision-links a[aria-current=page] { background: var(--accent); color: var(--on-strong); }
 .filter-mode { align-items: flex-end; }
 .filter-mode > .field { flex: 1 1 220px; }
 .dataset-submit { justify-content: end; }
 .dataset-submit a { padding: var(--space-2); }
+
+/* 业务字段表：首列（业务字段名）左对齐，其余列居中对齐。 */
+.business-fields-table tr > :first-child { text-align: start; }
+.business-fields-table tr > :not(:first-child) { text-align: center; }
+/* 条件胶囊：字段、比较方式、值三个紧凑控件排成一枚胶囊，字段名称仅供读屏软件读取。 */
+.dataset-condition-pill .field-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.dataset-condition-pill { gap: 0; padding-inline-start: 6px; }
+.dataset-condition-pill .field + .field { border-inline-start: 1px solid var(--divider); padding-inline-start: var(--space-1); margin-inline-start: var(--space-1); }
+.card-heading .dataset-trial-restore { align-items: center; }
+.card-heading .dataset-trial-restore .field { display: inline-flex; align-items: center; gap: var(--space-2); }

@@ -587,3 +587,15 @@ body:has(dialog:modal) { overflow: clip; }
 .dialog-heading { flex: none; padding-block-end: var(--space-3); border-bottom: 1px solid var(--line); min-width: 0; }
 .dialog-heading h2 { min-width: 0; line-height: 1.4; }
 :is(.dialog-panes,.dialog-form) > .dialog-heading { padding: var(--space-4) var(--card-padding); }
+
+/* 说明问号：紧贴标题或字段名的小图标，悬停显示浮层说明，不占用额外行高。 */
+.field-label { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; }
+.field-label > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.button.icon-button.help-tip {
+  inline-size: 18px; block-size: 18px; min-height: 0; padding: 0; flex: none;
+  border: 0; background: none; box-shadow: none; border-radius: 50%;
+  color: var(--muted); cursor: help; vertical-align: middle;
+}
+.button.icon-button.help-tip:hover, .button.icon-button.help-tip:focus-visible { color: var(--accent); background: none; }
+.button.icon-button.help-tip svg { inline-size: 14px; block-size: 14px; }
+h1 + .help-tip, h2 > .help-tip, h3 > .help-tip, legend > .help-tip { margin-inline-start: 2px; }

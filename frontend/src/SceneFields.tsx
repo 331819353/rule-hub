@@ -1,15 +1,15 @@
 import { Database, ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
 import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type Source, type SourceTable } from './api'
+import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type Source, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
-import { controllableQueryInputs, queryInputLabel } from './FixedQueryInputs'
+import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { SceneLocalParameters } from './SceneLocalParameters'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { DialogHeading, AddButton, Button, Card, Empty, ErrorNotice, Guidance, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
+import { DialogHeading, AddButton, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -138,20 +138,14 @@ function filterFields(value: unknown): string[] {
 
 type DatasetValueLoader = (tableId: string, fieldId: string, signal: AbortSignal) => Promise<unknown[]>
 
-// List the table's input paths immediately. Older result tables may only list
-// root keys, so also read the API source's saved parameter structure.
+/** 新版目录提供已排除认证和分页位置的业务入参。旧接口缺少清单时才读取已保存的结构。 */
 export function useAllQueryInputs(base: string, table?: SourceTable) {
-  const sourceId = isAPITable(table) ? table?.sourceId : undefined
+  const sourceId = isAPITable(table) && !table?.assetKind && !table?.queryInputs ? table?.sourceId : undefined
   const saved = useLoad(signal => sourceId
     ? admin<{ parameters: Record<string, unknown> }>(base + '/sources/' + encodeURIComponent(sourceId) + '/query-parameters', { signal })
       .catch(() => ({ parameters: {} }))
     : Promise.resolve({ parameters: {} }), base + '/source-parameters/' + (sourceId ?? ''))
-  const paths = useMemo(() => [...new Set([
-    ...controllableQueryInputs(saved.data?.parameters ?? {}),
-    ...(table?.queryInputs ?? []),
-  ])].sort(), [saved.data, table?.queryInputs])
-  // Make table metadata immediately usable while older source metadata is loading.
-  return !paths.length && sourceId && saved.loading ? null : paths
+  return table?.queryInputs ?? (sourceId && saved.loading ? null : businessQueryInputs(saved.data?.parameters ?? {}).sort())
 }
 
 function DatasetCondition({ tableId, loadFieldValues, ...props }: Omit<ComponentProps<typeof ConditionEditor>, 'loadFieldValues'> & {
@@ -171,9 +165,11 @@ type ParameterAssetList = ReturnType<typeof useLoad<ParameterAsset[]>>
 
 // Expand only edited text into ordered request values. Keep an empty field in the
 // draft so the author can fill it and the existing validation can identify it.
-function storedFilterValues(rows: FilterValueRow[]): SceneDatasetAPIInputValue[] {
+function storedFilterValues(rows: FilterValueRow[], format?: QueryInputFormat): SceneDatasetAPIInputValue[] {
   return rows.flatMap(row => {
     if (typeof row !== 'string') return [row]
+    // 文档内可能包含逗号和数组嵌套，整体交给服务端按声明类型解析。
+    if (format === 'json' || (format === 'array' || format === 'repeat') && row.trimStart().startsWith('[')) return [{ fixed: row.trim() }]
     const parts = row.split(',').map(part => part.trim()).filter(Boolean)
     return (parts.length ? parts : ['']).map(fixed => ({ fixed }))
   })
@@ -181,7 +177,8 @@ function storedFilterValues(rows: FilterValueRow[]): SceneDatasetAPIInputValue[]
 
 // Keep each visible row independent while the surrounding form gets the API values
 // on every edit. A replacement draft from the server or undo supplies its own rows.
-function DatasetFilterValues({ values, assets, localParameters, label, readOnly, change }: {
+function DatasetFilterValues({ format, values, assets, localParameters, label, readOnly, change }: {
+  format?: QueryInputFormat
   values: SceneDatasetAPIInputValue[]
   assets: ParameterAsset[]
   localParameters: SceneLocalParameter[]
@@ -194,7 +191,7 @@ function DatasetFilterValues({ values, assets, localParameters, label, readOnly,
 
   // Associate the raw fields with this exact revision of the parent's value list.
   function update(rows: FilterValueRow[]) {
-    const values = storedFilterValues(rows)
+    const values = storedFilterValues(rows,format)
     setDraft({ values, rows })
     change(values)
   }
@@ -237,7 +234,7 @@ function DatasetFilterValues({ values, assets, localParameters, label, readOnly,
             {text && !assets.some(asset => asset.parameterId === text) && <option value={text}>当前参数不可用</option>}
             {assets.map(asset => <option value={asset.parameterId} key={asset.parameterId}>{asset.name}（{asset.code}）</option>)}
           </select>
-          : <input aria-label={name + '固定值'} value={text} placeholder="固定值，多个值用英文逗号分隔"
+          : <input aria-label={name + '固定值'} value={text} placeholder={inputFormatHint(format)}
             onChange={event => replace(index, event.target.value)} />}
         <RemoveButton name={'移除' + name + '取值'} onClick={() => update(rows.filter((_, position) => position !== index))} />
       </div>
@@ -278,7 +275,7 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
       此数据集使用接口数据源，已保存的筛选条件不会生效。请移除筛选条件，改在下方配置入参过滤。
     </Guidance>}
     <div className="inline-heading">
-      <h4>入参过滤</h4>
+      <h4>入参过滤<HelpTip label="入参过滤说明" text="固定值、局部参数和全局参数可按顺序混用。文本和数组可用英文逗号分隔。JSON 请填写完整对象或数组。" /></h4>
       {!readOnly && !!available.length && <AddButton
         onClick={() => change([...filters, { input: available[0], values: [{ fixed: '' }] }])}>添加入参过滤</AddButton>}
     </div>
@@ -287,7 +284,6 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
         : <Guidance>请先在数据源的固定查询参数中补充可过滤的入参。</Guidance>
       : !filters.length && <Empty>还没有入参过滤。</Empty>}
     {filters.length > 0 && <>
-      <p className="muted">固定值、局部参数和全局参数可按顺序混用。多个固定值可分行添加，也可在同一行用英文逗号分隔。</p>
       {assets.loading && <Loading label="正在读取参数列表" />}
       {assets.error != null && <div><strong>参数列表加载失败</strong><ErrorNotice error={assets.error} retry={assets.reload} /></div>}
       {!readOnly && assets.data?.length === 0 && <div className="control-row">
@@ -308,11 +304,18 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
           </Select>
           {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => change(filters.filter((_, position) => position !== index))} />}
         </div>
-        <DatasetFilterValues values={item.values} assets={assets.data ?? []} localParameters={localParameters} label={rowLabel} readOnly={readOnly}
+        <small className="muted">{inputFormatHint(table.queryInputFormats?.[item.input])}</small>
+        <DatasetFilterValues format={table.queryInputFormats?.[item.input]} values={item.values} assets={assets.data ?? []} localParameters={localParameters} label={rowLabel} readOnly={readOnly}
           change={values => replace(index, { ...item, values })} />
       </div>
     })}
   </section>
+}
+
+/** 仅在主动选取来源时预选唯一可用的接口修订，保留多结果选择、数据库选择和历史绑定。 */
+function sourceSelection(sourceId: string, tables: SourceTable[]) {
+  const current = tables.filter(t=>t.sourceId===sourceId && t.assetKind && t.current)
+  return { sourceId, tableId: current.length===1 && isAPITable(current[0]) ? current[0].tableId : '' }
 }
 
 /** 显示目录内的业务数据集并允许原有物理绑定沿用历史引用。 */
@@ -336,7 +339,7 @@ function DatasetSourceTargetFields({ dataset, sourceOptions, knownSources, table
   return <>
     <div className="field-grid dataset-source-grid">
       <Select label="数据源" value={dataset.sourceId} disabled={readOnly} required
-        onChange={e => { setSearch(''); patch({ sourceId: e.target.value, tableId: '' }) }}>
+        onChange={e => { setSearch(''); patch(sourceSelection(e.target.value, tables)) }}>
         <option value="">选择数据源</option>
         {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) &&
           <option value={dataset.sourceId}>{table?.sourceName || '当前数据源不可用'}</option>}
@@ -414,7 +417,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
       openBatchPicker()
       return
     }
-    update([...datasets, { datasetId: datasetId(), sourceId: sourceOptions.length === 1 ? sourceOptions[0][0] : '', tableId: '' }])
+    update([...datasets, { datasetId: datasetId(), ...sourceSelection(sourceOptions.length === 1 ? sourceOptions[0][0] : '', tables) }])
   }
 
   async function confirmBatchAdd() {
@@ -439,7 +442,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     <SceneLocalParameters parameters={localParameters} datasets={datasets} names={sceneDatasetNames(datasets, tables)} tables={tables}
       readOnly={readOnly} change={next => change({ ...config, localParameters: next })} bind={update}
       updateBoth={(nextParameters, nextDatasets) => change({ ...withSceneDatasets(config, nextDatasets), localParameters: nextParameters })} />
-    <Card icon={Database} title="数据范围" actions={!readOnly && <>
+    <Card icon={Database} title="数据范围" help={datasets.length > 0 ? '别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。' : undefined} actions={!readOnly && <>
       <a href={withBase(base+'/datasets')} target="_blank" rel="noreferrer">数据集目录</a>
       <Button type="button" onClick={tableResult.reload}>刷新目录</Button>
       {sourceOptions.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
@@ -486,7 +489,6 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           </Button>
         </div>
       </dialog>}
-      {datasets.length > 0 && <p className="muted">别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。</p>}
       {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>{readOnly ? '未配置数据集。'
         : sourceOptions.length ? '点击「添加数据集」或「批量选择数据集」选取数据。'
         : '请先在「数据集目录」新建数据集，再回到这里点击「刷新目录」。'}</Empty>
@@ -631,7 +633,7 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const allCollapsed = rules.length > 0 && rules.every(r => collapsedIds.has(textValue(r.ruleId)))
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
-      <div><h3 id={titleId}>{label}</h3><p className="muted">列表越靠前，优先级越高（支持拖拽、选择目标序号或折叠卡片）。</p></div>
+      <h3 id={titleId}>{label}<HelpTip label={label + '说明'} text="列表越靠前，优先级越高（支持拖拽、选择目标序号或折叠卡片）。" /></h3>
       <div className="actions">
         {rules.length > 2 && <Button onClick={() => {
           if (allCollapsed) setCollapsedIds(new Set())

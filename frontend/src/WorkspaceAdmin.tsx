@@ -68,7 +68,7 @@ export function Users({ csrf, userId }: { csrf: string; userId: string }) {
   }, [users.data, search, roleFilter])
 
   return <>
-    <PageHead title="成员管理" description="查看已接入工作空间的成员账号、角色权限与名下持有的业务资产。" />
+    <PageHead title="成员管理" help="查看已接入工作空间的成员账号、角色权限与名下持有的业务资产。" />
     <div className="card-stack">
       <Guidance>
         <p>成员账号在首次通过海尔 IAM 登录平台时自动同步入库。管理员可在此调整成员角色、启停访问权限，或查看成员名下持有的数据源、数据集、参数、分析单元、规则配置与分析主题（可在各资产详情页通过「移交所属人」完成交接）。</p>
@@ -307,7 +307,7 @@ function formatAuditAction(action: string): string {
 export function ActivityLogs() {
   const [mode, setMode] = useState<'call' | 'audit'>('call')
   return <>
-    <PageHead title="操作日志" description="查看外部 API Key 调用统计与平台全量配置变更审计记录。" />
+    <PageHead title="操作日志" help="查看外部 API Key 调用统计与平台全量配置变更审计记录。" />
     <Tabs active={mode} buttons label="日志类型">
       <button type="button" aria-pressed={mode === 'call'} onClick={() => setMode('call')}>调用日志</button>
       <button type="button" aria-pressed={mode === 'audit'} onClick={() => setMode('audit')}>审计日志</button>

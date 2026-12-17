@@ -1,7 +1,8 @@
 import { ArrowRight, CheckCircle2, Database, FilePenLine, GitFork, ListFilter, Plus, Save, Table2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { admin, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type Source, type SourceTable } from './api'
+import { admin, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type QueryInputFormats, type Source, type SourceTable } from './api'
 import { Badge, Button, Card, ConfirmAction, ConfirmDialog, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextInput, useLoad } from './ui'
+import { inputFormatHint } from './FixedQueryInputs'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import type { CenterProps } from './Centers'
 import { parseParameterInteger, type ParameterAsset } from './parameterAssetConfig'
@@ -14,9 +15,13 @@ type Spec = {
   category?: string; description?: string; tags?: string; filter?: Condition; inputs?: Record<string,unknown>
 }
 type Asset = Spec & {table: SourceTable; chain: string; revision: number; created: string; parents: string[]; owner: string}
-type Draft = Spec & {queryInputs?: string[]}
-type Entry = {asset: Asset; parentNames: string[]; sourceName: string; sourceManageable?: boolean; children?: string[]; restrictedChildren?: boolean; editable: boolean; available: boolean; previewParameters?: TrialParameters; queryInputs?: string[]}
-const kinds = {base:'基础',filtered:'过滤',processed:'加工'}
+// assist 为 DeerFlow 补齐结果：completed 已补齐，partial 有空白项，failed 报错，unavailable 未配置智能体。
+type Assist = {status: 'completed'|'partial'|'failed'|'unavailable'; message?: string}
+type Draft = Spec & {queryInputs?: string[]; queryInputFormats?: QueryInputFormats; assist?: Assist}
+type Entry = {asset: Asset; parentNames: string[]; sourceName: string; sourceManageable?: boolean; children?: string[]; restrictedChildren?: boolean; editable: boolean; available: boolean; previewParameters?: TrialParameters; queryInputs?: string[]; queryInputFormats?: QueryInputFormats}
+// 直取：来源对象经自动补齐、人工确认后生成，一个来源对象只保留一份；定制：基于已有数据集追加过滤；加工：由流程发布。
+const kinds = {base:'直取',filtered:'定制',processed:'加工'}
+const methods = {base:'直取 · 从数据源获取', filtered:'定制 · 基于已有数据集', processed:'加工 · 由流程发布'}
 
 /** 保留小数精度，整数和布尔参数使用引擎约定的 JSON 类型。 */
 function literal(text: string, type?: string) {
@@ -70,7 +75,15 @@ function Filters({fields, assets, value, change, depth = 0}: {
 }
 
 /** 来源清单使用物理关系名定位。首次选中未登记的表时只同步字段。 */
-function relation(t: SourceTable) { return (t.schema||'')+'.'+(t.table||t.tableId) }
+function relation(t: SourceTable) {
+  // 同一接口下多个数组共用 URL，只能按登记标识区分。数据库表仍按模式和表名定位。
+  return isAPITable(t) ? t.tableId : (t.schema||'')+'.'+(t.table||t.tableId)
+}
+
+/** 保留结构化默认值的 JSON 文本，避免编辑时变成逗号串或对象占位符。 */
+function defaultInputText(value: unknown) {
+  return value != null && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')
+}
 
 /** 仅发送允许编辑的配置，排除当前资产的权限、血缘和执行快照。 */
 function assetSpec(a: Asset): Spec {
@@ -98,10 +111,14 @@ function filterInputs(filter: Condition | undefined, fields: Field[], assets: Pa
   return {parameters,needsDefault}
 }
 
-/** 新定义只展示服务器的建议。修订已有数据集时保留原有信息和固定编码。 */
-function BusinessDefinition({spec,revision,patch}: {spec:Spec; revision?:boolean; patch?:(change:Partial<Spec>)=>void}) {
-  return <Card icon={FilePenLine} title="业务定义" actions={patch && !revision && <Badge tone="primary">自动生成</Badge>}>
-    {revision && patch ? <div className="hub-grid">
+/** 直取的业务定义由 DeerFlow 预先补齐，人工核对、修改或补全空白项后再保存；编码固定不可改。只读模式用于详情页和定制。 */
+function BusinessDefinition({spec,revision,patch,assist}: {spec:Spec; revision?:boolean; patch?:(change:Partial<Spec>)=>void; assist?:Assist}) {
+  const badge = assist && !revision && (assist.status==='completed'
+    ? <Badge tone="primary">DeerFlow 已补齐 · 待确认</Badge>
+    : <Badge tone="warning">{assist.status==='partial'?'部分补齐 · 待人工补全':'待人工补全'}</Badge>)
+  return <Card icon={FilePenLine} title="业务定义" actions={patch && badge}>
+    {assist?.message && !revision && <Guidance tone={assist.status==='partial'?'info':'warning'}>{assist.message}</Guidance>}
+    {patch ? <div className="hub-grid">
       <TextInput label="数据集名称" required maxLength={40} value={spec.name} onChange={e=>patch({name:e.target.value})}/>
       <TextInput label="数据集编码" disabled value={spec.code}/>
       <TextInput label="分类" value={spec.category||''} onChange={e=>patch({category:e.target.value})}/>
@@ -118,7 +135,7 @@ function BusinessDefinition({spec,revision,patch}: {spec:Spec; revision?:boolean
 }
 
 /** 用上游标识隔离草稿状态。只在首次装载时合并建议与已有修订，编辑和重新勾选不会丢失已确认的元数据。 */
-function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,draft:{queryInputs,...draft},parent,setBusy}: CenterProps & {
+function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,draft:{queryInputs,queryInputFormats,assist,...draft},parent,setBusy}: CenterProps & {
   old?: Asset; current: SourceTable; draft: Draft; parent?: Entry; setBusy:(busy:boolean)=>void
 }) {
   const filtered = draft.kind==='filtered'
@@ -166,14 +183,14 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
     setError(undefined)
     setDirty(true)
   }
-  /** 新建只发送上游、所选字段和持久条件，让服务端在当前目录中分配唯一编码。 */
+  /** 直取新建时发送人工确认后的完整业务定义；定制新建只发送上游、字段和条件，由服务端继承上游资料并分配编码。 */
   async function save() {
     setBusy(true)
     setSaving(true)
     setError(undefined)
     try {
       const {kind,parent,fields,inputs,filter} = spec
-      const definition = old ? spec : {kind,parent,fields,inputs,filter}
+      const definition = old || !filtered ? spec : {kind,parent,fields,inputs,filter}
       const a = await admin<Asset>(base+'/datasets',{method:'POST',csrf,body:{spec:definition,previous:old?.table.tableId}})
       setDirty(false)
       navigate(root+'/datasets?id='+a.table.tableId+'&saved=1',{force:true})
@@ -186,9 +203,9 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
   }
 
   return <>
-    <BusinessDefinition spec={spec} revision={!!old} patch={patch}/>
+    <BusinessDefinition spec={spec} revision={!!old} patch={filtered && !old ? undefined : patch} assist={assist}/>
     <Card className="dataset-columns" icon={Table2} title="业务字段"
-      subtitle={'数据字段已选 '+spec.fields.length+' / '+fields.length+'。请核对名称、单位和说明，单位不适用时可留空。'} actions={<>
+      subtitle={'数据字段已选 '+spec.fields.length+' / '+fields.length} help="请核对名称、单位和说明，单位不适用时可留空。" actions={<>
       <SearchInput label="搜索字段" value={search} onChange={e=>setSearch(e.target.value)} placeholder="字段或别名"/>
       <Button onClick={()=>select(new Set())}>全选</Button>
       <Button onClick={()=>select(new Set(form.fields.map(c=>c.id)))}>清空选择</Button></>}>
@@ -218,10 +235,10 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
       <label className="check dataset-confirm"><input type="checkbox" disabled={!spec.fields.length||invalidNames} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
         我已确认所选字段的业务名称、单位和说明</label>
     </Card>
-    <DatasetPreview base={base} csrf={csrf} body={{spec}} fields={output} parameters={parameters} disabled={missing} queryInputs={paths}
+    <DatasetPreview base={base} csrf={csrf} body={{spec}} fields={output} parameters={parameters} disabled={missing} queryInputs={paths} queryInputFormats={queryInputFormats}
       parameterFields={!filtered && !!paths?.length && <details>
         <summary>接口默认值（可选，随数据集保存）</summary>
-        <div className="hub-grid">{paths.map(p=><TextInput label={'默认值 '+p} key={p} value={String(spec.inputs?.[p]??'')}
+        <div className="hub-grid">{paths.map(p=><TextInput label={'默认值 '+p} key={p} value={defaultInputText(spec.inputs?.[p])} hint={inputFormatHint(queryInputFormats?.[p])}
           onChange={e=>patch({inputs:{...spec.inputs,[p]:e.target.value||undefined}})}/>)}</div>
       </details>}
       filterFields={filtered && <>
@@ -231,7 +248,8 @@ function DatasetDefinition({base,root,csrf,navigate,setDirty,link,old,current,dr
       </>}/>
     <ErrorNotice error={error}/>
     <div className="actions dataset-submit">{link(root+'/datasets','取消')}
-      <Button busy={saving} primary disabled={missing || needsDefault || !spec.name.trim() || !confirmed} onClick={save}>
+      <Button busy={saving} primary disabled={missing || needsDefault || !spec.name.trim() || !confirmed} onClick={save}
+        tooltip={!spec.name.trim() ? '请填写数据集名称' : undefined}>
         <Save size={16} aria-hidden />{old?'保存新修订':'创建数据集'}</Button>
     </div>
   </>
@@ -251,7 +269,7 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   const [edited,setEdited] = useState(false)
   const [pending,setPending] = useState<() => void>()
   // 连接管理与数据使用是两种不同的权限。非持有人只复用分析单元可见的登记结果，
-  // 不请求连接详情、库表发现或同步。业务修订只能通过“基于已有数据集过滤”选用。
+  // 不请求连接详情、库表发现或同步。业务修订只能通过“定制”选用。
   const sources = useLoad(signal=>collect<Source>(base+'/sources',signal),base)
   const tables = useLoad(signal=>getTables(base,signal),base)
   const managed = (sources.data || []).filter(s=>s.status!=='disabled')
@@ -264,9 +282,12 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   const choices = ownSource ? (inventory.data || []).filter(t=>t.sourceId===source) : shared.filter(t=>t.sourceId===source)
   const loading = sources.loading || tables.loading
   const parent = filtered ? entries.find(e=>e.asset.table.tableId===parentId) : undefined
-  const target = choices.find(t=>picked ? relation(t)===picked : parentId ? t.tableId===parentId : !ownSource && choices.length===1)
+  // 直取与来源对象一一对应：按上游标识找出已生成的直取集（修订自身时跳过同编码），已有的不能再生成。
+  const direct = new Map(entries.filter(e=>e.asset.kind==='base' && e.asset.code!==old?.code).map(e=>[e.asset.parent,e]))
+  const target = choices.find(t=>picked ? relation(t)===picked : parentId ? t.tableId===parentId : choices.length===1 && (!ownSource || isAPITable(t)))
   const current = filtered ? parent?.asset.table : loaded || target
-  const id = current?.tableId
+  const existing = !filtered && current?.tableId ? direct.get(current.tableId) : undefined
+  const id = existing ? undefined : current?.tableId
   const draft = useLoad(signal=>id ? admin<Draft>(base+'/datasets/draft?parent='+encodeURIComponent(id),{signal}) : Promise.resolve(undefined),base+'/'+id)
   useEffect(()=>()=>setDirty(false),[setDirty])
 
@@ -304,34 +325,37 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   if (query.has('edit')&&!old) return <Empty>数据集已不可用。</Empty>
   return <>
     <PageHead title={old?'创建新修订':'新建数据集'} breadcrumb={link(root+'/datasets','数据集目录')}
-      description={old?'核对来源和业务字段，保存为新修订。':'选择上游后自动生成业务定义和字段建议，确认后即可创建。'}/>
+      help={old?'核对来源和业务字段，保存为新修订。':'直取：选择来源对象后自动补齐业务定义和字段说明，人工确认后生成，每个来源对象只能生成一份。定制：基于已有数据集，额外追加数据过滤条件。'}/>
     <fieldset disabled={busy} className="hub-stack hub-fieldset">
       <Card icon={Database} title="获取方式">
         <div className="hub-stack"><div className="hub-grid dataset-methods">
           {(['base','filtered'] as const).map(k=><button className="hub-tile" type="button" key={k} aria-pressed={filtered===(k==='filtered')}
             onClick={()=>{if (filtered!==(k==='filtered')) reset({filtered:k==='filtered'})}}>
-            <strong>{k==='base'?<Database size={20} aria-hidden />:<ListFilter size={20} aria-hidden />}{k==='base'?'从数据源直接获取':'基于已有数据集过滤'}<CheckCircle2 size={18} aria-hidden /></strong>
-            <span>{k==='base'?'选择已加载的物理表、视图或 API 结果。':'继承上游修订的范围，追加筛选条件。'}</span></button>)}
+            <strong>{k==='base'?<Database size={20} aria-hidden />:<ListFilter size={20} aria-hidden />}{methods[k]}<CheckCircle2 size={18} aria-hidden /></strong>
+            <span>{k==='base'?'从表、视图或接口直接获取，自动补齐信息后人工确认生成。':'继承已有数据集的字段，额外增加数据过滤。'}</span></button>)}
         </div>
         {filtered ? entries.some(e=>e.available) ? <Select label="上游数据集" value={parentId} onChange={e=>reset({parent:e.target.value})}>
           <option value="">选择已有数据集与修订</option>{entries.filter(e=>e.available).map(({asset:a})=><option key={a.table.tableId} value={a.table.tableId}>{a.name} · {a.code} · v{a.revision}</option>)}</Select>
-          : <Guidance>还没有可过滤的数据集。请先选择「从数据源直接获取」，建立基础数据集。</Guidance> :
+          : <Guidance>还没有可定制的数据集。请先选择「直取」，从数据源生成数据集。</Guidance> :
           <><div className="hub-line"><Select label="数据源" value={source} disabled={loading} onChange={e=>reset({source:e.target.value})}>
             <option value="">选择来源</option>{managed.map(s=><option key={s.sourceId} value={s.sourceId}>{s.name} · {s.connectorType}</option>)}
             {[...sharedNames].map(([key,name])=><option key={key} value={key}>{name} · 已授权</option>)}</Select>
             <Select label="物理表、视图或接口" disabled={!source||loading||inventory.loading||!choices.length} value={picked || (current ? relation(current):'')} onChange={e=>reset({relation:e.target.value})}>
-              <option value="">选择来源对象</option>{choices.map(t=><option value={relation(t)} key={relation(t)}>{t.name || t.table} {t.tableId||loaded&&relation(loaded)===relation(t)?'':'· 待加载字段'}</option>)}</Select>
-            {ownSource && target && !id && <Button onClick={sync}>加载字段</Button>}
+              <option value="">选择来源对象</option>{choices.map(t=><option value={relation(t)} key={relation(t)}>{t.name || t.table} {t.tableId&&direct.has(t.tableId)?'· 已生成':t.tableId||loaded&&relation(loaded)===relation(t)?'':'· 待加载字段'}</option>)}</Select>
+            {ownSource && target && !current?.tableId && <Button onClick={sync}>加载字段</Button>}
           </div>
           {(loading || inventory.loading) && <Loading label="正在读取可选来源"/>}
           <ErrorNotice error={sources.error||tables.error||inventory.error} retry={sources.error?sources.reload:tables.error?tables.reload:inventory.reload}/>
           {!loading && !inventory.loading && !sources.error && !tables.error && !inventory.error &&
             (source ? !choices.length : !managed.length && !sharedNames.size) &&
-            <Guidance>暂无可选数据。请联系数据负责人核对授权和已加载的字段，或选择其他可用来源。</Guidance>}</>}
+            <Guidance>暂无可选数据。请联系数据负责人核对授权和已加载的字段，或选择其他可用来源。</Guidance>}
+          {existing && <Guidance tone="warning">该来源对象已生成直取数据集「{existing.asset.name}」，不能重复生成。
+            <span className="actions">{link(root+'/datasets?id='+existing.asset.table.tableId,'查看数据集')}
+              {existing.available && <Button onClick={()=>reset({filtered:true,parent:existing.asset.table.tableId})}>基于它定制</Button>}</span></Guidance>}</>}
         <ErrorNotice error={error}/>
         </div>
       </Card>
-      {id && draft.loading && <Loading/>}
+      {id && draft.loading && <Loading label={filtered ? undefined : 'DeerFlow 正在补齐业务定义和字段资料，约需数十秒'}/>}
       {id && <ErrorNotice error={draft.error} retry={draft.reload}/>}
       {current && id && draft.data?.parent===id && <DatasetDefinition key={id} {...props} draft={draft.data}
         setDirty={value=>{setEdited(value);setDirty(value)}}
@@ -374,11 +398,11 @@ export function DatasetCatalog(props: CenterProps) {
     const a=current.asset
     const id=a.table.tableId
     const parent = entries.find(e=>e.asset.table.tableId===a.parent)?.asset
-    const method = {base:'从数据源直接获取', filtered:'基于已有数据集过滤', processed:'由加工流程发布'}[a.kind]
+    const method = methods[a.kind]
     return <>
       <PageHead title={a.name} breadcrumb={link(href,'数据集目录')} status={<Badge tone={current.available?'success':'warning'}>{kinds[a.kind]} · v{a.revision}</Badge>}
         description={a.code+' · '+formatTime(a.created)} actions={<>
-          {write&&current.available&&link(href+'?parent='+id,'基于此集过滤')}
+          {write&&current.available&&link(href+'?parent='+id,'基于此集定制')}
           {write&&current.editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+id,'创建新修订')}
           {permitted(capabilities,'content.transfer')&&<OwnerTransfer base={base} csrf={csrf} kind="datasets" code={id} ownerId={a.owner} onTransfer={result.reload}/>}
           {current.editable&& <ConfirmAction danger title="删除该修订？" description="有下游引用时无法删除。上游来源不受影响。" confirmLabel="确认删除" pendingLabel="删除中" action={async()=>{await admin(path+'/'+id,{method:'DELETE',csrf});navigate(href)}}>删除</ConfirmAction>}
@@ -394,33 +418,43 @@ export function DatasetCatalog(props: CenterProps) {
           {current.children?.join('、') || (!current.restrictedChildren && '暂无下游引用')}
           {current.restrictedChildren && <Badge>含受限引用</Badge>}</div>
           {a.chain && <details><summary>查看取数逻辑</summary><code className="hub-code">{a.chain}</code></details>}
-          <div className="actions revision-links">修订记录 {entries.filter(e=>e.asset.code===a.code).map(({asset:v})=><span key={v.table.tableId}>{link(href+'?id='+v.table.tableId,'v'+v.revision+' · '+formatTime(v.created))}</span>)}</div>
+          {/* 修订记录：当前修订以纯文字标注，不做成按钮；其他修订为文字链接，悬停才显示下划线。 */}
+          <div className="revision-links"><span className="revision-links-label">修订记录</span>
+            {entries.filter(e=>e.asset.code===a.code).map(({asset:v})=>{
+              const text='v'+v.revision+' · '+formatTime(v.created)
+              return v.table.tableId===a.table.tableId
+                ? <span key={v.table.tableId} className="revision-current" aria-current="page">{text}（当前）</span>
+                : <span key={v.table.tableId}>{link(href+'?id='+v.table.tableId,text)}</span>
+            })}</div>
         </div>
       </Card>
       <BusinessDefinition spec={a}/>
-      <Card icon={Table2} title="业务字段" subtitle={'数据字段 · '+a.fields.length}><TableScroll label="数据字段"><table><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
+      <Card icon={Table2} title="业务字段" subtitle={'数据字段 · '+a.fields.length}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
         {a.fields.map((f,i)=><tr key={f.id}><td>{f.name}</td><td>{f.id}</td><td>{a.table.fields?.[i]?.type}</td><td>{f.unit||'—'}</td><td>{f.description||'—'}</td></tr>)}
       </tbody></table></TableScroll></Card>
       <DatasetPreview key={id} base={base} csrf={csrf} body={{id}} fields={a.table.fields||[]} parameters={current.previewParameters}
-        queryInputs={isAPITable(a.table)?current.queryInputs||[]:undefined}
+        queryInputs={isAPITable(a.table)?current.queryInputs||[]:undefined} queryInputFormats={current.queryInputFormats}
         unavailable={!current.available}
         parameterFields={a.inputs && <div className="hub-grid">
-          {Object.entries(a.inputs).map(([path,value])=><TextInput key={path} readOnly label={'已保存的接口入参 '+path} value={String(value)}/>)}
+          {Object.entries(a.inputs).map(([path,value])=><TextInput key={path} readOnly label={'已保存的接口入参 '+path} value={defaultInputText(value)} hint={inputFormatHint(current.queryInputFormats?.[path])}/>)}
         </div>}
         savedFilter={a.filter && <Guidance>已保存的过滤条件　{savedCondition(a.filter,parent?.table.fields||[])}</Guidance>}/>
     </>
   }
-  const rows=entries.filter(({asset:a,sourceName})=>(history||latest(a))&&(!kind||a.kind===kind)&&[a.name,a.code,a.category,a.tags,a.description,sourceName].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
+  // 接口详情按物理结果限定目录，保留已有多份业务定义的选择权。
+  const upstream=query.get('upstream')
+  const rows=entries.filter(({asset:a,sourceName})=>(!upstream || a.parent===upstream)&&(history||latest(a))&&(!kind||a.kind===kind)&&[a.name,a.code,a.category,a.tags,a.description,sourceName].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   return <>
-    <PageHead title="数据集目录" description="从来源新建基础数据集，或对已有数据集追加过滤。加工结果由流程发布。" actions={<>{link(root+'/flows','加工流程')}{write&&<Button primary onClick={()=>navigate(href+'?new=base')}><Plus size={16} aria-hidden />新建数据集</Button>}</>}/>
+    <PageHead title="数据集目录" help="直取：从数据源获取，自动补齐信息并人工确认后生成，每个来源对象一份。定制：基于已有数据集追加数据过滤。加工结果由流程发布。" actions={<>{link(root+'/flows','加工流程')}{write&&<Button primary onClick={()=>navigate(href+'?new=base')}><Plus size={16} aria-hidden />新建数据集</Button>}</>}/>
     <Card icon={Table2} title={'数据集 · '+rows.length} actions={<>
+      {upstream && link(href,'查看全部数据集')}
       <SearchInput label="搜索数据集" placeholder="名称、编码、来源或标签" value={search} onChange={e=>setSearch(e.target.value)}/>
       <Select label="类型" value={kind} onChange={e=>setKind(e.target.value)}><option value="">全部类型</option>{Object.entries(kinds).map(([k,v])=><option value={k} key={k}>{v}</option>)}</Select>
       <label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/> 历史修订</label></>}>
       {rows.length?<TableScroll label="数据集"><table><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available})=><tr key={a.table.tableId}>
         <td>{link(href+'?id='+a.table.tableId,a.name)}<small className="subline">{[a.code,a.category,a.tags].filter(Boolean).join(' · ')}</small></td>
         <td>{sourceName}<small className="subline">{parentNames.join('、')}</small></td><td><Badge tone={available?'primary':'warning'}>{available?kinds[a.kind]:'上游不可用'}</Badge></td>
-        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{available&&write&&link(href+'?parent='+a.table.tableId,'过滤')}</div></td>
+        <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{available&&write&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>
       </tr>)}</tbody></table></TableScroll>:<Empty kind={entries.length?'filter':'empty'}>{entries.length?'没有匹配的数据集。':write?'还没有数据集。点击「新建数据集」选择已授权的来源，核对字段后即可创建。':'当前没有可用的数据集，请联系数据负责人核对授权。'}</Empty>}
     </Card>
   </>

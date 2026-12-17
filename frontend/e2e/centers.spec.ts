@@ -61,8 +61,8 @@ test('六组导航与二十一页路由',async({page,baseURL})=>{
 
 /** 新建、过滤和详情应保持相同顺序，试算与数据示例独立展示。 */
 async function checkDatasetSections(page:Page) {
-  await expect(page.locator('main .card > .card-heading h2')).toHaveText(['获取方式','业务定义','业务字段','试算参数','数据示例'])
-  await expect(page.locator('.dataset-trial h3')).toHaveText(['参数字段','过滤字段'])
+  await expect(page.locator('main .card > .card-heading h2')).toHaveText(['获取方式','业务定义','业务字段','过滤参数','数据示例'])
+  await expect(page.locator('.dataset-trial h3')).toHaveCount(0)
 }
 
 /** 直接试算已登记的接口。用首次读取的区域核对后续请求确实在上游筛选，保存时不写入试算值。 */
@@ -75,26 +75,36 @@ test('接口数据集只使用接口入参试算，返回字段只用于过滤',
   await page.getByRole('combobox',{name:'数据源',exact:true}).selectOption(source)
   await page.getByRole('combobox',{name:'物理表、视图或接口'}).selectOption({index:1})
   await checkDatasetSections(page)
-  const picker=page.getByRole('combobox',{name:'接口入参',exact:true})
-  await expect(page.getByRole('combobox',{name:'返回字段'})).toHaveCount(0)
-  await expect(picker.locator('option')).toHaveText(['选择接口入参','region'])
-  /** 读取服务端执行统计，避免只检查页面样本行。 */
+  // 全部接口入参默认竖排列出且为空值，留空时不随预览请求发送。
+  const inputs=page.getByRole('list',{name:'过滤参数'})
+  await expect(page.getByRole('list',{name:'返回字段'})).toHaveCount(0)
+  await expect(inputs.getByRole('listitem')).toHaveCount(1)
+  const value=inputs.getByRole('textbox',{name:'region',exact:true})
+  await expect(value).toHaveValue('')
+  let sent:Record<string,unknown>={}
+  /** 读取服务端执行统计，避免只检查页面样本行；同时记录本次实际提交的接口入参。 */
   async function read() {
     const response=page.waitForResponse(r=>r.url().endsWith(api+'/datasets/preview'))
     await page.getByRole('button',{name:'预览数据'}).click()
     const result=await response
     expect(result.ok()).toBe(true)
+    sent=result.request().postDataJSON().apiInputs
     return (await result.json()).data
   }
   const all=await read()
+  expect(sent).toEqual({})
+  // 移除后不再列出，可从恢复列表找回且值仍为空。
+  await page.getByRole('button',{name:'移除过滤参数 region'}).click()
+  await expect(value).toHaveCount(0)
+  await page.getByRole('combobox',{name:'恢复接口入参'}).selectOption('/region')
+  await expect(value).toHaveValue('')
   const region=all.rows[0].data.region
   const matching=all.rows.filter((r:{data:{region:string}})=>r.data.region===region).length
   expect(matching).toBeLessThan(all.count)
-  await picker.selectOption('/region')
-  const value=page.getByRole('textbox',{name:'试算值'})
   await value.fill(region)
   expect((await read()).counts).toEqual([matching,matching])
-  await page.getByRole('button',{name:'添加过滤字段'}).click()
+  expect(sent).toEqual({'/region':region})
+  await page.getByRole('button',{name:'添加过滤条件'}).click()
   await page.getByRole('combobox',{name:'过滤字段',exact:true}).selectOption({label:'storeId'})
   await page.getByRole('textbox',{name:'过滤值'}).fill(String(all.rows[0].data.storeId))
   expect((await read()).counts).toEqual([matching,1])
@@ -106,9 +116,8 @@ test('接口数据集只使用接口入参试算，返回字段只用于过滤',
     expect(asset.inputs).toBeUndefined()
     await expect(page.getByText('数据集已保存。')).toBeVisible()
     await checkDatasetSections(page)
-    await expect(picker).toHaveValue('')
+    await expect(value).toHaveValue('')
     expect((await read()).count).toBe(all.count)
-    await picker.selectOption('/region')
     await value.fill(region)
     expect((await read()).counts).toEqual([matching,matching])
   } finally {
@@ -127,11 +136,16 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
   /** 核对自动生成的定义和显式字段确认，保留实际业务编码供下游链引用。 */
   const create=async()=>{
     await checkDatasetSections(page)
+    // 直取由 DeerFlow 补齐后可人工修改（表单），定制沿用上游资料（只读摘要）。
     const summary=page.locator('.dataset-definition')
-    await expect(summary.locator('dd')).toHaveCount(5)
-    for(const item of await summary.locator('dd').all()) await expect(item).not.toBeEmpty()
-    await expect(page.getByRole('textbox',{name:/^(数据集名称|数据集编码|分类|标签|业务说明)$/})).toHaveCount(0)
-    const id=await summary.locator('code').innerText()
+    const editable=await summary.count()===0
+    if(!editable){
+      await expect(summary.locator('dd')).toHaveCount(5)
+      for(const item of await summary.locator('dd').all()) await expect(item).not.toBeEmpty()
+    } else {
+      await expect(page.getByRole('textbox',{name:'数据集名称'})).not.toHaveValue('')
+    }
+    const id=editable ? await page.getByRole('textbox',{name:'数据集编码'}).inputValue() : await summary.locator('code').innerText()
     await expect(page.getByRole('button',{name:'创建数据集'})).toBeDisabled()
     await page.getByRole('checkbox',{name:/我已确认所选字段/}).check()
     const response=page.waitForResponse(r=>r.url().endsWith(api+'/datasets')&&r.request().method()==='POST')
@@ -160,31 +174,29 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     await page.getByRole('checkbox',{name:'保留 actualAmt'}).check()
     await expect(page.getByRole('textbox',{name:'actualAmt说明'})).toHaveValue('核实后的实际值')
     // 用返回字段筛选真实明细，验证多值交集、无匹配结果及变更后的失效行为。
-    const fields=page.getByRole('combobox',{name:'返回字段'})
-    const values=page.getByRole('textbox',{name:'试算值'})
+    // 全部返回字段默认竖排列出，留空的字段不参与检索。
+    const trial=(label:string)=>page.getByRole('list',{name:'返回字段'}).getByLabel(label,{exact:true})
     const preview=page.getByRole('button',{name:'预览数据'})
-    await expect(fields.first().locator('option')).toHaveCount(await page.locator('.dataset-columns tbody tr').count()+1)
-    await fields.first().selectOption({label:'scenario · 文本'})
-    await values.first().fill('factory')
+    await expect(page.getByRole('list',{name:'返回字段'}).getByRole('listitem')).toHaveCount(await page.locator('.dataset-columns tbody tr').count())
+    await expect(trial('scenario · 文本')).toHaveValue('')
+    await trial('scenario · 文本').fill('factory')
     await preview.click()
     await expect(page.locator('main')).toContainText('输出 4 行')
     const firstId=await page.getByRole('region',{name:'预览结果'}).locator('tbody tr').first().locator('td').first().innerText()
-    await page.getByRole('button',{name:'添加过滤字段'}).click()
+    await page.getByRole('button',{name:'添加过滤条件'}).click()
     await page.getByRole('combobox',{name:'过滤字段',exact:true}).selectOption({label:'rowId'})
     await page.getByRole('combobox',{name:'比较方式'}).selectOption('gt')
     await page.getByRole('textbox',{name:'过滤值'}).fill(firstId)
     await preview.click()
     await expect(page.locator('main')).toContainText('输出 3 行 ·')
     await page.getByRole('button',{name:'移除过滤字段 1'}).click()
-    await page.getByRole('button',{name:'添加试算参数'}).click()
-    await fields.last().selectOption({label:'rowId · 整数'})
-    await values.last().fill('1.5')
+    await trial('rowId · 整数').fill('1.5')
     await preview.click()
     await expect(page.getByRole('alert')).toContainText('整数')
-    await values.last().fill(firstId)
+    await trial('rowId · 整数').fill(firstId)
     await preview.click()
     await expect(page.locator('main')).toContainText('输出 1 行 ·')
-    await values.first().fill('unmatched_'+code)
+    await trial('scenario · 文本').fill('unmatched_'+code)
     await expect(page.getByRole('region',{name:'预览结果'})).toHaveCount(0)
     await preview.click()
     await expect(page.locator('main')).toContainText('当前条件没有匹配数据')
@@ -194,7 +206,7 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     const baseCode=await create()
     await preview.click()
     await expect(page.locator('main')).toContainText('输出 12 行')
-    await page.getByRole('link',{name:'基于此集过滤'}).click()
+    await page.getByRole('link',{name:'基于此集定制'}).click()
     await expect(page.getByRole('textbox',{name:'actualAmt说明'})).toHaveValue('核实后的实际值')
     await page.getByRole('button',{name:'添加条件',exact:true}).click()
     await page.getByRole('combobox',{name:'条件字段'}).selectOption({label:'scenario'})
@@ -205,10 +217,9 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     await expect(page.locator('main')).toContainText('输出 4 行')
     await page.getByRole('combobox',{name:'取值方式'}).selectOption('')
     await page.getByRole('textbox',{name:'条件值'}).fill('factory')
-    await fields.first().selectOption({label:'scenario · 文本'})
+    await trial('scenario · 文本').fill('unmatched_'+code)
     await page.getByRole('checkbox',{name:'保留 scenario'}).uncheck()
-    await expect(fields.first()).toHaveValue('')
-    await expect(fields.first().locator('option').filter({hasText:'scenario'})).toHaveCount(0)
+    await expect(trial('scenario · 文本')).toHaveCount(0)
     await page.getByRole('button',{name:'预览数据'}).click()
     await expect(page.locator('main')).toContainText('输出 4 行')
     const filteredCode=await create()

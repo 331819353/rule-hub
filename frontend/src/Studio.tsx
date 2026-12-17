@@ -95,7 +95,7 @@ function Versions({data,base,csrf,reload,root,link,page}: Loaded) {
   const [compare,setCompare]=useState<string[]>([])
   const versions=data.versions.filter(v=>(page==='operator-versions'||(v.definition.steps.length===1)===(page==='custom-operators')) &&
     [v.definition.name,v.definition.code,v.chain].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
-  return <Card icon={History} title="已发布版本" subtitle="勾选两项可并排比较。已发布的规则与加工数据集保留原定义。" actions={<SearchInput label="筛选版本" placeholder="名称、编码或表达式" value={search} onChange={e=>setSearch(e.target.value)}/>}>
+  return <Card icon={History} title="已发布版本" help="勾选两项可并排比较。已发布的规则与加工数据集保留原定义。" actions={<SearchInput label="筛选版本" placeholder="名称、编码或表达式" value={search} onChange={e=>setSearch(e.target.value)}/>}>
     {compare.length===2&&<div className="hub-grid version-comparison" aria-live="polite">{data.versions.filter(v=>compare.includes(v.application)).map(v=><article className="hub-tile" key={v.application}>
       <b>{v.definition.name} · v{v.definition.version}</b><span>单位 {v.definition.unit||'无'}</span><code className="hub-code">{v.application}</code>
       {chainSteps(v.chain).map((step,i)=><code key={i}>{i+1}　{step}</code>)}</article>)}</div>}
@@ -382,19 +382,19 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
   return <><fieldset disabled={!!busy} className="hub-stack hub-fieldset">
     {needsRefresh&&<Guidance tone="warning">上游已有新修订或当前不可用。请核对字段与数据范围。<label><input type="checkbox" checked={refreshParents} onChange={e=>{setRefreshParents(e.target.checked);setProof('')}}/> 改用当前最新修订重新核验</label></Guidance>}
     {encapsulate&&<Guidance>已将所选节点至链尾拆出为可复用算子。请另填名称和编码，再试算发布。</Guidance>}
-    <Card icon={GitBranch} title={operatorEditor?'定义与测试输入':'输入和输出'} subtitle={operatorEditor?'输入链生成试算数值，只封装结果步骤。':'流程发布后按需从上游读取，保留当前版本的字段与算子。'} actions={<>
+    <Card icon={GitBranch} title={operatorEditor?'定义与测试输入':'输入和输出'} help={operatorEditor?'输入链生成试算数值，只封装结果步骤。':'流程发布后按需从上游读取，保留当前版本的字段与算子。'} actions={<>
       {saved&&<Badge>修订 {saved.revision}</Badge>}{saved?.output&&(operatorEditor?<code>{saved.output}</code>:link(root+'/datasets?id='+saved.output,'查看已发布结果'))}</>}>
       <div className="hub-grid studio-inputs">
         <TextInput label={operatorEditor?'算子名称':'流程名称'} maxLength={40} value={spec.name} onChange={e=>patch({name:e.target.value})}/>
-        <TextInput label={operatorEditor?'算子编码':'输出数据集编码'} disabled={!!saved} placeholder={operatorEditor?'小写字母开头，如 sales_top':'选填，留空自动生成'} value={spec.code} onChange={e=>patch({code:e.target.value})}/>
+        <TextInput label={operatorEditor?'算子编码':'输出数据集编码'} disabled={!!saved} placeholder={operatorEditor?'小写字母开头，如 sales_top':'留空自动生成'} value={spec.code} onChange={e=>patch({code:e.target.value})}/>
         <TextInput label="功能描述" value={spec.description||''} onChange={e=>patch({description:e.target.value})}/>
         <TextInput label="单位" value={spec.unit||''} onChange={e=>patch({unit:e.target.value})}/>
         <TextInput label="小数位" type="number" min={0} max={8} value={spec.precision} onChange={e=>patch({precision:Number(e.target.value)})}/>
-        <TextInput label="首项预期值（选填）" value={spec.expected||''} onChange={e=>patch({expected:e.target.value})}/>
+        <TextInput label="首项预期值" value={spec.expected||''} onChange={e=>patch({expected:e.target.value})}/>
       </div>
     </Card>
     <div className="hub-stack hub-composer">
-    <Card icon={Workflow} title="链式编排" subtitle="从清单拖到节点，或选中节点再插入。拖动节点可排序，也可直接编辑整条链。" actions={operatorEditor&&<>
+    <Card icon={Workflow} title="链式编排" help="从清单拖到节点，或选中节点再插入。拖动节点可排序，也可直接编辑整条链。" actions={operatorEditor&&<>
       <Button primary={!designSuffix} onClick={()=>{setDesignSuffix(false);setPosition(-1)}}>编辑输入</Button>
       <Button primary={designSuffix} onClick={()=>{setDesignSuffix(true);setPosition(-1)}}>封装步骤</Button></>}>
       <div className="hub-stack">
@@ -489,7 +489,7 @@ function Runs({data,root,link}:Loaded) {
       {label:'通过（含已发布）', value:visible.length - failures, icon:CircleCheck, tint:'mint'},
       {label:'失败', value:failures, icon:CircleX, tint:'orange'}
     ]} />
-    <Card icon={History} title="最近执行" subtitle="保留最近 200 次试算统计。再次执行会重新读取数据，临时参数请重新填写。" actions={<>
+    <Card icon={History} title="最近执行" help="保留最近 200 次试算统计。再次执行会重新读取数据，临时参数请重新填写。" actions={<>
     <SearchInput label="筛选记录" value={search} onChange={e=>setSearch(e.target.value)} placeholder="流程、发起人或错误"/>
     <Select label="执行状态" value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option><option value="ok">通过</option><option value="fail">失败</option></Select></>}>
     {!visible.length?<Empty kind={search||status?'filter':'empty'}>当前没有匹配的执行记录。</Empty>:<TableScroll label="执行记录"><table><thead><tr><th>名称与修订</th><th>执行时间与发起人</th><th>状态</th><th className="numeric">来源 → 输出</th><th className="numeric">分页与耗时</th><th>操作</th></tr></thead><tbody>
@@ -509,7 +509,7 @@ export function Studio(props: Props) {
   const context={...props,data:index.data,reload:index.reload}
   const custom=page==='custom-operators'||page==='compositions'
   return <>
-    <PageHead title={title} description={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
+    <PageHead title={title} help={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
       actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}{page==='runs'&&link(root+'/debug','执行调试')}{['designer','debug'].includes(page)&&link(root+'/flows','加工流程')}</>}/>
     {page==='operators'?<Library items={index.data.operators.filter(o=>o.stage!=='custom')}/>:
       page==='operator-versions'?<Versions {...context}/>:page==='runs'?<Runs {...context}/>:page==='flows'?<Drafts {...context}/>:

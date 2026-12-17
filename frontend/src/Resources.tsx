@@ -41,7 +41,7 @@ const descriptions: Record<ResourceType, string> = {
   scenes: '管理分析单元的基本信息、数据范围和统一参数。',
   'rule-configurations': '按分析单元的数据集配置规则并绑定发布版本。',
   topics: '编排已发布的分析单元并预览整体效果。',
-  'conclusion-services': '使用 Pi Agent、Skills 和已校验的证据生成分析结论。',
+  'conclusion-services': '使用 DeerFlow 智能体、技能和已校验的证据生成分析结论。',
 }
 
 export function resourceHref(root: string, type: ResourceType, code?: string, ruleConfiguration = false) {
@@ -116,7 +116,7 @@ export function ResourceList({ type, ruleConfiguration = false, base, root, capa
 
   return <>
     <PageHead title={ruleConfiguration ? '规则配置' : metadata.label}
-      description={ruleConfiguration ? '每个分析单元只能绑定一个规则配置，可在其中维护多条逻辑规则与样式规则。' : descriptions[type]}
+      help={ruleConfiguration ? '每个分析单元只能绑定一个规则配置，可在其中维护多条逻辑规则与样式规则。' : descriptions[type]}
       actions={(canStartRuleConfiguration || canCreate) && newButton()} />
     <div className="card-stack">
       <section className="management-overview" aria-label="发布状态">
@@ -266,7 +266,7 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
                 {scene.name}（{scene.code}）{rulesByUnit.has(scene.key) ? ' · 已绑定' : ''}
               </option>)}
             </Select>
-            {available && <TextInput label="规则配置编码（选填）" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
+            {available && <TextInput label="规则配置编码" value={customCode} readOnly={creating} pattern="[a-zA-Z0-9_\-]+" autoComplete="off"
               placeholder="留空自动生成，如 ticket_sla_strict"
               hint="支持字母、数字、下划线与连字符；创建后不可更改。"
               onChange={event => setCustomCode(event.target.value)} />}
@@ -280,7 +280,7 @@ export function NewRuleConfiguration({ sceneCode, ...props }: Omit<EditorProps, 
               <TextInput label="规则配置名称" required maxLength={120} value={ruleName} readOnly={creating}
                 placeholder="例如：售后工单月度考核口径"
                 onChange={event => setRuleName(event.target.value)} />
-              <TextInput label="规则说明（选填）" value={ruleDescription} readOnly={creating}
+              <TextInput label="规则说明" value={ruleDescription} readOnly={creating}
                 placeholder="说明规则适用的业务场景或考核口径"
                 onChange={event => setRuleDescription(event.target.value)} />
             </div>
@@ -990,7 +990,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
             <TextInput label="规则配置名称" value={textValue(config.ruleName) || textValue(config.name)} readOnly={!canEdit || !!busy} maxLength={120}
               placeholder="填写规则配置名称"
               onChange={event => setConfig(current => ({ ...current, ruleName: event.target.value, name: event.target.value }))} />
-            <TextInput label="规则说明（选填）" value={textValue(config.ruleDescription) || textValue(config.description)} readOnly={!canEdit || !!busy}
+            <TextInput label="规则说明" value={textValue(config.ruleDescription) || textValue(config.description)} readOnly={!canEdit || !!busy}
               placeholder="说明适用业务口径"
               onChange={event => setConfig(current => ({ ...current, ruleDescription: event.target.value, description: event.target.value }))} />
           </div>
@@ -1050,7 +1050,7 @@ function EditorBody({ type, ruleConfiguration = false, initial, path, exists, ba
       <DialogHeading id="publish-heading" icon={Rocket} pending={submitting}>发布{label}</DialogHeading>
       <p id="publish-description"><strong>{displayName}</strong> · 草稿修订 {saved.draftRevision} · {saved.currentVersion ? '当前版本 v' + saved.currentVersion : '首次发布'}
         {ruleConfiguration && analysisUnitVersion > 0 && ' · 绑定分析单元 v' + analysisUnitVersion}</p>
-      <TextArea label="变更说明" hint="选填。可说明本次改动及其影响范围。" rows={3} value={changeNote}
+      <TextArea label="变更说明" hint="可说明本次改动及其影响范围。" rows={3} value={changeNote}
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
       {busy === 'validate' && <Loading label="正在校验配置…" />}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,8 @@ import (
 
 func (p sourceInput) apiFieldsProvided() bool {
 	return p.BaseURL != nil || p.Method != nil || p.RequestBody != nil || p.AuthType != nil || p.AuthHeader != nil || p.AuthPrefix != nil ||
-		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.QueryInputs != nil || p.Options != nil
+		p.Token != nil || p.RecordsPath != nil || p.Headers != nil || p.QueryParams != nil || p.QueryInputs != nil || p.QueryInputFormats != nil || p.Options != nil ||
+		p.AuthIn != nil || p.AuthUsername != nil || p.TokenEndpoint != nil || p.BodyFormat != nil
 }
 
 func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.Config, *string, error) {
@@ -25,6 +27,7 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 	if settings.AuthType == "haier_iam" {
 		settings.AuthHeader, settings.AuthPrefix = "", ""
 	}
+	previousURL := settings.BaseURL
 	settings.BaseURL = fieldValue(p.BaseURL, settings.BaseURL)
 	settings.Method = fieldValue(p.Method, settings.Method)
 	// Keep query values in encrypted storage even when supplied as part of a full URL.
@@ -40,6 +43,10 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 	}
 	settings.AuthType = fieldValue(p.AuthType, settings.AuthType)
 	settings.QueryInputs = fieldValue(p.QueryInputs, settings.QueryInputs)
+	if settings.BaseURL != previousURL || strings.TrimSpace(settings.AuthType) == "haier_iam" {
+		settings.QueryInputFormats = nil
+	}
+	settings.QueryInputFormats = fieldValue(p.QueryInputFormats, settings.QueryInputFormats)
 	if strings.TrimSpace(settings.AuthType) == "haier_iam" {
 		if p.QueryInputs == nil {
 			settings.QueryInputs = nil
@@ -53,6 +60,10 @@ func (p sourceInput) apiSettings(settings apiconnection.Config) (apiconnection.C
 	}
 	settings.AuthHeader = fieldValue(p.AuthHeader, settings.AuthHeader)
 	settings.AuthPrefix = fieldValue(p.AuthPrefix, settings.AuthPrefix)
+	settings.AuthIn = fieldValue(p.AuthIn, settings.AuthIn)
+	settings.AuthUsername = fieldValue(p.AuthUsername, settings.AuthUsername)
+	settings.TokenEndpoint = fieldValue(p.TokenEndpoint, settings.TokenEndpoint)
+	settings.BodyFormat = fieldValue(p.BodyFormat, settings.BodyFormat)
 	settings.RecordsPath = fieldValue(p.RecordsPath, settings.RecordsPath)
 	settings.Options = fieldValue(p.Options, settings.Options)
 	settings, err := apiconnection.Normalize(settings)
@@ -126,7 +137,11 @@ func (s *Server) requireAPIBaseURL(rq *request, settings apiconnection.Config) e
 func (s *Server) resolveAPICredentials(rq *request, registration sourceRegistration, settings apiconnection.Config, input sourceInput, query *string) (apiconnection.Credentials, bool, error) {
 	previous := *registration.API
 	sameTarget := settings.BaseURL == previous.BaseURL
-	keepToken := sameTarget && previous.AuthType == "standard" && settings.AuthType == "standard" && input.Token == nil && registration.TokenConfigured
+	// 只有鉴权类型不变时沿用已保存的令牌、密码或令牌请求内容；动态令牌还要求令牌接口不变，
+	// 以免已保存的密钥被发往新的地址。
+	keepToken := sameTarget && previous.AuthType == settings.AuthType && input.Token == nil && registration.TokenConfigured &&
+		(settings.AuthType == "standard" || settings.AuthType == "basic" ||
+			settings.AuthType == "token" && previous.TokenEndpoint.URL == settings.TokenEndpoint.URL && previous.TokenEndpoint.Format == settings.TokenEndpoint.Format)
 	keepHeaders := sameTarget && input.Headers == nil && registration.HeadersConfigured
 	keepQuery := sameTarget && settings.AuthType != "haier_iam" && query == nil && registration.QueryParamsConfigured
 	keepBody := sameTarget && previous.RequestMethod() == http.MethodPost && settings.Method == http.MethodPost &&
@@ -178,6 +193,11 @@ func (s *Server) editAPIConnection(rq *request, registration *sourceRegistration
 	sameTarget := settings.BaseURL == previous.BaseURL
 	if !sameTarget && input.QueryInputs == nil {
 		settings.QueryInputs = nil
+	}
+	if !sameTarget {
+		for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
+			rq.detachUnusedAPIBases(id)
+		}
 	}
 	if (!sameTarget || settings.AuthType == "haier_iam") && s.sourceReferencedByScenes(rq.tenant, registration.ID) {
 		return false, issue(409, "DEPENDENCY_CONFLICT", "此接口已被分析单元引用。更换 Base URL 或改用浏览器用户授权时请新建连接", "/baseUrl")
@@ -239,6 +259,11 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 		// 上游已应答但状态码非 2xx 时带出状态码，便于区分是参数被拒（4xx）还是服务故障（5xx）。
 		if code, ok := apiconnection.ResponseStatusCode(err); ok {
 			check.Status, check.Message = "failed", "接口返回 HTTP "+strconv.Itoa(code)+"，请核对请求方式、接口路径、查询参数、请求体和鉴权配置"
+			if message := apiconnection.ResponseStatusMessage(err); message != "" {
+				check.Message += "。上游说明：" + message
+			}
+		} else if errors.Is(err, apiconnection.ErrTokenUnavailable) {
+			check.Status, check.Message = "failed", "令牌接口未返回可用令牌，请核对令牌请求内容、令牌字段或登录返回的 Cookie"
 		} else {
 			check.Status, check.Message = "failed", "无法连接接口，请核对接口地址与网络"
 		}
@@ -256,7 +281,9 @@ func (s *Server) apiQueryInputs(rq *request, source sourceRegistration) []string
 	if err != nil {
 		return nil
 	}
-	return source.API.SelectableQueryInputs(credentials.QueryParams)
+	paths := source.API.SelectableQueryInputs(credentials.QueryParams)
+	endpoint := source.API.ResultEndpoint()
+	return slices.DeleteFunc(paths, func(path string) bool { return !endpoint.BusinessInput(path) })
 }
 
 // apiQueryInputScope returns the writable positions and the fixed query for validation.
