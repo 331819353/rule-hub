@@ -250,7 +250,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   </div>
 }
 
-/** 对外接口文档：内容取自当前生效的 Release，version 变化时重新读取。 */
+/** 对外接口文档：内容取自当前生效的发行版，version 变化时重新读取。 */
 export function TopicAPIDocumentPanel({ path, csrf, version }: {
   path: string; csrf: string; version: number | null
 }) {
@@ -299,10 +299,10 @@ export function TopicAPIDocumentPanel({ path, csrf, version }: {
             <Button data-danger disabled={busy || result.loading} onClick={() => void updateShare('DELETE')}>撤销分享链接</Button>
           </div>
         </div>
-        <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前生效 Release 的接口文档。</p>
+        <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前生效发行版的接口文档。</p>
       </div>}
       {feedback && <p className="topic-api-feedback" role="status">{feedback}</p>}
-      {document && !available && <Empty>发布 Release 后，此处会自动生成接口文档。</Empty>}
+      {document && !available && <Empty>发布发行版后，此处会自动生成接口文档。</Empty>}
     </Card>
     {available && document && <DocumentContent document={document} />}
   </div>

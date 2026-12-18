@@ -243,7 +243,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
 // configuration draft using the DeerFlow agent via rule-configuration Skill+MCP
 // over full authorized datasets, reusing today's whole-preview cache unless refresh is requested.
-func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (any, int, error) {
+func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg engine.Config, input ruleAgentInput) (outcome any, _ int, failure error) {
 	started := time.Now()
 	datasets := sceneDatasets(cfg)
 	design := rulePreviewAnalysis(cfg, scene.Config)
@@ -285,6 +285,14 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		return withUnitCharts(result), 200, nil
 	}
 
+	// 沿用当日缓存的预览没有执行链路，到这里才开始记录。失败、取消与没有得到结论的编排同样留下记录。
+	run := chainRun{Kind: chainRunOrchestrate, Scene: scene.Code, Actor: rq.account.user, ActorName: rq.account.displayName, Started: started}
+	if kind == "scenes" {
+		defer func() {
+			run.Error = orchestrationFailure(outcome, failure)
+			s.saveChainRun(rq, run)
+		}()
+	}
 	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
 		return nil, 0, err
 	}
@@ -339,6 +347,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		}
 		job.add(scene.Code, cfg.Name, scope, name, sample)
 		samples = append(samples, sample)
+		run.SourceRows += len(sample.Rows)
 		status["status"], status["rows"] = "processed", len(sample.Rows)
 	}
 	if len(job.inputs) == 0 {
@@ -364,6 +373,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		p := asProblem(err)
 		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code}, 200, nil
 	}
+	run.Steps, run.OutputRows = reportRunStats(report)
 	return s.finishUnitPreview(rq, kind, scene, datasets, samples, statuses, job, report, originalScope, started, previewCache, input.Refresh)
 }
 

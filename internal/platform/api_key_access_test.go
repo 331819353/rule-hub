@@ -78,6 +78,72 @@ func TestKeySubjectAndHistoricalRelease(t *testing.T) {
 	}
 }
 
+// TestKeyAuthorizesSelectedReleases 凭据只能调用勾选的发行版：新发布不自动放行，未指定版本时落在已授权的发行版上。
+func TestKeyAuthorizesSelectedReleases(t *testing.T) {
+	scope, service, key := machineKeyFixture(t)
+	topic := scope.Resources["topics"]["topic"]
+	for n := 2; n <= 3; n++ {
+		service.Versions[n] = &version{Version: n, Config: service.Versions[1].Config}
+	}
+	current := 2
+	service.CurrentVersion = &current
+	grant := func(versions ...int) error {
+		binding, err := provisionKeyCaller(&request{}, scope, topic, keyTopicRequest{Code: topic.Code, Outputs: []serviceOutput{outputConclusions}, Versions: versions}, "agent")
+		if err == nil {
+			key.Bindings["topic"] = binding
+		}
+		return err
+	}
+	read := func(number int) int {
+		_, _, v, _, err := key.access(&request{}, scope, "topic", "conclusion-services", number)
+		if err != nil {
+			return 0
+		}
+		return v.Version
+	}
+	if err := grant(1); err != nil {
+		t.Fatal(err)
+	}
+	if data := scope.Callers[key.Bindings["topic"].CallerID].Data; len(data) != 1 {
+		t.Fatal("the release's datasets must be granted", data)
+	}
+	if read(0) != 1 || read(1) != 1 || read(2) != 0 || read(3) != 0 {
+		t.Fatal("only R1 may be called", read(0), read(1), read(2), read(3))
+	}
+	if err := grant(2, 1); err != nil || read(0) != 2 || read(1) != 1 || read(3) != 0 {
+		t.Fatal("the live release is the default when it is authorized", err)
+	}
+	// 新发行版生效后，没有勾选它的凭据停留在已授权的最新发行版；该版本下线后改用其余已授权的版本。
+	current = 3
+	if read(0) != 2 || read(3) != 0 {
+		t.Fatal("a new release must not be opened automatically")
+	}
+	service.Versions[2].Retired = true
+	if read(0) != 1 || read(2) != 0 {
+		t.Fatal("a retired release must not be used")
+	}
+	if options := topicReleaseOptions(scope, topic); len(options) != 2 || options[0]["version"] != 3 || options[0]["current"] != true {
+		t.Fatalf("%+v", options)
+	}
+	service.Disabled = true
+	if read(0) != 0 || read(1) != 0 || len(topicReleaseOptions(scope, topic)) != 0 {
+		t.Fatal("a stopped service must reject every release")
+	}
+	service.Disabled = false
+	for _, bad := range [][]int{{2}, {9}, {1, 1}} {
+		if grant(bad...) == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	binding := key.Bindings["topic"]
+	if !binding.sameReleases(nil) || !binding.sameReleases([]int{1, 2}) || binding.sameReleases([]int{1}) {
+		t.Fatal("release comparison")
+	}
+	if err := grant(); err != nil || read(0) != 3 {
+		t.Fatal("omitting versions keeps following the live release", err)
+	}
+}
+
 func TestLongLivedKeyAndVersionParam(t *testing.T) {
 	past := time.Now().Add(-24 * time.Hour)
 	longLived := apiKey{ExpiresAt: &past}

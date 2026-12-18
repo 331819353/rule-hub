@@ -344,9 +344,12 @@ X-CSRF-Token: <session-token>
 
 | 方法与路径 | 请求或结果 |
 | --- | --- |
+| `GET /catalog/chains` | 当前账号可见的算子链路，每个已发布单元一条：`{items:[{code,name,scope,version,unitVersion,currentVersion,state,publishedAt,flow}]}`。`flow` 为 `{datasets:[{id,name,input,source,steps}],names,rules?,note?}`，供绘制流程图 |
+| `GET /scenes/{code}/chains/{version}` | 一个链路版本的概要与 `flow` |
+| `GET /catalog/chain-runs` | 最近 200 条链路执行：`{items:[{id,scope,kind,sceneCode,sceneName,topicCode?,actor,actorName?,requestId,unitVersion?,chainVersion?,releaseVersion?,steps,sourceRows,outputRows,error?,durationMs,at}]}`。`kind` 为 `orchestrate`（单元编排）或 `service`（对外调用，每个单元一条，仅管理员）。只存统计与失败原因，不含业务数据、参数值与结论 |
 | `GET /scenes/{code}/chains` | `{items:[{version,unitVersion,steps?,changeNote,publishedAt,publishedBy}],chain,publishable?}`，`publishable` 说明最近一次编排能否单独发布 |
 | `POST /scenes/{code}/chains` | `{expectedChainVersion,changeNote?}`，首次为 0。把最近一次编排发布为单元最新版本的链路；预览不可用返回 `422 PREVIEW_REQUIRED`，步骤没有变化返回 `409 CHAIN_UNCHANGED` |
-| `GET /topics/{code}/releases` | `{items,currentVersion,canPublish,candidate}`。`items` 为各 Release 锁定的 `topicVersion`、`units:[{sectionCode,code,version,chainVersion?}]` 与 `outputTypes`；`candidate` 为下次发布将锁定的版本、`problems?`、`changed` 与 `digest` |
+| `GET /topics/{code}/releases` | `{items,currentVersion,canPublish,candidate}`。`items` 为各 Release 锁定的 `topicVersion`、`units:[{sectionCode,code,version,chainVersion?}]` `assets:[{kind,id,code?,name,version?,upstream?,composite?}]` 与 `outputTypes`；`assets` 为用到的数据集修订与算子版本，`kind` 为 `dataset` 或 `operator`，内置算子没有 `version`；`candidate` 为下次发布将锁定的版本、`problems?`、`changed` 与 `digest` |
 | `POST /topics/{code}/releases` | `{expectedCurrentVersion,digest,outputTypes,changeNote?}` 与 `Idempotency-Key`。链路待更新等问题返回 `422 RELEASE_BLOCKED`，待锁定内容已变化返回 `409 RELEASE_CHANGED` |
 | `POST /topics/{code}/releases/{version}/activate` | `{expectedCurrentVersion}`，切换对外生效的 Release |
 | `POST /topics/{code}/releases/deactivate` | `{expectedCurrentVersion}`，停止对外服务，历史保留 |
@@ -580,18 +583,18 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 ## 对外结论服务接口与 Agent 主题订阅
 
-对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「数据服务 → 服务授权」按已发布分析主题签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
+对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「数据服务 → 服务授权」按发行版签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
 
 ### 管理端凭据签发、密码重置与撤销
 
-- `POST /api/v1/admin/api-keys`：提交 `{ name, username?, topics }`（`username` 可选，满足 `[A-Za-z0-9._-]{3,64}`，留空时自动生成如 `ak_<random>`；`outputTypes` 仅接受 `["conclusions"]`，省略时默认 `["conclusions"]`）。返回 `{ keyId, name, username, password, prefix, topics, bindings, createdAt, expiresAt: null, tokenEndpoint: "/api/v1/auth/token" }`，密码仅展示一次、库内仅存加盐强哈希。
+- `POST /api/v1/admin/api-keys`：提交 `{ name, username?, topics }`（`username` 可选，满足 `[A-Za-z0-9._-]{3,64}`，留空时自动生成如 `ak_<random>`；`outputTypes` 仅接受 `["conclusions"]`，省略时默认 `["conclusions"]`；`versions` 为授权的发行版号数组，调用未授权的发行版返回 403，未指定版本时使用生效中的发行版，它未授权时使用已授权中最新的一个；创建时省略 `versions` 表示跟随生效中的发行版，编辑时省略表示保留原有授权）。返回 `{ keyId, name, username, password, prefix, topics, bindings, createdAt, expiresAt: null, tokenEndpoint: "/api/v1/auth/token" }`，密码仅展示一次、库内仅存加盐强哈希。
 
 ```json
 {
   "name": "库存结论助手",
   "username": "inventory_agent",
   "topics": [
-    {"code": "inventory", "scope": "tenant_local_a", "outputTypes": ["conclusions"], "callerId": "caller_example"}
+    {"code": "inventory", "scope": "tenant_local_a", "outputTypes": ["conclusions"], "versions": [1, 2]}
   ]
 }
 ```

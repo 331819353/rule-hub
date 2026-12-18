@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -466,6 +467,16 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	}
 	if kind == "scenes" && action == "chains" && len(parts) == 3 {
 		return s.operatorChains(rq, o)
+	}
+	if kind == "scenes" && action == "chains" && len(parts) == 4 && method == http.MethodGet {
+		number, _ := strconv.Atoi(parts[3])
+		chain := o.Chains[number]
+		if chain == nil {
+			return nil, 0, missing()
+		}
+		out := chain.chainView()
+		out["flow"] = s.chainFlow(rq, o, chain)
+		return out, 200, nil
 	}
 	if kind == "topics" && action == "legacy-outputs" && len(parts) == 3 && method == http.MethodGet {
 		return s.topicLegacyOutputs(rq, o)

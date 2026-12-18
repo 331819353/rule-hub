@@ -22,7 +22,7 @@ test('算子节点拆分保留右侧链和字面量',()=>{
 })
 
 /** 按实际菜单遍历每页。宽屏和手机屏幕均不能发生文档级横向溢出。 */
-test('六组导航与二十页路由',async({page,baseURL})=>{
+test('六组导航与十八页路由',async({page,baseURL})=>{
   test.setTimeout(150000)
   await signIn(page,baseURL)
   const errors:string[]=[]
@@ -36,7 +36,7 @@ test('六组导航与二十页路由',async({page,baseURL})=>{
     if (await group.getAttribute('aria-expanded') === 'false') await group.click()
   }
   const paths=await nav.locator('a').evaluateAll(links=>links.map(l=>l.getAttribute('href')!))
-  expect(new Set(paths).size).toBe(20)
+  expect(new Set(paths).size).toBe(18)
   for(const path of paths) {
     await page.setViewportSize({width:1300,height:840})
     await page.goto(path)
@@ -51,12 +51,30 @@ test('六组导航与二十页路由',async({page,baseURL})=>{
     if (path==='/operators') await expect(page.locator('main')).toContainText('.filter("field","華東")')
   }
   expect(errors).toEqual([])
-  // 数据服务只保留三个入口，旧的数据目录地址转到 Release 管理，契约在 Release 详情中查看。
-  await expect(page.getByRole('region',{name:'数据服务'}).getByRole('link')).toHaveText(['Release 管理','服务授权','统一参数'])
+  // 数据服务只保留三个入口，旧的数据目录地址转到发行管理，契约在发行版详情中查看。
+  await expect(page.getByRole('region',{name:'数据服务'}).getByRole('link')).toHaveText(['发行管理','服务授权','统一参数'])
+  // 数据加工只保留链路清单与执行记录，移除页面的旧地址转到链路清单。
+  await expect(page.getByRole('region',{name:'数据加工'}).getByRole('link')).toHaveText(['链路清单','执行记录'])
+  for(const path of ['/flows','/designer','/debug']){
+    await page.goto(path)
+    await expect(page).toHaveURL(/\/chains$/)
+  }
+  await page.getByRole('searchbox',{name:'筛选链路'}).fill('rulehub_v3_cross')
+  await expect(page.getByRole('region',{name:'链路清单'}).locator('tbody tr')).toHaveCount(1)
+  await page.getByRole('button',{name:'查看链路'}).click()
+  await expect(page.getByRole('dialog').locator('.chain-node')).not.toHaveCount(0)
   await page.goto('/service-catalog')
   await expect(page).toHaveURL(/\/service-versions$/)
+  // 列表页可直接新建发行版：先选主题，再核对将锁定的版本；只打开不发布。
+  await page.getByRole('button',{name:'新建发行版'}).click()
+  const release=page.getByRole('dialog',{name:'新建发行版'})
+  await expect(release.getByRole('button',{name:'确认发布'})).toBeDisabled()
+  const topic=release.getByRole('combobox',{name:'分析主题'})
+  await topic.selectOption(await topic.locator('option').filter({hasText:'rulehub_v3_cross'}).getAttribute('value'))
+  await expect(release.getByRole('region',{name:'锁定的版本'})).toContainText('分析主题')
+  await release.getByRole('button',{name:'取消'}).click()
   await page.getByRole('searchbox',{name:'搜索主题'}).fill('rulehub_v3_cross')
-  await page.getByRole('button',{name:'查看 Release'}).click()
+  await page.getByRole('button',{name:'查看发行版'}).click()
   await expect(page.locator('main')).toContainText('POST')
 })
 
@@ -225,7 +243,7 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     const parameter=await page.request.post(api+'/parameter-assets',{headers,data:{code:code+'_take',name:'页面试算项数',type:'integer'}})
     expect(parameter.ok()).toBe(true)
     parameterId=(await parameter.json()).data.parameterId
-    await page.goto('/designer')
+    await page.goto('/operator-tests')
     await page.getByRole('combobox',{name:'选择数据集'}).selectOption(keys[1])
     await page.getByRole('button',{name:'重设输入'}).click()
     const pickerHeading=page.getByText('引用参数与 API 入参',{exact:true})
@@ -278,21 +296,16 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     if(process.env.RULEHUB_UI_REVIEW){
       await nodes.first().evaluate(el=>el.scrollIntoView({block:'center'}))
       await page.evaluate(()=>document.fonts.ready)
-      await page.screenshot({path:process.env.RULEHUB_UI_REVIEW+'/designer.png',animations:'disabled'})
+      await page.screenshot({path:process.env.RULEHUB_UI_REVIEW+'/operator-tests.png',animations:'disabled'})
     }
     await page.getByRole('button',{name:'执行至此'}).click()
     await expect(page.getByRole('region',{name:'试算输出'})).toContainText('180.00')
-    const publish=page.getByRole('button',{name:'发布为数据集'})
-    await page.getByRole('textbox',{name:'流程名称'}).fill('页面验收汇总')
-    await page.getByRole('textbox',{name:'输出数据集编码'}).fill(code+'_flow')
-    await expect(publish).toBeDisabled()
+    // 算子测试只核对结果，不能保存流程或发布为数据集。
+    await expect(page.getByRole('button',{name:/发布为数据集|保存草稿/})).toHaveCount(0)
     await page.getByRole('button',{name:'完整试算'}).click()
-    await expect(publish).toBeEnabled()
     await expect(page.getByRole('region',{name:'试算输出'})).toContainText('190.00')
     await page.setViewportSize({width:390,height:844})
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true)
-    await page.getByRole('textbox',{name:'单位'}).fill('元')
-    await expect(publish).toBeDisabled()
     await page.setViewportSize({width:1280,height:850})
     // 从清单拖入再调整节点顺序，验证文本和节点保持同步。
     const search=page.getByRole('searchbox',{name:'查找算子'})

@@ -5,6 +5,8 @@ import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath,
 import { APIKeys } from './APIKeys'
 import type { PreviewSettings } from './Preview'
 import { ReleaseCenter } from './Releases'
+import { ChainCatalog } from './ChainCatalog'
+import { ExecutionRecords } from './ExecutionRecords'
 import { ResourceEditor, ResourceList, resourceHref, sceneTabAlias } from './Resources'
 import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
@@ -38,7 +40,7 @@ function decode(segment: string) {
 function editorLocation(url: URL) {
   const path = url.pathname
   // 数据集和流程编辑器通过查询参数选择对象，同页切换也需要确认未保存改动。
-  if (/\/(datasets|designer|debug|operator-tests|custom-operators|compositions)$/.test(path)) return path+url.search
+  if (/\/(datasets|operator-tests|custom-operators|compositions)$/.test(path)) return path+url.search
   return path
 }
 
@@ -205,8 +207,11 @@ function App() {
     } else if (currentKey === 'result-tables') {
       navigate((pathScope ? recordPath(pathScope) : '') + '/sources', { replace: true, force: true })
     } else if (currentKey === 'service-catalog') {
-      // 数据目录已并入 Release 管理，旧链接与书签转到新页面。
+      // 数据目录已并入发行管理，旧链接与书签转到新页面。
       navigate('/service-versions', { replace: true, force: true })
+    } else if (['flows', 'designer', 'debug'].includes(currentKey)) {
+      // 加工流程、可视化编排与执行调试已移除，链路统一在分析单元中编排。
+      navigate('/chains', { replace: true, force: true })
     }
   }, [session, segments.length, currentKey, pathScope, navigate])
 
@@ -278,22 +283,15 @@ function App() {
   const management = managementModules.filter(module => canNavigate(module, capabilities))
   const managementKey = platformHome ? management[0]?.key : currentKey
 
-  /** 将刚保存的新流程固定到可重开的地址。离开后到达的响应不得改写其他页面的地址。 */
-  function locateSavedFlow(code: string) {
-    if (href !== currentHref.current || route.searchParams.has('code') || route.searchParams.has('run')) return
-    const next = route.pathname + '?code=' + encodeURIComponent(code)
-    window.history.replaceState(null, '', withBase(next))
-    currentHref.current = next
-    setHref(next)
-  }
-
   function renderWorkspace() {
     const common = { base, root, csrf: session!.csrfToken, capabilities, link, navigate }
     const page = navModules.find(m => m.key === currentModule)
     const center = {...common, query:route.searchParams, setDirty}
     if (page && !canNavigate(page,capabilities)) return <Card><Empty kind="denied">当前账号没有此页面的访问权限。</Empty></Card>
     if (currentKey === 'datasets') return <DatasetCatalog {...center} key={href}/>
-    if (page?.area === '算子中心' || page?.area === '数据加工') return <Studio {...center} page={currentKey} title={page.label} key={studioVisit} locateSavedFlow={locateSavedFlow}/>
+    if (currentKey === 'chains') return <ChainCatalog {...center} title={page!.label} key={currentKey}/>
+    if (currentKey === 'runs') return <ExecutionRecords {...center} title={page!.label} key={currentKey}/>
+    if (page?.area === '算子中心') return <Studio {...center} page={currentKey} title={page.label} key={studioVisit}/>
     if (currentKey === 'service-versions') return <ReleaseCenter {...center} key={currentKey}/>
     // 数据源管理与数据集目录各自独立，经侧栏进入，页内不再放互相跳转的标签页。
     if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} httpApiEnabled={session!.httpApiEnabled === true} haierIAMConfigured={session!.haierIAMConfigured === true}
@@ -448,7 +446,7 @@ function VersionIndex({ link }: { link: (href: string, label: string) => ReactNo
   })
   const filtered = Boolean(search.trim() || kindFilter !== 'all' || statusFilter !== 'all')
   return <>
-    <PageHead title="版本记录" help="统一检索分析单元与分析主题的发布历史及当前生效状态。对外提供的版本见「数据服务 → Release 管理」。" />
+    <PageHead title="版本记录" help="统一检索分析单元与分析主题的发布历史及当前生效状态。对外提供的版本见「数据服务 → 发行管理」。" />
     <Card icon={History} className="versions-index" title="发布历史" actions={<>
       <SearchInput label="筛选版本" value={search} placeholder="按名称、编码或变更说明筛选" onChange={event => setSearch(event.target.value)} />
       {<Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>

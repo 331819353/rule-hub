@@ -906,7 +906,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
         <Guidance tone="warning">设计思路中没有已整理、可计算的指标，发布后只展示授权记录数。需要计算指标时，请返回规则配置生成润色。</Guidance>}
       {validation?.preview?.ready && <PreviewReleaseSummary value={validation.preview} />}
       {isTopic && validation?.units && <section className="fields"><h3>使用的最新版本</h3>
-        <p className="muted">主题发布后仍跟随单元与链路的最新版本，只在平台内使用；对外提供服务请到「数据服务 → Release 管理」发布。</p>
+        <p className="muted">主题发布后仍跟随单元与链路的最新版本，只在平台内使用；对外提供服务请到「数据服务 → 发行管理」发布。</p>
         <ul className="rule-flow-notes">{arrayValue<JsonObject>(saved.config?.sections).map(section => {
           const chain = validation.units?.[textValue(section.sectionCode)]
           return <li key={textValue(section.sectionCode)}>{textValue(section.title)} <ChainBadges chain={chain} latest={chain?.unitVersion} /></li>

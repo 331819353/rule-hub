@@ -136,7 +136,7 @@
 @container (max-width: 28rem) {
   .rule-flow-step { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
-.rule-flow-notes { display: grid; gap: 4px; margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+.rule-flow-notes { display: grid; gap: var(--space-2); margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
 /* Independent recompute: the SQL behind a recomputed figure. */
 .recompute-sql {
   margin: 4px 0 0;
@@ -549,6 +549,15 @@
 .chain-dialog > section { display: grid; gap: var(--space-3); min-width: 0; }
 .chain-dialog > section + section { margin-block-start: var(--space-6); }
 .chain-dialog h3 { font-size: 15px; }
+.chain-facts { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-4) var(--space-6); margin-block-end: var(--space-4); }
+.chain-facts > dl { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); margin: 0; }
+.chain-facts dt { color: var(--muted); font-size: 12px; }
+.chain-facts dd { margin: 0; color: var(--heading); overflow-wrap: anywhere; }
+.chain-outline { display: grid; gap: var(--space-2); min-inline-size: 18rem; max-inline-size: 40rem; white-space: normal; }
+.chain-outline > ol { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 2px; margin: 0; padding: 0; list-style: none; }
+.chain-outline li { display: inline-flex; align-items: center; gap: 2px; color: var(--muted); }
+.chain-outline li > span { padding: 2px 8px; border-radius: var(--radius-control); background: var(--accent-soft); color: var(--accent-ink); font-size: 13px; overflow-wrap: anywhere; }
+.chain-outline li[data-source] > span { background: var(--surface-subtle); color: var(--heading); }
 .chain-rules { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .chain-rules > li { display: flex; align-items: baseline; gap: var(--space-2); overflow-wrap: anywhere; }
 .chain-rules small { display: block; color: var(--muted); }

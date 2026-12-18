@@ -122,6 +122,30 @@ CREATE TABLE IF NOT EXISTS rulehub_call_logs (
 CREATE INDEX IF NOT EXISTS rulehub_call_logs_tenant_time
     ON rulehub_call_logs (tenant_id, called_at DESC, request_id);
 
+-- 链路执行记录：单元编排与对外调用，只存统计，不存业务数据与参数值。
+CREATE TABLE IF NOT EXISTS rulehub_chain_runs (
+    run_id text PRIMARY KEY,
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('orchestrate', 'service')),
+    scene_code text NOT NULL,
+    topic_code text,
+    actor text NOT NULL,
+    actor_name text,
+    request_id text NOT NULL,
+    unit_version integer,
+    chain_version integer,
+    release_version integer,
+    steps integer NOT NULL,
+    source_rows integer NOT NULL,
+    output_rows integer NOT NULL,
+    error text,
+    duration_ms bigint NOT NULL,
+    started_at timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS rulehub_chain_runs_tenant_time
+    ON rulehub_chain_runs (tenant_id, started_at DESC, run_id);
+
 CREATE TABLE IF NOT EXISTS rulehub_local_settings (
     name text PRIMARY KEY,
     value bytea NOT NULL

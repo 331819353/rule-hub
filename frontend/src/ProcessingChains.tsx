@@ -4,6 +4,14 @@ import { textValue } from './api'
 import { Button, DialogHeading, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
+/** 流程图使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
+type FlowStep = Omit<ProcessedStep, 'inputRows' | 'outputRows'> & { inputRows?: number; outputRows?: number; title?: string; summary?: string }
+/** 流程图使用的一组步骤及其结果，编排结果与已发布的链路共用。 */
+type FlowDataset = Pick<ProcessedDataset, 'id' | 'name' | 'input' | 'source' | 'sourceName' | 'supersededBy' | 'joinedNames' | 'columns'> &
+  { rowCount?: number; output?: string; steps: FlowStep[] }
+/** 一个链路版本的流程，由服务端从已发布的步骤还原。 */
+export type ChainFlow = { datasets: FlowDataset[]; names: Record<string, string>; rules?: { ruleRef: string; title: string }[]; note?: string }
+
 /** 流程图中的一个节点：数据源、一步加工或输出数据集。 */
 type ChainNode = {
   id: string
@@ -71,7 +79,8 @@ function plainExpression(expression: string, label: (field: string) => string): 
  * 把一步加工写成一个或两个节点的标题与说明。分组汇总拆成「按…分组」和「…加总」两个节点，
  * 让业务用户看到先分组、再汇总的顺序；其余步骤各为一个节点。
  */
-function describeNodes(step: ProcessedStep, label: (field: string) => string, datasetName: (id: string) => string): { title: string; detail?: string }[] {
+function describeNodes(step: FlowStep, label: (field: string) => string, datasetName: (id: string) => string): { title: string; detail?: string }[] {
+  if (step.title) return [{ title: step.title, detail: step.summary || undefined }]
   const d = step.detail ?? {}
   const sorted = (value: unknown) => records(value).map(item => label(textValue(item.field)) + (item.direction === 'desc' ? ' 从大到小' : ' 从小到大')).join('，')
   switch (step.op) {
@@ -117,12 +126,12 @@ function describeNodes(step: ProcessedStep, label: (field: string) => string, da
 }
 
 /** 步骤标注的规则编号；一步可同时实现多条规则（如「L1、L2」）。 */
-function stepRefs(step: ProcessedStep): string[] {
+function stepRefs(step: FlowStep): string[] {
   return step.ruleRef?.match(/[A-Za-z]+\d+/g) ?? []
 }
 
 /** 被其他加工结果直接使用（作为输入或关联对象）的结果集编号：它们是中间步骤，不是最终输出。 */
-function consumedIds(items: ProcessedDataset[]): Set<string> {
+function consumedIds(items: FlowDataset[]): Set<string> {
   return new Set(items.flatMap(item => [item.input, ...item.steps.filter(step => step.op === 'join').map(step => textValue(step.detail?.with))]
     .filter(id => id !== item.id)))
 }
@@ -131,7 +140,7 @@ function consumedIds(items: ProcessedDataset[]): Set<string> {
  * 画出指定加工结果的完整来路：从原始数据开始，经过它引用的其他加工结果，直到输出。
  * 每条数据占一列，自上而下为加工顺序；关联的数据在自己的列中加工后汇入。
  */
-function buildGraph(targets: ProcessedDataset[], all: Map<string, ProcessedDataset>, datasetName: (id: string) => string): ChainGraph {
+function buildGraph(targets: FlowDataset[], all: Map<string, FlowDataset>, datasetName: (id: string) => string): ChainGraph {
   const nodes = new Map<string, ChainNode>()
   const edges: ChainEdge[] = []
   const tails = new Map<string, ChainNode>()
@@ -170,7 +179,7 @@ function buildGraph(targets: ProcessedDataset[], all: Map<string, ProcessedDatas
         parts.forEach((part, index) => {
           current = add({
             id: `${id}:${step.index}:${index}`, kind: 'step', ...part, refs: stepRefs(step), note: step.note,
-            rows: index < parts.length - 1 ? undefined : step.inputRows === step.outputRows ? step.outputRows + ' 行' : `${step.inputRows} → ${step.outputRows} 行`,
+            rows: index < parts.length - 1 || step.outputRows === undefined ? undefined : step.inputRows === step.outputRows ? step.outputRows + ' 行' : `${step.inputRows} → ${step.outputRows} 行`,
           }, index ? [current] : parents)
         })
       }
@@ -185,7 +194,7 @@ function buildGraph(targets: ProcessedDataset[], all: Map<string, ProcessedDatas
   // 先画完全部加工步骤再接输出节点，避免输出占住后续加工要沿用的列。
   const ends = (finals.length ? finals : targets).map(dataset => [dataset, tail(dataset.id)] as const)
   for (const [dataset, end] of ends) {
-    add({ id: 'output:' + dataset.id, kind: 'output', title: dataset.name || '输出数据集', detail: '输出数据集', rows: dataset.rowCount + ' 行', refs: [] }, [end])
+    add({ id: 'output:' + dataset.id, kind: 'output', title: dataset.name || '输出数据集', detail: dataset.output || '输出数据集', rows: dataset.rowCount === undefined ? undefined : dataset.rowCount + ' 行', refs: [] }, [end])
   }
   // 同一数据分出的支线排在主列左侧，关联进来的数据在右侧：两类横线各走一边，不会互相穿过而被误读为相连。
   const order: number[] = []
@@ -202,7 +211,7 @@ function buildGraph(targets: ProcessedDataset[], all: Map<string, ProcessedDatas
  * 只为关联而加工的数据集没有自己的输出，随使用它的链路一起画出，并列在组名中。
  * 已被替换的加工结果不参与结论，不展示。未进入链路的规则另附原因。
  */
-function datasetChains(items: ProcessedDataset[], verification: ProcessingVerification | undefined, names: Map<string, string>) {
+function datasetChains(items: FlowDataset[], verification: Pick<ProcessingVerification, 'rules'> | undefined, names: Map<string, string>) {
   const all = new Map(items.map(item => [item.id, item]))
   const named = new Map(names)
   for (const item of items) {
@@ -215,7 +224,7 @@ function datasetChains(items: ProcessedDataset[], verification: ProcessingVerifi
   const finals = used.filter(item => !consumed.has(item.id))
   const rules = verification?.rules ?? []
   const titles = new Map(rules.map(rule => [rule.ruleRef, rule.title]))
-  const groups = new Map<string, ProcessedDataset[]>()
+  const groups = new Map<string, FlowDataset[]>()
   for (const item of finals.length ? finals : used) groups.set(item.source, [...groups.get(item.source) ?? [], item])
   const chains = [...groups].map(([id, targets]): DatasetChain => {
     const graph = buildGraph(targets, all, key => named.get(key) ?? key)
@@ -289,6 +298,47 @@ function ChainDiagram({ graph, label }: { graph: ChainGraph; label: string }) {
   </div>
 }
 
+/** 按数据集分段画出流程图，图下列出各编号对应的规则。 */
+function ChainSections({ chains }: { chains: DatasetChain[] }) {
+  return <>
+    {chains.map(chain => <section key={chain.id} aria-label={chain.name}>
+      <h3>{chain.name}</h3>
+      <ChainDiagram graph={chain.graph} label={chain.name + '的加工流程图'} />
+      {chain.rules.length > 0 && <ul className="chain-rules">{chain.rules.map(rule =>
+        <li key={rule.ref}><span className="chain-ref">{rule.ref}</span>{rule.title}</li>)}</ul>}
+    </section>)}
+  </>
+}
+
+/** 已发布链路的完整流程图；没有可展示的步骤时说明原因。 */
+export function ChainFlowDiagram({ flow }: { flow: ChainFlow }) {
+  const { chains } = datasetChains(flow.datasets, flow.rules && { rules: flow.rules.map(rule => ({ ...rule, level: '', datasets: [] })) }, new Map(Object.entries(flow.names)))
+  return <>{flow.note && <p className="muted">{flow.note}</p>}<ChainSections chains={chains} /></>
+}
+
+/** 链路的文字概览：每个最终输出一条，先列出用到的全部数据集，再依次列出主线上的步骤名称。 */
+export function chainOutline(flow: ChainFlow): { sources: string[]; steps: string[] }[] {
+  const consumed = consumedIds(flow.datasets)
+  const byId = new Map(flow.datasets.map(item => [item.id, item]))
+  const name = (id: string) => flow.names[id] || byId.get(id)?.name || id
+  /** 输入或关联对象本身是加工结果时，继续追到原始数据集。visited 避免异常数据造成循环。 */
+  const trace = (id: string, visited: Set<string>): { sources: string[]; steps: string[] } => {
+    const item = byId.get(id)
+    if (!item || visited.has(id)) return { sources: [name(id)], steps: [] }
+    visited.add(id)
+    const input = trace(item.input, visited)
+    const labels = new Map(item.columns.map(column => [column.field, column.label || column.field]))
+    return {
+      sources: [...input.sources, ...item.steps.flatMap(step => step.op === 'join' ? trace(textValue(step.detail?.with), visited).sources : [])],
+      steps: [...input.steps, ...item.steps.flatMap(step => describeNodes(step, field => labels.get(field) ?? field, name).map(part => part.title))],
+    }
+  }
+  return flow.datasets.filter(item => !consumed.has(item.id)).map(item => {
+    const line = trace(item.id, new Set())
+    return { ...line, sources: [...new Set(line.sources)] }
+  })
+}
+
 /**
  * 「算子链路」对话框：按数据集分组展示本次加工的完整链路，图下列出各编号对应的规则。
  * 数据来自本次结论记录的实际加工步骤，不是规则原文的推测。
@@ -303,12 +353,7 @@ function ChainDialog({ items, verification, datasetNames, onClose }: ChainProps 
   const { chains, skipped } = datasetChains(items, verification, datasetNames)
   return <dialog className="dialog chain-dialog" ref={dialog} aria-labelledby={titleId} onClose={onClose}>
     <DialogHeading id={titleId} icon={Workflow}>算子链路</DialogHeading>
-    {chains.map(chain => <section key={chain.id} aria-label={chain.name}>
-      <h3>{chain.name}</h3>
-      <ChainDiagram graph={chain.graph} label={chain.name + '的加工流程图'} />
-      {chain.rules.length > 0 && <ul className="chain-rules">{chain.rules.map(rule =>
-        <li key={rule.ref}><span className="chain-ref">{rule.ref}</span>{rule.title}</li>)}</ul>}
-    </section>)}
+    <ChainSections chains={chains} />
     {skipped.length > 0 && <section aria-label="未进入链路的规则">
       <h3>未进入链路的规则</h3>
       <ul className="chain-rules">{skipped.map(rule =>

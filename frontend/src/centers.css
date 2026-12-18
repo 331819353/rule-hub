@@ -14,6 +14,7 @@
   background: var(--surface); border-radius: var(--radius-group); font: inherit; overflow-wrap: anywhere;
 }
 .hub-tile p { margin: 0; }
+.hub-query-help > summary ~ * { margin-block-start: var(--space-3); }
 .hub-tile > span, .hub-tile small { color: var(--muted); }
 .hub-tile > .button, .hub-tile > .hub-code { margin-top: auto; }
 .hub-tile > .hub-code + .button { margin-top: 2px; }
@@ -87,7 +88,7 @@ td .hub-code { min-width: 180px; max-width: 410px; }
 .hub-tile, .hub-chain button {
   transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background-color var(--motion-fast), scale var(--motion-fast);
 }
-.operator-grid .hub-tile { gap: 10px; }
+.operator-grid .hub-tile { gap: 12px; }
 @supports (grid-template-rows: subgrid) {
   .operator-grid > .hub-tile { display: grid; grid-template-rows: subgrid; grid-row: span 5; align-items: start; }
   .operator-grid.hub-library > .hub-tile { grid-row: span 6; }

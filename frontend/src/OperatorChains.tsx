@@ -6,7 +6,7 @@ import { Badge, Button, DialogHeading, Empty, ErrorNotice, Guidance, Loading, Su
 type ChainVersion = { version: number; unitVersion: number; steps?: number; changeNote?: string; publishedAt: string; publishedBy?: string; publishedByName?: string }
 type ChainList = { items: ChainVersion[]; chain: ChainState; publishable?: { ready: boolean; reason?: string; generatedAt?: string } }
 
-/** 单元与链路版本的组合，以及链路是否跟上单元最新版本。主题页、Release 页与单元页共用。 */
+/** 单元与链路版本的组合，以及链路是否跟上单元最新版本。主题页、发行版页与单元页共用。 */
 export function ChainBadges({ chain, latest }: { chain?: ChainState; latest?: number | null }) {
   if (!chain || !latest) return null
   return <>
@@ -64,7 +64,7 @@ export function OperatorChains({ path, csrf, canPublish, revision, onPublished }
       {open && <div className="fields">
         {result.loading && !data && <Loading />}
         <ErrorNotice error={result.error} retry={result.reload} />
-        {data?.chain.state === 'stale' && <Guidance tone="warning">最新单元版本还没有对应的链路，主题会继续使用单元 v{data.chain.unitVersion} 与链路 v{data.chain.version}，且不能发布 Release。请重新编排后在此发布链路。</Guidance>}
+        {data?.chain.state === 'stale' && <Guidance tone="warning">最新单元版本还没有对应的链路，主题会继续使用单元 v{data.chain.unitVersion} 与链路 v{data.chain.version}，且不能发布发行版。请重新编排后在此发布链路。</Guidance>}
         {data?.chain.state === 'missing' && <Guidance tone="warning">该单元还没有可用的算子链路，引用它的主题暂不能计算。请先编排，再在此发布链路。</Guidance>}
         {data?.chain.state === 'none' && <Guidance>该单元没有规则或需要计算的指标，不需要算子链路。</Guidance>}
         {canPublish && data?.publishable && data.chain.state !== 'none' && (data.publishable.ready ? <>

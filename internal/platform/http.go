@@ -605,6 +605,15 @@ func (s *Server) tenantRequest(rq *request, parts []string) (any, int, error) {
 		return s.resources(rq, parts)
 	case "callers":
 		return s.callers(rq, parts)
+	case "chains":
+		if len(parts) != 1 || rq.r.Method != http.MethodGet {
+			return nil, 0, missing()
+		}
+		return s.chainCatalog(rq), 200, nil
+	case "chain-runs":
+		if len(parts) == 1 && rq.r.Method == http.MethodGet {
+			return s.chainRuns(rq)
+		}
 	case "versions":
 		if len(parts) == 1 {
 			return s.allVersions(rq)

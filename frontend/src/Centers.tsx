@@ -1,6 +1,6 @@
 import { useIndicator } from './Motion'
 import { type MouseEvent, type ReactNode, useRef, useState } from 'react'
-import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, GitBranch, Library, Boxes, Box, FlaskConical, History, ListTree, Waypoints, Bug, ListChecks, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
+import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, GitBranch, Library, Boxes, Box, FlaskConical, History, Waypoints, ListChecks, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
 import { permitted, withBase } from './api'
 
 export type CenterProps = {
@@ -18,9 +18,8 @@ const areas: [string, typeof Database, [string, string, ...string[]][]][] = [
     ['topics', '分析主题', 'topic.read'], ['versions', '版本管理', 'scene.read', 'topic.read', 'conclusionService.read']]],
   ['算子中心', Blocks, [['operators', '内置算子', 'scene.read'], ['custom-operators', '自订算子', 'scene.read'],
     ['compositions', '组合算子', 'scene.read'], ['operator-tests', '算子测试', 'scene.read'], ['operator-versions', '版本管理', 'scene.read']]],
-  ['数据加工', Workflow, [['flows', '加工流程', 'scene.read'], ['designer', '可视化编排', 'scene.read'],
-    ['debug', '执行调试', 'scene.read'], ['runs', '执行记录', 'scene.read']]],
-  ['数据服务', Network, [['service-versions', 'Release 管理', 'topic.read'], ['api-keys', '服务授权', 'apiKey.manage'],
+  ['数据加工', Workflow, [['chains', '链路清单', 'scene.read'], ['runs', '执行记录', 'scene.read']]],
+  ['数据服务', Network, [['service-versions', '发行管理', 'topic.read'], ['api-keys', '服务授权', 'apiKey.manage'],
     ['parameter-assets', '统一参数', 'parameter.manage', 'source.read', 'topic.read']]],
   ['系统管理', Settings2, [['members', '成员', 'user.read'], ['logs', '日志', 'audit.read', 'callLog.read']]],
 ]
@@ -30,8 +29,8 @@ export const navModules = areas.flatMap(([area, , pages]) => pages.map(([key, la
 const symbols: Record<string, LucideIcon> = {
   sources: DatabaseZap, datasets: Table2, scenes: Layers3,
   topics: BookOpen, versions: GitBranch, operators: Library, 'custom-operators': Box,
-  compositions: Boxes, 'operator-tests': FlaskConical, 'operator-versions': History, flows: ListTree,
-  designer: Waypoints, debug: Bug, runs: ListChecks,
+  compositions: Boxes, 'operator-tests': FlaskConical, 'operator-versions': History, chains: Waypoints,
+  runs: ListChecks,
   'parameter-assets': Braces, 'service-versions': GitCompare, 'api-keys': KeyRound, members: Users, logs: ScrollText,
 }
 

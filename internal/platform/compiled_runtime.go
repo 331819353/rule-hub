@@ -665,6 +665,11 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 		return s.replayUnit(rq, v, in, unit)
 	}
 	result, err := s.runCompiled(rq, in)
+	// 旧版计算包按指标计算，没有逐步加工的链路，步骤数留空。
+	unit.run.OutputRows = len(result.rows)
+	if result.stats != nil {
+		unit.run.SourceRows = result.stats.SourceRows
+	}
 	if err != nil {
 		return unit, nil, err
 	}

@@ -42,6 +42,8 @@ type topicUnitConclusion struct {
 	material *unitAnalysisJob
 	// table 是算子链的指标表报告；结论改由智能体撰写后，规则提示与证据仍以它为准。
 	table *topicConclusionReport
+	// run 是链路执行的规模，中途失败时保留已读取的部分，仅供执行记录使用。
+	run chainRunStats
 }
 
 type topicSynthesisStyleRule struct {

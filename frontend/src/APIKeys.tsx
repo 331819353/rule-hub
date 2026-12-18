@@ -3,11 +3,16 @@ import { useId, useMemo, useRef, useState } from 'react'
 import { admin, collect, formatTime, withBase, type Collection, type Resource } from './api'
 import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
 
+import { outputTypeNames } from './outputTypes'
 import { ManagementMetrics } from './ManagementMetrics'
 import { ComparisonChart } from './Visualization'
 
 type Output = 'conclusions'
-type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>> }
+/** 可供授权的发行版，从新到旧。 */
+type TopicRelease = { version: number; topicVersion: number; current: boolean; publishedAt: string; outputTypes: string[] }
+type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>>; releases?: TopicRelease[] }
+/** 一个主题的授权选择。versions 为 undefined 表示旧授权跟随当前发行版，保存时保持不变。 */
+type Grant = { code: string; scope: string; name: string; versions?: number[] }
 
 function formatServiceOutputs(services: Record<string, object>) {
   const labels = Object.keys(services).map(value => value === 'conclusions' ? '结论'
@@ -24,7 +29,7 @@ type APIKey = {
   tokenEndpoint?: string
   topics: Record<string, string>
   createdAt: string
-  bindings?: Record<string, { callerId?: string; services: Record<string, object> }>
+  bindings?: Record<string, { callerId?: string; services: Record<string, { versions?: number[] }> }>
   revokedAt?: string
 }
 
@@ -49,6 +54,51 @@ type KeyCall = {
   errorCode?: string
   durationMs: number
   calledAt: string
+}
+
+/** 凭据在一个主题上授权的发行版；旧授权没有版本列表。 */
+function grantedVersions(key: APIKey, code: string) {
+  return key.bindings?.[code]?.services.conclusions?.versions
+}
+
+/** 提交给接口的主题授权。旧授权未改动时不带版本，由服务端保留。 */
+function grantBody(grants: Grant[]) {
+  return grants.map(grant => ({ code: grant.code, scope: grant.scope, outputTypes: ['conclusions'], ...(grant.versions ? { versions: grant.versions } : {}) }))
+}
+
+/**
+ * 按主题分组勾选发行版，可为同一主题授权多个。同一凭据中主题编码须唯一，因此不同空间的同名编码只能选一个。
+ * 原授权中已不可选的发行版仍然列出，避免保存时被悄悄移除。
+ */
+function ReleasePicker({ topics, grants, disabled, onChange }: { topics: Topic[]; grants: Grant[]; disabled: boolean; onChange: (grants: Grant[]) => void }) {
+  const listed = [...topics, ...grants.filter(grant => !topics.some(topic => topic.code === grant.code && topic.scope === grant.scope)).map(grant => ({ ...grant, releases: [] } as unknown as Topic))]
+  return <fieldset className="management-options"><legend>授权发行版</legend><div className="release-groups">
+    {listed.map(topic => {
+      const scope = topic.scope ?? ''
+      const grant = grants.find(item => item.code === topic.code && item.scope === scope)
+      const taken = !grant && grants.some(item => item.code === topic.code)
+      const releases = topic.releases ?? []
+      const missing = (grant?.versions ?? []).filter(version => !releases.some(release => release.version === version))
+      const toggle = (version: number, checked: boolean) => {
+        const versions = [...(grant?.versions ?? []).filter(item => item !== version), ...(checked ? [version] : [])].sort((a, b) => a - b)
+        const others = grants.filter(item => item !== grant)
+        onChange(versions.length ? [...others, { code: topic.code, scope, name: topic.name || topic.code, versions }] : others)
+      }
+      return <div role="group" aria-label={topic.name || topic.code} key={scope + '/' + topic.code}>
+        <p><strong>{topic.name || topic.code}</strong>{topic.name && topic.name !== topic.code && <> <code>{topic.code}</code></>}</p>
+        <div className="choice-grid">
+          {grant && !grant.versions && <label className="check"><input type="checkbox" checked disabled={disabled} onChange={() => onChange(grants.filter(item => item !== grant))} />
+            <span>随当前发行版<small className="subline">原有授权，勾选具体发行版后改为固定版本</small></span></label>}
+          {releases.map(release => <label className="check" key={release.version}>
+            <input type="checkbox" checked={!!grant?.versions?.includes(release.version)} disabled={disabled || taken} onChange={event => toggle(release.version, event.target.checked)} />
+            <span>R{release.version}{release.current && <> <Badge tone="success">生效中</Badge></>}
+              <small className="subline">主题 v{release.topicVersion} · {outputTypeNames(release.outputTypes)}</small><small className="subline">{formatTime(release.publishedAt)}</small></span></label>)}
+          {missing.map(version => <label className="check" key={version}><input type="checkbox" checked disabled={disabled} onChange={() => toggle(version, false)} />
+            <span>R{version}<small className="subline">当前不可用</small></span></label>)}
+        </div>
+      </div>
+    })}
+  </div></fieldset>
 }
 
 function callStatusTone(status: number) {
@@ -247,10 +297,10 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('all')
   const [name, setName] = useState('')
   const [username, setUsername] = useState('')
-  const [selected, setSelected] = useState<Topic[]>([])
+  const [selected, setSelected] = useState<Grant[]>([])
   const [editingKey, setEditingKey] = useState<APIKey>()
   const [editName, setEditName] = useState('')
-  const [editSelected, setEditSelected] = useState<Topic[]>([])
+  const [editSelected, setEditSelected] = useState<Grant[]>([])
   const [issued, setIssued] = useState<IssuedCredential>()
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
@@ -265,7 +315,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const editDialogTitle = useId()
   const callsDialogTitle = useId()
 
-  const available = catalog.data?.filter(topic => !!topic.scope && topic.apiCallable === true) ?? []
+  const available = catalog.data?.filter(topic => !!topic.scope && topic.apiCallable === true && !!topic.releases?.length) ?? []
   const topicByCode = useMemo(() => {
     const map = new Map<string, Topic>()
     for (const topic of catalog.data ?? []) map.set(topic.code, topic)
@@ -309,12 +359,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
   function openEditDialog(key: APIKey) {
     setEditingKey(key)
     setEditName(key.name)
-    const preselected: Topic[] = Object.entries(key.topics).flatMap(([code, scope]) => {
-      const found = available.find(t => t.code === code && (!scope || t.scope === scope))
-        ?? catalog.data?.find(t => t.code === code)
-      return found ? [found] : [{ code, scope, name: code, draftRevision: 0, currentVersion: 1 } as Topic]
-    })
-    setEditSelected(preselected)
+    setEditSelected(Object.entries(key.topics).map(([code, scope]) => ({ code, scope, name: topicByCode.get(code)?.name || code, versions: grantedVersions(key, code) })))
     setError(undefined)
     editDialog.current?.showModal()
   }
@@ -343,18 +388,8 @@ export function APIKeys({ csrf }: { csrf: string }) {
     `  -d '${JSON.stringify({ username: issued.username, password: issued.password }).replaceAll("'", "'\\''")}'`,
   ].join('\n') : ''
 
-  const editChoices = useMemo(() => {
-    const map = new Map<string, Topic>()
-    for (const t of available) map.set(`${t.scope ?? ''}:${t.code}`, t)
-    for (const t of editSelected) {
-      const k = `${t.scope ?? ''}:${t.code}`
-      if (!map.has(k)) map.set(k, t)
-    }
-    return [...map.values()]
-  }, [available, editSelected])
-
   return <>
-    <PageHead title="API Key 管理" help="签发长期换票凭据并按分析主题授权；获授主题后自动放行其引用的全部底层数据集。"
+    <PageHead title="API Key 管理" help="签发长期换票凭据，并勾选可调用的发行版；所选发行版引用的底层数据集自动放行。新发布的发行版不会自动授权，需要在这里勾选。"
       actions={<Button primary aria-haspopup="dialog" onClick={() => {
         setName(''); setUsername(''); setSelected([]); setError(undefined); setFeedback(''); dialog.current?.showModal()
       }}><Plus size={16} />新建 API Key</Button>} />
@@ -402,7 +437,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
         <ErrorNotice error={result.error} retry={result.reload} />
         {visibleKeys.length ? <TableScroll label="API Key 列表"><table className="management-list-table">
           <thead><tr>
-            <th scope="col">名称</th><th scope="col">换票账号</th><th scope="col">授权主题</th>
+            <th scope="col">名称</th><th scope="col">换票账号</th><th scope="col">授权发行版</th>
             <th scope="col" className="numeric">近 24h 调用</th><th scope="col">有效期</th><th scope="col">状态</th><th scope="col">操作</th>
           </tr></thead>
           <tbody>{visibleKeys.map(key => {
@@ -411,12 +446,16 @@ export function APIKeys({ csrf }: { csrf: string }) {
             return <tr key={key.keyId}>
               <th scope="row" className="management-description">{key.name}</th>
               <td data-label="换票账号" className="management-description"><code>{key.username || (key.prefix ? key.prefix + '…' : '—')}</code></td>
-              <td data-label="授权主题" className="management-description row-description">{Object.keys(key.topics).map(code => {
+              <td data-label="授权发行版" className="management-description row-description">{Object.keys(key.topics).map(code => {
                 const topicMeta = topicByCode.get(code)
                 const binding = key.bindings?.[code]
+                const versions = grantedVersions(key, code)
+                const live = topicMeta?.releases?.find(release => release.current)?.version
                 return <div key={code}>
                   <strong>{topicMeta?.name || code}</strong>
                   {topicMeta?.name && topicMeta.name !== code && <> {' '}<code>{code}</code></>}
+                  <div className="release-badges">{versions ? versions.map(version => <Badge key={version} tone={version === live ? 'success' : 'neutral'}>R{version}</Badge>) : <Badge>随当前发行版</Badge>}
+                    {!key.revokedAt && versions && live && !versions.includes(live) && <Badge tone="warning">生效中的 R{live} 未授权</Badge>}</div>
                   <small className="subline">{binding ? formatServiceOutputs(binding.services) + '接口 · 自动放行关联数据集' : '结论接口 · 自动放行关联数据集'}</small>
                 </div>
               })}</td>
@@ -480,7 +519,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
           const created = await admin<APIKey>('/api-keys', { method: 'POST', csrf, body: {
             name: name.trim(),
             ...(username.trim() ? { username: username.trim() } : {}),
-            topics: selected.map(topic => ({ code: topic.code, scope: topic.scope, outputTypes: ['conclusions'] })),
+            topics: grantBody(selected),
           } })
           setIssued({
             keyId: created.keyId,
@@ -501,7 +540,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
       }}>
         <DialogHeading id={dialogTitle} icon={KeyRound} pending={busy}>新建 API Key</DialogHeading>
         <div className="fields dialog-body">
-          <Guidance>凭据长期有效（直至手动撤销）。调用方使用换票账号与密码调用 <code>POST /api/v1/auth/token</code> 获取临时访问票据（Bearer Token），获授主题后自动放行其关联的全部底层数据集。</Guidance>
+          <Guidance>凭据长期有效（直至手动撤销）。调用方使用换票账号与密码调用 <code>POST /api/v1/auth/token</code> 获取临时访问票据（Bearer Token），只能调用勾选的发行版。未指定版本时，使用生效中的发行版；它未授权时，使用已授权中最新的一个。</Guidance>
           <div className="field-grid key-identity">
             <TextInput label="名称" value={name} required maxLength={100} readOnly={busy} onChange={event => setName(event.target.value)} />
             <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._\-]{3,64}"
@@ -509,16 +548,8 @@ export function APIKeys({ csrf }: { csrf: string }) {
           </div>
           {catalog.loading && <Loading label="正在读取主题" />}
           <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />
-          {available.length ? <fieldset className="management-options"><legend>授权分析主题</legend><div className="choice-grid">
-            {available.map(topic => {
-              const checked = selected.some(item => item.code === topic.code && item.scope === topic.scope)
-              return <label className="check" key={topic.scope + '/' + topic.code}>
-                <input type="checkbox" checked={checked} disabled={busy || !checked && selected.some(item => item.code === topic.code)}
-                  onChange={event => setSelected(items => event.target.checked ? [...items, topic] : items.filter(item => item !== topic))} />
-                <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
-              </label>
-            })}
-          </div></fieldset> : catalog.data && <Empty>请先发布开启结论输出的分析主题。</Empty>}
+          {available.length ? <ReleasePicker topics={available} grants={selected} disabled={busy} onChange={setSelected} />
+            : catalog.data && <Empty>还没有对外生效的发行版，请先在「发行管理」新建。</Empty>}
         </div>
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => dialog.current?.close()}>取消</Button>
@@ -539,14 +570,10 @@ export function APIKeys({ csrf }: { csrf: string }) {
             csrf,
             body: {
               name: editName.trim(),
-              topics: editSelected.map(topic => ({
-                code: topic.code,
-                scope: topic.scope || editingKey.topics[topic.code],
-                outputTypes: ['conclusions'],
-              })),
+              topics: grantBody(editSelected),
             },
           })
-          setFeedback(`已更新「${updated.name}」的名称与授权主题范围（原换票账号与密码保持不变）。`)
+          setFeedback(`已更新「${updated.name}」的名称与授权发行版（原换票账号与密码保持不变）。`)
           result.reload()
           editDialog.current?.close()
         } catch (problem) {
@@ -557,23 +584,14 @@ export function APIKeys({ csrf }: { csrf: string }) {
       }}>
         <DialogHeading id={editDialogTitle} icon={Pencil} pending={busy}>编辑 API Key 授权</DialogHeading>
         <div className="fields dialog-body">
-          <Guidance>修改名称或增删授权分析主题立即生效，<strong>不会重置换票密码</strong>，也不会使当前有效票据中断。</Guidance>
+          <Guidance>修改名称或增删授权发行版立即生效，<strong>不会重置换票密码</strong>，也不会使当前有效票据中断。</Guidance>
           <ErrorNotice error={error} />
           <div className="field-grid key-identity">
             <TextInput label="名称" value={editName} required maxLength={100} readOnly={busy}
               onChange={event => setEditName(event.target.value)} />
             <TextInput label="换票账号（只读）" className="monospace" value={editingKey?.username || editingKey?.keyId || ''} readOnly />
           </div>
-          {editChoices.length ? <fieldset className="management-options"><legend>授权分析主题</legend><div className="choice-grid">
-            {editChoices.map(topic => {
-              const checked = editSelected.some(item => item.code === topic.code)
-              return <label className="check" key={(topic.scope ?? '') + '/' + topic.code}>
-                <input type="checkbox" checked={checked} disabled={busy}
-                  onChange={event => setEditSelected(items => event.target.checked ? [...items, topic] : items.filter(item => item.code !== topic.code))} />
-                <span>{topic.name || topic.code}{topic.name && topic.name !== topic.code && <code className="subline">{topic.code}</code>}</span>
-              </label>
-            })}
-          </div></fieldset> : <Empty>当前暂无可授权的已发布分析主题。</Empty>}
+          <ReleasePicker topics={available} grants={editSelected} disabled={busy} onChange={setEditSelected} />
         </div>
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => editDialog.current?.close()}>取消</Button>

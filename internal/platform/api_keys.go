@@ -269,7 +269,7 @@ func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
 			if !topicHasAPIOutput(scope, topic) {
 				return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "请为所选主题发布至少一种对外输出", "/topics")
 			}
-			if prevBinding, kept := existing.Bindings[entry.Code]; kept && existing.Topics[entry.Code] == entry.Scope && (entry.CallerID == "" || entry.CallerID == prevBinding.CallerID) {
+			if prevBinding, kept := existing.Bindings[entry.Code]; kept && existing.Topics[entry.Code] == entry.Scope && (entry.CallerID == "" || entry.CallerID == prevBinding.CallerID) && prevBinding.sameReleases(entry.Versions) {
 				nextBindings[entry.Code] = prevBinding
 				nextTopics[entry.Code] = entry.Scope
 				continue
@@ -281,10 +281,10 @@ func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
 			nextBindings[entry.Code] = binding
 			nextTopics[entry.Code] = entry.Scope
 		}
-		// Clean up provisioned callers for removed topics
+		// 清理已移除主题的机器账号；更换发行版会重新签发机器账号，旧账号同样清理。
 		removed := apiKey{Name: existing.Name, Topics: map[string]string{}, Bindings: map[string]keyBinding{}}
 		for oldCode, oldScope := range existing.Topics {
-			if nextTopics[oldCode] != oldScope {
+			if nextTopics[oldCode] != oldScope || nextBindings[oldCode].CallerID != existing.Bindings[oldCode].CallerID {
 				removed.Topics[oldCode] = oldScope
 				removed.Bindings[oldCode] = existing.Bindings[oldCode]
 			}

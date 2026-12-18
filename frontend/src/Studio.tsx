@@ -18,11 +18,10 @@ type Task = {job:string; status:string; message?:string; pages:number; rows:numb
 /** 流量和临时占用均以二进制单位显示，小响应保留精确字节数。 */
 function bytesLabel(n:number){return n>=1048576?(n/1048576).toFixed(1)+' MiB':(n||0).toLocaleString()+' B'}
 type Index = ChainDictionary & {names:Record<string,string>;datasets:Record<string,string>; datasetParameters:Record<string,TrialParameters>; fields:Record<string,{id:string;name:string;type:string}[]>;operators:OperatorEntry[];operatorCategories?:OperatorCategory[];versions:Version[];flows:Flow[];runs:Run[]}
-type Props = CenterProps & {page:string; title:string; locateSavedFlow:(code:string)=>void}
+type Props = CenterProps & {page:string; title:string}
 type Loaded = Props & {data:Index; reload:()=>void}
 const stages:Record<string,string>={source:'来源',relation:'多列与明细运算',input:'明细与分组',aggregate:'聚合',formula:'跨期与双侧',scale:'单位换算',result:'结果处理',custom:'已发布'}
 const shapes:Record<string,string>={source:'授权数据集 → 明细',relation:'一个或多个授权输入 → 多列结果',input:'明细 → 筛选后的明细或分组键',aggregate:'明细 → 分组数值',formula:'聚合数值 → 对齐后的数值',scale:'聚合或公式 → 换算值',result:'结果集 → 处理后的结果集',custom:'匹配单位的结果 → 已封装的步骤'}
-const modes:Record<string,string>={step:'运行至节点',debug:'调试',test:'试算',replay:'再次执行'}
 
 /** 只在外层方法边界切分，保留 JSON 转义、值中的小数点及完整右侧子链。服务器负责最终的语法和类型检查。 */
 export function chainSteps(chain:string) {
@@ -124,24 +123,23 @@ function toSpec(s:Spec): Spec {
   return {code,name,chain,suffix,precision,unit,description,expected}
 }
 
-/** 删除仅针对草稿，已发布版本和运行记录独立保留。 */
+/** 算子草稿列表。删除仅针对草稿，已发布版本和运行记录独立保留。 */
 function Drafts({data,base,root,link,page,csrf,reload}: Loaded) {
-  const operator=page!=='flows'
-  const drafts=data.flows.filter(f=>operator ? f.suffix && (chainSteps(f.suffix).length===1)===(page==='custom-operators') : !f.suffix)
-  return <Card className="studio-drafts" icon={FilePenLine} title={operator?'算子草稿':'流程列表'} actions={link(root+'/'+(operator?page:'designer')+'?new=1',operator?'新建设计':'新建流程')}>
+  const drafts=data.flows.filter(f=>f.suffix && (chainSteps(f.suffix).length===1)===(page==='custom-operators'))
+  return <Card className="studio-drafts" icon={FilePenLine} title="算子草稿" actions={link(root+'/'+page+'?new=1','新建设计')}>
     {!drafts.length ? <Empty>暂无草稿。完成链式配置后可保存并试算。</Empty>:<TableScroll label="已保存的草稿"><table><thead><tr><th>名称</th><th>算子链</th><th>修订</th><th>最近发布</th><th>操作</th></tr></thead><tbody>
       {drafts.map(f=>{const q='?code='+encodeURIComponent(f.code)
         return <tr key={f.code}><td>{f.name}<small className="subline">{f.code} · {f.description}</small></td><td><code className="hub-code">{f.suffix||f.chain}</code></td>
-          <td>v{f.revision}<small className="subline">{formatTime(f.updated)}</small></td><td>{!f.output?'—':operator?f.output:link(root+'/datasets?id='+f.output,'查看数据集')}</td>
-          <td><div className="actions">{link(root+'/'+(operator?page:'designer')+q,'编辑')}{!operator&&link(root+'/debug'+q,'调试')}
-            <ConfirmAction danger title="删除草稿？" description="已经发布的版本与数据集会保留。" confirmLabel="删除草稿" pendingLabel="删除中" action={async()=>{
+          <td>v{f.revision}<small className="subline">{formatTime(f.updated)}</small></td><td>{f.output||'—'}</td>
+          <td><div className="actions">{link(root+'/'+page+q,'编辑')}
+            <ConfirmAction danger title="删除草稿？" description="已经发布的版本会保留。" confirmLabel="删除草稿" pendingLabel="删除中" action={async()=>{
               await admin(base+'/studio/remove',{method:'POST',csrf,body:{spec:toSpec(f),revision:f.revision}});reload()
             }}>删除</ConfirmAction></div></td></tr>})}</tbody></table></TableScroll>}
   </Card>
 }
 
 /** 可视化编排和文本编辑共用一条链。每次变更立即撤销旧试算，发布由服务器复核输入、版本和凭证。 */
-function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:Loaded) {
+function Editor({base,root,page,query,csrf,data,link,setDirty}:Loaded) {
   const replay=data.runs.find(r=>r.id===query.get('run'))
   const custom=page==='custom-operators'||page==='compositions'||!!replay?.spec.suffix
   const flow=data.flows.find(f=>f.code===(replay?.spec.code||query.get('code'))&&Boolean(f.suffix)===custom)
@@ -358,7 +356,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
       // 局部执行只发送该前缀实际使用的参数，保存和设计均不需要临时试算值。
       const inputs=action==='design'||action==='save' ? {} : step||!declared.data ? await declarations(draft) : declared.data
       const values=trialOverrides(inputs,params,action!=='check')
-      const body={spec:draft,refreshParents,revision:saved?.revision||0,proof,params:values,mode:step?'step':replay?'replay':page==='debug'?'debug':'test',instruction:intent,designOperator:designSuffix}
+      const body={spec:draft,refreshParents,revision:saved?.revision||0,proof,params:values,mode:step?'step':replay?'replay':'test',instruction:intent,designOperator:designSuffix}
       const url=base+'/studio/'+(test?'test':action)
       const options={method:'POST',csrf,body}
       if(test){
@@ -378,8 +376,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
         const out=await admin<Flow>(url,options)
         if(!alive.current)return
         setSaved(out);setSpec(toSpec(out));setDirty(false);setRefreshParents(false)
-        if(!saved&&!operatorEditor&&!replay)locateSavedFlow(out.code)
-        if(action==='publish'){setProof('');setMessage(operatorEditor?'已注册发布 '+out.output:'已发布到数据集目录。')}
+        if(action==='publish'){setProof('');setMessage('已注册发布 '+out.output)}
         else setMessage('已保存草稿 · 修订 '+out.revision)
       }
     }catch(e){setError(e)}finally{setBusy('');setTask(undefined);setReconnecting(false)}
@@ -389,12 +386,12 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
   return <><fieldset disabled={!!busy} className="hub-stack hub-fieldset">
     {needsRefresh&&<Guidance tone="warning">上游已有新修订或当前不可用。请核对字段与数据范围。<label><input type="checkbox" checked={refreshParents} onChange={e=>{setRefreshParents(e.target.checked);setProof('')}}/> 改用当前最新修订重新核验</label></Guidance>}
     {encapsulate&&<Guidance>已将所选节点至链尾拆出为可复用算子。请另填名称和编码，再试算发布。</Guidance>}
-    <Card icon={GitBranch} title={operatorEditor?'定义与测试输入':'输入和输出'} help={operatorEditor?'输入链生成试算数值，只封装结果步骤。':'流程发布后按需从上游读取，保留当前版本的字段与算子。'} actions={<>
-      {saved&&<Badge>修订 {saved.revision}</Badge>}{saved?.output&&(operatorEditor?<code>{saved.output}</code>:link(root+'/datasets?id='+saved.output,'查看已发布结果'))}</>}>
+    <Card icon={GitBranch} title={operatorEditor?'定义与测试输入':'输入和输出'} help={operatorEditor?'输入链生成试算数值，只封装结果步骤。':'试算只用于核对算子的计算结果，不产生数据集。分析用的链路在分析单元中编排。'} actions={<>
+      {saved&&<Badge>修订 {saved.revision}</Badge>}{saved?.output&&<code>{saved.output}</code>}</>}>
       <div className="hub-grid studio-inputs">
-        <TextInput label={operatorEditor?'算子名称':'流程名称'} maxLength={40} value={spec.name} onChange={e=>patch({name:e.target.value})}/>
-        <TextInput label={operatorEditor?'算子编码':'输出数据集编码'} disabled={!!saved} placeholder={operatorEditor?'小写字母开头，如 sales_top':'留空自动生成'} value={spec.code} onChange={e=>patch({code:e.target.value})}/>
-        <TextInput label="功能描述" value={spec.description||''} onChange={e=>patch({description:e.target.value})}/>
+        <TextInput label={operatorEditor?'算子名称':'试算名称'} maxLength={40} value={spec.name} onChange={e=>patch({name:e.target.value})}/>
+        {operatorEditor&&<><TextInput label="算子编码" disabled={!!saved} placeholder="小写字母开头，如 sales_top" value={spec.code} onChange={e=>patch({code:e.target.value})}/>
+        <TextInput label="功能描述" value={spec.description||''} onChange={e=>patch({description:e.target.value})}/></>}
         <TextInput label="单位" value={spec.unit||''} onChange={e=>patch({unit:e.target.value})}/>
         <TextInput label="小数位" type="number" min={0} max={8} value={spec.precision} onChange={e=>patch({precision:Number(e.target.value)})}/>
         <TextInput label="首项预期值" value={spec.expected||''} onChange={e=>patch({expected:e.target.value})}/>
@@ -411,7 +408,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
           <Button onClick={()=>{patch({chain:'datasource('+JSON.stringify(data.datasets[source])+')'+(operatorEditor?'.count()':'')});setPosition(-1)}}>重设输入</Button>
           <Button busy={busy==='preview'} onClick={()=>inputSample?setInputSample(undefined):previewInput()}><Eye size={16} aria-hidden />{inputSample?'收起输入':'预览输入'}</Button>
         </div>
-        {!spec.chain.startsWith('datasource('+JSON.stringify(data.datasets[source])+')')&&<Guidance>当前选择用于预览和插入字段，原流程输入未变。「重设输入」会清除原有步骤。</Guidance>}
+        {!spec.chain.startsWith('datasource('+JSON.stringify(data.datasets[source])+')')&&<Guidance>当前选择用于预览和插入字段，原算子链未变。「重设输入」会清除原有步骤。</Guidance>}
         {inputSample&&<details open><summary>输入字段与样本 · 共 {inputSample.count} 行</summary>
           <TableScroll label="输入样本"><table><thead><tr>{inputSample.columns.map(c=><th className={numericColumn(c.type)} key={c.field}>{c.label||c.field}<small className="subline">{c.type}</small></th>)}</tr></thead>
             <tbody>{inputSample.rows?.slice(0,8).map((r,i)=><tr key={i}>{inputSample.columns.map(c=><td className={numericColumn(c.type)} key={c.field}>{String(r.data[c.field]??'—')}</td>)}</tr>)}</tbody></table></TableScroll>
@@ -457,13 +454,12 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
         }}/>
         <div className="actions studio-submit">
           <Button busy={busy==='check'} onClick={()=>submit('check')}><CheckCheck size={16} aria-hidden />检查配置</Button>
-          <Button busy={busy==='save'} onClick={()=>submit('save')}><Save size={16} aria-hidden />保存草稿</Button>
+          {operatorEditor&&<Button busy={busy==='save'} onClick={()=>submit('save')}><Save size={16} aria-hidden />保存草稿</Button>}
           <Button primary={!proof} busy={busy==='test'} onClick={()=>submit('test')}><Play size={16} aria-hidden />完整试算</Button>
           <Button busy={busy==='start'} onClick={()=>submit('start')}>后台试算</Button>
-          <Button primary={!!proof} busy={busy==='publish'} disabled={!proof||!spec.name.trim()||(operatorEditor&&!spec.code)} onClick={()=>submit('publish')}><Rocket size={16} aria-hidden />{operatorEditor?'注册发布':'发布为数据集'}</Button>
-          {link(root+'/runs','执行记录')}
+          {operatorEditor&&<Button primary={!!proof} busy={busy==='publish'} disabled={!proof||!spec.name.trim()||!spec.code} onClick={()=>submit('publish')}><Rocket size={16} aria-hidden />注册发布</Button>}
         </div>
-        <small>大规模数据可选后台试算，最多运行 30 分钟。完整试算通过后 30 分钟内可发布。修改定义后需重新试算。试算参数仅用于验证。</small>
+        <small>大规模数据可选后台试算，最多运行 30 分钟。{operatorEditor&&'完整试算通过后 30 分钟内可发布。修改定义后需重新试算。'}试算参数仅用于验证。</small>
         {trialAge&&<Guidance tone="warning">上次完整试算已超过 30 分钟，请重新试算。</Guidance>}
         {busy&&<p role="status">{reconnecting?'进度查询中断，正在重新连接原任务…':({
           design:'已收到要求，正在生成并检查计算步骤…',check:'正在核对字段、类型与授权…',save:'正在保存草稿…',
@@ -471,7 +467,6 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
           start:task?'后台试算中，可在下方查看进度或取消。':'正在提交后台试算…',publish:'正在核对试算凭证并发布…',
         } as Record<string,string>)[busy]}</p>}
         <ErrorNotice error={error}/>{message&&<Success>{message}</Success>}
-        {saved&&!operatorEditor&&<small>可以从「加工流程」重新打开已保存的修订。</small>}
       </div>
     </Card>
     <Library items={library} categories={data.operatorCategories} insert={entry=>insert(entry)} drag={drag}/>
@@ -480,32 +475,8 @@ function Editor({base,root,page,query,csrf,data,link,setDirty,locateSavedFlow}:L
   </fieldset>
   {busy==='start'&&task&&<Card title="后台试算进度" actions={<Button disabled={task.status!=='running'} onClick={cancelTask}>{task.status==='cancelling'?'正在取消':'取消试算'}</Button>}>
     <p role="status">已读取 {task.pages} 页 · {task.rows.toLocaleString()} 行 · {bytesLabel(task.bytes)} · 暂存峰值 {bytesLabel(task.peakTempBytes)} · {Math.floor(task.millis/1000)} 秒</p>
-    <small>离开页面后可在执行记录查看完成状态。取消会丢弃本次计算。</small>
+    <small>请留在本页等待结果。取消会丢弃本次计算。</small>
   </Card>}</>
-}
-
-/** 限定当前操作者的运行记录。只存配置及统计，再执行时重新鉴权并读取当前业务数据。 */
-function Runs({data,root,link}:Loaded) {
-  const [search,setSearch]=useState('')
-  const [status,setStatus]=useState('')
-  const visible=data.runs.filter(r=>(!status||status===(r.error?'fail':'ok'))&&[r.spec.name,r.spec.code,r.spec.chain,r.owner,r.error].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
-  const failures = visible.filter(r => r.error).length
-  return <>
-    <ManagementMetrics label="筛选范围内的执行统计" metrics={[
-      {label:'筛选结果', value:visible.length, icon:Activity, tint:'blue'},
-      {label:'通过（含已发布）', value:visible.length - failures, icon:CircleCheck, tint:'mint'},
-      {label:'失败', value:failures, icon:CircleX, tint:'orange'}
-    ]} />
-    <Card icon={History} title="最近执行" help="保留最近 200 次试算统计。再次执行会重新读取数据，临时参数请重新填写。" actions={<>
-    <SearchInput label="筛选记录" value={search} onChange={e=>setSearch(e.target.value)} placeholder="流程、发起人或错误"/>
-    <Select label="执行状态" value={status} onChange={e=>setStatus(e.target.value)}><option value="">全部</option><option value="ok">通过</option><option value="fail">失败</option></Select></>}>
-    {!visible.length?<Empty kind={search||status?'filter':'empty'}>当前没有匹配的执行记录。</Empty>:<TableScroll label="执行记录"><table><thead><tr><th>名称与修订</th><th>执行时间与发起人</th><th>状态</th><th className="numeric">来源 → 输出</th><th className="numeric">分页与耗时</th><th>操作</th></tr></thead><tbody>
-      {visible.map(r=><tr key={r.id}><td>{r.spec.name||'临时试算'} · {r.revision?'v'+r.revision:'未保存'}<details><summary>{modes[r.mode]||'试算'}</summary><code className="hub-code">{r.spec.chain}{r.spec.suffix}</code></details></td>
-        <td>{formatTime(r.at)}<small className="subline">{r.owner}</small></td><td><Badge tone={r.error?'danger':'success'}>{r.error?'失败':r.published?'已发布':'通过'}</Badge>{r.error&&<p>{r.error}</p>}</td>
-        <td className="numeric">{r.stats.sourceRows} → {r.count}</td><td className="numeric">{r.stats.pages} 页 · {r.stats.millis} ms</td>
-        <td>{link(root+'/debug?run='+r.id,'再次执行')}</td></tr>)}
-    </tbody></table></TableScroll>}
-  </Card></>
 }
 
 /** 各页面共享一次经过权限投影的目录读取，不在前端维护第二份算子定义。 */
@@ -517,9 +488,8 @@ export function Studio(props: Props) {
   const custom=page==='custom-operators'||page==='compositions'
   return <>
     <PageHead title={title} help={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
-      actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}{page==='runs'&&link(root+'/debug','执行调试')}{['designer','debug'].includes(page)&&link(root+'/flows','加工流程')}</>}/>
+      actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}</>}/>
     {page==='operators'?<Library items={index.data.operators.filter(o=>o.stage!=='custom')} categories={index.data.operatorCategories}/>:
-      page==='operator-versions'?<Versions {...context}/>:page==='runs'?<Runs {...context}/>:page==='flows'?<Drafts {...context}/>:
-      custom&&!query.has('new')&&!query.has('code')?<><Drafts {...context}/><Versions {...context}/></>:<Editor {...context}/>}
+      page==='operator-versions'?<Versions {...context}/>:custom&&!query.has('new')&&!query.has('code')?<><Drafts {...context}/><Versions {...context}/></>:<Editor {...context}/>}
   </>
 }

@@ -371,6 +371,8 @@
 .topic-api-path code { min-width: 0; }
 .topic-api-auth code { display: inline-block; margin-block-start: var(--space-1); }
 .topic-api-example, .topic-api-code-block { margin: 0; padding: var(--space-3) var(--space-4); overflow: auto; max-block-size: 18rem; background: var(--surface-subtle); border: 1px solid var(--line); border-radius: var(--radius-control); }
+/* 代码示例之后的小标题属于下一段，与上一段拉开距离。 */
+:is(.topic-api-example, .topic-api-code-block) + .inline-heading { margin-block-start: var(--space-3); }
 .topic-api-section { min-width: 0; border-block-start: 1px solid var(--line); padding-block-start: var(--gap); }
 .topic-api-section ul { margin-block: 0; padding-inline-start: var(--space-5); }
 .topic-api-feedback { color: var(--muted); }

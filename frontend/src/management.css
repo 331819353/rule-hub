@@ -212,7 +212,7 @@ tbody th.management-description {
 /* 指标和同组状态共用一个响应式网格，每个数字占独立基线。 */
 .management-metrics {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 234px), 1fr));
-  gap: var(--gap); min-width: 0; align-items: stretch; margin: 0;
+  gap: var(--gap); min-width: 0; align-items: stretch; margin-inline: 0; margin-block-end: 0;
 }
 .management-metric {
   --metric-tint: var(--processing-bg); --metric-ink: var(--processing-text);
@@ -349,6 +349,16 @@ tbody th.management-description {
 }
 
 .management-options { --choice-min: 10rem; }
+.release-locked { display: grid; gap: var(--space-1); margin: 0; min-inline-size: 18rem; white-space: normal; }
+.release-locked > div { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: var(--space-2); text-align: start; }
+.release-locked dt { color: var(--muted); }
+.release-locked dd { margin: 0; overflow-wrap: anywhere; }
+td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: normal; overflow-wrap: anywhere; }
+.release-groups { display: grid; gap: var(--space-4); }
+.release-groups > div { display: grid; gap: var(--space-2); min-width: 0; }
+.release-groups p { margin: 0; overflow-wrap: anywhere; }
+.release-groups .choice-grid { --choice-min: 14rem; }
+.release-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-inline-start: var(--space-2); vertical-align: middle; }
 .management-options > .field { margin-top: var(--space-3); }
 .management-options > small { display: block; margin-top: var(--field-gap); }
 

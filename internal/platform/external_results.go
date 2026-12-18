@@ -241,7 +241,13 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		rule := plan.rule
 		scene := plan.scene
 		if topic.Compiled != nil {
+			started := time.Now()
 			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets})
+			// 没有规则的单元不经过算子链路，不计入执行记录。
+			if hasRulePackage(rule) {
+				s.saveChainRun(&workRQ, chainRun{chainRunStats: outcome.run, Kind: chainRunService, Scene: entry.Scene, Topic: topicCode, Actor: caller.ID, ActorName: caller.Name,
+					UnitVersion: rule.Version, ChainVersion: rule.chain, ReleaseVersion: v.Version, Started: started, Error: chainRunError(e)})
+			}
 			if e != nil {
 				return failStream(sectionError(e, entry.Code, true))
 			}

@@ -132,6 +132,11 @@ func TestReleaseLocksVersions(t *testing.T) {
 		t.Fatal("nothing changed since the release")
 	}
 
+	// 发行版记录单元用到的数据集；直接使用来源表的单元列出来源表。
+	if assets := first["assets"].([]any); len(assets) != 1 || assets[0].(map[string]any)["kind"] != assetDataset || assets[0].(map[string]any)["id"] != "inventory" {
+		t.Fatalf("%+v", first["assets"])
+	}
+
 	// 单元与链路各自前进：单元 v2 + 链路 v2，再单独发布链路 v3。
 	f.publishUnit("库存", "只统计在库商品", true)
 	extra, _ := json.Marshal(executionPackage{Chain: &previewChain{Format: previewChainFormat, Inputs: map[string]string{"d1": "stock"}, Calls: []previewCall{{ID: "p9"}}}})
@@ -151,8 +156,17 @@ func TestReleaseLocksVersions(t *testing.T) {
 		t.Fatal(unit, chain)
 	}
 
+	// 链路清单给出使用中的版本与所属单元，按账号权限过滤。
+	listed := f.server.chainCatalog(&request{tenant: f.tenant, account: session{user: "owner"}})["items"].([]body)
+	if len(listed) != 1 || listed[0]["version"] != 3 || listed[0]["unitVersion"] != 2 || listed[0]["state"] != chainReady || listed[0]["code"] != "stock" {
+		t.Fatalf("%+v", listed)
+	}
+	if hidden := f.server.chainCatalog(&request{tenant: f.tenant, ownerMode: true, account: session{user: "stranger"}})["items"].([]body); len(hidden) != 0 {
+		t.Fatalf("%+v", hidden)
+	}
+
 	// 锁定的单元版本不能下线；切回旧 Release 后默认版本随之改变。
-	if _, err := f.call("POST", []string{"scenes", "stock", "versions", "1", "retire"}, body{}); err == nil || !strings.Contains(asProblem(err).Message, "Release") {
+	if _, err := f.call("POST", []string{"scenes", "stock", "versions", "1", "retire"}, body{}); err == nil || !strings.Contains(asProblem(err).Message, "发行版") {
 		t.Fatal(err)
 	}
 	if _, err := f.call("POST", []string{"topics", "inventory", "releases", "1", "activate"}, body{"expectedCurrentVersion": 2}); err != nil {

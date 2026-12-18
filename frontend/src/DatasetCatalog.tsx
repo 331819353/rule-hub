@@ -176,7 +176,7 @@ function BusinessDefinition({spec,revision,patch,assist,save}: {spec:Spec; revis
     {saveError!==undefined && <ErrorNotice error={saveError}/>}
     {patch || editing ? <div className="hub-grid">
       <TextInput label="数据集名称" required maxLength={40} value={values.name} disabled={!patch && spec.kind==='processed'}
-        hint={!patch && spec.kind==='processed' ? '加工结果的名称在加工流程中修改' : undefined} onChange={e=>change({name:e.target.value})}/>
+        hint={!patch && spec.kind==='processed' ? '加工结果的名称随来源定义，不能在此修改' : undefined} onChange={e=>change({name:e.target.value})}/>
       <TextInput label="数据集编码" disabled value={spec.code}/>
       <TextInput label="分类" value={values.category||''} onChange={e=>change({category:e.target.value})}/>
       <TextInput label="标签" value={values.tags||''} onChange={e=>change({tags:e.target.value})}/>
@@ -464,7 +464,7 @@ export function DatasetCatalog(props: CenterProps) {
     const id=a.table.tableId
     const parent = entries.find(e=>e.asset.table.tableId===a.parent)?.asset
     const method = methods[a.kind]
-    // 可编辑：有写权限、是负责人或管理员、为最新修订；加工结果在加工流程中修改。
+    // 可编辑：有写权限、是负责人或管理员、为最新修订；加工结果不可编辑。
     const editable = write&&current.editable&&latest(a)&&a.kind!=='processed'
     return <>
       <PageHead title={a.name} breadcrumb={link(href,'数据集目录')} status={<Badge tone={current.available?'success':'warning'}>{kinds[a.kind]} · v{a.revision}</Badge>}

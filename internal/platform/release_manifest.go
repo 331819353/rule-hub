@@ -5,6 +5,8 @@ package platform
 type releaseManifest struct {
 	Current      map[string]int      `json:"current"`
 	Dependencies []releaseDependency `json:"dependencies"`
+	// Assets 是发布时用到的数据集与算子版本；早期发行版没有记录，为 nil。
+	Assets []releaseAsset `json:"assets,omitempty"`
 }
 
 type releaseDependency struct {
@@ -79,6 +81,9 @@ func (rq *request) useReleaseManifest(v *version) error {
 		if stored == nil || dependencyAt(dep.reference, stored) != dep {
 			return issue(409, "RELEASE_DEPENDENCY_UNAVAILABLE", "发布清单中的依赖版本已不可用", "")
 		}
+	}
+	if !view.verifyAssets(v.Manifest.Assets) {
+		return issue(409, "RELEASE_DEPENDENCY_UNAVAILABLE", "发行版锁定的数据集版本已不可用", "")
 	}
 	rq.tenant = &view
 	return nil

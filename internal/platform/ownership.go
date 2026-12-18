@@ -259,7 +259,7 @@ func (t *tenantState) assignLegacyOwners() {
 
 func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 	if !slices.Contains([]string{"scenes", "topics", "sources", "datasets", "parameter-assets", "result-table-registrations",
-		"conclusion-services", "callers", "versions", "call-logs", "audit-logs"}, kind) {
+		"conclusion-services", "callers", "versions", "chains", "chain-runs", "call-logs", "audit-logs"}, kind) {
 		return nil, 0, missing()
 	}
 	if (isService(kind) || slices.Contains([]string{"callers", "call-logs", "audit-logs"}, kind)) && !rq.admin() {
@@ -315,6 +315,7 @@ func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 				entry["apiCallable"] = len(outputs) > 0
 				if rq.admin() {
 					entry["apiOutputs"] = outputs
+					entry["releases"] = topicReleaseOptions(scope, scope.Resources["topics"][code])
 				}
 			}
 			entry["scope"] = scope.ID

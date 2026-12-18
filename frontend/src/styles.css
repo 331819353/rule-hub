@@ -110,11 +110,13 @@ small, .muted { color: var(--muted); }
 .card-heading > .actions:has(> .field) > .check { align-self: end; }
 .card-heading { gap: var(--gap); margin-block-end: var(--gap); }
 .card-heading:last-child { margin-block-end: 0; }
-.card > :is(.fields, .table-scroll, .json-view, .card-stack, .guidance) + :is(.fields, .table-scroll, .json-view, .card-stack, .guidance) { margin-block-start: var(--gap); }
+/* 卡片内的成块内容（表格、说明、空状态、分组等）与前一项保持间距；卡片标题自带下方间距。 */
+.card > :not(.card-heading, dialog, .sr-only) + :is(.fields, .table-scroll, .json-view, .card-stack, .guidance, .notice, .empty, .loading, .management-metrics, .hub-stack, .hub-grid, .choice-grid, .chain-diagram, fieldset, details) { margin-block-start: var(--gap); }
 .card-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-block-start: var(--gap); padding-block-start: var(--gap); border-block-start: 1px solid var(--line); }
 .card-footer a { font-weight: 600; }
 .card-stack { display: grid; align-content: start; gap: var(--gap); min-width: 0; }
-.main-content > :is(.card, .card-stack, .rule-flow, .bento) + :is(.card, .card-stack, .rule-flow, .bento) { margin-block-start: var(--section-gap); }
+/* 页面内任意两个相邻区块都保持统一间距，新增区块不必逐一登记；页头与页签自带下方间距。 */
+.main-content > :not(.page-top, .route-tabs, dialog) + :not(dialog, .sr-only) { margin-block-start: var(--section-gap); }
 .conflict-card { margin-block-end: var(--gap); }
 
 .button {

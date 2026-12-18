@@ -16,6 +16,8 @@ type keyTopicRequest struct {
 	Scope    string          `json:"scope"`
 	CallerID string          `json:"callerId,omitempty"`
 	Outputs  []serviceOutput `json:"outputTypes,omitempty"`
+	// Versions 是授权的发行版号。省略时跟随当前生效的发行版；编辑凭据时省略表示保留原有授权。
+	Versions []int `json:"versions,omitempty"`
 }
 
 type keyBinding struct {
@@ -27,6 +29,82 @@ type keyBinding struct {
 type keyService struct {
 	Code        string `json:"code"`
 	FromVersion int    `json:"fromVersion"`
+	// Versions 是授权的发行版，升序。为空表示旧授权：跟随当前生效的发行版。
+	Versions []int `json:"versions,omitempty"`
+}
+
+// authorizedVersion 返回未指定版本的调用应使用的发行版：当前生效的发行版已授权时用它，否则用已授权中最新的可用发行版。
+// 一个都不可用时返回 0。
+func (k keyService) authorizedVersion(service *object, current int) int {
+	if len(k.Versions) == 0 || slices.Contains(k.Versions, current) {
+		return current
+	}
+	for _, n := range slices.Backward(k.Versions) {
+		if v := service.Versions[n]; v != nil && !v.Retired {
+			return n
+		}
+	}
+	return 0
+}
+
+// topicReleaseOptions 列出主题可供授权的发行版，从新到旧；停止对外的主题返回空列表。
+func topicReleaseOptions(t *tenantState, topic *object) []body {
+	items := []body{}
+	if t.Status == "frozen" || topic == nil || topic.Disabled || topic.DeletedAt != nil {
+		return items
+	}
+	service, current, _ := currentTopicService(t, topic, "conclusion-services")
+	if current == nil {
+		return items
+	}
+	for _, n := range slices.Backward(slices.Sorted(maps.Keys(service.Versions))) {
+		if v := service.Versions[n]; !v.Retired && releaseOfTopic(v, topic.Code) {
+			items = append(items, releaseView(t, topic.Code, service, v))
+		}
+	}
+	return items
+}
+
+// releaseOfTopic 判断服务版本是否属于该主题。
+func releaseOfTopic(v *version, topicCode string) bool {
+	cfg, err := configDecode[serviceConfig](v.Config)
+	return err == nil && cfg.Topic == topicCode
+}
+
+// selectReleases 校验并记录所选发行版。未选择时保持原行为，跟随当前生效的发行版。
+func (b *keyBinding) selectReleases(t *tenantState, topicCode string, versions []int) error {
+	if len(versions) == 0 {
+		return nil
+	}
+	selected := slices.Sorted(slices.Values(versions))
+	if len(slices.Compact(slices.Clone(selected))) != len(selected) {
+		return invalid("请勿重复选择同一个发行版", "/topics/versions")
+	}
+	for output, svc := range b.Services {
+		service := t.Resources[kindForOutput(output)][svc.Code]
+		for _, n := range selected {
+			if service == nil || service.Versions[n] == nil || service.Versions[n].Retired || !releaseOfTopic(service.Versions[n], topicCode) {
+				return invalid("所选发行版不存在或已下线，请刷新后重新选择", "/topics/versions")
+			}
+		}
+		svc.Versions, svc.FromVersion = selected, selected[0]
+		b.Services[output] = svc
+	}
+	return nil
+}
+
+// sameReleases 判断编辑后的选择是否与原授权相同；省略版本表示保留原授权。
+func (b keyBinding) sameReleases(versions []int) bool {
+	if len(versions) == 0 {
+		return true
+	}
+	selected := slices.Sorted(slices.Values(versions))
+	for _, svc := range b.Services {
+		if !slices.Equal(svc.Versions, selected) {
+			return false
+		}
+	}
+	return true
 }
 
 // When an output first becomes available to pre-account keys, pre-existing
@@ -102,7 +180,7 @@ func topicServiceBindings(t *tenantState, topic *object) map[serviceOutput]keySe
 	for _, kind := range topicOutputKinds {
 		service, release, _ := currentTopicService(t, topic, kind)
 		if release != nil {
-			services[availableOutputs(objectTypes[kind])[0]] = keyService{service.Code, release.Version}
+			services[availableOutputs(objectTypes[kind])[0]] = keyService{Code: service.Code, FromVersion: release.Version}
 		}
 	}
 	return services
@@ -124,6 +202,9 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 		}
 		binding.Services = selected
 	}
+	if err := binding.selectReleases(t, topic.Code, entry.Versions); err != nil {
+		return binding, err
+	}
 	if entry.CallerID != "" {
 		principal := t.Callers[entry.CallerID]
 		if principal == nil || principal.Status != "active" {
@@ -139,7 +220,10 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 			}
 			// Named accounts may carry an explicit subscription to older versions.
 			// The subscription is checked again on each individual request.
-			if len(versions) > 0 {
+			if slices.ContainsFunc(service.Versions, func(n int) bool { return len(versions) > 0 && !slices.Contains(versions, n) }) {
+				return binding, invalid("服务账号未订阅所选发行版", "/topics/versions")
+			}
+			if len(versions) > 0 && len(service.Versions) == 0 {
 				service.FromVersion = slices.Min(versions)
 				binding.Services[output] = service
 			}
@@ -149,34 +233,28 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 	principal := &caller{ID: "caller_" + randomToken()[:16], Name: name + " · " + topic.Code, Status: "active", Services: map[string][]int{}, Outputs: map[string][]serviceOutput{}, Data: map[string]grant{}}
 	for output, svc := range binding.Services {
 		key := objectTypes[kindForOutput(output)] + "/" + svc.Code
-		principal.Services[key] = nil
+		principal.Services[key] = slices.Clone(svc.Versions)
 		principal.Outputs[key] = []serviceOutput{output}
 	}
 	view := *rq
 	view.tenant, view.ownerMode = t, true
 	source := view.dataGrantsFor(topic.OwnerID, false)
 	ids := map[string]bool{}
-	release := (reference{"topics", topic.Code, 0}).storedSnapshot(t)
-	units := references("topics", release.Config)
-	lockedView := t
-	if _, published, cfg := currentTopicService(t, topic, "conclusion-services"); published != nil && len(cfg.LockedTopic) > 0 {
-		// 授权以对外生效的 Release 为准，主题的内部版本可能已增减单元。
-		locked := *t
-		locked.release = published.Manifest
-		lockedView, units = &locked, references("topics", cfg.LockedTopic)
-	}
-	for _, ref := range units {
-		unit := ref.snapshot(lockedView)
-		if unit == nil {
-			return binding, missing()
-		}
-		config, err := engine.DecodeConfig(unit.Config)
-		if err != nil {
-			return binding, err
-		}
-		for _, dataset := range sceneDatasets(config) {
-			if _, ok := source[dataset.TableID]; ok {
-				t.markAssetLineage(ids, dataset.TableID)
+	// 授权以发行版锁定的单元为准，主题的内部版本可能已增减单元。选择多个发行版时合并各自用到的数据集。
+	for _, target := range binding.grantedReleases(t, topic) {
+		for _, ref := range target.units {
+			unit := ref.snapshot(target.view)
+			if unit == nil {
+				return binding, missing()
+			}
+			config, err := engine.DecodeConfig(unit.Config)
+			if err != nil {
+				return binding, err
+			}
+			for _, dataset := range sceneDatasets(config) {
+				if _, ok := source[dataset.TableID]; ok {
+					t.markAssetLineage(ids, dataset.TableID)
+				}
 			}
 		}
 	}
@@ -193,6 +271,38 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 	binding.CallerID = principal.ID
 	binding.Provisioned = true
 	return binding, nil
+}
+
+// grantedRelease 是一个发行版引用的分析单元，以及解析这些引用时使用的版本视图。
+type grantedRelease struct {
+	view  *tenantState
+	units []reference
+}
+
+// grantedReleases 列出授权涉及的发行版；没有指定版本时为当前生效的发行版。没有锁定主题的旧服务使用主题当前版本。
+func (b keyBinding) grantedReleases(t *tenantState, topic *object) []grantedRelease {
+	service, current, _ := currentTopicService(t, topic, "conclusion-services")
+	var releases []*version
+	if versions := b.Services[outputConclusions].Versions; len(versions) > 0 && service != nil {
+		for _, n := range versions {
+			releases = append(releases, service.Versions[n])
+		}
+	} else {
+		releases = []*version{current}
+	}
+	var out []grantedRelease
+	for _, release := range releases {
+		if release != nil {
+			if cfg, err := configDecode[serviceConfig](release.Config); err == nil && len(cfg.LockedTopic) > 0 {
+				locked := *t
+				locked.release = release.Manifest
+				out = append(out, grantedRelease{&locked, references("topics", cfg.LockedTopic)})
+				continue
+			}
+		}
+		out = append(out, grantedRelease{t, references("topics", (reference{"topics", topic.Code, 0}).storedSnapshot(t).Config)})
+	}
+	return out
 }
 
 func callerHasTokens(t *tenantState, callerID string) bool {
@@ -296,8 +406,13 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 		if release == nil || service.Code != sub.Code {
 			return nil, nil, nil, empty, missing()
 		}
-		versionNumber = release.Version
-	} else {
+		// 凭据只授权了部分发行版时，未指定版本的调用使用已授权的发行版，不随新发布自动切换。
+		versionNumber = sub.authorizedVersion(service, release.Version)
+	}
+	if versionNumber == 0 {
+		return nil, nil, nil, empty, denied()
+	}
+	if release == nil || versionNumber != release.Version || service.Code != sub.Code {
 		service = t.Resources[kind][sub.Code]
 		if service == nil || service.Disabled || service.CurrentVersion == nil || service.ManagedTopic != "" && service.ManagedTopic != topicCode {
 			return nil, nil, nil, empty, missing()
@@ -328,7 +443,7 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 		if !allowed {
 			return nil, nil, nil, empty, denied()
 		}
-	} else if versionNumber < sub.FromVersion {
+	} else if versionNumber < sub.FromVersion || len(sub.Versions) > 0 && !slices.Contains(sub.Versions, versionNumber) {
 		return nil, nil, nil, empty, denied()
 	}
 	serviceKey := typ + "/" + service.Code

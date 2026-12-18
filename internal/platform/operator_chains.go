@@ -1,10 +1,12 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -202,7 +204,7 @@ func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note st
 	return o.addChain(rq, v, raw, nil, note), "", nil
 }
 
-// chainView 是链路版本的公开信息，不含取数路径与加工参数。
+// chainView 是链路版本的概要，步骤另由 chainFlow 给出。
 func (c *operatorChain) chainView() body {
 	out := body{"version": c.Version, "unitVersion": c.UnitVersion, "changeNote": c.ChangeNote, "publishedAt": c.At, "publishedBy": c.By}
 	if c.ByName != "" {
@@ -213,6 +215,29 @@ func (c *operatorChain) chainView() body {
 		out["steps"] = len(p.Chain.Calls)
 	}
 	return out
+}
+
+// chainCatalog 列出当前账号可见的算子链路：每个已发布单元使用中的链路版本、所属单元、发布时间与完整步骤。
+// 还没有链路或不需要链路的单元不在清单中，其状态在单元页查看。
+func (s *Server) chainCatalog(rq *request) body {
+	items := []body{}
+	for code, o := range rq.tenant.Resources["scenes"] {
+		if rq.objectAccess(o) == "" || o.CurrentVersion == nil {
+			continue
+		}
+		state, _, chain := o.unitChainState()
+		if chain == nil {
+			continue
+		}
+		item := chain.chainView()
+		item["code"], item["name"], item["currentVersion"], item["state"] = code, nameOf(o.Config), *o.CurrentVersion, state
+		item["flow"] = s.chainFlow(rq, o, chain)
+		items = append(items, item)
+	}
+	slices.SortFunc(items, func(a, b body) int {
+		return cmp.Or(b["publishedAt"].(time.Time).Compare(a["publishedAt"].(time.Time)), strings.Compare(a["code"].(string), b["code"].(string)))
+	})
+	return listing(items)
 }
 
 // operatorChains 处理分析单元的链路版本：GET 返回版本列表、当前状态以及能否发布；POST 把最近一次编排单独发布为新版本。

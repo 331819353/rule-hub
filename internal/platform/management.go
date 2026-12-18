@@ -175,7 +175,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "当前发布版本无法下线", "")
 		}
 		if locking := releasesLocking(rq.tenant, kind, o.Code, num); len(locking) > 0 {
-			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", fmt.Sprintf("该版本已被 %d 个 Release 锁定，不能下线", len(locking)), "")
+			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", fmt.Sprintf("该版本已被 %d 个发行版锁定，不能下线", len(locking)), "")
 		}
 		for candidateKind, objects := range rq.tenant.Resources {
 			for _, candidate := range objects {

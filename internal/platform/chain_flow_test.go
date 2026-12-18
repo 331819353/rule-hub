@@ -1,0 +1,65 @@
+package platform
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"rulehub/internal/engine"
+)
+
+// TestReadFlowCalls 覆盖字面量中的引号与括号、参数引用、具名实参和带后续参数的子链。
+func TestReadFlowCalls(t *testing.T) {
+	text := `datasource("订单").filter("金额(元)","gte",param("min",10)).join(datasource("门店").filter("状态","a\".b)"),"门店","编号","left").use("grade",2,{"line":param("x")}).limit(5,true)`
+	calls, rest, err := readFlowCalls(text)
+	if err != nil || rest != "" || len(calls) != 5 {
+		t.Fatal(calls, rest, err)
+	}
+	if got := calls[1].summary(); got != "金额(元) 大于等于 参数「min」" {
+		t.Fatal(got)
+	}
+	if inner := calls[2].args[0].chain; len(inner) != 2 || inner[1].summary() != `状态 等于 a".b)` || calls[2].summary() != "门店、编号、left" {
+		t.Fatal(calls[2])
+	}
+	if calls[3].title(map[string]string{"grade": "评级"}) != "评级 v2" || calls[4].summary() != "前 5 项，保留末位并列" {
+		t.Fatal(calls[3], calls[4])
+	}
+	if _, _, err := readFlowCalls(`datasource("订单"`); err == nil {
+		t.Fatal("unterminated text must fail")
+	}
+}
+
+// TestChainFlow 核对两种链路还原后的结构：加工调用统一引用编号并附规则；旧版指标的右侧数据单独成组后汇入。
+func TestChainFlow(t *testing.T) {
+	flow := chainFlow{Names: map[string]string{}}
+	dict := chainDictionary{Datasets: map[string]string{"ds_a": "订单", "ds_b": "人数"}, Fields: map[string][]chainField{"ds_a": {{"fld_1", "城市", "string"}, {"fld_2", "金额", "number"}}, "ds_b": {{"fld_3", "人次", "number"}}}}
+	flow.addCalls(&previewChain{Inputs: map[string]string{"d1": "ds_a", "d2": "ds_b"}, Calls: []previewCall{
+		{ID: "p1", Args: json.RawMessage(`{"dataset":"ds_b","name":"有效人数","steps":[{"op":"Filter","ruleRef":"L1"}]}`)},
+		{ID: "p2", Args: json.RawMessage(`{"dataset":"d1","steps":[{"op":"join","with":"有效人数","ruleRef":"L2、S1"},{"op":"sort","orderBy":[{"field":"fld_2"}]}]}`)},
+	}}, dict)
+	flow.addRules(engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "有效"}, {Title: "关联"}, {Title: "未使用"}}, StyleCards: []engine.RuleCard{{Title: "展示"}}})
+	second := flow.Datasets[1]
+	if flow.Datasets[0].Input != "d2" || flow.Datasets[0].Steps[0].Op != "filter" || second.Steps[0].Detail["with"] != "p1" || len(second.Columns) != 1 || second.Columns[0].Label != "金额" {
+		t.Fatalf("%+v", flow)
+	}
+	if len(flow.Rules) != 3 || flow.Rules[1].Title != "关联" || flow.Rules[2].Ref != "S1" {
+		t.Fatalf("%+v", flow.Rules)
+	}
+
+	legacy := chainFlow{Names: map[string]string{}}
+	legacy.addMeasure("m1", engine.Measure{Label: "人均", Unit: "元", Precision: 2, Formula: "ratio",
+		Left: engine.MeasureInput{Dataset: "ds_a", Field: "fld_2", Op: "sum", By: []string{"fld_1"}}, Right: &engine.MeasureInput{Dataset: "ds_b", Field: "fld_3", Op: "sum"},
+		Steps: []engine.OperatorStep{{Op: "sort", Order: "desc"}}}, dict)
+	if len(legacy.Datasets) != 2 {
+		t.Fatalf("%+v", legacy)
+	}
+	right, main := legacy.Datasets[0], legacy.Datasets[1]
+	var titles []string
+	for _, step := range main.Steps {
+		titles = append(titles, strings.TrimSpace(step.Title+" "+step.Summary))
+	}
+	if right.Source != "人数" || main.Source != "订单" || main.Steps[2].Detail["with"] != right.ID || main.Output != "单位 元，保留 2 位小数" ||
+		strings.Join(titles, "|") != "按字段分组 城市|求和 金额|比值|排序 从大到小" {
+		t.Fatalf("%+v", legacy)
+	}
+}

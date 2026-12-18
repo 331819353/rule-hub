@@ -245,6 +245,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	if chain.Format != previewChainFormat || len(chain.Calls) == 0 {
 		return unit, nil, blockedPlan("无法读取已发布的算子链路，请重新发布该分析单元")
 	}
+	unit.run.Steps = len(chain.Calls)
 	job := &unitAnalysisJob{title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
 	byScope := map[string]string{}
 	for id, scope := range chain.Inputs {
@@ -264,6 +265,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 		if !ok {
 			return unit, nil, denied()
 		}
+		unit.run.SourceRows += len(sample.Rows)
 		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample)
 		job.inputs[len(job.inputs)-1].ID = id
 		job.ids[scope] = id
@@ -278,6 +280,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	report := &topicConclusionReport{Title: in.unit.Title, Method: "compiled"}
 	for _, i := range finals {
 		d := outputs[i]
+		unit.run.OutputRows += d.Table.Total
 		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset)))
 		for _, f := range replayFacts(unit.SectionCode, unit.SectionCode+"/"+processed[i].ID, d) {
 			unit.facts = append(unit.facts, f)

@@ -11,7 +11,7 @@ import (
 	"rulehub/internal/engine"
 )
 
-// Release 是主题对外提供服务的版本：发布时锁定当时的主题版本、各分析单元版本与算子链路版本，之后上游再发布也不受影响，
+// Release 是主题对外提供服务的版本：发布时锁定当时的主题版本、各分析单元版本与算子链路版本，连同它们用到的数据集与算子版本，之后上游再发布也不受影响，
 // 直到再次发布或切回旧 Release。它保存为主题受管结论服务的版本，接口地址与 API Key 授权保持不变。
 
 // releaseUnit 是 Release 锁定的一个分析单元及其链路版本。
@@ -32,7 +32,9 @@ type releaseUnit struct {
 type releaseCandidate struct {
 	TopicVersion int           `json:"topicVersion"`
 	Units        []releaseUnit `json:"units"`
-	Problems     []string      `json:"problems,omitempty"`
+	// Assets 是各单元与链路用到的数据集和算子版本。
+	Assets   []releaseAsset `json:"assets"`
+	Problems []string       `json:"problems,omitempty"`
 	// Changed 为假表示与当前 Release 锁定的版本完全相同。
 	Changed bool   `json:"changed"`
 	Digest  string `json:"digest"`
@@ -58,7 +60,7 @@ func managedService(t *tenantState, topicCode string) *object {
 
 // releaseCandidate 汇总主题最新版本及其单元、链路的最新版本，并列出不能发布的原因。
 func (s *Server) releaseCandidate(rq *request, o *object, types []string) (releaseCandidate, error) {
-	out := releaseCandidate{Units: []releaseUnit{}}
+	out := releaseCandidate{Units: []releaseUnit{}, Assets: []releaseAsset{}}
 	topicVersion := (reference{"topics", o.Code, 0}).storedSnapshot(rq.tenant)
 	if topicVersion == nil {
 		out.Problems = append(out.Problems, "分析主题还没有发布版本，请先在主题页发布。")
@@ -96,6 +98,7 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		}
 		out.Units = append(out.Units, unit)
 	}
+	out.Assets = s.releaseAssets(rq, out.Units)
 	if len(out.Problems) > 0 {
 		return out, nil
 	}
@@ -119,11 +122,12 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		return out, err
 	}
 	out.locked = raw
-	out.Digest = jsonFingerprint([]any{rq.tenant.ID, o.Code, out.TopicVersion, out.Units, jsonDigest(raw)})
+	out.Digest = jsonFingerprint([]any{rq.tenant.ID, o.Code, out.TopicVersion, out.Units, out.Assets, jsonDigest(raw)})
 	out.Changed = true
 	if service := managedService(rq.tenant, o.Code); service != nil && service.CurrentVersion != nil {
-		topicNumber, units := lockedVersions(rq.tenant, o.Code, service.Versions[*service.CurrentVersion])
-		out.Changed = topicNumber != out.TopicVersion || !slices.EqualFunc(units, out.Units, func(a, b releaseUnit) bool {
+		live := service.Versions[*service.CurrentVersion]
+		topicNumber, units := lockedVersions(rq.tenant, o.Code, live)
+		out.Changed = !sameAssets(s.lockedAssets(rq, live, units), out.Assets) || topicNumber != out.TopicVersion || !slices.EqualFunc(units, out.Units, func(a, b releaseUnit) bool {
 			return a.SectionCode == b.SectionCode && a.Code == b.Code && a.Version == b.Version && a.Chain == b.Chain
 		})
 	}
@@ -201,7 +205,7 @@ func (s *Server) buildRelease(rq *request, o *object, candidate releaseCandidate
 		return nil, missing()
 	}
 	topicRef := reference{"topics", o.Code, candidate.TopicVersion}
-	manifest := &releaseManifest{Current: map[string]int{"topics/" + o.Code: candidate.TopicVersion}, Dependencies: []releaseDependency{dependencyAt(topicRef, topicVersion)}}
+	manifest := &releaseManifest{Current: map[string]int{"topics/" + o.Code: candidate.TopicVersion}, Dependencies: []releaseDependency{dependencyAt(topicRef, topicVersion)}, Assets: candidate.Assets}
 	for _, unit := range candidate.Units {
 		manifest.Current["scenes/"+unit.Code] = unit.Version
 		if unit.Chain > 0 {
@@ -295,7 +299,10 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 			slices.Reverse(numbers)
 			for _, n := range numbers {
 				if !service.Versions[n].Retired {
-					items = append(items, releaseView(rq.tenant, o.Code, service, service.Versions[n]))
+					item := releaseView(rq.tenant, o.Code, service, service.Versions[n])
+					_, units := lockedVersions(rq.tenant, o.Code, service.Versions[n])
+					item["assets"] = s.lockedAssets(rq, service.Versions[n], units)
+					items = append(items, item)
 				}
 			}
 			out["items"], out["currentVersion"] = items, service.CurrentVersion
@@ -304,6 +311,7 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 		if err != nil {
 			return nil, 0, err
 		}
+		candidate.Assets = withLatest(rq.tenant, candidate.Assets)
 		out["candidate"], out["canPublish"] = candidate, rq.canManageObject("topics", o)
 		return out, 200, nil
 	}
@@ -347,7 +355,7 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 		current = service.CurrentVersion
 	}
 	if (input.Expected == nil) != (current == nil) || current != nil && *input.Expected != *current {
-		return nil, 0, issue(409, "VERSION_CONFLICT", "当前 Release 已变化，请刷新后重试", "/expectedCurrentVersion")
+		return nil, 0, issue(409, "VERSION_CONFLICT", "当前发行版已变化，请刷新后重试", "/expectedCurrentVersion")
 	}
 	if len(parts) == 1 && parts[0] == "deactivate" {
 		if current == nil {

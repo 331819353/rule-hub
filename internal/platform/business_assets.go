@@ -1276,7 +1276,7 @@ func (t *tenantState) updateAssetProfile(rq *request, id string, p assetProfile)
 	}
 	if p.Name != nil {
 		if a.Flow != nil {
-			return invalid("加工结果的名称由加工流程决定，请在流程中修改", "/name")
+			return invalid("加工结果的名称随来源定义，不能修改", "/name")
 		}
 		name := strings.TrimSpace(*p.Name)
 		if name == "" || len([]rune(name)) > 40 {
