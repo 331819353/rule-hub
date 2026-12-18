@@ -119,6 +119,29 @@ TOOL_LABELS = {
     "submit_review": "提交复核结果",
 }
 
+# 工具 → 业务步骤。页面按步骤向业务人员显示进度，不依赖日志文字；未列出的工具不改变当前步骤。
+TOOL_STEPS = {
+    "process_dataset": "process",
+    "declare_assertions": "process",
+    "search_operators": "process",
+    "request_operator": "process",
+    "verify_processing": "check",
+    "compute": "analyze",
+    "query_dataset": "analyze",
+    "test_operator": "test",
+    "test_composition": "test",
+}
+
+
+def tool_step(name: str) -> str:
+    """工具对应的业务步骤：读取上下文为 read，提交为 submit，其余查 TOOL_STEPS。"""
+    if name.startswith("get_"):
+        return "read"
+    if name.startswith("submit_"):
+        return "submit"
+    return TOOL_STEPS.get(name, "")
+
+
 # 平台重试时通过 X-RuleHub-Pi-Feedback 传来的反馈代码 → 给模型的补充说明。
 REPAIR_FEEDBACK = {
     "retry_turn_limit": "上次运行在允许的轮次内没有完成。请先快速读取上下文与核心汇总，尽早提交最小可校验的结论，避免反复修改。",
@@ -160,7 +183,7 @@ class RunRequest:
 class RunEvents:
     """运行过程的回调。均为可选：未设置时不产生对应输出。"""
 
-    activity: Callable[[str, str, int], None] | None = None  # (stage, message, modelAttempt)
+    activity: Callable[[str, str, int, str], None] | None = None  # (stage, message, modelAttempt, step)
     delta: Callable[[dict[str, Any]], None] | None = None  # 结论结构化增量
     reset: Callable[[], None] | None = None  # 已流出的结论作废（提交被退回）
 
@@ -222,7 +245,8 @@ def _rejection_feedback(payload: Any, fallback: str) -> str:
         if isinstance(payload.get("feedback"), str) and payload["feedback"].strip():
             parts.append(payload["feedback"].strip())
         if isinstance(payload.get("errors"), list):
-            errs = [e for e in payload["errors"] if isinstance(e, str) and e.strip()]
+            # 平台常把同一段说明同时放在 feedback 与 errors；只补充说明中没有的条目，避免原文重复一遍。
+            errs = [e.strip() for e in payload["errors"] if isinstance(e, str) and e.strip() and not any(e.strip() in p for p in parts)]
             if errs:
                 parts.append("；".join(errs))
         if not parts and isinstance(payload.get("message"), str) and payload["message"].strip():
@@ -371,12 +395,12 @@ class RunState:
             raise McpError(f"MCP server did not expose a {prefix}* tool", "missing_submit_tool")
         return names[0] if names else preferred
 
-    def log(self, message: str, stage: str | None = None, attempt: int = 0) -> None:
-        """写一条进度日志（仅在调用方要求进度流时）。"""
+    def log(self, message: str, stage: str | None = None, attempt: int = 0, step: str = "") -> None:
+        """写一条进度日志（仅在调用方要求进度流时）。step 为业务步骤，空值表示沿用当前步骤。"""
         at = stage or self.stage
         if not self.events.activity or not message or at not in STAGES:
             return
-        self.events.activity(at, clip_activity(message), attempt)
+        self.events.activity(at, clip_activity(message), attempt, step)
 
     def reset_stream(self) -> None:
         """已流出的结论作废：通知调用方暂停实时片段，最终消息补发完整答案。"""
@@ -525,14 +549,14 @@ class RuleHubRunMiddleware(AgentMiddleware):
         if is_submit:
             run.submissions += 1
             run.stage = "validating"
-            run.log(f"第 {run.submissions} 次提交「{label}」。", "validating")
+            run.log(f"第 {run.submissions} 次提交「{label}」。", "validating", step="submit")
             last_chance = (run.submissions >= MAX_SUBMISSIONS or
                            run.turns >= MAX_TURNS + min((run.rejected + 1) * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS))
             args = {**args, FINAL_SUBMISSION_ARG: last_chance}
         else:
             run.stage = "executing"
             summary = summarize_args(args)
-            run.log(f"调用「{label}」{'：' + summary if summary else ''}", "executing")
+            run.log(f"调用「{label}」{'：' + summary if summary else ''}", "executing", step=tool_step(name))
         started = time.monotonic()
         try:
             result = await run.client.call_tool(name, args)
@@ -565,7 +589,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             feedback = f"提交的结论体积（{size} 字节）超出上限（{MAX_RESULT_BYTES} 字节），请精简后重新提交。"
             return self._reject(f"第 {run.submissions} 次提交未通过校验，退回修正：{feedback}", feedback, call_id)
         run.completed = value
-        run.log(f"第 {run.submissions} 次提交已交付。", "reviewing")
+        run.log(f"第 {run.submissions} 次提交已交付。", "reviewing", step="submit")
         run.stage = "completed"
         return reply("结论已通过校验并交付。")
 
@@ -576,7 +600,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run.tool_errors += 1
         run.stage = "repairing"
         run.reset_stream()
-        run.log(message, "repairing")
+        run.log(message, "repairing", step="revise")
         return ToolMessage(content=feedback, tool_call_id=call_id, name=run.submit_tool, status="error")
 
     def _gate_submit(self, state: Any, call_id: str) -> str:
@@ -638,10 +662,14 @@ class StreamTracker:
             entry["args"] += delta
             if entry["name"] == self.run.submit_tool:
                 self._submit_delta(index, delta)
+                # 撰写提交内容往往是最长的一段，只报告真实字数，不输出未核对的正文。
+                if delta and time.monotonic() - entry["at"] >= 1:
+                    entry["at"] = time.monotonic()
+                    self.run.log(f"正在撰写提交内容（已写 {len(entry['args'])} 字）。", attempt=entry["id"], step="write")
             elif delta and time.monotonic() - entry["at"] >= 1:
                 entry["at"] = time.monotonic()
                 label = self.run.labels.get(entry["name"], entry["name"] or "工具调用")
-                self.run.log(f"正在编写「{label}」的参数（已写 {len(entry['args'])} 字）：{clip_activity(entry['args'], 'tail', 240)}", attempt=entry["id"])
+                self.run.log(f"正在编写「{label}」的参数（已写 {len(entry['args'])} 字）：{clip_activity(entry['args'], 'tail', 240)}", attempt=entry["id"], step=tool_step(entry["name"]))
 
     def _submit_delta(self, index: int, delta: str) -> None:
         """提交工具的参数逐段送入结论解析器；新的提交草稿开始时作废已流出的结论。"""

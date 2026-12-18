@@ -15,6 +15,8 @@ const (
 	chainRunService     = "service"
 	// chainRunLimit 是执行记录页一次读取的条数。
 	chainRunLimit = 200
+	// chainRunCancelled 是主动停止或被新任务取代的执行原因，执行记录页据此与失败区分。
+	chainRunCancelled = "执行已取消"
 )
 
 // chainRunStats 是一次链路执行的规模：加工步骤数、读取行数与最终输出行数。
@@ -45,7 +47,7 @@ func chainRunError(err error) string {
 		return ""
 	}
 	if errors.Is(err, context.Canceled) {
-		return "执行已取消"
+		return chainRunCancelled
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "执行超时"
@@ -80,7 +82,8 @@ func reportRunStats(report *topicConclusionReport) (steps, rows int) {
 	consumed := map[string]bool{}
 	for _, p := range report.ProcessedDatasets {
 		if p.SupersededBy == "" {
-			steps++
+			// 一个结果集可以由多步加工得到，与发布确认、链路图按相同口径计步。
+			steps += max(len(p.Steps), 1)
 			for _, id := range p.upstream() {
 				consumed[id] = consumed[id] || id != p.ID
 			}
@@ -151,6 +154,9 @@ func (s *Server) chainRuns(rq *request) (any, int, error) {
 			if value != "" {
 				item[key] = value
 			}
+		}
+		if failure == chainRunCancelled {
+			item["cancelled"] = true
 		}
 		for key, value := range map[string]int{"unitVersion": unitVersion, "chainVersion": chainVersion, "releaseVersion": releaseVersion} {
 			if value != 0 {

@@ -95,7 +95,7 @@ function describeStep(step: ProcessedStep): string {
     case 'select':
       return `保留 ${list(d.fields).length} 个字段`
     case 'limit':
-      return `保留前 ${textValue(d.count)} 行`
+      return `保留前 ${textValue(d.count)} 行${d.tied ? `，另有 ${textValue(d.tied)} 行与最后一名并列，未保留` : ''}`
     case 'window': {
       const parts = list(d.partitionBy).map(textValue).join('、')
       const fns = list(d.windows).map(w => textValue((w as Record<string, unknown>).alias)).join('、')
@@ -215,7 +215,7 @@ const verificationLabels: Record<string, { text: string; tone: string }> = {
   failed: { text: '加工核验未通过', tone: 'critical' },
 }
 
-const levelLabels: Record<string, string> = { polish: '润色断言', agent: 'Agent 自声明断言', none: '无断言' }
+const levelLabels: Record<string, string> = { polish: '润色时生成的核对项', agent: '智能体补充的核对项', none: '没有核对项' }
 
 const assertionLabels: Record<string, string> = {
   passed: '通过', failed: '未通过', not_applicable: '无法检查', unchecked: '未检查',
@@ -234,15 +234,15 @@ export function VerificationSummary({ report }: { report: ProcessingVerification
   const statementsPassed = report.rules.reduce((sum, rule) => sum + (rule.statements?.filter(a => a.status === 'passed').length ?? 0), 0)
   return <details className="rule-flow-disclosure" open={report.status === 'unverified' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
-      {' '}{report.rules.length} 条规则 · 断言 {passed}/{checked} 通过
+      {' '}{report.rules.length} 条规则{checked > 0 ? ` · 核对项 ${passed}/${checked} 通过` : ''}
       {statements > 0 ? ` · 表述 ${statementsPassed}/${statements} 符合` : ''}
-      {report.gateRejections ? ` · 退回修正 ${report.gateRejections} 次` : ''}</summary>
+      {report.gateRejections ? ` · 交付前已自动修正 ${report.gateRejections} 次` : ''}</summary>
     <div className="processed-datasets">
       {report.coverage && <section className="processed-dataset">
         <strong>规则覆盖</strong>
         <ul className="rule-flow-notes">
           <li>规则 {report.coverage.rules} 条：已实现 {report.coverage.implemented}，说明无需加工 {report.coverage.waived}，未实现 {report.coverage.unimplemented}</li>
-          <li>有断言的规则 {report.coverage.withAssertions} 条，断言 {report.coverage.passed}/{report.coverage.assertions} 通过
+          <li>有核对项的规则 {report.coverage.withAssertions} 条，核对项 {report.coverage.passed}/{report.coverage.assertions} 通过
             {report.coverage.statements > 0 ? `，表述 ${report.coverage.statementsPassed}/${report.coverage.statements} 符合` : ''}</li>
           {report.coverage.applicableRows > 0 && <li>规则适用的源数据 {report.coverage.applicableRows} 行，加工实际使用 {report.coverage.coveredRows} 行（{Math.round(report.coverage.coveredRows / report.coverage.applicableRows * 100)}%）</li>}
           {!!report.downgraded && <li>{report.downgraded} 个加工结果由 SQL 生成，无法逐行追溯，相关规则未做逐行核对</li>}
@@ -305,7 +305,7 @@ export function NumberCheckSummary({ check }: { check: NumberCheck }) {
   return <details className="rule-flow-disclosure" open={check.status !== 'passed' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
       {' '}数字溯源 {check.matched}/{check.total}（{rate}%）
-      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 退回修正 ${check.rejections} 次` : ''}</summary>
+      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 交付前已自动修正 ${check.rejections} 次` : ''}</summary>
     <div className="processed-datasets">
       {!!check.unmatched?.length && <section className="processed-dataset">
         <strong>无法溯源（{check.total - check.matched}）</strong>
@@ -406,7 +406,7 @@ export function RecomputeSummary({ check }: { check: RecomputeCheck }) {
       {check.thresholds ? ` · 规则阈值 ${check.thresholds}` : ''}
       {check.mismatched ? ` · 差异 ${check.mismatched}` : ''}{check.disputed ? ` · 争议 ${check.disputed}` : ''}
       {check.upheld ? ` · 仲裁维持 ${check.upheld}` : ''}
-      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 退回修正 ${check.rejections} 次` : ''}</summary>
+      {check.mode === 'audit' ? ' · 审计模式' : ''}{check.rejections ? ` · 交付前已自动修正 ${check.rejections} 次` : ''}</summary>
     <div className="processed-datasets">
       {!!check.notes?.length && <ul className="rule-flow-notes">{check.notes.map((note, i) => <li key={i} className="muted">{note}</li>)}</ul>}
       {!!claims.length && <ul className="rule-flow-notes">{claims.map(claim => {

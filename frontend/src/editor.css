@@ -7,6 +7,10 @@
 /* Keep saving and publishing adjacent, with a visible boundary from ownership and deletion. */
 .editor-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); }
 .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-inline-start: var(--space-3); border-inline-start: 1px solid var(--stroke); }
+/* 操作较多，内容区不足 72rem 时固定独占一行：新建、自动保存前后的页头高度一致，页签不会在点击时移位。 */
+@container (max-width: 72rem) {
+  .page-head > .actions:has(> .editor-tools) { flex-basis: 100%; }
+}
 @container (max-width: 52rem) {
   .page-head > .actions:has(> .editor-tools), .card-heading > .actions:has(> .editor-tools) { flex-basis: 100%; }
   .editor-tools { width: 100%; justify-content: space-between; }
@@ -86,9 +90,18 @@
   .rule-draft-panel { grid-row: span 2; grid-template-rows: subgrid; }
 }
 .rule-flow-results { display: grid; min-width: 0; gap: var(--section-gap); }
-.rule-polish-activity { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
-.rule-polish-activity strong { display: inline-flex; align-items: center; gap: var(--space-2); }
-.rule-polish-activity .progress-spinner { color: var(--accent); }
+/* 智能体任务进度：阶段横向排列，宽度不足时换行；下方是当前动作、已用时间与停止。 */
+.agent-progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; padding: var(--gap); border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-subtle); }
+.agent-progress .progress-spinner { color: var(--accent); }
+.agent-phases { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--gap); margin: 0; padding: 0; list-style: none; }
+.agent-phases > li { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--font-small); white-space: nowrap; }
+.agent-phases > li[data-state="done"] { color: var(--success-text); }
+.agent-phases > li[data-state="active"] { color: var(--heading); font-weight: var(--weight-strong); }
+.agent-phases > li[data-state="stopped"] { color: var(--warning-text, var(--text)); }
+.agent-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--gap); }
+.agent-status > p { flex: 1 1 12rem; min-width: 0; color: var(--heading); }
+.agent-elapsed { color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+.agent-progress .rule-polish-log { background: var(--surface); margin-block-start: var(--space-2); }
 /* The work log scrolls within a bounded height; each entry keeps its time in a fixed column. */
 .rule-polish-log {
   display: grid;

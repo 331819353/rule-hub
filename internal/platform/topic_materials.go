@@ -139,14 +139,27 @@ func (h *analysisTopicMCPHandler) materialTools() []mcpToolDefinition {
 // 返回的 feedback 非空表示退回。
 func (h *analysisTopicMCPHandler) checkNumbers(report *topicConclusionReport, final bool) (feedback string) {
 	check := checkConclusionNumbers(report, h.data.numberLedger(), numberCheckEnforce)
+	// 各单元规则对金额单位的要求同样约束主题结论。
+	requirements := []string{h.topicDesign}
+	for _, unit := range h.units {
+		if unit.analysis != nil {
+			requirements = append(requirements, unit.analysis.unitTexts()...)
+		}
+	}
+	wording := moneyUnitFeedback(report, requirements)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	retry := !final && h.numberRejections < numberGateMaxRejects
 	if check.Status == numberCheckUnmatched {
-		if !final && h.numberRejections < numberGateMaxRejects {
+		if retry {
 			h.numberRejections++
-			return check.gateFeedback()
+			return strings.TrimSpace(check.gateFeedback() + "\n" + wording)
 		}
 		check.Status = numberCheckUnverified
+	}
+	if wording != "" && retry {
+		h.numberRejections++
+		return wording
 	}
 	check.Rejections = h.numberRejections
 	report.NumberCheck = check
@@ -171,7 +184,7 @@ func (s *Server) composeDeep(ctx context.Context, topic topicConfig, units []top
 	if sink := conclusionStatusSinkFromContext(ctx); sink != nil {
 		_ = sink.SendStatus(conclusionStatus{Stage: "synthesizing", Message: "各模块结论已完成，正在按设计思路综合分析…"})
 	}
-	_ = rulePreviewActivity(ctx, "executing", "各单元结论与加工后的数据已就绪，开始按主题设计思路综合分析。")
+	_ = rulePreviewStep(ctx, "executing", "analyze", "各单元结论与加工后的数据已就绪，开始按主题设计思路综合分析。")
 	// 综合稿可能被退回或改用单元结论，不把中间稿转发给调用方。
 	workCtx := withoutConclusionRelay(ctx)
 	if deadline, ok := ctx.Deadline(); ok {

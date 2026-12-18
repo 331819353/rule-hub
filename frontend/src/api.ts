@@ -290,8 +290,15 @@ export function isAPITable(table?: SourceTable) {
   return table?.connectorType === 'api' || (!table?.connectorType && table?.kind === 'apiResult')
 }
 
-export function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
-  return collect<SourceTable>(base + '/result-tables', signal)
+/** 按名称排序，含数字的名称按数值比较；各处的来源与数据集选项因此顺序稳定、便于查找。 */
+export function byName(a?: string, b?: string) {
+  return (a ?? '').localeCompare(b ?? '', 'zh-CN', { numeric: true })
+}
+
+/** 可用的结果表与数据集，按来源、名称排序。 */
+export async function getTables(base: string, signal?: AbortSignal): Promise<SourceTable[]> {
+  const tables = await collect<SourceTable>(base + '/result-tables', signal)
+  return tables.sort((a, b) => byName(a.sourceName, b.sourceName) || byName(a.name, b.name))
 }
 
 export function listSourceDatasets(base: string, sourceId: string, q = '', signal?: AbortSignal): Promise<SourceTable[]> {

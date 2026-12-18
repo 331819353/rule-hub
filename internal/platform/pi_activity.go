@@ -17,6 +17,24 @@ type piActivity struct {
 	Stage        string `json:"stage"`
 	Message      string `json:"message"`
 	ModelAttempt int    `json:"modelAttempt"`
+	// Step 是面向业务人员的步骤标识，页面据此显示进度；空值表示沿用当前步骤。
+	Step string `json:"step,omitempty"`
+}
+
+// activitySteps 是可以传到页面的业务步骤：读取、加工、核对、分析、撰写、提交核对、修正、独立复核、试算。
+var activitySteps = map[string]bool{
+	"read": true, "process": true, "check": true, "analyze": true, "write": true, "submit": true, "revise": true, "review": true, "test": true,
+}
+
+// activityForStep 让一段子任务的全部日志归到同一业务步骤，避免子任务自己的读取、提交让主进度来回跳动。
+func activityForStep(activity func(piActivity) error, step string) func(piActivity) error {
+	if activity == nil {
+		return nil
+	}
+	return func(event piActivity) error {
+		event.Step = step
+		return activity(event)
+	}
 }
 
 type piPreviewActivityKey struct{}
@@ -32,8 +50,13 @@ func (rq *request) acceptRulePreviewActivity() {
 
 // rulePreviewActivity sends platform observations only for an opted-in preview.
 func rulePreviewActivity(ctx context.Context, stage, message string) error {
+	return rulePreviewStep(ctx, stage, "", message)
+}
+
+// rulePreviewStep 与 rulePreviewActivity 相同，并标明所属的业务步骤。
+func rulePreviewStep(ctx context.Context, stage, step, message string) error {
 	if stream, ok := ctx.Value(piPreviewActivityKey{}).(*previewStream); ok {
-		return stream.sendPiActivity(piActivity{Stage: stage, Message: message})
+		return stream.sendPiActivity(piActivity{Stage: stage, Step: step, Message: message})
 	}
 	return nil
 }
@@ -49,6 +72,9 @@ func (stream *previewStream) sendPiActivity(event piActivity) error {
 	data := body{"stage": event.Stage, "message": event.Message, "timestamp": time.Now().UTC()}
 	if event.ModelAttempt > 0 {
 		data["modelAttempt"] = event.ModelAttempt
+	}
+	if activitySteps[event.Step] {
+		data["step"] = event.Step
 	}
 	return stream.sendData(data)
 }

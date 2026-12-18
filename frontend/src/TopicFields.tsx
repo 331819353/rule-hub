@@ -261,9 +261,9 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
               <TextInput label="章节展示标题" value={textValue(section.title)} readOnly={readOnly} maxLength={120}
                 placeholder={textValue(unit?.config?.name) || textValue(section.sceneCode)}
                 onChange={event => updateSection(index, { title: event.target.value })} />
-              <TextInput label="章节编码（sectionCode）" value={code} readOnly={readOnly} required pattern="[A-Za-z0-9_\-]+"
+              <TextInput label="章节编码" value={code} readOnly={readOnly} required pattern="[A-Za-z0-9_\-]+"
                 aria-invalid={codeInvalid || undefined}
-                hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '外部接口按 sectionCode 指定单章节查询时使用。'}
+                hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '已自动生成，一般无需修改。外部系统通过接口只查询这一章节时使用（参数 sectionCode）。'}
                 onChange={event => updateSection(index, { sectionCode: event.target.value })} />
             </div>
             {latest?.chain?.state === 'stale' && <Guidance tone="warning">单元已更新到 v{latest.version}，算子链路还没有跟上，目前使用 v{latest.chain.unitVersion} 与链路 v{latest.chain.version}。请在该单元重新编排并发布链路。</Guidance>}

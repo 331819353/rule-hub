@@ -1680,6 +1680,8 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	// ledger. enforce sends untraceable figures back (at most twice), audit
 	// only records them.
 	var numbers *numberCheckReport
+	// 金额单位与数字出处一起核对，两类问题一次退回，避免多轮往返。
+	wording := moneyUnitFeedback(report, h.job.unitTexts())
 	if h.numberMode == numberCheckAudit || h.numberMode == numberCheckEnforce {
 		numbers = checkConclusionNumbers(report, h.numberLedger(), h.numberMode)
 		if numbers.Status == numberCheckUnmatched && h.numberMode == numberCheckEnforce {
@@ -1687,12 +1689,23 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			if h.numberRejections < numberGateMaxRejects && !final {
 				h.numberRejections++
 				h.mu.Unlock()
-				feedback := numbers.gateFeedback()
+				feedback := strings.TrimSpace(numbers.gateFeedback() + "\n" + wording)
 				return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 			}
 			numbers.Rejections = h.numberRejections
 			numbers.Status = numberCheckUnverified
 			h.mu.Unlock()
+		}
+	}
+	if wording != "" && !final {
+		h.mu.Lock()
+		reject := h.numberRejections < numberGateMaxRejects
+		if reject {
+			h.numberRejections++
+		}
+		h.mu.Unlock()
+		if reject {
+			return mcpToolError(body{"accepted": false, "errors": []string{wording}, "feedback": wording})
 		}
 	}
 	// Independent recompute: a separate agent derives the conclusion's figures

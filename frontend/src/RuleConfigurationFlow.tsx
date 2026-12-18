@@ -1,12 +1,12 @@
 import { FilePenLine, Sparkles, ChartNoAxesCombined, ChevronDown, RefreshCw } from 'lucide-react'
 import { createPortal } from 'react-dom'
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
-import { admin, adminPreviewStream, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from 'react'
+import { admin, arrayValue, textValue, type JsonObject, type Resource, type SourceTable } from './api'
 import { published } from './ConfigFields'
 import { ChartView, RuleEffectResults, type PreviewHistoryMeta, type PreviewHistoryResponse, type RulePreviewRunRequest, type UnitConclusionResponse } from './EffectResult'
 import { ParameterInputs, makeParams } from './Preview'
 import { parameterAssetDefault, parameterDeclaration, unitParameterBindings, type ParameterAsset } from './parameterAssetConfig'
-import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
+import { PreviewProcessingNotice, runAgentTask, stopAgentTask } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { ChainButton, ProcessedData } from './ProcessingChains'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
@@ -185,9 +185,9 @@ function StatementQualifications({ items }: { items?: StatementQualification[] }
   if (!items?.length) return null
   const qualified = items.filter(item => item.status === 'qualified').length
   return <details className="rule-flow-disclosure">
-    <summary>表述断言入库复核<span className="disclosure-count">{qualified}/{items.length} 合格</span></summary>
+    <summary>文案核对项的独立复核<span className="disclosure-count">{qualified}/{items.length} 合格</span></summary>
     <div className="rule-disclosure-content">
-      <p className="muted">独立阅读者仅依据规则原文梳理分支判定逻辑，平台在围绕各阈值抽样生成的数据上与表述断言逐行比较，检查分组是否覆盖全部情况、写错分支能否被发现；有问题时自动修订，修订版问题更少且保留全部对象时才采用。</p>
+      <p className="muted">独立阅读者仅依据规则原文梳理分支判定逻辑，平台在围绕各阈值抽样生成的数据上与文案核对项逐行比较，检查分组是否覆盖全部情况、写错分支能否被发现；有问题时自动修订，修订版问题更少且保留全部对象时才采用。</p>
       <ol className="rule-assertion-list">{items.map((item, i) => {
         const label = qualificationLabels[item.status] ?? { text: item.status, tone: 'info' }
         return <li key={i}>
@@ -215,15 +215,15 @@ function AssertionQualifications({ items, datasetNames }: { items?: AssertionQua
   if (!items?.length) return null
   const qualified = items.filter(item => item.status === 'qualified').length
   return <details className="rule-flow-disclosure">
-    <summary>断言入库复核<span className="disclosure-count">{qualified}/{items.length} 合格</span></summary>
+    <summary>核对项的独立复核<span className="disclosure-count">{qualified}/{items.length} 合格</span></summary>
     <div className="rule-disclosure-content">
-      <p className="muted">断言由独立编写者仅依据规则原文重写，并在自动生成的边界数据上运行：既要通过按规则实现的结果，也要识别出故意写错的实现（变异）；与润色时的理解不一致或识别不全时自动退回重写。</p>
+      <p className="muted">核对项由独立编写者仅依据规则原文重写，并用自动生成的边界数据检验：既要放行正确的计算，也要能发现故意写错的计算；与润色时的理解不一致或识别不全时自动退回重写。</p>
       <ol className="rule-assertion-list">{items.map((item, i) => {
         const label = qualificationLabels[item.status] ?? { text: item.status, tone: 'info' }
         return <li key={i}>
           <strong>{item.card} · {item.cardTitle}</strong>{datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
           {' '}<span className={`badge verify-${label.tone}`}>{label.text}</span>
-          <small className="muted"> 边界数据 {item.boundaryRows} 行 · 识别错误实现 {item.killed}/{item.mutants}{item.rounds > 1 ? ` · 重写 ${item.rounds - 1} 次` : ''}{item.source === 'polisher' ? ' · 沿用润色断言' : ''}</small>
+          <small className="muted"> 边界数据 {item.boundaryRows} 行 · 发现错误计算 {item.killed}/{item.mutants}{item.rounds > 1 ? ` · 重写 ${item.rounds - 1} 次` : ''}{item.source === 'polisher' ? ' · 沿用润色时的核对项' : ''}</small>
           {(!!item.survivors?.length || !!item.disagreements?.length || item.note) && <ul className="rule-flow-notes">
             {item.survivors?.map((s, j) => <li key={`s${j}`}>未识别：{s}</li>)}
             {item.disagreements?.map((s, j) => <li key={`d${j}`}>{s}</li>)}
@@ -299,23 +299,23 @@ function RuleAssertions({ cards, datasetNames, onToggle }: {
   const enabledCount = cards.reduce((sum, card) => sum + (card.assertions?.filter(item => !item.disabled).length ?? 0), 0)
   const missing = cards.filter(card => !card.assertions?.length).length
   return <details className="rule-flow-disclosure">
-    <summary>加工核验断言<span className="disclosure-count">{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}</span></summary>
+    <summary>自动核对项<span className="disclosure-count">{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}</span></summary>
     <div className="rule-disclosure-content">
-      <p className="muted">效果预览时，平台按已启用的断言独立核对 Agent 的数据加工是否符合规则；若某条自动生成的断言与业务意图不符，可取消勾选停用该断言。
-        {missing > 0 && ` ${missing} 条规则未生成断言，分析时由 Agent 在加工前自行声明（核验等级较低），重新润色可生成。`}</p>
+      <p className="muted">效果预览时，平台按已启用的核对项独立检查计算结果是否符合规则；某一项与业务意图不符时，可取消勾选停用。
+        {missing > 0 && ` ${missing} 条规则没有核对项，分析时由智能体自行补充（核对力度较低），重新润色可生成。`}</p>
       <ol className="rule-assertion-list">{cards.map((card, index) => <li key={index}>
         <strong>L{index + 1} · {card.title}</strong>
         {card.assertions?.length
           ? <ul className="rule-flow-notes">{card.assertions.map((item, i) => <li key={i} style={item.disabled ? { opacity: 0.65 } : undefined}>
             {onToggle ? <label className="check" style={{ display: 'inline-flex', verticalAlign: 'middle', marginInlineEnd: 6 }}>
-              <input type="checkbox" checked={!item.disabled} aria-label={`启用断言 ${item.description}`} onChange={() => onToggle(index, i)} />
+              <input type="checkbox" checked={!item.disabled} aria-label={`启用核对项 ${item.description}`} onChange={() => onToggle(index, i)} />
             </label> : null}
             <span style={item.disabled ? { textDecoration: 'line-through' } : undefined}>
               {item.description}{item.datasetId && datasetNames.size > 1 ? `（${datasetNames.get(item.datasetId) ?? item.datasetId}）` : ''}
             </span>
             {item.disabled && <> {' '}<Badge>已停用</Badge></>}
           </li>)}</ul>
-          : <p className="muted">未生成断言</p>}
+          : <p className="muted">没有核对项</p>}
       </li>)}</ol>
     </div>
   </details>
@@ -336,15 +336,15 @@ function RuleStatements({ cards, context, datasetNames, onToggle }: {
   const enabledCount = cards.reduce((sum, card) => sum + (card.statements?.filter(item => !item.disabled).length ?? 0), 0)
   if (!total) return null
   return <details className="rule-flow-disclosure">
-    <summary>结论表述断言<span className="disclosure-count">{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}</span></summary>
+    <summary>结论文案核对项<span className="disclosure-count">{enabledCount === total ? total : `启用 ${enabledCount}/${total}`}</span></summary>
     <div className="rule-disclosure-content">
       <p className="muted">效果预览提交结论时，平台按数据为每个对象判定应命中的规则分支，并核对结论中该对象的文案、数值、正负号、红色标注、顺序与对象范围；如某条断言过于严苛，可取消勾选停用。</p>
-      {!!context?.length && <p className="muted">需由 Agent 从数据中判断并提供：{context.map(item => `${item.name}（${item.description}）`).join('；')}</p>}
+      {!!context?.length && <p className="muted">由智能体从数据中判断并提供：{context.map(item => `${item.name}（${item.description}）`).join('；')}</p>}
       <ol className="rule-assertion-list">{cards.map((card, index) => !!card.statements?.length && <li key={index}>
         <strong>L{index + 1} · {card.title}</strong>
         <ul className="rule-flow-notes">{card.statements.map((item, i) => <li key={i} style={item.disabled ? { opacity: 0.65 } : undefined}>
           {onToggle ? <label className="check" style={{ display: 'inline-flex', verticalAlign: 'middle', marginInlineEnd: 6 }}>
-            <input type="checkbox" checked={!item.disabled} aria-label={`启用表述断言 ${item.description}`} onChange={() => onToggle(index, i)} />
+            <input type="checkbox" checked={!item.disabled} aria-label={`启用文案核对项 ${item.description}`} onChange={() => onToggle(index, i)} />
           </label> : null}
           <Badge tone="primary">{statementKindLabels[item.kind] ?? item.kind}</Badge>{' '}
           <span style={item.disabled ? { textDecoration: 'line-through' } : undefined}>
@@ -533,6 +533,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     }
     const controller = new AbortController()
     setPreviewHistoryLoading(true)
+    // 打开页面时接回仍在进行或尚未取回结果的编排。
+    setPreviewRun({ id: nextPreviewRunId.current++, input: '', refresh: false, attach: true })
     admin<PreviewHistoryResponse<UnitConclusionResponse>>(path + '/rule-conclusion-preview', { signal: controller.signal })
       .then(response => {
         if (controller.signal.aborted) return
@@ -595,8 +597,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const activeConflicts = optimization?.conflicts.filter(item => !item.ignored) ?? []
   const conflicted = activeConflicts.length > 0
   const allConflictsIgnored = Boolean(optimization?.conflicts.length) && !conflicted
-  const settled = canPreview && optimizationResult &&
-    optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey ? optimizationResult : undefined
+  // 润色进行中始终显示进度：期间自动保存会增加修订号，不能让进度从页面上消失。
+  const settled = canPreview && optimizationResult && (optimizationResult.status === 'running' ||
+    optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey) ? optimizationResult : undefined
   const polishing = settled?.status === 'running'
   const usingDrafts = !optimization && settled?.status === 'fallback'
   // 点“生成润色”时未保存的草稿会先自动保存，再按保存后的修订润色，不需要另点保存。
@@ -632,7 +635,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
 
   // Polish the stored snapshot for this revision when the author asks for it.
   // A late response cannot replace newer edits.
-  const polish = useCallback(async (revision: number, refresh: boolean) => {
+  // attach 只接回进行中或尚未取回结果的润色，不发起新的任务。
+  const polish = useCallback(async (revision: number, refresh: boolean, attach = false) => {
     const before = ruleSnapshot.current
     activePolish.current?.abort()
     const controller = activePolish.current = new AbortController()
@@ -644,17 +648,15 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
     const pages: PiActivity[] = []
-    setOptimizationResult({ ...sent, status: 'running', pages: [] })
+    if (!attach) setOptimizationResult({ ...sent, status: 'running', pages: [] })
     try {
-      const data = await withPreviewConnectionRecovery(() => adminPreviewStream<OptimizationResponse, PiActivity>(path + '/rule-optimization', {
-        method: 'POST', csrf, signal, body,
-      }, event => {
+      const data = await runAgentTask<OptimizationResponse, PiActivity>(path + '/rule-optimization', { csrf, signal, body: attach ? undefined : body }, event => {
         if (signal.aborted) return
         appendPiActivity(pages, event)
         setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
-      }), signal, () => pages.length === 0)
+      }, () => { pages.length = 0 })
       if (activePolish.current === controller) activePolish.current = undefined
-      if (signal.aborted) return
+      if (signal.aborted || !data) return
       if ('fallback' in data) {
         setOptimizationResult({ ...sent, status: 'fallback', pages })
         return
@@ -662,8 +664,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       setOptimizationResult({ ...sent, status: 'complete', pages })
       polishedRules.set(data, sent)
       const unchanged = unsignedDraftKey(ruleSnapshot.current) === unsignedDraftKey(before)
-      change(current => unsignedDraftKey(current) === unsignedDraftKey(before) &&
-        (!current.ruleOptimization || current.ruleOptimization === before.ruleOptimization)
+      // 润色期间改过草稿时结果仍有效：它记录了来源草稿，页面会提示草稿已修改、可重新润色。
+      change(current => !current.ruleOptimization || current.ruleOptimization === before.ruleOptimization
         ? { ...current, ruleOptimization: data } : current)
       // Persist the fresh result immediately so reopening the editor keeps it.
       const persistLatest = persistPolishRef.current
@@ -677,13 +679,17 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         }
       }
     } catch (error) {
-      if (!signal.aborted) setOptimizationResult({ ...sent, status: 'error', error, pages })
+      if (!signal.aborted && (!attach || pages.length)) setOptimizationResult({ ...sent, status: 'error', error, pages })
     } finally {
       if (activePolish.current === controller) activePolish.current = undefined
     }
   }, [path, csrf, change])
 
   useEffect(() => () => activePolish.current?.abort(), [path])
+
+  // 打开页面时接回仍在进行的润色；刚创建并准备自动润色的单元除外。
+  const attachPolish = useEffectEvent(() => { if (!autoPolish && !readOnly) void polish(draftRevision, false, true) })
+  useEffect(() => { if (canPreview) attachPolish() }, [path, canPreview])
 
   /** “生成润色”：有未保存的改动时先保存，再按保存后的修订润色。 */
   async function startPolish() {
@@ -777,8 +783,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 history={previewHistory}
                 historyLoading={previewHistoryLoading}
                 runRequest={previewRun}
-                onRunningChange={setPreviewRunning}
-                onComplete={(data, generatedAt) => setPreviewHistory({ data, generatedAt, meta: { draftRevision } })}
+                onRunningChange={running => { setPreviewRunning(running); if (running) setPreviewOpen(true) }}
+                onComplete={(data, generatedAt) => setPreviewHistory({ data, generatedAt, meta: { draftRevision: data.draftRevision ?? draftRevision } })}
                 datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
                   status: !dataset.tableId ? 'unconfigured' : 'ready',
@@ -820,7 +826,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {/* 处理日志是润色 Agent 的运行过程，位于四类规则之前：润色进行中实时滚动；
             未产出规则（失败或保留旧结果）时保留本次记录便于排查；四类规则产出后不再显示。 */}
         {settled && (polishing || (settled.status !== 'complete' && settled.pages.length > 0)) &&
-          <PiAgentActivity key={settled.revision} pages={settled.pages} running={polishing} task="润色" />}
+          <PiAgentActivity key={settled.revision} pages={settled.pages} running={polishing} task="润色"
+            onStop={() => stopAgentTask(path + '/rule-optimization', csrf)} />}
         {optimization ? <>
           {/* 润色摘要概括本次规则的整体口径，放在四类规则之前作为总览。 */}
           {optimization.summary?.trim() && <RuleSummary text={optimization.summary} />}
@@ -846,7 +853,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           </div>}
           {(!!optimization.fieldNotes?.length || !!optimization.validationNotes?.length) &&
             <p className="muted spaced">以下为字段核对与校验参考意见，不阻断发布；如需采纳，请修改草稿后重新润色。</p>}
-          {!!optimization.fieldNotes?.length && <details className="rule-flow-disclosure">
+          {/* 缺少字段会直接影响结论能否满足要求，默认展开，编排前就能看到。 */}
+          {!!optimization.fieldNotes?.length && <details className="rule-flow-disclosure" open>
             <summary>字段核对意见<span className="disclosure-count">{optimization.fieldNotes.length}</span></summary>
             <ul className="rule-flow-notes">{optimization.fieldNotes.map((item, i) => <li key={i}>
               <strong>{item.sourceRuleIds.map(id => draftLabels.get(id) ?? id).join('、')}</strong>

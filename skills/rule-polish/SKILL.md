@@ -71,6 +71,7 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
      - **展示规则 `display`**：加工结果的形态——排序、取前几项、保留哪些字段、单位与小数位。
    - 结论输出阶段：
      - **样式渲染规则 `render`**：结论中按条件给整行或某个字段标色、加粗、加标签（如「高危」）。必须在 `renders` 中写成结构化条件：`conditions` 用字段字典中的字段与运算符，`target` 为整行 `row` 或字段 `field`（写明 `field`），样式至少设置 `color`、`bold`、`badge` 之一；颜色只能用 red、orange、yellow、green、blue、gray。一张卡片的 `renders` 按顺序取第一个命中的条件，「其余」写成最后一条不带 `conditions` 的规则，或写出与前面互补的条件。
+   - **分组维度以「按」后面的对象为准，不改变统计粒度**：「按 A 汇总 B 的 C」表示每个 A 一行、C 是该 A 下全部 B 的合计，A 是唯一的分组维度，B 只说明数据来源，不是统计对象。例如「按区域汇总各门店销售额」写成「以区域为分组维度，对区域内全部门店的销售额求和，每个区域一行」，不能写成「统计每个门店的销售额」。只有草稿写了「按 A 和 B」「分别列出每个 B」「各 A 下的 B 明细」等，才同时按 B 分组。计算卡片的 `instruction` 要写明结果每行代表什么。
    - 逻辑草稿按内容拆分：一条草稿同时规定了过滤和计算（如「只统计已结案工单的平均处理时长」）时，拆成一张过滤卡片（只统计已结案工单）和一张计算卡片（平均处理时长），两张卡片的 `sourceRuleIds` 都写这条草稿；逻辑草稿中的排序要求写成 `display` 卡片，标色要求写成 `render` 卡片，仍放在 `logicCards`。
    - 样式草稿放在 `styleCards`：按条件标色、加粗、加标签的写成 `render`，排序、取前几项、字段与格式要求写成 `display`。例如「生成代次小于 5 时标记为红色，其他标黄」→ 一张 render 卡片，`renders` 为 `[{conditions:[生成代次 lt 5], target:"row", color:"red"}, {target:"row", color:"yellow"}]`。render 卡片必须有 `renders`；条件写不成字段比较的标色要求（例如依赖分析者判断）写成 `display` 卡片的文字说明，由分析者在结论中落实，并在 `validationNotes` 中说明无法结构化的原因。
    - 草稿只要求筛选、不要求统计时，只写过滤卡片，不要为它臆造指标；规则名称与指令不一致时以指令为准，并在 `changes` 或 `validationNotes` 中说明。

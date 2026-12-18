@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -286,7 +287,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	previewCache.key += ":" + fingerprint(cards)
 	var cached cachedUnitPreview
 	if !input.Refresh && readDailyCache(previewCache, rq, &cached, nil) && cached.Report != nil {
-		if err := s.recheckAgentSceneWithMode(rq, kind, scene, input.UseBoundUnit); err != nil {
+		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 			return nil, 0, err
 		}
 		if originalScope != s.previewGrantScope(rq, datasets) {
@@ -297,6 +298,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			"datasets":       cached.Datasets,
 			"cachedAt":       cached.QueriedAt,
 			"generatedAt":    cached.QueriedAt,
+			"draftRevision":  scene.DraftRevision,
 		}
 		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, kind, scene.Code, rq.account.user, originalScope, result, previewHistoryMeta{
 			DraftRevision: scene.DraftRevision,
@@ -311,10 +313,14 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if kind == "scenes" {
 		defer func() {
 			run.Error = orchestrationFailure(outcome, failure)
+			// 停止任务会中断到智能体的请求，返回的是连接错误；以任务本身的状态为准，不记成失败。
+			if failure != nil && errors.Is(rq.r.Context().Err(), context.Canceled) {
+				run.Error = chainRunCancelled
+			}
 			s.saveChainRun(rq, run)
 		}()
 	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
+	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	job := &unitAnalysisJob{
@@ -387,7 +393,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if s.skillAgent() == nil {
 		return nil, 0, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，智能体正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
+	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，智能体正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	job.semantic = s.operatorSimilarity(ctx, rq.tenant.ID, rq.account.user)
@@ -430,7 +436,8 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 		return nil, 0, denied()
 	}
 	generatedAt := started.UTC()
-	result := body{"unitConclusion": report, "datasets": statuses, "generatedAt": generatedAt}
+	// draftRevision 是结果依据的草稿修订：执行期间规则有改动时早于当前修订，页面据此提示「待更新」。
+	result := body{"unitConclusion": report, "datasets": statuses, "generatedAt": generatedAt, "draftRevision": scene.DraftRevision}
 	if len(job.developed) > 0 {
 		result["developedOperators"] = job.developed
 	}

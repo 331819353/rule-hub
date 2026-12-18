@@ -505,7 +505,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	dataScope := s.dataGrantScope(rq.tenant, rq.userDataGrants())
 
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(piAnalysisTopicBudget + 15*time.Second))
-	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个分析单元的数据并执行算子链路。", len(resolvedList))); err != nil {
+	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("正在读取 %d 个分析单元的数据并执行算子链路。", len(resolvedList))); err != nil {
 		return nil, 0, err
 	}
 	samples := []effectSample{}
@@ -526,7 +526,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			timing.datasets += len(markers)
 			timing.rows += len(outcome.facts)
 			unitOutcomes = append(unitOutcomes, outcome)
-			if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("「%s」的数据已加工完成（%d/%d）。", unit.Title, len(unitOutcomes), len(resolvedList))); err != nil {
+			if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("「%s」的数据已加工完成（%d/%d）。", unit.Title, len(unitOutcomes), len(resolvedList))); err != nil {
 				return nil, 0, err
 			}
 			continue
@@ -689,6 +689,11 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicEffectInput, topic topicConfig, resolvedUnits []json.RawMessage, samples []effectSample) error {
 	if err := s.reloadPreviewAccess(rq); err != nil {
 		return err
+	}
+	// 预览按提交的配置执行，开始时已核对修订号。执行期间主题自动保存只会增加修订号，不影响本次依据的配置，
+	// 因此这里只重新核对权限、单元版本与数据授权。
+	if obj := rq.tenant.Resources["topics"][code]; obj != nil && input.Version == nil && len(input.Config) > 0 {
+		input.DraftRevision = obj.DraftRevision
 	}
 	current, err := s.resolveEffectTopic(rq, code, input)
 	if err != nil {

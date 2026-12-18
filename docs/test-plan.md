@@ -30,6 +30,8 @@
 | `python3 -B scripts/smoke_rule_plans.py` | 调用现有模型，验证确认拦截、双路编制、幂等发布、版本回切与启停 |
 | `python3 -B scripts/smoke_rule_plans.py --operators` | 只用本机跨源试点的独立验收对象，追加预警分支，检查失效凭证、撤销、两个数据集共用读取、正式报告、SSE、异步重投、历史回放与回切，结束后撤销临时凭证并清理验收对象 |
 | `frontend/e2e/operator-review.spec.ts` | 在本机已发布试点核对编制、追加、试算、撤销与窄屏显示，随后退出发布窗口，保留原版本 |
+| `frontend/e2e/member-journey.spec.ts` | 以普通用户身份只操作页面，从登录走到发布主题并刷新重查，核对三区金额、排序、单位与加工行数，记录操作次数、各阶段耗时、最长无进展时间和外露术语。须设置 `RULEHUB_JOURNEY_ROUND` 与 `RULEHUB_JOURNEY_OUT`；`RULEHUB_JOURNEY_REFRESH=1` 时在每个智能体任务中途刷新页面 |
+| `frontend/e2e/member-resilience.spec.ts` | 编排中改标签、离开、断网后任务仍完成，停止后保留原结果且执行记录为「已停止」。须设置 `RULEHUB_RESILIENCE_UNIT` 为已编排单元的名称 |
 | `python3 -B scripts/smoke_rule_polish_save.py` | 调用现有模型，检查润色的 `MISS` 和 `HIT`、保存后重读、主动刷新和规则预览缓存 |
 
 后三项只清理本次创建的验收对象。共享服务 Go 集成测试使用应用的连接校验，按需传入相应 `RULEHUB_DB_*` 或 `RULEHUB_REDIS_*` 环境变量及 `RULEHUB_VERIFY_PGVECTOR=1` 或 `RULEHUB_VERIFY_REDIS=1`。PostgreSQL 测试需传入项目 `RULEHUB_DB_SCHEMA`，仅使用只读查询或会话内临时表，Redis 测试键使用 `rulehub:test:` 前缀及到期时间，测试后按键清理。

@@ -1,6 +1,6 @@
 import { ArrowRight, CheckCircle2, Database, CloudDownload, FilePenLine, GitFork, PenLine, ListFilter, Plus, Save, Table2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { admin, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type QueryInputFormats, type Source, type SourceTable } from './api'
+import { admin, byName, collect, ensureSourceDatasets, formatTime, getTables, isAPITable, listSourceDatasets, permitted, type Field, type QueryInputFormats, type Source, type SourceTable } from './api'
 import { Badge, Button, Card, ConfirmAction, ConfirmDialog, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextInput, useLoad } from './ui'
 import { inputFormatHint } from './FixedQueryInputs'
 import { OwnerTransfer } from './WorkspaceAdmin'
@@ -329,7 +329,7 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
   // 不请求连接详情、库表发现或同步。业务修订只能通过“定制”选用。
   const sources = useLoad(signal=>collect<Source>(base+'/sources',signal),base)
   const tables = useLoad(signal=>getTables(base,signal),base)
-  const managed = (sources.data || []).filter(s=>s.status!=='disabled')
+  const managed = (sources.data || []).filter(s=>s.status!=='disabled').sort((a,b)=>byName(a.name,b.name))
   const ownSource = managed.some(s=>s.sourceId===source)
   const managedIds = new Set(sources.data?.map(s=>s.sourceId))
   const shared = (tables.data || []).filter(t=>!t.assetKind && t.fields?.length && !managedIds.has(t.sourceId))
@@ -418,7 +418,7 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
         <ErrorNotice error={error}/>
         </div>
       </Card>
-      {id && draft.loading && <Loading label={filtered ? undefined : 'DeerFlow 正在补齐业务定义和字段资料，约需数十秒'}/>}
+      {id && draft.loading && <Loading label={filtered ? undefined : '正在自动补齐业务名称和字段说明，通常需要数十秒'}/>}
       {id && <ErrorNotice error={draft.error} retry={draft.reload}/>}
       {current && id && draft.data?.parent===id && <DatasetDefinition key={id} {...props} draft={draft.data}
         setDirty={value=>{setEdited(value);setDirty(value)}}
@@ -469,6 +469,7 @@ export function DatasetCatalog(props: CenterProps) {
     return <>
       <PageHead title={a.name} breadcrumb={link(href,'数据集目录')} status={<Badge tone={current.available?'success':'warning'}>{kinds[a.kind]} · v{a.revision}</Badge>}
         description={a.code+' · '+formatTime(a.created)} actions={<>
+          {current.available&&latest(a)&&permitted(capabilities,'scene.create')&&link(root+'/scenes/new?tab=scope&dataset='+encodeURIComponent(id),'用它新建分析单元')}
           {write&&current.available&&link(href+'?parent='+id,'基于此集定制')}
           {editable&&link(href+'?edit='+id,'编辑')}
           {permitted(capabilities,'content.transfer')&&<OwnerTransfer base={base} csrf={csrf} kind="datasets" code={id} ownerId={a.owner} onTransfer={result.reload}/>}
@@ -527,7 +528,7 @@ export function DatasetCatalog(props: CenterProps) {
       <SearchInput label="搜索数据集" placeholder="名称、编码、来源或标签" value={search} onChange={e=>setSearch(e.target.value)}/>
       <Select label="类型" value={kind} onChange={e=>setKind(e.target.value)}><option value="">全部类型</option>{Object.entries(kinds).map(([k,v])=><option value={k} key={k}>{v}</option>)}</Select>
       <label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/> 历史修订</label></>}>
-      {rows.length?<TableScroll label="数据集"><table><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available,editable})=><tr key={a.table.tableId}>
+      {rows.length?<TableScroll label="数据集"><table className="dataset-catalog-table"><thead><tr><th>数据集</th><th>来源与上游</th><th>类型</th><th className="numeric">字段</th><th className="numeric">修订</th><th className="numeric">引用</th><th>操作</th></tr></thead><tbody>{rows.map(({asset:a,sourceName,parentNames,children,restrictedChildren,available,editable})=><tr key={a.table.tableId}>
         <td>{link(href+'?id='+a.table.tableId,a.name)}<small className="subline">{[a.code,a.category,a.tags].filter(Boolean).join(' · ')}</small></td>
         <td>{sourceName}<small className="subline">{parentNames.join('、')}</small></td><td><Badge tone={available?'primary':'warning'}>{available?kinds[a.kind]:'上游不可用'}</Badge></td>
         <td className="numeric">{a.fields.length}</td><td className="numeric">v{a.revision}</td><td className="numeric">{restrictedChildren?'含受限引用':children?.length||0}</td><td><div className="actions">{link(href+'?id='+a.table.tableId,'详情与预览')}{write&&editable&&latest(a)&&a.kind!=='processed'&&link(href+'?edit='+a.table.tableId,'编辑')}{available&&write&&link(href+'?parent='+a.table.tableId,'定制')}</div></td>

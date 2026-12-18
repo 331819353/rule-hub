@@ -1,5 +1,5 @@
 import { Database } from 'lucide-react'
-import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
 import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type Source, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
@@ -398,12 +398,22 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   const [batchError, setBatchError] = useState<unknown>()
   const datasetId = () => 'ds_' + crypto.randomUUID().slice(0, 12)
 
-  const effectiveBatchSource = batchSourceId || sourceOptions[0]?.[0] || ''
-  // 批量选择与单个选择遵循同一目录约束，不在编辑单元时自动登记物理表。
-  const batchPool = tables.filter(t => t.assetKind && t.current && t.sourceId === effectiveBatchSource)
+  // 批量选择与单个选择遵循同一目录约束，不在编辑单元时自动登记物理表。默认列出全部来源，可按名称直接查找。
+  const selectable = tables.filter(t => t.assetKind && t.current)
+  const batchPool = selectable.filter(t => !batchSourceId || t.sourceId === batchSourceId)
   // 业务数据集始终具备独立标识，无需在选取时登记物理关系。
   const batchKey = (item: SourceTable) => item.tableId
   const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.assetCode, item.sourceName].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
+
+  // 从数据集详情进入新建单元时带上数据集，自动选入一次，无需再从清单中查找。
+  const preset = useEffectEvent(() => {
+    const wanted = new URLSearchParams(window.location.search).get('dataset')
+    const table = wanted ? selectable.find(item => item.tableId === wanted) : undefined
+    if (readOnly || !table || datasets.length) return
+    update([{ datasetId: datasetId(), name: table.name, sourceId: table.sourceId, tableId: table.tableId }])
+  })
+  const presetReady = selectable.length > 0
+  useEffect(() => { if (presetReady) preset() }, [presetReady])
 
   /** 打开批量选择时重新读取数据集清单，刚新建的数据集无需另点“刷新”即可出现。 */
   function openBatchPicker() {
@@ -411,14 +421,14 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     setSelectedBatchKeys([])
     setBatchSearch('')
     setBatchError(undefined)
-    if (!batchSourceId && sourceOptions[0]) setBatchSourceId(sourceOptions[0][0])
+    setBatchSourceId('')
     picker.current?.showModal()
   }
 
 
   async function confirmBatchAdd() {
     if (!selectedBatchKeys.length || batchBusy) return
-    const chosen = batchPool.filter(item => selectedBatchKeys.includes(batchKey(item)))
+    const chosen = selectable.filter(item => selectedBatchKeys.includes(batchKey(item)))
     const readyTables: SourceTable[] = chosen.filter(item => !!item.tableId)
     setBatchBusy(true)
     setBatchError(undefined)
@@ -445,12 +455,14 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
       {!readOnly && <dialog className="dialog dialog-panes" ref={picker} aria-labelledby={pickerTitle}>
         <DialogHeading id={pickerTitle}>批量添加数据集</DialogHeading>
         <div className="fields dialog-body">
-          {sourceOptions.length > 1 && <Select label="数据源" value={effectiveBatchSource} disabled={batchBusy}
-            onChange={e => { setBatchSourceId(e.target.value); setSelectedBatchKeys([]) }}>
-            {sourceOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </Select>}
-          {batchPool.length > 5 && <TextInput label="筛选数据集" placeholder="按名称或数据集编码筛选" value={batchSearch}
+          <div className="field-grid">
+          {selectable.length > 5 && <TextInput label="筛选数据集" type="search" placeholder="按名称、编码或来源筛选" value={batchSearch} autoFocus
             onChange={e => setBatchSearch(e.target.value)} />}
+          {sourceOptions.length > 1 && <Select label="数据源" value={batchSourceId} disabled={batchBusy}
+            onChange={e => setBatchSourceId(e.target.value)}>
+            <option value="">全部数据源</option>{sourceOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </Select>}
+          </div>
           {tableResult.loading ? <Loading label="正在读取数据源下的数据集" /> : visibleBatchPool.length > 0 ? <>
             <div className="control-row">
               <Button onClick={() => setSelectedBatchKeys([...new Set([...selectedBatchKeys, ...visibleBatchPool.map(batchKey)])])}
@@ -469,7 +481,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
                 </label>
               })}
             </div>
-          </> : <Empty>当前数据源下暂无匹配的数据集。</Empty>}
+          </> : <Empty kind="filter">没有匹配的数据集，请换个名称或数据源。</Empty>}
           <ErrorNotice error={batchError} />
         </div>
         <div className="dialog-actions">
@@ -731,14 +743,17 @@ function RuleDraftDialog({ title, fieldLabel, isNew, readOnly, rule, priority, p
   const titleId = useId()
   useEffect(() => {
     const node = dialog.current
-    if (node && !node.open) node.showModal()
+    if (!node || node.open) return
+    node.showModal()
+    // showModal 会把焦点放到第一个控件（关闭按钮），这里移到输入框，打开即可填写。
+    node.querySelector('textarea')?.focus()
   }, [])
   const instruction = textValue(rule.instruction)
   // React 会把内层「数据集」对话框的 close 事件沿组件树传上来，只处理本对话框自己的关闭。
   return <dialog className="dialog rule-draft-dialog" ref={dialog} aria-labelledby={titleId}
     onClose={event => { if (event.target === event.currentTarget) onClose() }}>
     <DialogHeading id={titleId}>{title}</DialogHeading>
-    <TextArea label={fieldLabel} value={instruction} rows={8} required readOnly={readOnly} autoFocus={!readOnly}
+    <TextArea label={fieldLabel} value={instruction} rows={8} required readOnly={readOnly}
       onChange={event => onChange({ ...rule, instruction: event.target.value }, priority)} />
     {!readOnly && <div className="control-row rule-draft-options">
       <label className="check"><input type="checkbox" checked={rule.enabled === true}

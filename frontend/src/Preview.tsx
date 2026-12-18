@@ -316,8 +316,10 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
   const filterComplete = Boolean(version) || filterConditionComplete(dataset?.filter)
   const ready = Boolean(selectedConfig) && !assetsUnavailable && !incompatibleLegacy && !params.error && (version || !formInvalid) && filterComplete && !!dataset?.tableId
     && validLimit
+  // 查看数据不要求先取名：尚未填写名称时用占位名通过校验，表单与保存不受影响。
+  const previewConfig = textValue(config.name).trim() ? config : { ...config, name: '未命名分析单元' }
   const body = version ? { version: Number(version), params: params.params, limit, ...selection }
-    : { ...(draftRevision ? { draftRevision } : {}), ...(!draftRevision || dirty ? { config } : {}), params: params.params, limit, ...selection }
+    : { ...(draftRevision ? { draftRevision } : {}), ...(!draftRevision || dirty ? { config: previewConfig } : {}), params: params.params, limit, ...selection }
   const serialized = JSON.stringify({ ...body, sourceRows: true })
   const sourceScope = JSON.stringify([path, version || draftRevision || null, dataset?.datasetId, dataset?.tableId, dataset?.sourceId, configuredZone])
   const queryKey = path + '/preview:' + serialized

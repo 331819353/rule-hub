@@ -403,7 +403,7 @@ func (s *Server) operatorDeveloperFor(rq *request, unit string) operatorDevelope
 		ctx, cancel := context.WithTimeout(activityCtx, budget+10*time.Second)
 		defer cancel()
 		prefix := "算子开发「" + demand.Name + "」· "
-		log := func(stage, message string) { _ = rulePreviewActivity(activityCtx, stage, prefix+message) }
+		log := func(stage, message string) { _ = rulePreviewStep(activityCtx, stage, "process", prefix+message) }
 		log("executing", "没有可用的算子，已把需求交给算子开发智能体。")
 		existing, err := s.ownedOperatorCodes(ctx, rq)
 		if err != nil {
@@ -431,7 +431,7 @@ func (s *Server) operatorDeveloperFor(rq *request, unit string) operatorDevelope
 		}
 		meta := mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}
 		outcome, err := s.runScriptAuthor(ctx, meta, demand.Name, handler, func(event piActivity) error {
-			event.Message = prefix + event.Message
+			event.Message, event.Step = prefix+event.Message, "process"
 			if stream, ok := activityCtx.Value(piPreviewActivityKey{}).(*previewStream); ok {
 				return stream.sendPiActivity(event)
 			}

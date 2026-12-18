@@ -314,6 +314,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const [errors, setErrors] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
+  // 刚发布成功时在提示中给出下一步入口。
+  const [justPublished, setJustPublished] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
@@ -607,6 +609,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     setChangeNote('')
     setValidation(undefined)
     publishDialog.current?.close()
+    setJustPublished(true)
     setFeedback('已发布 v' + result.version + '。' +
       (result.chainNotice ? '链路待更新：' + result.chainNotice : result.chain?.version ? `使用算子链路 v${result.chain.version}。` : '') +
       (result.notices?.length ? `有 ${result.notices.length} 个自动跟随的下游版本需要修复或重新发布才能继续使用：${result.notices.map(item => `${item.name || item.code} · v${item.version}`).join('、')}。` : ''))
@@ -728,7 +731,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const parameterManager = <ParameterManagerDialog base={base} csrf={csrf} canManage={permitted(capabilities, 'parameter.manage')} onChange={parameterAssets.reload} />
   const label = resources[type].label
   const displayName = textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
-  const description = exists ? (isService ? code : undefined) : descriptions[type]
+  const description = isService && exists ? code : undefined
   const overview = <Card icon={ClipboardList} title="基本信息">{isTopic
     ? <TopicOverview {...shared} canEdit={canEdit} path={path} code={code} setCode={setCode} isNew={!exists} onCodeFocus={setCodeFocused} />
     : <OverviewFields {...shared} type={type} code={code} setCode={setCode} isNew={!exists} />}</Card>
@@ -838,11 +841,12 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     </div>
   </div>
   return <FormValidityContext.Provider value={reportValidity}>
-    <PageHead title={displayName} description={description} breadcrumb={link(href, breadcrumbLabel)}
+    <PageHead title={displayName} description={description} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />
     {<Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>}
     <ErrorNotice error={error} retry={autoSave?.state === 'error' && autoSave.error === error && !latest ? () => void runAutoSave() : undefined} />
-    {feedback && <Success>{feedback}</Success>}
+    {feedback && <Success>{feedback}{justPublished && isScene && <> {link('/topics/new', '下一步：用于新建分析主题')}</>}
+      {justPublished && isTopic && <> {link('/service-versions?topic=' + encodeURIComponent(code), '需要对外提供时，前往发行管理')}</>}</Success>}
     {config !== formConfig && <Guidance tone="warning">当前表单已清理指向已移除数据集的统一参数关联，请核对。{canEdit && <> <Button className="compact-button" busy={savingState} disabled={!!busy || errors.size > 0} onClick={() => void save()}>确认并保存</Button></>}</Guidance>}
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}

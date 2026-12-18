@@ -127,6 +127,8 @@ func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion,
 		_ = sink.SendStatus(conclusionStatus{Stage: "analyzing_units", Message: fmt.Sprintf("正在按设计思路撰写 %d 个业务模块的结论…", len(pending)), Total: len(pending)})
 	}
 	ctx = withoutConclusionRelay(ctx)
+	// 各单元的撰写是主题综合的准备工作，日志统一归到读取步骤，主题进度不会提前显示为撰写或提交。
+	ctx = context.WithValue(ctx, piActivityStepKey{}, "read")
 	if deadline, ok := ctx.Deadline(); ok {
 		limited, cancel := context.WithDeadline(ctx, deadline.Add(-reserve))
 		defer cancel()
@@ -143,14 +145,14 @@ func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion,
 			if err != nil || report == nil || len(reasons) > 0 {
 				slog.WarnContext(ctx, "compiled unit writing fell back to the metric table", "section", unit.SectionCode, "unverified", strings.Join(reasons, "；"), "error", err)
 				unit.Notes = append(unit.Notes, "本次未能按设计思路撰写，已按核对后的指标表展示。")
-				_ = rulePreviewActivity(ctx, "reviewing", "「"+unit.Unit+"」未能按设计思路撰写，改用核对后的指标表。")
+				_ = rulePreviewStep(ctx, "reviewing", "read", "「"+unit.Unit+"」未能按设计思路撰写，改用核对后的指标表。")
 				return
 			}
 			for i := range report.Sections {
 				report.Sections[i].markup = markupAll
 			}
 			unit.Report = report
-			_ = rulePreviewActivity(ctx, "reviewing", "「"+unit.Unit+"」的单元结论已完成。")
+			_ = rulePreviewStep(ctx, "reviewing", "read", "「"+unit.Unit+"」的单元结论已完成。")
 		})
 	}
 	wg.Wait()

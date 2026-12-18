@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Workflow } from 'lucide-react'
 import { textValue } from './api'
-import { Button, DialogHeading, TableScroll } from './ui'
+import { Button, DialogHeading, numericColumn, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
 /** 流程图使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
@@ -115,7 +115,7 @@ function describeNodes(step: FlowStep, label: (field: string) => string, dataset
       }]
     case 'sort': return [{ title: '排序', detail: sorted(d.orderBy) }]
     case 'select': return [{ title: '选取字段', detail: texts(d.fields).map(label).join('、') }]
-    case 'limit': return [{ title: `取前 ${textValue(d.count)} 行` }]
+    case 'limit': return [{ title: `取前 ${textValue(d.count)} 行`, detail: d.tied ? `另有 ${textValue(d.tied)} 行与最后一名并列` : undefined }]
     case 'window': return [{
       title: '计算' + records(d.windows).map(item => textValue(item.alias)).join('、'),
       detail: [texts(d.partitionBy).length && `按${texts(d.partitionBy).map(label).join('与')}分别计算`, sorted(d.orderBy)].filter(Boolean).join('，') || undefined,
@@ -416,6 +416,24 @@ const dataPageSize = 50
  * 经算子链路处理后的数据。多个加工结果时切换查看，最终输出排在前面，中间结果注明；
  * 数据分页展示。结果超过预览保存上限时说明只包含前多少行，不让用户误以为是全部。
  */
+/**
+ * 小数列统一显示的位数：取该列实际出现的最多小数位，至少两位，使同列数值对齐、金额写全（133569.2 显示为 133,569.20）。
+ * 全为整数的列不处理，年份、编码等不会被加上千分位。
+ */
+function columnDecimals(column: { field: string; type?: string }, rows: Record<string, unknown>[]) {
+  if (!numericColumn(column.type)) return undefined
+  const digits = Math.max(0, ...rows.map(row => /^-?\d+\.(\d+)$/.exec(textValue(row[column.field]))?.[1].length ?? 0))
+  return digits ? Math.max(2, digits) : undefined
+}
+
+/** 单元格文字。只补齐小数位与千分位，不改变数值；超出安全精度的数值原样显示。 */
+function cellText(value: unknown, decimals?: number) {
+  const text = textValue(value)
+  const match = decimals ? /^(-?)(\d+)(?:\.(\d+))?$/.exec(text) : null
+  if (!match) return text
+  return match[1] + match[2].replace(/\B(?=(\d{3})+$)/g, ',') + '.' + (match[3] ?? '').padEnd(decimals!, '0')
+}
+
 export function ProcessedData({ items }: { items: ProcessedDataset[] }) {
   const [selected, setSelected] = useState('')
   const [page, setPage] = useState(0)
@@ -430,6 +448,7 @@ export function ProcessedData({ items }: { items: ProcessedDataset[] }) {
   const start = current * dataPageSize
   const shown = dataset.rows.slice(start, start + dataPageSize)
   const name = dataset.name || dataset.id
+  const decimals = new Map(dataset.columns.map(column => [column.field, columnDecimals(column, dataset.rows)]))
   return <section className="processed-data" aria-label="加工后数据">
     {ordered.length > 1 && <div className="preview-view-switch" role="group" aria-label="加工结果">{ordered.map(item =>
       <Button key={item.id} className="compact-button" aria-pressed={item.id === dataset.id} onClick={() => { setSelected(item.id); setPage(0) }}>
@@ -440,7 +459,7 @@ export function ProcessedData({ items }: { items: ProcessedDataset[] }) {
     {shown.length ? <TableScroll label={name + '的数据'}><table>
       <thead><tr>{dataset.columns.map(column => <th key={column.field} scope="col">{column.label || column.field}</th>)}</tr></thead>
       <tbody>{shown.map((row, index) => <tr key={start + index}>{dataset.columns.map(column =>
-        <td key={column.field}>{textValue(row[column.field]) || '—'}</td>)}</tr>)}</tbody>
+        <td key={column.field}>{cellText(row[column.field], decimals.get(column.field)) || '—'}</td>)}</tr>)}</tbody>
     </table></TableScroll> : <p className="muted">加工后没有符合规则的数据。</p>}
     {pages > 1 && <div className="actions processed-data-pages">
       <small>第 {start + 1}–{start + shown.length} 行</small>

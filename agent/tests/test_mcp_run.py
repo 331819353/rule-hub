@@ -178,7 +178,7 @@ async def happy_path() -> None:
     model = ScriptedModel(script=script, seen=[])
     mcp = FakeMcp()
     activity, deltas, resets = [], [], []
-    events = RunEvents(activity=lambda s, m, a: activity.append((s, m, a)), delta=deltas.append, reset=lambda: resets.append(1))
+    events = RunEvents(activity=lambda s, m, a, step="": activity.append((s, m, step)), delta=deltas.append, reset=lambda: resets.append(1))
     result = await run_mcp_skill(request(), "技能正文", events, model=model, transport=httpx.MockTransport(mcp.handler))
     assert result["title"] == "出院人次分析" and result["evidence"] == ["p1"], result
     names = [c[0] for c in mcp.calls]
@@ -194,6 +194,13 @@ async def happy_path() -> None:
     stages = {s for s, _, _ in activity}
     assert {"planning", "executing", "validating", "repairing", "reviewing"} <= stages, stages
     assert any("已交付" in m for _, m, _ in activity)
+    # 页面按业务步骤显示进度：读取、查询、提交与退回修正都要带步骤标识。
+    steps = {step for _, _, step in activity if step}
+    assert {"read", "analyze", "submit", "revise"} <= steps, steps
+    # 同一段退回说明只出现一次。
+    for _, m, _ in activity:
+        if "被退回" in m:
+            assert m.count("缺少明细板块") == 1, m
     # 最后一份提交的增量渲染出与完整结论一致的 HTML
     stream, html = ConclusionHtmlStream(), ""
     last = [d for d in deltas]

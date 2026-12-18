@@ -1,4 +1,4 @@
-import { APIError } from './api'
+import { admin, adminPreviewStream, APIError } from './api'
 import { Guidance, IssueList } from './ui'
 
 export type PreviewFallback = { mode: 'sample-only' }
@@ -20,6 +20,51 @@ export async function withPreviewConnectionRecovery<T>(run: () => Promise<T>, si
     signal?.throwIfAborted()
     return run()
   }
+}
+
+/** 连接中断后重新接上任务的间隔；任务本身在服务端继续执行。 */
+const reconnectDelays = [500, 1500, 3000, 5000, 8000, 10_000]
+
+/**
+ * 执行一个智能体任务并持续接收进度。任务在服务端独立运行，连接中断时自动重新接上，不会重复执行；
+ * 重新接上会从头重放进度，onReset 用于清空已显示的日志。
+ * body 为空时只接回进行中或尚未取回的任务，没有时返回 undefined。
+ */
+export async function runAgentTask<Result, Update>(path: string, { csrf, signal, body, editorId }: {
+  csrf: string; signal: AbortSignal; body?: unknown; editorId?: string
+}, onData: (data: Update) => void, onReset: () => void): Promise<Result | undefined> {
+  let received = false
+  const receive = (data: Update) => { received = true; onData(data) }
+  const attach = async () => {
+    const result = await adminPreviewStream<Result | { active: false }, Update>(path + '/run', { signal }, receive)
+    return result && typeof result === 'object' && 'active' in result ? undefined : result as Result
+  }
+  if (body === undefined) return attach()
+  try {
+    return await withPreviewConnectionRecovery(() => adminPreviewStream<Result, Update>(path, { method: 'POST', csrf, signal, body, editorId }, receive),
+      signal, () => !received)
+  } catch (error) {
+    if (signal.aborted || !previewConnectionInterrupted(error)) throw error
+    for (const delay of reconnectDelays) {
+      await new Promise(resolve => window.setTimeout(resolve, delay))
+      signal.throwIfAborted()
+      try {
+        onReset()
+        const result = await attach()
+        // 任务已不在服务端（例如服务重启），按原来的中断处理。
+        if (result === undefined) throw error
+        return result
+      } catch (problem) {
+        if (signal.aborted || !previewConnectionInterrupted(problem) || problem === error) throw problem
+      }
+    }
+    throw error
+  }
+}
+
+/** 停止进行中的任务，原有结果保留。 */
+export function stopAgentTask(path: string, csrf: string) {
+  return admin(path + '/run', { method: 'DELETE', csrf })
 }
 
 const userFixableCodes = new Set([
@@ -45,8 +90,9 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
   const message = api?.status === 401 ? '请重新登录后继续。'
     : api?.status === 403 ? '当前账号没有此操作权限。'
     : api?.status === 404 ? '当前内容不可访问或已移除。'
-    : code === 'DRAFT_CONFLICT' ? '草稿已更新，请重新打开当前页面。'
-    : code === 'VERSION_CONFLICT' ? '分析单元版本已更新，请重新打开当前页面。'
+    : code === 'RUN_STOPPED' || code === 'RUN_SUPERSEDED' || code === 'TOO_MANY_RUNS' || code === 'SERVICE_UPDATING' ? api?.body.message
+    : code === 'DRAFT_CONFLICT' ? '草稿已在其他窗口更新，请刷新页面后重试。'
+    : code === 'VERSION_CONFLICT' ? '引用的分析单元在执行期间发布了新版本，请重新生成预览。'
     : code === 'CALCULATION_SOURCE_CHANGED' ? '数据源中的记录与本次预览范围不一致，请核对数据范围。'
     : code === 'PI_NOT_CONFIGURED' ? '分析模型尚未配置，无法生成本次结论。'
     : code === 'PI_INPUT_TOO_LARGE' ? api?.body.message

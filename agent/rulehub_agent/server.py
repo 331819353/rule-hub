@@ -114,10 +114,12 @@ async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budg
     answer = ConclusionHtmlStream()
     state = {"sent": "", "paused": False}
 
-    def activity(stage: str, message: str, attempt: int) -> None:
+    def activity(stage: str, message: str, attempt: int, step: str = "") -> None:
         data: dict[str, Any] = {"stage": stage, "message": message}
         if attempt:
             data["modelAttempt"] = attempt
+        if step:
+            data["step"] = step
         queue.put_nowait(("event", {"type": "data", "data": data}))
 
     def delta(d: dict[str, Any]) -> None:

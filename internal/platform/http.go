@@ -39,6 +39,7 @@ type SampleSource interface {
 type Server struct {
 	tasks                                      studioTasks
 	tasksInFlight                              taskDrain
+	agentRuns                                  agentRuns
 	publicHost                                 string
 	trustedProxies                             []netip.Prefix
 	agentRequestsPerMinute, agentMaxConcurrent int
@@ -160,9 +161,11 @@ type request struct {
 	apiTokenVersion        int
 	agentBodyDigest        string
 	previewStream          *previewStream
-	sseStarted             bool
-	rawResponse            bool
-	executionRecorded      bool
+	// detached 表示请求已在后台任务中执行（见 agent_runs.go）；responded 表示响应已由任务转发写出。
+	detached, responded bool
+	sseStarted          bool
+	rawResponse         bool
+	executionRecorded   bool
 	// executionID 与 executionExpires 是本次保存的执行记录；resultRows 是随它保存、供翻页读取的完整数据。
 	executionID      string
 	executionExpires time.Time
@@ -317,19 +320,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, adminPath+"/") {
 		data, status, err := s.adminRequest(rq)
-		if stream := rq.previewStream; stream != nil && stream.started {
-			stream.finish(data, err)
-			return
-		}
-		if err != nil {
-			rq.fail(err)
-			return
-		}
-		if attachment, ok := data.(topicAttachmentDownload); ok {
-			attachment.write(rq.w)
-			return
-		}
-		respond(w, status, body{"requestId": rq.id, "data": data})
+		s.finishAdmin(rq, data, status, err)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, topicAPIDocAPI+"/") {
@@ -380,6 +371,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rq.fail(missing())
+}
+
+// finishAdmin 写出管理接口的结果：已开始的进度流以结束帧收尾，其余返回普通 JSON。
+func (s *Server) finishAdmin(rq *request, data any, status int, err error) {
+	if rq.responded {
+		return
+	}
+	if stream := rq.previewStream; stream != nil && stream.started {
+		stream.finish(data, err)
+		return
+	}
+	if err != nil {
+		rq.fail(err)
+		return
+	}
+	if attachment, ok := data.(topicAttachmentDownload); ok {
+		attachment.write(rq.w)
+		return
+	}
+	respond(rq.w, status, body{"requestId": rq.id, "data": data})
 }
 
 func localAddress(addr string) bool {
@@ -515,6 +526,14 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	}
 	if len(parts) < 3 || (parts[0] != "tenants" && parts[0] != "records") {
 		return nil, 0, missing()
+	}
+	if runPath, attach, ok := agentRunPath(parts); ok && !rq.detached {
+		if attach {
+			return s.resumeAgentRun(rq, parts, runPath)
+		}
+		if rq.r.Method == http.MethodPost && rq.r.Header.Get("Accept") == previewStreamType {
+			return nil, 0, s.startAgentRun(rq, runPath)
+		}
 	}
 	scenePreview := rq.r.Method == http.MethodPost && len(parts) == 5 && (parts[2] == "scenes") &&
 		(parts[4] == "rule-optimization" || parts[4] == "rule-conclusion-preview")

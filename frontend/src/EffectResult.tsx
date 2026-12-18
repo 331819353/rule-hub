@@ -1,12 +1,12 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react'
-import { admin, adminPreviewStream, APIError, formatTime, textValue, withBase, type JsonObject } from './api'
+import { admin, APIError, formatTime, textValue, withBase, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { FileBarChart2, History, RefreshCw } from 'lucide-react'
 import { ProcessedData } from './ProcessingChains'
 import { ResultCharts, type ResultChart } from './ResultCharts'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
-import { PreviewProcessingNotice, previewProcessingFailed, withPreviewConnectionRecovery, type PreviewFallback } from './previewProcessing'
+import { PreviewProcessingNotice, previewProcessingFailed, runAgentTask, stopAgentTask, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
 import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
@@ -45,6 +45,8 @@ export type UnitConclusionResponse = {
   chartNotes?: string[]
   fallback?: PreviewFallback & { message?: string }
   datasets?: DatasetOutcome[]
+  /** 结果依据的草稿修订；执行期间规则有改动时早于当前修订。 */
+  draftRevision?: number
   conclusionError?: string
   conclusionCode?: string
   cachedAt?: string
@@ -59,6 +61,8 @@ export type RulePreviewRunRequest = {
   id: number
   input: string
   refresh: boolean
+  /** 只接回进行中的任务，不发起新的编排。 */
+  attach?: boolean
 }
 
 /**
@@ -99,36 +103,41 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
     const { signal } = controller
     let finished = false
     const historyPages: PiActivity[] = []
-    setConclusion(undefined)
-    setPages([])
-    setRunning(true)
-    setFromHistory(false)
-    onRunningRef.current?.(true)
+    const begin = () => {
+      setConclusion(undefined)
+      setPages([])
+      setRunning(true)
+      setFromHistory(false)
+      onRunningRef.current?.(true)
+    }
+    // 接回任务时先确认确有任务，收到第一条进度后才显示为进行中。
+    let begun = !runRequest.attach
+    if (begun) begin()
 
     async function run() {
       if (signal.aborted) return
       let received = false
       try {
-        const payload = { ...JSON.parse(runRequest!.input), ...(runRequest!.refresh ? { refresh: true } : {}) }
-        const data = await withPreviewConnectionRecovery(() => adminPreviewStream<UnitConclusionResponse, PiActivity>(path + '/rule-conclusion-preview', {
-          method: 'POST', csrf, signal, body: payload,
-        }, event => {
+        const payload = runRequest!.attach ? undefined : { ...JSON.parse(runRequest!.input), ...(runRequest!.refresh ? { refresh: true } : {}) }
+        const data = await runAgentTask<UnitConclusionResponse, PiActivity>(path + '/rule-conclusion-preview', { csrf, signal, body: payload }, event => {
           if (signal.aborted) return
+          if (!begun) { begun = true; begin() }
           appendPiActivity(historyPages, event, received)
           received = true
           setPages([...historyPages])
-        }), signal, () => !received)
-        if (!signal.aborted) {
+        }, () => { historyPages.length = 0; received = false })
+        if (!signal.aborted && data) {
           setConclusion({ data })
           if (data.unitConclusion) {
             onCompleteRef.current?.(data, data.generatedAt ?? data.cachedAt)
           }
         }
       } catch (error) {
-        if (!signal.aborted) setConclusion({ error })
+        // 没有接到任务的失败（如无编辑权限）不影响页面，历史预览照常展示。
+        if (!signal.aborted && begun) setConclusion({ error })
       } finally {
         finished = true
-        if (!signal.aborted) {
+        if (!signal.aborted && begun) {
           setRunning(false)
           onRunningRef.current?.(false)
         }
@@ -160,7 +169,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
     {/* 执行日志只在生成期间显示，得到结论后隐藏；没有结论时保留，便于查看原因。 */}
     {(running || pages.length > 0 && !(shown && 'data' in shown && shown.data.unitConclusion)) &&
-      <PiAgentActivity pages={pages} running={running} task="效果预览" />}
+      <PiAgentActivity pages={pages} running={running} task="效果预览" onStop={() => stopAgentTask(path + '/rule-conclusion-preview', csrf)} />}
     {shown && 'data' in shown && shown.data.unitConclusion && (showingHistory || shownCachedAt || shownTime) && <small>
       {showingHistory || fromHistory
         ? '历史预览' + (shownTime ? ' · 生成于 ' + formatTime(shownTime) : '')
@@ -291,6 +300,8 @@ type TopicPreviewRun = {
   path: string
   body: string
   refresh: boolean
+  /** 只接回进行中的任务，不发起新的生成。 */
+  attach?: boolean
 }
 
 type TopicPreviewState =
@@ -425,6 +436,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     }
     const controller = new AbortController()
     setHistoryState({ status: 'loading' })
+    // 打开页面时接回仍在进行或尚未取回结果的生成任务。
+    setRunRequest({ id: nextRunId.current++, path, body: '', refresh: false, attach: true })
     admin<PreviewHistoryResponse<TopicPreviewResponse>>(path + '/effect-preview', { signal: controller.signal })
       .then(response => {
         if (controller.signal.aborted) return
@@ -446,7 +459,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     const controller = new AbortController()
     const { signal } = controller
     let finished = false
-    setRunState({ status: 'running' })
+    let begun = !runRequest.attach
+    if (begun) setRunState({ status: 'running' })
     let retained: TopicPreviewResponse | undefined
     let received = false
     const log: PiActivity[] = []
@@ -454,11 +468,12 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     async function run() {
       if (signal.aborted) return
       try {
-        const payload = { ...JSON.parse(runRequest!.body), ...(runRequest!.refresh ? { refresh: true } : {}) }
-        const data = await withPreviewConnectionRecovery(() => adminPreviewStream<TopicPreviewResponse, TopicPreviewResponse | PiActivity>(runRequest!.path + '/effect-preview', {
-          method: 'POST', csrf, body: payload, signal, editorId,
+        const payload = runRequest!.attach ? undefined : { ...JSON.parse(runRequest!.body), ...(runRequest!.refresh ? { refresh: true } : {}) }
+        const data = await runAgentTask<TopicPreviewResponse, TopicPreviewResponse | PiActivity>(runRequest!.path + '/effect-preview', {
+          csrf, body: payload, signal, editorId,
         }, partial => {
           if (signal.aborted) return
+          if (!begun) { begun = true; setRunState({ status: 'running' }) }
           // 同一条流交替传送执行日志（含 stage）与中间结果。
           if ('stage' in partial) {
             appendPiActivity(log, partial, received)
@@ -469,8 +484,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
           received = true
           retained = partial
           setRunState({ status: 'data', data: partial, signal })
-        }), signal, () => !received)
-        if (!signal.aborted) {
+        }, () => { log.length = 0; received = false })
+        if (!signal.aborted && data) {
           const generatedAt = data.generatedAt ?? data.cachedAt
           setRunState({ status: 'complete', data, fromHistory: false, generatedAt })
           const hasAny = Boolean(data.topicConclusion || data.unitConclusions?.some(unit => unit.conclusion))
@@ -479,7 +494,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
           }
         }
       } catch (error) {
-        if (signal.aborted) return
+        if (signal.aborted || !begun) return
         if (retained && previewProcessingFailed(error)) {
           const fallback = retained.fallback ?? { mode: 'sample-only' }
           setRunState({ status: 'complete', data: { ...retained, fallback }, fromHistory: false })
@@ -580,7 +595,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
         {search?.error && <Guidance tone="warning"><span role="status">{search.error}</span></Guidance>}
       </form>}
       {/* 生成期间显示执行日志，结论出现后隐藏；没有结论时保留，便于查看停在哪一步。 */}
-      {!typedView && (running || activity.length > 0 && !concluded) && <PiAgentActivity pages={activity} running={running} task="效果预览" />}
+      {!typedView && (running || activity.length > 0 && !concluded) && <PiAgentActivity pages={activity} running={running} task="主题预览"
+        onStop={exists ? () => stopAgentTask(path + '/effect-preview', csrf) : undefined} />}
       {typedView ? !hasUnits ? <Empty>添加分析单元后可查看{typedView === 'data' ? '数据' : '图表'}。</Empty>
         : !exists ? <Empty>主题自动保存后可查看。</Empty>
         : typedPreview ? <TypedPreviewContent view={typedView} preview={typedPreview} stale={body !== undefined && body !== typedPreview.body} retry={() => void loadTyped(typedView, body ?? typedPreview.body)} />

@@ -281,3 +281,7 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 
 /* 对外参数卡片里的接口默认值：与参数胶囊列表隔开一个标准间距。 */
 .dataset-external-defaults { margin-block-start: var(--gap); }
+
+/* 数据集目录：名称与来源允许换行，常用宽度下操作列无需横向滚动即可看到。 */
+.dataset-catalog-table :is(td, th):nth-child(-n+2) { white-space: normal; min-inline-size: 12rem; overflow-wrap: anywhere; }
+.dataset-catalog-table td:last-child > .actions { flex-wrap: nowrap; }

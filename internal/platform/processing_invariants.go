@@ -52,6 +52,10 @@ var unitPattern = regexp.MustCompile(`[(（](元|万元|亿元|万|亿|%)[)）]`
 // checkProcessingInvariants adds the invariant failures and warnings of one
 // processed dataset; src is the authorized dataset its lineage refers to.
 func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, report *verificationReport) {
+	if tie := p.LimitTie; tie != nil {
+		report.warn("LIMIT_TIE", "", p.ID, "", fmt.Sprintf("「%s」按规则只保留前 %d 名，但另有 %d 行与第 %d 名的「%s」相同，未被列出。请在结论中说明存在并列及取舍方式；如需一并列出，请在规则中写明「并列时都保留」。",
+			p.Name, tie.Count, tie.Dropped, tie.Count, tie.Field))
+	}
 	columns := append(slices.Clone(src.Columns), p.Columns...)
 	sorted := false
 	for _, step := range expandSteps(p.Steps) {

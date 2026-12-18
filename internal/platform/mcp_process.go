@@ -146,7 +146,9 @@ type processedDataset struct {
 	InputSource []int
 	// BeforeLimit 是截取之前已纳入的源行：「取前几名」之后仍可据此核对有没有漏行。
 	// 没有截取，或截取之后又筛选、再次截取时为空。
-	BeforeLimit  []int
+	BeforeLimit []int
+	// LimitTie 记录截取处的并列：最后保留的一行与未保留的行排序值相同，取舍没有业务依据，须提示使用者。
+	LimitTie     *limitTie
 	Replaces     string
 	SupersededBy string
 	// JoinedLineage records, per row, the rows of other source datasets that
@@ -355,6 +357,7 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 
 	logs := make([]processedStepLog, 0, len(args.Steps))
 	cut := limitTracker{}
+	ties := tieTracker{}
 	for i, step := range args.Steps {
 		op := strings.ToLower(strings.TrimSpace(step.Op))
 		log := processedStepLog{
@@ -376,6 +379,7 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
 		if err == nil {
 			cut.observe(op, entering, detail)
+			ties.observe(op, entering, detail, step.Count)
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set
@@ -410,6 +414,7 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		Lineage:     make([][]int, len(rows)),
 		InputSource: inputSource,
 		BeforeLimit: cut.rows(),
+		LimitTie:    ties.found,
 		Replaces:    strings.TrimSpace(args.Replaces),
 	}
 	joined := false
@@ -426,6 +431,52 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		out.JoinedNames = joinedNames
 	}
 	return out, nil
+}
+
+// limitTie 是一次「取前 N」在截取处遇到的并列。
+type limitTie struct {
+	Count   int
+	Field   string
+	Dropped int
+}
+
+// tieTracker 跟踪当前行序所依据的首个排序字段，并在截取时检查并列。
+type tieTracker struct {
+	field string
+	found *limitTie
+}
+
+// observe 在每一步执行后更新。只有明确排序后的截取才有「第 N 名」可言；会改变行序或重组行的步骤使排序失效。
+func (t *tieTracker) observe(op string, entering []processedRow, detail body, count int) {
+	switch op {
+	case "sort":
+		t.field = ""
+		if order, ok := detail["orderBy"].([]body); ok && len(order) > 0 {
+			t.field, _ = order[0]["field"].(string)
+		}
+	case "limit":
+		if t.field == "" || count < 1 || count >= len(entering) {
+			return
+		}
+		last := entering[count-1].data[t.field]
+		if last == nil {
+			return
+		}
+		dropped := 0
+		for _, row := range entering[count:] {
+			if row.data[t.field] == nil || compareMCPValues(last, row.data[t.field]) != 0 {
+				break
+			}
+			dropped++
+		}
+		if dropped > 0 {
+			t.found = &limitTie{Count: count, Field: t.field, Dropped: dropped}
+			detail["tied"] = dropped
+		}
+	case "filter", "derive", "select", "window":
+	default:
+		t.field = ""
+	}
 }
 
 // limitTracker 记录一条链路中唯一一次截取之前的来源行。

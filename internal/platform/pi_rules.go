@@ -78,6 +78,9 @@ type piRequestIDKey struct{}
 type piDatasetLabelKey struct{}
 type piRetryFeedbackKey struct{}
 
+// piActivityStepKey 把一段子任务的日志归到指定的业务步骤。
+type piActivityStepKey struct{}
+
 var piActivityLanes atomic.Int64
 
 const piActivityLaneSize = 10_000
@@ -123,6 +126,9 @@ func (client *agentClient) runSkill(ctx context.Context, reqBody unifiedAgentReq
 			activity = func(event piActivity) error {
 				event.Message = prefix + event.Message
 				return stream.sendPiActivity(event)
+			}
+			if step, _ := ctx.Value(piActivityStepKey{}).(string); step != "" {
+				activity = activityForStep(activity, step)
 			}
 		}
 	}
@@ -514,25 +520,43 @@ func (s *Server) reloadPreviewAccess(rq *request) error {
 	return nil
 }
 
-func (s *Server) recheckAgentSceneWithMode(rq *request, kind string, scene *object, useBoundUnit bool) error {
+// recheckAgentScene 在任务结束时重新核对会话、对象权限与编辑资格，任何一项失效都不交付结果。
+//
+// 草稿修订只在任务开始时核对，保证依据的是用户当时看到的内容。执行期间草稿会自动保存，用户也可能继续编辑，
+// 此时不作废已完成的结果：影响计算与撰写的配置没有变化时，结果视为最新修订的结果；有变化时保留开始时的修订号，
+// 页面据此标为「待更新」，发布时另按链路摘要判断能否沿用（见 preview_release.go）。
+func (s *Server) recheckAgentScene(rq *request, kind string, scene *object) error {
 	if err := s.reloadPreviewAccess(rq); err != nil {
 		return err
 	}
-	var current *object
-	var err error
-	if useBoundUnit {
-		current, err = s.agentScene(rq, kind, scene.Code, scene.DraftRevision)
-	} else {
-		current, err = s.previewAgentScene(rq, kind, scene.Code, scene.DraftRevision)
+	revision := scene.DraftRevision
+	if latest := rq.tenant.Resources[kind][scene.Code]; latest != nil {
+		revision = latest.DraftRevision
 	}
-	if err == nil && !sameDraft(current.Config, scene.Config) {
-		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
+	current, err := s.previewAgentScene(rq, kind, scene.Code, revision)
+	if err != nil {
+		return err
 	}
-	return err
+	if sameAnalysisConfig(current.Config, scene.Config) {
+		scene.DraftRevision = current.DraftRevision
+	}
+	return nil
 }
 
-func (s *Server) recheckAgentScene(rq *request, kind string, scene *object) error {
-	return s.recheckAgentSceneWithMode(rq, kind, scene, false)
+// sameAnalysisConfig 判断两份草稿得到的加工结果与结论是否应当相同：链路摘要与设计思路都一致。
+func sameAnalysisConfig(a, b json.RawMessage) bool {
+	if sameDraft(a, b) {
+		return true
+	}
+	left, right := chainDigest(a), chainDigest(b)
+	if left == "" || left != right {
+		return false
+	}
+	design := func(raw json.RawMessage) string {
+		cfg, _ := engine.DecodeConfig(raw)
+		return strings.TrimSpace(rulePreviewAnalysis(cfg, raw))
+	}
+	return design(a) == design(b)
 }
 
 func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (any, int, error) {
@@ -698,7 +722,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 				message = fmt.Sprintf("已读取「%s」的规则修订 %d，正在由规则润色技能以已生成的规则为基础，对照 %d 条逻辑草稿与 %d 条样式草稿重新整理。",
 					cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))
 			}
-			if err := activity(piActivity{Stage: "requested", Message: message}); err != nil {
+			if err := activity(piActivity{Stage: "requested", Step: "read", Message: message}); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -740,7 +764,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		// polisher's reading (assertion_qualification.go).
 		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
-			activity = stream.sendPiActivity
+			activity = activityForStep(stream.sendPiActivity, "review")
 		}
 		// 没有配置智能体时接口值保持为 nil，复核记录标为未独立复核。
 		var author assertionAuthor
