@@ -19,6 +19,8 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
 3. **整理指标需求**：上下文含 `design`（设计思路）时，找出它要求结论给出的指标，写入 `metrics`（见「指标需求」）；没有 `design` 时不要提交 `metrics`。单元可以只有设计思路、没有规则草稿：此时 `logicCards` 与 `styleCards` 提交空数组，只整理指标需求，不要自行补写规则。
 4. 调用 `submit_polished_rules` 一次性提交全部内容。平台会逐项校验覆盖、分组、类别、适用范围与断言字段；返回 `accepted: false` 时按 `feedback` 逐条修正后**重新提交全部内容**，不要只用文字回复结束。
 
+**复核修订**：上下文的 `task` 为 `revise_statements` 时，不做上面的完整润色，只修订一张逻辑卡片的表述断言。`card` 是规则文字，`statements` 是当前断言，`findings` 是平台在抽样数据上发现的问题。逐条对照规则文字判断：问题属实就修正对应的 `when`、`group`/`priority`、`expect`、`keywords`、`forbidden`；当前断言符合规则时保持不变。保留全部对象 `objects` 及其定位条件，不删减规则要求的表述。调用 `submit_polished_rules` 时只提交 `{"statements": [修订后的完整列表]}`，格式见第三节「表述断言」。
+
 ## 二、提交内容
 
 `submit_polished_rules` 的参数：

@@ -608,7 +608,7 @@ func (s *Server) optimizationDatasetNames(rq *request, cfg engine.Config) map[st
 
 // optimizeSceneRules 通过 DeerFlow 规则润色技能（rule-polish，经 MCP 读取草稿与字段字典、提交结果）
 // 把逻辑与样式草稿整理为计算、过滤、展示、样式渲染四类规则卡片，平台校验覆盖与类别后，
-// 再由独立的固定模型复核断言，结果按天缓存。润色不生成算子链，算子链在发布时由规则独立编制。
+// 再由独立的规则复核技能（rule-review）复核断言，结果按天缓存。润色不生成算子链，算子链在发布时由规则独立编制。
 // optimizeSceneRules 润色规则草稿。首次润色按原流程把草稿整理为四类规则；已有润色结果时点击「重新润色」
 // （refresh），把已生成的规则作为基线、连同用户的修改建议与原始草稿交给技能，在原有规则上增强。
 func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts, refresh bool, suggestion string) (any, int, error) {
@@ -742,19 +742,18 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		if stream := rq.previewStream; stream != nil {
 			activity = stream.sendPiActivity
 		}
+		// 没有配置智能体时接口值保持为 nil，复核记录标为未独立复核。
 		var author assertionAuthor
-		if s.rulePolisher != nil {
-			author = s.rulePolisher
+		var reader statementReader
+		if s.skillAgent() != nil {
+			reviewer := &skillReviewer{s: s, title: cfg.Name, activity: activity, meta: mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}}
+			author, reader = reviewer, reviewer
 		}
 		params, _ := input["parameters"].([]body)
 		qualifyRuleAssertions(ctx, &result, fields, params, author, activity)
 		// The same admission for statement assertions: independent branch
 		// logic, sampled comparison, gaps, wrong-branch mutants and
 		// revisions (statement_qualification.go).
-		var reader statementReader
-		if s.rulePolisher != nil {
-			reader = s.rulePolisher
-		}
 		qualifyRuleStatements(ctx, &result, fields, params, reader, activity)
 		result.DraftFingerprint = draftFingerprint
 		// 记录来源草稿：之后修改草稿，这份润色仍按来源草稿校验并持续生效，直到再次润色。

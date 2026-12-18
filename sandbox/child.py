@@ -1,5 +1,6 @@
 """执行一次脚本：读取标准输入中的任务，调用脚本的 run(rows, params)，把结果写入给定的文件描述符。"""
 
+import ast
 import datetime
 import decimal
 import io
@@ -53,6 +54,30 @@ def checked(result):
     return rows
 
 
+def check_template(tree):
+    """核对脚本符合算子模板：只有一个 run(rows, params) 方法，模块在方法内导入。报错带上行号。"""
+    def refuse(node, message):
+        error = SyntaxError(message)
+        error.lineno = node.lineno if node is not None else None
+        raise error
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            refuse(node, "请把导入语句移到 run 方法内部")
+        if isinstance(node, ast.FunctionDef) and node.name != "run":
+            refuse(node, "算子只能有一个 run 方法，辅助函数「%s」请移到 run 方法内部" % node.name)
+        if not isinstance(node, ast.FunctionDef):
+            refuse(node, "run 方法之外不能有其他语句")
+    if len(tree.body) != 1:
+        refuse(tree.body[1] if tree.body else None, "脚本应只包含一个 run(rows, params) 方法")
+    run = tree.body[0]
+    arguments = run.args
+    if [item.arg for item in arguments.args] != ["rows", "params"] or arguments.posonlyargs or arguments.kwonlyargs or arguments.vararg or arguments.kwarg:
+        refuse(run, "方法的写法应为 def run(rows, params):")
+    if not ast.get_docstring(run):
+        refuse(run, "请在方法开头用三引号写明它做什么")
+
+
 def restore(row, decimals):
     """小数字段以文本传入，转为 Decimal，脚本可直接做精确运算。"""
     for key in decimals:
@@ -73,8 +98,11 @@ def main():
     try:
         sys.stdout = sys.stderr = log
         sys.setrecursionlimit(2000)
+        tree = ast.parse(task["script"], "<脚本>")
+        if task.get("template"):
+            check_template(tree)
         scope = {"__name__": "operator", "Decimal": decimal.Decimal}
-        exec(compile(task["script"], "<脚本>", "exec"), scope)
+        exec(compile(tree, "<脚本>", "exec"), scope)
         run = scope.get("run")
         if not callable(run):
             raise NameError("脚本需要定义 run(rows, params) 函数")
@@ -85,6 +113,8 @@ def main():
         frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == "<脚本>"]
         line = getattr(error, "lineno", None) if isinstance(error, SyntaxError) else frames[-1].lineno if frames else None
         message = error.msg if isinstance(error, SyntaxError) else str(error)
+        if isinstance(error, ModuleNotFoundError) and error.name:
+            message = "没有名为 %s 的模块。第三方模块需先写入 sandbox/requirements.txt 并重新构建脚本执行器" % error.name
         if isinstance(error, MemoryError):
             message = "超出内存上限（512 MB）"
         answer = {"ok": False, "error": {"type": type(error).__name__, "message": (message or "没有说明")[:2000], "line": line}}

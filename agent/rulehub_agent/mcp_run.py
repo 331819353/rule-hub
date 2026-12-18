@@ -60,6 +60,8 @@ SKILL_LABELS = {
     "recompute": "独立重算核对",
     "arbitration": "争议仲裁",
     "rule-polish": "规则润色",
+    "operator-authoring": "算子编写",
+    "rule-review": "规则独立复核",
 }
 SUBMIT_TOOLS = {
     "rule-configuration": "submit_unit_conclusion",
@@ -67,6 +69,8 @@ SUBMIT_TOOLS = {
     "recompute": "submit_recomputation",
     "arbitration": "submit_verdicts",
     "rule-polish": "submit_polished_rules",
+    "operator-authoring": "submit_operator",
+    "rule-review": "submit_review",
 }
 CONTEXT_TOOLS = {
     "rule-configuration": "get_unit_context",
@@ -74,8 +78,10 @@ CONTEXT_TOOLS = {
     "recompute": "get_recompute_context",
     "arbitration": "get_arbitration_context",
     "rule-polish": "get_polish_context",
+    "operator-authoring": "get_operator_request",
+    "rule-review": "get_review_request",
 }
-CONTEXT_READ_TOOLS = {"get_polish_context", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+CONTEXT_READ_TOOLS = {"get_polish_context", "get_operator_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
     "process_dataset": "加工数据集",
@@ -98,6 +104,11 @@ TOOL_LABELS = {
     "submit_recomputation": "提交重算结果",
     "get_polish_context": "读取规则草稿与字段字典",
     "submit_polished_rules": "提交润色后的规则",
+    "get_operator_request": "读取编写要求",
+    "test_operator": "测试算子",
+    "submit_operator": "提交算子",
+    "get_review_request": "读取待复核的规则",
+    "submit_review": "提交复核结果",
 }
 
 # 平台重试时通过 X-RuleHub-Pi-Feedback 传来的反馈代码 → 给模型的补充说明。
@@ -708,8 +719,19 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
                 f"把草稿润色为计算规则、过滤规则、展示规则、样式渲染规则四类卡片（样式渲染规则须写结构化 renders）后调用 {submit} 一次性提交全部内容。\n"
                 "- 只整理规则，不设计算子链、不写 SQL，也不查询业务数据。\n"
                 "- 上下文含 previous（已生成的润色规则）时在其基础上增强，含 suggestion（修改建议）时逐条落实并在 changes 中说明；草稿始终是规则依据。含 design（设计思路）时把它要求的指标整理到 metrics，口径不明确的标 missing，不要编造口径。\n"
+                "- 上下文的 task 为 revise_statements 时，只按技能中的「复核修订」修订表述断言，提交 statements，不重新润色。\n"
                 "- 所有输出内容必须使用简体中文。\n"
                 f"- 若 {submit} 返回错误，请按反馈逐条修正后重新提交全部内容，不要仅用纯文本结束。{suffix}")
+    if skill == "rule-review":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取任务，只依据规则文字与字段字典完成，再调用 {submit} 一次性提交全部规则。\n"
+                f"- 字段只能取自字段字典；没有可写内容的规则也要提交空数组。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部规则，不要仅用纯文本结束。{suffix}")
+    if skill == "operator-authoring":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取要求，写出完整内容后用 test_operator 测试，"
+                f"通过且输出符合要求后调用 {submit} 提交。测试次数有限，每次先想清楚再改。\n"
+                f"- test_operator 与 {submit} 都要提交完整内容，不能只给改动部分；{submit} 每轮仅调用一次。\n"
+                "- 说明、注释与 summary 使用简体中文；字段名称与用户给出的名称原样保留。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正后重新提交，不要仅用纯文本结束。{suffix}")
     design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
     evidence = "各单元结论、证据与加工后的数据集合（datasets，可用 query_dataset 查询、compute 换算）" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
     # 单元的设计思路只设计结论，数据加工由规则定义；主题没有加工环节，设计思路决定怎样用单元结论与加工后的数据编排结论。
@@ -735,7 +757,11 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     label, submit, context = SKILL_LABELS[skill], run.submit_tool, run.context_tool
     info = json.dumps(task, ensure_ascii=False)
     if skill == "rule-polish":
-        body = f"先调用 {context} 读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
+        body = f"先调用 {context} 读取任务（task 为 revise_statements 时只修订表述断言）。润色时读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
+    elif skill == "rule-review":
+        body = f"先调用 {context} 读取任务与规则文字，独立写出断言或判定逻辑，并通过 {submit} 提交全部规则。"
+    elif skill == "operator-authoring":
+        body = f"先调用 {context} 读取要求、模板与当前内容，写好或改好算子后用 test_operator 测试并修正，再通过 {submit} 提交。"
     elif skill == "arbitration":
         body = f"先调用 {context} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 {submit} 为每个编号提交裁定。"
     elif skill == "recompute":

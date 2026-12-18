@@ -59,7 +59,8 @@ export function OperatorTile({ stage, name, method, category, badges, descriptio
   stage: string; name: string
   /** 调用名称或编码。 */
   method: string
-  category?: string; badges?: ReactNode; description: string; parameters?: TileArgument[]
+  category?: string; badges?: ReactNode; description: string
+  parameters?: TileArgument[]
   /** 没有逐项说明时使用的整段参数说明。 */
   parameterText?: string
   example?: string; effect?: string

@@ -13,9 +13,9 @@ import unittest
 HEAD = "def run(rows, params):\n    "
 
 
-def call(script, rows=None, params=None, decimals=None, seconds=3):
+def call(script, rows=None, params=None, decimals=None, seconds=3, template=False):
     """直接经 unix socket 执行一段脚本，返回执行器的响应。"""
-    raw = json.dumps({"script": script, "rows": rows or [], "params": params or {}, "decimals": decimals or []}).encode()
+    raw = json.dumps({"script": script, "rows": rows or [], "params": params or {}, "decimals": decimals or [], "template": template}).encode()
     with socket.socket(socket.AF_UNIX) as client:
         client.connect("/run/rulehub-script/script.sock")
         client.sendall(b"POST /run HTTP/1.0\r\nX-Seconds: %d\r\nContent-Length: %d\r\n\r\n" % (seconds, len(raw)) + raw)
@@ -48,6 +48,22 @@ class Contract(unittest.TestCase):
             self.assertEqual((error["type"], error["line"]), (kind, line), script)
 
 
+class Template(unittest.TestCase):
+    GOOD = 'def run(rows, params):\n    \"\"\"说明\"\"\"\n    from decimal import Decimal\n    def half(v):\n        return Decimal(v) / 2\n    return [{**r, "b": half(r["a"])} for r in rows]'
+
+    def test_single_method(self):
+        self.assertEqual(call(self.GOOD, [{"a": 3}], template=True)["rows"], [{"a": 3, "b": {"$decimal": "1.5"}}])
+        for script, line in (("import math\n" + self.GOOD, 1), (self.GOOD + "\ndef other():\n    pass", 7), ("LIMIT = 3\n" + self.GOOD, 1), ("x = 1", 1),
+                             ("def run(data):\n    '''a'''\n    return data", 1), ("def run(rows, params):\n    return rows", 1)):
+            error = call(script, template=True)["error"]
+            self.assertEqual((error["type"], error["line"]), ("SyntaxError", line), script)
+        # 已发布的旧版本不受模板约束
+        self.assertTrue(call("import math\n" + self.GOOD, [{"a": 3}])["ok"])
+
+    def test_missing_module(self):
+        self.assertIn("requirements.txt", call(HEAD + "import not_installed; return []")["error"]["message"])
+
+
 class Isolation(unittest.TestCase):
     def test_denied(self):
         for body in ("import socket; socket.create_connection(('1.1.1.1', 53), 2)", "import socket; socket.create_connection(('rulehub', 8080), 2)",
@@ -59,7 +75,7 @@ class Isolation(unittest.TestCase):
 
     def test_environment_is_empty(self):
         row = call(HEAD + "import os; return [{'names': ','.join(sorted(os.environ))}]")["rows"][0]
-        self.assertEqual(row["names"], "HOME,LANG,TMPDIR")
+        self.assertEqual(row["names"], "HOME,LANG,MKL_NUM_THREADS,OMP_NUM_THREADS,OPENBLAS_NUM_THREADS,TMPDIR")
 
     def test_limits(self):
         self.assertEqual(call(HEAD + "bytearray(900 * 1024 * 1024); return []")["error"]["type"], "MemoryError")

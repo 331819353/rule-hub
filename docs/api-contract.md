@@ -750,17 +750,13 @@ except RuleHubError as exc:
 
 通用候选的 `operators.library` 列出可用内置算子和本人已发布且可用的版本。每项的 `name` 是算子名称，`description` 说明功能，`parameters` 说明参数，`application` 是可插入配置的调用样式。另有 `method` 和 `stage` 供分组。两个独立编制角色使用同一清单。核对 `operators.metrics[i].expression` 可查看第 i 个指标实际执行的完整链，`inputs` 提供逻辑数据集和字段的编号、名称。
 
-向 `/rule-adjust` 提交原候选摘要和以下两种 `edit` 之一。变更只作用于选中的指标，可附 `fork` 另建分支。不可同时指定单步修改。
+向 `/rule-adjust` 提交原候选摘要和以下 `edit`。变更只作用于选中的指标，可附 `fork` 另建分支。不可同时指定单步修改。
 
 ```json
 {"metric":0,"chain":"datasource(\"销售\").filter(\"field\",\"華東\").group(\"城市\").sum(\"金额\")"}
 ```
 
-```json
-{"metric":0,"link":"保留当前计算，按结果降序取前五名，保留末位并列。"}
-```
-
-- `chain` 由服务端直接解析。`link` 让 Agent 依据当前链、单位、授权字典和清单生成完整配置，再走同一校验。两者均需重新核对、试算和确认。
+- `chain` 由服务端直接解析，须重新核对、试算和确认。
 - 数据集和字段优先匹配逻辑编号，其次匹配唯一名称。明细等值条件可写成 `.filter("field","華東")`，其他比较如 `.filter("金额","gte","100")`。多个条件同时生效。分组后可调用 `.sum("金额")` 等聚合。链尾为 `.group("城市")` 时自动补 `.count()` 并按整数条数显示。
 - 跨源比值可写成 `datasource("销售").sum("金额").ratio(datasource("预算").sum("目标"))`。结果算子按顺序接在后面，例如 `.rank("desc").limit(5,true)` 或 `.use("delta_days",1)`。仅可选择当前授权范围内的精确版本，禁止执行任意代码。
 - 每条链最多 16 KiB、80 次调用。每侧最多 12 个条件、6 个分组字段。每个指标最多 16 个结果步骤。无效链不替换原候选。
@@ -798,14 +794,12 @@ datasource("订单")
 
 `.input` 必须紧跟来源或该来源的前一个 `.input`。名称为顶层键或已开放的 JSON Pointer。不能覆盖已经绑定的入参、固定过滤、分页、游标和认证配置。分支分别绑定，翻页和重试沿用该分支的参数。参数不能指定 URL、请求头、数据集、字段、表达式、算子名或版本。旧版无参数链仍沿用原有契约。
 
-### 串接和发布 Agent 自定义算子
+### 编辑结果步骤与引用已发布算子
 
 从目标指标的上一步接收精确数值 `value`，按顺序处理。默认追加到末尾。指定 `edit.at` 可在从零开始的位置插入，`{"metric":0,"remove":1}` 可移除第二步。顺序不合法的修改会被拒绝。公式 `{"op":"compute","expression":"max(0, value - 10)"}` 支持十进制数、括号、四则运算、`abs`、`min` 和 `max`。公式改变数值后清除上一步的提示和排名。月度指标可以追加 `{"op":"latest"}`。
 
-1. 在 `/rule-adjust` 的 `edit` 提交 `{"metric":0,"agent":{"code":"delta_days","name":"超过目标天数","instruction":"将输入减去 8，小于零时取零"}}`。服务端只发送算子名、设计要求、单位、月度能力和内置结果算子清单。生成结果为待核对的草稿，包含一到八步，无外部代码、外部输入或嵌套算子。
-2. 核对实际步骤，调用 `/rule-verify` 试算。草稿的试算凭证只用于登记。将同一编制输入以及 `candidateDigest`、`verifiedDigest` 提交到 `POST /scenes/{code}/rule-register`。服务端核对两者关联、权限、修订和运行结果，按租户、账号、编号递增版本。
-3. 注册后返回绑定发布版本的新候选。再次试算并确认才可发布规则。其他同单位指标可通过 `edit` 提交 `{"metric":0,"use":{"code":"delta_days","version":1}}`，版本来自 `operators.catalog`。禁止在请求中内联自定义实现。
-4. 在当前有编辑权的规则上，向 `POST /scenes/{code}/rule-retire` 提交同一编制输入及 `retire: {code,version}` 可停用本人目录中的版本。若同时提交候选摘要，返回刷新目录的候选。已发布规则保留批准的定义，不会自动换版。正式执行无须再调用设计 Agent。
+1. 引用同单位的已发布算子：`edit` 提交 `{"metric":0,"use":{"code":"delta_days","version":1}}`，版本来自 `operators.catalog`。禁止在请求中内联自定义实现。新算子在「自订算子」或「组合算子」中编写、试算并发布。
+2. 在当前有编辑权的规则上，向 `POST /scenes/{code}/rule-retire` 提交同一编制输入及 `retire: {code,version}` 可停用本人目录中的版本。若同时提交候选摘要，返回刷新目录的候选。已发布规则保留批准的定义，不会自动换版。
 
 ## 数据集目录和加工工作区
 
@@ -822,10 +816,10 @@ datasource("订单")
 | `POST /studio/design` | `{spec,instruction,designOperator}`。默认生成整链，`designOperator=true` 时生成可封装的结果步骤。此操作不保存、不发布。 |
 | `POST /studio/check`、`/studio/test` | `{spec,revision?,params?,mode?}`。检查返回规范化链和当前链实际使用的 `previewParameters`。试算返回 `run`、`trace` 及最多 100 行。检查 `run.error` 判断数据与首项预期，运行历史只存配置和统计。`mode=step` 的局部试算不能用于发布。 |
 | `POST /studio/save`、`/studio/publish` | `{spec,revision,proof?,params?,refreshParents?}`。新草稿修订填 0。发布须在 30 分钟内传回同一账号、定义、输入修订、授权以及参数的成功试算编号 `proof=run.id`，只可使用一次。切换到最新上游需明确指定 `refreshParents=true` 并重新核验。 |
-| `GET /studio/scripts` | 当前账号的自订算子：`{items:[{code,versions,draft?}],categories}`，定义含 `name`、`description`、`category`、`parameters`、`example`、`script` |
-| `POST /studio/script-test` | `{definition,test:{rows,params}}`，在隔离环境执行一次。脚本报错也返回 200，`ok=false` 并给出 `message` 与 `error.line`；通过时返回输出与 30 分钟内有效的 `proof` |
+| `GET /studio/scripts` | 当前账号的自订算子：`{items:[{code,versions,draft?}],categories,template,modules}`，定义含 `name`、`description`、`category`、`parameters`、`output`、`script` 与由平台生成的链路写法 `example` |
+| `POST /studio/script-test` | `{definition,test:{rows,params}}`，在隔离环境执行一次。脚本报错也返回 200，`ok=false` 并给出 `message` 与 `error.line`；通过时返回输出、字段变化 `changes`、编排 Agent 读到的 `agentCard` 与 30 分钟内有效的 `proof` |
 | `POST /studio/script-save`、`/studio/script-publish`、`/studio/script-remove` | 保存草稿、发布新版本（需当前内容的 `proof`）、删除草稿，均提交 `{definition,test,revision}` |
-| `POST /studio/script-design` | `{requirement,definition,test,history,keepRows}`，由 Agent 编写或在 `definition` 的基础上继续修改，并用测试数据执行，只返回建议与改动说明 `summary`，不保存。`history` 为之前各轮的 `{requirement,reply}`；`keepRows=true` 时沿用传入的测试数据。仅向模型提供测试数据的字段名称与类型 |
+| `POST /studio/script-design` | `{requirement,definition,test,history,keepRows}`，由 DeerFlow `operator-authoring` 技能编写或在 `definition` 的基础上继续修改，并自行测试。`Accept: application/x-ndjson` 时逐条推送工作日志。只返回建议与改动说明 `summary`，不保存。`history` 为之前各轮的 `{requirement,reply}`；`keepRows=true` 时沿用传入的测试数据。仅向模型提供测试数据的字段名称与类型 |
 | `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
 
 基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`；与同一数据集内另一同类型字段比较时填 `rightFieldId`。文本字段也可用 `gt`/`gte`/`lt`/`lte`，按字符逐位比较（适合定长编码、年月），不下推到数据库，读取后统一过滤。`in`/`notIn` 的 `value` 为同类型数组，按任一值精确匹配；`contains`/`notContains` 的 `value` 可为单个关键词或关键词数组，包含任一即“包含”，“不包含”要求全部不出现。多值运算符只接受固定值。参数只能使用统一参数：`valueSource=shared`、`parameter` 填资产标识。局部参数属于分析单元，数据集过滤提交 `valueSource=local` 会被拒绝；已有旧定义中的局部参数仍可读取。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。

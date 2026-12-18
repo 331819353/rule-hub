@@ -3,7 +3,9 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +14,7 @@ import (
 )
 
 func gradeOperator() engine.CustomOperator {
-	return engine.CustomOperator{Code: "grade_sales", Name: "销售分级", Version: 2, Description: "按阈值分级", Category: "annotate", Example: "阈值 100", Script: "def run(rows, params):\n    return rows",
+	return engine.CustomOperator{Code: "grade_sales", Name: "销售分级", Version: 2, Description: "按阈值分级", Category: "annotate", Output: "只保留达标的行，新增字段等级", Script: "def run(rows, params):\n    return rows",
 		Parameters: []engine.ScriptParameter{{Name: "阈值", Type: "number", Required: true}, {Name: "标签", Type: "text", Default: "达标"}}}
 }
 
@@ -114,7 +116,7 @@ func TestNormalizeScript(t *testing.T) {
 	for name, change := range map[string]func(*engine.CustomOperator){
 		"name":        func(d *engine.CustomOperator) { d.Name = " " },
 		"description": func(d *engine.CustomOperator) { d.Description = "" },
-		"example":     func(d *engine.CustomOperator) { d.Example = "" },
+		"output":      func(d *engine.CustomOperator) { d.Output = "" },
 		"script":      func(d *engine.CustomOperator) { d.Script = "\n" },
 		"category":    func(d *engine.CustomOperator) { d.Category = "其他" },
 		"code":        func(d *engine.CustomOperator) { d.Code = "Grade" },
@@ -145,6 +147,50 @@ func TestScriptProof(t *testing.T) {
 	}
 }
 
+// TestScriptUsage 用法由编码与参数生成，交给编排智能体的步骤可以直接绑定；field 参数须是数据中的字段。
+func TestScriptUsage(t *testing.T) {
+	d := gradeOperator()
+	d.Example = "任意文字"
+	d.Parameters = []engine.ScriptParameter{{Name: "金额字段", Type: "field", Default: "金额"}, {Name: "阈值", Type: "number", Required: true}, {Name: "标签", Type: "text", Default: "达标"}}
+	out, err := normalizeScript(d)
+	if err != nil || out.Example != `.grade_sales("金额", "阈值", "达标")` {
+		t.Fatal(out.Example, err)
+	}
+	d.Parameters[0].Default = nil
+	if out, err = normalizeScript(d); err != nil || !out.Parameters[0].Required {
+		t.Fatal("a field without default must be required", err)
+	}
+	d.Parameters[0].Default = "金额"
+	d.Parameters[1].Default = json.Number("100.50")
+	d.Parameters[1].Required = false
+	if out, err = normalizeScript(d); err != nil || out.Example != `.grade_sales("金额", 100.5, "达标")` {
+		t.Fatal(out.Example, err)
+	}
+	out.Version = 4
+	card := scriptCard(out)
+	raw, _ := json.Marshal([]any{card["step"]})
+	var steps []mcpProcessStep
+	if json.Unmarshal(raw, &steps) != nil || steps[0].Version != 4 || card["output"] != out.Output || card["category"] != "结果标注" || card["script"] != nil {
+		t.Fatalf("%+v", card)
+	}
+	set := &scriptSet{ctx: context.Background(), list: []engine.CustomOperator{out}, run: func(_ context.Context, task scriptTask) (scriptResult, error) {
+		if task.Params["金额字段"] != "金额" {
+			t.Fatal(task.Params)
+		}
+		return scriptResult{}, nil
+	}}
+	for field, label := range map[string]string{"f_amt": "金额", "金额": "金额", "不存在": ""} {
+		steps[0].Args["金额字段"] = field
+		if err := set.bind(steps); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := processCustom(nil, []engine.Column{{Field: "f_amt", Label: "金额", Type: "decimal"}}, steps[0])
+		if errors.As(err, new(missingFieldError)) != (label == "") {
+			t.Fatal(field, err)
+		}
+	}
+}
+
 // TestTrimHistory 只保留最近几轮并限制长度。
 func TestTrimHistory(t *testing.T) {
 	var history []scriptTurn
@@ -168,6 +214,69 @@ func TestScriptColumnType(t *testing.T) {
 		}
 		if got := scriptColumnType(rows, "x"); got != want {
 			t.Fatal(values, got, want)
+		}
+	}
+}
+
+// TestScriptAuthorHandler 编写技能经工具测试与提交：继续修改时编码不变，用户数据的取值不返回，未通过的提交退回，
+// 最后一次照样交付，缺少口径时可以只提问题。
+func TestScriptAuthorHandler(t *testing.T) {
+	submission := func(extra string) json.RawMessage {
+		return json.RawMessage(`{"name":"销售分级","code":"other_code","category":"annotate","description":"按阈值分级","output":"只保留达标的行，新增字段等级","parameters":[{"name":"阈值","type":"number","default":100}],"script":"def run(rows, params): return rows","test":{"rows":[{"金额":1}]}` + extra + `}`)
+	}
+	passed := true
+	var tested scriptTest
+	h := &scriptAuthorHandler{request: body{"requirement": "分级"}, code: "grade_sales", rows: []body{{"金额": json.Number("88"), "客户": "机密客户"}}, test: func(d engine.CustomOperator, test scriptTest) (body, error) {
+		tested = test
+		if d.Code != "grade_sales" || d.Origin != "agent" {
+			t.Fatalf("%+v", d)
+		}
+		if !passed {
+			failure := &scriptFailure{Type: "ValueError", Message: "机密客户 无法转换", Line: 3}
+			return body{"ok": false, "error": failure, "message": failure.Error(), "log": "机密客户"}, nil
+		}
+		return body{"ok": true, "inputRows": 1, "outputRows": 1, "rows": [][]any{{"机密客户"}}, "log": "机密客户"}, nil
+	}}
+	text := func(r mcpToolResult) string { return r.Content[0].Text }
+	result := h.call(t.Context(), "test_operator", submission(""))
+	if result.IsError || strings.Contains(text(result), "机密客户") || tested.Rows[0]["客户"] != "机密客户" {
+		t.Fatal(text(result))
+	}
+	passed = false
+	result = h.call(t.Context(), "test_operator", submission(""))
+	if !result.IsError || strings.Contains(text(result), "机密客户") || !strings.Contains(text(result), "第 3 行出现 ValueError") {
+		t.Fatal(text(result))
+	}
+	if result = h.call(t.Context(), "submit_operator", submission("")); !result.IsError || h.accepted() != nil {
+		t.Fatal("a failing operator must be returned for repair")
+	}
+	if result = h.call(t.Context(), "submit_operator", submission(`,"summary":"已改","platformFinalSubmission":true`)); result.IsError || h.accepted().Summary != "已改" || h.accepted().Result["ok"] != false {
+		t.Fatal(text(result))
+	}
+	passed = true
+	if result = h.call(t.Context(), "submit_operator", submission("")); result.IsError || h.accepted().Definition.Code != "grade_sales" || len(h.accepted().Test.Rows) != 1 {
+		t.Fatal(text(result))
+	}
+	if result = h.call(t.Context(), "submit_operator", json.RawMessage(`{"questions":["分界是否包含 100？"]}`)); result.IsError || len(h.accepted().Questions) != 1 {
+		t.Fatal(text(result))
+	}
+	for range scriptAuthorTests {
+		result = h.call(t.Context(), "test_operator", submission(""))
+	}
+	if !result.IsError || !strings.Contains(text(result), "次数已用完") {
+		t.Fatal(text(result))
+	}
+}
+
+// TestEveryMCPDomainReachable 各技能的 MCP 地址都能经内部地址到达对应的处理器；漏登记入口时返回 403 而不是要求令牌。
+func TestEveryMCPDomainReachable(t *testing.T) {
+	s := &Server{internalURL: "http://rulehub:8080"}
+	for _, domain := range []string{mcpRuleConfigDomain, mcpAnalysisDomain, mcpRulePolishDomain, mcpRuleReviewDomain, mcpScriptAuthorDomain} {
+		r := httptest.NewRequest("POST", s.mcpEndpointURL(domain), strings.NewReader("{}"))
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != 401 || !strings.Contains(w.Body.String(), "missing execution token") {
+			t.Errorf("%s: %d %s", domain, w.Code, w.Body.String())
 		}
 	}
 }

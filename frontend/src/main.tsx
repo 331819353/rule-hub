@@ -41,7 +41,7 @@ function decode(segment: string) {
 function editorLocation(url: URL) {
   const path = url.pathname
   // 数据集和流程编辑器通过查询参数选择对象，同页切换也需要确认未保存改动。
-  if (/\/(datasets|operator-tests|custom-operators|compositions)$/.test(path)) return path+url.search
+  if (/\/(datasets|custom-operators|compositions)$/.test(path)) return path+url.search
   return path
 }
 
@@ -210,6 +210,9 @@ function App() {
     } else if (currentKey === 'service-catalog') {
       // 数据目录已并入发行管理，旧链接与书签转到新页面。
       navigate('/service-versions', { replace: true, force: true })
+    } else if (currentKey === 'operator-tests') {
+      // 算子测试页已移除：自订与组合算子都在各自的编辑页中测试。
+      navigate('/operators', { replace: true, force: true })
     } else if (['flows', 'designer', 'debug'].includes(currentKey)) {
       // 加工流程、可视化编排与执行调试已移除，链路统一在分析单元中编排。
       navigate('/chains', { replace: true, force: true })

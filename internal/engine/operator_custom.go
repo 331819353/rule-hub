@@ -22,13 +22,16 @@ type CustomOperator struct {
 	// 以下字段只用于以 Python 脚本实现的算子（Script 非空），此时 Steps 为空。旧定义没有这些字段，指纹保持不变。
 	Category   string            `json:"category,omitempty"`
 	Parameters []ScriptParameter `json:"parameters,omitempty"`
-	Example    string            `json:"example,omitempty"`
-	Script     string            `json:"script,omitempty"`
+	// Example 是在算子链中的写法，由平台按编码与参数生成，例如 .order_grade("金额", 500)。
+	Example string `json:"example,omitempty"`
+	Script  string `json:"script,omitempty"`
+	// Output 说明输出结果：行数怎样变化，新增或移除哪些字段，取值的含义。
+	Output string `json:"output,omitempty"`
 	// Origin 为 agent 表示脚本由 Agent 编写。
 	Origin string `json:"origin,omitempty"`
 }
 
-// ScriptParameter 是脚本算子的一个参数。Type 为 text、number、boolean 或 date。
+// ScriptParameter 是脚本算子的一个参数。Type 为 field（数据中的字段名称）、text、number、boolean 或 date。
 type ScriptParameter struct {
 	Name        string `json:"name"`
 	Type        string `json:"type"`

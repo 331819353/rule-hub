@@ -526,7 +526,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	}
 	if cards := job.scripts.cards(); len(cards) > 0 && !job.compiled {
 		payload["customOperators"] = cards
-		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。内置步骤无法表达规则、且算子说明与规则要求一致时，用 op=custom 并填写 operator、version、args 调用；算子接收当前全部行并返回新的全部行。能用内置步骤表达时优先使用内置步骤。"
+		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。看 category 与 description 判断用途，看 parameters 判断当前数据是否有需要的字段（type 为 field 的参数填字段名称），看 output 判断结果是否就是规则要的；都符合且内置步骤无法表达时，把 step 写入 process_dataset 的 steps，并将 args 换成当前数据集与规则的取值。算子接收当前全部行并返回新的全部行。能用内置步骤表达时优先使用内置步骤。"
 	}
 	if job.compiled {
 		payload["dataStage"] = "compiled"

@@ -6,7 +6,7 @@ package platform
 // misreading of a rule shows up in both and goes unnoticed. Admission adds
 // three independent checks, in an automatic loop:
 //
-//  1. An independent assertion author (a separate model call) writes the
+//  1. An independent assertion author (the rule-review skill, mcp_rule_review.go) writes the
 //     assertions from the rule text and the field dictionary alone: it never
 //     sees the polisher's assertions or any data.
 //  2. Boundary data: rows are generated on both sides of every threshold and
@@ -55,25 +55,6 @@ const (
 	assertionAuthorBudget  = 150 * time.Second
 	qualifyTotalBudget     = 6 * time.Minute
 )
-
-// assertionAuthorSystemPrompt instructs the independent assertion author. It
-// mirrors the polisher's assertion rules so both readings are comparable.
-const assertionAuthorSystemPrompt = `你是规则断言编写者。输入是一组已经润色好的业务逻辑规则（只有规则文字）、各数据集的字段字典和本次请求的参数说明（parameters）。规则提到「分析月份」「当前工厂」等请求参数时，条件值写 {param:参数编码}（日期参数可用 {param:编码.year} 等），不要写参数的名称或示例值。你的任务是只根据规则文字，为每条规则写出用于核对数据加工是否符合规则原意的断言。你看不到任何数据，也看不到其他人写的断言。
-
-只输出 JSON：{"cards":[{"id":"规则编号","assertions":[断言…],"notes":"可选：说明为什么没有写某类断言"}]}
-
-断言格式：{"kind":"rows_match|rows_exclude|covers|total","datasetId":"该规则适用的数据集ID","description":"一句业务描述","conditions":[{"field":"字段原值","op":"运算符","value":值}],"match":"all|any","resultField":"total：结果中的合计列名","sourceField":"total：被求和的字段","metric":"sum|count"}
-- op 取 eq、ne、gt、gte、lt、lte、in、not_in、contains、not_contains、starts_with、ends_with、is_null、is_not_null；in/not_in 的 value 为数组；field 必须是该数据集字段字典中的 field 原值。
-- rows_match：参与结果的每一行原始数据都满足 conditions（规则的筛选口径，如「只统计已结案工单」）。比率、占比、达标率中定义分子的条件（如「及格指成绩不低于60分」「准时指妥投不晚于承诺时间」）不是筛选口径：不满足它的行仍在分母中参与结果，不要写成 rows_match 或 rows_exclude；只有决定分母范围的条件才是筛选口径。
-- rows_exclude：参与结果的原始数据都不满足 conditions（规则的排除要求，如「排除测试工单」）。
-- covers：输入中满足 conditions 的原始数据都必须纳入结果（规则要求全部纳入时；规则含取前 N、排名取前几、抽样时不要写；规则按对象整体排除——如「任一科缺考的学生不参与」——时，单行条件说不清哪些行应纳入，也不要写）。
-- total：结果列 resultField 的合计等于满足 conditions 的原始数据按 sourceField 求和（或 metric=count 计数）。只用于能直接相加的金额与数量，比率、占比、平均值不要写 total。当数据集含多个期间（见期间字段 sampleValues）而本条规则只汇总某一指定期间（如「汇总 2026-10 当期整体营业收入合计」，本条规则不计算跨期同比/环比）时，该指定期间也是筛选口径，rows_match、covers 和 total 的 conditions 都必须包含该期间条件（如 periodYm eq "2026-10"），不要漏写期间条件把历史同期数据混入合计；只有本条规则自身需要同时读取当期与同期计算同比/环比时，才不限制为单一期间。
-- 阈值、比较方向（大于还是大于等于、低于还是不高于）、包含还是排除，严格按规则文字；文字没有说清时不写该条，在 notes 中说明。
-- 不要添加规则文字没有要求的数据质量条件：例如「字段不为空」「分母大于 0」「金额大于 0」，规则原文明确写出时才写。数据缺失、除零由平台另行处理。
-- 规则没有筛选、排除或汇总口径（例如只规定文案或颜色）时，assertions 为空数组。
-- 每条规则在每个数据集上 0–6 条断言。
-
-如果收到平台的核对反馈：反馈列出了按你的断言判断有问题的具体数据行。请重新逐字阅读规则文字，判断哪种理解符合规则，然后输出该规则修正后的完整断言；你确认原断言符合规则时，原样输出并在 notes 中说明理由。`
 
 // qualifyCard is one logic card under admission.
 type qualifyCard struct {
@@ -1004,73 +985,4 @@ func boundaryValuesWithDomain(c engine.AssertionCondition, numericField, boolFie
 // assertions of the last round.
 type assertionAuthor interface {
 	author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, params []body, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error)
-}
-
-// author implements assertionAuthor with the polisher's model endpoint and a
-// separate prompt: the request carries only the rule text and the field
-// dictionary.
-func (p *rulePolisher) author(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, params []body, feedback map[string][]string, previous map[string][]engine.RuleAssertion) (map[string][]engine.RuleAssertion, error) {
-	dsFields := map[string]optimizationDataset{}
-	for _, c := range cards {
-		for _, ds := range c.Datasets {
-			dsFields[ds] = fields[ds]
-		}
-	}
-	input := body{"cards": cards, "datasetFields": dsFields, "parameters": params}
-	user, err := json.Marshal(input)
-	if err != nil {
-		return nil, err
-	}
-	var followups []string
-	if len(feedback) > 0 {
-		review := make([]body, 0, len(feedback))
-		for _, c := range cards {
-			if fb := feedback[c.ID]; len(fb) > 0 {
-				review = append(review, body{"id": c.ID, "yourAssertions": previous[c.ID], "findings": fb})
-			}
-		}
-		encoded, _ := json.Marshal(review)
-		followups = append(followups, "平台用边界数据与变异测试核对了你上一轮的断言，以下规则需要复查（只输出这些规则）："+string(encoded))
-	}
-	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
-	callCtx, cancel := context.WithTimeout(ctx, assertionAuthorBudget)
-	defer cancel()
-	raw, err := p.chat(callCtx, requestID, assertionAuthorSystemPrompt, string(user), followups, true)
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Cards []struct {
-			ID         string                 `json:"id"`
-			Assertions []engine.RuleAssertion `json:"assertions"`
-		} `json:"cards"`
-	}
-	if err := json.Unmarshal([]byte(stripJSONCodeFence(raw)), &parsed); err != nil {
-		return nil, fmt.Errorf("assertion author output: %w", err)
-	}
-	// Reuse the polisher's sanitizing (field resolution, scope, totals on
-	// ratios) on a scratch optimization holding only the authored cards.
-	byID := map[string]qualifyCard{}
-	for _, c := range cards {
-		byID[c.ID] = c
-	}
-	out := map[string][]engine.RuleAssertion{}
-	for _, pc := range parsed.Cards {
-		c, ok := byID[strings.TrimSpace(pc.ID)]
-		if !ok {
-			continue
-		}
-		scratch := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: c.Title, Instruction: c.Text,
-			RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: c.Datasets}, Assertions: pc.Assertions}}}
-		valid := scratch.LogicCards[0].Assertions[:0]
-		for _, a := range scratch.LogicCards[0].Assertions {
-			if a.Valid() {
-				valid = append(valid, a)
-			}
-		}
-		scratch.LogicCards[0].Assertions = valid
-		sanitizeRuleAssertions(&scratch, fields)
-		out[c.ID] = scratch.LogicCards[0].Assertions
-	}
-	return out, nil
 }

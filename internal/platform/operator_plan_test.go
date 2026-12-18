@@ -152,15 +152,15 @@ func TestOperatorInsertAndPin(t *testing.T) {
 	v := d
 	v.Version = 1
 	edit = operatorEdit{Metric: &zero, Step: &engine.OperatorStep{Op: "custom", Custom: &v}}
-	if (&Server{}).resolveOperatorEdit(nil, &c, &edit, nil) == nil {
+	if resolveOperatorEdit(&c, &edit, nil) == nil {
 		t.Fatal("forged implementation accepted")
 	}
 	edit = operatorEdit{Metric: &zero, Use: &operatorRef{Code: v.Code, Version: 2}}
-	if (&Server{}).resolveOperatorEdit(nil, &c, &edit, operatorCatalog{v}) == nil {
+	if resolveOperatorEdit(&c, &edit, operatorCatalog{v}) == nil {
 		t.Fatal("wrong version accepted")
 	}
 	edit.Use.Version = 1
-	if e := (&Server{}).resolveOperatorEdit(nil, &c, &edit, operatorCatalog{v}); e != nil || edit.Step.Custom.Version != 1 {
+	if e := resolveOperatorEdit(&c, &edit, operatorCatalog{v}); e != nil || edit.Step.Custom.Version != 1 {
 		t.Fatal("registered step", e)
 	}
 	c.Package.Measures[0].Steps = []engine.OperatorStep{{Op: "custom", Custom: &d}}

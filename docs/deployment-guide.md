@@ -39,7 +39,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 | 管理台 IAM 登录 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员 |
 | 共用推理模型网关 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。变量名沿用迁移前的命名。同时传给 `agent` 和 `rulehub` |
 | 智能体专用模型（可选） | `RULEHUB_AGENT_MODEL_URL`、`RULEHUB_AGENT_MODEL`、`RULEHUB_AGENT_MODEL_API_KEY`（或 `_FILE`） | 未设置时逐项回退到上一行的 `RULEHUB_PI_MODEL_*`。单轮输出上限 32768、上下文窗口 131072 写在 `agent/config.yaml` |
-| 固定 LLM 独立复核模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`），用于断言与表述断言的独立复核及发布时的算子链独立编制；规则润色本身由 DeerFlow 的 `rule-polish` 技能完成。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
+| 固定 LLM 编制模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`），用于规则编制、组合算子的 Agent 设计与旧版主题计划；规则润色与断言的独立复核由 DeerFlow 的 `rule-polish`、`rule-review` 技能完成，使用智能体的模型。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
 | Go ↔ 智能体内部通信与鉴权 | `RULEHUB_AGENT_URL`、`RULEHUB_INTERNAL_URL`、`RULEHUB_AGENT_TOKEN`（或 `RULEHUB_AGENT_TOKEN_FILE`） | Compose 自动生成持久化共享令牌（`agent-state` 卷）。`RULEHUB_AGENT_URL` 置空即停用智能体：直取补齐交人工，分析结论报告服务未启用。`RULEHUB_INTERNAL_URL` 告诉 Go 应传给智能体的 MCP 端点基地址（Compose 为 `http://rulehub:8080`，本地宿主机默认为 `http://127.0.0.1:<port>`） |
 | 智能体技能与监听 | `RULEHUB_AGENT_SKILLS_DIR`、`RULEHUB_AGENT_HOST`、`RULEHUB_AGENT_PORT` | 镜像内置仓库 `skills/` 于 `/app/rulehub-skills`（不在 DeerFlow 自身的技能扫描路径内），默认监听 8092 |
 | 语义检索（可选） | `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`、`RULEHUB_EMBEDDING_API_KEY` | 启用后通过 pgvector 补充分析单元业务描述语义搜索 |
@@ -87,7 +87,7 @@ location / {
 1. **准备依赖**：核对共享 PostgreSQL 的项目 Schema 和 pgvector，配置 IAM、已批准业务数据源以及模型端点（`RULEHUB_PI_MODEL_*` 及可选独立 `RULEHUB_POLISH_MODEL_*`）。
 2. **应用迁移与备份**　外部运维人员先备份平台数据。核对项目 `.env` 的连接目标和 `RULEHUB_DB_SCHEMA`，应用启动时沿用原有的事务迁移流程。
 3. **启动与健康检查**：启动 Go 和智能体服务，检查 Go `/healthz` 返回 `ready`、智能体 `/healthz` 返回 `ok`，确认 `RULEHUB_INTERNAL_URL` 可由智能体容器正常访问 Go MCP 端点。
-4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、固定 LLM 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
+4. **端到端验证**：验证 IAM 登录、结果表登记与样本预览、DeerFlow 规则润色与无脚本确定性发布、规则配置单元结论预览、分析主题最终结论预览，以及仅结论对外 API（发现、OpenAPI、参数、同步/异步查询与撤权）。
 5. **限流与异步作业**：外部结论接口与后台任务共享 PostgreSQL 配额。默认每个 Key 每分钟 120 次、并发 4 次（可通过 `RULEHUB_AGENT_REQUESTS_PER_MINUTE` 和 `RULEHUB_AGENT_MAX_CONCURRENT` 调整）。单元结论的数字对账由 `RULEHUB_NUMBER_CHECK` 控制：`enforce`（默认，退回修正至多 2 次后标记为未完全验证）、`audit`（只记录无法溯源的数字）或 `off`。旧版独立重算已停用，`RULEHUB_RECOMPUTE` 只接受 `off` 或未设置。异步作业与执行结果保留 24 小时，过期自动清理；重取结果时实时复查凭据与表级权限。
 
 ## 观察、回退与恢复
@@ -143,3 +143,7 @@ python3 -B scripts/register_http_examples.py --apply
 ```
 
 脚本使用本机管理员会话创建缺失连接，不覆盖已有连接。商品排行使用随机生成的独立密钥，原文由连接凭据加密保管，校验摘要写入 `rulehub_local_settings` 的 `http_demo_ranking_sha256`。去掉 `--apply` 可复查已保存连接、字段及各页总行数。[接口契约](api-contract.md#本机-http-api-示例)
+
+## 更新时的等待
+
+停止 `rulehub` 时先等进行中的智能体任务（预览、润色、编写算子、主题结论等）结束，最长约 220 秒，期间其他请求照常处理，新的智能体任务返回 `503 SERVICE_UPDATING`。没有任务时立即停止。`compose.yaml` 的 `stop_grace_period` 须长于等待上限。需要同时更新 `agent` 时，先更新 `rulehub`，或确认没有进行中的任务。

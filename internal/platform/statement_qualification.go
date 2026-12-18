@@ -5,7 +5,7 @@ package platform
 // with the cards, so a misread branch condition would go unnoticed. Admission
 // checks the decision logic independently, in an automatic loop:
 //
-//  1. Independent reading: a separate model call sees only the rule text,
+//  1. Independent reading: the rule-review skill (mcp_rule_review.go) sees only the rule text,
 //     the field dictionary and the parameters, and writes the branch logic
 //     (groups, priorities, when conditions, output or not). It never sees
 //     the polisher's statements.
@@ -24,19 +24,17 @@ package platform
 //     A is due. The statement check must catch it — A's keywords missing,
 //     A's forbidden or absent words present, or A's figures different.
 //
-// Disagreements, gaps and surviving mutants go to a reviser (the polisher's
-// model and prompt) with the concrete rows; its revision is adopted only when
+// Disagreements, gaps and surviving mutants go to a reviser (the rule-polish
+// skill) with the concrete rows; its revision is adopted only when
 // it scores better and still covers every object. Otherwise the polisher's
 // statements stay and the finding becomes a validation note.
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math/big"
 	"math/rand"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,19 +51,6 @@ const (
 	stmtQualifyBudget     = 8 * time.Minute
 	statementReviseBudget = 240 * time.Second
 )
-
-// statementAuthorSystemPrompt instructs the independent reader of the
-// branch logic.
-const statementAuthorSystemPrompt = `你是规则判定逻辑的独立阅读者。输入是一组已经润色好的业务逻辑规则（只有规则文字）、各数据集的字段字典和本次请求的参数说明。你的任务是只根据规则文字，写出每条规则「对每个对象按什么条件输出哪种表述」的判定逻辑。你看不到任何数据，也看不到其他人写的断言。
-
-只输出 JSON：{"cards":[{"id":"规则编号","branches":[{"group":"分组名","priority":1,"when":"条件表达式","expect":"present|absent","description":"该分支输出什么（一句话）"}],"notes":"可选"}]}
-
-- 同一 group 内的分支互斥，按 priority 从小到大取第一个 when 成立的分支；when 留空表示兜底（只能放在该组 priority 最大的位置）。
-- 规则写明「否则不输出」或只写了命中时才输出时，补一条 expect=absent 的分支覆盖其余情况，使每组覆盖所有情况。
-- 可同时成立、分别判断的条件放在不同 group。
-- 表达式中用 {字段} 引用字段（字段字典中的 field 原值），{param:参数编码} 引用参数，{ctx:名称} 只能引用输入 statementContext 中列出的名称（能由字段计算的指标直接写计算式，不要写成 ctx）；字段只写字段名本身，不要加数据集前缀；支持 + - * / ( )、abs、round、min、max、pct(a,b)、growth(a,b)、range_min/range_max、比较 > >= < <= == != 与 and/or/not，字段与带引号的文本只能用 == / != 比较；按对象汇总可用 sum(x)、avg(x)、count()、median(x)、all_sum/all_avg/all_median/all_min/all_max(x) 与 all_count()（整个数据集的汇总，用于与整体比较）、nth_last(k, {排序字段}, x)（按排序字段倒数第 k 行的 x，1 为最后一行，仅用于每期只有一行时按期间先后判断）、max_streak({排序字段}, 条件)（条件连续成立的最长行数，用于「连续 N 小时/期」）与 streak_start/streak_end({排序字段}, 条件)（该段首/末行的排序字段值）、rank_desc/rank_asc(值, {分区字段}, 参与条件)（对象在同分区参与对象中的名次，并列同名次）；跨期比较同一对象（同比、环比，无论是 {param:编码.prev_month}/{param:编码.prev_year} 还是规则写明的固定期间如 2026-10 与 2025-10）且对象在每期可能有多行明细或按汇总值算同比/环比时，用 sum(if({期间字段} == "本期", {数值字段}, 0)) 与 sum(if({期间字段} == "基期", {数值字段}, 0)) 分别表达当期与同期汇总，再用 (当期汇总 - 同期汇总) / abs(同期汇总) * 100 或 growth(当期汇总, 同期汇总) 表达增长率（此时同一条件中的当期利润、当期收入等也一律用 sum(if({期间字段} == "本期", {字段}, 0))，不要写成混加多期的 sum({字段})）；文本等级用 if({字段} == "值", 3, …) 映射为数字后比较，不要把字段与文本直接比大小；两个时间字段可直接比较先后。字段一律写成 {字段}，不要写不带花括号的名称。
-- 阈值、比较方向（低于还是不高于、超过还是不低于）、并且还是或者，严格按规则文字。不要添加规则没有要求的数据质量条件（不为空、大于 0 等）。
-- 规则没有按条件区分输出（只规定格式或固定文案）时，branches 为空数组；不论条件、总是输出的内容（如先输出一个总体指标）不写成分支。`
 
 // statementBranchSpec is one branch of the independent reading.
 type statementBranchSpec struct {
@@ -1237,86 +1222,4 @@ func appendCappedN(list []string, s string, n int) []string {
 		list = append(list, s)
 	}
 	return list
-}
-
-// readBranches implements statementReader with the polisher's endpoint.
-func (p *rulePolisher) readBranches(ctx context.Context, cards []qualifyCard, fields map[string]optimizationDataset, params []body, ctxVars []engine.StatementContextVar) (map[string][]statementBranchSpec, error) {
-	dsFields := map[string]optimizationDataset{}
-	for _, c := range cards {
-		for _, ds := range c.Datasets {
-			dsFields[ds] = fields[ds]
-		}
-	}
-	user, err := json.Marshal(body{"cards": cards, "datasetFields": dsFields, "parameters": params, "statementContext": ctxVars})
-	if err != nil {
-		return nil, err
-	}
-	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
-	callCtx, cancel := context.WithTimeout(ctx, assertionAuthorBudget)
-	defer cancel()
-	raw, err := p.chat(callCtx, requestID, statementAuthorSystemPrompt, string(user), nil, true)
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Cards []struct {
-			ID       string                `json:"id"`
-			Branches []statementBranchSpec `json:"branches"`
-		} `json:"cards"`
-	}
-	if err := json.Unmarshal([]byte(stripJSONCodeFence(raw)), &parsed); err != nil {
-		return nil, fmt.Errorf("statement reader output: %w", err)
-	}
-	out := map[string][]statementBranchSpec{}
-	for _, c := range parsed.Cards {
-		branches := c.Branches
-		if branches == nil {
-			branches = []statementBranchSpec{}
-		}
-		out[strings.TrimSpace(c.ID)] = branches
-	}
-	return out, nil
-}
-
-// jsonObject matches the outermost JSON object of a reply.
-var jsonObject = regexp.MustCompile(`(?s)\{.*\}`)
-
-// reviseStatements implements statementReader: the polisher's model with
-// its own system prompt revises one card's statements against the findings.
-func (p *rulePolisher) reviseStatements(ctx context.Context, card qualifyCard, current []engine.StatementAssertion, findings []string, fields map[string]optimizationDataset, params []body, ctxVars []engine.StatementContextVar) ([]engine.StatementAssertion, error) {
-	dsFields := map[string]optimizationDataset{}
-	for _, ds := range card.Datasets {
-		dsFields[ds] = fields[ds]
-	}
-	user, err := json.Marshal(body{
-		"task":             "revise_statements",
-		"card":             body{"title": card.Title, "instruction": card.Text, "datasetIds": card.Datasets},
-		"datasetFields":    dsFields,
-		"parameters":       params,
-		"statementContext": ctxVars,
-		"statements":       current,
-		"findings":         findings,
-	})
-	if err != nil {
-		return nil, err
-	}
-	followup := "这是对单张逻辑卡片表述断言（statements）的复核修订任务，不是完整润色。平台在按规则变量取值抽样生成的数据上检查了当前 statements，findings 列出了发现的问题。请逐条对照该卡片的规则原文判断：问题属实就修正对应的 when、group/priority、expect、keywords、forbidden；当前断言符合规则原文时保持不变。保留全部对象（objects）及其定位条件，不要删减规则要求的表述。只输出 JSON：{\"statements\":[该卡片修订后的完整表述断言列表]}，格式与润色输出中的 statements 相同。"
-	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
-	callCtx, cancel := context.WithTimeout(ctx, statementReviseBudget)
-	defer cancel()
-	raw, err := p.chat(callCtx, requestID, statementFormatPrompt, string(user), []string{followup}, true)
-	if err != nil {
-		return nil, err
-	}
-	text := stripJSONCodeFence(raw)
-	if m := jsonObject.FindString(text); m != "" {
-		text = m
-	}
-	var parsed struct {
-		Statements []engine.StatementAssertion `json:"statements"`
-	}
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
-		return nil, fmt.Errorf("statement revision output: %w", err)
-	}
-	return parsed.Statements, nil
 }

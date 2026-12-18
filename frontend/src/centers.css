@@ -34,6 +34,7 @@
   .script-chat { max-block-size: min(46dvh, 30rem); }
 }
 .script-source { min-block-size: 24rem; line-height: 1.6; tab-size: 4; white-space: pre; overflow-x: auto; }
+.script-modules { margin-block-start: var(--space-3); font-size: var(--font-caption); }
 .script-section { margin: 0 0 var(--space-2); font-size: 14px; }
 .script-parameters .hub-cell { min-width: 8rem; }
 .hub-tile > .hub-code + .button { margin-top: 2px; }

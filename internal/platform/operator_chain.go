@@ -504,13 +504,14 @@ func (d chainDictionary) compileProposals(items []chainProposal) ([]engine.Measu
 // 分组决定最终交付多少行，规则编制与交互式串接共用这一约束。
 const groupingLanguage = "区分输出分组与汇总对象。按某维度汇总各明细的数值时，每个维度值只输出一行，group 只含明确要求的分组列。明细的名称、编号、排序指标不额外分组。只有明确要求逐项细分时才增加分组键。"
 
+// linkPrompt 用于组合算子页面的「让 Agent 串接」（studio.go 的 studioDesign）。
 const linkPrompt = `你是算子串接 Agent。依据 instruction 在 currentChain 上完成指定修改，保留未要求变更的计算及单位，返回完整的新链。只返回一个 JSON 对象 {"chain":"datasource(\"sales\").count()","questions":[]}。含糊、无法满足或缺少所需的版本时 chain 为空并在 questions 提问。禁止 SQL、外部调用与执行代码。` + chainLanguage + groupingLanguage
 
-// resolveChainEdit 对手写和 Agent 串接使用同一授权字典。禁止同一次请求再混入单步编辑或替换规则标识。
+// resolveChainEdit 按授权字典解析手写的算子链。禁止同一次请求再混入单步编辑或替换规则标识。
 func (s *Server) resolveChainEdit(rq *request, cfg engine.Config, review *ruleReview, c *compilationCandidate, edit *operatorEdit, catalog operatorCatalog) error {
-	if edit.Metric == nil || *edit.Metric < 0 || *edit.Metric >= len(c.Package.Measures) || (edit.Chain == "") == (edit.Link == "") ||
-		edit.At != nil || edit.Side != 0 || edit.Shared || edit.Remove != nil || edit.Step != nil || edit.Filter != nil || edit.Agent != nil || edit.Use != nil {
-		return invalid("请选择一个指标，提交算子链或串接要求", "/edit")
+	if edit.Metric == nil || *edit.Metric < 0 || *edit.Metric >= len(c.Package.Measures) || edit.Chain == "" ||
+		edit.At != nil || edit.Side != 0 || edit.Shared || edit.Remove != nil || edit.Step != nil || edit.Filter != nil || edit.Use != nil {
+		return invalid("请选择一个指标并提交算子链", "/edit")
 	}
 	target := c.Package.Measures[*edit.Metric]
 	if draftOperator([]engine.Measure{target}) != nil {
@@ -520,27 +521,7 @@ func (s *Server) resolveChainEdit(rq *request, cfg engine.Config, review *ruleRe
 	if err != nil {
 		return err
 	}
-	text := edit.Chain
-	if edit.Link != "" {
-		if strings.TrimSpace(edit.Link) == "" || utf8.RuneCountInString(edit.Link) > 1200 {
-			return invalid("串接要求为 1 至 1200 字", "/edit/link")
-		}
-		input, _ := json.Marshal(body{"instruction": edit.Link, "currentChain": d.expression(target), "unit": target.Unit, "precision": target.Precision, "datasets": d.Datasets, "fields": d.Fields, "apiMonthInputs": d.Months, "parameters": d.Parameters, "apiInputs": d.APIInputs, "operators": d.Library})
-		raw, usage, e := s.meteredChat(rq, c.Package.Plan.InputDigest)(rq.r.Context(), "operator-linker", linkPrompt, string(input), 4096)
-		if e != nil {
-			return blockedPlan(e.Error())
-		}
-		var reply chainReply
-		if decodePlan(raw, &reply) != nil {
-			return blockedPlan("Agent 未返回符合契约的算子链")
-		}
-		if len(reply.Questions) > 0 {
-			return blockedPlan("请补充串接要求。" + truncateRunes(reply.Questions[0], 160))
-		}
-		text = reply.Chain
-		c.Package.Usage = append(c.Package.Usage, usage)
-	}
-	m, e := d.compileChain(text, target)
+	m, e := d.compileChain(edit.Chain, target)
 	if e != nil {
 		return invalid(e.Error(), "/edit/chain")
 	}

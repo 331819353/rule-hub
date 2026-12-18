@@ -38,44 +38,7 @@ def verify_group_chain(client, base):
             print("PASS", expression, expected, flush=True)
 
 
-def verify_agent(client, path, base, publish, created, base_expression):
-    """让当前配置的设计 Agent 生成精确数值算子。先试算，再注册引用，使用逆运算还原原业务值。"""
-    ref = dict(code="check_" + uuid4().hex[:16], version=1)
-    agent = dict(code=ref["code"], name="本机验收翻倍", instruction="仅定义一步 compute，将上一步数值 value 乘以 2。保持单位，不做筛选、排名、舍入或提示。")
-    draft = client.admin("POST", path + "/rule-adjust", dict(base, edit=dict(metric=0, agent=agent)), timeout=115)
-    require(draft["operators"]["draft"]["code"] == ref["code"], "Agent draft")
-    args = dict(base, candidateDigest=draft["candidateDigest"])
-    trial = client.admin("POST", path + "/rule-verify", args, timeout=45)
-    require(trial["rows"][0]["rate"] == "16.67天", "Agent formula")
-    client.admin("POST", path + "/publish", dict(publish, verifiedDigest=trial["verifiedDigest"]),
-                 key=uuid4().hex, status=422, error="PLAN_VERIFICATION_FAILED")
-    pinned = client.admin("POST", path + "/rule-register", dict(args, verifiedDigest=trial["verifiedDigest"]))
-    created.append(ref)
-    require(not pinned["operators"]["draft"] and
-            any(d["code"] == ref["code"] and d["version"] == 1 for d in pinned["operators"]["catalog"]),
-            "published operator reference")
-    # 串接 Agent 仅按目录挑选上一步发布的固定版本，不能复制草稿实现来绕过注册。
-    invocation = '.use("' + ref["code"] + '",1)'
-    require(any(d["application"] == invocation and d["description"] and d["parameters"] and d["name"] == agent["name"]
-                for d in pinned["operators"]["library"]), "published operator card")
-    link = "只在当前算子链末尾调用已发布的 " + ref["code"] + " 第 1 版一次，保留全部原计算，不增加其他步骤。"
-    reused = client.admin("POST", path + "/rule-adjust", dict(base, edit=dict(metric=0, link=link)), timeout=115)
-    require(reused["operators"]["metrics"][0]["expression"] == base_expression + invocation, "Agent selected the wrong chain")
-    step = dict(metric=0, step=dict(op="compute", expression="value / 2"))
-    chain = client.admin("POST", path + "/rule-adjust", dict(base, candidateDigest=reused["candidateDigest"], edit=step))
-    before = dict(metric=0, at=0, step=dict(op="compute", expression="value + 1"))
-    inserted = client.admin("POST", path + "/rule-adjust", dict(base, candidateDigest=chain["candidateDigest"], edit=before))
-    checks = client.admin("POST", path + "/rule-verify", dict(base, candidateDigest=inserted["candidateDigest"]), timeout=45)
-    require(checks["rows"][0]["rate"] == "9.33天", "inserted step failed")
-    restored = client.admin("POST", path + "/rule-adjust", dict(base, candidateDigest=inserted["candidateDigest"],
-                                                               edit=dict(metric=0, remove=0)))
-    final = client.admin("POST", path + "/rule-verify", dict(base, candidateDigest=restored["candidateDigest"]), timeout=45)
-    require(final["rows"][0]["rate"] == "8.33天", "restored exact value")
-    print("PASS Agent draft 16.67, registration, Agent version selection, insertion 9.33, removal 8.33", flush=True)
-    return final["verifiedDigest"]
-
-
-def verify_operators(client, path, rev, review, publish, created):
+def verify_operators(client, path, rev, review, publish):
     """只对本次验收副本试算和编辑。原值为 100/12，展示 8.33，严格大于 8.33 时须命中提示。"""
     args = dict(draftRevision=rev, ruleReviewDigest=review["digest"])
     plan = client.admin("POST", path + "/rule-compile", args, timeout=135)
@@ -106,8 +69,6 @@ def verify_operators(client, path, rev, review, publish, created):
     final = client.admin("POST", path + "/rule-verify", base, timeout=45)
     require(first["rows"] == final["rows"], "undo changed report")
     print("PASS v2 fork, stale confirmation, undo, exact threshold and retrial", stats, flush=True)
-    if created is not None:
-        return verify_agent(client, path, base, publish, created, expression)
     return final["verifiedDigest"]
 
 
@@ -134,7 +95,7 @@ def compare_releases(client, old, new, count):
               values[(95 * count - 1) // 100], "row JSON bytes", sizes[label], flush=True)
 
 
-def publish_rule(client, path, rev, operators=False, agent=False):
+def publish_rule(client, path, rev, operators=False):
     """先拒绝缺失或过期的确认，再通过双路编制、试算比对和幂等发布。"""
     review = client.admin("POST", path + "/validate", dict(draftRevision=rev))["ruleReview"]
     require(len(review["rules"]) == 1 and set(review["rules"][0]["applied"]) == {"mysql", "starrocks"},
@@ -143,22 +104,11 @@ def publish_rule(client, path, rev, operators=False, agent=False):
     client.admin("POST", path + "/publish", args, key=uuid4().hex, status=422, error="RULE_REVIEW_REQUIRED")
     args["ruleReviewDigest"] = review["digest"]
     client.admin("POST", path + "/publish", args, key=uuid4().hex, status=409, error="COMPILATION_STALE")
-    created = [] if agent else None
-    try:
-        args["verifiedDigest"] = (verify_operators(client, path, rev, review, args, created) if operators
-                                  else verify_rules(client, path, rev, review))
-        key = uuid4().hex
-        result = client.admin("POST", path + "/publish", args, key=key)
-        require(result["version"] == 1 and client.admin("POST", path + "/publish", args, key=key) == result, "idempotent publish")
-    finally:
-        # 只停用本次成功发布的唯一版本，后面的正式交付必须使用随规则固定的实现。
-        for ref in created or []:
-            current = client.admin("GET", path)
-            fresh = dict(draftRevision=current["draftRevision"])
-            digest = client.admin("POST", path + "/validate", fresh)["ruleReview"]["digest"]
-            retired = client.admin("POST", path + "/rule-retire", dict(fresh, ruleReviewDigest=digest, retire=ref))
-            require(retired["retired"], "retirement failed")
-            print("PASS operator retired, testing pinned release next", flush=True)
+    args["verifiedDigest"] = (verify_operators(client, path, rev, review, args) if operators
+                              else verify_rules(client, path, rev, review))
+    key = uuid4().hex
+    result = client.admin("POST", path + "/publish", args, key=key)
+    require(result["version"] == 1 and client.admin("POST", path + "/publish", args, key=key) == result, "idempotent publish")
 
 
 def exercise_topic(client, path, cfg):
@@ -191,17 +141,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--group-chain", action="store_true", help="仅试算本机分组链，不发布规则或主题")
     parser.add_argument("--operators", action="store_true", help="额外测试编辑、发布后服务和版本对照")
-    parser.add_argument("--agent", action="store_true", help="额外设计、发布、复用并停用验收算子")
     parser.add_argument("--count", type=int, choices=range(1, 101), default=10)
     args = parser.parse_args()
-    if args.agent:
-        args.operators = True
     client, base, _ = local_pilot()
     if args.group_chain:
         verify_group_chain(client, base)
         return
     with temporary_cross_rule(client, base, cross_rule(client, base)) as (rule, obj, binding):
-        publish_rule(client, rule, obj["draftRevision"], args.operators, args.agent)
+        publish_rule(client, rule, obj["draftRevision"], args.operators)
         section = dict(sectionCode="cross", title="平均住院日", sceneCode=binding["analysisUnitCode"],
                        sceneVersion=binding["analysisUnitVersion"])
         cfg = dict(name="本机验收 · 版本切换回归", sections=[section], executionMode="direct", outputs={"conclusions": True})

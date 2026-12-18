@@ -7,7 +7,7 @@ import type { CenterProps } from './Centers'
 import { BindingReport, ChainParameters, type ChainBinding, type ChainDictionary } from './ChainParameters'
 import { TrialOverrides, trialOverrides, type TrialParameters } from './DatasetPreview'
 import { callArguments, matchArguments, OperatorTile } from './OperatorTile'
-import type { OperatorCategory, OperatorEntry } from './OperatorChainEditor'
+import type { OperatorCategory, OperatorEntry } from './operatorTypes'
 
 type Spec = {code:string; name:string; description?:string; chain:string; unit?:string; precision:number; suffix?:string; expected?:string}
 type Flow = Spec & {revision:number; updated:string; parents:string[]; output?:string}
@@ -101,7 +101,7 @@ function Versions({data,base,csrf,reload,root,link,page}: Loaded) {
         <td>{d.name} <Badge>v{d.version}</Badge><small className="subline">{d.script?'自订算子 · Python 脚本':(d.steps?.length??0)+' 步 · '+(d.unit||'无单位')}</small></td>
         <td>{d.script?<><code>{d.code}</code><details><summary>查看脚本</summary><code className="hub-code">{d.script}</code></details></>:<><code>{v.application}</code><details><summary>展开步骤</summary><code className="hub-code">{v.chain}</code></details></>}</td>
         <td>{formatTime(v.published)}</td><td>{v.references?.join('、')||'—'}</td>
-        <td>{v.retired?<><Badge>已停用</Badge><small className="subline">{formatTime(v.retired)}</small></>:<div className="actions">{d.script?link(root+'/custom-operators?code='+encodeURIComponent(d.code),'查看与测试'):link(root+'/operator-tests?use='+encodeURIComponent(v.application),'测试')}
+        <td>{v.retired?<><Badge>已停用</Badge><small className="subline">{formatTime(v.retired)}</small></>:<div className="actions">{d.script&&link(root+'/custom-operators?code='+encodeURIComponent(d.code),'查看与测试')}
           <ConfirmAction danger title="停用该算子版本？" description="新编排将无法选取这个版本。已发布的定义仍可执行。" confirmLabel="停用" pendingLabel="停用中" action={async()=>{
             await admin(base+'/studio/retire',{method:'POST',csrf,body:{ref:{code:d.code,version:d.version}}});reload()
           }}>停用</ConfirmAction></div>}</td></tr>})}</tbody></table></TableScroll>}
@@ -479,7 +479,7 @@ export function Studio(props: Props) {
   const custom=page==='compositions'
   return <>
     <PageHead title={title} help={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
-      actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}</>}/>
+      actions={<>{custom&&link(root+'/operator-versions','版本管理')}</>}/>
     {page==='operators'?<Library items={index.data.operators.filter(o=>o.stage!=='custom')} categories={index.data.operatorCategories}/>:
       page==='operator-versions'?<Versions {...context}/>:custom&&!query.has('new')&&!query.has('code')?<><Drafts {...context}/><Versions {...context}/></>:<Editor {...context}/>}
   </>

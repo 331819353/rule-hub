@@ -399,10 +399,10 @@ func (s *Server) compileRequest(rq *request, code, action string) (any, int, err
 			return nil, 0, blockedPlan("只有当前的通用算子方案可调整")
 		}
 		if !input.Undo {
-			if input.Edit.Chain != "" || input.Edit.Link != "" {
+			if input.Edit.Chain != "" {
 				err = s.resolveChainEdit(rq, cfg, review, &c, input.Edit, catalog)
 			} else {
-				err = s.resolveOperatorEdit(rq, &c, input.Edit, catalog)
+				err = resolveOperatorEdit(&c, input.Edit, catalog)
 			}
 			if err != nil {
 				return nil, 0, err

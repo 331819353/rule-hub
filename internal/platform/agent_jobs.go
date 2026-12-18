@@ -145,7 +145,13 @@ func (s *Server) StartAgentWorkers(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if err := s.workAgentJob(ctx); err != nil && ctx.Err() == nil {
+					// 停止信号只阻止领取新任务，已领取的任务执行完再退出。
+					if !s.tasksInFlight.begin() {
+						return
+					}
+					err := s.workAgentJob(context.WithoutCancel(ctx))
+					s.tasksInFlight.end()
+					if err != nil && ctx.Err() == nil {
 						slog.Error("Agent job worker", "error", err)
 					}
 				}

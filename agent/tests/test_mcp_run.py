@@ -113,6 +113,8 @@ OTHER_SKILLS = {
     "arbitration": ("get_arbitration_context", "run_sql", "submit_verdicts"),
     # 规则润色没有查数工具：第二轮重读上下文
     "rule-polish": ("get_polish_context", "get_polish_context", "submit_polished_rules"),
+    "rule-review": ("get_review_request", "get_review_request", "submit_review"),
+    "operator-authoring": ("get_operator_request", "test_operator", "submit_operator"),
 }
 
 
@@ -138,6 +140,10 @@ async def other_skills() -> None:
             assert "record_recomputation 分批保存" in system, system
         elif skill == "arbitration":
             assert "一次性提交全部编号的裁定" in system, system
+        elif skill == "operator-authoring":
+            assert "写出完整内容后用 test_operator 测试" in system, system
+        elif skill == "rule-review":
+            assert "只依据规则文字与字段字典" in system, system
         elif skill == "rule-polish":
             assert "计算规则、过滤规则、展示规则、样式渲染规则四类卡片" in system and "不设计算子链" in system, system
         else:

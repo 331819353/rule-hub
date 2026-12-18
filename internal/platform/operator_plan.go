@@ -19,10 +19,8 @@ type operatorEdit struct {
 	Shared      bool                 `json:"shared,omitempty"`
 	At          *int                 `json:"at,omitempty"`
 	Remove      *int                 `json:"remove,omitempty"`
-	Agent       *operatorDesign      `json:"agent,omitempty"`
 	Use         *operatorRef         `json:"use,omitempty"`
 	Chain       string               `json:"chain,omitempty"`
-	Link        string               `json:"link,omitempty"`
 	replacement *engine.Measure
 }
 
@@ -205,9 +203,7 @@ func applyOperatorEdit(c *compilationCandidate, edit operatorEdit) error {
 	if label != "" {
 		msg += "新增分支「" + label + "」"
 	}
-	if edit.Link != "" {
-		msg += " · Agent 从清单串接算子"
-	} else if edit.replacement != nil {
+	if edit.replacement != nil {
 		msg += " · 编辑算子链"
 	} else if edit.Remove != nil {
 		msg += fmt.Sprintf(" · 移除第 %d 步，%s", *edit.Remove+1, describeStep(target.Steps[*edit.Remove]))

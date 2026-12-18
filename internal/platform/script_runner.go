@@ -35,6 +35,8 @@ type scriptTask struct {
 	Rows     []body         `json:"rows"`
 	Params   map[string]any `json:"params"`
 	Decimals []string       `json:"decimals,omitempty"`
+	// Template 要求脚本符合算子模板，只在测试时核对；已发布的版本照常执行。
+	Template bool `json:"template,omitempty"`
 }
 
 // scriptFailure 是脚本自身的问题，Line 为脚本中的行号，没有时为 0。
@@ -71,6 +73,46 @@ type scriptRunner func(context.Context, scriptTask) (scriptResult, error)
 // errScriptsDisabled 表示当前部署没有启用脚本执行器。
 var errScriptsDisabled = issue(503, "SCRIPT_RUNNER_UNAVAILABLE", "脚本执行服务暂不可用，请稍后重试", "")
 
+// scriptClient 只通过指定的 unix socket 通信。
+func scriptClient(path string) *http.Client {
+	return &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", path)
+	}}}
+}
+
+// scriptModule 是 sandbox/requirements.txt 声明的一个可用模块。
+type scriptModule struct {
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	Imports []string `json:"imports"`
+}
+
+// scriptModules 读取执行器中可用的第三方模块。执行器不可用时返回空列表，不影响页面打开。
+func scriptModules(ctx context.Context) []scriptModule {
+	out := struct {
+		Modules []scriptModule `json:"modules"`
+	}{Modules: []scriptModule{}}
+	path := os.Getenv("RULEHUB_SCRIPT_SOCKET")
+	if path == "" {
+		return out.Modules
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://scripts/modules", nil)
+	if err != nil {
+		return out.Modules
+	}
+	resp, err := scriptClient(path).Do(req)
+	if err != nil {
+		return out.Modules
+	}
+	defer resp.Body.Close()
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out) != nil || out.Modules == nil {
+		return []scriptModule{}
+	}
+	return out.Modules
+}
+
 // runScript 经 unix socket 调用执行器。执行器不可用时不回退到其他方式运行脚本。
 func runScript(ctx context.Context, task scriptTask) (scriptResult, error) {
 	var out scriptResult
@@ -88,9 +130,7 @@ func runScript(ctx context.Context, task scriptTask) (scriptResult, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, (2*scriptSeconds+10)*time.Second)
 	defer cancel()
-	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", path)
-	}}}
+	client := scriptClient(path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://scripts/run", bytes.NewReader(raw))
 	if err != nil {
 		return out, err
@@ -193,9 +233,21 @@ func (set *scriptSet) cards() []body {
 	}
 	out := []body{}
 	for _, d := range set.list {
-		out = append(out, body{"operator": d.Code, "version": d.Version, "name": d.Name, "description": d.Description, "parameters": d.Parameters, "example": d.Example})
+		out = append(out, scriptCard(d))
 	}
 	return out
+}
+
+// missingFieldError 表示 field 参数填写的字段不在数据中，属于填写问题，可以原样告诉编写者。
+type missingFieldError struct{ message string }
+
+// Error 返回面向编写者的说明。
+func (e missingFieldError) Error() string { return e.message }
+
+// scriptCard 汇总一个算子的用途、参数、输出结果与用法，并给出可以直接照用的加工步骤。
+func scriptCard(d engine.CustomOperator) body {
+	return body{"operator": d.Code, "version": d.Version, "name": d.Name, "category": categoryName(d.Category), "description": d.Description,
+		"parameters": d.Parameters, "output": d.Output, "usage": scriptUsage(d), "step": scriptStep(d)}
 }
 
 // usedScripts 返回在用加工结果调用过的脚本算子定义，供发布链路时封存。
@@ -293,6 +345,17 @@ func processCustom(rows []processedRow, columns []engine.Column, step mcpProcess
 	for _, c := range columns {
 		if c.Type == "decimal" || c.Type == "number" {
 			task.Decimals = append(task.Decimals, names[c.Field])
+		}
+	}
+	for _, p := range d.Parameters {
+		if name, ok := step.call.params[p.Name].(string); ok && p.Type == "field" {
+			if _, exists := fields[name]; !exists && !slices.ContainsFunc(columns, func(c engine.Column) bool { return c.Field == name }) {
+				return nil, nil, nil, missingFieldError{fmt.Sprintf("自订算子「%s」的参数「%s」指定的字段「%s」不在数据中", d.Name, p.Name, name)}
+			}
+			// 参数可以写字段标识，交给脚本的始终是字段名称。
+			if label, ok := names[name]; ok {
+				step.call.params[p.Name] = label
+			}
 		}
 	}
 	for i, row := range rows {

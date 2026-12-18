@@ -21,7 +21,7 @@ def main() -> None:
     settings = load_settings()
     if not settings.model_ready:
         logging.getLogger("rulehub_agent").warning("model not configured; /run will answer 503")
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning")
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="warning", timeout_graceful_shutdown=230)
 
 
 if __name__ == "__main__":

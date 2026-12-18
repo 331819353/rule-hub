@@ -511,19 +511,18 @@
 .rule-assertion-list p { margin: 0; }
 
 /* 标签保留清晰的点击区域；分组内的字段获得焦点时带出所属范围。 */
-.tag-remove, .operator-branch li .operator-link > button {
+.tag-remove {
   display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; background: transparent;
   color: var(--secondary); border-radius: var(--radius-icon); cursor: pointer;
   transition: background-color var(--motion-fast), color var(--motion-fast);
 }
-.tag-remove:hover, .operator-branch li .operator-link > button:enabled:hover { background: var(--danger-bg); color: var(--danger-text); }
-.field-legend .badge:has(.tag-remove), .operator-branch li .operator-link:has(button) { padding: 2px 2px 2px 10px; }
+.tag-remove:hover { background: var(--danger-bg); color: var(--danger-text); }
+.field-legend .badge:has(.tag-remove) { padding: 2px 2px 2px 10px; }
 .editor-item, .rule-scope-review article { transition: border-color var(--motion-fast); }
 .editor-item:focus-within, .rule-scope-review article:focus-within { border-color: var(--accent-line); }
 .rule-scope-review .review-rows { grid-template-columns: repeat(auto-fit,minmax(min(100%,400px),1fr)); }
 .rule-scope-review h3 { display: flex; align-items: center; gap: var(--space-2); }
 .rule-scope-review h3 svg { color: var(--accent); }
-.operator-branch .chain-expression { padding: var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
 /* 分析单元共用效果预览：规则结论与数据样本切换，所选项用强调色标出。 */
 .preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); margin-block-end: var(--gap); }
 .preview-view-switch { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--radius-control); background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--line); }

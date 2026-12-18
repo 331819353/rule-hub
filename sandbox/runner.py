@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import http.server
+import importlib.metadata
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -36,6 +38,31 @@ FIRST_UID, UID_COUNT = 20000, 10000
 slots = threading.BoundedSemaphore(PARALLEL)
 uid_lock = threading.Lock()
 next_uid = 0
+
+
+def declared_modules() -> list[dict]:
+    """读取 requirements.txt 声明且已安装的模块，给出版本与导入名称。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+    normal = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+    imports: dict[str, list[str]] = {}
+    for module, owners in importlib.metadata.packages_distributions().items():
+        for owner in owners:
+            if not module.startswith("_"):
+                imports.setdefault(normal(owner), []).append(module)
+    found = []
+    with open(path, encoding="utf-8") as lines:
+        for line in lines:
+            match = re.match(r"\s*([A-Za-z0-9][\w.-]*)", line)
+            if match:
+                try:
+                    version = importlib.metadata.version(match[1])
+                except importlib.metadata.PackageNotFoundError:
+                    continue
+                found.append({"name": match[1], "version": version, "imports": sorted(set(imports.get(normal(match[1]), [match[1]])))})
+    return found
+
+
+MODULES = declared_modules()
 
 
 def take_uid() -> int:
@@ -95,9 +122,11 @@ def execute(payload: bytes, seconds: int) -> dict:
         with tempfile.TemporaryFile(dir="/tmp") as result, tempfile.TemporaryFile(dir="/tmp") as source:
             source.write(payload)
             source.seek(0)
-            process = subprocess.Popen([sys.executable, "-I", "-S", "-B", CHILD, str(result.fileno())], stdin=source,
+            process = subprocess.Popen([sys.executable, "-I", "-B", CHILD, str(result.fileno())], stdin=source,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(result.fileno(),), cwd=folder,
-                                       env={"LANG": "C.UTF-8", "HOME": folder, "TMPDIR": folder}, preexec_fn=restrict(uid, seconds))
+                                       env={"LANG": "C.UTF-8", "HOME": folder, "TMPDIR": folder,
+                                            # 数值库默认按核数开线程，会超出进程数上限
+                                            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}, preexec_fn=restrict(uid, seconds))
             try:
                 code = process.wait(timeout=seconds)
             except subprocess.TimeoutExpired:
@@ -121,7 +150,7 @@ def execute(payload: bytes, seconds: int) -> dict:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """只提供健康检查与执行两个入口。调用方由 socket 文件权限限定，不再另设令牌。"""
+    """只提供健康检查、可用模块与执行三个入口。调用方由 socket 文件权限限定，不再另设令牌。"""
 
     def address_string(self) -> str:
         return "unix"
@@ -138,6 +167,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
+        if self.path == "/modules":
+            return self.answer(200, {"python": ".".join(map(str, sys.version_info[:2])), "modules": MODULES})
         self.answer(200 if self.path == "/healthz" else 404, {"status": "ok"})
 
     def do_POST(self) -> None:
@@ -161,6 +192,15 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
+def finish() -> None:
+    """收到停止信号后等正在执行的脚本结束再退出；占满全部名额即表示没有脚本在运行。"""
+    deadline = time.monotonic() + MAX_SECONDS + 5
+    for _ in range(PARALLEL):
+        slots.acquire(timeout=max(0, deadline - time.monotonic()))
+    time.sleep(0.2)  # 留出写回响应的时间
+    os._exit(0)
+
+
 def main() -> None:
     """创建只允许平台用户连接的 socket。目录对执行用户不可写，脚本无法替换或删除它。"""
     if os.path.exists(SOCKET):
@@ -169,7 +209,7 @@ def main() -> None:
     server = Server(SOCKET, Handler)
     os.umask(0o022)
     os.chown(SOCKET, CLIENT_UID, CLIENT_UID)
-    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=finish).start())
     server.serve_forever()
 
 

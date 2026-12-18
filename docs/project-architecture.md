@@ -6,7 +6,7 @@
 
 [主题执行](../internal/platform/compiled_topic.go)在发布时锁定章节与预算。预览、同步和异步读取 [同一执行器](../internal/platform/compiled_runtime.go)。直接模式交付已核实指标，模板按规则汇总提示。可选模型只提交事实编号与动作，最终数字和样式由服务端组装。调用预留按执行和角色去重，失败不重发。下文的智能体交互路径用于旧版和编辑过程，不负责新执行包的正式取数与计算。
 
-Rule Hub 采用「**确定性 Go 系统能力底座 + Skills/MCP/Service 能力封装 + DeerFlow 智能体服务 + 固定 LLM 独立复核**」架构。Go 负责身份与授权、资产与分析单元管理、版本发布、MCP 工具执行与对外结论网关；规则润色、单元分析与主题综合均由 DeerFlow 智能体装载对应技能完成，固定 LLM 只承担与智能体相互独立的断言复核和算子链编制；全局统一的 Pi Agent 按任务装载对应领域的标准 `SKILL.md`，通过 MCP JSON-RPC 工具按需拉取上下文与确定性聚合结果，输出经过溯源校验的结构化业务结论。
+Rule Hub 采用「**确定性 Go 系统能力底座 + Skills/MCP/Service 能力封装 + DeerFlow 智能体服务 + 固定 LLM 规则编制**」架构。Go 负责身份与授权、资产与分析单元管理、版本发布、MCP 工具执行与对外结论网关；规则润色、单元分析与主题综合均由 DeerFlow 智能体装载对应技能完成，固定 LLM 只承担与智能体相互独立的断言复核和算子链编制；全局统一的 Pi Agent 按任务装载对应领域的标准 `SKILL.md`，通过 MCP JSON-RPC 工具按需拉取上下文与确定性聚合结果，输出经过溯源校验的结构化业务结论。
 
 ## 核心控制流与设计取舍
 
@@ -29,7 +29,7 @@ flowchart TD
         Assets["资产管理 (数据源 / 参数 / 结果表与行列授权)"]
         Units["分析单元 (数据范围 / 筛选绑定 / 样本预览)"]
         Polisher["规则润色校验 (覆盖 / 类别 / 范围 + 当日缓存)"]
-        Reviewer["固定 LLM 独立复核 (断言复核 / 发布时算子链编制)"]
+        Reviewer["固定 LLM (规则编制 / 组合算子设计)"]
         Gateway["对外结论接口网关 (API Key 鉴权 / 限流 / 异步作业 / 审计)"]
     end
 
@@ -40,6 +40,8 @@ flowchart TD
         Skill2["skills/analysis-topic/SKILL.md"]
         Svc3["规则润色 Service & MCP (/internal/v1/mcp/rule-polish)"]
         Skill3["skills/rule-polish/SKILL.md"]
+        Svc4["规则独立复核 MCP (/internal/v1/mcp/rule-review)"]
+        Skill4["skills/rule-review/SKILL.md"]
     end
 
     subgraph AgentRuntime["DeerFlow 智能体服务 (agent)"]
@@ -70,7 +72,7 @@ flowchart TD
 | 组件 | 职责与边界 |
 | --- | --- |
 | React + TypeScript 管理台 | 提供资产管理、分析单元编辑与样本预览、规则配置与润色确认（计算、过滤、展示、样式渲染四类规则）、结构化单元/主题结论预览、版本与 API Key 管理。所有写操作和推理调度均经由 Go 发起 |
-| Go 系统能力底座 | 承载管理端 HTTP API、对外结论网关、数据源连接器、规则润色 MCP（`internal/platform/mcp_rule_polish.go`）、固定 LLM 独立复核客户端（`internal/platform/rule_polisher.go`）、MCP Server、版本快照事务、限流、异步作业与审计 |
+| Go 系统能力底座 | 承载管理端 HTTP API、对外结论网关、数据源连接器、规则润色 MCP（`internal/platform/mcp_rule_polish.go`）、固定 LLM 客户端（`internal/platform/rule_polisher.go`）、MCP Server、版本快照事务、限流、异步作业与审计 |
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | DeerFlow 智能体服务（`agent/`） | Python + FastAPI 运行时（底座为固定版本的 DeerFlow），暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，智能体直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
@@ -112,11 +114,11 @@ Go 在每次调度 DeerFlow 智能体时签发短时 `Scoped Execution Token`，
 | --- | --- |
 | 平台 PostgreSQL 不可用 | `/healthz` 失败，无法核验身份、权限、配置、配额或版本，相关请求失败 |
 | Redis 不可用 | 缓存读取失败时标记 `BYPASS`，直接执行润色或读取预览数据，无需启动其他实例 |
-| 固定复核 LLM 不可用 | 润色结果的断言独立复核标记为未独立复核，发布时的算子链编制不可用；分析单元、样本预览与已有发布版本不受影响 |
+| 固定 LLM 不可用 | 规则编制与组合算子的 Agent 设计不可用；断言的独立复核由 `rule-review` 技能完成，智能体不可用时标记为未独立复核；分析单元、样本预览与已有发布版本不受影响 |
 | DeerFlow 智能体或推理模型故障 | 影响规则润色（返回 `fallback`，保留原草稿）、规则配置结论预览、分析主题结论预览与对外结论生成；资产管理、分析单元样本预览与已有发布版本保持可用。主题中个别单元失败或无数据时，以 `missing`/`failed` 状态记录限制说明，不阻断其余单元 |
 | 业务源不可用、超时或字段漂移 | 返回明确的源错误或配置不可用错误；主题结论生成时跳过故障数据集/单元并在结论限制说明中披露，全部失败时返回错误 |
 | 审计与调用追踪 | Go 统一关联 `requestId`、主体、作用域、对象版本、章节、状态与耗时；凭据、连接密钥与原始样本不进入常规日志 |
 
 ## 脚本执行器
 
-自订算子的 Python 脚本由独立服务 `scripts`（`sandbox/`）执行，平台不在自身进程或智能体容器中运行用户代码。该容器没有网络（`network_mode: none`）、没有任何密钥或数据库连接，根文件系统只读，只通过共享卷中的 unix socket 与平台通信，socket 仅平台用户可连接。每次执行使用新的进程与专用系统用户，限制 CPU 与墙钟时间 30 秒、内存 512 MB、输出 48 MB、行数 50,000，结束后清理该用户的全部进程。只提供 Python 标准库。执行器不可用时返回 503，不会改在其他地方运行脚本。隔离测试见 `sandbox/test_isolation.py`。
+自订算子的 Python 脚本由独立服务 `scripts`（`sandbox/`）执行，平台不在自身进程或智能体容器中运行用户代码。该容器没有网络（`network_mode: none`）、没有任何密钥或数据库连接，根文件系统只读，只通过共享卷中的 unix socket 与平台通信，socket 仅平台用户可连接。每次执行使用新的进程与专用系统用户，限制 CPU 与墙钟时间 30 秒、内存 512 MB、输出 48 MB、行数 50,000，结束后清理该用户的全部进程。标准库之外的模块由 `sandbox/requirements.txt` 声明，只在构建镜像时安装。测试时核对脚本符合算子模板（`internal/platform/operator_template.py`）：只有一个 `run(rows, params)` 方法，模块在方法内导入；已发布的版本照常执行。执行器不可用时返回 503，不会改在其他地方运行脚本。隔离测试见 `sandbox/test_isolation.py`。

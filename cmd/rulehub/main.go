@@ -144,8 +144,14 @@ func run() error {
 	})
 	mux.Handle("/", api.FrontendHandler(frontend))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	// 收到停止信号后先等进行中的智能体任务结束，期间照常处理其他请求；监听保持开启，智能体才能回调平台。
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
+		drain, stop := context.WithTimeout(context.Background(), drainLimit)
+		defer stop()
+		api.Drain(drain)
 		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 		_ = server.Shutdown(shutdown)
@@ -154,10 +160,15 @@ func run() error {
 	slog.Info("Rule Hub ready", "address", listener.Addr().String())
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
+		// Serve 在开始关闭时就返回，须等响应写完再退出进程。
+		<-stopped
 		return nil
 	}
 	return err
 }
+
+// drainLimit 是停止前等待智能体任务的最长时间，须短于 compose.yaml 中的 stop_grace_period。
+const drainLimit = 220 * time.Second
 
 // dailyCacheClient 仅在验证共享服务配置后创建客户端。首次缓存操作时才建立连接。
 func dailyCacheClient() (*redis.Client, error) {

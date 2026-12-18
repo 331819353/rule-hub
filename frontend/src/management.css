@@ -463,85 +463,9 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .review-trial .trial-controls label { flex: 1 1 12rem; min-width: 0; }
 .review-trial .trial-controls :is(select, button) { height: 40px; min-width: 0; }
 .review-trial .trial-controls select { width: auto; flex: 1; }
-.operator-plan, .operator-controls {
-  display: grid; gap: 16px; min-width: 0; margin: 0; padding: 24px;
-  border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface);
-}
-.operator-plan { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
-.operator-plan > button { justify-self: start; }
-.operator-plan ol { margin: 8px 0 0; padding-left: 1.5em; }
-.operator-branch { display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 12px; }
-/* 计算步骤与可编辑表达式共用一条响应式轨道，长字段、引号和嵌套链可以自由换行。 */
-.operator-branch, .chain-editor, .chain-library {
-  min-width: 0; grid-template-columns: minmax(0, 1fr);
-}
-.chain-heading, .chain-actions, .chain-intent, .chain-fields {
-  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; min-width: 0;
-}
-.chain-heading { justify-content: space-between; }
-.chain-actions { justify-content: flex-end; }
-.chain-expression, .chain-library code, .chain-editor textarea {
-  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
-  font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  color: var(--accent-ink);
-}
-.chain-expression { display: block; padding: 12px; margin: 4px 0 8px; border-radius: var(--radius-control); background: var(--accent-soft); }
-.chain-editor, .chain-library { display: grid; gap: 16px; padding: 16px 0; border: 0; margin: 0; }
-.chain-library { padding: 24px; background: var(--surface-subtle); border: 1px solid var(--line); border-radius: var(--radius-card); }
-.chain-library dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; margin: 0; line-height: 1.6; }
-.chain-library dt { color: var(--muted); }
-.chain-library dd { margin: 0; }
-.chain-library > button { justify-self: start; }
-.chain-editor label { display: grid; gap: 6px; min-width: 0; }
-.chain-editor :is(select, input, textarea) { min-width: 0; width: 100%; }
-.chain-editor textarea { resize: vertical; padding: 12px; }
-.chain-editor :is(select, input, button), .chain-heading button { height: 40px; }
-.chain-intent { align-items: flex-end; border-top: 1px solid var(--line); padding-top: 16px; }
-.chain-intent label { flex: 1 1 14rem; }
-.chain-fields { gap: 8px; margin: 12px 0; }
-.chain-fields b { flex-basis: 100%; }
-.chain-fields button {
-  padding: 6px 10px; max-width: 100%; cursor: pointer; line-height: 1.5; height: auto; min-height: 40px;
-  border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); color: var(--accent-ink);
-}
-.chain-fields button:hover { background: var(--accent-soft); }
-@container (max-width: 28rem) {
-  .chain-library { padding: 16px; }
-  .chain-library dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .chain-library dt:not(:first-child) { margin-top: 8px; }
-  .chain-intent button, .chain-actions button { flex: 1 1 auto; }
-}
-.operator-branch ol { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; list-style: none; }
-.operator-branch li, .operator-branch li span, .operator-branch li button {
-  display: inline-flex; gap: 6px; align-items: center; min-width: 0; max-width: 100%; color: var(--accent-ink);
-}
-.operator-branch li svg { flex: none; }
-.operator-branch li span, .operator-branch li button.operator-add {
-  padding: 5px 10px; font-size: 13px; min-height: 36px; border-radius: var(--radius-control); background: var(--accent-soft);
-}
-.operator-branch li button { cursor: pointer; border: 0; background: transparent; justify-content: center; padding: 4px; }
-.operator-branch li button.operator-add { background: white; border: 1px dashed var(--accent); }
-.operator-branch li button:hover { background: var(--accent-soft); }
-.operator-branch li .operator-link { border: 1px solid var(--accent-line); background: var(--info-bg); }
-.operator-draft { display: grid; gap: 12px; padding: 16px; border-radius: var(--radius-card); background: var(--accent-soft); }
-.operator-draft button { white-space: normal; min-height: 40px; height: auto; overflow-wrap: anywhere; }
-.operator-catalog { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; align-items: center; padding-top: 12px; }
-.operator-wide { grid-column: 1 / -1; }
-.operator-wide textarea { min-width: 0; resize: vertical; width: 100%; }
-.operator-controls .operator-wide small { min-width: 0; }
-.operator-controls {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); align-items: end;
-  border: 0; padding: 16px 0 0;
-}
-.operator-controls label { display: grid; min-width: 0; gap: 6px; }
-.operator-controls :is(select, input, button) { min-width: 0; width: 100%; height: 40px; }
-.operator-controls small, .operator-controls button { grid-column: 1 / -1; }
 .operator-before { overflow-wrap: anywhere; }
 .operator-before ul { padding-left: 1.5em; }
 .operator-stats { color: var(--muted); padding-bottom: 12px; font-size: 13px; }
-@container (max-width: 28rem) {
-  .operator-plan { padding: 16px; }
-}
 .trial-results { font-variant-numeric: tabular-nums; }
 .trial-results > strong { display: block; color: var(--success-text); padding-bottom: 12px; }
 .trial-results > div {

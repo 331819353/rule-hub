@@ -1,5 +1,7 @@
 services:
   rulehub:
+    # 更新时先等进行中的智能体任务结束（见 cmd/rulehub 的 drainLimit），没有任务时立即停止。
+    stop_grace_period: 240s
     build:
       context: .
       args:
@@ -94,6 +96,7 @@ services:
   # DeerFlow 智能体服务（agent/）：承担全部 agent 技能。只连共用 PostgreSQL，表放在 rulehub_agent Schema。
   # 模型配置未单独设置时沿用共用模型网关变量 RULEHUB_PI_MODEL*。
   agent:
+    stop_grace_period: 240s
     build:
       context: .
       dockerfile: agent/Dockerfile
@@ -128,6 +131,7 @@ services:
   # 自订算子的脚本执行器（sandbox/）。执行用户编写的 Python，因此没有网络、密钥与数据库连接，
   # 只通过 unix socket 与平台通信；保留的权限仅用于为每次执行切换到独立用户并在结束后清理其进程。
   scripts:
+    stop_grace_period: 45s
     build:
       context: ./sandbox
     network_mode: none

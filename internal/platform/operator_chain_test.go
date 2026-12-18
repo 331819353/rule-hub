@@ -202,11 +202,11 @@ func TestOperatorChainOnAPI(t *testing.T) {
 	if v["inputs"].([]body)[0]["route"] != "API · Go" || !strings.HasSuffix(v["expression"].(string), `.use("double_sales",3)`) {
 		t.Fatal(v)
 	}
-	edit.Link = "重复提交"
+	edit.Remove = &i
 	if s.resolveChainEdit(rq, cfg, review, &c, &edit, list) == nil {
 		t.Fatal("accepted multiple modes")
 	}
-	edit.Link = ""
+	edit.Remove = nil
 	if s.resolveChainEdit(rq, cfg, review, &c, &edit, nil) == nil {
 		t.Fatal("accepted retired operator")
 	}
