@@ -276,8 +276,17 @@ func operatorConsumers(rq *request) map[string][]string {
 			if v = v.withChain(obj.chainFor(v)); len(v.RulePackage) == 0 {
 				continue
 			}
-			var p struct{ Measures []engine.Measure }
+			var p struct {
+				Measures []engine.Measure
+				Chain    *previewChain `json:"chain"`
+			}
 			if json.Unmarshal(v.RulePackage, &p) == nil {
+				if p.Chain != nil {
+					// 脚本算子直接封存在链路中，按一个虚拟步骤登记引用。
+					for i := range p.Chain.Operators {
+						add([]engine.Measure{{Steps: []engine.OperatorStep{{Op: "custom", Custom: &p.Chain.Operators[i]}}}}, "分析单元 "+nameOf(obj.Config)+" · "+code+" v"+strconv.Itoa(number))
+					}
+				}
 				add(p.Measures, "分析单元 "+nameOf(obj.Config)+" · "+code+" v"+strconv.Itoa(number))
 			}
 		}
@@ -336,7 +345,7 @@ func (s *Server) studioIndex(rq *request, d chainDictionary) (any, int, error) {
 			}
 		}
 	}
-	return body{"names": names, "operators": d.Library, "operatorCategories": operatorCategories, "versions": versions, "flows": flows, "runs": runs, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters, "datasetParameters": datasetParameters}, 200, nil
+	return body{"names": names, "operators": documentOperators(d.Library), "operatorCategories": operatorCategories, "versions": versions, "flows": flows, "runs": runs, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters, "datasetParameters": datasetParameters}, 200, nil
 }
 
 // studioGrouping 只识别单表汇总要求中明确的分组。字段必须是所选数据集的
@@ -467,6 +476,9 @@ type studioInput struct {
 
 // studioRequest 为编排、调试和发布提供相同的受控执行入口。测试凭证绑定账号、全部定义、参数及授权。
 func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
+	if len(parts) == 2 && strings.HasPrefix(parts[1], "script") {
+		return s.scriptRequest(rq, parts[1])
+	}
 	t := rq.tenant
 	list, e := rq.operatorCatalog()
 	if e != nil {

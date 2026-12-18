@@ -129,6 +129,9 @@ func (f *chainFlow) addCalls(chain *previewChain, dict chainDictionary) {
 			step.Op = strings.ToLower(strings.TrimSpace(step.Op))
 			step.RuleRef, _ = detail["ruleRef"].(string)
 			step.Note, _ = detail["note"].(string)
+			if step.Op == "custom" {
+				step.Title, step.Summary = describeScriptStep(chain.Operators, detail)
+			}
 			if with, ok := detail["with"].(string); ok {
 				detail["with"] = resolve(with)
 			}

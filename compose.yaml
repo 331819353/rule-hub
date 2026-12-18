@@ -9,6 +9,8 @@ services:
     depends_on:
       agent:
         condition: service_healthy
+      scripts:
+        condition: service_healthy
     environment:
       RULEHUB_LOCAL_MODE: "1"
       RULEHUB_HTTP_API_BASES: ${RULEHUB_HTTP_API_BASES:-}
@@ -49,6 +51,8 @@ services:
       RULEHUB_AGENT_URL: ${RULEHUB_AGENT_URL-http://agent:8092}
       RULEHUB_AGENT_TOKEN: ${RULEHUB_AGENT_TOKEN:-}
       RULEHUB_AGENT_TOKEN_FILE: /var/lib/rulehub-agent/token
+      # 自订算子的脚本执行器；置空可停用脚本算子。
+      RULEHUB_SCRIPT_SOCKET: ${RULEHUB_SCRIPT_SOCKET-/run/rulehub-script/script.sock}
       # 共用模型网关（沿用 RULEHUB_PI_MODEL* 变量名）：规则润色与主题编译的模型调用读取它们。
       RULEHUB_PI_MODEL_URL: ${RULEHUB_PI_MODEL_URL:-}
       RULEHUB_PI_MODEL: ${RULEHUB_PI_MODEL:-}
@@ -80,6 +84,7 @@ services:
     volumes:
       - rulehub-key:/var/lib/rulehub
       - agent-state:/var/lib/rulehub-agent:ro
+      - script-socket:/run/rulehub-script:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 2s
@@ -120,6 +125,29 @@ services:
       timeout: 3s
       retries: 40
 
+  # 自订算子的脚本执行器（sandbox/）。执行用户编写的 Python，因此没有网络、密钥与数据库连接，
+  # 只通过 unix socket 与平台通信；保留的权限仅用于为每次执行切换到独立用户并在结束后清理其进程。
+  scripts:
+    build:
+      context: ./sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, KILL, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1792m
+    cpus: 2
+    pids_limit: 96
+    tmpfs:
+      - /tmp:size=512m,mode=0711
+    volumes:
+      - script-socket:/run/rulehub-script
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/rulehub-script/script.sock'); s.sendall(b'GET /healthz HTTP/1.0\\r\\n\\r\\n'); assert b' 200 ' in s.recv(64)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
 secrets:
   rulehub-pg-password:
     environment: RULEHUB_DB_PASSWORD
@@ -129,3 +157,4 @@ secrets:
 volumes:
   rulehub-key:
   agent-state:
+  script-socket:

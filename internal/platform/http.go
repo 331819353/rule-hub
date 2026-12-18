@@ -502,7 +502,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	ruleTrial := registryWrite || ruleAction && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify" || parts[4] == "rule-adjust")
 	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == "scenes" && parts[4] == "validate"
 	// 编排建议和语法验证只读取当前目录，不占用租户写锁。
-	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "design" || parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel")
+	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "design" || parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel" || parts[3] == "script-test" || parts[3] == "script-design")
 	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
 	baseProbe := len(parts) == 4 && parts[2] == "sources" && parts[3] == "test-base-url" && rq.r.Method == http.MethodPost
 	writesState := write && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && parts[3] == "preview" && rq.r.Method == http.MethodPost)

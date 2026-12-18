@@ -120,6 +120,7 @@ function describeNodes(step: FlowStep, label: (field: string) => string, dataset
     }]
     case 'compare_period': return [{ title: d.mode === 'yoy' ? '计算同比' : '计算环比', detail: texts(d.fields).map(label).join('、') }]
     case 'pivot': return [{ title: `按${label(textValue(d.pivot))}展开为列`, detail: `按${texts(d.groupBy).map(label).join('与')}分组` }]
+    case 'custom': return [{ title: textValue(d.name) || textValue(d.operator), detail: Object.entries((d.args ?? {}) as Record<string, unknown>).map(([key, value]) => key + ' ' + textValue(value)).join('、') || undefined }]
     case 'sql': return [{ title: '自定义查询' }]
     default: return [{ title: step.op }]
   }

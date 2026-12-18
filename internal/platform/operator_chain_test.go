@@ -65,7 +65,7 @@ func TestOperatorLibraryApplications(t *testing.T) {
 			t.Errorf("%s: %v", op.Application, err)
 		}
 	}
-	if !seen[`.filter("field","華東")`] || !seen[`.use("double_sales",3)`] {
+	if !seen[`.filter("地区","eq","华东")`] || !seen[`.use("double_sales",3)`] {
 		t.Fatal("missing invocation samples")
 	}
 	design := chainDictionary{Library: d.catalog.cards(true)}

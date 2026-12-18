@@ -19,6 +19,22 @@ type CustomOperator struct {
 	Version     int            `json:"version"`
 	Unit        string         `json:"unit,omitempty"`
 	Steps       []OperatorStep `json:"steps"`
+	// 以下字段只用于以 Python 脚本实现的算子（Script 非空），此时 Steps 为空。旧定义没有这些字段，指纹保持不变。
+	Category   string            `json:"category,omitempty"`
+	Parameters []ScriptParameter `json:"parameters,omitempty"`
+	Example    string            `json:"example,omitempty"`
+	Script     string            `json:"script,omitempty"`
+	// Origin 为 agent 表示脚本由 Agent 编写。
+	Origin string `json:"origin,omitempty"`
+}
+
+// ScriptParameter 是脚本算子的一个参数。Type 为 text、number、boolean 或 date。
+type ScriptParameter struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Required    bool   `json:"required,omitempty"`
+	Default     any    `json:"default,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 var operatorCode = regexp.MustCompile("^[a-z][a-z0-9_]{2,47}$")

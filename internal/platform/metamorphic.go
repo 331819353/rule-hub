@@ -44,7 +44,8 @@ type metamorphicFinding struct {
 // metamorphicCheck re-runs args on transformed copies of input and returns
 // the relations the result p violates.
 func metamorphicCheck(input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver, p *processedDataset) []metamorphicFinding {
-	if len(input.Rows) < 2 || len(input.Rows) > metamorphicMaxRows {
+	// 脚本算子由创建者自行测试，不为每次加工重复执行多遍。
+	if len(input.Rows) < 2 || len(input.Rows) > metamorphicMaxRows || usesScript(args.Steps) {
 		return nil
 	}
 	want := rowMultiset(p.Rows, p.Columns)

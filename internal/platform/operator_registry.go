@@ -42,7 +42,10 @@ func (rq *request) operatorCatalog() (operatorCatalog, error) {
 		if key.Code != d.Code || key.Version != d.Version || d.Version <= 0 || jsonFingerprint(d) != digest {
 			return nil, blockedPlan("自定义算子版本与登记内容不一致")
 		}
-		list = append(list, d)
+		// 脚本算子处理整组明细，不能作为数值指标的结果步骤，另由 scriptCatalog 提供。
+		if d.Script == "" {
+			list = append(list, d)
+		}
 	}
 	return list, rows.Err()
 }

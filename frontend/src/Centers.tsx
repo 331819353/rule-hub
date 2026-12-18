@@ -6,7 +6,7 @@ import { permitted, withBase } from './api'
 export type CenterProps = {
   base: string; root: string; csrf: string; capabilities?: string[]
   link: (href: string, label: string) => ReactNode
-  navigate: (href: string, options?: {force?: boolean}) => void
+  navigate: (href: string, options?: {force?: boolean; replace?: boolean}) => void
   setDirty: (value: boolean) => void
   query: URLSearchParams
 }

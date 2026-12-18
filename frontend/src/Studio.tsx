@@ -1,17 +1,17 @@
 import { Activity, Boxes, CheckCheck, CircleCheck, CircleX, ClipboardCheck, Database, Eye, FilePenLine, Gauge,
   GitBranch, GripVertical, History, ListFilter, Play, Plus, Rocket, Save, Sigma, SquareFunction, Table2, Workflow, type LucideIcon } from 'lucide-react'
-import { ManagementMetrics } from './ManagementMetrics'
 import { useEffect, useRef, useState } from 'react'
 import { admin, APIError, formatTime } from './api'
 import { numericColumn, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, OrderButtons, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 import type { CenterProps } from './Centers'
 import { BindingReport, ChainParameters, type ChainBinding, type ChainDictionary } from './ChainParameters'
 import { TrialOverrides, trialOverrides, type TrialParameters } from './DatasetPreview'
+import { callArguments, matchArguments, OperatorTile } from './OperatorTile'
 import type { OperatorCategory, OperatorEntry } from './OperatorChainEditor'
 
 type Spec = {code:string; name:string; description?:string; chain:string; unit?:string; precision:number; suffix?:string; expected?:string}
 type Flow = Spec & {revision:number; updated:string; parents:string[]; output?:string}
-type Version = {definition:{code:string;name:string;version:number;unit?:string;steps:unknown[]}; published:string;retired?:string;references:string[];application:string;chain:string}
+type Version = {definition:{code:string;name:string;version:number;unit?:string;steps:unknown[]|null;script?:string;example?:string}; published:string;retired?:string;references:string[];application:string;chain:string}
 type Run = {id:string; owner:string; at:string; spec:Spec; count:number; revision:number;mode:string; error?:string;published?:boolean;stats:{millis:number;sourceRows:number;sourceBytes:number;pages:number;rows:number;peakStateBytes:number;peakBufferBytes:number;peakTempBytes:number;apiBytes:number;reads:number}}
 type Trial = {bindings?:ChainBinding[];run:Run;table?:{columns:{id:string;name:string;type:string}[];rows:unknown[][]};rows?:{object?:string[];period?:string;rank?:number;value:string;notice?:string;exact?:string}[];chain:string; trace?:Record<string,{Op:string;Input:number;Output:number;Nanos:number;StartedAt:number}>}
 type Task = {job:string; status:string; message?:string; pages:number; rows:number; bytes:number; millis:number; peakTempBytes:number; result?:Trial}
@@ -44,14 +44,6 @@ export function chainSteps(chain:string) {
   return calls
 }
 
-/** 阶段颜色只作辅助，由图标和完整阶段名共同标识来源、分组、运算和输出。 */
-function StageIcon({ stage }: { stage: string }) {
-  const icons: Record<string, LucideIcon> = { source: Database, relation: Table2, input: ListFilter, aggregate: Sigma,
-    formula: SquareFunction, scale: Gauge, result: ClipboardCheck, custom: Boxes }
-  const Icon = icons[stage] ?? Boxes
-  return <span className="stage-icon" aria-hidden><Icon size={18} /></span>
-}
-
 /**
  * 按业务词、方法、用途类别、阶段及应用样式搜索授权清单，直接将真实调用样式传给编辑器。
  * 类别名称来自后端 operatorCategories；搜索词也匹配类别名，与 Agent 检索接口口径一致。
@@ -61,18 +53,17 @@ function Library({items,categories=[],insert,drag}: {items:OperatorEntry[];categ
   const [stage,setStage]=useState('')
   const [category,setCategory]=useState('')
   const categoryName=(key?:string)=>categories.find(c=>c.key===key)?.name||''
-  const filtered=items.filter(o=>(!stage||stage===o.stage)&&(!category||category===o.category)&&[o.name,o.method,o.description,o.parameters,o.application,categoryName(o.category)].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
+  const filtered=items.filter(o=>(!stage||stage===o.stage)&&(!category||category===o.category)&&[o.name,o.method,o.description,o.parameters,o.application,o.effect,...(o.arguments??[]).map(a=>a.name),categoryName(o.category)].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   return <Card icon={Boxes} title={'算子清单 · '+filtered.length} actions={<>
     <SearchInput label="查找算子" placeholder="名称、方法或参数" value={search} onChange={e=>setSearch(e.target.value)}/>
     <Select label="用途类别" value={category} onChange={e=>setCategory(e.target.value)}><option value="">全部类别</option>
       {categories.filter(c=>items.some(o=>o.category===c.key)).map(c=><option key={c.key} value={c.key} title={c.description}>{c.name}</option>)}</Select>
     <Select label="处理阶段" value={stage} onChange={e=>setStage(e.target.value)}><option value="">全部阶段</option>
       {Object.entries(stages).filter(([key])=>items.some(o=>o.stage===key)).map(([key,v])=><option key={key} value={key}>{v}</option>)}</Select></>}>
-    <div className={'hub-grid operator-grid'+(insert?' hub-library':'')}>{filtered.map(o=><article className="hub-tile" data-stage={o.stage} key={o.application} draggable={!!insert} onDragStart={e=>{drag?.(o);e.dataTransfer.effectAllowed='copy';e.dataTransfer.setData('text/plain',o.application)}} onDragEnd={()=>drag?.()}>
-      <div className="actions operator-name"><StageIcon stage={o.stage} /><strong>{o.name}</strong>{o.category&&<Badge tone="primary">{categoryName(o.category)}</Badge>}<Badge>{stages[o.stage]}</Badge></div>
-      <small>{shapes[o.stage]}{o.execution && ' · '+o.execution.strategy}</small><p>{o.description}</p><p><b>参数</b>　{o.parameters}</p><code className="hub-code">{o.application}</code>
-      {insert&&<Button onClick={()=>insert(o)}><Plus size={16} aria-hidden />{o.method==='datasource'?'设置来源':'插入 '+o.method}</Button>}
-    </article>)}</div>{!filtered.length&&<Empty kind="filter">没有匹配的算子。</Empty>}
+    <div className={'hub-grid operator-grid'+(insert?' hub-library':'')}>{filtered.map(o=><OperatorTile key={o.application} stage={o.stage} name={o.name} method={o.stage==='custom'?o.application:o.method} category={categoryName(o.category)} description={o.description}
+      parameters={o.arguments?matchArguments(o.arguments,callArguments(o.application)):undefined} parameterText={o.arguments?undefined:o.parameters} example={o.application} effect={o.effect}
+      drag={insert&&{start:e=>{drag?.(o);e.dataTransfer.effectAllowed='copy';e.dataTransfer.setData('text/plain',o.application)},end:()=>drag?.()}}
+      action={insert&&<Button onClick={()=>insert(o)}><Plus size={16} aria-hidden />{o.method==='datasource'?'设置来源':'插入 '+o.method}</Button>}/>)}</div>{!filtered.length&&<Empty kind="filter">没有匹配的算子。</Empty>}
   </Card>
 }
 
@@ -99,18 +90,18 @@ function TrialResult({result}: {result:Trial}) {
 function Versions({data,base,csrf,reload,root,link,page}: Loaded) {
   const [search,setSearch]=useState('')
   const [compare,setCompare]=useState<string[]>([])
-  const versions=data.versions.filter(v=>(page==='operator-versions'||(v.definition.steps.length===1)===(page==='custom-operators')) &&
+  const versions=data.versions.filter(v=>(page==='operator-versions'||!v.definition.script) &&
     [v.definition.name,v.definition.code,v.chain].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   return <Card icon={History} title="已发布版本" help="勾选两项可并排比较。已发布的规则与加工数据集保留原定义。" actions={<SearchInput label="筛选版本" placeholder="名称、编码或表达式" value={search} onChange={e=>setSearch(e.target.value)}/>}>
     {compare.length===2&&<div className="hub-grid version-comparison" aria-live="polite">{data.versions.filter(v=>compare.includes(v.application)).map(v=><article className="hub-tile" key={v.application}>
-      <b>{v.definition.name} · v{v.definition.version}</b><span>单位 {v.definition.unit||'无'}</span><code className="hub-code">{v.application}</code>
+      <b>{v.definition.name} · v{v.definition.version}</b><span>{v.definition.script?'Python 脚本':'单位 '+(v.definition.unit||'无')}</span><code className="hub-code">{v.definition.script||v.application}</code>
       {chainSteps(v.chain).map((step,i)=><code key={i}>{i+1}　{step}</code>)}</article>)}</div>}
     {!versions.length?<Empty>没有符合条件的版本。</Empty>:<TableScroll label="算子版本"><table><thead><tr><th>比较</th><th>算子</th><th>调用与定义</th><th>发布时间</th><th>加工与规则引用</th><th>操作</th></tr></thead><tbody>
       {versions.map(v=>{const d=v.definition;return <tr key={v.application} aria-selected={compare.includes(v.application)}><td><input type="checkbox" aria-label={'比较 '+v.application} checked={compare.includes(v.application)} onChange={e=>setCompare(e.target.checked?[...compare.slice(-1),v.application]:compare.filter(x=>x!==v.application))}/></td>
-        <td>{d.name} <Badge>v{d.version}</Badge><small className="subline">{d.steps.length} 步 · {d.unit||'无单位'}</small></td>
-        <td><code>{v.application}</code><details><summary>展开步骤</summary><code className="hub-code">{v.chain}</code></details></td>
+        <td>{d.name} <Badge>v{d.version}</Badge><small className="subline">{d.script?'自订算子 · Python 脚本':(d.steps?.length??0)+' 步 · '+(d.unit||'无单位')}</small></td>
+        <td>{d.script?<><code>{d.code}</code><details><summary>查看脚本</summary><code className="hub-code">{d.script}</code></details></>:<><code>{v.application}</code><details><summary>展开步骤</summary><code className="hub-code">{v.chain}</code></details></>}</td>
         <td>{formatTime(v.published)}</td><td>{v.references?.join('、')||'—'}</td>
-        <td>{v.retired?<><Badge>已停用</Badge><small className="subline">{formatTime(v.retired)}</small></>:<div className="actions">{link(root+'/operator-tests?use='+encodeURIComponent(v.application),'测试')}
+        <td>{v.retired?<><Badge>已停用</Badge><small className="subline">{formatTime(v.retired)}</small></>:<div className="actions">{d.script?link(root+'/custom-operators?code='+encodeURIComponent(d.code),'查看与测试'):link(root+'/operator-tests?use='+encodeURIComponent(v.application),'测试')}
           <ConfirmAction danger title="停用该算子版本？" description="新编排将无法选取这个版本。已发布的定义仍可执行。" confirmLabel="停用" pendingLabel="停用中" action={async()=>{
             await admin(base+'/studio/retire',{method:'POST',csrf,body:{ref:{code:d.code,version:d.version}}});reload()
           }}>停用</ConfirmAction></div>}</td></tr>})}</tbody></table></TableScroll>}
@@ -125,7 +116,7 @@ function toSpec(s:Spec): Spec {
 
 /** 算子草稿列表。删除仅针对草稿，已发布版本和运行记录独立保留。 */
 function Drafts({data,base,root,link,page,csrf,reload}: Loaded) {
-  const drafts=data.flows.filter(f=>f.suffix && (chainSteps(f.suffix).length===1)===(page==='custom-operators'))
+  const drafts=data.flows.filter(f=>f.suffix)
   return <Card className="studio-drafts" icon={FilePenLine} title="算子草稿" actions={link(root+'/'+page+'?new=1','新建设计')}>
     {!drafts.length ? <Empty>暂无草稿。完成链式配置后可保存并试算。</Empty>:<TableScroll label="已保存的草稿"><table><thead><tr><th>名称</th><th>算子链</th><th>修订</th><th>最近发布</th><th>操作</th></tr></thead><tbody>
       {drafts.map(f=>{const q='?code='+encodeURIComponent(f.code)
@@ -141,7 +132,7 @@ function Drafts({data,base,root,link,page,csrf,reload}: Loaded) {
 /** 可视化编排和文本编辑共用一条链。每次变更立即撤销旧试算，发布由服务器复核输入、版本和凭证。 */
 function Editor({base,root,page,query,csrf,data,link,setDirty}:Loaded) {
   const replay=data.runs.find(r=>r.id===query.get('run'))
-  const custom=page==='custom-operators'||page==='compositions'||!!replay?.spec.suffix
+  const custom=page==='compositions'||!!replay?.spec.suffix
   const flow=data.flows.find(f=>f.code===(replay?.spec.code||query.get('code'))&&Boolean(f.suffix)===custom)
   const initial=replay?.spec || flow
   const sources=Object.entries(data.datasets).sort((a,b)=>a[1].localeCompare(b[1]))
@@ -150,7 +141,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty}:Loaded) {
   const [spec,setSpec]=useState<Spec>(()=>initial?toSpec(initial):{
     code:'',name:'',chain:source?'datasource('+JSON.stringify(data.datasets[source])+')'+(custom||use?'.count()':'')+(use||''):'',
     unit:data.versions.find(v=>v.application===use)?.definition.unit||'',precision:2,
-    suffix:custom?(page==='compositions'?'.sort("desc").limit(5,false)':'.compute("value * 2")'):undefined,
+    suffix:custom?'.sort("desc").limit(5,false)':undefined,
   })
   const [saved,setSaved]=useState(flow)
   // 新流程留空时只生成一次编码，检查、试算、保存及发布绑定同一份定义。自订算子仍需明确命名。
@@ -352,7 +343,7 @@ function Editor({base,root,page,query,csrf,data,link,setDirty}:Loaded) {
         const table=prefix.every(c=>c.startsWith('datasource(')||c.startsWith('.input(')||c.startsWith('.filter('))||prefix.some(c=>data.operators.some(o=>o.stage==='relation'&&c.startsWith('.'+o.method+'(')))&&!prefix.at(-1)?.startsWith('.group(')
         draft=designSuffix?{...draft,suffix:prefix.join(''),expected:undefined}:{...draft,chain:prefix.join('')+(agg||table?'':'.count()'),suffix:undefined,expected:undefined}
       }
-      if(operatorEditor&&!step&&action!=='design'&&(!draft.suffix?.trim()||page==='custom-operators'&&chainSteps(draft.suffix).length!==1||page==='compositions'&&chainSteps(draft.suffix).length<2)) throw new Error('自订算子为单步，组合算子需要 2 至 8 个结果步骤。')
+      if(operatorEditor&&!step&&action!=='design'&&(!draft.suffix?.trim()||page==='compositions'&&chainSteps(draft.suffix).length<2)) throw new Error('自订算子为单步，组合算子需要 2 至 8 个结果步骤。')
       // 局部执行只发送该前缀实际使用的参数，保存和设计均不需要临时试算值。
       const inputs=action==='design'||action==='save' ? {} : step||!declared.data ? await declarations(draft) : declared.data
       const values=trialOverrides(inputs,params,action!=='check')
@@ -485,7 +476,7 @@ export function Studio(props: Props) {
   const index=useLoad(signal=>admin<Index>(base+'/studio',{signal}),base)
   if(!index.data)return index.loading?<Loading/>:<ErrorNotice error={index.error} retry={index.reload}/>
   const context={...props,data:index.data,reload:index.reload}
-  const custom=page==='custom-operators'||page==='compositions'
+  const custom=page==='compositions'
   return <>
     <PageHead title={title} help={page==='operators'?'人工与 Agent 使用同一份 Go 算子清单。可下推的查询由数据库执行，接口数据由 Go 按授权范围处理。':custom?'从授权数据验证计算，在当前账号下按版本发布复用。':undefined}
       actions={<>{page==='operators'&&link(root+'/operator-tests','打开测试')}{custom&&link(root+'/operator-versions','版本管理')}</>}/>

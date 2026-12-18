@@ -120,11 +120,21 @@ func (s *Server) releaseAssets(rq *request, units []releaseUnit) []releaseAsset 
 			continue
 		}
 		addOperators(p.Measures...)
+		if p.Chain != nil {
+			for _, c := range p.Chain.Operators {
+				if id := customOperatorID(c); !slices.ContainsFunc(operators, func(a releaseAsset) bool { return a.ID == id }) {
+					operators = append(operators, releaseAsset{Kind: assetOperator, ID: id, Code: c.Code, Name: cmp.Or(c.Name, c.Code), Version: c.Version})
+				}
+			}
+		}
 		if chain == nil {
 			continue
 		}
 		for _, d := range s.chainFlow(rq, source, chain).Datasets {
 			for _, step := range d.Steps {
+				if step.Op == "custom" {
+					continue
+				}
 				name := processOperatorNames[step.Op]
 				if i := slices.IndexFunc(operatorLibrary, func(e operatorEntry) bool { return step.Title != "" && e.Name == step.Title }); i >= 0 {
 					name = step.Title

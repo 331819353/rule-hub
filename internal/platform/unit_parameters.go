@@ -254,6 +254,15 @@ func substituteParamSteps(steps []mcpProcessStep, params []unitParameter) error 
 				s.Cases[j].Value = v
 			}
 		}
+		for name, value := range s.Args {
+			if str, ok := value.(string); ok && paramRefPattern.MatchString(str) {
+				v, err := substituteParamValue(str, params)
+				if err != nil {
+					return fmt.Errorf("step %d 参数 %s: %w", i+1, name, err)
+				}
+				s.Args[name] = v
+			}
+		}
 	}
 	return nil
 }

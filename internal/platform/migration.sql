@@ -262,6 +262,18 @@ CREATE TABLE IF NOT EXISTS rulehub_operator_versions (
     PRIMARY KEY (tenant_id,owner_id,code,version)
 );
 
+-- 脚本算子的草稿。发布后保留，作为下一版本的编辑起点；test 为编辑者自己填写的测试输入。
+CREATE TABLE IF NOT EXISTS rulehub_script_drafts (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    owner_id text NOT NULL, code text NOT NULL,
+    definition jsonb NOT NULL, test jsonb NOT NULL DEFAULT '{}'::jsonb,
+    revision integer NOT NULL CHECK (revision > 0),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id,owner_id,code)
+);
+-- 与 Agent 的修改记录，随草稿保存，再次打开时可以接着改。
+ALTER TABLE rulehub_script_drafts ADD COLUMN IF NOT EXISTS history jsonb NOT NULL DEFAULT '[]'::jsonb;
+
 -- 每次执行的角色只能先预留一次。失败和超时也保留记录，禁止重试引起重复支出。
 CREATE TABLE IF NOT EXISTS rulehub_plan_calls (
     tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id),

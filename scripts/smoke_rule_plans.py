@@ -82,7 +82,7 @@ def verify_operators(client, path, rev, review, publish, created):
     require(plan["roles"] == 2 and plan["operators"]["format"] == "rule-plan/v2", "operator proposal")
     expression = plan["operators"]["metrics"][0]["expression"]
     require(expression.startswith("datasource(") and ".ratio(datasource(" in expression, "cross source chain")
-    require(any(op["application"] == '.filter("field","華東")' for op in plan["operators"]["library"]), "filter example")
+    require(any(op["application"] == '.filter("地区","eq","华东")' for op in plan["operators"]["library"]), "filter example")
     base = dict(args, candidateDigest=plan["candidateDigest"])
     first = client.admin("POST", path + "/rule-verify", base, timeout=45)
     require(first["matches"] == 1 and first["rows"][0]["rate"] == "8.33天", "initial result")

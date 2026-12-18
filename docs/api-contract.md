@@ -822,6 +822,10 @@ datasource("订单")
 | `POST /studio/design` | `{spec,instruction,designOperator}`。默认生成整链，`designOperator=true` 时生成可封装的结果步骤。此操作不保存、不发布。 |
 | `POST /studio/check`、`/studio/test` | `{spec,revision?,params?,mode?}`。检查返回规范化链和当前链实际使用的 `previewParameters`。试算返回 `run`、`trace` 及最多 100 行。检查 `run.error` 判断数据与首项预期，运行历史只存配置和统计。`mode=step` 的局部试算不能用于发布。 |
 | `POST /studio/save`、`/studio/publish` | `{spec,revision,proof?,params?,refreshParents?}`。新草稿修订填 0。发布须在 30 分钟内传回同一账号、定义、输入修订、授权以及参数的成功试算编号 `proof=run.id`，只可使用一次。切换到最新上游需明确指定 `refreshParents=true` 并重新核验。 |
+| `GET /studio/scripts` | 当前账号的自订算子：`{items:[{code,versions,draft?}],categories}`，定义含 `name`、`description`、`category`、`parameters`、`example`、`script` |
+| `POST /studio/script-test` | `{definition,test:{rows,params}}`，在隔离环境执行一次。脚本报错也返回 200，`ok=false` 并给出 `message` 与 `error.line`；通过时返回输出与 30 分钟内有效的 `proof` |
+| `POST /studio/script-save`、`/studio/script-publish`、`/studio/script-remove` | 保存草稿、发布新版本（需当前内容的 `proof`）、删除草稿，均提交 `{definition,test,revision}` |
+| `POST /studio/script-design` | `{requirement,definition,test,history,keepRows}`，由 Agent 编写或在 `definition` 的基础上继续修改，并用测试数据执行，只返回建议与改动说明 `summary`，不保存。`history` 为之前各轮的 `{requirement,reply}`；`keepRows=true` 时沿用传入的测试数据。仅向模型提供测试数据的字段名称与类型 |
 | `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
 
 基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`；与同一数据集内另一同类型字段比较时填 `rightFieldId`。文本字段也可用 `gt`/`gte`/`lt`/`lte`，按字符逐位比较（适合定长编码、年月），不下推到数据库，读取后统一过滤。`in`/`notIn` 的 `value` 为同类型数组，按任一值精确匹配；`contains`/`notContains` 的 `value` 可为单个关键词或关键词数组，包含任一即“包含”，“不包含”要求全部不出现。多值运算符只接受固定值。参数只能使用统一参数：`valueSource=shared`、`parameter` 填资产标识。局部参数属于分析单元，数据集过滤提交 `valueSource=local` 会被拒绝；已有旧定义中的局部参数仍可读取。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。

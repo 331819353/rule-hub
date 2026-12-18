@@ -157,7 +157,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot"}},
+								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot", "custom"}},
 								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后规则编号：计算、过滤规则与逻辑卡片中的展示规则填 L1…，样式卡片中的展示规则（category=display）填 S1…，设计思路要求的指标填 M1…；不对应具体规则的辅助步骤可留空"},
 								"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
 								"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
@@ -241,9 +241,12 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 										"required": []string{"left"},
 									},
 								},
-								"prefix": body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
-								"how":    body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
-								"count":  body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
+								"operator": body{"type": "string", "description": "custom：自订算子编码，取自 get_unit_context 的 customOperators"},
+								"version":  body{"type": "integer", "minimum": 1, "description": "custom：自订算子版本"},
+								"args":     body{"type": "object", "description": "custom：按自订算子声明的参数名传值，可写 \"{param:编码}\""},
+								"prefix":   body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
+								"how":      body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
+								"count":    body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
 							},
 							"required": []string{"op"},
 						},
@@ -520,6 +523,10 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	}
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"
+	}
+	if cards := job.scripts.cards(); len(cards) > 0 && !job.compiled {
+		payload["customOperators"] = cards
+		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。内置步骤无法表达规则、且算子说明与规则要求一致时，用 op=custom 并填写 operator、version、args 调用；算子接收当前全部行并返回新的全部行。能用内置步骤表达时优先使用内置步骤。"
 	}
 	if job.compiled {
 		payload["dataStage"] = "compiled"
@@ -837,6 +844,9 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	}
 	if replaced != nil {
 		args.Replaces = replaced.ID
+	}
+	if err := h.job.scripts.bind(args.Steps); err != nil {
+		return mcpToolError(body{"error": err.Error()})
 	}
 	result, err := executeMCPProcessWith(nextProcessedID(count), input, args, h.resolveDataset)
 	if err != nil {
@@ -1658,6 +1668,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	report.Recompute = recomputed
 	report.ProcessedDatasets = h.processedSummaries()
 	report.ChainInputs = h.chainInputs()
+	report.ChainOperators = h.usedScripts()
 	report.Verification = &verification
 	h.mu.Lock()
 	h.accepted = report

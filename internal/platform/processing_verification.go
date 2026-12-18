@@ -191,7 +191,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 		// Trust downgrade: SQL results carry no row lineage.
 		if p.sqlDowngraded() {
 			report.Downgraded++
-			report.warn("TRUST_DOWNGRADED", "", p.ID, "", fmt.Sprintf("%s 由 sql 步骤生成，结果无法逐行追溯到源数据：逐行断言不执行，结论将标注为未完全验证，独立重算会优先核对来自它的数字。能用 filter/derive/aggregate/window/compare_period/pivot 表达时请改用它们。", p.ID))
+			report.warn("TRUST_DOWNGRADED", "", p.ID, "", fmt.Sprintf("%s 使用了无法逐行追溯的步骤（SQL 或没有保留行号的自订算子）：逐行断言不执行，结论将标注为未完全验证。能用 filter/derive/aggregate/window/compare_period/pivot 表达时请改用它们。", p.ID))
 		}
 		// Rule-independent invariants (processing_invariants.go).
 		if src, ok := byID[p.Source]; ok {

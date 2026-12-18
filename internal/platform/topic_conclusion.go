@@ -1,6 +1,10 @@
 package platform
 
-import "strings"
+import (
+	"strings"
+
+	"rulehub/internal/engine"
+)
 
 // conclusionPart is one styled run of conclusion text. Text remains available
 // for plain-text consumers; rich clients render the tone.
@@ -65,6 +69,8 @@ type topicConclusionReport struct {
 	// ChainInputs maps the steps' dataset ids to the unit's datasets, kept
 	// with a preview so a release can replay its chain (internal only).
 	ChainInputs map[string]string `json:"chainInputs,omitempty"`
+	// ChainOperators 是加工步骤调用的脚本算子完整定义，随预览保存，发布链路时一并封存（仅内部使用）。
+	ChainOperators []engine.CustomOperator `json:"chainOperators,omitempty"`
 	// Verification is the platform's check of that processing against the
 	// logic rules (internal only, like ProcessedDatasets).
 	Verification *verificationReport `json:"verification,omitempty"`

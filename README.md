@@ -23,8 +23,8 @@ Compose 只管理 `rulehub` 和 `agent`（DeerFlow 智能体服务，承担全�
 ```sh
 podman image ls
 scripts/rulehub-compose config --services
-scripts/rulehub-compose build agent rulehub
-scripts/rulehub-compose up -d --no-deps --no-build --wait agent rulehub
+scripts/rulehub-compose build scripts agent rulehub
+scripts/rulehub-compose up -d --no-deps --no-build --wait scripts agent rulehub
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 

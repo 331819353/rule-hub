@@ -75,6 +75,12 @@ type mcpProcessStep struct {
 	// 仅为读取历史记录保留字段。执行器拒绝 sql。
 	SQL    string   `json:"sql,omitempty"`
 	Tables []string `json:"tables,omitempty"`
+	// Operator、Version 与 Args 用于 custom：调用一个已发布的脚本算子版本。
+	Operator string         `json:"operator,omitempty"`
+	Version  int            `json:"version,omitempty"`
+	Args     map[string]any `json:"args,omitempty"`
+	// call 由服务端在执行前绑定（见 scriptSet.bind），请求中无法提供。
+	call *scriptCall
 }
 
 // mcpJoinKey pairs a key field of the working rows (Left) with one of the
@@ -382,10 +388,12 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 			rows, columns, detail, err = processComparePeriod(rows, columns, step)
 		case "pivot":
 			rows, columns, detail, err = processPivot(rows, columns, step)
+		case "custom":
+			rows, columns, detail, err = processCustom(rows, columns, step)
 		case "sql":
 			err = fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤")
 		default:
-			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot)", step.Op)
+			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, custom)", step.Op)
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set

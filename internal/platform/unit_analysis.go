@@ -44,6 +44,8 @@ type unitAnalysisJob struct {
 	fullRows bool
 	// compiled 为真时，inputs 是已发布算子链的计算结果，只按设计思路撰写、不再加工（见 compiled_writing.go）。
 	compiled bool
+	// scripts 是可在加工步骤中调用的脚本算子，没有可用算子时为 nil。
+	scripts *scriptSet
 }
 
 // add appends one dataset's authorized rows.
@@ -106,7 +108,7 @@ func unverifiedReasons(r *topicConclusionReport) []string {
 			out = append(out, fmt.Sprintf("加工核验未通过（%d 项失败）", len(v.Failures)))
 		}
 		if v.Downgraded > 0 {
-			out = append(out, fmt.Sprintf("%d 个加工结果集使用 SQL 步骤，缺少逐行血缘，按规则的逐行断言未能执行", v.Downgraded))
+			out = append(out, fmt.Sprintf("%d 个加工结果集使用了 SQL 步骤或没有保留行号的自订算子，缺少逐行血缘，按规则的逐行断言未能执行", v.Downgraded))
 		}
 	}
 	if n := r.NumberCheck; n != nil && (n.Status == numberCheckUnverified || n.Status == numberCheckUnmatched) {
@@ -255,6 +257,10 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		draftOpt := draftRuleOptimization(input.Drafts)
 		opt = &draftOpt
 	}
+	scripts, err := s.availableScripts(rq)
+	if err != nil {
+		return nil, 0, err
+	}
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
@@ -303,6 +309,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		style:        input.Drafts.Style,
 		optimization: opt,
 		fullRows:     true,
+		scripts:      scripts,
 		params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, input.Params),
 		meta: mcpSessionMeta{
 			TenantID:     rq.tenant.ID,

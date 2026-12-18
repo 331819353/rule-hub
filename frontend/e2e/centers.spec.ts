@@ -48,7 +48,7 @@ test('六组导航与十八页路由',async({page,baseURL})=>{
       const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1)
       expect.soft(overflow,path+' / '+width).toBe(false)
     }
-    if (path==='/operators') await expect(page.locator('main')).toContainText('.filter("field","華東")')
+    if (path==='/operators') await expect(page.locator('main')).toContainText('.filter("地区","eq","华东")')
   }
   expect(errors).toEqual([])
   // 数据服务只保留三个入口，旧的数据目录地址转到发行管理，契约在发行版详情中查看。
@@ -76,6 +76,32 @@ test('六组导航与十八页路由',async({page,baseURL})=>{
   await page.getByRole('searchbox',{name:'搜索主题'}).fill('rulehub_v3_cross')
   await page.getByRole('button',{name:'查看发行版'}).click()
   await expect(page.locator('main')).toContainText('POST')
+})
+
+/** 自订算子以 Python 脚本定义：测试报错带行号，测试通过后可保存草稿并删除；不发布版本，避免留下无法删除的记录。 */
+test('自订算子的脚本测试与草稿',async({page,baseURL})=>{
+  const {api,headers}=await signIn(page,baseURL)
+  const code='e2e_'+randomUUID().replaceAll('-','').slice(0,12)
+  await page.goto('/custom-operators?new=1')
+  await page.getByRole('textbox',{name:/^名称/}).fill('页面验收算子')
+  await page.getByRole('textbox',{name:/^编码/}).fill(code)
+  await page.getByRole('textbox',{name:/^功能描述/}).fill('金额翻倍')
+  await page.getByRole('textbox',{name:/^使用示例/}).fill('金额 10 得到 20')
+  const script=page.getByRole('textbox',{name:/^脚本/})
+  const result=page.getByRole('region',{name:'测试结果'})
+  await script.fill('def run(rows, params):\n    return rows[99]')
+  await page.getByRole('button',{name:'运行测试'}).click()
+  await expect(result).toContainText('第 2 行')
+  await expect(page.getByRole('button',{name:'发布'})).toBeDisabled()
+  await script.fill('def run(rows, params):\n    return [{**row, "双倍": row["金额"] * 2} for row in rows]')
+  await page.getByRole('textbox',{name:/^测试数据/}).fill('[{"金额": 10.25}]')
+  await page.getByRole('button',{name:'运行测试'}).click()
+  await expect(result).toContainText('20.50')
+  await expect(page.getByRole('button',{name:'发布'})).toBeEnabled()
+  await page.getByRole('button',{name:'保存草稿'}).click()
+  await expect(page).toHaveURL(new RegExp('code='+code))
+  const item=(await (await page.request.get(api+'/studio/scripts')).json()).data.items.find((entry:{code:string})=>entry.code===code)
+  expect((await page.request.post(api+'/studio/script-remove',{headers,data:{definition:item.draft.definition,revision:item.draft.revision}})).ok()).toBe(true)
 })
 
 /** 新建、过滤和详情应保持相同顺序，试算与数据示例独立展示。 */
@@ -340,7 +366,7 @@ test('普通账号的菜单和直接链接权限一致',async({page,baseURL})=>{
   const session=(await login.json()).data
   expect(session.user.role).toBe('user')
   await page.goto('/operators')
-  await expect(page.locator('main')).toContainText('.filter("field","華東")')
+  await expect(page.locator('main')).toContainText('.filter("地区","eq","华东")')
   const nav=page.locator('.center-nav')
   await expect(nav.getByRole('button',{name:'系统管理'})).toHaveCount(0)
   await nav.getByRole('button',{name:'数据服务'}).click()

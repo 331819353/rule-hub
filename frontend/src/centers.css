@@ -16,7 +16,26 @@
 .hub-tile p { margin: 0; }
 .hub-query-help > summary ~ * { margin-block-start: var(--space-3); }
 .hub-tile > span, .hub-tile small { color: var(--muted); }
-.hub-tile > .button, .hub-tile > .hub-code { margin-top: auto; }
+.hub-tile > :is(.button, .actions:last-child), .hub-tile > .hub-code { margin-top: auto; }
+.script-workbench { display: grid; gap: var(--gap); align-items: start; min-inline-size: 0; }
+.script-chat { display: grid; gap: var(--space-3); max-block-size: 26rem; margin: 0; padding: 2px; overflow-y: auto; list-style: none; }
+.script-chat > li { display: grid; gap: 4px; padding: var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); overflow-wrap: anywhere; white-space: pre-wrap; }
+.script-chat > li[data-role=user] { margin-inline-start: var(--space-6); background: var(--accent-soft); }
+.script-chat > li[data-undone] { color: var(--muted); border: 1px dashed var(--line); background: transparent; }
+.script-chat > li > small { color: var(--muted); }
+.script-diff { max-block-size: 20rem; overflow: auto; margin: 0; border-radius: var(--radius-control); background: var(--surface); font: 12px/1.6 var(--font-mono); white-space: pre; }
+.script-diff > span { display: block; padding-inline: var(--space-2); }
+.script-diff > [data-change=add] { background: var(--success-bg); color: var(--success-text); }
+.script-diff > [data-change=remove] { background: var(--danger-bg); color: var(--danger-text); }
+@container workspace (min-width: 1040px) {
+  .script-workbench { grid-template-columns: minmax(0,1fr) 22rem; }
+  .script-workbench > .script-agent { grid-column: 2; grid-row: 1; position: sticky; inset-block-start: calc(var(--topbar-height) + var(--space-4)); }
+  .script-workbench > .script-main { grid-column: 1; grid-row: 1; }
+  .script-chat { max-block-size: min(46dvh, 30rem); }
+}
+.script-source { min-block-size: 24rem; line-height: 1.6; tab-size: 4; white-space: pre; overflow-x: auto; }
+.script-section { margin: 0 0 var(--space-2); font-size: 14px; }
+.script-parameters .hub-cell { min-width: 8rem; }
 .hub-tile > .hub-code + .button { margin-top: 2px; }
 .hub-chain button { cursor: grab; max-width: 100%; align-items: center; flex-direction: row; padding: 9px 12px; }
 .hub-chain b { border-radius: 50%; padding: 2px 7px; background: var(--surface-subtle); color: var(--accent-ink); }
@@ -84,20 +103,31 @@ td .hub-code { min-width: 180px; max-width: 410px; }
 }
 
 /* 按算子阶段使用一致的标记；同排调用示例和插入操作对齐，后续行独立计算高度。 */
-.operator-grid { grid-template-columns: repeat(auto-fit,minmax(min(100%,286px),1fr)); }
 .hub-tile, .hub-chain button {
   transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background-color var(--motion-fast), scale var(--motion-fast);
 }
-.operator-grid .hub-tile { gap: 12px; }
-@supports (grid-template-rows: subgrid) {
-  .operator-grid > .hub-tile { display: grid; grid-template-rows: subgrid; grid-row: span 5; align-items: start; }
-  .operator-grid.hub-library > .hub-tile { grid-row: span 6; }
-  .operator-grid .hub-code { align-self: stretch; }
-}
-.operator-name { align-self: center; }
-.operator-name strong { flex: 1 1 6rem; color: var(--heading); font-size: var(--font-subheading); }
+.operator-grid { grid-template-columns: repeat(auto-fill,minmax(min(100%,320px),1fr)); }
+.operator-tile { gap: var(--space-3); padding: var(--space-5); }
+.operator-tile > * { inline-size: 100%; min-inline-size: 0; }
+.operator-tile > header { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: var(--space-3); }
+.operator-tile h3 { margin: 0; color: var(--heading); font-size: var(--font-subheading); line-height: 1.35; }
+.operator-tile > header code { color: var(--muted); font-size: var(--font-small); overflow-wrap: anywhere; }
+.operator-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; align-self: start; max-inline-size: 9rem; }
+.operator-tile h4 { margin: 0 0 6px; color: var(--muted); font-size: var(--font-small); font-weight: var(--weight-medium); }
+.operator-summary { color: var(--heading); line-height: 1.6; }
+.operator-arguments { display: grid; gap: 6px; margin: 0; }
+.operator-arguments > div { display: grid; grid-template-columns: 5.5rem minmax(0,1fr); gap: var(--space-3); align-items: baseline; }
+.operator-arguments dt { color: var(--heading); font-size: var(--font-caption); overflow-wrap: anywhere; }
+.operator-arguments dt small { margin-inline-start: 4px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.operator-arguments dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0; color: var(--secondary); font-size: var(--font-small); line-height: 1.6; }
+.operator-arguments dd code { padding: 0 6px; border-radius: var(--radius-tag); background: var(--surface-subtle); color: var(--accent-ink); overflow-wrap: anywhere; }
+.operator-tile section > p { font-size: var(--font-caption); line-height: 1.6; }
+.operator-tile .hub-code + p { margin-block-start: 6px; }
+.operator-tile > footer { display: flex; flex-wrap: wrap; gap: 4px var(--space-3); margin-block-start: auto; padding-block-start: var(--space-3); border-block-start: 1px solid var(--line); color: var(--muted); font-size: var(--font-small); }
+.operator-tile > footer > span { display: inline-flex; align-items: center; gap: 4px; }
+.operator-action > .button { inline-size: 100%; }
 .stage-icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius-icon); }
-.operator-name :is(.badge,.stage-icon) { color: var(--stage-ink,var(--accent-ink)); background: var(--stage-bg,var(--accent-soft)); }
+.operator-tile .stage-icon { color: var(--stage-ink,var(--accent-ink)); background: var(--stage-bg,var(--accent-soft)); }
 .hub-tile:is([data-stage=aggregate],[data-stage=relation]) { --stage-bg: var(--processing-bg); --stage-ink: var(--processing-text); }
 .hub-tile:is([data-stage=result],[data-stage=source]) { --stage-bg: var(--success-bg); --stage-ink: var(--success-text); }
 .hub-tile:is([data-stage=scale],[data-stage=formula]) { --stage-bg: var(--warning-bg); --stage-ink: var(--warning-text); }

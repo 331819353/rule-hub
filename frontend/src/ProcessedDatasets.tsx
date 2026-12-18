@@ -56,6 +56,7 @@ const opLabels: Record<string, string> = {
   window: '窗口计算',
   compare_period: '同比环比',
   pivot: '行转列',
+  custom: '自订算子',
   sql: 'SQL',
 }
 
@@ -104,6 +105,8 @@ function describeStep(step: ProcessedStep): string {
       return `按 ${textValue(d.period)} 计算${d.mode === 'yoy' ? '同比' : '环比'}（${list(d.fields).map(textValue).join('、')}），匹配到基期 ${textValue(d.matched)} 行`
     case 'pivot':
       return `按 ${list(d.groupBy).map(textValue).join('、')} 分组，把「${textValue(d.pivot)}」展开为 ${list(d.columns).length} 列`
+    case 'custom':
+      return `使用「${textValue(d.name) || textValue(d.operator)}」v${textValue(d.version)}`
     case 'sql':
       return `SQL 查询得到 ${textValue(d.rows)} 行（结果无逐行血缘，信任降级）`
     case 'join': {

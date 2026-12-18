@@ -22,7 +22,9 @@ type previewChain struct {
 	Format string            `json:"format"`
 	Inputs map[string]string `json:"inputs"`
 	Calls  []previewCall     `json:"calls"`
-	At     time.Time         `json:"at"`
+	// Operators 封存步骤调用的脚本算子，之后停用或发布新版本都不影响已发布的链路。
+	Operators []engine.CustomOperator `json:"operators,omitempty"`
+	At        time.Time               `json:"at"`
 }
 
 // previewCall 是一次加工调用：结果集编号（p1…）与提交时的原始参数，参数占位符在重放时按当次请求取值。
@@ -94,7 +96,7 @@ func freezePreviewChain(report topicConclusionReport, at time.Time) *previewChai
 	if len(needed) == 0 || len(report.ChainInputs) == 0 {
 		return nil
 	}
-	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, At: at}
+	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, Operators: report.ChainOperators, At: at}
 	for _, p := range report.ProcessedDatasets {
 		if needed[p.ID] {
 			chain.Calls = append(chain.Calls, previewCall{ID: p.ID, Args: p.Call})
@@ -167,6 +169,9 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 			return nil, fmt.Errorf("加工步骤引用的数据集 %s 不可用", args.Dataset)
 		}
 		if err := substituteParamSteps(args.Steps, job.params); err != nil {
+			return nil, err
+		}
+		if err := job.scripts.bind(args.Steps); err != nil {
 			return nil, err
 		}
 		args.Replaces = ""
@@ -246,7 +251,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 		return unit, nil, blockedPlan("无法读取已发布的算子链路，请重新发布该分析单元")
 	}
 	unit.run.Steps = len(chain.Calls)
-	job := &unitAnalysisJob{title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
+	job := &unitAnalysisJob{title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params), scripts: s.sealedScripts(rq.r.Context(), chain.Operators)}
 	byScope := map[string]string{}
 	for id, scope := range chain.Inputs {
 		byScope[scope] = id

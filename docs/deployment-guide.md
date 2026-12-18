@@ -15,8 +15,8 @@ macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机
 ```sh
 podman image ls
 scripts/rulehub-compose config --services
-scripts/rulehub-compose build agent rulehub
-scripts/rulehub-compose up --no-deps --no-build -d --wait agent rulehub
+scripts/rulehub-compose build scripts agent rulehub
+scripts/rulehub-compose up --no-deps --no-build -d --wait scripts agent rulehub
 scripts/rulehub-compose ps
 curl -fsS http://127.0.0.1:18080/healthz
 ```
