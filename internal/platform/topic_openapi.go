@@ -1,5 +1,7 @@
 package platform
 
+import "maps"
+
 func schemaObject(properties body, required ...string) body {
 	schema := body{"type": "object", "properties": properties}
 	if len(required) > 0 {
@@ -87,6 +89,52 @@ func endpointParam(name, in string, schema body) body {
 	return body{"name": name, "in": in, "required": in == "path", "schema": schema}
 }
 
+// queryRequestSchema 是三个接口共用的请求体：检索参数与可选的章节、数据集；extra 为接口特有的字段。
+func queryRequestSchema(params, extra body) body {
+	props := body{"params": params, "sectionCode": body{"type": "string"}, "datasetId": body{"type": "string"}}
+	maps.Copy(props, extra)
+	schema := schemaObject(props, "params")
+	schema["additionalProperties"] = false
+	schema["dependentRequired"] = body{"datasetId": []string{"sectionCode"}}
+	return schema
+}
+
+// typedOutputPaths 是数据或图表接口的路径：查询返回 JSON，数据另有按执行编号翻页的接口。
+func typedOutputPaths(base string, output serviceOutput, params body, versions []body, accepted any, failed body) body {
+	path := base + "/" + string(output)
+	str := body{"type": "string"}
+	pageProps := body{
+		"resultId": body{"type": "string", "description": "只返回指定的数据集合，取自返回结果的 resultId；不填时每个集合各返回一页"},
+		"page":     body{"type": "integer", "minimum": 1, "default": 1},
+		"pageSize": body{"type": "integer", "minimum": 1, "maximum": maxResultPageSize, "default": defaultResultPageSize},
+	}
+	name, extra := "queryCharts", body(nil)
+	if output == outputData {
+		name, extra = "queryData", pageProps
+	}
+	jsonContent := func(schema body) body { return body{"application/json": body{"schema": schema}} }
+	ok := body{"description": "成功", "content": jsonContent(typedResultSchema(output))}
+	failure := body{"description": "请求失败", "content": failed}
+	out := body{path: body{"post": body{
+		"operationId": name,
+		"parameters": append(versions,
+			endpointParam("Prefer", "header", body{"type": "string", "enum": []string{"respond-async"}}),
+			endpointParam("Idempotency-Key", "header", str)),
+		"requestBody": body{"required": true, "content": jsonContent(queryRequestSchema(params, extra))},
+		"responses":   body{"200": ok, "202": accepted, "default": failure},
+	}}}
+	if output == outputData {
+		out[path+"/{executionId}"] = body{"get": body{
+			"operationId": "getDataPage",
+			"summary":     "读取已保存结果的一页，不重新查数和加工",
+			"parameters": []body{endpointParam("executionId", "path", str), endpointParam("resultId", "query", pageProps["resultId"].(body)),
+				endpointParam("page", "query", pageProps["page"].(body)), endpointParam("pageSize", "query", pageProps["pageSize"].(body))},
+			"responses": body{"200": ok, "default": failure},
+		}}
+	}
+	return out
+}
+
 func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, error) {
 	number, err := s.topicReadVersion(rq, "")
 	if err != nil {
@@ -148,21 +196,12 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 	tokenOp["summary"] = "使用长期账号密码换取短期访问票据"
 	paths[authTokenPath] = body{"post": tokenOp}
 
-	const output = string(outputConclusions)
-	path := base + "/" + output
-	paths[path+"/parameters"] = body{"get": apiOperation(output+"Parameters", versions, nil, envelope(body{"parameters": objectList}))}
-	types := []string{resultConclusion}
-	if topic.Compiled != nil {
-		types = topic.Outputs.allowed()
-	}
-	props := body{"params": params, "sectionCode": str, "datasetId": str,
-		"type": body{"type": "string", "enum": types, "default": resultConclusion, "description": "输出类型：conclusion 结论（默认）、data 数据、chart 图表"}}
 	if _, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version); err != nil {
 		return nil, err
 	}
-	requestSchema := schemaObject(props, "params")
-	requestSchema["additionalProperties"] = false
-	requestSchema["dependentRequired"] = body{"datasetId": []string{"sectionCode"}}
+	outputs := topic.outputs()
+	path := base + "/" + string(outputConclusions)
+	requestSchema := queryRequestSchema(params, nil)
 	errorContent := body{"application/json": body{"schema": body{"$ref": "#/components/schemas/Error"}}}
 	queryOp := body{
 		"operationId": "queryConclusions",
@@ -174,7 +213,7 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		"requestBody": body{"required": true, "content": body{"application/json": body{"schema": requestSchema}}},
 		"responses": body{
 			"200": body{
-				"description": "SSE 事件流：结论按序推送 answer（HTML）；type 为 data 或 chart 时只推送一个事件，结果在 data 字段",
+				"description": "SSE 事件流：结论按序推送 answer（HTML）",
 				"content": body{
 					sseContentType: body{"schema": conclusionSSEStreamSchema()},
 				},
@@ -188,6 +227,12 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		},
 	}
 	paths[path] = body{"post": queryOp}
+	for _, output := range outputs {
+		paths[base+"/"+string(output)+"/parameters"] = body{"get": apiOperation(string(output)+"Parameters", versions[:1:1], nil, envelope(body{"parameters": objectList}))}
+		if output != outputConclusions {
+			maps.Copy(paths, typedOutputPaths(base, output, params, versions[:1:1], queryOp["responses"].(body)["202"], errorContent))
+		}
+	}
 	paths[base+"/jobs/{jobId}"] = body{"get": apiOperation("getJob", []body{endpointParam("jobId", "path", str)}, nil, schemaObject(body{"jobId": str, "status": body{"enum": []string{"queued", "running", "succeeded", "failed"}}, "executionId": str, "error": obj}, "jobId", "status"))}
 	execOp := body{
 		"operationId": "getExecution",
@@ -197,9 +242,9 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		},
 		"responses": body{
 			"200": body{
-				"description": "最终结论（默认 JSON 仅含 title/sections；请求头带 Accept: text/event-stream 时返回 SSE 结论流）",
+				"description": "已完成的结果。结论的 JSON 仅含 title/sections，请求头带 Accept: text/event-stream 时返回 SSE 结论流；数据与图表返回各自接口的 JSON，数据支持 resultId、page、pageSize",
 				"content": body{
-					"application/json": body{"schema": executionResultSchema(types)},
+					"application/json": body{"schema": executionResultSchema(outputs)},
 					sseContentType:     body{"schema": conclusionSSEStreamSchema()},
 				},
 			},

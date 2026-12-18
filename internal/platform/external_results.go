@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
@@ -37,8 +38,23 @@ type conclusionQuery struct {
 	Params      map[string]any `json:"params"`
 	SectionCode string         `json:"sectionCode"`
 	DatasetID   string         `json:"datasetId"`
-	// Type 选择输出类型：conclusion（默认）、data 或 chart。
+	// Type 是三个接口拆分前的输出类型选择，只接受 conclusion；其余值提示改用对应接口。
 	Type string `json:"type"`
+	// ResultID、Page 与 PageSize 只用于数据接口，选择返回的数据集合与页。
+	ResultID string `json:"resultId"`
+	Page     *int   `json:"page"`
+	PageSize *int   `json:"pageSize"`
+}
+
+// resultPage 校验请求选用的字段与所调用的接口一致，并返回数据接口要读取的页。
+func (q conclusionQuery) resultPage(output serviceOutput) (resultPage, error) {
+	if q.Type != "" && q.Type != outputResultTypes[output] {
+		return resultPage{}, issue(400, "INVALID_PARAMETERS", "结论、数据、图表是独立的接口，请分别调用 /conclusions、/data、/charts，不再通过 type 选择", "/type")
+	}
+	if output != outputData && (q.ResultID != "" || q.Page != nil || q.PageSize != nil) {
+		return resultPage{}, issue(400, "INVALID_PARAMETERS", "resultId、page 与 pageSize 仅用于数据接口 /data", "/page")
+	}
+	return newResultPage(q.ResultID, q.Page, q.PageSize)
 }
 
 // conclusionPlan 保存当前请求校验后的查询、授权范围和版本证据，分支只读取各自的参数。
@@ -156,7 +172,7 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 // ONLY the final conclusion via Server-Sent Events (text/event-stream) with
 // periodic ": keep-alive" heartbeats while generating. Async worker jobs
 // (rq.agentJob != nil) compute and persist the same conclusion-only payload
-// without writing SSE events.
+// without writing SSE events. output 为数据或图表时不生成结论，以 JSON 返回，见 deliverTypedResult。
 func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, allowed []int, explicit int, topicCode, tokenDigest string, output serviceOutput) (body, error) {
 	var input conclusionQuery
 	if err := rq.decode(&input); err != nil || input.Params == nil {
@@ -164,6 +180,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 	if input.DatasetID != "" && input.SectionCode == "" {
 		return nil, invalid("选择数据集时请同时指定 sectionCode", "/sectionCode")
+	}
+	page, err := input.resultPage(output)
+	if err != nil {
+		return nil, err
 	}
 	v, err := serviceSnapshot(service, allowed, explicit, nil)
 	if err != nil {
@@ -191,8 +211,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	topic, params, planned, resolved := execution.topic, execution.params, execution.sections, execution.resolved
-	resultType, err := topic.resolveResultType(input.Type)
-	if err != nil {
+	if err := topic.requireOutput(output); err != nil {
 		return nil, err
 	}
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
@@ -212,9 +231,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	workRQ.r = rq.r.WithContext(ctx)
 
 	var sse *conclusionSSEStream
-	if rq.agentJob == nil {
+	if rq.agentJob == nil && output != outputConclusions {
+		// 数据与图表以普通 JSON 返回；放宽写超时，等待查数与加工完成。
+		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(timeout + 15*time.Second))
+	} else if rq.agentJob == nil {
 		sse = newConclusionSSEStream(rq.w)
-		sse.typed = resultType != resultConclusion
 		sse.start(timeout + 15*time.Second)
 		rq.sseStarted = true
 		sse.startHeartbeat(ctx)
@@ -242,7 +263,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		scene := plan.scene
 		if topic.Compiled != nil {
 			started := time.Now()
-			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets})
+			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets, allRows: output != outputConclusions})
 			// 没有规则的单元不经过算子链路，不计入执行记录。
 			if hasRulePackage(rule) {
 				s.saveChainRun(&workRQ, chainRun{chainRunStats: outcome.run, Kind: chainRunService, Scene: entry.Scene, Topic: topicCode, Actor: caller.ID, ActorName: caller.Name,
@@ -375,24 +396,12 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			return failStream(err)
 		}
 		// 数据与图表直接取自加工结果，不撰写结论，也不调用模型。
-		if resultType != resultConclusion {
+		if output != outputConclusions {
 			title := topic.Name
 			if input.SectionCode != "" && len(unitOutcomes) == 1 {
 				title = unitOutcomes[0].Unit
 			}
-			result := typedResult(resultType, title, unitOutcomes)
-			logMeta["outputType"] = resultType
-			if rq.apiKeyID != "" {
-				if err := s.recordAgentResult(&workRQ, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, result); err != nil {
-					return failStream(err)
-				}
-				rq.executionRecorded = true
-			}
-			rq.tenant = workRQ.tenant
-			if sse != nil {
-				_ = sse.finishTyped(result)
-			}
-			return logMeta, nil
+			return s.deliverTypedResult(rq, &workRQ, caller, service.Code, v, topicVersion.Version, topicCode, title, output, page, unitOutcomes)
 		}
 		composeCtx := streamCtx
 		if sse != nil {
@@ -469,6 +478,40 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		_ = sse.finishConclusion(payload)
 	}
 	return logMeta, nil
+}
+
+// deliverTypedResult 保存并返回数据或图表。数据完整写入执行记录，响应只带请求的页；之后凭 executionId 翻页。
+// rq 是原始请求，workRQ 带有执行期限与复核后的租户状态。
+func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, serviceCode string, v *version, topicVersion int, topicCode, title string,
+	output serviceOutput, page resultPage, units []topicUnitConclusion) (body, error) {
+	out := body{"serviceVersion": v.Version, "topicVersion": topicVersion, "title": title}
+	stored := body{"type": outputResultTypes[output], "title": title}
+	if output == outputData {
+		all, err := completeDatasets(units)
+		if err != nil {
+			return out, err
+		}
+		// 先取页：数据集合编号不存在时不保存结果。
+		if out["datasets"], err = page.pageOf(all); err != nil {
+			return out, err
+		}
+		stored["datasets"], workRQ.resultRows = resultHeaders(all), all
+	} else {
+		charts, notes := resultCharts(units)
+		out["charts"], stored["charts"] = charts, charts
+		if len(notes) > 0 {
+			out["notes"], stored["notes"] = notes, notes
+		}
+	}
+	if rq.apiKeyID != "" {
+		if err := s.recordAgentResult(workRQ, rq.apiKeyID, topicCode, string(output), serviceCode, v, caller, stored); err != nil {
+			return out, err
+		}
+		rq.executionRecorded = true
+		out["executionId"], out["expiresAt"] = workRQ.executionID, workRQ.executionExpires
+	}
+	rq.tenant = workRQ.tenant
+	return out, nil
 }
 
 func (s *Server) recheckRuleResultAccess(rq *request, initialCaller *caller, initialGrantScope, serviceCode string, release *version, tokenDigest string,

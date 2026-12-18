@@ -43,11 +43,11 @@
 | 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示、样式渲染），样式渲染卡片带结构化 `renders` 且字段在字典中（`TestPolishRenderIssues`），结果不含算子链；发布明细表按渲染规则逐行套色、智能体结论表格逐行核对（`TestRenderDetailRows`、`TestCheckConclusionRenders`），渲染规则不要求算子链覆盖（`TestRenderedRulesNeedNoChain`）；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
 | 规则独立复核技能 | 同一润色请求未命中缓存时自动执行 | `rule-review` 技能经 `/internal/v1/mcp/rule-review` 只读取规则文字与字段字典，请求不含润色者的断言（`TestSkillReviewer`）；缺少规则、字段不在字典或条件无法解析的提交被逐条退回（`TestRuleReviewSubmit`）；表述断言的修订交回 `rule-polish` |
 | 单元、链路与 Release | 依次发布单元、编排并发布链路、发布主题与 R1；修改规则后只发布单元，再重新编排发布链路并发布 R2，最后切回 R1；另用同一 API Key 以 `serviceVersion` 分别调用 | 主题发布不开放接口；链路未跟上时主题沿用旧组合且 Release 返回 `422 RELEASE_BLOCKED`；R1 始终使用锁定的单元与链路，切换后默认调用随之改变；被锁定的单元版本不能下线 |
-| 对外输出类型 | 以同一 API Key 分别不带 `type`、以 `conclusion`、`data`、`chart` 和无效值调用结论接口，并测试异步执行后取回；再取消「数据」后重新发布重试 | 不带 `type` 返回结论；数据与图表只推送一个结构化事件，取回内容一致；无效值返回 400，未开放的类型返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
+| 对外接口拆分与分页 | 以同一 API Key 分别调用 `/conclusions`、`/data`、`/charts`，并测试异步执行后取回；用返回的 `executionId` 逐页读取 `/data/{executionId}` 直到末页；再取消「数据」后重新发布重试 | 结论为 SSE，数据与图表为 JSON；各页行数相加等于 `total` 且无重复；向 `/conclusions` 传 `type: "data"` 返回 400，未开放的接口返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
 | 单元版本的结论样式 | 发布含规则的单元后调用 `GET .../scenes/{code}/versions/{version}/conclusion`，再重新编排草稿后重试；另用数据授权不同的账号读取 | 始终返回发布时的结论且 `matched` 为真；授权不一致时返回 `exists:false` |
 | 分析单元规则结论预览 | 调用 `POST .../scenes/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，逐 token 推送 HTML 增量，连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
-| 对外接口仅保留结论 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`、`conclusions/parameters`，以及尝试访问 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | 仅返回 `outputs: { conclusions: <v> }` 与结论 OpenAPI 契约；旧规则与数据服务路由均返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |
+| 旧对外接口下线 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`，以及尝试访问 `/rules`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | `outputs` 与 OpenAPI 只列出发行版开放的接口；旧规则与按服务编码的数据路由返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |
 | 工作区排错助手彻底移除 | 检查前端页面顶栏/编辑页，并请求 `POST /api/v1/admin/records/{scope}/assistant/contexts` | 前端无任何助手按钮、聊天抽屉或诊断钩子；后端助手路由返回 `404` |
 | 数据隔离与表级授权 | 收窄/撤销成员或服务账号的组织或字段权限后，重新执行分析单元预览、单元/主题结论生成与 `executionId` 重取 | 实时生效：仅读取授权组织与字段，越权或撤权返回 `403 FORBIDDEN`，历史执行结果重取同样被拒 |
 | 管理员与审计保护 | 对最后两名有效 IAM 管理员并发降级；重启重跑迁移；查询调用统计与审计日志 | 始终保留至少一名有效管理员，不因重启恢复旧角色；24 小时调用统计与事务审计表完整可查 |
@@ -104,7 +104,7 @@
 scripts/check-rulehub
 go vet ./...
 npm run typecheck --prefix frontend
-python3 -B scripts/smoke_centers.py --rules --agent
+python3 -B scripts/smoke_centers.py --rules
 python3 -B scripts/smoke_rule_plans.py --operators --count 3 --agent
 python3 -B scripts/smoke_rule_polish_save.py
 (
@@ -116,7 +116,7 @@ python3 -B scripts/smoke_rule_polish_save.py
 )
 ```
 
-- `smoke_centers.py` 默认检查基础数据集、多层过滤、局部及统一参数、修订与删除保护、错误断言、单步凭证拒绝、发布加工结果、再次聚合、双侧公式及组合算子。加入 `--agent` 可从自然语言设计后缀。加入 `--rules` 可检查两个规则输入、四项润色成果、保存重开、独立试算、发布、服务调用及历史重播。重播前新建无关数据集，验证权限核对仍能通过。
+- `smoke_centers.py` 默认检查基础数据集、多层过滤、局部及统一参数、修订与删除保护、错误断言、单步凭证拒绝、发布加工结果、再次聚合、双侧公式及组合算子的测试与发布。加入 `--rules` 可检查两个规则输入、四项润色成果、保存重开、独立试算、发布、服务调用及历史重播。重播前新建无关数据集，验证权限核对仍能通过。
 - `TestRuleGrantScope` 和 `TestServiceAssetGrants` 验证无关建集、旧版本、双侧依赖、已撤回的上游权限。`TestArchivedAuthorizationTracksEverySourceBinding` 验证停用来源后原授权失效。
 - Chrome 用例逐页遍历六组导航并在 1300 和 390 像素检查整页宽度。核对新建、过滤、分析单元选择、清单插入、拖动、修改后撤销试算凭证、服务契约和普通账号可见范围。其余用例覆盖单元与规则的一对一绑定、主题多选、移除数据集后的参数修复、Agent 版本复用、Oracle 和禁用外部 HTTP 端点的表单。
 - 本机写入验收使用独立编号。脚本结束时移除创建的业务对象、停用测试算子并撤销临时授权。版本、执行统计及审计记录按系统保留规则处理。
@@ -124,7 +124,7 @@ python3 -B scripts/smoke_rule_polish_save.py
 ### API 明细与 SQL 等价性
 
 - 核对现有共享 PostgreSQL 的连接和项目 Schema 后运行 `RULEHUB_VERIFY_PGVECTOR=1 go test -count=1 -v ./internal/apiconnection -run '^(TestOperatorRelationSQL|TestSourceAPIWithSharedPostgres)$'`。检查四页输入与 30 组 SQL 的列顺序、空值、重复次数、统计、关联、窗口及透视。另查中途失败、同源复用、超限、取消和按月完整读取。测试不启动 HTTP 服务或临时库。
-- `scripts/check-rulehub` 校验受限表达式和编译，包括三值逻辑、同名字段、授权、分月绑定、计划序列化与防篡改。`python3 -B scripts/smoke_centers.py --rules --agent` 对现有本机试点验证多列加工发布、再次聚合、子链关联、规则调整、服务调用及回放。`centers.spec.ts` 的目录建集用例在桌面和 390 像素视口核对多列表格，再切回原单指标流程。
+- `scripts/check-rulehub` 校验受限表达式和编译，包括三值逻辑、同名字段、授权、分月绑定、计划序列化与防篡改。`python3 -B scripts/smoke_centers.py --rules` 对现有本机试点验证多列加工发布、再次聚合、子链关联、规则调整、服务调用及回放。`centers.spec.ts` 的目录建集用例在桌面和 390 像素视口核对多列表格，再切回原单指标流程。
 
 ### 大规模 API 回归
 
@@ -138,7 +138,7 @@ go test -count=1 ./internal/engine ./internal/platform -run '^Test(OperatorSpill
 - `LargeScan` 按 49,999、50,000、50,001、10 万、100 万、500 万和 1,000 万行核对扫描与求和。10 万使用宽文本，100 万使用高基数分组，两者都验证跨页关联、排序、窗口、精确分位和排名。
 - `RelationSQL` 在普通模式比较 18 行的小表、强制多段归并和独立 SQL。大规模模式对 50,001 行分 126 页读取，改变算子批次边界，逐格核对独立 SQL。
 - `MetricPages` 核对 13 个月、52,104 行的跨期、左右值、集合、发布版本组合算子和名次。`SnapshotScope` 核对样本外字段和分片快照。`BrokenPages` 确保异常页不产生可交付结果。`OperatorSpillGuards` 核对匿名文件、认证失败、预算、取消与空间回收。
-- 本地部署后复核 `/healthz`、`scripts/smoke_centers.py --rules --agent --relations`、Chrome 的 `centers.spec.ts` 和 `oracle-rule-review.spec.ts`。同步与后台结果必须逐行相等，后台凭证可发布，重复查询不重新执行。
+- 本地部署后复核 `/healthz`、`scripts/smoke_centers.py --rules --relations`、Chrome 的 `centers.spec.ts` 和 `oracle-rule-review.spec.ts`。同步与后台结果必须逐行相等，后台凭证可发布，重复查询不重新执行。
 
 ### 服务参数和算子链回归
 
@@ -149,6 +149,8 @@ go test -count=1 ./internal/engine ./internal/platform -run '^Test(OperatorSpill
 RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_LARGE_SCAN=1 go test -tags rulehub_integration ./internal/platform -count=1 -run '^TestOperatorParameterService$' -v
 ```
 
+- `TestResultPagesStored` 用同样的方式运行，在回滚的事务内保存 12345 行结果，逐页取回并逐行比对，确认删除执行记录时一并删除行。
+- `TestDataServicePages` 以 `RULEHUB_CHECK_TOPIC` 指定的已发布主题走完正式调用链并逐页比对。它需要部署环境的连接密钥，先用 `go test -c` 编译，再以 `scripts/rulehub-compose run --rm --no-deps --entrypoint <测试程序> rulehub` 在应用镜像中运行；凭据与授权只写在回滚的事务内。
 - 两条路径分别覆盖直接绑定和目录基础、过滤数据集。检查 JSON 解码、版本和章节、统一查询和必填约束、参数映射、每页取数、第二页暂时失败重试、同源两年份独立扫描、相同分支复用、聚合、自关联、阈值与结果行数。独立 SQL 校核交付表。错误参数不能触发任何读取。
-- 部署到当前本机实例后运行 `python3 -B scripts/smoke_centers.py --rules --agent --relations`。这会使用既有试点、调用配置的 Agent、发布临时业务对象并在验收后清理。检查试算凭证、异步任务、修改默认值后的历史版本、自定义算子参数、参数契约、OpenAPI、错误请求、SSE、幂等提交及历史回放。与浏览器验收分开运行。
+- 部署到当前本机实例后运行 `python3 -B scripts/smoke_centers.py --rules --relations`。这会使用既有试点、调用配置的 Agent、发布临时业务对象并在验收后清理。检查试算凭证、异步任务、修改默认值后的历史版本、自定义算子参数、参数契约、OpenAPI、错误请求、SSE、幂等提交及历史回放。与浏览器验收分开运行。
 - `frontend/e2e/centers.spec.ts` 在真实编辑器选择参数并在光标处插入引用，输入取首项的参数后只应显示一行。试算明细应列出编码、使用步骤和取值来源，不显示实参值。

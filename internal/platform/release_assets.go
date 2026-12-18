@@ -123,7 +123,7 @@ func (s *Server) releaseAssets(rq *request, units []releaseUnit) []releaseAsset 
 		if p.Chain != nil {
 			for _, c := range p.Chain.Operators {
 				if id := customOperatorID(c); !slices.ContainsFunc(operators, func(a releaseAsset) bool { return a.ID == id }) {
-					operators = append(operators, releaseAsset{Kind: assetOperator, ID: id, Code: c.Code, Name: cmp.Or(c.Name, c.Code), Version: c.Version})
+					operators = append(operators, releaseAsset{Kind: assetOperator, ID: id, Code: c.Code, Name: cmp.Or(c.Name, c.Code), Version: c.Version, Composite: len(c.Flow) > 0})
 				}
 			}
 		}

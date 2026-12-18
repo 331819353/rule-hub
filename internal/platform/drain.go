@@ -13,7 +13,7 @@ import (
 // 不再接受新的智能体任务，其余请求（包括智能体回调平台的 MCP 请求）照常处理，等进行中的任务结束再退出。
 
 // agentTaskPaths 是会运行智能体或模型的管理接口末段。
-var agentTaskPaths = []string{"/script-design", "/rule-optimization", "/rule-conclusion-preview", "/rule-compile", "/rule-adjust", "/effect-preview", "/studio/design", "/conclusions"}
+var agentTaskPaths = []string{"/script-design", "/rule-optimization", "/rule-conclusion-preview", "/rule-compile", "/rule-adjust", "/effect-preview", "/conclusions", "/data", "/charts"}
 
 // taskDrain 统计进行中的智能体任务。
 type taskDrain struct {

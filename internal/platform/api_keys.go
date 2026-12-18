@@ -506,8 +506,8 @@ func (s *Server) topicReadVersion(rq *request, kind string) (int, error) {
 func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	// Only conclusion endpoints are active; legacy data/rules paths return 404.
-	if len(parts) >= 2 && (parts[1] == "data" || parts[1] == "rules") {
+	// 旧的规则接口已下线。
+	if len(parts) >= 2 && parts[1] == "rules" {
 		return nil, missing()
 	}
 	credential := extractBearerOrAPIKey(rq.r)
@@ -527,8 +527,8 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	start := time.Now().UTC()
 	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	// Only conclusion endpoints are active; legacy data/rules paths return 404.
-	if len(parts) >= 2 && (parts[1] == "data" || parts[1] == "rules") {
+	// 旧的规则接口已下线。
+	if len(parts) >= 2 && parts[1] == "rules" {
 		return nil, missing()
 	}
 	topicCode := ""
@@ -536,7 +536,11 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 		topicCode = parts[0]
 	}
 	operation := "unknown"
-	if len(parts) >= 2 && parts[1] == "conclusions" {
+	output := serviceOutput("")
+	if len(parts) >= 2 {
+		output = serviceOutput(parts[1])
+	}
+	if _, ok := outputResultTypes[output]; ok {
 		operation = parts[1]
 		if len(parts) == 3 && parts[2] == "parameters" {
 			operation += "/parameters"
@@ -581,12 +585,16 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	}
 	if len(parts) == 3 && parts[1] == "executions" && rq.r.Method == http.MethodGet && strings.HasPrefix(parts[2], "run_") && codePattern.MatchString(parts[2]) {
 		operation = "executions"
-		return s.getAgentExecution(rq, key.ID, key.TokenVersion, scope, topicCode, parts[2])
+		return s.getAgentExecution(rq, key.ID, key.TokenVersion, scope, topicCode, parts[2], false)
+	}
+	// 数据接口翻页：读取已保存的结果，不重新查数和加工。
+	if len(parts) == 3 && output == outputData && rq.r.Method == http.MethodGet && strings.HasPrefix(parts[2], "run_") && codePattern.MatchString(parts[2]) {
+		return s.getAgentExecution(rq, key.ID, key.TokenVersion, scope, topicCode, parts[2], true)
 	}
 	if len(parts) < 2 || len(parts) > 3 {
 		return nil, missing()
 	}
-	kind := map[string]string{"conclusions": "conclusion-services"}[parts[1]]
+	kind := outputServiceKind(parts[1])
 	contract := len(parts) == 2 && parts[1] == "openapi.json" && rq.r.Method == http.MethodGet
 	if kind == "" && !contract {
 		return nil, missing()
@@ -619,7 +627,7 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	if rq.agentJob != nil && service.Code != rq.agentJob.serviceCode {
 		return nil, denied()
 	}
-	if len(parts) == 2 && rq.r.Method == http.MethodPost && parts[1] == "conclusions" && strings.EqualFold(strings.TrimSpace(rq.r.Header.Get("Prefer")), "respond-async") {
+	if len(parts) == 2 && rq.r.Method == http.MethodPost && kind != "" && strings.EqualFold(strings.TrimSpace(rq.r.Header.Get("Prefer")), "respond-async") {
 		return s.enqueueAgentJob(rq, key, scope, topicCode, parts[1], service.Code, explicit)
 	}
 	defer func() {
@@ -651,7 +659,7 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	case len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet:
 		return s.serviceSearchContract(rq, service, allowed, explicit, topicCode)
 	case len(parts) == 2 && kind == "conclusion-services" && rq.r.Method == http.MethodPost:
-		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, "", outputConclusions)
+		return s.queryRuleResults(rq, c, service, allowed, explicit, topicCode, "", output)
 	default:
 		return nil, missing()
 	}

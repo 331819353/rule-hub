@@ -3,7 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
-	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -11,23 +11,71 @@ import (
 	"rulehub/internal/engine"
 )
 
-// TestResolveResultType 确认不填类型为结论；旧版本与未开放的类型拒绝，拼写错误返回参数错误。
-func TestResolveResultType(t *testing.T) {
+// TestReleasedOutputs 确认只开放发行版选择的接口，旧版本与没有执行计划的主题只有结论；三个接口不再通过 type 互相切换，
+// 分页字段只用于数据接口。
+func TestReleasedOutputs(t *testing.T) {
 	released := topicConfig{Compiled: &engine.CompiledTopicPlan{}, Outputs: &topicOutputs{Conclusions: true, Types: []string{"conclusion", "data"}}}
 	old := topicConfig{Compiled: &engine.CompiledTopicPlan{}, Outputs: &topicOutputs{Conclusions: true, Data: true}}
 	for _, tc := range []struct {
-		topic      topicConfig
-		kind, want string
-		code       string
-	}{
-		{released, "", "conclusion", ""}, {released, "conclusion", "conclusion", ""}, {released, "data", "data", ""},
-		{released, "chart", "", "OUTPUT_TYPE_UNAVAILABLE"}, {old, "", "conclusion", ""}, {old, "data", "", "OUTPUT_TYPE_UNAVAILABLE"},
-		{topicConfig{}, "", "conclusion", ""}, {topicConfig{}, "data", "", "OUTPUT_TYPE_UNAVAILABLE"}, {released, "table", "", "INVALID_PARAMETERS"},
-	} {
-		got, err := tc.topic.resolveResultType(tc.kind)
-		if got != tc.want || (err == nil) != (tc.code == "") || err != nil && asProblem(err).Code != tc.code {
-			t.Errorf("%q: %q %v", tc.kind, got, err)
+		topic  topicConfig
+		output serviceOutput
+		open   bool
+	}{{released, outputConclusions, true}, {released, outputData, true}, {released, outputCharts, false}, {old, outputConclusions, true}, {old, outputData, false}, {topicConfig{}, outputConclusions, true}, {topicConfig{}, outputData, false}} {
+		err := tc.topic.requireOutput(tc.output)
+		if (err == nil) != tc.open || err != nil && asProblem(err).Code != "OUTPUT_TYPE_UNAVAILABLE" {
+			t.Errorf("%s: %v", tc.output, err)
 		}
+	}
+	two := 2
+	for _, tc := range []struct {
+		query  conclusionQuery
+		output serviceOutput
+		valid  bool
+	}{{conclusionQuery{Type: "conclusion"}, outputConclusions, true}, {conclusionQuery{Type: "data"}, outputConclusions, false}, {conclusionQuery{Page: &two}, outputConclusions, false},
+		{conclusionQuery{PageSize: &two}, outputCharts, false}, {conclusionQuery{Page: &two, PageSize: &two, ResultID: "a.1"}, outputData, true}} {
+		if _, err := tc.query.resultPage(tc.output); (err == nil) != tc.valid {
+			t.Errorf("%s %+v: %v", tc.output, tc.query, err)
+		}
+	}
+}
+
+// TestResultPages 确认每页行数、末页与越界页正确，各集合独立分页，指定编号只返回该集合，编号或范围无效时拒绝；
+// 完整结果被截断时不交付。
+func TestResultPages(t *testing.T) {
+	all, err := completeDatasets(topicMaterialUnits())
+	if err != nil || len(all) != 3 || all[2].ResultID != "order.1" || all[2].Total != 60 {
+		t.Fatalf("%+v %v", all, err)
+	}
+	number, size := 3, 25
+	for want, n := range map[int]int{25: 2, 10: 3, 0: 4} {
+		number = n
+		page, err := newResultPage("order.1", &number, &size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := page.pageOf(all)
+		if err != nil || len(out) != 1 || len(out[0].Rows) != want || out[0].Total != 60 || out[0].TotalPages != 3 || out[0].Page != n {
+			t.Fatalf("page %d: %+v %v", n, out, err)
+		}
+	}
+	page, _ := newResultPage("", nil, nil)
+	if out, err := page.pageOf(all); err != nil || len(out) != 3 || len(out[2].Rows) != 60 || out[2].PageSize != defaultResultPageSize {
+		t.Fatalf("%+v %v", out, err)
+	}
+	page.ResultID = "order.9"
+	if _, err := page.pageOf(all); err == nil || asProblem(err).Status != 404 {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"page=0", "page=x", "pageSize=0", "pageSize=1001"} {
+		values, _ := url.ParseQuery(query)
+		if _, err := resultPageFromQuery(values); err == nil || asProblem(err).Code != "INVALID_PARAMETERS" {
+			t.Errorf("%s: %v", query, err)
+		}
+	}
+	units := topicMaterialUnits()
+	units[1].material.inputs[0].total = 61
+	if _, err := completeDatasets(units); err == nil {
+		t.Fatal("an incomplete dataset must not be delivered as complete")
 	}
 }
 
@@ -83,42 +131,20 @@ func TestResultCharts(t *testing.T) {
 	}
 }
 
-// TestTypedResultDelivery 确认数据输出保留全部加工结果并标明完整行数；流式只推送一个带 data 的事件，保存后取回内容一致，
-// 失败时带错误代码以便调用方区分。
-func TestTypedResultDelivery(t *testing.T) {
+// TestTypedResultPreview 确认平台内预览的数据保留全部加工结果并标明完整行数；执行记录只有数据与图表按新结构识别。
+func TestTypedResultPreview(t *testing.T) {
 	result := typedResult(resultData, "经营", topicMaterialUnits())
 	datasets := result["datasets"].([]resultDataset)
 	if len(datasets) != 3 || datasets[2].Total != 60 || len(datasets[2].Rows) != 60 || datasets[2].Truncated || datasets[2].SectionCode != "order" || datasets[2].Columns[0].Name != "金额" {
 		t.Fatalf("%+v", datasets)
 	}
-	raw, _ := json.Marshal(result)
+	raw, _ := json.Marshal(body{"type": resultData, "title": "经营", "datasets": resultHeaders(datasets)})
 	stored, ok := storedTypedResult(raw)
-	if !ok {
-		t.Fatal("typed result not recognized")
+	if !ok || len(stored.Datasets) != 3 || stored.Datasets[2].Total != 60 || len(stored.Datasets[2].Rows) != 0 {
+		t.Fatalf("%+v", stored)
 	}
 	if _, ok := storedTypedResult([]byte(`{"title":"结论","sections":[]}`)); ok {
 		t.Fatal("a conclusion is not a typed result")
-	}
-	for _, value := range []body{result, stored} {
-		w := httptest.NewRecorder()
-		if err := newConclusionSSEStream(w).finishTyped(value); err != nil {
-			t.Fatal(err)
-		}
-		var event struct {
-			Event, Type string
-			Data        json.RawMessage
-		}
-		lines := strings.TrimSpace(strings.TrimPrefix(w.Body.String(), "data: "))
-		if json.Unmarshal([]byte(lines), &event) != nil || event.Event != "message" || event.Type != resultData || !strings.Contains(string(event.Data), `"total":60`) {
-			t.Fatal(lines)
-		}
-	}
-	w := httptest.NewRecorder()
-	failed := newConclusionSSEStream(w)
-	failed.typed = true
-	failed.finishError(blockedPlan("数据不完整"))
-	if !strings.Contains(w.Body.String(), `"code":"PLAN_VERIFICATION_FAILED"`) {
-		t.Fatal(w.Body.String())
 	}
 }
 

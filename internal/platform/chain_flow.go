@@ -22,6 +22,8 @@ type chainFlowStep struct {
 	Title   string `json:"title,omitempty"`
 	Summary string `json:"summary,omitempty"`
 	Detail  body   `json:"detail,omitempty"`
+	// Steps 是组合算子展开后的步骤。
+	Steps []chainFlowStep `json:"steps,omitempty"`
 }
 
 // chainFlowDataset 是一组连续步骤及其结果；Input 是直接输入，Source 是最初的数据集。
@@ -131,6 +133,10 @@ func (f *chainFlow) addCalls(chain *previewChain, dict chainDictionary) {
 			step.Note, _ = detail["note"].(string)
 			if step.Op == "custom" {
 				step.Title, step.Summary = describeScriptStep(chain.Operators, detail)
+				if d := composedOperator(chain.Operators, detail); d != nil && len(d.Flow) > 0 {
+					args, _ := detail["args"].(map[string]any)
+					step.Steps = compositeFlowSteps(*d, args)
+				}
 			}
 			if with, ok := detail["with"].(string); ok {
 				detail["with"] = resolve(with)

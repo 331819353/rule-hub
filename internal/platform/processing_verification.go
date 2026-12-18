@@ -170,18 +170,16 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 	// the processed dataset's source.
 	for _, p := range active {
 		for _, step := range p.Steps {
-			ref := step.RuleRef
-			if ref == "" {
-				continue
-			}
-			card, ok := known[ref]
-			switch {
-			case !ok && strings.HasPrefix(ref, "S"):
-				// Style cards outside the chain (render rules) may be cited by helper steps.
-			case !ok:
-				report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的规则编号。", p.ID, step.Index, ref))
-			case !slices.Contains(card.Datasets, p.Source):
-				report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
+			for _, ref := range ruleRefs(step.RuleRef) {
+				card, ok := known[ref]
+				switch {
+				case !ok && strings.HasPrefix(ref, "S"):
+					// Style cards outside the chain (render rules) may be cited by helper steps.
+				case !ok:
+					report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的规则编号。", p.ID, step.Index, ref))
+				case !slices.Contains(card.Datasets, p.Source):
+					report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
+				}
 			}
 		}
 		// Metamorphic relations the dataset violated (metamorphic.go).
@@ -198,7 +196,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 			checkProcessingInvariants(p, src, &report)
 		}
 		// Unified warnings: derived fields that came out mostly empty.
-		for _, step := range p.Steps {
+		for _, step := range expandSteps(p.Steps) {
 			if step.Op != "derive" || step.InputRows == 0 {
 				continue
 			}
@@ -330,6 +328,11 @@ func (r *verificationReport) warn(code, rule, dataset, assertion, message string
 	}
 }
 
+// ruleRefs 拆出一步标注的全部规则编号：组合算子一步可以实现多条规则，写作「L1、L2」。
+func ruleRefs(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("、,，;； ", r) })
+}
+
 // implementations returns the active processed datasets over the source
 // dataset whose own steps cite the rule.
 func implementations(active []*processedDataset, rule, source string) []*processedDataset {
@@ -338,7 +341,7 @@ func implementations(active []*processedDataset, rule, source string) []*process
 		if p.Source != source {
 			continue
 		}
-		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.RuleRef == rule }) {
+		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return slices.Contains(ruleRefs(s.RuleRef), rule) }) {
 			out = append(out, p)
 		}
 	}
@@ -399,7 +402,15 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		}
 		res.Detail = fmt.Sprintf("参与结果的 %d 行源数据中有 %d 行%s（源行 %s）", len(contributing), len(offenders), verb, sampleRowList(offenders))
 	case engine.AssertionCovers:
-		if limited {
+		scope := ""
+		if limited && p.BeforeLimit != nil {
+			// 只因取前几行而减少的结果，按截取之前纳入的行核对；能证明没有漏行就算通过，否则仍按无法核对处理，
+			// 因为排序类规则与筛选规则在同一条链路中时，缺少的行可能是别的规则排除的。
+			scope, contributing = "截取前，", map[int]bool{}
+			for _, r := range p.BeforeLimit {
+				contributing[r] = true
+			}
+		} else if limited {
 			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），无法核对完整性"
 			res.truncatedSkip = true
 			return res
@@ -416,7 +427,11 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		}
 		if len(missing) == 0 {
 			res.Status = assertionPassed
-			res.Detail = fmt.Sprintf("应纳入的 %d 行源数据均已纳入", expected)
+			res.Detail = scope + fmt.Sprintf("应纳入的 %d 行源数据均已纳入", expected)
+			return res
+		}
+		if scope != "" {
+			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），无法核对完整性"
 			return res
 		}
 		res.Status = assertionFailed
@@ -515,7 +530,7 @@ func compileAssertionConditions(src conclusionDatasetInput, conditions []engine.
 // checked against the full input after either.
 func truncatedSteps(steps []processedStepLog) bool {
 	ranks := map[string]bool{}
-	for _, s := range steps {
+	for _, s := range expandSteps(steps) {
 		raw, _ := json.Marshal(s.Detail)
 		var d struct {
 			Windows []struct {

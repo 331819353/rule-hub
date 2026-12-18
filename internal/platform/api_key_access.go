@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -551,6 +552,19 @@ func (k apiKey) discoverRelease(rq *request, t *tenantState, topic, kind string)
 	return nil, cfg, err
 }
 
+// releasedOutputs 返回一个发行版开放的接口；配置无法读取时只列结论。
+func releasedOutputs(t *tenantState, cfg serviceConfig) []serviceOutput {
+	var raw json.RawMessage
+	if v := cfg.topicReference().storedSnapshot(t); v != nil {
+		raw = v.Config
+	}
+	topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(raw))
+	if err != nil {
+		return []serviceOutput{outputConclusions}
+	}
+	return topic.outputs()
+}
+
 func (s *Server) discoverKeyTopics(rq *request, k apiKey) (body, error) {
 	items := []body{}
 	for _, code := range slices.Sorted(maps.Keys(k.Topics)) {
@@ -563,9 +577,11 @@ func (s *Server) discoverKeyTopics(rq *request, k apiKey) (body, error) {
 		}
 		outputs := map[serviceOutput]int{}
 		for _, kind := range topicOutputKinds {
-			release, _, err := k.discoverRelease(rq, t, code, kind)
+			release, cfg, err := k.discoverRelease(rq, t, code, kind)
 			if err == nil {
-				outputs[availableOutputs(objectTypes[kind])[0]] = release.Version
+				for _, output := range releasedOutputs(t, cfg) {
+					outputs[output] = release.Version
+				}
 			}
 		}
 		if len(outputs) > 0 {

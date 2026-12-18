@@ -93,7 +93,7 @@ func (s *Server) startStudioTask(rq *request, input studioInput, signature strin
 
 // verify 在读取前、写凭证前及交付时重新解析权限和链，禁止新修订或授权沿用旧结果。
 func (j *studioTask) verify(rq *request, d chainDictionary) (engine.Measure, error) {
-	m, parents, _, e := d.studioCompile(j.input.Spec)
+	m, parents, e := d.studioCompile(j.input.Spec)
 	if e != nil {
 		return m, denied()
 	}

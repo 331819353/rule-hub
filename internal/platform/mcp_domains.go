@@ -57,6 +57,10 @@ type ruleConfigMCPHandler struct {
 type ruleConfigShared struct {
 	mu       sync.Mutex
 	accepted *topicConclusionReport
+	// developing 保证同一时刻只开发一个算子；operatorRequests 与 developed 记录已开发的次数与结果。
+	developing       sync.Mutex
+	operatorRequests int
+	developed        []developedOperator
 	// processed holds the datasets built by process_dataset in this execution,
 	// addressable as p1, p2, ... by later queries, processing and citations.
 	processed []*processedDataset
@@ -122,10 +126,116 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 		extra = append(extra, groupFindingsTool())
 	}
 	tools = slices.Insert(tools, 1, extra...)
+	if h.job.scripts != nil {
+		tools = append(tools, searchOperatorTool())
+	}
+	if h.job.develop != nil && h.stage != unitStageMerge {
+		tools = append(tools, requestOperatorTool())
+	}
 	if h.job.compiled {
 		tools = slices.DeleteFunc(tools, func(t mcpToolDefinition) bool { return !compiledTool(t.Name) })
 	}
 	return tools
+}
+
+// processStepSchema 是一个加工步骤的参数结构，process_dataset 与组合算子共用。
+func processStepSchema() body {
+	return body{
+		"type": "object",
+		"properties": body{
+			"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot", "custom"}},
+			"ruleRef": body{"type": "string", "description": "本步骤实现的润色后规则编号，一步实现多条时写作 L1、L2：计算、过滤规则与逻辑卡片中的展示规则填 L1…，样式卡片中的展示规则（category=display）填 S1…，设计思路要求的指标填 M1…；不对应具体规则的辅助步骤可留空"},
+			"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
+			"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
+			"conditions": body{
+				"type":        "array",
+				"description": "filter：筛选条件",
+				"items":       mcpConditionSchema(),
+			},
+			"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）；pivot：其取值变为列的字段"},
+			"expr":  body{"type": "string", "description": "derive：算术表达式，例如 round({实际金额} / {目标金额} * 100, 2)"},
+			"cases": body{
+				"type":        "array",
+				"description": "derive：分类规则，按顺序取第一个命中的分支",
+				"items": body{
+					"type": "object",
+					"properties": body{
+						"when":  body{"type": "array", "items": mcpConditionSchema()},
+						"match": body{"type": "string", "enum": []string{"all", "any"}},
+						"value": body{"description": "命中时的取值；写成 \"{字段}\" 时取该字段的值"},
+					},
+					"required": []string{"when", "value"},
+				},
+			},
+			"default": body{"description": "derive：所有分支都未命中时的取值"},
+			"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate / pivot：分组字段"},
+			"metrics": body{
+				"type":        "array",
+				"description": "aggregate：聚合指标；pivot：恰好一个，作为每个新列的取值",
+				"items": body{
+					"type": "object",
+					"properties": body{
+						"alias":       body{"type": "string"},
+						"op":          body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "median", "count_distinct", "ratio_of_sums"}, "description": "median 为中位数（偶数个取中间两个的平均）"},
+						"field":       body{"type": "string", "description": "统计字段；ratio_of_sums 为分子字段"},
+						"denominator": body{"type": "string", "description": "ratio_of_sums：分母字段。结果 = sum(分子) / sum(分母) * scale，是分组的整体比率（不同于各行比率的平均）"},
+						"scale":       body{"type": "number", "description": "ratio_of_sums：倍数，默认 1；百分比写 100"},
+					},
+					"required": []string{"op"},
+				},
+			},
+			"partitionBy": body{"type": "array", "items": body{"type": "string"}, "description": "window：分区字段（省略为全部行一个分区）；compare_period：对象键字段（如渠道、门店），本期与基期按这些字段对应"},
+			"windows": body{
+				"type":        "array",
+				"description": "window：窗口函数，每个生成一列，保留全部行",
+				"items": body{
+					"type": "object",
+					"properties": body{
+						"alias":  body{"type": "string", "description": "新列名称"},
+						"fn":     body{"type": "string", "enum": []string{"row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share", "partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count", "run_id", "run_length"}, "description": "row_number/rank/dense_rank：按 orderBy 在分区内的名次（rank 并列同名次、下一名次跳过，即 1、1、3；规则要求并列同名次时 orderBy 只写排名依据，不要加姓名、编码等区分并列的字段）；run_id/run_length：field 为 0/1 标记（先用 derive 写出，如 {负荷} / {容量} * 100 >= 80），按 orderBy 相邻且标记为 1 的行组成一段，run_id 为段号、run_length 为该段行数，标记为 0 的行两者为空，用于「连续 N 小时/期」：过滤 run_length 非空后按分区与 run_id 汇总即得每段的长度与起止；cumsum：累计和；lag/lead：前/后第 offset 行的 field；share：field 占分区合计的比例 * scale（默认 100）；partition_*：分区合计/平均/最小/最大/行数"},
+						"field":  body{"type": "string"},
+						"offset": body{"type": "integer", "minimum": 1, "description": "lag/lead：偏移行数，默认 1"},
+						"scale":  body{"type": "number", "description": "share：倍数，默认 100（百分比）"},
+					},
+					"required": []string{"alias", "fn"},
+				},
+			},
+			"period": body{"type": "string", "description": "compare_period：期间字段，取值如 2026-11、202611、2026年11月、2026-W48、2026Q3、2026、2026-11-30"},
+			"mode":   body{"type": "string", "enum": []string{"mom", "yoy"}, "description": "compare_period：mom 与上一期比较（生成 <字段>_上期、<字段>_环比），yoy 与上年同期比较（生成 <字段>_同期、<字段>_同比）；变化率 = (本期-基期)/|基期|*100"},
+			"orderBy": body{
+				"type": "array",
+				"items": body{
+					"type": "object",
+					"properties": body{
+						"field":     body{"type": "string"},
+						"direction": body{"type": "string", "enum": []string{"asc", "desc"}},
+					},
+					"required": []string{"field"},
+				},
+			},
+			"fields": body{"type": "array", "items": body{"type": "string"}, "description": "select：保留的字段及顺序；join：要带入的对方字段（默认对方全部非键字段）；compare_period：要比较的数值字段"},
+			"with":   body{"type": "string", "description": "join：要关联的数据集（d2… 或加工结果集 p2…，也可以是当前输入本身）"},
+			"on": body{
+				"type":        "array",
+				"description": "join：关联键；left 为当前行字段，right 为对方字段（同名可省略）。对方每个键最多一行，键重复时请先 aggregate 或 filter",
+				"items": body{
+					"type": "object",
+					"properties": body{
+						"left":  body{"type": "string"},
+						"right": body{"type": "string"},
+					},
+					"required": []string{"left"},
+				},
+			},
+			"operator": body{"type": "string", "description": "custom：自订算子编码，取自 get_unit_context 的 customOperators"},
+			"version":  body{"type": "integer", "minimum": 1, "description": "custom：自订算子版本"},
+			"args":     body{"type": "object", "description": "custom：按自订算子声明的参数名传值，可写 \"{param:编码}\""},
+			"prefix":   body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
+			"how":      body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
+			"count":    body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
+		},
+		"required": []string{"op"},
+	}
 }
 
 // baseTools are the tools every stage of a unit analysis offers.
@@ -154,102 +264,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"minItems":    1,
 						"maxItems":    mcpProcessMaxSteps,
 						"description": "按顺序执行的加工步骤",
-						"items": body{
-							"type": "object",
-							"properties": body{
-								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot", "custom"}},
-								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后规则编号：计算、过滤规则与逻辑卡片中的展示规则填 L1…，样式卡片中的展示规则（category=display）填 S1…，设计思路要求的指标填 M1…；不对应具体规则的辅助步骤可留空"},
-								"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
-								"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
-								"conditions": body{
-									"type":        "array",
-									"description": "filter：筛选条件",
-									"items":       mcpConditionSchema(),
-								},
-								"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）；pivot：其取值变为列的字段"},
-								"expr":  body{"type": "string", "description": "derive：算术表达式，例如 round({实际金额} / {目标金额} * 100, 2)"},
-								"cases": body{
-									"type":        "array",
-									"description": "derive：分类规则，按顺序取第一个命中的分支",
-									"items": body{
-										"type": "object",
-										"properties": body{
-											"when":  body{"type": "array", "items": mcpConditionSchema()},
-											"match": body{"type": "string", "enum": []string{"all", "any"}},
-											"value": body{"description": "命中时的取值；写成 \"{字段}\" 时取该字段的值"},
-										},
-										"required": []string{"when", "value"},
-									},
-								},
-								"default": body{"description": "derive：所有分支都未命中时的取值"},
-								"groupBy": body{"type": "array", "items": body{"type": "string"}, "description": "aggregate / pivot：分组字段"},
-								"metrics": body{
-									"type":        "array",
-									"description": "aggregate：聚合指标；pivot：恰好一个，作为每个新列的取值",
-									"items": body{
-										"type": "object",
-										"properties": body{
-											"alias":       body{"type": "string"},
-											"op":          body{"type": "string", "enum": []string{"count", "sum", "avg", "min", "max", "median", "count_distinct", "ratio_of_sums"}, "description": "median 为中位数（偶数个取中间两个的平均）"},
-											"field":       body{"type": "string", "description": "统计字段；ratio_of_sums 为分子字段"},
-											"denominator": body{"type": "string", "description": "ratio_of_sums：分母字段。结果 = sum(分子) / sum(分母) * scale，是分组的整体比率（不同于各行比率的平均）"},
-											"scale":       body{"type": "number", "description": "ratio_of_sums：倍数，默认 1；百分比写 100"},
-										},
-										"required": []string{"op"},
-									},
-								},
-								"partitionBy": body{"type": "array", "items": body{"type": "string"}, "description": "window：分区字段（省略为全部行一个分区）；compare_period：对象键字段（如渠道、门店），本期与基期按这些字段对应"},
-								"windows": body{
-									"type":        "array",
-									"description": "window：窗口函数，每个生成一列，保留全部行",
-									"items": body{
-										"type": "object",
-										"properties": body{
-											"alias":  body{"type": "string", "description": "新列名称"},
-											"fn":     body{"type": "string", "enum": []string{"row_number", "rank", "dense_rank", "cumsum", "lag", "lead", "share", "partition_sum", "partition_avg", "partition_min", "partition_max", "partition_count", "run_id", "run_length"}, "description": "row_number/rank/dense_rank：按 orderBy 在分区内的名次（rank 并列同名次、下一名次跳过，即 1、1、3；规则要求并列同名次时 orderBy 只写排名依据，不要加姓名、编码等区分并列的字段）；run_id/run_length：field 为 0/1 标记（先用 derive 写出，如 {负荷} / {容量} * 100 >= 80），按 orderBy 相邻且标记为 1 的行组成一段，run_id 为段号、run_length 为该段行数，标记为 0 的行两者为空，用于「连续 N 小时/期」：过滤 run_length 非空后按分区与 run_id 汇总即得每段的长度与起止；cumsum：累计和；lag/lead：前/后第 offset 行的 field；share：field 占分区合计的比例 * scale（默认 100）；partition_*：分区合计/平均/最小/最大/行数"},
-											"field":  body{"type": "string"},
-											"offset": body{"type": "integer", "minimum": 1, "description": "lag/lead：偏移行数，默认 1"},
-											"scale":  body{"type": "number", "description": "share：倍数，默认 100（百分比）"},
-										},
-										"required": []string{"alias", "fn"},
-									},
-								},
-								"period": body{"type": "string", "description": "compare_period：期间字段，取值如 2026-11、202611、2026年11月、2026-W48、2026Q3、2026、2026-11-30"},
-								"mode":   body{"type": "string", "enum": []string{"mom", "yoy"}, "description": "compare_period：mom 与上一期比较（生成 <字段>_上期、<字段>_环比），yoy 与上年同期比较（生成 <字段>_同期、<字段>_同比）；变化率 = (本期-基期)/|基期|*100"},
-								"orderBy": body{
-									"type": "array",
-									"items": body{
-										"type": "object",
-										"properties": body{
-											"field":     body{"type": "string"},
-											"direction": body{"type": "string", "enum": []string{"asc", "desc"}},
-										},
-										"required": []string{"field"},
-									},
-								},
-								"fields": body{"type": "array", "items": body{"type": "string"}, "description": "select：保留的字段及顺序；join：要带入的对方字段（默认对方全部非键字段）；compare_period：要比较的数值字段"},
-								"with":   body{"type": "string", "description": "join：要关联的数据集（d2… 或加工结果集 p2…，也可以是当前输入本身）"},
-								"on": body{
-									"type":        "array",
-									"description": "join：关联键；left 为当前行字段，right 为对方字段（同名可省略）。对方每个键最多一行，键重复时请先 aggregate 或 filter",
-									"items": body{
-										"type": "object",
-										"properties": body{
-											"left":  body{"type": "string"},
-											"right": body{"type": "string"},
-										},
-										"required": []string{"left"},
-									},
-								},
-								"operator": body{"type": "string", "description": "custom：自订算子编码，取自 get_unit_context 的 customOperators"},
-								"version":  body{"type": "integer", "minimum": 1, "description": "custom：自订算子版本"},
-								"args":     body{"type": "object", "description": "custom：按自订算子声明的参数名传值，可写 \"{param:编码}\""},
-								"prefix":   body{"type": "string", "description": "join：带入字段的名称前缀，与已有字段重名时必填，例如 \"利润_\"；pivot：新列名前缀"},
-								"how":      body{"type": "string", "enum": []string{"left", "inner"}, "description": "join：left（默认）保留未匹配的行并把带入字段置空；inner 丢弃未匹配的行"},
-								"count":    body{"type": "integer", "minimum": 1, "description": "limit：保留前 N 行"},
-							},
-							"required": []string{"op"},
-						},
+						"items":       processStepSchema(),
 					},
 					"limit": body{"type": "integer", "minimum": 1, "maximum": mcpQueryMaxLimit, "description": "返回预览的行数（默认 50）；完整结果已保存，可用 query_dataset 分页读取"},
 				},
@@ -451,6 +466,10 @@ func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs js
 		return h.getUnitContext()
 	case "process_dataset":
 		return h.processDataset(rawArgs)
+	case "search_operators":
+		return h.searchOperators(rawArgs)
+	case "request_operator":
+		return h.requestOperator(ctx, rawArgs)
 	case "declare_assertions":
 		return h.declareAssertions(rawArgs)
 	case "verify_processing":
@@ -524,9 +543,12 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"
 	}
-	if cards := job.scripts.cards(); len(cards) > 0 && !job.compiled {
+	if cards, total := h.suggestedOperators(); total > 0 && !job.compiled {
+		if total > len(cards) {
+			payload["customOperatorPaging"] = fmt.Sprintf("共有 %d 个可用算子，这里只列出与规则最相关的 %d 个；没有合适的请用 search_operators 按处理方式检索。", total, len(cards))
+		}
 		payload["customOperators"] = cards
-		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。看 category 与 description 判断用途，看 parameters 判断当前数据是否有需要的字段（type 为 field 的参数填字段名称），看 output 判断结果是否就是规则要的；都符合且内置步骤无法表达时，把 step 写入 process_dataset 的 steps，并将 args 换成当前数据集与规则的取值。算子接收当前全部行并返回新的全部行。能用内置步骤表达时优先使用内置步骤。"
+		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。看 category 与 description 判断用途，看 parameters 判断当前数据是否有需要的字段（type 为 field 的参数填字段名称），看 output 判断结果是否就是规则要的；都符合时把 step 写入 process_dataset 的 steps，并将 args 换成当前数据集与规则的取值。算子接收当前全部行并返回新的全部行。composite 为 true 的是把多个步骤封装好的组合算子：一条或相邻几条规则的整体要求与它的 description、output 一致时优先调用它，一步完成，ruleRef 写它实现的全部规则编号，不要再用内置步骤重写；其余自订算子只在内置步骤无法表达时使用。"
 	}
 	if job.compiled {
 		payload["dataStage"] = "compiled"
@@ -814,6 +836,36 @@ func (h *ruleConfigMCPHandler) resolveDataset(selector string) (conclusionDatase
 // processDataset runs process_dataset: it executes the declared steps on an
 // authorized or processed dataset and stores the result as the next p-id.
 func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolResult {
+	// 内置步骤与已发布的组合算子相同时换成组合算子，口径由组合算子统一维护；结果逐行一致才采用，否则按原写法执行。
+	if composed, names := h.job.scripts.useComposites(rawArgs); len(names) > 0 && h.sameProcessing(rawArgs, composed) {
+		return h.runProcessing(composed, names)
+	}
+	return h.runProcessing(rawArgs, nil)
+}
+
+// sameProcessing 在不保存结果的情况下执行两种写法，比较行、来源与字段是否完全一致。
+func (h *ruleConfigMCPHandler) sameProcessing(a, b json.RawMessage) bool {
+	run := func(raw json.RawMessage) *processedDataset {
+		var args mcpProcessDatasetArgs
+		if json.Unmarshal(raw, &args) != nil || substituteParamSteps(args.Steps, h.job.params) != nil || h.job.scripts.bind(args.Steps) != nil {
+			return nil
+		}
+		input, ok := h.resolveDataset(args.Dataset)
+		if !ok {
+			return nil
+		}
+		out, err := executeMCPProcessWith("", input, args, h.resolveDataset)
+		if err != nil {
+			return nil
+		}
+		return out
+	}
+	x, y := run(a), run(b)
+	return x != nil && y != nil && jsonFingerprint([]any{x.Columns, x.Rows, x.Lineage}) == jsonFingerprint([]any{y.Columns, y.Rows, y.Lineage})
+}
+
+// runProcessing 执行一次加工调用并保存结果。composed 是已代为换用的组合算子名称。
+func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed []string) mcpToolResult {
 	var args mcpProcessDatasetArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return mcpToolError(body{"error": "invalid process_dataset arguments: " + err.Error()})
@@ -871,6 +923,9 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	}
 	h.mu.Unlock()
 	resp := processedDatasetResponse(result, limit)
+	if len(composed) > 0 {
+		resp["composed"] = "与组合算子「" + strings.Join(composed, "」「") + "」相同的内置步骤已由平台换成该算子，结果逐行一致，无需重新加工。"
+	}
 	// Invariants are checked on every processed dataset as it is made, so
 	// the agent sees a double count or a summed rate at once instead of at
 	// verify_processing or submission (where they are checked again).
@@ -1165,7 +1220,7 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	}
 	h.mu.Lock()
 	for _, p := range h.processed {
-		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return s.RuleRef == ruleRef }) {
+		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return slices.Contains(ruleRefs(s.RuleRef), ruleRef) }) {
 			h.mu.Unlock()
 			return mcpToolError(body{"error": fmt.Sprintf("%s 已在 %s 中加工；断言须在加工该规则之前声明", ruleRef, p.ID)})
 		}

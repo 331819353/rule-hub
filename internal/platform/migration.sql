@@ -201,6 +201,17 @@ BEGIN
             embedding vector NOT NULL,
             PRIMARY KEY (tenant_id, scene_code, draft_revision, model)
         );
+        -- 算子检索的向量，按算子版本保存；每个账号的算子数量有限，按余弦距离精确比较，不建近似索引。
+        CREATE TABLE IF NOT EXISTS rulehub_operator_embeddings (
+            tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+            owner_id text NOT NULL,
+            code text NOT NULL,
+            version integer NOT NULL,
+            model text NOT NULL,
+            embedding vector NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (tenant_id, owner_id, code, version, model)
+        );
     END IF;
 END $$;
 
@@ -224,6 +235,12 @@ CREATE TABLE IF NOT EXISTS rulehub_agent_executions (
   expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours'
 );
 CREATE INDEX IF NOT EXISTS rulehub_agent_execution_expiry ON rulehub_agent_executions(expires_at);
+-- 数据接口一次执行的完整结果，翻页时按行号读取，随执行记录删除。
+CREATE TABLE IF NOT EXISTS rulehub_result_rows (
+  execution_id text NOT NULL REFERENCES rulehub_agent_executions(execution_id) ON DELETE CASCADE,
+  result_id text NOT NULL, row_no integer NOT NULL, cells jsonb NOT NULL,
+  PRIMARY KEY (execution_id, result_id, row_no)
+);
 
 CREATE TABLE IF NOT EXISTS rulehub_agent_jobs (
   job_id text PRIMARY KEY, key_id text NOT NULL REFERENCES rulehub_api_keys(key_id) ON DELETE CASCADE,

@@ -73,14 +73,20 @@ type scriptInput struct {
 	History     []scriptTurn          `json:"history"`
 	// KeepRows 表示测试数据由用户提供：Agent 修改后继续用它测试，不替换，也不把含数据取值的报错交给模型。
 	KeepRows bool `json:"keepRows"`
+	// Composite 表示新建组合算子；已有步骤的定义自动识别。
+	Composite bool `json:"composite"`
 }
 
-// normalizeScript 整理并校验定义。返回值只含脚本算子使用的字段，客户端不能夹带版本号或声明式步骤。
-func normalizeScript(d engine.CustomOperator) (engine.CustomOperator, error) {
+// normalizeOperator 整理并校验定义，含步骤的为组合算子，其余为脚本算子。返回值只含两者使用的字段，
+// 客户端不能夹带版本号或旧的声明式步骤；catalog 是可以放进组合算子的已发布算子。
+func normalizeOperator(d engine.CustomOperator, catalog []engine.CustomOperator) (engine.CustomOperator, error) {
 	out := engine.CustomOperator{Code: strings.TrimSpace(d.Code), Name: strings.TrimSpace(d.Name), Description: strings.TrimSpace(d.Description),
-		Category: d.Category, Output: strings.TrimSpace(d.Output), Script: strings.ReplaceAll(d.Script, "\r\n", "\n")}
+		Category: d.Category, Output: strings.TrimSpace(d.Output)}
+	if len(d.Flow) == 0 {
+		out.Script = strings.ReplaceAll(d.Script, "\r\n", "\n")
+	}
 	if d.Origin == "agent" {
-		out.Origin = d.Origin
+		out.Origin, out.Source = d.Origin, truncateRunes(strings.TrimSpace(d.Source), 120)
 	}
 	if !engine.ValidOperatorIdentity(out.Code, cmp.Or(out.Name, "-")) {
 		return out, invalid("编码须以小写字母开头，使用 3 至 48 位小写字母、数字或下划线", "/definition/code")
@@ -122,7 +128,11 @@ func normalizeScript(d engine.CustomOperator) (engine.CustomOperator, error) {
 		}
 		out.Parameters = append(out.Parameters, p)
 	}
-	if strings.TrimSpace(out.Script) == "" || len(out.Script) > scriptSourceLimit {
+	if len(d.Flow) > 0 {
+		if err := normalizeComposite(&out, d.Flow, catalog, d.Operators); err != nil {
+			return out, err
+		}
+	} else if strings.TrimSpace(out.Script) == "" || len(out.Script) > scriptSourceLimit {
 		return out, invalid("请填写 Python 脚本，不超过 32 KB", "/definition/script")
 	}
 	// 与数据库往返后的形式一致，保证指纹稳定。
@@ -162,10 +172,10 @@ func scriptStep(d engine.CustomOperator) body {
 	return body{"op": "custom", "operator": d.Code, "version": d.Version, "args": args}
 }
 
-// scriptCatalog 读取当前账号已发布且未停用的脚本算子，逐项核对内容与登记摘要。
+// scriptCatalog 读取当前账号已发布且未停用的脚本算子与组合算子，逐项核对内容与登记摘要。
 func (rq *request) scriptCatalog() ([]engine.CustomOperator, error) {
 	rows, err := rq.tx.Query(rq.r.Context(), `SELECT definition,digest FROM rulehub_operator_versions
-		WHERE tenant_id=$1 AND owner_id=$2 AND retired_at IS NULL AND definition ? 'script' ORDER BY code,version DESC`, rq.tenant.ID, rq.account.user)
+		WHERE tenant_id=$1 AND owner_id=$2 AND retired_at IS NULL AND (definition ? 'script' OR definition ? 'flow') ORDER BY code,version DESC`, rq.tenant.ID, rq.account.user)
 	if err != nil {
 		return nil, err
 	}
@@ -185,10 +195,10 @@ func (rq *request) scriptCatalog() ([]engine.CustomOperator, error) {
 	return list, rows.Err()
 }
 
-// availableScripts 返回编排可用的脚本算子：每个编码只提供最新版本。没有时返回 nil。
+// availableScripts 返回编排可用的算子：每个编码只提供最新版本。
 func (s *Server) availableScripts(rq *request) (*scriptSet, error) {
 	all, err := rq.scriptCatalog()
-	if err != nil || len(all) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	var latest []engine.CustomOperator
@@ -227,8 +237,8 @@ type scriptVersion struct {
 	References []string              `json:"references,omitempty"`
 }
 
-// scriptList 按编码汇总当前账号的草稿与版本，最近更新的在前。
-func (rq *request) scriptList() ([]body, error) {
+// scriptList 按编码汇总当前账号的草稿与版本，最近更新的在前。kind 为 script 或 flow，分别列出自订算子与组合算子。
+func (rq *request) scriptList(kind string) ([]body, error) {
 	ctx := rq.r.Context()
 	type entry struct {
 		code     string
@@ -249,8 +259,11 @@ func (rq *request) scriptList() ([]body, error) {
 		return e
 	}
 	consumers := operatorConsumers(rq)
+	if err := rq.composedIn(consumers); err != nil {
+		return nil, err
+	}
 	rows, err := rq.tx.Query(ctx, `SELECT definition,published_at,retired_at FROM rulehub_operator_versions
-		WHERE tenant_id=$1 AND owner_id=$2 AND definition ? 'script' ORDER BY code,version DESC`, rq.tenant.ID, rq.account.user)
+		WHERE tenant_id=$1 AND owner_id=$2 AND definition ? $3 ORDER BY code,version DESC`, rq.tenant.ID, rq.account.user, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +282,7 @@ func (rq *request) scriptList() ([]body, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = rq.tx.Query(ctx, `SELECT definition,test,history,revision,updated_at FROM rulehub_script_drafts WHERE tenant_id=$1 AND owner_id=$2`, rq.tenant.ID, rq.account.user)
+	rows, err = rq.tx.Query(ctx, `SELECT definition,test,history,revision,updated_at FROM rulehub_script_drafts WHERE tenant_id=$1 AND owner_id=$2 AND definition ? $3`, rq.tenant.ID, rq.account.user, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +319,18 @@ func (rq *request) scriptList() ([]body, error) {
 	return out, nil
 }
 
+// composable 列出可以放进组合算子的脚本算子版本，不含脚本内容。
+func composable(list []engine.CustomOperator) []engine.CustomOperator {
+	out := []engine.CustomOperator{}
+	for _, d := range list {
+		if len(d.Flow) == 0 {
+			d.Script = ""
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // scriptProof 签发或核对测试凭证：绑定账号、定义与测试时间，发布时无须再次执行脚本。
 func (s *Server) scriptProof(rq *request, d engine.CustomOperator, at time.Time) string {
 	mac := hmac.New(sha256.New, s.cursorKey)
@@ -329,6 +354,9 @@ func (s *Server) proven(rq *request, d engine.CustomOperator, proof string) bool
 func (s *Server) testScript(rq *request, d engine.CustomOperator, test scriptTest) (body, error) {
 	if len(test.Rows) == 0 || len(test.Rows) > scriptTestRows {
 		return nil, invalid(fmt.Sprintf("请提供 1 至 %d 行测试数据", scriptTestRows), "/test/rows")
+	}
+	if len(d.Flow) > 0 {
+		return s.testComposite(rq, d, test, runScript)
 	}
 	failed := func(f *scriptFailure, log string, millis int) body {
 		return body{"ok": false, "error": f, "message": f.Error(), "log": log, "millis": millis}
@@ -361,19 +389,11 @@ func (s *Server) testScript(rq *request, d engine.CustomOperator, test scriptTes
 	if err != nil {
 		return nil, err
 	}
-	table := make([][]any, 0, min(len(output), 100))
-	for _, row := range output[:min(len(output), 100)] {
-		cells := make([]any, len(columns))
-		for i, c := range columns {
-			cells[i] = transportScalar(row.data[c.Field])
-		}
-		table = append(table, cells)
-	}
 	names := make([]body, 0, len(columns))
 	for _, c := range columns {
 		names = append(names, body{"name": cmp.Or(c.Label, c.Field), "type": c.Type})
 	}
-	return body{"ok": true, "inputRows": len(rows), "outputRows": len(output), "columns": names, "rows": table, "log": last.Log, "millis": last.Millis,
+	return body{"ok": true, "inputRows": len(rows), "outputRows": len(output), "columns": names, "rows": previewCells(output, columns, 100), "log": last.Log, "millis": last.Millis,
 		"traced": detail["traced"], "changes": columnChanges(before, columns), "agentCard": scriptCard(d),
 		"proof": s.scriptProof(rq, d, time.Now())}, nil
 }
@@ -419,11 +439,22 @@ func testColumns(rows []body) []engine.Column {
 // scriptRequest 处理脚本算子的列表、测试、保存、发布、删除草稿与 Agent 编写。
 func (s *Server) scriptRequest(rq *request, action string) (any, int, error) {
 	if action == "scripts" && rq.r.Method == http.MethodGet {
-		items, err := rq.scriptList()
+		items, err := rq.scriptList("script")
 		if err != nil {
 			return nil, 0, err
 		}
 		return body{"items": items, "categories": operatorCategories, "template": operatorTemplate, "modules": scriptModules(rq.r.Context())}, 200, nil
+	}
+	if action == "script-composites" && rq.r.Method == http.MethodGet {
+		items, err := rq.scriptList("flow")
+		if err != nil {
+			return nil, 0, err
+		}
+		list, err := rq.scriptCatalog()
+		if err != nil {
+			return nil, 0, err
+		}
+		return body{"items": items, "categories": operatorCategories, "operators": composable(list)}, 200, nil
 	}
 	if rq.r.Method != http.MethodPost {
 		return nil, 0, missing()
@@ -444,7 +475,11 @@ func (s *Server) scriptRequest(rq *request, action string) (any, int, error) {
 		rq.audit("operator.deleteDraft", input.Definition.Code)
 		return body{"deleted": true}, 200, nil
 	}
-	d, err := normalizeScript(input.Definition)
+	list, err := rq.scriptCatalog()
+	if err != nil {
+		return nil, 0, err
+	}
+	d, err := normalizeOperator(input.Definition, list)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -472,6 +507,8 @@ func (s *Server) scriptRequest(rq *request, action string) (any, int, error) {
 			return nil, 0, err
 		}
 		rq.audit("operator.publish", d.Code)
+		d.Version = version
+		s.operatorVectors.index(s, rq.tenant.ID, rq.account.user, []engine.CustomOperator{d})
 		return body{"version": version, "revision": input.Revision + 1}, 200, nil
 	}
 	return nil, 0, missing()
@@ -482,19 +519,23 @@ func (rq *request) saveScriptDraft(d engine.CustomOperator, test scriptTest, his
 	ctx := rq.r.Context()
 	conflict := issue(409, "VERSION_CONFLICT", "草稿已在别处更新，请刷新后再操作", "/revision")
 	if revision == 0 {
-		// 已发布但没有草稿的算子可以从发布版本继续编辑；声明式的同名算子则占用编码。
+		// 已发布但没有草稿的算子可以从发布版本继续编辑；另一类算子已使用的编码则不能占用。
+		kind := "script"
+		if len(d.Flow) > 0 {
+			kind = "flow"
+		}
 		var other bool
-		if err := rq.tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rulehub_operator_versions WHERE tenant_id=$1 AND owner_id=$2 AND code=$3 AND NOT definition ? 'script')`,
-			rq.tenant.ID, rq.account.user, d.Code).Scan(&other); err != nil {
+		if err := rq.tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rulehub_operator_versions WHERE tenant_id=$1 AND owner_id=$2 AND code=$3 AND NOT definition ? $4)`,
+			rq.tenant.ID, rq.account.user, d.Code, kind).Scan(&other); err != nil {
 			return err
 		}
 		if other {
-			return invalid("该编码已被组合算子使用，请换一个编码", "/definition/code")
+			return invalid("该编码已被其他算子使用，请换一个编码", "/definition/code")
 		}
 		tag, err := rq.tx.Exec(ctx, `INSERT INTO rulehub_script_drafts(tenant_id,owner_id,code,definition,test,history,revision) VALUES($1,$2,$3,$4,$5,$6,1) ON CONFLICT DO NOTHING`,
 			rq.tenant.ID, rq.account.user, d.Code, d, test, history)
 		if err == nil && tag.RowsAffected() != 1 {
-			return invalid("已有使用该编码的自订算子，请换一个编码，或打开已有算子修改", "/definition/code")
+			return invalid("已有使用该编码的算子，请换一个编码，或打开已有算子修改", "/definition/code")
 		}
 		return err
 	}
@@ -535,7 +576,7 @@ func categoryNames() body {
 	return out
 }
 
-// designScript 由算子编写技能（operator-authoring）编写或继续修改一个算子：技能经 MCP 读取要求、在隔离环境中测试并提交。
+// designScript 由算子编写技能（operator-authoring）或算子组合技能（operator-composition）编写、继续修改一个算子：技能经 MCP 读取要求、在隔离环境中测试并提交。
 // 只提供要求、当前定义、修改记录与字段名称；用户提供的测试数据只用于执行，取值不进入对话。
 // 结果只填入编辑器，是否发布由用户测试后决定。
 func (s *Server) designScript(rq *request) (any, int, error) {
@@ -561,11 +602,27 @@ func (s *Server) designScript(rq *request) (any, int, error) {
 	rq.acceptPreviewStream()
 
 	keepRows := input.KeepRows && len(input.Test.Rows) > 0
-	request := body{"requirement": requirement, "categories": categoryNames(), "keepRows": keepRows, "template": operatorTemplate, "modules": scriptModules(rq.r.Context())}
-	handler := &scriptAuthorHandler{request: request, test: func(d engine.CustomOperator, test scriptTest) (body, error) { return s.testScript(rq, d, test) }}
+	composite := input.Composite || len(input.Definition.Flow) > 0
+	request := body{"requirement": requirement, "categories": categoryNames(), "keepRows": keepRows}
+	if composite {
+		cards := []body{}
+		for _, d := range composable(published) {
+			if !slices.ContainsFunc(cards, func(b body) bool { return b["operator"] == d.Code }) {
+				cards = append(cards, scriptCard(d))
+			}
+		}
+		request["operators"] = cards
+	} else {
+		request["template"], request["modules"] = operatorTemplate, scriptModules(rq.r.Context())
+	}
+	handler := &scriptAuthorHandler{request: request, composite: composite,
+		normalize: func(d engine.CustomOperator) (engine.CustomOperator, error) { return normalizeOperator(d, published) },
+		test:      func(d engine.CustomOperator, test scriptTest) (body, error) { return s.testScript(rq, d, test) }}
 	title := cmp.Or(strings.TrimSpace(input.Definition.Name), "新算子")
-	if strings.TrimSpace(input.Definition.Script) != "" {
+	if strings.TrimSpace(input.Definition.Script) != "" || len(input.Definition.Flow) > 0 {
 		current := input.Definition
+		// 所用算子的说明另由 operators 提供，不重复传递其定义与脚本。
+		current.Operators = nil
 		handler.code = strings.TrimSpace(current.Code)
 		request["current"] = current
 	}

@@ -174,7 +174,8 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 		t.Fatalf("p2 should be superseded by p4, got %q", h.processed[1].SupersededBy)
 	}
 
-	// A limited result cannot be checked for completeness or totals.
+	// A limited result is still checked for completeness against the rows kept
+	// before the limit; its totals cannot be.
 	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
 	process(t, h2, mcpProcessDatasetArgs{Dataset: "d1", Steps: append(correctSteps(), mcpProcessStep{Op: "limit", RuleRef: "L1", Count: 1})})
 	report := verify(t, h2, `{}`)
@@ -184,8 +185,8 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 			notApplicable++
 		}
 	}
-	if report["status"] != verificationWarnings || notApplicable != 2 {
-		t.Fatalf("want two not-applicable warnings, got %v %+v", report["status"], report["warnings"])
+	if report["status"] != verificationWarnings || notApplicable != 1 {
+		t.Fatalf("want one not-applicable warning, got %v %+v", report["status"], report["warnings"])
 	}
 
 	// A waiver with a reason clears an unimplemented rule.

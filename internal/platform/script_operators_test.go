@@ -109,7 +109,7 @@ func TestCustomOperatorRelease(t *testing.T) {
 func TestNormalizeScript(t *testing.T) {
 	d := gradeOperator()
 	d.Steps = []engine.OperatorStep{{Op: "sort"}}
-	out, err := normalizeScript(d)
+	out, err := normalizeOperator(d, nil)
 	if err != nil || out.Version != 0 || out.Steps != nil || out.Parameters[1].Default != "达标" {
 		t.Fatalf("%+v %v", out, err)
 	}
@@ -124,7 +124,7 @@ func TestNormalizeScript(t *testing.T) {
 	} {
 		bad := gradeOperator()
 		change(&bad)
-		if _, err := normalizeScript(bad); err == nil || !strings.HasSuffix(asProblem(err).Field, name) {
+		if _, err := normalizeOperator(bad, nil); err == nil || !strings.HasSuffix(asProblem(err).Field, name) {
 			t.Fatal(name, err)
 		}
 	}
@@ -152,18 +152,18 @@ func TestScriptUsage(t *testing.T) {
 	d := gradeOperator()
 	d.Example = "任意文字"
 	d.Parameters = []engine.ScriptParameter{{Name: "金额字段", Type: "field", Default: "金额"}, {Name: "阈值", Type: "number", Required: true}, {Name: "标签", Type: "text", Default: "达标"}}
-	out, err := normalizeScript(d)
+	out, err := normalizeOperator(d, nil)
 	if err != nil || out.Example != `.grade_sales("金额", "阈值", "达标")` {
 		t.Fatal(out.Example, err)
 	}
 	d.Parameters[0].Default = nil
-	if out, err = normalizeScript(d); err != nil || !out.Parameters[0].Required {
+	if out, err = normalizeOperator(d, nil); err != nil || !out.Parameters[0].Required {
 		t.Fatal("a field without default must be required", err)
 	}
 	d.Parameters[0].Default = "金额"
 	d.Parameters[1].Default = json.Number("100.50")
 	d.Parameters[1].Required = false
-	if out, err = normalizeScript(d); err != nil || out.Example != `.grade_sales("金额", 100.5, "达标")` {
+	if out, err = normalizeOperator(d, nil); err != nil || out.Example != `.grade_sales("金额", 100.5, "达标")` {
 		t.Fatal(out.Example, err)
 	}
 	out.Version = 4
@@ -226,7 +226,7 @@ func TestScriptAuthorHandler(t *testing.T) {
 	}
 	passed := true
 	var tested scriptTest
-	h := &scriptAuthorHandler{request: body{"requirement": "分级"}, code: "grade_sales", rows: []body{{"金额": json.Number("88"), "客户": "机密客户"}}, test: func(d engine.CustomOperator, test scriptTest) (body, error) {
+	h := &scriptAuthorHandler{normalize: func(d engine.CustomOperator) (engine.CustomOperator, error) { return normalizeOperator(d, nil) }, request: body{"requirement": "分级"}, code: "grade_sales", rows: []body{{"金额": json.Number("88"), "客户": "机密客户"}}, test: func(d engine.CustomOperator, test scriptTest) (body, error) {
 		tested = test
 		if d.Code != "grade_sales" || d.Origin != "agent" {
 			t.Fatalf("%+v", d)
@@ -271,7 +271,7 @@ func TestScriptAuthorHandler(t *testing.T) {
 // TestEveryMCPDomainReachable 各技能的 MCP 地址都能经内部地址到达对应的处理器；漏登记入口时返回 403 而不是要求令牌。
 func TestEveryMCPDomainReachable(t *testing.T) {
 	s := &Server{internalURL: "http://rulehub:8080"}
-	for _, domain := range []string{mcpRuleConfigDomain, mcpAnalysisDomain, mcpRulePolishDomain, mcpRuleReviewDomain, mcpScriptAuthorDomain} {
+	for _, domain := range []string{mcpRuleConfigDomain, mcpAnalysisDomain, mcpRulePolishDomain, mcpRuleReviewDomain, mcpScriptAuthorDomain, mcpComposeDomain} {
 		r := httptest.NewRequest("POST", s.mcpEndpointURL(domain), strings.NewReader("{}"))
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)

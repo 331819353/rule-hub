@@ -37,13 +37,11 @@ func TestSplitOutputServicesKeepsSubscriptionsIndependent(t *testing.T) {
 	}
 }
 
-// Retired data and rule external routes return 404 before querying sources.
-func TestRetiredDataAndRuleOutputRoutesAreUnavailable(t *testing.T) {
+// TestRetiredServiceRoutes 确认旧的按服务编码的数据、规则接口仍为 404；主题下的数据与图表接口存在，缺少有效票据时返回 401。
+func TestRetiredServiceRoutes(t *testing.T) {
 	for _, path := range []string{
 		"/api/v1/data-services/stock/topics/stock/data",
 		"/api/v1/rule-services/stock/scenes",
-		"/api/v1/topics/stock/data",
-		"/api/v1/topics/stock/data/parameters",
 		"/api/v1/topics/stock/rules",
 		"/api/v1/topics/stock/rules/main",
 	} {
@@ -53,6 +51,13 @@ func TestRetiredDataAndRuleOutputRoutesAreUnavailable(t *testing.T) {
 		new(Server).ServeHTTP(w, r)
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("%s: expected 404, got %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/api/v1/topics/stock/data", "/api/v1/topics/stock/charts"} {
+		w := httptest.NewRecorder()
+		new(Server).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "http://localhost"+path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected 401, got %d", path, w.Code)
 		}
 	}
 }

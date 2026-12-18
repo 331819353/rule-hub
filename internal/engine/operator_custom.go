@@ -27,8 +27,13 @@ type CustomOperator struct {
 	Script  string `json:"script,omitempty"`
 	// Output 说明输出结果：行数怎样变化，新增或移除哪些字段，取值的含义。
 	Output string `json:"output,omitempty"`
-	// Origin 为 agent 表示脚本由 Agent 编写。
+	// Origin 为 agent 表示内容由 Agent 编写。
 	Origin string `json:"origin,omitempty"`
+	// Source 说明来源，编排时自动开发的算子会注明所属的分析单元。
+	Source string `json:"source,omitempty"`
+	// Flow 是组合算子的加工步骤（此时 Script 为空），取值中以 {input:名称} 引用统一入参；Operators 封存其中用到的自订算子版本。
+	Flow      []map[string]any `json:"flow,omitempty"`
+	Operators []CustomOperator `json:"operators,omitempty"`
 }
 
 // ScriptParameter 是脚本算子的一个参数。Type 为 field（数据中的字段名称）、text、number、boolean 或 date。

@@ -1,16 +1,21 @@
-import { Code2, FlaskConical, Play, Plus, Rocket, RotateCcw, Save, Send, Sparkles, Trash2 } from 'lucide-react'
+import { Boxes, Code2, FlaskConical, Play, Plus, Rocket, RotateCcw, Save, Send, Sparkles, Trash2 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { admin, adminPreviewStream, APIError, formatTime } from './api'
 import type { CenterProps } from './Centers'
 import type { OperatorCategory } from './operatorTypes'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 import { OperatorTile, type TileArgument } from './OperatorTile'
+import { cleanFlow, CompositeSteps, inputUses, renameInput, StepResults, type ComposableOperator, type FlowStep, type StepTrace } from './CompositeSteps'
 import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, numericColumn, useLoad } from './ui'
 
 type ParameterType = 'field' | 'text' | 'number' | 'boolean' | 'date'
 type Parameter = { name: string; type: ParameterType; required?: boolean; default?: unknown; description?: string }
 /** 脚本算子的定义：名称、功能描述、参数、使用示例与 Python 脚本。 */
-type Definition = { code: string; name: string; description?: string; category?: string; parameters?: Parameter[]; example?: string; output?: string; script?: string; origin?: string; version?: number }
+type Definition = { code: string; name: string; description?: string; category?: string; parameters?: Parameter[]; example?: string; output?: string; script?: string; origin?: string; version?: number
+  /** 编排时自动开发的算子注明所属的分析单元。 */
+  source?: string
+  /** 组合算子的步骤与其中封存的自订算子。 */
+  flow?: FlowStep[]; operators?: ComposableOperator[] }
 type TestInput = { rows?: Record<string, unknown>[]; params?: Record<string, unknown> }
 /** 与 Agent 的一轮对话。before 与 after 只在本次打开页面期间保留，用于查看改动与还原。 */
 type Turn = { requirement: string; reply: string; before?: Snapshot; after?: Snapshot; passed?: boolean; undone?: boolean }
@@ -21,14 +26,17 @@ type Draft = { definition: Definition; test?: TestInput; history?: { requirement
 type Version = { definition: Definition; published: string; retired?: string; references?: string[] }
 type ScriptItem = { code: string; draft?: Draft; versions?: Version[] }
 /** template 为新建算子的起点；modules 为 sandbox/requirements.txt 声明的可用模块。 */
-type ScriptIndex = { items: ScriptItem[]; categories: OperatorCategory[]; template: string; modules: { name: string; version: string; imports: string[] }[] }
+type ScriptIndex = { items: ScriptItem[]; categories: OperatorCategory[]; template?: string; modules?: { name: string; version: string; imports: string[] }[]; operators?: ComposableOperator[] }
 type TestResult = {
   ok: boolean; message?: string; error?: { type: string; message: string; line?: number }; log?: string; millis: number; proof?: string
   inputRows?: number; outputRows?: number; traced?: boolean; columns?: { name: string; type: string }[]; rows?: unknown[][]
   /** 实际新增与移除的字段，以及编排 Agent 会读到的内容。 */
   changes?: { added: string[]; removed: string[] }; agentCard?: unknown
+  /** 组合算子逐步的结果，以及未通过时出错的步骤。 */
+  steps?: StepTrace[]; step?: number
 }
-type Props = CenterProps & { title: string }
+/** composite 为真时是组合算子：内容为步骤而不是脚本，其余编辑、测试、发布与对话方式相同。 */
+type Props = CenterProps & { title: string; composite?: boolean }
 
 const parameterTypes: Record<ParameterType, string> = { field: '字段', text: '文本', number: '数字', boolean: '是或否', date: '日期' }
 const starterRows = [{ 城市: '杭州', 金额: 120.5 }, { 城市: '上海', 金额: 86 }]
@@ -91,19 +99,28 @@ function parameterChanges(before: Parameter[] = [], after: Parameter[] = []) {
   ]
 }
 
+/** 用于比较与查看的内容：脚本原文，或逐项列出的步骤。 */
+function contentText(definition: Definition) {
+  return definition.script ?? (definition.flow ?? []).map((step, index) => `第 ${index + 1} 步 ` + JSON.stringify(step, null, 2)).join('\n')
+}
+
 /** 一轮修改前后的脚本差异，只列出改动及其前后各两行。 */
-function ScriptDiff({ before, after }: { before: string; after: string }) {
+function ScriptDiff({ before, after, noun = '脚本' }: { before: string; after: string; noun?: string }) {
   const lines = lineChanges(before, after)
   const added = lines.filter(line => line.change === 'add').length, removed = lines.filter(line => line.change === 'remove').length
-  if (!added && !removed) return <small>脚本没有变化</small>
+  if (!added && !removed) return <small>{noun}没有变化</small>
   const near = lines.map((_, index) => lines.slice(Math.max(0, index - 2), index + 3).some(line => line.change))
-  return <details><summary>脚本改动：新增 {added} 行，删除 {removed} 行</summary><pre className="script-diff">{lines.map((line, index) => near[index]
+  return <details><summary>{noun}改动：新增 {added} 行，删除 {removed} 行</summary><pre className="script-diff">{lines.map((line, index) => near[index]
     ? <span key={index} data-change={line.change}>{line.change === 'add' ? '+ ' : line.change === 'remove' ? '- ' : '  '}{line.text}</span>
     : near[index - 1] ? <span key={index}>  …</span> : null)}</pre></details>
 }
 
-/** 自订算子清单：卡片样式与内置算子一致，另外标明版本、创建方式与草稿状态。 */
-function ScriptLibrary({ index, base, root, csrf, link, navigate, reload }: Props & { index: ScriptIndex; reload: () => void }) {
+/** 页面地址与称呼，自订算子与组合算子各一份。 */
+const pageOf = (composite?: boolean) => composite ? { path: '/compositions', noun: '组合算子' } : { path: '/custom-operators', noun: '自订算子' }
+
+/** 算子清单：卡片样式与内置算子一致，另外标明版本、创建方式与草稿状态。 */
+function ScriptLibrary({ index, composite, base, root, csrf, link, navigate, reload }: Props & { index: ScriptIndex; reload: () => void }) {
+  const page = pageOf(composite)
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('')
   const categoryName = (key?: string) => index.categories.find(item => item.key === key)?.name || ''
@@ -114,34 +131,35 @@ function ScriptLibrary({ index, base, root, csrf, link, navigate, reload }: Prop
     return { item, active, shown }
   }).filter(({ item, shown }) => shown && (!category || shown.category === category) &&
     [shown.name, item.code, shown.description, parameterText(shown.parameters), shown.output, categoryName(shown.category)].join(' ').toLowerCase().includes(words))
-  return <Card icon={Code2} title={'算子清单 · ' + entries.length} actions={<>
+  return <Card icon={composite ? Boxes : Code2} title={'算子清单 · ' + entries.length} actions={<>
     <SearchInput label="查找算子" placeholder="名称、编码或参数" value={search} onChange={event => setSearch(event.target.value)} />
     <Select label="用途类别" value={category} onChange={event => setCategory(event.target.value)}><option value="">全部类别</option>
       {index.categories.filter(item => index.items.some(entry => [entry.draft?.definition.category, ...(entry.versions ?? []).map(version => version.definition.category)].includes(item.key)))
         .map(item => <option key={item.key} value={item.key} title={item.description}>{item.name}</option>)}</Select></>}>
-    {entries.length ? <div className="hub-grid operator-grid">{entries.map(({ item, active, shown }) => <OperatorTile key={item.code} stage="custom" name={shown!.name} method={item.code} category={categoryName(shown!.category)} badges={<>
+    {entries.length ? <div className="hub-grid operator-grid">{entries.map(({ item, active, shown }) => <OperatorTile key={item.code} stage={composite ? 'composite' : 'custom'} name={shown!.name} method={item.code} category={categoryName(shown!.category)} badges={<>
         {active ? <Badge tone="primary">v{active.definition.version}</Badge> : <Badge tone="warning">{item.versions?.length ? '已停用' : '草稿'}</Badge>}
         {active && item.draft?.changed && <Badge tone="warning">有未发布修改</Badge>}</>}
       description={shown!.description ?? ''} parameters={tileArguments(shown!.parameters)} example={usage(item.code, shown!.parameters ?? [])} effect={shown!.output}
-      source={shown!.origin === 'agent' ? 'Agent 创建' : '用户创建'}
+      source={(composite ? (shown!.flow?.length ?? 0) + ' 步 · ' : '') + (shown!.source || (shown!.origin === 'agent' ? 'Agent 创建' : '用户创建'))}
       action={<div className="actions">
-        <Button onClick={() => navigate(root + '/custom-operators?code=' + encodeURIComponent(item.code))}><FlaskConical size={16} aria-hidden="true" />查看与测试</Button>
+        <Button onClick={() => navigate(root + page.path + '?code=' + encodeURIComponent(item.code))}><FlaskConical size={16} aria-hidden="true" />查看与测试</Button>
         {active ? <ConfirmAction compact danger title="停用该算子版本？" description={`「${shown!.name}」v${active.definition.version} 将不能用于新的编排。已发布的链路封存了原定义，不受影响。`} confirmLabel="停用" pendingLabel="正在停用…"
           action={async () => { await admin(base + '/studio/retire', { method: 'POST', csrf, body: { ref: { code: item.code, version: active.definition.version } } }); reload() }}>停用</ConfirmAction>
           : item.draft && !item.versions?.length && <ConfirmAction compact danger title="删除草稿？" description={`「${shown!.name}」还没有发布过，删除后无法恢复。`} confirmLabel="删除草稿" pendingLabel="正在删除…"
             action={async () => { await admin(base + '/studio/script-remove', { method: 'POST', csrf, body: { definition: item.draft!.definition, revision: item.draft!.revision } }); reload() }}>删除</ConfirmAction>}
       </div>} />)}</div>
-      : <Empty kind={search || category ? 'filter' : 'empty'} action={!search && !category ? link(root + '/custom-operators?new=1', '新建算子') : undefined}>
-        {search || category ? '没有匹配的算子。' : '还没有自订算子。内置算子无法表达的处理逻辑，可以写成 Python 脚本或交给 Agent 编写。'}</Empty>}
+      : <Empty kind={search || category ? 'filter' : 'empty'} action={!search && !category ? link(root + page.path + '?new=1', '新建' + page.noun) : undefined}>
+        {search || category ? '没有匹配的算子。' : composite ? '还没有组合算子。把常用的几个算子串在一起，只留一组入参，就能在各分析单元中重复使用。' : '还没有自订算子。内置算子无法表达的处理逻辑，可以写成 Python 脚本或交给 Agent 编写。'}</Empty>}
   </Card>
 }
 
-/** 参数声明表。每行一个参数，脚本中用 params["名称"] 读取。 */
-function ParameterEditor({ value, onChange }: { value: Parameter[]; onChange: (value: Parameter[]) => void }) {
+/** 参数声明表，每行一个参数。组合算子传入 flow，另外列出各入参用在哪些步骤。 */
+function ParameterEditor({ value, flow, onChange }: { value: Parameter[]; flow?: FlowStep[]; onChange: (value: Parameter[]) => void }) {
+  const noun = flow ? '入参' : '参数'
   const patch = (index: number, change: Partial<Parameter>) => onChange(value.map((item, position) => position === index ? { ...item, ...change } : item))
   return <div className="hub-stack">
-    {value.length > 0 && <TableScroll label="参数声明"><table className="script-parameters">
-      <thead><tr><th scope="col">参数名</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">默认值</th><th scope="col">说明</th><th scope="col">操作</th></tr></thead>
+    {value.length > 0 && <TableScroll label={noun + '声明'}><table className="script-parameters">
+      <thead><tr><th scope="col">{noun}名</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">默认值</th><th scope="col">说明</th>{flow && <th scope="col">用在步骤</th>}<th scope="col">操作</th></tr></thead>
       <tbody>{value.map((item, index) => <tr key={index}>
         <td><input className="hub-cell" aria-label={`参数 ${index + 1} 名称`} value={item.name} maxLength={40} onChange={event => patch(index, { name: event.target.value })} /></td>
         <td><select className="hub-cell" aria-label={`参数 ${index + 1} 类型`} value={item.type} onChange={event => patch(index, { type: event.target.value as ParameterType, default: undefined })}>
@@ -150,10 +168,11 @@ function ParameterEditor({ value, onChange }: { value: Parameter[]; onChange: (v
         <td><input className="hub-cell" aria-label={`参数 ${index + 1} 默认值`} value={item.default === undefined || item.default === null ? '' : String(item.default)} placeholder={item.type === 'date' ? 'YYYY-MM-DD' : item.type === 'boolean' ? '是 或 否' : ''}
           onChange={event => patch(index, { default: event.target.value || undefined })} /></td>
         <td><input className="hub-cell" aria-label={`参数 ${index + 1} 说明`} value={item.description ?? ''} maxLength={200} onChange={event => patch(index, { description: event.target.value })} /></td>
+        {flow && <td>{inputUses(flow, item.name).join('、') || <Badge tone="warning">未使用</Badge>}</td>}
         <td><Button className="compact-button" aria-label={`移除参数 ${item.name || index + 1}`} onClick={() => onChange(value.filter((_, position) => position !== index))}><Trash2 size={16} aria-hidden="true" />移除</Button></td>
       </tr>)}</tbody>
     </table></TableScroll>}
-    <div className="actions"><Button disabled={value.length >= 12} onClick={() => onChange([...value, { name: '', type: 'text' }])}><Plus size={16} aria-hidden="true" />添加参数</Button></div>
+    <div className="actions"><Button disabled={value.length >= 12} onClick={() => onChange([...value, { name: '', type: 'text' }])}><Plus size={16} aria-hidden="true" />添加{noun}</Button></div>
   </div>
 }
 
@@ -162,23 +181,25 @@ function TestOutput({ result }: { result: TestResult }) {
   return <div className="hub-stack" role="region" aria-label="测试结果">
     {result.ok ? <Success>测试通过：输入 {result.inputRows} 行，输出 {result.outputRows} 行，用时 {result.millis} 毫秒。</Success>
       : <div className="notice notice-error" role="alert"><div><strong>测试未通过</strong><div>{result.message}</div></div></div>}
-    {result.ok && !result.traced && <Guidance>输出没有保留行号 <code>_row</code>。汇总类算子属于正常情况；逐行处理或筛选时，请原样带上 <code>_row</code>，编排时才能逐行核对。</Guidance>}
+    {result.ok && !result.traced && !result.steps && <Guidance>输出没有保留行号 <code>_row</code>。汇总类算子属于正常情况；逐行处理或筛选时，请原样带上 <code>_row</code>，编排时才能逐行核对。</Guidance>}
     {result.ok && result.changes && <p className="muted">实际效果：{result.changes.added.length ? '新增字段 ' + result.changes.added.join('、') : '没有新增字段'}；{result.changes.removed.length ? '移除字段 ' + result.changes.removed.join('、') : '没有移除字段'}；{result.inputRows} 行变为 {result.outputRows} 行。请确认与「输出结果」的说明一致。</p>}
     {result.ok && !!result.columns?.length && <TableScroll label="测试输出"><table>
       <thead><tr>{result.columns.map(column => <th scope="col" className={numericColumn(column.type)} key={column.name}>{column.name}<small className="subline">{column.type}</small></th>)}</tr></thead>
       <tbody>{result.rows?.map((row, index) => <tr key={index}>{row.map((cell, position) => <td className={numericColumn(result.columns![position]?.type)} key={position}>{cell === null || cell === undefined ? '—' : String(cell)}</td>)}</tr>)}</tbody>
     </table></TableScroll>}
+    {!!result.steps?.length && <StepResults steps={result.steps} />}
     {!!result.agentCard && <details><summary>编排 Agent 会读到的说明</summary><pre className="hub-code">{JSON.stringify(result.agentCard, null, 2)}</pre></details>}
     {result.log && <details open><summary>脚本打印内容</summary><pre className="hub-code">{result.log}</pre></details>}
   </div>
 }
 
-/** 新建与编辑：基本信息、Python 脚本与测试。内容一旦修改，之前的测试凭证立即作废。 */
-function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reload }: Props & { item?: ScriptItem; index: ScriptIndex; reload: () => void }) {
-  const { categories, template, modules } = index
+/** 新建与编辑：基本信息、Python 脚本（组合算子为步骤）与测试。内容一旦修改，之前的测试凭证立即作废。 */
+function ScriptEditor({ item, index, composite, base, root, csrf, navigate, setDirty, reload }: Props & { item?: ScriptItem; index: ScriptIndex; reload: () => void }) {
+  const { categories, template = '', modules = [], operators = [] } = index
+  const page = pageOf(composite)
   const latest = item?.versions?.[0]
   const source = item?.draft?.definition ?? latest?.definition
-  const [definition, setDefinition] = useState<Definition>(() => source ? { ...source, version: undefined } : { code: '', name: '', category: 'calculate', description: '', example: '', parameters: [], script: template })
+  const [definition, setDefinition] = useState<Definition>(() => source ? { ...source, version: undefined } : { code: '', name: '', category: 'calculate', description: '', example: '', parameters: [], ...(composite ? { flow: [] } : { script: template }) })
   const [revision, setRevision] = useState(item?.draft?.revision ?? 0)
   const [rowsText, setRowsText] = useState(() => JSON.stringify(item?.draft?.test?.rows?.length ? item.draft.test.rows : starterRows, null, 2))
   const [params, setParams] = useState<Record<string, string>>(() => Object.fromEntries(Object.entries(item?.draft?.test?.params ?? {}).map(([key, value]) => [key, String(value)])))
@@ -200,6 +221,9 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const parameters = definition.parameters ?? []
+  const flow = definition.flow ?? []
+  // 修改步骤后测试结果作废，但自订算子新增了哪些字段仍可供选择，直到下次测试。
+  const [traces, setTraces] = useState<StepTrace[]>([])
 
   /** 修改定义后撤销测试结果，发布前必须重新测试。 */
   function patch(change: Partial<Definition>) {
@@ -207,6 +231,22 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     setResult(undefined)
     setMessage('')
     setDirty(true)
+  }
+
+  /** 修改入参声明。组合算子改名时，步骤中的引用一并更新。 */
+  function patchParameters(next: Parameter[]) {
+    let renamed = definition.flow
+    if (renamed && next.length === parameters.length) next.forEach((item, index) => {
+      const old = parameters[index].name
+      if (old && item.name && old !== item.name) renamed = renameInput(renamed!, old, item.name)
+    })
+    patch({ parameters: next, ...(renamed ? { flow: renamed } : {}) })
+  }
+  /** 提交给服务端的定义：去掉步骤中没有填写的可选内容。 */
+  const payload = (): Definition => composite ? { ...definition, flow: cleanFlow(flow) } : definition
+  const showResult = (value?: TestResult) => {
+    setResult(value)
+    if (value?.steps) setTraces(value.steps)
   }
 
   /** 读取测试输入。数据不是对象数组时给出明确提示，不发送请求。 */
@@ -224,11 +264,11 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     setMessage('')
     try { await work() } catch (problem) { if (alive.current) { setError(problem); setFailed(name) } } finally { if (alive.current) setBusy('') }
   }
-  const post = <T,>(action: string, extra: object = {}) => admin<T>(base + '/studio/' + action, { method: 'POST', csrf, body: { definition, test: testInput(), revision, history: turns.filter(turn => !turn.undone).map(({ requirement, reply }) => ({ requirement, reply })), ...extra } })
+  const post = <T,>(action: string, extra: object = {}) => admin<T>(base + '/studio/' + action, { method: 'POST', csrf, body: { definition: payload(), test: testInput(), revision, history: turns.filter(turn => !turn.undone).map(({ requirement, reply }) => ({ requirement, reply })), ...extra } })
 
   const test = () => act('test', async () => {
     const value = await post<TestResult>('script-test')
-    if (alive.current) setResult(value)
+    if (alive.current) showResult(value)
   })
   const save = () => act('save', async () => {
     const saved = await post<{ revision: number }>('script-save')
@@ -236,7 +276,7 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     setRevision(saved.revision)
     setDirty(false)
     setMessage('已保存草稿。')
-    if (!item) navigate(root + '/custom-operators?code=' + encodeURIComponent(definition.code), { replace: true, force: true })
+    if (!item) navigate(root + page.path + '?code=' + encodeURIComponent(definition.code), { replace: true, force: true })
     reload()
   })
   const publish = () => act('publish', async () => {
@@ -244,7 +284,7 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     if (!alive.current) return
     setDirty(false)
     reload()
-    navigate(root + '/custom-operators', { force: true })
+    navigate(root + page.path, { force: true })
     return void published
   })
   const snapshot = (): Snapshot => ({ definition, rowsText, rowsOrigin, params })
@@ -272,11 +312,11 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     setActivity([])
     const log: PiActivity[] = []
     const before = snapshot()
-    const untouched = !definition.name && definition.script === template
+    const untouched = !definition.name && (composite ? !flow.length : definition.script === template)
     const own = rowsOrigin === 'user'
     type Reply = { definition?: Definition; test?: TestInput; result?: TestResult; questions?: string[]; summary?: string }
     const reply = await adminPreviewStream<Reply, PiActivity>(base + '/studio/script-design', { method: 'POST', csrf, body: {
-      definition: untouched ? { ...definition, script: '' } : definition, test: rowsOrigin === 'starter' ? { rows: [], params: {} } : testInput(), revision,
+      composite: !!composite, definition: untouched ? { ...definition, script: undefined, flow: undefined } : payload(), test: rowsOrigin === 'starter' ? { rows: [], params: {} } : testInput(), revision,
       history: turns.filter(turn => !turn.undone).map(({ requirement, reply }) => ({ requirement, reply })), requirement: text, keepRows: own,
     } }, event => {
       if (!alive.current) return
@@ -296,7 +336,7 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
     setRowsText(after.rowsText)
     setRowsOrigin(after.rowsOrigin)
     setParams(after.params)
-    setResult(reply.result)
+    showResult(reply.result)
     setTurns(current => [...current, { requirement: text, reply: reply.summary || '已按要求修改。', before, after, passed: !!reply.result?.ok }])
   })
   /** 从已授权的数据集取少量样例行，以字段的业务名称填入测试数据。 */
@@ -314,7 +354,7 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
   const options = Object.entries(datasets.data?.datasets ?? {}).sort((a, b) => a[1].localeCompare(b[1]))
   const started = turns.length > 0 || !!source || !!definition.name
   return <fieldset disabled={!!busy} className="script-workbench hub-fieldset">
-    <div className="script-agent"><Card icon={Sparkles} title="与 Agent 一起编写" help="先说明要处理什么数据、怎么处理、输出什么；写好后可以继续提要求，Agent 每次都在当前内容上修改，包括你手工改过的部分。对话随草稿保存，下次打开可以接着改。Agent 只会看到测试数据的字段名称，不会看到取值。">
+    <div className="script-agent"><Card icon={Sparkles} title={composite ? '与 Agent 一起组合' : '与 Agent 一起编写'} help="先说明要处理什么数据、怎么处理、输出什么；写好后可以继续提要求，Agent 每次都在当前内容上修改，包括你手工改过的部分。对话随草稿保存，下次打开可以接着改。Agent 只会看到测试数据的字段名称，不会看到取值。">
       <div className="hub-stack">
         {turns.length > 0 && <ol className="script-chat" ref={chat} aria-label="修改记录" tabIndex={0}>{turns.flatMap((turn, index) => [
           <li key={index + 'u'} data-role="user" data-undone={turn.undone || undefined}>{turn.requirement}</li>,
@@ -322,24 +362,24 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
             {turn.undone && <small>已撤回，不再影响后续修改</small>}
             {turn.after && !turn.undone && <small>{turn.passed ? '已用测试数据通过' : '测试未通过，可查看测试结果或让 Agent 继续修正'}</small>}
             {turn.before && turn.after && index > 0 && parameterChanges(turn.before.definition.parameters, turn.after.definition.parameters).map(text => <small key={text}>{text}</small>)}
-            {turn.before && turn.after && index > 0 && <ScriptDiff before={turn.before.definition.script ?? ''} after={turn.after.definition.script ?? ''} />}
+            {turn.before && turn.after && index > 0 && <ScriptDiff noun={composite ? '步骤' : '脚本'} before={contentText(turn.before.definition)} after={contentText(turn.after.definition)} />}
             {turn.before && turn.after && <div className="actions">
               {!turn.undone && <Button className="compact-button" onClick={() => restore(turn.before!, index - 1)}><RotateCcw size={14} aria-hidden="true" />撤回这次修改</Button>}
               {(turn.undone || index < turns.length - 1) && <Button className="compact-button" onClick={() => restore(turn.after!, index)}>还原到这一版</Button>}</div>}
           </li>])}</ol>}
-        <TextArea label={started ? '继续提要求' : '算子要求'} rows={4} maxLength={2000} value={requirement} placeholder={started ? '例如：第二档改为包含边界值，并把结果列改名为「等级」' : '例如：按金额从高到低累计占比，前 70% 标为 A、70% 到 90% 标为 B，其余标为 C；两个分界可调整'}
+        <TextArea label={started ? '继续提要求' : '算子要求'} rows={4} maxLength={2000} value={requirement} placeholder={composite ? started ? '例如：只保留净应收大于 0 的客户，前几名默认改为 5' : '例如：按客户汇总应收减优惠后的金额，从高到低取前 10 名；最低金额和前几名可调整' : started ? '例如：第二档改为包含边界值，并把结果列改名为「等级」' : '例如：按金额从高到低累计占比，前 70% 标为 A、70% 到 90% 标为 B，其余标为 C；两个分界可调整'}
           onChange={event => setRequirement(event.target.value)} onKeyDown={event => {
             // Ctrl 或 ⌘ 加回车发送；输入法选词时的回车不发送。
             if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && requirement.trim()) { event.preventDefault(); void design(requirement.trim()) }
           }} />
         <div className="actions"><Button primary={!started} busy={busy === 'design'} disabled={!requirement.trim()} onClick={() => void design(requirement.trim())}><Send size={16} aria-hidden="true" />{started ? '继续修改' : '开始编写'}</Button>
           {result && !result.ok && turns.length > 0 && <Button onClick={() => void design('测试未通过，请修正。错误：' + (result.error?.line ? `第 ${result.error.line} 行 ` : '') + (result.error?.type || '参数错误'))}><Sparkles size={16} aria-hidden="true" />让 Agent 修正错误</Button>}</div>
-        {(busy === 'design' || failed === 'design' && activity.length > 0) && <PiAgentActivity pages={activity} running={busy === 'design'} task="算子编写" />}
+        {(busy === 'design' || failed === 'design' && activity.length > 0) && <PiAgentActivity pages={activity} running={busy === 'design'} task={composite ? '算子组合' : '算子编写'} />}
         {!!error && failed === 'design' && <ErrorNotice error={error} />}
       </div>
     </Card></div>
     <div className="script-main hub-stack">
-    <Card icon={Code2} title="基本信息" help="编排时 Agent 看不到脚本，依据用途类别、功能描述、参数与输出结果决定用不用、怎么用。脚本读取的字段请用「字段」类型的参数声明，在脚本中用 params[&quot;名称&quot;] 读取。链路中的写法按编码与参数自动生成。" status={latest && <Badge>最新 v{latest.definition.version}</Badge>}>
+    <Card icon={composite ? Boxes : Code2} title="基本信息" help={composite ? '编排时 Agent 依据用途类别、功能描述、统一入参与输出结果决定用不用、怎么用，不需要知道里面有几步。使用时只填统一入参，链路中的写法按编码与入参自动生成。' : '编排时 Agent 看不到脚本，依据用途类别、功能描述、参数与输出结果决定用不用、怎么用。脚本读取的字段请用「字段」类型的参数声明，在脚本中用 params["名称"] 读取。链路中的写法按编码与参数自动生成。'} status={latest && <Badge>最新 v{latest.definition.version}</Badge>}>
       <div className="hub-stack">
         <div className="hub-grid studio-inputs">
           <TextInput label="名称" required maxLength={60} value={definition.name} onChange={event => patch({ name: event.target.value })} />
@@ -347,12 +387,13 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
           <Select label="用途类别" value={definition.category} onChange={event => patch({ category: event.target.value })}>{categories.filter(item => item.key !== 'read').map(item => <option key={item.key} value={item.key}>{item.name}</option>)}</Select>
         </div>
         <TextArea label="功能描述" required rows={2} maxLength={1000} placeholder="输入什么、做什么处理、输出什么" value={definition.description ?? ''} onChange={event => patch({ description: event.target.value })} />
-        <section aria-label="参数"><h3 className="script-section">参数</h3><ParameterEditor value={parameters} onChange={value => patch({ parameters: value })} /></section>
+        <section aria-label={composite ? '统一入参' : '参数'}><h3 className="script-section">{composite ? '统一入参' : '参数'}</h3><ParameterEditor value={parameters} flow={composite ? flow : undefined} onChange={patchParameters} /></section>
         <TextArea label="输出结果" required rows={2} maxLength={600} placeholder="行数怎样变化；新增或移除哪些字段，各取值代表什么" value={definition.output ?? ''} onChange={event => patch({ output: event.target.value })} />
         <section aria-label="在算子链中使用"><h3 className="script-section">在算子链中使用</h3><code className="hub-code">{usage(definition.code, parameters)}</code></section>
       </div>
     </Card>
-    <Card icon={Code2} title="Python 脚本" actions={definition.script !== template && <ConfirmAction title="恢复为模板？" description="当前脚本会被模板替换，其他内容不变。" confirmLabel="恢复模板" pendingLabel="正在恢复…" action={async () => patch({ script: template, origin: undefined })}>恢复模板</ConfirmAction>} help="在模板上修改：全文只有一个 run(rows, params) 方法，需要的模块在方法内导入，辅助函数也写在方法内。rows 的键是字段名称，小数为 Decimal，日期为文本，空值为 None；_row 是行号，逐行处理时请原样保留。没有网络与文件访问，单次最多运行 30 秒、50,000 行。">
+    {composite ? <CompositeSteps flow={flow} inputs={parameters} operators={operators} sealed={definition.operators ?? []} traces={result?.steps ?? traces} failed={result?.ok === false ? result.step : undefined} change={next => patch({ flow: next })} />
+    : <Card icon={Code2} title="Python 脚本" actions={definition.script !== template && <ConfirmAction title="恢复为模板？" description="当前脚本会被模板替换，其他内容不变。" confirmLabel="恢复模板" pendingLabel="正在恢复…" action={async () => patch({ script: template, origin: undefined })}>恢复模板</ConfirmAction>} help="在模板上修改：全文只有一个 run(rows, params) 方法，需要的模块在方法内导入，辅助函数也写在方法内。rows 的键是字段名称，小数为 Decimal，日期为文本，空值为 None；_row 是行号，逐行处理时请原样保留。没有网络与文件访问，单次最多运行 30 秒、50,000 行。">
       <TextArea label="脚本" required rows={18} spellCheck={false} className="monospace script-source" value={definition.script ?? ''}
         onKeyDown={event => {
           // Tab 在脚本中输入四个空格；按住 Shift 时保留原有的焦点切换，键盘用户仍可离开。
@@ -364,8 +405,8 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
         }}
         onChange={event => patch({ script: event.target.value })} />
       <p className="muted script-modules">可用模块：Python 标准库{modules.map(item => <span key={item.name}>、<code>{item.imports.join(' / ')}</code> {item.version}</span>)}。其他模块写入 <code>sandbox/requirements.txt</code> 并重新构建脚本执行器后可用。</p>
-    </Card>
-    <Card icon={FlaskConical} title="测试" help="用当前脚本处理测试数据，不影响任何分析单元。发布前须用当前内容测试通过，结果 30 分钟内有效。测试数据随草稿保存，不进入发布的版本。">
+    </Card>}
+    <Card icon={FlaskConical} title="测试" help="用当前内容处理测试数据，不影响任何分析单元。发布前须用当前内容测试通过，结果 30 分钟内有效。测试数据随草稿保存，不进入发布的版本。">
       <div className="hub-stack">
         <div className="hub-line">
           <Select label="从数据集带入样例" value={dataset} onChange={event => setDataset(event.target.value)}><option value="">选择数据集</option>
@@ -387,27 +428,29 @@ function ScriptEditor({ item, index, base, root, csrf, navigate, setDirty, reloa
       </div>
     </Card>
     {!!item?.versions?.length && <Card title="已发布版本"><TableScroll label="算子版本"><table>
-      <thead><tr><th scope="col">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">使用它的链路</th><th scope="col">脚本</th></tr></thead>
+      <thead><tr><th scope="col">版本</th><th scope="col">状态</th><th scope="col">发布时间</th><th scope="col">使用它的地方</th><th scope="col">{composite ? '步骤' : '脚本'}</th></tr></thead>
       <tbody>{item.versions.map(version => <tr key={version.definition.version}><th scope="row">v{version.definition.version}</th>
         <td><Badge tone={version.retired ? 'neutral' : 'success'}>{version.retired ? '已停用' : '可用'}</Badge></td><td>{formatTime(version.published)}</td><td>{version.references?.join('、') || '—'}</td>
-        <td><details><summary>查看脚本</summary><pre className="hub-code">{version.definition.script}</pre></details></td></tr>)}</tbody>
+        <td><details><summary>查看{composite ? '步骤' : '脚本'}</summary><pre className="hub-code">{contentText(version.definition)}</pre></details></td></tr>)}</tbody>
     </table></TableScroll></Card>}
     </div>
   </fieldset>
 }
 
-/** 自订算子：清单与新建、编辑共用一次读取。 */
+/** 自订算子与组合算子：清单与新建、编辑共用一次读取。 */
 export function ScriptOperators(props: Props) {
-  const { base, title, root, query, link, navigate } = props
-  const index = useLoad(signal => admin<ScriptIndex>(base + '/studio/scripts', { signal }), base + '/studio/scripts', { keepDataOnReload: true })
+  const { base, title, root, query, link, navigate, composite } = props
+  const page = pageOf(composite)
+  const endpoint = base + (composite ? '/studio/script-composites' : '/studio/scripts')
+  const index = useLoad(signal => admin<ScriptIndex>(endpoint, { signal }), endpoint, { keepDataOnReload: true })
   const code = query.get('code')
   const editing = !!code || query.has('new')
   const item = index.data?.items.find(entry => entry.code === code)
   const name = item?.draft?.definition.name ?? item?.versions?.[0]?.definition.name
   return <>
-    <PageHead title={editing ? name ?? '新建算子' : title} breadcrumb={editing ? link(root + '/custom-operators', title) : undefined}
-      help="从模板出发，用一个 Python 方法实现算子的处理逻辑，由用户编写或交给 Agent 编写。发布后可在分析单元编排时使用，每个版本的内容固定不变。"
-      actions={!editing && <Button primary onClick={() => navigate(root + '/custom-operators?new=1')}><Plus size={16} aria-hidden="true" />新建算子</Button>} />
+    <PageHead title={editing ? name ?? '新建' + page.noun : title} breadcrumb={editing ? link(root + page.path, title) : undefined}
+      help={composite ? '把几个内置算子或已发布的自订算子按顺序串成一个算子，对外只有一组统一入参。发布后可在分析单元编排时使用；发布时锁定所用算子的版本，之后它们更新或停用都不影响已发布的组合。' : '从模板出发，用一个 Python 方法实现算子的处理逻辑，由用户编写或交给 Agent 编写。发布后可在分析单元编排时使用，每个版本的内容固定不变。'}
+      actions={!editing && <Button primary onClick={() => navigate(root + page.path + '?new=1')}><Plus size={16} aria-hidden="true" />新建{page.noun}</Button>} />
     {index.loading && !index.data && <Loading />}<ErrorNotice error={index.error} retry={index.reload} />
     {index.data && (!editing ? <ScriptLibrary {...props} index={index.data} reload={index.reload} />
       : code && !item ? <Card><Empty>没有找到该算子，可能已被删除。</Empty></Card>

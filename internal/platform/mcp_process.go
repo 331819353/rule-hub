@@ -143,7 +143,10 @@ type processedDataset struct {
 	// InputSource lists the source rows the steps started from: every row
 	// of an authorized input, or the lineage union of a processed input.
 	// Assertions recompute expected values over these rows.
-	InputSource  []int
+	InputSource []int
+	// BeforeLimit 是截取之前已纳入的源行：「取前几名」之后仍可据此核对有没有漏行。
+	// 没有截取，或截取之后又筛选、再次截取时为空。
+	BeforeLimit  []int
 	Replaces     string
 	SupersededBy string
 	// JoinedLineage records, per row, the rows of other source datasets that
@@ -351,6 +354,7 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 	columns := slices.Clone(input.Columns)
 
 	logs := make([]processedStepLog, 0, len(args.Steps))
+	cut := limitTracker{}
 	for i, step := range args.Steps {
 		op := strings.ToLower(strings.TrimSpace(step.Op))
 		log := processedStepLog{
@@ -364,36 +368,14 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 			detail body
 			err    error
 		)
-		// Steps return nil columns on error; keep the step's input columns
+		// A failed step returns no columns; keep the step's input columns
 		// so an error can list the fields that were available.
 		stepColumns := columns
-		switch op {
-		case "filter":
-			rows, detail, err = processFilter(rows, columns, step)
-		case "derive":
-			rows, columns, detail, err = processDerive(rows, columns, step)
-		case "aggregate":
-			rows, columns, detail, err = processAggregate(rows, columns, step)
-		case "sort":
-			rows, detail, err = processSort(rows, columns, step)
-		case "select":
-			rows, columns, detail, err = processSelect(rows, columns, step)
-		case "limit":
-			rows, detail, err = processLimit(rows, step)
-		case "join":
-			rows, columns, detail, err = processJoin(rows, columns, step, resolve, source, joinedNames)
-		case "window":
-			rows, columns, detail, err = processWindow(rows, columns, step)
-		case "compare_period":
-			rows, columns, detail, err = processComparePeriod(rows, columns, step)
-		case "pivot":
-			rows, columns, detail, err = processPivot(rows, columns, step)
-		case "custom":
-			rows, columns, detail, err = processCustom(rows, columns, step)
-		case "sql":
-			err = fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤")
-		default:
-			err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, custom)", step.Op)
+		step.Op = op
+		entering := rows
+		rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
+		if err == nil {
+			cut.observe(op, entering, detail)
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set
@@ -427,6 +409,7 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		Rows:        make([]body, len(rows)),
 		Lineage:     make([][]int, len(rows)),
 		InputSource: inputSource,
+		BeforeLimit: cut.rows(),
 		Replaces:    strings.TrimSpace(args.Replaces),
 	}
 	joined := false
@@ -443,6 +426,81 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		out.JoinedNames = joinedNames
 	}
 	return out, nil
+}
+
+// limitTracker 记录一条链路中唯一一次截取之前的来源行。
+type limitTracker struct {
+	before  []int
+	seen    bool
+	invalid bool
+}
+
+// limitedRowsKey 是组合算子在执行说明中临时带出内部截取情况的键，读取后即删除，不进入记录。
+const limitedRowsKey = "limitTracker"
+
+// observe 在每一步执行后更新记录。entering 是进入这一步的行；组合算子以内部的记录为准。
+func (t *limitTracker) observe(op string, entering []processedRow, detail body) {
+	next := limitTracker{}
+	if inner, ok := detail[limitedRowsKey].(limitTracker); ok {
+		delete(detail, limitedRowsKey)
+		next = inner
+	} else if op == "limit" {
+		next.seen = true
+		for _, row := range entering {
+			next.before = append(next.before, row.src...)
+		}
+	}
+	// 截取之后再筛选、截取或运行脚本，行数的减少不再只由这次截取造成，无法核对。
+	if t.seen && (next.seen || op == "filter" || op == "custom" && !next.seen) {
+		t.invalid = true
+	}
+	if next.seen {
+		t.seen, t.before, t.invalid = true, next.before, t.invalid || next.invalid
+	}
+}
+
+// rows 返回截取前的来源行，无法据此核对时为空。
+func (t *limitTracker) rows() []int {
+	if !t.seen || t.invalid {
+		return nil
+	}
+	return uniqueSortedInts(t.before)
+}
+
+// runProcessStep 执行一个加工步骤，返回新的行、列与说明。分析单元的加工与组合算子共用；
+// resolve 为空时不能使用 join，source 与 joinedNames 只供 join 记录血缘。
+func runProcessStep(rows []processedRow, columns []engine.Column, step mcpProcessStep, resolve mcpProcessResolver, source string, joinedNames map[string]string) ([]processedRow, []engine.Column, body, error) {
+	var detail body
+	var err error
+	switch step.Op {
+	case "filter":
+		rows, detail, err = processFilter(rows, columns, step)
+	case "derive":
+		rows, columns, detail, err = processDerive(rows, columns, step)
+	case "aggregate":
+		rows, columns, detail, err = processAggregate(rows, columns, step)
+	case "sort":
+		rows, detail, err = processSort(rows, columns, step)
+	case "select":
+		rows, columns, detail, err = processSelect(rows, columns, step)
+	case "limit":
+		rows, detail, err = processLimit(rows, step)
+	case "join":
+		rows, columns, detail, err = processJoin(rows, columns, step, resolve, source, joinedNames)
+	case "window":
+		rows, columns, detail, err = processWindow(rows, columns, step)
+	case "compare_period":
+		rows, columns, detail, err = processComparePeriod(rows, columns, step)
+	case "pivot":
+		rows, columns, detail, err = processPivot(rows, columns, step)
+	case "custom":
+		rows, columns, detail, err = processCustom(rows, columns, step)
+	case "sql":
+		err = fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤")
+	default:
+		err = fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, custom)", step.Op)
+	}
+	return rows, columns, detail, err
 }
 
 // compiledCondition is one resolved filter condition: a field comparison,

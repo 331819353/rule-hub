@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"rulehub/internal/engine"
 )
 
-// 对外结论接口的三种输出类型，由请求体 type 选择，不填为结论。数据与图表直接取自各单元经规则加工后的
+// 对外的三种输出，各有独立接口：/conclusions、/data、/charts。数据与图表直接取自各单元经规则加工后的
 // 数据集合，由 Go 确定性生成，不调用模型；结论仍由智能体按设计思路撰写。
 
 const (
@@ -22,7 +22,8 @@ const (
 	resultData       = "data"
 	resultChart      = "chart"
 
-	// resultRowsPerDataset 与 resultRowsTotal 是一次数据输出的行数上限，超出时标记 truncated 并给出总行数。
+	// resultRowsPerDataset 与 resultRowsTotal 是平台内预览一次返回的行数上限，超出时标记 truncated 并给出总行数；
+	// 对外数据接口按页返回完整结果，不受此限制，见 topic_result_pages.go。
 	resultRowsPerDataset = 5000
 	resultRowsTotal      = 20000
 	// chartCategoryLimit 是一张图最多的类目数。
@@ -56,16 +57,29 @@ func (o *topicOutputs) allowed() []string {
 	return out
 }
 
-// resolveResultType 校验请求的输出类型；空值为结论。类型无效返回 400，主题未开放返回 409。
-func (topic topicConfig) resolveResultType(requested string) (string, error) {
-	kind := cmp.Or(requested, resultConclusion)
-	if !slices.Contains(resultTypes, kind) {
-		return "", issue(400, "INVALID_PARAMETERS", "type 仅支持 conclusion（结论）、data（数据）、chart（图表），不填为结论", "/type")
+// outputResultTypes 是对外接口路径末段对应的输出类型：结论、数据、图表各有独立的接口。
+var outputResultTypes = map[serviceOutput]string{outputConclusions: resultConclusion, outputData: resultData, outputCharts: resultChart}
+
+// outputs 返回已发布主题开放的接口路径末段，顺序与 resultTypes 一致；没有执行计划的旧主题只有结论。
+func (topic topicConfig) outputs() []serviceOutput {
+	out := []serviceOutput{outputConclusions}
+	if topic.Compiled == nil {
+		return out
 	}
-	if kind != resultConclusion && (topic.Compiled == nil || !slices.Contains(topic.Outputs.allowed(), kind)) {
-		return "", issue(409, "OUTPUT_TYPE_UNAVAILABLE", "该主题的当前版本未开放「"+resultTypeNames[kind]+"」输出，请在「对外输出」中开启后重新发布", "/type")
+	for _, output := range []serviceOutput{outputData, outputCharts} {
+		if slices.Contains(topic.Outputs.allowed(), outputResultTypes[output]) {
+			out = append(out, output)
+		}
 	}
-	return kind, nil
+	return out
+}
+
+// requireOutput 确认该发行版开放了所调用的接口，未开放返回 409。
+func (topic topicConfig) requireOutput(output serviceOutput) error {
+	if !slices.Contains(topic.outputs(), output) {
+		return issue(409, "OUTPUT_TYPE_UNAVAILABLE", "该发行版未开放「"+resultTypeNames[outputResultTypes[output]]+"」接口，请在发行管理中发布包含该类型的发行版", "")
+	}
+	return nil
 }
 
 type resultColumn struct {
@@ -74,15 +88,21 @@ type resultColumn struct {
 	Type  string `json:"type"`
 }
 
-// resultDataset 是一个加工后的数据集合。Rows 以 field 为键，Total 为完整行数。
+// resultDataset 是一个加工后的数据集合。Rows 以 field 为键，Total 为完整行数；ResultID 在同一发行版内固定，
+// 翻页时用它指定数据集合。Intermediate 表示它还被后续步骤使用，不是最终输出。
 type resultDataset struct {
+	ResultID     string         `json:"resultId"`
 	SectionCode  string         `json:"sectionCode"`
 	SectionTitle string         `json:"sectionTitle"`
 	Name         string         `json:"name"`
 	Columns      []resultColumn `json:"columns"`
 	Rows         []body         `json:"rows"`
 	Total        int            `json:"total"`
-	Truncated    bool           `json:"truncated"`
+	Page         int            `json:"page,omitempty"`
+	PageSize     int            `json:"pageSize,omitempty"`
+	TotalPages   int            `json:"totalPages,omitempty"`
+	Intermediate bool           `json:"intermediate,omitempty"`
+	Truncated    bool           `json:"truncated,omitempty"`
 }
 
 type resultSeries struct {
@@ -105,11 +125,11 @@ type resultChartSpec struct {
 	Truncated    bool           `json:"truncated,omitempty"`
 }
 
-// typedResult 生成数据或图表输出；结果随执行记录保存，取回时原样返回。
+// typedResult 生成平台内预览的数据或图表，数据只带预览上限内的行。
 func typedResult(kind, title string, units []topicUnitConclusion) body {
 	out := body{"type": kind, "title": title}
 	if kind == resultData {
-		out["datasets"] = resultDatasets(units)
+		out["datasets"] = resultDatasets(units, resultRowsPerDataset, resultRowsTotal)
 		return out
 	}
 	charts, notes := resultCharts(units)
@@ -121,19 +141,18 @@ func typedResult(kind, title string, units []topicUnitConclusion) body {
 }
 
 // resultDatasets 列出各单元加工后的全部数据集合，行数受单个与合计上限约束。
-func resultDatasets(units []topicUnitConclusion) []resultDataset {
+func resultDatasets(units []topicUnitConclusion, perDataset, remaining int) []resultDataset {
 	out := []resultDataset{}
-	remaining := resultRowsTotal
 	for _, unit := range units {
 		if unit.material == nil {
 			continue
 		}
-		for _, in := range unit.material.inputs {
-			ds := resultDataset{SectionCode: unit.SectionCode, SectionTitle: unit.Unit, Name: in.Name, Total: max(in.total, len(in.Rows)), Rows: []body{}, Columns: []resultColumn{}}
+		for i, in := range unit.material.inputs {
+			ds := resultDataset{ResultID: fmt.Sprintf("%s.%d", unit.SectionCode, i+1), Intermediate: in.intermediate, SectionCode: unit.SectionCode, SectionTitle: unit.Unit, Name: in.Name, Total: max(in.total, len(in.Rows)), Rows: []body{}, Columns: []resultColumn{}}
 			for _, c := range in.Columns {
 				ds.Columns = append(ds.Columns, resultColumn{Field: c.Field, Name: cmp.Or(c.Label, c.Field), Type: c.Type})
 			}
-			for _, row := range in.Rows[:min(len(in.Rows), resultRowsPerDataset, remaining)] {
+			for _, row := range in.Rows[:min(len(in.Rows), perDataset, remaining)] {
 				item := body{}
 				for _, c := range in.Columns {
 					item[c.Field] = transportScalar(row[c.Field])
@@ -146,6 +165,17 @@ func resultDatasets(units []topicUnitConclusion) []resultDataset {
 		}
 	}
 	return out
+}
+
+// completeDatasets 列出各单元加工后的完整数据集合供对外分页；任何一个不完整都报错，不把部分行当作全部交付。
+func completeDatasets(units []topicUnitConclusion) ([]resultDataset, error) {
+	out := resultDatasets(units, math.MaxInt, math.MaxInt)
+	for _, ds := range out {
+		if ds.Truncated {
+			return nil, blockedPlan("「" + ds.SectionTitle + " · " + ds.Name + "」的数据不完整，无法分页交付")
+		}
+	}
+	return out, nil
 }
 
 var (
@@ -553,72 +583,37 @@ func metricCharts(in conclusionDatasetInput) []resultChartSpec {
 	return out
 }
 
-// finishTyped 以一个 message 事件推送数据或图表的 JSON，连接关闭即结束。
-func (st *conclusionSSEStream) finishTyped(result body) error {
-	st.stopHeartbeat()
-	err := st.sendEvent("message", body{"type": result["type"], "data": result})
-	st.mu.Lock()
-	st.closed = true
-	st.mu.Unlock()
-	return err
-}
-
-// storedTypedResult 读取执行记录中的数据或图表结果；结论记录返回假。
-func storedTypedResult(raw json.RawMessage) (body, bool) {
-	var result body
-	if json.Unmarshal(raw, &result) != nil {
-		return nil, false
-	}
-	kind, _ := result["type"].(string)
-	return result, kind == resultData || kind == resultChart
-}
-
-// replayTyped 按取回请求的格式返回保存的数据或图表。
-func (rq *request) replayTyped(result body) (body, error) {
-	if acceptsSSE(rq.r) {
-		sse := newConclusionSSEStream(rq.w)
-		sse.start(30 * time.Second)
-		rq.sseStarted = true
-		return body{}, sse.finishTyped(result)
-	}
-	rq.rawResponse = true
-	return result, nil
-}
-
-// typedResultSchemas 是数据与图表结果的 OpenAPI 结构，只列出主题开放的类型。
-func typedResultSchemas(types []string) []body {
+// typedResultSchema 是数据或图表接口响应的 OpenAPI 结构。
+func typedResultSchema(output serviceOutput) body {
 	str, num := body{"type": "string"}, body{"type": "integer"}
-	head := func(kind string) body {
-		return body{"type": body{"type": "string", "const": kind}, "title": str}
-	}
-	var out []body
-	if slices.Contains(types, resultData) {
-		fields := head(resultData)
+	fields := body{"requestId": str, "executionId": str, "expiresAt": body{"type": "string", "format": "date-time"}, "serviceVersion": num, "topicVersion": num, "title": str}
+	if output == outputData {
 		fields["datasets"] = schemaArray(schemaObject(body{
-			"sectionCode": str, "sectionTitle": str, "name": str, "total": num, "truncated": body{"type": "boolean"},
-			"columns": schemaArray(schemaObject(body{"field": str, "name": str, "type": str}, "field", "name", "type")),
-			"rows":    schemaArray(body{"type": "object", "description": "以 columns[].field 为键的一行数据"}),
-		}, "sectionCode", "name", "columns", "rows", "total", "truncated"))
-		out = append(out, schemaObject(fields, "type", "title", "datasets"))
+			"resultId": body{"type": "string", "description": "数据集合编号，翻页时传入"}, "sectionCode": str, "sectionTitle": str, "name": str,
+			"total": body{"type": "integer", "description": "完整行数"}, "page": num, "pageSize": num, "totalPages": num,
+			"intermediate": body{"type": "boolean", "description": "为真表示它是中间结果，后续步骤还会使用"},
+			"columns":      schemaArray(schemaObject(body{"field": str, "name": str, "type": str}, "field", "name", "type")),
+			"rows":         schemaArray(body{"type": "object", "description": "以 columns[].field 为键的一行数据"}),
+		}, "resultId", "sectionCode", "name", "columns", "rows", "total", "page", "pageSize", "totalPages"))
+		return schemaObject(fields, "requestId", "executionId", "expiresAt", "title", "datasets")
 	}
-	if slices.Contains(types, resultChart) {
-		fields := head(resultChart)
-		fields["notes"] = schemaArray(str)
-		fields["charts"] = schemaArray(schemaObject(body{
-			"sectionCode": str, "sectionTitle": str, "dataset": str, "title": str, "categoryName": str,
-			"kind": body{"type": "string", "enum": []string{"bar", "line"}}, "categories": schemaArray(str), "truncated": body{"type": "boolean"},
-			"series": schemaArray(schemaObject(body{"name": str, "unit": str, "data": schemaArray(body{"type": []string{"number", "null"}})}, "name", "data")),
-		}, "sectionCode", "dataset", "title", "kind", "categoryName", "categories", "series"))
-		out = append(out, schemaObject(fields, "type", "title", "charts"))
-	}
-	return out
+	fields["notes"] = schemaArray(str)
+	fields["charts"] = schemaArray(schemaObject(body{
+		"sectionCode": str, "sectionTitle": str, "dataset": str, "title": str, "categoryName": str,
+		"kind": body{"type": "string", "enum": []string{"bar", "line"}}, "categories": schemaArray(str), "truncated": body{"type": "boolean"},
+		"series": schemaArray(schemaObject(body{"name": str, "unit": str, "data": schemaArray(body{"type": []string{"number", "null"}})}, "name", "data")),
+	}, "sectionCode", "dataset", "title", "kind", "categoryName", "categories", "series"))
+	return schemaObject(fields, "requestId", "executionId", "expiresAt", "title", "charts")
 }
 
 // executionResultSchema 是执行结果接口的 JSON 结构：只开放结论时保持原有结构，否则为各类型之一。
-func executionResultSchema(types []string) body {
-	typed := typedResultSchemas(types)
-	if len(typed) == 0 {
+func executionResultSchema(outputs []serviceOutput) body {
+	if len(outputs) == 1 {
 		return conclusionPayloadSchema()
 	}
-	return body{"oneOf": append([]body{conclusionPayloadSchema()}, typed...)}
+	options := []body{conclusionPayloadSchema()}
+	for _, output := range outputs[1:] {
+		options = append(options, typedResultSchema(output))
+	}
+	return body{"oneOf": options}
 }

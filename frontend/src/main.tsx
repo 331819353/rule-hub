@@ -295,7 +295,7 @@ function App() {
     if (currentKey === 'datasets') return <DatasetCatalog {...center} key={href}/>
     if (currentKey === 'chains') return <ChainCatalog {...center} title={page!.label} key={currentKey}/>
     if (currentKey === 'runs') return <ExecutionRecords {...center} title={page!.label} key={currentKey}/>
-    if (currentKey === 'custom-operators') return <ScriptOperators {...center} title={page!.label} key={currentKey}/>
+    if (currentKey === 'custom-operators' || currentKey === 'compositions') return <ScriptOperators {...center} title={page!.label} composite={currentKey === 'compositions'} key={currentKey}/>
     if (page?.area === '算子中心') return <Studio {...center} page={currentKey} title={page.label} key={studioVisit}/>
     if (currentKey === 'service-versions') return <ReleaseCenter {...center} key={currentKey}/>
     // 数据源管理与数据集目录各自独立，经侧栏进入，页内不再放互相跳转的标签页。

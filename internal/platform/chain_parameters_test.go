@@ -68,23 +68,25 @@ func TestOperatorParameterChain(t *testing.T) {
 // TestOperatorParameterMethods 具名形参在发布后支持不同实参名称，且调用不改变版本或原始链。
 func TestOperatorParameterMethods(t *testing.T) {
 	d := parameterDictionary()
-	spec := studioSpec{Code: "sales_warning", Name: "销售提示", Chain: `datasource("sales").sum("amount")`, Suffix: `.rank("desc").limit(param("take")).threshold("gt",param("threshold"),"达标")`}
+	const chain = `datasource("sales").sum("amount")`
 	d.types = map[string]map[string]string{"sales": {}}
 	for _, f := range d.Fields["sales"] {
 		d.types["sales"][f.ID] = f.Type
 	}
-	draft, _, op, e := d.studioCompile(spec)
+	// 历史上以数值步骤封装的算子，仍须能随已发布的规则执行。
+	design := chainDictionary{formal: true, Library: operatorCatalog(nil).cards(true)}
+	calls, e := design.read(`.rank("desc").limit(param("take")).threshold("gt",param("threshold"),"达标")`, true)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, _, e := bindMeasures([]engine.Measure{draft}, map[string]any{"threshold": "99", "take": 2}); e != nil {
+	steps, e := design.resultSteps(calls)
+	if e != nil {
 		t.Fatal(e)
 	}
-	op.Version = 1
-	d.catalog = append(d.catalog, *op)
+	d.catalog = append(d.catalog, engine.CustomOperator{Code: "sales_warning", Name: "销售提示", Version: 1, Steps: steps})
 	d.Library = d.catalog.cards(false)
 	call := `.use("sales_warning",1,{threshold:param("min"),"take":param("limit",3)})`
-	m, e := d.compileChain(spec.Chain+call, engine.Measure{})
+	m, e := d.compileChain(chain+call, engine.Measure{})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -100,7 +102,7 @@ func TestOperatorParameterMethods(t *testing.T) {
 				t.Fatal(err)
 			}
 			steps := resolved[0].Steps[0].Custom.Steps
-			if steps[1].N != i || steps[2].Value != "88.3" || op.Steps[2].Param == nil {
+			if steps[1].N != i || steps[2].Value != "88.3" || steps[2].Param != nil || d.catalog[len(d.catalog)-1].Steps[2].Param == nil {
 				t.Fatal("cross request contamination")
 			}
 		})

@@ -115,6 +115,7 @@ OTHER_SKILLS = {
     "rule-polish": ("get_polish_context", "get_polish_context", "submit_polished_rules"),
     "rule-review": ("get_review_request", "get_review_request", "submit_review"),
     "operator-authoring": ("get_operator_request", "test_operator", "submit_operator"),
+    "operator-composition": ("get_composition_request", "test_composition", "submit_composition"),
 }
 
 
@@ -142,6 +143,8 @@ async def other_skills() -> None:
             assert "一次性提交全部编号的裁定" in system, system
         elif skill == "operator-authoring":
             assert "写出完整内容后用 test_operator 测试" in system, system
+        elif skill == "operator-composition":
+            assert "写出完整内容后用 test_composition 测试" in system, system
         elif skill == "rule-review":
             assert "只依据规则文字与字段字典" in system, system
         elif skill == "rule-polish":

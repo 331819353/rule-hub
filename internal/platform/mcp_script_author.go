@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,9 @@ const (
 	scriptAuthorAttemptBudget = 200 * time.Second
 	// scriptAuthorTests 是一次编写中可以运行测试的次数，防止反复试错。
 	scriptAuthorTests = 12
+	// mcpComposeDomain / mcpComposePath 是算子组合技能的会话域与入口，与编写技能共用同一套处理。
+	mcpComposePath   = "/internal/v1/mcp/operator-composition"
+	mcpComposeDomain = "operator-composition"
 )
 
 // scriptAuthorOutcome 是一次编写的结果：写好的定义与测试，或需要用户回答的问题。
@@ -41,6 +45,13 @@ type scriptAuthorHandler struct {
 	// rows 非空时为用户提供的测试数据，代替技能给出的数据。
 	rows []body
 	test func(engine.CustomOperator, scriptTest) (body, error)
+	// verify 非空时在测试通过后执行额外检查（编排中自动开发的算子须通用），未通过的提交不交付。
+	verify func(engine.CustomOperator) (string, error)
+	// budget 是单次运行的时长，零值为 scriptAuthorAttemptBudget。
+	budget time.Duration
+	// composite 表示编写的是组合算子：提交步骤而不是脚本。normalize 整理并校验定义。
+	composite bool
+	normalize func(engine.CustomOperator) (engine.CustomOperator, error)
 
 	mu      sync.Mutex
 	tests   int
@@ -64,8 +75,8 @@ func (h *scriptAuthorHandler) accepted() *scriptAuthorOutcome {
 	return h.outcome
 }
 
-// operatorSchema 是算子定义的参数结构，测试与提交共用。
-func operatorSchema(extra body, required ...string) body {
+// operatorSchema 是算子定义的参数结构，测试与提交共用；组合算子以 flow 代替 script。
+func operatorSchema(composite bool, extra body, required ...string) body {
 	text := func(description string) body { return body{"type": "string", "description": description} }
 	categories := make([]string, 0, len(operatorCategories))
 	for _, c := range operatorCategories {
@@ -90,6 +101,23 @@ func operatorSchema(extra body, required ...string) body {
 			"params": body{"type": "object", "description": "只填与默认值不同的参数取值"},
 		}},
 	}
+	if composite {
+		delete(properties, "script")
+		steps := processStepSchema()
+		fields := steps["properties"].(body)
+		for _, key := range []string{"ruleRef", "with", "on", "how"} {
+			delete(fields, key)
+		}
+		fields["op"] = body{"type": "string", "enum": compositeOps}
+		fields["prefix"] = body{"type": "string", "description": "pivot：新列名前缀"}
+		fields["count"] = body{"type": []string{"integer", "string"}, "description": "limit：保留前 N 行，可写 {input:名称}"}
+		fields["operator"] = body{"type": "string", "description": "custom：自订算子编码，取自 operators"}
+		fields["args"] = body{"type": "object", "description": "custom：按该算子声明的参数名传值，可写 {input:名称}"}
+		properties["flow"] = body{"type": "array", "minItems": compositeMinSteps, "maxItems": compositeMaxSteps, "items": steps,
+			"description": "按顺序执行的步骤。统一入参写作 {input:名称}，可用于字段、比较值、数字、算子参数与表达式；前面步骤新增的字段直接写名称；输入数据的字段必须经字段类型的入参传入"}
+		properties["parameters"].(body)["items"].(body)["properties"].(body)["name"] = text("中文业务名称，步骤中用 {input:名称} 引用")
+		properties["parameters"].(body)["items"].(body)["properties"].(body)["type"] = body{"type": "string", "enum": []string{"field", "text", "number", "boolean", "date"}, "description": "field 为输入数据中的字段；阈值、数量用 number；新增字段的名称用 text"}
+	}
 	for key, value := range extra {
 		properties[key] = value
 	}
@@ -98,6 +126,9 @@ func operatorSchema(extra body, required ...string) body {
 
 // tools 列出算子编写域的工具。
 func (h *scriptAuthorHandler) tools() []mcpToolDefinition {
+	if h.composite {
+		return compositionTools()
+	}
 	fields := []string{"name", "code", "category", "description", "parameters", "output", "script"}
 	return []mcpToolDefinition{
 		{
@@ -111,14 +142,42 @@ func (h *scriptAuthorHandler) tools() []mcpToolDefinition {
 			Name: "test_operator",
 			Description: "在隔离环境中用测试数据运行当前内容，返回是否通过、报错与行号、打印内容、输出字段与行，以及实际新增和移除的字段。" +
 				"不会保存。每次都要提交完整定义。用户提供测试数据时只返回字段、行数与报错类型，不返回数据取值。",
-			InputSchema: operatorSchema(nil, fields...),
+			InputSchema: operatorSchema(false, nil, fields...),
 		},
 		{
 			Name: "submit_operator",
 			Description: "提交完成的算子。平台会重新校验并测试，未通过时按反馈修正后重新提交完整内容。" +
 				"缺少必要口径、无法合理假定时，只提交 questions（一至两个具体问题），由用户回答后再继续。",
-			InputSchema: operatorSchema(body{
+			InputSchema: operatorSchema(false, body{
 				"summary":   body{"type": "string", "description": "用一两句话告诉用户写了什么；继续修改时只说明改了哪里、结果有什么不同"},
+				"questions": body{"type": "array", "items": body{"type": "string"}, "description": "需要用户回答的问题；填写时省略其他内容"},
+			}),
+		},
+	}
+}
+
+// compositionTools 列出算子组合域的工具。
+func compositionTools() []mcpToolDefinition {
+	return []mcpToolDefinition{
+		{
+			Name: "get_composition_request",
+			Description: "读取本次任务：requirement（本轮要求）、operators（可以使用的已发布自订算子，step 是可直接照用的步骤）、categories（用途类别）、" +
+				"fields（测试数据的字段名称与类型）、keepRows（测试数据是否由用户提供）、existingOperators（已有的算子，避免重名）。" +
+				"继续修改时另含 current（当前完整内容，可能有用户手工改动）与 history（之前各轮的要求与答复）。",
+			InputSchema: body{"type": "object", "properties": body{}, "additionalProperties": false},
+		},
+		{
+			Name: "test_composition",
+			Description: "用测试数据逐步运行当前内容，返回是否通过、出错的步骤，以及每一步的行数、字段与样例。不会保存。每次都要提交完整定义。" +
+				"用户提供测试数据时只返回字段与行数，不返回数据取值。",
+			InputSchema: operatorSchema(true, nil, "name", "code", "category", "description", "parameters", "output", "flow"),
+		},
+		{
+			Name: "submit_composition",
+			Description: "提交完成的组合算子。平台会重新校验并测试，未通过时按反馈修正后重新提交完整内容。" +
+				"缺少必要口径、无法合理假定时，只提交 questions（一至两个具体问题），由用户回答后再继续。",
+			InputSchema: operatorSchema(true, body{
+				"summary":   body{"type": "string", "description": "用一两句话告诉用户组合了什么；继续修改时只说明改了哪里、结果有什么不同"},
 				"questions": body{"type": "array", "items": body{"type": "string"}, "description": "需要用户回答的问题；填写时省略其他内容"},
 			}),
 		},
@@ -128,16 +187,16 @@ func (h *scriptAuthorHandler) tools() []mcpToolDefinition {
 // call 分派一次工具调用。
 func (h *scriptAuthorHandler) call(_ context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
 	switch name {
-	case "get_operator_request":
+	case "get_operator_request", "get_composition_request":
 		return mcpToolOK(h.request)
-	case "test_operator", "submit_operator":
+	case "test_operator", "submit_operator", "test_composition", "submit_composition":
 		var input scriptSubmission
 		decoder := json.NewDecoder(strings.NewReader(string(rawArgs)))
 		decoder.UseNumber()
 		if err := decoder.Decode(&input); err != nil {
 			return mcpToolError(body{"accepted": false, "feedback": "参数格式错误：" + err.Error()})
 		}
-		if name == "test_operator" {
+		if strings.HasPrefix(name, "test_") {
 			return h.runTest(input)
 		}
 		return h.submit(input)
@@ -152,7 +211,10 @@ func (h *scriptAuthorHandler) check(input scriptSubmission) (d engine.CustomOper
 	if h.code != "" {
 		definition.Code = h.code
 	}
-	d, err = normalizeScript(definition)
+	if h.composite && len(definition.Flow) == 0 {
+		return d, test, nil, "请提交 flow：2 至 8 个步骤", nil
+	}
+	d, err = h.normalize(definition)
 	if err != nil {
 		p := asProblem(err)
 		return d, test, nil, strings.TrimSpace(p.Message + " " + p.Field), nil
@@ -169,6 +231,15 @@ func (h *scriptAuthorHandler) check(input scriptSubmission) (d engine.CustomOper
 	}
 	if ok, _ := result["ok"].(bool); !ok {
 		problem, _ = result["message"].(string)
+		if strings.HasPrefix(problem, "缺少参数") {
+			problem += "：没有默认值的参数须在 test.params 中给出取值，字段参数填测试数据中的字段名称，例如 {\"数值字段\":\"金额\"}"
+		}
+		if h.composite && len(h.rows) > 0 {
+			// 自订算子的报错可能带有用户数据的取值，只说明是哪一步失败。
+			if at := strings.Index(problem, "执行失败"); at >= 0 {
+				problem = problem[:at+len("执行失败")]
+			}
+		}
 		if failure, isFailure := result["error"].(*scriptFailure); isFailure && len(h.rows) > 0 && failure.Type != "" {
 			// 报错可能带有用户数据的取值，只告诉技能类型与行号。
 			problem = fmt.Sprintf("用用户的数据测试时，脚本第 %d 行出现 %s", failure.Line, failure.Type)
@@ -199,6 +270,17 @@ func (h *scriptAuthorHandler) runTest(input scriptSubmission) mcpToolResult {
 	}
 	out := body{"passed": true, "inputRows": result["inputRows"], "outputRows": result["outputRows"], "columns": result["columns"], "changes": result["changes"],
 		"keepsRowNumber": result["traced"], "usage": d.Example}
+	if steps, ok := result["steps"].([]body); ok {
+		shown := make([]body, 0, len(steps))
+		for _, step := range steps {
+			item := body{"index": step["index"], "name": step["name"], "inputRows": step["inputRows"], "outputRows": step["outputRows"], "changes": step["changes"]}
+			if len(h.rows) == 0 {
+				item["rows"] = step["rows"]
+			}
+			shown = append(shown, item)
+		}
+		out["steps"] = shown
+	}
 	if len(h.rows) == 0 {
 		out["rows"], out["log"] = result["rows"], result["log"]
 	}
@@ -219,14 +301,19 @@ func (h *scriptAuthorHandler) submit(input scriptSubmission) mcpToolResult {
 			questions = append(questions, q)
 		}
 	}
-	if len(questions) > 0 && strings.TrimSpace(input.Script) == "" {
+	if len(questions) > 0 && strings.TrimSpace(input.Script) == "" && len(input.Flow) == 0 {
 		return deliver(scriptAuthorOutcome{Questions: questions})
 	}
 	d, test, result, problem, err := h.check(input)
 	if err != nil {
 		return mcpToolError(body{"accepted": false, "feedback": asProblem(err).Message})
 	}
-	if problem != "" && !(input.Final && result != nil) {
+	if problem == "" && h.verify != nil {
+		if problem, err = h.verify(d); err != nil {
+			return mcpToolError(body{"accepted": false, "feedback": asProblem(err).Message})
+		}
+	}
+	if problem != "" && (h.verify != nil || !input.Final || result == nil) {
 		return mcpToolError(body{"accepted": false, "feedback": problem + "。请修正后重新提交完整内容。"})
 	}
 	return deliver(scriptAuthorOutcome{Definition: d, Test: test, Result: result, Summary: truncateRunes(strings.TrimSpace(input.Summary), 1000)})
@@ -238,22 +325,27 @@ func (s *Server) runScriptAuthor(ctx context.Context, meta mcpSessionMeta, title
 	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用算子编写智能体", "")
 	}
-	token, cleanup := s.mcp.register(mcpScriptAuthorDomain, meta, handler, 2*scriptAuthorAttemptBudget+time.Minute)
+	domain := mcpScriptAuthorDomain
+	if handler.composite {
+		domain = mcpComposeDomain
+	}
+	budget := cmp.Or(handler.budget, scriptAuthorAttemptBudget)
+	token, cleanup := s.mcp.register(domain, meta, handler, 2*scriptAuthorAttemptBudget+time.Minute)
 	defer cleanup()
 	ctx = withoutConclusionRelay(ctx)
-	ctx = context.WithValue(ctx, piBudgetKey{}, scriptAuthorAttemptBudget)
+	ctx = context.WithValue(ctx, piBudgetKey{}, budget)
 	ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, time.Duration(0))
 	started := time.Now()
 	var returned json.RawMessage
 	err := agent.runSkillWithActivity(ctx, unifiedAgentRequest{
-		Skill: mcpScriptAuthorDomain, MCPURL: s.mcpEndpointURL(mcpScriptAuthorDomain), ExecutionToken: token, Task: &unifiedAgentTask{Title: title, Mode: meta.Mode},
+		Skill: domain, MCPURL: s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: title, Mode: meta.Mode},
 	}, &returned, activity, func() error {
 		if handler.accepted() == nil {
 			return invalidPiOutput()
 		}
 		return nil
 	})
-	slog.InfoContext(ctx, "operator authoring finished", "tests", handler.tests, "duration_ms", time.Since(started).Milliseconds(), "error", err)
+	slog.InfoContext(ctx, "operator authoring finished", "skill", domain, "tests", handler.tests, "duration_ms", time.Since(started).Milliseconds(), "error", err)
 	if outcome := handler.accepted(); outcome != nil {
 		return outcome, nil
 	}

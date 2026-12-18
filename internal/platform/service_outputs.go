@@ -5,10 +5,12 @@ import "slices"
 type serviceOutput string
 
 const (
-	// Legacy constants kept only for backwards-compatible JSONB decoding.
+	// outputRules 只用于解析历史 JSONB 数据。
 	outputRules       serviceOutput = "rules"
 	outputConclusions serviceOutput = "conclusions"
 	outputData        serviceOutput = "data"
+	// outputCharts 与 outputData 是结论服务开放的独立接口，授权随结论服务的发行版。
+	outputCharts serviceOutput = "charts"
 )
 
 func availableOutputs(serviceType string) []serviceOutput {

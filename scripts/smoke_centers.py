@@ -126,7 +126,7 @@ def check_relations(action, catalog, source):
     print("PASS all", len(methods), "new methods from the deployed operator catalog")
 
 
-def run(with_rules=False, with_agent=False, with_relations=False):
+def run(with_rules=False, with_relations=False):
     """只读取已登记的 MySQL 关系，使用业务字段名解析其当前字段标识。"""
     client, base, pilot = local_pilot()
     datasets, studio = base + "/datasets", base + "/studio"
@@ -280,20 +280,19 @@ def run(with_rules=False, with_agent=False, with_relations=False):
                   '.derive("share","actualAmt / r_total").sum("share")')
         check(dict(flow, chain=joined, expected="2.00"))
         print("PASS multi-column publication, aggregate, having, window, read-back, join and exact arithmetic")
-        suffix = '.compute("value * 2").rank("desc").limit(1)'
-        op = dict(flow, name="验收翻倍榜首", code=prefix+"_op", expected="380.00", suffix=suffix)
-        if with_agent:
-            designed = action("design", op, designOperator=True, instruction="将 value 乘以 2，按降序排名，只保留首项。")
-            op["suffix"] = designed["chain"]
-        registered = action("publish", op, proof=check(op))
-        ref = dict(code=op["code"], version=1)
-        stack.callback(action, "remove", op, revision=registered["revision"])
-        stack.callback(client.admin, "POST", studio+"/retire", dict(ref=ref))
-        reuse = dict(flow, chain=chain+registered["output"], expected="380.00")
-        check(reuse)
+        # 组合算子：两个内置步骤串成一个算子，只填统一入参；测试、发布、出现在清单中，再停用。
+        composite = dict(code=prefix+"_take", name="验收前几名", category="order", description="按指定字段从高到低取前几行", output="行数减少到前几名，字段不变",
+                         parameters=[dict(name="依据", type="field"), dict(name="前几名", type="number", default=1)],
+                         flow=[dict(op="sort", orderBy=[dict(field="{input:依据}", direction="desc")]), dict(op="limit", count="{input:前几名}")])
+        sample_rows = dict(rows=[dict(工厂="甲", 金额=1), dict(工厂="乙", 金额=3), dict(工厂="丙", 金额=2)], params={"依据": "金额"})
+        tested = client.admin("POST", studio+"/script-test", dict(definition=composite, test=sample_rows))
+        require(tested["ok"] and tested["outputRows"] == 1 and len(tested["steps"]) == 2, "composite steps")
+        published = client.admin("POST", studio+"/script-publish", dict(definition=composite, test=sample_rows, revision=0, proof=tested["proof"]))
+        stack.callback(client.admin, "POST", studio+"/script-remove", dict(definition=composite, revision=published["revision"]))
+        stack.callback(client.admin, "POST", studio+"/retire", dict(ref=dict(code=composite["code"], version=published["version"])))
+        require(any(o["code"] == composite["code"] for o in client.admin("GET", studio+"/script-composites")["items"]), "visible composite operator")
         idx = client.admin("GET", studio)
-        require(any(o["application"] == registered["output"] for o in idx["operators"]), "visible registered operator")
-        print("PASS registered version, composition and reuse")
+        print("PASS composite operator test, publication and listing")
         limit_code = prefix + "_limit"
         number = client.admin("POST", param_path, dict(name="本机验收前几名", code=limit_code, type="integer", default=2), status=201)
         stack.callback(client.admin, "DELETE", param_path+"/"+number["parameterId"])
@@ -325,14 +324,7 @@ def run(with_rules=False, with_agent=False, with_relations=False):
         require(action("test", downstream, params=values)["rows"][0]["value"] == "190.00"
                 and action("test", downstream)["rows"][0]["value"] == "370.00", "nested flow parameters")
         client.admin("PUT", limit_path, dict(name=number["name"], default=None))
-        custom = dict(flow, code=prefix+"_take", name="验收动态项数", suffix='.sort("desc").limit(param("take"))')
-        test = action("test", custom, params={"take": 1})
-        registered = action("publish", custom, params={"take": 1}, proof=test["run"]["id"])
-        stack.callback(action, "remove", custom, revision=registered["revision"])
-        stack.callback(client.admin, "POST", studio+"/retire", dict(ref=dict(code=custom["code"], version=1)))
-        use = registered["output"].replace('param("take")', 'param("'+limit_code+'")')
-        require(action("test", dict(flow, chain=chain+use), params=values)["run"]["count"] == 1, "named argument")
-        print("PASS parameter dictionary, proof isolation, async execution, nested flows, custom arguments")
+        print("PASS parameter dictionary, proof isolation, async execution, nested flows")
         if with_rules:
             check_rule(client, base, dict(name="本机验收 · 过滤数据集", datasets=[
                 dict(datasetId="sales", sourceId=raw["sourceId"], tableId=branch, name="工厂销售")]), stack,
@@ -344,7 +336,6 @@ def run(with_rules=False, with_agent=False, with_relations=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--rules", action="store_true")
-    parser.add_argument("--agent", action="store_true")
     parser.add_argument("--relations", action="store_true", help="逐项核对关系和新增结果算子")
     args = parser.parse_args()
-    run(args.rules, args.agent, args.relations)
+    run(args.rules, args.relations)

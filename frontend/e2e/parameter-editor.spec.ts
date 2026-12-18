@@ -462,10 +462,10 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     }
   })
 
-  await test.step('接口文档不再提供数据输出', async () => {
+  await test.step('未开放数据接口的发行版，接口文档不列出它', async () => {
     const draft = await admin<Draft>('GET', topicPath, {})
     await admin('POST', topicPath + '/publish', {
-      draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '数据输出停用验收',
+      draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '未开放数据接口验收',
     }, 200, randomUUID())
     const releases = await admin<{ candidate: { digest: string } }>('GET', topicPath + '/releases', {})
     await admin('POST', topicPath + '/releases', { expectedCurrentVersion: null, digest: releases.candidate.digest, outputTypes: ['conclusion'], changeNote: '' }, 200, randomUUID())

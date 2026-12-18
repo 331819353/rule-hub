@@ -278,8 +278,6 @@ type conclusionSSEStream struct {
 	closed  bool
 	stopHB  func()
 	relayed bool
-	// typed 表示调用方请求的是数据或图表，失败时另附机器可读的错误。
-	typed bool
 }
 
 func newConclusionSSEStream(w http.ResponseWriter) *conclusionSSEStream {
@@ -465,11 +463,7 @@ func (st *conclusionSSEStream) finishConclusion(c conclusionPayload) error {
 func (st *conclusionSSEStream) finishError(err error) {
 	st.stopHeartbeat()
 	p := asProblem(err)
-	event := body{"answer": conclusionErrorAnswer(p.Message)}
-	if st.typed {
-		event["error"] = body{"code": p.Code, "message": p.Message}
-	}
-	_ = st.sendEvent("message", event)
+	_ = st.sendEvent("message", body{"answer": conclusionErrorAnswer(p.Message)})
 	st.mu.Lock()
 	st.closed = true
 	st.mu.Unlock()

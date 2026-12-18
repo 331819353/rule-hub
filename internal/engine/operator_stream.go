@@ -38,6 +38,9 @@ type OperatorTrace struct {
 
 // OperatorRun 一次请求独享的聚合状态。输入按数据集顺序消费，完成或终止后不保留明细。
 type OperatorRun struct {
+	// AllDetailRows 为真时明细输出保留全部行，默认只保留前 DetailRowLimit 行。
+	AllDetailRows bool
+
 	graph     *OperatorGraph
 	stream    *RelationStream
 	relations []*Relation

@@ -13,13 +13,12 @@ import (
 	"rulehub/internal/engine"
 )
 
-// studioSpec 链上每一个来源都必须在目录中。suffix 仅在自定义算子测试时接到样本链末尾。
+// studioSpec 是一条加工链的试算定义，链上每一个来源都必须在目录中。
 type studioSpec struct {
 	Code        string `json:"code"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Chain       string `json:"chain"`
-	Suffix      string `json:"suffix,omitempty"`
 	Unit        string `json:"unit,omitempty"`
 	Precision   int    `json:"precision"`
 	Expected    string `json:"expected,omitempty"`
@@ -73,43 +72,23 @@ func (s *Server) studioDictionary(rq *request, list operatorCatalog) chainDictio
 	return d
 }
 
-// studioCompile 分开验证测试输入和待封装的后缀，防止将任意来源或未授权实现注册为自定义算子。
-func (d chainDictionary) studioCompile(input studioSpec) (engine.Measure, []string, *engine.CustomOperator, error) {
+// studioCompile 按授权字典编译并核对一条加工链，返回它用到的来源。
+func (d chainDictionary) studioCompile(input studioSpec) (engine.Measure, []string, error) {
 	m, e := d.compileChain(input.Chain, engine.Measure{Label: "试算", Rules: []string{"studio"}, Unit: input.Unit, Precision: input.Precision})
 	// 加工允许只选来源或过滤明细。规则编制依旧要求一个可核验的指标。
 	if e != nil {
 		calls, err := d.read(input.Chain, false)
 		if err != nil || len(calls) == 0 || slices.ContainsFunc(calls[1:], func(c chainCall) bool { return c.Method != "filter" && c.Method != "input" }) {
-			return m, nil, nil, e
+			return m, nil, e
 		}
 		q, err := d.bindRelation(calls)
 		if err != nil {
-			return m, nil, nil, err
+			return m, nil, err
 		}
 		m.Left = engine.MeasureInput{Dataset: q.Dataset, Op: "rows", Relation: q}
 		if err = validateChainDefaults(m); err != nil {
-			return m, nil, nil, err
+			return m, nil, err
 		}
-	}
-	var draft *engine.CustomOperator
-	if input.Suffix != "" {
-		if m.Left.Op == "rows" {
-			return m, nil, nil, fmt.Errorf("封装结果步骤前，请选择单个数值指标")
-		}
-		if !engine.ValidOperatorIdentity(input.Code, input.Name) {
-			return m, nil, nil, fmt.Errorf("算子编号须以小写字母开头，使用 3 至 48 位小写字母、数字或下划线，并填写名称")
-		}
-		design := chainDictionary{formal: true, Library: operatorCatalog(nil).cards(true)}
-		calls, e := design.read(input.Suffix, true)
-		if e != nil {
-			return m, nil, nil, e
-		}
-		steps, e := design.resultSteps(calls)
-		if e != nil {
-			return m, nil, nil, e
-		}
-		draft = &engine.CustomOperator{Code: input.Code, Name: input.Name, Description: strings.TrimSpace(input.Description), Steps: steps, Unit: m.Unit}
-		m.Steps = append(m.Steps, engine.OperatorStep{Op: "custom", Custom: draft})
 	}
 	var parents []string
 	for _, src := range m.SourceInputs() {
@@ -118,17 +97,17 @@ func (d chainDictionary) studioCompile(input studioSpec) (engine.Measure, []stri
 		}
 	}
 	if len(parents) > 16 {
-		return m, nil, nil, fmt.Errorf("来源超过 16 个")
+		return m, nil, fmt.Errorf("来源超过 16 个")
 	}
 	if m.Left.Op == "rows" {
 		if m.Left.Relation == nil || m.Right != nil || len(m.Steps) > 0 || m.Scale != "" || m.Formula != "value" {
-			return m, nil, nil, fmt.Errorf("明细链不能直接应用数值结果步骤")
+			return m, nil, fmt.Errorf("明细链不能直接应用数值结果步骤")
 		}
 		_, e = m.Left.Relation.Schema(d.types)
-		return m, parents, nil, e
+		return m, parents, e
 	}
 	e = engine.CheckMeasures([]engine.Measure{m}, []engine.RuleCoverage{{RuleID: "studio", Kind: "logic", Applied: parents}}, d.types)
-	return m, parents, draft, e
+	return m, parents, e
 }
 
 // processMeasure 共用引擎的精确计算和来源预算。同一输入只读取一次，左右输入分别聚合后按键对齐。
@@ -298,6 +277,9 @@ func operatorConsumers(rq *request) map[string][]string {
 func (s *Server) studioIndex(rq *request, d chainDictionary) (any, int, error) {
 	versions := []body{}
 	consumers := operatorConsumers(rq)
+	if e := rq.composedIn(consumers); e != nil {
+		return nil, 0, e
+	}
 	rows, e := rq.tx.Query(rq.r.Context(), "SELECT definition,published_at,retired_at FROM rulehub_operator_versions WHERE tenant_id=$1 AND owner_id=$2 ORDER BY published_at DESC", rq.tenant.ID, rq.account.user)
 	if e != nil {
 		return nil, 0, e
@@ -310,13 +292,13 @@ func (s *Server) studioIndex(rq *request, d chainDictionary) (any, int, error) {
 		if e := rows.Scan(&def, &at, &retired); e != nil {
 			return nil, 0, e
 		}
-		var text strings.Builder
-		for _, step := range def.Steps {
-			text.WriteString(stepText(step))
+		// 旧的数值组合算子已全部停用且不再提供编辑，只供历史规则执行，不列出。
+		if def.Script == "" && len(def.Flow) == 0 {
+			continue
 		}
 		refs := consumers[jsonFingerprint(def)]
 		slices.Sort(refs)
-		versions = append(versions, body{"definition": def, "chain": text.String(), "published": at, "retired": retired, "references": refs, "application": customApplication(def)})
+		versions = append(versions, body{"definition": def, "published": at, "retired": retired, "references": refs})
 	}
 	if e = rows.Err(); e != nil {
 		return nil, 0, e
@@ -348,119 +330,6 @@ func (s *Server) studioIndex(rq *request, d chainDictionary) (any, int, error) {
 	return body{"names": names, "operators": documentOperators(d.Library), "operatorCategories": operatorCategories, "versions": versions, "flows": flows, "runs": runs, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters, "datasetParameters": datasetParameters}, 200, nil
 }
 
-// studioGrouping 只识别单表汇总要求中明确的分组。字段必须是所选数据集的
-// 唯一可见名称。多级要求、重名字段和带有其他业务逻辑的链不做推断。
-func (d chainDictionary) studioGrouping(chain, instruction string) (string, string) {
-	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(instruction), "请"))
-	phrase, ok := strings.CutPrefix(text, "按")
-	if !ok {
-		return "", ""
-	}
-	name, rest, ok := strings.Cut(phrase, "汇总")
-	if !ok {
-		name, rest, ok = strings.Cut(phrase, "彙總")
-	}
-	if !ok || strings.Contains(rest, "分组") || strings.Contains(rest, "分組") || strings.Contains(rest, "细分") || strings.Contains(rest, "細分") {
-		return "", ""
-	}
-	// 后面的“按”可以是排序条件，也可能引入另一层分组。只有明确排序时才继续。
-	for _, clause := range strings.Split(rest, "按")[1:] {
-		if !strings.Contains(clause, "排") && !strings.Contains(clause, "序") {
-			return "", ""
-		}
-	}
-	calls, err := d.read(chain, false)
-	if err != nil || len(calls) == 0 || calls[0].Method != "datasource" {
-		return "", ""
-	}
-	// 已有的简单汇总可按新口径重新分组。跨表、期间、派生、筛选等保留原有设计语义。
-	for _, call := range calls[1:] {
-		if call.Method != "group" && call.Method != "sort" && call.Stage != "aggregate" {
-			return "", ""
-		}
-	}
-	source, err := d.datasetID(calls[0].str(0))
-	if err != nil {
-		return "", ""
-	}
-	name = strings.TrimSpace(name)
-	var key string
-	for _, f := range d.Fields[source] {
-		if f.Name == name && name != "" {
-			if key != "" {
-				return "", ""
-			}
-			key = f.ID
-		}
-	}
-	if key == "" {
-		return "", ""
-	}
-	return source, key
-}
-
-// studioDesign 复用计量和严格解码，设计时只提供调用字典、单位和请求，不提供源数据或凭据。
-func (s *Server) studioDesign(rq *request, d chainDictionary, spec studioSpec, instruction string, suffix bool) (any, int, error) {
-	if strings.TrimSpace(instruction) == "" || len([]rune(instruction)) > 1200 {
-		return nil, 0, invalid("请填写 1 至 1200 字的要求", "/instruction")
-	}
-	// 展示精度由流程负责。提前告知模型，避免把保留小数误编成无法执行的二次计算。
-	sys, role := linkPrompt+" 沿用 currentChain 已选的数据集。unit 和 precision 分别是输出单位和展示小数位数，由平台在计算完成后应用。如展示精度与要求不符，请在 questions 提示调整小数位。", "flow-design"
-	input := body{"instruction": instruction, "unit": spec.Unit, "precision": spec.Precision, "currentChain": spec.Chain, "operators": d.Library, "datasets": d.Datasets, "fields": d.Fields, "apiInputs": d.APIInputs, "parameters": d.Parameters}
-	source, group := d.studioGrouping(spec.Chain, instruction)
-	if group != "" && !suffix {
-		input["groupField"] = group
-		sys += " groupField 是原需求明确的唯一输出分组字段 ID，请用 group 加单个聚合，替换旧的分组字段列表，不要保留或追加任何其他明细键。"
-	}
-	if suffix {
-		sys, role = designOperatorPrompt+" 需要可变阈值或项数时用 param(\"threshold\") 等具名形参，类型由所在步骤推断。", "operator-designer"
-		input = body{"instruction": instruction, "name": spec.Name, "unit": spec.Unit, "operators": operatorCatalog(nil).cards(true), "monthly": strings.Contains(spec.Chain, ".month(")}
-	}
-	payload, _ := json.Marshal(input)
-	raw, _, e := s.meteredChat(rq, jsonFingerprint(input))(rq.r.Context(), role, sys, string(payload), 4096)
-	if e != nil {
-		return nil, 0, blockedPlan(e.Error())
-	}
-	var reply chainReply
-	if decodePlan(raw, &reply) != nil {
-		return nil, 0, blockedPlan("未能生成有效的算子链")
-	}
-	if len(reply.Questions) > 0 {
-		return nil, 0, blockedPlan(truncateRunes(reply.Questions[0], 160))
-	}
-	if suffix {
-		design := chainDictionary{formal: true, Library: operatorCatalog(nil).cards(true)}
-		calls, err := design.read(reply.Chain, true)
-		if err != nil {
-			return nil, 0, blockedPlan(err.Error())
-		}
-		if len(calls) > 8 {
-			return nil, 0, blockedPlan("组合最多八步")
-		}
-	} else {
-		spec.Chain = reply.Chain
-		m, _, _, err := d.studioCompile(spec)
-		if err != nil {
-			return nil, 0, blockedPlan(err.Error())
-		}
-		// 通过语法和权限检查不代表汇总层级正确。不能把明细拆行或更换输入伪装成成功。
-		if group != "" && (m.Left.Dataset != source || !slices.Equal(m.Left.By, []string{group}) || m.Left.Month != "") {
-			return nil, 0, blockedPlan("建议的分组与要求不一致，未改动流程。请核对分组字段，若需要多级汇总，请在要求中列出每一级。")
-		}
-		reply.Chain = d.expression(m)
-		if m.Right == nil && m.Left.Relation == nil && len(m.Left.By) > 0 && m.Left.Month == "" {
-			// 仅用真实编译后的字段解释结果粒度，不接受模型自报的口径。
-			names := d.fieldNames(m.Left.Dataset)
-			var labels []string
-			for _, key := range m.Left.By {
-				labels = append(labels, chainName(names, key))
-			}
-			return body{"chain": reply.Chain, "questions": reply.Questions, "groupFields": labels}, 200, nil
-		}
-	}
-	return reply, 200, nil
-}
-
 type studioInput struct {
 	Job            string         `json:"job"`
 	Spec           studioSpec     `json:"spec"`
@@ -468,10 +337,8 @@ type studioInput struct {
 	Revision       int            `json:"revision"`
 	Params         map[string]any `json:"params"`
 	Ref            operatorRef    `json:"ref"`
-	Instruction    string         `json:"instruction"`
 	Mode           string         `json:"mode"`
 	RefreshParents bool           `json:"refreshParents"`
-	DesignOperator bool           `json:"designOperator"`
 }
 
 // studioRequest 为编排、调试和发布提供相同的受控执行入口。测试凭证绑定账号、全部定义、参数及授权。
@@ -512,9 +379,6 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 		input.Mode = "test"
 	}
 	key := rq.account.user + "/" + spec.Code
-	if spec.Suffix != "" {
-		key = rq.account.user + "/op/" + spec.Code
-	}
 	old := t.Workflows[key]
 	if action == "retire" {
 		if e = rq.retireOperator(input.Ref); e != nil {
@@ -531,9 +395,6 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 			}
 		}
 	}
-	if action == "design" {
-		return s.studioDesign(rq, d, spec, input.Instruction, input.DesignOperator)
-	}
 	if action == "remove" {
 		if old == nil || old.Revision != input.Revision {
 			return nil, 0, issue(409, "VERSION_CONFLICT", "请刷新后再操作", "")
@@ -545,7 +406,7 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 	if !slices.Contains([]string{"save", "test", "publish", "check", "start"}, action) {
 		return nil, 0, missing()
 	}
-	m, parents, draft, e := d.studioCompile(spec)
+	m, parents, e := d.studioCompile(spec)
 	if e != nil {
 		return nil, 0, invalid(e.Error(), "/chain")
 	}
@@ -606,25 +467,12 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 			return nil, 0, blockedPlan("请先使用当前配置完成试算并核对结果")
 		}
 		t.StudioRuns[n].Published = true
-		if draft != nil {
-			ctx := rq.r.Context()
-			if e = rq.tx.QueryRow(ctx, "SELECT coalesce(max(version),0)+1 FROM rulehub_operator_versions WHERE tenant_id=$1 AND owner_id=$2 AND code=$3", t.ID, rq.account.user, draft.Code).Scan(&draft.Version); e != nil {
-				return nil, 0, e
-			}
-			_, e = rq.tx.Exec(ctx, "INSERT INTO rulehub_operator_versions(tenant_id,owner_id,code,version,definition,digest,verification) VALUES($1,$2,$3,$4,$5,$6,$7)", t.ID, rq.account.user, draft.Code, draft.Version, draft, jsonFingerprint(*draft), signature)
-			if e != nil {
-				return nil, 0, e
-			}
-			item.Output = customApplication(*draft)
-			rq.audit("operator.publish", spec.Code)
-		} else {
-			a, err := t.outputAsset(rq, m, spec, parents)
-			if err != nil {
-				return nil, 0, err
-			}
-			item.Output = a.Table.ID
-			rq.audit("flow.publish", spec.Code)
+		a, err := t.outputAsset(rq, m, spec, parents)
+		if err != nil {
+			return nil, 0, err
 		}
+		item.Output = a.Table.ID
+		rq.audit("flow.publish", spec.Code)
 	} else {
 		rq.audit("flow.save", spec.Code)
 	}
@@ -634,7 +482,7 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 
 // ensureStudioLimit 避免将无界的说明和预期文本放入运行记录。
 func (s *Server) ensureStudioLimit(spec studioSpec) error {
-	if len(spec.Chain)+len(spec.Suffix) > 16384 || len(spec.Unit) > 120 || len(spec.Name) > 240 || len(spec.Code) > 64 || len(spec.Description) > 3000 || len(spec.Expected) > 160 {
+	if len(spec.Chain) > 16384 || len(spec.Unit) > 120 || len(spec.Name) > 240 || len(spec.Code) > 64 || len(spec.Description) > 3000 || len(spec.Expected) > 160 {
 		return invalid("名称、说明或预期值超过允许长度", "/spec")
 	}
 	return nil

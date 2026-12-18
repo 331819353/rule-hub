@@ -32,6 +32,8 @@ type compiledRequest struct {
 	explicit    map[string]bool
 	actor       *caller
 	selected    []plannedConclusionDataset
+	// allRows 为真时明细输出保留全部行，供数据与图表接口使用；结论只需要前 engine.DetailRowLimit 行。
+	allRows bool
 }
 
 // compiledResult 保存本次请求中的证据，授权复核只需要来源指纹，不保留原始行。
@@ -311,6 +313,7 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 				return out, blockedPlan(e.Error())
 			}
 			defer run.Close()
+			run.AllDetailRows = in.allRows
 			runs = []*engine.OperatorRun{run}
 			if in.trial {
 				independent, _, e := bindMeasures(in.independent, in.params)

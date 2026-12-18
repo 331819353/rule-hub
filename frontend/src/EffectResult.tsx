@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from 'react'
-import { admin, adminPreviewStream, APIError, formatTime, textValue, type JsonObject } from './api'
+import { admin, adminPreviewStream, APIError, formatTime, textValue, withBase, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { FileBarChart2, History, RefreshCw } from 'lucide-react'
 import { ProcessedData } from './ProcessingChains'
@@ -49,6 +49,8 @@ export type UnitConclusionResponse = {
   conclusionCode?: string
   cachedAt?: string
   generatedAt?: string
+  /** 本次编排自动开发的算子。 */
+  developedOperators?: { code: string; version: number; name: string; used: boolean }[]
 }
 
 type RulePreviewDataset = { id: string; name: string; status: 'ready' | 'unconfigured' }
@@ -171,7 +173,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
       {historyLoading && !shown ? <Loading shape="report" label="正在读取历史预览" />
         : !shown ? <Empty>尚未生成效果预览，点击「开始编排」生成。</Empty>
         : 'error' in shown ? <PreviewProcessingNotice error={shown.error} fallback="分析单元结论暂未生成。" />
-        : shown.data.unitConclusion ? <TopicConclusion report={shown.data.unitConclusion} label="综合结论" datasetNames={datasetNameMap} hideProcessed />
+        : shown.data.unitConclusion ? <><DevelopedOperators items={shown.data.developedOperators} /><TopicConclusion report={shown.data.unitConclusion} label="综合结论" datasetNames={datasetNameMap} hideProcessed /></>
         : shown.data.conclusionError ? <Guidance tone="warning">
             <p role="status">本次未能生成分析单元结论。</p>
             <p>原因：{shown.data.conclusionError}</p>
@@ -188,6 +190,16 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
       </li>)}</ul>
     </section>}
   </div>
+}
+
+/** 本次编排自动开发的算子。没有用到的已经停用，只作说明。 */
+function DevelopedOperators({ items = [] }: { items?: { code: string; version: number; name: string; used: boolean }[] }) {
+  const used = items.filter(item => item.used), unused = items.filter(item => !item.used)
+  if (!items.length) return null
+  return <Guidance className="developed-operators">
+    {used.length > 0 && <p>现有算子无法满足规则，本次编排自动开发并发布了{used.map(item => <span key={item.code}>「<a href={withBase('/custom-operators?code=' + encodeURIComponent(item.code))}>{item.name}</a>」</span>)}，已通过测试、通用性检查与试跑，其他分析单元也可以使用。</p>}
+    {unused.length > 0 && <p>开发后没有用到的{unused.map(item => `「${item.name}」`).join('')}已自动停用。</p>}
+  </Guidance>
 }
 
 /** One analysis unit's own conclusion and how complete its data was. */
@@ -239,7 +251,7 @@ const topicPreviewViews = [['conclusion', '结论'], ['data', '数据'], ['chart
 type TopicPreviewView = (typeof topicPreviewViews)[number][0]
 type TypedView = Exclude<TopicPreviewView, 'conclusion'>
 
-/** 数据与图表预览的结果，与对外接口 type=data、type=chart 返回的结构一致。 */
+/** 数据与图表预览的结果，与对外的数据接口、图表接口结构一致；数据为预览上限内的行，在页面内分页。 */
 type TypedResult = {
   datasets?: { sectionCode: string; sectionTitle: string; name: string; columns: { field: string; name: string; type: string }[]; rows: JsonObject[]; total: number }[]
   charts?: ResultChart[]

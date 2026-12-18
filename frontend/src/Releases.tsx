@@ -131,10 +131,10 @@ function ReleaseForm({ path, csrf, busy, setBusy, onCancel, onPublished }: {
           : !data.candidate.changed && <Guidance>数据集、算子、单元与主题自 R{current?.version} 发布后没有新版本，仅在需要调整可返回的类型时再次发布。</Guidance>}
         <LockedVersions candidate={data.candidate} current={current} />
         {ready && <>
-          <fieldset className="fields"><legend>可返回的类型</legend>{outputTypes.map(type => <label className="check" key={type.id}>
+          <fieldset className="fields"><legend>开放的接口</legend>{outputTypes.map(type => <label className="check" key={type.id}>
             <input type="checkbox" checked={chosen.includes(type.id)} disabled={busy || type.id === 'conclusion'}
               onChange={event => setTypes(outputTypes.map(item => item.id).filter(id => id === type.id ? event.target.checked : chosen.includes(id)))} />
-            <span><strong>{type.name}</strong> <code>{type.id}</code> <span className="muted">{type.note}</span></span></label>)}</fieldset>
+            <span><strong>{type.name}</strong> <span className="muted">{type.note}</span></span></label>)}</fieldset>
           {chosen.includes('data') && <Guidance>开放「数据」后，已授权此主题的 API Key 都能读取加工后的明细行，请确认没有不宜对外的字段。</Guidance>}
           <TextArea label="变更说明" rows={2} value={note} onChange={event => setNote(event.target.value)} />
         </>}

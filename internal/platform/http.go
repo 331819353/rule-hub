@@ -62,6 +62,7 @@ type Server struct {
 	iamAdmin             string
 	haierGrants          haierSessions
 	sceneSearch          *sceneSearch
+	operatorVectors      *operatorVectors
 	dailyCache           *redis.Client
 	tokenLimiter         authTokenLimiter
 }
@@ -162,6 +163,10 @@ type request struct {
 	sseStarted             bool
 	rawResponse            bool
 	executionRecorded      bool
+	// executionID 与 executionExpires 是本次保存的执行记录；resultRows 是随它保存、供翻页读取的完整数据。
+	executionID      string
+	executionExpires time.Time
+	resultRows       []resultDataset
 	// apiInputScopes caches writable API request parameters per source for one request.
 	apiInputScopes map[string][]string
 }
@@ -258,6 +263,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == mcpRuleReviewPath {
 		s.serveMCP(w, r, mcpRuleReviewDomain)
+		return
+	}
+	if r.URL.Path == mcpComposePath {
+		s.serveMCP(w, r, mcpComposeDomain)
 		return
 	}
 	if r.URL.Path == mcpScriptAuthorPath {
@@ -520,7 +529,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	ruleTrial := registryWrite || ruleAction && (parts[4] == "rule-trial" || parts[4] == "rule-compile" || parts[4] == "rule-verify" || parts[4] == "rule-adjust")
 	rulePreflight := ruleTrial || rq.r.Method == http.MethodPost && len(parts) == 5 && parts[2] == "scenes" && parts[4] == "validate"
 	// 编排建议和语法验证只读取当前目录，不占用租户写锁。
-	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "design" || parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel" || parts[3] == "script-test")
+	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel" || parts[3] == "script-test")
 	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
 	baseProbe := len(parts) == 4 && parts[2] == "sources" && parts[3] == "test-base-url" && rq.r.Method == http.MethodPost
 	writesState := write && !scriptDesign && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && parts[3] == "preview" && rq.r.Method == http.MethodPost)

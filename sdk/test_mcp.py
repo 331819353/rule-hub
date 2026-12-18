@@ -8,6 +8,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rulehub import RuleHub, RuleHubError, Topic
@@ -37,7 +38,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply_json({"requestId": "req_auth", "error": {"code": "TICKET_EXPIRED", "message": "Exchange a fresh ticket"}}, status=401)
             return
         if self.path == "/api/v1/topics":
-            payload = {"items": [{"topicCode": "stock", "outputs": {"conclusions": 3}}]}
+            payload = {"items": [{"topicCode": "stock", "outputs": {"conclusions": 3, "data": 3}}]}
         elif self.path in ("/api/v1/topics/stock/openapi.json", "/api/v1/topics/stock/openapi.json?serviceVersion=3"):
             payload = {
                 "openapi": "3.1.0",
@@ -50,6 +51,9 @@ class Fixture(BaseHTTPRequestHandler):
             }
         elif self.path == "/api/v1/topics/stock/conclusions/parameters?serviceVersion=3":
             payload = {"serviceVersion": 3, "parameters": [{"name": "day", "type": "integer"}]}
+        elif self.path.startswith("/api/v1/topics/stock/data/run_2?"):
+            query = parse_qs(urlsplit(self.path).query)
+            payload = self.data_page(int(query["page"][0]), int(query["pageSize"][0]))
         elif self.path == "/api/v1/topics/stock/jobs/job_1":
             payload = {"jobId": "job_1", "status": "succeeded", "executionId": "run_1"}
         elif self.path == "/api/v1/topics/stock/executions/run_1":
@@ -83,6 +87,10 @@ class Fixture(BaseHTTPRequestHandler):
         if not self._authorized():
             self.reply_json({"requestId": "req_auth", "error": {"code": "TICKET_EXPIRED", "message": "Exchange a fresh ticket"}}, status=401)
             return
+        if self.path == "/api/v1/topics/stock/data?serviceVersion=3":
+            self.server.data_queries += 1
+            self.reply_json(self.data_page(request.get("page", 1), request["pageSize"]))
+            return
         if self.path != "/api/v1/topics/stock/conclusions?serviceVersion=3":
             self.send_error(403)
             return
@@ -115,6 +123,12 @@ class Fixture(BaseHTTPRequestHandler):
             sse({"event": "message", "answer": f"第 {day} 天库存整体可控</p></section>"}),
         ])
 
+    def data_page(self, page, size):
+        """One page of a five-row dataset, shaped like the platform's data endpoint."""
+        rows = [{"no": str(n)} for n in range(5)][(page - 1) * size:page * size]
+        return {"executionId": "run_2", "title": "库存", "datasets": [
+            {"resultId": "stock.1", "name": "明细", "rows": rows, "total": 5, "page": page, "pageSize": size, "totalPages": -(-5 // size)}]}
+
     def reply_json(self, payload, status=200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -141,6 +155,7 @@ def start_fixture():
     api = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     api.ticket_seq = 0
     api.token_requests = 0
+    api.data_queries = 0
     api.active_ticket = ""
     worker = threading.Thread(target=api.serve_forever, daemon=True)
     worker.start()
@@ -157,7 +172,7 @@ class SDKClientTest(unittest.TestCase):
             client = RuleHub(url, username=Fixture.username, password=Fixture.password, max_response_bytes=256 * 1024)
             topic = client.topic("stock")
             self.assertEqual(api.token_requests, 1)
-            self.assertEqual(topic.versions, {"conclusions": 3})
+            self.assertEqual(topic.versions, {"conclusions": 3, "data": 3})
 
             # Subsequent calls reuse the cached ticket.
             contract = topic.openapi("conclusions")
@@ -187,7 +202,7 @@ class SDKClientTest(unittest.TestCase):
 
             # Pre-exchanged access_token mode works without calling /api/v1/auth/token.
             direct = RuleHub(url, access_token=api.active_ticket)
-            self.assertEqual(direct.topic("stock").versions, {"conclusions": 3})
+            self.assertEqual(direct.topic("stock").versions, {"conclusions": 3, "data": 3})
             self.assertEqual(api.token_requests, 2)
 
             # Wrong password fails with 401 RuleHubError.
@@ -205,7 +220,12 @@ class SDKClientTest(unittest.TestCase):
             self.assertEqual(set(execution.keys()), {"title", "sections"})
             self.assertEqual(execution["title"], "库存风险结论")
 
-            for invalid in ("rules", "data"):
+            # Data pages after the first are read from the stored result, not processed again.
+            self.assertEqual([row["no"] for row in topic.iter_rows({"day": 1}, "stock.1", page_size=2)], ["0", "1", "2", "3", "4"])
+            self.assertEqual(api.data_queries, 1)
+            self.assertEqual(topic.data({"day": 1}, page=3, page_size=2)["datasets"][0]["rows"], [{"no": "4"}])
+
+            for invalid in ("rules", "chart"):
                 with self.assertRaises(ValueError):
                     topic.openapi(invalid)
                 with self.assertRaises(ValueError):
@@ -222,7 +242,7 @@ class SDKClientTest(unittest.TestCase):
             api.server_close()
             worker.join()
 
-    def test_mcp_server_declares_conclusions_only_tools(self):
+    def test_mcp_server_declares_read_only_tools(self):
         tree = ast.parse(Path(__file__).with_name("mcp_server.py").read_text(encoding="utf-8"))
         tool_names = {
             node.name
@@ -230,7 +250,7 @@ class SDKClientTest(unittest.TestCase):
             if isinstance(node, ast.FunctionDef)
             and any(isinstance(dec, ast.Name) and dec.id == "read_tool" for dec in node.decorator_list)
         }
-        self.assertEqual(tool_names, {"discover_topics", "get_contract", "query_output", "get_execution"})
+        self.assertEqual(tool_names, {"discover_topics", "get_contract", "query_output", "get_data_page", "get_execution"})
 
 
 @unittest.skipIf(Client is None, "mcp package is not installed; install sdk/requirements-mcp.txt to run stdio protocol tests")
@@ -252,11 +272,11 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                 available = (await client.list_tools()).tools
                 self.assertEqual(
                     {tool.name for tool in available},
-                    {"discover_topics", "get_contract", "query_output", "get_execution"},
+                    {"discover_topics", "get_contract", "query_output", "get_data_page", "get_execution"},
                 )
                 self.assertTrue(all(tool.annotations.read_only_hint for tool in available))
                 listing = await client.call_tool("discover_topics")
-                self.assertEqual(listing.structured_content["items"][0]["outputs"], {"conclusions": 3})
+                self.assertEqual(listing.structured_content["items"][0]["outputs"], {"conclusions": 3, "data": 3})
                 contract = await client.call_tool(
                     "get_contract",
                     {"topic_code": "stock", "output": "conclusions", "service_version": 3},
@@ -265,6 +285,8 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                 args = {"topic_code": "stock", "output": "conclusions", "service_version": 3, "params": {"day": 1}}
                 response = await client.call_tool("query_output", args)
                 self.assertEqual(response.structured_content, {"answer": "<h3>库存结论 D1</h3><section><h4>总览</h4><p>第 1 天库存整体可控</p></section>"})
+                page = await client.call_tool("get_data_page", {"topic_code": "stock", "execution_id": "run_2", "result_id": "stock.1", "page": 2, "page_size": 3})
+                self.assertEqual(page.structured_content["datasets"][0]["rows"], [{"no": "3"}, {"no": "4"}])
                 replay = await client.call_tool("get_execution", {"topic_code": "stock", "execution_id": "run_1"})
                 self.assertEqual(replay.structured_content["title"], "库存风险结论")
                 oversized = await client.call_tool("query_output", {**args, "params": {"large": True}})

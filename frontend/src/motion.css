@@ -96,7 +96,7 @@
   .card, .management-metric, .topic-conclusion-unit, .table-scroll { box-shadow: none; }
   .management-metric, .topic-conclusion-unit, tr, .chart-panel { break-inside: avoid; }
   h1, h2, h3, h4, .card-heading { break-after: avoid; }
-  .table-scroll, .hub-library { overflow: visible; max-height: none; }
+  .table-scroll { overflow: visible; max-height: none; }
   .table-scroll :is(td, th) { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
   .series-fill, .ring-value { print-color-adjust: exact; }
 }

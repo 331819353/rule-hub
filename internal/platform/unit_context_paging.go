@@ -311,8 +311,10 @@ func (h *ruleConfigMCPHandler) compactProcessed() []body {
 		}
 		var rules []string
 		for _, step := range p.Steps {
-			if step.RuleRef != "" && !slices.Contains(rules, step.RuleRef) {
-				rules = append(rules, step.RuleRef)
+			for _, ref := range ruleRefs(step.RuleRef) {
+				if !slices.Contains(rules, ref) {
+					rules = append(rules, ref)
+				}
 			}
 		}
 		out = append(out, body{"id": p.ID, "name": p.Name, "source": p.Source, "rowCount": len(p.Rows), "rules": rules, "builtBy": stageName(h.owners[p.ID])})

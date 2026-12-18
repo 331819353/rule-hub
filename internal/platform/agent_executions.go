@@ -88,7 +88,7 @@ func (s *Server) dataGrantScope(t *tenantState, grants map[string]grant) string 
 }
 
 func outputServiceKind(operation string) string {
-	if strings.SplitN(operation, "/", 2)[0] == "conclusions" {
+	if _, ok := outputResultTypes[serviceOutput(strings.SplitN(operation, "/", 2)[0])]; ok {
 		return "conclusion-services"
 	}
 	return ""
@@ -110,7 +110,7 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 		mode = "resolvedAtQuery"
 	}
 	executionID := "run_" + randomToken()
-	if operation != "conclusions" {
+	if _, query := outputResultTypes[serviceOutput(operation)]; !query {
 		result["executionId"] = executionID
 		result["requestId"] = rq.id
 		// Only the rule list has URL filters. Use the resolved version for every
@@ -134,10 +134,14 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 		}
 	}
 	ctx := rq.r.Context()
-	_, err := rq.tx.Exec(ctx, `INSERT INTO rulehub_agent_executions
+	err := rq.tx.QueryRow(ctx, `INSERT INTO rulehub_agent_executions
 	(execution_id,key_id,scope_id,topic_code,service_kind,service_code,service_version,authorization_digest,dependencies,result)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, executionID, key, rq.tenant.ID, topic, kind, code, v.Version, s.dataGrantScope(rq.tenant, c.Data), manifest, result)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING expires_at`, executionID, key, rq.tenant.ID, topic, kind, code, v.Version, s.dataGrantScope(rq.tenant, c.Data), manifest, result).Scan(&rq.executionExpires)
 	if err != nil {
+		return err
+	}
+	rq.executionID = executionID
+	if err = saveResultRows(ctx, rq.tx, executionID, rq.resultRows); err != nil {
 		return err
 	}
 	_, err = rq.tx.Exec(ctx, `DELETE FROM rulehub_agent_executions WHERE execution_id IN
@@ -157,7 +161,9 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 	return rq.tx.Commit(ctx)
 }
 
-func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, scope, topic, id string) (body, error) {
+// getAgentExecution 复核凭据、订阅与数据授权后取回已完成的结果。结论保持原有格式；图表返回 JSON；
+// 数据按查询参数 resultId、page、pageSize 返回一页。dataOnly 为真时只接受数据结果，供数据接口翻页。
+func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, scope, topic, id string, dataOnly bool) (body, error) {
 	ctx := rq.r.Context()
 	tx, err := s.store.db.Begin(ctx)
 	if err != nil {
@@ -168,8 +174,9 @@ func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, sc
 	var number int
 	var manifest releaseManifest
 	var result json.RawMessage
-	err = tx.QueryRow(ctx, `SELECT service_kind, service_code, service_version, authorization_digest, dependencies, result
-	FROM rulehub_agent_executions WHERE execution_id=$1 AND key_id=$2 AND scope_id=$3 AND topic_code=$4 AND expires_at>now()`, id, key, scope, topic).Scan(&kind, &code, &number, &authorization, &manifest, &result)
+	var expires time.Time
+	err = tx.QueryRow(ctx, `SELECT service_kind, service_code, service_version, authorization_digest, dependencies, result, expires_at
+	FROM rulehub_agent_executions WHERE execution_id=$1 AND key_id=$2 AND scope_id=$3 AND topic_code=$4 AND expires_at>now()`, id, key, scope, topic).Scan(&kind, &code, &number, &authorization, &manifest, &result, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, missing()
 	}
@@ -195,8 +202,25 @@ func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, sc
 	if err = rq.useReleaseManifest(&version{Manifest: &manifest}); err != nil {
 		return nil, err
 	}
-	if typed, ok := storedTypedResult(result); ok {
-		return rq.replayTyped(typed)
+	typed, ok := storedTypedResult(result)
+	if dataOnly && typed.Type != resultData {
+		return nil, missing()
+	}
+	if ok {
+		out := body{"executionId": id, "expiresAt": expires, "serviceVersion": number, "title": typed.Title}
+		if typed.Type == resultChart {
+			out["charts"] = typed.Charts
+			if len(typed.Notes) > 0 {
+				out["notes"] = typed.Notes
+			}
+			return out, nil
+		}
+		page, err := resultPageFromQuery(rq.r.URL.Query())
+		if err != nil {
+			return nil, err
+		}
+		out["datasets"], err = loadResultPage(ctx, tx, id, typed.Datasets, page)
+		return out, err
 	}
 	payload, ok := extractConclusionPayload(result)
 	if !ok {

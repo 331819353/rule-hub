@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 )
@@ -201,7 +202,8 @@ type DetailTable struct {
 // Truncated 表示还有未交付的行。
 func (t DetailTable) Truncated() bool { return t.Total > len(t.Rows) }
 
-// detailRows 在全部来源读取完成后执行明细链，逐页转换取值并只保留前 DetailRowLimit 行。
+// detailRows 在全部来源读取完成后执行明细链，逐页转换取值并只保留前 DetailRowLimit 行；
+// AllDetailRows 为真时保留全部（总行数仍受关联计算的上限约束）。
 // 与 consumeRelation 一样要求每个来源都已完整读取，避免用不完整的数据交付明细。
 func (r *OperatorRun) detailRows(ctx context.Context, n OperatorNode) (*DetailTable, error) {
 	in := *n.Input
@@ -214,12 +216,16 @@ func (r *OperatorRun) detailRows(ctx context.Context, n OperatorNode) (*DetailTa
 		return nil, errors.New("未收到明细投影")
 	}
 	r.stream.scope.ctx = ctx
+	limit := DetailRowLimit
+	if r.AllDetailRows {
+		limit = math.MaxInt
+	}
 	out := &DetailTable{}
 	err := r.stream.Walk(in.Relation, func(t RelTable) error {
 		out.Columns = t.Columns
 		out.Total += len(t.Rows)
 		for _, v := range t.Rows {
-			if len(out.Rows) >= DetailRowLimit {
+			if len(out.Rows) >= limit {
 				break
 			}
 			row := make([]any, len(v))

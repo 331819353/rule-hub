@@ -41,6 +41,13 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - **先弄清维度层级**：组织/产业类数据集常以「编码 + 父编码」（例如 `产业`、`父产业`）表示树形层级，平台不会替你判断。先用 `query_dataset` 查看编码与父编码的取值，弄清哪一层是产业、哪一层是产品组/品牌、哪些是合计节点，再据此筛选对象；需要父节点的名称或指标时，用 `join` 把数据集按「父编码 = 编码」关联到自身。
 
 3. **按逻辑规则加工数据集（`process_dataset`，写结论之前完成）**
+   - **先套用组合算子，再编排其余部分**：`customOperators` 中 `composite` 为 `true` 的是业务方把固定的多步处理封装好的算子，口径统一、可重复使用。规划步骤前逐个对照：它的 `description` 与 `output` 覆盖一条规则，或相邻几条规则合起来的要求（例如一条规则筛选、下一条排序取前几名）时，**必须用一步 `custom` 调用它**，`args` 填规则给出的字段与取值，`ruleRef` 写它实现的全部编号（如 `L1、L2`），不要拆成内置步骤重写，即使内置步骤也能做到。输出与规则不完全一致（多出字段、缺少中间结果、口径不同）时不要使用。
+   - **选算子的顺序**：组合算子 → 内置步骤 → 单个自订算子 → 提交开发需求。上下文有 `customOperatorPaging` 时，`customOperators` 只是最相关的一部分，没有合适的先用 `search_operators` 按「要做的处理」检索，换一两种说法再查。
+   - **确实没有能表达的算子时，用 `request_operator` 提交需求**：平台会查重，没有相近的就由算子开发智能体编写、测试并发布，完成后返回 `step`，把它写入 `process_dataset` 继续编排。
+     - 只在内置步骤组合后仍无法表达时使用，例如按累计占比或最短距离逐行递推、文本解析与相似匹配、聚类分箱、带状态的分段。筛选、公式、分类、汇总、排序、名次、累计、占比、同比环比、行转列都能用内置步骤完成，不要提交。
+     - 需求要**通用**：`name`、`purpose`、`inputs[].name` 描述处理本身（如「数值字段」「分组字段」），不写业务对象、具体取值或当前字段名；当前字段只写在 `inputs[].field`，规则给出的阈值、名次、等级名称放进 `adjustable`。口径、边界、并列与空值的处理写清楚，开发智能体看不到规则与数据。
+     - 平台返回相近的算子时先核对，适用就直接用；不适用再在 `rejected` 写明原因后提交。
+     - 一次编排最多两个，等待期间不需要做别的。开发失败或次数用完时改用其他方式；仍无法实现的规则在结论中如实说明，**不要编造结果**。
    - 逐个数据集、逐条 `logicCards` 规划加工：规则涉及的筛选、分类/标签、派生指标、分组汇总、排序与 Top-N，都用 `process_dataset` 的声明式步骤表达，由服务端确定性执行，**不要在脑中加工数据**。
      - `filter`：`conditions` + `match`（`all` 同时满足 / `any` 满足任一）；
      - `derive`：`field` + `expr`（表达式，用 `{字段}` 引用字段，支持 `+ - * / ( )`、`round(x,n)`、`abs(x)`、`pct(a,b)`、`growth(a,b)`、`min(…)`、`max(…)`、`range_min(i,j,v1,…,vn)` / `range_max(…)`、`if(条件,a,b)`、`days_between({开始},{结束})`、`hours_between({开始},{结束})`、`is_null(x)` / `is_not_null(x)`（为空/非空时为 1）；`null` 表示空值，如 `if({目标} == 0, null, {实际} / {目标})`；不支持 SQL 的 `is null` 写法），或 `field` + `cases`/`default`（按条件分类、打标签）；
@@ -49,7 +56,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - `window`：`partitionBy`（可省略）+ `orderBy` + `windows`（每个 `{alias, fn, field?, offset?, scale?}` 新增一列，保留全部行）：`row_number` / `rank` / `dense_rank` 分区内名次，`cumsum` 累计和，`lag` / `lead` 前/后第 `offset` 行的值，`share` 占分区合计的比例（默认 ×100），`partition_sum` / `partition_avg` / `partition_min` / `partition_max` / `partition_count` 分区合计，`run_id` / `run_length` 把按 `orderBy` 相邻、`field`（先用 `derive` 写出的 0/1 标记）为 1 的行连成一段，给出段号与段长（标记为 0 的行为空），「连续 N 小时重载」「连续 N 期达标」用它，不要自己用 `cumsum` 拼段（容易把段后的第一行算进去）。`row_number` 与 Top-N 的排序键有并列值时，在 `orderBy` 里加上编码等能区分并列的字段，否则结果依赖原始行序（平台的蜕变测试会提示）；但规则要求「并列名次相同」时用 `rank`，`orderBy` 只写排名依据，**不要**加姓名、编码等区分并列的字段，否则并列被拆开（并列第 1 的两人之后是第 3 名）；
      - `compare_period`：`period`（期间字段，支持 2026-11、202611、2026年11月、2026-W48、2026Q3、2026、2026-11-30）+ `mode`（`mom` 上一期 / `yoy` 上年同期）+ `partitionBy`（对象键，如渠道、门店）+ `fields`（要比较的数值字段）。生成 `<字段>_上期`、`<字段>_环比`（或 `_同期`、`_同比`），变化率 = (本期-基期)/|基期|×100，基期缺失或为 0 时为空。**输入要同时包含本期和基期的行**，比较之后再 `filter` 出本期；同一对象同一期间只能有一行，否则先 `aggregate`；
      - `pivot`：`groupBy` + `field`（其取值变成列）+ 恰好一个 `metrics`（可用 `ratio_of_sums`）+ 可选 `prefix`，列按取值排序；
-     - `custom`：调用 `get_unit_context` 返回的 `customOperators` 中的自订算子，填 `operator`、`version` 与 `args`（按声明的参数名传值，可写 `"{param:编码}"`）。选用前依次核对：`category` 与 `description` 是否符合规则要求、当前数据是否具备 `parameters` 中 `type` 为 `field` 的各字段、`output` 是否就是规则要的结果；符合后照 `step` 书写，把 `args` 换成当前数据集的字段名与规则的取值。算子接收当前全部行并返回新的全部行，可与其他步骤前后串接。只在内置步骤无法表达规则时使用，不得编造不在清单中的算子；上下文没有 `customOperators` 时表示没有可用的自订算子。
+     - `custom`：调用 `get_unit_context` 返回的 `customOperators` 中的自订算子，填 `operator`、`version` 与 `args`（按声明的参数名传值，可写 `"{param:编码}"`）。选用前依次核对：`category` 与 `description` 是否符合规则要求、当前数据是否具备 `parameters` 中 `type` 为 `field` 的各字段、`output` 是否就是规则要的结果；符合后照 `step` 书写，把 `args` 换成当前数据集的字段名与规则的取值。算子接收当前全部行并返回新的全部行，可与其他步骤前后串接。没有 `composite` 的单个自订算子，只在内置步骤无法表达规则时使用；不得编造不在清单中的算子；上下文没有 `customOperators` 时表示没有可用的自订算子。
      - 使用上述算子。仍无法表达时说明缺少的运算并停止相关结论，禁止请求临时数据库或提交 SQL。
      - `join`：`with`（另一个数据集 `d2…` 或加工结果集 `p2…`，也可以是自身）+ `on`（`left` 当前字段、`right` 对方字段）+ 可选 `fields`、`prefix`、`how`（`left` 默认保留未匹配行 / `inner`）。用于把收入表与利润表按产业编码合并、把父节点名称带到子节点等；对方每个键最多一行，键重复时先 `aggregate` 或 `filter` 对方。关联带入的字段会同时记录两侧数据集的来源行。
    - **条件可以是表达式**：`filter` 的 `conditions`、`cases` 的 `when`、`query_dataset` 的 `filters` 除 `field` + `op` + `value` 外，也可写 `{"expr": "…"}`，表达式支持比较 `> >= < <= == !=` 与 `and` / `or` / `not`，可比较字段之间的值；分类字段可与带引号的文本用 `==` / `!=` 比较（如 `{首亏判定} == "年内首次亏损"`）。加工结果集同时在用的至多 20 个，修正时用 `replaces` 替换旧结果集，被替换的不占名额。规则里的分支判断（例如「亏损且亏损额大于同期」「完成率 ≤ 80%」「年内首次亏损：此前各月都不亏」）都这样写成 `cases` 分支，由服务端判定，**不要自己逐行判断**：

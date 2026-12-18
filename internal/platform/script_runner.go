@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"rulehub/internal/engine"
@@ -180,10 +181,29 @@ func runScript(ctx context.Context, task scriptTask) (scriptResult, error) {
 }
 
 // scriptSet 是一次加工可以调用的脚本算子及其执行方式。
+// 编排途中可以加入新开发的算子，分组并行时由多个会话共用，因此读取须经 all。
 type scriptSet struct {
+	mu   sync.RWMutex
 	ctx  context.Context
 	list []engine.CustomOperator
 	run  scriptRunner
+}
+
+// all 返回当前可用算子的副本；set 为空时没有可用算子。
+func (set *scriptSet) all() []engine.CustomOperator {
+	if set == nil {
+		return nil
+	}
+	set.mu.RLock()
+	defer set.mu.RUnlock()
+	return slices.Clone(set.list)
+}
+
+// add 加入一个刚发布的算子，之后的步骤即可调用。
+func (set *scriptSet) add(d engine.CustomOperator) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	set.list = append(set.list, d)
 }
 
 // scriptCall 是绑定到一个步骤的算子定义与已核对的参数值。
@@ -208,9 +228,9 @@ func (set *scriptSet) bind(steps []mcpProcessStep) error {
 		}
 		var found *engine.CustomOperator
 		if set != nil {
-			for j := range set.list {
-				if set.list[j].Code == s.Operator && set.list[j].Version == s.Version {
-					found = &set.list[j]
+			for _, d := range set.all() {
+				if d.Code == s.Operator && d.Version == s.Version {
+					found = &d
 				}
 			}
 		}
@@ -232,7 +252,7 @@ func (set *scriptSet) cards() []body {
 		return nil
 	}
 	out := []body{}
-	for _, d := range set.list {
+	for _, d := range set.all() {
 		out = append(out, scriptCard(d))
 	}
 	return out
@@ -246,8 +266,13 @@ func (e missingFieldError) Error() string { return e.message }
 
 // scriptCard 汇总一个算子的用途、参数、输出结果与用法，并给出可以直接照用的加工步骤。
 func scriptCard(d engine.CustomOperator) body {
-	return body{"operator": d.Code, "version": d.Version, "name": d.Name, "category": categoryName(d.Category), "description": d.Description,
+	card := body{"operator": d.Code, "version": d.Version, "name": d.Name, "category": categoryName(d.Category), "description": d.Description,
 		"parameters": d.Parameters, "output": d.Output, "usage": scriptUsage(d), "step": scriptStep(d)}
+	// 组合算子已经封装好多个步骤，编排时整体相符就应优先使用。
+	if len(d.Flow) > 0 {
+		card["composite"] = true
+	}
+	return card
 }
 
 // usedScripts 返回在用加工结果调用过的脚本算子定义，供发布链路时封存。
@@ -263,7 +288,7 @@ func (h *ruleConfigMCPHandler) usedScripts() []engine.CustomOperator {
 			if step.Op != "custom" || slices.ContainsFunc(out, func(d engine.CustomOperator) bool { return d.Code == code && d.Version == version }) {
 				continue
 			}
-			for _, d := range h.job.scripts.list {
+			for _, d := range h.job.scripts.all() {
 				if d.Code == code && d.Version == version {
 					out = append(out, d)
 				}
@@ -330,13 +355,34 @@ func scriptValue(p engine.ScriptParameter, value any) (any, error) {
 	return text, nil
 }
 
-// processCustom 执行一个脚本算子步骤。行以字段的业务名称交给脚本，返回后换回原字段；
+// checkFieldArguments 核对 field 参数指定的字段都在数据中，名称或标识均可。
+func checkFieldArguments(d engine.CustomOperator, params map[string]any, columns []engine.Column) error {
+	names, fields := scriptNames(columns)
+	for _, p := range d.Parameters {
+		if name, ok := params[p.Name].(string); ok && p.Type == "field" {
+			if _, exists := fields[name]; !exists && names[name] == "" {
+				return missingFieldError{fmt.Sprintf("自订算子「%s」的参数「%s」指定的字段「%s」不在数据中", d.Name, p.Name, name)}
+			}
+		}
+	}
+	return nil
+}
+
+// processCustom 执行一个脚本算子步骤；组合算子交给 processComposite 逐步执行。行以字段的业务名称交给脚本，返回后换回原字段；
 // 输出行保留 _row 时沿用对应输入行的血缘，否则整个结果视为来自全部输入行。
 func processCustom(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
 	if step.call == nil {
 		return nil, nil, nil, errors.New("自订算子不可用")
 	}
 	d := step.call.definition
+	if len(d.Flow) > 0 {
+		out, cols, detail, err := processComposite(rows, columns, step.call, nil)
+		var at compositeError
+		if errors.As(err, &at) {
+			err = fmt.Errorf("组合算子「%s」%w", d.Name, err)
+		}
+		return out, cols, detail, err
+	}
 	if len(rows) > scriptRowLimit {
 		return nil, nil, nil, fmt.Errorf("自订算子「%s」最多处理 %d 行，请先筛选或汇总", d.Name, scriptRowLimit)
 	}
@@ -347,15 +393,13 @@ func processCustom(rows []processedRow, columns []engine.Column, step mcpProcess
 			task.Decimals = append(task.Decimals, names[c.Field])
 		}
 	}
+	if err := checkFieldArguments(d, step.call.params, columns); err != nil {
+		return nil, nil, nil, err
+	}
 	for _, p := range d.Parameters {
-		if name, ok := step.call.params[p.Name].(string); ok && p.Type == "field" {
-			if _, exists := fields[name]; !exists && !slices.ContainsFunc(columns, func(c engine.Column) bool { return c.Field == name }) {
-				return nil, nil, nil, missingFieldError{fmt.Sprintf("自订算子「%s」的参数「%s」指定的字段「%s」不在数据中", d.Name, p.Name, name)}
-			}
-			// 参数可以写字段标识，交给脚本的始终是字段名称。
-			if label, ok := names[name]; ok {
-				step.call.params[p.Name] = label
-			}
+		// 参数可以写字段标识，交给脚本的始终是字段名称。
+		if name, ok := step.call.params[p.Name].(string); ok && p.Type == "field" && names[name] != "" {
+			step.call.params[p.Name] = names[name]
 		}
 	}
 	for i, row := range rows {

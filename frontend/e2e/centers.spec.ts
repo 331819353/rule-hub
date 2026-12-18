@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
-import { chainSteps } from '../src/Studio'
 
 /** 限定已授权的本地实例和已登记试点，确保验收不会新增任何来源。 */
 async function signIn(page:Page, baseURL?:string) {
@@ -11,15 +10,6 @@ async function signIn(page:Page, baseURL?:string) {
   const api='/api/v1/admin/records/'+session.contentScope
   return {api, headers:{Origin:baseURL,'X-CSRF-Token':session.csrfToken as string}}
 }
-
-/** 测试带引号、歧义点号、转义和嵌套双侧链的拆分和拼接。 */
-test('算子节点拆分保留右侧链和字面量',()=>{
-  const input='datasource("a.b").filter("field","a.\\"b").sum("v").ratio(datasource("x").sum("y")).scale("0.1")'
-  const calls=chainSteps(input)
-  expect(calls).toHaveLength(5)
-  expect(calls[3]).toBe('.ratio(datasource("x").sum("y"))')
-  expect(calls.join('')).toBe(input)
-})
 
 /** 按实际菜单遍历每页。宽屏和手机屏幕均不能发生文档级横向溢出。 */
 test('六组导航与十七页路由',async({page,baseURL})=>{
@@ -104,6 +94,36 @@ test('自订算子的脚本测试与草稿',async({page,baseURL})=>{
   await page.getByRole('button',{name:'保存草稿'}).click()
   await expect(page).toHaveURL(new RegExp('code='+code))
   const item=(await (await page.request.get(api+'/studio/scripts')).json()).data.items.find((entry:{code:string})=>entry.code===code)
+  expect((await page.request.post(api+'/studio/script-remove',{headers,data:{definition:item.draft.definition,revision:item.draft.revision}})).ok()).toBe(true)
+})
+
+/** 组合算子由两个内置步骤与一组统一入参构成：写死输入字段会指出是哪一步，改用入参后逐步显示结果；只保存草稿，不发布。 */
+test('组合算子的统一入参与逐步测试',async({page,baseURL})=>{
+  const {api,headers}=await signIn(page,baseURL)
+  const code='e2e_'+randomUUID().replaceAll('-','').slice(0,12)
+  await page.goto('/compositions?new=1')
+  await page.getByRole('textbox',{name:/^名称/}).fill('页面验收组合')
+  await page.getByRole('textbox',{name:/^编码/}).fill(code)
+  await page.getByRole('textbox',{name:/^功能描述/}).fill('按金额从高到低取前几行')
+  await page.getByRole('textbox',{name:/^输出结果/}).fill('行数减少到前几名，字段不变')
+  await page.getByRole('button',{name:'添加入参'}).click()
+  await page.getByRole('textbox',{name:'参数 1 名称'}).fill('依据')
+  await page.getByRole('combobox',{name:'参数 1 类型'}).selectOption('field')
+  await page.getByRole('combobox',{name:'添加算子'}).selectOption({label:'排序'})
+  await page.getByRole('button',{name:'添加到末尾'}).click()
+  await page.getByRole('listitem',{name:'步骤 1'}).getByRole('combobox',{name:'字段'}).selectOption({label:'依据'})
+  await page.getByRole('combobox',{name:'添加算子'}).selectOption({label:'取前几行'})
+  await page.getByRole('button',{name:'添加到末尾'}).click()
+  await page.getByRole('listitem',{name:'步骤 2'}).getByRole('textbox',{name:'保留前几行'}).fill('1')
+  await expect(page.getByRole('region',{name:'在算子链中使用'})).toContainText('.'+code+'("依据")')
+  await page.getByRole('textbox',{name:/^测试数据/}).fill('[{"金额": 1},{"金额": 3}]')
+  await page.getByRole('textbox',{name:/^依据/}).fill('金额')
+  await page.getByRole('button',{name:'运行测试'}).click()
+  await expect(page.getByRole('region',{name:'测试结果'})).toContainText('输入 2 行，输出 1 行')
+  await expect(page.getByRole('region',{name:'逐步结果'}).locator('details')).toHaveCount(2)
+  await page.getByRole('button',{name:'保存草稿'}).click()
+  await expect(page).toHaveURL(new RegExp('compositions\\?code='+code))
+  const item=(await (await page.request.get(api+'/studio/script-composites')).json()).data.items.find((entry:{code:string})=>entry.code===code)
   expect((await page.request.post(api+'/studio/script-remove',{headers,data:{definition:item.draft.definition,revision:item.draft.revision}})).ok()).toBe(true)
 })
 

@@ -107,18 +107,17 @@ func TestBusinessAssetLayers(t *testing.T) {
 	}
 }
 
-// TestStudioCompile 从授权字典编制测试链及组合算子，禁止无效顺序、未授权列和嵌套注册。
+// TestStudioCompile 从授权字典编制试算链，拒绝未授权的来源与字段、无效顺序。
 func TestStudioCompile(t *testing.T) {
 	d := chainTestDictionary()
 	d.types = map[string]map[string]string{"sales": {"amount": "decimal", "city": "string", "field": "string"}}
-	spec := studioSpec{Code: "sales_op", Name: "城市销售", Chain: `datasource("sales").group("city").sum("amount")`, Suffix: `.compute("value * 2").rank("desc").limit(1)`, Unit: "元"}
-	m, parents, draft, e := d.studioCompile(spec)
-	if e != nil || len(parents) != 1 || len(m.Steps) != 1 || len(draft.Steps) != 3 {
-		t.Fatal("composition", e)
+	spec := studioSpec{Code: "sales_flow", Name: "城市销售", Chain: `datasource("sales").group("city").sum("amount").rank("desc").limit(1)`, Unit: "元"}
+	if m, parents, e := d.studioCompile(spec); e != nil || len(parents) != 1 || len(m.Steps) != 2 {
+		t.Fatal("chain", e)
 	}
-	for _, bad := range []string{`.use("double_sales",3)`, `.sum("amount")`, `.limit(1)`, `.compute("value;exec()")`} {
-		spec.Suffix = bad
-		if _, _, _, e = d.studioCompile(spec); e == nil {
+	for _, bad := range []string{`datasource("secret").count()`, `datasource("sales").sum("cost")`, `datasource("sales").sum("amount").limit(1)`, `datasource("sales").sum("amount").compute("value;exec()")`} {
+		spec.Chain = bad
+		if _, _, e := d.studioCompile(spec); e == nil {
 			t.Fatal("unsafe or invalid step", bad)
 		}
 	}

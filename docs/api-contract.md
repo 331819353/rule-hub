@@ -19,10 +19,13 @@
 | GET | `/api/v1/topics/{topicCode}/openapi.json` | 获取主题结论接口的 OpenAPI 3.1 契约 |
 | GET | `/api/v1/topics/{topicCode}/conclusions/parameters` | 获取结论接口参数定义 |
 | POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 逐 token 流式输出结论 HTML（只推送 `{"event":"message","answer":...}`，连接关闭即结束）；传 `Prefer: respond-async` 异步提交返回 `202` |
-| GET | `/api/v1/topics/{topicCode}/jobs/{jobId}` | 查询异步结论任务状态 |
+| POST | `/api/v1/topics/{topicCode}/data` | 返回加工后的数据集合，支持分页（JSON） |
+| GET | `/api/v1/topics/{topicCode}/data/{executionId}` | 读取已保存数据结果的其他页 |
+| POST | `/api/v1/topics/{topicCode}/charts` | 返回由加工后数据生成的图表（JSON） |
+| GET | `/api/v1/topics/{topicCode}/jobs/{jobId}` | 查询异步任务状态 |
 | GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
 
-> 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、加工数据服务（`/api/v1/topics/{code}/data*`、`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发布版本生成结论接口参数、示例与分享链接。
+> 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、按服务编码访问的加工数据服务（`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发行版列出开放的接口、参数、示例与分享链接。
 
 ## 本机 HTTP API 示例
 
@@ -499,8 +502,8 @@ X-CSRF-Token: <session-token>
 | 路径 | 请求与结果 |
 | --- | --- |
 | `POST /scenes/{code}/rule-optimization`、`POST /scenes/{sceneCode}/rule-optimization` | 提交 `{draftRevision,drafts:{logic,style},refresh?,suggestion?}`，支持普通 JSON 与 `Accept: application/x-ndjson`。由 DeerFlow 规则润色技能（`rule-polish`，经 `POST /internal/v1/mcp/rule-polish` 的 `get_polish_context` / `submit_polished_rules`）执行，技能只读取规则草稿、数据集名称、登记字段字典（含少量样例取值，不含原始业务行或凭据）与参数。每张卡片带类别 `category`：数据加工阶段的 `calculation` 计算规则、`filter` 过滤规则、`display` 展示规则，以及结论输出阶段的 `render` 样式渲染规则（样式卡片只能是 `display` 或 `render`）。`render` 卡片必须带 `renders: [{datasetId?, description?, conditions?: [{field,op,value}], match?, target: "row"|"field", field?, color?: "red"|"orange"|"yellow"|"green"|"blue"|"gray", bold?, badge?}]`，按顺序取第一条命中规则，字段须在字段字典中。`refresh` 为真且已有保存的润色结果时，技能上下文另含 `previous`（已生成的 `summary`、`logicCards`、`styleCards`、`conflicts`）与可选的 `suggestion`（用户修改建议，不超过 4000 字，超出返回 400），技能以已生成规则为基线按建议增强；润色结果的 `suggestion` 字段保存尚未采纳的建议，新结果不带该字段。润色不生成算子链。返回 `summary`、`logicCards`、`styleCards`、`changes`、`conflicts`、`fieldNotes`、`validationNotes` 与 `draftFingerprint`；智能体不可用时返回 `{fallback:{mode:"original-drafts",message},drafts}`。通过校验的结果自动写入当日 Redis 缓存（`X-RuleHub-Cache: HIT|MISS|BYPASS`）。若发布时当前润色仍存在未解决的 `conflicts`，`POST .../publish` 返回 `422 RULE_OPTIMIZATION_CONFLICTS`。 |
-| `POST /scenes/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度 DeerFlow 智能体（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,charts?,chartNotes?,conclusionError?,conclusionCode?}`，`charts` 由加工结果生成，结构与对外接口 `type=chart` 相同；其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
-| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?,useDrafts?}`，版本预览提交 `{version,params?}`；可选 `type` 为 `data` 或 `chart` 时不生成结论，返回 `{generatedAt,result}`，`result` 与对外接口的数据或图表结构相同，草稿未开放该类型也可预览；支持普通 JSON 与 `Accept: application/x-ndjson`。Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "analysis-topic"`），经 `/internal/v1/mcp/analysis-topic` 并发调度各单元结论（不使用结论缓存，每次请求实时生成），再综合生成主题结论。返回 `{preview?,notices,unitConclusions,topicConclusion?}`，其中 `unitConclusions[]` 包含 `{sectionCode,unit,status ("complete"|"partial"|"missing"|"failed"),notes,conclusion}`。 |
+| `POST /scenes/{code}/rule-conclusion-preview`、`POST /scenes/{sceneCode}/rule-conclusion-preview` | 提交 `{draftRevision,drafts,optimization?,useDrafts?}`，支持普通 JSON 与 `Accept: application/x-ndjson` 实时活动流。Go 校验当前编辑权限与数据集授权后签发短时 `Scoped Execution Token`，调度 DeerFlow 智能体（`skill: "rule-configuration"`）通过 `/internal/v1/mcp/rule-config` 按需读取上下文、执行确定性聚合并提交校验通过的单元结论。返回 `{unitConclusion,datasets,charts?,chartNotes?,conclusionError?,conclusionCode?}`，`charts` 由加工结果生成，结构与对外图表接口相同；其中 `unitConclusion` 采用统一的结构化结论报告形态（`{method?,title,sections,evidence?,styledText?}`），`datasets[]` 返回各数据集状态与统计（`{id,name,status,rows?,error?,errorStatus?,requestId?}`）。原 `rule-application-preview`、`execution-plan`、`published-rule-preview` 与 `output-skills` 接口均已移除。 |
+| `POST /topics/effect-preview`、`POST /topics/{topicCode}/effect-preview` | 草稿预览提交 `{config,draftRevision?,params?,useDrafts?}`，版本预览提交 `{version,params?}`；可选 `type` 为 `data` 或 `chart` 时不生成结论，返回 `{generatedAt,result}`，`result` 与对外数据、图表接口的结构相同（数据不分页，每个集合至多 5000 行、合计至多 20000 行，由页面分页展示），草稿未开放该类型也可预览；支持普通 JSON 与 `Accept: application/x-ndjson`。Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "analysis-topic"`），经 `/internal/v1/mcp/analysis-topic` 并发调度各单元结论（不使用结论缓存，每次请求实时生成），再综合生成主题结论。返回 `{preview?,notices,unitConclusions,topicConclusion?}`，其中 `unitConclusions[]` 包含 `{sectionCode,unit,status ("complete"|"partial"|"missing"|"failed"),notes,conclusion}`。 |
 | `POST /scenes/preview`、`POST /scenes/{sceneCode}/preview` | 分析单元确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,datasetId?,sourceRows?}`，直接由 Go 连接器按当前授权、固定筛选与参数读取样本行（默认上限 100），不经过 LLM 或 Pi Agent。 |
 | `POST /topics/preview`、`POST /topics/{topicCode}/preview` | 分析主题确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,sectionCode?}`，按章节顺序直接由 Go 连接器返回各授权分析单元的样本行。 |
 
@@ -583,11 +586,11 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 ## 对外结论服务接口与 Agent 主题订阅
 
-对外服务仅开放「**结论**」输出，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「数据服务 → 服务授权」按发行版签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
+对外服务开放「**结论**」「**数据**」「**图表**」三个独立接口，并采用**长期有效账号密码换票**机制（移除 30/90 天自动过期）。管理员在「数据服务 → 服务授权」按发行版签发长期凭据（`expiresAt: null`，持续有效直至管理员手动撤销），支持随时重置密码或撤销以立即作废所有已签发票据。
 
 ### 管理端凭据签发、密码重置与撤销
 
-- `POST /api/v1/admin/api-keys`：提交 `{ name, username?, topics }`（`username` 可选，满足 `[A-Za-z0-9._-]{3,64}`，留空时自动生成如 `ak_<random>`；`outputTypes` 仅接受 `["conclusions"]`，省略时默认 `["conclusions"]`；`versions` 为授权的发行版号数组，调用未授权的发行版返回 403，未指定版本时使用生效中的发行版，它未授权时使用已授权中最新的一个；创建时省略 `versions` 表示跟随生效中的发行版，编辑时省略表示保留原有授权）。返回 `{ keyId, name, username, password, prefix, topics, bindings, createdAt, expiresAt: null, tokenEndpoint: "/api/v1/auth/token" }`，密码仅展示一次、库内仅存加盐强哈希。
+- `POST /api/v1/admin/api-keys`：提交 `{ name, username?, topics }`（`username` 可选，满足 `[A-Za-z0-9._-]{3,64}`，留空时自动生成如 `ak_<random>`；`outputTypes` 仅接受 `["conclusions"]`，省略时默认 `["conclusions"]`，表示授权该主题的对外服务，数据与图表接口随所授权的发行版开放；`versions` 为授权的发行版号数组，调用未授权的发行版返回 403，未指定版本时使用生效中的发行版，它未授权时使用已授权中最新的一个；创建时省略 `versions` 表示跟随生效中的发行版，编辑时省略表示保留原有授权）。返回 `{ keyId, name, username, password, prefix, topics, bindings, createdAt, expiresAt: null, tokenEndpoint: "/api/v1/auth/token" }`，密码仅展示一次、库内仅存加盐强哈希。
 
 ```json
 {
@@ -632,12 +635,14 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 | 操作 | 方法与路径 | 说明 |
 | --- | --- | --- |
-| 发现授权主题与版本 | `GET /api/v1/topics` | 返回 `{items:[{topicCode,name,outputs:{conclusions:<version>}}]}` |
-| 读取结论 OpenAPI 契约 | `GET /api/v1/topics/{topicCode}/openapi.json` | 可选 `?serviceVersion=N`，仅声明 `/conclusions` 相关路径与参数 Schema |
-| 读取结论参数定义 | `GET /api/v1/topics/{topicCode}/conclusions/parameters` | 返回该版本声明的检索参数名称、类型、形态（`scalar`/`list`/`range`）、格式与约束 |
-| 同步（SSE）/ 异步查询结论 | `POST /api/v1/topics/{topicCode}/conclusions` | 请求体 `{params,type?,sectionCode?,datasetId?}`，`type` 见下方「输出类型」。流开始前鉴权/限流/参数校验失败仍返回标准 JSON 错误（401/403/404/400/409/429）。默认同步调用返回 HTTP `200`、`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`，**仅输出结论本身**（不返回 `evidence`、`datasets`、`skills`、`sourceRowCount`、`serviceVersion`、`topicCode`、`topicVersion`、`queriedAt` 等内部或原始数据字段）；附请求头 `Prefer: respond-async`（可选 `Idempotency-Key`）返回 `202` JSON 与任务 `Location` |
+| 发现授权主题与版本 | `GET /api/v1/topics` | 返回 `{items:[{topicCode,name,outputs:{conclusions:<version>,data?:<version>,charts?:<version>}}]}`，只列出发行版开放的接口 |
+| 读取 OpenAPI 契约 | `GET /api/v1/topics/{topicCode}/openapi.json` | 可选 `?serviceVersion=N`，声明该发行版开放的接口与参数 Schema |
+| 读取参数定义 | `GET /api/v1/topics/{topicCode}/conclusions/parameters` | 返回该版本声明的检索参数名称、类型、形态（`scalar`/`list`/`range`）、格式与约束。三个接口的参数相同，`/data/parameters`、`/charts/parameters` 返回同样内容 |
+| 同步（SSE）/ 异步查询结论 | `POST /api/v1/topics/{topicCode}/conclusions` | 请求体 `{params,sectionCode?,datasetId?}`。流开始前鉴权/限流/参数校验失败仍返回标准 JSON 错误（401/403/404/400/409/429）。默认同步调用返回 HTTP `200`、`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`，**仅输出结论本身**（不返回 `evidence`、`datasets`、`skills`、`sourceRowCount`、`serviceVersion`、`topicCode`、`topicVersion`、`queriedAt` 等内部或原始数据字段）；附请求头 `Prefer: respond-async`（可选 `Idempotency-Key`）返回 `202` JSON 与任务 `Location` |
 | 查询异步任务状态 | `GET /api/v1/topics/{topicCode}/jobs/{jobId}` | 返回任务状态 `queued`、`running`、`succeeded` 或 `failed`，成功后附 `executionId` |
-| 重取已完成结论 | `GET /api/v1/topics/{topicCode}/executions/{executionId}` | 按当前凭据、订阅与表级数据权限复核后，默认返回纯净结论 JSON `{"title":"...","sections":[...]}`；携带 `Accept: text/event-stream` 时以相同 SSE 事件流输出（归档保留 24 小时） |
+| 查询数据 / 翻页 | `POST /api/v1/topics/{topicCode}/data`、`GET /api/v1/topics/{topicCode}/data/{executionId}` | 见「数据接口与分页」。同样支持 `Prefer: respond-async` |
+| 查询图表 | `POST /api/v1/topics/{topicCode}/charts` | 见「图表接口」。同样支持 `Prefer: respond-async` |
+| 重取已完成结果 | `GET /api/v1/topics/{topicCode}/executions/{executionId}` | 按当前凭据、订阅与表级数据权限复核后返回。结论默认返回 JSON `{"title":"...","sections":[...]}`，携带 `Accept: text/event-stream` 时以相同 SSE 事件流输出；数据按查询参数 `resultId`、`page`、`pageSize` 返回一页；图表返回图表 JSON（归档保留 24 小时） |
 
 #### SSE 结论事件格式（`text/event-stream`）
 
@@ -682,13 +687,36 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
   -d '{"params":{"categories":"冰箱,空调,洗衣机"}}'
 ```
 
-- **输出类型**：`type` 可选 `conclusion`（结论，不填时的默认值）、`data`（数据）、`chart`（图表）。类型无效返回 `400 INVALID_PARAMETERS`；主题当前版本没有开放该类型返回 `409 OUTPUT_TYPE_UNAVAILABLE`。
-  - `data` 与 `chart` 取自各单元经规则加工后的数据集合，不调用模型，只推送一个事件 `{"event":"message","type":"data","data":{…}}` 后关闭连接；运行时失败的事件另带 `error: {code, message}`。异步执行后由执行结果接口返回同样的 `data` 内容。
-  - 数据：`{type,title,datasets:[{sectionCode,sectionTitle,name,columns:[{field,name,type}],rows,total,truncated}]}`。`rows` 以 `field` 为键，数值以字符串传输以保持精度；每个集合至多 5000 行，合计至多 20000 行，超出时 `truncated` 为真。
-  - 图表：`{type,title,charts:[{sectionCode,sectionTitle,dataset,title,kind,categoryName,categories,series:[{name,unit?,data}]}],notes?}`，`kind` 为 `bar` 或 `line`，与绘图库无关。只绘制最终结果：已分组的结果按维度绘制各数值，比率单独成图；未分组的明细按取值较少的字段统计记录数；没有合适分组的在 `notes` 中说明。
-  - 开放哪些类型在发布 Release 时选择，首次发布默认三种都开放；旧版转换来的 Release 只有结论。
-- **鉴权与错误**：流开始前票据缺失、无效、被密码重置/撤销作废或已过期返回 `401`（`UNAUTHENTICATED` / `INVALID_TICKET` / `TICKET_EXPIRED`，提示重新调用 `POST /api/v1/auth/token` 换票）；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
+- **鉴权与错误**：流开始前票据缺失、无效、被密码重置/撤销作废或已过期返回 `401`（`UNAUTHENTICATED` / `INVALID_TICKET` / `TICKET_EXPIRED`，提示重新调用 `POST /api/v1/auth/token` 换票）；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
 - **结论实时生成**：主题结论不做缓存，每次调用都按当前版本、参数与数据权限实时查询并生成；旧配置中的 `dailyCacheEnabled` 字段会被忽略。
+
+### 数据接口与分页
+
+结论、数据、图表是三个独立的接口，不再通过请求体 `type` 选择；向 `/conclusions` 传 `type: "data"` 或 `"chart"` 返回 `400 INVALID_PARAMETERS`。开放哪些接口在发布 Release 时选择，结论始终开放；调用未开放的接口返回 `409 OUTPUT_TYPE_UNAVAILABLE`，旧版转换来的 Release 只有结论。数据与图表取自各单元经规则加工后的数据集合，不调用模型，以普通 JSON 返回，失败时返回标准错误状态码。
+
+`POST /api/v1/topics/{topicCode}/data` 的请求体为 `{params,sectionCode?,datasetId?,resultId?,page?,pageSize?}`。`page` 从 1 开始，`pageSize` 默认 100、最多 1000；不传 `resultId` 时每个数据集合各返回这一页，传入时只返回该集合。
+
+```json
+{
+  "requestId": "req-…", "executionId": "run_…", "expiresAt": "2026-12-19T08:00:00Z",
+  "serviceVersion": 3, "topicVersion": 5, "title": "库存分析",
+  "datasets": [{
+    "resultId": "stock.1", "sectionCode": "stock", "sectionTitle": "库存", "name": "超龄库存明细",
+    "columns": [{"field": "sku", "name": "型号", "type": "string"}, {"field": "qty", "name": "数量", "type": "decimal"}],
+    "rows": [{"sku": "A-01", "qty": "12"}],
+    "total": 2360, "page": 1, "pageSize": 100, "totalPages": 24
+  }]
+}
+```
+
+- **翻页**：`GET /api/v1/topics/{topicCode}/data/{executionId}?resultId=stock.1&page=2&pageSize=100`。首次请求把完整的加工结果保存 24 小时，翻页直接读取，不重新查数和加工，因此各页来自同一份数据，不会重复或遗漏。每页读取都会复核凭据、订阅与数据授权。重新 `POST` 会按最新数据再次加工并产生新的 `executionId`。
+- **行数**：`total` 为完整行数，不截取。单个明细集合最多 50000 行，超过时加工失败并返回错误，不交付部分数据。页码超过 `totalPages` 时 `rows` 为空。
+- **字段**：`rows` 以 `columns[].field` 为键，数值以字符串传输以保持精度。`resultId` 在同一 Release 内固定。`intermediate` 为真表示中间结果，后续步骤还会使用。
+- **错误**：`page`、`pageSize` 超出范围返回 `400 INVALID_PARAMETERS`；`resultId` 不存在返回 `404 RESULT_NOT_FOUND`；执行编号不存在、已到期或不是数据结果返回 `404`。
+
+### 图表接口
+
+`POST /api/v1/topics/{topicCode}/charts` 的请求体为 `{params,sectionCode?,datasetId?}`，返回 `{requestId,executionId,expiresAt,serviceVersion,topicVersion,title,charts:[{sectionCode,sectionTitle,dataset,title,kind,categoryName,categories,series:[{name,unit?,data}]}],notes?}`。`kind` 为 `bar` 或 `line`，与绘图库无关。只绘制最终结果：已分组的结果按维度绘制各数值，比率单独成图；未分组的明细按取值较少的字段统计记录数；没有合适分组的在 `notes` 中说明。
 
 ### Python SDK 与只读 MCP 适配器
 
@@ -716,7 +744,15 @@ except RuleHubError as exc:
     print(exc.status, exc.code, exc.request_id)
 ```
 
-按类型取数：`topic.conclusions(params={}, type="data")` 返回数据集合，`type="chart"` 返回图表数据。
+数据与图表是独立的方法：
+
+```python
+page = topic.data(params={"categories": "冰箱"}, page_size=200)           # 每个数据集合的第一页
+more = topic.data_page(page["executionId"], result_id="stock.1", page=2, page_size=200)
+for row in topic.iter_rows({"categories": "冰箱"}, "stock.1"):            # 自动翻页读完一个集合
+    print(row)
+charts = topic.charts(params={"categories": "冰箱"})["charts"]
+```
 
 对于耗时结论查询，可使用 `topic.query("conclusions", params={}, respond_async=True, idempotency_key="...")`（返回 `202` 任务），再通过 `topic.job(job["jobId"])` 轮询状态并用 `topic.execution(execution_id)` 取回纯净结论 `{"title", "sections"}`。
 
@@ -724,9 +760,10 @@ except RuleHubError as exc:
 
 | 工具名 | 说明 |
 | --- | --- |
-| `discover_topics` | 列出获授权的分析主题及结论服务版本号 |
-| `get_contract` | 按 `output="conclusions"` 与 `service_version` 获取 OpenAPI 3.1 契约 |
-| `query_output` | 按 `output="conclusions"`、`service_version` 与 `params`（可选 `section_code`/`dataset_id`/`result_type`）消费 SSE 并返回结论、数据或图表，默认为结论 `{"title","sections"}` |
+| `discover_topics` | 列出获授权的分析主题及各接口的服务版本号 |
+| `get_contract` | 按 `output`（`conclusions`、`data`、`charts`）与 `service_version` 获取 OpenAPI 3.1 契约 |
+| `query_output` | 按 `output`（`conclusions`、`data`、`charts`）、`service_version` 与 `params`（可选 `section_code`/`dataset_id`，数据另有 `page_size`）返回结论 HTML、数据第一页或图表 |
+| `get_data_page` | 按 `execution_id`、`result_id` 与 `page` 读取已保存数据结果的其他页 |
 | `get_execution` | 按 `topic_code` 与 `execution_id` 重取已完成执行的纯净结论 |
 
 运行 `python3 -m unittest discover -s sdk` 可执行 SDK 客户端与工具契约回归（已安装 `requirements-mcp.txt` 时自动执行完整 stdio MCP 协议回归）。
@@ -813,13 +850,13 @@ datasource("订单")
 | `POST /datasets/preview` | 提交 `spec` 预览未保存定义，或提交 `id` 读取指定修订。数据库数据集可选 `fieldValues`，接口数据集可选 `apiInputs`。两者均可追加 `filters` 过滤返回结果，`params` 按已声明的过滤或加工参数编码覆盖本次默认值。统计匹配记录的行数、重复行和空值，最多返回 60 行。 |
 | `DELETE /datasets/{tableId}` | 检查场景历史、派生数据集和流程。还有引用返回 409。 |
 | `GET /studio` | 返回已授权的最新数据集及字段、各输入修订的 `datasetParameters`、可选算子、个人草稿、已注册版本和最近执行记录。 |
-| `POST /studio/design` | `{spec,instruction,designOperator}`。默认生成整链，`designOperator=true` 时生成可封装的结果步骤。此操作不保存、不发布。 |
 | `POST /studio/check`、`/studio/test` | `{spec,revision?,params?,mode?}`。检查返回规范化链和当前链实际使用的 `previewParameters`。试算返回 `run`、`trace` 及最多 100 行。检查 `run.error` 判断数据与首项预期，运行历史只存配置和统计。`mode=step` 的局部试算不能用于发布。 |
 | `POST /studio/save`、`/studio/publish` | `{spec,revision,proof?,params?,refreshParents?}`。新草稿修订填 0。发布须在 30 分钟内传回同一账号、定义、输入修订、授权以及参数的成功试算编号 `proof=run.id`，只可使用一次。切换到最新上游需明确指定 `refreshParents=true` 并重新核验。 |
 | `GET /studio/scripts` | 当前账号的自订算子：`{items:[{code,versions,draft?}],categories,template,modules}`，定义含 `name`、`description`、`category`、`parameters`、`output`、`script` 与由平台生成的链路写法 `example` |
 | `POST /studio/script-test` | `{definition,test:{rows,params}}`，在隔离环境执行一次。脚本报错也返回 200，`ok=false` 并给出 `message` 与 `error.line`；通过时返回输出、字段变化 `changes`、编排 Agent 读到的 `agentCard` 与 30 分钟内有效的 `proof` |
 | `POST /studio/script-save`、`/studio/script-publish`、`/studio/script-remove` | 保存草稿、发布新版本（需当前内容的 `proof`）、删除草稿，均提交 `{definition,test,revision}` |
-| `POST /studio/script-design` | `{requirement,definition,test,history,keepRows}`，由 DeerFlow `operator-authoring` 技能编写或在 `definition` 的基础上继续修改，并自行测试。`Accept: application/x-ndjson` 时逐条推送工作日志。只返回建议与改动说明 `summary`，不保存。`history` 为之前各轮的 `{requirement,reply}`；`keepRows=true` 时沿用传入的测试数据。仅向模型提供测试数据的字段名称与类型 |
+| `GET /studio/script-composites` | 当前账号的组合算子：`{items:[{code,versions,draft?}],categories,operators}`。`operators` 是可以作为步骤的已发布自订算子版本（不含脚本）。定义以 `flow` 代替 `script`，并含封存的 `operators` |
+| `POST /studio/script-design` | `{requirement,definition,test,history,keepRows,composite?}`，由 DeerFlow `operator-authoring` 技能编写或在 `definition` 的基础上继续修改，并自行测试；`composite=true` 或 `definition` 含 `flow` 时由 `operator-composition` 技能组合。`Accept: application/x-ndjson` 时逐条推送工作日志。只返回建议与改动说明 `summary`，不保存。`history` 为之前各轮的 `{requirement,reply}`；`keepRows=true` 时沿用传入的测试数据。仅向模型提供测试数据的字段名称与类型 |
 | `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
 
 基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`；与同一数据集内另一同类型字段比较时填 `rightFieldId`。文本字段也可用 `gt`/`gte`/`lt`/`lte`，按字符逐位比较（适合定长编码、年月），不下推到数据库，读取后统一过滤。`in`/`notIn` 的 `value` 为同类型数组，按任一值精确匹配；`contains`/`notContains` 的 `value` 可为单个关键词或关键词数组，包含任一即“包含”，“不包含”要求全部不出现。多值运算符只接受固定值。参数只能使用统一参数：`valueSource=shared`、`parameter` 填资产标识。局部参数属于分析单元，数据集过滤提交 `valueSource=local` 会被拒绝；已有旧定义中的局部参数仍可读取。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
@@ -846,7 +883,34 @@ datasource("订单")
 }
 ```
 
-将示例中的编码和字段替换为授权目录中的值。没有 `suffix` 时发布为加工数据集。添加 `"suffix":".compute(\"value * 2\").rank(\"desc\")"` 后只封装该后缀，输入链用于测试。自订或组合算子限 1 至 8 个内置结果步骤，以 `.use("编号",版本)` 引用。
+将示例中的编码和字段替换为授权目录中的值，发布后成为加工数据集。早期以数值结果步骤封装的算子（`.use("编号",版本)`）只供已发布的规则继续执行，不再提供创建与列表。
+
+组合算子定义示例
+
+```json
+{
+  "definition": {
+    "code": "customer_rank", "name": "客户应收排名", "category": "order",
+    "description": "按客户汇总净应收并取前几名", "output": "每个客户一行，新增净应收合计，从高到低",
+    "parameters": [
+      {"name": "客户", "type": "field"}, {"name": "应收金额", "type": "field"}, {"name": "优惠金额", "type": "field"},
+      {"name": "前几名", "type": "number", "default": 10}
+    ],
+    "flow": [
+      {"op": "derive", "field": "净应收", "expr": "{input:应收金额} - {input:优惠金额}"},
+      {"op": "aggregate", "groupBy": ["{input:客户}"], "metrics": [{"op": "sum", "field": "净应收", "alias": "净应收合计"}]},
+      {"op": "sort", "orderBy": [{"field": "净应收合计", "direction": "desc"}]},
+      {"op": "limit", "count": "{input:前几名}"}
+    ]
+  },
+  "test": {"rows": [{"客户名称": "甲", "应收": 100, "优惠": 10}], "params": {"客户": "客户名称", "应收金额": "应收", "优惠金额": "优惠"}}
+}
+```
+
+- `flow` 为 2 至 8 步，结构与分析单元的加工步骤相同，可用 `filter`、`derive`、`aggregate`、`sort`、`select`、`limit`、`window`、`compare_period`、`pivot` 与 `custom`（已发布的自订算子，含 `operator`、`version`、`args`）。不支持关联其他数据集，也不能嵌套组合算子。
+- `{input:名称}` 引用统一入参，可用于字段、比较值、数字、算子参数与表达式，类型须相符；每个入参至少使用一次。输入数据的字段必须通过 `field` 类型的入参传入，步骤中直接写出输入字段时测试不通过。
+- `script-test` 另返回 `steps`（每一步的行数、字段、新增与移除的字段、至多 20 行），未通过时 `step` 为出错的步骤序号。
+- 发布时封存所用自订算子的完整定义。`custom` 步骤调用组合算子的方式与自订算子相同，执行记录的 `detail.steps` 列出内部各步。
 
 规则润色只把逻辑与样式草稿整理为计算、过滤、展示、样式渲染四类卡片（`logicCards`、`styleCards` 的 `category`），并附断言与表述核对，不生成算子链。算子链在发布时由润色后的规则独立编制两路，试算比对一致后冻结。旧版润色保存的 `operatorChains`、`chainNote` 仍可读取，但不再参与编制。只筛选、排序或截取而不汇总的规则编制为明细输出：结果按行列交付（最多 1000 行，注明完整行数），试算时两路逐行核对，发布对话框展示前 20 行。发布后的明细表按样式渲染规则逐行套用安全行内样式；全部润色为样式渲染规则的规则（覆盖矩阵 `rendered: true`）不需要算子链覆盖。
 

@@ -2,7 +2,6 @@ import { BookOpen, FileCode2, Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
 import { PLATFORM_TITLE } from './Brand'
-import { outputTypes } from './outputTypes'
 import { formatListExampleValue, formatParameterValue } from './parameterAssetConfig'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
@@ -14,7 +13,7 @@ type Field = { path: string; type: string; description: string }
 type Section = { code: string; title: string; parameterGroups?: Array<{ datasetId: string; parameters: string[] }> }
 type Operation = {
   title: string; method: 'GET' | 'POST'; path: string; responseContentType?: string; parameterEndpoint?: string; parameters?: Parameter[]
-  constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]; types?: string[]
+  constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]; output?: 'conclusions' | 'data' | 'charts'
 }
 type TopicDocument = { name: string; topicCode: string; topicVersion: number; operations: Operation[] }
 type ManagedDocument = { document: TopicDocument; sharePath: string }
@@ -37,22 +36,22 @@ const sseResponseExample = [
   'data: {"event":"message","answer":"</p></section>"}',
 ].join('\n')
 
-const dataResponseExample = 'data: {"event":"message","type":"data","data":{"type":"data","title":"主题名称","datasets":[{"sectionCode":"sales","sectionTitle":"销售","name":"区域汇总","columns":[{"field":"region","name":"区域","type":"string"},{"field":"amount","name":"金额","type":"decimal"}],"rows":[{"region":"华东","amount":"1280.50"}],"total":1,"truncated":false}]}}'
-const chartResponseExample = 'data: {"event":"message","type":"chart","data":{"type":"chart","title":"主题名称","charts":[{"sectionCode":"sales","sectionTitle":"销售","dataset":"区域汇总","title":"各区域的金额","kind":"bar","categoryName":"区域","categories":["华东","华南"],"series":[{"name":"金额","data":[1280.5,960]}]}]}}'
-
-/** 请求体 type 的可选值说明；只有一种类型时不显示。 */
-function ResultTypeTable({ types }: { types: string[] }) {
-  return <>
-    <h3>输出类型</h3>
-    <p className="muted">在请求体中用 <code>type</code> 选择，与 <code>params</code> 同级；不填时返回结论。</p>
-    <TableScroll label="输出类型"><table>
-      <thead><tr><th scope="col">type</th><th scope="col">类型</th><th scope="col">说明</th></tr></thead>
-      <tbody>{outputTypes.filter(type => types.includes(type.id)).map(type => <tr key={type.id}>
-        <th scope="row"><code>{type.id}</code></th><td>{type.name}</td><td>{type.note}</td>
-      </tr>)}</tbody>
-    </table></TableScroll>
-  </>
-}
+/** 数据接口的响应示例：第一页，另有两页可凭 executionId 读取。 */
+const dataResponseExample = JSON.stringify({
+  requestId: 'req-…', executionId: 'run_…', expiresAt: '2030-01-02T00:00:00Z', serviceVersion: 1, topicVersion: 1, title: '主题名称',
+  datasets: [{
+    resultId: 'sales.1', sectionCode: 'sales', sectionTitle: '销售', name: '区域汇总',
+    columns: [{ field: 'region', name: '区域', type: 'string' }, { field: 'amount', name: '金额', type: 'decimal' }],
+    rows: [{ region: '华东', amount: '1280.50' }], total: 230, page: 1, pageSize: 100, totalPages: 3,
+  }],
+}, null, 2)
+const chartResponseExample = JSON.stringify({
+  requestId: 'req-…', executionId: 'run_…', expiresAt: '2030-01-02T00:00:00Z', serviceVersion: 1, topicVersion: 1, title: '主题名称',
+  charts: [{
+    sectionCode: 'sales', sectionTitle: '销售', dataset: '区域汇总', title: '各区域的金额', kind: 'bar', categoryName: '区域',
+    categories: ['华东', '华南'], series: [{ name: '金额', data: [1280.5, 960] }],
+  }],
+}, null, 2)
 
 function isSSEOperation(operation: Operation) {
   return operation.responseContentType?.includes('text/event-stream') || operation.path.endsWith('/conclusions')
@@ -69,11 +68,20 @@ function buildCurlExample(apiBase: string, operation: Operation, example: JsonOb
     `  -d '{"username":"<USERNAME>","password":"<PASSWORD>"}' | jq -r '.accessToken')`,
     '',
     sse ? '# 2. 携带票据流式获取结论（SSE）' : '# 2. 携带票据调用接口',
-    `curl -N -X ${operation.method} '${url}' \\`,
+    `curl ${sse ? '-N ' : ''}-X ${operation.method} '${url}' \\`,
     `  -H "Authorization: Bearer \${ACCESS_TOKEN}" \\`,
     ...(sse ? [`  -H 'Accept: text/event-stream' \\`] : []),
     `  -H 'Content-Type: application/json' \\`,
     `  -d '${payload.replaceAll("'", "'\\''")}'`,
+  ].join('\n')
+}
+
+/** 凭首次返回的执行编号读取指定数据集合的第二页。 */
+function buildPageExample(apiBase: string, operation: Operation) {
+  const url = new URL(operation.path.replace(/^\//, ''), apiBase).href
+  return [
+    `curl '${url}/<EXECUTION_ID>?resultId=<RESULT_ID>&page=2&pageSize=100' \\`,
+    `  -H "Authorization: Bearer \${ACCESS_TOKEN}"`,
   ].join('\n')
 }
 
@@ -177,14 +185,17 @@ function DocumentContent({ document }: { document: TopicDocument }) {
         <Guidance className="topic-api-auth">
           <p>接口采用<strong>长期账号密码换票</strong>鉴权（无固定过期天数，直至手动撤销）：</p>
           <p>1. 调用 <code>POST /api/v1/auth/token</code> 提交 <code>{'{"username":"<USERNAME>","password":"<PASSWORD>"}'}</code>，获取临时访问票据 <code>accessToken</code>（默认 1 小时有效，到期可重新换票）。</p>
-          <p>2. 调用结论接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）；结论接口默认以 SSE（<code>text/event-stream</code>）流式输出最终结论，不包含证据快照或内部元数据。</p>
+          <p>2. 调用各接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）。结论、数据、图表是各自独立的接口：结论以 SSE（<code>text/event-stream</code>）流式输出，数据与图表返回 JSON，数据支持分页。</p>
         </Guidance>
       </div>
     </Card>
     {document.operations.map(operation => {
       const parameters = operation.parameters ?? []
       const sse = isSSEOperation(operation)
-      const example: JsonObject = { params: Object.fromEntries(parameters.map(parameter => [parameter.name, exampleValue(parameter)])) }
+      const example: JsonObject = {
+        params: Object.fromEntries(parameters.map(parameter => [parameter.name, exampleValue(parameter)])),
+        ...(operation.output === 'data' ? { page: 1, pageSize: 100 } : {}),
+      }
       const opKey = `${operation.method} ${operation.path}`
       const curlCommand = buildCurlExample(apiBase, operation, example, sse)
       const visibleFields = sse
@@ -211,7 +222,6 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               <h3>请求参数</h3>
               {parameters.length > 0 ? <ParameterTable parameters={parameters} /> : <p className="muted">此接口的 params 对象可以为空。</p>}
               {operation.constraints?.map(({ left, right }) => <p className="muted" key={`${left}/${right}`}><code>{left}</code> 须早于或小于 <code>{right}</code>。</p>)}
-              {(operation.types?.length ?? 0) > 1 && <ResultTypeTable types={operation.types ?? []} />}
               <h3>请求格式示例</h3>
               <p className="muted">{parameters.length ? '在 params 中按编码分别传值，清单参数支持英文或中文逗号分隔（如 a,b,c），选填参数可省略。' : '发送 JSON 请求体。'}</p>
               <pre className="topic-api-example">{JSON.stringify(example, null, 2)}</pre>
@@ -222,22 +232,29 @@ function DocumentContent({ document }: { document: TopicDocument }) {
                 </Button>
               </div>
               <pre className="topic-api-code-block">{curlCommand}</pre>
+              {operation.output === 'data' && <>
+                <h3>翻页示例</h3>
+                <p className="muted">把首次返回的 <code>executionId</code> 与 <code>resultId</code> 填入，读取其余各页。</p>
+                <pre className="topic-api-code-block">{buildPageExample(apiBase, operation)}</pre>
+              </>}
             </div>}
             <div className="fields">
               <h3>{sse ? 'SSE 返回事件与结论字段' : '返回字段'}</h3>
               <ResponseFields fields={fields} label={operation.title + (sse ? ' SSE 返回事件与结论字段' : '返回字段')} />
               {sse && <>
                 <h3>SSE 响应示例</h3>
-                <p className="muted">结论（默认）：按序推送 HTML 片段，不附带证据明细或内部元信息。</p>
+                <p className="muted">按序推送 HTML 片段，不附带证据明细或内部元信息。</p>
                 <pre className="topic-api-code-block">{sseResponseExample}</pre>
-                {operation.types?.includes('data') && <><p className="muted">数据（<code>type: "data"</code>）</p><pre className="topic-api-code-block">{dataResponseExample}</pre></>}
-                {operation.types?.includes('chart') && <><p className="muted">图表（<code>type: "chart"</code>）</p><pre className="topic-api-code-block">{chartResponseExample}</pre></>}
+              </>}
+              {(operation.output === 'data' || operation.output === 'charts') && <>
+                <h3>响应示例</h3>
+                <pre className="topic-api-code-block">{operation.output === 'data' ? dataResponseExample : chartResponseExample}</pre>
               </>}
             </div>
           </div>
           {!!operation.sections?.length && <div className="fields">
             <h3>可选章节清单</h3>
-            <p className="muted">如需仅获取单个分析单元的结论，可在请求体传入对应的 <code>sectionCode</code>，响应同样以 SSE 仅输出该章节结论。</p>
+            <p className="muted">如需仅获取单个分析单元的结果，可在请求体传入对应的 <code>sectionCode</code>。</p>
             {operation.sections.map(section => <section key={section.code} className="fields topic-api-section">
               <h4>{section.title} <code>{section.code}</code></h4>
               {section.parameterGroups?.map((group, index) => <p key={index}>数据集 <code>{group.datasetId}</code> 将
@@ -321,8 +338,8 @@ export function SharedTopicAPIDocument() {
   const unavailable = !valid || result.error instanceof APIError && result.error.status === 404
 
   return <main className="shared-topic-api-document">
-    <PageHead title={`${PLATFORM_TITLE} · 对外结论接口文档`}
-      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题对外流式结论接口契约'}
+    <PageHead title={`${PLATFORM_TITLE} · 对外接口文档`}
+      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题的结论、数据与图表接口'}
       actions={<a className="button" href={withBase('/topics')}>进入{PLATFORM_TITLE}</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
       : result.loading ? <Loading shape="detail" label="正在读取接口文档" />

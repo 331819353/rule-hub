@@ -32,7 +32,7 @@ export function appendPiActivity(pages: PiActivity[], event: PiActivity, sameReq
 // result), with its time. A streaming line is updated in place. The list
 // follows the newest line until the reader scrolls up, and resumes once the
 // reader scrolls back to the bottom.
-export function PiAgentActivity({ pages, running, task }: { pages: PiActivity[]; running: boolean; task: '润色' | '效果预览' | '算子编写' }) {
+export function PiAgentActivity({ pages, running, task }: { pages: PiActivity[]; running: boolean; task: '润色' | '效果预览' | '算子编写' | '算子组合' }) {
   const list = useRef<HTMLOListElement>(null)
   const following = useRef(true)
   const latest = pages.at(-1)

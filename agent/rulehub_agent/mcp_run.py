@@ -61,6 +61,7 @@ SKILL_LABELS = {
     "arbitration": "争议仲裁",
     "rule-polish": "规则润色",
     "operator-authoring": "算子编写",
+    "operator-composition": "算子组合",
     "rule-review": "规则独立复核",
 }
 SUBMIT_TOOLS = {
@@ -70,6 +71,7 @@ SUBMIT_TOOLS = {
     "arbitration": "submit_verdicts",
     "rule-polish": "submit_polished_rules",
     "operator-authoring": "submit_operator",
+    "operator-composition": "submit_composition",
     "rule-review": "submit_review",
 }
 CONTEXT_TOOLS = {
@@ -79,9 +81,10 @@ CONTEXT_TOOLS = {
     "arbitration": "get_arbitration_context",
     "rule-polish": "get_polish_context",
     "operator-authoring": "get_operator_request",
+    "operator-composition": "get_composition_request",
     "rule-review": "get_review_request",
 }
-CONTEXT_READ_TOOLS = {"get_polish_context", "get_operator_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+CONTEXT_READ_TOOLS = {"get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
     "process_dataset": "加工数据集",
@@ -89,6 +92,8 @@ TOOL_LABELS = {
     "verify_processing": "核验加工结果",
     "compute": "精确计算",
     "query_dataset": "查询聚合数据",
+    "search_operators": "检索可用算子",
+    "request_operator": "请求开发算子",
     "submit_unit_conclusion": "提交单元结论",
     "get_unit_context_part": "分批读取单元上下文",
     "get_group_findings": "读取分组分析发现",
@@ -107,6 +112,9 @@ TOOL_LABELS = {
     "get_operator_request": "读取编写要求",
     "test_operator": "测试算子",
     "submit_operator": "提交算子",
+    "get_composition_request": "读取组合要求",
+    "test_composition": "逐步测试",
+    "submit_composition": "提交组合算子",
     "get_review_request": "读取待复核的规则",
     "submit_review": "提交复核结果",
 }
@@ -726,10 +734,11 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取任务，只依据规则文字与字段字典完成，再调用 {submit} 一次性提交全部规则。\n"
                 f"- 字段只能取自字段字典；没有可写内容的规则也要提交空数组。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部规则，不要仅用纯文本结束。{suffix}")
-    if skill == "operator-authoring":
-        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取要求，写出完整内容后用 test_operator 测试，"
+    if skill in ("operator-authoring", "operator-composition"):
+        test = "test_operator" if skill == "operator-authoring" else "test_composition"
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取要求，写出完整内容后用 {test} 测试，"
                 f"通过且输出符合要求后调用 {submit} 提交。测试次数有限，每次先想清楚再改。\n"
-                f"- test_operator 与 {submit} 都要提交完整内容，不能只给改动部分；{submit} 每轮仅调用一次。\n"
+                f"- {test} 与 {submit} 都要提交完整内容，不能只给改动部分；{submit} 每轮仅调用一次。\n"
                 "- 说明、注释与 summary 使用简体中文；字段名称与用户给出的名称原样保留。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交，不要仅用纯文本结束。{suffix}")
     design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
@@ -762,6 +771,8 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
         body = f"先调用 {context} 读取任务与规则文字，独立写出断言或判定逻辑，并通过 {submit} 提交全部规则。"
     elif skill == "operator-authoring":
         body = f"先调用 {context} 读取要求、模板与当前内容，写好或改好算子后用 test_operator 测试并修正，再通过 {submit} 提交。"
+    elif skill == "operator-composition":
+        body = f"先调用 {context} 读取要求、可用算子与当前内容，写好或改好步骤与统一入参后用 test_composition 逐步测试并修正，再通过 {submit} 提交。"
     elif skill == "arbitration":
         body = f"先调用 {context} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 {submit} 为每个编号提交裁定。"
     elif skill == "recompute":

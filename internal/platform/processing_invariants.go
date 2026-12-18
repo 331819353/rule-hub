@@ -54,7 +54,7 @@ var unitPattern = regexp.MustCompile(`[(（](元|万元|亿元|万|亿|%)[)）]`
 func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, report *verificationReport) {
 	columns := append(slices.Clone(src.Columns), p.Columns...)
 	sorted := false
-	for _, step := range p.Steps {
+	for _, step := range expandSteps(p.Steps) {
 		switch step.Op {
 		case "sort":
 			sorted = true
@@ -82,7 +82,7 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 
 // aggregatesRows reports whether p summed or counted several rows into one.
 func aggregatesRows(p *processedDataset) bool {
-	for _, step := range p.Steps {
+	for _, step := range expandSteps(p.Steps) {
 		if step.Op != "aggregate" && step.Op != "pivot" {
 			continue
 		}
@@ -305,14 +305,14 @@ func checkTotalRows(p *processedDataset, src conclusionDatasetInput, report *ver
 // firstRuleRef is the rule the dataset's aggregate step implements, or the
 // first rule any of its steps names.
 func firstRuleRef(p *processedDataset) string {
-	for _, s := range p.Steps {
-		if s.Op == "aggregate" && s.RuleRef != "" {
-			return s.RuleRef
+	for _, s := range expandSteps(p.Steps) {
+		if refs := ruleRefs(s.RuleRef); s.Op == "aggregate" && len(refs) > 0 {
+			return refs[0]
 		}
 	}
 	for _, s := range p.Steps {
-		if s.RuleRef != "" {
-			return s.RuleRef
+		if refs := ruleRefs(s.RuleRef); len(refs) > 0 {
+			return refs[0]
 		}
 	}
 	return ""

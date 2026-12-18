@@ -5,7 +5,9 @@ import { Button, DialogHeading, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
 /** 流程图使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
-type FlowStep = Omit<ProcessedStep, 'inputRows' | 'outputRows'> & { inputRows?: number; outputRows?: number; title?: string; summary?: string }
+type FlowStep = Omit<ProcessedStep, 'inputRows' | 'outputRows'> & { inputRows?: number; outputRows?: number; title?: string; summary?: string
+  /** 组合算子展开后的步骤，由服务端给出。 */
+  steps?: FlowStep[] }
 /** 流程图使用的一组步骤及其结果，编排结果与已发布的链路共用。 */
 type FlowDataset = Pick<ProcessedDataset, 'id' | 'name' | 'input' | 'source' | 'sourceName' | 'supersededBy' | 'joinedNames' | 'columns'> &
   { rowCount?: number; output?: string; steps: FlowStep[] }
@@ -30,7 +32,7 @@ type ChainNode = {
 type ChainEdge = { from: string; to: string }
 type ChainGraph = { nodes: ChainNode[]; edges: ChainEdge[] }
 /** 一组数据集的加工链路；被关联的数据集并入使用它的那一组。rules 是这组链路实现的规则。 */
-type DatasetChain = { id: string; name: string; graph: ChainGraph; rules: { ref: string; title: string }[] }
+type DatasetChain = { id: string; name: string; graph: ChainGraph; rules: { ref: string; title: string }[]; composites: FlowStep[] }
 
 // 节点与间距的固定尺寸（像素）。连线按这些尺寸计算，样式表中的节点尺寸由行内样式写入，保持一致。
 const nodeWidth = 232
@@ -131,6 +133,24 @@ function stepRefs(step: FlowStep): string[] {
   return step.ruleRef?.match(/[A-Za-z]+\d+/g) ?? []
 }
 
+/** 组合算子内部的步骤：已发布链路由服务端展开，本次编排取自执行记录。 */
+function innerSteps(step: FlowStep): FlowStep[] {
+  return step.steps ?? records(step.detail?.steps).map((item, index) => ({
+    index: index + 1, op: textValue(item.op), title: item.op === 'custom' ? textValue(item.name) : undefined,
+    detail: item.detail as Record<string, unknown>, inputRows: Number(item.inputRows), outputRows: Number(item.outputRows),
+  }))
+}
+
+/** 组合算子的展开内容，列在流程图下方；图中仍是一个节点。 */
+function CompositeDetails({ steps }: { steps: FlowStep[] }) {
+  return <>{steps.map((step, index) => {
+    const inner = innerSteps(step)
+    return <details className="chain-composite" key={index}><summary>组合算子「{describeNodes(step, field => field, id => id)[0].title}」的 {inner.length} 个步骤</summary>
+      <ol>{inner.map(item => <li key={item.index}>{describeNodes(item, field => field, id => id).map(part => part.title + (part.detail ? '：' + part.detail : '')).join('，')}
+        {item.outputRows !== undefined && <small>{item.inputRows} → {item.outputRows} 行</small>}</li>)}</ol></details>
+  })}</>
+}
+
 /** 被其他加工结果直接使用（作为输入或关联对象）的结果集编号：它们是中间步骤，不是最终输出。 */
 function consumedIds(items: FlowDataset[]): Set<string> {
   return new Set(items.flatMap(item => [item.input, ...item.steps.filter(step => step.op === 'join').map(step => textValue(step.detail?.with))]
@@ -207,6 +227,16 @@ function buildGraph(targets: FlowDataset[], all: Map<string, FlowDataset>, datas
   return { nodes: [...nodes.values()].map(node => ({ ...node, lane: order.indexOf(node.lane) })), edges }
 }
 
+/** 一个结果的全部来路上的步骤，包括它引用的其他加工结果。 */
+function lineage(item: FlowDataset, all: Map<string, FlowDataset>, visited = new Set<string>()): FlowStep[] {
+  if (visited.has(item.id)) return []
+  visited.add(item.id)
+  return [item.input, ...item.steps.map(step => step.op === 'join' ? textValue(step.detail?.with) : '')].flatMap(id => {
+    const upstream = all.get(id)
+    return upstream ? lineage(upstream, all, visited) : []
+  }).concat(item.steps)
+}
+
 /**
  * 按数据集整理加工链路：最终输出按其主数据集归组，同一数据集的全部加工画在一张图里，每条链路只出现一次。
  * 只为关联而加工的数据集没有自己的输出，随使用它的链路一起画出，并列在组名中。
@@ -232,7 +262,7 @@ function datasetChains(items: FlowDataset[], verification: Pick<ProcessingVerifi
     const own = named.get(id) ?? id
     const sources = graph.nodes.filter(node => node.kind === 'source').map(node => node.title)
     return {
-      id, graph, name: [...new Set([own, ...sources])].join('、'),
+      id, graph, composites: targets.flatMap(target => lineage(target, all)).filter((step, index, list) => innerSteps(step).length > 0 && list.indexOf(step) === index), name: [...new Set([own, ...sources])].join('、'),
       rules: [...new Set(graph.nodes.flatMap(node => node.refs))].map(ref => ({ ref, title: titles.get(ref) ?? '' })),
     }
   })
@@ -305,6 +335,7 @@ function ChainSections({ chains }: { chains: DatasetChain[] }) {
     {chains.map(chain => <section key={chain.id} aria-label={chain.name}>
       <h3>{chain.name}</h3>
       <ChainDiagram graph={chain.graph} label={chain.name + '的加工流程图'} />
+      <CompositeDetails steps={chain.composites} />
       {chain.rules.length > 0 && <ul className="chain-rules">{chain.rules.map(rule =>
         <li key={rule.ref}><span className="chain-ref">{rule.ref}</span>{rule.title}</li>)}</ul>}
     </section>)}

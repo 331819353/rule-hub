@@ -24,30 +24,6 @@ func chainTestDictionary() chainDictionary {
 	}
 }
 
-// TestStudioGrouping 从授权元数据核对不同语言、排序、重名和编辑已有链，不查询业务数据。
-func TestStudioGrouping(t *testing.T) {
-	d := chainTestDictionary()
-	const base = `datasource("sales")`
-	for _, tc := range []struct{ chain, instruction, want string }{
-		{base, "请按城市汇总各客户金额，按金额从高到低排列", "city"},
-		{base, "按區域彙總金額", "field"},
-		{base, "按同名汇总金额", ""},
-		{base, "按未知列汇总金额", ""},
-		{base, "按城市和月份汇总金额", ""},
-		{base, "按城市汇总金额，再按月份统计", ""},
-		{base, "按城市汇总金额，细分到客户", ""},
-		{base + `.group("月份","城市").sum("金额").sort("desc")`, "按城市汇总金额", "city"},
-		{base + `.group("月份").count()`, "保留月份，增加按城市汇总金额", ""},
-		{base + `.filter("城市","台北").count()`, "按城市汇总金额", ""},
-		{`datasource("missing")`, "按城市汇总金额", ""},
-	} {
-		source, group := d.studioGrouping(tc.chain, tc.instruction)
-		if group != tc.want || group != "" && source != "sales" {
-			t.Errorf("%s %s: unexpected %q / %q", tc.chain, tc.instruction, source, group)
-		}
-	}
-}
-
 // TestOperatorLibraryApplications 每张卡片的四项业务属性都需非空，展示的写法必须通过真实的签名解析。
 func TestOperatorLibraryApplications(t *testing.T) {
 	d := chainTestDictionary()

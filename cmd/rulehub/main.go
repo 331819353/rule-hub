@@ -113,6 +113,18 @@ func run() error {
 	if err := api.ConfigureRulePolisher(polishURL, polishModel, polishAPIKey); err != nil {
 		return err
 	}
+	// 算子向量检索只需填写模型名称，地址与密钥默认沿用共用模型网关。
+	operatorKey, err := resolveModelAPIKey(
+		"RULEHUB_OPERATOR_EMBEDDING_API_KEY", "RULEHUB_OPERATOR_EMBEDDING_API_KEY_FILE",
+		"RULEHUB_PI_MODEL_API_KEY", "RULEHUB_PI_MODEL_API_KEY_FILE",
+	)
+	if err != nil {
+		return err
+	}
+	operatorURL := firstNonEmpty(os.Getenv("RULEHUB_OPERATOR_EMBEDDING_URL"), strings.TrimSuffix(strings.TrimSuffix(os.Getenv("RULEHUB_PI_MODEL_URL"), "/"), "/chat/completions")+"/embeddings")
+	if err := api.ConfigureOperatorSearch(operatorURL, os.Getenv("RULEHUB_OPERATOR_EMBEDDING_MODEL"), operatorKey); err != nil {
+		return err
+	}
 	host := os.Getenv("RULEHUB_HOST")
 	if host == "" {
 		host = "127.0.0.1"

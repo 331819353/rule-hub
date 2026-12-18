@@ -35,8 +35,8 @@ type topicAPIOperation struct {
 	Notes             []string            `json:"notes"`
 	Fields            []topicAPIField     `json:"fields"`
 	Sections          []topicAPISection   `json:"sections,omitempty"`
-	// Types 是请求体 type 可选的输出类型，首项为默认值。
-	Types []string `json:"types,omitempty"`
+	// Output 是接口路径末段：conclusions、data 或 charts。
+	Output serviceOutput `json:"output"`
 }
 
 type topicAPISection struct {
@@ -176,7 +176,9 @@ func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocum
 	}
 	op, err := s.topicConclusionAPIOperation(view.tenant, cfg, contract, path)
 	if err == nil {
-		doc.Operations = append(doc.Operations, op)
+		for _, output := range contract.outputs() {
+			doc.Operations = append(doc.Operations, op.forOutput(output, path))
+		}
 	}
 	return doc, nil
 }
@@ -238,9 +240,43 @@ func topicDocumentParameters(cfg serviceConfig, topic topicConfig) []body {
 	return params
 }
 
+// forOutput 由结论接口的说明派生数据或图表接口的说明：检索参数、约束与章节相同，路径、返回方式和字段不同。
+func (op topicAPIOperation) forOutput(output serviceOutput, path string) topicAPIOperation {
+	if output == outputConclusions {
+		return op
+	}
+	op.Output, op.Path = output, path+"/"+string(output)
+	op.ParameterEndpoint = op.Path + "/parameters"
+	shared := "与结论接口使用相同的票据、检索参数、sectionCode 与 datasetId；不调用模型，直接返回 JSON。支持 Prefer: respond-async 异步排队。"
+	execution := []topicAPIField{
+		{"executionId", "string", "本次执行的编号，结果保存 24 小时"},
+		{"expiresAt", "string", "保存的结果到期时间"},
+		{"title", "string", "主题名称，指定单个章节时为章节名称"},
+	}
+	if output == outputCharts {
+		op.Title = "图表接口"
+		op.Notes = []string{"返回由加工后的数据生成的图表数据，与绘图库无关。", shared}
+		op.Fields = append(execution, topicAPIField{"charts[]", "array", "每张图含 sectionCode、dataset、title、kind（bar 柱状图 / line 折线图）、categoryName、categories 与 series[{name,unit,data}]，data 与 categories 一一对应"},
+			topicAPIField{"notes[]", "array", "没有适合绘图的分组数据时的说明"})
+		return op
+	}
+	op.Title = "数据接口"
+	op.Notes = []string{
+		fmt.Sprintf("返回各单元经规则加工后的数据集合，每个集合独立分页：page 从 1 开始，pageSize 默认 %d、最多 %d。传 resultId 只返回该集合。", defaultResultPageSize, maxResultPageSize),
+		"翻页请用首次返回的 executionId 调用 GET " + op.Path + "/{executionId}?resultId=…&page=2&pageSize=…：直接读取已保存的结果，不重新查数，各页来自同一份数据。重新 POST 会按最新数据再次加工。",
+		shared,
+	}
+	op.Fields = append(execution, topicAPIField{"datasets[]", "array", "数据集合：resultId（翻页时使用）、sectionCode、sectionTitle、name，intermediate 为 true 表示中间结果"},
+		topicAPIField{"datasets[].columns[]", "array", "列定义 {field,name,type}"},
+		topicAPIField{"datasets[].rows[]", "array", "本页数据，以 field 为键；数值以字符串传输以保持精度"},
+		topicAPIField{"datasets[].total / page / pageSize / totalPages", "integer", "完整行数、当前页、每页行数与总页数；页码超过总页数时 rows 为空"})
+	return op
+}
+
 func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, topic topicConfig, path string) (topicAPIOperation, error) {
 	op := topicAPIOperation{
-		Title:             "分析结论",
+		Output:            outputConclusions,
+		Title:             "结论接口",
 		Method:            "POST",
 		Path:              path + "/conclusions",
 		ParameterEndpoint: path + "/conclusions/parameters",
@@ -255,22 +291,6 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 		Fields: []topicAPIField{
 			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，结论撰写期间逐 token 推送 HTML 增量，按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
 		},
-	}
-	op.Types = []string{resultConclusion}
-	if topic.Compiled != nil {
-		op.Types = topic.Outputs.allowed()
-	}
-	if len(op.Types) > 1 {
-		op.Notes = append(op.Notes, "请求体可选 type 选择输出类型：conclusion 为结论（不填时的默认值），data 为各单元经规则加工后的数据集合，chart 为据此生成的图表数据。数据与图表不调用模型，通常数秒内返回。")
-	}
-	if slices.Contains(op.Types, resultData) {
-		op.Fields = append(op.Fields, topicAPIField{"data.data（type = data）", "object", fmt.Sprintf("只推送一个事件：{\"event\":\"message\",\"type\":\"data\",\"data\":{\"type\",\"title\",\"datasets\"}}。datasets[] 含 sectionCode、name、columns[{field,name,type}]、rows（以 field 为键）、total 与 truncated；每个数据集合至多 %d 行，合计至多 %d 行", resultRowsPerDataset, resultRowsTotal)})
-	}
-	if slices.Contains(op.Types, resultChart) {
-		op.Fields = append(op.Fields, topicAPIField{"data.data（type = chart）", "object", "只推送一个事件，data 含 charts[]：title、kind（bar 柱状图 / line 折线图）、categoryName、categories 与 series[{name,unit,data}]，data 与 categories 一一对应；没有适合绘图的分组数据时在 notes 中说明"})
-	}
-	if len(op.Types) > 1 {
-		op.Fields = append(op.Fields, topicAPIField{"data.error", "object", "请求数据或图表时的运行时错误：{\"code\",\"message\"}"})
 	}
 	for _, entry := range topic.Sections {
 		index := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })

@@ -46,6 +46,12 @@ type unitAnalysisJob struct {
 	compiled bool
 	// scripts 是可在加工步骤中调用的脚本算子，没有可用算子时为 nil。
 	scripts *scriptSet
+	// semantic 提供算子的语义相似度，没有配置向量模型时为 nil。
+	semantic func([]engine.CustomOperator, string) map[string]float64
+	// develop 开发编排中缺少的算子，只在编排预览中提供。
+	develop operatorDeveloper
+	// developed 是本次编排开发的算子。
+	developed []developedOperator
 }
 
 // add appends one dataset's authorized rows.
@@ -151,6 +157,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	}
 	// 新请求禁止启动内嵌数据库重算或数值仲裁。保留原有数字台账和行级核验。
 	handler.recomputeMode = recomputeOff
+	defer func() { job.developed = handler.developed }()
 
 	// runStage executes one agent session against a stage handler with its
 	// own scoped token. label names the stage in activity messages; notes go
@@ -161,6 +168,11 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		// The first attempt's budget bounds the stage; the recompute gate keeps
 		// its own run inside it.
 		stageBudget := piAttemptBudget(mcpRuleConfigDomain, 1)
+		if job.develop != nil {
+			// 等待算子开发的时间另外加给每次运行，不挤占编排本身。
+			stageBudget += operatorDevelopAllowance
+			ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, operatorDevelopAllowance)
+		}
 		if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
 			stageBudget = override
 		} else if stage.stage != unitStageGroup && stage.recomputeRun != nil &&
@@ -269,6 +281,9 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	originalScope := s.previewGrantScope(rq, datasets)
 
 	previewCache := s.unitPreviewCacheEntry(started, rq.tenant.ID, rq.account.user, kind, scene.Code, scene.Config, input.Drafts, opt, originalScope, rq.tenant.ParameterAssets, input.Params, input.UseBoundUnit)
+	// 可用算子影响编排：发布、更新或停用后，当天的旧结果不再命中。
+	cards := scripts.cards()
+	previewCache.key += ":" + fingerprint(cards)
 	var cached cachedUnitPreview
 	if !input.Refresh && readDailyCache(previewCache, rq, &cached, nil) && cached.Report != nil {
 		if err := s.recheckAgentSceneWithMode(rq, kind, scene, input.UseBoundUnit); err != nil {
@@ -319,6 +334,9 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			ParamsDigest: fingerprint(input.Params),
 		},
 	}
+	// 与读取数据同时进行：补齐算子向量，并提前计算规则的查询向量。
+	s.operatorVectors.index(s, rq.tenant.ID, rq.account.user, scripts.all())
+	s.prepareOperatorQueries(job)
 	var (
 		samples  []effectSample
 		statuses = make([]body, 0, len(datasets))
@@ -372,7 +390,20 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，智能体正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
+	job.semantic = s.operatorSimilarity(ctx, rq.tenant.ID, rq.account.user)
+	if kind == "scenes" {
+		job.develop = s.operatorDeveloperFor(rq, cfg.Name)
+	}
 	report, err := s.runUnitAnalysis(ctx, job)
+	if len(job.developed) > 0 {
+		var used []engine.CustomOperator
+		if report != nil {
+			used = report.ChainOperators
+		}
+		job.developed = s.settleDeveloped(rq, job.developed, used)
+		// 可用算子已变化，结果存到新的缓存键下，下次相同的预览才能命中。
+		previewCache.key = strings.TrimSuffix(previewCache.key, fingerprint(cards)) + fingerprint(s.currentOperatorCards(rq))
+	}
 	if err != nil {
 		if ctx.Err() != nil || !recoverablePiFailure(err) {
 			return nil, 0, err
@@ -400,6 +431,9 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 	}
 	generatedAt := started.UTC()
 	result := body{"unitConclusion": report, "datasets": statuses, "generatedAt": generatedAt}
+	if len(job.developed) > 0 {
+		result["developedOperators"] = job.developed
+	}
 	tableScopes := s.collectEffectTableScopes(rq, samples)
 	if report != nil {
 		if job.isComplete() {

@@ -39,10 +39,11 @@ curl -fsS http://127.0.0.1:18080/healthz
 | 管理台 IAM 登录 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员 |
 | 共用推理模型网关 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。变量名沿用迁移前的命名。同时传给 `agent` 和 `rulehub` |
 | 智能体专用模型（可选） | `RULEHUB_AGENT_MODEL_URL`、`RULEHUB_AGENT_MODEL`、`RULEHUB_AGENT_MODEL_API_KEY`（或 `_FILE`） | 未设置时逐项回退到上一行的 `RULEHUB_PI_MODEL_*`。单轮输出上限 32768、上下文窗口 131072 写在 `agent/config.yaml` |
-| 固定 LLM 编制模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`），用于规则编制、组合算子的 Agent 设计与旧版主题计划；规则润色与断言的独立复核由 DeerFlow 的 `rule-polish`、`rule-review` 技能完成，使用智能体的模型。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
+| 固定 LLM 编制模型（可选） | `RULEHUB_POLISH_MODEL_URL`、`RULEHUB_POLISH_MODEL`、`RULEHUB_POLISH_MODEL_API_KEY`（或 `RULEHUB_POLISH_MODEL_API_KEY_FILE`） | 由 Go 内置 `rule_polisher` 使用（固定 `temperature=0`），用于规则编制与旧版主题计划；规则润色与断言的独立复核由 DeerFlow 的 `rule-polish`、`rule-review` 技能完成，使用智能体的模型。**未配置时自动回退复用 `RULEHUB_PI_MODEL_*`**，支持独立专模与零配置启动 |
 | Go ↔ 智能体内部通信与鉴权 | `RULEHUB_AGENT_URL`、`RULEHUB_INTERNAL_URL`、`RULEHUB_AGENT_TOKEN`（或 `RULEHUB_AGENT_TOKEN_FILE`） | Compose 自动生成持久化共享令牌（`agent-state` 卷）。`RULEHUB_AGENT_URL` 置空即停用智能体：直取补齐交人工，分析结论报告服务未启用。`RULEHUB_INTERNAL_URL` 告诉 Go 应传给智能体的 MCP 端点基地址（Compose 为 `http://rulehub:8080`，本地宿主机默认为 `http://127.0.0.1:<port>`） |
 | 智能体技能与监听 | `RULEHUB_AGENT_SKILLS_DIR`、`RULEHUB_AGENT_HOST`、`RULEHUB_AGENT_PORT` | 镜像内置仓库 `skills/` 于 `/app/rulehub-skills`（不在 DeerFlow 自身的技能扫描路径内），默认监听 8092 |
 | 语义检索（可选） | `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`、`RULEHUB_EMBEDDING_API_KEY` | 启用后通过 pgvector 补充分析单元业务描述语义搜索 |
+| 算子向量检索（可选） | `RULEHUB_OPERATOR_EMBEDDING_MODEL`，以及 `RULEHUB_OPERATOR_EMBEDDING_URL`、`RULEHUB_OPERATOR_EMBEDDING_API_KEY`（或 `_FILE`） | 填写模型名称即启用，本机使用 `Qwen3-Embedding-4B`；地址与密钥留空时沿用 `RULEHUB_PI_MODEL_*` 的网关。发布算子时在后台计算向量并存入 `rulehub_operator_embeddings`，编排时只计算查询向量。未配置、超时或失败时只用关键词。更换模型后向量会在下次编排时重新计算 |
 
 测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub agent`，恢复使用上面的定向启动命令。
 

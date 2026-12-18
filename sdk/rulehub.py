@@ -94,7 +94,7 @@ class RuleHub:
         return self._request("")["items"]
 
     def topic(self, code):
-        """Discover versions once and pin subsequent calls to the authorized conclusions release."""
+        """Discover versions once and pin subsequent calls to the authorized release of each output."""
         for entry in self.topics():
             if entry["topicCode"] == code:
                 return Topic(self, code, entry["outputs"])
@@ -197,8 +197,7 @@ class RuleHub:
             yield trailing
 
     def _assemble_conclusion_stream(self, response):
-        """Consume the SSE stream and return {"answer": html}, or the structured
-        result when the call selected type="data" or type="chart".
+        """Consume the SSE stream and return {"answer": html}.
 
         The stream carries only message events; concatenating their answer
         fragments in order gives the complete HTML conclusion. The stream ends
@@ -208,12 +207,6 @@ class RuleHub:
         for event_name, data in self._iter_sse_events(response):
             if event_name != "message" or not isinstance(data, dict):
                 continue
-            # type="data" / "chart": one event carrying the structured result, or its error.
-            if isinstance(data.get("error"), dict):
-                raise RuleHubError(502, data["error"].get("message"), data["error"].get("code"),
-                                   response.headers.get("X-Request-ID"), stream_error=True)
-            if data.get("type") in ("data", "chart"):
-                return data.get("data")
             answer.append(data.get("answer", ""))
         return {"answer": "".join(answer)}
 
@@ -227,6 +220,15 @@ class RuleHub:
         return json.loads(data)
 
 
+# Each output is an independent endpoint: POST /conclusions (SSE), /data and /charts (JSON).
+OUTPUTS = ("conclusions", "data", "charts")
+
+
+def _check_output(output):
+    if output not in OUTPUTS:
+        raise ValueError("output must be one of " + ", ".join(OUTPUTS))
+
+
 class Topic:
     def __init__(self, client, code, versions):
         self._client = client
@@ -234,14 +236,13 @@ class Topic:
         self.versions = dict(versions)
 
     def openapi(self, output=None):
-        if output is not None and output != "conclusions":
-            raise ValueError("only conclusions are supported")
+        if output is not None:
+            _check_output(output)
         query = {"serviceVersion": self.versions[output]} if output else None
         return self._client._request(self._path + "/openapi.json", query)
 
     def parameters(self, output="conclusions"):
-        if output != "conclusions":
-            raise ValueError("only conclusions are queryable")
+        _check_output(output)
         return self._call(output, output + "/parameters")
 
     def stream_conclusions(self, params, **selection):
@@ -259,10 +260,43 @@ class Topic:
         return self.query("conclusions", params, respond_async=respond_async,
                           idempotency_key=idempotency_key, **selection)
 
+    def data(self, params, *, page=1, page_size=100, result_id=None, respond_async=False, idempotency_key=None, **selection):
+        """Process the data and return the requested page of every dataset (or only result_id).
+
+        The complete result is kept for 24 hours under executionId; read further
+        pages with data_page so that all pages come from the same result.
+        """
+        if result_id is not None:
+            selection["resultId"] = result_id
+        return self.query("data", params, respond_async=respond_async, idempotency_key=idempotency_key,
+                          page=page, pageSize=page_size, **selection)
+
+    def data_page(self, execution_id, *, page=1, page_size=100, result_id=None):
+        """Read one page of a stored data result without processing the data again."""
+        query = {"page": page, "pageSize": page_size}
+        if result_id is not None:
+            query["resultId"] = result_id
+        return self._client._request(self._path + "/data/" + quote(execution_id, safe=""), query)
+
+    def iter_rows(self, params, result_id, *, page_size=1000, **selection):
+        """Yield every row of one dataset, page by page, from a single processed result."""
+        result = self.data(params, page_size=page_size, result_id=result_id, **selection)
+        page = 1
+        while True:
+            dataset = result["datasets"][0]
+            yield from dataset["rows"]
+            if page >= dataset["totalPages"]:
+                return
+            page += 1
+            result = self.data_page(result["executionId"], page=page, page_size=page_size, result_id=result_id)
+
+    def charts(self, params, *, respond_async=False, idempotency_key=None, **selection):
+        """Return chart specifications generated from the processed data."""
+        return self.query("charts", params, respond_async=respond_async, idempotency_key=idempotency_key, **selection)
+
     def query(self, output, params, *, respond_async=False, idempotency_key=None, **selection):
-        if output != "conclusions":
-            raise ValueError("only conclusions are queryable")
-        accept = "application/json" if respond_async else "text/event-stream, application/json"
+        _check_output(output)
+        accept = "text/event-stream, application/json" if output == "conclusions" and not respond_async else "application/json"
         return self._call(output, output, body={**selection, "params": params},
                           respond_async=respond_async, idempotency_key=idempotency_key, accept=accept)
 

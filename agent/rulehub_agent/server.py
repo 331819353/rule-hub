@@ -5,7 +5,7 @@
 504 model_run_failed/timeout、502 model_provider_rejected / model_output_invalid / model_run_failed。
 已迁移的技能分两类：
 - 结构化技能（dataset-draft）：请求体带 input，直接返回 JSON 结果；
-- MCP 技能（rule-configuration、analysis-topic、recompute、arbitration、rule-polish、rule-review、operator-authoring）：请求体带 mcpUrl/executionToken/task，智能体通过 Rule Hub MCP 查数并提交结论。
+- MCP 技能（rule-configuration、analysis-topic、recompute、arbitration、rule-polish、rule-review、operator-authoring、operator-composition）：请求体带 mcpUrl/executionToken/task，智能体通过 Rule Hub MCP 查数并提交结论。
   按 Accept 返回 JSON 结果、NDJSON 进度流（编辑器预览）或 SSE 结论流（结论 API 透传），格式与 pi 相同。
 其他技能名返回 400（skill_not_migrated）。
 """
@@ -41,7 +41,7 @@ SKILLS = {
 }
 
 # 已迁移到 DeerFlow 的 MCP 技能及未给出预算时的默认运行时长（毫秒），与 pi 一致。
-MCP_SKILLS = {"rule-configuration": 175_000, "analysis-topic": 330_000, "recompute": 140_000, "arbitration": 85_000, "rule-polish": 240_000, "operator-authoring": 200_000, "rule-review": 150_000}
+MCP_SKILLS = {"rule-configuration": 175_000, "analysis-topic": 330_000, "recompute": 140_000, "arbitration": 85_000, "rule-polish": 240_000, "operator-authoring": 200_000, "operator-composition": 200_000, "rule-review": 150_000}
 
 SSE_TYPE = "text/event-stream"
 NDJSON_TYPE = "application/x-ndjson"

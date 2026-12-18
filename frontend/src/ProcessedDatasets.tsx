@@ -106,7 +106,7 @@ function describeStep(step: ProcessedStep): string {
     case 'pivot':
       return `按 ${list(d.groupBy).map(textValue).join('、')} 分组，把「${textValue(d.pivot)}」展开为 ${list(d.columns).length} 列`
     case 'custom':
-      return `使用「${textValue(d.name) || textValue(d.operator)}」v${textValue(d.version)}`
+      return `使用「${textValue(d.name) || textValue(d.operator)}」v${textValue(d.version)}${list(d.steps).length ? `，依次执行 ${list(d.steps).length} 步` : ''}`
     case 'sql':
       return `SQL 查询得到 ${textValue(d.rows)} 行（结果无逐行血缘，信任降级）`
     case 'join': {

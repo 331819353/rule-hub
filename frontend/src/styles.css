@@ -34,7 +34,7 @@ details:not(.account) > summary::before {
   transition: transform var(--motion-normal, .2s) var(--ease-standard, ease);
 }
 details:not(.account)[open] > summary::before { transform: rotate(90deg); }
-:where(.table-scroll,.dialog,.dialog-body,.hub-library,.topic-screen,.sidebar,pre) {
+:where(.table-scroll,.dialog,.dialog-body,.topic-screen,.sidebar,pre) {
   scrollbar-color: var(--stroke) transparent; scrollbar-width: thin;
 }
 h1, h2, h3, h4, p { margin: 0; }

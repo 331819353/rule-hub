@@ -56,7 +56,7 @@ func TestRelationChain(t *testing.T) {
 	}
 	// 只读或只过滤时支持直接发布明细，规则路径仍要求有效数值口径。
 	for _, chain := range []string{`datasource("sales")`, `datasource("sales").filter("field","華東")`} {
-		m, parents, _, err := d.studioCompile(studioSpec{Chain: chain})
+		m, parents, err := d.studioCompile(studioSpec{Chain: chain})
 		if err != nil || len(parents) != 1 || m.Left.Op != "rows" {
 			t.Fatal("detail", chain, err)
 		}
@@ -69,7 +69,7 @@ func TestRelationChain(t *testing.T) {
 		`.group("city").aggregate("sum(amount)")`, `.aggregate("count(*) as cnt").having("amount > 0")`,
 		`.orderBy("city").offset(-1)`, `.derive("profit","pg_sleep(1)")`, `.sum("amount").having("cnt>0")`,
 	} {
-		if _, _, _, err := d.studioCompile(studioSpec{Chain: `datasource("sales")` + chain}); err == nil {
+		if _, _, err := d.studioCompile(studioSpec{Chain: `datasource("sales")` + chain}); err == nil {
 			t.Error("invalid query accepted", chain)
 		}
 	}

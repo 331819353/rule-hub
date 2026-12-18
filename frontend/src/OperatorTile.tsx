@@ -1,5 +1,5 @@
-import { ArrowRight, Boxes, ClipboardCheck, Database, Gauge, ListFilter, Sigma, SquareFunction, Table2, type LucideIcon } from 'lucide-react'
-import type { DragEvent, ReactNode } from 'react'
+import { ArrowRight, Box, Boxes, ClipboardCheck, Database, Gauge, ListFilter, Sigma, SquareFunction, Table2, type LucideIcon } from 'lucide-react'
+import type { ReactNode } from 'react'
 import { Badge } from './ui'
 
 /** 算子的一个参数：名称、示例取值与说明。 */
@@ -14,7 +14,8 @@ const stages: Record<string, { icon: LucideIcon; name: string; from: string; to:
   formula: { icon: SquareFunction, name: '指标计算', from: '分组指标', to: '分组指标' },
   scale: { icon: Gauge, name: '单位换算', from: '分组指标', to: '分组指标' },
   result: { icon: ClipboardCheck, name: '结果处理', from: '分组指标', to: '分组指标' },
-  custom: { icon: Boxes, name: '自订算子', from: '明细', to: '明细' },
+  custom: { icon: Box, name: '自订算子', from: '明细', to: '明细' },
+  composite: { icon: Boxes, name: '组合算子', from: '明细', to: '明细' },
 }
 
 /**
@@ -55,7 +56,7 @@ export function matchArguments(declared: { name: string; note?: string; optional
 /**
  * 算子卡片，内置算子与自订算子共用。自上而下回答四个问题：叫什么、做什么、要填什么、用起来得到什么；底部说明处理什么数据。
  */
-export function OperatorTile({ stage, name, method, category, badges, description, parameters, parameterText, example, effect, source, action, drag }: {
+export function OperatorTile({ stage, name, method, category, badges, description, parameters, parameterText, example, effect, source, action }: {
   stage: string; name: string
   /** 调用名称或编码。 */
   method: string
@@ -66,11 +67,11 @@ export function OperatorTile({ stage, name, method, category, badges, descriptio
   example?: string; effect?: string
   /** 底部补充信息，例如实现方式。 */
   source?: string
-  action?: ReactNode; drag?: { start: (event: DragEvent) => void; end: () => void }
+  action?: ReactNode
 }) {
   const info = stages[stage] ?? stages.custom
   const Icon = info.icon
-  return <article className="hub-tile operator-tile" data-stage={stage} draggable={!!drag} onDragStart={drag?.start} onDragEnd={drag?.end}>
+  return <article className="hub-tile operator-tile" data-stage={stage}>
     <header>
       <span className="stage-icon" aria-hidden><Icon size={18} /></span>
       <div><h3>{name}</h3><code>{method}</code></div>
