@@ -139,9 +139,9 @@ async def other_skills() -> None:
         elif skill == "arbitration":
             assert "一次性提交全部编号的裁定" in system, system
         elif skill == "rule-polish":
-            assert "计算规则、过滤规则、展示规则三类卡片" in system and "不设计算子链" in system, system
+            assert "计算规则、过滤规则、展示规则、样式渲染规则四类卡片" in system and "不设计算子链" in system, system
         else:
-            assert "topicDesign 是作者给你的分析指引" in system, system
+            assert "topicDesign 是作者对主题结论的设计" in system, system
 
 
 async def recompute_wrap_up() -> None:

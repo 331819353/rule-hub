@@ -55,14 +55,17 @@ def get_contract(topic_code: Code, output: Output, service_version: Version) -> 
 
 @read_tool
 def query_output(topic_code: Code, output: Output, service_version: Version,
-                 params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None) -> dict[str, Any]:
-    """Read the HTML conclusion ({answer}) streamed via SSE for the supplied search parameters."""
+                 params: dict[str, Any], section_code: Code | None = None, dataset_id: str | None = None,
+                 result_type: Literal["conclusion", "data", "chart"] = "conclusion") -> dict[str, Any]:
+    """Read the HTML conclusion ({answer}), or with result_type the processed data ({datasets}) or charts ({charts})."""
     topic = Topic(client, topic_code, {output: service_version})
     selection = {}
     if section_code:
         selection["sectionCode"] = section_code
     if dataset_id:
         selection["datasetId"] = dataset_id
+    if result_type != "conclusion":
+        selection["type"] = result_type
     return topic.query(output, params, **selection)
 
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -277,6 +278,8 @@ func (s *Server) publishedEffectUnit(rq *request, ref reference) (*version, engi
 }
 
 type topicEffectInput struct {
+	// Type 预览对外接口的一种输出：data 或 chart；不填为结论。
+	Type          string          `json:"type,omitempty"`
 	Params        map[string]any  `json:"params"`
 	DraftRevision int             `json:"draftRevision"`
 	Config        json.RawMessage `json:"config"`
@@ -375,13 +378,19 @@ func (s *Server) resolveEffectTopic(rq *request, code string, input topicEffectI
 	if input.Version == nil && topic.Compiled != nil {
 		return topic, denied()
 	}
+	// 草稿与内部版本都跟随单元和链路的最新版本；只有旧版已编制的主题版本仍按当时固定的版本预览。
+	following := topic.Compiled == nil
+	if following {
+		topic.discardReleaseFields()
+		topic.followLatest()
+	}
 	if len(topic.Sections) == 0 {
 		return topic, badConfig("/config/sections", "至少需要一个分析单元")
 	}
 	if err := topic.preparePreviewUnits(rq, input.Version == nil); err != nil {
 		return topic, err
 	}
-	if input.Version != nil {
+	if input.Version != nil && !following {
 		err := topic.validatePublishedUnifiedSearch(rq.tenant)
 		return topic, err
 	}
@@ -406,6 +415,8 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	ctx := context.WithValue(rq.r.Context(), topicPreviewTimingKey{}, timing)
 	rq.r = rq.r.WithContext(ctx)
 	rq.acceptRulePreviewActivity()
+	// 活动流挂在请求的上下文上，须在挂上之后再取，否则智能体的执行日志不会传到页面。
+	ctx = rq.r.Context()
 	defer func() {
 		var headers http.Header
 		if rq.previewStream == nil || !rq.previewStream.started {
@@ -418,11 +429,14 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
 	}
+	if input.Type != "" && !slices.Contains(resultTypes, input.Type) {
+		return nil, 0, invalid("预览类型仅支持结论、数据与图表", "/type")
+	}
 	topic, err := s.resolveEffectTopic(rq, code, input)
 	if err != nil {
 		return nil, 0, err
 	}
-	if input.Version == nil {
+	if topic.Compiled == nil {
 		if obj := rq.tenant.Resources["topics"][code]; obj != nil {
 			prepared, e := json.Marshal(topic)
 			if e != nil {
@@ -491,6 +505,9 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	dataScope := s.dataGrantScope(rq.tenant, rq.userDataGrants())
 
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(piAnalysisTopicBudget + 15*time.Second))
+	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个分析单元的数据并执行算子链路。", len(resolvedList))); err != nil {
+		return nil, 0, err
+	}
 	samples := []effectSample{}
 	notices := []string{}
 	completeInputs := true
@@ -502,10 +519,16 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			if e != nil {
 				return nil, 0, sectionError(e, unit.Code, false)
 			}
+			if outcome.analysis != nil {
+				outcome.analysis.meta = mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview", GrantScope: unitGrantScope, ParamsDigest: fingerprint(params), PinnedVersion: v.Version}
+			}
 			samples = append(samples, markers...)
 			timing.datasets += len(markers)
 			timing.rows += len(outcome.facts)
 			unitOutcomes = append(unitOutcomes, outcome)
+			if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("「%s」的数据已加工完成（%d/%d）。", unit.Title, len(unitOutcomes), len(resolvedList))); err != nil {
+				return nil, 0, err
+			}
 			continue
 		}
 		unitDesign := rulePreviewAnalysis(cfg, v.Config)
@@ -595,21 +618,30 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			}
 		}
 	}
+	meta := mcpSessionMeta{
+		TenantID:     rq.tenant.ID,
+		Actor:        rq.account.user,
+		Mode:         "preview",
+		GrantScope:   dataScope,
+		ParamsDigest: fingerprint(params),
+	}
+	if input.Version != nil {
+		meta.PinnedVersion = *input.Version
+	}
+	// 数据与图表只整理加工结果，不撰写结论，也不覆盖已保存的结论预览。
+	if err == nil && topic.Compiled != nil && input.Type != "" && input.Type != resultConclusion {
+		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
+			return nil, 0, err
+		}
+		return body{"generatedAt": started.UTC(), "result": typedResult(input.Type, topic.Name, unitOutcomes)}, 200, nil
+	}
 	if err == nil && topic.Compiled != nil {
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err == nil {
-			topicConclusion, err = s.composeCompiled(processingCtx, rq, topic, unitOutcomes, false)
+			topicConclusion, err = s.composeCompiled(processingCtx, rq, topic, unitOutcomes, false, func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
+				return s.synthesizeTopicFromUnits(ctx, meta, topic.Name, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic), units)
+			})
 		}
 	} else if err == nil {
-		meta := mcpSessionMeta{
-			TenantID:     rq.tenant.ID,
-			Actor:        rq.account.user,
-			Mode:         "preview",
-			GrantScope:   dataScope,
-			ParamsDigest: fingerprint(params),
-		}
-		if input.Version != nil {
-			meta.PinnedVersion = *input.Version
-		}
 		topicDesign := s.effectiveTopicDesign(processingCtx, rq.tenant.ID, code, topic)
 		topicConclusion, topicConclusionErr = s.synthesizeTopicFromUnits(processingCtx, meta, topic.Name, topicDesign, unitOutcomes)
 		if topicConclusion != nil && !completeInputs {

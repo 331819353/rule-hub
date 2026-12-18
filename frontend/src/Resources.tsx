@@ -1,10 +1,9 @@
-import { Copy, ClipboardList, Eye, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
+import { CircleAlert, CircleCheck, Copy, ClipboardList, LoaderCircle, PencilLine, Eye, FileClock, FilePlus2, GitBranch, GitCommitHorizontal, Layers3, Network, Rocket, Save, Trash2, Workflow } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
-import { APIError, admin, arrayValue, collect, formatTime, getTables, objectValue, permitted, recordPath, resources, textValue, withBase, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
+import { APIError, admin, arrayValue, collect, formatTime, getTables, objectValue, permitted, recordPath, resources, textValue, withBase, type ChainState, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
-import { TopicOutputs } from './TopicOutputs'
-import { TopicAPIDocumentPanel } from './TopicAPIDocument'
+import { ChainBadges, OperatorChains } from './OperatorChains'
 import { topicDraftSearchConfig } from './topicPreviewSearch'
 import { StructuredRules } from './StructuredRules'
 import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
@@ -16,8 +15,7 @@ import { TopicEffectPreview } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
 import { topicUnitVersion } from './topicUnits'
-import { RuleConfigurationFlow, type RuleSave } from './RuleConfigurationFlow'
-import { RuleScopeReview, type RuleReview } from './RuleScopeReview'
+import { previewHelp, RuleConfigurationFlow, type RuleSave, type UnitPreviewView } from './RuleConfigurationFlow'
 import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { DialogHeading, Tabs } from './ui'
@@ -26,7 +24,7 @@ import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityCon
 
 type Navigation = {
   link: (href: string, label: string) => React.ReactNode
-  navigate: (href: string, options?: { replace?: boolean; force?: boolean }) => void
+  navigate: (href: string, options?: { replace?: boolean; force?: boolean; stay?: boolean }) => void
 }
 
 type ListProps = Navigation & {
@@ -161,6 +159,8 @@ type EditorProps = ListProps & {
   setDirty: (dirty: boolean) => void
   initialPreview?: PreviewSettings
   carryPreview: (path: string, settings: PreviewSettings) => void
+  /** 自动保存创建对象后、切换到正式地址前调用，使编辑器在新地址下继续使用而不重新挂载。 */
+  onCreated: (code: string) => void
 }
 
 function ResourceDelete({ type, item, path, csrf, compact, disabled, dirty, onDelete }: {
@@ -182,7 +182,7 @@ function startingConfig(type: ResourceType): JsonObject {
     case 'scenes': return {
       ...shared, tags: [], analysisMarkdown: '', datasets: [], agentLogicRules: [], agentStyleRules: [],
     }
-    case 'topics': return { ...shared, executionMode: 'direct', designMarkdown: '', designAttachments: [], sections: [], outputs: { conclusions: true } }
+    case 'topics': return { ...shared, executionMode: 'deep', designMarkdown: '', designAttachments: [], sections: [] }
     case 'conclusion-services': return { ...shared, topicCode: '', topicVersion: 0, sections: [], parameters: [] }
   }
 }
@@ -205,13 +205,6 @@ export function ruleDraftValues(config?: JsonObject, includeOptimization = true)
   const values: JsonObject = { agentLogicRules: config?.agentLogicRules, agentStyleRules: config?.agentStyleRules }
   if (includeOptimization) values.ruleOptimization = config?.ruleOptimization
   return values
-}
-
-/** 去掉润色结果后的完整配置，用于判断除润色外是否还有其他改动。 */
-function withoutPolish(config?: JsonObject) {
-  const rest = { ...config }
-  delete rest.ruleOptimization
-  return rest
 }
 
 function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
@@ -248,8 +241,10 @@ function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
   }, [active, base])
 }
 
-type Validation = { topicReview?: { digest: string; mode: string; maxCalls: number; budget: number; maxUSD?: number; sections: string[] }; ruleReview?: RuleReview; issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
-type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string; ruleReviewDigest?: string; verifiedDigest?: string; topicReviewDigest?: string } }
+/** 据以发布的效果预览。ready 为假时 reason 说明需要先做什么；notes 只作提示，不影响发布。 */
+type PreviewRelease = { ready: boolean; reason?: string; generatedAt?: string; title?: string; outputs?: { name: string; rows: number; steps: number }[]; notes?: string[] }
+type Validation = { units?: Record<string, ChainState>; preview?: PreviewRelease; issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
+type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string } }
 
 export function ResourceEditor(props: EditorProps) {
   const exists = props.routeCode !== 'new'
@@ -257,39 +252,77 @@ export function ResourceEditor(props: EditorProps) {
   const result = useLoad(signal => exists ? admin<Resource>(path, { signal }) : Promise.resolve({
     code: '', currentVersion: null, draftRevision: 0, config: startingConfig(props.type),
   }), path)
+  // 自动保存刚创建的对象：地址已换成正式编码，继续使用现有表单，不等待重新读取。
+  const [created, setCreated] = useState<Resource>()
+  const initial = created?.code === props.routeCode ? created : result.data
   const label = resources[props.type].label
-  if (!result.data) return <>
+  if (!initial) return <>
     <PageHead title={!exists ? '新建' + label : label}
       breadcrumb={props.link(resourceHref(props.root, props.type), label + '列表')} />
     {result.loading && <Loading shape="detail" />}
     <ErrorNotice error={result.error} retry={result.reload} />
   </>
-  return <EditorBody {...props} initial={result.data} path={path} exists={exists} />
+  return <EditorBody {...props} initial={initial} path={path} exists={exists}
+    onAutoCreated={resource => { setCreated(resource); props.onCreated(resource.code) }} />
 }
 
-function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabilities, setDirty, link, navigate, initialPreview, carryPreview }: EditorProps & {
-  initial: Resource; path: string; exists: boolean
+/**
+ * 标题旁的保存状态图标：编辑中（笔形图标呼吸闪烁）、保存中（旋转）、已保存（对勾弹出）、保存失败（警示）。
+ * 以 role=status 播报状态文字，图标仅作示意。
+ */
+function SaveIndicator({ state }: { state: 'editing' | 'saving' | 'saved' | 'error' }) {
+  const [Icon, label] = state === 'editing' ? [PencilLine, '编辑中'] : state === 'saving' ? [LoaderCircle, '保存中']
+    : state === 'error' ? [CircleAlert, '保存失败'] : [CircleCheck, '已保存']
+  return <span className="save-indicator" data-state={state} role="status" aria-label={label}>
+    <Icon key={state} size={16} aria-hidden="true" /><span aria-hidden="true">{label}</span>
+  </span>
+}
+
+/** 发布窗口中的效果预览摘要：预览时间、结论标题与将发布的加工结果；不能发布时说明原因。 */
+function PreviewReleaseSummary({ value }: { value: PreviewRelease }) {
+  return <section className="preview-release" aria-label="效果预览">
+    {!value.ready && <Guidance tone="warning"><p role="status">{value.reason}</p></Guidance>}
+    {value.generatedAt && <p className="muted">最近一次效果预览生成于 {formatTime(value.generatedAt)}{value.title && `：${value.title}`}</p>}
+    {value.ready && !!value.outputs?.length && <ul className="rule-flow-notes">{value.outputs.map((output, index) =>
+      <li key={index}>{output.name} · {output.steps} 步加工 · 预览 {output.rows} 行</li>)}</ul>}
+    {value.ready && !!value.notes?.length && <Guidance>预览结论有未通过的核对项，仅供参考，不影响发布：{value.notes.join('；')}</Guidance>}
+  </section>
+}
+
+function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabilities, setDirty, link, navigate, initialPreview, carryPreview, onAutoCreated }: EditorProps & {
+  initial: Resource; path: string; exists: boolean; onAutoCreated: (resource: Resource) => void
 }) {
   const [saved, setSaved] = useState(initial)
+  // savedRef 总是指向最新保存结果：自动保存进行中点击保存或润色时，等它完成后要用新的草稿修订继续。
+  const savedRef = useRef(saved)
+  savedRef.current = saved
   const [formConfig, setConfig] = useState(initial.config ?? startingConfig(type))
+  // 自动保存：表单有改动后每 3 秒保存一次，不锁定表单；状态显示在标题旁。
+  const [autoSave, setAutoSave] = useState<{ state: 'saving' | 'saved' | 'error'; failedKey?: string; error?: unknown }>()
+  const autoSaving = useRef<Promise<unknown> | undefined>(undefined)
+  const autoSaveAbort = useRef<AbortController | undefined>(undefined)
   const [code, setCode] = useState(initial.code)
+  const [codeFocused, setCodeFocused] = useState(false)
   const [previewEditorId] = useState(() => type === 'topics' && !exists ? crypto.randomUUID() : undefined)
   const [previewSettings, setPreviewSettings] = useState<PreviewSettings>(initialPreview ?? { values: {}, limit: 100 })
-  // 分析单元共用一个效果预览面板：「规则结论」由规则配置流程挂入，「数据样本」查看加工后的明细。
-  const [unitPreviewView, setUnitPreviewView] = useState<'rules' | 'data'>()
+  // 分析单元共用一个预览面板，内容随页签变化：基本信息与规则配置看加工结果（结论、数据、图表，由规则配置流程挂入），
+  // 数据范围与统一参数只看所选数据集的数据预览。
+  const [unitPreviewView, setUnitPreviewView] = useState<UnitPreviewView>('conclusion')
   const [rulePreviewTarget, setRulePreviewTarget] = useState<HTMLDivElement | null>(null)
+  const [rulePreviewActions, setRulePreviewActions] = useState<HTMLDivElement | null>(null)
+  const [rulePreviewStale, setRulePreviewStale] = useState(false)
   const [errors, setErrors] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
   const [feedback, setFeedback] = useState('')
   const [latest, setLatest] = useState<Resource>()
   const [validation, setValidation] = useState<Validation>()
-  const [verifiedDigest, setVerifiedDigest] = useState<string>()
-  const [confirmedReview, setConfirmedReview] = useState<string>()
   const [publishError, setPublishError] = useState<unknown>()
   const publishing = useRef(false)
   const validationRequest = useRef<AbortController | null>(null)
   const [changeNote, setChangeNote] = useState('')
+  // 已点击发布、正在等最后一次自动保存完成。
+  const [publishPending, setPublishPending] = useState(false)
   const attempt = useRef<PublishAttempt | undefined>(undefined)
   const publishDialog = useRef<HTMLDialogElement>(null)
   const previewVersions = useLoad(signal => exists ? withPreviewConnectionRecovery(() => loadVersions(path, signal), signal) : Promise.resolve([]), path + '/versions')
@@ -309,43 +342,34 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const isService = type === 'conclusion-services'
   const isScene = type === 'scenes'
   const isTopic = type === 'topics'
+  // 打开时已存在的主题才需要补齐历史引用；新建主题自动保存后沿用已读取的列表，单元卡片不会闪回加载状态。
+  const [storedTopicPath] = useState(exists ? path : '')
   const unitVersions = useLoad(signal => isTopic ? Promise.all([
     // 已有引用补齐历史记录。同一版本以资源列表为准，保留单元的停用状态。
-    exists ? collect<PublishedResource>(path + '/unit-versions', signal) : Promise.resolve([]),
+    storedTopicPath ? collect<PublishedResource>(storedTopicPath + '/unit-versions', signal) : Promise.resolve([]),
     published(base, 'scenes', signal),
   ]).then(groups => [...new Map(groups.flat().map(version => [version.kind + '/' + version.code + '/' + version.version, version])).values()])
-    : Promise.resolve([]), path + '/unit-versions/' + isTopic)
+    : Promise.resolve([]), (storedTopicPath || base + '/topics/new') + '/unit-versions/' + isTopic)
   // 新表单以初始值为基线。浏览页签不产生改动，自定义编码也属于需要保护的输入。
   const dirty = code !== saved.code || errors.size > 0 || JSON.stringify(config) !== JSON.stringify(saved.config)
-  // 只有润色结果尚未保存时，发布会一并保存它，不必先点保存。
-  const onlyPolishChanged = isScene && dirty && !!config.ruleOptimization && saved.draftRevision > 0 &&
-    JSON.stringify(withoutPolish(config)) === JSON.stringify(withoutPolish(saved.config))
   const href = resourceHref(root, type)
   const editorTabs: readonly EditorTab[] = isScene ? sceneTabs
-    : isTopic ? [['overview', '基本信息'], ['sections', '单元配置'], ['outputs', '对外输出']]
+    : isTopic ? [['overview', '基本信息'], ['sections', '单元配置']]
     : [['overview', '基本信息'], ['bindings', '服务绑定']]
   const utilityTabs: EditorTab[] = []
-  if (isTopic && canPublish) utilityTabs.push(['api-document', '接口文档'])
   if (exists && isService) utilityTabs.push(['versions', '版本历史'])
   const tabs = [...editorTabs, ...utilityTabs]
   const selectedTab = tabs.some(([id]) => id === tab) ? tab : editorTabs[0][0]
+  // 保存期间可能切换页签，自动创建后更换地址时要停留在当前页签。
+  const selectedTabRef = useRef(selectedTab)
+  selectedTabRef.current = selectedTab
   const breadcrumbLabel = resources[type].label + '列表'
   const configuringUnits = isTopic && selectedTab === 'sections'
-  const editingTopic = isTopic && selectedTab !== 'api-document'
-  // 规则随分析单元发布：含启用规则的单元须没有未处理的润色冲突，发布时核对口径并完成试算。
-  const hasEnabledRule = [...arrayValue<JsonObject>(saved.config?.agentLogicRules), ...arrayValue<JsonObject>(saved.config?.agentStyleRules)]
-    .some(rule => rule.enabled === true && textValue(rule.instruction).trim() !== '')
-  // 有启用规则（含尚未保存的）时默认看规则结论，否则只有数据样本。
-  const draftHasRules = [...arrayValue<JsonObject>(config.agentLogicRules), ...arrayValue<JsonObject>(config.agentStyleRules)]
-    .some(rule => rule.enabled === true)
-  const previewView = draftHasRules ? unitPreviewView ?? 'rules' : 'data'
-  const hasOptimizationConflicts = isScene && hasEnabledRule && Array.isArray((config.ruleOptimization as JsonObject | undefined)?.conflicts) &&
-    ((config.ruleOptimization as JsonObject).conflicts as JsonObject[]).some(conflict => !conflict?.ignored)
-  const publishable = canPublish && (!dirty || onlyPolishChanged) && !hasOptimizationConflicts
-  const canConfirmPublish = publishable && !!validation &&
-    (!validation.ruleReview || confirmedReview === validation.ruleReview.digest && !!verifiedDigest) &&
-    (!validation.topicReview || confirmedReview === validation.topicReview.digest)
-  const submitting = busy === 'publish' || busy === 'save-polish'
+  const showsResult = selectedTab === 'overview' || selectedTab === 'rules'
+  // 未保存的改动在打开发布窗口前先自动保存，不要求用户等待；表单有错误、草稿冲突或待确认的清理时不能发布。
+  const publishable = canPublish && errors.size === 0 && !latest && config === formConfig
+  const canConfirmPublish = publishable && !dirty && !!validation
+  const submitting = busy === 'publish'
   useEffect(() => () => validationRequest.current?.abort(), [])
   useReleaseRefresh(base, isTopic, () => unitVersions.reload())
 
@@ -376,9 +400,15 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     setFeedback('')
   }
 
-  function updateResource(next: Resource) {
+  /**
+   * 写入保存结果。keepEdits 为保存开始时的表单：自动保存期间用户继续编辑时保留新的编辑，
+   * 只有表单仍是保存时那一份才换成服务端返回的配置。
+   */
+  function updateResource(next: Resource, keepEdits?: JsonObject) {
+    savedRef.current = next
     setSaved(next)
-    setConfig(next.config ?? config)
+    if (keepEdits) setConfig(current => current === keepEdits ? next.config ?? current : current)
+    else setConfig(next.config ?? config)
     setLatest(undefined)
     attempt.current = undefined
   }
@@ -399,30 +429,80 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     }
   }
 
-  /** 保存草稿。polishAfter 表示新建后跳转到正式地址时继续执行“生成润色”。 */
-  async function persistDraft(stored: JsonObject, signal?: AbortSignal, polishAfter = false): Promise<Resource> {
+  /**
+   * 保存草稿。polishAfter 表示新建后跳转到正式地址时继续执行“生成润色”。
+   * keepEdits 仅由自动保存传入（保存开始时的表单），见 updateResource。
+   */
+  async function persistDraft(stored: JsonObject, signal?: AbortSignal, polishAfter = false, keepEdits?: JsonObject): Promise<Resource> {
     const trimmedCode = code.trim()
     const body = exists
-      ? { draftRevision: saved.draftRevision, config: stored }
+      ? { draftRevision: savedRef.current.draftRevision, config: stored }
       : isService
         ? { code: trimmedCode, config: stored }
         : { ...(trimmedCode ? { code: trimmedCode } : {}), config: stored }
     const next = await admin<Resource>(exists ? path + '/draft' : path, { method: exists ? 'PUT' : 'POST', csrf, signal, body })
-    const complete = { ...saved, ...next, config: next.config ?? stored }
+    const complete = { ...savedRef.current, ...next, config: next.config ?? stored }
     setCode(complete.code)
-    updateResource(complete)
-    if (!exists) {
+    updateResource(complete, keepEdits)
+    if (!exists && keepEdits) {
+      // 自动保存创建的主题留在原编辑器中，只把地址换成正式编码。
+      onAutoCreated(complete)
+      setAutoSave({ state: 'saved' })
+      navigate(resourceHref(root, type, complete.code) + '?tab=' + selectedTabRef.current, { replace: true, force: true, stay: true })
+    } else if (!exists) {
       const nextPath = resourceHref(root, type, complete.code)
       carryPreview(nextPath, polishAfter ? { ...previewSettings, polish: true } : previewSettings)
       navigate(nextPath + '?tab=' + selectedTab, { replace: true, force: true })
-    } else setFeedback(isScene ? '已保存。' : '已保存草稿修订 ' + complete.draftRevision + '。')
+    } else setAutoSave({ state: 'saved' })
     return complete
+  }
+
+  /**
+   * 自动保存一次当前表单。与手动保存走同一条路径（分析单元经规则流程决定是否保留润色），
+   * 但不设置 busy，表单保持可编辑；失败时记录失败的表单，直到再次编辑才重试。
+   */
+  async function runAutoSave() {
+    if (autoSaving.current || busy) return
+    const snapshot = formConfig
+    const failedKey = JSON.stringify([code, config])
+    const controller = autoSaveAbort.current = new AbortController()
+    setAutoSave({ state: 'saving' })
+    const run = (async () => {
+      const edited = isTopic ? topicDraftSearchConfig(config) : config
+      const persist = async (stored = edited) => {
+        if (stored !== edited) setConfig(stored)
+        const complete = await persistDraft(stored, controller.signal, false, stored !== edited ? stored : snapshot)
+        return complete.config ?? stored
+      }
+      if (isScene && ruleSaveBridge.current) await ruleSaveBridge.current(persist, controller.signal)
+      else await persist()
+    })()
+    autoSaving.current = run
+    try {
+      await run
+      // 之前自动保存失败的提示在成功后撤下，其他操作的错误保留。
+      setError((current: unknown) => current && current === autoSave?.error ? undefined : current)
+    } catch (problem) {
+      if (controller.signal.aborted) return
+      setAutoSave({ state: 'error', failedKey, error: problem })
+      // 失败原因显示在页面上（如校验问题、草稿冲突），修正后再次编辑即重新自动保存。
+      await handleFailure(problem)
+    } finally {
+      autoSaving.current = undefined
+      if (autoSaveAbort.current === controller) autoSaveAbort.current = undefined
+    }
+  }
+
+  /** 手动保存、润色前保存等操作先等进行中的自动保存结束，避免用旧修订提交。 */
+  async function settleAutoSave() {
+    await autoSaving.current?.catch(() => undefined)
   }
 
   // Auto-persist a freshly generated polish result so reopening the editor keeps
   // it. The polish card remains responsible for generating; this only stores it.
   async function persistPolish(stored: JsonObject): Promise<Resource> {
     if (busy || !canEdit) throw new Error('当前无法保存润色结果。')
+    await settleAutoSave()
     begin('save')
     const controller = new AbortController()
     saving.current = controller
@@ -444,6 +524,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
    */
   async function saveForPolish(stored: JsonObject): Promise<Resource | undefined> {
     if (busy || !canEdit) throw new Error('当前无法保存规则草稿。')
+    await settleAutoSave()
     begin('save')
     const controller = new AbortController()
     saving.current = controller
@@ -472,6 +553,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       navigate(editorTabHref('overview'), { force: true })
       return
     }
+    await settleAutoSave()
     begin('save')
     const controller = new AbortController()
     saving.current = controller
@@ -517,7 +599,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     if (!attempt.current || JSON.stringify(attempt.current.body) !== JSON.stringify(body)) {
       attempt.current = { key: crypto.randomUUID(), body }
     }
-    const result = await admin<{ currentVersion: number | null; version: number; notices?: { name?: string; code: string; version: number; warning?: string }[] }>(path + '/publish', {
+    const result = await admin<{ currentVersion: number | null; version: number; chain?: ChainState; chainNotice?: string; notices?: { name?: string; code: string; version: number; warning?: string }[] }>(path + '/publish', {
       method: 'POST', csrf, key: attempt.current.key, body,
     })
     setSaved(previous => ({ ...previous, currentVersion: result.currentVersion, issues: [] }))
@@ -526,6 +608,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     setValidation(undefined)
     publishDialog.current?.close()
     setFeedback('已发布 v' + result.version + '。' +
+      (result.chainNotice ? '链路待更新：' + result.chainNotice : result.chain?.version ? `使用算子链路 v${result.chain.version}。` : '') +
       (result.notices?.length ? `有 ${result.notices.length} 个自动跟随的下游版本需要修复或重新发布才能继续使用：${result.notices.map(item => `${item.name || item.code} · v${item.version}`).join('、')}。` : ''))
     previewVersions.reload()
   }
@@ -536,26 +619,11 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     setPublishError(undefined)
     begin('publish')
     try {
-      const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim(),
-        ...(validation?.ruleReview && confirmedReview ? { ruleReviewDigest: confirmedReview, verifiedDigest } : {}),
-        ...(validation?.topicReview ? { topicReviewDigest: confirmedReview } : {}) }
-      const retrying = attempt.current && JSON.stringify(attempt.current.body) === JSON.stringify(body)
-      if (onlyPolishChanged && !retrying) {
-        setBusy('save-polish')
-        const next = await admin<Resource>(path + '/draft', { method: 'PUT', csrf, body: {
-          draftRevision: saved.draftRevision, config,
-        } })
-        updateResource({ ...saved, ...next })
-        body.draftRevision = next.draftRevision
-        setBusy('publish')
-      }
+      const body = { draftRevision: saved.draftRevision, expectedCurrentVersion: saved.currentVersion, changeNote: changeNote.trim() }
       await publishVersion(body)
     } catch (problem) {
       setPublishError(problem)
-      if (problem instanceof APIError && problem.body.field === '/ruleReviewDigest') {
-        setValidation(undefined)
-        attempt.current = undefined
-      } else await handleFailure(problem, false)
+      await handleFailure(problem, false)
     } finally {
       publishing.current = false
       setBusy('')
@@ -564,16 +632,13 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
 
   // 审核内容来自服务端。每次重验先撤销旧勾选，防止依赖更新后复用。
   async function validateForPublish() {
-    setVerifiedDigest(undefined)
-    setConfirmedReview(undefined)
     const controller = new AbortController()
     validationRequest.current = controller
     setValidation(undefined)
     setPublishError(undefined)
     begin('validate')
     try {
-      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision,
-        ...(onlyPolishChanged ? { config } : {}) } })
+      const result = await admin<Validation>(path + '/validate', { method: 'POST', csrf, signal: controller.signal, body: { draftRevision: saved.draftRevision } })
       if (!controller.signal.aborted) setValidation(result)
     } catch (problem) {
       if (controller.signal.aborted) return
@@ -585,6 +650,16 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
         setBusy('')
       }
     }
+  }
+
+  /**
+   * 发布入口：有未保存的改动时立即保存，保存完成（dirty 归零）后再打开窗口核对，
+   * 保证核验信息与最新草稿一致。保存失败时不打开，原因显示在页面上。
+   */
+  function requestPublish() {
+    if (busy || !publishable || publishDialog.current?.open) return
+    setPublishPending(true)
+    if (dirty) void runAutoSave()
   }
 
   function openPublish() {
@@ -624,8 +699,30 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
 
   const ruleSaveBridge = useRef<RuleSave | undefined>(undefined)
   const saving = useRef<AbortController | undefined>(undefined)
-  useEffect(() => () => saving.current?.abort(), [])
-  const savingState = busy === 'save' || busy === 'save-polish' ? busy : undefined
+  useEffect(() => () => { saving.current?.abort(); autoSaveAbort.current?.abort() }, [])
+  // 有改动后 3 秒自动保存；保存后仍有新改动（草稿修订变化）则再隔 3 秒保存。计时不因持续输入重置，
+  // 编辑中也会每 3 秒落一次盘。失败的表单不重试，直到再次编辑；冲突待处理、表单有错误或缺少名称时暂停；
+  // 表单自动清理了失效的数据集关联（config !== formConfig）时需要用户核对，点「确认并保存」后才写回。
+  // 新建主题填好名称即自动创建，之后照常保存；正在填写编码或编码格式不对时先等待。其他对象仍需点「创建」。
+  const configKey = dirty ? JSON.stringify([code, config]) : ''
+  const autoCreates = isTopic && !exists
+  const codePending = autoCreates && (codeFocused || !!code.trim() && !/^[A-Za-z0-9_-]+$/.test(code.trim()))
+  const autoSaveBlocked = !exists && !autoCreates || codePending || !canEdit || !!busy || !!latest || errors.size > 0 || !textValue(config.name).trim() || config !== formConfig ||
+    (autoSave?.state === 'error' && autoSave.failedKey === configKey)
+  const autoSaveTick = useEffectEvent(() => { void runAutoSave() })
+  const publishWhenSaved = useEffectEvent(() => { setPublishPending(false); openPublish() })
+  useEffect(() => {
+    if (!publishPending || autoSave?.state === 'saving') return
+    if (!dirty) publishWhenSaved()
+    else if (autoSave?.state === 'error') setPublishPending(false)
+    else autoSaveTick()
+  }, [publishPending, dirty, autoSave])
+  useEffect(() => {
+    if (!dirty || autoSaveBlocked) return
+    const timer = window.setTimeout(autoSaveTick, 3000)
+    return () => window.clearTimeout(timer)
+  }, [dirty, autoSaveBlocked, saved.draftRevision])
+  const savingState = busy === 'save'
   const shared = { config, change: setConfig, readOnly: !canEdit || !!busy }
   // 参数管理在弹窗中完成，新增或修改后刷新本页可选参数。
   const parameterManager = <ParameterManagerDialog base={base} csrf={csrf} canManage={permitted(capabilities, 'parameter.manage')} onChange={parameterAssets.reload} />
@@ -633,7 +730,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const displayName = textValue(config.name) || (exists ? isScene ? saved.name || label : code : '新建' + label)
   const description = exists ? (isService ? code : undefined) : descriptions[type]
   const overview = <Card icon={ClipboardList} title="基本信息">{isTopic
-    ? <TopicOverview {...shared} canEdit={canEdit} path={path} code={code} setCode={setCode} isNew={!exists} />
+    ? <TopicOverview {...shared} canEdit={canEdit} path={path} code={code} setCode={setCode} isNew={!exists} onCodeFocus={setCodeFocused} />
     : <OverviewFields {...shared} type={type} code={code} setCode={setCode} isNew={!exists} />}</Card>
   const sceneEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
@@ -650,8 +747,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       persistPolish={persistPolish} saveForPolish={saveForPolish} autoPolish={initialPreview?.polish}
       canPolish={canEdit && canPreview}
       path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision}
-      previewUnavailable={!saved.draftRevision ? '点击「生成润色」会先保存分析单元再润色；保存后可查看效果预览。' : undefined}
-      sharedPreview={canPreview} previewTarget={rulePreviewTarget}
+      previewUnavailable={!saved.draftRevision ? '点击「生成润色」会先创建分析单元再润色；创建后可查看效果预览。' : undefined}
+      sharedPreview={canPreview} previewTarget={rulePreviewTarget} previewActionsTarget={rulePreviewActions} previewView={unitPreviewView} onPreviewStale={setRulePreviewStale}
       openDataScope={canEdit ? () => navigate(editorTabHref('scope'), { force: true }) : undefined} /></div>}
   </>
   const draftSummary = <Card icon={GitBranch} title="草稿与发布">
@@ -666,17 +763,19 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const topicEditor = <>
     <div className="card-stack" hidden={selectedTab !== 'overview'}>{overview}{draftSummary}</div>
     {configuringUnits && <TopicUnitConfiguration {...shared} result={unitVersions} base={base} />}
-    {selectedTab === 'outputs' && <TopicOutputs {...shared} code={code} canPublish={canPublish || !exists && permitted(resourceCapabilities, 'topic.publish')} />}
   </>
   const unitVersionKey = isTopic ? JSON.stringify(arrayValue<JsonObject>(config.sections)
     .map(unit => topicUnitVersion(unitVersions.data ?? [], unit)?.version)) : ''
-  const topicConfiguration = isTopic && <div hidden={!editingTopic}>
-    {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(backAction, closeAction, visible) => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
-      draftRevision={saved.draftRevision || undefined} active={editingTopic && visible} valid={!errors.size} units={unitVersions} assets={parameterAssets}
-      editorId={previewEditorId} versionKey={unitVersionKey} backAction={backAction} closeAction={closeAction} />}>{topicEditor}</EffectPreviewLayout> : topicEditor}
+  const topicConfiguration = isTopic && <div>
+    {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(closeAction, visible) => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
+      draftRevision={saved.draftRevision || undefined} active={visible} valid={!errors.size} units={unitVersions} assets={parameterAssets}
+      editorId={previewEditorId} versionKey={unitVersionKey} closeAction={closeAction} />}>{topicEditor}</EffectPreviewLayout> : topicEditor}
   </div>
   const editorStatus = <>
-    {dirty && <Badge tone="warning">{onlyPolishChanged ? '润色待发布' : '未保存'}</Badge>}
+    {autoCreates && canEdit && !textValue(config.name).trim() && <span className="muted" role="status">填写名称后自动保存</span>}
+    {(exists || autoCreates && !!textValue(config.name).trim()) && canEdit && <SaveIndicator state={autoSave?.state === 'saving' || busy === 'save' ? 'saving'
+      : autoSave?.state === 'error' && autoSave.failedKey === configKey ? 'error'
+      : dirty ? 'editing' : 'saved'} />}
     {saved.currentVersion ? <Badge tone="success">已发布 v{saved.currentVersion}</Badge> : exists && !isScene && <Badge>草稿</Badge>}
     {saved.status === 'disabled' && <Status status="disabled" />}
   </>
@@ -709,6 +808,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
           setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}${notices?.length ? `其中 ${notices.length} 个下游版本需要修复或重新发布才能继续使用。` : ''}`)
           previewVersions.reload()
         }} />}
+      {exists && isScene && <OperatorChains path={path} csrf={csrf} canPublish={canPublish} revision={String(saved.currentVersion)} onPublished={previewVersions.reload} />}
       {canDuplicateCurrent &&
         <Button onClick={() => void duplicateCurrentResource()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
           {busy === 'duplicate' ? '正在复制…' : type === 'scenes' ? '复制为新单元' : '复制为新' + label}</Button>}
@@ -729,21 +829,21 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     </div>
     <div className="actions editor-save-actions">
       {!exists && <Button disabled={!!busy} onClick={() => navigate(href)}>取消</Button>}
-      {canEdit && <Button onClick={() => void save()} busy={!!savingState} disabled={!dirty || !!busy || errors.size > 0} primary={!canPublish || (dirty && !onlyPolishChanged)}>
-        {!savingState && <Save size={16} aria-hidden="true" />}{savingState === 'save-polish' ? '正在保存并润色…' : savingState ? '正在保存…' : isScene ? '保存' : '保存草稿'}
+      {/* 已有对象与分析主题自动保存；其他对象新建时先创建，才有可保存的地址。 */}
+      {canEdit && !exists && !isTopic && <Button primary onClick={() => void save()} busy={savingState} disabled={!dirty || !!busy || errors.size > 0}>
+        {!savingState && <Save size={16} aria-hidden="true" />}{savingState ? '正在创建…' : '创建'}
       </Button>}
-      {canPublish && <Button primary={!dirty || onlyPolishChanged} onClick={openPublish} aria-haspopup="dialog" disabled={!publishable || !!busy}
-        tooltip={hasOptimizationConflicts ? '当前规则润色存在未处理的冲突，请修改草稿重新润色或在冲突卡片中确认放行后再发布' : undefined}>
-        <Rocket size={16} aria-hidden="true" />发布版本</Button>}
+      {canPublish && <Button primary onClick={requestPublish} aria-haspopup="dialog" busy={publishPending} disabled={!publishable || !!busy || publishPending}>
+        {!publishPending && <Rocket size={16} aria-hidden="true" />}发布版本</Button>}
     </div>
   </div>
   return <FormValidityContext.Provider value={reportValidity}>
     <PageHead title={displayName} description={description} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />
     {<Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>}
-    <ErrorNotice error={error} />
+    <ErrorNotice error={error} retry={autoSave?.state === 'error' && autoSave.error === error && !latest ? () => void runAutoSave() : undefined} />
     {feedback && <Success>{feedback}</Success>}
-    {config !== formConfig && <Guidance tone="warning">当前表单已清理指向已移除数据集的统一参数关联，请核对后保存。</Guidance>}
+    {config !== formConfig && <Guidance tone="warning">当前表单已清理指向已移除数据集的统一参数关联，请核对。{canEdit && <> <Button className="compact-button" busy={savingState} disabled={!!busy || errors.size > 0} onClick={() => void save()}>确认并保存</Button></>}</Guidance>}
     {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
     {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
@@ -763,17 +863,20 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       {latest.config && <JsonView value={latest.config} label="最新草稿配置" />}
     </Card>}
     {topicConfiguration}
-    {isTopic && selectedTab === 'api-document' && <TopicAPIDocumentPanel path={path} csrf={csrf} version={saved.currentVersion}
-      draftOutputDisabled={objectValue(config.outputs).conclusions !== true} />}
     {isScene && (canPreview
-      ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" preview={(backAction, closeAction, visible) =>
-        <Card icon={Eye} title="效果预览" className="topic-effect-card" actions={<>{backAction}{closeAction}</>}>
-          {draftHasRules && <div className="preview-view-switch" role="group" aria-label="预览内容">
-            {([['rules', '规则结论'], ['data', '数据样本']] as const).map(([id, name]) =>
-              <Button key={id} className="compact-button" aria-pressed={previewView === id} onClick={() => setUnitPreviewView(id)}>{name}</Button>)}
-          </div>}
-          <div ref={setRulePreviewTarget} hidden={previewView !== 'rules'} />
-          <div hidden={previewView !== 'data'}><SceneDataPreview path={path} csrf={csrf} active={visible && previewView === 'data'}
+      ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" framed={false} preview={(closeAction, visible) =>
+        <Card icon={Eye} title={showsResult ? '效果预览' : '数据预览'} className="topic-effect-card" actions={<><div className="actions" ref={setRulePreviewActions} hidden={!showsResult} />{closeAction}</>}
+          help={showsResult ? previewHelp : '展示所选数据集在当前数据范围和参数下的数据，尚未经过规则加工。'}
+          status={showsResult && rulePreviewStale && <Badge tone="warning">待更新</Badge>}>
+          {/* 两类内容都保持挂载，切换页签不会中断预览生成，也不丢失已填的参数。 */}
+          <div hidden={!showsResult}>
+            <div className="preview-toolbar"><div className="preview-view-switch" role="group" aria-label="预览内容">
+              {([['conclusion', '结论'], ['data', '数据'], ['chart', '图表']] as const).map(([id, name]) =>
+                <Button key={id} className="compact-button" aria-pressed={unitPreviewView === id} onClick={() => setUnitPreviewView(id)}>{name}</Button>)}
+            </div></div>
+            <div ref={setRulePreviewTarget} />
+          </div>
+          <div hidden={showsResult}><SceneDataPreview path={path} csrf={csrf} active={visible && !showsResult}
             config={config} draftRevision={saved.draftRevision || undefined} dirty={dirty} formInvalid={errors.size > 0}
             versions={previewVersions.data} assets={parameterAssets} tables={tables.data} settings={previewSettings} setSettings={setPreviewSettings} /></div>
         </Card>}>{sceneEditor}</EffectPreviewLayout>
@@ -787,38 +890,32 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       {selectedTab === 'versions' && <Versions type={type} path={path} csrf={csrf} saved={saved} dirty={dirty} versions={previewVersions}
         onRestore={updateResource} onError={setError} />}
     </div>}
-    <dialog className={'dialog management-form-dialog' + (isScene && hasEnabledRule ? ' rule-publish-dialog' : '')} ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
+    <dialog className={'dialog management-form-dialog' + ''} ref={publishDialog} aria-labelledby="publish-heading" aria-describedby="publish-description" onCancel={event => {
       event.preventDefault()
       closePublish()
     }}>
       <DialogHeading id="publish-heading" icon={Rocket} pending={submitting}>发布{label}</DialogHeading>
       <p id="publish-description"><strong>{displayName}</strong> · 草稿修订 {saved.draftRevision} · {saved.currentVersion ? '当前版本 v' + saved.currentVersion : '首次发布'}
-        {isScene && hasEnabledRule && ' · 含规则，发布前需核对口径并完成试算'}</p>
+        </p>
       <TextArea label="变更说明" hint="可说明本次改动及其影响范围。" rows={3} value={changeNote}
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
-      {onlyPolishChanged && !submitting && !publishError && <p>确认发布时会一并保存本次规则润色。</p>}
       {busy === 'validate' && <Loading label="正在校验配置…" />}
-      {validation && <Success>配置校验通过。</Success>}
-      {validation?.ruleReview && <RuleScopeReview key={validation.ruleReview.digest} review={validation.ruleReview}
-        path={path} csrf={csrf} draftRevision={saved.draftRevision}
-        config={onlyPolishChanged ? config : undefined} onVerified={setVerifiedDigest}
-        confirmed={confirmedReview === validation.ruleReview.digest} disabled={submitting}
-        onConfirm={checked => setConfirmedReview(checked ? validation.ruleReview?.digest : undefined)} />}
-      {validation?.topicReview && <section className="review-trial">
-        <h3>核对主题执行方式</h3>
-        <p>{({direct: '直接组装', template: '固定模板', synthesis: '智慧综合', deep: '深度分析'} as Record<string,string>)[validation.topicReview.mode]}
-          {' · '}{validation.topicReview.maxCalls ? '每次最多调用模型 ' + validation.topicReview.maxCalls + ' 次，合计上限 ' + validation.topicReview.budget + ' 个令牌' : '不调用模型'}{validation.topicReview.maxUSD ? ' · 最多 ' + validation.topicReview.maxUSD + ' 美元' : ''}</p>
-        <ul>{validation.topicReview.sections.map((section, i) => <li key={i}>{section}</li>)}</ul>
-        <label className="review-confirm"><input type="checkbox" disabled={submitting}
-          checked={confirmedReview === validation.topicReview.digest}
-          onChange={e => setConfirmedReview(e.target.checked ? validation.topicReview?.digest : undefined)} />
-          我已核对章节版本、范围和执行方式，确认发布</label>
-      </section>}
+      {validation && <Success>{validation.preview?.ready ? '配置校验通过。算子链路有变化时会同时发布新的链路版本。' : '配置校验通过。'}</Success>}
+      {validation?.preview && !validation.preview.ready && <Guidance tone="warning">单元可以发布，但不会产生新的链路版本：{validation.preview.reason}发布后请重新编排，并在「链路版本」中发布链路。</Guidance>}
+      {validation && isScene && !validation.preview && textValue(saved.config?.analysisMarkdown).trim() !== '' &&
+        <Guidance tone="warning">设计思路中没有已整理、可计算的指标，发布后只展示授权记录数。需要计算指标时，请返回规则配置生成润色。</Guidance>}
+      {validation?.preview?.ready && <PreviewReleaseSummary value={validation.preview} />}
+      {isTopic && validation?.units && <section className="fields"><h3>使用的最新版本</h3>
+        <p className="muted">主题发布后仍跟随单元与链路的最新版本，只在平台内使用；对外提供服务请到「数据服务 → Release 管理」发布。</p>
+        <ul className="rule-flow-notes">{arrayValue<JsonObject>(saved.config?.sections).map(section => {
+          const chain = validation.units?.[textValue(section.sectionCode)]
+          return <li key={textValue(section.sectionCode)}>{textValue(section.title)} <ChainBadges chain={chain} latest={chain?.unitVersion} /></li>
+        })}</ul></section>}
       <IssueList issues={validation?.issues} />
-      {!validation?.ruleReview && validation?.dependencies && Object.keys(validation.dependencies).length > 0
+      {!isTopic && !validation?.preview && validation?.dependencies && Object.keys(validation.dependencies).length > 0
         && <div className="fields"><h3>发布依赖</h3><DependencySummary dependencies={validation.dependencies}
           knownNames={new Map((unitVersions.data ?? []).map(u => [u.code, textValue(u.config?.name)] as const).filter(([, v]) => Boolean(v)))} /></div>}
-      {submitting ? <Loading label={busy === 'save-polish' ? '正在保存润色结果…' : validation?.ruleReview ? '正在校验并发布规则…' : '正在发布…'} /> : <>
+      {submitting ? <Loading label={'正在发布…'} /> : <>
         <ErrorNotice error={publishError} retry={!validation && !busy && publishable ? () => void validateForPublish() : undefined} />
         <div className="dialog-actions">
           <Button onClick={closePublish}>返回编辑</Button>

@@ -16,6 +16,8 @@ type previewHistoryMeta struct {
 	UseDrafts     *bool             `json:"useDrafts,omitempty"`
 	Params        map[string]any    `json:"params,omitempty"`
 	TableScopes   map[string]string `json:"tableScopes,omitempty"`
+	// ChainDigest 是生成预览时影响算子链路的配置摘要，发布时据此判断预览是否仍然有效。
+	ChainDigest string `json:"chainDigest,omitempty"`
 }
 
 type previewHistoryRecord struct {
@@ -99,14 +101,19 @@ func (s *Server) loadEffectPreviewHistory(ctx context.Context, rq *request, kind
 	if s.store.db == nil || rq.tenant == nil || code == "" || rq.account.user == "" {
 		return previewHistoryRecord{}, false, nil
 	}
-	var grantScope string
-	var resultRaw, metaRaw []byte
-	var generatedAt time.Time
-	err := s.store.db.QueryRow(ctx, `
+	return s.scanPreviewHistory(rq, s.store.db.QueryRow(ctx, `
 		SELECT grant_scope, result, meta, generated_at
 		FROM rulehub_effect_preview_history
 		WHERE tenant_id=$1 AND kind=$2 AND object_code=$3 AND actor=$4`,
-		rq.tenant.ID, kind, code, rq.account.user).Scan(&grantScope, &resultRaw, &metaRaw, &generatedAt)
+		rq.tenant.ID, kind, code, rq.account.user))
+}
+
+// scanPreviewHistory 解析一条预览记录，并核对当前操作人的数据授权仍与生成时一致；不一致时视为没有记录。
+func (s *Server) scanPreviewHistory(rq *request, row pgx.Row) (previewHistoryRecord, bool, error) {
+	var grantScope string
+	var resultRaw, metaRaw []byte
+	var generatedAt time.Time
+	err := row.Scan(&grantScope, &resultRaw, &metaRaw, &generatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return previewHistoryRecord{}, false, nil
 	}
@@ -169,7 +176,7 @@ func (s *Server) getRulePreviewHistory(rq *request, kind, code string) (any, int
 	return body{
 		"exists":      true,
 		"generatedAt": rec.GeneratedAt,
-		"result":      rec.Result,
+		"result":      withUnitCharts(rec.Result),
 		"meta":        rec.Meta.publicBody(),
 	}, 200, nil
 }

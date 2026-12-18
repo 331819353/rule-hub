@@ -69,7 +69,7 @@ flowchart TD
 
 | 组件 | 职责与边界 |
 | --- | --- |
-| React + TypeScript 管理台 | 提供资产管理、分析单元编辑与样本预览、规则配置与润色确认（计算、过滤、展示三类规则）、结构化单元/主题结论预览、版本与 API Key 管理。所有写操作和推理调度均经由 Go 发起 |
+| React + TypeScript 管理台 | 提供资产管理、分析单元编辑与样本预览、规则配置与润色确认（计算、过滤、展示、样式渲染四类规则）、结构化单元/主题结论预览、版本与 API Key 管理。所有写操作和推理调度均经由 Go 发起 |
 | Go 系统能力底座 | 承载管理端 HTTP API、对外结论网关、数据源连接器、规则润色 MCP（`internal/platform/mcp_rule_polish.go`）、固定 LLM 独立复核客户端（`internal/platform/rule_polisher.go`）、MCP Server、版本快照事务、限流、异步作业与审计 |
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | DeerFlow 智能体服务（`agent/`） | Python + FastAPI 运行时（底座为固定版本的 DeerFlow），暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，智能体直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
@@ -86,7 +86,7 @@ Go 在每次调度 DeerFlow 智能体时签发短时 `Scoped Execution Token`，
 | 能力域 | Skill 文件 | Go MCP 端点与工具 | 底层 Go Service 职责 |
 | --- | --- | --- | --- |
 | **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config` | 使用结构化加工、规则验证和数字台账。发布口径核对与 Oracle 固定试算由管理接口单独完成 |
-| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用 DeerFlow 智能体（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），全程向主题层屏蔽原始明细行；单元结论总量较大时先返回摘要，完整结论经 `get_unit_conclusion_detail` 按单元读取；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
+| **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用 DeerFlow 智能体（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），深度分析另提供各单元经规则加工后的数据集合（`query_dataset`、`compute` 只读查询），不提供加工前的原始明细；单元结论总量较大时先返回摘要，完整结论经 `get_unit_conclusion_detail` 按单元读取；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
 
 ## 权威状态与版本依赖
 
@@ -102,7 +102,7 @@ Go 在每次调度 DeerFlow 智能体时签发短时 `Scoped Execution Token`，
 ## 鉴权与数据隔离
 
 1. **管理端用户**：Go 验证企业 IAM 身份并建立管理会话，写请求校验同源 `Origin` 与 CSRF Token。
-2. **确定性样本预览与规则润色**：分析单元的「效果预览」直接在 Go 引擎执行授权查询并返回样本行；规则润色由 DeerFlow 的 `rule-polish` 技能经 MCP 仅读取规则草稿与登记字段字典，整理为计算、过滤、展示三类规则，不传输原始业务行、不生成算子链；算子链在发布时由规则独立编制并试算核对。
+2. **确定性样本预览与规则润色**：分析单元的「效果预览」直接在 Go 引擎执行授权查询并返回样本行；规则润色由 DeerFlow 的 `rule-polish` 技能经 MCP 仅读取规则草稿与登记字段字典，整理为计算、过滤、展示（数据加工）与样式渲染（结论输出）四类规则，不传输原始业务行、不生成算子链；样式渲染规则在结论输出时由平台按条件套用并核对；算子链在发布时由规则独立编制并试算核对。
 3. **结论推理与 MCP 隔离**：规则配置效果预览、分析主题效果预览及对外结论 API 均由 Go 先完成身份、版本、参数与表级权限核验，再签发单次任务 `Scoped Execution Token` 调度 DeerFlow 智能体。所有业务数据读取与聚合均在 Go MCP Server 内按该令牌的实时授权裁剪。
 4. **外部调用与换票认证**：外部调用方先以长期 `username` + `password` 调用 `POST /api/v1/auth/token` 换取短时签名加密票据（`rht_...`），再持 `Authorization: Bearer <accessToken>` 访问 `/api/v1/topics/*` 结论接口（默认 SSE 流式仅输出纯净结论）。支持 `Prefer: respond-async` 异步作业；按 `executionId` 取回历史结果时重新核验票据、`token_version`、订阅与当前表级数据授权。
 

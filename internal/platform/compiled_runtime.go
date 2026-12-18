@@ -8,6 +8,7 @@ import (
 	"html"
 	"log/slog"
 	"maps"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -48,6 +49,42 @@ type compiledResult struct {
 type detailOutput struct {
 	Label string
 	Table engine.DetailTable
+	// Dataset 是明细来源的数据集，用于选取适用的样式渲染规则。
+	Dataset string
+}
+
+// naturalGroupOrder 让没有指定结果顺序的分组指标按分组值的自然顺序输出：数值按大小（2 在 10 之前），其余按文本。
+// 指标中含排序、排名、截取或自定义算子时，其顺序由算子链决定，保持不变。只影响展示，不改变取值、核对与证据。
+func naturalGroupOrder(vs []engine.MeasureValue, measures []engine.Measure) []engine.MeasureValue {
+	out := slices.Clone(vs)
+	ordered := func(m engine.Measure) bool {
+		return m.Rank || m.Order != "" || slices.ContainsFunc(m.Steps, func(s engine.OperatorStep) bool {
+			return !slices.Contains([]string{"compute", "having", "threshold", "distinct"}, s.Op)
+		})
+	}
+	for start := 0; start < len(out); {
+		end := start + 1
+		for end < len(out) && out[end].Metric == out[start].Metric {
+			end++
+		}
+		if !ordered(measures[out[start].Metric]) {
+			slices.SortStableFunc(out[start:end], func(a, b engine.MeasureValue) int {
+				return cmp.Or(strings.Compare(a.Period, b.Period), slices.CompareFunc(a.Object, b.Object, compareGroupKey))
+			})
+		}
+		start = end
+	}
+	return out
+}
+
+// compareGroupKey 比较两个分组值：都是数值时按大小，否则按文本。
+func compareGroupKey(a, b string) int {
+	x, okX := new(big.Rat).SetString(a)
+	y, okY := new(big.Rat).SetString(b)
+	if okX && okY {
+		return x.Cmp(y)
+	}
+	return strings.Compare(a, b)
 }
 
 // detailCell 把明细取值转为报告中的文本，空值显示为空串。
@@ -119,6 +156,62 @@ func compareMeasures(ms []engine.Measure, vs []engine.MeasureValue, tables ...en
 	}
 	slices.Sort(keys)
 	return jsonFingerprint(keys)
+}
+
+// countUnits 是计数类指标可互换的量词：「31 条」与「31 个」不影响数值与口径。
+var countUnits = []string{"", "条", "个", "笔", "项", "次", "件", "行", "单"}
+
+// comparableMeasures 去掉两路方案中不影响计算的写法差异，避免误报分歧：计数指标的量词，以及展示与样式规则
+// 标注在哪个指标上（它们不能独立取数，是否落实由覆盖检查与结果行序核对）。计算、过滤规则与指标需求的归属、
+// 筛选、公式、阈值、换算和其他单位仍逐项核对。
+func comparableMeasures(ms []engine.Measure, rules []engine.RuleCoverage) []engine.Measure {
+	presentation := map[string]bool{}
+	for _, r := range rules {
+		presentation[r.RuleID] = r.Kind == "style" || len(r.Steps) > 0 && !slices.ContainsFunc(r.Steps, func(s engine.CoverageStep) bool { return s.Category != engine.CardDisplay })
+	}
+	out := slices.Clone(ms)
+	for i := range out {
+		m := &out[i]
+		m.Rules = slices.DeleteFunc(slices.Clone(m.Rules), func(id string) bool { return presentation[id] })
+		if m.Formula == "value" && slices.Contains([]string{"count", "distinct"}, m.Left.Op) && slices.Contains(countUnits, m.Unit) {
+			m.Unit = ""
+		}
+	}
+	return out
+}
+
+// measureDifferences 说明两路方案在哪些指标的哪些方面不同，供编制人判断该把哪条规则写清楚；只列方面，不含数据。
+func measureDifferences(a, b []engine.Measure, rules []engine.RuleCoverage) string {
+	if len(a) != len(b) {
+		return fmt.Sprintf("（指标数量不同：%d 项与 %d 项）", len(a), len(b))
+	}
+	aspects := []struct{ key, name string }{{"rules", "对应规则"}, {"left", "取数、筛选或分组"}, {"right", "另一侧取数"}, {"formula", "公式"}, {"join", "关联方式"},
+		{"steps", "结果算子"}, {"decisions", "阈值"}, {"unit", "单位"}, {"precision", "小数位"}, {"scale", "换算"}, {"order", "排序"}, {"sameSnapshot", "快照要求"}}
+	fields := func(m engine.Measure) map[string]json.RawMessage {
+		m.Rules = slices.Sorted(slices.Values(m.Rules))
+		raw, _ := json.Marshal(m)
+		var out map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+	x, y := comparableMeasures(a, rules), comparableMeasures(b, rules)
+	var notes []string
+	for i := range x {
+		left, right := fields(x[i]), fields(y[i])
+		var diff []string
+		for _, aspect := range aspects {
+			if string(left[aspect.key]) != string(right[aspect.key]) {
+				diff = append(diff, aspect.name)
+			}
+		}
+		if len(diff) > 0 {
+			notes = append(notes, "「"+x[i].Label+"」的"+strings.Join(diff, "、"))
+		}
+	}
+	if len(notes) == 0 {
+		return "（计算结果或顺序不同）"
+	}
+	return "（" + strings.Join(notes[:min(len(notes), 5)], "；") + "）"
 }
 
 // compiledSource 使用短事务解开已登记来源的凭据，避免将平台锁带入慢查询。
@@ -447,8 +540,8 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		if err == nil && in.trial {
 			var other []engine.MeasureValue
 			other, err = runs[1].Finish(ctx, nil)
-			if err == nil && compareMeasures(measures, vs, tables...) != compareMeasures(in.independent, other, runs[1].Tables()...) {
-				return out, blockedPlan("两路对算子、输入、阈值或结果有分歧，请核对后重新编制")
+			if err == nil && compareMeasures(comparableMeasures(measures, in.review.Rules), vs, tables...) != compareMeasures(comparableMeasures(in.independent, in.review.Rules), other, runs[1].Tables()...) {
+				return out, blockedPlan("两路对算子、输入、阈值或结果有分歧" + measureDifferences(measures, in.independent, in.review.Rules) + "，请核对后重新编制")
 			}
 		}
 	} else {
@@ -466,11 +559,11 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		if e != nil {
 			return out, blockedPlan(e.Error())
 		}
-		if jsonFingerprint(a) != jsonFingerprint(vs) || compareMeasures(measures, a) != compareMeasures(in.independent, b) {
+		if jsonFingerprint(a) != jsonFingerprint(vs) || compareMeasures(comparableMeasures(measures, in.review.Rules), a) != compareMeasures(comparableMeasures(in.independent, in.review.Rules), b) {
 			return out, blockedPlan("两路对口径、分组、阈值或结果有分歧，请明确规则后重编")
 		}
 	}
-	for _, v := range vs {
+	for _, v := range naturalGroupOrder(vs, measures) {
 		m := measures[v.Metric]
 		name := strings.Join(v.Object, " / ")
 		if name == "" {
@@ -541,7 +634,7 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 			return out, blockedPlan("明细输出缺少读取证据")
 		}
 		out.facts = append(out.facts, f)
-		out.tables = append(out.tables, detailOutput{Label: m.Label, Table: t})
+		out.tables = append(out.tables, detailOutput{Label: m.Label, Table: t, Dataset: m.Left.Dataset})
 		out.rows = append(out.rows, body{"name": m.Label, "values": []string{"明细"}, "rate": f.DisplayValue, "detail": true})
 	}
 	complete = true
@@ -567,6 +660,9 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	in.raw, in.review = v.Config, v.RuleReview
 	if json.Unmarshal(v.RulePackage, &in.p) != nil {
 		return unit, nil, blockedPlan("该单元未发布计算包，请先编制规则")
+	}
+	if in.p.Chain != nil {
+		return s.replayUnit(rq, v, in, unit)
 	}
 	result, err := s.runCompiled(rq, in)
 	if err != nil {
@@ -600,8 +696,10 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 	if len(block.Rows) > 0 {
 		report.Sections = []topicConclusionBlock{block}
 	}
+	// 明细表按样式渲染规则逐行套用颜色、加粗与标签。
+	effective := publishedEffectRules(in.cfg)
 	for _, d := range result.tables {
-		report.Sections = append(report.Sections, detailSection(d))
+		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset)))
 	}
 	for _, f := range result.facts {
 		f.Section = unit.SectionCode
@@ -610,11 +708,18 @@ func (s *Server) compiledUnit(rq *request, v *version, in compiledRequest) (topi
 		report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: f.ID, SectionCode: f.Section, Values: map[string]string{"指标": f.Definition, "期间": f.Period, "结果": f.DisplayValue}})
 	}
 	unit.Report = report
+	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
+	unit.material = compiledWritingJob(in.unit.Title, unit.design, effective, block, result.tables, resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params))
+	// 发布时确认过设计思路的章节，另由智能体依据这些结果撰写结论；指标表留作核对与回退。
+	if slices.Contains(plan.Written, in.unit.Code) {
+		unit.analysis = unit.material
+	}
 	return unit, result.samples, nil
 }
 
-// detailSection 把明细输出排成表格章节；行数超过交付上限时在标题注明完整行数。
-func detailSection(d detailOutput) topicConclusionBlock {
+// detailSection 把明细输出排成表格章节，单元格按样式渲染规则套用样式（并统一转义为安全行内 HTML）；
+// 行数超过交付上限时在标题注明完整行数。
+func detailSection(d detailOutput, sets []renderRuleSet) topicConclusionBlock {
 	t := detailTableBody(d, engine.DetailRowLimit)
 	heading := d.Label
 	if d.Table.Truncated() {
@@ -622,42 +727,27 @@ func detailSection(d detailOutput) topicConclusionBlock {
 	} else {
 		heading = fmt.Sprintf("%s（%d 条）", d.Label, d.Table.Total)
 	}
-	return topicConclusionBlock{Heading: heading, Layout: "table", Columns: t["columns"].([]string), Rows: t["rows"].([][]string)}
+	rows := renderDetailRows(d.Table.Columns, t["rows"].([][]string), d.Table.Rows, sets)
+	return topicConclusionBlock{Heading: heading, Layout: "table", Columns: t["columns"].([]string), Rows: rows, markup: markupCells}
 }
 
-// countUnit 纯单元按当前组织和字段范围读取，公开报告仅交付已确认的笔数，不泄漏明细。
+// countUnit 纯单元按当前组织和字段范围读取，单元结论仅交付已确认的笔数；没有规则可加工，
+// 授权范围内的数据原样作为主题综合的材料。
 func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclusion) (topicUnitConclusion, []effectSample, error) {
 	block := topicConclusionBlock{Heading: unit.Unit, Layout: "table", Columns: []string{"数据集", "授权记录数"}}
 	report := &topicConclusionReport{Title: unit.Unit, Method: "compiled"}
+	unit.material = &unitAnalysisJob{title: unit.Unit, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
 	var markers []effectSample
 	for i, ds := range sceneDatasets(in.cfg) {
-		var sample effectSample
-		var partial *partialRead
-		var err error
-		if in.actor != nil {
-			index := slices.IndexFunc(in.selected, func(d plannedConclusionDataset) bool { return d.dataset.DatasetID == ds.DatasetID })
-			if index < 0 {
-				continue
-			}
-			d := in.selected[index]
-			if d.public == nil || d.unavailable != nil {
-				return unit, nil, denied()
-			}
-			var proof resultDatasetProof
-			sample, proof, partial, err = s.publishedRawDataset(rq, in.actor, d.datasetConfig, d.binding, *d.public, d.applied)
-			sample.table = d.binding.Table
-			sample.access = in.actor.Data[sample.table.ID]
-			sample.sourceScope = proof.scope
-		} else {
-			sample, partial, err = s.topicRawDataset(rq, in.topic, in.unit, in.cfg, ds, in.params, in.explicit)
-		}
+		sample, ok, err := s.compiledDataset(rq, in, ds)
 		if err != nil {
 			return unit, nil, err
 		}
-		if partial != nil || sample.Truncated || sample.ScanLimited || len(sample.Rows) > 50000 {
-			return unit, nil, blockedPlan("纯单元数据超过限额或读取不完整")
+		if !ok {
+			continue
 		}
 		name := effectDatasetName(ds, sample.table.Name, i)
+		unit.material.add(in.unit.Code, unit.Unit, rulePreviewScope(in.cfg, ds.DatasetID), name, sample)
 		count := fmt.Sprint(len(sample.Rows))
 		id := in.unit.Code + "/" + ds.DatasetID + "/rows"
 		f := engine.VerifiedFact{ID: id, Section: in.unit.Code, Block: "count", Object: ds.DatasetID, Metric: "rows", Definition: name + "授权记录数", DecisionValue: count, DisplayValue: count + " 条", Unit: " 条", Evidence: []string{ds.DatasetID + "/" + id}, Complete: true}
@@ -678,9 +768,15 @@ func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclu
 // 历史结果保存已转义的最终结构，回放不会再次渲染或请求模型。
 func compiledPayload(report *topicConclusionReport) conclusionPayload {
 	payload := conclusionPayloadFromReport(report)
-	payload.Title = html.EscapeString(payload.Title)
+	// 按设计思路撰写的单个章节与主题综合，标题也来自已净化的结论。
+	if report.Method != "unit-analysis" && report.Method != topicAnalysisMethod {
+		payload.Title = html.EscapeString(payload.Title)
+	}
 	for i := range payload.Sections {
 		b := &payload.Sections[i]
+		if b.markup == markupAll {
+			continue
+		}
 		b.Heading = html.EscapeString(b.Heading)
 		b.Items = slices.Clone(b.Items)
 		b.Columns = slices.Clone(b.Columns)
@@ -690,6 +786,9 @@ func compiledPayload(report *topicConclusionReport) conclusionPayload {
 		}
 		for k, x := range b.Columns {
 			b.Columns[k] = html.EscapeString(x)
+		}
+		if b.markup == markupCells {
+			continue
 		}
 		for r, row := range b.Rows {
 			b.Rows[r] = slices.Clone(row)

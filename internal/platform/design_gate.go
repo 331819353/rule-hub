@@ -1,0 +1,222 @@
+package platform
+
+import (
+	"fmt"
+	"log/slog"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// 结论章节须严格遵守设计思路：作者写明要哪些内容时，多出或缺少章节都退回修改，分析单元与分析主题共用。
+// 只有方向、没有写明内容或格式的设计思路，以及留空时的默认思路，仍由智能体组织章节。
+
+// designGateMaxRejects 是因章节与设计思路不符而退回的最多次数；之后按作者声明的标题整理后交付。
+const designGateMaxRejects = 2
+
+var (
+	// strictTitleWords 出现在声明标题的小标题中时，其下列出的就是全部输出章节。
+	// 「分析维度」「分析重点」等只说明分析要点，不在此列。
+	strictTitleWords = regexp.MustCompile(`标题|標題|板块|板塊|章节|章節|(?:输出|輸出|结论|結論|报告|報告|展示)(?:结构|結構)`)
+	// limitingWords 表示作者限定了输出范围。
+	limitingWords = regexp.MustCompile(`(?:只|仅|僅)(?:需|要|输出|輸出|保留|展示|写|寫|包含|给|給|列)|(?:不要|不需要|无需|無需|不必|不用)`)
+	// formatWords 表示作者写明了篇幅、版式或先后顺序。
+	formatWords = regexp.MustCompile(`[一二两兩三四五\d]\s*(?:段|句|张|張|个表|個表)|表格|列表|先[^。；;\n]{1,60}(?:再|然后|然後|最后|最後)`)
+)
+
+// designRule 是一份设计思路对章节的约束。
+type designRule struct {
+	// Titles 是作者声明的全部章节标题，结论须恰好包含它们并保持顺序。
+	Titles []string
+	// Count 是作者写明的章节数。
+	Count int
+	// Cited 为真时没有列出标题，但写明了内容或格式：每个章节须引用设计思路中各自对应的原文。
+	Cited bool
+}
+
+// designRuleOf 解析设计思路的章节约束；零值表示不限制。
+func designRuleOf(design string) designRule {
+	if strings.TrimSpace(design) == "" {
+		return designRule{}
+	}
+	if titles := extractDesignSections(design); len(titles) > 0 {
+		if declaresTitles(design) || limitingWords.MatchString(design) {
+			return designRule{Titles: titles}
+		}
+		return designRule{}
+	}
+	if count := extractExplicitSectionCount(design); count > 0 {
+		return designRule{Count: count}
+	}
+	return designRule{Cited: limitingWords.MatchString(design) || formatWords.MatchString(design)}
+}
+
+// declaresTitles 判断设计思路是否明确声明了输出标题，例如「## 展示标题」「输出标题：…」「板块1：…」。
+func declaresTitles(design string) bool {
+	for _, line := range strings.Split(design, "\n") {
+		line = strings.TrimSpace(line)
+		if explicitTitleDeclarationLine.MatchString(line) || explicitTitleLabelPattern.MatchString(line) || explicitBlockLinePattern.MatchString(line) {
+			return true
+		}
+		if m := mdHeadingLinePattern.FindStringSubmatch(line); m != nil {
+			title := cleanSectionHeading(m[2])
+			if explicitTitleLabelPattern.MatchString(title) || isSectionContainerHeading(title) && strictTitleWords.MatchString(title) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// instruction 是随上下文交给智能体的章节要求。
+func (r designRule) instruction() string {
+	basis := "提交时在每个 section 的 designBasis 填写"
+	switch {
+	case len(r.Titles) > 0:
+		return fmt.Sprintf("作者限定了全部输出板块：「%s」。只输出这 %d 个板块并保持顺序，不得增加明细、风险、建议等任何其他板块，也不得合并或省略；没有数据的板块保留并注明暂缺。%s它对应的标题原文。", strings.Join(r.Titles, "」→「"), len(r.Titles), basis)
+	case r.Count > 0:
+		return fmt.Sprintf("作者限定输出 %d 个板块，须恰好输出 %d 个，不得增减。", r.Count, r.Count)
+	case r.Cited:
+		return "作者写明了要输出的内容或格式：只输出设计思路要求的内容，一项要求对应一个板块，篇幅与版式照写明的来；不得另外增加明细、补充说明、风险、建议等板块。" + basis + "要求这个板块的设计思路原文片段（逐字摘录，各板块不能引用同一处）。"
+	}
+	return ""
+}
+
+// designKey 去除空白、标点与标记，便于比较标题和摘录。
+func designKey(text string) string {
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune(" \t\r\n　*_`#“”\"「」『』，,。.：:；;、（）()", r) {
+			return -1
+		}
+		return r
+	}, stripConclusionInlineHTML(text))
+}
+
+// match 找出每个章节对应的标题序号，没有对应或重复时为 -1。标题以结论标题或 designBasis 匹配，
+// 因此繁体的标题改写为简体后仍能对应。
+func (r designRule) match(sections []topicConclusionBlock) []int {
+	used := make([]bool, len(r.Titles))
+	out := make([]int, len(sections))
+	for i, section := range sections {
+		heading, basis := designKey(cleanSectionHeading(section.Heading)), designKey(cleanSectionHeading(section.DesignBasis))
+		out[i] = slices.IndexFunc(r.Titles, func(title string) bool { key := designKey(title); return key == heading || key == basis })
+		if out[i] >= 0 && used[out[i]] {
+			out[i] = -1
+		} else if out[i] >= 0 {
+			used[out[i]] = true
+		}
+	}
+	return out
+}
+
+// problems 列出结论章节与设计思路不符之处，没有则为空。
+func (r designRule) problems(design string, sections []topicConclusionBlock) []string {
+	var out []string
+	switch {
+	case len(r.Titles) > 0:
+		matched := r.match(sections)
+		for i, title := range matched {
+			if title < 0 {
+				out = append(out, "「"+stripConclusionInlineHTML(sections[i].Heading)+"」不在设计思路限定的板块内，请删除")
+			}
+		}
+		for i, title := range r.Titles {
+			if !slices.Contains(matched, i) {
+				out = append(out, "缺少板块「"+title+"」")
+			}
+		}
+		if len(out) == 0 && !slices.IsSorted(matched) {
+			out = append(out, "板块顺序须为「"+strings.Join(r.Titles, "」→「")+"」")
+		}
+	case r.Count > 0:
+		if len(sections) != r.Count {
+			out = append(out, fmt.Sprintf("设计思路限定 %d 个板块，本次提交了 %d 个", r.Count, len(sections)))
+		}
+	case r.Cited:
+		text := designKey(design)
+		taken := make([]bool, len(text))
+		for _, section := range sections {
+			heading := stripConclusionInlineHTML(section.Heading)
+			if !claimExcerpt(text, designKey(section.DesignBasis), taken) {
+				out = append(out, "「"+heading+"」没有对应的设计思路要求：请在 designBasis 逐字摘录要求它的原文（不能与其他板块相同），找不到则删除这个板块或并入所属板块")
+			}
+		}
+	}
+	return out
+}
+
+// claimExcerpt 在 text 中找到一处未被其他章节引用的摘录并占用；摘录过短或找不到时返回假。
+func claimExcerpt(text, excerpt string, taken []bool) bool {
+	if len([]rune(excerpt)) < 2 {
+		return false
+	}
+	for from := 0; from < len(text); {
+		at := strings.Index(text[from:], excerpt)
+		if at < 0 {
+			return false
+		}
+		start, end := from+at, from+at+len(excerpt)
+		if !slices.Contains(taken[start:end], true) {
+			for i := start; i < end; i++ {
+				taken[i] = true
+			}
+			return true
+		}
+		from = end
+	}
+	return false
+}
+
+// applyDesignRule 核对一次提交的章节。rejections 为已退回次数，final 表示最后一次提交机会。
+// 返回非空 feedback 时应退回；否则 report 可交付，其中限定了标题的会删去多余章节并按声明的顺序排列。
+func applyDesignRule(report *topicConclusionReport, design string, rejections int, final bool) (feedback string) {
+	rule := designRuleOf(design)
+	problems := rule.problems(design, report.Sections)
+	if len(problems) > 0 && !final && rejections < designGateMaxRejects {
+		return "结论板块与设计思路不符，暂不交付：\n- " + strings.Join(problems, "\n- ") + "\n" + rule.instruction() + "修正后重新提交完整结论。"
+	}
+	if len(problems) > 0 {
+		slog.Warn("conclusion delivered with sections differing from the design", "problems", strings.Join(problems, "；"))
+		if len(rule.Titles) > 0 {
+			report.arrangeSections(rule.match(report.Sections))
+		}
+	}
+	for i := range report.Sections {
+		report.Sections[i].DesignBasis = ""
+	}
+	return ""
+}
+
+// arrangeSections 按 position（每个章节的目标次序，-1 为删除）重排章节，并同步样式路径。
+// 一个章节都对不上时保留原样，避免交付空结论。
+func (report *topicConclusionReport) arrangeSections(position []int) {
+	var keep []int
+	for i, p := range position {
+		if p >= 0 {
+			keep = append(keep, i)
+		}
+	}
+	if len(keep) == 0 {
+		return
+	}
+	slices.SortStableFunc(keep, func(a, b int) int { return position[a] - position[b] })
+	sections, styled := report.Sections, report.StyledText
+	report.Sections, report.StyledText = nil, nil
+	moved := map[string]string{}
+	for to, from := range keep {
+		report.Sections = append(report.Sections, sections[from])
+		moved[strconv.Itoa(from)] = strconv.Itoa(to)
+	}
+	for path, parts := range styled {
+		rest, ok := strings.CutPrefix(path, "/sections/")
+		if !ok {
+			report.setStyledText(path, parts)
+			continue
+		}
+		index, tail, _ := strings.Cut(rest, "/")
+		if to, ok := moved[index]; ok {
+			report.setStyledText("/sections/"+to+"/"+tail, parts)
+		}
+	}
+}

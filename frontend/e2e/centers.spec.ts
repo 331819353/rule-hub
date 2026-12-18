@@ -22,7 +22,7 @@ test('算子节点拆分保留右侧链和字面量',()=>{
 })
 
 /** 按实际菜单遍历每页。宽屏和手机屏幕均不能发生文档级横向溢出。 */
-test('六组导航与二十一页路由',async({page,baseURL})=>{
+test('六组导航与二十页路由',async({page,baseURL})=>{
   test.setTimeout(150000)
   await signIn(page,baseURL)
   const errors:string[]=[]
@@ -36,7 +36,7 @@ test('六组导航与二十一页路由',async({page,baseURL})=>{
     if (await group.getAttribute('aria-expanded') === 'false') await group.click()
   }
   const paths=await nav.locator('a').evaluateAll(links=>links.map(l=>l.getAttribute('href')!))
-  expect(new Set(paths).size).toBe(21)
+  expect(new Set(paths).size).toBe(20)
   for(const path of paths) {
     await page.setViewportSize({width:1300,height:840})
     await page.goto(path)
@@ -51,12 +51,13 @@ test('六组导航与二十一页路由',async({page,baseURL})=>{
     if (path==='/operators') await expect(page.locator('main')).toContainText('.filter("field","華東")')
   }
   expect(errors).toEqual([])
+  // 数据服务只保留三个入口，旧的数据目录地址转到 Release 管理，契约在 Release 详情中查看。
+  await expect(page.getByRole('region',{name:'数据服务'}).getByRole('link')).toHaveText(['Release 管理','服务授权','统一参数'])
   await page.goto('/service-catalog')
+  await expect(page).toHaveURL(/\/service-versions$/)
   await page.getByRole('searchbox',{name:'搜索主题'}).fill('rulehub_v3_cross')
-  await page.getByRole('button',{name:'查看契约'}).click()
+  await page.getByRole('button',{name:'查看 Release'}).click()
   await expect(page.locator('main')).toContainText('POST')
-  await page.goto('/parameter-assets?tab=output')
-  await expect(page.getByRole('heading',{name:'主题契约'})).toBeVisible()
 })
 
 /** 新建、过滤和详情应保持相同顺序，试算与数据示例独立展示。 */

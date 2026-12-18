@@ -1,9 +1,7 @@
 import { useIndicator } from './Motion'
 import { type MouseEvent, type ReactNode, useRef, useState } from 'react'
-import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, GitBranch, Library, Boxes, Box, FlaskConical, History, ListTree, Waypoints, Bug, ListChecks, BookMarked, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
-import { admin, collect, permitted, recordPath, withBase, type Resource } from './api'
-import { Badge, Button, Card, Empty, ErrorNotice, Loading, PageHead, SearchInput, TableScroll, useLoad } from './ui'
-import { TopicAPIDocumentPanel } from './TopicAPIDocument'
+import { Blocks, ChevronDown, Database, Layers3, Network, Settings2, Workflow, Table2, DatabaseZap, BookOpen, GitBranch, Library, Boxes, Box, FlaskConical, History, ListTree, Waypoints, Bug, ListChecks, Braces, GitCompare, KeyRound, Users, ScrollText, type LucideIcon } from 'lucide-react'
+import { permitted, withBase } from './api'
 
 export type CenterProps = {
   base: string; root: string; csrf: string; capabilities?: string[]
@@ -22,8 +20,8 @@ const areas: [string, typeof Database, [string, string, ...string[]][]][] = [
     ['compositions', '组合算子', 'scene.read'], ['operator-tests', '算子测试', 'scene.read'], ['operator-versions', '版本管理', 'scene.read']]],
   ['数据加工', Workflow, [['flows', '加工流程', 'scene.read'], ['designer', '可视化编排', 'scene.read'],
     ['debug', '执行调试', 'scene.read'], ['runs', '执行记录', 'scene.read']]],
-  ['数据服务', Network, [['service-catalog', '数据目录', 'topic.read'], ['parameter-assets', '参数与输出契约', 'parameter.manage', 'source.read', 'topic.read'],
-    ['service-versions', '版本与发布', 'topic.read'], ['api-keys', '服务授权', 'apiKey.manage']]],
+  ['数据服务', Network, [['service-versions', 'Release 管理', 'topic.read'], ['api-keys', '服务授权', 'apiKey.manage'],
+    ['parameter-assets', '统一参数', 'parameter.manage', 'source.read', 'topic.read']]],
   ['系统管理', Settings2, [['members', '成员', 'user.read'], ['logs', '日志', 'audit.read', 'callLog.read']]],
 ]
 export const navModules = areas.flatMap(([area, , pages]) => pages.map(([key, label, ...permissions]) => ({area, key, label, permissions})))
@@ -33,7 +31,7 @@ const symbols: Record<string, LucideIcon> = {
   sources: DatabaseZap, datasets: Table2, scenes: Layers3,
   topics: BookOpen, versions: GitBranch, operators: Library, 'custom-operators': Box,
   compositions: Boxes, 'operator-tests': FlaskConical, 'operator-versions': History, flows: ListTree,
-  designer: Waypoints, debug: Bug, runs: ListChecks, 'service-catalog': BookMarked,
+  designer: Waypoints, debug: Bug, runs: ListChecks,
   'parameter-assets': Braces, 'service-versions': GitCompare, 'api-keys': KeyRound, members: Users, logs: ScrollText,
 }
 
@@ -65,37 +63,4 @@ export function CenterNav({current, capabilities, follow, compact}: {
       </div>
     </section>
   })}</nav>
-}
-
-/** 服务入口只引用发布主题的真实对外契约，文档管理沿用主题发布权限。 */
-export function ServiceCatalog({base, csrf, link, capabilities, output, navigation}: CenterProps & {output?: boolean; navigation?: ReactNode}) {
-  const adminAccess=permitted(capabilities,'apiKey.manage')
-  const usage=useLoad(signal=>adminAccess ? admin<{items:{topicCode:string;scope:string;calls:number}[]}>('/api-keys/metrics',{signal}) : Promise.resolve({items:[]}),base+adminAccess)
-  const consumers=useLoad(signal=>adminAccess ? collect<{name:string;revokedAt?:string;topics:Record<string,string>}>('/api-keys',signal) : Promise.resolve([]),base+adminAccess)
-  const result = useLoad(signal => collect<Resource>('/catalog/topics',signal), base)
-  const [search,setSearch] = useState('')
-  const [selected,setSelected] = useState('')
-  const rows = result.data?.filter(r => r.currentVersion && (output || r.apiCallable) &&
-    [r.code,r.name,r.description].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
-  const topicPath = (item: Resource) => (item.scope ? recordPath(item.scope) : base)+'/topics/'+encodeURIComponent(item.code)
-  const picked = rows?.find(r => topicPath(r) === selected)
-  return <>
-    <PageHead title={output ? '参数与输出契约' : '数据目录'} help={output ? '核对发布版本的入参、输出结构、错误与调用示例。' : '按已开放结论接口的分析主题查找服务。'}
-      actions={permitted(capabilities, 'callLog.read') && link('/logs','调用记录')} />
-    {navigation}
-    <Card className="service-list" icon={output?Braces:BookMarked} title={output ? '主题契约' : '可调用服务'} actions={<SearchInput label="搜索主题" placeholder="名称、编码或说明" value={search} onChange={e=>setSearch(e.target.value)} />}>
-      <ErrorNotice error={usage.error || consumers.error}/>
-      {result.loading && <Loading/>}<ErrorNotice error={result.error} retry={result.reload}/>
-      {rows && (!rows.length ? <Empty action={link('/topics','查看分析主题')}>没有符合条件的已发布主题。</Empty> :
-        <TableScroll label="服务目录"><table><thead><tr><th>主题</th><th>生效版本</th><th>说明</th>{adminAccess&&<th className="numeric">近 24 小时调用 / 授权方</th>}<th>调用与授权</th></tr></thead>
-          <tbody>{rows.map(r => <tr aria-selected={selected===topicPath(r)} key={topicPath(r)}><td>{link(topicPath(r)+'?tab=outputs',r.name || r.code)}<small className="subline">{r.code}</small></td>
-            <td><Badge tone="primary">v{r.currentVersion}</Badge> {r.apiCallable ? '已开放' : '未开放'}</td><td>{r.description || '—'}</td>
-            {adminAccess&&<td className="numeric">{usage.data?.items.filter(m=>m.scope===r.scope&&m.topicCode===r.code).reduce((n,m)=>n+m.calls,0)??'—'} 次
-              <small className="subline">{consumers.data?.filter(k=>!k.revokedAt&&k.topics?.[r.code]===r.scope).map(k=>k.name).join('、')||'暂无有效授权'}</small></td>}
-            <td><div className="actions">{r.apiCallable && <Button aria-expanded={selected===topicPath(r)} onClick={()=>setSelected(selected===topicPath(r)?'':topicPath(r))}><BookOpen size={16} aria-hidden />{selected===topicPath(r)?'收起':'查看契约'}</Button>}
-              {link(topicPath(r)+'?tab=outputs','预览与发布')}{link(topicPath(r)+'?tab=versions','版本差异')}{permitted(capabilities,'apiKey.manage') && link('/api-keys','服务授权')}</div></td>
-          </tr>)}</tbody></table></TableScroll>)}
-    </Card>
-    {picked && <TopicAPIDocumentPanel key={selected} path={selected} csrf={csrf} version={picked.currentVersion}/>}
-  </>
 }

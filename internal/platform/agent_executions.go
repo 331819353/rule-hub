@@ -195,6 +195,9 @@ func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, sc
 	if err = rq.useReleaseManifest(&version{Manifest: &manifest}); err != nil {
 		return nil, err
 	}
+	if typed, ok := storedTypedResult(result); ok {
+		return rq.replayTyped(typed)
+	}
 	payload, ok := extractConclusionPayload(result)
 	if !ok {
 		return nil, missing()

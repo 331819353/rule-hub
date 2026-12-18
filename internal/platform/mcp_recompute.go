@@ -130,7 +130,7 @@ func (h *recomputeMCPHandler) getContext() mcpToolResult {
 		"parameters":     t.Params,
 		"tables":         tables,
 		"claims":         t.Claims,
-		"notice": "你只负责独立重算 claims 中被遮盖的数字，不撰写结论。请依据 logicRules 与 designMarkdown 理解口径（筛选、层级、分子分母、单位），用少量 run_sql 弄清数据结构后，直接把每个编号的 SQL 用 record_recomputation 分批保存（平台会执行并返回取值），全部保存后调用 submit_recomputation 结束。" +
+		"notice": "你只负责独立重算 claims 中被遮盖的数字，不撰写结论。请依据 logicRules 理解口径（筛选、层级、分子分母、单位）；designMarkdown 只是结论的写作设计，仅用来理解原句想表达什么，不定义口径。用少量 run_sql 弄清数据结构后，直接把每个编号的 SQL 用 record_recomputation 分批保存（平台会执行并返回取值），全部保存后调用 submit_recomputation 结束。" +
 			"规则提到的“当前产业”“分析月份”等以 parameters 为准，在 SQL 中直接写入参数值。",
 	}
 	if len(t.Missing) > 0 {

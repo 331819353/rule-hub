@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -34,6 +35,8 @@ type topicAPIOperation struct {
 	Notes             []string            `json:"notes"`
 	Fields            []topicAPIField     `json:"fields"`
 	Sections          []topicAPISection   `json:"sections,omitempty"`
+	// Types 是请求体 type 可选的输出类型，首项为默认值。
+	Types []string `json:"types,omitempty"`
 }
 
 type topicAPISection struct {
@@ -245,13 +248,29 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 		Constraints:       cfg.Constraints,
 		Notes: []string{
 			"鉴权采用两步换票机制：先调用 POST /api/v1/auth/token 提交长期有效的账号密码（username / password，永不过期，直至手动撤销）换取短期 accessToken（默认有效期 3600 秒），再在请求头中携带 Authorization: Bearer <accessToken> 调用结论接口。",
-			"响应采用 Server-Sent Events（Content-Type: text/event-stream; charset=utf-8），仅输出最终分析结论内容，不返回原始数据行、证据明细、单元中间元数据或系统包装字段。",
+			"响应采用 Server-Sent Events（Content-Type: text/event-stream; charset=utf-8），默认仅输出最终分析结论，不返回证据明细、单元中间元数据或系统包装字段。",
 			"流启动前的鉴权（401）、权限（403）、限流（429）、资源不存在（404）、参数校验（400）及配置异常（409）仍返回标准 JSON 错误响应；进入流式阶段后，等待生成期间会定期发送 `: keep-alive` 注释心跳防止代理超时。",
 			"请求体提交 params 对象，可选 sectionCode（及对应 datasetId）聚焦单个章节结论；支持 Prefer: respond-async 异步排队，完成后通过 GET /executions/{executionId} 获取仅含 title 与 sections 的 JSON 结论（或带 Accept: text/event-stream 以相同 SSE 事件流读取）。",
 		},
 		Fields: []topicAPIField{
 			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，结论撰写期间逐 token 推送 HTML 增量，按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
 		},
+	}
+	op.Types = []string{resultConclusion}
+	if topic.Compiled != nil {
+		op.Types = topic.Outputs.allowed()
+	}
+	if len(op.Types) > 1 {
+		op.Notes = append(op.Notes, "请求体可选 type 选择输出类型：conclusion 为结论（不填时的默认值），data 为各单元经规则加工后的数据集合，chart 为据此生成的图表数据。数据与图表不调用模型，通常数秒内返回。")
+	}
+	if slices.Contains(op.Types, resultData) {
+		op.Fields = append(op.Fields, topicAPIField{"data.data（type = data）", "object", fmt.Sprintf("只推送一个事件：{\"event\":\"message\",\"type\":\"data\",\"data\":{\"type\",\"title\",\"datasets\"}}。datasets[] 含 sectionCode、name、columns[{field,name,type}]、rows（以 field 为键）、total 与 truncated；每个数据集合至多 %d 行，合计至多 %d 行", resultRowsPerDataset, resultRowsTotal)})
+	}
+	if slices.Contains(op.Types, resultChart) {
+		op.Fields = append(op.Fields, topicAPIField{"data.data（type = chart）", "object", "只推送一个事件，data 含 charts[]：title、kind（bar 柱状图 / line 折线图）、categoryName、categories 与 series[{name,unit,data}]，data 与 categories 一一对应；没有适合绘图的分组数据时在 notes 中说明"})
+	}
+	if len(op.Types) > 1 {
+		op.Fields = append(op.Fields, topicAPIField{"data.error", "object", "请求数据或图表时的运行时错误：{\"code\",\"message\"}"})
 	}
 	for _, entry := range topic.Sections {
 		index := slices.IndexFunc(cfg.Sections, func(p publicSection) bool { return p.Code == entry.Code })

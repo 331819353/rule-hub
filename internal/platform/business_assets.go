@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -402,6 +403,35 @@ func (t *tenantState) assetReferences(id string, rq *request, grants map[string]
 	return slices.Compact(out), restricted
 }
 
+// assetReferenceViews 列出操作者可见的下游引用，供数据集页显示名称并跳转：分析单元（区分草稿与已发布版本）、
+// 下级数据集与加工流程。可见范围与 assetReferences 一致。
+func (rq *request) assetReferenceViews(id string, grants map[string]grant) []body {
+	t := rq.tenant
+	out := []body{}
+	for _, code := range sceneReferencesToTable(t.Resources["scenes"], id) {
+		scene := t.Resources["scenes"][code]
+		if rq.objectAccess(scene) == "" {
+			continue
+		}
+		draft := len(sceneReferencesToTable(map[string]*object{code: {Config: scene.Config}}, id)) > 0
+		out = append(out, body{"kind": "scenes", "code": code, "name": cmp.Or(nameOf(scene.Config), code), "draft": draft, "published": scene.CurrentVersion != nil})
+	}
+	for key, a := range t.Datasets {
+		if g, ok := grants[key]; slices.Contains(a.Parents, id) && (rq.admin() || rq.owns(a.Owner) || ok && !g.Revoked) {
+			out = append(out, body{"kind": "datasets", "code": a.Code, "id": key, "name": a.Name})
+		}
+	}
+	for _, flow := range t.Workflows {
+		if slices.Contains(flow.Parents, id) && rq.owns(flow.Owner) {
+			out = append(out, body{"kind": "workflows", "code": flow.Code, "name": cmp.Or(flow.Name, flow.Code)})
+		}
+	}
+	slices.SortFunc(out, func(a, b body) int {
+		return cmp.Or(strings.Compare(b["kind"].(string), a["kind"].(string)), strings.Compare(a["code"].(string), b["code"].(string)))
+	})
+	return out
+}
+
 // filterBinding 用显式参数或已声明的默认值生成当前请求的条件树。无值时拒绝运行，绝不删除限制条件。
 func (t *tenantState) filterBinding(c *engine.Condition, params map[string]any, depth int) (*engine.Condition, error) {
 	if c == nil {
@@ -762,7 +792,7 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 			binding := t.assetBinding(a)
 			children, restricted := t.assetReferences(id, rq, grants)
 			entry := body{"asset": a, "parentNames": parents, "sourceName": src.Name, "sourceManageable": src.ID != "" && rq.canManageSource(src),
-				"children": children, "restrictedChildren": restricted, "editable": rq.owns(a.Owner) || rq.admin(), "available": visible && !binding.Disabled}
+				"children": children, "references": rq.assetReferenceViews(id, grants), "restrictedChildren": restricted, "editable": rq.owns(a.Owner) || rq.admin(), "available": visible && !binding.Disabled}
 			if visible {
 				if isAPIResultTable(binding) {
 					entry["queryInputs"] = s.businessInputPaths(rq, binding)

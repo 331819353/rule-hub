@@ -2,6 +2,7 @@ package platform
 
 import (
 	"cmp"
+	"encoding/json"
 
 	"fmt"
 	"math/big"
@@ -23,7 +24,11 @@ const (
 	mcpProcessSourceRefsPerRow  = 5
 	processedSummaryRowLimit    = 100
 	processedSummarySourceLimit = 20
-	evidenceSourceRowLimit      = 20
+	// 效果预览的「数据」页展示加工后的全部数据：单个结果集与一次预览合计的行数上限，
+	// 防止超大结果撑大预览历史与缓存；超出时标记 Truncated，页面注明只展示部分。
+	previewProcessedRowLimit      = 5000
+	previewProcessedTotalRowLimit = 20000
+	evidenceSourceRowLimit        = 20
 )
 
 // mcpProcessStep is one declarative processing step. Op selects which of the
@@ -142,6 +147,9 @@ type processedDataset struct {
 	// Metamorphic lists the relations the dataset violated when its steps
 	// were re-run on transformed inputs (metamorphic.go).
 	Metamorphic []metamorphicFinding
+	// Call is the submitted process_dataset arguments, before parameter
+	// substitution, so a release can replay the step on later data.
+	Call json.RawMessage
 }
 
 // hasJoined reports whether any row took fields from another source.
@@ -203,6 +211,8 @@ type processedDatasetSummary struct {
 	JoinedNames      map[string]string  `json:"joinedNames,omitempty"`
 	Rows             []body             `json:"rows"`
 	RowSources       [][]int            `json:"rowSources,omitempty"`
+	// Call replays this dataset in a release (preview only).
+	Call json.RawMessage `json:"call,omitempty"`
 }
 
 type processedColumn struct {
@@ -231,28 +241,35 @@ func (p *processedDataset) asInput() conclusionDatasetInput {
 	}
 }
 
-// summary returns the bounded view of the dataset used in reports.
-func (p *processedDataset) summary() processedDatasetSummary {
+// summary returns the bounded view of the dataset used in reports, with at
+// most rowLimit rows. Row sources are kept for the first
+// processedSummaryRowLimit rows only: they serve the row-by-row trace view,
+// not the full data listing.
+func (p *processedDataset) summary(rowLimit int) processedDatasetSummary {
 	cols := make([]processedColumn, 0, len(p.Columns))
 	for _, c := range p.Columns {
 		cols = append(cols, processedColumn{Field: c.Field, Label: c.Label, Type: c.Type})
 	}
-	n := min(len(p.Rows), processedSummaryRowLimit)
+	n := min(len(p.Rows), rowLimit)
+	traced := min(n, processedSummaryRowLimit)
 	rows := make([]body, 0, n)
-	sources := make([][]int, 0, n)
+	sources := make([][]int, 0, traced)
 	for i := 0; i < n; i++ {
 		row := body{}
 		for k, v := range p.Rows[i] {
 			row[k] = transportScalar(v)
 		}
 		rows = append(rows, row)
+		if i >= traced {
+			continue
+		}
 		src := p.Lineage[i]
 		sources = append(sources, slices.Clone(src[:min(len(src), processedSummarySourceLimit)]))
 	}
 	var joined []map[string][]int
 	if p.hasJoined() {
-		joined = make([]map[string][]int, n)
-		for i := 0; i < n; i++ {
+		joined = make([]map[string][]int, traced)
+		for i := 0; i < traced; i++ {
 			for ds, rows := range p.JoinedLineage[i] {
 				if joined[i] == nil {
 					joined[i] = map[string][]int{}

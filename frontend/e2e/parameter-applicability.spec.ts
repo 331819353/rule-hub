@@ -55,8 +55,7 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   await summaryPicker.getByRole('checkbox', { name: '适用范围回归（binding_scope）' }).check()
   await summaryPicker.getByRole('button', { name: '添加所选参数（1）' }).click()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   await page.reload()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
   // Adding another controllable field and removing all rows clears this dataset's links.
@@ -71,8 +70,7 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   await expect(detail.getByText('0 个可控字段', { exact: true })).toBeVisible()
   await expect(summary.getByText('已关联', { exact: true })).toBeVisible()
   await summary.getByRole('button', { name: '移除汇总 可控字段 1', exact: true }).click()
-  await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   await page.reload()
   await expect(page.getByText('0 个可控字段', { exact: true })).toHaveCount(2)
   const saved = (await (await page.request.get(admin + '/scenes/' + code)).json()).data.config

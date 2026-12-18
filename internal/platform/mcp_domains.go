@@ -75,6 +75,8 @@ type ruleConfigShared struct {
 	computed map[string]*big.Rat
 	// numberRejections counts submissions held back by the number check.
 	numberRejections int
+	// designRejections 是因章节与设计思路不符而退回的次数。
+	designRejections int
 	// context holds the statement context values the agent supplied.
 	context map[string]string
 	// groupFindings are the drafts the group stages submitted, by group number.
@@ -119,7 +121,11 @@ func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 	if h.stage == unitStageMerge {
 		extra = append(extra, groupFindingsTool())
 	}
-	return slices.Insert(tools, 1, extra...)
+	tools = slices.Insert(tools, 1, extra...)
+	if h.job.compiled {
+		tools = slices.DeleteFunc(tools, func(t mcpToolDefinition) bool { return !compiledTool(t.Name) })
+	}
+	return tools
 }
 
 // baseTools are the tools every stage of a unit analysis offers.
@@ -136,7 +142,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "process_dataset",
-			Description: "按润色后的逻辑规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）、window（partitionBy + orderBy + windows：分区内名次、累计和、前后行取值、占比、分区合计，保留全部行）、compare_period（period + mode + partitionBy + fields：按期间格式自动找上一期或上年同期，生成基期值与变化率；先保留两期数据，比较后再筛选本期）、pivot（groupBy + field + 一个 metric：把字段取值变为列）。aggregate 与 pivot 的指标还支持 ratio_of_sums（denominator + scale）：分组整体比率 = sum(分子)/sum(分母)*scale，比率类指标汇总时用它，不要对各行比率求和或取平均。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})、is_null(x)/is_not_null(x)（为空/非空时为 1，否则为 0）；null 表示空值（如 if({目标} == 0, null, {实际} / {目标})）；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。",
+			Description: "按润色后的计算、过滤与展示规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）、window（partitionBy + orderBy + windows：分区内名次、累计和、前后行取值、占比、分区合计，保留全部行）、compare_period（period + mode + partitionBy + fields：按期间格式自动找上一期或上年同期，生成基期值与变化率；先保留两期数据，比较后再筛选本期）、pivot（groupBy + field + 一个 metric：把字段取值变为列）。aggregate 与 pivot 的指标还支持 ratio_of_sums（denominator + scale）：分组整体比率 = sum(分子)/sum(分母)*scale，比率类指标汇总时用它，不要对各行比率求和或取平均。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})、is_null(x)/is_not_null(x)（为空/非空时为 1，否则为 0）；null 表示空值（如 if({目标} == 0, null, {实际} / {目标})）；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -152,7 +158,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 							"type": "object",
 							"properties": body{
 								"op":      body{"type": "string", "enum": []string{"filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot"}},
-								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后逻辑规则编号（如 L1）；不对应具体规则的辅助步骤可留空"},
+								"ruleRef": body{"type": "string", "description": "本步骤实现的润色后规则编号：计算、过滤规则与逻辑卡片中的展示规则填 L1…，样式卡片中的展示规则（category=display）填 S1…，设计思路要求的指标填 M1…；不对应具体规则的辅助步骤可留空"},
 								"note":    body{"type": "string", "description": "可选：本步骤的业务说明"},
 								"match":   body{"type": "string", "enum": []string{"all", "any"}, "description": "filter：条件同时满足（all，默认）或满足任一（any）"},
 								"conditions": body{
@@ -272,13 +278,13 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "verify_processing",
-			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条逻辑规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由。",
+			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条计算、过滤、展示规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"waivers": body{
 						"type":        "array",
-						"description": "无需加工的逻辑规则及理由（例如该规则只约束结论表述，不涉及数据加工）",
+						"description": "无需加工的规则（L1…、展示规则 S1… 或指标需求 M1…）及理由（例如该规则只约束结论表述，不涉及数据加工）",
 						"items": body{
 							"type": "object",
 							"properties": body{
@@ -373,22 +379,23 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "提交结构化分析单元结论，平台仅做结构规范化后直接交付。designMarkdown 是分析指引，结论须用查数结果自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "提交结构化分析单元结论，平台仅做结构规范化后直接交付。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"title": body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
-						"description": "按分析结果组织的板块列表（存在 expectedSections 时包含其声明的展示标题并保持顺序）；items、columns 与 rows 单元格支持安全白名单行内 HTML",
+						"description": "按 structureRequirement 组织的板块列表；items、columns 与 rows 单元格支持安全白名单行内 HTML",
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"heading": body{"type": "string"},
-								"layout":  body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
-								"items":   body{"type": "array", "items": body{"type": "string"}},
-								"columns": body{"type": "array", "items": body{"type": "string"}},
-								"rows":    body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
+								"heading":     body{"type": "string"},
+								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
+								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
+								"items":       body{"type": "array", "items": body{"type": "string"}},
+								"columns":     body{"type": "array", "items": body{"type": "string"}},
+								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},
 							"required": []string{"heading", "layout"},
 						},
@@ -433,6 +440,9 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 }
 
 func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
+	if h.job.compiled && !compiledTool(name) {
+		return mcpToolError(body{"error": "数据已由算子链加工完成，本次不提供 " + name})
+	}
 	switch name {
 	case "get_unit_context":
 		return h.getUnitContext()
@@ -474,6 +484,9 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 			cols = append(cols, body{"field": c.Field, "label": c.Label, "type": c.Type})
 		}
 		sampleCount := min(len(ds.Rows), mcpContextSampleRowLimit)
+		if job.compiled {
+			sampleCount = min(len(ds.Rows), compiledContextRowLimit)
+		}
 		samples := make([]body, 0, sampleCount)
 		for i := 0; i < sampleCount; i++ {
 			row := body{"_row": i + 1}
@@ -508,6 +521,10 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"
 	}
+	if job.compiled {
+		payload["dataStage"] = "compiled"
+		payload["dataNotice"] = compiledNotice
+	}
 	if structureReq != "" {
 		payload["structureRequirement"] = structureReq
 	}
@@ -522,7 +539,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 // when present, otherwise the enabled drafts as one card each.
 func (h *ruleConfigMCPHandler) ruleOptimization() engine.RuleOptimization {
 	job := h.job
-	if job.optimization != nil && len(job.optimization.LogicCards)+len(job.optimization.StyleCards) > 0 {
+	if job.optimization != nil && len(job.optimization.LogicCards)+len(job.optimization.StyleCards)+len(job.optimization.Metrics) > 0 {
 		return *job.optimization
 	}
 	return draftRuleOptimization(ruleDrafts{Logic: job.logic, Style: job.style})
@@ -637,6 +654,9 @@ func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 		"styleCards": style,
 		"fieldNotes": notes,
 	}
+	if metrics := h.metricEntries(); len(metrics) > 0 {
+		out["metrics"] = metrics
+	}
 	if len(opt.StatementContext) > 0 {
 		out["statementContext"] = opt.StatementContext
 	}
@@ -684,7 +704,57 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 		}
 		entry["statements"] = checks
 	}
+	h.cardKind(entry, ref.Card)
 	return entry
+}
+
+// cardKind 在单元上下文的卡片中注明规则类别；样式渲染规则另附结构化条件样式（数据集换成 d1… 编号），
+// 结论中的表格须按它标注，提交时由平台核对。
+func (h *ruleConfigMCPHandler) cardKind(entry body, card engine.RuleCard) {
+	if card.Category != "" {
+		entry["category"] = card.Category
+	}
+	if !card.Rendered() {
+		return
+	}
+	renders := make([]body, 0, len(card.Renders))
+	for _, r := range card.Renders {
+		item := body{"target": r.Target, "conditions": r.Conditions, "description": r.Description}
+		if r.Match != "" {
+			item["match"] = r.Match
+		}
+		if r.Field != "" {
+			item["field"] = r.Field
+		}
+		if r.Color != "" {
+			item["color"] = r.Color
+			item["css"] = "color:" + engine.RenderColors[r.Color]
+		}
+		if r.Bold {
+			item["bold"] = true
+		}
+		if r.Badge != "" {
+			item["badge"] = r.Badge
+		}
+		if id, ok := h.job.ids[r.DatasetID]; ok {
+			item["dataset"] = id
+		}
+		renders = append(renders, item)
+	}
+	entry["renders"] = renders
+}
+
+// renderAliases 把每个字段名映射到结论表头可能使用的名称（字段名与业务标签）。
+func (h *ruleConfigMCPHandler) renderAliases() map[string][]string {
+	out := map[string][]string{}
+	for _, in := range h.job.inputs {
+		for _, c := range in.Columns {
+			if c.Field != "" {
+				out[c.Field] = append(out[c.Field], c.Label)
+			}
+		}
+	}
+	return out
 }
 
 // styleCardEntries returns the style cards (S1, S2…); none in group stages.
@@ -695,7 +765,9 @@ func (h *ruleConfigMCPHandler) styleCardEntries() []body {
 	opt := h.ruleOptimization()
 	out := make([]body, 0, len(opt.StyleCards))
 	for i, card := range opt.StyleCards {
-		out = append(out, h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, h.cardDatasets(card)))
+		entry := h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, h.cardDatasets(card))
+		h.cardKind(entry, card)
+		out = append(out, entry)
 	}
 	return out
 }
@@ -770,6 +842,7 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
+	result.Call = slices.Clone(rawArgs)
 	result.Metamorphic = metamorphicCheck(input, args, h.resolveDataset, result)
 	h.mu.Lock()
 	replaced, quotaErr = h.processQuota(args.Replaces)
@@ -836,7 +909,9 @@ func (h *ruleConfigMCPHandler) datasetChoices() []string {
 	return out
 }
 
-// processedSummaries returns the bounded views of every processed dataset.
+// processedSummaries returns the bounded views of every processed dataset. A
+// preview job (fullRows) keeps all rows of the datasets in use, within the
+// per-dataset and total preview limits; every other view stays a short sample.
 func (h *ruleConfigMCPHandler) processedSummaries() []processedDatasetSummary {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -844,8 +919,31 @@ func (h *ruleConfigMCPHandler) processedSummaries() []processedDatasetSummary {
 		return nil
 	}
 	out := make([]processedDatasetSummary, 0, len(h.processed))
+	remaining := previewProcessedTotalRowLimit
 	for _, p := range h.processed {
-		out = append(out, p.summary())
+		limit := processedSummaryRowLimit
+		if h.job.fullRows && p.SupersededBy == "" {
+			limit = max(limit, min(previewProcessedRowLimit, remaining))
+			remaining -= min(limit, len(p.Rows))
+		}
+		summary := p.summary(limit)
+		if h.job.fullRows {
+			summary.Call = p.Call
+		}
+		out = append(out, summary)
+	}
+	return out
+}
+
+// chainInputs maps the dataset ids the steps use (d1…) to the unit's dataset
+// scopes, for replaying a previewed chain in a release (preview only).
+func (h *ruleConfigMCPHandler) chainInputs() map[string]string {
+	if !h.job.fullRows {
+		return nil
+	}
+	out := map[string]string{}
+	for scope, id := range h.job.ids {
+		out[id] = scope
 	}
 	return out
 }
@@ -862,9 +960,61 @@ func (h *ruleConfigMCPHandler) groundingInputs() []conclusionDatasetInput {
 	return out
 }
 
-// runVerification checks the current processing against the logic rules.
+// metricCardRefs 把可由字段直接统计的指标需求作为须进入算子链路的条目，编号 M1…（按全部需求的顺序）。
+// 规则已规定口径的需求由规则自身的步骤实现，口径不明确的不计算。
+func (h *ruleConfigMCPHandler) metricCardRefs() []logicCardRef {
+	var refs []logicCardRef
+	for i, m := range h.ruleOptimization().Metrics {
+		if m.Chained() {
+			card := engine.RuleCard{Title: m.Name, Instruction: m.Instruction, RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}}
+			refs = append(refs, logicCardRef{ID: metricRef(i), Card: card, Datasets: h.cardDatasets(card)})
+		}
+	}
+	return refs
+}
+
+// metricRef 是第 i 项指标需求在上下文与加工步骤中的编号。
+func metricRef(i int) string { return "M" + strconv.Itoa(i+1) }
+
+// metricEntries 是上下文中的指标需求：名称、说明、口径来源与适用数据集（d1…）。分组阶段不处理。
+func (h *ruleConfigMCPHandler) metricEntries() []body {
+	if h.stage == unitStageGroup {
+		return nil
+	}
+	var out []body
+	for i, m := range h.ruleOptimization().Metrics {
+		entry := body{"id": metricRef(i), "name": m.Name, "instruction": m.Instruction, "basis": m.Basis}
+		if m.Note != "" {
+			entry["note"] = m.Note
+		}
+		if len(m.DatasetIDs) > 0 {
+			entry["datasets"] = h.cardDatasets(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}})
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// chainCardRefs 返回须进入算子链路的规则：本阶段的逻辑卡片，加上样式卡片中的展示规则
+// （排序、取前几项、字段与精度，编号 S1…）与设计思路要求的指标（编号 M1…）。分组阶段不处理样式卡片，由汇总阶段补齐。
+// 未标类别的旧润色与原始草稿无法区分展示与渲染，样式卡片仍只在结论中落实。
+func (h *ruleConfigMCPHandler) chainCardRefs() []logicCardRef {
+	refs := h.scopedCardRefs()
+	if h.stage == unitStageGroup {
+		return refs
+	}
+	for i, card := range h.ruleOptimization().StyleCards {
+		if card.Category == engine.CardDisplay {
+			refs = append(refs, logicCardRef{ID: "S" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)})
+		}
+	}
+	return append(refs, h.metricCardRefs()...)
+}
+
+// runVerification checks the current processing against the rules that belong
+// in the operator chain: calculation, filter and display.
 func (h *ruleConfigMCPHandler) runVerification() verificationReport {
-	cards := h.scopedCardRefs()
+	cards := h.chainCardRefs()
 	// Assertion conditions may refer to request parameters ({param:code}),
 	// like processing steps do, and to context values the agent supplied
 	// ({ctx:名称}); resolve them before checking. A reference that cannot be
@@ -938,7 +1088,7 @@ func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpTool
 	}
 	h.recordContext(args.Context)
 	known := map[string][]string{}
-	for _, c := range h.scopedCardRefs() {
+	for _, c := range h.chainCardRefs() {
 		known[c.ID] = c.Datasets
 	}
 	for _, w := range args.Waivers {
@@ -1176,6 +1326,9 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 	for i, c := range opt.StyleCards {
 		l.addText(c.Instruction, ledgerRule, "样式规则 S"+strconv.Itoa(i+1))
 	}
+	for i, m := range opt.Metrics {
+		l.addText(m.Instruction, ledgerRule, "指标需求 "+metricRef(i))
+	}
 	for _, in := range h.job.inputs {
 		l.add(big.NewRat(int64(len(in.Rows)), 1), ledgerContext, fmt.Sprintf("%s「%s」总行数", in.ID, in.Name))
 		labels := map[string]string{}
@@ -1187,6 +1340,9 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 		if !in.Partial {
 			l.entries = append(l.entries, h.cachedColumnTotals(in.ID, in.Columns, in.Rows, ledgerContext, fmt.Sprintf("%s「%s」", in.ID, in.Name))...)
 		}
+	}
+	if h.job.compiled {
+		compiledLedgerText(l, h.job.inputs)
 	}
 	h.mu.Lock()
 	processed := slices.Clone(h.processed)
@@ -1411,12 +1567,30 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			"feedback": msg,
 		})
 	}
+	// 章节须与设计思路一致；分组阶段只提交发现，由汇总阶段撰写结论时核对。
+	if h.stage != unitStageGroup {
+		h.mu.Lock()
+		feedback := applyDesignRule(report, h.job.design, h.designRejections, final)
+		if feedback != "" {
+			h.designRejections++
+		}
+		h.mu.Unlock()
+		if feedback != "" {
+			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+		}
+	}
 	// Gate: the processing behind the conclusion must pass verification, and
 	// the conclusion must say what the rules require of each object
 	// (statement assertions). A failing run is sent back to fix it; after the
 	// gate's retries the conclusion is delivered but marked unverified.
 	verification := h.runVerification()
 	results, stFailures, stWarnings := checkConclusionStatements(h.scopedCardRefs(), h.statementScope(), report)
+	// 样式渲染规则：结论表格中按条件应标注的单元格须带对应样式（分组阶段不落实样式，不核对）。
+	if h.stage != unitStageGroup {
+		for _, issue := range checkConclusionRenders(report, renderSetsFor(h.ruleOptimization(), ""), h.renderAliases()) {
+			stFailures = append(stFailures, verificationIssue{Code: "RENDER_STYLE_MISSING", RuleRef: issue.Ref, Message: issue.Message})
+		}
+	}
 	verification.addStatementResults(results, stFailures, stWarnings)
 	// A group stage drafts the findings of its own rules; the merge stage
 	// writes (and the full gate checks) the unit conclusion.
@@ -1483,6 +1657,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	report.NumberCheck = numbers
 	report.Recompute = recomputed
 	report.ProcessedDatasets = h.processedSummaries()
+	report.ChainInputs = h.chainInputs()
 	report.Verification = &verification
 	h.mu.Lock()
 	h.accepted = report
@@ -1539,6 +1714,14 @@ type analysisTopicMCPHandler struct {
 
 	mu       sync.Mutex
 	accepted *topicConclusionReport
+
+	// data 是各单元经规则加工后的数据集合及其查询、换算与数字台账；旧版主题没有，只依据单元结论。
+	data *ruleConfigMCPHandler
+	// owners 记录 data 中每个数据集所属的单元（d1 → u1）。
+	owners           map[string]string
+	numberRejections int
+	// designRejections 是因章节与设计思路不符而退回的次数。
+	designRejections int
 }
 
 func newAnalysisTopicMCPHandler(s *Server, title, topicDesign string, units []topicUnitConclusion, runner func(context.Context, []topicUnitConclusion) error) *analysisTopicMCPHandler {
@@ -1564,6 +1747,16 @@ func (h *analysisTopicMCPHandler) resolvedUnits() []topicUnitConclusion {
 }
 
 func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
+	tools := h.conclusionTools()
+	if h.data != nil {
+		// 数据工具排在提交之前，与工作顺序一致。
+		tools = slices.Insert(tools, len(tools)-1, h.materialTools()...)
+	}
+	return tools
+}
+
+// conclusionTools 是读取单元结论与提交主题结论的工具，提交工具在最后。
+func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 	return []mcpToolDefinition{
 		{
 			Name:        "get_topic_context",
@@ -1586,22 +1779,23 @@ func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
 		topicUnitDetailTool(),
 		{
 			Name:        "submit_topic_conclusion",
-			Description: "提交主题级最终综合结论，平台仅做结构规范化后直接交付。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块数量与标题由你按分析结果组织，仅当 expectedSections 存在（作者明确声明展示标题）时需包含这些板块并保持顺序。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
+			Description: "提交主题级最终综合结论，平台仅做结构规范化后直接交付。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"title": body{"type": "string", "description": "简体中文主题结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
-						"description": "按综合分析结果组织的板块列表（存在 expectedSections 时包含其声明的展示标题并保持顺序）；items 与表格单元格支持安全白名单行内 HTML 样式",
+						"description": "按 structureRequirement 组织的板块列表；items 与表格单元格支持安全白名单行内 HTML 样式",
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"heading": body{"type": "string"},
-								"layout":  body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
-								"items":   body{"type": "array", "items": body{"type": "string"}},
-								"columns": body{"type": "array", "items": body{"type": "string"}},
-								"rows":    body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
+								"heading":     body{"type": "string"},
+								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
+								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
+								"items":       body{"type": "array", "items": body{"type": "string"}},
+								"columns":     body{"type": "array", "items": body{"type": "string"}},
+								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},
 							"required": []string{"heading", "layout"},
 						},
@@ -1623,6 +1817,14 @@ func (h *analysisTopicMCPHandler) tools() []mcpToolDefinition {
 }
 
 func (h *analysisTopicMCPHandler) call(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
+	if h.data != nil {
+		switch name {
+		case "query_dataset":
+			return h.data.queryDataset(rawArgs)
+		case "compute":
+			return h.data.compute(rawArgs)
+		}
+	}
 	switch name {
 	case "get_topic_context":
 		return h.getTopicContext()
@@ -1660,6 +1862,13 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 		"topicDesign":   topicDesignOrDefault(h.topicDesign),
 		"defaultDesign": isDefault,
 		"units":         units,
+	}
+	if h.data != nil {
+		datasets := h.materialEntries()
+		payload["datasets"] = datasets
+		payload["missingDatasets"] = h.data.job.missing
+		payload["dataNotice"] = topicDataNotice
+		fitMaterials(payload, datasets)
 	}
 	fitTopicUnits(payload, units)
 	if structureReq != "" {
@@ -1766,11 +1975,30 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 			"feedback": msg,
 		})
 	}
+	var extra struct {
+		Final bool `json:"platformFinalSubmission"`
+	}
+	_ = json.Unmarshal(rawArgs, &extra)
+	h.mu.Lock()
+	feedback := applyDesignRule(report, h.topicDesign, h.designRejections, extra.Final)
+	if feedback != "" {
+		h.designRejections++
+	}
+	h.mu.Unlock()
+	if feedback != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+	}
+	returned := *report
+	if h.data != nil {
+		if feedback := h.checkNumbers(report, extra.Final); feedback != "" {
+			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+		}
+	}
 	h.mu.Lock()
 	h.accepted = report
 	h.mu.Unlock()
 	return mcpToolOK(body{
 		"accepted":   true,
-		"conclusion": report,
+		"conclusion": &returned,
 	})
 }

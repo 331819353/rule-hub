@@ -18,7 +18,22 @@ small { font-size: var(--font-small); }
 :where(.card,.card-stack,.fields,form,fieldset,.actions,.control-row,.field,.editor-item) > * { min-width: 0; }
 :where(summary) { font-weight: var(--weight-medium); color: var(--secondary); }
 summary:hover { color: var(--accent-hover); }
-summary::marker { color: var(--accent); }
+/* 展开标记统一为线性箭头（替代浏览器默认三角）：收起时朝右，展开后旋转朝下。 */
+summary { list-style: none; }
+summary::-webkit-details-marker { display: none; }
+details:not(.account) > summary::before {
+  content: "";
+  display: inline-block;
+  inline-size: 16px;
+  block-size: 16px;
+  margin-inline-end: 6px;
+  vertical-align: -3px;
+  flex: none;
+  background: var(--accent);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform var(--motion-normal, .2s) var(--ease-standard, ease);
+}
+details:not(.account)[open] > summary::before { transform: rotate(90deg); }
 :where(.table-scroll,.dialog,.dialog-body,.hub-library,.topic-screen,.sidebar,pre) {
   scrollbar-color: var(--stroke) transparent; scrollbar-width: thin;
 }
@@ -395,7 +410,8 @@ td a { font-weight: 600; }
   color: var(--text);
   box-shadow: var(--shadow-lg);
   font-size: var(--font-small);
-  white-space: normal;
+  /* 说明文字中的换行按行显示，便于在问号提示中列出多条写法。 */
+  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 
@@ -599,3 +615,15 @@ body:has(dialog:modal) { overflow: clip; }
 .button.icon-button.help-tip:hover, .button.icon-button.help-tip:focus-visible { color: var(--accent); background: none; }
 .button.icon-button.help-tip svg { inline-size: 14px; block-size: 14px; }
 h1 + .help-tip, h2 > .help-tip, h3 > .help-tip, legend > .help-tip { margin-inline-start: 2px; }
+
+/* 标题旁的保存状态：图标 + 简短文字，颜色区分编辑中、保存中、已保存与保存失败。 */
+.save-indicator {
+  display: inline-flex; align-items: center; gap: 4px;
+  margin-inline-start: var(--space-2);
+  font-size: 13px; font-weight: var(--weight-medium); color: var(--muted); white-space: nowrap;
+}
+.save-indicator[data-state="editing"] { color: var(--warning-text); }
+.save-indicator[data-state="saving"] { color: var(--accent); }
+.save-indicator[data-state="saved"] { color: var(--success-text); }
+.save-indicator[data-state="error"] { color: var(--danger-text); }
+@keyframes save-breathe { 50% { opacity: .35; } }

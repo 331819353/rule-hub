@@ -27,10 +27,37 @@ button.hub-tile { cursor: pointer; }
   overflow-wrap: anywhere; color: var(--accent-ink); border-radius: var(--radius-control); background: var(--surface-subtle); }
 td .hub-code { min-width: 180px; max-width: 410px; }
 .hub-library { max-height: min(68dvh,700px); overflow: auto; padding: 4px; }
-.hub-products { margin-block: 16px; }
+.hub-products { margin-block: 16px; container-type: inline-size; }
 .hub-products .actions { gap: 6px; }
-.hub-products article { border-inline-start: 3px solid var(--accent-line); padding-inline-start: 12px; min-width: 0; overflow-wrap: anywhere; }
-.hub-products article p { white-space: pre-wrap; margin: 6px 0; }
+/* 润色规则逐条列出：数据集胶囊在前，规则全文在后，条目之间以细分隔线区分。 */
+.hub-products .rule-product-items { list-style: none; margin: 0; padding: 0; display: grid; }
+.hub-products .rule-product-item { display: flex; align-items: flex-start; gap: var(--space-2); padding-block: 10px; min-width: 0; overflow-wrap: anywhere; }
+.hub-products .rule-product-item + .rule-product-item { border-block-start: 1px solid var(--divider); }
+.hub-products .rule-product-item:first-child { padding-block-start: 0; }
+.hub-products .rule-product-item[data-disabled] { color: var(--muted); }
+.hub-products .rule-product-item .rule-draft-scope { margin-block-start: 1px; max-inline-size: 40%; }
+.hub-products .rule-product-text { flex: 1 1 auto; min-width: 0; }
+.hub-products .rule-product-text p { margin: 0; white-space: pre-wrap; line-height: 1.6; }
+/* 润色成果：两列等分网格（计算 | 过滤，展示 | 样式渲染），同一行的面板等高；窄容器改为单列。 */
+.hub-products .rule-products-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
+@container (max-width: 34rem) { .hub-products .rule-products-grid { grid-template-columns: minmax(0, 1fr); } }
+.hub-products .rule-product-panel {
+  display: grid; align-content: start; gap: var(--space-3); min-width: 0;
+  padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface-subtle);
+}
+.hub-products .rule-product-panel > h3 { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: 15px; }
+.hub-products .rule-product-panel > h3 .badge { margin-inline-start: auto; }
+.hub-products .rule-product-count { color: var(--accent-ink); font-weight: 700; }
+.hub-products .rule-product-panel > p { margin: 0; }
+/* 处理日志独占一行。 */
+/* 修改建议：标题与问号说明同一行，输入框占满宽度，可纵向拉伸。 */
+.rule-suggestion { display: grid; gap: var(--space-2); min-width: 0; }
+.rule-suggestion > h3 { display: flex; align-items: center; gap: var(--space-1, 4px); margin: 0; font-size: 15px; }
+.rule-suggestion-input { inline-size: 100%; min-block-size: 5.5rem; resize: vertical; line-height: 1.6; }
+.rule-suggestion-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+/* 样式渲染规则：每条条件样式一行，条件、作用对象与样式之间留出间隔，垂直居中。 */
+.hub-products .rule-render-lines { margin: 4px 0 6px; padding-inline-start: 18px; display: grid; gap: 4px; }
+.hub-products .rule-render-lines li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .hub-products small { color: var(--muted); }
 @media (max-width: 800px) {
   .hub-line > :not(button, .button, .order-buttons, a, span) { flex-basis: 100%; }
@@ -99,9 +126,7 @@ button.hub-tile:active { scale: .98; }
 .version-comparison article { border-color: var(--accent-line); }
 .version-comparison article + article { border-color: var(--violet); }
 tr[aria-selected=true] > td { background: var(--info-bg); }
-.service-list td:first-child, .versions-index td:first-child { font-weight: var(--weight-medium); }
-.service-list .actions { flex-wrap: nowrap; }
-.service-list .actions > * { white-space: nowrap; }
+.versions-index td:first-child { font-weight: var(--weight-medium); }
 
 /* 选择方式、血缘和修订均保留完整路径。长字段表只在自身区域滚动。 */
 .dataset-methods strong { display: flex; align-items: center; width: 100%; gap: var(--space-2); }

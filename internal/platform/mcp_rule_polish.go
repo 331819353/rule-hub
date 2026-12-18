@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,10 @@ type rulePolishTask struct {
 	Title string
 	Input body
 	Sent  ruleDrafts
+	// Fields 是各数据集的字段字典，用于核对样式渲染规则引用的字段。
+	Fields map[string]optimizationDataset
+	// Design 表示单元填写了设计思路（Input 的 design），提交时须整理出指标需求。
+	Design bool
 }
 
 // rulePolishMCPHandler 为一次润色提供读取上下文与提交结果两个工具。提交由平台逐项校验，
@@ -48,15 +53,35 @@ func (h *rulePolishMCPHandler) accepted() *engine.RuleOptimization {
 	return &copy
 }
 
-// polishCardSchema 是三类规则卡片的结构；逻辑卡片另可带断言与表述断言（结构见技能说明）。
+// polishCardSchema 是四类规则卡片的结构；逻辑卡片另可带断言与表述断言（结构见技能说明）。
 func polishCardSchema(style bool) body {
-	categories := []string{engine.CardCalculation, engine.CardFilter, engine.CardDisplay}
+	categories := []string{engine.CardCalculation, engine.CardFilter, engine.CardDisplay, engine.CardRender}
 	if style {
-		categories = []string{engine.CardDisplay}
+		categories = []string{engine.CardDisplay, engine.CardRender}
 	}
+	colors := make([]string, 0, len(engine.RenderColors))
+	for c := range engine.RenderColors {
+		colors = append(colors, c)
+	}
+	slices.Sort(colors)
 	properties := body{
-		"title":         body{"type": "string", "description": "卡片标题（业务语言）"},
-		"category":      body{"type": "string", "enum": categories, "description": "calculation 计算规则、filter 过滤规则、display 展示规则"},
+		"title":    body{"type": "string", "description": "卡片标题（业务语言）"},
+		"category": body{"type": "string", "enum": categories, "description": "calculation 计算规则、filter 过滤规则、display 展示规则（加工结果的排序、取前几项、字段、单位与精度）、render 样式渲染规则（结论中按条件标色、加粗、加标签）"},
+		"renders": body{"type": "array", "description": "仅 render 卡片必填：按顺序取第一个命中的条件样式", "items": body{
+			"type": "object",
+			"properties": body{
+				"datasetId":   body{"type": "string", "description": "条件字段所属数据集 ID；卡片只适用一个数据集时可省略"},
+				"description": body{"type": "string"},
+				"conditions":  body{"type": "array", "items": mcpFieldConditionSchema(), "description": "数据行满足的条件；省略表示其余全部行"},
+				"match":       body{"type": "string", "enum": []string{"all", "any"}},
+				"target":      body{"type": "string", "enum": []string{engine.RenderRow, engine.RenderField}, "description": "row 整行，field 某个字段的单元格"},
+				"field":       body{"type": "string", "description": "target=field 时作用的字段"},
+				"color":       body{"type": "string", "enum": colors},
+				"bold":        body{"type": "boolean"},
+				"badge":       body{"type": "string", "description": "可选：标签文字，至多 12 字"},
+			},
+			"required": []string{"target"},
+		}},
 		"instruction":   body{"type": "string", "description": "润色后明确、无歧义的业务指令"},
 		"sourceRuleIds": body{"type": "array", "items": body{"type": "string"}, "description": "来源草稿的 ruleId"},
 	}
@@ -73,21 +98,30 @@ func (h *rulePolishMCPHandler) tools() []mcpToolDefinition {
 	return []mcpToolDefinition{
 		{
 			Name: "get_polish_context",
-			Description: "读取本次润色任务：分析单元名称、逻辑规则草稿与样式规则草稿（ruleId、名称、指令、适用数据集）、" +
-				"各数据集名称与字段字典（字段、业务标签、类型、少量样例取值、接口固有入参）以及可引用的参数。",
+			Description: "读取本次润色任务：分析单元名称、逻辑规则草稿与样式规则草稿（ruleId、指令、适用数据集）、" +
+				"各数据集名称与字段字典（字段、业务标签、类型、少量样例取值、接口固有入参）以及可引用的参数。" +
+				"填写了设计思路时另含 design，用来整理指标需求 metrics。重新润色时另含 previous（已生成的润色规则：总结、四类规则卡片、指标需求与冲突）与可选的 suggestion（用户对已生成规则的修改建议）。",
 			InputSchema: body{"type": "object", "properties": body{}, "additionalProperties": false},
 		},
 		{
 			Name: "submit_polished_rules",
 			Description: "提交润色结果。每条启用草稿都要被同分组卡片（逻辑草稿 → logicCards，样式草稿 → styleCards）或 conflicts 覆盖；" +
-				"每张卡片标注类别：计算规则 calculation、过滤规则 filter、展示规则 display（样式卡片只能是 display）。一条草稿同时含过滤与计算时拆成多张卡片。" +
+				"每张卡片标注类别：计算规则 calculation、过滤规则 filter、展示规则 display、样式渲染规则 render（样式卡片只能是 display 或 render；render 卡片须写 renders）。一条草稿同时含过滤与计算时拆成多张卡片。" +
 				"平台校验覆盖、类别、适用范围与断言字段；未通过时按反馈修正后重新提交全部内容。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"summary":          body{"type": "string", "description": "用业务语言总结整体规则要点"},
-					"logicCards":       body{"type": "array", "items": polishCardSchema(false)},
-					"styleCards":       body{"type": "array", "items": polishCardSchema(true)},
+					"summary":    body{"type": "string", "description": "用业务语言总结整体规则要点"},
+					"logicCards": body{"type": "array", "items": polishCardSchema(false)},
+					"styleCards": body{"type": "array", "items": polishCardSchema(true)},
+					"metrics": body{"type": "array", "description": "上下文含 design 时必填（没有点名指标时为空数组）：设计思路要求的指标", "items": body{"type": "object", "properties": body{
+						"name":        body{"type": "string", "description": "指标的业务名称"},
+						"instruction": body{"type": "string", "description": "统计对象、统计方式、分组维度、单位与小数位"},
+						"basis":       body{"type": "string", "enum": []string{engine.MetricByRule, engine.MetricByField, engine.MetricMissing}, "description": "rule 规则草稿已规定口径；field 规则未规定但可由字段直接统计；missing 口径不明确或缺少字段"},
+						"datasetIds":  body{"type": "array", "items": body{"type": "string"}, "description": "统计所用的主数据集；basis=field 时必填"},
+						"ruleIds":     body{"type": "array", "items": body{"type": "string"}, "description": "规定口径的草稿 ruleId；basis=rule 时必填"},
+						"note":        body{"type": "string", "description": "basis=missing 时说明缺少什么、需要补充什么规则"},
+					}, "required": []string{"name", "instruction", "basis"}}},
 					"changes":          notes,
 					"conflicts":        body{"type": "array", "items": body{"type": "object", "properties": body{"sourceRuleIds": body{"type": "array", "items": body{"type": "string"}}, "message": body{"type": "string"}}, "required": []string{"sourceRuleIds", "message"}}},
 					"fieldNotes":       body{"type": "array", "items": body{"type": "object", "properties": body{"sourceRuleIds": body{"type": "array", "items": body{"type": "string"}}, "datasetIds": body{"type": "array", "items": body{"type": "string"}}, "message": body{"type": "string"}}, "required": []string{"sourceRuleIds", "message"}}},
@@ -118,11 +152,18 @@ func (h *rulePolishMCPHandler) call(_ context.Context, name string, rawArgs json
 
 // submit 先给出逐项可修正的问题（覆盖、分组、类别），再按平台既有规则校验结构、适用范围与断言。
 func (h *rulePolishMCPHandler) submit(rawArgs json.RawMessage) mcpToolResult {
-	if errs := polishSubmissionIssues(rawArgs, h.task.Sent); len(errs) > 0 {
+	errs := append(polishSubmissionIssues(rawArgs, h.task.Sent, h.task.Fields), metricIssues(rawArgs, h.task)...)
+	if len(errs) > 0 {
 		feedback := "润色结果未通过校验，请修正后重新提交全部内容：\n- " + strings.Join(errs, "\n- ")
 		return mcpToolError(body{"accepted": false, "errors": errs, "feedback": feedback})
 	}
 	result, feedback, ok := parsePolisherOutput(string(rawArgs), h.task.Sent)
+	if ok {
+		normalizeRenderFields(&result, h.task.Fields)
+		numberMetrics(&result)
+		ok = engine.ValidateRuleOptimization(result, h.task.Sent.Logic, h.task.Sent.Style)
+		feedback = "样式渲染规则不完整，或写明的数据集不在卡片的适用范围内"
+	}
 	if !ok {
 		return mcpToolError(body{"accepted": false, "feedback": "润色结果未通过校验：" + feedback + "。请修正后重新提交全部内容。"})
 	}
@@ -134,9 +175,56 @@ func (h *rulePolishMCPHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 	}})
 }
 
+// metricIssues 逐项核对指标需求：填写了设计思路时必须给出 metrics，没有设计思路时不得臆造。
+func metricIssues(rawArgs json.RawMessage, task rulePolishTask) []string {
+	var args struct {
+		Metrics *[]engine.MetricDemand `json:"metrics"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return []string{"metrics 格式错误：" + err.Error()}
+	}
+	switch {
+	case task.Design && args.Metrics == nil:
+		return []string{"缺少 metrics：请整理设计思路（design）要求的指标；没有点名指标时提交空数组"}
+	case args.Metrics == nil:
+		return nil
+	case !task.Design && len(*args.Metrics) > 0:
+		return []string{"本单元没有填写设计思路，metrics 须为空"}
+	case len(*args.Metrics) > engine.MaxMetricDemands:
+		return []string{fmt.Sprintf("metrics 至多 %d 项，请合并同类指标", engine.MaxMetricDemands)}
+	}
+	rules := map[string]bool{}
+	for _, rule := range slices.Concat(task.Sent.Logic, task.Sent.Style) {
+		rules[rule.RuleID] = true
+	}
+	datasets := slices.Sorted(maps.Keys(task.Fields))
+	var errs []string
+	names := map[string]bool{}
+	for i, item := range *args.Metrics {
+		problem := item.Problem(datasets, rules)
+		if problem == "" && names[strings.TrimSpace(item.Name)] {
+			problem = "指标名称重复"
+		}
+		if problem != "" {
+			errs = append(errs, fmt.Sprintf("metrics[%d]「%s」：%s", i, item.Name, problem))
+		}
+		names[strings.TrimSpace(item.Name)] = true
+	}
+	return errs
+}
+
+// numberMetrics 按名称生成稳定编号：重新润色后同名指标编号不变，发布时才能与上一版比较。
+func numberMetrics(result *engine.RuleOptimization) {
+	for i := range result.Metrics {
+		item := &result.Metrics[i]
+		item.Name = strings.TrimSpace(item.Name)
+		item.ID = "metric_" + fingerprint(item.Name)[:12]
+	}
+}
+
 // polishSubmissionIssues 列出提交中可以逐条指出的问题：卡片缺少字段或类别、类别与分组不符、
 // 引用了不存在或其他分组的草稿、启用草稿未被覆盖。返回空表示交给结构校验继续检查。
-func polishSubmissionIssues(rawArgs json.RawMessage, sent ruleDrafts) []string {
+func polishSubmissionIssues(rawArgs json.RawMessage, sent ruleDrafts, fields map[string]optimizationDataset) []string {
 	var args struct {
 		LogicCards []engine.RuleCard     `json:"logicCards"`
 		StyleCards []engine.RuleCard     `json:"styleCards"`
@@ -163,11 +251,12 @@ func polishSubmissionIssues(rawArgs json.RawMessage, sent ruleDrafts) []string {
 			switch {
 			case card.Category == "":
 				errs = append(errs, name+"：缺少类别 category（calculation、filter 或 display）")
-			case kind == "style" && card.Category != engine.CardDisplay:
-				errs = append(errs, name+"：样式草稿只能润色为展示规则（display）")
-			case !slices.Contains([]string{engine.CardCalculation, engine.CardFilter, engine.CardDisplay}, card.Category):
-				errs = append(errs, name+"：类别只能是 calculation、filter 或 display")
+			case kind == "style" && card.Category != engine.CardDisplay && card.Category != engine.CardRender:
+				errs = append(errs, name+"：样式草稿只能润色为展示规则（display）或样式渲染规则（render）")
+			case !slices.Contains([]string{engine.CardCalculation, engine.CardFilter, engine.CardDisplay, engine.CardRender}, card.Category):
+				errs = append(errs, name+"：类别只能是 calculation、filter、display 或 render")
 			}
+			errs = append(errs, renderIssues(name, card, fields)...)
 			if len(card.SourceRuleIDs) == 0 {
 				errs = append(errs, name+"：缺少来源草稿 sourceRuleIds")
 			}
@@ -193,11 +282,114 @@ func polishSubmissionIssues(rawArgs json.RawMessage, sent ruleDrafts) []string {
 	for _, rules := range [][]engine.AgentRule{sent.Logic, sent.Style} {
 		for _, r := range rules {
 			if !covered[r.RuleID] {
-				errs = append(errs, fmt.Sprintf("草稿 %s「%s」没有被任何卡片或冲突覆盖", r.RuleID, r.Name))
+				errs = append(errs, fmt.Sprintf("草稿 %s「%s」没有被任何卡片或冲突覆盖", r.RuleID, r.Instruction))
 			}
 		}
 	}
 	return errs
+}
+
+// renderIssues 检查一张卡片的样式渲染规则：render 卡片必须写 renders，其他卡片不能写；
+// 每条规则结构有效，引用的数据集与字段在字段字典中存在（字段名或业务标签均可）。
+func renderIssues(name string, card engine.RuleCard, fields map[string]optimizationDataset) []string {
+	if card.Category != engine.CardRender {
+		if len(card.Renders) > 0 {
+			return []string{name + "：只有样式渲染规则（render）可以写 renders"}
+		}
+		return nil
+	}
+	if len(card.Renders) == 0 {
+		return []string{name + "：样式渲染规则须在 renders 中写明条件、作用对象（整行或字段）与样式"}
+	}
+	if len(card.Renders) > engine.MaxCardRenders {
+		return []string{fmt.Sprintf("%s：renders 至多 %d 条", name, engine.MaxCardRenders)}
+	}
+	var errs []string
+	for i, r := range card.Renders {
+		label := fmt.Sprintf("%s.renders[%d]", name, i)
+		if !r.Valid() {
+			errs = append(errs, label+"：target 须为 row 或 field（field 须写字段），至少设置 color、bold、badge 之一，color 只能用调色板中的颜色，条件运算符须有效")
+			continue
+		}
+		var scopes []optimizationDataset
+		if r.DatasetID != "" {
+			ds, ok := fields[r.DatasetID]
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s：数据集 %s 不存在", label, r.DatasetID))
+				continue
+			}
+			scopes = append(scopes, ds)
+		} else {
+			for _, ds := range fields {
+				scopes = append(scopes, ds)
+			}
+		}
+		names := make([]string, 0, len(r.Conditions)+1)
+		for _, c := range r.Conditions {
+			names = append(names, c.Field)
+		}
+		if r.Target == engine.RenderField {
+			names = append(names, r.Field)
+		}
+		for _, n := range names {
+			if !slices.ContainsFunc(scopes, func(ds optimizationDataset) bool { _, ok := renderFieldName(ds, n); return ok || ds.Unavailable != "" }) {
+				errs = append(errs, fmt.Sprintf("%s：字段「%s」不在字段字典中", label, n))
+			}
+		}
+	}
+	return errs
+}
+
+// renderFieldName 按字段名或业务标签在数据集字段字典中找到字段，返回规范字段名。
+func renderFieldName(ds optimizationDataset, name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	for _, f := range ds.Fields {
+		if f.Field == name {
+			return f.Field, true
+		}
+	}
+	for _, f := range ds.Fields {
+		if f.Label == name || strings.EqualFold(f.Field, name) {
+			return f.Field, true
+		}
+	}
+	return "", false
+}
+
+// normalizeRenderFields 把渲染规则中的字段统一为字段字典中的字段名；卡片只适用一个数据集时补上数据集。
+func normalizeRenderFields(result *engine.RuleOptimization, fields map[string]optimizationDataset) {
+	for _, group := range [][]engine.RuleCard{result.LogicCards, result.StyleCards} {
+		for i := range group {
+			card := &group[i]
+			var scopes []string
+			for id := range fields {
+				if card.AppliesToDataset(id) {
+					scopes = append(scopes, id)
+				}
+			}
+			for j := range card.Renders {
+				r := &card.Renders[j]
+				if r.DatasetID == "" && len(scopes) == 1 {
+					r.DatasetID = scopes[0]
+				}
+				ds, ok := fields[r.DatasetID]
+				if !ok {
+					continue
+				}
+				if n, ok := renderFieldName(ds, r.Field); ok {
+					r.Field = n
+				}
+				for k := range r.Conditions {
+					if n, ok := renderFieldName(ds, r.Conditions[k].Field); ok {
+						r.Conditions[k].Field = n
+					}
+				}
+			}
+		}
+	}
 }
 
 // runRulePolish 通过 DeerFlow 智能体运行规则润色技能，返回平台校验通过的润色结果。

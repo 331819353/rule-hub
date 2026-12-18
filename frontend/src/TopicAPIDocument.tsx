@@ -2,6 +2,7 @@ import { BookOpen, FileCode2, Copy, ExternalLink, Link2 } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
 import { PLATFORM_TITLE } from './Brand'
+import { outputTypes } from './outputTypes'
 import { formatListExampleValue, formatParameterValue } from './parameterAssetConfig'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
@@ -13,7 +14,7 @@ type Field = { path: string; type: string; description: string }
 type Section = { code: string; title: string; parameterGroups?: Array<{ datasetId: string; parameters: string[] }> }
 type Operation = {
   title: string; method: 'GET' | 'POST'; path: string; responseContentType?: string; parameterEndpoint?: string; parameters?: Parameter[]
-  constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]
+  constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]; types?: string[]
 }
 type TopicDocument = { name: string; topicCode: string; topicVersion: number; operations: Operation[] }
 type ManagedDocument = { document: TopicDocument; sharePath: string }
@@ -35,6 +36,23 @@ const sseResponseExample = [
   '',
   'data: {"event":"message","answer":"</p></section>"}',
 ].join('\n')
+
+const dataResponseExample = 'data: {"event":"message","type":"data","data":{"type":"data","title":"主题名称","datasets":[{"sectionCode":"sales","sectionTitle":"销售","name":"区域汇总","columns":[{"field":"region","name":"区域","type":"string"},{"field":"amount","name":"金额","type":"decimal"}],"rows":[{"region":"华东","amount":"1280.50"}],"total":1,"truncated":false}]}}'
+const chartResponseExample = 'data: {"event":"message","type":"chart","data":{"type":"chart","title":"主题名称","charts":[{"sectionCode":"sales","sectionTitle":"销售","dataset":"区域汇总","title":"各区域的金额","kind":"bar","categoryName":"区域","categories":["华东","华南"],"series":[{"name":"金额","data":[1280.5,960]}]}]}}'
+
+/** 请求体 type 的可选值说明；只有一种类型时不显示。 */
+function ResultTypeTable({ types }: { types: string[] }) {
+  return <>
+    <h3>输出类型</h3>
+    <p className="muted">在请求体中用 <code>type</code> 选择，与 <code>params</code> 同级；不填时返回结论。</p>
+    <TableScroll label="输出类型"><table>
+      <thead><tr><th scope="col">type</th><th scope="col">类型</th><th scope="col">说明</th></tr></thead>
+      <tbody>{outputTypes.filter(type => types.includes(type.id)).map(type => <tr key={type.id}>
+        <th scope="row"><code>{type.id}</code></th><td>{type.name}</td><td>{type.note}</td>
+      </tr>)}</tbody>
+    </table></TableScroll>
+  </>
+}
 
 function isSSEOperation(operation: Operation) {
   return operation.responseContentType?.includes('text/event-stream') || operation.path.endsWith('/conclusions')
@@ -159,7 +177,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
         <Guidance className="topic-api-auth">
           <p>接口采用<strong>长期账号密码换票</strong>鉴权（无固定过期天数，直至手动撤销）：</p>
           <p>1. 调用 <code>POST /api/v1/auth/token</code> 提交 <code>{'{"username":"<USERNAME>","password":"<PASSWORD>"}'}</code>，获取临时访问票据 <code>accessToken</code>（默认 1 小时有效，到期可重新换票）。</p>
-          <p>2. 调用结论接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）；结论接口默认以 SSE（<code>text/event-stream</code>）流式仅输出最终结论内容，不包含原始明细行、证据快照或内部元数据。</p>
+          <p>2. 调用结论接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）；结论接口默认以 SSE（<code>text/event-stream</code>）流式输出最终结论，不包含证据快照或内部元数据。</p>
         </Guidance>
       </div>
     </Card>
@@ -193,6 +211,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               <h3>请求参数</h3>
               {parameters.length > 0 ? <ParameterTable parameters={parameters} /> : <p className="muted">此接口的 params 对象可以为空。</p>}
               {operation.constraints?.map(({ left, right }) => <p className="muted" key={`${left}/${right}`}><code>{left}</code> 须早于或小于 <code>{right}</code>。</p>)}
+              {(operation.types?.length ?? 0) > 1 && <ResultTypeTable types={operation.types ?? []} />}
               <h3>请求格式示例</h3>
               <p className="muted">{parameters.length ? '在 params 中按编码分别传值，清单参数支持英文或中文逗号分隔（如 a,b,c），选填参数可省略。' : '发送 JSON 请求体。'}</p>
               <pre className="topic-api-example">{JSON.stringify(example, null, 2)}</pre>
@@ -209,8 +228,10 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               <ResponseFields fields={fields} label={operation.title + (sse ? ' SSE 返回事件与结论字段' : '返回字段')} />
               {sse && <>
                 <h3>SSE 响应示例</h3>
-                <p className="muted">仅返回最终结论的标题（<code>title</code>）与章节（<code>sections</code>），不附带原始数据、证据明细或内部元信息。</p>
+                <p className="muted">结论（默认）：按序推送 HTML 片段，不附带证据明细或内部元信息。</p>
                 <pre className="topic-api-code-block">{sseResponseExample}</pre>
+                {operation.types?.includes('data') && <><p className="muted">数据（<code>type: "data"</code>）</p><pre className="topic-api-code-block">{dataResponseExample}</pre></>}
+                {operation.types?.includes('chart') && <><p className="muted">图表（<code>type: "chart"</code>）</p><pre className="topic-api-code-block">{chartResponseExample}</pre></>}
               </>}
             </div>
           </div>
@@ -229,8 +250,9 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   </div>
 }
 
-export function TopicAPIDocumentPanel({ path, csrf, version, draftOutputDisabled }: {
-  path: string; csrf: string; version: number | null; draftOutputDisabled?: boolean
+/** 对外接口文档：内容取自当前生效的 Release，version 变化时重新读取。 */
+export function TopicAPIDocumentPanel({ path, csrf, version }: {
+  path: string; csrf: string; version: number | null
 }) {
   const endpoint = path + '/api-document'
   const result = useLoad(signal => admin<ManagedDocument>(endpoint, { signal }), endpoint + ':' + version)
@@ -258,9 +280,6 @@ export function TopicAPIDocumentPanel({ path, csrf, version, draftOutputDisabled
   }
 
   return <div className="card-stack">
-    {draftOutputDisabled && <Guidance tone="warning">
-      <p>当前草稿在「对外输出」中未勾选结论接口。若按此草稿发布新版本，外部接口与当前文档将被停用。</p>
-    </Guidance>}
     <Card icon={BookOpen} title="接口文档" actions={!share && <Button disabled={!available || busy || result.loading}
       onClick={() => void updateShare('POST')}><Link2 size={16} aria-hidden="true" />生成分享链接</Button>}>
       <ErrorNotice error={result.error} retry={result.reload} />
@@ -280,10 +299,10 @@ export function TopicAPIDocumentPanel({ path, csrf, version, draftOutputDisabled
             <Button data-danger disabled={busy || result.loading} onClick={() => void updateShare('DELETE')}>撤销分享链接</Button>
           </div>
         </div>
-        <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前发布版本的接口文档。</p>
+        <p className="muted" id={shareId + '-note'}>持有链接的人可查看当前生效 Release 的接口文档。</p>
       </div>}
       {feedback && <p className="topic-api-feedback" role="status">{feedback}</p>}
-      {document && !available && <Empty>在「对外输出」页签开启结论接口并发布版本后，此处会自动生成接口文档。</Empty>}
+      {document && !available && <Empty>发布 Release 后，此处会自动生成接口文档。</Empty>}
     </Card>
     {available && document && <DocumentContent document={document} />}
   </div>

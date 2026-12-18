@@ -33,7 +33,7 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
   await expect(page.getByRole('table').first()).toBeVisible()
 
   const topic = await admin('POST', '/topics', { config: {
-    name: '分析主题结论预览', sections: [{ sectionCode: 'inventory', title: '库存明细', sceneCode: unit.code, sceneVersion: 1 }],
+    name: '分析主题结论预览', sections: [{ sectionCode: 'inventory', title: '库存明细', sceneCode: unit.code, sceneVersion: 0, followCurrent: true }],
   } })
   const dataMarker = '旧版独立数据显示标记'
   await page.route('**/topics/' + topic.code + '/effect-preview', route => route.fulfill({ json: { data: {
@@ -44,13 +44,11 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
       styledText: { '/sections/0/rows/0/0': [{ text: '库存差额需要复核', tone: 'warning' }] },
     },
   } } }))
-  await page.goto('/workspaces/' + fixture.tenantId + '/topics/' + topic.code + '?tab=outputs')
+  await page.goto('/workspaces/' + fixture.tenantId + '/topics/' + topic.code + '')
   const conclusions = page.getByRole('region', { name: '分析结论', exact: true })
   await expect(conclusions.getByRole('cell', { name: '库存差额需要复核' })).toBeVisible()
   await expect(page.getByRole('button', { name: '处理后数据', exact: true })).toHaveCount(0)
   await expect(page.getByText(dataMarker)).toHaveCount(0)
-  const outputs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '对外输出', exact: true }) })
-  await expect(outputs.getByRole('checkbox', { name: '结论', exact: true })).toBeVisible()
-  await expect(outputs.getByRole('checkbox', { name: '规则', exact: true })).toHaveCount(0)
-  await expect(outputs.getByRole('checkbox', { name: '数据', exact: true })).toHaveCount(0)
+  // 对外输出已移到数据服务的 Release 管理。
+  await expect(page.getByRole('heading', { name: '对外输出', exact: true })).toHaveCount(0)
 })

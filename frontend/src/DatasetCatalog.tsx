@@ -21,7 +21,9 @@ type Asset = Spec & {table: SourceTable; chain: string; revision: number; create
 // assist 为 DeerFlow 补齐结果：completed 已补齐，partial 有空白项，failed 报错，unavailable 未配置智能体。
 type Assist = {status: 'completed'|'partial'|'failed'|'unavailable'; message?: string}
 type Draft = Spec & {queryInputs?: string[]; queryInputFormats?: QueryInputFormats; assist?: Assist}
-type Entry = {asset: Asset; parentNames: string[]; sourceName: string; sourceManageable?: boolean; children?: string[]; restrictedChildren?: boolean; editable: boolean; available: boolean; previewParameters?: TrialParameters; queryInputs?: string[]; queryInputFormats?: QueryInputFormats}
+/** 可见的下游引用。分析单元区分草稿是否仍在引用，以及是否已发布。 */
+type DatasetReference = { kind: 'scenes' | 'datasets' | 'workflows'; code: string; name: string; id?: string; draft?: boolean; published?: boolean }
+type Entry = {asset: Asset; parentNames: string[]; sourceName: string; sourceManageable?: boolean; children?: string[]; references?: DatasetReference[]; restrictedChildren?: boolean; editable: boolean; available: boolean; previewParameters?: TrialParameters; queryInputs?: string[]; queryInputFormats?: QueryInputFormats}
 // 直取：来源对象经自动补齐、人工确认后生成，一个来源对象只保留一份；定制：基于已有数据集追加过滤；加工：由流程发布。
 const kinds = {base:'直取',filtered:'定制',processed:'加工'}
 const methods = {base:'直取 · 从数据源获取', filtered:'定制 · 基于已有数据集', processed:'加工 · 由流程发布'}
@@ -479,7 +481,10 @@ export function DatasetCatalog(props: CenterProps) {
           return <span key={p}>{entries.some(e=>e.asset.table.tableId===p) ? link(href+'?id='+p,name)
             : current.sourceManageable ? link(root+'/sources/'+a.table.sourceId,name) : name}</span>
         })} <ArrowRight size={18} aria-label="上游指向" /><b>{a.name}</b> <ArrowRight size={18} aria-label="下游指向" />
-          {current.children?.join('、') || (!current.restrictedChildren && '暂无下游引用')}
+          {current.references?.length ? current.references.map(item => <span key={item.kind + item.code}>
+            {item.kind === 'scenes' ? link(root + '/scenes/' + encodeURIComponent(item.code), '分析单元 · ' + item.name) : item.kind === 'datasets' && item.id ? link(href + '?id=' + item.id, '数据集 · ' + item.name) : '加工流程 · ' + item.name}
+            {item.kind === 'scenes' && <> <Badge tone={item.published ? 'success' : 'neutral'}>{!item.draft ? '仅历史版本引用' : item.published ? '已发布' : '草稿'}</Badge></>}</span>)
+            : !current.restrictedChildren && '暂无下游引用'}
           {current.restrictedChildren && <Badge>含受限引用</Badge>}</div>
           {a.chain && <details><summary>查看取数逻辑</summary><code className="hub-code">{a.chain}</code></details>}
           {/* 修订记录：当前修订以纯文字标注，不做成按钮；其他修订为文字链接，悬停才显示下划线。 */}

@@ -1,6 +1,6 @@
 import { Download, Paperclip } from 'lucide-react'
 import { useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { Button, ErrorNotice, FormValidityContext, RemoveButton } from './ui'
+import { Button, ErrorNotice, FormValidityContext, HelpTip, RemoveButton } from './ui'
 
 const markdownMaxBytes = 256 * 1024
 const markdownExtension = /\.(md|markdown|txt)$/i
@@ -29,7 +29,8 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
   const [showPreview, setShowPreview] = useState(false)
   const report = useContext(FormValidityContext)
   const oversized = new TextEncoder().encode(value).length > markdownMaxBytes
-  const message = oversized ? '设计思路不能超过 256 KiB。' : hint
+  // 说明收在标题旁的问号提示中，只有超出大小时才在输入框下方显示错误。
+  const message = oversized ? '设计思路不能超过 256 KiB。' : undefined
   const preview = !!renderPreview && (!canEdit || showPreview)
 
   useEffect(() => {
@@ -65,7 +66,7 @@ export function DesignMarkdown({ value, onChange, readOnly, canEdit = !readOnly,
   return <div className="subsection design-markdown">
     <div className="field">
       <div className="inline-heading">
-        {preview ? <span>设计思路（Markdown）</span> : <label htmlFor={id}>设计思路（Markdown）</label>}
+        <span className="field-label">{preview ? <span>设计思路（Markdown）</span> : <label htmlFor={id}>设计思路（Markdown）</label>}<HelpTip text={hint} label="设计思路说明" /></span>
         {canEdit && <div className="actions" data-control-size="small">
           {renderPreview && <Button className="compact-button" aria-pressed={preview} onClick={() => setShowPreview(!showPreview)}>
             {preview ? '编辑 Markdown' : '预览 Markdown'}

@@ -12,7 +12,7 @@ test('选择器列出当前发布且未停用的分析单元', () => {
   expect(publishedTopicUnits(versions)).toEqual([other, unit])
   for (const status of ['draft', 'historical', 'retired']) expect(publishedTopicUnits([{ ...unit, status }])).toEqual([])
   expect(publishedTopicUnits([{ ...unit, disabled: true }])).toEqual([])
-  expect(newTopicSection(unit)).toEqual({ title: '账单', sectionCode: 'bill', sceneCode: 'bill', sceneVersion: 2 })
+  expect(newTopicSection(unit)).toEqual({ title: '账单', sectionCode: 'bill', sceneCode: 'bill', sceneVersion: 0, followCurrent: true })
   expect(() => newTopicSection({ ...unit, status: 'historical' })).toThrow('分析单元')
   expect(topicSectionUnitCode({ sceneCode: 'bill', sceneVersion: 1 })).toBe('bill')
 })
@@ -59,7 +59,7 @@ test('新增清单列出已发布单元，未发布的单元不出现', async ({
       data: { draftRevision: 1, expectedCurrentVersion: null, changeNote: '本机新增清单回归' },
     })
     expect(release.status(), JSON.stringify((await release.json()).error)).toBe(200)
-    const topic = await create('topics', { name: prefix, executionMode: 'direct', sections: [], outputs: { conclusions: false } })
+    const topic = await create('topics', { name: prefix, executionMode: 'deep', sections: [], outputs: { conclusions: false } })
     await page.goto(root + '/topics/' + topic + '?tab=sections')
     await page.getByRole('button', { name: '添加单元', exact: true }).click()
     const picker = page.getByRole('dialog', { name: '添加单元' })
@@ -75,6 +75,8 @@ test('新增清单列出已发布单元，未发布的单元不出现', async ({
 
 /** 同时检查多选、保存后回读、草稿预览和发布快照，避免只隐藏规则入口却丢失计算。 */
 test('一个主题选择多个分析单元，按各单元发布的规则执行', async ({ page, baseURL }) => {
+  // 主题结论由智能体深度分析生成，草稿与发布版本各运行一次。
+  test.setTimeout(1500000)
   const { root, api, headers, create, cleanup } = await localContext(page, baseURL)
   const scenes: Resource[] = (await (await page.request.get(api + '/scenes')).json()).data.items
   const published = scenes.filter(item => item.currentVersion)
@@ -84,7 +86,7 @@ test('一个主题选择多个分析单元，按各单元发布的规则执行',
   const currentVersions = [cross, budget].map(code => published.find(item => item.code === code)?.currentVersion)
   expect(names).toEqual(['本机验收 · 跨源住院日', '本机验收 · 国内预算'])
   try {
-    const code = await create('topics', { name: '本机验收 · 多单元编排', executionMode: 'direct', sections: [], outputs: { conclusions: false } })
+    const code = await create('topics', { name: '本机验收 · 多单元编排', executionMode: 'deep', sections: [], outputs: { conclusions: false } })
     const path = api + '/topics/' + code
     await page.goto(root + '/topics/' + code + '?tab=sections')
     const open = page.getByRole('button', { name: '添加单元', exact: true })
@@ -104,11 +106,10 @@ test('一个主题选择多个分析单元，按各单元发布的规则执行',
     await expect(units.locator(':scope > li')).toHaveCount(2)
     await expect(units.getByText(/按规则计算/)).toHaveCount(2)
     const saving = page.waitForResponse(r => r.url().endsWith(path + '/draft') && r.request().method() === 'PUT')
-    await page.getByRole('button', { name: '保存草稿', exact: true }).click()
     expect((await saving).status()).toBe(200)
     const saved = (await (await page.request.get(path)).json()).data
     expect(saved.config.sections).toEqual([cross, budget].map((sceneCode, i) => ({
-      sectionCode: sceneCode, sceneCode, sceneVersion: currentVersions[i], title: names[i],
+      sectionCode: sceneCode, sceneCode, sceneVersion: 0, followCurrent: true, title: names[i],
     })))
     await page.reload()
     await open.click()
@@ -122,25 +123,58 @@ test('一个主题选择多个分析单元，按各单元发布的规则执行',
     await picker.getByRole('button', { name: '取消' }).click()
     const preview = page.getByRole('complementary', { name: '效果预览' })
     await preview.getByRole('button', { name: '生成预览', exact: true }).click()
-    await expect(preview).toContainText('8.33天', { timeout: 30000 })
+    await expect(preview).toContainText(/8\.33\s*天/, { timeout: 600000 })
     await expect(preview).toContainText('完成率')
+    // 数据与图表页签直接读取加工结果，不重新生成结论；切回后结论仍在。
+    await preview.getByRole('button', { name: '数据', exact: true }).click()
+    await expect(preview.getByRole('region', { name: '加工后数据' })).toBeVisible({ timeout: 30000 })
+    await preview.getByRole('button', { name: '图表', exact: true }).click()
+    await expect(preview.locator('.result-chart').first()).toBeVisible({ timeout: 30000 })
+    await preview.getByRole('button', { name: '结论', exact: true }).click()
+    await expect(preview).toContainText(/8\.33\s*天/)
     const draftRevision = saved.draftRevision
     const validation = await page.request.post(path + '/validate', { headers, data: { draftRevision } })
     const { data, error } = await validation.json()
     expect(validation.status(), JSON.stringify(error)).toBe(200)
-    expect(data.dependencies).toEqual([cross, budget].map((code, i) => ({ kind: 'scenes', code, version: currentVersions[i] })))
+    expect(data.dependencies).toEqual([cross, budget].map(code => ({ kind: 'scenes', code, version: 0 })))
+    // 主题跟随最新版本，实际使用的单元与链路由 units 给出。
+    expect([cross, budget].map(code => [data.units[code].state, data.units[code].unitVersion])).toEqual(currentVersions.map(version => ['ready', version]))
     const release = await page.request.post(path + '/publish', { headers: { ...headers, 'Idempotency-Key': randomUUID() },
-      data: { draftRevision, expectedCurrentVersion: null, topicReviewDigest: data.topicReview.digest, changeNote: '本机多单元回归' } })
+      data: { draftRevision, expectedCurrentVersion: null, changeNote: '本机多单元回归' } })
     expect(release.status(), JSON.stringify((await release.json()).error)).toBe(200)
     const released = (await (await page.request.get(path + '/versions/1')).json()).data
     expect(released.config.sections).toEqual(saved.config.sections)
-    const result = await page.request.post(path + '/effect-preview', { headers, data: { version: 1, params: {} } })
+    const result = await page.request.post(path + '/effect-preview', { headers, data: { version: 1, params: {} }, timeout: 600000 })
     const body = await result.json()
     expect(result.status(), JSON.stringify(body.error)).toBe(200)
-    expect(JSON.stringify(body.data.topicConclusion)).toContain('8.33天')
+    expect(JSON.stringify(body.data.topicConclusion)).toMatch(/8\.33\s*天/)
     expect(JSON.stringify(body.data.topicConclusion)).toContain('完成率')
   } finally {
     await cleanup()
+  }
+})
+
+/** 新建主题没有创建按钮：填写名称后自动保存并换成正式地址，正在输入的内容与焦点保留，后续编辑照常保存。 */
+test('新建主题填写名称后自动保存', async ({ page, baseURL }) => {
+  const { root, api, headers } = await localContext(page, baseURL)
+  const code = 'rulehub_check_' + randomUUID().slice(0, 12)
+  await page.goto(root + '/topics/new')
+  await expect(page.getByText('填写名称后自动保存')).toBeVisible()
+  await expect(page.getByRole('button', { name: '创建', exact: true })).toHaveCount(0)
+  await page.getByRole('textbox', { name: '编码' }).fill(code)
+  await page.getByRole('textbox', { name: '名称' }).fill('本机验收 · 自动保存')
+  const description = page.getByRole('textbox', { name: '描述' })
+  const created = page.waitForResponse(r => r.url().endsWith(api + '/topics') && r.request().method() === 'POST')
+  await description.fill('第一段')
+  try {
+    expect((await created).status()).toBe(201)
+    await expect(page).toHaveURL(new RegExp('/topics/' + code))
+    await expect(description).toBeFocused()
+    await description.pressSequentially('，第二段')
+    await expect(page.getByRole('status', { name: '已保存' })).toBeVisible({ timeout: 10000 })
+    expect((await (await page.request.get(api + '/topics/' + code)).json()).data.config.description).toBe('第一段，第二段')
+  } finally {
+    expect.soft((await page.request.delete(api + '/topics/' + code, { headers })).status()).toBe(200)
   }
 })
 
@@ -152,9 +186,9 @@ test('同一主题隐藏已添加单元，移除后恢复可选，其他主题�
   const pilot = (await (await page.request.get(api + '/scenes/' + sceneCode + '/versions/1')).json()).data.config
   expect(pilot.name).toBe('本机验收 · 跨源住院日')
   const title = '自定义章节标题'
-  const sections = [{ sectionCode: 'custom', title, sceneCode, sceneVersion: 1 }]
+  const sections = [{ sectionCode: 'custom', title, sceneCode, sceneVersion: 0, followCurrent: true }]
   try {
-    const code = await create('topics', { name: '本机验收 · 去重', executionMode: 'direct', sections, outputs: { conclusions: false } })
+    const code = await create('topics', { name: '本机验收 · 去重', executionMode: 'deep', sections, outputs: { conclusions: false } })
     await page.goto(root + '/topics/' + code + '?tab=sections')
     const open = page.getByRole('button', { name: '添加单元', exact: true })
     const picker = page.getByRole('dialog', { name: '添加单元' })

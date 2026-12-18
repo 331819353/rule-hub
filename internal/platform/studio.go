@@ -270,7 +270,10 @@ func operatorConsumers(rq *request) map[string][]string {
 			continue
 		}
 		for number, v := range obj.Versions {
-			if v == nil || len(v.RulePackage) == 0 {
+			if v == nil {
+				continue
+			}
+			if v = v.withChain(obj.chainFor(v)); len(v.RulePackage) == 0 {
 				continue
 			}
 			var p struct{ Measures []engine.Measure }

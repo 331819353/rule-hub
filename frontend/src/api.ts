@@ -338,7 +338,11 @@ export type Resource = {
   issues?: Issue[]
   capabilities?: string[]
 }
+/** 单元最新版本与算子链路的关系；unitVersion 是主题实际使用的单元版本。 */
+export type ChainState = { state: 'ready' | 'stale' | 'missing' | 'none'; unitVersion: number; version?: number }
 export type Version = {
+  /** 仅分析单元版本列表返回。 */
+  chain?: ChainState
   chainParameters?: Record<string, boolean>
   version: number
   status: string

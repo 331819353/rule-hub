@@ -38,6 +38,10 @@ type topicUnitConclusion struct {
 	design   string
 	inputs   []conclusionDatasetInput
 	analysis *unitAnalysisJob
+	// material 是经规则加工后的数据集合，供主题综合查询；不随结论返回。
+	material *unitAnalysisJob
+	// table 是算子链的指标表报告；结论改由智能体撰写后，规则提示与证据仍以它为准。
+	table *topicConclusionReport
 }
 
 type topicSynthesisStyleRule struct {
@@ -215,6 +219,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		}
 		return err
 	})
+	handler.data, handler.owners = newTopicMaterials(title, topicDesign, units)
 	token, cleanup := s.mcp.register(mcpAnalysisDomain, meta, handler, mcpDefaultTokenTTL)
 	defer cleanup()
 
@@ -252,6 +257,9 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 }
 
 func unitStyleRules(unit topicUnitConclusion) []topicSynthesisStyleRule {
+	if unit.analysis == nil {
+		unit.analysis = unit.material
+	}
 	if unit.analysis == nil {
 		return nil
 	}

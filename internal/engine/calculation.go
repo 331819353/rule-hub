@@ -121,6 +121,10 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 	needed := map[[2]string]bool{}
 	for _, r := range rules {
 		byID[r.RuleID] = r
+		// 全部润色为样式渲染规则的规则在结论输出时套用，不要求算子链覆盖。
+		if r.Rendered {
+			continue
+		}
 		for _, d := range r.Applied {
 			needed[[2]string{r.RuleID, d}] = true
 		}
@@ -205,7 +209,8 @@ func CheckMeasures(ms []Measure, rules []RuleCoverage, fields map[string]map[str
 				if !ok || !slices.Contains(r.Applied, in.Dataset) {
 					return fmt.Errorf("「%s」引用了未授权的规则范围 %s", m.Label, id)
 				}
-				if r.Kind == "logic" {
+				// 设计思路要求的指标与逻辑规则一样可以独立查询。
+				if r.Kind == "logic" || r.Kind == CoverageMetric {
 					logic = true
 				}
 				delete(needed, [2]string{id, in.Dataset})

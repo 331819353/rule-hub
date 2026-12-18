@@ -809,6 +809,7 @@ func (h *ruleConfigMCPHandler) mergeFindingsFallback() *topicConclusionReport {
 	}
 	report.Verification = &verification
 	report.ProcessedDatasets = h.processedSummaries()
+	report.ChainInputs = h.chainInputs()
 	return report
 }
 

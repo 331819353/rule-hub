@@ -489,8 +489,9 @@ func TestTopicUnifiedSearchFollowCompatibility(t *testing.T) {
 		t.Fatalf("ordering distinct value mappings is compatible: %+v", affected)
 	}
 	affected := server.releaseImpact(rq, "scenes", unit, unit.Versions[3])
-	if len(affected) != 1 || !strings.Contains(affected[0].Warning, "统一参数") {
-		t.Fatalf("an incompatible unit switch must only warn the following topic: %+v", affected)
+	// 主题跟随最新单元并重新解析检索参数，映射变化不需要修复；锁定版本的对外服务由 Release 隔离。
+	if len(affected) != 1 || affected[0].Warning != "" {
+		t.Fatalf("a following topic must resolve the new mapping by itself: %+v", affected)
 	}
 	unitCurrent = 3
 	if err := published.validatePublishedUnifiedSearch(tenant); err == nil {

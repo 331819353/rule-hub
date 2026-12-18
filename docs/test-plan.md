@@ -15,7 +15,7 @@
 
 进一步验收仅对标明本机验收的编号运行。编制和可选模式会调用配置的模型，固定模式不会。
 
-- `python3 -B scripts/smoke_compiled.py --count 20 --delivery --optional` 检查固定报告、智慧综合、深度筛选、SSE、章节查询、异步幂等和历史取回。交付检查只为验收主题签发短暂使用的凭据，并在结束时撤销。
+- `python3 -B scripts/smoke_compiled.py --count 20 --delivery --optional` 检查已发布旧版本的固定报告、草稿的深度分析（`--optional`）、SSE、章节查询、异步幂等和历史取回。交付检查只为验收主题签发短暂使用的凭据，并在结束时撤销。
 - `scripts/seed_rulehub_metrics.py --apply` 需由 Python 3 执行。用已接入共享网络的 Go 构建环境传入两种密码、MySQL 公开证书指纹和 `RULEHUB_VERIFY_DIALECTS=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestSharedMeasureDialects$'`。对照两种单源及两个跨源方向的产线、银行、电商和住院日口径。随后按 README 执行 `smoke_cross_source.py`。
 - `python3 -B scripts/verify_rulehub_switch.py` 盘点当前版本。附加 `--drill` 只允许指定零售验收主题按 v1、v2、v1 演练回切并比较报告，重复运行保留原有版本。
 
@@ -40,8 +40,10 @@
 
 | 验收项 | 操作 | 预期结果 |
 | --- | --- | --- |
-| 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示），样式卡片均为展示规则，结果不含算子链；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
-| 无脚本确定性发布 | 保存规则草稿，经 `/validate`、`/rule-compile`、`/rule-verify` 核对并携带 `ruleReviewDigest` 和 `verifiedDigest` 调用 `POST .../scenes/{code}/publish`；另测试含未解决 `conflicts` 的草稿与旧 `/execution-plan` 路由 | 合法草稿直接冻结分析单元版本引用与规则/润色快照发布成功，无需编译或试跑 JS 脚本；存在未解决冲突返回 `422 RULE_OPTIMIZATION_CONFLICTS`；`/execution-plan` 返回 `404` |
+| 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示、样式渲染），样式渲染卡片带结构化 `renders` 且字段在字典中（`TestPolishRenderIssues`），结果不含算子链；发布明细表按渲染规则逐行套色、智能体结论表格逐行核对（`TestRenderDetailRows`、`TestCheckConclusionRenders`），渲染规则不要求算子链覆盖（`TestRenderedRulesNeedNoChain`）；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
+| 单元、链路与 Release | 依次发布单元、编排并发布链路、发布主题与 R1；修改规则后只发布单元，再重新编排发布链路并发布 R2，最后切回 R1；另用同一 API Key 以 `serviceVersion` 分别调用 | 主题发布不开放接口；链路未跟上时主题沿用旧组合且 Release 返回 `422 RELEASE_BLOCKED`；R1 始终使用锁定的单元与链路，切换后默认调用随之改变；被锁定的单元版本不能下线 |
+| 对外输出类型 | 以同一 API Key 分别不带 `type`、以 `conclusion`、`data`、`chart` 和无效值调用结论接口，并测试异步执行后取回；再取消「数据」后重新发布重试 | 不带 `type` 返回结论；数据与图表只推送一个结构化事件，取回内容一致；无效值返回 400，未开放的类型返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
+| 单元版本的结论样式 | 发布含规则的单元后调用 `GET .../scenes/{code}/versions/{version}/conclusion`，再重新编排草稿后重试；另用数据授权不同的账号读取 | 始终返回发布时的结论且 `matched` 为真；授权不一致时返回 `exists:false` |
 | 分析单元规则结论预览 | 调用 `POST .../scenes/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，逐 token 推送 HTML 增量，连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
 | 对外接口仅保留结论 | 使用 API Key 请求 `GET /api/v1/topics`、`openapi.json`、`conclusions/parameters`，以及尝试访问 `/rules`、`/data`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` | 仅返回 `outputs: { conclusions: <v> }` 与结论 OpenAPI 契约；旧规则与数据服务路由均返回 `404`；签发 API Key 传入非 `conclusions` 输出类型被拒绝 |

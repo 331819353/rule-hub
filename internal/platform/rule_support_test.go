@@ -171,7 +171,7 @@ func TestProcessJoinTracksBothSources(t *testing.T) {
 	if !slices.Equal(p2.Lineage[0], []int{2, 3}) || !slices.Equal(p2.JoinedLineage[0]["d2"], []int{1, 2}) || p2.JoinedNames["d2"] != "全球利润-国内" {
 		t.Fatalf("aggregate lineage: src %v joined %v names %v", p2.Lineage, p2.JoinedLineage, p2.JoinedNames)
 	}
-	if s := p2.summary(); len(s.RowJoinedSources) != 1 || s.JoinedNames["d2"] == "" {
+	if s := p2.summary(processedSummaryRowLimit); len(s.RowJoinedSources) != 1 || s.JoinedNames["d2"] == "" {
 		t.Fatalf("summary lacks joined sources: %+v", s)
 	}
 

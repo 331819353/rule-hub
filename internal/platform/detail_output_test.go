@@ -91,7 +91,7 @@ func TestDetailOutputChain(t *testing.T) {
 	if tables[1].Total != 3 {
 		t.Fatalf("筛选后应有 3 行，得到 %d", tables[1].Total)
 	}
-	section := detailSection(detailOutput{Label: "低额明细", Table: got})
+	section := detailSection(detailOutput{Label: "低额明细", Table: got}, nil)
 	if section.Layout != "table" || len(section.Rows) != 2 || section.Columns[0] != "城市" {
 		t.Fatalf("明细章节错误: %+v", section)
 	}

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { expect, test, type APIRequestContext, type Page, type Response } from '@playwright/test'
+import { addRuleDraft } from './ruleDrafts'
 
 const sceneName = '统一参数混合类型回归'
 const sectionCode = 'events'
@@ -149,7 +150,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       await expect(page.getByRole('status')).toContainText(memberSession.user.userId)
       await memberPage.goto('/topics')
       await memberPage.getByRole('link', { name: adminTopic, exact: true }).click()
-      await expect(memberPage.getByRole('button', { name: '保存草稿', exact: true })).toBeVisible()
+      await expect(memberPage.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
       await expect(memberPage.getByRole('button', { name: '移交所属人', exact: true })).toHaveCount(0)
       await memberAPI('PUT', '/topics/ownership_admin/draft', { draftRevision: 1, config: { name: '已移交后修改', sections: [] } })
 
@@ -189,7 +190,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await picker.getByRole('checkbox', { name: /postgresql events/ }).check()
     await picker.getByRole('button', { name: '添加所选数据集', exact: true }).click()
     await expect(page.getByRole('combobox', { name: '数据集', exact: true })).toHaveValue(fixture.tableId)
-    await page.getByRole('button', { name: '保存', exact: true }).click()
+    await page.getByRole('button', { name: '创建', exact: true }).click()
     await expect(page).toHaveURL(/\/scenes\/scene_[a-zA-Z0-9_-]+\?tab=scope$/)
     await expect(page.getByRole('button', { name: '发布版本', exact: true })).toBeEnabled()
   })
@@ -248,8 +249,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     }
     await expect(page.getByRole('combobox', { name: '参数转换', exact: true })).toHaveCount(0)
     await expect(page.getByRole('textbox', { name: '业务时区', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: '保存', exact: true }).click()
-    await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
     await page.reload()
     for (const [rowIndex, field] of fieldOrder.entries()) {
       for (const asset of assetsByField.get(field)!) {
@@ -263,7 +263,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       }
     }
     await expect(page.getByRole('textbox', { name: '业务时区', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: '保存', exact: true })).toBeDisabled()
+    await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   })
 
   await test.step('在分析单元预览中输入多个文本值', async () => {
@@ -293,7 +293,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
   })
 
   const topic = await admin<Draft>('POST', '/topics', { config: {
-    name: sceneName, sections: [{ sectionCode, title: '事件', sceneCode, sceneVersion: 1 }],
+    name: sceneName, sections: [{ sectionCode, title: '事件', sceneCode, sceneVersion: 0, followCurrent: true }],
   } }, 201)
   const topicPath = `/topics/${topic.code}`
 
@@ -313,7 +313,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
           },
         },
       } } }))
-      await editor.goto(`/workspaces/${fixture.tenantId}${topicPath}?tab=outputs`)
+      await editor.goto(`/workspaces/${fixture.tenantId}${topicPath}`)
       const report = editor.getByRole('article', { name: '主题结论' })
       const positive = report.getByText('110.00%', { exact: true })
       const negative = report.getByText('90.00%', { exact: true })
@@ -331,13 +331,13 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     }
   })
 
-  await test.step('主题用默认参数预览并自动应用输入，规则和结论可独立勾选和保存', async () => {
+  await test.step('主题用默认参数预览并自动应用输入', async () => {
     function isTopicPreview(response: Response) {
       return new URL(response.url()).pathname.endsWith(`${topicPath}/effect-preview`) && response.request().method() === 'POST'
     }
     const initialPreview = page.waitForResponse(response => isTopicPreview(response) &&
       Object.keys(response.request().postDataJSON().params ?? {}).length === 0)
-    await page.goto(`/workspaces/${fixture.tenantId}${topicPath}?tab=outputs`)
+    await page.goto(`/workspaces/${fixture.tenantId}${topicPath}`)
     const initial = await initialPreview
     expect(initial.request().headers()['x-rulehub-preview-editor']).toBeUndefined()
     const initialResult = await topicPreviewPayload(initial)
@@ -345,7 +345,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     expect(initialResult.data.otherData).toBeUndefined()
     await expect(page.getByRole('button', { name: '处理后数据', exact: true })).toHaveCount(0)
     const tabs = page.getByRole('navigation', { name: '分析主题页签' })
-    await expect(tabs.getByRole('link')).toHaveText(['基本信息', '单元配置', '对外输出', '接口文档'])
+    await expect(tabs.getByRole('link')).toHaveText(['基本信息', '单元配置'])
 
     const selectedLabels = page.getByRole('form', { name: '预览检索条件' }).locator('[name="selected_labels"]')
     await expect(selectedLabels).toBeVisible()
@@ -367,32 +367,17 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await selectedLabels.clear()
     expect((await resetPreview).status()).toBe(200)
     await expect(page.getByRole('region', { name: '处理后数据', exact: true })).toHaveCount(0)
-
-    const outputs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '对外输出', exact: true }) })
-    const choices = ['结论'].map(name => outputs.getByRole('checkbox', { name, exact: true }))
-    for (const choice of choices) await choice.check()
-    await expect(outputs.getByRole('checkbox')).toHaveCount(1)
-    await expect(outputs.locator('details, code')).toHaveCount(0)
-    const saveDraft = async () => {
-      await page.getByRole('button', { name: '保存草稿', exact: true }).click()
-      await expect(page.getByText(/已保存草稿修订 \d+。/)).toBeVisible()
-    }
-    await saveDraft()
-    await page.reload()
-    for (const choice of choices) await expect(choice).toBeChecked()
-    for (const choice of choices) await choice.uncheck()
-    await saveDraft()
   })
 
   await test.step('已有主题的必填检索参数也可留空自动预览', async () => {
     const parameterId = assets.find(asset => asset.code === 'selected_labels')!.id
     const historical = await admin<Draft>('POST', '/topics', { config: {
-      name: '必填参数预览回归', sections: [{ sectionCode, title: '事件', sceneCode, sceneVersion: 1 }],
+      name: '必填参数预览回归', sections: [{ sectionCode, title: '事件', sceneCode, sceneVersion: 0, followCurrent: true }],
       unifiedSearchParameters: [{ parameterId, required: true }],
     } }, 201)
     const preview = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/topics/${historical.code}/effect-preview`)
       && response.request().method() === 'POST')
-    await page.goto(`/workspaces/${fixture.tenantId}/topics/${historical.code}?tab=outputs`)
+    await page.goto(`/workspaces/${fixture.tenantId}/topics/${historical.code}`)
     const result = await preview
     expect(result.request().postDataJSON().params).toBeUndefined()
     const payload = await topicPreviewPayload(result)
@@ -433,12 +418,10 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
         await versions.getByRole('button', { name: '关闭' }).click()
         await ruleEditor.goto(`/workspaces/${fixture.tenantId}${rulesPath}?tab=rules`)
       })
-      await ruleEditor.getByRole('button', { name: '添加逻辑规则草稿', exact: true }).click()
-      await expect(ruleEditor.getByText('条件、动作与验收样例', { exact: true })).toHaveCount(0)
       const instruction = '当 amount 小于 7 时，标记为 复核'
-      await ruleEditor.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill(instruction)
-      await ruleEditor.getByRole('button', { name: '保存', exact: true }).click()
-      await expect(ruleEditor.getByText('已保存。', { exact: true })).toBeVisible()
+      await addRuleDraft(ruleEditor, instruction)
+      await expect(ruleEditor.getByText('条件、动作与验收样例', { exact: true })).toHaveCount(0)
+      await expect(ruleEditor.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
       const edited = await admin<{ config: { agentLogicRules: { instruction: string; testCases?: unknown }[] } }>('GET', rulesPath, {})
       expect(edited.config.agentLogicRules[0].instruction).toBe(instruction)
       expect(edited.config.agentLogicRules[0].testCases).toBeUndefined()
@@ -484,7 +467,9 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
     await admin('POST', topicPath + '/publish', {
       draftRevision: draft.draftRevision, expectedCurrentVersion: null, changeNote: '数据输出停用验收',
     }, 200, randomUUID())
-    await page.goto(`/workspaces/${fixture.tenantId}${topicPath}?tab=api-document`)
+    const releases = await admin<{ candidate: { digest: string } }>('GET', topicPath + '/releases', {})
+    await admin('POST', topicPath + '/releases', { expectedCurrentVersion: null, digest: releases.candidate.digest, outputTypes: ['conclusion'], changeNote: '' }, 200, randomUUID())
+    await page.goto('/service-versions?topic=' + topic.code)
     await expect(page.getByRole('textbox', { name: '分析主题编码', exact: true })).toHaveValue(topic.code)
     await expect(page.getByText(`/api/v1/topics/${topic.code}/data`, { exact: true })).toHaveCount(0)
   })

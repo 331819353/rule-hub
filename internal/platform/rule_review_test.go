@@ -96,3 +96,22 @@ func TestRuleReviewLegacyAndDiff(t *testing.T) {
 		t.Fatal("instruction change missed")
 	}
 }
+
+// TestRuleReviewNames 确认核对信息的名称取自规则内容：草稿残留的旧名称不展示，也不算作改动；类别随执行步骤给出。
+func TestRuleReviewNames(t *testing.T) {
+	cfg := engine.Config{DataScope: engine.Scope{TableID: "store"}, AgentLogicRules: []engine.AgentRule{{RuleID: "v", Enabled: true, Name: "只保留批次数量小于10", Instruction: "只保留  生成代次小于 10"}}}
+	rows, _, err := reviewCoverage(cfg)
+	if err != nil || rows[0].Name != "只保留 生成代次小于 10" {
+		t.Fatal(rows, err)
+	}
+	stored := slices.Clone(rows)
+	stored[0].Name = "只保留批次数量小于10"
+	if changes := reviewChanges(stored, rows); len(changes) != 0 {
+		t.Fatal(changes)
+	}
+	opt := draftRuleOptimization(ruleDrafts{Logic: cfg.AgentLogicRules})
+	opt.LogicCards[0].Category = engine.CardFilter
+	if rows, issues := cfg.CompileRuleCoverage(opt); len(issues) != 0 || rows[0].Steps[0].Category != engine.CardFilter {
+		t.Fatal(rows, issues)
+	}
+}

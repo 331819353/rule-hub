@@ -438,7 +438,8 @@ func currentTopicService(t *tenantState, topic *object, kind string) (*object, *
 			return nil, empty
 		}
 		binding := cfg.publishedTopic(t, release)
-		if binding == nil || binding.Version != topicVersion.Version {
+		// 受管服务的 Release 独立于主题的内部版本；其他服务仍须指向主题的当前版本。
+		if binding == nil || service.ManagedTopic == "" && binding.Version != topicVersion.Version {
 			return nil, empty
 		}
 		return release, cfg

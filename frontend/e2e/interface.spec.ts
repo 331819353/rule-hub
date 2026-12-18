@@ -156,7 +156,8 @@ test('算子库在八种宽度逐行等高且没有页面横向滚动', async ({
 /** 验证放大、还原和关闭预览均保留当前输入及编辑面板，无需提交草稿。 */
 test('阅读模式保留编辑现场', async ({ page }) => {
   await page.goto('/topics/new')
-  const field = page.getByRole('textbox',{name:'名称',exact:true}).first()
+  // 只填描述：主题填写名称后会自动保存并创建，这里不留下数据。
+  const field = page.getByRole('textbox',{name:'描述',exact:true}).first()
   await field.fill('未保存的编辑内容')
   const editor = page.locator('section.topic-screen')
   await page.getByRole('button',{name:'放大预览'}).click()

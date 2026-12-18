@@ -10,6 +10,8 @@ var (
 	mdHeadingLinePattern     = regexp.MustCompile(`^(#{1,3})\s+(.+?)\s*#*$`)
 	numberedBoldItemPattern  = regexp.MustCompile(`^(?:\d+[.、)）]|[一二三四五六七八九十]+[、.）)]|[-*•])\s*\*\*([^*\r\n]{2,36}?)\*\*(?:\s*[：:（(—–-]|$)`)
 	numberedPlainItemPattern = regexp.MustCompile(`^(?:\d+[.、)）]|[一二三四五六七八九十]+[、.）)]|[-*•])\s*([^\r\n：:]{2,24}?)\s*[：:]`)
+	// bareTitleItemPattern 匹配标题清单中只写标题的一项，如「- 总体判断」。
+	bareTitleItemPattern     = regexp.MustCompile(`^(?:\d+[.、)）]|[一二三四五六七八九十]+[、.）)]|[-*•])\s*([^\r\n：:，,。；;]{2,24})$`)
 	explicitBlockLinePattern = regexp.MustCompile(`^(?:第[一二三四五六七八九十\d]+个?)?(?:板块|板塊|分块|分塊|模块|模塊|部分|章节|章節)\s*[一二三四五六七八九十\d]*\s*[：:]\s*([^\r\n：:。；;]{2,36})`)
 	explicitSectionCountExpr = regexp.MustCompile(`(?:只|仅|僅|严格|嚴格)?(?:输出|輸出|保留|展示|包含|设计了?|設計了?|配置了?|分为|分為|分成|写成|寫成)\s*([1-9一二两兩三四五六七八九十])\s*个?(?:板块|板塊|分块|分塊|模块|模塊|部分|章节|章節)`)
 	leadingSectionPrefix     = regexp.MustCompile(`^(?:第[一二三四五六七八九十\d]+[章节部分项步]\s*[：:、. ]*|[\(（][一二三四五六七八九十\d]+[\)）]\s*|[一二三四五六七八九十]+[、.．]\s*|\d+[.、．)）]\s*)`)
@@ -141,6 +143,7 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 		lines               []designLine
 		inFence             bool
 		inContainer         bool
+		inTitleList         bool
 		inMetaNonList       bool
 		sawAnyHeading       bool
 		sawTitleDeclaration bool
@@ -190,7 +193,7 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 			sawAnyHeading = true
 			if tm := explicitTitleLabelPattern.FindStringSubmatch(title); tm != nil {
 				sawTitleDeclaration = true
-				inContainer = false
+				inContainer, inTitleList = false, false
 				inMetaNonList = false
 				if inner := cleanSectionHeading(tm[1]); inner != "" && len([]rune(inner)) >= 2 && len([]rune(inner)) <= 36 {
 					mdHeadings = append(mdHeadings, candidate{title: inner, line: idx, level: level})
@@ -200,15 +203,16 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 			if isSectionContainerHeading(title) {
 				sawTitleDeclaration = true
 				inContainer = true
+				inTitleList = strictTitleWords.MatchString(title)
 				inMetaNonList = false
 				continue
 			}
 			if isMetaDesignHeading(title) {
-				inContainer = false
+				inContainer, inTitleList = false, false
 				inMetaNonList = true
 				continue
 			}
-			inContainer = false
+			inContainer, inTitleList = false, false
 			inMetaNonList = false
 			if title != "" && len([]rune(title)) >= 2 && len([]rune(title)) <= 36 {
 				mdHeadings = append(mdHeadings, candidate{title: title, line: idx, level: level})
@@ -220,6 +224,7 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 		if explicitTitleDeclarationLine.MatchString(line) {
 			sawTitleDeclaration = true
 			inContainer = true
+			inTitleList = true
 			inMetaNonList = false
 			continue
 		}
@@ -247,6 +252,12 @@ func extractDesignSectionSpecs(design string) []designSectionSpec {
 			}
 		} else if m := numberedPlainItemPattern.FindStringSubmatchIndex(line); m != nil {
 			itemTitle, rest = line[m[2]:m[3]], line[m[3]:]
+		}
+		// 明确声明的标题清单允许只写标题，不带冒号和说明。
+		if itemTitle == "" && inTitleList {
+			if m := bareTitleItemPattern.FindStringSubmatch(line); m != nil {
+				itemTitle = m[1]
+			}
 		}
 		rest = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(rest), "：:—–-"))
 		if itemTitle != "" {
@@ -369,30 +380,31 @@ func extractExplicitSectionCount(design string) int {
 // explicitly declared display titles, and the notes the design gives for each
 // declared title.
 //
-// The design body tells the agent what to analyze and how to judge it; it is
-// not output text. The guidance therefore only asks the agent to use the design
-// as direction, write every sentence from queried data, and — when the author
-// explicitly declared display titles — keep those titles in order. Everything
-// else (section count, headings, layout, extra observations) is left to the
-// agent's judgment.
+// The design body shapes the conclusion (its questions, line of thought, content
+// and layout); data processing is defined by the rules alone. It is not output text. The guidance therefore only asks the agent to use the design
+// as direction and write every sentence from queried data. When the author
+// says what to output (titles, a section count, contents or format), the
+// sections must match exactly (see designRule, also enforced on submission);
+// a design that only gives a direction leaves them to the agent's judgment.
 func designStructureRequirement(design string) (string, []string, []designSectionSpec) {
 	if strings.TrimSpace(design) == "" {
 		return "", nil, nil
 	}
-	const guidance = "设计思路说明本次要分析什么、关注哪些指标与维度、按什么口径和阈值判断，用来指导你查数与分析，不是要输出的文本。请先理解设计意图，再用工具取得真实数据，用自己的话写出数据呈现的发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值只说明格式与口径，须换成真实结果。板块的数量、标题与版式按分析结果自行组织，便于业务读者阅读即可。"
+	const guidance = "设计思路是作者对结论的设计：要回答什么问题、按什么思路展开、写哪些内容、怎样排版，不是要输出的文本。设计思路需要的指标已整理在 polishedRules.metrics，与规则一起编排算子链路；筛选、口径、计算与排序以规则为准，不要从设计思路正文另外引申加工口径。请先理解设计意图，再依据加工结果用自己的话写出数据呈现的发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值只说明格式，须换成真实结果。作者写明的内容、板块、顺序、段落或表格、篇幅与语气必须严格遵照；没有写明的按分析结果自行组织，便于业务读者阅读即可。"
+	rule := designRuleOf(design)
 	specs := extractDesignSectionSpecs(design)
 	if len(specs) > 0 {
 		expected := make([]string, len(specs))
 		for i, spec := range specs {
 			expected[i] = spec.Heading
 		}
+		if strict := rule.instruction(); strict != "" {
+			return guidance + strict + "sectionRequirements 是各板块要回答什么，不要照抄。", expected, specs
+		}
 		return guidance + fmt.Sprintf(
 			"作者明确声明了展示标题（「%s」），请包含这些板块并保持该顺序；sectionRequirements 是各板块的分析要点，用来理解要回答什么，不要照抄。如确有必要，可在其后补充其他板块。",
 			strings.Join(expected, "」→「"),
 		), expected, specs
 	}
-	if explicitCount := extractExplicitSectionCount(design); explicitCount > 0 {
-		return guidance + fmt.Sprintf("设计思路提到希望输出 %d 个板块，请尽量按此组织。", explicitCount), nil, nil
-	}
-	return guidance, nil, nil
+	return guidance + rule.instruction(), nil, nil
 }

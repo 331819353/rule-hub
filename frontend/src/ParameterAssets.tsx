@@ -46,8 +46,8 @@ function formatReferenceSummary(refs?: ParameterReference[]): string {
  * 参数管理。页面模式带页头与导航；embedded 模式只渲染列表与新增、编辑弹窗，供分析单元等处在弹窗里直接管理参数。
  * 新增、编辑、删除成功后调用 onChange，让调用方刷新自己持有的参数清单。
  */
-export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation, embedded = false, onChange }: {
-  base: string; csrf: string; canManage: boolean; canTransfer: boolean; navigation?: ReactNode; embedded?: boolean; onChange?: () => void
+export function ParameterAssets({ base, csrf, canManage, canTransfer, embedded = false, onChange }: {
+  base: string; csrf: string; canManage: boolean; canTransfer: boolean; embedded?: boolean; onChange?: () => void
 }) {
   const path = base + '/parameter-assets'
   const result = useLoad(signal => collect<ParameterAsset>('/catalog/parameter-assets', signal), '/catalog/parameter-assets')
@@ -142,8 +142,7 @@ export function ParameterAssets({ base, csrf, canManage, canTransfer, navigation
     ? <div className="fields parameter-manager"><div className="control-row parameter-manager-toolbar">{search}{addButton}</div>{children}</div>
     : <Card icon={Braces} title="参数管理" actions={search}>{children}</Card>
   return <>
-    {!embedded && <PageHead title="参数与输出契约" actions={addButton} />}
-    {navigation}
+    {!embedded && <PageHead title="统一参数" actions={addButton} />}
     {frame(<>
       {feedback && <Success>{feedback}</Success>}
       {result.loading && <Loading label="正在读取参数" />}

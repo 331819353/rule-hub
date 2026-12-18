@@ -48,6 +48,7 @@ type tenantState struct {
 	ReleaseRevision        int                           `json:"releaseRevision,omitempty"`
 	OutputServicePolicy    int                           `json:"outputServicePolicy,omitempty"`
 	OwnershipPolicy        int                           `json:"ownershipPolicy,omitempty"`
+	ChainPolicy            int                           `json:"chainPolicy,omitempty"`
 	CapabilityGaps         json.RawMessage               `json:"capabilityGaps,omitempty"`
 }
 
@@ -67,6 +68,8 @@ type object struct {
 	Grants           map[string]string             `json:"grants"`
 	Publications     map[string]publication        `json:"publications"`
 	DraftBackups     []draftBackup                 `json:"draftBackups,omitempty"`
+	// Chains 是分析单元的算子链路版本，独立编号（见 operator_chains.go）。
+	Chains map[int]*operatorChain `json:"chains,omitempty"`
 }
 
 type publication struct {
@@ -90,6 +93,10 @@ type version struct {
 
 	// The saved analysis-unit revision used to create this release.
 	SourceDraftRevision int `json:"sourceDraftRevision,omitempty"`
+	// ChainDigest 是含规则的单元版本中影响算子链路的配置摘要，用于判断已有链路是否仍适用。
+	ChainDigest string `json:"chainDigest,omitempty"`
+	// chain 是读取时附上的链路版本号，不保存。
+	chain int
 }
 
 type grant struct {
@@ -172,6 +179,9 @@ func (s store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := migrateContentOwnership(ctx, tx); err != nil {
+		return err
+	}
+	if err := migrateOperatorChains(ctx, tx); err != nil {
 		return err
 	}
 	if err := migrateKeyBindings(ctx, tx); err != nil {

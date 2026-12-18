@@ -76,6 +76,8 @@ type serviceConfig struct {
 	Sections           []publicSection     `json:"sections"`
 	DataSkill          string              `json:"dataSkill,omitempty"`
 	ConclusionSkill    string              `json:"conclusionSkill,omitempty"`
+	// LockedTopic 是 Release 锁定的主题配置，含固定的单元版本与执行计划；旧服务没有，使用主题版本自身的配置。
+	LockedTopic json.RawMessage `json:"lockedTopic,omitempty"`
 }
 
 func configDecode[T any](raw json.RawMessage) (T, error) {
@@ -459,6 +461,12 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if kind == "topics" && action == "api-document" && len(parts) == 3 {
 		return s.manageTopicAPIDoc(rq, o)
 	}
+	if kind == "topics" && action == "releases" {
+		return s.topicReleases(rq, o, parts[3:])
+	}
+	if kind == "scenes" && action == "chains" && len(parts) == 3 {
+		return s.operatorChains(rq, o)
+	}
 	if kind == "topics" && action == "legacy-outputs" && len(parts) == 3 && method == http.MethodGet {
 		return s.topicLegacyOutputs(rq, o)
 	}
@@ -569,41 +577,36 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			return nil, 0, err
 		}
 		response := body{"issues": []engine.Issue{}, "dependencies": references(kind, input.Config)}
-		// 含启用规则的分析单元在发布前核对规则口径；纯单元按原流程校验。
+		// 需要算子链路的分析单元附带最近一次效果预览能否发布；纯单元按原流程校验。
 		if kind == "scenes" && sceneHasRules(input.Config) {
-			if err := requireNoRuleConflicts(input.Config); err != nil {
-				return nil, 0, err
-			}
-			review, err := s.prepareRuleReview(rq, o, input.Config, reviewRevision)
+			// 发布以效果预览为准；口径核对清单仅供查看，不完整时不返回，也不阻止发布。
+			state, _, err := s.previewReleaseState(rq, o)
 			if err != nil {
 				return nil, 0, err
 			}
-			response["ruleReview"] = review
+			response["preview"] = state
+			if review, err := s.prepareRuleReview(rq, o, input.Config, reviewRevision); err == nil {
+				response["ruleReview"] = review
+			}
 		}
 		if kind == "topics" {
-			number := 1
-			for published := range o.Versions {
-				number = max(number, published+1)
-			}
 			topic, err := configDecode[topicConfig](input.Config)
 			if err != nil {
 				return nil, 0, err
 			}
-			raw, err := topic.releaseConfig(rq.tenant, input.Config)
+			topic.followLatest()
+			raw, err := topic.publishedConfig(rq.tenant)
 			if err != nil {
 				return nil, 0, err
 			}
 			response["dependencies"] = references(kind, raw)
-			raw, review, err := s.compileTopic(rq, o, raw)
-			if err != nil {
-				return nil, 0, err
+			units := body{}
+			for _, section := range topic.Sections {
+				if unit := rq.tenant.Resources["scenes"][section.Scene]; unit != nil {
+					units[section.Code] = unit.chainStateView()
+				}
 			}
-			if review != nil {
-				response["topicReview"] = review
-			}
-			if _, err := s.prepareTopicOutputs(rq, o.Code, &version{Version: number, Config: raw}); err != nil {
-				return nil, 0, err
-			}
+			response["units"] = units
 		}
 		return response, 200, nil
 	case action == "publish" && method == http.MethodPost:
@@ -680,6 +683,9 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 			return nil, 0, err
 		}
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind='scenes' AND object_code=$2", rq.tenant.ID, o.Code); err != nil {
+			return nil, 0, err
+		}
+		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind=$2 AND starts_with(object_code, $3)", rq.tenant.ID, versionConclusionKind, o.Code+"@"); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -817,9 +823,10 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
-	// 含启用规则的单元随发布一并核对口径并冻结已试算的计算包。
+	// 需要算子链路的单元默认冻结效果预览的链路；提交了试算凭证时沿用人工编制的计算包。
 	withRules := kind == "scenes" && sceneHasRules(publishedConfig)
-	if withRules {
+	compiled := withRules && input.VerifiedDigest != ""
+	if compiled {
 		if err := requireNoRuleConflicts(publishedConfig); err != nil {
 			return nil, 0, err
 		}
@@ -827,7 +834,13 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	if err := s.validate(rq, kind, publishedConfig); err != nil {
 		return nil, 0, err
 	}
-	if withRules {
+	if withRules && !compiled {
+		// 口径清单随版本保存，供版本比较与查看；不完整时留空，不影响发布。
+		if listed, err := s.prepareRuleReview(rq, o, publishedConfig, o.DraftRevision); err == nil {
+			review = listed
+		}
+	}
+	if compiled {
 		var err error
 		review, err = s.prepareRuleReview(rq, o, publishedConfig, o.DraftRevision)
 		if err != nil {
@@ -862,21 +875,14 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 	}
 	if kind == "topics" {
+		// 主题发布只产生内部版本并跟随单元与链路的最新版本，对外提供须另行发布 Release。
 		topic, err := configDecode[topicConfig](o.Config)
 		if err != nil {
 			return nil, 0, err
 		}
-		publishedConfig, err = topic.releaseConfig(rq.tenant, o.Config)
-		if err != nil {
+		topic.followLatest()
+		if publishedConfig, err = topic.publishedConfig(rq.tenant); err != nil {
 			return nil, 0, err
-		}
-		var confirmed body
-		publishedConfig, confirmed, err = s.compileTopic(rq, o, publishedConfig)
-		if err != nil {
-			return nil, 0, err
-		}
-		if confirmed != nil && confirmed["digest"] != input.TopicReviewDigest {
-			return nil, 0, issue(409, "TOPIC_REVIEW_STALE", "请重新核对主题版本、执行模式和预算", "/topicReviewDigest")
 		}
 	}
 	number := 1
@@ -884,9 +890,12 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		number = max(number, published+1)
 	}
 	next := &version{Version: number, Config: publishedConfig, ChangeNote: input.ChangeNote, By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC(),
-		Restored: o.RestoredFrom, RuleReview: review, RulePackage: packageRaw}
+		Restored: o.RestoredFrom, RuleReview: review}
 	if kind == "scenes" {
 		next.SourceDraftRevision = o.DraftRevision
+		if withRules {
+			next.ChainDigest = chainDigest(publishedConfig)
+		}
 	}
 	if isService(kind) {
 		var err error
@@ -896,19 +905,23 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 		}
 	}
 	affected := s.releaseImpact(rq, kind, o, next)
-	if kind == "topics" {
-		outputs, err := s.prepareTopicOutputs(rq, o.Code, next)
-		if err != nil {
-			return nil, 0, err
-		}
-		applyTopicOutputs(rq.tenant, o.Code, next, outputs)
-	}
 	response := body{"version": number, "currentVersion": number}
 	if notices := releaseNotices(affected); len(notices) > 0 {
 		response["notices"] = notices
 	}
 	o.Versions[number] = next
 	o.CurrentVersion = &number
+	if withRules {
+		// 单元与链路各自编号。最近一次编排仍适用且步骤有变化时，一并产生新的链路版本；否则单元照常发布，链路待更新。
+		if compiled {
+			o.addChain(rq, next, packageRaw, review, input.ChangeNote)
+		} else if _, reason, err := s.publishPreviewChain(rq, o, next, input.ChangeNote); err != nil {
+			return nil, 0, err
+		} else if reason != "" {
+			response["chainNotice"] = reason
+		}
+		response["chain"] = o.chainStateView()
+	}
 	o.Publications[scope] = publication{Fingerprint: hash, Version: number}
 	rq.tenant.ReleaseRevision++
 	rq.audit(objectTypes[kind]+".publish", o.Code)
@@ -966,6 +979,9 @@ func (r reference) storedSnapshot(t *tenantState) *version {
 	if r.Version == 0 {
 		if o := t.Resources[r.Kind][r.Code]; o != nil && o.CurrentVersion != nil {
 			r.Version = *o.CurrentVersion
+			if r.Kind == "scenes" {
+				r.Version = o.effectiveUnitVersion()
+			}
 		}
 	}
 	return snapshot(t, r.Kind, r.Code, r.Version)
@@ -1001,6 +1017,9 @@ func snapshot(t *tenantState, kind, code string, n int) *version {
 	v := o.Versions[n]
 	if v == nil || v.Retired {
 		return nil
+	}
+	if kind == "scenes" {
+		return t.unitSnapshot(o, v)
 	}
 	return v
 }
@@ -1118,7 +1137,7 @@ func (s *Server) validateService(rq *request, kind string, cfg serviceConfig) er
 	if topicVersion == nil {
 		return badConfig("/config/topicVersion", "引用的分析主题版本不可用")
 	}
-	topic, err := configDecode[topicConfig](topicVersion.Config)
+	topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(topicVersion.Config))
 	if err != nil {
 		return err
 	}

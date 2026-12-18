@@ -152,15 +152,17 @@ func standingPolish(opt *engine.RuleOptimization, logic, style []engine.AgentRul
 	if currentRuleOptimization(*opt, logic, style, datasets) {
 		return executedRuleOptimization(*opt, logic, style), true
 	}
-	if len(opt.SourceLogicRules)+len(opt.SourceStyleRules) > 0 &&
+	// 只由设计思路润色而来的结果没有来源草稿，之后新增规则时同样持续生效，直到再次润色。
+	if (len(opt.SourceLogicRules)+len(opt.SourceStyleRules) > 0 || opt.SourceDesign != "") &&
 		currentRuleOptimization(*opt, opt.SourceLogicRules, opt.SourceStyleRules, datasets) {
 		return executedRuleOptimization(*opt, opt.SourceLogicRules, opt.SourceStyleRules), true
 	}
 	return engine.RuleOptimization{}, false
 }
 
-// requireEnabledRule checks that the configuration carries at least one enabled
-// logic or style rule with an instruction.
+// requireEnabledRule checks that the configuration has something for an
+// operator chain to compute: an enabled logic or style rule with an
+// instruction, or a metric the polish derived from the analysis design.
 func requireEnabledRule(raw json.RawMessage) error {
 	cfg, err := engine.DecodeConfig(raw)
 	if err != nil {
@@ -173,11 +175,15 @@ func requireEnabledRule(raw json.RawMessage) error {
 			}
 		}
 	}
-	return badConfig("/config/agentLogicRules", "请至少填写一条启用的逻辑规则或样式规则后再发布")
+	if opt, ok := standingPolish(cfg.RuleOptimization, cfg.AgentLogicRules, cfg.AgentStyleRules, cfg.RuleDatasetIDs()); ok &&
+		slices.ContainsFunc(opt.Metrics, engine.MetricDemand.Chained) {
+		return nil
+	}
+	return badConfig("/config/agentLogicRules", "请至少填写一条启用的规则，或在设计思路中写明需要的指标并生成润色后再发布")
 }
 
-// sceneHasRules 判断分析单元是否带有至少一条启用且有内容的规则。
-// 有规则的单元发布时须核对口径并冻结计算包；没有规则的单元按纯单元发布。
+// sceneHasRules 判断分析单元是否需要算子链路：有启用且有内容的规则，或设计思路要求了可计算的指标。
+// 需要的单元发布时须核对口径并冻结计算包；其余按纯单元发布。
 func sceneHasRules(raw json.RawMessage) bool {
 	return requireEnabledRule(raw) == nil
 }

@@ -84,7 +84,7 @@ func TestRulePolishSkillOverMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"缺少类别", "s1「样式」没有被任何卡片或冲突覆盖"} {
+	for _, want := range []string{"缺少类别", "s1「补货项加粗」没有被任何卡片或冲突覆盖"} {
 		if !strings.Contains(feedback, want) {
 			t.Errorf("feedback %q missing %q", feedback, want)
 		}

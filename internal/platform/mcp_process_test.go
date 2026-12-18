@@ -326,3 +326,30 @@ func TestMCPExprTextLiterals(t *testing.T) {
 		}
 	}
 }
+
+// TestProcessedSummariesFullRows 确认只有预览任务保留加工结果的全部行：其他场景仍是前 100 行，
+// 已被替换的结果集不展开，来源行号只保留前 100 行，超过单个结果集上限时标记截断。
+func TestProcessedSummariesFullRows(t *testing.T) {
+	build := func(id string, rows int, superseded string) *processedDataset {
+		p := &processedDataset{ID: id, SupersededBy: superseded, Columns: []engine.Column{{Field: "n"}}}
+		for i := range rows {
+			p.Rows = append(p.Rows, body{"n": i})
+			p.Lineage = append(p.Lineage, []int{i + 1})
+		}
+		return p
+	}
+	h := newRuleConfigMCPHandler(&unitAnalysisJob{})
+	h.processed = []*processedDataset{build("p1", 250, "p2"), build("p2", 250, ""), build("p3", previewProcessedRowLimit+1, "")}
+	for _, s := range h.processedSummaries() {
+		if len(s.Rows) != processedSummaryRowLimit || !s.Truncated {
+			t.Fatalf("%s: sample should keep %d rows, got %d", s.ID, processedSummaryRowLimit, len(s.Rows))
+		}
+	}
+	h.job.fullRows = true
+	for i, want := range []int{processedSummaryRowLimit, 250, previewProcessedRowLimit} {
+		s := h.processedSummaries()[i]
+		if len(s.Rows) != want || s.Truncated != (want < s.RowCount) || len(s.RowSources) != processedSummaryRowLimit {
+			t.Fatalf("%s: got %d rows, truncated=%v, %d sources; want %d rows", s.ID, len(s.Rows), s.Truncated, len(s.RowSources), want)
+		}
+	}
+}

@@ -175,6 +175,9 @@ func (s *Server) topicUnitVersions(rq *request, topic *object) body {
 		seen[key] = true
 		unit := rq.tenant.Resources[key.Kind][key.Code]
 		view := versionView(unit, version)
+		if key.Kind == "scenes" {
+			view["chain"] = unit.chainStateView()
+		}
 		effective := key.snapshot(rq.tenant)
 		if effective == nil {
 			continue

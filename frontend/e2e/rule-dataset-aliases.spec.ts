@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
+import { openRuleDraft, startRuleDraft } from './ruleDrafts'
 
 // Create an isolated analysis unit and an authenticated client for its normal
 // management endpoints. Error responses are available for publication assertions.
@@ -41,27 +42,26 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
     for (const [index, alias] of aliases.entries()) {
       await page.getByRole('textbox', { name: '数据集 ' + (index + 1) + '的别名', exact: true }).fill(alias)
     }
-    await page.getByRole('button', { name: '保存', exact: true }).click()
-    await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
     const updated = await request('GET', scene)
     const [, domestic, overseas] = updated.config.datasets
 
     await page.goto(root + scene + '?tab=rules')
-    const dialog = page.getByRole('dialog')
-    for (const [kind, include, exclude] of [['逻辑', '國內', '海外'], ['样式', '海外', '國內']]) {
+    for (const [kind, include, exclude] of [['逻辑', '國內', '海外'], ['样式', '海外', '國內']] as const) {
       const label = kind + '规则草稿'
-      await page.getByRole('button', { name: '添加' + label, exact: true }).click()
-      await page.getByRole('textbox', { name: label + ' 1', exact: true }).fill('按数据集显示收入')
-      await page.getByRole('button', { name: label + ' 1的数据集', exact: true }).click()
+      // 数据集选择在规则对话框内再打开一层对话框。
+      const ruleDialog = await startRuleDraft(page, '按数据集显示收入', kind)
+      const dialog = page.getByRole('dialog', { name: label + ' 1的数据集', exact: true })
+      await ruleDialog.getByRole('button', { name: label + ' 1的数据集', exact: true }).click()
       await expect(dialog.getByRole('checkbox')).toHaveCount(3)
       await expect(dialog.locator('label')).toHaveText(aliases)
       await dialog.getByRole('checkbox', { name: include, exact: true }).check()
       await dialog.getByRole('button', { name: '排除', exact: true }).click()
       await dialog.getByRole('checkbox', { name: exclude, exact: true }).check()
       await dialog.getByRole('button', { name: '完成', exact: true }).click()
+      await ruleDialog.getByRole('button', { name: '添加', exact: true }).click()
     }
-    await page.getByRole('button', { name: '保存', exact: true }).click()
-    await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
     const saved = await request('GET', scene)
     expect(saved.config.agentLogicRules[0]).toMatchObject({ datasetIds: [domestic.datasetId], excludedDatasetIds: [overseas.datasetId] })
     expect(saved.config.agentStyleRules[0]).toMatchObject({ datasetIds: [overseas.datasetId], excludedDatasetIds: [domestic.datasetId] })
@@ -69,8 +69,8 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
     await page.reload()
     await expect(page.getByText('绑定 國內，排除 海外', { exact: true })).toBeVisible()
     await expect(page.getByText('绑定 海外，排除 國內', { exact: true })).toBeVisible()
-    const openLogic = page.getByRole('button', { name: '逻辑规则草稿 1的数据集', exact: true })
-    await openLogic.click()
+    const dialog = page.getByRole('dialog', { name: '逻辑规则草稿 1的数据集', exact: true })
+    await (await openRuleDraft(page, 1)).getByRole('button', { name: '逻辑规则草稿 1的数据集', exact: true }).click()
     await expect(dialog.locator('label')).toHaveText(aliases)
     await expect(dialog.getByRole('checkbox', { name: '國內', exact: true })).toBeChecked()
     await dialog.getByRole('button', { name: '排除', exact: true }).click()

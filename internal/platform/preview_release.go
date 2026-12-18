@@ -1,0 +1,326 @@
+package platform
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"slices"
+	"strings"
+	"time"
+
+	"rulehub/internal/engine"
+)
+
+// 发布分析单元以效果预览为准：最近一次编排正常产出算子链路与结论即可发布。发布时冻结预览实际执行的加工步骤，
+// 之后每次调用都在最新授权数据上逐步重放，由 Go 确定性计算，不再调用模型编制，也不要求另行核对与试算。
+
+const previewChainFormat = "preview-chain/v1"
+
+// previewChain 是从效果预览冻结的算子链路。Inputs 把步骤中的 d1… 对应到单元的数据集，Calls 按执行顺序保存加工调用。
+type previewChain struct {
+	Format string            `json:"format"`
+	Inputs map[string]string `json:"inputs"`
+	Calls  []previewCall     `json:"calls"`
+	At     time.Time         `json:"at"`
+}
+
+// previewCall 是一次加工调用：结果集编号（p1…）与提交时的原始参数，参数占位符在重放时按当次请求取值。
+type previewCall struct {
+	ID   string          `json:"id"`
+	Args json.RawMessage `json:"args"`
+}
+
+// previewRelease 是发布窗口展示的预览状态；Ready 为假时 Reason 说明需要做什么。
+type previewRelease struct {
+	Ready       bool       `json:"ready"`
+	Reason      string     `json:"reason,omitempty"`
+	GeneratedAt *time.Time `json:"generatedAt,omitempty"`
+	Title       string     `json:"title,omitempty"`
+	Outputs     []body     `json:"outputs,omitempty"`
+	// Notes 是不影响发布的提示，例如结论未通过全部核验。
+	Notes []string `json:"notes,omitempty"`
+}
+
+// chainDigest 是影响算子链路的配置摘要：数据范围、参数、规则与润色结果。名称、说明、标签、设计思路原文、
+// 修改建议与冲突确认不影响已生成的链路，修改它们后仍可按上次预览发布。
+func chainDigest(raw json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return ""
+	}
+	for _, key := range []string{"name", "description", "tags", "analysisMarkdown", "analysisNotes"} {
+		delete(fields, key)
+	}
+	var polish map[string]json.RawMessage
+	if json.Unmarshal(fields["ruleOptimization"], &polish) == nil && polish != nil {
+		for _, key := range []string{"suggestion", "conflicts"} {
+			delete(polish, key)
+		}
+		fields["ruleOptimization"], _ = json.Marshal(polish)
+	}
+	return jsonFingerprint(fields)
+}
+
+// freezePreviewChain 从预览报告取出在用结果集及其上游的加工调用；没有记录调用（旧预览或没有加工）时返回 nil。
+func freezePreviewChain(report topicConclusionReport, at time.Time) *previewChain {
+	byID := map[string]processedDatasetSummary{}
+	for _, p := range report.ProcessedDatasets {
+		byID[p.ID] = p
+	}
+	needed := map[string]bool{}
+	var need func(id string) bool
+	need = func(id string) bool {
+		p, ok := byID[id]
+		if !ok || needed[id] {
+			return true
+		}
+		if len(p.Call) == 0 {
+			return false
+		}
+		needed[id] = true
+		for _, upstream := range p.upstream() {
+			if !need(upstream) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, p := range report.ProcessedDatasets {
+		if p.SupersededBy == "" && !need(p.ID) {
+			return nil
+		}
+	}
+	if len(needed) == 0 || len(report.ChainInputs) == 0 {
+		return nil
+	}
+	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, At: at}
+	for _, p := range report.ProcessedDatasets {
+		if needed[p.ID] {
+			chain.Calls = append(chain.Calls, previewCall{ID: p.ID, Args: p.Call})
+		}
+	}
+	return chain
+}
+
+// upstream 列出一个结果集直接使用的数据集编号：输入与各关联步骤的对象。
+func (p processedDatasetSummary) upstream() []string {
+	ids := []string{p.Input}
+	for _, step := range p.Steps {
+		if id, ok := step.Detail["with"].(string); ok && step.Op == "join" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// previewReleaseState 读取当前操作人最近一次效果预览，判断能否据此发布。o.Config 是待发布的草稿。
+func (s *Server) previewReleaseState(rq *request, o *object) (previewRelease, *previewChain, error) {
+	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, "scenes", o.Code)
+	if err != nil {
+		return previewRelease{}, nil, err
+	}
+	if !found {
+		return previewRelease{Reason: "还没有可用的效果预览，请先在效果预览中点击「开始编排」，生成后即可发布。"}, nil, nil
+	}
+	state, chain := releaseFromPreview(record, o.Config)
+	return state, chain, nil
+}
+
+// releaseFromPreview 是 previewReleaseState 的判断部分：预览须有结论与算子链路，且之后没有改过影响链路的配置。
+func releaseFromPreview(record previewHistoryRecord, config json.RawMessage) (previewRelease, *previewChain) {
+	raw, _ := json.Marshal(record.Result["unitConclusion"])
+	var report *topicConclusionReport
+	if json.Unmarshal(raw, &report) != nil || report == nil {
+		return previewRelease{Reason: "最近一次编排没有生成结论，请重新编排后再发布。"}, nil
+	}
+	at := record.GeneratedAt
+	state := previewRelease{GeneratedAt: &at, Title: stripConclusionInlineHTML(report.Title), Notes: report.Unverified}
+	if record.Meta.ChainDigest != "" && record.Meta.ChainDigest != chainDigest(config) {
+		state.Reason = "规则、指标或数据范围在上次编排后有修改，请重新编排后再发布。"
+		return state, nil
+	}
+	chain := freezePreviewChain(*report, at)
+	if chain == nil || record.Meta.ChainDigest == "" {
+		state.Reason = "最近一次预览没有可发布的算子链路，请重新编排一次后再发布。"
+		return state, nil
+	}
+	for _, p := range report.ProcessedDatasets {
+		if p.SupersededBy == "" {
+			state.Outputs = append(state.Outputs, body{"name": p.Name, "rows": p.RowCount, "steps": len(p.Steps)})
+		}
+	}
+	state.Ready = true
+	return state, chain
+}
+
+// replayPreviewChain 在 job 的输入上按顺序重放加工调用，返回全部结果集（含中间结果）。
+func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processedDataset, error) {
+	h := newRuleConfigMCPHandler(job)
+	for _, call := range chain.Calls {
+		var args mcpProcessDatasetArgs
+		if err := json.Unmarshal(call.Args, &args); err != nil {
+			return nil, fmt.Errorf("无法读取已发布的加工步骤")
+		}
+		input, ok := h.resolveDataset(args.Dataset)
+		if !ok {
+			return nil, fmt.Errorf("加工步骤引用的数据集 %s 不可用", args.Dataset)
+		}
+		if err := substituteParamSteps(args.Steps, job.params); err != nil {
+			return nil, err
+		}
+		args.Replaces = ""
+		result, err := executeMCPProcessWith(call.ID, input, args, h.resolveDataset)
+		if err != nil {
+			return nil, err
+		}
+		h.processed = append(h.processed, result)
+	}
+	return h.processed, nil
+}
+
+// replayedOutputs 把重放结果整理为明细输出，并区分最终输出：没有被其他结果集使用的才单独成节。
+func replayedOutputs(processed []*processedDataset) (all []detailOutput, finals []int) {
+	consumed := map[string]bool{}
+	for _, p := range processed {
+		for _, id := range p.summary(0).upstream() {
+			if id != p.ID {
+				consumed[id] = true
+			}
+		}
+	}
+	for i, p := range processed {
+		table := engine.DetailTable{Metric: i, Total: len(p.Rows)}
+		for _, c := range p.Columns {
+			table.Columns = append(table.Columns, engine.RelColumn{ID: c.Field, Name: cmp.Or(c.Label, c.Field), Type: c.Type})
+		}
+		for _, row := range p.Rows[:min(len(p.Rows), engine.DetailRowLimit)] {
+			cells := make([]any, len(p.Columns))
+			for j, c := range p.Columns {
+				cells[j] = transportScalar(row[c.Field])
+			}
+			table.Rows = append(table.Rows, cells)
+		}
+		all = append(all, detailOutput{Label: cmp.Or(p.Name, "加工结果"), Table: table, Dataset: p.Dataset})
+		if !consumed[p.ID] {
+			finals = append(finals, i)
+		}
+	}
+	return all, finals
+}
+
+// replayFactRows 是逐格登记为可核验事实的最多行数；更大的明细只登记行数。
+const replayFactRows = 50
+
+// replayFacts 把一个最终输出登记为可核验事实：总行数，以及行数不多时各行的数值，供主题综合引用。
+func replayFacts(section, id string, d detailOutput) []engine.VerifiedFact {
+	fact := func(key, object, definition, value, unit string) engine.VerifiedFact {
+		return engine.VerifiedFact{ID: id + "/" + key, Section: section, Block: id, Object: object, Metric: key, Definition: definition,
+			DecisionValue: value, DisplayValue: value + unit, Unit: unit, Evidence: []string{d.Dataset + "/" + id + "/" + key}, Complete: true}
+	}
+	facts := []engine.VerifiedFact{fact("rows", d.Label, d.Label+" · 行数", fmt.Sprint(d.Table.Total), " 条")}
+	if d.Table.Total > replayFactRows {
+		return facts
+	}
+	for i, row := range d.Table.Rows {
+		name := d.Label
+		for j, c := range d.Table.Columns {
+			if text := detailCell(row[j]); j == 0 && len(d.Table.Columns) > 1 && text != "" {
+				name = c.Name + " " + text
+				continue
+			}
+			text := detailCell(row[j])
+			if _, numeric := new(big.Rat).SetString(text); numeric {
+				facts = append(facts, fact(fmt.Sprintf("%d/%d", i, j), name, name+" · "+c.Name, text, ""))
+			}
+		}
+	}
+	return facts
+}
+
+// replayUnit 执行一个按效果预览发布的单元：完整读取授权数据，重放算子链路，最终输出各成一节明细表并套用样式渲染规则；
+// 填写了设计思路且主题发布时已确认的，另由智能体依据这些结果撰写结论。
+func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit topicUnitConclusion) (topicUnitConclusion, []effectSample, error) {
+	chain := in.p.Chain
+	if chain.Format != previewChainFormat || len(chain.Calls) == 0 {
+		return unit, nil, blockedPlan("无法读取已发布的算子链路，请重新发布该分析单元")
+	}
+	job := &unitAnalysisJob{title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
+	byScope := map[string]string{}
+	for id, scope := range chain.Inputs {
+		byScope[scope] = id
+	}
+	var markers []effectSample
+	for i, ds := range sceneDatasets(in.cfg) {
+		scope := rulePreviewScope(in.cfg, ds.DatasetID)
+		id, used := byScope[scope]
+		if !used {
+			continue
+		}
+		sample, ok, err := s.compiledDataset(rq, in, ds)
+		if err != nil {
+			return unit, nil, err
+		}
+		if !ok {
+			return unit, nil, denied()
+		}
+		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample)
+		job.inputs[len(job.inputs)-1].ID = id
+		job.ids[scope] = id
+		markers = append(markers, effectSample{table: sample.table, access: sample.access, scope: effectCardScope(sample.table, sample.access), sourceScope: sample.sourceScope})
+	}
+	processed, err := replayPreviewChain(job, chain)
+	if err != nil {
+		return unit, nil, blockedPlan("算子链路执行失败：" + err.Error())
+	}
+	outputs, finals := replayedOutputs(processed)
+	effective := publishedEffectRules(in.cfg)
+	report := &topicConclusionReport{Title: in.unit.Title, Method: "compiled"}
+	for _, i := range finals {
+		d := outputs[i]
+		report.Sections = append(report.Sections, detailSection(d, renderSetsFor(effective, d.Dataset)))
+		for _, f := range replayFacts(unit.SectionCode, unit.SectionCode+"/"+processed[i].ID, d) {
+			unit.facts = append(unit.facts, f)
+			report.Evidence = append(report.Evidence, topicConclusionEvidence{ID: f.ID, SectionCode: f.Section, Values: map[string]string{"指标": f.Definition, "结果": f.DisplayValue}})
+		}
+	}
+	unit.Report = report
+	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
+	unit.material = replayedMaterial(in.unit.Title, unit.design, effective, processed, job.params)
+	if slices.Contains(in.topic.Compiled.Written, in.unit.Code) {
+		unit.analysis = compiledWritingJob(in.unit.Title, unit.design, effective, topicConclusionBlock{}, outputs, job.params)
+	}
+	return unit, markers, nil
+}
+
+// compiledDataset 完整读取单元的一个数据集：对外调用按服务公开字段与调用方授权，后台预览按当前操作人授权。
+// 第二个返回值为假表示本次调用没有选用该数据集；数据不完整时报错，不用部分数据计算。
+func (s *Server) compiledDataset(rq *request, in compiledRequest, ds engine.Dataset) (effectSample, bool, error) {
+	var sample effectSample
+	var partial *partialRead
+	var err error
+	if in.actor != nil {
+		index := slices.IndexFunc(in.selected, func(d plannedConclusionDataset) bool { return d.dataset.DatasetID == ds.DatasetID })
+		if index < 0 {
+			return sample, false, nil
+		}
+		d := in.selected[index]
+		if d.public == nil || d.unavailable != nil {
+			return sample, false, denied()
+		}
+		var proof resultDatasetProof
+		sample, proof, partial, err = s.publishedRawDataset(rq, in.actor, d.datasetConfig, d.binding, *d.public, d.applied)
+		sample.table = d.binding.Table
+		sample.access = in.actor.Data[sample.table.ID]
+		sample.sourceScope = proof.scope
+	} else {
+		sample, partial, err = s.topicRawDataset(rq, in.topic, in.unit, in.cfg, ds, in.params, in.explicit)
+	}
+	if err != nil {
+		return sample, false, err
+	}
+	if partial != nil || sample.Truncated || sample.ScanLimited || len(sample.Rows) > 50000 {
+		return sample, false, blockedPlan("「" + strings.TrimSpace(cmp.Or(ds.Name, sample.table.Name)) + "」超过读取限额或读取不完整")
+	}
+	return sample, true, nil
+}

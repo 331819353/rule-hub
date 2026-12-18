@@ -151,7 +151,12 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 	const output = string(outputConclusions)
 	path := base + "/" + output
 	paths[path+"/parameters"] = body{"get": apiOperation(output+"Parameters", versions, nil, envelope(body{"parameters": objectList}))}
-	props := body{"params": params, "sectionCode": str, "datasetId": str}
+	types := []string{resultConclusion}
+	if topic.Compiled != nil {
+		types = topic.Outputs.allowed()
+	}
+	props := body{"params": params, "sectionCode": str, "datasetId": str,
+		"type": body{"type": "string", "enum": types, "default": resultConclusion, "description": "输出类型：conclusion 结论（默认）、data 数据、chart 图表"}}
 	if _, _, _, _, err := key.access(rq, rq.tenant, topicCode, kind, release.Version); err != nil {
 		return nil, err
 	}
@@ -169,7 +174,7 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		"requestBody": body{"required": true, "content": body{"application/json": body{"schema": requestSchema}}},
 		"responses": body{
 			"200": body{
-				"description": "SSE 结论事件流（仅输出最终结论内容）",
+				"description": "SSE 事件流：结论按序推送 answer（HTML）；type 为 data 或 chart 时只推送一个事件，结果在 data 字段",
 				"content": body{
 					sseContentType: body{"schema": conclusionSSEStreamSchema()},
 				},
@@ -194,7 +199,7 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 			"200": body{
 				"description": "最终结论（默认 JSON 仅含 title/sections；请求头带 Accept: text/event-stream 时返回 SSE 结论流）",
 				"content": body{
-					"application/json": body{"schema": conclusionPayloadSchema()},
+					"application/json": body{"schema": executionResultSchema(types)},
 					sseContentType:     body{"schema": conclusionSSEStreamSchema()},
 				},
 			},

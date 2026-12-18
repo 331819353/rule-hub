@@ -157,8 +157,16 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 	source := view.dataGrantsFor(topic.OwnerID, false)
 	ids := map[string]bool{}
 	release := (reference{"topics", topic.Code, 0}).storedSnapshot(t)
-	for _, ref := range references("topics", release.Config) {
-		unit := ref.snapshot(t)
+	units := references("topics", release.Config)
+	lockedView := t
+	if _, published, cfg := currentTopicService(t, topic, "conclusion-services"); published != nil && len(cfg.LockedTopic) > 0 {
+		// 授权以对外生效的 Release 为准，主题的内部版本可能已增减单元。
+		locked := *t
+		locked.release = published.Manifest
+		lockedView, units = &locked, references("topics", cfg.LockedTopic)
+	}
+	for _, ref := range units {
+		unit := ref.snapshot(lockedView)
 		if unit == nil {
 			return binding, missing()
 		}

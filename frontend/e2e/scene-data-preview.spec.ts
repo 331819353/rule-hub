@@ -63,10 +63,10 @@ test('分析单元详情用实际授权数据预览草稿，并只对绑定的�
   })
   await post(path + '/publish', { draftRevision: scene.draftRevision, expectedCurrentVersion: null, changeNote: '数据预览验收' })
   await page.setViewportSize({ width: 1536, height: 960 })
-  await page.goto('/records/' + tenantId + path)
+  await page.goto('/records/' + tenantId + path + '?tab=scope')
   const preview = page.getByRole('complementary', { name: '效果预览' })
   const editor = page.getByRole('region', { name: '分析单元编辑' })
-  await expect(preview.getByRole('heading', { name: '效果预览', exact: true })).toBeVisible()
+  await expect(preview.getByRole('heading', { name: /^数据预览/ })).toBeVisible()
   await expect(page.getByRole('link', { name: /版本历史/ })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: '版本历史', exact: true })).toHaveCount(0)
   const table = preview.getByRole('table')
@@ -92,10 +92,16 @@ test('分析单元详情用实际授权数据预览草稿，并只对绑定的�
     }
   })
   await test.step('切换数据范围与统一参数仍保留预览结果，窄屏时预览位于配置下方', async () => {
-    for (const name of ['数据范围', '统一参数', '基本信息']) {
+    for (const name of ['统一参数', '基本信息', '数据范围']) {
       const tab = page.getByRole('link', { name, exact: true })
       await tab.click()
       await expect(tab).toHaveAttribute('aria-current', 'page')
+      // 基本信息展示规则结果，数据预览隐藏但保留参数与查询结果，切回即恢复。
+      if (name === '基本信息') {
+        await expect(preview.getByRole('group', { name: '预览内容' }).getByRole('button')).toHaveText(['结论', '数据', '图表'])
+        await expect(table).toHaveCount(0)
+        continue
+      }
       await expect(label).toHaveValue('WEST')
       await expect(table.getByRole('cell', { name: '12001', exact: true })).toBeVisible()
     }

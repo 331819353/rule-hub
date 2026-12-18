@@ -1,18 +1,20 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"rulehub/internal/engine"
 )
 
-// compileTopic 固定章节、版本、参数映射、设计附件及执行上限，审核人与修订仅参与本次确认。
-// 历史无模式、无计算包的配置保留原契约。已编制单元禁止借用旧流程绕过审批。
+// compileTopic 固定章节、版本、参数映射与设计附件，审核人与修订仅参与本次确认。
+// 管理台的主题统一为深度分析；已发布的旧版本保留发布时的计划，重新发布后才采用新方式。
 func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json.RawMessage, body, error) {
 	topic, err := configDecode[topicConfig](raw)
 	if err != nil {
@@ -21,45 +23,26 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 	if topic.Compiled != nil {
 		return nil, nil, invalid("不能提交已编制计划", "/config")
 	}
-	if topic.ExecutionMode == "" {
-		for _, section := range topic.Sections {
-			if v := section.reference().snapshot(rq.tenant); v != nil && len(v.RulePackage) > 0 {
-				topic.ExecutionMode = "direct"
-				break
-			}
-		}
-		if topic.ExecutionMode == "" {
-			return raw, nil, nil
-		}
+	if topic.ExecutionMode == "" && !slices.ContainsFunc(topic.Sections, func(section section) bool {
+		v := section.reference().snapshot(rq.tenant)
+		return v != nil && len(v.RulePackage) > 0
+	}) {
+		// 没有生成方式的历史草稿本就由智能体按设计思路综合各单元结论，保留原契约。
+		return raw, nil, nil
 	}
-	plan := &engine.CompiledTopicPlan{Format: "topic-plan/v1", Mode: topic.ExecutionMode, Bindings: map[string]string{}}
-	limit, err := plan.CallLimit()
-	if err != nil {
-		return nil, nil, badConfig("/config/executionMode", err.Error())
+	// 结论一律由智能体按设计思路综合；草稿中旧的生成方式与预算不再使用。
+	topic.ExecutionMode, topic.ExecutionBudget, topic.ExecutionUSD = topicModeDeep, 0, 0
+	if s.skillAgent() == nil {
+		return nil, nil, blockedPlan("当前环境尚未启用主题结论服务，无法生成深度分析")
 	}
-	inputs := body{"policy": "facts/v1"}
-	if limit > 0 {
-		if topic.ExecutionBudget < 1024*limit || topic.ExecutionBudget > 300000 {
-			return nil, nil, badConfig("/config/executionBudget", "请填写足以覆盖各角色的总令牌上限，最多 300000")
-		}
-		if s.rulePolisher == nil {
-			return nil, nil, blockedPlan("请先配置主题模型")
-		}
-		if topic.ExecutionUSD < 0 {
-			return nil, nil, badConfig("/config/executionUSD", "金额上限不能为负")
-		}
-		if topic.ExecutionUSD > 0 {
-			rates, ok := planRates()
-			if !ok || float64(topic.ExecutionBudget)*max(rates.Input, rates.Output) > topic.ExecutionUSD*1000000 {
-				return nil, nil, badConfig("/config/executionUSD", "模型单价未配置或令牌上限可能超过金额预算")
-			}
-		}
-		plan.ModelDigest = s.modelPlanDigest()
-		inputs["model"] = plan.ModelDigest
-	} else {
-		topic.ExecutionBudget = 0
-		topic.ExecutionUSD = 0
+	// 没有选择过输出类型的草稿默认三种都开放；已发布的旧版本不受影响。
+	if topic.Outputs != nil && topic.Outputs.Conclusions && topic.Outputs.Types == nil {
+		outputs := *topic.Outputs
+		outputs.Types = slices.Clone(resultTypes)
+		topic.Outputs = &outputs
 	}
+	plan := &engine.CompiledTopicPlan{Format: topicPlanDeep, Mode: topicModeDeep, Bindings: map[string]string{}}
+	inputs := body{"policy": "materials/v1"}
 	var descriptions []string
 	for i := range topic.Sections {
 		unit := &topic.Sections[i]
@@ -75,7 +58,7 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 		if !hasRulePackage(v) {
 			cfg, e := engine.DecodeConfig(v.Config)
 			if e != nil || sceneHasRules(v.Config) {
-				return nil, nil, blockedPlan("「" + unit.Title + "」的规则尚未随分析单元发布，请重新发布该分析单元")
+				return nil, nil, blockedPlan("「" + unit.Title + "」的规则或指标尚未编制算子链，请重新发布该分析单元")
 			}
 			digest := s.planDependencies(rq.tenant, cfg, v.Config)
 			if digest == "" {
@@ -88,18 +71,23 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 			continue
 		}
 		var p executionPackage
-		if json.Unmarshal(v.RulePackage, &p) != nil || v.RuleReview == nil || p.Verification == "" {
-			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无已验证计算包，请重新发布该分析单元")
+		if json.Unmarshal(v.RulePackage, &p) != nil || p.Chain == nil && (v.RuleReview == nil || p.Verification == "") {
+			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无计算包，请重新发布该分析单元")
 		}
 		cfg, e := engine.DecodeConfig(v.Config)
-		if e != nil || !s.validExecutionPlan(rq.tenant, cfg, v.Config, p, v.RuleReview.Rules) {
+		if e != nil || p.Chain == nil && !s.validExecutionPlan(rq.tenant, cfg, v.Config, p, v.RuleReview.Rules) {
 			return nil, nil, blockedPlan("「" + unit.Title + "」版本或来源已变更，请重新编制")
 		}
 		plan.Bindings[unit.Code] = jsonDigest(v.RulePackage)
 		inputs["rule/"+unit.Code] = plan.Bindings[unit.Code]
 		plan.Sections = append(plan.Sections, unit.Code)
 		versions := fmt.Sprintf("v%d", v.Version)
-		descriptions = append(descriptions, strings.TrimSpace(fmt.Sprintf("%s · %s %s %s", unit.Title, versions, p.Period, p.Scope)))
+		description := strings.TrimSpace(fmt.Sprintf("%s · %s %s %s", unit.Title, versions, p.Period, p.Scope))
+		if strings.TrimSpace(rulePreviewAnalysis(cfg, v.Config)) != "" {
+			plan.Written = append(plan.Written, unit.Code)
+			description += " · 按设计思路撰写结论"
+		}
+		descriptions = append(descriptions, description)
 	}
 	for _, a := range topic.DesignAttachments {
 		var content []byte
@@ -114,7 +102,11 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 	digest := jsonFingerprint([]any{rq.tenant.ID, rq.account.user, o.Code, o.DraftRevision, o.CurrentVersion, plan})
 	topic.Compiled = plan
 	result, err := json.Marshal(topic)
-	return result, body{"mode": plan.Mode, "sections": descriptions, "maxCalls": limit, "budget": topic.ExecutionBudget, "maxUSD": topic.ExecutionUSD, "digest": digest}, err
+	var types []string
+	if topic.Outputs != nil && topic.Outputs.Conclusions {
+		types = topic.Outputs.allowed()
+	}
+	return result, body{"mode": plan.Mode, "outputTypes": types, "sections": descriptions, "designed": strings.TrimSpace(topic.DesignMarkdown) != "" || len(topic.DesignAttachments) > 0, "written": len(plan.Written), "digest": digest}, err
 }
 
 // evidenceChoice 只允许模型从当前事实挑选受控动作，不能提交数字、原因、SQL 或报告正文。
@@ -227,9 +219,18 @@ func chooseFacts(ctx context.Context, chat planChat, plan engine.CompiledTopicPl
 	return union, nil
 }
 
-// composeCompiled 固定表格不依赖模型。模板补充业务提示，模型只选择证据，所有数字均由平台回填。
-func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicConfig, units []topicUnitConclusion, sectionOnly bool) (*topicConclusionReport, error) {
+// composeCompiled 先为确认过设计思路的章节撰写结论，再合并章节。固定表格不依赖模型。模板补充业务提示，模型只选择证据，所有数字均由平台回填。
+// 深度分析计划（v2）交给 composeDeep；其余为旧版本发布时确认的四种方式。
+func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicConfig, units []topicUnitConclusion, sectionOnly bool, synthesize topicSynthesizer) (*topicConclusionReport, error) {
 	plan := topic.Compiled
+	if plan != nil && plan.Format == topicPlanDeep && plan.InputDigest != "" && len(units) > 0 {
+		if sectionOnly && len(units) == 1 {
+			s.writeCompiledUnits(ctx, units, compiledWritingReserve)
+			return units[0].Report, nil
+		}
+		s.writeCompiledUnits(ctx, units, topicWritingReserve)
+		return s.composeDeep(ctx, topic, units, synthesize)
+	}
 	if plan == nil || plan.Format != "topic-plan/v1" || plan.InputDigest == "" || len(units) == 0 {
 		return nil, blockedPlan("缺少主题计划或章节")
 	}
@@ -237,6 +238,7 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 	if err != nil {
 		return nil, err
 	}
+	s.writeCompiledUnits(ctx, units, compiledWritingReserve)
 	if sectionOnly && len(units) == 1 {
 		return units[0].Report, nil
 	}
@@ -256,7 +258,8 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 			allowed[fmt.Sprintf("f%d", len(allowed)+1)] = f
 		}
 		warnings = append(warnings, pairedBudgetFindings(u.facts)...)
-		for _, block := range u.Report.Sections {
+		table := cmp.Or(u.table, u.Report)
+		for _, block := range table.Sections {
 			// 只有指标表的「业务提示」列是规则提示；明细表的列由明细链决定，不能当作提示。
 			if len(block.Columns) != 5 || block.Columns[4] != "业务提示" {
 				continue
@@ -295,15 +298,20 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 	if plan.Mode != "direct" && len(warnings) > 0 {
 		report.Sections = append(report.Sections, topicConclusionBlock{Heading: "按规则核对", Layout: "bullets", Items: warnings})
 	}
-	for _, u := range units {
-		index := len(report.Sections)
-		for path, parts := range u.Report.StyledText {
-			report.setStyledText(strings.Replace(path, "/sections/0/", fmt.Sprintf("/sections/%d/", index), 1), parts)
-		}
-		report.Sections = append(report.Sections, u.Report.Sections...)
-		report.Evidence = append(report.Evidence, u.Report.Evidence...)
-	}
+	appendUnitReports(report, units)
 	return report, nil
+}
+
+// shiftSectionPath 把单元报告中的样式路径（/sections/N/…）换成合并后报告中的位置；
+// 单元标题等不在章节内的路径不随章节合并。
+func shiftSectionPath(path string, offset int) (string, bool) {
+	rest, ok := strings.CutPrefix(path, "/sections/")
+	number, tail, found := strings.Cut(rest, "/")
+	n, err := strconv.Atoi(number)
+	if !ok || !found || err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("/sections/%d/%s", n+offset, tail), true
 }
 
 // pairedBudgetFindings 只在同一章节、产业编号和期间内比较已核实的收入和利润目标。

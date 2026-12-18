@@ -231,14 +231,14 @@ export function VerificationSummary({ report }: { report: ProcessingVerification
   const statementsPassed = report.rules.reduce((sum, rule) => sum + (rule.statements?.filter(a => a.status === 'passed').length ?? 0), 0)
   return <details className="rule-flow-disclosure" open={report.status === 'unverified' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
-      {' '}{report.rules.length} 条逻辑规则 · 断言 {passed}/{checked} 通过
+      {' '}{report.rules.length} 条规则 · 断言 {passed}/{checked} 通过
       {statements > 0 ? ` · 表述 ${statementsPassed}/${statements} 符合` : ''}
       {report.gateRejections ? ` · 退回修正 ${report.gateRejections} 次` : ''}</summary>
     <div className="processed-datasets">
       {report.coverage && <section className="processed-dataset">
         <strong>规则覆盖</strong>
         <ul className="rule-flow-notes">
-          <li>逻辑规则 {report.coverage.rules} 条：已实现 {report.coverage.implemented}，说明无需加工 {report.coverage.waived}，未实现 {report.coverage.unimplemented}</li>
+          <li>规则 {report.coverage.rules} 条：已实现 {report.coverage.implemented}，说明无需加工 {report.coverage.waived}，未实现 {report.coverage.unimplemented}</li>
           <li>有断言的规则 {report.coverage.withAssertions} 条，断言 {report.coverage.passed}/{report.coverage.assertions} 通过
             {report.coverage.statements > 0 ? `，表述 ${report.coverage.statementsPassed}/${report.coverage.statements} 符合` : ''}</li>
           {report.coverage.applicableRows > 0 && <li>规则适用的源数据 {report.coverage.applicableRows} 行，加工实际使用 {report.coverage.coveredRows} 行（{Math.round(report.coverage.coveredRows / report.coverage.applicableRows * 100)}%）</li>}

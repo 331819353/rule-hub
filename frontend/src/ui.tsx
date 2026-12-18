@@ -248,13 +248,13 @@ export function Tabs({ label, active, children, buttons = false }: {
 
 /** 卡片的标题、操作和说明均按需呈现。保留子元素结构，兼容表格、编辑器和报告布局。 */
 /** 卡片容器。subtitle 显示元数据（如数量、来源），help 为说明文字，以标题旁的问号提示呈现。 */
-export function Card({ title, subtitle, help, children, className = '', actions, tone, icon: Icon }: {
-  title?: string; subtitle?: string; help?: string; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'; icon?: LucideIcon
+export function Card({ title, subtitle, help, status, children, className = '', actions, tone, icon: Icon }: {
+  title?: string; subtitle?: string; help?: string; status?: ReactNode; children: ReactNode; className?: string; actions?: ReactNode; tone?: 'highlight'; icon?: LucideIcon
 }) {
   const ref = useReveal<HTMLElement>()
   return <section ref={ref} className={`card ${className}`} data-tone={tone}>
     {(title || subtitle || actions) && <div className="card-heading">
-      {(title || subtitle) && <div>{title && <h2>{Icon && <Icon size={20} aria-hidden />}{title}<HelpTip text={help} label={title + '说明'} /></h2>}{subtitle && <p>{subtitle}</p>}</div>}
+      {(title || subtitle) && <div>{title && <h2>{Icon && <Icon size={20} aria-hidden />}{title}<HelpTip text={help} label={title + '说明'} />{status}</h2>}{subtitle && <p>{subtitle}</p>}</div>}
       {actions && <div className="actions">{actions}</div>}
     </div>}
     {children}

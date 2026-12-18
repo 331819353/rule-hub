@@ -417,7 +417,7 @@ tbody th.management-description {
 
 /* 将规则范围、业务说明和原文放在同一张卡内。窄屏允许长指令及数据集名称换行。 */
 .dialog.management-form-dialog.rule-publish-dialog { --dialog-width: 1024px; }
-.rule-scope-review, .rule-scope-review .review-rows {
+.rule-scope-review {
   display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere;
 }
 .rule-scope-review header, .rule-scope-review .review-filter, .rule-scope-review h4 {
@@ -431,11 +431,10 @@ tbody th.management-description {
   padding: 4px 8px; font-size: .8125rem; font-weight: 600;
 }
 .rule-scope-review .review-filter select { width: auto; max-width: 100%; flex: 1 1 10rem; min-width: 0; }
-.rule-scope-review article {
-  display: grid; align-content: start; gap: 8px; min-width: 0; padding: 16px;
-  border: 1px solid var(--line); border-radius: var(--radius-card, 12px);
-}
-.rule-scope-review .review-instruction { border-top: 1px solid var(--line); padding-top: 8px; }
+.rule-scope-review .hub-products { margin-block: 0; }
+.rule-scope-review .review-instruction { display: grid; justify-items: start; gap: 6px; }
+.rule-scope-review .review-instruction + .review-instruction { margin-block-start: 8px; }
+.rule-scope-review .rule-product-text { display: grid; gap: 6px; }
 .rule-scope-review .review-instruction p, .rule-scope-review details p { white-space: pre-wrap; line-height: 1.65; }
 .rule-scope-review summary { cursor: pointer; color: var(--accent-ink); }
 .rule-scope-review .review-excluded { color: var(--warning-text); }

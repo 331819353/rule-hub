@@ -316,7 +316,7 @@ func sceneVersionsReferencingParameter(rq *request, code, id string) []int {
 	}
 	var versions []int
 	for number, released := range unit.Versions {
-		if released != nil && (mentionsParameter(released.Config, id) || mentionsParameter(released.RulePackage, id)) {
+		if released != nil && (mentionsParameter(released.Config, id) || mentionsParameter(released.RulePackage, id) || mentionsParameter(released.withChain(unit.chainFor(released)).RulePackage, id)) {
 			versions = append(versions, number)
 		}
 	}

@@ -130,8 +130,7 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   await row.getByRole('button', { name: /移除统一参数 币种/ }).click()
   await row.getByRole('button', { name: /移除统一参数 海外经营区域/ }).click()
 
-  await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   await page.reload()
   await expect(row.getByRole('listitem').locator('span:first-child')).toHaveText(['年（year）', '科目（subject）', '季度（quarter）'])
   await expect(card.getByText('1 个可控参数', { exact: true })).toBeVisible()
@@ -152,17 +151,19 @@ test('接口数据集的可控参数可挂多个统一参数并按顺序拼接',
   // Use the persisted three-member binding for release, docs, discovery and execution.
   const publish = (path: string, draftRevision: number) => post(admin + path + '/publish', {
     draftRevision, expectedCurrentVersion: null, changeNote: '可控参数契约回归' }, 200)
-  const scene = await publish('/scenes/' + code, saved.draftRevision)
+  await publish('/scenes/' + code, saved.draftRevision)
   const topic = await post(admin + '/topics', { config: { name: '可控参数接口文档',
-    outputs: { conclusions: true },
     sections: [
-      { sectionCode: 'main', title: '参数回显', sceneCode: code, sceneVersion: scene.currentVersion },
+      { sectionCode: 'main', title: '参数回显', sceneCode: code, sceneVersion: 0, followCurrent: true },
     ] } })
-  await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=outputs')
+  await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code)
   const preview = page.getByRole('form', { name: '预览检索条件' })
   for (const name of ['year', 'subject', 'quarter']) await expect(preview.locator('[name="' + name + '"]')).toBeVisible()
   await publish('/topics/' + topic.code, topic.draftRevision)
-  await page.goto('/workspaces/' + contentScope + '/topics/' + topic.code + '?tab=api-document')
+  // 对外提供须发布 Release，接口文档在 Release 详情中。
+  const { data: releases } = await (await page.request.get(admin + '/topics/' + topic.code + '/releases')).json()
+  await post(admin + '/topics/' + topic.code + '/releases', { expectedCurrentVersion: null, digest: releases.candidate.digest, outputTypes: ['conclusion'], changeNote: '' }, 200)
+  await page.goto('/service-versions?topic=' + topic.code)
   const parameters = page.getByRole('table').filter({ has: page.getByRole('columnheader', { name: '必填' }) })
   await expect(parameters.getByRole('rowheader')).toHaveText(['year', 'subject', 'quarter'])
   await expect(page.getByText('year → subject → quarter', { exact: true })).toBeVisible()

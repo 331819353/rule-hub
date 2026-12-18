@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"rulehub/internal/engine"
@@ -430,6 +431,26 @@ type ruleAgentInput struct {
 	PrepareData   bool                     `json:"prepareData,omitempty"`
 	Refresh       bool                     `json:"refresh,omitempty"`
 	UseDrafts     bool                     `json:"useDrafts,omitempty"`
+	// Suggestion 是重新润色时用户对已生成润色规则的修改建议（见 engine.RuleOptimization.Suggestion）。
+	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// maxPolishDesignRunes 是交给润色技能整理指标需求的设计思路长度上限。
+const maxPolishDesignRunes = 20000
+
+// maxPolishSuggestionRunes 是修改建议的长度上限，避免把大段无关文本塞进润色上下文。
+const maxPolishSuggestionRunes = 4000
+
+// polishBaseline 把已生成的润色结果整理为再次润色的基线：总结、四类规则卡片与冲突。
+// 断言准入记录、来源草稿等平台内部字段不交给技能，卡片上的断言与表述断言随卡片保留，便于技能沿用。
+func polishBaseline(saved engine.RuleOptimization) body {
+	return body{
+		"summary":    saved.Summary,
+		"logicCards": saved.LogicCards,
+		"styleCards": saved.StyleCards,
+		"conflicts":  saved.Conflicts,
+		"metrics":    saved.Metrics,
+	}
 }
 
 type processingFallback struct {
@@ -541,7 +562,7 @@ func (s *Server) sceneAgentRequest(rq *request, kind, code, operation string) (a
 	if operation == "rule-optimization" {
 		defer requestDeadline(rq, 2*rulePolishAttemptBudget+qualifyTotalBudget+stmtQualifyBudget+15*time.Second)()
 		rq.acceptPreviewStream()
-		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts, input.Refresh)
+		return s.optimizeSceneRules(rq, kind, scene, cfg, input.Drafts, input.Refresh, input.Suggestion)
 	}
 	input.Optimization = adoptedRuleOptimization(input)
 	if kind == "scenes" {
@@ -555,13 +576,16 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v5", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v6", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
+// optimizationRuleText 整理交给润色技能的草稿：只给规则标识、指令与适用数据集。
+// 规则名称不交给技能：页面不再单独编辑名称，旧草稿里残留的名称可能与指令不符，
+// 交给技能只会被当作「名称与指令不一致」误报；指令是规则的唯一依据。
 func optimizationRuleText(rules []engine.AgentRule) []body {
 	out := make([]body, 0, len(rules))
 	for _, rule := range rules {
-		text := body{"ruleId": rule.RuleID, "name": rule.Name, "instruction": rule.Instruction, "enabled": true}
+		text := body{"ruleId": rule.RuleID, "instruction": rule.Instruction, "enabled": true}
 		if bound := rule.BoundDatasetIDs(); len(bound) > 0 {
 			text["datasetIds"] = bound
 		}
@@ -583,13 +607,21 @@ func (s *Server) optimizationDatasetNames(rq *request, cfg engine.Config) map[st
 }
 
 // optimizeSceneRules 通过 DeerFlow 规则润色技能（rule-polish，经 MCP 读取草稿与字段字典、提交结果）
-// 把逻辑与样式草稿整理为计算、过滤、展示三类规则卡片，平台校验覆盖与类别后，
+// 把逻辑与样式草稿整理为计算、过滤、展示、样式渲染四类规则卡片，平台校验覆盖与类别后，
 // 再由独立的固定模型复核断言，结果按天缓存。润色不生成算子链，算子链在发布时由规则独立编制。
-func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts, refresh bool) (any, int, error) {
+// optimizeSceneRules 润色规则草稿。首次润色按原流程把草稿整理为四类规则；已有润色结果时点击「重新润色」
+// （refresh），把已生成的规则作为基线、连同用户的修改建议与原始草稿交给技能，在原有规则上增强。
+func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg engine.Config, drafts ruleDrafts, refresh bool, suggestion string) (any, int, error) {
 	started := time.Now()
+	suggestion = strings.TrimSpace(suggestion)
+	if utf8.RuneCountInString(suggestion) > maxPolishSuggestionRunes {
+		return nil, 0, invalid(fmt.Sprintf("修改建议请控制在 %d 字以内", maxPolishSuggestionRunes), "/suggestion")
+	}
 	sent := drafts.forOptimization()
-	if len(sent.Logic)+len(sent.Style) == 0 {
-		return nil, 0, invalid("请至少填写一条规则草稿", "/drafts")
+	// 设计思路只用来整理指标需求：要哪些指标由它决定，怎么算仍由规则决定。没有规则时单独整理指标需求。
+	design := strings.TrimSpace(rulePreviewAnalysis(cfg, scene.Config))
+	if len(sent.Logic)+len(sent.Style) == 0 && design == "" {
+		return nil, 0, invalid("请填写规则草稿，或在设计思路中写明需要的指标", "/drafts")
 	}
 	ids := map[string]bool{}
 	for _, group := range [][]engine.AgentRule{sent.Logic, sent.Style} {
@@ -602,7 +634,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	}
 	ctx := rq.r.Context()
 	datasetIDs := cfg.RuleDatasetIDs()
-	if saved := cfg.RuleOptimization; !refresh && saved != nil && currentRuleOptimization(*saved, drafts.Logic, drafts.Style, datasetIDs) {
+	if saved := cfg.RuleOptimization; !refresh && saved != nil && strings.TrimSpace(saved.SourceDesign) == design && currentRuleOptimization(*saved, drafts.Logic, drafts.Style, datasetIDs) {
 		if err := rq.tx.Commit(ctx); err != nil {
 			return nil, 0, err
 		}
@@ -631,6 +663,17 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		"datasetFields": fields,
 		"parameters":    polishParameters(cfg, rq.tenant.ParameterAssets),
 	}
+	if design != "" {
+		input["design"] = truncateRunes(design, maxPolishDesignRunes)
+	}
+	// 已有润色结果时重新润色：以已生成规则为基线，按修改建议增强；没有基线时修改建议无处落地，按原流程润色。
+	baseline := refresh && cfg.RuleOptimization != nil
+	if baseline {
+		input["previous"] = polishBaseline(*cfg.RuleOptimization)
+		if suggestion != "" {
+			input["suggestion"] = suggestion
+		}
+	}
 	cache := s.ruleOptimizationCacheEntry(ctx, started, draftFingerprint, body{"request": input})
 	var result engine.RuleOptimization
 	hit := !refresh && readDailyCache(cache, rq, &result, func(candidate engine.RuleOptimization) bool {
@@ -644,14 +687,23 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
 			activity = stream.sendPiActivity
-			if err := activity(piActivity{Stage: "requested", Message: fmt.Sprintf(
-				"已读取「%s」的规则修订 %d，正在由规则润色技能把 %d 条逻辑草稿与 %d 条样式草稿整理为计算、过滤、展示规则。",
-				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))}); err != nil {
+			message := fmt.Sprintf("已读取「%s」的规则修订 %d，正在由规则润色技能把 %d 条逻辑草稿与 %d 条样式草稿整理为计算、过滤、展示与样式渲染规则。",
+				cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))
+			if len(sent.Logic)+len(sent.Style) == 0 {
+				message = fmt.Sprintf("已读取「%s」的设计思路（修订 %d），正在由规则润色技能整理需要计算的指标。", cfg.Name, scene.DraftRevision)
+			} else if baseline && suggestion != "" {
+				message = fmt.Sprintf("已读取「%s」的规则修订 %d，正在由规则润色技能结合已生成的规则、修改建议与 %d 条逻辑草稿、%d 条样式草稿增强规则。",
+					cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))
+			} else if baseline {
+				message = fmt.Sprintf("已读取「%s」的规则修订 %d，正在由规则润色技能以已生成的规则为基础，对照 %d 条逻辑草稿与 %d 条样式草稿重新整理。",
+					cfg.Name, scene.DraftRevision, len(sent.Logic), len(sent.Style))
+			}
+			if err := activity(piActivity{Stage: "requested", Message: message}); err != nil {
 				return nil, 0, err
 			}
 		}
 		meta := mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}
-		result, optimizationErr = s.runRulePolish(ctx, meta, rulePolishTask{Title: cfg.Name, Input: input, Sent: sent}, activity)
+		result, optimizationErr = s.runRulePolish(ctx, meta, rulePolishTask{Title: cfg.Name, Input: input, Sent: sent, Fields: fields, Design: design != ""}, activity)
 	}
 	if optimizationErr != nil && (ctx.Err() != nil || !recoverablePiFailure(optimizationErr)) {
 		return nil, 0, optimizationErr
@@ -711,6 +763,7 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			cache.write(rq, result)
 		}
 	}
+	result.SourceDesign = design
 	// 缓存命中的结果同样记录来源草稿（旧缓存可能没有）。
 	result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
 	return result, 200, nil

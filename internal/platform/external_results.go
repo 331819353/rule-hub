@@ -37,6 +37,8 @@ type conclusionQuery struct {
 	Params      map[string]any `json:"params"`
 	SectionCode string         `json:"sectionCode"`
 	DatasetID   string         `json:"datasetId"`
+	// Type 选择输出类型：conclusion（默认）、data 或 chart。
+	Type string `json:"type"`
 }
 
 // conclusionPlan 保存当前请求校验后的查询、授权范围和版本证据，分支只读取各自的参数。
@@ -189,6 +191,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return nil, err
 	}
 	topic, params, planned, resolved := execution.topic, execution.params, execution.sections, execution.resolved
+	resultType, err := topic.resolveResultType(input.Type)
+	if err != nil {
+		return nil, err
+	}
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
 	logMeta := body{
 		"serviceVersion": v.Version,
@@ -208,6 +214,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	var sse *conclusionSSEStream
 	if rq.agentJob == nil {
 		sse = newConclusionSSEStream(rq.w)
+		sse.typed = resultType != resultConclusion
 		sse.start(timeout + 15*time.Second)
 		rq.sseStarted = true
 		sse.startHeartbeat(ctx)
@@ -237,6 +244,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			outcome, samples, e := s.compiledUnit(&workRQ, rule, compiledRequest{cfg: scene, topic: topic, unit: entry, params: plan.params, actor: caller, selected: plan.datasets})
 			if e != nil {
 				return failStream(sectionError(e, entry.Code, true))
+			}
+			if outcome.analysis != nil {
+				outcome.analysis.meta = mcpSessionMeta{TenantID: workRQ.tenant.ID, Actor: caller.ID, Mode: "service", GrantScope: callerGrantScope, ParamsDigest: fingerprint(plan.params), PinnedVersion: rule.Version}
 			}
 			for _, sample := range samples {
 				proofs = append(proofs, resultDatasetProof{sample.table.ID, sample.sourceScope})
@@ -345,12 +355,46 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		streamCtx = withConclusionRelay(ctx, sse)
 	}
 
+	topicMeta := mcpSessionMeta{
+		TenantID:      workRQ.tenant.ID,
+		Actor:         caller.ID,
+		Mode:          "service",
+		GrantScope:    callerGrantScope,
+		ParamsDigest:  fingerprint(params),
+		PinnedVersion: topicVersion.Version,
+	}
 	var report *topicConclusionReport
 	if topic.Compiled != nil {
 		if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
 			return failStream(err)
 		}
-		report, err = s.composeCompiled(streamCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "")
+		// 数据与图表直接取自加工结果，不撰写结论，也不调用模型。
+		if resultType != resultConclusion {
+			title := topic.Name
+			if input.SectionCode != "" && len(unitOutcomes) == 1 {
+				title = unitOutcomes[0].Unit
+			}
+			result := typedResult(resultType, title, unitOutcomes)
+			logMeta["outputType"] = resultType
+			if rq.apiKeyID != "" {
+				if err := s.recordAgentResult(&workRQ, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, result); err != nil {
+					return failStream(err)
+				}
+				rq.executionRecorded = true
+			}
+			rq.tenant = workRQ.tenant
+			if sse != nil {
+				_ = sse.finishTyped(result)
+			}
+			return logMeta, nil
+		}
+		composeCtx := streamCtx
+		if sse != nil {
+			composeCtx = withConclusionStatusSink(streamCtx, sse)
+		}
+		report, err = s.composeCompiled(composeCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "", func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
+			return s.synthesizeTopicFromUnits(ctx, topicMeta, topic.Name, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), units)
+		})
 		if err != nil {
 			return failStream(err)
 		}
@@ -371,14 +415,6 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 		}
 	} else {
-		topicMeta := mcpSessionMeta{
-			TenantID:      workRQ.tenant.ID,
-			Actor:         caller.ID,
-			Mode:          "service",
-			GrantScope:    callerGrantScope,
-			ParamsDigest:  fingerprint(params),
-			PinnedVersion: topicVersion.Version,
-		}
 		topicStreamCtx := streamCtx
 		if sse != nil {
 			topicStreamCtx = withConclusionStatusSink(topicStreamCtx, sse)

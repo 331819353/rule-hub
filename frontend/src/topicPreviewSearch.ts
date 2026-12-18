@@ -9,6 +9,10 @@ export function topicDraftSearchConfig(config: JsonObject) {
   const draft = { ...config }
   const manual = arrayValue<JsonObject>(draft.searchParameters).filter(parameter => !parameter.parameterId)
   delete draft.compiledTopicPlan
+  // 结论统一为深度分析，旧草稿的生成方式与预算在保存时一并更新。
+  draft.executionMode = 'deep'
+  delete draft.executionBudget
+  delete draft.executionUSD
   // 从发布快照恢复为草稿时仅保留单元引用，发布时由服务端重新核对规则版本。
   if (Array.isArray(draft.sections)) {
     draft.sections = arrayValue<JsonObject>(draft.sections).map(({ boundRule: _boundRule, ...unit }) => unit)

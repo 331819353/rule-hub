@@ -62,6 +62,9 @@ type topicConclusionReport struct {
 	// with process_dataset, kept with the conclusion for preview and review.
 	// Internal only: the public conclusion payload never includes them.
 	ProcessedDatasets []processedDatasetSummary `json:"processedDatasets,omitempty"`
+	// ChainInputs maps the steps' dataset ids to the unit's datasets, kept
+	// with a preview so a release can replay its chain (internal only).
+	ChainInputs map[string]string `json:"chainInputs,omitempty"`
 	// Verification is the platform's check of that processing against the
 	// logic rules (internal only, like ProcessedDatasets).
 	Verification *verificationReport `json:"verification,omitempty"`
@@ -80,12 +83,25 @@ type topicConclusionReport struct {
 }
 
 type topicConclusionBlock struct {
-	Heading string     `json:"heading"`
-	Layout  string     `json:"layout"`
-	Items   []string   `json:"items,omitempty"`
-	Columns []string   `json:"columns,omitempty"`
-	Rows    [][]string `json:"rows,omitempty"`
+	Heading string `json:"heading"`
+	// DesignBasis 是智能体提交时摘录的设计思路原文，说明为什么有这个章节；核对后清空，不随结论交付。
+	DesignBasis string     `json:"designBasis,omitempty"`
+	Layout      string     `json:"layout"`
+	Items       []string   `json:"items,omitempty"`
+	Columns     []string   `json:"columns,omitempty"`
+	Rows        [][]string `json:"rows,omitempty"`
+	// markup 说明哪些文字已是平台净化过的安全行内 HTML，对外交付时不再转义（见 compiledPayload）。
+	markup blockMarkup
 }
+
+// blockMarkup 是章节文字的净化程度。
+type blockMarkup int
+
+const (
+	markupNone  blockMarkup = iota // 全部是普通文本，交付时转义
+	markupCells                    // 单元格已转义并套用样式，标题与表头仍是普通文本
+	markupAll                      // 标题、要点、表头与单元格都已净化（智能体撰写的章节）
+)
 
 // setStyledText attaches styled runs to a text path when any run has a tone.
 func (report *topicConclusionReport) setStyledText(path string, parts []conclusionPart) {

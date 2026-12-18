@@ -1,0 +1,356 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// 算子链路独立于分析单元编号：单元版本保存数据范围、参数、规则与设计思路，链路版本保存据此编排出的加工步骤，
+// 并记录所依据的单元版本。主题引用两者的最新版本；对外的 Release 分别锁定版本号。
+
+// chainKind 是链路在发布清单中的类别，编码与所属分析单元相同。
+const chainKind = "operator-chains"
+
+// operatorChain 是一个算子链路版本，发布后不再修改。
+type operatorChain struct {
+	Version int `json:"version"`
+	// UnitVersion 是编排时依据的单元版本。
+	UnitVersion int `json:"unitVersion"`
+	// ConfigDigest 是影响链路的单元配置摘要（见 chainDigest）。单元后续版本的摘要相同时，链路仍然适用；
+	// 旧版人工编制的计算包与单元版本一一对应，留空。
+	ConfigDigest string          `json:"configDigest,omitempty"`
+	Package      json.RawMessage `json:"package"`
+	// Review 是旧版计算包执行时需要的规则口径清单。
+	Review     *ruleReview `json:"review,omitempty"`
+	ChangeNote string      `json:"changeNote,omitempty"`
+	By         string      `json:"publishedBy,omitempty"`
+	ByAccount  string      `json:"publishedByAccount,omitempty"`
+	ByName     string      `json:"publishedByName,omitempty"`
+	At         time.Time   `json:"publishedAt"`
+}
+
+// fits 判断链路是否适用于单元的某个版本。
+func (c *operatorChain) fits(v *version) bool {
+	return c.UnitVersion == v.Version || c.ConfigDigest != "" && c.ConfigDigest == v.ChainDigest
+}
+
+// chainNumbers 返回全部链路版本号，从新到旧。
+func (o *object) chainNumbers() []int {
+	numbers := make([]int, 0, len(o.Chains))
+	for n := range o.Chains {
+		numbers = append(numbers, n)
+	}
+	slices.Sort(numbers)
+	slices.Reverse(numbers)
+	return numbers
+}
+
+// latestChain 返回最新的链路版本，没有时为 nil。
+func (o *object) latestChain() *operatorChain {
+	if numbers := o.chainNumbers(); len(numbers) > 0 {
+		return o.Chains[numbers[0]]
+	}
+	return nil
+}
+
+// chainFor 返回适用于单元版本 v 的最新链路，没有时为 nil。
+func (o *object) chainFor(v *version) *operatorChain {
+	for _, n := range o.chainNumbers() {
+		if o.Chains[n].fits(v) {
+			return o.Chains[n]
+		}
+	}
+	return nil
+}
+
+// withChain 返回附上链路计算包的单元版本副本，存储的版本不变。
+func (v *version) withChain(c *operatorChain) *version {
+	if c == nil {
+		return v
+	}
+	out := *v
+	out.RulePackage, out.chain = c.Package, c.Version
+	if out.RuleReview == nil {
+		out.RuleReview = c.Review
+	}
+	return &out
+}
+
+// unitSnapshot 为单元版本附上应使用的链路：Release 中为锁定的链路，其余为适用的最新链路。
+// 旧 Release 没有锁定链路，使用当时随单元版本保存的计算包。
+func (t *tenantState) unitSnapshot(o *object, v *version) *version {
+	if t.release != nil {
+		return v.withChain(o.Chains[t.release.Current[chainKind+"/"+o.Code]])
+	}
+	return v.withChain(o.chainFor(v))
+}
+
+// effectiveUnitVersion 返回主题实际使用的单元版本号。最新版本还没有对应链路时，
+// 使用最新链路所依据的版本，避免规则与加工步骤对不上。
+func (o *object) effectiveUnitVersion() int {
+	if o.CurrentVersion == nil {
+		return 0
+	}
+	current := o.Versions[*o.CurrentVersion]
+	if current == nil || current.ChainDigest == "" || o.chainFor(current) != nil {
+		return *o.CurrentVersion
+	}
+	chain := o.latestChain()
+	if chain == nil {
+		return *o.CurrentVersion
+	}
+	best := 0
+	for n, v := range o.Versions {
+		if !v.Retired && chain.fits(v) && n > best {
+			best = n
+		}
+	}
+	if best == 0 {
+		return *o.CurrentVersion
+	}
+	return best
+}
+
+const (
+	chainReady   = "ready"
+	chainStale   = "stale"
+	chainMissing = "missing"
+	chainNone    = "none"
+)
+
+// unitChainState 说明单元最新版本与链路的关系：已就绪、待更新、尚无链路，或没有规则而不需要链路。
+func (o *object) unitChainState() (state string, unitVersion int, chain *operatorChain) {
+	unitVersion = o.effectiveUnitVersion()
+	if unitVersion == 0 {
+		return chainMissing, 0, nil
+	}
+	current := o.Versions[*o.CurrentVersion]
+	if current == nil {
+		return chainMissing, 0, nil
+	}
+	if chain = o.chainFor(current); chain != nil {
+		return chainReady, unitVersion, chain
+	}
+	if current.ChainDigest == "" && !sceneHasRules(current.Config) {
+		return chainNone, unitVersion, nil
+	}
+	if unitVersion == *o.CurrentVersion {
+		return chainMissing, unitVersion, nil
+	}
+	return chainStale, unitVersion, o.latestChain()
+}
+
+// chainStateView 是分析单元的链路状态，供单元页、主题页与 Release 页展示。
+func (o *object) chainStateView() body {
+	state, unitVersion, chain := o.unitChainState()
+	out := body{"state": state, "unitVersion": unitVersion}
+	if chain != nil {
+		out["version"] = chain.Version
+	}
+	return out
+}
+
+// sameChainSteps 判断两个预览链路的输入与加工步骤是否相同，生成时间不计。
+func sameChainSteps(raw json.RawMessage, chain *previewChain) bool {
+	var stored executionPackage
+	return json.Unmarshal(raw, &stored) == nil && stored.Chain != nil &&
+		jsonFingerprint([]any{stored.Chain.Inputs, stored.Chain.Calls}) == jsonFingerprint([]any{chain.Inputs, chain.Calls})
+}
+
+// addChain 为单元版本 v 新增一个链路版本。
+func (o *object) addChain(rq *request, v *version, raw json.RawMessage, review *ruleReview, note string) *operatorChain {
+	next := &operatorChain{Version: 1, UnitVersion: v.Version, Package: raw, Review: review, ChangeNote: note,
+		By: rq.account.user, ByAccount: rq.account.subject, ByName: rq.account.displayName, At: time.Now().UTC()}
+	if latest := o.latestChain(); latest != nil {
+		next.Version = latest.Version + 1
+	}
+	if review == nil {
+		next.ConfigDigest = v.ChainDigest
+	}
+	if o.Chains == nil {
+		o.Chains = map[int]*operatorChain{}
+	}
+	o.Chains[next.Version] = next
+	return next
+}
+
+// publishPreviewChain 把当前操作人最近一次编排发布为单元版本 v 的链路。预览不可用时返回原因；
+// 步骤与适用的最新链路相同时不产生新版本。
+func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note string) (*operatorChain, string, error) {
+	state, steps, err := s.previewReleaseState(rq, &object{Code: o.Code, Config: v.Config})
+	if err != nil {
+		return nil, "", err
+	}
+	if !state.Ready {
+		return nil, state.Reason, nil
+	}
+	if existing := o.chainFor(v); existing != nil && sameChainSteps(existing.Package, steps) {
+		return nil, "", nil
+	}
+	raw, err := json.Marshal(executionPackage{Chain: steps})
+	if err != nil {
+		return nil, "", err
+	}
+	if err := saveVersionConclusion(rq, o.Code, v.Version, *state.GeneratedAt); err != nil {
+		return nil, "", err
+	}
+	return o.addChain(rq, v, raw, nil, note), "", nil
+}
+
+// chainView 是链路版本的公开信息，不含取数路径与加工参数。
+func (c *operatorChain) chainView() body {
+	out := body{"version": c.Version, "unitVersion": c.UnitVersion, "changeNote": c.ChangeNote, "publishedAt": c.At, "publishedBy": c.By}
+	if c.ByName != "" {
+		out["publishedByName"] = c.ByName
+	}
+	var p executionPackage
+	if json.Unmarshal(c.Package, &p) == nil && p.Chain != nil {
+		out["steps"] = len(p.Chain.Calls)
+	}
+	return out
+}
+
+// operatorChains 处理分析单元的链路版本：GET 返回版本列表、当前状态以及能否发布；POST 把最近一次编排单独发布为新版本。
+func (s *Server) operatorChains(rq *request, o *object) (any, int, error) {
+	if rq.r.Method == http.MethodGet {
+		items := []body{}
+		for _, n := range o.chainNumbers() {
+			items = append(items, o.Chains[n].chainView())
+		}
+		out := body{"items": items, "chain": o.chainStateView()}
+		if o.CurrentVersion != nil && rq.objectAccess(o) == "edit" {
+			v := o.Versions[*o.CurrentVersion]
+			state, steps, err := s.previewReleaseState(rq, &object{Code: o.Code, Config: v.Config})
+			if err != nil {
+				return nil, 0, err
+			}
+			if state.Ready {
+				if existing := o.chainFor(v); existing != nil && sameChainSteps(existing.Package, steps) {
+					state.Ready, state.Reason = false, "最近一次编排与当前链路版本相同。"
+				}
+			}
+			out["publishable"] = state
+		}
+		return out, 200, nil
+	}
+	if rq.r.Method != http.MethodPost {
+		return nil, 0, missing()
+	}
+	if !rq.canManageObject("scenes", o) || !s.editableConfig(rq, "scenes", o.Config) {
+		return nil, 0, denied()
+	}
+	var input struct {
+		ExpectedChain int    `json:"expectedChainVersion"`
+		ChangeNote    string `json:"changeNote"`
+	}
+	if err := rq.decode(&input); err != nil {
+		return nil, 0, err
+	}
+	if o.CurrentVersion == nil {
+		return nil, 0, issue(409, "UNIT_NOT_PUBLISHED", "请先发布分析单元，再发布算子链路", "")
+	}
+	latest := 0
+	if chain := o.latestChain(); chain != nil {
+		latest = chain.Version
+	}
+	if input.ExpectedChain != latest {
+		return nil, 0, issue(409, "VERSION_CONFLICT", "算子链路已有新版本，请刷新后重试", "/expectedChainVersion")
+	}
+	chain, reason, err := s.publishPreviewChain(rq, o, o.Versions[*o.CurrentVersion], input.ChangeNote)
+	if err != nil {
+		return nil, 0, err
+	}
+	if reason != "" {
+		return nil, 0, issue(422, "PREVIEW_REQUIRED", reason, "")
+	}
+	if chain == nil {
+		return nil, 0, issue(409, "CHAIN_UNCHANGED", "最近一次编排与当前链路版本相同，无需发布", "")
+	}
+	rq.tenant.ReleaseRevision++
+	rq.audit("scene.chain.publish", o.Code)
+	return chain.chainView(), 200, nil
+}
+
+// migrateOperatorChains 把旧单元版本中封存的计算包转为独立的链路版本，并让主题草稿改为跟随最新版本。
+// 原版本中的计算包保留，已上线的旧 Release 继续按它执行。每个租户只处理一次。
+func migrateOperatorChains(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx, `SELECT state FROM rulehub_tenants WHERE NOT (state ? 'chainPolicy') FOR UPDATE`)
+	if err != nil {
+		return err
+	}
+	tenants, err := pgx.CollectRows(rows, pgx.RowTo[tenantState])
+	if err != nil {
+		return err
+	}
+	for i := range tenants {
+		tenants[i].splitOperatorChains()
+		if err := (store{}).save(ctx, tx, &tenants[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitOperatorChains 是 migrateOperatorChains 对一个租户的处理。
+func (t *tenantState) splitOperatorChains() {
+	for _, o := range t.Resources["scenes"] {
+		numbers := make([]int, 0, len(o.Versions))
+		for n := range o.Versions {
+			numbers = append(numbers, n)
+		}
+		slices.Sort(numbers)
+		for _, n := range numbers {
+			v := o.Versions[n]
+			if sceneHasRules(v.Config) {
+				v.ChainDigest = chainDigest(v.Config)
+			}
+			if !hasRulePackage(v) {
+				continue
+			}
+			next := &operatorChain{Version: len(o.Chains) + 1, UnitVersion: n, Package: v.RulePackage, Review: v.RuleReview,
+				ChangeNote: v.ChangeNote, By: v.By, ByAccount: v.ByAccount, ByName: v.ByName, At: v.At}
+			var p executionPackage
+			if json.Unmarshal(v.RulePackage, &p) == nil && p.Chain != nil {
+				next.ConfigDigest, next.Review = v.ChainDigest, nil
+			}
+			if o.Chains == nil {
+				o.Chains = map[int]*operatorChain{}
+			}
+			o.Chains[next.Version] = next
+		}
+	}
+	for _, o := range t.Resources["topics"] {
+		if raw, err := followLatestUnits(o.Config); err == nil {
+			o.Config = raw
+		}
+	}
+	t.ChainPolicy = 1
+}
+
+// followLatestUnits 让主题配置中的每个单元跟随最新版本；没有变化时原样返回。
+func followLatestUnits(raw json.RawMessage) (json.RawMessage, error) {
+	topic, err := configDecode[topicConfig](raw)
+	if err != nil || !topic.followLatest() {
+		return raw, err
+	}
+	return json.Marshal(topic)
+}
+
+// followLatest 把全部章节改为跟随最新版本，返回是否有变化。
+func (topic *topicConfig) followLatest() bool {
+	changed := false
+	topic.Sections = slices.Clone(topic.Sections)
+	for i := range topic.Sections {
+		unit := &topic.Sections[i]
+		if !unit.FollowCurrent || unit.Version != 0 {
+			unit.FollowCurrent, unit.Version = true, 0
+			changed = true
+		}
+	}
+	return changed
+}

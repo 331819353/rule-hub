@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
+import { editRuleDraft, ruleDraftTexts } from './ruleDrafts'
 
 const polished = {
   draftFingerprint: '',
@@ -92,7 +93,7 @@ test('重新打开草稿并多次预览时持续沿用已保存的润色', async
   })
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
-  const start = page.getByRole('button', { name: '开始预览', exact: true })
+  const start = page.getByRole('button', { name: '开始编排', exact: true })
   await start.click()
   await expect(page.getByText('本次分析没有符合规则的结论。')).toBeVisible()
   await page.reload()
@@ -123,7 +124,7 @@ test('预览拒绝过期润色时保留结果，明确重新润色才发送请�
     return route.fulfill({ json: { data: { fallback: { mode: 'original-drafts' } } } })
   })
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
-  const start = page.getByRole('button', { name: '开始预览', exact: true })
+  const start = page.getByRole('button', { name: '开始编排', exact: true })
   const refresh = page.getByRole('button', { name: '重新润色', exact: true })
   const summary = page.getByText(polished.summary, { exact: true })
   await start.click()
@@ -158,13 +159,12 @@ test('重新润色期间编辑草稿时，旧的候选结果不会覆盖编辑',
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '重新润色', exact: true }).click()
   await expect(page.getByRole('button', { name: '正在润色…', exact: true })).toBeVisible()
-  const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
   const edited = '当 amount 小于 2 时，标记为复核'
-  await instruction.fill(edited)
+  await editRuleDraft(page, 1, edited)
   const response = page.waitForResponse('**' + rules + '/rule-optimization')
   finishPolish()
   await (await response).finished()
-  await expect(instruction).toHaveValue(edited)
+  await expect(ruleDraftTexts(page).first()).toHaveText(edited)
   await expect(page.getByText('旧规则的结果', { exact: true })).toHaveCount(0)
 })
 
@@ -190,18 +190,11 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
   await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
   await expect(step.getByText('绑定 库存样本')).toBeVisible()
   expect(order).toEqual(['polish'])
-  await page.getByRole('button', { name: '开始预览', exact: true }).click()
+  await page.getByRole('button', { name: '开始编排', exact: true }).click()
   await expect(page.getByText('本次分析没有符合规则的结论。')).toBeVisible()
-  await expect(page.locator('.rule-flow-preview').getByRole('button', { name: '数据', exact: true })).toHaveCount(0)
   await expect(page.getByRole('region', { name: '规则预览结论' }).getByRole('table')).toHaveCount(0)
-  await page.getByText('各数据集的加工规则与结论样式', { exact: true }).click()
-  const scopedRules = page.locator('details').filter({ has: page.getByText('各数据集的加工规则与结论样式', { exact: true }) })
-  const inventory = scopedRules.locator('section').filter({ has: page.getByRole('heading', { name: '库存样本', exact: true }) })
-  const backup = scopedRules.locator('section').filter({ has: page.getByRole('heading', { name: '库存备份', exact: true }) })
-  await expect(inventory).toContainText('逻辑规则')
-  await expect(inventory).toContainText(optimization.logicCards[0].instruction)
-  await expect(backup).toContainText('样式规则')
-  await expect(backup).toContainText(optimization.styleCards[0].instruction)
+  // 没有加工记录时不能查看算子链路。
+  await expect(page.getByRole('button', { name: '算子链路', exact: true })).toBeDisabled()
   expect(order).toEqual(['polish', 'conclusion'])
 })
 
@@ -216,15 +209,13 @@ test('编辑和保存草稿后，只有点击生成才润色新修订', async ({
   })
 
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
-  const instruction = page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true })
   const generate = page.getByRole('button', { name: '生成润色', exact: true })
   await expect(generate).toBeEnabled()
   expect(requests).toEqual([])
 
-  await instruction.fill('当 amount 小于 4 时，标记为 复核')
+  await editRuleDraft(page, 1, '当 amount 小于 4 时，标记为 复核')
   await expect(generate).toBeDisabled()
-  await page.getByRole('button', { name: '保存', exact: true }).click()
-  await expect(page.getByText('已保存。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   await expect(generate).toBeEnabled()
   expect(requests).toEqual([])
 
@@ -284,15 +275,13 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   const note = '请复核库存统计口径。'
   await send('complete', { ...polished, validationNotes: [note], draftFingerprint: storedPolish.draftFingerprint })
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
-  await page.getByText('校验意见（1）', { exact: true }).click()
+  await page.locator('summary', { hasText: '校验意见' }).filter({ hasText: '1' }).click()
   await expect(page.getByText(note, { exact: true })).toBeVisible()
   await expect(page.getByText('已润色', { exact: true })).toBeVisible()
   await expect(page.getByText('待确认的冲突', { exact: true })).toHaveCount(0)
-  await page.getByText('查看本次润色进度', { exact: true }).click()
-  await expect(entries).toHaveCount(4)
-  await expect(arc).toHaveCount(0)
-  await page.getByRole('textbox', { name: '逻辑规则草稿 1', exact: true }).fill('当 amount 小于 5 时，标记为复核')
-  await page.getByRole('button', { name: '保存', exact: true }).click()
+  // 处理日志只在润色进行中显示，规则产出后收起。
+  await expect(progress).toHaveCount(0)
+  await editRuleDraft(page, 1, '当 amount 小于 5 时，标记为复核')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
   await expect(progress.getByRole('status')).toHaveText('等待润色服务响应…')
   await expect(progress.getByRole('listitem')).toHaveCount(0)
@@ -339,7 +328,7 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
   }, base + rules)
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
-  const start = page.getByRole('button', { name: '开始预览', exact: true })
+  const start = page.getByRole('button', { name: '开始编排', exact: true })
   await expect(start).toHaveAttribute('aria-expanded', 'false')
   expect(await page.evaluate(() => window.rulePreviewRequests)).toEqual([])
 
@@ -353,17 +342,27 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
   await expect(progress.getByRole('listitem')).toHaveCount(1)
   await send('data', { stage: 'planning', message: '正在生成综合结论。' })
   await expect(progress.getByRole('listitem')).toHaveText(['加工请求已发起。', '正在生成综合结论。'])
-  await send('complete', { unitConclusion: { title: '库存结论', sections: [{ heading: '发现', layout: 'paragraphs', items: ['库存需要复核。'] }] } })
+  await send('complete', { unitConclusion: { title: '库存结论', sections: [{ heading: '发现', layout: 'paragraphs', items: ['库存需要复核。'] }],
+    processedDatasets: [{ id: 'p1', name: '低库存', input: 'd1', source: 'd1', sourceName: '库存样本', rowCount: 2, columns: [], rows: [],
+      steps: [{ index: 1, op: 'filter', ruleRef: 'L1', inputRows: 5, outputRows: 2, detail: { match: 'all', conditions: [{ field: 'amount', op: 'lt', value: '7' }] } }] }] } })
   await expect(page.getByText('库存需要复核。')).toBeVisible()
-  await page.getByText('查看本次预览进度', { exact: true }).click()
-  await expect(progress.getByRole('listitem').last()).toHaveText('正在生成综合结论。')
-
-  await page.getByRole('button', { name: '收起预览', exact: true }).click()
-  await expect(page.getByText('库存需要复核。')).toHaveCount(0)
-  expect(await requests()).toHaveLength(1)
-  await start.click()
-  await expect.poll(requests).toHaveLength(2)
-  await page.getByRole('button', { name: '收起预览', exact: true }).click()
-  await expect.poll(() => page.evaluate(() => window.abortedRulePreviews)).toBe(1)
+  // 「数据」页展示加工后的数据；「算子链路」按数据集展示从数据源到输出的流程图。
+  const content = page.getByRole('group', { name: '预览内容' })
+  await content.getByRole('button', { name: '数据', exact: true }).click()
+  await page.getByRole('button', { name: '算子链路', exact: true }).click()
+  const chains = page.getByRole('dialog', { name: '算子链路', exact: true })
+  await expect(chains.getByRole('heading', { name: '库存样本', exact: true })).toBeVisible()
+  await expect(chains.locator('.chain-node')).toHaveText([/库存样本/, /筛选数据.*amount 小于 7.*5 → 2 行/, /低库存.*2 行/])
+  await chains.getByRole('button', { name: '关闭窗口', exact: true }).click()
+  await expect(page.getByRole('region', { name: '加工后数据' })).toContainText('共 2 行')
+  await content.getByRole('button', { name: '结论', exact: true }).click()
+  // 结论出现后不再显示执行日志。
   await expect(progress).toHaveCount(0)
+
+  // 关闭与恢复共用面板不会重新请求，也不丢失结论。
+  await page.getByRole('button', { name: '关闭预览', exact: true }).click()
+  await expect(page.getByText('库存需要复核。')).toBeHidden()
+  await page.getByRole('button', { name: '恢复效果预览', exact: true }).click()
+  await expect(page.getByText('库存需要复核。')).toBeVisible()
+  expect(await requests()).toHaveLength(1)
 })

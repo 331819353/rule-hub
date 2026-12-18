@@ -166,7 +166,7 @@ func (h *arbitrationMCPHandler) getContext() mcpToolResult {
 		"parameters":     t.Params,
 		"tables":         recomputeTables(h.db, t.Inputs),
 		"cases":          t.Cases,
-		"notice": "你是仲裁方：结论方（写结论的 Agent）与重算方（独立用 SQL 重算的 Agent）对 cases 中的数字有分歧。请依据 logicRules、designMarkdown 与 parameters 判断哪一方的口径符合规则，必要时用 run_sql 在原始数据上核对，" +
+		"notice": "你是仲裁方：结论方（写结论的 Agent）与重算方（独立用 SQL 重算的 Agent）对 cases 中的数字有分歧。口径只由 logicRules 与 parameters 定义，designMarkdown 只是结论的写作设计，仅用来理解原句想表达什么。请判断哪一方的口径符合规则，必要时用 run_sql 在原始数据上核对，" +
 			"然后用 submit_verdicts 为每个编号裁定。只认规则与数据，不因任何一方的措辞或自信程度偏向它。",
 	}
 	if len(t.Missing) > 0 {

@@ -247,6 +247,8 @@ function filterConditionComplete(condition: unknown): boolean {
 
 export function SceneDataPreview({ path, csrf, active, config, draftRevision, dirty, formInvalid, versions, tables, assets, settings, setSettings }: PreviewProps) {
   const { values, datasetId, limit } = settings
+  const datasetTitleId = useId()
+  const parameterTitleId = useId()
   const [version, setVersion] = useState('')
   const [refresh, setRefresh] = useState(0)
   const immediate = useRef(false)
@@ -375,19 +377,42 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
 
   return <div className="scene-data-preview">
     <form className="fields" aria-label="数据预览查询" onSubmit={event => { event.preventDefault(); queryNow() }}>
-      <ParameterInputs declarations={declarations} values={previewValues} setValues={next => setSettings({ ...settings, values: next })}>
-        <Select label="配置来源" value={version} onChange={event => setVersion(event.target.value)}>
-          <option value="">当前表单</option>
-          {versions?.filter(item => item.status !== 'retired' && item.config).map(item => <option key={item.version} value={item.version}>发布版本 v{item.version}</option>)}
-        </Select>
-        {datasets.length > 0 && <Select label="预览数据集" value={dataset?.datasetId ?? ''}
-          onChange={event => setSettings({ ...settings, datasetId: event.target.value })}>
-          {datasets.map(item => <option key={item.datasetId} value={item.datasetId} disabled={!item.tableId}>{datasetNames.get(item.datasetId)}</option>)}
-        </Select>}
-        <TextInput label="样本上限" type="number" min={1} max={100} aria-invalid={!validLimit || undefined}
-          value={Number.isNaN(limit) ? '' : limit} hint={!validLimit ? '请输入 1–100 的整数。' : undefined}
-          onChange={event => setSettings({ ...settings, limit: event.target.valueAsNumber })} />
-      </ParameterInputs>
+      {/* 先选看哪个数据集，再填它的参数，两部分各成一组。 */}
+      <section className="preview-parameters" aria-labelledby={datasetTitleId}>
+        <h3 id={datasetTitleId}>数据集配置</h3>
+        <div className="parameter-grid">
+          <Select label="配置来源" value={version} onChange={event => setVersion(event.target.value)}>
+            <option value="">当前表单</option>
+            {versions?.filter(item => item.status !== 'retired' && item.config).map(item => <option key={item.version} value={item.version}>发布版本 v{item.version}</option>)}
+          </Select>
+          {datasets.length > 0 && <Select label="预览数据集" value={dataset?.datasetId ?? ''}
+            onChange={event => setSettings({ ...settings, datasetId: event.target.value })}>
+            {datasets.map(item => <option key={item.datasetId} value={item.datasetId} disabled={!item.tableId}>{datasetNames.get(item.datasetId)}</option>)}
+          </Select>}
+          <TextInput label="样本上限" type="number" min={1} max={100} aria-invalid={!validLimit || undefined}
+            value={Number.isNaN(limit) ? '' : limit} hint={!validLimit ? '请输入 1–100 的整数。' : undefined}
+            onChange={event => setSettings({ ...settings, limit: event.target.valueAsNumber })} />
+        </div>
+      </section>
+      <section className="preview-parameters" aria-labelledby={parameterTitleId}>
+        <div className="preview-parameters-head"><h3 id={parameterTitleId}>参数配置</h3>
+          <div className="actions">
+            {declarations.length > 0 && <Button className="compact-button" disabled={!hasValues} onClick={() => {
+              const cleared = { ...values }
+              for (const parameter of declarations) cleared[textValue(parameter.name)] = ''
+              setSettings({ ...settings, values: cleared })
+            }}><Eraser size={16} aria-hidden="true" />清空参数</Button>}
+            {hasDefaults && <Button className="compact-button" onClick={() => {
+              const defaults = { ...values }
+              for (const parameter of declarations) delete defaults[textValue(parameter.name)]
+              setSettings({ ...settings, values: defaults })
+            }}>恢复默认值</Button>}
+          </div>
+        </div>
+        {declarations.length > 0
+          ? <ParameterInputs declarations={declarations} values={previewValues} setValues={next => setSettings({ ...settings, values: next })} />
+          : !assetsUnavailable && <p className="muted">此数据集没有需要填写的参数。</p>}
+      </section>
       {assetsUnavailable && (assets.loading ? <Loading label="正在读取预览参数" /> : assets.error
         ? <ErrorNotice error={assets.error} retry={assets.reload} /> : <Guidance tone="warning">部分统一参数不可用。</Guidance>)}
       {incompatibleLegacy && <Guidance tone="warning">统一参数 {textValue(incompatibleLegacy.name)} 与此数据集的同名原参数类型或形态冲突。</Guidance>}
@@ -395,16 +420,6 @@ export function SceneDataPreview({ path, csrf, active, config, draftRevision, di
       {params.error && <Guidance tone="warning">{params.error}</Guidance>}
       <div className="actions scene-preview-actions">
         <Button primary busy={running} type="submit" disabled={!ready} tooltip={!ready ? waitingText : undefined}><Search size={16} aria-hidden="true" />查询预览</Button>
-        {declarations.length > 0 && <Button disabled={!hasValues} onClick={() => {
-          const cleared = { ...values }
-          for (const parameter of declarations) cleared[textValue(parameter.name)] = ''
-          setSettings({ ...settings, values: cleared })
-        }}><Eraser size={16} aria-hidden="true" />清空参数</Button>}
-        {hasDefaults && <Button onClick={() => {
-          const defaults = { ...values }
-          for (const parameter of declarations) delete defaults[textValue(parameter.name)]
-          setSettings({ ...settings, values: defaults })
-        }}>恢复默认值</Button>}
       </div>
     </form>
     {running && <Loading shape={!shown ? 'table' : undefined} label="正在刷新预览" />}

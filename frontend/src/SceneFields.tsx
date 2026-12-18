@@ -1,4 +1,4 @@
-import { Database, ChevronDown, ChevronRight, GripVertical } from 'lucide-react'
+import { Database } from 'lucide-react'
 import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type Source, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
@@ -8,7 +8,7 @@ import { ConditionEditor } from './RuleEditor'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
-import { DialogHeading, AddButton, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, OrderButtons, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
+import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
 
@@ -32,7 +32,13 @@ export function SceneAnalysis({ config, change, readOnly }: SceneEditProps) {
   ].filter(Boolean).join('\n\n')).join('\n\n') : textValue(config.analysisMarkdown)
   return <DesignMarkdown value={markdown} readOnly={readOnly} renderPreview={previewSceneMarkdown}
     hint={legacy ? '原有分析说明已转换为可编辑的 Markdown。'
-      : '留空时按后台默认思路做经营情况分析（经营概况、结构与分布、趋势与变化、异常与风险、结论与建议）；填写后作为指导 Agent 分析的思路，结论由 Agent 依据数据撰写。需要固定结论板块标题时，请使用二级标题明确声明，例如：## 展示标题：经营概况 或 ## 输出标题：异常与风险。'}
+      : ['· 设计思路类似给 AI 的提示词：写明需要哪些指标、按什么思路展开、写哪些内容、怎样排版。',
+        '· 这里点名的指标会在润色时整理为「指标需求」，与规则一起生成算子链路；没有规则时也可以只按这些指标生成。',
+        '· 指标怎样算请写在「规则配置」中：筛选范围、特殊口径和排序以规则为准；口径不明确的指标不会计算，会提示补充规则。',
+        '· 发布到分析主题后同样生效：AI 只用算子链算好的结果撰写，数字核对未通过时改为展示指标表；留空则直接展示指标表。',
+        '· 留空时，效果预览按默认思路撰写：经营概况、结构与分布、趋势与变化、异常与风险、结论与建议。',
+        '· 写明要哪些内容或格式时，只输出这些，不会增加其他章节；只写方向时由 AI 组织章节。',
+        '· 固定章节标题：在「## 展示标题」下逐行列出，例如「- 经营概况」「- 异常与风险」，结论只包含这些章节并保持顺序。'].join('\n')}
     onChange={analysisMarkdown => change({ ...config, analysisMarkdown })} />
 }
 
@@ -486,13 +492,18 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         const name = '数据集 ' + (index + 1)
         const alias = datasetAlias(dataset)
         const patch = (fields: Partial<SceneDataset>) => update(datasets.map((item, position) => position === index ? { ...item, ...fields } : item))
+        // 别名常由原数据集名称带入。改选数据集时，别名若只是某个数据集的原名称就一并清除，避免仍显示成旧数据集；自定义的别名保留。
+        const patchTarget = (fields: Partial<SceneDataset>) => patch('tableId' in fields && fields.tableId !== dataset.tableId &&
+          tables.some(item => item.name === alias) ? { ...fields, name: undefined } : fields)
+        const misleading = !!table && !!alias && alias !== table.name && tables.some(item => item.tableId !== table.tableId && item.name === alias)
         return <section className="editor-item" data-wide={Boolean(dataset.filter) || undefined} key={dataset.datasetId}>
           <div className="inline-heading"><h3>{name}{alias && <small className="subline">{alias}</small>}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
           <TextInput label={name + '的别名'} value={dataset.name ?? ''} maxLength={maxDatasetAliasLength} placeholder={table?.name || '例如：工单明细'} readOnly={readOnly}
             hint={'留空时使用数据集原名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
             onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
+          {misleading && <Guidance tone="warning">别名与另一个数据集「{alias}」同名，实际引用的是「{table.name}」。{!readOnly && <> <Button className="compact-button" onClick={() => patch({ name: undefined })}>改用原名称</Button></>}</Guidance>}
           <DatasetSourceTargetFields key={dataset.sourceId} dataset={dataset} sourceOptions={sourceOptions}
-            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patch} />
+            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patchTarget} />
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
             change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
@@ -588,6 +599,11 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
   </div>
 }
 
+/**
+ * 逻辑或样式规则草稿的列表：每条规则一行，依次显示作用的数据集、规则内容（单行截断）与删除图标。
+ * 点击一行打开对话框查看全文并修改（启用、数据集、优先级、复制）；新建规则同样在对话框中填写，
+ * 确认后才加入列表。列表越靠前优先级越高，可拖动行调整。
+ */
 export function SceneAgentRules({ config, change, readOnly, style, savedConfig, draft, tables, openDataScope }: SceneEditProps & {
   style: boolean
   savedConfig?: JsonObject
@@ -602,8 +618,9 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const rules = rulesInPriorityOrder(arrayValue<JsonObject>(config[key]))
   const datasetNames = sceneDatasetNames(sceneDatasets(config), tables)
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set())
   const [dropTarget, setDropTarget] = useState<number | null>(null)
+  // 正在编辑的规则：index 为 -1 表示新建。对话框改动只作用于这份副本，确认后才写回列表。
+  const [editing, setEditing] = useState<{ index: number; rule: JsonObject; priority: number }>()
   const dragging = useRef<number | null>(null)
   // Keep the stored polish on the form so reverting a rule edit restores it.
   // The flow hides it while the rules differ and drops it when those edits are saved.
@@ -614,31 +631,40 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
     sorted.splice(to, 0, ...sorted.splice(from, 1))
     update(sorted)
   }
-  const allCollapsed = rules.length > 0 && rules.every(r => collapsedIds.has(textValue(r.ruleId)))
+  const newRule = (): JsonObject => ({ ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12), name, type: 'other', enabled: true, instruction: '' })
+  /** 确认对话框：新建时追加到指定优先级，修改时替换原规则并按所选优先级移动。 */
+  const applyEditing = () => {
+    if (!editing) return
+    const next = editing.index < 0 ? [...rules, editing.rule] : rules.map((item, position) => position === editing.index ? editing.rule : item)
+    const from = editing.index < 0 ? next.length - 1 : editing.index
+    const to = Math.min(editing.priority, next.length - 1)
+    next.splice(to, 0, ...next.splice(from, 1))
+    update(next)
+    setEditing(undefined)
+  }
   return <section className="fields rule-draft-panel" aria-labelledby={titleId}>
     <div className="inline-heading rule-draft-heading">
-      <h3 id={titleId}>{label}<HelpTip label={label + '说明'} text="列表越靠前，优先级越高（支持拖拽、选择目标序号或折叠卡片）。" /></h3>
-      <div className="actions">
-        {rules.length > 2 && <Button onClick={() => {
-          if (allCollapsed) setCollapsedIds(new Set())
-          else setCollapsedIds(new Set(rules.map(r => textValue(r.ruleId)).filter(Boolean)))
-        }}>{allCollapsed ? '展开全部' : '折叠全部'}</Button>}
-        {!readOnly && <AddButton onClick={() => update([...rules, {
-          ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12),
-          name, type: 'other', enabled: true, instruction: '',
-        }])}>添加{label}</AddButton>}
-      </div>
+      <h3 id={titleId}>{label}<HelpTip label={label + '说明'} text="列表越靠前，优先级越高；点击一行查看全文并修改，拖动行可调整优先级。" /></h3>
+      {!readOnly && <div className="actions">
+        <AddButton onClick={() => setEditing({ index: -1, rule: newRule(), priority: rules.length })}>添加{label}</AddButton>
+      </div>}
     </div>
-    <div className="fields">
-      {!rules.length && <Empty>还没有{label}。</Empty>}
+    {!rules.length ? <Empty>还没有{label}。</Empty> : <ol className="rule-draft-rows" aria-label={label + '列表'}>
       {rules.map((rule, index) => {
         const rid = textValue(rule.ruleId) || String(index)
-        const collapsed = collapsedIds.has(rid)
         const rowLabel = label + ' ' + (index + 1)
         const instruction = textValue(rule.instruction)
-        const previewLine = defaultRuleName(instruction, '（尚未填写内容）')
-        const editRule = (next: JsonObject) => update(rules.map((item, position) => position === index ? next : item))
-        return <section className="editor-item" key={rid} data-drop-target={dropTarget === index && dragging.current !== index || undefined}
+        const scope = describeDatasetScope(rule as RuleDatasetScope, datasetNames)
+        const missing = [...boundDatasetIds(rule as RuleDatasetScope), ...arrayValue<string>(rule.excludedDatasetIds)].some(id => !datasetNames.has(id))
+        return <li key={rid} className="rule-draft-row" data-disabled={rule.enabled !== true || undefined}
+          data-drop-target={dropTarget === index && dragging.current !== index || undefined}
+          draggable={!readOnly && rules.length > 1}
+          onDragStart={event => {
+            dragging.current = index
+            event.dataTransfer.effectAllowed = 'move'
+            event.dataTransfer.setData('text/plain', rowLabel)
+          }}
+          onDragEnd={() => { dragging.current = null; setDropTarget(null) }}
           onDragOver={event => {
             if (dragging.current === null || readOnly) return
             event.preventDefault()
@@ -656,45 +682,77 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
             dragging.current = null
             setDropTarget(null)
           }}>
-          {rules.length > 1 && <div className="inline-heading">
-            <div className="actions" data-control-size="small">
-              {!readOnly && <span className="drag-handle" draggable onDragStart={event => {
-                dragging.current = index
-                event.dataTransfer.effectAllowed = 'move'
-                event.dataTransfer.setData('text/plain', rowLabel)
-              }} onDragEnd={() => { dragging.current = null; setDropTarget(null) }} title="拖动调整规则优先级"><GripVertical size={15} aria-hidden="true" /></span>}
-              <Button className="compact-button" aria-expanded={!collapsed} aria-label={(collapsed ? '展开' : '折叠') + rowLabel}
-                onClick={() => setCollapsedIds(prev => {
-                  const next = new Set(prev)
-                  if (!next.delete(rid)) next.add(rid)
-                  return next
-                })}>
-                {collapsed ? <ChevronRight size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
-                {collapsed ? `${rowLabel}：${previewLine}` : '收起'}
-              </Button>
-            </div>
-            {!readOnly && <select aria-label={`${rowLabel}优先级序号`} value={index}
-              onChange={e => moveRule(index, Number(e.target.value))}>
-              {rules.map((_, pos) => <option key={pos} value={pos}>优先级 #{pos + 1}</option>)}
-            </select>}
-          </div>}
-          {!collapsed && <TextArea label={rowLabel} value={instruction} rows={3} required readOnly={readOnly} onChange={event => {
-            const value = event.target.value
-            const ruleName = !savedIDs.has(rule.ruleId) && (!rule.name || rule.name === defaultRuleName(instruction, name))
-              ? defaultRuleName(value, name) : rule.name
-            editRule({ ...rule, name: ruleName, instruction: value })
-          }} />}
-          <div className="control-row editor-rule-toolbar">
-            <label className="check"><input type="checkbox" checked={rule.enabled === true} disabled={readOnly}
-              onChange={e => editRule({ ...rule, enabled: e.target.checked })} />启用</label>
-            {!readOnly && <><OrderButtons name={rowLabel} index={index} length={rules.length} move={moveRule} /><Button onClick={() => update([...rules.slice(0, index + 1), { ...structuredClone(rule),
-              ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12), name: textValue(rule.name) + ' 副本' }, ...rules.slice(index + 1)])}>复制</Button></>}
-          </div>
-          <RuleDatasetPicker rule={rule} label={rowLabel} names={datasetNames} readOnly={readOnly}
-            openDataScope={openDataScope} change={editRule} actions={!readOnly &&
-              <RemoveButton name={'移除' + rowLabel} onClick={() => update(rules.filter((_, position) => position !== index))} />} />
-        </section>
+          <button type="button" className="rule-draft-open" aria-label={(readOnly ? '查看' : '编辑') + rowLabel}
+            title={instruction || undefined} onClick={() => setEditing({ index, rule: structuredClone(rule), priority: index })}>
+            <span className="rule-draft-scope" data-invalid={missing || undefined}>{missing ? '有数据集待修正' : scope}</span>
+            <span className="rule-draft-text">{instruction || '（尚未填写内容）'}</span>
+            {rule.enabled !== true && <Badge>已停用</Badge>}
+          </button>
+          {!readOnly && <RemoveButton name={'移除' + rowLabel} onClick={() => update(rules.filter((_, position) => position !== index))} />}
+        </li>
       })}
-    </div>
+    </ol>}
+    {editing && <RuleDraftDialog key={editing.index + ':' + textValue(editing.rule.ruleId)}
+      title={editing.index < 0 ? '添加' + label : label + ' ' + (editing.index + 1)}
+      fieldLabel={label + ' ' + (editing.index < 0 ? rules.length + 1 : editing.index + 1)}
+      isNew={editing.index < 0} readOnly={readOnly} rule={editing.rule} priority={editing.priority}
+      positions={editing.index < 0 ? rules.length + 1 : rules.length} names={datasetNames} openDataScope={openDataScope}
+      onChange={(rule, priority) => setEditing(current => current && {
+        ...current, priority,
+        // 页面不再单独编辑规则名称，名称始终取自规则内容（过长截断），避免旧名称与内容不一致。
+        rule: { ...rule, name: defaultRuleName(textValue(rule.instruction), name) },
+      })}
+      onCopy={editing.index < 0 ? undefined : () => {
+        const copy = { ...structuredClone(editing.rule), ruleId: newRule().ruleId }
+        update([...rules.slice(0, editing.index + 1), copy, ...rules.slice(editing.index + 1)])
+        setEditing(undefined)
+      }}
+      onApply={applyEditing} onClose={() => setEditing(undefined)} />}
   </section>
+}
+
+/** 规则草稿对话框：显示规则全文，支持修改内容、启用、作用的数据集和优先级；新建与修改共用。 */
+function RuleDraftDialog({ title, fieldLabel, isNew, readOnly, rule, priority, positions, names, openDataScope, onChange, onCopy, onApply, onClose }: {
+  title: string
+  fieldLabel: string
+  isNew: boolean
+  readOnly: boolean
+  rule: JsonObject
+  priority: number
+  positions: number
+  names: Map<string, string>
+  openDataScope?: () => void
+  onChange: (rule: JsonObject, priority: number) => void
+  onCopy?: () => void
+  onApply: () => void
+  onClose: () => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useEffect(() => {
+    const node = dialog.current
+    if (node && !node.open) node.showModal()
+  }, [])
+  const instruction = textValue(rule.instruction)
+  // React 会把内层「数据集」对话框的 close 事件沿组件树传上来，只处理本对话框自己的关闭。
+  return <dialog className="dialog rule-draft-dialog" ref={dialog} aria-labelledby={titleId}
+    onClose={event => { if (event.target === event.currentTarget) onClose() }}>
+    <DialogHeading id={titleId}>{title}</DialogHeading>
+    <TextArea label={fieldLabel} value={instruction} rows={8} required readOnly={readOnly} autoFocus={!readOnly}
+      onChange={event => onChange({ ...rule, instruction: event.target.value }, priority)} />
+    {!readOnly && <div className="control-row rule-draft-options">
+      <label className="check"><input type="checkbox" checked={rule.enabled === true}
+        onChange={event => onChange({ ...rule, enabled: event.target.checked }, priority)} />启用</label>
+      {positions > 1 && <select aria-label={fieldLabel + '优先级序号'} value={priority} onChange={event => onChange(rule, Number(event.target.value))}>
+        {Array.from({ length: positions }, (_, pos) => <option key={pos} value={pos}>优先级 #{pos + 1}</option>)}
+      </select>}
+    </div>}
+    <RuleDatasetPicker rule={rule} label={fieldLabel} names={names} readOnly={readOnly}
+      openDataScope={openDataScope && (() => { dialog.current?.close(); openDataScope() })} change={next => onChange(next, priority)} />
+    <div className="dialog-actions">
+      {onCopy && !readOnly && <Button onClick={onCopy}>复制为新规则</Button>}
+      <Button onClick={() => dialog.current?.close()}>{readOnly ? '关闭' : '取消'}</Button>
+      {!readOnly && <Button primary disabled={!instruction.trim()} onClick={() => { onApply(); dialog.current?.close() }}>{isNew ? '添加' : '确定'}</Button>}
+    </div>
+  </dialog>
 }

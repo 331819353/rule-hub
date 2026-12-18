@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { APIError, admin, adminPath, collect, formatTime, permitted, recordPath, resources, stripBase, textValue, withBase, type ResourceType, type Session, type Version } from './api'
 import { APIKeys } from './APIKeys'
 import type { PreviewSettings } from './Preview'
+import { ReleaseCenter } from './Releases'
 import { ResourceEditor, ResourceList, resourceHref, sceneTabAlias } from './Resources'
 import { Sources } from './Sources'
 import { ParameterAssets } from './ParameterAssets'
@@ -20,7 +21,7 @@ import './shell.css'
 import './centers.css'
 import './motion.css'
 import { usePageMotion } from './Motion'
-import { CenterNav, navModules, ServiceCatalog } from './Centers'
+import { CenterNav, navModules } from './Centers'
 import { DatasetCatalog } from './DatasetCatalog'
 import { Studio } from './Studio'
 import brandMark from '../favicon.svg'
@@ -41,7 +42,8 @@ function editorLocation(url: URL) {
   return path
 }
 
-type NavigateOptions = { replace?: boolean; force?: boolean }
+/** stay 用于只更换当前页地址（如新建对象自动保存后）：不滚动到页首，也不移动焦点。 */
+type NavigateOptions = { replace?: boolean; force?: boolean; stay?: boolean }
 type DiscardRequest = { proceed: () => void; cancel?: () => void }
 
 const managementModules = ['api-keys', 'versions', 'members', 'logs'].map(key => navModules.find(m => m.key === key)!)
@@ -86,6 +88,8 @@ function App() {
   const platformHome = currentKey === 'platform' || currentKey === 'callers'
   const managementPage = platformHome || managementModules.some(module => module.key === currentKey)
 
+  // 最近一次由自动保存创建的对象：沿用新建时编辑器的 key；count 让下一次新建使用全新的编辑器。
+  const [adopted, setAdopted] = useState({ path: '', key: '', count: 0 })
   const setDirty = useCallback((value: boolean) => { dirty.current = value }, [])
   const dismissMenu = useCallback(() => {
     setMenu(false)
@@ -151,6 +155,7 @@ function App() {
     setMenu(false)
     const nextPath = new URL(next, window.location.origin).pathname
     setPreviewHandoff(previous => previous?.path === nextPath ? previous : undefined)
+    if (options.stay) return
     if (nextPath !== previousPath || /\/(datasets|custom-operators|compositions)$/.test(nextPath)) {
       window.scrollTo(0, 0)
       window.requestAnimationFrame(() => document.getElementById('main-content')?.focus({ preventScroll: true }))
@@ -199,6 +204,9 @@ function App() {
       navigate('/' + entry, { replace: true, force: true })
     } else if (currentKey === 'result-tables') {
       navigate((pathScope ? recordPath(pathScope) : '') + '/sources', { replace: true, force: true })
+    } else if (currentKey === 'service-catalog') {
+      // 数据目录已并入 Release 管理，旧链接与书签转到新页面。
+      navigate('/service-versions', { replace: true, force: true })
     }
   }, [session, segments.length, currentKey, pathScope, navigate])
 
@@ -286,15 +294,12 @@ function App() {
     if (page && !canNavigate(page,capabilities)) return <Card><Empty kind="denied">当前账号没有此页面的访问权限。</Empty></Card>
     if (currentKey === 'datasets') return <DatasetCatalog {...center} key={href}/>
     if (page?.area === '算子中心' || page?.area === '数据加工') return <Studio {...center} page={currentKey} title={page.label} key={studioVisit} locateSavedFlow={locateSavedFlow}/>
-    if (currentKey === 'service-versions') return <VersionIndex services link={link} key={currentKey}/>
-    if (currentKey === 'service-catalog') return <ServiceCatalog {...center}/>
-    const contracts = <Tabs active={tab} label="参数与输出契约">{link('/parameter-assets','统一参数')}{link('/parameter-assets?tab=output','输出契约')}</Tabs>
-    if (currentKey === 'parameter-assets' && tab === 'output') return <ServiceCatalog {...center} output navigation={contracts}/>
+    if (currentKey === 'service-versions') return <ReleaseCenter {...center} key={currentKey}/>
     // 数据源管理与数据集目录各自独立，经侧栏进入，页内不再放互相跳转的标签页。
     if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} httpApiEnabled={session!.httpApiEnabled === true} haierIAMConfigured={session!.haierIAMConfigured === true}
       sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
-      canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} navigation={contracts} key={base} />
+      canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} key={base} />
     if (managementPage) {
       if (!management.some(module => module.key === managementKey)) return <Card><Empty kind="denied">当前账号没有此管理页面的访问权限。</Empty></Card>
       switch (managementKey) {
@@ -319,7 +324,12 @@ function App() {
       const code = currentKey === 'services' ? pageSegments[2] : detail
       const editorProps = { ...common, setDirty, initialPreview: previewHandoff?.path === route.pathname ? previewHandoff.settings : undefined,
         carryPreview: (path: string, settings: PreviewSettings) => setPreviewHandoff({ path, settings }) }
-      return code ? <ResourceEditor {...editorProps} type={type} routeCode={code} tab={tab} key={base + '/' + type + '/' + code} />
+      // 新建主题首次自动保存后地址换成正式编码，编辑器沿用原来的 key，不重新挂载，正在输入的内容与焦点都保留。
+      const editorPath = base + '/' + type + '/' + code
+      const draftKey = base + '/' + type + '/new/' + adopted.count
+      const editorKey = code === 'new' ? draftKey : adopted.path === editorPath ? adopted.key : editorPath
+      return code ? <ResourceEditor {...editorProps} type={type} routeCode={code} tab={tab} key={editorKey}
+        onCreated={created => setAdopted(current => ({ path: base + '/' + type + '/' + created, key: draftKey, count: current.count + 1 }))} />
         : <ResourceList {...common} type={type} key={base + '/' + type} />
     }
     return <Card><Empty action={link('/sources', '返回数据源')}>页面不存在。</Empty></Card>
@@ -421,12 +431,12 @@ function ReleasePublisher({ version }: { version: VersionRecord }) {
   </>
 }
 
-function VersionIndex({ link, services }: { services?: boolean; link: (href: string, label: string) => ReactNode }) {
+function VersionIndex({ link }: { link: (href: string, label: string) => ReactNode }) {
   const result = useLoad(signal => collect<VersionRecord>('/catalog/versions', signal), '/catalog/versions')
   const [search, setSearch] = useState('')
   const [kindFilter, setKindFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
-  const allValid = result.data?.filter(item => services ? item.objectType === 'topic' : item.objectType !== 'conclusionService')
+  const allValid = result.data?.filter(item => item.objectType !== 'conclusionService')
   const visible = allValid?.filter(item => {
     if (kindFilter !== 'all' && item.objectType !== kindFilter) return false
     if (statusFilter !== 'all' && item.status !== statusFilter) return false
@@ -438,10 +448,10 @@ function VersionIndex({ link, services }: { services?: boolean; link: (href: str
   })
   const filtered = Boolean(search.trim() || kindFilter !== 'all' || statusFilter !== 'all')
   return <>
-    <PageHead title={services ? "版本与发布" : "版本记录"} help={services ? "查看主题发布记录。打开主题可核对输出、比较历史并切换版本。" : "统一检索分析单元与分析主题的发布历史及当前生效状态。"} actions={services && link("/topics","管理与发布主题")} />
+    <PageHead title="版本记录" help="统一检索分析单元与分析主题的发布历史及当前生效状态。对外提供的版本见「数据服务 → Release 管理」。" />
     <Card icon={History} className="versions-index" title="发布历史" actions={<>
       <SearchInput label="筛选版本" value={search} placeholder="按名称、编码或变更说明筛选" onChange={event => setSearch(event.target.value)} />
-      {!services && <Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>
+      {<Select label="对象类型" value={kindFilter} onChange={event => setKindFilter(event.target.value)}>
         <option value="all">全部类型</option>
         <option value="scene">分析单元</option>
         <option value="topic">分析主题</option>
@@ -464,7 +474,7 @@ function VersionIndex({ link, services }: { services?: boolean; link: (href: str
           return <tr key={index}>
             <td>{type && item.code ? link(resourceHref(recordPath(item.scope), type, item.code), item.name || item.code) : textValue(item.code)}
               <small className="subline">{typeLabel}{item.code && item.name ? ` · ${item.code}` : ''}</small></td>
-            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}{type && item.code && <div className="actions">{link(resourceHref(recordPath(item.scope), type, item.code)+'?tab=versions','比较与切换')}{services&&link(recordPath(item.scope)+'/topics/'+encodeURIComponent(item.code)+'?tab=outputs','输出与发布')}</div>}</td>
+            <td className="numeric"><Badge>v{item.version}</Badge></td><td><Status status={item.status} /></td><td><ReleasePublisher version={item} /></td><td>{formatTime(item.publishedAt)}</td><td className="table-description">{item.changeNote || '—'}{type && item.code && <div className="actions">{link(resourceHref(recordPath(item.scope), type, item.code)+'?tab=versions','比较与切换')}</div>}</td>
           </tr>
         })}</tbody>
       </table></TableScroll> : <Empty>{filtered ? '没有符合筛选条件的版本。' : '还没有已发布版本。'}</Empty>)}

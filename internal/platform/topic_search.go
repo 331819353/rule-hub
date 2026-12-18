@@ -476,7 +476,7 @@ func (cfg serviceConfig) usesTopicParameters() bool {
 }
 
 func (cfg serviceConfig) serviceSearchTopic(t *tenantState, raw json.RawMessage) (topicConfig, error) {
-	topic, err := configDecode[topicConfig](raw)
+	topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(raw))
 	if err != nil {
 		return topic, err
 	}

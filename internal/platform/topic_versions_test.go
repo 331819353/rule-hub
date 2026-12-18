@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-func TestTopicPinsLatestUnitOnlyAtPublish(t *testing.T) {
+// TestTopicVersionsFollowLatestUnits 确认主题的内部版本不固定单元：草稿中指定过的版本也改为跟随最新版本，草稿本身不改动。
+func TestTopicVersionsFollowLatestUnits(t *testing.T) {
 	raw := json.RawMessage(`{"name":"工单看板","sections":[
 		{"sectionCode":"latest","title":"最新统计","sceneCode":"daily","sceneVersion":0},
 		{"sectionCode":"fixed","title":"历史统计","sceneCode":"daily","sceneVersion":1}
@@ -33,16 +34,17 @@ func TestTopicPinsLatestUnitOnlyAtPublish(t *testing.T) {
 	}
 
 	current = 3
-	draft, err := configDecode[topicConfig](topic.Config)
-	if err != nil || draft.Sections[0].Version != 0 {
-		t.Fatalf("draft must retain its latest choice: %s (%v)", topic.Config, err)
-	}
-	if err := draft.pinUnitVersions(tenant); err != nil || draft.Sections[0].Version != 3 || draft.Sections[1].Version != 1 {
-		t.Fatalf("draft did not resolve to the current and fixed versions: %+v (%v)", draft.Sections, err)
+	if string(topic.Config) != string(raw) {
+		t.Fatalf("publishing must not change the draft: %s", topic.Config)
 	}
 	published, err := configDecode[topicConfig](topic.Versions[1].Config)
-	if err != nil || published.Sections[0].Version != 2 || published.Sections[1].Version != 1 {
-		t.Fatalf("publication did not retain resolved versions: %s (%v)", topic.Versions[1].Config, err)
+	if err != nil || len(published.Sections) != 2 {
+		t.Fatal(published, err)
+	}
+	for _, unit := range published.Sections {
+		if live := unit.reference().snapshot(tenant); !unit.FollowCurrent || live == nil || live.Version != 3 {
+			t.Fatalf("a topic version must follow the latest unit: %+v %+v", unit, live)
+		}
 	}
 }
 
@@ -69,7 +71,7 @@ func TestTopicEffectPreviewResolvesPublishedSnapshot(t *testing.T) {
 		unit    int
 		problem string
 	}{
-		{name: "published", code: "operations", input: topicEffectInput{Version: &old}, design: "发布思路", unit: 1},
+		{name: "published", code: "operations", input: topicEffectInput{Version: &old}, design: "发布思路", unit: 2},
 		{name: "draft", code: "operations", input: topicEffectInput{DraftRevision: 7}, design: "草稿思路", unit: 2},
 		{name: "mixed", code: "operations", input: topicEffectInput{Version: &old, Config: draft}, problem: "INVALID_REQUEST"},
 		{name: "retired", code: "operations", input: topicEffectInput{Version: &retired}, problem: "RESOURCE_NOT_FOUND"},
@@ -85,45 +87,5 @@ func TestTopicEffectPreviewResolvesPublishedSnapshot(t *testing.T) {
 				t.Fatalf("resolved the wrong preview inputs: %+v (%v)", result, err)
 			}
 		})
-	}
-}
-
-// TestExplicitFollowPolicySurvivesPublication 验证发布主题时保留“跟随单元当前版本”的选择：
-// 跟随的章节随单元新版本变化，指定版本的章节保持不变，且发布不改动已保存的草稿。
-func TestExplicitFollowPolicySurvivesPublication(t *testing.T) {
-	unitCurrent := 1
-	first := json.RawMessage(`{"name":"营业统计","analysisMarkdown":"第一版设计"}`)
-	second := json.RawMessage(`{"name":"营业统计","analysisMarkdown":"第二版设计"}`)
-	unit := &object{Code: "sales", CurrentVersion: &unitCurrent, Config: second, DraftRevision: 8, Versions: map[int]*version{
-		1: {Version: 1, Config: first}, 2: {Version: 2, Config: second},
-	}}
-	draft := json.RawMessage(`{"name":"经营主题","sections":[
-		{"sectionCode":"live","title":"当前","sceneCode":"sales","sceneVersion":0,"followCurrent":true},
-		{"sectionCode":"fixed","title":"指定","sceneCode":"sales","sceneVersion":1}
-	]}`)
-	topic := &object{Code: "operations", Config: draft, DraftRevision: 5, Versions: map[int]*version{}, Publications: map[string]publication{}}
-	tenant := &tenantState{Members: map[string]string{"admin": "tenant_admin"}, Resources: map[string]map[string]*object{
-		"scenes": {unit.Code: unit}, "topics": {topic.Code: topic},
-	}}
-	req := httptest.NewRequest(http.MethodPost, "/topics/operations/publish", strings.NewReader(`{"draftRevision":5,"expectedCurrentVersion":null}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "explicit-follow")
-	rq := &request{r: req, w: httptest.NewRecorder(), tenant: tenant, account: session{user: "admin"}}
-	if _, _, err := (&Server{}).publish(rq, "topics", topic); err != nil {
-		t.Fatal(err)
-	}
-
-	unitCurrent = 2
-	published, err := configDecode[topicConfig](topic.Versions[1].Config)
-	if err != nil || !published.Sections[0].FollowCurrent {
-		t.Fatalf("publication lost the follow policy: %s (%v)", topic.Versions[1].Config, err)
-	}
-	live := published.Sections[0].reference().snapshot(tenant)
-	pinned := published.Sections[1].reference().snapshot(tenant)
-	if live == nil || live.Version != 2 || pinned == nil || pinned.Version != 1 {
-		t.Fatalf("unexpected effective snapshots: %+v / %+v", live, pinned)
-	}
-	if topic.DraftRevision != 5 || string(topic.Config) != string(draft) || unit.DraftRevision != 8 || string(unit.Config) != string(second) {
-		t.Fatal("automatic following must not change either saved draft")
 	}
 }

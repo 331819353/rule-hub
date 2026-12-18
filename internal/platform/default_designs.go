@@ -7,7 +7,7 @@ import "strings"
 // analysis that adapts to whatever fields the datasets actually carry. An
 // author's own design always replaces it.
 const defaultUnitDesign = `## 默认分析思路：经营情况分析
-本分析单元未填写设计思路，按以下思路分析数据：
+本分析单元未填写设计思路，按以下思路依据加工结果撰写结论：
 1. 经营概况：识别数据中的核心经营指标（如收入、销量、金额、成本、利润、数量），给出总量、平均水平和主要构成。
 2. 结构与分布：按数据中已有的维度（如地区、产品、渠道、组织、类别、状态）比较各部分的规模和占比，指出集中度高或占比异常的部分。
 3. 趋势与变化：数据包含日期或期间时，比较不同期间的变化方向和幅度；没有时间维度时跳过，不推测趋势。

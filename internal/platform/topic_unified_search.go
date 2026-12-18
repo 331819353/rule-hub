@@ -306,6 +306,16 @@ func (topic topicConfig) releaseConfig(t *tenantState, raw json.RawMessage) (jso
 	return json.Marshal(topic)
 }
 
+// publishedConfig 生成主题内部版本的配置：去掉上次解析结果后，按单元的最新版本重新解析检索参数。
+func (topic topicConfig) publishedConfig(t *tenantState) (json.RawMessage, error) {
+	topic.discardReleaseFields()
+	raw, err := json.Marshal(topic)
+	if err != nil {
+		return nil, err
+	}
+	return topic.releaseConfig(t, raw)
+}
+
 // validatePublishedUnifiedSearch checks the published contract against its unit
 // versions. Older releases omitted dataset inputs. Recover only those uses from
 // the release's dependencies while retaining its published declarations and text.

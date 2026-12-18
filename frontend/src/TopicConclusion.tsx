@@ -198,7 +198,9 @@ function isWideSection(section: TopicConclusionSection): boolean {
   return length > WIDE_TEXT_LENGTH
 }
 
-export function TopicConclusion({ report, label = '主题结论', datasetNames, sectionNames }: {
+export function TopicConclusion({ report, label = '主题结论', datasetNames, sectionNames, hideProcessed }: {
+  /** 加工结果已在别处单独展示时，不在结论下重复列出。 */
+  hideProcessed?: boolean
   report: TopicConclusionReport; label?: string; datasetNames?: Map<string, string>; sectionNames?: Map<string, string>
 }) {
   const styled = (text: string, path: string) => <ConclusionText text={text} parts={report.styledText?.[path]} />
@@ -228,7 +230,7 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
     {report.numberCheck && <NumberCheckSummary check={report.numberCheck} />}
     {report.recompute && <RecomputeSummary check={report.recompute} />}
     {report.verification && <VerificationSummary report={report.verification} />}
-    {!!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}
+    {!hideProcessed && !!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}
     {!!report.evidence?.length && <EvidenceRows items={report.evidence} datasetNames={mergedDatasets} sectionNames={sectionNames} />}
   </article>
 }

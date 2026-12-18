@@ -24,6 +24,8 @@ type executionPackage struct {
 	Seals                  []string
 	Verification           string
 	Changes                []string `json:"changes,omitempty"`
+	// Chain 是按效果预览发布的算子链路；设置后不使用上面的编制结果（见 preview_release.go）。
+	Chain *previewChain `json:"chain,omitempty"`
 }
 
 // compilationCandidate 将业务确认和验证结果绑定到同一操作人、修订和授权范围。B 路只用于发布前。
@@ -133,13 +135,14 @@ func (s *Server) modelDictionary(rq *request, cfg engine.Config, review *ruleRev
 }
 
 // designInput 为两个角色生成同一份授权清单。固定模板的专用验算题不改变。
+// 数据加工只由规则定义，因此不传入单元的设计思路：它只设计结论的排版、思路与内容。
 func (d chainDictionary) designInput(rq *request, cfg engine.Config, review *ruleReview) (string, error) {
 	// 固定模板已绑定字典。只传规则、逻辑数据集和选中的层级，避免把所有历史列误当成额外汇总要求。
 	if review.Pilot != "" {
 		raw, err := json.Marshal(body{"rules": review.Rules, "datasets": review.Datasets, "scope": map[string]string{"retail": "选定月份及单一大区下各家门店", "domestic": "选定月份及单一父级下的产业明细，不含父级汇总行", "overseas": "选定月份及单一海外父级下的产业明细，不含父级汇总行"}[review.Pilot]})
 		return string(raw), err
 	}
-	raw, err := json.Marshal(body{"rules": review.Rules, "datasets": review.Datasets, "fields": d.Fields, "apiMonthInputs": d.Months, "operators": d.Library, "description": cfg.RuleDescription, "parameters": d.Parameters, "apiInputs": d.APIInputs, "design": cfg.AnalysisMarkdown})
+	raw, err := json.Marshal(body{"rules": review.Rules, "datasets": review.Datasets, "fields": d.Fields, "apiMonthInputs": d.Months, "operators": d.Library, "description": cfg.RuleDescription, "parameters": d.Parameters, "apiInputs": d.APIInputs})
 	return string(raw), err
 }
 

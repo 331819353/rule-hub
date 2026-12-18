@@ -7,19 +7,23 @@ import (
 	"strings"
 )
 
-// 润色后规则的三种类别：计算规则定义指标、分组与公式；过滤规则决定哪些数据或对象参与；
-// 展示规则决定排序、强调、颜色、标签与文案。样式草稿只能润色为展示规则。
+// 润色后规则的四种类别。数据加工阶段：计算规则定义指标、分组与公式；过滤规则决定哪些数据或对象参与；
+// 展示规则决定加工结果的排序、取前几项、保留字段、单位与精度。结论输出阶段：样式渲染规则按条件
+// 给结论中的行或字段套用颜色、加粗与标签。样式草稿只能润色为展示规则或样式渲染规则。
 const (
 	CardCalculation = "calculation"
 	CardFilter      = "filter"
 	CardDisplay     = "display"
+	CardRender      = "render"
 )
 
 type RuleCard struct {
 	Title       string `json:"title"`
 	Instruction string `json:"instruction"`
-	// Category 是卡片的规则类别（calculation、filter、display）。旧版润色没有类别，按所在分组展示。
+	// Category 是卡片的规则类别（calculation、filter、display、render）。旧版润色没有类别，按所在分组展示。
 	Category string `json:"category,omitempty"`
+	// Renders 是样式渲染规则（仅 render 类别）的结构化条件与样式，结论输出时由平台确定性套用。
+	Renders []RenderRule `json:"renders,omitempty"`
 	RuleDatasetScope
 	SourceRuleIDs []string           `json:"sourceRuleIds"`
 	FieldBindings []RuleFieldBinding `json:"fieldBindings,omitempty"`
@@ -243,15 +247,21 @@ type RuleOptimization struct {
 	DraftFingerprint string      `json:"draftFingerprint,omitempty"`
 	// SourceLogicRules / SourceStyleRules 记录生成本次润色时的草稿。润色结果一经生成即持续生效，
 	// 之后修改草稿不会让它失效，直到再次润色；校验与执行都以这份来源草稿为准。
-	SourceLogicRules []AgentRule     `json:"sourceLogicRules,omitempty"`
-	SourceStyleRules []AgentRule     `json:"sourceStyleRules,omitempty"`
-	Summary          string          `json:"summary,omitempty"`
-	LogicCards       []RuleCard      `json:"logicCards"`
-	StyleCards       []RuleCard      `json:"styleCards"`
-	Changes          []string        `json:"changes"`
-	Conflicts        []RuleConflict  `json:"conflicts"`
-	FieldNotes       []RuleFieldNote `json:"fieldNotes,omitempty"`
-	ValidationNotes  []string        `json:"validationNotes,omitempty"`
+	SourceLogicRules []AgentRule `json:"sourceLogicRules,omitempty"`
+	SourceStyleRules []AgentRule `json:"sourceStyleRules,omitempty"`
+	Summary          string      `json:"summary,omitempty"`
+	// Suggestion 是用户对这份润色结果写下的修改建议。再次润色时，平台把已生成的规则、这份建议与
+	// 原始草稿一起交给润色技能，在已生成规则的基础上增强；新的润色结果不再携带建议（已被采纳）。
+	Suggestion      string          `json:"suggestion,omitempty"`
+	LogicCards      []RuleCard      `json:"logicCards"`
+	StyleCards      []RuleCard      `json:"styleCards"`
+	Changes         []string        `json:"changes"`
+	Conflicts       []RuleConflict  `json:"conflicts"`
+	FieldNotes      []RuleFieldNote `json:"fieldNotes,omitempty"`
+	ValidationNotes []string        `json:"validationNotes,omitempty"`
+	// Metrics 是从设计思路整理出的指标需求；SourceDesign 记录整理时的设计思路，之后修改会提示重新润色。
+	Metrics      []MetricDemand `json:"metrics,omitempty"`
+	SourceDesign string         `json:"sourceDesign,omitempty"`
 	// StatementContext lists values the analysing agent must work out from
 	// the data (e.g. the current industry's name from the code/parent-code
 	// hierarchy) and pass with its conclusion; statements use them as {ctx:名称}.
@@ -324,7 +334,11 @@ type AssertionQualification struct {
 // ValidateRuleOptimization accepts the original scope or an explicit narrowing
 // within the unit's datasets. Reading a saved candidate never rewrites its cards.
 func ValidateRuleOptimization(result RuleOptimization, logic, style []AgentRule, datasetIDs ...string) bool {
-	return checkRuleOptimization(result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
+	enabled := map[string]bool{}
+	for _, rule := range slices.Concat(logic, style) {
+		enabled[rule.RuleID] = rule.Enabled
+	}
+	return result.validMetrics(enabled, datasetIDs) && checkRuleOptimization(result, logic, style, func(card *RuleCard, source RuleDatasetScope) bool {
 		for _, b := range card.FieldBindings {
 			if len(datasetIDs) != 0 && !slices.Contains(datasetIDs, b.DatasetID) {
 				return false
@@ -375,12 +389,12 @@ func (scope RuleDatasetScope) isInferredSubset(source RuleDatasetScope, allowed 
 	})
 }
 
-// validCategory 检查卡片类别：可以省略（旧版润色），填写时须为三类之一，样式卡片只能是展示规则。
+// validCategory 检查卡片类别：可以省略（旧版润色），填写时须为四类之一，样式卡片只能是展示或渲染规则。
 func (card RuleCard) validCategory(style bool) bool {
 	switch card.Category {
 	case "":
 		return true
-	case CardDisplay:
+	case CardDisplay, CardRender:
 		return true
 	case CardCalculation, CardFilter:
 		return !style
@@ -451,7 +465,7 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 				}
 				covered[id] = true
 			}
-			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) || !card.validAssertions(kind == 1) {
+			if !checkScope(card, source) || !card.validFieldBindings(kind == 1) || !card.validAssertions(kind == 1) || !card.validRenders() {
 				return false
 			}
 		}

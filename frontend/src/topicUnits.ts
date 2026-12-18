@@ -30,7 +30,8 @@ export function newTopicSection(unit: PublishedResource, usedCodes?: Set<string>
     sectionCode,
     title: textValue(unit.config?.name).trim() || '未命名分析单元',
     sceneCode: unit.code,
-    sceneVersion: unit.version,
+    sceneVersion: 0,
+    followCurrent: true,
   }
 }
 
@@ -38,9 +39,15 @@ export function topicUnitName(section: JsonObject, index: number) {
   return textValue(section.title).trim() || textValue(section.sceneCode) || '单元 ' + (index + 1)
 }
 
+/**
+ * 章节实际使用的单元版本。主题跟随最新版本；最新版本还没有对应的算子链路时，
+ * 使用最新链路所依据的版本（由服务端在 chain.unitVersion 给出）。旧版本快照仍按指定版本回显。
+ */
 export function topicUnitVersion(versions: PublishedResource[], section: JsonObject) {
-  return topicUnitReleases(versions, section).find(version =>
-    section.followCurrent || section.sceneVersion === 0 ? version.status === 'current' : version.version === section.sceneVersion)
+  const releases = topicUnitReleases(versions, section)
+  if (!section.followCurrent && section.sceneVersion !== 0) return releases.find(version => version.version === section.sceneVersion)
+  const current = releases.find(version => version.status === 'current')
+  return releases.find(version => version.version === current?.chain?.unitVersion) ?? current
 }
 
 export function topicUnitReleases(versions: PublishedResource[], section: JsonObject) {

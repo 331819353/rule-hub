@@ -112,6 +112,10 @@ func (s *Server) releaseImpact(rq *request, kind string, o *object, target *vers
 	proposedRequest.tenant = &proposed
 	source := reference{kind, o.Code, target.Version}
 	for related, v := range liveReleaseReferences(rq.tenant) {
+		// Release 已锁定全部版本，不随上游变化。
+		if v.Manifest != nil {
+			continue
+		}
 		if !followsRelease(rq.tenant, related.Kind, v.Config, source) {
 			continue
 		}
@@ -136,7 +140,7 @@ func (s *Server) followedReleaseWarning(rq *request, before, proposed *tenantSta
 			message += " · " + p.Issues[0].Message
 		}
 	} else if kind == "topics" {
-		if err := validateTopicReleaseSearch(proposed, v.Config); err != nil {
+		if err := validateTopicFollowing(proposed, v.Config); err != nil {
 			message = asProblem(err).Message
 		}
 	}
@@ -144,6 +148,17 @@ func (s *Server) followedReleaseWarning(rq *request, before, proposed *tenantSta
 		return ""
 	}
 	return message + "。发布后该下游版本需要修复或重新发布才能继续使用。"
+}
+
+// validateTopicFollowing 检查主题版本在单元最新版本下能否重新解析检索参数。
+func validateTopicFollowing(t *tenantState, raw json.RawMessage) error {
+	topic, err := configDecode[topicConfig](raw)
+	if err != nil {
+		return err
+	}
+	topic.followLatest()
+	_, err = topic.publishedConfig(t)
+	return err
 }
 
 // followedDatasetNotice reports why the published script of one dataset can no
@@ -278,9 +293,7 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 			targetProblem = asProblem(err).Message
 		}
 		if targetProblem == "" && kind == "topics" {
-			if err := validateTopicReleaseSearch(rq.tenant, target.Config); err != nil {
-				targetProblem = asProblem(err).Message
-			} else if _, err := s.prepareTopicOutputs(rq, o.Code, target); err != nil {
+			if err := validateTopicFollowing(rq.tenant, target.Config); err != nil {
 				targetProblem = asProblem(err).Message
 			}
 		}
@@ -309,14 +322,9 @@ func (s *Server) switchVersion(rq *request, kind string, o *object, target *vers
 	}
 	affected := s.releaseImpact(rq, kind, o, target)
 	if kind == "topics" {
-		if err := validateTopicReleaseSearch(rq.tenant, target.Config); err != nil {
+		if err := validateTopicFollowing(rq.tenant, target.Config); err != nil {
 			return nil, 0, err
 		}
-		outputs, err := s.prepareTopicOutputs(rq, o.Code, target)
-		if err != nil {
-			return nil, 0, err
-		}
-		applyTopicOutputs(rq.tenant, o.Code, target, outputs)
 	}
 	if draftChanged {
 		o.DraftBackups = append(o.DraftBackups, draftBackup{ID: "draft_" + randomToken(), DraftRevision: o.DraftRevision,

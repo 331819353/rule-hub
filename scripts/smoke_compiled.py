@@ -43,6 +43,7 @@ def release_topic(c, base, kind, version, mode):
     path = collection + "/" + code
     name = "本机验收 · " + ("门店明细" if kind == "retail" else "国内预算月报")
     section = dict(sectionCode=kind, title=name, sceneCode=code, sceneVersion=version, ruleConfiguration=True)
+    # 已发布的 v1 保留旧方式；新建或重新发布的主题一律为深度分析。
     cfg = dict(name=name, executionMode=mode, sections=[section], outputs={"conclusions": True})
     if not any(item["code"] == code for item in c.admin("GET", collection)["items"]):
         create(c, collection, code, cfg)
@@ -52,7 +53,7 @@ def release_topic(c, base, kind, version, mode):
         rev = obj["draftRevision"]
         require(rev == 1, "do not replace edited topic")
         review = c.admin("POST", path + "/validate", {"draftRevision": rev})["topicReview"]
-        require(review["mode"] == mode and review["maxCalls"] == 0, "fixed mode")
+        require(review["mode"] == "deep", "deep analysis plan")
         payload = dict(draftRevision=rev, expectedCurrentVersion=None, changeNote=NOTE)
         c.admin("POST", path + "/publish", payload, key=uuid4().hex, status=409, error="TOPIC_REVIEW_STALE")
         c.admin("POST", path + "/publish", {**payload, "topicReviewDigest": review["digest"]}, key=uuid4().hex)
@@ -64,12 +65,15 @@ def preview(c, path, cfg, mode, count):
     samples = []
     payload = {"version": 1, "params": {}}
     if mode != cfg["executionMode"]:
-        payload = {"draftRevision": c.admin("GET", path)["draftRevision"], "params": {}, "config": {**cfg, "executionMode": mode, "executionBudget": 48000}}
+        payload = {"draftRevision": c.admin("GET", path)["draftRevision"], "params": {}, "config": {**cfg, "executionMode": mode}}
     for _ in range(count):
         start = time.perf_counter()
-        data = c.admin("POST", path + "/effect-preview", payload, timeout=155)
+        data = c.admin("POST", path + "/effect-preview", payload, timeout=900)
         samples.append(round((time.perf_counter() - start) * 1000))
         report = data["topicConclusion"]
+        if mode == "deep":
+            require(report["method"] == "topic-analysis" and report["sections"], "unexpected fallback for " + mode)
+            continue
         require(report["method"] == mode, "unexpected fallback for " + mode)
         require(report["sections"][-1]["layout"] == "table" and report["evidence"], "complete report")
         require(len(report["sections"][-1]["rows"]) == (3 if path.endswith("retail") else 8), "complete pilot rows")
@@ -162,8 +166,7 @@ def main():
             if args.delivery:
                 check_delivery(c, base.rsplit("/", 1)[1], path.rsplit("/", 1)[1])
             if args.optional:
-                for extra in ["synthesis", "deep"]:
-                    preview(c, path, cfg, extra, 1)
+                preview(c, path, cfg, "deep", 1)
 
 
 if __name__ == "__main__":

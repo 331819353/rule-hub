@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -43,6 +44,9 @@ func topicConfigShape(raw json.RawMessage) error {
 		if unit.Version < 0 {
 			return invalid("分析单元版本无效", "/config/sections")
 		}
+	}
+	if cfg.Outputs != nil && slices.ContainsFunc(cfg.Outputs.Types, func(kind string) bool { return !slices.Contains(resultTypes, kind) }) {
+		return invalid("输出类型仅支持结论、数据与图表", "/config/outputs/types")
 	}
 	if len(cfg.DesignAttachments) > topicAttachmentCount {
 		return topicAttachmentCountError()

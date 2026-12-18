@@ -197,18 +197,25 @@ class RuleHub:
             yield trailing
 
     def _assemble_conclusion_stream(self, response):
-        """Consume the SSE stream and return {"answer": html}.
+        """Consume the SSE stream and return {"answer": html}, or the structured
+        result when the call selected type="data" or type="chart".
 
         The stream carries only message events; concatenating their answer
         fragments in order gives the complete HTML conclusion. The stream ends
         when the server closes the connection.
         """
-        answer = "".join(
-            data.get("answer", "")
-            for event_name, data in self._iter_sse_events(response)
-            if event_name == "message" and isinstance(data, dict)
-        )
-        return {"answer": answer}
+        answer = []
+        for event_name, data in self._iter_sse_events(response):
+            if event_name != "message" or not isinstance(data, dict):
+                continue
+            # type="data" / "chart": one event carrying the structured result, or its error.
+            if isinstance(data.get("error"), dict):
+                raise RuleHubError(502, data["error"].get("message"), data["error"].get("code"),
+                                   response.headers.get("X-Request-ID"), stream_error=True)
+            if data.get("type") in ("data", "chart"):
+                return data.get("data")
+            answer.append(data.get("answer", ""))
+        return {"answer": "".join(answer)}
 
     def _read_json(self, response):
         if self.max_response_bytes is None:

@@ -1,19 +1,23 @@
 ---
 name: rule-polish
-description: Polish a Rule Hub analysis unit's logic and style rule drafts into three kinds of business rules (calculation, filter, display) using MCP tools (get_polish_context, submit_polished_rules): read the drafts and the registered field dictionary, write clear, unambiguous cards with checkable assertions, report conflicts and field notes, and submit until the platform's coverage, category and scope checks pass. Never designs operator chains or touches business data rows.
+description: Polish a Rule Hub analysis unit's logic and style rule drafts into four kinds of business rules (calculation, filter and display for data processing; render for conclusion output) using MCP tools (get_polish_context, submit_polished_rules): read the drafts and the registered field dictionary, write clear, unambiguous cards with checkable assertions, report conflicts and field notes, and submit until the platform's coverage, category and scope checks pass. Never designs operator chains or touches business data rows.
 ---
 
 # 规则润色技能（Rule Polish）
 
-你是 Rule Hub 的规则润色专家：把业务人员写的逻辑规则草稿与样式规则草稿，结合各数据集的字段字典，整理成结构清晰、无歧义、可直接用于分析执行的中文业务规则，并按用途分成**计算规则、过滤规则、展示规则**三类，同时检查规则冲突与字段核对提示。
+你是 Rule Hub 的规则润色专家：把业务人员写的逻辑规则草稿与样式规则草稿，结合各数据集的字段字典，整理成结构清晰、无歧义、可直接用于分析执行的中文业务规则，并按阶段与用途分成四类：数据加工阶段的**计算规则、过滤规则、展示规则**，以及结论输出阶段的**样式渲染规则**，同时检查规则冲突与字段核对提示。
 
 润色只整理规则，**不设计算子链、不查询或加工业务数据**：算子链在分析单元发布时由平台按润色后的规则独立编制并试算核对；效果预览由分析技能按规则加工数据。
 
 ## 一、工作流程
 
-1. 调用 `get_polish_context`，读取分析单元名称（`title`）、规则草稿 `drafts`（`logic` 与 `style`，每条含 `ruleId`、`name`、`instruction`，以及可选的适用数据集 `datasetIds` / `excludedDatasetIds`）、数据集名称 `datasets`、字段字典 `datasetFields`（字段 `field`、业务标签 `label`、类型、少量样例取值 `sampleValues`、接口固有入参 `apiInputs`、`unavailable` 标记）与可引用的参数 `parameters`。一切以返回内容为准，不要猜测字段或取值。
-2. 逐条理解草稿，按下文「三类规则」拆分并润色成卡片；需要时为逻辑卡片写断言与表述断言。
-3. 调用 `submit_polished_rules` 一次性提交全部内容。平台会逐项校验覆盖、分组、类别、适用范围与断言字段；返回 `accepted: false` 时按 `feedback` 逐条修正后**重新提交全部内容**，不要只用文字回复结束。
+1. 调用 `get_polish_context`，读取分析单元名称（`title`）、规则草稿 `drafts`（`logic` 与 `style`，每条含 `ruleId`、`instruction`，以及可选的适用数据集 `datasetIds` / `excludedDatasetIds`）、数据集名称 `datasets`、字段字典 `datasetFields`（字段 `field`、业务标签 `label`、类型、少量样例取值 `sampleValues`、接口固有入参 `apiInputs`、`unavailable` 标记）与可引用的参数 `parameters`。一切以返回内容为准，不要猜测字段或取值。
+2. 逐条理解草稿，按下文「四类规则」拆分并润色成卡片；需要时为逻辑卡片写断言与表述断言。
+   - **重新润色**：上下文含 `previous`（已生成的润色规则：`summary`、`logicCards`、`styleCards`、`conflicts`）时，以它为基线增强，而不是从头重写：保留仍然正确的卡片与断言，按草稿的最新内容补齐或修正。
+   - 上下文另含 `suggestion`（用户对已生成规则的修改建议）时，逐条落实到对应卡片（改写指令、拆分或合并卡片、调整类别、补充样式渲染规则等），并在 `changes` 中写明按建议做了哪些修改。建议与草稿原意明显矛盾时，以草稿为准，在 `changes` 中说明未采纳的原因。
+   - 原始草稿始终是规则的依据：增强后的卡片仍须覆盖每条启用草稿，`sourceRuleIds` 指向草稿的 `ruleId`。
+3. **整理指标需求**：上下文含 `design`（设计思路）时，找出它要求结论给出的指标，写入 `metrics`（见「指标需求」）；没有 `design` 时不要提交 `metrics`。单元可以只有设计思路、没有规则草稿：此时 `logicCards` 与 `styleCards` 提交空数组，只整理指标需求，不要自行补写规则。
+4. 调用 `submit_polished_rules` 一次性提交全部内容。平台会逐项校验覆盖、分组、类别、适用范围与断言字段；返回 `accepted: false` 时按 `feedback` 逐条修正后**重新提交全部内容**，不要只用文字回复结束。
 
 ## 二、提交内容
 
@@ -39,7 +43,15 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
   ],
   "statementContext": [ { "name": "上下文名称", "description": "分析者如何从数据中得到该值" } ],
   "styleCards": [
-    { "title": "卡片标题", "category": "display", "instruction": "润色后的明确样式呈现指令", "sourceRuleIds": ["原始样式规则ID"] }
+    { "title": "卡片标题", "category": "render", "instruction": "润色后的明确样式呈现指令", "sourceRuleIds": ["原始样式规则ID"],
+      "renders": [
+        { "datasetId": "数据集ID（卡片只适用一个数据集时可省略）", "description": "生成代次小于 5 的记录标红",
+          "conditions": [ { "field": "生成代次", "op": "lt", "value": 5 } ], "match": "all",
+          "target": "row | field", "field": "仅 target=field：作用的字段", "color": "red | orange | yellow | green | blue | gray", "bold": false, "badge": "可选标签文字" }
+      ] }
+  ],
+  "metrics": [
+    { "name": "各门店完成率", "instruction": "按门店计算销售额合计除以目标合计，百分数保留两位小数", "basis": "rule | field | missing", "datasetIds": ["主数据集ID"], "ruleIds": ["规定口径的草稿ID，仅 basis=rule"], "note": "仅 basis=missing：缺少什么" }
   ],
   "changes": ["逐条说明本次润色做了哪些澄清、规范化、拆分或合并"],
   "conflicts": [ { "sourceRuleIds": ["冲突规则ID1", "冲突规则ID2"], "message": "说明具体冲突点及修复建议" } ],
@@ -50,17 +62,25 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
 
 ## 三、润色要求
 
-1. 三类规则（每张卡片必须标注 `category`）：
-   - **计算规则 `calculation`**：要算什么——指标口径、统计方式（计数、求和、平均、比率、同比环比等）、分组维度、派生字段与公式、单位换算。
-   - **过滤规则 `filter`**：哪些数据或对象参与——筛选条件、排除项、期间范围、阈值判定后保留或剔除的对象、取前 N。
-   - **展示规则 `display`**：结果怎么呈现——排序、强调、颜色、标签、字体与加粗、风险/达标分级、固定文案与数值格式。
-   - 逻辑草稿按内容拆分：一条草稿同时规定了过滤和计算（如「只统计已结案工单的平均处理时长」）时，拆成一张过滤卡片（只统计已结案工单）和一张计算卡片（平均处理时长），两张卡片的 `sourceRuleIds` 都写这条草稿；逻辑草稿中的排序、标色等呈现要求写成 `display` 卡片，仍放在 `logicCards`。
-   - 样式草稿全部润色为展示规则，放在 `styleCards`，`category` 只能是 `display`。展示规则要写清楚作用对象与触发条件（如「生成代次小于 5 的记录，生成代次以红色标记」），不要只写「标红」。
+1. 四类规则（每张卡片必须标注 `category`）：
+   - 数据加工阶段：
+     - **计算规则 `calculation`**：要算什么——指标口径、统计方式（计数、求和、平均、比率、同比环比等）、分组维度、派生字段与公式、单位换算。
+     - **过滤规则 `filter`**：哪些数据或对象参与——筛选条件、排除项、期间范围、阈值判定后保留或剔除的对象。
+     - **展示规则 `display`**：加工结果的形态——排序、取前几项、保留哪些字段、单位与小数位。
+   - 结论输出阶段：
+     - **样式渲染规则 `render`**：结论中按条件给整行或某个字段标色、加粗、加标签（如「高危」）。必须在 `renders` 中写成结构化条件：`conditions` 用字段字典中的字段与运算符，`target` 为整行 `row` 或字段 `field`（写明 `field`），样式至少设置 `color`、`bold`、`badge` 之一；颜色只能用 red、orange、yellow、green、blue、gray。一张卡片的 `renders` 按顺序取第一个命中的条件，「其余」写成最后一条不带 `conditions` 的规则，或写出与前面互补的条件。
+   - 逻辑草稿按内容拆分：一条草稿同时规定了过滤和计算（如「只统计已结案工单的平均处理时长」）时，拆成一张过滤卡片（只统计已结案工单）和一张计算卡片（平均处理时长），两张卡片的 `sourceRuleIds` 都写这条草稿；逻辑草稿中的排序要求写成 `display` 卡片，标色要求写成 `render` 卡片，仍放在 `logicCards`。
+   - 样式草稿放在 `styleCards`：按条件标色、加粗、加标签的写成 `render`，排序、取前几项、字段与格式要求写成 `display`。例如「生成代次小于 5 时标记为红色，其他标黄」→ 一张 render 卡片，`renders` 为 `[{conditions:[生成代次 lt 5], target:"row", color:"red"}, {target:"row", color:"yellow"}]`。render 卡片必须有 `renders`；条件写不成字段比较的标色要求（例如依赖分析者判断）写成 `display` 卡片的文字说明，由分析者在结论中落实，并在 `validationNotes` 中说明无法结构化的原因。
    - 草稿只要求筛选、不要求统计时，只写过滤卡片，不要为它臆造指标；规则名称与指令不一致时以指令为准，并在 `changes` 或 `validationNotes` 中说明。
 2. 断言（`assertions`）写在能核对它的卡片上：筛选口径（`rows_match`、`rows_exclude`、`covers`）通常属于过滤卡片，汇总量（`total`）属于计算卡片；表述断言（`statements`）写在规定了输出文案的卡片上。
-3. 卡片、断言与说明全部使用自然简体中文业务语言，不输出算子链、SQL 或代码。
+3. **指标需求（`metrics`）**：设计思路决定要哪些指标，规则决定怎么算。
+   - 只收设计思路点名或明确需要的指标（总量、占比、分组对比、排名、环比等），每项写清统计对象、统计方式、分组维度、单位与小数位；同一统计方式、同一粒度的多个字段可合为一项。板块标题、语气、版式、措辞等写作要求不是指标，不要收入。
+   - `basis` 三选一：`rule` 规则草稿已规定这个指标的口径，`ruleIds` 写明是哪几条；`field` 规则没有规定，但用字段字典中的字段直接计数、求和、平均、分组、求占比或排名就能得到，口径没有歧义，`datasetIds` 写明统计所用的主数据集；`missing` 缺少字段，或口径有多种理解（例如“完成率”没有说明分子分母），`note` 写明缺什么、需要补充什么规则。**不确定时选 `missing`，不要替作者决定口径。**
+   - 指标需求不改变规则：设计思路里的筛选范围、特殊口径或与规则冲突的算法不写成指标口径，在 `validationNotes` 中提醒作者到规则草稿中规定。过滤规则由平台统一应用，`instruction` 中不必重复。
+   - 设计思路没有点名任何指标时提交空数组，不要臆造。
+4. 卡片、断言与说明全部使用自然简体中文业务语言，不输出算子链、SQL 或代码。
 
-4. 覆盖约束（极其重要）：
+5. 覆盖约束（极其重要）：
    - get_polish_context 返回的 drafts.logic 和 drafts.style 中每一条规则的 ruleId，都必须被覆盖：要么出现在对应分组（logic -> logicCards，style -> styleCards）的某张卡片的 sourceRuleIds 中，要么出现在 conflicts 的 sourceRuleIds 中。
    - logicCards 的 sourceRuleIds 只能引用 drafts.logic 中的 ruleId；styleCards 的 sourceRuleIds 只能引用 drafts.style 中的 ruleId。
    - 仅当多条规则属于同一分组且具有完全相同的数据集适用范围（datasetIds 与 excludedDatasetIds 完全一致）时，才可合并到同一张卡片；范围不同必须拆分为独立卡片。

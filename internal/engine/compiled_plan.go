@@ -78,6 +78,9 @@ func (p CompiledRulePlan) CheckCoverage(rows []RuleCoverage) error {
 		}
 	}
 	for _, r := range rows {
+		if r.Rendered {
+			continue
+		}
 		for _, ds := range r.Applied {
 			if !covered[[2]string{r.RuleID, ds}] {
 				return fmt.Errorf("规则 %s 在 %s 缺少查询节点", r.RuleID, ds)
@@ -128,6 +131,9 @@ type CompiledTopicPlan struct {
 	Sections    []string          `json:"sections"`
 	Bindings    map[string]string `json:"bindings,omitempty"`
 	ModelDigest string            `json:"modelDigest,omitempty"`
+	// Written 列出按单元设计思路由智能体撰写结论的章节，发布时随计划确认；数字仍只取自算子链结果。
+	// 旧版本没有这一项，继续按指标表交付。
+	Written []string `json:"written,omitempty"`
 }
 
 // CallLimit 对运行模式执行显式白名单校验。可选模式另须通过各自的上线验收。

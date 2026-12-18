@@ -40,6 +40,10 @@ type unitAnalysisJob struct {
 	// params are the unit's parameter values in effect for this request.
 	params []unitParameter
 	meta   mcpSessionMeta
+	// fullRows 为真时，结论附带在用加工结果集的全部行（受预览上限约束），供效果预览的「数据」页展示。
+	fullRows bool
+	// compiled 为真时，inputs 是已发布算子链的计算结果，只按设计思路撰写、不再加工（见 compiled_writing.go）。
+	compiled bool
 }
 
 // add appends one dataset's authorized rows.
@@ -139,6 +143,10 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	}
 	handler := newRuleConfigMCPHandler(job)
 	handler.numberMode = s.numberCheckMode()
+	// 已发布结论的数字必须逐个对得上算子链结果，不随全局开关放宽。
+	if job.compiled {
+		handler.numberMode = numberCheckEnforce
+	}
 	// 新请求禁止启动内嵌数据库重算或数值仲裁。保留原有数字台账和行级核验。
 	handler.recomputeMode = recomputeOff
 
@@ -229,7 +237,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v6", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v12", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
@@ -271,9 +279,10 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		}
 		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, kind, scene.Code, rq.account.user, originalScope, result, previewHistoryMeta{
 			DraftRevision: scene.DraftRevision,
+			ChainDigest:   chainDigest(scene.Config),
 			TableScopes:   cached.TableScopes,
 		}, cached.QueriedAt)
-		return result, 200, nil
+		return withUnitCharts(result), 200, nil
 	}
 
 	if err := rulePreviewActivity(ctx, "executing", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
@@ -285,6 +294,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		logic:        input.Drafts.Logic,
 		style:        input.Drafts.Style,
 		optimization: opt,
+		fullRows:     true,
 		params:       resolveUnitParameters(cfg, rq.tenant.ParameterAssets, input.Params),
 		meta: mcpSessionMeta{
 			TenantID:     rq.tenant.ID,
@@ -390,10 +400,11 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 		}
 		s.saveEffectPreviewHistory(ctx, rq.tenant.ID, kind, scene.Code, rq.account.user, originalScope, result, previewHistoryMeta{
 			DraftRevision: scene.DraftRevision,
+			ChainDigest:   chainDigest(scene.Config),
 			TableScopes:   tableScopes,
 		}, generatedAt)
 	}
-	return result, 200, nil
+	return withUnitCharts(result), 200, nil
 }
 
 // readAnalysisDataset reads one dataset's complete authorized rows in its own short transaction.

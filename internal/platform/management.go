@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,7 +14,13 @@ import (
 func (s *Server) versions(rq *request, kind string, o *object, parts []string) (any, int, error) {
 	method := rq.r.Method
 	safeView := func(v *version) body {
+		if kind == "scenes" {
+			v = rq.tenant.unitSnapshot(o, v)
+		}
 		view := versionView(o, v)
+		if kind == "scenes" {
+			view["chain"] = o.chainStateView()
+		}
 		if !s.canViewConfig(rq, kind, v.Config) {
 			view["config"] = body{"name": nameOf(v.Config)}
 			delete(view, "rulePackage")
@@ -49,6 +56,16 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			items = append(items, safeView(o.Versions[n]))
 		}
 		return listing(items), 200, nil
+	}
+	if kind == "scenes" && len(parts) == 2 && parts[1] == "conclusion" && method == http.MethodGet {
+		number, ok := positive(parts[0])
+		if !ok || o.Versions[number] == nil {
+			return nil, 0, missing()
+		}
+		if !s.canViewConfig(rq, kind, o.Versions[number].Config) {
+			return nil, 0, denied()
+		}
+		return s.versionConclusion(rq, o, o.Versions[number])
 	}
 	if len(parts) == 1 && parts[0] == "compare" && method == http.MethodGet {
 		values := make([]json.RawMessage, 0, 2)
@@ -157,6 +174,9 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		if o.CurrentVersion != nil && *o.CurrentVersion == num {
 			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "当前发布版本无法下线", "")
 		}
+		if locking := releasesLocking(rq.tenant, kind, o.Code, num); len(locking) > 0 {
+			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", fmt.Sprintf("该版本已被 %d 个 Release 锁定，不能下线", len(locking)), "")
+		}
 		for candidateKind, objects := range rq.tenant.Resources {
 			for _, candidate := range objects {
 				if candidate.Disabled || candidate.DeletedAt != nil || (kind == "topics" && candidate.ManagedTopic == o.Code) {
@@ -170,15 +190,6 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 			}
 		}
 		v.Retired = true
-		if kind == "topics" {
-			for _, outputKind := range managedTopicOutputKinds {
-				if generated := rq.tenant.Resources[outputKind][o.Code]; generated != nil && generated.ManagedTopic == o.Code {
-					if release := generated.Versions[num]; release != nil {
-						release.Retired = true
-					}
-				}
-			}
-		}
 		rq.tenant.ReleaseRevision++
 		rq.audit(objectTypes[kind]+".retire", o.Code)
 		return safeView(v), 200, nil

@@ -701,16 +701,20 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
                 f"- 若 {submit} 返回错误，只需按反馈补交缺少或出错的编号，不要仅用纯文本结束。{suffix}")
     if skill == "arbitration":
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_sql 在原始数据上核对双方口径，"
-                f"最后调用 {submit} 一次性提交全部编号的裁定。\n- 只依据规则原文、设计思路、参数与原始数据裁定；裁定结论方正确时必须附上得出该数字的 SQL。\n"
+                f"最后调用 {submit} 一次性提交全部编号的裁定。\n- 只依据规则原文、参数与原始数据裁定，设计思路只用来理解原句；裁定结论方正确时必须附上得出该数字的 SQL。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部编号，不要仅用纯文本结束。{suffix}")
     if skill == "rule-polish":
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取规则草稿与字段字典，"
-                f"把草稿润色为计算规则、过滤规则、展示规则三类卡片后调用 {submit} 一次性提交全部内容。\n"
+                f"把草稿润色为计算规则、过滤规则、展示规则、样式渲染规则四类卡片（样式渲染规则须写结构化 renders）后调用 {submit} 一次性提交全部内容。\n"
                 "- 只整理规则，不设计算子链、不写 SQL，也不查询业务数据。\n"
+                "- 上下文含 previous（已生成的润色规则）时在其基础上增强，含 suggestion（修改建议）时逐条落实并在 changes 中说明；草稿始终是规则依据。含 design（设计思路）时把它要求的指标整理到 metrics，口径不明确的标 missing，不要编造口径。\n"
                 "- 所有输出内容必须使用简体中文。\n"
                 f"- 若 {submit} 返回错误，请按反馈逐条修正后重新提交全部内容，不要仅用纯文本结束。{suffix}")
     design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
-    evidence = "各单元结论与证据" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
+    evidence = "各单元结论、证据与加工后的数据集合（datasets，可用 query_dataset 查询、compute 换算）" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
+    # 单元的设计思路只设计结论，数据加工由规则定义；主题没有加工环节，设计思路决定怎样用单元结论与加工后的数据编排结论。
+    guide = ("作者对主题结论的设计：说明要回答什么、按什么思路编排、关注哪些指标与维度。材料只有各单元结论与加工后的数据集合，口径以单元规则为准。" if skill == "analysis-topic"
+             else "作者对结论的设计：说明要回答什么、按什么思路展开、写哪些内容、怎样排版。数据加工按 polishedRules 编排：规则定口径，metrics 是设计思路要求的指标（basis=field 的逐项用 process_dataset 算出并标注 M 编号），不一致时以规则为准。")
     return (f"{instructions}\n\n运行约束：\n"
             f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
             f"- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 {submit} 每轮仅调用一次。\n"
@@ -718,10 +722,10 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
             "- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。\n"
             "- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、"
             "<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。\n"
-            f"- 当 defaultDesign=false 时，{design} 是作者给你的分析指引：说明要分析什么、关注哪些指标与维度、按什么口径与阈值判断。"
+            f"- 当 defaultDesign=false 时，{design} 是{guide}"
             f"请先理解其意图，再依据{evidence}用自己的话写出发现与判断；不要复述、摘抄或仅改排版地搬运设计思路原文，文案模板与示例数值须换成真实结果。\n"
-            "- 板块的数量、标题与版式按分析结果自行组织；仅当上下文返回 expectedSections（作者明确声明的展示标题）时，需包含这些板块并保持顺序，"
-            "sectionRequirements 只用于理解各板块要回答什么。\n"
+            "- 板块严格遵守上下文的 structureRequirement：作者写明要哪些内容、板块或格式时，只输出这些，不得增加明细、补充说明、风险、建议等板块；只给出方向时才按分析结果自行组织。"
+            "sectionRequirements 只用于理解各板块要回答什么；要求填写 designBasis 时，逐字摘录设计思路原文。\n"
             "- 撰写前先结合数据情况与设计意图确定展示的结构层级（板块 → 要点 → 必要明细），再按该结构用数据逐项丰富结论；结构只是工作提纲，不要输出提纲本身。"
             f"{suffix}")
 
@@ -731,14 +735,14 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     label, submit, context = SKILL_LABELS[skill], run.submit_tool, run.context_tool
     info = json.dumps(task, ensure_ascii=False)
     if skill == "rule-polish":
-        body = f"先调用 {context} 读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则或展示规则卡片，并通过 {submit} 提交。"
+        body = f"先调用 {context} 读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
     elif skill == "arbitration":
         body = f"先调用 {context} 读取规则、设计思路、原始数据表与争议，逐个找出双方口径的分歧点并对照规则原文，用 run_sql 核对后通过 {submit} 为每个编号提交裁定。"
     elif skill == "recompute":
         body = (f"先调用 {context} 读取规则、设计思路、原始数据表与待重算的数字，按规则口径独立推导每个被遮盖的数字："
                 f"用少量 run_sql 弄清数据结构后，把得出各编号的 SQL 用 record_recomputation 分批保存，全部保存后调用 {submit} 结束。")
     elif skill == "analysis-topic":
-        body = f"先调用 {context} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，围绕该意图做跨单元综合，并通过 {submit} 提交结论。"
+        body = f"先调用 {context} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，需要支撑明细时查询各单元加工后的数据集合（datasets），按设计思路做跨单元深度分析，并通过 {submit} 提交结论。"
     else:
         body = f"先调用 {context} 读取上下文与 designMarkdown，按作者的分析意图通过工具查数，再依据查数结果撰写结论并通过 {submit} 提交。"
     return f"请执行本次「{label}」任务：{body}\n任务信息：{info}"

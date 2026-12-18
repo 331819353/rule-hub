@@ -29,6 +29,11 @@
   .account-menu, .tooltip:popover-open, .calendar-panel:popover-open, select::picker(select):popover-open {
     animation: rise var(--motion-fast) var(--ease-out); --rise: 4px;
   }
+  /* 保存状态：编辑中呼吸闪烁，保存中旋转，已保存对勾描绘并弹出。 */
+  .save-indicator[data-state="editing"] > svg { animation: save-breathe 1.4s var(--ease-standard) infinite; }
+  .save-indicator[data-state="saving"] > svg { animation: progress-spin .9s linear infinite; }
+  .save-indicator[data-state="saved"] > svg { animation: pulse-once var(--motion-normal) var(--ease-out); }
+  .save-indicator[data-state="saved"] path { stroke-dasharray: 28; animation: check-path var(--motion-medium) var(--ease-out); }
   .notice-success path, .button .lucide-check path {
     stroke-dasharray: 28; animation: check-path var(--motion-medium) var(--ease-out);
   }

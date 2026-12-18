@@ -33,6 +33,9 @@ type conclusionDatasetInput struct {
 	// join steps took fields from; joinedNames names those datasets.
 	joinedLineage []map[string][]int
 	joinedNames   map[string]string
+	// intermediate 表示仍被其他结果集使用的中间结果；total 是只保留了部分行时的完整行数。
+	intermediate bool
+	total        int
 }
 
 // processedCitation points into a specific dataset row (1-based).

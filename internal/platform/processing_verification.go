@@ -171,13 +171,15 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 	for _, p := range active {
 		for _, step := range p.Steps {
 			ref := step.RuleRef
-			if ref == "" || strings.HasPrefix(ref, "S") {
+			if ref == "" {
 				continue
 			}
 			card, ok := known[ref]
 			switch {
+			case !ok && strings.HasPrefix(ref, "S"):
+				// Style cards outside the chain (render rules) may be cited by helper steps.
 			case !ok:
-				report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的逻辑规则编号。", p.ID, step.Index, ref))
+				report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的规则编号。", p.ID, step.Index, ref))
 			case !slices.Contains(card.Datasets, p.Source):
 				report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
 			}
@@ -221,6 +223,10 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				waiver, waived = waivers[waiverKey(card.ID, "")]
 			}
 			impls := implementations(active, card.ID, ds)
+			// 样式渲染规则在输出结论时生效，不属于算子链路，不要求加工步骤。
+			if !waived && len(impls) == 0 && card.Card.Rendered() {
+				waiver, waived = processingWaiver{RuleRef: card.ID, Reason: "样式渲染规则在输出结论时生效，不经过数据加工"}, true
+			}
 			if waived && len(impls) == 0 {
 				waiver.DatasetID = ds
 				rv.Waivers = append(rv.Waivers, waiver)
