@@ -135,27 +135,46 @@ func (h *analysisTopicMCPHandler) materialTools() []mcpToolDefinition {
 	return tools
 }
 
+// amountTexts 汇总主题设计思路与各单元规则的文字：单元对金额单位的要求同样约束主题结论。
+func (h *analysisTopicMCPHandler) amountTexts() []string {
+	texts := []string{h.topicDesign}
+	for _, unit := range h.units {
+		// 没有设计思路的单元不另行撰写，只有加工材料，其规则要求同样适用。
+		if job := cmp.Or(unit.analysis, unit.material); job != nil {
+			texts = append(texts, job.unitTexts()...)
+		}
+	}
+	return texts
+}
+
 // checkNumbers 核对主题结论中的数字。有数字找不到出处时退回修改，次数用完或已是最后一次提交时标记为未通过；
 // 返回的 feedback 非空表示退回。
 func (h *analysisTopicMCPHandler) checkNumbers(report *topicConclusionReport, final bool) (feedback string) {
-	check := checkConclusionNumbers(report, h.data.numberLedger(), numberCheckEnforce)
-	// 各单元规则对金额单位的要求同样约束主题结论。
-	requirements := []string{h.topicDesign}
-	for _, unit := range h.units {
-		if unit.analysis != nil {
-			requirements = append(requirements, unit.analysis.unitTexts()...)
+	check := h.data.checkNumbersAndOwners(report, numberCheckEnforce)
+	wording := moneyUnitFeedback(report, h.amountTexts())
+	// 问题能逐处定位时先接受草稿，与比较用语一起交给修正智能体，只改有问题的文字；问题较多时仍由原智能体重写。
+	if issues, complete := numberIssues(check, moneyUnitFindings(report, h.amountTexts())); h.reviewing && complete && len(issues) > 0 {
+		if check.Status == numberCheckUnmatched {
+			check.Status = numberCheckUnverified
 		}
+		report.NumberCheck = check
+		h.mu.Lock()
+		h.pending = issues
+		h.mu.Unlock()
+		return ""
 	}
-	wording := moneyUnitFeedback(report, requirements)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.pending = nil
 	retry := !final && h.numberRejections < numberGateMaxRejects
-	if check.Status == numberCheckUnmatched {
+	if check.Status == numberCheckUnmatched || len(check.Unclear) > 0 {
 		if retry {
 			h.numberRejections++
 			return strings.TrimSpace(check.gateFeedback() + "\n" + wording)
 		}
-		check.Status = numberCheckUnverified
+		if check.Status == numberCheckUnmatched {
+			check.Status = numberCheckUnverified
+		}
 	}
 	if wording != "" && retry {
 		h.numberRejections++
@@ -164,6 +183,26 @@ func (h *analysisTopicMCPHandler) checkNumbers(report *topicConclusionReport, fi
 	check.Rejections = h.numberRejections
 	report.NumberCheck = check
 	return ""
+}
+
+// review 在交付前复核主题结论，材料与数字台账沿用综合时的。
+func (h *analysisTopicMCPHandler) review(ctx context.Context, meta mcpSessionMeta, report *topicConclusionReport) *topicConclusionReport {
+	var notes []string
+	if requiresYuan(h.amountTexts()...) {
+		notes = append(notes, yuanNotice)
+	}
+	h.mu.Lock()
+	pending := h.pending
+	h.mu.Unlock()
+	reviewer := &conclusionReviewer{s: h.server, meta: meta, title: h.title, data: h.data, owners: h.owners, notes: notes, recheck: func(next *topicConclusionReport) string {
+		next.NumberCheck = h.data.checkNumbersAndOwners(next, numberCheckEnforce)
+		feedback := ""
+		if next.NumberCheck.Status == numberCheckUnmatched || len(next.NumberCheck.Unclear) > 0 {
+			feedback = next.NumberCheck.gateFeedback()
+		}
+		return strings.TrimSpace(feedback + "\n" + moneyUnitFeedback(next, h.amountTexts()))
+	}}
+	return reviewer.review(ctx, report, pending)
 }
 
 // topicSynthesizer 按设计思路综合一个主题的结论，测试中可替换。

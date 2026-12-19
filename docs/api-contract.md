@@ -18,7 +18,7 @@
 | GET | `/api/v1/topics` | 发现当前凭据获授权的分析主题及结论服务版本 |
 | GET | `/api/v1/topics/{topicCode}/openapi.json` | 获取主题结论接口的 OpenAPI 3.1 契约 |
 | GET | `/api/v1/topics/{topicCode}/conclusions/parameters` | 获取结论接口参数定义 |
-| POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 逐 token 流式输出结论 HTML（只推送 `{"event":"message","answer":...}`，连接关闭即结束）；传 `Prefer: respond-async` 异步提交返回 `202` |
+| POST | `/api/v1/topics/{topicCode}/conclusions` | 默认以 **SSE（`text/event-stream`）** 流式输出结论 HTML（只推送 `{"event":"message","answer":...}`，连接关闭即结束）；传 `Prefer: respond-async` 异步提交返回 `202` |
 | POST | `/api/v1/topics/{topicCode}/data` | 返回加工后的数据集合，支持分页（JSON） |
 | GET | `/api/v1/topics/{topicCode}/data/{executionId}` | 读取已保存数据结果的其他页 |
 | POST | `/api/v1/topics/{topicCode}/charts` | 返回由加工后数据生成的图表（JSON） |
@@ -579,6 +579,9 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 | `POST /internal/v1/mcp/rule-config` | `compute` | 接收 `{ items: [{ label, expr }] }`，以有理数精确计算派生数字（`+ - * / ( )`、`round`、`abs`、`pct`、`growth`，`{c1}` 引用之前结果，`{param:编码}` 引用本次参数值）；表达式中的数字须来自本次加工结果集、查询结果、计算结果或参数值，否则返回 `{ error }`。返回 `{ results: [{ id, label, value }], hint }` |
 | `POST /internal/v1/mcp/rule-config` | `query_dataset` | 在 Go 内对授权数据集或加工结果集（`p1…`）执行确定性筛选（`filters` 同 `process_dataset` 条件，支持 `{ expr }` 与 `{param:编码}`）、分组（`groupBy`）、指标聚合（`count`/`sum`/`avg`/`min`/`max`/`count_distinct`）、排序（`orderBy`）、分页（`limit`/`offset`）或采样，明细行带 1-based `_row` 行号 |
 | `POST /internal/v1/mcp/recompute` 与 `/internal/v1/mcp/arbitration` | 已停用 | 返回 404。平台保留历史审计字段，不再执行内嵌 SQL |
+| `POST /internal/v1/mcp/claim-check` | `get_claim_task`、`query_dataset`、`submit_claims` | 比较用语核对。智能体把用语写成 `rank`、`count`、`compare` 声明（无法核对时 `skip`），真假由平台计算；首次算得不成立时退回一次，请其确认对应关系 |
+| `POST /internal/v1/mcp/conclusion-revision` | `get_revision_task`、`query_dataset`、`compute`、`submit_revision` | 结论修正。只能修改任务列出的文字，提交后重新核对数字、单位、趋势与样式 |
+| `POST /internal/v1/mcp/chain-recompute` | `get_unit_context`、`process_dataset`、`query_dataset`、`submit_recompute` | 编排单元时的独立重算。只提供作者的规则草稿与数据，不含润色结果、断言与设计思路；平台比较两条链的结果 |
 | `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收结构化单元结论，执行规则覆盖、加工、表述和数字台账检查，返回接受状态及待修复项。历史独立重算和数值仲裁不再参与新请求 |
 | `POST /internal/v1/mcp/analysis-topic` | `get_topic_context` | 返回主题 `title`、`topicDesign` 与有序单元列表 `[{ id, sectionCode, title, design }]`。深度分析另返回 `datasets: [{ id ("d1"…), unit ("u1"…), name, rowCount, partial, columns, sampleRows }]`，即各单元经规则加工后的数据集合；上下文超过 64 KiB 时省略 `sampleRows` |
 | `POST /internal/v1/mcp/analysis-topic` | `query_dataset`、`compute` | 仅深度分析提供，参数与规则配置域相同，按编号查询 `datasets` 并精确换算；不提供加工工具 |
@@ -650,7 +653,7 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 
 流中**只有一种事件** `message`，每个事件是单行 `data:` JSON：`{"event":"message","answer":"HTML 增量"}`，不使用 SSE 的 `event:` 行（`EventSource` 的 `onmessage` 即可收到）。
 
-- **逐 token 推送**：进入结论撰写后，模型每输出一小段文字（通常 1–3 个字）即推送一条 `message`，平台立即转发、不合并。按到达顺序拼接全部 `answer` 即得完整结论 HTML。
+- **推送方式**：按到达顺序拼接全部 `answer` 即得完整结论 HTML，调用方不应假定 `message` 的条数与大小。结论由智能体综合多个单元的主题（`executionMode: "deep"`），须先通过数字与表述核对，核对通过后才一次推送；其余情况下，模型每输出一小段文字即推送一条。
 - **结束**：最后一条 `message` 补齐闭合标签，随后服务端正常关闭连接，连接关闭即表示结束。
 - **不推送进度**：前置数据准备与模块分析期间不推送事件，只发送 SSE 注释心跳 `: keep-alive\n\n`（不是事件，可忽略）防止代理超时。
 - **运行时错误**：流开始后如发生错误，以一条 `message` 推送错误提示（如 `<p>分析结果暂未生成，请稍后重试。</p>`）后关闭连接；流开始前的校验错误仍返回标准 JSON 错误。
@@ -691,6 +694,7 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 
 - **鉴权与错误**：流开始前票据缺失、无效、被密码重置/撤销作废或已过期返回 `401`（`UNAUTHENTICATED` / `INVALID_TICKET` / `TICKET_EXPIRED`，提示重新调用 `POST /api/v1/auth/token` 换票）；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
 - **结论实时生成**：主题结论不做缓存，每次调用都按当前版本、参数与数据权限实时查询并生成；旧配置中的 `dailyCacheEnabled` 字段会被忽略。
+- **数字核对**：平台在交付前核对每个数字的出处，并核对它是否用在正确的对象上：数量与占比须对应同一总数，对象的占比按完整数据重新计算，表格行与单一对象的句子不得使用其他对象的数字，「各占」与「合计占」须相符。不符时退回智能体修正，多次仍有可证明的错误时改为展示各单元结论。只读取了部分数据的数据集不参与归属核对；没有写出数量或占比的文字描述（如「其余各 1 个」）不在核对范围内。同时按月度数据逐月核对「1—6 月逐月走高」「7—9 月连续回落」这类区间趋势，规则写明以元为单位时核对结论没有改用万元或亿元（预览与发行版一致）。「最高」「次低」「唯一」「三个区域超预算」「均高于」等比较用语由 `claim-check` 技能写成可计算的声明，平台按数据算出真假，不成立的交 `conclusion-revision` 技能只修改出错的文字，改后全部重新核对。复核有总时限，未完成时照常交付；原因推测、重要性判断等无法计算的说法不作核对。
 
 ### 数据接口与分页
 
@@ -739,7 +743,7 @@ try:
     definitions = topic.parameters("conclusions")
     # 消费 SSE 流并拼接为 {"answer": "<h3>…</h3><section>…</section>"}
     conclusion = topic.conclusions(params={"categories": "冰箱,空调"})
-    # 逐 token 获取结论 HTML 片段，按序拼接即可
+    # 获取结论 HTML 片段，按序拼接即可
     for fragment in topic.stream_answer(params={"categories": "冰箱,空调"}):
         print(fragment, end="", flush=True)
 except RuleHubError as exc:

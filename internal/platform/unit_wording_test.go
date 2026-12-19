@@ -11,13 +11,15 @@ import (
 func TestRequiresYuan(t *testing.T) {
 	for text, want := range map[string]bool{
 		"按区域汇总销售额，金额以元为单位，保留两位小数。": true,
-		"金额单位：元":            true,
-		"金额单位为元，从高到低排列":     true,
-		"按区域汇总销售额":          false,
-		"单价单位为元/件":          false,
-		"明细以元为单位，合计换算成万元展示": false,
-		"以万元为单位，保留一位小数":     false,
-		"各门店销售 100 元以上的订单":  false,
+		"金额单位：元":                   true,
+		"金额单位为元，从高到低排列":            true,
+		"按区域汇总销售额":                 false,
+		"单价单位为元/件":                 false,
+		"明细以元为单位，合计换算成万元展示":        false,
+		"预算单位是万元，换算成元后汇总；金额以元为单位。": true,
+		"收入预算以万元为单位，先乘以 10000 换算为元，再按区域求和。\n金额一律以元为单位展示。": true,
+		"以万元为单位，保留一位小数":    false,
+		"各门店销售 100 元以上的订单": false,
 	} {
 		if got := requiresYuan(text); got != want {
 			t.Errorf("%s: %t", text, got)

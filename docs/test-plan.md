@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建全部 Go 包 |
 | Oracle 试点 | `python3 -B scripts/seed_rulehub_pilots.py --apply` | 仅对已核准的共享实例装载项目表。复跑不覆盖已有行，先核对表身份和预期行数 |
+| 经营分析模拟数据 | `python3 -B scripts/business_analysis_fixtures.py --apply` | 重建共享 MySQL、StarRocks 中以 `rulehub_biz_` 开头的项目表（区域、产品线、渠道明细，预算、费用、同比与年内走势），不影响其他表。`--expected` 输出独立计算的期望值，用于核对结论、数据与图表 |
 | 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `RULEHUB_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
 | 本机管理端验收 | `python3 -B scripts/smoke_rulehub_review.py` | 见 [README](../README.md) 的连接配置。首次仅创建两个本机验收版本，验证必填确认、过期摘要和幂等。以后复用已发布对象核对范围、试算和版本，不重复发布 |
 | 业务审阅页面 | `npm run test:e2e --prefix frontend` | 用 `RULEHUB_E2E_BASE_URL` 指定已运行的本机测试登录实例。双路编制、两次确认、窄屏、退出重开和 HTTP API 未授权状态，浏览器不实际发布 |

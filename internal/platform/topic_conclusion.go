@@ -80,6 +80,10 @@ type topicConclusionReport struct {
 	// Recompute compares the conclusion's figures with an independent
 	// recomputation from the rules and raw data (internal only).
 	Recompute *recomputeReport `json:"recompute,omitempty"`
+	// ChainRecompute 是编排时独立重算与本链结果的比较（仅内部使用，见 chain_recompute.go）。
+	ChainRecompute *chainRecomputeReport `json:"chainRecompute,omitempty"`
+	// ClaimCheck 是交付前对比较用语的核对与修正（仅内部使用，见 conclusion_review.go）。
+	ClaimCheck *claimCheckReport `json:"claimCheck,omitempty"`
 	// Unverified lists why the conclusion was delivered without passing
 	// every check (processing verification, number reconciliation,
 	// independent recompute, trust downgrade of SQL steps). Unlike the

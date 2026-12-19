@@ -45,6 +45,10 @@ type unitAnalysisJob struct {
 	fullRows bool
 	// compiled 为真时，inputs 是已发布算子链的计算结果，只按设计思路撰写、不再加工（见 compiled_writing.go）。
 	compiled bool
+	// requirements 是发布时确认的规则文字，仅撰写任务使用：加工规则不再执行，但其中对金额单位的要求仍约束结论。
+	requirements []string
+	// orchestrating 为真时是作者在单元页编排：同时独立重算，并在展示前复核结论。其他路径的单元结论只是主题综合的材料。
+	orchestrating bool
 	// scripts 是可在加工步骤中调用的脚本算子，没有可用算子时为 nil。
 	scripts *scriptSet
 	// semantic 提供算子的语义相似度，没有配置向量模型时为 nil。
@@ -100,7 +104,7 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 		// A conclusion that did not pass every check is still delivered, but
 		// marked and written to the audit log with the reasons.
 		if reasons := unverifiedReasons(report); len(reasons) > 0 {
-			report.Unverified = reasons
+			report.Unverified = append(reasons, report.Unverified...)
 			s.auditUnverified(ctx, job, reasons)
 		}
 	}
@@ -119,7 +123,12 @@ func unverifiedReasons(r *topicConclusionReport) []string {
 		}
 	}
 	if n := r.NumberCheck; n != nil && (n.Status == numberCheckUnverified || n.Status == numberCheckUnmatched) {
-		out = append(out, fmt.Sprintf("%d 个数字未能对应到加工或查询结果", len(n.Unmatched)))
+		if len(n.Unmatched) > 0 || len(n.Misattributed) == 0 {
+			out = append(out, fmt.Sprintf("%d 个数字未能对应到加工或查询结果", len(n.Unmatched)))
+		}
+		if len(n.Misattributed) > 0 {
+			out = append(out, fmt.Sprintf("%d 个数字与所说的对象不符", len(n.Misattributed)))
+		}
 	}
 	if rc := r.Recompute; rc != nil && (rc.Status == recomputeUnverified || rc.Status == recomputeMismatched) {
 		out = append(out, "独立重算与结论数字不一致")
@@ -231,10 +240,26 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 
 	// Units whose logic rules are too many for one session run as group
 	// stages plus a merge stage (see unit_context_paging.go).
+	// 独立重算与编排同时进行，等待时间基本不增加。
+	recomputed := s.startChainRecompute(ctx, job)
+	var report *topicConclusionReport
+	var err error
 	if plans := handler.planUnitGroups(); len(plans) > 0 {
-		return s.runStagedUnitAnalysis(ctx, job, handler, plans, runStage)
+		report, err = s.runStagedUnitAnalysis(ctx, job, handler, plans, runStage)
+	} else {
+		report, err = runStage(ctx, handler, "", job.missing)
 	}
-	return runStage(ctx, handler, "", job.missing)
+	if err == nil && report != nil && job.orchestrating {
+		report = s.reviewUnitConclusion(ctx, handler, report)
+	}
+	if recomputed != nil {
+		if err != nil || report == nil {
+			recomputed(nil)
+		} else if report.ChainRecompute = recomputed(handler); report.ChainRecompute != nil && report.ChainRecompute.Status == recomputeDiffer {
+			report.Unverified = append(report.Unverified, fmt.Sprintf("独立重算有 %d 处结果不同，请确认规则口径", len(report.ChainRecompute.Differences)))
+		}
+	}
+	return report, err
 }
 
 type cachedUnitPreview struct {
@@ -398,6 +423,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	}
 	job.semantic = s.operatorSimilarity(ctx, rq.tenant.ID, rq.account.user)
 	if kind == "scenes" {
+		job.orchestrating = true
 		job.develop = s.operatorDeveloperFor(rq, cfg.Name)
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
@@ -487,6 +513,8 @@ func conclusionFailureMessage(p *problem) string {
 		return "分析服务当前较忙，请稍后重试。"
 	case "PI_NOT_CONFIGURED":
 		return "分析模型尚未配置，暂无法生成结论。"
+	case "INVALID_PI_OUTPUT":
+		return "结论多次修改后仍未通过平台核对，本次没有交付。请重新编排；反复出现时，请把规则的口径写得更具体。"
 	default:
 		if p.Message != "" {
 			return p.Message

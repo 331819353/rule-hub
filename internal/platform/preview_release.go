@@ -184,16 +184,13 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 	return h.processed, nil
 }
 
-// replayedOutputs 把重放结果整理为明细输出，并区分最终输出：没有被其他结果集使用的才单独成节。
+// replayedOutputs 把重放结果整理为明细输出，并区分最终输出：中间结果不单独成节。
 func replayedOutputs(processed []*processedDataset) (all []detailOutput, finals []int) {
-	consumed := map[string]bool{}
-	for _, p := range processed {
-		for _, id := range p.summary(0).upstream() {
-			if id != p.ID {
-				consumed[id] = true
-			}
-		}
+	summaries := make([]processedDatasetSummary, len(processed))
+	for i, p := range processed {
+		summaries[i] = p.summary(0)
 	}
+	intermediate := intermediateIDs(summaries)
 	for i, p := range processed {
 		table := engine.DetailTable{Metric: i, Total: len(p.Rows)}
 		for _, c := range p.Columns {
@@ -207,7 +204,7 @@ func replayedOutputs(processed []*processedDataset) (all []detailOutput, finals 
 			table.Rows = append(table.Rows, cells)
 		}
 		all = append(all, detailOutput{Label: cmp.Or(p.Name, "加工结果"), Table: table, Dataset: p.Dataset})
-		if !consumed[p.ID] {
+		if !intermediate[p.ID] {
 			finals = append(finals, i)
 		}
 	}

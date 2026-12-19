@@ -250,20 +250,13 @@ func withUnitCharts(result body) body {
 
 // summaryInputs 把预览保存的在用加工结果还原为数据集合，并标出仍被其他结果使用的中间结果。
 func summaryInputs(items []processedDatasetSummary) []conclusionDatasetInput {
-	consumed := map[string]bool{}
-	for _, p := range items {
-		if p.SupersededBy == "" {
-			for _, id := range p.upstream() {
-				consumed[id] = consumed[id] || id != p.ID
-			}
-		}
-	}
+	intermediate := intermediateIDs(items)
 	var out []conclusionDatasetInput
 	for _, p := range items {
 		if p.SupersededBy != "" {
 			continue
 		}
-		in := conclusionDatasetInput{ID: p.ID, Name: cmp.Or(p.Name, "加工结果"), Partial: p.Partial, Rows: p.Rows, total: p.RowCount, intermediate: consumed[p.ID]}
+		in := conclusionDatasetInput{ID: p.ID, Name: cmp.Or(p.Name, "加工结果"), Partial: p.Partial, Rows: p.Rows, total: p.RowCount, intermediate: intermediate[p.ID]}
 		for _, c := range p.Columns {
 			in.Columns = append(in.Columns, engine.Column{Field: c.Field, Label: c.Label, Type: c.Type})
 		}
@@ -465,7 +458,23 @@ func usefulMeasures(in conclusionDatasetInput, measures []engine.Column) []engin
 	for i := len(measures) - 1; i >= 0; i-- {
 		c := measures[i]
 		vs := values(c)
-		if orderColumn.MatchString(c.Label) || orderColumn.MatchString(c.Field) || constant(vs) || slices.ContainsFunc(kept, func(other []*big.Rat) bool { return proportional(vs, other) }) {
+		if orderColumn.MatchString(c.Label) || orderColumn.MatchString(c.Field) || constant(vs) {
+			continue
+		}
+		// 占比等于数值除以总计，同样只差固定倍数，但与数值不是重复信息，分别绘制。
+		ratio := nonAdditiveName(cmp.Or(c.Label, c.Field))
+		same := -1
+		for j, other := range kept {
+			if nonAdditiveName(cmp.Or(out[j].Label, out[j].Field)) == ratio && proportional(vs, other) {
+				same = j
+				break
+			}
+		}
+		if same >= 0 {
+			// 取值完全相同时是同一指标的展示副本，保留在前的原始字段名。
+			if slices.EqualFunc(vs, kept[same], func(a, b *big.Rat) bool { return a == b || a != nil && b != nil && a.Cmp(b) == 0 }) {
+				out[same] = c
+			}
 			continue
 		}
 		out, kept = append(out, c), append(kept, vs)

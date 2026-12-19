@@ -42,6 +42,12 @@ flowchart TD
         Skill3["skills/rule-polish/SKILL.md"]
         Svc4["规则独立复核 MCP (/internal/v1/mcp/rule-review)"]
         Skill4["skills/rule-review/SKILL.md"]
+        Svc5["比较用语核对 MCP (/internal/v1/mcp/claim-check)"]
+        Skill5["skills/claim-check/SKILL.md"]
+        Svc6["结论修正 MCP (/internal/v1/mcp/conclusion-revision)"]
+        Skill6["skills/conclusion-revision/SKILL.md"]
+        Svc7["独立重算 MCP (/internal/v1/mcp/chain-recompute)"]
+        Skill7["skills/chain-recompute/SKILL.md"]
     end
 
     subgraph AgentRuntime["DeerFlow 智能体服务 (agent)"]

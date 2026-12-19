@@ -147,6 +147,12 @@ func (s *Server) mcpEndpointURL(domain string) string {
 		return base + mcpRulePolishPath
 	case mcpRuleReviewDomain:
 		return base + mcpRuleReviewPath
+	case mcpChainRecomputeDomain:
+		return base + mcpChainRecomputePath
+	case mcpClaimCheckDomain:
+		return base + mcpClaimCheckPath
+	case mcpRevisionDomain:
+		return base + mcpRevisionPath
 	case mcpComposeDomain:
 		return base + mcpComposePath
 	case mcpScriptAuthorDomain:

@@ -554,6 +554,9 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		payload["dataStage"] = "compiled"
 		payload["dataNotice"] = compiledNotice
 	}
+	if requiresYuan(job.unitTexts()...) {
+		payload["amountUnit"] = yuanNotice
+	}
 	if structureReq != "" {
 		payload["structureRequirement"] = structureReq
 	}
@@ -947,6 +950,7 @@ func (h *ruleConfigMCPHandler) immediateInvariants(p *processedDataset) body {
 	}
 	var report verificationReport
 	checkProcessingInvariants(p, src, &report)
+	report.Failures = append(report.Failures, h.pinnedIssues(p.ID)...)
 	if len(report.Failures) == 0 && len(report.Warnings) == 0 {
 		return nil
 	}
@@ -1104,7 +1108,12 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 	processed := slices.Clone(h.processed)
 	waivers := maps.Clone(h.waivers)
 	h.mu.Unlock()
-	return h.scopeVerification(verifyProcessing(cards, h.job.inputs, processed, waivers))
+	report := verifyProcessing(cards, h.job.inputs, processed, waivers)
+	for _, issue := range h.pinnedIssues("") {
+		report.fail(issue.Code, issue.RuleRef, issue.Dataset, "", issue.Message)
+		report.Status = verificationFailed
+	}
+	return h.scopeVerification(report)
 }
 
 type mcpVerifyProcessingArgs struct {
@@ -1594,6 +1603,7 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 // A submission is refused only when it carries no renderable section at all,
 // because there would be nothing to deliver.
 func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
+	rawArgs = normalizeSubmission(rawArgs, true)
 	var candidate processedReportCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{
@@ -1683,8 +1693,8 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	// 金额单位与数字出处一起核对，两类问题一次退回，避免多轮往返。
 	wording := moneyUnitFeedback(report, h.job.unitTexts())
 	if h.numberMode == numberCheckAudit || h.numberMode == numberCheckEnforce {
-		numbers = checkConclusionNumbers(report, h.numberLedger(), h.numberMode)
-		if numbers.Status == numberCheckUnmatched && h.numberMode == numberCheckEnforce {
+		numbers = h.checkNumbersAndOwners(report, h.numberMode)
+		if (numbers.Status == numberCheckUnmatched || len(numbers.Unclear) > 0) && h.numberMode == numberCheckEnforce {
 			h.mu.Lock()
 			if h.numberRejections < numberGateMaxRejects && !final {
 				h.numberRejections++
@@ -1693,7 +1703,9 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 				return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 			}
 			numbers.Rejections = h.numberRejections
-			numbers.Status = numberCheckUnverified
+			if numbers.Status == numberCheckUnmatched {
+				numbers.Status = numberCheckUnverified
+			}
 			h.mu.Unlock()
 		}
 	}
@@ -1801,6 +1813,9 @@ type analysisTopicMCPHandler struct {
 	numberRejections int
 	// designRejections 是因章节与设计思路不符而退回的次数。
 	designRejections int
+	// reviewing 为真时，提交后另有复核环节；pending 是留给修正智能体的数字、单位与趋势问题。
+	reviewing bool
+	pending   []conclusionIssue
 }
 
 func newAnalysisTopicMCPHandler(s *Server, title, topicDesign string, units []topicUnitConclusion, runner func(context.Context, []topicUnitConclusion) error) *analysisTopicMCPHandler {
@@ -1944,6 +1959,9 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 	}
 	if h.data != nil {
 		datasets := h.materialEntries()
+		if requiresYuan(h.amountTexts()...) {
+			payload["amountUnit"] = yuanNotice
+		}
 		payload["datasets"] = datasets
 		payload["missingDatasets"] = h.data.job.missing
 		payload["dataNotice"] = topicDataNotice
@@ -2016,6 +2034,7 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 	unitCount := len(h.units)
 	h.mu.Unlock()
 
+	rawArgs = normalizeSubmission(rawArgs, false)
 	var candidate topicSynthesisCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{

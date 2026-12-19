@@ -136,3 +136,16 @@ func TestComparableMeasures(t *testing.T) {
 		}
 	}
 }
+
+// TestReleasedWritingKeepsAmountUnit 发布后按锁定规则撰写时，「以元为单位」的要求仍然生效，单元与主题结论一致。
+func TestReleasedWritingKeepsAmountUnit(t *testing.T) {
+	opt := engine.RuleOptimization{StyleCards: []engine.RuleCard{{Title: "金额", Instruction: "金额以元为单位，保留两位小数。", Category: engine.CardDisplay}}}
+	job := compiledWritingJob("区域", "", opt, topicConclusionBlock{}, nil, nil)
+	topic := &analysisTopicMCPHandler{units: []topicUnitConclusion{{analysis: job}}}
+	plain := &analysisTopicMCPHandler{units: []topicUnitConclusion{{material: job}}}
+	for name, texts := range map[string][]string{"单元": job.unitTexts(), "主题": topic.amountTexts(), "含无设计思路单元的主题": plain.amountTexts()} {
+		if moneyUnitFeedback(&topicConclusionReport{Title: "收入 1,964.91 万元"}, texts) == "" {
+			t.Errorf("%s结论使用万元未被发现", name)
+		}
+	}
+}

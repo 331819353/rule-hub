@@ -222,6 +222,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		return err
 	})
 	handler.data, handler.owners = newTopicMaterials(title, topicDesign, units)
+	handler.reviewing = handler.data != nil
 	token, cleanup := s.mcp.register(mcpAnalysisDomain, meta, handler, mcpDefaultTokenTTL)
 	defer cleanup()
 
@@ -254,6 +255,9 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	})
 	if err != nil {
 		return nil, err
+	}
+	if handler.reviewing {
+		report = handler.review(ctx, meta, report)
 	}
 	return report, nil
 }

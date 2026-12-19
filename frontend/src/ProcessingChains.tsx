@@ -153,8 +153,14 @@ function CompositeDetails({ steps }: { steps: FlowStep[] }) {
 
 /** 被其他加工结果直接使用（作为输入或关联对象）的结果集编号：它们是中间步骤，不是最终输出。 */
 function consumedIds(items: FlowDataset[]): Set<string> {
+  // 与服务端 final_datasets.go 一致：规则（L、S）要求的结果又被取去算辅助数字时，仍是最终输出。
+  const implementing = (accept: (op: string) => boolean) => new Set(items.filter(item =>
+    item.steps.some(step => accept(step.op) && /(^|[、,，;； ])[LS]\d/.test(step.ruleRef ?? ''))).map(item => item.id))
+  const rules = implementing(() => true), outputs = implementing(op => op !== 'filter'), ranked = implementing(op => op === 'sort')
+  // 按规则排好顺序的主表又被其他规则引用时仍是最终输出；只重新排列、筛选或取字段的使用者除外。
+  const computes = (item: FlowDataset) => item.steps.some(step => !['sort', 'select', 'filter', 'limit'].includes(step.op))
   return new Set(items.flatMap(item => [item.input, ...item.steps.filter(step => step.op === 'join').map(step => textValue(step.detail?.with))]
-    .filter(id => id !== item.id)))
+    .filter(id => id !== item.id && ((rules.has(item.id) && !(ranked.has(id) && computes(item))) || !outputs.has(id)))))
 }
 
 /**
@@ -418,20 +424,21 @@ const dataPageSize = 50
  */
 /**
  * 小数列统一显示的位数：取该列实际出现的最多小数位，至少两位，使同列数值对齐、金额写全（133569.2 显示为 133,569.20）。
- * 全为整数的列不处理，年份、编码等不会被加上千分位。
+ * 整数类型的列不处理，年份、编码等不会被加上千分位。
  */
 function columnDecimals(column: { field: string; type?: string }, rows: Record<string, unknown>[]) {
   if (!numericColumn(column.type)) return undefined
   const digits = Math.max(0, ...rows.map(row => /^-?\d+\.(\d+)$/.exec(textValue(row[column.field]))?.[1].length ?? 0))
-  return digits ? Math.max(2, digits) : undefined
+  // 金额等小数列恰好都是整数时只加千分位，与同表其他金额写法一致；整数类型可能是年份、编码，保持原样。
+  return digits ? Math.max(2, digits) : /^(decimal|numeric|money)/i.test(column.type ?? '') ? 0 : undefined
 }
 
 /** 单元格文字。只补齐小数位与千分位，不改变数值；超出安全精度的数值原样显示。 */
 function cellText(value: unknown, decimals?: number) {
   const text = textValue(value)
-  const match = decimals ? /^(-?)(\d+)(?:\.(\d+))?$/.exec(text) : null
+  const match = decimals !== undefined ? /^(-?)(\d+)(?:\.(\d+))?$/.exec(text) : null
   if (!match) return text
-  return match[1] + match[2].replace(/\B(?=(\d{3})+$)/g, ',') + '.' + (match[3] ?? '').padEnd(decimals!, '0')
+  return match[1] + match[2].replace(/\B(?=(\d{3})+$)/g, ',') + (decimals ? '.' + (match[3] ?? '').padEnd(decimals, '0') : '')
 }
 
 export function ProcessedData({ items }: { items: ProcessedDataset[] }) {

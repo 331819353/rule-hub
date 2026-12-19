@@ -79,18 +79,15 @@ func reportRunStats(report *topicConclusionReport) (steps, rows int) {
 	if report == nil {
 		return 0, 0
 	}
-	consumed := map[string]bool{}
+	intermediate := intermediateIDs(report.ProcessedDatasets)
 	for _, p := range report.ProcessedDatasets {
 		if p.SupersededBy == "" {
 			// 一个结果集可以由多步加工得到，与发布确认、链路图按相同口径计步。
 			steps += max(len(p.Steps), 1)
-			for _, id := range p.upstream() {
-				consumed[id] = consumed[id] || id != p.ID
-			}
 		}
 	}
 	for _, p := range report.ProcessedDatasets {
-		if p.SupersededBy == "" && !consumed[p.ID] {
+		if p.SupersededBy == "" && !intermediate[p.ID] {
 			rows += p.RowCount
 		}
 	}

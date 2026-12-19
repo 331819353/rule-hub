@@ -35,6 +35,7 @@ func compiledWritingJob(title, design string, opt engine.RuleOptimization, metri
 			if card.Rendered() {
 				job.optimization.StyleCards = append(job.optimization.StyleCards, card)
 			}
+			job.requirements = append(job.requirements, card.Instruction)
 		}
 	}
 	add := func(in conclusionDatasetInput) {

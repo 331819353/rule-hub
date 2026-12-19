@@ -8,24 +8,38 @@ import (
 )
 
 // 规则写明「以元为单位」时，结论中的任何金额都不应改用万元、亿元。智能体撰写标题与概括时习惯换算成大单位，
-// 仅靠提示无法完全避免，因此在提交时核对，与数字核对一起退回修改。没有写明单位，或规则自己提到万元、亿元时不限制。
+// 仅靠提示无法完全避免，因此在提交时核对，与数字核对一起退回修改。没有写明单位，或规则要求以万元、亿元展示时不限制。
 
 var (
 	yuanRequired = regexp.MustCompile(`以\s*(?:人民币)?元\s*(?:为|作)?\s*(?:计量)?单位|单位\s*(?:统一)?\s*(?:为|是|用|：|:)\s*(?:人民币)?元(?:$|[^/／每])`)
-	largeMoney   = regexp.MustCompile(`[万亿]\s*元`)
-	// largeUnitNamed 覆盖「万元」与「以万为单位」两种写法。
-	largeUnitNamed = regexp.MustCompile(`[万亿]\s*元|以\s*[万亿]\s*为\s*单位`)
+	// convertedToYuan 匹配把来源金额换算为元的说明。
+	convertedToYuan = regexp.MustCompile(`(?:换算|折算|转换)(?:成|为|到)\s*(?:人民币)?元`)
+	largeMoney      = regexp.MustCompile(`[万亿]\s*元`)
+	// largeUnitShown 匹配要求以万元、亿元展示的写法。只说明来源单位（「预算单位是万元，换算成元」）不算。
+	largeUnitShown = regexp.MustCompile(`以\s*[万亿]\s*元?\s*(?:为|作)?\s*(?:计量)?单位|(?:换算|折算|转换)(?:成|为|到)\s*[万亿]\s*元|[万亿]\s*元\s*(?:来)?(?:展示|显示|表示|列示)|(?:展示|显示|列示)(?:成|为)\s*[万亿]\s*元`)
 )
 
 // requiresYuan 判断规则与设计思路是否统一要求金额以元为单位。
 func requiresYuan(texts ...string) bool {
 	all := strings.Join(texts, "\n")
-	return yuanRequired.MatchString(all) && !largeUnitNamed.MatchString(all)
+	if !yuanRequired.MatchString(all) {
+		return false
+	}
+	// 同一句中已说明换算为元的，万元只是来源数据的单位，不是展示要求。
+	for _, sentence := range strings.FieldsFunc(all, func(r rune) bool { return strings.ContainsRune("。；;\n", r) }) {
+		if largeUnitShown.MatchString(sentence) && !convertedToYuan.MatchString(sentence) {
+			return false
+		}
+	}
+	return true
 }
 
-// unitTexts 是分析单元中作者写明要求的文字：规则草稿与设计思路。
+// yuanNotice 随上下文告知智能体金额单位的要求，减少提交后的退回。
+const yuanNotice = "规则要求金额以元为单位：标题、正文与表格都写完整的元金额并使用千分位，不得改用万元或亿元。"
+
+// unitTexts 是分析单元中作者写明要求的文字：规则草稿与设计思路；发行版撰写时为已发布的规则。
 func (job *unitAnalysisJob) unitTexts() []string {
-	texts := []string{job.design}
+	texts := append([]string{job.design}, job.requirements...)
 	for _, rules := range [][]engine.AgentRule{job.logic, job.style} {
 		for _, rule := range rules {
 			if rule.Enabled {
@@ -36,26 +50,28 @@ func (job *unitAnalysisJob) unitTexts() []string {
 	return texts
 }
 
-// moneyUnitFeedback 列出不符合单位要求的位置；没有要求或没有问题时返回空串。
-func moneyUnitFeedback(report *topicConclusionReport, requirements []string) string {
+// moneyUnitFindings 逐段列出不符合单位要求的位置，每段文字只列第一处。
+func moneyUnitFindings(report *topicConclusionReport, requirements []string) []numberFinding {
 	if !requiresYuan(requirements...) {
-		return ""
+		return nil
 	}
-	var found []string
-	check := func(text string) {
-		plain := stripConclusionInlineHTML(text)
-		if at := largeMoney.FindStringIndex(plain); at != nil && len(found) < 8 {
-			before, after := []rune(plain[:at[0]]), []rune(plain[at[1]:])
-			found = append(found, "「"+string(before[max(0, len(before)-12):])+plain[at[0]:at[1]]+string(after[:min(len(after), 6)])+"」")
+	var out []numberFinding
+	for _, pt := range conclusionTexts(report) {
+		if at := largeMoney.FindStringIndex(pt[1]); at != nil {
+			before, after := []rune(pt[1][:at[0]]), []rune(pt[1][at[1]:])
+			unit := pt[1][at[0]:at[1]]
+			out = append(out, numberFinding{Path: pt[0], Text: unit, Context: string(before[max(0, len(before)-12):]) + unit + string(after[:min(len(after), 6)])})
 		}
 	}
-	check(report.Title)
-	for _, section := range report.Sections {
-		check(section.Heading)
-		for _, group := range append([][]string{section.Items, section.Columns}, section.Rows...) {
-			for _, text := range group {
-				check(text)
-			}
+	return out
+}
+
+// moneyUnitFeedback 列出不符合单位要求的位置；没有要求或没有问题时返回空串。
+func moneyUnitFeedback(report *topicConclusionReport, requirements []string) string {
+	var found []string
+	for _, f := range moneyUnitFindings(report, requirements) {
+		if len(found) < 8 {
+			found = append(found, "「"+f.Context+"」")
 		}
 	}
 	if len(found) == 0 {

@@ -132,7 +132,8 @@ func TestVerifyProcessingCatchesInjectedErrors(t *testing.T) {
 				{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}, {Field: "region", Op: "eq", Value: "华东"}}},
 				{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "金额合计", Op: "sum", Field: "amount"}}},
 			},
-			want: []string{"ASSERTION_FAILED:a3", "ASSERTION_FAILED:a4"},
+			// 规则没有写明只看华东，筛选值同时判为写死。
+			want: []string{"ASSERTION_FAILED:a3", "ASSERTION_FAILED:a4", "FILTER_VALUE_PINNED:"},
 		},
 	}
 	for _, tc := range cases {

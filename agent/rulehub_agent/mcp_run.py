@@ -63,6 +63,9 @@ SKILL_LABELS = {
     "operator-authoring": "算子编写",
     "operator-composition": "算子组合",
     "rule-review": "规则独立复核",
+    "claim-check": "比较用语核对",
+    "chain-recompute": "独立重算",
+    "conclusion-revision": "结论修正",
 }
 SUBMIT_TOOLS = {
     "rule-configuration": "submit_unit_conclusion",
@@ -73,6 +76,9 @@ SUBMIT_TOOLS = {
     "operator-authoring": "submit_operator",
     "operator-composition": "submit_composition",
     "rule-review": "submit_review",
+    "claim-check": "submit_claims",
+    "chain-recompute": "submit_recompute",
+    "conclusion-revision": "submit_revision",
 }
 CONTEXT_TOOLS = {
     "rule-configuration": "get_unit_context",
@@ -83,8 +89,11 @@ CONTEXT_TOOLS = {
     "operator-authoring": "get_operator_request",
     "operator-composition": "get_composition_request",
     "rule-review": "get_review_request",
+    "claim-check": "get_claim_task",
+    "chain-recompute": "get_unit_context",
+    "conclusion-revision": "get_revision_task",
 }
-CONTEXT_READ_TOOLS = {"get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+CONTEXT_READ_TOOLS = {"get_claim_task", "get_revision_task", "get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
     "process_dataset": "加工数据集",
@@ -117,6 +126,11 @@ TOOL_LABELS = {
     "submit_composition": "提交组合算子",
     "get_review_request": "读取待复核的规则",
     "submit_review": "提交复核结果",
+    "get_claim_task": "读取待核对的用语",
+    "submit_claims": "提交可计算的声明",
+    "submit_recompute": "提交独立重算",
+    "get_revision_task": "读取须修正的文字",
+    "submit_revision": "提交修正后的文字",
 }
 
 # 工具 → 业务步骤。页面按步骤向业务人员显示进度，不依赖日志文字；未列出的工具不改变当前步骤。
@@ -364,6 +378,7 @@ class RunState:
         self.submissions = 0
         self.rejected = 0
         self.tool_errors = 0
+        self.last_rejection = ""  # 最近一次退回的原因，运行失败时写入日志便于定位
         self.text_only_turns = 0
         self.context_loaded = False
         self.completed: dict[str, Any] | None = None
@@ -598,6 +613,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run = self.run
         run.rejected += 1
         run.tool_errors += 1
+        run.last_rejection = clip_activity(feedback, "head", 600)
         run.stage = "repairing"
         run.reset_stream()
         run.log(message, "repairing", step="revise")
@@ -762,6 +778,18 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取任务，只依据规则文字与字段字典完成，再调用 {submit} 一次性提交全部规则。\n"
                 f"- 字段只能取自字段字典；没有可写内容的规则也要提交空数组。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部规则，不要仅用纯文本结束。{suffix}")
+    if skill == "chain-recompute":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 process_dataset 落实全部逻辑规则后调用 {submit} 结束。不撰写结论，忽略上下文中与结论设计、版式有关的内容。\n"
+                f"- 能在同一轮完成的加工一起调用；不要输出分析过程。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正加工后重新提交，不要仅用纯文本结束。{suffix}")
+    if skill == "claim-check":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，把全部用语翻译成声明后调用 {submit} 一次提交。任务已给出数据行，能直接看清对象与字段时不要再查询。\n"
+                f"- 只如实翻译原文，不判断真假，不为让声明成立而调整范围、方向或个数。\n"
+                f"- 不要输出分析过程。若 {submit} 返回错误，只重新提交反馈列出的声明，不要仅用纯文本结束。{suffix}")
+    if skill == "conclusion-revision":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，改好后调用 {submit} 一次提交全部 edits。问题说明已给出事实时直接使用，不要重复查询。\n"
+                f"- 只改有问题的部分，其余文字、数字与行内 HTML 逐字保留；必须遵守 requirements。\n"
+                f"- 不要输出分析过程。若 {submit} 返回错误，请按反馈修正后重新提交全部 edits，不要仅用纯文本结束。{suffix}")
     if skill in ("operator-authoring", "operator-composition"):
         test = "test_operator" if skill == "operator-authoring" else "test_composition"
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取要求，写出完整内容后用 {test} 测试，"
@@ -797,6 +825,12 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
         body = f"先调用 {context} 读取任务（task 为 revise_statements 时只修订表述断言）。润色时读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
     elif skill == "rule-review":
         body = f"先调用 {context} 读取任务与规则文字，独立写出断言或判定逻辑，并通过 {submit} 提交全部规则。"
+    elif skill == "chain-recompute":
+        body = f"先调用 {context} 读取逻辑规则与数据集，只依据规则文字独立编排加工，落实全部规则后通过 {submit} 结束。"
+    elif skill == "claim-check":
+        body = f"先调用 {context} 读取结论文字与数据，把每个比较用语写成可计算的声明，并通过 {submit} 一次提交。"
+    elif skill == "conclusion-revision":
+        body = f"先调用 {context} 读取须修正的文字与问题，只改正有问题的部分，并通过 {submit} 提交全部修改。"
     elif skill == "operator-authoring":
         body = f"先调用 {context} 读取要求、模板与当前内容，写好或改好算子后用 test_operator 测试并修正，再通过 {submit} 提交。"
     elif skill == "operator-composition":
@@ -911,4 +945,5 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
                 "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "tokens": run.tokens,
-                "durationMs": int((time.monotonic() - run.started) * 1000)}, ensure_ascii=False))
+                "durationMs": int((time.monotonic() - run.started) * 1000),
+                **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))

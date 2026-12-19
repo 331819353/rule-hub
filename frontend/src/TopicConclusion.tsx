@@ -4,7 +4,7 @@ import { textValue } from './api'
 import { parseInlineHtml, stripInlineHtml, type InlineHtmlNode } from './conclusionHtml'
 import { ComparisonChart, type ComparisonRow } from './Visualization'
 import { TableScroll } from './ui'
-import { NumberCheckSummary, ProcessedDatasets, RecomputeSummary, VerificationSummary, type NumberCheck, type ProcessedDataset, type ProcessingVerification, type RecomputeCheck } from './ProcessedDatasets'
+import { ChainRecomputeSummary, ClaimCheckSummary, NumberCheckSummary, ProcessedDatasets, RecomputeSummary, VerificationSummary, type ChainRecompute, type ClaimCheck, type NumberCheck, type ProcessedDataset, type ProcessingVerification, type RecomputeCheck } from './ProcessedDatasets'
 
 export type ConclusionPart = { text: string; tone?: 'met' | 'below' | 'muted' | 'info' | 'warning' | 'critical' | 'emphasis' }
 
@@ -66,6 +66,8 @@ export type TopicConclusionReport = {
   processedDatasets?: ProcessedDataset[]
   verification?: ProcessingVerification
   numberCheck?: NumberCheck
+  claimCheck?: ClaimCheck
+  chainRecompute?: ChainRecompute
   recompute?: RecomputeCheck
   /** Why the conclusion was delivered without passing every check. */
   unverified?: string[]
@@ -228,6 +230,8 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}
     </section>)}</div>
     {report.numberCheck && <NumberCheckSummary check={report.numberCheck} />}
+    {report.chainRecompute && <ChainRecomputeSummary check={report.chainRecompute} />}
+    {report.claimCheck && <ClaimCheckSummary check={report.claimCheck} />}
     {report.recompute && <RecomputeSummary check={report.recompute} />}
     {report.verification && <VerificationSummary report={report.verification} />}
     {!hideProcessed && !!report.processedDatasets?.length && <ProcessedDatasets items={report.processedDatasets} />}

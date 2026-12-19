@@ -284,6 +284,10 @@ export type NumberCheck = {
   total: number
   matched: number
   unmatched?: NumberFinding[]
+  /** 有出处但用在了错误对象上的数字，source 说明原因。 */
+  misattributed?: NumberFinding[]
+  /** 占比对应不到总数、需要写明基数的数字。 */
+  unclear?: NumberFinding[]
   traced?: NumberFinding[]
   rejections?: number
 }
@@ -313,6 +317,18 @@ export function NumberCheckSummary({ check }: { check: NumberCheck }) {
           <span className="badge verify-warning">{item.text}</span> {item.context}
         </li>)}</ul>
       </section>}
+      {!!check.misattributed?.length && <section className="processed-dataset">
+        <strong>与所说对象不符（{check.misattributed.length}）</strong>
+        <ul className="rule-flow-notes">{check.misattributed.map((item, i) => <li key={i}>
+          <span className="badge verify-critical">{item.text}</span> {item.context}<span className="muted"> ← {item.source}</span>
+        </li>)}</ul>
+      </section>}
+      {!!check.unclear?.length && <section className="processed-dataset">
+        <strong>占比基数不清（{check.unclear.length}）</strong>
+        <ul className="rule-flow-notes">{check.unclear.map((item, i) => <li key={i}>
+          <span className="badge verify-warning">{item.text}</span> {item.context}<span className="muted"> ← {item.source}</span>
+        </li>)}</ul>
+      </section>}
       {!!check.traced?.length && <details className="processed-dataset">
         <summary>已溯源（{check.matched}）</summary>
         <ul className="rule-flow-notes">{check.traced.map((item, i) => <li key={i}>
@@ -321,6 +337,77 @@ export function NumberCheckSummary({ check }: { check: NumberCheck }) {
         </li>)}</ul>
       </details>}
     </div>
+  </details>
+}
+
+/** 编排时由另一个智能体只依据规则再算一遍，与本链结果的比较。 */
+export type ChainRecompute = {
+  status: 'agree' | 'differ' | 'notrun' | 'nothing' | string
+  compared: number
+  uncompared?: string[]
+  differences?: { ruleRef: string; measure: string; object?: string; current: string; independent: string }[]
+  notes?: string
+  millis: number
+}
+
+const chainRecomputeLabels: Record<string, { text: string; tone: string }> = {
+  agree: { text: '独立重算一致', tone: 'met' },
+  differ: { text: '独立重算结果不同', tone: 'warning' },
+  notrun: { text: '独立重算未完成', tone: 'info' },
+  nothing: { text: '独立重算无可比结果', tone: 'info' },
+}
+
+/** 列出两次编排结果不同的指标与对象。不同通常说明规则有两种理解，由作者确认口径后修改规则。 */
+export function ChainRecomputeSummary({ check }: { check: ChainRecompute }) {
+  const label = chainRecomputeLabels[check.status] ?? { text: check.status, tone: 'info' }
+  return <details className="rule-flow-disclosure" open={check.status === 'differ' || undefined}>
+    <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
+      {' '}{check.compared} 项指标一致{check.differences?.length ? ` · ${check.differences.length} 处不同` : ''}
+      {check.uncompared?.length ? ` · ${check.uncompared.length} 项无对应结果` : ''}</summary>
+    {!!check.differences?.length && <div className="table-scroll"><table>
+      <thead><tr><th>规则</th><th>指标</th><th>对象</th><th>本次编排</th><th>独立重算</th></tr></thead>
+      <tbody>{check.differences.map((item, i) => <tr key={i}><td>{item.ruleRef}</td><td>{item.measure}</td><td>{item.object || '—'}</td><td>{item.current}</td><td>{item.independent}</td></tr>)}</tbody>
+    </table></div>}
+    <ul className="rule-flow-notes">
+      {!!check.differences?.length && <li>独立重算也可能有误，平台不判断哪边正确。请对照规则确认口径；规则有两种理解时，写得更明确后重新编排。</li>}
+      {check.notes && <li>独立重算的说明：{check.notes}</li>}
+      {!!check.uncompared?.length && <li className="muted">无对应结果：{check.uncompared.join('、')}</li>}
+    </ul>
+  </details>
+}
+
+/** 交付前对「最高」「唯一」「均高于」等比较用语的核对与修正结果。 */
+export type ClaimCheck = {
+  status: 'passed' | 'unverified' | 'incomplete' | string
+  checked: number
+  skipped?: number
+  corrected?: number
+  /** 交付前发现不成立的用语与数据依据。 */
+  found?: string[]
+  remaining?: string[]
+  note?: string
+  millis: number
+}
+
+const claimCheckLabels: Record<string, { text: string; tone: string }> = {
+  passed: { text: '比较用语已核对', tone: 'met' },
+  unverified: { text: '比较用语与数据不符', tone: 'critical' },
+  incomplete: { text: '比较用语未核对完', tone: 'warning' },
+}
+
+/** 显示核对了多少处比较用语、修正了几处，以及仍不成立的用语与数据依据。 */
+export function ClaimCheckSummary({ check }: { check: ClaimCheck }) {
+  const label = claimCheckLabels[check.status] ?? { text: check.status, tone: 'info' }
+  return <details className="rule-flow-disclosure" open={check.status !== 'passed' || undefined}>
+    <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
+      {' '}按数据计算 {check.checked} 处{check.skipped ? ` · ${check.skipped} 处无法用本次数据核对` : ''}
+      {check.corrected ? ` · 已修正 ${check.corrected} 段文字` : ''}</summary>
+    <ul className="rule-flow-notes">
+      {check.note && <li>{check.note}</li>}
+      {check.remaining?.map((item, i) => <li key={i}>仍不成立：{item}</li>)}
+      {!check.remaining?.length && check.found?.map((item, i) => <li key={i}>已修正：{item}</li>)}
+      <li className="muted">用时 {(check.millis / 1000).toFixed(1)} 秒</li>
+    </ul>
   </details>
 }
 

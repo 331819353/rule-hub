@@ -68,7 +68,7 @@ func (s *Server) publicRequest(r *http.Request) bool {
 
 // 健康探测与内部 MCP 端点不携带对外 Host；内部 MCP 由短时 Scoped Execution Token 鉴权。
 func (s *Server) healthProbe(r *http.Request) bool {
-	return r.URL.Path == "/healthz" || r.URL.Path == mcpRuleConfigPath || r.URL.Path == mcpAnalysisTopicPath || r.URL.Path == mcpRecomputePath || r.URL.Path == mcpArbitrationPath || r.URL.Path == mcpRulePolishPath || r.URL.Path == mcpScriptAuthorPath || r.URL.Path == mcpComposePath || r.URL.Path == mcpRuleReviewPath
+	return r.URL.Path == "/healthz" || r.URL.Path == mcpRuleConfigPath || r.URL.Path == mcpAnalysisTopicPath || r.URL.Path == mcpRecomputePath || r.URL.Path == mcpArbitrationPath || r.URL.Path == mcpRulePolishPath || r.URL.Path == mcpScriptAuthorPath || r.URL.Path == mcpComposePath || r.URL.Path == mcpRuleReviewPath || r.URL.Path == mcpClaimCheckPath || r.URL.Path == mcpChainRecomputePath || r.URL.Path == mcpRevisionPath
 }
 
 func (s *Server) acceptsHost(r *http.Request) bool {

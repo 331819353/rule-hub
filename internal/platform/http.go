@@ -134,6 +134,11 @@ func asProblem(err error) *problem {
 		}
 		return &problem{Status: status, Code: execution.Code, Message: execution.Message, Field: execution.Field, Issues: execution.Issues}
 	}
+	// 浏览器切换页面会取消未完成的读取，不是平台故障，不按错误记录，避免掩盖真正的问题。
+	if errors.Is(err, context.Canceled) {
+		slog.Debug("request canceled by client")
+		return issue(499, "REQUEST_CANCELED", "请求已取消", "")
+	}
 	slog.Error("platform operation failed", "error", err)
 	return issue(500, "INTERNAL_ERROR", "暂时无法完成操作", "")
 }
@@ -266,6 +271,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == mcpRuleReviewPath {
 		s.serveMCP(w, r, mcpRuleReviewDomain)
+		return
+	}
+	if r.URL.Path == mcpChainRecomputePath {
+		s.serveMCP(w, r, mcpChainRecomputeDomain)
+		return
+	}
+	if r.URL.Path == mcpClaimCheckPath {
+		s.serveMCP(w, r, mcpClaimCheckDomain)
+		return
+	}
+	if r.URL.Path == mcpRevisionPath {
+		s.serveMCP(w, r, mcpRevisionDomain)
 		return
 	}
 	if r.URL.Path == mcpComposePath {

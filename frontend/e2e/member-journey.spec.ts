@@ -70,8 +70,11 @@ test('普通成员从登录到发布主题', async ({ page }) => {
     if (process.env.RULEHUB_JOURNEY_RULE) return
     const plain = text.replaceAll(',', '')
     for (const amount of ['133569.20', '128361.60', '99468.20']) expect(plain).toContain(amount)
-    expect(plain.indexOf('133569.20')).toBeLessThan(plain.indexOf('128361.60'))
-    expect(plain.indexOf('128361.60')).toBeLessThan(plain.indexOf('99468.20'))
+    // 规则约束的是结果列表的顺序。主题的版式由智能体决定，金额可能写在句子里，因此按行核对：须能依次读到华东、华南、华北及
+    // 各自的金额；列出区域与金额的表格另外核对行序。叙述文字提到区域的先后不受约束。
+    expect(plain, '应按销售额从高到低列出三区').toMatch(/华东[^\n]*133569\.20[\s\S]*?华南[^\n]*128361\.60[\s\S]*?华北[^\n]*99468\.20/)
+    const rows = [...plain.matchAll(/^(华东|华南|华北)\t.*?(133569\.20|128361\.60|99468\.20)/gm)].map(row => row[1])
+    expect(rows.join(''), '表格行序应按销售额从高到低').toMatch(/^(华东华南华北)*$/)
     expect.soft(text, '规则要求以元为单位').not.toContain('万元')
     expect.soft(text, '金额应使用千分位').toContain('133,569.20')
   }

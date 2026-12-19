@@ -59,6 +59,8 @@ type ledgerEntry struct {
 	abs   float64
 	kind  string
 	label string
+	// cell 表示来自结果行中的单元格，而不是行数、合计或计算结果。
+	cell bool
 }
 
 // numberLedger holds every number a conclusion may cite. Matching compares
@@ -104,7 +106,11 @@ func (l *numberLedger) addRows(rows []body, labels map[string]string, kind, pref
 			if label := labels[field]; label != "" {
 				name = label
 			}
+			before := len(l.entries)
 			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
+			if len(l.entries) > before {
+				l.entries[before].cell = true
+			}
 		}
 	}
 }
@@ -422,6 +428,9 @@ type numberCheckReport struct {
 	Unmatched  []numberFinding `json:"unmatched,omitempty"`
 	Traced     []numberFinding `json:"traced,omitempty"`
 	Rejections int             `json:"rejections,omitempty"`
+	// Misattributed 是有出处但用在了错误对象上的数字，Source 说明原因；Unclear 是占比基数不清、建议写明的数字。
+	Misattributed []numberFinding `json:"misattributed,omitempty"`
+	Unclear       []numberFinding `json:"unclear,omitempty"`
 }
 
 // numberFinding is one number in the conclusion, where it appears and, when
@@ -552,16 +561,44 @@ func numberContext(runes []rune, start, end int) string {
 // gateFeedback tells the agent which numbers lack a source and how to fix it.
 func (c *numberCheckReport) gateFeedback() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "结论中有 %d 个数字无法在本次加工结果集、查询结果或 compute 计算结果中找到出处，结论暂不交付：", c.Total-c.Matched)
-	for i, f := range c.Unmatched {
+	if c.Total > c.Matched {
+		c.untracedFeedback(&b)
+	}
+	c.ownerFeedback(&b, c.Misattributed, "处表述与数据不符，结论暂不交付：", "请按数据改正，并检查引用它的标题、小结与合计是否需要一并修改。")
+	c.ownerFeedback(&b, c.Unclear, "处占比与数量对应不上：", "请更正，或写明占比的基数。")
+	return b.String()
+}
+
+// ownerFeedback 逐条列出归属问题及其依据。
+func (c *numberCheckReport) ownerFeedback(b *strings.Builder, items []numberFinding, title, advice string) {
+	if len(items) == 0 {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(b, "结论中有 %d %s", len(items), title)
+	for i, f := range items {
 		if i == 10 {
-			fmt.Fprintf(&b, "\n…另有 %d 个", len(c.Unmatched)-10)
+			fmt.Fprintf(b, "\n…另有 %d 处", len(items)-10)
 			break
 		}
-		fmt.Fprintf(&b, "\n- 「%s」中的 %s", f.Context, f.Text)
+		fmt.Fprintf(b, "\n- 「%s」中的 %s：%s", f.Context, f.Text, f.Source)
+	}
+	b.WriteString("\n" + advice)
+}
+
+// untracedFeedback 列出找不到出处的数字。
+func (c *numberCheckReport) untracedFeedback(b *strings.Builder) {
+	fmt.Fprintf(b, "结论中有 %d 个数字无法在本次加工结果集、查询结果或 compute 计算结果中找到出处，结论暂不交付：", c.Total-c.Matched)
+	for i, f := range c.Unmatched {
+		if i == 10 {
+			fmt.Fprintf(b, "\n…另有 %d 个", len(c.Unmatched)-10)
+			break
+		}
+		fmt.Fprintf(b, "\n- 「%s」中的 %s", f.Context, f.Text)
 	}
 	b.WriteString("\n请从加工结果集或查询结果取数；占比、差额、增速、均值等派生数字先用 compute 计算再写入（展示时可四舍五入）；无法溯源的数字请删除或改写后重新提交。")
-	return b.String()
 }
 
 // computeLiteralAllowed reports whether a literal may appear in a compute

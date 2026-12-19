@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -552,13 +553,18 @@ func (k apiKey) discoverRelease(rq *request, t *tenantState, topic, kind string)
 	return nil, cfg, err
 }
 
-// releasedOutputs 返回一个发行版开放的接口；配置无法读取时只列结论。
-func releasedOutputs(t *tenantState, cfg serviceConfig) []serviceOutput {
+// releasedTopic 读取发行版锁定的主题配置。
+func releasedTopic(t *tenantState, cfg serviceConfig) (topicConfig, error) {
 	var raw json.RawMessage
 	if v := cfg.topicReference().storedSnapshot(t); v != nil {
 		raw = v.Config
 	}
-	topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(raw))
+	return configDecode[topicConfig](cfg.lockedTopicConfig(raw))
+}
+
+// releasedOutputs 返回一个发行版开放的接口；配置无法读取时只列结论。
+func releasedOutputs(t *tenantState, cfg serviceConfig) []serviceOutput {
+	topic, err := releasedTopic(t, cfg)
 	if err != nil {
 		return []serviceOutput{outputConclusions}
 	}
@@ -575,17 +581,19 @@ func (s *Server) discoverKeyTopics(rq *request, k apiKey) (body, error) {
 		if err != nil {
 			return nil, err
 		}
-		outputs := map[serviceOutput]int{}
+		outputs, name := map[serviceOutput]int{}, ""
 		for _, kind := range topicOutputKinds {
 			release, cfg, err := k.discoverRelease(rq, t, code, kind)
 			if err == nil {
+				topic, _ := releasedTopic(t, cfg)
+				name = cmp.Or(name, topic.Name)
 				for _, output := range releasedOutputs(t, cfg) {
 					outputs[output] = release.Version
 				}
 			}
 		}
 		if len(outputs) > 0 {
-			items = append(items, body{"topicCode": code, "outputs": outputs, "openapi": topicAPIPath(code) + "/openapi.json"})
+			items = append(items, body{"topicCode": code, "name": cmp.Or(name, code), "outputs": outputs, "openapi": topicAPIPath(code) + "/openapi.json"})
 		}
 	}
 	return body{"items": items}, nil
