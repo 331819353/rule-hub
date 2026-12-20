@@ -362,8 +362,10 @@ func interpretationIssues(report *topicConclusionReport, inputs []conclusionData
 			} else if problem := externalCauseProblem(line, inputs, stated); problem != "" {
 				problems = append(problems, problem)
 			}
-			if problem := shapeProblem(line, inputs); problem != "" {
-				problems = append(problems, problem)
+			for _, check := range []func(string, []conclusionDatasetInput) string{shapeProblem, peakRangeProblem, soleSourceProblem} {
+				if problem := check(line, inputs); problem != "" {
+					problems = append(problems, problem)
+				}
 			}
 			if collectiveEquality.MatchString(approximateEquality.ReplaceAllString(line, "")) {
 				problems = append(problems, "笼统的持平描述缺少逐一核对的对象。请列出确实相等的对象名称、指标和数值，有差异时说明差值，或去掉该比较。")
