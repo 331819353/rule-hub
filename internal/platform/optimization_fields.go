@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -67,6 +68,7 @@ const (
 // business name, original name, type and registered enumeration. It carries
 // no field id, because polishing never binds fields; bind-data-rules does.
 type optimizationField struct {
+	Unit       string `json:"unit,omitempty"`
 	Field      string `json:"field"`
 	Label      string `json:"label,omitempty"`
 	SourceName string `json:"sourceName,omitempty"`
@@ -75,7 +77,9 @@ type optimizationField struct {
 	// SampleValues are values an interface field showed when it was
 	// registered. Unlike Enum they are not exhaustive.
 	SampleValues []string `json:"sampleValues,omitempty"`
-	SortKey      bool     `json:"sortKey,omitempty"`
+	// SamplesPartial 表示取值只来自部分数据，可能还有未列出的取值。
+	SamplesPartial bool `json:"samplesPartial,omitempty"`
+	SortKey        bool `json:"sortKey,omitempty"`
 }
 
 // optimizationAPIInput is one request input an interface dataset always sends.
@@ -134,7 +138,7 @@ func (s *Server) optimizationDatasetFields(rq *request, cfg engine.Config) map[s
 			if binding.Registration != nil && binding.Table.OrganizationFieldID == "" {
 				samples = binding.Registration.SampleValues
 			}
-			entry.Fields = optimizationFields(binding.Table, columns, samples)
+			entry.Fields = optimizationFields(binding.Table, assetColumns(columns, binding.Asset), samples)
 			if len(entry.Fields) == 0 {
 				entry.Unavailable = "该数据集没有可用于规则的授权字段"
 			}
@@ -157,7 +161,7 @@ func optimizationFields(table engine.Table, columns []engine.Column, samples map
 		if len(fields) == maxOptimizationFields {
 			break
 		}
-		field := optimizationField{Field: candidate.Field, Label: candidate.Label, SourceName: candidate.SourceName, Type: candidate.Type, SortKey: candidate.SortKey}
+		field := optimizationField{Unit: fieldUnit(columns, candidate.Field), Field: candidate.Field, Label: candidate.Label, SourceName: candidate.SourceName, Type: candidate.Type, SortKey: candidate.SortKey}
 		if enum := registered[candidate.ID].Enum; len(enum) > 0 {
 			field.Enum = slices.Clone(enum[:min(len(enum), maxOptimizationEnumValues)])
 		} else if values := samples[candidate.ID]; len(values) > 0 {
@@ -220,9 +224,10 @@ func optimizationAPIInputs(rq *request, cfg engine.Config, ds engine.Dataset) []
 	return out
 }
 
-// enrichOptimizationDatasetSamples attaches distinct column values from small
-// database tables (<= 200 rows, non-truncated) during rule polishing when no
-// registered enum or discovery sample exists. optimizationDatasetFields stays
+// enrichOptimizationDatasetSamples attaches distinct column values from
+// database tables during rule polishing when no registered enum or discovery
+// sample exists, so conditions are written with values the field really takes
+// (工程渠道, not 工程). Values read from a truncated table are marked partial. optimizationDatasetFields stays
 // metadata-only for version-conflict equality checks.
 func (s *Server) enrichOptimizationDatasetSamples(rq *request, cfg engine.Config, base map[string]optimizationDataset) map[string]optimizationDataset {
 	if s == nil || s.store.db == nil || rq == nil || rq.tenant == nil {
@@ -235,7 +240,7 @@ func (s *Server) enrichOptimizationDatasetSamples(rq *request, cfg engine.Config
 		cloned.Fields = slices.Clone(v.Fields)
 		out[k] = cloned
 	}
-	const sampleRowLimit = 200
+	const sampleRowLimit = 5000
 	for _, ds := range sceneDatasets(cfg) {
 		scope := rulePreviewScope(cfg, ds.DatasetID)
 		entry, ok := out[scope]
@@ -252,8 +257,15 @@ func (s *Server) enrichOptimizationDatasetSamples(rq *request, cfg engine.Config
 		if !needsSample {
 			continue
 		}
-		res, err := s.executeDatasetQuery(rq, cfg, ds.DatasetID, grants, nil, engine.Options{Limit: sampleRowLimit}, true)
-		if err != nil || res.Truncated || res.ScanLimited || len(res.Rows) == 0 {
+		// 一个单元可有多个数据集，须先选定本数据集的表与字段，否则查询以「未登记结果表」失败，规则智能体只能猜测取值。
+		selected, ok := cfg.ForDataset(ds.DatasetID)
+		if !ok {
+			selected = cfg
+		}
+		res, err := s.executeDatasetQuery(rq, selected, ds.DatasetID, grants, nil, engine.Options{Limit: sampleRowLimit, ScanLimit: sampleRowLimit}, true)
+		if err != nil || len(res.Rows) == 0 {
+			// 没有实际取值时规则仍可润色，但条件只能凭文字猜测，留下日志便于定位。
+			slog.WarnContext(rq.r.Context(), "field samples unavailable", "dataset", entry.Name, "rows", len(res.Rows), "error", err)
 			continue
 		}
 		for fi := range entry.Fields {
@@ -282,7 +294,7 @@ func (s *Server) enrichOptimizationDatasetSamples(rq *request, cfg engine.Config
 			}
 			if !tooMany && len(vals) > 0 {
 				slices.Sort(vals)
-				f.SampleValues = vals
+				f.SampleValues, f.SamplesPartial = vals, res.Truncated || res.ScanLimited
 			}
 		}
 		out[scope] = entry

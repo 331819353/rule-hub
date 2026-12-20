@@ -34,6 +34,7 @@ const (
 	invariantUnitMixed  = "UNIT_MIXED"
 	invariantRateAvg    = "RATE_AVERAGED"
 	invariantLimitSort  = "LIMIT_WITHOUT_SORT"
+	invariantShareFull  = "SHARE_ALWAYS_FULL"
 )
 
 // parentFieldPattern recognizes the parent column of a hierarchy table by its
@@ -77,6 +78,7 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 			checkDeriveUnits(p, step, columns, report)
 		}
 	}
+	checkConstantShares(p, report)
 	if aggregatesRows(p) {
 		if !checkHierarchy(p, src, report) {
 			checkTotalRows(p, src, report)
@@ -320,4 +322,38 @@ func firstRuleRef(p *processedDataset) string {
 		}
 	}
 	return ""
+}
+
+// constantRatio 找出分子与分母为同一字段的比率。它在每个分组中都等于倍数本身，常见于把「各类占全部的比例」误写成
+// 分组内的比率，结果每行都是 100%。
+func constantRatio(steps []mcpProcessStep) string {
+	for i, step := range steps {
+		for _, m := range step.Metrics {
+			field := strings.TrimSpace(m.Field)
+			if strings.EqualFold(strings.TrimSpace(m.Op), "ratio_of_sums") && field != "" && field == strings.TrimSpace(m.Denominator) {
+				return fmt.Sprintf("第 %d 步的比率「%s」分子与分母都是「%s」，每个分组都会得到相同的值。各组占全部的比例请先用 sum 汇总，再用 window 的 share（不写 partitionBy，scale 为 100）计算。", i+1, m.Alias, field)
+			}
+		}
+	}
+	return ""
+}
+
+// checkConstantShares 提示占比列每一行都是 100%：多个对象各占全部，通常是分母取错。分区内只有一个对象时也会如此，
+// 因此只提示，不判为失败。
+func checkConstantShares(p *processedDataset, report *verificationReport) {
+	if len(p.Rows) < 2 {
+		return
+	}
+	for _, c := range p.Columns {
+		if !shareField.MatchString(c.Field) && !shareField.MatchString(c.Label) {
+			continue
+		}
+		full := !slices.ContainsFunc(p.Rows, func(r body) bool {
+			v, ok := parseMCPRat(r[c.Field])
+			return !ok || v.RatString() != "100" && v.RatString() != "1"
+		})
+		if full {
+			report.warn(invariantShareFull, "", p.ID, "", fmt.Sprintf("%s 的「%s」在 %d 行中都是 100%%。占比的分母应是全部对象（或所在分区）的合计，请确认没有用本行自身作分母。", p.ID, c.Field, len(p.Rows)))
+		}
+	}
 }

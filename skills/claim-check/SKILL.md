@@ -11,6 +11,7 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 
 1. 调用 `get_claim_task`：`texts` 是待核对的文字，`phrases` 是其中需要核对的用语；`datasets` 是可用数据（含字段与前几行）；`parameters` 是本次参数。
 2. 为每个 phrase 写一条声明。数据行已经给出，通常不需要查询；看不出对象写法或行数较多时才用 `query_dataset`。
+   `phrases` 由固定词表找出，不一定齐全。同一段文字中还有其他能用数据判断真假的说法（谁贡献更大、两个指标的关系、主要来自哪些对象、是否集中）时，一并写成声明，`quote` 逐字取自原文；纯属建议、假设或业务背景的不写。
 3. 调用 `submit_claims` **一次提交全部声明**。退回时只重新提交反馈列出的声明。
 
 ## 二、如何翻译
@@ -18,6 +19,7 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 - 严格照原文的意思写，**不要为了让声明成立而调整范围、方向或个数**。即使你看出原文是错的，也照原文写。
 - `quote` 逐字取自原文并包含该 phrase，带上能看清含义的几个字，例如「规模回落至仅高于2月的年内次低水平」。同一用语出现多次且含义不同，各写一条。
 - 范围以原文为准：「年内」是当年全部月份，「三个区域中」是全部区域，「7 月以来」只含 7 月及以后（用 `steps` 的 `filter` 限定）。
+- 数据集带 `scopeNotice` 时，它是未筛选的原始数据：先用 `steps` 的 `filter` 加上其中的条件，再核对名次。
 - 指标以原文为准，选择含该指标的数据集。数据中没有现成字段而能由字段算出时，用 `steps` 派生，例如件单价 `{"op":"derive","field":"件单价","expr":"{销售额} / {销售件数}"}`；需要先汇总时用 `aggregate`。
 
 **`rank` 与 `compare` 必须写 `subject`**，说明是哪一行（字段与取值照抄数据行）。完整写法：
@@ -33,12 +35,17 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 | 毛利率最高 | `rank`，`order=desc`，`position=1` |
 | 年内次低 | `rank`，`order=asc`，`position=2` |
 | 第三高 | `rank`，`order=desc`，`position=3` |
+| 厨电在四个区域均为最小 | `rank`，`within="区域"`，`subject={"产品线":"厨电"}`，`order=asc`，`position=1`；数据须每个「区域＋产品线」一行，需要时先用 `steps` 汇总 |
+| 单均收入随订单规模递减、规模越大增速越低 | `relation`，`measure="单均收入"`，`againstMeasure="订单数"`，`op=opposite`（同向写 `same`） |
+| 差距主要来自华东与华南 | 每个对象各写一条 `rank`：先用 `steps` 算出原文所说的差距，`order=desc`，`position` 为它应在的名次（两个对象即第 1 与第 2，按原文先后） |
+| 绝对增量对整体贡献有限 | 先用 `steps` 派生原文所说的指标（增量就算增量，不用规模代替），写 `rank`，`order=asc`，`position=1` |
 | 居首、领跑、领先 | `rank`，`order=desc`，`position=1`；垫底、末位为 `asc` 第 1 |
 | 四个区域中三个超预算 | `count`，`conditions=[{"field":"达成率","op":"gt","value":100}]`，`expected=3` |
 | 冰箱是唯一下滑的产品线 | `count`，`expected=1`，并以 `subject` 指明冰箱 |
 | 各产品线均增长 | `count`，`all=true` |
 | 华南均高于华东和华北 | `compare`，`op=gt`，`against` 列出华东、华北 |
 | 11 月毛利率低于全年 28.87% | `compare`，`op=lt`，`againstValue=28.87`（原文写明的数字，单位与数据字段一致） |
+| 华东毛利率高于整体（全国、合计） | `compare`，`op=gt`，`againstOverall=true`，数据集选带 `overall` 的那一份；不要自己汇总 |
 | 华东高于平均 | `compare`，`op=gt`，`againstAverage=true` |
 | 销售额占比高于件数占比 | `compare`，`op=gt`，`againstMeasure` 为件数占比字段 |
 

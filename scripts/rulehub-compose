@@ -1,8 +1,28 @@
 #!/bin/sh
-# 默认只读取项目 .env。可选的外部凭据文件由 Compose 解析，项目配置优先。
-# 只提取文件路径，不把 .env 当成 shell 脚本执行，也不管理外部数据库容器。
+# 统一使用 Docker Compose。只调整本进程的 PATH，避免本机同名兼容命令接管启动。
 set -eu
 cd "$(dirname "$0")/.."
+if [ -n "${HOME:-}" ] && [ -x "$HOME/.orbstack/bin/docker" ]; then
+    export PATH="$HOME/.orbstack/bin:$PATH"
+fi
+case "$(docker --version 2>/dev/null)" in
+    "Docker version "*) ;;
+    *) echo "请安装 Docker CLI 和 Docker Compose，并检查 PATH。" >&2; exit 1 ;;
+esac
+
+# 配置检查支持离线使用。操作容器前核实当前上下文所连的引擎，防止误用兼容套接字。
+case "${1:-}" in
+    config|version|help|--help) ;;
+    *)
+        engine="$(docker version --format '{{.Server.Platform.Name}}')"
+        case "$engine" in
+            *Docker*) ;;
+            *) echo "当前上下文未连接 Docker Engine，请检查 docker context 和 DOCKER_HOST。" >&2; exit 1 ;;
+        esac
+        ;;
+esac
+
+# 只提取外部凭据文件路径，交由 Compose 解析，项目 .env 优先。脚本不管理数据库容器。
 credentials="${RULEHUB_CREDENTIALS_ENV:-}"
 if [ -z "$credentials" ] && [ -f .env ]; then
     credentials="$(sed -n 's/^RULEHUB_CREDENTIALS_ENV=//p' .env | tail -n 1)"
@@ -11,4 +31,4 @@ if [ -n "$credentials" ]; then
     test -r "$credentials" || { echo "无法读取 RULEHUB_CREDENTIALS_ENV" >&2; exit 1; }
     set -- --env-file "$credentials" --env-file .env "$@"
 fi
-exec podman compose "$@"
+exec docker compose "$@"

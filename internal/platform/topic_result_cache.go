@@ -39,7 +39,7 @@ func (s *Server) topicCacheEntry(rq *request, at time.Time, topic topicConfig, c
 	}
 	// Publication choices, descriptive text, and legacy cache toggles are independent of the analysis.
 	topic.Outputs, topic.Description, topic.DailyCacheEnabled = nil, "", false
-	identity := fingerprint([]any{fingerprint(s.cursorKey), rq.tenant.ID, code, operation, selectors,
+	identity := fingerprint([]any{"final-materials-v16", fingerprint(s.cursorKey), rq.tenant.ID, code, operation, selectors,
 		actor, rq.account.issuer, rq.ownerMode, rq.admin(), rq.apiKeyID, scope, topic, manifest, params, rq.tenant.ParameterAssets})
 	entry := newDailyCacheEntry(s.dailyCache, at, "topic-result", identity)
 	return topicCacheEntry{dailyCacheEntry: entry, dataScope: scope, manifest: manifest}

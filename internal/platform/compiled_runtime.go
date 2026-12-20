@@ -755,7 +755,7 @@ func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclu
 			continue
 		}
 		name := effectDatasetName(ds, sample.table.Name, i)
-		unit.material.add(in.unit.Code, unit.Unit, rulePreviewScope(in.cfg, ds.DatasetID), name, sample)
+		unit.material.add(in.unit.Code, unit.Unit, rulePreviewScope(in.cfg, ds.DatasetID), name, sample.withUnits(rq.tenant))
 		count := fmt.Sprint(len(sample.Rows))
 		id := in.unit.Code + "/" + ds.DatasetID + "/rows"
 		f := engine.VerifiedFact{ID: id, Section: in.unit.Code, Block: "count", Object: ds.DatasetID, Metric: "rows", Definition: name + "授权记录数", DecisionValue: count, DisplayValue: count + " 条", Unit: " 条", Evidence: []string{ds.DatasetID + "/" + id}, Complete: true}

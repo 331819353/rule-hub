@@ -152,6 +152,7 @@ func (h *rulePolishMCPHandler) call(_ context.Context, name string, rawArgs json
 
 // submit 先给出逐项可修正的问题（覆盖、分组、类别），再按平台既有规则校验结构、适用范围与断言。
 func (h *rulePolishMCPHandler) submit(rawArgs json.RawMessage) mcpToolResult {
+	rawArgs = normalizePolish(rawArgs)
 	errs := append(polishSubmissionIssues(rawArgs, h.task.Sent, h.task.Fields), metricIssues(rawArgs, h.task)...)
 	if len(errs) > 0 {
 		feedback := "润色结果未通过校验，请修正后重新提交全部内容：\n- " + strings.Join(errs, "\n- ")
@@ -406,6 +407,7 @@ func (s *Server) runRulePolish(ctx context.Context, meta mcpSessionMeta, task ru
 	ctx = context.WithValue(ctx, piBudgetKey{}, rulePolishAttemptBudget)
 	ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, time.Duration(0))
 	reqBody := unifiedAgentRequest{
+		accepted:       func() bool { return handler.accepted() != nil },
 		Skill:          mcpRulePolishDomain,
 		MCPURL:         s.mcpEndpointURL(mcpRulePolishDomain),
 		ExecutionToken: token,

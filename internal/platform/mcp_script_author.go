@@ -338,7 +338,8 @@ func (s *Server) runScriptAuthor(ctx context.Context, meta mcpSessionMeta, title
 	started := time.Now()
 	var returned json.RawMessage
 	err := agent.runSkillWithActivity(ctx, unifiedAgentRequest{
-		Skill: domain, MCPURL: s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: title, Mode: meta.Mode},
+		accepted: func() bool { return handler.accepted() != nil },
+		Skill:    domain, MCPURL: s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: title, Mode: meta.Mode},
 	}, &returned, activity, func() error {
 		if handler.accepted() == nil {
 			return invalidPiOutput()

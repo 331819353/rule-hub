@@ -30,6 +30,8 @@ func datasetOrdinal(id string) int {
 // the unit's design, its rules (polished + drafts), and the authorized rows of
 // every dataset that could be read. Both rule previews and topic executions build one.
 type unitAnalysisJob struct {
+	// replayed 保留本次重放的步骤来源和行引用，不传给模型或对外接口。
+	replayed      []*processedDataset
 	title, design string
 	logic, style  []engine.AgentRule
 	optimization  *engine.RuleOptimization
@@ -122,6 +124,9 @@ func unverifiedReasons(r *topicConclusionReport) []string {
 			out = append(out, fmt.Sprintf("%d 个加工结果集使用了 SQL 步骤或没有保留行号的自订算子，缺少逐行血缘，按规则的逐行断言未能执行", v.Downgraded))
 		}
 	}
+	if check := r.ClaimCheck; check != nil && (check.Status == claimsUnverified || len(check.Remaining) > 0) {
+		out = append(out, "结论中仍有表述与数据不符")
+	}
 	if n := r.NumberCheck; n != nil && (n.Status == numberCheckUnverified || n.Status == numberCheckUnmatched) {
 		if len(n.Unmatched) > 0 || len(n.Misattributed) == 0 {
 			out = append(out, fmt.Sprintf("%d 个数字未能对应到加工或查询结果", len(n.Unmatched)))
@@ -167,7 +172,12 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	}
 	// 新请求禁止启动内嵌数据库重算或数值仲裁。保留原有数字台账和行级核验。
 	handler.recomputeMode = recomputeOff
-	defer func() { job.developed = handler.developed }()
+	defer func() {
+		job.developed = handler.developed
+		if job.orchestrating {
+			slog.InfoContext(ctx, "unit processing statistics", "title", job.title, "aggregate_hits", handler.reuse.aggregatesReused(), "call_hits", handler.reuse.callsReused())
+		}
+	}()
 
 	// runStage executes one agent session against a stage handler with its
 	// own scoped token. label names the stage in activity messages; notes go
@@ -199,7 +209,13 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 			ctx = context.WithValue(ctx, piDatasetLabelKey{}, strings.TrimSpace(name+" · "+label))
 		}
 		reqBody := unifiedAgentRequest{
-			Skill:          mcpRuleConfigDomain,
+			Skill: mcpRuleConfigDomain,
+			accepted: func() bool {
+				if stage.stage == unitStageGroup {
+					return stage.groupFinding(stage.group) != nil
+				}
+				return stage.acceptedReport() != nil
+			},
 			MCPURL:         s.mcpEndpointURL(mcpRuleConfigDomain),
 			ExecutionToken: token,
 			Task: &unifiedAgentTask{
@@ -222,7 +238,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 				report = accepted
 				return nil
 			}
-			if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
+			if !job.orchestrating && strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
 				r := returned
 				report = &r
 				return nil
@@ -250,7 +266,24 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		report, err = runStage(ctx, handler, "", job.missing)
 	}
 	if err == nil && report != nil && job.orchestrating {
-		report = s.reviewUnitConclusion(ctx, handler, report)
+		// 没有实现核心计算时，不再复核替代分析的文字，也不把它写入预览、缓存或链路版本。
+		if reason := unsupportedCalculation(job.optimization, report); reason != "" {
+			err = issue(422, "CALCULATION_INCOMPLETE", reason, "/datasets")
+			report = nil
+		} else {
+			// 显式签收的简报已核验，其他草稿按终表核对或逐句复核，最后统一汇合独立重算。
+			if !report.bound {
+				if bound := handler.boundUnitBrief(ctx, report); bound != nil {
+					report = bound
+				} else {
+					report = s.reviewUnitConclusion(ctx, handler, report)
+				}
+			}
+			if reason := handler.limitedOutputProblem(report); reason != "" {
+				report = nil
+				err = issue(422, "CALCULATION_INCOMPLETE", "结论超出规则限定的展示范围，请重新编排。", "/agentLogicRules")
+			}
+		}
 	}
 	if recomputed != nil {
 		if err != nil || report == nil {
@@ -277,7 +310,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v12", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v29", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
@@ -401,7 +434,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			dsPartial := datasetPartial{DatasetID: ds.DatasetID, Name: name, partialRead: *partial}
 			job.missing = append(job.missing, dsPartial.note())
 		}
-		job.add(scene.Code, cfg.Name, scope, name, sample)
+		job.add(scene.Code, cfg.Name, scope, name, sample.withUnits(rq.tenant))
 		samples = append(samples, sample)
 		run.SourceRows += len(sample.Rows)
 		status["status"], status["rows"] = "processed", len(sample.Rows)
@@ -418,7 +451,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if s.skillAgent() == nil {
 		return nil, 0, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
-	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，智能体正在通过规则配置 MCP 查数并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
+	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("已读取 %d/%d 个数据集的全量数据，正在按规则计算并撰写单元结论。", len(job.inputs), len(datasets))); err != nil {
 		return nil, 0, err
 	}
 	job.semantic = s.operatorSimilarity(ctx, rq.tenant.ID, rq.account.user)

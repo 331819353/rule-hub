@@ -206,6 +206,11 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 		}
 	}
 
+	// 规则在同一份结果上共同生效：各数据集的筛选范围只算一次，供下面逐条核对时取交集。
+	scopes := map[string]map[string]ruleRowScope{}
+	for _, in := range inputs {
+		scopes[in.ID] = ruleRowScopes(cards, in)
+	}
 	for _, card := range cards {
 		rv := ruleVerification{RuleRef: card.ID, Title: card.Card.Title, Level: "none", Datasets: card.Datasets}
 		if len(card.Assertions) > 0 {
@@ -260,7 +265,13 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				carried := false
 				evaluated := false
 				for i, p := range impls {
-					results[i] = evaluateAssertion(a, in, p)
+					results[i] = evaluateAssertionWithin(a, in, p, assertionScope(card.ID, p, scopes[ds]))
+					if results[i].Status == assertionFailed && (a.Kind == engine.AssertionCovers || a.Kind == engine.AssertionTotal) {
+						if other := uncheckableFilter(card.ID, p, cards, scopes[ds]); other != "" {
+							results[i].Status = assertionNotApplicable
+							results[i].Detail = fmt.Sprintf("结果还经过规则 %s 的筛选，该规则没有可逐行核对的条件，无法判断完整性与合计", other)
+						}
+					}
 					results[i].Source = card.AssertionSource
 					if !results[i].missingField {
 						carried = true
@@ -287,6 +298,10 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 					case assertionFailed:
 						report.fail("ASSERTION_FAILED", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s「%s」在 %s 上未通过：%s", card.ID, a.ID, a.Description, p.ID, res.Detail))
 					case assertionNotApplicable:
+						// 合计因规则自身的筛选而不可比，是预期情况而不是待修正的问题；作为提示会让智能体反复重做同样的加工。
+						if res.truncatedSkip && p.BeforeGroupFilter != nil {
+							continue
+						}
 						report.warn("ASSERTION_NOT_APPLICABLE", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s 无法在 %s 上检查：%s", card.ID, a.ID, p.ID, res.Detail))
 					}
 				}
@@ -304,6 +319,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 		report.Rules = append(report.Rules, rv)
 	}
 
+	checkOutputScopes(cards, byID, active, waivers, &report)
 	summarizeCoverage(&report)
 	switch {
 	case len(report.Failures) > 0:
@@ -326,6 +342,39 @@ func (r *verificationReport) warn(code, rule, dataset, assertion, message string
 	if len(r.Warnings) < verificationMaxIssues {
 		r.Warnings = append(r.Warnings, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
 	}
+}
+
+// missingCalculation 区分「说明了无需加工的理由」和「实际算出了要求的指标」。
+// 展示格式、渲染及只约束文案的规则可以不经过链路。计算卡和需要入链的指标必须至少有一份实现，
+// 跨数据集的规则可以只在承载指标的数据集上计算。字段提示本身不作为阻断条件。
+func missingCalculation(opt *engine.RuleOptimization, report *verificationReport) string {
+	if opt == nil {
+		return ""
+	}
+	if report == nil {
+		report = &verificationReport{}
+	}
+	implemented := map[string]bool{}
+	for _, rule := range report.Rules {
+		if len(rule.Implementations) > 0 {
+			implemented[rule.RuleRef] = true
+		}
+	}
+	var missing []string
+	for i, card := range opt.LogicCards {
+		if card.Category == engine.CardCalculation && !implemented["L"+strconv.Itoa(i+1)] {
+			missing = append(missing, "「"+card.Title+"」")
+		}
+	}
+	for i, metric := range opt.Metrics {
+		if metric.Chained() && !implemented[metricRef(i)] {
+			missing = append(missing, "「"+metric.Name+"」")
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return incompleteMessage(strings.Join(missing, "、"))
 }
 
 // ruleRefs 拆出一步标注的全部规则编号：组合算子一步可以实现多条规则，写作「L1、L2」。
@@ -352,6 +401,12 @@ func implementations(active []*processedDataset, rule, source string) []*process
 // original source rows: the rows that contributed to the result (lineage) and
 // the rows the processing started from (InputSource).
 func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *processedDataset) assertionResult {
+	return evaluateAssertionWithin(a, src, p, nil)
+}
+
+// evaluateAssertionWithin 在 scope 范围内核对断言：covers 与 total 不计入其他规则已排除的源行（见 rule_scope.go）。
+// scope 为 nil 时按全部输入行核对。
+func evaluateAssertionWithin(a engine.RuleAssertion, src conclusionDatasetInput, p *processedDataset, scope func(row int) bool) assertionResult {
 	res := assertionResult{ID: a.ID, Kind: a.Kind, Description: a.Description, Dataset: src.ID, Processed: p.ID}
 	conds, err := compileAssertionConditions(src, a.Conditions)
 	if err != nil {
@@ -365,6 +420,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		}
 		return matchConditions(src.Rows[row-1], conds, anyMatch)
 	}
+	excluded := func(row int) bool { return scope != nil && !scope(row) }
 	contributing := map[int]bool{}
 	for _, lineage := range p.Lineage {
 		for _, r := range lineage {
@@ -402,11 +458,17 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		}
 		res.Detail = fmt.Sprintf("参与结果的 %d 行源数据中有 %d 行%s（源行 %s）", len(contributing), len(offenders), verb, sampleRowList(offenders))
 	case engine.AssertionCovers:
-		scope := ""
-		if limited && p.BeforeLimit != nil {
+		stage := ""
+		if p.BeforeGroupFilter != nil {
+			// 按汇总结果筛去的对象不是漏取：规则要求先算全再筛选，因此核对筛选之前是否取全。
+			contributing = map[int]bool{}
+			for _, r := range p.BeforeGroupFilter {
+				contributing[r] = true
+			}
+		} else if limited && p.BeforeLimit != nil {
 			// 只因取前几行而减少的结果，按截取之前纳入的行核对；能证明没有漏行就算通过，否则仍按无法核对处理，
 			// 因为排序类规则与筛选规则在同一条链路中时，缺少的行可能是别的规则排除的。
-			scope, contributing = "截取前，", map[int]bool{}
+			stage, contributing = "截取前，", map[int]bool{}
 			for _, r := range p.BeforeLimit {
 				contributing[r] = true
 			}
@@ -418,6 +480,9 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		var missing []int
 		expected := 0
 		for _, r := range p.InputSource {
+			if excluded(r) {
+				continue
+			}
 			if matches(r) || len(conds) == 0 {
 				expected++
 				if !contributing[r] {
@@ -427,10 +492,10 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		}
 		if len(missing) == 0 {
 			res.Status = assertionPassed
-			res.Detail = scope + fmt.Sprintf("应纳入的 %d 行源数据均已纳入", expected)
+			res.Detail = stage + fmt.Sprintf("应纳入的 %d 行源数据均已纳入", expected)
 			return res
 		}
-		if scope != "" {
+		if stage != "" {
 			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），无法核对完整性"
 			return res
 		}
@@ -443,8 +508,8 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 			res.missingField = true
 			return res
 		}
-		if limited {
-			res.Status, res.Detail = assertionNotApplicable, "结果经过截取（limit 或按名次筛选），合计无法与全量重算对比"
+		if limited || p.BeforeGroupFilter != nil {
+			res.Status, res.Detail = assertionNotApplicable, "结果只保留了部分对象（取前几名，或按汇总结果筛选），合计无法与全量重算对比"
 			res.truncatedSkip = true
 			return res
 		}
@@ -465,7 +530,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 			}
 		}
 		for _, r := range p.InputSource {
-			if len(conds) > 0 && !matches(r) {
+			if excluded(r) || len(conds) > 0 && !matches(r) {
 				continue
 			}
 			if count {
@@ -474,7 +539,8 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 				expected.Add(expected, v)
 			}
 		}
-		if d := assertionDivisor(a); d != nil {
+		from, to := fieldUnit(src.Columns, sourceField), fieldUnit(p.Columns, resultField)
+		if d := unitAssertionDivisor(a, from, to); d != nil {
 			expected.Quo(expected, d)
 		}
 		if ratClose(actual, expected) {
@@ -485,7 +551,7 @@ func evaluateAssertion(a engine.RuleAssertion, src conclusionDatasetInput, p *pr
 		// An assertion declared without divideBy may still name the result's
 		// unit (「销售额万元」, 「÷10000 折算为万元」); the result is then correct when
 		// it matches the source sum converted into that unit.
-		if a.DivideBy == 0 && !count {
+		if a.DivideBy == 0 && !count && from == "" {
 			if unit, d := impliedResultUnit(a); d != nil {
 				converted := new(big.Rat).Quo(expected, d)
 				if ratClose(actual, converted) {

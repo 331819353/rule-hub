@@ -34,8 +34,9 @@ type conclusionRevisionHandler struct {
 	// recheck 核对修改后的整份结论，返回须继续修改的说明；空串为通过。
 	recheck func(*topicConclusionReport) string
 
-	mu      sync.Mutex
-	revised *topicConclusionReport
+	mu         sync.Mutex
+	revised    *topicConclusionReport
+	unresolved bool // 最后一次仍有校验错误时，不能标成已修正。
 	// kept 是经判断保留原文的路径与理由。
 	kept map[string]string
 }
@@ -135,7 +136,7 @@ func (h *conclusionRevisionHandler) submit(rawArgs json.RawMessage) mcpToolResul
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback + "\n只能修改 edits 中的文字，请重新提交全部 edits。"})
 	}
 	h.mu.Lock()
-	h.revised, h.kept = next, kept
+	h.revised, h.kept, h.unresolved = next, kept, feedback != ""
 	h.mu.Unlock()
 	return mcpToolOK(body{"accepted": true, "conclusion": body{"edits": len(h.issues)}})
 }
@@ -168,6 +169,47 @@ func (report *topicConclusionReport) dropFaultySentences() bool {
 		}
 	}
 	return changed
+}
+
+// dropDisputed 删去正文中仍不成立的判断所在的句子，返回无法以删句解决的问题：位于标题、表格，或删去后整段为空。
+func (report *topicConclusionReport) dropDisputed(pending []conclusionIssue, wrong []falseClaim, inputs []conclusionDatasetInput) ([]conclusionIssue, []falseClaim) {
+	drop := func(path string, faulty func(sentence string) bool) bool {
+		if !strings.Contains(path, "/items/") {
+			return false
+		}
+		var kept []string
+		dropped := false
+		for _, sentence := range strings.SplitAfter(*report.textAt(path), "。") {
+			if faulty(stripConclusionInlineHTML(sentence)) {
+				dropped = true
+				continue
+			}
+			kept = append(kept, sentence)
+		}
+		next := sanitizeAndClipConclusionText(strings.Join(kept, ""), 8000)
+		if !dropped || strings.TrimSpace(stripConclusionInlineHTML(next)) == "" {
+			return false
+		}
+		report.replaceText(path, next)
+		return true
+	}
+	var issues []conclusionIssue
+	for _, p := range pending {
+		// 逐句重新检查，只删去触发问题的那一句。
+		if !drop(p.Path, func(sentence string) bool {
+			one := &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "核对", Layout: "bullets", Items: []string{sentence}}}}
+			return len(interpretationIssues(one, inputs)) > 0
+		}) {
+			issues = append(issues, p)
+		}
+	}
+	var claims []falseClaim
+	for _, w := range wrong {
+		if !drop(w.path, func(sentence string) bool { return strings.Contains(sentence, w.quote) }) {
+			claims = append(claims, w)
+		}
+	}
+	return issues, claims
 }
 
 // clone 复制结论的文字部分，修改副本不影响原稿。

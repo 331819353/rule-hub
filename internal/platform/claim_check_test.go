@@ -217,3 +217,66 @@ func TestFinalRevisionDropsFaultySentence(t *testing.T) {
 		t.Fatalf("只有一句的段落应保留并如实标记: %+v", got.NumberCheck)
 	}
 }
+
+// TestClaimReturn 退回只发布计数。重复问题须调整反馈，不能因为多次尝试就自动判为通过。
+func TestClaimReturn(t *testing.T) {
+	h := &claimCheckHandler{data: claimData(), texts: findClaimTexts(items("南区销售额最高。"), nil), claims: map[string]conclusionClaim{}, doubted: map[string]bool{}}
+	calls := 0
+	h.onReturn = func(attempt, count int) {
+		calls++
+		if attempt != calls || count != 1 {
+			t.Errorf("进度和实际退回不一致 %d/%d", attempt, count)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		reply := h.submit(json.RawMessage(`{"claims":[]}`))
+		raw, _ := json.Marshal(reply)
+		if !reply.IsError || h.finished() || strings.Contains(string(raw), "上次返回的问题没有改变") != (i == 1) {
+			t.Fatalf("重复核对错误没有正确反馈 %s", raw)
+		}
+	}
+	if calls != 2 {
+		t.Error("漏报退回")
+	}
+}
+
+// TestFinalClaimCoverage 最后一次交付允许保留已核对部分，但漏答的用语必须列为未核对。
+func TestFinalClaimCoverage(t *testing.T) {
+	report := items("华东销售额最高，华北最低。")
+	h := &claimCheckHandler{data: claimData(), texts: findClaimTexts(report, nil), claims: map[string]conclusionClaim{}, doubted: map[string]bool{}}
+	r := h.submit(json.RawMessage(`{"platformFinalSubmission":true,"claims":[{"text":"t1","quote":"最高","kind":"rank","dataset":"d3","measure":"销售额","subject":{"区域":"华东"},"order":"desc","position":1}]}`))
+	checked, skipped, wrong := h.results()
+	if r.IsError || checked != 1 || skipped != 1 || len(wrong) != 0 {
+		t.Fatalf("应保留最高并标明最低漏核，checked=%d skipped=%d wrong=%v", checked, skipped, wrong)
+	}
+}
+
+// TestEqualityClaims 逐一校验多个参照对象，不能因为其中两个持平，就断言所有对象都相同。
+func TestEqualityClaims(t *testing.T) {
+	data := claimData()
+	const phrase = "华北销售件数与另两区持平"
+	texts := findClaimTexts(items(phrase), nil)
+	if len(texts) != 1 || !slices.Contains(texts[0].Phrases, "持平") {
+		t.Fatal("漏掉持平声明")
+	}
+	c := conclusionClaim{Quote: phrase, Kind: claimCompare, Op: "eq", Dataset: "d3", Measure: "销售件数", Subject: body{"区域": "华北"}, Against: []map[string]any{{"区域": "华南"}, {"区域": "华东"}}}
+	for i, other := range []string{"42", "36"} {
+		data.job.inputs[2].Rows[0]["销售件数"] = other
+		data.job.inputs[2].Rows[1]["销售件数"] = "36"
+		if v, err := data.evaluateClaim(c); err != nil || v.OK != (i == 1) {
+			t.Errorf("%+v %v", v, err)
+		}
+	}
+	c.Op = "lt"
+	if _, err := data.evaluateClaim(c); err == nil {
+		t.Fatal("不能用小于证明持平")
+	}
+	c.Op = "eq"
+	c.Against = []map[string]any{c.Subject}
+	if _, err := data.evaluateClaim(c); err == nil {
+		t.Fatal("自己与自己不能证明持平")
+	}
+	if got := findClaimTexts(items("两区订单量基本持平"), nil); len(got) > 0 {
+		t.Fatal("没有约定阈值时不能把近似写法当作精确相等")
+	}
+}

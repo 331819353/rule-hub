@@ -57,6 +57,8 @@ type topicConclusionEvidence struct {
 // topicConclusionReport is a unit or topic conclusion: a title, laid-out
 // sections, the evidence it cites and optional styled runs per text path.
 type topicConclusionReport struct {
+	// bound 仅由服务端在本次会话签收已核验的终表简报时设置，不能通过外部 JSON 传递。
+	bound      bool
 	Method     string                      `json:"method,omitempty"`
 	Title      string                      `json:"title"`
 	Sections   []topicConclusionBlock      `json:"sections"`

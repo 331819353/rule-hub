@@ -3,6 +3,7 @@ package platform
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -172,4 +173,105 @@ func decodeNumbers(raw []byte, dst any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	return decoder.Decode(dst)
+}
+
+// conclusionTableIssue 在补空格与截断列之前校验提交。标量列表会被规范成许多单列行，
+// 无法从中可靠恢复每个对象的完整数据。历史快照中这一错位已被填成整片破折号，同样不能发布。
+// 允许合法的单列、个别空值和零值。整张表没有可用的指标时，请改为说明数据缺口。
+func conclusionTableIssue(sections []topicConclusionBlock) string {
+	for i, section := range sections {
+		if section.Layout != "table" || len(section.Rows) == 0 {
+			continue
+		}
+		width := len(section.Columns)
+		if width == 0 || len(nonBlankStyled(section.Columns, 12)) != width {
+			return fmt.Sprintf("第 %d 个板块的表头应有 1 至 12 个非空列名，请核对后重新提交。", i+1)
+		}
+		hasValue := false
+		for j, row := range section.Rows {
+			if len(row) != width {
+				return fmt.Sprintf("第 %d 个板块的表格第 %d 行有 %d 格，表头有 %d 列。请按最终结果重新提交完整的二维数组，每个对象一行，与表头逐列对应。", i+1, j+1, len(row), width)
+			}
+			for _, cell := range row[1:] {
+				switch strings.TrimSpace(stripConclusionInlineHTML(cell)) {
+				case "", "-", "—", "–":
+				default:
+					hasValue = true
+				}
+			}
+		}
+		if width > 1 && !hasValue {
+			return fmt.Sprintf("第 %d 个板块的表格仅首列有内容。请按最终结果重新提交完整的二维数组，每个对象一行；确无数据时改用文字说明。", i+1)
+		}
+	}
+	return ""
+}
+
+// normalizePolish 整理润色结果：样式规则末尾「其余不标注」之类没有任何样式的条目去掉。
+// 渲染按顺序取第一条命中的规则，排在前面的空样式条目用来豁免部分对象，有实际作用，仍退回由润色者改写条件。
+func normalizePolish(raw json.RawMessage) json.RawMessage {
+	var args map[string]any
+	if decodeNumbers(raw, &args) != nil || args == nil {
+		return raw
+	}
+	changed := false
+	for _, key := range []string{"logicCards", "styleCards"} {
+		cards, _ := args[key].([]any)
+		for _, item := range cards {
+			card, _ := item.(map[string]any)
+			renders, _ := card["renders"].([]any)
+			for len(renders) > 1 && emptyRender(renders[len(renders)-1]) {
+				renders = renders[:len(renders)-1]
+				card["renders"], changed = renders, true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(args)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// emptyRender 判断一条渲染规则是否没有设置任何样式。
+func emptyRender(v any) bool {
+	r, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	bold, _ := r["bold"].(bool)
+	return !bold && strings.TrimSpace(scalarText(r["color"])) == "" && strings.TrimSpace(scalarText(r["badge"])) == ""
+}
+
+// decodeEncodedArguments 还原被编码成字符串的列表与对象参数。只处理工具声明为 array 或 object 的顶层参数，
+// 声明为文字的参数即使内容像 JSON 也保持原样。在 MCP 入口统一处理，各技能不必分别容错。
+func decodeEncodedArguments(raw json.RawMessage, schema body) json.RawMessage {
+	properties, _ := schema["properties"].(body)
+	var args map[string]json.RawMessage
+	if len(properties) == 0 || json.Unmarshal(raw, &args) != nil {
+		return raw
+	}
+	changed := false
+	for key, value := range args {
+		property, _ := properties[key].(body)
+		opening := map[any]string{"array": "[", "object": "{"}[property["type"]]
+		var text string
+		if opening == "" || json.Unmarshal(value, &text) != nil {
+			continue
+		}
+		if text = strings.TrimSpace(text); strings.HasPrefix(text, opening) && json.Valid([]byte(text)) {
+			args[key], changed = json.RawMessage(text), true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(args)
+	if err != nil {
+		return raw
+	}
+	return out
 }

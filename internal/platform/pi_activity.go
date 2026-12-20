@@ -3,10 +3,12 @@ package platform
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -23,7 +25,7 @@ type piActivity struct {
 
 // activitySteps 是可以传到页面的业务步骤：读取、加工、核对、分析、撰写、提交核对、修正、独立复核、试算。
 var activitySteps = map[string]bool{
-	"read": true, "process": true, "check": true, "analyze": true, "write": true, "submit": true, "revise": true, "review": true, "test": true,
+	"read": true, "process": true, "check": true, "analyze": true, "write": true, "submit": true, "revise": true, "review": true, "test": true, "verifyText": true, "recompute": true, "reviewCalc": true, "reviewWording": true,
 }
 
 // activityForStep 让一段子任务的全部日志归到同一业务步骤，避免子任务自己的读取、提交让主进度来回跳动。
@@ -230,4 +232,28 @@ func relayPiSSE(reader io.Reader, relay conclusionRelay) ([]byte, error) {
 		return nil, piTransportFailure(err)
 	}
 	return nil, invalidPiOutput()
+}
+
+// 只提取进度中的计数，不将工具入参、查询返回值、调试信息或模型草稿透传到页面。
+var writtenCount = regexp.MustCompile("已写 ([0-9]{1,9}) 字")
+var receivedCount = regexp.MustCompile("^已收到 [0-9]{1,9} 个片段。$")
+
+// publicAgentActivity 保留可验证的业务步骤与进度计数。未识别的步骤沿用上一阶段，避免展示内部动作。
+func publicAgentActivity(event piActivity) piActivity {
+	if receivedCount.MatchString(event.Message) {
+		return event
+	}
+	count := writtenCount.FindString(event.Message)
+	event.Message = map[string]string{
+		"read": "正在读取要求与可用数据。", "process": "正在按规则加工数据。", "analyze": "正在分析数据。",
+		"check": "正在核对计算结果。", "write": "正在整理内容。", "submit": "正在核对提交内容。",
+		"revise": "正在修正核对发现的问题。", "test": "正在试算。",
+	}[event.Step]
+	if event.Message == "" {
+		event.Message = cmp.Or(map[string]string{"planning": "正在准备下一步。", "executing": "正在处理当前步骤。", "validating": "正在核对结果。", "repairing": "正在处理核对发现的问题。", "reviewing": "正在复核结果。", "retrying": "本次请求未完成，正在重试。"}[event.Stage], "正在处理。")
+	}
+	if count != "" && (event.Step == "write" || event.Step == "process") {
+		event.Message += "（" + count + "）"
+	}
+	return event
 }

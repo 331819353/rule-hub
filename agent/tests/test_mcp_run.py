@@ -17,7 +17,8 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
 from rulehub_agent.conclusion_stream import ConclusionHtmlStream, ConclusionStreamParser, conclusion_answer_html, public_conclusion
-from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, run_mcp_skill
+from rulehub_agent.mcp_client import McpTool
+from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, RunState, run_mcp_skill
 
 CONCLUSION = {"title": "出院人次分析", "sections": [
     {"heading": "总体", "layout": "bullets", "items": ["共 <strong>12</strong> 人", "环比上升"]},
@@ -234,6 +235,21 @@ async def turn_limit() -> None:
     raise AssertionError("expected failure")
 
 
+def repeated_calls() -> None:
+    """重复识别：同一结果第二次被沿用起终止；不同结果各自计数；参数与结果都相同的其他调用第二次起提示。"""
+    tools = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "process_dataset", "submit_unit_conclusion")]
+    run = RunState(request(), RunEvents(), None, tools)
+    assert run.reuse_stop({"dataset": "p1"}) == "" and run.reuse_stop(None) == ""
+    assert run.reuse_stop({"dataset": "p1", "reused": True}) == ""
+    assert run.reuse_stop({"dataset": "p2", "reused": True}) == ""
+    assert "p1" in run.reuse_stop({"dataset": "p1", "reused": True})
+    assert run.repeat_notice("verify_processing", {}, False, "a") == ""
+    assert run.repeat_notice("verify_processing", {}, False, "b") == ""
+    assert "第 2 次" in run.repeat_notice("verify_processing", {}, False, "b")
+    run.record("compute", "缺少出处")
+    assert run.trace == ["compute✗缺少出处"]
+
+
 def parser_roundtrip() -> None:
     """结论解析器：任意切分方式下增量拼接结果相同，转义与代理对正确。"""
     text = json.dumps({"title": "a\\n\"b\" 😀", "sections": [{"heading": "h", "layout": "paragraphs", "items": ["x\ny"], "extra": [1, {"k": "v"}]}]})
@@ -295,6 +311,7 @@ async def responses() -> None:
 
 async def main() -> None:
     parser_roundtrip()
+    repeated_calls()
     await happy_path()
     await unauthorized()
     await turn_limit()

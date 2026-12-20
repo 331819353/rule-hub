@@ -146,7 +146,7 @@ func qualifyRuleStatements(ctx context.Context, result *engine.RuleOptimization,
 	}
 	var independent map[string][]statementBranchSpec
 	if reader != nil {
-		notify(fmt.Sprintf("正在由独立阅读者仅依据规则原文梳理 %d 条规则的表述判定逻辑。", len(cards)))
+		notify(fmt.Sprintf("正在独立核对 %d 条规则的表述条件。", len(cards)))
 		var err error
 		if independent, err = reader.readBranches(ctx, cards, fields, params, result.StatementContext); err != nil {
 			slog.WarnContext(ctx, "statement reader failed", "error", err)
@@ -165,7 +165,7 @@ func qualifyRuleStatements(ctx context.Context, result *engine.RuleOptimization,
 		}
 		best, bestScore := card.Statements, stmtScore(q)
 		for round := 1; round <= stmtMaxRevisions && len(findings) > 0 && reader != nil && ctx.Err() == nil; round++ {
-			notify(fmt.Sprintf("规则「%s」的表述断言在抽样数据上发现 %d 个问题，正在进行第 %d 轮修订。", card.Title, len(findings), round))
+			notify(fmt.Sprintf("规则「%s」的表述条件在抽样数据上发现 %d 个问题，正在进行第 %d 轮修订。", card.Title, len(findings), round))
 			q.Rounds = round
 			revised, err := reader.reviseStatements(ctx, c, best, findings, fields, params, result.StatementContext)
 			if err != nil {

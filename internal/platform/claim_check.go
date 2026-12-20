@@ -17,17 +17,22 @@ import (
 // 智能体只负责对应到数据集、对象与指标，不判断对错。
 
 const (
-	claimRank    = "rank"    // 某对象按指标排第几：最高、次低、第三高、居首
-	claimCount   = "count"   // 满足条件的有几个：三个超预算、唯一下滑、均未达标
-	claimCompare = "compare" // 某对象的指标与其他对象或另一指标相比
-	claimSkip    = "skip"    // 无法用本次数据核对，须写明原因
+	claimRank     = "rank"     // 某对象按指标排第几：最高、次低、第三高、居首
+	claimCount    = "count"    // 满足条件的有几个：三个超预算、唯一下滑、均未达标
+	claimCompare  = "compare"  // 某对象的指标与其他对象或另一指标相比
+	claimRelation = "relation" // 两个指标在各对象间同向或反向：越大越低、随规模递减
+	claimSkip     = "skip"     // 无法用本次数据核对，须写明原因
 
 	claimMaxSteps = 8  // 声明中的准备步骤数
 	claimFactRows = 12 // 计算依据中最多列出的行数
 )
 
 // claimPhrase 匹配需要核对的比较用语。「平均」「均价」不是比较；「连续回落」等区间趋势由 trend_claims.go 核对。
-var claimPhrase = regexp.MustCompile(`最[高低大小多少快慢好差强弱佳优]|次[高低大小]|第[一二三四五六七八九十\d]+[高低大小多]|排名第[一二三四五六七八九十\d]+|居首|首位|垫底|末位|领先|领跑|唯一|仅有|全部(?:超|未|低|高|下|上|实|达)|均(?:高于|低于|超|未|实现|同比|环比|较|达|为正|为负|下滑|下降|增长|上升)|[一二两三四五六七八九十][个条类家](?:区域|产品线|渠道|大区|门店|品类|产品|省|城市|部门)?(?:[^，。；、\d]{0,6}在[^，。；]{1,8}以[上下]|(?:均|都|合计)?(?:超|未|达[标成到]|低于|高于|不足|下滑|下降|增长|上升|回落))|仅[^，。；、\d次有]{1,6}(?:超|未|达[标成到]|下滑|下降|增长|上升|回落|为正|为负)|仅次于|创[^，。；]{0,6}新[高低]|高于|低于|多于|少于|优于|不及`)
+var claimPhrase = regexp.MustCompile(`最[高低大小多少快慢好差强弱佳优]|次[高低大小]|第[一二三四五六七八九十\d]+[高低大小多]|排名第[一二三四五六七八九十\d]+|居首|首位|垫底|末位|领先|领跑|唯一|仅有|全部(?:超|未|低|高|下|上|实|达)|均(?:高于|低于|超|未|实现|同比|环比|较|达|为正|为负|下滑|下降|增长|上升)|[一二两三四五六七八九十][个条类家](?:区域|产品线|渠道|大区|门店|品类|产品|省|城市|部门)?(?:[^，。；、\d]{0,6}在[^，。；]{1,8}以[上下]|(?:均|都|合计)?(?:超|未|达[标成到]|低于|高于|不足|下滑|下降|增长|上升|回落))|仅[^，。；、\d次有]{1,6}(?:超|未|达[标成到]|下滑|下降|增长|上升|回落|为正|为负)|仅次于|创[^，。；]{0,6}新[高低]|高于|低于|多于|少于|优于|不及|持平|相等|相同|主要(?:来自|来源于|由|源[于自])|贡献(?:最大|最小|突出|过半|较[大小])|(?:贡献|拉动|作用|影响)(?:较为|相对|十分|非常)?有限|递[增减]|[同反]向|越[大高多小低少][^，。；]{0,10}越[大高多小低少]`)
+
+// 「基本持平」没有给出容差时不能当作数学等式，精确比较只取明确的相等表述。
+var approximateEquality = regexp.MustCompile(`(?:基本|大致|大体|近乎|几乎|约|接近|并非|不)(?:持平|相等|相同)`)
+var exactEquality = regexp.MustCompile(`持平|相等|相同`)
 
 // claimCounting 匹配说明个数或全体的用语。
 var claimCounting = regexp.MustCompile(`唯一|仅|只有|全(?:部|都|线|数|超|未|达)|均|都|各|皆|没有|无一|[一二两三四五六七八九十\d]+\s*[个条类家项]`)
@@ -47,6 +52,8 @@ type conclusionClaim struct {
 	// Order 与 Position 用于 rank：desc 为从高到低，第 1 即最高。
 	Order    string `json:"order,omitempty"`
 	Position int    `json:"position,omitempty"`
+	// Within 用于 rank：原文说「在每个区域都最低」时填分组字段，逐组核对该对象的名次，每组都符合才成立。
+	Within string `json:"within,omitempty"`
 	// Conditions 与 Expected 用于 count；All 表示原文称全部对象都满足。
 	Conditions []mcpDatasetFilter `json:"conditions,omitempty"`
 	Match      string             `json:"match,omitempty"`
@@ -57,8 +64,10 @@ type conclusionClaim struct {
 	Against        []map[string]any `json:"against,omitempty"`
 	AgainstMeasure string           `json:"againstMeasure,omitempty"`
 	// AgainstValue 是原文写明的数字（「低于全年 28.87%」），AgainstAverage 表示与全部对象的平均值相比。
-	AgainstValue   any    `json:"againstValue,omitempty"`
-	AgainstAverage bool   `json:"againstAverage,omitempty"`
+	AgainstValue   any  `json:"againstValue,omitempty"`
+	AgainstAverage bool `json:"againstAverage,omitempty"`
+	// AgainstOverall 表示与各对象合并后的整体值相比，由平台按同一口径重算，不取各对象的平均。
+	AgainstOverall bool   `json:"againstOverall,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 }
 
@@ -83,7 +92,7 @@ func findClaimTexts(report *topicConclusionReport, only map[string]bool) []claim
 			continue
 		}
 		var phrases []string
-		for _, p := range claimPhrase.FindAllString(text, -1) {
+		for _, p := range claimPhrase.FindAllString(approximateEquality.ReplaceAllString(text, ""), -1) {
 			if !slices.Contains(phrases, p) {
 				phrases = append(phrases, p)
 			}
@@ -142,6 +151,10 @@ func (h *ruleConfigMCPHandler) claimRows(c conclusionClaim, extra ...mcpProcessS
 	out, err := executeMCPProcessWith("", in, mcpProcessDatasetArgs{Dataset: c.Dataset, Steps: steps}, h.resolveDataset)
 	if err != nil {
 		return in, err
+	}
+	// 只派生或排序时对象范围不变，整体值仍适用；筛选或重新汇总后不再沿用。
+	if slices.ContainsFunc(steps, func(s mcpProcessStep) bool { return s.Op != "derive" && s.Op != "sort" && s.Op != "select" }) {
+		in.overall = nil
 	}
 	in.Columns, in.Rows = out.Columns, out.Rows
 	return in, nil
@@ -259,13 +272,15 @@ func (h *ruleConfigMCPHandler) evaluateClaim(c conclusionClaim) (claimVerdict, e
 		v, err = h.evaluateCount(c)
 	case claimCompare:
 		v, err = h.evaluateCompare(c)
+	case claimRelation:
+		v, err = h.evaluateRelation(c)
 	case claimSkip:
 		if strings.TrimSpace(c.Reason) == "" {
 			return claimVerdict{}, fmt.Errorf("kind=skip 时请在 reason 写明为什么无法用本次数据核对")
 		}
 		return claimVerdict{OK: true}, nil
 	default:
-		return claimVerdict{}, fmt.Errorf("kind 只能是 rank、count、compare 或 skip")
+		return claimVerdict{}, fmt.Errorf("kind 只能是 rank、count、compare、relation 或 skip")
 	}
 	if err == nil {
 		v.Fact = h.basis(c) + v.Fact
@@ -281,6 +296,9 @@ func (h *ruleConfigMCPHandler) evaluateRank(c conclusionClaim) (claimVerdict, er
 	in, err := h.claimRows(c)
 	if err != nil {
 		return claimVerdict{}, err
+	}
+	if c.Within != "" {
+		return h.rankWithin(c, in)
 	}
 	col, err := claimColumn(in, c.Measure)
 	if err != nil {
@@ -369,8 +387,15 @@ func (h *ruleConfigMCPHandler) evaluateCount(c conclusionClaim) (claimVerdict, e
 
 // evaluateCompare 核对大小关系。须与列出的每个对象都成立。
 func (h *ruleConfigMCPHandler) evaluateCompare(c conclusionClaim) (claimVerdict, error) {
-	if c.Op != "gt" && c.Op != "lt" || len(c.Against) == 0 && c.AgainstMeasure == "" && c.AgainstValue == nil && !c.AgainstAverage {
-		return claimVerdict{}, fmt.Errorf("compare 须给出 op（gt 高于、lt 低于）以及 against（其他对象）、againstMeasure（同一对象的另一字段）、againstValue（原文写明的数字）或 againstAverage 之一")
+	if c.Op != "gt" && c.Op != "lt" && c.Op != "eq" || len(c.Against) == 0 && c.AgainstMeasure == "" && c.AgainstValue == nil && !c.AgainstAverage && !c.AgainstOverall {
+		return claimVerdict{}, fmt.Errorf("compare 须给出 op（gt 高于、lt 低于、eq 相等）以及 against（其他对象）、againstMeasure（同一对象的另一字段）、againstValue（原文写明的数字）、againstOverall（整体值）或 againstAverage 之一")
+	}
+	if exactEquality.MatchString(approximateEquality.ReplaceAllString(c.Quote, "")) && c.Op != "eq" {
+		return claimVerdict{}, fmt.Errorf("持平或相等须按 eq 逐一比较各对象，多个判断请拆开引用")
+	}
+	// 对数值、均值与其他对象使用同一有理数比较，不能用首个相等对象代表整组。
+	matches := func(order int) bool {
+		return c.Op == "eq" && order == 0 || c.Op == "gt" && order > 0 || c.Op == "lt" && order < 0
 	}
 	in, err := h.claimRows(c)
 	if err != nil {
@@ -403,15 +428,25 @@ func (h *ruleConfigMCPHandler) evaluateCompare(c conclusionClaim) (claimVerdict,
 			return claimVerdict{}, fmt.Errorf("againstValue 须是数字，与数据中该字段的单位一致")
 		}
 		facts = append(facts, fmt.Sprintf("原文写明的数字 %v", c.AgainstValue))
-		if order := own.Cmp(v); c.Op == "gt" && order <= 0 || c.Op == "lt" && order >= 0 {
+		if !matches(own.Cmp(v)) {
+			out.OK = false
+		}
+	}
+	// 「整体毛利率」「全国达成率」是加权口径，用各对象的简单平均代替会误判。原文没有说平均时按整体值核对。
+	if c.AgainstAverage && !strings.Contains(c.Quote, "平均") && !strings.Contains(c.Quote, "均值") {
+		c.AgainstAverage, c.AgainstOverall = false, true
+	}
+	if c.AgainstOverall {
+		whole := overallFor(in, c.Measure)
+		if whole == nil {
+			return claimVerdict{}, fmt.Errorf("数据集 %s 没有「%s」的整体值；请改用带 overall 的数据集，或用 againstValue 填写原文写明的整体数值", c.Dataset, c.Measure)
+		}
+		facts = append(facts, "整体 "+whole.FloatString(2))
+		if !matches(own.Cmp(whole)) && !(c.Op == "eq" && own.FloatString(2) == whole.FloatString(2)) {
 			out.OK = false
 		}
 	}
 	if c.AgainstAverage {
-		// 「整体毛利率」「全国达成率」是加权口径，用各对象的简单平均代替会误判。
-		if !strings.Contains(c.Quote, "平均") && !strings.Contains(c.Quote, "均值") {
-			return claimVerdict{}, fmt.Errorf("原文没有说平均，不能用 againstAverage；与整体或全国相比时，用 againstValue 填写结论或数据中的整体数值，或用 steps 汇总得出")
-		}
 		col, _ := claimColumn(in, c.Measure)
 		total, n := new(big.Rat), int64(0)
 		for _, row := range in.Rows {
@@ -422,7 +457,7 @@ func (h *ruleConfigMCPHandler) evaluateCompare(c conclusionClaim) (claimVerdict,
 		}
 		average := total.Quo(total, big.NewRat(max(n, 1), 1))
 		facts = append(facts, fmt.Sprintf("%d 个对象平均 %s", n, average.FloatString(2)))
-		if order := own.Cmp(average); c.Op == "gt" && order <= 0 || c.Op == "lt" && order >= 0 {
+		if !matches(own.Cmp(average)) {
 			out.OK = false
 		}
 	}
@@ -434,15 +469,70 @@ func (h *ruleConfigMCPHandler) evaluateCompare(c conclusionClaim) (claimVerdict,
 		}
 	}
 	for _, other := range others {
+		if c.Op == "eq" && measure == c.Measure {
+			left, _ := claimSubject(in, c.Subject)
+			if right, err := claimSubject(in, other); err == nil && left == right {
+				return claimVerdict{}, fmt.Errorf("相等比较必须指定另一个对象或指标")
+			}
+		}
 		v, text, err := value(other, measure)
 		if err != nil {
 			return claimVerdict{}, err
 		}
 		facts = append(facts, text)
-		if order := own.Cmp(v); c.Op == "gt" && order <= 0 || c.Op == "lt" && order >= 0 {
+		if !matches(own.Cmp(v)) {
 			out.OK = false
 		}
 	}
 	out.Fact = strings.Join(facts, "；")
 	return out, nil
+}
+
+// rankWithin 逐组核对名次：「厨电在四个区域均为最小」要求每个区域内厨电都排在最低。各组分别按 evaluateRank 计算，
+// 任何一组不符合或缺少该对象都不成立。
+func (h *ruleConfigMCPHandler) rankWithin(c conclusionClaim, in conclusionDatasetInput) (claimVerdict, error) {
+	by, err := claimColumn(in, c.Within)
+	if err != nil {
+		return claimVerdict{}, err
+	}
+	if _, fixed := c.Subject[c.Within]; fixed {
+		return claimVerdict{}, fmt.Errorf("within 是分组字段，不要同时写进 subject；只核对其中一组时去掉 within")
+	}
+	groups := map[string][]body{}
+	var order []string
+	for _, row := range in.Rows {
+		key := categoryText(row[by.Field])
+		if groups[key] == nil {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], row)
+	}
+	if len(order) < 2 {
+		return claimVerdict{}, fmt.Errorf("「%s」只有一个取值，不需要 within", c.Within)
+	}
+	single := c
+	single.Within, single.Steps, single.Dataset = "", nil, "within"
+	out, facts := claimVerdict{OK: true}, []string{}
+	for _, key := range order {
+		part := in
+		part.ID, part.Rows, part.overall = "within", groups[key], nil
+		scoped := &ruleConfigMCPHandler{ruleConfigShared: &ruleConfigShared{}, job: &unitAnalysisJob{inputs: []conclusionDatasetInput{part}}}
+		verdict, err := scoped.evaluateRank(single)
+		if err != nil {
+			return claimVerdict{}, fmt.Errorf("%s「%s」：%w", c.Within, key, err)
+		}
+		out.OK = out.OK && verdict.OK
+		facts = append(facts, key+"："+verdict.Fact)
+	}
+	out.Fact = strings.Join(facts, "；")
+	return out, nil
+}
+
+// overallFor 取出某个指标的整体值，可用字段名或业务标签。没有时返回 nil。
+func overallFor(in conclusionDatasetInput, measure string) *big.Rat {
+	col, err := claimColumn(in, measure)
+	if err != nil {
+		return nil
+	}
+	return in.overall[col.Field]
 }

@@ -223,10 +223,15 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	})
 	handler.data, handler.owners = newTopicMaterials(title, topicDesign, units)
 	handler.reviewing = handler.data != nil
+	// 已有全部正式结果时按行绑定默认分析；涉及自定设计或不完整来源，继续由综合智能体撰写及复核。
+	if report := handler.boundTopicBrief(ctx); report != nil {
+		return report, nil
+	}
 	token, cleanup := s.mcp.register(mcpAnalysisDomain, meta, handler, mcpDefaultTokenTTL)
 	defer cleanup()
 
 	reqBody := unifiedAgentRequest{
+		accepted:       func() bool { return handler.acceptedReport() != nil },
 		Skill:          mcpAnalysisDomain,
 		MCPURL:         s.mcpEndpointURL(mcpAnalysisDomain),
 		ExecutionToken: token,
@@ -243,7 +248,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 			report = accepted
 			return nil
 		}
-		if strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
+		if !handler.reviewing && strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
 			r := returned
 			if r.Method == "" {
 				r.Method = "unit-conclusions"

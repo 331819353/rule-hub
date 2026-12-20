@@ -76,9 +76,24 @@ func (v *conclusionReviewer) run(ctx context.Context, domain string, handler mcp
 	ctx = context.WithValue(ctx, piBudgetKey{}, budget)
 	ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, time.Duration(0))
 	var returned json.RawMessage
+	// 只转发复核任务真正发生的读取、修订及提交信号，避免子任务改变主流程的阶段顺序。
+	var activity func(piActivity) error
+	if domain == mcpRevisionDomain {
+		activity = func(e piActivity) error {
+			msg := map[string]string{"read": "正在读取待修订段落的依据。", "analyze": "正在核算修订所需的数字。", "write": "正在修改有出入的文字。", "submit": "已收到修改，正在重新核对。"}[e.Step]
+			if msg == "" {
+				return nil
+			}
+			if count := writtenCount.FindString(e.Message); count != "" && e.Step == "write" {
+				msg = "正在修改有出入的文字，" + count + "。"
+			}
+			return rulePreviewStep(ctx, e.Stage, "verifyText", msg)
+		}
+	}
 	err := agent.runSkillWithActivity(ctx, unifiedAgentRequest{
-		Skill: domain, MCPURL: v.s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: v.title, Mode: cmp.Or(v.meta.Mode, "preview")},
-	}, &returned, nil, func() error {
+		accepted: done,
+		Skill:    domain, MCPURL: v.s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: v.title, Mode: cmp.Or(v.meta.Mode, "preview")},
+	}, &returned, activity, func() error {
 		if !done() {
 			return invalidPiOutput()
 		}
@@ -122,6 +137,7 @@ func (v *conclusionReviewer) checkClaims(ctx context.Context, report *topicConcl
 	checked, skipped, wrong, complete := v.runClaims(ctx, texts)
 	if len(wrong) > 0 {
 		// 对应错数据会把正确的句子判错，改错比漏改更糟。由看不到上次结果的智能体重新对应一遍，两次都不成立才算错误。
+		_ = rulePreviewStep(ctx, "executing", "verifyText", fmt.Sprintf("初次核对发现 %d 处疑点，正在独立复查。", len(wrong)))
 		_, _, second, finished := v.runClaims(ctx, disputedTexts(texts, wrong))
 		confirmed := confirmedClaims(wrong, second)
 		checked, skipped, complete = checked-len(wrong)+len(confirmed), skipped+len(wrong)-len(confirmed), complete && finished
@@ -164,10 +180,22 @@ func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText) (
 	batches := splitClaimTexts(texts)
 	handlers, errs := make([]*claimCheckHandler, len(batches)), make([]error, len(batches))
 	var wg sync.WaitGroup
+	var completeMu sync.Mutex
+	finishedBatches := 0
 	for i, batch := range batches {
 		handlers[i] = &claimCheckHandler{data: v.data, texts: batch, owners: v.owners, claims: map[string]conclusionClaim{}, doubted: map[string]bool{}}
+		// MCP 工具请求的上下文没有页面流；只通过发起这批工作的原始上下文报告计数，不转发原始问题。
+		handlers[i].onReturn = func(attempt, count int) {
+			_ = rulePreviewStep(ctx, "executing", "verifyText", fmt.Sprintf("第 %d 组有 %d 处比较需要补充依据，正在第 %d 次复查。", i+1, count, attempt))
+		}
 		wg.Go(func() {
 			errs[i] = v.run(ctx, mcpClaimCheckDomain, handlers[i], claimCheckBudget, handlers[i].finished)
+			if len(batches) > 1 {
+				completeMu.Lock()
+				finishedBatches++
+				_ = rulePreviewStep(ctx, "reviewing", "verifyText", fmt.Sprintf("已收回 %d/%d 组核对结果，正在检查覆盖范围。", finishedBatches, len(batches)))
+				completeMu.Unlock()
+			}
 		})
 	}
 	wg.Wait()
@@ -176,6 +204,9 @@ func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText) (
 		if errs[i] != nil {
 			slog.WarnContext(ctx, "claim check did not finish", "texts", len(batches[i]), "error", errs[i])
 			complete = false
+			for _, t := range batches[i] {
+				skipped += len(t.Phrases)
+			}
 			continue
 		}
 		c, s, bad := h.results()
@@ -204,15 +235,29 @@ func mergeIssues(report *topicConclusionReport, pending []conclusionIssue, wrong
 
 // review 核对并按需修正结论。pending 是平台已发现的数字、单位或趋势问题。
 func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusionReport, pending []conclusionIssue) *topicConclusionReport {
+	// 单元只比较正式加工结果，主题使用上游正式输出。与数字问题合并成同一次局部修订。
+	inputs := v.data.job.inputs
+	if len(report.ProcessedDatasets) > 0 {
+		inputs = summaryInputs(report.ProcessedDatasets)
+	}
+	pending = append(slices.Clone(pending), interpretationIssues(report, inputs)...)
+	recheck := func(next *topicConclusionReport) string {
+		feedback := v.recheck(next)
+		for _, issue := range interpretationIssues(next, inputs) {
+			feedback += "\n" + strings.Join(issue.Problems, "；")
+		}
+		return strings.TrimSpace(feedback)
+	}
 	if len(pending) == 0 && len(findClaimTexts(report, nil)) == 0 {
 		return report
 	}
 	started := time.Now()
-	_ = rulePreviewStep(ctx, "executing", "check", "正在核对结论中的比较与名次。")
+	_ = rulePreviewStep(ctx, "executing", "verifyText", "正在核对结论中的比较与名次。")
 	ctx, cancel := context.WithTimeout(ctx, reviewBudget)
 	defer cancel()
 	result := &claimCheckReport{Status: claimsPassed}
 	fixed := map[string]bool{}
+	unresolved := false
 	wrong := v.checkClaims(ctx, report, nil, result)
 	for _, p := range pending {
 		result.Found = append(result.Found, p.Problems...)
@@ -225,14 +270,20 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 		if deadline, ok := ctx.Deadline(); len(issues) == 0 || ok && time.Until(deadline) < reviewMinBudget {
 			break
 		}
-		_ = rulePreviewStep(ctx, "executing", "check", fmt.Sprintf("发现 %d 处表述与数据不符，正在修正。", len(issues)))
-		h := &conclusionRevisionHandler{data: v.data, report: report, issues: issues, notes: v.notes, recheck: v.recheck}
+		_ = rulePreviewStep(ctx, "executing", "revise", fmt.Sprintf("发现 %d 处表述与数据不符，正在修正。", len(issues)))
+		h := &conclusionRevisionHandler{data: v.data, report: report, issues: issues, notes: v.notes, recheck: recheck}
 		if err := v.run(ctx, mcpRevisionDomain, h, revisionBudget, func() bool { return h.accepted() != nil }); err != nil {
 			slog.WarnContext(ctx, "conclusion revision did not finish", "issues", len(issues), "error", err)
 			result.Note = "部分表述未能修正"
 			break
 		}
 		report = h.accepted()
+		if h.unresolved {
+			// 不再继续修订，由下面删去仍有问题的句子；删句后仍不通过才算未解决。
+			unresolved = true
+			pending, wrong = interpretationIssues(report, inputs), nil
+			break
+		}
 		edited := map[string]bool{}
 		for _, i := range issues {
 			if reason, ok := h.kept[i.Path]; ok {
@@ -250,20 +301,46 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 		// 修正后的文字可能出现新的比较，只复核改动过的部分。
 		pending, wrong = nil, nil
 		if len(edited) > 0 {
-			wrong = v.checkClaims(ctx, report, edited, &claimCheckReport{})
+			// 重核仍可能漏答或中断，必须保留实际核对次数和未完成状态。
+			_ = rulePreviewStep(ctx, "executing", "verifyText", "正在核对修订后的结论。")
+			wrong = v.checkClaims(ctx, report, edited, result)
 		}
 	}
+	// 多次修订仍不成立的判断直接删去所在句子：错误的判断不能交付，也不应因一句话放弃整份已核对的分析。
+	if len(pending)+len(wrong) > 0 || unresolved {
+		cleaned := report.clone()
+		pending, wrong = cleaned.dropDisputed(pending, wrong, inputs)
+		passed := recheck(cleaned) == ""
+		if !passed && cleaned.dropFaultySentences() {
+			passed = recheck(cleaned) == ""
+		}
+		if unresolved && !passed {
+			result.Note = "修订后的结论仍未通过核对"
+			result.Remaining = append(result.Remaining, result.Note)
+		}
+		if passed {
+			report = cleaned
+			result.Found = append(result.Found, "已删去多次修订后仍与数据不符的句子")
+		}
+	}
+	// 预算耗尽或修订失败时，保留原数字、单位或趋势问题供作者查看。
+	for _, p := range pending {
+		result.Remaining = append(result.Remaining, p.Problems...)
+	}
 	for _, w := range wrong {
+		delete(fixed, w.path)
 		result.Remaining = append(result.Remaining, fmt.Sprintf("「%s」：%s", w.quote, w.fact))
 	}
 	result.Corrected, result.Millis = len(fixed), time.Since(started).Milliseconds()
 	switch {
 	case len(result.Remaining) > 0:
 		result.Status = claimsUnverified
-		report.Unverified = append(report.Unverified, fmt.Sprintf("%d 处比较用语与数据不符", len(result.Remaining)))
+		// 统一由 unverifiedReasons 处理，主题综合也须检查未解决的错误。
 	case result.Note != "":
 		result.Status = claimsIncomplete
 		report.Unverified = append(report.Unverified, result.Note)
+	case result.Skipped > 0:
+		result.Status = claimsIncomplete
 	}
 	report.ClaimCheck = result
 	slog.InfoContext(ctx, "conclusion reviewed", "title", v.title, "checked", result.Checked, "skipped", result.Skipped,
@@ -283,7 +360,7 @@ func numberIssues(check *numberCheckReport, wording []numberFinding) (issues []c
 		issues = append(issues, conclusionIssue{Path: f.Path, Problems: []string{problem}})
 	}
 	for _, f := range check.Unmatched {
-		add(f, fmt.Sprintf("「%s」中的 %s 找不到出处：请改用数据中的数值，派生数字先用 compute 计算，无法得出的删去", f.Context, f.Text))
+		add(f, fmt.Sprintf("「%s」中的 %s 找不到出处：请改用数据中的数值，派生数字须先计算再引用，无法得出的删去", f.Context, f.Text))
 	}
 	for _, f := range slices.Concat(check.Misattributed, check.Unclear) {
 		add(f, fmt.Sprintf("「%s」中的 %s：%s", f.Context, f.Text, f.Source))
@@ -314,10 +391,17 @@ func (s *Server) reviewUnitConclusion(ctx context.Context, h *ruleConfigMCPHandl
 		notes = append(notes, yuanNotice)
 	}
 	reviewer := &conclusionReviewer{s: s, meta: h.job.meta, title: h.job.title, data: h, notes: notes, recheck: func(next *topicConclusionReport) string {
+		opt := h.ruleOptimization()
+		if problem := conditionalBadgeIssue(next, &opt, h.renderAliases()); problem != "" {
+			return problem
+		}
 		if after := failures(next); len(after) > len(before) {
 			return "修改后不再符合规则对表述或样式的要求：" + strings.Join(after, "；")
 		}
 		feedback := moneyUnitFeedback(next, texts)
+		if issue := h.limitedOutputProblem(next); issue != "" {
+			feedback += "\n" + issue
+		}
 		if h.numberMode != numberCheckAudit && h.numberMode != numberCheckEnforce {
 			return feedback
 		}

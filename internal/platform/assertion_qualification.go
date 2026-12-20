@@ -105,9 +105,9 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 	pending := cards
 	for round := 1; round <= qualifyMaxRounds && len(pending) > 0 && author != nil; round++ {
 		if round == 1 {
-			notify(fmt.Sprintf("正在由独立断言编写者仅依据规则原文为 %d 条逻辑规则编写断言。", len(pending)))
+			notify(fmt.Sprintf("正在独立核对 %d 条规则的计算条件。", len(pending)))
 		} else {
-			notify(fmt.Sprintf("边界数据与变异测试发现 %d 条规则的断言需要修正，正在进行第 %d 轮重写。", len(pending), round))
+			notify(fmt.Sprintf("有 %d 条规则的计算条件需要修正，正在进行第 %d 轮复核。", len(pending), round))
 		}
 		out, err := author.author(ctx, pending, fields, params, feedback, readings)
 		if err != nil {
@@ -125,6 +125,10 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 		for _, c := range pending {
 			for _, ds := range c.Datasets {
 				mine, theirs, _ := reconcileGuards(onDataset(readings[c.ID], ds), onDataset(result.LogicCards[c.index].Assertions, ds))
+				// 双方都认为没有可核对的口径（排序、小数位等展示要求），再写一轮也不会有断言；结果为空由加工核验另行提示。
+				if len(mine) == 0 && len(theirs) == 0 {
+					continue
+				}
 				q, fb := qualifyReading(fields[ds], ds, mine, theirs)
 				// A weak reading gets one chance to add coverage; disputes
 				// and invalid assertions get every round.
@@ -133,6 +137,7 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 				}
 			}
 			if len(feedback[c.ID]) > 0 {
+				slog.InfoContext(ctx, "assertion review needs another round", "round", round, "card", c.Title, "feedback", clipBytes(strings.Join(feedback[c.ID], "；"), 500))
 				next = append(next, c)
 			}
 		}
@@ -467,6 +472,9 @@ func qualifyReading(ds optimizationDataset, datasetID string, mine, other []engi
 	// would let through.
 	if q.Killed < q.Mutants {
 		q.Status = engine.QualificationWeak
+	}
+	// 只剩「结果为空」时不必再请复核者改写：加工核验对空结果另有检查（RULE_RESULT_EMPTY），多一轮不会增加覆盖。
+	if q.Killed < q.Mutants && !slices.Equal(q.Survivors, []string{emptyResultMutant}) {
 		feedback = append(feedback, fmt.Sprintf("以下错误实现无法被现有断言发现：%s。若规则要求满足条件的数据必须全部纳入，请补充 covers（规则要求汇总金额或数量时补充 total）；若规则确实不要求，请保持断言不变并在 notes 中说明。", strings.Join(q.Survivors, "；")))
 	}
 
@@ -550,7 +558,7 @@ func knownFieldValues(ds optimizationDataset) map[string][]string {
 		if len(vals) == 0 {
 			vals = f.SampleValues
 		}
-		if len(vals) > 0 && len(vals) <= knownValuesLimit {
+		if len(vals) > 0 && len(vals) <= knownValuesLimit && !f.SamplesPartial {
 			known[f.Field] = vals
 		}
 	}
@@ -624,6 +632,9 @@ func implementReading(src conclusionDatasetInput, rows []int, as []engine.RuleAs
 	return p
 }
 
+// emptyResultMutant 是「一行也没有取到」的错误实现。
+const emptyResultMutant = "结果为空"
+
 // clauseMutant is one deliberately broken implementation.
 type clauseMutant struct {
 	clauses   []selectionClause
@@ -678,7 +689,7 @@ func mutateClauses(clauses []selectionClause) []clauseMutant {
 		}
 		out = append(out, clauseMutant{clauses: m, text: fmt.Sprintf("%s「%s」", verb, clauseText(c))})
 	}
-	out = append(out, clauseMutant{all: true, text: "不做任何筛选"}, clauseMutant{none: true, text: "结果为空"})
+	out = append(out, clauseMutant{all: true, text: "不做任何筛选"}, clauseMutant{none: true, text: emptyResultMutant})
 	return out
 }
 

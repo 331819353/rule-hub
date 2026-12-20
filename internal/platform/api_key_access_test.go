@@ -313,3 +313,12 @@ func TestRevokeKeyCallersReleasesTopicSubscription(t *testing.T) {
 		t.Fatal("legacy provisioned caller was not cleaned up on revocation")
 	}
 }
+
+// TestGrantedReleasesWithoutCurrentVersion 主题没有当前版本时不授予任何单元，也不会以空指针中断。
+func TestGrantedReleasesWithoutCurrentVersion(t *testing.T) {
+	topic := &object{Code: "offline", Versions: map[int]*version{}}
+	tenant := &tenantState{Resources: map[string]map[string]*object{"topics": {"offline": topic}}}
+	if got := (keyBinding{}).grantedReleases(tenant, topic); len(got) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}

@@ -72,8 +72,9 @@ const (
 	// unitGroupConcurrency bounds the group stages running at once.
 	unitGroupConcurrency = 3
 
-	unitStageGroup = "group"
-	unitStageMerge = "merge"
+	unitStageSingle = "" // 规则不多时一次会话完成全部工作
+	unitStageGroup  = "group"
+	unitStageMerge  = "merge"
 )
 
 // unitGroupFinding is the draft one group stage submitted: a normalized
@@ -135,7 +136,8 @@ func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) veri
 		all[ref.ID] = true
 	}
 	report.Failures = slices.DeleteFunc(report.Failures, func(issue verificationIssue) bool {
-		return issue.Code == "RULE_REF_UNKNOWN" && all[issue.RuleRef] && !h.focus[issue.RuleRef]
+		// 各组并行加工，组内看不到其他组的筛选，也不能替换对方的结果；是否落实全部筛选由汇总阶段检查。
+		return issue.Code == "FILTER_NOT_APPLIED" || issue.Code == "RULE_REF_UNKNOWN" && all[issue.RuleRef] && !h.focus[issue.RuleRef]
 	})
 	switch {
 	case len(report.Failures) > 0:

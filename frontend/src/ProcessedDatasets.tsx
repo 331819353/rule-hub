@@ -342,7 +342,7 @@ export function NumberCheckSummary({ check }: { check: NumberCheck }) {
 
 /** 编排时由另一个智能体只依据规则再算一遍，与本链结果的比较。 */
 export type ChainRecompute = {
-  status: 'agree' | 'differ' | 'notrun' | 'nothing' | string
+  status: 'agree' | 'partial' | 'differ' | 'notrun' | 'nothing' | string
   compared: number
   uncompared?: string[]
   differences?: { ruleRef: string; measure: string; object?: string; current: string; independent: string }[]
@@ -352,6 +352,7 @@ export type ChainRecompute = {
 
 const chainRecomputeLabels: Record<string, { text: string; tone: string }> = {
   agree: { text: '独立重算一致', tone: 'met' },
+  partial: { text: '独立重算仅部分指标可比', tone: 'warning' },
   differ: { text: '独立重算结果不同', tone: 'warning' },
   notrun: { text: '独立重算未完成', tone: 'info' },
   nothing: { text: '独立重算无可比结果', tone: 'info' },
@@ -359,7 +360,9 @@ const chainRecomputeLabels: Record<string, { text: string; tone: string }> = {
 
 /** 列出两次编排结果不同的指标与对象。不同通常说明规则有两种理解，由作者确认口径后修改规则。 */
 export function ChainRecomputeSummary({ check }: { check: ChainRecompute }) {
-  const label = chainRecomputeLabels[check.status] ?? { text: check.status, tone: 'info' }
+  // 旧记录仅以已比较的指标定状态，须同时看未覆盖的数量。
+  const status = check.status === 'agree' && check.uncompared?.length ? 'partial' : check.status
+  const label = chainRecomputeLabels[status] ?? { text: check.status, tone: 'info' }
   return <details className="rule-flow-disclosure" open={check.status === 'differ' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
       {' '}{check.compared} 项指标一致{check.differences?.length ? ` · ${check.differences.length} 处不同` : ''}
@@ -397,15 +400,17 @@ const claimCheckLabels: Record<string, { text: string; tone: string }> = {
 
 /** 显示核对了多少处比较用语、修正了几处，以及仍不成立的用语与数据依据。 */
 export function ClaimCheckSummary({ check }: { check: ClaimCheck }) {
-  const label = claimCheckLabels[check.status] ?? { text: check.status, tone: 'info' }
-  return <details className="rule-flow-disclosure" open={check.status !== 'passed' || undefined}>
+  // 已保存的旧结论也按实际漏核、未修正情况显示。
+  const status = check.remaining?.length ? 'unverified' : check.status === 'passed' && (check.skipped || check.note) ? 'incomplete' : check.status
+  const label = claimCheckLabels[status] ?? { text: check.status, tone: 'info' }
+  return <details className="rule-flow-disclosure" open={status !== 'passed' || undefined}>
     <summary><span className={`badge verify-${label.tone}`}>{label.text}</span>
       {' '}按数据计算 {check.checked} 处{check.skipped ? ` · ${check.skipped} 处无法用本次数据核对` : ''}
       {check.corrected ? ` · 已修正 ${check.corrected} 段文字` : ''}</summary>
     <ul className="rule-flow-notes">
       {check.note && <li>{check.note}</li>}
       {check.remaining?.map((item, i) => <li key={i}>仍不成立：{item}</li>)}
-      {!check.remaining?.length && check.found?.map((item, i) => <li key={i}>已修正：{item}</li>)}
+      {!!check.corrected && !check.remaining?.length && check.found?.map((item, i) => <li key={i}>已修正：{item}</li>)}
       <li className="muted">用时 {(check.millis / 1000).toFixed(1)} 秒</li>
     </ul>
   </details>

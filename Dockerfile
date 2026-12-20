@@ -1,4 +1,4 @@
-# 使用完整镜像名，允许 Podman 直接复用本机镜像，无需额外的构建上下文。
+# Docker 构建优先复用本机镜像，允许通过 Compose 覆盖基础镜像版本。
 ARG NODE_IMAGE=docker.io/library/node:24-bookworm-slim
 ARG GO_IMAGE=docker.io/library/golang:1.26.1-bookworm
 FROM ${NODE_IMAGE} AS frontend-build

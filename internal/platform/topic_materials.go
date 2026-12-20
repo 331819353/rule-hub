@@ -39,6 +39,7 @@ const topicDataNotice = "datasets 是各单元经规则加工后的数据集合�
 // replayedMaterial 把重放得到的结果集整理为主题综合的材料，保留全部行；血缘只用于核验，不随材料提供。
 func replayedMaterial(title, design string, effective engine.RuleOptimization, processed []*processedDataset, params []unitParameter) *unitAnalysisJob {
 	job := compiledWritingJob(title, design, effective, topicConclusionBlock{}, nil, params)
+	job.replayed = processed
 	_, finals := replayedOutputs(processed)
 	for i, p := range processed {
 		in := conclusionDatasetInput{Unit: title, Name: cmp.Or(p.Name, "加工结果"), Dataset: p.Dataset, Columns: p.Columns, Partial: p.Partial, Rows: p.Rows, intermediate: !slices.Contains(finals, i)}
@@ -58,7 +59,14 @@ func newTopicMaterials(title, design string, units []topicUnitConclusion) (*rule
 		if unit.material == nil {
 			continue
 		}
+		// 规则中的阈值在主题仍是有效依据，但截取、过滤前的中间表只供页面追踪，不能被重新列入结论。
+		for _, text := range unit.material.requirements {
+			ledger.addText(text, ledgerRule, "单元「"+unit.Unit+"」的规则")
+		}
 		for _, in := range unit.material.inputs {
+			if in.intermediate {
+				continue
+			}
 			in.ID = fmt.Sprintf("d%d", len(job.inputs)+1)
 			owners[in.ID] = fmt.Sprintf("u%d", i+1)
 			// 行数不多的集合会被整体读取；指标表的数值是带单位的文字，查询登记不到，须在这里登记。
@@ -98,7 +106,7 @@ func (h *analysisTopicMCPHandler) materialEntries() []body {
 	for _, in := range h.data.job.inputs {
 		columns := make([]body, 0, len(in.Columns))
 		for _, c := range in.Columns {
-			columns = append(columns, body{"field": c.Field, "label": c.Label, "type": c.Type})
+			columns = append(columns, columnContext(c))
 		}
 		samples := make([]body, 0, mcpContextSampleRowLimit)
 		for i, row := range in.Rows[:min(len(in.Rows), mcpContextSampleRowLimit)] {
@@ -110,6 +118,15 @@ func (h *analysisTopicMCPHandler) materialEntries() []body {
 		}
 		entries = append(entries, body{"id": in.ID, "unit": h.owners[in.ID], "name": in.Name, "rowCount": len(in.Rows),
 			"partial": in.Partial, "columns": columns, "sampleRows": samples})
+		if overall := overallContext(in); overall != nil {
+			entries[len(entries)-1]["overall"] = overall
+		}
+		if in.scope != "" {
+			entries[len(entries)-1]["scope"] = in.scope
+		}
+		if in.selection != "" {
+			entries[len(entries)-1]["selection"] = selectionNotice(in.selection)
+		}
 	}
 	return entries
 }
@@ -145,6 +162,19 @@ func (h *analysisTopicMCPHandler) amountTexts() []string {
 		}
 	}
 	return texts
+}
+
+// topicBadgeIssue 单一来源的综合表沿用该单元的条件标签。多单元可能有同名列但阈值不同，不能串用规则。
+func (h *analysisTopicMCPHandler) topicBadgeIssue(report *topicConclusionReport) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.units) != 1 {
+		return ""
+	}
+	if job := cmp.Or(h.units[0].material, h.units[0].analysis); job != nil {
+		return conditionalBadgeIssue(report, job.optimization, (&ruleConfigMCPHandler{job: job}).renderAliases())
+	}
+	return ""
 }
 
 // checkNumbers 核对主题结论中的数字。有数字找不到出处时退回修改，次数用完或已是最后一次提交时标记为未通过；
@@ -195,6 +225,9 @@ func (h *analysisTopicMCPHandler) review(ctx context.Context, meta mcpSessionMet
 	pending := h.pending
 	h.mu.Unlock()
 	reviewer := &conclusionReviewer{s: h.server, meta: meta, title: h.title, data: h.data, owners: h.owners, notes: notes, recheck: func(next *topicConclusionReport) string {
+		if problem := h.topicBadgeIssue(next); problem != "" {
+			return problem
+		}
 		next.NumberCheck = h.data.checkNumbersAndOwners(next, numberCheckEnforce)
 		feedback := ""
 		if next.NumberCheck.Status == numberCheckUnmatched || len(next.NumberCheck.Unclear) > 0 {

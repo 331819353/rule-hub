@@ -6,6 +6,7 @@ import (
 
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,6 +128,7 @@ type processedStepLog struct {
 // (Source) it was derived from, even when the input was another processed
 // dataset.
 type processedDataset struct {
+	requestKey string // 仅在本次任务内识别重送，不随版本持久化。
 	ID         string
 	Name       string
 	Input      string // dataset the steps ran on (d1 or p1)
@@ -147,10 +149,19 @@ type processedDataset struct {
 	// BeforeLimit 是截取之前已纳入的源行：「取前几名」之后仍可据此核对有没有漏行。
 	// 没有截取，或截取之后又筛选、再次截取时为空。
 	BeforeLimit []int
+	// BeforeGroupFilter 是按汇总结果筛选（如只保留收入超过 100 万的组合）之前已纳入的源行，没有这类筛选时为空。
+	// 筛选后各对象的合计不再等于全量合计，完整性须按筛选之前核对。
+	BeforeGroupFilter []int
 	// LimitTie 记录截取处的并列：最后保留的一行与未保留的行排序值相同，取舍没有业务依据，须提示使用者。
 	LimitTie     *limitTie
 	Replaces     string
 	SupersededBy string
+	// overall 是各数值列按同一口径重算的整体值，见 overall_values.go。
+	overall map[string]*big.Rat
+	// selection 说明结果只包含入选对象，见 relation_claims.go。
+	selection string
+	// scope 是汇总之前的取数条件，见 relation_claims.go。
+	scope string
 	// JoinedLineage records, per row, the rows of other source datasets that
 	// join steps took fields from; JoinedNames names those datasets.
 	JoinedLineage []map[string][]int
@@ -227,6 +238,7 @@ type processedDatasetSummary struct {
 }
 
 type processedColumn struct {
+	Unit  string `json:"unit,omitempty"`
 	Field string `json:"field"`
 	Label string `json:"label,omitempty"`
 	Type  string `json:"type,omitempty"`
@@ -249,6 +261,9 @@ func (p *processedDataset) asInput() conclusionDatasetInput {
 		lineageSourceName: p.SourceName,
 		joinedLineage:     p.JoinedLineage,
 		joinedNames:       p.JoinedNames,
+		overall:           p.overall,
+		selection:         p.selection,
+		scope:             p.scope,
 	}
 }
 
@@ -259,7 +274,7 @@ func (p *processedDataset) asInput() conclusionDatasetInput {
 func (p *processedDataset) summary(rowLimit int) processedDatasetSummary {
 	cols := make([]processedColumn, 0, len(p.Columns))
 	for _, c := range p.Columns {
-		cols = append(cols, processedColumn{Field: c.Field, Label: c.Label, Type: c.Type})
+		cols = append(cols, processedColumn{Unit: c.Unit, Field: c.Field, Label: c.Label, Type: c.Type})
 	}
 	n := min(len(p.Rows), rowLimit)
 	traced := min(n, processedSummaryRowLimit)
@@ -321,6 +336,11 @@ func executeMCPProcess(id string, input conclusionDatasetInput, args mcpProcessD
 // executeMCPProcessWith is executeMCPProcess with a resolver for the datasets
 // join steps name; without one, join steps are rejected.
 func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver) (*processedDataset, error) {
+	return executeProcessPlan(id, input, args, resolve, nil)
+}
+
+// executeProcessPlan 仅在主流程或独立重算自身的任务内复用已验证的公共前缀。
+func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver, reuse *processReuse) (*processedDataset, error) {
 	if len(args.Steps) == 0 {
 		return nil, fmt.Errorf("steps must contain at least one processing step")
 	}
@@ -358,6 +378,8 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 	logs := make([]processedStepLog, 0, len(args.Steps))
 	cut := limitTracker{}
 	ties := tieTracker{}
+	grouped := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
+	var beforeGroupFilter []int
 	for i, step := range args.Steps {
 		op := strings.ToLower(strings.TrimSpace(step.Op))
 		log := processedStepLog{
@@ -376,10 +398,19 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		stepColumns := columns
 		step.Op = op
 		entering := rows
-		rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
+		if op == "aggregate" && reuse != nil {
+			slot := reuse.aggregate(input.ID, args.Steps[:i], step, len(rows))
+			rows, columns, detail, err = aggregateWithSlot(rows, columns, step, reuse, slot)
+		} else {
+			rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
+		}
 		if err == nil {
 			cut.observe(op, entering, detail)
 			ties.observe(op, entering, detail, step.Count)
+			grouped = grouped || op == "aggregate"
+			if op == "filter" && grouped && beforeGroupFilter == nil && len(rows) < len(entering) {
+				beforeGroupFilter = lineageUnion(entering)
+			}
 		}
 		if err != nil {
 			// A wrong field name is the commonest mistake once a result set
@@ -399,24 +430,28 @@ func executeMCPProcessWith(id string, input conclusionDatasetInput, args mcpProc
 		name = cmp.Or(input.Name, input.ID) + "（加工结果）"
 	}
 	out := &processedDataset{
-		ID:          id,
-		Name:        clipBytes(name, 200),
-		Input:       input.ID,
-		Source:      source,
-		SourceName:  sourceName,
-		Dataset:     input.Dataset,
-		Section:     input.Section,
-		Unit:        input.Unit,
-		Partial:     input.Partial,
-		Steps:       logs,
-		Columns:     columns,
-		Rows:        make([]body, len(rows)),
-		Lineage:     make([][]int, len(rows)),
-		InputSource: inputSource,
-		BeforeLimit: cut.rows(),
-		LimitTie:    ties.found,
-		Replaces:    strings.TrimSpace(args.Replaces),
+		ID:                id,
+		Name:              clipBytes(name, 200),
+		Input:             input.ID,
+		Source:            source,
+		SourceName:        sourceName,
+		Dataset:           input.Dataset,
+		Section:           input.Section,
+		Unit:              input.Unit,
+		Partial:           input.Partial,
+		Steps:             logs,
+		Columns:           columns,
+		Rows:              make([]body, len(rows)),
+		Lineage:           make([][]int, len(rows)),
+		InputSource:       inputSource,
+		BeforeLimit:       cut.rows(),
+		BeforeGroupFilter: beforeGroupFilter,
+		LimitTie:          ties.found,
+		Replaces:          strings.TrimSpace(args.Replaces),
 	}
+	summarized := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
+	out.selection = selectionOf(logs, input.selection, summarized)
+	out.scope = scopeOf(logs, input.scope, summarized)
 	joined := false
 	for i, r := range rows {
 		out.Rows[i] = r.data
@@ -516,6 +551,15 @@ func (t *limitTracker) rows() []int {
 		return nil
 	}
 	return uniqueSortedInts(t.before)
+}
+
+// lineageUnion 合并各行的来源行号。
+func lineageUnion(rows []processedRow) []int {
+	var out []int
+	for _, row := range rows {
+		out = append(out, row.src...)
+	}
+	return uniqueSortedInts(out)
 }
 
 // runProcessStep 执行一个加工步骤，返回新的行、列与说明。分析单元的加工与组合算子共用；
@@ -683,7 +727,11 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 		return nil, nil, nil, fmt.Errorf("field must not start with \"_\"")
 	}
 	sample := sampleBodies(rows)
-	if existing, ok := resolveDatasetColumn(columns, sample, field); ok {
+	// 对同一列取整不改变口径，直接更新该列：另起一个展示列再删去原列会多两步，且让两条链的同一指标换了名字。
+	inPlace := false
+	if existing, ok := resolveDatasetColumn(columns, sample, field); ok && roundedField(step.Expr) == existing {
+		inPlace, field = true, existing
+	} else if ok {
 		return nil, nil, nil, fmt.Errorf("field %q already exists as %q; choose a new name", field, existing)
 	}
 	hasExpr := strings.TrimSpace(step.Expr) != ""
@@ -695,10 +743,15 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 	out := make([]processedRow, len(rows))
 	detail := body{"field": field}
 	colType := "string"
+	var unit string
 	if hasExpr {
 		node, refs, err := compileMCPExpr(step.Expr, resolve)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("expr: %w", err)
+		}
+		unit, err = derivedUnit(node, columns, field)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 		nulls := 0
 		for i, r := range rows {
@@ -780,8 +833,23 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 		detail["default"] = step.Default
 		detail["defaultRows"] = counts[len(cases)]
 	}
-	columns = append(slices.Clone(columns), engine.Column{Field: field, Label: field, Type: colType})
+	if inPlace {
+		return out, columns, detail, nil
+	}
+	columns = append(slices.Clone(columns), engine.Column{Unit: unit, Field: field, Label: field, Type: colType})
 	return out, columns, detail, nil
+}
+
+// roundedExpr 匹配只引用一列、不改变口径的表达式：原值或按小数位取整。
+var roundedExpr = regexp.MustCompile(`^\s*(?:\{([^{}]+)\}|round\(\s*\{([^{}]+)\}\s*(?:,\s*\d+\s*)?\))\s*$`)
+
+// roundedField 返回表达式取整或照搬的那一列，其他表达式返回空串。
+func roundedField(expr string) string {
+	m := roundedExpr.FindStringSubmatch(expr)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(m[1] + m[2])
 }
 
 // deriveValueRef recognizes a "{字段}" case value and resolves it.
@@ -827,6 +895,11 @@ func allNumeric(values []any) bool {
 }
 
 func processAggregate(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
+	return aggregateWithSlot(rows, columns, step, nil, nil)
+}
+
+// aggregateWithSlot 先完整验证请求，再决定是否需要实际分组；每次独立生成本次列名和操作记录。
+func aggregateWithSlot(rows []processedRow, columns []engine.Column, step mcpProcessStep, reuse *processReuse, slot *aggregateSlot) ([]processedRow, []engine.Column, body, error) {
 	if len(step.GroupBy) > mcpMaxGroupByFields {
 		return nil, nil, nil, fmt.Errorf("groupBy supports at most %d fields", mcpMaxGroupByFields)
 	}
@@ -897,57 +970,76 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 		metrics = append(metrics, metric{alias: alias, op: op, field: field, denominator: denominator, scale: scale})
 	}
 
-	type bucket struct {
-		keys   []any
-		rows   []indexedRow
-		src    []int
-		joined map[string][]int
-	}
-	buckets := map[string]*bucket{}
-	order := make([]*bucket, 0)
-	for i, r := range rows {
-		parts := make([]string, len(groupFields))
-		keys := make([]any, len(groupFields))
-		for j, f := range groupFields {
-			keys[j] = r.data[f]
-			parts[j] = canonicalKeyString(r.data[f])
-		}
-		key := strings.Join(parts, "\x00")
-		b := buckets[key]
-		if b == nil {
-			b = &bucket{keys: keys}
-			buckets[key] = b
-			order = append(order, b)
-		}
-		b.rows = append(b.rows, indexedRow{rowNum: i + 1, data: r.data})
-		b.src = append(b.src, r.src...)
-		b.joined = mergeJoined(b.joined, r.joined)
-	}
-	// An ungrouped aggregate over zero rows still yields one total row.
-	if len(groupFields) == 0 && len(order) == 0 {
-		order = append(order, &bucket{})
-	}
-
-	out := make([]processedRow, 0, len(order))
-	for _, b := range order {
-		data := body{}
-		for j, f := range groupFields {
-			data[f] = b.keys[j]
-		}
+	var out []processedRow
+	var aliases []string
+	if slot != nil {
 		for _, m := range metrics {
-			if m.op == "ratio_of_sums" {
-				data[m.alias] = ratioOfSums(b.rows, m.field, m.denominator, m.scale)
-				continue
-			}
-			v, err := computeMCPMetric(b.rows, m.op, m.field)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			data[m.alias] = v
+			aliases = append(aliases, m.alias)
 		}
-		out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src), joined: b.joined})
+		slot.mu.Lock()
+		defer slot.mu.Unlock()
 	}
+	if slot != nil && slot.aliases != nil {
+		out = slot.project(groupFields, aliases)
+		reuse.mu.Lock()
+		reuse.hits++
+		reuse.mu.Unlock()
+	} else {
+		type bucket struct {
+			keys   []any
+			rows   []indexedRow
+			src    []int
+			joined map[string][]int
+		}
+		buckets := map[string]*bucket{}
+		order := make([]*bucket, 0)
+		for i, r := range rows {
+			parts := make([]string, len(groupFields))
+			keys := make([]any, len(groupFields))
+			for j, f := range groupFields {
+				keys[j] = r.data[f]
+				parts[j] = canonicalKeyString(r.data[f])
+			}
+			key := strings.Join(parts, "\x00")
+			b := buckets[key]
+			if b == nil {
+				b = &bucket{keys: keys}
+				buckets[key] = b
+				order = append(order, b)
+			}
+			b.rows = append(b.rows, indexedRow{rowNum: i + 1, data: r.data})
+			b.src = append(b.src, r.src...)
+			b.joined = mergeJoined(b.joined, r.joined)
+		}
+		// An ungrouped aggregate over zero rows still yields one total row.
+		if len(groupFields) == 0 && len(order) == 0 {
+			order = append(order, &bucket{})
+		}
 
+		out = make([]processedRow, 0, len(order))
+		for _, b := range order {
+			data := body{}
+			for j, f := range groupFields {
+				data[f] = b.keys[j]
+			}
+			for _, m := range metrics {
+				if m.op == "ratio_of_sums" {
+					data[m.alias] = ratioOfSums(b.rows, m.field, m.denominator, m.scale)
+					continue
+				}
+				v, err := computeMCPMetric(b.rows, m.op, m.field)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				data[m.alias] = v
+			}
+			out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src), joined: b.joined})
+		}
+
+		if slot != nil && len(out) <= 2048 {
+			slot.rows, slot.aliases = out, aliases
+		}
+	}
 	newCols := make([]engine.Column, 0, len(groupFields)+len(metrics))
 	for _, f := range groupFields {
 		col := engine.Column{Field: f, Label: f, Type: "string"}
@@ -966,7 +1058,11 @@ func processAggregate(rows []processedRow, columns []engine.Column, step mcpProc
 				colType = columns[i].Type
 			}
 		}
-		newCols = append(newCols, engine.Column{Field: m.alias, Label: m.alias, Type: colType})
+		unit, unitErr := summedUnit(columns, m.op, m.field, m.alias)
+		if unitErr != nil {
+			return nil, nil, nil, unitErr
+		}
+		newCols = append(newCols, engine.Column{Unit: unit, Field: m.alias, Label: m.alias, Type: colType})
 		entry := body{"alias": m.alias, "op": m.op}
 		if m.field != "" {
 			entry["field"] = m.field
@@ -1107,7 +1203,7 @@ func processedDatasetResponse(p *processedDataset, limit int) body {
 	}
 	cols := make([]body, 0, len(p.Columns))
 	for _, c := range p.Columns {
-		cols = append(cols, body{"field": c.Field, "label": c.Label, "type": c.Type})
+		cols = append(cols, columnContext(c))
 	}
 	return body{
 		"dataset":      p.ID,

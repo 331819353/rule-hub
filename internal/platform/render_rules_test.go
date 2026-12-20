@@ -220,3 +220,93 @@ func TestDisplayRulesJoinTheChain(t *testing.T) {
 		t.Fatalf("implemented display rule should pass: %+v", got.Failures)
 	}
 }
+
+// TestConditionalBadge 复现聚合别名导致的多标与漏标。阈值相等、低于、高于须分别验证，
+// 同一标签不能影响未命中的对象。可识别的业务名应与字段编号等价，合计行不当作对象。
+func TestConditionalBadge(t *testing.T) {
+	rule := engine.RenderRule{Target: engine.RenderRow, Badge: "关注", Color: "red", Conditions: []engine.AssertionCondition{{Field: "销量", Op: "gt", Value: "12"}}}
+	opt := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Category: engine.CardRender, Renders: []engine.RenderRule{rule, {Target: engine.RenderRow, Color: "gray"}}}}}
+	block := topicConclusionBlock{Layout: "table", Heading: "按渠道", Columns: []string{"渠道", "销量合计（件）"}, Rows: [][]string{{"关注 甲", "13"}, {"乙", "12"}, {"丙", "10"}, {"合计", "35"}}}
+	report := &topicConclusionReport{Title: "核对", Sections: []topicConclusionBlock{block}}
+	if issue := conditionalBadgeIssue(report, &opt, nil); issue != "" {
+		t.Fatal(issue)
+	}
+	for i := 0; i < 3; i++ {
+		original := block.Rows[i][0]
+		if i == 0 {
+			block.Rows[i][0] = "甲"
+		} else {
+			block.Rows[i][0] = `<span class="badge critical">关注</span> ` + original
+		}
+		if issue := conditionalBadgeIssue(report, &opt, nil); !strings.Contains(issue, "关注") {
+			t.Fatalf("第 %d 行未检出标签错误 %q", i+1, issue)
+		}
+		raw, _ := json.Marshal(engine.Config{RuleOptimization: &opt})
+		if !strings.Contains(previewCalculationIssue(raw, report), "条件标签") {
+			t.Fatal("历史链路没有拒绝标签错误")
+		}
+		h := &analysisTopicMCPHandler{units: []topicUnitConclusion{{material: &unitAnalysisJob{optimization: &opt}}}}
+		if h.topicBadgeIssue(report) == "" {
+			t.Fatal("单元的条件标签没有传递到主题")
+		}
+		h.units = append(h.units, topicUnitConclusion{})
+		if h.topicBadgeIssue(report) != "" {
+			t.Fatal("不能跨单元套用")
+		}
+		block.Rows[i][0] = original
+	}
+	block.Columns[1] = "数量合计（件）"
+	block.Rows[1][0] = "关注 乙"
+	if conditionalBadgeIssue(report, &opt, map[string][]string{"销量": {"数量"}}) == "" {
+		t.Fatal("未匹配业务别名")
+	}
+	for _, name := range []string{"销量（万元）", "销量占比", "平均销量"} {
+		block.Columns[1] = name
+		if issue := conditionalBadgeIssue(report, &opt, nil); issue != "" {
+			t.Fatal(issue)
+		}
+	}
+}
+
+// TestStatementBadgeHandoff 逻辑卡中的互补分支必须传至主题。综合删去标注列、错贴标签均应被拒绝，
+// 逐对象标注正确才可接受。不同阈值、不同对象、不同来源与停用规则均不转换。
+func TestStatementBadgeHandoff(t *testing.T) {
+	yes := engine.StatementAssertion{Group: "提醒", Expect: engine.StatementPresent, When: "sum({数量}) > 15", Objects: []engine.StatementObject{{Name: "{门店}"}}, Keywords: []string{"跟踪"}, DatasetID: "ds"}
+	no := engine.StatementAssertion{Group: "提醒", Expect: engine.StatementAbsent, When: "sum({数量}) <= 15", Objects: []engine.StatementObject{{Name: "{门店}"}}, Keywords: []string{"跟踪", "不作标注"}, DatasetID: "ds"}
+	opt := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "标注", Instruction: "汇总数量超过十五时标注跟踪", Category: engine.CardDisplay, Statements: []engine.StatementAssertion{yes, no}}}}
+	job := compiledWritingJob("汇总", "", opt, topicConclusionBlock{}, nil, nil)
+	unit := topicUnitConclusion{material: job}
+	if len(unitStyleRules(unit)) != 1 || len(opt.StyleCards) != 0 {
+		t.Fatal("未保留表述要求或意外改变原规则")
+	}
+	h := &analysisTopicMCPHandler{units: []topicUnitConclusion{unit}}
+	block := topicConclusionBlock{Heading: "明细", Layout: "table", Columns: []string{"门店", "数量合计（件）"}, Rows: [][]string{{"甲", "16"}, {"乙", "15"}}}
+	report := &topicConclusionReport{Title: "结果", Sections: []topicConclusionBlock{block}}
+	if !strings.Contains(h.topicBadgeIssue(report), "应标注") {
+		t.Fatal("漏标没有退回")
+	}
+	payload, _ := json.Marshal(body{"title": "结果", "sections": report.Sections, "platformFinalSubmission": true})
+	if res := h.submitTopicConclusion(payload); !res.IsError || !strings.Contains(res.Content[0].Text, "跟踪") {
+		t.Fatalf("最后一次提交放行漏标 %+v", res)
+	}
+	block.Rows[0][0] = "跟踪 甲"
+	if issue := h.topicBadgeIssue(report); issue != "" {
+		t.Fatal(issue)
+	}
+	block.Rows[1][0] = "跟踪 乙"
+	if !strings.Contains(h.topicBadgeIssue(report), "不应标注") {
+		t.Fatal("边界多标")
+	}
+	// 分别打破边界互补、数据源、对象和生效状态约束，确认不会放宽到整表。
+	boundary, source, object, disabled := no, no, no, no
+	boundary.When = "sum({数量}) < 15"
+	source.DatasetID = "other"
+	object.Objects = []engine.StatementObject{{Name: "{区域}"}}
+	disabled.Disabled = true
+	for _, b := range []engine.StatementAssertion{boundary, source, object, disabled} {
+		opt.LogicCards[0].Statements[1] = b
+		if len(statementBadgeCards(opt)) != 0 {
+			t.Fatal("错误地扩展了条件的作用范围")
+		}
+	}
+}

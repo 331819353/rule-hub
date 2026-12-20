@@ -1,6 +1,6 @@
 """脚本执行器的契约与隔离测试，需在运行中的执行器容器内以其管理用户执行：
 
-podman exec -i rule-hub-scripts-1 python -I - < sandbox/test_isolation.py
+scripts/rulehub-compose exec -T scripts python -I - < sandbox/test_isolation.py
 """
 
 import json

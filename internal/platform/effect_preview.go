@@ -588,7 +588,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 				outcome.Notes = append(outcome.Notes, "数据集「"+name+"」在当前条件下没有数据。")
 				completeInputs, unitComplete = false, false
 			}
-			job.add(unit.Code, unit.Title, rulePreviewScope(cfg, dataset.DatasetID), name, sample)
+			job.add(unit.Code, unit.Title, rulePreviewScope(cfg, dataset.DatasetID), name, sample.withUnits(rq.tenant))
 		}
 		outcome.inputs = job.inputs
 		outcome.Status = unitStatusFor(job.inputs, unitComplete)

@@ -252,13 +252,17 @@ func withUnitCharts(result body) body {
 func summaryInputs(items []processedDatasetSummary) []conclusionDatasetInput {
 	intermediate := intermediateIDs(items)
 	var out []conclusionDatasetInput
+	selections := map[string]string{}
 	for _, p := range items {
+		// 结果按产生顺序排列，上游的入选说明先于下游得出；已被替换的也要经过，以免中断传递。
+		grouped := slices.ContainsFunc(items, func(o processedDatasetSummary) bool { return o.ID == p.Input && o.computes() })
+		selections[p.ID] = selectionOf(p.Steps, selections[p.Input], grouped)
 		if p.SupersededBy != "" {
 			continue
 		}
-		in := conclusionDatasetInput{ID: p.ID, Name: cmp.Or(p.Name, "加工结果"), Partial: p.Partial, Rows: p.Rows, total: p.RowCount, intermediate: intermediate[p.ID]}
+		in := conclusionDatasetInput{ID: p.ID, Name: cmp.Or(p.Name, "加工结果"), Partial: p.Partial, Rows: p.Rows, total: p.RowCount, intermediate: intermediate[p.ID], selection: selections[p.ID]}
 		for _, c := range p.Columns {
-			in.Columns = append(in.Columns, engine.Column{Field: c.Field, Label: c.Label, Type: c.Type})
+			in.Columns = append(in.Columns, engine.Column{Unit: c.Unit, Field: c.Field, Label: c.Label, Type: c.Type})
 		}
 		out = append(out, in)
 	}
@@ -381,7 +385,7 @@ func groupedCharts(in conclusionDatasetInput) []resultChartSpec {
 		var titles []string
 		for _, c := range measures {
 			name := cmp.Or(c.Label, c.Field)
-			series := resultSeries{Name: name, Data: make([]any, len(in.Rows))}
+			series := resultSeries{Name: name, Unit: c.Unit, Data: make([]any, len(in.Rows))}
 			for i, row := range in.Rows {
 				if v, ok := parseMCPRat(row[c.Field]); ok {
 					series.Data[i] = chartNumber(v)

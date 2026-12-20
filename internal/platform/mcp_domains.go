@@ -55,8 +55,14 @@ type ruleConfigMCPHandler struct {
 // ruleConfigShared is the execution state every stage of one unit analysis
 // shares. Its mutex guards all of it.
 type ruleConfigShared struct {
-	mu       sync.Mutex
-	accepted *topicConclusionReport
+	reuse   processReuse
+	offered string // 最近一次已通过核验的终表编号。更新加工结果时立即失效。
+	// verifyFailures 与 verifyRepeats 记录最近一次核验的未通过项及其连续重复次数，用于识别没有进展的返工。
+	verifyFailures string
+	verifyRepeats  int
+	independent    bool // 独立复核也可在自己的一次会话内复用，绝不与主编排共享。
+	mu             sync.Mutex
+	accepted       *topicConclusionReport
 	// developing 保证同一时刻只开发一个算子；operatorRequests 与 developed 记录已开发的次数与结果。
 	developing       sync.Mutex
 	operatorRequests int
@@ -116,6 +122,9 @@ func (h *ruleConfigMCPHandler) acceptedReport() *topicConclusionReport {
 	defer h.mu.Unlock()
 	return h.accepted
 }
+
+// conclusionEvidenceGuide 在撰写前给单元与主题相同的证据要求，降低下游重复修订的机会。
+const conclusionEvidenceGuide = "事实只用正式结果，截取前的数据不得重新列为入选对象。保留各单元规则要求的标签和对象对应关系，不要在综合时删掉标注列。条件标签逐行核对，未命中的行不得贴标，严格大于不含边界，正文也须一致。整体均价须用总金额除以相应总数量，不可用各组均价的算术平均替代。只在规则要求时给出附加比率，比较必须写明双方、完整指标名和参照基数，降幅以被比较对象为分母。换指标后重新写明比较基准，不以模糊成数代替实际数值。只有单期数据时不推断趋势或稳定性，标题和建议同样适用。分别列出各指标的实际名次，不要概括为排名相同。不要用已观测指标代替其他指标推断或排除原因；订单只能证明成交笔数，不能证明来客数量或排除客流因素。缺少相关字段时仅写明可核实的差额和待调查事项。"
 
 func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
 	tools := h.baseTools()
@@ -397,11 +406,12 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "提交结构化分析单元结论，平台仅做结构规范化后直接交付。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "verify_processing 返回 verifiedBrief 且与任务一致时，按其 submit 参数引用经核对的终表简报，不必重复查询、计算和手写表格。其他情况自行撰写。" + conclusionEvidenceGuide + "提交结构化分析单元结论。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"title": body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
+					"verifiedResult": body{"type": "string", "description": "仅在 verify_processing 已给出 verifiedBrief 时可用，引用本次有效的结果集 id。"},
+					"title":          body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
 						"description": "按 structureRequirement 组织的板块列表；items、columns 与 rows 单元格支持安全白名单行内 HTML",
@@ -503,7 +513,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	for _, ds := range job.inputs {
 		cols := make([]body, 0, len(ds.Columns))
 		for _, c := range ds.Columns {
-			cols = append(cols, body{"field": c.Field, "label": c.Label, "type": c.Type})
+			cols = append(cols, columnContext(c))
 		}
 		sampleCount := min(len(ds.Rows), mcpContextSampleRowLimit)
 		if job.compiled {
@@ -529,13 +539,15 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	}
 
 	payload := body{
-		"title":           job.title,
-		"designMarkdown":  effectiveDesign,
-		"defaultDesign":   isDefault,
-		"missingDatasets": job.missing,
-		"polishedRules":   polished,
-		"datasets":        datasets,
-		"parameters":      job.params,
+		"title":             job.title,
+		"designMarkdown":    effectiveDesign,
+		"calculationNotice": calculationNotice,
+		"measurementNotice": measurementNotice,
+		"defaultDesign":     isDefault,
+		"missingDatasets":   job.missing,
+		"polishedRules":     polished,
+		"datasets":          datasets,
+		"parameters":        job.params,
 	}
 	if len(job.params) > 0 {
 		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在 process_dataset / query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
@@ -563,6 +575,9 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	if len(expectedSections) > 0 {
 		payload["expectedSections"] = expectedSections
 		payload["sectionRequirements"] = sectionSpecs
+	}
+	if h.job.orchestrating && h.job.design == "" && h.stage == unitStageSingle {
+		payload["deliveryNotice"] = "完成加工后先 verify_processing。如果返回 verifiedBrief 且已覆盖要求，直接按其 submit 调用 submit_unit_conclusion。比较、并列、合计和终表由平台按相同证据编排，不要重复编写。"
 	}
 	return mcpToolOK(h.fitUnitContext(h.stageContext(payload)))
 }
@@ -722,6 +737,8 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 		}
 		entry["assertions"] = checks
 		entry["assertionSource"] = ref.AssertionSource
+	} else if h.reviewedWithoutChecks(ref) {
+		entry["assertionSource"] = "reviewed"
 	} else {
 		entry["assertionSource"] = "none"
 	}
@@ -839,39 +856,17 @@ func (h *ruleConfigMCPHandler) resolveDataset(selector string) (conclusionDatase
 // processDataset runs process_dataset: it executes the declared steps on an
 // authorized or processed dataset and stores the result as the next p-id.
 func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolResult {
-	// 内置步骤与已发布的组合算子相同时换成组合算子，口径由组合算子统一维护；结果逐行一致才采用，否则按原写法执行。
-	if composed, names := h.job.scripts.useComposites(rawArgs); len(names) > 0 && h.sameProcessing(rawArgs, composed) {
-		return h.runProcessing(composed, names)
-	}
-	return h.runProcessing(rawArgs, nil)
-}
-
-// sameProcessing 在不保存结果的情况下执行两种写法，比较行、来源与字段是否完全一致。
-func (h *ruleConfigMCPHandler) sameProcessing(a, b json.RawMessage) bool {
-	run := func(raw json.RawMessage) *processedDataset {
-		var args mcpProcessDatasetArgs
-		if json.Unmarshal(raw, &args) != nil || substituteParamSteps(args.Steps, h.job.params) != nil || h.job.scripts.bind(args.Steps) != nil {
-			return nil
-		}
-		input, ok := h.resolveDataset(args.Dataset)
-		if !ok {
-			return nil
-		}
-		out, err := executeMCPProcessWith("", input, args, h.resolveDataset)
-		if err != nil {
-			return nil
-		}
-		return out
-	}
-	x, y := run(a), run(b)
-	return x != nil && y != nil && jsonFingerprint([]any{x.Columns, x.Rows, x.Lineage}) == jsonFingerprint([]any{y.Columns, y.Rows, y.Lineage})
-}
-
-// runProcessing 执行一次加工调用并保存结果。composed 是已代为换用的组合算子名称。
-func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed []string) mcpToolResult {
 	var args mcpProcessDatasetArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return mcpToolError(body{"error": "invalid process_dataset arguments: " + err.Error()})
+	}
+	// 在保留原参数表达式的阶段阻止将样本分母冻结进可发布链路。只退回当前加工步骤。
+	if h.job.orchestrating && frozenShare(args.Steps, h.job.unitTexts()) {
+		return mcpToolError(body{"error": "占比分母不可写死为本次总数。请先用 window 计算动态合计，再 derive 引用合计字段；仅用于结论的比例可通过查询计算。"})
+	}
+	// 只拦截新的加工，不影响已发布链路的重放。
+	if problem := constantRatio(args.Steps); problem != "" {
+		return mcpToolError(body{"error": problem})
 	}
 	limit := mcpProcessDefaultLimit
 	if args.Limit != nil {
@@ -883,6 +878,26 @@ func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed [
 	input, ok := h.resolveDataset(args.Dataset)
 	if !ok {
 		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q; available: %s", args.Dataset, strings.Join(h.datasetChoices(), ", "))})
+	}
+	// 已经算出的必需指标不能在排序后的最终投影中消失，另做一份未排序的明细也不能补足本表。
+	if h.job.orchestrating {
+		var upstream []string
+		if input.lineageSource != "" {
+			for _, c := range input.Columns {
+				upstream = append(upstream, c.Field)
+			}
+		}
+		if name := droppedDisplayMetric(args.Steps, h.job.optimization, upstream); name != "" {
+			return mcpToolError(body{"error": "最后一步 select 漏掉了本表展示规则明确要求的「" + name + "」。保留已计算的该列及原排序，修正本次选列后重交，无需另做汇总。"})
+		}
+	}
+	key := h.requestKey(input, args)
+	if key != "" {
+		unlock := h.reuse.lockCall(key)
+		defer unlock()
+		if prior := h.previous(key, strings.TrimSpace(args.Replaces)); prior != nil {
+			return h.processResponse(prior, limit, nil, true)
+		}
 	}
 	if err := substituteParamSteps(args.Steps, h.job.params); err != nil {
 		return mcpToolError(body{"error": err.Error()})
@@ -903,10 +918,27 @@ func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed [
 	if err := h.job.scripts.bind(args.Steps); err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
-	result, err := executeMCPProcessWith(nextProcessedID(count), input, args, h.resolveDataset)
+	var reuse *processReuse
+	if h.job.orchestrating || h.independent {
+		reuse = &h.reuse
+	}
+	result, err := executeProcessPlan(nextProcessedID(count), input, args, h.resolveDataset, reuse)
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
+	// 只执行原计划和候选计划各一次。采用已比对的实例，保证保存的正是核验过的行。
+	var composed []string
+	if raw, names := h.job.scripts.useComposites(rawArgs); len(names) > 0 && !usesScript(args.Steps) {
+		var alternative mcpProcessDatasetArgs
+		if json.Unmarshal(raw, &alternative) == nil && substituteParamSteps(alternative.Steps, h.job.params) == nil && h.job.scripts.bind(alternative.Steps) == nil {
+			candidate, e := executeMCPProcessWith(result.ID, input, alternative, h.resolveDataset)
+			if e == nil && equivalentProcessing(result, candidate) {
+				result, args, rawArgs, composed = candidate, alternative, raw, names
+			}
+		}
+	}
+	result.requestKey = key
+	result.overall = overallValues(input, args, result)
 	result.Call = slices.Clone(rawArgs)
 	result.Metamorphic = metamorphicCheck(input, args, h.resolveDataset, result)
 	h.mu.Lock()
@@ -917,6 +949,7 @@ func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed [
 	}
 	result.ID = nextProcessedID(len(h.processed))
 	h.processed = append(h.processed, result)
+	h.offered = ""
 	if h.owners == nil {
 		h.owners = map[string]int{}
 	}
@@ -925,7 +958,23 @@ func (h *ruleConfigMCPHandler) runProcessing(rawArgs json.RawMessage, composed [
 		replaced.SupersededBy = result.ID
 	}
 	h.mu.Unlock()
+	return h.processResponse(result, limit, composed, false)
+}
+
+// processResponse 复用结果时仍按本次查询行数返回，并重新检查当前规则的不变量与警告。
+func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit int, composed []string, reused bool) mcpToolResult {
 	resp := processedDatasetResponse(result, limit)
+	if reused {
+		resp["reused"] = true
+		resp["notice"] = "这些步骤与 " + result.ID + " 完全相同，平台直接沿用该结果，没有新建结果集。若核验未通过，请按失败说明改变步骤，不要重复提交相同的加工。"
+	}
+
+	if overall := overallContext(result.asInput()); overall != nil {
+		resp["overall"] = overall
+	}
+	if result.selection != "" {
+		resp["selection"] = selectionNotice(result.selection)
+	}
 	if len(composed) > 0 {
 		resp["composed"] = "与组合算子「" + strings.Join(composed, "」「") + "」相同的内置步骤已由平台换成该算子，结果逐行一致，无需重新加工。"
 	}
@@ -1001,6 +1050,20 @@ func (h *ruleConfigMCPHandler) processedSummaries() []processedDatasetSummary {
 		}
 		out = append(out, summary)
 	}
+	// 留下完整的原始执行记录。前缀只在预览摘要标记为已替换，避免单独发布和再次重放它。
+	replaced := limitPrefixes(out)
+	for i := range out {
+		if finalID, ok := replaced[out[i].ID]; ok {
+			out[i].SupersededBy = finalID
+		}
+	}
+	for id, keeper := range unrequestedOutputs(out, strings.Join(h.job.unitTexts(), "\n")) {
+		for i := range out {
+			if out[i].ID == id {
+				out[i].SupersededBy = keeper
+			}
+		}
+	}
 	return out
 }
 
@@ -1026,6 +1089,19 @@ func (h *ruleConfigMCPHandler) groundingInputs() []conclusionDatasetInput {
 		out = append(out, p.asInput())
 	}
 	h.mu.Unlock()
+	return out
+}
+
+// deliverableInputs 是可作为结论依据的结果：不含中间结果，也不含已被替换的加工。
+func (h *ruleConfigMCPHandler) deliverableInputs() []conclusionDatasetInput {
+	out := slices.DeleteFunc(slices.Clone(h.job.inputs), func(in conclusionDatasetInput) bool { return in.intermediate })
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range h.processed {
+		if p.SupersededBy == "" {
+			out = append(out, p.asInput())
+		}
+	}
 	return out
 }
 
@@ -1099,6 +1175,7 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 				}
 				if in, ok := sc.inputs[a.DatasetID]; ok {
 					conds[k].Field = repairConditionField(in, conds[k])
+					conds[k].Value = repairConditionValue(in, conds[k])
 				}
 			}
 			a.Conditions = conds
@@ -1186,14 +1263,27 @@ func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpTool
 		h.mu.Unlock()
 	}
 	report := h.runVerification()
+	if report.Status != verificationFailed {
+		h.verifyStalled(nil) // 已通过，重新计数
+	}
 	out := body{"status": report.Status, "failures": report.Failures, "warnings": report.Warnings, "rules": report.Rules}
 	switch report.Status {
 	case verificationFailed:
 		out["hint"] = "存在未通过项：请按失败说明修正加工（process_dataset 的 replaces 指明被替换的结果集），再次调用 verify_processing 直到通过后再提交结论。"
+		if h.verifyStalled(report.Failures) {
+			out["stalled"] = true
+			out["hint"] = "相同的未通过项已连续出现，继续重做不会有新的结果。请保留最符合规则原文的加工，撤下为通过核验而另建的结果，直接提交结论；平台会标注未通过的核对项，由规则作者确认口径。"
+		}
 	case verificationWarnings:
-		out["hint"] = "核验已通过，但有提示项：请确认提示是否反映加工问题，如有问题修正后再提交。"
+		out["hint"] = "请核对提示，修正实际问题后再提交。不能为了消除提示而删掉展示列、拆开同一张表或反复执行相同加工。若按规则截取后无法核对全量合计，保留范围说明；只供查证的全量数字用 query_dataset 查询。"
 	default:
 		out["hint"] = "核验通过，可以基于加工结果撰写并提交结论。"
+	}
+	if report.Status == verificationPassed && h.stage == unitStageSingle && h.job.orchestrating && h.job.design == "" {
+		if proposal := h.briefOffer(); proposal != nil {
+			out["verifiedBrief"] = proposal
+			out["hint"] = "对照业务要求检查下方 verifiedBrief。已完整覆盖时仅用其 submit 提交，平台会复验原始数据和简报，无需重新计算或手写。"
+		}
 	}
 	return mcpToolOK(out)
 }
@@ -1201,6 +1291,18 @@ func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpTool
 type mcpDeclareAssertionsArgs struct {
 	RuleRef    string                 `json:"ruleRef"`
 	Assertions []engine.RuleAssertion `json:"assertions"`
+}
+
+// reviewedWithoutChecks 判断规则是否已经润色与独立复核、双方都没有给出逐行断言：排序、小数位、按汇总结果筛选等要求
+// 本来就无法逐行核对。再让加工者自拟断言得不到独立依据，写错时还会为了满足自己的条件反复重做正确的加工。
+// 复核存在分歧或无效时仍由加工者声明。
+func (h *ruleConfigMCPHandler) reviewedWithoutChecks(ref logicCardRef) bool {
+	if ref.Card.Category == "" || len(ref.Assertions) > 0 {
+		return false
+	}
+	return !slices.ContainsFunc(h.ruleOptimization().AssertionQualification, func(q engine.AssertionQualification) bool {
+		return q.Card == ref.ID && (q.Status == engine.QualificationDisputed || q.Status == engine.QualificationInvalid)
+	})
 }
 
 // declareAssertions is the fallback for logic rules without polisher
@@ -1222,6 +1324,9 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	switch {
 	case card == nil:
 		return mcpToolError(body{"error": fmt.Sprintf("unknown logic rule %q", args.RuleRef)})
+	case h.reviewedWithoutChecks(*card):
+		// 不作为错误返回：智能体只需继续加工，没有需要修正的内容。
+		return mcpToolOK(body{"ruleRef": ruleRef, "accepted": 0, "hint": ruleRef + " 已由独立复核确认没有可逐行核对的条件，无需声明断言，请直接加工。"})
 	case card.AssertionSource == "polish":
 		return mcpToolError(body{"error": fmt.Sprintf("%s 已有润色生成的断言，无需自行声明", ruleRef)})
 	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions:
@@ -1410,6 +1515,7 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			labels[c.Field] = c.Label
 		}
 		l.addRows(in.Rows[:min(len(in.Rows), mcpContextSampleRowLimit)], labels, ledgerContext, fmt.Sprintf("%s「%s」样例", in.ID, in.Name))
+		l.addOverall(in, ledgerContext, fmt.Sprintf("%s「%s」", in.ID, in.Name))
 		// A partial input is truncated: its column sums are not totals.
 		if !in.Partial {
 			l.entries = append(l.entries, h.cachedColumnTotals(in.ID, in.Columns, in.Rows, ledgerContext, fmt.Sprintf("%s「%s」", in.ID, in.Name))...)
@@ -1437,6 +1543,7 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			labels[c.Field] = c.Label
 		}
 		l.addRows(p.Rows, labels, ledgerProcessed, prefix)
+		l.addOverall(p.asInput(), ledgerProcessed, prefix)
 		l.entries = append(l.entries, h.cachedColumnTotals(p.ID, p.Columns, p.Rows, ledgerProcessed, prefix)...)
 	}
 	l.entries = append(l.entries, recorded...)
@@ -1595,14 +1702,17 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 	return mcpToolOK(res)
 }
 
-// submitUnitConclusion accepts the agent's unit conclusion as submitted. The
-// platform no longer applies business checks (design alignment, evidence
-// row bounds, verbatim design copies or internal field names): it only parses
-// the JSON, keeps the references that point at real dataset rows so evidence
-// can still be attached, and normalizes the structure into a canonical report.
-// A submission is refused only when it carries no renderable section at all,
-// because there would be nothing to deliver.
+// submitUnitConclusion 先校验单元结论的表格，再解析可识别的证据引用并执行内容核对。
+// 缺失的列或错位的行不能在补空值后被当成一份有效结论，即使是最后一次提交。
 func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
+	// 引用已核验终表只用于省去重复撰写。正文已经写好时按正文核对，不因多带了这个字段而整份退回。
+	var binding struct {
+		VerifiedResult string            `json:"verifiedResult"`
+		Sections       []json.RawMessage `json:"sections"`
+	}
+	if json.Unmarshal(rawArgs, &binding) == nil && binding.VerifiedResult != "" && len(binding.Sections) == 0 {
+		return h.submitBrief(ctx, binding.VerifiedResult)
+	}
 	rawArgs = normalizeSubmission(rawArgs, true)
 	var candidate processedReportCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
@@ -1611,6 +1721,9 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
 			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
 		})
+	}
+	if reason := conclusionTableIssue(candidate.Sections); reason != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
 	}
 	// Resolve dataset selectors to canonical d1/d2 IDs; unresolvable references
 	// are dropped silently instead of rejecting the submission.
@@ -1642,6 +1755,12 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			"feedback": msg,
 		})
 	}
+	if h.stage != unitStageGroup {
+		opt := h.ruleOptimization()
+		if reason := conditionalBadgeIssue(report, &opt, h.renderAliases()); reason != "" {
+			return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
+		}
+	}
 	// 章节须与设计思路一致；分组阶段只提交发现，由汇总阶段撰写结论时核对。
 	if h.stage != unitStageGroup {
 		h.mu.Lock()
@@ -1664,6 +1783,12 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	if h.stage != unitStageGroup {
 		for _, issue := range checkConclusionRenders(report, renderSetsFor(h.ruleOptimization(), ""), h.renderAliases()) {
 			stFailures = append(stFailures, verificationIssue{Code: "RENDER_STYLE_MISSING", RuleRef: issue.Ref, Message: issue.Message})
+		}
+	}
+	// 叙述不能把规则明确截去的对象重新写回榜单，优先退回撰写环节修正。
+	if h.stage != unitStageGroup && h.job.orchestrating {
+		if reason := h.limitedOutputProblem(report); reason != "" {
+			stFailures = append(stFailures, verificationIssue{Code: "OUTSIDE_LIMIT", Message: reason})
 		}
 	}
 	verification.addStatementResults(results, stFailures, stWarnings)
@@ -1873,7 +1998,7 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 		topicUnitDetailTool(),
 		{
 			Name:        "submit_topic_conclusion",
-			Description: "提交主题级最终综合结论，平台仅做结构规范化后直接交付。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
+			Description: conclusionEvidenceGuide + "提交主题级最终综合结论。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -1952,10 +2077,12 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 	isDefault := strings.TrimSpace(h.topicDesign) == ""
 	structureReq, expectedSections, sectionSpecs := designStructureRequirement(h.topicDesign)
 	payload := body{
-		"title":         h.title,
-		"topicDesign":   topicDesignOrDefault(h.topicDesign),
-		"defaultDesign": isDefault,
-		"units":         units,
+		"title":             h.title,
+		"topicDesign":       topicDesignOrDefault(h.topicDesign),
+		"calculationNotice": calculationNotice,
+		"measurementNotice": measurementNotice,
+		"defaultDesign":     isDefault,
+		"units":             units,
 	}
 	if h.data != nil {
 		datasets := h.materialEntries()
@@ -2006,9 +2133,11 @@ func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToo
 	isDefault := strings.TrimSpace(h.topicDesign) == ""
 	structureReq, expectedSections, sectionSpecs := designStructureRequirement(h.topicDesign)
 	payload := body{
-		"units":         items,
-		"topicDesign":   topicDesignOrDefault(h.topicDesign),
-		"defaultDesign": isDefault,
+		"units":             items,
+		"topicDesign":       topicDesignOrDefault(h.topicDesign),
+		"calculationNotice": calculationNotice,
+		"measurementNotice": measurementNotice,
+		"defaultDesign":     isDefault,
 	}
 	fitUnitConclusions(payload, items)
 	if structureReq != "" {
@@ -2021,12 +2150,8 @@ func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToo
 	return mcpToolOK(payload)
 }
 
-// submitTopicConclusion accepts the agent's topic conclusion as submitted.
-// Business checks (calling get_unit_conclusions first, design alignment,
-// verbatim design copies, internal field names and reference validity) are
-// not applied: references that match known unit or evidence IDs are expanded
-// into evidence, unknown ones are ignored, and the structure is normalized.
-// Only a submission with no renderable section is refused.
+// submitTopicConclusion 先校验主题结论的表格，再解析可识别的证据引用并执行内容核对。
+// 缺失的列或错位的行不能在补空值后被当成一份有效结论，即使是最后一次提交。
 func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage) mcpToolResult {
 	h.mu.Lock()
 	evMap := h.evidenceMap
@@ -2042,6 +2167,9 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 			"errors":   []string{"JSON 参数格式错误：" + err.Error()},
 			"feedback": "请按 { title, sections, references?, tones? } 格式提交有效 JSON。",
 		})
+	}
+	if reason := conclusionTableIssue(candidate.Sections); reason != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
 	}
 	expandedRefs := make([]string, 0, len(candidate.References))
 	for _, ref := range candidate.References {
@@ -2085,6 +2213,9 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 	h.mu.Unlock()
 	if feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+	}
+	if reason := h.topicBadgeIssue(report); reason != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
 	}
 	returned := *report
 	if h.data != nil {

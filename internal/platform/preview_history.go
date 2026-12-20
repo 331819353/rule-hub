@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"rulehub/internal/engine"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -172,6 +173,20 @@ func (s *Server) getRulePreviewHistory(rq *request, kind, code string) (any, int
 	}
 	if !found {
 		return body{"exists": false}, 200, nil
+	}
+	// 仅同一配置可以按当前规则重验。过期配置仍按历史版本展示，不能拿新草稿误判旧数据。
+	if rec.Meta.ChainDigest != "" && rec.Meta.ChainDigest == chainDigest(obj.Config) {
+		raw, _ := json.Marshal(rec.Result["unitConclusion"])
+		var report *topicConclusionReport
+		if json.Unmarshal(raw, &report) == nil && report != nil {
+			reason := previewCalculationIssue(obj.Config, report)
+			if cfg, e := engine.DecodeConfig(obj.Config); e == nil && reason == "" {
+				reason = savedUnitIssue(report, s.optimizationDatasetFields(rq, cfg))
+			}
+			if reason != "" {
+				rec.Result = body{"unitConclusion": nil, "conclusionError": reason, "conclusionCode": "CALCULATION_INCOMPLETE", "datasets": rec.Result["datasets"]}
+			}
+		}
 	}
 	return body{
 		"exists":      true,

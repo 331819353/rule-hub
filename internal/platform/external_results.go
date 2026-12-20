@@ -334,7 +334,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			proofs = append(proofs, proof)
 			sourceRows += len(sample.Rows)
-			job.add(entry.Code, entry.Title, rulePreviewScope(scene, ds.dataset.DatasetID), ds.name, sample)
+			job.add(entry.Code, entry.Title, rulePreviewScope(scene, ds.dataset.DatasetID), ds.name, sample.withUnits(rq.tenant))
 		}
 
 		for _, failure := range failures {

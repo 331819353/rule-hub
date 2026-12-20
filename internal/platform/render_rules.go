@@ -3,6 +3,7 @@ package platform
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -386,4 +387,160 @@ func renderEffect(r engine.RenderRule) string {
 		text += "，请用安全行内 HTML 标注，例如 <span style=\"color:" + hex + "\">取值</span>"
 	}
 	return text
+}
+
+// 只去除不涉及数量级换算的展示后缀。占比、均值、万元和原始数量不能混作同一条件列。
+var badgeUnit = regexp.MustCompile(`(?:[（(](?:件|笔|家|次|个|元|人|单)[)）])$`)
+
+// badgeColumn 在表头中定位规则字段。允许字段名、业务标签以及「字段合计（件）」等聚合别名。
+// 同时存在多个候选时不能用任意一列给另一列背书。
+func badgeColumn(headers []string, field string, aliases map[string][]string) int {
+	found := -1
+	for i, header := range headers {
+		header = strings.TrimSpace(badgeUnit.ReplaceAllString(strings.TrimSpace(stripConclusionInlineHTML(header)), ""))
+		for _, name := range append([]string{field}, aliases[field]...) {
+			if name == "" || (header != name && header != name+"合计" && header != name+"总计") {
+				continue
+			}
+			if found != -1 && found != i {
+				return -1
+			}
+			found = i
+		}
+	}
+	return found
+}
+
+// rowHasBadge 只认独立标签、带边界的对象标注或实际 HTML 标签，避免「非重点」「不标注」等说明被当成标签。
+func rowHasBadge(cells []string, badge string) bool {
+	for _, cell := range cells {
+		plain := strings.TrimSpace(stripConclusionInlineHTML(cell))
+		if plain == badge || strings.HasPrefix(plain, badge+" ") || strings.HasSuffix(plain, " "+badge) || strings.HasPrefix(plain, "【"+badge+"】") || strings.HasSuffix(plain, "（"+badge+"）") {
+			return true
+		}
+		if strings.Contains(cell, "badge") && strings.Contains(cell, ">"+escapeInlineHTMLText(badge)+"<") {
+			return true
+		}
+	}
+	return false
+}
+
+// conditionalBadgeIssue 核对表格中已声明的行标签。按原卡片的先后关系逐行执行条件，
+// 同时检查应有而遗漏与不应有却出现的标注。条件值或表格归属不明确时不猜测，保留原样式检查。
+// 标签改变对象的业务归类，不能因最后一次提交或其他样式警告而放行。
+func conditionalBadgeIssue(report *topicConclusionReport, opt *engine.RuleOptimization, aliases map[string][]string) string {
+	if report == nil || opt == nil {
+		return ""
+	}
+	// 单元预览读取原表述，已编译任务则从样式卡片读取同一约束。
+	sets := renderSetsFor(*opt, "")
+	for _, card := range statementBadgeCards(*opt) {
+		sets = append(sets, renderRuleSet{Title: card.Title, Ref: card.Title, Rules: card.Renders})
+	}
+	for _, set := range sets {
+		badges := []string{}
+		conditions := map[string]bool{}
+		usable := true
+		for _, r := range set.Rules {
+			if r.Target != engine.RenderRow {
+				continue
+			}
+			if r.Badge != "" {
+				badges = append(badges, r.Badge)
+			}
+			for _, c := range r.Conditions {
+				if _, ok := parseMCPRat(c.Value); !ok {
+					usable = false
+				}
+				conditions[c.Field] = true
+			}
+		}
+		if !usable || len(badges) == 0 || len(conditions) == 0 {
+			continue
+		}
+		for _, block := range report.Sections {
+			if block.Layout != "table" {
+				continue
+			}
+			index := map[string]int{}
+			for field := range conditions {
+				if i := badgeColumn(block.Columns, field, aliases); i >= 0 {
+					index[field] = i
+				}
+			}
+			if len(index) != len(conditions) {
+				continue
+			}
+			for i, cells := range block.Rows {
+				if len(cells) != len(block.Columns) {
+					continue
+				}
+				switch strings.TrimSpace(stripConclusionInlineHTML(firstCell(cells))) {
+				case "总计", "合计", "小计", "整体":
+					continue
+				}
+				row := map[string]any{}
+				for key, j := range index {
+					// 只处理数值条件，正文中的单位、其他格式和文字分组沿用原规则核验。
+					if n, ok := parseMCPRat(strings.TrimSpace(stripConclusionInlineHTML(cells[j]))); ok {
+						row[key] = n
+					}
+				}
+				if len(row) != len(index) {
+					continue
+				}
+				want := ""
+				if chosen, _ := renderTargets([]renderRuleSet{set}, row); chosen != nil {
+					want = chosen.Badge
+				}
+				for _, name := range badges {
+					if rowHasBadge(cells, name) == (name == want) {
+						continue
+					}
+					action := "不应标注"
+					if name == want {
+						action = "应标注"
+					}
+					return fmt.Sprintf("表格「%s」第 %d 行（%s）按%s%s「%s」。请按每行实际数值逐一核对条件、边界和正文，保留计算结果，仅修正标注与相关表述。", block.Heading, i+1, truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, action, name)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// 成对表述中明确声明 sum({字段}) 与数值阈值的互补分支时，最终表已经完成这一汇总。
+// 只把没有额外过滤条件的简单分组标注传给下游。复杂表达式仍由原有表述检查处理。
+var groupBadgeTest = regexp.MustCompile(`(?i)^\s*sum\(\s*\{([^{}:：]+)\}\s*\)\s*(<=|>=|<|>)\s*(-?\d+(?:\.\d+)?)\s*$`)
+
+// statementBadgeCards 保留文字规则中经核对的行标签。要求同一数据集、分组对象、关键词及互补边界，
+// 不将一般文本断言、停用规则、局部对象或包含其他计算的表述误作全表样式。
+func statementBadgeCards(opt engine.RuleOptimization) []engine.RuleCard {
+	var cards []engine.RuleCard
+	for _, card := range opt.LogicCards {
+		if card.Rendered() || len(card.Statements) != 2 {
+			continue
+		}
+		yes, no := card.Statements[0], card.Statements[1]
+		if yes.Expect == engine.StatementAbsent {
+			yes, no = no, yes
+		}
+		if yes.Disabled || no.Disabled || no.Expect != engine.StatementAbsent || yes.Group == "" || yes.Group != no.Group || yes.DatasetID != no.DatasetID ||
+			len(yes.Keywords) != 1 || yes.Keywords[0] == "" || !slices.Contains(no.Keywords, yes.Keywords[0]) || len(yes.Objects) != 1 || len(no.Objects) != 1 {
+			continue
+		}
+		object := yes.Objects[0]
+		if !strings.HasPrefix(object.Name, "{") || !strings.HasSuffix(object.Name, "}") || object.Name != no.Objects[0].Name || len(object.Conditions)+len(no.Objects[0].Conditions) != 0 {
+			continue
+		}
+		a, b := groupBadgeTest.FindStringSubmatch(yes.When), groupBadgeTest.FindStringSubmatch(no.When)
+		if a == nil || b == nil || a[1] != b[1] || compareMCPValues(a[3], b[3]) != 0 || map[string]string{">": "<=", ">=": "<", "<": ">=", "<=": ">"}[a[2]] != b[2] {
+			continue
+		}
+		op := map[string]string{">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}[a[2]]
+		// 使用内部副本，不改写已发布规则，也不让综合阶段重新计算源表。
+		cards = append(cards, engine.RuleCard{Category: engine.CardRender, Title: card.Title, Instruction: card.Instruction, RuleDatasetScope: card.RuleDatasetScope,
+			Renders: []engine.RenderRule{{Target: engine.RenderRow, Badge: yes.Keywords[0], DatasetID: yes.DatasetID, Conditions: []engine.AssertionCondition{{Field: a[1], Op: op, Value: a[3]}}}}})
+	}
+	return cards
 }

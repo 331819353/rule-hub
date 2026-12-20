@@ -68,6 +68,8 @@ type ledgerEntry struct {
 type numberLedger struct {
 	entries []ledgerEntry
 	sealed  bool
+	// prove 在台账中找不到数字时，按句中点名的对象与运算用语验算，返回依据说明；见 derived_figures.go。
+	prove func(text string, n displayedNumber) string
 }
 
 // add records one exact value.
@@ -466,6 +468,9 @@ func conclusionTexts(report *topicConclusionReport) [][2]string {
 	return out
 }
 
+// unitConversion 匹配计量单位之间的换算说明。
+var unitConversion = regexp.MustCompile(`1\s*(?:千|万|亿)元\s*(?:[=＝]|等于|即|合)\s*(?:10,?000|1,?000|100,?000,?000)\s*元`)
+
 // checkConclusionNumbers reconciles every quantity in the report's visible
 // text against the ledger.
 func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger, mode string) *numberCheckReport {
@@ -475,6 +480,9 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 		runes := []rune(text)
 		header, isCell := cellColumnHeader(report, path)
 		for _, n := range extractNumbers(text, true) {
+			if unitConversion.MatchString(numberContext(runes, n.start, n.end)) && (n.value == 10000 || n.value == 1000 || n.value == 100000000) {
+				continue // 「1 万元 = 10,000 元」是单位换算说明，不是数据
+			}
 			if isCell {
 				// A rank or sequence column numbers rows; it cites nothing.
 				if rankColumn(header) && n.decimals == 0 && !n.percent && n.scale == 1 {
@@ -490,9 +498,15 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 			}
 			check.Total++
 			finding := numberFinding{Path: path, Text: n.text, Context: numberContext(runes, n.start, n.end)}
+			source := ""
 			if e, ok := ledger.match(n); ok {
+				source = e.label
+			} else if ledger.prove != nil && !isCell {
+				source = ledger.prove(text, n)
+			}
+			if source != "" {
 				check.Matched++
-				finding.Source = e.label
+				finding.Source = source
 				if len(check.Traced) < numberCheckMaxFindings {
 					check.Traced = append(check.Traced, finding)
 				}

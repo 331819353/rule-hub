@@ -1,0 +1,52 @@
+# 本机 Docker Compose 配置。沿用现有共享网络、应用密钥和智能体状态。
+services:
+  rulehub:
+    networks: [default, data-services]
+    # 已登记的本机 HTTP API 沿用原域名，由 Docker 将它指向宿主机。
+    extra_hosts:
+      - "host.containers.internal:host-gateway"
+    build:
+      args:
+        NODE_IMAGE: docker.io/library/node:22-bookworm-slim
+        GO_IMAGE: docker.io/library/golang:1.26.11-bookworm
+    environment:
+      RULEHUB_PI_MODEL_API_KEY_FILE: /etc/rulehub-model-api-key
+    secrets:
+      # 两个应用都以 UID 1000 读取同一份模型密钥。
+      - &model-key
+        source: model-api-key
+        target: /etc/rulehub-model-api-key
+        uid: "1000"
+        gid: "1000"
+        mode: 0400
+  # DeerFlow 智能体服务与平台共用同一份模型密钥，并经既有外部网络访问共享 PostgreSQL。
+  agent:
+    networks: [default, data-services]
+    environment:
+      RULEHUB_AGENT_MODEL_API_KEY_FILE: /etc/rulehub-model-api-key
+    secrets:
+      - *model-key
+
+# 仅本机通过既有外部网络访问共享服务。镜像及数据库生命周期由外部维护。
+networks:
+  data-services:
+    external: true
+    name: ${RULEHUB_DATA_NETWORK:?Set RULEHUB_DATA_NETWORK in .env}
+
+# 恢复已有实例时，缺少原卷就停止，避免生成无法解密既有连接的新密钥。
+volumes:
+  rulehub-key:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME}_rulehub-key
+  agent-state:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME}_agent-state
+
+# 将共用凭据文件的原有键名映射为项目 secret，不修改公共配置。
+secrets:
+  rulehub-pg-password:
+    environment: MOCK_PGVECTOR_PASSWORD
+  rulehub-redis-password:
+    environment: MOCK_REDIS_PASSWORD
+  model-api-key:
+    environment: RULEHUB_DEEPSEEK_KEY

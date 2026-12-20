@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -96,6 +97,8 @@ type agentClient struct {
 }
 
 type unifiedAgentRequest struct {
+	// accepted 仅在本进程核实本次会话已有通过校验的提交。不会序列化或信任远端自报的成功。
+	accepted       func() bool
 	Skill          string            `json:"skill"`
 	MCPURL         string            `json:"mcpUrl,omitempty"`
 	ExecutionToken string            `json:"executionToken,omitempty"`
@@ -120,7 +123,7 @@ func (client *agentClient) runSkill(ctx context.Context, reqBody unifiedAgentReq
 			if name, _ := ctx.Value(piDatasetLabelKey{}).(string); name != "" {
 				prefix = "「" + name + "」"
 			}
-			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: "DeerFlow 智能体 · " + prefix + label}); err != nil {
+			if err := stream.sendPiActivity(piActivity{Stage: "requested", Message: prefix + label}); err != nil {
 				return err
 			}
 			activity = func(event piActivity) error {
@@ -155,8 +158,24 @@ func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unif
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	attempts := 2
 	feedback, _ := ctx.Value(piRetryFeedbackKey{}).(string)
+	// 工具提交与传输确认是两件事。确认丢失时复用本次提交并照常执行输出检查；
+	// 取消、权限错误和对外流式响应仍走原有错误路径。
+	committed := func() bool {
+		return relay == nil && ctx.Err() == nil && reqBody.accepted != nil && reqBody.accepted()
+	}
+	validate := func() error {
+		for _, check := range checks {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
+			if committed() {
+				return validate()
+			}
 			if activity != nil {
 				if err := activity(piActivity{Stage: "retrying", Message: fmt.Sprintf("平台正在发起第 %d 次智能体请求。", attempt)}); err != nil {
 					return err
@@ -175,12 +194,12 @@ func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unif
 		if timing != nil {
 			timing.recordPi(reqBody.Skill, time.Since(started))
 		}
+		if err != nil && retryablePiFailure(err) && committed() {
+			slog.InfoContext(ctx, "agent submission retained", "skill", reqBody.Skill, "attempt", attempt)
+			return validate()
+		}
 		if err == nil {
-			for _, check := range checks {
-				if err = check(); err != nil {
-					break
-				}
-			}
+			err = validate()
 		}
 		if err == nil {
 			return nil
@@ -213,7 +232,7 @@ func laneActivity(activity func(piActivity) error) func(piActivity) error {
 		if event.ModelAttempt > 0 {
 			event.ModelAttempt = int(lane) + event.ModelAttempt%piActivityLaneSize
 		}
-		return activity(event)
+		return activity(publicAgentActivity(event))
 	}
 }
 
@@ -764,21 +783,24 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		// polisher's reading (assertion_qualification.go).
 		var activity func(piActivity) error
 		if stream := rq.previewStream; stream != nil {
-			activity = activityForStep(stream.sendPiActivity, "review")
+			activity = stream.sendPiActivity
 		}
 		// 没有配置智能体时接口值保持为 nil，复核记录标为未独立复核。
 		var author assertionAuthor
 		var reader statementReader
 		if s.skillAgent() != nil {
-			reviewer := &skillReviewer{s: s, title: cfg.Name, activity: activity, meta: mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}}
+			reviewer := &skillReviewer{s: s, title: cfg.Name, activity: activityForStep(activity, "review"), meta: mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}}
 			author, reader = reviewer, reviewer
 		}
 		params, _ := input["parameters"].([]body)
-		qualifyRuleAssertions(ctx, &result, fields, params, author, activity)
-		// The same admission for statement assertions: independent branch
-		// logic, sampled comparison, gaps, wrong-branch mutants and
-		// revisions (statement_qualification.go).
-		qualifyRuleStatements(ctx, &result, fields, params, reader, activity)
+		qualifyPolishedRules(ctx, &result, fields, params, author, reader, activity)
+		// 独立复核可能持续较久。交付和写缓存前重新检查当前会话、对象和字段权限。
+		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
+			return nil, 0, err
+		}
+		if !reflect.DeepEqual(names, s.optimizationDatasetNames(rq, cfg)) || !reflect.DeepEqual(metaFields, s.optimizationDatasetFields(rq, cfg)) {
+			return nil, 0, issue(409, "VERSION_CONFLICT", "数据集名称或字段已更新，请重新润色规则", "")
+		}
 		result.DraftFingerprint = draftFingerprint
 		// 记录来源草稿：之后修改草稿，这份润色仍按来源草稿校验并持续生效，直到再次润色。
 		result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
@@ -790,6 +812,36 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 	// 缓存命中的结果同样记录来源草稿（旧缓存可能没有）。
 	result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
 	return result, 200, nil
+}
+
+// qualifyPolishedRules 将相互独立的计算条件和表述条件并行复核。两路只读字段和参数，
+// 分别拥有各自的规则卡片及提示缓冲区。单路内部仍按先检查再修订的顺序执行，汇合后按固定顺序合并。
+func qualifyPolishedRules(ctx context.Context, result *engine.RuleOptimization, fields map[string]optimizationDataset, params []body, author assertionAuthor, reader statementReader, activity func(piActivity) error) {
+	started := time.Now()
+	hasStatements := slices.ContainsFunc(result.LogicCards, func(c engine.RuleCard) bool {
+		return slices.ContainsFunc(c.Statements, func(s engine.StatementAssertion) bool { return s.Kind == engine.StatementKind })
+	})
+	var wg sync.WaitGroup
+	var statements engine.RuleOptimization
+	if hasStatements {
+		statements = *result
+		statements.LogicCards = slices.Clone(result.LogicCards)
+		statements.ValidationNotes = nil
+		wg.Go(func() {
+			qualifyRuleStatements(ctx, &statements, fields, params, reader, activityForStep(activity, "reviewWording"))
+		})
+	}
+	qualifyRuleAssertions(ctx, result, fields, params, author, activityForStep(activity, "reviewCalc"))
+	wg.Wait()
+	if hasStatements {
+		for i, c := range statements.LogicCards {
+			result.LogicCards[i].Statements = c.Statements
+		}
+		result.StatementQualification = statements.StatementQualification
+		available := max(0, 20-len(result.ValidationNotes))
+		result.ValidationNotes = append(result.ValidationNotes, statements.ValidationNotes[:min(len(statements.ValidationNotes), available)]...)
+	}
+	slog.InfoContext(ctx, "rule qualification finished", "statements", hasStatements, "duration_ms", time.Since(started).Milliseconds())
 }
 
 // conditionFieldBySamples repairs a common polish mistake: a text condition
@@ -959,6 +1011,9 @@ func sanitizeRuleAssertions(result *engine.RuleOptimization, fields map[string]o
 					dropped++
 					continue next
 				}
+				known, complete := fieldVocabulary(ds, field)
+				c.Value = vocabularyCondition(c.Op, c.Value, known, complete)
+				a.Conditions[j].Value = c.Value
 				a.Conditions[j].Field = conditionFieldBySamples(ds, field, c.Op, c.Value)
 			}
 			if a.Kind == engine.AssertionTotal && a.Metric != "count" {

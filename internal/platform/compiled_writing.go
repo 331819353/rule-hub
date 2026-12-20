@@ -38,6 +38,8 @@ func compiledWritingJob(title, design string, opt engine.RuleOptimization, metri
 			job.requirements = append(job.requirements, card.Instruction)
 		}
 	}
+	// 逻辑卡中的条件标签同样是交付要求。只传给写作及主题核对，不重新执行数据加工。
+	job.optimization.StyleCards = append(job.optimization.StyleCards, statementBadgeCards(opt)...)
 	add := func(in conclusionDatasetInput) {
 		in.ID, in.Unit = fmt.Sprintf("d%d", len(job.inputs)+1), title
 		job.inputs = append(job.inputs, in)

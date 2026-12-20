@@ -28,9 +28,16 @@ type claimCheckHandler struct {
 
 	mu     sync.Mutex
 	claims map[string]conclusionClaim
+	// verdicts 只在本批、本次不可变快照中复用；更正字段、比较方向或过滤条件时重新计算。
+	verdicts map[string]claimVerdict
+	repeated int
 	// doubted 是已请智能体确认过对应关系、仍不成立的声明。
 	doubted map[string]bool
 	done    bool
+	// 每个核对批次独立跟踪退回，展示实际进度。错误明细只留在本次调用内，日志只记次数。
+	lastIssues []string
+	returns    int
+	onReturn   func(attempt, count int)
 }
 
 // finished 判断是否已有被接受的提交。
@@ -47,21 +54,23 @@ func (h *claimCheckHandler) tools() []mcpToolDefinition {
 	claim := body{"type": "object", "properties": body{
 		"text":           text("文字编号，如 t1"),
 		"quote":          text("结论原文中的用语，须包含该处的 phrase，如「年内次低」"),
-		"kind":           body{"type": "string", "enum": []string{claimRank, claimCount, claimCompare, claimSkip}},
+		"kind":           body{"type": "string", "enum": []string{claimRank, claimCount, claimCompare, claimRelation, claimSkip}},
 		"dataset":        text("数据集编号"),
 		"steps":          body{"type": "array", "items": body{"type": "object"}, "description": "可选的准备步骤，写法与 process_dataset 相同：filter{conditions}、derive{field,expr}、aggregate{groupBy,metrics[{op,field,alias}]}、compare_period、window"},
 		"subject":        body{"type": "object", "description": "rank 与 compare 必填：是哪个对象，字段到取值，定位唯一一行，如 {\"统计月份\":\"2026-02\"}；count 说明唯一的是谁时填写"},
 		"measure":        text("比较的字段"),
 		"order":          body{"type": "string", "enum": []string{"desc", "asc"}, "description": "rank：desc 从高到低，asc 从低到高"},
 		"position":       body{"type": "integer", "description": "rank：第几，最高为 desc 第 1，次低为 asc 第 2"},
+		"within":         text("rank：原文说在每个区域、每个月份等「均为」最高或最低时，填该分组字段，平台逐组核对；subject 只写被比较的对象"),
 		"conditions":     body{"type": "array", "items": mcpFieldConditionSchema(), "description": "count：要计数的条件"},
 		"expected":       body{"type": "integer", "description": "count：原文说的个数，唯一为 1"},
 		"all":            body{"type": "boolean", "description": "count：原文称全部对象都满足"},
-		"op":             body{"type": "string", "enum": []string{"gt", "lt"}, "description": "compare：gt 高于，lt 低于"},
+		"op":             body{"type": "string", "enum": []string{"gt", "lt", "eq", "same", "opposite"}, "description": "relation：same 同向，opposite 反向；compare：gt 高于，lt 低于，eq 相等或持平。对多个参照对象必须逐个列入 against"},
 		"against":        body{"type": "array", "items": object, "description": "compare：被比较的其他对象"},
-		"againstMeasure": text("compare：与另一字段相比时填写"),
+		"againstMeasure": text("compare：与另一字段相比时填写；relation：另一个指标"),
 		"againstValue":   body{"description": "compare：与原文写明的数字相比时填写该数字，单位与数据字段一致，如 28.87"},
-		"againstAverage": body{"type": "boolean", "description": "compare：与全部对象的平均值相比"},
+		"againstAverage": body{"type": "boolean", "description": "compare：原文写明「平均」时使用，与全部对象的平均值相比"},
+		"againstOverall": body{"type": "boolean", "description": "compare：原文说高于或低于「整体、全国、合计」时使用，平台取该数据集 overall 中的整体值，不要自己用 steps 汇总"},
 		"reason":         text("skip：为什么无法用本次数据核对"),
 	}, "required": []string{"text", "quote", "kind"}}
 	out := []mcpToolDefinition{{
@@ -98,10 +107,15 @@ func (h *claimCheckHandler) call(_ context.Context, name string, rawArgs json.Ra
 func claimDatasets(h *ruleConfigMCPHandler, owners map[string]string) []body {
 	var out []body
 	inputs := slices.Clone(h.job.inputs)
+	// 单元按规则只取了部分原始数据，结论中的「季度最高」也以此为范围；用原始数据核对时须先按同一条件筛选。
+	scopes := map[string]string{}
 	h.mu.Lock()
 	for _, p := range h.processed {
 		if p.SupersededBy == "" {
 			inputs = append(inputs, p.asInput())
+			if p.scope != "" {
+				scopes[p.Source] = p.scope
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -126,8 +140,16 @@ func claimDatasets(h *ruleConfigMCPHandler, owners map[string]string) []body {
 			rows = append(rows, shown)
 		}
 		entry := body{"id": in.ID, "name": in.Name, "columns": columns, "rowCount": len(in.Rows), "rows": rows}
+		if in.scope != "" {
+			entry["scope"] = in.scope
+		} else if scope := scopes[in.ID]; scope != "" {
+			entry["scopeNotice"] = "本单元只分析「" + scope + "」的数据，这里是未筛选的原始数据。核对结论中的名次与比较时，先用 steps 的 filter 加上同一条件，再按原文需要汇总。"
+		}
 		if unit := owners[in.ID]; unit != "" {
 			entry["unit"] = unit
+		}
+		if overall := overallContext(in); overall != nil && len(in.overall) > 0 {
+			entry["overall"] = overall["values"]
 		}
 		out = append(out, entry)
 	}
@@ -152,6 +174,22 @@ func (h *ruleConfigMCPHandler) peekDataset(rawArgs json.RawMessage) mcpToolResul
 		return mcpToolError(body{"error": err.Error()})
 	}
 	return mcpToolOK(res)
+}
+
+// verdict 以整条声明作为键，在提交及汇总时共用确认结果。错误与其他批次的结果不能作为证据。
+func (h *claimCheckHandler) verdict(c conclusionClaim) (claimVerdict, error) {
+	key := jsonFingerprint(c)
+	if val, ok := h.verdicts[key]; ok {
+		return val, nil
+	}
+	computed, err := h.data.evaluateClaim(c)
+	if err == nil && len(h.verdicts) < 128 {
+		if h.verdicts == nil {
+			h.verdicts = map[string]claimVerdict{}
+		}
+		h.verdicts[key] = computed
+	}
+	return computed, err
 }
 
 // submit 保存声明并逐条计算。写法有误、遗漏用语时退回；首次算得不成立时退回一次，请智能体确认对应关系，避免误改正确的文字。
@@ -179,7 +217,7 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 			issues = append(issues, fmt.Sprintf("%s「%s」：text 须是任务中的编号，quote 须逐字取自该段文字", c.Text, c.Quote))
 			continue
 		}
-		verdict, err := h.data.evaluateClaim(c)
+		verdict, err := h.verdict(c)
 		if err != nil {
 			issues = append(issues, fmt.Sprintf("%s「%s」：%s", c.Text, c.Quote, err))
 			continue
@@ -202,8 +240,30 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 		}
 	}
 	if len(issues) > 0 && !input.Final {
-		slog.Info("claims returned", "title", h.data.job.title, "issues", len(issues))
-		return mcpToolError(body{"accepted": false, "errors": issues, "feedback": "请只重新提交以下声明：\n- " + strings.Join(issues, "\n- ")})
+		h.returns++
+		slices.Sort(issues)
+		repeated := slices.Equal(h.lastIssues, issues)
+		if repeated {
+			h.repeated++
+		} else {
+			h.repeated = 0
+		}
+		// 经过具体反馈仍无进展时保留已证明部分，漏答由 results 逐项记作未核对。
+		if h.repeated >= 2 || h.returns > 3 {
+			h.done = true
+			slog.Info("claim review stopped", "unresolved", len(issues), "returns", h.returns-1)
+			return mcpToolOK(body{"accepted": true, "conclusion": body{"claims": len(h.claims), "unresolved": len(issues)}})
+		}
+		h.lastIssues = slices.Clone(issues)
+		feedback := "请只重新提交以下声明：\n- " + strings.Join(issues, "\n- ")
+		if repeated {
+			feedback += "\n本批上次返回的问题没有改变。请先查看原文和实际字段，换用对应的数据与比较方式，不要照抄上次请求。证据不足时逐项说明无法核对的原因。"
+		}
+		if h.onReturn != nil {
+			h.onReturn(h.returns, len(issues))
+		}
+		slog.Info("claims returned", "title", h.data.job.title, "issues", len(issues), "batch_return", h.returns, "same_issues", repeated)
+		return mcpToolError(body{"accepted": false, "errors": issues, "feedback": feedback})
 	}
 	h.done = true
 	return mcpToolOK(body{"accepted": true, "conclusion": body{"claims": len(h.claims)}})
@@ -219,15 +279,19 @@ func (h *claimCheckHandler) results() (checked, skipped int, wrong []falseClaim)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, t := range h.texts {
+		// 最后一轮可带回部分核对结果。无效声明和漏答都没有进入 claims，不能因此计为通过。
+		var covered strings.Builder
 		for _, c := range h.claims {
 			if c.Text != t.ID {
 				continue
 			}
+			covered.WriteString(c.Quote)
+			covered.WriteByte('\n')
 			if c.Kind == claimSkip {
 				skipped++
 				continue
 			}
-			verdict, err := h.data.evaluateClaim(c)
+			verdict, err := h.verdict(c)
 			if err != nil {
 				skipped++
 				continue
@@ -235,6 +299,11 @@ func (h *claimCheckHandler) results() (checked, skipped int, wrong []falseClaim)
 			checked++
 			if !verdict.OK {
 				wrong = append(wrong, falseClaim{path: t.path, quote: c.Quote, fact: verdict.Fact})
+			}
+		}
+		for _, phrase := range t.Phrases {
+			if !strings.Contains(covered.String(), phrase) {
+				skipped++
 			}
 		}
 	}

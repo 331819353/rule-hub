@@ -13,14 +13,14 @@ import (
 )
 
 const (
-	mcpRuleConfigPath    = "/internal/v1/mcp/rule-config"
-	mcpAnalysisTopicPath = "/internal/v1/mcp/analysis-topic"
-	mcpRecomputePath     = "/internal/v1/mcp/recompute"
-	mcpArbitrationPath   = "/internal/v1/mcp/arbitration"
-	mcpRuleConfigDomain  = "rule-configuration"
-	mcpAnalysisDomain    = "analysis-topic"
-	mcpRecomputeDomain   = "recompute"
-	mcpArbitrationDomain = "arbitration"
+	mcpRuleConfigPath       = "/internal/v1/mcp/rule-config"
+	mcpAnalysisTopicPath    = "/internal/v1/mcp/analysis-topic"
+	mcpRecomputePath        = "/internal/v1/mcp/recompute"
+	mcpArbitrationPath      = "/internal/v1/mcp/arbitration"
+	mcpRuleConfigDomain     = "rule-configuration"
+	mcpAnalysisDomain       = "analysis-topic"
+	mcpRecomputeDomain      = "recompute"
+	mcpArbitrationDomain    = "arbitration"
 	mcpProtocolVersion      = "2025-03-26"
 	mcpDefaultTokenTTL      = 15 * time.Minute
 	mcpRequestBodyLimit     = 512 << 10
@@ -372,6 +372,11 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 				Error:   &jsonRPCError{Code: -32602, Message: "tools/call requires name"},
 			})
 			return
+		}
+		for _, tool := range sess.handler.tools() {
+			if tool.Name == params.Name {
+				params.Arguments = decodeEncodedArguments(params.Arguments, tool.InputSchema)
+			}
 		}
 		if acceptsEventStream(r) {
 			writeJSONRPCSSEStream(w, r, req.ID, s.mcpKeepaliveInterval, func(ctx context.Context) mcpToolResult {

@@ -378,6 +378,7 @@ func (sc *statementScope) cardScopedInput(card logicCardRef, ds string) (conclus
 	scoped.Rows = filtered
 	return scoped, true
 }
+
 // dataset of the analysis other than skip. Unresolvable conditions (a missing
 // context value, a field another dataset lacks) simply do not match there.
 func (sc *statementScope) locatedElsewhere(skip string, conds []engine.AssertionCondition) bool {
@@ -463,6 +464,25 @@ func repairConditionField(in conclusionDatasetInput, c engine.AssertionCondition
 		return candidates[0]
 	}
 	return c.Field
+}
+
+// repairConditionValue 把断言中的简称换成字段的实际取值：规则写「剔除工程渠道」，断言可能写成「工程」，而数据中是
+// 「工程渠道」。这样的条件不会命中任何一行，核对会要求结果包含本应剔除的数据。只在读取了完整数据、该取值不存在、
+// 且恰好只有一个实际取值与它互相包含时替换；编码一类的纯字母数字不猜。
+func repairConditionValue(in conclusionDatasetInput, c engine.AssertionCondition) any {
+	if in.Partial || len(in.Rows) == 0 {
+		return c.Value
+	}
+	seen := map[string]bool{}
+	var known []string
+	for _, row := range in.Rows {
+		text, _ := row[c.Field].(string)
+		if text = strings.TrimSpace(text); text != "" && !seen[text] {
+			seen[text] = true
+			known = append(known, text)
+		}
+	}
+	return vocabularyCondition(c.Op, c.Value, known, true)
 }
 
 func (sc *statementScope) locate(in conclusionDatasetInput, conds []engine.AssertionCondition) ([]body, error) {

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -66,9 +68,11 @@ type chainRecomputeReport struct {
 // chainRecomputeHandler 为独立重算提供加工工具，复用规则配置域的实现，但数据状态完全独立。
 type chainRecomputeHandler struct {
 	inner *ruleConfigMCPHandler
+	stop  context.CancelFunc // 仅停止独立复核，不能取消主链。
 
 	mu         sync.Mutex
 	rejections int
+	exhausted  bool
 	notes      string
 	done       bool
 }
@@ -122,11 +126,21 @@ func (h *chainRecomputeHandler) call(ctx context.Context, name string, rawArgs j
 			Notes string `json:"notes"`
 			Final bool   `json:"platformFinalSubmission"`
 		}
-		_ = json.Unmarshal(rawArgs, &input)
+		if err := json.Unmarshal(rawArgs, &input); err != nil {
+			return mcpToolError(body{"accepted": false, "feedback": "无法读取重算提交，请检查提交格式。"})
+		}
 		report := h.verification()
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if report.Status == verificationFailed && !input.Final && h.rejections < chainRecomputeRejects {
+		// 最后一轮只能结束复核，不能把缺失的加工步骤变为有效提交。
+		if h.exhausted || report.Status == verificationFailed {
+			h.exhausted = h.exhausted || input.Final || h.rejections >= chainRecomputeRejects
+			if h.exhausted {
+				if h.stop != nil {
+					h.stop()
+				}
+				return mcpToolError(body{"accepted": false, "feedback": "独立重算未通过加工核验，已停止本次核对。"})
+			}
 			h.rejections++
 			feedback := strings.Replace(report.gateFeedback(), "重新提交结论", "重新提交", 1)
 			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
@@ -140,7 +154,12 @@ func (h *chainRecomputeHandler) call(ctx context.Context, name string, rawArgs j
 // independentJob 复制编排任务，只留下作者写的逻辑规则草稿。润色后的规则已经替作者选定了一种理解，读它就发现不了
 // 「平均毛利率是逐行平均还是整体比率」这类歧义；断言、指标需求、设计思路与自订算子同样不提供。没有草稿时才用规则卡片。
 func independentJob(job *unitAnalysisJob) *unitAnalysisJob {
-	opt := draftRuleOptimization(ruleDrafts{Logic: job.logic})
+	logic := job.logic
+	// 草稿即使已编辑，主编排仍按上次生效的润色执行。两边必须依据同一版原文。
+	if job.optimization != nil && len(job.optimization.SourceLogicRules) > 0 {
+		logic = job.optimization.SourceLogicRules
+	}
+	opt := draftRuleOptimization(ruleDrafts{Logic: logic})
 	if len(opt.LogicCards) == 0 {
 		opt = newRuleConfigMCPHandler(job).ruleOptimization()
 	}
@@ -163,7 +182,9 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 	}
 	started := time.Now()
 	h := &chainRecomputeHandler{inner: newRuleConfigMCPHandler(next)}
+	h.inner.independent = true
 	runCtx, cancel := context.WithCancel(ctx)
+	h.stop = cancel
 	done := make(chan error, 1)
 	runner := &conclusionReviewer{s: s, meta: job.meta, title: job.title}
 	go func() {
@@ -177,13 +198,23 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 		}
 		select {
 		case err = <-done:
-		case <-ctx.Done():
-			return nil
-		case <-time.After(chainRecomputeWait):
-			err = context.DeadlineExceeded
+		default:
+			// 主结论已就绪时才向用户说明正在等待，已完成的独立任务不额外显示等待。
+			_ = rulePreviewStep(ctx, "executing", "recompute", "正在等待独立重算并比对结果。")
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				return nil
+			case <-time.After(chainRecomputeWait):
+				err = context.DeadlineExceeded
+			}
 		}
 		report := &chainRecomputeReport{Status: recomputeNotRun}
-		if err == nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.exhausted {
+			report.Notes = "独立重算没有完整落实规则，未采用本次结果。"
+		} else if err == nil && h.done {
 			report = compareChains(main, h.inner)
 			report.Notes = h.notes
 		}
@@ -194,96 +225,200 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 	}
 }
 
-// chainTable 是一个结果集按对象整理后的形式：键为各文本字段取值的组合，顺序无关。
+// chainTable 保存终态数据的维度、数值列和对应的聚合依据。展示文字不参与键的拼接。
 type chainTable struct {
-	data  *processedDataset
-	rules []string
-	keys  map[string]body
-	order []string
+	data                     *processedDataset
+	rules, dimensions, order []string
+	keys                     map[string]body
+	measures                 []engine.Column
+	aggregates               map[string][3]string
+	annotations              map[string]bool
 }
 
-// newChainTable 整理一个结果集；同一对象有多行时无法逐个比较，返回 false。
+// newChainTable 按字段名排序并编码维度元组，区分空值、空串、分隔符和维度互换。无维度的总计也有独立的键。
 func newChainTable(p *processedDataset) (chainTable, bool) {
-	t := chainTable{data: p, keys: map[string]body{}}
+	t := chainTable{data: p, keys: map[string]body{}, aggregates: map[string][3]string{}, annotations: map[string]bool{}}
 	for _, step := range p.Steps {
 		for _, ref := range ruleRefs(step.RuleRef) {
 			if ref[0] == 'L' && !slices.Contains(t.rules, ref) {
 				t.rules = append(t.rules, ref)
 			}
 		}
-	}
-	var names []string
-	for _, c := range p.Columns {
-		if !measureColumn(conclusionDatasetInput{Columns: p.Columns, Rows: p.Rows}, c) {
-			names = append(names, c.Field)
-		}
-	}
-	for _, row := range p.Rows {
-		var parts []string
-		for _, f := range names {
-			if !isMCPNull(row[f]) {
-				parts = append(parts, strings.TrimSpace(fmt.Sprint(row[f])))
+		// 分组后才计算的分类标注是待核对的结果，不是另一条链必须具备的分组键。
+		// 如果后面再次按标注汇总，标注已成为新的真实分组列，恢复按维度匹配。
+		if step.Op == "derive" && step.Detail["cases"] != nil && len(t.aggregates) > 0 {
+			if field, ok := step.Detail["field"].(string); ok && field != "" {
+				t.annotations[field] = true
 			}
 		}
-		slices.Sort(parts)
-		key := strings.Join(parts, "·")
+		// 取整或改名后的列仍是同一个汇总指标，沿用其聚合依据，否则改了名就无从比对。
+		if step.Op == "derive" {
+			expr, _ := step.Detail["expr"].(string)
+			field, _ := step.Detail["field"].(string)
+			if basis, ok := t.aggregates[roundedField(expr)]; ok && field != "" {
+				t.aggregates[field] = basis
+			}
+		}
+		if step.Op == "aggregate" {
+			clear(t.annotations)
+			clear(t.aggregates)
+			metrics, _ := step.Detail["metrics"].([]body)
+			for _, m := range metrics {
+				name, _ := m["alias"].(string)
+				op, _ := m["op"].(string)
+				field, _ := m["field"].(string)
+				denominator, _ := m["denominator"].(string)
+				t.aggregates[name] = [3]string{op, field, denominator}
+			}
+		}
+	}
+	in := conclusionDatasetInput{Columns: p.Columns, Rows: p.Rows}
+	for _, c := range p.Columns {
+		if t.annotations[c.Field] {
+			t.measures = append(t.measures, c)
+			continue
+		}
+		if orderColumn.MatchString(c.Label) || orderColumn.MatchString(c.Field) {
+			continue
+		}
+		if identifier(c) || codeColumn.MatchString(c.Label) || codeColumn.MatchString(c.Field) || !measureColumn(in, c) {
+			t.dimensions = append(t.dimensions, c.Field)
+		} else {
+			t.measures = append(t.measures, c)
+		}
+	}
+	slices.Sort(t.dimensions)
+	for _, row := range p.Rows {
+		parts := make([]any, len(t.dimensions))
+		for i, f := range t.dimensions {
+			if !isMCPNull(row[f]) {
+				parts[i] = strings.TrimSpace(fmt.Sprint(row[f]))
+			}
+		}
+		encoded, _ := json.Marshal(parts)
+		key := string(encoded)
 		if t.keys[key] != nil {
 			return t, false
 		}
 		t.keys[key] = row
 		t.order = append(t.order, key)
 	}
-	return t, len(t.keys) > 0
+	return t, len(t.keys) > 0 && !p.Partial
 }
 
-// measures 列出可比较的数值列，名次与序号不是规则要求的指标。
-func (t chainTable) measures() []engine.Column {
-	var out []engine.Column
-	for _, c := range t.data.Columns {
-		if measureColumn(conclusionDatasetInput{Columns: t.data.Columns, Rows: t.data.Rows}, c) && !orderColumn.MatchString(c.Label) && !orderColumn.MatchString(c.Field) {
-			out = append(out, c)
-		}
+// objectLabel 为作者展示对象名称，内部键的编码与显示格式互不影响。
+func (t chainTable) objectLabel(k string) string {
+	var parts []string
+	for _, f := range t.dimensions {
+		parts = append(parts, f+"="+categoryText(t.keys[k][f]))
 	}
-	return out
+	return cmp.Or(strings.Join(parts, "、"), "总计")
 }
 
-// comparableScope 判断另一结果集是否含有全部指标，且至少有一个共同对象：这时对象不同才说明范围理解不一致，
-// 而不是按另一个维度（如产品线）统计的结果。
-func (t chainTable) comparableScope(o chainTable) bool {
-	names := map[string]bool{}
-	for _, c := range o.measures() {
-		names[measureName(c)] = true
-	}
-	own := t.measures()
-	if len(own) == 0 || slices.ContainsFunc(own, func(c engine.Column) bool { return !names[measureName(c)] }) {
-		return false
-	}
-	return slices.ContainsFunc(t.order, func(k string) bool { return o.keys[k] != nil })
+// sameScope 限制来源、关联来源与分组维度，防止无关数据的相同数值互相作证。
+func (t chainTable) sameScope(o chainTable) bool {
+	return t.data.Source == o.data.Source && t.data.Dataset == o.data.Dataset && maps.Equal(t.data.JoinedNames, o.data.JoinedNames) && slices.Equal(t.dimensions, o.dimensions)
 }
 
-// sameKeys 判断两个结果集的对象是否完全相同。
+// 同一范围内检查对象集合，不依赖输出行的排列。
 func (t chainTable) sameKeys(o chainTable) bool {
-	if len(t.keys) != len(o.keys) {
-		return false
-	}
-	for k := range t.keys {
-		if o.keys[k] == nil {
-			return false
-		}
-	}
-	return true
+	return len(t.keys) == len(o.keys) && !slices.ContainsFunc(t.order, func(k string) bool { return o.keys[k] == nil })
 }
 
-// differingKey 返回两列第一个取值不同的对象；全部一致时返回空串与 true。元与万元、比率与百分数视为同一指标。
+// onlyObjects 给出当前结果独有的对象，限制展示条数。
+func (t chainTable) onlyObjects(o chainTable) string {
+	var out []string
+	for _, k := range t.order {
+		if o.keys[k] == nil && len(out) < 6 {
+			out = append(out, t.objectLabel(k))
+		}
+	}
+	return fmt.Sprintf("%d 个，多出：%s", len(t.keys), cmp.Or(strings.Join(out, "、"), "无"))
+}
+
+// measureParts 只消去已知的展示标记和单位，保留「境内」「不含税」等口径限定。
+func measureParts(c engine.Column) (name, unit string) {
+	name = strings.TrimSpace(cmp.Or(c.Label, c.Field))
+	name = strings.NewReplacer("（", "(", "）", ")", "％", "%").Replace(name)
+	// 仅在剥离聚合、展示或单位后缀时消去相邻分隔符，原名中的其他字符保持不变。
+	name = trimMeasureSuffix(name)
+	for _, u := range []string{"万元", "元", "%"} {
+		for _, suffix := range []string{"(" + u + ")", u} {
+			if trimmed, ok := strings.CutSuffix(name, suffix); ok && trimmed != "" {
+				return trimMeasureSuffix(strings.TrimRight(trimmed, " _-·")), u
+			}
+		}
+	}
+	return name, c.Unit
+}
+
+// trimMeasureSuffix 规范输出别名中的显示性后缀，不改变基础指标名或范围限定。
+func trimMeasureSuffix(name string) string {
+	for _, suffix := range []string{"展示", "合计", "总计"} {
+		if before, ok := strings.CutSuffix(name, suffix); ok && before != "" {
+			name = strings.TrimRight(before, " _-·")
+		}
+	}
+	return name
+}
+
+// measureName 返回用于匹配的业务名称。
+func measureName(c engine.Column) string { name, _ := measureParts(c); return name }
+
+// measureScales 按明确的单位确定从右列到左列的换算方向。两边单位相同（含均未标注）时禁止试探任意倍率。
+// 兼容既有省略单位的展示列，但至少一边须明确给出换算单位，且整列只能使用同一倍率。
+func measureScales(c, oc engine.Column) []*big.Rat {
+	_, a := measureParts(c)
+	_, b := measureParts(oc)
+	same := []*big.Rat{big.NewRat(1, 1)}
+	if a == b {
+		return same
+	}
+	if a != "" && b != "" {
+		if a == "元" && b == "万元" {
+			return []*big.Rat{big.NewRat(10000, 1)}
+		}
+		if b == "元" && a == "万元" {
+			return []*big.Rat{big.NewRat(1, 10000)}
+		}
+		return nil
+	}
+	factor := big.NewRat(10000, 1)
+	switch cmp.Or(a, b) {
+	case "万元":
+		factor.Inv(factor)
+	case "%":
+		factor.SetInt64(100)
+	}
+	if a == "" {
+		factor.Inv(factor)
+	}
+	return append(same, factor)
+}
+
+// differingKey 返回首个不一致的对象。比较标志与对象键分开，总计或空字段不会被误作相等。
 func (t chainTable) differingKey(c engine.Column, o chainTable, oc engine.Column) (string, bool) {
 	tolerance, _ := new(big.Rat).SetString(recomputeTolerance)
 	first := ""
-	for _, scale := range []*big.Rat{big.NewRat(1, 1), big.NewRat(100, 1), big.NewRat(1, 100), big.NewRat(10000, 1), big.NewRat(1, 10000)} {
+	for _, scale := range measureScales(c, oc) {
 		bad := ""
 		for _, k := range t.order {
+			// 标注必须逐字相同。非数字不能因为两次数字解析都失败就被视为一致。
+			left, right := t.keys[k][c.Field], o.keys[k][oc.Field]
+			if t.annotations[c.Field] || o.annotations[oc.Field] {
+				if t.annotations[c.Field] != o.annotations[oc.Field] || !reflect.DeepEqual(left, right) {
+					bad = k
+					break
+				}
+				continue
+			}
 			a, okA := parseMCPRat(t.keys[k][c.Field])
 			b, okB := parseMCPRat(o.keys[k][oc.Field])
 			if !okA && !okB {
+				if !isMCPNull(left) || !isMCPNull(right) {
+					bad = k
+					break
+				}
 				continue
 			}
 			if okA != okB {
@@ -301,101 +436,131 @@ func (t chainTable) differingKey(c engine.Column, o chainTable, oc engine.Column
 		}
 		first = cmp.Or(first, bad)
 	}
-	return first, false
+	return cmp.Or(first, t.order[0]), false
 }
 
-// measureName 去掉单位与展示用的后缀，使「收入预算元」「收入预算」视为同名。
-func measureName(c engine.Column) string {
-	name := cmp.Or(c.Label, c.Field)
-	if i := strings.IndexAny(name, "（("); i > 0 {
-		name = name[:i]
+// finalChainTables 对称地排除中间步骤、被替换和不完整的结果。存在不可比较的终态时保留覆盖缺口。
+func finalChainTables(h *ruleConfigMCPHandler, side string, report *chainRecomputeReport) []chainTable {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	summaries := make([]processedDatasetSummary, len(h.processed))
+	byID := map[string]*processedDataset{}
+	for i, p := range h.processed {
+		byID[p.ID] = p
+		summaries[i] = p.summary(0)
 	}
-	for _, suffix := range []string{"展示", "合计", "万元", "元", "率(%)"} {
-		if trimmed := strings.TrimSuffix(name, suffix); trimmed != "" {
-			name = trimmed
+	skip := intermediateIDs(summaries)
+	var out []chainTable
+	for _, p := range h.processed {
+		if p.SupersededBy != "" || skip[p.ID] {
+			continue
 		}
+		t, ok := newChainTable(p)
+		// 排序、选列和取前几项可独立成一步。只沿不改写数值的步骤回溯聚合依据，避免别名导致漏比。
+		for previous, depth := p, 0; ok && depth < len(byID) && len(t.aggregates) == 0; depth++ {
+			if slices.ContainsFunc(previous.Steps, func(step processedStepLog) bool {
+				return !slices.Contains([]string{"select", "sort", "limit", "filter"}, step.Op)
+			}) {
+				break
+			}
+			previous = byID[previous.Input]
+			if previous == nil || previous.Source != p.Source {
+				break
+			}
+			upstream := *previous
+			upstream.Rows = nil // 只读取步骤元数据，不再扫描上游行。
+			lineage, _ := newChainTable(&upstream)
+			t.aggregates = lineage.aggregates
+			if len(t.rules) == 0 {
+				t.rules = lineage.rules
+			}
+		}
+		if len(t.rules) == 0 {
+			continue
+		}
+		if !ok {
+			report.Uncompared = append(report.Uncompared, side+" "+p.Name)
+			continue
+		}
+		out = append(out, t)
 	}
-	return name
+	return out
 }
 
-// compareChains 逐个指标比较两条链的结果。先按对象找到范围相同的结果集，再按取值对应指标，因此两边命名不同也能比较；
-// 只有名称相同而取值不同，或同一规则的对象范围不同，才列为差异。
+// compareChains 在同一来源和维度内优先一对一匹配同名列。改名的列必须有相同的聚合算子和源字段，
+// 且候选唯一。不能用另一列碰巧相等的值覆盖同名差异，也不能用同一个结果证明多个指标。
 func compareChains(main, independent *ruleConfigMCPHandler) *chainRecomputeReport {
-	tables := func(h *ruleConfigMCPHandler, finalsOnly bool) []chainTable {
-		h.mu.Lock()
-		processed := slices.Clone(h.processed)
-		h.mu.Unlock()
-		summaries := make([]processedDatasetSummary, len(processed))
-		for i, p := range processed {
-			summaries[i] = p.summary(0)
-		}
-		skip := intermediateIDs(summaries)
-		var out []chainTable
-		for _, p := range processed {
-			if p.SupersededBy != "" || finalsOnly && skip[p.ID] {
+	report := &chainRecomputeReport{}
+	current := finalChainTables(main, "本次编排", report)
+	other := finalChainTables(independent, "独立重算", report)
+	type columnRef struct {
+		data  *processedDataset
+		field string
+	}
+	used := map[columnRef]bool{}
+	for _, t := range other {
+		rule := "逻辑草稿 " + strings.ReplaceAll(strings.Join(t.rules, "、"), "L", "")
+		scopeReported := false
+		for _, c := range t.measures {
+			best, count := 0, 0
+			var match chainTable
+			var col engine.Column
+			for _, o := range current {
+				if !t.sameScope(o) {
+					continue
+				}
+				same := t.sameKeys(o)
+				for _, oc := range o.measures {
+					score := 0
+					a, aOK := t.aggregates[c.Field]
+					b, bOK := o.aggregates[oc.Field]
+					if aOK && bOK && a == b && a[1] != "" && same && measureName(c) == measureName(oc) {
+						score = 5
+					} else if measureName(c) == measureName(oc) {
+						score = 3
+					} else if key, ok := t.aggregates[c.Field]; ok && key == o.aggregates[oc.Field] && same {
+						// 同表已有明确同名的指标时，不得先被别名占用。
+						if slices.ContainsFunc(t.measures, func(x engine.Column) bool { return measureName(x) == measureName(oc) }) {
+							continue
+						}
+						score = 1
+					} else {
+						continue
+					}
+					if same {
+						score++
+					}
+					if score > best {
+						best, count, match, col = score, 1, o, oc
+					} else if score == best {
+						count++
+					}
+				}
+			}
+			ref := columnRef{match.data, col.Field}
+			if count != 1 || used[ref] {
+				report.Uncompared = append(report.Uncompared, rule+" "+measureName(c))
 				continue
 			}
-			if t, ok := newChainTable(p); ok && len(t.rules) > 0 {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
-	report := &chainRecomputeReport{}
-	current := tables(main, false)
-	for _, t := range tables(independent, true) {
-		// 独立重算按草稿编号，页面沿用「逻辑草稿 1」的说法。
-		rule := "逻辑草稿 " + strings.ReplaceAll(strings.Join(t.rules, "、"), "L", "")
-		var same []chainTable
-		for _, o := range current {
-			if t.sameKeys(o) {
-				same = append(same, o)
-			}
-		}
-		if len(same) == 0 {
-			// 指标相同而对象不同：范围理解不一致。
-			for _, o := range current {
-				if t.comparableScope(o) {
-					only := func(a, b chainTable) string {
-						var out []string
-						for _, k := range a.order {
-							if b.keys[k] == nil && len(out) < 6 {
-								out = append(out, k)
-							}
-						}
-						return cmp.Or(strings.Join(out, "、"), "无")
-					}
-					report.Differences = append(report.Differences, chainDifference{RuleRef: rule, Measure: "对象范围",
-						Current: fmt.Sprintf("%d 个，多出：%s", len(o.keys), only(o, t)), Independent: fmt.Sprintf("%d 个，多出：%s", len(t.keys), only(t, o))})
-					break
+			used[ref] = true
+			if !t.sameKeys(match) {
+				if !scopeReported {
+					report.Differences = append(report.Differences, chainDifference{RuleRef: rule, Measure: "对象范围", Current: match.onlyObjects(t), Independent: t.onlyObjects(match)})
+					scopeReported = true
 				}
+				continue
 			}
-		}
-		for _, c := range t.measures() {
-			matched := false
-			var named *chainDifference
-			for _, o := range same {
-				for _, oc := range o.measures() {
-					at, equal := t.differingKey(c, o, oc)
-					if equal {
-						matched = true
-						break
-					}
-					if named == nil && measureName(c) == measureName(oc) {
-						named = &chainDifference{RuleRef: rule, Measure: measureName(c), Object: at, Current: fmt.Sprint(o.keys[at][oc.Field]), Independent: fmt.Sprint(t.keys[at][c.Field])}
-					}
-				}
-				if matched {
-					break
-				}
-			}
-			switch {
-			case matched:
+			if k, equal := t.differingKey(c, match, col); equal {
 				report.Compared++
-			case named != nil:
-				report.Differences = append(report.Differences, *named)
-			default:
-				report.Uncompared = append(report.Uncompared, rule+" "+measureName(c))
+			} else {
+				report.Differences = append(report.Differences, chainDifference{RuleRef: rule, Measure: measureName(c), Object: t.objectLabel(k), Current: fmt.Sprint(match.keys[k][col.Field]), Independent: fmt.Sprint(t.keys[k][c.Field])})
+			}
+		}
+	}
+	for _, t := range current {
+		for _, c := range t.measures {
+			if !used[columnRef{t.data, c.Field}] {
+				report.Uncompared = append(report.Uncompared, "本次编排 "+measureName(c))
 			}
 		}
 	}
@@ -405,6 +570,8 @@ func compareChains(main, independent *ruleConfigMCPHandler) *chainRecomputeRepor
 		report.Status = recomputeDiffer
 	case report.Compared == 0:
 		report.Status = recomputeNothing
+	case len(report.Uncompared) > 0:
+		report.Status = recomputePartial
 	default:
 		report.Status = recomputeAgree
 	}

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -108,5 +109,26 @@ func TestInvariantRatesUnitsAndTopN(t *testing.T) {
 	sorted := mcpProcessStep{Op: "sort", OrderBy: []mcpDatasetOrder{{Field: "YLSJ", Direction: "desc"}}}
 	if _, warns := invariantCodes(t, hierarchyInput(), sorted, top); len(warns) != 0 {
 		t.Fatalf("sorted limit warned: %v", warns)
+	}
+}
+
+// TestConstantShares 重现线上错误：占比以自身为分母，每行都是 100%。写法明确时拒绝，其他写法给出提示，正确的占比通过。
+func TestConstantShares(t *testing.T) {
+	const sum = `{"op":"aggregate","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"}]}`
+	run := func(steps string) (bool, []string) {
+		h := chainHandler(t)
+		if h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[` + steps + `]}`)).IsError {
+			return false, nil
+		}
+		return true, issueCodes(h.runVerification().Warnings)
+	}
+	if ok, _ := run(`{"op":"aggregate","groupBy":["区域"],"metrics":[{"op":"ratio_of_sums","field":"收入","denominator":"收入","scale":100,"alias":"占比"}]}`); ok {
+		t.Fatal("分子分母相同的比率没有被拒绝")
+	}
+	if ok, warned := run(sum + `,{"op":"derive","field":"占比","expr":"{收入} / {收入} * 100"}`); !ok || !slices.Contains(warned, invariantShareFull+":") {
+		t.Fatalf("恒为 100%% 的占比没有提示：%v", warned)
+	}
+	if ok, warned := run(sum + `,{"op":"window","windows":[{"alias":"占比","fn":"share","field":"收入"}]}`); !ok || slices.Contains(warned, invariantShareFull+":") {
+		t.Fatalf("正确的占比被误报：%v", warned)
 	}
 }

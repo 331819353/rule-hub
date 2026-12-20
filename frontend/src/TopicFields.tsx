@@ -222,6 +222,8 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
           const unit = topicUnitVersion(versions, section)
           const releases = topicUnitReleases(versions, section)
           const latest = releases.find(version => version.status === 'current')
+          // 读取版本期间只有主题配置，尚不能断定单元失效。请求失败时由上方错误提示负责重试。
+          const versionsReady = !result.loading && !result.error
           return <li className="editor-item topic-unit-preview" key={index} data-drop-target={dropTarget === index && dragging.current !== index}
             onDragOver={event => {
               if (dragging.current === null || readOnly) return
@@ -252,7 +254,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
               <div className="actions topic-unit-tools">
                 {!readOnly && sections.length > 1 && <OrderButtons name={name} index={index} length={sections.length} move={move} />}
                 <div className="topic-version-actions">
-                  {latest ? <ChainBadges chain={latest.chain} latest={latest.version} /> : <Badge tone="warning">单元不可用</Badge>}
+                  {latest ? <ChainBadges chain={latest.chain} latest={latest.version} /> : versionsReady && <Badge tone="warning">单元不可用</Badge>}
                   {!readOnly && <RemoveButton name={'移除' + name} onClick={() => change({ ...config, sections: sections.filter((_, position) => position !== index) })} />}
                 </div>
               </div>
@@ -269,7 +271,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
             {latest?.chain?.state === 'stale' && <Guidance tone="warning">单元已更新到 v{latest.version}，算子链路还没有跟上，目前使用 v{latest.chain.unitVersion} 与链路 v{latest.chain.version}。请在该单元重新编排并发布链路。</Guidance>}
             {latest?.chain?.state === 'missing' && <Guidance tone="warning">该单元还没有算子链路，请先在单元中编排并发布链路。</Guidance>}
             {unit && <p className="muted">{unitRuleSummary(unit)}</p>}
-            {unit ? <UnitCardDetails unit={unit} base={base} compact={sections.length > 3} /> : <Empty>此单元版本暂无预览。</Empty>}
+            {unit ? <UnitCardDetails unit={unit} base={base} compact={sections.length > 3} /> : versionsReady && <Empty>此单元版本暂无预览。</Empty>}
           </li>
         })}
       </ol>}

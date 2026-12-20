@@ -88,8 +88,9 @@ func freezePreviewChain(report topicConclusionReport, at time.Time) *previewChai
 		}
 		return true
 	}
+	intermediate := intermediateIDs(report.ProcessedDatasets)
 	for _, p := range report.ProcessedDatasets {
-		if p.SupersededBy == "" && !need(p.ID) {
+		if p.SupersededBy == "" && !intermediate[p.ID] && !need(p.ID) {
 			return nil
 		}
 	}
@@ -126,6 +127,16 @@ func (s *Server) previewReleaseState(rq *request, o *object) (previewRelease, *p
 		return previewRelease{Reason: "还没有可用的效果预览，请先在效果预览中点击「开始编排」，生成后即可发布。"}, nil, nil
 	}
 	state, chain := releaseFromPreview(record, o.Config)
+	if chain != nil {
+		cfg, err := engine.DecodeConfig(o.Config)
+		raw, _ := json.Marshal(record.Result["unitConclusion"])
+		var report topicConclusionReport
+		if err == nil && json.Unmarshal(raw, &report) == nil {
+			if reason := savedUnitIssue(&report, s.optimizationDatasetFields(rq, cfg)); reason != "" {
+				return previewRelease{Reason: reason}, nil, nil
+			}
+		}
+	}
 	return state, chain, nil
 }
 
@@ -142,13 +153,19 @@ func releaseFromPreview(record previewHistoryRecord, config json.RawMessage) (pr
 		state.Reason = "规则、指标或数据范围在上次编排后有修改，请重新编排后再发布。"
 		return state, nil
 	}
+	// 旧预览可能只核对了行数，重新验证指标和可重放的分母后才能冻结版本。
+	if reason := previewCalculationIssue(config, report); reason != "" {
+		state.Reason = reason
+		return state, nil
+	}
 	chain := freezePreviewChain(*report, at)
 	if chain == nil || record.Meta.ChainDigest == "" {
 		state.Reason = "最近一次预览没有可发布的算子链路，请重新编排一次后再发布。"
 		return state, nil
 	}
+	intermediate := intermediateIDs(report.ProcessedDatasets)
 	for _, p := range report.ProcessedDatasets {
-		if p.SupersededBy == "" {
+		if p.SupersededBy == "" && !intermediate[p.ID] {
 			state.Outputs = append(state.Outputs, body{"name": p.Name, "rows": p.RowCount, "steps": len(p.Steps)})
 		}
 	}
@@ -175,10 +192,11 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 			return nil, err
 		}
 		args.Replaces = ""
-		result, err := executeMCPProcessWith(call.ID, input, args, h.resolveDataset)
+		result, err := executeProcessPlan(call.ID, input, args, h.resolveDataset, &h.reuse)
 		if err != nil {
 			return nil, err
 		}
+		result.overall = overallValues(input, args, result)
 		h.processed = append(h.processed, result)
 	}
 	return h.processed, nil
@@ -268,7 +286,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 			return unit, nil, denied()
 		}
 		unit.run.SourceRows += len(sample.Rows)
-		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample)
+		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample.withUnits(rq.tenant))
 		job.inputs[len(job.inputs)-1].ID = id
 		job.ids[scope] = id
 		markers = append(markers, effectSample{table: sample.table, access: sample.access, scope: effectCardScope(sample.table, sample.access), sourceScope: sample.sourceScope})
@@ -279,6 +297,8 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	}
 	outputs, finals := replayedOutputs(processed)
 	effective := publishedEffectRules(in.cfg)
+	// 逻辑规则中的条件标签（超过 43 件注明「重点区域」）同样是交付要求。综合未完成而直接展示单元结果时，表格也须带标签。
+	effective.StyleCards = slices.Concat(effective.StyleCards, statementBadgeCards(effective))
 	report := &topicConclusionReport{Title: in.unit.Title, Method: "compiled"}
 	for _, i := range finals {
 		d := outputs[i]
@@ -293,7 +313,12 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
 	unit.material = replayedMaterial(in.unit.Title, unit.design, effective, processed, job.params)
 	if slices.Contains(in.topic.Compiled.Written, in.unit.Code) {
-		unit.analysis = compiledWritingJob(in.unit.Title, unit.design, effective, topicConclusionBlock{}, outputs, job.params)
+		// 撰写和直接展示共用正式输出索引，避免取前几名之前的全量表重新进入结论。
+		selected := make([]detailOutput, 0, len(finals))
+		for _, i := range finals {
+			selected = append(selected, outputs[i])
+		}
+		unit.analysis = compiledWritingJob(in.unit.Title, unit.design, effective, topicConclusionBlock{}, selected, job.params)
 	}
 	return unit, markers, nil
 }

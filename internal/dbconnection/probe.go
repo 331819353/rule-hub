@@ -275,7 +275,7 @@ func mysqlOptions(cfg Config, password string) *mysql.Config {
 	if SharedBusinessTarget(cfg) && cfg.Host == "mock-starrocks" {
 		options.TLS = nil
 	}
-	// 共用 MySQL 使用自动签发的无域名证书。通过 Podman 读取的服务端证书指纹替代域名验证。
+	// 共用 MySQL 使用自动签发的无域名证书。使用预先核对的服务端证书指纹替代域名验证。
 	if SharedBusinessTarget(cfg) && cfg.Host == "mock-mysql" {
 		pin := os.Getenv("RULEHUB_MYSQL_CERT_SHA256")
 		if len(pin) == 64 {

@@ -79,3 +79,101 @@ func TestRecomputeCoverage(t *testing.T) {
 		t.Fatal("没有落实的规则应退回")
 	}
 }
+
+// TestChainComparisonIntegrity 用同一组授权行构造不同的链，验证总计、倍率与同名列不能被巧合相等的其他列掩盖。
+func TestChainComparisonIntegrity(t *testing.T) {
+	const total = `{"op":"aggregate","ruleRef":"L1","metrics":[{"op":"sum","field":"收入","alias":"收入"}]}`
+	const regional = `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"}]}`
+	for _, tc := range []struct{ name, main, independent string }{
+		{"全表合计无分组键", total, `{"op":"aggregate","ruleRef":"L1","metrics":[{"op":"avg","field":"收入","alias":"收入"}]}`},
+		{"同单位金额差百倍", regional, `{"op":"derive","ruleRef":"L1","field":"乘积","expr":"{收入} * 100"},{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"乘积","alias":"收入"}]}`},
+		{"同名列错误但旁列碰巧正确", `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"avg","field":"收入","alias":"收入"},{"op":"sum","field":"收入","alias":"预算合计"}]}`, regional},
+		{"明确万元不能直接按元比", `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入（万元）"}]}`, `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入（元）"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := compareChains(chainHandler(t, tc.main), chainHandler(t, tc.independent))
+			if r.Status != recomputeDiffer || len(r.Differences) != 1 || r.Compared != 0 {
+				t.Fatalf("错误的金额未识别：%+v", r)
+			}
+		})
+	}
+	// 同名同值出自不同源，或只读到了局部数据，都不能算作两条独立链已达成一致。
+	for _, change := range []func(*processedDataset){
+		func(p *processedDataset) { p.Source = "d2" },
+		func(p *processedDataset) { p.Partial = true },
+	} {
+		other := chainHandler(t, regional)
+		change(other.processed[0])
+		if r := compareChains(chainHandler(t, regional), other); r.Status == recomputeAgree || r.Compared != 0 {
+			t.Errorf("跨来源或局部数据被判为一致：%+v", r)
+		}
+	}
+}
+
+// TestRecomputeCannotCertifyIncompleteCoverage 复核轮次耗尽也不能把缺少必要步骤的结果当成核验合格。
+func TestRecomputeCannotCertifyIncompleteCoverage(t *testing.T) {
+	inner := chainHandler(t)
+	inner.job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "收入", Instruction: "按区域汇总收入"}}}
+	h := &chainRecomputeHandler{inner: inner}
+	for i := 0; i < chainRecomputeRejects+1; i++ {
+		if r := h.call(t.Context(), "submit_recompute", json.RawMessage(`{"platformFinalSubmission":true}`)); !r.IsError || h.finished() {
+			t.Fatal("缺少规则的重算被当成有效提交")
+		}
+	}
+}
+
+// TestChainAnnotation 检查一方把样式条件做成列、另一方只算业务指标时仍能独立核对数值。
+// 两方都有标注时还要检查文字，防止不同标签因无法解析为数字就被放行。
+func TestChainAnnotation(t *testing.T) {
+	const group = `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"合计收入"}]}`
+	const label = `,{"op":"derive","field":"关注程度","ruleRef":"L2","cases":[{"when":[{"expr":"{合计收入} > 100"}],"value":"优先"}],"default":"普通"}`
+	a := chainHandler(t, group+label)
+	b := chainHandler(t, group)
+	for _, r := range []*chainRecomputeReport{compareChains(a, b), compareChains(b, a)} {
+		if r.Status != recomputePartial || r.Compared != 1 || len(r.Uncompared) != 1 || !strings.Contains(r.Uncompared[0], "关注程度") {
+			t.Fatalf("分组后的标注不应阻止数值核对 %+v", r)
+		}
+	}
+	c := chainHandler(t, group+label)
+	if r := compareChains(a, c); r.Status != recomputeAgree || r.Compared != 2 {
+		t.Fatalf("相同结果没有对齐 %+v", r)
+	}
+	c.processed[0].Rows[0]["关注程度"] = "不同"
+	if r := compareChains(a, c); r.Status != recomputeDiffer || r.Compared != 1 {
+		t.Fatalf("不同标注未识别 %+v", r)
+	}
+}
+
+// TestChainCoverage 验证双向覆盖、复合键和生效的规则版本，防止重复使用同一列或混用草稿。
+func TestChainCoverage(t *testing.T) {
+	const both = `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"},{"op":"sum","field":"预算","alias":"预算"}]}`
+	const one = `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"}]}`
+	a, b := chainHandler(t, both), chainHandler(t, one)
+	for _, r := range []*chainRecomputeReport{compareChains(a, b), compareChains(b, a)} {
+		if r.Status != recomputePartial || len(r.Uncompared) != 1 || r.Compared != 1 {
+			t.Errorf("覆盖缺口未保留 %+v", r)
+		}
+	}
+	p := &processedDataset{Columns: []engine.Column{{Field: "省", Type: "string"}, {Field: "市", Type: "string"}}, Rows: []body{{"省": "甲", "市": "乙"}, {"省": "乙", "市": "甲"}, {"省": "甲·乙", "市": nil}, {"省": "甲·乙", "市": ""}}}
+	if table, ok := newChainTable(p); !ok || len(table.keys) != 4 {
+		t.Error("复合对象键发生碰撞")
+	}
+	job := &unitAnalysisJob{logic: []engine.AgentRule{{Enabled: true, Instruction: "新草稿"}}, optimization: &engine.RuleOptimization{SourceLogicRules: []engine.AgentRule{{Enabled: true, Instruction: "生效草稿"}}}}
+	if got := independentJob(job).optimization.LogicCards; len(got) != 1 || got[0].Instruction != "生效草稿" {
+		t.Fatalf("重算使用了不同版本 %+v", got)
+	}
+}
+
+// TestSplitAggregateAlias 一边分两次加工、另一边一次完成，同源同算子的改名指标仍能落在同一项上。
+func TestSplitAggregateAlias(t *testing.T) {
+	const aggregate = `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"营业收入"}]}`
+	const limit = `{"op":"limit","ruleRef":"L2","count":1}`
+	main := chainHandler(t, aggregate)
+	if res := main.processDataset(json.RawMessage(`{"dataset":"p1","steps":[` + limit + `]}`)); res.IsError {
+		t.Fatal(res.Content)
+	}
+	other := chainHandler(t, strings.Replace(aggregate, "营业收入", "收入总和", 1)+","+limit)
+	if r := compareChains(main, other); r.Status != recomputeAgree || r.Compared != 1 {
+		t.Fatalf("拆步后口径丢失 %+v", r)
+	}
+}

@@ -284,4 +284,6 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 
 /* 数据集目录：名称与来源允许换行，常用宽度下操作列无需横向滚动即可看到。 */
 .dataset-catalog-table :is(td, th):nth-child(-n+2) { white-space: normal; min-inline-size: 12rem; overflow-wrap: anywhere; }
+/* 名称换行后保留完整的点击区域，窄屏也能从首列直接进入详情。 */
+.dataset-catalog-table td:first-child > a { display: inline-block; max-inline-size: 100%; padding-block: 4px; }
 .dataset-catalog-table td:last-child > .actions { flex-wrap: nowrap; }

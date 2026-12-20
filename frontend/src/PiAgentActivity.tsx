@@ -14,20 +14,22 @@ export type PiActivity = {
 }
 const logTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 
-// A streamed entry (one with an entry number) is updated in place. The
-// platform numbers entries uniquely per Pi attempt, and datasets processed in
-// parallel interleave their lines, so the matching entry is searched in the
-// whole log of this request.
+/** 流式更新以同一请求的条目号合并，并按最新事件排序，保持多路交错时与服务器重放顺序一致。 */
 export function appendPiActivity(pages: PiActivity[], event: PiActivity, sameRequest = true) {
   if (sameRequest && event.modelAttempt) {
     for (let i = pages.length - 1; i >= 0; i--) {
       if (pages[i].modelAttempt === event.modelAttempt) {
         // 流式更新可能改变步骤（如从查数转为撰写），但不因缺少标识而丢掉已知步骤。
-        pages[i] = { ...event, step: event.step ?? pages[i].step }
+        const [previous] = pages.splice(i, 1)
+        pages.push({ ...event, step: event.step ?? previous.step })
         return
       }
     }
   }
+  // 同一阶段的连续相同说明只显示一次，不让重复日志重置等待时间。
+  const previous = pages.at(-1)
+  if (sameRequest && !event.modelAttempt && previous && !previous.modelAttempt && previous.stage === event.stage &&
+    previous.step === event.step && previous.message === event.message && event.step !== 'revise') return
   pages.push(event)
 }
 
@@ -39,20 +41,20 @@ const phases: Record<PiTask, Phase[]> = {
   润色: [
     { label: '读取规则与字段', steps: ['read'] },
     { label: '整理规则', steps: ['write', 'submit', 'revise'] },
-    { label: '独立复核', steps: ['review'] },
+    { label: '独立复核', steps: ['review', 'reviewCalc', 'reviewWording'] },
   ],
   效果预览: [
     { label: '读取数据', steps: ['read'] },
     { label: '按规则计算', steps: ['process'] },
-    { label: '核对计算', steps: ['check'] },
+    { label: '核对计算', steps: ['check', 'analyze'] },
     { label: '撰写结论', steps: ['write'] },
-    { label: '核对数字', steps: ['submit', 'revise'] },
+    { label: '核对结论', steps: ['submit', 'revise', 'verifyText', 'recompute'] },
   ],
   主题预览: [
     { label: '汇总单元数据', steps: ['read'] },
     { label: '综合分析', steps: ['analyze'] },
     { label: '撰写结论', steps: ['write'] },
-    { label: '核对数字', steps: ['submit', 'revise'] },
+    { label: '核对结论', steps: ['submit', 'revise', 'verifyText', 'recompute'] },
   ],
   算子编写: [
     { label: '读取要求', steps: ['read'] },
@@ -72,7 +74,8 @@ const phases: Record<PiTask, Phase[]> = {
 const stepText: Record<string, string> = {
   read: '正在读取所需的数据与要求', process: '正在按规则筛选、计算和排序', check: '正在核对计算结果是否符合规则',
   analyze: '正在查询和计算需要的数字', write: '正在撰写内容', submit: '正在逐项核对后交付',
-  revise: '核对发现需要更正的内容，正在自动修正', review: '正在由另一个智能体独立复核规则', test: '正在试算，确认结果正确',
+  revise: '核对发现需要更正的内容，正在自动修正', review: '正在独立复核规则', reviewCalc: '正在复核计算条件', reviewWording: '正在复核表述条件',
+  verifyText: '正在核对结论中的比较与名次', recompute: '主结论已生成，正在等待独立重算并比对结果', test: '正在试算，确认结果正确',
 }
 
 /**
@@ -81,16 +84,19 @@ const stepText: Record<string, string> = {
  */
 export function activityProgress(pages: PiActivity[], task: PiTask) {
   const plan = phases[task]
-  let reached = 0, step = '', written = 0, revisions = 0
+  let reached = 0, step = '', detail = '', written = 0, revisions = 0
   for (const page of pages) {
     if (!page.step) continue
+    // 只读平台给出的业务说明。复核子任务的通用日志不会覆盖具体的复核轮次。
+    if (page.step === 'review' && (step === 'reviewCalc' || step === 'reviewWording')) continue
     step = page.step
+    detail = ['reviewCalc', 'reviewWording', 'verifyText'].includes(step) ? page.message?.replace(/。$/, '') ?? '' : ''
     if (step === 'revise') revisions++
     if (step === 'write') written = Number(/已写 (\d+) 字/.exec(page.message ?? '')?.[1] ?? written)
     const index = plan.findIndex(phase => phase.steps.includes(step))
     reached = Math.max(reached, index)
   }
-  const text = (stepText[step] ?? '已收到请求，正在准备') + (step === 'write' && written ? `，已写约 ${written.toLocaleString('zh-CN')} 字` : '')
+  const text = (pages.at(-1)?.stage === 'retrying' ? '本次请求未完成，正在自动重试' : detail || stepText[step] || '已收到请求，正在准备') + (step === 'write' && written ? `，已写约 ${written.toLocaleString('zh-CN')} 字` : '')
   return { plan, reached, text, revisions }
 }
 
@@ -112,12 +118,12 @@ function Elapsed({ since, updates }: { since?: string; updates: string }) {
   }, [])
   const seconds = Math.max(0, Math.round((now - (since ? Date.parse(since) : mounted)) / 1000))
   const quiet = Math.round((now - progressed) / 1000)
-  return <span className="agent-elapsed" aria-hidden="true">{quiet >= quietAfterSeconds && `模型思考中，最近进展 ${quiet} 秒前 · `}已用时 {seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`}</span>
+  return <span className="agent-elapsed" aria-hidden="true">{quiet >= quietAfterSeconds && `最近进展 ${quiet} 秒前 · `}已用时 {seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`}</span>
 }
 
 // PiAgentActivity shows what the agent is doing in business terms: the phases
-// of the task, the current action and the time spent. The raw work log (tool
-// calls and their results) stays available on request for troubleshooting.
+// of the task, the current action and the time spent. The detailed business
+// steps remain available to review without including tool inputs or output rows.
 // It follows the newest line until the reader scrolls up, and resumes once the
 // reader scrolls back to the bottom.
 export function PiAgentActivity({ pages, running, task, onStop }: {
@@ -145,14 +151,14 @@ export function PiAgentActivity({ pages, running, task, onStop }: {
     })}</ol>
     <div className="agent-status">
       <p role="status">{running ? text + '。' : `停在「${plan[reached].label}」，没有生成新的结果。`}</p>
-      {running && <Elapsed since={pages[0]?.timestamp} updates={pages.length + (latest?.message ?? '')} />}
+      {running && <Elapsed since={pages[0]?.timestamp} updates={text} />}
       {running && onStop && <Button className="compact-button" busy={stopping} onClick={() => {
         setStopping(true)
         void onStop().catch(() => undefined).finally(() => setStopping(false))
       }}>{!stopping && <Square size={14} aria-hidden />}停止</Button>}
     </div>
     {running && (onStop || revisions > 0) && <p className="muted">{[
-      onStop && '可以离开此页面，任务会继续进行，回来后接着显示进度', revisions > 0 && `已自动修正 ${revisions} 次`,
+      onStop && '可以离开此页面，任务会继续进行，回来后接着显示进度', revisions > 0 && `已发起 ${revisions} 次自动修正`,
     ].filter(Boolean).join('。')}。</p>}
     {pages.length > 0 && <details className="rule-flow-disclosure" onToggle={event => setDetailed(event.currentTarget.open)}>
       <summary>查看详细日志<span className="disclosure-count">{pages.length}</span></summary>

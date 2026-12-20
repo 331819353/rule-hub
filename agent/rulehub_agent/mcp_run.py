@@ -295,6 +295,15 @@ def extract_accepted(result) -> tuple[bool, Any]:
     return False, _rejection_feedback(parsed, result.text)
 
 
+def _json_object(text: str) -> Any:
+    """工具只返回文字时尝试解析为 JSON 对象，失败返回 None。"""
+    try:
+        value = json.loads(text) if text.lstrip().startswith("{") else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _message_text(message: Any) -> str:
     """ToolMessage 等消息的纯文本内容。"""
     content = getattr(message, "content", "")
@@ -379,6 +388,7 @@ class RunState:
         self.rejected = 0
         self.tool_errors = 0
         self.last_rejection = ""  # 最近一次退回的原因，运行失败时写入日志便于定位
+        self.trace: list[str] = []  # 工具调用轨迹：名称，出错时附原因摘要；只写入运行日志，用于定位多余的往返
         self.text_only_turns = 0
         self.context_loaded = False
         self.completed: dict[str, Any] | None = None
@@ -386,6 +396,8 @@ class RunState:
         self.mcp_fatal: McpError | None = None
         self.entries = 0
         self.failed_calls: dict[str, int] = {}
+        self.reused: dict[str, int] = {}  # 结果集编号 → 被原样重交而沿用的次数
+        self.same_results: dict[str, tuple[str, int]] = {}  # 调用参数 → (上次结果, 连续得到相同结果的次数)
         self.call_args: dict[str, Any] = {}
         self.budget_tokens = 10**9
         self.pruned = 0
@@ -428,12 +440,37 @@ class RunState:
         """当前轮次上限：每次被退回追加修复轮次，总量有上限。"""
         return MAX_TURNS + min(self.rejected * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS)
 
-    def repeat_notice(self, name: str, args: Any, failed: bool) -> str:
-        """同一参数连续失败第三次起提示模型换参数或换方式。"""
+    def reuse_stop(self, structured: Any) -> str:
+        """平台对相同加工直接沿用已有结果并标 reused。同一结果第二次被沿用起返回终止说明：继续重交只会耗尽轮次。
+
+        平台必须对重送保持幂等，无法分辨网络重送与模型重复提交；这里的调用逐个执行，重复只可能来自模型。
+        """
+        if not isinstance(structured, dict) or not structured.get("reused"):
+            return ""
+        dataset = str(structured.get("dataset") or "")
+        self.reused[dataset] = self.reused.get(dataset, 0) + 1
+        if self.reused[dataset] < 2:
+            return ""
+        return (f"已连续提交与 {dataset} 完全相同的加工步骤，结果不会改变，请停止加工。{dataset} 符合规则原文时直接撰写并提交结论，"
+                "未通过的核对项由平台标注并交规则作者确认；确需修正时必须改变步骤。")
+
+    def record(self, name: str, error: str = "") -> None:
+        """记录一次工具调用。轨迹有上限，错误只留开头。"""
+        if len(self.trace) < 60:
+            self.trace.append(f"{name}✗{clip_activity(error, 'head', 240)}" if error else name)
+
+    def repeat_notice(self, name: str, args: Any, failed: bool, result: str = "") -> str:
+        """同一参数连续失败第三次起提示换参数或换方式；同一参数第二次得到完全相同的结果时提示不要再重复。"""
         key = name + "\0" + json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
         if not failed:
             self.failed_calls.pop(key, None)
-            return ""
+            previous, count = self.same_results.get(key, ("", 0))
+            count = count + 1 if count and previous == result else 1
+            self.same_results[key] = (result, count)
+            if count < 2:
+                return ""
+            return (f"\n\n注意：这是第 {count} 次用完全相同的参数调用，结果没有变化。不要再重复这次调用，"
+                    "请直接使用已有结果进入下一步；若仍有问题未解决，请改变做法。")
         count = self.failed_calls.get(key, 0) + 1
         self.failed_calls[key] = count
         if count < 3:
@@ -587,9 +624,15 @@ class RuleHubRunMiddleware(AgentMiddleware):
             return reply(str(exc), True)
 
         if not is_submit:
+            stop = "" if result.is_error else run.reuse_stop(result.structured or _json_object(result.text))
+            if stop:
+                run.record(name, stop)
+                run.log("相同的加工步骤已有结果，停止重复执行。", "executing", step=tool_step(name))
+                return reply(stop, True)
             if not result.is_error and name.startswith("get_"):
                 run.context_loaded = True
-            text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error)
+            text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
+            run.record(name, result.text if result.is_error else "")
             if result.is_error:
                 run.log(f"「{label}」调用出错：{clip_activity(result.text, 'head', 400)}", "repairing")
             else:
@@ -604,6 +647,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             feedback = f"提交的结论体积（{size} 字节）超出上限（{MAX_RESULT_BYTES} 字节），请精简后重新提交。"
             return self._reject(f"第 {run.submissions} 次提交未通过校验，退回修正：{feedback}", feedback, call_id)
         run.completed = value
+        run.record(name)
         run.log(f"第 {run.submissions} 次提交已交付。", "reviewing", step="submit")
         run.stage = "completed"
         return reply("结论已通过校验并交付。")
@@ -614,6 +658,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run.rejected += 1
         run.tool_errors += 1
         run.last_rejection = clip_activity(feedback, "head", 600)
+        run.record(run.submit_tool, feedback)
         run.stage = "repairing"
         run.reset_stream()
         run.log(message, "repairing", step="revise")
@@ -945,5 +990,5 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
                 "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "tokens": run.tokens,
-                "durationMs": int((time.monotonic() - run.started) * 1000),
+                "durationMs": int((time.monotonic() - run.started) * 1000), "trace": run.trace,
                 **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))

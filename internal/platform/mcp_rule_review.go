@@ -248,7 +248,8 @@ func (v *skillReviewer) run(ctx context.Context, domain string, handler mcpHandl
 	started := time.Now()
 	var returned json.RawMessage
 	err := agent.runSkillWithActivity(ctx, unifiedAgentRequest{
-		Skill: domain, MCPURL: v.s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: v.title, Mode: v.meta.Mode},
+		accepted: done,
+		Skill:    domain, MCPURL: v.s.mcpEndpointURL(domain), ExecutionToken: token, Task: &unifiedAgentTask{Title: v.title, Mode: v.meta.Mode},
 	}, &returned, v.activity, func() error {
 		if !done() {
 			return invalidPiOutput()

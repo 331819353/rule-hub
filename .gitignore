@@ -1,5 +1,6 @@
 .DS_Store
 .env
+compose.override.yaml
 frontend/node_modules/
 frontend/dist/
 .playwright-cli/

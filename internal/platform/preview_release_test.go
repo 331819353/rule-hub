@@ -127,3 +127,28 @@ func TestVersionConclusion(t *testing.T) {
 		t.Fatalf("%+v", view)
 	}
 }
+
+// TestPublishedCalculation 确保旧预览即使总体显示通过，豁免掉全部计算也不能发布；合法的同规则跨数据集实现仍可用。
+func TestPublishedCalculation(t *testing.T) {
+	record, _ := previewedUnit(t)
+	opt := &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "收入", Category: engine.CardCalculation}, {Title: "颜色", Category: engine.CardRender}}}
+	config, err := json.Marshal(engine.Config{RuleOptimization: opt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Meta.ChainDigest = chainDigest(config)
+	r := verificationReport{Rules: []ruleVerification{{RuleRef: "L1"}, {RuleRef: "L2"}}}
+	report := record.Result["unitConclusion"].(map[string]any)
+	report["verification"] = r
+	if state, chain := releaseFromPreview(record, config); state.Ready || chain != nil || !strings.Contains(state.Reason, "收入") {
+		t.Fatalf("未实现的计算进入了发布链路 %+v", state)
+	}
+	r.Rules[0].Implementations = []string{"p1"}
+	if state, chain := releaseFromPreview(record, config); !state.Ready || chain == nil {
+		t.Fatalf("误拦截可发布计算 %+v", state)
+	}
+	opt.Metrics = []engine.MetricDemand{{Name: "笔数", Basis: engine.MetricByField}}
+	if reason := missingCalculation(opt, &r); !strings.Contains(reason, "笔数") {
+		t.Fatal("漏掉直接依赖字段的指标")
+	}
+}

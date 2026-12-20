@@ -302,7 +302,10 @@ func (b keyBinding) grantedReleases(t *tenantState, topic *object) []grantedRele
 				continue
 			}
 		}
-		out = append(out, grantedRelease{t, references("topics", (reference{"topics", topic.Code, 0}).storedSnapshot(t).Config)})
+		// 主题下线或服务停用后没有当前版本，不授予任何单元，而不是以空指针中断请求。
+		if current := (reference{"topics", topic.Code, 0}).storedSnapshot(t); current != nil {
+			out = append(out, grantedRelease{t, references("topics", current.Config)})
+		}
 	}
 	return out
 }

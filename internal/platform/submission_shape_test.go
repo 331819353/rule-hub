@@ -37,3 +37,63 @@ func TestNormalizeSubmission(t *testing.T) {
 		}
 	}
 }
+
+// TestTableShape 从两种真实工具入口验证单列错位与已经补齐的历史错表均会退回。
+// 最后一次提交不放宽结构要求，合法的部分缺值、对象行、单列和零值不受影响。
+func TestTableShape(t *testing.T) {
+	for _, rows := range []string{`["甲",42,7]`, `[["甲"],[42],[7]]`, `[["甲",42,7],["乙",19]]`, `[["甲","—","—"],[42,"—","—"],[7,"—","—"]]`} {
+		raw := json.RawMessage(`{"platformFinalSubmission":true,"title":"核对","sections":[{"layout":"table","heading":"明细","columns":["组别","数量","笔数"],"rows":` + rows + `}]}`)
+		for _, res := range []mcpToolResult{new(ruleConfigMCPHandler).submitUnitConclusion(t.Context(), raw), new(analysisTopicMCPHandler).submitTopicConclusion(raw)} {
+			if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "二维数组") {
+				t.Fatalf("错表未给出明确退回原因 %s %+v", rows, res)
+			}
+		}
+	}
+	for _, block := range []topicConclusionBlock{
+		{Layout: "table", Columns: []string{"组别", "数量", "笔数"}, Rows: [][]string{{"甲", "42", "7"}, {"乙", "0", "—"}}},
+		{Layout: "table", Columns: []string{"组别"}, Rows: [][]string{{"甲"}, {"乙"}}},
+		{Layout: "table", Columns: []string{"组别", "数量"}, Rows: [][]string{{"甲", "0"}}},
+	} {
+		if reason := conclusionTableIssue([]topicConclusionBlock{block}); reason != "" {
+			t.Fatal(reason)
+		}
+	}
+	old := &topicConclusionReport{Sections: []topicConclusionBlock{{Layout: "table", Columns: []string{"组别", "金额"}, Rows: [][]string{{"甲", "—"}, {"49", "—"}}}}}
+	if !strings.Contains(previewCalculationIssue(json.RawMessage(`{}`), old), "表格") {
+		t.Fatal("已补齐破折号的历史错表仍可发布")
+	}
+}
+
+// TestNormalizePolish 去掉末尾没有样式的条目；排在前面的空样式条目有豁免作用，予以保留。
+func TestNormalizePolish(t *testing.T) {
+	var got struct {
+		LogicCards []struct {
+			Renders []map[string]any `json:"renders"`
+		} `json:"logicCards"`
+	}
+	raw := `{"logicCards":[{"renders":[{"target":"row"},{"badge":"重点"},{"target":"row","badge":""}]}],"styleCards":[]}`
+	if err := json.Unmarshal(normalizePolish([]byte(raw)), &got); err != nil || len(got.LogicCards) != 1 || len(got.LogicCards[0].Renders) != 2 {
+		t.Fatalf("%v %+v", err, got)
+	}
+	for _, same := range []string{`{"logicCards":[{"renders":[{"target":"row"}]}]}`, `not json`} {
+		if string(normalizePolish([]byte(same))) != same {
+			t.Errorf("不应改动 %s", same)
+		}
+	}
+}
+
+// TestDecodeEncodedArguments 只按工具声明还原列表与对象，文字参数与无效内容保持原样，数字精度不变。
+func TestDecodeEncodedArguments(t *testing.T) {
+	schema := body{"type": "object", "properties": body{"cards": body{"type": "array"}, "note": body{"type": "string"}}}
+	for raw, want := range map[string]string{
+		`{"cards":"[{\"v\":12345678901234567.89}]"}`: `{"cards":[{"v":12345678901234567.89}]}`,
+		`{"note":"[1]"}`:  `{"note":"[1]"}`,
+		`{"cards":"[未完"}`: `{"cards":"[未完"}`,
+		`{"cards":[1]}`:   `{"cards":[1]}`,
+		`bad`:             `bad`,
+	} {
+		if got := string(decodeEncodedArguments([]byte(raw), schema)); got != want {
+			t.Errorf("%s → %s，应为 %s", raw, got, want)
+		}
+	}
+}

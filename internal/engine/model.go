@@ -308,6 +308,8 @@ func DecodeConfig(raw json.RawMessage) (Config, error) {
 type RawRow map[string]any
 
 type Column struct {
+	// Unit 是已授权投影的业务计量单位，只在登记了单位时传递。
+	Unit    string `json:"unit,omitempty"`
 	FieldID string `json:"fieldId,omitempty"`
 	Field   string `json:"field"`
 	Label   string `json:"label"`

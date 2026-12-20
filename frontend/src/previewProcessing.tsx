@@ -39,10 +39,10 @@ export async function runAgentTask<Result, Update>(path: string, { csrf, signal,
     const result = await adminPreviewStream<Result | { active: false }, Update>(path + '/run', { signal }, receive)
     return result && typeof result === 'object' && 'active' in result ? undefined : result as Result
   }
-  if (body === undefined) return attach()
   try {
-    return await withPreviewConnectionRecovery(() => adminPreviewStream<Result, Update>(path, { method: 'POST', csrf, signal, body, editorId }, receive),
-      signal, () => !received)
+    // 刷新后的连接也可能中断。只按地址查询现有任务，避免响应丢失后重复发起计算。
+    if (body === undefined) return await attach()
+    return await adminPreviewStream<Result, Update>(path, { method: 'POST', csrf, signal, body, editorId }, receive)
   } catch (error) {
     if (signal.aborted || !previewConnectionInterrupted(error)) throw error
     for (const delay of reconnectDelays) {
@@ -52,7 +52,7 @@ export async function runAgentTask<Result, Update>(path: string, { csrf, signal,
         onReset()
         const result = await attach()
         // 任务已不在服务端（例如服务重启），按原来的中断处理。
-        if (result === undefined) throw error
+        if (result === undefined && (body !== undefined || received)) throw error
         return result
       } catch (problem) {
         if (signal.aborted || !previewConnectionInterrupted(problem) || problem === error) throw problem
@@ -69,7 +69,7 @@ export function stopAgentTask(path: string, csrf: string) {
 
 const userFixableCodes = new Set([
   'INVALID_REQUEST', 'INVALID_CONFIGURATION', 'INVALID_PARAMETERS', 'CONFIGURATION_UNAVAILABLE',
-  'PREVIEW_PARAMETER_DEFAULT_REQUIRED', 'RULE_OPTIMIZATION_CONFLICTS',
+  'PREVIEW_PARAMETER_DEFAULT_REQUIRED', 'RULE_OPTIMIZATION_CONFLICTS', 'CALCULATION_INCOMPLETE',
 ])
 
 const processingCodes = new Set([
@@ -92,7 +92,7 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
     : api?.status === 404 ? '当前内容不可访问或已移除。'
     : code === 'RUN_STOPPED' || code === 'RUN_SUPERSEDED' || code === 'TOO_MANY_RUNS' || code === 'SERVICE_UPDATING' ? api?.body.message
     : code === 'DRAFT_CONFLICT' ? '草稿已在其他窗口更新，请刷新页面后重试。'
-    : code === 'VERSION_CONFLICT' ? '引用的分析单元在执行期间发布了新版本，请重新生成预览。'
+    : code === 'VERSION_CONFLICT' ? api?.body.message || '配置已更新，请重新生成预览。'
     : code === 'CALCULATION_SOURCE_CHANGED' ? '数据源中的记录与本次预览范围不一致，请核对数据范围。'
     : code === 'PI_NOT_CONFIGURED' ? '分析模型尚未配置，无法生成本次结论。'
     : code === 'PI_INPUT_TOO_LARGE' ? api?.body.message

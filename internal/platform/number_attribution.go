@@ -320,7 +320,15 @@ func sharePairs(text string, numbers []displayedNumber) []sharePair {
 
 // supported 判断是否存在一个总数使 count/总数 显示为 share。strict 时不接受加工结果中的普通单元格作总数：
 // 对象已确定时，基数应是行数、列合计、查询或计算结果，否则某个无关单元格会碰巧使错误成立。
+// 数据可能本来就以「万元」登记，因此数量既按换算后的量级、也按原样写出的数值各核对一次。
 func (p sharePair) supported(l *numberLedger, x *attributionIndex, strict bool) bool {
+	if p.count.scale != 1 {
+		unscaled := p
+		unscaled.count.scale = 1
+		if unscaled.supported(l, x, strict) {
+			return true
+		}
+	}
 	value := p.count.value * p.count.scale
 	halfCount, halfShare := 0.5*math.Pow10(-p.count.decimals)*p.count.scale, 0.5*math.Pow10(-p.share.decimals)
 	if p.count.decimals == 0 && p.count.scale == 1 && p.count.value < 1000 {
@@ -607,7 +615,14 @@ func (h *ruleConfigMCPHandler) attributionIndex() *attributionIndex {
 
 // checkNumbersAndOwners 在数字溯源之后核对归属。可以证明的错误使结论不通过，写法不清的只列出供修改。
 func (h *ruleConfigMCPHandler) checkNumbersAndOwners(report *topicConclusionReport, mode string) *numberCheckReport {
+	return h.checkNumbersWithEvidence(report, mode, nil)
+}
+
+// checkNumbersWithEvidence 仅加入本次从终表算出的有理数依据，数字溯源、对象归属及趋势照常核验。
+func (h *ruleConfigMCPHandler) checkNumbersWithEvidence(report *topicConclusionReport, mode string, values []ledgerEntry) *numberCheckReport {
 	ledger := h.numberLedger()
+	ledger.entries = append(ledger.entries, values...)
+	ledger.prove = figureProver(h.deliverableInputs())
 	check := checkConclusionNumbers(report, ledger, mode)
 	index := h.attributionIndex()
 	for _, f := range append(checkAttribution(report, ledger, index), h.checkTrendClaims(report, index)...) {

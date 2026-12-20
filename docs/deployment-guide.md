@@ -8,12 +8,21 @@ MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB
 
 本文说明 Rule Hub 的本地容器编排、环境变量配置、单机容器生产拓扑、发布检查及备份恢复流程。系统组件边界见[项目架构文档](project-architecture.md)，验收回归见[测试文档](test-plan.md)。
 
-## 本地 Compose 部署
+## 本地 Docker Compose 部署
 
-macOS 上先确认 `/Volumes/SBHui` 已挂载，再按需启动 Podman 虚拟机。核对已有 `mock-data` 网络、`mock-pgvector` 和 `mock-redis` 的状态。应用不管理这两个实例的镜像、容器、端口或数据卷。PostgreSQL 17 的 `mock_data` 须已包含项目专用 Schema 和 `public.vector` 扩展。启动前在仓库根目录的 `.env` 设置 `RULEHUB_DB_SCHEMA=rulehub`。新环境可从 [.env.example](../.env.example) 复制配置。连接池在每条连接上核对数据库、用户、版本、实际生效的 Schema 和扩展，校验失败即停止。
+本机使用 OrbStack 的 Docker Engine，磁盘位于 `/Volumes/SBHui`，先确认已挂载再启动 OrbStack。`scripts/rulehub-compose` 优先使用 OrbStack 提供的 Docker CLI，其他环境使用 PATH 中的 Docker CLI。脚本沿用当前 Docker 上下文，不切换全局设置。
+
+保留已有的 `.env` 和 `compose.override.yaml`。在新工作目录接入同一实例时，可参考 [.env.example](../.env.example)，将 [compose.override.example.yaml](../compose.override.example.yaml) 复制为 `compose.override.yaml`。设置 `COMPOSE_PROJECT_NAME=rule-hub`、`RULEHUB_DATA_NETWORK=mock-data`、`RULEHUB_HTTP_PORT=18080`、`RULEHUB_DB_SCHEMA=rulehub` 和下方的连接参数。将 `RULEHUB_CREDENTIALS_ENV` 设为现有凭据文件的绝对路径。本机覆盖配置从该文件读取 `MOCK_PGVECTOR_PASSWORD` 与 `MOCK_REDIS_PASSWORD`，从安全环境读取 `RULEHUB_DEEPSEEK_KEY`，以只读 secret 交给应用。已有 HTTP API 的旧宿主机域名通过 Docker 的 `host-gateway` 解析，新增连接使用 `host.docker.internal` 并单独授权。
+
+部署前确认当前 Docker 引擎已有 `mock-data` 网络、两个健康的共享实例和两个原应用卷。若缺少原卷，应先核对上下文和迁移状态，避免用新密钥覆盖现有连接。PostgreSQL 17 的 `mock_data` 须已包含项目 Schema 和 `public.vector` 扩展。连接池核对数据库、用户、版本、实际生效的 Schema 和扩展，校验失败即停止。
 
 ```sh
-podman image ls
+if [ -x "$HOME/.orbstack/bin/docker" ]; then export PATH="$HOME/.orbstack/bin:$PATH"; fi
+docker image ls
+docker context show
+docker network inspect mock-data --format '{{.Name}}'
+docker inspect --format '{{.Name}} {{.State.Health.Status}}' mock-pgvector mock-redis
+docker volume inspect --format '{{.Name}}' rule-hub_rulehub-key rule-hub_agent-state
 scripts/rulehub-compose config --services
 scripts/rulehub-compose build scripts agent rulehub
 scripts/rulehub-compose up --no-deps --no-build -d --wait scripts agent rulehub
@@ -21,12 +30,12 @@ scripts/rulehub-compose ps
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-- Compose 只管理 `rulehub` 和 `agent`（DeerFlow 智能体服务）两个应用。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
+- Docker Compose 只管理 `rulehub`、`agent`（DeerFlow 智能体服务）和 `scripts`（无网络的脚本执行器）。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
 - 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。本机容器使用已有网络中的 `mock-pgvector:5432` 和 `mock-redis:6379`。宿主机直接运行时从共享连接文件按需载入对应字段及密码，使用 `127.0.0.1` 和项目配置中的 Schema 名。
-- 部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
+- 未使用本机覆盖配置时，部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
 - 外部提供已有数据库、项目 Schema、扩展和项目内的建表权限。Go 在启动时按原来的[迁移脚本](../internal/platform/migration.sql)自动建表、建索引、升级已有结构并初始化缺少的游标密钥。修改 Schema 配置只会改变访问位置，不会复制或迁移原 Schema 的内容。业务数据源的连接和授权配置仍各自独立。
 - 智能体服务仅在容器内网监听 `http://agent:8092`，自身的表放在共享 PostgreSQL 的 `rulehub_agent` Schema（`RULEHUB_AGENT_POSTGRES_SCHEMA`），不使用 SQLite。本机应用的 Redis 使用 DB 0 和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
-- 启动前用 `scripts/rulehub-compose config --services` 确认服务只有 `agent` 和 `rulehub`。移除本机覆盖文件中的旧服务定义，保留已停用的专属 PostgreSQL 容器与卷。不要使用清卷或清理孤立容器选项。
+- 核对服务列表中只有上述三个应用。共享数据库独立运行，应用更新不管理数据库的镜像、容器、端口或数据卷。保留已停用的专属数据库卷，避免清卷或清理孤立容器。
 - 已有试点时运行 `python3 -B scripts/smoke_five_sources.py`。脚本核对平台库、Redis、三种业务连接、各数据集样本及样本缓存命中。单独的 `/healthz` 不能证明 Redis 已命中。
 
 ### 环境变量与配置矩阵
@@ -45,7 +54,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 | 语义检索（可选） | `RULEHUB_EMBEDDING_URL`、`RULEHUB_EMBEDDING_MODEL`、`RULEHUB_EMBEDDING_API_KEY` | 启用后通过 pgvector 补充分析单元业务描述语义搜索 |
 | 算子向量检索（可选） | `RULEHUB_OPERATOR_EMBEDDING_MODEL`，以及 `RULEHUB_OPERATOR_EMBEDDING_URL`、`RULEHUB_OPERATOR_EMBEDDING_API_KEY`（或 `_FILE`） | 填写模型名称即启用，本机使用 `Qwen3-Embedding-4B`；地址与密钥留空时沿用 `RULEHUB_PI_MODEL_*` 的网关。发布算子时在后台计算向量并存入 `rulehub_operator_embeddings`，编排时只计算查询向量。未配置、超时或失败时只用关键词。更换模型后向量会在下次编排时重新计算 |
 
-测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub agent`，恢复使用上面的定向启动命令。
+测试登录构建仅限本机合成样例验收，正式环境使用 IAM。暂停应用时指定 `scripts/rulehub-compose stop rulehub agent scripts`，恢复使用上面的定向启动命令。
 
 ## DeerFlow 智能体服务
 
@@ -53,8 +62,8 @@ curl -fsS http://127.0.0.1:18080/healthz
 
 ```sh
 scripts/rulehub-compose build agent
-podman run --rm -w /app --entrypoint python rule-hub-agent -m agent_tests.test_contract
-podman run --rm -w /app --entrypoint python rule-hub-agent -m agent_tests.test_mcp_run
+docker run --rm --network none -w /app --entrypoint python rule-hub-agent -m agent_tests.test_contract
+docker run --rm --network none -w /app --entrypoint python rule-hub-agent -m agent_tests.test_mcp_run
 ```
 
 - 仅暴露两个内部 HTTP 端点：`GET /healthz`（返回 `{"status":"ok"}`）与 `POST /internal/v1/agent/run`（要求 `Authorization: Bearer <RULEHUB_AGENT_TOKEN>`）。
@@ -66,7 +75,7 @@ podman run --rm -w /app --entrypoint python rule-hub-agent -m agent_tests.test_m
 
 | 环境 | 依赖与隔离 |
 | --- | --- |
-| 本地开发 | Podman Compose 启动 Go 与 DeerFlow 智能体，连接共享 PostgreSQL 的 `rulehub` Schema 与共享 Redis 的 DB 0 |
+| 本地开发 | Docker Compose 启动 Go、DeerFlow 智能体和脚本执行器，连接共享 PostgreSQL 的 `rulehub` Schema 与共享 Redis 的 DB 0 |
 | 联调与验收 | 共用同一批已批准实例，使用专属表和验收版本，逐一验证业务数据库、企业 IAM、固定润色模型、智能体推理模型与表级权限边界 |
 | 生产 | 反向代理终止 HTTPS 并转发管理台与对外结论 API。Go 与智能体服务位于私网，平台使用既有获准的共享服务 |
 
@@ -135,7 +144,7 @@ RULEHUB_HTTP_API_BASES=http://127.0.0.1:8080/api/v1/local-demo/stores,http://127
 仅在已获授权的本机示例环境执行下列命令。先确认 SBHui 已挂载、`mock-pgvector` 与 `mock-redis` 健康，现有项目使用 `mock_data` 的 `rulehub` Schema。脚本会检查实例身份，种子表只补缺失的主键。应用启动不自动导入或登记示例。
 
 ```sh
-podman image ls
+docker image ls
 ~/.config/local-mock-db/sql pgvector < scripts/seed_http_examples.sql
 scripts/rulehub-compose build rulehub
 scripts/rulehub-compose up -d --no-deps --no-build --wait rulehub

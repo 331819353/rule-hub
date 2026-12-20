@@ -14,21 +14,24 @@
 - 分析主题统一采用深度分析：智能体按主题设计思路编排结论，材料是每个分析单元的结论与各单元经规则加工后的数据集合，数字逐个核对，未通过时改为展示各单元结论。已发布的旧版本保留发布时的生成方式，重新发布后采用新方式。所有版本共用结论接口。
 - 在「新增数据源」选择 HTTP API 和请求方式 GET 或 POST。先用「验证 Base URL」检查基址是否可达，再用「测试连接」验证鉴权、查询参数、POST 请求体和记录路径。同一响应含多组记录时，在详情点「添加记录路径」。每个可控入参可选择文本（默认用英文逗号分隔）、数组、JSON 或顶层重复参数。可在数据源列表搜索「HTTP 示例」查看四种已配置的本机接口。[本机示例](docs/api-contract.md#本机-http-api-示例) · [接口配置与同步](docs/api-contract.md#数据源连接配置)
 
-## 用 Podman Compose 启动
+## 用 Docker Compose 启动
 
-Compose 只管理 `rulehub` 和 `agent`（DeerFlow 智能体服务，承担全部 agent 技能）。PostgreSQL 和 Redis 由外部独立运行。连接参数在项目根目录的 `.env` 配置，参见 [.env.example](.env.example)。本机使用已有的 `mock-data` 网络、PostgreSQL 17 的 `mock_data` 数据库和 Redis 7.4 的 DB 0。通过安全环境提供 `RULEHUB_DB_PASSWORD` 和 `RULEHUB_REDIS_PASSWORD`，Compose 将其挂载为只读 secret。本机在 `.env` 通过 `RULEHUB_CREDENTIALS_ENV` 指向已有凭据文件，网络和外部凭据名称映射保留在本机覆盖文件中。
-
-保留原有启动流程。Rule Hub 在 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 内自动建表、建索引并执行升级。本机设为 `rulehub`。外部数据库须已提供该 Schema 和 `public.vector` 扩展。先确认外接盘 SBHui、Podman 和外部服务可用。
+在仓库根目录运行 `scripts/rulehub-compose`。它调用 Docker Compose，读取项目 `.env` 和 `RULEHUB_CREDENTIALS_ENV` 指定的外部凭据文件。本机使用 OrbStack，启动引擎前先确认外接盘 SBHui 已挂载。命令行若存在同名兼容工具，以下第一行让当前终端优先使用 OrbStack 的 Docker CLI。
 
 ```sh
-podman image ls
+if [ -x "$HOME/.orbstack/bin/docker" ]; then export PATH="$HOME/.orbstack/bin:$PATH"; fi
+docker image ls
+docker context show
+docker ps --filter network=mock-data
 scripts/rulehub-compose config --services
 scripts/rulehub-compose build scripts agent rulehub
 scripts/rulehub-compose up -d --no-deps --no-build --wait scripts agent rulehub
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-本机管理台使用 [18080 端口](http://127.0.0.1:18080)，其他部署以 `RULEHUB_HTTP_PORT` 为准，默认 8080。保留既有连接密钥、智能体令牌及停用的专属 PostgreSQL 卷。不要清理旧容器或重新创建数据库。详见[部署说明](docs/deployment-guide.md)。
+Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。本机须已有健康的 `mock-pgvector` 和 `mock-redis`，分别使用 `mock_data` 内的项目 Schema 和 Redis DB 0。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
+
+本机管理台使用 [18080 端口](http://127.0.0.1:18080)，其他部署以 `RULEHUB_HTTP_PORT` 为准，默认 8080。
 
 ## 配置、发布与 Agent 接入
 

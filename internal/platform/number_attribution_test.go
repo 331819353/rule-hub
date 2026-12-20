@@ -168,3 +168,16 @@ func TestAttributionNamedBase(t *testing.T) {
 		}
 	}
 }
+
+// TestShareInRegisteredUnit 数据以万元登记时，「1,523.69 万元、占 33.54%」按登记单位找到总数；占比写错仍会被发现。
+func TestShareInRegisteredUnit(t *testing.T) {
+	h := salesHandler()
+	h.job.inputs[0].Columns[1] = engine.Column{Field: "sales", Label: "收入预算", Type: "decimal", Unit: "万元"}
+	h.job.inputs[0].Rows = []body{{"region": "华东", "sales": "1523.69", "units": "1"}, {"region": "华南", "sales": "1213.62", "units": "1"}, {"region": "华北", "sales": "1044.41", "units": "1"}, {"region": "西南", "sales": "760.58", "units": "1"}}
+	for text, want := range map[string]bool{"华东 1,523.69 万元居首、占 33.54%": true, "华东 1,523.69 万元居首、占 43.54%": false} {
+		found := checkAttribution(items(text), h.numberLedger(), h.attributionIndex())
+		if got := len(found) == 0; got != want {
+			t.Errorf("%s：%+v", text, found)
+		}
+	}
+}
