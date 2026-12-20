@@ -494,7 +494,7 @@ func (p *briefPlan) render(h *ruleConfigMCPHandler, title string, topic bool) *t
 	if err != nil || report == nil || len(report.Sections) != len(candidate.Sections) || len(report.Evidence) != len(candidate.References) {
 		return nil
 	}
-	if len(interpretationIssues(report, h.job.inputs)) != 0 {
+	if len(interpretationIssues(report, h.job.inputs, h.job.statedText()...)) != 0 {
 		return nil
 	}
 	check := h.checkNumbersWithEvidence(report, numberCheckEnforce, p.ledger.entries)

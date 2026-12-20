@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -30,7 +31,8 @@ var (
 
 // monthSeries 是一列按月取值的数字，键为「年×12+月」。
 type monthSeries struct {
-	label  string
+	label  string // 列名与字段，用于匹配说法中的指标
+	name   string // 展示给作者的指标名称
 	values map[int]*big.Rat
 }
 
@@ -57,7 +59,7 @@ func monthlySeries(columns []engine.Column, rows []body) []monthSeries {
 		}
 		var out []monthSeries
 		for _, v := range columns {
-			s := monthSeries{label: v.Label + v.Field, values: map[int]*big.Rat{}}
+			s := monthSeries{label: v.Label + v.Field, name: cmp.Or(v.Label, v.Field), values: map[int]*big.Rat{}}
 			for i, row := range rows {
 				if n, ok := parseMCPRat(row[v.Field]); ok && v.Field != c.Field {
 					s.values[months[i]] = n

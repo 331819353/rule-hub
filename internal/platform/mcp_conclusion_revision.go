@@ -172,7 +172,7 @@ func (report *topicConclusionReport) dropFaultySentences() bool {
 }
 
 // dropDisputed 删去正文中仍不成立的判断所在的句子，返回无法以删句解决的问题：位于标题、表格，或删去后整段为空。
-func (report *topicConclusionReport) dropDisputed(pending []conclusionIssue, wrong []falseClaim, inputs []conclusionDatasetInput) ([]conclusionIssue, []falseClaim) {
+func (report *topicConclusionReport) dropDisputed(pending []conclusionIssue, wrong []falseClaim, inputs []conclusionDatasetInput, stated ...string) ([]conclusionIssue, []falseClaim) {
 	drop := func(path string, faulty func(sentence string) bool) bool {
 		if !strings.Contains(path, "/items/") {
 			return false
@@ -198,7 +198,7 @@ func (report *topicConclusionReport) dropDisputed(pending []conclusionIssue, wro
 		// 逐句重新检查，只删去触发问题的那一句。
 		if !drop(p.Path, func(sentence string) bool {
 			one := &topicConclusionReport{Sections: []topicConclusionBlock{{Heading: "核对", Layout: "bullets", Items: []string{sentence}}}}
-			return len(interpretationIssues(one, inputs)) > 0
+			return len(interpretationIssues(one, inputs, stated...)) > 0
 		}) {
 			issues = append(issues, p)
 		}

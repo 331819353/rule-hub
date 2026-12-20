@@ -240,10 +240,11 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	if len(report.ProcessedDatasets) > 0 {
 		inputs = summaryInputs(report.ProcessedDatasets)
 	}
-	pending = append(slices.Clone(pending), interpretationIssues(report, inputs)...)
+	stated := v.data.job.statedText()
+	pending = append(slices.Clone(pending), interpretationIssues(report, inputs, stated...)...)
 	recheck := func(next *topicConclusionReport) string {
 		feedback := v.recheck(next)
-		for _, issue := range interpretationIssues(next, inputs) {
+		for _, issue := range interpretationIssues(next, inputs, stated...) {
 			feedback += "\n" + strings.Join(issue.Problems, "；")
 		}
 		return strings.TrimSpace(feedback)
@@ -281,7 +282,7 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 		if h.unresolved {
 			// 不再继续修订，由下面删去仍有问题的句子；删句后仍不通过才算未解决。
 			unresolved = true
-			pending, wrong = interpretationIssues(report, inputs), nil
+			pending, wrong = interpretationIssues(report, inputs, stated...), nil
 			break
 		}
 		edited := map[string]bool{}
@@ -309,7 +310,7 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	// 多次修订仍不成立的判断直接删去所在句子：错误的判断不能交付，也不应因一句话放弃整份已核对的分析。
 	if len(pending)+len(wrong) > 0 || unresolved {
 		cleaned := report.clone()
-		pending, wrong = cleaned.dropDisputed(pending, wrong, inputs)
+		pending, wrong = cleaned.dropDisputed(pending, wrong, inputs, stated...)
 		passed := recheck(cleaned) == ""
 		if !passed && cleaned.dropFaultySentences() {
 			passed = recheck(cleaned) == ""

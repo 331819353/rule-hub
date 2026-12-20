@@ -148,8 +148,9 @@ def main():
                 call(admin, "POST", f"/api/v1/topics/{other}/{name}", ticket, {"params": {}}, status=403, error="FORBIDDEN")
         call(admin, "POST", topic + "/data", ticket, {"params": {"unknown_input": "1"}}, status=400, error="INVALID_PARAMETERS")
         print("PASS 授权范围、接口契约与未知参数", flush=True)
+        # 结论流省略参数，异步任务显式传参，两种调用方式都产出结论供核对。
         with ThreadPoolExecutor(3) as pool:
-            jobs = [pool.submit(check_data, admin, topic, ticket, params, dict(item.split("=", 1) for item in args.variant), args.save), pool.submit(check_stream, admin, topic, ticket, params, args.expect, args.save)]
+            jobs = [pool.submit(check_data, admin, topic, ticket, params, dict(item.split("=", 1) for item in args.variant), args.save), pool.submit(check_stream, admin, topic, ticket, {}, args.expect, args.save)]
             history = pool.submit(check_async, admin, topic, ticket, params, args.save).result()
             for job in jobs:
                 job.result()

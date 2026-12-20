@@ -334,8 +334,8 @@ func relativeProblem(inputs []conclusionDatasetInput, line string, change []stri
 	return problem
 }
 
-// interpretationIssues 在数字溯源之外检查推断是否有依据。只处理命中的段落，交由既有局部修订流程复查。
-func interpretationIssues(report *topicConclusionReport, inputs []conclusionDatasetInput) []conclusionIssue {
+// interpretationIssues 在数字溯源之外检查推断是否有依据。stated 是规则与设计思路的原文，其中写明的因素可以沿用。只处理命中的段落，交由既有局部修订流程复查。
+func interpretationIssues(report *topicConclusionReport, inputs []conclusionDatasetInput, stated ...string) []conclusionIssue {
 	var out []conclusionIssue
 	parts := conclusionTexts(report)
 	prices := overallPriceIssues(report, inputs, parts)
@@ -358,6 +358,11 @@ func interpretationIssues(report *topicConclusionReport, inputs []conclusionData
 				problems = append(problems, "本次结果没有可对比的期间，不能认定持续稳定或断言发生或未发生跨期突变。请只描述当前差额或说明需补充多期数据。")
 			}
 			if problem := unsupportedCause(line, inputs); problem != "" {
+				problems = append(problems, problem)
+			} else if problem := externalCauseProblem(line, inputs, stated); problem != "" {
+				problems = append(problems, problem)
+			}
+			if problem := shapeProblem(line, inputs); problem != "" {
 				problems = append(problems, problem)
 			}
 			if collectiveEquality.MatchString(approximateEquality.ReplaceAllString(line, "")) {

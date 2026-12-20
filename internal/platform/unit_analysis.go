@@ -61,6 +61,15 @@ type unitAnalysisJob struct {
 	developed []developedOperator
 }
 
+// statedText 返回设计思路与规则的原文。业务人员已写明的因素和说法可以在结论中沿用，不要求数据再次证明。
+func (job *unitAnalysisJob) statedText() []string {
+	out := append([]string{job.design}, job.requirements...)
+	for _, rule := range slices.Concat(job.logic, job.style) {
+		out = append(out, rule.Instruction)
+	}
+	return out
+}
+
 // add appends one dataset's authorized rows.
 func (job *unitAnalysisJob) add(section, unit, scope, name string, sample effectSample) {
 	if job.ids == nil {
