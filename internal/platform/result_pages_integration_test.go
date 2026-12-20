@@ -197,6 +197,18 @@ func TestDataServicePages(t *testing.T) {
 		}
 		t.Log(ds.ResultID, ds.Name, "rows", ds.Total, "pages", ds.TotalPages, "columns", len(ds.Columns))
 	}
+	// 省略参数须与显式传入默认值得到相同的数据，RULEHUB_CHECK_PARAMS 为默认参数的 JSON 对象。
+	if params := os.Getenv("RULEHUB_CHECK_PARAMS"); params != "" {
+		stated, err := call(outputData, `{"params":`+params+`,"pageSize":1000}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, ds := range stated["datasets"].([]resultDataset) {
+			if encode(ds.Rows) != encode(full["datasets"].([]resultDataset)[i].Rows) {
+				t.Errorf("%s: omitted parameters differ from their defaults", ds.Name)
+			}
+		}
+	}
 	charts, err := call(outputCharts, `{"params":{}}`)
 	if err != nil {
 		t.Fatal(err)

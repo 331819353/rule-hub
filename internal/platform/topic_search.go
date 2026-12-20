@@ -13,16 +13,18 @@ import (
 )
 
 type topicSearchParameter struct {
-	ParameterID string               `json:"parameterId,omitempty"`
-	Name        string               `json:"name"`
-	Label       string               `json:"label,omitempty"`
-	Description string               `json:"description"`
-	Type        string               `json:"type"`
-	Shape       string               `json:"shape,omitempty"`
-	Required    bool                 `json:"required"`
-	InputFormat string               `json:"inputFormat,omitempty"`
-	limits      *chainLimits         // 从已核验的单元版本计算，调用方不能自行指定范围。
-	Bindings    []topicSearchBinding `json:"bindings"`
+	ParameterID string       `json:"parameterId,omitempty"`
+	Name        string       `json:"name"`
+	Label       string       `json:"label,omitempty"`
+	Description string       `json:"description"`
+	Type        string       `json:"type"`
+	Shape       string       `json:"shape,omitempty"`
+	Required    bool         `json:"required"`
+	InputFormat string       `json:"inputFormat,omitempty"`
+	limits      *chainLimits // 从已核验的单元版本计算，调用方不能自行指定范围。
+	// chainDefaults 按章节保存算子所引用参数的默认值，省略该参数时数据读取与算子使用同一个值。
+	chainDefaults map[string]json.RawMessage
+	Bindings      []topicSearchBinding `json:"bindings"`
 }
 
 type topicSearchBinding struct {
@@ -88,8 +90,8 @@ func (topic topicConfig) normalizeSearch(fallback []engine.Parameter, constraint
 	return topic.normalizeSearchWithPreviewDefaults(fallback, constraints, input, nil)
 }
 
-// normalizeSearchWithPreviewDefaults uses catalog values for omitted preview
-// parameters. Explicit inputs still use the topic's configured wire format.
+// normalizeSearchWithPreviewDefaults uses catalog values for omitted parameters,
+// in previews and in released calls. Explicit inputs still use the topic's configured wire format.
 func (topic topicConfig) normalizeSearchWithPreviewDefaults(fallback []engine.Parameter, constraints []engine.Constraint, input map[string]any, assets map[string]parameterAsset) (map[string]any, error) {
 	var defs []engine.Parameter
 	if topic.AutomaticSearch != nil {
@@ -381,13 +383,73 @@ func (topic topicConfig) datasetSearch(cfg engine.Config, section, dataset strin
 	return topic.datasetSearchWithExplicit(cfg, section, dataset, normalized, nil, legacy, automatic)
 }
 
+// releasedDefaults 返回对外执行时可用于省略参数的参数库默认值。必填参数仍须由调用方传入，
+// 与单元原有参数同名的沿用单元自己的必填设置和默认值，这两类都不取参数库。
+func (topic topicConfig) releasedDefaults(assets map[string]parameterAsset) map[string]parameterAsset {
+	out := map[string]parameterAsset{}
+	for _, p := range topic.SearchParameters {
+		asset, ok := assets[p.ParameterID]
+		if !ok || p.Required || topic.AutomaticSearch != nil &&
+			slices.ContainsFunc(topic.AutomaticSearch.UnitParameters, func(unit engine.Parameter) bool { return unit.Name == p.Name }) {
+			continue
+		}
+		out[p.ParameterID] = asset
+	}
+	return out
+}
+
+// datasetValues 返回某个章节读取数据时使用的参数值。算子引用的参数省略时不进入 normalized，以便算子沿用
+// 引用处的默认值；但同一参数也筛选数据时不能因此放开筛选，这里补上该章节封存的默认值。
+func (topic topicConfig) datasetValues(section string, normalized map[string]any) (map[string]any, error) {
+	values := normalized
+	for _, p := range topic.SearchParameters {
+		raw := p.chainDefaults[section]
+		if _, given := normalized[p.Name]; given || len(raw) == 0 {
+			continue
+		}
+		value, err := (parameterAsset{Type: p.Type, Shape: p.Shape}).normalizeDefault(raw, p.inputShape(), "params."+p.Name)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) == len(normalized) {
+			values = maps.Clone(normalized)
+			if values == nil {
+				values = map[string]any{}
+			}
+		}
+		values[p.Name] = value
+	}
+	return values, nil
+}
+
+// requestValues 选出数据集接口入参可用的参数值：数据集自己声明了默认值的参数，省略时由数据集决定，不用参数库的值；
+// 仅由章节默认值补上的参数只交给确实引用它的数据集，避免覆盖加工流程引用处的默认值。
+func (topic topicConfig) requestValues(cfg engine.Config, dataset string, values, normalized map[string]any, explicit map[string]bool) map[string]any {
+	ds, _ := datasetByID(cfg, dataset)
+	if explicit == nil && len(values) == len(normalized) {
+		return values
+	}
+	own, used, out := datasetAPIDefaults(ds), ds.APIParameterIDs(), maps.Clone(values)
+	for _, p := range topic.SearchParameters {
+		_, given := normalized[p.Name]
+		if explicit != nil && !explicit[p.Name] && own[p.ParameterID] || !given && !slices.Contains(used, p.ParameterID) {
+			delete(out, p.Name)
+		}
+	}
+	return out
+}
+
 // datasetSearchWithExplicit applies caller values, dataset-level defaults, and
 // preview asset defaults in priority order: caller value > dataset default > asset default.
 // When explicit is nil, every key in normalized is treated as caller-supplied.
 func (topic topicConfig) datasetSearchWithExplicit(cfg engine.Config, section, dataset string, normalized map[string]any, explicit map[string]bool, legacy map[string]any, automatic *automaticParameterContext) (engine.Config, map[string]any, error) {
 	// Local fields consume the legacy subset. Dataset request inputs use the
 	// normalized values of their own referenced parameters on the final read.
-	cfg.APIParameterValues = normalized
+	values, err := topic.datasetValues(section, normalized)
+	if err != nil {
+		return cfg, nil, err
+	}
+	cfg.APIParameterValues = topic.requestValues(cfg, dataset, values, normalized, explicit)
 	if topic.AutomaticSearch != nil {
 		legacy = subsetParams(normalized, cfg.Parameters())
 	}
@@ -399,10 +461,11 @@ func (topic topicConfig) datasetSearchWithExplicit(cfg engine.Config, section, d
 		params = legacy
 	}
 	var conditions []engine.Condition
-	cfg.APIInputValues = topic.datasetAPIInputs(section, dataset, normalized)
+	cfg.APIInputValues = topic.datasetAPIInputs(section, dataset, values)
 	for _, p := range topic.SearchParameters {
-		callerValue, hasNormalized := normalized[p.Name]
-		callerExplicit := hasNormalized && (explicit == nil || explicit[p.Name])
+		callerValue, hasNormalized := values[p.Name]
+		_, given := normalized[p.Name]
+		callerExplicit := given && (explicit == nil || explicit[p.Name])
 		for _, binding := range p.Bindings {
 			if binding.SectionCode != section || binding.DatasetID != dataset || binding.APIInput != "" || binding.Chain {
 				continue

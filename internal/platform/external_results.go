@@ -71,9 +71,14 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 	if err != nil {
 		return nil, err
 	}
-	params, err := topic.normalizeSearch(cfg.Parameters, cfg.Constraints, input.Params)
+	// 省略的参数与加工步骤取同一个默认值，否则数据会不加筛选地读入，与按默认值执行的加工口径不一致。
+	params, err := topic.normalizeSearchWithPreviewDefaults(cfg.Parameters, cfg.Constraints, input.Params, topic.releasedDefaults(rq.tenant.ParameterAssets))
 	if err != nil {
 		return nil, err
+	}
+	explicit := make(map[string]bool, len(input.Params))
+	for name := range input.Params {
+		explicit[name] = true
 	}
 
 	resolved := []reference{{"topics", cfg.Topic, topicVersion.Version}}
@@ -133,7 +138,7 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 				return nil, sectionError(denied(), entry.Code, true)
 			}
 			applied := subsetParams(subsetParams(params, scopedParams(cfg.Parameters, "conclusion-services", entry.Code)), datasetConfig.Parameters())
-			datasetConfig, applied, err = topic.datasetSearch(datasetConfig, entry.Code, dataset.DatasetID, sectionParams, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
+			datasetConfig, applied, err = topic.datasetSearchWithExplicit(datasetConfig, entry.Code, dataset.DatasetID, sectionParams, explicit, applied, s.automaticParameters(rq, datasetConfig, caller.Data))
 			if err != nil {
 				return nil, sectionError(err, entry.Code, true)
 			}

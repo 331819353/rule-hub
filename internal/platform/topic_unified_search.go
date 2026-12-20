@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 
 	"rulehub/internal/engine"
@@ -156,6 +157,9 @@ func (topic topicConfig) bindUnitSearchParameters(t *tenantState, parameters []t
 				}
 				p.limits = limits
 			}
+			if _, sealed := p.chainDefaults[section.Code]; !sealed && len(ref.AssetDefault) > 0 {
+				p.setChainDefault(section.Code, ref.AssetDefault)
+			}
 			if chainRequired(ref) {
 				p.Required = true
 			}
@@ -169,7 +173,29 @@ func (topic topicConfig) bindUnitSearchParameters(t *tenantState, parameters []t
 			}
 		}
 	}
+	// 被算子引用的参数在未封存默认值的章节中取参数库当前的默认值。
+	for i := range parameters {
+		p := &parameters[i]
+		if !slices.ContainsFunc(p.Bindings, func(b topicSearchBinding) bool { return b.Chain }) {
+			continue
+		}
+		for _, b := range p.Bindings {
+			if _, sealed := p.chainDefaults[b.SectionCode]; !sealed && len(t.ParameterAssets[p.ParameterID].Default) > 0 {
+				p.setChainDefault(b.SectionCode, t.ParameterAssets[p.ParameterID].Default)
+			}
+		}
+	}
 	return parameters, nil
+}
+
+// setChainDefault 记录一个章节的默认值。参数可能由多次解析共享，因此写入副本。
+func (p *topicSearchParameter) setChainDefault(section string, value json.RawMessage) {
+	defaults := maps.Clone(p.chainDefaults)
+	if defaults == nil {
+		defaults = map[string]json.RawMessage{}
+	}
+	defaults[section] = value
+	p.chainDefaults = defaults
 }
 
 func (topic *topicConfig) resolveUnifiedSearch(t *tenantState) error {
@@ -350,9 +376,10 @@ func (topic *topicConfig) validatePublishedUnifiedSearch(t *tenantState) error {
 		}
 		if found && p.Name == before.Name && p.Type == before.Type && p.Shape == before.Shape && p.Required == before.Required && p.wireFormat() == before.wireFormat() &&
 			slices.Equal(sortedSearchBindingKeys(bindings), sortedSearchBindingKeys(before.Bindings)) {
-			// 只采纳通过完整依赖核对的参数边界，忽略外部提交的同名元数据。
-			before.limits = p.limits
-			topic.SearchParameters[index[p.ParameterID]].limits = p.limits
+			// 只采纳通过完整依赖核对的参数边界与默认值，忽略外部提交的同名元数据。
+			before.limits, before.chainDefaults = p.limits, p.chainDefaults
+			released := &topic.SearchParameters[index[p.ParameterID]]
+			released.limits, released.chainDefaults = p.limits, p.chainDefaults
 			if !topic.DatasetInputsResolved {
 				// Older releases captured the description but not a separate business label.
 				before.Bindings = p.Bindings

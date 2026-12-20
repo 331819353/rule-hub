@@ -11,6 +11,7 @@
 | 经营分析模拟数据 | `python3 -B scripts/business_analysis_fixtures.py --apply` | 重建共享 MySQL、StarRocks 中以 `rulehub_biz_` 开头的项目表（区域、产品线、渠道明细，预算、费用、同比与年内走势），不影响其他表。`--expected` 输出独立计算的期望值，用于核对结论、数据与图表 |
 | 经营分析矩阵 | 先运行 `python3 -B scripts/business_matrix_reference.py > <证据目录>/reference.json`，再以 `RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080`、`RULEHUB_E2E_BROWSER_CHANNEL=chrome`、`RULEHUB_MATRIX_ROUND=<轮次>`、`RULEHUB_MATRIX_OUT=<证据目录>` 在 `frontend` 运行 `node node_modules/@playwright/test/cli.js test business-matrix.spec.ts --workers 3` | 普通成员从零建立 7 个单元、3 个多单元主题并发布重开，覆盖 MySQL、StarRocks 与筛选数据集、双维度、比率、占比、同比、汇总后筛选及元与万元混用。逐格比对独立 SQL 的期望值、顺序与最高最低说法；会调用配置的模型并留下测试单元 |
 | 跨账号隔离 | `python3 -B scripts/smoke_isolation.py` | 以两个本机测试账号核对他人单元与主题的读取、预览、修改、发布、转移和删除均被拒绝，清单不含他人内容，预览结论按操作人隔离，缺少防伪令牌的写入被拒绝。只操作本次新建并在结束时删除的临时对象 |
+| 对外接口 | `python3 -B scripts/smoke_release_api.py --param biz_period=2026-11 --variant biz_period=2026-08` | 签发一组只授权指定主题的临时 API Key，核对换票与拒绝、授权范围、数据分页、图表、结论流、异步幂等与历史取回、省略参数等于默认值、重置密码与撤销后失效，结束时撤销凭据。签发前须取得同意，会调用配置的模型 |
 | Oracle 编排 | `python3 -B scripts/smoke_oracle_orchestration.py` | 普通成员以共享 Oracle 试点表建立临时单元，经润色与编排后逐格比对直接查询的结果。会调用配置的模型 |
 | 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `RULEHUB_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
 | 本机管理端验收 | `python3 -B scripts/smoke_rulehub_review.py` | 见 [README](../README.md) 的连接配置。首次仅创建两个本机验收版本，验证必填确认、过期摘要和幂等。以后复用已发布对象核对范围、试算和版本，不重复发布 |
