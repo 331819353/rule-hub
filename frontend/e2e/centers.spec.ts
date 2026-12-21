@@ -279,7 +279,8 @@ test('目录建集、过滤、编排及凭证失效',async({page,baseURL})=>{
     await page.goto('/scenes/new?tab=scope')
     const picker=page.getByRole('dialog',{name:'批量添加数据集'})
     await page.getByRole('button',{name:'批量选择数据集'}).click()
-    await picker.getByRole('combobox',{name:'数据源'}).selectOption('rulehub_v3_mysql')
+    // 批量选择直接列出全部数据集，不再按数据源分步选择。
+    await expect(picker.getByRole('combobox',{name:'数据源'})).toHaveCount(0)
     await expect(picker.getByRole('checkbox',{name:'床日总数',exact:true})).toHaveCount(0)
     await picker.getByRole('checkbox',{name:new RegExp(filteredCode+' · v')}).check()
     await picker.getByRole('button',{name:'添加所选数据集'}).click()

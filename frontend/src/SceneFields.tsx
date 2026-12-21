@@ -317,16 +317,13 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
   </section>
 }
 
-/** 仅在主动选取来源时预选唯一可用的接口修订，保留多结果选择、数据库选择和历史绑定。 */
-function sourceSelection(sourceId: string, tables: SourceTable[]) {
-  const current = tables.filter(t=>t.sourceId===sourceId && t.assetKind && t.current)
-  return { sourceId, tableId: current.length===1 && isAPITable(current[0]) ? current[0].tableId : '' }
-}
-
-/** 显示目录内的业务数据集并允许原有物理绑定沿用历史引用。 */
-function DatasetSourceTargetFields({ dataset, sourceOptions, knownSources, tables, table, readOnly, patch }: {
+/**
+ * 直接从数据集目录选择数据集，无需先选数据源。
+ * 候选为目录中全部已生效的业务数据集（跨来源），选中后由数据集自身带出所属来源；
+ * 当前已绑定的物理标识或旧修订仍保留在候选中，供历史配置继续运行。
+ */
+function DatasetTargetField({ dataset, knownSources, tables, table, readOnly, patch }: {
   dataset: SceneDataset
-  sourceOptions: [string, string][]
   knownSources: Source[]
   tables: SourceTable[]
   table?: SourceTable
@@ -334,31 +331,28 @@ function DatasetSourceTargetFields({ dataset, sourceOptions, knownSources, table
   patch: (fields: Partial<SceneDataset>) => void
 }) {
   const [search, setSearch] = useState('')
-  // 新选择只提供目录中已生效的业务定义。保留当前绑定的物理标识和旧修订供历史配置继续运行。
-  const choices = tables.filter(item => item.sourceId === dataset.sourceId &&
-    (item.tableId === dataset.tableId || item.assetKind && item.current))
+  // 新选择只提供目录中已生效的业务定义；当前绑定无论是否最新都保留，避免历史配置被清空。
+  const choices = tables.filter(item => item.assetKind && item.current ||
+    item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
   const term = search.trim().toLowerCase()
   const visible = choices.filter(item => item.tableId === dataset.tableId ||
-    [item.name, item.assetCode].some(value => value?.toLowerCase().includes(term)))
+    [item.name, item.assetCode, item.sourceName].some(value => value?.toLowerCase().includes(term)))
   const source = knownSources.find(item => item.sourceId === dataset.sourceId)
+  /** 按数据集标识找到目录条目，同时写入其所属来源，保持 sourceId 与 tableId 一致。 */
+  function choose(tableId: string) {
+    const picked = choices.find(item => item.tableId === tableId)
+    patch({ tableId, sourceId: picked?.sourceId ?? '' })
+  }
   return <>
-    <div className="field-grid dataset-source-grid">
-      <Select label="数据源" value={dataset.sourceId} disabled={readOnly} required
-        onChange={e => { setSearch(''); patch(sourceSelection(e.target.value, tables)) }}>
-        <option value="">选择数据源</option>
-        {dataset.sourceId && !sourceOptions.some(([id]) => id === dataset.sourceId) &&
-          <option value={dataset.sourceId}>{table?.sourceName || '当前数据源不可用'}</option>}
-        {sourceOptions.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
-      </Select>
-      <Select label="数据集" value={dataset.tableId} disabled={readOnly || !dataset.sourceId} required
-        onChange={e => patch({ tableId: e.target.value })}>
-        <option value="">从数据集目录选择</option>
-        {dataset.tableId && !table && <option value={dataset.tableId}>当前数据集不可用</option>}
-        {visible.map(item => <option key={item.tableId} value={item.tableId}>{item.name} · {item.assetCode || '历史绑定'}{item.assetKind && !item.current ? ' · 历史修订' : ''}</option>)}
-      </Select>
-    </div>
-    {choices.length > 8 && <TextInput label="筛选可用数据集" value={search} onChange={e => setSearch(e.target.value)} />}
-    {dataset.sourceId && !choices.length && <Guidance>该来源尚无可用数据集。请先在数据集目录建立定义。</Guidance>}
+    {choices.length > 8 && <TextInput label="筛选可用数据集" type="search" placeholder="按名称、编码或来源筛选" value={search} onChange={e => setSearch(e.target.value)} />}
+    <Select label="数据集" value={dataset.tableId} disabled={readOnly} required onChange={e => choose(e.target.value)}>
+      <option value="">从数据集目录选择</option>
+      {dataset.tableId && !table && <option value={dataset.tableId}>当前数据集不可用</option>}
+      {visible.map(item => <option key={item.sourceId + '/' + item.tableId} value={item.tableId}>
+        {item.name} · {item.assetCode || '历史绑定'}{item.assetKind && !item.current ? ' · 历史修订' : ''}{item.sourceName ? ' · ' + item.sourceName : ''}
+      </option>)}
+    </Select>
+    {!readOnly && !choices.length && <Guidance>暂无可用数据集。请先在数据集目录建立定义。</Guidance>}
     {source?.apiAuthorized === false && <Guidance tone="warning">接口尚未获准访问。</Guidance>}
   </>
 }
@@ -379,28 +373,19 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   const activeSources = useMemo(() => (allSources.data ?? []).filter(s => s.status !== 'disabled'), [allSources.data])
   const datasets = sceneDatasets(config, tables)
   const localParameters = arrayValue<SceneLocalParameter>(config.localParameters)
-  const sourceOptions = useMemo(() => {
-    const map = new Map<string, string>()
-    // 只列能选到当前修订的来源。已有旧绑定单独显示，避免让用户逐个试空选项。
-    for (const table of tables) {
-      if (table.assetKind && table.current) map.set(table.sourceId, table.sourceName || table.sourceId)
-    }
-    return [...map.entries()]
-  }, [tables])
   const legacyTable = textValue(objectValue(config.dataScope).tableId)
   const update = (next: SceneDataset[]) => change(withSceneDatasets(config, next))
   const picker = useRef<HTMLDialogElement>(null)
   const pickerTitle = useId()
-  const [batchSourceId, setBatchSourceId] = useState('')
   const [batchSearch, setBatchSearch] = useState('')
   const [selectedBatchKeys, setSelectedBatchKeys] = useState<string[]>([])
   const [batchBusy, setBatchBusy] = useState(false)
   const [batchError, setBatchError] = useState<unknown>()
   const datasetId = () => 'ds_' + crypto.randomUUID().slice(0, 12)
 
-  // 批量选择与单个选择遵循同一目录约束，不在编辑单元时自动登记物理表。默认列出全部来源，可按名称直接查找。
+  // 批量选择与单个选择遵循同一目录约束，不在编辑单元时自动登记物理表。直接列出全部数据集，可按名称、编码或来源查找。
   const selectable = tables.filter(t => t.assetKind && t.current)
-  const batchPool = selectable.filter(t => !batchSourceId || t.sourceId === batchSourceId)
+  const batchPool = selectable
   // 业务数据集始终具备独立标识，无需在选取时登记物理关系。
   const batchKey = (item: SourceTable) => item.tableId
   const visibleBatchPool = batchPool.filter(item => !batchSearch.trim() || [item.name, item.assetCode, item.sourceName].some(v => v?.toLowerCase().includes(batchSearch.trim().toLowerCase())))
@@ -421,7 +406,6 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     setSelectedBatchKeys([])
     setBatchSearch('')
     setBatchError(undefined)
-    setBatchSourceId('')
     picker.current?.showModal()
   }
 
@@ -446,7 +430,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
 
   return <>
     <Card icon={Database} title="数据范围" help={datasets.length > 0 ? '别名为数据集在范围内展示的名称，留空时使用数据集名称。新选择只显示数据集目录中的最新修订，已有绑定保持原版本。' : undefined} actions={!readOnly && <>
-      {sourceOptions.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
+      {selectable.length > 0 && <Button onClick={openBatchPicker}>批量选择数据集</Button>}
     </>}>
     <div className="fields">
       {tableResult.loading && !tables.length && <Loading label="正在读取可用数据集" />}
@@ -458,12 +442,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           <div className="field-grid">
           {selectable.length > 5 && <TextInput label="筛选数据集" type="search" placeholder="按名称、编码或来源筛选" value={batchSearch} autoFocus
             onChange={e => setBatchSearch(e.target.value)} />}
-          {sourceOptions.length > 1 && <Select label="数据源" value={batchSourceId} disabled={batchBusy}
-            onChange={e => setBatchSourceId(e.target.value)}>
-            <option value="">全部数据源</option>{sourceOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-          </Select>}
           </div>
-          {tableResult.loading ? <Loading label="正在读取数据源下的数据集" /> : visibleBatchPool.length > 0 ? <>
+          {tableResult.loading ? <Loading label="正在读取数据集清单" /> : visibleBatchPool.length > 0 ? <>
             <div className="control-row">
               <Button onClick={() => setSelectedBatchKeys([...new Set([...selectedBatchKeys, ...visibleBatchPool.map(batchKey)])])}
                 disabled={visibleBatchPool.every(t => selectedBatchKeys.includes(batchKey(t)))}>全选当前列表</Button>
@@ -481,7 +461,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
                 </label>
               })}
             </div>
-          </> : <Empty kind="filter">没有匹配的数据集，请换个名称或数据源。</Empty>}
+          </> : <Empty kind="filter">没有匹配的数据集，请换个名称、编码或来源。</Empty>}
           <ErrorNotice error={batchError} />
         </div>
         <div className="dialog-actions">
@@ -492,7 +472,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         </div>
       </dialog>}
       {datasets.length === 0 ? !tableResult.loading && !tableResult.error && <Empty>{readOnly ? '未配置数据集。'
-        : sourceOptions.length ? '点击「批量选择数据集」选取数据。'
+        : selectable.length ? '点击「批量选择数据集」选取数据。'
         : '暂无可用数据集，请先在数据集目录中新建。'}</Empty>
         : <div className="adaptive-grid scene-dataset-grid">{datasets.map((dataset, index) => {
         const table = tables.find(item => item.tableId === dataset.tableId && (!dataset.sourceId || item.sourceId === dataset.sourceId))
@@ -514,7 +494,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
             hint={'留空时使用数据集原名称，最多 ' + maxDatasetAliasLength + ' 个字符'}
             onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
           {misleading && <Guidance tone="warning">别名与另一个数据集「{alias}」同名，实际引用的是「{table.name}」。{!readOnly && <> <Button className="compact-button" onClick={() => patch({ name: undefined })}>改用原名称</Button></>}</Guidance>}
-          <DatasetSourceTargetFields key={dataset.sourceId} dataset={dataset} sourceOptions={sourceOptions}
+          <DatasetTargetField dataset={dataset}
             knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patchTarget} />
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}

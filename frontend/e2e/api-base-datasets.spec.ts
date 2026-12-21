@@ -81,8 +81,8 @@ test('拒绝重复记录路径，逐项设置传值格式', async ({page,baseURL
   await dialog.getByRole('button',{name:'取消',exact:true}).click()
 })
 
-/** 分析单元只预选唯一可用的接口数据集，多份定义时保留显式选择。 */
-test('单数据集自动选取，多数据集按需选择', async ({page,baseURL}) => {
+/** 分析单元直接从跨来源的数据集清单中选择数据集，无需先选数据源。 */
+test('分析单元直接从数据集清单选择数据集', async ({page,baseURL}) => {
   const {api} = await localSession(page,baseURL)
   const orders = await baseIds(page,api,'orders')
   const sales = await baseIds(page,api,'store_sales')
@@ -92,17 +92,16 @@ test('单数据集自动选取，多数据集按需选择', async ({page,baseURL
   await expect(page).toHaveURL(/datasets\?upstream=/)
   await expect(page.locator('main tbody tr')).toHaveCount(sales.length)
   await page.goto('/scenes/new?tab=scope')
-  // 先用批量选择加入一个订单数据集，再在卡片上切换来源核对候选清单。
+  // 先用批量选择加入一个订单数据集，再在卡片上直接从数据集清单改选，无需先选数据源。
   await page.getByRole('button',{name:'批量选择数据集',exact:true}).click()
   const picker=page.getByRole('dialog',{name:'批量添加数据集'})
-  await picker.getByRole('combobox',{name:'数据源',exact:true}).selectOption('rulehub_http_orders')
+  await expect(picker.getByRole('combobox',{name:'数据源'})).toHaveCount(0)
   await picker.getByRole('checkbox').first().check()
   await picker.getByRole('button',{name:'添加所选数据集'}).click()
-  const source = page.getByRole('combobox',{name:'数据源',exact:true}).first()
+  await expect(page.getByRole('combobox',{name:'数据源',exact:true})).toHaveCount(0)
   const dataset = page.getByRole('combobox',{name:'数据集',exact:true}).first()
-  await source.selectOption('rulehub_http_orders')
-  await expect(dataset).toHaveValue(orders[0])
-  await source.selectOption('rulehub_http_store_sales')
-  await expect(dataset).toHaveValue('')
-  await expect(dataset.locator('option')).toHaveCount(sales.length+1)
+  // 同一下拉同时列出订单与门店销售两个来源的数据集。
+  for (const id of [...orders, ...sales]) await expect(dataset.locator(`option[value="${id}"]`)).toHaveCount(1)
+  await dataset.selectOption(sales[0])
+  await expect(dataset).toHaveValue(sales[0])
 })
