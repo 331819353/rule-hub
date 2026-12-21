@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 )
 
 // CompiledRulePlan 固定配置期的计算定义。这里只包含结构与参数名，禁止储存用户授权或试跑数据。
@@ -106,6 +107,9 @@ type VerifiedFact struct {
 	Branch        string   `json:"branch"`
 	Evidence      []string `json:"evidence"`
 	Complete      bool     `json:"complete"`
+	// Ratio 标记判定值是未乘 100 的比值、展示单位却是百分号：展示时换算为百分数（0.85 → 85%）。
+	// 旧事实没有这一项，仍按判定值加单位核对。
+	Ratio bool `json:"ratio,omitempty"`
 }
 
 // ValidDisplay 旧事实要求判定值与展示文字相同。新版依据冻结的小数位数独立回算，防止改写数值或单位。
@@ -114,13 +118,43 @@ func (f VerifiedFact) ValidDisplay() bool {
 		return false
 	}
 	if f.Precision == nil {
-		return f.DisplayValue == f.DecisionValue+f.Unit
+		return f.DisplayValue == FormatDisplay(f.DecisionValue, f.Unit, f.Ratio)
 	}
 	if *f.Precision < 0 || *f.Precision > 8 || len(f.DecisionValue) > 512 {
 		return false
 	}
 	v, ok := new(big.Rat).SetString(f.DecisionValue)
-	return ok && v.RatString() == f.DecisionValue && f.DisplayValue == v.FloatString(*f.Precision)+f.Unit
+	return ok && v.RatString() == f.DecisionValue && f.DisplayValue == FormatDisplay(v.FloatString(*f.Precision), f.Unit, f.Ratio)
+}
+
+// RatioAsPercent 判断计算结果是否为未乘 100 的比值却以百分号展示。ratio 公式只做除法，
+// percent、同比、环比等公式已乘 100；单位写 % 的比值若直接拼接单位，0.85 会显示成 0.85%。
+func RatioAsPercent(formula, unit string) bool {
+	if formula != "ratio" {
+		return false
+	}
+	switch strings.TrimSpace(unit) {
+	case "%", "％", "百分比":
+		return true
+	}
+	return false
+}
+
+// FormatDisplay 把已按精度格式化的数值与单位拼成展示文字。ratio 为真时数值是比值，
+// 先乘 100 再加单位，小数位相应减少两位（0.8523 → 85.23%），舍入只发生在原精度上一次。
+func FormatDisplay(value, unit string, ratio bool) string {
+	if !ratio {
+		return value + unit
+	}
+	v, ok := new(big.Rat).SetString(value)
+	if !ok {
+		return value + unit
+	}
+	decimals := 0
+	if i := strings.IndexByte(value, '.'); i >= 0 {
+		decimals = len(value) - i - 1
+	}
+	return v.Mul(v, big.NewRat(100, 1)).FloatString(max(decimals-2, 0)) + unit
 }
 
 // CompiledTopicPlan 绑定主題章节及执行模式，按整个请求限制调用次数，不按章节重复分配。

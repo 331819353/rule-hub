@@ -579,7 +579,9 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 		if v.Side != 0 {
 			key = jsonFingerprint([]any{v.Metric, v.Object, v.Period, v.Side})
 		}
-		f := engine.VerifiedFact{ID: key, Period: v.Period, Object: name, Metric: m.Label, Definition: name + " · " + m.Label, DecisionValue: v.Value, DisplayValue: v.Value + m.Unit, Unit: m.Unit, Branch: v.Notice, Complete: true}
+		// 比值公式不乘 100：单位为 % 时展示换算为百分数，判定值仍保留比值，阈值比较不受影响。
+		ratio := engine.RatioAsPercent(m.Formula, m.Unit)
+		f := engine.VerifiedFact{ID: key, Period: v.Period, Object: name, Metric: m.Label, Definition: name + " · " + m.Label, DecisionValue: v.Value, DisplayValue: engine.FormatDisplay(v.Value, m.Unit, ratio), Unit: m.Unit, Branch: v.Notice, Complete: true, Ratio: ratio}
 		if operators {
 			f.DecisionValue = v.Exact
 			f.Precision = &m.Precision

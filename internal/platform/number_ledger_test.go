@@ -302,3 +302,38 @@ func TestOrdinalsWithSpacesAreNotQuantities(t *testing.T) {
 		t.Fatalf("only the count 31 is a quantity, got %v", got)
 	}
 }
+
+// TestNumberCheckCatchesRatioWrittenAsPercent 检查以小数存放的比值直接加百分号（0.26 写成 0.26%）
+// 被列为不符并给出乘 100 后的写法，而正确换算的 26% 和单位已是 % 的列照常通过。
+func TestNumberCheckCatchesRatioWrittenAsPercent(t *testing.T) {
+	cols := []engine.Column{{Field: "margin", Label: "毛利率"}, {Field: "defect", Label: "不良率", Unit: "%"}, {Field: "sales", Label: "销售额"}}
+	rows := []body{{"margin": "0.2635", "defect": "0.32", "sales": "0.5"}, {"margin": "0.31", "defect": "0.4", "sales": "2"}}
+	ledger := &numberLedger{}
+	ledger.addColumnRows(rows, rows, cols, ledgerProcessed, "p1「品类毛利」")
+	text := func(s string) *topicConclusionReport {
+		return &topicConclusionReport{Title: "品类", Sections: []topicConclusionBlock{{Heading: "毛利", Items: []string{s}}}}
+	}
+	check := checkConclusionNumbers(text("空调毛利率为 0.26%，冰箱为 0.31%。"), ledger, numberCheckEnforce)
+	if check.Status != numberCheckUnmatched || len(check.Misattributed) != 2 || check.Matched != check.Total {
+		t.Fatalf("bare ratios must be flagged: %+v", check)
+	}
+	if src := check.Misattributed[0].Source; !strings.Contains(src, "应为 26%") || !strings.Contains(src, "毛利率") {
+		t.Fatalf("hint must give the percent and the column: %s", src)
+	}
+	check = checkConclusionNumbers(text("空调毛利率为 26.35%，冰箱为 31%。"), ledger, numberCheckEnforce)
+	if check.Status != numberCheckPassed || len(check.Misattributed) != 0 {
+		t.Fatalf("scaled percents must pass: %+v", check)
+	}
+	// 单位已是 % 的列存放的就是百分数，0.32% 是正确写法。
+	check = checkConclusionNumbers(text("不良率为 0.32%。"), ledger, numberCheckEnforce)
+	if check.Status != numberCheckPassed {
+		t.Fatalf("percent-unit column must pass as written: %+v", check)
+	}
+	if got := fractionColumns(rows, cols); !got["margin"] || got["defect"] || got["sales"] {
+		t.Fatalf("fraction columns: %v", got)
+	}
+	// 数值超出 ±1 的比率列已是百分数。
+	if got := fractionColumns([]body{{"margin": "26.5"}, {"margin": "0.5"}}, cols); got["margin"] {
+		t.Fatalf("percent-valued rate column marked as fraction: %v", got)
+	}
+}

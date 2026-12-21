@@ -61,6 +61,8 @@ type ledgerEntry struct {
 	label string
 	// cell 表示来自结果行中的单元格，而不是行数、合计或计算结果。
 	cell bool
+	// fraction 表示该单元格是以小数存放的比值（毛利率 0.26 表示 26%），写成百分数时须乘 100。
+	fraction bool
 }
 
 // numberLedger holds every number a conclusion may cite. Matching compares
@@ -99,6 +101,21 @@ func (l *numberLedger) addValue(v any, kind, label string) {
 // and the column label. The internal lineage column _src is not a number a
 // conclusion should cite, and _row is an index.
 func (l *numberLedger) addRows(rows []body, labels map[string]string, kind, prefix string) {
+	l.addMarkedRows(rows, labels, nil, kind, prefix)
+}
+
+// addColumnRows 与 addRows 相同，并按列定义标出以小数存放的比值列。shape 是判断列形态所用的
+// 行（通常是完整数据），rows 是实际登记的行（可能只是展示过的样例）。
+func (l *numberLedger) addColumnRows(rows, shape []body, columns []engine.Column, kind, prefix string) {
+	labels := map[string]string{}
+	for _, c := range columns {
+		labels[c.Field] = c.Label
+	}
+	l.addMarkedRows(rows, labels, fractionColumns(shape, columns), kind, prefix)
+}
+
+// addMarkedRows 登记各行的数值单元格；fraction 中的列登记为比值，供百分数核对识别漏乘 100。
+func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, fraction map[string]bool, kind, prefix string) {
 	for i, row := range rows {
 		for field, v := range row {
 			if field == "_src" || field == "_row" {
@@ -112,9 +129,90 @@ func (l *numberLedger) addRows(rows []body, labels map[string]string, kind, pref
 			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
 			if len(l.entries) > before {
 				l.entries[before].cell = true
+				l.entries[before].fraction = fraction[field]
 			}
 		}
 	}
+}
+
+// ratioColumnPattern 匹配比率类列名；percentMarkPattern 匹配已写明百分数的列名或单位。
+var (
+	ratioColumnPattern = regexp.MustCompile(`(?i)率|占比|比重|比例|比值|ratio|rate|share`)
+	percentMarkPattern = regexp.MustCompile(`(?i)[%％‰]|百分|pct|percent`)
+)
+
+// fractionColumns 找出以小数存放的比值列：列名是比率、列名与单位都没有写明百分数，且所有数值都在
+// [-1, 1] 内并至少有一个非整数。这样的列写成百分数时须乘 100，「0.26」不能直接写成「0.26%」。
+// 单位为 % 或数值超出 ±1 的列视为已是百分数，不作标记，宁可漏判也不误退正确的写法。
+func fractionColumns(rows []body, columns []engine.Column) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range columns {
+		name := c.Field + " " + c.Label
+		if !ratioColumnPattern.MatchString(name) || percentMarkPattern.MatchString(name+" "+c.Unit) {
+			continue
+		}
+		fraction, numbers := false, 0
+		for _, row := range rows {
+			v, present := row[c.Field]
+			if !present || isMCPNull(v) {
+				continue
+			}
+			if _, isBool := v.(bool); isBool {
+				numbers = -1
+				break
+			}
+			r, ok := parseMCPRat(v)
+			if !ok || new(big.Rat).Abs(r).Cmp(big.NewRat(1, 1)) > 0 {
+				numbers = -1
+				break
+			}
+			numbers++
+			fraction = fraction || !r.IsInt()
+		}
+		if numbers > 0 && fraction {
+			out[c.Field] = true
+		}
+	}
+	return out
+}
+
+// bareRatioPercent 判断百分数是否只是在比值后加了百分号：数字本身只能对上以小数存放的比值单元格，
+// 除以 100 后又找不到出处。返回该比值的来源，用于提示改写。
+func (l *numberLedger) bareRatioPercent(n displayedNumber) (ledgerEntry, bool) {
+	if !n.percent {
+		return ledgerEntry{}, false
+	}
+	c := n.candidates()
+	if _, ok := l.find(c[1].center-c[1].half, c[1].center+c[1].half); ok {
+		return ledgerEntry{}, false
+	}
+	l.seal()
+	lo, hi := c[0].center-c[0].half, c[0].center+c[0].half
+	i, _ := slices.BinarySearchFunc(l.entries, lo, func(e ledgerEntry, t float64) int {
+		return cmpFloat(e.abs, t)
+	})
+	var hit ledgerEntry
+	found := false
+	for ; i < len(l.entries) && l.entries[i].abs <= hi; i++ {
+		if !l.entries[i].fraction {
+			return ledgerEntry{}, false
+		}
+		if !found {
+			hit, found = l.entries[i], true
+		}
+	}
+	return hit, found
+}
+
+// cmpFloat 比较两个浮点数，供二分查找使用。
+func cmpFloat(a, b float64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
 }
 
 // nonAdditiveWords mark columns whose sum means nothing (rates, shares,
@@ -498,6 +596,17 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 			}
 			check.Total++
 			finding := numberFinding{Path: path, Text: n.text, Context: numberContext(runes, n.start, n.end)}
+			// 比值直接加百分号（0.26 写成 0.26%）数字虽有出处，量级却错了 100 倍：列为不符并给出正确写法。
+			if e, ok := ledger.bareRatioPercent(n); ok {
+				check.Matched++
+				check.Status = numberCheckUnmatched
+				shown := strconv.FormatFloat(n.value*100, 'f', max(n.decimals-2, 0), 64)
+				finding.Source = fmt.Sprintf("%s 是以小数存放的比值（%s），直接加百分号小了 100 倍；写成百分数须乘 100，应为 %s%%", strconv.FormatFloat(n.value, 'f', -1, 64), e.label, shown)
+				if len(check.Misattributed) < numberCheckMaxFindings {
+					check.Misattributed = append(check.Misattributed, finding)
+				}
+				continue
+			}
 			source := ""
 			if e, ok := ledger.match(n); ok {
 				source = e.label

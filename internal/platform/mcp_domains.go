@@ -1454,11 +1454,8 @@ func (h *ruleConfigMCPHandler) recordQuery(ds conclusionDatasetInput, res body) 
 		}
 	}
 	if rows, ok := res["rows"].([]body); ok {
-		labels := map[string]string{}
-		for _, c := range ds.Columns {
-			labels[c.Field] = c.Label
-		}
-		l.addRows(rows, labels, ledgerQuery, prefix)
+		// 比值列的形态按数据集全部行判断，查询只返回部分行时也不会误判。
+		l.addColumnRows(rows, ds.Rows, ds.Columns, ledgerQuery, prefix)
 	}
 	h.mu.Lock()
 	if len(h.recorded)+len(l.entries) <= numberLedgerMaxEntries {
@@ -1510,11 +1507,7 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 	}
 	for _, in := range h.job.inputs {
 		l.add(big.NewRat(int64(len(in.Rows)), 1), ledgerContext, fmt.Sprintf("%s「%s」总行数", in.ID, in.Name))
-		labels := map[string]string{}
-		for _, c := range in.Columns {
-			labels[c.Field] = c.Label
-		}
-		l.addRows(in.Rows[:min(len(in.Rows), mcpContextSampleRowLimit)], labels, ledgerContext, fmt.Sprintf("%s「%s」样例", in.ID, in.Name))
+		l.addColumnRows(in.Rows[:min(len(in.Rows), mcpContextSampleRowLimit)], in.Rows, in.Columns, ledgerContext, fmt.Sprintf("%s「%s」样例", in.ID, in.Name))
 		l.addOverall(in, ledgerContext, fmt.Sprintf("%s「%s」", in.ID, in.Name))
 		// A partial input is truncated: its column sums are not totals.
 		if !in.Partial {
@@ -1538,11 +1531,7 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			l.add(big.NewRat(int64(step.InputRows), 1), ledgerProcessed, fmt.Sprintf("%s第 %d 步输入行数", prefix, step.Index))
 			l.add(big.NewRat(int64(step.OutputRows), 1), ledgerProcessed, fmt.Sprintf("%s第 %d 步输出行数", prefix, step.Index))
 		}
-		labels := map[string]string{}
-		for _, c := range p.Columns {
-			labels[c.Field] = c.Label
-		}
-		l.addRows(p.Rows, labels, ledgerProcessed, prefix)
+		l.addColumnRows(p.Rows, p.Rows, p.Columns, ledgerProcessed, prefix)
 		l.addOverall(p.asInput(), ledgerProcessed, prefix)
 		l.entries = append(l.entries, h.cachedColumnTotals(p.ID, p.Columns, p.Rows, ledgerProcessed, prefix)...)
 	}

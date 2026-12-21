@@ -80,3 +80,31 @@ func TestOperatorFactDisplay(t *testing.T) {
 		t.Fatal("legacy display")
 	}
 }
+
+// TestRatioFactDisplaysAsPercent 检查比值公式以 % 为单位时展示乘以 100，判定值仍保留比值，
+// 直接拼接百分号的旧写法不再通过核对。
+func TestRatioFactDisplaysAsPercent(t *testing.T) {
+	if !RatioAsPercent("ratio", "%") || RatioAsPercent("percent", "%") || RatioAsPercent("ratio", "") {
+		t.Fatal("ratio-as-percent detection")
+	}
+	precision := 4
+	fact := VerifiedFact{DecisionValue: "17/20", Unit: "%", Precision: &precision, Ratio: true}
+	fact.DisplayValue = FormatDisplay("0.8500", "%", true)
+	if fact.DisplayValue != "85.00%" || !fact.ValidDisplay() {
+		t.Fatal("ratio display", fact.DisplayValue)
+	}
+	fact.DisplayValue = "0.8500%"
+	if fact.ValidDisplay() {
+		t.Fatal("bare ratio with percent sign accepted")
+	}
+	if got := FormatDisplay("0.8523", "%", true); got != "85.23%" {
+		t.Fatal(got)
+	}
+	if got := FormatDisplay("1", "%", true); got != "100%" {
+		t.Fatal(got)
+	}
+	legacy := VerifiedFact{DecisionValue: "0.85", DisplayValue: "85%", Unit: "%", Ratio: true}
+	if !legacy.ValidDisplay() {
+		t.Fatal("legacy ratio display")
+	}
+}
