@@ -70,7 +70,7 @@ export type RulePreviewRunRequest = {
  * Displays the historical unit conclusion preview or runs a manually requested
  * generation via Go's rule-configuration MCP service and the DeerFlow agent.
  */
-export function RuleEffectResults({ path, csrf, datasets, history, historyLoading, runRequest, onRunningChange, onComplete }: {
+export function RuleEffectResults({ path, csrf, datasets, history, historyLoading, runRequest, onRunningChange, onComplete, onSettled }: {
   path: string
   csrf: string
   datasets: RulePreviewDataset[]
@@ -79,6 +79,8 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
   runRequest?: RulePreviewRunRequest
   onRunningChange?: (running: boolean) => void
   onComplete?: (data: UnitConclusionResponse, generatedAt?: string) => void
+  /** 请求已有结果或失败。外层据此清除请求，避免结果区重新挂载时把同一次编排再执行一遍。 */
+  onSettled?: (id: number) => void
 }) {
   const [conclusion, setConclusion] = useState<PreviewOutcome<UnitConclusionResponse>>()
   const [pages, setPages] = useState<PiActivity[]>([])
@@ -88,6 +90,8 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
   const onCompleteRef = useRef(onComplete)
   onRunningRef.current = onRunningChange
   onCompleteRef.current = onComplete
+  const onSettledRef = useRef(onSettled)
+  onSettledRef.current = onSettled
   const anyReady = datasets.some(dataset => dataset.status === 'ready')
 
   useEffect(() => {
@@ -142,6 +146,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
           setRunning(false)
           onRunningRef.current?.(false)
         }
+        if (!signal.aborted) onSettledRef.current?.(runRequest!.id)
       }
     }
 

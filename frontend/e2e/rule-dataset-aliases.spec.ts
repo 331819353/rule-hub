@@ -59,7 +59,8 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
       await dialog.getByRole('button', { name: '排除', exact: true }).click()
       await dialog.getByRole('checkbox', { name: exclude, exact: true }).check()
       await dialog.getByRole('button', { name: '完成', exact: true }).click()
-      await ruleDialog.getByRole('button', { name: '添加', exact: true }).click()
+      // 数据集选择中也有「添加」分组按钮，对话框底部的才是提交。
+      await ruleDialog.getByRole('button', { name: '添加', exact: true }).last().click()
     }
     await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
     const saved = await request('GET', scene)

@@ -10,11 +10,12 @@ const round = process.env.RULEHUB_JOURNEY_ROUND ?? ''
 const out = process.env.RULEHUB_JOURNEY_OUT ?? ''
 test.skip(!round || !out, '设置 RULEHUB_JOURNEY_ROUND 与 RULEHUB_JOURNEY_OUT 后运行')
 test.setTimeout(900_000)
+// 单次操作最多等 20 秒，找不到控件时立即报错，不必等到整个用例超时。
+test.use({ actionTimeout: 20_000 })
 
 const rule = process.env.RULEHUB_JOURNEY_RULE ?? '请按区域汇总各门店销售额，按销售额从高到低排列，金额以元为单位，保留两位小数。'
 const purpose = '核对 2026 年 10 至 11 月各区域每家门店的已完成订单笔数、销售额和销售件数，保留门店编码与名称，方便重新查阅。'
 const dataset = process.env.RULEHUB_JOURNEY_DATASET ?? 'ds_dd524c1432'
-const source = process.env.RULEHUB_JOURNEY_SOURCE ?? 'rulehub_http_store_sales'
 
 test('普通成员从登录到发布主题', async ({ page }) => {
   mkdirSync(out, { recursive: true })
@@ -94,9 +95,7 @@ test('普通成员从登录到发布主题', async ({ page }) => {
   await click(page.getByRole('link', { name: '数据范围' }))
   await click(page.getByRole('button', { name: '批量选择数据集' }))
   const picker = page.locator('dialog[open]')
-  const search = picker.getByRole('searchbox')
-  if (await search.count()) await fill(search, dataset)
-  else await act(() => picker.getByRole('combobox').selectOption(source))
+  await fill(picker.getByRole('searchbox'), dataset)
   await click(picker.locator('label', { hasText: new RegExp(dataset + ' ') }).getByRole('checkbox'))
   await click(picker.getByRole('button', { name: '添加所选数据集' }))
   await expect(page.getByText(/^\d+ 行$/).first()).toBeVisible({ timeout: 30_000 })

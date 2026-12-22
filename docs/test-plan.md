@@ -6,7 +6,8 @@
 
 | 层级 | 命令 | 覆盖范围 |
 | --- | --- | --- |
-| 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建全部 Go 包 |
+| 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建 `cmd` 与 `internal` 下的全部 Go 包，不含 `output` 中的历史证据 |
+| 浏览器验收数据 | `export RULEHUB_E2E_DATA="$(python3 -B scripts/browser_fixture.py --prepare)"`，跑完用例后执行 `python3 -B scripts/browser_fixture.py --cleanup` | 在共享 MySQL 建立项目表 `rulehub_e2e_events`，登记并加入数据集目录，供 `scene-data-preview`、`rule-polish-on-save`、`parameter-editor`、`parameter-applicability`、`rule-dataset-aliases`、`rule-plan-publish`、`structured-conclusion` 七个用例文件使用。清理会删除引用该数据的单元与主题、用例参数和登记，并把第二个本机测试账号恢复为普通用户，保留数据表。`parameter-editor` 与 `parameter-applicability` 使用固定参数编码，每次复跑前先清理再准备。`parameter-editor` 会短暂调整测试账号的角色，不要与成员流程同时运行。`parameter-editor` 与 `rule-plan-publish` 会调用配置的模型 |
 | Oracle 试点 | `python3 -B scripts/seed_rulehub_pilots.py --apply` | 仅对已核准的共享实例装载项目表。复跑不覆盖已有行，先核对表身份和预期行数 |
 | 经营分析模拟数据 | `python3 -B scripts/business_analysis_fixtures.py --apply` | 重建共享 MySQL、StarRocks 中以 `rulehub_biz_` 开头的项目表（区域、产品线、渠道明细，预算、费用、同比与年内走势），不影响其他表。`--expected` 输出独立计算的期望值，用于核对结论、数据与图形卡片 |
 | 经营分析矩阵 | 先运行 `python3 -B scripts/business_matrix_reference.py > <证据目录>/reference.json`，再以 `RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080`、`RULEHUB_E2E_BROWSER_CHANNEL=chrome`、`RULEHUB_MATRIX_ROUND=<轮次>`、`RULEHUB_MATRIX_OUT=<证据目录>` 在 `frontend` 运行 `node node_modules/@playwright/test/cli.js test business-matrix.spec.ts --workers 3` | 普通成员从零建立 7 个单元、3 个多单元主题并发布重开，覆盖 MySQL、StarRocks 与筛选数据集、双维度、比率、占比、同比、汇总后筛选及元与万元混用。逐格比对独立 SQL 的期望值、顺序与最高最低说法；会调用配置的模型并留下测试单元 |

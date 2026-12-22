@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
 import { addRuleDraft, editRuleDraft, openRuleDraft, ruleDraftTexts } from './ruleDrafts'
 
+// 每个用例都等待真实编排完成，会调用配置的模型。
+test.setTimeout(700_000)
+
 /** 发布以最近一次效果预览为准：有规则的单元先编排一次，等待生成完成。 */
 async function runPreview(page: Page) {
   await page.getByRole('button', { name: /^(开始|重新)编排$/ }).click()
@@ -64,9 +67,9 @@ test('按效果预览发布含规则的分析单元，弹窗取消只校验且�
   for (const closeWithEscape of [false, true]) {
     await publish.click()
     await expect(note).toHaveValue('')
-    // 还没有效果预览时说明原因，不能发布。
-    await expect(dialog.getByRole('region', { name: '效果预览' })).toContainText('开始编排')
-    await expect(confirm).toBeDisabled()
+    // 单元与链路独立编号：还没有效果预览时可以发布单元，但须说明不会产生新的链路版本。
+    await expect(dialog.getByText(/不会产生新的链路版本：还没有可用的效果预览/)).toBeVisible()
+    await expect(confirm).toBeEnabled()
     await note.fill('将被取消的说明')
     if (closeWithEscape) await page.keyboard.press('Escape')
     else await dialog.getByRole('button', { name: '返回编辑', exact: true }).click()
@@ -80,7 +83,7 @@ test('按效果预览发布含规则的分析单元，弹窗取消只校验且�
   await note.fill('库存规则首次发布')
   await confirm.click({ clickCount: 2 })
   await expect(dialog).toBeHidden()
-  await expect(page.getByText('已发布 v2。', { exact: true })).toBeVisible()
+  await expect(page.getByText(/^已发布 v2。/)).toBeVisible()
   expect(attempts).toHaveLength(1)
   expect(attempts[0].body.changeNote).toBe('库存规则首次发布')
   const version = await admin('GET', rules + '/versions/2')
@@ -140,7 +143,7 @@ test('旧权重按执行顺序显示，移动、复制和添加后的顺序用�
   const dialog = page.getByRole('dialog', { name: '发布分析单元', exact: true })
   await expect(dialog.getByRole('textbox', { name: '变更说明', exact: true })).toHaveValue('')
   await dialog.getByRole('button', { name: '确认发布', exact: true }).click()
-  await expect(page.getByText('已发布 v3。', { exact: true })).toBeVisible()
+  await expect(page.getByText(/^已发布 v3。/)).toBeVisible()
   const version = await admin('GET', rules + '/versions/3')
   expect(version.changeNote).toBe('')
   const release = version.config
@@ -180,7 +183,7 @@ test('确认前草稿被更新时不会发布旧版本，加载最新草稿后�
   await publish.click()
   await dialog.getByRole('textbox', { name: '变更说明', exact: true }).fill('已核对最新阈值')
   await confirm.click()
-  await expect(page.getByText('已发布 v2。', { exact: true })).toBeVisible()
+  await expect(page.getByText(/^已发布 v2。/)).toBeVisible()
   const version = await admin('GET', rules + '/versions/2')
   expect(version.changeNote).toBe('已核对最新阈值')
   expect(version.config.agentLogicRules[0].instruction).toBe('当 amount 小于 9 时，标记为 关注')

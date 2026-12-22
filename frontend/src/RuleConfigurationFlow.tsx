@@ -751,6 +751,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           {previewOpen ? '收起预览' : '查看历史预览'}<ChevronDown size={16} aria-hidden="true" />
         </Button>}
   </>
+  // 有历史预览或正在编排时始终保留结果区：期间润色或修改草稿不能中断进行中的编排。
+  const keepResults = !!previewHistory || previewRunning
   const previewBody = <>
         {(canPreview && previewDeclarations.length > 0) && <div className="preview-parameters" role="group" aria-label="预览参数">
           <ParameterInputs declarations={previewDeclarations} values={previewParamValues} setValues={setPreviewParamValues} />
@@ -771,11 +773,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {/* 结论区始终挂载，切换内容不会中断正在生成的预览。 */}
         <div id={previewId} hidden={!previewOpen || previewView !== 'conclusion'}>
           {(previewOpen || previewHistory || previewRun) && <>
-            {!datasets.length && !previewHistory ? <Empty>当前分析单元还没有数据集。</Empty>
-              : missingScope && !previewHistory ? <Empty>请先修正规则草稿引用的数据集。</Empty>
-              : !previewInput && !previewHistory && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
-              : !previewInput && !previewHistory && polishing ? <Loading label="正在润色规则，完成后可编排" />
-              : !previewInput && !previewHistory ? <Empty>{!active.length && !designText ? '添加规则，或在设计思路中写明需要的指标后可预览结论。'
+            {!datasets.length && !keepResults ? <Empty>当前分析单元还没有数据集。</Empty>
+              : missingScope && !keepResults ? <Empty>请先修正规则草稿引用的数据集。</Empty>
+              : !previewInput && !keepResults && settled?.status === 'error' ? <PreviewProcessingNotice error={settled.error} fallback="当前无法预览规则。" />
+              : !previewInput && !keepResults && polishing ? <Loading label="正在润色规则，完成后可编排" />
+              : !previewInput && !keepResults ? <Empty>{!active.length && !designText ? '添加规则，或在设计思路中写明需要的指标后可预览结论。'
                 : !complete ? '请先补全已启用的规则草稿。'
                 : needsPolish ? '请先点击「生成润色」，整理设计思路要求的指标。'
                 : draftsEdited || stalePolish || draftRevision === 0 ? draftRevision === 0 ? '创建分析单元后可预览结论。' : '草稿正在自动保存，保存后可预览结论。'
@@ -786,6 +788,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 runRequest={previewRun}
                 onRunningChange={running => { setPreviewRunning(running); if (running) setPreviewOpen(true) }}
                 onComplete={(data, generatedAt) => setPreviewHistory({ data, generatedAt, meta: { draftRevision: data.draftRevision ?? draftRevision } })}
+                onSettled={id => setPreviewRun(current => current?.id === id ? undefined : current)}
                 datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,
                   status: !dataset.tableId ? 'unconfigured' : 'ready',

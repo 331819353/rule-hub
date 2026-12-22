@@ -80,7 +80,7 @@ test('多数据集按字段关联自动判断参数是否适用', async ({ page,
   await expect(dialog.getByText('配置校验通过。', { exact: true })).toBeVisible()
   await dialog.getByRole('textbox', { name: '变更说明' }).fill('全无关联')
   await dialog.getByRole('button', { name: '确认发布' }).click()
-  await expect(page.getByText('已发布 v2。', { exact: true })).toBeVisible()
+  await expect(page.getByText(/^已发布 v2。/)).toBeVisible()
   const version = async (id: number) => (await (await page.request.get(admin + '/scenes/' + code + '/versions/' + id)).json()).data.config
   expect((await version(1)).unifiedParameterBindings[0]).toMatchObject({
     excludedDatasetIds: ['b'], bindings: [{ datasetId: 'a', fieldId: fixture.fields.label }],

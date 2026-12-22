@@ -16,8 +16,8 @@ test('刷新数据源列表时保持桌面和手机的阅读位置', async ({ pa
   const refresh = page.getByRole('button', {name:'刷新列表'})
   const search = page.getByRole('searchbox', {name:'筛选数据集'})
   await search.fill('mock_data')
-  // 只展开已登记的字段，避免为验收发起登记请求。
-  await table.getByRole('button', {name:/^查看字段（/}).first().click()
+  // 只展开已读到字段的一行，刷新后应保持展开。
+  await table.locator('tr', {hasText:/\d+ 个字段/}).first().getByRole('button', {name:/^展开 .+ 字段详情$/}).click()
   const rows = await table.locator('tbody tr').count()
   const request = '**/sources/rulehub_v3_mysql/datasets*'
   for (const [width,height] of [[1366,768],[390,844]]) {
@@ -32,7 +32,7 @@ test('刷新数据源列表时保持桌面和手机的阅读位置', async ({ pa
       expect(Math.abs(await page.evaluate(()=>window.scrollY) - before)).toBeLessThanOrEqual(1)
       await expect(search).toHaveValue('mock_data')
       await expect(table.locator('tbody tr')).toHaveCount(rows)
-      await expect(table.getByRole('button', {name:'收起字段'})).toBeVisible()
+      await expect(table.getByRole('button', {name:/^收起 .+ 字段详情$/})).toBeVisible()
       await expect(refresh).toBeFocused()
     }
     let resume!: () => void

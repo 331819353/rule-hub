@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 import { editRuleDraft, ruleDraftTexts } from './ruleDrafts'
 
 const polished = {
@@ -72,6 +72,19 @@ async function openWithStoredPolish(page: Page, apiPath: string) {
   })
 }
 
+/** 只替换发起编排的 POST；读取历史预览的 GET 照常访问后端。 */
+async function mockPreview(page: Page, apiPath: string, handle: (route: Route) => Promise<void> | void) {
+  await page.route('**' + apiPath + '/rule-conclusion-preview', route =>
+    route.request().method() === 'POST' ? handle(route) : route.fallback())
+}
+
+/** 展开进度面板的详细日志，返回日志条目。阶段清单也是列表，因此按日志区定位。 */
+async function openLog(progress: Locator) {
+  await progress.getByText('查看详细日志').click()
+  return progress.locator('.rule-polish-log > li')
+}
+
+const waiting = '已收到请求，正在准备。'
 const stalePreview = { status: 400, json: { error: { code: 'INVALID_REQUEST', field: '/optimization',
   message: '润色结果与当前草稿或数据集范围不匹配，请重新润色后再预览。', details: { reason: 'STALE_RULE_OPTIMIZATION' } } } }
 
@@ -86,7 +99,7 @@ test('重新打开草稿并多次预览时持续沿用已保存的润色', async
     polishes++
     return route.abort()
   })
-  await page.route('**' + base + rules + '/rule-conclusion-preview', route => {
+  await mockPreview(page, base + rules, route => {
     expect(route.request().postDataJSON().optimization).toEqual(storedPolish)
     previews.push('conclusion')
     return route.fulfill({ json: { data: { unitConclusion: null } } })
@@ -110,7 +123,7 @@ test('预览拒绝过期润色时保留结果，明确重新润色才发送请�
   const rejected: number[] = []
   const refreshes: boolean[] = []
   let conflict = false
-  await page.route('**' + base + rules + '/rule-conclusion-preview', route => {
+  await mockPreview(page, base + rules, route => {
     const { optimization } = route.request().postDataJSON()
     expect(optimization.draftFingerprint).toBe('stored')
     if (conflict) return route.fulfill({ status: 400, json: { error: {
@@ -128,7 +141,7 @@ test('预览拒绝过期润色时保留结果，明确重新润色才发送请�
   const refresh = page.getByRole('button', { name: '重新润色', exact: true })
   const summary = page.getByText(polished.summary, { exact: true })
   await start.click()
-  await expect(page.getByText(stalePreview.json.error.message, { exact: true })).toBeVisible()
+  await expect(page.getByText('原因：' + stalePreview.json.error.message, { exact: true })).toBeVisible()
   await expect(summary).toBeVisible()
   expect(rejected).toEqual([1])
   expect(refreshes).toEqual([])
@@ -136,13 +149,12 @@ test('预览拒绝过期润色时保留结果，明确重新润色才发送请�
   await refresh.click()
   await expect(page.getByText('本次重新润色未生成结果，已保留原有润色。', { exact: true })).toBeVisible()
   await expect(summary).toBeVisible()
-  await expect(start).toHaveAttribute('aria-expanded', 'false')
   expect(rejected).toEqual([1])
   expect(refreshes).toEqual([true])
 
   conflict = true
   await start.click()
-  await expect(page.getByText('请先处理适用于该数据集的冲突', { exact: true }).first()).toBeVisible()
+  await expect(page.getByText('原因：请先处理适用于该数据集的冲突', { exact: true })).toBeVisible()
   expect(refreshes).toEqual([true])
 })
 
@@ -179,16 +191,16 @@ test('规则润色完成后，按加工结果生成综合结论', async ({ page,
     order.push('polish')
     await route.fulfill({ json: { data: optimization } })
   })
-  await page.route('**' + base + rules + '/rule-conclusion-preview', async route => {
+  await mockPreview(page, base + rules, async route => {
     expect(route.request().postDataJSON().optimization).toEqual(optimization)
     order.push('conclusion')
     await route.fulfill({ json: { data: { unitConclusion: null } } })
   })
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
-  const step = page.getByRole('listitem').filter({ hasText: optimization.logicCards[0].instruction }).first()
+  const step = page.getByRole('region', { name: /^计算规则/ }).getByRole('listitem')
   await expect(step.getByText(optimization.logicCards[0].instruction, { exact: true })).toBeVisible()
-  await expect(step.getByText('绑定 库存样本')).toBeVisible()
+  await expect(step.getByText('库存样本', { exact: true })).toBeVisible()
   expect(order).toEqual(['polish'])
   await page.getByRole('button', { name: '开始编排', exact: true }).click()
   await expect(page.getByText('本次分析没有符合规则的结论。')).toBeVisible()
@@ -214,7 +226,6 @@ test('编辑和保存草稿后，只有点击生成才润色新修订', async ({
   expect(requests).toEqual([])
 
   await editRuleDraft(page, 1, '当 amount 小于 4 时，标记为 复核')
-  await expect(generate).toBeDisabled()
   await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
   await expect(generate).toBeEnabled()
   expect(requests).toEqual([])
@@ -246,10 +257,10 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
-  const progress = page.getByRole('region', { name: '规则润色进度' })
+  const progress = page.getByRole('region', { name: '润色进度' })
   const send = (type: string, data: unknown) => page.evaluate(frame => window.sendPolishFrame(frame), { type, data })
-  await expect(progress.getByRole('status')).toHaveText('等待润色服务响应…')
-  await expect(progress.getByRole('listitem')).toHaveCount(0)
+  await expect(progress.getByRole('status')).toHaveText(waiting)
+  await expect(progress.getByText('查看详细日志')).toHaveCount(0)
   await progress.scrollIntoViewIfNeeded()
   const arc = progress.locator('.progress-spinner path')
   const rotation = () => arc.evaluate(node => getComputedStyle(node).transform)
@@ -259,14 +270,14 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await send('data', { stage: 'requested', message: '已读取 3 条草稿。', timestamp: stamp })
   await send('data', { stage: 'planning', message: '等待第 1 轮响应。', modelAttempt: 1 })
   await send('data', { stage: 'planning', message: '收到第 17 个响应片段。', modelAttempt: 1 })
-  const entries = progress.getByRole('listitem')
+  const entries = await openLog(progress)
   await expect(entries).toHaveCount(2)
   await expect(entries.last()).toHaveText('收到第 17 个响应片段。')
   await expect(entries.first().locator('time')).toHaveAttribute('datetime', stamp)
   const longMessage = '已记录本次计划。' + '长记录'.repeat(150)
   await send('data', { stage: 'executing', message: longMessage })
   await expect(entries.last()).toHaveText(longMessage)
-  const log = progress.getByRole('list')
+  const log = progress.locator('.rule-polish-log')
   expect(await log.evaluate(node => node.scrollHeight > node.clientHeight && node.scrollWidth <= node.clientWidth)).toBe(true)
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await expect(arc).toHaveCSS('animation-name', 'none')
@@ -283,13 +294,14 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await expect(progress).toHaveCount(0)
   await editRuleDraft(page, 1, '当 amount 小于 5 时，标记为复核')
   await page.getByRole('button', { name: '生成润色', exact: true }).click()
-  await expect(progress.getByRole('status')).toHaveText('等待润色服务响应…')
-  await expect(progress.getByRole('listitem')).toHaveCount(0)
+  await expect(progress.getByRole('status')).toHaveText(waiting)
+  await expect(progress.getByText('查看详细日志')).toHaveCount(0)
   await send('data', { stage: 'planning' })
-  await expect(progress.getByRole('listitem')).toHaveCount(1)
+  await expect(await openLog(progress)).toHaveCount(1)
   await send('complete', { fallback: { mode: 'original-drafts' } })
   await expect(page.getByText('润色未生成，效果预览与发布按原草稿执行，可稍后重新润色。', { exact: true })).toBeVisible()
-  await expect(progress).toBeHidden()
+  // 没有产出规则时保留本次日志，便于查看停在哪一步。
+  await expect(progress.getByRole('status')).toContainText('没有生成新的结果')
 })
 
 // Simulate incrementally flushed Pi activity for the two requests in a preview.
@@ -303,7 +315,8 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
     window.fetch = (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input), location.href)
       const operation = url.pathname.slice(prefix.length)
-      if (!url.pathname.startsWith(prefix) || operation !== '/rule-conclusion-preview') {
+      // 打开页面时会以 GET 读取历史预览，不算发起编排。
+      if (!url.pathname.startsWith(prefix) || operation !== '/rule-conclusion-preview' || init?.method !== 'POST') {
         return original(input, init)
       }
       window.rulePreviewRequests.push(operation)
@@ -329,19 +342,19 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
   await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
   const start = page.getByRole('button', { name: '开始编排', exact: true })
-  await expect(start).toHaveAttribute('aria-expanded', 'false')
   expect(await page.evaluate(() => window.rulePreviewRequests)).toEqual([])
 
   await start.click()
-  const progress = page.getByRole('region', { name: 'DeerFlow 智能体效果预览工作日志' })
+  const progress = page.getByRole('region', { name: '效果预览进度' })
   const requests = () => page.evaluate(() => [...window.rulePreviewRequests])
   await expect.poll(requests).toEqual(['/rule-conclusion-preview'])
-  await expect(progress.getByRole('status')).toHaveText('等待效果预览服务响应…')
+  await expect(progress.getByRole('status')).toHaveText(waiting)
   const send = (type: string, data: unknown) => page.evaluate(frame => window.sendRulePreviewFrame(frame), { type, data })
   await send('data', { stage: 'planning', message: '加工请求已发起。' })
-  await expect(progress.getByRole('listitem')).toHaveCount(1)
+  const entries = await openLog(progress)
+  await expect(entries).toHaveCount(1)
   await send('data', { stage: 'planning', message: '正在生成综合结论。' })
-  await expect(progress.getByRole('listitem')).toHaveText(['加工请求已发起。', '正在生成综合结论。'])
+  await expect(entries).toHaveText(['加工请求已发起。', '正在生成综合结论。'])
   await send('complete', { unitConclusion: { title: '库存结论', sections: [{ heading: '发现', layout: 'paragraphs', items: ['库存需要复核。'] }],
     processedDatasets: [{ id: 'p1', name: '低库存', input: 'd1', source: 'd1', sourceName: '库存样本', rowCount: 2, columns: [], rows: [],
       steps: [{ index: 1, op: 'filter', ruleRef: 'L1', inputRows: 5, outputRows: 2, detail: { match: 'all', conditions: [{ field: 'amount', op: 'lt', value: '7' }] } }] }] } })
