@@ -1953,6 +1953,8 @@ type analysisTopicMCPHandler struct {
 	numberRejections int
 	// designRejections 是因章节与设计思路不符而退回的次数。
 	designRejections int
+	// coverageRejections 是因漏写单元或内容超出上限而退回的次数，见 topic_coverage.go。
+	coverageRejections int
 	// reviewing 为真时，提交后另有复核环节；pending 是留给修正智能体的数字、单位与趋势问题。
 	reviewing bool
 	pending   []conclusionIssue
@@ -2231,6 +2233,9 @@ func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage)
 	}
 	if reason := h.topicBadgeIssue(report); reason != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
+	}
+	if feedback := h.coverageFeedback(candidate.Sections, report, extra.Final); feedback != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
 	returned := *report
 	if h.data != nil {

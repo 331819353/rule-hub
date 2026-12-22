@@ -675,6 +675,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if err := s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 		return nil, 0, err
 	}
+	notices = append(notices, topicConclusion.coverageNotices()...)
 	generatedAt := started.UTC()
 	result := body{"preview": nil, "notices": notices, "generatedAt": generatedAt}
 	if len(unitOutcomes) > 0 {

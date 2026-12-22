@@ -317,7 +317,7 @@ func TestTopicUnitConclusionsSummarizeAndServeDetails(t *testing.T) {
 		t.Fatalf("unknown ids should be listed: %v", d["unknown"])
 	}
 	// Citations made from details still resolve.
-	submit := h.call(context.Background(), "submit_topic_conclusion", json.RawMessage(`{"title":"总览","sections":[{"heading":"综合","layout":"bullets","items":["营收 350 万元"]}],"references":["u2.e1"]}`))
+	submit := h.call(context.Background(), "submit_topic_conclusion", json.RawMessage(`{"title":"总览","sections":[{"heading":"综合","layout":"bullets","items":["营收 350 万元"]}],"references":["u2.e1"],"platformFinalSubmission":true}`))
 	if submit.IsError || len(h.acceptedReport().Evidence) != 1 {
 		t.Fatalf("submit with detail citation: %+v", submit.StructuredContent)
 	}

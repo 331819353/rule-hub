@@ -76,7 +76,7 @@ func TestDesignGateOnSubmission(t *testing.T) {
 	job := compiledWritingFixture()
 	job.design, job.optimization = design, nil
 	unit := newRuleConfigMCPHandler(job)
-	units := topicMaterialUnits()
+	units := topicMaterialUnits()[:1] // 只检验板块规则，单元覆盖另见 topic_coverage_test.go
 	topic := newAnalysisTopicMCPHandler(nil, "经营", design, units, nil)
 	topic.data, topic.owners = newTopicMaterials("经营", design, units)
 	for name, submit := range map[string]func() (mcpToolResult, *topicConclusionReport){

@@ -94,6 +94,10 @@ type topicConclusionReport struct {
 	// internal reports above it is part of every payload, so formal (SDK /
 	// published) consumers see the mark too; each case is also audited.
 	Unverified []string `json:"unverified,omitempty"`
+	// AppendedUnits 是综合时漏写、由平台附上结论的单元；OmittedUnits 是设计思路限定了输出内容而没有写入的单元。
+	// 仅供预览提示，不随对外接口返回，见 topic_coverage.go。
+	AppendedUnits []string `json:"appendedUnits,omitempty"`
+	OmittedUnits  []string `json:"omittedUnits,omitempty"`
 }
 
 type topicConclusionBlock struct {

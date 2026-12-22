@@ -98,7 +98,7 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 
 **章节与设计思路一致**（`internal/platform/design_gate.go`）：`designRuleOf` 把设计思路解析为三类约束——声明了展示标题（`Titles`，须完全一致并保持顺序）、写明板块数（`Count`）、写明内容或格式但没有标题（`Cited`，每个章节用 `designBasis` 逐字摘录各自对应的设计原文，不能重叠）。`submit_unit_conclusion`（分组阶段除外）与 `submit_topic_conclusion` 共用 `applyDesignRule`：不符时退回，至多 2 次；之后限定了标题的由平台删去多余章节并按声明顺序排列，其余照常交付并记录日志。`designBasis` 核对后清空，不随结论交付。`heading` 可以留空，板块照常交付且不显示标题；设计思路没有声明标题时，「对象行列表」「逐行输出」这类只说明版式的标题（`isLayoutHeading`）同样退回，次数用完后清空。「分析维度」「分析重点」下的列表只说明分析要点，不作为限制，除非另外写明「只要」等字样。
 
-**主题深度分析**（`internal/platform/topic_materials.go`）：新发布的主题统一使用 `topic-plan/v2`。`compiledUnit` 为每个单元同时给出结论与 `material`（重放算子链得到的全部结果集；旧计算包为指标表与明细，明细至多 1000 行；没有规则的单元为授权数据）。`composeDeep` 先按单元设计思路撰写单元结论，再以 `analysis-topic` 技能综合。`newTopicMaterials` 把各单元的数据集合统一编号为 `d1…`，`get_topic_context` 返回 `datasets` 清单，并额外开放只读的 `query_dataset` 与 `compute`。提交时用数字台账核对，来源为单元结论、数据集合的行数与合计、查询和计算结果；退回 2 次仍未通过，或综合失败时，交付各单元结论并附说明。已发布的 `topic-plan/v1` 仍按原四种方式执行。没有生成方式、所引用单元也没有计算包的历史草稿沿用原来的综合流程，只提供单元结论。
+**主题深度分析**（`internal/platform/topic_materials.go`）：新发布的主题统一使用 `topic-plan/v2`。`compiledUnit` 为每个单元同时给出结论与 `material`（重放算子链得到的全部结果集；旧计算包为指标表与明细，明细至多 1000 行；没有规则的单元为授权数据）。`composeDeep` 先按单元设计思路撰写单元结论，再以 `analysis-topic` 技能综合。`newTopicMaterials` 把各单元的数据集合统一编号为 `d1…`，`get_topic_context` 返回 `datasets` 清单，并额外开放只读的 `query_dataset` 与 `compute`。提交时用数字台账核对，来源为单元结论、数据集合的行数与合计、查询和计算结果；退回 2 次仍未通过，或综合失败时，交付各单元结论并附说明。综合还须写到每个有结论的单元（`topic_coverage.go`）：按单元名称、专属指标名称或专属数字判断，漏写或超出篇幅上限时退回 1 次；仍缺少时在末尾附上该单元已核对的结论。设计思路限定了板块或内容时不附加，预览以 `notices` 提示没有写入的单元。已发布的 `topic-plan/v1` 仍按原四种方式执行。没有生成方式、所引用单元也没有计算包的历史草稿沿用原来的综合流程，只提供单元结论。
 
 ### 4. 大型单元与主题：上下文分层、分组子任务与上下文预算
 

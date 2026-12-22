@@ -21,7 +21,7 @@ func TestLayoutHeading(t *testing.T) {
 // TestBlankSectionHeading 确认单元与主题都接受没有标题的板块，正文不丢失，对外 HTML 不出现空标题。
 func TestBlankSectionHeading(t *testing.T) {
 	design := "每个对象固定输出为一行。"
-	units := topicMaterialUnits()
+	units := topicMaterialUnits()[:1] // 只检验板块标题，单元覆盖另见 topic_coverage_test.go
 	for name, submit := range map[string]func(json.RawMessage) (mcpToolResult, *topicConclusionReport){
 		"unit": func() func(json.RawMessage) (mcpToolResult, *topicConclusionReport) {
 			job := compiledWritingFixture()

@@ -264,6 +264,10 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	if handler.reviewing {
 		report = handler.review(ctx, meta, report)
 	}
+	// 复核可能删去句子，因此在最后核对单元是否都已写到。
+	if report != nil {
+		report.restoreOmittedUnits(ctx, topicDesign, units)
+	}
 	return report, nil
 }
 
@@ -361,7 +365,7 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 	report := &topicConclusionReport{Method: "unit-conclusions", Title: title}
 	texts := map[string]string{"/title": title}
 	for _, block := range c.Sections {
-		if len(report.Sections) >= 10 {
+		if len(report.Sections) >= topicMaxSections {
 			break
 		}
 		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)
@@ -378,7 +382,7 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 			}
 			var rows [][]string
 			for _, row := range block.Rows {
-				if len(rows) >= 60 {
+				if len(rows) >= topicMaxRows {
 					break
 				}
 				fitted := make([]string, len(columns))
@@ -409,7 +413,7 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 				}
 			}
 		case "paragraphs", "bullets":
-			items := nonBlankStyled(block.Items, 24)
+			items := nonBlankStyled(block.Items, topicMaxItems)
 			if len(items) == 0 {
 				continue
 			}
