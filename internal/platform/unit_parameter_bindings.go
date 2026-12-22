@@ -596,6 +596,41 @@ func datasetAPIDefaults(dataset engine.Dataset) map[string]bool {
 	return own
 }
 
+// siblingParameters 汇总单元内各数据集声明的参数编码，供读取单个数据集时识别「属于其他数据集」的参数。
+// 来源包括接口可控参数、接口入参过滤、数据集自带的旧参数，以及已发布加工与共享筛选引用的参数；
+// 统一参数的字段绑定由 prepareUnitPreview 自行处理。
+// tableID 是当前数据集的结果表：它自身的共享筛选引用的参数会影响取数范围，不列入结果，避免取值被悄悄忽略。
+func (s *Server) siblingParameters(rq *request, cfg engine.Config, tableID string) map[string]bool {
+	names := map[string]bool{}
+	addAsset := func(id string) {
+		if asset, ok := rq.tenant.ParameterAssets[id]; ok {
+			names[asset.Code] = true
+		}
+	}
+	for _, dataset := range sceneDatasets(cfg) {
+		for _, id := range dataset.APIParameterIDs() {
+			addAsset(id)
+		}
+		for _, id := range rq.tenant.assetParameters(dataset.TableID) {
+			addAsset(id)
+		}
+		if part, ok := cfg.ForDataset(dataset.DatasetID); ok {
+			for _, p := range part.Parameters() {
+				names[p.Name] = true
+			}
+		}
+	}
+	for _, use := range rq.tenant.sceneChainUses(cfg, nil) {
+		names[use.Param.Name] = true
+	}
+	for id, filtered := range rq.tenant.assetParamDependencies(tableID) {
+		if filtered {
+			delete(names, rq.tenant.ParameterAssets[id].Code)
+		}
+	}
+	return names
+}
+
 // prepareUnitPreview builds field predicates and API inputs from the same
 // catalog defaults for the unit editor and the rule effect sampler.
 func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, datasetID string, input map[string]any) (engine.Config, map[string]any, map[string]any, error) {
@@ -687,6 +722,13 @@ func (s *Server) prepareUnitPreview(rq *request, cfg, selected engine.Config, da
 	// 已发布加工的形参归加工链消费。避免把这些参数交给单元的物理字段或遗漏必填值。
 	flowValues := rq.tenant.flowParams(selected.DataScope.TableID, nil, input)
 	for name := range flowValues {
+		if legacyIndex(name) < 0 {
+			delete(legacy, name)
+		}
+	}
+	// 只由其他数据集声明的参数对当前数据集不适用，须在校验前去掉，否则会被当作未知参数而中断读取。
+	// 单元内没有任何数据集声明的名称继续保留，由查询校验报错，便于发现写错的参数名。
+	for name := range s.siblingParameters(rq, cfg, selected.DataScope.TableID) {
 		if legacyIndex(name) < 0 {
 			delete(legacy, name)
 		}

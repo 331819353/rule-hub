@@ -69,13 +69,19 @@ func (s *Server) collectEffectSample(rq *request, cfg engine.Config, datasetID s
 	return sample, datasetProblem(err, cfg, datasetID)
 }
 
+// datasetProblem 在读取失败的说明前写明数据集名称，便于在多数据集单元中定位。
+// 引擎返回的参数与配置错误先转换为平台错误；权限、取消与内部错误保持原样，不附带名称。
 func datasetProblem(err error, cfg engine.Config, datasetID string) error {
 	var p *problem
-	if err == nil || !errors.As(err, &p) {
+	var execution *engine.Error
+	if err == nil || !errors.As(err, &p) && !errors.As(err, &execution) {
 		return err
 	}
+	if p == nil {
+		p = asProblem(execution)
+	}
 	switch p.Status {
-	case 409, 422, 502, 503, 504:
+	case 400, 409, 422, 502, 503, 504:
 	default:
 		return err
 	}

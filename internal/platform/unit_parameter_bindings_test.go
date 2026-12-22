@@ -659,3 +659,89 @@ func TestDatabaseFieldBindingDatasetDefaultsValidationAndPriority(t *testing.T) 
 		t.Fatalf("expected invalid dataset default error at /default, got %v", err)
 	}
 }
+
+// TestDatasetParametersDoNotReachSiblingDatasets 核对只在一个数据集声明的参数不会传给其他数据集，
+// 而单元内无人声明的参数仍然报错，并写明是哪个数据集。
+func TestDatasetParametersDoNotReachSiblingDatasets(t *testing.T) {
+	field := engine.Field{ID: "f", Type: "string"}
+	s := &Server{tables: map[string]engine.Table{
+		"t1": {ID: "t1", SourceID: "s", Fields: []engine.Field{field}},
+		"t2": {ID: "t2", SourceID: "s", Fields: []engine.Field{field}},
+	}}
+	access := grant{Usable: []string{"f"}, Readable: []string{"f"}}
+	rq := &request{account: session{user: "u"}, tenant: &tenantState{
+		ParameterAssets: map[string]parameterAsset{"p_bu": {ID: "p_bu", Code: "bu", Name: "BU", Type: "string"}},
+		MemberGrants:    map[string]map[string]grant{"u": {"t1": access, "t2": access}},
+	}}
+	input := map[string]any{"bu": "BU1", "typo": "x"}
+	for name, set := range map[string]func(*engine.Config){
+		"字段绑定": func(c *engine.Config) {
+			c.UnifiedParameterBindings = []engine.UnifiedParameterBinding{{ParameterID: "p_bu", Bindings: []engine.UnifiedParameterFieldBinding{
+				{DatasetID: "one", FieldID: "f", Operator: "eq", Transform: "identity"}}}}
+		},
+		"接口可控参数": func(c *engine.Config) {
+			c.Datasets[0].APIInputParams = []engine.DatasetAPIInputParam{{Input: "/bu", ParameterIDs: []string{"p_bu"}}}
+		},
+		"接口入参过滤": func(c *engine.Config) {
+			c.Datasets[0].APIInputFilters = []engine.DatasetAPIInputFilter{{Input: "/bu", Values: []engine.DatasetAPIInputValue{{ParameterID: "p_bu"}}}}
+		},
+		"数据集旧参数": func(c *engine.Config) {
+			c.DataScope.TableID = "t1"
+			c.ParameterBindings = []engine.ParameterBinding{{Parameter: engine.Parameter{Name: "bu", Type: "string"}, FieldID: "f", Operator: "eq"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := engine.Config{Datasets: []engine.Dataset{
+				{DatasetID: "one", Name: "数据集一", TableID: "t1", SourceID: "s"},
+				{DatasetID: "two", Name: "数据集二", TableID: "t2", SourceID: "s"},
+			}}
+			set(&cfg)
+			first, _ := cfg.ForDataset("one")
+			own, legacy, _, err := s.prepareUnitPreview(rq, cfg, first, "one", input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if own.APIParameterValues["bu"] != "BU1" && legacy["bu"] != "BU1" && len(own.SearchConditions) == 0 {
+				t.Fatalf("声明参数的数据集没有收到取值：%v %v", own.APIParameterValues, legacy)
+			}
+			second, _ := cfg.ForDataset("two")
+			other, legacy, _, err := s.prepareUnitPreview(rq, cfg, second, "two", input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, leaked := legacy["bu"]; leaked || other.APIParameterValues["bu"] != nil || len(other.SearchConditions) != 0 {
+				t.Fatalf("未关联的数据集收到了参数：%v %v", legacy, other.APIParameterValues)
+			}
+			_, err = engine.NormalizeParams(other.Parameters(), nil, legacy)
+			if p := asProblem(datasetProblem(err, cfg, "two")); p.Status != 400 || p.Field != "params.typo" || p.Message != "数据集「数据集二」：未知参数 typo" {
+				t.Fatalf("写错的参数名应报错并写明数据集：%+v", p)
+			}
+			delete(legacy, "typo")
+			if _, err := engine.NormalizeParams(other.Parameters(), nil, legacy); err != nil {
+				t.Fatal(err)
+			}
+			if input["bu"] != "BU1" {
+				t.Fatal("不能修改调用方的参数")
+			}
+		})
+	}
+}
+
+// TestOwnAssetFilterParameterIsNotDropped 核对当前数据集的共享筛选自己引用的参数不会当作其他数据集的参数忽略。
+func TestOwnAssetFilterParameterIsNotDropped(t *testing.T) {
+	filter := &engine.Condition{FieldID: "f", Operator: "eq", Parameter: "p_bu", ValueSource: "shared"}
+	asset := &businessAsset{}
+	asset.Kind, asset.Filter = "filtered", filter
+	rq := &request{tenant: &tenantState{
+		ParameterAssets: map[string]parameterAsset{"p_bu": {ID: "p_bu", Code: "bu", Type: "string"}},
+		Datasets:        map[string]*businessAsset{"t2": asset},
+	}}
+	cfg := engine.Config{Datasets: []engine.Dataset{
+		{DatasetID: "one", TableID: "t1", APIInputParams: []engine.DatasetAPIInputParam{{Input: "/bu", ParameterIDs: []string{"p_bu"}}}},
+		{DatasetID: "two", TableID: "t2"},
+	}}
+	s := &Server{}
+	if s.siblingParameters(rq, cfg, "t2")["bu"] || !s.siblingParameters(rq, cfg, "t1")["bu"] {
+		t.Fatal("只有不使用该参数的数据集可以忽略它")
+	}
+}
