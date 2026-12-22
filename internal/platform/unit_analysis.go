@@ -33,9 +33,11 @@ type unitAnalysisJob struct {
 	// replayed 保留本次重放的步骤来源和行引用，不传给模型或对外接口。
 	replayed      []*processedDataset
 	title, design string
-	logic, style  []engine.AgentRule
-	optimization  *engine.RuleOptimization
-	inputs        []conclusionDatasetInput
+	// requestID 是发起编排的请求编号。工具调用经由另一条连接到达，日志须靠它与请求对应。
+	requestID    string
+	logic, style []engine.AgentRule
+	optimization *engine.RuleOptimization
+	inputs       []conclusionDatasetInput
 	// ids maps a dataset's rule scope to the id the agent sees (d1, d2, ...).
 	ids map[string]string
 	// missing names datasets left out of this unit, with the reason.
@@ -187,6 +189,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
 	}
+	job.requestID, _ = ctx.Value(piRequestIDKey{}).(string)
 	handler := newRuleConfigMCPHandler(job)
 	handler.numberMode = s.numberCheckMode()
 	// 已发布结论的数字必须逐个对得上算子链结果，不随全局开关放宽。
@@ -205,7 +208,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	// runStage executes one agent session against a stage handler with its
 	// own scoped token. label names the stage in activity messages; notes go
 	// to the agent with the task.
-	runStage := func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
+	var runStage unitStageRunner = func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
 		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, mcpDefaultTokenTTL)
 		defer cleanup()
 		// The first attempt's budget bounds the stage; the recompute gate keeps
@@ -277,6 +280,10 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		return report, nil
 	}
 
+	if gaps := handler.unreachableCalculations(); len(gaps) > 0 {
+		return nil, issue(422, "CALCULATION_INCOMPLETE", unreachableMessage(gaps, job.missing), "/datasets")
+	}
+
 	// Units whose logic rules are too many for one session run as group
 	// stages plus a merge stage (see unit_context_paging.go).
 	// 独立重算与编排同时进行，等待时间基本不增加。
@@ -289,8 +296,14 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		report, err = runStage(ctx, handler, "", job.missing)
 	}
 	if err == nil && report != nil && job.orchestrating {
+		report, err = repairCalculations(ctx, job, handler, report, runStage)
+	}
+	if err == nil && report != nil && job.orchestrating {
 		// 没有实现核心计算时，不再复核替代分析的文字，也不把它写入预览、缓存或链路版本。
 		if reason := unsupportedCalculation(job.optimization, report); reason != "" {
+			if report.Verification != nil {
+				handler.logGate(ctx, "discarded_incomplete", report.Verification.Failures)
+			}
 			err = issue(422, "CALCULATION_INCOMPLETE", reason, "/datasets")
 			report = nil
 		} else {

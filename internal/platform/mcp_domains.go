@@ -79,6 +79,9 @@ type ruleConfigShared struct {
 	// gateLastFailures is the failure count of the last one held back.
 	gateRejections   int
 	gateLastFailures int
+	// calculationRejections 是因缺少计算而退回的次数；repairing 是补做会话须补齐的计算，平时为空。
+	calculationRejections int
+	repairing             []calculationGap
 	// recorded holds ledger entries from query_dataset and compute results.
 	recorded []ledgerEntry
 	// computed holds compute results by id (c1, c2…) for later references.
@@ -305,13 +308,13 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "verify_processing",
-			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条计算、过滤、展示规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由。",
+			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条计算、过滤、展示规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由；category 为 calculation 的规则与 basis=field 的指标必须算出结果，豁免无效。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
 					"waivers": body{
 						"type":        "array",
-						"description": "无需加工的规则（L1…、展示规则 S1… 或指标需求 M1…）及理由（例如该规则只约束结论表述，不涉及数据加工）",
+						"description": "无需加工的规则（L1…、展示规则 S1…）及理由（例如该规则只约束结论表述，不涉及数据加工）。计算规则（category=calculation）与指标需求 M1… 至少要在一个数据集上实现，只能对其余数据集填写 datasetId 说明",
 						"items": body{
 							"type": "object",
 							"properties": body{
@@ -588,7 +591,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	if h.job.orchestrating && h.job.design == "" && h.stage == unitStageSingle {
 		payload["deliveryNotice"] = "完成加工后先 verify_processing。如果返回 verifiedBrief 且已覆盖要求，直接按其 submit 调用 submit_unit_conclusion。比较、并列、合计和终表由平台按相同证据编排，不要重复编写。"
 	}
-	return mcpToolOK(h.fitUnitContext(h.stageContext(payload)))
+	return mcpToolOK(h.fitUnitContext(h.repairContext(h.stageContext(payload))))
 }
 
 // ruleOptimization returns the rules this run applies: the polish result
@@ -965,21 +968,25 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 		h.owners = map[string]int{}
 	}
 	h.owners[result.ID] = h.group
+	var lost []string
 	if replaced != nil {
-		replaced.SupersededBy = result.ID
+		lost = h.supersede(replaced, result)
 	}
 	h.mu.Unlock()
-	return h.processResponse(result, limit, composed, false)
+	return h.processResponse(result, limit, composed, false, lost...)
 }
 
-// processResponse 复用结果时仍按本次查询行数返回，并重新检查当前规则的不变量与警告。
-func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit int, composed []string, reused bool) mcpToolResult {
+// processResponse 复用结果时仍按本次查询行数返回，并重新检查当前规则的不变量与警告。lost 是取代旧结果后失去实现的规则。
+func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit int, composed []string, reused bool, lost ...string) mcpToolResult {
 	resp := processedDatasetResponse(result, limit)
 	if reused {
 		resp["reused"] = true
 		resp["notice"] = "这些步骤与 " + result.ID + " 完全相同，平台直接沿用该结果，没有新建结果集。若核验未通过，请按失败说明改变步骤，不要重复提交相同的加工。"
 	}
 
+	if len(lost) > 0 {
+		resp["lostRules"] = lostRulesNotice(result.Replaces, result.ID, lost)
+	}
 	if keys := keyContext(result.keys); keys != nil {
 		resp["uniqueKeys"] = keys
 	}
@@ -1218,6 +1225,7 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 		report.fail(issue.Code, issue.RuleRef, issue.Dataset, "", issue.Message)
 		report.Status = verificationFailed
 	}
+	h.reportCalculationGaps(&report)
 	return h.scopeVerification(report)
 }
 
@@ -1266,39 +1274,23 @@ func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpTool
 		}
 	}
 	h.recordContext(args.Context)
-	known := map[string][]string{}
-	for _, c := range h.chainCardRefs() {
-		known[c.ID] = c.Datasets
-	}
-	for _, w := range args.Waivers {
-		w.RuleRef, w.Reason = strings.TrimSpace(w.RuleRef), clipBytes(strings.TrimSpace(w.Reason), 600)
-		w.DatasetID = strings.TrimSpace(w.DatasetID)
-		datasets, ok := known[w.RuleRef]
-		if !ok {
-			return mcpToolError(body{"error": fmt.Sprintf("waiver for unknown rule %q", w.RuleRef)})
-		}
-		if w.DatasetID != "" && !slices.Contains(datasets, w.DatasetID) {
-			return mcpToolError(body{"error": fmt.Sprintf("waiver: %s does not apply to dataset %q", w.RuleRef, w.DatasetID)})
-		}
-		if w.Reason == "" {
-			return mcpToolError(body{"error": fmt.Sprintf("waiver for %s needs a reason", w.RuleRef)})
-		}
-		h.mu.Lock()
-		if h.waivers == nil {
-			h.waivers = map[string]processingWaiver{}
-		}
-		h.waivers[waiverKey(w.RuleRef, w.DatasetID)] = w
-		h.mu.Unlock()
+	notes, problem := h.recordWaivers(args.Waivers)
+	if problem != "" {
+		return mcpToolError(body{"error": problem})
 	}
 	report := h.runVerification()
 	if report.Status != verificationFailed {
 		h.verifyStalled(nil) // 已通过，重新计数
 	}
 	out := body{"status": report.Status, "failures": report.Failures, "warnings": report.Warnings, "rules": report.Rules}
+	if len(notes) > 0 {
+		out["waiverNotes"] = notes
+	}
 	switch report.Status {
 	case verificationFailed:
 		out["hint"] = "存在未通过项：请按失败说明修正加工（process_dataset 的 replaces 指明被替换的结果集），再次调用 verify_processing 直到通过后再提交结论。"
-		if h.verifyStalled(report.Failures) {
+		// 缺少计算的结论不能交付，继续重复时也不能建议直接提交。
+		if h.verifyStalled(report.Failures) && len(h.stageGaps(&report)) == 0 {
 			out["stalled"] = true
 			out["hint"] = "相同的未通过项已连续出现，继续重做不会有新的结果。请保留最符合规则原文的加工，撤下为通过核验而另建的结果，直接提交结论；平台会标注未通过的核对项，由规则作者确认口径。"
 		}
@@ -1778,6 +1770,9 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
 		}
 	}
+	if feedback := h.calculationGate(ctx, final); feedback != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
+	}
 	// 章节须与设计思路一致；分组阶段只提交发现，由汇总阶段撰写结论时核对。
 	if h.stage != unitStageGroup {
 		h.mu.Lock()
@@ -1819,12 +1814,14 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 		h.gateRejections++
 		h.gateLastFailures = len(verification.Failures)
 		h.mu.Unlock()
+		h.logGate(ctx, "rejected", verification.Failures)
 		feedback := verification.gateFeedback()
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
 	verification.GateRejections = h.gateRejections
 	h.mu.Unlock()
 	if verification.Status == verificationFailed {
+		h.logGate(ctx, "accepted_unverified", verification.Failures)
 		verification.Status = verificationUnverified
 	}
 	report.Method = "unit-analysis"

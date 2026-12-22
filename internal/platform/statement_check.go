@@ -1386,7 +1386,7 @@ func checkConclusionStatements(cards []logicCardRef, sc *statementScope, report 
 			// 未达标门店集中在华东」).
 			res = checkAbsent(res, t, names.withLeadIns(names.sentenceBounded(names.segments(units, t.key), t.key)), required[t.key])
 		} else {
-			res = checkPresent(res, t, sc, names.withLeadIns(names.segments(units, t.key)))
+			res = checkPresent(res, t, targets, sc, names.withLeadIns(names.segments(units, t.key)))
 		}
 		record(t.card, res)
 	}
@@ -1478,7 +1478,8 @@ func orText(a, b string) string {
 
 // checkPresent requires one segment of the object that has every keyword,
 // every figure (with sign and red where required) and no forbidden word.
-func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, segs []statementSegment) assertionResult {
+// peers 是全部表述断言，用于区分同一对象上并列的其他判定（见 statement_parallel.go）。
+func checkPresent(res assertionResult, t *statementTarget, peers []*statementTarget, sc *statementScope, segs []statementSegment) assertionResult {
 	if len(segs) == 0 {
 		res.Status, res.Detail = assertionFailed, "结论没有提到「"+t.name+"」"
 		return res
@@ -1540,11 +1541,7 @@ func checkPresent(res assertionResult, t *statementTarget, sc *statementScope, s
 				problems = append(problems, "缺少「"+k+"」")
 			}
 		}
-		for _, f := range t.a.Forbidden {
-			if strings.Contains(norm, normalizedText(f)) {
-				problems = append(problems, "不应出现「"+f+"」")
-			}
-		}
+		problems = append(problems, forbiddenProblems(t, peers, sc, norm, withLead)...)
 		numbers := extractStatementNumbers(string(text))
 		for _, e := range values {
 			found, signOK, redOK := false, false, false

@@ -348,33 +348,15 @@ func (r *verificationReport) warn(code, rule, dataset, assertion, message string
 // 展示格式、渲染及只约束文案的规则可以不经过链路。计算卡和需要入链的指标必须至少有一份实现，
 // 跨数据集的规则可以只在承载指标的数据集上计算。字段提示本身不作为阻断条件。
 func missingCalculation(opt *engine.RuleOptimization, report *verificationReport) string {
-	if opt == nil {
+	gaps := calculationGaps(opt, report)
+	if len(gaps) == 0 {
 		return ""
 	}
-	if report == nil {
-		report = &verificationReport{}
+	// 只有润色时已提示缺字段的规则才引导检查数据范围；其他情况是没有编排出结果，笼统归因于字段会误导作者。
+	if slices.ContainsFunc(gaps, func(g calculationGap) bool { return g.Noted }) {
+		return incompleteMessage(gapTitles(gaps))
 	}
-	implemented := map[string]bool{}
-	for _, rule := range report.Rules {
-		if len(rule.Implementations) > 0 {
-			implemented[rule.RuleRef] = true
-		}
-	}
-	var missing []string
-	for i, card := range opt.LogicCards {
-		if card.Category == engine.CardCalculation && !implemented["L"+strconv.Itoa(i+1)] {
-			missing = append(missing, "「"+card.Title+"」")
-		}
-	}
-	for i, metric := range opt.Metrics {
-		if metric.Chained() && !implemented[metricRef(i)] {
-			missing = append(missing, "「"+metric.Name+"」")
-		}
-	}
-	if len(missing) == 0 {
-		return ""
-	}
-	return incompleteMessage(strings.Join(missing, "、"))
+	return "未完成计算：" + gapTitles(gaps) + "。没有得到对应的加工结果，请重新编排；若再次出现，请在规则中写明判定条件与所用字段，重新润色后再编排。"
 }
 
 // ruleRefs 拆出一步标注的全部规则编号：组合算子一步可以实现多条规则，写作「L1、L2」。

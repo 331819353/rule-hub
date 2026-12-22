@@ -58,7 +58,7 @@ func (h *ruleConfigMCPHandler) requestKey(input conclusionDatasetInput, args mcp
 
 // previous 找到可直接交回的活动结果。replaces 指向另一份有效结果时，由已有的相同结果取代它：
 // 撤下多余的输出不需要把同样的步骤再算一遍，也不会因此多出一份重复结果。
-// 取代仍须通过归属检查；已有结果依赖对方，或对方仍被其他有效结果使用时，按普通路径执行。
+// 取代仍须通过归属检查；已有结果依赖对方、对方仍被其他有效结果使用，或取代后会丢失规则时，按普通路径执行并给出提醒。
 func (h *ruleConfigMCPHandler) previous(key, replaces string) *processedDataset {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -68,7 +68,7 @@ func (h *ruleConfigMCPHandler) previous(key, replaces string) *processedDataset 
 		}
 		if replaces != "" && !strings.EqualFold(replaces, p.ID) && !strings.EqualFold(replaces, p.Replaces) {
 			old, problem := h.processQuota(replaces)
-			if problem != "" || old == nil || old.SupersededBy != "" || h.inUse(old.ID) {
+			if problem != "" || old == nil || old.SupersededBy != "" || h.inUse(old.ID) || len(h.lostRules(old, p)) > 0 {
 				return nil
 			}
 			old.SupersededBy = p.ID

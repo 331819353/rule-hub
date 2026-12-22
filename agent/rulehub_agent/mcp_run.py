@@ -520,8 +520,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
         elif run.req.skill != "recompute" and run.submissions == 0 and run.turns == limit - WRAP_UP_TURNS:
             run.log(f"剩余 {WRAP_UP_TURNS} 轮仍未提交，提示用已有结果提交。", "executing")
             steer = (f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 "
-                     f"{run.submit_tool} 提交。仍未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；"
-                     "平台会把未通过的核验标注为未完全验证，而不是丢弃结论。")
+                     f"{run.submit_tool} 提交。计算规则尚无加工结果的，先在一两轮内用 process_dataset 补上，缺少计算的结论会被退回；其他未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；"
+                     "平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
         run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
         return {"messages": [HumanMessage(steer)]} if steer else None
 
