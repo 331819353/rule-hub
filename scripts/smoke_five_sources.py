@@ -19,15 +19,14 @@ def check_platform():
         schema = next((line.split("=", 1)[1].strip() for line in settings.read_text().splitlines()
                        if line.startswith("RULEHUB_DB_SCHEMA=")), "")
     require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", schema), "project schema")
-    sql = f"""SELECT 'rulehub_ready' WHERE current_database() = 'mock_data' AND current_user = 'mock_app'
-        AND current_setting('server_version_num')::int / 10000 = 17
-        AND to_regclass(format('%I.rulehub_sessions', '{schema}')) IS NOT NULL
-        AND EXISTS (SELECT FROM pg_extension WHERE extname='vector' AND extnamespace='public'::regnamespace);"""
+    sql = f"""SELECT 'rulehub_ready' WHERE current_database() = 'dev' AND current_user = 'postgres'
+        AND current_setting('server_version_num')::int / 10000 >= 17
+        AND to_regclass(format('%I.rulehub_sessions', '{schema}')) IS NOT NULL;"""
     pg = subprocess.run([tools / "sql", "pgvector"], input=sql, text=True, capture_output=True, timeout=120)
-    require(pg.returncode == 0 and "rulehub_ready" in pg.stdout.split(), "shared PostgreSQL 17 and configured project schema")
+    require(pg.returncode == 0 and "rulehub_ready" in pg.stdout.split(), "shared PostgreSQL and configured project schema")
     redis = subprocess.run([tools / "redis", "PING"], text=True, capture_output=True, timeout=10)
     require(redis.returncode == 0 and redis.stdout.strip() == "PONG", "shared Redis")
-    print("PASS shared PostgreSQL 17 + pgvector and Redis")
+    print("PASS shared PostgreSQL and Redis")
 
 
 def check_business(client, base):

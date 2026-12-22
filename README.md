@@ -29,7 +29,7 @@ scripts/rulehub-compose up -d --no-deps --no-build --wait scripts agent rulehub
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。本机须已有健康的 `mock-pgvector` 和 `mock-redis`，分别使用 `mock_data` 内的项目 Schema 和 Redis DB 0。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
+Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。平台库使用远端 PostgreSQL（`supersbh.cn:5432` 的 `dev`）内的项目 Schema，本机须已有健康的 `mock-redis`，使用 DB 0。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
 
 本机管理台使用 [18080 端口](http://127.0.0.1:18080)，其他部署以 `RULEHUB_HTTP_PORT` 为准，默认 8080。
 

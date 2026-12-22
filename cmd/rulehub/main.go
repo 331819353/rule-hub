@@ -82,7 +82,14 @@ func run() error {
 		return err
 	}
 	api.ConfigureIAMAdministrator(os.Getenv("HAIER_IAM_ADMIN_ACCOUNT"))
-	if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
+	// 平台库没有 vector 扩展时不启用向量检索，分析单元与算子改用关键词，避免每次检索都计算无处保存的向量。
+	vectors, err := sharedservices.VectorAvailable(initCtx, db)
+	if err != nil {
+		return errors.New("cannot check the vector extension of the platform database")
+	}
+	if !vectors {
+		slog.Warn("vector extension not installed; scene and operator search use keywords only")
+	} else if err := api.ConfigureSceneSearch(os.Getenv("RULEHUB_EMBEDDING_URL"), os.Getenv("RULEHUB_EMBEDDING_MODEL"), os.Getenv("RULEHUB_EMBEDDING_API_KEY")); err != nil {
 		return err
 	}
 	// DeerFlow 智能体服务：dataset-draft 与全部 MCP 技能（rule-configuration、analysis-topic、
@@ -122,8 +129,10 @@ func run() error {
 		return err
 	}
 	operatorURL := firstNonEmpty(os.Getenv("RULEHUB_OPERATOR_EMBEDDING_URL"), strings.TrimSuffix(strings.TrimSuffix(os.Getenv("RULEHUB_PI_MODEL_URL"), "/"), "/chat/completions")+"/embeddings")
-	if err := api.ConfigureOperatorSearch(operatorURL, os.Getenv("RULEHUB_OPERATOR_EMBEDDING_MODEL"), operatorKey); err != nil {
-		return err
+	if vectors {
+		if err := api.ConfigureOperatorSearch(operatorURL, os.Getenv("RULEHUB_OPERATOR_EMBEDDING_MODEL"), operatorKey); err != nil {
+			return err
+		}
 	}
 	host := os.Getenv("RULEHUB_HOST")
 	if host == "" {

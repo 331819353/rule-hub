@@ -83,9 +83,8 @@ def main():
             and session["contentScope"] == "tenant_support_a", "local Rule Hub test profile")
     base = "/records/" + session["contentScope"]
     collection = base + "/sources"
-    require("ready" in shared_query("""SELECT 'ready' WHERE current_database()='mock_data' AND current_user='mock_app'
-        AND current_setting('server_version_num')::int / 10000=17
-        AND EXISTS (SELECT FROM pg_extension WHERE extname='vector' AND extnamespace='public'::regnamespace)
+    require("ready" in shared_query("""SELECT 'ready' WHERE current_database()='dev' AND current_user='postgres'
+        AND current_setting('server_version_num')::int / 10000>=17
         AND (SELECT count(*) FROM rulehub.rulehub_http_demo_stores)=6
         AND (SELECT count(*) FROM rulehub.rulehub_http_demo_orders)=72;"""), "shared demo schema")
     current = {s["sourceId"]: s for s in client.admin("GET", collection)["items"]}

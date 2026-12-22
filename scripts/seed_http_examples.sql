@@ -4,12 +4,11 @@ BEGIN;
 SET LOCAL search_path TO rulehub, public;
 DO $$
 BEGIN
-    IF current_database() <> 'mock_data' OR current_user <> 'mock_app'
-        OR current_setting('server_version_num')::int / 10000 <> 17
+    IF current_database() <> 'dev' OR current_user <> 'postgres'
+        OR current_setting('server_version_num')::int / 10000 < 17
         OR current_schema() IS DISTINCT FROM 'rulehub'
         OR to_regclass('rulehub.rulehub_local_settings') IS NULL
-        OR NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'vector' AND extnamespace = 'public'::regnamespace)
-    THEN RAISE EXCEPTION 'Expected shared PostgreSQL 17 and the existing Rule Hub schema';
+    THEN RAISE EXCEPTION 'Expected shared PostgreSQL 17 or later and the existing Rule Hub schema';
     END IF;
 END $$;
 

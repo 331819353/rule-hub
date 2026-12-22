@@ -58,15 +58,14 @@ func PostgresConfig() (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
-// verifyPostgres 在每条物理连接进入连接池前验证实例身份、扩展与项目 Schema。
+// verifyPostgres 在每条物理连接进入连接池前验证实例身份、最低版本与项目 Schema。向量扩展可选，见 VectorAvailable。
 // 缺少 Schema 时 PostgreSQL 会静默跳到 public，此时必须在迁移或写入前拒绝连接。
 func verifyPostgres(ctx context.Context, conn *pgx.Conn, database, user, schema string) error {
 	var ok bool
 	err := conn.QueryRow(ctx, `SELECT current_database()::text = $1 AND current_user::text = $2
-		AND current_schema()::text = $3 AND current_setting('server_version_num')::int / 10000 = 17
-		AND EXISTS (SELECT FROM pg_extension WHERE extname = 'vector' AND extnamespace = 'public'::regnamespace)`, database, user, schema).Scan(&ok)
+		AND current_schema()::text = $3 AND current_setting('server_version_num')::int / 10000 >= 17`, database, user, schema).Scan(&ok)
 	if err != nil || !ok {
-		return errors.New("shared PostgreSQL identity, configured project schema or pgvector check failed")
+		return errors.New("shared PostgreSQL identity, version or configured project schema check failed")
 	}
 	return nil
 }
@@ -83,7 +82,15 @@ func OpenPostgres(ctx context.Context) (*pgxpool.Pool, error) {
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, errors.New("shared PostgreSQL connection, identity, configured project schema or pgvector check failed")
+		return nil, errors.New("shared PostgreSQL connection, identity, version or configured project schema check failed")
 	}
 	return pool, nil
+}
+
+// VectorAvailable 检查 public 中是否已启用 vector 扩展。没有时向量表不会创建，调用方应改用关键词检索；
+// 应用不自行安装扩展，安装后重启即恢复向量检索。
+func VectorAvailable(ctx context.Context, db *pgxpool.Pool) (bool, error) {
+	var ok bool
+	err := db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_extension WHERE extname = 'vector' AND extnamespace = 'public'::regnamespace)`).Scan(&ok)
+	return ok, err
 }
