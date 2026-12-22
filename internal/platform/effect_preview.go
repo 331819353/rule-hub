@@ -75,7 +75,7 @@ func datasetProblem(err error, cfg engine.Config, datasetID string) error {
 		return err
 	}
 	switch p.Status {
-	case 409, 422, 503, 504:
+	case 409, 422, 502, 503, 504:
 	default:
 		return err
 	}
@@ -430,7 +430,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		return nil, 0, err
 	}
 	if input.Type != "" && !slices.Contains(resultTypes, input.Type) {
-		return nil, 0, invalid("预览类型仅支持结论、数据与图表", "/type")
+		return nil, 0, invalid("预览类型仅支持结论、数据与图形卡片", "/type")
 	}
 	topic, err := s.resolveEffectTopic(rq, code, input)
 	if err != nil {
@@ -486,7 +486,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	for _, unit := range topic.Sections {
 		v, cfg, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
 		if err != nil {
-			return nil, 0, sectionError(err, unit.Code, false)
+			return nil, 0, unitError(err, unit)
 		}
 		configured := sceneDatasets(cfg)
 		grantScope := s.previewGrantScope(rq, configured)
@@ -517,7 +517,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if topic.Compiled != nil {
 			outcome, markers, e := s.compiledUnit(rq, v, compiledRequest{cfg: cfg, topic: topic, unit: unit, params: params, explicit: explicitParams})
 			if e != nil {
-				return nil, 0, sectionError(e, unit.Code, false)
+				// 写明失败的单元与原因，进度不再停在笼统的「汇总单元数据」。
+				failed := unitError(e, unit)
+				_ = rulePreviewStep(ctx, "failed", "read", fmt.Sprintf("「%s」加工失败：%s", unit.Title, failed.Message))
+				return nil, 0, failed
 			}
 			if outcome.analysis != nil {
 				outcome.analysis.meta = mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview", GrantScope: unitGrantScope, ParamsDigest: fingerprint(params), PinnedVersion: v.Version}
@@ -564,7 +567,7 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 			timing.query += time.Since(queryStarted)
 			if err != nil {
 				if !degradableDatasetError(ctx, err) {
-					return nil, 0, sectionError(err, unit.Code, false)
+					return nil, 0, unitError(err, unit)
 				}
 				failure := newDatasetFailure(dataset.DatasetID, name, err)
 				outcome.Failures = append(outcome.Failures, failure)
@@ -628,12 +631,20 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if input.Version != nil {
 		meta.PinnedVersion = *input.Version
 	}
-	// 数据与图表只整理加工结果，不撰写结论，也不覆盖已保存的结论预览。
+	// 数据与图形卡片只整理加工结果，不撰写结论，也不覆盖已保存的结论预览。
 	if err == nil && topic.Compiled != nil && input.Type != "" && input.Type != resultConclusion {
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 			return nil, 0, err
 		}
-		return body{"generatedAt": started.UTC(), "result": typedResult(input.Type, topic.Name, unitOutcomes)}, 200, nil
+		var names chartNames
+		if input.Type == resultChart {
+			var tables []string
+			for _, sample := range samples {
+				tables = append(tables, sample.table.ID)
+			}
+			names = s.chartNames(rq, tables, unitOutcomes)
+		}
+		return body{"generatedAt": started.UTC(), "result": typedResult(input.Type, topic.Name, unitOutcomes, names, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic))}, 200, nil
 	}
 	if err == nil && topic.Compiled != nil {
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err == nil {
@@ -670,7 +681,9 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if topicConclusionErr != nil {
 		fallback = samplePreviewFallback()
 		result["fallback"] = conclusionPreviewFallback(fallback)
-		result["conclusionError"] = "主题结论暂未生成，可查看已有的单元结论。"
+		p := asProblem(topicConclusionErr)
+		result["conclusionError"] = "主题综合结论未生成：" + conclusionFailureMessage(p)
+		result["conclusionCode"], result["requestId"] = p.Code, rq.id
 	}
 	tableScopes := s.collectEffectTableScopes(rq, samples)
 	hasConclusion := topicConclusion != nil || slices.ContainsFunc(unitOutcomes, func(u topicUnitConclusion) bool { return u.Report != nil })
@@ -705,10 +718,10 @@ func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicE
 	for i, unit := range current.Sections {
 		v, _, err := s.topicEffectUnit(rq, unit, input.UseDrafts)
 		if err != nil {
-			return sectionError(err, unit.Code, false)
+			return unitError(err, unit)
 		}
 		if !sameDraft(v.Config, resolvedUnits[i]) {
-			return sectionError(issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", ""), unit.Code, false)
+			return unitError(issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", ""), unit)
 		}
 	}
 	for _, sample := range samples {

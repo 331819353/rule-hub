@@ -153,21 +153,66 @@ test('算子库在八种宽度逐行等高且没有页面横向滚动', async ({
   }
 })
 
-/** 验证放大、还原和关闭预览均保留当前输入及编辑面板，无需提交草稿。 */
-test('阅读模式保留编辑现场', async ({ page }) => {
-  await page.goto('/topics/new')
-  // 只填描述：主题填写名称后会自动保存并创建，这里不留下数据。
-  const field = page.getByRole('textbox',{name:'描述',exact:true}).first()
-  await field.fill('未保存的编辑内容')
-  const editor = page.locator('section.topic-screen')
-  await page.getByRole('button',{name:'放大预览'}).click()
-  await expect(editor).toBeHidden()
-  await page.getByRole('button',{name:'还原预览'}).click()
-  await expect(field).toBeVisible()
-  await page.getByRole('button',{name:'关闭预览'}).click()
-  await expect(page.locator('aside.topic-screen')).toBeHidden()
-  await page.getByRole('button',{name:'恢复效果预览'}).click()
-  await expect(field).toHaveValue('未保存的编辑内容')
+test.describe('编辑视图', () => {
+  test.use({ storageState: { cookies: [], origins: [] }, viewport: { width: 1440, height: 900 } })
+
+  /** 默认编辑占满宽度，切换视图保留当前输入，重新打开时沿用「并排」但不停留在「预览」。 */
+  test('编辑默认占满宽度，切换并排与预览保留编辑现场', async ({ page }) => {
+    await page.goto('/topics/new')
+    const editor = page.getByRole('region', { name: '主题编辑' })
+    const preview = page.getByRole('complementary', { name: '效果预览' })
+    const views = page.getByRole('group', { name: '编辑视图' })
+    const pick = (name: string) => views.getByRole('button', { name, exact: true }).click()
+    const width = async (target: typeof editor) => (await target.boundingBox())!.width
+    // 只填描述：主题填写名称后会自动保存并创建，这里不留下数据。
+    const field = page.getByRole('textbox', { name: '描述', exact: true }).first()
+    await field.fill('未保存的编辑内容')
+    await expect(preview).toBeHidden()
+    const full = await width(editor)
+    expect(full).toBeGreaterThan(1000)
+
+    await pick('并排')
+    await expect(preview).toBeVisible()
+    expect(Math.abs(await width(editor) - await width(preview))).toBeLessThanOrEqual(1)
+    await pick('预览')
+    await expect(editor).toBeHidden()
+    expect(await width(preview)).toBeCloseTo(full, 0)
+    // 只看预览时点击页签回到编辑内容。
+    await page.getByRole('link', { name: '基本信息', exact: true }).click()
+    await expect(editor).toBeVisible()
+    await expect(preview).toBeHidden()
+    await expect(field).toHaveValue('未保存的编辑内容')
+
+    // 宽度不足时不提供并排，恢复后还原原来的选择。
+    await pick('并排')
+    await page.setViewportSize({ width: 1024, height: 768 })
+    await expect(views.getByRole('button')).toHaveText(['编辑', '预览'])
+    await expect(preview).toBeHidden()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await expect(preview).toBeVisible()
+    await pick('预览')
+    page.on('dialog', dialog => void dialog.accept())
+    await page.goto('/topics/new')
+    await expect(views.getByRole('button', { name: '并排' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  /** 六种宽度下编辑与预览都不产生页面横向滚动，页签与视图切换互不重叠。 */
+  test('编辑页在各种宽度没有横向滚动', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.goto('/topics/new')
+    const views = page.getByRole('group', { name: '编辑视图' })
+    for (const width of [1920, 1440, 1280, 1024, 768, 390]) {
+      await page.setViewportSize({ width, height: 844 })
+      // 视图选项随内容区宽度增减，等按钮更新后再逐个点击。
+      await expect(views.getByRole('button')).toHaveText(width >= 1280 ? ['编辑', '并排', '预览'] : ['编辑', '预览'])
+      for (const button of await views.getByRole('button').all()) {
+        await button.click()
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), width + 'px').toBe(true)
+      }
+      const [tabs, group] = await Promise.all([page.getByRole('navigation', { name: '分析主题页签' }).boundingBox(), views.boundingBox()])
+      expect(tabs!.x + tabs!.width <= group!.x + 1 || tabs!.y + tabs!.height <= group!.y + 1, width + 'px 的页签与视图切换').toBe(true)
+    }
+  })
 })
 
 /** 从真实数据源数量观察中间帧。生产 CSS 可能以秒表示毫秒变量，两种写法都应完成插值并保留可访问的原值。 */

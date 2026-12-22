@@ -65,7 +65,7 @@ export function ExecutionRecords({ link, title }: CenterProps & { title: string 
             <small className="subline">{run.kind === 'orchestrate' ? '依据当前草稿' : [run.topicName || run.topicCode, versionText(run)].filter(Boolean).join(' · ')}</small></td>
           <td>{kinds[run.kind]}</td>
           <td>{formatTime(run.at)}<small className="subline">{run.actorName || run.actor}</small></td>
-          <td><Badge tone={({ ok: 'success', fail: 'danger', cancelled: 'neutral' } as const)[outcome(run)]}>{{ ok: '通过', fail: '失败', cancelled: '已停止' }[outcome(run)]}</Badge>{run.error && !run.cancelled && <p>{run.error}</p>}</td>
+          <td><Badge tone={({ ok: 'success', fail: 'danger', cancelled: 'neutral' } as const)[outcome(run)]}>{{ ok: '通过', fail: '失败', cancelled: '已停止' }[outcome(run)]}</Badge>{run.error && !run.cancelled && <><p className="run-error">{run.error}</p>{run.requestId && <small className="subline">请求 ID {run.requestId}</small>}</>}</td>
           <td>{run.sourceRows.toLocaleString()} → {run.outputRows.toLocaleString()} 行</td>
           <td>{run.steps > 0 && run.steps + ' 步 · '}{duration(run.durationMs)}</td>
         </tr>)}</tbody>

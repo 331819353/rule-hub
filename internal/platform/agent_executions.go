@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -109,7 +110,14 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 		}
 		mode = "resolvedAtQuery"
 	}
-	executionID := "run_" + randomToken()
+	executionID := cmp.Or(rq.executionID, "run_"+randomToken())
+	if rq.executionID != "" {
+		// 重试时，上一次提交可能已经成功而只是没有收到回应，此时直接沿用已保存的记录。
+		err := rq.tx.QueryRow(rq.r.Context(), "SELECT expires_at FROM rulehub_agent_executions WHERE execution_id=$1", executionID).Scan(&rq.executionExpires)
+		if err == nil || !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
 	if _, query := outputResultTypes[serviceOutput(operation)]; !query {
 		result["executionId"] = executionID
 		result["requestId"] = rq.id
@@ -161,7 +169,7 @@ func (s *Server) recordAgentResult(rq *request, key, topic, operation, code stri
 	return rq.tx.Commit(ctx)
 }
 
-// getAgentExecution 复核凭据、订阅与数据授权后取回已完成的结果。结论保持原有格式；图表返回 JSON；
+// getAgentExecution 复核凭据、订阅与数据授权后取回已完成的结果。结论保持原有格式；图形卡片返回 JSON；
 // 数据按查询参数 resultId、page、pageSize 返回一页。dataOnly 为真时只接受数据结果，供数据接口翻页。
 func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, scope, topic, id string, dataOnly bool) (body, error) {
 	ctx := rq.r.Context()
@@ -209,7 +217,7 @@ func (s *Server) getAgentExecution(rq *request, key string, tokenVersion int, sc
 	if ok {
 		out := body{"executionId": id, "expiresAt": expires, "serviceVersion": number, "title": typed.Title}
 		if typed.Type == resultChart {
-			out["charts"] = typed.Charts
+			out["charts"] = withCards(typed.Charts)
 			if len(typed.Notes) > 0 {
 				out["notes"] = typed.Notes
 			}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -189,7 +190,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			remaining -= int64(len(data))
 		}
 		if !json.Valid(data) {
-			return ErrResponseInvalid
+			return invalidResponse(fmt.Sprintf("第 %d 页返回的内容不是有效的 JSON", page+1))
 		}
 		if page == 0 && discoveredPath != nil {
 			if endpoint.RecordsPath == "" {
@@ -199,7 +200,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 					return err
 				}
 				if endpoint.RecordsPath == "$" && endpoint.NextCursorPath != "" {
-					return ErrInvalidPagination
+					return invalidPaging("接口直接返回数组，无法从中读取下页游标「" + endpoint.NextCursorPath + "」")
 				}
 			}
 			*discoveredPath = endpoint.RecordsPath
@@ -225,7 +226,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			if message := apiErrorMessage(data); message != "" {
 				return &ResponseError{Message: message}
 			}
-			return ErrResponseInvalid
+			return invalidResponse(fmt.Sprintf("第 %d 页响应中，记录路径「%s」%s，没有得到记录数组", page+1, endpoint.RecordsPath, valueKind(array)))
 		}
 		decoder := json.NewDecoder(bytes.NewReader(array))
 		_, _ = decoder.Token()
@@ -242,7 +243,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			seenRows++
 			var record map[string]json.RawMessage
 			if err := decoder.Decode(&record); err != nil || record == nil {
-				return ErrResponseInvalid
+				return invalidResponse(fmt.Sprintf("第 %d 页的第 %d 条记录不是对象，无法按字段读取", page+1, state.count-before+1))
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -256,7 +257,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 			}
 		}
 		if state.p.Size > 0 && state.count-before > state.p.Size {
-			return ErrInvalidPagination
+			return invalidPaging(fmt.Sprintf("第 %d 页返回 %d 条记录，超过设置的每页 %d 条", page+1, state.count-before, state.p.Size))
 		}
 		if b := endpoint.Budget; b != nil && b.OnPage != nil {
 			b.OnPage(b.Pages, b.Rows, b.Bytes)
@@ -279,7 +280,7 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		}
 		value := resultPath(data, endpoint.NextCursorPath)
 		if len(value) == 0 {
-			return ErrInvalidPagination
+			return invalidPaging(fmt.Sprintf("第 %d 页响应中没有下页游标「%s」", page+1, endpoint.NextCursorPath))
 		}
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return state.finish()
@@ -288,18 +289,18 @@ func (p *Tester) readResult(ctx context.Context, cfg Config, credentials Credent
 		if err := json.Unmarshal(value, &cursor); err != nil {
 			var number json.Number
 			if err := json.Unmarshal(value, &number); err != nil {
-				return ErrInvalidPagination
+				return invalidPaging(fmt.Sprintf("第 %d 页的下页游标「%s」既不是文本也不是数值", page+1, endpoint.NextCursorPath))
 			}
 			cursor = number.String()
 		}
 		if len(cursor) > 2048 {
-			return ErrInvalidPagination
+			return invalidPaging(fmt.Sprintf("第 %d 页的下页游标超过 2048 个字符", page+1))
 		}
 		if cursor == "" {
 			return state.finish()
 		}
 		if seenCursors[sha256.Sum256([]byte(cursor))] {
-			return ErrInvalidPagination
+			return invalidPaging(fmt.Sprintf("第 %d 页返回的下页游标与之前重复，继续读取会陷入循环", page+1))
 		}
 		seenCursors[sha256.Sum256([]byte(cursor))] = true
 		query := target.Query()

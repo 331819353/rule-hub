@@ -48,10 +48,22 @@ const dataResponseExample = JSON.stringify({
 const chartResponseExample = JSON.stringify({
   requestId: 'req-…', executionId: 'run_…', expiresAt: '2030-01-02T00:00:00Z', serviceVersion: 1, topicVersion: 1, title: '主题名称',
   charts: [{
-    sectionCode: 'sales', sectionTitle: '销售', dataset: '区域汇总', title: '各区域的金额', kind: 'bar', categoryName: '区域',
-    categories: ['华东', '华南'], series: [{ name: '金额', data: [1280.5, 960] }],
+    sectionCode: 'sales', sectionTitle: '销售', dataset: '区域汇总', title: '各区域的指标对比', cardType: 'combo', kind: 'bar', categoryName: '区域',
+    categories: ['华东', '华南'],
+    series: [
+      { field: 'actual', name: '实际', unit: '万元', kind: 'bar', axis: 'left', panel: 0, selected: true, data: [1280.5, 960] },
+      { field: 'rate', name: '完成率', unit: '%', kind: 'line', axis: 'right', panel: 0, selected: true, data: [102.4, 87.3] },
+    ],
+    html: '<section class="rh-chart-card">…</section>',
   }],
 }, null, 2)
+
+const chartEmbedExample = `const { charts } = await response.json()
+for (const chart of charts) {
+  const card = document.createElement('div')
+  card.innerHTML = chart.html
+  container.append(card)
+}`
 
 function isSSEOperation(operation: Operation) {
   return operation.responseContentType?.includes('text/event-stream') || operation.path.endsWith('/conclusions')
@@ -185,7 +197,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
         <Guidance className="topic-api-auth">
           <p>接口采用<strong>长期账号密码换票</strong>鉴权（无固定过期天数，直至手动撤销）：</p>
           <p>1. 调用 <code>POST /api/v1/auth/token</code> 提交 <code>{'{"username":"<USERNAME>","password":"<PASSWORD>"}'}</code>，获取临时访问票据 <code>accessToken</code>（默认 1 小时有效，到期可重新换票）。</p>
-          <p>2. 调用各接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）。结论、数据、图表是各自独立的接口：结论以 SSE（<code>text/event-stream</code>）流式输出，数据与图表返回 JSON，数据支持分页。</p>
+          <p>2. 调用各接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）。结论、数据、图形卡片是各自独立的接口：结论以 SSE（<code>text/event-stream</code>）流式输出，数据与图形卡片返回 JSON，数据支持分页。</p>
         </Guidance>
       </div>
     </Card>
@@ -249,6 +261,11 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               {(operation.output === 'data' || operation.output === 'charts') && <>
                 <h3>响应示例</h3>
                 <pre className="topic-api-code-block">{operation.output === 'data' ? dataResponseExample : chartResponseExample}</pre>
+                {operation.output === 'charts' && <>
+                  <h3>嵌入示例</h3>
+                  <p className="muted">每张图各有一张完整卡片，可全部展示，也可只取其中几张。</p>
+                  <pre className="topic-api-code-block">{chartEmbedExample}</pre>
+                </>}
               </>}
             </div>
           </div>
@@ -339,7 +356,7 @@ export function SharedTopicAPIDocument() {
 
   return <main className="shared-topic-api-document">
     <PageHead title={`${PLATFORM_TITLE} · 对外接口文档`}
-      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题的结论、数据与图表接口'}
+      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题的结论、数据与图形卡片接口'}
       actions={<a className="button" href={withBase('/topics')}>进入{PLATFORM_TITLE}</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
       : result.loading ? <Loading shape="detail" label="正在读取接口文档" />

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/url"
@@ -185,7 +186,7 @@ func csvRecords(data []byte) ([]byte, error) {
 		if errors.Is(err, io.EOF) {
 			return []byte("[]"), nil
 		}
-		return nil, ErrResponseInvalid
+		return nil, invalidResponse("CSV 表头无法解析")
 	}
 	names := make([]string, len(header))
 	used := map[string]int{}
@@ -208,7 +209,7 @@ func csvRecords(data []byte) ([]byte, error) {
 			break
 		}
 		if err != nil {
-			return nil, ErrResponseInvalid
+			return nil, invalidResponse(fmt.Sprintf("CSV 第 %d 条数据无法解析", rows+1))
 		}
 		if len(row) == 1 && strings.TrimSpace(row[0]) == "" {
 			continue
@@ -223,7 +224,7 @@ func csvRecords(data []byte) ([]byte, error) {
 		}
 		encoded, err := json.Marshal(record)
 		if err != nil {
-			return nil, ErrResponseInvalid
+			return nil, invalidResponse(fmt.Sprintf("CSV 第 %d 条数据无法转换", rows+1))
 		}
 		if rows > 0 {
 			out.WriteByte(',')
@@ -255,7 +256,7 @@ func lineRecords(data []byte, sse bool) ([]byte, error) {
 		case sse && utf8.ValidString(line):
 			value, _ = json.Marshal(map[string]string{"data": line})
 		default:
-			return ErrResponseInvalid
+			return invalidResponse(fmt.Sprintf("第 %d 条逐行数据不是有效的 JSON", count+1))
 		}
 		if count > 0 {
 			out.WriteByte(',')
@@ -286,7 +287,7 @@ func lineRecords(data []byte, sse bool) ([]byte, error) {
 		}
 	}
 	if scanner.Err() != nil {
-		return nil, ErrResponseInvalid
+		return nil, invalidResponse("逐行数据中有内容过长或无法读取的行")
 	}
 	if err := emit(strings.Join(event, "\n")); err != nil {
 		return nil, err
@@ -313,7 +314,7 @@ func xmlDocument(data []byte) ([]byte, error) {
 		if strings.EqualFold(charset, "utf-8") || strings.EqualFold(charset, "us-ascii") {
 			return input, nil
 		}
-		return nil, ErrResponseInvalid
+		return nil, invalidResponse("XML 使用了不支持的字符编码，请改用 UTF-8")
 	}
 	var stack []*xmlNode
 	var root *xmlNode
@@ -323,17 +324,17 @@ func xmlDocument(data []byte) ([]byte, error) {
 			break
 		}
 		if err != nil {
-			return nil, ErrResponseInvalid
+			return nil, invalidResponse("响应不是有效的 XML")
 		}
 		switch t := token.(type) {
 		case xml.StartElement:
 			if len(stack) >= 64 {
-				return nil, ErrResponseInvalid
+				return nil, invalidResponse("XML 嵌套超过 64 层")
 			}
 			node := &xmlNode{name: t.Name.Local, attrs: t.Attr}
 			if len(stack) == 0 {
 				if root != nil {
-					return nil, ErrResponseInvalid
+					return nil, invalidResponse("XML 有多个根元素")
 				}
 				root = node
 			} else {
@@ -350,7 +351,7 @@ func xmlDocument(data []byte) ([]byte, error) {
 		}
 	}
 	if root == nil {
-		return nil, ErrResponseInvalid
+		return nil, invalidResponse("XML 响应没有内容")
 	}
 	return json.Marshal(map[string]any{root.name: root.value()})
 }

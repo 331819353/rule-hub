@@ -73,6 +73,13 @@ CREATE TABLE IF NOT EXISTS rulehub_api_key_calls (
     called_at timestamptz NOT NULL
 );
 
+-- 失败的阶段、对外说明与内部原因，随调用日志长期保留，不依赖容器日志。
+ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS error_stage text;
+ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS error_message text;
+ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS error_detail text;
+-- 调用成功但改用了备用结论时的说明与原因。
+ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS degraded text;
+
 CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_key_time
     ON rulehub_api_key_calls (key_id, called_at DESC, request_id DESC);
 CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_time ON rulehub_api_key_calls (called_at DESC);

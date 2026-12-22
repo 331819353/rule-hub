@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -555,9 +556,12 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	if err != nil {
 		return nil, err
 	}
-	if rq.agentJob == nil {
-		defer func() { s.logAPIKeyCall(rq, key.ID, topicCode, operation, start, result, resultErr) }()
-	}
+	defer func() {
+		// 后台任务提交时已记过一次调用，这里只补记失败与改用备用结论的情况；因限流重新排队的不算失败。
+		if rq.agentJob == nil || resultErr == nil && rq.degraded.text() != nil || resultErr != nil && asProblem(resultErr).Status != http.StatusTooManyRequests {
+			s.logAPIKeyCall(rq, key.ID, topicCode, operation, start, result, resultErr)
+		}
+	}()
 	if !key.active() || (tokenVersion > 0 && key.TokenVersion != tokenVersion) {
 		return nil, invalidTicket()
 	}
@@ -667,33 +671,48 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 
 func topicAPIPath(code string) string { return topicAPI + "/" + url.PathEscape(code) }
 
+// callFailure 返回写入调用日志的失败阶段、对外说明与内部原因。内部原因只在它与对外说明不同时记录，仅管理员可见。
+func callFailure(stage string, err error, p *problem) (string, string, any) {
+	stage = cmp.Or(stage, stagePrepare)
+	detail := clipLogText(err.Error())
+	if detail == p.Message || detail == p.Error() || detail == "" {
+		return stage, p.Message, nil
+	}
+	return stage, p.Message, detail
+}
+
+// logAPIKeyCall 写入一条调用日志。它使用独立于请求的期限，调用方断开或请求超时后仍能留下原因。
 func (s *Server) logAPIKeyCall(rq *request, keyID, topic, operation string, started time.Time, result body, callErr error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(rq.r.Context()), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(rq.r.Context()), 10*time.Second)
 	defer cancel()
 	status := http.StatusOK
 	if rq.status != 0 {
 		status = rq.status
 	}
-	var errorCode any
+	var errorCode, errorStage, errorMessage, errorDetail any
 	if callErr != nil {
 		p := asProblem(callErr)
 		status, errorCode = p.Status, p.Code
+		errorStage, errorMessage, errorDetail = callFailure(rq.stage, callErr, p)
 		// The HTTP status of a streaming call is already 200, so the table alone
 		// cannot explain why the caller received no data. Keep the diagnostic
 		// message next to the request id so a repeated failure is actionable.
 		slog.Warn("API Key call failed", "requestId", rq.id, "topic", topic, "operation", operation,
-			"status", p.Status, "code", p.Code, "message", p.Message)
+			"status", p.Status, "code", p.Code, "message", p.Message, "stage", errorStage, "detail", errorDetail)
 	}
 	method := rq.r.Method
 	if len(method) > 20 {
 		method = "OTHER"
 	}
+	if rq.agentJob != nil {
+		method = "ASYNC"
+	}
 	_, err := s.store.db.Exec(ctx, `INSERT INTO rulehub_api_key_calls
-		(request_id,key_id,topic_code,operation,method,service_version,topic_version,status,error_code,duration_ms,called_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, rq.id, keyID, topic, operation, method,
-		result["serviceVersion"], result["topicVersion"], status, errorCode, time.Since(started).Milliseconds(), started)
+		(request_id,key_id,topic_code,operation,method,service_version,topic_version,status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, rq.id, keyID, topic, operation, method,
+		result["serviceVersion"], result["topicVersion"], status, errorCode, time.Since(started).Milliseconds(), started, errorStage, errorMessage, errorDetail, rq.degraded.text())
 	if err != nil {
-		slog.Error("API Key call log unavailable", "requestId", rq.id)
+		slog.Error("API Key call log unavailable", "requestId", rq.id, "error", err)
 	}
 }
 
@@ -716,7 +735,7 @@ func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 	statusFilter := strings.TrimSpace(query.Get("statusGroup"))
 	kwFilter := strings.ToLower(strings.TrimSpace(query.Get("q")))
 	rows, err := s.store.db.Query(ctx, `SELECT request_id,key_id,topic_code,operation,method,service_version,topic_version,
-		status,error_code,duration_ms,called_at FROM rulehub_api_key_calls
+		status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded FROM rulehub_api_key_calls
 		WHERE ($1='' OR key_id=$1)
 		  AND ($2='' OR request_id=$2 OR strpos(lower(request_id), lower($2))>0)
 		  AND ($3='' OR topic_code=$3 OR strpos(lower(topic_code), lower($3))>0)
@@ -738,16 +757,17 @@ func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 			break
 		}
 		var id, rowKeyID, topic, operation, method string
-		var errorCode *string
+		var errorCode, errorStage, errorMessage, errorDetail, degraded *string
 		var serviceVersion, topicVersion *int
 		var status int
 		var duration int64
 		var at time.Time
-		if err := rows.Scan(&id, &rowKeyID, &topic, &operation, &method, &serviceVersion, &topicVersion, &status, &errorCode, &duration, &at); err != nil {
+		if err := rows.Scan(&id, &rowKeyID, &topic, &operation, &method, &serviceVersion, &topicVersion, &status, &errorCode, &duration, &at, &errorStage, &errorMessage, &errorDetail, &degraded); err != nil {
 			return nil, 0, err
 		}
 		items = append(items, body{"requestId": id, "keyId": rowKeyID, "topicCode": topic, "operation": operation, "method": method,
 			"serviceVersion": serviceVersion, "topicVersion": topicVersion, "status": status, "errorCode": errorCode,
+			"errorStage": errorStage, "errorMessage": errorMessage, "errorDetail": errorDetail, "degraded": degraded,
 			"durationMs": duration, "calledAt": at})
 		lastTime, lastID = at, id
 	}

@@ -684,6 +684,10 @@ func (p *Tester) Test(ctx context.Context, cfg Config, credentials Credentials) 
 				if message := apiErrorMessage(data); message != "" {
 					return &ResponseError{Message: message}
 				}
+				return invalidResponse("记录路径「" + cfg.RecordsPath + "」" + valueKind(bytes.TrimSpace(resultPath(data, cfg.RecordsPath))) + "，没有得到记录数组")
+			}
+			if FailureReason(err) != "" {
+				return err
 			}
 			return ErrResponseInvalid
 		}

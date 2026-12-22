@@ -359,10 +359,11 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
   // 结论出现后不再显示执行日志。
   await expect(progress).toHaveCount(0)
 
-  // 关闭与恢复共用面板不会重新请求，也不丢失结论。
-  await page.getByRole('button', { name: '关闭预览', exact: true }).click()
+  // 收起与重新显示预览不会重新请求，也不丢失结论。
+  const views = page.getByRole('group', { name: '编辑视图' })
+  await views.getByRole('button', { name: '编辑' }).click()
   await expect(page.getByText('库存需要复核。')).toBeHidden()
-  await page.getByRole('button', { name: '恢复效果预览', exact: true }).click()
+  await views.getByRole('button', { name: '并排' }).click()
   await expect(page.getByText('库存需要复核。')).toBeVisible()
   expect(await requests()).toHaveLength(1)
 })

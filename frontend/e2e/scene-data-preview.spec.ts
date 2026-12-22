@@ -91,14 +91,14 @@ test('分析单元详情用实际授权数据预览草稿，并只对绑定的�
       await expect(table.getByRole('cell', { name: String(id), exact: true })).toBeVisible()
     }
   })
-  await test.step('切换数据范围与统一参数仍保留预览结果，窄屏时预览位于配置下方', async () => {
+  await test.step('切换数据范围与统一参数仍保留预览结果，窄屏时编辑与预览分开查看', async () => {
     for (const name of ['统一参数', '基本信息', '数据范围']) {
       const tab = page.getByRole('link', { name, exact: true })
       await tab.click()
       await expect(tab).toHaveAttribute('aria-current', 'page')
       // 基本信息展示规则结果，数据预览隐藏但保留参数与查询结果，切回即恢复。
       if (name === '基本信息') {
-        await expect(preview.getByRole('group', { name: '预览内容' }).getByRole('button')).toHaveText(['结论', '数据', '图表'])
+        await expect(preview.getByRole('group', { name: '预览内容' }).getByRole('button')).toHaveText(['结论', '数据', '图形卡片'])
         await expect(table).toHaveCount(0)
         continue
       }
@@ -109,15 +109,20 @@ test('分析单元详情用实际授权数据预览草稿，并只对绑定的�
       const [left, right] = await Promise.all([editor.boundingBox(), preview.boundingBox()])
       if (!left || !right) return 'hidden'
       if (right.x >= left.x + left.width - 1 && Math.abs(left.y - right.y) <= 1) return 'beside'
-      if (right.y >= left.y + left.height - 1 && Math.abs(left.x - right.x) <= 1) return 'below'
       return 'overlap'
     }
     await expect.poll(layout).toBe('beside')
     await page.setViewportSize({ width: 390, height: 844 })
-    await expect.poll(layout).toBe('below')
+    await expect(preview).toBeHidden()
+    const views = page.getByRole('group', { name: '编辑视图' })
+    await expect(views.getByRole('button')).toHaveText(['编辑', '预览'])
+    await views.getByRole('button', { name: '预览' }).click()
+    await expect(editor).toBeHidden()
     await expect(label).toHaveValue('WEST')
     await expect(table.getByRole('cell', { name: '12001', exact: true })).toBeVisible()
     await page.setViewportSize({ width: 1536, height: 960 })
+    await views.getByRole('button', { name: '并排' }).click()
+    await expect.poll(layout).toBe('beside')
   })
   await test.step('选择未绑定该参数的数据集后，按数据集的固定条件显示四笔库存', async () => {
     const pending = nextQuery('last_batch')
@@ -141,9 +146,10 @@ test('分析单元详情用实际授权数据预览草稿，并只对绑定的�
     await expect(time).toHaveText('2026-11-30 00:00:00')
     await expect(time).toHaveAttribute('datetime', isoTime)
     await expect(time).toHaveAttribute('title', isoTime)
-    await preview.getByRole('button', { name: '关闭预览' }).click()
+    const views = page.getByRole('group', { name: '编辑视图' })
+    await views.getByRole('button', { name: '编辑' }).click()
     await expect(preview).toBeHidden()
-    await page.getByRole('button', { name: '恢复效果预览' }).click()
+    await views.getByRole('button', { name: '并排' }).click()
     await expect(preview.getByRole('table')).toBeVisible()
   })
 })

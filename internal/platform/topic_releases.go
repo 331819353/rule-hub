@@ -388,7 +388,7 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 	}
 	for _, kind := range input.OutputTypes {
 		if !slices.Contains(resultTypes, kind) {
-			return nil, 0, invalid("输出类型仅支持结论、数据与图表", "/outputTypes")
+			return nil, 0, invalid("输出类型仅支持结论、数据与图形卡片", "/outputTypes")
 		}
 	}
 	if occupied := rq.tenant.Resources["conclusion-services"][o.Code]; occupied != nil && service == nil && occupied.DeletedAt == nil {

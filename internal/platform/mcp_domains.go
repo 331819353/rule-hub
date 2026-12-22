@@ -226,7 +226,7 @@ func processStepSchema() body {
 			"with":   body{"type": "string", "description": "join：要关联的数据集（d2… 或加工结果集 p2…，也可以是当前输入本身）"},
 			"on": body{
 				"type":        "array",
-				"description": "join：关联键；left 为当前行字段，right 为对方字段（同名可省略）。对方每个键最多一行，键重复时请先 aggregate 或 filter",
+				"description": "join：关联键；left 为当前行字段，right 为对方字段（同名可省略）。right 须包含对方的唯一键（见 uniqueKey / uniqueKeys），缺少时补上字段、filter 到单一取值，或先 aggregate",
 				"items": body{
 					"type": "object",
 					"properties": body{
@@ -510,6 +510,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 
 	polished := h.effectivePolishedRules()
 	datasets := make([]body, 0, len(job.inputs))
+	keyed := false
 	for _, ds := range job.inputs {
 		cols := make([]body, 0, len(ds.Columns))
 		for _, c := range ds.Columns {
@@ -527,7 +528,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 			}
 			samples = append(samples, row)
 		}
-		datasets = append(datasets, body{
+		entry := body{
 			"id":         ds.ID,
 			"datasetId":  ds.Dataset,
 			"name":       ds.Name,
@@ -535,7 +536,12 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 			"partial":    ds.Partial,
 			"columns":    cols,
 			"sampleRows": samples,
-		})
+		}
+		if ds.keys.locked {
+			entry["uniqueKey"] = ds.key
+			keyed = true
+		}
+		datasets = append(datasets, entry)
 	}
 
 	payload := body{
@@ -548,6 +554,9 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		"polishedRules":     polished,
 		"datasets":          datasets,
 		"parameters":        job.params,
+	}
+	if keyed {
+		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。process_dataset 返回的 uniqueKeys 是结果集可用的唯一键。"
 	}
 	if len(job.params) > 0 {
 		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在 process_dataset / query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
@@ -933,6 +942,8 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 		if json.Unmarshal(raw, &alternative) == nil && substituteParamSteps(alternative.Steps, h.job.params) == nil && h.job.scripts.bind(alternative.Steps) == nil {
 			candidate, e := executeMCPProcessWith(result.ID, input, alternative, h.resolveDataset)
 			if e == nil && equivalentProcessing(result, candidate) {
+				// 两份结果逐行相同，沿用由内置步骤推出的唯一键。
+				candidate.keys = result.keys
 				result, args, rawArgs, composed = candidate, alternative, raw, names
 			}
 		}
@@ -969,6 +980,9 @@ func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit i
 		resp["notice"] = "这些步骤与 " + result.ID + " 完全相同，平台直接沿用该结果，没有新建结果集。若核验未通过，请按失败说明改变步骤，不要重复提交相同的加工。"
 	}
 
+	if keys := keyContext(result.keys); keys != nil {
+		resp["uniqueKeys"] = keys
+	}
 	if overall := overallContext(result.asInput()); overall != nil {
 		resp["overall"] = overall
 	}
@@ -1076,6 +1090,20 @@ func (h *ruleConfigMCPHandler) chainInputs() map[string]string {
 	out := map[string]string{}
 	for scope, id := range h.job.ids {
 		out[id] = scope
+	}
+	return out
+}
+
+// chainKeys 返回编排前锁定的唯一键，与 chainInputs 使用相同的数据集编号；没有锁定时为空。
+func (h *ruleConfigMCPHandler) chainKeys() map[string]datasetKey {
+	if !h.job.fullRows {
+		return nil
+	}
+	out := map[string]datasetKey{}
+	for _, in := range h.job.inputs {
+		if in.keys.locked {
+			out[in.ID] = in.key
+		}
 	}
 	return out
 }
@@ -1862,6 +1890,7 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	report.Recompute = recomputed
 	report.ProcessedDatasets = h.processedSummaries()
 	report.ChainInputs = h.chainInputs()
+	report.ChainKeys = h.chainKeys()
 	report.ChainOperators = h.usedScripts()
 	report.Verification = &verification
 	h.mu.Lock()

@@ -225,7 +225,7 @@ func TestProcessJoinSelfParentAndErrors(t *testing.T) {
 		step mcpProcessStep
 		want string
 	}{
-		{"repeated key", mcpProcessStep{Op: "join", With: "d1", On: []mcpJoinKey{{Left: "ENTITY", Right: "PARENT_ENTITY"}}, Prefix: "x_"}, "aggregate or filter"},
+		{"repeated key", mcpProcessStep{Op: "join", With: "d1", On: []mcpJoinKey{{Left: "ENTITY", Right: "PARENT_ENTITY"}}, Prefix: "x_"}, "无法确定取哪一行"},
 		{"name clash", mcpProcessStep{Op: "join", With: "d2", On: []mcpJoinKey{{Left: "ENTITY"}}, Fields: []string{"ENTITY_NAME"}}, "set prefix"},
 		{"unknown dataset", mcpProcessStep{Op: "join", With: "d9", On: []mcpJoinKey{{Left: "ENTITY"}}}, "unknown dataset"},
 		{"unknown key", mcpProcessStep{Op: "join", With: "d2", On: []mcpJoinKey{{Left: "NOPE"}}}, "unknown key"},

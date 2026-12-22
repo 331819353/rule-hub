@@ -69,6 +69,7 @@ test('分析单元副本移除数据集后，其余数据集仍可按统一参�
     cleanup.unshift(scenes + '/' + code)
     await page.goto(root + '/scenes/' + code)
     const copying = page.waitForResponse(r => new URL(r.url()).pathname === scenes && r.request().method() === 'POST')
+    await page.getByRole('button', { name: '更多', exact: true }).click()
     await page.getByRole('button', { name: '复制为新单元' }).click()
     const copy = await copying
     expect(copy.status()).toBe(201)

@@ -99,7 +99,7 @@ func queryRequestSchema(params, extra body) body {
 	return schema
 }
 
-// typedOutputPaths 是数据或图表接口的路径：查询返回 JSON，数据另有按执行编号翻页的接口。
+// typedOutputPaths 是数据或图形卡片接口的路径：查询返回 JSON，数据另有按执行编号翻页的接口。
 func typedOutputPaths(base string, output serviceOutput, params body, versions []body, accepted any, failed body) body {
 	path := base + "/" + string(output)
 	str := body{"type": "string"}
@@ -242,7 +242,7 @@ func (s *Server) keyOpenAPI(rq *request, key apiKey, topicCode string) (body, er
 		},
 		"responses": body{
 			"200": body{
-				"description": "已完成的结果。结论的 JSON 仅含 title/sections，请求头带 Accept: text/event-stream 时返回 SSE 结论流；数据与图表返回各自接口的 JSON，数据支持 resultId、page、pageSize",
+				"description": "已完成的结果。结论的 JSON 仅含 title/sections，请求头带 Accept: text/event-stream 时返回 SSE 结论流；数据与图形卡片返回各自接口的 JSON，数据支持 resultId、page、pageSize",
 				"content": body{
 					"application/json": body{"schema": executionResultSchema(outputs)},
 					sseContentType:     body{"schema": conclusionSSEStreamSchema()},

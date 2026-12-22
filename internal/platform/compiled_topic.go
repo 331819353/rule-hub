@@ -285,6 +285,7 @@ func (s *Server) composeCompiled(ctx context.Context, rq *request, topic topicCo
 		var lines []string
 		if e != nil {
 			report.Method = "template"
+			noteDegraded(ctx, "综合提示未通过检查，已改用固定模板。", nil, e)
 			lines = []string{"本次综合未通过证据、模型或预算检查，已按固定模板展示。"}
 		} else {
 			for _, x := range choices {

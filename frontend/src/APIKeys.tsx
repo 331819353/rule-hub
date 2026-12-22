@@ -42,6 +42,11 @@ type IssuedCredential = {
   reset?: boolean
 }
 
+/** 调用失败时所处阶段的中文名称，与服务端 stage* 常量对应。 */
+const callStages: Record<string, string> = {
+  prepare: '校验请求', load: '读取与加工数据', compose: '撰写与核对结论', deliver: '复核权限与保存结果',
+}
+
 type KeyCall = {
   requestId: string
   keyId: string
@@ -52,6 +57,11 @@ type KeyCall = {
   topicVersion?: number
   status: number
   errorCode?: string
+  errorStage?: string
+  errorMessage?: string
+  errorDetail?: string
+  /** 调用成功但改用了备用结论时的说明与原因。 */
+  degraded?: string
   durationMs: number
   calledAt: string
 }
@@ -254,7 +264,8 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
           {call.serviceVersion && <small className="subline">接口 v{call.serviceVersion}</small>}</td>
         {showKey && <td className="management-description"><code className="request-id">{call.keyId}</code></td>}
         <td className="numeric"><Badge tone={callStatusTone(call.status)}>{call.status}</Badge>
-          {call.errorCode && <small className="subline management-error-code">{call.errorCode}</small>}</td>
+          {call.errorCode && <small className="subline management-error-code">{call.errorCode}</small>}
+          {call.degraded && <small className="subline">备用结论</small>}</td>
         <td className="numeric">{call.durationMs} ms</td>
         <td className="management-description"><code className="request-id">{call.requestId}</code></td>
         <td><Button className="compact-button" onClick={() => { setDetailCall(call); setCopiedId(''); detailDialog.current?.showModal() }}>
@@ -279,6 +290,10 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
           ['请求接口', <code>{detailCall.method} {detailCall.operation}</code>],
           ['HTTP 状态码', <Badge tone={callStatusTone(detailCall.status)}>{detailCall.status}</Badge>],
           ['错误码', detailCall.errorCode ? <code>{detailCall.errorCode}</code> : '无（调用正常）'],
+          ...(detailCall.errorStage ? [['失败阶段', callStages[detailCall.errorStage] ?? detailCall.errorStage] as [string, string]] : []),
+          ...(detailCall.errorMessage ? [['失败说明', detailCall.errorMessage] as [string, string]] : []),
+          ...(detailCall.errorDetail ? [['内部原因', detailCall.errorDetail] as [string, string]] : []),
+          ...(detailCall.degraded ? [['备用结论', detailCall.degraded] as [string, string]] : []),
           ['总耗时', `${detailCall.durationMs} ms`],
         ]} />
       </div>}

@@ -6,7 +6,7 @@ import { ProcessedData } from './ProcessingChains'
 import { ResultCharts, type ResultChart } from './ResultCharts'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextInput, useLoad } from './ui'
 import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
-import { PreviewProcessingNotice, previewProcessingFailed, runAgentTask, stopAgentTask, type PreviewFallback } from './previewProcessing'
+import { FailureReference, PreviewProcessingNotice, previewProcessingFailed, runAgentTask, stopAgentTask, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
 import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
@@ -40,7 +40,7 @@ type DatasetOutcome = {
 
 export type UnitConclusionResponse = {
   unitConclusion: TopicConclusionReport | null
-  /** 由加工结果生成的图表；chartNotes 说明没有出图的数据集。 */
+  /** 由加工结果生成的图形卡片；chartNotes 说明没有数据的结果与缺少中文名称的字段。 */
   charts?: ResultChart[]
   chartNotes?: string[]
   fallback?: PreviewFallback & { message?: string }
@@ -49,6 +49,7 @@ export type UnitConclusionResponse = {
   draftRevision?: number
   conclusionError?: string
   conclusionCode?: string
+  requestId?: string
   cachedAt?: string
   generatedAt?: string
   /** 本次编排自动开发的算子。 */
@@ -186,6 +187,7 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
         : shown.data.conclusionError ? <Guidance tone="warning">
             <p role="status">本次未能生成分析单元结论。</p>
             <p>原因：{shown.data.conclusionError}</p>
+            <FailureReference code={shown.data.conclusionCode} requestId={shown.data.requestId} />
           </Guidance>
         : <Empty>{shown.data.fallback?.message || '本次分析没有符合规则的结论。'}</Empty>}
     </section>}
@@ -253,14 +255,18 @@ type TopicPreviewResponse = {
   topicConclusion?: TopicConclusionReport
   unitConclusions?: UnitOutcome[]
   conclusionError?: string
+  conclusionCode?: string
+  requestId?: string
+  /** 已有部分结果但任务随后失败时的错误，仅在页面内使用。 */
+  failure?: unknown
   notices?: string[]
 }
 
-const topicPreviewViews = [['conclusion', '结论'], ['data', '数据'], ['chart', '图表']] as const
+const topicPreviewViews = [['conclusion', '结论'], ['data', '数据'], ['chart', '图形卡片']] as const
 type TopicPreviewView = (typeof topicPreviewViews)[number][0]
 type TypedView = Exclude<TopicPreviewView, 'conclusion'>
 
-/** 数据与图表预览的结果，与对外的数据接口、图表接口结构一致；数据为预览上限内的行，在页面内分页。 */
+/** 数据与图形卡片预览的结果，与对外的数据接口、图形卡片接口结构一致；数据为预览上限内的行，在页面内分页。 */
 type TypedResult = {
   datasets?: { sectionCode: string; sectionTitle: string; name: string; columns: { field: string; name: string; type: string }[]; rows: JsonObject[]; total: number }[]
   charts?: ResultChart[]
@@ -269,18 +275,18 @@ type TypedResult = {
 /** body 为取得结果时的请求内容，用于判断配置或检索条件之后是否改过。 */
 type TypedPreview = { body: string; loading: boolean; result?: TypedResult; generatedAt?: string; error?: unknown }
 
-/** 图表页签的内容：图表列表，以及没有出图的数据集说明。分析单元与主题共用。 */
+/** 图形卡片页签的内容：图形卡片列表，以及补充说明。分析单元与主题共用。 */
 export function ChartView({ charts, notes }: { charts?: ResultChart[]; notes?: string[] }) {
   return <div className="fields">
-    {charts?.length ? <ResultCharts charts={charts} /> : <Empty>加工后的数据没有适合绘图的分组。</Empty>}
+    {charts?.length ? <ResultCharts charts={charts} /> : <Empty>本次结果没有可绘制的数据。</Empty>}
     {!!notes?.length && <Guidance><ul className="topic-preview-notes">{notes.map((note, index) => <li key={index}>{note}</li>)}</ul></Guidance>}
   </div>
 }
 
-/** 展示数据或图表页签的内容；刷新期间保留上次结果，避免界面跳动。 */
+/** 展示数据或图形卡片页签的内容；刷新期间保留上次结果，避免界面跳动。 */
 function TypedPreviewContent({ view, preview, stale, retry }: { view: TypedView; preview: TypedPreview; stale: boolean; retry: () => void }) {
   const { result, loading, error, generatedAt } = preview
-  if (!result) return error ? <ErrorNotice error={error} retry={retry} /> : <Loading label={view === 'data' ? '正在执行算子链路并读取加工后的数据' : '正在由加工后的数据生成图表'} />
+  if (!result) return error ? <ErrorNotice error={error} retry={retry} /> : <Loading label={view === 'data' ? '正在执行算子链路并读取加工后的数据' : '正在由加工后的数据生成图形卡片'} />
   return <div className="fields" aria-busy={loading}>
     {error ? <ErrorNotice error={error} retry={retry} /> : null}
     <small>{loading ? '正在刷新…' : `生成于 ${formatTime(generatedAt ?? '')}${stale ? ' · 配置或检索条件已修改，点击「刷新」更新' : ''}`}</small>
@@ -329,8 +335,13 @@ function TopicPreviewResults({ result, fromHistory, generatedAt, sectionNames }:
     {fromHistory
       ? <small className="history-stamp"><History size={16} aria-hidden />历史预览{timestamp ? ' · 生成于 ' + formatTime(timestamp) : ''}</small>
       : timestamp ? <small>生成于 {formatTime(timestamp)}</small> : null}
-    {limited && <Guidance><p role="status">{hasConclusions
-      ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p></Guidance>}
+    {result.failure ? <PreviewProcessingNotice error={result.failure}
+        fallback={hasConclusions ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'} />
+      : limited && <Guidance tone={result.conclusionError ? 'warning' : 'info'}>
+        <p role="status">{hasConclusions ? '本次分析结论暂未完整生成，可查看已有结果。' : '本次分析结论暂未完整生成。'}</p>
+        {result.conclusionError && <p>原因：{result.conclusionError}</p>}
+        <FailureReference code={result.conclusionCode} requestId={result.requestId} />
+      </Guidance>}
     <section className="card-stack" aria-label="分析结论">
       {result.topicConclusion && <TopicConclusion report={result.topicConclusion} sectionNames={sectionNames} />}
       {unitOutcomes.length > 0 && <UnitOutcomes units={unitOutcomes} collapsed={Boolean(result.topicConclusion)} sectionNames={sectionNames} />}
@@ -340,7 +351,7 @@ function TopicPreviewResults({ result, fromHistory, generatedAt, sectionNames }:
   </div>
 }
 
-export function TopicEffectPreview({ path, exists, csrf, active: _active, config, draftRevision, valid, units, assets, editorId, closeAction }: {
+export function TopicEffectPreview({ path, exists, csrf, active: _active, config, draftRevision, valid, units, assets, editorId }: {
   path: string
   exists: boolean
   csrf: string
@@ -352,7 +363,6 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
   assets: ReturnType<typeof useLoad<ParameterAsset[]>>
   editorId?: string
   versionKey: string
-  closeAction: ReactNode
 }) {
   const previewHintId = useId()
   const [historyState, setHistoryState] = useState<TopicHistoryState>(() => exists ? { status: 'loading' } : { status: 'loaded', exists: false })
@@ -381,7 +391,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
 
   const body = !search?.error ? buildPreviewBody(params) : undefined
 
-  // 数据与图表按页签读取，不生成结论；首次打开时自动读取，之后由用户刷新。
+  // 数据与图形卡片按页签读取，不生成结论；首次打开时自动读取，之后由用户刷新。
   const [view, setView] = useState<TopicPreviewView>('conclusion')
   const [typed, setTyped] = useState<Partial<Record<TypedView, TypedPreview>>>({})
   const typedRequests = useRef<Partial<Record<TypedView, AbortController>>>({})
@@ -497,7 +507,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
         if (signal.aborted || !begun) return
         if (retained && previewProcessingFailed(error)) {
           const fallback = retained.fallback ?? { mode: 'sample-only' }
-          setRunState({ status: 'complete', data: { ...retained, fallback }, fromHistory: false })
+          setRunState({ status: 'complete', data: { ...retained, fallback, failure: error }, fromHistory: false })
         } else {
           setRunState({ status: 'error', error })
         }
@@ -549,7 +559,6 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
       onClick={() => triggerGenerate(hasHistory || hasDisplayedResult)}>
       {running ? '正在生成…' : hasHistory || hasDisplayedResult ? '重新生成预览' : '生成预览'}
     </Button>}
-    {closeAction}
   </>}>
     <div className="fields topic-preview-body">
       <div className="preview-view-switch" role="group" aria-label="预览内容">{topicPreviewViews.map(([id, name]) =>
@@ -597,7 +606,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
       {/* 生成期间显示执行日志，结论出现后隐藏；没有结论时保留，便于查看停在哪一步。 */}
       {!typedView && (running || activity.length > 0 && !concluded) && <PiAgentActivity pages={activity} running={running} task="主题预览"
         onStop={exists ? () => stopAgentTask(path + '/effect-preview', csrf) : undefined} />}
-      {typedView ? !hasUnits ? <Empty>添加分析单元后可查看{typedView === 'data' ? '数据' : '图表'}。</Empty>
+      {typedView ? !hasUnits ? <Empty>添加分析单元后可查看{typedView === 'data' ? '数据' : '图形卡片'}。</Empty>
         : !exists ? <Empty>主题自动保存后可查看。</Empty>
         : typedPreview ? <TypedPreviewContent view={typedView} preview={typedPreview} stale={body !== undefined && body !== typedPreview.body} retry={() => void loadTyped(typedView, body ?? typedPreview.body)} />
         : duplicate ? <Guidance tone="warning">引用单元的检索参数 {duplicate} 声明冲突。</Guidance>

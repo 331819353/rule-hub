@@ -263,6 +263,12 @@ func (s *Server) validateSceneConfig(rq *request, cfg engine.Config) error {
 				}
 				issues = append(issues, problem)
 			}
+			for j, id := range dataset.UniqueKey {
+				if id == apiRowKeyFieldID || slices.Index(dataset.UniqueKey, id) != j || !slices.ContainsFunc(binding.Table.Fields, func(f engine.Field) bool { return f.ID == id }) {
+					issues = append(issues, engine.Issue{Code: "INVALID_CONFIGURATION", Message: "唯一键须选择该数据集中不重复的字段",
+						Field: fmt.Sprintf("/config/datasets/%d/uniqueKey/%d", i, j)})
+				}
+			}
 			issues = append(issues, s.datasetAPIInputIssues(rq, dataset, binding, i)...)
 		}
 	}

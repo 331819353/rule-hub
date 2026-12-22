@@ -439,7 +439,8 @@ func processComparePeriod(rows []processedRow, columns []engine.Column, step mcp
 	for i, r := range rows {
 		k := rowKey(r.data, keys) + "\x01" + strings.TrimSpace(cellText(r.data[period]))
 		if _, dup := index[k]; dup {
-			return nil, nil, nil, fmt.Errorf("rows %d and %d share the same partitionBy keys and period %q; aggregate first or add the distinguishing field to partitionBy", index[k]+1, i+1, cellText(r.data[period]))
+			return nil, nil, nil, fmt.Errorf("第 %d 行与第 %d 行的分组字段与期间相同（%s），无法确定以哪一行为准。请先 aggregate，或把区分字段加入 partitionBy", index[k]+1, i+1,
+				describeKey(r.data, append(slices.Clone(keys), period)))
 		}
 		index[k] = i
 	}

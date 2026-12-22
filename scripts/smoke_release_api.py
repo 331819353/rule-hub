@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """以一组临时 API 凭据实测已发布主题的对外接口，结束时撤销凭据并确认票据随即失效。
 
-覆盖换票与拒绝、参数契约、数据分页、图表、结论流、异步幂等与历史取回、越权主题、密码重置和撤销。
+覆盖换票与拒绝、参数契约、数据分页、图形卡片、结论流、异步幂等与历史取回、备用结论识别、越权主题、密码重置和撤销。
 凭据只授权指定主题，用户名、密码与票据都不输出也不写盘。会调用配置的模型。
 用法：python3 -B scripts/smoke_release_api.py [--topic biz_monthly_review] [--param 参数名=值] [--variant 参数名=值] [--expect 文本] [--save 目录]
 """
@@ -58,7 +58,7 @@ def omitted_matches_default(client, topic, ticket, params):
 
 
 def check_data(client, topic, ticket, params, variant, save):
-    """首页、翻页与整页结果逐行一致；图表序列与类目等长；各次返回不带内部凭据字段。"""
+    """首页、翻页与整页结果逐行一致；图形卡片序列与类目等长，并附可嵌入的卡片；各次返回不带内部凭据字段。"""
     first = call(client, "POST", topic + "/data", ticket, {"params": params, "pageSize": 50})
     whole = call(client, "POST", topic + "/data", ticket, {"params": params, "pageSize": 1000})
     for part, full in zip(first["datasets"], whole["datasets"]):
@@ -69,12 +69,20 @@ def check_data(client, topic, ticket, params, variant, save):
         require(len(rows) == part["total"] and rows == full["rows"], part["resultId"] + " 分页与整页一致")
     if save:
         (save / "data.json").write_text(json.dumps(whole["datasets"], ensure_ascii=False))
-    charts = call(client, "POST", topic + "/charts", ticket, {"params": params})["charts"]
-    require(charts and all(len(s.get("values", s.get("data", []))) == len(c["categories"]) for c in charts for s in c["series"]), "图表序列与类目等长")
+    result = call(client, "POST", topic + "/charts", ticket, {"params": params})
+    charts = result["charts"]
+    require(charts and all(len(s.get("values", s.get("data", []))) == len(c["categories"]) for c in charts for s in c["series"]), "图形卡片序列与类目等长")
+    for chart in charts:
+        card = chart["html"]
+        require(card.startswith("<section") and card.endswith("</section>") and "<table" in card and "<script" not in card.lower() and "http" not in card, "每张图附可独立嵌入的完整卡片")
+    saved = call(client, "GET", f"{topic}/executions/{result['executionId']}", ticket)["charts"]
+    require([c["html"] for c in saved] == [c["html"] for c in charts], "按执行编号取回的卡片与首次返回一致")
+    if save:
+        (save / "charts.json").write_text(json.dumps(charts, ensure_ascii=False))
     if variant:
         other = call(client, "POST", topic + "/data", ticket, {"params": variant, "pageSize": 1000})
         require([d["rows"] for d in other["datasets"]] != [d["rows"] for d in whole["datasets"]], "更换参数后数据随之变化")
-    print(f"PASS 数据 {len(first['datasets'])} 份（最多 {max(d['totalPages'] for d in first['datasets'])} 页），图表 {len(charts)} 张", flush=True)
+    print(f"PASS 数据 {len(first['datasets'])} 份（最多 {max(d['totalPages'] for d in first['datasets'])} 页），图形卡片 {len(charts)} 张", flush=True)
 
 
 def check_stream(client, topic, ticket, params, expected, save):
@@ -83,7 +91,7 @@ def check_stream(client, topic, ticket, params, expected, save):
     text = re.sub(r"<[^>]+>", "", answer).replace(",", "")
     if save:
         (save / "conclusion-stream.html").write_text(answer)
-    require(len(text) > 200 and "<script" not in answer.lower(), "结论正文完整")
+    require(len(text) > 200 and "<script" not in answer.lower(), "结论正文完整，实际返回：" + text[:200])
     for word in expected:
         require(word in text, f"结论缺少 {word}")
     for leak in ("executionId", "datasetId", "evidence", "ds_", "tbl_", "fld_"):
@@ -115,6 +123,15 @@ def check_async(client, topic, ticket, params, save):
     return history
 
 
+def check_log(admin, key):
+    """改用备用结论的调用仍返回成功，须从调用日志中识别，不能算通过。按接口筛选，避免被大量翻页记录挤出首页。"""
+    logged = [c for c in admin.admin("GET", key + "/logs?q=conclusions&statusGroup=2xx")["items"] if c["operation"] == "conclusions"]
+    require(any(c["status"] == 200 for c in logged), "调用日志包含本次结论调用")
+    degraded = [f"{c['method']}：{c['degraded']}" for c in logged if c.get("degraded")]
+    require(not degraded, f"改用了备用结论：{degraded}")
+    print("PASS 同步与异步结论均按设计思路完成，没有改用备用结论", flush=True)
+
+
 def main():
     """签发、实测、重置、撤销。无论中途是否失败都会撤销凭据。"""
     parser = argparse.ArgumentParser()
@@ -128,7 +145,7 @@ def main():
     admin = Client(URL)
     admin.login("primary")
     topic = "/api/v1/topics/" + args.topic
-    # 凭据只订阅结论；数据与图表接口随发行版开放，无需也不能单独订阅。
+    # 凭据只订阅结论；数据与图形卡片接口随发行版开放，无需也不能单独订阅。
     issued = admin.admin("POST", "/api-keys", {"name": "本机对外接口实测 " + uuid4().hex[:8],
                          "topics": [{"scope": SCOPE, "code": args.topic, "outputTypes": ["conclusions"]}]}, status=201)
     key = "/api-keys/" + issued["keyId"]
@@ -168,6 +185,7 @@ def main():
         call(admin, "GET", history, ticket, status=401, error="INVALID_TICKET")
         admin.request("POST", "/api/v1/auth/token", {"username": credentials[0], "password": credentials[1]}, status=401, error="INVALID_CREDENTIALS")
     print("PASS 撤销后票据与密码均失效", flush=True)
+    check_log(admin, key)
     require(not differing, f"省略参数与显式传入默认值的结果不同：{differing}")
 
 

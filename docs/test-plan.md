@@ -8,10 +8,10 @@
 | --- | --- | --- |
 | 后端离线检查 | `scripts/check-rulehub` | 不启动外部数据服务，检查引擎、平台、连接器和应用入口，构建全部 Go 包 |
 | Oracle 试点 | `python3 -B scripts/seed_rulehub_pilots.py --apply` | 仅对已核准的共享实例装载项目表。复跑不覆盖已有行，先核对表身份和预期行数 |
-| 经营分析模拟数据 | `python3 -B scripts/business_analysis_fixtures.py --apply` | 重建共享 MySQL、StarRocks 中以 `rulehub_biz_` 开头的项目表（区域、产品线、渠道明细，预算、费用、同比与年内走势），不影响其他表。`--expected` 输出独立计算的期望值，用于核对结论、数据与图表 |
+| 经营分析模拟数据 | `python3 -B scripts/business_analysis_fixtures.py --apply` | 重建共享 MySQL、StarRocks 中以 `rulehub_biz_` 开头的项目表（区域、产品线、渠道明细，预算、费用、同比与年内走势），不影响其他表。`--expected` 输出独立计算的期望值，用于核对结论、数据与图形卡片 |
 | 经营分析矩阵 | 先运行 `python3 -B scripts/business_matrix_reference.py > <证据目录>/reference.json`，再以 `RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080`、`RULEHUB_E2E_BROWSER_CHANNEL=chrome`、`RULEHUB_MATRIX_ROUND=<轮次>`、`RULEHUB_MATRIX_OUT=<证据目录>` 在 `frontend` 运行 `node node_modules/@playwright/test/cli.js test business-matrix.spec.ts --workers 3` | 普通成员从零建立 7 个单元、3 个多单元主题并发布重开，覆盖 MySQL、StarRocks 与筛选数据集、双维度、比率、占比、同比、汇总后筛选及元与万元混用。逐格比对独立 SQL 的期望值、顺序与最高最低说法；会调用配置的模型并留下测试单元 |
 | 跨账号隔离 | `python3 -B scripts/smoke_isolation.py` | 以两个本机测试账号核对他人单元与主题的读取、预览、修改、发布、转移和删除均被拒绝，清单不含他人内容，预览结论按操作人隔离，缺少防伪令牌的写入被拒绝。只操作本次新建并在结束时删除的临时对象 |
-| 对外接口 | `python3 -B scripts/smoke_release_api.py --param biz_period=2026-11 --variant biz_period=2026-08` | 签发一组只授权指定主题的临时 API Key，核对换票与拒绝、授权范围、数据分页、图表、结论流、异步幂等与历史取回、省略参数等于默认值、重置密码与撤销后失效，结束时撤销凭据。签发前须取得同意，会调用配置的模型 |
+| 对外接口 | `python3 -B scripts/smoke_release_api.py --param biz_period=2026-11 --variant biz_period=2026-08` | 签发一组只授权指定主题的临时 API Key，核对换票与拒绝、授权范围、数据分页、图形卡片、结论流、异步幂等与历史取回、省略参数等于默认值、重置密码与撤销后失效，结束时撤销凭据。签发前须取得同意，会调用配置的模型 |
 | Oracle 编排 | `python3 -B scripts/smoke_oracle_orchestration.py` | 普通成员以共享 Oracle 试点表建立临时单元，经润色与编排后逐格比对直接查询的结果。会调用配置的模型 |
 | 数据库核验 | 在已接入 `mock-data` 的 Go 构建环境传入 `RULEHUB_ORACLE_PASSWORD` 和 `RULEHUB_VERIFY_ORACLE=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestOraclePilot'` | 两个月逐一核对门店、国内和海外预算。断言对错误分支、错置金额和对象的拒绝 |
 | 本机管理端验收 | `python3 -B scripts/smoke_rulehub_review.py` | 见 [README](../README.md) 的连接配置。首次仅创建两个本机验收版本，验证必填确认、过期摘要和幂等。以后复用已发布对象核对范围、试算和版本，不重复发布 |
@@ -50,7 +50,7 @@
 | 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示、样式渲染），样式渲染卡片带结构化 `renders` 且字段在字典中（`TestPolishRenderIssues`），结果不含算子链；发布明细表按渲染规则逐行套色、智能体结论表格逐行核对（`TestRenderDetailRows`、`TestCheckConclusionRenders`），渲染规则不要求算子链覆盖（`TestRenderedRulesNeedNoChain`）；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
 | 规则独立复核技能 | 同一润色请求未命中缓存时自动执行 | `rule-review` 技能经 `/internal/v1/mcp/rule-review` 只读取规则文字与字段字典，请求不含润色者的断言（`TestSkillReviewer`）；缺少规则、字段不在字典或条件无法解析的提交被逐条退回（`TestRuleReviewSubmit`）；表述断言的修订交回 `rule-polish` |
 | 单元、链路与 Release | 依次发布单元、编排并发布链路、发布主题与 R1；修改规则后只发布单元，再重新编排发布链路并发布 R2，最后切回 R1；另用同一 API Key 以 `serviceVersion` 分别调用 | 主题发布不开放接口；链路未跟上时主题沿用旧组合且 Release 返回 `422 RELEASE_BLOCKED`；R1 始终使用锁定的单元与链路，切换后默认调用随之改变；被锁定的单元版本不能下线 |
-| 对外接口拆分与分页 | 以同一 API Key 分别调用 `/conclusions`、`/data`、`/charts`，并测试异步执行后取回；用返回的 `executionId` 逐页读取 `/data/{executionId}` 直到末页；再取消「数据」后重新发布重试 | 结论为 SSE，数据与图表为 JSON；各页行数相加等于 `total` 且无重复；向 `/conclusions` 传 `type: "data"` 返回 400，未开放的接口返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
+| 对外接口拆分与分页 | 以同一 API Key 分别调用 `/conclusions`、`/data`、`/charts`，并测试异步执行后取回；用返回的 `executionId` 逐页读取 `/data/{executionId}` 直到末页；再取消「数据」后重新发布重试 | 结论为 SSE，数据与图形卡片为 JSON；各页行数相加等于 `total` 且无重复；向 `/conclusions` 传 `type: "data"` 返回 400，未开放的接口返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
 | 单元版本的结论样式 | 发布含规则的单元后调用 `GET .../scenes/{code}/versions/{version}/conclusion`，再重新编排草稿后重试；另用数据授权不同的账号读取 | 始终返回发布时的结论且 `matched` 为真；授权不一致时返回 `exists:false` |
 | 分析单元规则结论预览 | 调用 `POST .../scenes/{code}/rule-conclusion-preview`（带 `Accept: application/x-ndjson`） | Go 签发短时 `Scoped Execution Token` 调度 DeerFlow 智能体（`skill: "rule-configuration"`），通过 `/internal/v1/mcp/rule-config` 的 `get_unit_context`、`query_dataset`、`submit_unit_conclusion` 产出通过行号与数字溯源校验的 `unitConclusion` |
 | 长期账号密码换票与对外 SSE 结论查询 | 签发长期 API Key（无过期时间），调用 `POST /api/v1/auth/token` 换票；以错误密码、原始密码、有效票据调用 `POST /api/v1/topics/{code}/conclusions`；再分别执行密码重置与撤销 | 换票返回 `200 {accessToken:"rht_...", tokenType:"Bearer", expiresIn, expiresAt}`；错误密码与原始密码直调均返回 `401`；有效票据返回 `Content-Type: text/event-stream` 且只推送单行 `data:` JSON 的 `{"event":"message","answer":...}` 事件，逐 token 推送 HTML 增量，连接关闭即结束，无原始行/证据/元数据泄露；密码重置或撤销后旧票据立即返回 `401`；异步提交返回 `202` 且 `executionId` 重取仅返回纯净结论 |
@@ -161,3 +161,5 @@ RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_LARGE_SCAN=1 go test -tags rulehub_integration
 - 两条路径分别覆盖直接绑定和目录基础、过滤数据集。检查 JSON 解码、版本和章节、统一查询和必填约束、参数映射、每页取数、第二页暂时失败重试、同源两年份独立扫描、相同分支复用、聚合、自关联、阈值与结果行数。独立 SQL 校核交付表。错误参数不能触发任何读取。
 - 部署到当前本机实例后运行 `python3 -B scripts/smoke_centers.py --rules --relations`。这会使用既有试点、调用配置的 Agent、发布临时业务对象并在验收后清理。检查试算凭证、异步任务、修改默认值后的历史版本、自定义算子参数、参数契约、OpenAPI、错误请求、SSE、幂等提交及历史回放。与浏览器验收分开运行。
 - `frontend/e2e/centers.spec.ts` 在真实编辑器选择参数并在光标处插入引用，输入取首项的参数后只应显示一行。试算明细应列出编码、使用步骤和取值来源，不显示实参值。
+- 唯一键锁定：`go test ./internal/platform -run "LockDatasetKey|JoinRequiresLockedKey|ReplayJoinAfterNewRows|ChainKeysFrozen"` 覆盖键的取得顺序、编排时退回不稳定的关联与同环比、发布后新增数据的重放，以及旧预览须重新编排。
+- 失败原因：`go test ./internal/apiconnection ./internal/platform -run "FailureReason|ReplayFailure|ReplayReason|UnitError|ChainRunErrorExplains|NamedMismatch|InternalCause"` 覆盖原因定位、单元标题、字段名授权与内部信息不外泄；`npx playwright test failure-notice.spec.ts` 覆盖页面显示。

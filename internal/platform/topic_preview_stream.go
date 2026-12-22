@@ -49,6 +49,7 @@ func (stream *previewStream) finish(data any, err error) {
 	frame := body{"type": "complete", "data": data}
 	if err != nil {
 		p := asProblem(err)
+		logFailure(stream.requestID, p)
 		frame = body{"type": "error", "status": p.Status, "requestId": stream.requestID, "error": p}
 	}
 	_ = json.NewEncoder(stream.w).Encode(frame)

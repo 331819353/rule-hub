@@ -143,6 +143,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       await page.goto('/topics')
       await expect(page.getByRole('link', { name: privateTopic, exact: true })).toBeVisible()
       await page.getByRole('link', { name: adminTopic, exact: true }).click()
+      await page.getByRole('button', { name: '更多', exact: true }).click()
       await page.getByRole('button', { name: '移交所属人', exact: true }).click()
       const transfer = page.getByRole('dialog', { name: '移交所属人' })
       await transfer.getByLabel('新所属人').selectOption(memberSession.user.userId)
@@ -151,6 +152,7 @@ test('统一参数经配置、保存、刷新和发布后按类型筛选', async
       await memberPage.goto('/topics')
       await memberPage.getByRole('link', { name: adminTopic, exact: true }).click()
       await expect(memberPage.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
+      await memberPage.getByRole('button', { name: '更多', exact: true }).click()
       await expect(memberPage.getByRole('button', { name: '移交所属人', exact: true })).toHaveCount(0)
       await memberAPI('PUT', '/topics/ownership_admin/draft', { draftRevision: 1, config: { name: '已移交后修改', sections: [] } })
 

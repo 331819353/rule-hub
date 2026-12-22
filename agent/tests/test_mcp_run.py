@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
 from rulehub_agent.conclusion_stream import ConclusionHtmlStream, ConclusionStreamParser, conclusion_answer_html, public_conclusion
+from rulehub_agent import mcp_run
 from rulehub_agent.mcp_client import McpTool
 from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, RunState, run_mcp_skill
 
@@ -50,6 +51,7 @@ class ScriptedModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=self._next(messages))])
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        drop = self.script.pop(0)["drop"] if self.script and "drop" in self.script[0] else None
         message = self._next(messages)
         mid = f"run-{len(self.seen)}"
         if message.content:
@@ -62,6 +64,10 @@ class ScriptedModel(BaseChatModel):
                 if n == 0:
                     chunk.update(name=call["name"], id=call["id"])
                 yield ChatGenerationChunk(message=AIMessageChunk(content="", id=mid, tool_call_chunks=[chunk]))
+                if drop is not None and n == len(pieces) // 2:
+                    # 传到一半时断开：脚本放回原处，重发时返回同一条回复。
+                    self.script.insert(0, {"calls": [(c["name"], c["args"]) for c in message.tool_calls]})
+                    raise drop
 
 
 class FakeMcp:
@@ -223,6 +229,49 @@ async def unauthorized() -> None:
     raise AssertionError("expected failure")
 
 
+async def reconnects() -> None:
+    """模型连接在传输途中断开时只重发当前请求：工具不重复执行，半截结论作废；超时与持续中断仍按失败上报。"""
+    delays, mcp_run.MODEL_RECONNECT_DELAYS = mcp_run.MODEL_RECONNECT_DELAYS, (0.0, 0.0, 0.0)
+    lost = httpx.RemoteProtocolError("peer closed connection without sending complete message body (incomplete chunked read)")
+    try:
+        script = [
+            {"calls": [("get_unit_context", {})]},
+            {"drop": lost}, {"calls": [("query_dataset", {"x": "abcdefghijklmnopqrst"})]},
+            {"drop": lost}, {"calls": [("submit_unit_conclusion", CONCLUSION)]},
+        ]
+        model, mcp = ScriptedModel(script=script, seen=[]), FakeMcp(reject_first_submit=False)
+        deltas: list[Any] = []
+        events = RunEvents(delta=deltas.append, reset=deltas.clear)
+        result = await run_mcp_skill(request(), "x", events, model=model, transport=httpx.MockTransport(mcp.handler))
+        assert result["title"] == CONCLUSION["title"], result
+        assert [c[0] for c in mcp.calls] == ["get_unit_context", "query_dataset", "submit_unit_conclusion"], mcp.calls
+        assert len(model.seen) == 5 and model.seen[1] == model.seen[2] and model.seen[3] == model.seen[4], len(model.seen)
+        stream = ConclusionHtmlStream()
+        html = "".join(stream.push(d) for d in deltas) + stream.finish()
+        assert html == conclusion_answer_html(public_conclusion(CONCLUSION)), html
+
+        class Broken(ScriptedModel):
+            """每次请求都以同一错误失败。"""
+
+            error: Any
+
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                self.seen.append(messages)
+                raise self.error
+                yield
+
+        for error, attempts in ((lost, 4), (httpx.ReadTimeout("slow"), 1), (ValueError("bad"), 1)):
+            broken = Broken(script=[], seen=[], error=error)
+            try:
+                await run_mcp_skill(request(), "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp().handler))
+            except RunFailure as failure:
+                assert failure.reason == "model_stopped" and len(broken.seen) == attempts, (error, failure, len(broken.seen))
+            else:
+                raise AssertionError("expected failure")
+    finally:
+        mcp_run.MODEL_RECONNECT_DELAYS = delays
+
+
 async def turn_limit() -> None:
     model = ScriptedModel(script=[], seen=[])
     try:
@@ -314,6 +363,7 @@ async def main() -> None:
     repeated_calls()
     await happy_path()
     await unauthorized()
+    await reconnects()
     await turn_limit()
     await other_skills()
     await recompute_wrap_up()

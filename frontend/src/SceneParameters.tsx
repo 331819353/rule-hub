@@ -4,7 +4,7 @@ import { inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { admin, arrayValue, isAPITable, objectValue, type Field, type JsonObject, type SourceTable } from './api'
 import { formatParameterValue, parameterBindingShape, parameterDatasetId, parameterTypeLabel, parameterTypes, rangeParameterTypes, unitParameterBindings, type ParameterAsset, type ParameterValuePair, type UnitParameterBinding, type UnitParameterTarget } from './parameterAssetConfig'
 import { sceneDatasetNames, sceneDatasets, useAllQueryInputs, withSceneDatasets, type SceneDataset, type SceneDatasetAPIInputParam, type SceneEditProps } from './SceneFields'
-import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, RemoveButton, Select, TableScroll, TextInput, useLoad } from './ui'
+import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, RemoveButton, Select, TableScroll, TextInput, useLoad } from './ui'
 
 const comparisons = { eq: '等于', neq: '不等于', gte: '大于等于', gt: '大于', lte: '小于等于', lt: '小于' }
 const bindingComparisons: Record<string, string> = { ...comparisons, in: '属于清单（多选）', notIn: '不属于清单（多选）', between: '落在区间内' }
@@ -622,22 +622,21 @@ function DatasetParameterCard({ dataset, config, base, tables, assets, readOnly,
     dataset.tableId === scope.tableId)
   const legacyBindings = arrayValue<JsonObject>(config.parameterBindings)
   const hasValueMap = dbTargets.some(item => usesValueMap(item.target))
+  // 用法说明收在标题旁的问号中，各数据集卡片只显示配置本身；没有可关联项时才在正文说明原因。
+  const usage = apiTable
+    ? offered.length ? '选择入参后可关联一个或多个统一参数。按数据源配置的格式发送，过滤值在前，统一参数按添加顺序接在后面。' : undefined
+    : allFields.length ? '选择结果表字段后可关联一个或多个统一参数。调用方按参数编码传值，可按比较方式、值映射和数据集默认值筛选该数据集。' : undefined
 
   return <section className="editor-item" data-wide={hasValueMap || undefined}>
     <div className="inline-heading">
-      <div className="control-row"><h3>{name}</h3>
+      <div className="control-row"><h3>{name}</h3><HelpTip text={usage} label={name + '参数说明'} />
         <Badge>{apiTable ? usedInputs.length + ' 个可控参数' : usedFields.length + ' 个可控字段'}</Badge>
       </div>
       {!readOnly && (apiTable
         ? canAddInput && <AddButton onClick={() => addSlot(openSlot!)}>添加可控参数</AddButton>
         : canAddField && <AddButton onClick={() => addSlot(openFieldSlot!)}>添加可控字段</AddButton>)}
     </div>
-    {apiTable ? <Guidance>{offered.length
-      ? '选择入参后可关联一个或多个统一参数。按数据源配置的格式发送，过滤值在前，统一参数按添加顺序接在后面。'
-      : '此数据源没有可关联的固定查询参数。如需对外传参，可在数据源中添加。'}</Guidance>
-      : <Guidance>{allFields.length
-        ? '选择结果表字段后可关联一个或多个统一参数。调用方按参数编码传值，可按比较方式、值映射和数据集默认值筛选该数据集。'
-        : '此结果表没有可关联的字段。'}</Guidance>}
+    {!usage && <Guidance>{apiTable ? '此数据源没有可关联的固定查询参数。如需对外传参，可在数据源中添加。' : '此结果表没有可关联的字段。'}</Guidance>}
     {apiTable && !inputRows.length && <Empty>此数据集尚未添加可控参数。</Empty>}
     {apiTable && inputRows.map((input, row) => {
       // Parameters attached through their own bindings still show up here; the

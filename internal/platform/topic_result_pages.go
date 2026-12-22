@@ -155,7 +155,7 @@ func loadResultPage(ctx context.Context, tx pgx.Tx, executionID string, headers 
 	return out, nil
 }
 
-// storedResult 是执行记录中的数据或图表结果。
+// storedResult 是执行记录中的数据或图形卡片结果。
 type storedResult struct {
 	Type     string            `json:"type"`
 	Title    string            `json:"title"`
@@ -164,7 +164,7 @@ type storedResult struct {
 	Notes    []string          `json:"notes"`
 }
 
-// storedTypedResult 读取执行记录中的数据或图表结果；结论记录返回假。
+// storedTypedResult 读取执行记录中的数据或图形卡片结果；结论记录返回假。
 func storedTypedResult(raw json.RawMessage) (storedResult, bool) {
 	var result storedResult
 	if json.Unmarshal(raw, &result) != nil {

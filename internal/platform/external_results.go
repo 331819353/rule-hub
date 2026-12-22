@@ -49,7 +49,7 @@ type conclusionQuery struct {
 // resultPage 校验请求选用的字段与所调用的接口一致，并返回数据接口要读取的页。
 func (q conclusionQuery) resultPage(output serviceOutput) (resultPage, error) {
 	if q.Type != "" && q.Type != outputResultTypes[output] {
-		return resultPage{}, issue(400, "INVALID_PARAMETERS", "结论、数据、图表是独立的接口，请分别调用 /conclusions、/data、/charts，不再通过 type 选择", "/type")
+		return resultPage{}, issue(400, "INVALID_PARAMETERS", "结论、数据、图形卡片是独立的接口，请分别调用 /conclusions、/data、/charts，不再通过 type 选择", "/type")
 	}
 	if output != outputData && (q.ResultID != "" || q.Page != nil || q.PageSize != nil) {
 		return resultPage{}, issue(400, "INVALID_PARAMETERS", "resultId、page 与 pageSize 仅用于数据接口 /data", "/page")
@@ -177,7 +177,7 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 // ONLY the final conclusion via Server-Sent Events (text/event-stream) with
 // periodic ": keep-alive" heartbeats while generating. Async worker jobs
 // (rq.agentJob != nil) compute and persist the same conclusion-only payload
-// without writing SSE events. output 为数据或图表时不生成结论，以 JSON 返回，见 deliverTypedResult。
+// without writing SSE events. output 为数据或图形卡片时不生成结论，以 JSON 返回，见 deliverTypedResult。
 func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, allowed []int, explicit int, topicCode, tokenDigest string, output serviceOutput) (body, error) {
 	var input conclusionQuery
 	if err := rq.decode(&input); err != nil || input.Params == nil {
@@ -229,7 +229,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if rq.agentJob != nil {
 		timeout = asyncStreamTimeout
 	}
-	requestCtx := rq.r.Context()
+	rq.degraded = &degradation{}
+	requestCtx := withDegradation(rq.r.Context(), rq.degraded)
 	ctx, cancel := context.WithTimeout(requestCtx, timeout)
 	defer cancel()
 	workRQ := *rq
@@ -237,7 +238,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 
 	var sse *conclusionSSEStream
 	if rq.agentJob == nil && output != outputConclusions {
-		// 数据与图表以普通 JSON 返回；放宽写超时，等待查数与加工完成。
+		// 数据与图形卡片以普通 JSON 返回；放宽写超时，等待查数与加工完成。
 		_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(timeout + 15*time.Second))
 	} else if rq.agentJob == nil {
 		sse = newConclusionSSEStream(rq.w)
@@ -257,6 +258,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return logMeta, err
 	}
 
+	rq.stage = stageLoad
 	sourceRows := 0
 	var unitOutcomes []topicUnitConclusion
 	var firstFailure error
@@ -382,6 +384,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		return failStream(firstFailure)
 	}
 
+	rq.stage = stageCompose
 	streamCtx := ctx
 	if sse != nil {
 		streamCtx = withConclusionRelay(ctx, sse)
@@ -400,13 +403,15 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
 			return failStream(err)
 		}
-		// 数据与图表直接取自加工结果，不撰写结论，也不调用模型。
+		// 数据与图形卡片直接取自加工结果，不撰写结论，也不调用模型。
 		if output != outputConclusions {
 			title := topic.Name
 			if input.SectionCode != "" && len(unitOutcomes) == 1 {
 				title = unitOutcomes[0].Unit
 			}
-			return s.deliverTypedResult(rq, &workRQ, caller, service.Code, v, topicVersion.Version, topicCode, title, output, page, unitOutcomes)
+			return s.deliverTypedResult(rq, &workRQ, caller, service.Code, v, topicVersion.Version, topicCode, title, output, page, unitOutcomes, proofs, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), func() error {
+				return s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs)
+			})
 		}
 		composeCtx := streamCtx
 		if sse != nil {
@@ -464,20 +469,20 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		payload = emptyConclusionPayload(fallbackTitle)
 	}
 
-	verifyCtx, stopVerify := context.WithTimeout(requestCtx, 4*time.Second)
-	defer stopVerify()
-	workRQ.r = rq.r.WithContext(verifyCtx)
-	if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
+	rq.stage = stageDeliver
+	if err := s.deliver(&workRQ, requestCtx, func() error {
+		if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
+			return err
+		}
+		if rq.apiKeyID == "" {
+			return nil
+		}
+		return s.recordAgentResult(&workRQ, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, payload.asBody())
+	}); err != nil {
 		return failStream(err)
 	}
 	rq.tenant = workRQ.tenant
-
-	if rq.apiKeyID != "" {
-		if err := s.recordAgentResult(&workRQ, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, payload.asBody()); err != nil {
-			return failStream(err)
-		}
-		rq.executionRecorded = true
-	}
+	rq.executionRecorded = rq.apiKeyID != ""
 
 	if sse != nil {
 		_ = sse.finishConclusion(payload)
@@ -485,10 +490,10 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	return logMeta, nil
 }
 
-// deliverTypedResult 保存并返回数据或图表。数据完整写入执行记录，响应只带请求的页；之后凭 executionId 翻页。
-// rq 是原始请求，workRQ 带有执行期限与复核后的租户状态。
+// deliverTypedResult 保存并返回数据或图形卡片。数据完整写入执行记录，响应只带请求的页；之后凭 executionId 翻页。
+// rq 是原始请求，workRQ 带有执行期限与复核后的租户状态，recheck 在保存前复核权限。
 func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, serviceCode string, v *version, topicVersion int, topicCode, title string,
-	output serviceOutput, page resultPage, units []topicUnitConclusion) (body, error) {
+	output serviceOutput, page resultPage, units []topicUnitConclusion, proofs []resultDatasetProof, design string, recheck func() error) (body, error) {
 	out := body{"serviceVersion": v.Version, "topicVersion": topicVersion, "title": title}
 	stored := body{"type": outputResultTypes[output], "title": title}
 	if output == outputData {
@@ -502,14 +507,24 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 		}
 		stored["datasets"], workRQ.resultRows = resultHeaders(all), all
 	} else {
-		charts, notes := resultCharts(units)
-		out["charts"], stored["charts"] = charts, charts
+		tables := make([]string, len(proofs))
+		for i, proof := range proofs {
+			tables[i] = proof.tableID
+		}
+		charts, notes := resultCharts(units, s.chartNames(workRQ, tables, units), design)
+		out["charts"], stored["charts"] = withCards(charts), charts
 		if len(notes) > 0 {
 			out["notes"], stored["notes"] = notes, notes
 		}
 	}
 	if rq.apiKeyID != "" {
-		if err := s.recordAgentResult(workRQ, rq.apiKeyID, topicCode, string(output), serviceCode, v, caller, stored); err != nil {
+		rq.stage = stageDeliver
+		if err := s.deliver(workRQ, rq.r.Context(), func() error {
+			if err := recheck(); err != nil {
+				return err
+			}
+			return s.recordAgentResult(workRQ, rq.apiKeyID, topicCode, string(output), serviceCode, v, caller, stored)
+		}); err != nil {
 			return out, err
 		}
 		rq.executionRecorded = true

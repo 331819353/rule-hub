@@ -20,6 +20,7 @@ description: Independently rebuild a Rule Hub unit's processing chain from the r
 - 比率用汇总后的分子除以分母（`ratio_of_sums`，或先 `aggregate` 再 `derive`），不要对比率求平均。
 - 分子需要相减时（如毛利率 =（收入 − 成本）/ 收入）先 `aggregate` 出收入与成本的合计，再 `derive` 计算，不要用收入 / 成本代替。算完用一行数据核对公式。
 - 同比、环比用 `compare_period`；最新一期用 `window` 的 `dense_rank` 倒序后筛选第 1；由数据得出的对象（如「达成率低于 90% 的区域」）用步骤算出后 `join`（`how=inner`），不要写死对象名。
+- `join` 的 `on` 必须包含对方的唯一键（`uniqueKey` / `uniqueKeys`），`compare_period` 的 `partitionBy` 加 `period` 同理。缺少时补上字段或 `filter` 到单一取值，规则允许合并时才先 `aggregate`。
 - 引用参数写 `{param:编码}`。
 - 规则标注的适用数据集可能包含没有相关字段的数据集，只在含有所需字段的数据集上落实，不要为其他数据集硬凑加工。
 - 结果集按规则要求的对象每个一行，保留对象字段（区域、产品线、月份等）与规则要求的指标，字段名称沿用规则中的说法，便于比较；不要加入规则没有要求的中间名次列。

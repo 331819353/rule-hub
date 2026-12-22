@@ -52,7 +52,8 @@ func chainRunError(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "执行超时"
 	}
-	return asProblem(err).Message
+	// 智能体类失败的 Message 只说结果未生成，执行记录改写为具体原因。
+	return conclusionFailureMessage(asProblem(err))
 }
 
 // saveChainRun 独立于业务事务写入一条执行记录，因此失败与取消的执行也会留下记录。写入失败只记日志，不影响业务结果。

@@ -27,7 +27,7 @@ client = RuleHub(
 )
 server = MCPServer("rule-hub", instructions="Discover topics first and pass the service version advertised for the chosen output. "
                    "conclusions returns {answer} with the complete HTML conclusion, data returns processed datasets page by page, "
-                   "charts returns chart specifications. Read further data pages with get_data_page. "
+                   "charts returns chart specifications, each with a self-contained HTML card in charts[].html. Read further data pages with get_data_page. "
                    "Each response is limited to 256 KiB. Narrow the request if it exceeds that size.", log_level="WARNING")
 readonly = ToolAnnotations(read_only_hint=True)
 

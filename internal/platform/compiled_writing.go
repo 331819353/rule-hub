@@ -147,6 +147,7 @@ func (s *Server) writeCompiled(ctx context.Context, units []topicUnitConclusion,
 			}
 			if err != nil || report == nil || len(reasons) > 0 {
 				slog.WarnContext(ctx, "compiled unit writing fell back to the metric table", "section", unit.SectionCode, "unverified", strings.Join(reasons, "；"), "error", err)
+				noteDegraded(ctx, "「"+unit.Unit+"」未能按设计思路撰写，已改用指标表。", reasons, err)
 				unit.Notes = append(unit.Notes, "本次未能按设计思路撰写，已按核对后的指标表展示。")
 				_ = rulePreviewStep(ctx, "reviewing", "read", "「"+unit.Unit+"」未能按设计思路撰写，改用核对后的指标表。")
 				return

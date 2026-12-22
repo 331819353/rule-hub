@@ -46,7 +46,7 @@ func topicConfigShape(raw json.RawMessage) error {
 		}
 	}
 	if cfg.Outputs != nil && slices.ContainsFunc(cfg.Outputs.Types, func(kind string) bool { return !slices.Contains(resultTypes, kind) }) {
-		return invalid("输出类型仅支持结论、数据与图表", "/config/outputs/types")
+		return invalid("输出类型仅支持结论、数据与图形卡片", "/config/outputs/types")
 	}
 	if len(cfg.DesignAttachments) > topicAttachmentCount {
 		return topicAttachmentCountError()

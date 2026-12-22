@@ -10,7 +10,8 @@ import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './Scen
 import { SceneParameters } from './SceneParameters'
 import { loadParameterAssets } from './parameterAssetConfig'
 import { ParameterManagerDialog } from './ParameterAssets'
-import { EffectPreviewLayout } from './EffectPreviewLayout'
+import { EditorViewSwitch, EffectPreviewLayout, useEditorView } from './EffectPreviewLayout'
+import { MoreActions } from './MoreActions'
 import { TopicEffectPreview } from './EffectResult'
 import { PreviewProcessingNotice, withPreviewConnectionRecovery } from './previewProcessing'
 import { SceneDataPreview, type PreviewSettings } from './Preview'
@@ -305,12 +306,15 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const [codeFocused, setCodeFocused] = useState(false)
   const [previewEditorId] = useState(() => type === 'topics' && !exists ? crypto.randomUUID() : undefined)
   const [previewSettings, setPreviewSettings] = useState<PreviewSettings>(initialPreview ?? { values: {}, limit: 100 })
-  // 分析单元共用一个预览面板，内容随页签变化：基本信息与规则配置看加工结果（结论、数据、图表，由规则配置流程挂入），
+  // 分析单元共用一个预览面板，内容随页签变化：基本信息与规则配置看加工结果（结论、数据、图形卡片，由规则配置流程挂入），
   // 数据范围与统一参数只看所选数据集的数据预览。
   const [unitPreviewView, setUnitPreviewView] = useState<UnitPreviewView>('conclusion')
   const [rulePreviewTarget, setRulePreviewTarget] = useState<HTMLDivElement | null>(null)
   const [rulePreviewActions, setRulePreviewActions] = useState<HTMLDivElement | null>(null)
   const [rulePreviewStale, setRulePreviewStale] = useState(false)
+  // 编辑默认占满内容区，需要时再切到并排或预览。
+  const tabBar = useRef<HTMLDivElement>(null)
+  const editorView = useEditorView(tabBar)
   const [errors, setErrors] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState('')
   const [error, setError] = useState<unknown>()
@@ -696,6 +700,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     return <a key={id} href={withBase(target)} className={className} aria-current={selectedTab === id ? 'page' : undefined} onClick={event => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
       event.preventDefault()
+      // 页签对应编辑内容，只看预览时点击页签先回到编辑。
+      if (editorView.view === 'preview') editorView.setView('edit')
       navigate(target, { force: true })
     }}>{name}</a>
   }
@@ -764,15 +770,15 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     {exists && isService && <div className="card-footer">{link(editorTabHref('versions'), '查看版本历史')}<GitBranch size={16} aria-hidden="true" /></div>}
   </Card>
   const topicEditor = <>
-    <div className="card-stack" hidden={selectedTab !== 'overview'}>{overview}{draftSummary}</div>
+    <div hidden={selectedTab !== 'overview'}>{overview}</div>
     {configuringUnits && <TopicUnitConfiguration {...shared} result={unitVersions} base={base} />}
   </>
   const unitVersionKey = isTopic ? JSON.stringify(arrayValue<JsonObject>(config.sections)
     .map(unit => topicUnitVersion(unitVersions.data ?? [], unit)?.version)) : ''
   const topicConfiguration = isTopic && <div>
-    {canPreview ? <EffectPreviewLayout editorTab={selectedTab} preview={(closeAction, visible) => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
+    {canPreview ? <EffectPreviewLayout view={editorView.view} preview={visible => <TopicEffectPreview path={path} exists={exists} csrf={csrf} config={config}
       draftRevision={saved.draftRevision || undefined} active={visible} valid={!errors.size} units={unitVersions} assets={parameterAssets}
-      editorId={previewEditorId} versionKey={unitVersionKey} closeAction={closeAction} />}>{topicEditor}</EffectPreviewLayout> : topicEditor}
+      editorId={previewEditorId} versionKey={unitVersionKey} />}>{topicEditor}</EffectPreviewLayout> : topicEditor}
   </div>
   const editorStatus = <>
     {autoCreates && canEdit && !textValue(config.name).trim() && <span className="muted" role="status">填写名称后自动保存</span>}
@@ -788,9 +794,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   // Keep resource management together and reserve the trailing group for draft and release actions.
   const editorActions = <div className="editor-tools">
     <div className="actions editor-context-actions">
-      {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
-        <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
-          onTransfer={ownerId => setSaved(current => ({ ...current, ownerId }))} />}
       {exists && (isScene || isTopic) && <VersionSwitch label={label} path={path} csrf={csrf}
         saved={saved} localConfig={config} dirty={dirty} canEdit={canEdit} canSwitch={canPublish} disabled={!!busy} versions={previewVersions}
         openFromLink={tab === 'versions'}
@@ -812,23 +815,28 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
           previewVersions.reload()
         }} />}
       {exists && isScene && <OperatorChains path={path} csrf={csrf} canPublish={canPublish} revision={String(saved.currentVersion)} onPublished={previewVersions.reload} />}
-      {canDuplicateCurrent &&
-        <Button onClick={() => void duplicateCurrentResource()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
-          {busy === 'duplicate' ? '正在复制…' : type === 'scenes' ? '复制为新单元' : '复制为新' + label}</Button>}
-      {canToggleDisable &&
-        <ConfirmAction danger={saved.status !== 'disabled'} title={(saved.status === 'disabled' ? '启用' : '停用') + label}
-          description={saved.status === 'disabled'
-            ? `启用后，「${displayName}」的当前发布版本将恢复生效。`
-            : `停用后，「${displayName}」的当前生效版本将暂停对外提供调用与下游引用，草稿与历史版本仍会保留，可随时重新启用。`}
-          confirmLabel={saved.status === 'disabled' ? '确认启用' : '确认停用'} pendingLabel="正在提交…" disabled={!!busy}
-          action={async () => {
-            const enable = saved.status === 'disabled'
-            const updated = await admin<Resource>(path + (enable ? '/enable' : '/disable'), { method: 'POST', csrf })
-            setSaved(previous => ({ ...previous, ...updated }))
-            setFeedback(label + (enable ? '已启用。' : '已停用。'))
-          }}>{(saved.status === 'disabled' ? '启用' : '停用') + label}</ConfirmAction>}
-      {canDelete && <ResourceDelete type={type} item={saved} path={path} csrf={csrf} disabled={!!busy} dirty={dirty}
-        onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
+      <MoreActions>
+        {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
+          <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
+            onTransfer={ownerId => setSaved(current => ({ ...current, ownerId }))} />}
+        {canDuplicateCurrent &&
+          <Button onClick={() => void duplicateCurrentResource()} busy={busy === 'duplicate'} disabled={dirty || !!busy}>{busy !== 'duplicate' && <Copy size={16} aria-hidden="true" />}
+            {busy === 'duplicate' ? '正在复制…' : type === 'scenes' ? '复制为新单元' : '复制为新' + label}</Button>}
+        {canToggleDisable &&
+          <ConfirmAction danger={saved.status !== 'disabled'} title={(saved.status === 'disabled' ? '启用' : '停用') + label}
+            description={saved.status === 'disabled'
+              ? `启用后，「${displayName}」的当前发布版本将恢复生效。`
+              : `停用后，「${displayName}」的当前生效版本将暂停对外提供调用与下游引用，草稿与历史版本仍会保留，可随时重新启用。`}
+            confirmLabel={saved.status === 'disabled' ? '确认启用' : '确认停用'} pendingLabel="正在提交…" disabled={!!busy}
+            action={async () => {
+              const enable = saved.status === 'disabled'
+              const updated = await admin<Resource>(path + (enable ? '/enable' : '/disable'), { method: 'POST', csrf })
+              setSaved(previous => ({ ...previous, ...updated }))
+              setFeedback(label + (enable ? '已启用。' : '已停用。'))
+            }}>{(saved.status === 'disabled' ? '启用' : '停用') + label}</ConfirmAction>}
+        {canDelete && <ResourceDelete type={type} item={saved} path={path} csrf={csrf} disabled={!!busy} dirty={dirty}
+          onDelete={() => { setDirty(false); navigate(href, { replace: true, force: true }) }} />}
+      </MoreActions>
     </div>
     <div className="actions editor-save-actions">
       {!exists && <Button disabled={!!busy} onClick={() => navigate(href)}>取消</Button>}
@@ -843,13 +851,16 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   return <FormValidityContext.Provider value={reportValidity}>
     <PageHead title={displayName} description={description} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />
-    {<Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>}
+    <div className="editor-tabbar" ref={tabBar}>
+      <Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>
+      {canPreview && <EditorViewSwitch {...editorView} stale={isScene && rulePreviewStale} />}
+    </div>
     <ErrorNotice error={error} retry={autoSave?.state === 'error' && autoSave.error === error && !latest ? () => void runAutoSave() : undefined} />
     {feedback && <Success>{feedback}{justPublished && isScene && <> {link('/topics/new', '下一步：用于新建分析主题')}</>}
       {justPublished && isTopic && <> {link('/service-versions?topic=' + encodeURIComponent(code), '需要对外提供时，前往发行管理')}</>}</Success>}
     {config !== formConfig && <Guidance tone="warning">当前表单已清理指向已移除数据集的统一参数关联，请核对。{canEdit && <> <Button className="compact-button" busy={savingState} disabled={!!busy || errors.size > 0} onClick={() => void save()}>确认并保存</Button></>}</Guidance>}
-    {isScene && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
-    {isScene && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
+    {(isScene || isTopic) && saved.issues?.length && !dirty ? <IssueList issues={saved.issues} /> : null}
+    {(isScene || isTopic) && errors.size > 0 && <Guidance tone="warning"><p role="status">请修正表单中标记的问题。</p></Guidance>}
     {latest && <Card title="核对最新草稿" className="conflict-card" actions={<>
       <ConfirmAction title="保留表单并使用最新修订" description="将保留当前表单，并以最新草稿修订为保存基础。请先核对下方配置。"
         confirmLabel="确认保留" pendingLabel="正在应用…" action={async () => {
@@ -868,14 +879,14 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     </Card>}
     {topicConfiguration}
     {isScene && (canPreview
-      ? <EffectPreviewLayout editorTab={selectedTab} editorLabel="分析单元编辑" framed={false} preview={(closeAction, visible) =>
-        <Card icon={Eye} title={showsResult ? '效果预览' : '数据预览'} className="topic-effect-card" actions={<><div className="actions" ref={setRulePreviewActions} hidden={!showsResult} />{closeAction}</>}
+      ? <EffectPreviewLayout view={editorView.view} editorLabel="分析单元编辑" preview={visible =>
+        <Card icon={Eye} title={showsResult ? '效果预览' : '数据预览'} className="topic-effect-card" actions={<div className="actions" ref={setRulePreviewActions} hidden={!showsResult} />}
           help={showsResult ? previewHelp : '展示所选数据集在当前数据范围和参数下的数据，尚未经过规则加工。'}
           status={showsResult && rulePreviewStale && <Badge tone="warning">待更新</Badge>}>
           {/* 两类内容都保持挂载，切换页签不会中断预览生成，也不丢失已填的参数。 */}
           <div hidden={!showsResult}>
             <div className="preview-toolbar"><div className="preview-view-switch" role="group" aria-label="预览内容">
-              {([['conclusion', '结论'], ['data', '数据'], ['chart', '图表']] as const).map(([id, name]) =>
+              {([['conclusion', '结论'], ['data', '数据'], ['chart', '图形卡片']] as const).map(([id, name]) =>
                 <Button key={id} className="compact-button" aria-pressed={unitPreviewView === id} onClick={() => setUnitPreviewView(id)}>{name}</Button>)}
             </div></div>
             <div ref={setRulePreviewTarget} />

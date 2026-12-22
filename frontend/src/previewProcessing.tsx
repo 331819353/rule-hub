@@ -67,11 +67,6 @@ export function stopAgentTask(path: string, csrf: string) {
   return admin(path + '/run', { method: 'DELETE', csrf })
 }
 
-const userFixableCodes = new Set([
-  'INVALID_REQUEST', 'INVALID_CONFIGURATION', 'INVALID_PARAMETERS', 'CONFIGURATION_UNAVAILABLE',
-  'PREVIEW_PARAMETER_DEFAULT_REQUIRED', 'RULE_OPTIMIZATION_CONFLICTS', 'CALCULATION_INCOMPLETE',
-])
-
 const processingCodes = new Set([
   'PI_UNAVAILABLE', 'PI_TIMEOUT', 'PI_RUN_FAILED', 'PI_NOT_CONFIGURED', 'PI_INPUT_TOO_LARGE',
   'INVALID_PI_OUTPUT', 'PI_EMPTY_RESULT',
@@ -82,30 +77,49 @@ export function previewProcessingFailed(error: unknown) {
   return previewConnectionInterrupted(error) || (error instanceof APIError && processingCodes.has(error.body.code))
 }
 
+/** 用户主动停止或服务更新等正常中断，只说明情况，不当作故障展示错误码。 */
+const interruptedCodes = new Set(['RUN_STOPPED', 'RUN_SUPERSEDED', 'TOO_MANY_RUNS', 'SERVICE_UPDATING'])
+
+/** 后端说明过于笼统的错误码，在页面补充具体含义与处理方式。 */
+const codeReasons: Record<string, string> = {
+  DRAFT_CONFLICT: '草稿已在其他窗口更新，请刷新页面后重试。',
+  PI_NOT_CONFIGURED: '分析模型尚未配置，请先完成模型配置。',
+  PI_PROTOCOL_ERROR: '模型服务未接受本次请求，请检查模型名称、地址与访问凭证等配置。',
+  INVALID_PI_OUTPUT: '模型提交的结果多次修改后仍未通过平台核对，请检查规则口径或重试。',
+  OPERATION_TIMEOUT: '平台没有在时限内完成处理，请稍后重试或缩小数据范围。',
+  INTERNAL_ERROR: '平台处理时发生内部错误，请凭下方请求 ID在服务日志中查找具体原因。',
+}
+
+/** 失败的具体原因。优先用智能体回报的结束原因，其次是错误码说明，否则原样显示后端写明的原因。 */
+export function failureReason(error: unknown): string {
+  if (error instanceof APIError && error.status === 401) return '登录已失效，请重新登录后继续。'
+  const code = error instanceof APIError ? error.body.code : ''
+  return processingCause(error) ?? codeReasons[code] ?? (error instanceof Error ? error.message : '')
+}
+
+/** 排查用的错误码、配置位置与请求 ID；请求 ID可在服务日志中查到同一次失败。 */
+export function FailureReference({ code, field, requestId }: { code?: string; field?: string; requestId?: string }) {
+  const parts = [code && '错误码 ' + code, field && '位置 ' + field, requestId && '请求 ID ' + requestId].filter(Boolean)
+  return parts.length ? <p className="muted failure-reference">{parts.join(' · ')}</p> : null
+}
+
+/**
+ * 展示一次失败：哪个分析单元、造成什么影响、具体原因，以及排查用的错误码与请求 ID。
+ * fallback 说明影响（例如已保留原有结果），始终与原因一起显示，不会取代原因。
+ */
 export function PreviewProcessingNotice({ error, fallback }: { error: unknown; fallback: string }) {
   if (!error) return null
   const api = error instanceof APIError ? error : undefined
-  const code = api?.body.code
-  const userFixable = api && userFixableCodes.has(api.body.code)
-  const message = api?.status === 401 ? '请重新登录后继续。'
-    : api?.status === 403 ? '当前账号没有此操作权限。'
-    : api?.status === 404 ? '当前内容不可访问或已移除。'
-    : code === 'RUN_STOPPED' || code === 'RUN_SUPERSEDED' || code === 'TOO_MANY_RUNS' || code === 'SERVICE_UPDATING' ? api?.body.message
-    : code === 'DRAFT_CONFLICT' ? '草稿已在其他窗口更新，请刷新页面后重试。'
-    : code === 'VERSION_CONFLICT' ? api?.body.message || '配置已更新，请重新生成预览。'
-    : code === 'CALCULATION_SOURCE_CHANGED' ? '数据源中的记录与本次预览范围不一致，请核对数据范围。'
-    : code === 'PI_NOT_CONFIGURED' ? '分析模型尚未配置，无法生成本次结论。'
-    : code === 'PI_INPUT_TOO_LARGE' ? api?.body.message
-    : code === 'PI_PROTOCOL_ERROR' ? '模型服务未接受本次请求，请检查模型配置。'
-    : code === 'INVALID_PI_OUTPUT' ? '分析结果未通过校验，请检查规则口径或重试。'
-    : code === 'PI_EMPTY_RESULT' ? '分析模型未产出可展示的内容，本次结果未保存。'
-    : userFixable ? api.body.message : fallback
-  const cause = processingCause(error)
+  const reason = failureReason(error)
+  if (api && interruptedCodes.has(api.body.code)) return <Guidance tone="warning"><p role="status">{reason || fallback}</p></Guidance>
+  // 主题由多个单元组成，写明是哪个单元失败，便于直接打开修正。
+  const failedUnit = typeof api?.body.details?.sectionTitle === 'string' ? api.body.details.sectionTitle : ''
   return <Guidance tone="warning">
-    <p role="status">{message}</p>
-    {cause && <p>原因：{cause}</p>}
-    {userFixable && <IssueList issues={api.body.issues} />}
-    {cause && api?.requestId && <p className="muted">请求编号 {api.requestId}，可用于在服务日志中查找本次失败。</p>}
+    {failedUnit && <p><strong>分析单元「{failedUnit}」未能完成</strong></p>}
+    <p role="status">{fallback}</p>
+    {reason && reason !== fallback && <p>原因：{reason}</p>}
+    <IssueList issues={api?.body.issues} />
+    <FailureReference code={api?.body.code} field={api?.body.field} requestId={api?.requestId} />
   </Guidance>
 }
 
@@ -115,6 +129,7 @@ const piReasonCauses: Record<string, string> = {
   turn_limit: '分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',
   model_stopped: '模型请求中途中断且重试未恢复，请稍后重新预览。',
   incomplete: '分析模型结束时没有提交结果，请重新预览。',
+  context_overflow: '本次提交给模型的内容超过上限，请减少数据集或缩小数据范围。',
   validation_limit: '模型提交的结论连续未通过平台数字溯源与证据校验，请检查规则中的字段与统计口径。',
 }
 
@@ -126,7 +141,7 @@ const piReasonCauses: Record<string, string> = {
 export function processingCause(error: unknown): string | undefined {
   if (previewConnectionInterrupted(error)) return '与服务的连接中断，本次结果未返回，请重新预览。'
   if (!(error instanceof APIError)) return undefined
-  const { code, details, message } = error.body
+  const { code, details } = error.body
   const reason = typeof details?.reason === 'string' ? piReasonCauses[details.reason] : undefined
   switch (code) {
     case 'PI_TIMEOUT': return reason ?? piReasonCauses.timeout

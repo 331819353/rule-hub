@@ -274,6 +274,7 @@ func (s *Server) composeDeep(ctx context.Context, topic topicConfig, units []top
 	}
 	if err != nil || report == nil || len(reasons) > 0 {
 		slog.WarnContext(ctx, "topic analysis fell back to unit conclusions", "topic", topic.Name, "unverified", strings.Join(reasons, "；"), "error", err)
+		noteDegraded(ctx, "主题综合分析未完成，已改用各单元结论。", reasons, err)
 		fallback := &topicConclusionReport{Title: topic.Name, Method: "compiled", Sections: []topicConclusionBlock{{Heading: "说明", Layout: "paragraphs", Items: []string{topicFallbackNotice}}}}
 		appendUnitReports(fallback, units)
 		return fallback, nil

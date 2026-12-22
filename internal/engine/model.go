@@ -46,6 +46,8 @@ type Dataset struct {
 	SourceID  string     `json:"sourceId"`
 	TableID   string     `json:"tableId"`
 	Filter    *Condition `json:"filter,omitempty"`
+	// UniqueKey 是作者指定的唯一键字段标识，合起来只对应一行；留空时由平台在编排前锁定。
+	UniqueKey []string `json:"uniqueKey,omitempty"`
 	// APIInputFilters are the request inputs an interface dataset always sends,
 	// so its rows are narrowed before anything else reaches the unit.
 	APIInputFilters []DatasetAPIInputFilter `json:"apiInputFilters,omitempty"`

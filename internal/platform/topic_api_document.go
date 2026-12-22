@@ -240,7 +240,7 @@ func topicDocumentParameters(cfg serviceConfig, topic topicConfig) []body {
 	return params
 }
 
-// forOutput 由结论接口的说明派生数据或图表接口的说明：检索参数、约束与章节相同，路径、返回方式和字段不同。
+// forOutput 由结论接口的说明派生数据或图形卡片接口的说明：检索参数、约束与章节相同，路径、返回方式和字段不同。
 func (op topicAPIOperation) forOutput(output serviceOutput, path string) topicAPIOperation {
 	if output == outputConclusions {
 		return op
@@ -254,10 +254,12 @@ func (op topicAPIOperation) forOutput(output serviceOutput, path string) topicAP
 		{"title", "string", "主题名称，指定单个章节时为章节名称"},
 	}
 	if output == outputCharts {
-		op.Title = "图表接口"
-		op.Notes = []string{"返回由加工后的数据生成的图表数据，与绘图库无关。", shared}
-		op.Fields = append(execution, topicAPIField{"charts[]", "array", "每张图含 sectionCode、dataset、title、kind（bar 柱状图 / line 折线图）、categoryName、categories 与 series[{name,unit,data}]，data 与 categories 一一对应"},
-			topicAPIField{"notes[]", "array", "没有适合绘图的分组数据时的说明"})
+		op.Title = "图形卡片接口"
+		op.Notes = []string{"一次可返回多张图形卡片。charts[].html 是可直接嵌入的完整卡片，含标题、指标选择、图形、数据表与样式，不依赖脚本和外部资源；也可用 categories 与 series 自行绘图。", shared}
+		op.Fields = append(execution, topicAPIField{"charts[]", "array", "每张图含 sectionCode、dataset、title、cardType（column 柱状图、bar 条形图、line 折线图、combo 组合图、pie 饼图、waterfall 瀑布图、stat 指标卡）、categoryName、categories 与 series，data 与 categories 一一对应；含 groupName 时为分组对比，series[].group 为所属分组"},
+			topicAPIField{"charts[].html", "string", "完整卡片的 HTML，可插入页面或作为 iframe 的 srcdoc；多张图各有一张，可全部展示或只取其中几张"},
+			topicAPIField{"charts[].series[]", "array", "可选指标 {field,name,unit,kind,axis,panel,selected,data}：axis 为 left 或 right，panel 相同的指标共用绘图区，selected 表示默认显示"},
+			topicAPIField{"notes[]", "array", "本次没有数据的结果，以及没有中文名称的字段"})
 		return op
 	}
 	op.Title = "数据接口"

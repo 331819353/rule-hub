@@ -229,12 +229,31 @@ func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegis
 		return visitErr
 	}
 	if e != nil {
-		return resultSourceError(ctx, e)
+		return namedMismatch(rq, table, e, resultSourceError(ctx, e))
 	}
 	if len(batch) > 0 || count == 0 {
 		return visit(batch)
 	}
 	return nil
+}
+
+// namedMismatch 在字段值与登记不符时写明字段名，便于直接修正登记。
+// 只对后台用户、且该用户有权读取此字段时补充；对外调用和未授权字段仍只提示记录序号。
+func namedMismatch(rq *request, table engine.Table, cause, mapped error) error {
+	var mismatch *apiRowMismatch
+	var p *problem
+	if rq.apiKeyID != "" || !errors.As(cause, &mismatch) || mismatch.column == "" || !errors.As(mapped, &p) {
+		return mapped
+	}
+	for _, field := range table.Fields {
+		if field.ColumnName == mismatch.column && slices.Contains(rq.userDataGrants()[table.ID].Readable, field.ID) {
+			named := *p
+			named.Message = fmt.Sprintf("接口第 %d 条授权记录的字段「%s」%s，登记类型为「%s」。请核对接口字段与登记结构",
+				mismatch.row, field.ColumnName, mismatch.reason, fieldTypeLabel(field.Type))
+			return &named
+		}
+	}
+	return mapped
 }
 
 // apiAlreadyOrdered 只有连接器逐条检查的唯一键与登记主序完全一致时，才允许省去外部排序。
@@ -346,7 +365,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 		for _, field := range table.Fields {
 			raw := record[field.ColumnName]
 			if endpoint.Budget != nil && endpoint.Budget.RequiredFields[field.ID] && len(raw) == 0 {
-				return &apiRowMismatch{row: authorizedRows, reason: "计算所需字段缺失，请核对接口结构", column: field.ColumnName}
+				return &apiRowMismatch{row: authorizedRows, reason: "缺少计算所需字段", column: field.ColumnName}
 			}
 			value, valid := apiFieldValue(raw, field)
 			if !valid {

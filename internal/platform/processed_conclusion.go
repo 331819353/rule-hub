@@ -23,6 +23,9 @@ type conclusionDatasetInput struct {
 	Columns          []engine.Column `json:"columns,omitempty"`
 	Partial          bool            `json:"partial,omitempty"`
 	Rows             []body          `json:"rows"`
+	// key 是编排前锁定的唯一键；keys 是当前数据可用的唯一键，加工结果由步骤推出（见 dataset_keys.go）。
+	key  datasetKey
+	keys keyTracker
 
 	// lineage maps each row of a processed dataset (p1) to the 1-based rows of
 	// the original authorized dataset lineageSource it was derived from; nil

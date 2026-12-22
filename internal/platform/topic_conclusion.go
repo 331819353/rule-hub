@@ -71,6 +71,8 @@ type topicConclusionReport struct {
 	// ChainInputs maps the steps' dataset ids to the unit's datasets, kept
 	// with a preview so a release can replay its chain (internal only).
 	ChainInputs map[string]string `json:"chainInputs,omitempty"`
+	// ChainKeys 是编排前锁定的各数据集唯一键，随链路封存（仅内部使用）。
+	ChainKeys map[string]datasetKey `json:"chainKeys,omitempty"`
 	// ChainOperators 是加工步骤调用的脚本算子完整定义，随预览保存，发布链路时一并封存（仅内部使用）。
 	ChainOperators []engine.CustomOperator `json:"chainOperators,omitempty"`
 	// Verification is the platform's check of that processing against the

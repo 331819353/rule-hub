@@ -96,8 +96,8 @@ func TestResultPagesStored(t *testing.T) {
 	}
 }
 
-// TestDataServicePages 以已发布的主题（RULEHUB_CHECK_TOPIC，发行版须开放数据与图表）走完正式调用链：版本与授权解析、
-// 查数、加工、保存，再逐页读取并与一次取回的完整结果比对，最后生成图表。凭据与授权只写在事务内，退出一律回滚。
+// TestDataServicePages 以已发布的主题（RULEHUB_CHECK_TOPIC，发行版须开放数据与图形卡片）走完正式调用链：版本与授权解析、
+// 查数、加工、保存，再逐页读取并与一次取回的完整结果比对，最后生成图形卡片。凭据与授权只写在事务内，退出一律回滚。
 // 须使用部署环境的数据库与连接密钥，因此在应用镜像中运行编译好的测试程序。
 func TestDataServicePages(t *testing.T) {
 	code := os.Getenv("RULEHUB_CHECK_TOPIC")

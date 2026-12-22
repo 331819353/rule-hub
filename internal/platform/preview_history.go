@@ -191,7 +191,7 @@ func (s *Server) getRulePreviewHistory(rq *request, kind, code string) (any, int
 	return body{
 		"exists":      true,
 		"generatedAt": rec.GeneratedAt,
-		"result":      withUnitCharts(rec.Result),
+		"result":      s.withUnitCharts(rq, obj.Config, rec.Result),
 		"meta":        rec.Meta.publicBody(),
 	}, 200, nil
 }

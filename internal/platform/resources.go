@@ -1319,6 +1319,15 @@ func sectionError(err error, code string, external bool) *problem {
 	return &p
 }
 
+// unitError 在 sectionError 的基础上带上单元标题，页面据此写明是哪个分析单元失败。
+func unitError(err error, unit section) *problem {
+	p := sectionError(err, unit.Code, false)
+	if unit.Title != "" {
+		p.Details["sectionTitle"] = unit.Title
+	}
+	return p
+}
+
 func subsetParams(in map[string]any, defs []engine.Parameter) map[string]any {
 	out := make(map[string]any)
 	for _, p := range defs {

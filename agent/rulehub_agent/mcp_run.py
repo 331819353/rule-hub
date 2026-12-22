@@ -26,6 +26,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
+import openai
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import hook_config
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
@@ -49,6 +51,8 @@ MAX_RESULT_BYTES = 128 * 1024
 MAX_OVERFLOW_RETRIES = 2
 OVERFLOW_SHRINK_RATIO = 0.6
 ACTIVITY_BYTES = 1800
+# 模型连接中断后重发同一次请求前的等待秒数，项数即每次模型调用的重试上限。网络切换常使所有连接同时断开并持续数秒，因此逐次拉长。
+MODEL_RECONNECT_DELAYS = (1.0, 3.0, 6.0)
 CONTEXT_WINDOW = 131_072
 MAX_OUTPUT_TOKENS = 32_768
 KEEP_RECENT_RESULTS = 3
@@ -357,6 +361,13 @@ def _is_context_overflow(exc: Exception) -> bool:
     return any(k in text for k in ("context length", "context_length", "maximum context", "too many tokens", "prompt is too long", "context window"))
 
 
+def _is_connection_drop(exc: Exception) -> bool:
+    """模型连接未建立或在传输途中断开。超时不算：再等一次可能耗尽本次运行的时间，由平台决定是否重跑。"""
+    if isinstance(exc, (httpx.TimeoutException, openai.APITimeoutError)):
+        return False
+    return isinstance(exc, (httpx.TransportError, openai.APIConnectionError, ConnectionError))
+
+
 def _is_provider_rejection(exc: Exception) -> bool:
     """不可重试的网关拒绝：鉴权、权限、参数错误等 4xx（429 与超长除外）。"""
     status = getattr(exc, "status_code", None)
@@ -402,6 +413,7 @@ class RunState:
         self.budget_tokens = 10**9
         self.pruned = 0
         self.overflow_retries = 0
+        self.reconnects = 0  # 模型连接中断后重发请求的次数
         self.streamed = False
         self.started = time.monotonic()
         self.tokens = {"input": 0, "output": 0}
@@ -545,7 +557,10 @@ class RuleHubRunMiddleware(AgentMiddleware):
         return {"messages": update + [HumanMessage(text)], "jump_to": "model"}
 
     async def awrap_model_call(self, request, handler):
-        """按上下文预算裁剪较早的工具结果；网关报告超长时收紧预算重发，最多两次。"""
+        """按上下文预算裁剪较早的工具结果；网关报告超长时收紧预算重发，最多两次。
+
+        连接中断时只重发这一次请求：已完成的查数、加工与对话都在 messages 中，不必整次重跑。
+        """
         run = self.run
         pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
         kept = {run.submit_tool}
@@ -553,10 +568,22 @@ class RuleHubRunMiddleware(AgentMiddleware):
         if pruned > run.pruned:
             run.log(f"对话内容接近模型上下文上限，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
             run.pruned = pruned
+        dropped = 0
         while True:
             try:
                 return await handler(request.override(messages=messages))
             except Exception as exc:
+                if _is_connection_drop(exc) and dropped < len(MODEL_RECONNECT_DELAYS):
+                    delay = MODEL_RECONNECT_DELAYS[dropped]
+                    dropped += 1
+                    run.reconnects += 1
+                    log.warning("model connection dropped, resending requestId=%s skill=%s turn=%d retry=%d error=%s",
+                                run.req.request_id, run.req.skill, run.turns, dropped, type(exc).__name__)
+                    # 中断前已流出的半截内容作废，由重发的完整回复取代。
+                    run.reset_stream()
+                    run.log(f"第 {run.turns} 轮与模型的连接中断，{delay:g} 秒后重新发送（第 {dropped} 次）。", "retrying")
+                    await asyncio.sleep(delay)
+                    continue
                 if not _is_context_overflow(exc):
                     run.failure = "provider_rejected" if _is_provider_rejection(exc) else "model_stopped"
                     raise
@@ -989,6 +1016,6 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "event": "deerflow_agent_run", "requestId": req.request_id, "sessionId": session, "skill": req.skill,
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
-                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "tokens": run.tokens,
+                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens,
                 "durationMs": int((time.monotonic() - run.started) * 1000), "trace": run.trace,
                 **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))

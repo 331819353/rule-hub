@@ -1,9 +1,11 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -144,7 +146,7 @@ func resultSourceError(ctx context.Context, err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return issue(504, "SOURCE_TIMEOUT", "读取结果表超时", "")
+		return issue(504, "SOURCE_TIMEOUT", "读取数据超时，数据源没有在时限内返回，请稍后重试或缩小数据范围", "")
 	case errors.Is(err, dbconnection.ErrResultTableNotFound):
 		return issue(404, "RESOURCE_NOT_FOUND", "当前连接无法读取所选结果表", "/table")
 	case errors.Is(err, dbconnection.ErrResultTableKey):
@@ -169,14 +171,20 @@ func resultSourceError(ctx context.Context, err error) error {
 	case errors.As(err, &responseError):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回错误："+responseError.Message, "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrInvalidPagination):
-		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口分页位置、升序唯一键或每页笔数不符合约定，请核对游标和分页设置", "/config/dataScope")
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口分页失败："+cmp.Or(apiconnection.FailureReason(err), "分页位置、升序唯一键或每页笔数不符合约定")+"。请核对数据集的游标和分页设置", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
-		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口的记录路径、字段、排序键或游标不符合登记配置", "/config/dataScope")
+		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回的内容与登记不符："+cmp.Or(apiconnection.FailureReason(err), "记录路径、字段或排序键不符合登记配置")+"。请核对数据集登记", "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrResponseStatus):
 		return upstreamStatusError(err)
 	case errors.Is(err, apiconnection.ErrTokenUnavailable):
 		return issue(503, "SOURCE_UNAVAILABLE", "令牌接口未返回可用令牌，请检查数据源的令牌请求内容与令牌字段", "")
+	case errors.Is(err, apiconnection.ErrResponseTooLarge):
+		return issue(422, "INVALID_CONFIGURATION", "接口单次响应超过大小上限，请减小每页笔数或缩小数据范围", "/config/dataScope")
+	case errors.Is(err, apiconnection.ErrConnectionFailed):
+		return issue(503, "SOURCE_UNAVAILABLE", "无法连接接口，请检查接口地址、网络和接口服务状态", "")
 	default:
+		// 驱动原始错误可能含地址与账号，只写服务日志，页面提示排查方向。
+		slog.WarnContext(ctx, "result source unreadable", "error", err)
 		return issue(503, "SOURCE_UNAVAILABLE", "无法读取结果，请检查数据源连接和读取权限", "")
 	}
 }

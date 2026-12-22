@@ -94,6 +94,20 @@ func (job *unitAnalysisJob) add(section, unit, scope, name string, sample effect
 	job.inputs = append(job.inputs, in)
 }
 
+// lockKey 锁定刚加入的数据集的唯一键，须在智能体开始编排之前调用。
+func (job *unitAnalysisJob) lockKey(declared []string, table engine.Table) error {
+	in := &job.inputs[len(job.inputs)-1]
+	key, err := lockDatasetKey(*in, declared, table)
+	if err != nil {
+		return err
+	}
+	in.key, in.keys = key, keyTracker{locked: true}
+	if len(key.Fields) > 0 {
+		in.keys.add(key.Fields)
+	}
+	return nil
+}
+
 // hasRows reports whether any read dataset returned at least one row.
 func (job *unitAnalysisJob) hasRows() bool {
 	return slices.ContainsFunc(job.inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 })
@@ -319,7 +333,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v29", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v30", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule
@@ -372,7 +386,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			ChainDigest:   chainDigest(scene.Config),
 			TableScopes:   cached.TableScopes,
 		}, cached.QueriedAt)
-		return withUnitCharts(result), 200, nil
+		return s.withUnitCharts(rq, scene.Config, result), 200, nil
 	}
 
 	// 沿用当日缓存的预览没有执行链路，到这里才开始记录。失败、取消与没有得到结论的编排同样留下记录。
@@ -444,6 +458,14 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			job.missing = append(job.missing, dsPartial.note())
 		}
 		job.add(scene.Code, cfg.Name, scope, name, sample.withUnits(rq.tenant))
+		if err := job.lockKey(ds.UniqueKey, sample.table); err != nil {
+			return nil, 0, invalid(err.Error(), fmt.Sprintf("/config/datasets/%d/uniqueKey", i))
+		}
+		locked := job.inputs[len(job.inputs)-1]
+		status["uniqueKey"] = body{"fields": locked.key.Fields, "source": locked.key.Source}
+		if err := rulePreviewStep(ctx, "executing", "read", keyNotice(locked)); err != nil {
+			return nil, 0, err
+		}
 		samples = append(samples, sample)
 		run.SourceRows += len(sample.Rows)
 		status["status"], status["rows"] = "processed", len(sample.Rows)
@@ -483,7 +505,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			return nil, 0, err
 		}
 		p := asProblem(err)
-		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code}, 200, nil
+		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code, "requestId": rq.id}, 200, nil
 	}
 	run.Steps, run.OutputRows = reportRunStats(report)
 	return s.finishUnitPreview(rq, kind, scene, datasets, samples, statuses, job, report, originalScope, started, previewCache, input.Refresh)
@@ -530,7 +552,7 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 			TableScopes:   tableScopes,
 		}, generatedAt)
 	}
-	return withUnitCharts(result), 200, nil
+	return s.withUnitCharts(rq, scene.Config, result), 200, nil
 }
 
 // readAnalysisDataset reads one dataset's complete authorized rows in its own short transaction.
@@ -547,7 +569,21 @@ func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID s
 	return s.collectCompleteEffectDatasetWithParams(&part, cfg, datasetID, params)
 }
 
+// agentFailureReasons 说明智能体在 details.reason 中回报的结束原因，页面与执行记录使用同一说法。
+var agentFailureReasons = map[string]string{
+	"timeout":          "分析模型未在时限内完成，请稍后重试；反复出现时请把规则写得更具体，或减少数据集。",
+	"turn_limit":       "分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，请把规则写得更具体后重试。",
+	"model_stopped":    "模型请求中途中断且重试未恢复，请稍后重试。",
+	"incomplete":       "分析模型结束时没有提交结果，请重试。",
+	"validation_limit": "模型提交的结论连续未通过平台核对，请检查规则中的字段与统计口径。",
+	"context_overflow": "本次提交给模型的内容超过上限，请减少数据集或缩小数据范围。",
+}
+
+// conclusionFailureMessage 把结论失败改写为可以排查的原因：优先使用智能体回报的结束原因，再按错误码说明。
 func conclusionFailureMessage(p *problem) string {
+	if reason, _ := p.Details["reason"].(string); agentFailureReasons[reason] != "" {
+		return agentFailureReasons[reason]
+	}
 	switch p.Code {
 	case "PI_TIMEOUT":
 		return "分析超时，未能按时生成结论，请稍后重试。"
@@ -555,6 +591,12 @@ func conclusionFailureMessage(p *problem) string {
 		return "分析服务当前较忙，请稍后重试。"
 	case "PI_NOT_CONFIGURED":
 		return "分析模型尚未配置，暂无法生成结论。"
+	case "PI_UNAVAILABLE":
+		return "分析服务暂时无法连接，请稍后重试；持续出现时请检查分析服务是否正常运行。"
+	case "PI_PROTOCOL_ERROR":
+		return "模型服务拒绝了本次请求，请检查模型名称、地址与访问凭证等配置。"
+	case "PI_RUN_FAILED":
+		return "分析模型运行失败，没有返回结论，请稍后重试；反复出现时请凭请求 ID查看服务日志。"
 	case "INVALID_PI_OUTPUT":
 		return "结论多次修改后仍未通过平台核对，本次没有交付。请重新编排；反复出现时，请把规则的口径写得更具体。"
 	default:

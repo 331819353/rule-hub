@@ -22,6 +22,8 @@ type previewChain struct {
 	Format string            `json:"format"`
 	Inputs map[string]string `json:"inputs"`
 	Calls  []previewCall     `json:"calls"`
+	// Keys 是编排前锁定的唯一键。
+	Keys map[string]datasetKey `json:"keys,omitempty"`
 	// Operators 封存步骤调用的脚本算子，之后停用或发布新版本都不影响已发布的链路。
 	Operators []engine.CustomOperator `json:"operators,omitempty"`
 	At        time.Time               `json:"at"`
@@ -97,7 +99,7 @@ func freezePreviewChain(report topicConclusionReport, at time.Time) *previewChai
 	if len(needed) == 0 || len(report.ChainInputs) == 0 {
 		return nil
 	}
-	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, Operators: report.ChainOperators, At: at}
+	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, Keys: report.ChainKeys, Operators: report.ChainOperators, At: at}
 	for _, p := range report.ProcessedDatasets {
 		if needed[p.ID] {
 			chain.Calls = append(chain.Calls, previewCall{ID: p.ID, Args: p.Call})
@@ -158,6 +160,10 @@ func releaseFromPreview(record previewHistoryRecord, config json.RawMessage) (pr
 		state.Reason = reason
 		return state, nil
 	}
+	if reason := chainKeyIssue(report); reason != "" {
+		state.Reason = reason
+		return state, nil
+	}
 	chain := freezePreviewChain(*report, at)
 	if chain == nil || record.Meta.ChainDigest == "" {
 		state.Reason = "最近一次预览没有可发布的算子链路，请重新编排一次后再发布。"
@@ -176,25 +182,25 @@ func releaseFromPreview(record previewHistoryRecord, config json.RawMessage) (pr
 // replayPreviewChain 在 job 的输入上按顺序重放加工调用，返回全部结果集（含中间结果）。
 func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processedDataset, error) {
 	h := newRuleConfigMCPHandler(job)
-	for _, call := range chain.Calls {
+	for i, call := range chain.Calls {
 		var args mcpProcessDatasetArgs
 		if err := json.Unmarshal(call.Args, &args); err != nil {
-			return nil, fmt.Errorf("无法读取已发布的加工步骤")
+			return nil, fmt.Errorf("无法读取已发布的第 %d 个加工步骤，请重新编排并发布", i+1)
 		}
 		input, ok := h.resolveDataset(args.Dataset)
 		if !ok {
-			return nil, fmt.Errorf("加工步骤引用的数据集 %s 不可用", args.Dataset)
+			return nil, replayFailure(i, args, "", fmt.Errorf("加工步骤引用的数据集 %s 不可用，可能已从分析单元移除，请重新编排并发布", args.Dataset))
 		}
 		if err := substituteParamSteps(args.Steps, job.params); err != nil {
-			return nil, err
+			return nil, replayFailure(i, args, input.Name, err)
 		}
 		if err := job.scripts.bind(args.Steps); err != nil {
-			return nil, err
+			return nil, replayFailure(i, args, input.Name, err)
 		}
 		args.Replaces = ""
 		result, err := executeProcessPlan(call.ID, input, args, h.resolveDataset, &h.reuse)
 		if err != nil {
-			return nil, err
+			return nil, replayFailure(i, args, input.Name, err)
 		}
 		result.overall = overallValues(input, args, result)
 		h.processed = append(h.processed, result)
@@ -347,10 +353,17 @@ func (s *Server) compiledDataset(rq *request, in compiledRequest, ds engine.Data
 		sample, partial, err = s.topicRawDataset(rq, in.topic, in.unit, in.cfg, ds, in.params, in.explicit)
 	}
 	if err != nil {
+		// 对外调用路径没有带上数据集名称，在此补充；后台预览已补充过，不重复。
+		if in.actor != nil {
+			err = datasetProblem(err, in.cfg, ds.DatasetID)
+		}
 		return sample, false, err
 	}
-	if partial != nil || sample.Truncated || sample.ScanLimited || len(sample.Rows) > 50000 {
-		return sample, false, blockedPlan("「" + strings.TrimSpace(cmp.Or(ds.Name, sample.table.Name)) + "」超过读取限额或读取不完整")
+	if partial != nil {
+		return sample, false, blockedPlan("「" + strings.TrimSpace(cmp.Or(ds.Name, sample.table.Name)) + fmt.Sprintf("」读取不完整：第 %d 页读取失败，%s", partial.PagesRead+1, partial.Message))
+	}
+	if sample.Truncated || sample.ScanLimited || len(sample.Rows) > 50000 {
+		return sample, false, blockedPlan("「" + strings.TrimSpace(cmp.Or(ds.Name, sample.table.Name)) + fmt.Sprintf("」超过读取限额（已读取 %d 行，上限 50000 行），请缩小数据范围", len(sample.Rows)))
 	}
 	return sample, true, nil
 }

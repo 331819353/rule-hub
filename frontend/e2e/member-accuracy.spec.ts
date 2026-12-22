@@ -246,18 +246,18 @@ test('普通成员核对区域销售、订单与客单价并重查发布成果',
   const fill = (name: string, el: Locator, value: string) => action(name, () => el.fill(value, {timeout:10000}), value)
   const nameField = page.getByRole('textbox',{name:/^名称( ?\*)?$/})
   const preview = page.getByRole('complementary',{name:'效果预览'})
-  /** 结论、图表和图表附表分别交付，展开附表比对最终对象、顺序和销售件数。 */
+  /** 结论、图形卡片和图形卡片附表分别交付，展开附表比对最终对象、顺序和销售件数。 */
   async function checkChart(expected: ReturnType<typeof regionalTotals>, omitted: string[]) {
-    await click('图表',preview.getByRole('button',{name:'图表',exact:true}))
-    // 图表由重放接口异步生成。等到具体数据列可读，再展开数据表检查真实行，避免空白加载页通过反向断言。
-    const chart = preview.locator('.result-chart').filter({has:page.getByRole('heading',{name:/件数|销量/})}).first()
+    await click('图形卡片',preview.getByRole('button',{name:'图形卡片',exact:true}))
+    // 图形卡片由重放接口异步生成。等到具体数据列可读，再展开数据表检查真实行，避免空白加载页通过反向断言。
+    const chart = preview.locator('.result-chart').filter({hasText:/件数|销量/}).first()
     await expect(chart).toBeVisible({timeout:30000})
     await click('查看数据表',chart.getByText('查看数据表',{exact:true}))
     await expect(chart.getByRole('table')).toBeVisible()
-    await capture('图表',preview)
+    await capture('图形卡片',preview)
     verifyTable(await chart.getByRole('table').innerText(), expected)
     for (const name of omitted) expect(await preview.innerText()).not.toContain(name)
-    log('verified','图表数据与终态行一致')
+    log('verified','图形卡片数据与终态行一致')
   }
   /** 每 300ms 采样可见状态，仅把阶段、当前工作或字数的变化算作进度。 */
   async function task(label: string, trigger: string, busy: RegExp) {

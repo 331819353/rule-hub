@@ -7,9 +7,10 @@
 /* Keep saving and publishing adjacent, with a visible boundary from ownership and deletion. */
 .editor-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-3); }
 .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-inline-start: var(--space-3); border-inline-start: 1px solid var(--stroke); }
-/* 操作较多，内容区不足 72rem 时固定独占一行：新建、自动保存前后的页头高度一致，页签不会在点击时移位。 */
-@container (max-width: 72rem) {
-  .page-head > .actions:has(> .editor-tools) { flex-basis: 100%; }
+/* 标题过长时在自身范围内换行，操作固定在右侧：新建、自动保存前后的页头高度一致，页签不会在点击时移位。 */
+@container (min-width: 52rem) {
+  .page-head:has(> .actions > .editor-tools) { flex-wrap: nowrap; }
+  .page-head > .actions:has(> .editor-tools) { flex: none; }
 }
 @container (max-width: 52rem) {
   .page-head > .actions:has(> .editor-tools), .card-heading > .actions:has(> .editor-tools) { flex-basis: 100%; }
@@ -20,9 +21,58 @@
 @container (max-width: 37rem) {
   .editor-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
   .editor-tools > .actions:not(:empty) { display: grid; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr)); margin: 0; }
-  .editor-tools > .editor-context-actions:has(> button:nth-of-type(3)):not(:has(> button:nth-of-type(4))) { display: flex; }
+  /* 版本、链路版本与「更多」排在同一行，平分宽度。 */
+  .editor-tools > .editor-context-actions:has(> .more-actions) { display: flex; flex-wrap: nowrap; }
+  .editor-context-actions > .more-actions[data-open="true"] { display: grid; flex: 1 1 max-content; }
+  .editor-context-actions .more-actions-trigger { flex: 1 1 max-content; padding-inline: var(--space-2); }
   .editor-context-actions > .button { flex: 1 1 max-content; text-wrap: balance; padding-inline: var(--space-2); }
   .editor-context-actions:not(:empty) + .editor-save-actions:not(:empty) { padding-block-start: var(--space-3); border-block-start: 1px solid var(--line); }
+}
+/* 低频操作收进「更多」。收起时只隐藏菜单按钮，确认弹窗与结果提示不受影响。 */
+.more-actions { position: relative; }
+.more-actions[data-open="true"] > .more-actions-trigger { color: var(--accent-hover); border-color: var(--accent-line); background: var(--accent-soft); }
+.more-actions[data-open="true"] > .more-actions-trigger > svg { transform: rotate(180deg); }
+.more-actions[data-open="false"], .more-actions[data-open="false"] > .more-actions-menu { display: contents; }
+.more-actions[data-open="false"] > .more-actions-menu > .button { display: none; }
+.more-actions[data-open="true"] > .more-actions-menu {
+  position: absolute;
+  z-index: 6;
+  inset: calc(100% + var(--space-2)) 0 auto auto;
+  display: grid;
+  width: max-content;
+  min-width: 11rem;
+  max-width: calc(100vw - 2 * var(--page-padding));
+  padding: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-group);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+.more-actions-menu > .button { justify-content: flex-start; border-color: transparent; border-radius: var(--radius-icon); background: none; box-shadow: none; }
+/* 页签与视图切换同在一行，滚动时停在顶栏下方，长表单中随时可以切换。 */
+.editor-tabbar {
+  position: sticky;
+  z-index: 5;
+  inset-block-start: var(--topbar-height);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2) var(--gap);
+  min-width: 0;
+  min-height: var(--editor-bar);
+  border-block-end: 1px solid var(--stroke);
+  background: var(--canvas);
+}
+.editor-tabbar > .route-tabs { flex: 1 1 auto; align-self: end; min-width: 0; margin: 0; border: 0; }
+.editor-view-switch { flex: none; }
+.editor-view-switch .button { gap: var(--space-1); }
+.view-stale-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); }
+:root { --editor-bar: 52px; }
+html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height) + var(--editor-bar) + var(--space-2)); }
+@media (max-width: 680px) {
+  .editor-tabbar { position: static; flex-direction: column; align-items: stretch; padding-block-end: var(--space-2); }
+  .editor-tabbar > .route-tabs { align-self: stretch; }
+  .preview-view-switch.editor-view-switch { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  .editor-view-switch .button { justify-self: stretch; }
 }
 :not(.card-stack) > .card + .rule-flow { margin-block-start: var(--section-gap); }
 .resource-identity { --column-min: 176px; align-items: start; }
@@ -83,6 +133,7 @@
 .rule-draft-text { flex: 1 1 3rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 标题与「添加」按钮同一行放不下时按钮换到下一行，按钮文字不折行。 */
 .rule-draft-heading { flex-wrap: wrap; }
+.rule-draft-heading > .actions { justify-content: flex-end; }
 .rule-draft-heading .actions .button { white-space: nowrap; }
 .rule-draft-dialog { inline-size: min(44rem, calc(100vw - 2 * var(--space-4))); }
 .rule-draft-dialog .rule-draft-options { align-items: center; }
@@ -118,6 +169,7 @@
 .rule-polish-log > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: var(--space-2); }
 .rule-polish-log time { color: var(--muted); font-size: var(--font-small); }
 .rule-polish-log > li > span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rule-polish-log > li[data-stage="failed"] > span { color: var(--danger-text, var(--text)); }
 .rule-polish-log > li[data-stage="repairing"] > span, .rule-polish-log > li[data-stage="retrying"] > span { color: var(--warning-text, var(--text)); }
 .rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--info-bg); }
 @container (min-width: 42rem) {

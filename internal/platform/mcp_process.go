@@ -153,7 +153,9 @@ type processedDataset struct {
 	// 筛选后各对象的合计不再等于全量合计，完整性须按筛选之前核对。
 	BeforeGroupFilter []int
 	// LimitTie 记录截取处的并列：最后保留的一行与未保留的行排序值相同，取舍没有业务依据，须提示使用者。
-	LimitTie     *limitTie
+	LimitTie *limitTie
+	// keys 是由锁定的唯一键与各步骤推出的结果唯一键，见 dataset_keys.go。
+	keys         keyTracker
 	Replaces     string
 	SupersededBy string
 	// overall 是各数值列按同一口径重算的整体值，见 overall_values.go。
@@ -264,6 +266,7 @@ func (p *processedDataset) asInput() conclusionDatasetInput {
 		overall:           p.overall,
 		selection:         p.selection,
 		scope:             p.scope,
+		keys:              p.keys,
 	}
 }
 
@@ -378,6 +381,7 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 	logs := make([]processedStepLog, 0, len(args.Steps))
 	cut := limitTracker{}
 	ties := tieTracker{}
+	keys := input.keys
 	grouped := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
 	var beforeGroupFilter []int
 	for i, step := range args.Steps {
@@ -405,6 +409,9 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 			rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
 		}
 		if err == nil {
+			err = keys.apply(op, detail, resolve, stepColumns)
+		}
+		if err == nil {
 			cut.observe(op, entering, detail)
 			ties.observe(op, entering, detail, step.Count)
 			grouped = grouped || op == "aggregate"
@@ -416,9 +423,9 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 			// A wrong field name is the commonest mistake once a result set
 			// has been narrowed by select/aggregate; name what the step sees.
 			if strings.Contains(err.Error(), "unknown field") {
-				return nil, fmt.Errorf("step %d (%s): %w; fields available at this step (input %s): %s", i+1, cmp.Or(op, "?"), err, input.ID, columnFieldList(stepColumns, 40))
+				return nil, &processStepError{index: i + 1, op: op, err: err, hint: fmt.Sprintf("; fields available at this step (input %s): %s", input.ID, columnFieldList(stepColumns, 40))}
 			}
-			return nil, fmt.Errorf("step %d (%s): %w", i+1, cmp.Or(op, "?"), err)
+			return nil, &processStepError{index: i + 1, op: op, err: err}
 		}
 		log.OutputRows = len(rows)
 		log.Detail = detail
@@ -447,6 +454,7 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		BeforeLimit:       cut.rows(),
 		BeforeGroupFilter: beforeGroupFilter,
 		LimitTie:          ties.found,
+		keys:              keys,
 		Replaces:          strings.TrimSpace(args.Replaces),
 	}
 	summarized := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
@@ -1226,9 +1234,9 @@ func nextProcessedID(n int) string { return "p" + strconv.Itoa(n+1) }
 
 // processJoin brings fields of another dataset into each working row by key.
 // The joined dataset may be an authorized dataset (d2), a processed one (p3)
-// or the input itself. Each key must match at most one joined row, so a join
-// never multiplies rows: aggregate or filter the other dataset first when its
-// keys repeat. how "left" (default) keeps unmatched rows with empty fields,
+// or the input itself. Each key must resolve to one set of joined values, so a
+// join never multiplies rows: repeated keys are merged when the joined fields
+// are identical and rejected when they differ. how "left" (default) keeps unmatched rows with empty fields,
 // "inner" drops them. Lineage: joined rows from the main source are added to
 // the row's source rows; rows of another source are recorded under that
 // source's id, so evidence traces both datasets.
@@ -1319,21 +1327,37 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		newCols = append(newCols, col)
 	}
 
-	// Index the joined rows by key; a repeated key is an error.
-	index := make(map[string]int, len(right.Rows))
+	// 同键多行时，带入的字段全部相同才合并，血缘保留每一行；取值不同则无从取舍，用到该键时报错。
+	index := make(map[string][]int, len(right.Rows))
 	for i, r := range right.Rows {
 		k := keyOf(r, rightKeys)
-		if j, dup := index[k]; dup {
-			return nil, nil, nil, fmt.Errorf("key %s matches rows %d and %d of %s; aggregate or filter %s first so each key is unique",
-				describeKey(r, rightKeys), j+1, i+1, right.ID, right.ID)
-		}
-		index[k] = i
+		index[k] = append(index[k], i)
 	}
+	conflict := func(hits []int) error {
+		first := right.Rows[hits[0]]
+		for _, j := range hits[1:] {
+			if diff := joinConflict(first, right.Rows[j], fields); len(diff) > 0 {
+				return fmt.Errorf("%s「%s」中 %s 对应第 %d 行与第 %d 行，且「%s」取值不同，无法确定取哪一行。%s。请把区分字段加入关联键，或先筛选、汇总",
+					right.ID, right.Name, describeKey(first, rightKeys), hits[0]+1, j+1, columnLabels(right.Columns, diff[:min(len(diff), 6)]),
+					distinguishingHint(right, rightKeys, first, right.Rows[j]))
+			}
+		}
+		return nil
+	}
+	checked := map[string]bool{}
 
 	out := make([]processedRow, 0, len(rows))
 	matched := 0
 	for _, r := range rows {
-		j, hit := index[keyOf(r.data, leftKeys)]
+		k := keyOf(r.data, leftKeys)
+		hits := index[k]
+		hit := len(hits) > 0
+		if len(hits) > 1 && !checked[k] {
+			if err := conflict(hits); err != nil {
+				return nil, nil, nil, err
+			}
+			checked[k] = true
+		}
 		if !hit && inner {
 			continue
 		}
@@ -1348,19 +1372,26 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		}
 		matched++
 		for _, f := range fields {
-			data[outField[f]] = right.Rows[j][f]
+			data[outField[f]] = right.Rows[hits[0]][f]
 		}
-		rsrc := []int{j + 1}
-		if right.lineage != nil {
-			rsrc = right.lineage[j]
+		var rsrc []int
+		for _, j := range hits {
+			if right.lineage != nil {
+				rsrc = append(rsrc, right.lineage[j]...)
+			} else {
+				rsrc = append(rsrc, j+1)
+			}
 		}
+		rsrc = uniqueSortedInts(rsrc)
 		if rightSource == mainSource {
 			row.src = uniqueSortedInts(append(slices.Clone(r.src), rsrc...))
 		} else {
 			row.joined = mergeJoined(row.joined, map[string][]int{rightSource: rsrc})
 		}
-		if j < len(right.joinedLineage) {
-			row.joined = mergeJoined(row.joined, right.joinedLineage[j])
+		for _, j := range hits {
+			if j < len(right.joinedLineage) {
+				row.joined = mergeJoined(row.joined, right.joinedLineage[j])
+			}
 		}
 		out = append(out, row)
 	}

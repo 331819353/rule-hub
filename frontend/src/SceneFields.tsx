@@ -38,7 +38,8 @@ export function SceneAnalysis({ config, change, readOnly }: SceneEditProps) {
         '· 发布到分析主题后同样生效：AI 只用算子链算好的结果撰写，数字核对未通过时改为展示指标表；留空则直接展示指标表。',
         '· 留空时，效果预览按默认思路撰写：经营概况、结构与分布、趋势与变化、异常与风险、结论与建议。',
         '· 写明要哪些内容或格式时，只输出这些，不会增加其他章节；只写方向时由 AI 组织章节。',
-        '· 固定章节标题：在「## 展示标题」下逐行列出，例如「- 经营概况」「- 异常与风险」，结论只包含这些章节并保持顺序。'].join('\n')}
+        '· 固定章节标题：在「## 展示标题」下逐行列出，例如「- 经营概况」「- 异常与风险」，结论只包含这些章节并保持顺序。',
+        '· 指定图形卡片类型：如「各品牌的实际、同比、完成率用组合图」「费用类型用饼图」「不要使用饼图」，可用柱状图、条形图、折线图、组合图、饼图、瀑布图；不写时按数据选择。'].join('\n')}
     onChange={analysisMarkdown => change({ ...config, analysisMarkdown })} />
 }
 
@@ -48,6 +49,8 @@ export type SceneDataset = {
   sourceId: string
   tableId: string
   filter?: unknown
+  /** 作者指定的唯一键字段标识；留空时平台在编排前按数据库主键或全部维度锁定。 */
+  uniqueKey?: string[]
   apiInputFilters?: SceneDatasetAPIInputFilter[]
   apiInputParams?: SceneDatasetAPIInputParam[]
   derivedFields?: JsonObject[]
@@ -485,8 +488,9 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
         const alias = datasetAlias(dataset)
         const patch = (fields: Partial<SceneDataset>) => update(datasets.map((item, position) => position === index ? { ...item, ...fields } : item))
         // 别名常由原数据集名称带入。改选数据集时，别名若只是某个数据集的原名称就一并清除，避免仍显示成旧数据集；自定义的别名保留。
-        const patchTarget = (fields: Partial<SceneDataset>) => patch('tableId' in fields && fields.tableId !== dataset.tableId &&
-          tables.some(item => item.name === alias) ? { ...fields, name: undefined } : fields)
+        // 唯一键引用原数据集的字段，改选后一并清除。
+        const patchTarget = (fields: Partial<SceneDataset>) => patch('tableId' in fields && fields.tableId !== dataset.tableId
+          ? { ...fields, uniqueKey: undefined, ...(tables.some(item => item.name === alias) ? { name: undefined } : {}) } : fields)
         const misleading = !!table && !!alias && alias !== table.name && tables.some(item => item.tableId !== table.tableId && item.name === alias)
         return <section className="editor-item" data-wide={Boolean(dataset.filter) || undefined} key={dataset.datasetId}>
           <div className="inline-heading"><h3>{name}{alias && <small className="subline">{alias}</small>}</h3>{!readOnly && <RemoveButton name={'移除' + name} onClick={() => update(datasets.filter((_, position) => position !== index))} />}</div>
@@ -497,6 +501,8 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
           <DatasetTargetField dataset={dataset}
             knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patchTarget} />
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
+          {!!table?.fields?.length && <DatasetUniqueKey label={name} fields={table.fields} value={dataset.uniqueKey ?? []} readOnly={readOnly}
+            change={uniqueKey => patch({ uniqueKey: uniqueKey.length ? uniqueKey : undefined })} />}
           {apiTable && table ? <DatasetAPIInputFilters base={base} dataset={dataset} table={table} assets={assets} localParameters={localParameters} readOnly={readOnly} label={name}
             change={apiInputFilters => patch({ apiInputFilters, filter: undefined })} />
             : (Boolean(dataset.filter) || !!table?.fields?.length) && <DatasetCondition tableId={table?.tableId} loadFieldValues={loadFieldValues}
@@ -506,6 +512,36 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     </div>
     </Card>
   </>
+}
+
+/** 平台为接口数据追加的行号，不是业务字段，不能作唯一键。 */
+const platformRowKey = '__rulehub_row_key'
+
+/** 指定数据集的唯一键：折叠时显示当前选择，展开后勾选字段。 */
+function DatasetUniqueKey({ label, fields, value, readOnly, change }: {
+  label: string; fields: NonNullable<SourceTable['fields']>; value: string[]; readOnly: boolean; change: (next: string[]) => void
+}) {
+  const choices = fields.filter(field => field.fieldId !== platformRowKey)
+  const text = (field: (typeof fields)[number]) => field.label || field.alias || field.columnName || field.fieldId
+  const chosen = value.map(id => { const field = fields.find(item => item.fieldId === id); return field ? text(field) : '已移除字段 ' + id })
+  const missing = value.filter(id => !choices.some(field => field.fieldId === id))
+  return <details className="rule-flow-disclosure">
+    <summary>唯一键 · {chosen.length ? chosen.join('、') : '编排前自动锁定'}</summary>
+    <fieldset className="management-options" disabled={readOnly}>
+      <legend className="field-label"><span>{label}的唯一键</span><HelpTip label="唯一键说明"
+        text={'选择合起来只对应一行的字段，例如「组织、产业、月份」。编排前会用实际数据核实，关联与同比环比都须包含它。\n留空时平台自动锁定：优先用数据库主键，否则取全部维度字段。'} /></legend>
+      <div className="choice-grid">
+        {choices.map(field => <label className="check" key={field.fieldId}>
+          <input type="checkbox" checked={value.includes(field.fieldId)}
+            onChange={event => change(event.target.checked ? [...value, field.fieldId] : value.filter(id => id !== field.fieldId))} />
+          <span>{text(field)}</span>
+        </label>)}
+        {missing.map(id => <label className="check" key={id}>
+          <input type="checkbox" checked onChange={() => change(value.filter(item => item !== id))} /><span>已移除字段 {id}</span>
+        </label>)}
+      </div>
+    </fieldset>
+  </details>
 }
 
 function defaultRuleName(instruction: string, label: string) {

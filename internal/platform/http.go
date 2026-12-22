@@ -65,7 +65,9 @@ type Server struct {
 	sceneSearch          *sceneSearch
 	operatorVectors      *operatorVectors
 	dailyCache           *redis.Client
-	tokenLimiter         authTokenLimiter
+	// comments 缓存来源表的字段注释，供图形卡片显示中文名称。
+	comments     commentCache
+	tokenLimiter authTokenLimiter
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -102,6 +104,8 @@ type problem struct {
 	Issues      []engine.Issue `json:"issues,omitempty"`
 	Details     body           `json:"details,omitempty"`
 	SectionCode string         `json:"sectionCode,omitempty"`
+	// cause 是未归类的原始错误，可能含内部信息，只写入服务日志，不返回给调用方。
+	cause error
 }
 
 func (e *problem) Error() string { return e.Code + ": " + e.Message }
@@ -140,7 +144,23 @@ func asProblem(err error) *problem {
 		return issue(499, "REQUEST_CANCELED", "请求已取消", "")
 	}
 	slog.Error("platform operation failed", "error", err)
-	return issue(500, "INTERNAL_ERROR", "暂时无法完成操作", "")
+	if errors.Is(err, context.DeadlineExceeded) {
+		p := issue(504, "OPERATION_TIMEOUT", "处理超时", "")
+		p.cause = err
+		return p
+	}
+	p = issue(500, "INTERNAL_ERROR", "暂时无法完成操作", "")
+	p.cause = err
+	return p
+}
+
+// logFailure 按请求 ID 记录返回给页面或调用方的服务端失败，凭页面显示的请求 ID 即可查到同一次失败的原因。
+// 4xx 由请求内容引起，原因已完整返回，不重复记录。
+func logFailure(requestID string, p *problem) {
+	if p.Status < 500 {
+		return
+	}
+	slog.Error("request failed", "requestId", requestID, "code", p.Code, "message", p.Message, "details", p.Details, "error", p.cause)
 }
 
 func respond(w http.ResponseWriter, status int, data any) {
@@ -171,6 +191,10 @@ type request struct {
 	sseStarted          bool
 	rawResponse         bool
 	executionRecorded   bool
+	// stage 是对外调用当前所处的阶段，失败时随原因写入调用日志。
+	stage string
+	// degraded 记录本次改用备用结论的情况，随调用日志保存。
+	degraded *degradation
 	// executionID 与 executionExpires 是本次保存的执行记录；resultRows 是随它保存、供翻页读取的完整数据。
 	executionID      string
 	executionExpires time.Time
@@ -208,6 +232,7 @@ func decodeAdminJSON(reader io.Reader, dst any) error {
 
 func (rq *request) fail(err error) {
 	p := asProblem(err)
+	logFailure(rq.id, p)
 	if p.Status == http.StatusTooManyRequests {
 		rq.w.Header().Set("Retry-After", "60")
 	}

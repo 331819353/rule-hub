@@ -157,7 +157,7 @@ const draftWritingHelp = [
   '· 分组后可写「只保留金额合计超过 10 万的组」或「按金额平均值降序，只取前 5 组」。',
 ].join('\n')
 
-/** 分析单元效果预览的内容：结论、经算子链路处理后的数据、图表。 */
+/** 分析单元效果预览的内容：结论、经算子链路处理后的数据、图形卡片。 */
 export type UnitPreviewView = 'conclusion' | 'data' | 'chart'
 
 /** 效果预览的说明，收在标题旁的问号提示中，每条一行。 */
@@ -165,7 +165,8 @@ export const previewHelp = [
   '· 预览基于分析单元最新保存草稿的全量数据，无需先发布。',
   '· 打开页面时显示上次生成的预览。标题旁出现「待更新」时，表示规则在那之后有变更，点击「重新编排」更新。',
   '· 「重新编排」按计算、过滤、展示三类规则与设计思路要求的指标重新生成算子链路，加工数据并生成结论与数据；样式渲染规则用于结论的标色。',
-  '· 「图表」由加工后的数据自动生成：已分组的结果按分组绘制，逐条明细按取值较少的字段统计记录数。',
+  '· 「图形卡片」由加工后的数据自动生成：已分组的结果按分组绘制，两个维度的结果分组对比，逐条明细先汇总；数据相同的卡片合并。',
+  '· 卡片类型按数据选择：三期以上的时间用折线图，数值与比率并存用组合图，构成用饼图，变动分解用瀑布图，其余用柱状图或条形图；也可在设计思路中指定，修改后重新编排生效。',
 ].join('\n')
 
 const qualificationLabels: Record<string, { text: string; tone: string }> = {
@@ -503,7 +504,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   previewTarget?: HTMLElement | null
   /** 共用面板标题栏中放置「重新编排」按钮的挂载点。 */
   previewActionsTarget?: HTMLElement | null
-  /** 共用面板当前展示的内容：结论、加工后的数据或图表。 */
+  /** 共用面板当前展示的内容：结论、加工后的数据或图形卡片。 */
   previewView?: UnitPreviewView
   /** 当前展示的预览是否早于最新规则；共用面板据此在标题旁提示。 */
   onPreviewStale?: (stale: boolean) => void
@@ -533,6 +534,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     }
     const controller = new AbortController()
     setPreviewHistoryLoading(true)
+    // 在读取前收起。读取期间可能已点击编排，返回「没有历史」时不能再收起，否则会藏住进度与结果。
+    setPreviewOpen(false)
     // 打开页面时接回仍在进行或尚未取回结果的编排。
     setPreviewRun({ id: nextPreviewRunId.current++, input: '', refresh: false, attach: true })
     admin<PreviewHistoryResponse<UnitConclusionResponse>>(path + '/rule-conclusion-preview', { signal: controller.signal })
@@ -543,7 +546,6 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           setPreviewOpen(true)
         } else {
           setPreviewHistory(undefined)
-          setPreviewOpen(false)
         }
       })
       .catch(() => {
@@ -762,10 +764,9 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           : !report ? <Empty>尚未生成效果预览，生成后可查看加工后的数据。</Empty>
           : !report.processedDatasets?.length ? <Empty>本次预览没有经过算子链路加工，没有加工后的数据。</Empty>
           : <ProcessedData items={report.processedDatasets} />)}
-        {/* 图表由同一次编排的加工结果生成，与对外接口的图表规则一致。 */}
-        {canPreview && previewOpen && previewView === 'chart' && (previewRunning ? <Loading label="正在编排算子链路，完成后显示图表" />
-          : !report ? <Empty>尚未生成效果预览，生成后可查看图表。</Empty>
-          : !report.processedDatasets?.length ? <Empty>本次预览没有经过算子链路加工，没有可绘制的数据。</Empty>
+        {/* 图形卡片由同一次编排的加工结果生成，没有保存加工结果时取自结论中的表格，与对外接口的图形卡片规则一致。 */}
+        {canPreview && previewOpen && previewView === 'chart' && (previewRunning ? <Loading label="正在编排算子链路，完成后显示图形卡片" />
+          : !report ? <Empty>尚未生成效果预览，生成后可查看图形卡片。</Empty>
           : <ChartView charts={previewHistory?.data.charts} notes={previewHistory?.data.chartNotes} />)}
         {/* 结论区始终挂载，切换内容不会中断正在生成的预览。 */}
         <div id={previewId} hidden={!previewOpen || previewView !== 'conclusion'}>

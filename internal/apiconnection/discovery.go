@@ -103,7 +103,7 @@ func detectRecordsPath(data json.RawMessage) (string, error) {
 	}
 	var root map[string]json.RawMessage
 	if json.Unmarshal(data, &root) != nil {
-		return "", ErrResponseInvalid
+		return "", invalidResponse("响应既不是数组也不是对象，无法识别记录位置")
 	}
 	var empty string
 	check := func(path string, raw json.RawMessage) string {

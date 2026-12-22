@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/url"
 	"strconv"
@@ -101,7 +102,7 @@ func (s *pageState) setup(e ResultEndpoint, u *url.URL) error {
 	s.page = 1
 	q := u.Query()
 	if (s.p.Mode == "keyset" || s.p.Strict && (s.p.Mode == "cursor" || s.p.Mode == "")) && e.CursorParameter != "" && q.Get(e.CursorParameter) != "" {
-		return ErrInvalidPagination
+		return invalidPaging("游标参数「" + e.CursorParameter + "」已有固定取值，无法从第一页开始读取")
 	}
 	if s.p.SizeKey != "" {
 		q.Set(s.p.SizeKey, strconv.Itoa(s.p.Size))
@@ -109,7 +110,7 @@ func (s *pageState) setup(e ResultEndpoint, u *url.URL) error {
 	if s.p.Mode == "page" || s.p.Mode == "offset" {
 		start := map[string]string{"page": "1", "offset": "0"}[s.p.Mode]
 		if v := q.Get(e.CursorParameter); v != "" && v != start {
-			return ErrInvalidPagination
+			return invalidPaging("分页参数「" + e.CursorParameter + "」已有固定取值，无法从第一页开始读取")
 		}
 		q.Set(e.CursorParameter, start)
 	}
@@ -169,25 +170,25 @@ func (s *pageState) observe(record map[string]json.RawMessage) error {
 		raw := record[s.p.Key]
 		value, ok := pageScalar(raw)
 		if !ok {
-			return ErrInvalidPagination
+			return invalidPaging(fmt.Sprintf("第 %d 条记录的分页唯一键「%s」缺失或不是文本、数值", s.count+1, s.p.Key))
 		}
 		number := raw[0] != '"'
 		if s.count > 0 {
 			if number != s.keyNumber {
-				return ErrInvalidPagination
+				return invalidPaging(fmt.Sprintf("第 %d 条记录的分页唯一键「%s」与前面的记录类型不一致", s.count+1, s.p.Key))
 			}
 			if number {
 				// 限定普通小数，拒绝夸张指数导致的内存放大。
 				if strings.ContainsAny(value+s.last, "Ee") {
-					return ErrInvalidPagination
+					return invalidPaging(fmt.Sprintf("第 %d 条记录的分页唯一键「%s」使用了科学计数法，无法核对顺序", s.count+1, s.p.Key))
 				}
 				a, ok := new(big.Rat).SetString(value)
 				b, prev := new(big.Rat).SetString(s.last)
 				if !ok || !prev || a.Cmp(b) <= 0 {
-					return ErrInvalidPagination
+					return invalidPaging(s.orderReason())
 				}
 			} else if value <= s.last {
-				return ErrInvalidPagination
+				return invalidPaging(s.orderReason())
 			}
 		}
 		s.last = value
@@ -197,16 +198,21 @@ func (s *pageState) observe(record map[string]json.RawMessage) error {
 	return nil
 }
 
+// orderReason 说明哪一条记录破坏了分页唯一键的升序。
+func (s *pageState) orderReason() string {
+	return fmt.Sprintf("第 %d 条记录的分页唯一键「%s」与上一条重复或没有按升序排列", s.count+1, s.p.Key)
+}
+
 // advance 用实际读到的记录推进位置，未达到总数时空页属于不完整读取。
 func (s *pageState) advance(before int) (string, error) {
 	if s.count-before > s.p.Size {
-		return "", ErrInvalidPagination
+		return "", invalidPaging(fmt.Sprintf("第 %d 页返回 %d 条记录，超过设置的每页 %d 条", s.page, s.count-before, s.p.Size))
 	}
 	if s.count == s.total {
 		return "", nil
 	}
 	if s.count <= before {
-		return "", ErrInvalidPagination
+		return "", invalidPaging(fmt.Sprintf("第 %d 页没有返回记录，此时只读到 %d 条，接口声明共 %d 条", s.page, s.count, s.total))
 	}
 	s.page++
 	switch s.p.Mode {
@@ -217,7 +223,7 @@ func (s *pageState) advance(before int) (string, error) {
 	case "keyset":
 		return s.last, nil
 	}
-	return "", ErrInvalidPagination
+	return "", invalidPaging("不支持的分页方式")
 }
 
 // finish 仅在终止标记和声明总数同时满足时交付。

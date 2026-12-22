@@ -125,10 +125,10 @@ test('一个主题选择多个分析单元，按各单元发布的规则执行',
     await preview.getByRole('button', { name: '生成预览', exact: true }).click()
     await expect(preview).toContainText(/8\.33\s*天/, { timeout: 600000 })
     await expect(preview).toContainText('完成率')
-    // 数据与图表页签直接读取加工结果，不重新生成结论；切回后结论仍在。
+    // 数据与图形卡片页签直接读取加工结果，不重新生成结论；切回后结论仍在。
     await preview.getByRole('button', { name: '数据', exact: true }).click()
     await expect(preview.getByRole('region', { name: '加工后数据' })).toBeVisible({ timeout: 30000 })
-    await preview.getByRole('button', { name: '图表', exact: true }).click()
+    await preview.getByRole('button', { name: '图形卡片', exact: true }).click()
     await expect(preview.locator('.result-chart').first()).toBeVisible({ timeout: 30000 })
     await preview.getByRole('button', { name: '结论', exact: true }).click()
     await expect(preview).toContainText(/8\.33\s*天/)

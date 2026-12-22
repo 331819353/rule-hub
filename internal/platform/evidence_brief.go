@@ -544,6 +544,7 @@ func (h *ruleConfigMCPHandler) boundUnitBrief(ctx context.Context, original *top
 	}
 	report.Verification = &verification
 	report.ProcessedDatasets, report.ChainInputs, report.ChainOperators = original.ProcessedDatasets, original.ChainInputs, original.ChainOperators
+	report.ChainKeys = original.ChainKeys
 	report.Recompute, report.ChainRecompute, report.Unverified = original.Recompute, original.ChainRecompute, original.Unverified
 	if original.NumberCheck != nil {
 		report.NumberCheck.Rejections = original.NumberCheck.Rejections
@@ -628,7 +629,7 @@ func (h *ruleConfigMCPHandler) submitBrief(ctx context.Context, id string) mcpTo
 	if v.Status != verificationPassed {
 		return reject()
 	}
-	original := &topicConclusionReport{Verification: &v, ProcessedDatasets: h.processedSummaries(), ChainInputs: h.chainInputs(), ChainOperators: h.usedScripts()}
+	original := &topicConclusionReport{Verification: &v, ProcessedDatasets: h.processedSummaries(), ChainInputs: h.chainInputs(), ChainKeys: h.chainKeys(), ChainOperators: h.usedScripts()}
 	if unsupportedCalculation(h.job.optimization, original) != "" {
 		return reject()
 	}

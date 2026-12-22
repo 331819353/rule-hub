@@ -48,7 +48,7 @@ export function TopicOverview({ config, change, readOnly, canEdit, path, code, s
         onChange={event => change({ ...config, description: event.target.value })} />
     </div>
     <DesignMarkdown value={textValue(config.designMarkdown)} readOnly={readOnly} canEdit={canEdit}
-      hint="结论由智能体按设计思路做深度分析：在这里写明要回答的问题、编排顺序、关注的指标和表达方式。可用材料是每个分析单元的结论，以及各单元经规则加工后的数据；指标口径以单元规则为准。写明要哪些内容或格式时，只输出这些，不会增加其他章节；例如在「## 展示标题」下逐行列出标题。只写方向时由智能体组织章节；留空时按默认思路综合，包含总体判断、关键发现、关联与对比、风险与关注点、建议。"
+      hint="结论由智能体按设计思路做深度分析：在这里写明要回答的问题、编排顺序、关注的指标和表达方式。可用材料是每个分析单元的结论，以及各单元经规则加工后的数据；指标口径以单元规则为准。写明要哪些内容或格式时，只输出这些，不会增加其他章节；例如在「## 展示标题」下逐行列出标题。只写方向时由智能体组织章节；留空时按默认思路综合，包含总体判断、关键发现、关联与对比、风险与关注点、建议。图形卡片的类型也可在这里指定，如「各区域的收入与同比用组合图」，优先于分析单元中的要求；不写时按数据选择。"
       renderPreview={previewMarkdown} onChange={designMarkdown => change({ ...config, designMarkdown })}
       savedFiles={attachments.map(({ attachmentId, name, size }) => ({
         id: attachmentId, name, size, href: adminPath + path + '/attachments/' + encodeURIComponent(attachmentId),
@@ -248,8 +248,7 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
                 event.dataTransfer.effectAllowed = 'move'
                 event.dataTransfer.setData('text/plain', name)
               }} onDragEnd={() => { dragging.current = null; setDropTarget(null) }} title="拖动调整单元顺序"><GripVertical size={16} aria-hidden="true" /></span>}
-              {name}{' '}
-              <Badge>分析单元</Badge>
+              {name}
             </h3>
               <div className="actions topic-unit-tools">
                 {!readOnly && sections.length > 1 && <OrderButtons name={name} index={index} length={sections.length} move={move} />}

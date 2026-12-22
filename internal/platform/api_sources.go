@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -254,7 +255,7 @@ func (s *Server) checkAPIConnection(rq *request, settings apiconnection.Config, 
 	case errors.Is(err, apiconnection.ErrResponseTooLarge):
 		check.Status, check.Message = "failed", "接口响应超过 1 MiB，请使用返回数据量更小的测试路径"
 	case errors.Is(err, apiconnection.ErrResponseInvalid):
-		check.Status, check.Message = "failed", "指定记录路径未返回 JSON 数组，请核对接口响应和记录路径"
+		check.Status, check.Message = "failed", cmp.Or(apiconnection.FailureReason(err), "指定记录路径未返回 JSON 数组")+"，请核对接口响应和记录路径"
 	default:
 		// 上游已应答但状态码非 2xx 时带出状态码，便于区分是参数被拒（4xx）还是服务故障（5xx）。
 		if code, ok := apiconnection.ResponseStatusCode(err); ok {

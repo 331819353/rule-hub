@@ -746,6 +746,7 @@ func detailSection(d detailOutput, sets []renderRuleSet) topicConclusionBlock {
 func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclusion) (topicUnitConclusion, []effectSample, error) {
 	block := topicConclusionBlock{Heading: unit.Unit, Layout: "table", Columns: []string{"数据集", "授权记录数"}}
 	report := &topicConclusionReport{Title: unit.Unit, Method: "compiled"}
+	unit.design = in.cfg.AnalysisMarkdown
 	unit.material = &unitAnalysisJob{title: unit.Unit, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
 	var markers []effectSample
 	for i, ds := range sceneDatasets(in.cfg) {

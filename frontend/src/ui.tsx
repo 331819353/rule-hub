@@ -320,12 +320,15 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
         rule && (rule[1] === 'Logic' ? '逻辑规则草稿 ' : '样式规则草稿 ') + (Number(rule[2]) + 1),
       ].filter(Boolean).join(' · ')}</small>}
       {apiError?.body.field && <small>{apiError.body.field}</small>}
-      {apiError?.body.details?.sectionCode !== undefined && <small>主题内单元 {String(apiError.body.details.sectionCode)}</small>}
+      {apiError?.body.details?.sectionCode !== undefined && <small>{typeof apiError.body.details.sectionTitle === 'string'
+        ? `分析单元「${apiError.body.details.sectionTitle}」` : `主题内单元 ${String(apiError.body.details.sectionCode)}`}</small>}
       {Array.isArray(dependents) && dependents.length > 0 && <ul>
         {dependents.slice(0, 8).map((item, index) => <li key={index}>{item.code} · {item.version ? 'v' + item.version : '草稿'}</li>)}
         {dependents.length > 8 && <li>另有 {dependents.length - 8} 项引用</li>}
       </ul>}
-      {apiError?.requestId && <small>请求 ID {apiError.requestId}</small>}
+      {(apiError?.body.code || apiError?.requestId) && <small>{[
+        apiError.body.code && '错误码 ' + apiError.body.code, apiError.requestId && '请求 ID ' + apiError.requestId,
+      ].filter(Boolean).join(' · ')}</small>}
       <IssueList issues={apiError?.body.issues} />
       {retry && <button type="button" className="text-button" onClick={retry}>重试</button>}
     </div>

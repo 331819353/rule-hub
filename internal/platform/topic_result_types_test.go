@@ -96,8 +96,8 @@ func resultInput(name string, columns []string, rows ...[]any) conclusionDataset
 	return in
 }
 
-// TestResultCharts 确认分组结果按维度绘制、比率单独成图，明细按取值较少的字段计数，标识与中间结果不绘制，
-// 指标表取出数值与单位；没有合适分组时说明原因。
+// TestResultCharts 确认分组结果按维度绘制、数值与比率同图，明细按取值较少的字段计数，中间结果不绘制，
+// 指标表取出数值与单位；单行、只保留部分行的结果同样有图，只有没有数据时才说明原因。
 func TestResultCharts(t *testing.T) {
 	middle := resultInput("中间", []string{"区域:string", "金额:decimal"}, []any{"东", 1}, []any{"西", 2})
 	middle.intermediate = true
@@ -111,29 +111,35 @@ func TestResultCharts(t *testing.T) {
 		resultInput(compiledMetricDataset, []string{"对象:string", "期间:string", "指标:string", "结果:string"}, []any{"东", "", "完成率", "完成率 95.2%"}, []any{"西", "", "完成率", "完成率 1,080%"}),
 		resultInput(compiledMetricDataset, []string{"对象:string", "期间:string", "指标:string", "结果:string"}, []any{"制冷", "2026-11", "当月收入 1250000.00万元 · 年累计 13337500.00万元", "完成率 78.40%"}, []any{"洗涤", "2026-11", "当月收入 980000.00万元 · 年累计 1.00万元", "完成率 85.00%"}),
 		middle, partial,
+		resultInput("整体", []string{"收入:decimal", "完成率:decimal"}, []any{json.Number("120"), json.Number("96")}),
+		resultInput("空", []string{"收入:decimal"}),
 	}}}}
-	charts, notes := resultCharts(units)
+	charts, notes := resultCharts(units, nil, "")
 	var got []string
 	for _, c := range charts {
-		raw, _ := json.Marshal(c.Series[0].Data)
-		got = append(got, strings.Join([]string{c.Dataset, c.Kind, c.Title, strings.Join(c.Categories, ","), string(raw), c.Series[0].Unit}, "|"))
+		line := []string{c.Dataset, c.Kind, c.Title, strings.Join(c.Categories, ",")}
+		for _, s := range c.Series {
+			raw, _ := json.Marshal(s.Data)
+			line = append(line, s.Name+string(raw)+s.Unit+" "+s.Axis)
+		}
+		got = append(got, strings.Join(line, "|"))
 	}
 	want := []string{
-		"月度|line|各月份的金额|10,11|[1.5,null]|", "月度|line|各月份的完成率|10,11|[95,80]|", "按代次|bar|各代次的任务数|2,3|[4,3]|",
-		"明细|bar|各代次的记录数|2,10|[2,1]|条", "按包|bar|各包哈希的任务数|x,y|[7,1]|", "指标结果|bar|各对象的完成率|东,西|[95.2,1080]|%",
-		"指标结果|bar|各对象的当月收入完成率|制冷,洗涤|[78.4,85]|%",
+		"月度|bar|月度|10,11|金额[1.5,null] left|完成率[95,80]% right", "按代次|bar|按代次|2,3|任务数[4,3] left",
+		"明细|bar|明细|2,10|记录数[2,1]条 left", "按包|bar|按包|x,y|任务数[7,1] left", "指标结果|bar|各对象的完成率|东,西|完成率[95.2,1080]% left",
+		"指标结果|bar|各对象的当月收入完成率|制冷,洗涤|当月收入完成率[78.4,85]% left", "截断|bar|截断|第 1 行,第 2 行,第 3 行|代次[2,2,3] left", "整体|bar|整体|整体|收入[120] left|完成率[96]% right",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if len(notes) != 1 || !strings.Contains(notes[0], "截断") {
+	if len(notes) != 2 || !strings.Contains(notes[0], "空") || !strings.Contains(notes[1], "收入") {
 		t.Fatal(notes)
 	}
 }
 
-// TestTypedResultPreview 确认平台内预览的数据保留全部加工结果并标明完整行数；执行记录只有数据与图表按新结构识别。
+// TestTypedResultPreview 确认平台内预览的数据保留全部加工结果并标明完整行数；执行记录只有数据与图形卡片按新结构识别。
 func TestTypedResultPreview(t *testing.T) {
-	result := typedResult(resultData, "经营", topicMaterialUnits())
+	result := typedResult(resultData, "经营", topicMaterialUnits(), nil, "")
 	datasets := result["datasets"].([]resultDataset)
 	if len(datasets) != 3 || datasets[2].Total != 60 || len(datasets[2].Rows) != 60 || datasets[2].Truncated || datasets[2].SectionCode != "order" || datasets[2].Columns[0].Name != "金额" {
 		t.Fatalf("%+v", datasets)
@@ -148,11 +154,11 @@ func TestTypedResultPreview(t *testing.T) {
 	}
 }
 
-// TestUnitPreviewCharts 确认单元预览由在用的最终加工结果生成图表，从历史记录读出时同样可用，且不改动原记录；
-// 没有加工结果时不附图表。
+// TestUnitPreviewCharts 确认单元预览由在用的最终加工结果生成图形卡片，从历史记录读出时同样可用，且不改动原记录；
+// 没有加工结果时不附图形卡片。
 func TestUnitPreviewCharts(t *testing.T) {
 	record, _ := previewedUnit(t)
-	out := withUnitCharts(record.Result)
+	out := (&Server{}).withUnitCharts(nil, nil, record.Result)
 	charts, _ := out["charts"].([]resultChartSpec)
 	if len(charts) != 1 || charts[0].Dataset != "各代次任务数" || strings.Join(charts[0].Categories, ",") != "1,2" || fmt.Sprint(charts[0].Series[0].Data) != "[1 2]" {
 		t.Fatalf("%+v %v", charts, out["chartNotes"])
@@ -160,32 +166,109 @@ func TestUnitPreviewCharts(t *testing.T) {
 	if record.Result["charts"] != nil {
 		t.Fatal("the saved record must stay unchanged")
 	}
-	if out := withUnitCharts(body{"unitConclusion": nil}); out["charts"] != nil {
+	if out := (&Server{}).withUnitCharts(nil, nil, body{"unitConclusion": nil}); out["charts"] != nil {
 		t.Fatal(out)
 	}
 }
 
-// TestWideTableCharts 确认宽表只用能区分各行的最少维度，优先名称而非编码；排名、恒定值与换算单位的重复列不绘制，
-// 数值过多时保留靠后的几个。
+// TestWideTableCharts 确认宽表只用能区分各行的最少维度，优先名称而非编码；排名与换算单位的重复列不绘制，
+// 全部指标在同一张图中：比率用右轴折线，量纲不同的另设绘图区，恒定值可选但默认不显示。
 func TestWideTableCharts(t *testing.T) {
-	in := resultInput("门店", []string{"PERIOD:string", "STORECODE:string", "STORENAME:string", "REGION:string", "面积:decimal", "品类数:integer", "销售额元:decimal", "销售额万元:decimal", "毛利:decimal", "客流:integer", "差额:decimal", "坪效排名:integer", "完成率:decimal"},
-		[]any{"10", "S1", "徐汇店", "华东", 12, 3, 3840000, "384.00", 85, 42, -16, 2, "96.0"},
-		[]any{"10", "S2", "西湖店", "华东", 9, 3, 1920000, "192.00", 40, 22, -58, 5, "76.8"},
-		[]any{"11", "S1", "徐汇店", "华东", 12, 3, 4000000, "400.00", 88, 44, 0, 2, "100.0"},
-		[]any{"11", "S2", "西湖店", "华东", 9, 3, 2000000, "200.00", 42, 23, -50, 5, "80.0"})
+	in := resultInput("门店", []string{"PERIOD:string", "STORECODE:string", "STORENAME:string", "REGION:string", "销售额元:decimal", "销售额万元:decimal", "目标万元:decimal", "客流:integer", "坪效排名:integer", "完成率:decimal"},
+		[]any{"2026-10", "S1", "徐汇店", "华东", 3840000, "384.00", 400, 42000, 2, "96.0"},
+		[]any{"2026-10", "S2", "西湖店", "华东", 1920000, "192.00", 400, 22000, 5, "76.8"},
+		[]any{"2026-11", "S1", "徐汇店", "华东", 4000000, "400.00", 400, 44000, 2, "100.0"},
+		[]any{"2026-11", "S2", "西湖店", "华东", 2000000, "200.00", 400, 23000, 5, "80.0"})
 	charts := groupedCharts(in)
-	if len(charts) != 2 || charts[0].CategoryName != "PERIOD / STORENAME" || charts[0].Categories[1] != "10 / 西湖店" {
+	if len(charts) != 1 || charts[0].CategoryName != "STORENAME" || charts[0].GroupName != "PERIOD" || charts[0].Categories[1] != "西湖店" {
 		t.Fatalf("%+v", charts)
 	}
-	var names []string
+	// 各指标的分组按单一期间核对；分组对比见 TestCrossCharts。
+	in.Rows = in.Rows[:2]
+	charts = groupedCharts(in)
+	var got []string
 	for _, s := range charts[0].Series {
-		names = append(names, s.Name)
+		got = append(got, fmt.Sprint(s.Name, s.Unit, " ", s.Kind, " ", s.Axis, " ", s.Panel, " ", s.Selected))
 	}
-	if strings.Join(names, ",") != "销售额万元,毛利,客流,差额" || charts[1].Series[0].Name != "完成率" {
-		t.Fatal(names, charts[1])
+	want := []string{"销售额万元万元 bar left 0 true", "目标万元万元 bar left 0 true", "客流 bar left 1 false", "完成率% line right 0 true"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
+	}
+	// 实际登记了单位而预算没有时仍可直接对比；量级悬殊的不共用坐标轴。
+	mixed := resultInput("达成", []string{"区域:string", "收入:decimal", "收入预算:decimal", "费用:decimal"}, []any{"华东", 7000000, 7280000, 900}, []any{"华南", 5000000, 5560000, 800})
+	mixed.Columns[1].Unit = "元"
+	if s := groupedCharts(mixed)[0].Series; s[0].Panel != 0 || s[1].Panel != 0 || s[2].Panel != 1 || !s[0].Selected || !s[1].Selected {
+		t.Fatalf("%+v", s)
 	}
 	codes := groupedCharts(resultInput("目标", []string{"REGION:string", "STORECODE:string", "目标:decimal"}, []any{"华东", "S1", 4}, []any{"华东", "S2", 3}))
 	if len(codes) != 1 || codes[0].CategoryName != "STORECODE" {
 		t.Fatalf("%+v", codes)
+	}
+}
+
+// TestChartNames 确认英文字段依次按登记名称、来源注释与业务词汇译为中文，单位一并带出；翻译不出的保留原名并提示。
+func TestChartNames(t *testing.T) {
+	names := chartNames{}
+	for field, comment := range map[string]string{"YLWCL": "月累计完成率(%)", "SALESTARGET": "月销售目标(万元)", "YLSJ": "当月实际(万元)"} {
+		names[strings.ToLower(field)], _ = commentName(comment)
+	}
+	for field, want := range map[string]string{
+		"YLWCL": "月累计完成率|%", "目标_SALESTARGET": "月销售目标|万元", "YLSJ_同比": "当月实际同比|%", "STORENAME": "门店名称|", "storeId": "门店编号|", "orderDate": "订单日期|",
+		"SAMESTOREFLAG": "同店标识|", "SALES_AMT": "销售金额|", "SKU数": "SKU数|", "营业收入": "营业收入|", "XQZ": "XQZ|", "销售额万元": "销售额|万元", "业务单元": "业务单元|",
+	} {
+		n, ok := names.of(engine.Column{Field: field})
+		if n.Name+"|"+n.Unit != want || ok != (field != "XQZ") {
+			t.Errorf("%s: %+v %v", field, n, ok)
+		}
+	}
+	if n, ok := commentName("门店经营面积(平方米，门店属性，每个品类行重复)"); !ok || n != (chartName{"门店经营面积", "平方米"}) {
+		t.Error(n)
+	}
+	in := resultInput("各店", []string{"STORENAME:string", "XQZ:decimal"}, []any{"甲", 1}, []any{"乙", 2})
+	charts, notes := resultCharts([]topicUnitConclusion{{material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}}, names, "")
+	if charts[0].CategoryName != "门店名称" || len(notes) != 1 || !strings.Contains(notes[0], "XQZ") || in.Columns[0].Label != "" {
+		t.Fatalf("%+v %v", charts, notes)
+	}
+}
+
+// TestReportTableCharts 确认没有保存加工结果的预览由结论表格出图：去除标记、千分位与单位，不计合计行。
+func TestReportTableCharts(t *testing.T) {
+	report := topicConclusionReport{Title: "收入", Sections: []topicConclusionBlock{{Heading: "说明", Layout: "paragraphs"}, {Heading: "各区域", Layout: "table", Columns: []string{"区域", "收入（万元）", "同比"},
+		Rows: [][]string{{"华东", "<strong>1,523.69</strong>", "+7.78%"}, {"华南", "1,213.62", "—"}, {"合计", "2,737.31", "7.1%"}}}}}
+	charts := (&Server{}).withUnitCharts(nil, nil, body{"unitConclusion": report})["charts"].([]resultChartSpec)
+	if len(charts) != 1 || charts[0].Title != "各区域" || fmt.Sprint(charts[0].Categories, charts[0].Series[0].Data, charts[0].Series[1].Data) != "[华东 华南] [1523.69 1213.62] [7.78 <nil>]" || charts[0].Series[0].Unit != "万元" || charts[0].Series[1].Unit != "%" {
+		t.Fatalf("%+v", charts)
+	}
+}
+
+// TestChartCard 确认每张图都有独立完整的卡片：不含脚本与外部资源，文字已转义，指标可逐一选择，
+// 正负值与两侧坐标轴的零点对齐；从执行记录读回的图形卡片能生成相同的卡片。
+func TestChartCard(t *testing.T) {
+	in := resultInput("<img src=x>", []string{"品牌:string", "实际万元:decimal", "同期万元:decimal", "同比:decimal", "完成率:decimal"},
+		[]any{"<script>甲</script>", 120, 100, 20, 96}, []any{"乙", 80, 100, -20, 70})
+	single := resultInput("合计", []string{"实际万元:decimal"}, []any{200})
+	charts, _ := resultCharts([]topicUnitConclusion{{Unit: "品牌", material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in, single}}}}, nil, "")
+	cards := withCards(charts)
+	if len(cards) != 2 || charts[0].HTML != "" {
+		t.Fatal("each chart carries its own card, and the stored chart does not")
+	}
+	card := cards[0].HTML
+	for _, banned := range []string{"<script", "<img", "http://", "https://", "url(", "@import", "NaN", "Inf", "%!"} {
+		if strings.Contains(card, banned) {
+			t.Errorf("card contains %q", banned)
+		}
+	}
+	if strings.Count(card, `type="checkbox"`) != 4 || strings.Count(card, " checked>") != 4 || !strings.HasPrefix(card, "<section") || !strings.HasSuffix(card, "</section>") || !strings.Contains(card, "<table>") {
+		t.Error(card[len(chartCardCSS):])
+	}
+	raw, _ := json.Marshal(body{"type": resultChart, "charts": charts})
+	stored, ok := storedTypedResult(raw)
+	if !ok || withCards(stored.Charts)[0].HTML != card {
+		t.Error("a stored chart must render the same card")
+	}
+	// 早期执行记录的指标没有坐标轴与选中标记，仍能完整显示。
+	old := withCards([]resultChartSpec{{Kind: "line", Title: "旧", Categories: []string{"1", "2"}, Series: []resultSeries{{Name: "金额", Data: []any{1.0, nil}}, {Name: "数量", Data: []any{nil, nil}}}}})[0].HTML
+	if strings.Count(old, " checked>") != 2 || strings.Contains(old, "NaN") {
+		t.Error(old[len(chartCardCSS):])
 	}
 }
