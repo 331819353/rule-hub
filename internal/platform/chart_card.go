@@ -418,13 +418,25 @@ func cardPlot(w *cardWriter, c resultChartSpec, panel int) {
 	labels := count*max(1, bars) <= chartLabelLimit
 	// 先确定折线数值的位置，柱内数值再避开折线及其数值。heights 是各折线在各类目上的高度。
 	heights := make([]map[int]float64, count)
+	curves := map[int]smoothCurve{}
+	for _, i := range chosen {
+		if s := c.Series[i]; cmp.Or(s.Kind, c.Kind) == "line" {
+			points := make([]curvePoint, count)
+			for x, v := range s.Data {
+				if n, ok := plotValue(v); ok {
+					points[x] = curvePoint{scales[cmp.Or(s.Axis, "left")].percent(n), true}
+				}
+			}
+			curves[i] = newSmoothCurve(points)
+		}
+	}
 	places := make([]map[int]string, count)
 	taken := make([][]span, count)
 	for x := range heights {
 		heights[x] = map[int]float64{}
-		for _, i := range chosen {
-			if v, ok := plotValue(c.Series[i].Data[x]); ok && cmp.Or(c.Series[i].Kind, c.Kind) == "line" {
-				heights[x][i] = scales[cmp.Or(c.Series[i].Axis, "left")].percent(v)
+		for i, curve := range curves {
+			if p := curve.points[x]; p.ok {
+				heights[x][i] = p.y
 			}
 		}
 		places[x], taken[x] = placeLineLabels(heights[x])
@@ -434,8 +446,8 @@ func cardPlot(w *cardWriter, c resultChartSpec, panel int) {
 			// 折线在本类目的柱宽范围内约走过相邻两点间距的四成。
 			for _, next := range []int{x - 1, x + 1} {
 				if next >= 0 && next < count {
-					if other, ok := heights[next][i]; ok {
-						end := y + (other-y)*0.4
+					if _, ok := heights[next][i]; ok {
+						end := curves[i].height(x, next, 0.4)
 						taken[x] = append(taken[x], span{min(y, end) - 1, max(y, end) + 1})
 					}
 				}
@@ -510,22 +522,13 @@ func cardPlot(w *cardWriter, c resultChartSpec, panel int) {
 			continue
 		}
 		scale := scales[cmp.Or(s.Axis, "left")]
-		var path, dots strings.Builder
-		// 缺失值处断开折线，不连接没有数据的区间。
-		gap := true
+		var dots strings.Builder
 		for x, v := range s.Data {
 			n, ok := plotValue(v)
 			if !ok {
-				gap = true
 				continue
 			}
-			command := "L"
-			if gap {
-				command = "M"
-			}
-			gap = false
 			y := scale.percent(n)
-			fmt.Fprintf(&path, "%s%.1f %.2f", command, float64(x)+.5, 100-y)
 			fmt.Fprintf(&dots, `<i style="left:%.2f%%;bottom:%.2f%%">`, (float64(x)+.5)/float64(count)*100, y)
 			if place := places[x][i]; count <= chartLabelLimit && place != "none" && (c.GroupName == "" || len(chosen) <= chartLabelLines) {
 				suffix := ""
@@ -536,7 +539,7 @@ func cardPlot(w *cardWriter, c resultChartSpec, panel int) {
 			}
 			dots.WriteString("</i>")
 		}
-		w.raw(`<div class="rh-line %s" aria-hidden="true"><svg viewBox="0 0 %d 100" preserveAspectRatio="none"><path d="%s"/></svg>%s</div>`, c.class(i), count, path.String(), dots.String())
+		w.raw(`<div class="rh-line %s" aria-hidden="true"><svg viewBox="0 0 %d 100" preserveAspectRatio="none"><path d="%s"/></svg>%s</div>`, c.class(i), count, curves[i].path(), dots.String())
 	}
 	w.WriteString(`</div><div class="rh-names" aria-hidden="true">`)
 	every := 1
@@ -588,11 +591,21 @@ func cardPies(w *cardWriter, c resultChartSpec) {
 		w.WriteString(`">`)
 		start := 0.0
 		for j, item := range parts {
-			share := item.value / total * 100
-			// 扇形之间留出细缝；极小的扇形不再扣除，保证可见。
-			w.raw(`<circle class="rh-c%d" cx="50" cy="50" r="39" pathLength="100" stroke-dasharray="%.3f 100" stroke-dashoffset="%.3f"><title>`, j, max(share-0.6, share/2), -start)
+			share := item.value / total
+			if len(parts) == 1 {
+				w.raw(`<circle class="rh-c%d" cx="50" cy="50" r="%g" stroke-width="%g"><title>`, j, (ringOuter+ringInner)/2, ringOuter-ringInner)
+			} else {
+				// 扇形之间留出细缝；极小的扇形少留一些，保证可见。
+				gap := min(0.012, share/2)
+				w.raw(`<path class="rh-c%d" d="%s"><title>`, j, ringSlice(start+gap/2, start+share-gap/2))
+			}
 			w.text(item.name + "：" + fullNumber(item.value, s.Unit))
-			w.WriteString(`</title></circle>`)
+			w.WriteString(`</title>`)
+			if len(parts) == 1 {
+				w.WriteString(`</circle>`)
+			} else {
+				w.WriteString(`</path>`)
+			}
 			start += share
 		}
 		w.WriteString(`</svg><div class="rh-total"><span>`)
@@ -762,7 +775,11 @@ func cardBars(w *cardWriter, c resultChartSpec) {
 			w.text(c.label(i))
 			w.WriteString(`"><span class="rh-track">`)
 			if n, ok := plotValue(s.Data[x]); ok {
-				w.raw(`<i style="left:%.2f%%;width:%.2f%%"></i>`, (min(0, n)-b[0])/span*100, math.Abs(n)/span*100)
+				class := ""
+				if n < 0 {
+					class = ` class="rh-neg"`
+				}
+				w.raw(`<i%s style="left:%.2f%%;width:%.2f%%"></i>`, class, (min(0, n)-b[0])/span*100, math.Abs(n)/span*100)
 			}
 			w.WriteString(`</span><strong>`)
 			w.text(fullNumber(s.Data[x], s.Unit))
