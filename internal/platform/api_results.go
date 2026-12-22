@@ -364,7 +364,9 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 		row := make(engine.RawRow, len(table.Fields))
 		for _, field := range table.Fields {
 			raw := record[field.ColumnName]
-			if endpoint.Budget != nil && endpoint.Budget.RequiredFields[field.ID] && len(raw) == 0 {
+			// 登记为可空的列允许上游省略键：树形接口常在根节点省略 _parentId，缺键与 null
+			// 一样按空值参与计算。只有非空列缺键才说明登记结构或字段映射有误。
+			if endpoint.Budget != nil && endpoint.Budget.RequiredFields[field.ID] && !field.Nullable && len(raw) == 0 {
 				return &apiRowMismatch{row: authorizedRows, reason: "缺少计算所需字段", column: field.ColumnName}
 			}
 			value, valid := apiFieldValue(raw, field)

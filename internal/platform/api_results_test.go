@@ -161,6 +161,35 @@ func TestFetchAPIResultAcceptsNullAndMissingFields(t *testing.T) {
 	}
 }
 
+// 必返字段只约束非空列：树形接口在根节点省略 _parentId 这类可空键，缺键与 null 同义。
+func TestRequiredFieldsTolerateOmittedNullableColumns(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[{"entity":"BU0600","level_no":"1"},{"entity":"BU0918","level_no":"2","_parentId":"BU0600"}]`)
+	}))
+	defer server.Close()
+	table := engine.Table{Fields: []engine.Field{
+		{ID: "entity", ColumnName: "entity", Type: "string"},
+		{ID: "level_no", ColumnName: "level_no", Type: "string", Nullable: true},
+		{ID: "parent", ColumnName: "_parentId", Type: "string", Nullable: true},
+	}}
+	budget := &apiconnection.ScanBudget{RequiredFields: map[string]bool{"entity": true, "parent": true}}
+	s := &Server{apiTester: apiconnection.NewTester(true)}
+	rows, err := s.fetchAPIResult(context.Background(), table, nil, apiconnection.Config{BaseURL: server.URL},
+		apiconnection.Credentials{}, apiconnection.ResultEndpoint{Budget: budget})
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("rows %v, error %v", rows, err)
+	}
+	if rows[0]["parent"] != nil || rows[1]["parent"] != "BU0600" {
+		t.Fatalf("omitted nullable key must read as null: %v", rows)
+	}
+	broken := engine.Table{Fields: []engine.Field{{ID: "amount", ColumnName: "amount", Type: "decimal"}}}
+	budget.RequiredFields["amount"] = true
+	if _, err := s.fetchAPIResult(context.Background(), broken, nil, apiconnection.Config{BaseURL: server.URL},
+		apiconnection.Credentials{}, apiconnection.ResultEndpoint{Budget: budget}); err == nil {
+		t.Fatal("a missing non-nullable required column must still fail")
+	}
+}
+
 // Registration no longer requires a non-null sort key or organization column.
 func TestAPIResultDescriptionAcceptsNullableSortKey(t *testing.T) {
 	input := apiResultInput{
