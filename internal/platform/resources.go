@@ -340,6 +340,9 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if len(parts) == 1 {
 		switch method {
 		case http.MethodGet:
+			if rq.r.URL.Query().Get("view") == "versions" {
+				return s.listPublishedVersions(rq, kind, items), http.StatusOK, nil
+			}
 			if kind == "scenes" {
 				return s.listRuleScenes(rq, items), http.StatusOK, nil
 			}

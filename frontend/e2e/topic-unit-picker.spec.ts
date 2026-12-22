@@ -221,3 +221,27 @@ test('同一主题隐藏已添加单元，移除后恢复可选，其他主题�
     await cleanup()
   }
 })
+
+/** 可添加单元一次读取，请求数不随单元数量增加；读取失败时说明原因，重试后恢复可用。 */
+test('新建主题一次读取可添加的单元，失败后可重试', async ({ page, baseURL }) => {
+  const { root, api } = await localContext(page, baseURL)
+  const batch: string[] = []
+  const single: string[] = []
+  page.on('request', request => {
+    const url = new URL(request.url())
+    if (url.pathname === api + '/scenes' && url.searchParams.get('view') === 'versions') batch.push(request.url())
+    if (new RegExp('^' + api + '/scenes/[^/]+/versions$').test(url.pathname)) single.push(request.url())
+  })
+  const isBatch = (url: URL) => url.pathname === api + '/scenes' && url.searchParams.get('view') === 'versions'
+  await page.route(isBatch, route => route.fulfill({ status: 503, json: { error: { code: 'SERVICE_UNAVAILABLE', message: '服务暂时不可用' } } }), { times: 1 })
+  await page.goto(root + '/topics/new?tab=sections')
+  const add = page.getByRole('button', { name: '添加单元', exact: true })
+  await expect(page.getByText('服务暂时不可用')).toBeVisible()
+  await expect(add).toBeDisabled()
+  await page.getByRole('button', { name: /重试|重新加载/ }).first().click()
+  await expect(add).toBeEnabled()
+  await add.click()
+  await expect(page.getByRole('dialog', { name: '添加单元' }).getByRole('checkbox', { name: '选择本机验收 · 跨源住院日' })).toBeVisible()
+  expect(batch).toHaveLength(2)
+  expect(single).toEqual([])
+})

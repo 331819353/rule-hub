@@ -11,49 +11,84 @@ import (
 	"rulehub/internal/engine"
 )
 
-func (s *Server) versions(rq *request, kind string, o *object, parts []string) (any, int, error) {
-	method := rq.r.Method
-	safeView := func(v *version) body {
-		if kind == "scenes" {
-			v = rq.tenant.unitSnapshot(o, v)
-		}
-		view := versionView(o, v)
-		if kind == "scenes" {
-			view["chain"] = o.chainStateView()
-		}
-		if !s.canViewConfig(rq, kind, v.Config) {
-			view["config"] = body{"name": nameOf(v.Config)}
-			delete(view, "rulePackage")
-		} else {
-			if kind == "scenes" {
-				if params := rq.tenant.versionChainParameters(v); len(params) > 0 {
-					view["chainParameters"] = params
-				}
-			}
-			// 仅向有权编辑的人展示该版本发布时确认的规则口径。
-			if kind == "scenes" && v.RuleReview != nil && rq.objectAccess(o) == "edit" {
-				view["ruleReview"] = v.RuleReview
-			}
-			visible := []reference{}
-			for _, ref := range references(kind, v.Config) {
-				if rq.canAccessReference(ref) {
-					visible = append(visible, ref)
-				}
-			}
-			view["dependencies"] = visible
-		}
+// safeVersionView 返回当前操作人可见的版本快照。没有配置查看权限时只保留名称，
+// 单个资源的版本列表与批量读取共用此处，权限口径保持一致。
+func (s *Server) safeVersionView(rq *request, kind string, o *object, v *version) body {
+	if kind == "scenes" {
+		v = rq.tenant.unitSnapshot(o, v)
+	}
+	view := versionView(o, v)
+	if kind == "scenes" {
+		view["chain"] = o.chainStateView()
+	}
+	if !s.canViewConfig(rq, kind, v.Config) {
+		view["config"] = body{"name": nameOf(v.Config)}
+		delete(view, "rulePackage")
 		return view
 	}
-	if len(parts) == 0 && method == http.MethodGet {
-		keys := []int{}
-		for n := range o.Versions {
-			keys = append(keys, n)
+	if kind == "scenes" {
+		if params := rq.tenant.versionChainParameters(v); len(params) > 0 {
+			view["chainParameters"] = params
 		}
-		slices.Sort(keys)
-		slices.Reverse(keys)
+		// 仅向有权编辑的人展示该版本发布时确认的规则口径。
+		if v.RuleReview != nil && rq.objectAccess(o) == "edit" {
+			view["ruleReview"] = v.RuleReview
+		}
+	}
+	visible := []reference{}
+	for _, ref := range references(kind, v.Config) {
+		if rq.canAccessReference(ref) {
+			visible = append(visible, ref)
+		}
+	}
+	view["dependencies"] = visible
+	return view
+}
+
+// versionNumbers 按从新到旧返回资源的全部版本号。
+func versionNumbers(o *object) []int {
+	keys := make([]int, 0, len(o.Versions))
+	for n := range o.Versions {
+		keys = append(keys, n)
+	}
+	slices.Sort(keys)
+	slices.Reverse(keys)
+	return keys
+}
+
+// listPublishedVersions 一次返回同类资源中已发布项的全部未下线版本，供选择器使用，
+// 避免页面按资源数量逐个请求。只包含当前操作人可访问的资源；停用的资源以 disabled 标明，
+// 供旧引用回显，由调用方决定能否新增引用。
+func (s *Server) listPublishedVersions(rq *request, kind string, items map[string]*object) body {
+	codes := make([]string, 0, len(items))
+	for code, o := range items {
+		if o != nil && o.CurrentVersion != nil && rq.objectAccess(o) != "" {
+			codes = append(codes, code)
+		}
+	}
+	slices.Sort(codes)
+	views := []body{}
+	for _, code := range codes {
+		o := items[code]
+		for _, n := range versionNumbers(o) {
+			if o.Versions[n].Retired {
+				continue
+			}
+			view := s.safeVersionView(rq, kind, o, o.Versions[n])
+			view["kind"], view["disabled"] = kind, o.Disabled
+			views = append(views, view)
+		}
+	}
+	return listing(views)
+}
+
+// versions 处理单个资源的版本列表、快照、差异、恢复、切换与下线。
+func (s *Server) versions(rq *request, kind string, o *object, parts []string) (any, int, error) {
+	method := rq.r.Method
+	if len(parts) == 0 && method == http.MethodGet {
 		items := []body{}
-		for _, n := range keys {
-			items = append(items, safeView(o.Versions[n]))
+		for _, n := range versionNumbers(o) {
+			items = append(items, s.safeVersionView(rq, kind, o, o.Versions[n]))
 		}
 		return listing(items), 200, nil
 	}
@@ -122,7 +157,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		return nil, 0, missing()
 	}
 	if len(parts) == 1 && method == http.MethodGet {
-		return safeView(v), 200, nil
+		return s.safeVersionView(rq, kind, o, v), 200, nil
 	}
 	if len(parts) == 2 && parts[1] == "switch" && (kind == "scenes" || kind == "topics") {
 		return s.switchVersion(rq, kind, o, v)
@@ -192,7 +227,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		v.Retired = true
 		rq.tenant.ReleaseRevision++
 		rq.audit(objectTypes[kind]+".retire", o.Code)
-		return safeView(v), 200, nil
+		return s.safeVersionView(rq, kind, o, v), 200, nil
 	}
 	return nil, 0, missing()
 }

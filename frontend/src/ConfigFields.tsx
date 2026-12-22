@@ -1,6 +1,6 @@
 import { X } from 'lucide-react'
 import { useState } from 'react'
-import { admin, arrayValue, collect, textValue, type JsonObject, type Resource, type ResourceType, type ServiceType, type Version } from './api'
+import { arrayValue, collect, textValue, type JsonObject, type ResourceType, type ServiceType, type Version } from './api'
 import { ticketConstraints, versionName } from './templates'
 import { SceneAnalysis } from './SceneFields'
 import { topicUnitVersion } from './topicUnits'
@@ -85,17 +85,9 @@ export function OverviewFields({ config, change, readOnly, type, code, setCode, 
 
 export type PublishedResource = Version & { kind: ResourceType; code: string; disabled?: boolean }
 
-export async function published(base: string, kind: ResourceType, signal: AbortSignal): Promise<PublishedResource[]> {
-  const list = await collect<Resource>(base + '/' + kind, signal)
-  return (await Promise.all(list.filter(item => item.currentVersion).map(async item => {
-    const path = base + '/' + kind + '/' + encodeURIComponent(item.code) + '/versions'
-    const versions = await collect<Version>(path, signal)
-    return Promise.all(versions.filter(version => version.status !== 'retired').map(async version => {
-      const detail = version.config ? version : await admin<Version>(path + '/' + version.version, { signal })
-      // 停用资源仍保留当前版本供旧引用回显。新增引用时还需检查资源本身的状态。
-      return { ...detail, kind, code: item.code, disabled: item.status === 'disabled' }
-    }))
-  }))).flat()
+/** 一次读取同类资源已发布的全部未下线版本，请求数不随资源数量增加。停用资源带 disabled，供旧引用回显，新增引用时须排除。 */
+export function published(base: string, kind: ResourceType, signal: AbortSignal) {
+  return collect<PublishedResource>(base + '/' + kind + '?view=versions', signal)
 }
 
 function versionKey(code: string, version: unknown) {

@@ -382,6 +382,7 @@ X-CSRF-Token: <session-token>
 | --- | --- |
 | `GET /{resource}` | 支持按 `code`、`name` 和 `status` 筛选。分析单元另支持文本检索 `q` 和可重复的精确标签 `tag`。每项包含编码、名称、状态、`draftRevision`、`currentVersion` 及可用操作 |
 | `POST /{resource}` | `{code?,config}`。创建时建立草稿并返回资源详情。普通用户同事务取得新对象的 `edit` |
+| `GET /{resource}?view=versions` | 一次返回当前操作人可访问的已发布资源的全部未下线版本，供选择器使用。每项与 `GET /{resource}/{code}/versions` 的条目相同，另含 `kind` 和 `disabled`（资源已停用，仅供旧引用回显）。没有配置查看权限时 `config` 只含名称。不支持其他筛选参数 |
 | `GET /{resource}/{code}` | 返回 `{code,draftRevision,currentVersion,config,issues,capabilities}`，可附经授权可见的依赖与引用概况 |
 | `DELETE /{resource}/{code}` | 租户管理员删除分析单元或分析主题。仍有草稿或发布版本引用时返回 `409 DEPENDENCY_CONFLICT` |
 | `PUT /{resource}/{code}/draft` | `{draftRevision,config}`。乐观锁校验后整体保存，返回新 `draftRevision` 和配置诊断 |
