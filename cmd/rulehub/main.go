@@ -31,7 +31,7 @@ func main() {
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, startupLimit)
 	defer cancel()
 	publicOrigin := strings.TrimSuffix(os.Getenv("RULEHUB_PUBLIC_ORIGIN"), "/")
 	if os.Getenv("RULEHUB_LOCAL_MODE") != "1" && publicOrigin == "" {
@@ -187,6 +187,10 @@ func run() error {
 	}
 	return err
 }
+
+// startupLimit 是启动初始化（连接校验与全部迁移）的总时限。迁移需要数十次数据库往返，
+// 平台库在远端且单次往返可达 0.5 秒以上时，15 秒不足以完成。
+const startupLimit = 60 * time.Second
 
 // drainLimit 是停止前等待智能体任务的最长时间，须短于 compose.yaml 中的 stop_grace_period。
 const drainLimit = 220 * time.Second
