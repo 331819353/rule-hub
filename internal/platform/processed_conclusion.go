@@ -81,8 +81,9 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 			break
 		}
 		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)
+		// 标题可以留空：只要求逐行输出的设计思路不需要板块标题，正文照常保留。
 		if strings.TrimSpace(stripConclusionInlineHTML(block.Heading)) == "" {
-			continue
+			block.Heading = ""
 		}
 		path := fmt.Sprintf("/sections/%d", len(report.Sections))
 		switch block.Layout {
@@ -136,7 +137,9 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 				texts[fmt.Sprintf("%s/items/%d", path, j)] = item
 			}
 		}
-		texts[path+"/heading"] = block.Heading
+		if block.Heading != "" {
+			texts[path+"/heading"] = block.Heading
+		}
 		report.Sections = append(report.Sections, block)
 	}
 	if len(report.Sections) == 0 {

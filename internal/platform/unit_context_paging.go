@@ -677,7 +677,7 @@ func (h *ruleConfigMCPHandler) groupFindingIndex() []body {
 	for _, f := range findings {
 		headings := make([]string, 0, len(f.Report.Sections))
 		for _, s := range f.Report.Sections {
-			headings = append(headings, truncateRunes(stripConclusionInlineHTML(s.Heading), 60))
+			headings = append(headings, cmp.Or(truncateRunes(stripConclusionInlineHTML(s.Heading), 60), "（无标题）"))
 		}
 		out = append(out, body{
 			"group":        f.Group,

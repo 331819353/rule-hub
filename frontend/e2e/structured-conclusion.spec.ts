@@ -40,7 +40,8 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
     preview: null, notices: [],
     otherData: [{ name: dataMarker, columns: [{ field: 'id', label: '流水' }], rows: [{ data: { id: '旧版明细' } }] }],
     topicConclusion: {
-      title: '库存核对', sections: [{ heading: '核对结果', layout: 'table', columns: ['发现'], rows: [['库存差额需要复核']] }],
+      title: '库存核对', sections: [{ heading: '核对结果', layout: 'table', columns: ['发现'], rows: [['库存差额需要复核']] },
+        { heading: '', layout: 'paragraphs', items: ['华东库存正常'] }],
       styledText: { '/sections/0/rows/0/0': [{ text: '库存差额需要复核', tone: 'warning' }] },
     },
   } } }))
@@ -49,6 +50,9 @@ test('分析单元保留数据预览，主题预览展示带结构与样式的�
   await page.getByRole('button', { name: '生成预览', exact: true }).click()
   const conclusions = page.getByRole('region', { name: '分析结论', exact: true })
   await expect(conclusions.getByRole('cell', { name: '库存差额需要复核' })).toBeVisible()
+  // 没有标题的板块只显示正文，不留空标题。
+  await expect(conclusions.getByText('华东库存正常')).toBeVisible()
+  await expect(conclusions.locator('.topic-conclusion-unit h4')).toHaveCount(1)
   await expect(page.getByRole('button', { name: '处理后数据', exact: true })).toHaveCount(0)
   await expect(page.getByText(dataMarker)).toHaveCount(0)
   // 对外输出已移到数据服务的 Release 管理。

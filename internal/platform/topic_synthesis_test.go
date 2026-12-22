@@ -56,7 +56,7 @@ func TestTopicSynthesisFinishToleratesPresentationAndResolvesEvidence(t *testing
 	candidate := topicSynthesisCandidate{
 		Title: " 经营综合结论 ",
 		Sections: []topicConclusionBlock{
-			{Heading: "", Layout: "bullets", Items: []string{"无标题的板块被丢弃"}},
+			{Heading: "", Layout: "bullets", Items: []string{"没有标题的正文"}},
 			{Heading: "主要发现", Layout: "bullets", Items: []string{"销售增长，库存缺数据"}},
 			{Heading: "空表", Layout: "table"},
 		},
@@ -67,7 +67,7 @@ func TestTopicSynthesisFinishToleratesPresentationAndResolvesEvidence(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Title != "经营综合结论" || len(report.Sections) != 1 || report.Sections[0].Heading != "主要发现" {
+	if report.Title != "经营综合结论" || len(report.Sections) != 2 || report.Sections[0].Heading != "" || report.Sections[0].Items[0] != "没有标题的正文" || report.Sections[1].Heading != "主要发现" {
 		t.Fatalf("unexpected sections: %+v", report)
 	}
 	if len(report.Evidence) != 1 || report.Evidence[0].SectionCode != "s1" {

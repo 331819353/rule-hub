@@ -34,6 +34,7 @@ export function ConclusionText({ text, parts }: { text: string; parts?: Conclusi
 }
 
 type TopicConclusionSection = {
+  /** 为空时不显示标题，只显示正文。 */
   heading: string
   layout: 'paragraphs' | 'bullets' | 'table'
   items?: string[]
@@ -111,7 +112,7 @@ function ConclusionTable({ section, index, styled }: {
   const series = completionSeries(columns, rows)
   return <div className="report-comparison" data-chart={!!series}>
     {series && <ComparisonChart title="完成率对比" series={[{label: '完成率', rows: series, color: 'blue'}]} unit="%" />}
-    <TableScroll label={stripInlineHtml(section.heading)}><table>
+    <TableScroll label={stripInlineHtml(section.heading) || '结论表格'}><table>
     <thead><tr>{columns.map((column, col) => !hidden[col] && <th className={numeric[col] ? 'numeric' : undefined} key={col} scope="col">
       {styled(column, `/sections/${index}/columns/${col}`)}</th>)}</tr></thead>
     <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>
@@ -224,7 +225,7 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
     </header>
     <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}
       data-wide={isWideSection(section) || undefined}>
-      <h4><span className="section-number" aria-hidden>{String(index + 1).padStart(2, '0')}</span>{styled(section.heading, `/sections/${index}/heading`)}</h4>
+      {section.heading && <h4><span className="section-number" aria-hidden>{String(index + 1).padStart(2, '0')}</span>{styled(section.heading, `/sections/${index}/heading`)}</h4>}
       {section.layout === 'table' ? <ConclusionTable section={section} index={index} styled={styled} /> : section.layout === 'bullets'
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
         : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}

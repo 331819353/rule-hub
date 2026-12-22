@@ -224,12 +224,12 @@ type recomputeText struct {
 func recomputeTexts(report *topicConclusionReport) []recomputeText {
 	var items, cells []recomputeText
 	for i, s := range report.Sections {
-		heading := strings.TrimSpace(stripConclusionInlineHTML(s.Heading))
+		name := sectionName(s.Heading, i)
 		base := fmt.Sprintf("/sections/%d", i)
 		for j, item := range s.Items {
 			items = append(items, recomputeText{
 				path:     fmt.Sprintf("%s/items/%d", base, j),
-				location: fmt.Sprintf("板块「%s」第 %d 条", heading, j+1),
+				location: fmt.Sprintf("%s第 %d 条", name, j+1),
 				text:     stripConclusionInlineHTML(item),
 			})
 		}
@@ -240,7 +240,7 @@ func recomputeTexts(report *topicConclusionReport) []recomputeText {
 				if c < len(s.Columns) {
 					col = strings.TrimSpace(stripConclusionInlineHTML(s.Columns[c]))
 				}
-				loc := fmt.Sprintf("板块「%s」表格第 %d 行", heading, r+1)
+				loc := fmt.Sprintf("%s表格第 %d 行", name, r+1)
 				if rowLabel != "" {
 					loc += "「" + rowLabel + "」"
 				}

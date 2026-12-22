@@ -13,7 +13,7 @@ func TestUnitReportNormalizesPresentationAndCitations(t *testing.T) {
 	candidate := processedReportCandidate{
 		Title: " 销售结论 ",
 		Sections: []topicConclusionBlock{
-			{Heading: "", Layout: "bullets", Items: []string{"无标题的板块被略过"}},
+			{Heading: "", Layout: "bullets", Items: []string{"没有标题的正文"}},
 			{Heading: "发现", Layout: "unknown", Items: []string{"合计 210", " "}},
 			{Heading: "明细", Layout: "table", Columns: []string{"种类", "金额"}, Rows: [][]string{{"a", "210", "多余"}, {"b"}, {"", ""}}},
 			{Heading: "空表", Layout: "table", Columns: []string{"种类"}},
@@ -25,9 +25,9 @@ func TestUnitReportNormalizesPresentationAndCitations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Title != "销售结论" || len(report.Sections) != 2 || report.Sections[0].Layout != "paragraphs" ||
-		len(report.Sections[0].Items) != 1 || len(report.Sections[1].Rows) != 2 || report.Sections[1].Rows[1][1] != "—" ||
-		len(report.Sections[1].Rows[0]) != 2 || len(report.Evidence) != 2 || len(report.StyledText) != 1 {
+	if report.Title != "销售结论" || len(report.Sections) != 3 || report.Sections[0].Heading != "" || report.Sections[0].Items[0] != "没有标题的正文" ||
+		report.Sections[1].Layout != "paragraphs" || len(report.Sections[1].Items) != 1 || len(report.Sections[2].Rows) != 2 || report.Sections[2].Rows[1][1] != "—" ||
+		len(report.Sections[2].Rows[0]) != 2 || len(report.Evidence) != 2 || len(report.StyledText) != 1 {
 		t.Fatalf("unexpected normalized report: %+v", report)
 	}
 	long := candidate
@@ -37,7 +37,7 @@ func TestUnitReportNormalizesPresentationAndCitations(t *testing.T) {
 	}
 	for name, bad := range map[string]processedReportCandidate{
 		"no title":   {Sections: candidate.Sections, References: candidate.References},
-		"no content": {Title: "t", Sections: candidate.Sections[:1], References: candidate.References},
+		"no content": {Title: "t", Sections: candidate.Sections[3:], References: candidate.References},
 	} {
 		if _, err := bad.finish(inputs); err == nil {
 			t.Errorf("%s: expected rejection", name)

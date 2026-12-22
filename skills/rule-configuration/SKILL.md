@@ -31,6 +31,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - 不要照抄、摘抄或仅改排版地复述 `designMarkdown` 正文；文案模板与输出示例只说明格式，须换成加工与查询得到的真实值。
      - 作者写明的要求必须严格遵照，以 `structureRequirement` 为准：写明要哪些内容、板块或格式时，只输出这些，不得另外增加明细、补充说明、风险、建议等板块，也不得省略；值得一提但作者没有要求的发现，只能并入已有板块且不超出其篇幅。设计思路只给出方向、没有写明内容与格式时，板块才由你按分析结果组织。设计中的 Markdown 小标题、分点列表通常是在描述分析要点，不必一一变成同名板块。
      - 仅当返回了 `expectedSections`（作者明确声明的展示标题）时，以这些板块为骨架并保持其顺序；`sectionRequirements` 帮助你理解每个板块要回答什么，用真实数据回答即可。
+     - **板块标题可以留空**：设计思路没有给出标题、只要求按对象逐行或逐条输出时，`heading` 留空，直接写正文。「对象行」「列表」「明细行」「逐行输出」是在说明版式，不要当作标题，也不要拼成「对象行列表」之类的名称。
      - `styleCards` 负责颜色标签、高亮强调等视觉样式与展示规则；当 `defaultDesign` 为 `true`（未填写设计思路）时，按默认思路撰写结论。
    - 逐条阅读 `polishedRules`：
      - `logicCards` 决定筛选条件、分组维度、统计口径、阈值判定和例外处理；
@@ -127,7 +128,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
   - **严禁**在标题、正文、表头或单元格中出现数据库表名、原始英文字段名（如 `NET_REVENUE`、`order_amt`）、数据集内部 ID 与加工结果集编号（如 `d1`、`p1`）、规则编号（如 `L1`）、`rule.logic`/`rule.style`、JSON/SQL/MCP/工具名称、参数路径或系统配置项。
   - **不写过程废话**：不要交代“我调用了工具查询”“经校验核对”等取数过程，直接呈现对业务有价值的判断与事实。
 - **结论先行与结构清晰**：
-  - 围绕 `designMarkdown` 关心的问题组织 `sections`，板块标题用概括数据发现的业务表述。
+  - 围绕 `designMarkdown` 关心的问题组织 `sections`，板块标题用概括数据发现的业务表述；不需要标题的板块 `heading` 留空。
   - 每个板块先给核心判断，再列少量支撑数值与对比，避免把原始明细逐行抄录进正文。
   - 合理选择板块版式：`paragraphs`（连贯叙述）、`bullets`（要点列表）、`table`（多维对比表格，列数与表头严格一致）。
 - **数值严谨与口径一致**：

@@ -314,6 +314,15 @@ def parser_roundtrip() -> None:
         expected = expected or html
         assert html == expected
     assert expected == '<h3>a\\n"b" 😀</h3><section><h4>h</h4><p>x<br>y</p></section>', expected
+    # 没有标题的板块：流式与完整结论一致，都不输出空的 <h4>。
+    blank = {"title": "t", "sections": [{"heading": "", "layout": "paragraphs", "items": ["x"]}]}
+    out = []
+    parser = ConclusionStreamParser(out.append)
+    parser.push(json.dumps(blank))
+    parser.finish()
+    stream = ConclusionHtmlStream()
+    html = "".join(stream.push(d) for d in out) + stream.finish()
+    assert html == conclusion_answer_html(public_conclusion(blank)) == "<h3>t</h3><section><p>x</p></section>", html
 
 
 async def responses() -> None:

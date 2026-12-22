@@ -1641,7 +1641,7 @@ func checkOrder[T any](res assertionResult, present []T, keyOf, nameOf func(T) s
 			checked++
 			if r < last {
 				res.Status = assertionFailed
-				res.Detail = fmt.Sprintf("板块「%s」中「%s」排在「%s」之后（「%s」），应按 %s 的顺序", u.heading, label[ms[0].key], label[lastKey], clipRunes(string(u.text), 40), orderList(present, nameOf))
+				res.Detail = fmt.Sprintf("%s中「%s」排在「%s」之后（「%s」），应按 %s 的顺序", sectionName(u.heading, u.section), label[ms[0].key], label[lastKey], clipRunes(string(u.text), 40), orderList(present, nameOf))
 				return res
 			}
 			last, lastKey = r, ms[0].key

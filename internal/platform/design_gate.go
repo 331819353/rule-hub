@@ -25,6 +25,33 @@ var (
 	formatWords = regexp.MustCompile(`[一二两兩三四五\d]\s*(?:段|句|张|張|个表|個表)|表格|列表|先[^。；;\n]{1,60}(?:再|然后|然後|最后|最後)`)
 )
 
+// sectionHeadingGuide 是提交工具对板块标题的说明，单元与主题共用。
+const sectionHeadingGuide = "板块标题，概括这个板块的业务内容，可含安全行内 HTML。设计思路没有给出标题、只要求按对象逐行或逐条输出时留空，正文照常展示；「对象行」「列表」「明细行」等说明版式的词不是标题。"
+
+// layoutHeading 匹配只描述版式的标题，例如「对象行列表」「逐行输出」；「产品明细」这类带业务内容的不匹配。
+var layoutHeading = regexp.MustCompile(`^(?:(?:分析|输出|展示|数据)?(?:对象行|明细行|数据行)|逐行|逐条|逐对象|列表|清单|表格|段落)(?:列表|清单|明细|表格|输出|展示|结论|内容|顺序)*$`)
+
+// isLayoutHeading 判断标题是否只描述版式，繁体同样识别。
+func isLayoutHeading(heading string) bool {
+	return layoutHeading.MatchString(simplify(designKey(cleanSectionHeading(heading))))
+}
+
+// sectionName 是反馈与核对说明中对板块的称呼，没有标题时用序号。
+func sectionName(heading string, index int) string {
+	if heading = strings.TrimSpace(stripConclusionInlineHTML(heading)); heading != "" {
+		return "板块「" + heading + "」"
+	}
+	return fmt.Sprintf("第 %d 个板块", index+1)
+}
+
+// tableName 是反馈中对表格的称呼，没有标题时用板块序号。
+func tableName(heading string, index int) string {
+	if heading = strings.TrimSpace(stripConclusionInlineHTML(heading)); heading != "" {
+		return "表格「" + heading + "」"
+	}
+	return fmt.Sprintf("第 %d 个板块的表格", index+1)
+}
+
 // designRule 是一份设计思路对章节的约束。
 type designRule struct {
 	// Titles 是作者声明的全部章节标题，结论须恰好包含它们并保持顺序。
@@ -118,7 +145,7 @@ func (r designRule) problems(design string, sections []topicConclusionBlock) []s
 		matched := r.match(sections)
 		for i, title := range matched {
 			if title < 0 {
-				out = append(out, "「"+stripConclusionInlineHTML(sections[i].Heading)+"」不在设计思路限定的板块内，请删除")
+				out = append(out, sectionName(sections[i].Heading, i)+"不在设计思路限定的板块内，请删除")
 			}
 		}
 		for i, title := range r.Titles {
@@ -136,10 +163,9 @@ func (r designRule) problems(design string, sections []topicConclusionBlock) []s
 	case r.Cited:
 		text := designKey(design)
 		taken := make([]bool, len(text))
-		for _, section := range sections {
-			heading := stripConclusionInlineHTML(section.Heading)
+		for i, section := range sections {
 			if !claimExcerpt(text, designKey(section.DesignBasis), taken) {
-				out = append(out, "「"+heading+"」没有对应的设计思路要求：请在 designBasis 逐字摘录要求它的原文（不能与其他板块相同），找不到则删除这个板块或并入所属板块")
+				out = append(out, sectionName(section.Heading, i)+"没有对应的设计思路要求：请在 designBasis 逐字摘录要求它的原文（不能与其他板块相同），找不到则删除这个板块或并入所属板块")
 			}
 		}
 	}
@@ -173,6 +199,14 @@ func claimExcerpt(text, excerpt string, taken []bool) bool {
 func applyDesignRule(report *topicConclusionReport, design string, rejections int, final bool) (feedback string) {
 	rule := designRuleOf(design)
 	problems := rule.problems(design, report.Sections)
+	// 作者声明了标题时以声明为准，否则只描述版式的标题须留空或改为业务标题。
+	if len(rule.Titles) == 0 {
+		for _, section := range report.Sections {
+			if isLayoutHeading(section.Heading) {
+				problems = append(problems, "「"+stripConclusionInlineHTML(section.Heading)+"」只说明版式，不是板块标题：请将 heading 留空，或改为概括业务内容的标题")
+			}
+		}
+	}
 	if len(problems) > 0 && !final && rejections < designGateMaxRejects {
 		return "结论板块与设计思路不符，暂不交付：\n- " + strings.Join(problems, "\n- ") + "\n" + rule.instruction() + "修正后重新提交完整结论。"
 	}
@@ -182,8 +216,19 @@ func applyDesignRule(report *topicConclusionReport, design string, rejections in
 			report.arrangeSections(rule.match(report.Sections))
 		}
 	}
+	matched := rule.match(report.Sections)
 	for i := range report.Sections {
-		report.Sections[i].DesignBasis = ""
+		section := &report.Sections[i]
+		if len(rule.Titles) > 0 {
+			// 声明的标题必须展示：只在 designBasis 中写明时补到标题上。
+			if section.Heading == "" && matched[i] >= 0 {
+				section.Heading = rule.Titles[matched[i]]
+			}
+		} else if isLayoutHeading(section.Heading) {
+			section.Heading = ""
+			delete(report.StyledText, fmt.Sprintf("/sections/%d/heading", i))
+		}
+		section.DesignBasis = ""
 	}
 	return ""
 }

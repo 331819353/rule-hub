@@ -331,7 +331,8 @@ func reportTables(report *topicConclusionReport) []conclusionDatasetInput {
 		if section.Layout != "table" || len(section.Columns) == 0 {
 			continue
 		}
-		in := conclusionDatasetInput{Name: stripConclusionInlineHTML(section.Heading)}
+		// 没有标题的表格沿用结论标题，图形卡片仍有名称。
+		in := conclusionDatasetInput{Name: cmp.Or(strings.TrimSpace(stripConclusionInlineHTML(section.Heading)), stripConclusionInlineHTML(report.Title))}
 		var rows [][]string
 		for _, cells := range section.Rows {
 			row := make([]string, len(section.Columns))

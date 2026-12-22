@@ -11,6 +11,7 @@ package platform
 // so figures stay exact and citations (u1, u1.e2) stay valid.
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -105,7 +106,7 @@ func unitConclusionSummary(item body) body {
 	if c, ok := item["conclusion"].(*topicSynthesisConclusion); ok && c != nil {
 		headings := make([]string, 0, len(c.Sections))
 		for _, s := range c.Sections {
-			headings = append(headings, truncateRunes(stripConclusionInlineHTML(s.Heading), 60))
+			headings = append(headings, cmp.Or(truncateRunes(stripConclusionInlineHTML(s.Heading), 60), "（无标题）"))
 		}
 		out["conclusionSummary"] = body{
 			"title":     truncateRunes(stripConclusionInlineHTML(c.Title), 120),

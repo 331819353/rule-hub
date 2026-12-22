@@ -418,14 +418,14 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"heading":     body{"type": "string"},
+								"heading":     body{"type": "string", "description": sectionHeadingGuide},
 								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
 								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
 								"items":       body{"type": "array", "items": body{"type": "string"}},
 								"columns":     body{"type": "array", "items": body{"type": "string"}},
 								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},
-							"required": []string{"heading", "layout"},
+							"required": []string{"layout"},
 						},
 					},
 					"references": body{
@@ -2027,14 +2027,14 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 						"items": body{
 							"type": "object",
 							"properties": body{
-								"heading":     body{"type": "string"},
+								"heading":     body{"type": "string", "description": sectionHeadingGuide},
 								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
 								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
 								"items":       body{"type": "array", "items": body{"type": "string"}},
 								"columns":     body{"type": "array", "items": body{"type": "string"}},
 								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},
-							"required": []string{"heading", "layout"},
+							"required": []string{"layout"},
 						},
 					},
 					"references": body{

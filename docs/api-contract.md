@@ -515,7 +515,7 @@ X-CSRF-Token: <session-token>
 | `POST /scenes/preview`、`POST /scenes/{sceneCode}/preview` | 分析单元确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,datasetId?,sourceRows?}`，直接由 Go 连接器按当前授权、固定筛选与参数读取样本行（默认上限 100），不经过 LLM 或 Pi Agent。 |
 | `POST /topics/preview`、`POST /topics/{topicCode}/preview` | 分析主题确定性样本预览。提交 `{draftRevision?,version?,config?,params,limit?,sectionCode?}`，按章节顺序直接由 Go 连接器返回各授权分析单元的样本行。 |
 
-结构化结论对象（分析单元 `unitConclusion` 与分析主题 `topicConclusion` 共用同一结构）：
+结构化结论对象（分析单元 `unitConclusion` 与分析主题 `topicConclusion` 共用同一结构）。`sections[].heading` 可能为空字符串，表示该板块没有标题，展示时只输出正文：
 
 ```json
 {

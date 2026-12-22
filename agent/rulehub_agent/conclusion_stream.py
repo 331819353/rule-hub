@@ -440,7 +440,9 @@ def conclusion_answer_html(conclusion: dict[str, Any]) -> str:
     stream = ConclusionHtmlStream()
     out = stream.push({"type": "title", "delta": conclusion["title"]}) if conclusion.get("title") else ""
     for index, section in enumerate(conclusion.get("sections", [])):
-        out += stream.push({"type": "section_heading", "index": index, "delta": section.get("heading", "")})
+        # 没有标题的板块不输出 <h4>，与流式过程一致。
+        if section.get("heading"):
+            out += stream.push({"type": "section_heading", "index": index, "delta": section["heading"]})
         layout = section.get("layout") if section.get("layout") in ("table", "bullets") else "paragraphs"
         out += stream.push({"type": "section_layout", "index": index, "layout": layout})
         if layout == "table":

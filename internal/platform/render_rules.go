@@ -268,7 +268,7 @@ func checkConclusionRenders(report *topicConclusionReport, sets []renderRuleSet,
 	var issues []renderCheckIssue
 	for _, set := range sets {
 		reported := 0
-		for _, block := range report.Sections {
+		for section, block := range report.Sections {
 			if block.Layout != "table" || len(block.Columns) == 0 {
 				continue
 			}
@@ -327,7 +327,7 @@ func checkConclusionRenders(report *topicConclusionReport, sets []renderRuleSet,
 						break
 					}
 					reported++
-					issues = append(issues, renderCheckIssue{Ref: set.Ref, Message: fmt.Sprintf("表格「%s」第 %d 行（%s）应按 %s「%s」%s", block.Heading, i+1,
+					issues = append(issues, renderCheckIssue{Ref: set.Ref, Message: fmt.Sprintf("%s第 %d 行（%s）应按 %s「%s」%s", tableName(block.Heading, section), i+1,
 						truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, set.Title, renderEffect(r))})
 				}
 			}
@@ -458,7 +458,7 @@ func conditionalBadgeIssue(report *topicConclusionReport, opt *engine.RuleOptimi
 		if !usable || len(badges) == 0 || len(conditions) == 0 {
 			continue
 		}
-		for _, block := range report.Sections {
+		for section, block := range report.Sections {
 			if block.Layout != "table" {
 				continue
 			}
@@ -501,7 +501,7 @@ func conditionalBadgeIssue(report *topicConclusionReport, opt *engine.RuleOptimi
 					if name == want {
 						action = "应标注"
 					}
-					return fmt.Sprintf("表格「%s」第 %d 行（%s）按%s%s「%s」。请按每行实际数值逐一核对条件、边界和正文，保留计算结果，仅修正标注与相关表述。", block.Heading, i+1, truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, action, name)
+					return fmt.Sprintf("%s第 %d 行（%s）按%s%s「%s」。请按每行实际数值逐一核对条件、边界和正文，保留计算结果，仅修正标注与相关表述。", tableName(block.Heading, section), i+1, truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, action, name)
 				}
 			}
 		}
