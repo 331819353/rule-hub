@@ -19,6 +19,19 @@ type operatorRead struct {
 	rows, bytes int
 	budget      apiconnection.ScanBudget
 	order       engine.SourceOrderBudget
+	// filters 是下游过滤用到的字段编号，逐级传到物理接口读取，用于识别整列未返回。
+	filters []string
+}
+
+// withFilters 在一次读取期间追加下游过滤字段，返回的函数恢复原值，避免影响同一方案的其他来源。
+// 没有方案时新建一份，与 walkAssetRows 的默认行为一致。
+func (p *operatorRead) withFilters(ids []string) (*operatorRead, func()) {
+	if p == nil {
+		p = &operatorRead{}
+	}
+	previous := p.filters
+	p.filters = append(slices.Clone(previous), ids...)
+	return p, func() { p.filters = previous }
 }
 
 // monthPaths 只允许显式绑定的接口输入，不能把固定 URL 参数、鉴权或游标当成可拆分的月份。

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
@@ -63,6 +64,8 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 	if binding.Asset != nil {
 		opts.Limit, opts.ScanLimit, opts.After = engine.MaxOperatorRows, engine.MaxOperatorRows, nil
 		assetParams := rq.tenant.flowParams(table.ID, params, cfg.APIParameterValues)
+		plan, restore := plan.withFilters(engine.FilterFieldIDs(cfg, applied))
+		defer restore()
 		return s.walkAssetRows(rq, binding.Asset, grants, assetParams, cfg.APIInputValues, plan, func(rows []engine.RawRow) error {
 			result, e := engine.Execute(rq.r.Context(), cfg, apiResultReadTable(table), rows, params, opts)
 			if e != nil {
@@ -100,6 +103,11 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 		if plan != nil {
 			endpoint.Budget = &plan.budget
 		}
+		filters := engine.FilterFieldIDs(cfg, applied)
+		if plan != nil {
+			filters = append(filters, plan.filters...)
+		}
+		endpoint.Presence = trackFilterFields(table, filters)
 		endpoint.SnapshotGuard = &apiconnection.SnapshotGuard{}
 		requests, err := plan.monthRequests(endpoint.InputValues)
 		if err != nil {
@@ -135,7 +143,8 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 					return badConfig("/params", "分月取数缺少获准月份的记录")
 				}
 			}
-			return nil
+			// 所有分月请求读完后再判断，某个月整月缺键不代表字段已被移除。
+			return absentFilterColumn(endpoint.Presence)
 		}
 	case entry != nil:
 		target, password, err := s.localResultCredentials(rq, table.SourceID)
@@ -204,7 +213,12 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 		if visitErr != nil {
 			return visitErr
 		}
-		return resultSourceError(ctx, err)
+		mapped := resultSourceError(ctx, err)
+		var absent *apiColumnAbsent
+		if errors.As(err, &absent) {
+			return namedMismatch(rq, table, err, mapped)
+		}
+		return mapped
 	}
 	var order *engine.SourceOrderBudget
 	if plan != nil {

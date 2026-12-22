@@ -451,7 +451,7 @@ func (s *Server) readResultFieldValues(rq *request, binding registeredTable, fie
 			}
 			return list[:min(n, len(list))]
 		}
-		err := s.walkAPIPage(streamContext(ctx), rq, *entry, organizations, apiInputs, func(rows []engine.RawRow) error {
+		err := s.walkAPIPage(streamContext(ctx), rq, *entry, organizations, apiInputs, nil, func(rows []engine.RawRow) error {
 			for _, row := range rows {
 				if x, ok := row[field.ID].(json.Number); ok {
 					if v, e := x.Int64(); e == nil {

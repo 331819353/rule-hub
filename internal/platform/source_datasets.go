@@ -426,7 +426,10 @@ func (s *Server) syncAPISourceDataset(rq *request, sourceID string, refresh bool
 			additive = nil
 			break
 		}
-		if len(updated.Table.Fields) > len(old.Table.Fields) {
+		relaxed := slices.ContainsFunc(updated.Table.Fields, func(f engine.Field) bool {
+			return f.Nullable && slices.ContainsFunc(old.Table.Fields, func(o engine.Field) bool { return o.ID == f.ID && !o.Nullable })
+		})
+		if relaxed || len(updated.Table.Fields) > len(old.Table.Fields) {
 			additive[updated.Table.ID] = true
 		}
 	}
@@ -457,12 +460,17 @@ func mergeAPIDiscovery(entry resultRegistration, endpoint apiconnection.ResultEn
 		return entry, badConfig("/recordsPath", "接口响应与已登记字段完全不匹配，请核对取数路径和记录路径")
 	}
 	var changes []reinferChange
-	if entry.FollowsSource {
-		for _, change := range plan.Changes {
+	for _, change := range plan.Changes {
+		switch {
+		case change.Kind == "added":
 			// 保留手工设定的列类型和枚举。新增列使用推断类型，旧列值不兼容时由完整读取报出列名。
-			if change.Kind == "added" {
+			if entry.FollowsSource {
 				changes = append(changes, change)
 			}
+		case change.Nullable:
+			// 上游实际省略或返回 null 的已登记列放宽为可空，不带入类型变更，手工登记同样适用。
+			index := slices.IndexFunc(entry.Table.Fields, func(f engine.Field) bool { return f.ID == change.FieldID })
+			changes = append(changes, nullableChange(entry.Table.Fields[index]))
 		}
 	}
 	if plan.SampleValues == nil || entry.Table.OrganizationFieldID != "" {

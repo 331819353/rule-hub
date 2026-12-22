@@ -1794,9 +1794,9 @@ func (s *Server) executeDatasetQuery(rq *request, cfg engine.Config, datasetID s
 		}
 		if binding.Asset != nil {
 			assetParams := rq.tenant.flowParams(binding.Table.ID, params, cfg.APIParameterValues)
-			err = s.walkAssetRows(rq, binding.Asset, g, assetParams, cfg.APIInputValues, nil, collectPage)
+			err = s.walkAssetRows(rq, binding.Asset, g, assetParams, cfg.APIInputValues, &operatorRead{filters: engine.FilterFieldIDs(cfg, appliedParams)}, collectPage)
 		} else {
-			err = s.walkAPIPage(ctx, rq, *binding.Registration, opts.OrganizationIDs, cfg.APIInputValues, collectPage)
+			err = s.walkAPIPage(ctx, rq, *binding.Registration, opts.OrganizationIDs, cfg.APIInputValues, engine.FilterFieldIDs(cfg, appliedParams), collectPage)
 		}
 		if err != nil {
 			return engine.Result{}, err

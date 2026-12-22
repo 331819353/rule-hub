@@ -21,7 +21,10 @@ const reinferMaxChecks = 5
 // reinferChange is one difference between the stored registration and what the
 // current automatic inference reads from the interface. Kind "type" changes the
 // type of a registered field; kind "added" registers a column the interface now
-// returns (for example a flattened nested field) that the registration lacks.
+// returns (for example a flattened nested field) that the registration lacks;
+// kind "nullable" marks a registered field as nullable because the interface now
+// omits it or sends null. Nullable also accompanies a type change, so each
+// column still has a single change to select.
 type reinferChange struct {
 	Kind       string `json:"kind"`
 	ColumnName string `json:"columnName"`
@@ -29,7 +32,7 @@ type reinferChange struct {
 	Alias      string `json:"alias"`
 	From       string `json:"from,omitempty"`
 	To         string `json:"to"`
-	Nullable   bool   `json:"-"`
+	Nullable   bool   `json:"nullable,omitempty"`
 }
 
 // reinferRevert records a proposed change the full result refused, and why.
@@ -51,9 +54,10 @@ type reinferPlan struct {
 }
 
 // planReinference compares a stored API registration with a fresh discovery.
-// Field identities, aliases, nullability and sort keys are kept, so analysis
-// units that bind the fields keep working; only types change and new columns
-// are offered. The organization field always stays text. Sample values are
+// Field identities, aliases and sort keys are kept, so analysis units that bind
+// the fields keep working; only types change, non-null fields are relaxed to
+// nullable, and new columns are offered. Nullability is never tightened: a
+// response without gaps does not prove that later responses have none. The organization field always stays text. Sample values are
 // refreshed for fields that are (or will be) text, keyed by field ID for
 // existing fields and by column name for added ones until they get an ID.
 func planReinference(entry resultRegistration, found apiconnection.DiscoveredResult) reinferPlan {
@@ -75,8 +79,12 @@ func planReinference(entry resultRegistration, found apiconnection.DiscoveredRes
 			plan.SkippedColumns = append(plan.SkippedColumns, reinferRevert{ColumnName: field.ColumnName, Reason: "组织字段须保持文本类型"})
 			target = "string"
 		}
+		// 组织字段缺值的记录本就不属于任何授权范围，无须放宽。
+		relax := column.Nullable && !field.Nullable && field.ID != entry.Table.OrganizationFieldID
 		if target != field.Type {
-			plan.Changes = append(plan.Changes, reinferChange{Kind: "type", ColumnName: field.ColumnName, FieldID: field.ID, Alias: field.Alias, From: field.Type, To: target})
+			plan.Changes = append(plan.Changes, reinferChange{Kind: "type", ColumnName: field.ColumnName, FieldID: field.ID, Alias: field.Alias, From: field.Type, To: target, Nullable: relax})
+		} else if relax {
+			plan.Changes = append(plan.Changes, nullableChange(field))
 		}
 		// Samples are kept for every sampled field: applyReinference stores them
 		// only for fields that end up as text, whichever changes are selected.
@@ -105,6 +113,16 @@ func planReinference(entry resultRegistration, found apiconnection.DiscoveredRes
 		}
 	}
 	return plan
+}
+
+// nullableChange 只放宽可空性，类型保持登记值。
+func nullableChange(field engine.Field) reinferChange {
+	return reinferChange{Kind: "nullable", ColumnName: field.ColumnName, FieldID: field.ID, Alias: field.Alias, To: field.Type, Nullable: true}
+}
+
+// onlyNullable 判断本次变更是否全为放宽可空性。这类变更不影响字段类型与取值，下游数据集可继续使用。
+func onlyNullable(changes []reinferChange) bool {
+	return len(changes) > 0 && !slices.ContainsFunc(changes, func(c reinferChange) bool { return c.Kind != "nullable" })
 }
 
 // sample records refreshed sample values under key.
@@ -147,10 +165,21 @@ func applyReinference(entry resultRegistration, changes []reinferChange, samples
 	addedIDs := map[string]string{}
 	for _, change := range changes {
 		switch change.Kind {
-		case "type":
+		case "type", "nullable":
 			index := slices.IndexFunc(table.Fields, func(f engine.Field) bool { return f.ID == change.FieldID })
-			if index >= 0 && table.Fields[index].Type != change.To {
+			if index < 0 {
+				continue
+			}
+			if change.Kind == "type" && table.Fields[index].Type != change.To {
 				table.Fields[index].Type, table.Fields[index].Enum = change.To, nil
+			}
+			if change.Nullable {
+				table.Fields[index].Nullable = true
+				for i := range relation.Columns {
+					if relation.Columns[i].Name == change.ColumnName {
+						relation.Columns[i].Nullable = true
+					}
+				}
 			}
 		case "added":
 			id := "fld_" + identity + "_" + strconv.Itoa(next)
@@ -260,7 +289,7 @@ func (s *Server) reinferResultTable(rq *request, entry resultRegistration) (any,
 		if errors.As(checkErr, &mismatch) {
 			index = slices.IndexFunc(changes, func(c reinferChange) bool { return c.ColumnName == mismatch.column })
 		}
-		if index < 0 || changes[index].To == "string" {
+		if index < 0 || changes[index].Kind == "nullable" || changes[index].To == "string" {
 			// The failure is not caused by a proposed change: report it as is.
 			err := fieldTypeValidationError(ctx, updated.Table, checkErr)
 			cancel()
@@ -272,14 +301,26 @@ func (s *Server) reinferResultTable(rq *request, entry resultRegistration) (any,
 			Reason: "接口第 " + strconv.Itoa(mismatch.row) + " 条记录" + mismatch.reason + "，无法按「" + fieldTypeLabel(change.To) + "」读取"})
 		if change.Kind == "added" {
 			changes[index].To = "string"
+		} else if change.Nullable {
+			// 只撤回类型，缺键的事实不受类型校验影响。
+			changes[index].Kind, changes[index].From, changes[index].To = "nullable", "", change.From
 		} else {
 			changes = slices.Delete(changes, index, index+1)
 		}
 		updated = applyReinference(entry, changes, samples)
 	}
 	updated.Table.MetadataRevision++
+	// 登记结构属于下游数据集的依赖摘要。仅放宽可空性时同步更新摘要，否则下游会被误判为来源已变更而停用。
+	// 须在保存前选出当前仍有效的数据集，不能借此恢复因其他变更停用的数据集。
+	var compatible []*businessAsset
+	if onlyNullable(changes) {
+		compatible = rq.tenant.compatibleAPIAssets(map[string]bool{updated.Table.ID: true})
+	}
 	rq.tenant.ResultRegistrations[updated.Table.ID] = updated
 	rq.audit("resultTable.update", updated.Table.ID)
+	if err := s.refreshAPIAssets(rq, compatible); err != nil {
+		return nil, 0, err
+	}
 	view := s.resultRegistrationView(rq.tenant, updated)
 	view["appliedChanges"] = changes
 	if len(reverted) > 0 {

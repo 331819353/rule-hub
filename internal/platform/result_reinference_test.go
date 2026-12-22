@@ -96,6 +96,39 @@ func TestApplyReinferenceUpdatesOnlySelectedChanges(t *testing.T) {
 	}
 }
 
+// 重新推断只放宽可空性：缺键列改为可空，类型变更附带放宽，组织字段除外，且不会把可空列收紧为非空。
+func TestReinferenceRelaxesNullability(t *testing.T) {
+	entry := reinferEntry()
+	entry.Table.Fields[3].Nullable = true
+	found := apiconnection.DiscoveredResult{RowCount: 2, Columns: []apiconnection.DiscoveredColumn{
+		{Name: "amount", Type: "decimal", Nullable: true}, {Name: "region", Type: "string", Nullable: true},
+		{Name: "org", Type: "string", Nullable: true}, {Name: "legacy", Type: "integer"},
+	}}
+	plan := planReinference(entry, found)
+	if len(plan.Changes) != 2 || plan.Changes[0].Kind != "type" || !plan.Changes[0].Nullable ||
+		plan.Changes[1].Kind != "nullable" || plan.Changes[1].ColumnName != "region" || onlyNullable(plan.Changes) {
+		t.Fatalf("unexpected changes: %+v", plan.Changes)
+	}
+	updated := applyReinference(entry, plan.Changes, plan.SampleValues)
+	if f := updated.Table.Fields; f[0].Type != "decimal" || !f[0].Nullable || f[1].Type != "string" || !f[1].Nullable || f[2].Nullable || !f[3].Nullable {
+		t.Fatalf("unexpected fields: %+v", f)
+	}
+	if !updated.Relation.Columns[1].Nullable || entry.Table.Fields[1].Nullable || entry.Relation.Columns[1].Nullable {
+		t.Fatal("the relation must follow and the stored entry must not change in place")
+	}
+	// 同步来源时保留登记类型，仅放宽可空性，手工登记也适用。
+	synced, err := mergeAPIDiscovery(entry, *entry.API, found)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := synced.Table.Fields; f[0].Type != "string" || len(f[0].Enum) != 1 || !f[0].Nullable || !f[1].Nullable || synced.Table.MetadataRevision != entry.Table.MetadataRevision+1 {
+		t.Fatalf("sync must relax nullability only: %+v", synced.Table)
+	}
+	if again, err := mergeAPIDiscovery(synced, *synced.API, found); err != nil || again.Table.MetadataRevision != synced.Table.MetadataRevision {
+		t.Fatal("a repeated sync must not change the revision")
+	}
+}
+
 // Database tables and stale revisions are refused before the interface is read.
 func TestReinferenceRejectsInvalidRequests(t *testing.T) {
 	entry := reinferEntry()

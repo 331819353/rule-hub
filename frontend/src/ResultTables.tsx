@@ -11,7 +11,7 @@ type Column = { columnName: string; type: string; nullable?: boolean }
 type Description = Relation & { columns: Column[]; sortKeyColumnNames: string[] }
 type Registration = SourceTable & Relation & { organizationIds: string[]; registeredAt: string; api?: unknown; sampleValues?: Record<string, string[]> }
 type FieldUpdate = Registration & { affectedSceneCodes?: string[] }
-type ReinferChange = { kind: 'type' | 'added'; columnName: string; fieldId?: string; alias: string; from?: string; to: string }
+type ReinferChange = { kind: 'type' | 'added' | 'nullable'; columnName: string; fieldId?: string; alias: string; from?: string; to: string; nullable?: boolean }
 type ReinferRevert = { columnName: string; reason: string }
 type ReinferPlan = { metadataRevision: number; changes: ReinferChange[]; missingColumns?: string[]; skippedColumns?: ReinferRevert[]; notes?: string[] }
 type ReinferResult = FieldUpdate & { appliedChanges: ReinferChange[]; revertedChanges?: ReinferRevert[] }
@@ -362,7 +362,8 @@ function RegistrationFields({ path, csrf, entry, onSaved }: { path: string; csrf
 
 /**
  * ReinferProposal shows what a fresh automatic inference would change: type
- * corrections on registered fields and interface columns (such as flattened
+ * corrections on registered fields, non-null fields the interface may omit,
+ * and interface columns (such as flattened
  * nested fields) the registration lacks. Every change is selected by default
  * and can be left out. Applying reads the whole interface result once; a type
  * the full data refuses is withdrawn by the platform and reported. Field IDs
@@ -402,10 +403,11 @@ function ReinferProposal({ path, csrf, plan, onClose, onApplied }: {
           onChange={() => toggle(change.columnName)} /></td>
         <th scope="row"><code>{change.columnName}</code></th>
         <td data-label="变更">{change.kind === 'added' ? '新增字段 · ' + (typeLabels[change.to] ?? change.to)
-          : (typeLabels[change.from ?? ''] ?? change.from) + ' → ' + (typeLabels[change.to] ?? change.to)}</td>
+          : change.kind === 'nullable' ? '非空 → 可空'
+          : (typeLabels[change.from ?? ''] ?? change.from) + ' → ' + (typeLabels[change.to] ?? change.to) + (change.nullable ? ' · 可空' : '')}</td>
         <td data-label="别名">{change.alias}</td>
       </tr>)}</tbody>
-    </table></TableScroll> : <Empty>字段类型与当前推断一致，没有新增字段。</Empty>}
+    </table></TableScroll> : <Empty>字段类型与可空性和当前推断一致，没有新增字段。</Empty>}
     {!!plan.missingColumns?.length && <Guidance tone="warning">接口当前未返回以下已登记字段，登记保持不变：{plan.missingColumns.join('、')}。</Guidance>}
     {!!plan.skippedColumns?.length && <Guidance>{plan.skippedColumns.map(item => item.columnName + '：' + item.reason).join('；')}。</Guidance>}
     {!!plan.notes?.length && <ul className="rule-flow-notes">{plan.notes.map((note, i) => <li key={i}>{note}</li>)}</ul>}

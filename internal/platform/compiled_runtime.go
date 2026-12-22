@@ -440,6 +440,7 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 				if e != nil {
 					return out, e
 				}
+				scan.filters = runs[0].FilterFields(key)
 				scan.rows, scan.bytes = consumed.rows, consumed.bytes
 				scan.budget.Pages, scan.budget.Rows, scan.budget.Bytes = consumed.budget.Pages, consumed.budget.Rows, consumed.budget.Bytes
 				e = s.readOperators(rq, readPart, id, key, grants, applied, public, scan, in.trial, runs...)

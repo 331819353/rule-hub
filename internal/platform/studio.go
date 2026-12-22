@@ -138,6 +138,8 @@ func (s *Server) processMeasure(rq *request, m engine.Measure, g map[string]gran
 		start := time.Now()
 		e = engine.ScanOperators(ctx, key, func(push func(engine.Result) error) error {
 			// 参数仅交给数据集定义解析，不把其他上游的参数误当作当前投影的查询声明。
+			plan, restore := plan.withFilters(engine.SourceFilterFields([]engine.Measure{m}, key))
+			defer restore()
 			return s.walkAssetResults(rq, a, g, params, bound.inputs[key], plan, func(batch engine.Result) error {
 				if err := push(batch); err != nil {
 					return blockedPlan(err.Error())

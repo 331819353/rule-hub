@@ -198,7 +198,7 @@ func (s *Server) registerAPIResult(rq *request, sourceID, name string, input api
 }
 
 // walkAPIPage 为旧物理表绑定提供按业务键全局排序的预览批次。必须读到末页并核对来源后才能返回。
-func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegistration, orgs []string, inputs map[string]any, visit func([]engine.RawRow) error) error {
+func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegistration, orgs []string, inputs map[string]any, filters []string, visit func([]engine.RawRow) error) error {
 	cfg, credentials, e := s.apiResultSettings(rq, entry.Table.SourceID)
 	if e != nil {
 		return e
@@ -208,8 +208,12 @@ func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegis
 	table := apiResultReadTable(entry.Table)
 	limits := engine.ExecutionLimits(ctx)
 	ep.Budget = &apiconnection.ScanBudget{MaxRows: limits.Rows, MaxPages: limits.Pages, MaxBytes: limits.Bytes}
+	ep.Presence = trackFilterFields(table, filters)
 	read := func(yield func(engine.RawRow) error) error {
-		return s.scanAPIResult(ctx, table, orgs, cfg, credentials, ep, true, yield)
+		if err := s.scanAPIResult(ctx, table, orgs, cfg, credentials, ep, true, yield); err != nil {
+			return err
+		}
+		return absentFilterColumn(ep.Presence)
 	}
 	var batch []engine.RawRow
 	var visitErr error
@@ -241,7 +245,19 @@ func (s *Server) walkAPIPage(ctx context.Context, rq *request, entry resultRegis
 // 只对后台用户、且该用户有权读取此字段时补充；对外调用和未授权字段仍只提示记录序号。
 func namedMismatch(rq *request, table engine.Table, cause, mapped error) error {
 	var mismatch *apiRowMismatch
+	var absent *apiColumnAbsent
 	var p *problem
+	if rq.apiKeyID == "" && errors.As(cause, &absent) && errors.As(mapped, &p) {
+		for _, field := range table.Fields {
+			if field.ColumnName == absent.column && slices.Contains(rq.userDataGrants()[table.ID].Readable, field.ID) {
+				named := *p
+				named.Message = fmt.Sprintf("过滤所用的字段「%s」在接口返回的 %d 条授权记录中都不存在。请核对上游是否已改名或移除此字段，并更新登记结构或过滤条件",
+					field.ColumnName, absent.rows)
+				return &named
+			}
+		}
+		return mapped
+	}
 	if rq.apiKeyID != "" || !errors.As(cause, &mismatch) || mismatch.column == "" || !errors.As(mapped, &p) {
 		return mapped
 	}
@@ -361,6 +377,7 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 			}
 		}
 		authorizedRows++
+		endpoint.Presence.Observe(record)
 		row := make(engine.RawRow, len(table.Fields))
 		for _, field := range table.Fields {
 			raw := record[field.ColumnName]
@@ -382,6 +399,38 @@ func (s *Server) scanAPIResult(ctx context.Context, table engine.Table, orgs []s
 		return visit(row)
 	})
 }
+
+// trackFilterFields 选出过滤用到的可空列。非空列缺键已逐行报错，平台行标识也不来自上游，均无需跟踪。
+// filters 中不属于此物理表的编号（如加工输出列）会被忽略。
+func trackFilterFields(table engine.Table, filters []string) *apiconnection.FieldPresence {
+	var columns []string
+	for _, field := range table.Fields {
+		if field.Nullable && field.ID != apiRowKeyFieldID && slices.Contains(filters, field.ID) {
+			columns = append(columns, field.ColumnName)
+		}
+	}
+	return apiconnection.TrackFields(columns)
+}
+
+// absentFilterColumn 在整次读取成功后判断过滤列是否从未返回。
+func absentFilterColumn(presence *apiconnection.FieldPresence) error {
+	if column, rows := presence.Absent(); column != "" {
+		return &apiColumnAbsent{column: column, rows: rows}
+	}
+	return nil
+}
+
+// apiColumnAbsent 表示过滤列在全部授权记录中都没有返回。列名只供 namedMismatch 在核对权限后展示。
+type apiColumnAbsent struct {
+	column string
+	rows   int
+}
+
+// Error 不含列名，可安全展示给任何调用方；Unwrap 沿用响应与登记不符的分类。
+func (e *apiColumnAbsent) Error() string {
+	return fmt.Sprintf("过滤所用的字段在接口返回的 %d 条授权记录中都不存在，请核对接口字段与登记结构", e.rows)
+}
+func (e *apiColumnAbsent) Unwrap() error { return apiconnection.ErrResponseInvalid }
 
 // apiRowMismatch identifies the failing authorized position without copying source data.
 type apiRowMismatch struct {

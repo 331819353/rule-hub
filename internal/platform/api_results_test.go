@@ -190,6 +190,52 @@ func TestRequiredFieldsTolerateOmittedNullableColumns(t *testing.T) {
 	}
 }
 
+// 过滤列在个别记录缺键时按空值处理，在全部授权记录中都缺失时报错；未用于过滤的列、显式 null 与空结果不受影响。
+func TestFilterColumnAbsentFromEveryRecordFails(t *testing.T) {
+	response := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, response) }))
+	defer server.Close()
+	table := engine.Table{ID: "tbl", OrganizationFieldID: "org", Fields: []engine.Field{
+		{ID: "org", ColumnName: "org", Type: "string"},
+		{ID: "parent", ColumnName: "_parentId", Type: "string", Nullable: true},
+	}}
+	s := &Server{apiTester: apiconnection.NewTester(true)}
+	for _, test := range []struct {
+		name, response string
+		filters        []string
+		fails          bool
+	}{
+		{"root omits the key", `[{"org":"A"},{"org":"A","_parentId":"1"}]`, []string{"parent"}, false},
+		{"explicit null", `[{"org":"A","_parentId":null}]`, []string{"parent"}, false},
+		{"renamed upstream", `[{"org":"A","parent_id":"1"},{"org":"A"}]`, []string{"parent"}, true},
+		{"only present for another organization", `[{"org":"A"},{"org":"B","_parentId":"1"}]`, []string{"parent"}, true},
+		{"not filtered", `[{"org":"A"}]`, nil, false},
+		{"no authorized rows", `[{"org":"B"}]`, []string{"parent"}, false},
+	} {
+		response = test.response
+		presence := trackFilterFields(table, test.filters)
+		err := s.scanAPIResult(context.Background(), table, []string{"A"}, apiconnection.Config{BaseURL: server.URL}, apiconnection.Credentials{},
+			apiconnection.ResultEndpoint{Presence: presence}, true, func(engine.RawRow) error { return nil })
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		absent := absentFilterColumn(presence)
+		if (absent != nil) != test.fails {
+			t.Fatalf("%s: %v", test.name, absent)
+		}
+		if absent == nil {
+			continue
+		}
+		mapped := resultSourceError(context.Background(), absent)
+		if p := asProblem(mapped); p.Status != 409 || p.Code != "CONFIGURATION_UNAVAILABLE" || strings.Contains(p.Message, "_parentId") {
+			t.Fatalf("the general message must not disclose the column: %+v", p)
+		}
+		if p := asProblem(namedMismatch(&request{apiKeyID: "key"}, table, absent, mapped)); strings.Contains(p.Message, "_parentId") {
+			t.Fatal("API callers must not see the column name")
+		}
+	}
+}
+
 // Registration no longer requires a non-null sort key or organization column.
 func TestAPIResultDescriptionAcceptsNullableSortKey(t *testing.T) {
 	input := apiResultInput{

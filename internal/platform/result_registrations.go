@@ -141,6 +141,7 @@ func resultSourceError(ctx context.Context, err error) error {
 	var validation *apiconnection.ValidationError
 	var mismatch *apiRowMismatch
 	var duplicateKey *apiDuplicateKey
+	var absent *apiColumnAbsent
 	var responseError *apiconnection.ResponseError
 	switch {
 	case err == nil:
@@ -166,6 +167,8 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", validation.Message, validation.Field)
 	case errors.As(err, &mismatch):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", mismatch.Error(), "/config/dataScope")
+	case errors.As(err, &absent):
+		return issue(409, "CONFIGURATION_UNAVAILABLE", absent.Error(), "/config/dataScope")
 	case errors.As(err, &duplicateKey):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", duplicateKey.Error(), "/config/dataScope")
 	case errors.As(err, &responseError):

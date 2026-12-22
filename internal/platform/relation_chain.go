@@ -265,7 +265,8 @@ func (s *Server) walkTable(rq *request, m engine.Measure, g map[string]grant, pa
 		}
 		start := time.Now()
 		count := 0
-		e = s.walkAssetResults(rq, a, g, params, bound.inputs[src.ScanKey()], plan, func(result engine.Result) error {
+		read, restore := plan.withFilters(engine.SourceFilterFields([]engine.Measure{m}, src.ScanKey()))
+		e = s.walkAssetResults(rq, a, g, params, bound.inputs[src.ScanKey()], read, func(result engine.Result) error {
 			count += len(result.Rows)
 			run.Stats.Batches++
 			run.Stats.Rows += len(result.Rows)
@@ -274,6 +275,7 @@ func (s *Server) walkTable(rq *request, m engine.Measure, g map[string]grant, pa
 			}
 			return nil
 		})
+		restore()
 		if e != nil {
 			return run, e
 		}

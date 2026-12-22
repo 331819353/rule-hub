@@ -100,6 +100,9 @@ func validateExecutionGrant(cfg Config, table Table, opts Options) error {
 	return nil
 }
 
+// FilterFieldIDs 返回本次查询的固定过滤与生效参数用到的字段编号，供读取端核对过滤列是否真实返回。
+func FilterFieldIDs(cfg Config, params map[string]any) []string { return filterFields(cfg, params) }
+
 func filterFields(cfg Config, params map[string]any) []string {
 	var fields []string
 	if cfg.DataScope.FixedFilter != nil {

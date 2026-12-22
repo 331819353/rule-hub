@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,8 @@ type ResultEndpoint struct {
 	Budget *ScanBudget `json:"-"`
 	// SnapshotGuard 仅在相同端点的分片读取间共享，不能与另一来源串用。
 	SnapshotGuard *SnapshotGuard `json:"-"`
+	// Presence 仅由执行器指定，不属于登记契约。
+	Presence *FieldPresence `json:"-"`
 }
 
 // SnapshotGuard 记录同一端点已验证的版本摘要，不持久化响应字段。
@@ -55,6 +58,41 @@ type ScanBudget struct {
 	OnPage                      func(pages, rows, bytes int)
 	// 仅由执行器指定。组织过滤后必须能区分登记字段缺失与合法的显式 null。
 	RequiredFields map[string]bool
+}
+
+// FieldPresence 跟踪过滤所用的可空列是否在本次读取的任一记录中出现。个别记录缺键按空值处理，
+// 但整列都未返回时多半是上游改名或移除了字段，不能让「为空」条件误中全部记录。
+// 一次逻辑读取共用一份状态，跨页与分月请求合并判断；显式 null 也算已返回。
+type FieldPresence struct {
+	rows    int
+	missing []string
+}
+
+// TrackFields 为指定列建立跟踪；没有需要跟踪的列时返回 nil，其方法均可安全调用。
+func TrackFields(columns []string) *FieldPresence {
+	if len(columns) == 0 {
+		return nil
+	}
+	return &FieldPresence{missing: slices.Clone(columns)}
+}
+
+// Observe 登记一条已通过组织过滤的记录，未授权记录不参与判断。
+func (p *FieldPresence) Observe(record map[string]json.RawMessage) {
+	if p == nil {
+		return
+	}
+	p.rows++
+	if len(p.missing) > 0 {
+		p.missing = slices.DeleteFunc(p.missing, func(column string) bool { return len(record[column]) > 0 })
+	}
+}
+
+// Absent 在完整读取后返回一个从未出现的列及已核对的记录数。没有记录时无从判断，返回空列名。
+func (p *FieldPresence) Absent() (string, int) {
+	if p == nil || p.rows == 0 || len(p.missing) == 0 {
+		return "", 0
+	}
+	return p.missing[0], p.rows
 }
 
 // ResultEndpoint 只为数据源自动识别生成默认端点，手工登记的结果表保留各自的配置。

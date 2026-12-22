@@ -937,6 +937,8 @@ func (s *Server) walkAssetResults(rq *request, a *businessAsset, g map[string]gr
 
 // walkAssetQuery 在上游完成授权、过滤及加工后再执行最终投影，临时筛选不改变加工链的聚合范围。
 func (s *Server) walkAssetQuery(rq *request, a *businessAsset, g map[string]grant, params, inputs map[string]any, plan *operatorRead, cfg engine.Config, visit func(engine.Result) error) error {
+	plan, restore := plan.withFilters(engine.FilterFieldIDs(cfg, nil))
+	defer restore()
 	return s.walkAssetRows(rq, a, g, params, inputs, plan, func(rows []engine.RawRow) error {
 		r, e := engine.Execute(rq.r.Context(), cfg, apiResultReadTable(a.Table), rows, nil, assetOptions(g[a.Table.ID]))
 		if e != nil {
@@ -991,6 +993,10 @@ func (s *Server) walkAssetRows(rq *request, a *businessAsset, g map[string]grant
 		if len(inputs) != 0 {
 			return blockedPlan("加工产物不接受直接接口入参，请在来源分支绑定")
 		}
+		// 加工输出有自己的字段编号，下游过滤不再对应上游接口的列。来源分支各自补充所需字段。
+		previous := plan.filters
+		plan.filters = nil
+		defer func() { plan.filters = previous }()
 		pos := 0
 		forward := func(rows []engine.RawRow) error {
 			if len(filters) == 0 {
