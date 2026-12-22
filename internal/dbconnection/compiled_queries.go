@@ -17,13 +17,14 @@ func CompileAggregation(kind string, r ResultTable, t engine.Table, in engine.Me
 	if in.Derive != nil || in.SplitMonthInput != "" {
 		return "", nil, ErrUnsupported
 	}
+	if !SharedSchema(kind, r.Schema) {
+		return "", nil, ErrUnsupported
+	}
 	quote := mysqlIdentifier
 	limit := " LIMIT 501"
-	if kind == "oracle" && r.Schema == "MOCK_APP" {
+	if kind == "oracle" {
 		quote = oracleIdentifier
 		limit = " FETCH FIRST 501 ROWS ONLY"
-	} else if !mysqlProtocol(kind) || r.Schema != "mock_data" {
-		return "", nil, ErrUnsupported
 	}
 	if !ValidIdentifier(r.Table) || t.OrganizationFieldID != "" {
 		return "", nil, ErrUnsupported

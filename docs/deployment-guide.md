@@ -4,7 +4,9 @@
 
 Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。HTTP API 连接器默认可见。后端在验证、保存、测试和取数前检查 `RULEHUB_HTTP_API_BASES`。仅可加入明确授权的完整基址，多个基址以逗号分隔，不含查询串或凭据。
 
-MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB_MYSQL_CERT_SHA256` 供 Go 核对，外部证书更换后同步更新指纹并重新部署应用。StarRocks 在本机专用容器网络中使用既有 MySQL 协议端口。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
+MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB_MYSQL_CERT_SHA256` 供 Go 核对，外部证书更换后同步更新指纹并重新部署应用。StarRocks 在本机专用网络中使用既有 MySQL 协议端口，不启用 TLS。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
+
+业务数据源默认只接受原有的 `mock-*` 实例。使用其他实例时，在 `.env` 中为每种来源同时设置三项：`RULEHUB_MYSQL_HOST`、`_USER`、`_DATABASE`，`RULEHUB_STARROCKS_HOST`、`_USER`、`_DATABASE`，或 `RULEHUB_ORACLE_HOST`、`_USER`、`_SCHEMA`。端口固定为 3306、9030 和 1521，Oracle 服务名固定为 `FREEPDB1`。登记的主机、账号和业务空间须与配置完全相符，缺项或指向系统库、系统 Schema 时配置不生效。`RULEHUB_REDIS_DB` 填写项目分配到的逻辑库编号，范围为 0 至 255。
 
 本文说明 Rule Hub 的本地容器编排、环境变量配置、单机容器生产拓扑、发布检查及备份恢复流程。系统组件边界见[项目架构文档](project-architecture.md)，验收回归见[测试文档](test-plan.md)。
 
@@ -14,7 +16,7 @@ MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB
 
 保留已有的 `.env` 和 `compose.override.yaml`。在新工作目录接入同一实例时，可参考 [.env.example](../.env.example)，将 [compose.override.example.yaml](../compose.override.example.yaml) 复制为 `compose.override.yaml`。设置 `COMPOSE_PROJECT_NAME=rule-hub`、`RULEHUB_DATA_NETWORK=mock-data`、`RULEHUB_HTTP_PORT=18080`、`RULEHUB_DB_SCHEMA=rulehub` 和下方的连接参数。将 `RULEHUB_CREDENTIALS_ENV` 设为现有凭据文件的绝对路径。本机覆盖配置从该文件读取 `MOCK_PGVECTOR_PASSWORD` 与 `MOCK_REDIS_PASSWORD`，从安全环境读取 `RULEHUB_DEEPSEEK_KEY`，以只读 secret 交给应用。已有 HTTP API 的旧宿主机域名通过 Docker 的 `host-gateway` 解析，新增连接使用 `host.docker.internal` 并单独授权。
 
-部署前确认当前 Docker 引擎已有 `mock-data` 网络、健康的 `mock-redis` 和两个原应用卷，并能连接远端 PostgreSQL。若缺少原卷，应先核对上下文和迁移状态，避免用新密钥覆盖现有连接。PostgreSQL 须为 17 或以上，目标库已包含项目 Schema。连接池核对数据库、用户、版本和实际生效的 Schema，校验失败即停止。`public.vector` 扩展可选：没有时分析单元与算子只按关键词检索，由运维安装后重启应用即可恢复向量检索。
+部署前确认当前 Docker 引擎已有 `mock-data` 网络和两个原应用卷，并且 `db-postgresql`、`db-redis` 两台机器正在运行。若缺少原卷，应先核对上下文和迁移状态，避免用新密钥覆盖现有连接。PostgreSQL 须为 17 或以上，目标库已包含项目 Schema。连接池核对数据库、用户、版本和实际生效的 Schema，校验失败即停止。`public.vector` 扩展可选：没有时分析单元与算子只按关键词检索，由运维安装后重启应用即可恢复向量检索。
 
 ```sh
 if [ -x "$HOME/.orbstack/bin/docker" ]; then export PATH="$HOME/.orbstack/bin:$PATH"; fi
@@ -31,10 +33,10 @@ curl -fsS http://127.0.0.1:18080/healthz
 ```
 
 - Docker Compose 只管理 `rulehub`、`agent`（DeerFlow 智能体服务）和 `scripts`（无网络的脚本执行器）。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
-- 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。PostgreSQL 使用远端 `supersbh.cn:5432` 的 `dev`，本机容器经已有网络使用 `mock-redis:6379`。宿主机直接运行时从共享连接文件按需载入对应字段及密码，Redis 使用 `127.0.0.1`。
+- 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。本机实例使用 `192.168.139.229:5432` 的 `p_rulehub__local`，以及 `192.168.139.90:6379` 中由 `project redis rulehub local` 分配的逻辑库。环境代号取 `local`，与应用固定的缓存键前缀 `rulehub:local:` 一致。容器和宿主机使用相同地址，密码从共享连接文件读取。
 - 未使用本机覆盖配置时，部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
 - 外部提供已有数据库、项目 Schema、扩展和项目内的建表权限。Go 在启动时按原来的[迁移脚本](../internal/platform/migration.sql)自动建表、建索引、升级已有结构并初始化缺少的游标密钥。修改 Schema 配置只会改变访问位置，不会复制或迁移原 Schema 的内容。业务数据源的连接和授权配置仍各自独立。
-- 智能体服务仅在容器内网监听 `http://agent:8092`，自身的表放在共享 PostgreSQL 的 `rulehub_agent` Schema（`RULEHUB_AGENT_POSTGRES_SCHEMA`），不使用 SQLite。本机应用的 Redis 使用 DB 0 和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
+- 智能体服务仅在容器内网监听 `http://agent:8092`，自身的表放在共享 PostgreSQL 的 `rulehub_agent` Schema（`RULEHUB_AGENT_POSTGRES_SCHEMA`），不使用 SQLite。本机应用的 Redis 使用分配到的逻辑库和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
 - 核对服务列表中只有上述三个应用。共享数据库独立运行，应用更新不管理数据库的镜像、容器、端口或数据卷。保留已停用的专属数据库卷，避免清卷或清理孤立容器。
 - 已有试点时运行 `python3 -B scripts/smoke_five_sources.py`。脚本核对平台库、Redis、三种业务连接、各数据集样本及样本缓存命中。单独的 `/healthz` 不能证明 Redis 已命中。
 

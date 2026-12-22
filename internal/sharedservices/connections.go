@@ -53,14 +53,16 @@ func RedisOptions() (*redis.Options, error) {
 	switch {
 	case configured:
 		target, err := serviceAddress("RULEHUB_REDIS")
-		if err != nil || address != "" || db != "0" || user == "" {
+		// 每个项目使用已分配的逻辑库，编号限于实例的 0 至 255，缺失或越界时拒绝。
+		index, indexErr := strconv.ParseUint(db, 10, 8)
+		if err != nil || indexErr != nil || address != "" || user == "" {
 			return nil, errors.New("invalid or conflicting shared Redis settings")
 		}
 		password, err := Password("RULEHUB_REDIS_PASSWORD")
 		if err != nil {
 			return nil, err
 		}
-		options = &redis.Options{Network: "tcp", Addr: target, Username: user, Password: password, DB: 0}
+		options = &redis.Options{Network: "tcp", Addr: target, Username: user, Password: password, DB: int(index)}
 	case address != "":
 		var err error
 		options, err = redis.ParseURL(address)

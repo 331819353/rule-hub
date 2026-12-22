@@ -271,12 +271,12 @@ func mysqlOptions(cfg Config, password string) *mysql.Config {
 	options.Net, options.Addr = "tcp", networkAddress(cfg.Host, cfg.Port)
 	options.DBName, options.User, options.Passwd = cfg.Database, cfg.Username, password
 	options.TLS = verifiedTLS(cfg.Host)
-	// 共用 StarRocks 的本机 MySQL 协议端口不启用 TLS。仅使用白名单内的既有容器网络。
-	if SharedBusinessTarget(cfg) && cfg.Host == "mock-starrocks" {
+	// 共用 StarRocks 的 MySQL 协议端口不启用 TLS。仅对白名单内的实例放行，须经本机或专用网络访问。
+	if SharedBusinessTarget(cfg) && cfg.ConnectorType == "starrocks" {
 		options.TLS = nil
 	}
 	// 共用 MySQL 使用自动签发的无域名证书。使用预先核对的服务端证书指纹替代域名验证。
-	if SharedBusinessTarget(cfg) && cfg.Host == "mock-mysql" {
+	if SharedBusinessTarget(cfg) && cfg.ConnectorType == "mysql" && !isLoopback(cfg.Host) {
 		pin := os.Getenv("RULEHUB_MYSQL_CERT_SHA256")
 		if len(pin) == 64 {
 			options.TLS = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {

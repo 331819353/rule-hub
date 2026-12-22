@@ -79,7 +79,7 @@ func pilotAccess(rq *request, cfg engine.Config, profile string, grants map[stri
 		entry, ok := rq.tenant.ResultRegistrations[ds.TableID]
 		g, allowed := grants[ds.TableID]
 		if !ok || !allowed || g.Revoked || len(g.Organizations) > 0 || len(entry.Organizations) > 0 || entry.Table.OrganizationFieldID != "" ||
-			entry.Table.ID != ds.TableID || entry.Table.SourceID != ds.SourceID || entry.Relation.Schema != "MOCK_APP" || entry.Relation.Table != tables[ds.DatasetID] ||
+			entry.Table.ID != ds.TableID || entry.Table.SourceID != ds.SourceID || !dbconnection.SharedSchema("oracle", entry.Relation.Schema) || entry.Relation.Table != tables[ds.DatasetID] ||
 			entry.API != nil || len(entry.Table.Fields) == 0 || len(entry.Table.Fields) != len(entry.Relation.Columns) {
 			return sourceRegistration{}, nil, false
 		}

@@ -29,7 +29,7 @@ scripts/rulehub-compose up -d --no-deps --no-build --wait scripts agent rulehub
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。平台库使用远端 PostgreSQL（`supersbh.cn:5432` 的 `dev`）内的项目 Schema，本机须已有健康的 `mock-redis`，使用 DB 0。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
+Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。平台库使用 OrbStack 机器 `db-postgresql`（`192.168.139.229:5432`）的 `p_rulehub__local`，Redis 使用 `db-redis`（`192.168.139.90:6379`）分配给 `rulehub:local` 的逻辑库，编号以 `.env` 为准。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
 
 本机管理台使用 [18080 端口](http://127.0.0.1:18080)，其他部署以 `RULEHUB_HTTP_PORT` 为准，默认 8080。
 
@@ -54,14 +54,14 @@ Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `
 
 ## 试点验收
 
-下列命令只用于本机测试登录和指定的共享实例。先确认 `mock-oracle` 在现有网络中可用。初始化脚本只处理 `MOCK_APP.RULEHUB_V3_*` 专属表，核对归属与行数，不清理既有业务数据。首次登记试点连接前通过安全环境注入 `RULEHUB_ORACLE_PASSWORD`、`RULEHUB_MYSQL_PASSWORD` 和 `RULEHUB_STARROCKS_PASSWORD`。首次验收会登记试点连接和两个本机测试版本，不签发对外访问凭据。可选的交付验收会临时签发并撤销仅限本机验收主题的凭据。
+下列命令只用于本机测试登录和指定的共享实例。先用 `~/.config/local-mock-db/project` 建立项目库与 Schema，并按[部署文档](docs/deployment-guide.md#当前本机部署边界)设置业务实例目标。初始化脚本只处理指定项目空间中的 `RULEHUB_V3_*` 专属表，核对归属与行数，不清理既有业务数据。首次登记试点连接前通过安全环境注入 `RULEHUB_ORACLE_PASSWORD`、`RULEHUB_MYSQL_PASSWORD` 和 `RULEHUB_STARROCKS_PASSWORD`。首次验收会登记试点连接和两个本机测试版本，不签发对外访问凭据。可选的交付验收会临时签发并撤销仅限本机验收主题的凭据。
 
 ```sh
 scripts/check-rulehub
-python3 -B scripts/seed_rulehub_pilots.py --apply
+python3 -B scripts/seed_rulehub_pilots.py --apply --schema P_RULEHUB__TEST
 python3 -B scripts/smoke_rulehub_review.py
 python3 -B scripts/smoke_compiled.py --count 20
-python3 -B scripts/seed_rulehub_metrics.py --apply
+python3 -B scripts/seed_rulehub_metrics.py --apply --database p_rulehub__test
 python3 -B scripts/smoke_cross_source.py
 python3 -B scripts/verify_rulehub_switch.py
 

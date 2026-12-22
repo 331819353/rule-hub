@@ -33,7 +33,7 @@ func TestSharedPassword(t *testing.T) {
 	}
 }
 
-// TestRedisOptions 核对主机与容器共用 DB 0，拒绝其他地址、账号、不完整配置和歧义配置。
+// TestRedisOptions 核对主机、容器地址及项目分配的逻辑库，拒绝其他地址、账号、不完整配置和歧义配置。
 func TestRedisOptions(t *testing.T) {
 	t.Setenv("RULEHUB_REDIS_URL", "")
 	t.Setenv("RULEHUB_REDIS_PORT", "6379")
@@ -48,9 +48,16 @@ func TestRedisOptions(t *testing.T) {
 			t.Fatal("wrong shared Redis settings")
 		}
 	}
+	for value, want := range map[string]int{"1": 1, "255": 255} {
+		t.Setenv("RULEHUB_REDIS_DB", value)
+		if opts, err := RedisOptions(); err != nil || opts.DB != want {
+			t.Fatal("allocated logical database was ignored", value, err)
+		}
+	}
+	t.Setenv("RULEHUB_REDIS_DB", "0")
 	for key, value := range map[string]string{
 		"RULEHUB_REDIS_HOST": "redis", "RULEHUB_REDIS_PORT": "65536", "RULEHUB_REDIS_USER": "",
-		"RULEHUB_REDIS_DB": "1", "RULEHUB_REDIS_PASSWORD": "", "RULEHUB_REDIS_URL": "redis://mock-redis:6379/0",
+		"RULEHUB_REDIS_DB": "256", "RULEHUB_REDIS_PASSWORD": "", "RULEHUB_REDIS_URL": "redis://mock-redis:6379/0",
 	} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, value)

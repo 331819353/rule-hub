@@ -94,7 +94,7 @@ func (target ResultTarget) runPilot(ctx context.Context, password, profile, peri
 	err = withOracleResult(ctx, target.config, password, func(q oracleQuery) error {
 		for ds, name := range tables {
 			b := bindings[ds]
-			if b.Relation.Schema != "MOCK_APP" || b.Relation.Table != name || b.Table.OrganizationFieldID != "" || len(b.Table.Fields) != len(b.Relation.Columns) {
+			if !SharedSchema("oracle", b.Relation.Schema) || b.Relation.Table != name || b.Table.OrganizationFieldID != "" || len(b.Table.Fields) != len(b.Relation.Columns) {
 				return ErrResultTableChanged
 			}
 			_, current, err := oracleResultRelation(q, b.Relation, b.Table)

@@ -1,4 +1,4 @@
-"""在既有 MOCK_APP 下装载 v3 试点。默认只输出 SQL，--apply 调用统一的本机 SQL 工具。"""
+"""在 --schema 指定的项目 Schema 下装载 v3 试点。默认只输出 SQL，--apply 调用统一的本机 SQL 工具。"""
 
 import argparse
 from pathlib import Path
@@ -19,14 +19,14 @@ def pilot_tables():
         yield budget.trend_table("SB_PROFIT_TREND_" + scope, "单月利润趋势", tree, cases)
 
 
-def statements():
-    """检查实例和对象归属。只创建缺失的指定表，已有行不覆盖，数据量不符时停止。"""
-    yield """WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+def statements(schema):
+    """检查实例和对象归属。管理员登录时 USER_* 视图只含其自身对象，因此按项目 Schema 查 ALL_* 视图。只创建缺失的指定表，已有行不覆盖，数据量不符时停止。"""
+    yield f"""WHENEVER SQLERROR EXIT FAILURE ROLLBACK
 SET DEFINE OFF
 SET FEEDBACK OFF
 SET SERVEROUTPUT ON
 BEGIN
-  IF USER <> 'MOCK_APP' OR SYS_CONTEXT('USERENV','CURRENT_SCHEMA') <> 'MOCK_APP'
+  IF SYS_CONTEXT('USERENV','CURRENT_SCHEMA') <> '{schema}'
      OR UPPER(SYS_CONTEXT('USERENV','SERVICE_NAME')) <> 'FREEPDB1' THEN
     RAISE_APPLICATION_ERROR(-20000, 'Unexpected Oracle schema or service');
   END IF;
@@ -41,8 +41,8 @@ END;
   found NUMBER;
   owned NUMBER;
 BEGIN
-  SELECT COUNT(*) INTO found FROM user_objects WHERE object_name = '{name}';
-  SELECT COUNT(*) INTO owned FROM user_tab_comments WHERE table_name = '{name}'
+  SELECT COUNT(*) INTO found FROM all_objects WHERE owner = '{schema}' AND object_name = '{name}';
+  SELECT COUNT(*) INTO owned FROM all_tab_comments WHERE owner = '{schema}' AND table_name = '{name}'
     AND table_type = 'TABLE' AND comments = '{marker}';
   IF found = 0 THEN
     EXECUTE IMMEDIATE q'~{ddl}~';
@@ -78,9 +78,15 @@ def main():
     """显式指定写入时才连接已配置的 Oracle，不读写密码或创建临时数据库。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
-    sql = "\n".join(statements()) + "\n"
-    if parser.parse_args().apply:
-        subprocess.run([Path.home() / ".config/local-mock-db/sql", "oracle"], input=sql, text=True, check=True)
+    parser.add_argument("--schema", required=True, help="FREEPDB1 中的项目 Schema")
+    args = parser.parse_args()
+    schema = args.schema.upper()
+    # Schema 会写入 SQL 文本，只接受项目工具生成的命名格式，同时排除 SYS 和 SYSTEM。
+    if not re.fullmatch(r"P_[A-Z][A-Z0-9_]*", schema):
+        parser.error("--schema 须为 P_<项目>__<环境> 格式的项目 Schema")
+    sql = "\n".join(statements(schema)) + "\n"
+    if args.apply:
+        subprocess.run([Path.home() / ".config/local-mock-db/sql", "oracle", schema], input=sql, text=True, check=True)
     else:
         print(sql, end="")
 

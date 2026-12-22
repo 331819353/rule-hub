@@ -51,7 +51,7 @@ func TestOraclePilotReadOnly(t *testing.T) {
 	if os.Getenv("RULEHUB_VERIFY_ORACLE") != "1" {
 		t.Skip("opt in with shared Oracle credentials")
 	}
-	cfg := Config{Host: "mock-oracle", Port: 1521, Database: "FREEPDB1", Username: "MOCK_APP", ConnectorType: "oracle", OracleProtocol: "tcp"}
+	cfg := sharedTestConfig("oracle")
 	password := os.Getenv("RULEHUB_ORACLE_PASSWORD")
 	if !SharedBusinessTarget(cfg) || password == "" {
 		t.Fatal("missing shared Oracle settings")

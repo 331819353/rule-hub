@@ -22,7 +22,7 @@
 进一步验收仅对标明本机验收的编号运行。编制和可选模式会调用配置的模型，固定模式不会。
 
 - `python3 -B scripts/smoke_compiled.py --count 20 --delivery --optional` 检查已发布旧版本的固定报告、草稿的深度分析（`--optional`）、SSE、章节查询、异步幂等和历史取回。交付检查只为验收主题签发短暂使用的凭据，并在结束时撤销。
-- `scripts/seed_rulehub_metrics.py --apply` 需由 Python 3 执行。用已接入共享网络的 Go 构建环境传入两种密码、MySQL 公开证书指纹和 `RULEHUB_VERIFY_DIALECTS=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestSharedMeasureDialects$'`。对照两种单源及两个跨源方向的产线、银行、电商和住院日口径。随后按 README 执行 `smoke_cross_source.py`。
+- `scripts/seed_rulehub_metrics.py --apply --database <项目库>` 需由 Python 3 执行。用已接入共享网络的 Go 构建环境传入两种密码、MySQL 公开证书指纹和 `RULEHUB_VERIFY_DIALECTS=1`，运行 `go test -count=1 ./internal/dbconnection -run '^TestSharedMeasureDialects$'`。对照两种单源及两个跨源方向的产线、银行、电商和住院日口径。随后按 README 执行 `smoke_cross_source.py`。
 - `python3 -B scripts/verify_rulehub_switch.py` 盘点当前版本。附加 `--drill` 只允许指定零售验收主题按 v1、v2、v1 演练回切并比较报告，重复运行保留原有版本。
 
 ### 共享服务回归
