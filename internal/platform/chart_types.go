@@ -194,11 +194,36 @@ func requestScore(c resultChartSpec, text string) int {
 	return score
 }
 
+// requestTargets 返回要求所指的卡片：先看该句文字，再看所在标题；没有指明对象时为空。
+func requestTargets(charts []resultChartSpec, scope []int, request cardRequest) []int {
+	for _, text := range []string{request.text, request.heading} {
+		var targets []int
+		best := 1
+		for _, i := range scope {
+			switch score := requestScore(charts[i], text); {
+			case score > best:
+				best, targets = score, []int{i}
+			case score == best:
+				targets = append(targets, i)
+			}
+		}
+		if len(targets) > 0 {
+			return targets
+		}
+	}
+	return nil
+}
+
 // chooseCardTypes 先按数据为每张图选定类型，再应用设计思路中的要求；主题的要求优先于单元，点名对象的优先于笼统的。
-// designs 以章节编号为键。返回没有找到对应数据的要求。
-func chooseCardTypes(charts []resultChartSpec, designs map[string]string, topicDesign string) []string {
+// designs 以章节编号为键。plan 是编排时核对过的计划，有计划时不再从文字中识别。返回没有找到对应数据的要求。
+func chooseCardTypes(charts []resultChartSpec, designs map[string]string, topicDesign string, plan *outputPlan) []string {
 	for i := range charts {
 		charts[i].setType(autoCardType(charts[i]))
+	}
+	if plan != nil {
+		if notes, ok := plan.chooseCards(charts); ok {
+			return notes
+		}
 	}
 	type match struct {
 		request cardRequest
@@ -209,21 +234,7 @@ func chooseCardTypes(charts []resultChartSpec, designs map[string]string, topicD
 	var notes []string
 	resolve := func(design string, scope []int) {
 		for _, request := range cardRequests(design) {
-			var targets []int
-			for _, text := range []string{request.text, request.heading} {
-				best := 1
-				for _, i := range scope {
-					switch score := requestScore(charts[i], text); {
-					case score > best:
-						best, targets = score, []int{i}
-					case score == best:
-						targets = append(targets, i)
-					}
-				}
-				if len(targets) > 0 {
-					break
-				}
-			}
+			targets := requestTargets(charts, scope, request)
 			// 笼统的要求适用于全部卡片；标题指明了对象却找不到数据时不能扩大到其他卡片。
 			whole := aimless(request.text) && (aimless(request.heading) || everyCard.MatchString(simplify(request.text)))
 			switch {

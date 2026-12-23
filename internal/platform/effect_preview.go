@@ -637,25 +637,36 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if input.Version != nil {
 		meta.PinnedVersion = *input.Version
 	}
+	// 字段名称供图形卡片与输出规划使用，需要时才查询。
+	previewNames := func() chartNames {
+		var tables []string
+		for _, sample := range samples {
+			tables = append(tables, sample.table.ID)
+		}
+		return s.chartNames(rq, tables, unitOutcomes)
+	}
 	// 数据与图形卡片只整理加工结果，不撰写结论，也不覆盖已保存的结论预览。
 	if err == nil && topic.Compiled != nil && input.Type != "" && input.Type != resultConclusion {
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 			return nil, 0, err
 		}
 		var names chartNames
+		// 数据预览只取已保存的计划，不为排列顺序等待规划。
+		var planNames func() chartNames
 		if input.Type == resultChart {
-			var tables []string
-			for _, sample := range samples {
-				tables = append(tables, sample.table.ID)
-			}
-			names = s.chartNames(rq, tables, unitOutcomes)
+			names, planNames = previewNames(), previewNames
 		}
-		return body{"generatedAt": started.UTC(), "result": typedResult(input.Type, topic.Name, unitOutcomes, names, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic))}, 200, nil
+		design := s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic)
+		plan := s.previewOutputPlan(processingCtx, rq, topic, design, unitOutcomes, meta, planNames)()
+		return body{"generatedAt": started.UTC(), "result": typedResult(input.Type, topic.Name, unitOutcomes, names, design, plan)}, 200, nil
 	}
 	if err == nil && topic.Compiled != nil {
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err == nil {
+			design := s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic)
+			// 规划与各单元结论的撰写同时进行，综合开始前取得计划。
+			plan := s.previewOutputPlan(processingCtx, rq, topic, design, unitOutcomes, meta, previewNames)
 			topicConclusion, err = s.composeCompiled(processingCtx, rq, topic, unitOutcomes, false, func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
-				return s.synthesizeTopicFromUnits(ctx, meta, topic.Name, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic), units)
+				return s.synthesizeTopicFromUnits(withOutputPlan(ctx, plan()), meta, topic.Name, design, units)
 			})
 		}
 	} else if err == nil {

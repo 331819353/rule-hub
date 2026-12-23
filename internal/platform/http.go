@@ -14,11 +14,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 
 	"rulehub/internal/apiconnection"
 	"rulehub/internal/dbconnection"
@@ -70,6 +72,9 @@ type Server struct {
 	tokenLimiter authTokenLimiter
 	// reads 限制单元预览并行读取数据集时多占的平台连接。
 	reads readSlots
+	// outputPlanning 合并同一内容的并发规划，outputPlanFailures 记录最近失败的时间，见 output_plan.go。
+	outputPlanning     singleflight.Group
+	outputPlanFailures sync.Map
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {
@@ -298,6 +303,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == mcpRuleReviewPath {
 		s.serveMCP(w, r, mcpRuleReviewDomain)
+		return
+	}
+	if r.URL.Path == mcpOutputPlanPath {
+		s.serveMCP(w, r, mcpOutputPlanDomain)
 		return
 	}
 	if r.URL.Path == mcpChainRecomputePath {

@@ -67,7 +67,7 @@ MODEL_SILENCE_SECONDS = 180.0  # 一次模型请求持续没有任何输出的�
 REVIEW_SILENCE_SECONDS = 15.0
 # 主题综合总时限较短且没有连接逐字接收，模型卡住时尽早重发，不让一次卡顿耗尽整次运行。
 TOPIC_SILENCE_SECONDS = 60.0
-REVIEW_SKILLS = {"claim-check", "conclusion-revision"}
+REVIEW_SKILLS = {"claim-check", "conclusion-revision", "output-plan"}
 MAX_TIMEOUT_RESENDS = 2
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
 MAX_TOOL_TEXT_CHARS = 48_000
@@ -89,6 +89,7 @@ SKILL_LABELS = {
     "operator-authoring": "算子编写",
     "operator-composition": "算子组合",
     "rule-review": "规则独立复核",
+    "output-plan": "输出规划",
     "claim-check": "比较用语核对",
     "chain-recompute": "独立重算",
     "conclusion-revision": "结论修正",
@@ -102,6 +103,7 @@ SUBMIT_TOOLS = {
     "operator-authoring": "submit_operator",
     "operator-composition": "submit_composition",
     "rule-review": "submit_review",
+    "output-plan": "submit_output_plan",
     "claim-check": "submit_claims",
     "chain-recompute": "submit_recompute",
     "conclusion-revision": "submit_revision",
@@ -115,11 +117,12 @@ CONTEXT_TOOLS = {
     "operator-authoring": "get_operator_request",
     "operator-composition": "get_composition_request",
     "rule-review": "get_review_request",
+    "output-plan": "get_output_request",
     "claim-check": "get_claim_task",
     "chain-recompute": "get_unit_context",
     "conclusion-revision": "get_revision_task",
 }
-CONTEXT_READ_TOOLS = {"get_claim_task", "get_revision_task", "get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
+CONTEXT_READ_TOOLS = {"get_claim_task", "get_revision_task", "get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_output_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
     "process_dataset": "加工数据集",
@@ -153,6 +156,8 @@ TOOL_LABELS = {
     "submit_composition": "提交组合算子",
     "get_review_request": "读取待复核的规则",
     "submit_review": "提交复核结果",
+    "get_output_request": "读取规划材料",
+    "submit_output_plan": "提交输出计划",
     "get_claim_task": "读取待核对的用语",
     "submit_claims": "提交可计算的声明",
     "submit_recompute": "提交独立重算",
@@ -1036,6 +1041,10 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取任务，只依据规则文字与字段字典完成，再调用 {submit} 一次性提交全部规则。\n"
                 f"- 字段只能取自字段字典；没有可写内容的规则也要提交空数组。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交全部规则，不要仅用纯文本结束。{suffix}")
+    if skill == "output-plan":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context} 读取材料，再调用 {submit} 一次性提交完整计划。只做规划，不撰写结论，不写任何业务数值。\n"
+                f"- 编号与指标名称只能取自材料，basis 逐字摘录设计思路。\n"
+                f"- 不要输出分析过程。若 {submit} 返回错误，请只修正反馈列出的问题后重新提交完整计划，不要仅用纯文本结束。{suffix}")
     if skill == "chain-recompute":
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 process_dataset 落实全部逻辑规则后调用 {submit} 结束。不撰写结论，忽略上下文中与结论设计、版式有关的内容。\n"
                 f"- 能在同一轮完成的加工一起调用；不要输出分析过程。\n"
@@ -1083,6 +1092,8 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
         body = f"先调用 {context} 读取任务（task 为 revise_statements 时只修订表述断言）。润色时读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
     elif skill == "rule-review":
         body = f"先调用 {context} 读取任务与规则文字，独立写出断言或判定逻辑，并通过 {submit} 提交全部规则。"
+    elif skill == "output-plan":
+        body = f"先调用 {context} 读取设计思路与可用材料，列明要交付的结论板块、数据与图形，并通过 {submit} 提交完整计划。"
     elif skill == "chain-recompute":
         body = f"先调用 {context} 读取逻辑规则与数据集，只依据规则文字独立编排加工，落实全部规则后通过 {submit} 结束。"
     elif skill == "claim-check":

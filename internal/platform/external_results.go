@@ -409,7 +409,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			if input.SectionCode != "" && len(unitOutcomes) == 1 {
 				title = unitOutcomes[0].Unit
 			}
-			return s.deliverTypedResult(rq, &workRQ, caller, service.Code, v, topicVersion.Version, topicCode, title, output, page, unitOutcomes, proofs, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), func() error {
+			return s.deliverTypedResult(rq, &workRQ, caller, service.Code, v, topicVersion.Version, topicCode, title, output, page, unitOutcomes, proofs, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), topic.frozenOutputPlan(), func() error {
 				return s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs)
 			})
 		}
@@ -418,7 +418,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			composeCtx = withConclusionStatusSink(streamCtx, sse)
 		}
 		report, err = s.composeCompiled(composeCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "", func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
-			return s.synthesizeTopicFromUnits(ctx, topicMeta, topic.Name, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), units)
+			return s.synthesizeTopicFromUnits(withOutputPlan(ctx, topic.frozenOutputPlan()), topicMeta, topic.Name, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), units)
 		})
 		if err != nil {
 			return failStream(err)
@@ -493,7 +493,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 // deliverTypedResult 保存并返回数据或图形卡片。数据完整写入执行记录，响应只带请求的页；之后凭 executionId 翻页。
 // rq 是原始请求，workRQ 带有执行期限与复核后的租户状态，recheck 在保存前复核权限。
 func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, serviceCode string, v *version, topicVersion int, topicCode, title string,
-	output serviceOutput, page resultPage, units []topicUnitConclusion, proofs []resultDatasetProof, design string, recheck func() error) (body, error) {
+	output serviceOutput, page resultPage, units []topicUnitConclusion, proofs []resultDatasetProof, design string, plan *outputPlan, recheck func() error) (body, error) {
 	out := body{"serviceVersion": v.Version, "topicVersion": topicVersion, "title": title}
 	stored := body{"type": outputResultTypes[output], "title": title}
 	if output == outputData {
@@ -501,6 +501,7 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 		if err != nil {
 			return out, err
 		}
+		plan.orderData(all)
 		// 先取页：数据集合编号不存在时不保存结果。
 		if out["datasets"], err = page.pageOf(all); err != nil {
 			return out, err
@@ -511,7 +512,7 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 		for i, proof := range proofs {
 			tables[i] = proof.tableID
 		}
-		charts, notes := resultCharts(units, s.chartNames(workRQ, tables, units), design)
+		charts, notes := resultCharts(units, s.chartNames(workRQ, tables, units), design, plan)
 		out["charts"], stored["charts"] = withCards(charts), charts
 		if len(notes) > 0 {
 			out["notes"], stored["notes"] = notes, notes

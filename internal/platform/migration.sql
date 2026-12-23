@@ -305,3 +305,11 @@ CREATE TABLE IF NOT EXISTS rulehub_plan_calls (
     usage_info jsonb, created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY(tenant_id, execution_id, role)
 );
+
+-- 编排时核对过的输出计划，按设计思路、单元版本与链路的摘要保存；内容不变时直接沿用，不修改已保存的计划。
+CREATE TABLE IF NOT EXISTS rulehub_output_plans (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    plan_key text NOT NULL, plan jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, plan_key)
+);

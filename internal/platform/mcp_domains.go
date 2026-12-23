@@ -2064,6 +2064,8 @@ type analysisTopicMCPHandler struct {
 	pending   []conclusionIssue
 	// draft 是最近一次被退回的提交，供局部修改沿用。
 	draft *submissionStore
+	// plan 是编排时核对过的输出计划，没有时由智能体自行安排板块。
+	plan *outputPlan
 }
 
 func newAnalysisTopicMCPHandler(s *Server, title, topicDesign string, units []topicUnitConclusion, runner func(context.Context, []topicUnitConclusion) error) *analysisTopicMCPHandler {
@@ -2211,6 +2213,9 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 		"measurementNotice": measurementNotice,
 		"defaultDesign":     isDefault,
 		"units":             units,
+	}
+	if outline := h.plan.topicOutline(h.units); outline != nil {
+		payload["outputPlan"] = outline
 	}
 	if h.data != nil {
 		datasets := h.materialEntries()

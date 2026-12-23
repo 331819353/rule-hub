@@ -271,7 +271,7 @@ func TestScriptAuthorHandler(t *testing.T) {
 // TestEveryMCPDomainReachable 各技能的 MCP 地址都能经内部地址到达对应的处理器；漏登记入口时返回 403 而不是要求令牌。
 func TestEveryMCPDomainReachable(t *testing.T) {
 	s := &Server{internalURL: "http://rulehub:8080"}
-	for _, domain := range []string{mcpRuleConfigDomain, mcpAnalysisDomain, mcpRulePolishDomain, mcpRuleReviewDomain, mcpScriptAuthorDomain, mcpComposeDomain} {
+	for _, domain := range []string{mcpRuleConfigDomain, mcpAnalysisDomain, mcpRulePolishDomain, mcpRuleReviewDomain, mcpOutputPlanDomain, mcpScriptAuthorDomain, mcpComposeDomain} {
 		r := httptest.NewRequest("POST", s.mcpEndpointURL(domain), strings.NewReader("{}"))
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)

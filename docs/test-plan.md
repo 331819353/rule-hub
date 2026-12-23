@@ -50,6 +50,7 @@
 | --- | --- | --- |
 | 规则润色技能 | 触发 `POST .../scenes/{code}/rule-optimization` | 由 DeerFlow `rule-polish` 技能经 `/internal/v1/mcp/rule-polish` 读取草稿与字段字典并提交；每张卡片带 `category`（计算、过滤、展示、样式渲染），样式渲染卡片带结构化 `renders` 且字段在字典中（`TestPolishRenderIssues`），结果不含算子链；发布明细表按渲染规则逐行套色、智能体结论表格逐行核对（`TestRenderDetailRows`、`TestCheckConclusionRenders`），渲染规则不要求算子链覆盖（`TestRenderedRulesNeedNoChain`）；缺少类别或漏覆盖草稿的提交被逐条退回（`TestRulePolishSkillOverMCP`）；同日同草稿二次请求命中 Redis 缓存（`X-RuleHub-Cache: HIT`） |
 | 规则独立复核技能 | 同一润色请求未命中缓存时自动执行 | `rule-review` 技能经 `/internal/v1/mcp/rule-review` 只读取规则文字与字段字典，请求不含润色者的断言（`TestSkillReviewer`）；缺少规则、字段不在字典或条件无法解析的提交被逐条退回（`TestRuleReviewSubmit`）；表述断言的修订交回 `rule-polish` |
+| 输出规划 | 填写设计思路后预览主题的结论或图形卡片，再发布 | `output-plan` 技能提交的计划逐项核对，漏掉图形要求、摘录不实或编号不存在都会退回（`TestOutputPlanSubmit`）；三类输出按计划执行（`TestOutputPlanExecution`）；并发预览只规划一次，失败时照常交付（`TestPreviewOutputPlan`）；发布后正式请求不调用规划 |
 | 单元、链路与 Release | 依次发布单元、编排并发布链路、发布主题与 R1；修改规则后只发布单元，再重新编排发布链路并发布 R2，最后切回 R1；另用同一 API Key 以 `serviceVersion` 分别调用 | 主题发布不开放接口；链路未跟上时主题沿用旧组合且 Release 返回 `422 RELEASE_BLOCKED`；R1 始终使用锁定的单元与链路，切换后默认调用随之改变；被锁定的单元版本不能下线 |
 | 对外接口拆分与分页 | 以同一 API Key 分别调用 `/conclusions`、`/data`、`/charts`，并测试异步执行后取回；用返回的 `executionId` 逐页读取 `/data/{executionId}` 直到末页；再取消「数据」后重新发布重试 | 结论为 SSE，数据与图形卡片为 JSON；各页行数相加等于 `total` 且无重复；向 `/conclusions` 传 `type: "data"` 返回 400，未开放的接口返回 `409 OUTPUT_TYPE_UNAVAILABLE` |
 | 单元版本的结论样式 | 发布含规则的单元后调用 `GET .../scenes/{code}/versions/{version}/conclusion`，再重新编排草稿后重试；另用数据授权不同的账号读取 | 始终返回发布时的结论且 `matched` 为真；授权不一致时返回 `exists:false` |

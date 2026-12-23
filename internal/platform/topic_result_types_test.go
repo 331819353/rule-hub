@@ -114,7 +114,7 @@ func TestResultCharts(t *testing.T) {
 		resultInput("整体", []string{"收入:decimal", "完成率:decimal"}, []any{json.Number("120"), json.Number("96")}),
 		resultInput("空", []string{"收入:decimal"}),
 	}}}}
-	charts, notes := resultCharts(units, nil, "")
+	charts, notes := resultCharts(units, nil, "", nil)
 	var got []string
 	for _, c := range charts {
 		line := []string{c.Dataset, c.Kind, c.Title, strings.Join(c.Categories, ",")}
@@ -139,7 +139,7 @@ func TestResultCharts(t *testing.T) {
 
 // TestTypedResultPreview 确认平台内预览的数据保留全部加工结果并标明完整行数；执行记录只有数据与图形卡片按新结构识别。
 func TestTypedResultPreview(t *testing.T) {
-	result := typedResult(resultData, "经营", topicMaterialUnits(), nil, "")
+	result := typedResult(resultData, "经营", topicMaterialUnits(), nil, "", nil)
 	datasets := result["datasets"].([]resultDataset)
 	if len(datasets) != 3 || datasets[2].Total != 60 || len(datasets[2].Rows) != 60 || datasets[2].Truncated || datasets[2].SectionCode != "order" || datasets[2].Columns[0].Name != "金额" {
 		t.Fatalf("%+v", datasets)
@@ -225,7 +225,7 @@ func TestChartNames(t *testing.T) {
 		t.Error(n)
 	}
 	in := resultInput("各店", []string{"STORENAME:string", "XQZ:decimal"}, []any{"甲", 1}, []any{"乙", 2})
-	charts, notes := resultCharts([]topicUnitConclusion{{material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}}, names, "")
+	charts, notes := resultCharts([]topicUnitConclusion{{material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}}, names, "", nil)
 	if charts[0].CategoryName != "门店名称" || len(notes) != 1 || !strings.Contains(notes[0], "XQZ") || in.Columns[0].Label != "" {
 		t.Fatalf("%+v %v", charts, notes)
 	}
@@ -247,7 +247,7 @@ func TestChartCard(t *testing.T) {
 	in := resultInput("<img src=x>", []string{"品牌:string", "实际万元:decimal", "同期万元:decimal", "同比:decimal", "完成率:decimal"},
 		[]any{"<script>甲</script>", 120, 100, 20, 96}, []any{"乙", 80, 100, -20, 70})
 	single := resultInput("合计", []string{"实际万元:decimal"}, []any{200})
-	charts, _ := resultCharts([]topicUnitConclusion{{Unit: "品牌", material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in, single}}}}, nil, "")
+	charts, _ := resultCharts([]topicUnitConclusion{{Unit: "品牌", material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in, single}}}}, nil, "", nil)
 	cards := withCards(charts)
 	if len(cards) != 2 || charts[0].HTML != "" {
 		t.Fatal("each chart carries its own card, and the stored chart does not")

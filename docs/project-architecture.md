@@ -13,7 +13,7 @@ Rule Hub 采用「**确定性 Go 系统能力底座 + Skills/MCP/Service 能力�
 本架构基于三项核心聚焦：
 
 1. **移除预编译 JS 加工脚本管线**：不再在规则发布阶段生成和试跑 JS 加工脚本，也不依赖 QuickJS 沙箱或分块 reducer。规则配置发布改为确定性校验与快照冻结；运行时数据筛选、分组聚合与采样由 Go 引擎通过 MCP 工具 `query_dataset` 确定性执行，消除大模型心算幻觉与脚本编译脆弱性。
-2. **对外输出收敛为「仅结论」**：分析主题对外仅管理与发布结论服务（`conclusions`），下线对外规则服务（`rules` / `rule-services`）和加工数据服务（`data` / `data-services`）。历史数据库 JSONB 中的旧输出配置保持静默兼容反序列化，供审计留存。
+2. **对外输出为结论、数据与图形卡片**：分析主题在同一个 Release 中开放 `/conclusions`、`/data`、`/charts` 三个接口，后两者直接取自规则加工结果，不调用模型。独立的规则服务（`rule-services`）与数据服务（`data-services`）已下线。历史数据库 JSONB 中的旧输出配置保持静默兼容反序列化，供审计留存。
 3. **移除工作区排错助手**：取消前端聊天侧栏/抽屉、页面诊断钩子及后端 `/api/v1/admin/.../assistant/*` 与原 pi 服务的 `page-help` 链路，收敛运行时复杂度。
 
 ## 系统全景与服务边界
@@ -22,7 +22,7 @@ Rule Hub 采用「**确定性 Go 系统能力底座 + Skills/MCP/Service 能力�
 flowchart TD
     subgraph Client["前端与外部调用方"]
         UI["React 管理台"]
-        Caller["外部业务方 / Python SDK / MCP Adapter (仅结论接口)"]
+        Caller["外部业务方 / Python SDK / MCP Adapter (结论 / 数据 / 图形卡片)"]
     end
 
     subgraph SystemBase["Go 系統能力底座 (cmd/rulehub + internal)"]
@@ -48,6 +48,8 @@ flowchart TD
         Skill6["skills/conclusion-revision/SKILL.md"]
         Svc7["独立重算 MCP (/internal/v1/mcp/chain-recompute)"]
         Skill7["skills/chain-recompute/SKILL.md"]
+        Svc8["输出规划 MCP (/internal/v1/mcp/output-plan)"]
+        Skill8["skills/output-plan/SKILL.md"]
     end
 
     subgraph AgentRuntime["DeerFlow 智能体服务 (agent)"]
@@ -95,6 +97,12 @@ Go 在每次调度 DeerFlow 智能体时签发短时 `Scoped Execution Token`，
 | --- | --- | --- | --- |
 | **规则配置（单元结论）** | `skills/rule-configuration/SKILL.md` | `POST /internal/v1/mcp/rule-config` | 使用结构化加工、规则验证和数字台账。发布口径核对与 Oracle 固定试算由管理接口单独完成 |
 | **分析主题（最终结论）** | `skills/analysis-topic/SKILL.md` | `POST /internal/v1/mcp/analysis-topic`<br>1. `get_topic_context`<br>2. `get_unit_conclusions`<br>3. `submit_topic_conclusion` | 返回主题设计思路与有序单元列表；并发以独立子任务调用 DeerFlow 智能体（`rule-configuration`）生成单元结论（带 `complete`/`partial`/`missing`/`failed` 状态），深度分析另提供各单元经规则加工后的数据集合（`query_dataset`、`compute` 只读查询），不提供加工前的原始明细；单元结论总量较大时先返回摘要，完整结论经 `get_unit_conclusion_detail` 按单元读取；接收提交结论（不做业务校验，无效引用忽略），组装主题最终结论 |
+
+### 主智能体规划与执行
+
+主题预览时，主智能体以 `output-plan` 技能读一次设计思路与可用的加工结果，产出一份输出计划：结论板块、点名的数据、图形要求，以及现有数据无法满足的内容。平台核对编号、指标、设计思路原文与板块约束，问题逐条退回修正，通过后保存到 `rulehub_output_plans`，发布时冻结在 Release 中（[output_plan.go](../internal/platform/output_plan.go)）。
+
+之后按计划分头执行：各单元的结论由平台并行派给子智能体撰写，主题综合按计划的板块完成；数据与图形卡片由平台直接生成。规划由模型完成，派发、核对与交付由程序控制，因此子任务失败只影响该项，正式请求不增加规划时间。没有计划时按设计思路文字与数据选择。
 
 ## 权威状态与版本依赖
 

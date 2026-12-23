@@ -724,7 +724,7 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 
 - **翻页**：`GET /api/v1/topics/{topicCode}/data/{executionId}?resultId=stock.1&page=2&pageSize=100`。首次请求把完整的加工结果保存 24 小时，翻页直接读取，不重新查数和加工，因此各页来自同一份数据，不会重复或遗漏。每页读取都会复核凭据、订阅与数据授权。重新 `POST` 会按最新数据再次加工并产生新的 `executionId`。
 - **行数**：`total` 为完整行数，不截取。单个明细集合最多 50000 行，超过时加工失败并返回错误，不交付部分数据。页码超过 `totalPages` 时 `rows` 为空。
-- **字段**：`rows` 以 `columns[].field` 为键，数值以字符串传输以保持精度。`resultId` 在同一 Release 内固定。`intermediate` 为真表示中间结果，后续步骤还会使用。
+- **字段**：`rows` 以 `columns[].field` 为键，数值以字符串传输以保持精度。`resultId` 在同一 Release 内固定。`intermediate` 为真表示中间结果，后续步骤还会使用。设计思路点名的数据集合排在前面。
 - **错误**：`page`、`pageSize` 超出范围返回 `400 INVALID_PARAMETERS`；`resultId` 不存在返回 `404 RESULT_NOT_FOUND`；执行编号不存在、已到期或不是数据结果返回 `404`。
 
 ### 图形卡片接口
@@ -734,6 +734,7 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 - **嵌入卡片**：`charts[].html` 是完整的 HTML 卡片，含标题、指标选择、图形、数据表与内联样式，不含脚本，也不引用外部资源。可写入页面元素的 `innerHTML`，或作为 `iframe` 的 `srcdoc`；全部展示或只取其中几张均可。卡片宽度跟随容器，可用 `--rh-surface`、`--rh-line`、`--rh-text`、`--rh-heading`、`--rh-muted`、`--rh-subtle`、`--rh-color-1` 至 `--rh-color-8` 调整配色。指标切换依赖 CSS `:has()`，需要 Chrome 105、Safari 15.4 或 Firefox 121 以上；下游若过滤 HTML，须保留 `style`、`input`、`svg` 与 `style` 属性，或改用 `iframe`。
 - **自行绘图**：`series[]` 为 `{field,name,group?,unit?,kind,axis,panel,selected,data}`，`data` 与 `categories` 一一对应。`kind` 为 `bar` 或 `line`，`axis` 为 `left` 或 `right`；`panel` 相同的指标共用绘图区，0 为主图；`selected` 表示默认显示。有 `groupName` 时为分组对比：同一指标在每个分组各有一项，`group` 是分组取值，每个指标占一个 `panel`。
 - **卡片类型**：`cardType` 为 `column` 柱状图、`bar` 条形图、`line` 折线图、`combo` 组合图、`pie` 饼图、`waterfall` 瀑布图或 `stat` 指标卡。默认按数据选择：三期以上的时间用折线图，数值与比率并存用组合图，占比合计为 100% 的少量类目用饼图，变动分解用瀑布图，单个对象用指标卡，其余为柱状图，类目较多或名称较长时为条形图。
+- **输出计划**：预览主题的结论或图形时，智能体按设计思路规划各卡片的类型与默认指标，「看各月走势」这类没有写出图形名称的要求也能对应；发布时随 Release 冻结，正式请求不调用模型，同一 Release 的选择不变。发布前没有预览过、规划失败或旧版 Release 按下条的文字识别选择。
 - **指定类型**：在分析单元或分析主题的设计思路中写明，如「各品牌的实际、同比、完成率用组合图」「费用类型用饼图」「不要使用饼图」。写明类目或指标的只作用于对应卡片，点名的指标默认显示；「所有卡片使用条形图」作用于全部。主题的要求优先于单元。数据不适合时按数据另选，并在卡片的 `note` 中说明；找不到对应数据时在 `notes` 中说明。
 - **外观**：柱与横条为胶囊形，折线为平滑曲线，饼图为圆角环形。曲线经过每个数据点，相邻两点之间不超出它们的取值，缺失值处断开。渐变依赖 CSS `color-mix()`，不支持的浏览器显示纯色。
 - **画法**：只绘制最终结果，规则只看数据结构，与业务领域无关。同一组对象的全部指标放在一张图中，最多 8 个，由阅读者勾选。单行结果列出各指标的数值，其余逐行绘制或只给出记录数。`notes` 说明本次没有数据的结果。

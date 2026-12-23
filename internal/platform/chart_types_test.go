@@ -12,7 +12,7 @@ import (
 
 // typedCharts 按给定的单元与主题设计思路生成一个单元的卡片。
 func typedCharts(design, topicDesign string, inputs ...conclusionDatasetInput) ([]resultChartSpec, []string) {
-	charts, notes := resultCharts([]topicUnitConclusion{{SectionCode: "s", Unit: "单元", design: design, material: &unitAnalysisJob{inputs: inputs}}}, nil, topicDesign)
+	charts, notes := resultCharts([]topicUnitConclusion{{SectionCode: "s", Unit: "单元", design: design, material: &unitAnalysisJob{inputs: inputs}}}, nil, topicDesign, nil)
 	// 测试数据多数没有登记单位，相应的提示由 TestResultCharts 核对。
 	return charts, slices.DeleteFunc(notes, func(note string) bool { return strings.Contains(note, "没有登记单位") })
 }

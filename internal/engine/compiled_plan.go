@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -168,6 +169,8 @@ type CompiledTopicPlan struct {
 	// Written 列出按单元设计思路由智能体撰写结论的章节，发布时随计划确认；数字仍只取自算子链结果。
 	// 旧版本没有这一项，继续按指标表交付。
 	Written []string `json:"written,omitempty"`
+	// Output 是发布时冻结的输出计划，列明结论板块、数据与图形要求，见 platform/output_plan.go；没有规划时为空。
+	Output json.RawMessage `json:"outputPlan,omitempty"`
 }
 
 // CallLimit 对运行模式执行显式白名单校验。可选模式另须通过各自的上线验收。

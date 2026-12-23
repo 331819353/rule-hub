@@ -140,6 +140,7 @@ OTHER_SKILLS = {
     # 规则润色没有查数工具：第二轮重读上下文
     "rule-polish": ("get_polish_context", "get_polish_context", "submit_polished_rules"),
     "rule-review": ("get_review_request", "get_review_request", "submit_review"),
+    "output-plan": ("get_output_request", "get_output_request", "submit_output_plan"),
     "operator-authoring": ("get_operator_request", "test_operator", "submit_operator"),
     "operator-composition": ("get_composition_request", "test_composition", "submit_composition"),
 }
@@ -174,6 +175,8 @@ async def other_skills() -> None:
             assert "写出完整内容后用 test_composition 测试" in system, system
         elif skill == "rule-review":
             assert "只依据规则文字与字段字典" in system, system
+        elif skill == "output-plan":
+            assert "只做规划，不撰写结论" in system, system
         elif skill == "rule-polish":
             assert "计算规则、过滤规则、展示规则、样式渲染规则四类卡片" in system and "不设计算子链" in system, system
         else:

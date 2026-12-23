@@ -38,6 +38,7 @@ description: Synthesize a topic-level final business conclusion, arranged by the
    - 没有返回 `datasets` 时只依据单元结论，不要尝试查询。
 
 4. **结合单元结论与设计意图，确定要展示的结构层级（写正文之前完成）**
+   - `get_topic_context` 返回 `outputPlan` 时，板块已按设计思路规划并核对：直接以 `outputPlan.sections` 为一级结构与顺序，不再另行安排；只确定二级与三级内容。
    - 先通读各单元结论与 `status`，弄清每个单元实际给出了哪些事实、数据完整程度如何、哪些发现跨单元相互印证或矛盾。
    - 结合 `topicDesign` 的分析意图与上述实际情况，确定主题结论的展示结构层级：
      - **一级**：有哪些板块、先后顺序如何（存在 `expectedSections` 时以其为骨架并保持顺序）；

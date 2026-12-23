@@ -121,7 +121,8 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		}
 		return out, err
 	}
-	out.locked = raw
+	// 计划由设计思路与单元版本推出，不另外要求确认，因此不计入摘要。
+	out.locked = s.freezeOutputPlan(rq, o.Code, raw)
 	out.Digest = jsonFingerprint([]any{rq.tenant.ID, o.Code, out.TopicVersion, out.Units, out.Assets, jsonDigest(raw)})
 	out.Changed = true
 	if service := managedService(rq.tenant, o.Code); service != nil && service.CurrentVersion != nil {

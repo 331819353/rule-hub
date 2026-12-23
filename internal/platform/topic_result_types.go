@@ -148,13 +148,15 @@ type resultChartSpec struct {
 }
 
 // typedResult 生成平台内预览的数据或图形卡片，数据只带预览上限内的行。
-func typedResult(kind, title string, units []topicUnitConclusion, names chartNames, design string) body {
+func typedResult(kind, title string, units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) body {
 	out := body{"type": kind, "title": title}
 	if kind == resultData {
-		out["datasets"] = resultDatasets(units, resultRowsPerDataset, resultRowsTotal)
+		datasets := resultDatasets(units, resultRowsPerDataset, resultRowsTotal)
+		plan.orderData(datasets)
+		out["datasets"] = datasets
 		return out
 	}
-	charts, notes := resultCharts(units, names, design)
+	charts, notes := resultCharts(units, names, design, plan)
 	out["charts"] = withCards(charts)
 	if len(notes) > 0 {
 		out["notes"] = notes
@@ -218,8 +220,8 @@ var (
 )
 
 // resultCharts 为各单元的最终结果生成图形卡片。中间结果会与最终结果重复，不绘制。每个有数据的结果至少有一张图；
-// 卡片类型按数据选择，单元与主题（design）的设计思路可以指定。notes 说明没有数据的结果、没有中文名称的字段与未能满足的要求。
-func resultCharts(units []topicUnitConclusion, names chartNames, design string) ([]resultChartSpec, []string) {
+// 卡片类型按数据选择，单元与主题（design）的设计思路可以指定；plan 为空时直接从文字中识别。notes 说明没有数据的结果、没有中文名称的字段与未能满足的要求。
+func resultCharts(units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) ([]resultChartSpec, []string) {
 	charts := []resultChartSpec{}
 	var notes, missing []string
 	for _, unit := range units {
@@ -261,7 +263,7 @@ func resultCharts(units []topicUnitConclusion, names chartNames, design string) 
 	for _, unit := range units {
 		designs[unit.SectionCode] = unit.design
 	}
-	notes = append(notes, chooseCardTypes(charts, designs, design)...)
+	notes = append(notes, chooseCardTypes(charts, designs, design, plan)...)
 	if blank := missingUnits(charts); len(blank) > 0 {
 		notes = append(notes, "指标 "+strings.Join(blank, "、")+" 没有登记单位，也无法由数据推算，可在数据集中补充单位")
 	}
@@ -307,7 +309,7 @@ func (s *Server) withUnitCharts(rq *request, config json.RawMessage, result body
 		}
 	}
 	out := maps.Clone(result)
-	charts, notes := resultCharts(units, s.chartNames(rq, tables, units), "")
+	charts, notes := resultCharts(units, s.chartNames(rq, tables, units), "", nil)
 	out["charts"] = withCards(charts)
 	if len(notes) > 0 {
 		out["chartNotes"] = notes
