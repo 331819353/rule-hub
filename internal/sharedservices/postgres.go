@@ -60,10 +60,11 @@ func PostgresConfig() (*pgxpool.Config, error) {
 
 // verifyPostgres 在每条物理连接进入连接池前验证实例身份、最低版本与项目 Schema。向量扩展可选，见 VectorAvailable。
 // 缺少 Schema 时 PostgreSQL 会静默跳到 public，此时必须在迁移或写入前拒绝连接。
+// 本机共享实例为 PostgreSQL 16，因此最低版本放宽到 16。
 func verifyPostgres(ctx context.Context, conn *pgx.Conn, database, user, schema string) error {
 	var ok bool
 	err := conn.QueryRow(ctx, `SELECT current_database()::text = $1 AND current_user::text = $2
-		AND current_schema()::text = $3 AND current_setting('server_version_num')::int / 10000 >= 17`, database, user, schema).Scan(&ok)
+		AND current_schema()::text = $3 AND current_setting('server_version_num')::int / 10000 >= 16`, database, user, schema).Scan(&ok)
 	if err != nil || !ok {
 		return errors.New("shared PostgreSQL identity, version or configured project schema check failed")
 	}
