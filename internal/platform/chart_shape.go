@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"slices"
 	"strings"
@@ -538,6 +539,56 @@ func unitFrom(known []knownUnit, in conclusionDatasetInput, c engine.Column) str
 		unit = k.unit
 	}
 	return unit
+}
+
+// shareTotalUnits 在不同单元之间补出单位：同名指标的合计完全相等，说明是同一数值的不同拆分，单位相同。
+// 只比较读取完整、至少两行且合计不为零的数据；比率与平均值不能相加，不参与。已知单位不一致时不处理。
+func shareTotalUnits(units [][]conclusionDatasetInput) {
+	type total struct{ name, sum string }
+	type place struct {
+		column *engine.Column
+		key    total
+	}
+	known, blank := map[total]map[string]bool{}, []place{}
+	for _, inputs := range units {
+		for _, in := range inputs {
+			if in.Partial || in.total > len(in.Rows) || len(in.Rows) < 2 {
+				continue
+			}
+			for i := range in.Columns {
+				c := &in.Columns[i]
+				name := cmp.Or(c.Label, c.Field)
+				if identifier(*c) || epoch(*c) || !measureColumn(in, *c) || chartRatio(name) || c.Unit == "%" || measureGroup(name, c.Unit) == averageGroup {
+					continue
+				}
+				sum := new(big.Rat)
+				for _, row := range in.Rows {
+					if v, ok := parseMCPRat(row[c.Field]); ok {
+						sum.Add(sum, v)
+					}
+				}
+				if sum.Sign() == 0 {
+					continue
+				}
+				key := total{name, sum.RatString()}
+				if c.Unit == "" {
+					blank = append(blank, place{c, key})
+					continue
+				}
+				if known[key] == nil {
+					known[key] = map[string]bool{}
+				}
+				known[key][c.Unit] = true
+			}
+		}
+	}
+	for _, p := range blank {
+		if len(known[p.key]) == 1 {
+			for unit := range known[p.key] {
+				p.column.Unit = unit
+			}
+		}
+	}
 }
 
 // namedInputs 返回一个单元用于绘图的最终结果：字段译为中文并补出单位。中间结果只用来提供单位。

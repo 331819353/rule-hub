@@ -56,12 +56,14 @@ const (
 
 // conclusionReviewer 复核一份结论。data 提供数据与数字台账，recheck 核对数字、单位与趋势并返回仍须修改的说明。
 type conclusionReviewer struct {
-	s       *Server
-	meta    mcpSessionMeta
-	title   string
-	data    *ruleConfigMCPHandler
-	owners  map[string]string
-	notes   []string
+	s      *Server
+	meta   mcpSessionMeta
+	title  string
+	data   *ruleConfigMCPHandler
+	owners map[string]string
+	notes  []string
+	// stated 是材料之外作者写明的文字，如各单元的规则与设计思路。
+	stated  []string
 	recheck func(*topicConclusionReport) string
 }
 
@@ -334,7 +336,11 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	if len(report.ProcessedDatasets) > 0 {
 		inputs = summaryInputs(report.ProcessedDatasets)
 	}
-	stated := v.data.job.statedText()
+	stated := append(v.data.job.statedText(), v.stated...)
+	// 主题或单元名称由作者填写，其中写明的期间（如「本月经营分析」）可以沿用。
+	if slices.ContainsFunc(periodWords, func(w periodWord) bool { return w.claim.MatchString(v.title) }) {
+		stated = append(stated, v.title)
+	}
 	pending = append(slices.Clone(pending), interpretationIssues(report, inputs, stated...)...)
 	recheck := func(next *topicConclusionReport) string {
 		feedback := v.recheck(next)

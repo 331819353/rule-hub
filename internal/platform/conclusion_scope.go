@@ -334,7 +334,7 @@ func relativeProblem(inputs []conclusionDatasetInput, line string, change []stri
 	return problem
 }
 
-// interpretationIssues 在数字溯源之外检查推断是否有依据。stated 是规则与设计思路的原文，其中写明的因素可以沿用。只处理命中的段落，交由既有局部修订流程复查。
+// interpretationIssues 在数字溯源之外检查推断是否有依据。stated 是规则、设计思路与参数的原文，其中写明的因素与期间可以沿用。只处理命中的段落，交由既有局部修订流程复查。
 func interpretationIssues(report *topicConclusionReport, inputs []conclusionDatasetInput, stated ...string) []conclusionIssue {
 	var out []conclusionIssue
 	parts := conclusionTexts(report)
@@ -346,6 +346,9 @@ func interpretationIssues(report *topicConclusionReport, inputs []conclusionData
 		var problems []string
 		if issue := prices[part[0]]; issue != "" {
 			problems = append(problems, issue)
+		}
+		if problem := periodProblem(part[1], inputs, stated); problem != "" {
+			problems = append(problems, problem)
 		}
 		for _, line := range clauseBreak.Split(part[1], -1) {
 			if qualifiedStatement.MatchString(line) {

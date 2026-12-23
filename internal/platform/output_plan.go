@@ -113,7 +113,7 @@ func newOutputCatalog(design string, units []topicUnitConclusion, names chartNam
 		}
 		out.units = append(out.units, topicUnitConclusion{SectionCode: unit.SectionCode, Unit: unit.Unit, design: unit.design})
 	}
-	for _, ds := range resultDatasets(units, 0, 0) {
+	for _, ds := range resultDatasets(units, names, 0, 0) {
 		if !ds.Intermediate {
 			out.results = append(out.results, ds)
 		}
@@ -784,16 +784,36 @@ func withOutputPlan(ctx context.Context, plan *outputPlan) context.Context {
 }
 
 // outputPlanNotice 说明计划在主题综合中的用法。
-const outputPlanNotice = "outputPlan 是已按设计思路核对过的板块安排：依次撰写这些板块，focus 是要回答的问题，units 是依据的单元；basis 可直接用作 designBasis。数据没有支撑的板块如实注明暂缺，unmet 列出已知无法满足的要求。" +
+const outputPlanNotice = "outputPlan 是已按设计思路核对过的板块安排：依次撰写这些板块，focus 是要回答的问题，units 是依据的单元；basis 可直接用作 designBasis。要求说明或分析的板块用 paragraphs 或 bullets 写出判断与关键数值，不能只给表格。数据没有支撑的板块如实注明暂缺，unmet 列出已知无法满足的要求。" +
 	"设计思路对图形的要求已由平台另行生成图形卡片：结论中不要画图，不要用色块、符号或逐行文字模拟图形，也不要注明图形类型；点名要列出的明细仍可用表格板块给出。"
 
-// topicOutline 把计划中的板块换成主题上下文的单元编号；没有板块安排时返回 nil。
-func (p *outputPlan) topicOutline(units []topicUnitConclusion) body {
+// fillBasis 为没有填写 designBasis 的板块补上计划中同名板块的依据，使设计思路没有限定板块时也能核对形式。
+func (p *outputPlan) fillBasis(sections []topicConclusionBlock) {
+	if p == nil {
+		return
+	}
+	for i := range sections {
+		key := designKey(sections[i].Heading)
+		if key == "" || strings.TrimSpace(sections[i].DesignBasis) != "" {
+			continue
+		}
+		if at := slices.IndexFunc(p.Sections, func(s plannedSection) bool { return designKey(s.Heading) == key }); at >= 0 {
+			sections[i].DesignBasis = p.Sections[at].Basis
+		}
+	}
+}
+
+// topicOutline 把计划中的板块与点名的明细（见 topic_listings.go）换成主题上下文的单元编号；没有板块安排时返回 nil。
+func (p *outputPlan) topicOutline(design string, units []topicUnitConclusion) body {
 	if p == nil || len(p.Sections) == 0 {
 		return nil
 	}
+	planned := slices.Clone(p.Sections)
+	for _, item := range p.listings(design) {
+		planned = append(planned, item.plannedSection)
+	}
 	sections := []body{}
-	for _, section := range p.Sections {
+	for _, section := range planned {
 		ids := []string{}
 		for i, unit := range units {
 			if slices.Contains(section.Units, unit.SectionCode) {

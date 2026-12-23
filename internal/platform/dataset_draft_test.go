@@ -150,6 +150,11 @@ func TestDatasetCommentUnits(t *testing.T) {
 			t.Fatalf("%q: got %q want %q", comment, got, want)
 		}
 	}
+	for _, tc := range [][3]string{{"sales", "decimal", "元"}, {"net_revenue", "decimal", "元"}, {"sales", "integer", ""}, {"units", "decimal", ""}} {
+		if got := draftFieldUnit(engine.Field{Alias: tc[0], ColumnName: tc[0], Type: tc[1]}, "报表", ""); got != tc[2] {
+			t.Fatalf("%v: got %q", tc, got)
+		}
+	}
 }
 
 // TestDatasetTrialInputs 校验接口入参列表与运行时采用相同规则，禁止以返回列充当入参。

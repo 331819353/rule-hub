@@ -120,6 +120,30 @@ func (names chartNames) translate(field string) (chartName, bool) {
 	return chartName{Name: name}, ok
 }
 
+// label 返回一列在数据表中的名称：英文字段名逐段译为中文，保留名称中的单位与说明；翻译不出的部分沿用原文。
+func (names chartNames) label(c engine.Column) string {
+	raw := cmp.Or(strings.TrimSpace(c.Label), c.Field)
+	if !hasHan(raw) {
+		if n, ok := names.translate(c.Field); ok {
+			return n.Name
+		}
+	}
+	translated := false
+	text := latinRun.ReplaceAllStringFunc(raw, func(run string) string {
+		field := strings.Trim(run, "_")
+		n, ok := names.translate(field)
+		if !ok || n.Name == field {
+			return run
+		}
+		translated = true
+		return strings.Replace(run, field, n.Name, 1)
+	})
+	if !translated {
+		return raw
+	}
+	return underscoreHan.ReplaceAllString(text, "$1$2")
+}
+
 // of 返回一列在图表中的名称与单位。名称里夹带的英文字段名逐段翻译；翻译不出的保留原文并返回假。
 func (names chartNames) of(c engine.Column) (chartName, bool) {
 	raw := cmp.Or(strings.TrimSpace(c.Label), c.Field)

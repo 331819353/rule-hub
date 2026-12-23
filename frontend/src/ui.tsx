@@ -1,6 +1,7 @@
 import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, CircleHelp, Inbox, Info, SearchX, ShieldAlert, type LucideIcon, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
+import { issueLocation } from './configLabels'
 import { useIndicator, useReveal } from './Motion'
 export { DateInput } from './DateInput'
 
@@ -348,7 +349,7 @@ export function Guidance({ children, tone = 'info', className = '' }: {
 
 export function IssueList({ issues }: { issues?: Issue[] }) {
   if (!issues?.length) return null
-  return <ul className="issues">{issues.map((issue, index) => <li key={index}>{issue.message}{issue.field && <code>{issue.field}</code>}</li>)}</ul>
+  return <ul className="issues">{issues.map((issue, index) => <li key={index}>{issue.message}{issueLocation(issue.field) && <small>{issueLocation(issue.field)}</small>}</li>)}</ul>
 }
 
 /** 通过不同图标和原有业务说明区分权限、筛选与空列表。按钮只由业务页传入。 */

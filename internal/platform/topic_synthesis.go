@@ -282,6 +282,7 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 	}
 	// 复核可能删去句子，因此在最后核对单元是否都已写到。
 	if report != nil {
+		report.restoreListings(ctx, handler.plan, topicDesign, units)
 		report.restoreOmittedUnits(ctx, topicDesign, units)
 	}
 	return report, nil

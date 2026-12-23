@@ -21,7 +21,7 @@ type ManagedDocument = { document: TopicDocument; sharePath: string }
 const legacyFieldPattern = /(?:^|\.)(?:evidence|datasets|failedDatasets|partialDatasets|sourceRowCount|serviceVersion|topicVersion|topicCode|queriedAt|requestId|complete|outputType|skills|unitConclusion|unitConclusionStatus|topicConclusionStatus)$/i
 
 const defaultSSEFields: Field[] = [
-  { path: 'data.event = message', type: 'SSE / object', description: '唯一的事件类型：逐 token 推送结论 HTML 增量 answer，按到达顺序拼接即得完整结论；连接关闭即结束，运行时错误也以 message 推送提示。' },
+  { path: 'data.event = message', type: 'SSE / object', description: '唯一的事件类型，answer 为结论 HTML。综合多个单元的结论核对通过后才一次推送全文，等待期间只有心跳，其余情况边撰写边推送；不要假定事件的条数与大小。按到达顺序拼接即得完整结论；连接关闭即结束，运行时错误也以 message 推送提示。' },
 ]
 
 const sseResponseExample = [
@@ -225,7 +225,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
           {(operation.notes.length > 0 || operation.parameterEndpoint || sse) && <div className="topic-api-operation-notes">
             <div>
               {operation.notes.map(note => <p className="muted" key={note}>{note}</p>)}
-              {sse && <p className="muted">流式响应头为 <code>Content-Type: text/event-stream; charset=utf-8</code>，生成期间发送心跳注释 <code>: keep-alive</code>，只推送 <code>message</code> 事件（单行 <code>data:</code> JSON），撰写期间逐 token 推送 HTML 增量 <code>answer</code>，按序拼接即可，连接关闭即结束；校验失败（400/401/403/404/409/429）仍在建流前返回 JSON 错误。</p>}
+              {sse && <p className="muted">流式响应头为 <code>Content-Type: text/event-stream; charset=utf-8</code>，生成期间发送心跳注释 <code>: keep-alive</code>，只推送 <code>message</code> 事件（单行 <code>data:</code> JSON），<code>answer</code> 为结论 HTML，可能一条即为全文，也可能分多条到达，按序拼接即可，连接关闭即结束；校验失败（400/401/403/404/409/429）仍在建流前返回 JSON 错误。</p>}
             </div>
             {operation.parameterEndpoint && <p className="topic-api-path">读取参数定义 <code>GET {operation.parameterEndpoint}</code></p>}
           </div>}
@@ -255,7 +255,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               <ResponseFields fields={fields} label={operation.title + (sse ? ' SSE 返回事件与结论字段' : '返回字段')} />
               {sse && <>
                 <h3>SSE 响应示例</h3>
-                <p className="muted">按序推送 HTML 片段，不附带证据明细或内部元信息。</p>
+                <p className="muted">以下为分多条到达的情形，一次推送时只有一条。不附带证据明细或内部元信息。</p>
                 <pre className="topic-api-code-block">{sseResponseExample}</pre>
               </>}
               {(operation.output === 'data' || operation.output === 'charts') && <>

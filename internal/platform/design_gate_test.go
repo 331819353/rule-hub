@@ -97,3 +97,42 @@ func TestDesignGateOnSubmission(t *testing.T) {
 		}
 	}
 }
+
+// TestNarrativeSections 确认要求说明或分析的板块只给表格时被退回，写成文字后通过；点名明细、表格或只声明标题时不受影响，
+// 次数用完后照常交付。
+func TestNarrativeSections(t *testing.T) {
+	for basis, want := range map[string]bool{
+		"先说明门店销售表现": true, "再分析品类构成": true, "總結各區域差異": true, "说明3个表现较差的门店": true,
+		"列出品类销售明细": false, "用表格说明各门店销售额": false, "用一张表分析费用": false, "按销售额排名并说明": false, "比较各渠道": false, "": false,
+	} {
+		if got := needsNarrative(basis); got != want {
+			t.Errorf("%q: got %v", basis, got)
+		}
+	}
+	const design = "先说明门店销售表现，再列出品类销售明细。"
+	report := func(layout, basis string) *topicConclusionReport {
+		return &topicConclusionReport{Title: "结论", Sections: []topicConclusionBlock{
+			{Heading: "门店", DesignBasis: basis, Layout: layout, Items: []string{"金桥店最高"}, Columns: []string{"门店"}, Rows: [][]string{{"金桥店"}}},
+			{Heading: "明细", DesignBasis: "列出品类销售明细", Layout: "table", Columns: []string{"品类"}, Rows: [][]string{{"空调"}}}}}
+	}
+	if got := applyDesignRule(report("table", "先说明门店销售表现"), design, 0, false); !strings.Contains(got, "「门店」只有表格") || strings.Contains(got, "「明细」只有") {
+		t.Fatal(got)
+	}
+	if got := applyDesignRule(report("paragraphs", "先说明门店销售表现"), design, 0, false); got != "" {
+		t.Fatal(got)
+	}
+	if got := applyDesignRule(report("table", "先说明门店销售表现"), design, designGateMaxRejects, false); got != "" {
+		t.Fatal("delivery must not be blocked forever:", got)
+	}
+	if got := applyDesignRule(&topicConclusionReport{Title: "结论", Sections: []topicConclusionBlock{{Heading: "渠道分析", Layout: "table", Columns: []string{"渠道"}, Rows: [][]string{{"线上"}}}}}, "## 展示标题\n- 渠道分析", 0, false); got != "" {
+		t.Fatal("a declared title does not ask for prose:", got)
+	}
+	// 设计思路没有限定板块时，依据取自输出计划中的同名板块。
+	plan := &outputPlan{Sections: []plannedSection{{Heading: "门店", Basis: "说明门店销售表现"}}}
+	open := report("table", "")
+	plan.fillBasis(open.Sections)
+	if got := applyDesignRule(open, "说明门店销售表现", 0, false); !strings.Contains(got, "「门店」只有表格") {
+		t.Fatal(got)
+	}
+	(*outputPlan)(nil).fillBasis(open.Sections)
+}

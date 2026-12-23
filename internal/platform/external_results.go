@@ -496,8 +496,13 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 	output serviceOutput, page resultPage, units []topicUnitConclusion, proofs []resultDatasetProof, design string, plan *outputPlan, recheck func() error) (body, error) {
 	out := body{"serviceVersion": v.Version, "topicVersion": topicVersion, "title": title}
 	stored := body{"type": outputResultTypes[output], "title": title}
+	tables := make([]string, len(proofs))
+	for i, proof := range proofs {
+		tables[i] = proof.tableID
+	}
+	names := s.chartNames(workRQ, tables, units)
 	if output == outputData {
-		all, err := completeDatasets(units)
+		all, err := completeDatasets(units, names)
 		if err != nil {
 			return out, err
 		}
@@ -508,11 +513,7 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 		}
 		stored["datasets"], workRQ.resultRows = resultHeaders(all), all
 	} else {
-		tables := make([]string, len(proofs))
-		for i, proof := range proofs {
-			tables[i] = proof.tableID
-		}
-		charts, notes := resultCharts(units, s.chartNames(workRQ, tables, units), design, plan)
+		charts, notes := resultCharts(units, names, design, plan)
 		out["charts"], stored["charts"] = withCards(charts), charts
 		if len(notes) > 0 {
 			out["notes"], stored["notes"] = notes, notes

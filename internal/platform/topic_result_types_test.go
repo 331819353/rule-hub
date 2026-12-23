@@ -42,7 +42,7 @@ func TestReleasedOutputs(t *testing.T) {
 // TestResultPages 确认每页行数、末页与越界页正确，各集合独立分页，指定编号只返回该集合，编号或范围无效时拒绝；
 // 完整结果被截断时不交付。
 func TestResultPages(t *testing.T) {
-	all, err := completeDatasets(topicMaterialUnits())
+	all, err := completeDatasets(topicMaterialUnits(), nil)
 	if err != nil || len(all) != 3 || all[2].ResultID != "order.1" || all[2].Total != 60 {
 		t.Fatalf("%+v %v", all, err)
 	}
@@ -74,7 +74,7 @@ func TestResultPages(t *testing.T) {
 	}
 	units := topicMaterialUnits()
 	units[1].material.inputs[0].total = 61
-	if _, err := completeDatasets(units); err == nil {
+	if _, err := completeDatasets(units, nil); err == nil {
 		t.Fatal("an incomplete dataset must not be delivered as complete")
 	}
 }
@@ -228,6 +228,54 @@ func TestChartNames(t *testing.T) {
 	charts, notes := resultCharts([]topicUnitConclusion{{material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}}, names, "", nil)
 	if charts[0].CategoryName != "门店名称" || len(notes) != 1 || !strings.Contains(notes[0], "XQZ") || in.Columns[0].Label != "" {
 		t.Fatalf("%+v %v", charts, notes)
+	}
+}
+
+// TestDataColumnNames 确认数据表头译为中文并保留单位说明，译名重复时附上原字段名，字段编号与原数据不变。
+func TestDataColumnNames(t *testing.T) {
+	in := resultInput("各店", []string{"category:string", "storeName:string", "STORE_NAME:string", "XQZ:decimal", "销售额(万元):decimal", "目标_SALESTARGET:decimal"}, []any{"空调", "甲", "乙", 1, 2, 3})
+	names := chartNames{"salestarget": {Name: "月销售目标", Unit: "万元"}}
+	got := resultDatasets([]topicUnitConclusion{{material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}}, names, 10, 10)[0]
+	var columns []string
+	for _, c := range got.Columns {
+		columns = append(columns, c.Field+"="+c.Name)
+	}
+	if want := "category=品类,storeName=门店名称,STORE_NAME=门店名称（STORE_NAME）,XQZ=XQZ,销售额(万元)=销售额(万元),目标_SALESTARGET=目标月销售目标"; strings.Join(columns, ",") != want {
+		t.Fatal(columns)
+	}
+	if got.Rows[0]["category"] != "空调" || in.Columns[0].Label != "" {
+		t.Fatal(got.Rows, in.Columns)
+	}
+}
+
+// TestSharedTotalUnits 确认不同单元的同名指标合计完全相等时沿用已知单位；合计不同、数据不完整或单位有冲突时不推断。
+func TestSharedTotalUnits(t *testing.T) {
+	unit := func(measure string, a, b any) conclusionDatasetInput {
+		in := resultInput("结果", []string{"对象:string", "销售额合计:decimal"}, []any{"甲", a}, []any{"乙", b})
+		in.Columns[1].Unit = measure
+		return in
+	}
+	run := func(inputs ...conclusionDatasetInput) string {
+		units := make([]topicUnitConclusion, len(inputs))
+		for i, in := range inputs {
+			units[i] = topicUnitConclusion{SectionCode: string(rune('a' + i)), material: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}
+		}
+		charts, _ := resultCharts(units, nil, "", nil)
+		return charts[0].Series[0].Unit
+	}
+	known, partial := unit("元", json.Number("30.5"), 70), unit("", 60, json.Number("40.5"))
+	if got := run(partial, known); got != "元" {
+		t.Fatal(got)
+	}
+	if got := run(unit("", 60, 41), known); got != "" {
+		t.Fatal("different totals:", got)
+	}
+	if got := run(partial, known, unit("万元", json.Number("50.5"), 50)); got != "" {
+		t.Fatal("conflicting units:", got)
+	}
+	partial.Partial = true
+	if got := run(partial, known); got != "" {
+		t.Fatal("partial data:", got)
 	}
 }
 

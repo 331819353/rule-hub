@@ -287,11 +287,11 @@ func (s *Server) topicConclusionAPIOperation(t *tenantState, cfg serviceConfig, 
 		Notes: []string{
 			"鉴权采用两步换票机制：先调用 POST /api/v1/auth/token 提交长期有效的账号密码（username / password，永不过期，直至手动撤销）换取短期 accessToken（默认有效期 3600 秒），再在请求头中携带 Authorization: Bearer <accessToken> 调用结论接口。",
 			"响应采用 Server-Sent Events（Content-Type: text/event-stream; charset=utf-8），默认仅输出最终分析结论，不返回证据明细、单元中间元数据或系统包装字段。",
-			"流启动前的鉴权（401）、权限（403）、限流（429）、资源不存在（404）、参数校验（400）及配置异常（409）仍返回标准 JSON 错误响应；进入流式阶段后，等待生成期间会定期发送 `: keep-alive` 注释心跳防止代理超时。",
+			"流启动前的鉴权（401）、权限（403）、限流（429）、资源不存在（404）、参数校验（400）及配置异常（409）仍返回标准 JSON 错误响应；进入流式阶段后，等待生成期间会定期发送 `: keep-alive` 注释心跳防止代理超时。综合多个单元的结论须先核对数字与表述，正文可能在数十秒后一次到达，请将读取超时设得足够长。",
 			"请求体提交 params 对象，可选 sectionCode（及对应 datasetId）聚焦单个章节结论；支持 Prefer: respond-async 异步排队，完成后通过 GET /executions/{executionId} 获取仅含 title 与 sections 的 JSON 结论（或带 Accept: text/event-stream 以相同 SSE 事件流读取）。",
 		},
 		Fields: []topicAPIField{
-			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，结论撰写期间逐 token 推送 HTML 增量，按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
+			{"data.event = message", "object", "唯一的事件类型：{\"event\":\"message\",\"answer\":\"<p>本周东区…\"}，综合多个单元的结论核对通过后才一次推送全文，等待期间只有心跳，其余情况边撰写边推送；不要假定事件的条数与大小。按到达顺序拼接 answer 即得完整结论 HTML（h3 标题、section/h4 板块、p 段落、ul/li 要点、table 表格），连接正常关闭即表示结束；运行时错误同样以 message 推送错误提示"},
 		},
 	}
 	for _, entry := range topic.Sections {

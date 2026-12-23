@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,6 +64,21 @@ func TestSaveTopicSection(t *testing.T) {
 	}
 	if got := h.acceptedReport(); len(got.Sections) != 2 || got.Sections[1].Items[0] != "库存周转天数最长 61.8 天" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// TestSaveNarrativeSection 确认保存时就指出只有表格的说明板块，改为文字后不再提示。
+func TestSaveNarrativeSection(t *testing.T) {
+	h := recoveryHandler("先说明销售表现，再分析库存。")
+	save := func(args body) body {
+		out, _ := callTopicTool(t, h, "save_topic_section", args).StructuredContent.(body)
+		return out
+	}
+	if out := save(body{"heading": "销售", "designBasis": "先说明销售表现", "layout": "table", "columns": []string{"区域", "净额"}, "rows": [][]string{{"华东", "1,250.50"}}}); out["saved"] != true || !strings.Contains(fmt.Sprint(out["problems"]), "只有表格") {
+		t.Fatal(out)
+	}
+	if out := save(body{"section": 1, "heading": "销售", "designBasis": "先说明销售表现", "layout": "paragraphs", "items": []string{"华东销售净额 1,250.50 元"}}); out["saved"] != true || out["problems"] != nil {
+		t.Fatal(out)
 	}
 }
 

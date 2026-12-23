@@ -2,6 +2,7 @@ import { CircleAlert, CircleCheck, Copy, ClipboardList, LoaderCircle, PencilLine
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { APIError, admin, arrayValue, collect, formatTime, getTables, objectValue, permitted, recordPath, resources, textValue, withBase, type ChainState, type Issue, type JsonObject, type Resource, type ResourceType, type Version } from './api'
 import { OverviewFields, ServiceFields, published, type PublishedResource } from './ConfigFields'
+import { configFieldLabels } from './configLabels'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { ChainBadges, OperatorChains } from './OperatorChains'
 import { topicDraftSearchConfig } from './topicPreviewSearch'
@@ -946,32 +947,6 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       </>}
     </dialog>
   </FormValidityContext.Provider>
-}
-
-const configFieldLabels: Record<string, string> = {
-  name: '名称',
-  description: '业务说明',
-  tags: '标签',
-  analysisMarkdown: '设计思路',
-  designMarkdown: '主题设计思路',
-  designAttachments: '设计附件',
-  datasets: '数据集与筛选范围',
-  dataScope: '数据范围',
-  unifiedParameterBindings: '统一参数绑定',
-  parameterBindings: '局部参数定义',
-  parameterConstraints: '参数约束',
-  derivedFields: '派生字段',
-  logicRules: '结构化条件',
-  displayColumns: '展示列设置',
-  agentLogicRules: '逻辑规则草稿',
-  agentStyleRules: '样式规则草稿',
-  ruleOptimization: '规则润色结果',
-  sections: '编排单元章节',
-  outputs: '对外输出配置',
-  automaticSearch: '自动生成的查询条件',
-  compiledTopicPlan: '发布时生成的主题执行方案',
-  datasetInputsResolved: '已解析的数据集输入',
-  searchParameters: '查询参数',
 }
 
 function DependencySummary({ dependencies, knownNames }: { dependencies: JsonObject[] | JsonObject; knownNames?: Map<string, string> }) {

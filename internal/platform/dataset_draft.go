@@ -89,6 +89,9 @@ func draftFieldUnit(f engine.Field, tableName, comment string) string {
 				return "床日"
 			}
 			return "元"
+		// 带小数的 sales、revenue 是金额；整数可能是销量，不作推测。
+		case f.Type == "decimal" && (strings.HasSuffix(name, "sales") || strings.HasSuffix(name, "revenue")):
+			return "元"
 		}
 	}
 	return ""

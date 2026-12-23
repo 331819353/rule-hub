@@ -151,7 +151,7 @@ type resultChartSpec struct {
 func typedResult(kind, title string, units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) body {
 	out := body{"type": kind, "title": title}
 	if kind == resultData {
-		datasets := resultDatasets(units, resultRowsPerDataset, resultRowsTotal)
+		datasets := resultDatasets(units, names, resultRowsPerDataset, resultRowsTotal)
 		plan.orderData(datasets)
 		out["datasets"] = datasets
 		return out
@@ -164,8 +164,9 @@ func typedResult(kind, title string, units []topicUnitConclusion, names chartNam
 	return out
 }
 
-// resultDatasets 列出各单元加工后的全部数据集合，行数受单个与合计上限约束。
-func resultDatasets(units []topicUnitConclusion, perDataset, remaining int) []resultDataset {
+// resultDatasets 列出各单元加工后的全部数据集合，行数受单个与合计上限约束。列名使用 names 中的中文名称，
+// 字段编号不变；译名重复时附上原字段名。
+func resultDatasets(units []topicUnitConclusion, names chartNames, perDataset, remaining int) []resultDataset {
 	out := []resultDataset{}
 	for _, unit := range units {
 		if unit.material == nil {
@@ -173,8 +174,14 @@ func resultDatasets(units []topicUnitConclusion, perDataset, remaining int) []re
 		}
 		for i, in := range unit.material.inputs {
 			ds := resultDataset{ResultID: fmt.Sprintf("%s.%d", unit.SectionCode, i+1), Intermediate: in.intermediate, SectionCode: unit.SectionCode, SectionTitle: unit.Unit, Name: in.Name, Total: max(in.total, len(in.Rows)), Rows: []body{}, Columns: []resultColumn{}}
+			used := map[string]bool{}
 			for _, c := range in.Columns {
-				ds.Columns = append(ds.Columns, resultColumn{Field: c.Field, Name: cmp.Or(c.Label, c.Field), Type: c.Type})
+				name := names.label(c)
+				if used[name] {
+					name += "（" + c.Field + "）"
+				}
+				used[name] = true
+				ds.Columns = append(ds.Columns, resultColumn{Field: c.Field, Name: name, Type: c.Type})
 			}
 			for _, row := range in.Rows[:min(len(in.Rows), perDataset, remaining)] {
 				item := body{}
@@ -192,8 +199,8 @@ func resultDatasets(units []topicUnitConclusion, perDataset, remaining int) []re
 }
 
 // completeDatasets 列出各单元加工后的完整数据集合供对外分页；任何一个不完整都报错，不把部分行当作全部交付。
-func completeDatasets(units []topicUnitConclusion) ([]resultDataset, error) {
-	out := resultDatasets(units, math.MaxInt, math.MaxInt)
+func completeDatasets(units []topicUnitConclusion, names chartNames) ([]resultDataset, error) {
+	out := resultDatasets(units, names, math.MaxInt, math.MaxInt)
 	for _, ds := range out {
 		if ds.Truncated {
 			return nil, blockedPlan("「" + ds.SectionTitle + " · " + ds.Name + "」的数据不完整，无法分页交付")
@@ -224,12 +231,16 @@ var (
 func resultCharts(units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) ([]resultChartSpec, []string) {
 	charts := []resultChartSpec{}
 	var notes, missing []string
-	for _, unit := range units {
-		if unit.material == nil {
-			continue
+	named, unnamedOf := make([][]conclusionDatasetInput, len(units)), make([][]string, len(units))
+	for i, unit := range units {
+		if unit.material != nil {
+			named[i], unnamedOf[i] = namedInputs(unit.material.inputs, names)
 		}
-		inputs, unnamed := namedInputs(unit.material.inputs, names)
-		for _, in := range inputs {
+	}
+	shareTotalUnits(named)
+	for i, unit := range units {
+		unnamed := unnamedOf[i]
+		for _, in := range named[i] {
 			made := datasetCharts(in)
 			if len(made) == 0 {
 				notes = append(notes, "「"+strings.TrimPrefix(unit.Unit+" · "+in.Name, " · ")+"」本次没有数据，未生成图形卡片")

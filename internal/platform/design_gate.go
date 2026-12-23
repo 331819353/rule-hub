@@ -25,6 +25,27 @@ var (
 	formatWords = regexp.MustCompile(`[一二两兩三四五\d]\s*(?:段|句|张|張|个表|個表)|表格|列表|先[^。；;\n]{1,60}(?:再|然后|然後|最后|最後)`)
 )
 
+var (
+	// narrativeWords 是要求用文字回答的用语。「比较」「对比」常以表格呈现，不在此列。
+	narrativeWords = regexp.MustCompile(`说明|分析|解读|总结|概括|概述|评价|点评|归因|阐述`)
+	// tabularWords 表示同一要求允许或点名使用表格。
+	tabularWords = regexp.MustCompile(`表格|列表|一览|清单|明细|列出|罗列|逐行|逐条|每行|排名|排行|对象行|[一二两三四五\d用以张个]表(?:[^现达示明]|$)`)
+)
+
+// needsNarrative 判断一段设计思路是否要求文字说明：写明「说明」「分析」等，且没有点名表格或明细。繁体同样识别。
+func needsNarrative(basis string) bool {
+	text := simplify(designKey(basis))
+	return narrativeWords.MatchString(text) && !tabularWords.MatchString(text)
+}
+
+// narrativeProblem 核对板块形式：设计思路要求说明或分析而只提交了表格时返回问题，否则为空。
+func narrativeProblem(section topicConclusionBlock, index int) string {
+	if section.Layout != "table" || !needsNarrative(section.DesignBasis) {
+		return ""
+	}
+	return sectionName(section.Heading, index) + "只有表格，而设计思路要求「" + strings.TrimSpace(section.DesignBasis) + "」：请将 layout 改为 paragraphs 或 bullets，用文字写出判断、差异与关键数值，不要只罗列数据"
+}
+
 // sectionHeadingGuide 是提交工具对板块标题的说明，单元与主题共用。
 const sectionHeadingGuide = "板块标题，概括这个板块的业务内容，可含安全行内 HTML。设计思路没有给出标题、只要求按对象逐行或逐条输出时留空，正文照常展示；「对象行」「列表」「明细行」等说明版式的词不是标题。"
 
@@ -105,7 +126,7 @@ func (r designRule) instruction() string {
 	case r.Count > 0:
 		return fmt.Sprintf("作者限定输出 %d 个板块，须恰好输出 %d 个，不得增减。", r.Count, r.Count)
 	case r.Cited:
-		return "作者写明了要输出的内容或格式：只输出设计思路要求的内容，一项要求对应一个板块，篇幅与版式照写明的来；不得另外增加明细、补充说明、风险、建议等板块。" + basis + "要求这个板块的设计思路原文片段（逐字摘录，各板块不能引用同一处）。"
+		return "作者写明了要输出的内容或格式：只输出设计思路要求的内容，一项要求对应一个板块，篇幅与版式照写明的来；要求说明或分析的板块须用文字写出判断，不能只给表格；不得另外增加明细、补充说明、风险、建议等板块。" + basis + "要求这个板块的设计思路原文片段（逐字摘录，各板块不能引用同一处）。"
 	}
 	return ""
 }
@@ -204,6 +225,12 @@ func applyDesignRule(report *topicConclusionReport, design string, rejections in
 		for _, section := range report.Sections {
 			if isLayoutHeading(section.Heading) {
 				problems = append(problems, "「"+stripConclusionInlineHTML(section.Heading)+"」只说明版式，不是板块标题：请将 heading 留空，或改为概括业务内容的标题")
+			}
+		}
+		// 声明的标题（如「渠道分析」）只是名称，不说明形式；其余 designBasis 是要求原文，据此核对有没有文字。
+		for i, section := range report.Sections {
+			if problem := narrativeProblem(section, i); problem != "" {
+				problems = append(problems, problem)
 			}
 		}
 	}

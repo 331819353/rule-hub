@@ -31,7 +31,8 @@ const (
 
 // topicDataNotice 说明数据集合的来源与边界，随主题上下文交给智能体。
 const topicDataNotice = "datasets 是各单元经规则加工后的数据集合（unit 为所属单元），可用 query_dataset 按编号查询、compute 换算；口径已由单元规则确定，不要改变口径。" +
-	"结论中的每个数字都须取自单元结论、datasets、对它们的查询或 compute 结果，提交时逐个核对；已经是比率的指标不要求和或平均。不同单元口径不同的指标不要直接相加。"
+	"结论中的每个数字都须取自单元结论、datasets、对它们的查询或 compute 结果，提交时逐个核对；已经是比率的指标不要求和或平均。不同单元口径不同的指标不要直接相加。" +
+	"数据、scope 与规则都没有写明期间时，不要写「本月」「今年」等期间用语，标题中的「月报」不能作为依据。"
 
 // replayedMaterial 把重放得到的结果集整理为主题综合的材料，保留全部行；血缘只用于核验，不随材料提供。
 func replayedMaterial(title, design string, effective engine.RuleOptimization, processed []*processedDataset, params []unitParameter) *unitAnalysisJob {
@@ -39,7 +40,8 @@ func replayedMaterial(title, design string, effective engine.RuleOptimization, p
 	job.replayed = processed
 	_, finals := replayedOutputs(processed)
 	for i, p := range processed {
-		in := conclusionDatasetInput{Unit: title, Name: cmp.Or(p.Name, "加工结果"), Dataset: p.Dataset, Columns: p.Columns, Partial: p.Partial, Rows: p.Rows, intermediate: !slices.Contains(finals, i)}
+		in := conclusionDatasetInput{Unit: title, Name: cmp.Or(p.Name, "加工结果"), Dataset: p.Dataset, Columns: p.Columns, Partial: p.Partial, Rows: p.Rows, intermediate: !slices.Contains(finals, i),
+			selection: p.selection, scope: p.scope}
 		job.inputs = append(job.inputs, in)
 	}
 	return job
@@ -177,6 +179,7 @@ func (h *analysisTopicMCPHandler) topicBadgeIssue(report *topicConclusionReport)
 // checkNumbers 核对主题结论中的数字。有数字找不到出处时退回修改，次数用完或已是最后一次提交时标记为未通过；
 // 返回的 feedback 非空表示退回。
 func (h *analysisTopicMCPHandler) checkNumbers(report *topicConclusionReport, final bool) (feedback string) {
+	h.formatMoney(report)
 	check := h.data.checkNumbersAndOwners(report, numberCheckEnforce)
 	wording := moneyUnitFeedback(report, h.amountTexts())
 	// 问题能逐处定位时先接受草稿，与比较用语一起交给修正智能体，只改有问题的文字；问题较多时仍由原智能体重写。
@@ -221,10 +224,11 @@ func (h *analysisTopicMCPHandler) review(ctx context.Context, meta mcpSessionMet
 	h.mu.Lock()
 	pending := h.pending
 	h.mu.Unlock()
-	reviewer := &conclusionReviewer{s: h.server, meta: meta, title: h.title, data: h.data, owners: h.owners, notes: notes, recheck: func(next *topicConclusionReport) string {
+	reviewer := &conclusionReviewer{s: h.server, meta: meta, title: h.title, data: h.data, owners: h.owners, notes: notes, stated: h.amountTexts(), recheck: func(next *topicConclusionReport) string {
 		if problem := h.topicBadgeIssue(next); problem != "" {
 			return problem
 		}
+		h.formatMoney(next)
 		next.NumberCheck = h.data.checkNumbersAndOwners(next, numberCheckEnforce)
 		feedback := ""
 		if next.NumberCheck.Status == numberCheckUnmatched || len(next.NumberCheck.Unclear) > 0 {

@@ -2055,6 +2055,9 @@ type analysisTopicMCPHandler struct {
 	// owners 记录 data 中每个数据集所属的单元（d1 → u1）。
 	owners           map[string]string
 	numberRejections int
+	// money 是可识别为金额的数值，首次核对时建立，见 money_format.go。
+	moneyOnce sync.Once
+	money     *moneyFigures
 	// designRejections 是因章节与设计思路不符而退回的次数。
 	designRejections int
 	// coverageRejections 是因漏写单元或内容超出上限而退回的次数，见 topic_coverage.go。
@@ -2214,7 +2217,7 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 		"defaultDesign":     isDefault,
 		"units":             units,
 	}
-	if outline := h.plan.topicOutline(h.units); outline != nil {
+	if outline := h.plan.topicOutline(h.topicDesign, h.units); outline != nil {
 		payload["outputPlan"] = outline
 	}
 	if h.data != nil {
@@ -2345,6 +2348,7 @@ func (h *analysisTopicMCPHandler) submitFullTopic(rawArgs json.RawMessage) mcpTo
 	}
 	_ = json.Unmarshal(rawArgs, &extra)
 	h.mu.Lock()
+	h.plan.fillBasis(report.Sections)
 	feedback := applyDesignRule(report, h.topicDesign, h.designRejections, extra.Final)
 	if feedback != "" {
 		h.designRejections++

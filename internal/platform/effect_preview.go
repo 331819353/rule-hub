@@ -650,11 +650,11 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		if err = s.recheckTopicEffectAccess(rq, code, input, topic, resolvedUnits, samples); err != nil {
 			return nil, 0, err
 		}
-		var names chartNames
+		names := previewNames()
 		// 数据预览只取已保存的计划，不为排列顺序等待规划。
 		var planNames func() chartNames
 		if input.Type == resultChart {
-			names, planNames = previewNames(), previewNames
+			planNames = previewNames
 		}
 		design := s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic)
 		plan := s.previewOutputPlan(processingCtx, rq, topic, design, unitOutcomes, meta, planNames)()

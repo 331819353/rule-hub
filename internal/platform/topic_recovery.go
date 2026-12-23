@@ -127,10 +127,21 @@ func (h *analysisTopicMCPHandler) saveTopicSection(rawArgs json.RawMessage) mcpT
 	}
 	h.draft.save(raw)
 	out := body{"saved": true, "section": at.Section, "total": len(sections)}
+	var problems []string
+	// 形式问题在保存时就指出，不必等到提交整份结论再退回。
+	h.plan.fillBasis(report.Sections)
+	if len(designRuleOf(h.topicDesign).Titles) == 0 {
+		if problem := narrativeProblem(report.Sections[0], at.Section-1); problem != "" {
+			problems = append(problems, problem+"。请修改后重新保存本板块")
+		}
+	}
 	if h.data != nil {
 		if check := h.data.checkNumbersAndOwners(report, numberCheckEnforce); check.Status == numberCheckUnmatched || len(check.Unclear) > 0 {
-			out["problems"] = strings.ReplaceAll(check.gateFeedback(), "结论暂不交付", "请修改后重新保存本板块")
+			problems = append(problems, strings.ReplaceAll(check.gateFeedback(), "结论暂不交付", "请修改后重新保存本板块"))
 		}
+	}
+	if len(problems) > 0 {
+		out["problems"] = strings.Join(problems, "\n")
 	}
 	return mcpToolOK(out)
 }
