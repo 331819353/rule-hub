@@ -217,7 +217,12 @@ func (report *topicConclusionReport) restoreOmittedUnits(ctx context.Context, de
 			}
 		}
 	}
-	slog.WarnContext(ctx, "topic conclusion left out units", "appended", len(report.AppendedUnits), "omitted", len(report.OmittedUnits), "units", len(units))
+	// 设计思路限定了内容时，不写无关单元是预期结果，只留记录；由平台补上单元结论才说明综合有遗漏。
+	level := slog.LevelWarn
+	if limited {
+		level = slog.LevelInfo
+	}
+	slog.Log(ctx, level, "topic conclusion left out units", "limited", limited, "appended", len(report.AppendedUnits), "omitted", len(report.OmittedUnits), "units", len(units))
 }
 
 // coverageNotices 是预览页对漏写单元的说明。

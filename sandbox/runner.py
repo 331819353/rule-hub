@@ -159,12 +159,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """不记录请求内容：脚本与数据都可能含业务信息。"""
 
     def answer(self, status: int, value: dict) -> None:
+        """写回 JSON 响应。调用方提前断开（健康检查读到状态行就关闭、平台取消请求）是正常情况，不记错误堆栈。"""
         raw = json.dumps(value, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def do_GET(self) -> None:
         if self.path == "/modules":

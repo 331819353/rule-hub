@@ -445,9 +445,9 @@ func compileMCPExprWith(expr string, resolve func(string) (string, bool), aggreg
 	}
 	p.skipSpace()
 	if p.pos < len(p.src) {
-		// SQL-style 「{字段} is null」 is a common slip: name the function form.
-		if rest := strings.ToLower(string(p.src[p.pos:])); strings.HasPrefix(rest, "is ") {
-			return nil, nil, fmt.Errorf("unexpected %q at position %d: write is_null({字段}) or is_not_null({字段}) instead of \"is null\"", string(p.src[p.pos]), p.pos+1)
+		// 「{字段} is null」「{字段} is_not_null」是常见的后置写法，报错时给出函数写法。
+		if rest := strings.ToLower(string(p.src[p.pos:])); strings.HasPrefix(rest, "is ") || strings.HasPrefix(rest, "is_") {
+			return nil, nil, fmt.Errorf("unexpected %q at position %d: write is_null({字段}) or is_not_null({字段}), with the field inside the parentheses, not after the field", string(p.src[p.pos]), p.pos+1)
 		}
 		return nil, nil, fmt.Errorf("unexpected %q at position %d", string(p.src[p.pos]), p.pos+1)
 	}

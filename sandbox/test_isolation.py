@@ -48,6 +48,16 @@ class Contract(unittest.TestCase):
             self.assertEqual((error["type"], error["line"]), (kind, line), script)
 
 
+    def test_probe_leaving_early(self):
+        """像健康检查那样读到状态行就断开，执行器照常服务。"""
+        for _ in range(50):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect("/run/rulehub-script/script.sock")
+                client.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+                self.assertIn(b" 200 ", client.recv(64))
+        self.assertTrue(call(HEAD + "return rows", [{"a": 1}])["ok"])
+
+
 class Template(unittest.TestCase):
     GOOD = 'def run(rows, params):\n    \"\"\"说明\"\"\"\n    from decimal import Decimal\n    def half(v):\n        return Decimal(v) / 2\n    return [{**r, "b": half(r["a"])} for r in rows]'
 

@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,7 +96,21 @@ func resolveDatasetColumn(columns []engine.Column, rows []body, name string) (st
 	return "", false
 }
 
+// executeMCPDatasetQuery 查询一份数据。字段写错时在错误后列出该数据集的可用字段，模型据此一次改对，不必逐个猜测。
 func executeMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (body, error) {
+	out, err := runMCPDatasetQuery(ds, args)
+	// 聚合结果的 orderBy 只能用别名，错误中已单独列出，不再附原始字段。
+	if err != nil && unknownFieldError.MatchString(err.Error()) && !strings.Contains(err.Error(), "in aggregate result") {
+		return nil, fmt.Errorf("%w; fields available in %s: %s", err, ds.ID, columnFieldList(ds.Columns, 40))
+	}
+	return out, err
+}
+
+// unknownFieldError 识别查询中各处「字段不存在」的错误：select、groupBy、orderBy、metric 与 filters。
+var unknownFieldError = regexp.MustCompile(`unknown (\w+ )?field`)
+
+// runMCPDatasetQuery 执行查询本身，错误只说明哪一处不成立。
+func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (body, error) {
 	if len(args.GroupBy) > mcpMaxGroupByFields {
 		return nil, fmt.Errorf("groupBy supports at most %d fields", mcpMaxGroupByFields)
 	}
@@ -142,6 +158,10 @@ func executeMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs)
 	if len(args.Select) > 0 {
 		selectedCols = make([]string, 0, len(args.Select))
 		for _, name := range args.Select {
+			// _row 是每行结果自带的行号，模型常照着结果把它写进 select；它总会返回，不必报错。
+			if strings.TrimSpace(name) == "_row" {
+				continue
+			}
 			col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, name)
 			if !ok {
 				return nil, fmt.Errorf("unknown select field %q", name)
@@ -354,7 +374,7 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, a
 				if col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, target); ok && usedAliases[col] {
 					target = col
 				} else {
-					return nil, fmt.Errorf("unknown orderBy field %q in aggregate result", o.Field)
+					return nil, fmt.Errorf("unknown orderBy field %q in aggregate result; available: %s", o.Field, strings.Join(slices.Sorted(maps.Keys(usedAliases)), ", "))
 				}
 			}
 			dir := strings.ToLower(strings.TrimSpace(o.Direction))
