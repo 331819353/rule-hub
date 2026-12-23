@@ -72,6 +72,7 @@ docker run --rm --network none -w /app --entrypoint python rule-hub-agent -m age
 - 仅暴露两个内部 HTTP 端点：`GET /healthz`（返回 `{"status":"ok"}`）与 `POST /internal/v1/agent/run`（要求 `Authorization: Bearer <RULEHUB_AGENT_TOKEN>`）。
 - 结构化技能 `dataset-draft` 的请求体为 `{skill, input}`，直接返回 JSON。MCP 技能 `rule-configuration`、`analysis-topic`、`recompute`、`arbitration` 的请求体为 `{skill, mcpUrl, executionToken, task}`，按 `Accept` 返回 JSON、`application/x-ndjson` 实时活动流或 `text/event-stream` 结论流。
 - MCP 技能按 `skill` 读取 `skills/<skill>/SKILL.md`，以 `Authorization: Bearer <executionToken>` 访问 Go 的 MCP 端点（`initialize`、`tools/list`、按需 `tools/call`）。同一轮的多个工具调用按顺序逐个执行，`submit_*` 校验通过即交付。
+- 备用模型（可选）：在 `agent/config.yaml` 的 `models` 中另加一项，并把名称填入默认模型的 `fallbacks`，重新构建 `agent` 后生效。默认模型重试后仍不可用时自动切换，只影响当次运行；默认不配置。
 - `deerflow_agent_run` 结构化日志记录 `skill`、终态（`completed`、`turn_limit`、`stalled`、`timeout`、`validation_limit`、`context_overflow` 等）、轮次、工具调用、提交与退回次数、token 用量、耗时，以及上下文预算省略的工具结果数 `prunedResults` 与超长重发次数 `overflowRetries`，可按请求 ID 关联 Go 侧日志。 `tokens` 另含 `cached`（命中网关前缀缓存的输入）与 `reasoning`（输出中的隐藏思考），`writtenChars` 按工具累计参数字数。`output` 很大而 `writtenChars` 很小时，时间花在思考上。终态 `cancelled` 表示平台已不需要结果，不是超时。
 
 ## 环境与单机容器拓扑

@@ -3,7 +3,9 @@
 流程沿用已移除的 pi 服务（agent-runner）：
 1. 用 Go 端签发的执行令牌连接 Rule Hub MCP，列出本次作用域内的工具；
 2. 用 DeerFlow 的 create_deerflow_agent 组装智能体：工具即这些 MCP 工具，中间件链为
-   DeerFlow 的 DanglingToolCall 加上本模块的 RuleHubRunMiddleware（工具错误由后者统一转成错误结果，
+   DeerFlow 的 DanglingToolCall（补齐悬空调用）、LLMErrorHandling（重试、熔断、备用模型）、
+   ModelLengthFinishReason 与 SafetyFinishReason（去掉截断、中断或被安全策略截停的残缺工具调用），
+   加上本模块的 RuleHubRunMiddleware（工具错误由后者统一转成错误结果，
    不使用 ToolErrorHandling，以免它向系统提示追加英文的工具结果约定，保持提示与 pi 一致）；
 3. 中间件负责：轮次计数与上限、提交门禁（与查数混发、同轮多次提交、提交次数上限）、
    最后一次提交标记 platformFinalSubmission、只写说明文字时的催促、临近上限的收尾提示、
@@ -24,11 +26,16 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import openai
+from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware, _extract_retry_after_ms
+from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_TERMINATION_MARKER, ModelLengthFinishReasonMiddleware
+from deerflow.agents.middlewares.model_length_termination_detectors import StreamTruncatedToolCallDetector
+from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_TERMINATION_MARKER, SafetyFinishReasonMiddleware
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import hook_config
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
@@ -68,8 +75,6 @@ MAX_RESULT_BYTES = 128 * 1024
 MAX_OVERFLOW_RETRIES = 2
 OVERFLOW_SHRINK_RATIO = 0.6
 ACTIVITY_BYTES = 1800
-# 模型连接中断后重发同一次请求前的等待秒数，项数即每次模型调用的重试上限。网络切换常使所有连接同时断开并持续数秒，因此逐次拉长。
-MODEL_RECONNECT_DELAYS = (1.0, 3.0, 6.0)
 CONTEXT_WINDOW = 131_072
 MAX_OUTPUT_TOKENS = 32_768
 KEEP_RECENT_RESULTS = 3
@@ -383,25 +388,35 @@ def _is_context_overflow(exc: Exception) -> bool:
     return any(k in text for k in ("context length", "context_length", "maximum context", "too many tokens", "prompt is too long", "context window"))
 
 
-def _is_connection_drop(exc: Exception) -> bool:
-    """模型连接未建立或在传输途中断开。超时不算：再等一次可能耗尽本次运行的时间，由平台决定是否重跑。"""
-    if isinstance(exc, (httpx.TimeoutException, openai.APITimeoutError)):
-        return False
-    return isinstance(exc, (httpx.TransportError, openai.APIConnectionError, ConnectionError))
-
-
 def _is_model_timeout(exc: Exception) -> bool:
     """模型请求超时：连接层读取超时，或持续没有输出（见 _call_model）。"""
     return isinstance(exc, (httpx.TimeoutException, openai.APITimeoutError, TimeoutError))
 
 
-def _is_provider_rejection(exc: Exception) -> bool:
-    """不可重试的网关拒绝：鉴权、权限、参数错误等 4xx（429 与超长除外）。"""
-    status = getattr(exc, "status_code", None)
-    if isinstance(status, int):
-        return 400 <= status < 500 and status not in (408, 409, 429)
-    name = type(exc).__name__.lower()
-    return "authentication" in name or "permission" in name
+class ModelGiveUp(Exception):
+    """本次模型请求不应再重试：时限不允许，或上下文已无法再缩减。DeerFlow 把未知类型的错误视为不可重试。"""
+
+
+def _is_provider_rejection(error: dict[str, Any]) -> bool:
+    """按 DeerFlow 的错误分类判断网关是否明确拒绝：鉴权、额度、参数错误等，重跑也不会成功。"""
+    status = error.get("error_status_code")
+    return error.get("error_reason") in ("auth", "quota") or (
+        error.get("error_reason") == "generic" and isinstance(status, int) and 400 <= status < 500)
+
+
+@lru_cache(maxsize=1)
+def _model_guard():
+    """DeerFlow 的模型错误处理：分类、退避重试、熔断与备用模型，参数取自 config.yaml。
+
+    熔断按连续失败计数，因此整个进程共用一个实例；备用模型的切换状态保存在各次运行的 context 中，互不影响。
+    """
+    from deerflow.config import get_app_config
+    from deerflow.models.fallbacks import resolve_model_fallbacks
+
+    config = get_app_config()
+    name = config.models[0].name
+    return LLMErrorHandlingMiddleware(app_config=config, primary_model_name=name,
+                                      fallback_models=resolve_model_fallbacks(name, app_config=config))
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +456,9 @@ class RunState:
         self.budget_tokens = 10**9
         self.pruned = 0
         self.overflow_retries = 0
-        self.reconnects = 0  # 模型连接中断后重发请求的次数
+        self.reconnects = 0  # 模型请求失败后重发的次数
+        self.attempts = 0  # 当前轮已向模型发出的请求数
+        self.timeouts = 0  # 当前轮模型超时的次数
         self.streamed = False
         self.started = time.monotonic()
         # 编排预览在后台执行，偶尔变慢仍能得出结论，因此按进展而不是轮次停止；其他技能沿用原有轮次上限。
@@ -588,6 +605,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             return {"jump_to": "end"}
         steer = self._patient_steer() if run.patient else None
         run.turns += 1
+        run.attempts = run.timeouts = 0
         if run.patient:
             pass
         elif run.req.skill == "recompute" and run.turns == limit - WRAP_UP_TURNS:
@@ -644,12 +662,18 @@ class RuleHubRunMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["model", "end"])
     async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
-        """模型只写了说明文字（或输出被截断）时催促它调用工具，而不是让运行就此结束。"""
+        """模型只写了说明文字（或输出不完整）时催促它调用工具，而不是让运行就此结束。
+
+        输出达到上限、传输中断或被安全策略截停时，DeerFlow 的两个收尾中间件已先去掉参数可能残缺的工具调用并留下标记。
+        """
         run = self.run
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
         if not isinstance(last, AIMessage):
             return None
+        extra = last.additional_kwargs or {}
+        if extra.get("deerflow_error_fallback"):
+            return self._model_failed(extra)
         usage_meta = last.usage_metadata or {}
         run.tokens["input"] += usage_meta.get("input_tokens", 0)
         run.tokens["output"] += usage_meta.get("output_tokens", 0)
@@ -658,79 +682,102 @@ class RuleHubRunMiddleware(AgentMiddleware):
         for call in last.tool_calls or []:
             size = len(json.dumps(call.get("args") or {}, ensure_ascii=False))
             run.written[call["name"]] = run.written.get(call["name"], 0) + size
-        truncated = (last.response_metadata or {}).get("finish_reason") == "length"
-        if last.tool_calls and not truncated:
+        if last.tool_calls:
             run.text_only_turns = 0
             return None
         if run.completed is not None:
             return {"jump_to": "end"}
-        usage = (last.usage_metadata or {}).get("output_tokens", 0)
-        run.log(f"第 {run.turns} 轮未产生工具调用（结束原因 {(last.response_metadata or {}).get('finish_reason', 'stop')}，输出 {usage} tokens）"
-                f"{'：已达单轮输出上限，参数被截断' if truncated else ''}。", "executing" if run.stage == "completed" else run.stage)
+        cause, hint = "", ""
+        if SAFETY_TERMINATION_MARKER in extra:
+            cause, hint = "被模型服务的安全策略截停", "上一轮被模型服务的安全策略截停，请只使用业务用语与已取得的数据，换一种写法。"
+        elif (cut := extra.get(MODEL_LENGTH_TERMINATION_MARKER)) and cut.get("detector") == StreamTruncatedToolCallDetector.name:
+            cause, hint = "传输中断，工具参数不完整", "上一轮的回复在传输中中断，工具没有执行，请重新完整调用。"
+        elif cut:
+            cause, hint = "已达单轮输出上限", "上一轮超出输出长度，请精简内容并保持工具参数完整。"
+        if cause:
+            # 已流出的半截结论不会被提交，通知调用方作废。
+            run.reset_stream()
+        run.log(f"第 {run.turns} 轮未产生可执行的工具调用（{cause or '只有说明文字'}，输出 {usage_meta.get('output_tokens', 0)} tokens）。",
+                "executing" if run.stage == "completed" else run.stage)
         next_tool = run.submit_tool if run.context_loaded else run.context_tool
-        hint = "上一轮超出输出长度，请精简内容并保持工具参数完整。" if truncated else ""
         run.text_only_turns += 1
         text = (f"{hint}不要只输出说明文字，请立即调用 {next_tool} 推进或提交可校验的结论。" if run.text_only_turns >= 2
                 else f"{hint}请继续当前任务并调用 {next_tool}，结果以工具提交为准。")
-        # 截断的工具调用不能执行：去掉它们，换成催促消息后重新请求模型。
-        update: list[Any] = []
-        if last.tool_calls or last.invalid_tool_calls:
-            update.append(last.model_copy(update={"tool_calls": [], "invalid_tool_calls": []}))
+        # 无法解析的工具调用同样不会执行，去掉后换成催促消息重新请求模型。
+        update: list[Any] = [last.model_copy(update={"invalid_tool_calls": []})] if last.invalid_tool_calls else []
         return {"messages": update + [HumanMessage(text)], "jump_to": "model"}
 
-    async def awrap_model_call(self, request, handler):
-        """按上下文预算裁剪较早的工具结果；网关报告超长时收紧预算重发，最多两次。
+    def _model_failed(self, error: dict[str, Any]) -> dict[str, Any]:
+        """DeerFlow 重试后仍失败时返回一条带错误标记的回复，这里据此记下失败原因并结束运行。"""
+        run = self.run
+        if error.get("error_type") != ModelGiveUp.__name__:  # 主动放弃时已记下原因
+            run.failure = "provider_rejected" if _is_provider_rejection(error) else "model_stopped"
+        log.warning("model call failed requestId=%s skill=%s turn=%d attempts=%d reason=%s status=%s error=%s detail=%s",
+                    run.req.request_id, run.req.skill, run.turns, run.attempts, error.get("error_reason"),
+                    error.get("error_status_code"), error.get("error_type"), str(error.get("error_detail"))[:300])
+        return {"jump_to": "end"}
 
-        连接中断时只重发这一次请求：已完成的查数、加工与对话都在 messages 中，不必整次重跑。
+    def _give_up(self, reason: str, exc: Exception) -> ModelGiveUp:
+        """记下失败原因，返回让 DeerFlow 停止重试的异常。"""
+        self.run.failure = reason
+        return ModelGiveUp(f"{type(exc).__name__}: {str(exc)[:200]}")
+
+    async def awrap_model_call(self, request, handler):
+        """发出一次模型请求：按上下文预算裁剪较早的工具结果，网关报告超长时收紧预算重发，最多两次。
+
+        本方法位于 DeerFlow 错误处理的内层。连接中断、限流与服务异常交由外层重试，每次重试重新进入这里，
+        已完成的查数、加工与对话都在 messages 中，不会重复执行。上下文超长必须在这里处理：
+        外层会从最早的消息删起，可能丢掉必须保留的任务上下文。
         """
         run = self.run
+        if run.attempts:
+            run.reconnects += 1
+            run.log(f"第 {run.turns} 轮重新向模型发送请求（第 {run.attempts} 次重发）。", "retrying")
+        run.attempts += 1
         pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
         kept = {run.submit_tool}
         messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
         if pruned > run.pruned:
             run.log(f"对话内容接近模型上下文上限，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
             run.pruned = pruned
-        dropped = timeouts = 0
         while True:
             try:
                 return await self._call_model(handler, request.override(messages=messages))
             except Exception as exc:
-                # 编排预览与结论复核会重发：卡住的只是这一轮，已完成的查数与加工不必作废。
-                if run.silence and _is_model_timeout(exc) and timeouts < MAX_TIMEOUT_RESENDS and not run.short_of_time():
-                    timeouts += 1
-                    run.reconnects += 1
-                    log.warning("model call timed out, resending requestId=%s skill=%s turn=%d retry=%d error=%s",
-                                run.req.request_id, run.req.skill, run.turns, timeouts, type(exc).__name__)
-                    run.reset_stream()
-                    run.log(f"第 {run.turns} 轮模型长时间没有回复，重新发送（第 {timeouts} 次）。", "retrying")
-                    continue
-                if _is_connection_drop(exc) and dropped < len(MODEL_RECONNECT_DELAYS):
-                    delay = MODEL_RECONNECT_DELAYS[dropped]
-                    dropped += 1
-                    run.reconnects += 1
-                    log.warning("model connection dropped, resending requestId=%s skill=%s turn=%d retry=%d error=%s",
-                                run.req.request_id, run.req.skill, run.turns, dropped, type(exc).__name__)
-                    # 中断前已流出的半截内容作废，由重发的完整回复取代。
-                    run.reset_stream()
-                    run.log(f"第 {run.turns} 轮与模型的连接中断，{delay:g} 秒后重新发送（第 {dropped} 次）。", "retrying")
-                    await asyncio.sleep(delay)
-                    continue
+                # 失败前已流出的半截内容作废，由重发的完整回复取代。
+                run.reset_stream()
                 if not _is_context_overflow(exc):
-                    run.failure = "provider_rejected" if _is_provider_rejection(exc) else "model_stopped"
-                    raise
+                    failure = self._retryable(exc)
+                    if failure is exc:
+                        raise
+                    raise failure from exc
                 sent = count_tokens_approximately(messages)
                 run.budget_tokens = min(run.budget_tokens, int(sent * OVERFLOW_SHRINK_RATIO))
                 if run.overflow_retries >= MAX_OVERFLOW_RETRIES:
-                    run.failure = "context_overflow"
-                    raise
+                    raise self._give_up("context_overflow", exc) from exc
                 messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
                 if not pruned:
-                    run.failure = "context_overflow"
-                    raise
+                    raise self._give_up("context_overflow", exc) from exc
                 run.overflow_retries += 1
                 run.pruned = max(run.pruned, pruned)
-                run.reset_stream()
                 run.log(f"第 {run.turns} 轮请求超出模型上下文长度，已省略 {pruned} 条较早的工具结果后重新发送。", "retrying")
+
+    def _retryable(self, exc: Exception) -> Exception:
+        """返回交给 DeerFlow 的异常：时限允许时由它判断是否重试，否则改为 ModelGiveUp 立即结束。"""
+        run = self.run
+        if _is_model_timeout(exc):
+            # 只有监视输出的运行（编排预览、结论复核、主题综合）会重发；对外接口再等一次可能耗尽时限，直接上报。
+            if not run.silence or run.timeouts >= MAX_TIMEOUT_RESENDS or run.short_of_time():
+                return self._give_up("model_stopped", exc)
+            run.timeouts += 1
+            run.log(f"第 {run.turns} 轮模型长时间没有回复。", "retrying")
+            # 统一为同一种超时，使连接层超时与静默超时的重发次数一致。
+            return TimeoutError(str(exc) or "model timed out")
+        wait = _extract_retry_after_ms(exc)
+        if wait is not None and wait / 1000 >= run.remaining():
+            # 网关要求等待的时间超过剩余时限，等下去只会占住调用方直到超时。
+            return self._give_up("model_stopped", exc)
+        return exc
 
     async def awrap_tool_call(self, request, handler):
         """执行一次 MCP 工具调用（不经过 LangChain 工具本体）。同一轮的调用按顺序逐个执行。"""
@@ -1119,7 +1166,9 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
             model or _create_model(),
             declared,
             system_prompt=prompt,
-            middleware=[DanglingToolCallMiddleware(), middleware],
+            # 请求模型时由外到内依次经过；模型回复后则从最后一个开始：先由收尾中间件去掉残缺的工具调用，再应用运行规则。
+            middleware=[DanglingToolCallMiddleware(), _model_guard(), middleware,
+                        ModelLengthFinishReasonMiddleware(), SafetyFinishReasonMiddleware()],
             name="rulehub-" + req.skill,
         )
         task = {"skill": req.skill, "title": req.title, "mode": req.mode, "notes": req.notes}
@@ -1129,6 +1178,7 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
             async for chunk, _meta in graph.astream(
                 {"messages": messages},
                 config={"recursion_limit": 4 * max(RUNAWAY_TURNS, MAX_TURNS + MAX_REPAIR_TURNS) + 20, "configurable": {"thread_id": session}},
+                context={"thread_id": session, "run_id": session},  # DeerFlow 在其中保存本次运行的重试与备用模型状态
                 stream_mode="messages",
             ):
                 if isinstance(chunk, AIMessageChunk):

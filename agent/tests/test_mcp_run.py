@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import openai
+from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+from deerflow.models.openai_response import STREAM_TRUNCATED_METADATA_KEY
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
@@ -20,6 +24,17 @@ from rulehub_agent.conclusion_stream import ConclusionHtmlStream, ConclusionStre
 from rulehub_agent import mcp_run
 from rulehub_agent.mcp_client import McpTool
 from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, RunState, run_mcp_skill
+
+
+def new_guard(fallbacks: tuple[Any, ...] = (), threshold: int = 10) -> LLMErrorHandlingMiddleware:
+    """新建一个不等待的 DeerFlow 错误处理，次数与 config.yaml 一致。"""
+    return LLMErrorHandlingMiddleware(primary_model_name="main", fallback_models=fallbacks, app_config=SimpleNamespace(
+        circuit_breaker=SimpleNamespace(failure_threshold=threshold, recovery_timeout_sec=20),
+        llm_call=SimpleNamespace(retry_max_attempts=4, retry_base_delay_ms=0, retry_cap_delay_ms=0, burst_retry_base_delay_ms=0, max_concurrent_calls=0)))
+
+
+# 每次运行使用新的实例，避免熔断计数在用例之间累积；验证共用实例的用例自行替换。
+mcp_run._model_guard = new_guard
 
 CONCLUSION = {"title": "出院人次分析", "sections": [
     {"heading": "总体", "layout": "bullets", "items": ["共 <strong>12</strong> 人", "环比上升"]},
@@ -52,6 +67,8 @@ class ScriptedModel(BaseChatModel):
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):
         drop = self.script.pop(0)["drop"] if self.script and "drop" in self.script[0] else None
+        # end 为这条回复的结束信息，用于模拟截断、传输中断与安全策略截停。
+        end = self.script[0].get("end") if self.script else None
         message = self._next(messages)
         mid = f"run-{len(self.seen)}"
         if message.content:
@@ -68,6 +85,8 @@ class ScriptedModel(BaseChatModel):
                     # 传到一半时断开：脚本放回原处，重发时返回同一条回复。
                     self.script.insert(0, {"calls": [(c["name"], c["args"]) for c in message.tool_calls]})
                     raise drop
+        if end:
+            yield ChatGenerationChunk(message=AIMessageChunk(content="", id=mid, response_metadata=end))
 
 
 class FakeMcp:
@@ -250,50 +269,185 @@ async def unauthorized() -> None:
     raise AssertionError("expected failure")
 
 
+class Broken(ScriptedModel):
+    """每次请求都以同一错误失败。"""
+
+    error: Any
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen.append(messages)
+        raise self.error
+        yield
+
+
+def status_error(status: int, headers: dict[str, str] | None = None, message: str = "rejected") -> openai.APIStatusError:
+    """构造网关返回的 HTTP 错误。"""
+    response = httpx.Response(status, headers=headers or {}, request=httpx.Request("POST", "http://gateway/v1/chat/completions"))
+    return openai.APIStatusError(message, response=response, body=None)
+
+
 async def reconnects() -> None:
     """模型连接在传输途中断开时只重发当前请求：工具不重复执行，半截结论作废；超时与持续中断仍按失败上报。"""
-    delays, mcp_run.MODEL_RECONNECT_DELAYS = mcp_run.MODEL_RECONNECT_DELAYS, (0.0, 0.0, 0.0)
     lost = httpx.RemoteProtocolError("peer closed connection without sending complete message body (incomplete chunked read)")
-    try:
-        script = [
-            {"drop": lost}, {"calls": [("query_dataset", {"x": "abcdefghijklmnopqrst"})]},
-            {"drop": lost}, {"calls": [("submit_unit_conclusion", CONCLUSION)]},
-        ]
-        model, mcp = ScriptedModel(script=script, seen=[]), FakeMcp(reject_first_submit=False)
-        deltas: list[Any] = []
-        events = RunEvents(delta=deltas.append, reset=deltas.clear)
+    script = [
+        {"drop": lost}, {"calls": [("query_dataset", {"x": "abcdefghijklmnopqrst"})]},
+        {"drop": lost}, {"calls": [("submit_unit_conclusion", CONCLUSION)]},
+    ]
+    model, mcp = ScriptedModel(script=script, seen=[]), FakeMcp(reject_first_submit=False)
+    deltas: list[Any] = []
+    events = RunEvents(delta=deltas.append, reset=deltas.clear)
+    result = await run_mcp_skill(request(), "x", events, model=model, transport=httpx.MockTransport(mcp.handler))
+    assert result["title"] == CONCLUSION["title"], result
+    assert [c[0] for c in mcp.calls] == ["get_unit_context", "query_dataset", "submit_unit_conclusion"], mcp.calls
+    assert len(model.seen) == 4 and model.seen[0] == model.seen[1] and model.seen[2] == model.seen[3], len(model.seen)
+    stream = ConclusionHtmlStream()
+    html = "".join(stream.push(d) for d in deltas) + stream.finish()
+    assert html == conclusion_answer_html(public_conclusion(CONCLUSION)), html
+
+    # 编排预览的时间足够，超时只重发当前这一轮；其他运行超时仍直接上报。
+    service = request()
+    service.mode = "service"
+    for error, attempts, req in ((lost, 4, request()), (httpx.ReadTimeout("slow"), 3, request()),
+                                 (httpx.ReadTimeout("slow"), 1, service), (ValueError("bad"), 1, request())):
+        broken = Broken(script=[], seen=[], error=error)
+        try:
+            await run_mcp_skill(req, "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp().handler))
+        except RunFailure as failure:
+            assert failure.reason == "model_stopped" and len(broken.seen) == attempts, (error, failure, len(broken.seen))
+        else:
+            raise AssertionError("expected failure")
+
+
+async def incomplete_calls() -> None:
+    """输出达到上限、传输中断或被安全策略截停时，参数残缺的工具调用一律不执行，说明原因后由模型重写。"""
+    submit = {"calls": [("submit_unit_conclusion", CONCLUSION)]}
+    for end, hint in (({"finish_reason": "length"}, "超出输出长度"), ({STREAM_TRUNCATED_METADATA_KEY: True}, "传输中中断"),
+                      ({"finish_reason": "content_filter"}, "安全策略截停")):
+        model, mcp, resets = ScriptedModel(script=[{**submit, "end": end}, submit], seen=[]), FakeMcp(reject_first_submit=False), []
+        events = RunEvents(delta=lambda d: None, reset=lambda: resets.append(1))
         result = await run_mcp_skill(request(), "x", events, model=model, transport=httpx.MockTransport(mcp.handler))
-        assert result["title"] == CONCLUSION["title"], result
-        assert [c[0] for c in mcp.calls] == ["get_unit_context", "query_dataset", "submit_unit_conclusion"], mcp.calls
-        assert len(model.seen) == 4 and model.seen[0] == model.seen[1] and model.seen[2] == model.seen[3], len(model.seen)
-        stream = ConclusionHtmlStream()
-        html = "".join(stream.push(d) for d in deltas) + stream.finish()
-        assert html == conclusion_answer_html(public_conclusion(CONCLUSION)), html
+        assert result["title"] == CONCLUSION["title"] and resets, (end, resets)
+        assert [c[0] for c in mcp.calls] == ["get_unit_context", "submit_unit_conclusion"], (end, mcp.calls)
+        assert said(model.seen[1], hint) and not any(getattr(m, "tool_calls", None) for m in model.seen[1][4:]), (end, model.seen[1])
 
-        class Broken(ScriptedModel):
-            """每次请求都以同一错误失败。"""
 
-            error: Any
+def sse_reply(name: str, args: str, finish: str | None, done: bool) -> httpx.Response:
+    """按模型网关的 SSE 格式返回一次工具调用；finish 为 None 表示没有结束原因，done 为 False 表示连 [DONE] 也没有。"""
+    def event(delta: dict[str, Any], reason: str | None = None) -> str:
+        body = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        return "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
 
-            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+    def call(function: dict[str, str], **extra: Any) -> dict[str, Any]:
+        return {"tool_calls": [{"index": 0, "function": function, **extra}]}
+
+    text = event({"role": "assistant", **call({"name": name, "arguments": ""}, id="call_1", type="function")})
+    text += "".join(event(call({"arguments": args[i:i + 7]})) for i in range(0, len(args), 7))
+    text += (event({}, finish) if finish else "") + ("data: [DONE]\n\n" if done else "")
+    return httpx.Response(200, content=text.encode(), headers={"content-type": "text/event-stream"})
+
+
+async def interrupted_stream() -> None:
+    """经真实的模型客户端解析网关回复：结论只传到一半就结束时，不得把补全成合法 JSON 的半截结论提交给平台。
+
+    截断点选在第一个板块之后：LangChain 会把剩余括号补齐，参数看起来完整，实际少了一个板块。
+    """
+    from rulehub_agent.chat_model import RuleHubChatOpenAI
+
+    full = json.dumps(CONCLUSION, ensure_ascii=False)
+    half = full[:full.index(', {"heading": "明细"')]
+    cases = {"连接静默结束": (None, False), "缺少结束原因": (None, True), "安全策略截停": ("content_filter", True), "达到输出上限": ("length", True)}
+    leaked = []
+    for label, (finish, done) in cases.items():
+        replies = [sse_reply("submit_unit_conclusion", half, finish, done), sse_reply("submit_unit_conclusion", full, "tool_calls", True)]
+        mcp = FakeMcp(reject_first_submit=False)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: replies.pop(0))) as gateway:
+            model = RuleHubChatOpenAI(model="m", base_url="http://gateway/v1", api_key="test", max_retries=0, streaming=True, http_async_client=gateway)
+            await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        submitted = [len(args["sections"]) for name, args in mcp.calls if name == "submit_unit_conclusion"]
+        if submitted != [len(CONCLUSION["sections"])]:
+            leaked.append(f"{label}：提交的板块数 {submitted}")
+    assert not leaked, leaked
+
+
+async def provider_errors() -> None:
+    """限流与服务异常重试后可恢复；明确拒绝不重试；等待时间超过剩余时限时立即结束；上下文超长只裁剪工具结果。"""
+    ok = [{"calls": [("submit_unit_conclusion", CONCLUSION)]}]
+
+    class Flaky(ScriptedModel):
+        """前几次请求依次失败，之后按脚本回复。"""
+
+        errors: list[Any]
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            if self.errors:
                 self.seen.append(messages)
-                raise self.error
-                yield
+                raise self.errors.pop(0)
+            yield from super()._stream(messages)
 
-        # 编排预览的时间足够，超时只重发当前这一轮；其他运行超时仍直接上报。
-        service = request()
-        service.mode = "service"
-        for error, attempts, req in ((lost, 4, request()), (httpx.ReadTimeout("slow"), 3, request()),
-                                     (httpx.ReadTimeout("slow"), 1, service), (ValueError("bad"), 1, request())):
-            broken = Broken(script=[], seen=[], error=error)
-            try:
-                await run_mcp_skill(req, "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp().handler))
-            except RunFailure as failure:
-                assert failure.reason == "model_stopped" and len(broken.seen) == attempts, (error, failure, len(broken.seen))
-            else:
-                raise AssertionError("expected failure")
+    model = Flaky(script=[*ok], seen=[], errors=[status_error(429), status_error(503), httpx.ConnectError("down")])
+    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp(reject_first_submit=False).handler))
+    assert len(model.seen) == 4, len(model.seen)
+
+    timed = request()
+    timed.budget = 100.0
+    for error, req, expected in ((status_error(401), request(), ("model_provider_rejected", "")), (status_error(400), request(), ("model_provider_rejected", "")),
+                                 (status_error(429, {"retry-after": "3600"}), timed, ("model_run_failed", "model_stopped")),
+                                 (status_error(400, message="maximum context length is 131072 tokens"), request(), ("model_run_failed", "context_overflow"))):
+        broken = Broken(script=[], seen=[], error=error)
+        failure = await failure_of(req, broken, FakeMcp())
+        assert (failure.error, failure.reason or "") == expected and len(broken.seen) == 1, (error, failure.error, failure.reason, len(broken.seen))
+
+    # 超长后裁剪较早的查询结果重发：任务上下文必须保留。
+    class Bulky(FakeMcp):
+        """查询结果很长，可供裁剪。"""
+
+        def handler(self, req: httpx.Request) -> httpx.Response:
+            response = super().handler(req)
+            body = json.loads(req.content)
+            if body["method"] == "tools/call" and body["params"]["name"] == "query_dataset":
+                result = {"content": [{"type": "text", "text": f"第{len(self.calls)}次" + "数" * 5000}]}
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+            return response
+
+    class Overflow(ScriptedModel):
+        """第 7 次请求报告上下文超长。"""
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            if len(self.seen) == 6:
+                self.seen.append(messages)
+                raise status_error(400, message="maximum context length is 131072 tokens")
+            yield from super()._stream(messages)
+
+    queries = [{"calls": [("query_dataset", {"x": str(i)})]} for i in range(6)]
+    model = Overflow(script=[*queries, *ok], seen=[])
+    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(Bulky(reject_first_submit=False).handler))
+    before, after = model.seen[6], model.seen[7]
+    assert len(before) == len(after) and before[:4] == after[:4], "context must survive the overflow retry"
+    assert sum(len(str(m.content)) for m in after) < sum(len(str(m.content)) for m in before)
+
+
+async def guard_shared() -> None:
+    """熔断跨运行累计，断开后不再请求默认模型；配置了备用模型时自动切换并完成，下一次运行重新从默认模型开始。"""
+    original = mcp_run._model_guard
+    try:
+        guard = new_guard(threshold=2)
+        mcp_run._model_guard = lambda: guard
+        broken = Broken(script=[], seen=[], error=httpx.ConnectError("down"))
+        for expected in (4, 8, 8):
+            failure = await failure_of(request(), broken, FakeMcp())
+            assert failure.reason == "model_stopped" and len(broken.seen) == expected, (failure.reason, len(broken.seen))
+
+        backup = ScriptedModel(script=[{"calls": [("query_dataset", {"x": "1"})]}, {"calls": [("submit_unit_conclusion", CONCLUSION)]}], seen=[])
+        guard = new_guard((SimpleNamespace(name="backup", model=backup, context_window=None, output_cap=None),))
+        broken = Broken(script=[], seen=[], error=httpx.ConnectError("down"))
+        await run_mcp_skill(request(), "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp(reject_first_submit=False).handler))
+        assert (len(broken.seen), len(backup.seen)) == (4, 2), (len(broken.seen), len(backup.seen))
+        model = ScriptedModel(script=[{"calls": [("submit_unit_conclusion", CONCLUSION)]}], seen=[])
+        await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp(reject_first_submit=False).handler))
+        assert (len(model.seen), len(backup.seen)) == (1, 2)
     finally:
-        mcp_run.MODEL_RECONNECT_DELAYS = delays
+        mcp_run._model_guard = original
 
 
 async def failure_of(req: RunRequest, model: ScriptedModel, mcp: FakeMcp) -> RunFailure:
@@ -635,6 +789,10 @@ async def main() -> None:
     await preload_fallback()
     await unauthorized()
     await reconnects()
+    await incomplete_calls()
+    await interrupted_stream()
+    await provider_errors()
+    await guard_shared()
     await turn_limit()
     await progress_limits()
     await silent_model()

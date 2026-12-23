@@ -45,13 +45,28 @@ models:
     base_url: $RULEHUB_AGENT_MODEL_URL
     api_key: $RULEHUB_AGENT_MODEL_API_KEY
     request_timeout: 120.0
-    max_retries: 2
+    # 重试统一由 DeerFlow 的错误处理负责（见 llm_call），SDK 不再叠加重试。
+    max_retries: 0
     max_tokens: 32768
     context_window: 131072
     temperature: 0
     stream_usage: true
     supports_thinking: false
     supports_vision: false
+    # 备用模型：在 models 中另加一项并把名称填入此处，默认模型重试后仍不可用时自动切换。
+    # 其 context_window 不应小于默认模型，否则切换时可能丢掉较早的任务上下文。
+    fallbacks: []
+
+# 模型请求失败（连接中断、限流、服务异常）后的重试：最多 4 次请求，间隔约 1 至 8 秒，覆盖网络切换造成的数秒中断。
+llm_call:
+  retry_max_attempts: 4
+  retry_base_delay_ms: 1000
+  retry_cap_delay_ms: 8000
+
+# 各次运行合计连续 10 个请求重试后仍失败才熔断，避免短暂断网使并行的单元一起被拒；20 秒后放行一个请求试探。
+circuit_breaker:
+  failure_threshold: 10
+  recovery_timeout_sec: 20
 
 # 第一阶段的技能（dataset-draft）只基于请求中给出的结构推理，不需要任何工具。
 # 后续迁移的技能通过 Rule Hub MCP 按请求注入工具，不在此静态注册。
