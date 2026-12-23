@@ -562,6 +562,10 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		payload["datasetRules"] = rules
 		payload["datasetRulesNotice"] = "datasetRules 是平台按规则适用范围给出的数据集对照表：id 为数据集编号，name 为实际名称，rules 为适用的规则与指标编号。设计思路或规则文字中的数据集名称、数量与此表不一致时以此表为准，不要逐个查询数据集来猜测对应关系；加工与声明断言时，数据集和 ruleRef 按此表填写。"
 	}
+	if mentions := h.datasetMentionEntries(); len(mentions) > 0 && !job.compiled {
+		payload["datasetMentions"] = mentions
+		payload["datasetMentionsNotice"] = "datasetMentions 是润色时核对过的数据集写法：设计思路或规则文字中的 text 指 datasets 列出的全部数据集，直接按此取数，不要另行猜测。规则适用哪些数据集仍以 datasetRules 为准。"
+	}
 	if keyed {
 		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。process_dataset 返回的 uniqueKeys 是结果集可用的唯一键。"
 	}

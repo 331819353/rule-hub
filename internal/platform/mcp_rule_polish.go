@@ -122,6 +122,12 @@ func (h *rulePolishMCPHandler) tools() []mcpToolDefinition {
 						"ruleIds":     body{"type": "array", "items": body{"type": "string"}, "description": "规定口径的草稿 ruleId；basis=rule 时必填"},
 						"note":        body{"type": "string", "description": "basis=missing 时说明缺少什么、需要补充什么规则"},
 					}, "required": []string{"name", "instruction", "basis"}}},
+					"datasetMentions": body{"type": "array", "description": "设计思路与草稿中同实际数据集名称不一致的写法；全部一致时为空数组", "items": body{"type": "object", "properties": body{
+						"text":       body{"type": "string", "description": "原文中的写法，逐字摘录，至多 100 字"},
+						"datasetIds": body{"type": "array", "items": body{"type": "string"}, "description": "对应的全部数据集 ID；unclear 时填写可能的候选"},
+						"status":     body{"type": "string", "enum": []string{engine.MentionMapped, engine.MentionUnclear}, "description": "mapped 可以确定；unclear 无法确定，交作者确认"},
+						"note":       body{"type": "string", "description": "unclear 时说明为什么无法确定"},
+					}, "required": []string{"text", "status"}}},
 					"changes":          notes,
 					"conflicts":        body{"type": "array", "items": body{"type": "object", "properties": body{"sourceRuleIds": body{"type": "array", "items": body{"type": "string"}}, "message": body{"type": "string"}}, "required": []string{"sourceRuleIds", "message"}}},
 					"fieldNotes":       body{"type": "array", "items": body{"type": "object", "properties": body{"sourceRuleIds": body{"type": "array", "items": body{"type": "string"}}, "datasetIds": body{"type": "array", "items": body{"type": "string"}}, "message": body{"type": "string"}}, "required": []string{"sourceRuleIds", "message"}}},

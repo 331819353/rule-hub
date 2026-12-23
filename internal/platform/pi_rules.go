@@ -494,6 +494,8 @@ func polishBaseline(saved engine.RuleOptimization) body {
 		"styleCards": saved.StyleCards,
 		"conflicts":  saved.Conflicts,
 		"metrics":    saved.Metrics,
+		// 作者确认过的对应关系一并交给技能，卡片文字才会使用正确的数据集名称。
+		"datasetMentions": saved.DatasetMentions,
 	}
 }
 
@@ -638,7 +640,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v6", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v7", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 // optimizationRuleText 整理交给润色技能的草稿：只给规则标识、指令与适用数据集。
@@ -827,6 +829,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			cache.write(rq, result)
 		}
 	}
+	// 新结果与缓存命中都重新核对：作者的确认只保存在单元草稿中，不在缓存里。
+	settleDatasetMentions(&result, cfg.RuleOptimization, design, sent, datasetIDs, names)
 	result.SourceDesign = design
 	// 缓存命中的结果同样记录来源草稿（旧缓存可能没有）。
 	result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style

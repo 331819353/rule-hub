@@ -22,6 +22,8 @@ type RuleAssertion = { id?: string; kind: string; datasetId?: string; descriptio
 type RuleStatement = { id?: string; kind: string; datasetId?: string; description: string; objects?: { name: string }[]; when?: string; expect?: string; group?: string; priority?: number; disabled?: boolean }
 type RuleCard = RuleDatasetScope & { fieldBindings?: {datasetId:string;term:string;fieldId?:string;aggregation?:string}[]; title: string; instruction: string; category?: CardCategory; renders?: RenderRule[]; sourceRuleIds: string[]; assertions?: RuleAssertion[]; statements?: RuleStatement[] }
 type MetricDemand = { id: string; name: string; instruction: string; basis: 'rule' | 'field' | 'missing'; datasetIds?: string[]; ruleIds?: string[]; note?: string }
+/** 设计思路或草稿中与实际名称不一致的数据集写法。待确认时 datasetIds 是候选。 */
+type DatasetMention = { text: string; datasetIds?: string[]; status: 'mapped' | 'unclear' | 'confirmed'; note?: string; inDesign?: boolean; ruleIds?: string[] }
 type Optimization = {
   draftFingerprint: string
   /** 生成这份润色时的草稿；润色据此持续生效，直到再次润色。 */
@@ -34,6 +36,8 @@ type Optimization = {
   sourceDesign?: string
   /** 用户对这份润色规则的修改建议；重新润色时与已生成规则、原始草稿一起交给润色技能，完成后清空。 */
   suggestion?: string
+  /** 润色时核对过的数据集写法，编排时据此定位数据集。 */
+  datasetMentions?: DatasetMention[]
   logicCards: RuleCard[]
   styleCards: RuleCard[]
   changes: string[]
@@ -142,6 +146,62 @@ function MetricDemands({ items, names, labels }: { items: MetricDemand[]; names:
         <Badge tone={tone}>{label}</Badge>
       </li>
     })}</ul> : <p className="muted">设计思路没有点名具体指标，结论直接依据规则加工的结果撰写。</p>}
+  </section></div>
+}
+
+const mentionStatus = { mapped: ['success', '自动对应'], confirmed: ['success', '已确认'], unclear: ['warning', '待确认'] } as const
+
+/**
+ * 数据集写法：设计思路与草稿中同实际名称不一致的写法，以及它对应的数据集。
+ * 无法确定的由作者勾选确认；自动对应有误时也可以在这里修改。确认结果随草稿保存，重新润色后保留。
+ */
+function DatasetMentions({ items, names, labels, onConfirm }: {
+  items: DatasetMention[]; names: Map<string, string>; labels: Map<string, string>
+  onConfirm?: (index: number, datasetIds: string[]) => void
+}) {
+  const titleId = useId()
+  const [editing, setEditing] = useState<{ text: string; ids: string[] }>()
+  const waiting = items.filter(item => item.status === 'unclear').length
+  // 只列出仍关联的数据集；数据集被移除后，对应关系随之减少。
+  const linked = (item: DatasetMention) => (item.datasetIds ?? []).filter(id => names.has(id))
+  const describe = (ids: string[]) => ids.length > 1 && ids.length === names.size ? `全部 ${ids.length} 个数据集` : ids.map(id => names.get(id)).join('、')
+  return <div className="hub-products"><section className="rule-product-panel" aria-labelledby={titleId}>
+    <h3><span id={titleId}>数据集写法</span><span className="rule-product-count">{items.length}</span>
+      <HelpTip label="数据集写法说明" text={'设计思路或草稿中的数据集名称、数量与实际关联的数据集不一致时，在这里列出对应关系，编排时据此取数。\n· 自动对应：已按名称与字段确定，有误时可修改。\n· 待确认：无法确定指哪些数据集，确认前编排不会采用。\n· 确认后编排即按此取数，规则文字在重新润色后同步；原文改用实际名称后不再列出。'} />
+      {waiting > 0 && <Badge tone="warning">{waiting} 项待确认</Badge>}</h3>
+    <ul className="rule-product-items">{items.map((item, index) => {
+      const ids = linked(item)
+      const [tone, label] = mentionStatus[item.status]
+      const open = editing?.text === item.text
+      const origin = [item.inDesign ? '设计思路' : '', ...(item.ruleIds ?? []).map(id => labels.get(id) ?? '')].filter(Boolean).join('、')
+      return <li key={item.text} className="rule-product-item dataset-mention">
+        <div className="rule-product-text">
+          <p>「{item.text}」{item.status === 'unclear' ? ids.length ? `可能指：${describe(ids)}` : '没有找到对应的数据集' : `指：${ids.length ? describe(ids) : '原数据集已移除，请重新选择'}`}</p>
+          {item.status === 'unclear' && item.note && <small>{item.note}</small>}
+          {origin && <small>{item.status === 'unclear' && item.note ? ' · ' : ''}出自{origin}</small>}
+        </div>
+        <div className="dataset-mention-state">
+          {onConfirm && !open && <Button className="compact-button" aria-label={`${item.status === 'unclear' ? '选择' : '修改'}「${item.text}」对应的数据集`}
+            onClick={() => setEditing({ text: item.text, ids })}>{item.status === 'unclear' ? '选择数据集' : '修改'}</Button>}
+          <Badge tone={tone}>{label}</Badge>
+        </div>
+        {open && editing && <fieldset className="dataset-mention-choices">
+          <legend>「{item.text}」对应的数据集</legend>
+          <div className="choice-grid">{[...names].map(([id, name]) => <label className="check" key={id}>
+            <input type="checkbox" checked={editing.ids.includes(id)}
+              onChange={event => setEditing({ text: item.text, ids: event.target.checked ? [...editing.ids, id] : editing.ids.filter(other => other !== id) })} />
+            <span>{name}</span></label>)}</div>
+          <div className="actions">
+            <Button className="compact-button" onClick={() => setEditing(undefined)}>取消</Button>
+            <Button className="compact-button" disabled={!editing.ids.length} onClick={() => {
+              // 按数据集顺序保存，勾选先后不影响结果。
+              onConfirm?.(index, [...names.keys()].filter(id => editing.ids.includes(id)))
+              setEditing(undefined)
+            }}>确认对应</Button>
+          </div>
+        </fieldset>}
+      </li>
+    })}</ul>
   </section></div>
 }
 
@@ -835,6 +895,11 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {optimization ? <>
           {/* 润色摘要概括本次规则的整体口径，放在四类规则之前作为总览。 */}
           {optimization.summary?.trim() && <RuleSummary text={optimization.summary} />}
+          {!!optimization.datasetMentions?.length && <DatasetMentions items={optimization.datasetMentions} names={datasetNames} labels={draftLabels}
+            onConfirm={readOnly ? undefined : (index, datasetIds) => updateOptimization(curr => ({
+              ...curr,
+              datasetMentions: curr.datasetMentions?.map((item, i) => i === index ? { ...item, datasetIds, status: 'confirmed', note: undefined } : item),
+            }))} />}
           {designText && !designChanged && <MetricDemands items={optimization.metrics ?? []} names={datasetNames} labels={draftLabels} />}
           <RuleProducts value={optimization} names={datasetNames} labels={draftLabels}/>
           <RuleSuggestion value={optimization.suggestion ?? ''} readOnly={readOnly}

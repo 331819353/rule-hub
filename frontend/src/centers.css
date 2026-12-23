@@ -94,6 +94,14 @@ td .hub-code { min-width: 180px; max-width: 410px; }
 .hub-products .rule-render-lines { margin: 4px 0 6px; padding-inline-start: 18px; display: grid; gap: 4px; }
 .hub-products .rule-render-lines li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .hub-products small { color: var(--muted); }
+/* 数据集写法的确认区：选项多时在区内滚动，不把后面的规则推出视野。 */
+.hub-products .dataset-mention { flex-wrap: wrap; }
+.hub-products .dataset-mention .rule-product-text { flex-basis: 12rem; }
+.dataset-mention-state { display: flex; align-items: center; gap: var(--space-2); min-block-size: 32px; }
+.dataset-mention-choices { flex: 1 0 100%; margin: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-control); min-inline-size: 0; display: grid; gap: var(--space-3); }
+.dataset-mention-choices legend { padding-inline: 4px; font-weight: 600; }
+.dataset-mention-choices .choice-grid { max-block-size: 20rem; overflow-y: auto; }
+.dataset-mention-choices .actions { justify-content: flex-end; }
 @media (max-width: 800px) {
   .hub-line > :not(button, .button, .order-buttons, a, span) { flex-basis: 100%; }
   .hub-tile { padding: 14px; }

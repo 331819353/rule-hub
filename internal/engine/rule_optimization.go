@@ -229,6 +229,51 @@ type RuleFieldNote struct {
 	Message       string   `json:"message"`
 }
 
+// 数据集写法的核对状态：润色技能自动对应、需要作者确认、作者已确认。
+const (
+	MentionMapped    = "mapped"
+	MentionUnclear   = "unclear"
+	MentionConfirmed = "confirmed"
+
+	MaxDatasetMentions     = 40
+	MaxDatasetMentionRunes = 100
+)
+
+// DatasetMention 是设计思路或规则草稿中与实际数据集名称不一致的一处写法，以及它对应的数据集。
+// 待确认时 DatasetIDs 是可能的候选，Note 说明为什么无法确定。
+type DatasetMention struct {
+	Text       string   `json:"text"`
+	DatasetIDs []string `json:"datasetIds,omitempty"`
+	Status     string   `json:"status"`
+	Note       string   `json:"note,omitempty"`
+	// InDesign / RuleIDs 是写法的出处，由平台按原文填写。
+	InDesign bool     `json:"inDesign,omitempty"`
+	RuleIDs  []string `json:"ruleIds,omitempty"`
+}
+
+// DropInvalidMentions 去掉结构不完整的数据集写法。它们只是辅助信息，不应让整份润色作废。
+func (result *RuleOptimization) DropInvalidMentions() {
+	kept := result.DatasetMentions[:0:0]
+	for _, m := range result.DatasetMentions {
+		if m.Status == "" && len(m.DatasetIDs) > 0 {
+			m.Status = MentionMapped
+		} else if m.Status == "" {
+			m.Status = MentionUnclear
+		}
+		if m.valid() && len(kept) < MaxDatasetMentions {
+			kept = append(kept, m)
+		}
+	}
+	result.DatasetMentions = kept
+}
+
+// valid 检查一处写法的结构；数据集之后可能被移除，因此不在这里核对是否存在。
+func (m DatasetMention) valid() bool {
+	return strings.TrimSpace(m.Text) != "" && len(m.Text) <= 4*MaxDatasetMentionRunes && len(m.Note) <= 2000 &&
+		slices.Contains([]string{MentionMapped, MentionUnclear, MentionConfirmed}, m.Status) &&
+		(m.Status == MentionUnclear || len(m.DatasetIDs) > 0)
+}
+
 // RuleChain 记录经授权字典解析的指标建议。只保存可读调用，发布时重新绑定输入及确切算子版本。
 type RuleChain struct {
 	Rules        []string `json:"rules"`
@@ -259,6 +304,8 @@ type RuleOptimization struct {
 	Conflicts       []RuleConflict  `json:"conflicts"`
 	FieldNotes      []RuleFieldNote `json:"fieldNotes,omitempty"`
 	ValidationNotes []string        `json:"validationNotes,omitempty"`
+	// DatasetMentions 是设计思路与草稿中同实际名称不一致的数据集写法及其对应，编排时据此定位数据集。
+	DatasetMentions []DatasetMention `json:"datasetMentions,omitempty"`
 	// Metrics 是从设计思路整理出的指标需求；SourceDesign 记录整理时的设计思路，之后修改会提示重新润色。
 	Metrics      []MetricDemand `json:"metrics,omitempty"`
 	SourceDesign string         `json:"sourceDesign,omitempty"`
@@ -483,6 +530,9 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 				return false
 			}
 		}
+	}
+	if len(result.DatasetMentions) > MaxDatasetMentions || slices.ContainsFunc(result.DatasetMentions, func(m DatasetMention) bool { return !m.valid() }) {
+		return false
 	}
 	for _, conflict := range result.Conflicts {
 		if strings.TrimSpace(conflict.Message) == "" || len(conflict.Message) > 2000 || len(conflict.SourceRuleIDs) == 0 || len(conflict.SourceRuleIDs) > len(drafts) {

@@ -170,7 +170,7 @@ func TestPolishRenderIssues(t *testing.T) {
 	}
 }
 
-// TestPolishBaseline 确认重新润色的基线只带总结、四类规则卡片、指标需求与冲突，不带来源草稿、准入记录与修改建议。
+// TestPolishBaseline 确认重新润色的基线只带总结、四类规则卡片、指标需求、数据集写法与冲突，不带来源草稿、准入记录与修改建议。
 func TestPolishBaseline(t *testing.T) {
 	saved := engine.RuleOptimization{
 		Summary:          "只保留 import",
@@ -181,7 +181,7 @@ func TestPolishBaseline(t *testing.T) {
 		SourceLogicRules: []engine.AgentRule{{RuleID: "l1", Instruction: "只保留 import"}},
 	}
 	got := polishBaseline(saved)
-	if len(got) != 5 || got["summary"] != "只保留 import" {
+	if len(got) != 6 || got["summary"] != "只保留 import" {
 		t.Fatalf("unexpected baseline %#v", got)
 	}
 	for _, key := range []string{"suggestion", "sourceLogicRules", "assertionQualification"} {

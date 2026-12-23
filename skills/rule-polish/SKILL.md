@@ -17,7 +17,8 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
    - 上下文另含 `suggestion`（用户对已生成规则的修改建议）时，逐条落实到对应卡片（改写指令、拆分或合并卡片、调整类别、补充样式渲染规则等），并在 `changes` 中写明按建议做了哪些修改。建议与草稿原意明显矛盾时，以草稿为准，在 `changes` 中说明未采纳的原因。
    - 原始草稿始终是规则的依据：增强后的卡片仍须覆盖每条启用草稿，`sourceRuleIds` 指向草稿的 `ruleId`。
 3. **整理指标需求**：上下文含 `design`（设计思路）时，找出它要求结论给出的指标，写入 `metrics`（见「指标需求」）；没有 `design` 时不要提交 `metrics`。单元可以只有设计思路、没有规则草稿：此时 `logicCards` 与 `styleCards` 提交空数组，只整理指标需求，不要自行补写规则。
-4. 调用 `submit_polished_rules` 一次性提交全部内容。平台会逐项校验覆盖、分组、类别、适用范围与断言字段；返回 `accepted: false` 时按 `feedback` 逐条修正后**重新提交全部内容**，不要只用文字回复结束。
+4. **核对数据集写法**：对照 `datasets` 的实际名称，找出设计思路与草稿中名称或数量不一致的数据集写法，写入 `datasetMentions`（见「数据集写法」）。
+5. 调用 `submit_polished_rules` 一次性提交全部内容。平台会逐项校验覆盖、分组、类别、适用范围与断言字段；返回 `accepted: false` 时按 `feedback` 逐条修正后**重新提交全部内容**，不要只用文字回复结束。
 
 **复核修订**：上下文的 `task` 为 `revise_statements` 时，不做上面的完整润色，只修订一张逻辑卡片的表述断言。`card` 是规则文字，`statements` 是当前断言，`findings` 是平台在抽样数据上发现的问题。逐条对照规则文字判断：问题属实就修正对应的 `when`、`group`/`priority`、`expect`、`keywords`、`forbidden`；当前断言符合规则时保持不变。保留全部对象 `objects` 及其定位条件，不删减规则要求的表述。调用 `submit_polished_rules` 时只提交 `{"statements": [修订后的完整列表]}`，格式见第三节「表述断言」。
 
@@ -54,6 +55,9 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
   ],
   "metrics": [
     { "name": "各门店完成率", "instruction": "按门店计算销售额合计除以目标合计，百分数保留两位小数", "basis": "rule | field | missing", "datasetIds": ["主数据集ID"], "ruleIds": ["规定口径的草稿ID，仅 basis=rule"], "note": "仅 basis=missing：缺少什么" }
+  ],
+  "datasetMentions": [
+    { "text": "原文中的数据集写法，逐字摘录", "datasetIds": ["对应的全部数据集ID"], "status": "mapped | unclear", "note": "仅 unclear：为什么无法确定" }
   ],
   "changes": ["逐条说明本次润色做了哪些澄清、规范化、拆分或合并"],
   "conflicts": [ { "sourceRuleIds": ["冲突规则ID1", "冲突规则ID2"], "message": "说明具体冲突点及修复建议" } ],
@@ -93,8 +97,14 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
 6. 字段核对（fieldNotes）：
    - 仅依据 get_polish_context 返回的 datasetFields 元数据进行只读核对：若规则提到的指标/维度在对应数据集字段字典中找不到合适字段，或枚举值明显不一致，或规则筛选条件已由接口 apiInputs 固有参数覆盖，则在 fieldNotes 中提醒业务人员。
    - 若某数据集标记 unavailable，则只按文本润色，不误报字段缺失。
-7. 无冲突时 conflicts 返回空数组 []；无字段提示时 fieldNotes 返回空数组 []；无改动说明时 changes 返回空数组 []。
-8. 规则断言（assertions，仅逻辑卡片）：
+7. 数据集写法（datasetMentions）：
+   - 只收**指称数据集**的写法：与 `datasets` 中任何实际名称都不相同的简称、合称、概称（如「份额表」）、旧名，以及与实际不符的数据集总数。例如实际有「产业收入实际趋势」「产业收入同比趋势」「产业收入完成率趋势」，设计思路写「产业收入趋势」→ `text` 为「产业收入趋势」，`datasetIds` 写这三个，`status` 为 `mapped`；写「共 6 个数据集」而实际关联 18 个 → `text` 为「共 6 个数据集」，`datasetIds` 写全部数据集。
+   - 与实际名称相同的写法、指标名、字段名、维度取值、板块标题都不要收入；只说「各数据集」「全部数据」也不收入。`text` 逐字摘录原文，不改写、不补全，同一写法只列一次。
+   - 能从名称、字段字典与上下文唯一确定时才用 `mapped`，并列出它指的**全部**数据集；有多种合理理解、或找不到对应数据集时用 `unclear`，`datasetIds` 写可能的候选（没有则为空），`note` 用业务语言说明需要作者确认什么。**不确定时选 `unclear`，不要猜。**
+   - `previous.datasetMentions` 中 `status` 为 `confirmed` 的是作者确认过的对应，直接采用。
+   - `mapped` 与已确认的写法，在卡片 `instruction` 中改用实际数据集名称；`unclear` 的保留原文。这项核对不改变规则的适用数据集范围。
+8. 无冲突时 conflicts 返回空数组 []；无字段提示时 fieldNotes 返回空数组 []；无改动说明时 changes 返回空数组 []。
+9. 规则断言（assertions，仅逻辑卡片）：
    - 目的：分析时由另一个执行者按卡片加工数据，平台用你写的断言独立核对加工是否符合规则原意。断言只描述规则要求的结果性质，不描述加工步骤。
    - 每张逻辑卡片按其适用的每个数据集给出 0–6 条断言，datasetId 必须是 datasetFields 中该卡片适用的数据集 ID；conditions、sourceField 的 field 必须使用该数据集 datasetFields 中的 field 原值（不要用 label），op 取 eq、ne、gt、gte、lt、lte、in、not_in、contains、not_contains、starts_with、ends_with、is_null、is_not_null（in/not_in 的 value 为数组）。所有断言都基于参与加工结果的原始数据行检查，分组汇总后同样有效。
    - 断言类型：
@@ -104,7 +114,7 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
      - total：结果字段 resultField 的合计，等于输入中满足 conditions 的原始数据按 sourceField 求和（metric=sum，默认）或计数（metric=count）。仅用于规则明确要求某个汇总量时（如「按区域汇总营收」→ resultField 写规则中的指标名称如「营收合计」，sourceField 写营收字段）；resultField 是加工结果中的列名，未知时写规则中的业务指标名称。只用于能直接相加的数量与金额：比率、占比、平均值（如药占比、使用率、平均住院日）的合计不等于各行之和，不要写 total，平台会丢弃这类断言；这些口径由表述断言核对。注意：当数据集含多个期间（见期间字段的 sampleValues）而该卡片只统计单一指定期间（如「汇总 2026-10 当期整体营业收入合计」，本卡片不计算跨期同比/环比）时，该期间也是筛选口径——rows_match、covers 和 total 的 conditions 都必须写上该期间条件（如 periodYm eq "2026-10"），切勿漏写期间条件导致把历史同期数据混入 total！只有本卡片自身需要同时读取当期与同期两期原始行来计算同比/环比时，才不限制为单一期间。
    - conditions 的取值须与字段字典 `sampleValues` 或枚举中的取值逐字相同，不要写简称；按汇总结果筛选的阈值（「只保留收入超过 100 万元的组合」）不是逐行条件，不写进 conditions，也不为筛选后的结果写 total。
    - 只写规则文本能直接推出、且字段字典能支持的断言；规则含糊、字段缺失或数据集 unavailable 时不写断言，不要臆造取值、阈值或字段。
-9. 表述断言（statements，仅逻辑卡片）：
+10. 表述断言（statements，仅逻辑卡片）：
    - 目的：规则规定了「对每个对象输出什么文案、取哪个字段的值、命中哪个分支、用什么颜色、按什么顺序」时，平台在结论提交时按数据为每个对象判定应命中的分支，并核对结论中关于该对象的表述。只写规则文本直接规定的检查，不规定结论的整体结构；规则只描述数据加工、没有规定输出表述时不写。
    - 条件值中的参数一律写成字符串 "{param:参数编码}"，不要写成 {"param": "…"} 这样的对象。
    - 引用写法：表达式与条件值中用 {字段} 引用字段（field 原值）；{param:参数编码} 引用本次请求的参数值（见输入 parameters，日期参数可用 {param:编码.year}、{param:编码.month}，{param:编码.prev_month} 为上一个月、{param:编码.prev_year} 为去年同期，格式与参数值相同，用于环比、同比、「上月有本月无」这类跨期规则；只能引用 parameters 中列出的参数编码，不要自造参数）；{ctx:名称} 引用分析者须先从数据中判断再提供的值（例如当前产业的中文名称，要从产业编码/父产业编码的层级关系中查出），用到的 ctx 名称都要在顶层 statementContext 中声明，并说明如何从数据得到。不要假设平台知道维度层级。
