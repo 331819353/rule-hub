@@ -39,7 +39,7 @@ max_recursion_limit: 400
 models:
   - name: default-llm
     display_name: Rule Hub 默认模型
-    # 随请求明确关闭思考（supports_thinking: false 只表示本地不启用，不会改变网关的默认行为）。
+    # 是否思考由 chat_model.py 随请求写明，运行循环逐轮决定；supports_thinking: false 只表示不用 DeerFlow 自带的开关。
     use: rulehub_agent.chat_model:RuleHubChatOpenAI
     model: $RULEHUB_AGENT_MODEL
     base_url: $RULEHUB_AGENT_MODEL_URL

@@ -114,7 +114,8 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 - **对外运行在时限前收尾**：除编排预览外的运行，剩余时间不足 35%（结论复核为 25%）仍未提交时提示一次用已有结果提交；不足 15% 时已来不及再改一轮，提交标记为最后机会。时限本身不变。
 - **结论复核的静默重发**：`claim-check` 与 `conclusion-revision` 的模型请求 15 秒没有任何输出就重发（`REVIEW_SILENCE_SECONDS`，至多两次），避免一次卡住的请求使整批用语漏核。 思考增量也算输出，不会把仍在工作的请求当作卡住。
 - **模型错误与残缺回复**（`mcp_run.py`，沿用 DeerFlow 的中间件，不自行实现）：`LLMErrorHandlingMiddleware` 负责错误分类、退避重试、熔断与备用模型，整个进程共用一个实例，参数在 `agent/config.yaml` 的 `llm_call`、`circuit_breaker` 与模型的 `fallbacks`；SDK 自身的重试已关闭，避免叠加。`ModelLengthFinishReasonMiddleware` 与 `SafetyFinishReasonMiddleware` 去掉因输出上限、传输中断或安全策略截停而参数残缺的工具调用，再由运行规则说明原因并让模型重写。静默监视、按时限决定是否继续重试以及上下文裁剪仍由 `RuleHubRunMiddleware` 处理；它位于错误处理的内层，超长时先裁剪工具结果，不让 DeerFlow 从最早的任务上下文删起。
-- **关闭模型思考**（`agent/rulehub_agent/chat_model.py`、`plan_model.go` 的 `withoutThinking`）：部分网关默认开启思考，隐藏推理会占去大半输出，使耗时成倍增加、短时限的核对步骤必然超时。`supports_thinking: false` 只表示本地不启用，不会改变网关行为，因此每次请求都明确带上关闭字段；网关以 400/422 拒绝这些字段时去掉后重发并记住。
+- **按环节区分思考**（`mcp_run.py` 的 `THINKING_SKILLS` 与 `plan_thinking`）：编排、主题综合、独立重算、仲裁、规则润色与复核、算子编写与组合，在首轮规划，以及提交被退回、`verify_processing` 未通过或重复报错后的下一轮思考，每次运行至多 4 轮；普通执行轮次不思考。用语核对、输出规划、结论修正、数据集草稿、Go 固定模型和对外接口（`mode=service`）始终不思考；剩余时间不多或上次尝试超时的重试也不思考。日志字段 `thinkingTurns` 记录思考的轮次数。
+- **关闭模型思考**（`agent/rulehub_agent/chat_model.py`、`plan_model.go` 的 `withoutThinking`）：部分网关默认开启思考，隐藏推理会占去大半输出，使耗时成倍增加、短时限的核对步骤必然超时。`supports_thinking: false` 只表示本地不启用，不会改变网关行为，因此不需要思考的请求都明确带上关闭字段；网关以 400/422 拒绝这些字段时去掉后重发并记住。
 - **局部修改结论**（`submission_edits.go`）：单元与主题结论被退回后，平台保留该次提交，智能体只交 `edits`（替换文字、重写或删除板块），合并后重新执行全部核对，核对范围与标准不变。`title`、`sections`、`references` 仍声明为必填，局部修改时后两项填空数组表示沿用；`edits` 的板块字段与 `sections` 同名，不另设外层名称：曾用的 `content` 会被模型误用到首次提交的 `sections`，使板块为空而多一轮退回。片段找不到或不唯一时退回说明，不猜测；最后一次提交时跳过无法套用的修改。各分组阶段的草稿互相独立。
 - **断开即停**（`server.py` 的 `run_mcp_response`）：平台断开连接后智能体立即取消运行，JSON 模式同样如此，日志终态为 `cancelled`。此前这类运行会继续占用模型，直到执行令牌收回后以 `mcp_error`（401）结束。
 - **预读上下文**：各技能的第一步都是不带参数读取上下文，智能体服务在首次请求模型前代为调用（`_preload_context`），内容与模型自行调用相同，每次运行少一轮模型往返；读取失败时由模型照常调用。

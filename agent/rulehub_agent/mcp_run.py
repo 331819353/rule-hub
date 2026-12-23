@@ -42,6 +42,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import StructuredTool
 
+from .chat_model import RuleHubChatOpenAI, thinking_mode
 from .conclusion_stream import ConclusionStreamParser
 from .mcp_client import McpClient, McpError, McpTool
 
@@ -72,6 +73,11 @@ REVIEW_SILENCE_SECONDS = 15.0
 TOPIC_SILENCE_SECONDS = 60.0
 REVIEW_SKILLS = {"claim-check", "conclusion-revision", "output-plan"}
 MAX_TIMEOUT_RESENDS = 2
+# 需要判断口径、规划步骤或查找错因的技能，只在规划与纠错的轮次思考；其余轮次照已定的做法执行，不思考。
+# 未列入的技能输入明确、时限很短（用语核对、输出规划、结论修正），始终不思考；对外接口有连接在等待，同样不思考。
+THINKING_SKILLS = {"rule-configuration", "analysis-topic", "chain-recompute", "recompute", "arbitration",
+                   "rule-polish", "rule-review", "operator-authoring", "operator-composition"}
+MAX_THINKING_TURNS = 4  # 一次运行中思考的轮次上限，避免反复退回时每轮都思考而耗尽时限
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
 MAX_TOOL_TEXT_CHARS = 48_000
 MAX_RESULT_BYTES = 128 * 1024
@@ -469,6 +475,10 @@ class RunState:
         self.budget_tokens = 10**9
         self.pruned = 0
         self.overflow_retries = 0
+        self.thinking = False  # 本轮是否思考
+        self.thinking_turns = 0  # 已思考的轮次数
+        self.rethink = False  # 上一轮被退回、核验未通过或重复报错，下一轮需要查找原因
+        self.stray_reasoning = 0  # 未要求思考的轮次中仍出现的思考 token
         self.reconnects = 0  # 模型请求失败后重发的次数
         self.attempts = 0  # 当前轮已向模型发出的请求数
         self.timeouts = 0  # 当前轮模型超时的次数
@@ -522,6 +532,19 @@ class RunState:
         if self.patient:
             return RUNAWAY_TURNS
         return MAX_TURNS + min(self.rejected * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS)
+
+    def plan_thinking(self) -> bool:
+        """决定本轮是否思考：首轮规划，以及需要查找错因的轮次。
+
+        时间不多、达到轮次上限，或上次尝试已超时的重试不再思考，优先保证交付。
+        """
+        wanted = self.turns == 1 or self.rethink
+        self.rethink = False
+        self.thinking = (wanted and thinking_mode() == "selective" and self.req.skill in THINKING_SKILLS
+                         and self.req.mode != "service" and self.req.feedback != REPAIR_FEEDBACK["retry_timeout"]
+                         and self.thinking_turns < MAX_THINKING_TURNS and not self.short_of_time())
+        self.thinking_turns += self.thinking
+        return self.thinking
 
     def remaining(self) -> float:
         """本次运行剩余的秒数；时限未知时为无穷大。"""
@@ -591,6 +614,7 @@ class RunState:
             self.repeat_error_turns = 0
         elif self.turn_repeated_error:
             self.repeat_error_turns += 1
+            self.rethink = True
         self.turn_fresh = self.turn_repeated_error = False
 
     def record(self, name: str, error: str = "") -> None:
@@ -671,7 +695,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
             steer = ("最近几轮的调用得到的都是同样的错误，再次提交不会有不同结果，继续重复将终止运行。请先对照错误说明找出被拒绝的那一步，"
                      "改写后再调用：过长的计算拆成多个步骤并引用中间字段，需要文字结果时用 cases + default，或换用其他算子。"
                      f"其余已完成的内容不要重做；确实无法实现的部分先放下，完成其他部分后调用 {run.submit_tool}。")
-        run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
+        thinking = run.plan_thinking()
+        run.log(f"第 {run.turns} 轮：已向模型发出请求，{'本轮先思考，' if thinking else ''}等待回复。")
         return {"messages": [HumanMessage(steer)]} if steer else None
 
     def _patient_steer(self) -> str | None:
@@ -727,7 +752,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run.tokens["input"] += usage_meta.get("input_tokens", 0)
         run.tokens["output"] += usage_meta.get("output_tokens", 0)
         run.tokens["cached"] += (usage_meta.get("input_token_details") or {}).get("cache_read") or 0
-        run.tokens["reasoning"] += (usage_meta.get("output_token_details") or {}).get("reasoning") or 0
+        reasoning = (usage_meta.get("output_token_details") or {}).get("reasoning") or 0
+        run.tokens["reasoning"] += reasoning
+        run.stray_reasoning += 0 if run.thinking else reasoning
         for call in last.tool_calls or []:
             size = len(json.dumps(call.get("args") or {}, ensure_ascii=False))
             run.written[call["name"]] = run.written.get(call["name"], 0) + size
@@ -783,6 +810,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.reconnects += 1
             run.log(f"第 {run.turns} 轮重新向模型发送请求（第 {run.attempts} 次重发）。", "retrying")
         run.attempts += 1
+        # 每次请求单独指定，切换到备用模型时同样有效；思考时超时的重发改为不思考，免得再次耗尽时间。
+        if isinstance(request.model, RuleHubChatOpenAI):
+            request = request.override(model=request.model.with_thinking(run.thinking and not run.timeouts))
         pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
         kept = {run.submit_tool}
         messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
@@ -892,6 +922,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 if name.startswith("get_"):
                     run.context_loaded = True
                 run.note_progress(name, result.text or "")
+                if name == "verify_processing" and ((result.structured or _json_object(result.text)) or {}).get("status") == "failed":
+                    run.rethink = True
             text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
             run.record(name, result.text if result.is_error else "")
             run.note_outcome(name, call.get("args"), (result.text or "工具执行失败") if result.is_error else "")
@@ -919,6 +951,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run = self.run
         run.rejected += 1
         run.tool_errors += 1
+        run.rethink = True
         run.turn_fresh = True  # 提交另有次数上限，退回不计入重复报错
         run.last_rejection = clip_activity(feedback, "head", 600)
         run.note_progress(run.submit_tool, feedback)
@@ -1178,7 +1211,7 @@ async def _preload_context(run: RunState, tools: list[McpTool], middleware: Rule
 
 
 def _create_model():
-    """用 DeerFlow 的模型工厂创建默认模型（config.yaml 中的 default-llm），关闭思考模式。"""
+    """用 DeerFlow 的模型工厂创建默认模型（config.yaml 中的 default-llm）。是否思考由运行循环逐轮指定，不使用工厂的开关。"""
     from deerflow.models import create_chat_model
 
     return create_chat_model(name=None, thinking_enabled=False, attach_tracing=False)
@@ -1279,10 +1312,10 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "event": "deerflow_agent_run", "requestId": req.request_id, "sessionId": session, "skill": req.skill,
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
-                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens, "writtenChars": run.written,
+                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens, "thinkingTurns": run.thinking_turns, "writtenChars": run.written,
                 "durationMs": int((time.monotonic() - run.started) * 1000), "toolMs": int(run.tool_seconds * 1000), "trace": run.trace,
                 **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))
-            if run.tokens["reasoning"] * 2 > run.tokens["output"]:
-                # 思考占去大半输出说明网关没有执行关闭思考的要求，耗时与费用会成倍增加，须在网关侧处理。
+            if run.stray_reasoning * 2 > run.tokens["output"]:
+                # 未要求思考的轮次仍大量思考，说明网关没有执行关闭的要求，耗时与费用会成倍增加，须在网关侧处理。
                 log.warning("model spent most of its output on hidden reasoning requestId=%s skill=%s reasoning=%d output=%d; "
-                            "check the gateway's thinking setting", req.request_id, req.skill, run.tokens["reasoning"], run.tokens["output"])
+                            "check the gateway's thinking setting", req.request_id, req.skill, run.stray_reasoning, run.tokens["output"])

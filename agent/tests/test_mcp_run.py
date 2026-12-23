@@ -744,8 +744,72 @@ async def responses() -> None:
         assert bad.status_code == 400
 
 
+async def thinking_turns() -> None:
+    """只在规划与纠错的轮次思考：逐轮核对实际发给网关的开关，并确认短时限技能、对外接口与超时重试不思考。"""
+    import os
+
+    from rulehub_agent import chat_model
+
+    async def flags(skill: str, script: list[Any], mcp: FakeMcp, **changes: Any) -> list[bool]:
+        """按脚本执行一次运行，返回每轮请求是否要求思考。"""
+        sent: list[bool] = []
+
+        def gateway(req: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(req.content)["thinking"]["type"] == "enabled")
+            calls = [{"index": i, "id": f"c{len(sent)}_{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+                     for i, (n, a) in enumerate(script[len(sent) - 1])]
+            frame = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls"}]}
+            return httpx.Response(200, text="data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+        model = chat_model.RuleHubChatOpenAI(model="turns", base_url="http://gw/v1", api_key="k", max_retries=0,
+                                             http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(gateway)))
+        req = request(skill)
+        for key, value in changes.items():
+            setattr(req, key, value)
+        await run_mcp_skill(req, "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        return sent
+
+    saved = os.environ.pop(chat_model.THINKING_ENV, None)
+    try:
+        query, submit = [("query_dataset", {"x": "1"})], [("submit_unit_conclusion", CONCLUSION)]
+        # 首轮规划思考，执行不思考，被退回后再思考。
+        script = [query, submit, submit]
+        assert await flags("rule-configuration", script, FakeMcp()) == [True, False, True]
+        assert await flags("rule-configuration", script, FakeMcp(), mode="service") == [False] * 3
+        assert await flags("rule-configuration", script, FakeMcp(), feedback=mcp_run.REPAIR_FEEDBACK["retry_timeout"]) == [False] * 3
+
+        # 首次报错按说明改写即可，不思考；同样的错误再次出现才思考。
+        tools = ("get_unit_context", "process_dataset", "submit_recompute")
+        failing, done = [("process_dataset", {"error": "too long"})], [("submit_recompute", CONCLUSION)]
+        mcp = RejectingMcp(reject_first_submit=False, tools=tools)
+        assert await flags("chain-recompute", [failing, failing, done], mcp) == [True, False, True]
+
+        # 短时限的核对始终不思考，退回后也一样。
+        claims = [("submit_claims", CONCLUSION)]
+        assert await flags("claim-check", [claims, claims], FakeMcp(tools=("get_claim_task", "query_dataset", "submit_claims"))) == [False, False]
+    finally:
+        if saved is not None:
+            os.environ[chat_model.THINKING_ENV] = saved
+
+    # 思考轮次有上限；时间不多时不思考。
+    names = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "submit_unit_conclusion")]
+    run = RunState(request(), RunEvents(), None, names)
+    planned = []
+    for run.turns in range(1, 8):
+        run.rethink = True
+        planned.append(run.plan_thinking())
+    assert planned == [True] * 4 + [False] * 3, planned
+    late = request()
+    late.budget = 0.001
+    run = RunState(late, RunEvents(), None, names)
+    run.turns = 1
+    await asyncio.sleep(0.01)
+    assert run.plan_thinking() is False
+
+
 async def thinking_switch() -> None:
-    """请求明确关闭思考；网关不认识开关时去掉后重发并记住，其他参数错误照常上报；auto 不带开关；思考增量可见。"""
+    """请求写明是否思考，off 时一律关闭；网关不认识开关时去掉后重发并记住，其他参数错误照常上报；auto 不带开关；思考增量可见。"""
     import os
 
     import openai
@@ -768,11 +832,11 @@ async def thinking_switch() -> None:
         text = "".join("data: " + json.dumps({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", **f}) + "\n\n" for f in frames)
         return httpx.Response(200, text=text + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
 
-    async def ask(name: str) -> list[AIMessageChunk]:
+    async def ask(name: str, think: bool = False) -> list[AIMessageChunk]:
         """用指定模型名发一次流式请求；开关是否可用按模型分别记住。"""
         model = chat_model.RuleHubChatOpenAI(model=name, base_url="http://gw/v1", api_key="k", max_retries=0, stream_usage=True,
                                              http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(gateway)))
-        return [c async for c in model.astream("你好")]
+        return [c async for c in model.with_thinking(think).astream("你好")]
 
     saved = os.environ.pop(chat_model.THINKING_ENV, None)
     try:
@@ -781,6 +845,14 @@ async def thinking_switch() -> None:
         assert "".join(c.additional_kwargs.get("reasoning_content", "") for c in chunks) == "先想", chunks
         usage = next(c.usage_metadata for c in chunks if c.usage_metadata)
         assert usage["output_token_details"]["reasoning"] == 5 and usage["input_token_details"]["cache_read"] == 6, usage
+
+        await ask("a", think=True)
+        assert seen[-1]["thinking"] == {"type": "enabled"} and seen[-1]["chat_template_kwargs"]["enable_thinking"] is True, seen[-1]
+        for value in ("off", "offf"):
+            os.environ[chat_model.THINKING_ENV] = value
+            await ask("a", think=True)
+            assert seen[-1]["thinking"] == {"type": "disabled"}, (value, seen[-1])
+        os.environ.pop(chat_model.THINKING_ENV)
 
         seen.clear()
         mode["reject"] = "chat_template_kwargs"
@@ -858,6 +930,7 @@ async def main() -> None:
     await recompute_wrap_up()
     await responses()
     await thinking_switch()
+    await thinking_turns()
     await abandoned_run()
     print("mcp run ok")
 
