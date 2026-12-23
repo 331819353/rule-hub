@@ -50,6 +50,8 @@ type ruleConfigMCPHandler struct {
 	// focus holds the logic card ids (L1…) a group stage is responsible for;
 	// nil outside group stages.
 	focus map[string]bool
+	// datasets 是按数据集分组时本组负责的数据集编号，其他阶段为 nil（见 unit_dataset_groups.go）。
+	datasets map[string]bool
 }
 
 // ruleConfigShared is the execution state every stage of one unit analysis
@@ -114,6 +116,8 @@ type ruleConfigShared struct {
 	// each source (d…) and processed (p…) dataset; both are immutable once
 	// built, so each is summed once per execution.
 	columnTotals map[string][]ledgerEntry
+	// seeded 是增量编排中沿用上次步骤的数据集编号，编排开始前确定，之后只读（见 unit_incremental.go）。
+	seeded map[string]bool
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -268,7 +272,8 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"dataset":  body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…"},
+					"dataset":  body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…。只加工一个数据集时填写"},
+					"datasets": processBatchSchema(),
 					"name":     body{"type": "string", "description": "加工结果集的业务名称，例如「本月已结案工单」"},
 					"replaces": body{"type": "string", "description": "修正已有加工结果集时填写被替换的编号（如 p1）；被替换的结果集不再参与核验"},
 					"steps": body{
@@ -280,7 +285,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 					},
 					"limit": body{"type": "integer", "minimum": 1, "maximum": mcpQueryMaxLimit, "description": "返回预览的行数（默认 50）；完整结果已保存，可用 query_dataset 分页读取"},
 				},
-				"required": []string{"dataset", "steps"},
+				"required": []string{"steps"},
 			},
 		},
 		{
@@ -478,7 +483,7 @@ func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs js
 	case "get_unit_context":
 		return h.getUnitContext()
 	case "process_dataset":
-		return h.processDataset(rawArgs)
+		return h.processDatasets(rawArgs)
 	case "search_operators":
 		return h.searchOperators(rawArgs)
 	case "request_operator":
@@ -514,7 +519,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	polished := h.effectivePolishedRules()
 	datasets := make([]body, 0, len(job.inputs))
 	keyed := false
-	for _, ds := range job.inputs {
+	for _, ds := range h.stageInputs() {
 		cols := make([]body, 0, len(ds.Columns))
 		for _, c := range ds.Columns {
 			cols = append(cols, columnContext(c))
@@ -599,7 +604,7 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 	if h.job.orchestrating && h.job.design == "" && h.stage == unitStageSingle {
 		payload["deliveryNotice"] = "完成加工后先 verify_processing。如果返回 verifiedBrief 且已覆盖要求，直接按其 submit 调用 submit_unit_conclusion。比较、并列、合计和终表由平台按相同证据编排，不要重复编写。"
 	}
-	return mcpToolOK(h.fitUnitContext(h.repairContext(h.stageContext(payload))))
+	return mcpToolOK(h.fitUnitContext(h.repairContext(h.incrementalContext(h.stageContext(payload)))))
 }
 
 // ruleOptimization returns the rules this run applies: the polish result
@@ -636,8 +641,9 @@ func (h *ruleConfigMCPHandler) datasetRules() []body {
 			}
 		}
 	}
-	out := make([]body, 0, len(h.job.inputs))
-	for _, in := range h.job.inputs {
+	inputs := h.stageInputs()
+	out := make([]body, 0, len(inputs))
+	for _, in := range inputs {
 		out = append(out, body{"id": in.ID, "name": in.Name, "rules": append([]string{}, rules[in.ID]...)})
 	}
 	return out
@@ -800,7 +806,7 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 		}
 		entry["assertions"] = checks
 		entry["assertionSource"] = ref.AssertionSource
-	} else if h.reviewedWithoutChecks(ref) {
+	} else if h.reviewedWithoutChecks(ref) || h.datasets != nil && ref.AssertionSource == "polish" {
 		entry["assertionSource"] = "reviewed"
 	} else {
 		entry["assertionSource"] = "none"
@@ -869,15 +875,21 @@ func (h *ruleConfigMCPHandler) renderAliases() map[string][]string {
 	return out
 }
 
-// styleCardEntries returns the style cards (S1, S2…); none in group stages.
+// styleCardEntries returns the style cards (S1, S2…). A group split by rules
+// sees none; one split by datasets sees the display rules of its datasets,
+// which belong in the processing it does.
 func (h *ruleConfigMCPHandler) styleCardEntries() []body {
-	if h.stage == unitStageGroup {
+	if h.stage == unitStageGroup && h.datasets == nil {
 		return []body{}
 	}
 	opt := h.ruleOptimization()
 	out := make([]body, 0, len(opt.StyleCards))
 	for i, card := range opt.StyleCards {
-		entry := h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, h.cardDatasets(card))
+		ids := h.ownDatasets(h.cardDatasets(card))
+		if h.datasets != nil && (card.Category != engine.CardDisplay || len(ids) == 0) {
+			continue
+		}
+		entry := h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, ids)
 		h.cardKind(entry, card)
 		out = append(out, entry)
 	}
@@ -1207,19 +1219,23 @@ func (h *ruleConfigMCPHandler) metricCardRefs() []logicCardRef {
 // metricRef 是第 i 项指标需求在上下文与加工步骤中的编号。
 func metricRef(i int) string { return "M" + strconv.Itoa(i+1) }
 
-// metricEntries 是上下文中的指标需求：名称、说明、口径来源与适用数据集（d1…）。分组阶段不处理。
+// metricEntries 是上下文中的指标需求：名称、说明、口径来源与适用数据集（d1…）。按规则分组时不处理，按数据集分组时只列本组的。
 func (h *ruleConfigMCPHandler) metricEntries() []body {
-	if h.stage == unitStageGroup {
+	if h.stage == unitStageGroup && h.datasets == nil {
 		return nil
 	}
 	var out []body
 	for i, m := range h.ruleOptimization().Metrics {
+		ids := h.ownDatasets(h.cardDatasets(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}}))
+		if h.datasets != nil && len(ids) == 0 {
+			continue
+		}
 		entry := body{"id": metricRef(i), "name": m.Name, "instruction": m.Instruction, "basis": m.Basis}
 		if m.Note != "" {
 			entry["note"] = m.Note
 		}
 		if len(m.DatasetIDs) > 0 {
-			entry["datasets"] = h.cardDatasets(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}})
+			entry["datasets"] = ids
 		}
 		out = append(out, entry)
 	}
@@ -1231,7 +1247,7 @@ func (h *ruleConfigMCPHandler) metricEntries() []body {
 // 未标类别的旧润色与原始草稿无法区分展示与渲染，样式卡片仍只在结论中落实。
 func (h *ruleConfigMCPHandler) chainCardRefs() []logicCardRef {
 	refs := h.scopedCardRefs()
-	if h.stage == unitStageGroup {
+	if h.stage == unitStageGroup && h.datasets == nil {
 		return refs
 	}
 	for i, card := range h.ruleOptimization().StyleCards {
@@ -1239,7 +1255,7 @@ func (h *ruleConfigMCPHandler) chainCardRefs() []logicCardRef {
 			refs = append(refs, logicCardRef{ID: "S" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)})
 		}
 	}
-	return append(refs, h.metricCardRefs()...)
+	return h.limitDatasets(append(refs, h.metricCardRefs()...))
 }
 
 // runVerification checks the current processing against the rules that belong
@@ -1267,12 +1283,15 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 			a.Conditions = conds
 		}
 	}
+	processed := h.stageProcessed()
 	h.mu.Lock()
-	processed := slices.Clone(h.processed)
 	waivers := maps.Clone(h.waivers)
 	h.mu.Unlock()
-	report := verifyProcessing(cards, h.job.inputs, processed, waivers)
+	report := verifyProcessing(cards, h.stageInputs(), processed, waivers)
 	for _, issue := range h.pinnedIssues("") {
+		if !slices.ContainsFunc(processed, func(p *processedDataset) bool { return p.ID == issue.Dataset }) {
+			continue // 其他分组的结果由该分组修正
+		}
 		report.fail(issue.Code, issue.RuleRef, issue.Dataset, "", issue.Message)
 		report.Status = verificationFailed
 	}
@@ -1403,8 +1422,10 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions:
 		return mcpToolError(body{"error": fmt.Sprintf("assertions must contain 1 to %d entries", engine.MaxCardAssertions)})
 	}
+	// 按数据集分组时，其他分组可能已对同一条规则加工，只核对本组的结果。
+	built := h.stageProcessed()
 	h.mu.Lock()
-	for _, p := range h.processed {
+	for _, p := range built {
 		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return slices.Contains(ruleRefs(s.RuleRef), ruleRef) }) {
 			h.mu.Unlock()
 			return mcpToolError(body{"error": fmt.Sprintf("%s 已在 %s 中加工；断言须在加工该规则之前声明", ruleRef, p.ID)})
@@ -1490,7 +1511,23 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	if h.declared == nil {
 		h.declared = map[string][]engine.RuleAssertion{}
 	}
-	h.declared[ruleRef] = accepted
+	if h.datasets == nil {
+		h.declared[ruleRef] = accepted
+	} else {
+		// 各数据集分组分别声明：保留其他分组的断言，本组的逐个指明数据集，互不影响。
+		kept := slices.DeleteFunc(slices.Clone(h.declared[ruleRef]), func(a engine.RuleAssertion) bool { return h.datasets[a.DatasetID] })
+		for _, a := range accepted {
+			a.ID = fmt.Sprintf("g%d%s", h.group, a.ID)
+			targets := []string{a.DatasetID}
+			if a.DatasetID == "" {
+				targets = card.Datasets
+			}
+			for _, a.DatasetID = range targets {
+				kept = append(kept, a)
+			}
+		}
+		h.declared[ruleRef] = kept
+	}
 	h.mu.Unlock()
 	out := body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，加工完成后 verify_processing 与结论提交都会按这些断言核对。"}
 	if len(scoped) > 0 {
@@ -1563,7 +1600,7 @@ func (h *ruleConfigMCPHandler) cachedColumnTotals(id string, columns []engine.Co
 // processed datasets. Raw rows the agent never saw are left out, so a figure
 // cannot be "traced" to an unrelated cell by coincidence.
 func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
-	l := &numberLedger{}
+	l := &numberLedger{datasets: len(h.job.inputs)}
 	l.addText(h.job.design, ledgerRule, "设计思路")
 	addParamsToLedger(l, h.job.params)
 	opt := h.ruleOptimization()

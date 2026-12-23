@@ -89,7 +89,7 @@ func (h *ruleConfigMCPHandler) stageGaps(report *verificationReport) []calculati
 	}
 	gaps := calculationGaps(h.job.optimization, report)
 	if h.stage == unitStageGroup {
-		gaps = slices.DeleteFunc(gaps, func(g calculationGap) bool { return !h.focus[g.Ref] })
+		gaps = slices.DeleteFunc(gaps, func(g calculationGap) bool { return !h.focus[g.Ref] || !h.wholeRule(g.Ref) })
 	}
 	return gaps
 }
@@ -184,7 +184,15 @@ func (h *ruleConfigMCPHandler) recordWaivers(waivers []processingWaiver) (notes 
 		if h.waivers == nil {
 			h.waivers = map[string]processingWaiver{}
 		}
-		h.waivers[waiverKey(w.RuleRef, w.DatasetID)] = w
+		// 按数据集分组时，不指明数据集的理由只对本组有效，不能免除其他分组的加工。
+		if w.DatasetID == "" && h.datasets != nil {
+			for _, id := range datasets {
+				w.DatasetID = id
+				h.waivers[waiverKey(w.RuleRef, id)] = w
+			}
+		} else {
+			h.waivers[waiverKey(w.RuleRef, w.DatasetID)] = w
+		}
 		h.mu.Unlock()
 	}
 	return notes, ""

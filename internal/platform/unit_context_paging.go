@@ -69,6 +69,9 @@ const (
 	unitGroupMaxCards   = 12
 	unitGroupCardBudget = 24 << 10
 	unitMaxGroups       = 6
+	// groupInlineBudget bounds the group drafts the merge context includes in
+	// full; longer drafts are read with get_group_findings.
+	groupInlineBudget = 12 << 10
 	// unitGroupConcurrency bounds the group stages running at once.
 	unitGroupConcurrency = 3
 
@@ -87,9 +90,12 @@ type unitGroupFinding struct {
 }
 
 // unitGroupPlan is one group stage: its number and the logic cards it owns.
+// Datasets is set when the unit is split by dataset (planDatasetGroups): the
+// group then owns those datasets, with every rule that applies to them.
 type unitGroupPlan struct {
-	Group int
-	Cards []string
+	Group    int
+	Cards    []string
+	Datasets []string
 }
 
 // ---------------------------------------------------------------------------
@@ -103,8 +109,15 @@ func (h *ruleConfigMCPHandler) groupView(plan unitGroupPlan) *ruleConfigMCPHandl
 	for _, id := range plan.Cards {
 		focus[id] = true
 	}
+	var datasets map[string]bool
+	for _, id := range plan.Datasets {
+		if datasets == nil {
+			datasets = map[string]bool{}
+		}
+		datasets[id] = true
+	}
 	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, numberMode: h.numberMode,
-		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageGroup, group: plan.Group, focus: focus}
+		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageGroup, group: plan.Group, focus: focus, datasets: datasets}
 }
 
 // mergeView returns the handler of the merge stage, sharing this handler's
@@ -121,14 +134,15 @@ func (h *ruleConfigMCPHandler) scopedCardRefs() []logicCardRef {
 	if h.stage != unitStageGroup {
 		return refs
 	}
-	return slices.DeleteFunc(refs, func(ref logicCardRef) bool { return !h.focus[ref.ID] })
+	return h.limitDatasets(slices.DeleteFunc(refs, func(ref logicCardRef) bool { return !h.focus[ref.ID] }))
 }
 
 // scopeVerification adapts a verification of the scoped cards to a group
 // stage: processing steps that cite another group's rules are not unknown
 // rules, they belong to that group and are checked by the merge stage.
 func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) verificationReport {
-	if h.stage != unitStageGroup {
+	// 按数据集分组时，组内可以看到适用的全部规则，核验结果不必放宽。
+	if h.stage != unitStageGroup || h.datasets != nil {
 		return report
 	}
 	all := map[string]bool{}
@@ -150,6 +164,11 @@ func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) veri
 	return report
 }
 
+// processLimit 是一个阶段同时使用的加工结果集上限：数据集较多时随数量放宽，使每个数据集都能有一份明细和一份汇总。
+func (h *ruleConfigMCPHandler) processLimit() int {
+	return max(mcpProcessMaxDatasets, 2*len(h.job.inputs))
+}
+
 // processQuota decides whether this stage may store one more processed
 // dataset, replacing the one named by replaces (if any), and returns that
 // dataset. It must be called with h.mu held; the error is the message for the
@@ -158,7 +177,7 @@ func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) veri
 //   - Replacing: a group stage may only replace the datasets it built itself,
 //     since the others implement another group's rules; the merge stage and
 //     single-session runs may replace any.
-//   - In-use cap: mcpProcessMaxDatasets active (not replaced) datasets per
+//   - In-use cap: processLimit active (not replaced) datasets per
 //     stage, counting only the stage's own. A replacement does not add one,
 //     so repairing processing is never blocked.
 //   - Hard ceiling: three times the cap per stage, replaced ones included,
@@ -186,19 +205,19 @@ func (h *ruleConfigMCPHandler) processQuota(replaces string) (*processedDataset,
 			active++
 		}
 	}
-	if replaced == nil && active >= mcpProcessMaxDatasets {
+	if replaced == nil && active >= h.processLimit() {
 		scope := "analysis"
 		if h.stage == unitStageGroup {
 			scope = "group"
 		}
 		return nil, fmt.Sprintf("at most %d processed datasets in use per %s; reuse an existing one, or pass replaces to correct one of yours (%s)",
-			mcpProcessMaxDatasets, scope, strings.Join(h.ownActiveIDs(), ", "))
+			h.processLimit(), scope, strings.Join(h.ownActiveIDs(), ", "))
 	}
 	stages := 1
 	if len(h.groupPlans) > 0 {
 		stages = len(h.groupPlans) + 1
 	}
-	if ceiling := mcpProcessMaxDatasets * 3 * stages; len(h.processed) >= ceiling {
+	if ceiling := h.processLimit() * 3 * stages; len(h.processed) >= ceiling {
 		return nil, fmt.Sprintf("at most %d processed datasets per analysis, replaced ones included; reuse the existing ones", ceiling)
 	}
 	return replaced, ""
@@ -271,6 +290,10 @@ func stageName(group int) string {
 func (h *ruleConfigMCPHandler) stageContext(payload body) body {
 	switch h.stage {
 	case unitStageGroup:
+		if h.datasets != nil {
+			payload["stage"] = h.datasetStageContext()
+			break
+		}
 		ids := slices.Sorted(maps.Keys(h.focus))
 		slices.SortFunc(ids, func(a, b string) int { return cardOrdinal(a) - cardOrdinal(b) })
 		payload["stage"] = body{
@@ -280,12 +303,12 @@ func (h *ruleConfigMCPHandler) stageContext(payload body) body {
 			"notice": fmt.Sprintf("本单元逻辑规则较多，已拆分为多个分组子任务。本次为第 %d 组，只负责规则 %s：polishedRules.logicCards 仅列出这些规则。"+
 				"请只为这些规则加工、核验（verify_processing 只核验本组规则），再用 submit_unit_conclusion 提交本组的分析发现（标题写本组主题，板块写本组规则的结论与数据）。"+
 				"本组提交是中间稿，样式规则与最终结构由汇总阶段处理；不要处理其他规则。"+
-				"其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 %d 个自己建立的结果集，replaces 只能替换本组建立的结果集。", h.group, cardRange(ids), mcpProcessMaxDatasets),
+				"其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 %d 个自己建立的结果集，replaces 只能替换本组建立的结果集。", h.group, cardRange(ids), h.processLimit()),
 		}
 	case unitStageMerge:
 		payload["stage"] = body{
 			"kind": unitStageMerge,
-			"notice": "本单元逻辑规则较多，已由分组子任务分别加工、核验并起草了分组发现。请先查看 groupFindings 索引，用 get_group_findings 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后用 submit_unit_conclusion 提交。" +
+			"notice": "本单元规则或数据集较多，已由分组子任务分别加工、核验并起草了分组发现。请先查看 groupFindings 索引，用 get_group_findings 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后用 submit_unit_conclusion 提交。" +
 				"分组发现中的数字都来自分组的加工、查询或计算，已登记在本次数字台账中，可直接沿用，不需要重新查询或重算；分组的计算结果（get_group_findings 的 computed）可直接以 {c…} 引用。" +
 				"只为整合时新出现的派生数字（例如跨组比较）调用 compute，只在需要核对或补充时查询加工结果集（processedDatasets 中的 p 编号）。提交会按全部规则核验。",
 		}
@@ -294,9 +317,17 @@ func (h *ruleConfigMCPHandler) stageContext(payload body) body {
 			payload["missingGroups"] = failed
 			payload["missingGroupNotice"] = "上述分组未能产出分组发现：请在本阶段自行为这些规则加工并核验，或在 verify_processing 的 waivers 中说明原因。"
 		}
-		if summaries := h.compactProcessed(); len(summaries) > 0 {
-			payload["processedDatasets"] = summaries
+		previews := h.resultPreviews(func(*processedDataset) bool { return true })
+		if results := previews["results"].([]body); len(results) > 0 {
+			payload["processedDatasets"] = results
+			payload["processedNotice"] = "processedDatasets 已附各加工结果的数据行，直接以 p 编号与 _row 引用；returnedRows 小于 rowCount 时才需要用 query_dataset 读取其余行。"
+			built := map[string]bool{}
+			for _, result := range results {
+				built[fmt.Sprint(result["source"])] = true
+			}
+			dropSamples(payload, built)
 		}
+		h.inlineFindings(payload)
 	}
 	return payload
 }
@@ -311,15 +342,7 @@ func (h *ruleConfigMCPHandler) compactProcessed() []body {
 		if p.SupersededBy != "" {
 			continue
 		}
-		var rules []string
-		for _, step := range p.Steps {
-			for _, ref := range ruleRefs(step.RuleRef) {
-				if !slices.Contains(rules, ref) {
-					rules = append(rules, ref)
-				}
-			}
-		}
-		out = append(out, body{"id": p.ID, "name": p.Name, "source": p.Source, "rowCount": len(p.Rows), "rules": rules, "builtBy": stageName(h.owners[p.ID])})
+		out = append(out, body{"id": p.ID, "name": p.Name, "source": p.Source, "rowCount": len(p.Rows), "rules": p.citedRules(), "builtBy": stageName(h.owners[p.ID])})
 	}
 	return out
 }
@@ -502,7 +525,7 @@ func (h *ruleConfigMCPHandler) getUnitContextPart(rawArgs json.RawMessage) mcpTo
 	case "logicCards":
 		return pageEntries("logicCards", h.logicCardEntries(), args)
 	case "styleCards":
-		if h.stage == unitStageGroup {
+		if h.stage == unitStageGroup && h.datasets == nil {
 			return mcpToolError(body{"error": "分组子任务不处理样式规则，样式由汇总阶段落实。"})
 		}
 		return pageEntries("styleCards", h.styleCardEntries(), args)
@@ -682,6 +705,7 @@ func (h *ruleConfigMCPHandler) groupFindingIndex() []body {
 		out = append(out, body{
 			"group":        f.Group,
 			"rules":        cardRange(f.Cards),
+			"datasets":     h.groupDatasets(f.Group),
 			"title":        truncateRunes(stripConclusionInlineHTML(f.Report.Title), 120),
 			"headings":     headings,
 			"evidence":     len(f.Report.Evidence),
@@ -691,6 +715,41 @@ func (h *ruleConfigMCPHandler) groupFindingIndex() []body {
 	return out
 }
 
+// groupDatasets 返回一个分组负责的数据集；按规则分组时为空。
+func (h *ruleConfigMCPHandler) groupDatasets(group int) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, plan := range h.groupPlans {
+		if plan.Group == group {
+			return plan.Datasets
+		}
+	}
+	return nil
+}
+
+// inlineFindings 在分组发现不长时随上下文一次给出，省去逐组读取；较长时只留索引，由 get_group_findings 分批读取。
+func (h *ruleConfigMCPHandler) inlineFindings(payload body) {
+	index, _ := payload["groupFindings"].([]body)
+	findings := h.sortedFindings()
+	if len(index) != len(findings) {
+		return
+	}
+	details := make([]body, len(findings))
+	for i, f := range findings {
+		details[i] = body{"sections": f.Report.Sections}
+		if computed := h.groupComputed(f.Group); len(computed) > 0 {
+			details[i]["computed"] = computed
+		}
+	}
+	if len(findings) == 0 || encodedSize(details) > groupInlineBudget {
+		return
+	}
+	for i := range index {
+		maps.Copy(index[i], details[i])
+	}
+	payload["groupFindingsNotice"] = "groupFindings 已附各组的完整发现（sections 与 computed），不需要再调用 get_group_findings。"
+}
+
 // missingGroups lists the planned groups with no draft, with their rules.
 func (h *ruleConfigMCPHandler) missingGroups() []body {
 	h.mu.Lock()
@@ -698,7 +757,11 @@ func (h *ruleConfigMCPHandler) missingGroups() []body {
 	var out []body
 	for _, plan := range h.groupPlans {
 		if h.groupFindings[plan.Group] == nil {
-			out = append(out, body{"group": plan.Group, "rules": cardRange(plan.Cards)})
+			entry := body{"group": plan.Group, "rules": cardRange(plan.Cards)}
+			if len(plan.Datasets) > 0 {
+				entry["datasets"] = plan.Datasets
+			}
+			out = append(out, entry)
 		}
 	}
 	return out
@@ -852,6 +915,7 @@ func (s *Server) runStagedUnitAnalysis(ctx context.Context, job *unitAnalysisJob
 
 	// Group stages never write into the caller's conclusion stream: only the
 	// merge stage produces the conclusion the caller sees.
+	grouped := job.timings.track("groups")
 	groupCtx := withoutConclusionRelay(ctx)
 	errs := make([]error, len(plans))
 	var wg sync.WaitGroup
@@ -867,9 +931,8 @@ func (s *Server) runStagedUnitAnalysis(ctx context.Context, job *unitAnalysisJob
 				return
 			}
 			defer func() { <-slots }()
-			label := fmt.Sprintf("分组 %d/%d（%s）", plan.Group, len(plans), cardRange(plan.Cards))
-			notes := append(slices.Clone(job.missing),
-				fmt.Sprintf("分组子任务：只负责逻辑规则 %s，提交本组分析发现即可。", cardRange(plan.Cards)))
+			label := fmt.Sprintf("分组 %d/%d（%s）", plan.Group, len(plans), plan.scope())
+			notes := append(slices.Clone(job.missing), plan.task())
 			_, errs[i] = run(groupCtx, handler.groupView(plan), label, notes)
 			if errs[i] == nil && handler.groupFinding(plan.Group) == nil {
 				errs[i] = invalidPiOutput()
@@ -877,6 +940,7 @@ func (s *Server) runStagedUnitAnalysis(ctx context.Context, job *unitAnalysisJob
 		}()
 	}
 	wg.Wait()
+	grouped()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -887,12 +951,14 @@ func (s *Server) runStagedUnitAnalysis(ctx context.Context, job *unitAnalysisJob
 	}
 	for i, err := range errs {
 		if err != nil {
-			slog.WarnContext(ctx, "unit group stage failed", "group", plans[i].Group, "rules", cardRange(plans[i].Cards), "error", err)
+			slog.WarnContext(ctx, "unit group stage failed", "group", plans[i].Group, "scope", plans[i].scope(), "error", err)
 		}
 	}
 
 	notes := append(slices.Clone(job.missing), "汇总阶段：读取各分组发现，整合成完整的单元结论后提交。")
+	merged := job.timings.track("merge")
 	report, err := run(ctx, handler.mergeView(), "汇总", notes)
+	merged()
 	if err == nil && report != nil {
 		return report, nil
 	}

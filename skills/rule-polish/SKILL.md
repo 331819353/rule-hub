@@ -13,7 +13,7 @@ description: Polish a Rule Hub analysis unit's logic and style rule drafts into 
 
 1. 调用 `get_polish_context`，读取分析单元名称（`title`）、规则草稿 `drafts`（`logic` 与 `style`，每条含 `ruleId`、`instruction`，以及可选的适用数据集 `datasetIds` / `excludedDatasetIds`）、数据集名称 `datasets`、字段字典 `datasetFields`（字段 `field`、业务标签 `label`、类型、少量样例取值 `sampleValues`、接口固有入参 `apiInputs`、`unavailable` 标记）与可引用的参数 `parameters`。一切以返回内容为准，不要猜测字段或取值。
 2. 逐条理解草稿，按下文「四类规则」拆分并润色成卡片；需要时为逻辑卡片写断言与表述断言。
-   - **重新润色**：上下文含 `previous`（已生成的润色规则：`summary`、`logicCards`、`styleCards`、`conflicts`）时，以它为基线增强，而不是从头重写：保留仍然正确的卡片与断言，按草稿的最新内容补齐或修正。
+   - **重新润色**：上下文含 `previous`（已生成的润色规则：`summary`、`logicCards`、`styleCards`、`conflicts`）时，以它为基线增强，而不是从头重写：保留仍然正确的卡片与断言，按草稿的最新内容补齐或修正。草稿没有修改、建议也没有涉及的规则，卡片的 `instruction`、类别与适用数据集逐字沿用 `previous`，不要改写措辞：平台据此判断哪些数据集没有变化，可以沿用上次的加工步骤。
    - 上下文另含 `suggestion`（用户对已生成规则的修改建议）时，逐条落实到对应卡片（改写指令、拆分或合并卡片、调整类别、补充样式渲染规则等），并在 `changes` 中写明按建议做了哪些修改。建议与草稿原意明显矛盾时，以草稿为准，在 `changes` 中说明未采纳的原因。
    - 原始草稿始终是规则的依据：增强后的卡片仍须覆盖每条启用草稿，`sourceRuleIds` 指向草稿的 `ruleId`。
 3. **整理指标需求**：上下文含 `design`（设计思路）时，找出它要求结论给出的指标，写入 `metrics`（见「指标需求」）；没有 `design` 时不要提交 `metrics`。单元可以只有设计思路、没有规则草稿：此时 `logicCards` 与 `styleCards` 提交空数组，只整理指标需求，不要自行补写规则。

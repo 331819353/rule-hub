@@ -68,6 +68,8 @@ type Server struct {
 	// comments 缓存来源表的字段注释，供图形卡片显示中文名称。
 	comments     commentCache
 	tokenLimiter authTokenLimiter
+	// reads 限制单元预览并行读取数据集时多占的平台连接。
+	reads readSlots
 }
 
 func (s *Server) ConfigureSceneSearch(endpoint, model, apiKey string) error {

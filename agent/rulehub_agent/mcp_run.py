@@ -410,6 +410,7 @@ class RunState:
         self.stage = "planning"
         self.turns = 0
         self.tool_calls = 0
+        self.tool_seconds = 0.0  # 等待平台工具的合计时间；运行总时间减去它，大致就是模型用时
         self.submissions = 0
         self.rejected = 0
         self.tool_errors = 0
@@ -735,7 +736,10 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.log(f"调用「{label}」{'：' + summary if summary else ''}", "executing", step=tool_step(name))
         started = time.monotonic()
         try:
-            result = await run.client.call_tool(name, args)
+            try:
+                result = await run.client.call_tool(name, args)
+            finally:
+                run.tool_seconds += time.monotonic() - started
         except McpError as exc:
             if exc.status in (401, 403):
                 # 执行令牌失效：记下后返回错误结果，下一次请求模型前结束运行。
@@ -1119,5 +1123,5 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
                 "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens,
-                "durationMs": int((time.monotonic() - run.started) * 1000), "trace": run.trace,
+                "durationMs": int((time.monotonic() - run.started) * 1000), "toolMs": int(run.tool_seconds * 1000), "trace": run.trace,
                 **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))

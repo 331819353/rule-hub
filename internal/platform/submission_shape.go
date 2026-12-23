@@ -246,6 +246,18 @@ func emptyRender(v any) bool {
 	return !bold && strings.TrimSpace(scalarText(r["color"])) == "" && strings.TrimSpace(scalarText(r["badge"])) == ""
 }
 
+// leadingJSON 取出文字开头的完整 JSON 值。模型偶尔在末尾多写括号或引号，这类多余符号可以忽略；
+// 之后还有其他内容时不猜测，返回 false。
+func leadingJSON(text string) (json.RawMessage, bool) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	var value json.RawMessage
+	if decoder.Decode(&value) != nil {
+		return nil, false
+	}
+	rest := text[decoder.InputOffset():]
+	return value, strings.Trim(rest, " \t\r\n]}\",") == ""
+}
+
 // decodeEncodedArguments 还原被编码成字符串的列表与对象参数。只处理工具声明为 array 或 object 的顶层参数，
 // 声明为文字的参数即使内容像 JSON 也保持原样。在 MCP 入口统一处理，各技能不必分别容错。
 func decodeEncodedArguments(raw json.RawMessage, schema body) json.RawMessage {
@@ -262,8 +274,11 @@ func decodeEncodedArguments(raw json.RawMessage, schema body) json.RawMessage {
 		if opening == "" || json.Unmarshal(value, &text) != nil {
 			continue
 		}
-		if text = strings.TrimSpace(text); strings.HasPrefix(text, opening) && json.Valid([]byte(text)) {
-			args[key], changed = json.RawMessage(text), true
+		if text = strings.TrimSpace(text); !strings.HasPrefix(text, opening) {
+			continue
+		}
+		if value, ok := leadingJSON(text); ok {
+			args[key], changed = value, true
 		}
 	}
 	if !changed {

@@ -70,6 +70,8 @@ type ledgerEntry struct {
 type numberLedger struct {
 	entries []ledgerEntry
 	sealed  bool
+	// datasets 是单元实际纳入的数据集数量，只用于核对「12 个数据集」这种写法，不作为其他数字的出处。
+	datasets int
 	// prove 在台账中找不到数字时，按句中点名的对象与运算用语验算，返回依据说明；见 derived_figures.go。
 	prove func(text string, n displayedNumber) string
 }
@@ -569,6 +571,14 @@ func conclusionTexts(report *topicConclusionReport) [][2]string {
 // unitConversion 匹配计量单位之间的换算说明。
 var unitConversion = regexp.MustCompile(`1\s*(?:千|万|亿)元\s*(?:[=＝]|等于|即|合)\s*(?:10,?000|1,?000|100,?000,?000)\s*元`)
 
+// datasetCountUnit 匹配数字之后的「个数据集」「个主题数据集」。
+var datasetCountUnit = regexp.MustCompile(`^\s*个\s*(主题|业务|指标|授权)?数据集`)
+
+// countsDatasets 判断数字是否在说明单元的数据集数量，且与实际数量相同。
+func (l *numberLedger) countsDatasets(runes []rune, n displayedNumber) bool {
+	return l.datasets > 0 && n.value == float64(l.datasets) && n.scale == 1 && !n.percent && datasetCountUnit.MatchString(string(runes[n.end:]))
+}
+
 // checkConclusionNumbers reconciles every quantity in the report's visible
 // text against the ledger.
 func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger, mode string) *numberCheckReport {
@@ -608,7 +618,9 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				continue
 			}
 			source := ""
-			if e, ok := ledger.match(n); ok {
+			if ledger.countsDatasets(runes, n) {
+				source = "本单元数据集数量"
+			} else if e, ok := ledger.match(n); ok {
 				source = e.label
 			} else if ledger.prove != nil && !isCell {
 				source = ledger.prove(text, n)

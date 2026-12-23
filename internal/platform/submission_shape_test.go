@@ -87,10 +87,12 @@ func TestDecodeEncodedArguments(t *testing.T) {
 	schema := body{"type": "object", "properties": body{"cards": body{"type": "array"}, "note": body{"type": "string"}}}
 	for raw, want := range map[string]string{
 		`{"cards":"[{\"v\":12345678901234567.89}]"}`: `{"cards":[{"v":12345678901234567.89}]}`,
-		`{"note":"[1]"}`:  `{"note":"[1]"}`,
-		`{"cards":"[未完"}`: `{"cards":"[未完"}`,
-		`{"cards":[1]}`:   `{"cards":[1]}`,
-		`bad`:             `bad`,
+		`{"note":"[1]"}`:            `{"note":"[1]"}`,
+		`{"cards":"[未完"}`:           `{"cards":"[未完"}`,
+		`{"cards":[1]}`:             `{"cards":[1]}`,
+		`{"cards":"[1]]}"}`:         `{"cards":[1]}`,
+		`{"cards":"[1],\"b\":[2]"}`: `{"cards":"[1],\"b\":[2]"}`,
+		`bad`:                       `bad`,
 	} {
 		if got := string(decodeEncodedArguments([]byte(raw), schema)); got != want {
 			t.Errorf("%s → %s，应为 %s", raw, got, want)

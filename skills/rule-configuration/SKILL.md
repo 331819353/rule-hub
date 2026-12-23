@@ -16,9 +16,12 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
    - 切勿猜测数据集标识、字段名或业务口径，一切以 `get_unit_context` 返回为准。
    - **已加工数据（`dataStage` 为 `compiled`）**：`datasets` 是已发布算子链的最终结果，本次不提供加工、断言与核验工具。跳过第 3 步，直接读取或用 `query_dataset` 查询结果，按设计思路撰写并提交；遵守 `dataNotice` 的要求。
    - **上下文较大时分批读取**：若返回 `contextPaging`，说明内容已分层返回——`designMarkdown` 可能只是开头部分（附 `designOutline` 标题大纲与 `designPaging.nextOffset`），`polishedRules` 可能只是规则索引（编号、标题、断言数量），`datasets` 可能省略样例行。此时用 `get_unit_context_part` 按需读取：`part="design"` + `offset` 续读设计思路；`part="logicCards"`/`"styleCards"` + `ids`（如 `["L3","L4"]`）读取规则的完整说明与断言；`part="fieldNotes"` 读取字段提示。**处理某条规则前先读取它的完整内容**，读过的内容不要重复读取；返回 `nextOffset` 表示还有后续内容。
-   - **分组子任务与汇总阶段**：规则很多的单元会被平台拆成多个分组子任务和一个汇总阶段，`get_unit_context` 的 `stage` 字段会说明当前所处阶段：
+   - **分组子任务与汇总阶段**：规则或数据集很多的单元会被平台拆成多个分组子任务和一个汇总阶段，`get_unit_context` 的 `stage` 字段会说明当前所处阶段：
      - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 20 个自己建立的结果集，`replaces` 只能替换本组建立的结果集，不要替换其他分组的。
-     - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings` 索引，用 `get_group_findings(group)` 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后提交；分组发现中的数字已登记在数字台账中，可直接沿用，不必重新查询或重算；分组的计算结果（`get_group_findings` 返回的 `computed`）可直接以 `{c…}` 引用，只为整合时新出现的派生数字调用 `compute`。分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可在需要核对或补充时查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
+     - `stage.kind = "group"` 且带有 `stage.otherDatasets`：本单元按数据集拆分，本组只负责 `datasets` 列出的数据集及其适用的全部规则，包括展示规则（`S` 编号）与指标（`M` 编号）。`otherDatasets` 由其他分组负责，只在规则要求关联时读取，不要为它们加工，也不要在发现中描述它们。
+     - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings`：已附 `sections` 时直接使用，只有索引时用 `get_group_findings(group)` 逐组读取。`processedDatasets` 已附结果行时直接引用，不要重新查询。然后整合成一份完整、不重复的单元结论，落实样式规则后提交；分组发现中的数字已登记在数字台账中，可直接沿用，不必重新查询或重算；分组的计算结果（`get_group_findings` 返回的 `computed`）可直接以 `{c…}` 引用，只为整合时新出现的派生数字调用 `compute`。分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可在需要核对或补充时查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
+   - **辅助列如实命名**：`window` 的 `lag` 带出的是上一期的数值，别名写成「上期…」，不要写成「环比」「同比」；后者只用于变化率或变化量，否则独立重算会把两者当成同一指标比较并误报差异。
+   - **沿用上次结果**：返回 `reusedResults` 时，其中的数据集规则没有变化，平台已按上次的步骤在本次数据上重新加工并核验通过。不要为这些数据集重新调用 `process_dataset`，直接用 `results` 中的数据行与 `p` 编号撰写、引用；只加工 `notice` 列出的其余数据集，结论仍须覆盖全部数据集。
    - 对话较长时，平台可能把较早的工具结果替换为一行「已省略」说明；其中的数据仍保存在平台，需要时用相同工具重新读取，**不要凭记忆引用被省略结果中的数字**。
    - **规则中的“当前产业”“分析月份”“本次请求的组织”等以 `parameters` 为准**，不要从数据里猜：条件值写 `"{param:编码}"`（`in` 可写成列表），表达式与 `compute` 中写 `{param:编码}`；日期类参数可用 `{param:编码.year}`、`{param:编码.month}`、`{param:编码.day}` 取年、月、日（例如当前月份的序号），`{param:编码.prev_month}`、`{param:编码.prev_year}` 取上一个月、去年同期（格式与参数值相同，如 `2026-11` → `2026-10`、`2025-11`），环比、同比、「上月有本月无」类规则直接用它筛选基期，不要对期间文本做加减。
 
@@ -51,6 +54,9 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - 平台返回相近的算子时先核对，适用就直接用；不适用再在 `rejected` 写明原因后提交。
      - 一次编排最多两个，等待期间不需要做别的。开发失败或次数用完时改用其他方式；仍无法实现的规则在结论中如实说明，**不要编造结果**。
    - 逐个数据集、逐条 `logicCards` 规划加工：规则涉及的筛选、分类/标签、派生指标、分组汇总、排序与 Top-N，都用 `process_dataset` 的声明式步骤表达，由服务端确定性执行，**不要在脑中加工数据**。
+     - **先归类，再批量加工**：动手前按 `datasetRules` 的适用规则与字段结构把数据集归类。同类数据集（步骤相同，只是字段名或取值不同）**一次提交**：`datasets` 列出这些数据集，`steps` 只写一套，平台为每个数据集各自生成结果集。因数据集而异的字段名、别名或取值在步骤中写 `[[名称]]`，在各项的 `vars` 中填写。例如 `{"datasets":[{"dataset":"d1","vars":{"指标":"收入"}},{"dataset":"d2","vars":{"指标":"利润"}}],"name":"逐月趋势","steps":[{"op":"aggregate","ruleRef":"L1","groupBy":["月份"],"metrics":[{"alias":"[[指标]]合计","op":"sum","field":"[[指标]]"}]}]}`。不要为同类数据集逐个重写步骤。
+     - 规则适用范围不同的数据集分开成批。返回的 `failed` 只列出错的数据集，其余已保存；只修正并重交出错的那些，修正已有结果时在各项中填 `replaces`。
+     - 结构不同但互不依赖的加工、查询，在**同一轮**一起调用，不要一轮只调用一个。
      - `filter`：`conditions` + `match`（`all` 同时满足 / `any` 满足任一）；
      - `derive`：`field` + `expr`（表达式，用 `{字段}` 引用字段，支持 `+ - * / ( )`、`round(x,n)`、`abs(x)`、`pct(a,b)`、`growth(a,b)`、`min(…)`、`max(…)`、`range_min(i,j,v1,…,vn)` / `range_max(…)`、`if(条件,a,b)`、`days_between({开始},{结束})`、`hours_between({开始},{结束})`、`is_null(x)` / `is_not_null(x)`（为空/非空时为 1）；`null` 表示空值，如 `if({目标} == 0, null, {实际} / {目标})`；不支持 SQL 的 `is null` 写法），或 `field` + `cases`/`default`（按条件分类、打标签）；
      - `aggregate`：`groupBy` + `metrics`（`count`、`sum`、`avg`、`min`、`max`、`median`（中位数，偶数个取中间两个的平均）、`count_distinct`、`ratio_of_sums`）。**比率类指标（转化率、毛利率、完成率、不良率）汇总到分组时用 `ratio_of_sums`**：`field` 为分子、`denominator` 为分母、`scale` 为倍数（百分比写 100），得到 sum(分子)/sum(分母)*scale 的整体比率；不要对各行比率 `sum` 或 `avg`，平台会判为失败或提示；

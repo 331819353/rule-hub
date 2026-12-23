@@ -117,6 +117,9 @@ type unitAnalysisJob struct {
 	fullRows bool
 	// detached 为真时，编排在后台任务中执行，不受连接等待时间限制（见 unitDetachedAttemptBudget）。
 	detached bool
+	// timings 记录各阶段耗时，只在单元预览中启用；failed 表示没有得到结论，随耗时写入日志。
+	timings *unitTimings
+	failed  bool
 	// compiled 为真时，inputs 是已发布算子链的计算结果，只按设计思路撰写、不再加工（见 compiled_writing.go）。
 	compiled bool
 	// requirements 是发布时确认的规则文字，仅撰写任务使用：加工规则不再执行，但其中对金额单位的要求仍约束结论。
@@ -131,6 +134,9 @@ type unitAnalysisJob struct {
 	develop operatorDeveloper
 	// developed 是本次编排开发的算子。
 	developed []developedOperator
+	// ruleState 是本次编排依据的规则摘要，previous 是可供沿用的上次编排，都只用于编排预览（见 unit_incremental.go）。
+	ruleState *ruleState
+	previous  *incrementalBase
 }
 
 // statedText 返回设计思路与规则的原文。业务人员已写明的因素和说法可以在结论中沿用，不要求数据再次证明。
@@ -367,19 +373,37 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		return nil, issue(422, "CALCULATION_INCOMPLETE", unreachableMessage(gaps, job.missing), "/datasets")
 	}
 
+	plans := handler.planUnitGroups()
+	// 按规则分组时各组只看得到自己的规则，不使用沿用的结果。
+	if len(plans) == 0 {
+		if n := handler.seedUnchanged(ctx); n > 0 {
+			if err := rulePreviewStep(ctx, "executing", "analyze", seedNotice(n, len(job.inputs)-n)); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Units whose logic rules are too many for one session run as group
 	// stages plus a merge stage (see unit_context_paging.go).
 	// 独立重算与编排同时进行，等待时间基本不增加。
 	recomputed := s.startChainRecompute(ctx, job)
 	var report *topicConclusionReport
 	var err error
-	if plans := handler.planUnitGroups(); len(plans) > 0 {
+	orchestrated := job.timings.track("orchestrate")
+	if len(plans) == 0 {
+		plans = handler.planDatasetGroups()
+	}
+	if len(plans) > 0 {
+		slog.InfoContext(ctx, "unit analysis split", "request_id", job.requestID, "title", job.title, "groups", len(plans), "by_dataset", len(plans[0].Datasets) > 0)
 		report, err = s.runStagedUnitAnalysis(ctx, job, handler, plans, runStage)
 	} else {
 		report, err = runStage(ctx, handler, "", job.missing)
 	}
+	orchestrated()
 	if err == nil && report != nil && job.orchestrating {
+		repaired := job.timings.track("repair")
 		report, err = repairCalculations(ctx, job, handler, report, runStage)
+		repaired()
 	}
 	if err == nil && report != nil && job.orchestrating {
 		// 没有实现核心计算时，不再复核替代分析的文字，也不把它写入预览、缓存或链路版本。
@@ -395,7 +419,9 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 				if bound := handler.boundUnitBrief(ctx, report); bound != nil {
 					report = bound
 				} else {
+					reviewed := job.timings.track("review")
 					report = s.reviewUnitConclusion(ctx, handler, report)
+					reviewed()
 				}
 			}
 			if reason := handler.limitedOutputProblem(report); reason != "" {
@@ -405,6 +431,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		}
 	}
 	if recomputed != nil {
+		defer job.timings.track("recompute_wait")()
 		if err != nil || report == nil {
 			recomputed(nil)
 		} else if report.ChainRecompute = recomputed(handler); report.ChainRecompute != nil && report.ChainRecompute.Status == recomputeDiffer {
@@ -419,6 +446,7 @@ type cachedUnitPreview struct {
 	Report      *topicConclusionReport `json:"report"`
 	Datasets    []body                 `json:"datasets"`
 	TableScopes map[string]string      `json:"tableScopes,omitempty"`
+	RuleState   *ruleState             `json:"ruleState,omitempty"`
 }
 
 func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code string, unitConfig json.RawMessage, drafts ruleDrafts, opt *engine.RuleOptimization, grantScope string, parameterAssets map[string]parameterAsset, params map[string]any, useBoundUnit bool) dailyCacheEntry {
@@ -486,6 +514,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			DraftRevision: scene.DraftRevision,
 			ChainDigest:   chainDigest(scene.Config),
 			TableScopes:   cached.TableScopes,
+			RuleState:     cached.RuleState,
 		}, cached.QueriedAt)
 		return s.withUnitCharts(rq, scene.Config, result), 200, nil
 	}
@@ -525,6 +554,20 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	// 与读取数据同时进行：补齐算子向量，并提前计算规则的查询向量。
 	s.operatorVectors.index(s, rq.tenant.ID, rq.account.user, scripts.all())
 	s.prepareOperatorQueries(job)
+	timings := &unitTimings{}
+	job.timings = timings
+	defer func() { timings.log(ctx, cfg.Name, len(datasets), time.Since(started), failure != nil || job.failed) }()
+	// 未配置结果表的数据集不读取；其余并行读取，仍按原顺序处理结果，编号与提示顺序不变。
+	var readable []string
+	for _, ds := range datasets {
+		if ds.TableID != "" {
+			readable = append(readable, ds.DatasetID)
+		}
+	}
+	reading := time.Now()
+	reads, stopReads := s.readAnalysisDatasets(rq, cfg, readable, input.Params)
+	defer stopReads()
+	var slowest time.Duration
 	var (
 		samples  []effectSample
 		statuses = make([]body, 0, len(datasets))
@@ -541,7 +584,11 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			job.missing = append(job.missing, "「"+name+"」（尚未配置结果表）")
 			continue
 		}
-		sample, partial, err := s.readAnalysisDataset(rq, cfg, ds.DatasetID, input.Params)
+		read := <-reads[0]
+		reads = reads[1:]
+		sample, partial, err := read.sample, read.partial, read.err
+		slowest = max(slowest, read.elapsed)
+		timings.add("read_total", read.elapsed)
 		if err != nil {
 			if ctx.Err() != nil || asProblem(err).Status == 403 {
 				return nil, 0, err
@@ -571,6 +618,8 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 		run.SourceRows += len(sample.Rows)
 		status["status"], status["rows"] = "processed", len(sample.Rows)
 	}
+	timings.add("read", time.Since(reading))
+	timings.add("read_slowest", slowest)
 	if len(job.inputs) == 0 {
 		if first != nil {
 			return nil, 0, first
@@ -590,6 +639,12 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if kind == "scenes" {
 		job.orchestrating, job.detached = true, detached
 		job.develop = s.operatorDeveloperFor(rq, cfg.Name)
+		configured := map[string]engine.Dataset{}
+		for _, ds := range datasets {
+			configured[rulePreviewScope(cfg, ds.DatasetID)] = ds
+		}
+		job.ruleState = newRuleState(job, configured)
+		job.previous = s.previousOrchestration(rq, kind, scene.Code)
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
 	if len(job.developed) > 0 {
@@ -606,10 +661,28 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			return nil, 0, err
 		}
 		p := asProblem(err)
+		job.failed = true
 		return body{"unitConclusion": nil, "datasets": statuses, "conclusionError": conclusionFailureMessage(p), "conclusionCode": p.Code, "requestId": rq.id}, 200, nil
 	}
 	run.Steps, run.OutputRows = reportRunStats(report)
 	return s.finishUnitPreview(rq, kind, scene, datasets, samples, statuses, job, report, originalScope, started, previewCache, input.Refresh)
+}
+
+// previousOrchestration 读取当前操作人上次的编排，供增量编排沿用；没有可用记录时返回 nil。读取失败只影响速度，不中断编排。
+func (s *Server) previousOrchestration(rq *request, kind, code string) *incrementalBase {
+	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, kind, code)
+	if err != nil {
+		slog.WarnContext(rq.r.Context(), "load previous orchestration", "code", code, "error", err)
+	}
+	if err != nil || !found || record.Meta.RuleState == nil {
+		return nil
+	}
+	raw, _ := json.Marshal(record.Result["unitConclusion"])
+	var report *topicConclusionReport
+	if json.Unmarshal(raw, &report) != nil || report == nil {
+		return nil
+	}
+	return &incrementalBase{state: record.Meta.RuleState, report: report}
 }
 
 // finishUnitPreview 复查版本与授权、核对样本后交付预览结果，并写入当日缓存与历史预览。
@@ -640,6 +713,7 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 				Report:      report,
 				Datasets:    statuses,
 				TableScopes: tableScopes,
+				RuleState:   job.ruleState,
 			}
 			if refresh {
 				previewCache.overwrite(rq, cacheVal)
@@ -651,6 +725,7 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 			DraftRevision: scene.DraftRevision,
 			ChainDigest:   chainDigest(scene.Config),
 			TableScopes:   tableScopes,
+			RuleState:     job.ruleState,
 		}, generatedAt)
 	}
 	return s.withUnitCharts(rq, scene.Config, result), 200, nil

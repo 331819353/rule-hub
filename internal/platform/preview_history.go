@@ -19,6 +19,8 @@ type previewHistoryMeta struct {
 	TableScopes   map[string]string `json:"tableScopes,omitempty"`
 	// ChainDigest 是生成预览时影响算子链路的配置摘要，发布时据此判断预览是否仍然有效。
 	ChainDigest string `json:"chainDigest,omitempty"`
+	// RuleState 是各规则与数据集的摘要，下次编排据此沿用没有变化的部分（见 unit_incremental.go）。
+	RuleState *ruleState `json:"ruleState,omitempty"`
 }
 
 type previewHistoryRecord struct {
