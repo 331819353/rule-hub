@@ -1,6 +1,6 @@
 ---
 name: analysis-topic
-description: Synthesize a topic-level final business conclusion, arranged by the topic design, from every analysis unit's conclusion and rule-processed datasets using MCP tools (get_topic_context, get_unit_conclusions, query_dataset, compute, submit_topic_conclusion).
+description: Synthesize a topic-level final business conclusion, arranged by the topic design, from every analysis unit's conclusion and rule-processed datasets using MCP tools (get_topic_context, get_unit_conclusions, query_dataset, compute, save_topic_section, submit_topic_conclusion).
 ---
 
 # 分析主题综合技能（Analysis Topic）
@@ -52,7 +52,13 @@ description: Synthesize a topic-level final business conclusion, arranged by the
    - **不遗漏单元**：每个有结论的单元至少写出一条带具体数值的发现，并点明单元名称或指标名称；与分析意图关系较小的单元可以写得简短，不能整个略去。设计思路限定了板块或内容时，把相关单元的发现并入已有板块；确实与设计思路无关的单元才可以不写。平台在提交时核对，漏写的单元会退回补充。
    - 设计思路关注的指标、分级或阈值，如果数据支持，就用真实数值说明结果；数据缺失时简短注明暂缺即可。分析中发现的、与设计意图相关的重要异常或风险，可以在设计思路允许的板块和篇幅内写出来。
 
-6. **提交并修正最终主题结论**
+6. **逐板块保存（会话提供 `save_topic_section` 且板块多于两个时）**
+   - 每写完一个板块就调用一次 `save_topic_section`，一轮只保存一个，不要攒到最后。平台立即核对其中的数字；返回 `problems` 时用相同的 `section` 重新保存该板块。
+   - 全部保存后调用 `submit_topic_conclusion`，填写 `title` 与 `references`，`sections` 填空数组，不要重写已保存的板块。
+   - `get_topic_context` 返回 `savedSections` 时，说明上次运行中断前已写好这些板块：直接沿用，只补缺少的部分，然后提交。
+   - 只有一两个板块时直接提交，不必逐个保存。
+
+7. **提交并修正最终主题结论**
    - 调用 `submit_topic_conclusion` 提交主题最终结论（含 `title`、`sections`、`references` 及可选 `tones`）。
    - 提交前自检：正文是否基于单元结论的真实数据写成、而不是复述设计思路原文或示例数值（平台会拒收与设计原文高度重合的内容）；板块是否与 `structureRequirement` 完全一致，没有多余或缺少。
    - **提交时平台核对板块**：设计思路限定了板块时，多出、缺少或乱序都会被退回。按 `structureRequirement` 的要求在每个 section 填写 `designBasis`（逐字摘录要求该板块的设计思路原文，或对应的标题原文），它只供核对、不展示；找不到原文依据的板块应删除，不要编造依据。

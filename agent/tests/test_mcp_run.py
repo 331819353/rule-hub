@@ -423,6 +423,16 @@ async def silent_model() -> None:
     finally:
         mcp_run.REVIEW_SILENCE_SECONDS = review
 
+    # 主题综合卡住时同样只重发这一轮；收尾仍按对外结论的比例，为写完并提交留出时间。
+    topic, mcp_run.TOPIC_SILENCE_SECONDS = mcp_run.TOPIC_SILENCE_SECONDS, 0.3
+    try:
+        model = Slow(script=[{"calls": [("save_topic_section", {"layout": "bullets", "items": ["x"]})]}, {"calls": [("submit_topic_conclusion", CONCLUSION)]}], seen=[], pauses={1: (0, 30.0)})
+        mcp = FakeMcp(reject_first_submit=False, tools=("get_topic_context", "save_topic_section", "submit_topic_conclusion"))
+        await asyncio.wait_for(run_mcp_skill(request("analysis-topic"), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler)), 15)
+        assert len(model.seen) == 3 and [c[0] for c in mcp.calls] == ["get_topic_context", "save_topic_section", "submit_topic_conclusion"], (len(model.seen), mcp.calls)
+    finally:
+        mcp_run.TOPIC_SILENCE_SECONDS = topic
+
 
 async def turn_limit() -> None:
     """对外结论等其他运行沿用原有的轮次上限。"""

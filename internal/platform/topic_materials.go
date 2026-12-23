@@ -14,7 +14,7 @@ import (
 
 // 分析主题统一采用深度分析：智能体按主题设计思路编排结论，材料只有两类——各分析单元的结论，
 // 以及各单元经规则加工后的数据集合。智能体可对数据集合查询与换算，结论中的数字逐个与材料核对；
-// 未通过核对、超时或智能体不可用时，按各单元已核对的结论展示。
+// 未通过核对、超时或中断时逐级恢复，始终交付结论，见 topic_recovery.go。
 
 const (
 	// topicPlanDeep 是深度分析计划的格式；v1 为旧版四种方式，仅供已发布的旧版本沿用。
@@ -28,9 +28,6 @@ const (
 	// topicDeliveryReserve 是综合结束后，留给回退、授权复核与交付的时间。
 	topicDeliveryReserve = 15 * time.Second
 )
-
-// topicFallbackNotice 说明本次没有综合结论的原因，随各单元结论一起展示。
-const topicFallbackNotice = "本次未能按设计思路完成综合分析，以下为各单元已核对的结论。"
 
 // topicDataNotice 说明数据集合的来源与边界，随主题上下文交给智能体。
 const topicDataNotice = "datasets 是各单元经规则加工后的数据集合（unit 为所属单元），可用 query_dataset 按编号查询、compute 换算；口径已由单元规则确定，不要改变口径。" +
@@ -141,7 +138,7 @@ func fitMaterials(payload body, entries []body) {
 	}
 }
 
-// materialTools 是主题综合可用的数据工具：只读查询与精确换算，不提供加工，口径由单元规则决定。
+// materialTools 是主题综合可用的数据工具：只读查询、精确换算与逐板块保存，不提供加工，口径由单元规则决定。
 func (h *analysisTopicMCPHandler) materialTools() []mcpToolDefinition {
 	var tools []mcpToolDefinition
 	for _, tool := range h.data.baseTools() {
@@ -149,7 +146,7 @@ func (h *analysisTopicMCPHandler) materialTools() []mcpToolDefinition {
 			tools = append(tools, tool)
 		}
 	}
-	return tools
+	return append(tools, saveSectionTool())
 }
 
 // amountTexts 汇总主题设计思路与各单元规则的文字：单元对金额单位的要求同样约束主题结论。
@@ -241,7 +238,7 @@ func (h *analysisTopicMCPHandler) review(ctx context.Context, meta mcpSessionMet
 // topicSynthesizer 按设计思路综合一个主题的结论，测试中可替换。
 type topicSynthesizer func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error)
 
-// composeDeep 先撰写各单元结论，再由 synthesize 综合；失败或数字未通过核对时按单元结论展示。
+// composeDeep 先撰写各单元结论，再由 synthesize 综合；没有可交付的综合内容时由单元结论组成。
 // 章节须与发布时确认的一致且完整，缺少任何一节都不交付。
 func (s *Server) composeDeep(ctx context.Context, topic topicConfig, units []topicUnitConclusion, synthesize topicSynthesizer) (*topicConclusionReport, error) {
 	plan := topic.Compiled
@@ -273,11 +270,9 @@ func (s *Server) composeDeep(ctx context.Context, topic topicConfig, units []top
 		reasons = unverifiedReasons(report)
 	}
 	if err != nil || report == nil || len(reasons) > 0 {
-		slog.WarnContext(ctx, "topic analysis fell back to unit conclusions", "topic", topic.Name, "unverified", strings.Join(reasons, "；"), "error", err)
-		noteDegraded(ctx, "主题综合分析未完成，已改用各单元结论。", reasons, err)
-		fallback := &topicConclusionReport{Title: topic.Name, Method: "compiled", Sections: []topicConclusionBlock{{Heading: "说明", Layout: "paragraphs", Items: []string{topicFallbackNotice}}}}
-		appendUnitReports(fallback, units)
-		return fallback, nil
+		slog.WarnContext(ctx, "topic analysis assembled from unit conclusions", "topic", topic.Name, "unverified", strings.Join(reasons, "；"), "error", err)
+		noteDegraded(ctx, "主题综合分析未完成，已由各单元结论组成主题结论。", reasons, err)
+		return assembledTopic(topic.Name, units), nil
 	}
 	report.Method = topicAnalysisMethod
 	for i := range report.Sections {

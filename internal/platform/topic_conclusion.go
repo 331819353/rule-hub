@@ -98,6 +98,11 @@ type topicConclusionReport struct {
 	// 仅供预览提示，不随对外接口返回，见 topic_coverage.go。
 	AppendedUnits []string `json:"appendedUnits,omitempty"`
 	OmittedUnits  []string `json:"omittedUnits,omitempty"`
+	// 以下说明主题综合的恢复情况，仅供预览提示，不随对外接口返回，见 topic_recovery.go。
+	// Assembled 表示由各单元结论组成，Recovered 表示由中断前保存的内容整理，Trimmed 是因没有依据而删去的处数。
+	Assembled bool `json:"assembled,omitempty"`
+	Recovered bool `json:"recovered,omitempty"`
+	Trimmed   int  `json:"trimmed,omitempty"`
 }
 
 type topicConclusionBlock struct {

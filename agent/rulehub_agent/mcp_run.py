@@ -58,6 +58,8 @@ MODEL_SILENCE_SECONDS = 180.0  # 一次模型请求持续没有任何输出的�
 # 结论复核的输入小、回复短，正常几秒内就有输出；总时限只有约一分钟，沿用上面的上限等于不重发，
 # 一次卡住的请求会让整批用语漏核。
 REVIEW_SILENCE_SECONDS = 15.0
+# 主题综合总时限较短且没有连接逐字接收，模型卡住时尽早重发，不让一次卡顿耗尽整次运行。
+TOPIC_SILENCE_SECONDS = 60.0
 REVIEW_SKILLS = {"claim-check", "conclusion-revision"}
 MAX_TIMEOUT_RESENDS = 2
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
@@ -128,6 +130,7 @@ TOOL_LABELS = {
     "get_topic_context": "读取分析主题上下文",
     "get_unit_conclusions": "获取分析单元结论",
     "get_unit_conclusion_detail": "读取单元结论详情",
+    "save_topic_section": "保存主题板块",
     "submit_topic_conclusion": "提交主题结论",
     "get_recompute_context": "读取独立重算任务",
     "run_sql": "执行只读 SQL",
@@ -163,6 +166,7 @@ TOOL_STEPS = {
     "query_dataset": "analyze",
     "test_operator": "test",
     "test_composition": "test",
+    "save_topic_section": "write",
 }
 
 
@@ -443,7 +447,8 @@ class RunState:
         # 编排预览在后台执行，偶尔变慢仍能得出结论，因此按进展而不是轮次停止；其他技能沿用原有轮次上限。
         self.patient = req.skill == "rule-configuration" and req.mode == "preview"
         # 允许模型静默的时长，0 表示不监视：对外接口等运行超时直接上报。
-        self.silence = MODEL_SILENCE_SECONDS if self.patient else REVIEW_SILENCE_SECONDS if req.skill in REVIEW_SKILLS else 0.0
+        self.silence = (MODEL_SILENCE_SECONDS if self.patient else REVIEW_SILENCE_SECONDS if req.skill in REVIEW_SKILLS
+                        else TOPIC_SILENCE_SECONDS if req.skill == "analysis-topic" else 0.0)
         self.progress_turn = 0  # 最近一次得到新结果的轮次
         self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
         self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
@@ -495,7 +500,7 @@ class RunState:
     def short_of_time(self) -> bool:
         """剩余时间是否只够收尾。"""
         # 监视静默的运行须为重发留出时间，沿用原比例。
-        share = WRAP_UP_SHARE if self.silence else LIVE_WRAP_UP_SHARE
+        share = WRAP_UP_SHARE if self.silence and self.req.skill != "analysis-topic" else LIVE_WRAP_UP_SHARE
         return self.remaining() <= min(WRAP_UP_SECONDS, self.req.budget * share)
 
     def out_of_time(self) -> bool:

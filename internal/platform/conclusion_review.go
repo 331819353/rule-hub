@@ -44,6 +44,8 @@ type claimCheckReport struct {
 	Remaining []string `json:"remaining,omitempty"`
 	Note      string   `json:"note,omitempty"`
 	Millis    int64    `json:"millis"`
+	// disputed 是 Remaining 对应的文字位置，供主题综合删去无依据的内容（见 topic_recovery.go）。
+	disputed []disputedText
 }
 
 const (
@@ -402,6 +404,8 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	// 多次修订仍不成立的判断直接删去所在句子：错误的判断不能交付，也不应因一句话放弃整份已核对的分析。
 	if len(pending)+len(wrong) > 0 || unresolved {
 		cleaned := report.clone()
+		// 删句后的稿子未被采用时，原稿中的问题仍在，须按删句前的位置记录。
+		before := disputedTextsOf(pending, wrong)
 		pending, wrong = cleaned.dropDisputed(pending, wrong, inputs, stated...)
 		passed := recheck(cleaned) == ""
 		if !passed && cleaned.dropFaultySentences() {
@@ -414,7 +418,9 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 		if passed {
 			report = cleaned
 			result.Found = append(result.Found, "已删去多次修订后仍与数据不符的句子")
+			before = disputedTextsOf(pending, wrong)
 		}
+		result.disputed = before
 	}
 	// 预算耗尽或修订失败时，保留原数字、单位或趋势问题供作者查看。
 	for _, p := range pending {
@@ -441,6 +447,9 @@ func (v *conclusionReviewer) review(ctx context.Context, report *topicConclusion
 	return report
 }
 
+// yuanProblem 是金额单位写法问题的开头，据此与数字错误区分。
+const yuanProblem = "规则要求金额以元为单位"
+
 // numberIssues 把数字、归属与趋势问题按所在文字整理，交给修正智能体。没有逐条列全时 complete 为假，不适合局部修正。
 func numberIssues(check *numberCheckReport, wording []numberFinding) (issues []conclusionIssue, complete bool) {
 	add := func(f numberFinding, problem string) {
@@ -459,7 +468,7 @@ func numberIssues(check *numberCheckReport, wording []numberFinding) (issues []c
 		add(f, fmt.Sprintf("「%s」中的 %s：%s", f.Context, f.Text, f.Source))
 	}
 	for _, f := range wording {
-		add(f, "规则要求金额以元为单位，「"+f.Context+"」使用了万元或亿元：改写为完整的元金额并使用千分位")
+		add(f, yuanProblem+"，「"+f.Context+"」使用了万元或亿元：改写为完整的元金额并使用千分位")
 	}
 	return issues, check.Total-check.Matched <= len(check.Unmatched) && len(issues) <= reviewMaxIssues
 }

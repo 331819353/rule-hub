@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"rulehub/internal/engine"
 	"slices"
 	"strings"
@@ -243,7 +244,11 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 
 	var returned topicConclusionReport
 	var report *topicConclusionReport
-	err := agent.runSkill(ctx, reqBody, &returned, func() error {
+	runCtx := ctx
+	if handler.reviewing {
+		runCtx = topicAttempts(ctx)
+	}
+	err := agent.runSkill(runCtx, reqBody, &returned, func() error {
 		if accepted := handler.acceptedReport(); accepted != nil {
 			report = accepted
 			return nil
@@ -258,11 +263,21 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		}
 		return invalidPiOutput()
 	})
+	if err != nil && handler.reviewing && !errors.Is(ctx.Err(), context.Canceled) {
+		// 运行中断不等于没有内容：已保存或被退回的板块经核对后仍可交付。
+		if report = handler.recoverDraft(ctx); report != nil {
+			slog.WarnContext(ctx, "topic conclusion recovered from saved sections", "topic", title, "sections", len(report.Sections), "error", err)
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	if handler.reviewing {
-		report = handler.review(ctx, meta, report)
+		recovered := report != nil && report.Recovered
+		if report = handler.settle(ctx, handler.review(ctx, meta, report)); report != nil {
+			report.Recovered = recovered
+		}
 	}
 	// 复核可能删去句子，因此在最后核对单元是否都已写到。
 	if report != nil {

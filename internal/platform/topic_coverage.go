@@ -188,34 +188,7 @@ func (report *topicConclusionReport) restoreOmittedUnits(ctx context.Context, de
 			continue
 		}
 		report.AppendedUnits = append(report.AppendedUnits, unit.Unit)
-		offset := len(report.Sections)
-		sections := unit.Report.Sections
-		if unit.Report.Method == "compiled" {
-			// 指标表与明细表是普通文本，而主题结论的正文按安全行内 HTML 展示，须先转义并套用样式。
-			sections = compiledPayload(unit.Report).Sections
-		} else {
-			for path, parts := range unit.Report.StyledText {
-				// 标题加上了单元名称，原有的标题样式不再对应。
-				if moved, ok := shiftSectionPath(path, offset); ok && !strings.HasSuffix(moved, "/heading") {
-					report.setStyledText(moved, parts)
-				}
-			}
-		}
-		name := escapeInlineHTMLText(unit.Unit)
-		for _, block := range sections {
-			if plain := strings.TrimSpace(stripConclusionInlineHTML(block.Heading)); plain == "" || plain == strings.TrimSpace(unit.Unit) {
-				block.Heading = name
-			} else {
-				block.Heading = name + " · " + block.Heading
-			}
-			block.markup = markupAll
-			report.Sections = append(report.Sections, block)
-		}
-		for _, e := range cmp.Or(unit.table, unit.Report).Evidence {
-			if !slices.ContainsFunc(report.Evidence, func(x topicConclusionEvidence) bool { return x.ID == e.ID && x.SectionCode == e.SectionCode }) {
-				report.Evidence = append(report.Evidence, e)
-			}
-		}
+		report.appendUnit(unit)
 	}
 	// 设计思路限定了内容时，不写无关单元是预期结果，只留记录；由平台补上单元结论才说明综合有遗漏。
 	level := slog.LevelWarn
@@ -225,12 +198,43 @@ func (report *topicConclusionReport) restoreOmittedUnits(ctx context.Context, de
 	slog.Log(ctx, level, "topic conclusion left out units", "limited", limited, "appended", len(report.AppendedUnits), "omitted", len(report.OmittedUnits), "units", len(units))
 }
 
-// coverageNotices 是预览页对漏写单元的说明。
+// appendUnit 把一个单元已核对的结论附在末尾，板块标题冠以单元名称。没有结论的单元不处理。
+func (report *topicConclusionReport) appendUnit(unit topicUnitConclusion) {
+	if unit.Report == nil {
+		return
+	}
+	offset := len(report.Sections)
+	sections := unit.Report.Sections
+	if unit.Report.Method == "compiled" {
+		// 指标表与明细表是普通文本，而主题结论的正文按安全行内 HTML 展示，须先转义并套用样式。
+		sections = compiledPayload(unit.Report).Sections
+	} else {
+		for path, parts := range unit.Report.StyledText {
+			// 标题加上了单元名称，原有的标题样式不再对应。
+			if moved, ok := shiftSectionPath(path, offset); ok && !strings.HasSuffix(moved, "/heading") {
+				report.setStyledText(moved, parts)
+			}
+		}
+	}
+	name := escapeInlineHTMLText(unit.Unit)
+	for _, block := range sections {
+		if plain := strings.TrimSpace(stripConclusionInlineHTML(block.Heading)); plain == "" || plain == strings.TrimSpace(unit.Unit) {
+			block.Heading = name
+		} else {
+			block.Heading = name + " · " + block.Heading
+		}
+		block.markup = markupAll
+		report.Sections = append(report.Sections, block)
+	}
+	report.addEvidence(unit)
+}
+
+// coverageNotices 是预览页对漏写单元与恢复情况的说明。
 func (report *topicConclusionReport) coverageNotices() []string {
 	if report == nil {
 		return nil
 	}
-	var out []string
+	out := report.recoveryNotices()
 	if len(report.AppendedUnits) > 0 {
 		out = append(out, "综合分析没有写到「"+strings.Join(report.AppendedUnits, "」「")+"」，已在主题结论末尾附上单元结论。")
 	}

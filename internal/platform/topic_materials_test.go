@@ -35,7 +35,7 @@ func TestTopicMaterials(t *testing.T) {
 	for _, tool := range h.tools() {
 		names = append(names, tool.Name)
 	}
-	if got := strings.Join(names, ","); got != "get_topic_context,get_unit_conclusions,get_unit_conclusion_detail,compute,query_dataset,submit_topic_conclusion" {
+	if got := strings.Join(names, ","); got != "get_topic_context,get_unit_conclusions,get_unit_conclusion_detail,compute,query_dataset,save_topic_section,submit_topic_conclusion" {
 		t.Fatal(got)
 	}
 	payload, _ := h.call(t.Context(), "get_topic_context", nil).StructuredContent.(body)
@@ -67,7 +67,7 @@ func TestTopicMaterials(t *testing.T) {
 	}
 }
 
-// TestComposeDeep 确认综合成功时交付主题结论并保留净化过的样式；综合失败或数字未核对时按单元结论展示；章节不完整时不交付。
+// TestComposeDeep 确认综合成功时交付主题结论并保留净化过的样式；综合失败或数字未核对时由单元结论组成；章节不完整时不交付。
 func TestComposeDeep(t *testing.T) {
 	topic := topicConfig{Name: "<经营>", Compiled: &engine.CompiledTopicPlan{Format: topicPlanDeep, Mode: topicModeDeep, InputDigest: "x", Sections: []string{"store", "order"}}}
 	compose := func(units []topicUnitConclusion, report *topicConclusionReport, err error) (*topicConclusionReport, error) {
@@ -90,7 +90,7 @@ func TestComposeDeep(t *testing.T) {
 		err    error
 	}{"failed": {nil, errors.New("timeout")}, "unverified": {unverified, nil}} {
 		report, err := compose(topicMaterialUnits(), tc.report, tc.err)
-		if err != nil || len(report.Sections) != 3 || report.Sections[0].Items[0] != topicFallbackNotice || compiledPayload(report).Title != "&lt;经营&gt;" {
+		if err != nil || !report.Assembled || len(report.Sections) != 2 || compiledPayload(report).Title != "&lt;经营&gt;" {
 			t.Fatal(name, report, err)
 		}
 	}

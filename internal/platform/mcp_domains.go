@@ -2168,6 +2168,8 @@ func (h *analysisTopicMCPHandler) call(ctx context.Context, name string, rawArgs
 			return h.data.queryDataset(rawArgs)
 		case "compute":
 			return h.data.compute(rawArgs)
+		case "save_topic_section":
+			return h.saveTopicSection(rawArgs)
 		}
 	}
 	switch name {
@@ -2219,6 +2221,7 @@ func (h *analysisTopicMCPHandler) getTopicContext() mcpToolResult {
 		payload["missingDatasets"] = h.data.job.missing
 		payload["dataNotice"] = topicDataNotice
 		fitMaterials(payload, datasets)
+		h.addSavedSections(payload)
 	}
 	fitTopicUnits(payload, units)
 	if structureReq != "" {
