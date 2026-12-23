@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -16,6 +17,28 @@ import (
 // mcpExprMaxLength bounds a derive expression so a single step cannot carry
 // an arbitrarily large program.
 const mcpExprMaxLength = 500
+
+// 模型常会原样重交被拒的表达式，因此这两类错误须附上改法。具体改法取决于表达式用在哪里，由调用方按错误类型补充。
+var (
+	// errExprTooLong 表示表达式超过 mcpExprMaxLength。
+	errExprTooLong = errors.New("expr exceeds the length limit")
+	// errExprText 表示在需要数值的位置写了文字。
+	errExprText = errors.New("quoted text can only be compared with a field by == or !=")
+)
+
+// exprRewriteHint 为加工步骤中的表达式错误补充可执行的改法，其他错误原样返回。
+// condition 为 true 时表达式是筛选或分类条件，否则是 derive 的取值。
+func exprRewriteHint(err error, condition bool) error {
+	switch {
+	case errors.Is(err, errExprTooLong) && condition:
+		return fmt.Errorf("%w。原样重交仍会被拒绝，请改写：把条件拆成 conditions / when 中的多项，用 match 指明全部满足或任一满足；重复的计算先用 derive 步骤写成中间字段，再用 {中间字段} 引用", err)
+	case errors.Is(err, errExprTooLong):
+		return fmt.Errorf("%w。原样重交仍会被拒绝，请改写：拆成多个 derive 步骤，前面的步骤各写出一个中间字段，后面的步骤用 {中间字段} 引用；按条件分类或打标签时改用 cases + default，不要嵌套 if；对多列求和或逐月取值时先用 aggregate、window 或 compare_period", err)
+	case errors.Is(err, errExprText) && !condition:
+		return fmt.Errorf("%w。expr 只能算出数值，不能输出或拼接文字。要按条件得到文字时去掉 expr，改用 cases + default，例如 {\"op\":\"derive\",\"field\":\"评级\",\"cases\":[{\"when\":[{\"expr\":\"{达成率} >= 100\"}],\"value\":\"达成\"}],\"default\":\"未达成\"}", err)
+	}
+	return err
+}
 
 // mcpExprNode is one node of a compiled derive expression. Expressions are a
 // small arithmetic language evaluated exactly with big.Rat, so derived values
@@ -77,7 +100,7 @@ func (mcpExprString) eval(body) (*big.Rat, bool) { return nil, false }
 func rejectText(nodes ...mcpExprNode) error {
 	for _, n := range nodes {
 		if _, ok := n.(mcpExprString); ok {
-			return fmt.Errorf("quoted text can only be compared with a field by == or !=")
+			return errExprText
 		}
 	}
 	return nil
@@ -435,8 +458,8 @@ func compileMCPExprWith(expr string, resolve func(string) (string, bool), aggreg
 	if strings.TrimSpace(expr) == "" {
 		return nil, nil, fmt.Errorf("expr must not be empty")
 	}
-	if len([]rune(expr)) > mcpExprMaxLength {
-		return nil, nil, fmt.Errorf("expr exceeds %d characters", mcpExprMaxLength)
+	if n := len([]rune(expr)); n > mcpExprMaxLength {
+		return nil, nil, fmt.Errorf("%w: %d characters, at most %d allowed", errExprTooLong, n, mcpExprMaxLength)
 	}
 	p := &mcpExprParser{src: []rune(expr), resolve: resolve, aggregates: aggregates}
 	node, err := p.parseOr()

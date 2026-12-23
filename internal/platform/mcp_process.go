@@ -635,7 +635,8 @@ func compileFilterConditions(columns []engine.Column, sample []body, conditions 
 				return resolveDatasetColumn(columns, sample, name)
 			})
 			if err != nil {
-				return nil, fmt.Errorf("condition expr %q: %w", expr, err)
+				// 只回显开头，超长的条件不必整段送回模型。
+				return nil, fmt.Errorf("condition expr %q: %w", truncateRunes(expr, 120), exprRewriteHint(err, true))
 			}
 			out = append(out, compiledCondition{expr: node, text: expr})
 			continue
@@ -755,7 +756,7 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 	if hasExpr {
 		node, refs, err := compileMCPExpr(step.Expr, resolve)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("expr: %w", err)
+			return nil, nil, nil, fmt.Errorf("expr: %w", exprRewriteHint(err, false))
 		}
 		unit, err = derivedUnit(node, columns, field)
 		if err != nil {

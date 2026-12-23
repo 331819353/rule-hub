@@ -327,6 +327,39 @@ func TestMCPExprTextLiterals(t *testing.T) {
 	}
 }
 
+// TestExprRewriteHints 确认超长与误写文字的表达式会附上可执行的改法，且字数变化能从错误中看出；
+// 条件与取值的改法不同，其他错误不附加说明。
+func TestExprRewriteHints(t *testing.T) {
+	columns := []engine.Column{{Field: "v", Label: "利润"}}
+	rows := []processedRow{{data: body{"v": "1"}, src: []int{1}}}
+	long := "{利润}" + strings.Repeat(" + {利润}", 100)
+	derive := func(expr string) string {
+		_, _, _, err := processDerive(rows, columns, mcpProcessStep{Op: "derive", Field: "结果", Expr: expr})
+		if err == nil {
+			t.Fatalf("%.40s should be rejected", expr)
+		}
+		return err.Error()
+	}
+	for expr, want := range map[string][]string{
+		long:                       {"704 characters", "at most 500", "拆成多个 derive 步骤", "cases"},
+		`if({利润} > 0, "盈利", "亏损")`: {"by == or !=", "cases + default"},
+	} {
+		got := derive(expr)
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Fatalf("error %q should contain %q", got, w)
+			}
+		}
+	}
+	if got := derive("{成本} + 1"); strings.Contains(got, "改写") {
+		t.Fatalf("unrelated error must stay as is: %s", got)
+	}
+	_, err := compileConditions(columns, rows, []mcpDatasetFilter{{Expr: long + " > 0"}})
+	if err == nil || !strings.Contains(err.Error(), "match") || len([]rune(err.Error())) > 500 {
+		t.Fatalf("condition hint: %v", err)
+	}
+}
+
 // TestProcessedSummariesFullRows 确认只有预览任务保留加工结果的全部行：其他场景仍是前 100 行，
 // 已被替换的结果集不展开，来源行号只保留前 100 行，超过单个结果集上限时标记截断。
 func TestProcessedSummariesFullRows(t *testing.T) {

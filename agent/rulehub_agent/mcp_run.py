@@ -57,6 +57,9 @@ MAX_SUBMISSIONS = 5
 RUNAWAY_TURNS = 100
 STALL_TURNS = 8  # 连续多少轮没有得到新的有效结果就停止
 STALL_WARNING_TURNS = 2  # 停止前提前几轮提示用已有结果提交
+# 重复报错的熔断，适用于全部技能：一轮中只有已出现过的错误、没有任何新内容时计一次。
+REPEAT_ERROR_WARNING = 2  # 连续几轮后提示换一种做法
+REPEAT_ERROR_TURNS = 4  # 连续几轮后停止；连同首次报错，同一错误最多出现在五轮中
 WRAP_UP_SECONDS = 180.0  # 剩余时间少于此值时提示提交；慢时一轮约 60 秒，留出约三轮
 WRAP_UP_SHARE = 0.25  # 短预算（如补做计算）按比例收尾，避免一开始就进入收尾
 LIVE_WRAP_UP_SHARE = 0.35  # 对外结论等有连接在等待的运行时限较短，留出约三分之一写完并提交
@@ -194,7 +197,7 @@ REPAIR_FEEDBACK = {
     "retry_turn_limit": "上次运行在允许的轮次内没有完成。请先快速读取上下文与核心汇总，尽早提交最小可校验的结论，避免反复修改。",
     "retry_validation": "上次提交的结论没有可输出的内容。请确保提交包含非空标题和至少一个有内容的板块。",
     "retry_timeout": "上次运行未在时限内完成。请精简查询步骤与推理，优先提交准确且可校验的结论。",
-    "retry_stalled": "上次运行连续多轮没有得到新的结果。请不要重复相同的查询或加工，按 datasetRules 直接定位数据集，尽早提交准确且可校验的结论。",
+    "retry_stalled": "上次运行连续多轮没有得到新的结果。请不要重复相同的查询或加工；调用报错时按错误说明改写参数，不要原样重交。按 datasetRules 直接定位数据集，尽早提交准确且可校验的结论。",
     "retry_incomplete": "上次运行未提交最终结论。请简化流程，确保通过提交工具完成交付。",
     "retry_context_overflow": "上次运行的对话超出了模型上下文长度。请分批读取上下文（只读取当前要处理的规则或单元），查询时使用筛选、聚合与较小的 limit，读过的内容不要重复读取，尽早提交结论。",
 }
@@ -455,6 +458,11 @@ class RunState:
         self.mcp_fatal: McpError | None = None
         self.entries = 0
         self.failed_calls: dict[str, int] = {}
+        self.seen_errors: set[tuple[str, str]] = set()  # 出现过的（工具, 错误）
+        self.seen_calls: set[str] = set()  # 成功过的调用（工具与参数）
+        self.turn_fresh = False  # 本轮是否有新的成功调用、新的错误或提交
+        self.turn_repeated_error = False  # 本轮是否再次出现已有的错误
+        self.repeat_error_turns = 0  # 已连续多少轮只有重复的错误
         self.reused: dict[str, int] = {}  # 结果集编号 → 被原样重交而沿用的次数
         self.same_results: dict[str, tuple[str, int]] = {}  # 调用参数 → (上次结果, 连续得到相同结果的次数)
         self.call_args: dict[str, Any] = {}
@@ -559,6 +567,32 @@ class RunState:
         return (f"已连续提交与 {dataset} 完全相同的加工步骤，结果不会改变，请停止加工。{dataset} 符合规则原文时直接撰写并提交结论，"
                 "未通过的核对项由平台标注并交规则作者确认；确需修正时必须改变步骤。")
 
+    def note_outcome(self, name: str, args: Any, error: str = "") -> None:
+        """记下一次调用是否带来新内容，供 settle_turn 判断本轮是否在重复报错。
+
+        错误按原文比较：只改名称等无关参数而错误不变，仍算重复；真正改写过的参数通常得到不同的错误（如字数变化）。
+        成功的调用只要参数没有用过就算新内容，保存类工具的回执相同也不会误判。
+        """
+        if error:
+            if (name, error) in self.seen_errors:
+                self.turn_repeated_error = True
+            else:
+                self.seen_errors.add((name, error))
+                self.turn_fresh = True
+            return
+        key = name + "\0" + json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        if key not in self.seen_calls:
+            self.seen_calls.add(key)
+            self.turn_fresh = True
+
+    def settle_turn(self) -> None:
+        """在下一次请求模型前结算上一轮。按轮计数：同一轮的多个调用发出时，模型还没有看到错误。"""
+        if self.turn_fresh:
+            self.repeat_error_turns = 0
+        elif self.turn_repeated_error:
+            self.repeat_error_turns += 1
+        self.turn_fresh = self.turn_repeated_error = False
+
     def record(self, name: str, error: str = "") -> None:
         """记录一次工具调用。轨迹有上限，错误只留开头。"""
         if len(self.trace) < 60:
@@ -608,6 +642,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.log(f"连续 {STALL_TURNS} 轮没有得到新的结果，停止本次运行。", "executing")
             run.failure = "stalled"
             return {"jump_to": "end"}
+        run.settle_turn()
+        if run.repeat_error_turns >= REPEAT_ERROR_TURNS:
+            run.log("模型反复提交同样被拒绝的调用，停止本次运行。", "executing")
+            run.failure = "stalled"
+            return {"jump_to": "end"}
         steer = self._patient_steer() if run.patient else None
         run.turns += 1
         run.attempts = run.timeouts = 0
@@ -627,6 +666,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.wrap_up_sent.add("time")
             run.log("剩余时间不多仍未提交，提示用已有结果提交。", "executing")
             steer = f"剩余时间不多且尚未提交：请停止继续查询，立即依据已取得的内容调用 {run.submit_tool} 提交；没有取得依据的内容不要写。"
+        if not steer and run.repeat_error_turns == REPEAT_ERROR_WARNING:
+            run.log("同样的错误连续出现，提示换一种做法。", "repairing")
+            steer = ("最近几轮的调用得到的都是同样的错误，再次提交不会有不同结果，继续重复将终止运行。请先对照错误说明找出被拒绝的那一步，"
+                     "改写后再调用：过长的计算拆成多个步骤并引用中间字段，需要文字结果时用 cases + default，或换用其他算子。"
+                     f"其余已完成的内容不要重做；确实无法实现的部分先放下，完成其他部分后调用 {run.submit_tool}。")
         run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
         return {"messages": [HumanMessage(steer)]} if steer else None
 
@@ -833,6 +877,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 return reply("执行令牌已失效，运行终止。", True)
             if is_submit:
                 return self._reject(f"第 {run.submissions} 次提交调用失败：{exc}", str(exc), call_id)
+            run.note_outcome(name, call.get("args"), str(exc))
             run.log(f"「{label}」调用出错：{clip_activity(str(exc), 'head', 400)}", "repairing")
             return reply(str(exc), True)
 
@@ -840,6 +885,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             stop = "" if result.is_error else run.reuse_stop(result.structured or _json_object(result.text))
             if stop:
                 run.record(name, stop)
+                run.note_outcome(name, call.get("args"), stop)
                 run.log("相同的加工步骤已有结果，停止重复执行。", "executing", step=tool_step(name))
                 return reply(stop, True)
             if not result.is_error:
@@ -848,6 +894,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 run.note_progress(name, result.text or "")
             text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
             run.record(name, result.text if result.is_error else "")
+            run.note_outcome(name, call.get("args"), (result.text or "工具执行失败") if result.is_error else "")
             if result.is_error:
                 run.log(f"「{label}」调用出错：{clip_activity(result.text, 'head', 400)}", "repairing")
             else:
@@ -872,6 +919,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run = self.run
         run.rejected += 1
         run.tool_errors += 1
+        run.turn_fresh = True  # 提交另有次数上限，退回不计入重复报错
         run.last_rejection = clip_activity(feedback, "head", 600)
         run.note_progress(run.submit_tool, feedback)
         run.record(run.submit_tool, feedback)

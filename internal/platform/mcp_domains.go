@@ -171,7 +171,7 @@ func processStepSchema() body {
 				"items":       mcpConditionSchema(),
 			},
 			"field": body{"type": "string", "description": "derive：新字段名称（不可与已有字段重名）；pivot：其取值变为列的字段"},
-			"expr":  body{"type": "string", "description": "derive：算术表达式，例如 round({实际金额} / {目标金额} * 100, 2)"},
+			"expr":  body{"type": "string", "description": fmt.Sprintf("derive：算术表达式，只能得到数值，例如 round({实际金额} / {目标金额} * 100, 2)。至多 %d 字，更长时拆成多个 derive 步骤并引用中间字段；要得到文字时改用 cases", mcpExprMaxLength)},
 			"cases": body{
 				"type":        "array",
 				"description": "derive：分类规则，按顺序取第一个命中的分支",

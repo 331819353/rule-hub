@@ -606,6 +606,60 @@ async def turn_limit() -> None:
     raise AssertionError("expected failure")
 
 
+class RejectingMcp(FakeMcp):
+    """加工一律被拒：错误文字由参数中的 error 决定；其余调用照常成功。"""
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        response = super().handler(req)
+        params = body.get("params") or {}
+        if body["method"] != "tools/call" or params["name"] != "process_dataset" or "error" not in params["arguments"]:
+            return response
+        result = {"content": [{"type": "text", "text": params["arguments"]["error"]}], "isError": True}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+
+async def repeated_errors() -> None:
+    """重复报错的熔断：先提示换做法再停止；改写后得到新错误、换新调用成功或及时提交时照常进行。"""
+    tools = ("get_unit_context", "process_dataset", "submit_recompute")
+    submit = {"calls": [("submit_recompute", CONCLUSION)]}
+
+    def process(error: str, name: str = "") -> tuple[str, dict[str, Any]]:
+        return "process_dataset", {"error": error, "name": name}
+
+    def fake() -> RejectingMcp:
+        return RejectingMcp(reject_first_submit=False, tools=tools)
+
+    async def finishes(script: list[Any]) -> tuple[ScriptedModel, RejectingMcp]:
+        model, mcp = ScriptedModel(script=script, seen=[]), fake()
+        await run_mcp_skill(request("chain-recompute"), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        return model, mcp
+
+    # 同一轮并行重交、只改名称都不算改写：首次报错后再重复 4 轮即停止，不再耗到 24 轮。
+    for script in ([{"calls": [process("too long")] * 3} for _ in range(24)],
+                   [{"calls": [process("too long", str(i))]} for i in range(24)]):
+        model = ScriptedModel(script=script, seen=[])
+        failure = await failure_of(request("chain-recompute"), model, fake())
+        assert failure.reason == "stalled" and len(model.seen) == 5, (failure, len(model.seen))
+        assert said(model.seen[3], "得到的都是同样的错误") and not said(model.seen[2], "得到的都是同样的错误")
+
+    # 编排预览同样适用，早于「连续 8 轮没有新结果」停止。
+    model = ScriptedModel(script=[{"calls": [process("too long")]} for _ in range(24)], seen=[])
+    preview = RejectingMcp(tools=("get_unit_context", "process_dataset", "submit_unit_conclusion"))
+    failure = await failure_of(request(), model, preview)
+    assert failure.reason == "stalled" and len(model.seen) == 5, (failure, len(model.seen))
+
+    # 每次都得到不同的错误，说明在改写，不停止。
+    model, _ = await finishes([*({"calls": [process(f"{900 - i} characters")]} for i in range(10)), submit])
+    assert len(model.seen) == 11 and not said(model.seen[-1], "得到的都是同样的错误")
+    # 期间有新的成功调用，重新计数。
+    failing = [{"calls": [process("too long")]}] * 3
+    await finishes([*failing, {"calls": [("process_dataset", {"x": "改写"})]}, *failing, submit])
+    # 提示后提交，照常交付。
+    model, mcp = await finishes([*failing, submit])
+    assert mcp.calls[-1][0] == "submit_recompute" and said(model.seen[-1], "得到的都是同样的错误")
+
+
 def repeated_calls() -> None:
     """重复识别：同一结果第二次被沿用起终止；不同结果各自计数；参数与结果都相同的其他调用第二次起提示。"""
     tools = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "process_dataset", "submit_unit_conclusion")]
@@ -797,6 +851,7 @@ async def main() -> None:
     await provider_errors()
     await guard_shared()
     await turn_limit()
+    await repeated_errors()
     await progress_limits()
     await silent_model()
     await other_skills()
