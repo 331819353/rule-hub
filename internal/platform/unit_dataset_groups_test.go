@@ -44,6 +44,11 @@ func groupOf(plans []unitGroupPlan, id string) int {
 
 // TestPlanDatasetGroups: 数据集多且各不相同时才分组，每个数据集恰好在一组，须关联的数据集始终同组。
 func TestPlanDatasetGroups(t *testing.T) {
+	if newRuleConfigMCPHandler(variedJob(18)).planDatasetGroups() != nil {
+		t.Fatal("grouping is off by default")
+	}
+	datasetSplitMinimum = 16
+	defer func() { datasetSplitMinimum = 0 }()
 	plan := func(job *unitAnalysisJob) []unitGroupPlan { return newRuleConfigMCPHandler(job).planDatasetGroups() }
 	plans := plan(variedJob(18))
 	total := 0

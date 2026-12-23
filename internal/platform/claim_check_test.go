@@ -2,6 +2,7 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -91,6 +92,10 @@ func TestClaimPhrases(t *testing.T) {
 		"三个区域达成率在99%以上":      {"三个区域达成率在99%以上"},
 		"四个区域中仅华北超额完成":       {"仅华北超"},
 		"其余三条产品线合计超预算":       {"三条产品线合计超"},
+		"毛利率在四条产品线中居第二":      {"居第二"},
+		"西南销售额占比第三":          {"占比第三"},
+		"毛利率排第二低":            {"排第二低"},
+		"第一，收入增长；第二，费用回落":    nil,
 		"三条产品线分别介绍如下":        nil,
 		"冰箱是唯一下滑的产品线":        {"唯一"},
 		"客单价与件单价均高于华东":       {"均高于"},
@@ -278,5 +283,83 @@ func TestEqualityClaims(t *testing.T) {
 	}
 	if got := findClaimTexts(items("两区订单量基本持平"), nil); len(got) > 0 {
 		t.Fatal("没有约定阈值时不能把近似写法当作精确相等")
+	}
+}
+
+// TestChangeWithoutBase 「各月环比均为正」不因首月没有上期而判错；其他位置的空值、真实的负值与非变化率字段仍不成立。
+func TestChangeWithoutBase(t *testing.T) {
+	evaluate := func(field string, values ...any) claimVerdict {
+		in := conclusionDatasetInput{ID: "d1", Name: "收入", Columns: []engine.Column{{Field: "月份", Label: "月份"}, {Field: field, Label: field}}}
+		for i, v := range values {
+			in.Rows = append(in.Rows, body{"月份": []string{"2026-01", "2026-02", "2026-03"}[i], field: v})
+		}
+		h := &ruleConfigMCPHandler{ruleConfigShared: &ruleConfigShared{}, job: &unitAnalysisJob{inputs: []conclusionDatasetInput{in}}}
+		v, err := h.evaluateClaim(conclusionClaim{Quote: "各月均为正", Kind: claimCount, Dataset: "d1", Conditions: []mcpDatasetFilter{{Field: field, Op: "gt", Value: 0}}, All: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if v := evaluate("环比", nil, "4.2", "8.1"); !v.OK || !strings.Contains(v.Fact, "2026-01 没有可比的基期") {
+		t.Fatalf("首月没有上期不应判错: %+v", v)
+	}
+	for name, v := range map[string]claimVerdict{
+		"中间月份缺数据": evaluate("环比", nil, nil, "8.1"),
+		"确有下降":    evaluate("环比", nil, "-1", "8.1"),
+		"首月缺金额":   evaluate("收入", nil, "4", "8"),
+		"全部为空":    evaluate("环比", nil),
+	} {
+		if v.OK {
+			t.Errorf("%s 仍应判为不成立: %+v", name, v)
+		}
+	}
+}
+
+// TestNamedSteps 以步骤名为键的写法可以还原；无法确定的写法不猜测，仍退回。
+func TestNamedSteps(t *testing.T) {
+	h := &claimCheckHandler{data: claimData(), texts: findClaimTexts(items("2月为最低。"), nil), claims: map[string]conclusionClaim{}, doubted: map[string]bool{}}
+	const claim = `{"claims":[{"text":"t1","quote":"2月为最低","kind":"rank","dataset":"d1","measure":"营业收入","subject":{"统计月份":"2026-02"},"order":"asc","position":1,"steps":[%s]}]}`
+	if r := h.submit(json.RawMessage(strings.Replace(claim, "%s", `{"conditions":[{"field":"统计月份","op":"lte","value":"2026-06"}]}`, 1))); !r.IsError {
+		t.Fatal("缺少 op 应退回")
+	}
+	if r := h.submit(json.RawMessage(strings.Replace(claim, "%s", `{"filter":{"conditions":[{"field":"统计月份","op":"lte","value":"2026-06"}]}}`, 1))); r.IsError {
+		t.Fatalf("应还原步骤名: %+v", r)
+	}
+}
+
+// TestEarlyChecks 首次核对出现疑点就开始独立复查：只等待仍成立的疑点，已消除的不等待，未覆盖的另行复查。
+func TestEarlyChecks(t *testing.T) {
+	texts := []claimText{{ID: "t1", path: "/a", Phrases: []string{"最高"}}, {ID: "t2", path: "/b", Phrases: []string{"最低"}}}
+	a, b := falseClaim{path: "/a", quote: "华东最高"}, falseClaim{path: "/b", quote: "华南最低"}
+	e, stopped := &earlyChecks{}, make(chan struct{})
+	e.start(t.Context(), disputedTexts(texts, []falseClaim{a}), func(context.Context, []claimText) ([]falseClaim, bool) { return []falseClaim{a}, true })
+	e.start(t.Context(), disputedTexts(texts, []falseClaim{b}), func(ctx context.Context, _ []claimText) ([]falseClaim, bool) {
+		<-ctx.Done()
+		close(stopped)
+		return nil, false
+	})
+	if second, finished := e.collect([]falseClaim{a}); !finished || len(confirmedClaims([]falseClaim{a}, second)) != 1 {
+		t.Fatalf("%v %v", second, finished)
+	}
+	if rest := e.uncovered([]claimText{{path: "/a", Phrases: []string{"最高", "唯一"}}}); len(rest) != 1 || !slices.Equal(rest[0].Phrases, []string{"唯一"}) {
+		t.Fatalf("未安排的用语须另行复查: %+v", rest)
+	}
+	e.cancel()
+	<-stopped
+}
+
+// TestExcludedScope 「除…外均…」排除的对象不计入分母；原文没有排除说法，或其余对象确有不满足时仍不成立。
+func TestExcludedScope(t *testing.T) {
+	h := claimData()
+	for quote, want := range map[string]bool{"除华南、西南外均超过 100%": true, "除华南外均超过 100%": false, "各区域均超过 100%": false} {
+		excluded := []any{"华南", "西南"}
+		if quote == "除华南外均超过 100%" {
+			excluded = excluded[:1]
+		}
+		v, err := h.evaluateClaim(conclusionClaim{Quote: quote, Kind: claimCount, Dataset: "d2", All: true,
+			Conditions: []mcpDatasetFilter{{Field: "区域", Op: "not_in", Value: excluded}, {Field: "达成率", Op: "gt", Value: 100}}})
+		if err != nil || v.OK != want {
+			t.Errorf("%s: %+v %v", quote, v, err)
+		}
 	}
 }

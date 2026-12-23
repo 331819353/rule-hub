@@ -34,6 +34,7 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 |---|---|
 | 毛利率最高 | `rank`，`order=desc`，`position=1` |
 | 年内次低 | `rank`，`order=asc`，`position=2` |
+| 居第二、占比第三（没有写高低） | 按从高到低理解：`rank`，`order=desc`，`position` 为该名次 |
 | 第三高 | `rank`，`order=desc`，`position=3` |
 | 厨电在四个区域均为最小 | `rank`，`within="区域"`，`subject={"产品线":"厨电"}`，`order=asc`，`position=1`；数据须每个「区域＋产品线」一行，需要时先用 `steps` 汇总 |
 | 单均收入随订单规模递减、规模越大增速越低 | `relation`，`measure="单均收入"`，`againstMeasure="订单数"`，`op=opposite`（同向写 `same`） |
@@ -43,6 +44,8 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 | 四个区域中三个超预算 | `count`，`conditions=[{"field":"达成率","op":"gt","value":100}]`，`expected=3` |
 | 冰箱是唯一下滑的产品线 | `count`，`expected=1`，并以 `subject` 指明冰箱 |
 | 各产品线均增长 | `count`，`all=true` |
+| 除 3 月外环比均为正 | 先用 `steps` 的 `filter` 去掉 3 月，再写 `count`，`all=true`，`conditions` 只写环比大于 0 |
+| 各月环比均为正 | `count`，`all=true`；首月没有上期、环比为空时平台自动不计入，不必另加 `steps` |
 | 华南均高于华东和华北 | `compare`，`op=gt`，`against` 列出华东、华北 |
 | 11 月毛利率低于全年 28.87% | `compare`，`op=lt`，`againstValue=28.87`（原文写明的数字，单位与数据字段一致） |
 | 华东毛利率高于整体（全国、合计） | `compare`，`op=gt`，`againstOverall=true`，数据集选带 `overall` 的那一份；不要自己汇总 |

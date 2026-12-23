@@ -92,3 +92,15 @@ func TestBatchResponseStaysWithinLimit(t *testing.T) {
 		t.Fatalf("size = %d, notice = %v", encodedSize(out), out["rowsNotice"])
 	}
 }
+
+// TestBatchKeepsApplicableRules: 一步写了整批的规则编号时，各数据集只标注适用的规则，核验范围不变。
+func TestBatchKeepsApplicableRules(t *testing.T) {
+	h := scopedDatasetsHandler()
+	out, ok := callProcess(h, `{"datasets":["d1","d2"],"steps":[{"op":"sort","ruleRef":"L1、L2","orderBy":[{"field":"月份"}]}]}`)
+	if !ok || out["failed"] != nil || len(h.processed) != 2 {
+		t.Fatalf("batch = %v", out)
+	}
+	if a, b := h.processed[0].Steps[0].RuleRef, h.processed[1].Steps[0].RuleRef; a != "L2" || b != "L1、L2" {
+		t.Fatalf("ruleRef = %q, %q", a, b)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"rulehub/internal/engine"
@@ -28,14 +29,14 @@ const (
 )
 
 // claimPhrase 匹配需要核对的比较用语。「平均」「均价」不是比较；「连续回落」等区间趋势由 trend_claims.go 核对。
-var claimPhrase = regexp.MustCompile(`最[高低大小多少快慢好差强弱佳优]|次[高低大小]|第[一二三四五六七八九十\d]+[高低大小多]|排名第[一二三四五六七八九十\d]+|居首|首位|垫底|末位|领先|领跑|唯一|仅有|全部(?:超|未|低|高|下|上|实|达)|均(?:高于|低于|超|未|实现|同比|环比|较|达|为正|为负|下滑|下降|增长|上升)|[一二两三四五六七八九十][个条类家](?:区域|产品线|渠道|大区|门店|品类|产品|省|城市|部门)?(?:[^，。；、\d]{0,6}在[^，。；]{1,8}以[上下]|(?:均|都|合计)?(?:超|未|达[标成到]|低于|高于|不足|下滑|下降|增长|上升|回落))|仅[^，。；、\d次有]{1,6}(?:超|未|达[标成到]|下滑|下降|增长|上升|回落|为正|为负)|仅次于|创[^，。；]{0,6}新[高低]|高于|低于|多于|少于|优于|不及|持平|相等|相同|主要(?:来自|来源于|由|源[于自])|贡献(?:最大|最小|突出|过半|较[大小])|(?:贡献|拉动|作用|影响)(?:较为|相对|十分|非常)?有限|递[增减]|[同反]向|越[大高多小低少][^，。；]{0,10}越[大高多小低少]`)
+var claimPhrase = regexp.MustCompile(`最[高低大小多少快慢好差强弱佳优]|次[高低大小]|第[一二三四五六七八九十\d]+[高低大小多]|(?:排名?|排在|居|位居|位列|名列|占比|规模)第[一二三四五六七八九十\d]+[高低大小多]?|居首|首位|垫底|末位|领先|领跑|唯一|仅有|全部(?:超|未|低|高|下|上|实|达)|均(?:高于|低于|超|未|实现|同比|环比|较|达|为正|为负|下滑|下降|增长|上升)|[一二两三四五六七八九十][个条类家](?:区域|产品线|渠道|大区|门店|品类|产品|省|城市|部门)?(?:[^，。；、\d]{0,6}在[^，。；]{1,8}以[上下]|(?:均|都|合计)?(?:超|未|达[标成到]|低于|高于|不足|下滑|下降|增长|上升|回落))|仅[^，。；、\d次有]{1,6}(?:超|未|达[标成到]|下滑|下降|增长|上升|回落|为正|为负)|仅次于|创[^，。；]{0,6}新[高低]|高于|低于|多于|少于|优于|不及|持平|相等|相同|主要(?:来自|来源于|由|源[于自])|贡献(?:最大|最小|突出|过半|较[大小])|(?:贡献|拉动|作用|影响)(?:较为|相对|十分|非常)?有限|递[增减]|[同反]向|越[大高多小低少][^，。；]{0,10}越[大高多小低少]`)
 
 // 「基本持平」没有给出容差时不能当作数学等式，精确比较只取明确的相等表述。
 var approximateEquality = regexp.MustCompile(`(?:基本|大致|大体|近乎|几乎|约|接近|并非|不)(?:持平|相等|相同)`)
 var exactEquality = regexp.MustCompile(`持平|相等|相同`)
 
 // claimCounting 匹配说明个数或全体的用语。
-var claimCounting = regexp.MustCompile(`唯一|仅|只有|全(?:部|都|线|数|超|未|达)|均|都|各|皆|没有|无一|[一二两三四五六七八九十\d]+\s*[个条类家项]`)
+var claimCounting = regexp.MustCompile(`唯一|仅|只有|全(?:部|都|线|数|超|未|达|月)|逐[月季年期]|每[个月季]|均|都|各|皆|没有|无一|[一二两三四五六七八九十\d]+\s*[个条类家项]`)
 
 // conclusionClaim 是一条可计算的声明。
 type conclusionClaim struct {
@@ -357,6 +358,14 @@ func (h *ruleConfigMCPHandler) evaluateCount(c conclusionClaim) (claimVerdict, e
 	if err != nil {
 		return claimVerdict{}, err
 	}
+	// 「除 3 月外均为正」排除的对象属于范围，不是要满足的条件；写进 conditions 时移到筛选步骤，否则分母仍含 3 月，正确的句子会被判错。
+	if scope, rest := excludedScope(all, c); len(scope) > 0 {
+		c.Steps = append(slices.Clone(c.Steps), mcpProcessStep{Op: "filter", Conditions: scope})
+		c.Conditions = rest
+		if all, err = h.claimRows(c); err != nil {
+			return claimVerdict{}, err
+		}
+	}
 	hit, err := h.claimRows(c, mcpProcessStep{Op: "filter", Match: c.Match, Conditions: c.Conditions})
 	if err != nil {
 		return claimVerdict{}, err
@@ -365,14 +374,22 @@ func (h *ruleConfigMCPHandler) evaluateCount(c conclusionClaim) (claimVerdict, e
 	for _, row := range hit.Rows[:min(len(hit.Rows), claimFactRows)] {
 		names = append(names, claimLabel(all, row, subjectFields(c.Subject)))
 	}
-	v := claimVerdict{Fact: fmt.Sprintf("共 %d 个对象，满足条件的有 %d 个：%s", len(all.Rows), len(hit.Rows), strings.Join(names, "、"))}
+	// 「各月环比均为正」不包括没有上期可比的首期，否则正确的句子会被判错。只影响全部满足的说法，个数照常计算。
+	total, note := len(all.Rows), ""
+	if c.All {
+		if skipped, label := baselessPeriods(all, c); skipped > 0 {
+			total -= skipped
+			note = fmt.Sprintf("；%s 没有可比的基期，变化率为空，不计入", label)
+		}
+	}
+	v := claimVerdict{Fact: fmt.Sprintf("共 %d 个对象，满足条件的有 %d 个：%s%s", total, len(hit.Rows), strings.Join(names, "、"), note)}
 	if len(hit.Rows) == 0 {
-		v.Fact = fmt.Sprintf("共 %d 个对象，没有满足条件的", len(all.Rows))
+		v.Fact = fmt.Sprintf("共 %d 个对象，没有满足条件的%s", total, note)
 	}
 	if !c.All && *c.Expected > len(all.Rows) {
 		return claimVerdict{}, fmt.Errorf("范围内只有 %d 个对象，少于原文说的 %d 个，请检查 steps 的筛选与 subject", len(all.Rows), *c.Expected)
 	}
-	v.OK = c.All && len(hit.Rows) == len(all.Rows) && len(all.Rows) > 0 || !c.All && len(hit.Rows) == *c.Expected
+	v.OK = c.All && len(hit.Rows) == total && total > 0 || !c.All && len(hit.Rows) == *c.Expected
 	if len(c.Subject) > 0 {
 		if _, err := claimSubject(all, c.Subject); err != nil {
 			return claimVerdict{}, err
@@ -383,6 +400,76 @@ func (h *ruleConfigMCPHandler) evaluateCount(c conclusionClaim) (claimVerdict, e
 		}
 	}
 	return v, nil
+}
+
+// exceptPhrase 匹配原文中的排除说法。
+var exceptPhrase = regexp.MustCompile(`除[^，。；]{1,30}外|剔除|不含|不包括`)
+
+// excludedScope 把「除…外均…」中排除对象的条件与要满足的条件分开。只在原文确有排除说法、要求全部满足、条件须同时成立时处理，
+// 且只移动针对非数值字段的 ne、not_in；没有剩下要满足的条件时不处理。
+func excludedScope(in conclusionDatasetInput, c conclusionClaim) (scope, rest []mcpDatasetFilter) {
+	if !c.All || c.Match == "any" || !exceptPhrase.MatchString(c.Quote) {
+		return nil, nil
+	}
+	for _, f := range c.Conditions {
+		col, err := claimColumn(in, f.Field)
+		category := err == nil && f.Expr == "" && (f.Op == "ne" || f.Op == "not_in") && !slices.ContainsFunc(in.Rows, func(row body) bool {
+			_, number := parseMCPRat(row[col.Field])
+			return number
+		})
+		if category {
+			scope = append(scope, f)
+		} else {
+			rest = append(rest, f)
+		}
+	}
+	if len(rest) == 0 {
+		return nil, nil
+	}
+	return scope, rest
+}
+
+// changeField 匹配变化率、变化量一类字段，只有它们会因没有基期而为空。
+var changeField = regexp.MustCompile(`环比|同比|增速|增幅|增长率|降幅|涨幅|变化率|变动率`)
+
+// baselessPeriods 返回因没有基期而为空的行数与期间。条件须只有一项且针对变化率字段，数据须有月份列，为空的行须全部位于最早的一个月；
+// 其他位置的空值可能是数据缺失，不能忽略，此时返回 0，仍按不满足处理。
+func baselessPeriods(in conclusionDatasetInput, c conclusionClaim) (int, string) {
+	if len(c.Conditions) != 1 || c.Conditions[0].Expr != "" {
+		return 0, ""
+	}
+	col, err := claimColumn(in, c.Conditions[0].Field)
+	if err != nil || !changeField.MatchString(col.Field+col.Label) {
+		return 0, ""
+	}
+	for _, period := range in.Columns {
+		first, label, empty := 0, "", []int{}
+		valid := len(in.Rows) > 0
+		for _, row := range in.Rows {
+			text := strings.TrimSpace(fmt.Sprint(row[period.Field]))
+			m := trendMonth.FindStringSubmatch(text)
+			if m == nil {
+				valid = false
+				break
+			}
+			year, _ := strconv.Atoi(m[1])
+			month, _ := strconv.Atoi(m[2])
+			at := year*12 + month
+			if first == 0 || at < first {
+				first, label = at, text
+			}
+			if isMCPNull(row[col.Field]) {
+				empty = append(empty, at)
+			}
+		}
+		if valid {
+			if slices.ContainsFunc(empty, func(at int) bool { return at != first }) {
+				return 0, ""
+			}
+			return len(empty), label
+		}
+	}
+	return 0, ""
 }
 
 // evaluateCompare 核对大小关系。须与列出的每个对象都成立。

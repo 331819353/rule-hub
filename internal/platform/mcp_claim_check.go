@@ -38,6 +38,41 @@ type claimCheckHandler struct {
 	lastIssues []string
 	returns    int
 	onReturn   func(attempt, count int)
+	// onDoubt 在首次算得不成立时调用，只用于提前安排独立复查，不影响本批结果；持锁调用，须立即返回。
+	onDoubt func([]falseClaim)
+}
+
+// namedSteps 还原以步骤名为键的写法 {"filter":{"conditions":[…]}}。只在缺少 op、恰有一个键且键是内置步骤时处理，其余原样返回，
+// 由计算环节报告错误。
+func namedSteps(rawArgs json.RawMessage, claim int, steps []mcpProcessStep) []mcpProcessStep {
+	if !slices.ContainsFunc(steps, func(s mcpProcessStep) bool { return s.Op == "" }) {
+		return steps
+	}
+	var input struct {
+		Claims []struct {
+			Steps []map[string]json.RawMessage `json:"steps"`
+		} `json:"claims"`
+	}
+	if json.Unmarshal(rawArgs, &input) != nil || claim >= len(input.Claims) || len(input.Claims[claim].Steps) != len(steps) {
+		return steps
+	}
+	out := slices.Clone(steps)
+	for i, raw := range input.Claims[claim].Steps {
+		if out[i].Op != "" || len(raw) != 1 {
+			continue
+		}
+		for name, content := range raw {
+			var step mcpProcessStep
+			switch name {
+			case "filter", "derive", "aggregate", "sort", "select", "limit", "window", "compare_period":
+				if json.Unmarshal(content, &step) == nil && step.Op == "" {
+					step.Op = name
+					out[i] = step
+				}
+			}
+		}
+	}
+	return out
 }
 
 // finished 判断是否已有被接受的提交。
@@ -56,7 +91,7 @@ func (h *claimCheckHandler) tools() []mcpToolDefinition {
 		"quote":          text("结论原文中的用语，须包含该处的 phrase，如「年内次低」"),
 		"kind":           body{"type": "string", "enum": []string{claimRank, claimCount, claimCompare, claimRelation, claimSkip}},
 		"dataset":        text("数据集编号"),
-		"steps":          body{"type": "array", "items": body{"type": "object"}, "description": "可选的准备步骤，写法与 process_dataset 相同：filter{conditions}、derive{field,expr}、aggregate{groupBy,metrics[{op,field,alias}]}、compare_period、window"},
+		"steps":          body{"type": "array", "items": processStepSchema(), "description": "可选的准备步骤，写法与 process_dataset 相同，每步须有 op，如 {\"op\":\"filter\",\"conditions\":[{\"field\":\"月份\",\"op\":\"gte\",\"value\":\"2026-02\"}]}"},
 		"subject":        body{"type": "object", "description": "rank 与 compare 必填：是哪个对象，字段到取值，定位唯一一行，如 {\"统计月份\":\"2026-02\"}；count 说明唯一的是谁时填写"},
 		"measure":        text("比较的字段"),
 		"order":          body{"type": "string", "enum": []string{"desc", "asc"}, "description": "rank：desc 从高到低，asc 从低到高"},
@@ -164,7 +199,7 @@ func (h *ruleConfigMCPHandler) peekDataset(rawArgs json.RawMessage) mcpToolResul
 	}
 	ds, ok := h.resolveDataset(args.Dataset)
 	if !ok {
-		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q", args.Dataset)})
+		return mcpToolError(body{"error": fmt.Sprintf("unknown dataset %q; available: %s", args.Dataset, strings.Join(h.datasetChoices(), ", "))})
 	}
 	if err := substituteParamConditions(args.Filters, h.job.params); err != nil {
 		return mcpToolError(body{"error": "filters: " + err.Error()})
@@ -201,6 +236,9 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 	if err := json.Unmarshal(rawArgs, &input); err != nil {
 		return mcpToolError(body{"accepted": false, "feedback": "claims 格式错误：" + err.Error()})
 	}
+	for i := range input.Claims {
+		input.Claims[i].Steps = namedSteps(rawArgs, i, input.Claims[i].Steps)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	byID := map[string]claimText{}
@@ -208,6 +246,7 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 		byID[t.ID] = t
 	}
 	var issues []string
+	var doubts []falseClaim
 	// returned 是已因写法问题退回的用语，不再重复提示遗漏。
 	returned := map[string]string{}
 	for _, c := range input.Claims {
@@ -225,8 +264,13 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 		h.claims[c.key()] = c
 		if !verdict.OK && !h.doubted[c.key()] {
 			h.doubted[c.key()] = true
+			doubts = append(doubts, falseClaim{path: t.path, quote: c.Quote, fact: verdict.Fact})
 			issues = append(issues, fmt.Sprintf("%s「%s」按此声明计算不成立：%s。请核对数据集、对象范围、指标与方向是否对应原文；对应有误时改正，确认无误时原样重新提交这一条", c.Text, c.Quote, verdict.Fact))
 		}
+	}
+	// 出现疑点时立即通知编排方，独立复查与本次确认同时进行。
+	if len(doubts) > 0 && h.onDoubt != nil {
+		h.onDoubt(doubts)
 	}
 	for _, t := range h.texts {
 		for _, phrase := range t.Phrases {

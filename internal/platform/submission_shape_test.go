@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -97,5 +98,24 @@ func TestDecodeEncodedArguments(t *testing.T) {
 		if got := string(decodeEncodedArguments([]byte(raw), schema)); got != want {
 			t.Errorf("%s → %s，应为 %s", raw, got, want)
 		}
+	}
+}
+
+// TestLongConclusionIsNotCut 每个数据集一条的长结论须完整保留；超出上限时说明原因，不静默截掉。
+func TestLongConclusionIsNotCut(t *testing.T) {
+	inputs := []conclusionDatasetInput{{ID: "d1", Rows: []body{{"金额": "1"}}}}
+	block := topicConclusionBlock{Heading: "要点", Layout: "bullets"}
+	for i := range 36 {
+		block.Items = append(block.Items, fmt.Sprintf("数据集 %d 已计算", i+1))
+	}
+	report, err := processedReportCandidate{Title: "多数据集", Sections: []topicConclusionBlock{block}}.finish(inputs)
+	if err != nil || len(report.Sections[0].Items) != 36 || conclusionSizeIssue([]topicConclusionBlock{block}) != "" {
+		t.Fatalf("items = %d, %v", len(report.Sections[0].Items), err)
+	}
+	for len(block.Items) <= unitMaxItems {
+		block.Items = append(block.Items, "多出的内容")
+	}
+	if got := conclusionSizeIssue([]topicConclusionBlock{block}); !strings.Contains(got, "101 条") {
+		t.Fatalf("size issue = %q", got)
 	}
 }

@@ -193,11 +193,24 @@ func (h *ruleConfigMCPHandler) processBatchEntry(item processBatchItem, name str
 	}
 	source := cmp.Or(input.lineageSource, input.ID)
 	for i, step := range parsed {
+		// 一步写了整批数据集各自的规则（L3、L6）时，本数据集只保留适用的编号；一条都不适用才退回。
+		var kept, other []string
 		for _, ref := range ruleRefs(step.RuleRef) {
 			if datasets, known := scopes[ref]; known && !slices.Contains(datasets, source) {
-				return nil, fmt.Sprintf("第 %d 步标注的规则 %s 不适用于 %s；请把它移出本批，按适用的规则单独加工", i+1, ref, source)
+				other = append(other, ref)
+			} else {
+				kept = append(kept, ref)
 			}
 		}
+		if len(other) > 0 && len(kept) == 0 {
+			return nil, fmt.Sprintf("第 %d 步标注的规则 %s 不适用于 %s；同类数据集各有自己的规则编号时，ruleRef 写占位并在 vars 中分别填写，否则把它移出本批单独加工", i+1, strings.Join(other, "、"), source)
+		}
+		if len(other) > 0 {
+			filled.([]any)[i].(map[string]any)["ruleRef"] = strings.Join(kept, "、")
+		}
+	}
+	if raw, err = json.Marshal(filled); err != nil {
+		return nil, err.Error()
 	}
 	call := body{"dataset": item.Dataset, "steps": json.RawMessage(raw)}
 	if title := strings.TrimSpace(item.Name); title != "" {

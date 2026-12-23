@@ -22,14 +22,15 @@ import (
 //   - 汇总阶段仍按全部规则和全部数据集核验，分组判断有误时在那里补做。
 
 const (
-	// datasetSplitMinimum 是启用分组所需的数据集数量；更少时，多一个汇总阶段抵消了并行节省的时间。
-	// 合成数据实测：12 个数据集时编排用时基本相同，20 个时约少两成。
-	datasetSplitMinimum = 16
 	// datasetSplitKinds 是启用分组所需的类别数量。规则与字段结构都相同的数据集为一类，类别少时批量加工已足够快。
 	datasetSplitKinds = 6
 	// datasetGroupMax 是分组上限，与同时运行的分组数一致，分组不必排队。
 	datasetGroupMax = unitGroupConcurrency
 )
+
+// datasetSplitMinimum 是启用分组所需的数据集数量，0 表示停用。目前停用：合成数据实测 12、20、36 个数据集时总用时都没有缩短，
+// 汇总阶段须重新读取全部结果并撰写整份结论，抵消了并行节省的时间，还多用数倍的模型输入。规则过多时的分组（planUnitGroups）不受影响。
+var datasetSplitMinimum = 0
 
 // crossDatasetText 识别需要多个数据集一起计算的规则。宁可多认：误认只会减少并行，漏认则须由汇总阶段补做。
 var crossDatasetText = regexp.MustCompile(`(?i)关联|匹配|合并|拼接|连接|结合|对照|join|跨(表|数据集|主题)|数据集(之间|间)|(各|多个|所有|全部|不同)(表|数据集)(的)?(合计|汇总|总计|排名|排序|对比|比较|相加|加总)`)
@@ -79,7 +80,7 @@ func (h *ruleConfigMCPHandler) planDatasetGroups() []unitGroupPlan {
 		kind := datasetKind(in, rules[in.ID])
 		kinds[kind] = append(kinds[kind], in.ID)
 	}
-	if len(pending) < datasetSplitMinimum || len(kinds) < datasetSplitKinds {
+	if datasetSplitMinimum <= 0 || len(pending) < datasetSplitMinimum || len(kinds) < datasetSplitKinds {
 		return nil
 	}
 

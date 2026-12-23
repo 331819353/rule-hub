@@ -63,6 +63,30 @@ type processedReportCandidate struct {
 	Tones      map[string]string      `json:"tones,omitempty"`
 }
 
+// 单元结论的篇幅上限。数据集较多时常见「每个数据集一条」，上限须容得下；超出时由 conclusionSizeIssue 退回说明，不静默截掉。
+const (
+	unitMaxSections = 10
+	unitMaxItems    = 100
+	unitMaxRows     = 200
+)
+
+// conclusionSizeIssue 说明哪个板块超出篇幅上限，未超出时返回空串。
+func conclusionSizeIssue(sections []topicConclusionBlock) string {
+	if len(sections) > unitMaxSections {
+		return fmt.Sprintf("共有 %d 个板块，最多 %d 个，超出的板块不会显示。请合并相近的板块后重新提交", len(sections), unitMaxSections)
+	}
+	for i, b := range sections {
+		if b.Layout == "table" && len(b.Rows) > unitMaxRows {
+			return fmt.Sprintf("%s的表格有 %d 行，最多 %d 行，超出的行不会显示。请只列重点对象并注明总数后重新提交", sectionName(b.Heading, i), len(b.Rows), unitMaxRows)
+		}
+		if b.Layout != "table" && len(b.Items) > unitMaxItems {
+			return fmt.Sprintf("%s有 %d 条，最多 %d 条，超出的内容不会显示。请合并后重新提交", sectionName(b.Heading, i), len(b.Items), unitMaxItems)
+		}
+	}
+	return ""
+}
+
+// finish 整理提交的结论：净化文字、对齐表格并核对证据引用。篇幅超限的部分在这里截去，调用方须先用 conclusionSizeIssue 检查。
 func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topicConclusionReport, error) {
 	title := sanitizeAndClipConclusionText(w.Title, 400)
 	if !slices.ContainsFunc(inputs, func(d conclusionDatasetInput) bool { return len(d.Rows) > 0 }) {
@@ -77,7 +101,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 	report := &topicConclusionReport{Method: "unit-analysis", Title: title}
 	texts := map[string]string{"/title": report.Title}
 	for _, block := range w.Sections {
-		if len(report.Sections) >= 10 {
+		if len(report.Sections) >= unitMaxSections {
 			break
 		}
 		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)
@@ -94,7 +118,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 			}
 			var rows [][]string
 			for _, row := range block.Rows {
-				if len(rows) >= 60 {
+				if len(rows) >= unitMaxRows {
 					break
 				}
 				fitted := make([]string, len(columns))
@@ -125,7 +149,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 				}
 			}
 		default:
-			items := nonBlankStyled(block.Items, 24)
+			items := nonBlankStyled(block.Items, unitMaxItems)
 			if len(items) == 0 {
 				continue
 			}

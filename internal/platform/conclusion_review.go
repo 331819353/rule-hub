@@ -134,11 +134,23 @@ func (v *conclusionReviewer) checkClaims(ctx context.Context, report *topicConcl
 		result.Note = fmt.Sprintf("含比较用语的文字有 %d 段，只核对了前 %d 段", len(texts), reviewMaxTexts)
 		texts = texts[:reviewMaxTexts]
 	}
-	checked, skipped, wrong, complete := v.runClaims(ctx, texts)
+	// 首次出现疑点就开始独立复查，不等本批确认完。两道确认都保留，只是同时进行；疑点随后消除时取消。
+	early := &earlyChecks{}
+	defer early.cancel()
+	checked, skipped, wrong, complete := v.runClaims(ctx, texts, func(doubts []falseClaim) {
+		early.start(ctx, disputedTexts(texts, doubts), func(ctx context.Context, texts []claimText) ([]falseClaim, bool) {
+			_, _, second, finished := v.runClaims(ctx, texts, nil)
+			return second, finished
+		})
+	})
 	if len(wrong) > 0 {
 		// 对应错数据会把正确的句子判错，改错比漏改更糟。由看不到上次结果的智能体重新对应一遍，两次都不成立才算错误。
 		_ = rulePreviewStep(ctx, "executing", "verifyText", fmt.Sprintf("初次核对发现 %d 处疑点，正在独立复查。", len(wrong)))
-		_, _, second, finished := v.runClaims(ctx, disputedTexts(texts, wrong))
+		second, finished := early.collect(wrong)
+		if rest := early.uncovered(disputedTexts(texts, wrong)); len(rest) > 0 {
+			_, _, more, done := v.runClaims(ctx, rest, nil)
+			second, finished = append(second, more...), finished && done
+		}
 		confirmed := confirmedClaims(wrong, second)
 		checked, skipped, complete = checked-len(wrong)+len(confirmed), skipped+len(wrong)-len(confirmed), complete && finished
 		slog.InfoContext(ctx, "claims confirmed", "title", v.title, "doubted", len(wrong), "confirmed", len(confirmed))
@@ -149,6 +161,80 @@ func (v *conclusionReviewer) checkClaims(ctx context.Context, report *topicConcl
 	}
 	result.Checked, result.Skipped = result.Checked+checked, result.Skipped+skipped
 	return wrong
+}
+
+// earlyChecks 保存提前开始的独立复查。复查的智能体看不到首次结果，与依次进行时完全相同。
+type earlyChecks struct {
+	mu   sync.Mutex
+	runs []*earlyCheck
+}
+
+// earlyCheck 是一组疑点的独立复查；done 关闭后才能读取 wrong 与 finished。
+type earlyCheck struct {
+	texts    []claimText
+	stop     context.CancelFunc
+	done     chan struct{}
+	wrong    []falseClaim
+	finished bool
+}
+
+// start 在后台复查一组文字。已在复查的用语不重复安排。
+func (e *earlyChecks) start(ctx context.Context, texts []claimText, check func(context.Context, []claimText) ([]falseClaim, bool)) {
+	if texts = e.uncovered(texts); len(texts) == 0 {
+		return
+	}
+	ctx, stop := context.WithCancel(ctx)
+	run := &earlyCheck{texts: texts, stop: stop, done: make(chan struct{})}
+	e.mu.Lock()
+	e.runs = append(e.runs, run)
+	e.mu.Unlock()
+	go func() {
+		defer close(run.done)
+		run.wrong, run.finished = check(ctx, texts)
+	}()
+}
+
+// uncovered 返回尚未安排复查的用语。
+func (e *earlyChecks) uncovered(texts []claimText) []claimText {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []claimText
+	for _, t := range texts {
+		t.Phrases = slices.DeleteFunc(slices.Clone(t.Phrases), func(p string) bool {
+			return slices.ContainsFunc(e.runs, func(r *earlyCheck) bool {
+				return slices.ContainsFunc(r.texts, func(x claimText) bool { return x.path == t.path && slices.Contains(x.Phrases, p) })
+			})
+		})
+		if len(t.Phrases) > 0 {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// collect 等待与确认后的疑点有关的复查并返回其结果；只涉及已消除疑点的复查不等待。
+func (e *earlyChecks) collect(wrong []falseClaim) (second []falseClaim, finished bool) {
+	e.mu.Lock()
+	runs := slices.Clone(e.runs)
+	e.mu.Unlock()
+	finished = true
+	for _, r := range runs {
+		if len(disputedTexts(r.texts, wrong)) == 0 {
+			continue
+		}
+		<-r.done
+		second, finished = append(second, r.wrong...), finished && r.finished
+	}
+	return second, finished
+}
+
+// cancel 停止不再需要的复查。
+func (e *earlyChecks) cancel() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, r := range e.runs {
+		r.stop()
+	}
 }
 
 // disputedTexts 取出含不成立用语的文字，只留下涉及的用语，交给第二次核对。
@@ -176,7 +262,8 @@ func confirmedClaims(wrong, second []falseClaim) []falseClaim {
 }
 
 // runClaims 分批并行核对一组文字。complete 为假表示有批次未完成，其余批次的结果照常使用。
-func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText) (checked, skipped int, wrong []falseClaim, complete bool) {
+// onDoubt 不为空时是首次核对，出现疑点即通知；为空时是独立复查，与首次核对同时进行，不发布进度以免两组计数混在一起。
+func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText, onDoubt func([]falseClaim)) (checked, skipped int, wrong []falseClaim, complete bool) {
 	batches := splitClaimTexts(texts)
 	handlers, errs := make([]*claimCheckHandler, len(batches)), make([]error, len(batches))
 	var wg sync.WaitGroup
@@ -185,12 +272,14 @@ func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText) (
 	for i, batch := range batches {
 		handlers[i] = &claimCheckHandler{data: v.data, texts: batch, owners: v.owners, claims: map[string]conclusionClaim{}, doubted: map[string]bool{}}
 		// MCP 工具请求的上下文没有页面流；只通过发起这批工作的原始上下文报告计数，不转发原始问题。
-		handlers[i].onReturn = func(attempt, count int) {
-			_ = rulePreviewStep(ctx, "executing", "verifyText", fmt.Sprintf("第 %d 组有 %d 处比较需要补充依据，正在第 %d 次复查。", i+1, count, attempt))
+		if handlers[i].onDoubt = onDoubt; onDoubt != nil {
+			handlers[i].onReturn = func(attempt, count int) {
+				_ = rulePreviewStep(ctx, "executing", "verifyText", fmt.Sprintf("第 %d 组有 %d 处比较需要补充依据，正在第 %d 次复查。", i+1, count, attempt))
+			}
 		}
 		wg.Go(func() {
 			errs[i] = v.run(ctx, mcpClaimCheckDomain, handlers[i], claimCheckBudget, handlers[i].finished)
-			if len(batches) > 1 {
+			if len(batches) > 1 && onDoubt != nil {
 				completeMu.Lock()
 				finishedBatches++
 				_ = rulePreviewStep(ctx, "reviewing", "verifyText", fmt.Sprintf("已收回 %d/%d 组核对结果，正在检查覆盖范围。", finishedBatches, len(batches)))
@@ -202,7 +291,10 @@ func (v *conclusionReviewer) runClaims(ctx context.Context, texts []claimText) (
 	complete = true
 	for i, h := range handlers {
 		if errs[i] != nil {
-			slog.WarnContext(ctx, "claim check did not finish", "texts", len(batches[i]), "error", errs[i])
+			// 疑点已消除而取消的复查不是故障。
+			if ctx.Err() != context.Canceled {
+				slog.WarnContext(ctx, "claim check did not finish", "texts", len(batches[i]), "error", errs[i])
+			}
 			complete = false
 			for _, t := range batches[i] {
 				skipped += len(t.Phrases)

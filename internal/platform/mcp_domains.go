@@ -1842,6 +1842,11 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	}
 	_ = json.Unmarshal(rawArgs, &extra)
 	final := extra.PlatformFinalSubmission
+	// 超出篇幅的内容会被截去，先退回由作者合并；最后一次提交照常交付，并注明有内容没有列出。
+	oversize := conclusionSizeIssue(candidate.Sections)
+	if oversize != "" && !final {
+		return mcpToolError(body{"accepted": false, "errors": []string{oversize}, "feedback": oversize})
+	}
 	h.recordContext(extra.Context)
 	report, err := candidate.finish(h.groundingInputs())
 	if err != nil || report == nil {
@@ -1851,6 +1856,9 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 			"errors":   []string{msg},
 			"feedback": msg,
 		})
+	}
+	if oversize != "" {
+		report.Unverified = append(report.Unverified, "结论篇幅超出上限，部分内容没有列出")
 	}
 	if h.stage != unitStageGroup {
 		opt := h.ruleOptimization()

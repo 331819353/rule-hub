@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -51,7 +52,13 @@ STALL_TURNS = 8  # 连续多少轮没有得到新的有效结果就停止
 STALL_WARNING_TURNS = 2  # 停止前提前几轮提示用已有结果提交
 WRAP_UP_SECONDS = 180.0  # 剩余时间少于此值时提示提交；慢时一轮约 60 秒，留出约三轮
 WRAP_UP_SHARE = 0.25  # 短预算（如补做计算）按比例收尾，避免一开始就进入收尾
+LIVE_WRAP_UP_SHARE = 0.35  # 对外结论等有连接在等待的运行时限较短，留出约三分之一写完并提交
+LIVE_FINAL_SHARE = 0.15  # 剩余时间不足此比例时已来不及再改一轮，提交标记为最后机会
 MODEL_SILENCE_SECONDS = 180.0  # 一次模型请求持续没有任何输出的上限，超过则重发这一轮
+# 结论复核的输入小、回复短，正常几秒内就有输出；总时限只有约一分钟，沿用上面的上限等于不重发，
+# 一次卡住的请求会让整批用语漏核。
+REVIEW_SILENCE_SECONDS = 15.0
+REVIEW_SKILLS = {"claim-check", "conclusion-revision"}
 MAX_TIMEOUT_RESENDS = 2
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
 MAX_TOOL_TEXT_CHARS = 48_000
@@ -434,6 +441,8 @@ class RunState:
         self.started = time.monotonic()
         # 编排预览在后台执行，偶尔变慢仍能得出结论，因此按进展而不是轮次停止；其他技能沿用原有轮次上限。
         self.patient = req.skill == "rule-configuration" and req.mode == "preview"
+        # 允许模型静默的时长，0 表示不监视：对外接口等运行超时直接上报。
+        self.silence = MODEL_SILENCE_SECONDS if self.patient else REVIEW_SILENCE_SECONDS if req.skill in REVIEW_SKILLS else 0.0
         self.progress_turn = 0  # 最近一次得到新结果的轮次
         self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
         self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
@@ -482,7 +491,13 @@ class RunState:
 
     def short_of_time(self) -> bool:
         """剩余时间是否只够收尾。"""
-        return self.remaining() <= min(WRAP_UP_SECONDS, self.req.budget * WRAP_UP_SHARE)
+        # 监视静默的运行须为重发留出时间，沿用原比例。
+        share = WRAP_UP_SHARE if self.silence else LIVE_WRAP_UP_SHARE
+        return self.remaining() <= min(WRAP_UP_SECONDS, self.req.budget * share)
+
+    def out_of_time(self) -> bool:
+        """剩余时间是否已不够退回后再修改一轮，只用于时限较短的运行。"""
+        return self.remaining() <= self.req.budget * LIVE_FINAL_SHARE
 
     def idle_turns(self) -> int:
         """已连续多少轮没有得到新的有效结果。"""
@@ -576,6 +591,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
             steer = (f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 "
                      f"{run.submit_tool} 提交。计算规则尚无加工结果的，先在一两轮内用 process_dataset 补上，缺少计算的结论会被退回；其他未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；"
                      "平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
+        # 时限先于轮次用完时，此前的查询与分析会全部作废，因此时间不多也要提示提交。
+        if not run.patient and not steer and not run.submissions and run.short_of_time() and "time" not in run.wrap_up_sent:
+            run.wrap_up_sent.add("time")
+            run.log("剩余时间不多仍未提交，提示用已有结果提交。", "executing")
+            steer = f"剩余时间不多且尚未提交：请停止继续查询，立即依据已取得的内容调用 {run.submit_tool} 提交；没有取得依据的内容不要写。"
         run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
         return {"messages": [HumanMessage(steer)]} if steer else None
 
@@ -594,15 +614,15 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 "若你认为某条断言与规则原文不符，请在结论中说明理由；平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
 
     async def _call_model(self, handler, request):
-        """请求一次模型。编排预览另外监视输出：网关只发保活、始终没有内容时，连接层的读取超时不会触发。"""
+        """请求一次模型。编排预览与结论复核另外监视输出：网关只发保活、始终没有内容时，连接层的读取超时不会触发。"""
         run = self.run
-        if not run.patient:
+        if not run.silence:
             return await handler(request)
         run.last_output = time.monotonic()
         task = asyncio.ensure_future(handler(request))
         try:
             while True:
-                wait = run.last_output + MODEL_SILENCE_SECONDS - time.monotonic()
+                wait = run.last_output + run.silence - time.monotonic()
                 if wait <= 0:
                     raise TimeoutError("model produced no output")
                 done, _ = await asyncio.wait({task}, timeout=wait)
@@ -662,8 +682,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
             try:
                 return await self._call_model(handler, request.override(messages=messages))
             except Exception as exc:
-                # 编排预览的时间足够重发：卡住的只是这一轮，已完成的查数与加工不必作废。
-                if run.patient and _is_model_timeout(exc) and timeouts < MAX_TIMEOUT_RESENDS and not run.short_of_time():
+                # 编排预览与结论复核会重发：卡住的只是这一轮，已完成的查数与加工不必作废。
+                if run.silence and _is_model_timeout(exc) and timeouts < MAX_TIMEOUT_RESENDS and not run.short_of_time():
                     timeouts += 1
                     run.reconnects += 1
                     log.warning("model call timed out, resending requestId=%s skill=%s turn=%d retry=%d error=%s",
@@ -728,7 +748,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.stage = "validating"
             run.log(f"第 {run.submissions} 次提交「{label}」。", "validating", step="submit")
             last_chance = run.submissions >= MAX_SUBMISSIONS or (run.closing() if run.patient else
-                           run.turns >= MAX_TURNS + min((run.rejected + 1) * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS))
+                           run.out_of_time() or run.turns >= MAX_TURNS + min((run.rejected + 1) * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS))
             args = {**args, FINAL_SUBMISSION_ARG: last_chance}
         else:
             run.stage = "executing"
@@ -1025,6 +1045,19 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     return f"请执行本次「{label}」任务：{body}\n任务信息：{info}"
 
 
+async def _preload_context(run: RunState, tools: list[McpTool], middleware: RuleHubRunMiddleware) -> list:
+    """代模型完成固定的第一步：不带参数读取上下文，返回等同于模型自行调用的一对消息，省去一次模型往返。
+
+    内容与模型自己调用时完全相同。工具不是 get_ 类、有必填参数或读取失败时返回空列表，由模型照常调用。
+    """
+    tool = next((t for t in tools if t.name == run.context_tool), None)
+    if tool is None or not tool.name.startswith("get_") or tool.input_schema.get("required"):
+        return []
+    call = {"name": tool.name, "args": {}, "id": "call_context", "type": "tool_call"}
+    reply = await middleware.awrap_tool_call(SimpleNamespace(tool_call=call, state={"messages": []}), None)
+    return [] if reply.status == "error" else [AIMessage(content="", tool_calls=[call]), reply]
+
+
 def _create_model():
     """用 DeerFlow 的模型工厂创建默认模型（config.yaml 中的 default-llm），关闭思考模式。"""
     from deerflow.models import create_chat_model
@@ -1068,18 +1101,20 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
         reserved = min(MAX_OUTPUT_TOKENS, CONTEXT_WINDOW // 4)
         run.budget_tokens = max(CONTEXT_WINDOW // 4, int(CONTEXT_WINDOW * 0.9) - reserved - fixed)
 
+        middleware = RuleHubRunMiddleware(run)
         graph = create_deerflow_agent(
             model or _create_model(),
             declared,
             system_prompt=prompt,
-            middleware=[DanglingToolCallMiddleware(), RuleHubRunMiddleware(run)],
+            middleware=[DanglingToolCallMiddleware(), middleware],
             name="rulehub-" + req.skill,
         )
         task = {"skill": req.skill, "title": req.title, "mode": req.mode, "notes": req.notes}
         tracker = StreamTracker(run)
         try:
+            messages = [HumanMessage(initial_prompt(req.skill, run, task)), *await _preload_context(run, tools, middleware)]
             async for chunk, _meta in graph.astream(
-                {"messages": [HumanMessage(initial_prompt(req.skill, run, task))]},
+                {"messages": messages},
                 config={"recursion_limit": 4 * max(RUNAWAY_TURNS, MAX_TURNS + MAX_REPAIR_TURNS) + 20, "configurable": {"thread_id": session}},
                 stream_mode="messages",
             ):
