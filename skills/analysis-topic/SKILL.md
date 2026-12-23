@@ -58,6 +58,7 @@ description: Synthesize a topic-level final business conclusion, arranged by the
    - **提交时平台核对板块**：设计思路限定了板块时，多出、缺少或乱序都会被退回。按 `structureRequirement` 的要求在每个 section 填写 `designBasis`（逐字摘录要求该板块的设计思路原文，或对应的标题原文），它只供核对、不展示；找不到原文依据的板块应删除，不要编造依据。
    - `references` 必须列出支撑主题结论的已知单元 ID（如 `u1`）或单元证据 ID（如 `u1.e2`），确保可追溯到上游单元成果。
    - 上下文含 `datasets` 时，平台会逐个核对结论中的数字：须能在单元结论、数据集合、查询结果或 `compute` 结果中找到。被退回时按反馈查询或计算出该数字，或改写、删去没有出处的数字，再重新提交。结论没有任何可输出板块时也会返回错误，补全后重新提交。
+   - **被退回后只改有问题的部分**：平台保留了上次提交，再次提交时照填 `title`，`sections` 与 `references` 填空数组 `[]`，改动只写在 `edits`：改文字写 `{"find":"原文片段","replace":"新文字"}`，改一个板块写 `{"section":序号,"items":[…]}`（表格写 `columns` 与 `rows`，没有给出的字段沿用原板块），删除板块写 `{"section":序号,"remove":true}`。不要重写整份结论，没有列出的内容保持不变。
 
 ## 二、数值忠实与完整度边界
 

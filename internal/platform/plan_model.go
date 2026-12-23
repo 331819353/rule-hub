@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -26,6 +28,52 @@ type modelUsage struct {
 	Failed       bool     `json:"failed,omitempty"`
 }
 
+// withoutThinking 在请求中加入关闭思考的字段。固定模型的输出上限较小，网关默认开启思考时会先用完额度，
+// 得不到完整的 JSON。各家网关只识别自己支持的写法，因此一次带上；与 agent/rulehub_agent/chat_model.py 保持一致。
+func withoutThinking(payload body) body {
+	next := maps.Clone(payload)
+	next["thinking"] = body{"type": "disabled"}
+	next["chat_template_kwargs"] = body{"thinking": false, "enable_thinking": false}
+	return next
+}
+
+// send 发出一次对话请求。严格校验参数的网关不认识思考开关时会在执行前以 400/422 拒绝，此时去掉开关重发一次并记住；
+// 这不是模型失败后的重试。RULEHUB_PI_MODEL_THINKING=auto 时不带开关，沿用网关默认行为。
+func (p *rulePolisher) send(ctx context.Context, payload body) (*http.Response, error) {
+	post := func(payload body) (*http.Response, error) {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
+		return p.http.Do(req)
+	}
+	if p.plainRequests.Load() || strings.EqualFold(strings.TrimSpace(os.Getenv("RULEHUB_PI_MODEL_THINKING")), "auto") {
+		return post(payload)
+	}
+	resp, err := post(withoutThinking(payload))
+	if err != nil || resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+		return resp, err
+	}
+	reason, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+	resp.Body.Close()
+	if text := strings.ToLower(string(reason)); !strings.Contains(text, "thinking") && !strings.Contains(text, "chat_template_kwargs") {
+		// 其他参数错误照常上报，已读出的内容放回响应。
+		resp.Body = io.NopCloser(bytes.NewReader(reason))
+		return resp, nil
+	}
+	p.plainRequests.Store(true)
+	slog.WarnContext(ctx, "model gateway rejected the thinking switch, resending without it", "model", p.model)
+	return post(payload)
+}
+
 // singlePlanChat 复用现有模型连接设置。只允许一个 JSON 对象，拒绝输出过长、截断和重定向。
 func (s *Server) singlePlanChat(ctx context.Context, role, system, user string, limit int) (string, modelUsage, error) {
 	start := time.Now()
@@ -36,19 +84,7 @@ func (s *Server) singlePlanChat(ctx context.Context, role, system, user string, 
 		return "", u, unavailable
 	}
 	u.Model = p.model
-	payload, err := json.Marshal(body{"model": p.model, "temperature": 0, "max_tokens": limit, "response_format": body{"type": "json_object"}, "messages": []chatCompletionMessage{{Role: "system", Content: system}, {Role: "user", Content: user}}})
-	if err != nil {
-		return "", u, unavailable
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", p.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", u, unavailable
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.apiKey)
-	}
-	resp, err := p.http.Do(req)
+	resp, err := p.send(ctx, body{"model": p.model, "temperature": 0, "max_tokens": limit, "response_format": body{"type": "json_object"}, "messages": []chatCompletionMessage{{Role: "system", Content: system}, {Role: "user", Content: user}}})
 	u.Duration = time.Since(start).Milliseconds()
 	if err != nil {
 		return "", u, unavailable

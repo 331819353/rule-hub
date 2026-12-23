@@ -212,6 +212,7 @@ class RunRequest:
     feedback: str = ""
     request_id: str = ""
     budget: float = 0.0  # 本次运行的时限（秒），由服务端填写；0 表示未知，不按剩余时间收尾
+    disconnected: bool = False  # 平台已断开连接、不再需要结果；日志据此把取消与超时分开
 
 
 @dataclass
@@ -447,7 +448,9 @@ class RunState:
         self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
         self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
         self.last_output = self.started  # 模型最近一次输出内容的时刻
-        self.tokens = {"input": 0, "output": 0}
+        # cached 为网关前缀缓存命中的输入，reasoning 为输出中的隐藏思考；网关不提供明细时为 0。
+        self.tokens = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+        self.written: dict[str, int] = {}  # 各工具参数累计写出的字数，用于看清输出花在哪一步
         # 同一轮的多个工具调用按模型给出的顺序逐个执行（与 pi 的 sequential 一致）：
         # 加工结果集编号 p1、p2… 按调用顺序分配，模型引用时不会错位，平台侧状态也不会并发修改。
         self.tool_lock = asyncio.Lock()
@@ -645,6 +648,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
         usage_meta = last.usage_metadata or {}
         run.tokens["input"] += usage_meta.get("input_tokens", 0)
         run.tokens["output"] += usage_meta.get("output_tokens", 0)
+        run.tokens["cached"] += (usage_meta.get("input_token_details") or {}).get("cache_read") or 0
+        run.tokens["reasoning"] += (usage_meta.get("output_token_details") or {}).get("reasoning") or 0
+        for call in last.tool_calls or []:
+            size = len(json.dumps(call.get("args") or {}, ensure_ascii=False))
+            run.written[call["name"]] = run.written.get(call["name"], 0) + size
         truncated = (last.response_metadata or {}).get("finish_reason") == "length"
         if last.tool_calls and not truncated:
             run.text_only_turns = 0
@@ -1003,7 +1011,7 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
     return (f"{instructions}\n\n运行约束：\n"
             f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
             f"- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 {submit} 每轮仅调用一次。\n"
-            f"- 若 {submit} 返回错误，请根据反馈补全内容后重新提交，不要仅用纯文本结束。\n"
+            f"- 若 {submit} 返回错误，平台已保留上次提交：只用 edits 提交要改的部分（sections 与 references 填空数组），不要重写整份结论，也不要仅用纯文本结束。\n"
             "- 所有输出内容（标题、板块标题、正文、表头与单元格）必须严格使用简体中文，不得输出繁体中文。\n"
             "- 落实样式规则时请直接在文本中使用安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、"
             "<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），不要输出未渲染的 Markdown **加粗** 语法。\n"
@@ -1126,9 +1134,9 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
         except McpError as exc:
             raise RunFailure(502, "model_run_failed", "incomplete") from exc
         except asyncio.CancelledError:
-            # 预算用尽（服务端 wait_for 取消）或调用方断开：日志记为 timeout，取消继续向上传递。
+            # 预算用尽（服务端 wait_for 取消）记为 timeout，平台断开记为 cancelled；取消继续向上传递。
             if run.completed is None:
-                run.failure = "timeout"
+                run.failure = "cancelled" if req.disconnected else "timeout"
             raise
         except RunFailure:
             raise
@@ -1157,6 +1165,10 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
                 "event": "deerflow_agent_run", "requestId": req.request_id, "sessionId": session, "skill": req.skill,
                 "mode": req.mode, "status": status, "turns": run.turns, "toolCalls": run.tool_calls,
                 "submissions": run.submissions, "rejected": run.rejected, "toolErrors": run.tool_errors,
-                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens,
+                "prunedResults": run.pruned, "overflowRetries": run.overflow_retries, "reconnects": run.reconnects, "tokens": run.tokens, "writtenChars": run.written,
                 "durationMs": int((time.monotonic() - run.started) * 1000), "toolMs": int(run.tool_seconds * 1000), "trace": run.trace,
                 **({"lastRejection": run.last_rejection} if run.completed is None and run.last_rejection else {})}, ensure_ascii=False))
+            if run.tokens["reasoning"] * 2 > run.tokens["output"]:
+                # 思考占去大半输出说明网关没有执行关闭思考的要求，耗时与费用会成倍增加，须在网关侧处理。
+                log.warning("model spent most of its output on hidden reasoning requestId=%s skill=%s reasoning=%d output=%d; "
+                            "check the gateway's thinking setting", req.request_id, req.skill, run.tokens["reasoning"], run.tokens["output"])

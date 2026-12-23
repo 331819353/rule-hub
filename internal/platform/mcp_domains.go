@@ -52,6 +52,8 @@ type ruleConfigMCPHandler struct {
 	focus map[string]bool
 	// datasets 是按数据集分组时本组负责的数据集编号，其他阶段为 nil（见 unit_dataset_groups.go）。
 	datasets map[string]bool
+	// draft 是本阶段最近一次被退回的提交，供局部修改沿用（见 submission_edits.go）。
+	draft *submissionStore
 }
 
 // ruleConfigShared is the execution state every stage of one unit analysis
@@ -121,7 +123,7 @@ type ruleConfigShared struct {
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
-	return &ruleConfigMCPHandler{job: job, ruleConfigShared: &ruleConfigShared{}}
+	return &ruleConfigMCPHandler{job: job, ruleConfigShared: &ruleConfigShared{}, draft: &submissionStore{}}
 }
 
 func (h *ruleConfigMCPHandler) acceptedReport() *topicConclusionReport {
@@ -414,7 +416,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "verify_processing 返回 verifiedBrief 且与任务一致时，按其 submit 参数引用经核对的终表简报，不必重复查询、计算和手写表格。其他情况自行撰写。" + conclusionEvidenceGuide + "提交结构化分析单元结论。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "verify_processing 返回 verifiedBrief 且与任务一致时，按其 submit 参数引用经核对的终表简报，不必重复查询、计算和手写表格。其他情况自行撰写。" + conclusionEvidenceGuide + "提交结构化分析单元结论：首次提交须给出 title、sections、references；被退回后只用 edits 提交要改的部分。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -436,6 +438,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 							"required": []string{"layout"},
 						},
 					},
+					"edits": submissionEditsSchema(),
 					"references": body{
 						"type": "array",
 						"items": body{
@@ -469,6 +472,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 						},
 					},
 				},
+				// 三项始终必填，保证首次提交完整。局部修改时后两项填空数组，表示沿用上次的内容。
 				"required": []string{"title", "sections", "references"},
 			},
 		},
@@ -1810,7 +1814,11 @@ func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs
 	if json.Unmarshal(rawArgs, &binding) == nil && binding.VerifiedResult != "" && len(binding.Sections) == 0 {
 		return h.submitBrief(ctx, binding.VerifiedResult)
 	}
-	rawArgs = normalizeSubmission(rawArgs, true)
+	return submitWithEdits(rawArgs, true, h.draft, func(args json.RawMessage) mcpToolResult { return h.submitFullConclusion(ctx, args) })
+}
+
+// submitFullConclusion 核对一份完整的单元结论：形状、计算、章节、规则表述、数字出处与独立重算，全部通过才接受。
+func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
 	var candidate processedReportCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{
@@ -2054,10 +2062,13 @@ type analysisTopicMCPHandler struct {
 	// reviewing 为真时，提交后另有复核环节；pending 是留给修正智能体的数字、单位与趋势问题。
 	reviewing bool
 	pending   []conclusionIssue
+	// draft 是最近一次被退回的提交，供局部修改沿用。
+	draft *submissionStore
 }
 
 func newAnalysisTopicMCPHandler(s *Server, title, topicDesign string, units []topicUnitConclusion, runner func(context.Context, []topicUnitConclusion) error) *analysisTopicMCPHandler {
 	return &analysisTopicMCPHandler{
+		draft:       &submissionStore{},
 		server:      s,
 		title:       title,
 		topicDesign: topicDesign,
@@ -2111,7 +2122,7 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 		topicUnitDetailTool(),
 		{
 			Name:        "submit_topic_conclusion",
-			Description: conclusionEvidenceGuide + "提交主题级最终综合结论。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
+			Description: conclusionEvidenceGuide + "提交主题级最终综合结论：首次提交须给出 title、sections、references；被退回后只用 edits 提交要改的部分。topicDesign 是综合分析的指引，结论须依据单元结论与证据自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织。正文与单元格支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>），请延续上游样式规则并严格使用简体中文输出。提交后返回规范结论；仅当没有任何可输出板块时返回错误。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -2132,6 +2143,7 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 							"required": []string{"layout"},
 						},
 					},
+					"edits": submissionEditsSchema(),
 					"references": body{
 						"type":        "array",
 						"items":       body{"type": "string"},
@@ -2142,6 +2154,7 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 						"additionalProperties": body{"type": "string", "enum": []string{"emphasis", "info", "warning", "critical", "met", "below"}},
 					},
 				},
+				// 三项始终必填，保证首次提交完整。局部修改时后两项填空数组，表示沿用上次的内容。
 				"required": []string{"title", "sections", "references"},
 			},
 		},
@@ -2265,14 +2278,19 @@ func (h *analysisTopicMCPHandler) getUnitConclusions(ctx context.Context) mcpToo
 
 // submitTopicConclusion 先校验主题结论的表格，再解析可识别的证据引用并执行内容核对。
 // 缺失的列或错位的行不能在补空值后被当成一份有效结论，即使是最后一次提交。
+// submitTopicConclusion 接收主题结论；被退回后可以只提交要改的部分（见 submission_edits.go）。
 func (h *analysisTopicMCPHandler) submitTopicConclusion(rawArgs json.RawMessage) mcpToolResult {
+	return submitWithEdits(rawArgs, false, h.draft, h.submitFullTopic)
+}
+
+// submitFullTopic 核对一份完整的主题结论：形状、章节、标注、单元覆盖与数字出处。
+func (h *analysisTopicMCPHandler) submitFullTopic(rawArgs json.RawMessage) mcpToolResult {
 	h.mu.Lock()
 	evMap := h.evidenceMap
 	unitEv := h.unitEv
 	unitCount := len(h.units)
 	h.mu.Unlock()
 
-	rawArgs = normalizeSubmission(rawArgs, false)
 	var candidate topicSynthesisCandidate
 	if err := json.Unmarshal(rawArgs, &candidate); err != nil {
 		return mcpToolError(body{

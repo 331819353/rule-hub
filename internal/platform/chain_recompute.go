@@ -28,7 +28,9 @@ const (
 	// mcpChainRecomputePath / mcpChainRecomputeDomain 是独立重算技能的 MCP 入口与会话域。
 	mcpChainRecomputePath   = "/internal/v1/mcp/chain-recompute"
 	mcpChainRecomputeDomain = "chain-recompute"
-	chainRecomputeBudget    = 110 * time.Second
+	// chainRecomputeBudget 只防失控。独立重算与主编排并行，主编排完成后最多再等 chainRecomputeWait 就会取消，
+	// 因此在主编排仍在进行时按较短的固定时限停止，既不省时间，又会丢掉即将完成的核对。
+	chainRecomputeBudget = 5 * time.Minute
 	// chainRecomputeWait 是主编排完成后最多再等待的时间。
 	chainRecomputeWait = 25 * time.Second
 	// chainRecomputeRejects 是加工核验未通过时的退回次数。

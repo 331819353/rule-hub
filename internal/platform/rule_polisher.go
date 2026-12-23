@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
 	"rulehub/internal/engine"
 )
@@ -18,6 +19,8 @@ type rulePolisher struct {
 	model    string
 	apiKey   string
 	http     http.Client
+	// plainRequests 为真表示网关不认识思考开关，此后不再附带（见 send）。
+	plainRequests atomic.Bool
 }
 
 func (s *Server) ConfigureRulePolisher(endpoint, model, apiKey string) error {

@@ -39,7 +39,8 @@ max_recursion_limit: 400
 models:
   - name: default-llm
     display_name: Rule Hub 默认模型
-    use: langchain_openai:ChatOpenAI
+    # 随请求明确关闭思考（supports_thinking: false 只表示本地不启用，不会改变网关的默认行为）。
+    use: rulehub_agent.chat_model:RuleHubChatOpenAI
     model: $RULEHUB_AGENT_MODEL
     base_url: $RULEHUB_AGENT_MODEL_URL
     api_key: $RULEHUB_AGENT_MODEL_API_KEY

@@ -523,6 +523,101 @@ async def responses() -> None:
         assert bad.status_code == 400
 
 
+async def thinking_switch() -> None:
+    """请求明确关闭思考；网关不认识开关时去掉后重发并记住，其他参数错误照常上报；auto 不带开关；思考增量可见。"""
+    import os
+
+    import openai
+
+    from rulehub_agent import chat_model
+
+    seen: list[dict[str, Any]] = []
+    mode = {"reject": ""}
+
+    def gateway(req: httpx.Request) -> httpx.Response:
+        """假网关：可拒绝指定字段，否则先流出一段思考，再给出正文与用量明细。"""
+        body = json.loads(req.content)
+        seen.append(body)
+        if mode["reject"] and (mode["reject"] in body or mode["reject"] == "temperature"):
+            return httpx.Response(400, json={"error": {"message": f"Unrecognized request argument: {mode['reject']}"}})
+        frames = [{"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "先想"}}]},
+                  {"choices": [{"index": 0, "delta": {"content": "好"}, "finish_reason": "stop"}]},
+                  {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18,
+                                            "prompt_tokens_details": {"cached_tokens": 6}, "completion_tokens_details": {"reasoning_tokens": 5}}}]
+        text = "".join("data: " + json.dumps({"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", **f}) + "\n\n" for f in frames)
+        return httpx.Response(200, text=text + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+    async def ask(name: str) -> list[AIMessageChunk]:
+        """用指定模型名发一次流式请求；开关是否可用按模型分别记住。"""
+        model = chat_model.RuleHubChatOpenAI(model=name, base_url="http://gw/v1", api_key="k", max_retries=0, stream_usage=True,
+                                             http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(gateway)))
+        return [c async for c in model.astream("你好")]
+
+    saved = os.environ.pop(chat_model.THINKING_ENV, None)
+    try:
+        chunks = await ask("a")
+        assert seen[-1]["thinking"] == {"type": "disabled"} and seen[-1]["chat_template_kwargs"]["thinking"] is False, seen[-1]
+        assert "".join(c.additional_kwargs.get("reasoning_content", "") for c in chunks) == "先想", chunks
+        usage = next(c.usage_metadata for c in chunks if c.usage_metadata)
+        assert usage["output_token_details"]["reasoning"] == 5 and usage["input_token_details"]["cache_read"] == 6, usage
+
+        seen.clear()
+        mode["reject"] = "chat_template_kwargs"
+        await ask("b")
+        assert ["thinking" in r for r in seen] == [True, False], seen
+        await ask("b")
+        assert len(seen) == 3 and "thinking" not in seen[-1], "the rejection is remembered"
+
+        seen.clear()
+        mode["reject"] = "temperature"
+        try:
+            await ask("c")
+            raise AssertionError("other parameter errors must surface")
+        except openai.BadRequestError:
+            assert len(seen) == 1, seen
+
+        mode["reject"] = ""
+        os.environ[chat_model.THINKING_ENV] = "auto"
+        await ask("d")
+        assert "thinking" not in seen[-1] and "chat_template_kwargs" not in seen[-1], seen[-1]
+    finally:
+        os.environ.pop(chat_model.THINKING_ENV, None)
+        if saved is not None:
+            os.environ[chat_model.THINKING_ENV] = saved
+
+
+async def abandoned_run() -> None:
+    """平台在 JSON 模式下断开时立即取消运行，不再占用模型；正常完成的运行不受监视影响。"""
+    from rulehub_agent.server import run_mcp_response
+
+    stopped = asyncio.Event()
+
+    async def slow(req, instructions, events):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            assert req.disconnected, "a cancelled run must be told apart from a timeout"
+            stopped.set()
+            raise
+
+    async def leave() -> None:
+        await asyncio.sleep(0.05)
+
+    response = await asyncio.wait_for(run_mcp_response(request("chain-recompute"), "x", "application/json", 60, slow, leave), 5)
+    await asyncio.wait_for(stopped.wait(), 5)
+    assert response.status_code == 499, response.status_code
+
+    async def quick(req, instructions, events):
+        return CONCLUSION
+
+    async def stay() -> None:
+        await asyncio.Event().wait()
+
+    req = request("claim-check")
+    response = await asyncio.wait_for(run_mcp_response(req, "x", "application/json", 60, quick, stay), 5)
+    assert response.status_code == 200 and not req.disconnected
+
+
 async def main() -> None:
     parser_roundtrip()
     repeated_calls()
@@ -536,6 +631,8 @@ async def main() -> None:
     await other_skills()
     await recompute_wrap_up()
     await responses()
+    await thinking_switch()
+    await abandoned_run()
     print("mcp run ok")
 
 

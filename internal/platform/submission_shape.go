@@ -72,6 +72,9 @@ func normalizeSubmission(raw json.RawMessage, rowCitations bool) json.RawMessage
 			if !ok {
 				continue
 			}
+			if liftSectionContent(section) {
+				changed = true
+			}
 			section["heading"] = text(section["heading"])
 			if _, ok := section["items"]; ok {
 				section["items"] = texts(section["items"])

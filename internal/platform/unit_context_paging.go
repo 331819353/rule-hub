@@ -116,14 +116,14 @@ func (h *ruleConfigMCPHandler) groupView(plan unitGroupPlan) *ruleConfigMCPHandl
 		}
 		datasets[id] = true
 	}
-	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, numberMode: h.numberMode,
+	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, draft: &submissionStore{}, numberMode: h.numberMode,
 		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageGroup, group: plan.Group, focus: focus, datasets: datasets}
 }
 
 // mergeView returns the handler of the merge stage, sharing this handler's
 // execution state.
 func (h *ruleConfigMCPHandler) mergeView() *ruleConfigMCPHandler {
-	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, numberMode: h.numberMode,
+	return &ruleConfigMCPHandler{job: h.job, ruleConfigShared: h.ruleConfigShared, draft: &submissionStore{}, numberMode: h.numberMode,
 		recomputeMode: h.recomputeMode, recomputeRun: h.recomputeRun, arbitrationRun: h.arbitrationRun, stage: unitStageMerge}
 }
 

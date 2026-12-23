@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -103,11 +104,22 @@ def parse_mcp_request(body: dict[str, Any], request: Request) -> RunRequest:
     )
 
 
-async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budget: float, runner=run_mcp_skill):
+async def _disconnected(request: Request) -> None:
+    """等到调用方断开连接。请求体须已读完，此后 receive 只会等来断开消息。"""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budget: float, runner=run_mcp_skill,
+                           disconnected: Callable[[], Awaitable[None]] | None = None):
     """执行 MCP 技能并按 Accept 组织响应。
 
     运行在后台任务中，事件经队列交给响应体：第一条事件之前失败时返回带状态码的 JSON 错误（与 pi 一致），
-    之后的失败写成 NDJSON error 帧或 SSE error 事件。客户端断开时取消运行。
+    之后的失败写成 NDJSON error 帧或 SSE error 事件。
+
+    平台断开（不再需要结果，或改由新的请求重试）时立即取消运行。响应体开始发送后由 StreamingResponse 发现断开；
+    在此之前（JSON 模式的整段运行）由 disconnected 监视。否则运行会继续占用模型，直到执行令牌被平台收回才以 401 结束，
+    重试时还会有两次运行同时操作同一份加工状态。
     """
     accept = accept.lower()
     mode = "sse" if SSE_TYPE in accept else "ndjson" if NDJSON_TYPE in accept else "json"
@@ -152,14 +164,29 @@ async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budg
             queue.put_nowait(("fail", RunFailure(502, "model_run_failed")))
 
     task = asyncio.create_task(work())
-    first = await queue.get()
+
+    async def watch() -> None:
+        """平台断开时停止运行，并放入一条结果让等待中的处理函数返回；此时响应已无人接收。"""
+        await disconnected()
+        req.disconnected = True
+        task.cancel()
+        queue.put_nowait(("fail", RunFailure(499, "model_run_failed", "cancelled")))
+
+    watcher = asyncio.create_task(watch()) if disconnected else None
+    try:
+        first = await queue.get()
+        while mode == "json" and first[0] == "event":
+            first = await queue.get()
+    except asyncio.CancelledError:
+        req.disconnected = True
+        task.cancel()
+        raise
+    finally:
+        if watcher:
+            watcher.cancel()
     if first[0] == "fail":
         return _error(first[1].status, first[1].error, first[1].reason)
     if mode == "json":
-        while first[0] == "event":
-            first = await queue.get()
-        if first[0] == "fail":
-            return _error(first[1].status, first[1].error, first[1].reason)
         return JSONResponse(first[1])
 
     def encode(kind: str, value: Any) -> bytes:
@@ -194,6 +221,8 @@ async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budg
                     return
                 item = await queue.get()
         finally:
+            # 已结束的运行不受影响；仍在运行说明平台提前断开。
+            req.disconnected = not task.done()
             task.cancel()
 
     media = SSE_TYPE + "; charset=utf-8" if mode == "sse" else NDJSON_TYPE
@@ -245,7 +274,8 @@ def create_app(settings: Settings, runner: SkillRunner | None = None, mcp_runner
                 log.error("skill file missing skill=%s", skill)
                 return _error(503, "model_not_configured", "skill_missing")
             budget = _budget_ms(request, MCP_SKILLS[skill]) / 1000
-            return await run_mcp_response(req, instructions, request.headers.get("accept", ""), budget, mcp_runner)
+            return await run_mcp_response(req, instructions, request.headers.get("accept", ""), budget, mcp_runner,
+                                          lambda: _disconnected(request))
         if skill not in SKILLS:
             return _error(400, "invalid_input", "skill_not_migrated")
         if not isinstance(payload, dict):
