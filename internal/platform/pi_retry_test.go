@@ -119,11 +119,8 @@ func TestPiAttemptBudget(t *testing.T) {
 	if got := piAttemptBudget(mcpAnalysisDomain, 1); got != piAnalysisTopicBudget {
 		t.Fatalf("topic first attempt = %s", got)
 	}
-	if unitAnalysisBudget < piFirstAttemptBudget+piTopicReportBudget {
-		t.Fatalf("preview budget %s cannot hold both attempts", unitAnalysisBudget)
-	}
-	if piAnalysisTopicBudget < unitAnalysisBudget || conclusionServiceBudget < piAnalysisTopicBudget {
-		t.Fatalf("topic/service budget (%s / %s) cannot hold full unit retry budget %s", piAnalysisTopicBudget, conclusionServiceBudget, unitAnalysisBudget)
+	if piAnalysisTopicBudget <= unitAnalysisMaxBudget || conclusionServiceBudget <= piAnalysisTopicBudget {
+		t.Fatalf("topic/service budget (%s / %s) cannot hold one full unit run (%s)", piAnalysisTopicBudget, conclusionServiceBudget, unitAnalysisMaxBudget)
 	}
 }
 

@@ -15,10 +15,54 @@ import (
 	"rulehub/internal/engine"
 )
 
-// unitAnalysisBudget bounds one rule-configuration conclusion preview: reading
-// the scoped datasets, then running the DeerFlow agent via rule-configuration MCP
-// (including the independent SQL recompute gate allowance and one retry).
-const unitAnalysisBudget = piFirstAttemptBudget + recomputeStageAllowance + piTopicReportBudget + 30*time.Second
+// A unit conclusion spends time on three things: reading the unit's datasets
+// before the agent starts, its longest attempt, and the retry that attempt
+// budget promises. The agent's own work grows with the number of datasets — each
+// one costs a read plus the turns spent judging it — so every attempt also gets
+// unitDatasetAllowance on top of the flat budget.
+const (
+	// unitAnalysisReadAllowance is how long reading every dataset of a unit may
+	// take before the agent starts; a preview reading eighteen datasets spends
+	// about ninety seconds here.
+	unitAnalysisReadAllowance = 150 * time.Second
+	// unitAnalysisReserve is kept for the platform's own work after the agent:
+	// repairing calculations, reviewing numbers and saving the result.
+	unitAnalysisReserve = 30 * time.Second
+	// unitAnalysisMaxBudget bounds one unit conclusion preview whatever it reads,
+	// so one long run cannot hold the request open indefinitely.
+	unitAnalysisMaxBudget = 900 * time.Second
+
+	// unitBaselineDatasets stay inside the flat attempt budget.
+	unitBaselineDatasets = 6
+	// unitPerDatasetAllowance is the attempt time one dataset beyond the
+	// baseline adds; a preview reads one dataset per query turn.
+	unitPerDatasetAllowance = 10 * time.Second
+	// unitMaxDatasetAllowance caps what a dataset count may add.
+	unitMaxDatasetAllowance = 120 * time.Second
+)
+
+// unitDatasetAllowance is the extra time a unit reading datasets datasets needs
+// on top of the flat attempt budget.
+func unitDatasetAllowance(datasets int) time.Duration {
+	return min(time.Duration(max(datasets-unitBaselineDatasets, 0))*unitPerDatasetAllowance, unitMaxDatasetAllowance)
+}
+
+// unitAttemptBudget is one attempt of a unit stage: the flat attempt budget plus
+// the time the unit's datasets add to it.
+func unitAttemptBudget(datasets, attempt int) time.Duration {
+	return piAttemptBudget(mcpRuleConfigDomain, attempt) + unitDatasetAllowance(datasets)
+}
+
+// unitAnalysisBudgetFor bounds one unit conclusion preview: reading the
+// datasets, one full stage attempt with the recompute gate's allowance, and the
+// retry the attempt budget promises. The cap is what decides whether a retry
+// still fits after a long first attempt (see waitPiRetry), and leaves the
+// reserve for the platform's own work when it does not.
+func unitAnalysisBudgetFor(datasets int) time.Duration {
+	total := unitAnalysisReadAllowance + recomputeStageAllowance + unitAnalysisReserve +
+		unitAttemptBudget(datasets, 1) + unitAttemptBudget(datasets, 2)
+	return min(total, unitAnalysisMaxBudget)
+}
 
 // datasetOrdinal reads the number of a dataset id such as d2.
 func datasetOrdinal(id string) int {
@@ -211,13 +255,16 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	var runStage unitStageRunner = func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
 		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, mcpDefaultTokenTTL)
 		defer cleanup()
-		// The first attempt's budget bounds the stage; the recompute gate keeps
-		// its own run inside it.
-		stageBudget := piAttemptBudget(mcpRuleConfigDomain, 1)
+		// The stage budget bounds this attempt; the recompute gate keeps its own
+		// run inside it. Both the Go deadline and Pi's run budget get the unit's
+		// dataset allowance, so a unit that reads many datasets is not cut off
+		// mid-work.
+		allowance := unitDatasetAllowance(len(job.inputs))
+		stageBudget := piAttemptBudget(mcpRuleConfigDomain, 1) + allowance
 		if job.develop != nil {
 			// 等待算子开发的时间另外加给每次运行，不挤占编排本身。
 			stageBudget += operatorDevelopAllowance
-			ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, operatorDevelopAllowance)
+			allowance += operatorDevelopAllowance
 		}
 		if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
 			stageBudget = override
@@ -227,8 +274,9 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 			// attempt gets its allowance on top; it reaches both the Go attempt
 			// timeout and Pi's run budget.
 			stageBudget += recomputeStageAllowance
-			ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, recomputeStageAllowance)
+			allowance += recomputeStageAllowance
 		}
+		ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, allowance)
 		stage.stageDeadline = time.Now().Add(stageBudget)
 		if label != "" {
 			name, _ := ctx.Value(piDatasetLabelKey{}).(string)
@@ -371,7 +419,11 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	defer requestDeadline(rq, unitAnalysisBudget)()
+	// 读取的数据集越多，模型要走的轮次越多：时限按数据集数量放宽（见 unitAnalysisBudgetFor）。
+	budget := unitAnalysisBudgetFor(len(datasets))
+	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
+	slog.InfoContext(ctx, "unit analysis preview budget", "request_id", requestID, "datasets", len(datasets), "budget_ms", budget.Milliseconds())
+	defer requestDeadline(rq, budget)()
 	ctx = rq.r.Context()
 	originalScope := s.previewGrantScope(rq, datasets)
 

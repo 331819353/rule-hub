@@ -283,7 +283,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 	if domain == mcpAnalysisDomain {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(conclusionServiceBudget + 15*time.Second))
 	} else {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(unitAnalysisBudget + 15*time.Second))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(unitAnalysisMaxBudget + 15*time.Second))
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)

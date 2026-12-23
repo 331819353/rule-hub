@@ -43,9 +43,9 @@ const piFirstAttemptBudget = 300 * time.Second
 const piBudgetMargin = 5 * time.Second
 
 // piAnalysisTopicBudget bounds a topic-level synthesis run including concurrent
-// unit conclusion calls inside get_unit_conclusions (must hold a unit's full
-// recompute-enabled run plus topic synthesis).
-const piAnalysisTopicBudget = unitAnalysisBudget + 60*time.Second
+// unit conclusion calls inside get_unit_conclusions (must hold the largest unit
+// run, with the recompute gate, plus topic synthesis).
+const piAnalysisTopicBudget = unitAnalysisMaxBudget + 60*time.Second
 
 // conclusionServiceBudget bounds one published conclusion call.
 const conclusionServiceBudget = piAnalysisTopicBudget + 30*time.Second
