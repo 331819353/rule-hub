@@ -516,6 +516,11 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			TableScopes:   cached.TableScopes,
 			RuleState:     cached.RuleState,
 		}, cached.QueriedAt)
+		if kind == "scenes" {
+			if published := s.followPreviewChain(rq, scene.Code, scene.Config, cached.Report); published != nil {
+				result["publishedChain"] = published
+			}
+		}
 		return s.withUnitCharts(rq, scene.Config, result), 200, nil
 	}
 
@@ -727,6 +732,12 @@ func (s *Server) finishUnitPreview(rq *request, kind string, scene *object, data
 			TableScopes:   tableScopes,
 			RuleState:     job.ruleState,
 		}, generatedAt)
+		// 有数据集没有读到时不自动发布，留给作者确认。
+		if kind == "scenes" && job.isComplete() {
+			if published := s.followPreviewChain(rq, scene.Code, scene.Config, report); published != nil {
+				result["publishedChain"] = published
+			}
+		}
 	}
 	return s.withUnitCharts(rq, scene.Config, result), 200, nil
 }

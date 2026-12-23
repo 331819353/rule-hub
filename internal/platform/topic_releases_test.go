@@ -223,6 +223,39 @@ func TestStaleChainBlocksRelease(t *testing.T) {
 	}
 }
 
+// TestChainAwaiting 确认只有缺少链路的最新版本会接收编排结果：依据的配置须与该版本一致，链路就绪后不再自动发布；
+// 草稿在发布后又有修改时，说明应发布单元而不是再次编排。
+func TestChainAwaiting(t *testing.T) {
+	f := newReleaseFixture(t)
+	if f.unit.chainAwaiting("any") != nil || (*object)(nil).chainAwaiting("any") != nil {
+		t.Fatal("an unpublished unit awaits nothing")
+	}
+	f.publishUnit("库存", "统计库存总量", false)
+	if v := f.unit.chainAwaiting(chainDigest(f.unit.Config)); v == nil || v.Version != 1 {
+		t.Fatal("a version without any chain must accept the orchestration", v)
+	}
+	f.unit.addChain(&request{}, f.unit.Versions[1], json.RawMessage(`{"chain":{"format":"preview-chain/v1","inputs":{"d1":"stock"},"calls":[{"id":"p1"}]}}`), nil, "")
+	old := chainDigest(f.unit.Config)
+	if f.unit.chainAwaiting(old) != nil {
+		t.Fatal("a ready chain must not be replaced automatically")
+	}
+	f.publishUnit("库存", "只统计在库商品", false)
+	current := f.unit.Versions[2]
+	if v := f.unit.chainAwaiting(current.ChainDigest); v != current {
+		t.Fatal("the stale version must accept its own orchestration", v)
+	}
+	if f.unit.chainAwaiting(old) != nil || f.unit.chainAwaiting("") != nil {
+		t.Fatal("an orchestration of another configuration must be refused")
+	}
+	if reason := f.unit.draftAheadReason(current); reason != "" {
+		t.Fatal(reason)
+	}
+	f.unit.Config = json.RawMessage(strings.Replace(string(f.unit.Config), "只统计在库商品", "只统计缺货商品", 1))
+	if reason := f.unit.draftAheadReason(current); !strings.Contains(reason, "发布分析单元") {
+		t.Fatal(reason)
+	}
+}
+
 // TestSplitOperatorChains 确认旧数据转换：每个带计算包的单元版本得到对应链路，旧 Release 仍按自带的计算包核对，
 // 主题草稿改为跟随最新版本；重复执行不产生新版本。
 func TestSplitOperatorChains(t *testing.T) {

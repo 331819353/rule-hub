@@ -327,6 +327,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   const publishing = useRef(false)
   const validationRequest = useRef<AbortController | null>(null)
   const [changeNote, setChangeNote] = useState('')
+  // 编排完成后自动补发的链路版本号，变化时「链路版本」重新读取状态。
+  const [followedChain, setFollowedChain] = useState(0)
   // 已点击发布、正在等最后一次自动保存完成。
   const [publishPending, setPublishPending] = useState(false)
   const attempt = useRef<PublishAttempt | undefined>(undefined)
@@ -758,6 +760,11 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
       path={path} csrf={csrf} draftRevision={saved.draftRevision} canPreview={canEdit && canPreview && !!saved.draftRevision}
       previewUnavailable={!saved.draftRevision ? '点击「生成润色」会先创建分析单元再润色；创建后可查看效果预览。' : undefined}
       sharedPreview={canPreview} previewTarget={rulePreviewTarget} previewActionsTarget={rulePreviewActions} previewView={unitPreviewView} onPreviewStale={setRulePreviewStale}
+      onChainPublished={chain => {
+        setFollowedChain(chain.version)
+        setFeedback(`编排完成，已为单元 v${chain.unitVersion} 自动发布链路 v${chain.version}。`)
+        previewVersions.reload()
+      }}
       openDataScope={canEdit ? () => navigate(editorTabHref('scope'), { force: true }) : undefined} /></div>}
   </>
   const draftSummary = <Card icon={GitBranch} title="草稿与发布">
@@ -814,7 +821,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
           setFeedback(`已切换到 v${resource.currentVersion} 并重置草稿。${draftBackedUp ? '旧草稿已备份。' : ''}${affected ? `${affected} 个下游发布版本已自动跟随。` : ''}${notices?.length ? `其中 ${notices.length} 个下游版本需要修复或重新发布才能继续使用。` : ''}`)
           previewVersions.reload()
         }} />}
-      {exists && isScene && <OperatorChains path={path} csrf={csrf} canPublish={canPublish} revision={String(saved.currentVersion)} onPublished={previewVersions.reload} />}
+      {exists && isScene && <OperatorChains path={path} csrf={csrf} canPublish={canPublish} revision={saved.currentVersion + '/' + followedChain} onPublished={previewVersions.reload} />}
       <MoreActions>
         {exists && (type === 'scenes' || type === 'topics') && permitted(saved.capabilities, 'content.transfer') &&
           <OwnerTransfer base={base} kind={type} code={code} ownerId={saved.ownerId} csrf={csrf} disabled={dirty || !!busy}
@@ -916,7 +923,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>{validation.preview?.ready ? '配置校验通过。算子链路有变化时会同时发布新的链路版本。' : '配置校验通过。'}</Success>}
-      {validation?.preview && !validation.preview.ready && <Guidance tone="warning">单元可以发布，但不会产生新的链路版本：{validation.preview.reason}发布后请重新编排，并在「链路版本」中发布链路。</Guidance>}
+      {validation?.preview && !validation.preview.ready && <Guidance tone="warning">单元可以发布，但不会产生新的链路版本：{validation.preview.reason}发布后请重新编排，结论通过核验后会自动发布对应的链路。</Guidance>}
       {validation && isScene && !validation.preview && textValue(saved.config?.analysisMarkdown).trim() !== '' &&
         <Guidance tone="warning">设计思路中没有已整理、可计算的指标，发布后只展示授权记录数。需要计算指标时，请返回规则配置生成润色。</Guidance>}
       {validation?.preview?.ready && <PreviewReleaseSummary value={validation.preview} />}

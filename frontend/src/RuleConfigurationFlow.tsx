@@ -537,7 +537,7 @@ function collectUnitPreviewDeclarations(config: JsonObject, catalogAssets?: Para
   ].filter(item => textValue(item.name))
 }
 
-export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, openDataScope, actions, saveBridge, persistPolish, canPolish, saveForPolish, autoPolish, sharedPreview, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale }: Omit<SceneEditProps, 'change'> & {
+export function RuleConfigurationFlow({ base, config, change, readOnly, savedConfig, path, csrf, draftRevision, canPreview, previewUnavailable, tables, assets, openDataScope, actions, saveBridge, persistPolish, canPolish, saveForPolish, autoPolish, sharedPreview, previewTarget, previewActionsTarget, previewView = 'conclusion', onPreviewStale, onChainPublished }: Omit<SceneEditProps, 'change'> & {
   base: string
   change: Dispatch<SetStateAction<JsonObject>>
   savedConfig?: JsonObject
@@ -568,6 +568,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   previewView?: UnitPreviewView
   /** 当前展示的预览是否早于最新规则；共用面板据此在标题旁提示。 */
   onPreviewStale?: (stale: boolean) => void
+  /** 编排完成并自动补发链路后通知外层刷新版本与链路状态。 */
+  onChainPublished?: (chain: { version: number; unitVersion: number }) => void
 }) {
   const [optimizationResult, setOptimizationResult] = useState<OptimizationState>()
   const activePolish = useRef<AbortController | undefined>(undefined)
@@ -847,7 +849,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
                 historyLoading={previewHistoryLoading}
                 runRequest={previewRun}
                 onRunningChange={running => { setPreviewRunning(running); if (running) setPreviewOpen(true) }}
-                onComplete={(data, generatedAt) => setPreviewHistory({ data, generatedAt, meta: { draftRevision: data.draftRevision ?? draftRevision } })}
+                onComplete={(data, generatedAt) => {
+                  setPreviewHistory({ data, generatedAt, meta: { draftRevision: data.draftRevision ?? draftRevision } })
+                  if (data.publishedChain) onChainPublished?.(data.publishedChain)
+                }}
                 onSettled={id => setPreviewRun(current => current?.id === id ? undefined : current)}
                 datasets={datasets.map(dataset => ({
                   id: dataset.datasetId, name: datasetNames.get(dataset.datasetId) ?? dataset.datasetId,

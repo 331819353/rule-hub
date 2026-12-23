@@ -52,6 +52,8 @@ export type UnitConclusionResponse = {
   requestId?: string
   cachedAt?: string
   generatedAt?: string
+  /** 编排完成后为单元最新版本自动补发的链路；没有补发时为空。 */
+  publishedChain?: { version: number; unitVersion: number }
   /** 本次编排自动开发的算子。 */
   developedOperators?: { code: string; version: number; name: string; used: boolean }[]
 }

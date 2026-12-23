@@ -4,7 +4,7 @@ import { admin, formatTime, type ChainState } from './api'
 import { Badge, Button, DialogHeading, Empty, ErrorNotice, Guidance, Loading, Success, TableScroll, TextInput, useLoad } from './ui'
 
 type ChainVersion = { version: number; unitVersion: number; steps?: number; changeNote?: string; publishedAt: string; publishedBy?: string; publishedByName?: string }
-type ChainList = { items: ChainVersion[]; chain: ChainState; publishable?: { ready: boolean; reason?: string; generatedAt?: string } }
+type ChainList = { items: ChainVersion[]; chain: ChainState; publishable?: { ready: boolean; reason?: string; generatedAt?: string }; /** 草稿在发布后又有修改，再次编排不能用于已发布版本。 */ draftAhead?: boolean }
 
 /** 单元与链路版本的组合，以及链路是否跟上单元最新版本。主题页、发行版页与单元页共用。 */
 export function ChainBadges({ chain, latest }: { chain?: ChainState; latest?: number | null }) {
@@ -19,7 +19,8 @@ export function ChainBadges({ chain, latest }: { chain?: ChainState; latest?: nu
 
 /**
  * 分析单元的算子链路版本：列出历史，并可在单元不变时把最近一次编排单独发布为新版本。
- * 发布单元时若链路有变化会自动产生新版本，这里用于只重新编排的情况。
+ * 发布单元时若链路有变化会自动产生新版本；单元先发布、后编排时，编排完成后自动补发。这里用于更换已就绪的链路，
+ * 或结论有未通过的核验、需要人工确认的情况。
  */
 export function OperatorChains({ path, csrf, canPublish, revision, onPublished }: {
   path: string; csrf: string; canPublish: boolean
@@ -37,6 +38,9 @@ export function OperatorChains({ path, csrf, canPublish, revision, onPublished }
   const [feedback, setFeedback] = useState('')
   const data = result.data
   const latest = data?.items[0]?.version ?? 0
+  // 下一步取决于现状：已有可用的编排就直接发布；草稿已改动时原因在下方说明；其余情况重新编排，完成后会自动发布链路。
+  const nextStep = data?.publishable?.ready ? '最近一次编排可用于最新版本，请在下方发布链路。'
+    : data?.draftAhead ? '' : '请重新编排，结论通过核验后会自动发布对应的链路。'
 
   async function publish() {
     setBusy(true)
@@ -64,8 +68,8 @@ export function OperatorChains({ path, csrf, canPublish, revision, onPublished }
       {open && <div className="fields">
         {result.loading && !data && <Loading />}
         <ErrorNotice error={result.error} retry={result.reload} />
-        {data?.chain.state === 'stale' && <Guidance tone="warning">最新单元版本还没有对应的链路，主题会继续使用单元 v{data.chain.unitVersion} 与链路 v{data.chain.version}，且不能发布发行版。请重新编排后在此发布链路。</Guidance>}
-        {data?.chain.state === 'missing' && <Guidance tone="warning">该单元还没有可用的算子链路，引用它的主题暂不能计算。请先编排，再在此发布链路。</Guidance>}
+        {data?.chain.state === 'stale' && <Guidance tone="warning">最新单元版本还没有对应的链路，主题会继续使用单元 v{data.chain.unitVersion} 与链路 v{data.chain.version}，且不能发布发行版。{nextStep}</Guidance>}
+        {data?.chain.state === 'missing' && <Guidance tone="warning">该单元还没有可用的算子链路，引用它的主题暂不能计算。{nextStep}</Guidance>}
         {data?.chain.state === 'none' && <Guidance>该单元没有规则或需要计算的指标，不需要算子链路。</Guidance>}
         {canPublish && data?.publishable && data.chain.state !== 'none' && (data.publishable.ready ? <>
           <p className="muted">最近一次编排生成于 {formatTime(data.publishable.generatedAt ?? '')}，可发布为链路 v{latest + 1}。</p>

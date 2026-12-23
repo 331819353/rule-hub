@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -204,6 +206,86 @@ func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note st
 	return o.addChain(rq, v, raw, nil, note), "", nil
 }
 
+// chainAwaiting 返回正等待这次编排的单元版本：最新版本还没有适用的链路，且编排所依据的配置与它一致。
+// 链路已就绪、不需要链路，或编排的是尚未发布的改动时返回 nil。
+func (o *object) chainAwaiting(digest string) *version {
+	if o == nil || digest == "" || o.CurrentVersion == nil {
+		return nil
+	}
+	if state, _, _ := o.unitChainState(); state != chainStale && state != chainMissing {
+		return nil
+	}
+	if v := o.Versions[*o.CurrentVersion]; v != nil && v.ChainDigest == digest {
+		return v
+	}
+	return nil
+}
+
+// followPreviewChain 在编排完成后补上单元最新版本缺少的链路。单元先发布、后编排时，发布那一刻没有可用的编排，
+// 若不在此补上，主题会一直停在旧的单元与链路组合。须在编排结果写入历史预览之后调用。
+//
+// 只处理确实缺少链路的版本；链路已就绪时，是否换成新的编排仍由作者在「链路版本」中决定。结论有未通过的核验、
+// 操作人没有发布权限时同样留给人工处理。补发失败不影响编排结果，只记录日志。没有补发时返回 nil。
+func (s *Server) followPreviewChain(rq *request, code string, config json.RawMessage, report *topicConclusionReport) body {
+	digest := chainDigest(config)
+	if s.store.db == nil || report == nil || len(report.Unverified) > 0 || rq.tenant.Resources["scenes"][code].chainAwaiting(digest) == nil {
+		return nil
+	}
+	published, err := s.publishAwaitingChain(rq, code, digest)
+	if err != nil {
+		slog.WarnContext(rq.r.Context(), "publish chain after orchestration", "request_id", rq.id, "code", code, "error", err)
+		return nil
+	}
+	return published
+}
+
+// publishAwaitingChain 是 followPreviewChain 的写入部分。编排期间不持有事务，因此在短事务内锁定并重读最新状态，
+// 重新核对权限与版本后再发布，不覆盖期间的其他修改。
+func (s *Server) publishAwaitingChain(rq *request, code, digest string) (body, error) {
+	ctx := rq.r.Context()
+	tx, err := s.store.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	tenant, err := s.store.load(ctx, tx, rq.tenant.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	latest := *rq
+	latest.tx, latest.tenant = tx, tenant
+	o := tenant.Resources["scenes"][code]
+	v := o.chainAwaiting(digest)
+	if v == nil || o.DeletedAt != nil || !latest.canOpenScope(tenant) || !latest.canManageObject("scenes", o) || !s.editableConfig(&latest, "scenes", o.Config) {
+		return nil, nil
+	}
+	chain, reason, err := s.publishPreviewChain(&latest, o, v, "编排完成后自动发布")
+	if err != nil || chain == nil {
+		if reason != "" {
+			slog.InfoContext(ctx, "chain not published after orchestration", "request_id", rq.id, "code", code, "reason", reason)
+		}
+		return nil, err
+	}
+	tenant.ReleaseRevision++
+	latest.audit("scene.chain.publish", code)
+	if err := s.store.save(ctx, tx, tenant); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return body{"version": chain.Version, "unitVersion": chain.UnitVersion}, nil
+}
+
+// draftAheadReason 说明草稿在发布后又有影响链路的修改。编排按草稿进行，结果不能用于已发布的版本 v，
+// 此时再次编排没有作用，应发布单元。草稿与 v 一致时返回空。
+func (o *object) draftAheadReason(v *version) string {
+	if v.ChainDigest == "" || chainDigest(o.Config) == v.ChainDigest {
+		return ""
+	}
+	return fmt.Sprintf("草稿在单元 v%d 发布后又有修改，编排按草稿进行，不能用于 v%d。请先编排当前草稿，再发布分析单元，链路会随单元一并发布。", v.Version, v.Version)
+}
+
 // chainView 是链路版本的概要，步骤另由 chainFlow 给出。
 func (c *operatorChain) chainView() body {
 	out := body{"version": c.Version, "unitVersion": c.UnitVersion, "changeNote": c.ChangeNote, "publishedAt": c.At, "publishedBy": c.By}
@@ -259,6 +341,9 @@ func (s *Server) operatorChains(rq *request, o *object) (any, int, error) {
 					state.Ready, state.Reason = false, "最近一次编排与当前链路版本相同。"
 				}
 			}
+			if reason := o.draftAheadReason(v); reason != "" && !state.Ready && o.chainFor(v) == nil {
+				state.Reason, out["draftAhead"] = reason, true
+			}
 			out["publishable"] = state
 		}
 		return out, 200, nil
@@ -286,11 +371,13 @@ func (s *Server) operatorChains(rq *request, o *object) (any, int, error) {
 	if input.ExpectedChain != latest {
 		return nil, 0, issue(409, "VERSION_CONFLICT", "算子链路已有新版本，请刷新后重试", "/expectedChainVersion")
 	}
-	chain, reason, err := s.publishPreviewChain(rq, o, o.Versions[*o.CurrentVersion], input.ChangeNote)
+	current := o.Versions[*o.CurrentVersion]
+	chain, reason, err := s.publishPreviewChain(rq, o, current, input.ChangeNote)
 	if err != nil {
 		return nil, 0, err
 	}
 	if reason != "" {
+		reason = cmp.Or(o.draftAheadReason(current), reason)
 		return nil, 0, issue(422, "PREVIEW_REQUIRED", reason, "")
 	}
 	if chain == nil {
