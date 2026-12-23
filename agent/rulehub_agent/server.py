@@ -33,7 +33,7 @@ log = logging.getLogger("rulehub_agent")
 
 INPUT_LIMIT = 512 * 1024
 DEFAULT_BUDGET_MS = 90_000
-MAX_BUDGET_MS = 900_000  # 与 pi 的 maxRequestBudgetMs 一致：主题运行含各单元分析，预算可超过 10 分钟
+MAX_BUDGET_MS = 1_800_000  # 与平台后台任务的总时限 agentRunLimit 一致；各次运行的实际时限由平台给出
 
 # 已迁移到 DeerFlow 的技能：名称 -> (任务说明, 校验器工厂)。后续迁移的技能在此登记。
 SKILLS = {
@@ -140,6 +140,7 @@ async def run_mcp_response(req: RunRequest, instructions: str, accept: str, budg
 
     async def work() -> None:
         try:
+            req.budget = budget  # 运行循环据此在时限前收尾
             result = await asyncio.wait_for(runner(req, instructions, events), timeout=budget)
             queue.put_nowait(("done", result))
         except asyncio.TimeoutError:

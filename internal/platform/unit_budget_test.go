@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -75,8 +77,8 @@ func TestUnitAnalysisBudgetFor(t *testing.T) {
 // TestUnitStageBudgetGrowsWithDatasets: 数据集越多，平台告诉智能体的尝试时限越长
 // （趋势判断 读十八个数据集，原来的 475 秒不够它走到提交）。
 func TestUnitStageBudgetGrowsWithDatasets(t *testing.T) {
-	narrow := unitStagePiBudget(t, 1)
-	wide := unitStagePiBudget(t, 18)
+	narrow := unitStagePiBudget(t, 1, false)
+	wide := unitStagePiBudget(t, 18, false)
 	if diff := wide - narrow; diff < unitMaxDatasetAllowance-2*time.Second || diff > unitMaxDatasetAllowance+2*time.Second {
 		t.Fatalf("18 datasets give %s, 1 dataset %s: want %s more", wide, narrow, unitMaxDatasetAllowance)
 	}
@@ -85,9 +87,33 @@ func TestUnitStageBudgetGrowsWithDatasets(t *testing.T) {
 	}
 }
 
+// TestDetachedUnitBudget: 后台编排的时限只防失控。首次尝试、读取与收尾放得进总时限，总时限又短于后台任务的上限；
+// 执行令牌须覆盖全程，否则长时间编排会在中途失去工具权限。
+func TestDetachedUnitBudget(t *testing.T) {
+	if got := unitPreviewBudget(18, false); got != unitAnalysisBudgetFor(18) {
+		t.Fatalf("attached preview budget = %s", got)
+	}
+	total := unitPreviewBudget(18, true)
+	if need := unitAnalysisReadAllowance + unitDetachedAttemptBudget + unitAnalysisReserve; total < need || total >= agentRunLimit {
+		t.Fatalf("detached budget %s, want at least %s and below %s", total, need, agentRunLimit)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), total)
+	defer cancel()
+	if ttl := stageTokenTTL(ctx); ttl < total {
+		t.Fatalf("token ttl %s is shorter than the run %s", ttl, total)
+	}
+	if ttl := stageTokenTTL(t.Context()); ttl != mcpDefaultTokenTTL {
+		t.Fatalf("default token ttl = %s", ttl)
+	}
+	got := unitStagePiBudget(t, 1, true)
+	if want := unitDetachedAttemptBudget - piBudgetMargin; got > want || got < want-2*time.Second {
+		t.Fatalf("detached attempt budget = %s, want %s", got, want)
+	}
+}
+
 // unitStagePiBudget runs one unit stage against a stub agent and returns the
-// attempt budget the platform told Pi it has.
-func unitStagePiBudget(t *testing.T, datasets int) time.Duration {
+// attempt budget the platform told Pi it has. 独立重算与编排并行请求同一服务，只采集编排的时限。
+func unitStagePiBudget(t *testing.T, datasets int, detached bool) time.Duration {
 	t.Helper()
 	s := &Server{}
 	mcp := httptest.NewServer(http.HandlerFunc(s.ServeHTTP))
@@ -100,9 +126,12 @@ func unitStagePiBudget(t *testing.T, datasets int) time.Duration {
 	}
 	headers := make(chan string, 1)
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case headers <- r.Header.Get(piBudgetHeader):
-		default:
+		var sent unifiedAgentRequest
+		if json.NewDecoder(r.Body).Decode(&sent) == nil && sent.Skill == mcpRuleConfigDomain {
+			select {
+			case headers <- r.Header.Get(piBudgetHeader):
+			default:
+			}
 		}
 		http.Error(w, "stub agent", http.StatusInternalServerError)
 	}))
@@ -111,7 +140,7 @@ func unitStagePiBudget(t *testing.T, datasets int) time.Duration {
 		t.Fatal(err)
 	}
 	job := scopedRulesHandler(t).job
-	job.requestID = "req-budget-test"
+	job.requestID, job.detached = "req-budget-test", detached
 	for len(job.inputs) < datasets {
 		in := job.inputs[0]
 		in.ID = "d" + strconv.Itoa(len(job.inputs)+1)

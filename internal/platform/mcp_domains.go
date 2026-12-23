@@ -558,6 +558,10 @@ func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
 		"datasets":          datasets,
 		"parameters":        job.params,
 	}
+	if rules := h.datasetRules(); len(rules) > 1 && !job.compiled {
+		payload["datasetRules"] = rules
+		payload["datasetRulesNotice"] = "datasetRules 是平台按规则适用范围给出的数据集对照表：id 为数据集编号，name 为实际名称，rules 为适用的规则与指标编号。设计思路或规则文字中的数据集名称、数量与此表不一致时以此表为准，不要逐个查询数据集来猜测对应关系；加工与声明断言时，数据集和 ruleRef 按此表填写。"
+	}
 	if keyed {
 		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。process_dataset 返回的 uniqueKeys 是结果集可用的唯一键。"
 	}
@@ -602,6 +606,49 @@ func (h *ruleConfigMCPHandler) ruleOptimization() engine.RuleOptimization {
 		return *job.optimization
 	}
 	return draftRuleOptimization(ruleDrafts{Logic: job.logic, Style: job.style})
+}
+
+// datasetRules 列出每个数据集的编号、实际名称与适用规则，使智能体不必通过查询来猜测规则对应哪些数据集。
+// 规则与指标取自本阶段实际处理的卡片，分组阶段只列本组规则。
+func (h *ruleConfigMCPHandler) datasetRules() []body {
+	refs := h.chainCardRefs()
+	rules := map[string][]string{}
+	listed := map[string]bool{}
+	for _, ref := range refs {
+		listed[ref.ID] = true
+		for _, id := range ref.Datasets {
+			rules[id] = append(rules[id], ref.ID)
+		}
+	}
+	// 只影响结论样式的规则不进入加工链路，同样注明适用的数据集。
+	if h.stage != unitStageGroup {
+		for i, card := range h.ruleOptimization().StyleCards {
+			ref := "S" + strconv.Itoa(i+1)
+			if listed[ref] {
+				continue
+			}
+			for _, id := range h.cardDatasets(card) {
+				rules[id] = append(rules[id], ref)
+			}
+		}
+	}
+	out := make([]body, 0, len(h.job.inputs))
+	for _, in := range h.job.inputs {
+		out = append(out, body{"id": in.ID, "name": in.Name, "rules": append([]string{}, rules[in.ID]...)})
+	}
+	return out
+}
+
+// datasetLabels 把数据集编号写成「编号（名称）」，供报错时直接指出可用的数据集。
+func (h *ruleConfigMCPHandler) datasetLabels(ids []string) string {
+	labels := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if in, ok := h.resolveDataset(id); ok && in.Name != "" {
+			id += "（" + in.Name + "）"
+		}
+		labels = append(labels, id)
+	}
+	return strings.Join(labels, "、")
 }
 
 // cardDatasets maps a card's dataset scope to the agent's dataset ids (d1…).
@@ -1372,7 +1419,7 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 		targets := card.Datasets
 		if a.DatasetID != "" {
 			if !slices.Contains(card.Datasets, a.DatasetID) {
-				return mcpToolError(body{"error": fmt.Sprintf("assertion %d: %s does not apply to dataset %q", i+1, ruleRef, a.DatasetID)})
+				return mcpToolError(body{"error": fmt.Sprintf("assertion %d: %s does not apply to dataset %q，适用数据集为 %s，请改用其中之一", i+1, ruleRef, a.DatasetID, h.datasetLabels(card.Datasets))})
 			}
 			targets = []string{a.DatasetID}
 		}

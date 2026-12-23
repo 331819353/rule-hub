@@ -58,6 +58,22 @@ type piBudgetKey struct{}
 // recompute gate gets that gate's time this way (see recomputeStageAllowance).
 type piBudgetAllowanceKey struct{}
 
+// piAttemptPlanKey 为一次运行单独指定首次与重试的时限（见 piAttemptPlan），不再叠加默认时限与额度。
+type piAttemptPlanKey struct{}
+
+// piAttemptPlan 是后台编排的时限：没有连接在等待，时限只防失控，何时停止由智能体按进展判断。
+type piAttemptPlan struct {
+	First, Retry time.Duration
+}
+
+// budget 返回第 attempt 次尝试的时限。
+func (plan piAttemptPlan) budget(attempt int) time.Duration {
+	if attempt == 1 {
+		return plan.First
+	}
+	return plan.Retry
+}
+
 const piRetryDelay = 300 * time.Millisecond
 const requestResponseMargin = 3 * time.Second
 
@@ -154,6 +170,17 @@ func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unif
 	}
 	override, overridden := ctx.Value(piBudgetKey{}).(time.Duration)
 	allowance, _ := ctx.Value(piBudgetAllowanceKey{}).(time.Duration)
+	plan, planned := ctx.Value(piAttemptPlanKey{}).(piAttemptPlan)
+	// attemptBudget 统一给出每次尝试的时限：显式覆盖优先，其次是单独指定的时限，最后按技能默认值。
+	attemptBudget := func(attempt int) time.Duration {
+		switch {
+		case overridden:
+			return override + allowance
+		case planned:
+			return plan.budget(attempt)
+		}
+		return piAttemptBudget(reqBody.Skill, attempt) + allowance
+	}
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	timing, _ := ctx.Value(topicPreviewTimingKey{}).(*topicPreviewTiming)
 	attempts := 2
@@ -183,12 +210,7 @@ func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unif
 			}
 		}
 		started := time.Now()
-		budget := piAttemptBudget(reqBody.Skill, attempt)
-		if overridden {
-			budget = override
-		}
-		budget += allowance
-		attemptCtx, cancelAttempt := context.WithTimeout(ctx, budget)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptBudget(attempt))
 		err = client.runOnce(attemptCtx, requestID, feedback, encoded, output, laneActivity(activity), relay)
 		cancelAttempt()
 		if timing != nil {
@@ -210,12 +232,7 @@ func (client *agentClient) runSkillWithStreams(ctx context.Context, reqBody unif
 			slog.WarnContext(ctx, "agent attempt failed", "request_id", requestID, "skill", reqBody.Skill,
 				"attempt", attempt, "code", failure.Code, "reason", failure.Details["reason"], "feedback", validationFeedback, "duration_ms", time.Since(started).Milliseconds())
 		}
-		retryBudget := piAttemptBudget(reqBody.Skill, attempt+1)
-		if overridden {
-			retryBudget = override
-		}
-		retryBudget += allowance
-		if attempt == attempts || !retryablePiFailure(err) || (relay != nil && relay.Relayed()) || !waitPiRetry(ctx, retryBudget/2) {
+		if attempt == attempts || !retryablePiFailure(err) || (relay != nil && relay.Relayed()) || !waitPiRetry(ctx, attemptBudget(attempt+1)/2) {
 			break
 		}
 		feedback = validationFeedback
@@ -245,6 +262,8 @@ func piReasonFeedback(err error) string {
 	switch {
 	case reason == "turn_limit":
 		return "retry_turn_limit"
+	case reason == "stalled":
+		return "retry_stalled"
 	case reason == "context_overflow":
 		return "retry_context_overflow"
 	case reason == "validation_limit" || failure.Code == "INVALID_PI_OUTPUT":

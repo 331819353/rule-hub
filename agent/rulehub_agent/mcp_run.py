@@ -45,6 +45,14 @@ REPAIR_TURNS_PER_REJECTION = 6
 MAX_REPAIR_TURNS = 18
 WRAP_UP_TURNS = 4
 MAX_SUBMISSIONS = 5
+# ---- 编排预览按进展停止：轮次只防失控，正常任务由「没有新结果」与剩余时间决定何时收尾 ----
+RUNAWAY_TURNS = 100
+STALL_TURNS = 8  # 连续多少轮没有得到新的有效结果就停止
+STALL_WARNING_TURNS = 2  # 停止前提前几轮提示用已有结果提交
+WRAP_UP_SECONDS = 180.0  # 剩余时间少于此值时提示提交；慢时一轮约 60 秒，留出约三轮
+WRAP_UP_SHARE = 0.25  # 短预算（如补做计算）按比例收尾，避免一开始就进入收尾
+MODEL_SILENCE_SECONDS = 180.0  # 一次模型请求持续没有任何输出的上限，超过则重发这一轮
+MAX_TIMEOUT_RESENDS = 2
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
 MAX_TOOL_TEXT_CHARS = 48_000
 MAX_RESULT_BYTES = 128 * 1024
@@ -165,6 +173,7 @@ REPAIR_FEEDBACK = {
     "retry_turn_limit": "上次运行在允许的轮次内没有完成。请先快速读取上下文与核心汇总，尽早提交最小可校验的结论，避免反复修改。",
     "retry_validation": "上次提交的结论没有可输出的内容。请确保提交包含非空标题和至少一个有内容的板块。",
     "retry_timeout": "上次运行未在时限内完成。请精简查询步骤与推理，优先提交准确且可校验的结论。",
+    "retry_stalled": "上次运行连续多轮没有得到新的结果。请不要重复相同的查询或加工，按 datasetRules 直接定位数据集，尽早提交准确且可校验的结论。",
     "retry_incomplete": "上次运行未提交最终结论。请简化流程，确保通过提交工具完成交付。",
     "retry_context_overflow": "上次运行的对话超出了模型上下文长度。请分批读取上下文（只读取当前要处理的规则或单元），查询时使用筛选、聚合与较小的 limit，读过的内容不要重复读取，尽早提交结论。",
 }
@@ -195,6 +204,7 @@ class RunRequest:
     notes: list[str] = field(default_factory=list)
     feedback: str = ""
     request_id: str = ""
+    budget: float = 0.0  # 本次运行的时限（秒），由服务端填写；0 表示未知，不按剩余时间收尾
 
 
 @dataclass
@@ -368,6 +378,11 @@ def _is_connection_drop(exc: Exception) -> bool:
     return isinstance(exc, (httpx.TransportError, openai.APIConnectionError, ConnectionError))
 
 
+def _is_model_timeout(exc: Exception) -> bool:
+    """模型请求超时：连接层读取超时，或持续没有输出（见 _call_model）。"""
+    return isinstance(exc, (httpx.TimeoutException, openai.APITimeoutError, TimeoutError))
+
+
 def _is_provider_rejection(exc: Exception) -> bool:
     """不可重试的网关拒绝：鉴权、权限、参数错误等 4xx（429 与超长除外）。"""
     status = getattr(exc, "status_code", None)
@@ -416,6 +431,12 @@ class RunState:
         self.reconnects = 0  # 模型连接中断后重发请求的次数
         self.streamed = False
         self.started = time.monotonic()
+        # 编排预览在后台执行，偶尔变慢仍能得出结论，因此按进展而不是轮次停止；其他技能沿用原有轮次上限。
+        self.patient = req.skill == "rule-configuration" and req.mode == "preview"
+        self.progress_turn = 0  # 最近一次得到新结果的轮次
+        self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
+        self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
+        self.last_output = self.started  # 模型最近一次输出内容的时刻
         self.tokens = {"input": 0, "output": 0}
         # 同一轮的多个工具调用按模型给出的顺序逐个执行（与 pi 的 sequential 一致）：
         # 加工结果集编号 p1、p2… 按调用顺序分配，模型引用时不会错位，平台侧状态也不会并发修改。
@@ -449,8 +470,34 @@ class RunState:
                 self.events.reset()
 
     def turn_limit(self) -> int:
-        """当前轮次上限：每次被退回追加修复轮次，总量有上限。"""
+        """当前轮次上限：编排预览只防失控；其他技能每次被退回追加修复轮次，总量有上限。"""
+        if self.patient:
+            return RUNAWAY_TURNS
         return MAX_TURNS + min(self.rejected * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS)
+
+    def remaining(self) -> float:
+        """本次运行剩余的秒数；时限未知时为无穷大。"""
+        return self.started + self.req.budget - time.monotonic() if self.req.budget > 0 else float("inf")
+
+    def short_of_time(self) -> bool:
+        """剩余时间是否只够收尾。"""
+        return self.remaining() <= min(WRAP_UP_SECONDS, self.req.budget * WRAP_UP_SHARE)
+
+    def idle_turns(self) -> int:
+        """已连续多少轮没有得到新的有效结果。"""
+        return self.turns - self.progress_turn
+
+    def note_progress(self, name: str, text: str) -> None:
+        """得到从未出现过的结果才算进展；重复查询与内容相同的退回不算。"""
+        key = hash((name, text))
+        if key not in self.seen_results:
+            self.seen_results.add(key)
+            self.progress_turn = self.turns
+
+    def closing(self) -> bool:
+        """编排预览是否已到收尾阶段：时间不多、即将因没有进展而停止，或接近失控上限。"""
+        return (self.short_of_time() or self.idle_turns() >= STALL_TURNS - STALL_WARNING_TURNS
+                or self.turns >= RUNAWAY_TURNS - WRAP_UP_TURNS)
 
     def reuse_stop(self, structured: Any) -> str:
         """平台对相同加工直接沿用已有结果并标 reused。同一结果第二次被沿用起返回终止说明：继续重交只会耗尽轮次。
@@ -511,9 +558,15 @@ class RuleHubRunMiddleware(AgentMiddleware):
         if run.turns >= limit:
             run.failure = "turn_limit"
             return {"jump_to": "end"}
+        if run.patient and run.idle_turns() >= STALL_TURNS:
+            run.log(f"连续 {STALL_TURNS} 轮没有得到新的结果，停止本次运行。", "executing")
+            run.failure = "stalled"
+            return {"jump_to": "end"}
+        steer = self._patient_steer() if run.patient else None
         run.turns += 1
-        steer = None
-        if run.req.skill == "recompute" and run.turns == limit - WRAP_UP_TURNS:
+        if run.patient:
+            pass
+        elif run.req.skill == "recompute" and run.turns == limit - WRAP_UP_TURNS:
             run.log(f"剩余 {WRAP_UP_TURNS} 轮，提示保存已算出的结果并结束。", "executing")
             steer = (f"只剩 {WRAP_UP_TURNS} 轮：请立即停止探查，用 record_recomputation 保存所有已能写出 SQL 的编号，"
                      f"其余编号填写 unresolved 说明原因，然后调用 {run.submit_tool} 结束。")
@@ -524,6 +577,41 @@ class RuleHubRunMiddleware(AgentMiddleware):
                      "平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
         run.log(f"第 {run.turns} 轮：已向模型发出请求，等待回复。")
         return {"messages": [HumanMessage(steer)]} if steer else None
+
+    def _patient_steer(self) -> str | None:
+        """编排预览进入收尾阶段时，每种原因提示一次：用已有结果提交，而不是等到时限切断后什么都没有。"""
+        run = self.run
+        if run.submissions or not run.closing():
+            return None
+        cause = "剩余时间不多" if run.short_of_time() else "已连续多轮没有得到新的结果" if run.idle_turns() >= STALL_TURNS - STALL_WARNING_TURNS else "对话轮次即将用完"
+        if cause in run.wrap_up_sent:
+            return None
+        run.wrap_up_sent.add(cause)
+        run.log(f"{cause}，提示用已有结果提交。", "executing")
+        return (f"{cause}且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 {run.submit_tool} 提交。"
+                "计算规则尚无加工结果的，先用一轮 process_dataset 补上，缺少计算的结论会被退回；其他未通过的核验项无需再修，"
+                "若你认为某条断言与规则原文不符，请在结论中说明理由；平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
+
+    async def _call_model(self, handler, request):
+        """请求一次模型。编排预览另外监视输出：网关只发保活、始终没有内容时，连接层的读取超时不会触发。"""
+        run = self.run
+        if not run.patient:
+            return await handler(request)
+        run.last_output = time.monotonic()
+        task = asyncio.ensure_future(handler(request))
+        try:
+            while True:
+                wait = run.last_output + MODEL_SILENCE_SECONDS - time.monotonic()
+                if wait <= 0:
+                    raise TimeoutError("model produced no output")
+                done, _ = await asyncio.wait({task}, timeout=wait)
+                if done:
+                    return task.result()
+        finally:
+            # 静默超时或整次运行被取消时，不留下仍在等待的请求。
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     @hook_config(can_jump_to=["model", "end"])
     async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
@@ -568,11 +656,20 @@ class RuleHubRunMiddleware(AgentMiddleware):
         if pruned > run.pruned:
             run.log(f"对话内容接近模型上下文上限，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
             run.pruned = pruned
-        dropped = 0
+        dropped = timeouts = 0
         while True:
             try:
-                return await handler(request.override(messages=messages))
+                return await self._call_model(handler, request.override(messages=messages))
             except Exception as exc:
+                # 编排预览的时间足够重发：卡住的只是这一轮，已完成的查数与加工不必作废。
+                if run.patient and _is_model_timeout(exc) and timeouts < MAX_TIMEOUT_RESENDS and not run.short_of_time():
+                    timeouts += 1
+                    run.reconnects += 1
+                    log.warning("model call timed out, resending requestId=%s skill=%s turn=%d retry=%d error=%s",
+                                run.req.request_id, run.req.skill, run.turns, timeouts, type(exc).__name__)
+                    run.reset_stream()
+                    run.log(f"第 {run.turns} 轮模型长时间没有回复，重新发送（第 {timeouts} 次）。", "retrying")
+                    continue
                 if _is_connection_drop(exc) and dropped < len(MODEL_RECONNECT_DELAYS):
                     delay = MODEL_RECONNECT_DELAYS[dropped]
                     dropped += 1
@@ -629,7 +726,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.submissions += 1
             run.stage = "validating"
             run.log(f"第 {run.submissions} 次提交「{label}」。", "validating", step="submit")
-            last_chance = (run.submissions >= MAX_SUBMISSIONS or
+            last_chance = run.submissions >= MAX_SUBMISSIONS or (run.closing() if run.patient else
                            run.turns >= MAX_TURNS + min((run.rejected + 1) * REPAIR_TURNS_PER_REJECTION, MAX_REPAIR_TURNS))
             args = {**args, FINAL_SUBMISSION_ARG: last_chance}
         else:
@@ -656,8 +753,10 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 run.record(name, stop)
                 run.log("相同的加工步骤已有结果，停止重复执行。", "executing", step=tool_step(name))
                 return reply(stop, True)
-            if not result.is_error and name.startswith("get_"):
-                run.context_loaded = True
+            if not result.is_error:
+                if name.startswith("get_"):
+                    run.context_loaded = True
+                run.note_progress(name, result.text or "")
             text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
             run.record(name, result.text if result.is_error else "")
             if result.is_error:
@@ -685,6 +784,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run.rejected += 1
         run.tool_errors += 1
         run.last_rejection = clip_activity(feedback, "head", 600)
+        run.note_progress(run.submit_tool, feedback)
         run.record(run.submit_tool, feedback)
         run.stage = "repairing"
         run.reset_stream()
@@ -726,6 +826,8 @@ class StreamTracker:
 
     def chunk(self, chunk: AIMessageChunk) -> None:
         """处理一个模型增量。"""
+        if chunk.content or chunk.tool_call_chunks or chunk.additional_kwargs.get("reasoning_content"):
+            self.run.last_output = time.monotonic()
         if chunk.id != self.message_id:
             self.finish()
             self.message_id = chunk.id
@@ -974,7 +1076,7 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
         try:
             async for chunk, _meta in graph.astream(
                 {"messages": [HumanMessage(initial_prompt(req.skill, run, task))]},
-                config={"recursion_limit": 4 * (MAX_TURNS + MAX_REPAIR_TURNS) + 20, "configurable": {"thread_id": session}},
+                config={"recursion_limit": 4 * max(RUNAWAY_TURNS, MAX_TURNS + MAX_REPAIR_TURNS) + 20, "configurable": {"thread_id": session}},
                 stream_mode="messages",
             ):
                 if isinstance(chunk, AIMessageChunk):
@@ -1006,7 +1108,7 @@ async def run_mcp_skill(req: RunRequest, instructions: str, events: RunEvents, *
             raise RunFailure(502, "model_output_invalid", "validation_limit")
         if run.failure == "provider_rejected":
             raise RunFailure(502, "model_provider_rejected")
-        reason = run.failure if run.failure in ("model_stopped", "turn_limit", "context_overflow") else "incomplete"
+        reason = run.failure if run.failure in ("model_stopped", "turn_limit", "stalled", "context_overflow") else "incomplete"
         raise RunFailure(502, "model_run_failed", reason)
     finally:
         await client.aclose()

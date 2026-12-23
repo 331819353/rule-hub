@@ -41,6 +41,30 @@ const (
 	unitMaxDatasetAllowance = 120 * time.Second
 )
 
+// 后台编排（已保存单元的编排预览）没有连接在等待：模型偶尔变慢时，多等几分钟通常就能得出结论。
+// 因此时限只防失控，何时停止由智能体按进展判断。合计须短于后台任务的总时限 agentRunLimit。
+const (
+	unitDetachedAttemptBudget = 20 * time.Minute
+	unitDetachedRetryBudget   = 10 * time.Minute
+	unitDetachedMaxBudget     = 25 * time.Minute
+)
+
+// unitPreviewBudget 是一次单元预览的总时限：后台编排用固定上限，其余按数据集数量计算。
+func unitPreviewBudget(datasets int, detached bool) time.Duration {
+	if detached {
+		return unitDetachedMaxBudget
+	}
+	return unitAnalysisBudgetFor(datasets)
+}
+
+// stageTokenTTL 让执行令牌覆盖本次请求的剩余时间，避免长时间编排在中途失去工具权限。
+func stageTokenTTL(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return max(mcpDefaultTokenTTL, time.Until(deadline)+time.Minute)
+	}
+	return mcpDefaultTokenTTL
+}
+
 // unitDatasetAllowance is the extra time a unit reading datasets datasets needs
 // on top of the flat attempt budget.
 func unitDatasetAllowance(datasets int) time.Duration {
@@ -91,6 +115,8 @@ type unitAnalysisJob struct {
 	meta   mcpSessionMeta
 	// fullRows 为真时，结论附带在用加工结果集的全部行（受预览上限约束），供效果预览的「数据」页展示。
 	fullRows bool
+	// detached 为真时，编排在后台任务中执行，不受连接等待时间限制（见 unitDetachedAttemptBudget）。
+	detached bool
 	// compiled 为真时，inputs 是已发布算子链的计算结果，只按设计思路撰写、不再加工（见 compiled_writing.go）。
 	compiled bool
 	// requirements 是发布时确认的规则文字，仅撰写任务使用：加工规则不再执行，但其中对金额单位的要求仍约束结论。
@@ -253,7 +279,7 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	// own scoped token. label names the stage in activity messages; notes go
 	// to the agent with the task.
 	var runStage unitStageRunner = func(ctx context.Context, stage *ruleConfigMCPHandler, label string, notes []string) (*topicConclusionReport, error) {
-		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, mcpDefaultTokenTTL)
+		token, cleanup := s.mcp.register(mcpRuleConfigDomain, job.meta, stage, stageTokenTTL(ctx))
 		defer cleanup()
 		// The stage budget bounds this attempt; the recompute gate keeps its own
 		// run inside it. Both the Go deadline and Pi's run budget get the unit's
@@ -276,8 +302,17 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 			stageBudget += recomputeStageAllowance
 			allowance += recomputeStageAllowance
 		}
+		// 分组子任务沿用原有时限，把时间留给汇总阶段；补做计算等显式指定时限的运行也不放宽。
+		if _, overridden := ctx.Value(piBudgetKey{}).(time.Duration); job.detached && !overridden && stage.stage != unitStageGroup {
+			plan := piAttemptPlan{First: unitDetachedAttemptBudget, Retry: unitDetachedRetryBudget}
+			ctx = context.WithValue(ctx, piAttemptPlanKey{}, plan)
+			stageBudget = plan.First
+		}
 		ctx = context.WithValue(ctx, piBudgetAllowanceKey{}, allowance)
 		stage.stageDeadline = time.Now().Add(stageBudget)
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(stage.stageDeadline) {
+			stage.stageDeadline = deadline
+		}
 		if label != "" {
 			name, _ := ctx.Value(piDatasetLabelKey{}).(string)
 			ctx = context.WithValue(ctx, piDatasetLabelKey{}, strings.TrimSpace(name+" · "+label))
@@ -419,8 +454,9 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if err := rq.tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
-	// 读取的数据集越多，模型要走的轮次越多：时限按数据集数量放宽（见 unitAnalysisBudgetFor）。
-	budget := unitAnalysisBudgetFor(len(datasets))
+	// 后台编排按进展停止；其余预览按数据集数量放宽时限（见 unitPreviewBudget）。
+	detached := kind == "scenes" && rq.detached
+	budget := unitPreviewBudget(len(datasets), detached)
 	requestID, _ := ctx.Value(piRequestIDKey{}).(string)
 	slog.InfoContext(ctx, "unit analysis preview budget", "request_id", requestID, "datasets", len(datasets), "budget_ms", budget.Milliseconds())
 	defer requestDeadline(rq, budget)()
@@ -552,7 +588,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	}
 	job.semantic = s.operatorSimilarity(ctx, rq.tenant.ID, rq.account.user)
 	if kind == "scenes" {
-		job.orchestrating = true
+		job.orchestrating, job.detached = true, detached
 		job.develop = s.operatorDeveloperFor(rq, cfg.Name)
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
@@ -638,6 +674,7 @@ func (s *Server) readAnalysisDataset(rq *request, cfg engine.Config, datasetID s
 var agentFailureReasons = map[string]string{
 	"timeout":          "分析模型未在时限内完成，请稍后重试；反复出现时请把规则写得更具体，或减少数据集。",
 	"turn_limit":       "分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，请把规则写得更具体后重试。",
+	"stalled":          "分析模型连续多轮没有得到新的结果，已自动停止。请检查规则与数据集的对应关系是否明确，再重新预览。",
 	"model_stopped":    "模型请求中途中断且重试未恢复，请稍后重试。",
 	"incomplete":       "分析模型结束时没有提交结果，请重试。",
 	"validation_limit": "模型提交的结论连续未通过平台核对，请检查规则中的字段与统计口径。",

@@ -567,7 +567,7 @@ MCP 技能的请求体：
     - 活动帧的可选字段 `step` 为业务步骤：`read`、`process`、`check`、`analyze`、`write`、`submit`、`revise`、`review`、`test`。页面据此显示阶段进度，没有该字段时沿用上一步骤。
     - 过程事件：`{"type":"data","data":{"stage":"planning|executing|validating|repairing|reviewing|retrying","message":"...","modelAttempt":1}}`
     - 完成事件：`{"type":"complete","data":{...canonical conclusion...}}`
-    - 错误事件：`{"type":"error","status":502,"error":"model_run_failed","reason":"timeout|turn_limit|model_stopped|incomplete|validation_limit"}`
+    - 错误事件：`{"type":"error","status":502,"error":"model_run_failed","reason":"timeout|turn_limit|stalled|model_stopped|incomplete|validation_limit"}`
   - `Accept: text/event-stream`（对外结论接口专用）：智能体输出单行 `data:` JSON 事件：`message`（HTML 增量）、结束时的 `message_end`（含 `conclusion` 结构化结论，供 Go 记录执行）与失败时的 `error {code,message}`。Go 只把 `message` 原样转发给调用方（不清洗、不合并），`message_end` 不对外输出，`error` 转为一条含错误提示的 `message`。首个事件发出前失败时以普通 JSON 错误响应，Go 可透明重试一次；事件一旦转发即不再重试。
 - 统一错误码：`unauthorized`、`invalid_input`、`model_not_configured`、`model_provider_rejected`、`model_output_invalid`、`model_run_failed`。
 

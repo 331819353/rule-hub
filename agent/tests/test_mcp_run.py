@@ -260,10 +260,14 @@ async def reconnects() -> None:
                 raise self.error
                 yield
 
-        for error, attempts in ((lost, 4), (httpx.ReadTimeout("slow"), 1), (ValueError("bad"), 1)):
+        # 编排预览的时间足够，超时只重发当前这一轮；其他运行超时仍直接上报。
+        service = request()
+        service.mode = "service"
+        for error, attempts, req in ((lost, 4, request()), (httpx.ReadTimeout("slow"), 3, request()),
+                                     (httpx.ReadTimeout("slow"), 1, service), (ValueError("bad"), 1, request())):
             broken = Broken(script=[], seen=[], error=error)
             try:
-                await run_mcp_skill(request(), "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp().handler))
+                await run_mcp_skill(req, "x", RunEvents(), model=broken, transport=httpx.MockTransport(FakeMcp().handler))
             except RunFailure as failure:
                 assert failure.reason == "model_stopped" and len(broken.seen) == attempts, (error, failure, len(broken.seen))
             else:
@@ -272,10 +276,111 @@ async def reconnects() -> None:
         mcp_run.MODEL_RECONNECT_DELAYS = delays
 
 
-async def turn_limit() -> None:
-    model = ScriptedModel(script=[], seen=[])
+async def failure_of(req: RunRequest, model: ScriptedModel, mcp: FakeMcp) -> RunFailure:
+    """执行一次必定失败的运行，返回失败原因。"""
     try:
-        await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp().handler))
+        await run_mcp_skill(req, "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+    except RunFailure as failure:
+        return failure
+    raise AssertionError("expected failure")
+
+
+def said(messages, text: str) -> bool:
+    """对话中是否出现过指定文字。"""
+    return any(text in m.content for m in messages if isinstance(getattr(m, "content", ""), str))
+
+
+class NewRowsMcp(FakeMcp):
+    """每次查询都返回不同的结果。"""
+
+    def handler(self, req: httpx.Request) -> httpx.Response:
+        response = super().handler(req)
+        return httpx.Response(response.status_code, text=response.text.replace('\\"rows\\": 3', f'\\"rows\\": {len(self.calls)}'), headers=response.headers)
+
+
+async def progress_limits() -> None:
+    """编排预览按进展停止：有新结果时超过 24 轮仍可交付；没有新结果时先提示收尾再停止；时间将尽时提示提交并标记最后机会。"""
+    queries = [{"calls": [("query_dataset", {"x": str(i)})]} for i in range(40)]
+    context = {"calls": [("get_unit_context", {})]}
+    submit = {"calls": [("submit_unit_conclusion", CONCLUSION)]}
+
+    model, mcp = ScriptedModel(script=[context, *queries, submit], seen=[]), NewRowsMcp(reject_first_submit=False)
+    result = await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+    assert result["title"] == CONCLUSION["title"] and len(model.seen) == 42, len(model.seen)
+    assert mcp.calls[-1][1]["platformFinalSubmission"] is False, "steady progress is not a last chance"
+
+    # 换了参数但结果相同，不算进展：读取上下文与首次查询各算一次，此后连续 8 轮没有新结果即停止。
+    model = ScriptedModel(script=[context, *queries], seen=[])
+    failure = await failure_of(request(), model, FakeMcp())
+    assert failure.reason == "stalled" and len(model.seen) == 10, (failure, len(model.seen))
+    assert said(model.seen[-1], "已连续多轮没有得到新的结果且尚未提交") and not said(model.seen[7], "尚未提交"), len(model.seen)
+
+    # 提示后立即提交：标记为最后机会，平台据此交付而不是再次退回。
+    model, mcp = ScriptedModel(script=[context, *queries[:7], submit], seen=[]), FakeMcp(reject_first_submit=False)
+    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+    assert mcp.calls[-1][1]["platformFinalSubmission"] is True, mcp.calls[-1]
+
+    # 时间将尽：把收尾窗口放大到整个时限，第一轮就应提示。
+    share, seconds = mcp_run.WRAP_UP_SHARE, mcp_run.WRAP_UP_SECONDS
+    mcp_run.WRAP_UP_SHARE, mcp_run.WRAP_UP_SECONDS = 1.0, 1000.0
+    try:
+        timed = request()
+        timed.budget = 600.0
+        model, mcp = ScriptedModel(script=[context, submit], seen=[]), FakeMcp(reject_first_submit=False)
+        await run_mcp_skill(timed, "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler))
+        assert said(model.seen[0], "剩余时间不多且尚未提交") and mcp.calls[-1][1]["platformFinalSubmission"] is True
+    finally:
+        mcp_run.WRAP_UP_SHARE, mcp_run.WRAP_UP_SECONDS = share, seconds
+
+    # 一直有新结果却不提交，由失控上限兜底。
+    cap = mcp_run.RUNAWAY_TURNS
+    mcp_run.RUNAWAY_TURNS = 12
+    try:
+        failure = await failure_of(request(), ScriptedModel(script=[context, *queries], seen=[]), NewRowsMcp())
+        assert failure.reason == "turn_limit", failure
+    finally:
+        mcp_run.RUNAWAY_TURNS = cap
+
+
+async def silent_model() -> None:
+    """模型长时间没有任何输出时只重发这一轮；有输出的慢速回复不受影响。"""
+
+    class Slow(ScriptedModel):
+        """按脚本回复，其中指定的请求先静默或缓慢输出。"""
+
+        pauses: dict[int, tuple[int, float]]
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            ticks, wait = self.pauses.pop(len(self.seen) + 1, (0, 0.0))
+            if ticks == 0 and wait:
+                self.seen.append(list(messages))
+                await asyncio.sleep(wait)
+                raise AssertionError("the silent request must be cancelled")
+            for _ in range(ticks):
+                await asyncio.sleep(wait)
+                yield ChatGenerationChunk(message=AIMessageChunk(content="想", id=f"slow-{len(self.seen)}"))
+            for chunk in self._stream(messages):
+                yield chunk
+
+    silence, mcp_run.MODEL_SILENCE_SECONDS = mcp_run.MODEL_SILENCE_SECONDS, 0.4
+    try:
+        script = [{"calls": [("get_unit_context", {})]}, {"calls": [("query_dataset", {"x": "1"})]}, {"calls": [("submit_unit_conclusion", CONCLUSION)]}]
+        # 第 1 次请求缓慢但持续输出（合计 0.8 秒）；第 2 次完全静默，由第 3 次重发。
+        model, mcp = Slow(script=script, seen=[], pauses={1: (8, 0.1), 2: (0, 30.0)}), FakeMcp(reject_first_submit=False)
+        result = await asyncio.wait_for(run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(mcp.handler)), 15)
+        assert result["title"] == CONCLUSION["title"] and len(model.seen) == 4, len(model.seen)
+        assert [c[0] for c in mcp.calls] == ["get_unit_context", "query_dataset", "submit_unit_conclusion"], mcp.calls
+    finally:
+        mcp_run.MODEL_SILENCE_SECONDS = silence
+
+
+async def turn_limit() -> None:
+    """对外结论等其他运行沿用原有的轮次上限。"""
+    model = ScriptedModel(script=[], seen=[])
+    service = request()
+    service.mode = "service"
+    try:
+        await run_mcp_skill(service, "x", RunEvents(), model=model, transport=httpx.MockTransport(FakeMcp().handler))
     except RunFailure as failure:
         assert failure.reason == "turn_limit", failure
         assert len(model.seen) == 24, len(model.seen)
@@ -335,6 +440,7 @@ async def responses() -> None:
     from rulehub_agent.settings import Settings
 
     async def fake(req, instructions, events):
+        assert req.budget > 0, "the server passes the run budget on"
         if req.title == "fail":
             raise RunFailure(502, "model_run_failed", "turn_limit")
         if events.activity:
@@ -374,6 +480,8 @@ async def main() -> None:
     await unauthorized()
     await reconnects()
     await turn_limit()
+    await progress_limits()
+    await silent_model()
     await other_skills()
     await recompute_wrap_up()
     await responses()

@@ -164,7 +164,7 @@ func (h *ruleConfigMCPHandler) recordWaivers(waivers []processingWaiver) (notes 
 		case !ok:
 			return nil, fmt.Sprintf("waiver for unknown rule %q：可用编号为 %s", w.RuleRef, strings.Join(slices.Sorted(maps.Keys(known)), "、"))
 		case w.DatasetID != "" && !slices.Contains(datasets, w.DatasetID):
-			return nil, fmt.Sprintf("waiver: %s does not apply to dataset %q，适用数据集为 %s", w.RuleRef, w.DatasetID, strings.Join(datasets, "、"))
+			return nil, fmt.Sprintf("waiver: %s does not apply to dataset %q，适用数据集为 %s", w.RuleRef, w.DatasetID, h.datasetLabels(datasets))
 		case w.Reason == "":
 			return nil, fmt.Sprintf("waiver for %s needs a reason", w.RuleRef)
 		}

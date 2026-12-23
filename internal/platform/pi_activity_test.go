@@ -69,6 +69,7 @@ func TestPiActivityStreamErrors(t *testing.T) {
 func TestPiFailureReasonIsKeptInDetails(t *testing.T) {
 	for input, want := range map[string]any{
 		`{"type":"error","status":502,"error":"model_run_failed","reason":"turn_limit"}`:           "turn_limit",
+		`{"type":"error","status":502,"error":"model_run_failed","reason":"stalled"}`:              "stalled",
 		`{"type":"error","status":504,"error":"model_run_failed","reason":"timeout"}`:              "timeout",
 		`{"type":"error","status":502,"error":"model_output_invalid","reason":"validation_limit"}`: "validation_limit",
 		`{"type":"error","status":502,"error":"model_run_failed","reason":"<script>"}`:             nil,

@@ -127,6 +127,7 @@ export function PreviewProcessingNotice({ error, fallback }: { error: unknown; f
 const piReasonCauses: Record<string, string> = {
   timeout: '分析模型未在时限内完成，本次结果作废。可重新预览；反复出现时请把规则写得更具体，或减少一次预览的数据集。',
   turn_limit: '分析模型在允许的对话轮次内没有完成分析，通常是规则口径不够明确，模型反复修改。请把规则写得更具体后重试。',
+  stalled: '分析模型连续多轮没有得到新的结果，已自动停止。请检查规则与数据集的对应关系是否明确，再重新预览。',
   model_stopped: '模型请求中途中断且重试未恢复，请稍后重新预览。',
   incomplete: '分析模型结束时没有提交结果，请重新预览。',
   context_overflow: '本次提交给模型的内容超过上限，请减少数据集或缩小数据范围。',
