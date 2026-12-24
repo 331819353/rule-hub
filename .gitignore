@@ -9,3 +9,7 @@ __pycache__/
 
 # Local test credential (never commit)
 .secret
+
+# Go 构建缓存（/tmp/gobuild.sh 容器内编译用，不要提交）
+.gocache/
+.gomod/
