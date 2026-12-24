@@ -64,8 +64,9 @@ func rulePreviewStep(ctx context.Context, stage, step, message string) error {
 }
 
 var rulePreviewWorkflowLabels = map[string]string{
-	mcpRuleConfigDomain: "依据单元设计与规则查数并生成单元结论",
-	mcpAnalysisDomain:   "综合各分析单元结论生成主题最终结论",
+	mcpProcessingPlanDomain: "制定加工方案并由平台统一执行",
+	mcpRuleConfigDomain:     "依据单元设计与规则查数并生成单元结论",
+	mcpAnalysisDomain:       "综合各分析单元结论生成主题最终结论",
 }
 
 // sendPiActivity timestamps each observation on one clock and flushes it to this
@@ -93,9 +94,10 @@ const piRelayStreamLimit = 4 << 20
 
 // readPiStream consumes NDJSON frames from Pi, forwarding public activity logs
 // as each frame arrives and returning the final completion payload.
+// 单帧与最终结果受 piOutputLimit 限制；整段流另用 piRelayStreamLimit：进度日志随工具调用次数累积，
+// 若与单份结果共用上限，调用两百多次的正常运行会被中途切断。
 func readPiStream(reader io.Reader, activity func(piActivity) error) ([]byte, error) {
-	limit := int64(piOutputLimit + (64 << 10))
-	scanner := bufio.NewScanner(io.LimitReader(reader, limit))
+	scanner := bufio.NewScanner(io.LimitReader(reader, piRelayStreamLimit))
 	scanner.Buffer(make([]byte, 4096), piOutputLimit+1024)
 	for scanner.Scan() {
 		var frame struct {

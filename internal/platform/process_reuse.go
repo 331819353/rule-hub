@@ -39,7 +39,8 @@ func (m *processReuse) lockCall(key string) func() {
 }
 
 // requestKey 保留参数占位符、规则编号及列顺序。仅说明文字与查看行数不改变计划。
-// 未封存的自订算子和动态关联不合并，避免把不同版本、关联源或副作用视为相同计算。
+// 未封存的自订算子不合并，避免把不同版本或副作用视为相同计算。关联对象按解析后的编号比较：
+// 授权数据集与已建立的结果集在一次任务内都不会改变，编号相同即内容相同。
 func (h *ruleConfigMCPHandler) requestKey(input conclusionDatasetInput, args mcpProcessDatasetArgs) string {
 	if !h.job.orchestrating && !h.independent {
 		return ""
@@ -48,8 +49,14 @@ func (h *ruleConfigMCPHandler) requestKey(input conclusionDatasetInput, args mcp
 	for i := range steps {
 		steps[i].Op = strings.ToLower(strings.TrimSpace(steps[i].Op))
 		switch steps[i].Op {
-		case "custom", "join", "sql":
+		case "custom", "sql":
 			return ""
+		case "join":
+			with, ok := h.resolveDataset(steps[i].With)
+			if !ok {
+				return ""
+			}
+			steps[i].With = with.ID
 		}
 		steps[i].Note = ""
 	}

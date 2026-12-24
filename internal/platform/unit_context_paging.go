@@ -38,6 +38,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"rulehub/internal/engine"
 )
 
 const (
@@ -78,6 +80,7 @@ const (
 	unitStageSingle = "" // 规则不多时一次会话完成全部工作
 	unitStageGroup  = "group"
 	unitStageMerge  = "merge"
+	unitStageBatch  = "batch" // 分批撰写中的一批，见 unit_batch_writing.go
 )
 
 // unitGroupFinding is the draft one group stage submitted: a normalized
@@ -96,6 +99,8 @@ type unitGroupPlan struct {
 	Group    int
 	Cards    []string
 	Datasets []string
+	// Tables 是分批撰写时本批的结果表编号（p… 或 d…），其他分组为空。
+	Tables []string
 }
 
 // ---------------------------------------------------------------------------
@@ -164,9 +169,49 @@ func (h *ruleConfigMCPHandler) scopeVerification(report verificationReport) veri
 	return report
 }
 
+// processLimitMost 是按规则放宽后的结果集上限，避免单元占用过多内存。
+const processLimitMost = 400
+
+// processStoredMost 是每个阶段保存的结果集总量上限，含已被替换的。单独封顶，使在用上限放宽时内存占用不随之成倍增加。
+const processStoredMost = 600
+
 // processLimit 是一个阶段同时使用的加工结果集上限：数据集较多时随数量放宽，使每个数据集都能有一份明细和一份汇总。
+// 核验要求每条规则在每个适用数据集上都有实现，粒度不同的规则又不能共用一份结果；必要的份数更多时以它为准，
+// 否则平台一边要求补齐规则、一边不允许新建，怎样编排都无法完成。
 func (h *ruleConfigMCPHandler) processLimit() int {
-	return max(mcpProcessMaxDatasets, 2*len(h.job.inputs))
+	base := max(mcpProcessMaxDatasets, 2*len(h.job.inputs))
+	return max(base, min(h.neededResults(), processLimitMost)) + h.plannedResults
+}
+
+// neededResults 统计本阶段的规则与指标在各适用数据集上共需多少份实现，即每条规则都不与其他规则共用结果时的份数。
+// 范围与 chainCardRefs 相同；调用方可能持有 h.mu，因此直接读取规则卡片，不经过会加锁的方法。
+func (h *ruleConfigMCPHandler) neededResults() int {
+	opt, grouped := h.ruleOptimization(), h.stage == unitStageGroup
+	needed := 0
+	add := func(card engine.RuleCard) {
+		if !card.Rendered() {
+			needed += len(h.ownDatasets(h.cardDatasets(card)))
+		}
+	}
+	for i, card := range opt.LogicCards {
+		if !grouped || h.focus["L"+strconv.Itoa(i+1)] {
+			add(card)
+		}
+	}
+	if grouped && h.datasets == nil {
+		return needed
+	}
+	for _, card := range opt.StyleCards {
+		if card.Category == engine.CardDisplay {
+			add(card)
+		}
+	}
+	for _, m := range opt.Metrics {
+		if m.Chained() {
+			add(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}})
+		}
+	}
+	return needed
 }
 
 // processQuota decides whether this stage may store one more processed
@@ -180,7 +225,7 @@ func (h *ruleConfigMCPHandler) processLimit() int {
 //   - In-use cap: processLimit active (not replaced) datasets per
 //     stage, counting only the stage's own. A replacement does not add one,
 //     so repairing processing is never blocked.
-//   - Hard ceiling: three times the cap per stage, replaced ones included,
+//   - Hard ceiling: three times the cap (at most processStoredMost) per stage, replaced ones included,
 //     bounding the memory of one unit analysis.
 func (h *ruleConfigMCPHandler) processQuota(replaces string) (*processedDataset, string) {
 	owner := func(p *processedDataset) int { return h.owners[p.ID] }
@@ -199,9 +244,21 @@ func (h *ruleConfigMCPHandler) processQuota(replaces string) (*processedDataset,
 				replaced.ID, stageName(owner(replaced)), strings.Join(h.ownActiveIDs(), "、"))
 		}
 	}
+	if len(h.processed) < h.processLimit() {
+		return replaced, "" // 总数未到上限，不必再区分中间结果
+	}
+	// 被其他有效结果继续加工的中间结果不占名额：分步加工时它们必须保留，计入会使数据集较多的单元无法完成。
+	upstream := map[string]bool{}
+	for _, p := range h.processed {
+		if p.SupersededBy == "" {
+			for _, id := range p.summary(0).upstream() {
+				upstream[id] = true
+			}
+		}
+	}
 	active := 0
 	for _, p := range h.processed {
-		if p.SupersededBy == "" && owner(p) == h.group {
+		if p.SupersededBy == "" && owner(p) == h.group && !upstream[p.ID] {
 			active++
 		}
 	}
@@ -210,14 +267,14 @@ func (h *ruleConfigMCPHandler) processQuota(replaces string) (*processedDataset,
 		if h.stage == unitStageGroup {
 			scope = "group"
 		}
-		return nil, fmt.Sprintf("at most %d processed datasets in use per %s; reuse an existing one, or pass replaces to correct one of yours (%s)",
-			h.processLimit(), scope, strings.Join(h.ownActiveIDs(), ", "))
+		return nil, fmt.Sprintf("at most %d processed datasets in use per %s：不要再新建。已算出的结果直接使用；要修正或补充规则时，填 replaces 取代同一来源的旧结果。现有结果：%s",
+			h.processLimit(), scope, strings.Join(h.ownActiveLabels(), "；"))
 	}
 	stages := 1
 	if len(h.groupPlans) > 0 {
 		stages = len(h.groupPlans) + 1
 	}
-	if ceiling := h.processLimit() * 3 * stages; len(h.processed) >= ceiling {
+	if ceiling := (min(h.processLimit()*3, processStoredMost) + h.plannedResults) * stages; len(h.processed) >= ceiling {
 		return nil, fmt.Sprintf("at most %d processed datasets per analysis, replaced ones included; reuse the existing ones", ceiling)
 	}
 	return replaced, ""
@@ -305,7 +362,13 @@ func (h *ruleConfigMCPHandler) stageContext(payload body) body {
 				"本组提交是中间稿，样式规则与最终结构由汇总阶段处理；不要处理其他规则。"+
 				"其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 %d 个自己建立的结果集，replaces 只能替换本组建立的结果集。", h.group, cardRange(ids), h.processLimit()),
 		}
+	case unitStageBatch:
+		h.batchContext(payload)
 	case unitStageMerge:
+		if h.batched {
+			h.batchFinalContext(payload)
+			break
+		}
 		payload["stage"] = body{
 			"kind": unitStageMerge,
 			"notice": "本单元规则或数据集较多，已由分组子任务分别加工、核验并起草了分组发现。请先查看 groupFindings 索引，用 get_group_findings 逐组读取，整合成一份完整、不重复的单元结论，落实样式规则后用 submit_unit_conclusion 提交。" +
@@ -702,15 +765,19 @@ func (h *ruleConfigMCPHandler) groupFindingIndex() []body {
 		for _, s := range f.Report.Sections {
 			headings = append(headings, cmp.Or(truncateRunes(stripConclusionInlineHTML(s.Heading), 60), "（无标题）"))
 		}
-		out = append(out, body{
+		entry := body{
 			"group":        f.Group,
-			"rules":        cardRange(f.Cards),
-			"datasets":     h.groupDatasets(f.Group),
 			"title":        truncateRunes(stripConclusionInlineHTML(f.Report.Title), 120),
 			"headings":     headings,
 			"evidence":     len(f.Report.Evidence),
 			"verification": f.Verification.Status,
-		})
+		}
+		if tables := h.batchTablesOf(f.Group); len(tables) > 0 {
+			entry["tables"] = tables
+		} else {
+			entry["rules"], entry["datasets"] = cardRange(f.Cards), h.groupDatasets(f.Group)
+		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -741,7 +808,11 @@ func (h *ruleConfigMCPHandler) inlineFindings(payload body) {
 			details[i]["computed"] = computed
 		}
 	}
-	if len(findings) == 0 || encodedSize(details) > groupInlineBudget {
+	budget := groupInlineBudget
+	if h.batched {
+		budget = batchFindingsBudget
+	}
+	if len(findings) == 0 || encodedSize(details) > budget {
 		return
 	}
 	for i := range index {
@@ -757,7 +828,12 @@ func (h *ruleConfigMCPHandler) missingGroups() []body {
 	var out []body
 	for _, plan := range h.groupPlans {
 		if h.groupFindings[plan.Group] == nil {
-			entry := body{"group": plan.Group, "rules": cardRange(plan.Cards)}
+			entry := body{"group": plan.Group}
+			if len(plan.Tables) > 0 {
+				entry["tables"] = plan.Tables
+			} else {
+				entry["rules"] = cardRange(plan.Cards)
+			}
 			if len(plan.Datasets) > 0 {
 				entry["datasets"] = plan.Datasets
 			}

@@ -141,6 +141,7 @@ OTHER_SKILLS = {
     "rule-polish": ("get_polish_context", "get_polish_context", "submit_polished_rules"),
     "rule-review": ("get_review_request", "get_review_request", "submit_review"),
     "output-plan": ("get_output_request", "get_output_request", "submit_output_plan"),
+    "processing-plan": ("get_unit_context", "run_processing_plan", "submit_processing_plan"),
     "operator-authoring": ("get_operator_request", "test_operator", "submit_operator"),
     "operator-composition": ("get_composition_request", "test_composition", "submit_composition"),
 }
@@ -175,6 +176,8 @@ async def other_skills() -> None:
             assert "写出完整内容后用 test_composition 测试" in system, system
         elif skill == "rule-review":
             assert "只依据规则文字与字段字典" in system, system
+        elif skill == "processing-plan":
+            assert "用 run_processing_plan 一次交出覆盖全部类与规则的方案" in system and "不撰写结论" in system, system
         elif skill == "output-plan":
             assert "只做规划，不撰写结论" in system, system
         elif skill == "rule-polish":
@@ -490,6 +493,15 @@ async def progress_limits() -> None:
     failure = await failure_of(request(), model, FakeMcp())
     assert failure.reason == "stalled" and len(model.seen) == 9, (failure, len(model.seen))
     assert said(model.seen[-1], "已连续多轮没有得到新的结果且尚未提交") and not said(model.seen[6], "尚未提交"), len(model.seen)
+
+    # 提供加工工具却一直只查询：先提示开始加工；加工过就不再提示。
+    tools = ("get_unit_context", "query_dataset", "process_dataset", "submit_unit_conclusion")
+    model = ScriptedModel(script=[*queries[:7], submit], seen=[])
+    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
+    assert said(model.seen[-1], "还没有任何加工结果") and not said(model.seen[3], "还没有任何加工结果"), len(model.seen)
+    model = ScriptedModel(script=[{"calls": [("process_dataset", {"x": "1"})]}, *queries[:7], submit], seen=[])
+    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
+    assert not said(model.seen[-1], "还没有任何加工结果")
 
     # 提示后立即提交：标记为最后机会，平台据此交付而不是再次退回。
     model, mcp = ScriptedModel(script=[*queries[:7], submit], seen=[]), FakeMcp(reject_first_submit=False)

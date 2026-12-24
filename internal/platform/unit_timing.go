@@ -34,9 +34,9 @@ func (t *unitTimings) track(stage string) func() {
 }
 
 // unitTimingStages 是日志中各阶段的固定顺序，没有执行的阶段记为 0。
-var unitTimingStages = []string{"read", "read_total", "read_slowest", "orchestrate", "groups", "merge", "repair", "review", "recompute_wait"}
+var unitTimingStages = []string{"read", "read_total", "read_slowest", "orchestrate", "groups", "batches", "merge", "repair", "review", "recompute_wait"}
 
-// log 写入汇总日志。groups 与 merge 是分组执行时两个阶段的用时，已包含在 orchestrate 中。
+// log 写入汇总日志。groups、batches 与 merge 是分组或分批撰写时各阶段的用时，已包含在 orchestrate 中。
 // read 是读取阶段的实际用时，read_total 是各数据集读取用时之和，两者之差即并行节省的时间。
 func (t *unitTimings) log(ctx context.Context, title string, datasets int, total time.Duration, failed bool) {
 	t.mu.Lock()

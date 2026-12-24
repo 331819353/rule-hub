@@ -20,6 +20,11 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 20 个自己建立的结果集，`replaces` 只能替换本组建立的结果集，不要替换其他分组的。
      - `stage.kind = "group"` 且带有 `stage.otherDatasets`：本单元按数据集拆分，本组只负责 `datasets` 列出的数据集及其适用的全部规则，包括展示规则（`S` 编号）与指标（`M` 编号）。`otherDatasets` 由其他分组负责，只在规则要求关联时读取，不要为它们加工，也不要在发现中描述它们。
      - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings`：已附 `sections` 时直接使用，只有索引时用 `get_group_findings(group)` 逐组读取。`processedDatasets` 已附结果行时直接引用，不要重新查询。然后整合成一份完整、不重复的单元结论，落实样式规则后提交；分组发现中的数字已登记在数字台账中，可直接沿用，不必重新查询或重算；分组的计算结果（`get_group_findings` 返回的 `computed`）可直接以 `{c…}` 引用，只为整合时新出现的派生数字调用 `compute`。分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可在需要核对或补充时查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
+     - **结果表超过 5 张时分批撰写**：
+       - 加工会话中 `verify_processing` 返回 `batchWriting` 时，加工已完成，结论由平台安排后续会话分批撰写。直接按其 `submit` 调用 `submit_unit_conclusion`（`sections` 与 `references` 填空数组）结束本次会话，不要撰写板块，也不要继续查询。
+       - `stage.kind = "batch"`：只写 `stage.notice` 列出的结果表，每张都要写到。结果行在 `processedDatasets`（或 `datasets` 的 `sampleRows`）中，行数不全时用 `query_dataset` 补读。写出设计思路关心的数值、对比、异常与规则标签，核对数字后提交；内容会保存，不必写总体结论，也不必填写 `designBasis`。`stage.earlierBatches` 只用于保持说法一致，不要据此推算数字。
+       - `stage.kind = "merge"` 且 `stage.batched` 为真：依据 `groupFindings` 中各批已核对的内容，按设计思路写出完整结论。跨批的排名、合计、差额与占比用 `query_dataset` 与 `compute` 从原结果表计算，不能根据各批文字推算；`missingGroups` 列出的表须先查询再写入。
+       - 这两个阶段没有加工、断言与核验工具，跳过第 3 步。
    - **辅助列如实命名**：`window` 的 `lag` 带出的是上一期的数值，别名写成「上期…」，不要写成「环比」「同比」；后者只用于变化率或变化量，否则独立重算会把两者当成同一指标比较并误报差异。
    - **说明数据范围时写「N 个数据集」**：N 与本次数据集数量一致即可直接写；「20 个主题」「20 项指标」没有出处，会被退回。
    - **沿用上次结果**：返回 `reusedResults` 时，其中的数据集规则没有变化，平台已按上次的步骤在本次数据上重新加工并核验通过。不要为这些数据集重新调用 `process_dataset`，直接用 `results` 中的数据行与 `p` 编号撰写、引用；只加工 `notice` 列出的其余数据集，结论仍须覆盖全部数据集。
@@ -56,6 +61,16 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - 一次编排最多两个，等待期间不需要做别的。开发失败或次数用完时改用其他方式；仍无法实现的规则在结论中如实说明，**不要编造结果**。
    - 逐个数据集、逐条 `logicCards` 规划加工：规则涉及的筛选、分类/标签、派生指标、分组汇总、排序与 Top-N，都用 `process_dataset` 的声明式步骤表达，由服务端确定性执行，**不要在脑中加工数据**。
      - **先归类，再批量加工**：动手前按 `datasetRules` 的适用规则与字段结构把数据集归类。同类数据集（步骤相同，只是字段名或取值不同）**一次提交**：`datasets` 列出这些数据集，`steps` 只写一套，平台为每个数据集各自生成结果集。因数据集而异的字段名、别名或取值在步骤中写 `[[名称]]`，在各项的 `vars` 中填写。例如 `{"datasets":[{"dataset":"d1","vars":{"指标":"收入"}},{"dataset":"d2","vars":{"指标":"利润"}}],"name":"逐月趋势","steps":[{"op":"aggregate","ruleRef":"L1","groupBy":["月份"],"metrics":[{"alias":"[[指标]]合计","op":"sum","field":"[[指标]]"}]}]}`。不要为同类数据集逐个重写步骤。
+     - **判定与文案并入同一条链路**：指标、判定、文案互相依赖时，在适用的数据集上用一次 `process_dataset` 写完，每步标注各自的规则编号，不要每条规则各建一份结果集。「近 N 期持续下行／连续递减」的写法：`window` 按对象分区、按期间升序，用 `lag`（`offset` 1 到 N-1）带出前几期的值；再用 `derive` 的 `cases` 逐期比较（例如 `{"expr": "{完成率} < {上期完成率} and {上期完成率} < {上上期完成率}"}`），`default` 写未命中的结果；最后 `filter` 到本期。先取前几期再筛选本期，否则没有可比的数据；缺少往期的对象按规则处理，规则没有写明时判为未命中。
+     - **每个字段只新增一次**：在 `p…` 上继续加工时，它已有的列直接引用，不要再次 `derive`。提示字段已存在时，按错误说明删去该步、从上游重做并填 `replaces`，或换名，不要以同名重试。
+     - **按 `remaining` 安排下一步**：每次加工后，它列出还没有结果的规则与数据集。同一规则的多个数据集一次批量提交；不再返回 `remaining` 时加工已齐，直接调用 `verify_processing`，不要重复提交做过的步骤。
+     - **关联键须是同一种对象**：返回 `emptyJoin` 表示两边取值没有交集，不要原样重试。把两个互不相关的结果并到一行时（如最高品类与最高门店求差额），先让对方结果只保留所需的行，两边各 `derive` 相同的常量列（`field`=`关联键`、`expr`=`1`），再以它 `join`。
+     - **批量加工中的 `join`**：`with` 填其中一个数据集的加工结果即可，平台为每个数据集换成它自己的同类结果；返回 `sharedJoinNotice` 时，先为缺少该结果的数据集补做。
+     - **返回 `batchable` 时立即批量**：其中 `datasets` 是字段相同、适用同样规则且尚未加工的数据集。沿用刚才的 `steps`，用一次 `datasets` 调用全部做完，不要继续逐个提交。
+     - **加工返回默认只预览开头几行**（数据集较多时 5 行）：结果已完整保存，由 `verify_processing` 按全部行核验。预览用于确认列与取值是否合理，不要为了查看全部行而调大 `limit` 或逐个查询。
+     - **`datasets` 中带 `aliases` 的数据集**代表几个完全相同的数据集：只加工一次，结论说明适用于哪些名称，不要为 `aliases` 重复加工或重复书写。
+     - **返回 `relay` 时换会话**：已有结果已保存，直接按其 `submit` 调用 `submit_unit_conclusion`（`sections` 与 `references` 填空数组）结束本次会话，由平台启动新会话接着加工。
+     - **返回 `resume` 时接着做**：上一次会话中断，其中的结果集仍然有效并占用名额。直接使用或以 `replaces` 修正，只补 `missingRules` 列出的规则，不要从头重做。`remaining` 列出每条规则还缺哪些数据集，按它批量补齐。
      - 规则适用范围不同的数据集分开成批。返回的 `failed` 只列出错的数据集，其余已保存；只修正并重交出错的那些，修正已有结果时在各项中填 `replaces`。
      - 结构不同但互不依赖的加工、查询，在**同一轮**一起调用，不要一轮只调用一个。
      - `filter`：`conditions` + `match`（`all` 同时满足 / `any` 满足任一）；

@@ -78,6 +78,9 @@ func run() error {
 	if err := api.ConfigureNumberCheck(os.Getenv("RULEHUB_NUMBER_CHECK")); err != nil {
 		return err
 	}
+	if err := api.ConfigureProcessingPlan(os.Getenv("RULEHUB_PROCESSING_PLAN")); err != nil {
+		return err
+	}
 	if err := api.ConfigureRecompute(os.Getenv("RULEHUB_RECOMPUTE")); err != nil {
 		return err
 	}

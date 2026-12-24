@@ -165,7 +165,7 @@ func independentJob(job *unitAnalysisJob) *unitAnalysisJob {
 	if len(opt.LogicCards) == 0 {
 		opt = newRuleConfigMCPHandler(job).ruleOptimization()
 	}
-	next := &unitAnalysisJob{title: job.title, inputs: job.inputs, ids: job.ids, missing: job.missing, params: job.params, meta: job.meta, optimization: &engine.RuleOptimization{}}
+	next := &unitAnalysisJob{title: job.title, inputs: job.inputs, ids: job.ids, folded: job.folded, missing: job.missing, params: job.params, meta: job.meta, optimization: &engine.RuleOptimization{}}
 	for _, card := range opt.LogicCards {
 		card.Assertions, card.Statements = nil, nil
 		next.optimization.LogicCards = append(next.optimization.LogicCards, card)

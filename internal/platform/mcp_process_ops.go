@@ -102,7 +102,7 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 			return nil, nil, nil, fmt.Errorf("window fn %s requires an alias (the new column name)", name)
 		}
 		if used[f.alias] {
-			return nil, nil, nil, fmt.Errorf("window alias %q already exists; choose another name", f.alias)
+			return nil, nil, nil, fmt.Errorf("window alias %q already exists; %s", f.alias, existingFieldHint)
 		}
 		used[f.alias] = true
 		if windowFnNeedsField[name] {

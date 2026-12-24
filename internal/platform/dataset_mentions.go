@@ -124,7 +124,7 @@ func (h *ruleConfigMCPHandler) datasetMentionEntries() []body {
 		}
 		var ids []string
 		for _, id := range m.DatasetIDs {
-			if d, ok := h.job.ids[id]; ok {
+			if d, ok := h.job.ids[id]; ok && !slices.Contains(ids, d) {
 				ids = append(ids, d)
 			}
 		}

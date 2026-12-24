@@ -727,6 +727,9 @@ func describeConditions(conds []compiledCondition) []body {
 	return out
 }
 
+// existingFieldHint 说明新增列与已有列重名时该怎么做。只提示换名时，智能体常以同名原样重试。
+const existingFieldHint = "当前数据已有该列，原样重试仍会失败。口径相同：删去这一步，后续步骤直接引用该列；口径要改：从没有该列的上游数据集重新加工，并用 replaces 取代旧结果；确实是另一个指标：换一个能说明区别的名称"
+
 func processDerive(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
 	field := strings.TrimSpace(step.Field)
 	if field == "" {
@@ -741,7 +744,7 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 	if existing, ok := resolveDatasetColumn(columns, sample, field); ok && roundedField(step.Expr) == existing {
 		inPlace, field = true, existing
 	} else if ok {
-		return nil, nil, nil, fmt.Errorf("field %q already exists as %q; choose a new name", field, existing)
+		return nil, nil, nil, fmt.Errorf("field %q already exists as %q; %s", field, existing, existingFieldHint)
 	}
 	hasExpr := strings.TrimSpace(step.Expr) != ""
 	if hasExpr == (len(step.Cases) > 0) {

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -116,7 +117,7 @@ func (h *ruleConfigMCPHandler) processDatasets(rawArgs json.RawMessage) mcpToolR
 		return h.processDataset(rawArgs)
 	}
 	if len(args.Datasets) == 0 {
-		return h.processDataset(rawArgs)
+		return h.singleResult(h.processDataset(rawArgs))
 	}
 	switch {
 	case strings.TrimSpace(args.Dataset) != "":
@@ -131,6 +132,8 @@ func (h *ruleConfigMCPHandler) processDatasets(rawArgs json.RawMessage) mcpToolR
 		return mcpToolError(body{"error": "steps 格式不正确"})
 	}
 
+	peers := h.batchSources(args.Datasets)
+	paired, shared := false, false
 	scopes := map[string][]string{}
 	for _, card := range h.chainCardRefs() {
 		scopes[card.ID] = card.Datasets
@@ -139,11 +142,16 @@ func (h *ruleConfigMCPHandler) processDatasets(rawArgs json.RawMessage) mcpToolR
 	var ids []string
 	reused := 0
 	for _, item := range args.Datasets {
-		structured, problem := h.processBatchEntry(item, args.Name, steps, args.Limit, scopes)
+		own, changed, crossed, problem := h.pairJoins(steps, item, peers)
+		var structured body
+		if problem == "" {
+			structured, problem = h.processBatchEntry(item, args.Name, own, args.Limit, scopes)
+		}
 		if problem != "" {
 			failed = append(failed, body{"input": item.Dataset, "error": problem})
 			continue
 		}
+		paired, shared = paired || changed, shared || crossed
 		if structured["reused"] == true {
 			reused++
 		}
@@ -161,12 +169,102 @@ func (h *ruleConfigMCPHandler) processDatasets(rawArgs json.RawMessage) mcpToolR
 		out["failed"] = failed
 		out["failedNotice"] = "failed 中的数据集没有生成结果，其余已保存。只对这些数据集修正后重新提交。"
 	}
+	if paired {
+		out["joinNotice"] = "with 写的是其中一个数据集的加工结果，平台已为每个数据集换成它自己的同类结果。"
+	}
+	if shared {
+		out["sharedJoinNotice"] = "部分数据集没有自己的同类结果，仍关联 with 所写的那一份。若本意是各自关联各自的结果，请先为它们补做该结果，再用 replaces 重新提交。"
+	}
 	// 全部沿用已有结果时与单个加工一样标记，智能体据此停止重复提交。
 	if reused == len(results) && len(failed) == 0 {
 		out["reused"] = true
 	}
+	h.compactBatch(out, results, args.Limit != nil)
 	fitResultRows(out, results, processBatchBytes)
 	return mcpToolOK(out)
+}
+
+// batchSources 返回本批涉及的原始数据集编号。
+func (h *ruleConfigMCPHandler) batchSources(items []processBatchItem) []string {
+	var out []string
+	for _, item := range items {
+		if in, ok := h.resolveDataset(item.Dataset); ok {
+			out = append(out, cmp.Or(in.lineageSource, in.ID))
+		}
+	}
+	return out
+}
+
+// pairJoins 让批量加工中的 join 各自关联各自的结果。步骤只写一份，with 填了 d1 的结果 p55 时，
+// 其余数据集若照样关联 p55，得到的就是 d1 的数字且不会报错。这里按来源换成本数据集的同类结果。
+//
+// 只处理直接写明编号、来源又在本批之中的结果；with 写占位并由 vars 给出时，以智能体填写的为准。
+// 返回步骤（有改动时为副本）、是否换过、是否仍关联其他数据集的结果；有多份同类结果无法判断时返回错误说明。
+func (h *ruleConfigMCPHandler) pairJoins(steps any, item processBatchItem, peers []string) (any, bool, bool, string) {
+	list, _ := steps.([]any)
+	input, ok := h.resolveDataset(item.Dataset)
+	if !ok || len(list) == 0 {
+		return steps, false, false, ""
+	}
+	source := cmp.Or(input.lineageSource, input.ID)
+	out, changed, crossed := slices.Clone(list), false, false
+	for i, value := range list {
+		step, _ := value.(map[string]any)
+		with, _ := step["with"].(string)
+		if with == "" {
+			continue
+		}
+		processed := h.stageProcessed()
+		at := slices.IndexFunc(processed, func(p *processedDataset) bool { return strings.EqualFold(p.ID, strings.TrimSpace(with)) })
+		if at < 0 || processed[at].Source == source || !slices.Contains(peers, processed[at].Source) {
+			continue
+		}
+		matches := counterparts(processed, processed[at], source)
+		switch len(matches) {
+		case 0:
+			crossed = true
+		case 1:
+			step = maps.Clone(step)
+			step["with"] = matches[0]
+			out[i], changed = step, true
+		default:
+			return nil, false, false, fmt.Sprintf("第 %d 步 join 的 %s 来自 %s，%s 有多份同类结果（%s），无法判断用哪一份；请把 with 写成占位并在 vars 中分别填写", i+1, with, processed[at].Source, source, strings.Join(matches, "、"))
+		}
+	}
+	return out, changed, crossed, ""
+}
+
+// counterparts 返回 source 上与 like 同类的有效结果编号：步骤种类、规则编号与字段都相同。
+// 有多份时，只留步骤内容也完全相同的；仍有多份或一份都不完全相同，则全部返回，由调用方要求写明。
+func counterparts(processed []*processedDataset, like *processedDataset, source string) []string {
+	shape := func(p *processedDataset) string {
+		var ops []string
+		for _, s := range p.Steps {
+			ops = append(ops, s.Op)
+		}
+		return jsonFingerprint([]any{ops, p.citedRules(), columnFields(p)})
+	}
+	content := func(p *processedDataset) string {
+		var call struct {
+			Steps any `json:"steps"`
+		}
+		_ = json.Unmarshal(p.Call, &call)
+		return jsonFingerprint(call.Steps)
+	}
+	var same, exact []string
+	for _, p := range processed {
+		if p.SupersededBy != "" || p.Source != source || shape(p) != shape(like) {
+			continue
+		}
+		same = append(same, p.ID)
+		if content(p) == content(like) {
+			exact = append(exact, p.ID)
+		}
+	}
+	if len(same) > 1 && len(exact) == 1 {
+		return exact
+	}
+	return same
 }
 
 // processBatchEntry 展开并执行一个数据集，返回单个加工的结构化结果或错误说明。

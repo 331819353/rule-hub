@@ -58,6 +58,7 @@ MAX_SUBMISSIONS = 5
 RUNAWAY_TURNS = 100
 STALL_TURNS = 8  # 连续多少轮没有得到新的有效结果就停止
 STALL_WARNING_TURNS = 2  # 停止前提前几轮提示用已有结果提交
+EXPLORE_TURNS = 5  # 编排预览连续查询多少轮仍没有加工结果时，提示开始加工
 # 重复报错的熔断，适用于全部技能：一轮中只有已出现过的错误、没有任何新内容时计一次。
 REPEAT_ERROR_WARNING = 2  # 连续几轮后提示换一种做法
 REPEAT_ERROR_TURNS = 4  # 连续几轮后停止；连同首次报错，同一错误最多出现在五轮中
@@ -71,11 +72,12 @@ MODEL_SILENCE_SECONDS = 180.0  # 一次模型请求持续没有任何输出的�
 REVIEW_SILENCE_SECONDS = 15.0
 # 主题综合总时限较短且没有连接逐字接收，模型卡住时尽早重发，不让一次卡顿耗尽整次运行。
 TOPIC_SILENCE_SECONDS = 60.0
+BACKGROUND_SKILLS = {"analysis-topic", "processing-plan"}  # 没有连接逐字接收、模型静默时可以重发的技能
 REVIEW_SKILLS = {"claim-check", "conclusion-revision", "output-plan"}
 MAX_TIMEOUT_RESENDS = 2
 # 需要判断口径、规划步骤或查找错因的技能，只在规划与纠错的轮次思考；其余轮次照已定的做法执行，不思考。
 # 未列入的技能输入明确、时限很短（用语核对、输出规划、结论修正），始终不思考；对外接口有连接在等待，同样不思考。
-THINKING_SKILLS = {"rule-configuration", "analysis-topic", "chain-recompute", "recompute", "arbitration",
+THINKING_SKILLS = {"rule-configuration", "processing-plan", "analysis-topic", "chain-recompute", "recompute", "arbitration",
                    "rule-polish", "rule-review", "operator-authoring", "operator-composition"}
 MAX_THINKING_TURNS = 4  # 一次运行中思考的轮次上限，避免反复退回时每轮都思考而耗尽时限
 FINAL_SUBMISSION_ARG = "platformFinalSubmission"
@@ -106,6 +108,7 @@ SKILL_LABELS = {
     "output-plan": "输出规划",
     "claim-check": "比较用语核对",
     "chain-recompute": "独立重算",
+    "processing-plan": "加工方案",
     "conclusion-revision": "结论修正",
 }
 SUBMIT_TOOLS = {
@@ -120,6 +123,7 @@ SUBMIT_TOOLS = {
     "output-plan": "submit_output_plan",
     "claim-check": "submit_claims",
     "chain-recompute": "submit_recompute",
+    "processing-plan": "submit_processing_plan",
     "conclusion-revision": "submit_revision",
 }
 CONTEXT_TOOLS = {
@@ -134,6 +138,7 @@ CONTEXT_TOOLS = {
     "output-plan": "get_output_request",
     "claim-check": "get_claim_task",
     "chain-recompute": "get_unit_context",
+    "processing-plan": "get_unit_context",
     "conclusion-revision": "get_revision_task",
 }
 CONTEXT_READ_TOOLS = {"get_claim_task", "get_revision_task", "get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_output_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
@@ -175,6 +180,8 @@ TOOL_LABELS = {
     "get_claim_task": "读取待核对的用语",
     "submit_claims": "提交可计算的声明",
     "submit_recompute": "提交独立重算",
+    "run_processing_plan": "执行加工方案",
+    "submit_processing_plan": "提交加工方案",
     "get_revision_task": "读取须修正的文字",
     "submit_revision": "提交修正后的文字",
 }
@@ -182,6 +189,7 @@ TOOL_LABELS = {
 # 工具 → 业务步骤。页面按步骤向业务人员显示进度，不依赖日志文字；未列出的工具不改变当前步骤。
 TOOL_STEPS = {
     "process_dataset": "process",
+    "run_processing_plan": "process",
     "declare_assertions": "process",
     "search_operators": "process",
     "request_operator": "process",
@@ -485,6 +493,7 @@ class RunState:
         self.failure = "incomplete"
         self.mcp_fatal: McpError | None = None
         self.entries = 0
+        self.processed = False  # 是否已有成功的 process_dataset
         self.failed_calls: dict[str, int] = {}
         self.seen_errors: set[tuple[str, str]] = set()  # 出现过的（工具, 错误）
         self.seen_calls: set[str] = set()  # 成功过的调用（工具与参数）
@@ -513,7 +522,7 @@ class RunState:
         self.patient = req.skill == "rule-configuration" and req.mode == "preview"
         # 允许模型静默的时长，0 表示不监视：对外接口等运行超时直接上报。
         self.silence = (MODEL_SILENCE_SECONDS if self.patient else REVIEW_SILENCE_SECONDS if req.skill in REVIEW_SKILLS
-                        else TOPIC_SILENCE_SECONDS if req.skill == "analysis-topic" else 0.0)
+                        else TOPIC_SILENCE_SECONDS if req.skill in BACKGROUND_SKILLS else 0.0)
         self.progress_turn = 0  # 最近一次得到新结果的轮次
         self.seen_results: set[int] = set()  # 已得到过的结果，用于识别换了参数但没有新信息的调用
         self.wrap_up_sent: set[str] = set()  # 已提示过的收尾原因，每种只提示一次
@@ -733,7 +742,17 @@ class RuleHubRunMiddleware(AgentMiddleware):
     def _patient_steer(self) -> str | None:
         """编排预览进入收尾阶段时，每种原因提示一次：用已有结果提交，而不是等到时限切断后什么都没有。"""
         run = self.run
-        if run.submissions or not run.closing():
+        if run.submissions:
+            return None
+        # 会话提供加工工具却还没有任何加工结果：此时提示「用已有结果提交」没有意义，应先开始加工。
+        unprocessed = "process_dataset" in run.labels and not run.processed
+        if unprocessed and run.turns >= EXPLORE_TURNS and "explore" not in run.wrap_up_sent and not run.short_of_time():
+            run.wrap_up_sent.add("explore")
+            run.log("多轮查询后仍未开始加工，提示立即加工。", "executing")
+            return ("已查询多轮，但还没有任何加工结果。字段、样例行与适用规则都在 get_unit_context 中，请停止继续查询，现在就用 process_dataset 加工："
+                    "按 datasetRules 归类，同类数据集一次批量提交，每条规则标注 ruleRef；返回 resume 时先使用其中已有的结果，只补缺少的规则。"
+                    "不确定的取值可在加工返回的结果行中核对。若全部数据集都已在 reusedResults 中，直接核验并提交。")
+        if not run.closing():
             return None
         cause = "剩余时间不多" if run.short_of_time() else "已连续多轮没有得到新的结果" if run.idle_turns() >= STALL_TURNS - STALL_WARNING_TURNS else "对话轮次即将用完"
         if cause in run.wrap_up_sent:
@@ -952,8 +971,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
             if not result.is_error:
                 if name.startswith("get_"):
                     run.context_loaded = True
+                run.processed = run.processed or name == "process_dataset"
                 run.note_progress(name, result.text or "")
-                if name == "verify_processing" and ((result.structured or _json_object(result.text)) or {}).get("status") == "failed":
+                if name in ("verify_processing", "run_processing_plan") and ((result.structured or _json_object(result.text)) or {}).get("status") == "failed":
                     run.rethink = True
             text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
             run.record(name, result.text if result.is_error else "")
@@ -1161,6 +1181,10 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 process_dataset 落实全部逻辑规则后调用 {submit} 结束。不撰写结论，忽略上下文中与结论设计、版式有关的内容。\n"
                 f"- 能在同一轮完成的加工一起调用；不要输出分析过程。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正加工后重新提交，不要仅用纯文本结束。{suffix}")
+    if skill == "processing-plan":
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_processing_plan 一次交出覆盖全部类与规则的方案，通过并确认后调用 {submit} 结束。不撰写结论。\n"
+                f"- 修正时只提交要改的步骤，不要重交整份方案；不要输出分析过程。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正方案后重新执行并提交，不要仅用纯文本结束。{suffix}")
     if skill == "claim-check":
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，把全部用语翻译成声明后调用 {submit} 一次提交。任务已给出数据行，能直接看清对象与字段时不要再查询。\n"
                 f"- 只如实翻译原文，不判断真假，不为让声明成立而调整范围、方向或个数。\n"
@@ -1208,6 +1232,8 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
         body = f"先调用 {context} 读取设计思路与可用材料，列明要交付的结论板块、数据与图形，并通过 {submit} 提交完整计划。"
     elif skill == "chain-recompute":
         body = f"先调用 {context} 读取逻辑规则与数据集，只依据规则文字独立编排加工，落实全部规则后通过 {submit} 结束。"
+    elif skill == "processing-plan":
+        body = f"先调用 {context} 读取规则、数据集类别与算子，一次写出覆盖全部类与规则的加工方案，用 run_processing_plan 交平台执行，按结果修正后通过 {submit} 结束。"
     elif skill == "claim-check":
         body = f"先调用 {context} 读取结论文字与数据，把每个比较用语写成可计算的声明，并通过 {submit} 一次提交。"
     elif skill == "conclusion-revision":
