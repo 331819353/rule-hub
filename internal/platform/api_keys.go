@@ -78,7 +78,10 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 		return s.resetAPIKeyPassword(rq, parts[1])
 	}
 	if len(parts) == 3 && parts[2] == "mcp" && method == http.MethodGet {
-		return s.mcpAccess(rq, parts[1])
+		return s.mcpAccess(rq, parts[1], nil)
+	}
+	if len(parts) == 5 && parts[2] == "mcp" && method == http.MethodGet {
+		return s.mcpAccess(rq, parts[1], &mcpTarget{Kind: parts[3], Code: parts[4]})
 	}
 	if len(parts) == 3 && parts[2] == "mcp" && (method == http.MethodPost || method == http.MethodDelete) {
 		return s.shareMCP(rq, parts[1], method == http.MethodPost)

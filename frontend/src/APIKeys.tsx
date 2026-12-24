@@ -131,14 +131,40 @@ function callStatusTone(status: number) {
   return 'neutral'
 }
 
-type MCPAccess = { endpoint: string; shared: boolean; iamConfigured: boolean; manual: string; tools: Array<{ name: string; title: string }> }
+type MCPKind = 'dataset' | 'unit' | 'topic'
+type MCPAccess = { endpoint: string; shared: boolean; iamConfigured: boolean; objects: Array<{ kind: MCPKind; code: string; name: string }>; tools: Array<{ name: string; title: string }> }
 
 /** 写进 MCP 客户端的配置。Haier token 由调用人自行填写，平台不保存也不显示。 */
 function mcpConfig(endpoint: string) {
   return JSON.stringify({ mcpServers: { 'rule-hub': { type: 'http', url: new URL(withBase(endpoint), window.location.origin).href, headers: { Authorization: 'Bearer <Haier token>' } } } }, null, 2)
 }
 
-/** MCP 接入信息：是否为共用授权、客户端配置、可用工具，以及按授权对象生成的使用说明书。 */
+const mcpKinds: Array<[MCPKind, string]> = [['dataset', '数据集'], ['unit', '分析单元'], ['topic', '分析主题']]
+
+/** 逐个对象查看使用说明书。每个数据集、单元与主题的参数和用法不同，各有一份。 */
+function MCPManuals({ path, objects, copied, copy }: { path: string; objects: MCPAccess['objects']; copied: boolean; copy: (value: string) => void }) {
+  const [selected, setSelected] = useState(objects[0].kind + '/' + objects[0].code)
+  const url = path + '/' + selected.split('/').map(encodeURIComponent).join('/')
+  const loaded = useLoad(signal => admin<{ manual: string }>(url, { signal }), url)
+  return <>
+    <div className="control-row mcp-manual-bar">
+      <Select label="对象" value={selected} onChange={event => setSelected(event.target.value)}>
+        {mcpKinds.map(([kind, label]) => {
+          const items = objects.filter(object => object.kind === kind)
+          return items.length > 0 && <optgroup label={label} key={kind}>{items.map(object =>
+            <option value={kind + '/' + object.code} key={object.code}>{object.name}</option>)}</optgroup>
+        })}
+      </Select>
+      <Button disabled={!loaded.data} onClick={() => loaded.data && copy(loaded.data.manual)}>
+        {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied ? '已复制' : '复制说明书'}</Button>
+    </div>
+    {loaded.error ? <ErrorNotice error={loaded.error} retry={loaded.reload} />
+      : loaded.data ? <pre className="hub-code mcp-manual" tabIndex={0} aria-label="对象使用说明书">{loaded.data.manual}</pre>
+        : <Loading label="正在读取说明书" />}
+  </>
+}
+
+/** MCP 接入信息：是否为共用授权、客户端配置、可用工具，以及各对象自己的使用说明书。 */
 function MCPAccessPanel({ keyId, name, csrf, onChange }: { keyId: string; name: string; csrf: string; onChange: () => void }) {
   const path = '/api-keys/' + encodeURIComponent(keyId) + '/mcp'
   const access = useLoad(signal => admin<MCPAccess>(path, { signal }), path)
@@ -146,7 +172,7 @@ function MCPAccessPanel({ keyId, name, csrf, onChange }: { keyId: string; name: 
   const [error, setError] = useState<unknown>()
   if (access.error) return <ErrorNotice error={access.error} retry={access.reload} />
   if (!access.data) return <Loading label="正在生成接入信息" />
-  const { endpoint, shared, iamConfigured, manual, tools } = access.data
+  const { endpoint, shared, iamConfigured, objects, tools } = access.data
   const config = mcpConfig(endpoint)
   const share = async (method: 'POST' | 'DELETE') => {
     await admin(path, { method, csrf })
@@ -163,8 +189,6 @@ function MCPAccessPanel({ keyId, name, csrf, onChange }: { keyId: string; name: 
       setError(new Error('无法写入剪贴板，请选中内容手动复制。'))
     }
   }
-  const copyButton = (field: 'config' | 'manual', value: string, label: string) => <Button className="compact-button" onClick={() => void copy(field, value)}>
-    {copied === field ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied === field ? '已复制' : label}</Button>
   return <>
     <Guidance>调用人使用自己的 Haier token 连接。所有 Haier 账号共用一份授权，一次可选择多个对象，并为每个对象分别填写参数。</Guidance>
     {!iamConfigured && <Guidance tone="warning">当前环境没有配置海尔 IAM，MCP 暂时不能调用。请在部署配置中填写 IAM 主机与应用凭据。</Guidance>}
@@ -174,14 +198,16 @@ function MCPAccessPanel({ keyId, name, csrf, onChange }: { keyId: string; name: 
         : <ConfirmAction compact title="设为 MCP 共用授权" description={`任何持有有效 Haier token 的员工，都能通过 MCP 读取「${name}」授权的全部对象。已指定其他授权时，会改为使用这一份。`}
           confirmLabel="确认使用" pendingLabel="正在设置…" action={() => share('POST')}>设为 MCP 共用授权</ConfirmAction>}</div>
       <p className="muted">对象范围以这份 API Key 勾选的发行版为准，编辑后立即生效。</p></section>
-    <section className="mcp-access"><div className="control-row"><h3>客户端配置</h3>{copyButton('config', config, '复制配置')}</div>
+    <section className="mcp-access"><div className="control-row"><h3>客户端配置</h3><Button className="compact-button" onClick={() => void copy('config', config)}>
+      {copied === 'config' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied === 'config' ? '已复制' : '复制配置'}</Button></div>
       <pre className="hub-code">{config}</pre>
       <p className="muted">把尖括号部分换成自己的 Haier token。token 过期后需要更新。</p></section>
     <section className="mcp-access"><h3>可用工具</h3>
       <ul>{tools.map(tool => <li key={tool.name}><code>{tool.name}</code> {tool.title}</li>)}</ul></section>
-    <section className="mcp-access"><div className="control-row"><h3>使用说明书</h3>{copyButton('manual', manual, '复制说明书')}</div>
-      <p className="muted">智能体可以通过 MCP 直接读取，内容随授权的对象更新。</p>
-      <pre className="hub-code mcp-manual" tabIndex={0} aria-label="MCP 使用说明书">{manual}</pre></section>
+    <section className="mcp-access"><h3>使用说明书</h3>
+      <p className="muted">每个对象各有一份，写明自己的参数、调用示例与返回内容。智能体可以通过 MCP 直接读取。</p>
+      {objects.length > 0 ? <MCPManuals path={path} objects={objects} copied={copied === 'manual'} copy={value => void copy('manual', value)} />
+        : <p className="muted">这份授权没有可用的对象，请检查发行版是否仍对外开放。</p>}</section>
     <span className="sr-only" role="status">{copied ? '内容已复制。' : ''}</span>
     <ErrorNotice error={error} />
   </>

@@ -26,7 +26,7 @@
 | GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
 | — | `/api/v1/units/{unitCode}/…` | 单独对外的分析单元，路径与主题相同（结论、数据、图形卡片、参数、任务、执行结果），见「单元与数据集接口」 |
 | — | `/api/v1/datasets/{datasetCode}/…` | 单独对外的数据集，只有 `data`、`data/parameters`、`data/{executionId}`、`jobs`、`executions` 与 `openapi.json` |
-| POST | `/api/v1/mcp` | 对外 MCP（Streamable HTTP）：以 Haier token 认证，一次可提交多个已授权的对象并分别传参，内含使用说明书，见「对外 MCP」 |
+| POST | `/api/v1/mcp` | 对外 MCP（Streamable HTTP）：以 Haier token 认证，一次可提交多个已授权的对象并分别传参，每个对象有自己的使用说明书，见「对外 MCP」 |
 
 > 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、按服务编码访问的加工数据服务（`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发行版列出开放的接口、参数、示例与分享链接。
 
@@ -790,7 +790,7 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 | 403 | `MCP_NOT_ENABLED` | 管理员还没有指定共用授权 |
 | 503 | `HAIER_IAM_UNAVAILABLE` | 没有配置海尔 IAM，或暂时无法核对 |
 
-管理接口：`GET /api-keys/{keyId}/mcp` 返回接入信息与说明书，`POST` 设为共用授权，`DELETE` 停止使用。
+管理接口：`GET /api-keys/{keyId}/mcp` 返回接入信息与可用对象，`GET /api-keys/{keyId}/mcp/{kind}/{code}` 返回一个对象的说明书，`POST` 设为共用授权，`DELETE` 停止使用。
 
 ```json
 {"mcpServers": {"rule-hub": {"type": "http", "url": "https://<平台地址>/api/v1/mcp", "headers": {"Authorization": "Bearer <Haier token>"}}}}
@@ -798,13 +798,12 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 
 | 工具 | 说明 |
 | --- | --- |
-| `get_manual` | 使用说明书：用法、当前授权可用的对象与参数表、按这些对象生成的多对象示例、错误处理 |
 | `list_objects` | 可用的数据集、分析单元与分析主题，以及各自开放的 `output` |
-| `describe_objects` | 一个或多个对象的参数、约束、章节、公开字段与调用示例 |
+| `get_manual` | `objects[]` 指定一个或多个对象，返回各对象自己的使用说明书：参数与填写方式、调用示例、返回字段、章节 |
 | `query_objects` | `calls[]` 每项为 `{id?,kind,code,output,params,…}`，一次最多 10 项，`params` 只作用于所在的一项 |
 | `get_results` | 以 `jobId` 取回后台任务的结果，或以 `executionId`、`resultId`、`page` 翻页 |
 
-说明书同时以资源 `rulehub://manual` 提供，`initialize` 的 `instructions` 含简要用法与可用对象。
+每个对象的说明书各是一个资源 `rulehub://manual/{kind}/{code}`，内容按授权的发行版生成，没有各对象共用的说明书。`initialize` 的 `instructions` 含简要用法与可用对象。
 
 ```json
 {"calls": [

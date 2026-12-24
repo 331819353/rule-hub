@@ -54,20 +54,23 @@ def check(login, rejected, args):
         rpc(value, "tools/list", status=401)
     hello = rpc(login, "initialize", {"protocolVersion": "2025-06-18"})["result"]
     require(args.unit in hello["instructions"] and args.dataset in hello["instructions"], "握手说明列出可用对象")
-    require(len(rpc(login, "tools/list")["result"]["tools"]) == 5, "共 5 个工具")
-    manual = tool(login, "get_manual", {})
-    resource = rpc(login, "resources/read", {"uri": "rulehub://manual"})["result"]["contents"][0]["text"]
-    require(manual == resource and args.unit in manual and '"calls"' in manual, "说明书含对象与示例，工具与资源内容一致")
+    require(len(rpc(login, "tools/list")["result"]["tools"]) == 4, "共 4 个工具")
     require({(o["kind"], o["code"]) for o in tool(login, "list_objects", {})["objects"]} == {("unit", args.unit), ("dataset", args.dataset)}, "只列出已授权对象")
     unit, dataset = {"kind": "unit", "code": args.unit}, {"kind": "dataset", "code": args.dataset}
-    for described in tool(login, "describe_objects", {"objects": [unit, dataset]})["objects"]:
-        print("PASS", described["kind"], described["name"], "参数", [p["name"] for p in described.get("parameters", [])], flush=True)
-    fields = [p for p in described["parameters"] if p["source"] == "field"]
+    tool(login, "get_manual", {}, failed=True)
+    manuals = [c["text"] for c in rpc(login, "tools/call", {"name": "get_manual", "arguments": {"objects": [unit, dataset]}})["result"]["content"]]
+    require(len(manuals) == 2 and args.unit in manuals[0] and args.dataset not in manuals[0] and args.dataset in manuals[1] and args.unit not in manuals[1], "每个对象各有一份说明书，只写自己")
+    uris = [r["uri"] for r in rpc(login, "resources/list")["result"]["resources"]]
+    require(sorted(uris) == sorted(f"rulehub://manual/{o['kind']}/{o['code']}" for o in (unit, dataset)), "每个对象一个说明书资源")
+    require(rpc(login, "resources/read", {"uri": f"rulehub://manual/dataset/{args.dataset}"})["result"]["contents"][0]["text"] == manuals[1], "资源与工具内容一致")
+    # 参数名取自说明书的参数表，确认只凭说明书就能调用。
+    names = [line.split("`")[1] for line in manuals[1].split("## 调用方法")[0].splitlines() if line.startswith("| `")]
+    print("PASS 数据集说明书列出参数", names, flush=True)
     params = dict(p.split("=", 1) for p in args.param)
     base = tool(login, "query_objects", {"calls": [{**dataset, "output": "data", "params": params, "pageSize": 1000}]})["results"][0]
     full = base["result"]["datasets"][0]
     # 找到取值不止一种的字段，用两个不同的值同时调用同一数据集，确认参数互不影响。
-    name, values = next(((f["name"], v) for f in fields if len(v := list(dict.fromkeys(r[f["name"]] for r in full["rows"] if r[f["name"]] is not None))[:2]) == 2), (None, []))
+    name, values = next(((n, v) for n in names if n not in params and len(v := list(dict.fromkeys(r[n] for r in full["rows"] if r.get(n) is not None))[:2]) == 2), (None, []))
     require(name, "数据集有可用于对比的筛选字段")
     out = tool(login, "query_objects", {"calls": [
         *({**dataset, "id": f"v{i}", "output": "data", "params": {**params, name: [v]}, "pageSize": 1000} for i, v in enumerate(values)),
@@ -129,7 +132,8 @@ def main():
         key = "/api-keys/" + issued["keyId"]
         previous = next((k["keyId"] for k in admin.admin("GET", "/api-keys")["items"] if k.get("mcpShared") and not k.get("revokedAt")), None)
         access = admin.admin("GET", key + "/mcp")
-        require(access["endpoint"] == "/api/v1/mcp" and not access["shared"] and args.dataset in access["manual"], "管理页可以取得接入信息与说明书")
+        require(access["endpoint"] == "/api/v1/mcp" and not access["shared"] and {o["code"] for o in access["objects"]} == {args.unit, args.dataset}, "管理页可以取得接入信息与可用对象")
+        require(args.dataset in admin.admin("GET", f"{key}/mcp/dataset/{args.dataset}")["manual"], "管理页可以按对象查看说明书")
         if not previous:
             rpc(login, "tools/list", status=403)
         admin.admin("POST", key + "/mcp")

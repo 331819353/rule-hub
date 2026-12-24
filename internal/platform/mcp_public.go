@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"rulehub/internal/engine"
 	"rulehub/internal/haieriam"
 )
 
@@ -26,13 +27,14 @@ import (
 //	鉴权    只接受 Haier token，由海尔 IAM 确认账号；可用对象取自管理员指定的一份 API Key，所有账号共用
 //	调用    query_objects 一次提交多个对象，每个对象有各自的参数；各项独立执行，一项失败不影响其他项
 //	耗时    结论改用后台任务，等待一段时间后仍未完成就返回任务编号，避免客户端超时后白做
-//	说明书  按凭据实际授权的对象生成，可由工具 get_manual 或资源读取，握手时另有简要说明
+//	说明书  每个对象各有一份，写明自己的参数与用法，由工具 get_manual 或资源 rulehub://manual/{kind}/{code} 读取
 //
 // 取数全部经过 externalTopicKey，与 HTTP 接口使用同一套授权、限流、参数校验、结果保存和调用日志。
 
 const (
 	mcpPublicPath = "/api/v1/mcp"
-	mcpManualURI  = "rulehub://manual"
+	// mcpManualPrefix 之后是对象类别与编码，每个对象一个说明书资源。
+	mcpManualPrefix = "rulehub://manual/"
 
 	// mcpMaxCalls 是一次可提交的调用数，低于每个凭据 12 个进行中任务的上限。
 	mcpMaxCalls = 10
@@ -186,21 +188,20 @@ func (s *Server) servePublicMCP(w http.ResponseWriter, r *http.Request) {
 	s.serveMCPProtocol(w, r, "rule-hub", &publicMCPHandler{gate: &mcpKeyGate{server: s, key: key, account: account}})
 }
 
-// mcpObject 是一个对象的调用说明，取自凭据授权的发行版。
+// mcpObject 是一个可用对象，取自凭据授权的发行版。未导出的部分只用于生成该对象的说明书。
 type mcpObject struct {
 	Kind           string `json:"kind"`
 	Code           string `json:"code"`
 	Name           string `json:"name"`
 	ServiceVersion int    `json:"serviceVersion,omitempty"`
 	// Outputs 是可用的 output 取值。
-	Outputs     []serviceOutput   `json:"outputs,omitempty"`
-	Parameters  []body            `json:"parameters,omitempty"`
-	Constraints any               `json:"constraints,omitempty"`
-	Sections    []topicAPISection `json:"sections,omitempty"`
-	// Fields 是数据集的公开字段。
-	Fields  []topicAPIField `json:"fields,omitempty"`
-	Example body            `json:"example,omitempty"`
-	Error   *problem        `json:"error,omitempty"`
+	Outputs []serviceOutput `json:"outputs,omitempty"`
+
+	parameters  []body
+	constraints []engine.Constraint
+	sections    []topicAPISection
+	// fields 是数据集的公开字段。
+	fields []topicAPIField
 }
 
 // mcpJobState 是后台任务的当前状态。
@@ -212,7 +213,7 @@ type mcpGate interface {
 	meter(ctx context.Context) error
 	// objects 列出凭据可用的对象，kind 为空时包括全部类别。
 	objects(ctx context.Context, kind string) ([]mcpObject, error)
-	// describe 返回一个对象的参数、内容与示例。
+	// describe 返回一个对象的参数、内容与章节。
 	describe(ctx context.Context, key string) (mcpObject, error)
 	// invoke 按对外接口执行一次调用，返回响应与请求编号。
 	invoke(ctx context.Context, method, key, path string, query url.Values, payload body, async bool) (body, string, error)
@@ -375,10 +376,9 @@ func (h *publicMCPHandler) tools() []mcpToolDefinition {
 		return body{"type": "array", "minItems": 1, "maxItems": mcpMaxCalls, "items": item, "description": description}
 	}
 	return []mcpToolDefinition{
-		{"get_manual", "返回使用说明书：工具用法、当前授权可用的对象与各自的参数、多对象分别传参的完整示例、错误处理。第一次使用时先读。", strict(body{}), readOnly("使用说明书")},
 		{"list_objects", "列出当前授权可用的数据集、分析单元与分析主题，以及每个对象可用的 output。", strict(body{"kind": kind}), readOnly("可用对象")},
-		{"describe_objects", "返回一个或多个对象的参数（名称、类型、格式、是否必填）、章节、字段与调用示例。各对象的参数互不相同，调用 query_objects 前先核对。",
-			strict(body{"objects": list(strict(body{"kind": kind, "code": code}, "kind", "code"), "要查看的对象")}, "objects"), readOnly("对象说明")},
+		{"get_manual", "返回所选对象各自的使用说明书：该对象有哪些参数、怎样填写、可直接套用的调用示例、返回的字段与章节。每个数据集、分析单元与分析主题的参数和用法都不同，第一次调用某个对象前先读它的说明书。",
+			strict(body{"objects": list(strict(body{"kind": kind, "code": code}, "kind", "code"), "要查看的对象，每个对象返回一份说明书")}, "objects"), readOnly("对象使用说明书")},
 		{"query_objects", "调用一个或多个对象。每一项是一次独立的调用，params 只作用于该项，不同对象分别填写各自的参数；同一对象也可以用不同参数出现多次。" +
 			"结果按提交顺序返回，某一项失败不影响其他项。结论需要撰写与核对，未在等待时间内完成的项返回 status=running 与 jobId，用 get_results 取回，不要重新提交。",
 			strict(body{
@@ -387,8 +387,8 @@ func (h *publicMCPHandler) tools() []mcpToolDefinition {
 					"kind":        kind,
 					"code":        code,
 					"output":      body{"type": "string", "enum": mcpOutputs, "description": "data 数据、charts 图形卡片、conclusions 结论；数据集只有 data"},
-					"params":      body{"type": "object", "additionalProperties": true, "description": "本项的参数，名称与格式见 describe_objects；没有参数时传 {}"},
-					"sectionCode": str("只调用主题中的一个章节，取自 describe_objects 的 sections，仅用于主题"),
+					"params":      body{"type": "object", "additionalProperties": true, "description": "本项的参数，名称与格式见该对象的说明书（get_manual）；没有参数时传 {}"},
+					"sectionCode": str("只调用主题中的一个章节，取自该主题的说明书，仅用于主题"),
 					"datasetId":   str("只使用所选章节中的一个数据集，仅用于主题，须同时指定 sectionCode"),
 					"resultId":    resultID, "page": page, "pageSize": size,
 					"refresh":        body{"type": "boolean", "description": "要求按最新数据核对结论，不直接使用已有成品，仅用于结论"},
@@ -419,11 +419,7 @@ func (h *publicMCPHandler) call(ctx context.Context, name string, rawArgs json.R
 	}
 	switch name {
 	case "get_manual":
-		text, err := h.manual(ctx)
-		if err != nil {
-			return fail(err)
-		}
-		return mcpToolResult{Content: []mcpContentBlock{{Type: "text", Text: text}}}
+		return h.getManual(ctx, rawArgs, fail)
 	case "list_objects":
 		var input struct {
 			Kind string `json:"kind"`
@@ -442,8 +438,6 @@ func (h *publicMCPHandler) call(ctx context.Context, name string, rawArgs json.R
 			return fail(err)
 		}
 		return mcpToolOK(body{"objects": objects})
-	case "describe_objects":
-		return h.describeObjects(ctx, rawArgs, fail)
 	case "query_objects":
 		return h.queryObjects(ctx, rawArgs, fail)
 	case "get_results":
@@ -481,38 +475,6 @@ func (o mcpTarget) key() (string, error) {
 		return "", invalid("code 须为对象编码，不含类别前缀", "code")
 	}
 	return subjectKey(o.Kind, o.Code), nil
-}
-
-// describeObjects 逐个返回对象说明，不可用的对象给出原因。
-func (h *publicMCPHandler) describeObjects(ctx context.Context, rawArgs json.RawMessage, fail func(error) mcpToolResult) mcpToolResult {
-	var input struct {
-		Objects []mcpTarget `json:"objects"`
-	}
-	if err := decodeToolInput(rawArgs, &input); err != nil {
-		return fail(err)
-	}
-	if len(input.Objects) == 0 || len(input.Objects) > mcpMaxCalls {
-		return fail(invalid("objects 须包含 1 到 "+strconv.Itoa(mcpMaxCalls)+" 个对象", "objects"))
-	}
-	if err := h.gate.meter(ctx); err != nil {
-		return fail(err)
-	}
-	out, failed := []mcpObject{}, 0
-	for _, target := range input.Objects {
-		object, err := mcpObject{Kind: target.Kind, Code: target.Code}, error(nil)
-		key, err := target.key()
-		if err == nil {
-			object, err = h.gate.describe(ctx, key)
-		}
-		if err != nil {
-			object.Error = asProblem(err)
-			failed++
-		}
-		out = append(out, object)
-	}
-	result := mcpToolOK(body{"objects": out})
-	result.IsError = failed == len(out)
-	return result
 }
 
 // mcpPaging 是数据结果的分页选择。
@@ -663,7 +625,7 @@ func (o *mcpOutcome) entry() body {
 func mcpHint(p *problem) string {
 	switch p.Code {
 	case "INVALID_PARAMETERS", "INVALID_REQUEST":
-		return "用 describe_objects 核对该对象的参数名称、类型与格式，改正后只重新提交这一项。"
+		return "用 get_manual 查看该对象的说明书，核对参数名称、类型与格式，改正后只重新提交这一项。"
 	case "FORBIDDEN", "OUTPUT_NOT_SUBSCRIBED":
 		return "没有该对象的授权，用 list_objects 查看可用对象，或请管理员在 MCP 使用的 API Key 中增加授权。"
 	case "RESOURCE_NOT_FOUND":

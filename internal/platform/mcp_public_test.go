@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"rulehub/internal/engine"
 	"rulehub/internal/haieriam"
 )
 
@@ -152,7 +153,7 @@ func TestMCPQueryKeepsParamsApart(t *testing.T) {
 	if !strings.Contains(topic, `/conclusions? {"params":{"day":1},"refresh":true,"sectionCode":"a"} true`) || !strings.Contains(topic, "GET /executions/run_2") {
 		t.Fatal(topic)
 	}
-	if list[4]["error"].(map[string]any)["code"] != "INVALID_PARAMETERS" || !strings.Contains(list[4]["hint"].(string), "describe_objects") {
+	if list[4]["error"].(map[string]any)["code"] != "INVALID_PARAMETERS" || !strings.Contains(list[4]["hint"].(string), "get_manual") {
 		t.Fatal(list[4])
 	}
 	if raw, _ := json.Marshal(list[2]); strings.Contains(string(raw), "section>") {
@@ -200,43 +201,83 @@ func TestMCPToolInput(t *testing.T) {
 	if out, failed := callPublicTool(t, &fakeGate{updating: true}, "query_objects", `{"calls":[{"kind":"unit","code":"a","output":"data"}]}`); !failed || !strings.Contains(fmt.Sprint(out), "SERVICE_UPDATING") {
 		t.Fatal(out)
 	}
-	if out, failed := callPublicTool(t, &fakeGate{}, "describe_objects", `{"objects":[{"kind":"unit","code":"a"}]}`); !failed || !strings.Contains(fmt.Sprint(out), "FORBIDDEN") {
+	// 说明书按对象取，没有各对象共用的一份。
+	if out, failed := callPublicTool(t, &fakeGate{}, "get_manual", `{}`); !failed || !strings.Contains(fmt.Sprint(out), "objects") {
 		t.Fatal(out)
 	}
 }
 
-// TestMCPManual 说明书含各对象自己的参数与多对象示例，业务名称不能破坏表格；握手与资源都能取得说明。
+// TestMCPManual 每个对象各有一份说明书，只含自己的参数、示例与返回内容；业务名称不能破坏表格；工具与资源内容一致。
 func TestMCPManual(t *testing.T) {
-	object := func(kind, code, name string, outputs []serviceOutput, parameters ...body) mcpObject {
+	object := func(kind, code, name string, outputs []serviceOutput, op topicAPIOperation) mcpObject {
 		operations := []topicAPIOperation{}
 		for _, output := range outputs {
-			operations = append(operations, topicAPIOperation{Output: output, Parameters: parameters})
+			op.Output = output
+			operations = append(operations, op)
 		}
 		return mcpObject{Kind: kind, Code: code, Name: name}.document(1, operations)
 	}
+	all := []serviceOutput{outputConclusions, outputData, outputCharts}
 	g := &fakeGate{list: []mcpObject{
-		object(subjectDataset, "orders", "订单|明细\n# 标题", []serviceOutput{outputData}, body{"name": "region", "type": "string", "shape": "list", "required": true, "label": "区域", "enum": []any{"华东"}}),
-		object(subjectUnit, "stock", "库存", []serviceOutput{outputConclusions, outputData}, body{"name": "month", "type": "date", "required": true, "inputFormat": "YYYYMMDD"},
-			body{"name": "top", "type": "integer", "required": true, "default": 5}),
+		object(subjectDataset, "orders", "订单|明细\n# 标题", []serviceOutput{outputData}, topicAPIOperation{
+			Parameters: []body{{"name": "region", "type": "string", "shape": "list", "required": true, "label": "区域", "enum": []any{"华东"}},
+				{"name": "paidOn", "type": "date", "shape": filterShape, "required": false, "label": "付款日", "inputFormat": "YYYY-MM-DD"},
+				{"name": "shop", "type": "string", "shape": filterShape, "required": false, "label": "门店"}},
+			Fields: []topicAPIField{{"datasets[]", "array", "集合"}, {"datasets[].rows[].amount", "decimal", "金额"}}}),
+		object(subjectUnit, "stock", "库存", all, topicAPIOperation{
+			Parameters:  []body{{"name": "month", "type": "date", "required": true, "inputFormat": "YYYYMMDD"}, {"name": "top", "type": "integer", "required": true, "default": 5}, {"name": "end", "type": "date", "required": true}},
+			Constraints: []engine.Constraint{{Left: "month", Operator: "lt", Right: "end"}}}),
+		object(subjectTopic, "month", "月报", all, topicAPIOperation{
+			Parameters: []body{{"name": "year", "type": "integer", "required": true, "min": 2020}, {"name": "level", "type": "string", "required": true, "sectionCodes": []string{"s2"}}},
+			Sections:   []topicAPISection{{Code: "s1", Title: "销售", Datasets: []topicAPIDataset{{ID: "d1", Name: "订单"}}}, {Code: "s2", Title: "库存"}}}),
 	}}
 	h := &publicMCPHandler{gate: g}
-	text, err := h.manual(t.Context())
-	if err != nil {
-		t.Fatal(err)
+	result := h.call(t.Context(), "get_manual", json.RawMessage(`{"objects":[{"kind":"dataset","code":"orders"},{"kind":"unit","code":"stock"},{"kind":"topic","code":"month"},{"kind":"unit","code":"other"}]}`))
+	if result.IsError || len(result.Content) != 4 || !strings.Contains(result.Content[3].Text, "FORBIDDEN") {
+		t.Fatal(result)
 	}
-	for _, want := range []string{"| `region` | string list | 是 | 区域；可选值 [\"华东\"] |", "| `top` | integer | 否 | 默认 5 |", `订单\|明细 # 标题`, `"month": "20260131"`, "一次最多 10 项"} {
-		if !strings.Contains(text, want) {
-			t.Fatal("missing", want, "\n", text)
+	orders, stock, month := result.Content[0].Text, result.Content[1].Text, result.Content[2].Text
+	for _, check := range []struct {
+		text          string
+		want, foreign []string
+	}{
+		{orders, []string{`# 订单\|明细 # 标题`, "| `region` | string | 是 | 清单 `[\"华东\"]` | 区域；可选值 [\"华东\"] |", "区间 `{\"max\":\"2026-02-28\",\"min\":\"2026-01-31\"}`",
+			"| `amount` | decimal | 金额 |", `"resultId": "data"`, `"<门店>"`}, []string{"month", "取得结论", "取得图形卡片", "sectionCode", "stock"}},
+		{stock, []string{"| `top` | integer | 否 | `5` | 默认 5 |", `"month": "20260131"`, "`month` 须小于 `end`", "取得结论", "取得图形卡片", `"jobId": "<jobId>"`}, []string{"region", "sectionCode", "orders", `"top"`, "区间"}},
+		{month, []string{"只作用于章节 库存", "| 销售 | `s1` | 订单 `d1` |", `"sectionCode": "s1"`, `"year": 2020`}, []string{"region", "stock"}},
+	} {
+		for _, want := range check.want {
+			if !strings.Contains(check.text, want) {
+				t.Fatal("missing", want, "\n", check.text)
+			}
+		}
+		for _, foreign := range check.foreign {
+			if strings.Contains(check.text, foreign) {
+				t.Fatal("belongs to another object:", foreign, "\n", check.text)
+			}
 		}
 	}
-	start := strings.Index(text, "```json\n") + len("```json\n")
-	var example struct{ Calls []mcpCall }
-	if err := json.Unmarshal([]byte(text[start:start+strings.Index(text[start:], "```")]), &example); err != nil || len(example.Calls) != 2 ||
-		string(bytes.Join(bytes.Fields(example.Calls[0].Params), nil)) != `{"region":["华东"]}` || example.Calls[1].Output != outputData {
-		t.Fatal(err, example)
+	if section := month[strings.Index(month, "## 章节"):]; strings.Contains(section, `"level"`) {
+		t.Fatal("parameter of another section in the example", section)
 	}
-	if strings.Contains(text, "{{") {
-		t.Fatal("unfilled placeholder", text)
+	// 每个示例都能被工具原样接受。
+	for i, text := range []string{orders, stock, month} {
+		examples := strings.Split(text, "```json\n")[1:]
+		if len(examples) < 3 {
+			t.Fatal(text)
+		}
+		for _, example := range examples {
+			example, _, _ = strings.Cut(example, "```")
+			var input struct{ Calls []mcpCall }
+			if err := json.Unmarshal([]byte(example), &input); err != nil {
+				t.Fatal(err, example)
+			}
+			for _, call := range input.Calls {
+				if _, err := call.payload(); err != nil || call.Code != g.list[i].Code || call.Kind != g.list[i].Kind {
+					t.Fatal(err, example)
+				}
+			}
+		}
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { new(Server).serveMCPProtocol(w, r, "rule-hub", h) }))
@@ -253,8 +294,9 @@ func TestMCPManual(t *testing.T) {
 	}
 	for _, check := range [][3]string{
 		{"initialize", `{"protocolVersion":"2025-06-18"}`, `"protocolVersion":"2025-06-18"`}, {"initialize", `{"protocolVersion":"1999-01-01"}`, `"protocolVersion":"` + mcpProtocolVersion},
-		{"initialize", `{}`, "库存（unit stock）"}, {"initialize", `{}`, `"resources":{}`}, {"resources/list", `{}`, mcpManualURI}, {"resources/read", `{"uri":"rulehub://manual"}`, "使用说明书"},
-		{"resources/read", `{"uri":"file:///etc/passwd"}`, "-32002"}, {"tools/list", `{}`, `"readOnlyHint":true`}, {"tools/call", `{"name":"get_manual"}`, "多个对象分别传参"},
+		{"initialize", `{}`, "库存（unit stock）"}, {"initialize", `{}`, `"resources":{}`}, {"resources/list", `{}`, "rulehub://manual/topic/month"}, {"resources/list", `{}`, "rulehub://manual/dataset/orders"},
+		{"resources/read", `{"uri":"rulehub://manual/unit/stock"}`, "调用方法"}, {"resources/read", `{"uri":"rulehub://manual"}`, "-32002"}, {"resources/read", `{"uri":"rulehub://manual/unit/other"}`, "-32002"},
+		{"resources/read", `{"uri":"file:///etc/passwd"}`, "-32002"}, {"tools/list", `{}`, `"readOnlyHint":true`}, {"tools/call", `{"name":"get_manual","arguments":{"objects":[{"kind":"unit","code":"stock"}]}}`, "调用方法"},
 	} {
 		if got := rpc(check[0], check[1]); !strings.Contains(got, check[2]) {
 			t.Fatal(check, got)

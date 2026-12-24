@@ -322,10 +322,11 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 	s.serveMCPProtocol(w, r, "rulehub-mcp-"+domain, sess.handler)
 }
 
-// mcpDocumented 由带使用说明书的处理器实现：握手时返回简要说明，说明书全文作为资源提供。
+// mcpDocumented 由带使用说明书的处理器实现：握手时返回简要说明，每个对象的说明书各是一个资源。
 type mcpDocumented interface {
 	instructions(ctx context.Context) string
-	manual(ctx context.Context) (string, error)
+	manuals(ctx context.Context) ([]body, error)
+	readManual(ctx context.Context, uri string) (string, error)
 }
 
 // serveMCPProtocol 处理一次已通过鉴权的 JSON-RPC 请求，内部与对外的 MCP 端点共用。
@@ -443,26 +444,35 @@ func negotiateMCPVersion(raw json.RawMessage) string {
 	return mcpProtocolVersion
 }
 
-// mcpManualResource 处理资源请求，唯一的资源是使用说明书。
+// mcpManualResource 处理资源请求，资源是各对象的使用说明书。
 func mcpManualResource(ctx context.Context, doc mcpDocumented, req jsonRPCRequest) (any, *jsonRPCError) {
 	switch req.Method {
 	case "resources/list":
-		return body{"resources": []body{{"uri": mcpManualURI, "name": "manual", "title": "Rule Hub MCP 使用说明书",
-			"description": "工具用法、当前授权可用的对象与参数、多对象分别传参的示例", "mimeType": "text/markdown"}}}, nil
+		resources, err := doc.manuals(ctx)
+		if err != nil {
+			return nil, &jsonRPCError{Code: -32603, Message: asProblem(err).Message}
+		}
+		return body{"resources": resources}, nil
 	case "resources/templates/list":
-		return body{"resourceTemplates": []body{}}, nil
+		return body{"resourceTemplates": []body{{"uriTemplate": mcpManualPrefix + "{kind}/{code}", "name": "manual", "title": "对象使用说明书",
+			"description": "一个数据集、分析单元或分析主题的参数、填写方式、调用示例与返回内容", "mimeType": "text/markdown"}}}, nil
 	case "resources/read":
 		var params struct {
 			URI string `json:"uri"`
 		}
-		if json.Unmarshal(req.Params, &params) != nil || params.URI != mcpManualURI {
-			return nil, &jsonRPCError{Code: -32002, Message: "resource not found"}
+		if json.Unmarshal(req.Params, &params) != nil {
+			return nil, &jsonRPCError{Code: -32602, Message: "resources/read requires uri"}
 		}
-		text, err := doc.manual(ctx)
+		text, err := doc.readManual(ctx, params.URI)
 		if err != nil {
-			return nil, &jsonRPCError{Code: -32603, Message: asProblem(err).Message}
+			p := asProblem(err)
+			code := -32603
+			if p.Status == http.StatusNotFound || p.Status == http.StatusForbidden || p.Status == http.StatusBadRequest {
+				code = -32002
+			}
+			return nil, &jsonRPCError{Code: code, Message: p.Message}
 		}
-		return body{"contents": []body{{"uri": mcpManualURI, "mimeType": "text/markdown", "text": text}}}, nil
+		return body{"contents": []body{{"uri": params.URI, "mimeType": "text/markdown", "text": text}}}, nil
 	}
 	return nil, &jsonRPCError{Code: -32601, Message: "method not found: " + req.Method}
 }

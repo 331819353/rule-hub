@@ -670,4 +670,5 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .mcp-access { display: grid; gap: var(--space-2); min-width: 0; }
 .mcp-access :is(h3, p, ul) { margin: 0; }
 .mcp-access .control-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.mcp-access .mcp-manual-bar { align-items: flex-end; }
 .mcp-manual { max-height: 420px; overflow: auto; }
