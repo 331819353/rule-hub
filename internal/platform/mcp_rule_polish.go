@@ -34,6 +34,15 @@ type rulePolishTask struct {
 	Design bool
 }
 
+// datasetNames 返回润色结果可用的数据集编号与名称，用于按口径对齐规则的适用数据集。
+func (task rulePolishTask) datasetNames() map[string]string {
+	names := make(map[string]string, len(task.Fields))
+	for id, ds := range task.Fields {
+		names[id] = ds.Name
+	}
+	return names
+}
+
 // rulePolishMCPHandler 为一次润色提供读取上下文与提交结果两个工具。提交由平台逐项校验，
 // 通过后保存为本次润色结果；校验不通过时把具体问题退回给技能修正。
 type rulePolishMCPHandler struct {
@@ -167,6 +176,9 @@ func (h *rulePolishMCPHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 	result, feedback, ok := parsePolisherOutput(string(rawArgs), h.task.Sent)
 	if ok {
 		normalizeRenderFields(&result, h.task.Fields)
+		// 规则文字写明要「同比口径」而卡片绑在「实际趋势」数据集上时，规则在数据上无法执行，
+		// 这里按口径把卡片换到同一份数据的对应口径数据集，并一起调整断言的数据集（见 rule_measure_scope.go）。
+		alignRuleScopes(&result, h.task.datasetNames())
 		numberMetrics(&result)
 		ok = engine.ValidateRuleOptimization(result, h.task.Sent.Logic, h.task.Sent.Style)
 		feedback = "样式渲染规则不完整，或写明的数据集不在卡片的适用范围内"

@@ -612,6 +612,9 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 	if len(job.folded) > 0 {
 		payload["aliasesNotice"] = foldedNotice
 	}
+	if len(job.scopeNotes) > 0 {
+		payload["ruleScopeNotice"] = "平台按规则文字要求的口径调整了部分规则的适用数据集（" + strings.Join(job.scopeNotes, "") + "）。判定与取数请按调整后的数据集进行，不要再用原数据集上的字段名推测口径。"
+	}
 	if mentions := h.datasetMentionEntries(); len(mentions) > 0 && !job.compiled {
 		payload["datasetMentions"] = mentions
 		payload["datasetMentionsNotice"] = "datasetMentions 是润色时核对过的数据集写法：设计思路或规则文字中的 text 指 datasets 列出的全部数据集，直接按此取数，不要另行猜测。规则适用哪些数据集仍以 datasetRules 为准。"

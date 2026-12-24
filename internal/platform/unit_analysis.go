@@ -141,6 +141,8 @@ type unitAnalysisJob struct {
 	previous  *incrementalBase
 	// folded 是与其他数据集完全相同、不再单独加工的数据集（见 unit_processing_load.go）。
 	folded []foldedDataset
+	// scopeNotes 记录本次按规则文字口径重绑数据集的过程，供日志与单元上下文说明（见 rule_measure_scope.go）。
+	scopeNotes []string
 }
 
 // statedText 返回设计思路与规则的原文，以及本次参数。业务人员已写明的因素和说法可以在结论中沿用，不要求数据再次证明。
@@ -296,6 +298,13 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 	agent := s.skillAgent()
 	if agent == nil {
 		return nil, issue(503, "PI_NOT_CONFIGURED", "当前环境尚未启用综合结论服务", "")
+	}
+	// 规则文字要求的口径与卡片绑定的数据集不一致时，先换成同一份数据的对应口径数据集（见
+	// rule_measure_scope.go）：否则规则在数据上无法执行，智能体改用正确口径的数据集又会被范围核对
+	// 判成「规则不适用于该数据集」。
+	if notes := alignRuleScopes(job.optimization, job.datasetNames()); len(notes) > 0 {
+		job.scopeNotes = notes
+		slog.InfoContext(ctx, "rule dataset scope aligned to measure", "title", job.title, "notes", notes)
 	}
 	job.requestID, _ = ctx.Value(piRequestIDKey{}).(string)
 	handler := newRuleConfigMCPHandler(job)

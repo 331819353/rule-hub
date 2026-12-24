@@ -100,6 +100,19 @@ func (job *unitAnalysisJob) nameOf(id string) string {
 	return id
 }
 
+// datasetNames 返回单元内各数据集作用域对应的名称：已并入其他数据集的作用域也按自身名称给出，
+// 才能按口径找到同一份数据的其他口径数据集（见 rule_measure_scope.go）。
+func (job *unitAnalysisJob) datasetNames() map[string]string {
+	names := make(map[string]string, len(job.inputs)+len(job.folded))
+	for _, f := range job.folded {
+		names[f.Scope] = f.Name
+	}
+	for _, in := range job.inputs {
+		names[in.Dataset] = in.Name
+	}
+	return names
+}
+
 // aliasesOf 返回合并到 id 的数据集名称。
 func (job *unitAnalysisJob) aliasesOf(id string) []string {
 	var names []string
