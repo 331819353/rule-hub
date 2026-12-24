@@ -9,7 +9,7 @@ import { parameterAssetDefault, parameterDeclaration, unitParameterBindings, typ
 import { PreviewProcessingNotice, runAgentTask, stopAgentTask } from './previewProcessing'
 import { RuleSummary } from './RuleSummary'
 import { ChainButton, ProcessedData } from './ProcessingChains'
-import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
+import { appendPiActivity, PiAgentActivity, useFinished, type PiActivity } from './PiAgentActivity'
 import { datasetAPIParameterIds, SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { ruleDraftValues } from './Resources'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
@@ -661,10 +661,13 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const activeConflicts = optimization?.conflicts.filter(item => !item.ignored) ?? []
   const conflicted = activeConflicts.length > 0
   const allConflictsIgnored = Boolean(optimization?.conflicts.length) && !conflicted
-  // 润色进行中始终显示进度：期间自动保存会增加修订号，不能让进度从页面上消失。
+  // 润色进行中始终显示进度。结束后只要规则草稿没有再改就保留结果说明：期间自动保存会增加修订号，
+  // 不能因此把失败原因藏起来，让页面看起来像没有润色过。
   const settled = canPreview && optimizationResult && (optimizationResult.status === 'running' ||
-    optimizationResult.revision === draftRevision && optimizationResult.rules === draftKey) ? optimizationResult : undefined
+    optimizationResult.rules === draftKey) ? optimizationResult : undefined
   const polishing = settled?.status === 'running'
+  // 成功后短暂显示完成状态，再由四类规则接替。
+  const polishFinished = useFinished(polishing, settled?.status === 'complete' && settled.pages.length > 0)
   const usingDrafts = !optimization && settled?.status === 'fallback'
   // 点“生成润色”时未保存的草稿会先自动保存，再按保存后的修订润色，不需要另点保存。
   const needsSave = draftRevision === 0 || draftsEdited || !canPreview || designText !== textValue(savedConfig?.analysisMarkdown).trim()
@@ -712,6 +715,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
     const pages: PiActivity[] = []
+    // 没有得到结果时，以结束那一刻的草稿为准，润色期间改过草稿也能看到原因；之后再改草稿才收起。
+    const ended = () => ({ ...sent, rules: JSON.stringify(ruleDrafts(ruleSnapshot.current)) })
     if (!attach) setOptimizationResult({ ...sent, status: 'running', pages: [] })
     try {
       const data = await runAgentTask<OptimizationResponse, PiActivity>(path + '/rule-optimization', { csrf, signal, body: attach ? undefined : body }, event => {
@@ -722,7 +727,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       if (activePolish.current === controller) activePolish.current = undefined
       if (signal.aborted || !data) return
       if ('fallback' in data) {
-        setOptimizationResult({ ...sent, status: 'fallback', pages })
+        setOptimizationResult({ ...ended(), status: 'fallback', pages })
         return
       }
       setOptimizationResult({ ...sent, status: 'complete', pages })
@@ -736,14 +741,15 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
       if (unchanged && persistLatest) {
         try {
           const saved = await persistLatest({ ...ruleSnapshot.current, ruleOptimization: data })
-          setOptimizationResult(current => current && current.status === 'complete' && current.rules === sent.rules
-            ? { ...current, revision: saved.draftRevision } : current)
+          // 服务端保存时会去掉与当前草稿或数据集不符的润色，须说明原因，不能只是悄悄消失。
+          if (!saved.config?.ruleOptimization) setOptimizationResult({ ...ended(), status: 'error', pages,
+            error: new Error('润色结果与当前的规则或数据集不一致，没有保存。请核对数据范围后重新润色。') })
         } catch {
           // The polish result stays visible; the editor reports the save failure.
         }
       }
     } catch (error) {
-      if (!signal.aborted && (!attach || pages.length)) setOptimizationResult({ ...sent, status: 'error', error, pages })
+      if (!signal.aborted && (!attach || pages.length)) setOptimizationResult({ ...ended(), status: 'error', error, pages })
     } finally {
       if (activePolish.current === controller) activePolish.current = undefined
     }
@@ -894,8 +900,8 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
           fallback={optimization ? '本次重新润色未生成结果，已保留原有润色。' : '本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。'} />}
         {/* 处理日志是润色 Agent 的运行过程，位于四类规则之前：润色进行中实时滚动；
             未产出规则（失败或保留旧结果）时保留本次记录便于排查；四类规则产出后不再显示。 */}
-        {settled && (polishing || (settled.status !== 'complete' && settled.pages.length > 0)) &&
-          <PiAgentActivity key={settled.revision} pages={settled.pages} running={polishing} task="润色"
+        {settled && (polishing || polishFinished || (settled.status !== 'complete' && settled.pages.length > 0)) &&
+          <PiAgentActivity pages={settled.pages} running={polishing} finished={polishFinished} task="润色"
             onStop={() => stopAgentTask(path + '/rule-optimization', csrf)} />}
         {optimization ? <>
           {/* 润色摘要概括本次规则的整体口径，放在四类规则之前作为总览。 */}

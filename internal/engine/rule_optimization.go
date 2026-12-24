@@ -566,14 +566,17 @@ func (card RuleCard) validFieldBindings(style bool) bool {
 	return true
 }
 
-// validAssertions accepts saved assertions only on logic cards, within the
-// card's datasets and within the per-card limit.
+// validAssertions accepts saved assertions only on logic cards and within the
+// card's datasets. 上限按数据集分别计算：独立复核逐个数据集采纳核对项，适用于多个数据集的卡片
+// 合计可以超过 MaxCardAssertions；按整张卡片计算会让复核后的润色在保存时被当作失效内容去掉。
 func (card RuleCard) validAssertions(style bool) bool {
-	if style && len(card.Assertions) > 0 || len(card.Assertions) > MaxCardAssertions {
+	if style && len(card.Assertions) > 0 {
 		return false
 	}
+	counts := map[string]int{}
 	for _, a := range card.Assertions {
-		if !a.Valid() || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
+		counts[a.DatasetID]++
+		if !a.Valid() || counts[a.DatasetID] > MaxCardAssertions || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
 			return false
 		}
 	}

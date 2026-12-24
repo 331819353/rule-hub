@@ -304,6 +304,30 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await expect(progress.getByRole('status')).toContainText('没有生成新的结果')
 })
 
+// 润色期间自动保存会增加修订号。结束时没有得到结果，仍要说明原因，不能变成像没有润色过的空白状态。
+test('润色期间保存过草稿，失败后仍显示原因', async ({ page, baseURL }) => {
+  const { fixture, base, rules } = await ruleFixture(page, baseURL!, '润色失败说明验收')
+  let release = () => {}
+  const waitingForSave = new Promise<void>(resolve => { release = resolve })
+  await page.route('**' + base + rules + '/rule-optimization', async route => {
+    await waitingForSave
+    await route.fulfill({ status: 200, contentType: 'application/x-ndjson', body: [
+      { type: 'data', data: { stage: 'planning', step: 'read', message: '已读取草稿。' } },
+      { type: 'error', status: 502, requestId: 'req-polish', error: { code: 'INVALID_PI_OUTPUT', message: '润色结果没有通过保存前的校验，请重新润色' } },
+    ].map(frame => JSON.stringify(frame) + '\n').join('') })
+  })
+  await page.goto('/records/' + fixture.tenantId + rules + '?tab=rules')
+  await page.getByRole('button', { name: '生成润色', exact: true }).click()
+  await expect(page.getByRole('region', { name: '润色进度' })).toBeVisible()
+  const saved = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith('/draft'))
+  await editRuleDraft(page, 1, '当 amount 小于 6 时，标记为 复核')
+  await saved
+  await expect(page.getByRole('status', { name: '已保存', exact: true })).toBeVisible()
+  release()
+  await expect(page.getByText('本次润色暂未生成，效果预览与发布按原草稿执行，可稍后重新润色。')).toBeVisible()
+  await expect(page.getByRole('region', { name: '润色进度' })).toContainText('规则润色已停止')
+})
+
 // Simulate incrementally flushed Pi activity for the two requests in a preview.
 test('点击后才运行效果预览，统一展示加工和综合结论日志', async ({ page, baseURL }) => {
   const { fixture, base, rules } = await ruleFixture(page, baseURL!, '效果预览进度验收')

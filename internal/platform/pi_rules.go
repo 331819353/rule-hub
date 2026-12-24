@@ -825,6 +825,12 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 		result.DraftFingerprint = draftFingerprint
 		// 记录来源草稿：之后修改草稿，这份润色仍按来源草稿校验并持续生效，直到再次润色。
 		result.SourceLogicRules, result.SourceStyleRules = drafts.Logic, drafts.Style
+		// 用保存草稿时的同一校验把关：不通过的结果一保存就会被去掉，页面看起来像没有润色过，须在这里报告失败。
+		if !currentRuleOptimization(result, drafts.Logic, drafts.Style, datasetIDs) {
+			slog.ErrorContext(ctx, "rule polish result would not survive saving", "scene", scene.Code,
+				"logic_cards", len(result.LogicCards), "style_cards", len(result.StyleCards), "metrics", len(result.Metrics))
+			return nil, 0, issue(502, "INVALID_PI_OUTPUT", "润色结果没有通过保存前的校验，请重新润色", "")
+		}
 		if !refresh {
 			cache.write(rq, result)
 		}
