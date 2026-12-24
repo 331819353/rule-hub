@@ -87,38 +87,48 @@ const stepNames: Record<string, string> = {
   verifyText: '核对比较与名次', recompute: '独立重算并比对', test: '试算',
 }
 
-/** 明细的一行：本阶段做过的一个步骤，note 为日志中的真实计数。 */
-type ProgressLine = { step: string; name: string; note: string }
+/** 明细的一组：某阶段做过的一个步骤及其逐条日志，note 为日志中的真实计数。 */
+type ProgressLine = { step: string; name: string; note: string; entries: PiActivity[] }
 
 /**
- * 由执行日志得出页面进度：已到达的最远阶段、各阶段开始时间、当前阶段的明细、在做的事与自动修正次数。
+ * 由执行日志得出页面进度：已到达的最远阶段、各阶段开始时间与明细、在做的事与自动修正次数。
  * 修正时会回头重新计算，阶段不倒退，由当前说明与明细如实反映正在做什么。
+ * 每条日志归入它到达时所处的阶段，再按步骤分组；没有步骤标识的沿用上一条的步骤，因此所有日志都能在节点中查到。
  */
 export function activityProgress(pages: PiActivity[], task: PiTask) {
   const plan = phases[task]
   const starts: (number | undefined)[] = plan.map(() => undefined)
-  const seen: string[] = []
+  const groups: Map<string, PiActivity[]>[] = plan.map(() => new Map())
+  // 把日志放进当前阶段的当前步骤；当前步骤须排在最后，再次进入时移到末尾。
+  const file = (page: PiActivity) => {
+    const group = groups[reached], entries = group.get(step) ?? []
+    group.delete(step)
+    group.set(step, [...entries, page])
+  }
   let reached = 0, step = '', detail = '', written = 0, revisions = 0
   for (const page of pages) {
-    if (!page.step) continue
     // 只读平台给出的业务说明。复核子任务的通用日志不会覆盖具体的复核轮次。
-    if (page.step === 'review' && (step === 'reviewCalc' || step === 'reviewWording')) continue
+    if (!page.step || page.step === 'review' && (step === 'reviewCalc' || step === 'reviewWording')) {
+      file(page)
+      continue
+    }
     step = page.step
-    if (!seen.includes(step)) seen.push(step)
     detail = ['reviewCalc', 'reviewWording', 'verifyText'].includes(step) ? page.message?.replace(/。$/, '') ?? '' : ''
     if (step === 'revise') revisions++
     if (step === 'write') written = Number(/已写 (\d+) 字/.exec(page.message ?? '')?.[1] ?? written)
     const index = plan.findIndex(phase => phase.steps.includes(step))
     reached = Math.max(reached, index)
+    file(page)
     const at = Date.parse(page.startedAt ?? page.timestamp ?? '')
     if (index >= 0 && !Number.isNaN(at)) starts[index] = Math.min(starts[index] ?? at, at)
   }
   const text = (pages.at(-1)?.stage === 'retrying' ? '本次请求未完成，正在自动重试' : detail || stepText[step] || '已收到请求，正在准备') + (step === 'write' && written ? `，已写约 ${written.toLocaleString('zh-CN')} 字` : '')
-  // 当前步骤排在最后，还没有步骤时显示正在准备；修正时回到较早阶段的步骤（如重新计算）也列出来。
-  const lines: ProgressLine[] = [...seen.filter(item => item !== step && plan[reached].steps.includes(item)), step].map(item => ({
-    step: item, name: item ? stepNames[item] ?? '处理中' : '准备任务',
-    note: item === 'write' && written ? `${written.toLocaleString('zh-CN')} 字` : item === 'revise' ? `${revisions} 次` : '',
-  }))
+  // 还没有收到日志时，当前阶段显示正在准备。
+  if (!pages.length) groups[reached].set(step, [])
+  const lines: ProgressLine[][] = groups.map(group => [...group].map(([item, entries]) => ({
+    step: item, name: item ? stepNames[item] ?? '处理中' : '准备任务', entries,
+    note: item === 'write' && written ? `${written.toLocaleString('zh-CN')} 字` : item === 'revise' ? `${entries.filter(entry => entry.step === 'revise').length} 次` : '',
+  })))
   return { plan, reached, text, revisions, written, starts, lines, step }
 }
 
@@ -182,9 +192,10 @@ const headings: Record<PiTask, { icon: LucideIcon; running: string; done: string
 }
 
 /**
- * 智能体任务的进度卡：上方是标题与步骤数，中间是带耗时的阶段步骤条，下方是当前阶段的明细。
- * 阶段、计数与耗时全部来自执行日志。详细日志可展开查看，不包含工具入参或查询结果；
- * 日志默认跟随最新一行，向上滚动时暂停，回到底部后恢复。
+ * 智能体任务的进度卡：上方是标题与步骤数，中间是带耗时的阶段步骤条，下方是所选阶段的明细。
+ * 阶段、计数与耗时全部来自执行日志。明细按步骤列出逐条日志与时间，默认跟随当前阶段；
+ * 点击已到达的节点可回看该阶段，再点当前节点或「回到当前阶段」恢复跟随。
+ * 当前阶段的明细默认滚动到最新一行，向上滚动时暂停，回到底部后恢复。
  */
 export function PiAgentActivity({ pages, running, task, finished = false, onStop }: {
   pages: PiActivity[]; running: boolean; task: PiTask
@@ -193,18 +204,32 @@ export function PiAgentActivity({ pages, running, task, finished = false, onStop
   /** 在服务端独立执行、可离开后接回的任务才提供；停止后保留原有结果。 */
   onStop?: () => Promise<unknown>
 }) {
-  const list = useRef<HTMLOListElement>(null)
+  const list = useRef<HTMLUListElement>(null)
   const following = useRef(true)
-  const [detailed, setDetailed] = useState(false)
+  // 用户选中回看的阶段；未选时跟随当前阶段。重新开始任务时清除，避免停在上一次的选择。
+  const [selected, setSelected] = useState<number>()
+  const [wasRunning, setWasRunning] = useState(running)
+  if (wasRunning !== running) {
+    setWasRunning(running)
+    if (running) setSelected(undefined)
+  }
   const [stopping, setStopping] = useState(false)
   const [mounted] = useState(() => Date.now())
   const now = useNow(running)
   const latest = pages.at(-1)
+  const { plan, reached, text, revisions, written, starts, lines, step } = activityProgress(pages, task)
+  const shown = selected !== undefined && selected < reached && lines[selected].length ? selected : reached
+  const reviewing = shown !== reached
+  /** 切换查看的阶段；选中当前阶段等于恢复跟随。 */
+  const show = (index: number) => {
+    following.current = true
+    setSelected(index === reached ? undefined : index)
+  }
   useLayoutEffect(() => {
     const element = list.current
-    if (element && following.current) element.scrollTop = element.scrollHeight
-  }, [pages.length, latest?.message, detailed])
-  const { plan, reached, text, revisions, written, starts, lines, step } = activityProgress(pages, task)
+    // 回看已完成的阶段时从头读起，只有当前阶段跟随最新日志。
+    if (element && !reviewing && following.current) element.scrollTop = element.scrollHeight
+  }, [pages.length, latest?.message, shown, reviewing])
   // 模型思考期间可能较长时间没有新日志，此时如实显示距上次进展的时长。
   const [progressed, setProgressed] = useState(() => Date.now())
   useEffect(() => { setProgressed(Date.now()) }, [text])
@@ -229,13 +254,17 @@ export function PiAgentActivity({ pages, running, task, finished = false, onStop
     <ol className="agent-phases">{plan.map((phase, index) => {
       const phaseState = finished || index < reached ? 'done' : index === reached ? state : 'todo'
       const ms = phaseState === 'done' ? phaseMillis(starts, index, finished ? end : undefined) : undefined
-      return <li key={phase.label} data-state={phaseState} aria-current={phaseState === 'active' ? 'step' : undefined}>
+      // 没有日志的阶段（尚未开始或被跳过）没有明细可看，不能点击。
+      const viewable = !finished && lines[index].length > 0
+      return <li key={phase.label} data-state={phaseState} data-shown={viewable && shown === index || undefined} aria-current={phaseState === 'active' ? 'step' : undefined}>
         {/* 连线画在前一个节点之后，前一阶段完成时填充并有光点流向下一阶段。 */}
         {index < plan.length - 1 && <i className="agent-link" aria-hidden="true" />}
-        <span className="agent-node" aria-hidden="true">{phaseState === 'done' && <Check size={13} strokeWidth={3} />}</span>
-        <span className="agent-phase-name">{phase.label}</span>
-        {phaseState === 'done' && <span className="sr-only">（已完成）</span>}
-        <span className="agent-phase-time">{ms !== undefined && spent(ms)}</span>
+        <button type="button" className="agent-phase" disabled={!viewable} aria-pressed={viewable ? shown === index : undefined} onClick={() => show(index)}>
+          <span className="agent-node" aria-hidden="true">{phaseState === 'done' && <Check size={13} strokeWidth={3} />}</span>
+          <span className="agent-phase-name">{phase.label}</span>
+          {phaseState === 'done' && <span className="sr-only">（已完成）</span>}
+          <span className="agent-phase-time">{ms !== undefined && spent(ms)}</span>
+        </button>
       </li>
     })}</ol>
     <div className="agent-detail">
@@ -244,18 +273,30 @@ export function PiAgentActivity({ pages, running, task, finished = false, onStop
         <p role="status">{finished ? '全部步骤已完成。' : running ? text + '。' : `停在「${plan[reached].label}」，没有生成新的结果。`}</p>
         {running && <span className="agent-elapsed" aria-hidden="true">{spent(now - phaseStart)}</span>}
       </div>
-      {/* 阶段变化时重建列表，让新阶段的明细重新逐行浮现。 */}
-      <ul key={finished ? 'done' : reached} className="agent-lines">{finished
+      {reviewing && !finished && <div className="agent-review">
+        <span>正在查看「{plan[shown].label}」的明细</span>
+        <button type="button" className="text-button" onClick={() => show(reached)}>回到当前阶段</button>
+      </div>}
+      {/* 阶段变化时重建列表，让新阶段的明细重新逐行浮现。明细较长时在限定高度内滚动，须能用键盘聚焦。 */}
+      <ul key={finished ? 'done' : shown} ref={list} className="agent-lines" tabIndex={finished ? undefined : 0} aria-label={finished ? undefined : `${plan[shown].label}明细`}
+        onScroll={event => {
+          const element = event.currentTarget
+          following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24
+        }}>{finished
         // 各阶段耗时已在步骤条中，这里只汇总整次任务。
         ? [['总用时', spent(end - first)], ['完成阶段', `${plan.length} 个`], ...written ? [['撰写字数', `约 ${written.toLocaleString('zh-CN')} 字`]] : [],
           ['自动修正', revisions ? `${revisions} 次` : '无需修正']].map(([name, value]) =>
           <li key={name} data-state="done"><Check size={14} aria-hidden /><span><span className="muted">{name}</span> {value}</span></li>)
-        : lines.map(line => {
-          const current = line.step === step
+        : lines[shown].map(line => {
+          const current = !reviewing && line.step === step
           return <li key={line.step} data-state={!current ? 'done' : state}>
             {!current ? <Check size={14} aria-hidden /> : !running ? <PauseCircle size={14} aria-hidden />
               : line.step === 'revise' ? <RotateCcw size={14} aria-hidden /> : <ProgressSpinner />}
             <span>{line.name}</span><small>{line.note}</small>
+            {line.entries.length > 0 && <ol className="agent-log">{line.entries.map((entry, index) => <li key={index} data-stage={entry.stage}>
+              {entry.timestamp && <time dateTime={entry.timestamp}>{logTime.format(new Date(entry.timestamp))}</time>}
+              <span>{entry.message || entry.stage}</span>
+            </li>)}</ol>}
           </li>
         })}</ul>
     </div>
@@ -268,18 +309,5 @@ export function PiAgentActivity({ pages, running, task, finished = false, onStop
         void onStop().catch(() => undefined).finally(() => setStopping(false))
       }}>{!stopping && <Square size={14} aria-hidden />}停止</Button>}
     </footer>}
-    {!finished && pages.length > 0 && <details className="rule-flow-disclosure" onToggle={event => setDetailed(event.currentTarget.open)}>
-      <summary>查看详细日志<span className="disclosure-count">{pages.length}</span></summary>
-      {detailed && <ol ref={list} className="rule-polish-log"
-        onScroll={event => {
-          const element = event.currentTarget
-          following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24
-        }}>
-        {pages.map((entry, index) => <li key={index} data-stage={entry.stage}>
-          {entry.timestamp && <time dateTime={entry.timestamp}>{logTime.format(new Date(entry.timestamp))}</time>}
-          <span>{entry.message || entry.stage}</span>
-        </li>)}
-      </ol>}
-    </details>}
   </section>
 }

@@ -163,7 +163,12 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .agent-elapsed { color: var(--muted); font-size: var(--font-small); }
 .agent-phases, .agent-detail { border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }
 .agent-phases { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; margin: 0; padding: var(--gap) var(--space-2) var(--space-3); list-style: none; }
-.agent-phases > li { position: relative; display: grid; align-content: start; justify-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--font-small); text-align: center; }
+.agent-phases > li { position: relative; display: grid; }
+/* 整个节点（圆点、名称、耗时）是一个按钮，点击查看该阶段的明细；没有明细的阶段停用但不变淡。 */
+.agent-phase { display: grid; align-content: start; justify-items: center; gap: var(--space-1); min-width: 0; padding: 0 0 var(--space-1); border: 0; border-radius: var(--radius-control); color: var(--muted); background: none; font-size: var(--font-small); text-align: center; }
+.agent-phase:disabled { opacity: 1; }
+.agent-phase:enabled:hover .agent-phase-name { color: var(--accent-hover); }
+.agent-phases > li[data-shown] .agent-phase-name { text-decoration: underline; text-decoration-color: var(--state); text-decoration-thickness: 2px; text-underline-offset: 5px; }
 .agent-node { position: relative; display: grid; place-items: center; box-sizing: border-box; inline-size: 18px; block-size: 18px; margin-block-end: var(--space-1); border: 1.5px solid var(--stroke); border-radius: var(--radius-tag); color: var(--on-strong); background: var(--surface); }
 .agent-phases > li[data-state="done"] .agent-node { border-color: var(--mint); background: var(--mint); box-shadow: 0 0 0 4px var(--success-bg); }
 .agent-phases > li[data-state="active"] .agent-node { border-color: var(--accent); background: var(--accent-line); }
@@ -186,42 +191,32 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .agent-status { display: flex; align-items: baseline; justify-content: space-between; gap: var(--gap); }
 .agent-status > p { min-width: 0; margin: 0; color: var(--heading); font-weight: var(--weight-medium); }
 .agent-status > .agent-elapsed { flex: none; }
-.agent-lines { display: grid; margin: 0; padding: 0; list-style: none; }
+.agent-review { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--gap); color: var(--muted); font-size: var(--font-small); }
+.agent-review > .text-button { min-height: 0; padding-inline: 0; font-size: inherit; }
+.agent-review > .text-button:hover { background: none; }
+/* 明细在限定高度内滚动，避免日志增多时把下方内容推走。 */
+.agent-lines { display: grid; align-content: start; max-block-size: 20rem; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
 .agent-lines > li { position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); padding-block: 5px; color: var(--text); }
 .agent-lines > li > svg { justify-self: center; color: var(--accent); }
 .agent-lines > li[data-state="done"] > svg { color: var(--success-text); }
 .agent-lines > li[data-state="stopped"] > svg { color: var(--warning-text); }
-.agent-lines > li:not(:last-child)::after { position: absolute; inset-block: calc(50% + 10px) calc(-50% + 10px); inset-inline-start: 7.5px; inline-size: 1px; background: var(--stroke); content: ""; }
+.agent-lines > li:not(:last-child)::after { position: absolute; inset-block: 28px -4px; inset-inline-start: 7.5px; inline-size: 1px; background: var(--stroke); content: ""; }
 .agent-lines small { color: var(--muted); font-size: var(--font-small); }
 .agent-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2) var(--gap); }
 .agent-foot > p { min-width: 0; margin: 0; font-size: var(--font-small); }
 .agent-foot > .button { flex: none; }
-.agent-progress > .rule-flow-disclosure { margin: 0; }
 .rule-flow-optimized .agent-progress { margin-block-end: var(--gap); }
 /* 窄栏放不下五个阶段名称时，只显示当前阶段的名称，其余由节点表示，读屏仍可读到全部名称。 */
 @container (max-width: 22rem) {
-  .agent-phases > li:not([aria-current], [data-state="stopped"]) .agent-phase-name { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .agent-phases > li:not([aria-current], [data-state="stopped"], [data-shown]) .agent-phase-name { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
   .agent-phase-time { display: none; }
 }
-.agent-progress .rule-polish-log { background: var(--surface); margin-block-start: var(--space-2); }
-/* The work log scrolls within a bounded height; each entry keeps its time in a fixed column. */
-.rule-polish-log {
-  display: grid;
-  gap: var(--space-2);
-  max-block-size: 16rem;
-  overflow-y: auto;
-  margin: 0;
-  padding: var(--space-2) var(--space-3);
-  list-style: none;
-  border-radius: var(--radius-control);
-  background: var(--surface-subtle);
-  font-variant-numeric: tabular-nums;
-}
-.rule-polish-log > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: var(--space-2); }
-.rule-polish-log time { color: var(--muted); font-size: var(--font-small); }
-.rule-polish-log > li > span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-.rule-polish-log > li[data-stage="failed"] > span { color: var(--danger-text, var(--text)); }
-.rule-polish-log > li[data-stage="repairing"] > span, .rule-polish-log > li[data-stage="retrying"] > span { color: var(--warning-text, var(--text)); }
+/* 步骤下的逐条日志：时间占固定列，说明可折行。 */
+.agent-log { display: grid; grid-column: 2 / -1; gap: var(--space-1); min-width: 0; margin: 0; padding: 0; color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; list-style: none; }
+.agent-log > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: var(--space-2); }
+.agent-log > li > span { grid-column: 2; min-width: 0; color: var(--text); overflow-wrap: anywhere; white-space: pre-wrap; }
+.agent-log > li[data-stage="failed"] > span { color: var(--danger-text, var(--text)); }
+.agent-log > li:is([data-stage="repairing"], [data-stage="retrying"]) > span { color: var(--warning-text, var(--text)); }
 .rule-flow-results[data-has-results="true"] > .rule-flow-optimized.card { background: var(--info-bg); }
 @container (min-width: 42rem) {
   .rule-flow-results[data-has-results="false"][data-preview-collapsed="false"] { grid-template-columns: repeat(2, minmax(0,1fr)); }
