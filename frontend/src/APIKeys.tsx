@@ -1,18 +1,18 @@
 import { Activity, AlarmClock, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plus, RefreshCw, RotateCcw } from 'lucide-react'
 import { useId, useMemo, useRef, useState } from 'react'
-import { admin, collect, formatTime, withBase, type Collection, type Resource } from './api'
+import { admin, collect, formatTime, withBase, type Collection } from './api'
 import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
 
 import { outputTypeNames } from './outputTypes'
+import { loadAllSubjects, splitSubject, subjectKinds, subjectName, subjectText, type Subject } from './subjects'
 import { ManagementMetrics } from './ManagementMetrics'
 import { ComparisonChart } from './Visualization'
 
-type Output = 'conclusions'
 /** 可供授权的发行版，从新到旧。 */
 type TopicRelease = { version: number; topicVersion: number; current: boolean; publishedAt: string; outputTypes: string[] }
-type Topic = Resource & { apiOutputs?: Partial<Record<Output, { code: string; fromVersion: number }>>; releases?: TopicRelease[] }
-/** 一个主题的授权选择。versions 为 undefined 表示旧授权跟随当前发行版，保存时保持不变。 */
-type Grant = { code: string; scope: string; name: string; versions?: number[] }
+type Item = Subject<TopicRelease>
+/** 一个对象的授权选择，key 为对象标识，主题即编码，单元与数据集带前缀。versions 为 undefined 表示旧授权跟随当前发行版，保存时保持不变。 */
+type Grant = { key: string; scope: string; name: string; versions?: number[] }
 
 function formatServiceOutputs(services: Record<string, object>) {
   const labels = Object.keys(services).map(value => value === 'conclusions' ? '结论'
@@ -66,49 +66,58 @@ type KeyCall = {
   calledAt: string
 }
 
-/** 凭据在一个主题上授权的发行版；旧授权没有版本列表。 */
+/** 凭据在一个对象上授权的发行版；旧授权没有版本列表。 */
 function grantedVersions(key: APIKey, code: string) {
   return key.bindings?.[code]?.services.conclusions?.versions
 }
 
-/** 提交给接口的主题授权。旧授权未改动时不带版本，由服务端保留。 */
+/** 提交给接口的授权，类别与编码分开传递。旧授权未改动时不带版本，由服务端保留。 */
 function grantBody(grants: Grant[]) {
-  return grants.map(grant => ({ code: grant.code, scope: grant.scope, outputTypes: ['conclusions'], ...(grant.versions ? { versions: grant.versions } : {}) }))
+  return grants.map(grant => ({ ...splitSubject(grant.key), scope: grant.scope, outputTypes: ['conclusions'], ...(grant.versions ? { versions: grant.versions } : {}) }))
 }
 
 /**
- * 按主题分组勾选发行版，可为同一主题授权多个。同一凭据中主题编码须唯一，因此不同空间的同名编码只能选一个。
+ * 按类型与对象分组勾选发行版，可为同一对象授权多个。同一凭据中同类对象的编码须唯一，因此不同空间的同名编码只能选一个。
  * 原授权中已不可选的发行版仍然列出，避免保存时被悄悄移除。
  */
-function ReleasePicker({ topics, grants, disabled, onChange }: { topics: Topic[]; grants: Grant[]; disabled: boolean; onChange: (grants: Grant[]) => void }) {
-  const listed = [...topics, ...grants.filter(grant => !topics.some(topic => topic.code === grant.code && topic.scope === grant.scope)).map(grant => ({ ...grant, releases: [] } as unknown as Topic))]
+function ReleasePicker({ subjects, grants, disabled, onChange }: { subjects: Item[]; grants: Grant[]; disabled: boolean; onChange: (grants: Grant[]) => void }) {
+  const listed: Array<Pick<Item, 'kind' | 'key' | 'code' | 'name' | 'scope' | 'releases'>> = [...subjects,
+    ...grants.filter(grant => !subjects.some(item => item.key === grant.key && item.scope === grant.scope)).map(grant => ({ ...grant, ...splitSubject(grant.key), releases: [] }))]
   return <fieldset className="management-options"><legend>授权发行版</legend><div className="release-groups">
-    {listed.map(topic => {
-      const scope = topic.scope ?? ''
-      const grant = grants.find(item => item.code === topic.code && item.scope === scope)
-      const taken = !grant && grants.some(item => item.code === topic.code)
-      const releases = topic.releases ?? []
+    {subjectKinds.map(({ id, name }) => ({ id, name, items: listed.filter(item => item.kind === id) })).filter(group => group.items.length > 0).map(group =>
+      <section className="release-kind" key={group.id} aria-label={group.name}><h3>{group.name}</h3>{group.items.map(topic => {
+      const scope = topic.scope
+      const grant = grants.find(item => item.key === topic.key && item.scope === scope)
+      const taken = !grant && grants.some(item => item.key === topic.key)
+      const releases = topic.releases
       const missing = (grant?.versions ?? []).filter(version => !releases.some(release => release.version === version))
       const toggle = (version: number, checked: boolean) => {
         const versions = [...(grant?.versions ?? []).filter(item => item !== version), ...(checked ? [version] : [])].sort((a, b) => a - b)
         const others = grants.filter(item => item !== grant)
-        onChange(versions.length ? [...others, { code: topic.code, scope, name: topic.name || topic.code, versions }] : others)
+        onChange(versions.length ? [...others, { key: topic.key, scope, name: topic.name, versions }] : others)
       }
-      return <div role="group" aria-label={topic.name || topic.code} key={scope + '/' + topic.code}>
-        <p><strong>{topic.name || topic.code}</strong>{topic.name && topic.name !== topic.code && <> <code>{topic.code}</code></>}</p>
+      return <div role="group" aria-label={topic.name} key={scope + '/' + topic.code}>
+        <p><strong>{topic.name}</strong>{topic.name !== topic.code && <> <code>{topic.code}</code></>}</p>
         <div className="choice-grid">
           {grant && !grant.versions && <label className="check"><input type="checkbox" checked disabled={disabled} onChange={() => onChange(grants.filter(item => item !== grant))} />
             <span>随当前发行版<small className="subline">原有授权，勾选具体发行版后改为固定版本</small></span></label>}
           {releases.map(release => <label className="check" key={release.version}>
             <input type="checkbox" checked={!!grant?.versions?.includes(release.version)} disabled={disabled || taken} onChange={event => toggle(release.version, event.target.checked)} />
             <span>R{release.version}{release.current && <> <Badge tone="success">生效中</Badge></>}
-              <small className="subline">主题 v{release.topicVersion} · {outputTypeNames(release.outputTypes)}</small><small className="subline">{formatTime(release.publishedAt)}</small></span></label>)}
+              <small className="subline">{group.name} v{release.topicVersion} · {outputTypeNames(release.outputTypes)}</small><small className="subline">{formatTime(release.publishedAt)}</small></span></label>)}
           {missing.map(version => <label className="check" key={version}><input type="checkbox" checked disabled={disabled} onChange={() => toggle(version, false)} />
             <span>R{version}<small className="subline">当前不可用</small></span></label>)}
         </div>
       </div>
-    })}
+    })}</section>)}
   </div></fieldset>
+}
+
+/** 调用记录中的对象：编码在上，类别与版本在下。 */
+function SubjectCell({ subject, version }: { subject?: string; version?: number }) {
+  if (!subject) return <>—</>
+  const { kind, code } = splitSubject(subject)
+  return <><code>{code}</code><small className="subline">{subjectName(kind)}{version ? ` v${version}` : ''}</small></>
 }
 
 function callStatusTone(status: number) {
@@ -130,12 +139,12 @@ type KeyMetric = {
   rateLimited: number
 }
 
-/** 仅按同一工作空间与主题合计接口的互斥计数。成功率及 P95 保留逐调用方原值。 */
+/** 仅按同一工作空间与对象合计接口的互斥计数。成功率及 P95 保留逐调用方原值。 */
 function CallOverview({ items }: { items: KeyMetric[] }) {
   const topics = new Map<string, { id: string; label: string; note: string; calls: number; timeouts: number; rateLimited: number }>()
   for (const row of items) {
     const id = JSON.stringify([row.scope, row.topicCode])
-    const topic = topics.get(id) ?? { id, label: row.topicCode || '未指定主题', note: row.scope, calls: 0, timeouts: 0, rateLimited: 0 }
+    const topic = topics.get(id) ?? { id, label: row.topicCode ? subjectText(row.topicCode) : '未指定对象', note: row.scope, calls: 0, timeouts: 0, rateLimited: 0 }
     topic.calls += row.calls
     topic.timeouts += row.timeouts
     topic.rateLimited += row.rateLimited
@@ -150,7 +159,7 @@ function CallOverview({ items }: { items: KeyMetric[] }) {
       {label: '限流', value: total('rateLimited'), icon: Gauge, tint: 'violet'},
     ]}/>
     <div className="call-insights">
-    <ComparisonChart title="按主题比较" unit="次" series={[
+    <ComparisonChart title="按对象比较" unit="次" series={[
       {label: '调用量', color: 'blue', rows: rows.map(row => ({...row, value: row.calls}))},
       {label: '超时', color: 'orange', rows: rows.map(row => ({...row, value: row.timeouts}))},
       {label: '限流', color: 'violet', rows: rows.map(row => ({...row, value: row.rateLimited}))},
@@ -158,13 +167,13 @@ function CallOverview({ items }: { items: KeyMetric[] }) {
     <div className="call-breakdown">
     <h3>调用方明细</h3>
     <TableScroll label="近 24 小时调用统计"><table>
-      <thead><tr><th scope="col">调用方</th><th scope="col">主题</th><th scope="col" className="numeric">调用量</th>
+      <thead><tr><th scope="col">调用方</th><th scope="col">对象</th><th scope="col" className="numeric">调用量</th>
         <th scope="col" className="numeric">成功率</th><th scope="col" className="numeric">P95 耗时</th>
         <th scope="col" className="numeric">超时</th><th scope="col" className="numeric">限流</th></tr></thead>
       <tbody>{items.map(metric => <tr key={JSON.stringify([metric.scope, metric.callerId, metric.keyId, metric.topicCode])}>
         <th scope="row" className="management-description"><code>{metric.keyId || metric.callerId}</code>
           <small className="subline">{metric.keyId ? 'API Key' : '服务账号'}</small></th>
-        <td className="management-description"><code>{metric.topicCode || '未指定主题'}</code>
+        <td className="management-description"><SubjectCell subject={metric.topicCode} />
           {metric.scope && <small className="subline">{metric.scope}</small>}</td>
         <td className="numeric">{metric.calls}</td><td className="numeric">{metric.successPercent}%</td>
         <td className="numeric">{metric.p95Ms} ms</td><td className="numeric">{metric.timeouts}</td>
@@ -232,7 +241,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
     {metrics.data && !metrics.data.items.length && <Empty>近 24 小时没有调用。</Empty>}</section>
     <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applySearch() }}>
       <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、接口或错误码" value={input} onChange={event => setInput(event.target.value)} />
-      <TextInput label="主题编码" placeholder="按主题编码过滤" value={topicInput} onChange={event => setTopicInput(event.target.value)} />
+      <TextInput label="对象编码" placeholder="按数据集、单元或主题编码过滤" value={topicInput} onChange={event => setTopicInput(event.target.value)} />
       <Select label="状态码" value={statusGroup} onChange={event => {
         const val = event.target.value
         setStatusGroup(val)
@@ -253,13 +262,12 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
     {result.loading && <Loading shape="table" />}
     {!!items.length && <TableScroll label="接口调用记录"><table>
       <thead><tr>
-        <th scope="col">时间</th><th scope="col">主题编码</th><th scope="col">接口</th>
+        <th scope="col">时间</th><th scope="col">对象</th><th scope="col">接口</th>
         {showKey && <th scope="col">Key ID</th>}
         <th scope="col" className="numeric">状态码</th><th scope="col" className="numeric">耗时</th><th scope="col">请求 ID</th><th scope="col">详情</th>
       </tr></thead>
       <tbody>{items.map(call => <tr key={call.requestId}>
-        <td className="management-date">{formatTime(call.calledAt)}</td><td className="management-description"><code>{call.topicCode || '—'}</code>
-          {call.topicVersion && <small className="subline">主题 v{call.topicVersion}</small>}</td>
+        <td className="management-date">{formatTime(call.calledAt)}</td><td className="management-description"><SubjectCell subject={call.topicCode} version={call.topicVersion} /></td>
         <td className="management-description"><code>{call.method} {call.operation}</code>
           {call.serviceVersion && <small className="subline">接口 v{call.serviceVersion}</small>}</td>
         {showKey && <td className="management-description"><code className="request-id">{call.keyId}</code></td>}
@@ -286,7 +294,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
             }}>{copiedId === detailCall.requestId ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}{copiedId === detailCall.requestId ? '已复制' : '复制'}</Button></span>],
           ['调用时间', formatTime(detailCall.calledAt)],
           ['API Key ID', <code>{detailCall.keyId || '—'}</code>],
-          ['分析主题', <code>{detailCall.topicCode || '—'}{detailCall.topicVersion ? ` (v${detailCall.topicVersion})` : ''}</code>],
+          ['调用对象', <code>{detailCall.topicCode ? subjectText(detailCall.topicCode) : '—'}{detailCall.topicVersion ? ` (v${detailCall.topicVersion})` : ''}</code>],
           ['请求接口', <code>{detailCall.method} {detailCall.operation}</code>],
           ['HTTP 状态码', <Badge tone={callStatusTone(detailCall.status)}>{detailCall.status}</Badge>],
           ['错误码', detailCall.errorCode ? <code>{detailCall.errorCode}</code> : '无（调用正常）'],
@@ -306,7 +314,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
 
 export function APIKeys({ csrf }: { csrf: string }) {
   const result = useLoad(signal => collect<APIKey>('/api-keys', signal), '/api-keys')
-  const catalog = useLoad(signal => collect<Topic>('/catalog/topics', signal), '/catalog/topics')
+  const catalog = useLoad(signal => loadAllSubjects<TopicRelease>('', signal), '/catalog/subjects')
   const metrics = useLoad(signal => admin<{ items: KeyMetric[] }>('/api-keys/metrics', { signal }).catch(() => ({ items: [] as KeyMetric[] })), '/api-keys/metrics')
   const [filterText, setFilterText] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('all')
@@ -330,10 +338,10 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const editDialogTitle = useId()
   const callsDialogTitle = useId()
 
-  const available = catalog.data?.filter(topic => !!topic.scope && topic.apiCallable === true && !!topic.releases?.length) ?? []
-  const topicByCode = useMemo(() => {
-    const map = new Map<string, Topic>()
-    for (const topic of catalog.data ?? []) map.set(topic.code, topic)
+  const available = catalog.data?.filter(item => !!item.scope && item.apiCallable && item.releases.length > 0) ?? []
+  const subjectByKey = useMemo(() => {
+    const map = new Map<string, Item>()
+    for (const item of catalog.data ?? []) map.set(item.key, item)
     return map
   }, [catalog.data])
 
@@ -366,15 +374,15 @@ export function APIKeys({ csrf }: { csrf: string }) {
         if (statusFilter === 'active' && key.revokedAt) return false
         if (statusFilter === 'revoked' && !key.revokedAt) return false
         if (!q) return true
-        const topicTexts = Object.keys(key.topics).map(code => `${code} ${topicByCode.get(code)?.name ?? ''}`).join(' ')
+        const topicTexts = Object.keys(key.topics).map(code => `${subjectText(code)} ${subjectByKey.get(code)?.name ?? ''}`).join(' ')
         return [key.name, key.username, key.keyId, topicTexts].some(v => v?.toLowerCase().includes(q))
       })
-  }, [result.data, statusFilter, filterText, topicByCode])
+  }, [result.data, statusFilter, filterText, subjectByKey])
 
   function openEditDialog(key: APIKey) {
     setEditingKey(key)
     setEditName(key.name)
-    setEditSelected(Object.entries(key.topics).map(([code, scope]) => ({ code, scope, name: topicByCode.get(code)?.name || code, versions: grantedVersions(key, code) })))
+    setEditSelected(Object.entries(key.topics).map(([subject, scope]) => ({ key: subject, scope, name: subjectByKey.get(subject)?.name || splitSubject(subject).code, versions: grantedVersions(key, subject) })))
     setError(undefined)
     editDialog.current?.showModal()
   }
@@ -439,7 +447,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
         <ErrorNotice error={copyError} />
       </Card>}
       <Card icon={KeyRound} title={`凭据列表（可用 ${counts.active} / 共 ${counts.all}）`} actions={<>
-        <SearchInput label="搜索凭据" placeholder="按名称、换票账号或主题搜索" value={filterText}
+        <SearchInput label="搜索凭据" placeholder="按名称、账号或对外对象搜索" value={filterText}
           onChange={event => setFilterText(event.target.value)} />
         <Select label="状态筛选" value={statusFilter} onChange={event => setStatusFilter(event.target.value as 'all' | 'active' | 'revoked')}>
           <option value="all">全部状态（{counts.all}）</option>
@@ -461,17 +469,18 @@ export function APIKeys({ csrf }: { csrf: string }) {
             return <tr key={key.keyId}>
               <th scope="row" className="management-description">{key.name}</th>
               <td data-label="换票账号" className="management-description"><code>{key.username || (key.prefix ? key.prefix + '…' : '—')}</code></td>
-              <td data-label="授权发行版" className="management-description row-description">{Object.keys(key.topics).map(code => {
-                const topicMeta = topicByCode.get(code)
-                const binding = key.bindings?.[code]
-                const versions = grantedVersions(key, code)
-                const live = topicMeta?.releases?.find(release => release.current)?.version
-                return <div key={code}>
+              <td data-label="授权发行版" className="management-description row-description">{Object.keys(key.topics).map(subject => {
+                const { kind, code } = splitSubject(subject)
+                const topicMeta = subjectByKey.get(subject)
+                const binding = key.bindings?.[subject]
+                const versions = grantedVersions(key, subject)
+                const live = topicMeta?.releases.find(release => release.current)?.version
+                return <div key={subject}>
                   <strong>{topicMeta?.name || code}</strong>
                   {topicMeta?.name && topicMeta.name !== code && <> {' '}<code>{code}</code></>}
                   <div className="release-badges">{versions ? versions.map(version => <Badge key={version} tone={version === live ? 'success' : 'neutral'}>R{version}</Badge>) : <Badge>随当前发行版</Badge>}
                     {!key.revokedAt && versions && live && !versions.includes(live) && <Badge tone="warning">生效中的 R{live} 未授权</Badge>}</div>
-                  <small className="subline">{binding ? formatServiceOutputs(binding.services) + '接口 · 自动放行关联数据集' : '结论接口 · 自动放行关联数据集'}</small>
+                  <small className="subline">{subjectName(kind)} · {kind === 'dataset' ? '只返回公开字段' : (binding ? formatServiceOutputs(binding.services) : '结论') + '接口 · 自动放行关联数据集'}</small>
                 </div>
               })}</td>
               <td data-label="近 24h 调用" className="numeric">
@@ -561,9 +570,9 @@ export function APIKeys({ csrf }: { csrf: string }) {
             <TextInput label="换票账号" value={username} placeholder="留空自动生成" maxLength={64} pattern="[A-Za-z0-9._\-]{3,64}"
               hint="3–64 位字母、数字、点、下划线或连字符。" readOnly={busy} onChange={event => setUsername(event.target.value)} />
           </div>
-          {catalog.loading && <Loading label="正在读取主题" />}
+          {catalog.loading && <Loading label="正在读取发行版" />}
           <ErrorNotice error={error ?? catalog.error} retry={catalog.error ? catalog.reload : undefined} />
-          {available.length ? <ReleasePicker topics={available} grants={selected} disabled={busy} onChange={setSelected} />
+          {available.length ? <ReleasePicker subjects={available} grants={selected} disabled={busy} onChange={setSelected} />
             : catalog.data && <Empty>还没有对外生效的发行版，请先在「发行管理」新建。</Empty>}
         </div>
         <div className="dialog-actions">
@@ -606,7 +615,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
               onChange={event => setEditName(event.target.value)} />
             <TextInput label="换票账号（只读）" className="monospace" value={editingKey?.username || editingKey?.keyId || ''} readOnly />
           </div>
-          <ReleasePicker topics={available} grants={editSelected} disabled={busy} onChange={setEditSelected} />
+          <ReleasePicker subjects={available} grants={editSelected} disabled={busy} onChange={setEditSelected} />
         </div>
         <div className="dialog-actions">
           <Button disabled={busy} onClick={() => editDialog.current?.close()}>取消</Button>

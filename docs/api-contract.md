@@ -24,6 +24,8 @@
 | POST | `/api/v1/topics/{topicCode}/charts` | 返回由加工后数据生成的图形卡片（JSON） |
 | GET | `/api/v1/topics/{topicCode}/jobs/{jobId}` | 查询异步任务状态 |
 | GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
+| — | `/api/v1/units/{unitCode}/…` | 单独对外的分析单元，路径与主题相同（结论、数据、图形卡片、参数、任务、执行结果），见「单元与数据集接口」 |
+| — | `/api/v1/datasets/{datasetCode}/…` | 单独对外的数据集，只有 `data`、`data/parameters`、`data/{executionId}`、`jobs`、`executions` 与 `openapi.json` |
 
 > 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、按服务编码访问的加工数据服务（`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发行版列出开放的接口、参数、示例与分享链接。
 
@@ -588,9 +590,9 @@ Go 在 `RULEHUB_INTERNAL_URL`（Compose 为 `http://rulehub:8080`，宿主机默
 | `POST /internal/v1/mcp/recompute` 与 `/internal/v1/mcp/arbitration` | 已停用 | 返回 404。平台保留历史审计字段，不再执行内嵌 SQL |
 | `POST /internal/v1/mcp/claim-check` | `get_claim_task`、`query_dataset`、`submit_claims` | 比较用语核对。智能体把用语写成 `rank`、`count`、`compare` 声明（无法核对时 `skip`），真假由平台计算；首次算得不成立时退回一次，请其确认对应关系 |
 | `POST /internal/v1/mcp/conclusion-revision` | `get_revision_task`、`query_dataset`、`compute`、`submit_revision` | 结论修正。只能修改任务列出的文字，提交后重新核对数字、单位、趋势与样式 |
+| `POST /internal/v1/mcp/processing-plan` | `get_unit_context`、`get_unit_context_part`、`query_dataset`、`declare_assertions`、`search_operators`、`request_operator`、`run_processing_plan`、`submit_processing_plan` | 数据集较多时先制定加工方案。上下文以 `datasetClasses` 按类给出数据集；智能体一次提交按类编写的全部步骤，平台试算后套用到全部数据集并核验，确认后采用。不撰写结论 |
 | `POST /internal/v1/mcp/chain-recompute` | `get_unit_context`、`process_dataset`、`query_dataset`、`submit_recompute` | 编排单元时的独立重算。只提供作者的规则草稿与数据，不含润色结果、断言与设计思路；平台比较两条链的结果 |
 | `POST /internal/v1/mcp/rule-config` | `submit_unit_conclusion` | 接收结构化单元结论，执行规则覆盖、加工、表述和数字台账检查，返回接受状态及待修复项。历史独立重算和数值仲裁不再参与新请求 |
-| `POST /internal/v1/mcp/processing-plan` | `get_unit_context`、`get_unit_context_part`、`query_dataset`、`declare_assertions`、`search_operators`、`request_operator`、`run_processing_plan`、`submit_processing_plan` | 数据集较多时先制定加工方案。上下文以 `datasetClasses` 按类给出数据集；智能体一次提交按类编写的全部步骤，平台试算后套用到全部数据集并核验，确认后采用。不撰写结论 |
 | `POST /internal/v1/mcp/analysis-topic` | `get_topic_context` | 返回主题 `title`、`topicDesign` 与有序单元列表 `[{ id, sectionCode, title, design }]`。深度分析另返回 `datasets: [{ id ("d1"…), unit ("u1"…), name, rowCount, partial, columns, sampleRows }]`，即各单元经规则加工后的数据集合；上下文超过 64 KiB 时省略 `sampleRows` |
 | `POST /internal/v1/mcp/analysis-topic` | `query_dataset`、`compute` | 仅深度分析提供，参数与规则配置域相同，按编号查询 `datasets` 并精确换算；不提供加工工具 |
 | `POST /internal/v1/mcp/analysis-topic` | `get_unit_conclusions` | 并发调度 DeerFlow 智能体（`rule-configuration`）实时生成各单元结论，返回 `[{ id, sectionCode, unit, status ("complete"|"partial"|"missing"|"failed"), notes, design, conclusion }]`，不暴露原始明细行。结果超过 64 KiB 时改为每单元摘要（`conclusion` 换成 `conclusionSummary: { title, headings, evidence, sizeBytes }`，设计思路截至 300 字）并附 `contextPaging` |
@@ -746,6 +748,33 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 - **单位**：取登记的单位；没有登记时，只在同一单元其他结果含有相同数据、各行数值都满足相加减关系，或金额与另一列相除等于表中比率时推出。仍缺单位的金额类指标在 `notes` 中列出。
 - **中文名称**：依次取数据集登记的业务名称、来源数据库的字段注释、常用业务词汇。都没有时保留原字段名，并在 `notes` 中提示。
 
+### 单元与数据集接口
+
+数据集、分析单元与分析主题都可以单独发布发行版，不必先组成主题。三类对象的地址、授权与发行版互不影响，编码可以相同。
+
+| 对象 | 地址 | 可开放的内容 | 发行版锁定 |
+| --- | --- | --- | --- |
+| 数据集 | `/api/v1/datasets/{datasetCode}` | 数据 | 数据集修订、上游数据集、公开字段、可筛选字段与接口入参 |
+| 分析单元 | `/api/v1/units/{unitCode}` | 结论、数据、图形卡片 | 单元、链路、数据集与算子 |
+| 分析主题 | `/api/v1/topics/{topicCode}` | 结论、数据、图形卡片 | 主题与其全部单元、链路、数据集与算子 |
+
+**分析单元**：请求与响应同主题接口，不必传 `sectionCode`；响应中的 `topicCode`、`topicVersion` 改为 `unitCode`、`unitVersion`。
+
+**数据集**：`POST /api/v1/datasets/{datasetCode}/data` 的请求体为 `{params,page?,pageSize?,resultId?}`，`resultId` 固定为 `data`。返回 `{requestId,executionId,expiresAt,serviceVersion,datasetVersion,title,datasets:[…]}`，`datasets` 只有一项，结构与分页规则同「数据接口与分页」。`params` 中可用的名称由 `GET …/data/parameters` 给出：
+
+- 数据集自身的参数（`source: "parameter"`）与接口入参（`source: "input"`）。标为必填的须传入，省略其余参数时使用数据集的默认值。
+- 可筛选字段（`source: "field"`）。单个值为等于，数组为任一匹配（最多 1000 个），`{min,max,exclusiveMin,exclusiveMax}` 为区间。整数与小数可以传数值，也可以传响应中的字符串。
+
+```json
+{"params": {"region": ["华东", "华南"], "stat_date": {"min": "2026-01-01", "max": "2026-02-01", "exclusiveMax": true}}, "page": 1, "pageSize": 100}
+```
+
+未列出的参数返回 `400 INVALID_PARAMETERS`，包括没有公开的字段。只返回公开字段。一次调用最多匹配 100000 行或 64 MB，超出返回 `422 RESULT_TOO_LARGE`，不会返回截断的数据。结果保存 24 小时，用 `GET …/data/{executionId}?page=2` 翻页时不重新查数。
+
+**管理接口**：`GET|POST /scenes/{code}/releases`、`/datasets/{code}/releases` 与主题的发行版接口一致，`/{n}/activate`、`/deactivate` 与 `api-document` 亦同。数据集的待发布内容多出 `candidate.dataset.fields[]`（`id,field,name,type,public,filterable,canFilter`）与 `parameters[]`，发布时以 `dataset: {publicFieldIds,filterFieldIds}` 代替 `outputTypes`；至少公开一个字段，筛选字段必须同时公开。签发 API Key 时，`topics[]` 的每一项可用 `kind`（`topic`、`unit`、`dataset`，默认 `topic`）指明类型。
+
+已开放或已授权给有效 API Key 的数据集修订不能删除，返回 `409 DEPENDENCY_CONFLICT`。
+
 ### Python SDK 与只读 MCP 适配器
 
 仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，传入长期 `username`/`password` 后自动调用 `POST /api/v1/auth/token` 换票并缓存，临近过期或收到 `401` 时自动重新换票重试（也支持直接传入已换取的 `access_token`），自动消费 `text/event-stream` SSE 响应并拼接为结论 HTML `{"answer": "..."}`：
@@ -876,6 +905,7 @@ datasource("订单")
 | `GET /datasets/draft?parent={tableId}` | 根据已登记来源或已有修订生成名称、编码、分类、标签、业务说明和可用字段建议。只读取结构及表列注释，不读取业务记录或保存定义。过滤集继承上游的字段名称、单位和说明。直取（`kind=base`）草稿由 DeerFlow 智能体服务（`agent`，技能 `dataset-draft`）补齐名称、分类、标签、说明及字段名称、单位和说明，结果状态见 `assist.status`：`completed` 已补齐，`partial` 有空白项，`failed` 补齐报错、`unavailable` 未配置智能体，此时这些项留空由人工补全，不退回规则推断。接口草稿额外返回只读的 `queryInputs`，提交 `spec` 时移除此项与 `assist`。 |
 | `POST /datasets` | `{spec,previous?}`。基础定义 `kind=base` 以物理表、视图或接口的 `tableId` 为 `parent`。过滤定义 `kind=filtered` 以已有业务修订为 `parent`。新建时可同时省略名称和编码，服务端按保存时的目录生成业务定义并处理重名，字段采用用户确认的 `fields`。显式指定名称和编码的既有调用仍有效。指定 `previous` 为同编码最新表标识可新增修订。直取（`kind=base`）与来源对象一一对应：同一 `parent` 已有其他编码的直取定义时返回 409 `DATASET_EXISTS`，调整须在原数据集上新增修订，或以它为上游建立定制（`kind=filtered`）定义；预览不受此限制。成功返回 201 和独立的 `table.tableId`。 |
 | `POST /datasets/preview` | 提交 `spec` 预览未保存定义，或提交 `id` 读取指定修订。数据库数据集可选 `fieldValues`，接口数据集可选 `apiInputs`。两者均可追加 `filters` 过滤返回结果，`params` 按已声明的过滤或加工参数编码覆盖本次默认值。统计匹配记录的行数、重复行和空值，最多返回 60 行。 |
+| `POST /datasets/sql-draft` | 解析 SQL 数据集。请求体 `{sourceId,text,parameters:[{name,label?,type,shape?,default?,parameterId?}]}`，返回 `{code,name,category,tags,parameters,fields:[{id,name,description,unit,columnName,type}],error?}`。只识别输出列，不保存定义。同名统一参数自动关联并以 `matched` 标记。语句未通过检查返回 400（`/sql/text`）；数据库拒绝执行时返回 200、`error` 与空 `fields`，便于先修正参数类型。仅数据源负责人可用，不支持接口数据源 |
 | `DELETE /datasets/{tableId}` | 检查场景历史、派生数据集和流程。还有引用返回 409。 |
 | `GET /studio` | 返回已授权的最新数据集及字段、各输入修订的 `datasetParameters`、可选算子、个人草稿、已注册版本和最近执行记录。 |
 | `POST /studio/check`、`/studio/test` | `{spec,revision?,params?,mode?}`。检查返回规范化链和当前链实际使用的 `previewParameters`。试算返回 `run`、`trace` 及最多 100 行。检查 `run.error` 判断数据与首项预期，运行历史只存配置和统计。`mode=step` 的局部试算不能用于发布。 |
@@ -888,6 +918,8 @@ datasource("订单")
 | `POST /studio/remove`、`/studio/retire` | 删除草稿提交 `{spec,revision}`。停用算子提交 `{"ref":{"code":"sales_top","version":1}}`。已封存的加工输出与规则保留原实现。 |
 
 基础定义中的 `fields` 使用来源字段标识和业务名称，例如 `[{"id":"region","name":"区域"}]`。字段说明和单位可选。`inputs` 仅限接口声明的查询参数。过滤定义中的 `filter` 复用条件树，支持 `all` 与 `any`。固定值直接填 `value`；与同一数据集内另一同类型字段比较时填 `rightFieldId`。文本字段也可用 `gt`/`gte`/`lt`/`lte`，按字符逐位比较（适合定长编码、年月），不下推到数据库，读取后统一过滤。`in`/`notIn` 的 `value` 为同类型数组，按任一值精确匹配；`contains`/`notContains` 的 `value` 可为单个关键词或关键词数组，包含任一即“包含”，“不包含”要求全部不出现。多值运算符只接受固定值。参数只能使用统一参数：`valueSource=shared`、`parameter` 填资产标识。局部参数属于分析单元，数据集过滤提交 `valueSource=local` 会被拒绝；已有旧定义中的局部参数仍可读取。预览以参数业务编码传值。未声明的参数、失效的来源、越权或超出预算的请求均会被拒绝。
+
+SQL 数据集使用 `kind=sql`，`spec.sql` 为 `{sourceId,text,parameters}`，`parent` 由服务端设置。语句只能是一条 `SELECT` 查询，并且只能读取数据源所连接的库或 Schema。语句以 `:名称` 声明参数，取值按类型绑定，不拼接到语句中；`shape=list` 的参数用于 `IN (:名称)`。填写 `parameterId` 的参数关联统一参数，由分析主题接口传入取值；未关联的参数只在内部使用，必须有 `default`。`fields` 可只保留部分输出列。修订时不能与其他类型互相转换。执行失败返回 422。
 
 `PATCH .../datasets/{tableId}` 就地修改业务资料，可提交 `name`、`category`、`tags`、`description` 中的任意几项，省略的项不变，不产生新修订：同一编码的全部修订一起更新，改名时下级定制数据集的取数逻辑文本同步更新。名称须为 1 至 40 个字符，且不能与其他数据集重名；加工结果的名称由加工流程决定，不能在此修改。字段、来源、对外参数和过滤条件会改变数据，通过 `POST .../datasets` 携带 `previous` 保存为新修订，除编码外均可调整。算子中的 `datasource(...)` 可填数据集编码或名称，编码优先。新建定制数据集时可同时提交 `name`、`category`、`tags`、`description`，留空的项沿用服务端建议，编码始终由服务端分配。
 
@@ -906,7 +938,6 @@ datasource("订单")
     "name": "城市销售额",
     "chain": "datasource(\"sales\").filter(\"region\",\"华东\").group(\"city\").sum(\"amount\").sort(\"desc\")",
     "precision": 2,
-| `POST /datasets/sql-draft` | 解析 SQL 数据集。请求体 `{sourceId,text,parameters:[{name,label?,type,shape?,default?,parameterId?}]}`，返回 `{code,name,category,tags,parameters,fields:[{id,name,description,unit,columnName,type}],error?}`。只识别输出列，不保存定义。同名统一参数自动关联并以 `matched` 标记。语句未通过检查返回 400（`/sql/text`）；数据库拒绝执行时返回 200、`error` 与空 `fields`，便于先修正参数类型。仅数据源负责人可用，不支持接口数据源 |
     "unit": "元"
   }
 }
@@ -920,8 +951,6 @@ datasource("订单")
 {
   "definition": {
     "code": "customer_rank", "name": "客户应收排名", "category": "order",
-SQL 数据集使用 `kind=sql`，`spec.sql` 为 `{sourceId,text,parameters}`，`parent` 由服务端设置。语句只能是一条 `SELECT` 查询，并且只能读取数据源所连接的库或 Schema。语句以 `:名称` 声明参数，取值按类型绑定，不拼接到语句中；`shape=list` 的参数用于 `IN (:名称)`。填写 `parameterId` 的参数关联统一参数，由分析主题接口传入取值；未关联的参数只在内部使用，必须有 `default`。`fields` 可只保留部分输出列。修订时不能与其他类型互相转换。执行失败返回 422。
-
     "description": "按客户汇总净应收并取前几名", "output": "每个客户一行，新增净应收合计，从高到低",
     "parameters": [
       {"name": "客户", "type": "field"}, {"name": "应收金额", "type": "field"}, {"name": "优惠金额", "type": "field"},

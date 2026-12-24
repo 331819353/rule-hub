@@ -142,7 +142,8 @@ func (s *Server) chainRuns(rq *request) (any, int, error) {
 		if o := rq.tenant.Resources["scenes"][scene]; o != nil && o.DeletedAt == nil && rq.objectAccess(o) != "" {
 			item["sceneName"], item["available"] = nameOf(o.Config), true
 		}
-		if topic != "" {
+		// 单元单独对外的调用没有主题，单元名称已在上面给出。
+		if kind, _ := splitSubject(topic); topic != "" && kind == subjectTopic {
 			item["topicCode"], item["topicName"] = topic, topic
 			if o := rq.tenant.Resources["topics"][topic]; o != nil {
 				item["topicName"] = nameOf(o.Config)

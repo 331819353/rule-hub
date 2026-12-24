@@ -48,6 +48,14 @@ type conclusionQuery struct {
 	Refresh bool `json:"refresh"`
 }
 
+// forSubject 为单元接口补上章节：单元只有自身一个章节，不必由调用方填写，也不做主题综合。
+func (q conclusionQuery) forSubject(key string) conclusionQuery {
+	if kind, code := splitSubject(key); kind == subjectUnit && q.SectionCode == "" {
+		q.SectionCode = code
+	}
+	return q
+}
+
 // resultPage 校验请求选用的字段与所调用的接口一致，并返回数据接口要读取的页。
 func (q conclusionQuery) resultPage(output serviceOutput) (resultPage, error) {
 	if q.Type != "" && q.Type != outputResultTypes[output] {
@@ -83,7 +91,7 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 		explicit[name] = true
 	}
 
-	resolved := []reference{{"topics", cfg.Topic, topicVersion.Version}}
+	resolved := []reference{subjectReference(cfg.Topic, topicVersion.Version)}
 	planned := make([]plannedConclusionSection, 0, len(topic.Sections))
 	hasReadableDataset := false
 	var firstUnavailable error
@@ -186,6 +194,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if err := rq.decode(&input); err != nil || input.Params == nil {
 		return nil, issue(400, "INVALID_PARAMETERS", "请传入参数对象及可选的主题章节", "")
 	}
+	input = input.forSubject(topicCode)
 	if input.DatasetID != "" && input.SectionCode == "" {
 		return nil, invalid("选择数据集时请同时指定 sectionCode", "/sectionCode")
 	}
@@ -577,6 +586,12 @@ func (s *Server) deliverTypedResult(rq, workRQ *request, caller *caller, service
 			out["notes"], stored["notes"] = notes, notes
 		}
 	}
+	return s.saveTypedResult(rq, workRQ, caller, serviceCode, v, topicCode, output, stored, out, recheck)
+}
+
+// saveTypedResult 复核权限后把结果写入执行记录，并在响应中补上执行编号。没有凭据的内部调用不保存。
+func (s *Server) saveTypedResult(rq, workRQ *request, caller *caller, serviceCode string, v *version, topicCode string, output serviceOutput,
+	stored, out body, recheck func() error) (body, error) {
 	if rq.apiKeyID != "" {
 		rq.stage = stageDeliver
 		if err := s.deliver(workRQ, rq.r.Context(), func() error {

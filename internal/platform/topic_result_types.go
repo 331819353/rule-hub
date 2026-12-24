@@ -95,8 +95,8 @@ type resultColumn struct {
 // 翻页时用它指定数据集合。Intermediate 表示它还被后续步骤使用，不是最终输出。
 type resultDataset struct {
 	ResultID     string         `json:"resultId"`
-	SectionCode  string         `json:"sectionCode"`
-	SectionTitle string         `json:"sectionTitle"`
+	SectionCode  string         `json:"sectionCode,omitempty"`
+	SectionTitle string         `json:"sectionTitle,omitempty"`
 	Name         string         `json:"name"`
 	Columns      []resultColumn `json:"columns"`
 	Rows         []body         `json:"rows"`
@@ -1051,7 +1051,7 @@ func typedResultSchema(output serviceOutput) body {
 			"intermediate": body{"type": "boolean", "description": "为真表示它是中间结果，后续步骤还会使用"},
 			"columns":      schemaArray(schemaObject(body{"field": str, "name": str, "type": str}, "field", "name", "type")),
 			"rows":         schemaArray(body{"type": "object", "description": "以 columns[].field 为键的一行数据"}),
-		}, "resultId", "sectionCode", "name", "columns", "rows", "total", "page", "pageSize", "totalPages"))
+		}, "resultId", "name", "columns", "rows", "total", "page", "pageSize", "totalPages"))
 		return schemaObject(fields, "requestId", "executionId", "expiresAt", "title", "datasets")
 	}
 	fields["notes"] = schemaArray(str)

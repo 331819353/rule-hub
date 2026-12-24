@@ -367,6 +367,9 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .release-groups > div { display: grid; gap: var(--space-2); min-width: 0; }
 .release-groups p { margin: 0; overflow-wrap: anywhere; }
 .release-groups .choice-grid { --choice-min: 14rem; }
+.release-kind { display: grid; gap: var(--space-3); min-width: 0; }
+.release-kind h3 { margin: 0; }
+.release-kind > div { display: grid; gap: var(--space-2); min-width: 0; }
 .release-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-inline-start: var(--space-2); vertical-align: middle; }
 .management-options > .field { margin-top: var(--space-3); }
 .management-options > small { display: block; margin-top: var(--field-gap); }

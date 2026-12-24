@@ -56,8 +56,8 @@ func (a *businessAsset) definitionDigest() string {
 	return jsonFingerprint(parts)
 }
 
-// releaseAssets 汇总各单元版本与链路版本用到的数据集和算子。数据集在前、算子在后，各自按首次出现的顺序排列。
-func (s *Server) releaseAssets(rq *request, units []releaseUnit) []releaseAsset {
+// releaseAssets 汇总各单元版本与链路版本用到的数据集和算子，tables 是另外直接提供的数据集。数据集在前、算子在后，各自按首次出现的顺序排列。
+func (s *Server) releaseAssets(rq *request, units []releaseUnit, tables ...string) []releaseAsset {
 	var datasets, operators []releaseAsset
 	var builtin []string
 	t := rq.tenant
@@ -102,6 +102,9 @@ func (s *Server) releaseAssets(rq *request, units []releaseUnit) []releaseAsset 
 		for _, parent := range a.Parents {
 			visit(parent, true, depth+1)
 		}
+	}
+	for _, id := range tables {
+		visit(id, false, 0)
 	}
 	for _, unit := range units {
 		source := t.Resources["scenes"][unit.Code]

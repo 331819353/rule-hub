@@ -775,6 +775,10 @@ func assetOptions(g grant) engine.Options {
 // assetRequest 管理同一工作区内的业务定义，预览只回传有限行，不把样本写入配置。
 func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 	t := rq.tenant
+	// datasets/{code}/releases 与 api-document 以数据集编码为准，各次修订共用。
+	if len(parts) >= 3 {
+		return s.subjectRequest(rq, resourceSubject(kindDatasets, parts[1]), parts[2:])
+	}
 	if len(parts) == 2 && parts[1] == "sql-draft" {
 		return s.sqlDraft(rq)
 	}
@@ -864,7 +868,13 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 		if len(refs) > 0 {
 			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "仍有引用，请先处理 "+strings.Join(refs, "、"), "")
 		}
+		if err := t.checkDatasetRelease(a); err != nil {
+			return nil, 0, err
+		}
 		t.discardAsset(id)
+		if t.latestDataset(a.Code) == nil {
+			t.retireSubject(resourceSubject(kindDatasets, a.Code))
+		}
 		// 无下游的加工输出可独立删除，草稿保留但不再跳向失效的输出。
 		for _, draft := range t.Workflows {
 			if draft.Output == id {

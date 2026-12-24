@@ -214,7 +214,7 @@ func (s *Server) versions(rq *request, kind string, o *object, parts []string) (
 		}
 		for candidateKind, objects := range rq.tenant.Resources {
 			for _, candidate := range objects {
-				if candidate.Disabled || candidate.DeletedAt != nil || (kind == "topics" && candidate.ManagedTopic == o.Code) {
+				if candidate.Disabled || candidate.DeletedAt != nil || (candidate.ManagedTopic != "" && candidate.ManagedTopic == resourceSubject(kind, o.Code)) {
 					continue
 				}
 				for _, published := range candidate.Versions {

@@ -308,15 +308,13 @@ func (s *Server) contentCatalog(rq *request, kind string) (any, int, error) {
 					continue
 				}
 			}
-			// 目录只为当前账号可见的主题标注服务状态。调用方及授权管理仍限管理员。
-			if kind == "topics" {
-				code, _ := entry["code"].(string)
-				outputs := topicServiceBindings(scope, scope.Resources["topics"][code])
-				entry["apiCallable"] = len(outputs) > 0
-				if rq.admin() {
-					entry["apiOutputs"] = outputs
-					entry["releases"] = topicReleaseOptions(scope, scope.Resources["topics"][code])
-				}
+			// 目录只为当前账号可见的主题、单元与数据集标注服务状态。调用方及授权管理仍限管理员。
+			code, _ := entry["code"].(string)
+			if asset, ok := entry["asset"].(map[string]any); ok {
+				code, _ = asset["code"].(string)
+			}
+			if subject := resourceSubject(kind, code); subject != "" {
+				rq.catalogSubject(scope, subject, entry)
 			}
 			entry["scope"] = scope.ID
 			items = append(items, entry)
@@ -405,6 +403,14 @@ func (s *Server) transferContent(rq *request, parts []string) (any, int, error) 
 		}
 	default:
 		return nil, 0, missing()
+	}
+	// 单独对外的单元与数据集，受管服务随负责人一同移交。
+	subject := code
+	if a := rq.tenant.Datasets[code]; kind == kindDatasets && a != nil {
+		subject = a.Code
+	}
+	if service := managedService(rq.tenant, resourceSubject(kind, subject)); service != nil {
+		service.OwnerID = input.OwnerID
 	}
 	rq.audit(kind+".transfer", code)
 	return body{"ownerId": input.OwnerID}, http.StatusOK, nil

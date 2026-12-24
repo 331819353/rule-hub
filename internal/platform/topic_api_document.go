@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -19,6 +20,8 @@ const topicAPIDocPage = "/topic-api-docs"
 const topicAPIDocAPI = "/api/v1" + topicAPIDocPage
 
 type topicAPIDocument struct {
+	// Kind 为 topic、unit 或 dataset，决定编码与版本的名称。
+	Kind       string              `json:"kind"`
 	Name       string              `json:"name"`
 	Code       string              `json:"topicCode"`
 	Version    int                 `json:"topicVersion"`
@@ -83,9 +86,14 @@ func (s *Server) manageTopicAPIDoc(rq *request, o *object) (any, int, error) {
 	if !rq.canManageObject("topics", o) {
 		return nil, 0, denied()
 	}
+	// 单元与数据集的分享标识保存在受管服务上，没有发行版时也就没有可分享的文档。
+	ledger := subjectLedger(rq.tenant, o)
+	if ledger == nil {
+		ledger = &object{Code: o.Code}
+	}
 	if rq.r.Method == http.MethodDelete {
-		if o.APIDocShareID != "" {
-			o.APIDocShareID = ""
+		if ledger.APIDocShareID != "" {
+			ledger.APIDocShareID = ""
 			rq.audit("topic.apiDocument.revoke", o.Code)
 		}
 		return body{"sharePath": ""}, http.StatusOK, nil
@@ -102,21 +110,25 @@ func (s *Server) manageTopicAPIDoc(rq *request, o *object) (any, int, error) {
 			return nil, 0, formalRequired()
 		}
 		if len(doc.Operations) == 0 {
-			return nil, 0, issue(409, "TOPIC_API_DOCUMENT_UNAVAILABLE", "请先发布带有可用结论输出的分析主题", "")
+			return nil, 0, issue(409, "TOPIC_API_DOCUMENT_UNAVAILABLE", "请先发布可用的发行版", "")
 		}
-		if o.APIDocShareID == "" {
-			o.APIDocShareID = randomToken()
+		if ledger.APIDocShareID == "" {
+			ledger.APIDocShareID = randomToken()
 			rq.audit("topic.apiDocument.share", o.Code)
 		}
 	}
-	return body{"document": doc, "sharePath": s.topicAPIDocSharePath(rq.tenant.ID, o)}, http.StatusOK, nil
+	return body{"document": doc, "sharePath": s.topicAPIDocSharePath(rq.tenant.ID, ledger)}, http.StatusOK, nil
 }
 
 func (s *Server) sharedTopicAPIDoc(rq *request) (topicAPIDocument, error) {
 	var empty topicAPIDocument
 	parts := strings.Split(strings.TrimPrefix(rq.r.URL.Path, topicAPIDocAPI+"/"), "/")
 	auth := strings.Fields(rq.r.Header.Get("Authorization"))
-	if rq.r.Method != http.MethodGet || len(parts) != 2 || !codePattern.MatchString(parts[0]) || !codePattern.MatchString(parts[1]) ||
+	plain := ""
+	if len(parts) == 2 {
+		_, plain = splitSubject(parts[1])
+	}
+	if rq.r.Method != http.MethodGet || len(parts) != 2 || !codePattern.MatchString(parts[0]) || !codePattern.MatchString(plain) ||
 		len(auth) != 2 || !strings.EqualFold(auth[0], "Bearer") || len(auth[1]) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
 		return empty, missing()
 	}
@@ -131,9 +143,12 @@ func (s *Server) sharedTopicAPIDoc(rq *request) (topicAPIDocument, error) {
 	if err != nil {
 		return empty, err
 	}
-	o := tenant.Resources["topics"][parts[1]]
-	if tenant.Status == "frozen" || o == nil || o.DeletedAt != nil || o.APIDocShareID == "" ||
-		!hmac.Equal(token, s.topicAPIDocToken(tenant.ID, o)) {
+	o := tenant.subject(parts[1])
+	if tenant.Status == "frozen" || o == nil || o.DeletedAt != nil {
+		return empty, missing()
+	}
+	ledger := subjectLedger(tenant, o)
+	if ledger == nil || ledger.APIDocShareID == "" || !hmac.Equal(token, s.topicAPIDocToken(tenant.ID, ledger)) {
 		return empty, missing()
 	}
 	doc, err := s.buildTopicAPIDocument(tenant, o)
@@ -147,23 +162,37 @@ func (s *Server) sharedTopicAPIDoc(rq *request) (topicAPIDocument, error) {
 }
 
 func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocument, error) {
-	doc := topicAPIDocument{Code: o.Code, Operations: []topicAPIOperation{}}
-	target := (reference{"topics", o.Code, 0}).storedSnapshot(t)
+	kind, code := splitSubject(o.Code)
+	doc := topicAPIDocument{Kind: kind, Name: code, Code: code, Operations: []topicAPIOperation{}}
+	target := subjectReference(o.Code, 0).storedSnapshot(t)
 	if target == nil {
 		return doc, nil
 	}
-	topic, err := configDecode[topicConfig](target.Config)
-	if err != nil {
-		return doc, err
+	doc.Version = target.Version
+	if kind == subjectDataset {
+		doc.Name = t.latestDataset(code).Name
+	} else {
+		doc.Name = cmp.Or(nameOf(target.Config), code)
 	}
-	doc.Name, doc.Version = topic.Name, target.Version
-	path := topicAPIPath(o.Code)
+	path := subjectAPIPath(o.Code)
 	_, release, cfg := currentTopicService(t, o, "conclusion-services")
 	if release == nil {
 		return doc, nil
 	}
 	view := request{tenant: t}
 	if err := view.useReleaseManifest(release); err != nil {
+		return doc, nil
+	}
+	// 单元与数据集的文档写明实际对外的版本，它可能落后于最新版本。
+	if kind != subjectTopic {
+		doc.Version = cfg.Version
+	}
+	if cfg.Dataset != nil {
+		a, _, err := lockedDataset(view.tenant, release)
+		if err != nil {
+			return doc, nil
+		}
+		doc.Operations = append(doc.Operations, view.tenant.datasetAPIOperation(a, *cfg.Dataset, path))
 		return doc, nil
 	}
 	topicRelease := cfg.topicReference().storedSnapshot(view.tenant)
@@ -177,7 +206,11 @@ func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocum
 	op, err := s.topicConclusionAPIOperation(view.tenant, cfg, contract, path)
 	if err == nil {
 		for _, output := range contract.outputs() {
-			doc.Operations = append(doc.Operations, op.forOutput(output, path))
+			item := op.forOutput(output, path)
+			if kind == subjectUnit {
+				item = item.forUnit()
+			}
+			doc.Operations = append(doc.Operations, item)
 		}
 	}
 	return doc, nil
@@ -238,6 +271,51 @@ func topicDocumentParameters(cfg serviceConfig, topic topicConfig) []body {
 		params = append(params, item)
 	}
 	return params
+}
+
+// forUnit 去掉只对主题有意义的内容：单元只有自身一个章节，调用时不必填写 sectionCode。
+func (op topicAPIOperation) forUnit() topicAPIOperation {
+	replace := strings.NewReplacer(
+		"可选 sectionCode（及对应 datasetId）聚焦单个章节结论", "可选 datasetId 只使用单元中的一个数据集",
+		"综合多个单元的结论须先核对数字与表述，正文可能在数十秒后一次到达", "结论须先核对数字与表述，正文可能在数十秒后到达",
+		"检索参数、sectionCode 与 datasetId", "检索参数与 datasetId",
+		"主题名称，指定单个章节时为章节名称", "单元名称",
+		"返回各单元经规则加工后的数据集合", "返回单元经规则加工后的数据集合",
+	)
+	op.Notes, op.Fields, op.Sections = slices.Clone(op.Notes), slices.Clone(op.Fields), nil
+	for i := range op.Notes {
+		op.Notes[i] = replace.Replace(op.Notes[i])
+	}
+	for i := range op.Fields {
+		op.Fields[i].Description = replace.Replace(op.Fields[i].Description)
+	}
+	return op
+}
+
+// datasetAPIOperation 是数据集「数据」接口的说明，列出公开字段。
+func (t *tenantState) datasetAPIOperation(a *businessAsset, release datasetRelease, path string) topicAPIOperation {
+	op := topicAPIOperation{Output: outputData, Title: "数据接口", Method: "POST", Path: path + "/data", ParameterEndpoint: path + "/data/parameters",
+		Parameters: t.datasetParameters(a, release),
+		Notes: []string{
+			fmt.Sprintf("返回数据集中符合条件的行，只含公开字段。page 从 1 开始，pageSize 默认 %d、最多 %d；一次调用最多匹配 %d 行，超出时返回 422 并提示增加筛选条件，不会返回截断的数据。", defaultResultPageSize, maxResultPageSize, datasetServiceRows),
+			"翻页请用首次返回的 executionId 调用 GET " + path + "/data/{executionId}?page=2&pageSize=…：读取已保存的结果，不重新查数，各页来自同一份数据。重新 POST 会读取最新数据。",
+			"未在下表列出的参数会被拒绝。支持 Prefer: respond-async 异步排队。",
+		},
+		Fields: []topicAPIField{
+			{"executionId", "string", "本次执行的编号，结果保存 24 小时"},
+			{"expiresAt", "string", "保存的结果到期时间"},
+			{"title", "string", "数据集名称"},
+			{"datasets[]", "array", "固定一个数据集合，resultId 为 " + datasetResultID},
+			{"datasets[].columns[]", "array", "列定义 {field,name,type}"},
+			{"datasets[].total / page / pageSize / totalPages", "integer", "完整行数、当前页、每页行数与总页数；页码超过总页数时 rows 为空"},
+			{"datasets[].rows[]", "array", "本页数据，以 field 为键；数值以字符串传输以保持精度"},
+		}}
+	for _, f := range a.Table.Fields {
+		if slices.Contains(release.Fields, f.ID) {
+			op.Fields = append(op.Fields, topicAPIField{"datasets[].rows[]." + fieldName(f), f.Type, a.fieldLabel(f)})
+		}
+	}
+	return op
 }
 
 // forOutput 由结论接口的说明派生数据或图形卡片接口的说明：检索参数、约束与章节相同，路径、返回方式和字段不同。

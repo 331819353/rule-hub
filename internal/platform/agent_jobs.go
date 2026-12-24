@@ -94,7 +94,7 @@ func (s *Server) enqueueAgentJob(rq *request, credential apiKey, scope, topic, o
 		return nil, err
 	}
 	rq.status = http.StatusAccepted
-	rq.w.Header().Set("Location", topicAPIPath(topic)+"/jobs/"+jobID)
+	rq.w.Header().Set("Location", subjectAPIPath(topic)+"/jobs/"+jobID)
 	rq.w.Header().Set("Preference-Applied", "respond-async")
 	return body{"jobId": jobID, "status": status, "serviceVersion": version}, nil
 }
@@ -205,7 +205,7 @@ func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
 	}
 	execCtx, cancel := context.WithTimeout(ctx, asyncStreamTimeout+15*time.Second)
 	defer cancel()
-	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, topicAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
+	r, err := http.NewRequestWithContext(execCtx, http.MethodPost, subjectAPIPath(j.topic)+"/"+url.PathEscape(j.operation)+"?serviceVersion="+strconv.Itoa(j.version), bytes.NewReader(j.payload))
 	if err != nil {
 		return err
 	}

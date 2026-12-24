@@ -14,12 +14,24 @@ import (
 )
 
 type keyTopicRequest struct {
+	// Kind 为 topic、unit 或 dataset，省略时为 topic。Code 是对象编码，normalize 后为对象标识。
+	Kind     string          `json:"kind,omitempty"`
 	Code     string          `json:"code"`
 	Scope    string          `json:"scope"`
 	CallerID string          `json:"callerId,omitempty"`
 	Outputs  []serviceOutput `json:"outputTypes,omitempty"`
 	// Versions 是授权的发行版号。省略时跟随当前生效的发行版；编辑凭据时省略表示保留原有授权。
 	Versions []int `json:"versions,omitempty"`
+}
+
+// normalize 校验授权项并把编码换成对象标识，之后各处只使用标识。
+func (entry *keyTopicRequest) normalize() error {
+	entry.Kind = cmp.Or(entry.Kind, subjectTopic)
+	if !codePattern.MatchString(entry.Scope) || !codePattern.MatchString(entry.Code) || subjectAPIs[entry.Kind] == "" {
+		return invalid("授权对象的类别与编码须有效", "/topics")
+	}
+	entry.Code = subjectKey(entry.Kind, entry.Code)
+	return nil
 }
 
 type keyBinding struct {
@@ -120,7 +132,7 @@ type keyServiceBaseline struct {
 func (cfg serviceConfig) publishedTopic(t *tenantState, service *version) *version {
 	ref := cfg.topicReference()
 	if ref.Version == 0 && service.Manifest != nil {
-		ref.Version = service.Manifest.Current["topics/"+cfg.Topic]
+		ref.Version = service.Manifest.Current[ref.Kind+"/"+ref.Code]
 		if ref.Version == 0 {
 			return nil
 		}
@@ -152,7 +164,7 @@ func topicKeyBaselineRecorder(t *tenantState, kind string, obj *object) func() {
 			return
 		}
 		for code := range topics {
-			topic := t.Resources["topics"][code]
+			topic := t.subject(code)
 			if topic == nil || topic.Disabled || topic.DeletedAt != nil {
 				continue
 			}
@@ -260,6 +272,9 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 			}
 		}
 	}
+	for _, id := range binding.grantedTables(t, topic) {
+		t.markAssetLineage(ids, id)
+	}
 	for id := range ids {
 		if access, ok := source[id]; ok {
 			principal.Data[id] = access
@@ -279,6 +294,28 @@ func provisionKeyCaller(rq *request, t *tenantState, topic *object, entry keyTop
 type grantedRelease struct {
 	view  *tenantState
 	units []reference
+}
+
+// grantedTables 列出授权的发行版直接提供的数据集。
+func (b keyBinding) grantedTables(t *tenantState, topic *object) []string {
+	var out []string
+	service, current, _ := currentTopicService(t, topic, "conclusion-services")
+	if service == nil {
+		return out
+	}
+	releases := []*version{current}
+	for _, n := range b.Services[outputConclusions].Versions {
+		releases = append(releases, service.Versions[n])
+	}
+	for _, release := range releases {
+		if release == nil {
+			continue
+		}
+		if cfg, err := configDecode[serviceConfig](release.Config); err == nil && cfg.Dataset != nil {
+			out = append(out, cfg.Dataset.TableID)
+		}
+	}
+	return out
 }
 
 // grantedReleases 列出授权涉及的发行版；没有指定版本时为当前生效的发行版。没有锁定主题的旧服务使用主题当前版本。
@@ -303,7 +340,7 @@ func (b keyBinding) grantedReleases(t *tenantState, topic *object) []grantedRele
 			}
 		}
 		// 主题下线或服务停用后没有当前版本，不授予任何单元，而不是以空指针中断请求。
-		if current := (reference{"topics", topic.Code, 0}).storedSnapshot(t); current != nil {
+		if current := subjectReference(topic.Code, 0).storedSnapshot(t); current != nil {
 			out = append(out, grantedRelease{t, references("topics", current.Config)})
 		}
 	}
@@ -368,7 +405,7 @@ func migrateKeyBindings(ctx context.Context, tx pgx.Tx) error {
 			if err != nil {
 				return err
 			}
-			bindings[topicCode] = keyBinding{Services: topicServiceBindings(t, t.Resources["topics"][topicCode])}
+			bindings[topicCode] = keyBinding{Services: topicServiceBindings(t, t.subject(topicCode))}
 		}
 		if _, err := tx.Exec(ctx, "UPDATE rulehub_api_keys SET bindings=$2 WHERE key_id=$1", key.ID, bindings); err != nil {
 			return err
@@ -382,8 +419,8 @@ func (k apiKey) access(rq *request, t *tenantState, topicCode, kind string, vers
 	if k.Topics[topicCode] != t.ID {
 		return nil, nil, nil, empty, denied()
 	}
-	topic := t.Resources["topics"][topicCode]
-	if t.Status == "frozen" || topic == nil || topic.Disabled || (reference{"topics", topicCode, 0}).storedSnapshot(t) == nil {
+	topic := t.subject(topicCode)
+	if t.Status == "frozen" || topic == nil || topic.Disabled || subjectReference(topicCode, 0).storedSnapshot(t) == nil {
 		return nil, nil, nil, empty, missing()
 	}
 	typ := objectTypes[kind]
@@ -507,6 +544,12 @@ func (t *tenantState) serviceAssetGrants(kind string, release *version, grants m
 	}
 	ids := map[string]bool{}
 	for _, dep := range manifest.Dependencies {
+		if dep.Kind == kindDatasets {
+			if a := t.datasetRevision(dep.Code, dep.Version); a != nil {
+				t.markAssetLineage(ids, a.Table.ID)
+			}
+			continue
+		}
 		if dep.Kind != "scenes" {
 			continue
 		}
@@ -567,6 +610,9 @@ func releasedTopic(t *tenantState, cfg serviceConfig) (topicConfig, error) {
 
 // releasedOutputs 返回一个发行版开放的接口；配置无法读取时只列结论。
 func releasedOutputs(t *tenantState, cfg serviceConfig) []serviceOutput {
+	if cfg.Dataset != nil {
+		return []serviceOutput{outputData}
+	}
 	topic, err := releasedTopic(t, cfg)
 	if err != nil {
 		return []serviceOutput{outputConclusions}
@@ -574,9 +620,15 @@ func releasedOutputs(t *tenantState, cfg serviceConfig) []serviceOutput {
 	return topic.outputs()
 }
 
-func (s *Server) discoverKeyTopics(rq *request, k apiKey) (body, error) {
+// discoverKeyTopics 列出凭据可调用的一类对象，kind 由请求路径决定。
+func (s *Server) discoverKeyTopics(rq *request, k apiKey, kind string) (body, error) {
 	items := []body{}
+	codeField, _ := subjectFieldNames(kind)
 	for _, code := range slices.Sorted(maps.Keys(k.Topics)) {
+		target, plain := splitSubject(code)
+		if target != kind {
+			continue
+		}
 		t, err := s.store.load(rq.r.Context(), s.store.db, k.Topics[code], false)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
@@ -596,7 +648,7 @@ func (s *Server) discoverKeyTopics(rq *request, k apiKey) (body, error) {
 			}
 		}
 		if len(outputs) > 0 {
-			items = append(items, body{"topicCode": code, "name": cmp.Or(name, code), "outputs": outputs, "openapi": topicAPIPath(code) + "/openapi.json"})
+			items = append(items, body{codeField: plain, "name": cmp.Or(name, plain), "outputs": outputs, "openapi": subjectAPIPath(code) + "/openapi.json"})
 		}
 	}
 	return body{"items": items}, nil

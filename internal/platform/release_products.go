@@ -222,6 +222,7 @@ func (s *Server) warmRelease(rq *request, topicCode string, service *object, rel
 			if json.Unmarshal(raw, &input) != nil || input.Params == nil {
 				continue
 			}
+			input = input.forSubject(topicCode)
 			plan, err := s.planConclusion(&view, access, cfg, topicVersion, input)
 			if err != nil {
 				slog.InfoContext(ctx, "release product skipped", "topic", topicCode, "release", release.Version, "reason", asProblem(err).Message)

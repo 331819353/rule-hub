@@ -79,6 +79,8 @@ type serviceConfig struct {
 	ConclusionSkill    string              `json:"conclusionSkill,omitempty"`
 	// LockedTopic 是 Release 锁定的主题配置，含固定的单元版本与执行计划；旧服务没有，使用主题版本自身的配置。
 	LockedTopic json.RawMessage `json:"lockedTopic,omitempty"`
+	// Dataset 是单独对外提供的数据集及其公开字段与参数，见 dataset_releases.go。
+	Dataset *datasetRelease `json:"dataset,omitempty"`
 }
 
 func configDecode[T any](raw json.RawMessage) (T, error) {
@@ -444,7 +446,7 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 		return s.objectView(rq, kind, o), 200, nil
 	}
 	if o.ManagedTopic != "" && method != http.MethodGet {
-		return nil, 0, issue(409, "TOPIC_MANAGED_OUTPUT", "请在分析主题的对外输出中调整此服务", "")
+		return nil, 0, issue(409, "TOPIC_MANAGED_OUTPUT", "请在发行管理中调整此服务", "")
 	}
 	if (kind == "topics" || isService(kind)) && (method == http.MethodDelete || method == http.MethodPost &&
 		len(parts) >= 3 && slices.Contains([]string{"publish", "switch", "enable", "disable"}, parts[len(parts)-1])) {
@@ -462,11 +464,8 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 	if kind == "topics" && action == "unit-versions" && len(parts) == 3 && method == http.MethodGet {
 		return s.topicUnitVersions(rq, o), http.StatusOK, nil
 	}
-	if kind == "topics" && action == "api-document" && len(parts) == 3 {
-		return s.manageTopicAPIDoc(rq, o)
-	}
-	if kind == "topics" && action == "releases" {
-		return s.topicReleases(rq, o, parts[3:])
+	if subject := resourceSubject(kind, o.Code); subject != "" && (action == "api-document" || action == "releases") {
+		return s.subjectRequest(rq, subject, parts[2:])
 	}
 	if kind == "scenes" && action == "chains" && len(parts) == 3 {
 		return s.operatorChains(rq, o)
@@ -693,6 +692,7 @@ func (s *Server) deleteResource(rq *request, kind string, o *object) (any, int, 
 		}
 	}
 	if kind == "scenes" {
+		rq.tenant.retireSubject(resourceSubject(kind, o.Code))
 		if _, err := rq.tx.Exec(rq.r.Context(), "DELETE FROM rulehub_scene_effect_cards WHERE tenant_id=$1 AND scene_code=$2", rq.tenant.ID, o.Code); err != nil {
 			return nil, 0, err
 		}
@@ -723,7 +723,7 @@ func resourceDependents(t *tenantState, kind, code string) []reference {
 	result := []reference{}
 	for relatedKind, objects := range t.Resources {
 		for relatedCode, object := range objects {
-			if object.DeletedAt != nil || (kind == "topics" && object.ManagedTopic == code &&
+			if object.DeletedAt != nil || (object.ManagedTopic != "" && object.ManagedTopic == resourceSubject(kind, code) &&
 				!topicOutputSubscribed(t, relatedKind, relatedCode)) {
 				continue
 			}
@@ -967,7 +967,7 @@ func (cfg serviceConfig) topicReference() reference {
 	if cfg.TopicFollowCurrent {
 		cfg.Version = 0
 	}
-	return reference{"topics", cfg.Topic, cfg.Version}
+	return subjectReference(cfg.Topic, cfg.Version)
 }
 
 func (cfg serviceConfig) hasVerifiedOutput() bool {
@@ -989,6 +989,11 @@ func (r reference) snapshot(t *tenantState) *version {
 func (r reference) storedSnapshot(t *tenantState) *version {
 	if r.Version == 0 && t.release != nil {
 		r.Version = t.release.Current[r.Kind+"/"+r.Code]
+	}
+	if r.Version == 0 && r.Kind == kindDatasets {
+		if a := t.latestDataset(r.Code); a != nil {
+			r.Version = a.Revision
+		}
 	}
 	if r.Version == 0 {
 		if o := t.Resources[r.Kind][r.Code]; o != nil && o.CurrentVersion != nil {
@@ -1024,6 +1029,9 @@ func references(kind string, raw json.RawMessage) []reference {
 	return items
 }
 func snapshot(t *tenantState, kind, code string, n int) *version {
+	if kind == kindDatasets {
+		return t.datasetSnapshot(code, n)
+	}
 	o := t.Resources[kind][code]
 	if o == nil || o.DeletedAt != nil {
 		return nil

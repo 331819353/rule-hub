@@ -55,7 +55,7 @@ test('六组导航与十七页路由',async({page,baseURL})=>{
   await expect(page.getByRole('dialog').locator('.chain-node')).not.toHaveCount(0)
   await page.goto('/service-catalog')
   await expect(page).toHaveURL(/\/service-versions$/)
-  // 列表页可直接新建发行版：先选主题，再核对将锁定的版本；只打开不发布。
+  // 列表页可直接新建发行版：先选类型与对象，再核对将锁定的版本；只打开不发布。
   await page.getByRole('button',{name:'新建发行版'}).click()
   const release=page.getByRole('dialog',{name:'新建发行版'})
   await expect(release.getByRole('button',{name:'确认发布'})).toBeDisabled()
@@ -63,7 +63,7 @@ test('六组导航与十七页路由',async({page,baseURL})=>{
   await topic.selectOption(await topic.locator('option').filter({hasText:'rulehub_v3_cross'}).getAttribute('value'))
   await expect(release.getByRole('region',{name:'锁定的版本'})).toContainText('分析主题')
   await release.getByRole('button',{name:'取消'}).click()
-  await page.getByRole('searchbox',{name:'搜索主题'}).fill('rulehub_v3_cross')
+  await page.getByRole('searchbox',{name:'搜索分析主题'}).fill('rulehub_v3_cross')
   await page.getByRole('button',{name:'查看发行版'}).click()
   await expect(page.locator('main')).toContainText('POST')
 })

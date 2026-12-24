@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { APIError, admin, external, stripBase, withBase, type JsonObject } from './api'
 import { PLATFORM_TITLE } from './Brand'
 import { formatListExampleValue, formatParameterValue } from './parameterAssetConfig'
+import { subjectName, type SubjectKind } from './subjects'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, PageHead, TableScroll, useLoad } from './ui'
 
 type Parameter = {
@@ -15,7 +16,7 @@ type Operation = {
   title: string; method: 'GET' | 'POST'; path: string; responseContentType?: string; parameterEndpoint?: string; parameters?: Parameter[]
   constraints?: Array<{ left: string; operator: string; right: string }>; notes: string[]; fields: Field[]; sections?: Section[]; output?: 'conclusions' | 'data' | 'charts'
 }
-type TopicDocument = { name: string; topicCode: string; topicVersion: number; operations: Operation[] }
+type TopicDocument = { kind: SubjectKind; name: string; topicCode: string; topicVersion: number; operations: Operation[] }
 type ManagedDocument = { document: TopicDocument; sharePath: string }
 
 const legacyFieldPattern = /(?:^|\.)(?:evidence|datasets|failedDatasets|partialDatasets|sourceRowCount|serviceVersion|topicVersion|topicCode|queriedAt|requestId|complete|outputType|skills|unitConclusion|unitConclusionStatus|topicConclusionStatus)$/i
@@ -64,6 +65,19 @@ for (const chart of charts) {
   card.innerHTML = chart.html
   container.append(card)
 }`
+
+/** 按对象类别给出数据接口的响应示例：单元使用自己的编码字段，数据集没有章节且只有一个集合。 */
+function responseExample(kind: SubjectKind, output: 'data' | 'charts') {
+  if (kind === 'dataset') return JSON.stringify({
+    requestId: 'req-…', executionId: 'run_…', expiresAt: '2030-01-02T00:00:00Z', serviceVersion: 1, datasetVersion: 1, title: '数据集名称',
+    datasets: [{
+      resultId: 'data', name: '数据集名称', columns: [{ field: 'region', name: '区域', type: 'string' }, { field: 'amount', name: '金额', type: 'decimal' }],
+      rows: [{ region: '华东', amount: '1280.50' }], total: 230, page: 1, pageSize: 100, totalPages: 3,
+    }],
+  }, null, 2)
+  const example = output === 'data' ? dataResponseExample : chartResponseExample
+  return kind === 'unit' ? example.replace('"topicVersion"', '"unitVersion"').replace('主题名称', '单元名称') : example
+}
 
 function isSSEOperation(operation: Operation) {
   return operation.responseContentType?.includes('text/event-stream') || operation.path.endsWith('/conclusions')
@@ -146,7 +160,7 @@ function exampleValue(parameter: Parameter): unknown {
     }
   }
   if (parameter.shape === 'list') return formatListExampleValue([value])
-  if (parameter.shape === 'range') return { min: value }
+  if (parameter.shape === 'range' || parameter.shape === 'filter' && ['date', 'timestamp', 'integer', 'decimal'].includes(parameter.type)) return { min: value }
   return value
 }
 
@@ -155,17 +169,18 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   const codeInput = useRef<HTMLInputElement>(null)
   const [copyFeedback, setCopyFeedback] = useState('')
   const [copiedCurl, setCopiedCurl] = useState('')
+  const kindName = subjectName(document.kind)
 
   const apiBase = new URL(withBase('/'), window.location.origin).href
 
   async function copyTopicCode() {
     try {
       await navigator.clipboard.writeText(document.topicCode)
-      setCopyFeedback('已复制分析主题编码。')
+      setCopyFeedback(`已复制${kindName}编码。`)
     } catch {
       codeInput.current?.focus()
       codeInput.current?.select()
-      setCopyFeedback('已选中分析主题编码，可手动复制。')
+      setCopyFeedback(`已选中${kindName}编码，可手动复制。`)
     }
   }
 
@@ -179,16 +194,16 @@ function DocumentContent({ document }: { document: TopicDocument }) {
   }
 
   return <div className="card-stack topic-api-document">
-    <Card icon={BookOpen} title={document.name} actions={<Badge>主题 v{document.topicVersion}</Badge>}>
+    <Card icon={BookOpen} title={document.name} actions={<Badge>{kindName} v{document.topicVersion}</Badge>}>
       <div className="fields">
         <div className="topic-api-meta">
           <div className="topic-api-code-field">
             <div className="actions topic-api-toolbar">
-              <label className="field" htmlFor={codeId}><span>分析主题编码</span>
+              <label className="field" htmlFor={codeId}><span>{kindName}编码</span>
                 <input id={codeId} ref={codeInput} className="topic-api-code" value={document.topicCode}
                   readOnly onFocus={event => event.currentTarget.select()} />
               </label>
-              <Button onClick={() => void copyTopicCode()}><Copy size={16} aria-hidden="true" />复制主题编码</Button>
+              <Button onClick={() => void copyTopicCode()}><Copy size={16} aria-hidden="true" />复制编码</Button>
             </div>
             {copyFeedback && <small className="topic-api-feedback" role="status">{copyFeedback}</small>}
           </div>
@@ -197,7 +212,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
         <Guidance className="topic-api-auth">
           <p>接口采用<strong>长期账号密码换票</strong>鉴权（无固定过期天数，直至手动撤销）：</p>
           <p>1. 调用 <code>POST /api/v1/auth/token</code> 提交 <code>{'{"username":"<USERNAME>","password":"<PASSWORD>"}'}</code>，获取临时访问票据 <code>accessToken</code>（默认 1 小时有效，到期可重新换票）。</p>
-          <p>2. 调用各接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）。结论、数据、图形卡片是各自独立的接口：结论以 SSE（<code>text/event-stream</code>）流式输出，数据与图形卡片返回 JSON，数据支持分页。</p>
+          <p>2. 调用各接口时在请求头携带 <code>Authorization: Bearer &lt;ACCESS_TOKEN&gt;</code>（兼容 <code>X-API-Key: &lt;ACCESS_TOKEN&gt;</code>）。{document.kind === 'dataset' ? '数据集只提供数据接口，返回 JSON，支持分页。' : <>结论、数据、图形卡片是各自独立的接口：结论以 SSE（<code>text/event-stream</code>）流式输出，数据与图形卡片返回 JSON，数据支持分页。</>}</p>
         </Guidance>
       </div>
     </Card>
@@ -205,7 +220,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
       const parameters = operation.parameters ?? []
       const sse = isSSEOperation(operation)
       const example: JsonObject = {
-        params: Object.fromEntries(parameters.map(parameter => [parameter.name, exampleValue(parameter)])),
+        params: Object.fromEntries(parameters.filter(parameter => document.kind !== 'dataset' || parameter.required || parameter.shape !== 'filter').map(parameter => [parameter.name, exampleValue(parameter)])),
         ...(operation.output === 'data' ? { page: 1, pageSize: 100 } : {}),
       }
       const opKey = `${operation.method} ${operation.path}`
@@ -260,7 +275,7 @@ function DocumentContent({ document }: { document: TopicDocument }) {
               </>}
               {(operation.output === 'data' || operation.output === 'charts') && <>
                 <h3>响应示例</h3>
-                <pre className="topic-api-code-block">{operation.output === 'data' ? dataResponseExample : chartResponseExample}</pre>
+                <pre className="topic-api-code-block">{responseExample(document.kind, operation.output)}</pre>
                 {operation.output === 'charts' && <>
                   <h3>嵌入示例</h3>
                   <p className="muted">每张图各有一张完整卡片，可全部展示，也可只取其中几张。</p>
@@ -356,7 +371,7 @@ export function SharedTopicAPIDocument() {
 
   return <main className="shared-topic-api-document">
     <PageHead title={`${PLATFORM_TITLE} · 对外接口文档`}
-      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '分析主题的结论、数据与图形卡片接口'}
+      description={result.data ? `${result.data.name}（v${result.data.topicVersion}）` : '对外数据、结论与图形卡片接口'}
       actions={<a className="button" href={withBase('/topics')}>进入{PLATFORM_TITLE}</a>} />
     {unavailable ? <Card><Empty>接口文档链接无效或已撤销。</Empty></Card>
       : result.loading ? <Loading shape="detail" label="正在读取接口文档" />

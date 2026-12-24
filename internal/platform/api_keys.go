@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -108,7 +107,7 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 		return nil, 0, invalid("名称须为 1 至 100 个字符", "/name")
 	}
 	if len(input.Topics) < 1 || len(input.Topics) > 100 {
-		return nil, 0, invalid("请选择 1 至 100 个已发布的分析主题", "/topics")
+		return nil, 0, invalid("请选择 1 至 100 个已开放对外接口的对象", "/topics")
 	}
 	username := strings.TrimSpace(input.Username)
 	if username == "" {
@@ -138,8 +137,11 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 	// Acquire tenant write locks in a consistent order when one key spans scopes.
 	slices.SortFunc(input.Topics, func(a, b keyTopicRequest) int { return strings.Compare(a.Scope, b.Scope) })
 	for _, entry := range input.Topics {
-		if !codePattern.MatchString(entry.Scope) || !codePattern.MatchString(entry.Code) || topics[entry.Code] != "" {
-			return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
+		if err := entry.normalize(); err != nil {
+			return nil, 0, err
+		}
+		if topics[entry.Code] != "" {
+			return nil, 0, invalid("同一类对象的编码在同一个 API Key 中须唯一", "/topics")
 		}
 		scope := scopes[entry.Scope]
 		if scope == nil {
@@ -152,9 +154,9 @@ func (s *Server) createAPIKey(rq *request) (any, int, error) {
 			}
 			scopes[entry.Scope] = scope
 		}
-		topic := scope.Resources["topics"][entry.Code]
+		topic := scope.subject(entry.Code)
 		if !topicHasAPIOutput(scope, topic) {
-			return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "请为所选主题发布至少一种对外输出", "/topics")
+			return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "所选对象还没有对外开放的发行版，请先在发行管理中发布", "/topics")
 		}
 		binding, err := provisionKeyCaller(rq, scope, topic, entry, name)
 		if err != nil {
@@ -229,7 +231,7 @@ func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
 	nextBindings := existing.Bindings
 	if input.Topics != nil {
 		if len(input.Topics) < 1 || len(input.Topics) > 100 {
-			return nil, 0, invalid("请选择 1 至 100 个已发布的分析主题", "/topics")
+			return nil, 0, invalid("请选择 1 至 100 个已开放对外接口的对象", "/topics")
 		}
 		scopeSet := map[string]bool{}
 		for _, sc := range existing.Topics {
@@ -237,11 +239,11 @@ func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
 				scopeSet[sc] = true
 			}
 		}
-		for _, entry := range input.Topics {
-			if !codePattern.MatchString(entry.Scope) || !codePattern.MatchString(entry.Code) {
-				return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
+		for i := range input.Topics {
+			if err := input.Topics[i].normalize(); err != nil {
+				return nil, 0, err
 			}
-			scopeSet[entry.Scope] = true
+			scopeSet[input.Topics[i].Scope] = true
 		}
 		scopeIDs := make([]string, 0, len(scopeSet))
 		for sc := range scopeSet {
@@ -263,12 +265,12 @@ func (s *Server) updateAPIKey(rq *request, keyID string) (any, int, error) {
 		nextBindings = make(map[string]keyBinding, len(input.Topics))
 		for _, entry := range input.Topics {
 			if nextTopics[entry.Code] != "" {
-				return nil, 0, invalid("主题编码须有效且在同一个 API Key 中唯一", "/topics")
+				return nil, 0, invalid("同一类对象的编码在同一个 API Key 中须唯一", "/topics")
 			}
 			scope := scopes[entry.Scope]
-			topic := scope.Resources["topics"][entry.Code]
+			topic := scope.subject(entry.Code)
 			if !topicHasAPIOutput(scope, topic) {
-				return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "请为所选主题发布至少一种对外输出", "/topics")
+				return nil, 0, issue(422, "TOPIC_OUTPUT_UNAVAILABLE", "所选对象还没有对外开放的发行版，请先在发行管理中发布", "/topics")
 			}
 			if prevBinding, kept := existing.Bindings[entry.Code]; kept && existing.Topics[entry.Code] == entry.Scope && (entry.CallerID == "" || entry.CallerID == prevBinding.CallerID) && prevBinding.sameReleases(entry.Versions) {
 				nextBindings[entry.Code] = prevBinding
@@ -422,7 +424,7 @@ func topicHasAPIOutput(scope *tenantState, topic *object) bool {
 
 func currentTopicService(t *tenantState, topic *object, kind string) (*object, *version, serviceConfig) {
 	var empty serviceConfig
-	topicVersion := (reference{"topics", topic.Code, 0}).storedSnapshot(t)
+	topicVersion := subjectReference(topic.Code, 0).storedSnapshot(t)
 	if topicVersion == nil {
 		return nil, nil, empty
 	}
@@ -505,8 +507,10 @@ func (s *Server) topicReadVersion(rq *request, kind string) (int, error) {
 }
 
 func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
-	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	_, parts, ok := parseSubjectPath(rq.r.URL.Path)
+	if !ok {
+		return nil, missing()
+	}
 	// 旧的规则接口已下线。
 	if len(parts) >= 2 && parts[1] == "rules" {
 		return nil, missing()
@@ -519,22 +523,27 @@ func (s *Server) externalTopic(rq *request) (result body, resultErr error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.externalTopicKey(rq, claims.KeyID, claims.TokenVersion)
+	result, resultErr = s.externalTopicKey(rq, claims.KeyID, claims.TokenVersion)
+	// 调用日志已按统一的字段写入，之后再换成单元或数据集自己的字段名称。
+	nameSubjectFields(rq.r.URL.Path, result)
+	return result, resultErr
 }
 
 // externalTopicKey authenticates an active long-lived API Key by its verified
 // ticket claims (keyID + tokenVersion) or server-side async worker identity.
 func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (result body, resultErr error) {
 	start := time.Now().UTC()
-	path := strings.TrimPrefix(rq.r.URL.Path, topicAPI)
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	subject, parts, ok := parseSubjectPath(rq.r.URL.Path)
+	if !ok {
+		return nil, missing()
+	}
 	// 旧的规则接口已下线。
 	if len(parts) >= 2 && parts[1] == "rules" {
 		return nil, missing()
 	}
 	topicCode := ""
 	if codePattern.MatchString(parts[0]) {
-		topicCode = parts[0]
+		topicCode = subjectKey(subject, parts[0])
 	}
 	operation := "unknown"
 	output := serviceOutput("")
@@ -569,9 +578,9 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	if !key.active() || (tokenVersion > 0 && key.TokenVersion != tokenVersion) {
 		return nil, invalidTicket()
 	}
-	discovery := rq.r.Method == http.MethodGet && (path == "" || path == "/")
+	discovery := rq.r.Method == http.MethodGet && len(parts) == 1 && parts[0] == ""
 	if !discovery && topicCode == "" {
-		return nil, invalid("请在接口路径中指定分析主题编码", "/topicCode")
+		return nil, invalid("请在接口路径中指定"+subjectNames[subject]+"编码", "/"+subject+"Code")
 	}
 	scope := key.Topics[topicCode]
 	if !discovery && scope == "" {
@@ -587,7 +596,7 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	}
 	if discovery {
 		operation = "discovery"
-		return s.discoverKeyTopics(rq, key)
+		return s.discoverKeyTopics(rq, key, subject)
 	}
 
 	if len(parts) == 3 && parts[1] == "jobs" && rq.r.Method == http.MethodGet {
@@ -667,6 +676,16 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	}()
 
 	switch {
+	case subject == subjectDataset && output == outputData:
+		if len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet {
+			return s.datasetSearchContract(rq, release)
+		}
+		if len(parts) == 2 && rq.r.Method == http.MethodPost {
+			return s.queryDataset(rq, c, service, release, topicCode)
+		}
+		return nil, missing()
+	case subject == subjectDataset:
+		return nil, issue(409, "OUTPUT_TYPE_UNAVAILABLE", "数据集只提供「数据」接口 /data", "")
 	case len(parts) == 3 && parts[2] == "parameters" && rq.r.Method == http.MethodGet:
 		return s.serviceSearchContract(rq, service, allowed, explicit, topicCode)
 	case len(parts) == 2 && kind == "conclusion-services" && rq.r.Method == http.MethodPost:
@@ -675,8 +694,6 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 		return nil, missing()
 	}
 }
-
-func topicAPIPath(code string) string { return topicAPI + "/" + url.PathEscape(code) }
 
 // callFailure 返回写入调用日志的失败阶段、对外说明与内部原因。内部原因只在它与对外说明不同时记录，仅管理员可见。
 func callFailure(stage string, err error, p *problem) (string, string, any) {

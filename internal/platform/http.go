@@ -391,7 +391,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, http.StatusOK, data)
 		return
 	}
-	if r.URL.Path == topicAPI || strings.HasPrefix(r.URL.Path, topicAPI+"/") {
+	if _, _, external := parseSubjectPath(r.URL.Path); external {
 		data, err := s.externalTopic(rq)
 		if rq.sseStarted {
 			return

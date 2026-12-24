@@ -36,6 +36,8 @@ type releaseCandidate struct {
 	// Assets 是各单元与链路用到的数据集和算子版本。
 	Assets   []releaseAsset `json:"assets"`
 	Problems []string       `json:"problems,omitempty"`
+	// Dataset 是数据集单独对外时可公开的字段与默认选择。
+	Dataset *datasetContract `json:"dataset,omitempty"`
 	// Changed 为假表示与当前 Release 锁定的版本完全相同。
 	Changed bool   `json:"changed"`
 	Digest  string `json:"digest"`
@@ -62,21 +64,19 @@ func managedService(t *tenantState, topicCode string) *object {
 // releaseCandidate 汇总主题最新版本及其单元、链路的最新版本，并列出不能发布的原因。
 func (s *Server) releaseCandidate(rq *request, o *object, types []string) (releaseCandidate, error) {
 	out := releaseCandidate{Units: []releaseUnit{}, Assets: []releaseAsset{}}
-	topicVersion := (reference{"topics", o.Code, 0}).storedSnapshot(rq.tenant)
-	if topicVersion == nil {
-		out.Problems = append(out.Problems, "分析主题还没有发布版本，请先在主题页发布。")
+	kind, code := splitSubject(o.Code)
+	if kind == subjectDataset {
+		return s.datasetCandidate(rq, code)
+	}
+	topic, number, problem, err := releaseTopic(rq.tenant, o)
+	if err != nil {
+		return out, err
+	}
+	if problem != "" {
+		out.Problems = append(out.Problems, problem)
 		return out, nil
 	}
-	out.TopicVersion = topicVersion.Version
-	draft, err := topicDraftConfig(topicVersion.Config)
-	if err != nil {
-		return out, err
-	}
-	topic, err := configDecode[topicConfig](draft)
-	if err != nil {
-		return out, err
-	}
-	topic.followLatest()
+	out.TopicVersion = number
 	for _, section := range topic.Sections {
 		unit := releaseUnit{SectionCode: section.Code, Title: section.Title, Code: section.Scene}
 		source := rq.tenant.Resources["scenes"][section.Scene]
@@ -140,7 +140,11 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		return out, nil
 	}
 	// 计划由设计思路与单元版本推出，不另外要求确认，因此不计入摘要。
-	locked, planned := s.freezeOutputPlan(rq, o.Code, raw)
+	// 单元单独对外时直接返回单元自己的结果，没有主题综合，也就没有输出计划。
+	locked, planned := raw, true
+	if kind == subjectTopic {
+		locked, planned = s.freezeOutputPlan(rq, o.Code, raw)
+	}
 	if !planned {
 		out.Problems = append(out.Problems, "主题还没有与当前设计思路和单元版本对应的输出计划，请在主题页重新编排一次结论，完成后即可发布。")
 		return out, nil
@@ -168,7 +172,7 @@ func lockedVersions(t *tenantState, topicCode string, release *version) (int, []
 	}
 	number := cfg.Version
 	if number == 0 && release.Manifest != nil {
-		number = release.Manifest.Current["topics/"+topicCode]
+		number = release.Manifest.Current[subjectReference(topicCode, 0).Kind+"/"+subjectReference(topicCode, 0).Code]
 	}
 	var raw json.RawMessage
 	if stored := t.Resources["topics"][topicCode]; stored != nil && stored.Versions[number] != nil {
@@ -214,7 +218,9 @@ func releaseView(t *tenantState, topicCode string, service *object, v *version) 
 		if stored := t.Resources["topics"][topicCode]; stored != nil && stored.Versions[number] != nil {
 			raw = stored.Versions[number].Config
 		}
-		if topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(raw)); err == nil && topic.Compiled != nil {
+		if cfg.Dataset != nil {
+			out["outputTypes"], out["dataset"] = []string{resultData}, cfg.Dataset
+		} else if topic, err := configDecode[topicConfig](cfg.lockedTopicConfig(raw)); err == nil && topic.Compiled != nil {
 			out["outputTypes"] = topic.Outputs.allowed()
 		}
 	}
@@ -223,13 +229,17 @@ func releaseView(t *tenantState, topicCode string, service *object, v *version) 
 
 // buildRelease 用锁定的主题配置生成受管结论服务的一个版本，并在副本中按正式调用的规则校验。
 func (s *Server) buildRelease(rq *request, o *object, candidate releaseCandidate, number int) (*version, error) {
-	topicVersion := (reference{"topics", o.Code, candidate.TopicVersion}).storedSnapshot(rq.tenant)
+	topicRef := subjectReference(o.Code, candidate.TopicVersion)
+	topicVersion := topicRef.storedSnapshot(rq.tenant)
 	topic, err := configDecode[topicConfig](candidate.locked)
 	if err != nil || topicVersion == nil {
 		return nil, missing()
 	}
-	topicRef := reference{"topics", o.Code, candidate.TopicVersion}
-	manifest := &releaseManifest{Current: map[string]int{"topics/" + o.Code: candidate.TopicVersion}, Dependencies: []releaseDependency{dependencyAt(topicRef, topicVersion)}, Assets: candidate.Assets}
+	manifest := &releaseManifest{Current: map[string]int{topicRef.Kind + "/" + topicRef.Code: candidate.TopicVersion}, Assets: candidate.Assets}
+	// 单元单独对外时它自身就是下面加入的单元依赖。
+	if topicRef.Kind != "scenes" {
+		manifest.Dependencies = append(manifest.Dependencies, dependencyAt(topicRef, topicVersion))
+	}
 	for _, unit := range candidate.Units {
 		manifest.Current["scenes/"+unit.Code] = unit.Version
 		if unit.Chain > 0 {
@@ -312,7 +322,7 @@ func (s *Server) publicSections(t *tenantState, topic topicConfig) ([]publicSect
 	return public, nil
 }
 
-// topicReleases 处理主题的 Release：GET 列出历史与待发布内容；POST 发布；POST {n}/activate 切换生效版本；POST deactivate 停止对外。
+// topicReleases 处理主题、单元或数据集的 Release：GET 列出历史与待发布内容；POST 发布；POST {n}/activate 切换生效版本；POST deactivate 停止对外。
 func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int, error) {
 	service := managedService(rq.tenant, o.Code)
 	if len(parts) == 0 && rq.r.Method == http.MethodGet {
@@ -362,6 +372,8 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 		Digest      string   `json:"digest"`
 		OutputTypes []string `json:"outputTypes"`
 		ChangeNote  string   `json:"changeNote"`
+		// Dataset 是数据集公开的字段与可筛选的字段，其他对象不能传入。
+		Dataset *datasetSelection `json:"dataset,omitempty"`
 	}
 	if err := rq.decode(&input); err != nil {
 		return nil, 0, err
@@ -376,7 +388,11 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 		if len(key) == 0 || len(key) > 128 {
 			return nil, 0, invalid("发布需要有效的 Idempotency-Key", "")
 		}
-		if done, ok := o.Publications[scope]; ok {
+		ledger := subjectLedger(rq.tenant, o)
+		if ledger == nil {
+			ledger = &object{}
+		}
+		if done, ok := ledger.Publications[scope]; ok {
 			if done.Fingerprint != hash {
 				return nil, 0, issue(409, "IDEMPOTENCY_CONFLICT", "幂等键已用于其他发布内容", "")
 			}
@@ -425,7 +441,11 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 		}
 	}
 	if occupied := rq.tenant.Resources["conclusion-services"][o.Code]; occupied != nil && service == nil && occupied.DeletedAt == nil {
-		return nil, 0, issue(409, "TOPIC_OUTPUT_CODE_CONFLICT", "主题编码与已有结论服务重名，请使用其他主题编码", "")
+		return nil, 0, issue(409, "TOPIC_OUTPUT_CODE_CONFLICT", "编码与已有结论服务重名，请使用其他编码", "")
+	}
+	isDataset := subjectReference(o.Code, 0).Kind == kindDatasets
+	if input.Dataset != nil && !isDataset {
+		return nil, 0, invalid("只有数据集可以选择公开字段", "/dataset")
 	}
 	types := (&topicOutputs{Types: input.OutputTypes}).allowed()
 	// 待发布内容以默认类型计算摘要供确认，所选类型只影响锁定的配置。
@@ -441,9 +461,11 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 	if shown.Digest != input.Digest {
 		return nil, 0, issue(409, "RELEASE_CHANGED", "将要锁定的版本已变化，请重新核对后发布", "/digest")
 	}
-	candidate, err := s.releaseCandidate(rq, o, types)
-	if err != nil {
-		return nil, 0, err
+	candidate := shown
+	if !isDataset {
+		if candidate, err = s.releaseCandidate(rq, o, types); err != nil {
+			return nil, 0, err
+		}
 	}
 	number := 1
 	if service != nil {
@@ -451,7 +473,12 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 			number = max(number, n+1)
 		}
 	}
-	release, err := s.buildRelease(rq, o, candidate, number)
+	var release *version
+	if isDataset {
+		release, err = s.buildDatasetRelease(rq, o, candidate, input.Dataset, number)
+	} else {
+		release, err = s.buildRelease(rq, o, candidate, number)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -470,14 +497,18 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 	service.OwnerID, service.Versions[number] = o.OwnerID, release
 	service.CurrentVersion, service.Config = &release.Version, release.Config
 	service.DraftRevision++
-	if o.Publications == nil {
-		o.Publications = map[string]publication{}
+	ledger := subjectLedger(rq.tenant, o)
+	if ledger.Publications == nil {
+		ledger.Publications = map[string]publication{}
 	}
-	o.Publications[scope] = publication{Fingerprint: hash, Version: number}
+	ledger.Publications[scope] = publication{Fingerprint: hash, Version: number}
 	rq.tenant.ReleaseRevision++
 	rq.audit("topic.release.publish", o.Code)
-	if err := s.warmRelease(rq, o.Code, service, release); err != nil {
-		return nil, 0, err
+	// 数据集没有结论，不需要预先生成成品。
+	if !isDataset {
+		if err := s.warmRelease(rq, o.Code, service, release); err != nil {
+			return nil, 0, err
+		}
 	}
 	return body{"version": number, "currentVersion": number}, 200, nil
 }
