@@ -97,7 +97,8 @@ func rollupCell(v any) string {
 // 任何缺值、越界或不完整的分组均阻断输出，不能用截断的集合做跨源计算。
 func (target ResultTarget) ReadRollups(ctx context.Context, password string, r ResultTable, t engine.Table, blocks []engine.QueryBlock) (map[string][]engine.Rollup, error) {
 	cfg := target.config
-	if !SharedBusinessTarget(cfg) {
+	// SQL 数据集没有可冻结的物理表，不参与下推汇总。
+	if !SharedBusinessTarget(cfg) || r.Query != nil {
 		return nil, ErrUnsupported
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -157,14 +158,14 @@ func (target ResultTarget) ReadRollups(ctx context.Context, password string, r R
 	var err error
 	if cfg.ConnectorType == "oracle" {
 		err = withOracleResult(ctx, cfg, password, func(q oracleQuery) error {
-			if _, _, e := oracleResultRelation(q, r, t); e != nil {
+			if _, _, e := oracleResultRelation(q, nil, cfg, r, t); e != nil {
 				return e
 			}
 			return run(q)
 		})
 	} else if mysqlProtocol(cfg.ConnectorType) {
 		err = withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
-			if _, e := currentMySQLResult(ctx, q, cfg, r, t); e != nil {
+			if _, _, e := currentMySQLResult(ctx, q, cfg, r, t); e != nil {
 				return e
 			}
 			return run(func(sql string, args []any, visit func([]driver.Value) error) error {

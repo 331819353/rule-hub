@@ -97,7 +97,10 @@ func (target ResultTarget) runPilot(ctx context.Context, password, profile, peri
 			if !SharedSchema("oracle", b.Relation.Schema) || b.Relation.Table != name || b.Table.OrganizationFieldID != "" || len(b.Table.Fields) != len(b.Relation.Columns) {
 				return ErrResultTableChanged
 			}
-			_, current, err := oracleResultRelation(q, b.Relation, b.Table)
+			if b.Relation.Query != nil {
+				return ErrUnsupported
+			}
+			_, current, err := oracleResultRelation(q, nil, target.config, b.Relation, b.Table)
 			if err != nil {
 				return err
 			}

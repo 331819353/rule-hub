@@ -154,11 +154,13 @@ function inputField(path: string): Field {
  * 提供 onExternalChange 时可移除并随数据集保存（external 为移除的字段标识）。对外参数不再
  * 作为预览过滤项；预览时如需过滤，在“数据示例”中添加比较条件，只影响本次示例。
  */
-export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,queryInputFormats,disabled,parameterFields,filterFields,savedFilter,unavailable,external=[],onExternalChange}: {
+export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,queryInputFormats,disabled,parameterFields,filterFields,savedFilter,unavailable,external=[],onExternalChange,statement}: {
   base:string; csrf:string; body:{spec:unknown}|{id:string}; fields:Field[]; parameters?:TrialParameters; disabled?:boolean
   queryInputs?:string[]; queryInputFormats?:QueryInputFormats
   parameterFields?:ReactNode; filterFields?:ReactNode; savedFilter?:ReactNode; unavailable?:boolean
   external?:string[]; onExternalChange?:(next:string[])=>void
+  /** SQL 数据集：参数由语句决定并在独立卡片中列出，这里只提供试算值。 */
+  statement?:boolean
 }) {
   const [filters,setFilters] = useState<TrialFilter[]>([])
   const [values,setValues] = useState<Record<string,string>>({})
@@ -236,7 +238,7 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
   // 数据过滤只属于定制数据集（过滤条件、统一参数）；直取接口的默认值是对外参数的取值，放在对外参数卡片里。
   const definition = !!(savedFilter || filterFields || Object.keys(parameters).length)
   return <>
-    <Card icon={ListFilter} title="对外参数" subtitle={(api?'接口入参 ':'字段 ')+shown.length+(hidden.length?' · 已移除 '+hidden.length:'')} help={externalHelp}
+    {!statement && <Card icon={ListFilter} title="对外参数" subtitle={(api?'接口入参 ':'字段 ')+shown.length+(hidden.length?' · 已移除 '+hidden.length:'')} help={externalHelp}
       actions={removable && !!hidden.length && <div className="dataset-trial-restore">
         <Select label="恢复字段" value="" onChange={e=>onExternalChange!(external.filter(k=>k!==e.target.value))}>
           <option value="">{'已移除 '+hidden.length+' 项，选择后恢复'}</option>
@@ -256,8 +258,8 @@ export function DatasetPreview({base,csrf,body,fields,parameters={},queryInputs,
         })}
       </ul> : <p className="muted" role="status">{api ? '该接口没有业务入参。' : '没有对外参数。'}</p>}
       {parameterFields && <fieldset disabled={unavailable} className="hub-fieldset dataset-external-defaults">{parameterFields}</fieldset>}
-    </Card>
-    {definition && <Card icon={ListFilter} title="数据过滤" help={filterFields ? '过滤条件随数据集保存，可使用未保留的上游字段。' : '已保存的过滤条件；试算参数只影响本次数据示例。'}>
+    </Card>}
+    {definition && <Card icon={ListFilter} title={statement ? '试算参数' : '数据过滤'} help={statement ? '试算值只影响本次数据示例，留空时使用默认值。' : filterFields ? '过滤条件随数据集保存，可使用未保留的上游字段。' : '已保存的过滤条件；试算参数只影响本次数据示例。'}>
       <fieldset disabled={unavailable} className="hub-fieldset hub-stack dataset-trial">
         {savedFilter}
         {filterFields}

@@ -18,7 +18,21 @@ import (
 
 type oracleQuery func(string, []any, func([]driver.Value) error) error
 
+// oracleColumnType 是查询结果中一列的名称与类型，类型采用数据字典的写法。
+type oracleColumnType struct {
+	name, native     string
+	precision, scale int
+}
+
+// oracleDescribe 执行查询但只返回结果列的定义。
+type oracleDescribe func(string, []any) ([]oracleColumnType, error)
+
 func withOracleResult(ctx context.Context, cfg Config, password string, run func(oracleQuery) error) error {
+	return withOracleSession(ctx, cfg, password, func(query oracleQuery, _ oracleDescribe) error { return run(query) })
+}
+
+// withOracleSession 在同一个只读事务内提供取数与读取结果列定义两种能力。
+func withOracleSession(ctx context.Context, cfg Config, password string, run func(oracleQuery, oracleDescribe) error) error {
 	if cfg.ConnectorType != "oracle" {
 		return ErrUnsupported
 	}
@@ -31,12 +45,15 @@ func withOracleResult(ctx context.Context, cfg Config, password string, run func
 		if _, err := conn.ExecContext(operation, "SET TRANSACTION READ ONLY", nil); err != nil {
 			return err
 		}
-		return run(func(query string, args []any, visit func([]driver.Value) error) error {
+		open := func(query string, args []any) (driver.Rows, error) {
 			binds := make([]driver.NamedValue, len(args))
 			for i, value := range args {
 				binds[i] = driver.NamedValue{Ordinal: i + 1, Value: value}
 			}
-			rows, err := conn.QueryContext(operation, query, binds)
+			return conn.QueryContext(operation, query, binds)
+		}
+		return run(func(query string, args []any, visit func([]driver.Value) error) error {
+			rows, err := open(query, args)
 			if err != nil {
 				return err
 			}
@@ -53,6 +70,25 @@ func withOracleResult(ctx context.Context, cfg Config, password string, run func
 					return err
 				}
 			}
+		}, func(query string, args []any) ([]oracleColumnType, error) {
+			rows, err := open(query, args)
+			if err != nil {
+				return nil, err
+			}
+			defer rows.Close()
+			typed, ok := rows.(interface {
+				driver.RowsColumnTypeDatabaseTypeName
+				driver.RowsColumnTypePrecisionScale
+			})
+			if !ok {
+				return nil, ErrUnsupported
+			}
+			columns := make([]oracleColumnType, len(rows.Columns()))
+			for i, name := range rows.Columns() {
+				precision, scale, _ := typed.ColumnTypePrecisionScale(i)
+				columns[i] = oracleColumnType{name: name, native: oracleNativeType(typed.ColumnTypeDatabaseTypeName(i)), precision: int(precision), scale: int(scale)}
+			}
+			return columns, nil
 		})
 	})
 }
@@ -179,15 +215,28 @@ func oracleIdentifier(name string) string {
 	return `"` + name + `"`
 }
 
-func oracleResultRelation(query oracleQuery, registered ResultTable, table engine.Table) (string, ResultTable, error) {
+// oracleResultRelation 返回 FROM 之后的来源、来源自带的绑定参数和当前结构。
+// 绑定按编号引用，来源参数占用最前面的编号，调用方在其后继续追加。
+func oracleResultRelation(query oracleQuery, describe oracleDescribe, cfg Config, registered ResultTable, table engine.Table) (sqlSource, ResultTable, error) {
+	if registered.Query != nil {
+		current, source, err := describeOracleQuery(query, describe, cfg, registered)
+		if err != nil {
+			return source, current, err
+		}
+		// 组织范围的编号从 1 开始，与语句参数冲突。SQL 数据集不设组织字段，出现时视为定义损坏。
+		if table.OrganizationFieldID != "" {
+			return source, current, ErrResultTableChanged
+		}
+		return sqlSource{text: source.from(), args: source.args}, current, ValidateResultDefinition(registered, current, table)
+	}
 	current, err := describeOracleResult(query, registered.Relation)
 	if errors.Is(err, ErrResultTableNotFound) || errors.Is(err, ErrResultTableKey) {
-		return "", ResultTable{}, ErrResultTableChanged
+		return sqlSource{}, ResultTable{}, ErrResultTableChanged
 	}
 	if err != nil {
-		return "", ResultTable{}, err
+		return sqlSource{}, ResultTable{}, err
 	}
-	return oracleIdentifier(registered.Schema) + "." + oracleIdentifier(registered.Table), current, ValidateResultDefinition(registered, current, table)
+	return sqlSource{text: oracleIdentifier(registered.Schema) + "." + oracleIdentifier(registered.Table)}, current, ValidateResultDefinition(registered, current, table)
 }
 
 func oracleZonedTimestamp(nativeType string) bool {
@@ -261,8 +310,8 @@ func oracleSourceValue(value driver.Value, kind, nativeType string) (any, error)
 }
 
 func scanOracleResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, fields []engine.Field, orgs []string, limit int, conditions []engine.Condition, visit func(engine.RawRow) error) error {
-	return withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
-		relation, current, err := oracleResultRelation(query, registered, table)
+	return withOracleSession(ctx, registered.session(cfg), password, func(query oracleQuery, describe oracleDescribe) error {
+		relation, current, err := oracleResultRelation(query, describe, cfg, registered, table)
 		if err != nil {
 			return err
 		}
@@ -280,14 +329,15 @@ func scanOracleResult(ctx context.Context, cfg Config, password string, register
 			order = append(order, column)
 		}
 		scope, args := oracleOrganizationScope(table, orgs)
+		args = append(relation.args, args...)
 		filters, args := resultPredicates(table, current.Columns, conditions, true, args)
 		if len(filters) > 0 {
 			scope += " AND " + strings.Join(filters, " AND ")
 		}
-		sql := "SELECT " + strings.Join(columns, ", ") + " FROM " + relation + " WHERE " + scope +
+		sql := "SELECT " + strings.Join(columns, ", ") + " FROM " + relation.text + " WHERE " + scope +
 			" ORDER BY " + strings.Join(order, ", ") + resultRowLimit(limit, true)
 		count := 0
-		return query(sql, args, func(values []driver.Value) error {
+		return registered.failure(query(sql, args, func(values []driver.Value) error {
 			if limit > 0 && count == limit {
 				return ErrResultTableScanLimit
 			}
@@ -301,36 +351,37 @@ func scanOracleResult(ctx context.Context, cfg Config, password string, register
 				row[field.ID] = value
 			}
 			return visit(row)
-		})
+		}))
 	})
 }
 
 func readOracleValues(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {
 	result := []any{}
-	err := withOracleResult(ctx, cfg, password, func(query oracleQuery) error {
-		relation, current, err := oracleResultRelation(query, registered, table)
+	err := withOracleSession(ctx, registered.session(cfg), password, func(query oracleQuery, describe oracleDescribe) error {
+		relation, current, err := oracleResultRelation(query, describe, cfg, registered, table)
 		if err != nil {
 			return err
 		}
 		column := oracleIdentifier(field.ColumnName)
 		scope, args := oracleOrganizationScope(table, orgs)
+		args = append(relation.args, args...)
 		if page.Sample {
 			scope += " AND " + column + " IS NOT NULL"
 			if field.Type == "string" {
 				scope += " AND LENGTHB(" + column + ") <= 4096"
 			}
 		}
-		sql := "SELECT DISTINCT " + column + " FROM " + relation + " WHERE " + scope +
+		sql := "SELECT DISTINCT " + column + " FROM " + relation.text + " WHERE " + scope +
 			" ORDER BY 1 NULLS LAST OFFSET " + strconv.Itoa(page.Offset) +
 			" ROWS FETCH NEXT " + strconv.Itoa(page.Limit) + " ROWS ONLY"
 		nativeType := resultNativeTypes(current.Columns)[field.ColumnName]
-		return query(sql, args, func(row []driver.Value) error {
+		return registered.failure(query(sql, args, func(row []driver.Value) error {
 			value, err := oracleSourceValue(row[0], field.Type, nativeType)
 			if err == nil {
 				result = append(result, value)
 			}
 			return err
-		})
+		}))
 	})
 	return result, err
 }

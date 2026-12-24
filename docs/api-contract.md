@@ -905,6 +905,7 @@ datasource("订单")
     "name": "城市销售额",
     "chain": "datasource(\"sales\").filter(\"region\",\"华东\").group(\"city\").sum(\"amount\").sort(\"desc\")",
     "precision": 2,
+| `POST /datasets/sql-draft` | 解析 SQL 数据集。请求体 `{sourceId,text,parameters:[{name,label?,type,shape?,default?,parameterId?}]}`，返回 `{code,name,category,tags,parameters,fields:[{id,name,description,unit,columnName,type}],error?}`。只识别输出列，不保存定义。同名统一参数自动关联并以 `matched` 标记。语句未通过检查返回 400（`/sql/text`）；数据库拒绝执行时返回 200、`error` 与空 `fields`，便于先修正参数类型。仅数据源负责人可用，不支持接口数据源 |
     "unit": "元"
   }
 }
@@ -918,6 +919,8 @@ datasource("订单")
 {
   "definition": {
     "code": "customer_rank", "name": "客户应收排名", "category": "order",
+SQL 数据集使用 `kind=sql`，`spec.sql` 为 `{sourceId,text,parameters}`，`parent` 由服务端设置。语句只能是一条 `SELECT` 查询，并且只能读取数据源所连接的库或 Schema。语句以 `:名称` 声明参数，取值按类型绑定，不拼接到语句中；`shape=list` 的参数用于 `IN (:名称)`。填写 `parameterId` 的参数关联统一参数，由分析主题接口传入取值；未关联的参数只在内部使用，必须有 `default`。`fields` 可只保留部分输出列。修订时不能与其他类型互相转换。执行失败返回 422。
+
     "description": "按客户汇总净应收并取前几名", "output": "每个客户一行，新增净应收合计，从高到低",
     "parameters": [
       {"name": "客户", "type": "field"}, {"name": "应收金额", "type": "field"}, {"name": "优惠金额", "type": "field"},

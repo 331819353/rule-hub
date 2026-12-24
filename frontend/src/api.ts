@@ -267,7 +267,7 @@ export type ResultTable = {
   organizationFieldId?: string
 }
 export type SourceTable = ResultTable & {
-  assetKind?: 'base' | 'filtered' | 'processed'
+  assetKind?: 'base' | 'filtered' | 'sql' | 'processed'
   assetCode?: string
   current?: boolean
   sourceId: string

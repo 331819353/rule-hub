@@ -30,6 +30,9 @@ func withMySQLResult(ctx context.Context, cfg Config, password string, run func(
 	if cfg.ConnectorType == "mysql" {
 		options.Params = map[string]string{"time_zone": "'+00:00'"}
 	}
+	if cfg.readTimeout > 0 {
+		options.Params = sqlSessionParams(cfg)
+	}
 	connector, err := mysql.NewConnector(options)
 	if err != nil {
 		return err
@@ -283,20 +286,30 @@ func mysqlWhere(scope []string) string {
 	return " WHERE " + strings.Join(scope, " AND ")
 }
 
-func currentMySQLResult(ctx context.Context, q mysqlQueryer, cfg Config, registered ResultTable, table engine.Table) (ResultTable, error) {
+// currentMySQLResult 返回当前结构、FROM 之后的来源文本和来源自带的绑定参数。
+// SQL 数据集的来源是子查询，它的参数位于其他条件之前，调用方须放在参数列表最前面。
+func currentMySQLResult(ctx context.Context, q mysqlQueryer, cfg Config, registered ResultTable, table engine.Table) (ResultTable, sqlSource, error) {
+	if registered.Query != nil {
+		current, source, err := describeMySQLQuery(ctx, q, cfg, registered)
+		if err != nil {
+			return current, source, err
+		}
+		return current, sqlSource{text: source.from(), args: source.args}, ValidateResultDefinition(registered, current, table)
+	}
+	source := sqlSource{text: mysqlRelation(registered.Relation)}
 	current, err := mysqlResultDescription(ctx, q, cfg, registered.Relation)
 	if errors.Is(err, ErrResultTableNotFound) || errors.Is(err, ErrResultTableKey) {
-		return current, ErrResultTableChanged
+		return current, source, ErrResultTableChanged
 	}
 	if err != nil {
-		return current, err
+		return current, source, err
 	}
-	return current, ValidateResultDefinition(registered, current, table)
+	return current, source, ValidateResultDefinition(registered, current, table)
 }
 
 func scanMySQLResult(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, fields []engine.Field, orgs []string, limit int, conditions []engine.Condition, visit func(engine.RawRow) error) error {
-	return withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
-		current, err := currentMySQLResult(ctx, q, cfg, registered, table)
+	return withMySQLResult(ctx, registered.session(cfg), password, func(q mysqlQueryer) error {
+		current, source, err := currentMySQLResult(ctx, q, cfg, registered, table)
 		if err != nil {
 			return err
 		}
@@ -309,12 +322,13 @@ func scanMySQLResult(ctx context.Context, cfg Config, password string, registere
 			order = append(order, mysqlIdentifier(name))
 		}
 		scope, args := mysqlScope(table, orgs, cfg.ConnectorType)
+		args = append(source.args, args...)
 		filters, args := compileResultPredicates(table, current.Columns, conditions, resultPredicateBuilder{mysqlConnector: cfg.ConnectorType, args: args})
-		query := "SELECT " + strings.Join(columns, ", ") + " FROM " + mysqlRelation(registered.Relation) + mysqlWhere(append(scope, filters...)) +
+		query := "SELECT " + strings.Join(columns, ", ") + " FROM " + source.text + mysqlWhere(append(scope, filters...)) +
 			" ORDER BY " + strings.Join(order, ", ") + resultRowLimit(limit, false)
 		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
-			return err
+			return registered.failure(err)
 		}
 		defer rows.Close()
 		values, dest := make([]any, len(fields)), make([]any, len(fields))
@@ -341,14 +355,14 @@ func scanMySQLResult(ctx context.Context, cfg Config, password string, registere
 				return err
 			}
 		}
-		return rows.Err()
+		return registered.failure(rows.Err())
 	})
 }
 
 func readMySQLValues(ctx context.Context, cfg Config, password string, registered ResultTable, table engine.Table, field engine.Field, orgs []string, page ResultValuePage) ([]any, error) {
 	result := []any{}
-	err := withMySQLResult(ctx, cfg, password, func(q mysqlQueryer) error {
-		current, err := currentMySQLResult(ctx, q, cfg, registered, table)
+	err := withMySQLResult(ctx, registered.session(cfg), password, func(q mysqlQueryer) error {
+		current, source, err := currentMySQLResult(ctx, q, cfg, registered, table)
 		if err != nil {
 			return err
 		}
@@ -364,11 +378,12 @@ func readMySQLValues(ctx context.Context, cfg Config, password string, registere
 				scope = append(scope, "LENGTH("+column+") <= 4096")
 			}
 		}
-		query := "SELECT DISTINCT " + expression + " FROM " + mysqlRelation(registered.Relation) + mysqlWhere(scope) +
+		args = append(source.args, args...)
+		query := "SELECT DISTINCT " + expression + " FROM " + source.text + mysqlWhere(scope) +
 			" ORDER BY 1 LIMIT " + strconv.Itoa(page.Limit) + " OFFSET " + strconv.Itoa(page.Offset)
 		rows, err := q.QueryContext(ctx, query, args...)
 		if err != nil {
-			return err
+			return registered.failure(err)
 		}
 		defer rows.Close()
 		wallClock := resultNativeTypes(current.Columns)[field.ColumnName] == "datetime"
@@ -388,7 +403,7 @@ func readMySQLValues(ctx context.Context, cfg Config, password string, registere
 			}
 			result = append(result, value)
 		}
-		return rows.Err()
+		return registered.failure(rows.Err())
 	})
 	return result, err
 }

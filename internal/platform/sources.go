@@ -906,7 +906,7 @@ func (s *Server) resultTables(rq *request) body {
 	for id, entry := range rq.tenant.ResultRegistrations {
 		source, exists := rq.tenant.Sources[entry.Table.SourceID]
 		access, allowed := grants[id]
-		if exists && !source.Disabled && allowed {
+		if exists && !source.Disabled && allowed && entry.Relation.Query == nil {
 			add(entry.Table, source, access)
 		}
 	}

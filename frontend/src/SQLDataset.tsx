@@ -1,0 +1,251 @@
+import { Braces, FilePenLine, Save, SquareTerminal, Table2, Wand2 } from 'lucide-react'
+import { useRef, useState, type KeyboardEvent } from 'react'
+import { admin, listSourceDatasets, type Field, type SourceTable } from './api'
+import type { CenterProps } from './Centers'
+import { DatasetPreview, trialValue, type TrialParameters } from './DatasetPreview'
+import { formatParameterValue, parameterShapes, parameterTypes, type ParameterAsset, type ParameterType } from './parameterAssetConfig'
+import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, useLoad } from './ui'
+
+/** 语句中的一个 :参数名。parameterId 表示已关联统一参数，由分析主题对外提供取值。 */
+export type SQLParameter = {name: string; label?: string; type: ParameterType; shape?: ''|'list'; default?: unknown; parameterId?: string; assetDefault?: unknown}
+export type SQLDefinition = {sourceId: string; text: string; parameters: SQLParameter[]}
+type Column = {id: string; name: string; unit?: string; description?: string}
+type Profile = {name: string; category?: string; tags?: string; description?: string}
+/** 编辑中的参数以文本保存默认值，提交时才按类型转换，输入过程中不丢失内容。 */
+type EditingParameter = SQLParameter & {text: string}
+type DraftColumn = Column & {columnName: string; type: string}
+type SQLDraft = Profile & {code: string; parameters: SQLParameter[]; fields: DraftColumn[]; error?: string}
+/** 编辑已有数据集时传入的已保存定义。 */
+export type SavedSQL = Profile & {code: string; fields: Column[]; sql: SQLDefinition; table: SourceTable}
+
+/** 已保存的时间点换成本地时间，供日期时间控件显示。 */
+function defaultText(p: SQLParameter) {
+  if (p.default == null) return ''
+  if (p.type==='timestamp' && !p.shape) {
+    const at = new Date(String(p.default))
+    return new Date(at.valueOf()-at.getTimezoneOffset()*60000).toISOString().slice(0,19)
+  }
+  return formatParameterValue(p.default,p.shape)
+}
+
+/** 关联统一参数的默认值来自参数库，其余使用本页填写的默认值。 */
+function definition({text,...p}: EditingParameter): SQLParameter {
+  const {name,label,type,shape,parameterId} = p
+  return {name,label:label?.trim()||undefined,type,shape:shape||undefined,parameterId,
+    default:parameterId||!text.trim() ? undefined : trialValue('参数 '+name+' 的默认值',{type,shape},text)}
+}
+
+/** 参数类型说明，清单参数附带取值形式。 */
+function typeName(p: SQLParameter) {
+  return parameterTypes[p.type]+(p.shape==='list' ? ' · '+parameterShapes.list : '')
+}
+
+/** 详情页只读展示语句参数，区分由外部传入和只在内部使用。 */
+export function SQLParameters({parameters}: {parameters: SQLParameter[]}) {
+  const external = parameters.filter(p=>p.parameterId)
+  return <Card icon={Braces} title="对外参数" subtitle={'可传入 '+external.length+' · 仅内部使用 '+(parameters.length-external.length)}
+    help="已关联统一参数的，调用分析主题时可以传入取值；仅内部使用的，始终采用默认值。">
+    {parameters.length ? <TableScroll label="对外参数"><table className="centered-table"><thead><tr><th>参数</th><th>说明</th><th>类型</th><th>默认值</th><th>对外提供</th></tr></thead><tbody>
+      {parameters.map(p=>{
+        const value = p.parameterId ? p.assetDefault : p.default
+        return <tr key={p.name}><td><code>{p.name}</code></td><td>{p.label||'—'}</td><td>{typeName(p)}</td>
+          <td>{value==null ? '无，须传入' : formatParameterValue(value,p.shape)}</td>
+          <td><Badge tone={p.parameterId?'primary':'neutral'}>{p.parameterId?'可传入':'仅内部使用'}</Badge></td></tr>
+      })}
+    </tbody></table></TableScroll> : <p className="muted">语句没有使用参数。</p>}
+  </Card>
+}
+
+/**
+ * SQL 数据集的编写表单：编辑语句 → 解析字段 → 定义参数与输出字段 → 预览 → 保存。
+ * 语句改动后须重新解析，避免用旧字段保存新语句。已填写的参数与字段资料按名称保留。
+ */
+export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old,setBusy}: CenterProps & {
+  source: string; old?: SavedSQL & {table: SourceTable}; setBusy: (busy: boolean) => void
+}) {
+  const [text,setText] = useState(old?.sql.text||'')
+  const [parsed,setParsed] = useState(old?.sql.text)
+  const [parameters,setParameters] = useState<EditingParameter[]>(()=>(old?.sql.parameters||[]).map(p=>({...p,text:defaultText(p)})))
+  const [columns,setColumns] = useState<DraftColumn[]>(()=>(old?.fields||[]).map(f=>{
+    const field = old!.table.fields?.find(v=>v.fieldId===f.id)
+    return {...f,columnName:field?.columnName||f.name,type:field?.type||''}
+  }))
+  const [excluded,setExcluded] = useState<Set<string>>(new Set())
+  const [profile,setProfile] = useState<Profile>({name:old?.name||'',category:old?.category,tags:old?.tags,description:old?.description})
+  const [parsing,setParsing] = useState(false)
+  const [saving,setSaving] = useState(false)
+  const [rejected,setRejected] = useState<string>()
+  const [error,setError] = useState<unknown>()
+  // 解析失败紧贴编辑框显示，与保存失败分开。
+  const [parseError,setParseError] = useState<unknown>()
+  const editor = useRef<HTMLTextAreaElement>(null)
+  const tables = useLoad(signal=>listSourceDatasets(base,source,'',signal),base+source)
+
+  const stale = !!text.trim() && parsed!==text
+  const kept = columns.filter(c=>!excluded.has(c.id))
+  const names = kept.map(c=>c.name.trim())
+  const invalidNames = names.some(n=>!n || n==='__rowKey' || Array.from(n).length>80) || new Set(names).size!==names.length
+
+  /** 任何改动都标记为未保存。 */
+  function changed() { setError(undefined); setDirty(true) }
+  function patchParameter(name: string, change: Partial<EditingParameter>) {
+    setParameters(list=>list.map(p=>p.name===name ? {...p,...change} : p)); changed()
+  }
+  function patchColumn(id: string, change: Partial<Column>) {
+    setColumns(list=>list.map(c=>c.id===id ? {...c,...change} : c)); changed()
+  }
+
+  /** 逐个转换默认值，填写有误时给出提示并停在当前页。 */
+  let sealed: SQLParameter[] = []
+  let parameterError = ''
+  try { sealed = parameters.map(definition) } catch (e) { parameterError = (e as Error).message }
+  const noDefault = parameters.filter(p=>!p.parameterId && !p.text.trim())
+
+  /** 解析语句。服务端按参数名合并统一参数，返回顺序与语句中首次出现的顺序一致。 */
+  async function parse() {
+    setParsing(true); setBusy(true); setError(undefined); setParseError(undefined); setRejected(undefined)
+    try {
+      const current = parameters.map(p=>{
+        try { return definition(p) } catch { return definition({...p,text:''}) }
+      })
+      const draft = await admin<SQLDraft>(base+'/datasets/sql-draft',{method:'POST',csrf,body:{sourceId:source,text,parameters:current}})
+      setParameters(draft.parameters.map(p=>{
+        const previous = parameters.find(v=>v.name===p.name)
+        return {...p,text:p.parameterId ? '' : previous?.text ?? defaultText(p)}
+      }))
+      if (draft.error) { setRejected(draft.error); setParsed(undefined); return }
+      const known = new Map(columns.map(c=>[c.id,c]))
+      setColumns(draft.fields.map(f=>{
+        const previous = known.get(f.id)
+        return previous ? {...f,name:previous.name,unit:previous.unit,description:previous.description} : f
+      }))
+      setExcluded(set=>new Set([...set].filter(id=>draft.fields.some(f=>f.id===id))))
+      setProfile(p=>({...p,name:p.name||draft.name,category:p.category||draft.category,tags:p.tags||draft.tags}))
+      setParsed(text)
+      setDirty(true)
+    } catch (e) { setParseError(e) }
+    finally { setParsing(false); setBusy(false) }
+  }
+
+  /** 把未关联的参数登记到参数库，之后分析主题即可传入取值。 */
+  async function publish(p: EditingParameter) {
+    const {name,label,type,shape,default:value} = definition(p)
+    const asset = await admin<ParameterAsset>(base+'/parameter-assets',{method:'POST',csrf,
+      body:{code:name,name:label||name,description:'',type,shape:shape||'scalar',default:value}})
+    patchParameter(name,{parameterId:asset.parameterId,label:asset.name,assetDefault:asset.default,text:''})
+  }
+
+  /** 在光标处插入表名，保留语句其余内容和撤销位置。 */
+  function insert(name: string) {
+    const node = editor.current
+    const at = node?.selectionStart ?? text.length
+    setText(text.slice(0,at)+name+text.slice(node?.selectionEnd ?? at))
+    changed()
+    requestAnimationFrame(()=>{ node?.focus(); node?.setSelectionRange(at+name.length,at+name.length) })
+  }
+  /** Tab 用于缩进，Ctrl 或 Cmd 加回车直接解析。按 Shift+Tab 仍可离开编辑框。 */
+  function keys(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key==='Enter' && (e.metaKey||e.ctrlKey)) { e.preventDefault(); if (text.trim()&&!parsing) void parse() }
+    else if (e.key==='Tab' && !e.shiftKey) { e.preventDefault(); insert('  ') }
+  }
+
+  const spec = {kind:'sql',code:old?.code||'',parent:'',...profile,
+    fields:kept.map(({id,name,unit,description})=>({id,name,unit,description})),sql:{sourceId:source,text,parameters:sealed}}
+  const output: Field[] = kept.map(c=>({fieldId:c.id,alias:c.name,columnName:c.columnName,type:c.type}))
+  const trial: TrialParameters = Object.fromEntries(parameters.map(p=>[p.name,{type:p.type,shape:p.shape||undefined,
+    required:p.parameterId ? p.assetDefault==null : !p.text.trim()}]))
+  const incomplete = stale || !kept.length || invalidNames || !!parameterError
+  const blocked = incomplete ? (stale ? '语句已修改，请重新解析字段' : '请先完成字段与参数设置')
+    : noDefault.length ? '请为参数 '+noDefault.map(p=>p.name).join('、')+' 设置默认值，或设为对外参数' : !profile.name.trim() ? '请填写数据集名称' : undefined
+
+  async function save() {
+    setSaving(true); setBusy(true); setError(undefined)
+    try {
+      const a = await admin<{table: SourceTable}>(base+'/datasets',{method:'POST',csrf,body:{spec,previous:old?.table.tableId}})
+      setDirty(false)
+      navigate(root+'/datasets?saved='+encodeURIComponent(a.table.tableId),{force:true})
+    } catch (e) { setError(e) }
+    finally { setSaving(false); setBusy(false) }
+  }
+
+  const relations = tables.data||[]
+  return <>
+    <Card icon={SquareTerminal} title="SQL 语句" help="只能填写一条 SELECT 查询，只能读取当前连接的库。用 :参数名 声明参数，例如 where region in (:region)。取数时会按字段重新排序，语句末尾的 ORDER BY 只在配合 LIMIT 时起作用。"
+      actions={<><Select label="插入表名" value="" disabled={!relations.length} onChange={e=>insert(e.target.value)}>
+          <option value="">{tables.loading?'正在读取':relations.length?'选择表或视图':'没有可选的表'}</option>
+          {relations.filter(t=>t.table).map(t=><option key={(t.schema||'')+'.'+t.table} value={t.table}>{t.table}</option>)}</Select>
+        <Button primary={stale||!columns.length} busy={parsing} disabled={!text.trim()} onClick={parse}><Wand2 size={16} aria-hidden/>解析字段</Button></>}>
+      <div className="hub-stack">
+        <textarea ref={editor} className="sql-editor" aria-label="SQL 语句" aria-invalid={!!rejected||!!parseError||undefined} spellCheck={false} autoCapitalize="off" autoCorrect="off" wrap="off"
+          rows={Math.min(24,Math.max(10,text.split('\n').length+1))} value={text} onKeyDown={keys}
+          placeholder={'SELECT region AS 区域, SUM(amount) AS 销售额\nFROM sales\nWHERE sale_date >= :start_date\nGROUP BY region'}
+          onChange={e=>{setText(e.target.value);setParseError(undefined);setRejected(undefined);changed()}}/>
+        {rejected && <Guidance tone="warning">{rejected}</Guidance>}
+        {stale && !rejected && !!columns.length && <Guidance>语句已修改，请重新解析字段后再预览或保存。</Guidance>}
+        {parsing && <Loading label="正在连接数据源并识别输出字段"/>}
+        <ErrorNotice error={tables.error} retry={tables.reload}/>
+        <ErrorNotice error={parseError}/>
+      </div>
+    </Card>
+    {!!parameters.length && <Card className="sql-parameters" icon={Braces} title="对外参数" subtitle={'语句参数 '+parameters.length}
+      help="参数由语句中的 :参数名 自动识别。设为对外参数后，调用分析主题时可以传入取值；仅内部使用的参数始终采用默认值，因此必须填写默认值。">
+      <TableScroll label="对外参数"><table className="centered-table"><thead><tr><th>参数</th><th>说明</th><th>类型</th><th>取值</th><th>默认值</th><th>对外提供</th></tr></thead><tbody>
+        {parameters.map(p=>{
+          const linked = !!p.parameterId
+          return <tr key={p.name}><td><code>{p.name}</code></td>
+            <td><input className="hub-cell" aria-label={p.name+' 说明'} maxLength={200} disabled={linked} value={p.label||''} onChange={e=>patchParameter(p.name,{label:e.target.value})}/></td>
+            <td><select className="hub-cell" aria-label={p.name+' 类型'} disabled={linked} value={p.type} onChange={e=>patchParameter(p.name,{type:e.target.value as ParameterType,text:''})}>
+              {Object.entries(parameterTypes).map(([k,n])=><option key={k} value={k}>{n}</option>)}</select></td>
+            <td><select className="hub-cell" aria-label={p.name+' 取值'} disabled={linked} value={p.shape||''} onChange={e=>patchParameter(p.name,{shape:e.target.value as ''|'list',text:''})}>
+              <option value="">{parameterShapes.scalar}</option><option value="list">{parameterShapes.list}</option></select></td>
+            <td>{linked ? <span className="muted">{p.assetDefault==null ? '无，须传入' : formatParameterValue(p.assetDefault,p.shape)}</span>
+              : p.type==='boolean' && !p.shape ? <select className="hub-cell" aria-label={p.name+' 默认值'} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}>
+                <option value="">请选择</option><option value="true">是</option><option value="false">否</option></select>
+              : <input className="hub-cell" aria-label={p.name+' 默认值'} type={p.shape ? 'text' : p.type==='date' ? 'date' : p.type==='timestamp' ? 'datetime-local' : 'text'} step={p.type==='timestamp'?1:undefined}
+                placeholder={p.shape ? '多个值用逗号分隔' : undefined} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}/>}</td>
+            <td>{linked ? <Badge tone="primary">可传入</Badge>
+              : <ConfirmAction title={'将 '+p.name+' 设为对外参数？'} description={'会在「统一参数」中新建参数 '+p.name+'，类型为'+typeName(p)+'，之后可在分析主题中传入取值。'}
+                confirmLabel="设为对外参数" pendingLabel="正在创建" action={()=>publish(p)}>设为对外</ConfirmAction>}</td></tr>
+        })}
+      </tbody></table></TableScroll>
+      {parameterError && <Guidance tone="warning">{parameterError}</Guidance>}
+    </Card>}
+    {!!columns.length && <>
+      <Card icon={FilePenLine} title="业务定义"><div className="hub-grid">
+        <TextInput label="数据集名称" required maxLength={40} value={profile.name} onChange={e=>{setProfile({...profile,name:e.target.value});changed()}}/>
+        <TextInput label="分类" maxLength={80} value={profile.category||''} onChange={e=>{setProfile({...profile,category:e.target.value});changed()}}/>
+        <TextInput label="标签" maxLength={200} value={profile.tags||''} onChange={e=>{setProfile({...profile,tags:e.target.value});changed()}}/>
+        <TextInput label="业务说明" maxLength={1000} value={profile.description||''} onChange={e=>{setProfile({...profile,description:e.target.value});changed()}}/>
+      </div></Card>
+      <Card className="dataset-columns" icon={Table2} title="输出字段" subtitle={'已选 '+kept.length+' / '+columns.length}
+        help="字段与类型来自语句的查询结果。需要调整类型时，请在语句中使用 CAST。单位不适用时可留空。" actions={<>
+          <Button onClick={()=>{setExcluded(new Set());changed()}}>全选</Button>
+          <Button onClick={()=>{setExcluded(new Set(columns.map(c=>c.id)));changed()}}>清空选择</Button></>}>
+        <TableScroll label="输出字段"><table><thead><tr><th>保留</th><th>输出列</th><th>业务名称</th><th>单位</th><th>说明</th></tr></thead><tbody>
+          {columns.map(c=>{
+            const selected = !excluded.has(c.id)
+            return <tr key={c.id} aria-selected={selected}>
+              <td><input type="checkbox" checked={selected} aria-label={'保留 '+c.columnName} onChange={e=>{
+                const next = new Set(excluded)
+                if (e.target.checked) next.delete(c.id)
+                else next.add(c.id)
+                setExcluded(next); changed()
+              }}/></td>
+              <td>{c.columnName}<small className="subline">{parameterTypes[c.type as ParameterType]||c.type}</small></td>
+              {(['name','unit','description'] as const).map((k,i)=><td key={k} data-label={['业务名称','单位','说明'][i]}>
+                <input className="hub-cell" aria-label={c.columnName+['业务名称','单位','说明'][i]} disabled={!selected} value={c[k]||''} placeholder={k==='unit'?'无单位':undefined}
+                  onChange={e=>patchColumn(c.id,{[k]:e.target.value})}/></td>)}
+            </tr>
+          })}
+        </tbody></table></TableScroll>
+        {invalidNames && <Guidance tone="warning">业务名称须非空且不重复，最长 80 个字符，不能使用 __rowKey。</Guidance>}
+      </Card>
+      <DatasetPreview base={base} csrf={csrf} body={{spec}} fields={output} parameters={trial} statement disabled={incomplete}/>
+      <ErrorNotice error={error}/>
+    </>}
+    {!columns.length && !parsing && <Empty>填写语句后点击「解析字段」，即可设置参数和输出字段。</Empty>}
+    <div className="actions dataset-submit">{link(root+'/datasets','取消')}
+      <Button busy={saving} primary disabled={!!blocked||!columns.length} tooltip={blocked} onClick={save}><Save size={16} aria-hidden/>{old?'保存修改':'创建数据集'}</Button>
+    </div>
+  </>
+}

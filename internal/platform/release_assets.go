@@ -48,7 +48,12 @@ func (a *businessAsset) definitionDigest() string {
 	for _, f := range a.Fields {
 		fields = append(fields, f.ID)
 	}
-	return jsonFingerprint([]any{a.Table.ID, a.Code, a.Revision, a.Kind, a.Parents, fields, a.Filter, a.Inputs, a.Flow})
+	parts := []any{a.Table.ID, a.Code, a.Revision, a.Kind, a.Parents, fields, a.Filter, a.Inputs, a.Flow}
+	// 仅 SQL 数据集追加语句，已发布版本中其他类型的摘要保持不变。
+	if a.SQL != nil {
+		parts = append(parts, a.SQL)
+	}
+	return jsonFingerprint(parts)
 }
 
 // releaseAssets 汇总各单元版本与链路版本用到的数据集和算子。数据集在前、算子在后，各自按首次出现的顺序排列。

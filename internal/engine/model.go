@@ -277,6 +277,8 @@ type Config struct {
 	// APIParameterValues carries normalized caller values to dataset input bindings.
 	// Local field conditions and API inputs consume separate subsets of the request.
 	APIParameterValues map[string]any `json:"-"`
+	// QueryValues 是 SQL 数据集本次请求已标准化的语句参数，只附在读取来源的配置副本上。
+	QueryValues map[string]any `json:"-"`
 
 	defaultDatasetColumns bool
 }

@@ -130,6 +130,9 @@ func (s *Server) listSourceDatasets(rq *request, registration sourceRegistration
 	cachedItems := []body{}
 	for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 		entry := rq.tenant.ResultRegistrations[id]
+		if entry.Relation.Query != nil {
+			continue // SQL 数据集的私有登记没有对应的物理表
+		}
 		existingByRel[entry.Relation.Relation] = entry
 		if lowerSearch == "" || strings.Contains(strings.ToLower(entry.Table.Name+" "+entry.Relation.Schema+"."+entry.Relation.Table), lowerSearch) {
 			cachedItems = append(cachedItems, s.datasetItemView(rq, registration, settings, entry.Table, entry.Relation.Schema, entry.Relation.Table, entry.SampleValues))
@@ -185,6 +188,9 @@ func (s *Server) listSourceDatasets(rq *request, registration sourceRegistration
 	}
 	for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 		entry := rq.tenant.ResultRegistrations[id]
+		if entry.Relation.Query != nil {
+			continue // SQL 数据集的私有登记没有对应的物理表
+		}
 		if !seen[entry.Relation.Relation] && (lowerSearch == "" || strings.Contains(strings.ToLower(entry.Table.Name+" "+entry.Relation.Schema+"."+entry.Relation.Table), lowerSearch)) {
 			items = append(items, s.datasetItemView(rq, registration, settings, entry.Table, entry.Relation.Schema, entry.Relation.Table, entry.SampleValues))
 		}
@@ -244,6 +250,9 @@ func (s *Server) ensureSourceDatasets(rq *request, registration sourceRegistrati
 	existingByRel := map[dbconnection.Relation]resultRegistration{}
 	for _, id := range s.sourceRegisteredTableIDs(rq.tenant, registration.ID) {
 		entry := rq.tenant.ResultRegistrations[id]
+		if entry.Relation.Query != nil {
+			continue // SQL 数据集的私有登记没有对应的物理表
+		}
 		existingByRel[entry.Relation.Relation] = entry
 	}
 

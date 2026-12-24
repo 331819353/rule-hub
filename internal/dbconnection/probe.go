@@ -48,6 +48,9 @@ type Config struct {
 	Username       string `json:"username"`
 	Schema         string `json:"schema,omitempty"`
 	OracleProtocol string `json:"oracleProtocol,omitempty"`
+
+	// readTimeout 只在执行 SQL 数据集时设置，放宽单次读取的等待时间。零值沿用 probeTimeout。
+	readTimeout time.Duration
 }
 
 func Normalize(cfg Config) (Config, error) {
@@ -293,6 +296,9 @@ func mysqlOptions(cfg Config, password string) *mysql.Config {
 		}
 	}
 	options.Timeout, options.ReadTimeout, options.WriteTimeout = probeTimeout, probeTimeout, probeTimeout
+	if cfg.readTimeout > 0 {
+		options.ReadTimeout = cfg.readTimeout
+	}
 	options.Logger = &mysql.NopLogger{}
 	if cfg.Host == "localhost" {
 		options.DialFunc = func(ctx context.Context, network, _ string) (net.Conn, error) {

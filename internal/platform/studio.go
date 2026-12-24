@@ -430,6 +430,9 @@ func (s *Server) studioRequest(rq *request, parts []string) (any, int, error) {
 		if _, _, e = bindMeasures(all, input.Params); e != nil {
 			return nil, 0, e
 		}
+		if _, e = t.checkSQLParams(input.Params, parents...); e != nil {
+			return nil, 0, e
+		}
 	}
 	g := rq.userDataGrants()
 	signature, e := studioDigest(rq, input, m, parents, g)

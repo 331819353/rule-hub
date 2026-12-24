@@ -57,6 +57,9 @@ func oracleConfig(cfg Config, password string) (*configurations.ConnectionConfig
 	}
 	options.DBAPrivilege = 0 // The driver otherwise requests SYSDBA for the SYS username.
 	options.Timeout = probeTimeout
+	if cfg.readTimeout > 0 {
+		options.Timeout = cfg.readTimeout
+	}
 	// An empty protocol keeps the historical default: TLS for remote targets.
 	if cfg.OracleProtocol == "tcps" || cfg.OracleProtocol == "" && !isLoopback(cfg.Host) {
 		options.Protocol = "tcps"

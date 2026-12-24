@@ -53,7 +53,8 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 	case len(parts) == 1 && rq.r.Method == http.MethodGet:
 		items := make([]body, 0, len(rq.tenant.ResultRegistrations))
 		for _, entry := range rq.tenant.ResultRegistrations {
-			if rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
+			// SQL 数据集的取数登记随数据集维护，不作为来源的结果表列出。
+			if entry.Relation.Query == nil && rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
 				items = append(items, s.resultRegistrationView(rq.tenant, entry))
 			}
 		}
@@ -72,7 +73,7 @@ func (s *Server) managedResults(rq *request, parts []string) (any, int, error) {
 		return nil, 0, missing()
 	}
 	entry, ok := rq.tenant.ResultRegistrations[parts[1]]
-	if !ok || !rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
+	if !ok || entry.Relation.Query != nil && (len(parts) < 3 || parts[2] != "grants") || !rq.canManageSource(rq.tenant.Sources[entry.Table.SourceID]) {
 		return nil, 0, missing()
 	}
 	switch {
@@ -143,6 +144,7 @@ func resultSourceError(ctx context.Context, err error) error {
 	var duplicateKey *apiDuplicateKey
 	var absent *apiColumnAbsent
 	var responseError *apiconnection.ResponseError
+	var statement *dbconnection.SQLError
 	switch {
 	case err == nil:
 		return nil
@@ -171,6 +173,8 @@ func resultSourceError(ctx context.Context, err error) error {
 		return issue(409, "CONFIGURATION_UNAVAILABLE", absent.Error(), "/config/dataScope")
 	case errors.As(err, &duplicateKey):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", duplicateKey.Error(), "/config/dataScope")
+	case errors.As(err, &statement):
+		return issue(422, "INVALID_CONFIGURATION", "SQL 数据集执行失败："+statement.Message, "/config/dataScope")
 	case errors.As(err, &responseError):
 		return issue(409, "CONFIGURATION_UNAVAILABLE", "接口返回错误："+responseError.Message, "/config/dataScope")
 	case errors.Is(err, apiconnection.ErrInvalidPagination):

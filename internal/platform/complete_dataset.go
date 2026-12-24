@@ -157,7 +157,7 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 		opts.SourceProjection = engine.SelectSourceFields(cfg, table, opts, applied)
 		knownOrder = dbconnection.HasIntegerPageKey(table)
 		read = func(yield func(engine.RawRow) error) error {
-			return target.ScanRows(ctx, password, entry.Relation, table, opts.SourceProjection, opts.OrganizationIDs, datasetSourceConditions(cfg), yield)
+			return target.ScanRows(ctx, password, bindSQLRelation(entry.Relation, cfg.QueryValues), table, opts.SourceProjection, opts.OrganizationIDs, datasetSourceConditions(cfg), yield)
 		}
 	default:
 		read = func(yield func(engine.RawRow) error) error {

@@ -28,6 +28,7 @@ type assetSpec struct {
 	Fields      []assetField      `json:"fields,omitempty"`
 	Filter      *engine.Condition `json:"filter,omitempty"`
 	Inputs      map[string]any    `json:"inputs,omitempty"`
+	SQL         *sqlDefinition    `json:"sql,omitempty"`
 	// ExternalExcluded 列出从“对外参数”中移除的字段标识。对外参数默认是数据表的全部
 	// 已选字段（接口则是全部入参，不可移除），只作展示与对外说明，不参与预览过滤。
 	// 记录移除项而非保留项，上游新增字段时默认对外。
@@ -130,11 +131,13 @@ type previewParameter struct {
 // 同名参数在多处使用时，只要一处缺少默认值，就必须提供试算值。
 func (t *tenantState) previewParameters(ids []string, measures ...engine.Measure) map[string]previewParameter {
 	allowed := map[string]previewParameter{}
-	for _, m := range append(slices.Clone(measures), t.assetFlows(ids...)...) {
-		for _, u := range m.ParameterUses() {
-			p := u.Param
-			allowed[p.Name] = previewParameter{Type: p.Type, Shape: p.Shape, Required: chainRequired(p) || allowed[p.Name].Required}
-		}
+	uses := t.assetUses(ids...)
+	for _, m := range measures {
+		uses = append(uses, m.ParameterUses()...)
+	}
+	for _, u := range uses {
+		p := u.Param
+		allowed[p.Name] = previewParameter{Type: p.Type, Shape: p.Shape, Required: chainRequired(p) || allowed[p.Name].Required}
 	}
 	var visit func(*engine.Condition, *businessAsset)
 	visit = func(c *engine.Condition, parent *businessAsset) {
@@ -210,12 +213,14 @@ func (t *tenantState) assetParamDependencies(id string) map[string]bool {
 		for _, p := range filterParameters(a.Filter) {
 			deps[p] = true
 		}
+		uses := a.SQL.uses(key)
 		if a.Flow != nil {
-			for _, u := range a.Flow.ParameterUses() {
-				if p := u.Param.ID; p != "" {
-					if _, linked := deps[p]; !linked {
-						deps[p] = false
-					}
+			uses = append(uses, a.Flow.ParameterUses()...)
+		}
+		for _, u := range uses {
+			if p := u.Param.ID; p != "" {
+				if _, linked := deps[p]; !linked {
+					deps[p] = false
 				}
 			}
 		}
@@ -535,7 +540,11 @@ func (s *Server) newBusinessAsset(rq *request, spec assetSpec, previous string) 
 		return nil, err
 	}
 	// 新建时未给编码：由服务端分配编码，名称、分类、标签、说明用户填了就保留，留空才沿用草稿建议。
-	if previous == "" && spec.Code == "" {
+	if previous == "" && spec.Code == "" && spec.Kind == "sql" {
+		if err := rq.completeSQLSpec(&spec); err != nil {
+			return nil, err
+		}
+	} else if previous == "" && spec.Code == "" {
 		generated, err := s.datasetDraft(rq, spec.Parent)
 		if err != nil {
 			return nil, err
@@ -598,6 +607,21 @@ func (t *tenantState) checkDirectUnique(rq *request, spec assetSpec, previous st
 
 // prepareBusinessAsset 验证唯一编码、上游类型与投影。预览时允许尚未设默认值的条件使用本次传值。
 func (s *Server) prepareBusinessAsset(rq *request, spec assetSpec, previous string, previewParams map[string]any) (*businessAsset, error) {
+	// 修订沿用原字段标识。SQL 与其他类型的字段来源不同，互相改换会使下游引用失效。
+	if old := rq.tenant.Datasets[previous]; old != nil && old.Kind != spec.Kind && (old.Kind == "sql" || spec.Kind == "sql") {
+		return nil, invalid("已保存的数据集不能在 SQL 与其他类型之间转换，请新建数据集", "/kind")
+	}
+	if spec.Kind == "sql" {
+		return s.prepareSQLAsset(rq, spec, previous, previewParams)
+	}
+	if spec.SQL != nil {
+		return nil, invalid("只有 SQL 数据集可以填写语句", "/sql")
+	}
+	return s.buildBusinessAsset(rq, spec, previous, previewParams)
+}
+
+// buildBusinessAsset 在上游来源已就绪后生成定义。SQL 数据集的来源由 prepareSQLAsset 事先建立。
+func (s *Server) buildBusinessAsset(rq *request, spec assetSpec, previous string, previewParams map[string]any) (*businessAsset, error) {
 	t := rq.tenant
 	spec.Name = strings.TrimSpace(spec.Name)
 	if !codePattern.MatchString(spec.Code) || spec.Name == "" || len([]rune(spec.Name)) > 40 || len(spec.Fields) == 0 {
@@ -626,15 +650,19 @@ func (s *Server) prepareBusinessAsset(rq *request, spec assetSpec, previous stri
 	}
 	switch spec.Kind {
 	case "base":
-		if b.Asset != nil || b.Registration == nil || spec.Filter != nil {
+		if b.Asset != nil || b.Registration == nil || b.Registration.Relation.Query != nil || spec.Filter != nil {
 			return nil, invalid("直取数据集必须选择已加载的物理表、视图或接口", "/parent")
+		}
+	case "sql":
+		if b.Asset != nil || b.Registration == nil || b.Registration.Relation.Query == nil || spec.Filter != nil {
+			return nil, invalid("SQL 数据集的筛选条件请写在语句中", "/filter")
 		}
 	case "filtered":
 		if b.Asset == nil || spec.Filter == nil {
 			return nil, invalid("定制数据集需要已有数据集及过滤条件", "/filter")
 		}
 	default:
-		return nil, invalid("仅允许新建直取或定制数据集", "/kind")
+		return nil, invalid("仅允许新建直取、SQL 或定制数据集", "/kind")
 	}
 	if len(spec.Inputs) > 0 {
 		if b.Registration == nil || b.Registration.API == nil || spec.Kind != "base" {
@@ -747,6 +775,9 @@ func assetOptions(g grant) engine.Options {
 // assetRequest 管理同一工作区内的业务定义，预览只回传有限行，不把样本写入配置。
 func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 	t := rq.tenant
+	if len(parts) == 2 && parts[1] == "sql-draft" {
+		return s.sqlDraft(rq)
+	}
 	if len(parts) == 2 && parts[1] == "draft" && rq.r.Method == http.MethodGet {
 		if err := sourceWritePermission(rq); err != nil {
 			return nil, 0, err
@@ -833,7 +864,7 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 		if len(refs) > 0 {
 			return nil, 0, issue(409, "DEPENDENCY_CONFLICT", "仍有引用，请先处理 "+strings.Join(refs, "、"), "")
 		}
-		delete(t.Datasets, id)
+		t.discardAsset(id)
 		// 无下游的加工输出可独立删除，草稿保留但不再跳向失效的输出。
 		for _, draft := range t.Workflows {
 			if draft.Output == id {
@@ -888,7 +919,7 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 			rq.audit("dataset.create", a.Code)
 			return a, 201, nil
 		}
-		defer delete(t.Datasets, a.Table.ID)
+		defer t.discardAsset(a.Table.ID)
 		grants = rq.userDataGrants()
 	} else if preview {
 		a = t.Datasets[input.ID]
@@ -903,6 +934,9 @@ func (s *Server) assetRequest(rq *request, parts []string) (any, int, error) {
 		return nil, 0, err
 	}
 	if _, _, e := bindMeasures(t.assetFlows(a.Table.ID), input.Params); e != nil {
+		return nil, 0, e
+	}
+	if _, e := t.checkSQLParams(input.Params, a.Table.ID); e != nil {
 		return nil, 0, e
 	}
 	if err := s.checkTrialInputs(rq, t.assetBinding(a), input.FieldValues, input.APIInputs); err != nil {
@@ -1055,6 +1089,13 @@ func (s *Server) walkAssetRows(rq *request, a *businessAsset, g map[string]grant
 			delete(cfg.APIInputValues, path)
 		}
 		cfg.ChainInputs = inputs
+	}
+	if top.SQL != nil {
+		values, err := top.SQL.arguments(params, false)
+		if err != nil {
+			return err
+		}
+		cfg.QueryValues = values
 	}
 	if entry.API != nil {
 		// 每个端点独立验证必要字段，避免上一个分支的字段约束污染另一个端点。
@@ -1237,6 +1278,9 @@ func checkExternalExcluded(spec *assetSpec, b registeredTable) error {
 	if len(spec.ExternalExcluded) == 0 {
 		spec.ExternalExcluded = nil
 		return nil
+	}
+	if spec.Kind == "sql" {
+		return invalid("SQL 数据集的对外参数由语句中的参数决定", "/externalExcluded")
 	}
 	if isAPIResultTable(b) {
 		return invalid("接口数据集的对外参数为全部入参，不能移除", "/externalExcluded")

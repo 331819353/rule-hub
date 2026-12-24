@@ -1,0 +1,118 @@
+package dbconnection
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"rulehub/internal/engine"
+)
+
+// TestSharedSQLDatasets 在现有共享实例上执行真实语句，核对类型识别、参数绑定顺序、筛选、排序和错误说明。
+func TestSharedSQLDatasets(t *testing.T) {
+	kinds := []string{}
+	if os.Getenv("RULEHUB_VERIFY_DIALECTS") == "1" {
+		kinds = append(kinds, "mysql", "starrocks")
+	}
+	if os.Getenv("RULEHUB_VERIFY_ORACLE") == "1" {
+		kinds = append(kinds, "oracle")
+	}
+	if len(kinds) == 0 {
+		t.Skip("requires shared business instances")
+	}
+	for _, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			target, err := NewResultTarget(sharedTestConfig(kind))
+			password := os.Getenv("RULEHUB_" + strings.ToUpper(kind) + "_PASSWORD")
+			if err != nil || password == "" {
+				t.Fatal("shared configuration", err)
+			}
+			table, from := "rulehub_v3_metrics", " from dual"
+			if kind == "oracle" {
+				table = "rulehub_v3_rt_store_sales"
+			}
+			if kind == "starrocks" {
+				from = ""
+			}
+			run := func(text string, params map[string]SQLValue, conditions ...engine.Condition) (ResultTable, engine.Table, []engine.RawRow, error) {
+				query := SQLQuery{Text: text, Params: params}
+				described, err := target.DescribeSQL(ctx, password, query)
+				if err != nil {
+					return described, engine.Table{}, nil, err
+				}
+				described.Query = &query
+				view := engine.Table{ID: "sql", NonUniqueSortKey: true, SortKeyFieldIDs: described.SortKey}
+				for _, c := range described.Columns {
+					view.Fields = append(view.Fields, engine.Field{ID: strings.ToLower(c.Name), ColumnName: c.Name, Type: c.Type, Nullable: true})
+				}
+				rows, err := target.Read(ctx, password, described, view, engine.SourceProjection{}, nil, conditions...)
+				return described, view, rows, err
+			}
+			values := map[string]SQLValue{
+				"s": {Type: "string", Values: []any{"O'Brien 门店"}}, "i": {Type: "integer", Values: []any{int64(42)}},
+				"n": {Type: "decimal", Values: []any{"-12.50"}}, "d": {Type: "date", Values: []any{"2026-03-04"}},
+				"t": {Type: "timestamp", Values: []any{"2026-03-04T00:30:00Z"}}, "ids": {Type: "integer", List: true, Values: []any{int64(1), int64(42)}},
+			}
+			// 参数作为输出返回，可以直接看出绑定顺序和时区是否正确。
+			described, view, rows, err := run("select 1 as k, :s as s, :n as n, :d as d, :t as t, case when :i in (:ids) then 'yes' else 'no' end as hit"+from+
+				" union all select 2, 'other', :n + 1, :d, :t, 'no'"+from, values,
+				engine.Condition{FieldID: "s", Operator: "eq", Value: "O'Brien 门店"}, engine.Condition{FieldID: "t", Operator: "gte", Value: "2026-03-04T00:30:00Z"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("columns %+v rows %v", described.Columns, rows)
+			if len(rows) != 1 || rows[0]["s"] != "O'Brien 门店" || rows[0]["hit"] != "yes" || rows[0]["t"] != "2026-03-04T00:30:00Z" ||
+				!strings.HasPrefix(strings.TrimRight(rowText(rows[0]["n"]), "0"), "-12.5") {
+				t.Fatal("round trip", rows)
+			}
+			if got := rowText(rows[0]["d"]); got != "2026-03-04" && got != "2026-03-03T16:00:00Z" {
+				t.Fatal("date", got)
+			}
+			options, err := target.ReadValues(ctx, password, described, view, view.Fields[1], nil, ResultValuePage{Limit: 10})
+			if err != nil || len(options) != 2 {
+				t.Fatal("values", options, err)
+			}
+
+			described, _, rows, err = run("with x as (select * from "+table+") select count(*) as total, max(1) as one from x", nil)
+			if err != nil || len(rows) != 1 || rowText(rows[0]["total"]) == "0" {
+				t.Fatal("table", described.Columns, rows, err)
+			}
+			t.Logf("aggregate %+v %v", described.Columns, rows)
+
+			// 作者能看到的问题必须是可读说明，不能带出账号或地址。
+			bad := map[string]string{
+				"unknown column": "select missing_column from " + table,
+				"unknown table":  "select 1 as a from missing_table",
+				"duplicate":      "select 1 as a, 2 as a" + from,
+				"no alias":       "select count(*) from " + table,
+				"foreign space":  "select * from other_space." + table,
+				"missing value":  "select :absent as a" + from,
+			}
+			if kind == "oracle" {
+				bad["public synonym"] = "select username from all_users"
+			}
+			for name, text := range bad {
+				_, _, _, err := run(text, nil)
+				var visible *SQLError
+				if !errors.As(err, &visible) || strings.Contains(err.Error(), target.config.Host) || strings.Contains(err.Error(), password) {
+					t.Errorf("%s: %v", name, err)
+				} else {
+					t.Log(name, "→", err)
+				}
+			}
+		})
+	}
+}
+
+func rowText(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}

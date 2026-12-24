@@ -604,7 +604,7 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 	studioRead := len(parts) == 4 && parts[2] == "studio" && (parts[3] == "check" || parts[3] == "start" || parts[3] == "status" || parts[3] == "cancel" || parts[3] == "script-test")
 	// 匿名基址探测不更新最近测试或目录。网络等待期间无需占用租户写锁。
 	baseProbe := len(parts) == 4 && parts[2] == "sources" && parts[3] == "test-base-url" && rq.r.Method == http.MethodPost
-	writesState := write && !scriptDesign && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && parts[3] == "preview" && rq.r.Method == http.MethodPost)
+	writesState := write && !scriptDesign && !baseProbe && !studioRead && !scenePreview && !topicPreview && !rulePreflight && !(len(parts) == 4 && parts[2] == "datasets" && (parts[3] == "preview" || parts[3] == "sql-draft") && rq.r.Method == http.MethodPost)
 	txOptions := pgx.TxOptions{}
 	if baseProbe || rulePreflight && !registryWrite || scenePreviewHistory || topicPreviewHistory {
 		txOptions.AccessMode = pgx.ReadOnly

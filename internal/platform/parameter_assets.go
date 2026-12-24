@@ -163,7 +163,7 @@ func parameterAssetReferences(rq *request, id string) []body {
 		references = append(references, entry)
 	}
 	for _, a := range rq.tenant.Datasets {
-		if slices.Contains(filterParameters(a.Filter), id) || a.Flow != nil && slices.ContainsFunc(a.Flow.ParameterUses(), func(u engine.ParameterUse) bool { return u.Param.ID == id }) {
+		if slices.Contains(filterParameters(a.Filter), id) || slices.ContainsFunc(a.SQL.uses(""), func(u engine.ParameterUse) bool { return u.Param.ID == id }) || a.Flow != nil && slices.ContainsFunc(a.Flow.ParameterUses(), func(u engine.ParameterUse) bool { return u.Param.ID == id }) {
 			references = append(references, body{"kind": "datasets", "code": a.Code, "name": a.Name, "versions": []int{a.Revision}})
 		}
 	}

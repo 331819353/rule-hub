@@ -307,6 +307,11 @@ func (s *Server) runCompiled(rq *request, in compiledRequest) (compiledResult, e
 				} else {
 					out.bindings = append(out.bindings, flows.report...)
 				}
+				report, e := rq.tenant.checkSQLParams(in.params, ds.TableID)
+				if e != nil {
+					return out, e
+				}
+				out.bindings = append(out.bindings, report...)
 			}
 			run, e := engine.NewOperatorRun(resolved)
 			if e != nil {

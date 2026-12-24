@@ -430,11 +430,9 @@ func (t *tenantState) sceneChainUses(cfg engine.Config, ms []engine.Measure) []e
 		uses = append(uses, m.ParameterUses()...)
 	}
 	for _, ds := range sceneDatasets(cfg) {
-		for _, m := range t.assetFlows(ds.TableID) {
-			for _, u := range m.ParameterUses() {
-				u.Dataset = ds.DatasetID
-				uses = append(uses, u)
-			}
+		for _, u := range t.assetUses(ds.TableID) {
+			u.Dataset = ds.DatasetID
+			uses = append(uses, u)
 		}
 	}
 	return uses
@@ -447,11 +445,9 @@ func (t *tenantState) flowParams(id string, legacy, normalized map[string]any) m
 	}
 	out := map[string]any{}
 	maps.Copy(out, legacy)
-	for _, m := range t.assetFlows(id) {
-		for _, u := range m.ParameterUses() {
-			if value, ok := normalized[u.Param.Name]; ok {
-				out[u.Param.Name] = value
-			}
+	for _, u := range t.assetUses(id) {
+		if value, ok := normalized[u.Param.Name]; ok {
+			out[u.Param.Name] = value
 		}
 	}
 	return out

@@ -45,7 +45,9 @@ type ResultTable struct {
 	Columns      []ResultColumn `json:"columns"`
 	SortKey      []string       `json:"sortKeyColumnNames"`
 	NonUniqueKey bool           `json:"nonUniqueKey,omitempty"`
-	relkind      string
+	// Query 非空时数据来自一条查询语句，Relation 留空。
+	Query   *SQLQuery `json:"query,omitempty"`
+	relkind string
 }
 
 func fallbackSortKey(columns []ResultColumn) []string {

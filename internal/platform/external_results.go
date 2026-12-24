@@ -706,6 +706,9 @@ func (plan plannedConclusionSection) validateChainParams(t *tenantState, compile
 			}
 		}
 	}
-	_, _, err := bindMeasures(measures, plan.params)
+	if _, _, err := bindMeasures(measures, plan.params); err != nil {
+		return err
+	}
+	_, err := t.checkSQLParams(plan.params, ids...)
 	return err
 }
