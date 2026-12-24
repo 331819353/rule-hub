@@ -21,13 +21,12 @@
   gap: var(--space-4);
   min-height: var(--topbar-height);
   padding: var(--space-2) var(--page-padding);
-  border-block-end: 1px solid var(--line);
-  background: var(--surface);
-  box-shadow: var(--shadow-xs);
-  transition: box-shadow var(--motion-fast);
+  /* 顶栏与侧栏同画布一色，内容卡片成为画面中唯一的白色表面；滚动后才出现分界。 */
+  background: color-mix(in srgb, var(--canvas) 86%, transparent);
+  backdrop-filter: blur(16px) saturate(1.6);
 }
 @supports (animation-timeline: scroll()) {
-  @keyframes lift-bar { to { box-shadow: var(--shadow-md); } }
+  @keyframes lift-bar { to { box-shadow: 0 1px 0 var(--line), var(--shadow-md); } }
   @media (prefers-reduced-motion: no-preference) {
     .topbar { animation: lift-bar linear both; animation-timeline: scroll(root); animation-range: 0 70px; }
   }
@@ -133,7 +132,9 @@
 .app-shell { --sidebar: clamp(224px, 14vw, 248px); }
 .app-shell[data-compact="true"] { --sidebar: 72px; }
 .workspace-location, .workspace-location > span:not(.tooltip) { display: flex; align-items: center; gap: var(--space-3); color: var(--secondary); }
-.workspace-location { flex: 1; border-inline-start: 1px solid var(--line); padding-inline-start: var(--space-3); }
+.workspace-location { flex: 1; }
+/* 进入下级页面时，当前标题从上级名称一侧滑出。 */
+.workspace-location strong { display: inline-block; }
 .workspace-location strong { color: var(--heading); font-weight: var(--weight-medium); }
 .workspace-location > span:not(.tooltip) > svg { color: var(--stroke-strong); }
 .topbar .sidebar-toggle { border-color: transparent; box-shadow: none; color: var(--secondary); }
@@ -142,14 +143,14 @@
   grid-template-columns: var(--sidebar) minmax(0, 1fr);
   transition: grid-template-columns var(--motion-normal) var(--ease-standard);
   align-items: start;
+  /* 页面切换时内容会水平滑入，裁掉超出部分，避免出现横向滚动条。 */
+  overflow-x: clip;
 }
 .sidebar {
   position: sticky;
   inset-block-start: var(--topbar-height);
   height: calc(100dvh - var(--topbar-height));
   padding: var(--space-4) var(--space-3);
-  border-inline-end: 1px solid var(--line);
-  background: var(--surface);
   overflow: auto;
   scrollbar-width: thin;
   overscroll-behavior: contain;
@@ -171,16 +172,19 @@
 .nav-group { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--motion-normal) var(--ease-standard); }
 .nav-group[data-open=true] { grid-template-rows: 1fr; }
 .nav-group > div { overflow: clip; min-height: 0; padding-inline: 2px; }
-.center-nav a { padding-inline-start: 30px; margin-block: 2px; }
+.center-nav a { position: relative; padding-inline-start: 30px; margin-block: 2px; }
+.center-nav section > button { position: relative; }
 .center-nav a svg { color: var(--muted); }
-.center-nav a[aria-current] { background: var(--accent-soft); color: var(--accent-hover); font-weight: var(--weight-medium); }
+.center-nav a[aria-current] { background: none; color: var(--accent-hover); font-weight: var(--weight-medium); }
 .center-nav a:is([aria-current],:hover) svg { color: var(--accent); }
+.center-nav a[aria-current]:hover { background: none; }
 .center-nav a:focus-visible { outline-offset: -2px; }
 .center-nav:has([data-open=true] [aria-current])::before {
-  content: ""; position: absolute; left: 2px; top: 0; width: 3px; height: 20px; z-index: 1;
-  border-radius: var(--radius-pill); background: var(--accent);
-  transform: translateY(calc(var(--item-y) + (var(--item-height) - 20px) / 2));
-  transition: transform var(--motion-normal) var(--ease-out);
+  /* 选中底块随当前页面滑动，位置和尺寸来自选中链接的实际布局。 */
+  content: ""; position: absolute; left: var(--item-x); top: 0; width: var(--item-width); height: var(--item-height);
+  border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); box-shadow: var(--shadow-sm);
+  transform: translateY(var(--item-y));
+  transition: transform var(--motion-slow) var(--ease-emphasized), width var(--motion-normal) var(--ease-standard);
 }
 [data-compact=true] .center-nav :is(section > button,a span) { display: none; }
 [data-compact=true] .center-nav a { justify-content: center; padding: 0; }
@@ -257,7 +261,7 @@
   .workspace-shell { display: block; }
   .sidebar {
     position: fixed; z-index: 9; inset: var(--topbar-height) auto 0 0;
-    width: min(300px, calc(100vw - 44px)); box-shadow: var(--shadow-xl);
+    width: min(300px, calc(100vw - 44px)); background: var(--canvas); box-shadow: var(--shadow-xl);
     transform: translateX(-105%); visibility: hidden;
     transition: transform var(--motion-medium) var(--ease-standard), visibility var(--motion-medium);
   }

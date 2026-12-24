@@ -1,6 +1,6 @@
 import { Columns2, Eye, PencilLine } from 'lucide-react'
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { Button } from './ui'
+import { Button, Segmented } from './ui'
 
 /** 编辑页的三种视图：只编辑、编辑与预览并排、只看预览。 */
 export type EditorView = 'edit' | 'split' | 'preview'
@@ -71,7 +71,7 @@ export function EditorViewSwitch({ view, canSplit, setView, stale }: {
   view: EditorView; canSplit: boolean; setView: (view: EditorView) => void; stale?: boolean
 }) {
   const staleId = useId()
-  return <div className="preview-view-switch editor-view-switch" role="group" aria-label="编辑视图">
+  return <Segmented className="editor-view-switch" label="编辑视图" active={view}>
     <Button className="compact-button" aria-pressed={view === 'edit'} onClick={() => setView('edit')}>
       <PencilLine size={15} aria-hidden="true" />编辑</Button>
     {canSplit && <Button className="compact-button" aria-pressed={view === 'split'} onClick={() => setView('split')}>
@@ -79,7 +79,7 @@ export function EditorViewSwitch({ view, canSplit, setView, stale }: {
     <Button className="compact-button" aria-pressed={view === 'preview'} aria-describedby={stale ? staleId : undefined} onClick={() => setView('preview')}>
       <Eye size={15} aria-hidden="true" />预览{stale && <span className="view-stale-dot" aria-hidden="true" />}</Button>
     {stale && <span className="sr-only" id={staleId}>预览待更新</span>}
-  </div>
+  </Segmented>
 }
 
 /** 按当前视图排列编辑区与预览。两者始终挂载，切换不会丢失草稿、已填参数或正在生成的预览。 */

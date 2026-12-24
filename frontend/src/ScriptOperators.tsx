@@ -6,7 +6,7 @@ import type { OperatorCategory } from './operatorTypes'
 import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
 import { OperatorTile, type TileArgument } from './OperatorTile'
 import { cleanFlow, CompositeSteps, inputUses, renameInput, StepResults, type ComposableOperator, type FlowStep, type StepTrace } from './CompositeSteps'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, numericColumn, useLoad } from './ui'
+import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, PageHead, SearchInput, Select, Success, TableScroll, TextArea, TextInput, TileGrid, numericColumn, useLoad } from './ui'
 
 type ParameterType = 'field' | 'text' | 'number' | 'boolean' | 'date'
 type Parameter = { name: string; type: ParameterType; required?: boolean; default?: unknown; description?: string }
@@ -136,7 +136,7 @@ function ScriptLibrary({ index, composite, base, root, csrf, link, navigate, rel
     <Select label="用途类别" value={category} onChange={event => setCategory(event.target.value)}><option value="">全部类别</option>
       {index.categories.filter(item => index.items.some(entry => [entry.draft?.definition.category, ...(entry.versions ?? []).map(version => version.definition.category)].includes(item.key)))
         .map(item => <option key={item.key} value={item.key} title={item.description}>{item.name}</option>)}</Select></>}>
-    {entries.length ? <div className="hub-grid operator-grid">{entries.map(({ item, active, shown }) => <OperatorTile key={item.code} stage={composite ? 'composite' : 'custom'} name={shown!.name} method={item.code} category={categoryName(shown!.category)} badges={<>
+    {entries.length ? <TileGrid>{entries.map(({ item, active, shown }) => <OperatorTile key={item.code} stage={composite ? 'composite' : 'custom'} name={shown!.name} method={item.code} category={categoryName(shown!.category)} badges={<>
         {active ? <Badge tone="primary">v{active.definition.version}</Badge> : <Badge tone="warning">{item.versions?.length ? '已停用' : '草稿'}</Badge>}
         {active && item.draft?.changed && <Badge tone="warning">有未发布修改</Badge>}</>}
       description={shown!.description ?? ''} parameters={tileArguments(shown!.parameters)} example={usage(item.code, shown!.parameters ?? [])} effect={shown!.output}
@@ -147,7 +147,7 @@ function ScriptLibrary({ index, composite, base, root, csrf, link, navigate, rel
           action={async () => { await admin(base + '/studio/retire', { method: 'POST', csrf, body: { ref: { code: item.code, version: active.definition.version } } }); reload() }}>停用</ConfirmAction>
           : item.draft && !item.versions?.length && <ConfirmAction compact danger title="删除草稿？" description={`「${shown!.name}」还没有发布过，删除后无法恢复。`} confirmLabel="删除草稿" pendingLabel="正在删除…"
             action={async () => { await admin(base + '/studio/script-remove', { method: 'POST', csrf, body: { definition: item.draft!.definition, revision: item.draft!.revision } }); reload() }}>删除</ConfirmAction>}
-      </div>} />)}</div>
+      </div>} />)}</TileGrid>
       : <Empty kind={search || category ? 'filter' : 'empty'} action={!search && !category ? link(root + page.path + '?new=1', '新建' + page.noun) : undefined}>
         {search || category ? '没有匹配的算子。' : composite ? '还没有组合算子。把常用的几个算子串在一起，只留一组入参，就能在各分析单元中重复使用。' : '还没有自订算子。内置算子无法表达的处理逻辑，可以写成 Python 脚本或交给 Agent 编写。'}</Empty>}
   </Card>

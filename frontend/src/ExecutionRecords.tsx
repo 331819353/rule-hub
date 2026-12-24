@@ -52,13 +52,13 @@ export function ExecutionRecords({ link, title }: CenterProps & { title: string 
     ]} />
     <Card icon={History} title="最近执行" actions={<>
       <SearchInput label="筛选记录" value={search} onChange={event => setSearch(event.target.value)} placeholder="单元、主题、发起人或错误" />
-      <Select label="执行类型" value={kind} onChange={event => setKind(event.target.value)}><option value="">全部</option>
+      <Select label="执行类型" value={kind} onChange={event => setKind(event.target.value)}><option value="">全部类型</option>
         {Object.entries(kinds).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</Select>
-      <Select label="执行状态" value={status} onChange={event => setStatus(event.target.value)}><option value="">全部</option><option value="ok">通过</option><option value="fail">失败</option><option value="cancelled">已停止</option></Select>
+      <Select label="执行状态" value={status} onChange={event => setStatus(event.target.value)}><option value="">全部状态</option><option value="ok">通过</option><option value="fail">失败</option><option value="cancelled">已停止</option></Select>
     </>}>
       <ErrorNotice error={result.error} retry={result.reload} />
       {result.loading && !result.data && <Loading />}
-      {visible && (visible.length ? <TableScroll label="执行记录"><table>
+      {visible && (visible.length ? <TableScroll label="执行记录"><table className="centered-table">
         <thead><tr><th scope="col">分析单元</th><th scope="col">类型</th><th scope="col">执行时间与发起人</th><th scope="col">状态</th><th scope="col">来源 → 输出</th><th scope="col">步骤与耗时</th></tr></thead>
         <tbody>{visible.map(run => <tr key={run.id}>
           <td>{run.available ? link(recordPath(run.scope) + '/scenes/' + encodeURIComponent(run.sceneCode), run.sceneName || run.sceneCode) : run.sceneName}

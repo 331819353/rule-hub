@@ -4,7 +4,7 @@ import { FixedQueryInputs, businessQueryInputs, inputFormatLabels, parseFixedQue
 import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type BaseURLCheck, type OracleProtocol, type QueryInputFormats, type Source, type SourceAuthType, type SourceAuthIn, type BodyFormat, type TokenEndpoint, type SourceConnectionTest, type SourceMethod, type SourceTable } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { ManagementMetrics } from './ManagementMetrics'
-import { DialogHeading, Badge, Button, Card, HelpTip, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, ProgressSpinner, SearchInput, Select, Status, Success, TableScroll, Tabs, TextArea, TextInput, useLoad } from './ui'
+import { ActionLabel, DialogHeading, Badge, Button, Card, HelpTip, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, ProgressSpinner, SearchInput, Select, Status, Success, TableScroll, Tabs, TextArea, TextInput, useLoad } from './ui'
 
 import { PagingFields, pagingSummary, type PagingDraft } from './PagingFields'
 import { inspectAPIRequest } from './apiSourceDraft'
@@ -220,12 +220,11 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
       {!!error && <div className="source-test-error"><SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} /></div>}
     </td>
     {hasActions && <td className="row-actions"><div className="actions management-table-actions">
-      <span className="management-link-actions">{link(sourceHref(root, source.sourceId), '查看数据集')}</span>
+      {canTest && <Button className="compact-button" busy={testing} disabled={blocked} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
+        onClick={() => { onTestStart(); void test() }}>{!testing && <Cable size={16} aria-hidden="true" />}{testing ? '测试中…' : '测试'}</Button>}
       {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured} disabled={testing} compact
         onSavedTest={check => { clearError(); onUpdate({ ...source, lastTest: check }) }}
         onSave={updated => { clearError(); onUpdate(updated, '已保存「' + updated.name + '」的连接配置。') }} />}
-      {canTest && <Button className="compact-button" busy={testing} disabled={blocked} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
-        onClick={() => { onTestStart(); void test() }}>{!testing && <Cable size={16} aria-hidden="true" />}{testing ? '测试中…' : '测试'}</Button>}
       {permitted(allowed, 'source.' + statusAction(source)) && <ChangeSourceStatus source={source} path={path} csrf={csrf} disabled={testing} compact
         onUpdate={updated => onUpdate(updated, '「' + updated.name + '」已' + (updated.status === 'disabled' ? '停用。' : '启用。'))} />}
       {permitted(allowed, 'source.delete') && <DeleteSource source={source} path={path} csrf={csrf} disabled={testing} compact onDelete={onDelete} />}
@@ -1021,11 +1020,11 @@ function EditSource({ source, base, csrf, canTest, haierIAMConfigured, disabled,
   }
 
   return <>
-    <Button disabled={disabled} className={compact ? 'compact-button' : undefined} aria-haspopup="dialog"
+    <Button disabled={disabled} className={compact ? 'compact-button' : undefined} tooltip={compact ? '编辑' : undefined} aria-haspopup="dialog"
       aria-label={compact ? '编辑数据源 ' + source.name + '（' + source.sourceId + '）' : undefined} onClick={() => {
         setOpen(true)
         dialog.current?.showModal()
-      }}><Pencil size={16} />{compact ? '编辑' : '编辑数据源'}</Button>
+      }}><Pencil size={16} />{compact ? <ActionLabel>编辑</ActionLabel> : '编辑数据源'}</Button>
     <dialog className="dialog dialog-panes management-form-dialog" ref={dialog} aria-labelledby={titleId} onClose={() => {
       setOpen(false)
       const check = savedCheck.current
@@ -1052,9 +1051,10 @@ function DeleteSource({ source, path, csrf, disabled, compact, onDelete }: {
   return <ConfirmAction title="删除数据源" confirmLabel="确认删除" pendingLabel="正在删除…" danger
     description={'将删除「' + source.name + '」在平台中的连接配置、已保存凭据，以及未被引用的自动直取数据集和结果表。手工定义或下游引用会阻止删除。'}
     compact={compact} disabled={disabled}
+    tooltip={compact ? '删除' : undefined}
     label={compact ? '删除数据源 ' + source.name + '（' + source.sourceId + '）' : undefined}
     action={async () => { await admin(path, { method: 'DELETE', csrf }); onDelete() }}>
-    <Trash2 size={16} />{compact ? '删除' : '删除数据源'}
+    <Trash2 size={16} />{compact ? <ActionLabel>删除</ActionLabel> : '删除数据源'}
   </ConfirmAction>
 }
 
@@ -1072,9 +1072,10 @@ function ChangeSourceStatus({ source, path, csrf, disabled, compact, onUpdate }:
   return <ConfirmAction danger={!enabled} title={label + '数据源'}
     description={enabled ? '启用后，有权访问已登记结果表的分析单元可使用此数据源。' : '停用后，引用此数据源的分析单元和服务将暂停查数。'}
     confirmLabel={'确认' + label} pendingLabel="正在提交…" disabled={disabled} compact={compact}
+    tooltip={compact ? label : undefined}
     label={compact ? label + '数据源 ' + source.name + '（' + source.sourceId + '）' : undefined}
     action={async () => { onUpdate(await admin<Source>(path + '/' + action, { method: 'POST', csrf })) }}>
-    <Power size={16} aria-hidden />{compact ? label : label + '数据源'}
+    <Power size={16} aria-hidden />{compact ? <ActionLabel>{label}</ActionLabel> : label + '数据源'}
   </ConfirmAction>
 }
 

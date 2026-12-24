@@ -53,7 +53,7 @@
 .editor-tabbar {
   position: sticky;
   z-index: 5;
-  inset-block-start: var(--topbar-height);
+  inset-block-start: calc(var(--topbar-height) + var(--stuck-head));
   display: flex;
   align-items: center;
   gap: var(--space-2) var(--gap);
@@ -66,8 +66,9 @@
 .editor-view-switch { flex: none; }
 .editor-view-switch .button { gap: var(--space-1); }
 .view-stale-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); }
-:root { --editor-bar: 52px; }
-html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height) + var(--editor-bar) + var(--space-2)); }
+:root { --editor-bar: 52px; --stuck-head: 0px; }
+@media (min-width: 821px) and (min-height: 780px) { :root { --stuck-head: var(--editor-head, 0px); } }
+html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height) + var(--stuck-head) + var(--editor-bar) + var(--space-2)); }
 @media (max-width: 680px) {
   .editor-tabbar { position: static; flex-direction: column; align-items: stretch; padding-block-end: var(--space-2); }
   .editor-tabbar > .route-tabs { align-self: stretch; }
@@ -141,17 +142,64 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
   .rule-draft-panel { grid-row: span 2; grid-template-rows: subgrid; }
 }
 .rule-flow-results { display: grid; min-width: 0; gap: var(--section-gap); }
-/* 智能体任务进度：阶段横向排列，宽度不足时换行；下方是当前动作、已用时间与停止。 */
-.agent-progress { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; padding: var(--gap); border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-subtle); }
+/* 智能体任务进度卡：标题行、阶段步骤条、当前阶段明细三层，动态见 motion.css。 */
+.agent-progress {
+  --state: var(--accent); --state-soft: var(--accent-soft); --state-line: var(--accent-line);
+  container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; padding: var(--gap);
+  border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface-subtle); box-shadow: var(--shadow-sm);
+}
+.agent-progress[data-state="done"] { --state: var(--success-text); --state-soft: var(--success-bg); --state-line: var(--success-line); }
+.agent-progress[data-state="stopped"] { --state: var(--warning-text); --state-soft: var(--warning-bg); --state-line: var(--warning-line); }
 .agent-progress .progress-spinner { color: var(--accent); }
-.agent-phases { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--gap); margin: 0; padding: 0; list-style: none; }
-.agent-phases > li { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--font-small); white-space: nowrap; }
-.agent-phases > li[data-state="done"] { color: var(--success-text); }
-.agent-phases > li[data-state="active"] { color: var(--heading); font-weight: var(--weight-strong); }
-.agent-phases > li[data-state="stopped"] { color: var(--warning-text, var(--text)); }
-.agent-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--gap); }
-.agent-status > p { flex: 1 1 12rem; min-width: 0; color: var(--heading); }
-.agent-elapsed { color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+.agent-head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.agent-head > div { display: grid; flex: 1 1 auto; min-width: 0; }
+.agent-head strong { color: var(--heading); font-size: var(--font-subheading); font-weight: var(--weight-medium); }
+.agent-mark { display: grid; flex: none; place-items: center; inline-size: 36px; block-size: 36px; border: 1px solid var(--state-line); border-radius: var(--radius-control); color: var(--state); background: var(--state-soft); }
+.agent-pill { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--state-line); border-radius: var(--radius-pill); color: var(--state); background: var(--state-soft); font-size: var(--font-small); font-weight: var(--weight-label); }
+.agent-pill > i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: currentColor; }
+.agent-elapsed { color: var(--muted); font-size: var(--font-small); }
+.agent-phases, .agent-detail { border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); }
+.agent-phases { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; margin: 0; padding: var(--gap) var(--space-2) var(--space-3); list-style: none; }
+.agent-phases > li { position: relative; display: grid; align-content: start; justify-items: center; gap: var(--space-1); color: var(--muted); font-size: var(--font-small); text-align: center; }
+.agent-node { position: relative; display: grid; place-items: center; box-sizing: border-box; inline-size: 18px; block-size: 18px; margin-block-end: var(--space-1); border: 1.5px solid var(--stroke); border-radius: var(--radius-tag); color: var(--on-strong); background: var(--surface); }
+.agent-phases > li[data-state="done"] .agent-node { border-color: var(--mint); background: var(--mint); box-shadow: 0 0 0 4px var(--success-bg); }
+.agent-phases > li[data-state="active"] .agent-node { border-color: var(--accent); background: var(--accent-line); }
+.agent-phases > li[data-state="stopped"] .agent-node { border-color: var(--warning-text); background: var(--warning-bg); }
+/* 进行中的节点外有一段环绕的弧线。 */
+.agent-phases > li[data-state="active"] .agent-node::after {
+  position: absolute; inset: -6px; padding: 1.5px; border-radius: var(--radius-control); content: "";
+  background: conic-gradient(from var(--agent-angle), transparent 55%, var(--accent) 95%, transparent);
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+.agent-link { position: absolute; inset-block-start: 8px; inset-inline-start: calc(50% + 17px); inline-size: calc(100% - 34px); block-size: 2px; border-radius: 1px; background: var(--line); }
+.agent-link::before { position: absolute; inset: 0; border-radius: inherit; background: var(--mint); content: ""; scale: 0 1; transform-origin: left; }
+.agent-phases > li[data-state="done"] .agent-link::before { scale: 1; }
+.agent-phase-name { max-inline-size: 100%; padding-inline: 2px; overflow-wrap: anywhere; text-wrap: balance; }
+.agent-phases > li:is([data-state="done"], [data-state="active"], [data-state="stopped"]) .agent-phase-name { color: var(--heading); font-weight: var(--weight-label); }
+.agent-phase-time { min-block-size: 1.55em; color: var(--success-text); }
+.agent-detail { position: relative; display: grid; align-content: start; gap: var(--space-3); min-block-size: 132px; padding: var(--gap); overflow: clip; }
+/* 顶边的总进度线，按已到达的阶段推进。 */
+.agent-track { position: absolute; inset: 0 0 auto; block-size: 2px; background: linear-gradient(90deg, transparent, var(--state) 40%); transform-origin: left; }
+.agent-status { display: flex; align-items: baseline; justify-content: space-between; gap: var(--gap); }
+.agent-status > p { min-width: 0; margin: 0; color: var(--heading); font-weight: var(--weight-medium); }
+.agent-status > .agent-elapsed { flex: none; }
+.agent-lines { display: grid; margin: 0; padding: 0; list-style: none; }
+.agent-lines > li { position: relative; display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); padding-block: 5px; color: var(--text); }
+.agent-lines > li > svg { justify-self: center; color: var(--accent); }
+.agent-lines > li[data-state="done"] > svg { color: var(--success-text); }
+.agent-lines > li[data-state="stopped"] > svg { color: var(--warning-text); }
+.agent-lines > li:not(:last-child)::after { position: absolute; inset-block: calc(50% + 10px) calc(-50% + 10px); inset-inline-start: 7.5px; inline-size: 1px; background: var(--stroke); content: ""; }
+.agent-lines small { color: var(--muted); font-size: var(--font-small); }
+.agent-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2) var(--gap); }
+.agent-foot > p { min-width: 0; margin: 0; font-size: var(--font-small); }
+.agent-foot > .button { flex: none; }
+.agent-progress > .rule-flow-disclosure { margin: 0; }
+.rule-flow-optimized .agent-progress { margin-block-end: var(--gap); }
+/* 窄栏放不下五个阶段名称时，只显示当前阶段的名称，其余由节点表示，读屏仍可读到全部名称。 */
+@container (max-width: 22rem) {
+  .agent-phases > li:not([aria-current], [data-state="stopped"]) .agent-phase-name { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+  .agent-phase-time { display: none; }
+}
 .agent-progress .rule-polish-log { background: var(--surface); margin-block-start: var(--space-2); }
 /* The work log scrolls within a bounded height; each entry keeps its time in a fixed column. */
 .rule-polish-log {
@@ -590,9 +638,18 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .rule-scope-review h3 svg { color: var(--accent); }
 /* 分析单元共用效果预览：规则结论与数据样本切换，所选项用强调色标出。 */
 .preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); margin-block-end: var(--gap); }
-.preview-view-switch { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--radius-control); background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--line); }
+.preview-view-switch { position: relative; display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--radius-control); background: var(--surface-subtle); box-shadow: inset 0 0 0 1px var(--line); }
 .preview-view-switch .button { border-color: transparent; background: none; box-shadow: none; color: var(--secondary); }
-.preview-view-switch .button[aria-pressed="true"] { color: var(--accent-ink); background: var(--surface); box-shadow: var(--shadow-sm); }
+.preview-view-switch .button:hover:not(:disabled) { background: none; border-color: transparent; }
+.preview-view-switch .button[aria-pressed="true"]:not(.button-primary) { color: var(--accent-ink); background: none; border-color: transparent; box-shadow: none; }
+/* 选中底块由 useIndicator 测得的位置驱动，从原选项滑到新选项。 */
+.preview-view-switch::before {
+  content: ""; position: absolute; inset: 0 auto auto 0; inline-size: var(--item-width, 0); block-size: var(--item-height, 0);
+  border-radius: calc(var(--radius-control) - 3px); background: var(--surface); box-shadow: var(--shadow-sm), 0 0 0 1px var(--line);
+  transform: translate(var(--item-x, 0), var(--item-y, 0));
+  transition: transform var(--motion-medium) var(--ease-emphasized), inline-size var(--motion-medium) var(--ease-emphasized);
+}
+.preview-view-switch > .button { position: relative; }
 /* 预览参数：浅底分组，按参数数量分列，单个参数不拉满整行。 */
 .preview-parameters { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface-subtle); }
 .preview-parameters .parameter-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); }

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Workflow } from 'lucide-react'
 import { textValue } from './api'
-import { Button, DialogHeading, numericColumn, TableScroll } from './ui'
+import { Button, DialogHeading, numericColumn, Segmented, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
 /** 流程图使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
@@ -457,10 +457,10 @@ export function ProcessedData({ items }: { items: ProcessedDataset[] }) {
   const name = dataset.name || dataset.id
   const decimals = new Map(dataset.columns.map(column => [column.field, columnDecimals(column, dataset.rows)]))
   return <section className="processed-data" aria-label="加工后数据">
-    {ordered.length > 1 && <div className="preview-view-switch" role="group" aria-label="加工结果">{ordered.map(item =>
+    {ordered.length > 1 && <Segmented label="加工结果" active={dataset.id}>{ordered.map(item =>
       <Button key={item.id} className="compact-button" aria-pressed={item.id === dataset.id} onClick={() => { setSelected(item.id); setPage(0) }}>
         {item.name || item.id}{consumed.has(item.id) ? '（中间结果）' : ''}
-      </Button>)}</div>}
+      </Button>)}</Segmented>}
     <div className="processed-data-head"><h3>{name}</h3><small>共 {dataset.rowCount} 行 · {dataset.columns.length} 个字段{dataset.partial ? ' · 基于局部数据' : ''}</small></div>
     {dataset.rowCount > dataset.rows.length && <p className="muted">预览只保存了前 {dataset.rows.length} 行，其余未在此展示。</p>}
     {shown.length ? <TableScroll label={name + '的数据'}><table>

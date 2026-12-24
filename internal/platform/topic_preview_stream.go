@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"time"
 )
 
 const previewStreamType = "application/x-ndjson"
@@ -15,6 +16,30 @@ type previewStream struct {
 	w         http.ResponseWriter
 	requestID string
 	started   bool
+	// entries 记录每条流式日志在当前步骤首次出现的时间，由 mu 保护。
+	entries map[int]streamEntry
+}
+
+// streamEntry 是一条流式日志所在的步骤及其开始时间。
+type streamEntry struct {
+	step string
+	at   time.Time
+}
+
+// entryStart 返回流式日志在当前步骤的开始时间。同一条日志反复更新时只保留最新一行，
+// 页面需要它才能算出步骤真实耗时；换到新步骤时重新计时，没有步骤标识时沿用原步骤。
+func (stream *previewStream) entryStart(id int, step string, now time.Time) time.Time {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if stream.entries == nil {
+		stream.entries = map[int]streamEntry{}
+	}
+	entry, ok := stream.entries[id]
+	if !ok || step != "" && step != entry.step {
+		entry = streamEntry{step: step, at: now}
+		stream.entries[id] = entry
+	}
+	return entry.at
 }
 
 // acceptPreviewStream lets an authorized preview opt into flushed updates on its

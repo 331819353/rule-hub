@@ -1,8 +1,8 @@
 import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronRight, CircleHelp, Inbox, Info, SearchX, ShieldAlert, type LucideIcon, LoaderCircle, Plus, Search, TriangleAlert, X } from 'lucide-react'
-import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useRef, useState } from 'react'
+import { type ButtonHTMLAttributes, type ReactNode, type Ref, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { APIError, type Issue, type JsonObject } from './api'
 import { issueLocation } from './configLabels'
-import { useIndicator, useReveal } from './Motion'
+import { useIndicator, useListMotion, useReveal } from './Motion'
 export { DateInput } from './DateInput'
 
 /** 仅在调用方明确要求时保留同一资源的上次结果，避免局部刷新卸载列表并使页面高度骤降。 */
@@ -194,7 +194,7 @@ export function ConfirmDialog({ open, title, description, confirmLabel, onConfir
   </dialog>
 }
 
-export function ConfirmAction({ title, description, confirmLabel, pendingLabel, action, children, disabled, compact, label, danger }: {
+export function ConfirmAction({ title, description, confirmLabel, pendingLabel, action, children, disabled, compact, label, tooltip, danger }: {
   title: string
   description: string
   confirmLabel: string
@@ -204,6 +204,8 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
   disabled?: boolean
   compact?: boolean
   label?: string
+  /** 只显示图标时的悬停提示。 */
+  tooltip?: string
   danger?: boolean
 }) {
   const [open, setOpen] = useState(false)
@@ -223,7 +225,7 @@ export function ConfirmAction({ title, description, confirmLabel, pendingLabel, 
     }
   }
   return <>
-    <Button className={compact ? 'compact-button' : undefined} data-danger={danger || undefined} disabled={disabled} aria-label={label} aria-haspopup="dialog"
+    <Button className={compact ? 'compact-button' : undefined} data-danger={danger || undefined} disabled={disabled} aria-label={label} tooltip={tooltip} aria-haspopup="dialog"
       onClick={() => { setError(undefined); setOpen(true) }}>{children}</Button>
     <ConfirmDialog open={open} title={title} description={description} confirmLabel={confirmLabel}
       pending={pending} pendingLabel={pendingLabel} error={error} danger={danger}
@@ -247,6 +249,23 @@ export function Tabs({ label, active, children, buttons = false }: {
   return <nav ref={ref} className="route-tabs" aria-label={label} role={buttons ? 'group' : undefined}>{children}</nav>
 }
 
+/** 分段切换：一组互斥的视图按钮，选中底块从原选项滑到新选项。active 变化时重新测量位置。 */
+export function Segmented({ label, active, className = '', children }: {
+  label: string; active: string; className?: string; children: ReactNode
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useIndicator(ref, active)
+  return <div ref={ref} className={'preview-view-switch ' + className} role="group" aria-label={label}>{children}</div>
+}
+
+/**
+ * 表格行内的图标按钮文字。宽表格只显示图标，悬停显示提示；窄屏卡片空间充足时显示文字。
+ * 文字始终保留在页面结构中，读屏软件可以读到。
+ */
+export function ActionLabel({ children }: { children: ReactNode }) {
+  return <span className="action-label">{children}</span>
+}
+
 /** 卡片的标题、操作和说明均按需呈现。保留子元素结构，兼容表格、编辑器和报告布局。 */
 /** 卡片容器。subtitle 显示元数据（如数量、来源），help 为说明文字，以标题旁的问号提示呈现。 */
 export function Card({ title, subtitle, help, status, children, className = '', actions, tone, icon: Icon }: {
@@ -262,14 +281,18 @@ export function Card({ title, subtitle, help, status, children, className = '', 
   </section>
 }
 
-/** 页头。description 显示标识等元数据，help 为页面说明，以标题旁的问号提示呈现。 */
 /**
  * 子页面标题上报：带 breadcrumb 的 PageHead 是某个导航页的下级页面（新建、详情等），
  * 把自身标题交给顶栏，顶栏据此显示「上级页面 › 当前页面」；离开时清除。
  */
 export const SubPageTitle = createContext<((title?: string) => void) | undefined>(undefined)
 
-export function PageHead({ title, description, help, breadcrumb, actions, status }: { title: string; description?: string; help?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
+/**
+ * 页头。description 显示标识等元数据，help 为页面说明，以标题旁的问号提示呈现。
+ * sticky 用于编辑页：滚动长表单时标题、保存状态和发布按钮停在顶栏下方。标题与操作可能换行，
+ * 因此把实测高度写入 --editor-head，供其下的页签栏和预览栏计算停留位置。
+ */
+export function PageHead({ title, description, help, breadcrumb, actions, status, sticky }: { sticky?: boolean; title: string; description?: string; help?: string; breadcrumb?: ReactNode; actions?: ReactNode; status?: ReactNode }) {
   const report = useContext(SubPageTitle)
   const sub = !!breadcrumb
   useEffect(() => {
@@ -277,7 +300,18 @@ export function PageHead({ title, description, help, breadcrumb, actions, status
     report(title)
     return () => report(undefined)
   }, [sub, title, report])
-  return <header className="page-top">
+  const head = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    const node = head.current
+    if (!sticky || !node) return
+    const root = document.documentElement.style
+    const measure = () => root.setProperty('--editor-head', node.offsetHeight + 'px')
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => { observer.disconnect(); root.removeProperty('--editor-head') }
+  }, [sticky])
+  return <header ref={head} className="page-top" data-sticky={sticky || undefined}>
     {breadcrumb && <nav className="breadcrumbs" aria-label="当前位置">{breadcrumb}<ChevronRight size={14} aria-hidden="true" /><span aria-current="page">{title}</span></nav>}
     <div className="page-head">
       <div><div className="heading-title"><h1>{title}</h1><HelpTip text={help} label={title + '说明'} />{status}</div>{description && <p>{description}</p>}</div>
@@ -286,8 +320,8 @@ export function PageHead({ title, description, help, breadcrumb, actions, status
   </header>
 }
 
-export function Badge({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'success' | 'warning' | 'primary' | 'danger' | 'processing' }) {
-  return <span className={`badge badge-${tone}`}>{children}</span>
+export function Badge({ children, changed, tone = 'neutral' }: { children: ReactNode; changed?: boolean; tone?: 'neutral' | 'success' | 'warning' | 'primary' | 'danger' | 'processing' }) {
+  return <span className={`badge badge-${tone}`} data-changed={changed || undefined}>{children}</span>
 }
 
 // Share the same fixed-size animated arc across inline status messages and busy buttons.
@@ -367,8 +401,18 @@ export function numericColumn(type?: string) {
   return /^(number|integer|int|bigint|float|double|decimal|numeric|money)(?:$|\()/i.test(type || '') ? 'numeric' : undefined
 }
 
+/** 表格容器，窄屏时自身横向滚动。行的出现、移位和新增由 useListMotion 统一呈现。 */
 export function TableScroll({ children, label }: { children: ReactNode; label: string }) {
-  return <div className="table-scroll" tabIndex={0} role="region" aria-label={label}>{children}</div>
+  const ref = useRef<HTMLDivElement>(null)
+  useListMotion(ref, ':scope > table > tbody > tr')
+  return <div ref={ref} className="table-scroll" tabIndex={0} role="region" aria-label={label}>{children}</div>
+}
+
+/** 算子卡片网格。筛选后留下的卡片滑到新位置，让用户看清哪些被筛掉。 */
+export function TileGrid({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useListMotion(ref, ':scope > *')
+  return <div ref={ref} className="hub-grid operator-grid">{children}</div>
 }
 
 /**
@@ -484,7 +528,9 @@ export function InfoPairs({ rows }: { rows: [string, ReactNode][] }) {
   return <dl className="info-pairs">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
 }
 
+/** 状态标签。停留在页面期间状态发生变化时弹出一次，让用户看到操作已生效；首次显示不播放。 */
 export function Status({ status }: { status?: string }) {
+  const [initial] = useState(status)
   const labels: Record<string, string> = {
     active: '可用', enabled: '启用', disabled: '停用', success: '连接成功', succeeded: '连接成功', passed: '连接成功', failed: '连接失败',
     testing: '正在测试', draft: '草稿', current: '当前发布', historical: '历史版本', retired: '已下线',
@@ -492,7 +538,7 @@ export function Status({ status }: { status?: string }) {
   }
   const tone = ['active', 'enabled', 'success', 'succeeded', 'passed', 'current', 'published', 'registered'].includes(status || '') ? 'success'
     : ['failed', 'revoked', 'expired'].includes(status || '') ? 'danger' : status === 'testing' ? 'processing' : status === 'draft' ? 'warning' : 'neutral'
-  return <Badge tone={tone}><i className="status-dot" aria-hidden />{status ? labels[status] || status : '未测试'}</Badge>
+  return <Badge key={status} tone={tone} changed={status !== initial}><i className="status-dot" aria-hidden />{status ? labels[status] || status : '未测试'}</Badge>
 }
 
 export function JsonView({ value, label }: { value: JsonObject | unknown[]; label: string }) {

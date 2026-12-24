@@ -60,7 +60,7 @@ function LockedVersions({ candidate, current }: { candidate: ReleaseList['candid
       .map(unit => ({ key: 'removed-' + unit.sectionCode, group: '分析单元', name: unit.title || unit.name, before: unitText(unit), after: '已移除' })),
     { key: 'topic', group: '分析主题', name: '分析主题', before: current && `v${current.topicVersion}`, after: candidate.topicVersion ? `v${candidate.topicVersion}` : '尚未发布' },
   ]
-  return <TableScroll label="锁定的版本"><table>
+  return <TableScroll label="锁定的版本"><table className="centered-table">
     <thead><tr><th scope="col">类型</th><th scope="col">对象</th><th scope="col">当前发行版{current && ` R${current.version}`}</th><th scope="col">本次锁定</th></tr></thead>
     <tbody>{rows.map((row, index) => <tr key={row.key}>
       <th scope="row">{row.group === rows[index - 1]?.group ? <span className="sr-only">{row.group}</span> : row.group}</th>
@@ -208,7 +208,7 @@ function TopicReleases({ path, csrf, name }: { path: string; csrf: string; name:
       </div>
     </Card>
     <Card icon={GitCompare} title="发行历史" help="每个发行版锁定发布时的数据集、算子、单元、链路与主题版本，上游再发布不受影响。切换后，未指定版本的调用改用所选发行版，前提是 API Key 已授权该发行版。">
-      {data.items.length ? <TableScroll label="发行历史"><table>
+      {data.items.length ? <TableScroll label="发行历史"><table className="centered-table">
         <thead><tr><th scope="col">发行版</th><th scope="col">锁定版本</th><th scope="col">输出类型</th><th scope="col">发版人</th><th scope="col">发布时间</th><th scope="col">变更说明</th>{data.canPublish && <th scope="col">操作</th>}</tr></thead>
         <tbody>{data.items.map(item => <tr key={item.version}>
           <th scope="row">R{item.version}{item.current && <> <Badge tone="success">生效中</Badge></>}</th>
@@ -249,7 +249,7 @@ export function ReleaseCenter({ base, csrf, query, link, navigate, capabilities 
       actions={publishable.length > 0 && <Button primary aria-haspopup="dialog" onClick={() => setCreating(true)}><Rocket size={16} aria-hidden="true" />新建发行版</Button>} />
     <Card icon={BookOpen} title="分析主题" actions={<SearchInput label="搜索主题" placeholder="名称、编码或说明" value={search} onChange={event => setSearch(event.target.value)} />}>
       {result.loading && <Loading />}<ErrorNotice error={result.error} retry={result.reload} />
-      {rows && (rows.length ? <TableScroll label="分析主题"><table>
+      {rows && (rows.length ? <TableScroll label="分析主题"><table className="centered-table">
         <thead><tr><th scope="col">主题</th><th scope="col">最新版本</th><th scope="col">对外状态</th><th scope="col">操作</th></tr></thead>
         <tbody>{rows.map(item => <tr key={topicPath(item)}>
           <td>{link(topicPath(item), item.name || item.code)}<small className="subline"><code>{item.code}</code></small></td>

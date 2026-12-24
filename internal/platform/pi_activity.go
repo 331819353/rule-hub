@@ -71,9 +71,11 @@ var rulePreviewWorkflowLabels = map[string]string{
 // sendPiActivity timestamps each observation on one clock and flushes it to this
 // request's editor. Only updates from the same model call are grouped in the UI.
 func (stream *previewStream) sendPiActivity(event piActivity) error {
-	data := body{"stage": event.Stage, "message": event.Message, "timestamp": time.Now().UTC()}
+	now := time.Now().UTC()
+	data := body{"stage": event.Stage, "message": event.Message, "timestamp": now}
 	if event.ModelAttempt > 0 {
 		data["modelAttempt"] = event.ModelAttempt
+		data["startedAt"] = stream.entryStart(event.ModelAttempt, event.Step, now)
 	}
 	if activitySteps[event.Step] {
 		data["step"] = event.Step

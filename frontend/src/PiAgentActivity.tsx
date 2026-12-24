@@ -1,4 +1,4 @@
-import { Check, Circle, Square } from 'lucide-react'
+import { Check, FileBarChart2, PauseCircle, PencilRuler, RotateCcw, Sparkles, Square, type LucideIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Button, ProgressSpinner } from './ui'
 
@@ -10,6 +10,8 @@ export type PiActivity = {
   step?: string
   message?: string
   timestamp?: string
+  /** 同一条流式日志首次出现的时间；timestamp 随更新变化，计算阶段耗时须用它。 */
+  startedAt?: string
   modelAttempt?: number
 }
 const logTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
@@ -78,56 +80,116 @@ const stepText: Record<string, string> = {
   verifyText: '正在核对结论中的比较与名次', recompute: '主结论已生成，正在等待独立重算并比对结果', test: '正在试算，确认结果正确',
 }
 
+/** 明细中每个业务步骤的名称。 */
+const stepNames: Record<string, string> = {
+  read: '读取数据与要求', process: '筛选、计算和排序', check: '核对计算结果', analyze: '查询和计算数字', write: '撰写内容',
+  submit: '逐项核对', revise: '修正核对发现的问题', review: '独立复核规则', reviewCalc: '复核计算条件', reviewWording: '复核表述条件',
+  verifyText: '核对比较与名次', recompute: '独立重算并比对', test: '试算',
+}
+
+/** 明细的一行：本阶段做过的一个步骤，note 为日志中的真实计数。 */
+type ProgressLine = { step: string; name: string; note: string }
+
 /**
- * 由执行日志得出页面进度：已到达的最远阶段、当前在做的事、撰写字数与自动修正次数。
- * 修正时会回头重新计算，阶段不倒退，由当前说明如实反映正在做什么。
+ * 由执行日志得出页面进度：已到达的最远阶段、各阶段开始时间、当前阶段的明细、在做的事与自动修正次数。
+ * 修正时会回头重新计算，阶段不倒退，由当前说明与明细如实反映正在做什么。
  */
 export function activityProgress(pages: PiActivity[], task: PiTask) {
   const plan = phases[task]
+  const starts: (number | undefined)[] = plan.map(() => undefined)
+  const seen: string[] = []
   let reached = 0, step = '', detail = '', written = 0, revisions = 0
   for (const page of pages) {
     if (!page.step) continue
     // 只读平台给出的业务说明。复核子任务的通用日志不会覆盖具体的复核轮次。
     if (page.step === 'review' && (step === 'reviewCalc' || step === 'reviewWording')) continue
     step = page.step
+    if (!seen.includes(step)) seen.push(step)
     detail = ['reviewCalc', 'reviewWording', 'verifyText'].includes(step) ? page.message?.replace(/。$/, '') ?? '' : ''
     if (step === 'revise') revisions++
     if (step === 'write') written = Number(/已写 (\d+) 字/.exec(page.message ?? '')?.[1] ?? written)
     const index = plan.findIndex(phase => phase.steps.includes(step))
     reached = Math.max(reached, index)
+    const at = Date.parse(page.startedAt ?? page.timestamp ?? '')
+    if (index >= 0 && !Number.isNaN(at)) starts[index] = Math.min(starts[index] ?? at, at)
   }
   const text = (pages.at(-1)?.stage === 'retrying' ? '本次请求未完成，正在自动重试' : detail || stepText[step] || '已收到请求，正在准备') + (step === 'write' && written ? `，已写约 ${written.toLocaleString('zh-CN')} 字` : '')
-  return { plan, reached, text, revisions }
+  // 当前步骤排在最后，还没有步骤时显示正在准备；修正时回到较早阶段的步骤（如重新计算）也列出来。
+  const lines: ProgressLine[] = [...seen.filter(item => item !== step && plan[reached].steps.includes(item)), step].map(item => ({
+    step: item, name: item ? stepNames[item] ?? '处理中' : '准备任务',
+    note: item === 'write' && written ? `${written.toLocaleString('zh-CN')} 字` : item === 'revise' ? `${revisions} 次` : '',
+  }))
+  return { plan, reached, text, revisions, written, starts, lines, step }
+}
+
+/** 某阶段的耗时（毫秒）：到后面第一个有记录的阶段开始为止。没有记录的阶段不显示，不作推算。 */
+export function phaseMillis(starts: (number | undefined)[], index: number, end?: number) {
+  const start = starts[index]
+  const until = starts.slice(index + 1).find(value => value !== undefined) ?? end
+  return start === undefined || until === undefined || until < start ? undefined : until - start
+}
+
+/** 耗时的展示文字，不足 1 秒按 1 秒计。 */
+function spent(ms: number) {
+  const seconds = Math.max(1, Math.round(ms / 1000))
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+}
+
+/** 完成状态停留的时长，须与 editor.css 中 agent-leave 的延迟加时长一致。 */
+const finishedMillis = 2600
+
+/**
+ * 任务由进行中变为成功后，短暂保留进度卡展示完成状态，再让位给结果。
+ * 在渲染期间比较前后状态，避免先卸载再出现造成闪烁；没有进度的缓存结果不展示。
+ */
+export function useFinished(running: boolean, succeeded: boolean) {
+  const [previous, setPrevious] = useState(running)
+  const [finished, setFinished] = useState(false)
+  if (previous !== running) {
+    setPrevious(running)
+    setFinished(previous && succeeded)
+  }
+  useEffect(() => {
+    if (!finished) return
+    const timer = window.setTimeout(() => setFinished(false), finishedMillis)
+    return () => window.clearTimeout(timer)
+  }, [finished])
+  return finished
 }
 
 /** 距上次进展超过这一时长时，如实说明正在等待，避免看起来像是卡住。 */
 const quietAfterSeconds = 10
 
-/**
- * 已用时间：以任务第一条日志为起点，刷新页面后接着计时。updates 变化表示有新进展；
- * 模型思考期间可能较长时间没有新日志，此时显示距上次进展的真实时长。
- */
-function Elapsed({ since, updates }: { since?: string; updates: string }) {
+/** 每秒刷新一次当前时间，任务停止后不再计时。 */
+function useNow(running: boolean) {
   const [now, setNow] = useState(() => Date.now())
-  const [mounted] = useState(() => Date.now())
-  const [progressed, setProgressed] = useState(() => Date.now())
-  useEffect(() => { setProgressed(Date.now()) }, [updates])
   useEffect(() => {
+    if (!running) return
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [])
-  const seconds = Math.max(0, Math.round((now - (since ? Date.parse(since) : mounted)) / 1000))
-  const quiet = Math.round((now - progressed) / 1000)
-  return <span className="agent-elapsed" aria-hidden="true">{quiet >= quietAfterSeconds && `最近进展 ${quiet} 秒前 · `}已用时 {seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`}</span>
+  }, [running])
+  return now
 }
 
-// PiAgentActivity shows what the agent is doing in business terms: the phases
-// of the task, the current action and the time spent. The detailed business
-// steps remain available to review without including tool inputs or output rows.
-// It follows the newest line until the reader scrolls up, and resumes once the
-// reader scrolls back to the bottom.
-export function PiAgentActivity({ pages, running, task, onStop }: {
+/** 各任务的图标，以及进行中、完成与停止时的标题。 */
+const headings: Record<PiTask, { icon: LucideIcon; running: string; done: string; stopped: string }> = {
+  润色: { icon: Sparkles, running: '正在润色规则', done: '规则润色完成', stopped: '规则润色已停止' },
+  效果预览: { icon: FileBarChart2, running: '正在生成效果预览', done: '效果预览已生成', stopped: '效果预览已停止' },
+  主题预览: { icon: FileBarChart2, running: '正在生成主题预览', done: '主题预览已生成', stopped: '主题预览已停止' },
+  算子编写: { icon: PencilRuler, running: '正在编写算子', done: '算子编写完成', stopped: '算子编写已停止' },
+  算子组合: { icon: PencilRuler, running: '正在组合算子', done: '算子组合完成', stopped: '算子组合已停止' },
+}
+
+/**
+ * 智能体任务的进度卡：上方是标题与步骤数，中间是带耗时的阶段步骤条，下方是当前阶段的明细。
+ * 阶段、计数与耗时全部来自执行日志。详细日志可展开查看，不包含工具入参或查询结果；
+ * 日志默认跟随最新一行，向上滚动时暂停，回到底部后恢复。
+ */
+export function PiAgentActivity({ pages, running, task, finished = false, onStop }: {
   pages: PiActivity[]; running: boolean; task: PiTask
+  /** 任务刚刚成功（见 useFinished）：全部阶段打勾并显示总耗时，随后收起。 */
+  finished?: boolean
   /** 在服务端独立执行、可离开后接回的任务才提供；停止后保留原有结果。 */
   onStop?: () => Promise<unknown>
 }) {
@@ -135,32 +197,78 @@ export function PiAgentActivity({ pages, running, task, onStop }: {
   const following = useRef(true)
   const [detailed, setDetailed] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [mounted] = useState(() => Date.now())
+  const now = useNow(running)
   const latest = pages.at(-1)
   useLayoutEffect(() => {
     const element = list.current
     if (element && following.current) element.scrollTop = element.scrollHeight
   }, [pages.length, latest?.message, detailed])
-  const { plan, reached, text, revisions } = activityProgress(pages, task)
-  return <section className="agent-progress" aria-label={task + '进度'}>
+  const { plan, reached, text, revisions, written, starts, lines, step } = activityProgress(pages, task)
+  // 模型思考期间可能较长时间没有新日志，此时如实显示距上次进展的时长。
+  const [progressed, setProgressed] = useState(() => Date.now())
+  useEffect(() => { setProgressed(Date.now()) }, [text])
+  const quiet = Math.round((now - progressed) / 1000)
+  const { icon: TaskIcon, ...heading } = headings[task]
+  const state = finished ? 'done' : running ? 'active' : 'stopped'
+  // 以第一条日志为起点，刷新页面后接着计时；结束后以最后一条日志为准，不再增长。
+  const first = Date.parse(pages[0]?.startedAt ?? pages[0]?.timestamp ?? '') || mounted
+  const last = Date.parse(latest?.timestamp ?? '') || now
+  const end = running ? now : Math.max(last, first)
+  const phaseStart = starts[reached] ?? first
+  return <section className="agent-progress" data-state={state} aria-label={task + '进度'}>
+    <header className="agent-head">
+      <span className="agent-mark" aria-hidden="true"><TaskIcon size={18} /></span>
+      <div>
+        <strong>{finished ? heading.done : running ? heading.running : heading.stopped}</strong>
+        <span className="agent-elapsed" aria-hidden="true">{finished ? '共用时 ' : '已用时 '}{spent(end - first)}
+          {running && quiet >= quietAfterSeconds && ` · 最近进展 ${quiet} 秒前`}</span>
+      </div>
+      <span className="agent-pill">{finished ? <><Check size={13} aria-hidden />已完成</> : running ? <><i aria-hidden="true" />步骤 {reached + 1}/{plan.length}</> : '已停止'}</span>
+    </header>
     <ol className="agent-phases">{plan.map((phase, index) => {
-      const state = index < reached ? 'done' : index === reached ? running ? 'active' : 'stopped' : 'todo'
-      return <li key={phase.label} data-state={state} aria-current={state === 'active' ? 'step' : undefined}>
-        {state === 'done' ? <Check size={14} aria-hidden /> : state === 'active' ? <ProgressSpinner /> : <Circle size={14} aria-hidden />}
-        <span>{phase.label}</span>{state === 'done' && <span className="sr-only">（已完成）</span>}
+      const phaseState = finished || index < reached ? 'done' : index === reached ? state : 'todo'
+      const ms = phaseState === 'done' ? phaseMillis(starts, index, finished ? end : undefined) : undefined
+      return <li key={phase.label} data-state={phaseState} aria-current={phaseState === 'active' ? 'step' : undefined}>
+        {/* 连线画在前一个节点之后，前一阶段完成时填充并有光点流向下一阶段。 */}
+        {index < plan.length - 1 && <i className="agent-link" aria-hidden="true" />}
+        <span className="agent-node" aria-hidden="true">{phaseState === 'done' && <Check size={13} strokeWidth={3} />}</span>
+        <span className="agent-phase-name">{phase.label}</span>
+        {phaseState === 'done' && <span className="sr-only">（已完成）</span>}
+        <span className="agent-phase-time">{ms !== undefined && spent(ms)}</span>
       </li>
     })}</ol>
-    <div className="agent-status">
-      <p role="status">{running ? text + '。' : `停在「${plan[reached].label}」，没有生成新的结果。`}</p>
-      {running && <Elapsed since={pages[0]?.timestamp} updates={text} />}
-      {running && onStop && <Button className="compact-button" busy={stopping} onClick={() => {
+    <div className="agent-detail">
+      <i className="agent-track" aria-hidden="true" style={{ scale: `${finished ? 1 : (reached + .5) / plan.length} 1` }} />
+      <div className="agent-status">
+        <p role="status">{finished ? '全部步骤已完成。' : running ? text + '。' : `停在「${plan[reached].label}」，没有生成新的结果。`}</p>
+        {running && <span className="agent-elapsed" aria-hidden="true">{spent(now - phaseStart)}</span>}
+      </div>
+      {/* 阶段变化时重建列表，让新阶段的明细重新逐行浮现。 */}
+      <ul key={finished ? 'done' : reached} className="agent-lines">{finished
+        // 各阶段耗时已在步骤条中，这里只汇总整次任务。
+        ? [['总用时', spent(end - first)], ['完成阶段', `${plan.length} 个`], ...written ? [['撰写字数', `约 ${written.toLocaleString('zh-CN')} 字`]] : [],
+          ['自动修正', revisions ? `${revisions} 次` : '无需修正']].map(([name, value]) =>
+          <li key={name} data-state="done"><Check size={14} aria-hidden /><span><span className="muted">{name}</span> {value}</span></li>)
+        : lines.map(line => {
+          const current = line.step === step
+          return <li key={line.step} data-state={!current ? 'done' : state}>
+            {!current ? <Check size={14} aria-hidden /> : !running ? <PauseCircle size={14} aria-hidden />
+              : line.step === 'revise' ? <RotateCcw size={14} aria-hidden /> : <ProgressSpinner />}
+            <span>{line.name}</span><small>{line.note}</small>
+          </li>
+        })}</ul>
+    </div>
+    {running && (onStop || revisions > 0) && <footer className="agent-foot">
+      <p className="muted">{[
+        onStop && '可以离开此页面，任务会继续进行，回来后接着显示进度', revisions > 0 && `已发起 ${revisions} 次自动修正`,
+      ].filter(Boolean).join('。')}。</p>
+      {onStop && <Button className="compact-button" busy={stopping} onClick={() => {
         setStopping(true)
         void onStop().catch(() => undefined).finally(() => setStopping(false))
       }}>{!stopping && <Square size={14} aria-hidden />}停止</Button>}
-    </div>
-    {running && (onStop || revisions > 0) && <p className="muted">{[
-      onStop && '可以离开此页面，任务会继续进行，回来后接着显示进度', revisions > 0 && `已发起 ${revisions} 次自动修正`,
-    ].filter(Boolean).join('。')}。</p>}
-    {pages.length > 0 && <details className="rule-flow-disclosure" onToggle={event => setDetailed(event.currentTarget.open)}>
+    </footer>}
+    {!finished && pages.length > 0 && <details className="rule-flow-disclosure" onToggle={event => setDetailed(event.currentTarget.open)}>
       <summary>查看详细日志<span className="disclosure-count">{pages.length}</span></summary>
       {detailed && <ol ref={list} className="rule-polish-log"
         onScroll={event => {

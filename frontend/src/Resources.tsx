@@ -22,7 +22,7 @@ import { VersionSwitch } from './VersionSwitch'
 import { OwnerTransfer } from './WorkspaceAdmin'
 import { DialogHeading, Tabs } from './ui'
 import { ManagementMetrics } from './ManagementMetrics'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
+import { ActionLabel, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, FormValidityContext, Guidance, InfoPairs, IssueList, JsonView, Loading, PageHead, SearchInput, Select, Segmented, Status, Success, TableScroll, TextArea, TextInput, useLoad } from './ui'
 
 type Navigation = {
   link: (href: string, label: string) => React.ReactNode
@@ -69,13 +69,17 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
   const [duplicatingCode, setDuplicatingCode] = useState('')
   const [listError, setListError] = useState<unknown>()
   const path = '/catalog/' + type + (isScene && sceneQuery ? '?' + sceneQuery : '')
-  const result = useLoad(signal => collect<Resource>(path, signal), path)
+  const result = useLoad(signal => collect<Resource>(path, signal), path, { keepDataOnReload: true })
+  // 筛选由服务端完成。等待新结果时继续显示上一次的列表，避免每次输入都闪回占位，也让行动画有起点。
+  const [shown, setShown] = useState<Resource[]>()
+  const data = result.data ?? (result.loading ? shown : undefined)
+  if (data !== shown) setShown(data)
   const canDelete = (item: Resource) => permitted(item.capabilities ?? capabilities, metadata.capability + '.delete')
   const canCreate = permitted(capabilities, metadata.capability + '.create')
-  const showActions = canCreate || Boolean(result.data?.some(canDelete))
+  const showActions = canCreate || Boolean(data?.some(canDelete))
   const trimmed = filter.trim().toLowerCase()
   const filtered = isScene ? !!sceneQuery : !!trimmed
-  const items = isScene ? result.data : result.data?.filter(item => [item.name || textValue(item.config?.name), item.code].some(value => value.toLowerCase().includes(trimmed)))
+  const items = isScene ? data : data?.filter(item => [item.name || textValue(item.config?.name), item.code].some(value => value.toLowerCase().includes(trimmed)))
   const href = resourceHref(root, type)
   const newButton = () => <Button primary onClick={() => navigate(href + '/new')}>
     <FilePlus2 size={17} aria-hidden="true" />新建{metadata.label}
@@ -108,11 +112,10 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
     <PageHead title={metadata.label} help={descriptions[type]} actions={canCreate && newButton()} />
     <div className="card-stack">
       <section className="management-overview" aria-label="发布状态">
-        <h2>发布状态</h2>
-        {result.loading ? <Loading shape="metrics"/> : <ManagementMetrics label="发布状态" metrics={[
-          { label: metadata.label + '总数', value: result.data?.length, icon: ItemIcon, tint: 'blue' },
-          { label: '已发布', value: result.data?.filter(item => item.currentVersion).length, icon: Rocket, tint: 'mint' },
-          { label: '待首次发布', value: result.data?.filter(item => !item.currentVersion).length, icon: FileClock, tint: 'violet' },
+        {!data && result.loading ? <Loading shape="metrics"/> : <ManagementMetrics label="发布状态" metrics={[
+          { label: metadata.label + '总数', value: data?.length, icon: ItemIcon, tint: 'blue' },
+          { label: '已发布', value: data?.filter(item => item.currentVersion).length, icon: Rocket, tint: 'mint' },
+          { label: '待首次发布', value: data?.filter(item => !item.currentVersion).length, icon: FileClock, tint: 'violet' },
         ]} />}
       </section>
       <Card icon={ClipboardList} title={metadata.label + '列表'} actions={
@@ -123,7 +126,7 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
             onChange={event => { setTags(event.target.value); setFeedback('') }} />}
         </>
       }>
-        {result.loading && <Loading shape="table" />}
+        {!data && result.loading && <Loading shape="table" />}
         <ErrorNotice error={listError ?? result.error} retry={result.error ? result.reload : undefined} />
         {feedback && <Success>{feedback}</Success>}
         {items && (items.length ? <TableScroll label={metadata.label + '列表'}><table className="management-list-table resource-list-table">
@@ -142,7 +145,7 @@ export function ResourceList({ type, base, root, capabilities, csrf, link, navig
               <td data-label="草稿修订" className="numeric">{item.draftRevision}</td><td data-label="当前版本" className="numeric">{item.currentVersion ? 'v' + item.currentVersion : '—'}</td>
               {showActions && <td className="row-actions"><div className="actions management-table-actions">
                 {canCreate && type !== 'conclusion-services' && <Button className="compact-button" busy={duplicatingCode === item.code} disabled={!!duplicatingCode}
-                  onClick={() => void duplicateRow(item)}><Copy size={16} aria-hidden="true" />复制</Button>}
+                  tooltip="复制" onClick={() => void duplicateRow(item)}><Copy size={16} aria-hidden="true" /><ActionLabel>复制</ActionLabel></Button>}
                 {canDelete(item) && <ResourceDelete type={type} item={item} compact
                   path={(item.scope ? recordPath(item.scope) : base) + '/' + type + '/' + encodeURIComponent(item.code)} csrf={csrf}
                   onDelete={() => { setFeedback('已删除「' + (item.name || textValue(item.config?.name) || item.code) + '」。'); result.reload() }} />}
@@ -171,10 +174,10 @@ function ResourceDelete({ type, item, path, csrf, compact, disabled, dirty, onDe
   const label = resources[type].label
   const title = item.name || textValue(item.config?.name) || (type === 'scenes' ? '未命名分析单元' : item.code)
   return <ConfirmAction title={'删除' + label} confirmLabel="确认删除" pendingLabel="正在删除…" danger compact={compact} disabled={disabled}
-    label={compact ? '删除' + label + ' ' + title + '（' + item.code + '）' : undefined}
+    label={compact ? '删除' + label + ' ' + title + '（' + item.code + '）' : undefined} tooltip={compact ? '删除' : undefined}
     description={'删除「' + title + '」后，它将从管理列表移除。' + (dirty ? '当前未保存的改动也会丢失。' : '')}
     action={async () => { await admin(path, { method: 'DELETE', csrf }); onDelete() }}>
-    <Trash2 size={16} />{compact ? '删除' : '删除' + label}
+    <Trash2 size={16} />{compact ? <ActionLabel>删除</ActionLabel> : '删除' + label}
   </ConfirmAction>
 }
 
@@ -857,7 +860,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
     </div>
   </div>
   return <FormValidityContext.Provider value={reportValidity}>
-    <PageHead title={displayName} description={description} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
+    <PageHead sticky title={displayName} description={description} help={exists ? undefined : descriptions[type]} breadcrumb={link(href, breadcrumbLabel)}
       status={editorStatus} actions={editorActions} />
     <div className="editor-tabbar" ref={tabBar}>
       <Tabs label={label + '页签'} active={selectedTab}>{tabs.map(item => tabLink(item))}</Tabs>
@@ -893,10 +896,10 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
           status={showsResult && rulePreviewStale && <Badge tone="warning">待更新</Badge>}>
           {/* 两类内容都保持挂载，切换页签不会中断预览生成，也不丢失已填的参数。 */}
           <div hidden={!showsResult}>
-            <div className="preview-toolbar"><div className="preview-view-switch" role="group" aria-label="预览内容">
+            <div className="preview-toolbar"><Segmented label="预览内容" active={unitPreviewView}>
               {([['conclusion', '结论'], ['data', '数据'], ['chart', '图形卡片']] as const).map(([id, name]) =>
                 <Button key={id} className="compact-button" aria-pressed={unitPreviewView === id} onClick={() => setUnitPreviewView(id)}>{name}</Button>)}
-            </div></div>
+            </Segmented></div>
             <div ref={setRulePreviewTarget} />
           </div>
           <div hidden={showsResult}><SceneDataPreview path={path} csrf={csrf} active={visible && !showsResult}

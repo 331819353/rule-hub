@@ -4,13 +4,13 @@ import { makeParams } from './Preview'
 import { FileBarChart2, History, RefreshCw } from 'lucide-react'
 import { ProcessedData } from './ProcessingChains'
 import { ResultCharts, type ResultChart } from './ResultCharts'
-import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Select, TextInput, useLoad } from './ui'
+import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Segmented, Select, TextInput, useLoad } from './ui'
 import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
 import { FailureReference, PreviewProcessingNotice, previewProcessingFailed, runAgentTask, stopAgentTask, type PreviewFallback } from './previewProcessing'
 import { topicPreviewDefinitions, topicPreviewSearchConfig } from './topicPreviewSearch'
 import type { UnitVersions } from './topicUnits'
 import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
-import { appendPiActivity, PiAgentActivity, type PiActivity } from './PiAgentActivity'
+import { appendPiActivity, PiAgentActivity, useFinished, type PiActivity } from './PiAgentActivity'
 
 type PreviewOutcome<T> = { data: T } | { error: unknown }
 
@@ -162,6 +162,8 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
   const shown: PreviewOutcome<UnitConclusionResponse> | undefined = running
     ? undefined
     : conclusion ?? (history ? { data: history.data } : undefined)
+  // 成功后短暂显示完成状态，再只留结论。
+  const finished = useFinished(running, pages.length > 0 && Boolean(conclusion && 'data' in conclusion && conclusion.data.unitConclusion))
   const showingHistory = !running && !conclusion && Boolean(history)
   const reported = shown && 'data' in shown ? shown.data.datasets ?? [] : []
   const issues = [
@@ -176,8 +178,8 @@ export function RuleEffectResults({ path, csrf, datasets, history, historyLoadin
 
   return <div className="rule-preview-datasets spaced" role="region" aria-label="规则预览结论">
     {/* 执行日志只在生成期间显示，得到结论后隐藏；没有结论时保留，便于查看原因。 */}
-    {(running || pages.length > 0 && !(shown && 'data' in shown && shown.data.unitConclusion)) &&
-      <PiAgentActivity pages={pages} running={running} task="效果预览" onStop={() => stopAgentTask(path + '/rule-conclusion-preview', csrf)} />}
+    {(running || finished || pages.length > 0 && !(shown && 'data' in shown && shown.data.unitConclusion)) &&
+      <PiAgentActivity pages={pages} running={running} finished={finished} task="效果预览" onStop={() => stopAgentTask(path + '/rule-conclusion-preview', csrf)} />}
     {shown && 'data' in shown && shown.data.unitConclusion && (showingHistory || shownCachedAt || shownTime) && <small>
       {showingHistory || fromHistory
         ? '历史预览' + (shownTime ? ' · 生成于 ' + formatTime(shownTime) : '')
@@ -552,6 +554,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
   const hasHistory = historyState.status === 'loaded' && historyState.exists
   const hasDisplayedResult = displayed?.status === 'complete'
   const concluded = displayed?.status === 'complete' && Boolean(displayed.data.topicConclusion || displayed.data.unitConclusions?.some(unit => unit.conclusion))
+  const finished = useFinished(running, concluded && activity.length > 0)
   const sectionNames = new Map(
     (Array.isArray(config.sections) ? config.sections as JsonObject[] : [])
       .map(s => [textValue(s.sectionCode), textValue(s.title) || textValue(s.sceneCode)] as const)
@@ -568,8 +571,8 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
     </Button>}
   </>}>
     <div className="fields topic-preview-body">
-      <div className="preview-view-switch" role="group" aria-label="预览内容">{topicPreviewViews.map(([id, name]) =>
-        <Button key={id} className="compact-button" aria-pressed={view === id} onClick={() => setView(id)}>{name}</Button>)}</div>
+      <Segmented label="预览内容" active={view}>{topicPreviewViews.map(([id, name]) =>
+        <Button key={id} className="compact-button" aria-pressed={view === id} onClick={() => setView(id)}>{name}</Button>)}</Segmented>
       {!duplicate && !assetsUnavailable && definitions.length > 0 && <form key={searchKey} className="topic-preview-search" aria-label="预览检索条件" aria-describedby={previewHintId}
         onChange={event => {
           if (!(event.nativeEvent instanceof InputEvent && event.nativeEvent.isComposing)) updateParameters(event.currentTarget)
@@ -611,7 +614,7 @@ export function TopicEffectPreview({ path, exists, csrf, active: _active, config
         {search?.error && <Guidance tone="warning"><span role="status">{search.error}</span></Guidance>}
       </form>}
       {/* 生成期间显示执行日志，结论出现后隐藏；没有结论时保留，便于查看停在哪一步。 */}
-      {!typedView && (running || activity.length > 0 && !concluded) && <PiAgentActivity pages={activity} running={running} task="主题预览"
+      {!typedView && (running || finished || activity.length > 0 && !concluded) && <PiAgentActivity pages={activity} running={running} finished={finished} task="主题预览"
         onStop={exists ? () => stopAgentTask(path + '/effect-preview', csrf) : undefined} />}
       {typedView ? !hasUnits ? <Empty>添加分析单元后可查看{typedView === 'data' ? '数据' : '图形卡片'}。</Empty>
         : !exists ? <Empty>主题自动保存后可查看。</Empty>

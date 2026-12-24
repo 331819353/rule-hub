@@ -71,7 +71,7 @@ export function ChainCatalog({ link, title }: CenterProps & { title: string }) {
     <PageHead title={title} help="各分析单元正在使用的算子链路。链路在分析单元中编排，发布后在此查看流程图与历史版本；还没有链路的单元不在清单中。" />
     <Card icon={Waypoints} title="算子链路" actions={<SearchInput label="筛选链路" placeholder="分析单元、数据集或算子" value={search} onChange={event => setSearch(event.target.value)} />}>
       {result.loading && !result.data && <Loading />}<ErrorNotice error={result.error} retry={result.reload} />
-      {rows && (rows.length ? <TableScroll label="链路清单"><table>
+      {rows && (rows.length ? <TableScroll label="链路清单"><table className="centered-table">
         <thead><tr><th scope="col">算子链路</th><th scope="col">所属分析单元</th><th scope="col">版本</th><th scope="col">修改时间</th><th scope="col">操作</th></tr></thead>
         <tbody>{rows.map(item => <tr key={item.scope + '/' + item.code}>
           <td><ChainOutline flow={item.flow} /></td>

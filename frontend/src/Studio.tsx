@@ -1,7 +1,7 @@
 import { Boxes, History } from 'lucide-react'
 import { useState } from 'react'
 import { admin, formatTime } from './api'
-import { Badge, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, TableScroll, useLoad } from './ui'
+import { Badge, Card, ConfirmAction, Empty, ErrorNotice, Loading, PageHead, SearchInput, Select, TableScroll, TileGrid, useLoad } from './ui'
 import type { CenterProps } from './Centers'
 import { callArguments, matchArguments, OperatorTile } from './OperatorTile'
 import type { OperatorCategory, OperatorEntry } from './operatorTypes'
@@ -28,8 +28,8 @@ function Library({items,categories=[]}: {items:OperatorEntry[];categories?:Opera
       {categories.filter(c=>items.some(o=>o.category===c.key)).map(c=><option key={c.key} value={c.key} title={c.description}>{c.name}</option>)}</Select>
     <Select label="处理阶段" value={stage} onChange={e=>setStage(e.target.value)}><option value="">全部阶段</option>
       {Object.entries(stages).filter(([key])=>items.some(o=>o.stage===key)).map(([key,v])=><option key={key} value={key}>{v}</option>)}</Select></>}>
-    <div className="hub-grid operator-grid">{filtered.map(o=><OperatorTile key={o.application} stage={o.stage} name={o.name} method={o.stage==='custom'?o.application:o.method} category={categoryName(o.category)} description={o.description}
-      parameters={o.arguments?matchArguments(o.arguments,callArguments(o.application)):undefined} parameterText={o.arguments?undefined:o.parameters} example={o.application} effect={o.effect}/>)}</div>{!filtered.length&&<Empty kind="filter">没有匹配的算子。</Empty>}
+    <TileGrid>{filtered.map(o=><OperatorTile key={o.application} stage={o.stage} name={o.name} method={o.stage==='custom'?o.application:o.method} category={categoryName(o.category)} description={o.description}
+      parameters={o.arguments?matchArguments(o.arguments,callArguments(o.application)):undefined} parameterText={o.arguments?undefined:o.parameters} example={o.application} effect={o.effect}/>)}</TileGrid>{!filtered.length&&<Empty kind="filter">没有匹配的算子。</Empty>}
   </Card>
 }
 

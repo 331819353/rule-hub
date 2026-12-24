@@ -8,6 +8,7 @@ import { ConditionEditor } from './RuleEditor'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
 import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
+import { useListMotion } from './Motion'
 import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
 
 export type SceneEditProps = { config: JsonObject; change: (value: JsonObject) => void; readOnly: boolean }
@@ -650,6 +651,8 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   // 正在编辑的规则：index 为 -1 表示新建。对话框改动只作用于这份副本，确认后才写回列表。
   const [editing, setEditing] = useState<{ index: number; rule: JsonObject; priority: number }>()
   const dragging = useRef<number | null>(null)
+  const list = useRef<HTMLOListElement>(null)
+  useListMotion(list, ':scope > li')
   // Keep the stored polish on the form so reverting a rule edit restores it.
   // The flow hides it while the rules differ and drops it when those edits are saved.
   const update = (next: JsonObject[]) => change({ ...config, [key]: withListPriority(next) })
@@ -677,7 +680,7 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
         <AddButton onClick={() => setEditing({ index: -1, rule: newRule(), priority: rules.length })}>添加{label}</AddButton>
       </div>}
     </div>
-    {!rules.length ? <Empty>还没有{label}。</Empty> : <ol className="rule-draft-rows" aria-label={label + '列表'}>
+    {!rules.length ? <Empty>还没有{label}。</Empty> : <ol ref={list} className="rule-draft-rows" aria-label={label + '列表'}>
       {rules.map((rule, index) => {
         const rid = textValue(rule.ruleId) || String(index)
         const rowLabel = label + ' ' + (index + 1)

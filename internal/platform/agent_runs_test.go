@@ -132,6 +132,26 @@ func TestAgentRunSurvivesDisconnect(t *testing.T) {
 	}
 }
 
+// TestStreamEntryStart 同一条流式日志更新时保留首次时间，换步骤后重新计时，缺少步骤标识时沿用；不同日志互不影响。
+func TestStreamEntryStart(t *testing.T) {
+	stream := &previewStream{}
+	at := func(second int) time.Time { return time.Unix(int64(second), 0) }
+	for i, tc := range []struct {
+		id, now, want int
+		step          string
+	}{{7, 1, 1, "write"}, {7, 5, 1, "write"}, {7, 6, 1, ""}, {8, 7, 7, "write"}, {7, 9, 9, "process"}, {7, 12, 9, "process"}} {
+		if got := stream.entryStart(tc.id, tc.step, at(tc.now)); !got.Equal(at(tc.want)) {
+			t.Fatalf("%d: start %v, want %d", i, got.Unix(), tc.want)
+		}
+	}
+	run := newAgentRun("k", "u", "d", func(error) {})
+	stream = &previewStream{w: &agentRunWriter{run: run}}
+	_ = stream.sendPiActivity(piActivity{Stage: "executing", Step: "write", Message: "已写 10 字", ModelAttempt: 7})
+	if frames, _, _, _ := run.next(0); len(frames) != 1 || !strings.Contains(string(frames[0]), `"startedAt":`) {
+		t.Fatalf("missing startedAt: %s", frames)
+	}
+}
+
 // TestAgentRunPlainResponse 没有进度的响应（如参数错误）按原状态码与正文转发。
 func TestAgentRunPlainResponse(t *testing.T) {
 	s := &Server{}

@@ -48,6 +48,13 @@ small, .muted { color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .page-top { min-width: 0; margin-block-end: var(--section-gap); }
 .page-top:has(+ :is(.route-tabs, .editor-tabbar)) { margin-block-end: var(--space-3); }
+/* 编辑页的标题、保存状态和发布按钮随滚动停留。矮屏把高度留给内容，只保留页签栏。 */
+.page-top[data-sticky]:has(+ .editor-tabbar) { margin-block-end: 0; padding-block-end: var(--space-2); }
+@media (min-width: 821px) and (min-height: 780px) {
+  .page-top[data-sticky] { position: sticky; z-index: 6; inset-block-start: var(--topbar-height); padding-block-start: var(--space-2); margin-block-start: calc(-1 * var(--space-2)); background: var(--canvas); }
+}
+/* 顶栏已显示可点击的上级页面，页内不再重复；结果表不是导航页，保留自己的返回链接。 */
+@media (min-width: 821px) { .breadcrumbs:not(:has(a[href*="/result-tables"])) { display: none; } }
 .page-head > .actions > a:not(.button), .card-heading > .actions > a:not(.button), .empty > a {
   display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2);
   min-height: var(--control-height); font-weight: var(--weight-medium); padding-inline: var(--space-4);
@@ -106,6 +113,8 @@ small, .muted { color: var(--muted); }
 .card-heading h2 { display: flex; gap: var(--space-2); align-items: center; }
 .card-heading h2 > svg, .dialog-heading > svg { color: var(--accent); }
 .card-heading > .actions:has(> .field), .control-row:has(> .field) { align-items: end; }
+/* 状态标签与同排按钮垂直居中，不随表单控件的底部对齐。 */
+.card-heading > .actions > .badge { align-self: center; }
 .card-heading > .actions > .field { min-width: 0; max-width: 100%; }
 .card-heading > .actions:has(> .field) > .check { align-self: end; }
 .card-heading { gap: var(--gap); margin-block-end: var(--gap); }
@@ -375,7 +384,10 @@ td a { font-weight: 600; }
   background: linear-gradient(100deg, var(--neutral-bg) 36%, var(--surface-subtle) 48%, var(--neutral-bg) 60%) 100% 0 / 240% 100%;
 }
 [data-shape=metrics] .skeleton, [data-shape=library] .skeleton { grid-template-columns: repeat(3,minmax(0,1fr)); }
-[data-shape=metrics] i { min-height: 116px; }
+[data-shape=metrics] .skeleton { gap: 0; }
+[data-shape=metrics] i { min-height: 76px; border-radius: 0; }
+[data-shape=metrics] i:first-child { border-radius: var(--radius-card) 0 0 var(--radius-card); }
+[data-shape=metrics] i:last-child { border-radius: 0 var(--radius-card) var(--radius-card) 0; }
 [data-shape=library] i { min-height: 220px; }
 [data-shape=detail] i:first-child, [data-shape=report] i:first-child { width: 40%; }
 [data-shape=detail] i:nth-child(2), [data-shape=report] i:last-child { min-height: 140px; }

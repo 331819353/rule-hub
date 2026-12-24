@@ -353,8 +353,8 @@ function App() {
           {compact ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}
         </Button>
         {/* 顶栏只显示上级页面：导航页本身只显示页名；下级页面显示可点击的导航页 › 当前页标题。 */}
-        {activePage && <span>{subTitle ? <>{link('/' + activePage.key, activePage.label)}<ChevronRight size={15} aria-hidden /><strong>{subTitle}</strong></>
-          : <strong>{activePage.label}</strong>}</span>}
+        {activePage && <span>{subTitle ? <>{link('/' + activePage.key, activePage.label)}<ChevronRight size={15} aria-hidden /><strong key={subTitle}>{subTitle}</strong></>
+          : <strong key={activePage.key}>{activePage.label}</strong>}</span>}
       </div>}
       <div className="topbar-actions" inert={menu || undefined}>
         <AccountMenu displayName={displayName} user={session.user} scope={scope} onLogout={requestLogout} />
@@ -468,7 +468,7 @@ function VersionIndex({ link }: { link: (href: string, label: string) => ReactNo
     </>}>
       {result.loading && <Loading />}
       <ErrorNotice error={result.error} retry={result.reload} />
-      {visible && (visible.length ? <TableScroll label="发布历史"><table>
+      {visible && (visible.length ? <TableScroll label="发布历史"><table className="centered-table">
         <thead><tr><th scope="col">对象</th><th className="numeric" scope="col">版本</th><th scope="col">状态</th><th scope="col">发版人</th><th scope="col">发布时间</th><th scope="col">变更说明</th></tr></thead>
         <tbody>{visible.map((item, index) => {
           const type: ResourceType | undefined = (Object.entries(resources) as [ResourceType, { capability: string; label: string }][])

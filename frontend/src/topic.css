@@ -114,8 +114,8 @@
 .topic-preview-layout[data-view="split"] { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 .topic-preview-layout[data-view="split"] > aside {
   position: sticky;
-  inset-block-start: calc(var(--topbar-height) + var(--editor-bar) + var(--gap));
-  max-block-size: calc(100dvh - var(--topbar-height) - var(--editor-bar) - 2 * var(--gap));
+  inset-block-start: calc(var(--topbar-height) + var(--stuck-head) + var(--editor-bar) + var(--gap));
+  max-block-size: calc(100dvh - var(--topbar-height) - var(--stuck-head) - var(--editor-bar) - 2 * var(--gap));
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: var(--radius-card);
@@ -227,6 +227,8 @@
 .topic-conclusion-unit li + li { margin-block-start: var(--space-1); }
 
 .unit-processed-conclusion { order: -1; grid-row: 1; }
+/* 刚生成完时进度卡先在原位显示完成状态，收起后结论回到首行，避免卡片被挤到底部看不到。 */
+.agent-progress[data-state="done"] ~ .unit-processed-conclusion { order: 0; grid-row: auto; }
 
 /* Line-level layout from <p>/<div>/<h*>/<li> or class="line|heading" in conclusions. */
 .topic-conclusion-report .report-line { display: block; }

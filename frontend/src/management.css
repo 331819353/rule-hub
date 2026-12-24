@@ -31,6 +31,28 @@
 }
 .management-table-actions > .button { flex: none; white-space: nowrap; }
 
+/* 宽表格中，行内次要操作只显示图标，静止时不抢视线；指向或聚焦所在行时加深。窄屏卡片显示文字。 */
+@container list-card (width > 58rem) {
+  .management-table-actions > .button:has(> .action-label) { inline-size: var(--control-small); padding: 0; border-color: transparent; color: var(--muted); }
+  .management-table-actions .action-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  tr:is(:hover, :focus-within) .management-table-actions > .button:has(> .action-label):enabled { color: var(--secondary); }
+  .management-table-actions > .button:has(> .action-label):enabled:is(:hover, :focus-visible) { color: var(--accent-hover); }
+  .management-table-actions > .button[data-danger]:has(> .action-label):enabled:is(:hover, :focus-visible) { color: var(--danger-text); }
+}
+/* 列表标题栏的下拉筛选：首个选项已写明「全部…」，名称只供读屏软件使用，控件与搜索框同一基线。 */
+.card-heading > .actions > .search-input ~ .field > .field-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* 搜索框占用多余宽度，下拉框按内容保持适中，勾选项不占整列。 */
+.card-heading > .actions:has(> .search-input) { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+.card-heading > .actions > .search-input { flex: 3 1 14rem; }
+.card-heading > .actions:has(> .search-input) > .field { flex: 1 1 9rem; }
+.card-heading > .actions:has(> .search-input) > .check { flex: none; align-self: center; }
+/* 列表首列左对齐，其余列居中。窄屏卡片布局仍按字段左对齐。 */
+:is(.dataset-catalog-table, .centered-table) tr > :not(:first-child) { text-align: center; }
+:is(.dataset-catalog-table, .centered-table) td > .actions { justify-content: center; }
+@container list-card (width > 58rem) {
+  .management-list-table tr > :not(:first-child) { text-align: center; }
+  .management-list-table td :is(.actions, .field-legend) { justify-content: center; }
+}
 .management-table-actions > .compact-button,
 .table-scroll td > .compact-button {
   --control-height: var(--control-small);
@@ -48,14 +70,10 @@
 .card:has(.management-list-table) { container: list-card / inline-size; }
 @container list-card (width > 58rem) and (max-width: 94rem) {
   .source-list-table :is(td, th) { padding-inline: 10px; }
-  .source-list-table .management-table-actions { display: grid; grid-template-columns: repeat(3, max-content); }
-  .source-list-table .management-table-actions > .management-link-actions { grid-column: span 2; }
-  .source-list-table .management-table-actions > .button { justify-self: stretch; }
-  .source-list-table .field-legend { min-inline-size: 0; flex-direction: column; align-items: start; }
+  .source-list-table .field-legend { min-inline-size: 0; flex-direction: column; align-items: center; }
 }
 @container list-card (width > 58rem) and (max-width: 70rem) {
   .source-list-table :is(td, th) { padding-inline: 8px; }
-  .source-list-table .management-table-actions { grid-template-columns: repeat(2, max-content); }
   .source-list-table .management-date { white-space: normal; inline-size: 7.25rem; word-break: keep-all; }
 }
 
@@ -209,33 +227,29 @@ tbody th.management-description {
   gap: var(--space-2);
 }
 
-/* 指标和同组状态共用一个响应式网格，每个数字占独立基线。 */
+/* 概况条：指标并入同一个表面，用分隔线区分，把首屏高度留给列表。每格数字在前、名称在后。 */
 .management-metrics {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 234px), 1fr));
-  gap: var(--gap); min-width: 0; align-items: stretch; margin-inline: 0; margin-block-end: 0;
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); min-width: 0; margin: 0;
+  border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-sm);
 }
 .management-metric {
-  --metric-tint: var(--processing-bg); --metric-ink: var(--processing-text);
-  display: grid; position: relative; min-width: 0; align-content: center; gap: var(--space-1);
-  padding: var(--space-5) var(--card-padding); border-radius: var(--radius-card);
-  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-sm);
+  --metric-ink: var(--processing-text);
+  position: relative; display: flex; flex-direction: row-reverse; align-items: center; justify-content: flex-end; gap: var(--space-3);
+  min-width: 0; min-height: 76px; padding: var(--space-3) var(--card-padding);
 }
-.management-metric[data-tint=blue] { --metric-tint: var(--info-bg); --metric-ink: var(--accent); }
-.management-metric[data-tint=mint] { --metric-tint: var(--success-bg); --metric-ink: var(--success-text); }
-.management-metric[data-tint=orange] { --metric-tint: var(--warning-bg); --metric-ink: var(--warning-text); }
-.management-metric dt { font-weight: var(--weight-label); color: var(--secondary); }
-.management-metric dd { margin: 0; font-size: var(--font-kpi); line-height: 1.22; font-weight: var(--weight-strong); color: var(--heading); }
-.management-metric:not(.ring-metric) :is(dd,dt) { padding-inline-end: 56px; overflow-wrap: anywhere; }
-.metric-symbol {
-  position: absolute; inset: 50% var(--card-padding) auto auto; transform: translateY(-50%);
-  display: grid; place-items: center; width: 48px; height: 48px; border-radius: var(--radius-group);
-  background: var(--metric-tint); color: var(--metric-ink);
-}
-.ring-metric { padding-block: var(--space-3); padding-inline-end: calc(92px + var(--card-padding)); }
-.ring-metric dd { font-size: var(--font-caption); font-weight: var(--weight-label); }
-.metric-ring { position: absolute; inset: 50% var(--card-padding) auto auto; transform: translateY(-50%); display: grid; place-items: center; width: 80px; }
+.management-metric + .management-metric { border-inline-start: 1px solid var(--divider); }
+.management-metric[data-tint=blue] { --metric-ink: var(--accent); }
+.management-metric[data-tint=mint] { --metric-ink: var(--success-text); }
+.management-metric[data-tint=orange] { --metric-ink: var(--warning-text); }
+.management-metric dt { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; font-weight: var(--weight-label); color: var(--secondary); }
+.management-metric dd { margin: 0; font-size: 28px; line-height: 1.2; font-weight: var(--weight-strong); letter-spacing: -.02em; color: var(--heading); }
+.metric-symbol { display: grid; color: var(--metric-ink); }
+.metric-symbol svg { width: 16px; height: 16px; }
+.ring-metric { flex-direction: row; justify-content: flex-start; }
+.ring-metric dd { display: flex; align-items: center; gap: var(--space-3); margin-inline-start: auto; font-size: var(--font-caption); letter-spacing: 0; font-weight: var(--weight-label); }
+.metric-ring { display: grid; flex: none; place-items: center; width: 52px; }
 .metric-ring > svg, .metric-ring > span { grid-area: 1/1; width: 100%; }
-.metric-ring > span { font-weight: var(--weight-strong); font-size: var(--font-body); text-align: center; }
+.metric-ring > span { font-weight: var(--weight-strong); font-size: var(--font-small); text-align: center; }
 .ring-value { transition: stroke-dasharray var(--motion-slow) var(--ease-standard), stroke var(--motion-fast); }
 [data-inverted=true] .ring-value { stroke: var(--chart-2); }
 .ring-legend { display: grid; width: fit-content; max-width: 100%; }
@@ -250,27 +264,22 @@ tbody th.management-description {
 [data-inverted=true] .ring-legend button[aria-pressed=true] { color: var(--processing-text); }
 [data-inverted=true] button[aria-pressed=true] i { background: var(--chart-2); }
 .ring-legend button:hover { background: var(--surface-hover); }
-@container (max-width: 1000px) {
-  .management-metrics:has(> :nth-child(4)) { grid-template-columns: repeat(2, minmax(0,1fr)); }
+@container (max-width: 1000px) { .ring-metric dt { display: none; } }
+@container (max-width: 760px) {
+  .management-metrics { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .management-metrics:has(> :nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .management-metrics:has(> :nth-child(4)) > :nth-child(3) { border-inline-start: 0; }
+  .management-metrics:has(> :nth-child(4)) > :nth-child(n + 3) { border-block-start: 1px solid var(--divider); }
+  .management-metric { padding: var(--space-3) var(--space-4); }
 }
-@container (max-width: 750px) {
-  .management-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .management-metrics:has(> :nth-child(3):last-child) > :last-child { grid-column: 1 / -1; }
+@container (max-width: 560px) {
+  .management-metric { flex-direction: column-reverse; align-items: flex-start; justify-content: center; gap: 2px; padding: var(--space-3); }
+  .management-metric dd { font-size: 24px; }
+  .ring-metric { flex-direction: row; align-items: center; justify-content: flex-start; }
+  .ring-metric dd { margin: 0; gap: var(--space-2); font-size: var(--font-small); }
+  .metric-ring { width: 40px; }
+  .metric-ring > span { font-size: 10px; }
 }
-@container (max-width: 530px) {
-  .management-metrics { gap: var(--space-3); }
-  .management-metric { padding: var(--space-3); }
-  .management-metric:not(.ring-metric) :is(dd,dt) { padding: 0; }
-  .metric-symbol { position: static; transform: none; width: 34px; height: 34px; margin-block-end: var(--space-2); }
-  .metric-symbol svg { width: 20px; }
-  .ring-metric { align-content: space-between; }
-  .metric-ring { top: 9px; right: var(--space-2); transform: none; width: 52px; }
-  .metric-ring > span { font-size: var(--font-small); }
-  .ring-metric dt { min-height: 46px; padding-right: 52px; display: flex; align-items: center; }
-  .ring-legend { width: 100%; }
-  .ring-legend button { min-height: 36px; }
-}
-@container (max-width: 290px) { .management-metrics, .management-metrics:has(> :nth-child(4)) { grid-template-columns: 1fr; } }
 
 .management-link-actions > a {
   display: inline-flex;
@@ -543,20 +552,15 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .source-list-table .item-icon[data-connector=oracle] { background: var(--processing-bg); color: var(--processing-text); }
 .source-list-table .item-icon[data-connector=starrocks] { background: var(--warning-bg); color: var(--warning-text); }
 .management-link-actions > a { white-space: nowrap; }
-.management-table-actions .management-link-actions > a { width: 100%; font-size: var(--font-caption); background: var(--info-bg); border-color: transparent; box-shadow: none; }
-.management-table-actions .management-link-actions > a:hover { color: var(--accent-pressed); border-color: var(--accent-line); }
 .management-table-actions .button { gap: 6px; }
 .management-table-actions .button[data-danger] { background: transparent; border-color: transparent; }
 .management-table-actions .button[data-danger]:hover:enabled { background: var(--danger-bg); }
 @container list-card (width > 58rem) {
-  .management-table-actions { justify-content: flex-end; }
-  .management-list-table:has(.management-table-actions) thead th:last-child { text-align: end; }
   .management-list-table .row-actions { width: 1%; }
   .management-list-table .item-name { padding-block: 3px; }
 }
 @container list-card (max-width: 58rem) {
   .management-list-table .row-actions { align-self: end; }
-  .source-list-table .management-table-actions > .management-link-actions { grid-column: 1/-1; }
 }
 
 /* 调用概况和调用记录分别对应独立接口，列表筛选不改变前者的统计口径。 */
