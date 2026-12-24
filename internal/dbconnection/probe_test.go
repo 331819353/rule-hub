@@ -263,14 +263,24 @@ func TestOracleRedirectStaysInsideConfiguredRange(t *testing.T) {
 	}
 }
 
-func TestOracleDialerRejectsUnauthorizedRedirects(t *testing.T) {
+// offlineOracleDialer 返回只走到拨号一步的 Oracle 拨号函数，供核对地址授权与次数上限。
+// 拨号使用已取消的上下文：通过授权的地址立即返回 context.Canceled，不发出任何网络请求。
+// 真实连接内网地址时，丢弃数据包的网络（如 CI）会让每次拨号等到系统 TCP 超时，累计超过测试时限。
+func offlineOracleDialer(t *testing.T) func(context.Context, string, string) (net.Conn, error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 	cfg := Config{ConnectorType: "oracle", Host: "10.249.240.17", Port: 1521, Database: "edwsrv", Username: "reader"}
 	var cleanup func()
-	dial := oracleDialer(cfg, t.Context(), &cleanup)
-	// The configured listener and its SCAN peers pass authorization and fail only on the network.
+	return oracleDialer(cfg, ctx, &cleanup)
+}
+
+func TestOracleDialerRejectsUnauthorizedRedirects(t *testing.T) {
+	dial := offlineOracleDialer(t)
+	// The configured listener and its SCAN peers pass authorization and reach the dial step.
 	for _, target := range []string{"10.249.240.17:1521", "10.249.240.22:1521"} {
-		if _, err := dial(t.Context(), "tcp", target); errors.Is(err, ErrConnectionFailed) {
-			t.Fatalf("%s was rejected before dialing", target)
+		if _, err := dial(t.Context(), "tcp", target); !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s was rejected before dialing: %v", target, err)
 		}
 	}
 	for _, target := range []string{"169.254.169.254:1521", "8.8.8.8:1521", "10.249.240.22:8080", "10.249.240.22"} {
@@ -284,11 +294,11 @@ func TestOracleDialerRejectsUnauthorizedRedirects(t *testing.T) {
 }
 
 func TestOracleDialerBoundsRedirects(t *testing.T) {
-	cfg := Config{ConnectorType: "oracle", Host: "10.249.240.17", Port: 1521, Database: "edwsrv", Username: "reader"}
-	var cleanup func()
-	dial := oracleDialer(cfg, t.Context(), &cleanup)
+	dial := offlineOracleDialer(t)
 	for range oracleRedirectLimit {
-		_, _ = dial(t.Context(), "tcp", "10.249.240.22:1521")
+		if _, err := dial(t.Context(), "tcp", "10.249.240.22:1521"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a redirect within the limit did not reach the dial step: %v", err)
+		}
 	}
 	if _, err := dial(t.Context(), "tcp", "10.249.240.22:1521"); !errors.Is(err, ErrConnectionFailed) {
 		t.Fatal("redirects were not bounded")
