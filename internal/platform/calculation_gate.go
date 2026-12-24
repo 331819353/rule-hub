@@ -164,7 +164,10 @@ func (h *ruleConfigMCPHandler) recordWaivers(waivers []processingWaiver) (notes 
 		case !ok:
 			return nil, fmt.Sprintf("waiver for unknown rule %q：可用编号为 %s", w.RuleRef, strings.Join(slices.Sorted(maps.Keys(known)), "、"))
 		case w.DatasetID != "" && !slices.Contains(datasets, w.DatasetID):
-			return nil, fmt.Sprintf("waiver: %s does not apply to dataset %q，适用数据集为 %s", w.RuleRef, w.DatasetID, h.datasetLabels(datasets))
+			// 规则本来就不适用于这个数据集，核验也不会要求它：忽略这条豁免并说明适用范围，
+			// 而不是报错让智能体把同一句话反复重试（处理方案里因此空转过多次）。
+			notes = append(notes, fmt.Sprintf("%s 不适用于数据集 %q（适用数据集为 %s），这条豁免无须提交。", w.RuleRef, w.DatasetID, h.datasetLabels(datasets)))
+			continue
 		case w.Reason == "":
 			return nil, fmt.Sprintf("waiver for %s needs a reason", w.RuleRef)
 		}

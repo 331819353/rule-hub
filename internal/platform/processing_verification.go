@@ -30,10 +30,12 @@ const (
 
 // Limits that keep a verification report readable and bounded.
 const (
-	verificationSampleRows   = 5
-	verificationMaxIssues    = 40
-	derivedNullWarningRatio  = 0.5
-	processingGateMaxRejects = 2
+	verificationSampleRows = 5
+	// verificationMergeDatasets 是合并失败项时最多列出的数据集个数。
+	verificationMergeDatasets = 6
+	verificationMaxIssues     = 40
+	derivedNullWarningRatio   = 0.5
+	processingGateMaxRejects  = 2
 	// processingGateProgressRejects bounds the extra rejections granted while
 	// each resubmission still fixes something (fewer failures than the last
 	// rejected one): an agent that is converging gets to finish the job.
@@ -69,6 +71,19 @@ type verificationReport struct {
 	GateRejections int                 `json:"gateRejections,omitempty"`
 	// Coverage rolls up rule implementation, assertion and data coverage.
 	Coverage *coverageSummary `json:"coverage,omitempty"`
+	// merged 按（代码、规则、断言）合并同一个问题的重复出现：同一条规则在多个数据集上挂错
+	// 或同一条断言在多个结果上不通过，是一个待修正的问题，重复列出只会挤掉其他问题。
+	merged map[string]*mergedIssue
+	// warned 记住已经提示过的问题：同一条断言在多份加工结果上都无法核对时只提示一次，
+	// 否则提示列表会被同一句话占满，作者看不到其他待修正项。
+	warned map[string]bool
+}
+
+// mergedIssue 记录一个已列出的失败项被重复报告的次数与涉及的数据集。
+type mergedIssue struct {
+	index    int
+	count    int
+	datasets []string
 }
 
 // verificationIssue is one failure or warning, located by rule, dataset and
@@ -121,6 +136,10 @@ type assertionResult struct {
 	// applicable because the processed result was truncated by limit/rank
 	// filtering (not serialized).
 	truncatedSkip bool
+	// unsatisfiable marks an assertion whose conditions match no source row:
+	// the assertion itself is wrong, so it is reported as a warning with the
+	// conditions spelled out instead of as a failed check of the processing.
+	unsatisfiable bool
 }
 
 // processingWaiver records the agent's reason for not processing a rule on
@@ -178,7 +197,11 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				case !ok:
 					report.fail("RULE_REF_UNKNOWN", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注的规则 %s 不存在；ruleRef 只能填 get_unit_context 返回的规则编号。", p.ID, step.Index, ref))
 				case !slices.Contains(card.Datasets, p.Source):
-					report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则不适用于数据集 %s。", p.ID, step.Index, ref, p.Source))
+					hint := ""
+					if notice := measureMismatchNotice(p.Source, card.Datasets, func(id string) string { return byID[id].Name }); notice != "" {
+						hint = notice
+					}
+					report.fail("RULE_REF_SCOPE", ref, p.ID, "", fmt.Sprintf("%s 第 %d 步标注了规则 %s，但该规则只适用于数据集 %s。%s", p.ID, step.Index, ref, datasetList(card.Datasets), hint))
 				}
 			}
 		}
@@ -294,6 +317,11 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 						continue
 					}
 					rv.Assertions = append(rv.Assertions, res)
+					if res.unsatisfiable {
+						// 断言本身写错了字段或取值：报成待作者修正的提示，不计入加工失败。
+						report.warn("ASSERTION_UNSATISFIABLE", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s「%s」的条件在数据集 %s 的源数据中一行都不满足：%s。这多半是润色断言写错了字段或取值，请作者核对后重新润色，本次不计为加工失败。", card.ID, a.ID, a.Description, ds, res.Detail))
+						continue
+					}
 					switch res.Status {
 					case assertionFailed:
 						report.fail("ASSERTION_FAILED", card.ID, p.ID, a.ID, fmt.Sprintf("规则 %s 断言 %s「%s」在 %s 上未通过：%s", card.ID, a.ID, a.Description, p.ID, res.Detail))
@@ -321,6 +349,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 
 	checkOutputScopes(cards, byID, active, waivers, &report)
 	summarizeCoverage(&report)
+	report.collapseFailures()
 	switch {
 	case len(report.Failures) > 0:
 		report.Status = verificationFailed
@@ -333,15 +362,58 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 }
 
 func (r *verificationReport) fail(code, rule, dataset, assertion, message string) {
-	if len(r.Failures) < verificationMaxIssues {
-		r.Failures = append(r.Failures, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
+	key := code + "|" + rule + "|" + assertion
+	if m, ok := r.merged[key]; ok {
+		m.count++
+		if dataset != "" && !slices.Contains(m.datasets, dataset) {
+			m.datasets = append(m.datasets, dataset)
+		}
+		return
+	}
+	if len(r.Failures) >= verificationMaxIssues {
+		return
+	}
+	r.Failures = append(r.Failures, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
+	if r.merged == nil {
+		r.merged = map[string]*mergedIssue{}
+	}
+	r.merged[key] = &mergedIssue{index: len(r.Failures) - 1, count: 1}
+}
+
+// collapseFailures 把重复出现的失败项合并成一条：保留第一处的具体位置，补上同类问题的数量
+// 与涉及的数据集。合并后失败列表体现的是「要改几件事」，而不是「错了多少次」。
+func (r *verificationReport) collapseFailures() {
+	for _, m := range r.merged {
+		if m.count < 2 {
+			continue
+		}
+		issue := &r.Failures[m.index]
+		message := strings.TrimRight(issue.Message, "。")
+		where := ""
+		if len(m.datasets) > 0 {
+			list := m.datasets
+			if len(list) > verificationMergeDatasets {
+				list = append(slices.Clone(list[:verificationMergeDatasets]), "…")
+			}
+			where = "，涉及 " + strings.Join(list, "、")
+		}
+		issue.Message = fmt.Sprintf("%s；同类问题共 %d 处%s。", message, m.count, where)
 	}
 }
 
 func (r *verificationReport) warn(code, rule, dataset, assertion, message string) {
-	if len(r.Warnings) < verificationMaxIssues {
-		r.Warnings = append(r.Warnings, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
+	if len(r.Warnings) >= verificationMaxIssues {
+		return
 	}
+	key := strings.Join([]string{code, rule, dataset, assertion, message}, "|")
+	if r.warned == nil {
+		r.warned = map[string]bool{}
+	}
+	if r.warned[key] {
+		return
+	}
+	r.warned[key] = true
+	r.Warnings = append(r.Warnings, verificationIssue{Code: code, RuleRef: rule, Dataset: dataset, Assertion: assertion, Message: message})
 }
 
 // missingCalculation 区分「说明了无需加工的理由」和「实际算出了要求的指标」。
@@ -431,6 +503,16 @@ func evaluateAssertionWithin(a engine.RuleAssertion, src conclusionDatasetInput,
 		if len(offenders) == 0 {
 			res.Status = assertionPassed
 			res.Detail = fmt.Sprintf("参与结果的 %d 行源数据全部符合", len(contributing))
+			return res
+		}
+		// 「每一行都是白名单对象行」这类断言可能把字段写错：同一张卡片用显示名（name）列出白名单，
+		// 却要求每一行都命中组织树里的「国内」「海尔海外」，而源数据里一行都不存在。这类断言永远不可能
+		// 通过，是润色断言的错误而不是加工的错误，报成失败会让智能体反复重做同一份结果。
+		if want && !anyRowMatches(src, matches) {
+			res.Status = assertionNotApplicable
+			res.unsatisfiable = true
+			res.Detail = fmt.Sprintf("源数据集 %s 中没有任何一行满足断言条件（%s）；%s",
+				src.ID, conditionSummary(a.Conditions), conditionFieldValues(src.Rows, a.Conditions))
 			return res
 		}
 		res.Status = assertionFailed
@@ -762,4 +844,15 @@ func objectChecklist(failures []verificationIssue) string {
 		fmt.Fprintf(&b, "\n- 「%s」：%s", o, strings.Join(items[o], "；"))
 	}
 	return b.String()
+}
+
+// anyRowMatches 判断源数据中是否有任意一行满足断言的逐行条件。断言条件在整个数据集上都不成立时，
+// 该断言写错了字段或取值，而不是加工结果有问题（见 unsatisfiable）。
+func anyRowMatches(src conclusionDatasetInput, matches func(row int) bool) bool {
+	for row := 1; row <= len(src.Rows); row++ {
+		if matches(row) {
+			return true
+		}
+	}
+	return false
 }

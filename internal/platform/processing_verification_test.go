@@ -206,9 +206,15 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 	if report := verify(t, h4, `{"waivers":[{"ruleRef":"L1","reason":"不需要"}]}`); report["status"] != verificationFailed {
 		t.Fatalf("waiver must not hide failed assertions, got %v", report["status"])
 	}
-	// A dataset-scoped waiver must name a dataset the rule applies to.
-	if res := h4.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","datasetId":"d9","reason":"x"}]}`)); !res.IsError {
-		t.Fatal("waiver on a dataset outside the rule's scope must be rejected")
+	// A dataset-scoped waiver on a dataset the rule does not apply to is ignored with a note
+	// instead of an error: the author intent (this rule does not apply there) already holds,
+	// and rejecting it made the agent retry the same waiver until the run stalled.
+	res := h4.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","datasetId":"d9","reason":"x"}]}`))
+	if res.IsError {
+		t.Fatalf("waiver outside the rule's scope should be ignored, got %+v", res.Content)
+	}
+	if !strings.Contains(res.Content[0].Text, "不适用于数据集") {
+		t.Fatalf("ignored waiver should explain the rule's scope, got %+v", res.Content)
 	}
 }
 
