@@ -22,7 +22,7 @@ description: Independently rebuild a Rule Hub unit's processing chain from the r
 - 同比、环比用 `compare_period`；最新一期用 `window` 的 `dense_rank` 倒序后筛选第 1；由数据得出的对象（如「达成率低于 90% 的区域」）用步骤算出后 `join`（`how=inner`），不要写死对象名。
 - `join` 的 `on` 必须包含对方的唯一键（`uniqueKey` / `uniqueKeys`），`compare_period` 的 `partitionBy` 加 `period` 同理。缺少时补上字段或 `filter` 到单一取值，规则允许合并时才先 `aggregate`。
 - 引用参数写 `{param:编码}`。
-- `derive` 的 `expr` 只能算出数值，至多 500 字。较长的计算拆成多个 `derive` 步骤，先写出中间字段再用 `{中间字段}` 引用；按条件得到文字（评级、标签）用 `cases` + `default`，不要在 `expr` 里写文字。
+- `derive` 的 `expr` 只能算出数值，至多 1000 字。较长的计算拆成多个 `derive` 步骤，先写出中间字段再用 `{中间字段}` 引用；按条件得到文字（评级、标签）用 `cases` + `default`，不要在 `expr` 里写文字。
 - 工具报错后必须按错误说明改写再提交，相同的步骤原样重交只会得到同样的错误，连续重复会被终止。
 - 规则标注的适用数据集可能包含没有相关字段的数据集，只在含有所需字段的数据集上落实，不要为其他数据集硬凑加工。
 - 结果集按规则要求的对象每个一行，保留对象字段（区域、产品线、月份等）与规则要求的指标，字段名称沿用规则中的说法，便于比较；不要加入规则没有要求的中间名次列。
