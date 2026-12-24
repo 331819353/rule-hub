@@ -218,15 +218,39 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 	return report, err
 }
 
+const (
+	// lineageNotice 与 lengthNotice 说明核对范围或篇幅有限，不表示结论有错，因此不妨碍发版（见 releaseBlockers）。
+	lineageNotice = "缺少逐行血缘，按规则的逐行断言未能执行"
+	lengthNotice  = "结论篇幅超出上限，部分内容没有列出"
+)
+
+// releaseBlockers 从未验证说明中取出发版前必须解决的各项。
+func releaseBlockers(unverified []string) []string {
+	return slices.DeleteFunc(slices.Clone(unverified), func(reason string) bool {
+		return strings.HasSuffix(reason, lineageNotice) || reason == lengthNotice
+	})
+}
+
 // unverifiedReasons lists the checks a delivered conclusion did not pass.
 func unverifiedReasons(r *topicConclusionReport) []string {
 	var out []string
 	if v := r.Verification; v != nil {
 		if v.Status == verificationUnverified || v.Status == verificationFailed {
-			out = append(out, fmt.Sprintf("加工核验未通过（%d 项失败）", len(v.Failures)))
+			wording := 0
+			for _, f := range v.Failures {
+				if f.wording() {
+					wording++
+				}
+			}
+			if processing := len(v.Failures) - wording; processing > 0 || wording == 0 {
+				out = append(out, fmt.Sprintf("加工核验未通过（%d 项失败）", processing))
+			}
+			if wording > 0 {
+				out = append(out, fmt.Sprintf("%d 处表述没有按规则写明", wording))
+			}
 		}
 		if v.Downgraded > 0 {
-			out = append(out, fmt.Sprintf("%d 个加工结果集使用了 SQL 步骤或没有保留行号的自订算子，缺少逐行血缘，按规则的逐行断言未能执行", v.Downgraded))
+			out = append(out, fmt.Sprintf("%d 个加工结果集使用了 SQL 步骤或没有保留行号的自订算子，"+lineageNotice, v.Downgraded))
 		}
 	}
 	if check := r.ClaimCheck; check != nil && (check.Status == claimsUnverified || len(check.Remaining) > 0) {
@@ -653,7 +677,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			configured[rulePreviewScope(cfg, ds.DatasetID)] = ds
 		}
 		job.ruleState = newRuleState(job, configured)
-		job.previous = s.previousOrchestration(rq, kind, scene.Code)
+		job.previous = s.previousOrchestration(rq, kind, scene)
 	}
 	report, err := s.runUnitAnalysis(ctx, job)
 	if len(job.developed) > 0 {
@@ -677,11 +701,11 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	return s.finishUnitPreview(rq, kind, scene, datasets, samples, statuses, job, report, originalScope, started, previewCache, input.Refresh)
 }
 
-// previousOrchestration 读取当前操作人上次的编排，供增量编排沿用；没有可用记录时返回 nil。读取失败只影响速度，不中断编排。
-func (s *Server) previousOrchestration(rq *request, kind, code string) *incrementalBase {
-	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, kind, code)
+// previousOrchestration 读取上次的编排，供增量编排沿用；没有可用记录时返回 nil。读取失败只影响速度，不中断编排。
+func (s *Server) previousOrchestration(rq *request, kind string, scene *object) *incrementalBase {
+	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, kind, scene.Code, scene.Config)
 	if err != nil {
-		slog.WarnContext(rq.r.Context(), "load previous orchestration", "code", code, "error", err)
+		slog.WarnContext(rq.r.Context(), "load previous orchestration", "code", scene.Code, "error", err)
 	}
 	if err != nil || !found || record.Meta.RuleState == nil {
 		return nil

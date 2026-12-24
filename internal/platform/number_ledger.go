@@ -37,8 +37,8 @@ const (
 	numberLedgerMaxEntries = 200000
 	numberCheckMaxFindings = 300
 	numberContextRunes     = 14
-	computeMaxItems        = 20
-	computeMaxResults      = 200
+	computeMaxItems        = 100
+	computeMaxResults      = 500
 )
 
 // Ledger source kinds, from most to least preferred when a conclusion number

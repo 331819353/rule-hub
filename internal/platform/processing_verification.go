@@ -683,13 +683,19 @@ func sampleRowList(rows []int) string {
 	return strings.Join(parts, "、")
 }
 
+// wording 判断未通过项是结论的写法问题，改写文字即可；其余是加工问题，需要重新加工。
+// 两类混为一谈会让智能体反复重做本来正确的加工。
+func (f verificationIssue) wording() bool {
+	return strings.HasPrefix(f.Code, "STATEMENT_") || f.Code == ruleWordingCode || f.Code == renderStyleCode
+}
+
 // gateFeedback turns verification failures into the feedback returned to the
 // agent when its conclusion submission is held back.
 func (r verificationReport) gateFeedback() string {
 	var b strings.Builder
 	processing, statements := false, false
 	for _, f := range r.Failures {
-		if strings.HasPrefix(f.Code, "STATEMENT_") {
+		if f.wording() {
 			statements = true
 		} else {
 			processing = true

@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -332,7 +333,7 @@ func TestMCPExprTextLiterals(t *testing.T) {
 func TestExprRewriteHints(t *testing.T) {
 	columns := []engine.Column{{Field: "v", Label: "利润"}}
 	rows := []processedRow{{data: body{"v": "1"}, src: []int{1}}}
-	long := "{利润}" + strings.Repeat(" + {利润}", 100)
+	long := "{利润}" + strings.Repeat(" + {利润}", mcpExprMaxLength/7+1)
 	derive := func(expr string) string {
 		_, _, _, err := processDerive(rows, columns, mcpProcessStep{Op: "derive", Field: "结果", Expr: expr})
 		if err == nil {
@@ -341,7 +342,7 @@ func TestExprRewriteHints(t *testing.T) {
 		return err.Error()
 	}
 	for expr, want := range map[string][]string{
-		long:                       {"704 characters", "at most 500", "拆成多个 derive 步骤", "cases"},
+		long:                       {fmt.Sprintf("%d characters", len([]rune(long))), fmt.Sprintf("at most %d", mcpExprMaxLength), "拆成多个 derive 步骤", "cases"},
 		`if({利润} > 0, "盈利", "亏损")`: {"by == or !=", "cases + default"},
 	} {
 		got := derive(expr)

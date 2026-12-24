@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"rulehub/internal/engine"
@@ -96,6 +97,15 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		case chainMissing:
 			out.Problems = append(out.Problems, "「"+section.Title+"」还没有算子链路，请在单元中编排并发布链路。")
 		}
+		if unit.State == chainReady && chain != nil {
+			blockers, err := s.chainBlockers(rq, section.Scene, chain)
+			if err != nil {
+				return out, err
+			}
+			if len(blockers) > 0 {
+				out.Problems = append(out.Problems, "「"+section.Title+"」的单元结论没有通过核验（"+strings.Join(blockers, "；")+"）。请按提示修正规则并重新编排，核验通过后在单元的「链路版本」中发布，再发版。")
+			}
+		}
 		out.Units = append(out.Units, unit)
 	}
 	out.Assets = s.releaseAssets(rq, out.Units)
@@ -121,8 +131,21 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		}
 		return out, err
 	}
+	blank, err := s.blankAPIInputs(rq, raw)
+	if err != nil {
+		return out, err
+	}
+	if len(blank) > 0 {
+		out.Problems = append(out.Problems, blank...)
+		return out, nil
+	}
 	// 计划由设计思路与单元版本推出，不另外要求确认，因此不计入摘要。
-	out.locked = s.freezeOutputPlan(rq, o.Code, raw)
+	locked, planned := s.freezeOutputPlan(rq, o.Code, raw)
+	if !planned {
+		out.Problems = append(out.Problems, "主题还没有与当前设计思路和单元版本对应的输出计划，请在主题页重新编排一次结论，完成后即可发布。")
+		return out, nil
+	}
+	out.locked = locked
 	out.Digest = jsonFingerprint([]any{rq.tenant.ID, o.Code, out.TopicVersion, out.Units, out.Assets, jsonDigest(raw)})
 	out.Changed = true
 	if service := managedService(rq.tenant, o.Code); service != nil && service.CurrentVersion != nil {
@@ -306,6 +329,15 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 					items = append(items, item)
 				}
 			}
+			products, err := s.productStatus(rq, o.Code, service.Code)
+			if err != nil {
+				return nil, 0, err
+			}
+			for _, item := range items {
+				if status := products[item["version"].(int)]; status != nil {
+					item["products"] = status
+				}
+			}
 			out["items"], out["currentVersion"] = items, service.CurrentVersion
 		}
 		candidate, err := s.releaseCandidate(rq, o, nil)
@@ -444,6 +476,9 @@ func (s *Server) topicReleases(rq *request, o *object, parts []string) (any, int
 	o.Publications[scope] = publication{Fingerprint: hash, Version: number}
 	rq.tenant.ReleaseRevision++
 	rq.audit("topic.release.publish", o.Code)
+	if err := s.warmRelease(rq, o.Code, service, release); err != nil {
+		return nil, 0, err
+	}
 	return body{"version": number, "currentVersion": number}, 200, nil
 }
 

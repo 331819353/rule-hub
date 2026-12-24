@@ -18,7 +18,9 @@ import (
 type agentJob struct {
 	id, attempt, keyID, topic, operation, serviceCode string
 	version, tokenVersion                             int
-	payload                                           []byte
+	// purpose 区分调用方提交的任务与平台生成成品的任务，见 release_products.go。
+	purpose string
+	payload []byte
 }
 
 func (s *Server) enqueueAgentJob(rq *request, credential apiKey, scope, topic, op, serviceCode string, version int) (body, error) {
@@ -71,7 +73,7 @@ func (s *Server) enqueueAgentJob(rq *request, credential apiKey, scope, topic, o
 	}
 	if !found {
 		var active int
-		if err := rq.tx.QueryRow(ctx, `SELECT count(*) FROM rulehub_agent_jobs WHERE key_id=$1 AND status IN ('queued','running') AND expires_at>now()`, key).Scan(&active); err != nil {
+		if err := rq.tx.QueryRow(ctx, `SELECT count(*) FROM rulehub_agent_jobs WHERE key_id=$1 AND purpose='call' AND status IN ('queued','running') AND expires_at>now()`, key).Scan(&active); err != nil {
 			return nil, err
 		}
 		if active >= 12 {
@@ -136,7 +138,8 @@ func (s *Server) agentJobStatus(rq *request, key apiKey, scope, topic, id string
 }
 
 func (s *Server) StartAgentWorkers(ctx context.Context) {
-	for range 2 {
+	// 前两个执行进程处理调用方的任务，最后一个只生成成品，避免耗时的撰写让调用方排队。
+	for _, purpose := range []string{jobPurposeCall, jobPurposeCall, jobPurposeProduct} {
 		go func() {
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
@@ -149,7 +152,7 @@ func (s *Server) StartAgentWorkers(ctx context.Context) {
 					if !s.tasksInFlight.begin() {
 						return
 					}
-					err := s.workAgentJob(context.WithoutCancel(ctx))
+					err := s.workAgentJob(context.WithoutCancel(ctx), purpose)
 					s.tasksInFlight.end()
 					if err != nil && ctx.Err() == nil {
 						slog.Error("Agent job worker", "error", err)
@@ -170,10 +173,14 @@ func (s *Server) StartAgentWorkers(ctx context.Context) {
 					"DELETE FROM rulehub_agent_jobs WHERE expires_at<=now()",
 					"DELETE FROM rulehub_agent_executions WHERE expires_at<=now()",
 					"DELETE FROM rulehub_agent_leases WHERE expires_at<=now()",
+					"DELETE FROM rulehub_release_products WHERE last_used_at<=now()-interval '30 days'",
 				} {
 					if _, err := s.store.db.Exec(ctx, stmt); err != nil && ctx.Err() == nil {
 						slog.Error("Agent record expiry", "error", err)
 					}
+				}
+				if err := s.refreshProducts(ctx); err != nil && ctx.Err() == nil {
+					slog.Error("Release product refresh", "error", err)
 				}
 			}
 		}
@@ -182,14 +189,14 @@ func (s *Server) StartAgentWorkers(ctx context.Context) {
 
 // SKIP LOCKED permits multiple instances; an abandoned claim becomes eligible
 // after its lease. Results and the succeeded state commit in one transaction.
-func (s *Server) workAgentJob(ctx context.Context) error {
-	j := agentJob{attempt: randomToken()}
+func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
+	j := agentJob{attempt: randomToken(), purpose: purpose}
 	err := s.store.db.QueryRow(ctx, `WITH candidate AS (
-		SELECT job_id FROM rulehub_agent_jobs WHERE status IN ('queued','running') AND available_at<=now() AND expires_at>now()
+		SELECT job_id FROM rulehub_agent_jobs WHERE purpose=$2 AND status IN ('queued','running') AND available_at<=now() AND expires_at>now()
 		ORDER BY available_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED
 	) UPDATE rulehub_agent_jobs j SET status='running',attempt_id=$1,available_at=now()+interval '31 minutes'
 	FROM candidate c,rulehub_api_keys k WHERE j.job_id=c.job_id AND j.key_id=k.key_id
-	RETURNING j.job_id,j.key_id,j.topic_code,j.operation,j.service_code,j.service_version,j.payload,k.token_version`, j.attempt).Scan(&j.id, &j.keyID, &j.topic, &j.operation, &j.serviceCode, &j.version, &j.payload, &j.tokenVersion)
+	RETURNING j.job_id,j.key_id,j.topic_code,j.operation,j.service_code,j.service_version,j.payload,k.token_version`, j.attempt, purpose).Scan(&j.id, &j.keyID, &j.topic, &j.operation, &j.serviceCode, &j.version, &j.payload, &j.tokenVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

@@ -1,0 +1,180 @@
+//go:build rulehub_integration
+
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"rulehub/internal/sharedservices"
+)
+
+// previewHistoryDDL 取出迁移脚本中升级预览历史表的一段，供测试在临时表上重放。
+func previewHistoryDDL(t *testing.T) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(migration, "ALTER TABLE rulehub_effect_preview_history ADD COLUMN IF NOT EXISTS config_digest")
+	block, _, end := strings.Cut(rest, "END $$;")
+	if !ok || !end {
+		t.Fatal("preview history upgrade not found in migration.sql")
+	}
+	return "ALTER TABLE rulehub_effect_preview_history ADD COLUMN IF NOT EXISTS config_digest" + block + "END $$;"
+}
+
+// TestPreviewHistoryUpgrade 以操作人为主键的旧表升级后，每人的记录都保留，重复执行没有变化。
+func TestPreviewHistoryUpgrade(t *testing.T) {
+	db := testSharedPostgres(t, `CREATE TEMP TABLE rulehub_effect_preview_history (
+		tenant_id text NOT NULL, kind text NOT NULL, object_code text NOT NULL, actor text NOT NULL, grant_scope text NOT NULL,
+		result jsonb NOT NULL, meta jsonb NOT NULL DEFAULT '{}', generated_at timestamptz NOT NULL DEFAULT now(),
+		PRIMARY KEY (tenant_id, kind, object_code, actor))`)
+	ctx := t.Context()
+	if _, err := db.Exec(ctx, `INSERT INTO rulehub_effect_preview_history(tenant_id,kind,object_code,actor,grant_scope,result,meta) VALUES
+		('t','scenes','u','a','g','{}','{"chainDigest":"c"}'),('t','scenes','u','b','g','{}','{"chainDigest":"c"}'),('t','topics','p','a','g','{}','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := db.Exec(ctx, previewHistoryDDL(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var kept, digests int
+	if err := db.QueryRow(ctx, "SELECT count(*), count(*) FILTER (WHERE config_digest='c') FROM rulehub_effect_preview_history").Scan(&kept, &digests); err != nil || kept != 3 || digests != 2 {
+		t.Fatal(kept, digests, err)
+	}
+}
+
+// TestReleaseStorage 在测试库的临时租户上核对预览历史与发行版成品的读写，结束后删除该租户的全部记录。
+func TestReleaseStorage(t *testing.T) {
+	if os.Getenv("RULEHUB_VERIFY_PGVECTOR") != "1" {
+		t.Skip("requires configured project PostgreSQL")
+	}
+	ctx := t.Context()
+	db, err := sharedservices.OpenPostgres(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(ctx, migration); err != nil {
+		t.Fatal(err)
+	}
+	id := "rulehub_check_" + randomToken()[:12]
+	tenant := newTenant(id, "成品存储测试", "formal", "owner", nil)
+	state, _ := json.Marshal(tenant)
+	if _, err = db.Exec(ctx, "INSERT INTO rulehub_tenants(tenant_id,state) VALUES($1,$2)", id, state); err != nil {
+		t.Fatal(err)
+	}
+	keyID := "key_" + id
+	defer func() {
+		clean := context.WithoutCancel(ctx)
+		for _, q := range []string{"DELETE FROM rulehub_agent_jobs WHERE scope_id=$1", "DELETE FROM rulehub_release_products WHERE tenant_id=$1",
+			"DELETE FROM rulehub_api_keys WHERE key_id IN ('key_'||$1::text, 'key_b_'||$1::text)", "DELETE FROM rulehub_tenants WHERE tenant_id=$1"} {
+			if _, err := db.Exec(clean, q, id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	s := &Server{store: store{db: db}}
+	view := func(user string) *request {
+		return &request{tenant: &tenant, account: session{user: user}, r: httptest.NewRequestWithContext(ctx, "GET", "/", nil), id: "check"}
+	}
+
+	// 不同配置各存一份；重新编排同一配置只替换同一份；换回原配置仍能找到原结论。
+	first, second := json.RawMessage(`{"rules":"1"}`), json.RawMessage(`{"rules":"2"}`)
+	save := func(user string, cfg json.RawMessage, title string) {
+		s.saveEffectPreviewHistory(ctx, id, "scenes", "u", user, "", body{"unitConclusion": body{"title": title}}, previewHistoryMeta{ChainDigest: chainDigest(cfg)}, time.Now())
+	}
+	save("owner", first, "一")
+	save("other", second, "二")
+	save("owner", first, "三")
+	title := func(user string, cfg json.RawMessage) string {
+		rec, found, err := s.loadEffectPreviewHistory(ctx, view(user), "scenes", "u", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			return ""
+		}
+		return rec.Result["unitConclusion"].(map[string]any)["title"].(string)
+	}
+	if a, b := title("owner", first), title("other", second); a != "三" || b != "二" {
+		t.Fatalf("own previews: %q %q", a, b)
+	}
+	// 没有逐表授权记录的他人结论不展示。
+	if got := title("stranger", first); got != "" {
+		t.Fatalf("stranger reads %q", got)
+	}
+	for i := range previewHistoryLimit + 5 {
+		save("owner", json.RawMessage(`{"n":`+string(rune('0'+i%10))+`,"m":`+string(rune('0'+i/10))+`}`), "x")
+	}
+	var count int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM rulehub_effect_preview_history WHERE tenant_id=$1", id).Scan(&count); err != nil || count != previewHistoryLimit {
+		t.Fatal(count, err)
+	}
+
+	// 成品：保存、读取、核对时间、登记后台核对与状态汇总。
+	ref := productRef{tenant: id, service: "svc", topic: "p", keyID: keyID, version: 1, key: "k", request: conclusionQuery{Params: map[string]any{"year": "2026"}}}
+	s.saveProduct(ctx, ref, conclusionPayload{Title: "结论", Sections: []topicConclusionBlock{{Heading: "h", Layout: "paragraphs", Items: []string{"x"}}}}, "d1", nil, false)
+	product, err := s.loadProduct(ctx, ref)
+	if err != nil || product == nil || !product.fresh(time.Now()) || !product.reusable("d1") {
+		t.Fatalf("product = %+v, %v", product, err)
+	}
+	if _, err := db.Exec(ctx, "UPDATE rulehub_release_products SET verified_at=now()-interval '2 hours' WHERE tenant_id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	if product, _ = s.loadProduct(ctx, ref); product.fresh(time.Now()) {
+		t.Fatal("product should be stale")
+	}
+	// 生成成品的 Key 已撤销：不登记核对。另一个 Key 调用后改记为它，核对任务以它的身份登记。
+	for _, key := range []string{keyID, "key_b_" + id} {
+		if tag, err := db.Exec(ctx, `INSERT INTO rulehub_api_keys(key_id,secret_digest,key_prefix,label,topic_scopes,created_by,revoked_at)
+			SELECT $1::text,$1::text,'check','check','{}',user_id,CASE WHEN $2 THEN now() END FROM rulehub_local_identities LIMIT 1`, key, key == keyID); err != nil || tag.RowsAffected() != 1 {
+			t.Fatal("cannot create a test key", err)
+		}
+	}
+	queued := func() (keys []string) {
+		rows, _ := db.Query(ctx, "SELECT key_id FROM rulehub_agent_jobs WHERE scope_id=$1 AND purpose=$2", id, jobPurposeProduct)
+		keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keys
+	}
+	if err := s.refreshProducts(ctx); err != nil || len(queued()) != 0 {
+		t.Fatal("a revoked key must not refresh products", queued(), err)
+	}
+	later := ref
+	later.keyID = "key_b_" + id
+	s.touchProduct(ctx, later, false, true)
+	if err := s.refreshProducts(ctx); err != nil || !slices.Equal(queued(), []string{later.keyID}) {
+		t.Fatal("the latest caller must refresh the product", queued(), err)
+	}
+	// 后台核对或重写不算调用，不改动已记录的 Key。
+	s.touchProduct(ctx, ref, true, false)
+	s.saveProduct(ctx, ref, product.payload, "d1", nil, true)
+	var recorded string
+	if err := db.QueryRow(ctx, "SELECT key_id FROM rulehub_release_products WHERE tenant_id=$1", id).Scan(&recorded); err != nil || recorded != later.keyID {
+		t.Fatal(recorded, err)
+	}
+	if product, _ = s.loadProduct(ctx, ref); !product.fresh(time.Now()) {
+		t.Fatal("verified product should be fresh")
+	}
+	err = pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		rq := view("owner")
+		rq.tx = tx
+		status, err := s.productStatus(rq, "p", "svc")
+		if err == nil && (status[1] == nil || status[1]["ready"] != 1) {
+			t.Errorf("status = %v", status)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

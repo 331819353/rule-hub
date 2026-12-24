@@ -44,6 +44,8 @@ type conclusionQuery struct {
 	ResultID string `json:"resultId"`
 	Page     *int   `json:"page"`
 	PageSize *int   `json:"pageSize"`
+	// Refresh 只用于结论：不直接读取成品，先按最新数据核对，有变化时重新撰写。
+	Refresh bool `json:"refresh"`
 }
 
 // resultPage 校验请求选用的字段与所调用的接口一致，并返回数据接口要读取的页。
@@ -172,8 +174,9 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 }
 
 // queryRuleResults validates the request and authorization up front (returning
-// standard JSON errors before streaming), then always generates a fresh
-// conclusion on every call (topic conclusions are never cached) and streams
+// standard JSON errors before streaming), then serves the release's finished
+// conclusion (see release_products.go), writing a new one only when the
+// processed data changed, and streams
 // ONLY the final conclusion via Server-Sent Events (text/event-stream) with
 // periodic ": keep-alive" heartbeats while generating. Async worker jobs
 // (rq.agentJob != nil) compute and persist the same conclusion-only payload
@@ -219,10 +222,35 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	if err := topic.requireOutput(output); err != nil {
 		return nil, err
 	}
+	if output != outputConclusions && input.Refresh {
+		return nil, issue(400, "INVALID_PARAMETERS", "refresh 仅用于结论接口，数据与图形卡片每次都按最新数据加工", "/refresh")
+	}
 	callerGrantScope := s.dataGrantScope(rq.tenant, caller.Data)
 	logMeta := body{
 		"serviceVersion": v.Version,
 		"topicVersion":   topicVersion.Version,
+	}
+
+	// 编制过的发行版优先使用成品，见 release_products.go。
+	warm := rq.agentJob != nil && rq.agentJob.purpose == jobPurposeProduct
+	var ref productRef
+	var product *releaseProduct
+	productDelivered := func(work *request, payload conclusionPayload) error {
+		return s.deliver(work, work.r.Context(), func() error {
+			if err := s.recheckRuleResultAccess(work, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, execution.proofs(rq, caller)); err != nil {
+				return err
+			}
+			return s.recordAgentResult(work, rq.apiKeyID, topicCode, "conclusions", service.Code, v, caller, payload.asBody())
+		})
+	}
+	if output == outputConclusions && topic.Compiled != nil && rq.apiKeyID != "" {
+		ref = productRef{tenant: rq.tenant.ID, service: service.Code, topic: topicCode, keyID: rq.apiKeyID, version: v.Version, key: productKey(execution, callerGrantScope, input), request: input}
+		if product, err = s.loadProduct(rq.r.Context(), ref); err != nil {
+			return nil, err
+		}
+		if !input.Refresh && product.fresh(time.Now()) {
+			return logMeta, s.deliverProduct(rq, product, ref, productDelivered)
+		}
 	}
 
 	timeout := conclusionServiceBudget
@@ -277,6 +305,19 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 					UnitVersion: rule.Version, ChainVersion: rule.chain, ReleaseVersion: v.Version, Started: started, Error: chainRunError(e)})
 			}
 			if e != nil {
+				// 数据源暂时不可用时使用近期核对过的成品，并写明数据时间；要求最新数据的调用照常报错。
+				if payload, ok := product.fallback(ctx, e, time.Now()); ok && !input.Refresh {
+					noteDegraded(ctx, "「"+entry.Title+"」的数据源暂时不可用，已使用此前的结论成品。", nil, e)
+					if err := productDelivered(&workRQ, payload); err != nil {
+						return failStream(err)
+					}
+					rq.tenant, rq.executionRecorded = workRQ.tenant, true
+					s.touchProduct(context.WithoutCancel(requestCtx), ref, false, true)
+					if sse != nil {
+						_ = sse.finishConclusion(payload)
+					}
+					return logMeta, nil
+				}
 				return failStream(sectionError(e, entry.Code, true))
 			}
 			if outcome.analysis != nil {
@@ -399,6 +440,8 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		PinnedVersion: topicVersion.Version,
 	}
 	var report *topicConclusionReport
+	var dataDigest string
+	reused := false
 	if topic.Compiled != nil {
 		if err := s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs); err != nil {
 			return failStream(err)
@@ -413,15 +456,23 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 				return s.recheckRuleResultAccess(&workRQ, caller, callerGrantScope, service.Code, v, tokenDigest, outputConclusions, resolved, proofs)
 			})
 		}
+		design := s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic)
+		if ref.key != "" {
+			dataDigest = productDigest(unitOutcomes, design)
+			reused = product.reusable(dataDigest)
+		}
 		composeCtx := streamCtx
 		if sse != nil {
 			composeCtx = withConclusionStatusSink(streamCtx, sse)
 		}
-		report, err = s.composeCompiled(composeCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "", func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
-			return s.synthesizeTopicFromUnits(withOutputPlan(ctx, topic.frozenOutputPlan()), topicMeta, topic.Name, s.effectiveTopicDesign(ctx, workRQ.tenant.ID, topicCode, topic), units)
-		})
-		if err != nil {
-			return failStream(err)
+		// 加工结果与撰写成品时相同，沿用成品，不调用模型。
+		if !reused {
+			report, err = s.composeCompiled(composeCtx, &workRQ, topic, unitOutcomes, input.SectionCode != "", func(ctx context.Context, units []topicUnitConclusion) (*topicConclusionReport, error) {
+				return s.synthesizeTopicFromUnits(withOutputPlan(ctx, topic.frozenOutputPlan()), topicMeta, topic.Name, design, units)
+			})
+			if err != nil {
+				return failStream(err)
+			}
 		}
 	} else if input.SectionCode != "" && len(unitOutcomes) == 1 {
 		if unitOutcomes[0].analysis != nil && unitOutcomes[0].analysis.hasRows() {
@@ -457,7 +508,9 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 
 	var payload conclusionPayload
-	if report != nil && topic.Compiled != nil {
+	if reused {
+		payload = product.payload
+	} else if report != nil && topic.Compiled != nil {
 		payload = compiledPayload(report)
 	} else if report != nil {
 		payload = conclusionPayloadFromReport(report)
@@ -483,6 +536,11 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 	}
 	rq.tenant = workRQ.tenant
 	rq.executionRecorded = rq.apiKeyID != ""
+	if reused {
+		s.touchProduct(context.WithoutCancel(requestCtx), ref, true, !warm)
+	} else if ref.key != "" && report != nil {
+		s.saveProduct(context.WithoutCancel(requestCtx), ref, payload, dataDigest, rq.degraded.text(), warm)
+	}
 
 	if sse != nil {
 		_ = sse.finishConclusion(payload)

@@ -103,8 +103,18 @@ func TestOutputPlanSubmit(t *testing.T) {
 	}
 	empty := planUnits()
 	empty[0].material.inputs[0].Rows = nil
+	// 本次没有数据的结果仍可规划，但图形安排不完整，执行时须退回按设计思路文字判断。
+	catalog, ok := newOutputCatalog(planDesign, empty, nil)
+	if !ok || !catalog.partial {
+		t.Errorf("empty result: ok=%t partial=%t", ok, catalog.partial)
+	}
+	partial := outputPlan{Partial: true, Charts: []plannedChart{{Type: "pie"}}}
+	if _, chosen := partial.chooseCards(nil); chosen {
+		t.Error("a partial plan must not choose cards")
+	}
+	empty[0].material = nil
 	if _, ok := newOutputCatalog(planDesign, empty, nil); ok {
-		t.Error("a run without data must not be planned")
+		t.Error("a unit without processed results cannot be planned")
 	}
 }
 

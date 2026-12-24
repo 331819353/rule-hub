@@ -292,7 +292,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "compute",
-			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
+			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。请把需要的数字一次列全，一次可提交 100 项，后面的项可以引用前面的结果，不要逐个调用。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -1866,7 +1866,7 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 		})
 	}
 	if oversize != "" {
-		report.Unverified = append(report.Unverified, "结论篇幅超出上限，部分内容没有列出")
+		report.Unverified = append(report.Unverified, lengthNotice)
 	}
 	if h.stage != unitStageGroup {
 		opt := h.ruleOptimization()
@@ -1898,7 +1898,7 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	// 样式渲染规则：结论表格中按条件应标注的单元格须带对应样式（分组阶段不落实样式，不核对）。
 	if h.stage != unitStageGroup {
 		for _, issue := range checkConclusionRenders(report, renderSetsFor(h.ruleOptimization(), ""), h.renderAliases()) {
-			stFailures = append(stFailures, verificationIssue{Code: "RENDER_STYLE_MISSING", RuleRef: issue.Ref, Message: issue.Message})
+			stFailures = append(stFailures, verificationIssue{Code: renderStyleCode, RuleRef: issue.Ref, Message: issue.Message})
 		}
 	}
 	// 叙述不能把规则明确截去的对象重新写回榜单，优先退回撰写环节修正。

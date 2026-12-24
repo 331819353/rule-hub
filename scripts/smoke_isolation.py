@@ -86,15 +86,18 @@ def check_lists(owner, member):
 
 
 def check_preview_history(owner, member):
-    """预览内容按操作人保存：管理员可以打开成员的单元，但不会看到该成员生成的结论。"""
+    """预览结论由数据授权相同的协作者共用：其他账号要么读不到，要么读到同一份，不会改变成员自己的结论。"""
     for item in member.admin("GET", SCOPE + "/scenes")["items"]:
         path = f"{SCOPE}/scenes/{item['code']}/rule-conclusion-preview"
         mine = send(member, "GET", path)[1].get("data", {})
         if not mine.get("exists"):
             continue
         status, other = send(owner, "GET", path)
-        require(status in (403, 404) or not other.get("data", {}).get("exists"), "其他账号读到了成员的预览结论")
-        print("PASS 预览结论按操作人隔离")
+        shared = other.get("data", {})
+        require(status in (200, 403, 404), "其他账号读取预览结论出现异常")
+        after = send(member, "GET", path)[1].get("data", {})
+        require(after.get("generatedAt") == mine.get("generatedAt"), "其他账号的读取改变了成员的预览结论")
+        print("PASS 预览结论" + ("由授权相同的协作者共用" if shared.get("exists") else "未向授权不同的账号展示"))
         return
     raise SystemExit("没有可核对的成员预览")
 

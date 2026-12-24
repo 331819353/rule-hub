@@ -189,13 +189,35 @@ CREATE TABLE IF NOT EXISTS rulehub_effect_preview_history (
     tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
     kind text NOT NULL,
     object_code text NOT NULL,
+    -- actor 只记录最近一次生成的操作人，不参与识别。
     actor text NOT NULL,
     grant_scope text NOT NULL,
+    -- config_digest 标识生成时的配置，params_digest 标识参数。
+    config_digest text NOT NULL DEFAULT '',
+    params_digest text NOT NULL DEFAULT '',
     result jsonb NOT NULL CHECK (jsonb_typeof(result) = 'object'),
     meta jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(meta) = 'object'),
     generated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant_id, kind, object_code, actor)
+    CONSTRAINT rulehub_effect_preview_history_pkey PRIMARY KEY (tenant_id, kind, object_code, config_digest, params_digest, grant_scope)
 );
+
+-- 早期以操作人为主键，同一对象每人只有一份结论。改为按配置、参数与数据授权保存；旧记录全部保留，
+-- 其参数摘要写入操作人以避免互相覆盖。
+ALTER TABLE rulehub_effect_preview_history ADD COLUMN IF NOT EXISTS config_digest text NOT NULL DEFAULT '';
+ALTER TABLE rulehub_effect_preview_history ADD COLUMN IF NOT EXISTS params_digest text NOT NULL DEFAULT '';
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+        WHERE c.conrelid = 'rulehub_effect_preview_history'::regclass AND c.contype = 'p' AND a.attname = 'config_digest'
+    ) THEN
+        UPDATE rulehub_effect_preview_history
+            SET config_digest = COALESCE(meta->>'chainDigest', ''), params_digest = 'actor:' || actor;
+        ALTER TABLE rulehub_effect_preview_history DROP CONSTRAINT rulehub_effect_preview_history_pkey;
+        ALTER TABLE rulehub_effect_preview_history ADD CONSTRAINT rulehub_effect_preview_history_pkey
+            PRIMARY KEY (tenant_id, kind, object_code, config_digest, params_digest, grant_scope);
+    END IF;
+END $$;
 
 DO $$
 BEGIN
@@ -313,3 +335,21 @@ CREATE TABLE IF NOT EXISTS rulehub_output_plans (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, plan_key)
 );
+
+-- 发行版的结论成品：同一发行版、参数与数据授权只保留一份，对外调用优先读取它，不再每次重新撰写。
+-- data_digest 是撰写所依据的加工结果摘要；数据没有变化时只更新 verified_at，不调用模型。
+CREATE TABLE IF NOT EXISTS rulehub_release_products (
+    tenant_id text NOT NULL REFERENCES rulehub_tenants(tenant_id) ON DELETE CASCADE,
+    service_code text NOT NULL, release_version integer NOT NULL,
+    product_key text NOT NULL,
+    topic_code text NOT NULL, key_id text NOT NULL, request jsonb NOT NULL,
+    payload jsonb NOT NULL, data_digest text NOT NULL, degraded text,
+    generated_at timestamptz NOT NULL DEFAULT now(),
+    verified_at timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz NOT NULL DEFAULT now(),
+    refresh_at timestamptz,
+    PRIMARY KEY (tenant_id, service_code, release_version, product_key)
+);
+CREATE INDEX IF NOT EXISTS rulehub_release_products_used ON rulehub_release_products(last_used_at);
+-- purpose 区分调用方提交的任务与平台生成成品的任务，两者由不同的执行进程领取，互不占用。
+ALTER TABLE rulehub_agent_jobs ADD COLUMN IF NOT EXISTS purpose text NOT NULL DEFAULT 'call';

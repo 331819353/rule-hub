@@ -137,6 +137,9 @@ func (s *Server) walkDatasetPlan(rq *request, cfg engine.Config, datasetID strin
 					return yield(projected)
 				})
 				if err != nil {
+					if rows == 0 {
+						err = rq.missingInputProblem(err, cfg, datasetID, values, credentials.QueryParams)
+					}
 					return acceptPartialScan(ctx, err, rows, partial)
 				}
 				if plan != nil && plan.path != "" && !found {

@@ -16,7 +16,8 @@ import (
 
 // executionPackage 只保存已核准的技术定义，不保存试算行、口令和运行时授权。
 type executionPackage struct {
-	Plan                   engine.CompiledRulePlan
+	// Plan 只用于旧的双路编制；按效果预览发布的链路保存在 Chain 中，Plan 为空时不写入，以免被误认为编制缺失。
+	Plan                   engine.CompiledRulePlan `json:"Plan,omitzero"`
 	Profile, Period, Scope string
 	Measures               []engine.Measure
 	Summary                string

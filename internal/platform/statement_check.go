@@ -29,6 +29,7 @@ const (
 	statementFailedCode   = "STATEMENT_FAILED"
 	statementUncheckCode  = "STATEMENT_UNCHECKED"
 	ruleWordingCode       = "RULE_WORDING"
+	renderStyleCode       = "RENDER_STYLE_MISSING" // 规则要求的样式没有写出
 	statementContextCode  = "STATEMENT_CONTEXT_MISSING"
 	statementLeadRunes    = 16
 	statementExcerptRunes = 90

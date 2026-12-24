@@ -26,7 +26,7 @@ const (
 	outputPlanBudget = 40 * time.Second
 	outputPlanWait   = 60 * time.Second
 	// outputPlanRetryAfter 是规划失败后，同一内容再次尝试前的间隔，避免每次预览都等待。
-	outputPlanRetryAfter = 5 * time.Minute
+	outputPlanRetryAfter = time.Minute
 	// maxPlannedSections 是一份计划最多的结论板块数，focusLimit 是板块要点的字数上限。
 	maxPlannedSections = 12
 	focusLimit         = 200
@@ -39,6 +39,9 @@ type outputPlan struct {
 	Charts   []plannedChart   `json:"charts,omitempty"`
 	Data     []plannedData    `json:"data,omitempty"`
 	Unmet    []plannedGap     `json:"unmet,omitempty"`
+	// Partial 表示规划时有最终结果没有数据，缺少对应的卡片：板块与数据安排照常使用，图形改按设计思路文字判断，
+	// 之后有完整数据时重新规划并替换。
+	Partial bool `json:"partial,omitempty"`
 }
 
 // plannedSection 是一个结论板块：Focus 说明要回答什么，Units 是依据的单元（章节编号）。
@@ -97,9 +100,12 @@ type outputCatalog struct {
 	units   []topicUnitConclusion
 	results []resultDataset
 	charts  []resultChartSpec
+	// partial 表示有最终结果本次没有数据，因此缺少它们的卡片。
+	partial bool
 }
 
-// newOutputCatalog 整理规划材料。任一最终结果本次没有数据时返回假：缺少的卡片会使计划不完整，不能据此保存。
+// newOutputCatalog 整理规划材料。单元没有加工结果或没有任何最终结果时返回假，不能规划；
+// 最终结果只是本次没有数据时仍可规划，由 partial 标明图形安排不完整。
 func newOutputCatalog(design string, units []topicUnitConclusion, names chartNames) (outputCatalog, bool) {
 	out := outputCatalog{design: design}
 	for _, unit := range units {
@@ -108,7 +114,7 @@ func newOutputCatalog(design string, units []topicUnitConclusion, names chartNam
 		}
 		for _, in := range unit.material.inputs {
 			if !in.intermediate && len(in.Rows) == 0 {
-				return out, false
+				out.partial = true
 			}
 		}
 		out.units = append(out.units, topicUnitConclusion{SectionCode: unit.SectionCode, Unit: unit.Unit, design: unit.design})
@@ -169,7 +175,14 @@ func (c outputCatalog) request() body {
 		types = append(types, body{"id": t.ID, "name": t.Name})
 	}
 	requirement, _, _ := designStructureRequirement(c.design)
-	return body{"topicDesign": c.design, "structureRequirement": requirement, "units": units, "results": results, "charts": charts, "chartTypes": types}
+	out := body{"topicDesign": c.design, "structureRequirement": requirement, "units": units, "results": results, "charts": charts, "chartTypes": types}
+	// 单元很多时省去结果的列名，保留名称、卡片与指标；规划只需要以编号指明对象。
+	if encodedSize(out) > topicContextInlineBudget {
+		for _, item := range results {
+			delete(item, "columns")
+		}
+	}
+	return out
 }
 
 // metricNames 返回图中不重复的指标名称；分组对比时同一指标在各分组中各有一项。
@@ -207,7 +220,7 @@ func indexOf(prefix, id string, count int) int {
 
 // resolve 核对提交并换成固定的名称。problems 逐项列出问题，非空时计划不能采用。
 func (c outputCatalog) resolve(draft outputPlanDraft) (outputPlan, []string) {
-	plan := outputPlan{Format: outputPlanFormat}
+	plan := outputPlan{Format: outputPlanFormat, Partial: c.partial}
 	var problems []string
 	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
@@ -609,22 +622,29 @@ func (s *Server) storedOutputPlan(ctx context.Context, tenantID, key string) jso
 	return raw
 }
 
-// freezeOutputPlan 把编排时保存的计划写入待发布的主题配置。没有计划时原样返回，发行版沿用按数据与文字判断的方式。
-func (s *Server) freezeOutputPlan(rq *request, code string, raw json.RawMessage) json.RawMessage {
+// freezeOutputPlan 把编排时保存的计划写入待发布的主题配置。没有设计思路的主题不需要计划，原样返回；
+// 需要计划却没有时返回假，由发布检查拦下，避免发行版在没有计划的情况下悄悄改用文字判断。
+// 没有启用智能体时无法规划，不作此要求。
+func (s *Server) freezeOutputPlan(rq *request, code string, raw json.RawMessage) (json.RawMessage, bool) {
 	topic, err := configDecode[topicConfig](raw)
-	if err != nil || topic.Compiled == nil {
-		return raw
+	if err != nil || topic.Compiled == nil || s.store.db == nil || s.skillAgent() == nil {
+		return raw, true
 	}
 	ctx := rq.r.Context()
-	plan := s.storedOutputPlan(ctx, rq.tenant.ID, outputPlanKey(rq.tenant, topic, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic)))
+	key := outputPlanKey(rq.tenant, topic, s.effectiveTopicDesign(ctx, rq.tenant.ID, code, topic))
+	if key == "" {
+		return raw, true
+	}
+	plan := s.storedOutputPlan(ctx, rq.tenant.ID, key)
 	if decodeOutputPlan(plan) == nil {
-		return raw
+		return raw, false
 	}
 	topic.Compiled.Output = plan
-	if frozen, err := json.Marshal(topic); err == nil {
-		return frozen
+	frozen, err := json.Marshal(topic)
+	if err != nil {
+		return raw, false
 	}
-	return raw
+	return frozen, true
 }
 
 // previewOutputPlan 返回本次预览使用的计划。已保存的直接采用；没有时在后台规划，因此可与单元结论的撰写同时进行，
@@ -639,17 +659,24 @@ func (s *Server) previewOutputPlan(ctx context.Context, rq *request, topic topic
 		return none
 	}
 	tenant := rq.tenant.ID
-	if plan := decodeOutputPlan(s.storedOutputPlan(ctx, tenant, key)); plan != nil {
-		return func() *outputPlan { return plan }
+	stored := decodeOutputPlan(s.storedOutputPlan(ctx, tenant, key))
+	if stored != nil && !stored.Partial {
+		return func() *outputPlan { return stored }
 	}
+	// 已保存的计划缺少部分图形时继续使用；本次数据完整才重新规划，见下。
+	none = func() *outputPlan { return stored }
 	flight := tenant + "/" + key
 	if at, ok := s.outputPlanFailures.Load(flight); names == nil || s.skillAgent() == nil || ok && time.Since(at.(time.Time)) < outputPlanRetryAfter {
 		return none
 	}
 	// 材料在此处取齐：之后各单元的结论会并行改写 units。
-	catalog, complete := newOutputCatalog(design, units, names())
-	if !complete || encodedSize(catalog.request()) > topicContextInlineBudget {
-		slog.InfoContext(ctx, "output planning skipped", "topic", topic.Name, "complete", complete)
+	catalog, usable := newOutputCatalog(design, units, names())
+	if usable && stored != nil && catalog.partial {
+		return none
+	}
+	if size := encodedSize(catalog.request()); !usable || size > topicContextInlineBudget {
+		slog.WarnContext(ctx, "output planning skipped", "topic", topic.Name, "usable", usable, "size", size)
+		_ = rulePreviewStep(ctx, "reviewing", "read", "本次没有可用于输出规划的加工结果，或内容过多，未生成输出计划；发布发行版前需要重新编排。")
 		return none
 	}
 	_ = rulePreviewStep(ctx, "executing", "read", "正在按设计思路规划要交付的结论、数据与图形。")
@@ -674,8 +701,8 @@ func (s *Server) previewOutputPlan(ctx context.Context, rq *request, topic topic
 			plan, _ := result.Val.(*outputPlan)
 			if result.Err != nil || plan == nil {
 				slog.WarnContext(ctx, "output planning failed, using the default selection", "topic", topic.Name, "error", result.Err)
-				_ = rulePreviewStep(ctx, "reviewing", "read", "本次未能完成输出规划，按设计思路文字与数据选择。")
-				return nil
+				_ = rulePreviewStep(ctx, "reviewing", "read", "本次未能完成输出规划，按设计思路文字与数据选择；发布发行版前需要重新编排。")
+				return stored
 			}
 			_ = rulePreviewStep(ctx, "reviewing", "read", plan.summary())
 			return plan
@@ -683,13 +710,13 @@ func (s *Server) previewOutputPlan(ctx context.Context, rq *request, topic topic
 	}
 }
 
-// saveOutputPlan 保存计划并返回实际生效的一份：另一个实例先保存时采用已有的，使同一内容始终只有一份计划。
+// saveOutputPlan 保存计划并返回实际生效的一份：另一个实例先保存时采用已有的，使同一内容始终只有一份计划；只有图形不完整的计划会被完整的替换。
 func (s *Server) saveOutputPlan(ctx context.Context, tenant, key string, plan *outputPlan) *outputPlan {
 	if s.store.db == nil {
 		return plan
 	}
 	raw, _ := json.Marshal(plan)
-	if _, err := s.store.db.Exec(ctx, "INSERT INTO rulehub_output_plans(tenant_id,plan_key,plan) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", tenant, key, raw); err != nil {
+	if _, err := s.store.db.Exec(ctx, "INSERT INTO rulehub_output_plans(tenant_id,plan_key,plan) VALUES($1,$2,$3) ON CONFLICT (tenant_id,plan_key) DO UPDATE SET plan=EXCLUDED.plan WHERE rulehub_output_plans.plan->>'partial'='true' AND NOT COALESCE((EXCLUDED.plan->>'partial')::boolean,false)", tenant, key, raw); err != nil {
 		slog.WarnContext(ctx, "output plan not saved", "error", err)
 		return plan
 	}
@@ -711,6 +738,10 @@ func (p outputPlan) summary() string {
 // chooseCards 按计划设定各图的类型与默认指标，返回未能满足的图形要求。
 // 计划中的卡片一张都对不上时返回假，由调用方改按设计思路文字判断。
 func (p *outputPlan) chooseCards(charts []resultChartSpec) ([]string, bool) {
+	// 规划时缺少部分卡片，图形安排不完整，按设计思路文字判断。
+	if p.Partial {
+		return nil, false
+	}
 	matched := false
 	// 先处理写明不要的类型，再应用指定的类型。
 	for _, avoid := range []bool{true, false} {

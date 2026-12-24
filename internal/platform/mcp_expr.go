@@ -16,7 +16,7 @@ import (
 
 // mcpExprMaxLength bounds a derive expression so a single step cannot carry
 // an arbitrarily large program.
-const mcpExprMaxLength = 500
+const mcpExprMaxLength = 1000
 
 // 模型常会原样重交被拒的表达式，因此这两类错误须附上改法。具体改法取决于表达式用在哪里，由调用方按错误类型补充。
 var (

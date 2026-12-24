@@ -119,9 +119,9 @@ func (p processedDatasetSummary) upstream() []string {
 	return ids
 }
 
-// previewReleaseState 读取当前操作人最近一次效果预览，判断能否据此发布。o.Config 是待发布的草稿。
+// previewReleaseState 读取待发布配置最近一次的效果预览（可由有相同数据授权的协作者生成），判断能否据此发布。o.Config 是待发布的草稿。
 func (s *Server) previewReleaseState(rq *request, o *object) (previewRelease, *previewChain, error) {
-	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, "scenes", o.Code)
+	record, found, err := s.loadEffectPreviewHistory(rq.r.Context(), rq, "scenes", o.Code, o.Config)
 	if err != nil {
 		return previewRelease{}, nil, err
 	}

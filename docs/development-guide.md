@@ -125,6 +125,8 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 - **按数据集分组并行**（`unit_dataset_groups.go`，**默认停用**）：合成数据实测 12、20、36 个数据集时都没有缩短总用时，`datasetSplitMinimum` 为 0；改为正数即启用。启用后，待加工的数据集不少于该值、且规则或字段结构不同的类别不少于 6 类时，拆成至多 3 组并行加工，再由汇总阶段撰写结论。同类数据集、规则文字或表述核对要求关联比较的数据集始终同组；有一条规则需要比较全部数据集、工作量集中在一组，或单元没有设计思路时不拆。每组负责自己的数据集及其适用的全部规则（含 `S`、`M` 编号），只核验本组建立的结果，豁免与断言只对本组生效；汇总阶段按全部规则和数据集核验。独立重算照常运行。日志 `unit analysis split` 记录分组数量。
 - **增量编排**（`unit_incremental.go`）：预览历史的 `meta.ruleState` 保存各规则与数据集的摘要。再次编排时，配置、字段、参数和适用规则都没有变化的数据集，由平台把上次的加工步骤换成当前编号，在本次读取的数据上重新执行，智能体只加工其余数据集并撰写完整结论（上下文 `reusedResults`）。沿用后按当前全部规则核验，有不通过项即全部放弃并完整编排。全部没有变化、上次结论未通过加工核验或数字核对、步骤使用自订算子或按规则分组时不沿用。因此想要重新得到一份结果时，不改配置再次编排即可。日志 `unit incremental` 记录沿用数量，`unit incremental discarded` 记录放弃原因。
 - **分段耗时**（`unit_timing.go`）：每次预览结束写入日志 `unit preview timing`，含 `total_ms`、`read_ms`（读取实际用时）、`read_total_ms`（各数据集读取用时之和）、`read_slowest_ms`、`orchestrate_ms`（分组执行时另有 `groups_ms` 与 `merge_ms`，已含在其中）、`repair_ms`、`review_ms`、`recompute_wait_ms` 与数据集数量。智能体日志 `deerflow_agent_run` 的 `toolMs` 是等待平台工具的时间，`durationMs` 减去它大致为模型用时。命中当日缓存的预览不写入。
+- **上下文软上限（智能体端）**：每一轮都会重发全部对话，因此对话超过下述预算的 60% 时就省略较早的普通工具结果，一次省到 35%；任务上下文、提交结果与最近 6 条结果保留。已省略的调用编号在本次运行中固定，之后几轮的前缀不变，可命中模型的前缀缓存。
+- **重复加工**：提交与已有结果完全相同的加工步骤，第二次返回停止说明，之后整轮仍只有这样的重交时以 `stalled` 结束。
 - **上下文预算（智能体端）**：每次请求模型前按「窗口 × 90% − 本轮输出预留（至多窗口的 1/4）− 系统提示与工具声明」估算预算；超出时把较早的工具结果（从最旧开始，先非上下文读取、后上下文读取；提交结果和最近 3 条结果始终保留）替换为一行说明，写明工具与调用参数，提示需要时重新读取。只省略、不做模型摘要，因此数字不会被转述失真。模型服务商报告上下文超限时，以更紧的预算（上次发送量的 60%）省略后重发本轮，至多 2 次；仍无法缩减时以 `context_overflow` 结束，Go 按可重试失败处理，并附 `retry_context_overflow` 反馈再试一次。`deerflow_agent_run` 日志记录 `prunedResults` 与 `overflowRetries`。
 
 ## 业务配置、字段类型与版本发布
@@ -146,6 +148,8 @@ Go 在发起规则配置效果预览、分析主题效果预览或对外结论�
 - **含规则的分析单元发布版本**：以效果预览为准（`internal/platform/preview_release.go`）。预览报告为每个在用结果集保存 `process_dataset` 的原始参数 `call` 与 `chainInputs`，`releaseFromPreview` 检查预览有结论、有链路，且影响链路的配置摘要 `chainDigest` 未变；发布时由 `freezePreviewChain` 冻结调用，运行时 `replayUnit` 重新读取授权数据并重放，不调用模型编制。没有规则也没有可计算指标的单元按纯单元发布。携带 `verifiedDigest` 时沿用人工编制的计算包与原有校验。
 - **分析主题发布版本**：校验各章节引用的分析单元版本（含规则的版本须已冻结计算包）、统一检索参数与跨参数约束，历史数据库记录中的旧输出字段静默兼容反序列化；对外开放哪些接口在发布 Release 时选择。
 - **对外接口**：结论（SSE）、数据与图形卡片（JSON）各有独立路径。数据的完整加工结果随执行记录存入 `rulehub_result_rows`，翻页只读该表，24 小时到期后一并删除（`internal/platform/topic_result_pages.go`）。
+- **发版检查**：`releaseCandidate` 依次核对链路状态、单元结论的核验结果（`chainBlockers`；缺少逐行血缘与篇幅超限只作提示）、链路内容、接口入参（`parameter_readiness.go`）与输出计划。`executionPackage.Plan` 只供旧版计算包使用，按预览发布的链路保存在 `Chain` 中，没有 `Plan` 属于正常情况。
+- **预览历史**：`rulehub_effect_preview_history` 以配置摘要、参数摘要与数据授权为键，`actor` 只记录最近的操作人；同一对象保留最近 20 份。读取时逐表核对当前操作人的授权，他人的记录没有逐表授权信息时不展示。
 - **版本、链路与 Release**：`internal/platform/operator_chains.go` 与 `topic_releases.go`。链路版本保存在分析单元的 `chains` 中；`tenantState.unitSnapshot` 在读取单元版本时附上应使用的链路（普通读取为适用的最新链路，Release 中为锁定的链路），`effectiveUnitVersion` 在最新单元没有链路时回到上一组匹配的版本，因此读取单元版本须经 `reference.snapshot`，不要直接使用 `Versions[n].RulePackage`。单元版本的 `chainDigest` 与链路的 `configDigest` 相同时链路仍适用。Release 是受管结论服务的版本，`lockedTopic` 保存已编制的主题配置，`releaseManifest` 锁定单元与链路；`releasesLocking` 阻止下线被锁定的版本。旧数据由 `migrateOperatorChains` 在启动时转换一次：封存的计算包转为链路版本，主题草稿改为跟随最新版本，原计算包保留给旧 Release 使用。
 - **并发与幂等**：所有保存携带 `draftRevision` 做乐观锁控制；所有发布携带 `expectedCurrentVersion` 与 `Idempotency-Key` 保证并发重试幂等；历史版本可恢复为新草稿后递增发布新版本，不影响已固定引用旧版本的下游主题或 API 订阅。
-- **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额与执行归档逻辑（主题结论不缓存，每次调用实时生成），重取 `executionId` 时实时复查当前凭据与表级数据授权。
+- **外部 API Key 与异步作业**：外部密钥仅存 SHA-256 摘要，订阅范围仅限 `conclusions`；同步和 `Prefer: respond-async` 异步结论查询共用参数校验、配额与执行归档逻辑（结论成品见 `release_products.go`：表 `rulehub_release_products`，任务以 `purpose=product` 区分，由单独的 worker 执行，不占调用方配额，也不计入调用记录），重取 `executionId` 时实时复查当前凭据与表级数据授权。

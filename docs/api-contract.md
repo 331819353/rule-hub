@@ -356,9 +356,9 @@ X-CSRF-Token: <session-token>
 | `GET /scenes/{code}/chains/{version}` | 一个链路版本的概要与 `flow` |
 | `GET /catalog/chain-runs` | 最近 200 条链路执行：`{items:[{id,scope,kind,sceneCode,sceneName,topicCode?,actor,actorName?,requestId,unitVersion?,chainVersion?,releaseVersion?,steps,sourceRows,outputRows,error?,durationMs,at}]}`。`kind` 为 `orchestrate`（单元编排）或 `service`（对外调用，每个单元一条，仅管理员）。只存统计与失败原因，不含业务数据、参数值与结论 |
 | `GET /scenes/{code}/chains` | `{items:[{version,unitVersion,steps?,changeNote,publishedAt,publishedBy}],chain,publishable?}`，`publishable` 说明最近一次编排能否单独发布 |
-| `POST /scenes/{code}/chains` | `{expectedChainVersion,changeNote?}`，首次为 0。把最近一次编排发布为单元最新版本的链路；预览不可用返回 `422 PREVIEW_REQUIRED`，步骤没有变化返回 `409 CHAIN_UNCHANGED` |
-| `GET /topics/{code}/releases` | `{items,currentVersion,canPublish,candidate}`。`items` 为各 Release 锁定的 `topicVersion`、`units:[{sectionCode,code,version,chainVersion?}]` `assets:[{kind,id,code?,name,version?,upstream?,composite?}]` 与 `outputTypes`；`assets` 为用到的数据集修订与算子版本，`kind` 为 `dataset` 或 `operator`，内置算子没有 `version`；`candidate` 为下次发布将锁定的版本、`problems?`、`changed` 与 `digest` |
-| `POST /topics/{code}/releases` | `{expectedCurrentVersion,digest,outputTypes,changeNote?}` 与 `Idempotency-Key`。链路待更新等问题返回 `422 RELEASE_BLOCKED`，待锁定内容已变化返回 `409 RELEASE_CHANGED` |
+| `POST /scenes/{code}/chains` | `{expectedChainVersion,changeNote?}`，首次为 0。把最近一次编排发布为单元最新版本的链路；预览不可用返回 `422 PREVIEW_REQUIRED`，步骤没有变化返回 `409 CHAIN_UNCHANGED`；现有链路未通过核验而这次编排已通过时，步骤相同也会产生新版本。未通过核验的链路可以发布，其 `unverified` 列出原因，但所在主题不能发布 Release |
+| `GET /topics/{code}/releases` | `{items,currentVersion,canPublish,candidate}`。`items` 为各 Release 锁定的 `topicVersion`、`units:[{sectionCode,code,version,chainVersion?}]` `assets:[{kind,id,code?,name,version?,upstream?,composite?}]` 与 `outputTypes`；`products:{ready,pending,failed,verifiedAt?}` 为该 Release 结论成品的数量；`assets` 为用到的数据集修订与算子版本，`kind` 为 `dataset` 或 `operator`，内置算子没有 `version`；`candidate` 为下次发布将锁定的版本、`problems?`、`changed` 与 `digest` |
+| `POST /topics/{code}/releases` | `{expectedCurrentVersion,digest,outputTypes,changeNote?}` 与 `Idempotency-Key`。链路待更新、单元结论未通过核验、接口入参在省略参数时为空、缺少输出计划等问题返回 `422 RELEASE_BLOCKED`，待锁定内容已变化返回 `409 RELEASE_CHANGED` |
 | `POST /topics/{code}/releases/{version}/activate` | `{expectedCurrentVersion}`，切换对外生效的 Release |
 | `POST /topics/{code}/releases/deactivate` | `{expectedCurrentVersion}`，停止对外服务，历史保留 |
 
@@ -700,7 +700,8 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 ```
 
 - **鉴权与错误**：流开始前票据缺失、无效、被密码重置/撤销作废或已过期返回 `401`（`UNAUTHENTICATED` / `INVALID_TICKET` / `TICKET_EXPIRED`，提示重新调用 `POST /api/v1/auth/token` 换票）；调用方停用、订阅撤销或表级权限不足返回 `403 FORBIDDEN`；参数缺失、类型或约束不符返回 `400 INVALID_PARAMETERS`；触达配额返回 `429`；已移除的 `/rules`、`/api/v1/rule-services/*`、`/api/v1/data-services/*` 均返回 `404`。
-- **结论实时生成**：主题结论不做缓存，每次调用都按当前版本、参数与数据权限实时查询并生成；旧配置中的 `dailyCacheEnabled` 字段会被忽略。
+- **结论成品**：发行版的结论按「Release + 参数 + 数据授权」保存为成品。发布 Release 后由后台按默认参数和近 7 天用过的参数生成；一小时内核对过数据的成品直接返回，不读取数据源，也不调用模型，响应头 `X-RuleHub-Data-Verified-At` 给出最近一次核对数据的时间（UTC）。超过一小时时先重放算子链路，加工结果没有变化就沿用成品，有变化才重新撰写；近 24 小时用过的成品由后台提前核对。数据源暂时不可用时，使用 24 小时内核对过的成品，并在末尾附「数据时间」一节。需要立即按最新数据核对时在请求体传 `"refresh": true`，只适用于 `/conclusions`。每次调用都重新核对凭据、订阅与数据授权。旧配置中的 `dailyCacheEnabled` 字段会被忽略。
+- **缺少接口入参**：接口数据源拒绝请求、且绑定了参数的入参本次没有取值时，返回 `422 PARAMETERS_INCOMPLETE` 并写明应传入的参数，不再转述为 `409`。
 - **数字核对**：平台在交付前核对每个数字的出处，并核对它是否用在正确的对象上：数量与占比须对应同一总数，对象的占比按完整数据重新计算，表格行与单一对象的句子不得使用其他对象的数字，「各占」与「合计占」须相符。不符时退回智能体修正，多次仍有可证明的错误时改为展示各单元结论。只读取了部分数据的数据集不参与归属核对；没有写出数量或占比的文字描述（如「其余各 1 个」）不在核对范围内。同时按月度数据逐月核对「1—6 月逐月走高」「7—9 月连续回落」这类区间趋势，规则写明以元为单位时核对结论没有改用万元或亿元（预览与发行版一致）。「最高」「次低」「唯一」「三个区域超预算」「均高于」等比较用语由 `claim-check` 技能写成可计算的声明，平台按数据算出真假，不成立的交 `conclusion-revision` 技能只修改出错的文字，改后全部重新核对。复核有总时限，未完成时照常交付；原因推测、重要性判断等无法计算的说法不作核对。「先升后降再回升」这类整段走势按月份逐段核对，反向波动超过全程振幅的 10% 即视为不符。把变化归于促销、冲量、需求、竞争、库存等因素时，须有对应的数据字段、取值或规则文字，否则改写为数据支持的变化或待核查的可能因素。「完全由某对象造成」须没有其他对象同方向变化，「某几个月为高位区间」须区间外没有更高的月份。
 
 ### 数据接口与分页

@@ -558,6 +558,10 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	}
 	defer func() {
 		// 后台任务提交时已记过一次调用，这里只补记失败与改用备用结论的情况；因限流重新排队的不算失败。
+		// 平台生成成品的任务不是调用方发起的，不写入凭据的调用日志，失败原因见服务日志。
+		if rq.agentJob != nil && rq.agentJob.purpose == jobPurposeProduct {
+			return
+		}
 		if rq.agentJob == nil || resultErr == nil && rq.degraded.text() != nil || resultErr != nil && asProblem(resultErr).Status != http.StatusTooManyRequests {
 			s.logAPIKeyCall(rq, key.ID, topicCode, operation, start, result, resultErr)
 		}
@@ -573,11 +577,14 @@ func (s *Server) externalTopicKey(rq *request, keyID string, tokenVersion int) (
 	if !discovery && scope == "" {
 		return nil, denied()
 	}
-	releaseQuota, err := s.acquireAgentQuota(ctx, key.ID, rq.agentJob == nil)
-	if err != nil {
-		return nil, err
+	// 生成成品的任务不占用凭据的并发配额，它由单独的执行进程逐个处理。
+	if rq.agentJob == nil || rq.agentJob.purpose != jobPurposeProduct {
+		releaseQuota, err := s.acquireAgentQuota(ctx, key.ID, rq.agentJob == nil)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseQuota()
 	}
-	defer releaseQuota()
 	if discovery {
 		operation = "discovery"
 		return s.discoverKeyTopics(rq, key)

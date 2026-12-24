@@ -17,35 +17,31 @@ func versionConclusionKey(code string, number int) string {
 	return fmt.Sprintf("%s@%d", code, number)
 }
 
-// saveVersionConclusion 在发布事务内把当前操作人 at 时刻生成的预览结论复制为版本结论。
+// saveVersionConclusion 在发布事务内把据以发布的、at 时刻生成的预览结论复制为版本结论。
 // 加工数据、证据与执行步骤不用于展示，不复制；授权范围一并保存，读取时重新核对。
 func saveVersionConclusion(rq *request, code string, number int, at time.Time) error {
 	_, err := rq.tx.Exec(rq.r.Context(), `
 		INSERT INTO rulehub_effect_preview_history
-			(tenant_id, kind, object_code, actor, grant_scope, result, meta, generated_at)
-		SELECT tenant_id, $2, $3, actor, grant_scope,
+			(tenant_id, kind, object_code, actor, grant_scope, config_digest, params_digest, result, meta, generated_at)
+		SELECT tenant_id, $2, $3, actor, grant_scope, config_digest, params_digest,
 			jsonb_build_object('unitConclusion', (result->'unitConclusion') - 'processedDatasets' - 'evidence' - 'chainInputs'),
 			meta, generated_at
 		FROM rulehub_effect_preview_history
-		WHERE tenant_id=$1 AND kind='scenes' AND object_code=$4 AND actor=$5 AND generated_at=$6
-		ON CONFLICT (tenant_id, kind, object_code, actor)
-		DO UPDATE SET grant_scope=EXCLUDED.grant_scope, result=EXCLUDED.result, meta=EXCLUDED.meta, generated_at=EXCLUDED.generated_at`,
-		rq.tenant.ID, versionConclusionKind, versionConclusionKey(code, number), code, rq.account.user, at)
+		WHERE tenant_id=$1 AND kind='scenes' AND object_code=$4 AND generated_at=$5
+		ON CONFLICT (tenant_id, kind, object_code, config_digest, params_digest, grant_scope)
+		DO UPDATE SET actor=EXCLUDED.actor, result=EXCLUDED.result, meta=EXCLUDED.meta, generated_at=EXCLUDED.generated_at`,
+		rq.tenant.ID, versionConclusionKind, versionConclusionKey(code, number), code, at)
 	return err
 }
 
 // versionConclusion 返回一个已发布单元版本的结论样式。优先使用发布时保存的结论；早期版本没有保存时，
-// 取当前操作人最近一次预览，并以 matched 说明它是否就是该版本据以发布的那一次。
+// 取适用的最近一次预览，并以 matched 说明它是否就是该版本据以发布的那一次。
 func (s *Server) versionConclusion(rq *request, o *object, v *version) (any, int, error) {
 	if s.store.db == nil {
 		return body{"exists": false}, 200, nil
 	}
-	record, found, err := s.scanPreviewHistory(rq, s.store.db.QueryRow(rq.r.Context(), `
-		SELECT grant_scope, result, meta, generated_at
-		FROM rulehub_effect_preview_history
-		WHERE tenant_id=$1 AND kind=$2 AND object_code=$3
-		ORDER BY generated_at DESC LIMIT 1`,
-		rq.tenant.ID, versionConclusionKind, versionConclusionKey(o.Code, v.Version)))
+	ctx := rq.r.Context()
+	record, found, err := s.pickPreviewHistory(ctx, rq, versionConclusionKind, versionConclusionKey(o.Code, v.Version), "")
 	if err != nil {
 		return nil, 0, err
 	}
@@ -53,7 +49,7 @@ func (s *Server) versionConclusion(rq *request, o *object, v *version) (any, int
 	if found && len(record.Meta.TableScopes) > 0 {
 		return versionConclusionView(record, true), 200, nil
 	}
-	if record, found, err = s.loadEffectPreviewHistory(rq.r.Context(), rq, "scenes", o.Code); err != nil {
+	if record, found, err = s.loadEffectPreviewHistory(ctx, rq, "scenes", o.Code, v.Config); err != nil {
 		return nil, 0, err
 	}
 	if !found {

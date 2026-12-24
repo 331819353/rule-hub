@@ -74,6 +74,10 @@ func (s *Server) compileTopic(rq *request, o *object, raw json.RawMessage) (json
 		if json.Unmarshal(v.RulePackage, &p) != nil || p.Chain == nil && (v.RuleReview == nil || p.Verification == "") {
 			return nil, nil, badConfig("/config/sections", "「"+unit.Title+"」尚无计算包，请重新发布该分析单元")
 		}
+		// 发行版只重放链路，因此在锁定之前确认链路内容可用，不把问题留到对外调用时。
+		if p.Chain != nil && (p.Chain.Format != previewChainFormat || len(p.Chain.Calls) == 0 || len(p.Chain.Inputs) == 0) {
+			return nil, nil, blockedPlan("「" + unit.Title + "」的算子链路没有可执行的加工步骤，请重新编排并发布链路")
+		}
 		cfg, e := engine.DecodeConfig(v.Config)
 		if e != nil || p.Chain == nil && !s.validExecutionPlan(rq.tenant, cfg, v.Config, p, v.RuleReview.Rules) {
 			return nil, nil, blockedPlan("「" + unit.Title + "」版本或来源已变更，请重新编制")

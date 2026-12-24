@@ -30,12 +30,16 @@ type operatorChain struct {
 	ConfigDigest string          `json:"configDigest,omitempty"`
 	Package      json.RawMessage `json:"package"`
 	// Review 是旧版计算包执行时需要的规则口径清单。
-	Review     *ruleReview `json:"review,omitempty"`
-	ChangeNote string      `json:"changeNote,omitempty"`
-	By         string      `json:"publishedBy,omitempty"`
-	ByAccount  string      `json:"publishedByAccount,omitempty"`
-	ByName     string      `json:"publishedByName,omitempty"`
-	At         time.Time   `json:"publishedAt"`
+	Review *ruleReview `json:"review,omitempty"`
+	// Checked 表示发布链路时已记录核验结果，Unverified 是据以发布的单元结论没有通过的核验。
+	// 单元与链路照常可以发布，但有未通过项时主题不能发版。
+	Checked    bool      `json:"checked,omitempty"`
+	Unverified []string  `json:"unverified,omitempty"`
+	ChangeNote string    `json:"changeNote,omitempty"`
+	By         string    `json:"publishedBy,omitempty"`
+	ByAccount  string    `json:"publishedByAccount,omitempty"`
+	ByName     string    `json:"publishedByName,omitempty"`
+	At         time.Time `json:"publishedAt"`
 }
 
 // fits 判断链路是否适用于单元的某个版本。
@@ -166,6 +170,47 @@ func sameChainSteps(raw json.RawMessage, chain *previewChain) bool {
 		jsonFingerprint([]any{stored.Chain.Inputs, stored.Chain.Calls}) == jsonFingerprint([]any{chain.Inputs, chain.Calls})
 }
 
+// chainBlockers 返回一个链路妨碍发版的核验问题。早期链路没有记录核验结果，取发布时另存的单元结论判断；
+// 两处都没有记录的无从判断，不拦截。
+func (s *Server) chainBlockers(rq *request, code string, c *operatorChain) ([]string, error) {
+	if c.Checked {
+		return releaseBlockers(c.Unverified), nil
+	}
+	var p executionPackage
+	if rq.tx == nil || json.Unmarshal(c.Package, &p) != nil || p.Chain == nil {
+		return nil, nil
+	}
+	rows, err := rq.tx.Query(rq.r.Context(), `SELECT generated_at, COALESCE(result->'unitConclusion'->'unverified','[]'::jsonb)
+		FROM rulehub_effect_preview_history WHERE tenant_id=$1 AND kind=$2 AND object_code=$3`,
+		rq.tenant.ID, versionConclusionKind, versionConclusionKey(code, c.UnitVersion))
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	var at time.Time
+	var reasons []string
+	_, err = pgx.ForEachRow(rows, []any{&at, &reasons}, func() error {
+		if at.Truncate(time.Microsecond).Equal(p.Chain.At.Truncate(time.Microsecond)) {
+			out = releaseBlockers(reasons)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// chainSettled 判断最近一次编排不需要产生新的链路版本：步骤与现有链路相同，且没有带来更好的核验结果。
+// 现有链路未通过核验而这次通过时，即使步骤相同也要发布新版本，否则主题会一直不能发版。
+func (s *Server) chainSettled(rq *request, code string, existing *operatorChain, steps *previewChain, unverified []string) (bool, error) {
+	if existing == nil || !sameChainSteps(existing.Package, steps) {
+		return false, nil
+	}
+	if len(releaseBlockers(unverified)) > 0 {
+		return true, nil
+	}
+	blockers, err := s.chainBlockers(rq, code, existing)
+	return len(blockers) == 0, err
+}
+
 // addChain 为单元版本 v 新增一个链路版本。
 func (o *object) addChain(rq *request, v *version, raw json.RawMessage, review *ruleReview, note string) *operatorChain {
 	next := &operatorChain{Version: 1, UnitVersion: v.Version, Package: raw, Review: review, ChangeNote: note,
@@ -184,7 +229,7 @@ func (o *object) addChain(rq *request, v *version, raw json.RawMessage, review *
 }
 
 // publishPreviewChain 把当前操作人最近一次编排发布为单元版本 v 的链路。预览不可用时返回原因；
-// 步骤与适用的最新链路相同时不产生新版本。
+// 步骤与适用的最新链路相同时不产生新版本，见 chainSettled。
 func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note string) (*operatorChain, string, error) {
 	state, steps, err := s.previewReleaseState(rq, &object{Code: o.Code, Config: v.Config})
 	if err != nil {
@@ -193,8 +238,8 @@ func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note st
 	if !state.Ready {
 		return nil, state.Reason, nil
 	}
-	if existing := o.chainFor(v); existing != nil && sameChainSteps(existing.Package, steps) {
-		return nil, "", nil
+	if settled, err := s.chainSettled(rq, o.Code, o.chainFor(v), steps, state.Notes); err != nil || settled {
+		return nil, "", err
 	}
 	raw, err := json.Marshal(executionPackage{Chain: steps})
 	if err != nil {
@@ -203,7 +248,9 @@ func (s *Server) publishPreviewChain(rq *request, o *object, v *version, note st
 	if err := saveVersionConclusion(rq, o.Code, v.Version, *state.GeneratedAt); err != nil {
 		return nil, "", err
 	}
-	return o.addChain(rq, v, raw, nil, note), "", nil
+	chain := o.addChain(rq, v, raw, nil, note)
+	chain.Checked, chain.Unverified = true, state.Notes
+	return chain, "", nil
 }
 
 // chainAwaiting 返回正等待这次编排的单元版本：最新版本还没有适用的链路，且编排所依据的配置与它一致。
@@ -292,6 +339,9 @@ func (c *operatorChain) chainView() body {
 	if c.ByName != "" {
 		out["publishedByName"] = c.ByName
 	}
+	if len(c.Unverified) > 0 {
+		out["unverified"] = c.Unverified
+	}
 	var p executionPackage
 	if json.Unmarshal(c.Package, &p) == nil && p.Chain != nil {
 		out["steps"] = len(p.Chain.Calls)
@@ -337,7 +387,11 @@ func (s *Server) operatorChains(rq *request, o *object) (any, int, error) {
 				return nil, 0, err
 			}
 			if state.Ready {
-				if existing := o.chainFor(v); existing != nil && sameChainSteps(existing.Package, steps) {
+				settled, err := s.chainSettled(rq, o.Code, o.chainFor(v), steps, state.Notes)
+				if err != nil {
+					return nil, 0, err
+				}
+				if settled {
 					state.Ready, state.Reason = false, "最近一次编排与当前链路版本相同。"
 				}
 			}

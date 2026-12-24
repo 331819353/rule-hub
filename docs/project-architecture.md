@@ -84,7 +84,7 @@ flowchart TD
 | 双域 Skills（`skills/`） | 仓库内标准方法论规范：`skills/rule-configuration/SKILL.md` 规范单分析单元结论生成与溯源；`skills/analysis-topic/SKILL.md` 规范跨单元主题综合结论与限制声明 |
 | DeerFlow 智能体服务（`agent/`） | Python + FastAPI 运行时（底座为固定版本的 DeerFlow），暴露 `GET /healthz` 和 `POST /internal/v1/agent/run`（支持 `Accept: application/x-ndjson` 活动流；对外结论接口使用 `Accept: text/event-stream`，智能体直接输出对外 SSE 契约，由 Go 原样转发）。根据入参装载对应 Skill，通过内置 MCP Client 连接 Go MCP 端点动态发现并调用工具，直至 `submit_*` 提交成功（平台不再做业务校验） |
 | PostgreSQL 与 pgvector | 保存身份、会话、内容草稿与发布快照、结果表登记与数据授权、API Key 与调用统计、限流配额、异步作业、执行结果及分析单元语义向量索引 |
-| 共享 Redis 7.4 | DB 0 保存规则润色、规则配置预览及主题样本预览的当日缓存。本机键以 `rulehub:local:` 开头，按 `Asia/Shanghai` 次日 00:00 到期。正式主题结论每次按当前授权重新取数 |
+| 共享 Redis 7.4 | DB 0 保存规则润色、规则配置预览及主题样本预览的当日缓存。本机键以 `rulehub:local:` 开头，按 `Asia/Shanghai` 次日 00:00 到期。正式主题结论的成品保存在 PostgreSQL，按期重放链路核对数据，见接口文档「结论成品」 |
 | 业务数据源 | 共享 Oracle、MySQL 或 StarRocks。查询按数据集、字段和组织授权取数，Oracle 试点仅接受全字段可读且无附加行限制的指定表 |
 
 平台库和缓存是独立于项目的外部服务，连接参数由项目 `.env` 提供。Go 启动时在 `RULEHUB_DB_SCHEMA` 指定的 Schema 内自动创建表、索引并升级现有结构。业务数据源的连接与授权配置不受平台 Schema 影响。

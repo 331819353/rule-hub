@@ -239,6 +239,33 @@ func jsonInputAt(node any, parts []string) (any, bool) {
 	return node, true
 }
 
+// FixedInputBlank 判断固定查询参数在某个可控位置上没有取值：参数不存在，或值为空文本、null、空数组。
+func FixedInputBlank(fixed, path string) bool {
+	query, err := url.ParseQuery(fixed)
+	if err != nil {
+		return false
+	}
+	parts := queryInputParts(path)
+	values := query[parts[0]]
+	document, parsed := queryDocument(values)
+	if len(parts) == 1 && !parsed {
+		return !slices.ContainsFunc(values, func(v string) bool { return strings.TrimSpace(v) != "" })
+	}
+	value, found := jsonInputAt(document, parts[1:])
+	if !found {
+		return true
+	}
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []any:
+		return len(v) == 0
+	}
+	return false
+}
+
 // setJSONInput 先验证完整路径，再仅替换最后一段。未传值时沿用已保存的原始位置。
 func setJSONInput(node any, parts []string, value any, supplied bool) bool {
 	if _, ok := jsonInputAt(node, parts); !ok || !supplied || len(parts) == 0 {
