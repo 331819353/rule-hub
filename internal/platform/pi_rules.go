@@ -855,7 +855,7 @@ func qualifyPolishedRules(ctx context.Context, result *engine.RuleOptimization, 
 	if hasStatements {
 		statements = *result
 		statements.LogicCards = slices.Clone(result.LogicCards)
-		statements.ValidationNotes = nil
+		statements.Advice = nil
 		wg.Go(func() {
 			qualifyRuleStatements(ctx, &statements, fields, params, reader, activityForStep(activity, "reviewWording"))
 		})
@@ -867,8 +867,7 @@ func qualifyPolishedRules(ctx context.Context, result *engine.RuleOptimization, 
 			result.LogicCards[i].Statements = c.Statements
 		}
 		result.StatementQualification = statements.StatementQualification
-		available := max(0, 20-len(result.ValidationNotes))
-		result.ValidationNotes = append(result.ValidationNotes, statements.ValidationNotes[:min(len(statements.ValidationNotes), available)]...)
+		result.AddAdvice(statements.Advice...)
 	}
 	slog.InfoContext(ctx, "rule qualification finished", "statements", hasStatements, "duration_ms", time.Since(started).Milliseconds())
 }

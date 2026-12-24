@@ -1,45 +1,21 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Workflow } from 'lucide-react'
+import { ArrowDownWideNarrow, Box, ClipboardList, Database, Link2, ListFilter, Sigma, SquareFunction, Table2, Target, Waypoints, Workflow, type LucideIcon } from 'lucide-react'
 import { textValue } from './api'
-import { Button, DialogHeading, numericColumn, Segmented, TableScroll } from './ui'
+import { Badge, Button, DialogHeading, numericColumn, Segmented, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
-/** 流程图使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
+/** 链路说明使用的步骤。已发布的链路没有行数；旧版算子链直接给出标题与说明。 */
 type FlowStep = Omit<ProcessedStep, 'inputRows' | 'outputRows'> & { inputRows?: number; outputRows?: number; title?: string; summary?: string
   /** 组合算子展开后的步骤，由服务端给出。 */
   steps?: FlowStep[] }
-/** 流程图使用的一组步骤及其结果，编排结果与已发布的链路共用。 */
+/** 链路说明使用的一组步骤及其结果，编排结果与已发布的链路共用。 */
 type FlowDataset = Pick<ProcessedDataset, 'id' | 'name' | 'input' | 'source' | 'sourceName' | 'supersededBy' | 'joinedNames' | 'columns'> &
   { rowCount?: number; output?: string; steps: FlowStep[] }
 /** 一个链路版本的流程，由服务端从已发布的步骤还原。 */
-export type ChainFlow = { datasets: FlowDataset[]; names: Record<string, string>; rules?: { ruleRef: string; title: string }[]; note?: string }
+export type ChainFlow = { datasets: FlowDataset[]; names: Record<string, string>; rules?: ChainRule[]; note?: string }
 
-/** 流程图中的一个节点：数据源、一步加工或输出数据集。 */
-type ChainNode = {
-  id: string
-  kind: 'source' | 'step' | 'output'
-  title: string
-  detail?: string
-  /** 行数变化，例如「18 → 15 行」。 */
-  rows?: string
-  /** 这一步实现的规则编号，例如 L1；辅助步骤没有编号。 */
-  refs: string[]
-  /** 智能体对这一步的说明，悬停查看。 */
-  note?: string
-  lane: number
-  row: number
-}
-type ChainEdge = { from: string; to: string }
-type ChainGraph = { nodes: ChainNode[]; edges: ChainEdge[] }
-/** 一组数据集的加工链路；被关联的数据集并入使用它的那一组。rules 是这组链路实现的规则。 */
-type DatasetChain = { id: string; name: string; graph: ChainGraph; rules: { ref: string; title: string }[]; composites: FlowStep[] }
-
-// 节点与间距的固定尺寸（像素）。连线按这些尺寸计算，样式表中的节点尺寸由行内样式写入，保持一致。
-const nodeWidth = 232
-const nodeHeight = 92
-const laneGap = 32
-const rowGap = 40
-const cornerRadius = 8
+/** 步骤的设计依据：规则（L、S）或设计思路中的指标（M），以及它服务的指标名称。 */
+export type ChainRule = { ruleRef: string; title: string; kind?: string; instruction?: string; metrics?: string[] }
 
 const compareLabels: Record<string, string> = {
   eq: '等于', ne: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于', in: '属于', not_in: '不属于',
@@ -77,54 +53,121 @@ function plainExpression(expression: string, label: (field: string) => string): 
   return expression.replace(/\{([^{}]+)\}/g, (_, field: string) => label(field))
 }
 
-/**
- * 把一步加工写成一个或两个节点的标题与说明。分组汇总拆成「按…分组」和「…加总」两个节点，
- * 让业务用户看到先分组、再汇总的顺序；其余步骤各为一个节点。
- */
-function describeNodes(step: FlowStep, label: (field: string) => string, datasetName: (id: string) => string): { title: string; detail?: string }[] {
-  if (step.title) return [{ title: step.title, detail: step.summary || undefined }]
+/** 一步加工的业务说明：做了什么（title、detail）、为什么要做（purpose），以及新得到的字段。 */
+type StepStory = { stage: Stage; title: string; detail?: string; purpose: string; adds: string[] }
+/** 步骤的类别，决定图标与颜色。 */
+type Stage = 'filter' | 'aggregate' | 'calculate' | 'join' | 'arrange' | 'custom'
+
+const stageInfo: Record<Stage, { label: string; icon: LucideIcon }> = {
+  filter: { label: '筛选', icon: ListFilter }, aggregate: { label: '汇总', icon: Sigma }, calculate: { label: '计算', icon: SquareFunction },
+  join: { label: '关联', icon: Link2 }, arrange: { label: '整理', icon: ArrowDownWideNarrow }, custom: { label: '自订', icon: Box },
+}
+
+/** 窗口计算的业务说法；没有列出的函数直接显示名称。 */
+const windowLabels: Record<string, (field: string, scope: string) => string> = {
+  share: (field, scope) => `${field}占${scope}合计的比例`,
+  row_number: (_, scope) => `在${scope}中的序号`, rank: (_, scope) => `在${scope}中的名次，并列时名次相同`, dense_rank: (_, scope) => `在${scope}中的名次，并列后名次连续`,
+  cumsum: (field, scope) => `${field}在${scope}中的累计值`, lag: field => `往前一行的${field}`, lead: field => `往后一行的${field}`,
+  partition_sum: (field, scope) => `${scope}的${field}合计`, partition_avg: (field, scope) => `${scope}的${field}平均值`,
+  partition_min: (field, scope) => `${scope}的${field}最小值`, partition_max: (field, scope) => `${scope}的${field}最大值`,
+  partition_count: (_, scope) => `${scope}的行数`, run_id: () => '连续满足条件的段号', run_length: () => '连续满足条件的行数',
+}
+
+type Label = (field: string) => string
+
+/** 汇总指标的名称与算法，例如「销售额合计」「amount 加总」。 */
+function metricStory(item: Record<string, unknown>, label: Label): { name: string; how: string } {
+  const op = textValue(item.op)
+  const field = item.field ? label(textValue(item.field)) : ''
+  const how = op === 'ratio_of_sums' ? `${field}合计 ÷ ${label(textValue(item.denominator))}合计` : field ? `${field} ${metricLabels[op] ?? op}` : '记录数'
+  return { name: textValue(item.alias) || how, how }
+}
+
+/** 窗口计算各列的名称与算法。 */
+function windowStories(detail: Record<string, unknown>, label: Label): { name: string; how: string }[] {
+  const groups = texts(detail.partitionBy).map(label)
+  const scope = groups.length ? `同一${groups.join('、')}` : '全部'
+  return records(detail.windows).map(item => {
+    const fn = textValue(item.fn)
+    return { name: textValue(item.alias), how: windowLabels[fn]?.(label(textValue(item.field)), scope) ?? fn }
+  })
+}
+
+/** 取整公式「round(字段, 位数)」；其余公式返回 undefined。 */
+function rounding(expression: unknown): { field: string; digits: string } | undefined {
+  const match = /^\s*round\(\s*\{([^{}]+)\}\s*,\s*(\d+)\s*\)\s*$/.exec(textValue(expression))
+  return match ? { field: match[1], digits: match[2] } : undefined
+}
+
+/** 同比、环比生成的字段后缀，与服务端 compare_period 一致。 */
+const compareSuffixes = (mode: unknown) => mode === 'yoy' ? ['_同期', '_同比'] : ['_上期', '_环比']
+
+/** 关联带入的字段：执行记录是「原名 → 新名」的对照，已发布的链路是字段清单。 */
+function joinedFields(value: unknown): string[] {
+  return Array.isArray(value) ? texts(value) : Object.values((value ?? {}) as Record<string, unknown>).map(textValue)
+}
+
+/** 把一步加工写成业务说明。文字只来自这一步记录的内容，不推测规则原意。 */
+function describeStep(step: FlowStep, label: Label, datasetName: (id: string) => string): StepStory {
   const d = step.detail ?? {}
-  const sorted = (value: unknown) => records(value).map(item => label(textValue(item.field)) + (item.direction === 'desc' ? ' 从大到小' : ' 从小到大')).join('，')
+  const list = (value: unknown) => texts(value).map(label).join('、')
+  const sorted = records(d.orderBy).map(item => label(textValue(item.field)) + (item.direction === 'desc' ? ' 从大到小' : ' 从小到大')).join('，')
+  // 旧版算子链由服务端直接给出名称与参数。
+  if (step.title && step.op !== 'custom' && step.op !== 'join') {
+    const stage: Stage = /filter|having|where/i.test(step.op) ? 'filter' : /sum|avg|count|group|min|max|median/i.test(step.op) ? 'aggregate'
+      : /sort|limit|rank|select|scale|round/i.test(step.op) ? 'arrange' : 'calculate'
+    return { stage, title: step.title, detail: step.summary || undefined, purpose: stageInfo[stage].label + '后的结果交给下一步使用。', adds: [] }
+  }
   switch (step.op) {
     case 'filter': {
       const conditions = records(d.conditions).map(item => conditionText(item, label))
-      return [{ title: '筛选数据', detail: conditions.join(d.match === 'any' ? ' 或 ' : ' 且 ') }]
+      const dropped = Number(d.droppedRows)
+      return { stage: 'filter', title: '筛选数据', detail: conditions.join(d.match === 'any' ? ' 或 ' : ' 且 '), adds: [],
+        purpose: `只保留符合条件的记录${dropped > 0 ? `，剔除 ${dropped} 行` : ''}，后面的计算不受其他数据影响。` }
     }
     case 'derive': {
       const field = label(textValue(d.field))
-      return typeof d.expr === 'string' ? [{ title: '计算' + field, detail: plainExpression(d.expr, label) }]
-        : [{ title: '划分' + field, detail: [...new Set([...records(d.cases).map(item => textValue(item.value)), textValue(d.default)])].filter(Boolean).join('、') }]
+      const round = rounding(d.expr)
+      if (round) return { stage: 'arrange', title: `${field}保留 ${round.digits} 位小数`, purpose: '统一数值精度，便于阅读与核对。', adds: round.field === textValue(d.field) ? [] : [field] }
+      if (typeof d.expr === 'string') return { stage: 'calculate', title: '计算' + field, detail: `${field} = ${plainExpression(d.expr, label)}`, purpose: `按公式逐行算出${field}。`, adds: [field] }
+      const values = [...new Set([...records(d.cases).map(item => textValue(item.value)), textValue(d.default)])].filter(Boolean).join('、')
+      return { stage: 'calculate', title: '划分' + field, detail: values && `分为 ${values}`, purpose: `按条件给每行标上${field}，供后面分组或标记使用。`, adds: [field] }
     }
     case 'aggregate': {
-      const groups = texts(d.groupBy).map(label)
-      const metrics = records(d.metrics).map(item => {
-        const op = textValue(item.op)
-        const field = item.field ? label(textValue(item.field)) : '记录'
-        return op === 'ratio_of_sums' ? textValue(item.alias) : field + (metricLabels[op] ?? op)
-      })
-      const summary = { title: metrics.length === 1 ? metrics[0] : `汇总 ${metrics.length} 项指标`, detail: metrics.length === 1 ? undefined : metrics.join('、') }
-      return groups.length ? [{ title: `按${groups.join('与')}分组` }, summary] : [summary]
+      const groups = list(d.groupBy)
+      const metrics = records(d.metrics).map(item => metricStory(item, label))
+      return { stage: 'aggregate', title: groups ? `按 ${groups} 汇总` : '汇总全部数据', detail: metrics.map(item => item.name === item.how ? item.name : `${item.name} = ${item.how}`).join('；'),
+        purpose: groups ? `把明细合并成每个 ${groups} 一行，得到各组的指标。` : '把全部明细合并成一行总计。', adds: metrics.map(item => item.name) }
     }
-    case 'join':
-      return [{
-        title: '关联' + datasetName(textValue(d.with)),
-        detail: '按 ' + records(d.on).map(key => {
-          const [left, right] = [label(textValue(key.left)), label(textValue(key.right))]
-          return left === right ? left : `${left} = ${right}`
-        }).join('、') + ' 匹配',
-      }]
-    case 'sort': return [{ title: '排序', detail: sorted(d.orderBy) }]
-    case 'select': return [{ title: '选取字段', detail: texts(d.fields).map(label).join('、') }]
-    case 'limit': return [{ title: `取前 ${textValue(d.count)} 行`, detail: d.tied ? `另有 ${textValue(d.tied)} 行与最后一名并列` : undefined }]
-    case 'window': return [{
-      title: '计算' + records(d.windows).map(item => textValue(item.alias)).join('、'),
-      detail: [texts(d.partitionBy).length && `按${texts(d.partitionBy).map(label).join('与')}分别计算`, sorted(d.orderBy)].filter(Boolean).join('，') || undefined,
-    }]
-    case 'compare_period': return [{ title: d.mode === 'yoy' ? '计算同比' : '计算环比', detail: texts(d.fields).map(label).join('、') }]
-    case 'pivot': return [{ title: `按${label(textValue(d.pivot))}展开为列`, detail: `按${texts(d.groupBy).map(label).join('与')}分组` }]
-    case 'custom': return [{ title: textValue(d.name) || textValue(d.operator), detail: Object.entries((d.args ?? {}) as Record<string, unknown>).map(([key, value]) => key + ' ' + textValue(value)).join('、') || undefined }]
-    case 'sql': return [{ title: '自定义查询' }]
-    default: return [{ title: step.op }]
+    case 'join': {
+      const other = datasetName(textValue(d.with))
+      const adds = joinedFields(d.fields).map(label)
+      const keys = records(d.on).map(key => {
+        const [left, right] = [label(textValue(key.left)), label(textValue(key.right ?? key.left))]
+        return left === right ? left : `${left} = ${right}`
+      }).join('、')
+      const unmatched = Number(d.unmatchedRows)
+      return { stage: 'join', title: `关联「${other}」`, detail: [keys && `按 ${keys} 匹配`, unmatched > 0 && `${unmatched} 行没有匹配到`].filter(Boolean).join('，') || step.summary || undefined,
+        purpose: `把「${other}」的数据合到同一行，才能一起计算或对照。`, adds }
+    }
+    case 'sort': return { stage: 'arrange', title: '排序', detail: sorted, purpose: '决定结果的先后顺序，不改变数值。', adds: [] }
+    case 'select': return { stage: 'arrange', title: '选取字段', detail: list(d.fields), purpose: '只留下需要交付的字段，不改变数值。', adds: [] }
+    case 'limit': return { stage: 'arrange', title: `取前 ${textValue(d.count)} 行`, detail: d.tied ? `另有 ${textValue(d.tied)} 行与最后一名并列，未保留` : undefined, purpose: '只保留排在前面的记录。', adds: [] }
+    case 'window': {
+      const items = windowStories(d, label)
+      return { stage: 'calculate', title: '计算' + items.map(item => item.name).join('、'), detail: [...items.map(item => `${item.name} = ${item.how}`), sorted && `顺序：${sorted}`].filter(Boolean).join('；'),
+        purpose: '在保留每一行的前提下，补充与其他行比较才能得到的数值。', adds: items.map(item => item.name) }
+    }
+    case 'compare_period': {
+      const name = d.mode === 'yoy' ? '同比' : '环比'
+      return { stage: 'calculate', title: `计算${name}`, detail: `${list(d.fields)}，按 ${label(textValue(d.period))} 与${d.mode === 'yoy' ? '上年同期' : '上一期'}比较`,
+        purpose: `得到基期数值与变化率，说明是增长还是下降。`, adds: texts(d.fields).flatMap(field => compareSuffixes(d.mode).map(suffix => label(field) + suffix)) }
+    }
+    case 'pivot': return { stage: 'aggregate', title: `按 ${label(textValue(d.pivot ?? d.field))} 展开为列`, detail: `按 ${list(d.groupBy)} 分组`, purpose: '把不同取值并排成列，便于横向对比。', adds: [] }
+    case 'custom': return { stage: 'custom', title: step.title || textValue(d.name) || textValue(d.operator), adds: [],
+      detail: step.summary || Object.entries((d.args ?? {}) as Record<string, unknown>).map(([key, value]) => key + ' ' + textValue(value)).join('、') || undefined, purpose: '使用已发布的自订算子处理数据。' }
+    case 'sql': return { stage: 'custom', title: '自定义查询', purpose: '用查询语句直接取得结果，无法逐行追溯来源。', adds: [] }
+    default: return { stage: 'custom', title: step.title || step.op, detail: step.summary || undefined, purpose: '处理后的结果交给下一步使用。', adds: [] }
   }
 }
 
@@ -141,16 +184,6 @@ function innerSteps(step: FlowStep): FlowStep[] {
   }))
 }
 
-/** 组合算子的展开内容，列在流程图下方；图中仍是一个节点。 */
-function CompositeDetails({ steps }: { steps: FlowStep[] }) {
-  return <>{steps.map((step, index) => {
-    const inner = innerSteps(step)
-    return <details className="chain-composite" key={index}><summary>组合算子「{describeNodes(step, field => field, id => id)[0].title}」的 {inner.length} 个步骤</summary>
-      <ol>{inner.map(item => <li key={item.index}>{describeNodes(item, field => field, id => id).map(part => part.title + (part.detail ? '：' + part.detail : '')).join('，')}
-        {item.outputRows !== undefined && <small>{item.inputRows} → {item.outputRows} 行</small>}</li>)}</ol></details>
-  })}</>
-}
-
 /** 被其他加工结果直接使用（作为输入或关联对象）的结果集编号：它们是中间步骤，不是最终输出。 */
 function consumedIds(items: FlowDataset[]): Set<string> {
   // 与服务端 final_datasets.go 一致：规则（L、S）要求的结果又被取去算辅助数字时，仍是最终输出。
@@ -163,92 +196,78 @@ function consumedIds(items: FlowDataset[]): Set<string> {
     .filter(id => id !== item.id && ((rules.has(item.id) && !(ranked.has(id) && computes(item))) || !outputs.has(id)))))
 }
 
-/**
- * 画出指定加工结果的完整来路：从原始数据开始，经过它引用的其他加工结果，直到输出。
- * 每条数据占一列，自上而下为加工顺序；关联的数据在自己的列中加工后汇入。
- */
-function buildGraph(targets: FlowDataset[], all: Map<string, FlowDataset>, datasetName: (id: string) => string): ChainGraph {
-  const nodes = new Map<string, ChainNode>()
-  const edges: ChainEdge[] = []
-  const tails = new Map<string, ChainNode>()
-  // 记录每列目前接在末尾的节点：只有接在末尾时才能沿用该列，否则另起一列，避免节点重叠。
-  const laneTails: string[] = []
-  // 每列从哪一列分出；独立的数据源没有来源列。画完后据此重排列的左右顺序。
-  const laneOrigins: (number | undefined)[] = []
-  const add = (node: Omit<ChainNode, 'lane' | 'row'>, parents: ChainNode[]) => {
-    const lane = parents.length && laneTails[parents[0].lane] === parents[0].id ? parents[0].lane : laneTails.length
-    const placed = { ...node, lane, row: parents.length ? Math.max(...parents.map(parent => parent.row)) + 1 : 0 }
-    if (lane === laneTails.length) laneOrigins[lane] = parents[0]?.lane
-    nodes.set(placed.id, placed)
-    laneTails[lane] = placed.id
-    for (const from of new Set(parents.map(parent => parent.id))) edges.push({ from, to: placed.id })
-    return placed
-  }
-  const building = new Set<string>()
-  /** 返回一个数据集（原始或加工结果）的末端节点，尚未画出时先画出它的来路。 */
-  const tail = (id: string, rows?: number): ChainNode => {
-    const known = tails.get(id)
-    if (known) return known
-    const dataset = all.get(id)
-    let current: ChainNode
-    if (!dataset || building.has(id)) {
-      current = add({ id: 'source:' + id, kind: 'source', title: datasetName(id), detail: '原始数据', rows: rows === undefined ? undefined : rows + ' 行', refs: [] }, [])
-    } else {
-      building.add(id)
-      const fields = new Map(dataset.columns.map(column => [column.field, column.label || column.field]))
-      const label = (field: string) => fields.get(field) ?? field
-      current = tail(dataset.input, dataset.steps[0]?.inputRows)
-      for (const step of dataset.steps) {
-        const joined = step.op === 'join' ? textValue(step.detail?.with) : ''
-        const parts = describeNodes(step, label, datasetName)
-        // 先画出被关联的数据，再回到主数据这一列画关联节点。
-        const parents = joined ? [current, tail(joined)] : [current]
-        parts.forEach((part, index) => {
-          current = add({
-            id: `${id}:${step.index}:${index}`, kind: 'step', ...part, refs: stepRefs(step), note: step.note,
-            rows: index < parts.length - 1 || step.outputRows === undefined ? undefined : step.inputRows === step.outputRows ? step.outputRows + ' 行' : `${step.inputRows} → ${step.outputRows} 行`,
-          }, index ? [current] : parents)
-        })
-      }
-      building.delete(id)
-    }
-    tails.set(id, current)
-    return current
-  }
-  // 被其他目标直接使用的加工结果只是中间步骤，随使用它的链路一起画出，不单独作为输出。
-  const consumed = consumedIds(targets)
-  const finals = targets.filter(item => !consumed.has(item.id))
-  // 先画完全部加工步骤再接输出节点，避免输出占住后续加工要沿用的列。
-  const ends = (finals.length ? finals : targets).map(dataset => [dataset, tail(dataset.id)] as const)
-  for (const [dataset, end] of ends) {
-    add({ id: 'output:' + dataset.id, kind: 'output', title: dataset.name || '输出数据集', detail: dataset.output || '输出数据集', rows: dataset.rowCount === undefined ? undefined : dataset.rowCount + ' 行', refs: [] }, [end])
-  }
-  // 同一数据分出的支线排在主列左侧，关联进来的数据在右侧：两类横线各走一边，不会互相穿过而被误读为相连。
-  const order: number[] = []
-  const place = (lane: number) => {
-    laneOrigins.forEach((origin, fork) => { if (origin === lane) place(fork) })
-    order.push(lane)
-  }
-  laneOrigins.forEach((origin, lane) => { if (origin === undefined) place(lane) })
-  return { nodes: [...nodes.values()].map(node => ({ ...node, lane: order.indexOf(node.lane) })), edges }
-}
+/** 一个结果直接用到的数据：输入与各步关联的对象。 */
+const inputsOf = (item: FlowDataset) => [item.input, ...item.steps.flatMap(step => step.op === 'join' ? [textValue(step.detail?.with)] : [])]
 
-/** 一个结果的全部来路上的步骤，包括它引用的其他加工结果。 */
-function lineage(item: FlowDataset, all: Map<string, FlowDataset>, visited = new Set<string>()): FlowStep[] {
+/** 一个结果的全部来路，按加工先后排列：先是它引用的加工结果，最后是它自己。visited 避免重复与循环。 */
+function lineage(item: FlowDataset, all: Map<string, FlowDataset>, visited = new Set<string>()): FlowDataset[] {
   if (visited.has(item.id)) return []
   visited.add(item.id)
-  return [item.input, ...item.steps.map(step => step.op === 'join' ? textValue(step.detail?.with) : '')].flatMap(id => {
-    const upstream = all.get(id)
-    return upstream ? lineage(upstream, all, visited) : []
-  }).concat(item.steps)
+  return [...inputsOf(item).flatMap(id => { const upstream = all.get(id); return upstream ? lineage(upstream, all, visited) : [] }), item]
+}
+
+/** 输出字段的来历。dimension 是分组依据，metric 是算出来的指标，field 是原始字段。 */
+type FieldStory = { role: 'dimension' | 'metric' | 'field'; how: string[] }
+const roleLabels: Record<FieldStory['role'], string> = { dimension: '分组依据', metric: '指标', field: '原始字段' }
+
+/** 沿加工步骤推出每个字段是怎样得到的；没有出现在步骤中的字段是原始字段，不在返回结果中。 */
+function fieldStories(item: FlowDataset, all: Map<string, FlowDataset>, label: Label, name: (id: string) => string, visited = new Set<string>()): Map<string, FieldStory> {
+  if (visited.has(item.id)) return new Map()
+  const path = new Set(visited).add(item.id)
+  const upstream = all.get(item.input)
+  let fields = upstream ? fieldStories(upstream, all, label, name, path) : new Map<string, FieldStory>()
+  const metric = (field: string, how: string) => fields.set(field, { role: 'metric', how: [how] })
+  for (const step of item.steps) {
+    const d = step.detail ?? {}
+    if (step.op === 'aggregate' || step.op === 'pivot') {
+      const next = new Map<string, FieldStory>(texts(d.groupBy).map(field => [field, { role: 'dimension', how: ['每个取值一行'] }]))
+      for (const value of records(d.metrics)) {
+        const { name: alias, how } = metricStory(value, label)
+        // 对已算出的指标再次汇总时，保留它原来的算法。
+        next.set(alias, { role: 'metric', how: [...fields.get(textValue(value.field))?.how ?? [], how] })
+      }
+      fields = next
+    } else if (step.op === 'derive') {
+      const field = textValue(d.field)
+      const round = rounding(d.expr)
+      const known = fields.get(round?.field ?? field)
+      if (round) fields.set(field, { role: known?.role ?? 'metric', how: [...known?.how ?? [], `保留 ${round.digits} 位小数`] })
+      else if (typeof d.expr === 'string') metric(field, plainExpression(d.expr, label))
+      else fields.set(field, { role: 'dimension', how: ['按条件划分'] })
+    } else if (step.op === 'window') for (const value of windowStories(d, label)) metric(value.name, value.how)
+    else if (step.op === 'compare_period') for (const field of texts(d.fields)) {
+      const [base, change] = compareSuffixes(d.mode)
+      metric(field + base, `${d.mode === 'yoy' ? '上年同期' : '上一期'}的${label(field)}`)
+      metric(field + change, `${label(field)}相对基期的变化率`)
+    } else if (step.op === 'join') {
+      const other = all.get(textValue(d.with))
+      const theirs = other ? fieldStories(other, all, label, name, path) : undefined
+      for (const field of joinedFields(d.fields)) {
+        const known = theirs?.get(field)
+        fields.set(field, { role: known?.role ?? 'field', how: [...known?.how ?? [], `取自「${name(textValue(d.with))}」`] })
+      }
+    } else if (step.op === 'select') {
+      const kept = texts(d.fields)
+      fields = new Map(kept.map(field => [field, fields.get(field) ?? { role: 'field', how: ['沿用原始数据'] }]))
+    }
+  }
+  return fields
+}
+
+/** 一条链路：一个最终输出，以及得到它的全部步骤、依据与字段来历。 */
+type Chain = {
+  id: string; name: string; target: FlowDataset; segments: FlowDataset[]; sources: string[]
+  outputs: { name: string; type?: string; story: FieldStory }[]
+  /** 结果保留了原始明细，除列出的字段外还包含原始数据的其他字段。 */
+  keepsDetail: boolean
+  metrics: string[]; demands: string[]; rules: ChainRule[]; purpose: string
 }
 
 /**
- * 按数据集整理加工链路：最终输出按其主数据集归组，同一数据集的全部加工画在一张图里，每条链路只出现一次。
- * 只为关联而加工的数据集没有自己的输出，随使用它的链路一起画出，并列在组名中。
- * 已被替换的加工结果不参与结论，不展示。未进入链路的规则另附原因。
+ * 整理出全部链路：每个最终输出一条，已被替换的加工结果不参与结论，不展示。未进入任何链路的规则另附原因。
+ * rules 是编排时的规则与指标；编排后重新润色过（编号相同而标题不同）时编号可能已对不上，只采用编排记录中的标题。
  */
-function datasetChains(items: FlowDataset[], verification: Pick<ProcessingVerification, 'rules'> | undefined, names: Map<string, string>) {
+function buildChains(items: FlowDataset[], verification: Pick<ProcessingVerification, 'rules'> | undefined, rules: ChainRule[], names: Map<string, string>) {
   const all = new Map(items.map(item => [item.id, item]))
   const named = new Map(names)
   for (const item of items) {
@@ -256,102 +275,140 @@ function datasetChains(items: FlowDataset[], verification: Pick<ProcessingVerifi
     for (const [id, name] of Object.entries(item.joinedNames ?? {})) if (name) named.set(id, name)
     named.set(item.id, item.name || item.id)
   }
+  const name = (id: string) => named.get(id) ?? id
+  const recorded = verification?.rules ?? []
+  const current = recorded.every(rule => rules.find(item => item.ruleRef === rule.ruleRef)?.title === rule.title)
+  const known = new Map<string, ChainRule>([...recorded.map(rule => [rule.ruleRef, { ruleRef: rule.ruleRef, title: rule.title }] as const),
+    ...(current ? rules : []).map(rule => [rule.ruleRef, rule] as const)])
   const used = items.filter(item => !item.supersededBy)
   const consumed = consumedIds(used)
   const finals = used.filter(item => !consumed.has(item.id))
-  const rules = verification?.rules ?? []
-  const titles = new Map(rules.map(rule => [rule.ruleRef, rule.title]))
-  const groups = new Map<string, FlowDataset[]>()
-  for (const item of finals.length ? finals : used) groups.set(item.source, [...groups.get(item.source) ?? [], item])
-  const chains = [...groups].map(([id, targets]): DatasetChain => {
-    const graph = buildGraph(targets, all, key => named.get(key) ?? key)
-    const own = named.get(id) ?? id
-    const sources = graph.nodes.filter(node => node.kind === 'source').map(node => node.title)
+  const chains = (finals.length ? finals : used).map((target): Chain => {
+    const segments = lineage(target, all)
+    const labels = new Map(segments.flatMap(item => item.columns.map(column => [column.field, column.label || column.field])))
+    const label = (field: string) => labels.get(field) ?? field
+    const stories = fieldStories(target, all, label, name)
+    const steps = segments.flatMap(item => item.steps)
+    // 编排结果带有实际输出的字段；已发布的链路只有步骤，按步骤推出。
+    const outputs = target.rowCount !== undefined && target.columns.length
+      ? target.columns.map(column => ({ name: column.label || column.field, type: column.type, story: stories.get(column.field) ?? { role: 'field' as const, how: ['沿用原始数据'] } }))
+      : [...stories].map(([field, story]) => ({ name: label(field), type: undefined, story }))
+    const metrics = outputs.filter(item => item.story.role === 'metric').map(item => item.name)
+    const refs = [...new Set(steps.flatMap(stepRefs))]
+    const basis = refs.map(ref => known.get(ref) ?? { ruleRef: ref, title: '' })
+    const sources = [...new Set(segments.flatMap(inputsOf).filter(id => !all.has(id)).map(name))]
+    const grouping = steps.filter(step => step.op === 'aggregate' || step.op === 'pivot').at(-1)
+    const groups = texts(grouping?.detail?.groupBy).map(label).join('、')
+    const grain = !grouping ? '逐条列出明细' : groups ? `每个 ${groups} 一行` : '一行总计'
+    const actions = [...new Set(steps.map(step => stageInfo[describeStep(step, label, name).stage].label))].join('、')
     return {
-      id, graph, composites: targets.flatMap(target => lineage(target, all)).filter((step, index, list) => innerSteps(step).length > 0 && list.indexOf(step) === index), name: [...new Set([own, ...sources])].join('、'),
-      rules: [...new Set(graph.nodes.flatMap(node => node.refs))].map(ref => ({ ref, title: titles.get(ref) ?? '' })),
+      id: target.id, name: target.name || '输出数据集', target, segments, sources, outputs, metrics, rules: basis,
+      keepsDetail: target.rowCount === undefined && !steps.some(step => ['aggregate', 'pivot', 'select'].includes(step.op) || step.title),
+      demands: [...new Set(basis.flatMap(rule => rule.metrics ?? []))],
+      purpose: `读取${sources.map(item => `「${item}」`).join('、')}，经过${actions || '读取'}，得到「${target.name || '输出数据集'}」：${grain}${metrics.length ? `，提供 ${metrics.join('、')}` : ''}，供结论与图表使用。`,
     }
   })
-  const drawn = new Set(chains.flatMap(chain => chain.rules.map(rule => rule.ref)))
-  const skipped = rules.filter(rule => !drawn.has(rule.ruleRef)).map(rule => ({
+  const drawn = new Set(chains.flatMap(chain => chain.rules.map(rule => rule.ruleRef)))
+  const skipped = recorded.filter(rule => !drawn.has(rule.ruleRef)).map(rule => ({
     ref: rule.ruleRef, title: rule.title,
     reason: [...new Set((rule.waivers ?? []).map(waiver => waiver.reason))].join('；') || '本次没有记录这条规则的加工步骤。',
   }))
-  return { chains, skipped }
+  return { chains, skipped, all, name }
 }
 
-/** 节点左上角的横坐标。 */
-const left = (node: ChainNode) => node.lane * (nodeWidth + laneGap)
-/** 节点上边的纵坐标。 */
-const top = (node: ChainNode) => node.row * (nodeHeight + rowGap)
+const ruleKinds: Record<string, string> = { calculation: '计算规则', filter: '过滤规则', display: '展示规则', render: '样式渲染规则', metric: '设计思路指标' }
 
-/**
- * 两个节点之间的圆角折线。同列直接向下；跨列时在上游所在列空着的情况下先向下、到目标上方再横移，
- * 否则先横移再沿目标列向下，避免连线穿过其他节点。从侧列汇入的箭头错开落点，不与主线重叠。
- */
-function edgePath(from: ChainNode, to: ChainNode, nodes: ChainNode[], merging: boolean): string {
-  const x1 = left(from) + nodeWidth / 2
-  const y1 = top(from) + nodeHeight
-  const side = Math.sign(from.lane - to.lane)
-  const x2 = left(to) + nodeWidth / 2 + (merging ? side * nodeWidth / 4 : 0)
-  const y2 = top(to) - 2
-  if (x1 === x2) return `M${x1} ${y1}V${y2}`
-  const blocked = nodes.some(node => node.lane === from.lane && node.row > from.row && node.row < to.row)
-  const turn = blocked ? y1 + rowGap / 2 : top(to) - rowGap / 2
-  const direction = Math.sign(x2 - x1)
-  const r = Math.min(cornerRadius, Math.abs(x2 - x1) / 2)
-  return `M${x1} ${y1}V${turn - r}Q${x1} ${turn} ${x1 + direction * r} ${turn}H${x2 - direction * r}Q${x2} ${turn} ${x2} ${turn + r}V${y2}`
-}
+/** 行数变化；已发布的链路没有行数。 */
+const rowsText = (step: FlowStep) => step.outputRows === undefined ? undefined
+  : step.inputRows === step.outputRows ? `${step.outputRows} 行（行数不变）` : `${step.inputRows} → ${step.outputRows} 行`
 
-/** 一组数据集的流程图。节点是可读文本，连线仅作示意；实现规则的步骤用强调色标出，并注明规则编号。 */
-function ChainDiagram({ graph, label }: { graph: ChainGraph; label: string }) {
-  const arrow = useId()
-  const { nodes, edges } = graph
-  const byId = new Map(nodes.map(node => [node.id, node]))
-  const width = Math.max(...nodes.map(left)) + nodeWidth
-  const height = Math.max(...nodes.map(top)) + nodeHeight
-  // 按从上到下、从左到右的阅读顺序输出节点，读屏与视觉顺序一致。
-  const ordered = [...nodes].sort((a, b) => a.row - b.row || a.lane - b.lane)
-  return <div className="chain-diagram" role="region" aria-label={label} tabIndex={0}>
-    <div className="chain-canvas" style={{ inlineSize: width, blockSize: height }}>
-      <svg width={width} height={height} aria-hidden="true">
-        <defs><marker id={arrow} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-          <path d="M2 1 8 5 2 9" /></marker></defs>
-        {edges.map(edge => {
-          const from = byId.get(edge.from)!
-          const to = byId.get(edge.to)!
-          const merging = edges.filter(item => item.to === edge.to).length > 1
-          return <path key={edge.from + '>' + edge.to} d={edgePath(from, to, nodes, merging)} markerEnd={`url(#${arrow})`} />
-        })}
-      </svg>
-      <ol>{ordered.map(node => <li key={node.id} className="chain-node" data-kind={node.kind} data-rule={node.refs.length > 0 || undefined}
-        title={[node.title, node.detail, node.note].filter(Boolean).join('\n')}
-        style={{ insetInlineStart: left(node), insetBlockStart: top(node), inlineSize: nodeWidth, blockSize: nodeHeight }}>
-        <strong>{node.title}</strong>
-        {node.detail && <span>{node.detail}</span>}
-        {(node.rows || node.refs.length > 0) && <small>{node.refs.map(ref => <span key={ref} className="chain-ref">{ref}</span>)}{node.rows}</small>}
-      </li>)}</ol>
+/** 时间轴中的一步：做什么、作用、设计原因与输出。组合算子可展开查看内部步骤。 */
+function ChainStep({ step, number, label, name, rules }: { step: FlowStep; number: number; label: Label; name: (id: string) => string; rules: Map<string, ChainRule> }) {
+  const story = describeStep(step, label, name)
+  const { label: stage, icon: Icon } = stageInfo[story.stage]
+  const refs = stepRefs(step)
+  const rows = rowsText(step)
+  const inner = innerSteps(step)
+  return <li className="chain-node" data-stage={story.stage}>
+    <span className="chain-icon" aria-hidden="true"><Icon size={18} /></span>
+    <div className="chain-step">
+      <header><h5>第 {number} 步 · {story.title}</h5><span className="chain-stage">{stage}</span></header>
+      {story.detail && <p className="chain-detail">{story.detail}</p>}
+      <dl>
+        <div><dt>作用</dt><dd>{story.purpose}</dd></div>
+        <div><dt>设计原因</dt><dd>{refs.length ? refs.map(ref => <span key={ref} className="chain-reason"><span className="chain-ref">{ref}</span>{rules.get(ref)?.title || '编排时的规则'}</span>)
+          : '规则没有直接要求，是得到结果所需的辅助步骤。'}{step.note && <small>{step.note}</small>}</dd></div>
+        {(rows || story.adds.length > 0) && <div><dt>输出</dt><dd>{rows}{story.adds.length > 0 && <span className="chain-adds">{rows && '新增 '}{story.adds.map(field => <span key={field} className="chain-field">{field}</span>)}</span>}</dd></div>}
+      </dl>
+      {inner.length > 0 && <details className="chain-composite"><summary>查看内部的 {inner.length} 个步骤</summary>
+        <ol>{inner.map(item => { const part = describeStep(item, label, name)
+          return <li key={item.index}>{part.title}{part.detail && '：' + part.detail}{item.outputRows !== undefined && <small>{rowsText(item)}</small>}</li> })}</ol></details>}
     </div>
+  </li>
+}
+
+/** 一条链路的说明：服务的指标、作用、设计依据，自上而下的加工过程，以及输出字段。 */
+function ChainStory({ chain, all, name }: { chain: Chain; all: Map<string, FlowDataset>; name: (id: string) => string }) {
+  const { target } = chain
+  const rules = new Map(chain.rules.map(rule => [rule.ruleRef, rule]))
+  let number = 0
+  return <article className="chain-story" aria-label={chain.name}>
+    <header className="chain-title"><h3>{chain.name}</h3>
+      <Badge tone="success">{[target.rowCount !== undefined && `${target.rowCount} 行`, chain.outputs.length > 0 && `${chain.outputs.length} 个字段`].filter(Boolean).join(' · ') || '最终输出'}</Badge></header>
+    <div className="chain-facts-grid">
+      <section data-fact="metrics"><h4><Target size={16} aria-hidden="true" />服务的指标</h4>
+        {chain.metrics.length ? <p className="chain-adds">{chain.metrics.map(item => <span key={item} className="chain-field">{item}</span>)}</p>
+          : <p>{target.output ? chain.name : '不计算指标，提供符合规则的明细数据。'}</p>}
+        {chain.demands.length > 0 && <p>对应设计思路中的：{chain.demands.join('、')}</p>}</section>
+      <section data-fact="purpose"><h4><Workflow size={16} aria-hidden="true" />作用</h4><p>{chain.purpose}</p></section>
+    </div>
+    <section className="chain-basis"><h4><ClipboardList size={16} aria-hidden="true" />为什么这样设计</h4>
+      {chain.rules.length ? <ul>{chain.rules.map(rule => <li key={rule.ruleRef}><span className="chain-ref">{rule.ruleRef}</span>
+        <div><strong>{rule.title || '编排时的规则'}</strong>{rule.kind && <Badge>{ruleKinds[rule.kind] ?? rule.kind}</Badge>}{rule.instruction && <p>{rule.instruction}</p>}</div></li>)}</ul>
+        : <p>没有步骤标注对应的规则，由智能体根据设计思路安排。</p>}</section>
+    <section className="chain-process"><h4><Waypoints size={16} aria-hidden="true" />加工过程</h4>
+      {chain.segments.map(item => {
+        const labels = new Map(item.columns.map(column => [column.field, column.label || column.field]))
+        return <div key={item.id} className="chain-segment">
+          {chain.segments.length > 1 && <p className="chain-segment-title">{item === target ? '最终结果' : '中间结果'}：{item.name || item.id}</p>}
+          <ol>
+            <li className="chain-node" data-stage="source"><span className="chain-icon" aria-hidden="true"><Database size={18} /></span>
+              <div className="chain-step"><header><h5>读取「{name(item.input)}」</h5><span className="chain-stage">{all.has(item.input) ? '上游结果' : '数据来源'}</span></header>
+                {item.steps[0]?.inputRows !== undefined && <p className="chain-detail">共 {item.steps[0].inputRows} 行</p>}</div></li>
+            {item.steps.map(step => <ChainStep key={step.index} step={step} number={++number} label={field => labels.get(field) ?? field} name={name} rules={rules} />)}
+            <li className="chain-node" data-stage="output"><span className="chain-icon" aria-hidden="true"><Table2 size={18} /></span>
+              <div className="chain-step"><header><h5>得到「{item.name || '输出数据集'}」</h5><span className="chain-stage">{item === target ? '最终输出' : '供后续使用'}</span></header>
+                {(item.rowCount !== undefined || item.output) && <p className="chain-detail">{[item.rowCount !== undefined && `共 ${item.rowCount} 行`, item.output].filter(Boolean).join('，')}</p>}</div></li>
+          </ol>
+        </div>
+      })}</section>
+    {chain.outputs.length > 0 && <section><h4><Table2 size={16} aria-hidden="true" />输出信息</h4>
+      <TableScroll label={chain.name + '的输出字段'}><table className="chain-outputs">
+        <thead><tr><th scope="col">字段</th><th scope="col">用途</th><th scope="col">怎么得到</th></tr></thead>
+        <tbody>{chain.outputs.map(item => <tr key={item.name}><td>{item.name}</td><td><Badge tone={item.story.role === 'metric' ? 'primary' : 'neutral'}>{roleLabels[item.story.role]}</Badge></td>
+          <td>{item.story.how.join('，再')}</td></tr>)}</tbody>
+      </table></TableScroll>
+      {chain.keepsDetail && <p className="muted">另外保留原始数据的其他字段。</p>}</section>}
+  </article>
+}
+
+/** 全部链路：多个输出时左侧列出每条链路及其指标，右侧显示选中的一条。 */
+function ChainStories({ chains, all, name }: Pick<ReturnType<typeof buildChains>, 'chains' | 'all' | 'name'>) {
+  const [selected, setSelected] = useState('')
+  const chain = chains.find(item => item.id === selected) ?? chains[0]
+  if (!chain) return null
+  return <div className="chain-layout" data-single={chains.length === 1 || undefined}>
+    {chains.length > 1 && <nav aria-label="链路列表"><p>共 {chains.length} 条链路，每条产出一份结果</p>
+      <ul>{chains.map(item => <li key={item.id}><button type="button" aria-current={item === chain || undefined} onClick={() => setSelected(item.id)}>
+        <strong>{item.name}</strong><small>{item.metrics.length ? '指标：' + item.metrics.join('、') : '明细数据'}</small></button></li>)}</ul></nav>}
+    <ChainStory key={chain.id} chain={chain} all={all} name={name} />
   </div>
 }
 
-/** 按数据集分段画出流程图，图下列出各编号对应的规则。 */
-function ChainSections({ chains }: { chains: DatasetChain[] }) {
-  return <>
-    {chains.map(chain => <section key={chain.id} aria-label={chain.name}>
-      <h3>{chain.name}</h3>
-      <ChainDiagram graph={chain.graph} label={chain.name + '的加工流程图'} />
-      <CompositeDetails steps={chain.composites} />
-      {chain.rules.length > 0 && <ul className="chain-rules">{chain.rules.map(rule =>
-        <li key={rule.ref}><span className="chain-ref">{rule.ref}</span>{rule.title}</li>)}</ul>}
-    </section>)}
-  </>
-}
-
-/** 已发布链路的完整流程图；没有可展示的步骤时说明原因。 */
+/** 已发布链路的完整说明；没有可展示的步骤时说明原因。 */
 export function ChainFlowDiagram({ flow }: { flow: ChainFlow }) {
-  const { chains } = datasetChains(flow.datasets, flow.rules && { rules: flow.rules.map(rule => ({ ...rule, level: '', datasets: [] })) }, new Map(Object.entries(flow.names)))
-  return <>{flow.note && <p className="muted">{flow.note}</p>}<ChainSections chains={chains} /></>
+  const built = buildChains(flow.datasets, undefined, flow.rules ?? [], new Map(Object.entries(flow.names)))
+  return <>{flow.note && <p className="muted">{flow.note}</p>}<ChainStories {...built} /></>
 }
 
 /** 链路的文字概览：每个最终输出一条，先列出用到的全部数据集，再依次列出主线上的步骤名称。 */
@@ -368,7 +425,7 @@ export function chainOutline(flow: ChainFlow): { sources: string[]; steps: strin
     const labels = new Map(item.columns.map(column => [column.field, column.label || column.field]))
     return {
       sources: [...input.sources, ...item.steps.flatMap(step => step.op === 'join' ? trace(textValue(step.detail?.with), visited).sources : [])],
-      steps: [...input.steps, ...item.steps.flatMap(step => describeNodes(step, field => labels.get(field) ?? field, name).map(part => part.title))],
+      steps: [...input.steps, ...item.steps.map(step => describeStep(step, field => labels.get(field) ?? field, name).title)],
     }
   }
   return flow.datasets.filter(item => !consumed.has(item.id)).map(item => {
@@ -378,29 +435,28 @@ export function chainOutline(flow: ChainFlow): { sources: string[]; steps: strin
 }
 
 /**
- * 「算子链路」对话框：按数据集分组展示本次加工的完整链路，图下列出各编号对应的规则。
+ * 「算子链路」对话框：说明每条链路服务哪些指标、有什么作用、依据哪些规则、逐步怎样加工、输出什么。
  * 数据来自本次结论记录的实际加工步骤，不是规则原文的推测。
  */
-function ChainDialog({ items, verification, datasetNames, onClose }: ChainProps & { onClose: () => void }) {
+function ChainDialog({ items, verification, rules, datasetNames, onClose }: ChainProps & { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
     const node = dialog.current
     if (node && !node.open) node.showModal()
   }, [])
-  const { chains, skipped } = datasetChains(items, verification, datasetNames)
+  const { skipped, ...built } = buildChains(items, verification, rules ?? [], datasetNames)
   return <dialog className="dialog chain-dialog" ref={dialog} aria-labelledby={titleId} onClose={onClose}>
     <DialogHeading id={titleId} icon={Workflow}>算子链路</DialogHeading>
-    <ChainSections chains={chains} />
-    {skipped.length > 0 && <section aria-label="未进入链路的规则">
-      <h3>未进入链路的规则</h3>
-      <ul className="chain-rules">{skipped.map(rule =>
-        <li key={rule.ref}><span className="chain-ref">{rule.ref}</span><span>{rule.title}<small>{rule.reason}</small></span></li>)}</ul>
+    <ChainStories {...built} />
+    {skipped.length > 0 && <section className="chain-basis chain-skipped" aria-label="未进入链路的规则">
+      <h4>未进入链路的规则</h4>
+      <ul>{skipped.map(rule => <li key={rule.ref}><span className="chain-ref">{rule.ref}</span><div><strong>{rule.title}</strong><p>{rule.reason}</p></div></li>)}</ul>
     </section>}
   </dialog>
 }
 
-type ChainProps = { items: ProcessedDataset[]; verification?: ProcessingVerification; datasetNames: Map<string, string> }
+type ChainProps = { items: ProcessedDataset[]; verification?: ProcessingVerification; rules?: ChainRule[]; datasetNames: Map<string, string> }
 
 /** 打开算子链路的按钮；没有加工记录（尚未编排或正在编排）时不可点，并说明原因。 */
 export function ChainButton({ running, ...props }: ChainProps & { running: boolean }) {

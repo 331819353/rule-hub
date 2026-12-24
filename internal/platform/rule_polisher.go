@@ -128,8 +128,9 @@ func parsePolisherOutput(raw string, sent ruleDrafts) (engine.RuleOptimization, 
 		result.Conflicts = []engine.RuleConflict{}
 	}
 	result.DraftFingerprint = ""
-	// 先剔除不完整的数据集写法：后面的范围校验会检查整份结果。
+	// 先剔除不完整的数据集写法与修改建议：后面的范围校验会检查整份结果。
 	result.DropInvalidMentions()
+	result.DropInvalidAdvice()
 	for _, group := range [][]engine.RuleCard{result.LogicCards, result.StyleCards} {
 		for i := range group {
 			group[i].FieldBindings = nil

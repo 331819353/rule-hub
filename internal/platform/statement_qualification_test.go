@@ -234,8 +234,8 @@ func TestStatementQualificationKeepsOriginalWhenRevisionIsNotBetter(t *testing.T
 	if q.Revised || q.Status != engine.QualificationDisputed || reviser.calls != stmtMaxRevisions || result.LogicCards[0].Statements[0].When != "{RATE} <= 90" {
 		t.Fatalf("q %+v", q)
 	}
-	if len(result.ValidationNotes) != 1 || !strings.Contains(result.ValidationNotes[0], "表述判定存在两种理解") {
-		t.Fatalf("notes %v", result.ValidationNotes)
+	if len(result.Advice) != 1 || !strings.Contains(result.Advice[0].Issue, "表述判定存在两种理解") {
+		t.Fatalf("notes %v", result.Advice)
 	}
 }
 

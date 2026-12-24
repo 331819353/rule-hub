@@ -49,9 +49,9 @@ func TestQualificationJoin(t *testing.T) {
 	defer cancel()
 	reviewer := &joinReviewer{authorStarted: make(chan struct{}), readerStarted: make(chan struct{}), scriptedReviser: scriptedReviser{revisions: [][]engine.StatementAssertion{completion("<")}}}
 	result := storeResult(completion("<="))
-	result.ValidationNotes = []string{"原有意见"}
+	result.Advice = []engine.RuleAdvice{{Level: engine.AdviceConfirm, Target: engine.AdviceLogic, Title: "原有意见", Issue: "问题", Action: "改法"}}
 	qualifyPolishedRules(ctx, result, storeFields(), nil, reviewer, reviewer, nil)
-	if !reviewer.authorJoined || !reviewer.readerJoined || reviewer.calls != 1 || len(result.StatementQualification) == 0 || result.ValidationNotes[0] != "原有意见" {
+	if !reviewer.authorJoined || !reviewer.readerJoined || reviewer.calls != 1 || len(result.StatementQualification) == 0 || result.Advice[0].Title != "原有意见" {
 		t.Fatalf("并行结果丢失 %+v", result)
 	}
 }

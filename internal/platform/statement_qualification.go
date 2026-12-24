@@ -190,14 +190,22 @@ func qualifyRuleStatements(ctx context.Context, result *engine.RuleOptimization,
 			var dropped []string
 			if best, dropped = dropUnconditionalAgainstReading(best, spec); len(dropped) > 0 {
 				q.Note = strings.TrimSpace(q.Note + "；已去除没有判定条件的表述：" + strings.Join(dropped, "、"))
-				if len(result.ValidationNotes) < 20 {
-					result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf("规则「%s」的表述「%s」没有判定条件，会要求每个对象都写该表述，而独立阅读认为规则只在满足条件时输出；已去除，请确认规则表述后重新润色。", card.Title, strings.Join(dropped, "」「")), 600))
-				}
+				result.AddAdvice(engine.RuleAdvice{
+					Level: engine.AdviceRequired, Target: engine.AdviceLogic, SourceRuleIDs: card.SourceRuleIDs,
+					Title:  clipBytes("写清「"+card.Title+"」在什么情况下输出文案", 400),
+					Issue:  clipBytes(fmt.Sprintf("表述「%s」没有判定条件，会要求每个对象都写该表述，而独立阅读认为规则只在满足条件时输出；已去除这项核对。", strings.Join(dropped, "」「")), 600),
+					Action: "修改这条草稿，写明满足什么条件时输出这句话，以及不满足时是否需要另写一句。",
+				})
 			}
 		}
 		card.Statements = best
-		if q.Status == engine.QualificationDisputed && len(result.ValidationNotes) < 20 {
-			result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf("规则「%s」的表述判定存在两种理解（%s），暂按润色时的理解核对，请确认规则表述。", card.Title, strings.Join(q.Disagreements[:min(1, len(q.Disagreements))], "；")), 600))
+		if q.Status == engine.QualificationDisputed {
+			result.AddAdvice(engine.RuleAdvice{
+				Level: engine.AdviceRequired, Target: engine.AdviceLogic, SourceRuleIDs: card.SourceRuleIDs,
+				Title:  clipBytes("写清「"+card.Title+"」各种情况的文案", 400),
+				Issue:  clipBytes(fmt.Sprintf("表述判定存在两种理解（%s），暂按润色时的理解核对。", strings.Join(q.Disagreements[:min(1, len(q.Disagreements))], "；")), 600),
+				Action: "修改这条草稿，逐条写明「满足什么条件 → 写什么话」；有数值界限时写清是否包含界限本身。",
+			})
 		}
 		records = append(records, q)
 	}

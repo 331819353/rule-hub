@@ -201,12 +201,17 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 						admitted = append(admitted, theirs...)
 						q.Source = "polisher"
 					}
-					if q.Status == engine.QualificationDisputed && len(result.ValidationNotes) < 20 {
+					if q.Status == engine.QualificationDisputed {
 						action := "本数据集暂不生成行断言"
 						if fallback {
 							action = "暂按润色时的理解核对"
 						}
-						result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf("规则「%s」的筛选口径存在两种理解（%s），%s，请确认规则表述。", card.Title, strings.Join(q.Disagreements[:min(2, len(q.Disagreements))], "；"), action), 600))
+						result.AddAdvice(engine.RuleAdvice{
+							Level: engine.AdviceRequired, Target: engine.AdviceLogic, SourceRuleIDs: card.SourceRuleIDs, DatasetIDs: []string{ds},
+							Title:  clipBytes("写清「"+card.Title+"」的筛选口径", 400),
+							Issue:  clipBytes(fmt.Sprintf("筛选口径存在两种理解（%s），%s。", strings.Join(q.Disagreements[:min(2, len(q.Disagreements))], "；"), action), 600),
+							Action: "修改这条草稿，写明哪些数据计入、哪些不计入；有数值界限时写清是否包含界限本身，例如「大于 1000（不含 1000）」。",
+						})
 					}
 					if !fallback && q.Status == engine.QualificationInvalid && len(theirs) > 0 {
 						if own, _ := qualifyReading(fields[ds], ds, theirs, nil); own.Status != engine.QualificationInvalid {

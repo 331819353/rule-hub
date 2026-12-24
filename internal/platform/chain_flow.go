@@ -38,10 +38,14 @@ type chainFlowDataset struct {
 	Output string `json:"output,omitempty"`
 }
 
-// chainFlowRule 是步骤所实现的规则，供流程图下方对照编号。
+// chainFlowRule 是步骤的设计依据：规则或指标的原文、类别，以及它服务的指标。
 type chainFlowRule struct {
 	Ref   string `json:"ruleRef"`
 	Title string `json:"title"`
+	// Kind 是规则卡片的类别，设计思路中的指标为 metric。
+	Kind        string   `json:"kind,omitempty"`
+	Instruction string   `json:"instruction,omitempty"`
+	Metrics     []string `json:"metrics,omitempty"`
 }
 
 // chainFlow 是一个链路版本的完整流程。Datasets 为空时 Note 说明原因。
@@ -168,19 +172,28 @@ func (f *chainFlow) addRules(opt engine.RuleOptimization) {
 			}
 		}
 	}
-	add := func(ref, title string) {
-		if used[ref] {
-			f.Rules = append(f.Rules, chainFlowRule{ref, title})
+	add := func(rule chainFlowRule) {
+		if used[rule.Ref] {
+			f.Rules = append(f.Rules, rule)
 		}
 	}
+	// 口径由规则规定的指标没有自己的步骤，通过来源草稿对应到实现它的规则卡片。
+	metrics := func(card engine.RuleCard) (names []string) {
+		for _, metric := range opt.Metrics {
+			if slices.ContainsFunc(metric.RuleIDs, func(id string) bool { return slices.Contains(card.SourceRuleIDs, id) }) {
+				names = append(names, metric.Name)
+			}
+		}
+		return names
+	}
 	for i, card := range opt.LogicCards {
-		add("L"+strconv.Itoa(i+1), card.Title)
+		add(chainFlowRule{"L" + strconv.Itoa(i+1), card.Title, card.Category, card.Instruction, metrics(card)})
 	}
 	for i, card := range opt.StyleCards {
-		add("S"+strconv.Itoa(i+1), card.Title)
+		add(chainFlowRule{"S" + strconv.Itoa(i+1), card.Title, card.Category, card.Instruction, metrics(card)})
 	}
 	for i, metric := range opt.Metrics {
-		add(metricRef(i), metric.Name)
+		add(chainFlowRule{metricRef(i), metric.Name, "metric", metric.Instruction, []string{metric.Name}})
 	}
 }
 

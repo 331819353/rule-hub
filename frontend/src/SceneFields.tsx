@@ -6,7 +6,9 @@ import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQu
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
 import { ConditionEditor } from './RuleEditor'
 import { localParameterLabel, type SceneLocalParameter } from './localParameters'
-import { boundDatasetIds, describeDatasetScope, type RuleDatasetScope } from './ruleDatasetScope'
+import { DatasetChips } from './DatasetChips'
+import type { DraftRequest } from './RuleAdvice'
+import { boundDatasetIds, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
 import { useListMotion } from './Motion'
 import { DialogHeading, AddButton, Badge, Button, Card, Empty, ErrorNotice, Guidance, HelpTip, Loading, RemoveButton, Select, TextArea, TextInput, useLoad } from './ui'
@@ -568,7 +570,6 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
   const [selection, setSelection] = useState<RuleDatasetScope>()
   const [mode, setMode] = useState<'bind' | 'exclude'>('bind')
   const missing = [...new Set([...bound, ...excluded])].filter(id => !names.has(id))
-  const summary = describeDatasetScope(scope, names)
   const selectedBound = selection?.datasetIds ?? []
   const selectedExcluded = selection?.excludedDatasetIds ?? []
   const selected = mode === 'bind' ? selectedBound : selectedExcluded
@@ -592,14 +593,14 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
     dialog.current?.close()
   }
 
-  if (readOnly) return <small className="rule-dataset-scope">作用范围 · {summary}</small>
+  if (readOnly) return <div className="rule-dataset-scope"><small>作用范围</small><DatasetChips scope={scope} names={names} /></div>
   return <div className="control-row rule-dataset-scope" data-control-size="small">
     <Button className="compact-button" aria-haspopup="dialog" aria-label={label + '的数据集'} onClick={() => {
       setSelection({ datasetIds: bound, excludedDatasetIds: excluded })
       setMode('bind')
       dialog.current?.showModal()
     }}>数据集</Button>
-    <small className="rule-dataset-description">{missing.length > 0 && <span className="field-error">有数据集待修正 · </span>}{summary}</small>
+    <DatasetChips scope={scope} names={names} />
     {actions}
     <dialog className="dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={titleId + '-description'}>
       <DialogHeading id={titleId}>{label}的数据集</DialogHeading>
@@ -629,11 +630,13 @@ function RuleDatasetPicker({ rule, label, names, readOnly, openDataScope, change
 }
 
 /**
- * 逻辑或样式规则草稿的列表：每条规则一行，依次显示作用的数据集、规则内容（单行截断）与删除图标。
+ * 逻辑或样式规则草稿的列表：每条规则一项，先逐个列出作用的数据集胶囊，再显示规则内容（单行截断）与删除图标；
+ * 数据集较多、同一行放不下时，规则内容换到下一行。
  * 点击一行打开对话框查看全文并修改（启用、数据集、优先级、复制）；新建规则同样在对话框中填写，
- * 确认后才加入列表。列表越靠前优先级越高，可拖动行调整。
+ * 确认后才加入列表。列表越靠前优先级越高，可拖动行调整。request 由修改建议发出：打开对应草稿的对话框并填入参考写法。
  */
-export function SceneAgentRules({ config, change, readOnly, style, savedConfig, draft, tables, openDataScope }: SceneEditProps & {
+export function SceneAgentRules({ config, change, readOnly, style, savedConfig, draft, tables, openDataScope, request }: SceneEditProps & {
+  request?: DraftRequest
   style: boolean
   savedConfig?: JsonObject
   draft?: boolean
@@ -649,7 +652,8 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
   const savedIDs = new Set(arrayValue<JsonObject>(savedConfig?.[key]).map(rule => rule.ruleId))
   const [dropTarget, setDropTarget] = useState<number | null>(null)
   // 正在编辑的规则：index 为 -1 表示新建。对话框改动只作用于这份副本，确认后才写回列表。
-  const [editing, setEditing] = useState<{ index: number; rule: JsonObject; priority: number }>()
+  // original 是填入参考写法前的原文，在对话框中对照显示。
+  const [editing, setEditing] = useState<{ index: number; rule: JsonObject; priority: number; original?: string }>()
   const dragging = useRef<number | null>(null)
   const list = useRef<HTMLOListElement>(null)
   useListMotion(list, ':scope > li')
@@ -663,6 +667,18 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
     update(sorted)
   }
   const newRule = (): JsonObject => ({ ruleId: (style ? 'style_' : 'logic_') + crypto.randomUUID().slice(0, 12), name, type: 'other', enabled: true, instruction: '' })
+  // 从修改建议打开：修改时用参考写法替换对话框中的文字，新增时连同适用的数据集一起填好；确认后才写回草稿。
+  const openRequest = useEffectEvent((next: DraftRequest) => {
+    if (next.style !== style || readOnly) return
+    const index = next.ruleId ? rules.findIndex(rule => rule.ruleId === next.ruleId) : -1
+    if (next.ruleId && index < 0) return
+    const base = index < 0 ? newRule() : structuredClone(rules[index])
+    const rule = { ...base, ...(next.instruction ? { instruction: next.instruction, name: defaultRuleName(next.instruction, name) } : {}),
+      ...(index < 0 && next.datasetIds?.length ? { datasetIds: next.datasetIds } : {}) }
+    setEditing({ index, rule, priority: index < 0 ? rules.length : index,
+      original: index >= 0 && next.instruction ? textValue(base.instruction) : undefined })
+  })
+  useEffect(() => { if (request) openRequest(request) }, [request])
   /** 确认对话框：新建时追加到指定优先级，修改时替换原规则并按所选优先级移动。 */
   const applyEditing = () => {
     if (!editing) return
@@ -685,8 +701,6 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
         const rid = textValue(rule.ruleId) || String(index)
         const rowLabel = label + ' ' + (index + 1)
         const instruction = textValue(rule.instruction)
-        const scope = describeDatasetScope(rule as RuleDatasetScope, datasetNames)
-        const missing = [...boundDatasetIds(rule as RuleDatasetScope), ...arrayValue<string>(rule.excludedDatasetIds)].some(id => !datasetNames.has(id))
         return <li key={rid} className="rule-draft-row" data-disabled={rule.enabled !== true || undefined}
           data-drop-target={dropTarget === index && dragging.current !== index || undefined}
           draggable={!readOnly && rules.length > 1}
@@ -715,7 +729,7 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
           }}>
           <button type="button" className="rule-draft-open" aria-label={(readOnly ? '查看' : '编辑') + rowLabel}
             title={instruction || undefined} onClick={() => setEditing({ index, rule: structuredClone(rule), priority: index })}>
-            <span className="rule-draft-scope" data-invalid={missing || undefined}>{missing ? '有数据集待修正' : scope}</span>
+            <DatasetChips scope={rule as RuleDatasetScope} names={datasetNames} />
             <span className="rule-draft-text">{instruction || '（尚未填写内容）'}</span>
             {rule.enabled !== true && <Badge>已停用</Badge>}
           </button>
@@ -726,7 +740,7 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
     {editing && <RuleDraftDialog key={editing.index + ':' + textValue(editing.rule.ruleId)}
       title={editing.index < 0 ? '添加' + label : label + ' ' + (editing.index + 1)}
       fieldLabel={label + ' ' + (editing.index < 0 ? rules.length + 1 : editing.index + 1)}
-      isNew={editing.index < 0} readOnly={readOnly} rule={editing.rule} priority={editing.priority}
+      isNew={editing.index < 0} original={editing.original} readOnly={readOnly} rule={editing.rule} priority={editing.priority}
       positions={editing.index < 0 ? rules.length + 1 : rules.length} names={datasetNames} openDataScope={openDataScope}
       onChange={(rule, priority) => setEditing(current => current && {
         ...current, priority,
@@ -743,10 +757,12 @@ export function SceneAgentRules({ config, change, readOnly, style, savedConfig, 
 }
 
 /** 规则草稿对话框：显示规则全文，支持修改内容、启用、作用的数据集和优先级；新建与修改共用。 */
-function RuleDraftDialog({ title, fieldLabel, isNew, readOnly, rule, priority, positions, names, openDataScope, onChange, onCopy, onApply, onClose }: {
+function RuleDraftDialog({ title, fieldLabel, isNew, original, readOnly, rule, priority, positions, names, openDataScope, onChange, onCopy, onApply, onClose }: {
   title: string
   fieldLabel: string
   isNew: boolean
+  /** 填入参考写法时的原文；有值时显示在输入框下方供对照。 */
+  original?: string
   readOnly: boolean
   rule: JsonObject
   priority: number
@@ -774,6 +790,7 @@ function RuleDraftDialog({ title, fieldLabel, isNew, readOnly, rule, priority, p
     <DialogHeading id={titleId}>{title}</DialogHeading>
     <TextArea label={fieldLabel} value={instruction} rows={8} required readOnly={readOnly}
       onChange={event => onChange({ ...rule, instruction: event.target.value }, priority)} />
+    {original && <Guidance><strong>已填入参考写法，点击「确定」后替换原文。</strong><p className="rule-draft-original">原文：{original}</p></Guidance>}
     {!readOnly && <div className="control-row rule-draft-options">
       <label className="check"><input type="checkbox" checked={rule.enabled === true}
         onChange={event => onChange({ ...rule, enabled: event.target.checked }, priority)} />启用</label>

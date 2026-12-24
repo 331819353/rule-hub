@@ -15,6 +15,15 @@ func TestOptimizationAdvisoriesAllowSeparateSteps(t *testing.T) {
 	if !ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") || result.HasConflictForDataset("daily", drafts, nil) {
 		t.Fatal("review notes blocked valid dataset-specific steps")
 	}
+	// 没有写明改法的建议先被去掉；带着它的结果不能通过保存校验。
+	complete := RuleAdvice{Level: AdviceRecommended, Target: AdviceLogic, Title: "补充排序", Issue: "没有规定顺序。", Action: "添加一条排序规则。", Example: "按销售额从高到低排列。"}
+	result.Advice = []RuleAdvice{complete, {Level: AdviceRequired, Target: AdviceLogic, Title: "只有问题", Issue: "口径不清。"}}
+	if ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") {
+		t.Fatal("advice without an action was accepted")
+	}
+	if result.DropInvalidAdvice(); len(result.Advice) != 1 || result.Advice[0].Title != complete.Title || !ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") {
+		t.Fatalf("advice %+v", result.Advice)
+	}
 	result.LogicCards[0].DatasetIDs = []string{"unavailable"}
 	if ValidateRuleOptimization(result, drafts, nil, "daily", "monthly") {
 		t.Fatal("review notes allowed an invalid dataset")

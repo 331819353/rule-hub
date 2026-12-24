@@ -37,12 +37,14 @@ func TestChainFlow(t *testing.T) {
 		{ID: "p1", Args: json.RawMessage(`{"dataset":"ds_b","name":"有效人数","steps":[{"op":"Filter","ruleRef":"L1"}]}`)},
 		{ID: "p2", Args: json.RawMessage(`{"dataset":"d1","steps":[{"op":"join","with":"有效人数","ruleRef":"L2、S1"},{"op":"sort","orderBy":[{"field":"fld_2"}]}]}`)},
 	}}, dict)
-	flow.addRules(engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "有效"}, {Title: "关联"}, {Title: "未使用"}}, StyleCards: []engine.RuleCard{{Title: "展示"}}})
+	flow.addRules(engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "有效"}, {Title: "关联", Category: engine.CardCalculation, Instruction: "关联人数", SourceRuleIDs: []string{"r2"}}, {Title: "未使用"}}, StyleCards: []engine.RuleCard{{Title: "展示"}},
+		Metrics: []engine.MetricDemand{{Name: "人均", Basis: engine.MetricByRule, RuleIDs: []string{"r2"}}}})
 	second := flow.Datasets[1]
 	if flow.Datasets[0].Input != "d2" || flow.Datasets[0].Steps[0].Op != "filter" || second.Steps[0].Detail["with"] != "p1" || len(second.Columns) != 1 || second.Columns[0].Label != "金额" {
 		t.Fatalf("%+v", flow)
 	}
-	if len(flow.Rules) != 3 || flow.Rules[1].Title != "关联" || flow.Rules[2].Ref != "S1" {
+	if len(flow.Rules) != 3 || flow.Rules[1].Title != "关联" || flow.Rules[2].Ref != "S1" ||
+		flow.Rules[1].Kind != engine.CardCalculation || flow.Rules[1].Instruction != "关联人数" || strings.Join(flow.Rules[1].Metrics, "") != "人均" || len(flow.Rules[0].Metrics) != 0 {
 		t.Fatalf("%+v", flow.Rules)
 	}
 

@@ -769,7 +769,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
         setFeedback(`编排完成，已为单元 v${chain.unitVersion} 自动发布链路 v${chain.version}。`)
         previewVersions.reload()
       }}
-      openDataScope={canEdit ? () => navigate(editorTabHref('scope'), { force: true }) : undefined} /></div>}
+      openTab={canEdit ? tab => navigate(editorTabHref(tab), { force: true }) : undefined} /></div>}
   </>
   const draftSummary = <Card icon={GitBranch} title="草稿与发布">
     <InfoPairs rows={[

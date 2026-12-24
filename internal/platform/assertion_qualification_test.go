@@ -105,8 +105,8 @@ func TestQualificationDropsPersistentDispute(t *testing.T) {
 		t.Fatalf("calls %d qualification %+v", author.calls, q)
 	}
 	// The polisher's reading holds on its own, so it is kept for checking.
-	if len(result.LogicCards[0].Assertions) != 3 || q.Source != "polisher" || len(result.ValidationNotes) != 1 || !strings.Contains(result.ValidationNotes[0], "暂按润色时的理解核对") {
-		t.Fatalf("assertions %+v notes %v", result.LogicCards[0].Assertions, result.ValidationNotes)
+	if len(result.LogicCards[0].Assertions) != 3 || q.Source != "polisher" || len(result.Advice) != 1 || result.Advice[0].Target != engine.AdviceLogic || !strings.Contains(result.Advice[0].Issue, "暂按润色时的理解核对") {
+		t.Fatalf("assertions %+v notes %v", result.LogicCards[0].Assertions, result.Advice)
 	}
 }
 

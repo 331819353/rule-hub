@@ -283,11 +283,19 @@ test('润色日志记录实际阶段，并在手动生成时重新开始', async
   await expect(arc).toHaveCSS('animation-name', 'none')
   await send('data', { stage: 'reviewing', message: '已完成 2 项复核。' })
   await expect(entries).toHaveCount(4)
+  // 新建议带有参考写法，旧版的文字意见也要转成写明位置与改法的卡片。
   const note = '请复核库存统计口径。'
-  await send('complete', { ...polished, validationNotes: [note], draftFingerprint: storedPolish.draftFingerprint })
+  const example = '按库存金额从低到高排列。'
+  await send('complete', { ...polished, validationNotes: [note], draftFingerprint: storedPolish.draftFingerprint,
+    advice: [{ level: 'recommended', target: 'style', title: '补充排列顺序', issue: '草稿没有规定结果的先后顺序。', action: '添加一条排序规则。', example }] })
   await expect(page.getByText(polished.summary, { exact: true })).toBeVisible()
-  await page.locator('summary', { hasText: '校验意见' }).filter({ hasText: '1' }).click()
-  await expect(page.getByText(note, { exact: true })).toBeVisible()
+  const advice = page.getByRole('region', { name: '如何修改规则', exact: true })
+  await expect(advice.locator('.rule-advice-card')).toHaveCount(2)
+  await expect(advice.locator('.rule-advice-card').filter({ hasText: note })).toContainText('规则配置 › 逻辑规则草稿')
+  await advice.getByRole('button', { name: '用参考写法添加草稿' }).click()
+  const suggested = page.getByRole('dialog', { name: '添加样式规则草稿', exact: true })
+  await expect(suggested.getByRole('textbox')).toHaveValue(example)
+  await suggested.getByRole('button', { name: '取消', exact: true }).click()
   await expect(page.getByText('已润色', { exact: true })).toBeVisible()
   await expect(page.getByText('待确认的冲突', { exact: true })).toHaveCount(0)
   // 处理日志只在润色进行中显示，规则产出后收起。
@@ -383,13 +391,13 @@ test('点击后才运行效果预览，统一展示加工和综合结论日志',
     processedDatasets: [{ id: 'p1', name: '低库存', input: 'd1', source: 'd1', sourceName: '库存样本', rowCount: 2, columns: [], rows: [],
       steps: [{ index: 1, op: 'filter', ruleRef: 'L1', inputRows: 5, outputRows: 2, detail: { match: 'all', conditions: [{ field: 'amount', op: 'lt', value: '7' }] } }] }] } })
   await expect(page.getByText('库存需要复核。')).toBeVisible()
-  // 「数据」页展示加工后的数据；「算子链路」按数据集展示从数据源到输出的流程图。
+  // 「数据」页展示加工后的数据；「算子链路」按数据集说明从数据源到输出的每一步。
   const content = page.getByRole('group', { name: '预览内容' })
   await content.getByRole('button', { name: '数据', exact: true }).click()
   await page.getByRole('button', { name: '算子链路', exact: true }).click()
   const chains = page.getByRole('dialog', { name: '算子链路', exact: true })
-  await expect(chains.getByRole('heading', { name: '库存样本', exact: true })).toBeVisible()
-  await expect(chains.locator('.chain-node')).toHaveText([/库存样本/, /筛选数据.*amount 小于 7.*5 → 2 行/, /低库存.*2 行/])
+  await expect(chains.getByRole('heading', { name: '低库存', exact: true })).toBeVisible()
+  await expect(chains.locator('.chain-node')).toHaveText([/库存样本.*共 5 行/, /筛选数据.*amount 小于 7.*作用.*设计原因.*L1.*5 → 2 行/, /低库存.*最终输出.*共 2 行/])
   await chains.getByRole('button', { name: '关闭窗口', exact: true }).click()
   await expect(page.getByRole('region', { name: '加工后数据' })).toContainText('共 2 行')
   await content.getByRole('button', { name: '结论', exact: true }).click()

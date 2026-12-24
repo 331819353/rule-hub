@@ -69,7 +69,8 @@ func resolveParamRefs(result *engine.RuleOptimization, params []body) int {
 		}
 		return ok
 	}
-	var titles []string
+	// titles 与 sources 是核对项被去除的规则标题与来源草稿，用于提示作者。
+	var titles, sources []string
 	for i := range result.LogicCards {
 		card := &result.LogicCards[i]
 		before := dropped
@@ -93,9 +94,10 @@ func resolveParamRefs(result *engine.RuleOptimization, params []body) int {
 		card.Statements = keptStatements
 		if dropped > before {
 			titles = append(titles, card.Title)
+			sources = append(sources, card.SourceRuleIDs...)
 		}
 	}
-	if dropped > 0 && len(result.ValidationNotes) < 20 {
+	if dropped > 0 {
 		declared := "本规则配置未声明任何参数"
 		if len(params) > 0 {
 			var list []string
@@ -106,9 +108,13 @@ func resolveParamRefs(result *engine.RuleOptimization, params []body) int {
 			}
 			declared = "已声明的参数为 " + strings.Join(list, "、")
 		}
-		result.ValidationNotes = append(result.ValidationNotes, clipBytes(fmt.Sprintf(
-			"规则「%s」的 %d 条断言或表述引用了未声明的参数 %s，运行时无法取值，已去除；%s。如规则需要该取值，请在分析单元中绑定相应参数。",
-			strings.Join(titles, "」「"), dropped, strings.Join(unknownOrder, "、"), declared), 600))
+		result.AddAdvice(engine.RuleAdvice{
+			Level: engine.AdviceRecommended, Target: engine.AdviceParameters, SourceRuleIDs: sources,
+			Title: clipBytes("绑定参数 "+strings.Join(unknownOrder, "、"), 400),
+			Issue: clipBytes(fmt.Sprintf("规则「%s」的 %d 条核对项引用了未声明的参数 %s，运行时无法取值，已去除；%s。",
+				strings.Join(titles, "」「"), dropped, strings.Join(unknownOrder, "、"), declared), 600),
+			Action: "规则需要随参数变化时，请在分析单元中绑定相应参数后重新润色；不需要时，把草稿中的参数改写为固定取值。",
+		})
 	}
 	return dropped
 }

@@ -68,8 +68,12 @@ test('同一结果表的三个分析单元别名可以分别绑定和排除', as
     expect(saved.config.agentStyleRules[0]).toMatchObject({ datasetIds: [overseas.datasetId], excludedDatasetIds: [domestic.datasetId] })
 
     await page.reload()
-    await expect(page.getByText('绑定 國內，排除 海外', { exact: true })).toBeVisible()
-    await expect(page.getByText('绑定 海外，排除 國內', { exact: true })).toBeVisible()
+    // 每个数据集各有一个胶囊，绑定的在前、排除的在后，都在规则内容之前。
+    for (const [kind, include, exclude] of [['逻辑', '國內', '海外'], ['样式', '海外', '國內']] as const) {
+      const row = page.getByRole('button', { name: '编辑' + kind + '规则草稿 1', exact: true })
+      await expect(row.locator('.dataset-chip')).toHaveText([include, '排除 ' + exclude])
+      await expect(row.locator(':scope > *').first()).toHaveClass('dataset-chips')
+    }
     const dialog = page.getByRole('dialog', { name: '逻辑规则草稿 1的数据集', exact: true })
     await (await openRuleDraft(page, 1)).getByRole('button', { name: '逻辑规则草稿 1的数据集', exact: true }).click()
     await expect(dialog.locator('label')).toHaveText(aliases)

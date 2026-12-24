@@ -227,6 +227,69 @@ type RuleFieldNote struct {
 	SourceRuleIDs []string `json:"sourceRuleIds"`
 	DatasetIDs    []string `json:"datasetIds,omitempty"`
 	Message       string   `json:"message"`
+	// Action 写明在哪里、怎样修改；Example 是可以直接使用的草稿文字。旧结果没有这两项。
+	Action  string `json:"action,omitempty"`
+	Example string `json:"example,omitempty"`
+}
+
+// 修改建议的紧要程度：不改会影响结果、补充后更完整、已按默认口径处理只需确认。
+const (
+	AdviceRequired    = "required"
+	AdviceRecommended = "recommended"
+	AdviceConfirm     = "confirm"
+)
+
+// 修改建议指向的位置：逻辑规则草稿、样式规则草稿、设计思路、关联的数据集、参数。
+const (
+	AdviceLogic      = "logic"
+	AdviceStyle      = "style"
+	AdviceDesign     = "design"
+	AdviceDatasets   = "datasets"
+	AdviceParameters = "parameters"
+
+	MaxRuleAdvice = 20
+)
+
+// RuleAdvice 是润色后给作者的一条修改建议：有什么问题（Issue）、到哪里（Target）怎样改（Action）。
+// Example 是写给逻辑或样式草稿的完整文字，页面可以一键加入草稿。建议只作提示，不阻断发布。
+type RuleAdvice struct {
+	Level   string `json:"level"`
+	Target  string `json:"target"`
+	Title   string `json:"title"`
+	Issue   string `json:"issue"`
+	Action  string `json:"action"`
+	Example string `json:"example,omitempty"`
+	// SourceRuleIDs 是需要修改的草稿；为空表示应新增草稿，或修改位置不在草稿中。
+	SourceRuleIDs []string `json:"sourceRuleIds,omitempty"`
+	DatasetIDs    []string `json:"datasetIds,omitempty"`
+}
+
+// valid 检查一条建议是否写明了问题与改法。
+func (a RuleAdvice) valid() bool {
+	for _, text := range []string{a.Title, a.Issue, a.Action} {
+		if strings.TrimSpace(text) == "" || len(text) > 2000 {
+			return false
+		}
+	}
+	return len(a.Example) <= 4000 && len(a.SourceRuleIDs) <= 40 && len(a.DatasetIDs) <= 200 &&
+		slices.Contains([]string{AdviceRequired, AdviceRecommended, AdviceConfirm}, a.Level) &&
+		slices.Contains([]string{AdviceLogic, AdviceStyle, AdviceDesign, AdviceDatasets, AdviceParameters}, a.Target)
+}
+
+// AddAdvice 追加一条建议；数量已满或内容不完整时忽略，不影响润色结果。
+func (result *RuleOptimization) AddAdvice(items ...RuleAdvice) {
+	for _, item := range items {
+		if len(result.Advice) < MaxRuleAdvice && item.valid() {
+			result.Advice = append(result.Advice, item)
+		}
+	}
+}
+
+// DropInvalidAdvice 去掉没有写明问题或改法的建议。它们只是辅助信息，不应让整份润色作废。
+func (result *RuleOptimization) DropInvalidAdvice() {
+	submitted := result.Advice
+	result.Advice = nil
+	result.AddAdvice(submitted...)
 }
 
 // 数据集写法的核对状态：润色技能自动对应、需要作者确认、作者已确认。
@@ -297,13 +360,15 @@ type RuleOptimization struct {
 	Summary          string      `json:"summary,omitempty"`
 	// Suggestion 是用户对这份润色结果写下的修改建议。再次润色时，平台把已生成的规则、这份建议与
 	// 原始草稿一起交给润色技能，在已生成规则的基础上增强；新的润色结果不再携带建议（已被采纳）。
-	Suggestion      string          `json:"suggestion,omitempty"`
-	LogicCards      []RuleCard      `json:"logicCards"`
-	StyleCards      []RuleCard      `json:"styleCards"`
-	Changes         []string        `json:"changes"`
-	Conflicts       []RuleConflict  `json:"conflicts"`
-	FieldNotes      []RuleFieldNote `json:"fieldNotes,omitempty"`
-	ValidationNotes []string        `json:"validationNotes,omitempty"`
+	Suggestion string          `json:"suggestion,omitempty"`
+	LogicCards []RuleCard      `json:"logicCards"`
+	StyleCards []RuleCard      `json:"styleCards"`
+	Changes    []string        `json:"changes"`
+	Conflicts  []RuleConflict  `json:"conflicts"`
+	FieldNotes []RuleFieldNote `json:"fieldNotes,omitempty"`
+	// Advice 是写明改哪里、怎么改的修改建议。ValidationNotes 是旧版润色的纯文字意见，仅为读取已保存的结果而保留。
+	Advice          []RuleAdvice `json:"advice,omitempty"`
+	ValidationNotes []string     `json:"validationNotes,omitempty"`
 	// DatasetMentions 是设计思路与草稿中同实际名称不一致的数据集写法及其对应，编排时据此定位数据集。
 	DatasetMentions []DatasetMention `json:"datasetMentions,omitempty"`
 	// Metrics 是从设计思路整理出的指标需求；SourceDesign 记录整理时的设计思路，之后修改会提示重新润色。
@@ -479,6 +544,9 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 			return false
 		}
 	}
+	if len(result.Advice) > MaxRuleAdvice || slices.ContainsFunc(result.Advice, func(a RuleAdvice) bool { return !a.valid() }) {
+		return false
+	}
 	type scope struct {
 		style    bool
 		datasets RuleDatasetScope
@@ -522,7 +590,7 @@ func checkRuleOptimization(result RuleOptimization, logic, style []AgentRule, ch
 		return false
 	}
 	for _, note := range result.FieldNotes {
-		if strings.TrimSpace(note.Message) == "" || len(note.Message) > 2000 || len(note.SourceRuleIDs) == 0 {
+		if strings.TrimSpace(note.Message) == "" || len(note.Message) > 2000 || len(note.Action) > 2000 || len(note.Example) > 4000 || len(note.SourceRuleIDs) == 0 {
 			return false
 		}
 		for _, id := range note.SourceRuleIDs {

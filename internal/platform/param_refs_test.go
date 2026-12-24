@@ -35,13 +35,13 @@ func TestResolveParamRefsMapsNamesAndDropsUnknown(t *testing.T) {
 	if len(card.Statements) != 1 || card.Statements[0].When != "{PERIOD} == '{param:month}'" {
 		t.Fatalf("statements %+v", card.Statements)
 	}
-	if len(result.ValidationNotes) != 1 || !strings.Contains(result.ValidationNotes[0], "上月、分析月份-1") || !strings.Contains(result.ValidationNotes[0], "分析月份（month）") {
-		t.Fatalf("notes %q", result.ValidationNotes)
+	if len(result.Advice) != 1 || !strings.Contains(result.Advice[0].Issue, "上月、分析月份-1") || !strings.Contains(result.Advice[0].Issue, "分析月份（month）") {
+		t.Fatalf("notes %q", result.Advice)
 	}
 	// With no parameters at all every reference is unknown.
 	none := engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "x", Assertions: []engine.RuleAssertion{
 		{ID: "a1", Conditions: []engine.AssertionCondition{{Field: "PERIOD", Op: "eq", Value: "{param:month}"}}}}}}}
-	if resolveParamRefs(&none, nil) != 1 || !strings.Contains(none.ValidationNotes[0], "未声明任何参数") {
+	if resolveParamRefs(&none, nil) != 1 || !strings.Contains(none.Advice[0].Issue, "未声明任何参数") {
 		t.Fatalf("no params: %+v", none)
 	}
 }

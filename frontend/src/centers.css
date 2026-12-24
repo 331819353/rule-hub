@@ -64,14 +64,13 @@ button.hub-tile { cursor: pointer; }
 td .hub-code { min-width: 180px; max-width: 410px; }
 .hub-products { margin-block: 16px; container-type: inline-size; }
 .hub-products .actions { gap: 6px; }
-/* 润色规则逐条列出：数据集胶囊在前，规则全文在后，条目之间以细分隔线区分。 */
+/* 润色规则逐条列出：数据集胶囊在前，规则全文在后（放不下时换行），条目之间以细分隔线区分。 */
 .hub-products .rule-product-items { list-style: none; margin: 0; padding: 0; display: grid; }
-.hub-products .rule-product-item { display: flex; align-items: flex-start; gap: var(--space-2); padding-block: 10px; min-width: 0; overflow-wrap: anywhere; }
+.hub-products .rule-product-item { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px var(--space-2); padding-block: 10px; min-width: 0; overflow-wrap: anywhere; }
 .hub-products .rule-product-item + .rule-product-item { border-block-start: 1px solid var(--divider); }
 .hub-products .rule-product-item:first-child { padding-block-start: 0; }
 .hub-products .rule-product-item[data-disabled] { color: var(--muted); }
-.hub-products .rule-product-item .rule-draft-scope { margin-block-start: 1px; max-inline-size: 40%; }
-.hub-products .rule-product-text { flex: 1 1 auto; min-width: 0; }
+.hub-products .rule-product-text { flex: 1 1 14rem; min-width: 0; }
 .hub-products .rule-product-text p { margin: 0; white-space: pre-wrap; line-height: 1.6; }
 /* 润色成果：两列等分网格（计算 | 过滤，展示 | 样式渲染），同一行的面板等高；窄容器改为单列。 */
 .hub-products .rule-products-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: stretch; }
