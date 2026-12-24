@@ -22,7 +22,7 @@ Rule Hub 采用「**确定性 Go 系统能力底座 + Skills/MCP/Service 能力�
 flowchart TD
     subgraph Client["前端与外部调用方"]
         UI["React 管理台"]
-        Caller["外部业务方 / Python SDK / MCP Adapter (结论 / 数据 / 图形卡片)"]
+        Caller["外部业务方 / Python SDK / 对外 MCP (结论 / 数据 / 图形卡片)"]
     end
 
     subgraph SystemBase["Go 系統能力底座 (cmd/rulehub + internal)"]

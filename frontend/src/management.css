@@ -665,3 +665,9 @@ td.release-note { min-inline-size: 8rem; max-inline-size: 14rem; white-space: no
 .rule-product-steps li { line-height: 1.6; }
 .rule-product-op { font-weight: 600; margin-inline-end: var(--space-2); }
 .rule-product-scope { display: inline-block; margin-inline-end: var(--space-2); padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--secondary); font-size: var(--font-caption); }
+
+/* MCP 接入：配置与说明书保持原始换行，说明书较长时在自身区域内滚动。 */
+.mcp-access { display: grid; gap: var(--space-2); min-width: 0; }
+.mcp-access :is(h3, p, ul) { margin: 0; }
+.mcp-access .control-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.mcp-manual { max-height: 420px; overflow: auto; }

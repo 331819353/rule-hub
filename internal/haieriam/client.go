@@ -246,6 +246,15 @@ func (c *Client) Verify(ctx context.Context, grant Grant) error {
 	return nil
 }
 
+// Identify 核对调用方直接提供的访问令牌，返回所属账号。令牌的有效期由 IAM 判断，结果不宜长时间沿用。
+func (c *Client) Identify(ctx context.Context, token string) (string, error) {
+	if !validValue(token, 16<<10) {
+		return "", ErrRejected
+	}
+	account, _, err := c.account(ctx, token)
+	return account, err
+}
+
 func (c *Client) account(ctx context.Context, token string) (string, string, error) {
 	payload, err := c.request(ctx, http.MethodGet, c.AccountURL(), nil, http.Header{"Access-Token": {token}})
 	if err != nil {

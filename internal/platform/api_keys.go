@@ -31,13 +31,15 @@ type apiKey struct {
 	Bindings      map[string]keyBinding `json:"bindings,omitempty"`
 	Password      string                `json:"password,omitempty"`
 	TokenEndpoint string                `json:"tokenEndpoint,omitempty"`
+	// MCPShared 表示对外 MCP 使用这份授权，同时最多一份。
+	MCPShared bool `json:"mcpShared,omitempty"`
 }
 
-const apiKeyColumns = "key_id,label,COALESCE(username,''),key_prefix,topic_scopes,created_at,revoked_at,expires_at,token_version,bindings"
+const apiKeyColumns = "key_id,label,COALESCE(username,''),key_prefix,topic_scopes,created_at,revoked_at,expires_at,token_version,bindings,mcp_shared"
 
 func scanAPIKey(row pgx.Row) (apiKey, error) {
 	var key apiKey
-	err := row.Scan(&key.ID, &key.Name, &key.Username, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt, &key.ExpiresAt, &key.TokenVersion, &key.Bindings)
+	err := row.Scan(&key.ID, &key.Name, &key.Username, &key.Prefix, &key.Topics, &key.CreatedAt, &key.RevokedAt, &key.ExpiresAt, &key.TokenVersion, &key.Bindings, &key.MCPShared)
 	return key, err
 }
 
@@ -74,6 +76,12 @@ func (s *Server) apiKeys(rq *request, parts []string) (any, int, error) {
 	}
 	if len(parts) == 3 && parts[2] == "reset-password" && method == http.MethodPost {
 		return s.resetAPIKeyPassword(rq, parts[1])
+	}
+	if len(parts) == 3 && parts[2] == "mcp" && method == http.MethodGet {
+		return s.mcpAccess(rq, parts[1])
+	}
+	if len(parts) == 3 && parts[2] == "mcp" && (method == http.MethodPost || method == http.MethodDelete) {
+		return s.shareMCP(rq, parts[1], method == http.MethodPost)
 	}
 	if len(parts) == 3 && (parts[2] == "metrics" || parts[2] == "logs") && method == http.MethodGet {
 		var exists bool
@@ -731,10 +739,13 @@ func (s *Server) logAPIKeyCall(rq *request, keyID, topic, operation string, star
 	if rq.agentJob != nil {
 		method = "ASYNC"
 	}
+	if rq.haierAccount != "" {
+		method = "MCP"
+	}
 	_, err := s.store.db.Exec(ctx, `INSERT INTO rulehub_api_key_calls
-		(request_id,key_id,topic_code,operation,method,service_version,topic_version,status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, rq.id, keyID, topic, operation, method,
-		result["serviceVersion"], result["topicVersion"], status, errorCode, time.Since(started).Milliseconds(), started, errorStage, errorMessage, errorDetail, rq.degraded.text())
+		(request_id,key_id,topic_code,operation,method,service_version,topic_version,status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded,caller_account)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NULLIF($16,''))`, rq.id, keyID, topic, operation, method,
+		result["serviceVersion"], result["topicVersion"], status, errorCode, time.Since(started).Milliseconds(), started, errorStage, errorMessage, errorDetail, rq.degraded.text(), rq.haierAccount)
 	if err != nil {
 		slog.Error("API Key call log unavailable", "requestId", rq.id, "error", err)
 	}
@@ -759,12 +770,12 @@ func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 	statusFilter := strings.TrimSpace(query.Get("statusGroup"))
 	kwFilter := strings.ToLower(strings.TrimSpace(query.Get("q")))
 	rows, err := s.store.db.Query(ctx, `SELECT request_id,key_id,topic_code,operation,method,service_version,topic_version,
-		status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded FROM rulehub_api_key_calls
+		status,error_code,duration_ms,called_at,error_stage,error_message,error_detail,degraded,caller_account FROM rulehub_api_key_calls
 		WHERE ($1='' OR key_id=$1)
 		  AND ($2='' OR request_id=$2 OR strpos(lower(request_id), lower($2))>0)
 		  AND ($3='' OR topic_code=$3 OR strpos(lower(topic_code), lower($3))>0)
 		  AND ($4='' OR ($4='2xx' AND status>=200 AND status<300) OR ($4='4xx' AND status>=400 AND status<500) OR ($4='5xx' AND status>=500))
-		  AND ($5='' OR strpos(lower(request_id||' '||key_id||' '||topic_code||' '||operation||' '||coalesce(error_code,'')), $5)>0)
+		  AND ($5='' OR strpos(lower(request_id||' '||key_id||' '||topic_code||' '||operation||' '||coalesce(error_code,'')||' '||coalesce(caller_account,'')), $5)>0)
 		  AND ($6::timestamptz IS NULL OR (called_at,request_id)<($6,$7))
 		ORDER BY called_at DESC,request_id DESC LIMIT $8`, keyID, reqFilter, topicFilter, statusFilter, kwFilter, cursorTime, cursorID, pageSize+1)
 	if err != nil {
@@ -781,17 +792,17 @@ func (s *Server) apiKeyLogs(rq *request, keyID string) (any, int, error) {
 			break
 		}
 		var id, rowKeyID, topic, operation, method string
-		var errorCode, errorStage, errorMessage, errorDetail, degraded *string
+		var errorCode, errorStage, errorMessage, errorDetail, degraded, account *string
 		var serviceVersion, topicVersion *int
 		var status int
 		var duration int64
 		var at time.Time
-		if err := rows.Scan(&id, &rowKeyID, &topic, &operation, &method, &serviceVersion, &topicVersion, &status, &errorCode, &duration, &at, &errorStage, &errorMessage, &errorDetail, &degraded); err != nil {
+		if err := rows.Scan(&id, &rowKeyID, &topic, &operation, &method, &serviceVersion, &topicVersion, &status, &errorCode, &duration, &at, &errorStage, &errorMessage, &errorDetail, &degraded, &account); err != nil {
 			return nil, 0, err
 		}
 		items = append(items, body{"requestId": id, "keyId": rowKeyID, "topicCode": topic, "operation": operation, "method": method,
 			"serviceVersion": serviceVersion, "topicVersion": topicVersion, "status": status, "errorCode": errorCode,
-			"errorStage": errorStage, "errorMessage": errorMessage, "errorDetail": errorDetail, "degraded": degraded,
+			"errorStage": errorStage, "errorMessage": errorMessage, "errorDetail": errorDetail, "degraded": degraded, "callerAccount": account,
 			"durationMs": duration, "calledAt": at})
 		lastTime, lastID = at, id
 	}

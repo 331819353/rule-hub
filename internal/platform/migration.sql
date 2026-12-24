@@ -56,6 +56,10 @@ ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS bindings jsonb;
 ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS username text;
 ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS password_hash text;
 ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 1;
+-- 对外 MCP 使用的授权，所有 Haier 账号共用，同时最多一份有效。
+ALTER TABLE rulehub_api_keys ADD COLUMN IF NOT EXISTS mcp_shared boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS rulehub_api_keys_mcp_shared
+    ON rulehub_api_keys (mcp_shared) WHERE mcp_shared AND revoked_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS rulehub_api_keys_username_unique
     ON rulehub_api_keys (username) WHERE username IS NOT NULL AND username <> '';
 
@@ -79,6 +83,8 @@ ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS error_message text;
 ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS error_detail text;
 -- 调用成功但改用了备用结论时的说明与原因。
 ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS degraded text;
+-- 对外 MCP 调用人的 Haier 账号。授权由所有账号共用，据此区分是谁调用。
+ALTER TABLE rulehub_api_key_calls ADD COLUMN IF NOT EXISTS caller_account text;
 
 CREATE INDEX IF NOT EXISTS rulehub_api_key_calls_key_time
     ON rulehub_api_key_calls (key_id, called_at DESC, request_id DESC);
@@ -279,6 +285,8 @@ CREATE TABLE IF NOT EXISTS rulehub_agent_jobs (
   available_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours',
   UNIQUE(key_id, idempotency_key)
 );
+-- 失败的对外说明，与错误码一起返回给查询任务的调用方。
+ALTER TABLE rulehub_agent_jobs ADD COLUMN IF NOT EXISTS error_message text;
 CREATE INDEX IF NOT EXISTS rulehub_agent_jobs_available ON rulehub_agent_jobs(available_at) WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS rulehub_agent_jobs_expiry ON rulehub_agent_jobs(expires_at);
 

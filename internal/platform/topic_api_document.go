@@ -174,46 +174,55 @@ func (s *Server) buildTopicAPIDocument(t *tenantState, o *object) (topicAPIDocum
 	} else {
 		doc.Name = cmp.Or(nameOf(target.Config), code)
 	}
-	path := subjectAPIPath(o.Code)
 	_, release, cfg := currentTopicService(t, o, "conclusion-services")
 	if release == nil {
 		return doc, nil
 	}
-	view := request{tenant: t}
-	if err := view.useReleaseManifest(release); err != nil {
-		return doc, nil
-	}
 	// 单元与数据集的文档写明实际对外的版本，它可能落后于最新版本。
-	if kind != subjectTopic {
-		doc.Version = cfg.Version
+	if operations, err := s.releaseOperations(t, o.Code, release, cfg); err == nil {
+		doc.Operations = operations
+		if kind != subjectTopic {
+			doc.Version = cfg.Version
+		}
+	}
+	return doc, nil
+}
+
+// releaseOperations 生成一个发行版各接口的说明，内容取自发行版锁定的版本。接口文档与对外 MCP 共用。
+func (s *Server) releaseOperations(t *tenantState, key string, release *version, cfg serviceConfig) ([]topicAPIOperation, error) {
+	view, path := request{tenant: t}, subjectAPIPath(key)
+	if err := view.useReleaseManifest(release); err != nil {
+		return nil, err
 	}
 	if cfg.Dataset != nil {
 		a, _, err := lockedDataset(view.tenant, release)
 		if err != nil {
-			return doc, nil
+			return nil, err
 		}
-		doc.Operations = append(doc.Operations, view.tenant.datasetAPIOperation(a, *cfg.Dataset, path))
-		return doc, nil
+		return []topicAPIOperation{view.tenant.datasetAPIOperation(a, *cfg.Dataset, path)}, nil
 	}
 	topicRelease := cfg.topicReference().storedSnapshot(view.tenant)
 	if topicRelease == nil {
-		return doc, nil
+		return nil, missing()
 	}
 	contract, err := cfg.serviceSearchTopic(view.tenant, topicRelease.Config)
 	if err != nil {
-		return doc, nil
+		return nil, err
 	}
 	op, err := s.topicConclusionAPIOperation(view.tenant, cfg, contract, path)
-	if err == nil {
-		for _, output := range contract.outputs() {
-			item := op.forOutput(output, path)
-			if kind == subjectUnit {
-				item = item.forUnit()
-			}
-			doc.Operations = append(doc.Operations, item)
-		}
+	if err != nil {
+		return nil, err
 	}
-	return doc, nil
+	operations := []topicAPIOperation{}
+	kind, _ := splitSubject(key)
+	for _, output := range contract.outputs() {
+		item := op.forOutput(output, path)
+		if kind == subjectUnit {
+			item = item.forUnit()
+		}
+		operations = append(operations, item)
+	}
+	return operations, nil
 }
 
 func (topic topicConfig) documentParameterGroups(cfg engine.Config, visible func(string) bool) []topicAPIParameterGroup {

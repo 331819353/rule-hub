@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ type mcpToolDefinition struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	InputSchema body   `json:"inputSchema"`
+	// Annotations 是给客户端的提示，如只读；内部工具不填。
+	Annotations body `json:"annotations,omitempty"`
 }
 
 type mcpToolResult struct {
@@ -316,6 +319,17 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 		})
 		return
 	}
+	s.serveMCPProtocol(w, r, "rulehub-mcp-"+domain, sess.handler)
+}
+
+// mcpDocumented 由带使用说明书的处理器实现：握手时返回简要说明，说明书全文作为资源提供。
+type mcpDocumented interface {
+	instructions(ctx context.Context) string
+	manual(ctx context.Context) (string, error)
+}
+
+// serveMCPProtocol 处理一次已通过鉴权的 JSON-RPC 请求，内部与对外的 MCP 端点共用。
+func (s *Server) serveMCPProtocol(w http.ResponseWriter, r *http.Request, name string, handler mcpHandler) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, mcpRequestBodyLimit+1))
 	if err != nil || len(raw) > mcpRequestBodyLimit {
 		writeJSONRPC(w, http.StatusBadRequest, jsonRPCResponse{
@@ -335,20 +349,27 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 		return
 	}
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
+	doc, documented := handler.(mcpDocumented)
+	if documented && strings.HasPrefix(req.Method, "resources/") {
+		result, rpcErr := mcpManualResource(r.Context(), doc, req)
+		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr})
+		return
+	}
 	switch req.Method {
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
 		return
 	case "initialize":
-		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: body{
-				"protocolVersion": mcpProtocolVersion,
-				"capabilities":    body{"tools": body{}},
-				"serverInfo":      body{"name": "rulehub-mcp-" + domain, "version": "1.0.0"},
-			},
-		})
+		result := body{
+			"protocolVersion": negotiateMCPVersion(req.Params),
+			"capabilities":    body{"tools": body{}},
+			"serverInfo":      body{"name": name, "version": "1.0.0"},
+		}
+		if documented {
+			result["capabilities"] = body{"tools": body{}, "resources": body{}}
+			result["instructions"] = doc.instructions(r.Context())
+		}
+		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result})
 		return
 	case "ping":
 		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{
@@ -361,7 +382,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  body{"tools": sess.handler.tools()},
+			Result:  body{"tools": handler.tools()},
 		})
 		return
 	case "tools/call":
@@ -377,18 +398,18 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 			})
 			return
 		}
-		for _, tool := range sess.handler.tools() {
+		for _, tool := range handler.tools() {
 			if tool.Name == params.Name {
 				params.Arguments = decodeEncodedArguments(params.Arguments, tool.InputSchema)
 			}
 		}
 		if acceptsEventStream(r) {
 			writeJSONRPCSSEStream(w, r, req.ID, s.mcpKeepaliveInterval, func(ctx context.Context) mcpToolResult {
-				return sess.handler.call(ctx, params.Name, params.Arguments)
+				return handler.call(ctx, params.Name, params.Arguments)
 			})
 			return
 		}
-		result := sess.handler.call(r.Context(), params.Name, params.Arguments)
+		result := handler.call(r.Context(), params.Name, params.Arguments)
 		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -406,4 +427,42 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, domain string)
 			Error:   &jsonRPCError{Code: -32601, Message: "method not found: " + req.Method},
 		})
 	}
+}
+
+// mcpProtocolVersions 是支持的协议版本，本端点用到的部分在各版本中相同。
+var mcpProtocolVersions = []string{"2024-11-05", mcpProtocolVersion, "2025-06-18", "2025-11-25"}
+
+// negotiateMCPVersion 沿用客户端请求的协议版本，不支持时返回默认版本，由客户端决定是否继续。
+func negotiateMCPVersion(raw json.RawMessage) string {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(raw, &params) == nil && slices.Contains(mcpProtocolVersions, params.ProtocolVersion) {
+		return params.ProtocolVersion
+	}
+	return mcpProtocolVersion
+}
+
+// mcpManualResource 处理资源请求，唯一的资源是使用说明书。
+func mcpManualResource(ctx context.Context, doc mcpDocumented, req jsonRPCRequest) (any, *jsonRPCError) {
+	switch req.Method {
+	case "resources/list":
+		return body{"resources": []body{{"uri": mcpManualURI, "name": "manual", "title": "Rule Hub MCP 使用说明书",
+			"description": "工具用法、当前授权可用的对象与参数、多对象分别传参的示例", "mimeType": "text/markdown"}}}, nil
+	case "resources/templates/list":
+		return body{"resourceTemplates": []body{}}, nil
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal(req.Params, &params) != nil || params.URI != mcpManualURI {
+			return nil, &jsonRPCError{Code: -32002, Message: "resource not found"}
+		}
+		text, err := doc.manual(ctx)
+		if err != nil {
+			return nil, &jsonRPCError{Code: -32603, Message: asProblem(err).Message}
+		}
+		return body{"contents": []body{{"uri": mcpManualURI, "mimeType": "text/markdown", "text": text}}}, nil
+	}
+	return nil, &jsonRPCError{Code: -32601, Message: "method not found: " + req.Method}
 }

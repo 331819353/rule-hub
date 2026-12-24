@@ -72,6 +72,8 @@ type Server struct {
 	// comments 缓存来源表的字段注释，供图形卡片显示中文名称。
 	comments     commentCache
 	tokenLimiter authTokenLimiter
+	// mcpIdentities 短时记住 Haier token 的核对结果，见 mcp_public.go。
+	mcpIdentities mcpIdentityCache
 	// reads 限制单元预览并行读取数据集时多占的平台连接。
 	reads readSlots
 	// outputPlanning 合并同一内容的并发规划，outputPlanFailures 记录最近失败的时间，见 output_plan.go。
@@ -210,6 +212,8 @@ type request struct {
 	resultRows       []resultDataset
 	// apiInputScopes caches writable API request parameters per source for one request.
 	apiInputScopes map[string][]string
+	// haierAccount 是对外 MCP 调用人的 Haier 账号，随调用日志保存；其他调用为空。
+	haierAccount string
 }
 
 func (rq *request) decode(dst any) error {
@@ -289,6 +293,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, http.StatusOK, data)
+		return
+	}
+	if r.URL.Path == mcpPublicPath {
+		s.servePublicMCP(w, r)
 		return
 	}
 	if r.URL.Path == mcpRuleConfigPath {

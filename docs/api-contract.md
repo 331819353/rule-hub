@@ -26,6 +26,7 @@
 | GET | `/api/v1/topics/{topicCode}/executions/{executionId}` | 按执行 ID 重取已完成纯净结论（`{"title","sections"}`，传 `Accept: text/event-stream` 时返回相同 SSE 流；实时复查凭据与表级权限） |
 | — | `/api/v1/units/{unitCode}/…` | 单独对外的分析单元，路径与主题相同（结论、数据、图形卡片、参数、任务、执行结果），见「单元与数据集接口」 |
 | — | `/api/v1/datasets/{datasetCode}/…` | 单独对外的数据集，只有 `data`、`data/parameters`、`data/{executionId}`、`jobs`、`executions` 与 `openapi.json` |
+| POST | `/api/v1/mcp` | 对外 MCP（Streamable HTTP）：以 Haier token 认证，一次可提交多个已授权的对象并分别传参，内含使用说明书，见「对外 MCP」 |
 
 > 原对外规则服务（`/api/v1/topics/{code}/rules*`、`/api/v1/rule-services/*`）、按服务编码访问的加工数据服务（`/api/v1/data-services/*`）以及工作区排错助手（`/api/v1/admin/.../assistant/*`）均已下线。每个主题的「接口文档」按当前发行版列出开放的接口、参数、示例与分享链接。
 
@@ -775,6 +776,49 @@ curl -N -X POST "$RULEHUB_URL/api/v1/topics/inventory/conclusions" \
 
 已开放或已授权给有效 API Key 的数据集修订不能删除，返回 `409 DEPENDENCY_CONFLICT`。
 
+### 对外 MCP
+
+`POST /api/v1/mcp` 是平台内置的 MCP 端点，采用无会话的 Streamable HTTP，不需要在调用方安装程序。可用对象、发行版、数据范围与限流规则同 HTTP 接口，由管理员指定的一份 API Key 决定。
+
+**认证**：只接受 Haier token，写作 `Authorization: Bearer <Haier token>` 或 `Access-Token: <Haier token>`。平台以 `GET /api/oauth/account/info` 向海尔 IAM 核对并取得账号，核对结果沿用 2 分钟。换票账号密码与访问票据不能用于 MCP，HTTP 接口的换票方式不变。
+
+**授权**：所有 Haier 账号共用一份 API Key 授权。管理员在「服务授权 → MCP 接入」中指定，同时只有一份生效；任何持有有效 token 的员工都能读取其中的全部对象。调用日志的方法为 `MCP`，`callerAccount` 为调用人的 Haier 账号。每分钟调用次数与并发数按这份 API Key 合计，由 `RULEHUB_AGENT_REQUESTS_PER_MINUTE`（默认 120）与 `RULEHUB_AGENT_MAX_CONCURRENT`（默认 4）调整。
+
+| 状态 | 错误码 | 含义 |
+| --- | --- | --- |
+| 401 | `HAIER_TOKEN_REQUIRED`、`HAIER_TOKEN_INVALID` | 没有携带 token，或 token 无效、已过期 |
+| 403 | `MCP_NOT_ENABLED` | 管理员还没有指定共用授权 |
+| 503 | `HAIER_IAM_UNAVAILABLE` | 没有配置海尔 IAM，或暂时无法核对 |
+
+管理接口：`GET /api-keys/{keyId}/mcp` 返回接入信息与说明书，`POST` 设为共用授权，`DELETE` 停止使用。
+
+```json
+{"mcpServers": {"rule-hub": {"type": "http", "url": "https://<平台地址>/api/v1/mcp", "headers": {"Authorization": "Bearer <Haier token>"}}}}
+```
+
+| 工具 | 说明 |
+| --- | --- |
+| `get_manual` | 使用说明书：用法、当前授权可用的对象与参数表、按这些对象生成的多对象示例、错误处理 |
+| `list_objects` | 可用的数据集、分析单元与分析主题，以及各自开放的 `output` |
+| `describe_objects` | 一个或多个对象的参数、约束、章节、公开字段与调用示例 |
+| `query_objects` | `calls[]` 每项为 `{id?,kind,code,output,params,…}`，一次最多 10 项，`params` 只作用于所在的一项 |
+| `get_results` | 以 `jobId` 取回后台任务的结果，或以 `executionId`、`resultId`、`page` 翻页 |
+
+说明书同时以资源 `rulehub://manual` 提供，`initialize` 的 `instructions` 含简要用法与可用对象。
+
+```json
+{"calls": [
+  {"id": "华东订单", "kind": "dataset", "code": "orders", "output": "data", "params": {"region": ["华东"]}, "pageSize": 50},
+  {"id": "一月库存", "kind": "unit", "code": "stock", "output": "charts", "params": {"month": "2026-01"}},
+  {"id": "经营结论", "kind": "topic", "code": "operation", "output": "conclusions", "params": {"year": 2026}}
+]}
+```
+
+- 返回 `{results:[{id,kind,code,output,status,…}],summary}`，顺序与提交一致。`status` 为 `succeeded`（`result` 同 HTTP 接口的 JSON）、`running`（`jobId`）或 `failed`（`error` 与改正方法 `hint`）。一项失败不影响其他项，全部失败时 `isError` 为真。
+- 结论始终在后台执行，`waitSeconds`（0–50，默认 40）内没有完成就返回 `running`。数据与图形卡片直接返回，设置 `async: true` 时也改为后台执行。
+- 图形卡片默认不含 `html`，需要时设置 `includeHtml: true`。
+- 每一项计一次调用。未知字段与未声明的参数一律拒绝。
+
 ### Python SDK 与只读 MCP 适配器
 
 仓库 `sdk/rulehub.py` 仅依赖 Python 3.9+ 标准库，传入长期 `username`/`password` 后自动调用 `POST /api/v1/auth/token` 换票并缓存，临近过期或收到 `401` 时自动重新换票重试（也支持直接传入已换取的 `access_token`），自动消费 `text/event-stream` SSE 响应并拼接为结论 HTML `{"answer": "..."}`：
@@ -813,7 +857,7 @@ charts = topic.charts(params={"categories": "冰箱"})["charts"]
 
 对于耗时结论查询，可使用 `topic.query("conclusions", params={}, respond_async=True, idempotency_key="...")`（返回 `202` 任务），再通过 `topic.job(job["jobId"])` 轮询状态并用 `topic.execution(execution_id)` 取回纯净结论 `{"title", "sections"}`。
 
-`sdk/mcp_server.py` 通过 stdio 提供只读结论 MCP 工具（需 Python 3.10+ 与 `pip install -r sdk/requirements-mcp.txt`），启动时注入环境变量 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或 `RULEHUB_ACCESS_TOKEN`），单次响应（含 SSE 流字节）上限 256 KiB：
+支持 HTTP 的 MCP 客户端请直接使用「对外 MCP」。只支持 stdio 的客户端可用 `sdk/mcp_server.py`，它只包含分析主题。该适配器通过 stdio 提供只读结论 MCP 工具（需 Python 3.10+ 与 `pip install -r sdk/requirements-mcp.txt`），启动时注入环境变量 `RULEHUB_URL`、`RULEHUB_USERNAME` 和 `RULEHUB_PASSWORD`（或 `RULEHUB_ACCESS_TOKEN`），单次响应（含 SSE 流字节）上限 256 KiB：
 
 | 工具名 | 说明 |
 | --- | --- |

@@ -102,10 +102,10 @@ func (s *Server) enqueueAgentJob(rq *request, credential apiKey, scope, topic, o
 func (s *Server) agentJobStatus(rq *request, key apiKey, scope, topic, id string) (body, error) {
 	ctx := rq.r.Context()
 	var state, code, op string
-	var runID, errCode *string
+	var runID, errCode, errMessage *string
 	var number int
-	err := s.store.db.QueryRow(ctx, `SELECT status,service_code,operation,service_version,execution_id,error_code FROM rulehub_agent_jobs
-		WHERE job_id=$1 AND key_id=$2 AND scope_id=$3 AND topic_code=$4 AND expires_at>now()`, id, key.ID, scope, topic).Scan(&state, &code, &op, &number, &runID, &errCode)
+	err := s.store.db.QueryRow(ctx, `SELECT status,service_code,operation,service_version,execution_id,error_code,error_message FROM rulehub_agent_jobs
+		WHERE job_id=$1 AND key_id=$2 AND scope_id=$3 AND topic_code=$4 AND expires_at>now()`, id, key.ID, scope, topic).Scan(&state, &code, &op, &number, &runID, &errCode, &errMessage)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, missing()
 	}
@@ -133,6 +133,9 @@ func (s *Server) agentJobStatus(rq *request, key apiKey, scope, topic, id string
 	}
 	if errCode != nil {
 		out["errorCode"] = *errCode
+	}
+	if errMessage != nil {
+		out["errorMessage"] = *errMessage
 	}
 	return out, nil
 }
@@ -226,7 +229,7 @@ func (s *Server) workAgentJob(ctx context.Context, purpose string) error {
 		_, err = s.store.db.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='queued',available_at=now()+interval '5 seconds' WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, j.id, j.attempt)
 	} else {
 		slog.Warn("Agent job failed", "jobId", j.id, "requestId", id, "errorCode", p.Code, "durationMs", time.Since(started).Milliseconds())
-		_, err = s.store.db.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='failed',error_code=$3,payload='{}'::jsonb WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, j.id, j.attempt, p.Code)
+		_, err = s.store.db.Exec(ctx, `UPDATE rulehub_agent_jobs SET status='failed',error_code=$3,error_message=$4,payload='{}'::jsonb WHERE job_id=$1 AND attempt_id=$2 AND status='running'`, j.id, j.attempt, p.Code, p.Message)
 	}
 	return err
 }

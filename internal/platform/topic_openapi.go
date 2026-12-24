@@ -349,7 +349,7 @@ func (s *Server) datasetOpenAPI(rq *request, release *version, base string) (bod
 	paths[base+"/data/parameters"] = body{"get": apiOperation("dataParameters", versions[:1:1], nil,
 		schemaObject(body{"requestId": str, "serviceVersion": num, "topicCode": str, "topicVersion": num, "parameters": schemaArray(body{"type": "object"})}, "requestId", "serviceVersion"))}
 	paths[base+"/jobs/{jobId}"] = body{"get": apiOperation("getJob", []body{endpointParam("jobId", "path", str)}, nil,
-		schemaObject(body{"jobId": str, "status": body{"enum": []string{"queued", "running", "succeeded", "failed"}}, "executionId": str, "errorCode": str}, "jobId", "status"))}
+		schemaObject(body{"jobId": str, "status": body{"enum": []string{"queued", "running", "succeeded", "failed"}}, "executionId": str, "errorCode": str, "errorMessage": str}, "jobId", "status"))}
 	paths[base+"/executions/{executionId}"] = body{"get": apiOperation("getExecution", []body{endpointParam("executionId", "path", str)}, nil, typedResultSchema(outputData))}
 	_, code := splitSubject(cfg.Topic)
 	return openAPIDocument(code, paths), nil

@@ -17,6 +17,7 @@
 | 标准 Skills | `skills/rule-polish/SKILL.md`、`skills/rule-configuration/SKILL.md`、`skills/analysis-topic/SKILL.md` | 声明规则润色（四类规则）、单分析单元结论生成与跨单元主题综合结论的方法论、证据引用与自然中文表达规范 |
 | DeerFlow 智能体服务 | `agent/rulehub_agent/`（底座 `agent/deerflow/`，固定上游版本） | Python + FastAPI 服务，暴露 `POST /internal/v1/agent/run`。`mcp_run.py` 以 DeerFlow 的 `create_deerflow_agent` 建图，中间件负责轮次与退回上限、上下文预算和顺序执行工具；`mcp_client.py` 为 MCP HTTP JSON-RPC 2.0 客户端；`conclusion_stream.py` 产生对外 SSE 结论流 |
 | React 管理台 | `frontend/src/` | 资产管理、分析单元（含规则配置页签：DeerFlow 润色 + 结构化单元结论预览）、分析主题（仅结论输出 + 主题结论预览）、版本与 API Key 管理（无工作区排错助手） |
+| 对外 MCP | `internal/platform/mcp_public.go`、`mcp_public_manual.go`、`mcp_public_manual.md` | `POST /api/v1/mcp`。以 Haier token 认证（`haieriam.Client.Identify`），所有账号共用 `rulehub_api_keys.mcp_shared` 指定的授权，调用日志记录 `caller_account`。工具只负责分派与等待，取数一律经过 `externalTopicKey`，与 HTTP 接口共用授权、限流、参数校验、保存与日志；协议部分与内部 MCP 共用 `serveMCPProtocol`。固定用法改 `mcp_public_manual.md`，对象、参数与示例按授权的发行版生成 |
 | 外部 SDK 与 MCP 适配器 | `sdk/rulehub.py`、`sdk/mcp_server.py` | 零第三方依赖的 Python 仅结论客户端，以及基于官方 MCP Python SDK 的只读 stdio 适配器 |
 
 ## 数据源、登记与授权

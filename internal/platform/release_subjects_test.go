@@ -308,6 +308,10 @@ func TestDatasetRelease(t *testing.T) {
 	if err != nil || len(doc.Operations) != 1 || doc.Operations[0].Path != "/api/v1/datasets/orders/data" || strings.Contains(string(raw), "rows[]."+amountName+`"`) {
 		t.Fatal(string(raw), err)
 	}
+	object := mcpObject{Kind: subjectDataset, Code: "orders", Name: a.Name}.document(release.Version, doc.Operations)
+	if raw, _ := json.Marshal(object); len(object.Fields) != 1 || object.Fields[0].Path != storeName || len(object.Parameters) != 3 || object.Example["params"].(body)["region"] == nil {
+		t.Fatal(string(raw))
+	}
 	spec, err := f.server.keyOpenAPI(&request{tenant: f.tenant, r: httptest.NewRequest("GET", "/api/v1/datasets/orders/openapi.json", nil)}, key, subject)
 	raw, _ = json.Marshal(spec)
 	if err != nil || strings.Contains(string(raw), "conclusions") || strings.Contains(string(raw), "sectionCode\":{\"type\":\"string\"},\"datasetId") || !strings.Contains(string(raw), "datasetVersion") {

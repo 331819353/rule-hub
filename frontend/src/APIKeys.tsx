@@ -1,5 +1,5 @@
-import { Activity, AlarmClock, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plus, RefreshCw, RotateCcw } from 'lucide-react'
-import { useId, useMemo, useRef, useState } from 'react'
+import { Activity, AlarmClock, Gauge, Check, Copy, Eye, KeyRound, Pencil, Plug, Plus, RefreshCw, RotateCcw } from 'lucide-react'
+import { useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { admin, collect, formatTime, withBase, type Collection } from './api'
 import { DialogHeading, Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, InfoPairs, Loading, PageHead, SearchInput, Select, Status, Success, TableScroll, TextInput, useLoad } from './ui'
 
@@ -31,6 +31,8 @@ type APIKey = {
   createdAt: string
   bindings?: Record<string, { callerId?: string; services: Record<string, { versions?: number[] }> }>
   revokedAt?: string
+  /** 对外 MCP 使用这份授权。 */
+  mcpShared?: boolean
 }
 
 type IssuedCredential = {
@@ -62,6 +64,8 @@ type KeyCall = {
   errorDetail?: string
   /** 调用成功但改用了备用结论时的说明与原因。 */
   degraded?: string
+  /** 通过 MCP 调用时的 Haier 账号。 */
+  callerAccount?: string
   durationMs: number
   calledAt: string
 }
@@ -125,6 +129,62 @@ function callStatusTone(status: number) {
   if (status >= 400) return 'warning'
   if (status >= 200 && status < 300) return 'success'
   return 'neutral'
+}
+
+type MCPAccess = { endpoint: string; shared: boolean; iamConfigured: boolean; manual: string; tools: Array<{ name: string; title: string }> }
+
+/** 写进 MCP 客户端的配置。Haier token 由调用人自行填写，平台不保存也不显示。 */
+function mcpConfig(endpoint: string) {
+  return JSON.stringify({ mcpServers: { 'rule-hub': { type: 'http', url: new URL(withBase(endpoint), window.location.origin).href, headers: { Authorization: 'Bearer <Haier token>' } } } }, null, 2)
+}
+
+/** MCP 接入信息：是否为共用授权、客户端配置、可用工具，以及按授权对象生成的使用说明书。 */
+function MCPAccessPanel({ keyId, name, csrf, onChange }: { keyId: string; name: string; csrf: string; onChange: () => void }) {
+  const path = '/api-keys/' + encodeURIComponent(keyId) + '/mcp'
+  const access = useLoad(signal => admin<MCPAccess>(path, { signal }), path)
+  const [copied, setCopied] = useState<'config' | 'manual' | ''>('')
+  const [error, setError] = useState<unknown>()
+  if (access.error) return <ErrorNotice error={access.error} retry={access.reload} />
+  if (!access.data) return <Loading label="正在生成接入信息" />
+  const { endpoint, shared, iamConfigured, manual, tools } = access.data
+  const config = mcpConfig(endpoint)
+  const share = async (method: 'POST' | 'DELETE') => {
+    await admin(path, { method, csrf })
+    access.reload()
+    onChange()
+  }
+  const copy = async (field: 'config' | 'manual', value: string) => {
+    setError(undefined)
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(field)
+    } catch {
+      setCopied('')
+      setError(new Error('无法写入剪贴板，请选中内容手动复制。'))
+    }
+  }
+  const copyButton = (field: 'config' | 'manual', value: string, label: string) => <Button className="compact-button" onClick={() => void copy(field, value)}>
+    {copied === field ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied === field ? '已复制' : label}</Button>
+  return <>
+    <Guidance>调用人使用自己的 Haier token 连接。所有 Haier 账号共用一份授权，一次可选择多个对象，并为每个对象分别填写参数。</Guidance>
+    {!iamConfigured && <Guidance tone="warning">当前环境没有配置海尔 IAM，MCP 暂时不能调用。请在部署配置中填写 IAM 主机与应用凭据。</Guidance>}
+    <section className="mcp-access"><div className="control-row"><h3>共用授权 <Badge tone={shared ? 'success' : 'neutral'}>{shared ? '使用中' : '未使用'}</Badge></h3>
+      {shared ? <ConfirmAction compact danger title="停止 MCP 使用这份授权" description={`停止后，所有 Haier 账号都不能再通过 MCP 调用「${name}」授权的对象，直到重新指定。`}
+        confirmLabel="确认停止" pendingLabel="正在停止…" action={() => share('DELETE')}>停止使用</ConfirmAction>
+        : <ConfirmAction compact title="设为 MCP 共用授权" description={`任何持有有效 Haier token 的员工，都能通过 MCP 读取「${name}」授权的全部对象。已指定其他授权时，会改为使用这一份。`}
+          confirmLabel="确认使用" pendingLabel="正在设置…" action={() => share('POST')}>设为 MCP 共用授权</ConfirmAction>}</div>
+      <p className="muted">对象范围以这份 API Key 勾选的发行版为准，编辑后立即生效。</p></section>
+    <section className="mcp-access"><div className="control-row"><h3>客户端配置</h3>{copyButton('config', config, '复制配置')}</div>
+      <pre className="hub-code">{config}</pre>
+      <p className="muted">把尖括号部分换成自己的 Haier token。token 过期后需要更新。</p></section>
+    <section className="mcp-access"><h3>可用工具</h3>
+      <ul>{tools.map(tool => <li key={tool.name}><code>{tool.name}</code> {tool.title}</li>)}</ul></section>
+    <section className="mcp-access"><div className="control-row"><h3>使用说明书</h3>{copyButton('manual', manual, '复制说明书')}</div>
+      <p className="muted">智能体可以通过 MCP 直接读取，内容随授权的对象更新。</p>
+      <pre className="hub-code mcp-manual" tabIndex={0} aria-label="MCP 使用说明书">{manual}</pre></section>
+    <span className="sr-only" role="status">{copied ? '内容已复制。' : ''}</span>
+    <ErrorNotice error={error} />
+  </>
 }
 
 type KeyMetric = {
@@ -240,7 +300,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
     {!!metrics.data?.items.length && <CallOverview items={metrics.data.items} />}
     {metrics.data && !metrics.data.items.length && <Empty>近 24 小时没有调用。</Empty>}</section>
     <form className="control-row management-toolbar management-log-filter" onSubmit={event => { event.preventDefault(); applySearch() }}>
-      <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、接口或错误码" value={input} onChange={event => setInput(event.target.value)} />
+      <SearchInput label="关键字 / 请求 ID" placeholder="搜索请求 ID、接口、错误码或 Haier 账号" value={input} onChange={event => setInput(event.target.value)} />
       <TextInput label="对象编码" placeholder="按数据集、单元或主题编码过滤" value={topicInput} onChange={event => setTopicInput(event.target.value)} />
       <Select label="状态码" value={statusGroup} onChange={event => {
         const val = event.target.value
@@ -294,6 +354,7 @@ export function APIKeyCalls({ basePath, showKey = false }: { basePath: string; s
             }}>{copiedId === detailCall.requestId ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}{copiedId === detailCall.requestId ? '已复制' : '复制'}</Button></span>],
           ['调用时间', formatTime(detailCall.calledAt)],
           ['API Key ID', <code>{detailCall.keyId || '—'}</code>],
+          ...(detailCall.callerAccount ? [['Haier 账号', <code>{detailCall.callerAccount}</code>] as [string, ReactNode]] : []),
           ['调用对象', <code>{detailCall.topicCode ? subjectText(detailCall.topicCode) : '—'}{detailCall.topicVersion ? ` (v${detailCall.topicVersion})` : ''}</code>],
           ['请求接口', <code>{detailCall.method} {detailCall.operation}</code>],
           ['HTTP 状态码', <Badge tone={callStatusTone(detailCall.status)}>{detailCall.status}</Badge>],
@@ -334,9 +395,12 @@ export function APIKeys({ csrf }: { csrf: string }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const editDialog = useRef<HTMLDialogElement>(null)
   const callsDialog = useRef<HTMLDialogElement>(null)
+  const mcpDialog = useRef<HTMLDialogElement>(null)
+  const [mcpKey, setMcpKey] = useState<APIKey>()
   const dialogTitle = useId()
   const editDialogTitle = useId()
   const callsDialogTitle = useId()
+  const mcpDialogTitle = useId()
 
   const available = catalog.data?.filter(item => !!item.scope && item.apiCallable && item.releases.length > 0) ?? []
   const subjectByKey = useMemo(() => {
@@ -467,7 +531,7 @@ export function APIKeys({ csrf }: { csrf: string }) {
             const stat = metricsByKey.get(key.keyId)
             const successRate = stat && stat.calls > 0 ? Math.round(stat.weightedSuccess / stat.calls) : undefined
             return <tr key={key.keyId}>
-              <th scope="row" className="management-description">{key.name}</th>
+              <th scope="row" className="management-description">{key.name}{key.mcpShared && !key.revokedAt && <> <Badge tone="primary">MCP 共用</Badge></>}</th>
               <td data-label="换票账号" className="management-description"><code>{key.username || (key.prefix ? key.prefix + '…' : '—')}</code></td>
               <td data-label="授权发行版" className="management-description row-description">{Object.keys(key.topics).map(subject => {
                 const { kind, code } = splitSubject(subject)
@@ -490,6 +554,8 @@ export function APIKeys({ csrf }: { csrf: string }) {
               <td data-label="状态"><Status status={key.revokedAt ? 'revoked' : 'active'} /></td>
               <td className="row-actions"><div className="actions management-table-actions">
                 <Button className="compact-button" aria-haspopup="dialog" onClick={() => openCallsDialog(key)}>调用记录</Button>
+                {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`${key.name} 的 MCP 接入`}
+                  onClick={() => { setMcpKey(key); mcpDialog.current?.showModal() }}><Plug size={16} aria-hidden="true" />MCP 接入</Button>}
                 {!key.revokedAt && <Button className="compact-button" aria-haspopup="dialog" aria-label={`编辑 ${key.name}`}
                   onClick={() => openEditDialog(key)}><Pencil size={16} aria-hidden="true" />编辑</Button>}
                 {!key.revokedAt && <ConfirmAction compact title="重置换票密码"
@@ -531,6 +597,17 @@ export function APIKeys({ csrf }: { csrf: string }) {
       </div>
       <div className="dialog-actions">
         <Button onClick={() => callsDialog.current?.close()}>关闭</Button>
+      </div>
+    </dialog>
+
+    <dialog ref={mcpDialog} className="dialog dialog-panes" data-panel="calls"
+      aria-labelledby={mcpDialogTitle} onClose={() => setMcpKey(undefined)}>
+      <DialogHeading id={mcpDialogTitle} icon={Plug}>{mcpKey ? `${mcpKey.name} · MCP 接入` : 'MCP 接入'}</DialogHeading>
+      <div className="fields dialog-body">
+        {mcpKey && <MCPAccessPanel keyId={mcpKey.keyId} name={mcpKey.name} csrf={csrf} onChange={result.reload} key={mcpKey.keyId} />}
+      </div>
+      <div className="dialog-actions">
+        <Button onClick={() => mcpDialog.current?.close()}>关闭</Button>
       </div>
     </dialog>
 

@@ -47,7 +47,7 @@ curl -fsS http://127.0.0.1:18080/healthz
 | 用途 | 环境变量 | 说明 |
 | --- | --- | --- |
 | 平台项目 Schema | `RULEHUB_DB_SCHEMA` | 必填，本机为 `rulehub`。允许 1–63 个英文字母、数字或下划线，首字符不能为数字。保留大小写，禁止 `public`、`information_schema` 和 `pg_` 前缀。日常连接搜索顺序为项目 Schema、`public` |
-| 管理台 IAM 登录 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员 |
+| 管理台 IAM 登录与对外 MCP 认证 | `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET`（或 `HAIER_IAM_CLIENT_SECRET_FILE`） | `HAIER_IAM_REDIRECT_URI` 默认 `http://127.0.0.1:<端口>/idp/callback`；`HAIER_IAM_ADMIN_ACCOUNT` 用于指定首位平台管理员。未配置时对外 MCP 返回 503 |
 | 共用推理模型网关 | `RULEHUB_PI_MODEL_URL`、`RULEHUB_PI_MODEL`、`RULEHUB_PI_MODEL_API_KEY`（或 `RULEHUB_PI_MODEL_API_KEY_FILE`） | OpenAI 兼容对话接口地址、模型名与密钥（支持以 `/v1` 结尾或不带 `/v1` 的地址，如 `https://api.deepseek.com`）。变量名沿用迁移前的命名。同时传给 `agent` 和 `rulehub` |
 | 智能体专用模型（可选） | `RULEHUB_AGENT_MODEL_URL`、`RULEHUB_AGENT_MODEL`、`RULEHUB_AGENT_MODEL_API_KEY`（或 `_FILE`） | 未设置时逐项回退到上一行的 `RULEHUB_PI_MODEL_*`。单轮输出上限 32768、上下文窗口 131072 写在 `agent/config.yaml` |
 | 模型思考开关（可选） | `RULEHUB_PI_MODEL_THINKING`，智能体可用 `RULEHUB_AGENT_MODEL_THINKING` 单独指定 | `selective`（默认）智能体只在规划与纠错的轮次思考，其余轮次及 Go 固定模型不思考；`off` 全部关闭，已有 `.env` 写了 `off` 时须改为 `selective` 才会区分；`auto` 不带开关，沿用网关默认行为。网关不认识开关时自动去掉。日志出现 `hidden reasoning` 警告时，说明网关仍在思考，须在网关侧关闭 |
