@@ -17,13 +17,13 @@ import openai
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.models.openai_response import STREAM_TRUNCATED_METADATA_KEY
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
 from rulehub_agent.conclusion_stream import ConclusionHtmlStream, ConclusionStreamParser, conclusion_answer_html, public_conclusion
 from rulehub_agent import mcp_run
 from rulehub_agent.mcp_client import McpTool
-from rulehub_agent.mcp_run import RunEvents, RunFailure, RunRequest, RunState, run_mcp_skill
+from rulehub_agent.mcp_run import SOFT_CONTEXT_SHARE, SOFT_KEEP_RECENT, prune_tool_results, RunEvents, RunFailure, RunRequest, RunState, run_mcp_skill
 
 
 def new_guard(fallbacks: tuple[Any, ...] = (), threshold: int = 10) -> LLMErrorHandlingMiddleware:
@@ -660,6 +660,24 @@ async def repeated_errors() -> None:
     assert mcp.calls[-1][0] == "submit_recompute" and said(model.seen[-1], "得到的都是同样的错误")
 
 
+def soft_context_limit() -> None:
+    """对话较长时提前省略较早的普通结果：任务上下文与最近几条保留，之后几轮省略的内容不变。"""
+    def result(i: int, name: str = "query_dataset") -> ToolMessage:
+        return ToolMessage(content="x" * 8000, name=name, tool_call_id=f"t{i}")
+    messages = [result(0, "get_unit_context"), *(result(i) for i in range(1, 16))]
+    dropped: set[str] = set()
+    budget = 50_000
+    out, tokens, pruned = prune_tool_results(messages, budget, {"get_unit_context"}, {"submit"}, {}, dropped)
+    assert pruned == len(dropped) > 0 and tokens < budget * SOFT_CONTEXT_SHARE
+    assert out[0] is messages[0] and out[-SOFT_KEEP_RECENT:] == messages[-SOFT_KEEP_RECENT:]
+    first = set(dropped)
+    again, _, _ = prune_tool_results([*messages, result(16)], budget, {"get_unit_context"}, {"submit"}, {}, dropped)
+    assert dropped == first and [m.content for m in again[:len(out)]] == [m.content for m in out]
+    # 没有超过软上限时不省略；不传 dropped 时只按预算处理。
+    assert prune_tool_results(messages[:4], budget, set(), set(), {}, set())[2] == 0
+    assert prune_tool_results(messages, budget, set(), set(), {})[2] == 0
+
+
 def repeated_calls() -> None:
     """重复识别：同一结果第二次被沿用起终止；不同结果各自计数；参数与结果都相同的其他调用第二次起提示。"""
     tools = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "process_dataset", "submit_unit_conclusion")]
@@ -668,6 +686,14 @@ def repeated_calls() -> None:
     assert run.reuse_stop({"dataset": "p1", "reused": True}) == ""
     assert run.reuse_stop({"dataset": "p2", "reused": True}) == ""
     assert "p1" in run.reuse_stop({"dataset": "p1", "reused": True})
+    # 提示停止后再次重交、且整轮没有新内容，立即停止；同一轮另有新内容时不停止。
+    assert run.reuse_stop({"dataset": "p1", "reused": True})
+    run.turn_fresh = True
+    run.settle_turn()
+    assert not run.looped
+    assert run.reuse_stop({"dataset": "p1", "reused": True})
+    run.settle_turn()
+    assert run.looped
     assert run.repeat_notice("verify_processing", {}, False, "a") == ""
     assert run.repeat_notice("verify_processing", {}, False, "b") == ""
     assert "第 2 次" in run.repeat_notice("verify_processing", {}, False, "b")
@@ -914,6 +940,7 @@ async def abandoned_run() -> None:
 async def main() -> None:
     parser_roundtrip()
     repeated_calls()
+    soft_context_limit()
     await happy_path()
     await preload_fallback()
     await unauthorized()

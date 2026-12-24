@@ -87,6 +87,11 @@ ACTIVITY_BYTES = 1800
 CONTEXT_WINDOW = 131_072
 MAX_OUTPUT_TOKENS = 32_768
 KEEP_RECENT_RESULTS = 3
+# 每一轮都会重发全部对话，轮次多时累计输入远大于窗口。对话超过预算的 SOFT_CONTEXT_SHARE 就开始省略较早的工具结果，
+# 一次省到 SOFT_TRIM_SHARE，之后若干轮前缀不变，可以命中模型的前缀缓存。任务上下文与最近几条结果不在此时省略。
+SOFT_CONTEXT_SHARE = 0.6
+SOFT_TRIM_SHARE = 0.35
+SOFT_KEEP_RECENT = 6
 MIN_PRUNABLE_CHARS = 600
 
 SKILL_LABELS = {
@@ -357,42 +362,59 @@ def _message_text(message: Any) -> str:
     return "".join(part.get("text", "") for part in content if isinstance(part, dict))
 
 
-def prune_tool_results(messages: list, budget: int, pinned: set[str], kept: set[str], call_args: dict[str, Any]) -> tuple[list, int, int]:
-    """超出预算时把较早的工具结果替换为占位符：先非上下文读取，再上下文读取；最近 3 条与提交结果不动。
+def prune_tool_results(messages: list, budget: int, pinned: set[str], kept: set[str], call_args: dict[str, Any],
+                       dropped: set[str] | None = None) -> tuple[list, int, int]:
+    """对话过长时把较早的工具结果替换为占位符，返回 (消息列表, 估算 token 数, 替换条数)。不修改传入的消息对象。
 
-    返回 (消息列表, 估算 token 数, 替换条数)。不修改传入的消息对象。
+    分两级：超过预算的 SOFT_CONTEXT_SHARE 时，只省略较早的普通结果；仍超过预算时，再依次省略其余普通结果与上下文读取，
+    最近 3 条与提交结果始终不动。dropped 保存已省略的调用编号，使各轮省略的内容一致；不传时只按预算处理。
+    """
+    out, tokens, pruned = list(messages), 0, 0
+    if dropped is not None:
+        out, tokens, pruned = _omit_results(out, 0, pinned | kept, call_args, 0, only=dropped)
+        if tokens > budget * SOFT_CONTEXT_SHARE:
+            out, tokens, more = _omit_results(out, int(budget * SOFT_TRIM_SHARE), pinned | kept, call_args, SOFT_KEEP_RECENT, dropped=dropped)
+            pruned += more
+    for skipped in (pinned | kept, kept):
+        out, tokens, more = _omit_results(out, budget, skipped, call_args, KEEP_RECENT_RESULTS, dropped=dropped)
+        pruned += more
+    return out, tokens, pruned
+
+
+def _omit_results(messages: list, budget: int, skipped: set[str], call_args: dict[str, Any], keep: int,
+                  only: set[str] | None = None, dropped: set[str] | None = None) -> tuple[list, int, int]:
+    """从最早的工具结果开始替换，直到不超过 budget。skipped 是不替换的工具，keep 是保留的最近条数。
+
+    only 限定只替换这些调用编号；本次替换的编号写入 dropped。已经是占位符的结果很短，不会重复替换。
     """
     sizes = [count_tokens_approximately([m]) for m in messages]
     tokens = sum(sizes)
-    if tokens <= budget:
-        return messages, tokens, 0
     results = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
-    protected = set(results[-KEEP_RECENT_RESULTS:])
+    protected = set(results[-keep:]) if keep else set()
     out = list(messages)
     pruned = 0
-    for pass_pinned in (False, True):
-        for i in results:
-            if tokens <= budget:
-                break
-            message = out[i]
-            name = message.name or ""
-            if i in protected or name in kept or (name in pinned) != pass_pinned:
-                continue
-            length = len(_message_text(message))
-            if length < MIN_PRUNABLE_CHARS:
-                continue
-            args = summarize_args(call_args.get(message.tool_call_id))
-            placeholder = message.model_copy(update={"content": (
-                f"[为控制上下文长度，已省略这次「{name}」调用的较早结果（约 {length} 字符）"
-                f"{'；调用参数：' + args if args else ''}。数据仍保存在平台，需要时请用相同工具重新读取"
-                "（加工结果集可按编号用 query_dataset 查询），不要凭记忆引用其中的数字。]")})
-            out[i] = placeholder
-            size = count_tokens_approximately([placeholder])
-            tokens += size - sizes[i]
-            sizes[i] = size
-            pruned += 1
+    for i in results:
         if tokens <= budget:
             break
+        message = out[i]
+        name = message.name or ""
+        if i in protected or name in skipped or only is not None and message.tool_call_id not in only:
+            continue
+        length = len(_message_text(message))
+        if length < MIN_PRUNABLE_CHARS or getattr(message, "additional_kwargs", {}).get("omitted"):
+            continue
+        args = summarize_args(call_args.get(message.tool_call_id))
+        placeholder = message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "omitted": True}, "content": (
+            f"[为控制上下文长度，已省略这次「{name}」调用的较早结果（约 {length} 字符）"
+            f"{'；调用参数：' + args if args else ''}。数据仍保存在平台，需要时请用相同工具重新读取"
+            "（加工结果集可按编号用 query_dataset 查询），不要凭记忆引用其中的数字。]")})
+        out[i] = placeholder
+        size = count_tokens_approximately([placeholder])
+        tokens += size - sizes[i]
+        sizes[i] = size
+        pruned += 1
+        if dropped is not None:
+            dropped.add(message.tool_call_id)
     return out, tokens, pruned
 
 
@@ -470,10 +492,13 @@ class RunState:
         self.turn_repeated_error = False  # 本轮是否再次出现已有的错误
         self.repeat_error_turns = 0  # 已连续多少轮只有重复的错误
         self.reused: dict[str, int] = {}  # 结果集编号 → 被原样重交而沿用的次数
+        self.turn_looped = False  # 本轮是否在提示停止之后仍重交相同加工
+        self.looped = False  # 整轮只有这样的重交，应立即停止
         self.same_results: dict[str, tuple[str, int]] = {}  # 调用参数 → (上次结果, 连续得到相同结果的次数)
         self.call_args: dict[str, Any] = {}
         self.budget_tokens = 10**9
         self.pruned = 0
+        self.dropped: set[str] = set()  # 已从发送内容中省略结果的调用编号
         self.overflow_retries = 0
         self.thinking = False  # 本轮是否思考
         self.thinking_turns = 0  # 已思考的轮次数
@@ -587,6 +612,7 @@ class RunState:
         self.reused[dataset] = self.reused.get(dataset, 0) + 1
         if self.reused[dataset] < 2:
             return ""
+        self.turn_looped = self.turn_looped or self.reused[dataset] > 2
         return (f"已连续提交与 {dataset} 完全相同的加工步骤，结果不会改变，请停止加工。{dataset} 符合规则原文时直接撰写并提交结论，"
                 "未通过的核对项由平台标注并交规则作者确认；确需修正时必须改变步骤。")
 
@@ -615,7 +641,8 @@ class RunState:
         elif self.turn_repeated_error:
             self.repeat_error_turns += 1
             self.rethink = True
-        self.turn_fresh = self.turn_repeated_error = False
+        self.looped = self.turn_looped and not self.turn_fresh
+        self.turn_fresh = self.turn_repeated_error = self.turn_looped = False
 
     def record(self, name: str, error: str = "") -> None:
         """记录一次工具调用。轨迹有上限，错误只留开头。"""
@@ -667,6 +694,10 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.failure = "stalled"
             return {"jump_to": "end"}
         run.settle_turn()
+        if run.looped:
+            run.log("已提示停止后仍提交完全相同的加工步骤，停止本次运行。", "executing")
+            run.failure = "stalled"
+            return {"jump_to": "end"}
         if run.repeat_error_turns >= REPEAT_ERROR_TURNS:
             run.log("模型反复提交同样被拒绝的调用，停止本次运行。", "executing")
             run.failure = "stalled"
@@ -815,9 +846,9 @@ class RuleHubRunMiddleware(AgentMiddleware):
             request = request.override(model=request.model.with_thinking(run.thinking and not run.timeouts))
         pinned = {run.context_tool, *CONTEXT_READ_TOOLS}
         kept = {run.submit_tool}
-        messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
+        messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args, run.dropped)
         if pruned > run.pruned:
-            run.log(f"对话内容接近模型上下文上限，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
+            run.log(f"对话内容较长，已省略 {pruned} 条较早的工具结果（数据仍可重新读取）。", "executing")
             run.pruned = pruned
         while True:
             try:
@@ -834,8 +865,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
                 run.budget_tokens = min(run.budget_tokens, int(sent * OVERFLOW_SHRINK_RATIO))
                 if run.overflow_retries >= MAX_OVERFLOW_RETRIES:
                     raise self._give_up("context_overflow", exc) from exc
-                messages, _, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args)
-                if not pruned:
+                messages, tokens, pruned = prune_tool_results(list(request.messages), run.budget_tokens, pinned, kept, run.call_args, run.dropped)
+                if tokens >= sent:
                     raise self._give_up("context_overflow", exc) from exc
                 run.overflow_retries += 1
                 run.pruned = max(run.pruned, pruned)
