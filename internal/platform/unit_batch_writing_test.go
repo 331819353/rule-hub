@@ -37,19 +37,19 @@ func tablesIn(plans []unitGroupPlan) string {
 	return strings.Join(out, "|")
 }
 
-// TestPlanBatches: 超过 5 张结果表才分批，每张表恰好出现一次，须比较的表同批，行数多的表减少每批张数。
+// TestPlanBatches: 超过 12 张结果表才分批，每张表恰好出现一次，须比较的表同批，行数多的表减少每批张数。
 func TestPlanBatches(t *testing.T) {
-	if plans := batchHandler(t, 5).planBatches(); plans != nil {
-		t.Fatalf("five tables fit one session: %+v", plans)
+	if plans := batchHandler(t, 12).planBatches(); plans != nil {
+		t.Fatalf("twelve tables fit one session: %+v", plans)
 	}
-	if got := tablesIn(batchHandler(t, 12).planBatches()); got != "p1,p2,p3,p4,p5|p6,p7,p8,p9,p10|p11,p12" {
+	if got := tablesIn(batchHandler(t, 13).planBatches()); got != "p1,p2,p3,p4,p5|p6,p7,p8,p9,p10|p11,p12,p13" {
 		t.Fatalf("plans = %s", got)
 	}
 
-	related := batchHandler(t, 7)
-	related.job.optimization.LogicCards[4].Instruction = "与主题7表关联后汇总"
+	related := batchHandler(t, 13)
+	related.job.optimization.LogicCards[4].Instruction = "与主题13表关联后汇总"
 	plans := related.planBatches()
-	if i := slices.IndexFunc(plans, func(p unitGroupPlan) bool { return slices.Contains(p.Tables, "p5") }); i < 0 || !slices.Contains(plans[i].Tables, "p7") {
+	if i := slices.IndexFunc(plans, func(p unitGroupPlan) bool { return slices.Contains(p.Tables, "p5") }); i < 0 || !slices.Contains(plans[i].Tables, "p13") {
 		t.Fatalf("related tables were separated: %s", tablesIn(plans))
 	}
 	// 一条规则比较全部数据集时无法放在同一批，仍须照常分批。
@@ -59,11 +59,11 @@ func TestPlanBatches(t *testing.T) {
 		t.Fatal("a rule over every table must not disable batching")
 	}
 
-	wide := batchHandler(t, 6)
+	wide := batchHandler(t, 13)
 	for _, p := range wide.processed[:3] {
 		p.Rows = slices.Repeat(p.Rows, batchWideRows)
 	}
-	if got := tablesIn(wide.planBatches()); got != "p1,p2|p3,p4,p5,p6" {
+	if got := tablesIn(wide.planBatches()); got != "p1,p2|p3,p4,p5,p6|p7,p8,p9,p10,p11|p12,p13" {
 		t.Fatalf("wide tables = %s", got)
 	}
 
@@ -81,32 +81,32 @@ func TestPlanBatches(t *testing.T) {
 
 // TestHandOff: 加工通过后，提交即转入分批；加工未完成、表不多、时间不足或最后一次提交时按普通提交处理。
 func TestHandOff(t *testing.T) {
-	h := batchHandler(t, 6)
+	h := batchHandler(t, 13)
 	offer, _ := verify(t, h, `{}`)["batchWriting"].(body)
-	if offer == nil || offer["batches"] != 2 {
+	if offer == nil || offer["batches"] != 3 {
 		t.Fatalf("verify should offer batches: %+v", offer)
 	}
 	out := okBody(t, callTool(t, h, "submit_unit_conclusion", offer["submit"]))
-	if out["accepted"] != true || len(h.handedOver()) != 2 || h.acceptedReport() != nil {
+	if out["accepted"] != true || len(h.handedOver()) != 3 || h.acceptedReport() != nil {
 		t.Fatalf("hand-off = %+v", out)
 	}
 
-	small := batchHandler(t, 5)
+	small := batchHandler(t, 12)
 	if verify(t, small, `{}`)["batchWriting"] != nil {
-		t.Fatal("five tables need no batches")
+		t.Fatal("twelve tables need no batches")
 	}
 
-	unfinished := newRuleConfigMCPHandler(variedJob(6))
+	unfinished := newRuleConfigMCPHandler(variedJob(13))
 	if res := callTool(t, unfinished, "submit_unit_conclusion", offer["submit"]); !res.IsError || unfinished.handedOver() != nil {
 		t.Fatal("missing calculations must be sent back, not handed off")
 	}
 
-	late := batchHandler(t, 6)
+	late := batchHandler(t, 13)
 	late.unitDeadline = time.Now().Add(time.Minute)
 	if late.batchOffer() != nil {
 		t.Fatal("no time for batches")
 	}
-	final := batchHandler(t, 6)
+	final := batchHandler(t, 13)
 	if _, handled := final.handOff(context.Background(), json.RawMessage(`{"platformFinalSubmission":true}`)); handled {
 		t.Fatal("a final submission is delivered as written")
 	}
@@ -114,7 +114,7 @@ func TestHandOff(t *testing.T) {
 
 // TestBatchStage: 一批只看到本批的表与前面各批的摘要，不能加工；数字没有出处时只退回本批，次数用尽后保存并注明。
 func TestBatchStage(t *testing.T) {
-	h := batchHandler(t, 7)
+	h := batchHandler(t, 13)
 	h.groupPlans = h.planBatches()
 	first, second := h.batchView(h.groupPlans[0]), h.batchView(h.groupPlans[1])
 	if res := callTool(t, first, "process_dataset", body{}); !res.IsError {
@@ -129,7 +129,7 @@ func TestBatchStage(t *testing.T) {
 
 	ctx := okBody(t, second.getUnitContext())
 	tables := ctx["processedDatasets"].([]body)
-	if len(tables) != 2 || tables[0]["id"] != "p6" || len(tables[0]["rows"].([]body)) != 2 || len(ctx["datasets"].([]body)) != 0 || ctx["structureRequirement"] != nil {
+	if len(tables) != 5 || tables[0]["id"] != "p6" || len(tables[0]["rows"].([]body)) != 2 || len(ctx["datasets"].([]body)) != 0 || ctx["structureRequirement"] != nil {
 		t.Fatalf("batch context = %+v", ctx)
 	}
 	earlier := ctx["stage"].(body)["earlierBatches"].([]body)
@@ -160,7 +160,7 @@ func TestBatchStage(t *testing.T) {
 
 // TestRunBatchedWriting: 各批依次执行，失败的一批交给成稿补写；成稿失败时交付已保存的内容并注明。
 func TestRunBatchedWriting(t *testing.T) {
-	h := batchHandler(t, 12)
+	h := batchHandler(t, 13)
 	plans := h.planBatches()
 	finalFails := false
 	var order []string
@@ -207,7 +207,7 @@ func TestRunBatchedWriting(t *testing.T) {
 
 // TestCompiledFinalFailure: 已发布的单元成稿失败时返回错误，由调用方改用核对过的指标表。
 func TestCompiledFinalFailure(t *testing.T) {
-	job := variedJob(6)
+	job := variedJob(13)
 	job.compiled, job.orchestrating = true, false
 	h := newRuleConfigMCPHandler(job)
 	run := func(_ context.Context, stage *ruleConfigMCPHandler, label string, _ []string) (*topicConclusionReport, error) {
@@ -225,15 +225,15 @@ func TestCompiledFinalFailure(t *testing.T) {
 
 // TestCompiledBatches: 已发布的算子链结果直接按表分批，批次上下文只含本批数据行。
 func TestCompiledBatches(t *testing.T) {
-	job := variedJob(6)
+	job := variedJob(13)
 	job.compiled, job.orchestrating = true, false
 	h := newRuleConfigMCPHandler(job)
 	h.groupPlans = h.planBatches()
-	if got := tablesIn(h.groupPlans); got != "d1,d2,d3,d4,d5|d6" {
+	if got := tablesIn(h.groupPlans); got != "d1,d2,d3,d4,d5|d6,d7,d8,d9,d10|d11,d12,d13" {
 		t.Fatalf("plans = %s", got)
 	}
-	datasets := okBody(t, h.batchView(h.groupPlans[1]).getUnitContext())["datasets"].([]body)
-	if len(datasets) != 1 || datasets[0]["id"] != "d6" || len(datasets[0]["sampleRows"].([]body)) != 3 {
+	datasets := okBody(t, h.batchView(h.groupPlans[2]).getUnitContext())["datasets"].([]body)
+	if len(datasets) != 3 || datasets[0]["id"] != "d11" || len(datasets[0]["sampleRows"].([]body)) != 3 {
 		t.Fatalf("datasets = %+v", datasets)
 	}
 	for _, ds := range okBody(t, h.batchFinalView().getUnitContext())["datasets"].([]body) {

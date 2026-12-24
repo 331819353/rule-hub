@@ -337,7 +337,7 @@ func TestRunProcessingPlan(t *testing.T) {
 
 // TestWriteWholeAfterPlan: 结果表很多时由一个会话撰写，核验不再提示分批；数量适中时照常分批。
 func TestWriteWholeAfterPlan(t *testing.T) {
-	for n, whole := range map[int]bool{12: false, 60: true} {
+	for n, whole := range map[int]bool{13: false, 60: true} {
 		h := newProcessingPlanHandler(newRuleConfigMCPHandler(planJob(n)))
 		runPlan(h, planTotals, planLevels)
 		okBody(t, h.call(t.Context(), "submit_processing_plan", json.RawMessage(`{}`)))

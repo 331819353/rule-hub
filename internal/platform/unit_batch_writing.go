@@ -23,7 +23,10 @@ import (
 // 各批沿用分组发现的保存与读取方式（unitGroupFinding），批次编号即分组编号。
 
 const (
-	// batchTables 是一批的结果表数量，结果表超过这个数量时启用分批撰写。
+	// batchMoreThan 是启用分批撰写的门槛：结果表超过这个数量才分批。
+	// 实测 6 张与 12 张时由一个会话撰写同样能通过核对，分批反而使总用时增加到约 3 至 4 倍。
+	batchMoreThan = 12
+	// batchTables 是一批的结果表数量。
 	batchTables = 5
 	// batchWideRows 是一张表的行数界限，超过时按两张计，避免一批的内容过多。
 	batchWideRows = 200
@@ -112,11 +115,11 @@ func (h *ruleConfigMCPHandler) resultTables() []batchTable {
 	return out
 }
 
-// planBatches 把结果表分批，不超过一批时返回 nil。规则要求关联或比较的表尽量放在同一批；
+// planBatches 把结果表分批，不超过 batchMoreThan 张时返回 nil。规则要求关联或比较的表尽量放在同一批；
 // 这样的表多于一批时只能拆开，跨批比较由成稿阶段用原结果表计算。
 func (h *ruleConfigMCPHandler) planBatches() []unitGroupPlan {
 	tables := h.resultTables()
-	if len(tables) <= batchTables {
+	if len(tables) <= batchMoreThan {
 		return nil
 	}
 	names := map[string]string{}

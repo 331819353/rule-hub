@@ -20,7 +20,7 @@ description: Execute unit-level business analysis for a Rule Hub rule configurat
      - `stage.kind = "group"`：只负责 `stage.rules` 列出的逻辑规则（`polishedRules.logicCards` 也只含这些规则）。只为这些规则加工与核验，用 `submit_unit_conclusion` 提交**本组的分析发现**（中间稿，不必落实样式规则）；不要处理其他规则。其他分组同时在运行，加工结果集编号会交错：本组最多同时使用 20 个自己建立的结果集，`replaces` 只能替换本组建立的结果集，不要替换其他分组的。
      - `stage.kind = "group"` 且带有 `stage.otherDatasets`：本单元按数据集拆分，本组只负责 `datasets` 列出的数据集及其适用的全部规则，包括展示规则（`S` 编号）与指标（`M` 编号）。`otherDatasets` 由其他分组负责，只在规则要求关联时读取，不要为它们加工，也不要在发现中描述它们。
      - `stage.kind = "merge"`：各分组已加工、核验并提交了分组发现。先看 `groupFindings`：已附 `sections` 时直接使用，只有索引时用 `get_group_findings(group)` 逐组读取。`processedDatasets` 已附结果行时直接引用，不要重新查询。然后整合成一份完整、不重复的单元结论，落实样式规则后提交；分组发现中的数字已登记在数字台账中，可直接沿用，不必重新查询或重算；分组的计算结果（`get_group_findings` 返回的 `computed`）可直接以 `{c…}` 引用，只为整合时新出现的派生数字调用 `compute`。分组建立的加工结果集（`processedDatasets` 中的 `p` 编号）可在需要核对或补充时查询与引用。`missingGroups` 列出的分组未产出发现，需在本阶段自行为其规则加工核验或在 `waivers` 中说明原因。汇总提交按全部规则核验。
-     - **结果表超过 5 张时分批撰写**：
+     - **结果表超过 12 张时分批撰写**：
        - 加工会话中 `verify_processing` 返回 `batchWriting` 时，加工已完成，结论由平台安排后续会话分批撰写。直接按其 `submit` 调用 `submit_unit_conclusion`（`sections` 与 `references` 填空数组）结束本次会话，不要撰写板块，也不要继续查询。
        - `stage.kind = "batch"`：只写 `stage.notice` 列出的结果表，每张都要写到。结果行在 `processedDatasets`（或 `datasets` 的 `sampleRows`）中，行数不全时用 `query_dataset` 补读。写出设计思路关心的数值、对比、异常与规则标签，核对数字后提交；内容会保存，不必写总体结论，也不必填写 `designBasis`。`stage.earlierBatches` 只用于保持说法一致，不要据此推算数字。
        - `stage.kind = "merge"` 且 `stage.batched` 为真：依据 `groupFindings` 中各批已核对的内容，按设计思路写出完整结论。跨批的排名、合计、差额与占比用 `query_dataset` 与 `compute` 从原结果表计算，不能根据各批文字推算；`missingGroups` 列出的表须先查询再写入。
