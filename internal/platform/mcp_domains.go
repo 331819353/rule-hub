@@ -1051,6 +1051,7 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if h.job.orchestrating || h.independent {
 		reuse = &h.reuse
 	}
+	args.ctx = h.job.ctx
 	result, err := executeProcessPlan(nextProcessedID(count), input, args, h.resolveDataset, reuse)
 	if err != nil {
 		return mcpToolError(body{"error": err.Error() + h.existingFieldSource(input.ID, err)})
@@ -1058,7 +1059,7 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	// 只执行原计划和候选计划各一次。采用已比对的实例，保证保存的正是核验过的行。
 	var composed []string
 	if raw, names := h.job.scripts.useComposites(rawArgs); len(names) > 0 && !usesScript(args.Steps) {
-		var alternative mcpProcessDatasetArgs
+		alternative := mcpProcessDatasetArgs{ctx: h.job.ctx}
 		if json.Unmarshal(raw, &alternative) == nil && substituteParamSteps(alternative.Steps, h.job.params) == nil && h.job.scripts.bind(alternative.Steps) == nil {
 			candidate, e := executeMCPProcessWith(result.ID, input, alternative, h.resolveDataset)
 			if e == nil && equivalentProcessing(result, candidate) {
@@ -1860,6 +1861,7 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 	if err := substituteParamConditions(args.Filters, h.job.params); err != nil {
 		return mcpToolError(body{"error": "filters: " + err.Error()})
 	}
+	args.ctx = h.job.ctx
 	res, err := executeMCPDatasetQuery(ds, args)
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})

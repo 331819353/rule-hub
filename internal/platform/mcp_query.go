@@ -2,6 +2,7 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -56,6 +57,8 @@ type mcpQueryDatasetArgs struct {
 	Limit   *int               `json:"limit,omitempty"`
 	Offset  *int               `json:"offset,omitempty"`
 	Sample  *int               `json:"sample,omitempty"`
+	// ctx 供执行引擎响应取消，不来自请求。
+	ctx context.Context
 }
 
 type indexedRow struct {
@@ -141,16 +144,11 @@ func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (bo
 		return nil, fmt.Errorf("filters: %w", err)
 	}
 
-	matched := make([]indexedRow, 0, len(ds.Rows))
-	for idx, row := range ds.Rows {
-		if matchConditions(row, filters, false) {
-			matched = append(matched, indexedRow{rowNum: idx + 1, data: row})
-		}
-	}
+	q := mcpQueryPlan{filters: filters, offset: offset, limit: limit}
 
 	// Aggregate / GroupBy mode
 	if len(args.GroupBy) > 0 || len(args.Metrics) > 0 {
-		return executeMCPAggregateQuery(ds, matched, args, offset, limit)
+		return executeMCPAggregateQuery(ds, q, args)
 	}
 
 	// Detail / Sample mode
@@ -173,47 +171,27 @@ func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (bo
 	}
 
 	// Optional ordering
-	if len(args.OrderBy) > 0 {
-		type orderSpec struct {
-			field string
-			desc  bool
+	for _, o := range args.OrderBy {
+		col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, o.Field)
+		if !ok {
+			return nil, fmt.Errorf("unknown orderBy field %q", o.Field)
 		}
-		orders := make([]orderSpec, 0, len(args.OrderBy))
-		for _, o := range args.OrderBy {
-			col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, o.Field)
-			if !ok {
-				return nil, fmt.Errorf("unknown orderBy field %q", o.Field)
-			}
-			dir := strings.ToLower(strings.TrimSpace(o.Direction))
-			if dir != "" && dir != "asc" && dir != "desc" {
-				return nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
-			}
-			orders = append(orders, orderSpec{field: col, desc: dir == "desc"})
+		dir := strings.ToLower(strings.TrimSpace(o.Direction))
+		if dir != "" && dir != "asc" && dir != "desc" {
+			return nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
 		}
-		slices.SortStableFunc(matched, func(a, b indexedRow) int {
-			for _, o := range orders {
-				c := compareMCPValues(a.data[o.field], b.data[o.field])
-				if c != 0 {
-					if o.desc {
-						return -c
-					}
-					return c
-				}
-			}
-			return cmp.Compare(a.rowNum, b.rowNum)
-		})
+		q.orders = append(q.orders, orderSpec{field: col, desc: dir == "desc"})
+	}
+	if args.Sample != nil {
+		q.sample = *args.Sample
+	}
+	res, err := q.run(args.ctx, ds)
+	if err != nil {
+		return nil, err
 	}
 
-	var page []indexedRow
-	if args.Sample != nil && *args.Sample > 0 {
-		page = deterministicSampleRows(matched, *args.Sample)
-	} else if offset < len(matched) {
-		end := min(offset+limit, len(matched))
-		page = matched[offset:end]
-	}
-
-	outRows := make([]body, 0, len(page))
-	for _, r := range page {
+	outRows := make([]body, 0, len(res.rows))
+	for _, r := range res.rows {
 		item := body{"_row": r.rowNum}
 		if len(selectedCols) > 0 {
 			for _, col := range selectedCols {
@@ -238,7 +216,7 @@ func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (bo
 		"datasetId":    ds.Dataset,
 		"name":         ds.Name,
 		"totalRows":    len(ds.Rows),
-		"matchedRows":  len(matched),
+		"matchedRows":  res.matched,
 		"returnedRows": len(outRows),
 		"offset":       offset,
 		"limit":        limit,
@@ -248,7 +226,125 @@ func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (bo
 	}, nil
 }
 
-func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, args mcpQueryDatasetArgs, offset, limit int) (body, error) {
+// mcpQueryPlan 是一次已通过校验的查询。grouped 为真时按 groups 汇总 metrics，否则返回明细行。
+type mcpQueryPlan struct {
+	filters       []compiledCondition
+	orders        []orderSpec
+	offset, limit int
+	sample        int
+	grouped       bool
+	groups        []string
+	metrics       []queryMetric
+}
+
+// queryMetric 是一个已解析的指标。
+type queryMetric struct{ alias, op, field string }
+
+// queryResult 是查询的计算结果：满足条件的行数，以及截取后的明细行或分组。total 为截取前的组数。
+type queryResult struct {
+	matched, total int
+	rows           []indexedRow
+	groups         []body
+}
+
+// legacy 用现有引擎计算。
+func (q mcpQueryPlan) legacy(ds conclusionDatasetInput) (queryResult, error) {
+	matched := make([]indexedRow, 0, len(ds.Rows))
+	for idx, row := range ds.Rows {
+		if matchConditions(row, q.filters, false) {
+			matched = append(matched, indexedRow{rowNum: idx + 1, data: row})
+		}
+	}
+	if q.grouped {
+		return q.aggregate(matched)
+	}
+	if len(q.orders) > 0 {
+		slices.SortStableFunc(matched, func(a, b indexedRow) int {
+			if c := compareOrder(a.data, b.data, q.orders); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.rowNum, b.rowNum)
+		})
+	}
+	return queryResult{matched: len(matched), rows: q.page(matched)}, nil
+}
+
+// page 取抽样的行或指定的一页。
+func (q mcpQueryPlan) page(matched []indexedRow) []indexedRow {
+	if q.sample > 0 {
+		return deterministicSampleRows(matched, q.sample)
+	}
+	if q.offset < len(matched) {
+		return matched[q.offset:min(q.offset+q.limit, len(matched))]
+	}
+	return nil
+}
+
+// aggregate 按分组字段汇总满足条件的行，排序后取指定的一页。
+func (q mcpQueryPlan) aggregate(matched []indexedRow) (queryResult, error) {
+	type groupBucket struct {
+		keyValues []any
+		rows      []indexedRow
+	}
+	bucketMap := map[string]*groupBucket{}
+	bucketOrder := make([]*groupBucket, 0)
+
+	if len(q.groups) == 0 {
+		b := &groupBucket{rows: matched}
+		bucketOrder = append(bucketOrder, b)
+	} else {
+		for _, r := range matched {
+			vals := make([]any, len(q.groups))
+			parts := make([]string, len(q.groups))
+			for i, f := range q.groups {
+				vals[i] = r.data[f]
+				parts[i] = canonicalKeyString(r.data[f])
+			}
+			key := strings.Join(parts, "\x00")
+			b := bucketMap[key]
+			if b == nil {
+				b = &groupBucket{keyValues: vals}
+				bucketMap[key] = b
+				bucketOrder = append(bucketOrder, b)
+			}
+			b.rows = append(b.rows, r)
+		}
+	}
+
+	results := make([]body, 0, len(bucketOrder))
+	for _, b := range bucketOrder {
+		out := body{}
+		for i, gf := range q.groups {
+			out[gf] = transportScalar(b.keyValues[i])
+		}
+		for _, m := range q.metrics {
+			val, err := computeMCPMetric(b.rows, m.op, m.field)
+			if err != nil {
+				return queryResult{}, err
+			}
+			out[m.alias] = val
+		}
+		out["_rowCount"] = len(b.rows)
+		sampleRefs := make([]int, 0, min(len(b.rows), mcpMaxSampleRowRefs))
+		for i := 0; i < len(b.rows) && i < mcpMaxSampleRowRefs; i++ {
+			sampleRefs = append(sampleRefs, b.rows[i].rowNum)
+		}
+		out["_sampleRows"] = sampleRefs
+		results = append(results, out)
+	}
+
+	if len(q.orders) > 0 {
+		slices.SortStableFunc(results, func(a, b body) int { return compareOrder(a, b, q.orders) })
+	}
+	page := []body{}
+	if q.offset < len(results) {
+		page = results[q.offset:min(q.offset+q.limit, len(results))]
+	}
+	return queryResult{matched: len(matched), total: len(results), groups: page}, nil
+}
+
+// executeMCPAggregateQuery 校验并执行汇总查询，再组装结果。
+func executeMCPAggregateQuery(ds conclusionDatasetInput, q mcpQueryPlan, args mcpQueryDatasetArgs) (body, error) {
 	groupFields := make([]string, 0, len(args.GroupBy))
 	for _, g := range args.GroupBy {
 		col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, g)
@@ -264,12 +360,7 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, a
 	if len(metrics) == 0 {
 		metrics = []mcpDatasetMetric{{Alias: "count", Op: "count"}}
 	}
-	type compiledMetric struct {
-		alias string
-		op    string
-		field string
-	}
-	compiledMetrics := make([]compiledMetric, 0, len(metrics))
+	compiledMetrics := make([]queryMetric, 0, len(metrics))
 	usedAliases := map[string]bool{}
 	for _, gf := range groupFields {
 		usedAliases[gf] = true
@@ -308,102 +399,28 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, a
 			alias = fmt.Sprintf("%s_%d", alias, i+1)
 		}
 		usedAliases[alias] = true
-		compiledMetrics = append(compiledMetrics, compiledMetric{alias: alias, op: op, field: field})
+		compiledMetrics = append(compiledMetrics, queryMetric{alias: alias, op: op, field: field})
 	}
 
-	type groupBucket struct {
-		keyValues []any
-		rows      []indexedRow
+	for _, o := range args.OrderBy {
+		target := strings.TrimSpace(o.Field)
+		if !usedAliases[target] && target != "_rowCount" {
+			if col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, target); ok && usedAliases[col] {
+				target = col
+			} else {
+				return nil, fmt.Errorf("unknown orderBy field %q in aggregate result; available: %s", o.Field, strings.Join(slices.Sorted(maps.Keys(usedAliases)), ", "))
+			}
+		}
+		dir := strings.ToLower(strings.TrimSpace(o.Direction))
+		if dir != "" && dir != "asc" && dir != "desc" {
+			return nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
+		}
+		q.orders = append(q.orders, orderSpec{field: target, desc: dir == "desc"})
 	}
-	bucketMap := map[string]*groupBucket{}
-	bucketOrder := make([]*groupBucket, 0)
-
-	if len(groupFields) == 0 {
-		b := &groupBucket{rows: matched}
-		bucketOrder = append(bucketOrder, b)
-	} else {
-		for _, r := range matched {
-			vals := make([]any, len(groupFields))
-			parts := make([]string, len(groupFields))
-			for i, f := range groupFields {
-				vals[i] = r.data[f]
-				parts[i] = canonicalKeyString(r.data[f])
-			}
-			key := strings.Join(parts, "\x00")
-			b := bucketMap[key]
-			if b == nil {
-				b = &groupBucket{keyValues: vals}
-				bucketMap[key] = b
-				bucketOrder = append(bucketOrder, b)
-			}
-			b.rows = append(b.rows, r)
-		}
-	}
-
-	results := make([]body, 0, len(bucketOrder))
-	for _, b := range bucketOrder {
-		out := body{}
-		for i, gf := range groupFields {
-			out[gf] = transportScalar(b.keyValues[i])
-		}
-		for _, m := range compiledMetrics {
-			val, err := computeMCPMetric(b.rows, m.op, m.field)
-			if err != nil {
-				return nil, err
-			}
-			out[m.alias] = val
-		}
-		out["_rowCount"] = len(b.rows)
-		sampleRefs := make([]int, 0, min(len(b.rows), mcpMaxSampleRowRefs))
-		for i := 0; i < len(b.rows) && i < mcpMaxSampleRowRefs; i++ {
-			sampleRefs = append(sampleRefs, b.rows[i].rowNum)
-		}
-		out["_sampleRows"] = sampleRefs
-		results = append(results, out)
-	}
-
-	if len(args.OrderBy) > 0 {
-		type orderSpec struct {
-			field string
-			desc  bool
-		}
-		orders := make([]orderSpec, 0, len(args.OrderBy))
-		for _, o := range args.OrderBy {
-			target := strings.TrimSpace(o.Field)
-			if !usedAliases[target] && target != "_rowCount" {
-				if col, ok := resolveDatasetColumn(ds.Columns, ds.Rows, target); ok && usedAliases[col] {
-					target = col
-				} else {
-					return nil, fmt.Errorf("unknown orderBy field %q in aggregate result; available: %s", o.Field, strings.Join(slices.Sorted(maps.Keys(usedAliases)), ", "))
-				}
-			}
-			dir := strings.ToLower(strings.TrimSpace(o.Direction))
-			if dir != "" && dir != "asc" && dir != "desc" {
-				return nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
-			}
-			orders = append(orders, orderSpec{field: target, desc: dir == "desc"})
-		}
-		slices.SortStableFunc(results, func(a, b body) int {
-			for _, o := range orders {
-				c := compareMCPValues(a[o.field], b[o.field])
-				if c != 0 {
-					if o.desc {
-						return -c
-					}
-					return c
-				}
-			}
-			return 0
-		})
-	}
-
-	totalGroups := len(results)
-	var page []body
-	if offset < totalGroups {
-		end := min(offset+limit, totalGroups)
-		page = results[offset:end]
-	} else {
-		page = []body{}
+	q.grouped, q.groups, q.metrics = true, groupFields, compiledMetrics
+	res, err := q.run(args.ctx, ds)
+	if err != nil {
+		return nil, err
 	}
 
 	metricMeta := make([]body, 0, len(compiledMetrics))
@@ -420,15 +437,15 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, matched []indexedRow, a
 		"datasetId":      ds.Dataset,
 		"name":           ds.Name,
 		"totalRows":      len(ds.Rows),
-		"matchedRows":    len(matched),
-		"totalGroups":    totalGroups,
-		"returnedGroups": len(page),
-		"offset":         offset,
-		"limit":          limit,
+		"matchedRows":    res.matched,
+		"totalGroups":    res.total,
+		"returnedGroups": len(res.groups),
+		"offset":         q.offset,
+		"limit":          q.limit,
 		"partial":        ds.Partial,
 		"groupBy":        groupFields,
 		"metrics":        metricMeta,
-		"rows":           page,
+		"rows":           res.groups,
 	}, nil
 }
 

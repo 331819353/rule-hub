@@ -143,3 +143,28 @@ func TestProcessEngineConcurrency(t *testing.T) {
 		t.Logf("CONCURRENT workers=%d rows=%d runs=%d busy=%d other=%d ms_per_run=%d", workers, n, total, busy, other, time.Since(start).Milliseconds()*int64(workers)/int64(total))
 	}
 }
+
+// TestQueryEngineMeasure 实测数据集查询在两种模式下的耗时，仅在给出行数时运行。
+func TestQueryEngineMeasure(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("RULEHUB_MEASURE_ROWS"))
+	if n <= 0 || os.Getenv("RULEHUB_MEASURE_CASE") != "" {
+		t.Skip("requires RULEHUB_MEASURE_ROWS without RULEHUB_MEASURE_CASE")
+	}
+	ds, _ := processMeasureInput(n)
+	for _, c := range []struct{ name, text string }{
+		{"detail", `"filters":[{"field":"金额","op":"gt","value":100}],"orderBy":[{"field":"金额","direction":"desc"}],"limit":50`},
+		{"group", `"groupBy":["城市"],"metrics":[{"op":"sum","field":"金额","alias":"s"}],"orderBy":[{"field":"s","direction":"desc"}],"limit":50`},
+	} {
+		for _, mode := range []string{"off", "on"} {
+			best := time.Hour
+			for range 5 {
+				start := time.Now()
+				if _, err, reports := queryOnce(t, mode, os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), ds, queryArgs(t, c.text)); err != nil || len(reports) > 0 && reports[0].Reason != "" {
+					t.Fatal(err, reports)
+				}
+				best = min(best, time.Since(start))
+			}
+			t.Logf("QUERY case=%s mode=%s rows=%d ms=%.1f", c.name, mode, n, float64(best.Microseconds())/1000)
+		}
+	}
+}

@@ -204,6 +204,7 @@ func (h *ruleConfigMCPHandler) peekDataset(rawArgs json.RawMessage) mcpToolResul
 	if err := substituteParamConditions(args.Filters, h.job.params); err != nil {
 		return mcpToolError(body{"error": "filters: " + err.Error()})
 	}
+	args.ctx = h.job.ctx
 	res, err := executeMCPDatasetQuery(ds, args)
 	if err != nil {
 		return mcpToolError(body{"error": err.Error()})
