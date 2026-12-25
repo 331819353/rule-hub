@@ -195,6 +195,9 @@ func relCast(v any, kind string) (any, error) {
 	return nil, fmt.Errorf("无法转换为 %s", kind)
 }
 
+// errDivideByZero 由两套执行引擎共用，保证报错文字相同。
+var errDivideByZero = errors.New("除数为零，请显式使用 NULLIF 或 CASE")
+
 // relMath 算术、余数和截断使用有理数，平方根用限定精度计算。
 func relMath(op string, a []any) (any, error) {
 	n, ok := a[0].(*big.Rat)
@@ -221,7 +224,7 @@ func relMath(op string, a []any) (any, error) {
 		v.Mul(n, b)
 	case "/", "%", "mod":
 		if b.Sign() == 0 {
-			return nil, errors.New("除数为零，请显式使用 NULLIF 或 CASE")
+			return nil, errDivideByZero
 		}
 		v.Quo(n, b)
 		if op != "/" {

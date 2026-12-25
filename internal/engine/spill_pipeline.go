@@ -114,7 +114,7 @@ func (s *RelationStream) Walk(q *Relation, visit func(RelTable) error) error {
 			}
 		}
 	}()
-	f, e := s.run(q)
+	f, e := s.evaluate(q)
 	if e != nil {
 		return e
 	}

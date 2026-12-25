@@ -257,6 +257,9 @@ func (r *relRun) project(t RelTable, s RelStep) (RelTable, error) {
 	if err := r.validate(out); err != nil {
 		return RelTable{}, err
 	}
+	if r.projectSpec != nil {
+		*r.projectSpec = exprs
+	}
 	memory := 0
 	for _, row := range t.Rows {
 		if err := r.check(len(exprs)); err != nil {

@@ -57,6 +57,8 @@ type relRun struct {
 	joinSpec   *joinSpec
 	aggSpec    *aggSpec
 	windowSpec *windowSpec
+	// projectSpec 取出投影步骤已绑定的表达式，供 DataFusion 编译使用。
+	projectSpec *[]*relExpr
 }
 
 // index 先匹配稳定编号，再按唯一业务名称解析；显式拒绝同名字段的隐式选择。

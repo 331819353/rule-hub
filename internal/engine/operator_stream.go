@@ -34,6 +34,8 @@ type OperatorTrace struct {
 	Input, Output         int
 	Nanos                 int64
 	StartedAt, FinishedAt int64
+	// Engine 为 datafusion 时，多个步骤合并执行：没有单独的耗时，起止时间为整条链的起止时间。
+	Engine string `json:",omitempty"`
 }
 
 // OperatorRun 一次请求独享的聚合状态。输入按数据集顺序消费，完成或终止后不保留明细。
