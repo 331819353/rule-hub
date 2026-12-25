@@ -133,14 +133,14 @@ func (r designRule) limitsOutput() bool { return len(r.Titles) > 0 || r.Count > 
 // clippedContent 列出提交内容中超出篇幅上限、会被截去的部分。
 func clippedContent(sections []topicConclusionBlock) []string {
 	var out []string
-	if len(sections) > topicMaxSections {
-		out = append(out, fmt.Sprintf("共有 %d 个板块，最多 %d 个，请合并相近的板块", len(sections), topicMaxSections))
+	if whole, _ := wholeSections(sections); len(whole) > topicMaxSections {
+		out = append(out, fmt.Sprintf("共有 %d 个板块，最多 %d 个，请合并相近的板块", len(whole), topicMaxSections))
 	}
 	for i, b := range sections {
 		if b.Layout == "table" && len(b.Rows) > topicMaxRows {
-			out = append(out, fmt.Sprintf("%s的表格有 %d 行，最多 %d 行，请只列重点对象并注明总数", sectionName(b.Heading, i), len(b.Rows), topicMaxRows))
+			out = append(out, fmt.Sprintf("%s的表格有 %d 行，最多 %d 行，请只列重点对象并注明总数", sectionName(b.Heading, b.position(i)), len(b.Rows), topicMaxRows))
 		} else if b.Layout != "table" && len(b.Items) > topicMaxItems {
-			out = append(out, fmt.Sprintf("%s有 %d 条，最多 %d 条，请合并后提交", sectionName(b.Heading, i), len(b.Items), topicMaxItems))
+			out = append(out, fmt.Sprintf("%s有 %d 条，最多 %d 条，请合并后提交", sectionName(b.Heading, b.position(i)), len(b.Items), topicMaxItems))
 		}
 	}
 	return out

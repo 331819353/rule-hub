@@ -25,7 +25,7 @@ type piActivity struct {
 
 // activitySteps 是可以传到页面的业务步骤：读取、加工、核对、分析、撰写、提交核对、修正、独立复核、试算。
 var activitySteps = map[string]bool{
-	"read": true, "process": true, "check": true, "analyze": true, "write": true, "submit": true, "revise": true, "review": true, "test": true, "verifyText": true, "recompute": true, "reviewCalc": true, "reviewWording": true,
+	"read": true, "process": true, "check": true, "analyze": true, "write": true, "submit": true, "revise": true, "review": true, "test": true, "verifyText": true, "recompute": true, "reviewCalc": true, "reviewWording": true, "arrange": true,
 }
 
 // activityForStep 让一段子任务的全部日志归到同一业务步骤，避免子任务自己的读取、提交让主进度来回跳动。

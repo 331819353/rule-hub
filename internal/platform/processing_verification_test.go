@@ -399,10 +399,11 @@ func TestTotalAssertionIsCheckedWhereItsColumnIs(t *testing.T) {
 	}
 
 	// When no result has the column, one warning names every result.
+	// 换了叫法的合计会按数值核对，因此这里用没有合计的结果。
 	h = newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
 	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()[:1]})
 	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{correctSteps()[0],
-		{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "总额", Op: "sum", Field: "amount"}}}}})
+		{Op: "aggregate", RuleRef: "L1", GroupBy: []string{"region"}, Metrics: []mcpDatasetMetric{{Alias: "单笔最高", Op: "max", Field: "amount"}}}}})
 	report = verify(t, h, `{}`)
 	warnings := report["warnings"].([]verificationIssue)
 	if report["status"] != verificationWarnings || len(warnings) != 1 || !strings.Contains(warnings[0].Message, "p1、p2") {

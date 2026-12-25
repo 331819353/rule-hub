@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math/big"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -225,11 +226,52 @@ type chainTable struct {
 	measures                 []engine.Column
 	aggregates               map[string][3]string
 	annotations              map[string]bool
+	// rates 是比率列的写法：rateForm 的返回值，由计算式判断。
+	rates map[string]string
+}
+
+// 比率的两种写法：19.15（百分数）与 0.1915（小数）表示同一个数。
+const (
+	ratePercent = "percent"
+	rateDecimal = "decimal"
+)
+
+var (
+	// timesHundred 匹配算式中的「× 100」，不含换算金额单位的 10000。
+	timesHundred = regexp.MustCompile(`\*\s*100(\.0+)?([^0-9.]|$)|(^|[^0-9.])100(\.0+)?\s*\*|\b(pct|growth)\s*\(`)
+	// rateName 匹配表示比率的指标名。均价、人均等也是相除得到，但乘 100 后不是同一个数，不能放行。
+	rateName = regexp.MustCompile(`(率|占比|比例|比重|百分比|份额)$`)
+)
+
+// rateForm 从计算式判断比率列写成百分数还是小数；既没有乘 100 也没有相除时无法判断，返回空。
+func rateForm(expr string) string {
+	switch {
+	case timesHundred.MatchString(expr):
+		return ratePercent
+	case strings.Contains(expr, "/"):
+		return rateDecimal
+	}
+	return ""
+}
+
+// rateScale 返回把 o 的 oc 列换算成 t 的 c 列写法的倍率：两列都是比率，且依计算式一边是百分数、一边是小数。
+// 其他情形返回 nil，仍按原有规则比较，不试探倍率。
+func (t chainTable) rateScale(c engine.Column, o chainTable, oc engine.Column) *big.Rat {
+	if !rateName.MatchString(measureName(c)) || !rateName.MatchString(measureName(oc)) {
+		return nil
+	}
+	switch a, b := t.rates[c.Field], o.rates[oc.Field]; {
+	case a == ratePercent && b == rateDecimal:
+		return big.NewRat(100, 1)
+	case a == rateDecimal && b == ratePercent:
+		return big.NewRat(1, 100)
+	}
+	return nil
 }
 
 // newChainTable 按字段名排序并编码维度元组，区分空值、空串、分隔符和维度互换。无维度的总计也有独立的键。
 func newChainTable(p *processedDataset) (chainTable, bool) {
-	t := chainTable{data: p, keys: map[string]body{}, aggregates: map[string][3]string{}, annotations: map[string]bool{}}
+	t := chainTable{data: p, keys: map[string]body{}, aggregates: map[string][3]string{}, annotations: map[string]bool{}, rates: map[string]string{}}
 	for _, step := range p.Steps {
 		for _, ref := range ruleRefs(step.RuleRef) {
 			if ref[0] == 'L' && !slices.Contains(t.rules, ref) {
@@ -249,6 +291,9 @@ func newChainTable(p *processedDataset) (chainTable, bool) {
 			field, _ := step.Detail["field"].(string)
 			if basis, ok := t.aggregates[roundedField(expr)]; ok && field != "" {
 				t.aggregates[field] = basis
+			}
+			if field != "" {
+				t.rates[field] = cmp.Or(t.rates[roundedField(expr)], rateForm(expr))
 			}
 		}
 		if step.Op == "aggregate" {
@@ -392,7 +437,15 @@ func measureScales(c, oc engine.Column) []*big.Rat {
 func (t chainTable) differingKey(c engine.Column, o chainTable, oc engine.Column) (string, bool) {
 	tolerance, _ := new(big.Rat).SetString(recomputeTolerance)
 	first := ""
-	for _, scale := range measureScales(c, oc) {
+	scales := measureScales(c, oc)
+	if scale := t.rateScale(c, o, oc); scale != nil {
+		scales = []*big.Rat{scale}
+		// 允许的舍入差按百分数计；以小数比较时同步缩小，否则相差一个百分点也会被当成一致。
+		if scale.Cmp(big.NewRat(1, 1)) < 0 {
+			tolerance.Mul(tolerance, scale)
+		}
+	}
+	for _, scale := range scales {
 		bad := ""
 		for _, k := range t.order {
 			// 标注必须逐字相同。非数字不能因为两次数字解析都失败就被视为一致。
@@ -463,6 +516,9 @@ func finalChainTables(h *ruleConfigMCPHandler, side string, report *chainRecompu
 			upstream.Rows = nil // 只读取步骤元数据，不再扫描上游行。
 			lineage, _ := newChainTable(&upstream)
 			t.aggregates = lineage.aggregates
+			if len(t.rates) == 0 {
+				t.rates = lineage.rates
+			}
 			if len(t.rules) == 0 {
 				t.rules = lineage.rules
 			}

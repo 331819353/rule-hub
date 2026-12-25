@@ -71,6 +71,15 @@ func (h *conclusionRevisionHandler) tools() []mcpToolDefinition {
 	})
 }
 
+// revisionTask 是 get_revision_task 的返回内容。须修正之处在前、数据在后，原因同 claimTask。
+type revisionTask struct {
+	Edits        []body `json:"edits"`
+	Requirements any    `json:"requirements"`
+	Parameters   any    `json:"parameters"`
+	Conclusion   body   `json:"conclusion"`
+	Datasets     []body `json:"datasets"`
+}
+
 // call 分派一次工具调用。
 func (h *conclusionRevisionHandler) call(_ context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
 	switch name {
@@ -79,8 +88,10 @@ func (h *conclusionRevisionHandler) call(_ context.Context, name string, rawArgs
 		for i, issue := range h.issues {
 			edits = append(edits, body{"id": fmt.Sprintf("e%d", i+1), "location": issue.Path, "text": *h.report.textAt(issue.Path), "problems": issue.Problems, "canKeep": issue.Claims})
 		}
-		return mcpToolOK(body{"edits": edits, "conclusion": body{"title": h.report.Title, "sections": h.report.Sections},
-			"datasets": claimDatasets(h.data, nil), "parameters": h.data.job.params, "requirements": h.notes})
+		task := revisionTask{Edits: edits, Requirements: h.notes, Parameters: h.data.job.params,
+			Conclusion: body{"title": h.report.Title, "sections": h.report.Sections}}
+		task.Datasets = fitClaimDatasets(claimDatasets(h.data, nil), writingContextRunes-encodedRunes(task))
+		return mcpToolOK(task)
 	case "query_dataset":
 		return h.data.queryDataset(rawArgs)
 	case "compute":

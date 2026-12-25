@@ -224,7 +224,7 @@ type recomputeText struct {
 func recomputeTexts(report *topicConclusionReport) []recomputeText {
 	var items, cells []recomputeText
 	for i, s := range report.Sections {
-		name := sectionName(s.Heading, i)
+		name := sectionName(s.Heading, s.position(i))
 		base := fmt.Sprintf("/sections/%d", i)
 		for j, item := range s.Items {
 			items = append(items, recomputeText{

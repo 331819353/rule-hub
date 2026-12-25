@@ -9,6 +9,8 @@ services:
         RULEHUB_BASE: ${RULEHUB_BASE:-/}
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     depends_on:
+      datafusion:
+        condition: service_healthy
       agent:
         condition: service_healthy
       scripts:
@@ -69,11 +71,8 @@ services:
       RULEHUB_AGENT_TOKEN_FILE: /var/lib/rulehub-agent/token
       # 自订算子的脚本执行器；置空可停用脚本算子。
       RULEHUB_SCRIPT_SOCKET: ${RULEHUB_SCRIPT_SOCKET-/run/rulehub-script/script.sock}
-      # 明细链的计算引擎：off 用现有引擎（默认），dual 两边都算并比对、仍交付现有引擎的结果，on 用 DataFusion。
-      # dual 与 on 须同时启动 datafusion 服务（docker compose --profile datafusion），说明见 docs/datafusion-migration.md。
-      RULEHUB_DATAFUSION: ${RULEHUB_DATAFUSION:-off}
-      # 加工步骤与数据集查询的计算引擎，取值同上，单独开关。
-      RULEHUB_DATAFUSION_PROCESS: ${RULEHUB_DATAFUSION_PROCESS:-off}
+      # 所有内置计算都使用同一执行服务，保留上层请求较短的截止时间。
+      RULEHUB_DATAFUSION_TIMEOUT_SECONDS: ${RULEHUB_DATAFUSION_TIMEOUT_SECONDS:-300}
       RULEHUB_DATAFUSION_SOCKET: /run/rulehub-datafusion/engine.sock
       RULEHUB_DATAFUSION_MEMORY_MIB: ${RULEHUB_DATAFUSION_MEMORY_MIB:-256}
       RULEHUB_DATAFUSION_TEMP_MIB: ${RULEHUB_DATAFUSION_TEMP_MIB:-512}
@@ -178,14 +177,15 @@ services:
       timeout: 3s
       retries: 20
 
-  # DataFusion 执行服务（datafusion/）。只执行平台生成的查询，没有网络、密钥与数据库连接，默认不启动。
+  # DataFusion 执行服务（datafusion/）。只执行平台生成的查询，没有网络、密钥与数据库连接。
   # 输入与溢写文件放在 tmpfs，占用本容器内存，随执行结束删除。
   datafusion:
-    profiles: ["datafusion"]
+    restart: unless-stopped
     stop_grace_period: 45s
     build:
       context: ./datafusion
     environment:
+      RULEHUB_DATAFUSION_QUEUE_SECONDS: ${RULEHUB_DATAFUSION_QUEUE_SECONDS:-15}
       RULEHUB_DATAFUSION_PARALLEL: ${RULEHUB_DATAFUSION_PARALLEL:-2}
       RULEHUB_DATAFUSION_MEMORY_MIB: ${RULEHUB_DATAFUSION_MEMORY_MIB:-256}
       RULEHUB_DATAFUSION_TEMP_MIB: ${RULEHUB_DATAFUSION_TEMP_MIB:-512}
@@ -201,7 +201,7 @@ services:
     volumes:
       - datafusion-socket:/run/rulehub-datafusion
     healthcheck:
-      test: ["CMD", "python", "-I", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/rulehub-datafusion/engine.sock')"]
+      test: ["CMD", "python", "-I", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/rulehub-datafusion/engine.sock'); s.sendall(b'H'); assert s.recv(5,socket.MSG_WAITALL)==b'H'+bytes(4)"]
       interval: 5s
       timeout: 3s
       retries: 20

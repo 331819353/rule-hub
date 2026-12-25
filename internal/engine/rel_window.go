@@ -2,9 +2,9 @@ package engine
 
 import (
 	"errors"
-	"math/big"
+
 	"slices"
-	"sort"
+
 	"strconv"
 	"strings"
 )
@@ -66,46 +66,18 @@ func parseRelFrame(raw string, order relOrder, cols []RelColumn) (relFrame, erro
 	return relFrame{mode, a, b}, nil
 }
 
-// bounds 返回左闭右开的区间。GROUPS 按并列组定位，RANGE 对单列数值按排序方向二分查找。
-func (f relFrame) bounds(i, group int, starts []int, order relOrder, rows [][]any) (int, int) {
-	size := len(rows)
-	if f.mode == "rows" {
-		return min(size, max(0, i+f.lo)), max(0, min(size, i+f.hi+1))
-	}
-	if f.mode == "groups" {
-		return starts[min(len(starts)-1, max(0, group+f.lo))], starts[min(len(starts)-1, max(0, group+f.hi+1))]
-	}
-	bound := func(delta, side int) int {
-		if delta == -relInfinity {
-			return 0
-		}
-		if delta == relInfinity {
-			return size
-		}
-		if delta == 0 || rows[i][order[0].index] == nil {
-			return starts[group+side]
-		}
-		key := order[0]
-		if key.desc {
-			delta = -delta
-		}
-		end := new(big.Rat).Add(rows[i][key.index].(*big.Rat), relRat(delta))
-		return sort.Search(size, func(j int) bool {
-			v := rows[j][key.index]
-			if v == nil {
-				return !key.nullsFirst
-			}
-			cmp := v.(*big.Rat).Cmp(end)
-			if key.desc {
-				cmp = -cmp
-			}
-			return cmp >= side
-		})
-	}
-	return bound(f.lo, 0), bound(f.hi, 1)
+// windowSpec 保存窗口编译时的类型检查结果。排序只在本分区内生效。
+type windowSpec struct {
+	keys           []int
+	order          relOrder
+	frame          relFrame
+	op             string
+	offset         int
+	expr, fallback *relExpr
+	agg            relAgg
 }
 
-// window 先对每个分区建立稳定的排序索引。只追加结果列，不改变明细顺序，展示顺序须显式 orderBy。
+// window 绑定分区、排序、窗口边界和结果列。
 func (r *relRun) window(t RelTable, s RelStep) (RelTable, error) {
 	var out RelTable
 	a := s.Args
@@ -188,131 +160,5 @@ func (r *relRun) window(t RelTable, s RelStep) (RelTable, error) {
 		*r.windowSpec = windowSpec{keys, order, bounds, op, offset, expr, fallback, agg}
 	}
 	out.Columns = append(slices.Clone(t.Columns), relColumn(a[0], kind))
-	if err = r.validate(out); err != nil || r.dry {
-		return out, err
-	}
-	groups := map[string][]int{}
-	for i, row := range t.Rows {
-		k := relKey(row, keys)
-		groups[k] = append(groups[k], i)
-	}
-	out.Rows = make([][]any, len(t.Rows))
-	textBytes := 0
-	for _, ids := range groups {
-		sort.SliceStable(ids, func(i, j int) bool { return order.compare(t.Rows[ids[i]], t.Rows[ids[j]]) < 0 })
-		size := len(ids)
-		rows := make([][]any, size)
-		for i, k := range ids {
-			rows[i] = t.Rows[k]
-		}
-		// 对最常用的滑动和、计数、平均采用前缀差，跨页和跨分区均不重复扫描。
-		fast := op == "aggregate" && !agg.distinct && agg.filter == nil && slices.Contains([]string{"count", "sum", "avg"}, agg.op)
-		var nums []*big.Rat
-		var counts []int
-		if fast {
-			nums = make([]*big.Rat, size+1)
-			counts = make([]int, size+1)
-			nums[0] = new(big.Rat)
-			for i, row := range rows {
-				v, e := agg.value.eval(row)
-				if e != nil {
-					return RelTable{}, e
-				}
-				counts[i+1] = counts[i]
-				nums[i+1] = nums[i]
-				if v != nil {
-					counts[i+1]++
-					if agg.op != "count" {
-						nums[i+1] = new(big.Rat).Add(nums[i], v.(*big.Rat))
-						if _, e = relBound(nums[i+1]); e != nil {
-							return RelTable{}, e
-						}
-					}
-				}
-			}
-		}
-		// 分区内仅建立一次并列边界，累计值、排名和 GROUPS 使用相同的并列定义。
-		starts := []int{0}
-		for i := 1; i < size; i++ {
-			if order.compare(rows[i-1], rows[i]) != 0 {
-				starts = append(starts, i)
-			}
-		}
-		starts = append(starts, size)
-		dense, rank, peers := 0, 0, 0
-		for i, k := range ids {
-			if err = r.check(1); err != nil {
-				return RelTable{}, err
-			}
-			if i == peers {
-				dense++
-				rank = i + 1
-				peers = starts[dense]
-			}
-			first, last := bounds.bounds(i, dense-1, starts, order, rows)
-			var value any
-			switch op {
-			case "row_number":
-				value = relRat(i + 1)
-			case "rank":
-				value = relRat(rank)
-			case "dense_rank":
-				value = relRat(dense)
-			case "percent_rank":
-				value = big.NewRat(int64(rank-1), int64(max(1, size-1)))
-			case "cume_dist":
-				value = big.NewRat(int64(peers), int64(size))
-			case "ntile":
-				width, extra := size/offset, size%offset
-				if i < (width+1)*extra {
-					value = relRat(i/(width+1) + 1)
-				} else {
-					value = relRat(extra + 1 + (i-(width+1)*extra)/width)
-				}
-			case "lag", "lead", "first_value", "last_value", "nth_value":
-				index := first
-				switch op {
-				case "lag":
-					index = i - offset
-				case "lead":
-					index = i + offset
-				case "last_value":
-					index = last - 1
-				case "nth_value":
-					index += offset - 1
-				}
-				if index >= 0 && index < size && (op == "lag" || op == "lead" || index >= first && index < last) {
-					value, err = expr.eval(rows[index])
-				} else if fallback != nil {
-					value, err = fallback.eval(rows[i])
-				}
-			case "aggregate":
-				if fast {
-					n := counts[last] - counts[first]
-					if agg.op == "count" {
-						value = relRat(n)
-					} else if n > 0 {
-						v := new(big.Rat).Sub(nums[last], nums[first])
-						if agg.op == "avg" {
-							v.Quo(v, relRat(n))
-						}
-						value = v
-					}
-				} else {
-					value, err = r.relAggValue(agg, rows[first:last])
-				}
-			}
-			if err != nil {
-				return RelTable{}, err
-			}
-			if v, ok := value.(string); ok {
-				textBytes += len(v)
-				if textBytes > 64<<20 {
-					return RelTable{}, errors.New("窗口文本超过暂存预算")
-				}
-			}
-			out.Rows[k] = append(slices.Clone(rows[i]), value)
-		}
-	}
-	return out, nil
+	return out, r.validate(out)
 }

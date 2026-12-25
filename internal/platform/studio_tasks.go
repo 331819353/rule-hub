@@ -3,7 +3,7 @@ package platform
 import (
 	"context"
 	"errors"
-	"log/slog"
+
 	"net/http"
 	"os"
 	"strconv"
@@ -44,41 +44,9 @@ func streamContext(ctx context.Context) context.Context {
 	}), dataFusionSettings(ctx))
 }
 
-// dataFusionSettings 读取明细链的计算引擎设置。RULEHUB_DATAFUSION 未设置或无法识别时沿用现有引擎。
-// 日志只含引擎、原因、行数与耗时，不含字段名和取值；比对不一致按错误级别记录，便于告警。
+// dataFusionSettings 各类算子共享服务配置，只按入口区分计量。
 func dataFusionSettings(ctx context.Context) engine.DataFusionOptions {
-	o := engine.DataFusionOptions{
-		Mode:   engine.EngineMode(os.Getenv("RULEHUB_DATAFUSION")),
-		Socket: os.Getenv("RULEHUB_DATAFUSION_SOCKET"),
-		Memory: dataFusionSetting("MEMORY_MIB", 256, 4096) << 20,
-		Temp:   dataFusionSetting("TEMP_MIB", 512, 102400) << 20,
-	}
-	switch o.Mode {
-	case "", engine.EngineLegacy:
-		return engine.DataFusionOptions{}
-	case engine.EngineDual, engine.EngineDataFusion:
-	default:
-		slog.WarnContext(ctx, "RULEHUB_DATAFUSION must be off, dual or on; using the existing engine")
-		return engine.DataFusionOptions{}
-	}
-	o.Observe = func(r engine.DataFusionReport) {
-		level := slog.LevelInfo
-		if r.Mismatch != "" {
-			level = slog.LevelError
-		}
-		slog.Log(ctx, level, "relation engine", "mode", r.Mode, "engine", r.Engine, "compared", r.Compared, "reason", r.Reason, "mismatch", r.Mismatch,
-			"rows", r.Rows, "steps", r.Steps, "legacyMs", r.LegacyMillis, "dataFusionMs", r.DataFusionMillis, "peakRssBytes", r.PeakRSS, "inputBytes", r.InputBytes)
-	}
-	return o
-}
-
-// dataFusionSetting 读取执行服务的单次配额，越界时使用默认值。
-func dataFusionSetting(name string, fallback, ceiling int) int {
-	n, err := strconv.Atoi(os.Getenv("RULEHUB_DATAFUSION_" + name))
-	if err != nil || n < 1 || n > ceiling {
-		return fallback
-	}
-	return n
+	return engine.DataFusionOptions{Observe: logStepEngine("relation engine")(ctx)}.Defaults()
 }
 
 // studioTasks 限制同时运行数与短时保留的结果数。任务只在当前实例有效，重启后重新完整执行。

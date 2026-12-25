@@ -13,6 +13,7 @@ import { appendPiActivity, PiAgentActivity, useFinished, type PiActivity } from 
 import { datasetAPIParameterIds, SceneAgentRules, sceneDatasetNames, sceneDatasets, type SceneDataset, type SceneEditProps } from './SceneFields'
 import { ruleDraftValues } from './Resources'
 import { DatasetChips } from './DatasetChips'
+import { RenderLine, RuleFlows, type DatasetFlow, type FlowProgress, type FlowRule, type FlowSkip, type RenderRule } from './RuleFlows'
 import { legacyAdvice, RuleAdviceCards, type AdviceTab, type DraftRequest, type RuleAdvice } from './RuleAdvice'
 import { boundDatasetIds, type RuleDatasetScope } from './ruleDatasetScope'
 import { rulesInPriorityOrder, withListPriority } from './rulePriority'
@@ -40,6 +41,9 @@ type Optimization = {
   suggestion?: string
   /** 润色时核对过的数据集写法，编排时据此定位数据集。 */
   datasetMentions?: DatasetMention[]
+  /** 按数据集整理的加工步骤；旧润色与整理失败时没有，改按规则类别展示。 */
+  flows?: DatasetFlow[]
+  flowSkips?: FlowSkip[]
   logicCards: RuleCard[]
   styleCards: RuleCard[]
   changes: string[]
@@ -70,28 +74,15 @@ type StatementQualification = {
 
 /** 润色卡片的四种类别；旧版润色未标类别时按所在分组归入计算或展示规则。 */
 type CardCategory = 'calculation' | 'filter' | 'display' | 'render'
-/** 样式渲染规则的结构化写法：满足条件的行，整行或某个字段套用颜色、加粗与标签。 */
-type RenderRule = { datasetId?: string; description?: string; conditions?: { field: string; op: string; value?: unknown }[]; match?: string; target: string; field?: string; color?: string; bold?: boolean; badge?: string }
 const categoryTabs: { key: CardCategory; label: string; stage: string; empty: string }[] = [
   { key: 'calculation', label: '计算规则', stage: '数据加工', empty: '没有需要计算的指标。规则只要求筛选或展示时，这里为空。' },
   { key: 'filter', label: '过滤规则', stage: '数据加工', empty: '没有过滤条件。若业务只需要部分数据，请在逻辑规则中写明条件后重新润色。' },
   { key: 'display', label: '展示规则', stage: '数据加工', empty: '尚未指定排序、取前几项、字段或精度要求。' },
   { key: 'render', label: '样式渲染规则', stage: '结论输出', empty: '尚未指定按条件标色、加粗或标签的要求。' },
 ]
-const renderOps: Record<string, string> = { eq: '等于', ne: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于', in: '属于', not_in: '不属于', contains: '包含', not_contains: '不包含', starts_with: '开头是', ends_with: '结尾是', is_null: '为空', is_not_null: '不为空' }
-const renderColors: Record<string, [string, string]> = { red: ['红色', '#d93025'], orange: ['橙色', '#e8710a'], yellow: ['黄色', '#b58105'], green: ['绿色', '#067647'], blue: ['蓝色', '#1a73e8'], gray: ['灰色', '#596579'] }
-
-/** 一条渲染规则的业务表述：条件 → 作用对象 → 样式，颜色以对应色块示意。 */
-function RenderLine({rule}:{rule:RenderRule}) {
-  const conditions=(rule.conditions??[]).map(c=>c.field+' '+(renderOps[c.op]??c.op)+(c.value===undefined||c.value===null?'':' '+(Array.isArray(c.value)?c.value.join('、'):String(c.value))))
-  const when=conditions.length?conditions.join(rule.match==='any'?' 或 ':' 且 '):'其余记录'
-  const color=rule.color?renderColors[rule.color]:undefined
-  return <li><span>{when}</span><span aria-hidden="true">→</span><span>{rule.target==='field'?'「'+rule.field+'」':'整行'}</span>
-    {color&&<b style={{color:color[1]}}>{color[0]}</b>}{rule.bold&&<b>加粗</b>}{rule.badge&&<Badge>{rule.badge}</Badge>}</li>
-}
 
 /**
- * 润色成果按规则类别分区展示，两列网格：第一行为计算规则、过滤规则，第二行为展示规则、样式渲染规则。
+ * 没有按数据集整理的步骤时（旧润色或整理失败），润色成果按规则类别分区展示，两列网格：第一行为计算规则、过滤规则，第二行为展示规则、样式渲染规则。
  * 前三类属于数据加工阶段，样式渲染规则属于结论输出阶段（附条件样式与表述核对）。类别由润色技能标注在每张卡片上。
  * 每条规则直接展示完整内容：先逐个列出数据集胶囊，后接规则全文；不再拆分标题与来源说明。
  */
@@ -146,6 +137,13 @@ function collectAdvice(value: Optimization, labels: Map<string, string>, withMet
     for (const [id, label] of labels) if (id) readable = readable.replaceAll(id, `「${label}」`)
     return legacyAdvice(readable)
   })]
+}
+
+/** 步骤可以依据的规则，编号与后端一致：逻辑卡片 L、样式卡片 S，以及由字段直接统计的指标 M。 */
+function flowRules(value: Pick<Optimization, 'logicCards' | 'styleCards' | 'metrics'>): FlowRule[] {
+  const card = (prefix: string) => (item: RuleCard, index: number): FlowRule => ({ ref: prefix + (index + 1), title: item.title, scope: item, renders: item.renders })
+  return [...value.logicCards.map(card('L')), ...value.styleCards.map(card('S')),
+    ...(value.metrics ?? []).flatMap((item, index): FlowRule[] => item.basis === 'field' ? [{ ref: 'M' + (index + 1), title: item.name, scope: { datasetIds: item.datasetIds } }] : [])]
 }
 
 /**
@@ -333,9 +331,11 @@ function AssertionQualifications({ items, datasetNames }: { items?: AssertionQua
     </div>
   </details>
 }
+/** 润色进行中已整理好的部分：四类规则、已完成数据集的步骤与进度。 */
+type PartialPolish = Pick<Optimization, 'logicCards' | 'styleCards' | 'metrics' | 'flows' | 'flowSkips'> & { progress: FlowProgress }
 type OptimizationResponse = Optimization | { fallback: { mode: 'original-drafts' } }
 type OptimizationState = PolishScope & { pages: PiActivity[] } &
-  ({ status: 'running' | 'complete' | 'fallback' } | { status: 'error'; error: unknown })
+  ({ status: 'running' | 'complete' | 'fallback'; partial?: PartialPolish } | { status: 'error'; error: unknown })
 // The rules a stored polish was generated from. A polish answer that no longer
 // matches the form means the rules changed after it was produced.
 const polishedRules = new WeakMap<object, { revision: number; rules: string }>()
@@ -758,15 +758,18 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
     // Keep history local to this request. Aborted runs cannot append to a newer
     // revision, and a connection that already delivered progress is not replayed.
     const pages: PiActivity[] = []
+    let partial: PartialPolish | undefined
     // 没有得到结果时，以结束那一刻的草稿为准，润色期间改过草稿也能看到原因；之后再改草稿才收起。
     const ended = () => ({ ...sent, rules: JSON.stringify(ruleDrafts(ruleSnapshot.current)) })
     if (!attach) setOptimizationResult({ ...sent, status: 'running', pages: [] })
     try {
-      const data = await runAgentTask<OptimizationResponse, PiActivity>(path + '/rule-optimization', { csrf, signal, body: attach ? undefined : body }, event => {
+      const data = await runAgentTask<OptimizationResponse, PiActivity | { polish: PartialPolish }>(path + '/rule-optimization', { csrf, signal, body: attach ? undefined : body }, event => {
         if (signal.aborted) return
-        appendPiActivity(pages, event)
-        setOptimizationResult({ ...sent, status: 'running', pages: [...pages] })
-      }, () => { pages.length = 0 })
+        // 每完成一个数据集收到一次已整理好的规则，先行展示；其余是处理日志。
+        if ('polish' in event) partial = event.polish
+        else appendPiActivity(pages, event)
+        setOptimizationResult({ ...sent, status: 'running', pages: [...pages], partial })
+      }, () => { pages.length = 0; partial = undefined })
       if (activePolish.current === controller) activePolish.current = undefined
       if (signal.aborted || !data) return
       if ('fallback' in data) {
@@ -946,7 +949,10 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
         {settled && (polishing || polishFinished || (settled.status !== 'complete' && settled.pages.length > 0)) &&
           <PiAgentActivity pages={settled.pages} running={polishing} finished={polishFinished} task="润色"
             onStop={() => stopAgentTask(path + '/rule-optimization', csrf)} />}
-        {optimization ? <>
+        {/* 逐个数据集整理时，已完成的先显示；全部完成后由完整结果接替，期间不与旧结果并列，避免混淆。 */}
+        {polishing && settled.partial ? <RuleFlows flows={settled.partial.flows ?? []} skips={settled.partial.flowSkips ?? []}
+          rules={flowRules({ ...settled.partial, metrics: settled.partial.metrics ?? [] })} names={datasetNames} progress={settled.partial.progress} />
+        : optimization ? <>
           {/* 润色摘要概括本次规则的整体口径，放在四类规则之前作为总览。 */}
           {optimization.summary?.trim() && <RuleSummary text={optimization.summary} />}
           {!!optimization.datasetMentions?.length && <DatasetMentions items={optimization.datasetMentions} names={datasetNames} labels={draftLabels}
@@ -955,7 +961,12 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
               datasetMentions: curr.datasetMentions?.map((item, i) => i === index ? { ...item, datasetIds, status: 'confirmed', note: undefined } : item),
             }))} />}
           {designText && !designChanged && <MetricDemands items={optimization.metrics ?? []} names={datasetNames} labels={draftLabels} />}
-          <RuleProducts value={optimization} names={datasetNames} labels={draftLabels}/>
+          {optimization.flows?.length
+            ? <RuleFlows flows={optimization.flows} skips={optimization.flowSkips ?? []} rules={flowRules(optimization)} names={datasetNames} />
+            : <>
+              {!readOnly && steps.length > 0 && <Guidance><p role="status">这份润色还没有按数据集整理加工步骤，点击「重新润色」后可逐个数据集查看。</p></Guidance>}
+              <RuleProducts value={optimization} names={datasetNames} labels={draftLabels}/>
+            </>}
           <RuleSuggestion value={optimization.suggestion ?? ''} readOnly={readOnly}
             onChange={suggestion => updateOptimization(curr => ({ ...curr, suggestion: suggestion || undefined }))} />
           {!!optimization.conflicts.length && <div className="rule-flow-conflicts spaced" role="status">

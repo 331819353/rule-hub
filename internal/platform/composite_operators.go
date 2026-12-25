@@ -432,7 +432,7 @@ func processComposite(rows []processedRow, columns []engine.Column, call *script
 		}
 		before, count, entering := columns, len(rows), rows
 		var detail body
-		rows, columns, detail, err = runProcessStep(rows, columns, list[0], nil, "", nil)
+		rows, columns, detail, err = processSingle(call.set.ctx, rows, columns, list[0])
 		if err != nil {
 			return nil, nil, nil, fail(err)
 		}

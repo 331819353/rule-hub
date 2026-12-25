@@ -545,6 +545,10 @@ func sanitizeConclusionInlineHTML(input string) string {
 
 		canonical, allowed := canonicalConclusionTag(tagName)
 		if !allowed {
+			// 去掉表格标签后相邻单元格会连成一个数字，以空格分开。
+			if closing && (tagName == "td" || tagName == "th" || tagName == "tr" || tagName == "caption") {
+				writeText(" ")
+			}
 			continue
 		}
 

@@ -20,6 +20,7 @@ description: Independently rebuild a Rule Hub unit's processing chain from the r
 - 逐字按规则的口径：筛选范围、分组层级、分子分母、单位换算、阈值方向、取前几名。规则没有说的不要添加。
 - 比率用汇总后的分子除以分母（`ratio_of_sums`，或先 `aggregate` 再 `derive`），不要对比率求平均。
 - 分子需要相减时（如毛利率 =（收入 − 成本）/ 收入）先 `aggregate` 出收入与成本的合计，再 `derive` 计算，不要用收入 / 成本代替。算完用一行数据核对公式。
+- 规则要求把几个数据集的数值合计后再计算（卡片带有 `combine`，或写着「四个渠道合计除以预算」这类说法）时，先各自汇总，再从对象最全的数据集出发用 `join` 的 `with`「步骤名称@d编号」逐个并入并相加，缺少的按 0 计：`if(is_null({甲_金额}), 0, {甲_金额})`。不要让每个数据集各自去除同一个分母。
 - 同比、环比用 `compare_period`；最新一期用 `window` 的 `dense_rank` 倒序后筛选第 1；由数据得出的对象（如「达成率低于 90% 的区域」）用步骤算出后 `join`（`how=inner`），不要写死对象名。
 - `join` 的 `on` 必须包含对方的唯一键（`uniqueKey` / `uniqueKeys`），`compare_period` 的 `partitionBy` 加 `period` 同理。缺少时补上字段或 `filter` 到单一取值，规则允许合并时才先 `aggregate`。
 - 引用参数写 `{param:编码}`。

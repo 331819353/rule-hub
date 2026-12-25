@@ -1136,6 +1136,7 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
                 "- 只整理规则，不设计算子链、不写 SQL，也不查询业务数据。\n"
                 "- 上下文含 previous（已生成的润色规则）时在其基础上增强，含 suggestion（修改建议）时逐条落实并在 changes 中说明；草稿始终是规则依据。含 design（设计思路）时把它要求的指标整理到 metrics，口径不明确的标 missing，不要编造口径。\n"
                 "- 上下文的 task 为 revise_statements 时，只按技能中的「复核修订」修订表述断言，提交 statements，不重新润色。\n"
+                "- 上下文的 task 为 arrange_steps 时，只按技能中的「按数据集整理步骤」把已润色的规则整理成 focus 这一个数据集的步骤，提交 flows 与 skips，不改写规则、不提交卡片。\n"
                 "- 所有输出内容必须使用简体中文。\n"
                 f"- 若 {submit} 返回错误，请按反馈逐条修正后重新提交全部内容，不要仅用纯文本结束。{suffix}")
     if skill == "rule-review":
@@ -1194,7 +1195,7 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     label, submit, context = SKILL_LABELS[skill], run.submit_tool, run.context_tool
     info = json.dumps(task, ensure_ascii=False)
     if skill == "rule-polish":
-        body = f"先调用 {context} 读取任务（task 为 revise_statements 时只修订表述断言）。润色时读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
+        body = f"先调用 {context} 读取任务（task 为 revise_statements 时只修订表述断言，为 arrange_steps 时只整理 focus 数据集的步骤）。润色时读取规则草稿、字段字典与参数，把每条草稿按用途润色为计算规则、过滤规则、展示规则或样式渲染规则卡片，并通过 {submit} 提交。"
     elif skill == "rule-review":
         body = f"先调用 {context} 读取任务与规则文字，独立写出断言或判定逻辑，并通过 {submit} 提交全部规则。"
     elif skill == "output-plan":

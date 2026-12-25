@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -129,13 +130,53 @@ func (h *claimCheckHandler) tools() []mcpToolDefinition {
 func (h *claimCheckHandler) call(_ context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
 	switch name {
 	case "get_claim_task":
-		return mcpToolOK(body{"texts": h.texts, "datasets": claimDatasets(h.data, h.owners), "parameters": h.data.job.params})
+		task := claimTask{Texts: h.texts, Parameters: h.data.job.params}
+		task.Datasets = fitClaimDatasets(claimDatasets(h.data, h.owners), writingContextRunes-encodedRunes(task))
+		return mcpToolOK(task)
 	case "query_dataset":
 		return h.data.peekDataset(rawArgs)
 	case "submit_claims":
 		return h.submit(rawArgs)
 	}
 	return mcpToolError(body{"error": "unknown tool: " + name})
+}
+
+// claimTask 是 get_claim_task 的返回内容。智能体端对单次工具结果有字数上限，超出时截去末尾；用 body 编码会按字母排序，
+// 把待核对的文字排在数据之后而被整段截掉，因此用结构体固定次序，数据放在最后。
+type claimTask struct {
+	Texts      []claimText `json:"texts"`
+	Parameters any         `json:"parameters"`
+	Datasets   []body      `json:"datasets"`
+}
+
+// encodedRunes 返回编码后的字数，与智能体端计算上限的方式一致。
+func encodedRunes(value any) int {
+	encoded, _ := json.Marshal(value)
+	return utf8.RuneCount(encoded)
+}
+
+// fitClaimDatasets 让数据清单不超过 room 个字。放得下时原样返回；放不下时从行数最多的数据集开始，先减到 2 行示例，
+// 再完全省略数据行。明细逐行内容对核对名次没有帮助，汇总结果的行最后才省略。编号、名称、字段与行数始终保留，
+// 省略处以 rowsOmitted 标明，由智能体用 query_dataset 查询。
+func fitClaimDatasets(entries []body, room int) []body {
+	total := encodedRunes(entries)
+	order := slices.Clone(entries)
+	slices.SortStableFunc(order, func(a, b body) int { return b["rowCount"].(int) - a["rowCount"].(int) })
+	for _, keep := range []int{2, 0} {
+		for _, entry := range order {
+			if total <= room {
+				return entries
+			}
+			rows := entry["rows"].([]body)
+			if len(rows) <= keep {
+				continue
+			}
+			before := encodedRunes(entry)
+			entry["rows"], entry["rowsOmitted"] = rows[:keep], true
+			total += encodedRunes(entry) - before
+		}
+	}
+	return entries
 }
 
 // claimDatasets 列出可用于核对的数据集：授权数据与在用的加工结果。局部数据不能证明名次，不列出。
@@ -262,6 +303,10 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 			issues = append(issues, fmt.Sprintf("%s「%s」：%s", c.Text, c.Quote, err))
 			continue
 		}
+		if name := absentSubject(c, t.Text); !verdict.OK && name != "" {
+			issues = append(issues, fmt.Sprintf("%s「%s」：原文没有提到「%s」，subject 与原文不对应。原文比较的若是几份数据各自的整体（如三类工单的整体超时率），请用 compare，subject 与 measure 取其中一份的整体值，againstValue 逐个填写其余各份的数字；找不到对应数据时用 skip", c.Text, c.Quote, name))
+			continue
+		}
 		h.claims[c.key()] = c
 		if !verdict.OK && !h.doubted[c.key()] {
 			h.doubted[c.key()] = true
@@ -312,6 +357,26 @@ func (h *claimCheckHandler) submit(rawArgs json.RawMessage) mcpToolResult {
 	}
 	h.done = true
 	return mcpToolOK(body{"accepted": true, "conclusion": body{"claims": len(h.claims)}})
+}
+
+// absentSubject 返回名次声明中原文没有提到的对象。「投诉记录超时率最高（17.09%）」比较的是三类工单，
+// 若因数值相同而取了投诉记录中的华东一行，算得的不成立与原文无关，不能据此修改结论。
+// 含数字的取值（月份、编号）在原文中常有别的写法，不作判断；名称只要求前两个字出现，容许「华东区」写作「华东」。
+func absentSubject(c conclusionClaim, text string) string {
+	if c.Kind != claimRank {
+		return ""
+	}
+	for _, field := range subjectFields(c.Subject) {
+		name, ok := c.Subject[field].(string)
+		runes := []rune(strings.TrimSpace(name))
+		if !ok || len(runes) < 2 || strings.ContainsAny(name, "0123456789") {
+			continue
+		}
+		if !strings.Contains(text, string(runes[:2])) {
+			return name
+		}
+	}
+	return ""
 }
 
 // falseClaim 是经平台计算不成立的一处用语。

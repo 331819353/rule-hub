@@ -244,3 +244,77 @@ func TestQualificationEquatesComplementaryKnownValues(t *testing.T) {
 	}
 }
 
+// overtimeFields 是工单表的字段字典。
+func overtimeFields() map[string]optimizationDataset {
+	return map[string]optimizationDataset{"tickets": {Name: "售后工单", Fields: []optimizationField{
+		{Field: "status", Label: "数据状态", Type: "string", SampleValues: []string{"作废", "有效"}},
+		{Field: "late", Label: "是否超时", Type: "string", SampleValues: []string{"否", "是"}},
+		{Field: "cnt", Label: "工单数", Type: "decimal"},
+	}}}
+}
+
+// overtimeTotals 是「工单数」与其中「超时工单数」两项合计；valid 为真时都限定有效记录。
+func overtimeTotals(valid bool) []engine.RuleAssertion {
+	var base []engine.AssertionCondition
+	if valid {
+		base = []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "有效"}}
+	}
+	return []engine.RuleAssertion{
+		{Kind: engine.AssertionTotal, DatasetID: "tickets", Description: "工单数合计", ResultField: "工单数", SourceField: "cnt", Conditions: base},
+		{Kind: engine.AssertionTotal, DatasetID: "tickets", Description: "超时工单数合计", ResultField: "超时工单数", SourceField: "cnt",
+			Conditions: append(append([]engine.AssertionCondition{}, base...), engine.AssertionCondition{Field: "late", Op: "eq", Value: "是"})},
+	}
+}
+
+// TestPartialTotalsAreAdmitted 比率规则同时统计全部与其中一部分时，两项合计并不矛盾，都要保留；
+// 统计漏掉自身条件的错误实现必须能被发现。
+func TestPartialTotalsAreAdmitted(t *testing.T) {
+	filter := engine.RuleAssertion{Kind: engine.AssertionRowsMatch, DatasetID: "tickets", Description: "只取有效", Conditions: []engine.AssertionCondition{{Field: "status", Op: "eq", Value: "有效"}}}
+	for name, as := range map[string][]engine.RuleAssertion{
+		"没有筛选":    overtimeTotals(false),
+		"合计各带筛选":  overtimeTotals(true),
+		"另有筛选核对项": append(overtimeTotals(true), filter),
+	} {
+		q, fb := qualifyReading(overtimeFields()["tickets"], "tickets", as, nil)
+		if q.Status != engine.QualificationQualified || q.Killed != q.Mutants || len(fb) > 0 {
+			t.Errorf("%s: %+v %v", name, q, fb)
+		}
+	}
+	// 合计没有写明筛选条件，与筛选口径不一致，仍须退回。
+	if q, _ := qualifyReading(overtimeFields()["tickets"], "tickets", append(overtimeTotals(false), filter), nil); q.Status != engine.QualificationInvalid {
+		t.Errorf("a total that ignores the filter: %+v", q)
+	}
+}
+
+// TestPartialTotalCatchesMissingCondition 超时工单数漏了条件、等于全部工单数时，加工核验不通过。
+func TestPartialTotalCatchesMissingCondition(t *testing.T) {
+	src := conclusionDatasetInput{ID: "d1", Columns: []engine.Column{{Field: "late", Type: "string"}, {Field: "cnt", Type: "decimal"}},
+		Rows: []body{{"late": "是", "cnt": "3"}, {"late": "否", "cnt": "7"}}}
+	p := &processedDataset{ID: "p1", Source: "d1", InputSource: []int{1, 2}, Lineage: [][]int{{1, 2}},
+		Columns: []engine.Column{{Field: "工单数", Type: "decimal"}, {Field: "超时工单数", Type: "decimal"}}, Rows: []body{{"工单数": "10", "超时工单数": "10"}}}
+	late := overtimeTotals(false)[1]
+	if r := evaluateAssertion(late, src, p); r.Status != assertionFailed {
+		t.Fatalf("%+v", r)
+	}
+	p.Rows[0]["超时工单数"] = "3"
+	if r := evaluateAssertion(late, src, p); r.Status != assertionPassed {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// TestMissingPartialTotalIsRequested 规则写明取值却没有核对项时，请复核者补写一次；补写后保留。
+func TestMissingPartialTotalIsRequested(t *testing.T) {
+	result := &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "超时率", Instruction: "按区域统计工单数合计，以及「是否超时」为「是」的工单数合计，超时率等于两者相除",
+		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"tickets"}}}}}
+	author := &scriptedAuthor{rounds: []map[string][]engine.RuleAssertion{{"L1": overtimeTotals(false)[:1]}, {"L1": overtimeTotals(false)}}}
+	qualifyRuleAssertions(context.Background(), result, overtimeFields(), nil, author, nil)
+	if author.calls != 2 || !strings.Contains(strings.Join(author.feedback[1]["L1"], ""), "「是否超时」为「是」") {
+		t.Fatalf("calls %d feedback %v", author.calls, author.feedback)
+	}
+	if len(result.LogicCards[0].Assertions) != 2 || result.AssertionQualification[0].Status != engine.QualificationQualified {
+		t.Fatalf("%+v %+v", result.LogicCards[0].Assertions, result.AssertionQualification)
+	}
+	if got := uncheckedValues(overtimeFields()["tickets"], "按区域统计工单数，是否超时不影响结果", nil); len(got) != 0 {
+		t.Fatal(got)
+	}
+}

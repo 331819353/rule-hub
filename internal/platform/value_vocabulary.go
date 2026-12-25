@@ -12,8 +12,10 @@ import (
 // 两次独立理解会被当成分歧反复复核，核对时又会把正确的加工判错。本文件把取值统一成字段的实际写法。
 
 var (
-	dashedMonth  = regexp.MustCompile(`^\d{4}-\d{2}$`)
-	compactMonth = regexp.MustCompile(`^\d{6}$`)
+	periodMonth   = regexp.MustCompile(`^(\d{4})([-/.]?)(\d{1,2})$`)
+	periodMonthCN = regexp.MustCompile(`^(\d{4})年(\d{1,2})月$`)
+	dashedMonth   = regexp.MustCompile(`^\d{4}-\d{2}$`)
+	compactMonth  = regexp.MustCompile(`^\d{6}$`)
 )
 
 // monthOf 读出明确写明年月的文字，支持 2026-01、2026/1、202601 与 2026年1月。

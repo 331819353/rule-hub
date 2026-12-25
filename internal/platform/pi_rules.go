@@ -640,7 +640,7 @@ func (s *Server) ruleOptimizationCacheEntry(ctx context.Context, started time.Ti
 	if s.dailyCache == nil || !ok || session.agent != piRulePreview || session.id == "" {
 		return dailyCacheEntry{}
 	}
-	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v7", fingerprint([]any{session.id, draftFingerprint, input}))
+	return newDailyCacheEntry(s.dailyCache, started, "rule-optimization-v9", fingerprint([]any{session.id, draftFingerprint, input}))
 }
 
 // optimizationRuleText 整理交给润色技能的草稿：只给规则标识、指令与适用数据集。
@@ -814,7 +814,22 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 			author, reader = reviewer, reviewer
 		}
 		params, _ := input["parameters"].([]body)
+		// 按数据集逐个整理步骤，只读卡片文字与字段，与复核同时进行；每完成一个数据集，页面就先显示它的步骤。
+		arranged := func() {}
+		if author != nil {
+			var previous *engine.RuleOptimization
+			if baseline {
+				previous = cfg.RuleOptimization
+			}
+			var partial func(body) error
+			if stream := rq.previewStream; stream != nil {
+				partial = func(data body) error { return stream.sendData(body{"stage": "partial", "polish": data}) }
+			}
+			worker := &skillReviewer{s: s, title: cfg.Name, activity: activityForStep(activity, "arrange"), meta: mcpSessionMeta{TenantID: rq.tenant.ID, Actor: rq.account.user, Mode: "preview"}}
+			arranged = worker.arrangeRuleFlows(ctx, newFlowWork(result, previous, datasetIDs, fields), &result, partial)
+		}
 		qualifyPolishedRules(ctx, &result, fields, params, author, reader, activity)
+		arranged()
 		// 独立复核可能持续较久。交付和写缓存前重新检查当前会话、对象和字段权限。
 		if err := s.recheckAgentScene(rq, kind, scene); err != nil {
 			return nil, 0, err
@@ -831,7 +846,8 @@ func (s *Server) optimizeSceneRules(rq *request, kind string, scene *object, cfg
 				"logic_cards", len(result.LogicCards), "style_cards", len(result.StyleCards), "metrics", len(result.Metrics))
 			return nil, 0, issue(502, "INVALID_PI_OUTPUT", "润色结果没有通过保存前的校验，请重新润色", "")
 		}
-		if !refresh {
+		// 步骤没有整理出来的结果不写缓存，下次润色重新整理。
+		if !refresh && len(result.Flows) > 0 {
 			cache.write(rq, result)
 		}
 	}

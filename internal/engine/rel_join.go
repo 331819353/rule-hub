@@ -6,17 +6,14 @@ import (
 	"strings"
 )
 
-// relJoinKey 只对非空键建索引。SQL 等值关联时两个 NULL 也不匹配。
-func relJoinKey(row []any, keys []int) (string, bool) {
-	for _, i := range keys {
-		if row[i] == nil {
-			return "", false
-		}
-	}
-	return relKey(row, keys), true
+// joinSpec 固定关联类型、等值键与可选的条件表达式。
+type joinSpec struct {
+	kind        string
+	left, right []int
+	predicate   *relExpr
 }
 
-// join 等值条件采用哈希索引，复合谓词走有预算的逐对比较。外连接只在整批匹配结束后补空。
+// join 校验关联键并为两侧列绑定不会冲突的名称。
 func (r *relRun) join(l, t RelTable, s RelStep) (RelTable, error) {
 	out := RelTable{Columns: slices.Clone(l.Columns)}
 	bad := errors.New("关联需要左右等长、类型相同的键，方式为 inner、left、right、full、semi 或 anti")
@@ -108,75 +105,6 @@ func (r *relRun) join(l, t RelTable, s RelStep) (RelTable, error) {
 	if r.joinSpec != nil {
 		*r.joinSpec = joinSpec{kind, lk, rk, predicate}
 	}
-	if r.dry {
-		return out, nil
-	}
-	index := map[string][]int{}
-	all := relIDs(len(t.Rows))
-	if len(lk) != 0 {
-		for j, v := range t.Rows {
-			if key, ok := relJoinKey(v, rk); ok {
-				index[key] = append(index[key], j)
-			}
-		}
-	} else if len(l.Rows)*len(t.Rows) > 1000000 {
-		return out, errors.New("非等值关联超过 100 万次比较，请先过滤或改用等值关联")
-	}
-	matched := make([]bool, len(t.Rows))
-	for _, u := range l.Rows {
-		if err = r.check(1); err != nil {
-			return RelTable{}, err
-		}
-		candidates := all
-		if len(lk) > 0 {
-			key, _ := relJoinKey(u, lk)
-			candidates = index[key]
-		}
-		hit := false
-		for _, j := range candidates {
-			if err = r.check(len(out.Columns)); err != nil {
-				return RelTable{}, err
-			}
-			var row []any
-			if !exists || predicate != nil {
-				row = slices.Concat(u, t.Rows[j])
-			}
-			if predicate != nil {
-				ok, e := predicate.eval(row)
-				if e != nil {
-					return RelTable{}, e
-				}
-				if ok != true {
-					continue
-				}
-			}
-			hit = true
-			matched[j] = true
-			if exists {
-				break
-			}
-			if err = relAppend(&out, row); err != nil {
-				return RelTable{}, err
-			}
-		}
-		if exists && hit == (kind == "semi") {
-			out.Rows = append(out.Rows, u)
-		}
-		if !hit && (kind == "left" || kind == "full") {
-			if err = relAppend(&out, slices.Concat(u, make([]any, len(t.Columns)))); err != nil {
-				return RelTable{}, err
-			}
-		}
-	}
-	if kind == "right" || kind == "full" {
-		for j, v := range t.Rows {
-			if !matched[j] {
-				if err = relAppend(&out, slices.Concat(make([]any, len(l.Columns)), v)); err != nil {
-					return RelTable{}, err
-				}
-			}
-		}
-	}
 	return out, nil
 }
 
@@ -192,38 +120,6 @@ func (r *relRun) set(l, t RelTable, op string) (RelTable, error) {
 			return out, errors.New("集合运算列类型不一致")
 		}
 		out.Columns[i].Type = typ
-	}
-	ids := relIDs(len(l.Columns))
-	counts := map[string]int{}
-	if strings.HasPrefix(op, "union") {
-		l.Rows = slices.Concat(l.Rows, t.Rows)
-	} else {
-		for _, row := range t.Rows {
-			counts[relKey(row, ids)]++
-		}
-	}
-	seen := map[string]bool{}
-	for _, row := range l.Rows {
-		if err := r.check(len(row)); err != nil {
-			return RelTable{}, err
-		}
-		key := relKey(row, ids)
-		if op != "unionAllRows" && !strings.HasSuffix(op, "All") {
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-		}
-		match := counts[key] > 0
-		if match {
-			counts[key]--
-		}
-		if strings.HasPrefix(op, "intersect") && !match || strings.HasPrefix(op, "except") && match {
-			continue
-		}
-		if err := relAppend(&out, row); err != nil {
-			return RelTable{}, err
-		}
 	}
 	return out, nil
 }

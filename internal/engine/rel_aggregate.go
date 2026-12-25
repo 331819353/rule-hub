@@ -79,150 +79,10 @@ func relAggParse(text string, cols []RelColumn) (relAgg, error) {
 	return a, p.done()
 }
 
-// relAggValue 始终在所有页面完成后计算分位值和样本统计。空组仅 COUNT 返回零。
-func (r *relRun) relAggValue(a relAgg, rows [][]any) (any, error) {
-	return r.aggregateValues(a, len(rows), func(i int) ([]any, error) { return rows[i], nil })
-}
-
-// aggregateValues 对同一组执行精确计算。at 可以从已认证的暂存页中按需读取。
-func (r *relRun) aggregateValues(a relAgg, count int, at func(int) ([]any, error)) (any, error) {
-	if err := r.check(count); err != nil {
-		return nil, err
-	}
-	n := 0
-	sum, squares := new(big.Rat), new(big.Rat)
-	var best any
-	var list []*big.Rat
-	var text strings.Builder
-	var seen map[string]bool
-	if a.distinct {
-		seen = map[string]bool{}
-	}
-	for i := 0; i < count; i++ {
-		row, e := at(i)
-		if e != nil {
-			return nil, e
-		}
-		if i%256 == 0 && r.ctx.Err() != nil {
-			return nil, r.ctx.Err()
-		}
-		if a.filter != nil {
-			v, err := a.filter.eval(row)
-			if err != nil {
-				return nil, err
-			}
-			if v != true {
-				continue
-			}
-		}
-		v, err := a.value.eval(row)
-		if err != nil {
-			return nil, err
-		}
-		if v == nil {
-			continue
-		}
-		if seen != nil {
-			k := relHashValue(v)
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-		}
-		n++
-		switch a.op {
-		case "count":
-		case "min", "max":
-			if n == 1 || a.op == "min" && relCompare(v, best) < 0 || a.op == "max" && relCompare(v, best) > 0 {
-				best = v
-			}
-		case "bool_and", "every":
-			best = n == 1 && v == true || best == true && v == true
-		case "bool_or":
-			best = best == true || v == true
-		case "string_agg":
-			if n > 1 {
-				text.WriteString(a.sep)
-			}
-			text.WriteString(relText(v))
-			if text.Len() > 65536 {
-				return nil, errors.New("拼接结果超过 64 KiB")
-			}
-		case "median", "percentile_cont", "percentile_disc":
-			list = append(list, v.(*big.Rat))
-		default:
-			x := v.(*big.Rat)
-			sum.Add(sum, x)
-			if a.op != "sum" && a.op != "avg" {
-				squares.Add(squares, new(big.Rat).Mul(x, x))
-			}
-			if sum.Denom().BitLen() > 2048 {
-				return nil, errors.New("聚合数值精度超限")
-			}
-		}
-	}
-	if a.op == "count" {
-		return relRat(n), nil
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	switch a.op {
-	case "sum":
-		return relBound(sum)
-	case "avg":
-		return relBound(sum.Quo(sum, relRat(n)))
-	case "string_agg":
-		return text.String(), nil
-	case "median", "percentile_cont", "percentile_disc":
-		slices.SortFunc(list, func(a, b *big.Rat) int { return a.Cmp(b) })
-		return exactPercentile(a, n, func(i int) (*big.Rat, error) { return list[i], nil })
-	case "variance", "var_samp", "var_pop", "stddev", "stddev_samp", "stddev_pop":
-		divisor := n
-		if !strings.HasSuffix(a.op, "_pop") {
-			divisor--
-		}
-		if divisor == 0 {
-			return nil, nil
-		}
-		v := squares.Sub(squares, sum.Quo(sum.Mul(sum, sum), relRat(n)))
-		v.Quo(v, relRat(divisor))
-		if strings.HasPrefix(a.op, "stddev") {
-			return relMath("sqrt", []any{v})
-		}
-		return relBound(v)
-	}
-	return best, nil
-}
-
-// exactPercentile 内存及磁盘排序后使用完全相同的分位点和插值规则。
-func exactPercentile(a relAgg, n int, at func(int) (*big.Rat, error)) (any, error) {
-	end := n - 1
-	if a.op == "percentile_disc" {
-		end = n
-	}
-	index := new(big.Rat).Mul(a.fraction, relRat(end))
-	k := int(new(big.Int).Quo(index.Num(), index.Denom()).Int64())
-	if a.op == "percentile_disc" {
-		if k > 0 && index.IsInt() {
-			k--
-		}
-		return at(k)
-	}
-	v, e := at(k)
-	if e != nil {
-		return nil, e
-	}
-	if index.IsInt() {
-		return v, nil
-	}
-	next, e := at(k + 1)
-	if e != nil {
-		return nil, e
-	}
-	delta := new(big.Rat).Sub(next, v)
-	delta.Mul(delta, index.Sub(index, relRat(k)))
-	return relBound(delta.Add(delta, v))
+// aggSpec 复用已按字段授权和类型检查的分组集掩码、表达式及聚合规则。
+type aggSpec struct {
+	keys, sets []int
+	aggs       []relAgg
 }
 
 // relGroups 生成分组清单。掩码最低位对应最后一列，区分真实 NULL 与汇总层级补空。
@@ -276,7 +136,7 @@ func relGroups(cols []RelColumn, op, keys string) ([]int, []int, error) {
 	return all, sets, nil
 }
 
-// aggregate 同次扫描按稳定顺序分组，聚合列共享该组的行引用，最后再执行 HAVING。
+// aggregate 解析分组集与聚合表达式并检查输出列。
 func (r *relRun) aggregate(t RelTable, s RelStep) (RelTable, error) {
 	var out RelTable
 	if len(s.Args) < 2 {
@@ -307,58 +167,7 @@ func (r *relRun) aggregate(t RelTable, s RelStep) (RelTable, error) {
 	if r.aggSpec != nil {
 		*r.aggSpec = aggSpec{keys, sets, aggs}
 	}
-	if err = r.validate(out); err != nil || r.dry {
-		return out, err
-	}
-	for _, mask := range sets {
-		var subset []int
-		for j, k := range keys {
-			if mask&(1<<(len(keys)-j-1)) == 0 {
-				subset = append(subset, k)
-			}
-		}
-		group := map[string]int{}
-		buckets := [][][]any{}
-		if len(subset) == 0 {
-			group[""] = 0
-			buckets = append(buckets, nil)
-		}
-		for _, row := range t.Rows {
-			if err = r.check(len(subset) + 1); err != nil {
-				return RelTable{}, err
-			}
-			k := relKey(row, subset)
-			i, ok := group[k]
-			if !ok {
-				i = len(buckets)
-				group[k] = i
-				buckets = append(buckets, nil)
-			}
-			buckets[i] = append(buckets[i], row)
-		}
-		for _, rows := range buckets {
-			row := make([]any, len(keys), len(out.Columns))
-			for j, k := range keys {
-				if slices.Contains(subset, k) {
-					row[j] = rows[0][k]
-				}
-			}
-			if s.Op != "aggregate" {
-				row = append(row, relRat(mask))
-			}
-			for _, agg := range aggs {
-				v, e := r.relAggValue(agg, rows)
-				if e != nil {
-					return RelTable{}, e
-				}
-				row = append(row, v)
-			}
-			if err = relAppend(&out, row); err != nil {
-				return RelTable{}, err
-			}
-		}
-	}
-	return out, nil
+	return out, r.validate(out)
 }
 
 // reshape 把指定类别转换为受控的聚合列，或把多列变换为带字段名的纵向明细。
@@ -396,28 +205,13 @@ func (r *relRun) reshape(t RelTable, s RelStep) (RelTable, error) {
 			return out, errors.New("逆透视字段类型不同")
 		}
 	}
-	keep := []int{}
+
 	for i, c := range t.Columns {
 		if !slices.Contains(ids, i) {
-			keep = append(keep, i)
+
 			out.Columns = append(out.Columns, c)
 		}
 	}
 	out.Columns = append(out.Columns, relColumn(a[1], "string"), relColumn(a[2], typ))
-	for _, v := range t.Rows {
-		if err = r.check(len(ids)); err != nil {
-			return RelTable{}, err
-		}
-		for _, i := range ids {
-			row := make([]any, 0, len(out.Columns))
-			for _, k := range keep {
-				row = append(row, v[k])
-			}
-			row = append(row, t.Columns[i].Name, v[i])
-			if err = relAppend(&out, row); err != nil {
-				return RelTable{}, err
-			}
-		}
-	}
 	return out, nil
 }

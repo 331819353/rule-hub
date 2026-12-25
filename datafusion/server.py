@@ -4,8 +4,9 @@
 不进入本进程。DataFusion 只作进程内计算，输入和中间结果随执行结束删除，不作为数据源或存储。
 
 进程模型：母进程预先导入 DataFusion，每个连接 fork 一个子进程执行，互不共享会话。查询线程只在子进程中创建，
-因此母进程可以安全 fork。子进程崩溃或内存不足只影响本次执行，平台据此改用现有引擎。
+因此母进程可以安全 fork。子进程崩溃或内存不足只影响本次执行，平台收到明确错误并丢弃不完整结果。
 
+连接先发 Q，服务有可用名额后返回空 A 帧才开始传输。H 为只运行固定查询的健康探针。
 协议：每帧为 1 字节类型、4 字节大端长度与正文。
   平台发送 P 计划（JSON），随后每张表若干 D（Arrow IPC 文件内容）与一个 E；
   计划中的 stages 依次执行：检查报错、统计行数，或把中间结果写成临时表供后续查询使用。
@@ -13,11 +14,13 @@
   版本 3 另有 extra：在正式查询之前依次执行的附加查询，每份结果的 R 之后以一个 N 隔开。
 """
 
+from collections import deque
 import json
 import os
 import re
 import resource
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -36,6 +39,10 @@ from datafusion import RuntimeEnvBuilder, SessionConfig, SessionContext  # noqa:
 
 # pyarrow.compute 平时在首次 cast 时才加载，约 30 毫秒。不在母进程预先导入，每个子进程都要重新加载一次。
 # 导入它不会创建线程，母进程仍是单线程，可以安全 fork；升级 pyarrow 后须重新核对 /proc/1/task。
+# -I 隔离模式仅附加只读镜像中的固定模块目录。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from functions import register  # noqa: E402
+
 pa.set_cpu_count(1)
 pa.set_io_thread_count(1)
 
@@ -45,6 +52,10 @@ PARALLEL = int(os.environ.get("RULEHUB_DATAFUSION_PARALLEL", "2"))
 MAX_MEMORY = int(os.environ.get("RULEHUB_DATAFUSION_MEMORY_MIB", "256")) << 20
 MAX_TEMP = int(os.environ.get("RULEHUB_DATAFUSION_TEMP_MIB", "512")) << 20
 MAX_SECONDS = 1800
+QUEUE_LIMIT = 32
+QUEUE_SECONDS = int(os.environ.get("RULEHUB_DATAFUSION_QUEUE_SECONDS", "15"))
+if not 1 <= PARALLEL <= 16 or not 1 <= QUEUE_SECONDS <= 120:
+    raise ValueError("Invalid DataFusion concurrency or queue timeout")
 FRAME_LIMIT = 64 << 20
 # 地址空间上限：内存池之外还有 Arrow 批次、解释器与动态库映射。超出时子进程分配失败，不影响其他执行。
 ADDRESS_SLACK = 3 << 30
@@ -158,6 +169,7 @@ def open_session(folder, names, total, memory, temp):
               .set("datafusion.execution.sort_spill_reservation_bytes", str(min(10 << 20, memory // 16))))
     runtime = RuntimeEnvBuilder().with_fair_spill_pool(memory).with_temp_file_path(folder)
     ctx = SessionContext(config, runtime)
+    register(ctx)
     ctx.sql("SET datafusion.runtime.max_temp_directory_size = '%dK'" % max(1, (temp - total) >> 10))
     for name in names:
         ctx.register_arrow(name, os.path.join(folder, name + ".arrow"))
@@ -286,25 +298,30 @@ def execute(wire, folder):
     # rows 与 stages 一一对应，检查报错的段没有行数。步骤序号为正表示检查查到的编号，为负表示中间结果超过行数预算。
     stages, rows = plan["stages"] or [], []
     final = (plan.get("extra") or []) + [plan["sql"]]
+    work = 0
     for at, stage in enumerate(stages):
         if stage["kind"] == "table":
             value = space.store(stage)
         else:
             value = (counts if stage["kind"] == "values" else scalar)(ctx, stage["sql"][0])
         step = 0
+        if stage["kind"] == "work":
+            work += value
+            if work > plan["work"]:
+                return wire.send(b"C", json.dumps({"work": work, "step": stage["step"], "rows": rows}).encode())
         if stage["kind"] == "error" and value is not None:
             step = value
         if stage["kind"] == "table" and stage.get("limit") and value > stage["limit"]:
             step = -stage["step"]
         if step:
-            return wire.send(b"C", json.dumps({"step": step, "rows": rows}).encode())
+            return wire.send(b"C", json.dumps({"step": step, "rows": rows, "work": work}).encode())
         rows.append(None if stage["kind"] == "error" else value)
         if stage["kind"] == "table":
             space.release([text for later in stages[at + 1:] for text in later["sql"]] + final)
     for at, text in enumerate(final):
         frame = ctx.sql(text)
         stream = frame.execute_stream()
-        wire.send(b"C", json.dumps({"step": 0, "rows": rows}).encode()) if at == 0 else wire.send(b"N")
+        wire.send(b"C", json.dumps({"step": 0, "rows": rows, "work": work}).encode()) if at == 0 else wire.send(b"N")
         deliver(wire, frame, stream)
     wire.send(b"S", json.dumps({"rss": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024, "input": total}).encode())
 
@@ -325,7 +342,7 @@ def watch(conn):
     threading.Thread(target=run, daemon=True).start()
 
 
-def child(conn, folder):
+def child(conn, folder, request):
     """子进程入口，永不返回。"""
     code = 0
     wire = Wire(conn)
@@ -334,7 +351,15 @@ def child(conn, folder):
         limit = used + MAX_MEMORY + ADDRESS_SLACK
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        execute(wire, folder)
+        # 即使客户端只发握手、不发完整计划，也不会永久占用名额。
+        limit_time(5)
+        if request == b"H":
+            if scalar(open_session(folder, [], 0, MAX_MEMORY, MAX_TEMP), "SELECT SUM(v) FROM (VALUES (1),(2)) t(v)") == 3:
+                wire.send(b"H")
+        else:
+            if request == b"Q":
+                wire.send(b"A")
+            execute(wire, folder)
     except (EOFError, BrokenPipeError, ConnectionResetError):
         code = 3
     except BaseException as error:  # Rust 端的 panic 继承 BaseException，也须归类后返回
@@ -354,66 +379,127 @@ def child(conn, folder):
 
 
 def refuse(conn):
-    """名额已满时立即拒绝，平台改用现有引擎，不排队等待。"""
+    """仅在队列满或排队超时时返回繁忙。此时客户端尚未上传数据。"""
     try:
-        conn.settimeout(1)
-        Wire(conn).send(b"X", b'{"kind": "busy", "message": "busy"}')
+        conn.settimeout(0.1)
+        Wire(conn).send(b"X", b'{"kind":"busy"}')
     except OSError:
         pass
     conn.close()
 
 
 def reap(live):
-    """回收已结束的子进程并删除其临时目录。"""
+    """回收结束或被超时中止的子进程，释放配额并删除对应临时目录。"""
     while live:
-        pid, _ = os.waitpid(-1, os.WNOHANG)
+        pid, status = os.waitpid(-1, os.WNOHANG)
         if not pid:
             return
-        shutil.rmtree(live.pop(pid), ignore_errors=True)
+        folder, _ = live.pop(pid)
+        shutil.rmtree(folder, ignore_errors=True)
+        if os.WIFSIGNALED(status):
+            print("datafusion worker signal=%s" % os.WTERMSIG(status), file=sys.stderr, flush=True)
+
+
+def launch(selector, waiting, live, conn, request):
+    """子进程关闭继承的监听和排队连接，确保取消或崩溃能及时被另一端感知。"""
+    folder = None
+    try:
+        folder = tempfile.mkdtemp(prefix="rulehub-df-")
+        pid = os.fork()
+    except OSError:
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+        refuse(conn)
+        return
+    if pid == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        for key in list(selector.get_map().values()):
+            key.fileobj.close()
+        selector.close()
+        for other, _, _ in waiting:
+            other.close()
+        conn.setblocking(True)
+        child(conn, folder, request)
+    live[pid] = folder, request
+    conn.close()
 
 
 def main():
-    """接收连接并管理子进程。临时目录由母进程删除，子进程被强制结束时也不会残留。"""
+    """单线程接收和排队。探针有一个独立名额，不会占用业务并发或被大查询阻塞。"""
     if os.path.exists(SOCKET):
         os.unlink(SOCKET)
     server = socket.socket(socket.AF_UNIX)
     os.umask(0o177)
     server.bind(SOCKET)
     os.umask(0o077)
-    server.listen(16)
-    server.settimeout(0.2)
-    live, stopping = {}, []
+    server.listen(64)
+    server.setblocking(False)
+    selector = selectors.DefaultSelector()
+    selector.register(server, selectors.EVENT_READ)
+    live, waiting, stopping = {}, deque(), []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(time.monotonic()))
     while True:
         reap(live)
-        if stopping and (not live or time.monotonic() - stopping[0] > 30):
-            for pid, folder in live.items():
+        now = time.monotonic()
+        if stopping and (not live or now - stopping[0] > 30):
+            for pid in live:
                 os.kill(pid, signal.SIGKILL)
-                shutil.rmtree(folder, ignore_errors=True)
             return
-        try:
-            conn, _ = server.accept()
-        except (TimeoutError, InterruptedError):
-            continue
-        conn.settimeout(None)
-        # 上一次执行刚写完结果时子进程可能还没退出，稍等片刻再判断名额，避免误报繁忙。
-        # 间隔取 2 毫秒：子进程通常在一两毫秒内退出，间隔过长会成为小数据的主要耗时。
-        for _ in range(250):
-            reap(live)
-            if len(live) < PARALLEL:
+        probing = any(mode == b"H" for _, mode in live.values())
+        while waiting:
+            conn, request, until = waiting[0]
+            if stopping or until <= now:
+                waiting.popleft()
+                refuse(conn)
+                continue
+            if (probing if request == b"H" else len(live) - int(probing) >= PARALLEL):
                 break
-            time.sleep(0.002)
-        if stopping or len(live) >= PARALLEL:
-            refuse(conn)
-            continue
-        folder = tempfile.mkdtemp(prefix="rulehub-df-")
-        pid = os.fork()
-        if pid == 0:
-            server.close()
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            child(conn, folder)
-        live[pid] = folder
-        conn.close()
+            waiting.popleft()
+            try:
+                if conn.recv(1, socket.MSG_PEEK) == b"":
+                    conn.close()
+                    continue
+            except BlockingIOError:
+                pass
+            except OSError:
+                conn.close()
+                continue
+            launch(selector, waiting, live, conn, request)
+            probing |= request == b"H"
+        # 等待名额时迅速回收，空闲时减少轮询。半开连接也有独立的握手时限。
+        for key in list(selector.get_map().values()):
+            if key.data and key.data <= now:
+                selector.unregister(key.fileobj)
+                key.fileobj.close()
+        for key, _ in selector.select(0.003 if waiting else 0.1):
+            conn = key.fileobj
+            if conn is server:
+                try:
+                    new, _ = server.accept()
+                except (BlockingIOError, InterruptedError):
+                    continue
+                new.setblocking(False)
+                if len(selector.get_map()) > 64:
+                    new.close()
+                else:
+                    selector.register(new, selectors.EVENT_READ, time.monotonic() + 2)
+                continue
+            selector.unregister(conn)
+            try:
+                request = conn.recv(1, socket.MSG_PEEK)
+                if request in (b"Q", b"H"):
+                    conn.recv(1)
+            except OSError:
+                conn.close()
+                continue
+            if request == b"H" and not stopping and len(waiting) < QUEUE_LIMIT + 8:
+                waiting.appendleft((conn, request, time.monotonic() + 2))
+            elif request in (b"Q", b"P") and not stopping and len(waiting) < QUEUE_LIMIT:
+                waiting.append((conn, request, time.monotonic() + QUEUE_SECONDS))
+            elif request:
+                refuse(conn)
+            else:
+                conn.close()
 
 
 if __name__ == "__main__":

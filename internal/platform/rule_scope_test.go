@@ -80,14 +80,140 @@ func TestUnfilteredOutputRejected(t *testing.T) {
 	if h.runVerification().Status != verificationPassed {
 		t.Fatalf("%+v", h.runVerification().Failures)
 	}
-	// 说明理由后放行，但保留提示。
+	// 智能体自己写的理由不能放行。
 	w := scopedRulesHandler(t)
 	w.process(t, scopeSum)
 	w.process(t, scopeFilter+scopeSum)
 	w.waivers = map[string]processingWaiver{"L1|d1": {RuleRef: "L1", DatasetID: "d1", Reason: "另需全部期次对照"}}
-	v := w.runVerification()
-	if v.Status != verificationWarnings || !slices.Contains(issueCodes(v.Warnings), "FILTER_WAIVED:L1") {
-		t.Fatalf("理由未作为提示保留：%+v", v)
+	if v := w.runVerification(); v.Status != verificationFailed || !slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("自拟的理由不应放行：%+v", v)
+	}
+}
+
+// channelHandler 是四渠道占比的缩小版：L1 有效记录约束两个渠道，M 类指标汇总后合并成一份结果。
+func channelHandler(t *testing.T) *ruleConfigMCPHandler {
+	t.Helper()
+	column := func(name, kind string) engine.Column { return engine.Column{Field: name, Label: name, Type: kind} }
+	job := &unitAnalysisJob{ids: map[string]string{"x": "d1", "y": "d2"}, orchestrating: true}
+	for i, id := range []string{"x", "y"} {
+		job.inputs = append(job.inputs, conclusionDatasetInput{ID: []string{"d1", "d2"}[i], Name: []string{"经销订单", "电商订单"}[i], Dataset: id,
+			Columns: []engine.Column{column("状态", "string"), column("金额", "decimal")},
+			Rows:    []body{{"状态": "有效", "金额": "10"}, {"状态": "作废", "金额": "3"}, {"状态": "有效", "金额": "20"}}})
+	}
+	both := engine.RuleDatasetScope{DatasetIDs: []string{"x", "y"}}
+	match := []engine.AssertionCondition{{Field: "状态", Op: "eq", Value: "有效"}}
+	job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{
+		{Title: "只统计有效数据", Instruction: "只统计状态为有效的记录", Category: engine.CardFilter, RuleDatasetScope: both, Assertions: []engine.RuleAssertion{
+			{ID: "a1", Kind: engine.AssertionRowsMatch, DatasetID: "x", Description: "只含有效", Conditions: match},
+			{ID: "a2", Kind: engine.AssertionRowsMatch, DatasetID: "y", Description: "只含有效", Conditions: match}}},
+		{Title: "渠道贡献", Instruction: "汇总两个渠道的金额", Category: engine.CardCalculation, RuleDatasetScope: both},
+	}}
+	return newRuleConfigMCPHandler(job)
+}
+
+const channelValid = `{"op":"filter","ruleRef":"L1","conditions":[{"field":"状态","op":"eq","value":"有效"}]},`
+
+// channelTotal 汇总一个渠道并补上关联键。
+func channelTotal(ref string) string {
+	return `{"op":"aggregate","ruleRef":"` + ref + `","metrics":[{"op":"sum","field":"金额","alias":"渠道金额"}]},{"op":"derive","ruleRef":"` + ref + `","field":"键","expr":"1"}`
+}
+
+// channelShare 先算 d2 的合计，再把它合并到 d1 的合计中；left、right 是各自的筛选步骤。结果按加工设计标注中间与输出。
+func channelShare(t *testing.T, h *ruleConfigMCPHandler, ref, left, right string) *verificationReport {
+	t.Helper()
+	for _, args := range []string{
+		`{"dataset":"d2","name":"电商合计","steps":[` + right + channelTotal(ref) + `]}`,
+		`{"dataset":"d1","name":"渠道贡献","steps":[` + left + channelTotal(ref) + `,{"op":"join","ruleRef":"` + ref + `","with":"p1","on":[{"left":"键"}],"prefix":"电商_"}]}`,
+	} {
+		if r := h.processDataset(json.RawMessage(args)); r.IsError {
+			t.Fatalf("%+v", r.Content)
+		}
+	}
+	h.processed[0].Role, h.processed[1].Role = roleIntermediate, "output"
+	v := h.runVerification()
+	return &v
+}
+
+// TestJoinedDatasetMustBeFiltered 重现线上错误：经销筛了有效记录，合并进来的渠道没有筛，占比口径混用却通过了核验。
+func TestJoinedDatasetMustBeFiltered(t *testing.T) {
+	v := channelShare(t, channelHandler(t), "L2", channelValid, "")
+	at := slices.IndexFunc(v.Failures, func(f verificationIssue) bool { return f.Code == "FILTER_NOT_APPLIED" })
+	if at < 0 || !strings.Contains(v.Failures[at].Message, "合并进来的数据集 d2「电商订单」") || !strings.Contains(v.Failures[at].Message, "3 行源数据中有 1 行") {
+		t.Fatalf("合并进来的渠道漏筛未被发现：%+v", v.Failures)
+	}
+	if v := channelShare(t, channelHandler(t), "L2", channelValid, channelValid); slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("两边都筛选后不应退回：%+v", v.Failures)
+	}
+	// 两个数据集都漏掉时一次列全。
+	both := channelShare(t, channelHandler(t), "L2", "", "")
+	at = slices.IndexFunc(both.Failures, func(f verificationIssue) bool { return f.Code == "FILTER_NOT_APPLIED" })
+	if at < 0 || !strings.Contains(both.Failures[at].Message, "d1「经销订单」") || !strings.Contains(both.Failures[at].Message, "d2「电商订单」") {
+		t.Fatalf("漏筛的数据集没有列全：%+v", both.Failures)
+	}
+	// 筛选条件在数据中一行也对不上时，重做加工改不好，标为未核对而不退回。
+	wrong := channelHandler(t)
+	wrong.job.optimization.LogicCards[0].Assertions[1].Conditions = []engine.AssertionCondition{{Field: "状态", Op: "eq", Value: "已生效"}}
+	if v := channelShare(t, wrong, "L2", channelValid, ""); slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") || !slices.Contains(v.Unchecked, "只统计有效数据") {
+		t.Fatalf("条件写错时应标为未核对：%+v %+v", v.Failures, v.Unchecked)
+	}
+	// 只落实指标需求、没有标注任何规则的输出同样核对。
+	h := channelHandler(t)
+	h.job.optimization.Metrics = []engine.MetricDemand{{Name: "渠道占比", Instruction: "各渠道金额占比", Basis: engine.MetricByField, DatasetIDs: []string{"x", "y"}}}
+	if v := channelShare(t, h, "M1", "", ""); !slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("指标结果漏筛未被发现：%+v", v.Failures)
+	}
+}
+
+// TestRowsReturningThroughJoin 主数据集的行经另一数据集绕回来时，规则自己的断言看不到，仍须核对。
+func TestRowsReturningThroughJoin(t *testing.T) {
+	h := channelHandler(t)
+	channelShare(t, h, "L2", channelValid, channelValid)
+	p := h.processed[1]
+	p.JoinedLineage[0] = map[string][]int{"d1": {1, 2, 3}, "d2": {1, 3}}
+	if v := h.runVerification(); !p.citesRule("L1") || !slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("绕回来的作废记录未被发现：%+v", v.Failures)
+	}
+}
+
+// TestFullDataNeedsRuleText 只有规则原文写明用全部数据才放行，放行时留下依据；同一结果还含普通口径的计算时不放行。
+func TestFullDataNeedsRuleText(t *testing.T) {
+	h := channelHandler(t)
+	h.job.optimization.LogicCards[1].Instruction = "使用全部记录汇总两个渠道的金额，作废记录也计入"
+	v := channelShare(t, h, "L2", "", "")
+	if slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") || !slices.Contains(issueCodes(v.Warnings), "FILTER_EXEMPT:L1") {
+		t.Fatalf("规则写明用全部数据时应放行并留下依据：%+v %+v", v.Failures, v.Warnings)
+	}
+	// 指标需求来自设计思路，它的说明不是规则依据。
+	metric := channelHandler(t)
+	metric.job.optimization.Metrics = []engine.MetricDemand{{Name: "渠道占比", Instruction: "使用全部记录计算占比", Basis: engine.MetricByField, DatasetIDs: []string{"x", "y"}}}
+	if v := channelShare(t, metric, "M1", "", ""); !slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("指标说明不应放行：%+v", v)
+	}
+	mixed := channelHandler(t)
+	mixed.job.optimization.LogicCards[1].Instruction = "使用全部记录汇总两个渠道的金额"
+	mixed.job.optimization.LogicCards = append(mixed.job.optimization.LogicCards, engine.RuleCard{Title: "金额合计", Instruction: "合计金额", Category: engine.CardCalculation,
+		RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"x", "y"}}})
+	if v := channelShare(t, mixed, "L2、L3", "", ""); !slices.Contains(issueCodes(v.Failures), "FILTER_NOT_APPLIED:L1") {
+		t.Fatalf("混合口径的结果不应放行：%+v", v)
+	}
+}
+
+// TestFullDataClause 例外只认明确的说法，近似的写法与否定句不算。
+func TestFullDataClause(t *testing.T) {
+	for text, want := range map[string]bool{
+		"使用全部记录计算渠道贡献": true, "按所有数据汇总": true, "基于全部原始数据计算": true, "汇总金额，不做筛选": true, "不受「只统计有效数据」约束": true,
+		"使用全部有效记录": false, "按全部数据集合计": false, "不得使用全部记录": false, "不按区域筛选": false, "不做期间筛选": false,
+		"汇总全部区域的金额": false, "汇总两个渠道的金额": false, "按只统计有效数据的结果汇总": false,
+	} {
+		card := logicCardRef{ID: "L2", Card: engine.RuleCard{Title: "渠道贡献", Instruction: text}}
+		filter := logicCardRef{ID: "L1", Card: engine.RuleCard{Title: "只统计有效数据", Instruction: "只统计有效记录，作废记录不参与任何计算"}}
+		if got := fullDataClause(card, filter) != ""; got != want {
+			t.Errorf("%q → %v，应为 %v", text, got, want)
+		}
+	}
+	filter := logicCardRef{Card: engine.RuleCard{Title: "只统计有效数据", Instruction: "只统计有效记录；渠道贡献除外"}}
+	if fullDataClause(logicCardRef{Card: engine.RuleCard{Title: "渠道贡献"}}, filter) == "" || fullDataClause(logicCardRef{Card: engine.RuleCard{Title: "库存汇总"}}, filter) != "" {
+		t.Error("筛选规则点名除外时只对被点名的计算有效")
 	}
 }
 

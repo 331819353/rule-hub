@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"slices"
+
 	"strings"
 	"unicode/utf8"
 
@@ -30,9 +30,7 @@ const (
 	codeLower  = 'l' // 小写后的文字，用于包含、开头与结尾匹配
 	codeTrim   = 'r' // 去掉首尾空白的文字，用于表达式中的文字比较
 	codeSecond = 's' // 按平台时区解析的秒数，不是时间时为空
-	codeRank   = 'o' // 按 compareMCPValues 在整列中的名次；只在数值与文字混合或含循环小数时使用
-	codeMonth  = 'm' // 上一期的写法，不能识别为期间时为空
-	codeYear   = 'y' // 上年同期的写法，不能识别为期间时为空
+
 )
 
 // processTable 是送入引擎的一份输入：当前加工的行，或被关联数据集的行。
@@ -51,10 +49,9 @@ type processColumn struct {
 	number, text bool
 	// loop 表示含循环小数，定点小数无法承载。
 	loop bool
-	// ranks 是按 compareMCPValues 排出的名次，见 processTable.ranks。
-	ranks          []int
-	ranked, orders bool
-	// odd 说明取值不能准确编码的原因，非空时整次加工改用现有引擎。
+	// unit 仅在含循环小数的列中取最小公分母。Arrow 列存整数分子，避免在比较和合计前取整。
+	unit *big.Int
+	// odd 非空时阻止生成无法精确执行的计划。
 	odd string
 }
 
@@ -71,59 +68,6 @@ func (t *processTable) column(field string) *processColumn {
 	t.columns[field] = c
 	t.order = append(t.order, field)
 	return c
-}
-
-// ranks 按 compareMCPValues 给整列取值编排名次，相等的取值名次相同，空值不编。不能排出一致的次序时返回 false。
-//
-// 数值之间按大小、文字之间按字节、数值与文字按各自的写法比较。三种比较合在一起未必传递（10 < "1a" < 9 < 10），
-// 此时排序结果取决于输入次序与排序算法。判断方法：每个数值在全部文字中有一个位置，位置须随数值增大而不减，
-// 且数值相等的不同写法（1.0 与 1）位置相同；满足时，按「位置、数值」排列就是唯一的次序。
-func (t *processTable) ranks(field string) bool {
-	c := t.column(field)
-	if c.ranked {
-		return c.orders
-	}
-	c.ranked = true
-	var texts []string
-	var numbers []int
-	for i, x := range c.numbers {
-		if x != nil {
-			numbers = append(numbers, i)
-		} else if v := t.rows[i][field]; v != nil {
-			texts = append(texts, fmt.Sprint(v))
-		}
-	}
-	slices.Sort(texts)
-	texts = slices.Compact(texts)
-	slices.SortFunc(numbers, func(a, b int) int { return c.numbers[a].Cmp(c.numbers[b]) })
-	ranks := make([]int, len(t.rows))
-	// ahead[j] 是紧挨在第 j 个文字之前的不同数值的个数。
-	ahead := make([]int, len(texts)+1)
-	last, kinds := 0, 0
-	for k, i := range numbers {
-		at, _ := slices.BinarySearch(texts, fmt.Sprint(t.rows[i][field]))
-		same := k > 0 && c.numbers[i].Cmp(c.numbers[numbers[k-1]]) == 0
-		if at < last || same && at != last {
-			return false
-		}
-		if !same {
-			kinds++
-			ahead[at]++
-		}
-		last = at
-		ranks[i] = at + kinds - 1
-	}
-	for j := 1; j < len(ahead); j++ {
-		ahead[j] += ahead[j-1]
-	}
-	for i, x := range c.numbers {
-		if v := t.rows[i][field]; x == nil && v != nil {
-			at, _ := slices.BinarySearch(texts, fmt.Sprint(v))
-			ranks[i] = at + ahead[at]
-		}
-	}
-	c.ranks, c.orders = ranks, true
-	return true
 }
 
 // scanProcessColumn 解析一列取值，并核对能否准确编码。
@@ -151,7 +95,39 @@ func scanProcessColumn(n int, at func(int) any) *processColumn {
 		}
 	}
 	c.digits = gauge.Digits()
+	if c.loop {
+		unit := big.NewInt(1)
+		for _, x := range c.numbers {
+			if x == nil || x.IsInt() {
+				continue
+			}
+			g := new(big.Int).GCD(nil, nil, unit, x.Denom())
+			unit.Mul(unit.Quo(unit, g), x.Denom())
+			if unit.BitLen() > 256 || len(unit.String()) > datafusion.MaxDigits {
+				c.odd = "公分母超过定点精度"
+				return c
+			}
+		}
+		c.unit = unit
+		c.digits = datafusion.Digits{I: 1}
+		var num big.Int
+		for _, x := range c.numbers {
+			if x == nil {
+				continue
+			}
+			num.Mul(num.Quo(unit, x.Denom()), x.Num())
+			c.digits.I = max(c.digits.I, len(num.Abs(&num).String()))
+		}
+	}
 	return c
+}
+
+// arrowUnit 为定点编码提供十进制倍数或全列的公分母。
+func (c *processColumn) arrowUnit() *big.Int {
+	if c.unit != nil {
+		return c.unit
+	}
+	return datafusion.Power(c.digits.S)
 }
 
 // encode 返回第 i 个取值的一种写法，空值返回 false。数值与秒数不经过此处。
@@ -168,10 +144,6 @@ func (c *processColumn) encode(v any, i int, kind byte) (string, bool) {
 		return canonicalKeyString(v), true
 	case codeLower:
 		return strings.ToLower(fmt.Sprint(v)), true
-	case codeMonth:
-		return previousPeriod(cellText(v), "mom")
-	case codeYear:
-		return previousPeriod(cellText(v), "yoy")
 	default:
 		return strings.TrimSpace(fmt.Sprint(v)), true
 	}
@@ -185,7 +157,7 @@ type processNeed struct {
 }
 
 // codeKinds 固定各种写法的次序，使生成的查询与输入结构一致。
-var codeKinds = []byte{codeNumber, codeText, codeWhole, codeKey, codeLower, codeTrim, codeSecond, codeRank, codeMonth, codeYear}
+var codeKinds = []byte{codeNumber, codeText, codeWhole, codeKey, codeLower, codeTrim, codeSecond}
 
 // write 以 Arrow IPC 流写出一份输入：行号 i 与用到的各种写法。
 func (t *processTable) write(w io.Writer, at int, needs map[processNeed]bool) (err error) {
@@ -207,11 +179,11 @@ func (t *processTable) write(w io.Writer, at int, needs map[processNeed]bool) (e
 			switch kind {
 			case codeNumber:
 				typ = c.digits.Type()
-			case codeSecond, codeRank:
+			case codeSecond:
 				typ = arrow.PrimitiveTypes.Int64
 			}
 			fields = append(fields, arrow.Field{Name: basePrefix(c.id) + string(kind), Type: typ, Nullable: true})
-			sources = append(sources, source{field, kind, datafusion.Power(c.digits.S), c})
+			sources = append(sources, source{field, kind, c.arrowUnit(), c})
 		}
 	}
 	schema := arrow.NewSchema(fields, nil)
@@ -236,12 +208,6 @@ func (t *processTable) write(w io.Writer, at int, needs map[processNeed]bool) (e
 				case codeSecond:
 					if at, ok := mcpExprTime(v); ok {
 						field.(*array.Int64Builder).Append(at.Unix())
-					} else {
-						field.AppendNull()
-					}
-				case codeRank:
-					if v != nil {
-						field.(*array.Int64Builder).Append(int64(s.col.ranks[i]))
 					} else {
 						field.AppendNull()
 					}

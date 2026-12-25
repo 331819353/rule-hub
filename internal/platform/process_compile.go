@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"maps"
 	"math/big"
 	"slices"
@@ -18,7 +19,7 @@ import (
 //
 // 中间表固定有两列：o 为行的次序，互不相同；i 为行的来历，指向输入行，汇总之后指向分组。
 
-// maxProcessPairs 限制一次加工取回的来源对照行数。超出时改用现有引擎，不截断血缘。
+// maxProcessPairs 限制一次加工取回的来源对照行数。超出时拒绝执行，不截断血缘。
 const maxProcessPairs = 1_000_000
 
 // cellForm 是一列取值的来历。
@@ -112,7 +113,7 @@ type processAtom struct {
 	in, out      *int
 	// composite 是步骤所在的组合算子，不在其中时为 nil。name 为内部步骤的名称。
 	composite *scriptCall
-	// sampled 表示字段只在数据行中出现、没有声明，空数据时现有引擎会报字段不存在。
+	// sampled 表示字段只在数据行中出现、没有声明，空数据时会报字段不存在。
 	sampled bool
 	tied    *int
 	// entering 是进入这一步的行的来源，nil 表示不需要。
@@ -367,7 +368,7 @@ func (c *processCompiler) finish() error {
 	return c.build.Check(append(slices.Clone(c.prog.extra), c.prog.sql)...)
 }
 
-// compileProcess 编译一段步骤。返回的错误都表示改用现有引擎，包括步骤未通过校验：报错文字仍由现有引擎给出。
+// compileProcess 编译一段步骤。返回步骤本身的校验错误或编译限额。
 func compileProcess(p processPlan) (*processCompiler, error) {
 	main := &processTable{}
 	for _, r := range p.state.rows {
@@ -453,6 +454,9 @@ func (c *processCompiler) compile(p processPlan, sample body, known []*processTa
 			}
 			next, err := c.schema(atom, columns, sample, resolve, source, names)
 			if err != nil {
+				if e, ok := err.(*processStepError); ok && strings.Contains(err.Error(), "unknown field") {
+					e.hint = fmt.Sprintf("; fields available at this step (input %s): %s", p.state.input, columnFieldList(columns, 40))
+				}
 				return err
 			}
 			c.prog.atoms = append(c.prog.atoms, atom)
@@ -485,7 +489,7 @@ func (c *processCompiler) compile(p processPlan, sample body, known []*processTa
 			detail = body{"steps": parts}
 		}
 		if err := keys.apply(step.Op, detail, p.resolve, before); err != nil {
-			return datafusion.No("步骤未通过校验")
+			return &processStepError{index: at + 1, op: step.Op, err: err}
 		}
 		if step.Op != "limit" {
 			ties.observe(step.Op, nil, detail, step.Count)
@@ -511,8 +515,8 @@ func expandProcessStep(step mcpProcessStep, columns []engine.Column) ([]mcpProce
 	}
 	call := step.call
 	d := call.definition
-	if checkFieldArguments(d, call.params, columns) != nil {
-		return nil, nil, datafusion.No("步骤未通过校验")
+	if err := checkFieldArguments(d, call.params, columns); err != nil {
+		return nil, nil, err
 	}
 	values := compositeValues(d, call.params)
 	var out []mcpProcessStep
@@ -520,7 +524,7 @@ func expandProcessStep(step mcpProcessStep, columns []engine.Column) ([]mcpProce
 	for _, item := range d.Flow {
 		filled, err := fillStep(item, composedOperator(d.Operators, item), values)
 		if err != nil {
-			return nil, nil, datafusion.No("步骤未通过校验")
+			return nil, nil, err
 		}
 		out = append(out, filled)
 		titles = append(titles, compositeStepName(d.Operators, item))
@@ -528,12 +532,13 @@ func expandProcessStep(step mcpProcessStep, columns []engine.Column) ([]mcpProce
 	return out, titles, nil
 }
 
-// schema 以零行执行现有的步骤函数，取得校验结论、列与说明。计数留待引擎返回后补写。
+// schema 解析步骤元数据，取得校验结论、列与说明。计数留待引擎返回后补写。
 func (c *processCompiler) schema(atom *processAtom, columns []engine.Column, sample body, resolve mcpProcessResolver, source string, names map[string]string) ([]engine.Column, error) {
-	switch atom.step.Op {
-	case "filter", "derive", "aggregate", "sort", "select", "limit", "join", "window", "compare_period", "pivot":
-	default:
-		return nil, datafusion.No("步骤未通过校验")
+	if !datafusion.HasProcess(atom.step.Op) {
+		if atom.step.Op == "sql" {
+			return nil, failedProcessStep(atom, fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤"))
+		}
+		return nil, failedProcessStep(atom, fmt.Errorf("unsupported op %q (allowed: filter, derive, aggregate, sort, select, limit, join, window, compare_period, pivot, custom)", atom.step.Op))
 	}
 	// 被关联的数据集只留首行，供解析未声明的字段。
 	first := func(id string) (conclusionDatasetInput, bool) {
@@ -546,27 +551,21 @@ func (c *processCompiler) schema(atom *processAtom, columns []engine.Column, sam
 		probe = nil
 	}
 	run := func(rows []processedRow) ([]engine.Column, body, error) {
-		_, next, detail, err := runProcessStep(rows, columns, atom.step, probe, source, names)
+		_, next, detail, err := describeProcessStep(rows, columns, atom.step, probe, source, names)
 		return next, detail, err
 	}
 	next, detail, err := run(nil)
 	if len(sample) > 0 {
 		var again error
 		empty := err != nil
-		probed := sample
-		if field, ok := resolveDatasetColumn(columns, []body{sample}, atom.step.Period); ok && atom.step.Op == "compare_period" {
-			// 期间全部不能识别时会报错，样本行须给出一个有效期间。
-			probed = cloneBody(sample)
-			probed[field] = "2026"
-		}
-		if next, detail, again = run([]processedRow{{data: probed}}); again != nil {
+		if next, detail, again = run([]processedRow{{data: sample}}); again != nil {
 			err = again
 		} else {
 			atom.sampled, err = empty, nil
 		}
 	}
 	if err != nil {
-		return nil, datafusion.No("步骤未通过校验")
+		return nil, failedProcessStep(atom, err)
 	}
 	atom.detail = detail
 	return next, nil
@@ -672,10 +671,12 @@ func (c *processCompiler) derive(atom *processAtom, columns []engine.Column, sam
 			return datafusion.No("步骤未通过校验")
 		}
 		v, err := c.expr(node)
-		if err != nil {
-			return err
+		var cell *processCell
+		if b, ok := node.(mcpExprBinary); ok && b.op == '*' && err != nil && strings.Contains(err.Error(), "乘积超过") {
+			cell, err = c.exactProduct(node)
+		} else if err == nil {
+			cell, err = c.settle(v.numeric())
 		}
-		cell, err := c.settle(v.numeric())
 		if err != nil {
 			return err
 		}
@@ -833,19 +834,19 @@ func orderSpecs(detail body) []orderSpec {
 
 // ordered 返回可直接比较大小的列，空串表示全为空值。
 //
-// 输入字段混有数值与文字、或含循环小数时，改用平台算好的名次；整列排不出一致的次序时，结果取决于排序算法，不翻译。
-// 分类结果的各分支来自不同的列，名次不可比，混合时也不翻译。
+// 混合列使用全序键，避免按两两类型选择比较方式造成循环次序。
 func (c *processCompiler) ordered(cell *processCell, use string) (string, error) {
 	t, err := c.traits(cell)
 	switch {
 	case err != nil:
 		return "", err
-	case (t.loop || t.number && t.text) && cell.form == cellInput && c.tables[cell.table].ranks(cell.field):
-		return c.need(cell, codeRank), nil
-	case t.number && t.text:
-		return "", datafusion.No("%s字段混有数值与文字", use)
-	case t.loop:
-		return "", datafusion.No("%s字段含非有限小数", use)
+	case t.loop || t.number && t.text:
+		key, e := c.text(cell, codeKey)
+		if e != nil {
+			return "", e
+		}
+		// 空值由 ORDER BY 的 NULLS FIRST/LAST 控制。空字符串、数值及普通文本按固定顺序比较。
+		return "CASE WHEN " + key + " IS NULL THEN NULL WHEN " + key + " = 'str:' THEN '0' WHEN starts_with(" + key + ", 'num:') THEN '1' || rh_key(substr(" + key + ", 5)) ELSE '2' || " + key + " END", nil
 	case t.number:
 		n, err := c.number(cell)
 		return n.SQL, err
@@ -1157,7 +1158,7 @@ func (c *processCompiler) metric(m aggregateMetric, row, count string) (cell *pr
 	case "sum", "avg":
 		if n, err = total(m.field); err == nil && m.op == "avg" {
 			value, _ := c.number(source)
-			n.Den, n.D = add("NULLIF("+datafusion.Cast("COUNT("+value.SQL+")"+where(), c.size())+", 0)"), c.size()
+			n, err = withCount(n, add("NULLIF("+datafusion.Cast("COUNT("+value.SQL+")"+where(), c.size())+", 0)"), c.size())
 		}
 	case "median":
 		if n, err = c.number(source); err != nil {
@@ -1168,8 +1169,8 @@ func (c *processCompiler) metric(m aggregateMetric, row, count string) (cell *pr
 			return nil, nil, n, datafusion.No("合计超过 %d 位", datafusion.MaxDigits)
 		}
 		n.SQL = add(datafusion.Cast("SUM("+datafusion.Cast(n.SQL, n.N)+")"+filter, n.N))
-		n.D = datafusion.Digits{I: 1}
-		n.Den = add("NULLIF(" + datafusion.Cast("COUNT(*)"+filter, n.D) + ", 0)")
+		digits := datafusion.Digits{I: 1}
+		n, err = withCount(n, add("NULLIF("+datafusion.Cast("COUNT(*)"+filter, digits)+", 0)"), digits)
 	case "ratio_of_sums":
 		num, err := total(m.field)
 		if err != nil {
@@ -1200,9 +1201,16 @@ func (c *processCompiler) metric(m aggregateMetric, row, count string) (cell *pr
 		cell.transport = true
 		exprs = append(exprs, best.exprs...)
 	default:
-		err = datafusion.No("指标 %s 尚未迁移", m.op)
+		err = datafusion.No("指标 %s 未登记或不符合类型约束", m.op)
 	}
 	return cell, exprs, n, err
+}
+
+// withCount 平均值及中位数需要在整列公分母上继续乘以有效行数。
+func withCount(n datafusion.Number, sql string, d datafusion.Digits) (datafusion.Number, error) {
+	var err error
+	n.Den, n.D, err = datafusion.Multiply(n.Den, n.D, sql, d)
+	return n, err
 }
 
 // scaled 计算 num / den * scale，除数为零或任一为空时为空。
@@ -1349,7 +1357,7 @@ func constantCell(v any) (*processColumn, error) {
 // rational 返回解析所得的数值，不是数值时为 nil。
 func (c *processColumn) rational() *big.Rat { return c.numbers[0] }
 
-// failedProcessStep 生成与现有引擎相同的步骤报错。组合算子内的步骤另指明是其中第几步。
+// failedProcessStep 生成原有的步骤报错。组合算子内的步骤另指明是其中第几步。
 func failedProcessStep(atom *processAtom, err error) error {
 	if atom.composite != nil {
 		return &processStepError{index: atom.outer + 1, op: "custom", err: namedCompositeError(atom.composite.definition.Name, compositeError{atom.inner + 1, atom.name, err})}

@@ -134,8 +134,9 @@ func (a RuleAssertion) Valid() bool {
 
 // DropInvalidAssertions removes structurally invalid assertions, assertions on
 // style cards and assertions bound to a dataset the card does not apply to,
-// keeps at most MaxCardAssertions per card and numbers the rest a1, a2, ...
-// It returns how many were dropped.
+// keeps at most MaxCardAssertions per dataset and numbers the rest a1, a2, ...
+// It returns how many were dropped. 上限与 validAssertions 一致按数据集计算：跨数据集的规则每个数据集都需要自己的
+// 核对项，按整张卡片计算会截掉排在后面的数据集，合计从此无法核对，而且没有任何提示。
 func (result *RuleOptimization) DropInvalidAssertions() int {
 	dropped := 0
 	for i := range result.StyleCards {
@@ -145,16 +146,18 @@ func (result *RuleOptimization) DropInvalidAssertions() int {
 	for i := range result.LogicCards {
 		card := &result.LogicCards[i]
 		kept := make([]RuleAssertion, 0, len(card.Assertions))
+		counts := map[string]int{}
 		for _, a := range card.Assertions {
 			a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
 			a.Metric = strings.ToLower(strings.TrimSpace(a.Metric))
 			for j := range a.Conditions {
 				a.Conditions[j].Value = NormalizeConditionValue(a.Conditions[j].Value)
 			}
-			if !a.Valid() || len(kept) >= MaxCardAssertions || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
+			if !a.Valid() || counts[a.DatasetID] >= MaxCardAssertions || a.DatasetID != "" && !card.AppliesToDataset(a.DatasetID) {
 				dropped++
 				continue
 			}
+			counts[a.DatasetID]++
 			a.ID = "a" + strconv.Itoa(len(kept)+1)
 			kept = append(kept, a)
 		}
@@ -360,9 +363,13 @@ type RuleOptimization struct {
 	Summary          string      `json:"summary,omitempty"`
 	// Suggestion 是用户对这份润色结果写下的修改建议。再次润色时，平台把已生成的规则、这份建议与
 	// 原始草稿一起交给润色技能，在已生成规则的基础上增强；新的润色结果不再携带建议（已被采纳）。
-	Suggestion string          `json:"suggestion,omitempty"`
-	LogicCards []RuleCard      `json:"logicCards"`
-	StyleCards []RuleCard      `json:"styleCards"`
+	Suggestion string     `json:"suggestion,omitempty"`
+	LogicCards []RuleCard `json:"logicCards"`
+	StyleCards []RuleCard `json:"styleCards"`
+	// Flows 是按数据集整理的加工步骤，见 dataset_flow.go；旧润色与整理失败时为空，页面按规则类别展示。
+	Flows []DatasetFlow `json:"flows,omitempty"`
+	// FlowSkips 说明个别规则在某些数据集上用不到的原因。
+	FlowSkips  []FlowSkip      `json:"flowSkips,omitempty"`
 	Changes    []string        `json:"changes"`
 	Conflicts  []RuleConflict  `json:"conflicts"`
 	FieldNotes []RuleFieldNote `json:"fieldNotes,omitempty"`

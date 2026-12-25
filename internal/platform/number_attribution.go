@@ -46,6 +46,9 @@ type attributionEntity struct {
 	dims     []string             // 所在的列，同列的取值互为「其他对象」
 	measures []attributionMeasure // 行数与各可加列的合计
 	cells    []float64            // 所在行的原始数值
+	// details 是很长的明细中的原始数值，只用来说明数字可能属于本对象，不能据此断定数字属于它而不属于别人：
+	// 明细的流水号覆盖了大量整数，几乎总能碰巧对上。
+	details []float64
 }
 
 // attributionIndex 汇总本次可用数据中的对象。totals 是各数据集的行数、列合计与去重数，可作为占比的基数。
@@ -163,7 +166,11 @@ func (x *attributionIndex) add(columns []engine.Column, rows []body) {
 				for _, i := range members {
 					if n.valid[i] {
 						sum += n.values[i]
-						e.cells = append(e.cells, n.values[i])
+						if len(rows) > ledgerWholeRows {
+							e.details = append(e.details, n.values[i])
+						} else {
+							e.cells = append(e.cells, n.values[i])
+						}
 					}
 				}
 				if n.additive {
@@ -385,7 +392,7 @@ func checkAttribution(report *topicConclusionReport, l *numberLedger, x *attribu
 		mentions := x.mentions(text)
 		var rowEntities []*attributionEntity
 		if isCell {
-			rowEntities = x.rowEntities(report, path)
+			rowEntities = x.cellEntities(report, path, header)
 		}
 		report := func(n displayedNumber, start, end int, hard bool, message string) {
 			out = append(out, attributionFinding{hard: hard, numberFinding: numberFinding{Path: path, Text: n.text, Context: numberContext(runes, start, end), Source: message}})
@@ -476,7 +483,7 @@ func (e *attributionEntity) shareProblem(p sharePair) string {
 			match = &e.measures[i]
 		}
 	}
-	if match == nil || slices.ContainsFunc(e.cells, func(v float64) bool { return displays(p.share, v) }) {
+	if match == nil || slices.ContainsFunc(slices.Concat(e.cells, e.details), func(v float64) bool { return displays(p.share, v) }) {
 		return ""
 	}
 	share, _ := match.share()
@@ -542,9 +549,39 @@ func (x *attributionIndex) rowEntities(report *topicConclusionReport, path strin
 	return out
 }
 
+// cellEntities 返回一个单元格说的是哪些对象。横向表把对象写在表头（列为冰箱、空调……），此时以表头为准；
+// 同一行其他格中同一维度的对象是别的内容（如末列「数量最多产品线」填的冰箱），不是这个数字的主语。首列是行的名称，始终保留。
+func (x *attributionIndex) cellEntities(report *topicConclusionReport, path, header string) []*attributionEntity {
+	row := x.rowEntities(report, path)
+	var named []*attributionEntity
+	for _, m := range x.mentions(header) {
+		if !slices.Contains(named, m.entity) {
+			named = append(named, m.entity)
+		}
+	}
+	if len(named) == 0 {
+		return row
+	}
+	var s, r, c int
+	_, _ = fmt.Sscanf(path, "/sections/%d/rows/%d/%d", &s, &r, &c)
+	label := strings.TrimSpace(stripConclusionInlineHTML(report.Sections[s].Rows[r][0]))
+	out := slices.Clone(named)
+	for _, e := range row {
+		sameDim := slices.ContainsFunc(named, func(n *attributionEntity) bool {
+			return slices.ContainsFunc(n.dims, func(d string) bool { return slices.Contains(e.dims, d) })
+		})
+		if (!sameDim || e.name == label) && !slices.Contains(out, e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // otherOwner 在数字不属于 who 中任何对象、却属于同一维度的另一个对象时返回后者。
 func (x *attributionIndex) otherOwner(n displayedNumber, who []*attributionEntity) *attributionEntity {
-	if len(who) == 0 || slices.ContainsFunc(who, func(e *attributionEntity) bool { return e.owns(n) }) {
+	if len(who) == 0 || slices.ContainsFunc(who, func(e *attributionEntity) bool {
+		return e.owns(n) || slices.ContainsFunc(e.details, func(v float64) bool { return displays(n, v) })
+	}) {
 		return nil
 	}
 	if slices.ContainsFunc(x.totals, func(t float64) bool { return displays(n, t) }) {

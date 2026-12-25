@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -247,102 +246,6 @@ type queryResult struct {
 	groups         []body
 }
 
-// legacy 用现有引擎计算。
-func (q mcpQueryPlan) legacy(ds conclusionDatasetInput) (queryResult, error) {
-	matched := make([]indexedRow, 0, len(ds.Rows))
-	for idx, row := range ds.Rows {
-		if matchConditions(row, q.filters, false) {
-			matched = append(matched, indexedRow{rowNum: idx + 1, data: row})
-		}
-	}
-	if q.grouped {
-		return q.aggregate(matched)
-	}
-	if len(q.orders) > 0 {
-		slices.SortStableFunc(matched, func(a, b indexedRow) int {
-			if c := compareOrder(a.data, b.data, q.orders); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.rowNum, b.rowNum)
-		})
-	}
-	return queryResult{matched: len(matched), rows: q.page(matched)}, nil
-}
-
-// page 取抽样的行或指定的一页。
-func (q mcpQueryPlan) page(matched []indexedRow) []indexedRow {
-	if q.sample > 0 {
-		return deterministicSampleRows(matched, q.sample)
-	}
-	if q.offset < len(matched) {
-		return matched[q.offset:min(q.offset+q.limit, len(matched))]
-	}
-	return nil
-}
-
-// aggregate 按分组字段汇总满足条件的行，排序后取指定的一页。
-func (q mcpQueryPlan) aggregate(matched []indexedRow) (queryResult, error) {
-	type groupBucket struct {
-		keyValues []any
-		rows      []indexedRow
-	}
-	bucketMap := map[string]*groupBucket{}
-	bucketOrder := make([]*groupBucket, 0)
-
-	if len(q.groups) == 0 {
-		b := &groupBucket{rows: matched}
-		bucketOrder = append(bucketOrder, b)
-	} else {
-		for _, r := range matched {
-			vals := make([]any, len(q.groups))
-			parts := make([]string, len(q.groups))
-			for i, f := range q.groups {
-				vals[i] = r.data[f]
-				parts[i] = canonicalKeyString(r.data[f])
-			}
-			key := strings.Join(parts, "\x00")
-			b := bucketMap[key]
-			if b == nil {
-				b = &groupBucket{keyValues: vals}
-				bucketMap[key] = b
-				bucketOrder = append(bucketOrder, b)
-			}
-			b.rows = append(b.rows, r)
-		}
-	}
-
-	results := make([]body, 0, len(bucketOrder))
-	for _, b := range bucketOrder {
-		out := body{}
-		for i, gf := range q.groups {
-			out[gf] = transportScalar(b.keyValues[i])
-		}
-		for _, m := range q.metrics {
-			val, err := computeMCPMetric(b.rows, m.op, m.field)
-			if err != nil {
-				return queryResult{}, err
-			}
-			out[m.alias] = val
-		}
-		out["_rowCount"] = len(b.rows)
-		sampleRefs := make([]int, 0, min(len(b.rows), mcpMaxSampleRowRefs))
-		for i := 0; i < len(b.rows) && i < mcpMaxSampleRowRefs; i++ {
-			sampleRefs = append(sampleRefs, b.rows[i].rowNum)
-		}
-		out["_sampleRows"] = sampleRefs
-		results = append(results, out)
-	}
-
-	if len(q.orders) > 0 {
-		slices.SortStableFunc(results, func(a, b body) int { return compareOrder(a, b, q.orders) })
-	}
-	page := []body{}
-	if q.offset < len(results) {
-		page = results[q.offset:min(q.offset+q.limit, len(results))]
-	}
-	return queryResult{matched: len(matched), total: len(results), groups: page}, nil
-}
-
 // executeMCPAggregateQuery 校验并执行汇总查询，再组装结果。
 func executeMCPAggregateQuery(ds conclusionDatasetInput, q mcpQueryPlan, args mcpQueryDatasetArgs) (body, error) {
 	groupFields := make([]string, 0, len(args.GroupBy))
@@ -447,96 +350,6 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, q mcpQueryPlan, args mc
 		"metrics":        metricMeta,
 		"rows":           res.groups,
 	}, nil
-}
-
-func computeMCPMetric(rows []indexedRow, op, field string) (any, error) {
-	switch op {
-	case "count":
-		if field == "" {
-			return len(rows), nil
-		}
-		n := 0
-		for _, r := range rows {
-			if !isMCPNull(r.data[field]) {
-				n++
-			}
-		}
-		return n, nil
-	case "count_distinct":
-		seen := map[string]bool{}
-		for _, r := range rows {
-			v := r.data[field]
-			if isMCPNull(v) {
-				continue
-			}
-			seen[canonicalKeyString(v)] = true
-		}
-		return len(seen), nil
-	case "sum":
-		total := new(big.Rat)
-		count := 0
-		for _, r := range rows {
-			if rat, ok := parseMCPRat(r.data[field]); ok {
-				total.Add(total, rat)
-				count++
-			}
-		}
-		if count == 0 {
-			return nil, nil
-		}
-		return formatRatValue(total), nil
-	case "avg":
-		total := new(big.Rat)
-		count := 0
-		for _, r := range rows {
-			if rat, ok := parseMCPRat(r.data[field]); ok {
-				total.Add(total, rat)
-				count++
-			}
-		}
-		if count == 0 {
-			return nil, nil
-		}
-		avg := new(big.Rat).Quo(total, big.NewRat(int64(count), 1))
-		return formatRatValue(avg), nil
-	case "median":
-		// The middle value of the non-null numbers; the mean of the two
-		// middle values when their count is even.
-		var vals []*big.Rat
-		for _, r := range rows {
-			if rat, ok := parseMCPRat(r.data[field]); ok {
-				vals = append(vals, rat)
-			}
-		}
-		m, ok := medianRat(vals)
-		if !ok {
-			return nil, nil
-		}
-		return formatRatValue(m), nil
-	case "min", "max":
-		var best any
-		hasBest := false
-		for _, r := range rows {
-			v := r.data[field]
-			if isMCPNull(v) {
-				continue
-			}
-			if !hasBest {
-				best, hasBest = v, true
-				continue
-			}
-			c := compareMCPValues(v, best)
-			if (op == "min" && c < 0) || (op == "max" && c > 0) {
-				best = v
-			}
-		}
-		if !hasBest {
-			return nil, nil
-		}
-		return transportScalar(best), nil
-	default:
-		return nil, fmt.Errorf("unsupported op %q", op)
-	}
 }
 
 func normalizeFilterOp(op string) (string, bool) {
@@ -768,25 +581,6 @@ func transportScalar(v any) any {
 	default:
 		return v
 	}
-}
-
-func deterministicSampleRows(rows []indexedRow, n int) []indexedRow {
-	if n >= len(rows) {
-		return rows
-	}
-	if n == 1 {
-		return rows[:1]
-	}
-	out := make([]indexedRow, 0, n)
-	step := float64(len(rows)-1) / float64(n-1)
-	for i := 0; i < n; i++ {
-		idx := int(float64(i)*step + 0.5)
-		if idx >= len(rows) {
-			idx = len(rows) - 1
-		}
-		out = append(out, rows[idx])
-	}
-	return out
 }
 
 // medianRat returns the median of vals (the mean of the two middle values

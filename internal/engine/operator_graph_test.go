@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
+
 	"os"
 	"slices"
 	"strings"
@@ -108,16 +108,25 @@ func TestOperatorRelations(t *testing.T) {
 	if err != nil || len(vs) != 6 || vs[0].Side != 3 {
 		t.Fatal(vs, err)
 	}
-	var values []operatorValue
+	source := MeasureInput{Dataset: "a", Op: "sum", Month: "m", Field: "x"}
+	var rows []Rollup
 	for i := 1; i <= 3; i++ {
-		values = append(values, operatorValue{number: big.NewRat(int64(i), 1), MeasureValue: MeasureValue{Period: fmt.Sprintf("2026-%02d", i)}})
+		rows = append(rows, Rollup{Month: fmt.Sprintf("2026-%02d", i), Count: 1, Value: fmt.Sprint(i)})
 	}
 	for _, op := range []string{"lag", "lead"} {
-		result, e := applyStep(values, OperatorStep{Op: op, N: 1})
-		if e != nil || len(result) != 2 || op == "lead" && result[0].number.Cmp(big.NewRat(2, 1)) != 0 || op == "lag" && result[0].Period != "2026-02" {
+		m := Measure{Left: source, Formula: "value", Steps: []OperatorStep{{Op: op, N: 1}}}
+		shift := func(rs []Rollup) ([]MeasureValue, error) {
+			r, err := NewOperatorRun([]Measure{m})
+			if err != nil {
+				return nil, err
+			}
+			return r.Finish(t.Context(), map[string][]Rollup{source.InputKey(): rs})
+		}
+		result, e := shift(rows)
+		if e != nil || len(result) != 2 || op == "lead" && result[0].Exact != "2" || op == "lag" && result[0].Period != "2026-02" {
 			t.Fatal(op, result, e)
 		}
-		if _, e = applyStep([]operatorValue{values[0], values[2]}, OperatorStep{Op: op, N: 1}); e == nil {
+		if _, e = shift([]Rollup{rows[0], rows[2]}); e == nil {
 			t.Fatal("missing month accepted")
 		}
 	}
@@ -196,11 +205,16 @@ func TestOperatorGuards(t *testing.T) {
 			t.Fatal(n, err)
 		}
 	}
-	groups := map[string]*groupValue{}
+	in.By = []string{"id"}
+	var rows []Rollup
 	for i := 0; i <= MaxOperatorGroups; i++ {
-		err := in.addGroup(groups, []string{fmt.Sprint(i)}, "", "1")
-		if (err != nil) != (i == MaxOperatorGroups) {
-			t.Fatal(i, err)
+		rows = append(rows, Rollup{Keys: []string{fmt.Sprint(i)}, Count: 1, Value: "1"})
+	}
+	for _, n := range []int{MaxOperatorGroups, MaxOperatorGroups + 1} {
+		r, _ := NewOperatorRun([]Measure{{Formula: "value", Left: in}})
+		_, err := r.Finish(t.Context(), map[string][]Rollup{in.InputKey(): rows[:n]})
+		if (err != nil) != (n > MaxOperatorGroups) {
+			t.Fatal(n, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -216,33 +230,53 @@ func TestOperatorGuards(t *testing.T) {
 
 // TestOperatorProjectionAndDecisions 验证同列不同派生方式互不污染、显式空值、负目标和二次排序语义。
 func TestOperatorProjectionAndDecisions(t *testing.T) {
-	cols := map[string]Column{"x": {Field: "x", Type: "decimal"}, "k": {Field: "k", Type: "string"}}
+	cols := []Column{{FieldID: "x", Field: "x", Type: "decimal"}, {FieldID: "k", Field: "k", Type: "string"}}
 	row := Row{Data: map[string]any{"x": "3.50", "k": "退货"}}
-	in := MeasureInput{Field: "x", Derive: &InputTransform{Op: "case", When: &Predicate{Field: "k", Op: "eq", Value: "退货"}, Value: "0"}}
-	if v, e := deriveNumber(in, row, cols); e != nil || v != "0" || row.Data["x"] != "3.50" {
-		t.Fatal("conditional projection", v, e)
+	in := MeasureInput{Dataset: "d", Op: "sum", Field: "x", Derive: &InputTransform{Op: "case", When: &Predicate{Field: "k", Op: "eq", Value: "退货"}, Value: "0"}}
+	check := func(r Row, want string) {
+		t.Helper()
+		run, err := NewOperatorRun([]Measure{{Formula: "value", Precision: 2, Left: in}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = ScanOperators(t.Context(), "d", func(yield func(Result) error) error { return yield(Result{Columns: cols, Rows: []Row{r}}) }, run)
+		var out []MeasureValue
+		if err == nil {
+			out, err = run.Finish(t.Context(), nil)
+		}
+		if want == "" {
+			if err == nil {
+				t.Fatal("invalid decimal cast")
+			}
+			return
+		}
+		if err != nil || len(out) != 1 || out[0].Value != want || row.Data["x"] != "3.50" {
+			t.Fatal(want, out, err)
+		}
 	}
+	check(row, "0.00")
 	in.Derive = &InputTransform{Op: "coalesce", Value: "1"}
-	if v, e := deriveNumber(in, Row{}, cols); e != nil || v != "1" {
-		t.Fatal("null projection", v, e)
-	}
+	check(Row{}, "1.00")
 	in.Derive = &InputTransform{Op: "cast"}
-	if v, e := deriveNumber(in, row, cols); e != nil || v != "3.50" {
-		t.Fatal("decimal cast", v, e)
-	}
+	check(row, "3.50")
 	in.Field = "k"
-	if _, e := deriveNumber(in, row, cols); e == nil {
-		t.Fatal("invalid decimal cast")
+	check(row, "")
+	a := MeasureInput{Dataset: "a", Field: "x", Op: "sum", By: []string{"k"}}
+	b := a
+	b.Dataset = "b"
+	profit := Measure{Left: a, Right: &b, Formula: "profitPercent", Steps: []OperatorStep{{Op: "rowNumber", Order: "asc"}}}
+	run, err := NewOperatorRun([]Measure{profit})
+	if err != nil {
+		t.Fatal(err)
 	}
-	profit := Measure{Formula: "profitPercent"}
-	actual, goal := &groupValue{v: big.NewRat(-8, 1)}, &groupValue{v: big.NewRat(-10, 1)}
-	if v, e := calculateValue(profit, actual, goal); e != nil || v.Exact != "120" {
-		t.Fatal("negative target", v, e)
+	totals := map[string][]Rollup{}
+	for _, k := range []string{"A", "B"} {
+		totals[a.InputKey()] = append(totals[a.InputKey()], Rollup{Count: 1, Value: "-8", Keys: []string{k}})
+		totals[b.InputKey()] = append(totals[b.InputKey()], Rollup{Count: 1, Value: "-10", Keys: []string{k}})
 	}
-	v := operatorValue{number: big.NewRat(4, 1)}
-	values, err := applyStep([]operatorValue{v, v}, OperatorStep{Op: "rowNumber", Order: "asc"})
-	if err != nil || values[0].Rank != 1 || values[1].Rank != 2 {
-		t.Fatal("row numbers", values, err)
+	values, err := run.Finish(t.Context(), totals)
+	if err != nil || len(values) != 2 || values[0].Exact != "120" || values[0].Rank != 1 || values[1].Rank != 2 {
+		t.Fatal("negative target and row numbers", values, err)
 	}
 	if _, e := NewOperatorRun([]Measure{{Steps: []OperatorStep{{Op: "aggregate"}}}}); e == nil {
 		t.Fatal("injected aggregate step")

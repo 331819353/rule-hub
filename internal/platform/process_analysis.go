@@ -11,7 +11,7 @@ import (
 	"rulehub/internal/engine"
 )
 
-// 本文件翻译窗口、同环比与行转列，规则逐条对应 computeWindow、processComparePeriod 与 processPivot。
+// 本文件翻译窗口、同环比与行转列。
 
 // partitioned 返回各行所属分区的标识：分区内首行的次序。没有分区字段时全部行为一个分区。
 func (c *processCompiler) partitioned(fields []string) (string, error) {
@@ -141,7 +141,10 @@ func (c *processCompiler) window(atom *processAtom) error {
 			own, _ := c.number(c.lookup(field))
 			switch name {
 			case "partition_avg":
-				n.Den, n.D = add("NULLIF("+datafusion.Cast("COUNT("+own.SQL+")"+all, c.size())+", 0)"), c.size()
+				n, err = withCount(n, add("NULLIF("+datafusion.Cast("COUNT("+own.SQL+")"+all, c.size())+", 0)"), c.size())
+				if err != nil {
+					return err
+				}
 			case "share":
 				scale := any(100)
 				if s := atom.step.Windows[k].Scale; s != nil {
@@ -154,7 +157,7 @@ func (c *processCompiler) window(atom *processAtom) error {
 			}
 			aliases, numbers = append(aliases, alias), append(numbers, n)
 		default:
-			return datafusion.No("窗口函数 %s 尚未迁移", name)
+			return datafusion.No("窗口函数 %s 未登记或不符合类型约束", name)
 		}
 	}
 	emit := func(exprs []string) (err error) {
@@ -191,7 +194,7 @@ func (c *processCompiler) window(atom *processAtom) error {
 	return nil
 }
 
-// comparePeriod 翻译同环比。期间的换算由平台在编码时完成，引擎只按分区与期间的文字自关联。
+// comparePeriod 翻译同环比。DataFusion 按期间格式换算基期并在同一分区内自关联。
 // 同一分区内期间重复时报错；自关联只取每个期间的首行，因此重复的数据在报错之前也不会使行数膨胀。
 func (c *processCompiler) comparePeriod(atom *processAtom) error {
 	c.flush()
@@ -199,9 +202,9 @@ func (c *processCompiler) comparePeriod(atom *processAtom) error {
 	period, _ := detail["period"].(string)
 	keys, _ := detail["partitionBy"].([]string)
 	values, _ := detail["fields"].([]string)
-	kind, base, change := byte(codeMonth), "_上期", "_环比"
+	kind, base, change := "process_m", "_上期", "_环比"
 	if detail["mode"] == "yoy" {
-		kind, base, change = codeYear, "_同期", "_同比"
+		kind, base, change = "process_y", "_同期", "_同比"
 	}
 	g, err := c.partitioned(keys)
 	if err != nil {
@@ -211,10 +214,7 @@ func (c *processCompiler) comparePeriod(atom *processAtom) error {
 	if err != nil {
 		return err
 	}
-	prev, err := c.text(c.lookup(period), kind)
-	if err != nil {
-		return err
-	}
+	prev := "rh_scalar(" + datafusion.Text(kind) + ",make_array(" + now + "))"
 	live := c.live()
 	if c.rel.from, err = c.build.Emit("SELECT " + strings.Join(live, ", ") + ", o, " + g + " AS g, COALESCE(" + now + ", '') AS p, " + prev +
 		" AS q, CAST(ROW_NUMBER() OVER (ORDER BY o) AS BIGINT) AS pos FROM " + c.rel.from); err != nil {
@@ -223,7 +223,7 @@ func (c *processCompiler) comparePeriod(atom *processAtom) error {
 	c.store("SELECT *, MIN(pos) OVER (PARTITION BY g, p) AS fst FROM " + c.rel.from)
 	source := c.rel.from
 
-	// 重复的期间：取回首个重复行的键，由平台给出与现有引擎相同的报错。
+	// 重复的期间：取回首个重复行的键，由平台给出原有的报错。
 	names := append(slices.Clone(keys), period)
 	shown := []string{"pos", "fst"}
 	cells := map[string]*processCell{}
@@ -340,20 +340,9 @@ func (c *processCompiler) distinctValues(f *processFrame) []any {
 	return out
 }
 
-// pivoted 在取值已知后得出行转列的列与说明：以每个取值一行的样本执行现有步骤函数，列的次序、命名与报错因此与现有引擎相同。
-// 取值过多或列名冲突时设置 failed。
+// pivoted 使用引擎已去重的列名检查冲突，不在样本上执行汇总。
 func (c *processCompiler) pivoted(atom *processAtom, columns []engine.Column, sample body) []engine.Column {
-	field, _ := atom.detail["pivot"].(string)
-	rows := make([]processedRow, len(atom.values))
-	for i, v := range atom.values {
-		data := body{}
-		for k, x := range sample {
-			data[k] = x
-		}
-		data[field] = v
-		rows[i] = processedRow{data: data}
-	}
-	_, next, detail, err := processPivot(rows, columns, atom.step)
+	_, next, detail, err := processPivot([]processedRow{{data: sample}}, columns, atom.step, atom.values)
 	if err != nil {
 		c.failed = failedProcessStep(atom, err)
 		return nil

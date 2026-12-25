@@ -3,7 +3,6 @@ package platform
 import (
 	"fmt"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -80,17 +79,21 @@ func (c *processCompiler) number(cell *processCell) (datafusion.Number, error) {
 		return datafusion.Number{}, err
 	case !col.number:
 		return noNumber(), nil
-	case col.loop:
-		return datafusion.Number{}, datafusion.No("参与数值计算或比较的字段含非有限小数")
 	case !col.digits.Fits():
 		return datafusion.Number{}, datafusion.No("输入数值超过 %d 位", datafusion.MaxDigits)
 	case cell.form == cellLiteral:
 		return datafusion.Constant(col.rational())
 	}
-	return datafusion.Number{SQL: c.need(cell, codeNumber), N: col.digits}, nil
+	n := datafusion.Number{SQL: c.need(cell, codeNumber), N: col.digits}
+	if col.unit != nil {
+		den := col.unit.String()
+		n.D = datafusion.Digits{I: len(den)}
+		n.Den = datafusion.Cast(datafusion.Text(den), n.D)
+	}
+	return n, nil
 }
 
-// text 返回一列的某种文字写法。步骤算出的数值没有文字形式，只有「不是文字」这一结论可用。
+// text 返回一列的某种文字写法。计算列通过 DataFusion 格式化，保证与六位小数的交付规则一致。
 func (c *processCompiler) text(cell *processCell, kind byte) (string, error) {
 	const none = "CAST(NULL AS VARCHAR)"
 	switch cell.form {
@@ -98,7 +101,12 @@ func (c *processCompiler) text(cell *processCell, kind byte) (string, error) {
 		if kind == codeText {
 			return none, nil
 		}
-		return "", datafusion.No("对步骤算出的数值按文字比较")
+		num := "CAST(" + cell.sql + " AS VARCHAR)"
+		if kind == codeKey {
+			return "'num:' || rh_ratio(" + num + ",'1')", nil
+		}
+		text := "rh_scalar('display',make_array(" + num + "))"
+		return text, nil
 	case cellCase:
 		out := "CASE " + cell.hit
 		for i, part := range cell.parts {
@@ -365,7 +373,7 @@ func (c *processCompiler) condition(cell *processCell, op string, target any) (s
 		}
 		return sql, nil
 	}
-	return "", datafusion.No("条件 %s 尚未迁移", op)
+	return "", datafusion.No("条件 %s 未登记或不符合类型约束", op)
 }
 
 // equal 判断取值与给定的非空取值相同，空值为假。
@@ -480,15 +488,14 @@ func (v processValue) known() string {
 // maxInlineExpr 是直接嵌入上层表达式的最大长度。更长的先写为一列，避免交叉相乘时成倍重复。
 const maxInlineExpr = 240
 
-// expr 翻译一个公式节点。不含字段的部分直接用现有函数求值。
+// expr 只把字面量编码成常数，含纯常量的复合运算也交由 DataFusion 处理。
 func (c *processCompiler) expr(node mcpExprNode) (processValue, error) {
-	if !readsField(node) {
-		x, ok := node.eval(body{})
-		if !ok {
-			return processValue{num: noNumber()}, nil
-		}
-		n, err := datafusion.Constant(x)
+	switch literal := node.(type) {
+	case mcpExprNumber:
+		n, err := datafusion.Constant(literal.value)
 		return processValue{num: n}, err
+	case mcpExprNull, mcpExprString:
+		return processValue{num: noNumber()}, nil
 	}
 	v, err := c.node(node)
 	if err != nil {
@@ -502,27 +509,6 @@ func (c *processCompiler) expr(node mcpExprNode) (processValue, error) {
 		v.num, err = c.hoist(v.num)
 	}
 	return v, err
-}
-
-// readsField 判断公式是否引用字段。
-func readsField(node mcpExprNode) bool {
-	switch n := node.(type) {
-	case mcpExprNumber, mcpExprNull, mcpExprString:
-		return false
-	case mcpExprNegate:
-		return readsField(n.inner)
-	case mcpExprNot:
-		return readsField(n.inner)
-	case mcpExprBinary:
-		return readsField(n.left) || readsField(n.right)
-	case mcpExprCompare:
-		return readsField(n.left) || readsField(n.right)
-	case mcpExprLogic:
-		return readsField(n.left) || readsField(n.right)
-	case mcpExprCall:
-		return len(n.fields) > 0 || slices.ContainsFunc(n.args, readsField)
-	}
-	return true
 }
 
 // node 按节点类型翻译。
@@ -576,7 +562,7 @@ func (c *processCompiler) node(node mcpExprNode) (out processValue, err error) {
 	case mcpExprCall:
 		return c.call(n)
 	default:
-		err = datafusion.No("公式写法尚未迁移")
+		err = datafusion.No("公式写法未登记或不符合类型约束")
 	}
 	return out, err
 }
@@ -703,7 +689,7 @@ func (c *processCompiler) call(n mcpExprCall) (out processValue, err error) {
 		return c.round(n)
 	case "abs", "pct", "growth", "min", "max", "pick", "range_min", "range_max":
 	default:
-		return out, datafusion.No("函数 %s 尚未迁移", n.name)
+		return out, datafusion.No("函数 %s 未登记或不符合类型约束", n.name)
 	}
 	list, err := c.arguments(n.args...)
 	if err != nil {
@@ -745,15 +731,34 @@ func plainIndex(n datafusion.Number) error {
 	return nil
 }
 
-// round 翻译取整。位数须能事先确定，否则结果的小数位不固定。
+// processRatio 将定点分子分母传到 DataFusion 的精确数值函数。
+func processRatio(n datafusion.Number) string {
+	den := "'1'"
+	if n.Den != "" {
+		den = "CAST(" + n.Den + " AS VARCHAR)"
+	}
+	return "rh_ratio(CAST(" + n.SQL + " AS VARCHAR)," + den + ")"
+}
+
+// round 固定位数直接使用定点算术，动态位数按行校验并限制在 0 至 10。
 func (c *processCompiler) round(n mcpExprCall) (out processValue, err error) {
 	places := int64(0)
 	if len(n.args) == 2 {
-		if readsField(n.args[1]) {
-			return out, datafusion.No("取整的小数位不固定")
+		literal, fixed := n.args[1].(mcpExprNumber)
+		if !fixed {
+			args, err := c.arguments(n.args...)
+			if err != nil {
+				return out, err
+			}
+			precision := datafusion.Digits{I: args[0].N.I + args[0].D.S + 1, S: 10}
+			if !precision.Fits() {
+				return out, datafusion.No("取整超过 %d 位", datafusion.MaxDigits)
+			}
+			sql := "rh_scalar('process_round',make_array(" + processRatio(args[0]) + "," + processRatio(args[1]) + "))"
+			return processValue{num: datafusion.Number{SQL: datafusion.Cast(sql, precision), N: precision}}, nil
 		}
-		p, ok := n.args[1].eval(body{})
-		if !ok || !p.IsInt() {
+		p := literal.value
+		if !p.IsInt() {
 			return processValue{num: noNumber()}, nil
 		}
 		places = p.Num().Int64()
@@ -876,4 +881,31 @@ func (c *processCompiler) span(list []datafusion.Number, largest bool) (datafusi
 	}
 	d := values[0].N
 	return datafusion.Number{SQL: datafusion.Cast("CASE WHEN "+strings.Join(bad, " OR ")+" THEN NULL ELSE "+name+strings.Join(parts, ", ")+") END", d), N: d}, nil
+}
+
+// exactProduct 把可能超过 DECIMAL256 中间精度的连乘编译为等价的 DataFusion 有理数表达式。
+// 在派生步骤的输出边界才取六位小数，最终结果仍必须能装入定点列。
+func (c *processCompiler) exactProduct(node mcpExprNode) (*processCell, error) {
+	var factors []string
+	var collect func(mcpExprNode) error
+	collect = func(node mcpExprNode) error {
+		if b, ok := node.(mcpExprBinary); ok && b.op == '*' {
+			if err := collect(b.left); err != nil {
+				return err
+			}
+			return collect(b.right)
+		}
+		value, err := c.expr(node)
+		if err != nil {
+			return err
+		}
+		factors = append(factors, processRatio(value.numeric()))
+		return nil
+	}
+	if err := collect(node); err != nil {
+		return nil, err
+	}
+	digits := datafusion.Digits{I: datafusion.MaxDigits - 6, S: 6}
+	text := "rh_scalar('process_product',make_array(" + strings.Join(factors, ",") + "))"
+	return c.settle(datafusion.Number{SQL: datafusion.Cast(text, digits), N: digits})
 }

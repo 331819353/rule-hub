@@ -40,6 +40,7 @@ description: Translate the comparative and ranking wording of a Rule Hub conclus
 | 单均收入随订单规模递减、规模越大增速越低 | `relation`，`measure="单均收入"`，`againstMeasure="订单数"`，`op=opposite`（同向写 `same`） |
 | 差距主要来自华东与华南 | 每个对象各写一条 `rank`：先用 `steps` 算出原文所说的差距，`order=desc`，`position` 为它应在的名次（两个对象即第 1 与第 2，按原文先后） |
 | 绝对增量对整体贡献有限 | 先用 `steps` 派生原文所说的指标（增量就算增量，不用规模代替），写 `rank`，`order=asc`，`position=1` |
+| 华北（预算）缺口最大、差额最大 | 缺口是差的**数额**：先用 `steps` 派生「目标 − 实际」，再写 `rank`，`order=desc`；不能用达成率的高低代替，达成率最低的不一定缺口最大 |
 | 居首、领跑、领先 | `rank`，`order=desc`，`position=1`；垫底、末位为 `asc` 第 1 |
 | 四个区域中三个超预算 | `count`，`conditions=[{"field":"达成率","op":"gt","value":100}]`，`expected=3` |
 | 冰箱是唯一下滑的产品线 | `count`，`expected=1`，并以 `subject` 指明冰箱 |

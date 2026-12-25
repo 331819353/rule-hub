@@ -125,6 +125,10 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 		for _, c := range pending {
 			for _, ds := range c.Datasets {
 				mine, theirs, _ := reconcileGuards(onDataset(readings[c.ID], ds), onDataset(result.LogicCards[c.index].Assertions, ds))
+				// 规则写明的取值没有任何核对项用到时，请复核者补写一次；确实不需要核对的由其说明。
+				if round == 1 {
+					feedback[c.ID] = append(feedback[c.ID], uncheckedValues(fields[ds], c.Text, append(slices.Clone(mine), theirs...))...)
+				}
 				// 双方都认为没有可核对的口径（排序、小数位等展示要求），再写一轮也不会有断言；结果为空由加工核验另行提示。
 				if len(mine) == 0 && len(theirs) == 0 {
 					continue
@@ -134,6 +138,12 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 				// and invalid assertions get every round.
 				if len(fb) > 0 && (q.Status != engine.QualificationWeak || round == 1) {
 					feedback[c.ID] = append(feedback[c.ID], fb...)
+				}
+			}
+			if round == 1 {
+				if missing := completeCombinedTotals(&engine.RuleCard{Category: result.LogicCards[c.index].Category, Instruction: c.Text,
+					Assertions: preferredReading(c.Datasets, readings[c.ID], result.LogicCards[c.index].Assertions)}, c.Datasets, fields, result.LogicCards[c.index].Assertions); len(missing) > 0 {
+					feedback[c.ID] = append(feedback[c.ID], combinedTotalsFeedback(missing))
 				}
 			}
 			if len(feedback[c.ID]) > 0 {
@@ -224,13 +234,16 @@ func qualifyRuleAssertions(ctx context.Context, result *engine.RuleOptimization,
 			q.Card, q.CardTitle, q.DatasetID = c.ID, card.Title, ds
 			records = append(records, q)
 		}
-		for i := range admitted {
-			admitted[i].ID = "a" + strconv.Itoa(i+1)
-		}
-		if len(admitted) == 0 {
-			admitted = nil
-		}
 		card.Assertions = admitted
+		if missing := completeCombinedTotals(card, c.Datasets, fields, append(slices.Clone(polished), readings[c.ID]...)); len(missing) > 0 {
+			slog.WarnContext(ctx, "combined totals incomplete", "card", card.Title, "datasets", missing)
+		}
+		for i := range card.Assertions {
+			card.Assertions[i].ID = "a" + strconv.Itoa(i+1)
+		}
+		if len(card.Assertions) == 0 {
+			card.Assertions = nil
+		}
 	}
 	result.AssertionQualification = records
 }
@@ -352,7 +365,8 @@ func readingClauses(as []engine.RuleAssertion) ([]selectionClause, bool) {
 		var alts []engine.AssertionCondition
 		found := false
 		for _, a := range as {
-			if a.Kind != kind {
+			// 「其中超时的」是全部工单的一部分：同类断言中条件更宽的一条已包含它，取数范围以更宽的为准。
+			if a.Kind != kind || slices.ContainsFunc(as, func(b engine.RuleAssertion) bool { return b.Kind == kind && widerConditions(b, a) }) {
 				continue
 			}
 			found = true
@@ -374,6 +388,17 @@ func readingClauses(as []engine.RuleAssertion) ([]selectionClause, bool) {
 		}
 	}
 	return nil, false
+}
+
+// widerConditions 判断 a 的条件是否为 b 的一部分且更少，即 a 选出的行包含 b 选出的行。
+func widerConditions(a, b engine.RuleAssertion) bool {
+	if strings.EqualFold(strings.TrimSpace(a.Match), "any") && len(a.Conditions) > 1 || strings.EqualFold(strings.TrimSpace(b.Match), "any") && len(b.Conditions) > 1 ||
+		len(a.Conditions) >= len(b.Conditions) {
+		return false
+	}
+	return !slices.ContainsFunc(a.Conditions, func(c engine.AssertionCondition) bool {
+		return !slices.ContainsFunc(b.Conditions, func(d engine.AssertionCondition) bool { return conditionKey(c) == conditionKey(d) })
+	})
 }
 
 // clauseSelector compiles clauses into a row predicate over src.
@@ -428,7 +453,8 @@ func qualifyReading(ds optimizationDataset, datasetID string, mine, other []engi
 
 	// The reference must pass.
 	ref := selectedRows(src, sel)
-	refImpl := implementReading(src, ref, mine)
+	parts := partialTotals(src, ref, mine)
+	refImpl := implementReading(src, ref, mine, parts)
 	for _, a := range mine {
 		if r := evaluateAssertion(a, src, refImpl); r.Status == assertionFailed {
 			q.Status = engine.QualificationInvalid
@@ -459,7 +485,7 @@ func qualifyReading(ds optimizationDataset, datasetID string, mine, other []engi
 			continue
 		}
 		q.Mutants++
-		impl := implementReading(src, rows, mine)
+		impl := implementReading(src, rows, mine, parts)
 		killed := false
 		for _, a := range mine {
 			if evaluateAssertion(a, src, impl).Status == assertionFailed {
@@ -471,6 +497,21 @@ func qualifyReading(ds optimizationDataset, datasetID string, mine, other []engi
 			q.Killed++
 		} else {
 			q.Survivors = appendCapped(q.Survivors, m.text)
+		}
+	}
+	// 统计自身的条件也逐个去掉：「超时工单数」漏了「是否超时」时，须有断言能发现。
+	for i := range mine {
+		if len(parts[i].conds) == 0 {
+			continue
+		}
+		broken := slices.Clone(parts)
+		broken[i] = partialTotal{}
+		impl := implementReading(src, ref, mine, broken)
+		q.Mutants++
+		if slices.ContainsFunc(mine, func(a engine.RuleAssertion) bool { return evaluateAssertion(a, src, impl).Status == assertionFailed }) {
+			q.Killed++
+		} else {
+			q.Survivors = appendCapped(q.Survivors, fmt.Sprintf("统计「%s」时漏掉条件「%s」", mine[i].ResultField, clauseText(selectionClause{conds: parts[i].conds, any: parts[i].any})))
 		}
 	}
 	// Any surviving mutant is a broken implementation the verification gate
@@ -551,6 +592,36 @@ func unknownConditionValues(ds optimizationDataset, as []engine.RuleAssertion) [
 	return out
 }
 
+// uncheckedValues 找出规则文字写明「字段」为「取值」、却没有任何断言用到该字段的情形。
+// 这类条件往往是「其中超时的」一类统计，漏掉后结果会等于全部数据，只有带条件的合计能发现。
+// 字段名与取值都须出现在同一分句，且取值加了引号，避免把普通叙述当成条件。
+func uncheckedValues(ds optimizationDataset, text string, as []engine.RuleAssertion) []string {
+	known := knownFieldValues(ds)
+	var out []string
+	for _, f := range ds.Fields {
+		label := strings.TrimSpace(f.Label)
+		if label == "" || len(known[f.Field]) == 0 || slices.ContainsFunc(as, func(a engine.RuleAssertion) bool {
+			return slices.ContainsFunc(a.Conditions, func(c engine.AssertionCondition) bool { return strings.EqualFold(c.Field, f.Field) })
+		}) {
+			continue
+		}
+		for _, clause := range combineBreak.Split(text, -1) {
+			_, rest, ok := strings.Cut(clause, label)
+			if !ok {
+				continue
+			}
+			if i := slices.IndexFunc(known[f.Field], func(v string) bool {
+				return v != "" && (strings.Contains(rest, "「"+v+"」") || strings.Contains(rest, "“"+v+"”"))
+			}); i >= 0 {
+				out = append(out, fmt.Sprintf("规则写明「%s」为「%s」，但「%s」的断言都没有用到字段 %s。它是筛选口径时补充 rows_match 与 covers；只用于其中一项统计（例如超时工单数）时，为该统计补充 total，conditions 写明此条件；确实不需核对时在 notes 中说明。",
+					label, known[f.Field][i], ds.Name, f.Field))
+				break
+			}
+		}
+	}
+	return out
+}
+
 // knownFieldValues maps each field with a small complete value set (an
 // enum, or at most knownValuesLimit sample values) to those values.
 func knownFieldValues(ds optimizationDataset) map[string][]string {
@@ -598,11 +669,46 @@ func allRows(src conclusionDatasetInput) []int {
 	return out
 }
 
+// partialTotal 是合计断言在规则取数范围之内另加的条件，例如「超时工单数」只统计是否超时为「是」的工单。
+// 没有另加条件时 conds 为空。
+type partialTotal struct {
+	conds []engine.AssertionCondition
+	any   bool
+}
+
+// partialTotals 逐条找出合计断言自身的条件：规则取数范围 ref 内并非每行都满足的条件。
+// 范围内每行都满足的条件就是筛选本身，不列入，这样漏掉筛选的错误实现仍会使合计不符。
+func partialTotals(src conclusionDatasetInput, ref []int, as []engine.RuleAssertion) []partialTotal {
+	out := make([]partialTotal, len(as))
+	// failsSome 判断范围内是否有行不满足条件；条件无法求值时不列入，由断言核对自行报告。
+	failsSome := func(conds []engine.AssertionCondition, anyMatch bool) bool {
+		compiled, err := compileAssertionConditions(src, conds)
+		return err == nil && len(compiled) > 0 && slices.ContainsFunc(ref, func(r int) bool { return !matchConditions(src.Rows[r-1], compiled, anyMatch) })
+	}
+	for i, a := range as {
+		if a.Kind != engine.AssertionTotal {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(a.Match), "any") {
+			if failsSome(a.Conditions, true) {
+				out[i] = partialTotal{conds: a.Conditions, any: true}
+			}
+			continue
+		}
+		for _, c := range a.Conditions {
+			if failsSome([]engine.AssertionCondition{c}, false) {
+				out[i].conds = append(out[i].conds, c)
+			}
+		}
+	}
+	return out
+}
+
 // implementReading builds the processed dataset an implementation selecting
 // rows would produce: the rows themselves, plus each total assertion's
 // result column carrying the row's contribution, so its sum is the
-// implementation's total.
-func implementReading(src conclusionDatasetInput, rows []int, as []engine.RuleAssertion) *processedDataset {
+// implementation's total. parts（见 partialTotals，与 as 对应）是各合计自身的条件，不满足的行不计入该合计。
+func implementReading(src conclusionDatasetInput, rows []int, as []engine.RuleAssertion, parts []partialTotal) *processedDataset {
 	p := &processedDataset{ID: "q1", Input: src.ID, Source: src.ID, Columns: slices.Clone(src.Columns),
 		Steps: []processedStepLog{{Index: 1, Op: "filter"}}, InputSource: allRows(src)}
 	for _, a := range as {
@@ -610,13 +716,21 @@ func implementReading(src conclusionDatasetInput, rows []int, as []engine.RuleAs
 			p.Columns = append(p.Columns, engine.Column{Field: a.ResultField, Label: a.ResultField, Type: "decimal"})
 		}
 	}
+	gates := make([][]compiledCondition, len(as))
+	for i := range parts {
+		gates[i], _ = compileAssertionConditions(src, parts[i].conds)
+	}
 	for _, r := range rows {
 		data := body{}
 		for k, v := range src.Rows[r-1] {
 			data[k] = v
 		}
-		for _, a := range as {
+		for i, a := range as {
 			if a.Kind != engine.AssertionTotal || a.ResultField == "" {
+				continue
+			}
+			if len(gates[i]) > 0 && !matchConditions(src.Rows[r-1], gates[i], parts[i].any) {
+				data[a.ResultField] = "0"
 				continue
 			}
 			if a.Metric == "count" {

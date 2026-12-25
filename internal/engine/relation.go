@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strconv"
+
 	"strings"
 	"time"
 )
@@ -44,10 +44,10 @@ type RelTable struct {
 }
 type relSchema []RelColumn
 type relRun struct {
-	ctx     context.Context
-	dry     bool
-	data    map[string]Result
-	trace   map[string]*OperatorTrace
+	ctx  context.Context
+	dry  bool
+	data map[string]Result
+
 	work    int
 	nodes   int
 	peak    int
@@ -114,14 +114,6 @@ type relTimestamp struct{ time.Time }
 // String 保留原始时区的显示偏移与有效小数秒。
 func (t relTimestamp) String() string { return t.Format(time.RFC3339Nano) }
 
-// relHashValue 为同一时刻的不同偏移生成相同键，保留普通字符串和精确小数原有语义。
-func relHashValue(v any) string {
-	if t, ok := v.(relTimestamp); ok {
-		return t.UTC().Format(time.RFC3339Nano)
-	}
-	return fmt.Sprint(v)
-}
-
 // relText 仅在输出边界对循环小数舍入。业务比较和去重始终使用有理数。
 func relText(v any) string {
 	if n, ok := v.(*big.Rat); ok {
@@ -169,23 +161,6 @@ func (t RelTable) Value(row []any, i int) (any, error) {
 	return v, nil
 }
 
-// relKey 使用长度和类型标记隔离 NULL、空字符串、分隔符和不同组合键。数值按约分结果去重。
-func relKey(row []any, keys []int) string {
-	var b strings.Builder
-	for _, i := range keys {
-		v := row[i]
-		if v == nil {
-			b.WriteString("N")
-			continue
-		}
-		s := relHashValue(v)
-		b.WriteString(strconv.Itoa(len(s)))
-		b.WriteByte(':')
-		b.WriteString(s)
-	}
-	return b.String()
-}
-
 // relIDs 返回顺序列索引，用于全行 DISTINCT 和集合运算。
 func relIDs(count int) []int {
 	ids := make([]int, count)
@@ -193,42 +168,6 @@ func relIDs(count int) []int {
 		ids[i] = i
 	}
 	return ids
-}
-
-// relCompare 已在静态阶段检查类型兼容性，空值顺序由调用方指定。
-func relCompare(a, b any) int {
-	if a == nil && b == nil {
-		return 0
-	}
-	if a == nil {
-		return -1
-	}
-	if b == nil {
-		return 1
-	}
-	if n, ok := a.(*big.Rat); ok {
-		if m, yes := b.(*big.Rat); yes {
-			return n.Cmp(m)
-		}
-	}
-	if x, ok := a.(relTimestamp); ok {
-		if y, ok := b.(relTimestamp); ok {
-			return x.Compare(y.Time)
-		}
-		if y, err := relParseDate(relText(b)); err == nil {
-			return x.Compare(y)
-		}
-	} else if y, ok := b.(relTimestamp); ok {
-		if x, err := relParseDate(relText(a)); err == nil {
-			return x.Compare(y.Time)
-		}
-	}
-	if s, ok := a.(string); ok {
-		if t, ok := b.(string); ok {
-			return strings.Compare(s, t)
-		}
-	}
-	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
 }
 
 // check 控制操作放大和取消。不得以局部输出冒充完整结果。
@@ -339,12 +278,33 @@ func (q *Relation) Schema(fields map[string]map[string]string) ([]RelColumn, err
 
 // Evaluate 执行已冻结的只读链。失败后不返回任何中间行。
 func (q *Relation) Evaluate(ctx context.Context, data map[string]Result, trace map[string]*OperatorTrace) (RelTable, int, error) {
-	r := relRun{ctx: ctx, data: data, trace: trace, saved: map[string]RelTable{}}
-	t, err := r.execute(q, nil, 0)
+	stream, err := NewRelationStream(ctx, trace, q)
 	if err != nil {
-		return RelTable{}, r.peak, err
+		return RelTable{}, 0, err
 	}
-	return t, r.peak, nil
+	defer stream.Close()
+	for key := range stream.data {
+		b, ok := data[key]
+		if !ok {
+			return RelTable{}, 0, errors.New("缺少完整明细输入")
+		}
+		if err = stream.Push(key, b); err != nil {
+			return RelTable{}, 0, err
+		}
+	}
+	var out RelTable
+	err = stream.Walk(q, func(batch RelTable) error {
+		out.Columns = batch.Columns
+		out.Rows = append(out.Rows, batch.Rows...)
+		if len(out.Rows)*len(out.Columns) > 2000000 {
+			return errors.New("明细输出超出字段、行数或单元格预算")
+		}
+		return nil
+	})
+	if err != nil {
+		return RelTable{}, stream.scope.peakBuffer, err
+	}
+	return out, stream.scope.peakBuffer, nil
 }
 
 // execute 先求右侧子链再应用当前节点。独立计量每步，遇到错误保留定位信息。
@@ -396,30 +356,15 @@ func (r *relRun) execute(q *Relation, fields map[string]map[string]string, depth
 				return RelTable{}, err
 			}
 		}
-		start := time.Now()
-		count := len(t.Rows) + len(right.Rows)
 		t, err = r.step(t, s, right)
 		if err == nil {
 			err = r.validate(t)
-		}
-		if r.trace != nil && !r.dry {
-			id := fmt.Sprintf("r%d", len(r.trace)+1)
-			r.trace[id] = &OperatorTrace{ID: id, Op: s.Op, Input: count, Output: len(t.Rows), StartedAt: start.UnixMilli(), FinishedAt: time.Now().UnixMilli(), Nanos: time.Since(start).Nanoseconds()}
 		}
 		if err != nil {
 			return RelTable{}, fmt.Errorf("第 %d 个明细步骤 %s，%w", i+1, s.Op, err)
 		}
 	}
 	return t, nil
-}
-
-// relAppend 对生成型节点在申请下一行之前拦截超额输出。
-func relAppend(out *RelTable, row []any) error {
-	if len(out.Rows) >= 50000 || (len(out.Rows)+1)*len(row) > 2000000 {
-		return errors.New("明细输出超过 50000 行或 200 万单元格")
-	}
-	out.Rows = append(out.Rows, row)
-	return nil
 }
 
 // relFind 解析逗号分隔的键；单个含逗号的业务列可以直接使用其稳定编号。

@@ -75,15 +75,15 @@ const (
 
 // conclusionSizeIssue 说明哪个板块超出篇幅上限，未超出时返回空串。
 func conclusionSizeIssue(sections []topicConclusionBlock) string {
-	if len(sections) > unitMaxSections {
-		return fmt.Sprintf("共有 %d 个板块，最多 %d 个，超出的板块不会显示。请合并相近的板块后重新提交", len(sections), unitMaxSections)
+	if whole, _ := wholeSections(sections); len(whole) > unitMaxSections {
+		return fmt.Sprintf("共有 %d 个板块，最多 %d 个，超出的板块不会显示。请合并相近的板块后重新提交", len(whole), unitMaxSections)
 	}
 	for i, b := range sections {
 		if b.Layout == "table" && len(b.Rows) > unitMaxRows {
-			return fmt.Sprintf("%s的表格有 %d 行，最多 %d 行，超出的行不会显示。请只列重点对象并注明总数后重新提交", sectionName(b.Heading, i), len(b.Rows), unitMaxRows)
+			return fmt.Sprintf("%s的表格有 %d 行，最多 %d 行，超出的行不会显示。请只列重点对象并注明总数后重新提交", sectionName(b.Heading, b.position(i)), len(b.Rows), unitMaxRows)
 		}
 		if b.Layout != "table" && len(b.Items) > unitMaxItems {
-			return fmt.Sprintf("%s有 %d 条，最多 %d 条，超出的内容不会显示。请合并后重新提交", sectionName(b.Heading, i), len(b.Items), unitMaxItems)
+			return fmt.Sprintf("%s有 %d 条，最多 %d 条，超出的内容不会显示。请合并后重新提交", sectionName(b.Heading, b.position(i)), len(b.Items), unitMaxItems)
 		}
 	}
 	return ""
@@ -104,7 +104,7 @@ func (w processedReportCandidate) finish(inputs []conclusionDatasetInput) (*topi
 	report := &topicConclusionReport{Method: "unit-analysis", Title: title}
 	texts := map[string]string{"/title": report.Title}
 	for _, block := range w.Sections {
-		if len(report.Sections) >= unitMaxSections {
+		if sectionsFull(report.Sections, block, unitMaxSections) {
 			break
 		}
 		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)

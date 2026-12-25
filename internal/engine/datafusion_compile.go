@@ -14,17 +14,17 @@ import (
 // 本文件把已核对的明细链（Relation）编译为一条 DataFusion 查询和若干前置检查。
 //
 // 编译只读取表达式树、列类型与输入的数值范围，不接收外部 SQL。标识符全部由程序生成（c0、d0、o0、e），
-// 字面量逐个转义。不能保证与现有引擎逐值一致的写法一律返回 dfUnsupported，由调用方改走现有引擎。
+// 字面量逐个转义。精度或资源超限时返回明确错误。
 //
 // 一致性约定：
-//   - 数值：现有引擎使用有理数，DataFusion 使用定点小数。每个数值以「分子列 c + 可选的分母列 d」表示，
+//   - 数值：业务口径使用有理数，DataFusion 使用定点小数。每个数值以「分子列 c + 可选的分母列 d」表示，
 //     除法只记录分子和分母，从不执行除法。两列取回后还原为有理数，与现有结果相同。
 //   - 精度：每个数值带有整数位与小数位的上界，每步按运算推出新的上界，超过 76 位即不支持。
 //     DataFusion 的求和溢出不会报错而是回绕，所以求和前按行数上界放宽位数。
-//   - 行序：每个中间表带隐藏的次序列 o0、o1…，排序、关联与汇总据此复现现有引擎的稳定次序。
+//   - 行序：每个中间表带隐藏的次序列 o0、o1…，排序、关联与汇总据此复现原有的稳定次序。
 //   - 报错：可能报错的表达式另生成判断条件，把首个出错步骤的序号写入隐藏列 e，不依赖引擎自身的报错。
 //   - 分段：关联、汇总、去重等步骤的结果在后面还要使用时，先写成服务内的临时表（x0、x1…），只计算一次。
-//     每一步的行数由此得到，与现有引擎的逐步记录相同。只改变列或次序的步骤不分段。
+//     每一步的行数由此得到，与原有的逐步记录相同。只改变列或次序的步骤不分段。
 
 // 以下名称沿用共用层的定义，数值规则与查询组装只有一份。
 type (
@@ -84,7 +84,7 @@ type dfSize struct {
 	from, n int
 }
 
-// dfStepLabel 用于还原与现有引擎相同的定位文字和逐步行数。right 为 -1 表示没有右侧输入。
+// dfStepLabel 用于还原原有的定位文字和逐步行数。right 为 -1 表示没有右侧输入。
 type dfStepLabel struct {
 	index          int
 	op             string
@@ -107,18 +107,19 @@ type dfInput struct {
 	digits []dfDigits
 }
 
-// dfCompiler 顺序生成公共表达式。steps 的次序与现有引擎的执行次序相同，用于确定先报哪一个错误。
+// dfCompiler 顺序生成公共表达式。steps 的次序与原有的执行次序相同，用于确定先报哪一个错误。
 type dfCompiler struct {
 	ctx    context.Context
 	inputs map[string]dfInput
 	names  map[string]string
 	limit  int
+	joinAt int
 	build  datafusion.Builder // 公共表达式与执行段
 	saved  map[string]dfTable // with 声明的命名结果
 	prog   dfProgram
 }
 
-// compileDataFusion 编译整条链。返回 dfUnsupported 以外的错误也只表示需要改走现有引擎，由现有引擎给出正式报错。
+// compileDataFusion 编译整条链。编译失败时不提交查询。
 func compileDataFusion(ctx context.Context, q *Relation, inputs map[string]dfInput, names map[string]string, limit int) (*dfProgram, error) {
 	c := &dfCompiler{ctx: ctx, inputs: inputs, names: names, limit: limit, saved: map[string]dfTable{}}
 	t, err := c.relation(q)
@@ -237,7 +238,7 @@ func carry(t dfTable) []string {
 	return out
 }
 
-// relation 编译一条链。右侧子链在遇到关联步骤时才编译，与现有引擎的执行次序一致。
+// relation 编译一条链。右侧子链在遇到关联步骤时才编译，与原有的执行次序一致。
 func (c *dfCompiler) relation(q *Relation) (dfTable, error) {
 	in, ok := c.inputs[q.scanKey()]
 	if !ok {
@@ -318,19 +319,23 @@ func (c *dfCompiler) guard(t dfTable, fail string) {
 	}
 }
 
-// step 编译一个算子。先用现有引擎的空输入检查得到输出列与已绑定的参数，类型规则因此只有一份。
+// step 编译一个算子。先用静态参数检查得到输出列与已绑定的参数，类型规则因此只有一份。
 func (c *dfCompiler) step(t dfTable, s RelStep, right *dfTable) (dfTable, error) {
+	if !datafusion.HasRelation(s.Op) {
+		return t, dfNo("未登记的明细算子 %s", s.Op)
+	}
+	var window windowSpec
 	var agg aggSpec
 	var join joinSpec
 	var exprs []*relExpr
-	dry := relRun{ctx: c.ctx, dry: true, aggSpec: &agg, joinSpec: &join, projectSpec: &exprs}
+	dry := relRun{ctx: c.ctx, dry: true, windowSpec: &window, aggSpec: &agg, joinSpec: &join, projectSpec: &exprs}
 	schema := RelTable{Columns: t.schema()}
 	var other RelTable
 	if right != nil {
 		other.Columns = right.schema()
 	}
 	switch s.Op {
-	case "where", "filter", "isNull", "isNotNull", "between", "notBetween", "in", "notIn", "having", "qualify":
+	case "where", "filter", "like", "notLike", "isNull", "isNotNull", "between", "notBetween", "in", "notIn", "having", "qualify":
 		x, err := relCondition(schema.Columns, s)
 		if err != nil {
 			return t, err
@@ -344,15 +349,19 @@ func (c *dfCompiler) step(t dfTable, s RelStep, right *dfTable) (dfTable, error)
 		}
 		c.saved[s.Args[0]] = t
 		return t, nil
-	case "select", "derive", "rename", "drop", "join", "semiJoin", "antiJoin", "aggregate", "rollup", "cube", "groupingSets",
+	case "window", "pivot", "unpivot", "crossJoin", "joinOn", "select", "derive", "rename", "drop", "join", "semiJoin", "antiJoin", "aggregate", "rollup", "cube", "groupingSets",
 		"distinct", "distinctRows", "unionRows", "unionAllRows", "intersect", "intersectAll", "except", "exceptAll":
 		out, err := dry.step(schema, s, other)
 		if err != nil {
 			return t, err
 		}
 		switch s.Op {
-		case "aggregate", "rollup", "cube", "groupingSets":
-			return c.aggregate(t, out.Columns, agg, s.Op != "aggregate")
+		case "window":
+			return c.window(t, out.Columns[len(t.cols)], window)
+		case "unpivot":
+			return c.unpivot(t, out.Columns, s)
+		case "pivot", "aggregate", "rollup", "cube", "groupingSets":
+			return c.aggregate(t, out.Columns, agg, s.Op != "aggregate" && s.Op != "pivot")
 		case "distinct", "distinctRows":
 			keys := relIDs(len(t.cols))
 			if len(s.Args) > 0 {
@@ -363,7 +372,7 @@ func (c *dfCompiler) step(t dfTable, s RelStep, right *dfTable) (dfTable, error)
 			return c.distinct(t, keys)
 		case "unionRows", "unionAllRows", "intersect", "intersectAll", "except", "exceptAll":
 			return c.set(t, *right, out.Columns, s.Op)
-		case "join", "semiJoin", "antiJoin":
+		case "joinOn", "crossJoin", "join", "semiJoin", "antiJoin":
 			return c.join(t, *right, out.Columns, join)
 		}
 		return c.project(t, out.Columns, exprs)
@@ -380,25 +389,7 @@ func (c *dfCompiler) step(t dfTable, s RelStep, right *dfTable) (dfTable, error)
 		n, _ := strconv.Atoi(s.Args[0])
 		return c.slice(t, s.Op == "offset", n)
 	}
-	_, reason := DataFusionCoverage(s.Op)
-	return t, dfNo("算子 %s 未迁移：%s", s.Op, reason)
-}
-
-// dfPendingSteps 列出仍由现有引擎执行的明细算子及原因。新增明细算子时须在此登记，或给出 DataFusion 写法与差分用例。
-var dfPendingSteps = map[string]string{
-	"like": "通配符转义规则不同", "notLike": "通配符转义规则不同",
-	"joinOn": "条件关联须遵守比较预算", "crossJoin": "须遵守比较预算",
-	"window": "窗口边界待下一批", "pivot": "待下一批", "unpivot": "待下一批",
-}
-
-// dfNativeSteps 是已能编译的明细算子。具体表达式或聚合函数仍可能不支持，此时整条链改走现有引擎。
-var dfNativeSteps = []string{"where", "filter", "isNull", "isNotNull", "between", "notBetween", "in", "notIn", "having", "qualify",
-	"select", "derive", "rename", "drop", "join", "semiJoin", "antiJoin", "aggregate", "orderBy", "limit", "limitRows", "offset",
-	"with", "distinct", "distinctRows", "unionRows", "unionAllRows", "intersect", "intersectAll", "except", "exceptAll", "rollup", "cube", "groupingSets"}
-
-// DataFusionCoverage 说明一个明细算子是否已迁移；未迁移时给出原因，未登记的算子两者皆为空。
-func DataFusionCoverage(op string) (native bool, reason string) {
-	return slices.Contains(dfNativeSteps, op), dfPendingSteps[op]
+	return t, dfNo("未知明细算子 %s", s.Op)
 }
 
 // schema 返回对外的列契约。
@@ -517,7 +508,7 @@ func (c *dfCompiler) sort(t dfTable, keys relOrder) (dfTable, error) {
 func dfSortKey(f dfColumn, i int) (string, error) {
 	name := "c" + strconv.Itoa(i)
 	if f.opaque {
-		return "", dfNo("按时间戳排序")
+		return dfInstant(name), nil
 	}
 	if !f.ratio {
 		return name, nil
@@ -527,7 +518,7 @@ func dfSortKey(f dfColumn, i int) (string, error) {
 	scale := max(need-4, f.n.S)
 	num := dfDigits{I: f.n.I, S: scale}
 	if f.n.I+scale+4+f.d.S > dfMaxDigits {
-		return "", dfNo("比率排序键超过 %d 位", dfMaxDigits)
+		return "rh_key(" + dfCanonical(f, i, "") + ")", nil
 	}
 	// 出错行的除数为零，排序时按空值处理，由错误列在交付前报出，避免引擎抢先中断。
 	return fmt.Sprintf("CAST(%s AS %s) / NULLIF(CAST(d%d AS %s), 0)", name, num.Wide(), i, f.d.Wide()), nil
@@ -552,14 +543,30 @@ func (c *dfCompiler) slice(t dfTable, skip bool, n int) (dfTable, error) {
 // join 编译等值关联。空键不相配由 SQL 的等号保证，多对多照常展开。
 // 输出次序为左行次序、右行次序，右侧未匹配的行排在最后。
 func (c *dfCompiler) join(l, r dfTable, cols []RelColumn, spec joinSpec) (dfTable, error) {
-	if spec.predicate != nil || len(spec.left) == 0 {
-		return l, dfNo("条件关联")
-	}
 	var on []string
+	if spec.predicate != nil || spec.kind == "cross" {
+		// 只有条件关联和笛卡尔积需要枚举候选对。先在执行服务核对两侧实际行数，避免用估算行数误拒筛选后的输入。
+		c.stage(dfStage{Kind: "work", Step: len(c.prog.steps), SQL: []string{c.query("SELECT (SELECT COUNT(*) FROM " + l.name + ") * (SELECT COUNT(*) FROM " + r.name + ")")}})
+		if spec.predicate != nil {
+			c.joinAt = len(l.cols)
+			v, err := c.expr(spec.predicate, slices.Concat(l.cols, r.cols), "join")
+			if err != nil {
+				return l, err
+			}
+			if v.fail != "" {
+				c.guard(dfTable{name: l.name + " l CROSS JOIN " + r.name + " r"}, v.fail)
+			}
+			on = append(on, dfBool(v))
+		} else {
+			spec.kind = "inner"
+			on = append(on, "TRUE")
+		}
+	}
 	for i, a := range spec.left {
 		x, y := l.cols[a], r.cols[spec.right[i]]
 		if x.ratio || y.ratio || x.opaque || y.opaque {
-			return l, dfNo("以比率或时间戳作关联键")
+			on = append(on, dfCanonical(x, a, "l.")+" = "+dfCanonical(y, spec.right[i], "r."))
+			continue
 		}
 		left, right := "l.c"+strconv.Itoa(a), "r.c"+strconv.Itoa(spec.right[i])
 		if relNumber(x.Type) && x.n != y.n {
@@ -645,14 +652,11 @@ func dfRank(t dfTable) string {
 	return "CAST(ROW_NUMBER() OVER (" + strings.TrimSpace(dfOrderBy(t.order, "", nil)) + ") AS BIGINT)"
 }
 
-// dfKeys 返回可作为去重或分组键的列。比率没有唯一的写法，时间戳须按时刻而不是文字比较，两者都不支持。
+// dfKeys 按最简分数和绝对时刻生成去重与分区键。
 func dfKeys(t dfTable, keys []int, use string) ([]string, error) {
 	var out []string
 	for _, k := range keys {
-		if t.cols[k].ratio || t.cols[k].opaque {
-			return nil, dfNo("以比率或时间戳%s", use)
-		}
-		out = append(out, "c"+strconv.Itoa(k))
+		out = append(out, dfCanonical(t.cols[k], k, ""))
 	}
 	return out, nil
 }
@@ -677,10 +681,8 @@ func (c *dfCompiler) set(l, r dfTable, cols []RelColumn, op string) (dfTable, er
 	var sides [2][]string
 	for i := range cols {
 		x, y := l.cols[i], r.cols[i]
-		if x.opaque != y.opaque {
-			return l, dfNo("时间戳与其他类型合并")
-		}
-		f := dfColumn{RelColumn: cols[i], opaque: x.opaque}
+
+		f := dfColumn{RelColumn: cols[i], opaque: cols[i].Type == "timestamp"}
 		if relNumber(cols[i].Type) {
 			f.n, f.ratio = x.n.Union(y.n), x.ratio || y.ratio
 			if x.ratio {
@@ -775,7 +777,8 @@ func (c *dfCompiler) aggregate(t dfTable, cols []RelColumn, spec aggSpec, levels
 	if levels {
 		out.cols = append(out.cols, dfColumn{RelColumn: cols[len(spec.keys)], n: dfDigits{I: len(strconv.Itoa(slices.Max(spec.sets)))}})
 	}
-	items, err := c.measures(t, cols, spec.aggs, &out)
+	ordinal := strings.TrimSuffix(strings.TrimPrefix(first, "MIN("), ")")
+	items, err := c.measures(t, cols, spec.aggs, &out, ordinal)
 	if err != nil {
 		return t, err
 	}
@@ -784,11 +787,21 @@ func (c *dfCompiler) aggregate(t dfTable, cols []RelColumn, spec aggSpec, levels
 		var parts, by []string
 		for i, k := range spec.keys {
 			if mask&(1<<(len(spec.keys)-1-i)) == 0 {
-				by = append(by, "c"+strconv.Itoa(k))
-				parts = append(parts, fmt.Sprintf("c%d AS c%d", k, i))
+				by = append(by, dfCanonical(t.cols[k], k, ""))
+				if t.cols[k].ratio || t.cols[k].opaque {
+					parts = append(parts, fmt.Sprintf("FIRST_VALUE(c%d ORDER BY %s) AS c%d", k, ordinal, i))
+					if t.cols[k].ratio {
+						parts = append(parts, fmt.Sprintf("FIRST_VALUE(d%d ORDER BY %s) AS d%d", k, ordinal, i))
+					}
+				} else {
+					parts = append(parts, fmt.Sprintf("c%d AS c%d", k, i))
+				}
 			} else {
 				// 恒为空的条件只用来得到同类型的空值。
 				parts = append(parts, fmt.Sprintf("MAX(CASE WHEN FALSE THEN c%d END) AS c%d", k, i))
+				if t.cols[k].ratio {
+					parts = append(parts, fmt.Sprintf("MAX(CASE WHEN FALSE THEN d%d END) AS d%d", k, i))
+				}
 			}
 		}
 		if levels {
@@ -833,7 +846,7 @@ func (c *dfCompiler) aggregate(t dfTable, cols []RelColumn, spec aggSpec, levels
 }
 
 // measures 编译汇总列，把结果列追加到 out，返回查询中的各项。汇总内的除零在此核对。
-func (c *dfCompiler) measures(t dfTable, cols []RelColumn, aggs []relAgg, out *dfTable) ([]string, error) {
+func (c *dfCompiler) measures(t dfTable, cols []RelColumn, aggs []relAgg, out *dfTable, ordinal string) ([]string, error) {
 	var parts, fails []string
 	count := dfDigits{I: len(strconv.Itoa(max(1, t.rows)))}
 	for _, a := range aggs {
@@ -857,40 +870,16 @@ func (c *dfCompiler) measures(t dfTable, cols []RelColumn, aggs []relAgg, out *d
 		if fail != "" {
 			fails = append(fails, fail)
 		}
-		// 比率的分子为空当且仅当比率为空，因此只计个数时不需要算出比率。
-		if v.den != "" && (a.op != "count" || a.distinct) || v.opaque || v.kind == "null" {
-			return nil, dfNo("对比率、时间戳或空值执行 %s", a.op)
-		}
 		col := dfColumn{RelColumn: cols[at]}
-		distinct := ""
-		if a.distinct && a.op != "min" && a.op != "max" {
-			if a.op != "count" {
-				return nil, dfNo("%s 的去重汇总", a.op)
-			}
-			distinct = "DISTINCT "
+		val, err := dfAggregation(a, v, where, "", ordinal, count)
+		if err != nil {
+			return nil, err
 		}
-		var text string
-		switch a.op {
-		case "count":
-			col.n = count
-			text = dfCast("COUNT("+distinct+v.sql+")"+where, count)
-		case "min", "max":
-			col.n = v.n
-			text = strings.ToUpper(a.op) + "(" + v.sql + ")" + where
-		case "sum", "avg":
-			// 求和溢出会静默回绕，先放宽到行数上界所需的位数。
-			col.n = dfDigits{I: v.n.I + count.I, S: v.n.S}
-			if !col.n.Fits() {
-				return nil, dfNo("合计超过 %d 位", dfMaxDigits)
-			}
-			text = dfCast("SUM("+dfCast(v.sql, col.n)+")"+where, col.n)
-			if a.op == "avg" {
-				col.ratio, col.d = true, count
-				parts = append(parts, dfCast("NULLIF(COUNT("+v.sql+")"+where+", 0)", count)+" AS d"+strconv.Itoa(at))
-			}
-		default:
-			return nil, dfNo("聚合 %s", a.op)
+		col.n, col.d, col.ratio, col.opaque = val.n, val.d, val.den != "", val.opaque
+		if col.ratio {
+			parts = append(parts, val.den+" AS d"+strconv.Itoa(at))
 		}
+		text := val.sql
 		parts = append(parts, text+" AS c"+strconv.Itoa(at))
 		out.cols = append(out.cols, col)
 	}

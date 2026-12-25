@@ -19,6 +19,9 @@ type processBatchItem struct {
 	Vars    map[string]any
 }
 
+// missingPlaceholders 是占位没有内容时的错误开头，加工设计据此补充已收到的 vars。
+const missingPlaceholders = "vars 没有给出占位内容："
+
 // batchPlaceholder 匹配步骤中的占位 [[名称]]。
 var batchPlaceholder = regexp.MustCompile(`\[\[\s*([^\[\]]+?)\s*\]\]`)
 
@@ -71,7 +74,9 @@ func (h *ruleConfigMCPHandler) processBatchEntry(item processBatchItem, name str
 	var missing []string
 	filled := fillPlaceholders(steps, item.Vars, &missing)
 	if len(missing) > 0 {
-		return nil, "vars 没有给出占位内容：" + strings.Join(missing, "、")
+		// 字段按映射遍历，次序不固定；排序后同样的问题文字相同，才能合并成一条提示。
+		slices.Sort(missing)
+		return nil, missingPlaceholders + strings.Join(missing, "、")
 	}
 	raw, err := json.Marshal(filled)
 	if err != nil {

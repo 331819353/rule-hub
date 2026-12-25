@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"rulehub/internal/datafusion"
 	"slices"
 	"strings"
 )
@@ -68,15 +69,16 @@ type operatorSpec struct {
 	stage          string
 }
 
-// operatorRegistry 在构建时注册白名单。变更语义须升版，未知版本禁止转用其他实现。
-var operatorRegistry = map[string]operatorSpec{
-	"relAggregate": {1, -1, "aggregate"}, "relRows": {1, -1, "detail"}, "scan": {1, 0, "read"}, "project": {1, 1, "batch"}, "filter": {1, 1, "batch"},
-	"derive": {1, 1, "batch"}, "aggregate": {1, 1, "aggregate"},
-	"calculate": {1, 1, "formula"}, "period": {1, 1, "formula"}, "join": {1, 2, "formula"}, "union": {1, 2, "formula"},
-	"having": {1, 1, "result"}, "sort": {1, 1, "result"}, "limit": {1, 1, "result"},
-	"denseRank": {1, 1, "result"}, "offset": {1, 1, "result"}, "rank": {1, 1, "result"}, "rowNumber": {1, 1, "result"}, "threshold": {1, 1, "result"},
-	"lag": {1, 1, "result"}, "lead": {1, 1, "result"}, "distinct": {1, 1, "result"},
-	"compute": {1, 1, "result"}, "custom": {1, 1, "result"}, "latest": {1, 1, "result"},
+// operatorRegistry 从同一份 YAML 加载图节点，版本与已有封存定义保持一致。
+var operatorRegistry = nodeRegistry()
+
+// nodeRegistry 复制已校验的节点，避免修改全局编排契约。
+func nodeRegistry() map[string]operatorSpec {
+	specs := map[string]operatorSpec{}
+	for name, node := range datafusion.Nodes() {
+		specs[name] = operatorSpec{node.Version, node.Arity, node.Stage}
+	}
+	return specs
 }
 
 // checkStep 校验各算子的互斥参数。拒绝无效字段，避免用户以为一个被忽略的条件已生效。

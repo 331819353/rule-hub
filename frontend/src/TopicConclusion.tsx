@@ -40,6 +40,8 @@ type TopicConclusionSection = {
   items?: string[]
   columns?: string[]
   rows?: string[][]
+  /** 从文字中拆出的部分记录所属板块的序号，相邻且相同的合在一处展示。 */
+  splitFrom?: number
 }
 
 export type ConclusionEvidence = {
@@ -201,6 +203,18 @@ function isWideSection(section: TopicConclusionSection): boolean {
   return length > WIDE_TEXT_LENGTH
 }
 
+type PlacedSection = { section: TopicConclusionSection; index: number }
+
+/** 把同一板块拆开的各部分归在一起，保留原下标，样式路径仍按下标对应。 */
+function groupSections(sections: TopicConclusionSection[]): PlacedSection[][] {
+  const groups: PlacedSection[][] = []
+  sections.forEach((section, index) => {
+    if (index > 0 && section.splitFrom && section.splitFrom === sections[index - 1].splitFrom) groups[groups.length - 1].push({ section, index })
+    else groups.push([{ section, index }])
+  })
+  return groups
+}
+
 export function TopicConclusion({ report, label = '主题结论', datasetNames, sectionNames, hideProcessed }: {
   /** 加工结果已在别处单独展示时，不在结论下重复列出。 */
   hideProcessed?: boolean
@@ -223,12 +237,12 @@ export function TopicConclusion({ report, label = '主题结论', datasetNames, 
         {!!report.unverified?.length && <small><span className="badge verify-critical">未验证</span> {report.unverified.join('；')}</small>}
       </div>
     </header>
-    <div className="topic-report-sections">{report.sections.map((section, index) => <section className="topic-conclusion-unit" key={index}
-      data-wide={isWideSection(section) || undefined}>
-      {section.heading && <h4><span className="section-number" aria-hidden>{String(index + 1).padStart(2, '0')}</span>{styled(section.heading, `/sections/${index}/heading`)}</h4>}
-      {section.layout === 'table' ? <ConclusionTable section={section} index={index} styled={styled} /> : section.layout === 'bullets'
+    <div className="topic-report-sections">{groupSections(report.sections).map((group, order) => <section className="topic-conclusion-unit" key={order}
+      data-wide={group.some(({ section }) => isWideSection(section)) || undefined}>
+      {group[0].section.heading && <h4><span className="section-number" aria-hidden>{String(order + 1).padStart(2, '0')}</span>{styled(group[0].section.heading, `/sections/${group[0].index}/heading`)}</h4>}
+      {group.map(({ section, index }) => <Fragment key={index}>{section.layout === 'table' ? <ConclusionTable section={section} index={index} styled={styled} /> : section.layout === 'bullets'
         ? <ul>{section.items?.map((item, position) => <li key={position}>{styled(item, `/sections/${index}/items/${position}`)}</li>)}</ul>
-        : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}
+        : <div className="topic-report-paragraphs">{section.items?.map((item, position) => <p key={position}>{styled(item, `/sections/${index}/items/${position}`)}</p>)}</div>}</Fragment>)}
     </section>)}</div>
     {report.numberCheck && <NumberCheckSummary check={report.numberCheck} />}
     {report.chainRecompute && <ChainRecomputeSummary check={report.chainRecompute} />}

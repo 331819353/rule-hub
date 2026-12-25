@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -156,7 +157,10 @@ func parsePolisherOutput(raw string, sent ruleDrafts) (engine.RuleOptimization, 
 		result.LogicCards[i].Assertions = held[i]
 		result.LogicCards[i].Statements = heldStatements[i]
 	}
-	result.DropInvalidAssertions()
+	// 丢弃的核对项不影响润色，但会减少可核对的内容，须留下记录供排查。
+	if dropped := result.DropInvalidAssertions(); dropped > 0 {
+		slog.Warn("rule polisher assertions invalid or over the limit", "dropped", dropped)
+	}
 	result.DropInvalidStatements()
 	if !result.InheritDatasetScopes(sent.Logic, sent.Style) {
 		return engine.RuleOptimization{}, "每条启用草稿的 ruleId 必须被同分组的卡片或 conflicts 覆盖，且合并到同一卡片的规则必须具有相同数据集范围", false

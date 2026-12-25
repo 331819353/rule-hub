@@ -223,21 +223,50 @@ func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*to
 			report.Unverified = append(reasons, report.Unverified...)
 			s.auditUnverified(ctx, job, reasons)
 		}
+		// 无法检查不等于算错：只标注，不阻止发版，也不影响沿用已有设计，因此不并入 unverifiedReasons。
+		if reason := uncheckedReason(report); reason != "" {
+			report.Unverified = append(report.Unverified, reason)
+			s.auditUnverified(ctx, job, []string{reason})
+		}
+		if v := report.Verification; v != nil && len(v.OffFlow) > 0 {
+			reason := "「" + strings.Join(v.OffFlow[:min(len(v.OffFlow), uncheckedRulesMost)], "」「") + "」" + offFlowNotice
+			report.Unverified = append(report.Unverified, reason)
+			s.auditUnverified(ctx, job, []string{reason})
+		}
 	}
 	return report, err
 }
 
 const (
-	// lineageNotice 与 lengthNotice 说明核对范围或篇幅有限，不表示结论有错，因此不妨碍发版（见 releaseBlockers）。
-	lineageNotice = "缺少逐行血缘，按规则的逐行断言未能执行"
-	lengthNotice  = "结论篇幅超出上限，部分内容没有列出"
+	// offFlowNotice 说明实际加工与规则页展示的步骤不同，数值另有核对，因此只标注。
+	offFlowNotice = "的实际加工步骤与规则页展示的不一致，请核对口径"
+	// lineageNotice、uncheckedNotice 与 lengthNotice 说明核对范围或篇幅有限，不表示结论有错，因此不妨碍发版（见 releaseBlockers）。
+	lineageNotice   = "缺少逐行血缘，按规则的逐行断言未能执行"
+	uncheckedNotice = "的加工结果无法按规则核对，相关数值未经验证"
+	lengthNotice    = "结论篇幅超出上限，部分内容没有列出"
 )
 
 // releaseBlockers 从未验证说明中取出发版前必须解决的各项。
 func releaseBlockers(unverified []string) []string {
 	return slices.DeleteFunc(slices.Clone(unverified), func(reason string) bool {
-		return strings.HasSuffix(reason, lineageNotice) || reason == lengthNotice
+		return strings.HasSuffix(reason, lineageNotice) || strings.HasSuffix(reason, uncheckedNotice) || strings.HasSuffix(reason, offFlowNotice) || reason == lengthNotice
 	})
+}
+
+// uncheckedRulesMost 是未验证说明中最多列出的规则名称数。
+const uncheckedRulesMost = 5
+
+// uncheckedReason 说明哪些规则的核对项没能执行，全部执行过时返回空。
+func uncheckedReason(r *topicConclusionReport) string {
+	if r.Verification == nil || len(r.Verification.Unchecked) == 0 {
+		return ""
+	}
+	titles := r.Verification.Unchecked
+	text := "规则「" + strings.Join(titles[:min(len(titles), uncheckedRulesMost)], "」「") + "」"
+	if len(titles) > uncheckedRulesMost {
+		text += fmt.Sprintf("等 %d 条", len(titles))
+	}
+	return text + uncheckedNotice
 }
 
 // unverifiedReasons lists the checks a delivered conclusion did not pass.

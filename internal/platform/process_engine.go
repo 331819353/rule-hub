@@ -7,44 +7,19 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"os"
-	"reflect"
+
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"rulehub/internal/datafusion"
+	"rulehub/internal/engine"
 )
 
-// 加工步骤由哪个引擎计算，由 RULEHUB_DATAFUSION_PROCESS 决定，与明细链的 RULEHUB_DATAFUSION 分开：
-//
-//	off  只用现有引擎（默认）
-//	dual 两边都算并逐值比对，始终交付现有引擎的结果
-//	on   由 DataFusion 计算，不支持或引擎故障时改用现有引擎
-//
-// 一次加工以脚本算子为界分段，脚本照常在隔离环境中执行。每段在 DataFusion 中整段完成，段内任一步不能翻译时整段改用现有引擎。
-
-// processTimeout 是一段加工等待引擎的时限。输入已在内存中，正常情况远低于此。
-const processTimeout = time.Minute
-
-// processEngineSettings 读取加工步骤的引擎设置。服务地址与配额和明细链共用。
+// processEngineSettings 加工与查询和明细链共用配额、套接字及上层截止时间。
 func processEngineSettings(ctx context.Context) datafusion.Options {
-	o := datafusion.Options{Mode: datafusion.Mode(os.Getenv("RULEHUB_DATAFUSION_PROCESS"))}
-	switch o.Mode {
-	case "", datafusion.Legacy:
-		return datafusion.Options{}
-	case datafusion.Dual, datafusion.On:
-	default:
-		slog.WarnContext(ctx, "RULEHUB_DATAFUSION_PROCESS must be off, dual or on; using the existing engine")
-		return datafusion.Options{}
-	}
-	o.Socket = os.Getenv("RULEHUB_DATAFUSION_SOCKET")
-	o.Memory = dataFusionSetting("MEMORY_MIB", 256, 4096) << 20
-	o.Temp = dataFusionSetting("TEMP_MIB", 512, 102400) << 20
-	o.Timeout = processTimeout
-	o.Observe = observeProcessEngine(ctx)
-	return o
+	return datafusion.Options{Observe: observeProcessEngine(ctx)}.Defaults()
 }
 
 // observeProcessEngine 与 observeQueryEngine 分别记录每段加工、每次数据集查询由谁计算。
@@ -58,11 +33,11 @@ func logStepEngine(name string) func(context.Context) func(datafusion.Report) {
 	return func(ctx context.Context) func(datafusion.Report) {
 		return func(r datafusion.Report) {
 			level := slog.LevelInfo
-			if r.Mismatch != "" {
+			if r.Reason != "" {
 				level = slog.LevelError
 			}
-			slog.Log(ctx, level, name, "mode", r.Mode, "engine", r.Engine, "compared", r.Compared, "reason", r.Reason, "mismatch", r.Mismatch,
-				"rows", r.Rows, "steps", r.Steps, "legacyMs", r.LegacyMillis, "dataFusionMs", r.DataFusionMillis, "peakRssBytes", r.PeakRSS, "inputBytes", r.InputBytes)
+			slog.Log(ctx, level, name, "engine", r.Engine, "reason", r.Reason, "rows", r.Rows, "steps", r.Steps, "stages", r.Stages, "queueMs", r.QueueMillis, "dataFusionMs", r.DataFusionMillis, "peakRssBytes", r.PeakRSS, "inputBytes", r.InputBytes)
+
 		}
 	}
 }
@@ -73,10 +48,15 @@ func (st *processState) run(args mcpProcessDatasetArgs, resolve mcpProcessResolv
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	o, enabled := processEngineSettings(ctx).Ready()
+	o := processEngineSettings(ctx)
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
 	for at := 0; at < len(args.Steps); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		to := at
-		for enabled && to < len(args.Steps) && !scriptBoundary(args.Steps[to]) {
+		for to < len(args.Steps) && !scriptBoundary(args.Steps[to]) {
 			to++
 		}
 		if to == at {
@@ -87,13 +67,7 @@ func (st *processState) run(args mcpProcessDatasetArgs, resolve mcpProcessResolv
 			continue
 		}
 		plan := processPlan{state: st, steps: args.Steps, from: at, to: to, resolve: resolve}
-		var err error
-		if o.Mode == datafusion.Dual {
-			err = st.dual(ctx, o, plan, reuse)
-		} else {
-			err = st.compute(ctx, o, plan, reuse)
-		}
-		if err != nil {
+		if err := st.compute(ctx, o, plan, reuse); err != nil {
 			return err
 		}
 		at = to
@@ -110,17 +84,7 @@ func scriptBoundary(s mcpProcessStep) bool {
 		slices.ContainsFunc(s.call.definition.Flow, func(item map[string]any) bool { op, _ := item["op"].(string); return op == "custom" })
 }
 
-// legacy 用现有引擎执行一段。
-func (st *processState) legacy(p processPlan, reuse *processReuse) error {
-	for i := p.from; i < p.to; i++ {
-		if err := st.step(p.steps, i, p.resolve, reuse); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// clone 复制状态，使两种引擎从同一处开始且互不影响。行与列只会整体替换，不会原地修改。
+// clone 复制状态，仅在完整执行成功后提交。行与列只会整体替换，不会原地修改。
 func (st *processState) clone() *processState {
 	out := *st
 	out.names = maps.Clone(st.names)
@@ -128,35 +92,7 @@ func (st *processState) clone() *processState {
 	return &out
 }
 
-// dual 先由现有引擎执行并交付，再用 DataFusion 从同一状态重算比对。
-func (st *processState) dual(ctx context.Context, o datafusion.Options, p processPlan, reuse *processReuse) error {
-	other := st.clone()
-	report := datafusion.Report{Mode: o.Mode, Engine: "legacy", Rows: len(st.rows), Steps: p.to - p.from}
-	start := time.Now()
-	want := st.legacy(p, reuse)
-	report.LegacyMillis = time.Since(start).Milliseconds()
-	start = time.Now()
-	p.state = other
-	got, err := other.execute(ctx, o, p, &report)
-	report.DataFusionMillis = time.Since(start).Milliseconds()
-	switch {
-	case err != nil:
-		report.Reason = processReason(err)
-	case (want == nil) != (got == nil) || want != nil && want.Error() != got.Error():
-		report.Compared, report.Mismatch = true, "报错"
-	default:
-		report.Compared = true
-		if want == nil {
-			report.Mismatch = processDifference(st, other, slices.ContainsFunc(p.steps[p.to:], limitsAgain))
-		}
-	}
-	o.Observe(report)
-	return want
-}
-
-// compute 由 DataFusion 执行一段，不能执行时改用现有引擎。
-//
-// 主流程中相同前缀的汇总可以复用：前面只有筛选的首个汇总单独成段，结果留给之后的加工，与现有引擎的复用规则相同。
+// compute 前面只有筛选的首个汇总单独成段，以便复用已完成的 DataFusion 结果。
 func (st *processState) compute(ctx context.Context, o datafusion.Options, p processPlan, reuse *processReuse) error {
 	if reuse != nil && p.from == 0 {
 		at := slices.IndexFunc(p.steps[:p.to], func(s mcpProcessStep) bool { return !strings.EqualFold(strings.TrimSpace(s.Op), "filter") })
@@ -174,12 +110,12 @@ func (st *processState) compute(ctx context.Context, o datafusion.Options, p pro
 	return st.attempt(ctx, o, p, reuse)
 }
 
-// attempt 执行一段并记录由谁计算。取消时直接返回，不改用现有引擎。
+// attempt 执行一段，所有结果到齐后才更新状态。
 func (st *processState) attempt(ctx context.Context, o datafusion.Options, p processPlan, reuse *processReuse) error {
 	if p.from == p.to {
 		return nil
 	}
-	report := datafusion.Report{Mode: o.Mode, Engine: "datafusion", Rows: len(st.rows), Steps: p.to - p.from}
+	report := datafusion.Report{Engine: "datafusion", Rows: len(st.rows), Steps: p.to - p.from}
 	start := time.Now()
 	next := st.clone()
 	p.state = next
@@ -192,16 +128,9 @@ func (st *processState) attempt(ctx context.Context, o datafusion.Options, p pro
 		}
 		return failed
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	report.Engine, report.Reason = "legacy", processReason(err)
-	start = time.Now()
-	p.state = st
-	failed = st.legacy(p, reuse)
-	report.LegacyMillis = time.Since(start).Milliseconds()
+	report.Reason = processReason(err)
 	o.Observe(report)
-	return failed
+	return err
 }
 
 // reused 执行到首个汇总为止。已有相同汇总时只执行前面的筛选，再取用已有结果；否则计算后留存。
@@ -215,10 +144,10 @@ func (st *processState) reused(ctx context.Context, o datafusion.Options, p proc
 		}
 		return st.step(p.steps, at, p.resolve, reuse)
 	}
-	// 相同的请求在此排队，与现有引擎一样只计算一次。
+	// 相同的请求在此排队，只计算一次。
 	defer slot.mu.Unlock()
 	p.to = at + 1
-	// 段内改用现有引擎时不再经过 reuse，避免重复加锁。
+	// 未命中时只执行一次，失败不写入复用槽。
 	if err := st.attempt(ctx, o, p, nil); err != nil {
 		return err
 	}
@@ -243,7 +172,7 @@ func processReason(err error) string {
 	return "DataFusion 执行失败"
 }
 
-// execute 在 DataFusion 中执行一段并更新 st。第一个返回值是业务错误，第二个表示须改用现有引擎。
+// execute 在 DataFusion 中执行一段并更新 st。第一个返回值是业务错误，第二个表示编译或执行故障。
 //
 // 行转列的列由数据决定：每遇到一次，先查出该字段的不同取值，再重新编译，因此有 n 次行转列时共执行 n+1 次。
 func (st *processState) execute(ctx context.Context, o datafusion.Options, p processPlan, report *datafusion.Report) (failed, err error) {
@@ -251,6 +180,10 @@ func (st *processState) execute(ctx context.Context, o datafusion.Options, p pro
 	for {
 		c, err := compileProcess(p)
 		if err != nil || c.failed != nil {
+			var business *processStepError
+			if errors.As(err, &business) {
+				return business, nil
+			}
 			return c.failure(), err
 		}
 		frames, err := c.send(ctx, o, report)
@@ -479,57 +412,14 @@ func compositeDetail(call *scriptCall, atoms []*processAtom, entering func(*proc
 	return body{"operator": d.Code, "version": d.Version, "name": d.Name, "args": call.params, "traced": true, "millis": 0, "steps": steps, limitedRowsKey: cut}
 }
 
-// processDifference 比较两种引擎的状态，返回首个差异的位置，一致时为空串。位置只含行号、步骤序号与项目名称。
-// superseded 表示后面的步骤会使截取记录作废，此时 DataFusion 不取回截取前的来源，两边不必相同。
-func processDifference(want, got *processState, superseded bool) string {
-	if !reflect.DeepEqual(want.columns, got.columns) {
-		return "列"
-	}
-	if len(want.logs) != len(got.logs) {
-		return "步骤数"
-	}
-	for i := range want.logs {
-		a, b := want.logs[i], got.logs[i]
-		a.Detail, b.Detail = withoutMillis(a.Detail), withoutMillis(b.Detail)
-		if !reflect.DeepEqual(a, b) {
-			return "步骤记录 " + strconv.Itoa(i+1)
+// processSingle 组合试算与整体指标派生也走声明式编译。脚本由 run 识别并且仅调用一次。
+func processSingle(ctx context.Context, rows []processedRow, cols []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
+	state := processState{rows: rows, columns: cols, names: map[string]string{}}
+	if err := state.run(mcpProcessDatasetArgs{ctx: ctx, Steps: []mcpProcessStep{step}}, nil, nil); err != nil {
+		if e, ok := err.(*processStepError); ok {
+			return nil, nil, nil, e.err
 		}
+		return nil, nil, nil, err
 	}
-	if len(want.rows) != len(got.rows) {
-		return "行数"
-	}
-	for i := range want.rows {
-		at := " 第 " + strconv.Itoa(i+1) + " 行"
-		switch {
-		case !reflect.DeepEqual(want.rows[i].data, got.rows[i].data):
-			return "取值" + at
-		case !reflect.DeepEqual(want.rows[i].src, got.rows[i].src):
-			return "来源行" + at
-		case !reflect.DeepEqual(want.rows[i].joined, got.rows[i].joined):
-			return "关联来源" + at
-		}
-	}
-	switch {
-	case !reflect.DeepEqual(want.ties, got.ties):
-		return "截取并列"
-	case !reflect.DeepEqual(want.beforeGroupFilter, got.beforeGroupFilter):
-		return "分组筛选前的来源"
-	case !superseded && !reflect.DeepEqual(want.cut.rows(), got.cut.rows()):
-		return "截取前的来源"
-	case !reflect.DeepEqual(want.keys, got.keys):
-		return "唯一键"
-	case !reflect.DeepEqual(want.names, got.names):
-		return "关联来源名称"
-	}
-	return ""
-}
-
-// withoutMillis 去掉耗时，其他内容不变。
-func withoutMillis(detail body) body {
-	if _, ok := detail["millis"]; !ok {
-		return detail
-	}
-	out := maps.Clone(detail)
-	delete(out, "millis")
-	return out
+	return state.rows, state.columns, state.logs[0].Detail, nil
 }

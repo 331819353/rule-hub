@@ -4,8 +4,49 @@
 set -eu
 cd "$(dirname "$0")/.."
 unset RULEHUB_VERIFY_PGVECTOR RULEHUB_VERIFY_REDIS RULEHUB_VERIFY_ORACLE RULEHUB_VERIFY_DIALECTS ARB_TASK ARB_CASES
+# 全部算子测试需要真实的执行服务。已有套接字直接使用，否则只构建临时计算服务。
+socket=${RULEHUB_TEST_DATAFUSION_SOCKET:-${RULEHUB_DATAFUSION_SOCKET:-/run/rulehub-datafusion/engine.sock}}
+if [ ! -S "$socket" ]; then
+    if [ -n "${RULEHUB_TEST_DATAFUSION_SOCKET:-}" ] || [ -n "${RULEHUB_DATAFUSION_SOCKET:-}" ]; then
+        echo "DataFusion 测试套接字不可用" >&2
+        exit 1
+    fi
+    if [ "$(uname -s)" = Darwin ]; then
+        mount | grep -q ' on /Volumes/SBHui ' || { echo "未挂载 SBHui" >&2; exit 1; }
+        export PATH="$HOME/.orbstack/bin:$PATH" DOCKER_CONTEXT=orbstack
+        [ "$(docker context show)" = orbstack ] || exit 1
+    fi
+    docker image ls
+    docker build -t rulehub-datafusion-check datafusion
+    # 与 Go 测试进程共享套接字，避免 macOS 与 Linux 主机间直接传递 Unix 文件。
+    volume=$(docker volume create)
+    name="rulehub-compute-test-$volume"
+    # 只清理本次检查创建的进程和空白套接字卷。
+    cleanup_compute_test() {
+        docker stop -t 3 "$name" >/dev/null 2>&1 || true
+        docker volume rm "$volume" >/dev/null 2>&1 || true
+    }
+    trap cleanup_compute_test EXIT
+    trap 'exit 1' INT TERM
+    docker run --rm -d --name "$name" --network none --read-only --cap-drop ALL \
+        --tmpfs /tmp:size=1100m,mode=1777 -v "$volume:/run/rulehub-datafusion" rulehub-datafusion-check >/dev/null
+    n=0
+    until docker exec "$name" test -S "$socket"; do
+        n=$((n+1))
+        if [ "$n" -ge 30 ]; then docker logs --tail 10 "$name"; exit 1; fi
+        sleep 1
+    done
+    # 优先沿用本机已有的相同 Go 小版本系列和构建缓存。
+    go_image=$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E '^golang:1\.26\.[0-9]+-bookworm$' | head -n 1)
+    docker run --rm -e RULEHUB_TEST_DATAFUSION_QUEUE=1 -e RULEHUB_TEST_DATAFUSION_SOCKET="$socket" -v "$volume:/run/rulehub-datafusion:ro" \
+        -v rulehub-df-gomod:/go/pkg/mod -v rulehub-df-gobuild:/root/.cache/go-build \
+        -v "$PWD:/src:ro" -w /src "${go_image:-golang:1.26.11-bookworm}" scripts/check-rulehub
+    exit 0
+fi
+export RULEHUB_DATAFUSION_SOCKET="$socket" RULEHUB_TEST_DATAFUSION_SOCKET="$socket"
 # 覆盖连接校验、入参、推断、权限和错误传播。旧版监听 HTTP 端口的用例仍不执行。
 go test -count=1 ./internal/apiconnection -run '^Test(RestrictedAPI|SourceAPI|Normalize|HaierIAMConfiguration|RejectUnsafe|PublicAPI|Fixed|SelectedInputs|ResolveQuery|QueryInputs|ConfiguredQuery|DeclaredInputs|BindingsMust|InferColumns|ChooseSortKey|FlattenedRecords|CollectSampleValues)'
+go test -count=1 ./internal/datafusion
 go test -count=1 ./cmd/rulehub ./internal/sharedservices ./internal/engine ./internal/dbconnection ./internal/platform -skip '^Test(ConnectionErrorsDoNotExposeCredentials|OracleProbeRespectsCancellation|ConfiguredRemoteDatabase|UpstreamStatusesMap|FetchAPIResult|PartialScan|CompleteReadStillFailsOnALaterPage|FieldTypeValidationNamesTheFailingField)'
 # 只构建受版本管理的包，output/ 等本机留存目录里的历史 Go 文件不参与。
 go build ./cmd/... ./internal/...

@@ -427,7 +427,7 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 	return out, nil
 }
 
-// processState 是一次加工执行到某一步时的状态。现有引擎逐步更新它，DataFusion 每次更新一段。
+// processState 是一次加工执行到某一步时的状态。DataFusion 每次提交完整的一段。
 type processState struct {
 	input, source string
 	rows          []processedRow
@@ -448,7 +448,7 @@ func (st *processState) startLog(i int, step mcpProcessStep, op string) processe
 	return processedStepLog{Index: i + 1, Op: op, RuleRef: strings.TrimSpace(step.RuleRef), Note: clipBytes(strings.TrimSpace(step.Note), 400), InputRows: len(st.rows)}
 }
 
-// step 用现有引擎执行第 i 个步骤。steps 为全部步骤。
+// step 只处理脚本边界与已由 DataFusion 计算的缓存投影。
 func (st *processState) step(steps []mcpProcessStep, i int, resolve mcpProcessResolver, reuse *processReuse) error {
 	step := steps[i]
 	op := strings.ToLower(strings.TrimSpace(step.Op))
@@ -467,7 +467,10 @@ func (st *processState) step(steps []mcpProcessStep, i int, resolve mcpProcessRe
 		slot := reuse.aggregate(st.input, steps[:i], step, len(rows))
 		rows, columns, detail, err = aggregateWithSlot(rows, columns, step, reuse, slot)
 	} else {
-		rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, st.source, st.names)
+		if op != "custom" {
+			return fmt.Errorf("步骤 %s 未经过 DataFusion", op)
+		}
+		rows, columns, detail, err = processCustom(rows, columns, step)
 	}
 	if err == nil {
 		err = st.keys.apply(op, detail, resolve, stepColumns)
@@ -589,9 +592,8 @@ func lineageUnion(rows []processedRow) []int {
 	return uniqueSortedInts(out)
 }
 
-// runProcessStep 执行一个加工步骤，返回新的行、列与说明。分析单元的加工与组合算子共用；
-// resolve 为空时不能使用 join，source 与 joinedNames 只供 join 记录血缘。
-func runProcessStep(rows []processedRow, columns []engine.Column, step mcpProcessStep, resolve mcpProcessResolver, source string, joinedNames map[string]string) ([]processedRow, []engine.Column, body, error) {
+// describeProcessStep 解析字段和参数，生成输出契约与步骤说明。仅供编译器使用。
+func describeProcessStep(rows []processedRow, columns []engine.Column, step mcpProcessStep, resolve mcpProcessResolver, source string, joinedNames map[string]string) ([]processedRow, []engine.Column, body, error) {
 	var detail body
 	var err error
 	switch step.Op {
@@ -614,9 +616,7 @@ func runProcessStep(rows []processedRow, columns []engine.Column, step mcpProces
 	case "compare_period":
 		rows, columns, detail, err = processComparePeriod(rows, columns, step)
 	case "pivot":
-		rows, columns, detail, err = processPivot(rows, columns, step)
-	case "custom":
-		rows, columns, detail, err = processCustom(rows, columns, step)
+		rows, columns, detail, err = processPivot(rows, columns, step, nil)
 	case "sql":
 		err = fmt.Errorf("已停用临时 SQL 加工，请使用声明式计算步骤")
 	default:
@@ -717,16 +717,10 @@ func processFilter(rows []processedRow, columns []engine.Column, step mcpProcess
 	if err != nil {
 		return nil, nil, err
 	}
-	kept := make([]processedRow, 0, len(rows))
-	for _, r := range rows {
-		if matchConditions(r.data, conds, anyMatch) {
-			kept = append(kept, r)
-		}
-	}
-	return kept, body{
+	return nil, body{
 		"match":       map[bool]string{false: "all", true: "any"}[anyMatch],
 		"conditions":  describeConditions(conds),
-		"droppedRows": len(rows) - len(kept),
+		"droppedRows": 0,
 	}, nil
 }
 
@@ -771,7 +765,6 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 	}
 	resolve := func(name string) (string, bool) { return resolveDatasetColumn(columns, sample, name) }
 
-	out := make([]processedRow, len(rows))
 	detail := body{"field": field}
 	colType := "string"
 	var unit string
@@ -784,21 +777,10 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		nulls := 0
-		for i, r := range rows {
-			data := cloneBody(r.data)
-			if v, ok := node.eval(r.data); ok {
-				data[field] = formatRatValue(v)
-			} else {
-				data[field] = nil
-				nulls++
-			}
-			out[i] = processedRow{data: data, src: r.src, joined: r.joined}
-		}
 		colType = "decimal"
 		detail["expr"] = step.Expr
 		detail["fields"] = refs
-		detail["nullRows"] = nulls
+		detail["nullRows"] = 0
 	} else {
 		if len(step.Cases) > mcpProcessMaxCases {
 			return nil, nil, nil, fmt.Errorf("cases supports at most %d entries", mcpProcessMaxCases)
@@ -830,45 +812,27 @@ func processDerive(rows []processedRow, columns []engine.Column, step mcpProcess
 			cases = append(cases, compiledCase{conds: conds, anyMatch: anyMatch, value: c.Value, ref: ref})
 			values = append(values, c.Value)
 		}
-		defaultRef, err := deriveValueRef(step.Default, resolve)
+		_, err := deriveValueRef(step.Default, resolve)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("default: %w", err)
 		}
 		values = append(values, step.Default)
-		counts := make([]int, len(cases)+1)
-		for i, r := range rows {
-			data := cloneBody(r.data)
-			hit := len(cases)
-			for j, c := range cases {
-				if matchConditions(r.data, c.conds, c.anyMatch) {
-					hit = j
-					break
-				}
-			}
-			counts[hit]++
-			if hit < len(cases) {
-				data[field] = caseValue(r.data, cases[hit].value, cases[hit].ref)
-			} else {
-				data[field] = caseValue(r.data, step.Default, defaultRef)
-			}
-			out[i] = processedRow{data: data, src: r.src, joined: r.joined}
-		}
 		if allNumeric(values) {
 			colType = "decimal"
 		}
 		caseDetail := make([]body, 0, len(cases))
-		for j, c := range cases {
-			caseDetail = append(caseDetail, body{"when": describeConditions(c.conds), "value": c.value, "rows": counts[j]})
+		for _, c := range cases {
+			caseDetail = append(caseDetail, body{"when": describeConditions(c.conds), "value": c.value, "rows": 0})
 		}
 		detail["cases"] = caseDetail
 		detail["default"] = step.Default
-		detail["defaultRows"] = counts[len(cases)]
+		detail["defaultRows"] = 0
 	}
 	if inPlace {
-		return out, columns, detail, nil
+		return nil, columns, detail, nil
 	}
 	columns = append(slices.Clone(columns), engine.Column{Unit: unit, Field: field, Label: field, Type: colType})
-	return out, columns, detail, nil
+	return nil, columns, detail, nil
 }
 
 // roundedExpr 匹配只引用一列、不改变口径的表达式：原值或按小数位取整。
@@ -899,13 +863,6 @@ func deriveValueRef(v any, resolve func(string) (string, bool)) (string, error) 
 		return "", fmt.Errorf("unknown field %s", s)
 	}
 	return field, nil
-}
-
-func caseValue(row body, literal any, ref string) any {
-	if ref != "" {
-		return row[ref]
-	}
-	return literal
 }
 
 func allNumeric(values []any) bool {
@@ -1015,61 +972,8 @@ func aggregateWithSlot(rows []processedRow, columns []engine.Column, step mcpPro
 		reuse.mu.Lock()
 		reuse.hits++
 		reuse.mu.Unlock()
-	} else {
-		type bucket struct {
-			keys   []any
-			rows   []indexedRow
-			src    []int
-			joined map[string][]int
-		}
-		buckets := map[string]*bucket{}
-		order := make([]*bucket, 0)
-		for i, r := range rows {
-			parts := make([]string, len(groupFields))
-			keys := make([]any, len(groupFields))
-			for j, f := range groupFields {
-				keys[j] = r.data[f]
-				parts[j] = canonicalKeyString(r.data[f])
-			}
-			key := strings.Join(parts, "\x00")
-			b := buckets[key]
-			if b == nil {
-				b = &bucket{keys: keys}
-				buckets[key] = b
-				order = append(order, b)
-			}
-			b.rows = append(b.rows, indexedRow{rowNum: i + 1, data: r.data})
-			b.src = append(b.src, r.src...)
-			b.joined = mergeJoined(b.joined, r.joined)
-		}
-		// An ungrouped aggregate over zero rows still yields one total row.
-		if len(groupFields) == 0 && len(order) == 0 {
-			order = append(order, &bucket{})
-		}
-
-		out = make([]processedRow, 0, len(order))
-		for _, b := range order {
-			data := body{}
-			for j, f := range groupFields {
-				data[f] = b.keys[j]
-			}
-			for _, m := range metrics {
-				if m.op == "ratio_of_sums" {
-					data[m.alias] = ratioOfSums(b.rows, m.field, m.denominator, m.scale)
-					continue
-				}
-				v, err := computeMCPMetric(b.rows, m.op, m.field)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				data[m.alias] = v
-			}
-			out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src), joined: b.joined})
-		}
-
-		if slot != nil && len(out) <= 2048 {
-			slot.rows, slot.aliases = out, aliases
-		}
+	} else if slot != nil {
+		return nil, nil, nil, fmt.Errorf("尚无可复用的 DataFusion 汇总")
 	}
 	newCols := make([]engine.Column, 0, len(groupFields)+len(metrics))
 	for _, f := range groupFields {
@@ -1111,11 +1015,6 @@ func processSort(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		return nil, nil, fmt.Errorf("sort requires orderBy")
 	}
 	sample := sampleBodies(rows)
-	type spec struct {
-		field string
-		desc  bool
-	}
-	specs := make([]spec, 0, len(step.OrderBy))
 	described := make([]body, 0, len(step.OrderBy))
 	for _, o := range step.OrderBy {
 		field, ok := resolveDatasetColumn(columns, sample, o.Field)
@@ -1126,23 +1025,9 @@ func processSort(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		if dir != "" && dir != "asc" && dir != "desc" {
 			return nil, nil, fmt.Errorf("invalid orderBy direction %q", o.Direction)
 		}
-		specs = append(specs, spec{field: field, desc: dir == "desc"})
 		described = append(described, body{"field": field, "direction": cmp.Or(dir, "asc")})
 	}
-	sorted := slices.Clone(rows)
-	slices.SortStableFunc(sorted, func(a, b processedRow) int {
-		for _, s := range specs {
-			c := compareMCPValues(a.data[s.field], b.data[s.field])
-			if c != 0 {
-				if s.desc {
-					return -c
-				}
-				return c
-			}
-		}
-		return 0
-	})
-	return sorted, body{"orderBy": described}, nil
+	return nil, body{"orderBy": described}, nil
 }
 
 func processSelect(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
@@ -1168,23 +1053,14 @@ func processSelect(rows []processedRow, columns []engine.Column, step mcpProcess
 		}
 		newCols = append(newCols, col)
 	}
-	out := make([]processedRow, len(rows))
-	for i, r := range rows {
-		data := make(body, len(fields))
-		for _, f := range fields {
-			data[f] = r.data[f]
-		}
-		out[i] = processedRow{data: data, src: r.src, joined: r.joined}
-	}
-	return out, newCols, body{"fields": fields}, nil
+	return nil, newCols, body{"fields": fields}, nil
 }
 
 func processLimit(rows []processedRow, step mcpProcessStep) ([]processedRow, body, error) {
 	if step.Count < 1 {
 		return nil, nil, fmt.Errorf("limit requires count >= 1")
 	}
-	n := min(step.Count, len(rows))
-	return rows[:n], body{"count": step.Count}, nil
+	return nil, body{"count": step.Count}, nil
 }
 
 // sampleBodies returns up to one row for resolveDatasetColumn's fallback
@@ -1304,14 +1180,6 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		leftKeys[i], rightKeys[i] = l, r
 		on[i] = body{"left": l, "right": r}
 	}
-	keyOf := func(row body, fields []string) string {
-		parts := make([]string, len(fields))
-		for i, f := range fields {
-			parts[i] = canonicalKeyString(row[f])
-		}
-		return strings.Join(parts, "\x00")
-	}
-
 	// Fields to bring in: the requested ones, or every non-key column.
 	var fields []string
 	if len(step.Fields) == 0 {
@@ -1349,44 +1217,6 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		newCols = append(newCols, col)
 	}
 
-	// 同键多行时，带入的字段全部相同才合并，血缘保留每一行；取值不同则无从取舍，用到该键时报错。
-	index := make(map[string][]int, len(right.Rows))
-	for i, r := range right.Rows {
-		k := keyOf(r, rightKeys)
-		index[k] = append(index[k], i)
-	}
-	checked := map[string]bool{}
-
-	out := make([]processedRow, 0, len(rows))
-	matched := 0
-	for _, r := range rows {
-		k := keyOf(r.data, leftKeys)
-		hits := index[k]
-		hit := len(hits) > 0
-		if len(hits) > 1 && !checked[k] {
-			if err := duplicateKeyError(right, rightKeys, fields, hits); err != nil {
-				return nil, nil, nil, err
-			}
-			checked[k] = true
-		}
-		if !hit && inner {
-			continue
-		}
-		data := cloneBody(r.data)
-		row := joinedRow(processedRow{data: data, src: r.src, joined: r.joined}, right, hits, rightSource, mainSource)
-		if !hit {
-			for _, f := range fields {
-				data[outField[f]] = nil
-			}
-			out = append(out, row)
-			continue
-		}
-		matched++
-		for _, f := range fields {
-			data[outField[f]] = right.Rows[hits[0]][f]
-		}
-		out = append(out, row)
-	}
 	if rightSource != mainSource {
 		names[rightSource] = rightName
 	}
@@ -1395,14 +1225,14 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 			names[ds] = name
 		}
 	}
-	return out, newCols, body{
+	return nil, newCols, body{
 		"with":          right.ID,
 		"source":        rightSource,
 		"on":            on,
 		"how":           map[bool]string{false: "left", true: "inner"}[inner],
 		"fields":        outField,
-		"matchedRows":   matched,
-		"unmatchedRows": len(rows) - matched,
+		"matchedRows":   0,
+		"unmatchedRows": 0,
 	}, nil
 }
 

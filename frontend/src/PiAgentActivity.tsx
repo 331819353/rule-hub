@@ -43,7 +43,7 @@ const phases: Record<PiTask, Phase[]> = {
   润色: [
     { label: '读取规则与字段', steps: ['read'] },
     { label: '整理规则', steps: ['write', 'submit', 'revise'] },
-    { label: '独立复核', steps: ['review', 'reviewCalc', 'reviewWording'] },
+    { label: '复核并整理步骤', steps: ['review', 'reviewCalc', 'reviewWording', 'arrange'] },
   ],
   效果预览: [
     { label: '读取数据', steps: ['read'] },
@@ -76,14 +76,14 @@ const phases: Record<PiTask, Phase[]> = {
 const stepText: Record<string, string> = {
   read: '正在读取所需的数据与要求', process: '正在按规则筛选、计算和排序', check: '正在核对计算结果是否符合规则',
   analyze: '正在查询和计算需要的数字', write: '正在撰写内容', submit: '正在逐项核对后交付',
-  revise: '核对发现需要更正的内容，正在自动修正', review: '正在独立复核规则', reviewCalc: '正在复核计算条件', reviewWording: '正在复核表述条件',
+  revise: '核对发现需要更正的内容，正在自动修正', review: '正在独立复核规则', reviewCalc: '正在复核计算条件', reviewWording: '正在复核表述条件', arrange: '正在按数据集整理加工步骤',
   verifyText: '正在核对结论中的比较与名次', recompute: '主结论已生成，正在等待独立重算并比对结果', test: '正在试算，确认结果正确',
 }
 
 /** 明细中每个业务步骤的名称。 */
 const stepNames: Record<string, string> = {
   read: '读取数据与要求', process: '筛选、计算和排序', check: '核对计算结果', analyze: '查询和计算数字', write: '撰写内容',
-  submit: '逐项核对', revise: '修正核对发现的问题', review: '独立复核规则', reviewCalc: '复核计算条件', reviewWording: '复核表述条件',
+  submit: '逐项核对', revise: '修正核对发现的问题', review: '独立复核规则', reviewCalc: '复核计算条件', reviewWording: '复核表述条件', arrange: '按数据集整理加工步骤',
   verifyText: '核对比较与名次', recompute: '独立重算并比对', test: '试算',
 }
 
@@ -113,7 +113,9 @@ export function activityProgress(pages: PiActivity[], task: PiTask) {
       continue
     }
     step = page.step
-    detail = ['reviewCalc', 'reviewWording', 'verifyText'].includes(step) ? page.message?.replace(/。$/, '') ?? '' : ''
+    // 逐个整理数据集时，只有平台给出的「正在整理…」写明进行到哪一个，子任务的通用日志不覆盖它。
+    if (step === 'arrange') detail = page.message?.startsWith('正在整理「') ? page.message.replace(/。$/, '') : detail.startsWith('正在整理「') ? detail : ''
+    else detail = ['reviewCalc', 'reviewWording', 'verifyText'].includes(step) ? page.message?.replace(/。$/, '') ?? '' : ''
     if (step === 'revise') revisions++
     if (step === 'write') written = Number(/已写 (\d+) 字/.exec(page.message ?? '')?.[1] ?? written)
     const index = plan.findIndex(phase => phase.steps.includes(step))

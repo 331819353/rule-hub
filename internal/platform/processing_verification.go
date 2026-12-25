@@ -71,6 +71,11 @@ type verificationReport struct {
 	GateRejections int                 `json:"gateRejections,omitempty"`
 	// Coverage rolls up rule implementation, assertion and data coverage.
 	Coverage *coverageSummary `json:"coverage,omitempty"`
+	// Unchecked 列出有核对项一次也没能执行的规则标题，结论据此标为未验证（见 uncheckedReason）。
+	Unchecked []string `json:"unchecked,omitempty"`
+	// OffFlow 列出没有按润色时整理的步骤加工的用途，offFlowDetails 是对应的说明（见 rule_flows.go）。
+	OffFlow        []string `json:"offFlow,omitempty"`
+	offFlowDetails []string
 	// merged 按（代码、规则、断言）合并同一个问题的重复出现：同一条规则在多个数据集上挂错
 	// 或同一条断言在多个结果上不通过，是一个待修正的问题，重复列出只会挤掉其他问题。
 	merged map[string]*mergedIssue
@@ -168,6 +173,10 @@ type logicCardRef struct {
 	// mapped to d-ids); StatementSource is "polish" or empty.
 	Statements      []engine.StatementAssertion
 	StatementSource string
+	// Combined 是规则要求先合计再计算的数据集（见 combined_totals.go），没有这类要求时为空。
+	Combined []string
+	// Merge 是润色时整理的步骤要求合并的数据集（见 markMerged）。Combined 已识别时为空。
+	Merge []string
 }
 
 // verifyProcessing runs the unified checks and every assertion over the
@@ -230,6 +239,10 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 	}
 
 	// 规则在同一份结果上共同生效：各数据集的筛选范围只算一次，供下面逐条核对时取交集。
+	processedByID := map[string]*processedDataset{}
+	for _, p := range active {
+		processedByID[p.ID] = p
+	}
 	scopes := map[string]map[string]ruleRowScope{}
 	for _, in := range inputs {
 		scopes[in.ID] = ruleRowScopes(cards, in)
@@ -249,6 +262,9 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				waiver, waived = waivers[waiverKey(card.ID, "")]
 			}
 			impls := implementations(active, card.ID, ds)
+			if len(impls) == 0 && coveredByCombined(active, cards, card, ds) {
+				continue
+			}
 			// 样式渲染规则在输出结论时生效，不属于算子链路，不要求加工步骤。
 			if !waived && len(impls) == 0 && card.Card.Rendered() {
 				waiver, waived = processingWaiver{RuleRef: card.ID, Reason: "样式渲染规则在输出结论时生效，不经过数据加工"}, true
@@ -270,7 +286,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				report.fail("RULE_NOT_IMPLEMENTED", card.ID, ds, "", fmt.Sprintf("规则 %s「%s」适用于数据集 %s，但没有任何加工步骤以 ruleRef=%s 实现它；请补上步骤，或在 waivers 中说明无需加工的理由。", card.ID, card.Card.Title, ds, card.ID))
 			}
 			for _, a := range card.Assertions {
-				if a.DatasetID != "" && a.DatasetID != ds {
+				if a.DatasetID != "" && a.DatasetID != ds || partOfCombined(card, a, ds) {
 					continue
 				}
 				if len(impls) == 0 {
@@ -285,6 +301,7 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				// lacking the column or truncated by limit/rank are omitted when
 				// another sibling evaluated the assertion on the full result.
 				results := make([]assertionResult, len(impls))
+				excluded := func(dataset string, row int) bool { return filteredOut(card, scopes[dataset], row) }
 				carried := false
 				evaluated := false
 				for i, p := range impls {
@@ -295,11 +312,26 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 							results[i].Detail = fmt.Sprintf("结果还经过规则 %s 的筛选，该规则没有可逐行核对的条件，无法判断完整性与合计", other)
 						}
 					}
+					if a.Kind == engine.AssertionTotal && results[i].Status == assertionFailed {
+						// 合并后沿用原来的合计名称：按实际并入的数据集再核对一次，仍不相符才算不通过。
+						if detail := mergedTotal(card, a, ds, p, byID, excluded); detail != "" {
+							results[i].Status, results[i].Detail = assertionPassed, detail
+						}
+					}
 					results[i].Source = card.AssertionSource
 					if !results[i].missingField {
 						carried = true
 						if !results[i].truncatedSkip {
 							evaluated = true
+						}
+					}
+				}
+				// 各结果都没有同名合计列时，才按数值查找换了叫法的合计列；有同名列的结果已核对，不必再找。
+				if a.Kind == engine.AssertionTotal && !carried {
+					for i, p := range impls {
+						if detail := renamedTotal(card, a, ds, p, byID, excluded); results[i].missingField && detail != "" {
+							results[i].Status, results[i].Detail, results[i].missingField = assertionPassed, detail, false
+							carried, evaluated = true, true
 						}
 					}
 				}
@@ -344,10 +376,19 @@ func verifyProcessing(cards []logicCardRef, inputs []conclusionDatasetInput, pro
 				report.warn("SOURCE_PARTIAL", card.ID, ds, "", fmt.Sprintf("数据集 %s 为局部数据，规则 %s 的核对结果只代表已读取的部分。", ds, card.ID))
 			}
 		}
+		checkCombined(card, byID, active, func(dataset string, row int) bool {
+			return filteredOut(card, scopes[dataset], row)
+		}, &report, &rv)
+		if n := uncheckedAssertions(rv.Assertions, func(r assertionResult) bool {
+			p := processedByID[r.Processed]
+			return p != nil && (p.sqlDowngraded() || r.truncatedSkip && p.BeforeGroupFilter != nil)
+		}); n > 0 {
+			report.Unchecked = append(report.Unchecked, card.Card.Title)
+		}
 		report.Rules = append(report.Rules, rv)
 	}
 
-	checkOutputScopes(cards, byID, active, waivers, &report)
+	checkOutputScopes(cards, byID, active, &report)
 	summarizeCoverage(&report)
 	report.collapseFailures()
 	switch {

@@ -14,13 +14,11 @@ package platform
 //     of the rows it was built from.
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"rulehub/internal/engine"
 )
@@ -145,38 +143,6 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 		detail = append(detail, entry)
 	}
 
-	// Partition the input row indexes, each partition in orderBy order.
-	parts := map[string][]int{}
-	var keys []string
-	for i, r := range rows {
-		k := rowKey(r.data, partition)
-		if _, ok := parts[k]; !ok {
-			keys = append(keys, k)
-		}
-		parts[k] = append(parts[k], i)
-	}
-	values := make([]body, len(rows))
-	for i := range values {
-		values[i] = body{}
-	}
-	for _, k := range keys {
-		idx := parts[k]
-		slices.SortStableFunc(idx, func(a, b int) int { return compareOrder(rows[a].data, rows[b].data, order) })
-		for _, f := range fns {
-			computeWindow(rows, idx, order, f.name, f.field, f.offset, f.scale, f.alias, values)
-		}
-	}
-	out := make([]processedRow, len(rows))
-	for i, r := range rows {
-		data := make(body, len(r.data)+len(fns))
-		for k, v := range r.data {
-			data[k] = v
-		}
-		for k, v := range values[i] {
-			data[k] = v
-		}
-		out[i] = processedRow{data: data, src: r.src, joined: r.joined}
-	}
 	newCols := slices.Clone(columns)
 	for _, f := range fns {
 		typ := "decimal"
@@ -190,138 +156,7 @@ func processWindow(rows []processedRow, columns []engine.Column, step mcpProcess
 		}
 		newCols = append(newCols, engine.Column{Field: f.alias, Label: f.alias, Type: typ})
 	}
-	return out, newCols, body{"partitionBy": partition, "orderBy": orderDetail, "windows": detail, "partitions": len(keys)}, nil
-}
-
-// computeWindow fills one window function for one partition (idx in order).
-func computeWindow(rows []processedRow, idx []int, order []orderSpec, name, field string, offset int, scale *big.Rat, alias string, values []body) {
-	switch name {
-	case "row_number":
-		for pos, i := range idx {
-			values[i][alias] = pos + 1
-		}
-	case "rank", "dense_rank":
-		rank, dense := 0, 0
-		for pos, i := range idx {
-			if pos == 0 || compareOrder(rows[idx[pos-1]].data, rows[i].data, order) != 0 {
-				rank, dense = pos+1, dense+1
-			}
-			if name == "rank" {
-				values[i][alias] = rank
-			} else {
-				values[i][alias] = dense
-			}
-		}
-	case "cumsum":
-		total, seen := new(big.Rat), false
-		for _, i := range idx {
-			if v, ok := parseMCPRat(rows[i].data[field]); ok {
-				total.Add(total, v)
-				seen = true
-			}
-			if seen {
-				values[i][alias] = formatRatValue(total)
-			} else {
-				values[i][alias] = nil
-			}
-		}
-	case "run_id", "run_length":
-		// Runs of adjacent rows (in orderBy order) whose field is a non-zero
-		// number — a 0/1 flag such as {负载率} >= 80 derived beforehand.
-		// run_id numbers the runs 1, 2, … within the partition; run_length
-		// is the number of rows in the row's run. Rows outside every run
-		// (flag 0 or empty) get null in both, so a filter on "not null"
-		// keeps exactly the runs: 连续重载 N 小时, 连续 N 期达标.
-		runs, start := 0, -1
-		flush := func(end int) {
-			if start < 0 {
-				return
-			}
-			for p := start; p < end; p++ {
-				if name == "run_id" {
-					values[idx[p]][alias] = runs
-				} else {
-					values[idx[p]][alias] = end - start
-				}
-			}
-			start = -1
-		}
-		for pos, i := range idx {
-			if v, ok := parseMCPRat(rows[i].data[field]); ok && v.Sign() != 0 {
-				if start < 0 {
-					start, runs = pos, runs+1
-				}
-				continue
-			}
-			flush(pos)
-			values[i][alias] = nil
-		}
-		flush(len(idx))
-	case "lag", "lead":
-		for pos, i := range idx {
-			j := pos - offset
-			if name == "lead" {
-				j = pos + offset
-			}
-			if j >= 0 && j < len(idx) {
-				values[i][alias] = rows[idx[j]].data[field]
-			} else {
-				values[i][alias] = nil
-			}
-		}
-	default:
-		// Partition aggregates and share.
-		sum, count := new(big.Rat), 0
-		var lo, hi *big.Rat
-		for _, i := range idx {
-			if name == "partition_count" {
-				count++
-				continue
-			}
-			v, ok := parseMCPRat(rows[i].data[field])
-			if !ok {
-				continue
-			}
-			sum.Add(sum, v)
-			count++
-			if lo == nil || v.Cmp(lo) < 0 {
-				lo = new(big.Rat).Set(v)
-			}
-			if hi == nil || v.Cmp(hi) > 0 {
-				hi = new(big.Rat).Set(v)
-			}
-		}
-		for _, i := range idx {
-			var v any
-			switch name {
-			case "partition_count":
-				v = count
-			case "partition_sum":
-				if count > 0 {
-					v = formatRatValue(sum)
-				}
-			case "partition_avg":
-				if count > 0 {
-					v = formatRatValue(new(big.Rat).Quo(sum, big.NewRat(int64(count), 1)))
-				}
-			case "partition_min":
-				if lo != nil {
-					v = formatRatValue(lo)
-				}
-			case "partition_max":
-				if hi != nil {
-					v = formatRatValue(hi)
-				}
-			case "share":
-				own, ok := parseMCPRat(rows[i].data[field])
-				if ok && sum.Sign() != 0 {
-					r := new(big.Rat).Quo(own, sum)
-					v = formatRatValue(r.Mul(r, scale))
-				}
-			}
-			values[i][alias] = v
-		}
-	}
+	return nil, newCols, body{"partitionBy": partition, "orderBy": orderDetail, "windows": detail, "partitions": 0}, nil
 }
 
 // orderSpec is one resolved orderBy entry.
@@ -350,20 +185,6 @@ func resolveOrder(columns []engine.Column, sample []body, orderBy []mcpDatasetOr
 		detail = append(detail, body{"field": field, "direction": dir})
 	}
 	return specs, detail, nil
-}
-
-// compareOrder compares two rows by order specs.
-func compareOrder(a, b body, order []orderSpec) int {
-	for _, s := range order {
-		c := compareMCPValues(a[s.field], b[s.field])
-		if s.desc {
-			c = -c
-		}
-		if c != 0 {
-			return c
-		}
-	}
-	return 0
 }
 
 // resolveFieldList resolves a list of field names (deduplicated).
@@ -435,50 +256,6 @@ func processComparePeriod(rows []processedRow, columns []engine.Column, step mcp
 			return nil, nil, nil, fmt.Errorf("column %s%s or %s%s already exists", v, baseSuffix, v, changeSuffix)
 		}
 	}
-	// Index rows by keys + period; a repeated key is ambiguous.
-	index := map[string]int{}
-	for i, r := range rows {
-		k := rowKey(r.data, keys) + "\x01" + strings.TrimSpace(cellText(r.data[period]))
-		if _, dup := index[k]; dup {
-			return nil, nil, nil, duplicatePeriodError(index[k]+1, i+1, r.data, append(slices.Clone(keys), period))
-		}
-		index[k] = i
-	}
-	out := make([]processedRow, len(rows))
-	matched, unparsed := 0, 0
-	for i, r := range rows {
-		data := make(body, len(r.data)+2*len(values))
-		for k, v := range r.data {
-			data[k] = v
-		}
-		base := -1
-		prev, ok := previousPeriod(cellText(r.data[period]), mode)
-		if !ok {
-			unparsed++
-		} else if j, found := index[rowKey(r.data, keys)+"\x01"+prev]; found {
-			base = j
-			matched++
-		}
-		for _, v := range values {
-			data[v+baseSuffix], data[v+changeSuffix] = nil, nil
-			if base < 0 {
-				continue
-			}
-			b := rows[base].data[v]
-			data[v+baseSuffix] = b
-			cur, okc := parseMCPRat(r.data[v])
-			old, oko := parseMCPRat(b)
-			if okc && oko && old.Sign() != 0 {
-				ch := new(big.Rat).Sub(cur, old)
-				ch.Quo(ch, new(big.Rat).Abs(old))
-				data[v+changeSuffix] = formatRatValue(ch.Mul(ch, big.NewRat(100, 1)))
-			}
-		}
-		out[i] = processedRow{data: data, src: r.src, joined: r.joined}
-	}
-	if unparsed == len(rows) && len(rows) > 0 {
-		return nil, nil, nil, unknownPeriodError(period)
-	}
 	newCols := slices.Clone(columns)
 	for _, v := range values {
 		typ := "decimal"
@@ -489,136 +266,7 @@ func processComparePeriod(rows []processedRow, columns []engine.Column, step mcp
 			engine.Column{Field: v + baseSuffix, Label: v + baseSuffix, Type: typ},
 			engine.Column{Field: v + changeSuffix, Label: v + changeSuffix, Type: "decimal"})
 	}
-	return out, newCols, body{"period": period, "mode": mode, "partitionBy": keys, "fields": values, "matched": matched, "unparsedPeriods": unparsed}, nil
-}
-
-// Period formats recognized by previousPeriod.
-var (
-	periodYear    = regexp.MustCompile(`^(\d{4})$`)
-	periodMonth   = regexp.MustCompile(`^(\d{4})([-/.]?)(\d{1,2})$`)
-	periodMonthCN = regexp.MustCompile(`^(\d{4})年(\d{1,2})月$`)
-	periodWeek    = regexp.MustCompile(`^(\d{4})(-?)[Ww](\d{1,2})$`)
-	periodQuarter = regexp.MustCompile(`^(\d{4})(-?)[Qq]([1-4])$`)
-	periodDay     = regexp.MustCompile(`^(\d{4})([-/])(\d{1,2})([-/])(\d{1,2})$`)
-)
-
-// previousPeriod returns the period before p (mom) or a year before (yoy),
-// written in p's own format. ok is false when p is not a recognized period.
-func previousPeriod(p, mode string) (string, bool) {
-	p = strings.TrimSpace(p)
-	yoy := mode == "yoy"
-	pad := func(n, width int) string {
-		s := strconv.Itoa(n)
-		for len(s) < width {
-			s = "0" + s
-		}
-		return s
-	}
-	if m := periodDay.FindStringSubmatch(p); m != nil {
-		y, _ := strconv.Atoi(m[1])
-		mo, _ := strconv.Atoi(m[3])
-		d, _ := strconv.Atoi(m[5])
-		t := time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
-		if t.Month() != time.Month(mo) {
-			return "", false
-		}
-		if yoy {
-			t = time.Date(y-1, time.Month(mo), min(d, daysIn(y-1, mo)), 0, 0, 0, 0, time.UTC)
-		} else {
-			t = t.AddDate(0, 0, -1)
-		}
-		return pad(t.Year(), 4) + m[2] + pad(int(t.Month()), len(m[3])) + m[4] + pad(t.Day(), len(m[5])), true
-	}
-	if m := periodWeek.FindStringSubmatch(p); m != nil {
-		y, _ := strconv.Atoi(m[1])
-		w, _ := strconv.Atoi(m[3])
-		if w < 1 || w > isoWeeks(y) {
-			return "", false
-		}
-		switch {
-		case yoy:
-			y--
-			w = min(w, isoWeeks(y))
-		case w == 1:
-			y--
-			w = isoWeeks(y)
-		default:
-			w--
-		}
-		upper := strings.Contains(p, "W")
-		letter := "w"
-		if upper {
-			letter = "W"
-		}
-		return pad(y, 4) + m[2] + letter + pad(w, len(m[3])), true
-	}
-	if m := periodQuarter.FindStringSubmatch(p); m != nil {
-		y, _ := strconv.Atoi(m[1])
-		q, _ := strconv.Atoi(m[3])
-		switch {
-		case yoy:
-			y--
-		case q == 1:
-			y, q = y-1, 4
-		default:
-			q--
-		}
-		letter := "Q"
-		if strings.Contains(p, "q") {
-			letter = "q"
-		}
-		return pad(y, 4) + m[2] + letter + strconv.Itoa(q), true
-	}
-	if m := periodMonthCN.FindStringSubmatch(p); m != nil {
-		y, _ := strconv.Atoi(m[1])
-		mo, _ := strconv.Atoi(m[2])
-		if mo < 1 || mo > 12 {
-			return "", false
-		}
-		y, mo = shiftMonth(y, mo, yoy)
-		return pad(y, 4) + "年" + pad(mo, len(m[2])) + "月", true
-	}
-	if m := periodMonth.FindStringSubmatch(p); m != nil {
-		// YYYYMM needs two month digits; YYYY-M allows one.
-		if m[2] == "" && len(m[3]) != 2 {
-			return "", false
-		}
-		y, _ := strconv.Atoi(m[1])
-		mo, _ := strconv.Atoi(m[3])
-		if mo < 1 || mo > 12 {
-			return "", false
-		}
-		y, mo = shiftMonth(y, mo, yoy)
-		return pad(y, 4) + m[2] + pad(mo, len(m[3])), true
-	}
-	if m := periodYear.FindStringSubmatch(p); m != nil {
-		y, _ := strconv.Atoi(m[1])
-		return pad(y-1, 4), true
-	}
-	return "", false
-}
-
-// shiftMonth returns the previous month, or the same month a year earlier.
-func shiftMonth(y, m int, yoy bool) (int, int) {
-	switch {
-	case yoy:
-		return y - 1, m
-	case m == 1:
-		return y - 1, 12
-	default:
-		return y, m - 1
-	}
-}
-
-// daysIn is the number of days of a month.
-func daysIn(y, m int) int {
-	return time.Date(y, time.Month(m)+1, 0, 0, 0, 0, 0, time.UTC).Day()
-}
-
-// isoWeeks is the number of ISO weeks of a year (52 or 53).
-func isoWeeks(y int) int {
-	_, w := time.Date(y, 12, 28, 0, 0, 0, 0, time.UTC).ISOWeek()
-	return w
+	return nil, newCols, body{"period": period, "mode": mode, "partitionBy": keys, "fields": values, "matched": 0, "unparsedPeriods": 0}, nil
 }
 
 // processPivot turns the distinct values of one field into columns: rows are
@@ -626,7 +274,7 @@ func isoWeeks(y int) int {
 // holding the metric (metrics[0]) over the group's rows with that value.
 // Columns are named <prefix><value>, sorted by value (periods read in
 // order; the result does not depend on input row order).
-func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
+func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessStep, distinct []any) ([]processedRow, []engine.Column, body, error) {
 	sample := sampleBodies(rows)
 	groupFields, err := resolveFieldList(columns, sample, step.GroupBy, "groupBy")
 	if err != nil {
@@ -642,7 +290,6 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 	m := step.Metrics[0]
 	op := strings.ToLower(strings.TrimSpace(m.Op))
 	var valueField, denominator string
-	var scale *big.Rat
 	switch op {
 	case "count":
 	case "sum", "avg", "min", "max", "median":
@@ -652,48 +299,19 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 		}
 		valueField = f
 	case "ratio_of_sums":
-		if valueField, denominator, scale, err = resolveRatioOfSums(columns, sample, m); err != nil {
+		if valueField, denominator, _, err = resolveRatioOfSums(columns, sample, m); err != nil {
 			return nil, nil, nil, err
 		}
 	default:
 		return nil, nil, nil, fmt.Errorf("unsupported pivot metric op %q (allowed: count, sum, avg, min, max, median, ratio_of_sums)", m.Op)
 	}
-	type bucket struct {
-		keys   []any
-		cells  map[string][]indexedRow
-		src    []int
-		joined map[string][]int
+	// 取值由 DataFusion 去重，编排器只生成列名与契约。
+	if len(distinct) > mcpPivotMaxColumns {
+		return nil, nil, nil, fmt.Errorf("pivot field %q has more than %d distinct values; filter first", pivotField, mcpPivotMaxColumns)
 	}
-	buckets := map[string]*bucket{}
-	var order []*bucket
-	var pivotValues []string
-	seenValue := map[string]bool{}
-	for i, r := range rows {
-		k := rowKey(r.data, groupFields)
-		b := buckets[k]
-		if b == nil {
-			keys := make([]any, len(groupFields))
-			for j, f := range groupFields {
-				keys[j] = r.data[f]
-			}
-			b = &bucket{keys: keys, cells: map[string][]indexedRow{}}
-			buckets[k] = b
-			order = append(order, b)
-		}
-		pv := strings.TrimSpace(cellText(r.data[pivotField]))
-		if pv == "" {
-			pv = emptyPivot
-		}
-		if !seenValue[pv] {
-			seenValue[pv] = true
-			pivotValues = append(pivotValues, pv)
-			if len(pivotValues) > mcpPivotMaxColumns {
-				return nil, nil, nil, fmt.Errorf("pivot field %q has more than %d distinct values; filter first", pivotField, mcpPivotMaxColumns)
-			}
-		}
-		b.cells[pv] = append(b.cells[pv], indexedRow{rowNum: i + 1, data: r.data})
-		b.src = append(b.src, r.src...)
-		b.joined = mergeJoined(b.joined, r.joined)
+	pivotValues := make([]string, len(distinct))
+	for i, v := range distinct {
+		pivotValues[i] = cmp.Or(strings.TrimSpace(cellText(v)), emptyPivot)
 	}
 	slices.SortStableFunc(pivotValues, func(a, b string) int { return compareMCPValues(a, b) })
 	prefix := step.Prefix
@@ -708,29 +326,6 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 			return nil, nil, nil, fmt.Errorf("pivot column %q clashes with a groupBy field; set prefix", names[i])
 		}
 		taken[names[i]] = true
-	}
-	out := make([]processedRow, 0, len(order))
-	for _, b := range order {
-		data := body{}
-		for j, f := range groupFields {
-			data[f] = b.keys[j]
-		}
-		for i, pv := range pivotValues {
-			cell := b.cells[pv]
-			var v any
-			switch {
-			case len(cell) == 0:
-				v = nil
-			case op == "ratio_of_sums":
-				v = ratioOfSums(cell, valueField, denominator, scale)
-			default:
-				if v, err = computeMCPMetric(cell, op, valueField); err != nil {
-					return nil, nil, nil, err
-				}
-			}
-			data[names[i]] = v
-		}
-		out = append(out, processedRow{data: data, src: uniqueSortedInts(b.src), joined: b.joined})
 	}
 	newCols := make([]engine.Column, 0, len(groupFields)+len(names))
 	for _, f := range groupFields {
@@ -754,7 +349,7 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 	if denominator != "" {
 		metric["denominator"] = denominator
 	}
-	return out, newCols, body{"groupBy": groupFields, "pivot": pivotField, "columns": names, "metrics": []body{metric}, "groups": len(out)}, nil
+	return nil, newCols, body{"groupBy": groupFields, "pivot": pivotField, "columns": names, "metrics": []body{metric}, "groups": 0}, nil
 }
 
 // resolveRatioOfSums resolves a ratio_of_sums metric: field is the
@@ -778,27 +373,4 @@ func resolveRatioOfSums(columns []engine.Column, sample []body, m mcpDatasetMetr
 		scale = s
 	}
 	return num, den, scale, nil
-}
-
-// ratioOfSums is sum(num) / sum(den) * scale over rows (empty when the
-// denominator sums to 0 or neither field has a value): the overall rate of
-// a group, as opposed to the average of its rows' rates.
-func ratioOfSums(rows []indexedRow, num, den string, scale *big.Rat) any {
-	n, d := new(big.Rat), new(big.Rat)
-	seenN, seenD := false, false
-	for _, r := range rows {
-		if v, ok := parseMCPRat(r.data[num]); ok {
-			n.Add(n, v)
-			seenN = true
-		}
-		if v, ok := parseMCPRat(r.data[den]); ok {
-			d.Add(d, v)
-			seenD = true
-		}
-	}
-	if !seenN || !seenD || d.Sign() == 0 {
-		return nil
-	}
-	r := new(big.Rat).Quo(n, d)
-	return formatRatValue(r.Mul(r, scale))
 }

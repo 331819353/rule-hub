@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"rulehub/internal/apiconnection"
+	"rulehub/internal/datafusion"
 	"rulehub/internal/dbconnection"
 	"rulehub/internal/engine"
 	"rulehub/internal/haieriam"
@@ -277,7 +278,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rq.fail(issue(503, "SOURCE_UNAVAILABLE", "平台库不可用", ""))
 			return
 		}
-		respond(w, 200, body{"status": "ready"})
+		if err := datafusion.Probe(r.Context()); err != nil {
+			rq.fail(issue(503, "DATAFUSION_UNAVAILABLE", "算子计算服务不可用", ""))
+			return
+		}
+		respond(w, 200, body{"status": "ready", "datafusion": "ready"})
 		return
 	}
 	if r.URL.Path == authTokenPath {

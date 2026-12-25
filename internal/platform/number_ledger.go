@@ -35,6 +35,10 @@ const (
 const (
 	numberGateMaxRejects   = 2
 	numberLedgerMaxEntries = 200000
+	// 一次查询能整体读完的结果（ledgerWholeRows 行以内）逐格登记；更长的明细只登记开头 ledgerDetailRows 行，
+	// 其余行经查询读取时由 recordQuery 登记。明细的流水号会让大量编造的整数也「有出处」，还会占满台账。
+	ledgerWholeRows        = mcpQueryMaxLimit
+	ledgerDetailRows       = processedSummaryRowLimit
 	numberCheckMaxFindings = 300
 	numberContextRunes     = 14
 	computeMaxItems        = 100
@@ -70,6 +74,8 @@ type ledgerEntry struct {
 type numberLedger struct {
 	entries []ledgerEntry
 	sealed  bool
+	// dropped 是因台账已满而没有登记的数字个数。不为 0 时正确的数字也可能找不到出处，须写入日志。
+	dropped int
 	// datasets 是单元实际纳入的数据集数量，只用于核对「12 个数据集」这种写法，不作为其他数字的出处。
 	datasets int
 	// prove 在台账中找不到数字时，按句中点名的对象与运算用语验算，返回依据说明；见 derived_figures.go。
@@ -78,7 +84,11 @@ type numberLedger struct {
 
 // add records one exact value.
 func (l *numberLedger) add(v *big.Rat, kind, label string) {
-	if v == nil || len(l.entries) >= numberLedgerMaxEntries {
+	if v == nil {
+		return
+	}
+	if len(l.entries) >= numberLedgerMaxEntries {
+		l.dropped++
 		return
 	}
 	f, _ := new(big.Rat).Abs(v).Float64()
@@ -135,6 +145,14 @@ func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, frac
 			}
 		}
 	}
+}
+
+// ledgerRows 返回一份加工结果中逐格登记的行：汇总结果为全部行，明细只取展示过的开头部分。
+func ledgerRows(rows []body) []body {
+	if len(rows) <= ledgerWholeRows {
+		return rows
+	}
+	return rows[:ledgerDetailRows]
 }
 
 // ratioColumnPattern 匹配比率类列名；percentMarkPattern 匹配已写明百分数的列名或单位。

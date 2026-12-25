@@ -13,25 +13,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"strconv"
 	"syscall"
 	"time"
 )
 
-// Mode 决定由谁计算。空值等同于 Legacy。
-type Mode string
-
-const (
-	// Legacy 只用现有引擎。
-	Legacy Mode = "off"
-	// Dual 两边都算，逐值比对，始终交付现有引擎的结果。
-	Dual Mode = "dual"
-	// On 由 DataFusion 计算，不支持或引擎故障时改用现有引擎。
-	On Mode = "on"
-)
-
 // Options 是一次执行可用的 DataFusion 服务。Observe 收到的内容不含任何字段值。
 type Options struct {
-	Mode    Mode
 	Socket  string
 	Memory  int           // 单次执行的内存池字节数
 	Temp    int           // 单次执行的临时空间字节数，含输入
@@ -39,39 +28,51 @@ type Options struct {
 	Observe func(Report)
 }
 
-// Ready 补上默认配额，并判断是否启用。没有服务地址时视为关闭。
-func (o Options) Ready() (Options, bool) {
-	if o.Memory <= 0 {
-		o.Memory = 256 << 20
+// Setting 读取部署限额，拒绝非正数和超过容器安全边界的配置。
+func Setting(name string, fallback, ceiling int) int {
+	n, err := strconv.Atoi(os.Getenv("RULEHUB_DATAFUSION_" + name))
+	if err != nil || n < 1 || n > ceiling {
+		return fallback
 	}
-	if o.Temp <= 0 {
-		o.Temp = 512 << 20
-	}
-	if o.Timeout <= 0 {
-		o.Timeout = 5 * time.Minute
-	}
-	return o, o.Socket != "" && (o.Mode == Dual || o.Mode == On)
+	return n
 }
 
-// Report 记录一次执行实际由谁计算、为什么回退、比对是否一致。
+// Defaults 为所有入口提供同一套设置。未显式注入的预览、重算也必须连接执行服务。
+func (o Options) Defaults() Options {
+	if o.Socket == "" {
+		o.Socket = os.Getenv("RULEHUB_DATAFUSION_SOCKET")
+	}
+	if o.Socket == "" {
+		o.Socket = "/run/rulehub-datafusion/engine.sock"
+	}
+	if o.Memory <= 0 {
+		o.Memory = Setting("MEMORY_MIB", 256, 4096) << 20
+	}
+	if o.Temp <= 0 {
+		o.Temp = Setting("TEMP_MIB", 512, 102400) << 20
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = time.Duration(Setting("TIMEOUT_SECONDS", 300, 1800)) * time.Second
+	}
+	return o
+}
+
+// Report 只保留计量与脱敏故障，不能写入 SQL、字段或实际取值。
 type Report struct {
-	Mode     Mode   `json:"mode"`
-	Engine   string `json:"engine"`             // 交付结果的引擎：datafusion 或 legacy
-	Compared bool   `json:"compared,omitempty"` // dual 模式下两边都得到了结论
-	Reason   string `json:"reason,omitempty"`   // 没有使用 DataFusion 的原因
-	Mismatch string `json:"mismatch,omitempty"` // 首个差异的位置，不含取值
-	Rows     int    `json:"rows"`
-	Steps    int    `json:"steps"`
-	Stages   int    `json:"stages"` // 正式查询之前的检查、计数与临时表
-	// LegacyMillis 与 DataFusionMillis 为各自的墙钟时间，后者含编码、传输与解码。
-	LegacyMillis     int64 `json:"legacyMillis,omitempty"`
-	DataFusionMillis int64 `json:"dataFusionMillis,omitempty"`
-	PeakRSS          int   `json:"peakRssBytes,omitempty"`
-	InputBytes       int   `json:"inputBytes,omitempty"`
+	Engine           string `json:"engine"`
+	Reason           string `json:"reason,omitempty"`
+	Rows             int    `json:"rows"`
+	Steps            int    `json:"steps"`
+	Stages           int    `json:"stages"`
+	QueueMillis      int64  `json:"queueMillis"`
+	DataFusionMillis int64  `json:"dataFusionMillis,omitempty"`
+	PeakRSS          int    `json:"peakRssBytes,omitempty"`
+	InputBytes       int    `json:"inputBytes,omitempty"`
 }
 
 // Plan 是发往服务的执行计划。Extra 在正式查询之前执行，各自返回一份结果，须使用版本 3。
 type Plan struct {
+	Work    int      `json:"work,omitempty"`
 	Version int      `json:"version"`
 	Tables  []string `json:"tables"`
 	Stages  []Stage  `json:"stages"`
@@ -81,6 +82,7 @@ type Plan struct {
 
 // Reply 是各段的结论。Step 不为零表示某段提前停止；Rows 与已完成的段一一对应。
 type Reply struct {
+	Work int
 	Step int
 	Rows []json.RawMessage
 }
@@ -88,13 +90,59 @@ type Reply struct {
 // ErrStop 由结果读取函数返回，表示已得到业务结论，不必读完其余内容。
 var ErrStop = errors.New("stop")
 
+// Probe 使用专用握手在隔离子进程中运行固定聚合，能识别假活的监听套接字。
+func Probe(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", Options{}.Defaults().Socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	deadline, _ := ctx.Deadline()
+	if err = conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if _, err = conn.Write([]byte{'H'}); err != nil {
+		return err
+	}
+	var answer [5]byte
+	if _, err = io.ReadFull(conn, answer[:]); err != nil {
+		return err
+	}
+	if answer != [5]byte{'H'} {
+		return ErrResult
+	}
+	return nil
+}
+
+// failure 将服务端的分类翻译为固定消息，原始异常和输入不会越过服务边界。
+func failure(body []byte) error {
+	var x struct{ Kind string }
+	if json.Unmarshal(body, &x) != nil {
+		return ErrResult
+	}
+	return fmt.Errorf("DataFusion %s", failureText(x.Kind))
+}
+
 // Execute 发送计划与输入，再依次取回结果。
 //
 // open 在各段结论到达后调用，返回读取函数；返回 nil 函数表示不再读取结果，返回的错误原样交给调用方。
 // 读取函数按次序收到每份附加结果与正式结果，下标从 0 开始。全部结果与完成标记到齐才算成功。
-func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer) error, report *Report, open func(Reply) (func(int, io.Reader) error, error)) error {
+func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer) error, report *Report, open func(Reply) (func(int, io.Reader) error, error)) (result error) {
+	o = o.Defaults()
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
+	defer func() {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				result = context.Canceled
+			} else {
+				result = fmt.Errorf("DataFusion 执行超时: %w", context.DeadlineExceeded)
+			}
+		}
+	}()
 	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", o.Socket)
 	if errors.Is(err, syscall.EAGAIN) {
 		// 等待处理的连接已满，与服务返回繁忙时相同。
@@ -108,15 +156,35 @@ func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer)
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	send := &frames{w: bufio.NewWriterSize(conn, 256<<10)}
 	recv := &frames{r: bufio.NewReaderSize(conn, 256<<10)}
+	// 先排队，收到名额再编码 Arrow。此时尚未提交查询，不会因繁忙重复执行。
+	queued := time.Now()
+	if _, err = conn.Write([]byte{'Q'}); err != nil {
+		return errors.New("DataFusion 连接中断")
+	}
+	admission, reply, err := recv.next()
+	report.QueueMillis += time.Since(queued).Milliseconds()
+	if err != nil {
+		return errors.New("DataFusion 连接中断")
+	}
+	if admission == 'X' {
+		return failure(reply)
+	}
+	if admission != 'A' || len(reply) != 0 {
+		return ErrResult
+	}
+	deadline, _ := ctx.Deadline()
 	sent := func() error {
 		head, err := json.Marshal(struct {
 			Plan
 			Memory  int     `json:"memory"`
 			Temp    int     `json:"temp"`
 			Seconds float64 `json:"seconds"`
-		}{plan, o.Memory, o.Temp, o.Timeout.Seconds()})
+		}{plan, o.Memory, o.Temp, time.Until(deadline).Seconds()})
 		if err != nil {
 			return err
+		}
+		if len(head) > frameLimit {
+			return No("计划超过帧上限")
 		}
 		if err = send.frame('P', head); err != nil {
 			return err
@@ -130,17 +198,20 @@ func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer)
 				return err
 			}
 		}
-		report.InputBytes = send.bytes
+		report.InputBytes += send.bytes
 		return send.w.Flush()
 	}()
-	var no Unsupported
-	if errors.As(sent, &no) {
-		return sent
+	// 只有套接字发送失败时才可能有对端的 X 帧。编码失败时服务仍在等 E，继续读会一直等到超时。
+	if sent != nil {
+		var netErr *net.OpError
+		if !errors.As(sent, &netErr) {
+			return sent
+		}
 	}
 	// 发送中断时，服务可能已写回原因（如临时空间不足），仍先读取回应。
 	kind, body, err := recv.next()
 	opened := false
-	if err == nil && kind == 'C' {
+	if err == nil && sent == nil && kind == 'C' {
 		var reply Reply
 		if err = json.Unmarshal(body, &reply); err != nil {
 			return err
@@ -162,6 +233,9 @@ func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer)
 				}
 			}
 			if err == nil && k < len(plan.Extra) && kind != 'N' {
+				if kind != 'X' {
+					return ErrResult
+				}
 				break
 			}
 		}
@@ -170,18 +244,16 @@ func Execute(ctx context.Context, o Options, plan Plan, inputs []func(io.Writer)
 		kind, body, err = 'X', recv.body, nil
 	}
 	switch {
-	case ctx.Err() != nil:
-		return errors.New("DataFusion 执行超时或已取消")
 	case kind == 'X':
-		var x struct{ Kind, Message string }
-		_ = json.Unmarshal(body, &x)
-		return fmt.Errorf("DataFusion %s", failureText(x.Kind))
+		return failure(body)
 	case err != nil || sent != nil || kind != 'S' || !opened:
 		return errors.New("DataFusion 连接中断")
 	}
 	var stats struct{ RSS int }
-	_ = json.Unmarshal(body, &stats)
-	report.PeakRSS = stats.RSS
+	if json.Unmarshal(body, &stats) != nil || stats.RSS <= 0 {
+		return ErrResult
+	}
+	report.PeakRSS = max(report.PeakRSS, stats.RSS)
 	return nil
 }
 

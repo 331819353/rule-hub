@@ -9,10 +9,10 @@ import (
 	"time"
 )
 
-// TestDataFusionMeasure 实测一种链在一个引擎下的耗时与内存，仅在给出行数时运行。
+// TestDataFusionMeasure 实测一种链的耗时与内存，仅在给出行数时运行。
 // 每次只测一种组合，使进程峰值内存只反映该次执行：
 //
-//	RULEHUB_MEASURE_ROWS=1000000 RULEHUB_MEASURE_CASE=aggregate RULEHUB_MEASURE_MODE=on go test ./internal/engine -run DataFusionMeasure -v
+//	RULEHUB_MEASURE_ROWS=1000000 RULEHUB_MEASURE_CASE=aggregate go test ./internal/engine -run DataFusionMeasure -v
 func TestDataFusionMeasure(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("RULEHUB_MEASURE_ROWS"))
 	if n <= 0 {
@@ -34,7 +34,7 @@ func TestDataFusionMeasure(t *testing.T) {
 	}
 	var report DataFusionReport
 	ctx := WithStreamLimits(t.Context(), StreamLimits{Rows: 10000000, SortBytes: 8 << 20, TempBytes: 5 << 30, Bytes: 10 << 30, Work: 2000000000, Pages: 100000})
-	ctx = WithDataFusion(ctx, DataFusionOptions{Mode: EngineMode(os.Getenv("RULEHUB_MEASURE_MODE")), Socket: os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), Observe: func(r DataFusionReport) { report = r }})
+	ctx = WithDataFusion(ctx, DataFusionOptions{Socket: os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), Observe: func(r DataFusionReport) { report = r }})
 	stream, err := NewRelationStream(ctx, nil, q)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestDataFusionMeasure(t *testing.T) {
 	if err = stream.Walk(q, func(b RelTable) error { rows += len(b.Rows); return nil }); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("MEASURE case=%s mode=%s input=%d output=%d ms=%d go_peak_before_mb=%d go_peak_mb=%d engine_peak_mb=%d input_mb=%d engine=%s reason=%s", os.Getenv("RULEHUB_MEASURE_CASE"), os.Getenv("RULEHUB_MEASURE_MODE"),
+	t.Logf("MEASURE case=%s input=%d output=%d ms=%d go_peak_before_mb=%d go_peak_mb=%d engine_peak_mb=%d input_mb=%d engine=%s reason=%s", os.Getenv("RULEHUB_MEASURE_CASE"),
 		n, rows, time.Since(start).Milliseconds(), before>>10, dfPeak(t)>>10, report.PeakRSS>>20, report.InputBytes>>20, report.Engine, report.Reason)
 }
 

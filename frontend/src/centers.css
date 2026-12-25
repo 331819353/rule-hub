@@ -310,3 +310,43 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .sql-parameters td:nth-child(3), .sql-parameters td:nth-child(4) { min-width: 96px; }
 .sql-parameters td:nth-child(5) { min-width: 150px; }
 .dataset-methods { grid-template-columns: repeat(auto-fit,minmax(min(100%,216px),1fr)); }
+/* 数据集加工步骤：左侧数据集清单，右侧每种用途一张卡片；同一行的卡片等高，窄容器改为上下排列。 */
+.dataset-flow-layout { display: grid; grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr); gap: var(--space-4); align-items: start; }
+.dataset-flow-datasets { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.dataset-flow-datasets button {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); inline-size: 100%; min-block-size: 40px; padding: 6px 12px;
+  border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer;
+}
+.dataset-flow-datasets button > span { min-width: 0; overflow-wrap: anywhere; }
+.dataset-flow-datasets button > small { flex: none; }
+.dataset-flow-datasets button:hover { background: var(--surface); border-color: var(--line); }
+.dataset-flow-datasets button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); font-weight: 600; }
+.dataset-flow-datasets button[data-waiting] { color: var(--muted); }
+.dataset-flow-detail { display: grid; gap: var(--space-4); min-width: 0; }
+.dataset-flow-uses { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: var(--space-4); align-items: stretch; }
+.dataset-flow-use, .dataset-flow-rest { min-width: 0; padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-group); background: var(--surface); overflow-wrap: anywhere; }
+.dataset-flow-use { display: grid; align-content: start; gap: var(--space-3); }
+.dataset-flow-use > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--space-2); }
+.dataset-flow-use > header h4 { font-size: 15px; font-weight: 700; }
+.dataset-flow-use > header .badge + .badge { margin-inline-start: 0; }
+.dataset-flow-roles { display: grid; gap: 4px; padding: var(--space-2) var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
+.dataset-flow-use > ol { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; counter-reset: flow; }
+.dataset-flow-step { position: relative; display: grid; gap: 2px; padding-inline-start: 34px; counter-increment: flow; }
+.dataset-flow-step::before {
+  content: counter(flow); position: absolute; inset: 0 auto auto 0; inline-size: 24px; block-size: 24px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-ink); font-size: 13px; font-weight: 700;
+}
+/* 序号之间的连线表示先后，最后一步没有连线。 */
+.dataset-flow-step:not(:last-child)::after { content: ""; position: absolute; inset: 28px auto calc(-1 * var(--space-3) + 4px) 11.5px; inline-size: 1px; background: var(--line); }
+.dataset-flow-step-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-block-size: 24px; }
+.dataset-flow-step p { line-height: 1.6; white-space: pre-wrap; }
+.dataset-flow-window { display: grid; gap: 2px; margin: 4px 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-control); background: var(--surface-subtle); }
+.dataset-flow-window > div { display: flex; gap: var(--space-2); }
+.dataset-flow-window dt { flex: none; inline-size: 4.5em; color: var(--muted); }
+.dataset-flow-window dd { margin: 0; min-width: 0; }
+.dataset-flow-rest { display: grid; gap: var(--space-2); }
+.dataset-flow-rest > ul { display: grid; gap: 4px; margin: 0; padding-inline-start: 18px; }
+@container (max-width: 44rem) {
+  .dataset-flow-layout { grid-template-columns: minmax(0, 1fr); }
+  .dataset-flow-datasets { grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); }
+}

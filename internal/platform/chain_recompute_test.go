@@ -184,3 +184,27 @@ func TestSplitAggregateAlias(t *testing.T) {
 		t.Fatalf("拆步后口径丢失 %+v", r)
 	}
 }
+
+// TestRateFormsAgree 同一比率一边写成百分数、一边写成小数时视为一致；数值确实不同，或不是比率的指标差百倍，仍须指出。
+func TestRateFormsAgree(t *testing.T) {
+	chain := func(name, expr string) string {
+		return `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"},{"op":"sum","field":"预算","alias":"预算"}]},
+			{"op":"derive","ruleRef":"L1","field":"` + name + `","expr":"` + expr + `"}`
+	}
+	percent, decimal := chain("完成率", "round({收入} / {预算} * 100, 2)"), chain("完成率", "{收入} / {预算}")
+	for _, tc := range []struct {
+		name, main, independent string
+		differ                  int
+	}{
+		{"百分数对小数", percent, decimal, 0},
+		{"小数对百分数", decimal, percent, 0},
+		{"pct 函数对小数", chain("完成率", "pct({收入}, {预算})"), decimal, 0},
+		{"相差一个百分点", chain("完成率", "{收入} / {预算} * 100 + 1"), decimal, 1},
+		{"小数一侧相差一个百分点", chain("完成率", "{收入} / {预算} + 0.01"), percent, 1},
+		{"单价差百倍", chain("单价", "{收入} / {预算} * 100"), chain("单价", "{收入} / {预算}"), 1},
+	} {
+		if r := compareChains(chainHandler(t, tc.main), chainHandler(t, tc.independent)); len(r.Differences) != tc.differ || r.Compared != 3-tc.differ {
+			t.Errorf("%s: %+v", tc.name, r)
+		}
+	}
+}

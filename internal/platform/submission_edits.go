@@ -349,7 +349,16 @@ func submitWithEdits(raw json.RawMessage, rowCitations bool, store *submissionSt
 		return mcpToolError(body{"accepted": false, "errors": []string{problem}, "feedback": problem})
 	}
 	merged = normalizeSubmission(merged, rowCitations)
-	result := submit(merged)
+	// 草稿保留拆分之前的内容，使后续修改的板块序号与原文片段都和智能体提交的一致。
+	expanded, problems := expandInlineTables(merged)
+	var result mcpToolResult
+	if len(problems) > 0 && !flags.Final {
+		feedback := inlineTableFeedback(problems)
+		result = mcpToolError(body{"accepted": false, "errors": problems, "feedback": feedback})
+	} else {
+		// 最后一次提交不因表格格式丢失整份结论：无法转换的表格按文字交付，各格以空格分开。
+		result = submit(expanded)
+	}
 	if !result.IsError {
 		return result
 	}

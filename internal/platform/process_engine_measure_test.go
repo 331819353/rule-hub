@@ -47,9 +47,9 @@ func processMeasureInput(n int) (conclusionDatasetInput, mcpProcessResolver) {
 	return in, func(string) (conclusionDatasetInput, bool) { return right, true }
 }
 
-// TestProcessEngineMeasure 实测一种加工链在一种模式下的耗时与内存，仅在给出行数时运行。每次只测一种组合，使峰值内存只反映该次执行：
+// TestProcessEngineMeasure 实测一种加工链的耗时与内存，仅在给出行数时运行。每次只测一种组合，使峰值内存只反映该次执行：
 //
-//	RULEHUB_MEASURE_ROWS=50000 RULEHUB_MEASURE_CASE=aggregate RULEHUB_MEASURE_MODE=on go test ./internal/platform -run ProcessEngineMeasure -v
+//	RULEHUB_MEASURE_ROWS=50000 RULEHUB_MEASURE_CASE=aggregate go test ./internal/platform -run ProcessEngineMeasure -v
 func TestProcessEngineMeasure(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("RULEHUB_MEASURE_ROWS"))
 	steps := processMeasureCases[os.Getenv("RULEHUB_MEASURE_CASE")]
@@ -64,7 +64,7 @@ func TestProcessEngineMeasure(t *testing.T) {
 	for range 3 {
 		start := time.Now()
 		var err error
-		if out, err, reports = processOnce(t, os.Getenv("RULEHUB_MEASURE_MODE"), os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), input, args, resolve); err != nil {
+		if out, err, reports = processOnce(t, os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), input, args, resolve); err != nil {
 			t.Fatal(err)
 		}
 		best = min(best, time.Since(start))
@@ -77,7 +77,7 @@ func TestProcessEngineMeasure(t *testing.T) {
 	if len(reports) > 0 {
 		r = reports[0]
 	}
-	t.Logf("MEASURE case=%s mode=%s rows=%d output=%d pairs=%d ms=%d go_before_mb=%d go_peak_mb=%d engine_mb=%d input_kb=%d engine=%s reason=%s", os.Getenv("RULEHUB_MEASURE_CASE"), os.Getenv("RULEHUB_MEASURE_MODE"),
+	t.Logf("MEASURE case=%s rows=%d output=%d pairs=%d ms=%d go_before_mb=%d go_peak_mb=%d engine_mb=%d input_kb=%d engine=%s reason=%s", os.Getenv("RULEHUB_MEASURE_CASE"),
 		n, len(out.Rows), pairs, best.Milliseconds(), before>>10, residentPeak(t)>>10, r.PeakRSS>>20, r.InputBytes>>10, r.Engine, r.Reason)
 }
 
@@ -96,7 +96,7 @@ func residentPeak(t *testing.T) int {
 	return 0
 }
 
-// TestProcessEngineConcurrency 实测多个分析单元同时加工时因繁忙而回退的比例，仅在给出行数时运行。结果无论由谁计算都须一致。
+// TestProcessEngineConcurrency 实测多个分析单元同时加工时的排队与故障，核对全部结果和血缘。
 func TestProcessEngineConcurrency(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("RULEHUB_MEASURE_CONCURRENT_ROWS"))
 	if n <= 0 {
@@ -104,11 +104,10 @@ func TestProcessEngineConcurrency(t *testing.T) {
 	}
 	input, resolve := processMeasureInput(n)
 	args := mcpProcessDatasetArgs{Steps: processSteps(t, processMeasureCases["top"])}
-	want, err, _ := processOnce(t, "off", "", input, args, resolve)
+	want, err, _ := processOnce(t, processSocket(t), input, args, resolve)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("RULEHUB_DATAFUSION_PROCESS", "on")
 	t.Setenv("RULEHUB_DATAFUSION_SOCKET", processSocket(t))
 	saved := observeProcessEngine
 	defer func() { observeProcessEngine = saved }()
@@ -140,11 +139,14 @@ func TestProcessEngineConcurrency(t *testing.T) {
 			})
 		}
 		group.Wait()
+		if total != workers*30 || busy != 0 || other != 0 {
+			t.Fatalf("workers=%d total=%d busy=%d other=%d", workers, total, busy, other)
+		}
 		t.Logf("CONCURRENT workers=%d rows=%d runs=%d busy=%d other=%d ms_per_run=%d", workers, n, total, busy, other, time.Since(start).Milliseconds()*int64(workers)/int64(total))
 	}
 }
 
-// TestQueryEngineMeasure 实测数据集查询在两种模式下的耗时，仅在给出行数时运行。
+// TestQueryEngineMeasure 实测数据集查询在执行时的耗时，仅在给出行数时运行。
 func TestQueryEngineMeasure(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("RULEHUB_MEASURE_ROWS"))
 	if n <= 0 || os.Getenv("RULEHUB_MEASURE_CASE") != "" {
@@ -155,16 +157,16 @@ func TestQueryEngineMeasure(t *testing.T) {
 		{"detail", `"filters":[{"field":"金额","op":"gt","value":100}],"orderBy":[{"field":"金额","direction":"desc"}],"limit":50`},
 		{"group", `"groupBy":["城市"],"metrics":[{"op":"sum","field":"金额","alias":"s"}],"orderBy":[{"field":"s","direction":"desc"}],"limit":50`},
 	} {
-		for _, mode := range []string{"off", "on"} {
+		{
 			best := time.Hour
 			for range 5 {
 				start := time.Now()
-				if _, err, reports := queryOnce(t, mode, os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), ds, queryArgs(t, c.text)); err != nil || len(reports) > 0 && reports[0].Reason != "" {
+				if _, err, reports := queryOnce(t, os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET"), ds, queryArgs(t, c.text)); err != nil || len(reports) > 0 && reports[0].Reason != "" {
 					t.Fatal(err, reports)
 				}
 				best = min(best, time.Since(start))
 			}
-			t.Logf("QUERY case=%s mode=%s rows=%d ms=%.1f", c.name, mode, n, float64(best.Microseconds())/1000)
+			t.Logf("QUERY case=%s rows=%d ms=%.1f", c.name, n, float64(best.Microseconds())/1000)
 		}
 	}
 }

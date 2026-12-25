@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"math/big"
 	"testing"
 )
 
@@ -48,11 +47,12 @@ func TestOperatorExpressionLimits(t *testing.T) {
 			t.Fatal("accepted", bad)
 		}
 	}
-	f, e := parseExpression("value / (value - 5)")
+	in := MeasureInput{Dataset: "a", Field: "x", Op: "sum"}
+	run, e := NewOperatorRun([]Measure{{Left: in, Formula: "value", Steps: []OperatorStep{{Op: "compute", Expression: "value / (value - 5)"}}}})
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = f(big.NewRat(5, 1)); e == nil {
+	if _, e = run.Finish(t.Context(), map[string][]Rollup{in.InputKey(): {{Count: 1, Value: "5"}}}); e == nil {
 		t.Fatal("zero divisor accepted")
 	}
 }

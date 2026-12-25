@@ -8,36 +8,33 @@ import (
 	"strings"
 	"testing"
 
+	"rulehub/internal/datafusion"
 	"rulehub/internal/engine"
 )
 
-// TestDataFusionSettings 默认、关闭与无法识别的取值都沿用现有引擎，越界配额回到默认值。
+// TestDataFusionSettings 重建时无须传入开关，越界配额回到默认值。
 func TestDataFusionSettings(t *testing.T) {
 	t.Setenv("RULEHUB_DATAFUSION_SOCKET", "/run/x.sock")
-	for value, want := range map[string]engine.EngineMode{"": "", "off": "", "yes": "", "ON": "", "dual": engine.EngineDual, "on": engine.EngineDataFusion} {
-		t.Setenv("RULEHUB_DATAFUSION", value)
-		if o := dataFusionSettings(t.Context()); o.Mode != want {
-			t.Fatalf("%q => %q", value, o.Mode)
-		}
-	}
-	t.Setenv("RULEHUB_DATAFUSION", "dual")
 	t.Setenv("RULEHUB_DATAFUSION_MEMORY_MIB", "-1")
 	t.Setenv("RULEHUB_DATAFUSION_TEMP_MIB", "64")
-	if o := dataFusionSettings(t.Context()); o.Memory != 256<<20 || o.Temp != 64<<20 {
-		t.Fatal(o.Memory, o.Temp)
+	if o := dataFusionSettings(t.Context()); o.Socket != "/run/x.sock" || o.Memory != 256<<20 || o.Temp != 64<<20 {
+		t.Fatal(o)
 	}
 }
 
-// TestDataFusionLibraryCoverage 目录中的每个明细算子都须登记为已迁移，或写明仍用现有引擎的原因。
+// TestDataFusionLibraryCoverage 核对所有登记方法均已提供编排契约。
 func TestDataFusionLibraryCoverage(t *testing.T) {
 	for _, o := range operatorLibrary {
-		if native, reason := engine.DataFusionCoverage(o.Method); o.Stage == "relation" && !native && reason == "" {
-			t.Errorf("明细算子 %s 未登记 DataFusion 迁移状态", o.Method)
+		if o.Engine != datafusion.Engine() {
+			t.Error(o.Method, o.Engine)
+		}
+		if o.Stage == "relation" && !datafusion.HasRelation(o.Method) {
+			t.Error(o.Method)
 		}
 	}
 }
 
-// TestDataFusionChain 从用户可编辑的算子链文本出发，经原有编译与部署设置执行，核对两套引擎的结果。
+// TestDataFusionChain 从用户可编辑的算子链文本出发，经原有编译与部署设置执行，核对实际执行后端与日志。
 // 需要执行服务，未提供地址时跳过。
 func TestDataFusionChain(t *testing.T) {
 	socket := os.Getenv("RULEHUB_TEST_DATAFUSION_SOCKET")
@@ -79,37 +76,30 @@ func TestDataFusionChain(t *testing.T) {
 		}
 		inputs[src.ScanKey()] = result
 	}
-	results := map[string]string{}
-	for _, mode := range []string{"off", "dual", "on"} {
-		t.Setenv("RULEHUB_DATAFUSION", mode)
-		var logs bytes.Buffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		stream, err := engine.NewRelationStream(streamContext(t.Context()), nil, m.Left.Relation)
-		if err != nil {
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	stream, err := engine.NewRelationStream(streamContext(t.Context()), nil, m.Left.Relation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, result := range inputs {
+		if err = stream.Push(key, result); err != nil {
 			t.Fatal(err)
 		}
-		for key, result := range inputs {
-			if err = stream.Push(key, result); err != nil {
-				t.Fatal(err)
-			}
-		}
-		text := ""
-		err = stream.Walk(m.Left.Relation, func(b engine.RelTable) error {
-			text += fmt.Sprintln(b.Columns, b.Rows)
-			return nil
-		})
-		stream.Close()
-		slog.SetDefault(previous)
-		if err != nil {
-			t.Fatal(mode, err)
-		}
-		results[mode] = text
-		if want := map[string]string{"off": "", "dual": "compared=true", "on": "engine=datafusion"}[mode]; !strings.Contains(logs.String(), want) || strings.Contains(logs.String(), "level=ERROR") || mode == "off" && logs.Len() > 0 {
-			t.Fatal(mode, logs.String())
-		}
 	}
-	if results["off"] == "" || results["off"] != results["on"] || results["off"] != results["dual"] {
-		t.Fatal(results)
+	text := ""
+	err = stream.Walk(m.Left.Relation, func(b engine.RelTable) error {
+		text += fmt.Sprintln(b.Columns, b.Rows)
+		return nil
+	})
+	stream.Close()
+	slog.SetDefault(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text == "" || !strings.Contains(logs.String(), "engine=datafusion") || strings.Contains(logs.String(), "level=ERROR") {
+		t.Fatal(logs.String())
 	}
 }

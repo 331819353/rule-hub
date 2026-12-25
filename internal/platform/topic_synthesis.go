@@ -384,7 +384,7 @@ func (c topicSynthesisCandidate) finish(evidence map[string]topicConclusionEvide
 	report := &topicConclusionReport{Method: "unit-conclusions", Title: title}
 	texts := map[string]string{"/title": title}
 	for _, block := range c.Sections {
-		if len(report.Sections) >= topicMaxSections {
+		if sectionsFull(report.Sections, block, topicMaxSections) {
 			break
 		}
 		block.Heading = sanitizeAndClipConclusionText(block.Heading, 8000)

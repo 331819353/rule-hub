@@ -354,8 +354,9 @@ func findingDigest(report *topicConclusionReport) string {
 // acceptBatch 核对并保存一批内容。数字没有出处时退回，次数用尽后仍保存并注明，由成稿阶段的完整核对把关。
 func (h *ruleConfigMCPHandler) acceptBatch(report *topicConclusionReport, final bool) mcpToolResult {
 	var problems []string
-	if limit := h.batchSectionLimit(); len(report.Sections) > limit {
-		problems = append(problems, fmt.Sprintf("本批有 %d 个板块，最多 %d 个，请合并后重新提交", len(report.Sections), limit))
+	whole, _ := wholeSections(report.Sections)
+	if limit := h.batchSectionLimit(); len(whole) > limit {
+		problems = append(problems, fmt.Sprintf("本批有 %d 个板块，最多 %d 个，请合并后重新提交", len(whole), limit))
 	}
 	if h.numberMode == numberCheckEnforce {
 		report.NumberCheck = h.checkNumbersAndOwners(report, h.numberMode)
@@ -382,6 +383,10 @@ func (h *ruleConfigMCPHandler) acceptBatch(report *topicConclusionReport, final 
 	}
 	if h.batchFindings == nil {
 		h.batchFindings = map[int]*unitBatchFinding{}
+	}
+	// 各批的板块序号互不相干，合并时不能再据此归组。
+	for i := range report.Sections {
+		report.Sections[i].SplitFrom = 0
 	}
 	h.batchFindings[h.batch] = &unitBatchFinding{Batch: h.batch, Report: report, Verification: verification}
 	return mcpToolOK(body{"accepted": true, "conclusion": report, "notice": "本批内容已保存，最终单元结论由成稿阶段撰写。"})

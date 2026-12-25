@@ -5,7 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"math/big"
+
 	"regexp"
 	"strings"
 )
@@ -84,143 +84,79 @@ func checkChain(steps []OperatorStep, ordered, monthly bool, unit string, nested
 	return ordered, nil
 }
 
-// numericExpression 是十进制公式的只读计算函数。调用只接收当前精确值，无权访问行、环境、文件或网络。
-type numericExpression func(*big.Rat) (*big.Rat, error)
-
-// parseExpression 仅借用表达式语法解析器。限制字符、长度和节点数，不执行源码，不加载用户程序。
-func parseExpression(text string) (numericExpression, error) {
+// parseExpression 将受限的公式语法编译成 DataFusion 标量调用，禁止把用户文本作为 SQL 执行。
+func parseExpression(text string) (string, error) {
 	invalid := errors.New("公式只允许 value、十进制数、括号、四则运算和 abs、min、max")
 	if len(text) > 240 || strings.Contains(text, "/*") || strings.Contains(text, "//") || strings.Trim(text, "valuebsminx0123456789. +-*/(),") != "" {
-		return nil, invalid
+		return "", invalid
 	}
 	expr, err := parser.ParseExpr(text)
 	if err != nil {
-		return nil, invalid
+		return "", invalid
 	}
-	nodes := 0
-	usesValue := false
-	var compile func(ast.Expr) (numericExpression, error)
-	compile = func(e ast.Expr) (numericExpression, error) {
+	nodes, used := 0, false
+	var compile func(ast.Expr) (string, error)
+	compile = func(e ast.Expr) (string, error) {
 		nodes++
 		if nodes > 48 {
-			return nil, errors.New("公式最多 48 个语法节点")
+			return "", errors.New("公式最多 48 个语法节点")
 		}
-		switch q := e.(type) {
+		switch v := e.(type) {
 		case *ast.ParenExpr:
-			return compile(q.X)
+			return compile(v.X)
 		case *ast.Ident:
-			if q.Name == "value" {
-				usesValue = true
-				return func(v *big.Rat) (*big.Rat, error) { return new(big.Rat).Set(v), nil }, nil
+			if v.Name == "value" {
+				used = true
+				return "v", nil
 			}
 		case *ast.BasicLit:
-			n := decimalOperand(q.Value)
-			if n != nil {
-				return func(*big.Rat) (*big.Rat, error) { return new(big.Rat).Set(n), nil }, nil
+			if n := decimalOperand(v.Value); n != nil {
+				return dfText(n.RatString()), nil
 			}
 		case *ast.UnaryExpr:
-			if q.Op != token.SUB && q.Op != token.ADD {
-				return nil, invalid
-			}
-			arg, e := compile(q.X)
-			if e != nil {
-				return nil, e
-			}
-			return func(v *big.Rat) (*big.Rat, error) {
-				n, e := arg(v)
-				if e == nil && q.Op == token.SUB {
-					n.Neg(n)
+			if v.Op == token.ADD || v.Op == token.SUB {
+				a, e := compile(v.X)
+				if v.Op == token.SUB {
+					a = dfScalar("neg", a)
 				}
-				return n, e
-			}, nil
+				return a, e
+			}
 		case *ast.BinaryExpr:
-			switch q.Op {
+			switch v.Op {
 			case token.ADD, token.SUB, token.MUL, token.QUO:
-			default:
-				return nil, invalid
-			}
-			a, e := compile(q.X)
-			if e != nil {
-				return nil, e
-			}
-			b, e := compile(q.Y)
-			if e != nil {
-				return nil, e
-			}
-			return func(v *big.Rat) (*big.Rat, error) {
-				l, e := a(v)
+				a, e := compile(v.X)
 				if e != nil {
-					return nil, e
+					return "", e
 				}
-				r, e := b(v)
-				if e != nil {
-					return nil, e
-				}
-				switch q.Op {
-				case token.ADD:
-					l.Add(l, r)
-				case token.SUB:
-					l.Sub(l, r)
-				case token.MUL:
-					l.Mul(l, r)
-				case token.QUO:
-					if r.Sign() == 0 {
-						return nil, errors.New("自定义公式的分母为零")
-					}
-					l.Quo(l, r)
-				}
-				if l.Num().BitLen() > 768 || l.Denom().BitLen() > 768 {
-					return nil, errors.New("公式精度超过预算")
-				}
-				return l, nil
-			}, nil
+				b, e := compile(v.Y)
+				return dfScalar(v.Op.String(), a, b), e
+			}
 		case *ast.CallExpr:
-			name, ok := q.Fun.(*ast.Ident)
-			if !ok || q.Ellipsis.IsValid() || len(q.Args) < 1 {
-				return nil, invalid
+			fn, ok := v.Fun.(*ast.Ident)
+			if !ok || v.Ellipsis.IsValid() {
+				return "", invalid
 			}
-			a, e := compile(q.Args[0])
-			if e != nil {
-				return nil, e
+			if fn.Name == "abs" && len(v.Args) == 1 {
+				a, e := compile(v.Args[0])
+				return dfScalar("abs", a), e
 			}
-			if name.Name == "abs" && len(q.Args) == 1 {
-				return func(v *big.Rat) (*big.Rat, error) {
-					n, e := a(v)
-					if e != nil {
-						return nil, e
-					}
-					return n.Abs(n), nil
-				}, nil
-			}
-			if (name.Name == "min" || name.Name == "max") && len(q.Args) == 2 {
-				b, e := compile(q.Args[1])
+			if (fn.Name == "min" || fn.Name == "max") && len(v.Args) == 2 {
+				a, e := compile(v.Args[0])
 				if e != nil {
-					return nil, e
+					return "", e
 				}
-				return func(v *big.Rat) (*big.Rat, error) {
-					l, e := a(v)
-					if e != nil {
-						return nil, e
-					}
-					r, e := b(v)
-					if e != nil {
-						return nil, e
-					}
-					if name.Name == "min" && l.Cmp(r) > 0 || name.Name == "max" && l.Cmp(r) < 0 {
-						return r, nil
-					}
-					return l, nil
-				}, nil
+				b, e := compile(v.Args[1])
+				return dfScalar(map[string]string{"min": "least", "max": "greatest"}[fn.Name], a, b), e
 			}
 		}
-		return nil, invalid
+		return "", invalid
 	}
-	fn, e := compile(expr)
-	if e != nil {
-		return nil, e
+	sql, err := compile(expr)
+	if err != nil {
+		return "", err
 	}
-	if !usesValue {
-		return nil, errors.New("公式须引用上一步的 value")
+	if !used {
+		return "", errors.New("公式须引用上一步的 value")
 	}
-	return fn, nil
+	return sql, nil
 }

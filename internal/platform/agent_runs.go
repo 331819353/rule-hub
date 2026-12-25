@@ -20,8 +20,8 @@ import (
 // 任务保存在进程内存中：服务更新时由 Drain 等待完成，进程异常退出则任务丢失，页面按「没有进行中的任务」处理。
 
 const (
-	// agentRunLimit 是单个任务的总时限，各技能另有更短的预算。
-	agentRunLimit = 30 * time.Minute
+	// agentRunLimit 是单个任务的总时限，各技能另有更短的预算。润色按数据集逐个整理步骤，数据集多时需要较长时间。
+	agentRunLimit = 60 * time.Minute
 	// agentRunRetention 是任务结束后等待页面取回结果的时间。
 	agentRunRetention = time.Hour
 	// agentRunsPerUser 限制一个账号同时进行的任务数。

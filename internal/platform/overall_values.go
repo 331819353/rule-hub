@@ -70,7 +70,7 @@ func overallValues(input conclusionDatasetInput, args mcpProcessDatasetArgs, p *
 			if s.Expr == "" {
 				continue
 			}
-			if out, next, _, err := processDerive([]processedRow{row}, columns, s); err == nil {
+			if out, next, _, err := processSingle(args.ctx, []processedRow{row}, columns, s); err == nil {
 				row, columns = out[0], next
 			}
 		default:

@@ -3,17 +3,20 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"rulehub/internal/datafusion"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 )
 
-// step 严格按链的先后顺序执行，不把分页、去重或筛选提前到来源各页。
+// step 仅在编译期绑定参数并推断输出契约。
 func (r *relRun) step(t RelTable, s RelStep, right RelTable) (RelTable, error) {
 	a := s.Args
 	var out RelTable
 	bad := errors.New("明细算子参数不匹配")
+	if !datafusion.HasRelation(s.Op) {
+		return out, fmt.Errorf("未登记的明细算子 %s", s.Op)
+	}
 	if s.Right != nil && !slices.Contains([]string{"join", "joinOn", "crossJoin", "semiJoin", "antiJoin", "unionRows", "unionAllRows", "intersect", "intersectAll", "except", "exceptAll"}, s.Op) {
 		return out, bad
 	}
@@ -30,24 +33,8 @@ func (r *relRun) step(t RelTable, s RelStep, right RelTable) (RelTable, error) {
 	case "select", "derive", "rename", "drop":
 		return r.project(t, s)
 	case "where", "filter", "isNull", "isNotNull", "like", "notLike", "between", "notBetween", "in", "notIn", "qualify", "having":
-		x, err := relCondition(t.Columns, s)
-		if err != nil {
-			return out, err
-		}
-		out.Columns = t.Columns
-		for _, row := range t.Rows {
-			if err = r.check(1); err != nil {
-				return RelTable{}, err
-			}
-			v, e := x.eval(row)
-			if e != nil {
-				return RelTable{}, e
-			}
-			if v == true {
-				out.Rows = append(out.Rows, row)
-			}
-		}
-		return out, nil
+		_, err := relCondition(t.Columns, s)
+		return t, err
 	case "distinctRows", "distinct":
 		keys := relIDs(len(t.Columns))
 		if len(a) > 0 {
@@ -57,24 +44,10 @@ func (r *relRun) step(t RelTable, s RelStep, right RelTable) (RelTable, error) {
 				return out, bad
 			}
 		}
-		seen := map[string]bool{}
-		out.Columns = t.Columns
-		for _, row := range t.Rows {
-			k := relKey(row, keys)
-			if !seen[k] {
-				out.Rows = append(out.Rows, row)
-				seen[k] = true
-			}
-		}
-		return out, nil
+		return t, nil
 	case "orderBy":
-		order, err := relOrdering(t.Columns, strings.Join(a, ","))
-		if err != nil {
-			return out, err
-		}
-		out = RelTable{Columns: t.Columns, Rows: slices.Clone(t.Rows)}
-		sort.SliceStable(out.Rows, func(i, j int) bool { return order.compare(out.Rows[i], out.Rows[j]) < 0 })
-		return out, nil
+		_, err := relOrdering(t.Columns, strings.Join(a, ","))
+		return t, err
 	case "offset", "limitRows", "limit":
 		if len(a) != 1 {
 			return out, bad
@@ -82,12 +55,6 @@ func (r *relRun) step(t RelTable, s RelStep, right RelTable) (RelTable, error) {
 		n, err := strconv.Atoi(a[0])
 		if err != nil || n < 0 || n > MaxOperatorRows {
 			return out, bad
-		}
-		n = min(n, len(t.Rows))
-		if s.Op == "offset" {
-			t.Rows = t.Rows[n:]
-		} else {
-			t.Rows = t.Rows[:n]
 		}
 		return t, nil
 	case "join", "joinOn", "crossJoin", "semiJoin", "antiJoin", "unionRows", "unionAllRows", "intersect", "intersectAll", "except", "exceptAll":
@@ -260,29 +227,6 @@ func (r *relRun) project(t RelTable, s RelStep) (RelTable, error) {
 	if r.projectSpec != nil {
 		*r.projectSpec = exprs
 	}
-	memory := 0
-	for _, row := range t.Rows {
-		if err := r.check(len(exprs)); err != nil {
-			return RelTable{}, err
-		}
-		next := make([]any, len(exprs))
-		for i, x := range exprs {
-			v, e := x.eval(row)
-			if e != nil {
-				return RelTable{}, e
-			}
-			next[i] = v
-			if str, ok := v.(string); ok {
-				memory += len(str)
-				if memory > 64<<20 {
-					return RelTable{}, errors.New("派生文本超过预算")
-				}
-			}
-		}
-		if e := relAppend(&out, next); e != nil {
-			return RelTable{}, e
-		}
-	}
 	return out, nil
 }
 
@@ -321,24 +265,4 @@ func relOrdering(cols relSchema, text string) (relOrder, error) {
 		return nil, errors.New("排序至多 16 列")
 	}
 	return order, nil
-}
-
-// compare 相同排序键保持来源顺序，排名依据不附加隐式打破并列的键。
-func (o relOrder) compare(a, b []any) int {
-	for _, k := range o {
-		v, w := a[k.index], b[k.index]
-		c := relCompare(v, w)
-		if c == 0 {
-			continue
-		}
-		if v == nil || w == nil {
-			if !k.nullsFirst {
-				c = -c
-			}
-		} else if k.desc {
-			c = -c
-		}
-		return c
-	}
-	return 0
 }

@@ -158,6 +158,17 @@ func (r designRule) match(sections []topicConclusionBlock) []int {
 	return out
 }
 
+// positions 与 match 相同，但拆开的各部分都取所属板块的标题序号。
+func (r designRule) positions(sections []topicConclusionBlock) []int {
+	whole, owner := wholeSections(sections)
+	matched := r.match(whole)
+	out := make([]int, len(sections))
+	for i, at := range owner {
+		out[i] = matched[at]
+	}
+	return out
+}
+
 // problems 列出结论章节与设计思路不符之处，没有则为空。
 func (r designRule) problems(design string, sections []topicConclusionBlock) []string {
 	var out []string
@@ -219,16 +230,18 @@ func claimExcerpt(text, excerpt string, taken []bool) bool {
 // 返回非空 feedback 时应退回；否则 report 可交付，其中限定了标题的会删去多余章节并按声明的顺序排列。
 func applyDesignRule(report *topicConclusionReport, design string, rejections int, final bool) (feedback string) {
 	rule := designRuleOf(design)
-	problems := rule.problems(design, report.Sections)
+	// 从文字中拆出的表格仍属于原板块，按合并后的板块核对。
+	whole, _ := wholeSections(report.Sections)
+	problems := rule.problems(design, whole)
 	// 作者声明了标题时以声明为准，否则只描述版式的标题须留空或改为业务标题。
 	if len(rule.Titles) == 0 {
-		for _, section := range report.Sections {
+		for _, section := range whole {
 			if isLayoutHeading(section.Heading) {
 				problems = append(problems, "「"+stripConclusionInlineHTML(section.Heading)+"」只说明版式，不是板块标题：请将 heading 留空，或改为概括业务内容的标题")
 			}
 		}
 		// 声明的标题（如「渠道分析」）只是名称，不说明形式；其余 designBasis 是要求原文，据此核对有没有文字。
-		for i, section := range report.Sections {
+		for i, section := range whole {
 			if problem := narrativeProblem(section, i); problem != "" {
 				problems = append(problems, problem)
 			}
@@ -240,15 +253,15 @@ func applyDesignRule(report *topicConclusionReport, design string, rejections in
 	if len(problems) > 0 {
 		slog.Warn("conclusion delivered with sections differing from the design", "problems", strings.Join(problems, "；"))
 		if len(rule.Titles) > 0 {
-			report.arrangeSections(rule.match(report.Sections))
+			report.arrangeSections(rule.positions(report.Sections))
 		}
 	}
-	matched := rule.match(report.Sections)
+	matched := rule.positions(report.Sections)
 	for i := range report.Sections {
 		section := &report.Sections[i]
 		if len(rule.Titles) > 0 {
 			// 声明的标题必须展示：只在 designBasis 中写明时补到标题上。
-			if section.Heading == "" && matched[i] >= 0 {
+			if section.Heading == "" && matched[i] >= 0 && !continues(report.Sections, i) {
 				section.Heading = rule.Titles[matched[i]]
 			}
 		} else if isLayoutHeading(section.Heading) {

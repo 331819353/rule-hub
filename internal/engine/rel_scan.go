@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
+	"math/big"
+
 	"strings"
 )
 
@@ -77,8 +78,7 @@ func (r *OperatorRun) Close() {
 		r.metric.close()
 		r.metric = nil
 	}
-	r.large = nil
-	r.groups = nil
+	r.sources = nil
 }
 
 // bufferFrame 对引用关系的输入保留可回读的授权流。普通聚合无需此缓存。
@@ -98,72 +98,45 @@ func (r *OperatorRun) bufferFrame(ctx context.Context, dataset string, b Result)
 	return r.stream.Push(dataset, b)
 }
 
-// consumeRelation 在来源全部完成后执行跨页变换，再交给原聚合节点，后续公式、分级、展示及独立核验复用旧路径。
-func (r *OperatorRun) consumeRelation(ctx context.Context, n OperatorNode) error {
-	in := *n.Input
+// relationInput 把明细链的输出作为下一段 DataFusion 指标计划的输入，保留分数精度和行序。
+func (r *OperatorRun) relationInput(ctx context.Context, n OperatorNode) (*metricInput, error) {
+	in := n.Input
 	for _, src := range in.Sources() {
 		if !r.read[src.ScanKey()] {
-			return errors.New("缺少已完成的关联明细")
+			return nil, errors.New("缺少已完成的关联明细")
 		}
 	}
 	if r.stream == nil {
-		return errors.New("未收到明细投影")
+		return nil, errors.New("未收到明细投影")
 	}
 	r.stream.scope.ctx = ctx
-	q := in.Relation
-	in.Relation = nil
-	local, err := NewOperatorRun([]Measure{{Left: in, Formula: "value"}})
-	if err != nil {
-		return err
-	}
-	if r.metric == nil {
-		r.metric = newSpillScope(ctx)
-	}
-	local.metric = r.metric
-	defer func() { local.metric = nil; local.Close() }()
-	total := 0
-	err = r.stream.Walk(q, func(table RelTable) error {
-		total += len(table.Rows)
-		batch := Result{}
-		for _, c := range table.Columns {
-			batch.Columns = append(batch.Columns, Column{FieldID: c.ID, Field: c.ID, Type: c.Type})
+	src := &metricInput{kinds: map[string]string{}, rows: r.metric.table(nil)}
+	err := r.stream.Walk(in.Relation, func(t RelTable) error {
+		if src.fields == nil {
+			for _, c := range t.Columns {
+				src.fields = append(src.fields, c.ID)
+				src.kinds[c.ID] = c.Type
+			}
 		}
-		for _, v := range table.Rows {
-			row := map[string]any{}
-			for j, c := range table.Columns {
-				if c.ID == in.Field && relNumber(c.Type) && in.Derive == nil && !slices.Contains(in.By, c.ID) && len(in.Where) == 0 {
-					row[c.ID] = v[j]
+		for _, row := range t.Rows {
+			cells := make([]any, len(row))
+			for i, v := range row {
+				if v == nil {
 					continue
 				}
-				row[c.ID], err = table.Value(v, j)
-				if err != nil {
-					return err
+				if t.Columns[i].ID == in.Field && relNumber(t.Columns[i].Type) {
+					cells[i] = v.(*big.Rat).RatString()
+				} else {
+					cells[i] = relText(v)
 				}
 			}
-			batch.Rows = append(batch.Rows, Row{Data: row})
-			if len(batch.Rows) >= 256 {
-				if err = local.consume(ctx, in.Dataset, batch); err != nil {
-					return err
-				}
-				batch.Rows = nil
+			if err := src.rows.add(cells); err != nil {
+				return err
 			}
 		}
-		return local.consume(ctx, in.Dataset, batch)
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	for _, node := range local.graph.Nodes {
-		if node.Op == "aggregate" {
-			r.groups[n.ID] = local.groups[node.ID]
-			if f := local.large[node.ID]; f != nil {
-				r.large[n.ID] = f
-			}
-		}
-	}
-	r.Trace[n.ID].Input = total
-	r.Stats.Nodes = len(r.Trace)
-	return nil
+	return src, err
 }
 
 // evaluateRelations 兼容一次提供完整结果的调用方。按授权图逐源推入批次，多余数据集不参与运算。
@@ -173,12 +146,18 @@ func evaluateRelations(ms []Measure, data map[string]Result, totals map[string][
 		return nil, err
 	}
 	defer r.Close()
+	r.displayBeforeDecision = true
 	ctx := context.Background()
 	for _, node := range r.graph.Nodes {
 		if node.Op != "scan" {
 			continue
 		}
-		if input, ok := data[node.Dataset]; ok {
+		input, ok := data[node.Dataset]
+		if !ok {
+			dataset, _, _ := strings.Cut(node.Dataset, "#")
+			input, ok = data[dataset]
+		}
+		if ok {
 			if err = ScanOperators(ctx, node.Dataset, func(push func(Result) error) error { return push(input) }, r); err != nil {
 				return nil, err
 			}

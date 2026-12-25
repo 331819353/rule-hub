@@ -289,6 +289,19 @@ func (h *ruleConfigMCPHandler) evaluateClaim(c conclusionClaim) (claimVerdict, e
 	return v, err
 }
 
+// gapPhrase 匹配说明相差数额的用语；ratioMeasure 匹配比率类指标。
+var (
+	gapPhrase    = regexp.MustCompile(`缺口|差额|差距`)
+	ratioMeasure = regexp.MustCompile(`率|占比|比重|比例`)
+)
+
+// gapWithoutAmount 判断声明是否用现成的比率代替差额核对名次。「华北缺口最大」指少了多少金额，
+// 达成率最低的却可能是规模更小的西南，直接比较达成率会把正确的结论改错。由 steps 算出的差值不受影响。
+func gapWithoutAmount(c conclusionClaim) bool {
+	derived := slices.ContainsFunc(c.Steps, func(s mcpProcessStep) bool { return s.Op == "derive" && s.Field == c.Measure })
+	return !derived && gapPhrase.MatchString(c.Quote) && !ratioMeasure.MatchString(c.Quote) && ratioMeasure.MatchString(c.Measure)
+}
+
 // evaluateRank 核对名次。并列时同名次，因此并列最高也算最高。
 func (h *ruleConfigMCPHandler) evaluateRank(c conclusionClaim) (claimVerdict, error) {
 	if c.Position < 1 || c.Order != "asc" && c.Order != "desc" {
@@ -297,6 +310,9 @@ func (h *ruleConfigMCPHandler) evaluateRank(c conclusionClaim) (claimVerdict, er
 	in, err := h.claimRows(c)
 	if err != nil {
 		return claimVerdict{}, err
+	}
+	if gapWithoutAmount(c) {
+		return claimVerdict{}, fmt.Errorf("「缺口、差额、差距」说的是相差的数额，不能用「%s」的高低代替：请先用 steps 的 derive 算出差额（如目标减实际）再排名；原文说的确实是比率的差距时，同样先算出该差值", c.Measure)
 	}
 	if c.Within != "" {
 		return h.rankWithin(c, in)

@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
+
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -43,16 +42,17 @@ type OperatorRun struct {
 	// AllDetailRows 为真时明细输出保留全部行，默认只保留前 DetailRowLimit 行。
 	AllDetailRows bool
 
-	graph     *OperatorGraph
-	stream    *RelationStream
-	relations []*Relation
-	measures  []Measure
-	groups    map[string]map[string]*groupValue
-	read      map[string]bool
-	failed    error
+	graph                 *OperatorGraph
+	stream                *RelationStream
+	relations             []*Relation
+	measures              []Measure
+	sources               map[string]*metricInput
+	displayBeforeDecision bool
+	read                  map[string]bool
+	failed                error
 	// 分组和去重键可排序回读，不把所有不同值放入常驻映射。
 	metric *spillScope
-	large  map[string]*rowStore
+
 	// details 按 relRows 节点保存明细输出；tables 在 Finish 结束后按指标顺序交付。
 	details map[string]*DetailTable
 	tables  []DetailTable
@@ -74,7 +74,7 @@ func NewOperatorRun(ms []Measure) (*OperatorRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &OperatorRun{details: map[string]*DetailTable{}, large: map[string]*rowStore{}, graph: g, measures: ms, groups: map[string]map[string]*groupValue{}, read: map[string]bool{}}
+	r := &OperatorRun{details: map[string]*DetailTable{}, graph: g, measures: ms, sources: map[string]*metricInput{}, read: map[string]bool{}}
 	r.Stats.Nodes = len(g.Nodes)
 	for _, m := range ms {
 		for _, in := range m.Inputs() {
@@ -86,8 +86,17 @@ func NewOperatorRun(ms []Measure) (*OperatorRun, error) {
 	r.Trace = make(map[string]*OperatorTrace, len(g.Nodes))
 	for _, n := range g.Nodes {
 		r.Trace[n.ID] = &OperatorTrace{ID: n.ID, Op: n.Op}
-		if n.Op == "aggregate" || n.Op == "relAggregate" {
-			r.groups[n.ID] = map[string]*groupValue{}
+		if n.Op == "aggregate" {
+			src := r.sources[n.Dataset]
+			if src == nil {
+				src = &metricInput{}
+				r.sources[n.Dataset] = src
+			}
+			for _, field := range n.Input.FieldIDs() {
+				if !slices.Contains(src.fields, field) {
+					src.fields = append(src.fields, field)
+				}
+			}
 		}
 	}
 	return r, nil
@@ -144,7 +153,7 @@ func ScanOperators(ctx context.Context, dataset string, read func(func(Result) e
 	for _, r := range runs {
 		if err != nil {
 			r.failed = err
-			r.groups = nil
+
 			r.Close()
 			continue
 		}
@@ -154,211 +163,69 @@ func ScanOperators(ctx context.Context, dataset string, read func(func(Result) e
 	return err
 }
 
-// matchInput 按授权输出类型比较字面量。与 WHERE 一样，空值不满足普通比较条件。
-func matchInput(w Predicate, v any, kind string) (bool, error) {
-	if v == nil {
-		return false, nil
-	}
-	if !validComparison(w.Op) {
-		return false, errors.New("未知筛选条件")
-	}
-	raw := fmt.Sprint(v)
-	if kind == "integer" || kind == "decimal" {
-		a, b := decimalOperand(raw), decimalOperand(w.Value)
-		if a == nil || b == nil {
-			return false, errors.New("筛选条件不是有效数值")
-		}
-		return compareOp(a.Cmp(b), w.Op), nil
-	}
-	return compareOp(strings.Compare(raw, w.Value), w.Op), nil
+// metricInput 保存授权读取的原始投影。每个来源只暂存一次，筛选、投影和计算均由执行服务完成。
+type metricInput struct {
+	fields []string
+	kinds  map[string]string
+	rows   *rowStore
 }
 
-// deriveNumber 使用独立的投影值，防止在一个分支中改变另一分支的原始行、分组键或筛选值。
-func deriveNumber(in MeasureInput, row Row, columns map[string]Column) (any, error) {
-	v := row.Data[columns[in.Field].Field]
-	d := in.Derive
-	switch d.Op {
-	case "coalesce":
-		if v == nil {
-			v = d.Value
-		}
-	case "cast":
-		if v != nil && decimalOperand(fmt.Sprint(v)) == nil {
-			return nil, errors.New("字段无法转换为十进制数")
-		}
-	case "case":
-		if d.When == nil {
-			return nil, errors.New("缺少派生条件")
-		}
-		c := columns[d.When.Field]
-		ok, err := matchInput(*d.When, row.Data[c.Field], c.Type)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			v = d.Value
-		}
-	default:
-		return nil, errors.New("未知数值投影")
-	}
-	return v, nil
-}
-
-// consume 使用批次内的列索引和行掩码执行有向图。分支只读同一份输入，下一批不保留本批数据。
+// consume 核对当前批次的字段权限和类型，再按固定顺序保存原始单元格。缺失值以 Arrow NULL 传递。
 func (r *OperatorRun) consume(ctx context.Context, dataset string, b Result) error {
-	columns := map[string]Column{}
+	cols := map[string]Column{}
 	for _, c := range b.Columns {
-		columns[c.FieldID] = c
+		cols[c.FieldID] = c
 	}
-	var nodes []OperatorNode
 	for _, n := range r.graph.Nodes {
-		if n.Dataset != dataset || operatorRegistry[n.Op].stage == "result" || operatorRegistry[n.Op].stage == "formula" {
+		if n.Dataset != dataset {
 			continue
 		}
 		if n.Op == "project" {
 			for _, id := range n.Fields {
-				if columns[id].Field == "" {
+				if cols[id].Field == "" {
 					return errors.New("必要字段不可见，请核对授权")
 				}
 			}
 		}
-		nodes = append(nodes, n)
+		if n.Op == "scan" || n.Op == "project" {
+			t := r.Trace[n.ID]
+			t.Input += len(b.Rows)
+			t.Output += len(b.Rows)
+		}
 	}
 	if err := r.bufferFrame(ctx, dataset, b); err != nil {
 		return err
 	}
 	r.Stats.Batches++
 	r.Stats.Rows += len(b.Rows)
-	pass := make(map[string]bool, len(nodes))
-	derived := map[string]any{}
-	for _, row := range b.Rows {
-		if err := ctx.Err(); err != nil {
-			return err
+	src := r.sources[dataset]
+	if src == nil {
+		return nil
+	}
+	if r.metric == nil {
+		r.metric = newSpillScope(ctx)
+	}
+	r.metric.ctx = ctx
+	if src.rows == nil {
+		src.rows = r.metric.table(nil)
+		src.kinds = map[string]string{}
+	}
+	for _, id := range src.fields {
+		if old, ok := src.kinds[id]; ok && old != cols[id].Type {
+			return errors.New("跨页指标结构发生变化")
 		}
-		for _, n := range nodes {
-			take := n.Op == "scan" || pass[n.Parents[0]]
-			pass[n.ID] = take
-			if !take {
-				continue
+		src.kinds[id] = cols[id].Type
+	}
+	for _, row := range b.Rows {
+		cells := make([]any, len(src.fields))
+		for i, id := range src.fields {
+			if v := row.Data[cols[id].Field]; v != nil {
+				cells[i] = fmt.Sprint(v)
 			}
-			trace := r.Trace[n.ID]
-			trace.Input++
-			start := time.Now()
-			switch n.Op {
-			case "filter":
-				for _, w := range n.Where {
-					c := columns[w.Field]
-					ok, err := matchInput(w, row.Data[c.Field], c.Type)
-					if err != nil {
-						return err
-					}
-					if !ok {
-						pass[n.ID] = false
-						break
-					}
-				}
-			case "derive":
-				v, err := deriveNumber(*n.Input, row, columns)
-				if err != nil {
-					return err
-				}
-				derived[n.ID] = v
-			case "aggregate":
-				in := *n.Input
-				var keys []string
-				for _, id := range in.By {
-					v := row.Data[columns[id].Field]
-					if v == nil {
-						return errors.New("关联键缺失")
-					}
-					keys = append(keys, fmt.Sprint(v))
-				}
-				month := ""
-				if in.Month != "" {
-					month = fmt.Sprint(row.Data[columns[in.Month].Field])
-					if len(month) >= 10 {
-						month = month[:7]
-					}
-					if _, err := time.Parse("2006-01", month); err != nil {
-						return errors.New("期间字段须为年月或日期")
-					}
-				}
-				value := row.Data[columns[in.Field].Field]
-				if in.Derive != nil {
-					value = derived[n.Parents[0]]
-				}
-				if len(keys) > 0 || month != "" || in.Op == "distinct" {
-					if err := r.pushMetric(ctx, n, keys, month, value); err != nil {
-						return err
-					}
-				} else if err := in.addGroup(r.groups[n.ID], keys, month, value); err != nil {
-					return err
-				}
-			}
-			trace.Nanos += time.Since(start).Nanoseconds()
-			if pass[n.ID] && n.Op != "aggregate" {
-				trace.Output++
-			}
+		}
+		if err := src.rows.add(cells); err != nil {
+			return err
 		}
 	}
 	return nil
-}
-
-// sqlGroups 把下推结果转换为完整分组，核对粒度、重复、唯一键与行数后才能参与运算。
-func sqlGroups(in MeasureInput, rollups []Rollup) (map[string]*groupValue, error) {
-	out := map[string]*groupValue{}
-	if len(rollups) > MaxOperatorGroups {
-		return nil, errors.New("下推分组超过预算")
-	}
-	for _, x := range rollups {
-		key := measureKey(x.Keys, x.Month)
-		v := decimalOperand(x.Value)
-		emptyCount := x.Count == 0 && (in.Op == "count" || in.Op == "distinct") && v != nil && v.Sign() == 0
-		if v == nil || out[key] != nil || x.Count <= 0 && !emptyCount || in.Op == "unique" && x.Count != 1 || len(x.Keys) != len(in.By) || (in.Month == "") != (x.Month == "") {
-			return nil, errors.New("下推结果不完整或关联键重复")
-		}
-		out[key] = &groupValue{keys: x.Keys, month: x.Month, n: x.Count, v: v}
-	}
-	return out, nil
-}
-
-// finishGroups 试算同时读取了 Go 和数据库结果时按键逐组比对，连最终被过滤的组也核对。平均值只除一次。
-func (r *OperatorRun) finishGroups(n OperatorNode, totals map[string][]Rollup) (map[string]*groupValue, error) {
-	in := *n.Input
-	groups := r.groups[n.ID]
-	rows, pushed := totals[in.InputKey()]
-	// 关联聚合依赖每个实际分支，不能用不含入参的逻辑编号核对已完成的读取。
-	if !pushed && slices.ContainsFunc(in.Sources(), func(src MeasureInput) bool { return !r.read[src.ScanKey()] }) {
-		return nil, errors.New("缺少完整的授权数据集")
-	}
-	if pushed {
-		db, err := sqlGroups(in, rows)
-		if err != nil {
-			return nil, err
-		}
-		if r.read[in.ScanKey()] {
-			if len(db) != len(groups) {
-				return nil, errors.New("下推与 Go 分组数不一致")
-			}
-			for k, x := range groups {
-				y := db[k]
-				if y == nil || x.n != y.n || x.v.Cmp(y.v) != 0 {
-					return nil, errors.New("下推与 Go 数值或证据笔数不一致")
-				}
-			}
-		}
-		groups = db
-		r.Stats.SQLBlocks++
-	}
-	r.Stats.Groups += len(groups)
-	for _, g := range groups {
-		if in.Op == "avg" {
-			if g.n == 0 {
-				return nil, errors.New("平均值没有有效记录")
-			}
-			g.v.Quo(g.v, big.NewRat(int64(g.n), 1))
-		}
-		g.distinct = nil
-	}
-	return groups, nil
 }

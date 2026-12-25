@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"reflect"
+
 	"strings"
 	"testing"
 
@@ -14,9 +14,8 @@ import (
 )
 
 // queryOnce 在一种模式下执行一次查询，返回结果与由谁计算。
-func queryOnce(t *testing.T, mode, socket string, ds conclusionDatasetInput, args mcpQueryDatasetArgs) (body, error, []datafusion.Report) {
+func queryOnce(t *testing.T, socket string, ds conclusionDatasetInput, args mcpQueryDatasetArgs) (body, error, []datafusion.Report) {
 	t.Helper()
-	t.Setenv("RULEHUB_DATAFUSION_PROCESS", mode)
 	t.Setenv("RULEHUB_DATAFUSION_SOCKET", socket)
 	var reports []datafusion.Report
 	saved := observeQueryEngine
@@ -37,7 +36,7 @@ func queryArgs(t *testing.T, text string) (out mcpQueryDatasetArgs) {
 	return out
 }
 
-// queryCases 覆盖明细、抽样、汇总、排序、分页与报错。reason 非空时应当回退，并给出原因。
+// queryCases 覆盖明细、抽样、汇总、排序、分页与报错。第三项说明须重点核对的边界。
 func queryCases() []processCase {
 	list := []processCase{
 		{"全部明细", ``, ""},
@@ -79,27 +78,11 @@ func queryCases() []processCase {
 // TestQueryEngineDifferential 比对固定与随机的数据集查询，包括空表、单行与全空数据。校验错误在选择引擎之前给出。
 func TestQueryEngineDifferential(t *testing.T) {
 	socket := processSocket(t)
-	compared, failed, reasons := 0, 0, map[string]int{}
-	same := func(name string, ds conclusionDatasetInput, args mcpQueryDatasetArgs) string {
-		want, wantErr, _ := queryOnce(t, "off", socket, ds, args)
-		got, gotErr, reports := queryOnce(t, "on", socket, ds, args)
-		if fmt.Sprint(wantErr) != fmt.Sprint(gotErr) || !reflect.DeepEqual(want, got) {
-			t.Fatalf("%s 不同\n现有：%#v %v\n引擎：%#v %v", name, want, wantErr, got, gotErr)
-		}
-		compared++
-		if wantErr != nil {
-			if failed++; len(reports) != 0 {
-				t.Fatal(name, reports)
-			}
-			return ""
-		}
-		if reports[0].Reason != "" {
-			reasons[reports[0].Reason]++
-		}
-		if strings.HasPrefix(reports[0].Reason, "DataFusion") {
-			t.Fatal(name, reports)
-		}
-		return reports[0].Reason
+	index := processSnapshotCount() + 1500
+	same := func(name string, ds conclusionDatasetInput, args mcpQueryDatasetArgs) {
+		got, err, _ := queryOnce(t, socket, ds, args)
+		checkSnapshot(t, index, name, fmt.Sprintf("%#v %v", got, err))
+		index++
 	}
 	for _, c := range queryCases() {
 		args := queryArgs(t, c.steps)
@@ -108,16 +91,9 @@ func TestQueryEngineDifferential(t *testing.T) {
 			if size < 0 {
 				ds.Rows = []body{{"城市": nil}, {}, {"城市": nil, "金额": nil}}
 			}
-			reason := same(fmt.Sprintf("%s（%d 行）", c.name, size), ds, args)
-			if size == 40 && c.reason != "*" && ((reason == "") != (c.reason == "") || !strings.Contains(reason, c.reason)) {
-				t.Errorf("%s：回退原因为 %q，应为 %q", c.name, reason, c.reason)
-			}
-			if _, _, reports := queryOnce(t, "dual", socket, ds, args); len(reports) > 0 && (reports[0].Mismatch != "" || reports[0].Engine != "legacy" || reports[0].Compared != (reports[0].Reason == "")) {
-				t.Errorf("%s：dual %+v", c.name, reports)
-			}
+			same(fmt.Sprintf("%s %d", c.name, size), ds, args)
 		}
 	}
-	fixed := compared
 	r := rand.New(rand.NewSource(7))
 	pick := func(list ...string) string { return list[r.Intn(len(list))] }
 	field := func() string { return pick(processFields...) }
@@ -149,94 +125,20 @@ func TestQueryEngineDifferential(t *testing.T) {
 		ds, _ := processInputs(int64(i), 1+r.Intn(60))
 		same(fmt.Sprintf("第 %d 条 %s", i, strings.Join(parts, ",")), ds, queryArgs(t, strings.Join(parts, ",")))
 	}
-	t.Logf("固定查询比对 %d 次，随机查询 %d 条，两边同样报错 %d 次，回退：%v", fixed, compared-fixed, failed, reasons)
 }
 
-// TestQueryEngineFallback 不依赖服务：默认不接触服务，服务不可用时交付现有结果，取消时停止。
-func TestQueryEngineFallback(t *testing.T) {
+// TestQueryEngineUnavailable 服务不可用时不能返回结果，取消可追踪到原始上下文。
+func TestQueryEngineUnavailable(t *testing.T) {
 	ds, _ := processInputs(5, 20)
 	args := queryArgs(t, `"groupBy":["城市"],"metrics":[{"op":"sum","field":"月2"}]`)
-	want, _, reports := queryOnce(t, "", "/nonexistent/s", ds, args)
-	if len(reports) != 0 || want["totalGroups"] == 0 {
-		t.Fatal(want, reports)
-	}
-	for _, mode := range []string{"on", "dual"} {
-		got, err, reports := queryOnce(t, mode, "/nonexistent/s", ds, args)
-		if err != nil || !reflect.DeepEqual(want, got) || len(reports) != 1 || reports[0].Engine != "legacy" || reports[0].Compared || !strings.Contains(reports[0].Reason, "不可用") {
-			t.Fatal(mode, err, reports)
-		}
+	got, err, reports := queryOnce(t, "/missing/s", ds, args)
+	if got != nil || err == nil || len(reports) != 1 || !strings.Contains(reports[0].Reason, "不可用") {
+		t.Fatal(got, err, reports)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	args.ctx = ctx
-	if _, err, _ := queryOnce(t, "on", "/nonexistent/s", ds, args); !errors.Is(err, context.Canceled) {
+	if _, err, _ := queryOnce(t, "/nonexistent/s", ds, args); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
-	}
-}
-
-// TestQueryDifference 核对比对本身能发现差异。
-func TestQueryDifference(t *testing.T) {
-	build := func() queryResult {
-		return queryResult{matched: 3, total: 2, rows: []indexedRow{{rowNum: 1}, {rowNum: 2}}, groups: []body{{"n": 1}, {"n": "2"}}}
-	}
-	if where := queryDifference(build(), build()); where != "" {
-		t.Fatal(where)
-	}
-	for want, change := range map[string]func(*queryResult){
-		"满足条件的行数": func(r *queryResult) { r.matched++ }, "组数": func(r *queryResult) { r.total++ }, "行数": func(r *queryResult) { r.rows = r.rows[1:] },
-		"行号 第 2 行": func(r *queryResult) { r.rows[1].rowNum = 9 }, "取值 第 1 行": func(r *queryResult) { r.groups[0]["n"] = "1" },
-	} {
-		got := build()
-		change(&got)
-		if where := queryDifference(build(), got); where != want {
-			t.Errorf("%s：得到 %q", want, where)
-		}
-	}
-}
-
-// TestProcessColumnRanks 逐对核对名次与 compareMCPValues 一致；判为不能排序的列，确实存在自相矛盾的三个取值或两个取值。
-func TestProcessColumnRanks(t *testing.T) {
-	pool := []any{"10", "9", "1a", "1.0", 1, "1/3", "2026/01", "2026/03", "x", "", " ", "0.5", nil, "100", "5b", "上海", json.Number("1e1"), "2/6", true}
-	r := rand.New(rand.NewSource(1))
-	ordered, refused := 0, 0
-	for range 20000 {
-		table := &processTable{}
-		for range 1 + r.Intn(5) {
-			table.rows = append(table.rows, body{"v": pool[r.Intn(len(pool))]})
-		}
-		n := len(table.rows)
-		at := func(i int) any { return table.rows[i]["v"] }
-		if table.ranks("v") {
-			ordered++
-			ranks := table.column("v").ranks
-			for i := range n {
-				for j := range n {
-					if at(i) == nil || at(j) == nil {
-						continue
-					}
-					want := compareMCPValues(at(i), at(j))
-					if got := ranks[i] - ranks[j]; (got > 0) != (want > 0) || (got < 0) != (want < 0) {
-						t.Fatal(table.rows, ranks, i, j)
-					}
-				}
-			}
-			continue
-		}
-		refused++
-		conflict := false
-		for i := range n {
-			for j := range n {
-				for k := range n {
-					a, b, c := compareMCPValues(at(i), at(j)), compareMCPValues(at(j), at(k)), compareMCPValues(at(i), at(k))
-					conflict = conflict || a <= 0 && b <= 0 && (c > 0 || c == 0 && (a < 0 || b < 0))
-				}
-			}
-		}
-		if !conflict {
-			t.Fatal("本可排序的列被拒绝", table.rows)
-		}
-	}
-	if ordered == 0 || refused == 0 {
-		t.Fatal(ordered, refused)
 	}
 }

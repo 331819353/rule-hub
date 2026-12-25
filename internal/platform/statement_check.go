@@ -41,6 +41,8 @@ const (
 // name the unit's subject (the first cell of a row, or the item's start).
 type statementUnit struct {
 	section int
+	// place 是反馈中使用的板块下标，与智能体提交的次序一致。
+	place   int
 	heading string
 	path    string
 	text    []rune
@@ -830,10 +832,10 @@ func conclusionStatementUnits(report *topicConclusionReport) []*statementUnit {
 		for j, item := range s.Items {
 			path := fmt.Sprintf("/sections/%d/items/%d", i, j)
 			text, red := styledRunes(report, path, item)
-			add(&statementUnit{section: i, heading: heading, path: path, text: text, red: red, lead: min(len(text), statementLeadRunes)})
+			add(&statementUnit{section: i, place: s.position(i), heading: heading, path: path, text: text, red: red, lead: min(len(text), statementLeadRunes)})
 		}
 		for r, row := range s.Rows {
-			u := &statementUnit{section: i, heading: heading, path: fmt.Sprintf("/sections/%d/rows/%d", i, r), table: true}
+			u := &statementUnit{section: i, place: s.position(i), heading: heading, path: fmt.Sprintf("/sections/%d/rows/%d", i, r), table: true}
 			for c, cell := range row {
 				if c > 0 {
 					u.text = append(u.text, '；')
@@ -1639,7 +1641,7 @@ func checkOrder[T any](res assertionResult, present []T, keyOf, nameOf func(T) s
 			checked++
 			if r < last {
 				res.Status = assertionFailed
-				res.Detail = fmt.Sprintf("%s中「%s」排在「%s」之后（「%s」），应按 %s 的顺序", sectionName(u.heading, u.section), label[ms[0].key], label[lastKey], clipRunes(string(u.text), 40), orderList(present, nameOf))
+				res.Detail = fmt.Sprintf("%s中「%s」排在「%s」之后（「%s」），应按 %s 的顺序", sectionName(u.heading, u.place), label[ms[0].key], label[lastKey], clipRunes(string(u.text), 40), orderList(present, nameOf))
 				return res
 			}
 			last, lastKey = r, ms[0].key

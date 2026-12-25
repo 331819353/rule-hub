@@ -116,6 +116,8 @@ type topicConclusionBlock struct {
 	Items       []string   `json:"items,omitempty"`
 	Columns     []string   `json:"columns,omitempty"`
 	Rows        [][]string `json:"rows,omitempty"`
+	// SplitFrom 是所属板块的序号（从 1 开始），仅当平台把文字中的表格拆成单独部分时填写；相邻且相同的属于同一板块，见 inline_table.go。
+	SplitFrom int `json:"splitFrom,omitempty"`
 	// markup 说明哪些文字已是平台净化过的安全行内 HTML，对外交付时不再转义（见 compiledPayload）。
 	markup blockMarkup
 }

@@ -11,7 +11,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
+
+	"rulehub/internal/datafusion"
 	"strings"
 	"testing"
 	"time"
@@ -136,7 +137,6 @@ type dfCase struct {
 	name string
 	q    *Relation
 	fail string // 预期的业务报错，空串表示成功
-	wide bool   // 固定数据的位数超出上限，预期回退
 }
 
 // dfCases 覆盖切片内的每个算子，覆盖情况由 TestDataFusionCoverage 核对。
@@ -230,7 +230,7 @@ func dfCases() []dfCase {
 		one("左关联后再全关联", dfJoin("join", budget, "城市", "城市", "left", "b_"), dfJoin("join", r, "b_笔数", "编号", "full", "右_")),
 		one("数值键小数位不同", dfJoin("join", r, "金额", "目标", "inner", "右_")),
 		one("存在与不存在", dfJoin("semiJoin", dfPlan("r", dfStep("filter", "有效", "true")), "城市", "城市"), dfJoin("antiJoin", dfPlan("r", dfStep("filter", "编号", "3")), "月份", "月份")),
-		{name: "自关联", wide: true, q: dfPlan("d", dfJoin("join", dfPlan("d", dfStep("aggregate", "城市", "max(金额) AS 最高")), "城市", "城市", "inner", "组_"), dfStep("derive", "占最高", "金额 / nullif(组_最高, 0)"), dfStep("orderBy", "占最高 DESC", "编号"))},
+		{name: "自关联", q: dfPlan("d", dfJoin("join", dfPlan("d", dfStep("aggregate", "城市", "max(金额) AS 最高")), "城市", "城市", "inner", "组_"), dfStep("derive", "占最高", "金额 / nullif(组_最高, 0)"), dfStep("orderBy", "占最高 DESC", "编号"))},
 		{name: "除零", q: dfPlan("d", dfStep("derive", "x", "目标 / (编号 - 1)")), fail: "第 1 个明细步骤 derive，除数为零"},
 		{name: "除零后又截取", q: dfPlan("d", dfStep("derive", "x", "目标 / (编号 - 1)"), dfStep("offset", "3"), dfStep("aggregate", "", "count(*) AS n")), fail: "第 1 个明细步骤 derive，除数为零"},
 		{name: "筛选条件除零", q: dfPlan("d", dfStep("limitRows", "9"), dfStep("where", "城市 = '不存在' OR 1 / (编号 - 2) > 0")), fail: "第 2 个明细步骤 where，除数为零"},
@@ -241,77 +241,48 @@ func dfCases() []dfCase {
 	}...)
 }
 
-// TestDataFusionDifferential 用固定、空表与随机数据逐值比对两套引擎。任何差异、未预期的回退或报错不同都失败。
+// TestDataFusionDifferential 比对固定、空表和不同随机种子下的逐值结果和业务错误。
 func TestDataFusionDifferential(t *testing.T) {
-	o := DataFusionOptions{Mode: EngineDual, Socket: dfSocket(t)}
+	o := DataFusionOptions{Socket: dfSocket(t)}
 	fixed := dfData()
-	sets := []struct {
-		name        string
-		left, right [][]any
-	}{{"固定", fixed, slices.Clone(fixed[1:])}, {"空表", nil, nil}, {"右侧为空", fixed, nil}, {"随机1", dfRandom(1, 60), dfRandom(2, 40)}, {"随机2", dfRandom(3, 90), dfRandom(4, 25)}}
-	for _, c := range dfCases() {
+	sets := []struct{ left, right [][]any }{{fixed, fixed[1:]}, {nil, nil}, {fixed, nil}, {dfRandom(1, 60), dfRandom(2, 40)}, {dfRandom(3, 90), dfRandom(4, 25)}}
+	for i, c := range dfCases() {
 		t.Run(c.name, func(t *testing.T) {
-			for _, set := range sets {
-				want, err, report := dfExecute(t, o, StreamLimits{}, c.q, set.left, set.right)
-				if c.wide && len(set.left) == len(fixed) {
-					// 固定数据含 38 位数值，两列比率的排序键放不下，须整条回退而不是降低精度。
-					if err != nil || report.Compared || !strings.Contains(report.Reason, "超过 76 位") {
-						t.Fatalf("应因位数回退：%+v %v", report, err)
-					}
-					continue
+			for j, set := range sets {
+				got, err, report := dfExecute(t, o, StreamLimits{}, c.q, set.left, set.right)
+				if report.Reason != "" || report.Engine != "datafusion" {
+					t.Fatalf("第 %d 组 %+v %v", j, report, err)
 				}
-				if !report.Compared || report.Mismatch != "" {
-					t.Fatalf("%s：%+v 旧引擎报错 %v", set.name, report, err)
-				}
-				if set.name == "固定" && (c.fail == "") != (err == nil) || c.fail != "" && err != nil && !strings.Contains(err.Error(), c.fail) {
-					t.Fatalf("%s：预期报错 %q，实际 %v", set.name, c.fail, err)
-				}
-				// 再以直接执行模式核对一遍，经过真正的交付路径，且不允许回退。
-				direct := o
-				direct.Mode = EngineDataFusion
-				got, e, r := dfExecute(t, direct, StreamLimits{}, c.q, set.left, set.right)
-				if r.Engine != "datafusion" || fmt.Sprint(e) != fmt.Sprint(err) || dfDump(got) != dfDump(want) {
-					t.Fatalf("%s：直接执行不一致 %+v\n%v / %v\n%s\n%s", set.name, r, e, err, dfDump(got), dfDump(want))
+				checkSnapshot(t, i*len(sets)+j, c.name, fmt.Sprint(c.name, err, dfDump(got)))
+				if j == 0 && ((c.fail == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), c.fail)) {
+					t.Errorf("%s: %v", c.name, err)
 				}
 			}
 		})
 	}
 }
 
-// TestDataFusionTrace 直接执行模式须给出与现有引擎相同的逐步记录，包括中途报错之前已完成的步骤。
+// TestDataFusionTrace 核对每个已完成步骤的记录、顺序与最终输出行数。
 func TestDataFusionTrace(t *testing.T) {
-	socket := dfSocket(t)
 	for _, c := range dfCases() {
-		var logs [2]string
-		for i, mode := range []EngineMode{EngineLegacy, EngineDataFusion} {
-			var report DataFusionReport
-			trace := map[string]*OperatorTrace{"s1": {ID: "s1", Op: "scan"}}
-			ctx := WithDataFusion(t.Context(), DataFusionOptions{Mode: mode, Socket: socket, Observe: func(r DataFusionReport) { report = r }})
-			stream, err := NewRelationStream(ctx, trace, c.q)
-			if err != nil {
-				t.Fatal(c.name, err)
-			}
-			for set, rows := range map[string][][]any{"d": dfRandom(11, 70), "r": dfRandom(12, 30)} {
-				if err = stream.Push(set, dfResult(rows)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// 报错的内容由差分用例核对，这里只看记录。
-			_ = stream.Walk(c.q, func(RelTable) error { return nil })
-			stream.Close()
-			if i == 1 && report.Engine != "datafusion" {
-				t.Fatal(c.name, report)
-			}
-			for k := range len(trace) - 1 {
-				n := trace[fmt.Sprintf("r%d", k+2)]
-				if n == nil || (n.Engine == "datafusion") != (i == 1) {
-					t.Fatal(c.name, "记录编号或引擎标记有误")
-				}
-				logs[i] += fmt.Sprintln(n.ID, n.Op, n.Input, n.Output)
+		trace := map[string]*OperatorTrace{}
+		stream, err := NewRelationStream(WithDataFusion(t.Context(), DataFusionOptions{Socket: dfSocket(t)}), trace, c.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for set, rows := range map[string][][]any{"d": dfRandom(11, 70), "r": dfRandom(12, 30)} {
+			if err = stream.Push(set, dfResult(rows)); err != nil {
+				t.Fatal(err)
 			}
 		}
-		if logs[0] != logs[1] {
-			t.Errorf("%s\n%s\n%s", c.name, logs[0], logs[1])
+		total := 0
+		err = stream.Walk(c.q, func(b RelTable) error { total += len(b.Rows); return nil })
+		stream.Close()
+		for k := range len(trace) {
+			n := trace[fmt.Sprintf("r%d", k+1)]
+			if n == nil || n.Engine != "datafusion" || n.Input < 0 || n.Output < 0 || err == nil && k+1 == len(trace) && n.Output != total {
+				t.Fatal(c.name, n, err)
+			}
 		}
 	}
 }
@@ -333,85 +304,22 @@ func TestDataFusionCoverage(t *testing.T) {
 			visit(c.q)
 		}
 	}
-	for _, op := range dfNativeSteps {
+	for _, tc := range dfExtensions() {
+		visit(tc.plan)
+	}
+	for _, op := range datafusion.Relations() {
 		if !seen[op] {
 			t.Errorf("算子 %s 缺少成功的差分用例", op)
-		}
-		if _, reason := DataFusionCoverage(op); reason != "" {
-			t.Errorf("算子 %s 同时登记为已迁移和未迁移", op)
 		}
 	}
 }
 
-// TestDataFusionFallback 核对回退的边界：不支持、服务不可用与引擎故障改用现有引擎，业务报错不回退，默认不接触服务。
-func TestDataFusionFallback(t *testing.T) {
-	dir, err := os.MkdirTemp("", "df")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "s")
-	hits := make(chan string, 16)
-	reply := make(chan []byte, 16)
-	server, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	go func() {
-		for {
-			conn, err := server.Accept()
-			if err != nil {
-				return
-			}
-			hits <- "hit"
-			_, _ = conn.Write(<-reply)
-			conn.Close()
-		}
-	}()
+// TestDataFusionFailure 不可用或响应不完整时必须失败，不允许返回本地计算的结果。
+func TestDataFusionFailure(t *testing.T) {
 	sum := dfPlan("d", dfStep("aggregate", "城市", "sum(金额) AS s"))
-	run := func(mode EngineMode, socket string, q *Relation) (RelTable, error, DataFusionReport) {
-		return dfExecute(t, DataFusionOptions{Mode: mode, Socket: socket, Timeout: 2 * time.Second}, StreamLimits{}, q, dfData(), nil)
-	}
-	want, err, report := run("", path, sum)
-	if err != nil || report != (DataFusionReport{}) || len(hits) != 0 {
-		t.Fatal("默认模式不应接触服务", err, report)
-	}
-	frame := func(kind byte, body string) []byte {
-		return append([]byte{kind, 0, 0, 0, byte(len(body))}, body...)
-	}
-	for _, c := range []struct {
-		name, reason string
-		reply        []byte
-	}{
-		{"资源不足", "资源不足", frame('X', `{"kind":"resource"}`)}, {"崩溃", "执行失败", frame('X', `{"kind":"engine","message":"PanicException"}`)},
-		{"临时空间", "临时空间不足", frame('X', `{"kind":"temp"}`)}, {"繁忙", "繁忙", frame('X', `{"kind":"busy"}`)},
-		{"中断", "中断", nil}, {"结果不完整", "中断", append(frame('C', `{"step":0}`), frame('R', "xxxx")...)},
-		{"步骤序号越界", "结构不符", frame('C', `{"step":9}`)},
-	} {
-		for _, mode := range []EngineMode{EngineDataFusion, EngineDual} {
-			reply <- c.reply
-			got, err, report := run(mode, path, sum)
-			if err != nil || dfDump(got) != dfDump(want) || report.Engine != "legacy" || report.Compared || !strings.Contains(report.Reason, c.reason) {
-				t.Fatal(c.name, mode, err, report)
-			}
-			<-hits
-		}
-	}
-	got, err, report := run(EngineDataFusion, filepath.Join(dir, "none"), sum)
-	if err != nil || dfDump(got) != dfDump(want) || !strings.Contains(report.Reason, "不可用") {
-		t.Fatal(err, report)
-	}
-	// 不支持的算子在连接之前就决定回退。
-	_, err, report = run(EngineDataFusion, path, dfPlan("d", dfStep("unpivot", "金额,目标", "项", "值")))
-	if err != nil || !strings.Contains(report.Reason, "unpivot") || len(hits) != 0 {
-		t.Fatal(err, report)
-	}
-	// 服务判定的业务错误照常交付，不再用现有引擎重算。
-	reply <- frame('C', `{"step":1}`)
-	_, err, report = run(EngineDataFusion, path, dfPlan("d", dfStep("derive", "x", "目标 / (编号 - 1)")))
-	if err == nil || !errors.Is(err, errDivideByZero) || report.Engine != "datafusion" || report.Reason != "" {
-		t.Fatal(err, report)
+	got, err, r := dfExecute(t, DataFusionOptions{Socket: filepath.Join(t.TempDir(), "missing")}, StreamLimits{}, sum, dfData(), nil)
+	if err == nil || len(got.Rows) != 0 || !strings.Contains(r.Reason, "不可用") {
+		t.Fatal(got, err, r)
 	}
 }
 
@@ -440,12 +348,12 @@ func TestDataFusionCompile(t *testing.T) {
 		}
 	}
 	for _, expr := range []string{"round(金额, 2)", "sqrt(金额)", "upper(城市)", "金额 % 3", "year(月份)"} {
-		if _, err := compile(dfDigits{I: 9, S: 2}, dfStep("derive", "x", expr)); !errors.As(err, new(dfUnsupported)) {
+		if _, err := compile(dfDigits{I: 9, S: 2}, dfStep("derive", "x", expr)); err != nil {
 			t.Fatal(expr, err)
 		}
 	}
 	for _, agg := range []string{"median(金额)", "stddev(金额)", "string_agg(城市, ',')", "sum(distinct 金额)", "sum(金额 / 目标)"} {
-		if _, err := compile(dfDigits{I: 9, S: 2}, dfStep("aggregate", "城市", agg+" AS x")); !errors.As(err, new(dfUnsupported)) {
+		if _, err := compile(dfDigits{I: 9, S: 2}, dfStep("aggregate", "城市", agg+" AS x")); err != nil {
 			t.Fatal(agg, err)
 		}
 	}
@@ -518,69 +426,20 @@ func dfChain(r *rand.Rand) *Relation {
 	return dfPlan("d", steps...)
 }
 
-// TestDataFusionRandomChains 用固定种子随机组合算子。不允许任何差异，也不允许回退。
+// TestDataFusionRandomChains 用固定种子随机组合算子。不允许任何差异。
 func TestDataFusionRandomChains(t *testing.T) {
-	o := DataFusionOptions{Mode: EngineDual, Socket: dfSocket(t)}
-	compared, failed, reasons := 0, 0, map[string]int{}
+	o := DataFusionOptions{Socket: dfSocket(t)}
 	for seed := range int64(700) {
-		r := rand.New(rand.NewSource(seed))
-		q := dfChain(r)
-		_, err, report := dfExecute(t, o, StreamLimits{}, q, dfRandom(seed*2+100, 40), dfRandom(seed*2+101, 15))
-		if report.Mismatch != "" {
-			raw, _ := json.Marshal(q.Steps)
-			t.Errorf("种子 %d：%s，旧引擎报错 %v\n%s", seed, report.Mismatch, err, raw)
+		q := dfChain(rand.New(rand.NewSource(seed)))
+		got, err, report := dfExecute(t, o, StreamLimits{}, q, dfRandom(seed*2+100, 40), dfRandom(seed*2+101, 15))
+		if report.Reason != "" {
+			t.Fatalf("种子 %d %+v %v", seed, report, err)
 		}
-		if report.Compared {
-			compared++
-			if err != nil {
-				failed++
-			}
-		} else {
-			reasons[report.Reason]++
-			raw, _ := json.Marshal(q.Steps)
-			t.Logf("种子 %d 回退：%s\n%s", seed, report.Reason, raw)
-		}
-	}
-	if len(reasons) > 0 {
-		t.Errorf("随机链只含已迁移的写法，不应回退：%v", reasons)
-	}
-	t.Logf("已比对 %d 条，其中两边同样报错 %d 条", compared, failed)
-	if compared < 600 || failed == 0 {
-		t.Fatal("随机链的有效比对过少")
+		checkSnapshot(t, len(dfCases())*5+int(seed), fmt.Sprint(seed), fmt.Sprint(fmt.Sprint(seed), err, dfDump(got)))
 	}
 }
 
-// TestDataFusionDifference 核对比对本身能发现极小的数值差、类型差、空值与行序差异。
-func TestDataFusionDifference(t *testing.T) {
-	scope := newSpillScope(t.Context())
-	defer scope.close()
-	table := func(rows ...any) *rowStore {
-		f := scope.table([]RelColumn{{"x", "x", "decimal"}})
-		for _, v := range rows {
-			if err := f.add([]any{v}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return f
-	}
-	third, near := big.NewRat(1, 3), new(big.Rat)
-	near.SetString("0.33333333333333333333333333333333333333333333333333")
-	for name, pair := range map[string][2]*rowStore{
-		"极小差":  {table(third), table(near)},
-		"空值与零": {table(nil), table(new(big.Rat))},
-		"行序":   {table(third, near), table(near, third)},
-		"行数":   {table(third), table(third, third)},
-	} {
-		if where, err := dfDifference(pair[0], pair[1]); err != nil || where == "" {
-			t.Fatal(name, where, err)
-		}
-	}
-	if where, err := dfDifference(table(third, nil), table(big.NewRat(2, 6), nil)); err != nil || where != "" {
-		t.Fatal(where, err)
-	}
-}
-
-// TestDataFusionCancel 取消任务时立即停止，并把取消错误交给调用方，不改用现有引擎继续计算。
+// TestDataFusionCancel 取消任务时立即停止，并把取消错误交给调用方。
 func TestDataFusionCancel(t *testing.T) {
 	dir, err := os.MkdirTemp("", "df")
 	if err != nil {
@@ -609,7 +468,7 @@ func TestDataFusionCancel(t *testing.T) {
 		close(closed)
 	}()
 	q := dfPlan("d", dfStep("isNotNull", "城市"))
-	stream, err := NewRelationStream(WithDataFusion(ctx, DataFusionOptions{Mode: EngineDataFusion, Socket: filepath.Join(dir, "s")}), nil, q)
+	stream, err := NewRelationStream(WithDataFusion(ctx, DataFusionOptions{Socket: filepath.Join(dir, "s")}), nil, q)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,25 +494,74 @@ func TestDataFusionLimits(t *testing.T) {
 		rows[i][1] = fmt.Sprintf("城市%d", i*7919%50000)
 	}
 	q := dfPlan("d", dfStep("aggregate", "城市", "sum(金额) AS s", "avg(目标) AS v"), dfJoin("join", dfPlan("r"), "城市", "城市", "full", "右_"), dfStep("orderBy", "s DESC", "右_金额"))
-	o := DataFusionOptions{Mode: EngineDual, Socket: socket, Memory: 40 << 20}
-	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err != nil || !report.Compared || report.Mismatch != "" {
+	o := DataFusionOptions{Socket: socket, Memory: 40 << 20}
+	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err != nil || report.Reason != "" {
 		t.Fatal(err, report)
 	} else {
 		raw, _ := json.Marshal(report)
 		t.Log(string(raw))
 	}
 	o.Temp = 1 << 20
-	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err != nil || !strings.Contains(report.Reason, "临时空间不足") {
+	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err == nil || !strings.Contains(report.Reason, "临时空间不足") {
 		t.Fatal(err, report)
 	}
 	// 多对多展开超过行数预算：两边都拒绝交付，不能返回截断的结果。
-	o = DataFusionOptions{Mode: EngineDual, Socket: socket}
+	o = DataFusionOptions{Socket: socket}
 	many := dfPlan("d", dfJoin("join", dfPlan("r"), "有效", "有效", "inner", "右_"))
-	if _, err, report := dfExecute(t, o, StreamLimits{Rows: 500}, many, dfRandom(5, 90), dfRandom(6, 90)); err == nil || !report.Compared || report.Mismatch != "" {
+	if _, err, report := dfExecute(t, o, StreamLimits{Rows: 500}, many, dfRandom(5, 90), dfRandom(6, 90)); err == nil || report.Reason != "" {
 		t.Fatal(err, report)
 	}
-	o.Mode, o.Timeout = EngineDataFusion, time.Millisecond
-	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err != nil || !strings.Contains(report.Reason, "超时") && !strings.Contains(report.Reason, "不可用") {
+	o.Timeout = time.Millisecond
+	if _, err, report := dfExecute(t, o, StreamLimits{}, q, rows, rows); err == nil || !strings.Contains(report.Reason, "超时") && !strings.Contains(report.Reason, "不可用") {
 		t.Fatal(err, report)
+	}
+}
+
+// dfExtensions 固定前三行输入，以可人工核算的列序列检查原先缺少的明细算子。
+func dfExtensions() []struct {
+	plan  *Relation
+	index int
+	want  string
+} {
+	return []struct {
+		plan  *Relation
+		index int
+		want  string
+	}{
+		{dfPlan("d", dfStep("like", "城市", "杭_")), 0, "1,3"},
+		{dfPlan("d", dfStep("notLike", "城市", "杭%")), 0, "2"},
+		{dfPlan("d", dfStep("window", "累计", "sum(金额)", "城市", "编号 ASC", "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")), 7, "1.5,1.255,-0.5"},
+		{dfPlan("d", dfStep("window", "名次", "rank()", "", "月份 ASC")), 7, "1,1,3"},
+		{dfPlan("d", dfStep("window", "上笔", "lag(金额,1,0)", "", "编号 ASC")), 7, "0,1.5,1.255"},
+		{dfPlan("d", dfStep("window", "计数", "count(*)", "", "编号", "range 1 preceding")), 7, "1,2,2"},
+		{dfPlan("d", dfStep("window", "累计", "sum(金额)", "", "月份", "groups 1 preceding")), 7, "2.755,2.755,0.755"},
+		{dfPlan("d", dfStep("pivot", "", "城市", "sum(金额)", "杭州", "上海"), dfStep("unpivot", "杭州,上海", "类别", "总额")), 1, "-0.5,1.255"},
+		{dfPlan("d", dfJoin("joinOn", dfPlan("r"), "编号 < r_编号", "left")), 7, "2,3,3,<nil>"},
+		{dfPlan("d", dfJoin("crossJoin", dfPlan("r"))), 7, "2,3,2,3,2,3"},
+		{dfPlan("d", dfStep("derive", "金额2", "round(金额,2)")), 7, "1.5,1.26,-2"},
+		{dfPlan("d", dfStep("aggregate", "", "median(金额) AS m")), 0, "1.255"},
+		{dfPlan("d", dfStep("aggregate", "", "string_agg(城市, ',') AS m")), 0, "杭州,上海,杭州"},
+	}
+}
+
+// TestDataFusionExtensions 覆盖扩展步骤的返回值及关联工作量上限。
+func TestDataFusionExtensions(t *testing.T) {
+	o := DataFusionOptions{Socket: dfSocket(t)}
+	for _, tc := range dfExtensions() {
+		t.Run(tc.want, func(t *testing.T) {
+			out, err, report := dfExecute(t, o, StreamLimits{}, tc.plan, dfData()[:3], dfData()[1:3])
+			var got []string
+			for _, row := range out.Rows {
+				got = append(got, relText(row[tc.index]))
+			}
+			if err != nil || strings.Join(got, ",") != tc.want || report.Engine != "datafusion" {
+				t.Fatal(tc.plan.Steps, got, err, report)
+			}
+		})
+	}
+	plan := dfPlan("d", dfJoin("crossJoin", dfPlan("r")))
+	got, err, _ := dfExecute(t, o, StreamLimits{Work: 8}, plan, dfData()[:3], dfData()[1:3])
+	if err == nil || len(got.Rows) != 0 {
+		t.Fatal("关联预算未生效", err)
 	}
 }

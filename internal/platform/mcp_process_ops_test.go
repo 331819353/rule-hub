@@ -61,15 +61,24 @@ func TestPreviousPeriodFormats(t *testing.T) {
 		{"2026Q1", "mom", "2025Q4"}, {"2026-Q3", "yoy", "2025-Q3"},
 		{"2026", "mom", "2025"}, {"2026-03-01", "mom", "2026-02-28"}, {"2024-02-29", "yoy", "2023-02-28"},
 	}
+	// 从实际期间自关联核对基期值，避免只测试独立格式化函数。
+	compare := func(in, base, mode string) (*processedDataset, error) {
+		data := channelWeeks()
+		data.Rows = []body{{"WEEK": in, "GMV": "10"}}
+		if base != "" {
+			data.Rows = append(data.Rows, body{"WEEK": base, "GMV": "4"})
+		}
+		return executeMCPProcess("p1", data, mcpProcessDatasetArgs{Steps: []mcpProcessStep{{Op: "compare_period", Period: "WEEK", Mode: mode, Fields: []string{"GMV"}}}})
+	}
 	for _, c := range cases {
-		got, ok := previousPeriod(c.in, c.mode)
-		if !ok || got != c.want {
-			t.Errorf("previousPeriod(%q, %s) = %q %v, want %q", c.in, c.mode, got, ok, c.want)
+		got, err := compare(c.in, c.want, c.mode)
+		if err != nil || len(got.Rows) != 2 || cellText(got.Rows[0][map[string]string{"mom": "GMV_上期", "yoy": "GMV_同期"}[c.mode]]) != "4" {
+			t.Error(c, err)
 		}
 	}
-	for _, bad := range []string{"", "11月", "2026-13", "2026-W60", "本期"} {
-		if got, ok := previousPeriod(bad, "mom"); ok {
-			t.Errorf("previousPeriod(%q) = %q, want unrecognized", bad, got)
+	for _, bad := range []string{"", "11月", "2026-13", "2026-W60", "本期", "2026-02-30"} {
+		if _, err := compare(bad, "", "mom"); err == nil {
+			t.Error("accepted invalid period", bad)
 		}
 	}
 }

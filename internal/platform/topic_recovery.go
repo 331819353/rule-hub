@@ -94,8 +94,12 @@ func (h *analysisTopicMCPHandler) saveTopicSection(rawArgs json.RawMessage) mcpT
 	}
 	// 与正式提交使用同一套整理与校验，避免保存时通过、提交时才发现格式问题。
 	wrapped = normalizeSubmission(wrapped, false)
+	expanded, tables := expandInlineTables(wrapped)
+	if len(tables) > 0 {
+		return reject(inlineTableFeedback(tables))
+	}
 	var candidate topicSynthesisCandidate
-	if err := json.Unmarshal(wrapped, &candidate); err != nil {
+	if err := json.Unmarshal(expanded, &candidate); err != nil {
 		return reject("板块格式错误：" + err.Error())
 	}
 	if reason := conclusionTableIssue(candidate.Sections); reason != "" {
@@ -130,8 +134,9 @@ func (h *analysisTopicMCPHandler) saveTopicSection(rawArgs json.RawMessage) mcpT
 	var problems []string
 	// 形式问题在保存时就指出，不必等到提交整份结论再退回。
 	h.plan.fillBasis(report.Sections)
+	whole, _ := wholeSections(report.Sections)
 	if len(designRuleOf(h.topicDesign).Titles) == 0 {
-		if problem := narrativeProblem(report.Sections[0], at.Section-1); problem != "" {
+		if problem := narrativeProblem(whole[0], at.Section-1); problem != "" {
 			problems = append(problems, problem+"。请修改后重新保存本板块")
 		}
 	}
@@ -204,7 +209,11 @@ func (h *analysisTopicMCPHandler) recoverDraft(ctx context.Context) *topicConclu
 	accept := func(sections []any) bool {
 		draft["sections"] = sections
 		raw, err := json.Marshal(draft)
-		return err == nil && !h.submitFullTopic(normalizeSubmission(raw, false)).IsError
+		if err != nil {
+			return false
+		}
+		expanded, _ := expandInlineTables(normalizeSubmission(raw, false))
+		return !h.submitFullTopic(expanded).IsError
 	}
 	if !accept(sections) {
 		var usable []any

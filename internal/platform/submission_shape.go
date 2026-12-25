@@ -188,12 +188,12 @@ func conclusionTableIssue(sections []topicConclusionBlock) string {
 		}
 		width := len(section.Columns)
 		if width == 0 || len(nonBlankStyled(section.Columns, 12)) != width {
-			return fmt.Sprintf("第 %d 个板块的表头应有 1 至 12 个非空列名，请核对后重新提交。", i+1)
+			return fmt.Sprintf("第 %d 个板块的表头应有 1 至 12 个非空列名：layout 为 table 时须同时填写 columns 与 rows，请核对后重新提交。", section.position(i)+1)
 		}
 		hasValue := false
 		for j, row := range section.Rows {
 			if len(row) != width {
-				return fmt.Sprintf("第 %d 个板块的表格第 %d 行有 %d 格，表头有 %d 列。请按最终结果重新提交完整的二维数组，每个对象一行，与表头逐列对应。", i+1, j+1, len(row), width)
+				return fmt.Sprintf("第 %d 个板块的表格第 %d 行有 %d 格，表头有 %d 列。请按最终结果重新提交完整的二维数组，每个对象一行，与表头逐列对应。", section.position(i)+1, j+1, len(row), width)
 			}
 			for _, cell := range row[1:] {
 				switch strings.TrimSpace(stripConclusionInlineHTML(cell)) {
@@ -204,7 +204,7 @@ func conclusionTableIssue(sections []topicConclusionBlock) string {
 			}
 		}
 		if width > 1 && !hasValue {
-			return fmt.Sprintf("第 %d 个板块的表格仅首列有内容。请按最终结果重新提交完整的二维数组，每个对象一行；确无数据时改用文字说明。", i+1)
+			return fmt.Sprintf("第 %d 个板块的表格仅首列有内容。请按最终结果重新提交完整的二维数组，每个对象一行；确无数据时改用文字说明。", section.position(i)+1)
 		}
 	}
 	return ""

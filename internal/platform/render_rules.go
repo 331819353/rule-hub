@@ -327,7 +327,7 @@ func checkConclusionRenders(report *topicConclusionReport, sets []renderRuleSet,
 						break
 					}
 					reported++
-					issues = append(issues, renderCheckIssue{Ref: set.Ref, Message: fmt.Sprintf("%s第 %d 行（%s）应按 %s「%s」%s", tableName(block.Heading, section), i+1,
+					issues = append(issues, renderCheckIssue{Ref: set.Ref, Message: fmt.Sprintf("%s第 %d 行（%s）应按 %s「%s」%s", tableName(block.Heading, block.position(section)), i+1,
 						truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, set.Title, renderEffect(r))})
 				}
 			}
@@ -501,7 +501,7 @@ func conditionalBadgeIssue(report *topicConclusionReport, opt *engine.RuleOptimi
 					if name == want {
 						action = "应标注"
 					}
-					return fmt.Sprintf("%s第 %d 行（%s）按%s%s「%s」。请按每行实际数值逐一核对条件、边界和正文，保留计算结果，仅修正标注与相关表述。", tableName(block.Heading, section), i+1, truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, action, name)
+					return fmt.Sprintf("%s第 %d 行（%s）按%s%s「%s」。请按每行实际数值逐一核对条件、边界和正文，保留计算结果，仅修正标注与相关表述。", tableName(block.Heading, block.position(section)), i+1, truncateRunes(stripConclusionInlineHTML(firstCell(cells)), 40), set.Ref, action, name)
 				}
 			}
 		}

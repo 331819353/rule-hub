@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,10 +30,9 @@ func processSocket(t *testing.T) string {
 	return socket
 }
 
-// processOnce 在一种模式下执行一次加工，返回结果与各段由谁计算。
-func processOnce(t *testing.T, mode, socket string, input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver) (*processedDataset, error, []datafusion.Report) {
+// processOnce 按指定套接字执行一次加工，返回结果与分段计量。
+func processOnce(t *testing.T, socket string, input conclusionDatasetInput, args mcpProcessDatasetArgs, resolve mcpProcessResolver) (*processedDataset, error, []datafusion.Report) {
 	t.Helper()
-	t.Setenv("RULEHUB_DATAFUSION_PROCESS", mode)
 	t.Setenv("RULEHUB_DATAFUSION_SOCKET", socket)
 	var reports []datafusion.Report
 	saved := observeProcessEngine
@@ -176,7 +177,7 @@ func processInputs(seed int64, n int) (conclusionDatasetInput, mcpProcessResolve
 	}
 }
 
-// processCase 是一条固定的加工链。reason 非空时应当回退，并给出原因；其余必须由引擎完成。
+// processCase 是一条固定的加工链。第三项说明须重点核对的边界。
 type processCase struct{ name, steps, reason string }
 
 const (
@@ -238,7 +239,7 @@ func processCases() []processCase {
 		{"取整位数取自字段", derive("round({金额}, {月2})"), "不固定"},
 		{"超过 76 位", derive("{细率}*{细率}*{细率}*{细率}*{细率}*{细率}*{细率}*{细率}*{细率}*{细率}"), "76 位"},
 		{"常数循环小数", derive("{月2} * (1/3) + 2/3"), ""},
-		// 校验错误由现有引擎给出原文。
+		// 校验失败时保留错误原文。
 		{"字段不存在", cityTotals + `,` + filter(`{"field":"目标","op":"gt","value":1}`), "未通过校验"},
 		{"列重名", derive("1") + `,` + derive("2"), "未通过校验"},
 		{"条件写法错误", filter(`{"field":"目标","op":"like","value":1}`), "未通过校验"},
@@ -372,10 +373,43 @@ func analysisCases() (list []processCase) {
 	return list
 }
 
-// TestProcessEngineDifferential 逐条比对固定链。每条链另用空表、单行与全空数据各执行一遍。
+// withoutMillis 去掉每次运行不同的耗时。
+func withoutMillis(detail body) body { out := maps.Clone(detail); delete(out, "millis"); return out }
+
+// processDigest 保留行列类型、血缘和步骤说明，忽略耗时。
+func processDigest(v *processedDataset) string {
+	a := reflect.ValueOf(*v)
+	var b strings.Builder
+	for i := range a.NumField() {
+		switch a.Type().Field(i).Name {
+		case "Steps":
+			b.WriteString(processLogText(v.Steps))
+		case "LimitTie":
+			fmt.Fprintf(&b, "%+v", v.LimitTie)
+		default:
+			fmt.Fprintf(&b, "%#v", a.Field(i))
+		}
+	}
+	return b.String()
+}
+
+// checkProcess 使用已保存的业务结果核对一次加工，包含原有的报错。
+func checkProcess(t *testing.T, i int, name string, got *processedDataset, err error, reports []datafusion.Report) {
+	t.Helper()
+	if len(reports) != 1 || reports[0].Engine != "datafusion" {
+		t.Fatal(name, err, reports)
+	}
+	text := fmt.Sprint(err)
+	if err == nil {
+		text = processDigest(got)
+	}
+	checkSnapshot(t, i, name, text)
+}
+
+// TestProcessEngineDifferential 逐条验证固定链，覆盖空输入、单行、缺失字段与透视。
 func TestProcessEngineDifferential(t *testing.T) {
 	socket := processSocket(t)
-	compared, failed, fallback := 0, 0, 0
+	i := 0
 	for _, c := range processCases() {
 		args := mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, c.steps)}
 		for _, size := range []int{40, 0, 1, -1, 70} {
@@ -386,39 +420,26 @@ func TestProcessEngineDifferential(t *testing.T) {
 			if size < 0 {
 				input.Rows = []body{{"城市": nil}, {}, {"城市": nil, "金额": nil}}
 			}
-			name := fmt.Sprintf("%s（%d 行）", c.name, size)
-			want, wantErr, _ := processOnce(t, "off", socket, input, args, resolve)
-			got, gotErr, reports := processOnce(t, "on", socket, input, args, resolve)
-			sameProcessed(t, name, want, got, wantErr, gotErr)
-			if len(reports) != 1 {
-				t.Fatal(name, reports)
-			}
-			compared++
-			reason := reports[0].Reason
-			if reason != "" {
-				fallback++
-			}
-			if size == 40 && c.reason != "金额" && c.reason != "*" && (c.reason == "") != (reason == "") || !strings.Contains(reason, "") || size == 40 && c.reason != "" && c.reason != "*" && c.reason != "金额" && !strings.Contains(reason, c.reason) {
-				t.Errorf("%s：回退原因为 %q，应为 %q", name, reason, c.reason)
-			}
-			if strings.Contains(reason, "执行失败") || strings.Contains(reason, "结构不符") || strings.Contains(reason, "中断") {
-				t.Errorf("%s：引擎故障 %q", name, reason)
-			}
-			if wantErr != nil {
-				failed++
-			}
-			if size == 40 {
-				_, _, reports = processOnce(t, "dual", socket, input, args, resolve)
-				if len(reports) != 1 || reports[0].Mismatch != "" || reports[0].Compared != (reports[0].Reason == "") || reports[0].Engine != "legacy" {
-					t.Errorf("%s：dual %+v", name, reports)
-				}
-			}
+			got, err, reports := processOnce(t, socket, input, args, resolve)
+			checkProcess(t, i, fmt.Sprintf("%s %d", c.name, size), got, err, reports)
+			i++
 		}
 	}
-	t.Logf("固定链 %d 条，比对 %d 次，两边同样报错 %d 次，回退 %d 次", len(processCases()), compared, failed, fallback)
 }
 
-// processFixture 逐项给出现有结果，迁移不得改变。这些口径是否合理由用户决定，见 docs/datafusion-migration.md 4.4.3。
+// processSnapshotCount 固定用例覆盖四种输入，行转列另加一种较大的输入。
+func processSnapshotCount() int {
+	n := 0
+	for _, c := range processCases() {
+		n += 4
+		if strings.Contains(c.steps, "pivot") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestProcessEngineKeepsCurrentRules 验证空值与精度口径。
 func TestProcessEngineKeepsCurrentRules(t *testing.T) {
 	socket := processSocket(t)
 	rows := []body{{"期间": "2026/01", "编码": "007", "混合": "10", "值": "1"}, {"期间": "2026/02", "编码": "7", "混合": "9", "值": "3"}, {"期间": "2026/03", "编码": "1E3", "混合": "1a", "值": "7"},
@@ -437,7 +458,7 @@ func TestProcessEngineKeepsCurrentRules(t *testing.T) {
 		// 分数相等的年月与编码并为一组，取首个写法。
 		{`{"op":"aggregate","groupBy":["期间"],"metrics":[{"op":"count","alias":"n"}]}`, "期间", "2026/01 2026/02 2026/03 2025/05 <nil>"},
 		{`{"op":"aggregate","groupBy":["编码"],"metrics":[{"op":"count","alias":"n"}]}`, "编码", "007 1E3 1/2"},
-		// 混合列按输入次序比较，10 与 9、1a 不构成一致的次序。
+		// 混合列保留空值与空串的先后，先按数值，再按文字，避免循环比较。
 		{`{"op":"sort","orderBy":[{"field":"混合"}]}`, "混合", "<nil> <nil>  9 10 1a"},
 		// 每步按 6 位小数取整，下一步在取整后的数值上继续。
 		{`{"op":"derive","field":"a","expr":"{值}/3"},{"op":"derive","field":"b","expr":"{a}*3"}`, "b", "0.999999 3 6.999999 <nil> 0 <nil>"},
@@ -446,19 +467,19 @@ func TestProcessEngineKeepsCurrentRules(t *testing.T) {
 		{`{"op":"derive","field":"b","expr":"6/{值}"}`, "b", "6 2 0.857143 <nil> <nil> <nil>"},
 		{`{"op":"aggregate","metrics":[{"op":"count","field":"混合","alias":"n"}]}`, "n", "4"},
 	} {
-		for _, mode := range []string{"off", "on"} {
-			got, err, _ := processOnce(t, mode, socket, input, mcpProcessDatasetArgs{Steps: processSteps(t, c.steps)}, nil)
+		{
+			got, err, _ := processOnce(t, socket, input, mcpProcessDatasetArgs{Steps: processSteps(t, c.steps)}, nil)
 			if err != nil {
-				t.Fatal(mode, c.steps, err)
+				t.Fatal(c.steps, err)
 			}
 			if text := column(got, c.field); text != c.want {
-				t.Errorf("%s %s\n得到 %s\n应为 %s", mode, c.steps, text, c.want)
+				t.Errorf("%s\n得到 %s\n应为 %s", c.steps, text, c.want)
 			}
 		}
 	}
 }
 
-// randomProcess 按固定种子生成一条加工链。columns 随步骤更新，使多数链可以执行；少数链有意触发回退或报错。
+// randomProcess 按固定种子生成一条加工链。columns 随步骤更新，使多数链可以执行；少数链有意触发报错。
 func randomProcess(r *rand.Rand) string {
 	numbers := []string{"金额", "目标", "细率", "月1", "月2", "月3"}
 	texts := []string{"城市", "产品", "编码", "期间", "混合"}
@@ -614,45 +635,21 @@ func randomProcess(r *rand.Rand) string {
 	return strings.Join(steps, ",")
 }
 
-// TestProcessEngineRandom 比对固定种子生成的随机链，并统计回退原因。
+// TestProcessEngineRandom 比对固定种子生成的随机链。
 func TestProcessEngineRandom(t *testing.T) {
 	socket := processSocket(t)
 	r := rand.New(rand.NewSource(20260101))
-	failed, reasons := 0, map[string]int{}
-	const total = 1500
-	used := map[string]int{}
-	for i := range total {
+	offset := processSnapshotCount()
+	for i := range 1500 {
 		text := randomProcess(r)
 		input, resolve := processInputs(int64(i), 1+r.Intn(60))
 		args := mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, text)}
-		want, wantErr, _ := processOnce(t, "off", socket, input, args, resolve)
-		got, gotErr, reports := processOnce(t, "on", socket, input, args, resolve)
-		if !sameProcessed(t, fmt.Sprintf("第 %d 条 %s", i, text), want, got, wantErr, gotErr) {
-			t.FailNow()
-		}
-		if wantErr != nil {
-			failed++
-		}
-		for _, s := range args.Steps {
-			if reports[0].Reason == "" && wantErr == nil {
-				used[s.Op]++
-			}
-		}
-		if reason := reports[0].Reason; reason != "" {
-			reasons[reason]++
-			if strings.HasPrefix(reason, "DataFusion") {
-				t.Fatalf("第 %d 条 %s：%s", i, text, reason)
-			}
-		}
+		got, err, reports := processOnce(t, socket, input, args, resolve)
+		checkProcess(t, offset+i, text, got, err, reports)
 	}
-	count := 0
-	for _, n := range reasons {
-		count += n
-	}
-	t.Logf("随机链 %d 条，两边同样报错 %d 条，回退 %d 条：%v\n由引擎完成的步骤：%v", total, failed, count, reasons, used)
 }
 
-// TestProcessEngineSegments 核对组合算子展开、脚本分段、未声明字段与唯一键。脚本在两种模式下都只执行一次。
+// TestProcessEngineSegments 核对组合算子展开、脚本分段、未声明字段与唯一键。每个脚本只执行一次。
 func TestProcessEngineSegments(t *testing.T) {
 	socket := processSocket(t)
 	input, resolve := processInputs(3, 30)
@@ -684,19 +681,20 @@ func TestProcessEngineSegments(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls = 0
-		want, wantErr, _ := processOnce(t, "off", socket, input, args, resolve)
-		once := calls
-		for _, mode := range []string{"on", "dual"} {
-			calls = 0
-			got, gotErr, reports := processOnce(t, mode, socket, input, args, resolve)
-			sameProcessed(t, mode+c.steps, want, got, wantErr, gotErr)
-			if wantErr != nil || calls != once || len(reports) != c.segments {
-				t.Fatal(mode, c.steps, wantErr, calls, reports)
-			}
-			for _, r := range reports {
-				if r.Reason != "" || r.Mismatch != "" {
-					t.Error(mode, c.steps, r)
-				}
+		got, err, reports := processOnce(t, socket, input, args, resolve)
+		expectedCalls := 0
+		if strings.Contains(c.steps, echo) {
+			expectedCalls = 1
+		}
+		if err != nil || got == nil || calls != expectedCalls || len(reports) != c.segments {
+			t.Fatal(c.steps, err, calls, reports)
+		}
+		if strings.Contains(c.steps, composite) && len(got.Rows) > 2 {
+			t.Fatal(c.steps, got.Rows)
+		}
+		for _, r := range reports {
+			if r.Engine != "datafusion" || r.Reason != "" {
+				t.Fatal(c.steps, r)
 			}
 		}
 	}
@@ -711,14 +709,13 @@ func TestProcessEngineSegments(t *testing.T) {
 		if err := set.bind(args.Steps); err != nil {
 			t.Fatal(err)
 		}
-		want, wantErr, _ := processOnce(t, "off", socket, many, args, resolve)
-		got, gotErr, reports := processOnce(t, "on", socket, many, args, resolve)
-		sameProcessed(t, code, want, got, wantErr, gotErr)
-		if wantErr == nil || reports[0].Reason != "" {
-			t.Fatal(code, wantErr, reports)
+		got, err, reports := processOnce(t, socket, many, args, resolve)
+		var stepErr *processStepError
+		if got != nil || !errors.As(err, &stepErr) || stepErr.index != 2 || len(reports) != 1 || reports[0].Reason != "" {
+			t.Fatal(code, err, reports)
 		}
 	}
-	// 未声明的字段照常随行保留；空数据时现有引擎报字段不存在，引擎须给出同样的结论。
+	// 未声明的字段随行保留，空数据时应报字段不存在。
 	loose := input
 	loose.Columns, loose.keys = processColumns("城市"), keyTracker{}
 	for _, steps := range []string{`{"op":"filter","conditions":[{"field":"月2","op":"gt","value":4}]}`, `{"op":"filter","conditions":[{"field":"城市","op":"eq","value":"无"}]},{"op":"filter","conditions":[{"field":"月2","op":"gt","value":4}]}`,
@@ -730,13 +727,15 @@ func TestProcessEngineSegments(t *testing.T) {
 			}
 		}
 		args := mcpProcessDatasetArgs{Steps: processSteps(t, steps)}
-		want, wantErr, _ := processOnce(t, "off", socket, loose, args, resolve)
-		got, gotErr, _ := processOnce(t, "on", socket, loose, args, resolve)
-		sameProcessed(t, "未声明 "+steps, want, got, wantErr, gotErr)
+		got, err, _ := processOnce(t, socket, loose, args, resolve)
+		shouldFail := strings.Contains(steps, "无") || strings.Contains(steps, "derive")
+		if (err != nil) != shouldFail || !shouldFail && got == nil {
+			t.Fatal(steps, err)
+		}
 	}
 }
 
-// TestProcessEngineSavedPlans 重算本地历史预览中三个加工结果的步骤（2026-12-25 查得，都含 window），不允许回退。
+// TestProcessEngineSavedPlans 重算本地历史预览中三个加工结果的步骤（2026-12-25 查得，都含 window）。
 // 历史记录没有保存输入数据，这里用相同字段的合成数据。
 func TestProcessEngineSavedPlans(t *testing.T) {
 	socket := processSocket(t)
@@ -762,27 +761,48 @@ func TestProcessEngineSavedPlans(t *testing.T) {
 		{stores, `{"op":"aggregate","groupBy":["storeId","storeName","region"],"metrics":[{"op":"sum","alias":"销售额合计","field":"sales"},{"op":"sum","alias":"订单数合计","field":"orderCount"}]},` + share("销售额合计")},
 	} {
 		args := mcpProcessDatasetArgs{Steps: processSteps(t, c.steps)}
-		want, wantErr, _ := processOnce(t, "off", socket, c.input, args, nil)
-		got, gotErr, reports := processOnce(t, "on", socket, c.input, args, nil)
-		sameProcessed(t, c.steps, want, got, wantErr, gotErr)
-		if wantErr != nil || len(reports) != 1 || reports[0].Reason != "" {
-			t.Error(c.steps, wantErr, reports)
+		got, err, reports := processOnce(t, socket, c.input, args, nil)
+		expected := 3
+		if len(c.input.Rows) == 6 {
+			expected = 6
+		}
+		if err != nil || len(got.Rows) != expected || len(reports) != 1 || reports[0].Reason != "" || reports[0].Engine != "datafusion" {
+			t.Fatal(c.steps, err, reports)
+		}
+		total := 0.0
+		last := 101.0
+		for _, row := range got.Rows {
+			share, err := strconv.ParseFloat(fmt.Sprint(row["销售额占比"]), 64)
+			if err != nil || share > last {
+				t.Fatal(row, err)
+			}
+			total += share
+			last = share
+		}
+		if total < 99.96 || total > 100.04 {
+			t.Fatal("份额之和", total)
 		}
 	}
 }
 
-// TestProcessEngineLimits 用较小的内存配额使关联改用可溢写的方式，结果与血缘仍须一致；临时空间不足时回退。
+// TestProcessEngineLimits 用较小的内存配额使关联改用可溢写的方式，结果与血缘仍须一致；临时空间不足时不得交付部分结果。
 func TestProcessEngineLimits(t *testing.T) {
 	socket := processSocket(t)
 	input, resolve := processMeasureInput(30000)
 	for name, steps := range processMeasureCases {
 		args := mcpProcessDatasetArgs{Steps: processSteps(t, steps)}
-		want, wantErr, _ := processOnce(t, "off", socket, input, args, resolve)
+		t.Setenv("RULEHUB_DATAFUSION_TEMP_MIB", "512")
+		t.Setenv("RULEHUB_DATAFUSION_MEMORY_MIB", "256")
+		want, wantErr, _ := processOnce(t, socket, input, args, resolve)
 		for _, limit := range []struct{ memory, temp, reason string }{{"6", "512", ""}, {"256", "1", "临时空间不足"}} {
 			t.Setenv("RULEHUB_DATAFUSION_MEMORY_MIB", limit.memory)
 			t.Setenv("RULEHUB_DATAFUSION_TEMP_MIB", limit.temp)
-			got, gotErr, reports := processOnce(t, "on", socket, input, args, resolve)
-			sameProcessed(t, name, want, got, wantErr, gotErr)
+			got, gotErr, reports := processOnce(t, socket, input, args, resolve)
+			if gotErr == nil {
+				sameProcessed(t, name, want, got, wantErr, gotErr)
+			} else if got != nil || !strings.Contains(reports[0].Reason, "不足") {
+				t.Error(name, gotErr, reports)
+			}
 			t.Log(name, limit.memory, limit.temp, reports[0].Engine, reports[0].Reason)
 			if limit.reason != "" && !strings.Contains(reports[0].Reason, limit.reason) {
 				t.Error(name, limit, reports)
@@ -791,66 +811,18 @@ func TestProcessEngineLimits(t *testing.T) {
 	}
 }
 
-// TestProcessEngineFallback 不依赖服务：默认不接触服务，服务不可用时交付现有结果，取消时不再改用现有引擎。
-func TestProcessEngineFallback(t *testing.T) {
+// TestProcessEngineUnavailable 服务不可用和调用者取消时均不交付数据。
+func TestProcessEngineUnavailable(t *testing.T) {
 	input, resolve := processInputs(5, 20)
-	args := mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, cityTotals+","+sortTotals)}
-	want, wantErr, reports := processOnce(t, "", "/nonexistent/s", input, args, resolve)
-	if wantErr != nil || len(reports) != 0 {
-		t.Fatal(wantErr, reports)
-	}
-	for _, mode := range []string{"on", "dual"} {
-		got, err, reports := processOnce(t, mode, "/nonexistent/s", input, args, resolve)
-		sameProcessed(t, mode, want, got, nil, err)
-		if len(reports) != 1 || reports[0].Engine != "legacy" || reports[0].Compared || !strings.Contains(reports[0].Reason, "不可用") {
-			t.Fatal(mode, reports)
-		}
-	}
-	if _, _, reports = processOnce(t, "bad", "/nonexistent/s", input, args, resolve); len(reports) != 0 {
-		t.Fatal(reports)
-	}
-	if _, _, reports = processOnce(t, "on", "", input, args, resolve); len(reports) != 0 {
-		t.Fatal(reports)
+	args := mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, processMeasureCases["aggregate"])}
+	out, err, reports := processOnce(t, "/missing/s", input, args, resolve)
+	if err == nil || out != nil || len(reports) != 1 || !strings.Contains(reports[0].Reason, "不可用") {
+		t.Fatal(err, reports)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	args.ctx = ctx
-	if _, err, _ := processOnce(t, "on", "/nonexistent/s", input, args, resolve); !errors.Is(err, context.Canceled) {
+	if _, err, _ := processOnce(t, "/missing/s", input, args, resolve); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
-	}
-}
-
-// TestProcessDifference 核对比对本身能发现差异，包括只有类型、次序或血缘不同的情况。
-func TestProcessDifference(t *testing.T) {
-	t.Setenv("RULEHUB_DATAFUSION_PROCESS", "")
-	build := func() *processState {
-		input, resolve := processInputs(5, 20)
-		st := &processState{input: "d1", source: "d1", columns: input.Columns, names: map[string]string{}}
-		for i, r := range input.Rows {
-			st.rows = append(st.rows, processedRow{data: r, src: []int{i + 1}})
-		}
-		args := mcpProcessDatasetArgs{Steps: processSteps(t, cityTotals+","+sortTotals+`,{"op":"limit","count":3}`)}
-		if err := st.run(args, resolve, nil); err != nil {
-			t.Fatal(err)
-		}
-		return st
-	}
-	if where := processDifference(build(), build(), false); where != "" {
-		t.Fatal(where)
-	}
-	for want, change := range map[string]func(*processState){
-		"取值":     func(s *processState) { s.rows[1].data["笔数"] = fmt.Sprint(s.rows[1].data["笔数"]) },
-		"来源行":    func(s *processState) { s.rows[0].src = s.rows[0].src[1:] },
-		"关联来源":   func(s *processState) { s.rows[0].joined = map[string][]int{"d2": {1}} },
-		"步骤记录 2": func(s *processState) { s.logs[1].OutputRows++ },
-		"截取前的来源": func(s *processState) { s.cut.before = s.cut.before[1:] },
-		"列":      func(s *processState) { s.columns[0].Type = "x" },
-		"截取并列":   func(s *processState) { s.ties.found = &limitTie{Count: 99} },
-	} {
-		got := build()
-		change(got)
-		if where := processDifference(build(), got, false); !strings.HasPrefix(where, want) {
-			t.Errorf("%s：得到 %q", want, where)
-		}
 	}
 }

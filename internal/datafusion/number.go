@@ -15,7 +15,7 @@ import (
 // MaxDigits 是 DataFusion 的 DECIMAL 能承载的最大总位数。
 const MaxDigits = 76
 
-// Unsupported 表示暂由现有引擎执行，不是业务错误。原因只含算子和类型，不含数据取值。
+// Unsupported 表示无法生成符合预算或类型约束的查询。原因只含算子和类型，不含数据取值。
 type Unsupported struct{ reason string }
 
 // Error 返回可写入诊断的原因。

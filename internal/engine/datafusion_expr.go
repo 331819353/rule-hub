@@ -62,7 +62,7 @@ func dfNumber(v dfValue) (dfValue, error) {
 // dfPair 统一两个操作数的写法，供比较、NULLIF 与 IS DISTINCT FROM 使用。
 func dfPair(a, b dfValue) (string, string, error) {
 	if a.opaque || b.opaque {
-		return "", "", dfNo("时间戳比较")
+		return dfInstant(a.sql), dfInstant(b.sql), nil
 	}
 	if relNumber(a.kind) || relNumber(b.kind) {
 		a, err := dfNumber(a)
@@ -72,7 +72,11 @@ func dfPair(a, b dfValue) (string, string, error) {
 		if b, err = dfNumber(b); err != nil {
 			return "", "", err
 		}
-		return datafusion.Align(a.number(), b.number())
+		left, right, err := datafusion.Align(a.number(), b.number())
+		if err != nil {
+			return "rh_key(" + dfRat(a) + ")", "rh_key(" + dfRat(b) + ")", nil
+		}
+		return left, right, nil
 	}
 	return a.sql, b.sql, nil
 }
@@ -102,14 +106,23 @@ func dfUnify(kind string, vs []dfValue) ([]dfValue, error) {
 }
 
 // expr 编译一个表达式。prefix 为列所在表的别名前缀。
-// fail 记录该行会不会触发除零，并遵守现有引擎的短路规则：没有求值的分支不报错。
+// fail 记录该行会不会触发除零，并遵守原有的短路规则：没有求值的分支不报错。
 func (c *dfCompiler) expr(x *relExpr, cols []dfColumn, prefix string) (dfValue, error) {
 	switch x.op {
 	case "field":
 		f := cols[x.index]
-		v := dfValue{kind: f.Type, sql: prefix + "c" + strconv.Itoa(x.index), n: f.n, d: f.d, opaque: f.opaque}
+		i := x.index
+		if prefix == "join" {
+			if i < c.joinAt {
+				prefix = "l."
+			} else {
+				prefix = "r."
+				i -= c.joinAt
+			}
+		}
+		v := dfValue{kind: f.Type, sql: prefix + "c" + strconv.Itoa(i), n: f.n, d: f.d, opaque: f.opaque}
 		if f.ratio {
-			v.den = prefix + "d" + strconv.Itoa(x.index)
+			v.den = prefix + "d" + strconv.Itoa(i)
 		}
 		return v, nil
 	case "literal":
@@ -142,6 +155,8 @@ func dfLiteral(x *relExpr) (dfValue, error) {
 		}
 	case bool:
 		return dfValue{kind: "boolean", sql: strings.ToUpper(strconv.FormatBool(v))}, nil
+	case relTimestamp:
+		return dfValue{kind: x.kind, sql: dfText(v.String()), opaque: true}, nil
 	case string:
 		return dfValue{kind: x.kind, sql: dfText(v)}, nil
 	case *big.Rat:
@@ -233,15 +248,15 @@ func dfApply(x *relExpr, args []dfValue) (dfValue, error) {
 			return a, nil
 		}
 	}
-	return out, dfNo("函数 %s", x.op)
+	return dfExtended(x, out, args)
 }
 
-// dfMember 编译 IN 与 BETWEEN。成员本身可能报错时求值次序会影响结果，交由现有引擎处理。
+// dfMember 编译 IN 与 BETWEEN。按顺序记录可能的错误，已能确定结论时跳过后续的错误。
 func dfMember(op string, out dfValue, args []dfValue) (dfValue, error) {
-	for _, a := range args[1:] {
-		if a.fail != "" {
-			return out, dfNo("%s 的成员含除法", op)
-		}
+	out.fail = args[0].fail
+	stop := "TRUE"
+	if op == "between" {
+		stop = "FALSE"
 	}
 	compare := func(sign string, b dfValue) (string, error) {
 		if args[0].kind == "null" || b.kind == "null" {
@@ -259,6 +274,20 @@ func dfMember(op string, out dfValue, args []dfValue) (dfValue, error) {
 		text, err := compare(sign, b)
 		if err != nil {
 			return out, err
+		}
+		if b.fail != "" {
+			fail := b.fail
+			if len(parts) > 0 {
+				join := " OR "
+				if op == "between" {
+					join = " AND "
+				}
+				fail = "((" + strings.Join(parts, join) + ") IS NOT " + stop + " AND " + fail + ")"
+			}
+			out.fail = dfAny(out.fail, fail)
+			if len(out.fail) > datafusion.MaxSQL {
+				return out, dfNo("成员表达式过长")
+			}
 		}
 		parts = append(parts, text)
 	}
@@ -304,11 +333,7 @@ func dfChoose(x *relExpr, args []dfValue) (dfValue, error) {
 			when = append(when, "("+a.sql+" IS NOT NULL)")
 		}
 	}
-	for _, v := range values {
-		if v.opaque {
-			return out, dfNo("条件结果为时间戳")
-		}
-	}
+	out.opaque = x.kind == "timestamp"
 	values, err := dfUnify(x.kind, values)
 	if err != nil {
 		return out, err
@@ -393,6 +418,9 @@ func dfMath(op string, out dfValue, args []dfValue) (dfValue, error) {
 		x, err = x.Over(b.number())
 		// 任一操作数为空时结果为空，不报除零。
 		out.fail = dfAny(out.fail, "("+a.sql+" IS NOT NULL AND COALESCE("+b.sql+" = 0, FALSE))")
+	}
+	if err != nil && (a.den != "" || b.den != "") {
+		return dfSplit(out, dfScalar(op, dfRat(a), dfRat(b))), nil
 	}
 	return out.with(x), err
 }

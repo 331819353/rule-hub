@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math/big"
 	"slices"
@@ -163,7 +164,6 @@ func declareAssertionsTool() mcpToolDefinition {
 				"assertions": body{
 					"type":     "array",
 					"minItems": 1,
-					"maxItems": engine.MaxCardAssertions,
 					"items": body{
 						"type": "object",
 						"properties": body{
@@ -383,7 +383,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 								"heading":     body{"type": "string", "description": sectionHeadingGuide},
 								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
 								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
-								"items":       body{"type": "array", "items": body{"type": "string"}},
+								"items":       body{"type": "array", "items": body{"type": "string"}, "description": "段落或要点。同一板块既有文字又有表格时，表格单独占一条，写成完整的 <table>（首行用 th 写表头，不合并单元格），不要为表格另加板块；只有表格的板块用 layout=table"},
 								"columns":     body{"type": "array", "items": body{"type": "string"}},
 								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},
@@ -652,6 +652,7 @@ func (h *ruleConfigMCPHandler) mapForeignRefs(expr, own string) string {
 func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
 	opt := h.ruleOptimization()
 	out := make([]logicCardRef, 0, len(opt.LogicCards))
+	names := h.datasetNames()
 	for i, card := range opt.LogicCards {
 		ref := logicCardRef{ID: "L" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)}
 		for _, a := range card.Assertions {
@@ -702,6 +703,7 @@ func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
 				ref.Assertions, ref.AssertionSource = declared, "agent"
 			}
 		}
+		ref.Combined = combinedDatasets(card, ref.Datasets, names)
 		out = append(out, ref)
 	}
 	return out
@@ -758,6 +760,10 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 			if a.DatasetID != "" {
 				check["dataset"] = a.DatasetID
 			}
+			// 合计按列名核对，设计者须知道结果列应叫什么，否则换个名称就无法检查。
+			if a.Kind == engine.AssertionTotal && a.ResultField != "" {
+				check["resultField"] = a.ResultField
+			}
 			checks = append(checks, check)
 		}
 		entry["assertions"] = checks
@@ -777,6 +783,9 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 			checks = append(checks, body{"id": st.ID, "kind": st.Kind, "description": st.Description, "dataset": st.DatasetID, "objects": names})
 		}
 		entry["statements"] = checks
+	}
+	if together := ref.together(); len(together) > 0 {
+		entry["combine"] = combinedNotice(together)
 	}
 	h.cardKind(entry, ref.Card)
 	return entry
@@ -1183,7 +1192,9 @@ func (h *ruleConfigMCPHandler) chainCardRefs() []logicCardRef {
 			refs = append(refs, logicCardRef{ID: "S" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)})
 		}
 	}
-	return append(refs, h.metricCardRefs()...)
+	refs = append(refs, h.metricCardRefs()...)
+	h.markMerged(refs)
+	return refs
 }
 
 // runVerification checks the current processing against the rules that belong
@@ -1221,6 +1232,11 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 		report.Status = verificationFailed
 	}
 	h.reportCalculationGaps(&report)
+	report.OffFlow, report.offFlowDetails = h.offFlow(processed, func(rule, dataset string) bool {
+		_, all := waivers[waiverKey(rule, "")]
+		_, one := waivers[waiverKey(rule, dataset)]
+		return all || one
+	})
 	return report
 }
 
@@ -1295,8 +1311,9 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 		return mcpToolOK(body{"ruleRef": ruleRef, "accepted": 0, "hint": ruleRef + " 已由独立复核确认没有可逐行核对的条件，无需声明断言，请直接加工。"})
 	case card.AssertionSource == "polish":
 		return mcpToolError(body{"error": fmt.Sprintf("%s 已有润色生成的断言，无需自行声明", ruleRef)})
-	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions:
-		return mcpToolError(body{"error": fmt.Sprintf("assertions must contain 1 to %d entries", engine.MaxCardAssertions)})
+	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions*max(1, len(card.Datasets)):
+		// 上限按数据集计算，跨数据集的规则才能为每个数据集都声明核对项。
+		return mcpToolError(body{"error": fmt.Sprintf("assertions must contain 1 to %d entries (%d per dataset)", engine.MaxCardAssertions*max(1, len(card.Datasets)), engine.MaxCardAssertions)})
 	}
 	h.mu.Lock()
 	for _, p := range h.processed {
@@ -1374,7 +1391,7 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 		if len(ref) == 0 {
 			continue
 		}
-		impl := implementReading(in, ref, onDs)
+		impl := implementReading(in, ref, onDs, partialTotals(in, ref, onDs))
 		for _, a := range onDs {
 			if res := evaluateAssertion(a, in, impl); res.Status == assertionFailed {
 				return mcpToolError(body{"error": fmt.Sprintf("声明的断言在数据集 %s 上自相矛盾：断言 %s「%s」与其余 rows_match/rows_exclude 筛选口径不一致（%s）。total 与 covers 的 conditions 必须完整包含该规则全部的筛选、排除与期间条件。", ds, a.ID, a.Description, res.Detail)})
@@ -1424,9 +1441,8 @@ func (h *ruleConfigMCPHandler) recordQuery(ds conclusionDatasetInput, res body) 
 		l.addColumnRows(rows, ds.Rows, ds.Columns, ledgerQuery, prefix)
 	}
 	h.mu.Lock()
-	if len(h.recorded)+len(l.entries) <= numberLedgerMaxEntries {
-		h.recorded = append(h.recorded, l.entries...)
-	}
+	// 每次查询至多返回 mcpQueryMaxLimit 行，总量受会话轮数限制；智能体亲眼看到的数字不能丢弃。
+	h.recorded = append(h.recorded, l.entries...)
 	h.mu.Unlock()
 }
 
@@ -1453,8 +1469,8 @@ func (h *ruleConfigMCPHandler) cachedColumnTotals(id string, columns []engine.Co
 
 // numberLedger assembles every number this execution may cite: thresholds in
 // the design and rules, dataset row counts and the sample rows the context
-// showed, the cells and row counts of active processed datasets, query
-// results, compute results, and the whole-column totals of the source and
+// showed, the cells and row counts of active processed datasets (only the
+// shown rows of long detail results, see ledgerRows), query results, compute results, and the whole-column totals of the source and
 // processed datasets. Raw rows the agent never saw are left out, so a figure
 // cannot be "traced" to an unrelated cell by coincidence.
 func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
@@ -1487,6 +1503,8 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 	processed := slices.Clone(h.processed)
 	recorded := slices.Clone(h.recorded)
 	h.mu.Unlock()
+	// 行数少的结果先登记：结论引用的多是汇总结果，台账接近上限时不能被排在前面的长结果挤掉。
+	slices.SortStableFunc(processed, func(a, b *processedDataset) int { return len(a.Rows) - len(b.Rows) })
 	for _, p := range processed {
 		if p.SupersededBy != "" {
 			continue
@@ -1497,11 +1515,14 @@ func (h *ruleConfigMCPHandler) numberLedger() *numberLedger {
 			l.add(big.NewRat(int64(step.InputRows), 1), ledgerProcessed, fmt.Sprintf("%s第 %d 步输入行数", prefix, step.Index))
 			l.add(big.NewRat(int64(step.OutputRows), 1), ledgerProcessed, fmt.Sprintf("%s第 %d 步输出行数", prefix, step.Index))
 		}
-		l.addColumnRows(p.Rows, p.Rows, p.Columns, ledgerProcessed, prefix)
+		l.addColumnRows(ledgerRows(p.Rows), p.Rows, p.Columns, ledgerProcessed, prefix)
 		l.addOverall(p.asInput(), ledgerProcessed, prefix)
 		l.entries = append(l.entries, h.cachedColumnTotals(p.ID, p.Columns, p.Rows, ledgerProcessed, prefix)...)
 	}
 	l.entries = append(l.entries, recorded...)
+	if l.dropped > 0 {
+		slog.Warn("number ledger full", "request_id", h.job.requestID, "title", h.job.title, "entries", len(l.entries), "dropped", l.dropped)
+	}
 	return l
 }
 
@@ -1981,7 +2002,7 @@ func (h *analysisTopicMCPHandler) conclusionTools() []mcpToolDefinition {
 								"heading":     body{"type": "string", "description": sectionHeadingGuide},
 								"designBasis": body{"type": "string", "description": "要求这个板块的设计思路原文片段（逐字摘录，或所对应的展示标题）；structureRequirement 要求时必填，仅供核对，不展示"},
 								"layout":      body{"type": "string", "enum": []string{"paragraphs", "bullets", "table"}},
-								"items":       body{"type": "array", "items": body{"type": "string"}},
+								"items":       body{"type": "array", "items": body{"type": "string"}, "description": "段落或要点。同一板块既有文字又有表格时，表格单独占一条，写成完整的 <table>（首行用 th 写表头，不合并单元格），不要为表格另加板块；只有表格的板块用 layout=table"},
 								"columns":     body{"type": "array", "items": body{"type": "string"}},
 								"rows":        body{"type": "array", "items": body{"type": "array", "items": body{"type": "string"}}},
 							},

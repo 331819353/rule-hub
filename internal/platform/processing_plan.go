@@ -96,6 +96,7 @@ type processingPlanHandler struct {
 	repeats    int
 	shown      map[string]string // 各步骤最近一次返回的摘要，内容不变时不再重复
 	warned     map[string]bool   // 已就空关联退回过一次的步骤
+	reminded   map[string]bool   // 已就步骤先后提醒过一次的用途
 	runs       int
 	rejections int
 	done       bool
@@ -103,7 +104,7 @@ type processingPlanHandler struct {
 
 // newProcessingPlanHandler 建立设计会话的处理器。
 func newProcessingPlanHandler(inner *ruleConfigMCPHandler) *processingPlanHandler {
-	return &processingPlanHandler{inner: inner, classes: inner.planClasses(), shown: map[string]string{}, warned: map[string]bool{}, confirmed: map[string]bool{}}
+	return &processingPlanHandler{inner: inner, classes: inner.planClasses(), shown: map[string]string{}, warned: map[string]bool{}, reminded: map[string]bool{}, confirmed: map[string]bool{}}
 }
 
 // planClasses 按字段、唯一键与适用规则把数据集归类，类与类内的顺序都与数据集顺序一致。
@@ -234,6 +235,11 @@ func (h *processingPlanHandler) context() body {
 	if h.independent {
 		return h.inner.fitUnitContext(payload)
 	}
+	if flows := h.inner.flowEntries(h.scopeLabel); len(flows) > 0 {
+		payload["datasetFlows"] = flows
+		payload["datasetFlowsNotice"] = "datasetFlows 是规则润色时按数据集整理、作者已看到的加工步骤：每种用途写明每行代表什么，steps 按应用先后排列，方括号内是依据的规则。" +
+			"设计须为每种用途给出对应的结果，并保持步骤齐全、先后一致；没有 merged 的用途由各数据集分别加工。具体条件与算式以 polishedRules 的规则原文为准。"
+	}
 	if requests := chartRequests(h.inner.job.design); len(requests) > 0 {
 		payload["chartRequests"] = requests
 		payload["chartRequestsNotice"] = "chartRequests 是设计思路中写明的图形要求，每一项都须有 card 相同的图形用途对应，并在 basis 中摘录 text；现有字段确实算不出时才写入 unmet。"
@@ -318,10 +324,18 @@ func (h *processingPlanHandler) condense(card body) {
 	}
 	var merged []body
 	datasets := map[string][]string{}
+	// 列名不同的合计分开列出，合并后仍须写明各自要求的结果列名。
+	identity := func(check body) string {
+		return fmt.Sprint(check["kind"], "|", check["description"], "|", check["resultField"])
+	}
 	for _, check := range checks {
-		key := fmt.Sprint(check["kind"], "|", check["description"])
+		key := identity(check)
 		if _, seen := datasets[key]; !seen {
-			merged = append(merged, body{"kind": check["kind"], "description": check["description"]})
+			entry := body{"kind": check["kind"], "description": check["description"]}
+			if name, ok := check["resultField"]; ok {
+				entry["resultField"] = name
+			}
+			merged = append(merged, entry)
 			datasets[key] = []string{}
 		}
 		if id, ok := check["dataset"].(string); ok {
@@ -329,7 +343,7 @@ func (h *processingPlanHandler) condense(card body) {
 		}
 	}
 	for _, check := range merged {
-		if ids := datasets[fmt.Sprint(check["kind"], "|", check["description"])]; len(ids) > 0 {
+		if ids := datasets[identity(check)]; len(ids) > 0 {
 			check["datasets"] = h.scopeLabel(ids)
 		}
 	}
@@ -467,8 +481,12 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 	if len(problems) > 0 {
 		out := body{"status": "failed", "errors": h.problemEntries(problems),
 			"notice": "以上步骤没有执行成功，其余步骤已保存在设计中。只修正并重新提交出错的步骤（沿用原名称），不要重交整份设计。"}
-		if missing := h.missing(plan, h.waived(nil)); len(missing) > 0 {
+		if missing := h.missing(plan, nil, h.waived(nil)); len(missing) > 0 {
 			out["missing"] = missing
+		}
+		if misplaced := misplacedVars(rawArgs); misplaced != "" {
+			out["varsNotice"] = "vars 写在了 " + misplaced + "，平台没有读取。vars 须与 name、steps 并列，写在对应的那套步骤中"
+			slog.Info("plan vars misplaced", "request_id", h.inner.job.requestID, "where", misplaced)
 		}
 		h.log(ctx, plan, results, "errors", len(problems), started)
 		return mcpToolError(out)
@@ -482,10 +500,10 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 	report := scratch.runVerification()
 	h.gaps = scratch.stageGaps(&report)
 	failures := slices.DeleteFunc(slices.Clone(report.Failures), func(f verificationIssue) bool { return f.Code == "RULE_NOT_IMPLEMENTED" })
-	missing := h.missing(plan, h.waived(scratch))
+	missing := h.missing(plan, scratch, h.waived(scratch))
 	var outputs []string
 	if !h.independent {
-		outputs = h.outputProblems(scratch, plan, built)
+		outputs = append(h.outputProblems(scratch, plan, built), h.flowProblems(&report)...)
 	}
 	issues := len(failures) + len(missing) + len(outputs)
 	h.passed = issues == 0
@@ -518,6 +536,18 @@ func (h *processingPlanHandler) run(ctx context.Context, rawArgs json.RawMessage
 	}
 	h.log(ctx, plan, results, out["status"].(string), issues, started)
 	return mcpToolOK(out)
+}
+
+// flowProblems 对没有按整理的步骤加工的用途提醒一次；再次执行仍不一致时采用现有设计，由结论标明。调用方须持有 h.mu。
+func (h *processingPlanHandler) flowProblems(report *verificationReport) []string {
+	var out []string
+	for i, name := range report.OffFlow {
+		if key := name + "\n" + report.offFlowDetails[i]; !h.reminded[key] {
+			h.reminded[key] = true
+			out = append(out, report.offFlowDetails[i])
+		}
+	}
+	return out
 }
 
 // planRepeatsMost 是相同未通过项再次出现几次后不再要求重做。
@@ -794,6 +824,76 @@ func (r *planRun) result(name, source string) (string, string) {
 	return id, problem
 }
 
+// misplacedVars 指出写错位置的 vars：整份设计的顶层，或某个步骤之内。解码会忽略多余的键，不说明就只能看到「没有给出」。
+func misplacedVars(rawArgs json.RawMessage) string {
+	var args struct {
+		Vars    json.RawMessage `json:"vars"`
+		Recipes []struct {
+			Name  string `json:"name"`
+			Steps []struct {
+				Vars json.RawMessage `json:"vars"`
+			} `json:"steps"`
+		} `json:"recipes"`
+	}
+	if json.Unmarshal(rawArgs, &args) != nil {
+		return ""
+	}
+	var where []string
+	if len(args.Vars) > 0 {
+		where = append(where, "参数顶层")
+	}
+	for _, recipe := range args.Recipes {
+		for i, step := range recipe.Steps {
+			if len(step.Vars) > 0 {
+				where = append(where, fmt.Sprintf("「%s」的第 %d 步", recipe.Name, i+1))
+			}
+		}
+	}
+	return strings.Join(where, "、")
+}
+
+// placeholders 合并适用于 source 的占位内容。键的写法与 datasets 相同（类、数据集编号或名称），范围小的优先：
+// 类的内容先填，单个数据集写明的覆盖它。认不出的键不适用于任何数据集，由 placeholderHint 告知。
+func (h *processingPlanHandler) placeholders(given map[string]map[string]any, source string) map[string]any {
+	type match struct {
+		key  string
+		size int
+	}
+	var found []match
+	for _, key := range slices.Sorted(maps.Keys(given)) {
+		if ids, problem := h.scopeIDs([]string{key}); problem == "" && slices.Contains(ids, source) {
+			found = append(found, match{key, len(ids)})
+		}
+	}
+	slices.SortStableFunc(found, func(a, b match) int { return b.size - a.size })
+	vars := map[string]any{}
+	for _, m := range found {
+		maps.Copy(vars, given[m.key])
+	}
+	return vars
+}
+
+// placeholderHint 说明这套步骤实际收到了哪些 vars 键，以及其中认不出的键，便于直接改对而不是反复重交。
+func (h *processingPlanHandler) placeholderHint(given map[string]map[string]any) string {
+	if len(given) == 0 {
+		return "。这套步骤没有收到 vars；重新提交步骤时须连同 vars 一起写全"
+	}
+	var known, unknown []string
+	for _, key := range slices.Sorted(maps.Keys(given)) {
+		label := key + "（" + strings.Join(slices.Sorted(maps.Keys(given[key])), "、") + "）"
+		if _, problem := h.scopeIDs([]string{key}); problem == "" {
+			known = append(known, label)
+		} else {
+			unknown = append(unknown, label)
+		}
+	}
+	out := "。已收到的 vars：" + strings.Join(known, "；")
+	if len(unknown) > 0 {
+		out += "。无法识别的键：" + strings.Join(unknown, "；") + "，键须是类或数据集编号，占位内容写在各编号之下"
+	}
+	return out
+}
+
 // build 在一个数据集上执行一套步骤：把 input 与 with 的步骤名称换成该数据集的结果编号，再按单个加工执行。
 func (r *planRun) build(step planStep, source string) (string, string) {
 	input := source
@@ -804,14 +904,7 @@ func (r *planRun) build(step planStep, source string) (string, string) {
 		}
 		input = id
 	}
-	// 类的占位内容先填，数据集单独写明的优先。
-	vars := map[string]any{}
-	for _, class := range r.h.classes {
-		if slices.Contains(class.Datasets, source) {
-			maps.Copy(vars, step.Vars[class.ID])
-		}
-	}
-	maps.Copy(vars, step.Vars[source])
+	vars := r.h.placeholders(step.Vars, source)
 
 	steps := slices.Clone(step.steps)
 	for i, value := range steps {
@@ -834,6 +927,11 @@ func (r *planRun) build(step planStep, source string) (string, string) {
 		name += recipeSeparator + in.Name
 	}
 	result, problem := r.scratch.processBatchEntry(processBatchItem{Dataset: input, Name: name, Vars: vars}, name, steps, nil, r.scopes)
+	if strings.HasPrefix(problem, missingPlaceholders) {
+		hint := r.h.placeholderHint(step.Vars)
+		slog.Info("plan placeholders missing", "request_id", r.h.inner.job.requestID, "recipe", step.Name, "dataset", source, "problem", problem, "received", hint)
+		problem += hint
+	}
 	if problem != "" {
 		return "", problem
 	}
@@ -933,7 +1031,8 @@ func (h *processingPlanHandler) waived(scratch *ruleConfigMCPHandler) func(rule,
 }
 
 // missing 对照规则的适用范围列出设计没有落实的部分，口径与核验的 RULE_NOT_IMPLEMENTED 相同。
-func (h *processingPlanHandler) missing(plan []planStep, waived func(rule, dataset string) bool) []body {
+// scratch 为 nil 表示还没有执行，无从得知关联了哪些数据集，此时须先合计的规则落实一处即不列出。
+func (h *processingPlanHandler) missing(plan []planStep, scratch *ruleConfigMCPHandler, waived func(rule, dataset string) bool) []body {
 	covered := map[string]bool{}
 	for _, step := range plan {
 		for _, value := range step.steps {
@@ -950,19 +1049,28 @@ func (h *processingPlanHandler) missing(plan []planStep, waived func(rule, datas
 	for _, in := range h.inner.job.inputs {
 		filled[in.ID] = len(in.Rows) > 0
 	}
+	cards := h.inner.chainCardRefs()
+	var active []*processedDataset
+	if scratch != nil {
+		active = slices.DeleteFunc(slices.Clone(scratch.processed), func(p *processedDataset) bool { return p.SupersededBy != "" })
+	}
 	var out []body
-	for _, ref := range h.inner.chainCardRefs() {
+	for _, ref := range cards {
 		if ref.Card.Rendered() {
+			continue
+		}
+		implemented := slices.ContainsFunc(ref.Datasets, func(id string) bool { return covered[ref.ID+"|"+id] })
+		if scratch == nil && len(ref.together()) > 0 && implemented {
 			continue
 		}
 		var ids []string
 		for _, id := range ref.Datasets {
-			if filled[id] && !covered[ref.ID+"|"+id] && !waived(ref.ID, id) {
+			if filled[id] && !covered[ref.ID+"|"+id] && !waived(ref.ID, id) && !coveredByCombined(active, cards, ref, id) {
 				ids = append(ids, id)
 			}
 		}
 		// 独立重算没有申报豁免的机会，规则在任一数据集上落实即可。
-		if h.independent && slices.ContainsFunc(ref.Datasets, func(id string) bool { return covered[ref.ID+"|"+id] }) {
+		if h.independent && implemented {
 			continue
 		}
 		if len(ids) > 0 {
