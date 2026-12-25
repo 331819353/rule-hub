@@ -8,6 +8,8 @@
 
 本文约定 Rule Hub 的核心模块边界、持久化模型、统一结果表连接器、DeerFlow 规则润色、双域 `Skills + MCP + Service` 实现以及并发发布语义。系统全景见[项目架构](project-architecture.md)，HTTP 与 MCP 协议细节见[接口文档](api-contract.md)，前端交互见[产品设计](product-design.md)。
 
+明细链与加工步骤可分别选用 DataFusion 计算，默认都关闭。修改加工步骤的计算规则时，须同时改 `process_compile.go`、`process_analysis.go` 或 `process_expr.go`，并补差分用例。数据集查询共用这些代码。算子对照、开发约束与差分测试见[接入方案](datafusion-migration.md)。新增或修改明细算子时，须同时登记迁移状态，否则 `TestDataFusionLibraryCoverage` 不通过。
+
 ## 核心模块与分层职责
 
 | 分层 | 代码位置 | 职责 |
