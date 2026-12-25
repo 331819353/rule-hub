@@ -24,12 +24,12 @@ docker image ls
 docker context show
 docker ps --filter network=mock-data
 scripts/rulehub-compose config --services
-scripts/rulehub-compose build scripts agent rulehub
-scripts/rulehub-compose up -d --no-deps --no-build --wait scripts agent rulehub
+scripts/rulehub-compose build datafusion scripts agent rulehub
+scripts/rulehub-compose up -d --no-deps --no-build --wait datafusion scripts agent rulehub
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-Compose 只管理 `rulehub`、智能体 `agent` 和无网络的脚本执行器 `scripts`。平台库使用 OrbStack 机器 `db-postgresql`（`192.168.139.229:5432`）的 `p_rulehub__local`，Redis 使用 `db-redis`（`192.168.139.90:6379`）分配给 `rulehub:local` 的逻辑库，编号以 `.env` 为准。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
+Compose 管理 `rulehub`、[算子计算服务 `datafusion`](docs/datafusion-migration.md)、智能体 `agent` 和无网络的脚本执行器 `scripts`。平台库使用 OrbStack 机器 `db-postgresql`（`192.168.139.229:5432`）的 `p_rulehub__local`，Redis 使用 `db-redis`（`192.168.139.90:6379`）分配给 `rulehub:local` 的逻辑库，编号以 `.env` 为准。保留原有连接密钥及智能体状态卷。已有配置无需覆盖。新工作目录请参阅[部署说明](docs/deployment-guide.md)及[配置样例](.env.example)。
 
 本机管理台使用 [18080 端口](http://127.0.0.1:18080)，其他部署以 `RULEHUB_HTTP_PORT` 为准，默认 8080。
 

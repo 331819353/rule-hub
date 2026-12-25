@@ -23,22 +23,23 @@ if [ -x "$HOME/.orbstack/bin/docker" ]; then export PATH="$HOME/.orbstack/bin:$P
 docker image ls
 docker context show
 docker network inspect mock-data --format '{{.Name}}'
-docker inspect --format '{{.Name}} {{.State.Health.Status}}' mock-redis
+orb info db-postgresql
+orb info db-redis
 docker volume inspect --format '{{.Name}}' rule-hub_rulehub-key rule-hub_agent-state
 scripts/rulehub-compose config --services
-scripts/rulehub-compose build scripts agent rulehub
-scripts/rulehub-compose up --no-deps --no-build -d --wait scripts agent rulehub
+scripts/rulehub-compose build datafusion scripts agent rulehub
+scripts/rulehub-compose up --no-deps --no-build -d --wait datafusion scripts agent rulehub
 scripts/rulehub-compose ps
 curl -fsS http://127.0.0.1:18080/healthz
 ```
 
-- Docker Compose 只管理 `rulehub`、`agent`（DeerFlow 智能体服务）和 `scripts`（无网络的脚本执行器）。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
+- Docker Compose 管理 `rulehub`、`datafusion`（算子计算服务）、`agent`（DeerFlow 智能体服务）和 `scripts`（无网络的脚本执行器）。只更新管理台或 Go 时，将构建与启动目标缩小为 `rulehub`。本机使用端口 18080，其他配置请按 `RULEHUB_HTTP_PORT` 调整。
 - 项目 `.env` 配置 `RULEHUB_DB_{HOST,PORT,NAME,USER}`、`RULEHUB_DB_SCHEMA` 和 `RULEHUB_REDIS_{HOST,PORT,DB,USER}`。本机实例使用 `192.168.139.229:5432` 的 `p_rulehub__local`，以及 `192.168.139.90:6379` 中由 `project redis rulehub local` 分配的逻辑库。环境代号取 `local`，与应用固定的缓存键前缀 `rulehub:local:` 一致。容器和宿主机使用相同地址，密码从共享连接文件读取。
 - 未使用本机覆盖配置时，部署环境提供 `RULEHUB_DB_PASSWORD`、`RULEHUB_REDIS_PASSWORD`，以 Compose secret 挂载给 Go。也可以在 `.env` 用 `RULEHUB_CREDENTIALS_ENV` 指定外部 env 文件的路径。默认编排仅使用应用网络。本机通过独立的 `compose.override.yaml` 接入既有网络，将外部凭据名映射为对应 secret，保持共享文件原样。不要将密码、带密码的 URL 或共用配置文件写入项目、镜像或前端。旧的 `RULEHUB_DATABASE_URL` 已停用。
 - 外部提供已有数据库、项目 Schema、扩展和项目内的建表权限。Go 在启动时按原来的[迁移脚本](../internal/platform/migration.sql)自动建表、建索引、升级已有结构并初始化缺少的游标密钥。修改 Schema 配置只会改变访问位置，不会复制或迁移原 Schema 的内容。业务数据源的连接和授权配置仍各自独立。
 - 智能体服务仅在容器内网监听 `http://agent:8092`，自身的表放在共享 PostgreSQL 的 `rulehub_agent` Schema（`RULEHUB_AGENT_POSTGRES_SCHEMA`），不使用 SQLite。本机应用的 Redis 使用分配到的逻辑库和 `rulehub:local:` 前缀，次日零点过期。缓存不可用时直接读取和计算，正式主题结论每次重新取数。嵌入式数据库重算保持 `off`。
-- `datafusion` 是可选的执行服务，默认不启动，也不出现在服务列表中。只有把 `RULEHUB_DATAFUSION`（明细链）或 `RULEHUB_DATAFUSION_PROCESS`（加工步骤）设为 `dual` 或 `on` 时才需要，构建与启动命令加上 `--profile datafusion`。说明与回滚见[接入方案](datafusion-migration.md)。
-- 核对服务列表中只有上述三个应用。共享数据库独立运行，应用更新不管理数据库的镜像、容器、端口或数据卷。保留已停用的专属数据库卷，避免清卷或清理孤立容器。
+- 内置算子必须连接 `datafusion`。计算服务与平台共用 Unix 套接字，升级时先启动计算服务，再启动平台。健康检查会运行固定聚合，`/healthz` 还会检查平台库。配置、失败处理与验证见[计算服务说明](datafusion-migration.md)。
+- 核对服务列表中只有上述四个应用。共享数据库独立运行，应用更新不管理数据库的镜像、容器、端口或数据卷。保留已停用的专属数据库卷，避免清卷或清理孤立容器。
 - 已有试点时运行 `python3 -B scripts/smoke_five_sources.py`。脚本核对平台库、Redis、三种业务连接、各数据集样本及样本缓存命中。单独的 `/healthz` 不能证明 Redis 已命中。
 
 ### 环境变量与配置矩阵
