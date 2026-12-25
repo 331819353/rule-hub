@@ -330,7 +330,7 @@ docker logs rule-hub-rulehub-1 2>&1 | grep -E 'INFO|ERROR|WARN' | grep -E '(rela
 mkdir -p ~/rulehub-dual-logs && docker logs -t rule-hub-rulehub-1 > ~/rulehub-dual-logs/$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
-**本次试运行**：2026-12-25 08:52（北京时间）开始，两个开关都是 `dual`，计划观察到 2027-01-01。期间从不含本分支代码的工作区重新部署 `rulehub`，会同时失去 DataFusion 代码、开关与容器日志。
+**本次试运行**：2026-12-25 08:52（北京时间）开始，两个开关都是 `dual`，计划观察到 2027-01-01。13:20 因加工设计改造重新部署，开关不变；此前约 4.5 小时的日志没有导出，次数须从 13:20 起重新统计。期间从不含本分支代码的工作区重新部署 `rulehub`，会同时失去 DataFusion 代码、开关与容器日志。
 
 以下命令在本分支的工作树根目录执行，执行前先导出日志，并确认没有进行中的分析任务。
 
@@ -506,10 +506,9 @@ go test -count=1 ./internal/platform -run 'ProcessEngine|ProcessDifference|Query
 | `rule-configuration` | 有一句要求「仍无法表达时停止相关结论」，与前文允许用 `request_operator` 提交开发需求相矛盾，已改为两者都无法实现时才停止 |
 | `rule-polish` | 不设计算子链，没有算子目录，不修改 |
 
-拆分建议（本轮不实施）：
+拆分建议：
 
-- `rule-configuration`（约 50 KB）中，第 76 至 85 行的步骤说明约 5 KB，其中语法部分与 `process_dataset` 的工具说明重复。建议语法只保留在工具说明中，Skill 只留选用判断，例如比率用 `ratio_of_sums`、并列名次用 `rank`。
-- 同一份 Skill 还含分组、分批、汇总、接力等阶段的说明，多数会话用不到。建议随 `get_unit_context` 的 `stage.notice` 按阶段返回。
+- `rule-configuration` 中的加工、分组与接力说明已随加工设计改造移除：步骤语法只在 `run_processing_plan` 的工具说明中，选用判断在 `processing-plan` 技能中，撰写技能不再涉及算子。
 - `rule-polish`（约 37 KB）的断言写法约占一半，与算子无关。可以在草稿涉及固定文案时，再由 `get_polish_context` 返回表述断言的说明。
 - 拆分会改变模型看到的内容，应单独进行，并用既有案例比较前后结果。
 

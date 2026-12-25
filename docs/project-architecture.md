@@ -50,7 +50,7 @@ flowchart TD
         Skill7["skills/chain-recompute/SKILL.md"]
         Svc8["输出规划 MCP (/internal/v1/mcp/output-plan)"]
         Skill8["skills/output-plan/SKILL.md"]
-        Svc9["加工方案 MCP (/internal/v1/mcp/processing-plan)"]
+        Svc9["加工设计 MCP (/internal/v1/mcp/processing-plan)"]
         Skill9["skills/processing-plan/SKILL.md"]
     end
 
