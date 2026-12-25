@@ -330,6 +330,22 @@ docker logs rule-hub-rulehub-1 2>&1 | grep -E 'INFO|ERROR|WARN' | grep -E '(rela
 mkdir -p ~/rulehub-dual-logs && docker logs -t rule-hub-rulehub-1 > ~/rulehub-dual-logs/$(date +%Y%m%d-%H%M%S).log 2>&1
 ```
 
+**本次试运行**：2026-12-25 08:52（北京时间）开始，两个开关都是 `dual`，计划观察到 2027-01-01。期间从不含本分支代码的工作区重新部署 `rulehub`，会同时失去 DataFusion 代码、开关与容器日志。
+
+以下命令在本分支的工作树根目录执行，执行前先导出日志，并确认没有进行中的分析任务。
+
+只关闭加工步骤与数据集查询的比对：
+
+```bash
+RULEHUB_DATAFUSION=dual RULEHUB_DATAFUSION_PROCESS=off docker compose --env-file ~/.config/local-mock-db/connections.env --env-file ~/Documents/rule-hub/.env -f compose.yaml -f ~/Documents/rule-hub/compose.override.yaml --profile datafusion up -d --no-deps --no-build rulehub
+```
+
+恢复试运行之前的两个镜像：
+
+```bash
+docker tag rule-hub-rulehub:before-process-dual rule-hub-rulehub:latest && docker tag rule-hub-datafusion:before-process-dual rule-hub-datafusion:latest && RULEHUB_DATAFUSION=dual RULEHUB_DATAFUSION_PROCESS=off docker compose --env-file ~/.config/local-mock-db/connections.env --env-file ~/Documents/rule-hub/.env -f compose.yaml -f ~/Documents/rule-hub/compose.override.yaml --profile datafusion up -d --no-deps --no-build rulehub datafusion
+```
+
 ## 8. 差分测试
 
 启动执行服务后，设置 `RULEHUB_TEST_DATAFUSION_SOCKET` 运行：
