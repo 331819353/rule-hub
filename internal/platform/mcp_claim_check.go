@@ -91,7 +91,7 @@ func (h *claimCheckHandler) tools() []mcpToolDefinition {
 		"quote":          text("结论原文中的用语，须包含该处的 phrase，如「年内次低」"),
 		"kind":           body{"type": "string", "enum": []string{claimRank, claimCount, claimCompare, claimRelation, claimSkip}},
 		"dataset":        text("数据集编号"),
-		"steps":          body{"type": "array", "items": processStepSchema(), "description": "可选的准备步骤，写法与 process_dataset 相同，每步须有 op，如 {\"op\":\"filter\",\"conditions\":[{\"field\":\"月份\",\"op\":\"gte\",\"value\":\"2026-02\"}]}"},
+		"steps":          body{"type": "array", "items": processStepSchema(), "description": "可选的准备步骤，写法与加工步骤相同，每步须有 op，如 {\"op\":\"filter\",\"conditions\":[{\"field\":\"月份\",\"op\":\"gte\",\"value\":\"2026-02\"}]}"},
 		"subject":        body{"type": "object", "description": "rank 与 compare 必填：是哪个对象，字段到取值，定位唯一一行，如 {\"统计月份\":\"2026-02\"}；count 说明唯一的是谁时填写"},
 		"measure":        text("比较的字段"),
 		"order":          body{"type": "string", "enum": []string{"desc", "asc"}, "description": "rank：desc 从高到低，asc 从低到高"},

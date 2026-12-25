@@ -3,6 +3,7 @@ package platform
 import (
 	"strings"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -65,7 +66,7 @@ type topicConclusionReport struct {
 	Evidence   []topicConclusionEvidence   `json:"evidence,omitempty"`
 	StyledText map[string][]conclusionPart `json:"styledText,omitempty"`
 	// ProcessedDatasets are the processed result sets the unit analysis built
-	// with process_dataset, kept with the conclusion for preview and review.
+	// with its processing design, kept with the conclusion for preview and review.
 	// Internal only: the public conclusion payload never includes them.
 	ProcessedDatasets []processedDatasetSummary `json:"processedDatasets,omitempty"`
 	// ChainInputs maps the steps' dataset ids to the unit's datasets, kept
@@ -75,6 +76,8 @@ type topicConclusionReport struct {
 	ChainKeys map[string]datasetKey `json:"chainKeys,omitempty"`
 	// ChainOperators 是加工步骤调用的脚本算子完整定义，随预览保存，发布链路时一并封存（仅内部使用）。
 	ChainOperators []engine.CustomOperator `json:"chainOperators,omitempty"`
+	// Design 是本次编排采用的加工设计，随预览与链路保存（仅内部使用，见 internal/design）。
+	Design *design.Design `json:"design,omitempty"`
 	// Verification is the platform's check of that processing against the
 	// logic rules (internal only, like ProcessedDatasets).
 	Verification *verificationReport `json:"verification,omitempty"`

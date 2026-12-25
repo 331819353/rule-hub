@@ -183,7 +183,7 @@ func searchOperatorTool() mcpToolDefinition {
 	}
 	return mcpToolDefinition{
 		Name:        "search_operators",
-		Description: "按业务说法检索已发布的自订算子与组合算子，返回最相关的几个及其用法（step 可直接用于 process_dataset）。query 描述要做的处理与输出，不要只写字段名；换一种说法可以再查。",
+		Description: "按业务说法检索已发布的自订算子与组合算子，返回最相关的几个及其用法（step 可直接写入设计的 steps）。query 描述要做的处理与输出，不要只写字段名；换一种说法可以再查。",
 		InputSchema: body{"type": "object", "properties": body{
 			"query":    body{"type": "string", "description": "要做的处理，例如「按金额累计占比划分 ABC 等级」"},
 			"category": body{"type": "string", "enum": categories, "description": "可选：只查一个用途类别"},

@@ -29,7 +29,7 @@ func TestCompiledWritingJob(t *testing.T) {
 			t.Fatalf("tool %s must not be offered", tool.Name)
 		}
 	}
-	if res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d1","steps":[]}`)); !res.IsError {
+	if res := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[]}`)); !res.IsError {
 		t.Fatal("processing must be refused")
 	}
 	if payload, _ := h.call(t.Context(), "get_unit_context", nil).StructuredContent.(body); payload["dataStage"] != "compiled" {

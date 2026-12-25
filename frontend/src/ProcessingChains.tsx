@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { ArrowDownWideNarrow, Box, ClipboardList, Database, Link2, ListFilter, Sigma, SquareFunction, Table2, Target, Waypoints, Workflow, type LucideIcon } from 'lucide-react'
+import { ArrowDownWideNarrow, Box, ChartColumn, ClipboardList, Database, Download, Link2, ListFilter, Sigma, SquareFunction, Table2, Target, Waypoints, Workflow, type LucideIcon } from 'lucide-react'
 import { textValue } from './api'
+import { downloadText } from './download'
 import { Badge, Button, DialogHeading, numericColumn, Segmented, TableScroll } from './ui'
 import type { ProcessedDataset, ProcessedStep, ProcessingVerification } from './ProcessedDatasets'
 
@@ -12,7 +13,15 @@ type FlowStep = Omit<ProcessedStep, 'inputRows' | 'outputRows'> & { inputRows?: 
 type FlowDataset = Pick<ProcessedDataset, 'id' | 'name' | 'input' | 'source' | 'sourceName' | 'supersededBy' | 'joinedNames' | 'columns'> &
   { rowCount?: number; output?: string; steps: FlowStep[] }
 /** 一个链路版本的流程，由服务端从已发布的步骤还原。 */
-export type ChainFlow = { datasets: FlowDataset[]; names: Record<string, string>; rules?: ChainRule[]; note?: string }
+export type ChainFlow = { datasets: FlowDataset[]; names: Record<string, string>; rules?: ChainRule[]; note?: string; design?: ProcessingDesign }
+
+/** 加工设计中的一份输出，以及它用在哪些图形（charts）与结论问题（focuses）上。 */
+type DesignOutput = { from: string; grain: string[]; fields: string[]; charts: { intent: string; card?: string }[]; focuses: string[] }
+/** 加工设计：步骤执行前写明的输出与用途。yaml 是完整设计的文字形式，只供查看与导出。早于加工设计发布的链路没有。 */
+export type ProcessingDesign = { outputs: DesignOutput[]; unmet?: { basis: string; reason: string }[]; yaml: string }
+
+/** 结果名称由「步骤名 · 数据集名」组成，取出步骤名以对应设计中的输出，分隔符与服务端一致。 */
+const recipeOf = (name: string) => name.split(' · ')[0]
 
 /** 步骤的设计依据：规则（L、S）或设计思路中的指标（M），以及它服务的指标名称。 */
 export type ChainRule = { ruleRef: string; title: string; kind?: string; instruction?: string; metrics?: string[] }
@@ -261,13 +270,15 @@ type Chain = {
   /** 结果保留了原始明细，除列出的字段外还包含原始数据的其他字段。 */
   keepsDetail: boolean
   metrics: string[]; demands: string[]; rules: ChainRule[]; purpose: string
+  /** 设计中写明的用途；没有加工设计的旧链路为空。 */
+  use?: DesignOutput
 }
 
 /**
  * 整理出全部链路：每个最终输出一条，已被替换的加工结果不参与结论，不展示。未进入任何链路的规则另附原因。
  * rules 是编排时的规则与指标；编排后重新润色过（编号相同而标题不同）时编号可能已对不上，只采用编排记录中的标题。
  */
-function buildChains(items: FlowDataset[], verification: Pick<ProcessingVerification, 'rules'> | undefined, rules: ChainRule[], names: Map<string, string>) {
+function buildChains(items: FlowDataset[], verification: Pick<ProcessingVerification, 'rules'> | undefined, rules: ChainRule[], names: Map<string, string>, design?: ProcessingDesign) {
   const all = new Map(items.map(item => [item.id, item]))
   const named = new Map(names)
   for (const item of items) {
@@ -281,8 +292,10 @@ function buildChains(items: FlowDataset[], verification: Pick<ProcessingVerifica
   const known = new Map<string, ChainRule>([...recorded.map(rule => [rule.ruleRef, { ruleRef: rule.ruleRef, title: rule.title }] as const),
     ...(current ? rules : []).map(rule => [rule.ruleRef, rule] as const)])
   const used = items.filter(item => !item.supersededBy)
+  const useOf = new Map(design?.outputs.map(item => [item.from, item]))
   const consumed = consumedIds(used)
-  const finals = used.filter(item => !consumed.has(item.id))
+  // 有加工设计时以它写明的输出为准，不再从步骤中推断。
+  const finals = used.filter(item => design ? useOf.has(recipeOf(item.name)) : !consumed.has(item.id))
   const chains = (finals.length ? finals : used).map((target): Chain => {
     const segments = lineage(target, all)
     const labels = new Map(segments.flatMap(item => item.columns.map(column => [column.field, column.label || column.field])))
@@ -301,11 +314,12 @@ function buildChains(items: FlowDataset[], verification: Pick<ProcessingVerifica
     const groups = texts(grouping?.detail?.groupBy).map(label).join('、')
     const grain = !grouping ? '逐条列出明细' : groups ? `每个 ${groups} 一行` : '一行总计'
     const actions = [...new Set(steps.map(step => stageInfo[describeStep(step, label, name).stage].label))].join('、')
+    const use = useOf.get(recipeOf(target.name))
     return {
-      id: target.id, name: target.name || '输出数据集', target, segments, sources, outputs, metrics, rules: basis,
+      use, id: target.id, name: target.name || '输出数据集', target, segments, sources, outputs, metrics, rules: basis,
       keepsDetail: target.rowCount === undefined && !steps.some(step => ['aggregate', 'pivot', 'select'].includes(step.op) || step.title),
       demands: [...new Set(basis.flatMap(rule => rule.metrics ?? []))],
-      purpose: `读取${sources.map(item => `「${item}」`).join('、')}，经过${actions || '读取'}，得到「${target.name || '输出数据集'}」：${grain}${metrics.length ? `，提供 ${metrics.join('、')}` : ''}，供结论与图表使用。`,
+      purpose: `读取${sources.map(item => `「${item}」`).join('、')}，经过${actions || '读取'}，得到「${target.name || '输出数据集'}」：${grain}${metrics.length ? `，提供 ${metrics.join('、')}` : ''}${use ? '' : '，供结论与图表使用'}。`,
     }
   })
   const drawn = new Set(chains.flatMap(chain => chain.rules.map(rule => rule.ruleRef)))
@@ -362,6 +376,7 @@ function ChainStory({ chain, all, name }: { chain: Chain; all: Map<string, FlowD
         {chain.demands.length > 0 && <p>对应设计思路中的：{chain.demands.join('、')}</p>}</section>
       <section data-fact="purpose"><h4><Workflow size={16} aria-hidden="true" />作用</h4><p>{chain.purpose}</p></section>
     </div>
+    {chain.use && <section className="chain-uses"><h4><ChartColumn size={16} aria-hidden="true" />用在哪里</h4><DesignUses output={chain.use} /></section>}
     <section className="chain-basis"><h4><ClipboardList size={16} aria-hidden="true" />为什么这样设计</h4>
       {chain.rules.length ? <ul>{chain.rules.map(rule => <li key={rule.ruleRef}><span className="chain-ref">{rule.ruleRef}</span>
         <div><strong>{rule.title || '编排时的规则'}</strong>{rule.kind && <Badge>{ruleKinds[rule.kind] ?? rule.kind}</Badge>}{rule.instruction && <p>{rule.instruction}</p>}</div></li>)}</ul>
@@ -392,6 +407,33 @@ function ChainStory({ chain, all, name }: { chain: Chain; all: Map<string, FlowD
   </article>
 }
 
+/** 一份输出的用途：逐张列出图形，再列出结论要用它回答的问题。 */
+function DesignUses({ output }: { output: DesignOutput }) {
+  return <ul className="design-uses">
+    {output.charts.map((chart, index) => <li key={'chart' + index}><Badge tone="primary">{chart.card || '图形'}</Badge><span>{chart.intent}</span></li>)}
+    {output.focuses.map((focus, index) => <li key={'focus' + index}><Badge>结论</Badge><span>{focus}</span></li>)}
+  </ul>
+}
+
+/** 加工设计总览：每份输出从哪些数据得来、包含哪些字段、用在哪里，并可查看与导出完整设计。 */
+function DesignOverview({ design, chains, title }: { design: ProcessingDesign; chains: Chain[]; title: string }) {
+  const rows = design.outputs.map(output => ({ output, sources: [...new Set(chains.filter(chain => recipeOf(chain.name) === output.from).flatMap(chain => chain.sources))] }))
+  return <section className="design-overview" aria-label="加工设计">
+    <header><h4><ClipboardList size={16} aria-hidden="true" />加工设计</h4>
+      <Button className="compact-button" onClick={() => downloadText(`${title}-加工设计.yaml`, design.yaml, 'application/yaml')}><Download size={16} aria-hidden="true" />导出 YAML</Button></header>
+    <TableScroll label="加工设计的输出与用途"><table className="chain-outputs">
+      <thead><tr><th scope="col">输出</th><th scope="col">输入数据</th><th scope="col">输出字段</th><th scope="col">用在哪里</th></tr></thead>
+      <tbody>{rows.map(({ output, sources }) => <tr key={output.from}>
+        <td>{output.from}<small className="subline">{output.grain.length ? `每个 ${output.grain.join('、')} 一行` : '一行总计'}</small></td>
+        <td>{sources.length > 3 ? `${sources.slice(0, 3).join('、')} 等 ${sources.length} 个数据集` : sources.join('、') || '—'}</td>
+        <td>{output.fields.join('、')}</td><td><DesignUses output={output} /></td></tr>)}</tbody>
+    </table></TableScroll>
+    {!!design.unmet?.length && <div className="design-unmet"><strong>现有数据无法满足的要求</strong>
+      <ul>{design.unmet.map((gap, index) => <li key={index}>「{gap.basis}」：{gap.reason}</li>)}</ul></div>}
+    <details className="rule-flow-disclosure"><summary>查看完整设计（YAML）</summary><pre className="design-yaml">{design.yaml}</pre></details>
+  </section>
+}
+
 /** 全部链路：多个输出时左侧列出每条链路及其指标，右侧显示选中的一条。 */
 function ChainStories({ chains, all, name }: Pick<ReturnType<typeof buildChains>, 'chains' | 'all' | 'name'>) {
   const [selected, setSelected] = useState('')
@@ -406,13 +448,14 @@ function ChainStories({ chains, all, name }: Pick<ReturnType<typeof buildChains>
 }
 
 /** 已发布链路的完整说明；没有可展示的步骤时说明原因。 */
-export function ChainFlowDiagram({ flow }: { flow: ChainFlow }) {
-  const built = buildChains(flow.datasets, undefined, flow.rules ?? [], new Map(Object.entries(flow.names)))
-  return <>{flow.note && <p className="muted">{flow.note}</p>}<ChainStories {...built} /></>
+export function ChainFlowDiagram({ flow, title }: { flow: ChainFlow; title: string }) {
+  const built = buildChains(flow.datasets, undefined, flow.rules ?? [], new Map(Object.entries(flow.names)), flow.design)
+  return <>{flow.note && <p className="muted">{flow.note}</p>}{flow.design && <DesignOverview design={flow.design} chains={built.chains} title={title} />}<ChainStories {...built} /></>
 }
 
 /** 链路的文字概览：每个最终输出一条，先列出用到的全部数据集，再依次列出主线上的步骤名称。 */
 export function chainOutline(flow: ChainFlow): { sources: string[]; steps: string[] }[] {
+  const outputs = flow.design && new Set(flow.design.outputs.map(item => item.from))
   const consumed = consumedIds(flow.datasets)
   const byId = new Map(flow.datasets.map(item => [item.id, item]))
   const name = (id: string) => flow.names[id] || byId.get(id)?.name || id
@@ -428,7 +471,7 @@ export function chainOutline(flow: ChainFlow): { sources: string[]; steps: strin
       steps: [...input.steps, ...item.steps.map(step => describeStep(step, field => labels.get(field) ?? field, name).title)],
     }
   }
-  return flow.datasets.filter(item => !consumed.has(item.id)).map(item => {
+  return flow.datasets.filter(item => outputs ? outputs.has(recipeOf(item.name)) : !consumed.has(item.id)).map(item => {
     const line = trace(item.id, new Set())
     return { ...line, sources: [...new Set(line.sources)] }
   })
@@ -438,16 +481,17 @@ export function chainOutline(flow: ChainFlow): { sources: string[]; steps: strin
  * 「算子链路」对话框：说明每条链路服务哪些指标、有什么作用、依据哪些规则、逐步怎样加工、输出什么。
  * 数据来自本次结论记录的实际加工步骤，不是规则原文的推测。
  */
-function ChainDialog({ items, verification, rules, datasetNames, onClose }: ChainProps & { onClose: () => void }) {
+function ChainDialog({ items, verification, rules, datasetNames, design, title, onClose }: ChainProps & { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   useEffect(() => {
     const node = dialog.current
     if (node && !node.open) node.showModal()
   }, [])
-  const { skipped, ...built } = buildChains(items, verification, rules ?? [], datasetNames)
+  const { skipped, ...built } = buildChains(items, verification, rules ?? [], datasetNames, design)
   return <dialog className="dialog chain-dialog" ref={dialog} aria-labelledby={titleId} onClose={onClose}>
     <DialogHeading id={titleId} icon={Workflow}>算子链路</DialogHeading>
+    {design && <DesignOverview design={design} chains={built.chains} title={title} />}
     <ChainStories {...built} />
     {skipped.length > 0 && <section className="chain-basis chain-skipped" aria-label="未进入链路的规则">
       <h4>未进入链路的规则</h4>
@@ -456,7 +500,7 @@ function ChainDialog({ items, verification, rules, datasetNames, onClose }: Chai
   </dialog>
 }
 
-type ChainProps = { items: ProcessedDataset[]; verification?: ProcessingVerification; rules?: ChainRule[]; datasetNames: Map<string, string> }
+type ChainProps = { items: ProcessedDataset[]; verification?: ProcessingVerification; rules?: ChainRule[]; datasetNames: Map<string, string>; design?: ProcessingDesign; title: string }
 
 /** 打开算子链路的按钮；没有加工记录（尚未编排或正在编排）时不可点，并说明原因。 */
 export function ChainButton({ running, ...props }: ChainProps & { running: boolean }) {
@@ -501,7 +545,7 @@ export function ProcessedData({ items }: { items: ProcessedDataset[] }) {
   const [selected, setSelected] = useState('')
   const [page, setPage] = useState(0)
   const used = items.filter(item => !item.supersededBy)
-  const consumed = consumedIds(used)
+  const consumed = used.some(item => item.role) ? new Set(used.filter(item => item.role === 'intermediate').map(item => item.id)) : consumedIds(used)
   const ordered = [...used.filter(item => !consumed.has(item.id)), ...used.filter(item => consumed.has(item.id))]
   const dataset = ordered.find(item => item.id === selected) ?? ordered[0]
   if (!dataset) return null

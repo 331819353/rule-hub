@@ -74,10 +74,10 @@ func TestJoinRequiresLockedKey(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRuleConfigMCPHandler(keyedJob(t, nil, trendRow("A", "O1", "2026-11", "1"), trendRow("B", "O1", "2026-11", "2")))
-			if res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d2","steps":[`+tc.steps+`]}`)); res.IsError {
+			if res := h.processDataset(json.RawMessage(`{"dataset":"d2","steps":[` + tc.steps + `]}`)); res.IsError {
 				t.Fatal(res.StructuredContent)
 			}
-			res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d1","steps":[`+join+`]}`))
+			res := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[` + join + `]}`))
 			raw, _ := json.Marshal(res.StructuredContent)
 			if res.IsError != (tc.reject != "") || !strings.Contains(string(raw), tc.reject) {
 				t.Fatalf("%v %s", res.IsError, raw)
@@ -87,7 +87,7 @@ func TestJoinRequiresLockedKey(t *testing.T) {
 	// 同环比同样须包含唯一键。
 	h := newRuleConfigMCPHandler(keyedJob(t, nil, trendRow("A", "O1", "2026-10", "1"), trendRow("A", "O1", "2026-11", "2")))
 	for partition, ok := range map[string]bool{`["entity"]`: false, `["entity","org"]`: true} {
-		res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d2","steps":[{"op":"compare_period","period":"period","mode":"mom","partitionBy":`+partition+`,"fields":["profit"]}]}`))
+		res := h.processDataset(json.RawMessage(`{"dataset":"d2","steps":[{"op":"compare_period","period":"period","mode":"mom","partitionBy":` + partition + `,"fields":["profit"]}]}`))
 		if res.IsError == ok {
 			t.Fatal(partition, res.StructuredContent)
 		}
@@ -121,7 +121,7 @@ func TestReplayJoinAfterNewRows(t *testing.T) {
 // TestChainKeysFrozen 确认锁定的键随链路封存，锁定之前生成的含关联预览须重新编排。
 func TestChainKeysFrozen(t *testing.T) {
 	h := newRuleConfigMCPHandler(keyedJob(t, []string{"f_entity"}, trendRow("A", "O1", "2026-11", "1")))
-	if res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d1","steps":[{"op":"join","with":"d2","on":[{"left":"key","right":"entity"}],"fields":["profit"]}]}`)); res.IsError {
+	if res := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[{"op":"join","with":"d2","on":[{"left":"key","right":"entity"}],"fields":["profit"]}]}`)); res.IsError {
 		t.Fatal(res.StructuredContent)
 	}
 	report := topicConclusionReport{ProcessedDatasets: h.processedSummaries(), ChainInputs: h.chainInputs(), ChainKeys: h.chainKeys()}

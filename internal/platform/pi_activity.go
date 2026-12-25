@@ -64,7 +64,7 @@ func rulePreviewStep(ctx context.Context, stage, step, message string) error {
 }
 
 var rulePreviewWorkflowLabels = map[string]string{
-	mcpProcessingPlanDomain: "制定加工方案并由平台统一执行",
+	mcpProcessingPlanDomain: "设计加工步骤、输出与用途，由平台统一执行",
 	mcpRuleConfigDomain:     "依据单元设计与规则查数并生成单元结论",
 	mcpAnalysisDomain:       "综合各分析单元结论生成主题最终结论",
 }

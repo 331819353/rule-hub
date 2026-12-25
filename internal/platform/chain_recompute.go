@@ -36,6 +36,9 @@ const (
 	// chainRecomputeRejects 是加工核验未通过时的退回次数。
 	chainRecomputeRejects = 2
 	chainMaxDifferences   = 20
+	// recomputeCardsMost 与 recomputeCardsBytes 是独立重算能处理的规则条数与文字体积。
+	recomputeCardsMost  = 24
+	recomputeCardsBytes = 48 << 10
 )
 
 const (
@@ -67,16 +70,26 @@ type chainRecomputeReport struct {
 	Millis      int64             `json:"millis"`
 }
 
-// chainRecomputeHandler 为独立重算提供加工工具，复用规则配置域的实现，但数据状态完全独立。
+// chainRecomputeHandler 为独立重算提供工具：与编排同样用 run_processing_plan 提交步骤，但数据状态完全独立，
+// 不要求输出与用途，也不提供断言声明与算子。
 type chainRecomputeHandler struct {
-	inner *ruleConfigMCPHandler
-	stop  context.CancelFunc // 仅停止独立复核，不能取消主链。
+	plan *processingPlanHandler
+	stop context.CancelFunc // 仅停止独立复核，不能取消主链。
 
 	mu         sync.Mutex
 	rejections int
 	exhausted  bool
 	notes      string
 	done       bool
+}
+
+// newChainRecomputeHandler 建立独立重算的处理器，job 须由 independentJob 得到。
+func newChainRecomputeHandler(job *unitAnalysisJob) *chainRecomputeHandler {
+	inner := newRuleConfigMCPHandler(job)
+	inner.independent = true
+	plan := newProcessingPlanHandler(inner)
+	plan.independent = true
+	return &chainRecomputeHandler{plan: plan}
 }
 
 // finished 判断是否已有被接受的提交。
@@ -86,43 +99,20 @@ func (h *chainRecomputeHandler) finished() bool {
 	return h.done
 }
 
-// tools 只开放读取、加工与查询，没有结论相关的工具。
+// tools 只开放读取、执行与查询，没有结论相关的工具。
 func (h *chainRecomputeHandler) tools() []mcpToolDefinition {
-	var out []mcpToolDefinition
-	for _, t := range h.inner.tools() {
-		if slices.Contains([]string{"get_unit_context", "get_unit_context_part", "process_dataset", "query_dataset"}, t.Name) {
-			out = append(out, t)
-		}
-	}
-	return append(out, mcpToolDefinition{
+	return append(h.plan.tools(), mcpToolDefinition{
 		Name:        "submit_recompute",
-		Description: "全部逻辑规则都已用 process_dataset 落实后提交，平台据此比较。加工核验未通过时退回修正。",
+		Description: "全部逻辑规则都已用 run_processing_plan 落实、返回 passed 后提交，平台据此比较。未通过时退回修正。",
 		InputSchema: body{"type": "object", "properties": body{"notes": body{"type": "string", "description": "规则可能有另一种理解时说明；没有则省略"}}},
 	})
-}
-
-// verification 核验独立编排的加工。规则常标为适用于全部数据集，但只有含相关字段的数据集才能落实；这里没有申报豁免的工具，
-// 因此每条规则在任一数据集上落实即可，不逐个数据集要求。
-func (h *chainRecomputeHandler) verification() verificationReport {
-	report := h.inner.runVerification()
-	implemented := map[string]bool{}
-	for _, rule := range report.Rules {
-		implemented[rule.RuleRef] = len(rule.Implementations) > 0
-	}
-	report.Failures = slices.DeleteFunc(report.Failures, func(f verificationIssue) bool {
-		return f.Code == "RULE_NOT_IMPLEMENTED" && implemented[f.RuleRef]
-	})
-	if len(report.Failures) == 0 && report.Status == verificationFailed {
-		report.Status = verificationWarnings
-	}
-	return report
 }
 
 // call 分派一次工具调用。
 func (h *chainRecomputeHandler) call(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
 	switch name {
-	case "get_unit_context", "get_unit_context_part", "process_dataset", "query_dataset":
-		return h.inner.call(ctx, name, rawArgs)
+	case "get_unit_context", "get_unit_context_part", "run_processing_plan", "query_dataset":
+		return h.plan.call(ctx, name, rawArgs)
 	case "submit_recompute":
 		var input struct {
 			Notes string `json:"notes"`
@@ -131,11 +121,10 @@ func (h *chainRecomputeHandler) call(ctx context.Context, name string, rawArgs j
 		if err := json.Unmarshal(rawArgs, &input); err != nil {
 			return mcpToolError(body{"accepted": false, "feedback": "无法读取重算提交，请检查提交格式。"})
 		}
-		report := h.verification()
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		// 最后一轮只能结束复核，不能把缺失的加工步骤变为有效提交。
-		if h.exhausted || report.Status == verificationFailed {
+		if h.exhausted || !h.plan.verified() {
 			h.exhausted = h.exhausted || input.Final || h.rejections >= chainRecomputeRejects
 			if h.exhausted {
 				if h.stop != nil {
@@ -144,9 +133,10 @@ func (h *chainRecomputeHandler) call(ctx context.Context, name string, rawArgs j
 				return mcpToolError(body{"accepted": false, "feedback": "独立重算未通过加工核验，已停止本次核对。"})
 			}
 			h.rejections++
-			feedback := strings.Replace(report.gateFeedback(), "重新提交结论", "重新提交", 1)
+			feedback := "还没有通过核验，不能提交：用 run_processing_plan 修正返回的 errors、failures 与 missing，status 为 passed 后再提交。"
 			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 		}
+		h.plan.settle()
 		h.notes, h.done = truncateRunes(input.Notes, 600), true
 		return mcpToolOK(body{"accepted": true, "conclusion": body{"submitted": true}})
 	}
@@ -179,12 +169,12 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 		return nil
 	}
 	next := independentJob(job)
-	if len(next.optimization.LogicCards) == 0 || newRuleConfigMCPHandler(next).planUnitGroups() != nil {
+	// 规则过多时，独立会话难以在时限内完整落实，不做这项核对。
+	if cards := len(next.optimization.LogicCards); cards == 0 || cards > recomputeCardsMost || encodedSize(next.optimization.LogicCards) > recomputeCardsBytes {
 		return nil
 	}
 	started := time.Now()
-	h := &chainRecomputeHandler{inner: newRuleConfigMCPHandler(next)}
-	h.inner.independent = true
+	h := newChainRecomputeHandler(next)
 	runCtx, cancel := context.WithCancel(ctx)
 	h.stop, next.ctx = cancel, runCtx
 	done := make(chan error, 1)
@@ -217,7 +207,7 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 		if h.exhausted {
 			report.Notes = "独立重算没有完整落实规则，未采用本次结果。"
 		} else if err == nil && h.done {
-			report = compareChains(main, h.inner)
+			report = compareChains(main, h.plan.inner)
 			report.Notes = h.notes
 		}
 		report.Millis = time.Since(started).Milliseconds()

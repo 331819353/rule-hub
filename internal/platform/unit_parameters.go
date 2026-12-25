@@ -226,7 +226,7 @@ func substituteParamConditions(conds []mcpDatasetFilter, params []unitParameter)
 }
 
 // substituteParamSteps applies parameters to every condition, expression and
-// case value of a process_dataset call before it runs.
+// case value of a processing run before it runs.
 func substituteParamSteps(steps []mcpProcessStep, params []unitParameter) error {
 	for i := range steps {
 		s := &steps[i]

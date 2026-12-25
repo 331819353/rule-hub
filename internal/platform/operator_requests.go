@@ -155,7 +155,7 @@ func (h *ruleConfigMCPHandler) requestOperator(ctx context.Context, raw json.Raw
 	if demand.RuleRef != "" {
 		step["ruleRef"] = demand.RuleRef
 	}
-	return mcpToolOK(body{"developed": scriptCard(*d), "step": step, "notice": "算子已发布并用当前数据试跑通过。把 step 写入 process_dataset 的 steps 继续编排；需要调整取值时修改 args。"})
+	return mcpToolOK(body{"developed": scriptCard(*d), "step": step, "notice": "算子已发布并用当前数据试跑通过。把 step 写入设计的 steps 继续编排；需要调整取值时修改 args。"})
 }
 
 // check 核对需求是否完整、字段是否存在，不完整时说明怎样修改。

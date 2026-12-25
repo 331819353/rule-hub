@@ -30,15 +30,11 @@ func scopedDatasetsHandler() *ruleConfigMCPHandler {
 	})
 }
 
-// TestDatasetRulesListEveryDataset: 对照表给出实际名称与适用规则；分组阶段只列本组规则。
+// TestDatasetRulesListEveryDataset: 对照表给出实际名称与适用规则。
 func TestDatasetRulesListEveryDataset(t *testing.T) {
 	h := scopedDatasetsHandler()
 	if got, want := fmt.Sprint(h.datasetRules()), "[map[id:d1 name:产业收入实际趋势 rules:[L2 S1]] map[id:d2 name:产业利润完成率趋势 rules:[L1 L2 S1]]]"; got != want {
 		t.Fatalf("dataset rules = %s, want %s", got, want)
-	}
-	group := h.groupView(unitGroupPlan{Group: 1, Cards: []string{"L1"}})
-	if got, want := fmt.Sprint(group.datasetRules()), "[map[id:d1 name:产业收入实际趋势 rules:[]] map[id:d2 name:产业利润完成率趋势 rules:[L1]]]"; got != want {
-		t.Fatalf("group dataset rules = %s, want %s", got, want)
 	}
 	result := h.getUnitContext()
 	raw, _ := json.Marshal(result)

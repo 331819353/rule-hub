@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } fr
 import { admin, APIError, formatTime, textValue, withBase, type JsonObject } from './api'
 import { makeParams } from './Preview'
 import { FileBarChart2, History, RefreshCw } from 'lucide-react'
-import { ProcessedData } from './ProcessingChains'
+import { ProcessedData, type ProcessingDesign } from './ProcessingChains'
 import { ResultCharts, type ResultChart } from './ResultCharts'
 import { Badge, Button, Card, Empty, ErrorNotice, Guidance, Loading, Segmented, Select, TextInput, useLoad } from './ui'
 import { formatParameterValue, type ParameterAsset } from './parameterAssetConfig'
@@ -40,6 +40,8 @@ type DatasetOutcome = {
 
 export type UnitConclusionResponse = {
   unitConclusion: TopicConclusionReport | null
+  /** 本次编排的加工设计，由服务端随预览给出；早于加工设计的历史预览没有。 */
+  processingDesign?: ProcessingDesign
   /** 由加工结果生成的图形卡片；chartNotes 说明没有数据的结果与缺少中文名称的字段。 */
   charts?: ResultChart[]
   chartNotes?: string[]

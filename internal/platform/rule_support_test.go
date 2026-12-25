@@ -142,7 +142,7 @@ func TestProcessJoinTracksBothSources(t *testing.T) {
 	h := newRuleConfigMCPHandler(job)
 	ctx := context.Background()
 
-	res := h.call(ctx, "process_dataset", json.RawMessage(`{"dataset":"d1","name":"收入利润","steps":[
+	res := h.processDataset(json.RawMessage(`{"dataset":"d1","name":"收入利润","steps":[
 		{"op":"filter","conditions":[{"field":"PARENT_ENTITY","op":"eq","value":"BU01"}]},
 		{"op":"join","with":"d2","on":[{"left":"ENTITY"}],"fields":["PROFIT"],"prefix":"利润_"}]}`))
 	if res.IsError {
@@ -162,7 +162,7 @@ func TestProcessJoinTracksBothSources(t *testing.T) {
 	}
 
 	// Aggregating keeps both lineages.
-	agg := h.call(ctx, "process_dataset", json.RawMessage(`{"dataset":"p1","steps":[
+	agg := h.processDataset(json.RawMessage(`{"dataset":"p1","steps":[
 		{"op":"aggregate","metrics":[{"alias":"利润合计","op":"sum","field":"利润_PROFIT"}]}]}`))
 	if agg.IsError {
 		t.Fatalf("aggregate failed: %+v", agg.StructuredContent)
@@ -286,7 +286,7 @@ func TestUnitParametersResolveAndSubstitute(t *testing.T) {
 		t.Fatalf("context parameters: %+v", unitCtx["parameters"])
 	}
 
-	res := h.call(ctx, "process_dataset", json.RawMessage(`{"dataset":"d1","steps":[
+	res := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[
 		{"op":"filter","conditions":[{"field":"ENTITY","op":"eq","value":"{param:industry}"}]},
 		{"op":"derive","field":"月份","expr":"{param:month.month} + 0"},
 		{"op":"derive","field":"高于阈值","cases":[{"when":[{"expr":"{YL_SJ} / 10 > {param:line}"}],"value":"是"}],"default":"否"}]}`))
@@ -315,7 +315,7 @@ func TestUnitParametersResolveAndSubstitute(t *testing.T) {
 		`{"dataset":"d1","steps":[{"op":"derive","field":"x","expr":"{param:industry.month}"}]}`:                        "is not a date",
 	}
 	for raw, want := range failures {
-		r := h.call(ctx, "process_dataset", json.RawMessage(raw))
+		r := h.processDataset(json.RawMessage(raw))
 		if !r.IsError || !strings.Contains(r.StructuredContent.(body)["error"].(string), want) {
 			t.Fatalf("%s: want error containing %q, got %+v", raw, want, r.StructuredContent)
 		}

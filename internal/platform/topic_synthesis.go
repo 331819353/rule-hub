@@ -37,6 +37,8 @@ type topicUnitConclusion struct {
 	// Failures lists datasets left out of this unit, with the reason.
 	Failures []datasetFailure `json:"failedDatasets,omitempty"`
 	design   string
+	// designed 表示该单元有加工设计，图形要求已在编排时逐项落实。
+	designed bool
 	inputs   []conclusionDatasetInput
 	analysis *unitAnalysisJob
 	// material 是经规则加工后的数据集合，供主题综合查询；不随结论返回。

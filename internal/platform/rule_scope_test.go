@@ -41,9 +41,9 @@ const (
 )
 
 // process 执行一次加工，失败即终止测试。
-func (h *ruleConfigMCPHandler) process(t *testing.T, steps, replaces string) {
+func (h *ruleConfigMCPHandler) process(t *testing.T, steps string) {
 	t.Helper()
-	if r := h.processDataset(json.RawMessage(`{"dataset":"d1","replaces":"` + replaces + `","steps":[` + steps + `]}`)); r.IsError {
+	if r := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[` + steps + `]}`)); r.IsError {
 		t.Fatalf("%+v", r.Content)
 	}
 }
@@ -60,7 +60,7 @@ func issueCodes(issues []verificationIssue) []string {
 // TestScopedRulesAgree 正确的单一链路一次通过：汇总规则的完整性与合计在筛选规则的范围内核对，无需返工或拆成两份。
 func TestScopedRulesAgree(t *testing.T) {
 	h := scopedRulesHandler(t)
-	h.process(t, scopeFilter+scopeSum, "")
+	h.process(t, scopeFilter+scopeSum)
 	if v := h.runVerification(); v.Status != verificationPassed {
 		t.Fatalf("正确链路被退回：%+v %+v", v.Failures, v.Warnings)
 	}
@@ -69,20 +69,21 @@ func TestScopedRulesAgree(t *testing.T) {
 // TestUnfilteredOutputRejected 漏掉筛选的最终输出必须被发现，即使另一份结果落实了该筛选。撤下多余结果后恢复通过。
 func TestUnfilteredOutputRejected(t *testing.T) {
 	h := scopedRulesHandler(t)
-	h.process(t, scopeSum, "")
-	h.process(t, scopeFilter+scopeSum, "")
+	h.process(t, scopeSum)
+	h.process(t, scopeFilter+scopeSum)
 	if got := issueCodes(h.runVerification().Failures); !slices.Contains(got, "FILTER_NOT_APPLIED:L1") {
 		t.Fatalf("重复累计的结果未被发现：%v", got)
 	}
-	// 以相同步骤取代多余结果：沿用 p2，不新建也不重算。
-	h.process(t, scopeFilter+scopeSum, "p1")
-	if len(h.processed) != 2 || h.processed[0].SupersededBy != "p2" || h.runVerification().Status != verificationPassed {
-		t.Fatalf("多余结果未撤下：%d %+v", len(h.processed), h.runVerification().Failures)
+	// 只保留落实了筛选的结果后恢复通过。
+	h.processed = nil
+	h.process(t, scopeFilter+scopeSum)
+	if h.runVerification().Status != verificationPassed {
+		t.Fatalf("%+v", h.runVerification().Failures)
 	}
 	// 说明理由后放行，但保留提示。
 	w := scopedRulesHandler(t)
-	w.process(t, scopeSum, "")
-	w.process(t, scopeFilter+scopeSum, "")
+	w.process(t, scopeSum)
+	w.process(t, scopeFilter+scopeSum)
 	w.waivers = map[string]processingWaiver{"L1|d1": {RuleRef: "L1", DatasetID: "d1", Reason: "另需全部期次对照"}}
 	v := w.runVerification()
 	if v.Status != verificationWarnings || !slices.Contains(issueCodes(v.Warnings), "FILTER_WAIVED:L1") {
@@ -97,7 +98,7 @@ func TestOverFilteringStillFails(t *testing.T) {
 		"期次写错":  `{"op":"filter","ruleRef":"L1","conditions":[{"field":"报表","op":"eq","value":"2026-02"}]},`,
 	} {
 		h := scopedRulesHandler(t)
-		h.process(t, filter+scopeSum, "")
+		h.process(t, filter+scopeSum)
 		if v := h.runVerification(); v.Status != verificationFailed {
 			t.Errorf("%s 未被发现：%s", name, v.Status)
 		}
@@ -108,29 +109,11 @@ func TestOverFilteringStillFails(t *testing.T) {
 func TestAggregateFilterNotConflicting(t *testing.T) {
 	h := scopedRulesHandler(t)
 	h.job.optimization.LogicCards[0].Assertions = nil
-	h.process(t, `{"op":"aggregate","ruleRef":"L2","groupBy":["月份"],"metrics":[{"op":"sum","field":"收入","alias":"收入合计"}]},{"op":"filter","ruleRef":"L1","conditions":[{"field":"收入合计","op":"gt","value":25}]},{"op":"sort","ruleRef":"L3","orderBy":[{"field":"月份"}]}`, "")
+	h.process(t, `{"op":"aggregate","ruleRef":"L2","groupBy":["月份"],"metrics":[{"op":"sum","field":"收入","alias":"收入合计"}]},{"op":"filter","ruleRef":"L1","conditions":[{"field":"收入合计","op":"gt","value":25}]},{"op":"sort","ruleRef":"L3","orderBy":[{"field":"月份"}]}`)
 	v := h.runVerification()
 	total := v.Rules[1].Assertions[1]
 	if v.Status != verificationPassed || total.Status != assertionNotApplicable {
 		t.Fatalf("%+v", v)
-	}
-}
-
-// TestVerifyStalls 相同未通过项连续出现时停止要求返工；有改善或通过后重新计数。
-func TestVerifyStalls(t *testing.T) {
-	h := scopedRulesHandler(t)
-	h.process(t, scopeSum, "")
-	var last string
-	for range 3 {
-		raw, _ := json.Marshal(h.verifyProcessing(nil).Content)
-		last = string(raw)
-	}
-	if !strings.Contains(last, "stalled") {
-		t.Fatalf("未识别停滞：%s", last)
-	}
-	h.process(t, scopeFilter+scopeSum, "p1")
-	if raw, _ := json.Marshal(h.verifyProcessing(nil).Content); strings.Contains(string(raw), "stalled") || h.verifyRepeats != 0 {
-		t.Fatal("修正后没有重新计数")
 	}
 }
 
@@ -156,12 +139,12 @@ func TestRoundedColumnKeepsIdentity(t *testing.T) {
 func TestGroupThresholdVerification(t *testing.T) {
 	const threshold = `,{"op":"filter","ruleRef":"L2","conditions":[{"field":"收入合计","op":"gt","value":15}]}`
 	h := scopedRulesHandler(t)
-	h.process(t, scopeFilter+scopeSum+threshold, "")
+	h.process(t, scopeFilter+scopeSum+threshold)
 	if v := h.runVerification(); len(v.Failures) != 0 || len(h.processed[0].Rows) != 2 {
 		t.Fatalf("正确的筛选被退回：%+v", v.Failures)
 	}
 	missing := scopedRulesHandler(t)
-	missing.process(t, strings.Replace(scopeFilter, `"value":"2026-03"}]`, `"value":"2026-03"},{"field":"月份","op":"ne","value":"2026-02"}]`, 1)+scopeSum+threshold, "")
+	missing.process(t, strings.Replace(scopeFilter, `"value":"2026-03"}]`, `"value":"2026-03"},{"field":"月份","op":"ne","value":"2026-02"}]`, 1)+scopeSum+threshold)
 	if v := missing.runVerification(); v.Status != verificationFailed {
 		t.Fatal("汇总前漏取的月份未被发现")
 	}

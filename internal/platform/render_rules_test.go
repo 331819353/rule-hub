@@ -192,7 +192,7 @@ func TestPolishBaseline(t *testing.T) {
 }
 
 // TestDisplayRulesJoinTheChain 确认展示规则须进入算子链路：样式卡片中的展示规则没有加工步骤时核验不通过，
-// 以 ruleRef=S1 实现或说明理由后通过；样式渲染规则（不论在哪组）不要求加工步骤，分组阶段不核对样式卡片。
+// 以 ruleRef=S1 实现或说明理由后通过；样式渲染规则（不论在哪组）不要求加工步骤。
 func TestDisplayRulesJoinTheChain(t *testing.T) {
 	render := []engine.RenderRule{{Target: engine.RenderRow, Color: "red"}}
 	job := &unitAnalysisJob{
@@ -208,12 +208,7 @@ func TestDisplayRulesJoinTheChain(t *testing.T) {
 	if len(report.Failures) != 1 || report.Failures[0].RuleRef != "S1" || len(report.Rules) != 2 {
 		t.Fatalf("only the display rule should be missing: %+v", report)
 	}
-	group := *h
-	group.stage, group.focus = unitStageGroup, map[string]bool{"L1": true}
-	if got := group.runVerification(); len(got.Failures) != 0 {
-		t.Fatalf("group stages do not own style cards: %+v", got.Failures)
-	}
-	if res := h.call(t.Context(), "process_dataset", []byte(`{"dataset":"d1","steps":[{"op":"sort","ruleRef":"S1","orderBy":[{"field":"n","direction":"asc"}]}]}`)); res.IsError {
+	if res := h.processDataset([]byte(`{"dataset":"d1","steps":[{"op":"sort","ruleRef":"S1","orderBy":[{"field":"n","direction":"asc"}]}]}`)); res.IsError {
 		t.Fatalf("sort failed: %+v", res.StructuredContent)
 	}
 	if got := h.runVerification(); len(got.Failures) != 0 {

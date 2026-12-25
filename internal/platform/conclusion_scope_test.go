@@ -270,7 +270,7 @@ func TestRelationClaims(t *testing.T) {
 func TestPartialShareBase(t *testing.T) {
 	h := chainHandler(t)
 	h.job.inputs[0].Rows = []body{{"区域": "华南", "收入": "80", "预算": "1"}, {"区域": "华东", "收入": "120", "预算": "1"}, {"区域": "华北", "收入": "41", "预算": "1"}}
-	h.process(t, `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"}]},{"op":"filter","ruleRef":"L1","conditions":[{"field":"收入","op":"gt","value":50}]}`, "")
+	h.process(t, `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"收入"}]},{"op":"filter","ruleRef":"L1","conditions":[{"field":"收入","op":"gt","value":50}]}`)
 	in := []conclusionDatasetInput{h.processed[0].asInput()}
 	if in[0].selection == "" {
 		t.Fatal("没有说明结果只含入选对象")
@@ -290,7 +290,7 @@ func TestPartialShareBase(t *testing.T) {
 // TestScopeTravelsWithData 取数范围与入选条件随结果传给下游，汇总并去掉字段之后仍能说明期间与排除条件。
 func TestScopeTravelsWithData(t *testing.T) {
 	h := scopedRulesHandler(t)
-	h.process(t, scopeFilter+scopeSum+`,{"op":"filter","conditions":[{"field":"收入合计","op":"gt","value":15}]}`, "")
+	h.process(t, scopeFilter+scopeSum+`,{"op":"filter","conditions":[{"field":"收入合计","op":"gt","value":15}]}`)
 	if r := h.processDataset([]byte(`{"dataset":"p1","steps":[{"op":"select","fields":["月份","收入合计"]}]}`)); r.IsError {
 		t.Fatal(r.Content)
 	}

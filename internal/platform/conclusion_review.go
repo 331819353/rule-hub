@@ -483,7 +483,7 @@ func numberIssues(check *numberCheckReport, wording []numberFinding) (issues []c
 func (s *Server) reviewUnitConclusion(ctx context.Context, h *ruleConfigMCPHandler, report *topicConclusionReport) *topicConclusionReport {
 	texts := h.job.unitTexts()
 	failures := func(r *topicConclusionReport) []string {
-		_, failed, _ := checkConclusionStatements(h.scopedCardRefs(), h.statementScope(), r)
+		_, failed, _ := checkConclusionStatements(h.logicCardRefs(), h.statementScope(), r)
 		var out []string
 		for _, f := range failed {
 			out = append(out, f.Message)

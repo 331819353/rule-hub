@@ -108,10 +108,10 @@ func TestUnitConclusionEdits(t *testing.T) {
 	}
 }
 
-// TestGroupStagesKeepOwnDrafts 检查并行的分组阶段各自保留草稿，一组的修改不会套用到另一组。
-func TestGroupStagesKeepOwnDrafts(t *testing.T) {
+// TestBatchesKeepOwnDrafts 检查各批撰写各自保留草稿，一批的修改不会套用到另一批。
+func TestBatchesKeepOwnDrafts(t *testing.T) {
 	h := scopedDatasetsHandler()
-	first, second := h.groupView(unitGroupPlan{Group: 1, Cards: []string{"L1"}}), h.groupView(unitGroupPlan{Group: 2, Cards: []string{"L2"}})
+	first, second := h.batchView(unitBatchPlan{Batch: 1}), h.batchView(unitBatchPlan{Batch: 2})
 	first.draft.save(json.RawMessage(editDraft))
 	if second.draft.load() != nil || h.draft.load() != nil {
 		t.Fatal("stages must not share drafts")

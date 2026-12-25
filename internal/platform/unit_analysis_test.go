@@ -31,7 +31,7 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var calls []string
+	var calls, skills []string
 	piServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.URL.Path)
 		if r.URL.Path != "/internal/v1/agent/run" {
@@ -44,9 +44,10 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 			t.Errorf("decode agent run req: %v", err)
 			return
 		}
-		if req.Skill != mcpRuleConfigDomain || req.ExecutionToken == "" {
+		if req.ExecutionToken == "" {
 			t.Errorf("unexpected agent run req: %+v", req)
 		}
+		skills = append(skills, req.Skill)
 		// Call MCP get_unit_context -> query_dataset -> submit_unit_conclusion
 		rpcCall := func(method string, params any) map[string]any {
 			payload, _ := json.Marshal(body{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
@@ -62,17 +63,21 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 			_ = json.NewDecoder(resp.Body).Decode(&out)
 			return out
 		}
+		if req.Skill == mcpProcessingPlanDomain {
+			rpcCall("tools/call", body{"name": "run_processing_plan", "arguments": body{
+				"recipes": []body{{"name": "地区金额", "steps": []body{{"op": "aggregate", "ruleRef": "L1", "groupBy": []string{"region"},
+					"metrics": []body{{"alias": "金额合计", "op": "sum", "field": "amount"}}}}}},
+				"outputs": []body{{"from": "地区金额", "grain": []string{"region"}, "fields": []string{"region", "金额合计"}, "usedBy": []body{{"type": "conclusion", "focus": "各地区金额"}}}},
+			}})
+			rpcCall("tools/call", body{"name": "submit_processing_plan", "arguments": body{}})
+			_, _ = w.Write([]byte(`{"submitted":true}`))
+			return
+		}
 		ctxResp := rpcCall("tools/call", body{"name": "get_unit_context", "arguments": body{}})
 		structured := ctxResp["result"].(map[string]any)["structuredContent"].(map[string]any)
 		if structured["designMarkdown"] != "## 地区" {
 			t.Errorf("unexpected unit context: %+v", structured)
 		}
-		// Implement logic rule L1 so the submission passes processing verification.
-		rpcCall("tools/call", body{"name": "process_dataset", "arguments": body{
-			"dataset": "d1",
-			"steps": []body{{"op": "aggregate", "ruleRef": "L1", "groupBy": []string{"region"},
-				"metrics": []body{{"alias": "金额合计", "op": "sum", "field": "amount"}}}},
-		}})
 		submitResp := rpcCall("tools/call", body{
 			"name": "submit_unit_conclusion",
 			"arguments": body{
@@ -112,7 +117,7 @@ func TestTopicUnitsUseUnifiedPiAgentWithRuleConfigMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := units[0].Report
-	if len(calls) != 1 || report == nil || report.Method != "unit-analysis" || len(report.Evidence) != 1 || report.Evidence[0].Data["region"] != "east" {
+	if len(calls) != 2 || skills[0] != mcpProcessingPlanDomain || skills[1] != mcpRuleConfigDomain || report == nil || report.Method != "unit-analysis" || len(report.Evidence) != 1 || report.Evidence[0].Data["region"] != "east" {
 		t.Fatalf("calls %v report %+v", calls, report)
 	}
 	if units[1].Status != unitStatusMissing || units[1].Report != nil {

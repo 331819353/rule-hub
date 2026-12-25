@@ -1,8 +1,10 @@
 package platform
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -125,9 +127,17 @@ func unitStagePiBudget(t *testing.T, datasets int, detached bool) time.Duration 
 		t.Fatal(err)
 	}
 	headers := make(chan string, 1)
+	design := &planAgent{t: t, plan: [][2]string{{"run_processing_plan", `{"recipes":[{"name":"逐月收入","datasets":["d1"],"steps":[` + scopeFilter + scopeSum + `]}],"outputs":` + planOutputs("逐月收入:月份,收入合计") + `}`}, {"submit_processing_plan", `{}`}}}
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var sent unifiedAgentRequest
-		if json.NewDecoder(r.Body).Decode(&sent) == nil && sent.Skill == mcpRuleConfigDomain {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &sent)
+		if sent.Skill == mcpProcessingPlanDomain { // 先完成设计，才会启动撰写会话
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			design.ServeHTTP(w, r)
+			return
+		}
+		if sent.Skill == mcpRuleConfigDomain {
 			select {
 			case headers <- r.Header.Get(piBudgetHeader):
 			default:

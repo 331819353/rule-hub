@@ -161,7 +161,9 @@ func TestRequestOperator(t *testing.T) {
 		d.Version = 1
 		return &d, nil
 	}
-	request := func(text string) mcpToolResult { return h.call(t.Context(), "request_operator", json.RawMessage(text)) }
+	request := func(text string) mcpToolResult {
+		return h.designCall(t.Context(), "request_operator", json.RawMessage(text))
+	}
 	if r := request(strings.Replace(demandJSON, `"field":"金额"`, `"field":"不存在"`, 1)); !r.IsError || !strings.Contains(r.Content[0].Text, "没有字段") || calls != 0 {
 		t.Fatal(r.Content[0].Text)
 	}
@@ -180,7 +182,7 @@ func TestRequestOperator(t *testing.T) {
 	}
 	step, _ := r.StructuredContent.(body)["step"].(body)
 	raw, _ := json.Marshal(body{"dataset": "d1", "steps": []body{step}})
-	if used := h.call(t.Context(), "process_dataset", raw); used.IsError || h.processed[0].Rows[0]["段号"] != json.Number("1") || h.usedScripts()[0].Code != "segment_rows_2" {
+	if used := h.processDataset(raw); used.IsError || h.processed[0].Rows[0]["段号"] != json.Number("1") || h.usedScripts()[0].Code != "segment_rows_2" {
 		t.Fatal(used.Content[0].Text)
 	}
 	other := strings.Replace(strings.Replace(demandJSON, "连续段编号", "最近邻匹配", 1), "按排序字段依次扫描，数值与上一行相差不超过间隔的归为同一段，逐段编号", "为每一行找出距离最近的另一行并给出差值大小", 1)

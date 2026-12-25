@@ -58,7 +58,7 @@ MAX_SUBMISSIONS = 5
 RUNAWAY_TURNS = 100
 STALL_TURNS = 8  # 连续多少轮没有得到新的有效结果就停止
 STALL_WARNING_TURNS = 2  # 停止前提前几轮提示用已有结果提交
-EXPLORE_TURNS = 5  # 编排预览连续查询多少轮仍没有加工结果时，提示开始加工
+EXPLORE_TURNS = 5  # 设计加工时连续查询多少轮仍没有交出设计，提示立即交出
 # 重复报错的熔断，适用于全部技能：一轮中只有已出现过的错误、没有任何新内容时计一次。
 REPEAT_ERROR_WARNING = 2  # 连续几轮后提示换一种做法
 REPEAT_ERROR_TURNS = 4  # 连续几轮后停止；连同首次报错，同一错误最多出现在五轮中
@@ -108,7 +108,7 @@ SKILL_LABELS = {
     "output-plan": "输出规划",
     "claim-check": "比较用语核对",
     "chain-recompute": "独立重算",
-    "processing-plan": "加工方案",
+    "processing-plan": "加工设计",
     "conclusion-revision": "结论修正",
 }
 SUBMIT_TOOLS = {
@@ -144,9 +144,7 @@ CONTEXT_TOOLS = {
 CONTEXT_READ_TOOLS = {"get_claim_task", "get_revision_task", "get_polish_context", "get_operator_request", "get_composition_request", "get_review_request", "get_output_request", "get_unit_context", "get_unit_context_part", "get_group_findings", "get_topic_context", "get_unit_conclusion_detail"}
 TOOL_LABELS = {
     "get_unit_context": "读取分析单元上下文",
-    "process_dataset": "加工数据集",
     "declare_assertions": "声明规则断言",
-    "verify_processing": "核验加工结果",
     "compute": "精确计算",
     "query_dataset": "查询聚合数据",
     "search_operators": "检索可用算子",
@@ -180,20 +178,18 @@ TOOL_LABELS = {
     "get_claim_task": "读取待核对的用语",
     "submit_claims": "提交可计算的声明",
     "submit_recompute": "提交独立重算",
-    "run_processing_plan": "执行加工方案",
-    "submit_processing_plan": "提交加工方案",
+    "run_processing_plan": "执行加工设计",
+    "submit_processing_plan": "提交加工设计",
     "get_revision_task": "读取须修正的文字",
     "submit_revision": "提交修正后的文字",
 }
 
 # 工具 → 业务步骤。页面按步骤向业务人员显示进度，不依赖日志文字；未列出的工具不改变当前步骤。
 TOOL_STEPS = {
-    "process_dataset": "process",
     "run_processing_plan": "process",
     "declare_assertions": "process",
     "search_operators": "process",
     "request_operator": "process",
-    "verify_processing": "check",
     "compute": "analyze",
     "query_dataset": "analyze",
     "test_operator": "test",
@@ -493,16 +489,13 @@ class RunState:
         self.failure = "incomplete"
         self.mcp_fatal: McpError | None = None
         self.entries = 0
-        self.processed = False  # 是否已有成功的 process_dataset
+        self.designed = False  # 是否已把加工设计交给平台执行
         self.failed_calls: dict[str, int] = {}
         self.seen_errors: set[tuple[str, str]] = set()  # 出现过的（工具, 错误）
         self.seen_calls: set[str] = set()  # 成功过的调用（工具与参数）
         self.turn_fresh = False  # 本轮是否有新的成功调用、新的错误或提交
         self.turn_repeated_error = False  # 本轮是否再次出现已有的错误
         self.repeat_error_turns = 0  # 已连续多少轮只有重复的错误
-        self.reused: dict[str, int] = {}  # 结果集编号 → 被原样重交而沿用的次数
-        self.turn_looped = False  # 本轮是否在提示停止之后仍重交相同加工
-        self.looped = False  # 整轮只有这样的重交，应立即停止
         self.same_results: dict[str, tuple[str, int]] = {}  # 调用参数 → (上次结果, 连续得到相同结果的次数)
         self.call_args: dict[str, Any] = {}
         self.budget_tokens = 10**9
@@ -610,21 +603,6 @@ class RunState:
         return (self.short_of_time() or self.idle_turns() >= STALL_TURNS - STALL_WARNING_TURNS
                 or self.turns >= RUNAWAY_TURNS - WRAP_UP_TURNS)
 
-    def reuse_stop(self, structured: Any) -> str:
-        """平台对相同加工直接沿用已有结果并标 reused。同一结果第二次被沿用起返回终止说明：继续重交只会耗尽轮次。
-
-        平台必须对重送保持幂等，无法分辨网络重送与模型重复提交；这里的调用逐个执行，重复只可能来自模型。
-        """
-        if not isinstance(structured, dict) or not structured.get("reused"):
-            return ""
-        dataset = str(structured.get("dataset") or "")
-        self.reused[dataset] = self.reused.get(dataset, 0) + 1
-        if self.reused[dataset] < 2:
-            return ""
-        self.turn_looped = self.turn_looped or self.reused[dataset] > 2
-        return (f"已连续提交与 {dataset} 完全相同的加工步骤，结果不会改变，请停止加工。{dataset} 符合规则原文时直接撰写并提交结论，"
-                "未通过的核对项由平台标注并交规则作者确认；确需修正时必须改变步骤。")
-
     def note_outcome(self, name: str, args: Any, error: str = "") -> None:
         """记下一次调用是否带来新内容，供 settle_turn 判断本轮是否在重复报错。
 
@@ -650,8 +628,7 @@ class RunState:
         elif self.turn_repeated_error:
             self.repeat_error_turns += 1
             self.rethink = True
-        self.looped = self.turn_looped and not self.turn_fresh
-        self.turn_fresh = self.turn_repeated_error = self.turn_looped = False
+        self.turn_fresh = self.turn_repeated_error = False
 
     def record(self, name: str, error: str = "") -> None:
         """记录一次工具调用。轨迹有上限，错误只留开头。"""
@@ -703,10 +680,6 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.failure = "stalled"
             return {"jump_to": "end"}
         run.settle_turn()
-        if run.looped:
-            run.log("已提示停止后仍提交完全相同的加工步骤，停止本次运行。", "executing")
-            run.failure = "stalled"
-            return {"jump_to": "end"}
         if run.repeat_error_turns >= REPEAT_ERROR_TURNS:
             run.log("模型反复提交同样被拒绝的调用，停止本次运行。", "executing")
             run.failure = "stalled"
@@ -722,14 +695,17 @@ class RuleHubRunMiddleware(AgentMiddleware):
                      f"其余编号填写 unresolved 说明原因，然后调用 {run.submit_tool} 结束。")
         elif run.req.skill != "recompute" and run.submissions == 0 and run.turns == limit - WRAP_UP_TURNS:
             run.log(f"剩余 {WRAP_UP_TURNS} 轮仍未提交，提示用已有结果提交。", "executing")
-            steer = (f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 "
-                     f"{run.submit_tool} 提交。计算规则尚无加工结果的，先在一两轮内用 process_dataset 补上，缺少计算的结论会被退回；其他未通过的核验项无需再修，若你认为某条断言与规则原文不符，请在结论中说明理由；"
-                     "平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
+            steer = f"只剩 {WRAP_UP_TURNS} 轮且尚未提交：{self._finish_hint()}"
         # 时限先于轮次用完时，此前的查询与分析会全部作废，因此时间不多也要提示提交。
         if not run.patient and not steer and not run.submissions and run.short_of_time() and "time" not in run.wrap_up_sent:
             run.wrap_up_sent.add("time")
             run.log("剩余时间不多仍未提交，提示用已有结果提交。", "executing")
-            steer = f"剩余时间不多且尚未提交：请停止继续查询，立即依据已取得的内容调用 {run.submit_tool} 提交；没有取得依据的内容不要写。"
+            steer = f"剩余时间不多且尚未提交：{self._finish_hint()}"
+        if not steer and "run_processing_plan" in run.labels and not run.designed and run.turns > EXPLORE_TURNS and "explore" not in run.wrap_up_sent:
+            run.wrap_up_sent.add("explore")
+            run.log("多轮查询后仍未交出加工设计，提示立即交出。", "executing")
+            steer = ("已查询多轮，但还没有交出加工设计。字段、样例行与适用规则都在 get_unit_context 中，请停止继续查询，现在就用 run_processing_plan "
+                     "一次交出覆盖全部类与规则的步骤；不确定的取值可在返回的抽样中核对，再修正有误的步骤。")
         if not steer and run.repeat_error_turns == REPEAT_ERROR_WARNING:
             run.log("同样的错误连续出现，提示换一种做法。", "repairing")
             steer = ("最近几轮的调用得到的都是同样的错误，再次提交不会有不同结果，继续重复将终止运行。请先对照错误说明找出被拒绝的那一步，"
@@ -744,14 +720,6 @@ class RuleHubRunMiddleware(AgentMiddleware):
         run = self.run
         if run.submissions:
             return None
-        # 会话提供加工工具却还没有任何加工结果：此时提示「用已有结果提交」没有意义，应先开始加工。
-        unprocessed = "process_dataset" in run.labels and not run.processed
-        if unprocessed and run.turns >= EXPLORE_TURNS and "explore" not in run.wrap_up_sent and not run.short_of_time():
-            run.wrap_up_sent.add("explore")
-            run.log("多轮查询后仍未开始加工，提示立即加工。", "executing")
-            return ("已查询多轮，但还没有任何加工结果。字段、样例行与适用规则都在 get_unit_context 中，请停止继续查询，现在就用 process_dataset 加工："
-                    "按 datasetRules 归类，同类数据集一次批量提交，每条规则标注 ruleRef；返回 resume 时先使用其中已有的结果，只补缺少的规则。"
-                    "不确定的取值可在加工返回的结果行中核对。若全部数据集都已在 reusedResults 中，直接核验并提交。")
         if not run.closing():
             return None
         cause = "剩余时间不多" if run.short_of_time() else "已连续多轮没有得到新的结果" if run.idle_turns() >= STALL_TURNS - STALL_WARNING_TURNS else "对话轮次即将用完"
@@ -759,9 +727,15 @@ class RuleHubRunMiddleware(AgentMiddleware):
             return None
         run.wrap_up_sent.add(cause)
         run.log(f"{cause}，提示用已有结果提交。", "executing")
-        return (f"{cause}且尚未提交：请停止调整加工与反复核验，立即用已有的加工结果撰写结论并调用 {run.submit_tool} 提交。"
-                "计算规则尚无加工结果的，先用一轮 process_dataset 补上，缺少计算的结论会被退回；其他未通过的核验项无需再修，"
-                "若你认为某条断言与规则原文不符，请在结论中说明理由；平台会把这些核验项标注为未完全验证，而不是丢弃结论。")
+        return f"{cause}且尚未提交：{self._finish_hint()}"
+
+    def _finish_hint(self) -> str:
+        """收尾时应当做什么：设计加工的会话交出步骤并提交，撰写与其他会话依据已取得的内容提交。"""
+        submit = self.run.submit_tool
+        if "run_processing_plan" in self.run.labels:
+            return (f"请停止查询与反复调整，把还缺少的规则在一轮内用 run_processing_plan 补齐，然后立即调用 {submit} 提交。"
+                    "仍未通过的核对项由平台标注，不必继续返工。")
+        return f"请停止继续查询，立即依据已取得的内容调用 {submit} 提交；没有取得依据的内容不要写。"
 
     async def _call_model(self, handler, request):
         """请求一次模型。编排预览与结论复核另外监视输出：网关只发保活、始终没有内容时，连接层的读取超时不会触发。"""
@@ -943,6 +917,8 @@ class RuleHubRunMiddleware(AgentMiddleware):
             run.stage = "executing"
             summary = summarize_args(args)
             run.log(f"调用「{label}」{'：' + summary if summary else ''}", "executing", step=tool_step(name))
+        # 设计有误也算已动手，之后按错误说明修正即可，不必再催促。
+        run.designed = run.designed or name == "run_processing_plan"
         started = time.monotonic()
         try:
             try:
@@ -962,18 +938,11 @@ class RuleHubRunMiddleware(AgentMiddleware):
             return reply(str(exc), True)
 
         if not is_submit:
-            stop = "" if result.is_error else run.reuse_stop(result.structured or _json_object(result.text))
-            if stop:
-                run.record(name, stop)
-                run.note_outcome(name, call.get("args"), stop)
-                run.log("相同的加工步骤已有结果，停止重复执行。", "executing", step=tool_step(name))
-                return reply(stop, True)
             if not result.is_error:
                 if name.startswith("get_"):
                     run.context_loaded = True
-                run.processed = run.processed or name == "process_dataset"
                 run.note_progress(name, result.text or "")
-                if name in ("verify_processing", "run_processing_plan") and ((result.structured or _json_object(result.text)) or {}).get("status") == "failed":
+                if name == "run_processing_plan" and ((result.structured or _json_object(result.text)) or {}).get("status") == "failed":
                     run.rethink = True
             text = truncate_tool_text(result.text or ("工具执行失败" if result.is_error else "{}")) + run.repeat_notice(name, call.get("args"), result.is_error, result.text or "")
             run.record(name, result.text if result.is_error else "")
@@ -1178,13 +1147,13 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
                 f"- 编号与指标名称只能取自材料，basis 逐字摘录设计思路。\n"
                 f"- 不要输出分析过程。若 {submit} 返回错误，请只修正反馈列出的问题后重新提交完整计划，不要仅用纯文本结束。{suffix}")
     if skill == "chain-recompute":
-        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 process_dataset 落实全部逻辑规则后调用 {submit} 结束。不撰写结论，忽略上下文中与结论设计、版式有关的内容。\n"
-                f"- 能在同一轮完成的加工一起调用；不要输出分析过程。\n"
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_processing_plan 一次交出覆盖全部逻辑规则的步骤，通过后调用 {submit} 结束。不撰写结论，忽略上下文中与结论设计、版式有关的内容。\n"
+                f"- 修正时只提交要改的步骤，不要重交全部步骤；不要输出分析过程。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正加工后重新提交，不要仅用纯文本结束。{suffix}")
     if skill == "processing-plan":
-        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，用 run_processing_plan 一次交出覆盖全部类与规则的方案，通过并确认后调用 {submit} 结束。不撰写结论。\n"
-                f"- 修正时只提交要改的步骤，不要重交整份方案；不要输出分析过程。\n"
-                f"- 若 {submit} 返回错误，请按反馈修正方案后重新执行并提交，不要仅用纯文本结束。{suffix}")
+        return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，先想清楚要交付哪些输出、各用在哪些图形与结论中，再用 run_processing_plan 一次交出覆盖全部类与规则的步骤、输出与用途，通过并确认后调用 {submit} 结束。不撰写结论。\n"
+                f"- 修正时只提交要改的步骤，不要重交整份设计；不要输出分析过程。\n"
+                f"- 若 {submit} 返回错误，请按反馈修正设计后重新执行并提交，不要仅用纯文本结束。{suffix}")
     if skill == "claim-check":
         return (f"{instructions}\n\n运行约束：\n- 只通过当前挂载的 MCP 工具工作：先调用 {context}，把全部用语翻译成声明后调用 {submit} 一次提交。任务已给出数据行，能直接看清对象与字段时不要再查询。\n"
                 f"- 只如实翻译原文，不判断真假，不为让声明成立而调整范围、方向或个数。\n"
@@ -1201,10 +1170,10 @@ def system_prompt(skill: str, instructions: str, run: RunState, feedback: str) -
                 "- 说明、注释与 summary 使用简体中文；字段名称与用户给出的名称原样保留。\n"
                 f"- 若 {submit} 返回错误，请按反馈修正后重新提交，不要仅用纯文本结束。{suffix}")
     design = "topicDesign" if skill == "analysis-topic" else "designMarkdown"
-    evidence = "各单元结论、证据与加工后的数据集合（datasets，可用 query_dataset 查询、compute 换算）" if skill == "analysis-topic" else "process_dataset 加工结果与 query_dataset 查到的数据"
+    evidence = "各单元结论、证据与加工后的数据集合（datasets，可用 query_dataset 查询、compute 换算）" if skill == "analysis-topic" else "上下文 results 中的加工结果与 query_dataset 查到的数据"
     # 单元的设计思路只设计结论，数据加工由规则定义；主题没有加工环节，设计思路决定怎样用单元结论与加工后的数据编排结论。
     guide = ("作者对主题结论的设计：说明要回答什么、按什么思路编排、关注哪些指标与维度。材料只有各单元结论与加工后的数据集合，口径以单元规则为准。" if skill == "analysis-topic"
-             else "作者对结论的设计：说明要回答什么、按什么思路展开、写哪些内容、怎样排版。数据加工按 polishedRules 编排：规则定口径，metrics 是设计思路要求的指标（basis=field 的逐项用 process_dataset 算出并标注 M 编号），不一致时以规则为准。")
+             else "作者对结论的设计：说明要回答什么、按什么思路展开、写哪些内容、怎样排版。数据加工已按 polishedRules 完成，results 的 usedBy 写明每份结果要回答的问题，本会话只撰写、不加工。")
     return (f"{instructions}\n\n运行约束：\n"
             f"- 请严格通过当前挂载的 MCP 工具完成上下文获取、数据查询与结论交付；最终结论必须调用 {submit} 提交，提交即交付。\n"
             f"- 读取/查询类工具可按需多次或同轮组合调用；提交类工具 {submit} 每轮仅调用一次。\n"
@@ -1233,7 +1202,7 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     elif skill == "chain-recompute":
         body = f"先调用 {context} 读取逻辑规则与数据集，只依据规则文字独立编排加工，落实全部规则后通过 {submit} 结束。"
     elif skill == "processing-plan":
-        body = f"先调用 {context} 读取规则、数据集类别与算子，一次写出覆盖全部类与规则的加工方案，用 run_processing_plan 交平台执行，按结果修正后通过 {submit} 结束。"
+        body = f"先调用 {context} 读取规则、数据集类别与算子，先定输出与用途，再写出覆盖全部类与规则的加工步骤，用 run_processing_plan 交平台执行，按结果修正后通过 {submit} 结束。"
     elif skill == "claim-check":
         body = f"先调用 {context} 读取结论文字与数据，把每个比较用语写成可计算的声明，并通过 {submit} 一次提交。"
     elif skill == "conclusion-revision":
@@ -1250,7 +1219,7 @@ def initial_prompt(skill: str, run: RunState, task: dict[str, Any]) -> str:
     elif skill == "analysis-topic":
         body = f"先调用 {context} 读取上下文与 topicDesign，理解作者的分析意图后获取各单元结论，需要支撑明细时查询各单元加工后的数据集合（datasets），按设计思路做跨单元深度分析，并通过 {submit} 提交结论。"
     else:
-        body = f"先调用 {context} 读取上下文与 designMarkdown，按作者的分析意图通过工具查数，再依据查数结果撰写结论并通过 {submit} 提交。"
+        body = f"先调用 {context} 读取 designMarkdown 与已加工好的 results，按作者的分析意图撰写结论，需要补充明细或派生数字时再查询与计算并通过 {submit} 提交。"
     return f"请执行本次「{label}」任务：{body}\n任务信息：{info}"
 
 

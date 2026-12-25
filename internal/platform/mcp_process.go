@@ -15,12 +15,11 @@ import (
 	"rulehub/internal/engine"
 )
 
-// Limits for the process_dataset MCP tool. A unit analysis produces a handful
+// Limits for processing one dataset. A unit analysis produces a handful
 // of processed datasets; the caps keep one execution's memory and the
 // returned previews bounded.
 const (
 	mcpProcessMaxSteps          = 20
-	mcpProcessMaxDatasets       = 20
 	mcpProcessMaxCases          = 50
 	mcpProcessDefaultLimit      = 50
 	mcpProcessSourceRefsPerRow  = 5
@@ -102,13 +101,10 @@ type mcpDeriveCase struct {
 }
 
 type mcpProcessDatasetArgs struct {
-	Dataset string `json:"dataset"`
-	Name    string `json:"name,omitempty"`
-	// Replaces names an earlier processed dataset this one corrects; the
-	// replaced dataset is no longer verified or treated as a rule result.
-	Replaces string           `json:"replaces,omitempty"`
-	Steps    []mcpProcessStep `json:"steps"`
-	Limit    *int             `json:"limit,omitempty"`
+	Dataset string           `json:"dataset"`
+	Name    string           `json:"name,omitempty"`
+	Steps   []mcpProcessStep `json:"steps"`
+	Limit   *int             `json:"limit,omitempty"`
 	// ctx 由服务端设置，任务取消时停止等待引擎；为空时不受取消影响。
 	ctx context.Context
 }
@@ -126,7 +122,7 @@ type processedStepLog struct {
 	Detail     body   `json:"detail,omitempty"`
 }
 
-// processedDataset is the result of one process_dataset call. Every row keeps
+// processedDataset is the result of one processing run. Every row keeps
 // its lineage: the 1-based row numbers of the original authorized dataset
 // (Source) it was derived from, even when the input was another processed
 // dataset.
@@ -159,8 +155,9 @@ type processedDataset struct {
 	LimitTie *limitTie
 	// keys 是由锁定的唯一键与各步骤推出的结果唯一键，见 dataset_keys.go。
 	keys         keyTracker
-	Replaces     string
 	SupersededBy string
+	// Role 是加工设计确定的角色（output 或 intermediate），没有设计时为空。
+	Role string
 	// overall 是各数值列按同一口径重算的整体值，见 overall_values.go。
 	overall map[string]*big.Rat
 	// selection 说明结果只包含入选对象，见 relation_claims.go。
@@ -174,7 +171,7 @@ type processedDataset struct {
 	// Metamorphic lists the relations the dataset violated when its steps
 	// were re-run on transformed inputs (metamorphic.go).
 	Metamorphic []metamorphicFinding
-	// Call is the submitted process_dataset arguments, before parameter
+	// Call is the processing arguments, before parameter
 	// substitution, so a release can replay the step on later data.
 	Call json.RawMessage
 }
@@ -221,8 +218,8 @@ type processedDatasetSummary struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	Input        string `json:"input"`
-	Replaces     string `json:"replaces,omitempty"`
 	SupersededBy string `json:"supersededBy,omitempty"`
+	Role         string `json:"role,omitempty"`
 	Source       string `json:"source"`
 	SourceName   string `json:"sourceName,omitempty"`
 	Partial      bool   `json:"partial,omitempty"`
@@ -314,8 +311,8 @@ func (p *processedDataset) summary(rowLimit int) processedDatasetSummary {
 		ID:           p.ID,
 		Name:         p.Name,
 		Input:        p.Input,
-		Replaces:     p.Replaces,
 		SupersededBy: p.SupersededBy,
+		Role:         p.Role,
 		Source:       p.Source,
 		SourceName:   p.SourceName,
 		Partial:      p.Partial,
@@ -410,7 +407,6 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		BeforeGroupFilter: state.beforeGroupFilter,
 		LimitTie:          state.ties.found,
 		keys:              keys,
-		Replaces:          strings.TrimSpace(args.Replaces),
 	}
 	summarized := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
 	out.selection = selectionOf(logs, input.selection, summarized)
@@ -751,7 +747,7 @@ func describeConditions(conds []compiledCondition) []body {
 }
 
 // existingFieldHint 说明新增列与已有列重名时该怎么做。只提示换名时，智能体常以同名原样重试。
-const existingFieldHint = "当前数据已有该列，原样重试仍会失败。口径相同：删去这一步，后续步骤直接引用该列；口径要改：从没有该列的上游数据集重新加工，并用 replaces 取代旧结果；确实是另一个指标：换一个能说明区别的名称"
+const existingFieldHint = "当前数据已有该列，原样重试仍会失败。口径相同：删去这一步，后续步骤直接引用该列；口径要改：从没有该列的上游步骤重新计算；确实是另一个指标：换一个能说明区别的名称"
 
 func processDerive(rows []processedRow, columns []engine.Column, step mcpProcessStep) ([]processedRow, []engine.Column, body, error) {
 	field := strings.TrimSpace(step.Field)
@@ -1214,7 +1210,7 @@ func uniqueSortedInts(in []int) []int {
 	return slices.Compact(out)
 }
 
-// processedDatasetResponse is what process_dataset returns to the agent: the
+// processedDatasetResponse describes a processing result: the
 // step log, the columns and a page of rows with each row's source refs.
 func processedDatasetResponse(p *processedDataset, limit int) body {
 	n := min(limit, len(p.Rows))
@@ -1251,8 +1247,7 @@ func processedDatasetResponse(p *processedDataset, limit int) body {
 		"columns":      cols,
 		"steps":        p.Steps,
 		"rows":         rows,
-		"replaces":     p.Replaces,
-		"hint":         "加工结果集 " + p.ID + " 已保存；可用 query_dataset 以 dataset=\"" + p.ID + "\" 继续查询，或作为 process_dataset 的输入；引用证据时使用 {dataset:\"" + p.ID + "\", row:_row}。",
+		"hint":         "加工结果集 " + p.ID + " 已保存；可用 query_dataset 以 dataset=\"" + p.ID + "\" 继续查询；引用证据时使用 {dataset:\"" + p.ID + "\", row:_row}。",
 	}
 }
 

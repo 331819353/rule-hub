@@ -338,11 +338,6 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		// mid-work.
 		allowance := unitDatasetAllowance(len(job.inputs))
 		stageBudget := piAttemptBudget(mcpRuleConfigDomain, 1) + allowance
-		if job.develop != nil {
-			// 等待算子开发的时间另外加给每次运行，不挤占编排本身。
-			stageBudget += operatorDevelopAllowance
-			allowance += operatorDevelopAllowance
-		}
 		if override, ok := ctx.Value(piBudgetKey{}).(time.Duration); ok {
 			stageBudget = override
 		} else if !stage.drafting() && stage.recomputeRun != nil &&
@@ -353,10 +348,9 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 			stageBudget += recomputeStageAllowance
 			allowance += recomputeStageAllowance
 		}
-		// 分组子任务沿用原有时限，把时间留给汇总阶段；补做计算等显式指定时限的运行也不放宽。
-		if _, overridden := ctx.Value(piBudgetKey{}).(time.Duration); stage.stage == unitStageBatch || job.detached && !overridden && stage.stage != unitStageGroup {
+		if _, overridden := ctx.Value(piBudgetKey{}).(time.Duration); stage.drafting() || job.detached && !overridden {
 			plan := piAttemptPlan{First: unitDetachedAttemptBudget, Retry: unitDetachedRetryBudget}
-			if stage.stage == unitStageBatch {
+			if stage.drafting() {
 				plan = piAttemptPlan{First: batchAttemptBudget, Retry: batchRetryBudget}
 			}
 			ctx = context.WithValue(ctx, piAttemptPlanKey{}, plan)
@@ -375,9 +369,9 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 			Skill: mcpRuleConfigDomain,
 			accepted: func() bool {
 				if stage.drafting() {
-					return stage.groupFinding(stage.group) != nil
+					return stage.groupFinding(stage.batch) != nil
 				}
-				return stage.acceptedReport() != nil || stage.stage == unitStageSingle && (stage.handedOver() != nil || stage.relayPending())
+				return stage.acceptedReport() != nil
 			},
 			MCPURL:         s.mcpEndpointURL(mcpRuleConfigDomain),
 			ExecutionToken: token,
@@ -390,19 +384,15 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		var returned topicConclusionReport
 		var report *topicConclusionReport
 		err := agent.runSkill(ctx, reqBody, &returned, func() error {
-			// A group stage or batch delivers its draft to the shared state only.
+			// A batch delivers its draft to the shared state only.
 			if stage.drafting() {
-				if stage.groupFinding(stage.group) != nil {
+				if stage.groupFinding(stage.batch) != nil {
 					return nil
 				}
 				return invalidPiOutput()
 			}
 			if accepted := stage.acceptedReport(); accepted != nil {
 				report = accepted
-				return nil
-			}
-			// 加工会话已转入分批撰写或由新会话接续，本次没有结论。
-			if stage.stage == unitStageSingle && (stage.handedOver() != nil || stage.relayPending()) {
 				return nil
 			}
 			if !job.orchestrating && strings.TrimSpace(returned.Title) != "" && len(returned.Sections) > 0 {
@@ -425,72 +415,33 @@ func (s *Server) runUnitAnalysisStages(ctx context.Context, job *unitAnalysisJob
 		return nil, issue(422, "CALCULATION_INCOMPLETE", unreachableMessage(gaps, job.missing), "/datasets")
 	}
 
-	plans := handler.planUnitGroups()
-	// 按规则分组时各组只看得到自己的规则，不使用沿用的结果。
-	if len(plans) == 0 {
-		if n := handler.seedUnchanged(ctx); n > 0 {
-			if err := rulePreviewStep(ctx, "executing", "analyze", seedNotice(n, len(job.inputs)-n)); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Units whose logic rules are too many for one session run as group
-	// stages plus a merge stage (see unit_context_paging.go).
-	// 独立重算与编排同时进行，等待时间基本不增加。
-	recomputed := s.startChainRecompute(ctx, job)
 	var report *topicConclusionReport
 	var err error
+	var recomputed func(*ruleConfigMCPHandler) *chainRecomputeReport
 	orchestrated := job.timings.track("orchestrate")
-	// 数据集较多时先制定加工方案，由平台统一执行；没有采用时照原流程逐步加工。
-	planned := false
-	if len(plans) == 0 {
-		if planned, err = s.runProcessingPlan(ctx, job, handler); err != nil {
-			return nil, err
-		}
+	if !job.compiled {
+		// 独立重算与编排同时进行，等待时间基本不增加。
+		recomputed = s.startChainRecompute(ctx, job)
+		designed := job.timings.track("design")
+		err = s.runProcessingDesign(ctx, job, handler)
+		designed()
 	}
-	if len(plans) == 0 && !planned {
-		plans = handler.planDatasetGroups()
-	}
-	batches := []unitGroupPlan(nil)
-	if planned && !handler.writeWholeAfterPlan() {
-		// 加工已通过核验，结果表较多时不必再启动加工会话，直接转入分批撰写。
-		if _, handled := handler.handOff(ctx, json.RawMessage(`{}`)); handled {
-			batches = handler.handedOver()
-		}
-	}
-	if job.compiled {
-		// 已发布的算子链结果不需要加工，时间足够时直接分批撰写。
-		if batches = handler.planBatches(); !batchTimeAllows(handler.unitDeadline, len(batches)) {
-			batches = nil
-		}
-	}
-	if len(batches) > 0 {
-		report, err = s.runBatchedWriting(ctx, job, handler, batches, runStage)
-	} else if len(plans) > 0 {
-		slog.InfoContext(ctx, "unit analysis split", "request_id", job.requestID, "title", job.title, "groups", len(plans), "by_dataset", len(plans[0].Datasets) > 0)
-		report, err = s.runStagedUnitAnalysis(ctx, job, handler, plans, runStage)
-	} else {
-		report, err = runStage(ctx, handler, "", job.missing)
-		// 加工内容过多而交接时，新会话从已有结果接着做，直到加工完成。
-		for err == nil && report == nil {
-			relay := handler.startRelay()
-			if relay == 0 {
-				break
+	// 数据算好之后才撰写：只有一张终表且没有设计思路时由平台成稿，结果表较多时分批，其余由一个会话撰写。
+	if err == nil {
+		if report = handler.directBrief(ctx); report == nil {
+			if batches := handler.writingBatches(); len(batches) > 0 {
+				report, err = s.runBatchedWriting(ctx, job, handler, batches, runStage)
+			} else {
+				if !job.compiled {
+					err = rulePreviewStep(ctx, "executing", "write", "正在依据加工结果撰写结论。")
+				}
+				if err == nil {
+					report, err = runStage(ctx, handler, "", job.missing)
+				}
 			}
-			slog.InfoContext(ctx, "unit processing relay", "request_id", job.requestID, "title", job.title, "relay", relay)
-			report, err = runStage(ctx, handler, fmt.Sprintf("接续加工 %d", relay), job.missing)
-		}
-		if batches = handler.handedOver(); err == nil && report == nil && batches != nil {
-			report, err = s.runBatchedWriting(ctx, job, handler, batches, runStage)
 		}
 	}
 	orchestrated()
-	if err == nil && report != nil && job.orchestrating {
-		repaired := job.timings.track("repair")
-		report, err = repairCalculations(ctx, job, handler, report, runStage)
-		repaired()
-	}
 	if err == nil && report != nil && job.orchestrating {
 		// 没有实现核心计算时，不再复核替代分析的文字，也不把它写入预览、缓存或链路版本。
 		if reason := unsupportedCalculation(job.optimization, report); reason != "" {
@@ -543,7 +494,7 @@ func (s *Server) unitPreviewCacheEntry(at time.Time, tenantID, actor, kind, code
 		fingerprint(s.cursorKey), tenantID, actor, kind, code,
 		fingerprint(unitConfig), drafts, opt, grantScope, parameterAssets, params, useBoundUnit,
 	})
-	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v30", identity)
+	return newDailyCacheEntry(s.dailyCache, at, "unit-preview-v31", identity)
 }
 
 // analyzeUnitPreview generates a unified structured unit conclusion for a rule

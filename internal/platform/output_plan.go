@@ -21,7 +21,7 @@ const (
 	mcpOutputPlanPath   = "/internal/v1/mcp/output-plan"
 	mcpOutputPlanDomain = "output-plan"
 	// outputPlanFormat 随计划的含义变化而更新，使旧计划不再命中。
-	outputPlanFormat = "output-plan/v1"
+	outputPlanFormat = "output-plan/v2"
 	// outputPlanBudget 是单次规划的时限，outputPlanWait 是含重试在内的总时限，超过后本次不使用计划。
 	outputPlanBudget = 40 * time.Second
 	outputPlanWait   = 60 * time.Second
@@ -54,13 +54,15 @@ type plannedSection struct {
 
 // plannedChart 是对一张图形卡片的要求。Avoid 表示设计思路写明不要使用 Type；Metrics 是默认显示的指标。
 type plannedChart struct {
-	Section  string   `json:"sectionCode"`
-	Dataset  string   `json:"dataset"`
-	Category string   `json:"category,omitempty"`
-	Type     string   `json:"type"`
-	Avoid    bool     `json:"avoid,omitempty"`
-	Metrics  []string `json:"metrics,omitempty"`
-	Basis    string   `json:"basis"`
+	Section  string `json:"sectionCode"`
+	Dataset  string `json:"dataset"`
+	Category string `json:"category,omitempty"`
+	// Title 区分同一份数据按设计绘制的多张图，没有设计的图为空。
+	Title   string   `json:"title,omitempty"`
+	Type    string   `json:"type"`
+	Avoid   bool     `json:"avoid,omitempty"`
+	Metrics []string `json:"metrics,omitempty"`
+	Basis   string   `json:"basis"`
 }
 
 // plannedData 是设计思路点名要求的数据集合。
@@ -117,14 +119,14 @@ func newOutputCatalog(design string, units []topicUnitConclusion, names chartNam
 				out.partial = true
 			}
 		}
-		out.units = append(out.units, topicUnitConclusion{SectionCode: unit.SectionCode, Unit: unit.Unit, design: unit.design})
+		out.units = append(out.units, topicUnitConclusion{SectionCode: unit.SectionCode, Unit: unit.Unit, design: unit.design, designed: slices.ContainsFunc(unit.material.inputs, func(in conclusionDatasetInput) bool { return in.output != nil })})
 	}
 	for _, ds := range resultDatasets(units, names, 0, 0) {
 		if !ds.Intermediate {
 			out.results = append(out.results, ds)
 		}
 	}
-	out.charts, _ = resultCharts(units, names, "", nil)
+	out.charts, _ = candidateCharts(units, names, "", nil)
 	return out, len(out.results) > 0
 }
 
@@ -168,7 +170,7 @@ func (c outputCatalog) request() body {
 	}
 	for i, chart := range c.charts {
 		charts = append(charts, body{"id": fmt.Sprintf("c%d", i+1), "unit": c.unitID(chart.SectionCode), "dataset": chart.Dataset, "category": chart.CategoryName,
-			"group": chart.GroupName, "metrics": chart.metricNames(), "defaultType": chart.CardType})
+			"group": chart.GroupName, "metrics": chart.metricNames(), "defaultType": chart.CardType, "title": chart.Title, "spare": chart.spare})
 	}
 	types := []body{}
 	for _, t := range cardTypes {
@@ -251,9 +253,9 @@ func (c outputCatalog) resolve(draft outputPlanDraft) (outputPlan, []string) {
 		if !quotes(c.designFor(chart.SectionCode), item.Basis) {
 			fail("%s的 basis 不是主题或该单元设计思路的原文", name)
 		}
-		planned := plannedChart{Section: chart.SectionCode, Dataset: chart.Dataset, Category: chart.CategoryName, Type: item.Type, Avoid: item.Avoid, Metrics: item.Metrics, Basis: item.Basis}
+		planned := plannedChart{Section: chart.SectionCode, Dataset: chart.Dataset, Category: chart.CategoryName, Title: chart.useTitle(), Type: item.Type, Avoid: item.Avoid, Metrics: item.Metrics, Basis: item.Basis}
 		if !item.Avoid && slices.ContainsFunc(plan.Charts, func(p plannedChart) bool {
-			return !p.Avoid && p.Section == planned.Section && p.Dataset == planned.Dataset && p.Category == planned.Category
+			return !p.Avoid && p.Section == planned.Section && p.Dataset == planned.Dataset && p.Category == planned.Category && p.Title == planned.Title
 		}) {
 			fail("%s重复指定了 %s 的类型，每张图只能指定一种；主题的要求优先于单元", name, item.Chart)
 		}
@@ -334,7 +336,7 @@ func (c outputCatalog) enforceRequests(plan *outputPlan) []string {
 			for _, at := range targets {
 				chart, listed := c.charts[at], false
 				for _, item := range plan.Charts {
-					if item.Section != chart.SectionCode || item.Dataset != chart.Dataset || item.Category != chart.CategoryName || item.Type != request.kind {
+					if item.Section != chart.SectionCode || item.Dataset != chart.Dataset || item.Category != chart.CategoryName || item.Title != chart.useTitle() || item.Type != request.kind {
 						continue
 					}
 					if item.Avoid {
@@ -350,7 +352,7 @@ func (c outputCatalog) enforceRequests(plan *outputPlan) []string {
 					}
 				}
 				if !listed {
-					plan.Charts = append(plan.Charts, plannedChart{Section: chart.SectionCode, Dataset: chart.Dataset, Category: chart.CategoryName, Type: request.kind, Avoid: true, Basis: request.text})
+					plan.Charts = append(plan.Charts, plannedChart{Section: chart.SectionCode, Dataset: chart.Dataset, Category: chart.CategoryName, Title: chart.useTitle(), Type: request.kind, Avoid: true, Basis: request.text})
 				}
 			}
 		}
@@ -364,7 +366,10 @@ func (c outputCatalog) enforceRequests(plan *outputPlan) []string {
 	missing(c.design)
 	deny(c.design, all, true)
 	for _, unit := range c.units {
-		missing(unit.design)
+		// 有加工设计的单元已在编排时逐项落实图形要求，或写明为什么做不到。
+		if !unit.designed {
+			missing(unit.design)
+		}
 		deny(unit.design, bySection[unit.SectionCode], false)
 	}
 	return problems
@@ -684,6 +689,10 @@ func (s *Server) previewOutputPlan(ctx context.Context, rq *request, topic topic
 	done := s.outputPlanning.DoChan(flight, func() (any, error) {
 		planCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outputPlanWait)
 		defer cancel()
+		// 查询已保存的计划之后、登记执行之前，另一个请求可能刚好完成规划，此时直接采用，不重复规划。
+		if saved := decodeOutputPlan(s.storedOutputPlan(planCtx, tenant, key)); saved != nil && !saved.Partial {
+			return saved, nil
+		}
 		handler := newOutputPlanHandler(catalog)
 		runner := &skillReviewer{s: s, meta: meta, title: topic.Name}
 		if err := runner.run(planCtx, mcpOutputPlanDomain, handler, outputPlanBudget, func() bool { return handler.accepted() != nil }); err != nil {
@@ -754,6 +763,7 @@ func (p *outputPlan) chooseCards(charts []resultChartSpec) ([]string, bool) {
 					continue
 				}
 				matched = true
+				charts[i].spare = charts[i].spare && avoid
 				charts[i].request(cardRequest{kind: item.Type, text: strings.Join(item.Metrics, "、"), deny: avoid}, true)
 			}
 		}
@@ -773,7 +783,7 @@ func (p *outputPlan) chooseCards(charts []resultChartSpec) ([]string, bool) {
 // fits 判断第 i 张图是否就是计划所指的卡片。类目随数据变化（如期数不足改为分组对比）时，只要该数据集合只有一张图仍然对应。
 func (c plannedChart) fits(charts []resultChartSpec, i int) bool {
 	same := func(o resultChartSpec) bool {
-		return o.SectionCode == c.Section && (o.Dataset == c.Dataset || slices.Contains(o.MergedDatasets, c.Dataset))
+		return o.SectionCode == c.Section && (c.Title == "" || c.Title == o.useTitle()) && (o.Dataset == c.Dataset || slices.Contains(o.MergedDatasets, c.Dataset))
 	}
 	if !same(charts[i]) {
 		return false

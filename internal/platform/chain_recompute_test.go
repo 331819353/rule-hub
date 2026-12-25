@@ -43,13 +43,13 @@ func TestIndependentJobHidesPolisherReading(t *testing.T) {
 	job := &unitAnalysisJob{title: "单元", design: "设计机密", optimization: &engine.RuleOptimization{
 		LogicCards: []engine.RuleCard{{Title: "规则", Instruction: "按区域汇总", Assertions: []engine.RuleAssertion{{ID: "a1", Description: "断言机密"}}}},
 		Metrics:    []engine.MetricDemand{{Name: "指标机密", Basis: "field"}}}}
-	h := &chainRecomputeHandler{inner: newRuleConfigMCPHandler(independentJob(job))}
-	raw, _ := json.Marshal(h.inner.getUnitContext())
+	h := newChainRecomputeHandler(independentJob(job))
+	raw, _ := json.Marshal(h.call(t.Context(), "get_unit_context", nil))
 	if text := string(raw); strings.Contains(text, "机密") || !strings.Contains(text, "按区域汇总") {
 		t.Fatal(text)
 	}
 	for _, tool := range h.tools() {
-		if strings.Contains(tool.Name, "conclusion") {
+		if strings.Contains(tool.Name, "conclusion") || strings.Contains(tool.Name, "declare") {
 			t.Fatal(tool.Name)
 		}
 	}
@@ -64,18 +64,25 @@ func TestIndependentJobHidesPolisherReading(t *testing.T) {
 	}
 }
 
-// TestRecomputeCoverage 规则在任一数据集上落实即可提交；完全没有落实的规则仍退回。
+// TestRecomputeCoverage 规则在任一数据集上落实即可提交；完全没有落实的规则仍退回。独立重算不要求输出与用途。
 func TestRecomputeCoverage(t *testing.T) {
-	h := chainHandler(t, `{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"营业收入"}]}`)
-	other := conclusionDatasetInput{ID: "d2", Name: "费用", Dataset: "y", Columns: h.job.inputs[0].Columns[:1], Rows: []body{{"区域": "华南"}}}
-	h.job.ids["y"], h.job.inputs = "d2", append(h.job.inputs, other)
-	h.job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "收入", Instruction: "按区域汇总收入"}}}
-	r := &chainRecomputeHandler{inner: h}
-	if got := r.call(t.Context(), "submit_recompute", json.RawMessage(`{}`)); got.IsError {
+	job := chainHandler(t).job
+	other := conclusionDatasetInput{ID: "d2", Name: "费用", Dataset: "y", Columns: job.inputs[0].Columns[:1], Rows: []body{{"区域": "华南"}}}
+	job.ids["y"], job.inputs = "d2", append(job.inputs, other)
+	job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "收入", Instruction: "按区域汇总收入"}}}
+	const plan = `{"recipes":[{"name":"区域收入","datasets":["d1"],"steps":[{"op":"aggregate","ruleRef":"L1","groupBy":["区域"],"metrics":[{"op":"sum","field":"收入","alias":"营业收入"}]}]}]}`
+	submit := func() (*chainRecomputeHandler, mcpToolResult) {
+		h := newChainRecomputeHandler(job)
+		if r := h.call(t.Context(), "run_processing_plan", json.RawMessage(plan)); r.IsError {
+			t.Fatalf("%+v", r.Content)
+		}
+		return h, h.call(t.Context(), "submit_recompute", json.RawMessage(`{}`))
+	}
+	if h, got := submit(); got.IsError || !h.finished() || len(h.plan.inner.processed) != 1 {
 		t.Fatalf("%+v", got.Content)
 	}
-	h.job.optimization.LogicCards = append(h.job.optimization.LogicCards, engine.RuleCard{Title: "费用", Instruction: "按区域汇总费用"})
-	if got := (&chainRecomputeHandler{inner: h}).call(t.Context(), "submit_recompute", json.RawMessage(`{}`)); !got.IsError {
+	job.optimization.LogicCards = append(job.optimization.LogicCards, engine.RuleCard{Title: "费用", Instruction: "按区域汇总费用"})
+	if _, got := submit(); !got.IsError {
 		t.Fatal("没有落实的规则应退回")
 	}
 }
@@ -114,7 +121,7 @@ func TestChainComparisonIntegrity(t *testing.T) {
 func TestRecomputeCannotCertifyIncompleteCoverage(t *testing.T) {
 	inner := chainHandler(t)
 	inner.job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "收入", Instruction: "按区域汇总收入"}}}
-	h := &chainRecomputeHandler{inner: inner}
+	h := newChainRecomputeHandler(inner.job)
 	for i := 0; i < chainRecomputeRejects+1; i++ {
 		if r := h.call(t.Context(), "submit_recompute", json.RawMessage(`{"platformFinalSubmission":true}`)); !r.IsError || h.finished() {
 			t.Fatal("缺少规则的重算被当成有效提交")

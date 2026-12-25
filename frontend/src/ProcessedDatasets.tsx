@@ -1,7 +1,7 @@
 import { textValue } from './api'
 import { TableScroll } from './ui'
 
-/** One step of a processed dataset, as recorded by the process_dataset MCP tool. */
+/** One step of a processed dataset, as recorded when the platform executed the design. */
 export type ProcessedStep = {
   index: number
   op: 'filter' | 'derive' | 'aggregate' | 'sort' | 'select' | 'limit' | string
@@ -17,8 +17,9 @@ export type ProcessedDataset = {
   id: string
   name: string
   input: string
-  replaces?: string
   supersededBy?: string
+  /** 设计中的角色：交付的输出或中间结果；没有加工设计的旧记录为空。 */
+  role?: 'output' | 'intermediate'
   source: string
   sourceName?: string
   partial?: boolean
@@ -132,7 +133,7 @@ function ProcessedDatasetCard({ dataset }: { dataset: ProcessedDataset }) {
       <strong>{dataset.id} · {dataset.name}</strong>
       <small>输入 {source} · 结果 {dataset.rowCount} 行{dataset.partial ? ' · 基于局部数据' : ''}
         {dataset.trust === 'downgraded' ? ' · SQL 生成，信任降级' : ''}
-        {dataset.replaces ? ` · 修正 ${dataset.replaces}` : ''}{dataset.supersededBy ? ` · 已被 ${dataset.supersededBy} 替换，不参与核验` : ''}</small>
+        {dataset.supersededBy ? ` · 已被 ${dataset.supersededBy} 替换，不参与核验` : ''}</small>
     </header>
     <ol className="processed-dataset-steps">{dataset.steps.map(step => <li key={step.index}>
       <span className="processed-step-op">{opLabels[step.op] ?? step.op}</span>

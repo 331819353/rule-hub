@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -74,21 +73,5 @@ func TestBriefTemporalAlignment(t *testing.T) {
 		if strings.Contains(item[1], "数值相符") {
 			t.Fatal("跨单位误比")
 		}
-	}
-}
-
-// TestVerifiedResultFallback 写好正文又带了 verifiedResult 时按正文核对；只引用且不成立时，反馈须说明去掉该字段。
-func TestVerifiedResultFallback(t *testing.T) {
-	h := chainHandler(t, overallSteps)
-	h.job.optimization = &engine.RuleOptimization{LogicCards: []engine.RuleCard{{Title: "汇总", Instruction: "按区域汇总收入与预算并计算达成率"}}}
-	text := func(args string) string {
-		raw, _ := json.Marshal(h.submitUnitConclusion(t.Context(), json.RawMessage(args)))
-		return string(raw)
-	}
-	if got := text(`{"title":"核对","sections":[],"verifiedResult":"p1"}`); !strings.Contains(got, "去掉 verifiedResult") {
-		t.Fatal(got)
-	}
-	if got := text(`{"title":"区域收入","verifiedResult":"p1","sections":[{"heading":"概况","layout":"bullets","items":["华东收入 120 元"]}]}`); !strings.Contains(got, `"accepted":true`) && !strings.Contains(got, `\"accepted\":true`) {
-		t.Fatal(got)
 	}
 }

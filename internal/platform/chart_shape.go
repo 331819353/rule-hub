@@ -651,7 +651,8 @@ func distinctTitles(charts []resultChartSpec) {
 
 // covers 判断 c 包含 other 的全部内容：类目与分组相同（不计顺序），other 的每个指标在 c 中都有同名且数值相同的一项。
 func (c resultChartSpec) covers(other resultChartSpec) bool {
-	if c.SectionCode != other.SectionCode || c.CategoryName != other.CategoryName || c.GroupName != other.GroupName || c.Note != other.Note ||
+	// 设计安排的图各有用途，数据相同也不并入其他图。
+	if other.use != nil || c.SectionCode != other.SectionCode || c.CategoryName != other.CategoryName || c.GroupName != other.GroupName || c.Note != other.Note ||
 		c.Truncated || other.Truncated || len(c.Categories) != len(other.Categories) {
 		return false
 	}

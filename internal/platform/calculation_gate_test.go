@@ -1,10 +1,7 @@
 package platform
 
 import (
-	"bytes"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -21,15 +18,12 @@ func resultText(t *testing.T, r mcpToolResult) string {
 	return string(raw)
 }
 
-// unitSubmission 是与设计思路无关的最小结论，用于触发提交门禁。
-const unitSubmission = `{"title":"收入达成","sections":[{"heading":"摘要","layout":"bullets","items":["收入按月汇总"]}]}`
-
 // TestCalculationCannotBeWaived 计算规则没有任何实现时，核验不得因豁免而通过，提交也须说明缺哪条规则。
 // 否则智能体以为已完成，整份结论会在会话结束后被最终检查丢弃。
 func TestCalculationCannotBeWaived(t *testing.T) {
 	h := scopedRulesHandler(t)
-	h.process(t, `{"op":"filter","ruleRef":"L1","conditions":[{"field":"报表","op":"eq","value":"2026-03"}]},{"op":"sort","ruleRef":"L3","orderBy":[{"field":"月份"}]}`, "")
-	text := resultText(t, h.verifyProcessing(json.RawMessage(`{"waivers":[{"ruleRef":"L2","reason":"只约束文案"}]}`)))
+	h.process(t, `{"op":"filter","ruleRef":"L1","conditions":[{"field":"报表","op":"eq","value":"2026-03"}]},{"op":"sort","ruleRef":"L3","orderBy":[{"field":"月份"}]}`)
+	text := resultText(t, verifyCall(h, json.RawMessage(`{"waivers":[{"ruleRef":"L2","reason":"只约束文案"}]}`)))
 	if !strings.Contains(text, `"status":"failed"`) || !strings.Contains(text, "逐月汇总") {
 		t.Fatalf("豁免计算规则后核验仍然通过：%s", text)
 	}
@@ -38,123 +32,14 @@ func TestCalculationCannotBeWaived(t *testing.T) {
 	}
 }
 
-// TestCalculationGateOutlastsOtherRejections 其他问题用完退回次数后，缺少计算的提交仍须退回，直到最后一次提交。
-func TestCalculationGateOutlastsOtherRejections(t *testing.T) {
-	h := scopedRulesHandler(t)
-	h.gateRejections, h.gateLastFailures = processingGateProgressRejects, 1
-	if r := h.submitUnitConclusion(t.Context(), json.RawMessage(unitSubmission)); !r.IsError || !strings.Contains(resultText(t, r), "L2") {
-		t.Fatalf("缺少计算的结论被放行：%s", resultText(t, r))
-	}
-}
-
-// TestReplacingInputKeepsRules 在 p1 之上继续加工并填写 replaces=p1 时，p1 仍是新结果的来源，它落实的规则不能丢失。
-func TestReplacingInputKeepsRules(t *testing.T) {
-	h := scopedRulesHandler(t)
-	h.process(t, strings.Split(scopeFilter+scopeSum, `,{"op":"sort"`)[0], "")
-	if r := h.processDataset(json.RawMessage(`{"dataset":"p1","replaces":"p1","steps":[{"op":"sort","ruleRef":"L3","orderBy":[{"field":"月份"}]}]}`)); r.IsError {
-		t.Fatal(resultText(t, r))
-	}
-	if v := h.runVerification(); v.Status != verificationPassed || missingCalculation(h.job.optimization, &v) != "" {
-		t.Fatalf("来源被撤下后规则丢失：%+v", v.Failures)
-	}
-}
-
-// TestReplacementReportsLostRules 用不含原规则的结果取代旧结果时，立即告诉智能体哪条规则不再有实现。
-func TestReplacementReportsLostRules(t *testing.T) {
-	h := scopedRulesHandler(t)
-	h.process(t, scopeFilter+scopeSum, "")
-	r := h.processDataset(json.RawMessage(`{"dataset":"d1","replaces":"p1","steps":[` + strings.TrimSuffix(scopeFilter, ",") + `]}`))
-	if text := resultText(t, r); r.IsError || !strings.Contains(text, "lostRules") || !strings.Contains(text, "L2") {
-		t.Fatalf("没有提示规则丢失：%s", text)
-	}
-}
-
-// calculationAgent 模拟智能体服务：每次会话按 sessions 中的顺序执行工具调用，返回最后一次提交的结论。
-func calculationAgent(t *testing.T, sessions ...[][2]string) (*Server, *[]unifiedAgentRequest) {
-	t.Helper()
-	s := &Server{}
-	mcp := httptest.NewServer(http.HandlerFunc(s.ServeHTTP))
-	t.Cleanup(mcp.Close)
-	if err := s.ConfigureInternalURL(mcp.URL); err != nil {
-		t.Fatal(err)
-	}
-	var seen []unifiedAgentRequest
-	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req unifiedAgentRequest
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Skill != mcpRuleConfigDomain || len(seen) >= len(sessions) {
-			http.Error(w, "unexpected session", http.StatusBadRequest)
-			return
-		}
-		seen = append(seen, req)
-		var conclusion any
-		for _, call := range sessions[len(seen)-1] {
-			payload, _ := json.Marshal(body{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": body{"name": call[0], "arguments": json.RawMessage(call[1])}})
-			out, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, req.MCPURL, bytes.NewReader(payload))
-			out.Header.Set("Content-Type", "application/json")
-			out.Header.Set("Authorization", "Bearer "+req.ExecutionToken)
-			resp, err := http.DefaultClient.Do(out)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-			var answer struct {
-				Result struct {
-					StructuredContent map[string]any `json:"structuredContent"`
-				} `json:"result"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&answer)
-			resp.Body.Close()
-			conclusion = answer.Result.StructuredContent["conclusion"]
-		}
-		_ = json.NewEncoder(w).Encode(conclusion)
-	}))
-	t.Cleanup(agent.Close)
-	_ = s.ConfigureRecompute(recomputeOff)
-	if err := s.ConfigureAgent(agent.URL, "test"); err != nil {
-		t.Fatal(err)
-	}
-	return s, &seen
-}
-
-const finalSubmission = `{"title":"收入达成","platformFinalSubmission":true,"sections":[{"heading":"摘要","layout":"bullets","items":["收入按月汇总"]}]}`
-
-// TestMissingCalculationIsRepaired 第一次会话漏掉计算规则时，平台保留已有加工并自动补做，而不是丢弃整份结论。
-func TestMissingCalculationIsRepaired(t *testing.T) {
-	filterOnly := `{"dataset":"d1","steps":[` + strings.TrimSuffix(scopeFilter, ",") + `]}`
-	complete := `{"dataset":"d1","replaces":"p1","steps":[` + scopeFilter + scopeSum + `]}`
-	s, seen := calculationAgent(t,
-		[][2]string{{"process_dataset", filterOnly}, {"submit_unit_conclusion", finalSubmission}},
-		[][2]string{{"process_dataset", complete}, {"submit_unit_conclusion", finalSubmission}})
-	report, err := s.runUnitAnalysisStages(t.Context(), scopedRulesHandler(t).job)
-	if err != nil || report == nil || unsupportedCalculation(scopedRulesHandler(t).job.optimization, report) != "" {
-		t.Fatalf("没有补做缺失的计算：%v %+v", err, report)
-	}
-	if len(*seen) != 2 || !strings.Contains(strings.Join((*seen)[1].Task.Notes, ""), "L2") {
-		t.Fatalf("补做任务没有指明规则：%+v", *seen)
-	}
-}
-
-// TestRepairIsBounded 补做仍未完成时只补一次，并说明没有得到结果的规则；不再一律归因于缺少字段。
-func TestRepairIsBounded(t *testing.T) {
-	session := [][2]string{{"submit_unit_conclusion", finalSubmission}}
-	s, seen := calculationAgent(t, session, session, session)
-	report, err := s.runUnitAnalysisStages(t.Context(), scopedRulesHandler(t).job)
-	if report != nil || err == nil || asProblem(err).Code != "CALCULATION_INCOMPLETE" || len(*seen) != 2 {
-		t.Fatalf("%v %+v 会话数 %d", err, report, len(*seen))
-	}
-	if message := asProblem(err).Message; !strings.Contains(message, "逐月汇总") || strings.Contains(message, "数据范围") {
-		t.Fatal(message)
-	}
-}
-
 // TestUnreachableCalculationFailsFirst 规则指向的数据集没有读入时无法计算，在启动智能体之前就说明原因。
 func TestUnreachableCalculationFailsFirst(t *testing.T) {
-	s, seen := calculationAgent(t)
+	agent := &planAgent{}
 	job := scopedRulesHandler(t).job
 	job.optimization.LogicCards[1].RuleDatasetScope = engine.RuleDatasetScope{DatasetIDs: []string{"removed"}}
-	_, err := s.runUnitAnalysisStages(t.Context(), job)
-	if err == nil || asProblem(err).Code != "CALCULATION_INCOMPLETE" || !strings.Contains(asProblem(err).Message, "逐月汇总") || len(*seen) != 0 {
-		t.Fatalf("%v 会话数 %d", err, len(*seen))
+	_, err := newPlanServer(t, agent).runUnitAnalysisStages(t.Context(), job)
+	if err == nil || asProblem(err).Code != "CALCULATION_INCOMPLETE" || !strings.Contains(asProblem(err).Message, "逐月汇总") || len(agent.sessions) != 0 {
+		t.Fatalf("%v 会话数 %d", err, len(agent.sessions))
 	}
 }
 
@@ -181,7 +66,7 @@ func TestWaiverForListedRule(t *testing.T) {
 	h := scopedRulesHandler(t)
 	h.job.optimization.Metrics = []engine.MetricDemand{{Name: "达成率", Basis: "rule"}}
 	h.job.optimization.StyleCards = []engine.RuleCard{{Title: "标红", Category: engine.CardRender}}
-	r := h.verifyProcessing(json.RawMessage(`{"waivers":[{"ruleRef":"M1","reason":"由规则实现"},{"ruleRef":"S1","reason":"样式"},{"ruleRef":"L2","reason":"文案"}]}`))
+	r := verifyCall(h, json.RawMessage(`{"waivers":[{"ruleRef":"M1","reason":"由规则实现"},{"ruleRef":"S1","reason":"样式"},{"ruleRef":"L2","reason":"文案"}]}`))
 	text := resultText(t, r)
 	if r.IsError || !strings.Contains(text, `"status":"failed"`) || !strings.Contains(text, "waiverNotes") {
 		t.Fatalf("豁免多余编号中断了核验：%s", text)
@@ -204,7 +89,7 @@ func TestGapNamesWrongStart(t *testing.T) {
 	h.job.inputs = append(h.job.inputs, other)
 	h.job.ids["y"] = "d2"
 	h.job.optimization.LogicCards[1].RuleDatasetScope = engine.RuleDatasetScope{DatasetIDs: []string{"y"}}
-	h.process(t, scopeFilter+scopeSum, "")
+	h.process(t, scopeFilter+scopeSum)
 	report := h.runVerification()
 	if len(report.Failures) == 0 || report.Failures[0].RuleRef != "L2" || !strings.Contains(report.Failures[0].Message, "p1（起始数据集 d1） 已标注") || !strings.Contains(report.Failures[0].Message, "d2") {
 		t.Fatalf("%+v", report.Failures)

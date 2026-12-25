@@ -692,6 +692,14 @@ html:has(.editor-tabbar) { scroll-padding-block-start: calc(var(--topbar-height)
 .chain-facts-grid > section[data-fact="metrics"] h4 > svg { color: var(--success-text); }
 .chain-adds { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .chain-field { padding: 1px 8px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--surface); color: var(--heading); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.design-overview { display: grid; gap: var(--space-4); min-width: 0; margin-block-end: var(--space-6); }
+.design-overview > header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.design-uses { display: grid; gap: var(--space-2); }
+.design-uses li { display: flex; align-items: baseline; gap: var(--space-2); text-align: start; overflow-wrap: anywhere; }
+.design-uses .badge { flex: none; }
+.design-unmet { display: grid; gap: var(--space-2); padding: var(--space-4); border-radius: var(--radius-group); background: var(--warning-bg); }
+.design-yaml { max-block-size: 24rem; margin: var(--space-3) 0 0; padding: var(--space-4); overflow: auto; border-radius: var(--radius-control); background: var(--surface-subtle); font-size: 12px; line-height: 1.6; }
+.chain-uses { padding: var(--space-4); border: 1px solid var(--accent-line); border-radius: var(--radius-group); background: var(--accent-soft); }
 .chain-basis { padding: var(--space-4); border-radius: var(--radius-group); background: var(--processing-bg); }
 .chain-basis h4 > svg { color: var(--violet); }
 .chain-basis > ul { display: grid; gap: var(--space-3); }

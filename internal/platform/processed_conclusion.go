@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -40,6 +41,8 @@ type conclusionDatasetInput struct {
 	// intermediate 表示仍被其他结果集使用的中间结果；total 是只保留了部分行时的完整行数。
 	intermediate bool
 	total        int
+	// output 是加工设计对这份结果的说明（粒度、字段与用途），没有设计时为 nil。
+	output *design.Output
 	// overall 是各数值列按同一口径重算的整体值，见 overall_values.go。
 	overall map[string]*big.Rat
 	// selection 说明本数据集只包含入选对象（汇总后筛选或截取），见 relation_claims.go。

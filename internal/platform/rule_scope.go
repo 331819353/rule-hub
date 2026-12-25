@@ -3,7 +3,6 @@ package platform
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"rulehub/internal/engine"
 )
@@ -150,18 +149,8 @@ func checkOutputScopes(cards []logicCardRef, inputs map[string]conclusionDataset
 				report.warn("FILTER_WAIVED", card.ID, p.ID, "", fmt.Sprintf("%s 没有应用筛选规则 %s，说明的理由：%s", p.ID, card.ID, waiver.Reason))
 				continue
 			}
-			var fixed []string
-			for _, other := range active {
-				if other.ID != p.ID && other.Source == p.Source && other.citesRule(card.ID) {
-					fixed = append(fixed, other.ID)
-				}
-			}
-			hint := "请在同一条链路中先按该规则筛选再计算，并用 replaces 替换 " + p.ID
-			if len(fixed) > 0 {
-				hint += "；若 " + strings.Join(fixed, "、") + " 已是正确结果，以相同步骤重新提交并设置 replaces=" + p.ID + "，平台会直接沿用，不再重复计算"
-			}
-			report.fail("FILTER_NOT_APPLIED", card.ID, p.ID, "", fmt.Sprintf("%s 是最终输出，但没有落实筛选规则 %s「%s」：参与计算的 %d 行源数据中有 %d 行应被排除（源行 %s）。%s。仅当该筛选确实只针对其他指标时，才在 verify_processing 的 waivers 中说明理由。",
-				p.ID, card.ID, card.Card.Title, total, len(rows), sampleRowList(rows), hint))
+			report.fail("FILTER_NOT_APPLIED", card.ID, p.ID, "", fmt.Sprintf("%s 是最终输出，但没有落实筛选规则 %s「%s」：参与计算的 %d 行源数据中有 %d 行应被排除（源行 %s）。请在同一条链路中先按该规则筛选再计算；仅当该筛选确实只针对其他指标时，才在 waivers 中说明理由。",
+				p.ID, card.ID, card.Card.Title, total, len(rows), sampleRowList(rows)))
 		}
 	}
 }

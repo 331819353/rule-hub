@@ -12,26 +12,17 @@ import (
 	"sync"
 	"time"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
 const mcpContextSampleRowLimit = 5
 
-// ruleConfigMCPHandler serves the rule-configuration MCP domain tools for a
-// single scoped unit analysis execution.
-// ruleConfigMCPHandler serves the rule-configuration MCP tools for one unit
-// analysis. A small unit is served by one handler; a unit whose logic rules are
-// too large for one model session is split into group stages plus a merge
-// stage (see unit_context_paging.go). Every stage gets its own handler, and
-// therefore its own execution token, while all of them share one
-// ruleConfigShared, so processed datasets, waivers, the number ledger and the
-// verification state carry over from the group runs to the merge run.
+// ruleConfigMCPHandler 保存一次单元分析的执行状态，并向撰写会话提供 rule-config 域的工具。加工由设计会话完成
+// （见 processing_plan.go），撰写会话只使用其结果。结果表较多时分批撰写再成稿，各阶段有各自的处理器与会话凭证，
+// 共用同一份 ruleConfigShared。
 type ruleConfigMCPHandler struct {
-	// writeWhole 表示加工方案的结果表过多，由一个会话直接撰写结论，不提示分批（见 writeWholeAfterPlan）。
-	writeWhole bool
-	// planned 表示加工方案已采用，之后的会话只使用其结果、不再加工（见 planLocks）。
-	planned bool
-	job     *unitAnalysisJob
+	job *unitAnalysisJob
 	*ruleConfigShared
 
 	// numberMode is the number check mode (off, audit, enforce); empty is off.
@@ -49,18 +40,9 @@ type ruleConfigMCPHandler struct {
 	stageDeadline time.Time
 	// unitDeadline 是整个单元分析的截止时间，用于判断剩余时间是否够分批撰写；零值表示没有限制。
 	unitDeadline time.Time
-	// stage is unitStageSingle (""), unitStageGroup, unitStageBatch or
-	// unitStageMerge.
+	// stage 是 unitStageSingle、unitStageBatch 或 unitStageMerge；batch 是分批撰写中的批次编号，其他阶段为 0。
 	stage string
-	// batched 表示本次汇总是分批撰写的成稿阶段（见 unit_batch_writing.go）。
-	batched bool
-	// group is the 1-based group number of a group stage.
-	group int
-	// focus holds the logic card ids (L1…) a group stage is responsible for;
-	// nil outside group stages.
-	focus map[string]bool
-	// datasets 是按数据集分组时本组负责的数据集编号，其他阶段为 nil（见 unit_dataset_groups.go）。
-	datasets map[string]bool
+	batch int
 	// draft 是本阶段最近一次被退回的提交，供局部修改沿用（见 submission_edits.go）。
 	draft *submissionStore
 }
@@ -68,19 +50,15 @@ type ruleConfigMCPHandler struct {
 // ruleConfigShared is the execution state every stage of one unit analysis
 // shares. Its mutex guards all of it.
 type ruleConfigShared struct {
-	reuse   processReuse
-	offered string // 最近一次已通过核验的终表编号。更新加工结果时立即失效。
-	// verifyFailures 与 verifyRepeats 记录最近一次核验的未通过项及其连续重复次数，用于识别没有进展的返工。
-	verifyFailures string
-	verifyRepeats  int
-	independent    bool // 独立复核也可在自己的一次会话内复用，绝不与主编排共享。
-	mu             sync.Mutex
-	accepted       *topicConclusionReport
+	reuse       processReuse
+	independent bool // 独立复核也可在自己的一次会话内复用，绝不与主编排共享。
+	mu          sync.Mutex
+	accepted    *topicConclusionReport
 	// developing 保证同一时刻只开发一个算子；operatorRequests 与 developed 记录已开发的次数与结果。
 	developing       sync.Mutex
 	operatorRequests int
 	developed        []developedOperator
-	// processed holds the datasets built by process_dataset in this execution,
+	// processed holds the datasets built in this execution,
 	// addressable as p1, p2, ... by later queries, processing and citations.
 	processed []*processedDataset
 	// waivers are the agent's reasons for leaving a logic rule unprocessed.
@@ -92,9 +70,6 @@ type ruleConfigShared struct {
 	// gateLastFailures is the failure count of the last one held back.
 	gateRejections   int
 	gateLastFailures int
-	// calculationRejections 是因缺少计算而退回的次数；repairing 是补做会话须补齐的计算，平时为空。
-	calculationRejections int
-	repairing             []calculationGap
 	// recorded holds ledger entries from query_dataset and compute results.
 	recorded []ledgerEntry
 	// computed holds compute results by id (c1, c2…) for later references.
@@ -105,31 +80,14 @@ type ruleConfigShared struct {
 	designRejections int
 	// context holds the statement context values the agent supplied.
 	context map[string]string
-	// groupFindings are the drafts the group stages submitted, by group number.
-	groupFindings map[int]*unitGroupFinding
-	// groupRejections counts group-stage submissions held back by the gate,
-	// per group, so each group has its own repair allowance.
-	groupRejections map[int]int
-	// groupPlans are the planned group stages, so the merge stage can name
-	// the groups that produced no findings.
-	groupPlans []unitGroupPlan
-	// handedOff 表示加工会话已完成加工，结论改由 groupPlans 列出的各批撰写。
-	handedOff bool
-	// served 是本次加工会话累计返回的字数；relayOffered、relaying 与 relays 依次表示已建议换会话、会话已交接、已接续的次数
-	// （见 unit_processing_load.go）。
-	served       int
-	relayOffered bool
-	relaying     bool
-	relays       int
-	// plannedResults 是加工方案并入的结果数，名额据此放宽（见 processing_plan.go）。
-	plannedResults int
-	// owners records which stage built each processed dataset (p…) and
-	// computed each result (c…): the group number, or 0 for the merge stage
-	// and single-session runs. Quotas and replacement rights are per stage
-	// (see processQuota and computeQuota).
+	// batchPlans 是分批撰写的安排；batchFindings 与 batchRejections 是各批已保存的内容与退回次数，以批次编号为键。
+	batchPlans      []unitBatchPlan
+	batchFindings   map[int]*unitBatchFinding
+	batchRejections map[int]int
+	// owners 记录各计算结果（c…）由哪一批算出，单会话与成稿阶段为 0，数量上限按阶段分别计算（见 computeQuota）。
 	owners map[string]int
 	// computedLabels holds the label of each compute result, so the merge
-	// stage can reuse a group's results by id.
+	// stage can reuse a batch's results by id.
 	computedLabels map[string]string
 	// recompute is the independent recompute gate's cache and counters.
 	recompute *recomputeState
@@ -137,8 +95,8 @@ type ruleConfigShared struct {
 	// each source (d…) and processed (p…) dataset; both are immutable once
 	// built, so each is summed once per execution.
 	columnTotals map[string][]ledgerEntry
-	// seeded 是增量编排中沿用上次步骤的数据集编号，编排开始前确定，之后只读（见 unit_incremental.go）。
-	seeded map[string]bool
+	// design 是已采用的加工设计，随结论保存。
+	design *design.Design
 }
 
 func newRuleConfigMCPHandler(job *unitAnalysisJob) *ruleConfigMCPHandler {
@@ -154,30 +112,84 @@ func (h *ruleConfigMCPHandler) acceptedReport() *topicConclusionReport {
 // conclusionEvidenceGuide 在撰写前给单元与主题相同的证据要求，降低下游重复修订的机会。
 const conclusionEvidenceGuide = "事实只用正式结果，截取前的数据不得重新列为入选对象。保留各单元规则要求的标签和对象对应关系，不要在综合时删掉标注列。条件标签逐行核对，未命中的行不得贴标，严格大于不含边界，正文也须一致。整体均价须用总金额除以相应总数量，不可用各组均价的算术平均替代。只在规则要求时给出附加比率，比较必须写明双方、完整指标名和参照基数，降幅以被比较对象为分母。换指标后重新写明比较基准，不以模糊成数代替实际数值。只有单期数据时不推断趋势或稳定性，标题和建议同样适用。分别列出各指标的实际名次，不要概括为排名相同。不要用已观测指标代替其他指标推断或排除原因；订单只能证明成交笔数，不能证明来客数量或排除客流因素。缺少相关字段时仅写明可核实的差额和待调查事项。"
 
+// tools 是撰写会话的工具：数据已由加工设计或已发布的链路算好，只读取、查询、换算与提交。
 func (h *ruleConfigMCPHandler) tools() []mcpToolDefinition {
-	tools := h.baseTools()
-	// Paged reads sit right after get_unit_context, so the tool list reads in
-	// workflow order.
+	tools := slices.DeleteFunc(h.baseTools(), func(t mcpToolDefinition) bool { return !compiledTool(t.Name) })
 	extra := []mcpToolDefinition{unitContextPartTool()}
 	if h.stage == unitStageMerge {
 		extra = append(extra, groupFindingsTool())
 	}
-	tools = slices.Insert(tools, 1, extra...)
+	return slices.Insert(tools, 1, extra...)
+}
+
+// designTools 是加工设计会话可用的读取与准备工具，执行与提交由 processingPlanHandler 提供。
+func (h *ruleConfigMCPHandler) designTools() []mcpToolDefinition {
+	tools := append(h.baseTools(), unitContextPartTool(), declareAssertionsTool())
 	if h.job.scripts != nil {
 		tools = append(tools, searchOperatorTool())
 	}
-	if h.job.develop != nil && h.stage != unitStageMerge {
+	if h.job.develop != nil {
 		tools = append(tools, requestOperatorTool())
 	}
-	if h.writing() {
-		tools = slices.DeleteFunc(tools, func(t mcpToolDefinition) bool {
-			return !compiledTool(t.Name) && !(h.batched && t.Name == "get_group_findings")
-		})
-	}
-	return slices.DeleteFunc(tools, func(t mcpToolDefinition) bool { return h.planLocks(t.Name) })
+	return tools
 }
 
-// processStepSchema 是一个加工步骤的参数结构，process_dataset 与组合算子共用。
+// designCall 执行设计会话中由单元状态负责的工具。
+func (h *ruleConfigMCPHandler) designCall(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
+	switch name {
+	case "search_operators":
+		return h.searchOperators(rawArgs)
+	case "request_operator":
+		return h.requestOperator(ctx, rawArgs)
+	case "declare_assertions":
+		return h.declareAssertions(rawArgs)
+	case "query_dataset":
+		return h.queryDataset(rawArgs)
+	case "get_unit_context_part":
+		return h.getUnitContextPart(rawArgs)
+	}
+	return mcpToolError(body{"error": "unknown tool: " + name})
+}
+
+// declareAssertionsTool 声明逻辑规则的断言。
+func declareAssertionsTool() mcpToolDefinition {
+	return mcpToolDefinition{
+		Name:        "declare_assertions",
+		Description: "仅用于 assertionSource 为 none（润色未生成断言）的逻辑规则：在提交该规则的步骤之前，先把规则要求写成可检查的断言，加工后平台按断言核对。已加工过的规则不能再声明。断言类型：rows_match（参与结果的每一行源数据都满足 conditions）、rows_exclude（参与结果的源数据都不满足 conditions）、covers（输入中满足 conditions 的源数据行都被纳入结果，不适用于取前 N）、total（结果字段 resultField 的合计 = 输入中满足 conditions 的源数据按 sourceField 求和，或 metric=count 时为行数；结果与源数据单位不同时用 divideBy 换算，如元→万元填 10000）。conditions 使用源数据集字段，取值可用 {param:编码}（核对时替换为本次参数值）与 {ctx:名称}（替换为 run_processing_plan 的 context 中提供的值）。",
+		InputSchema: body{
+			"type": "object",
+			"properties": body{
+				"ruleRef": body{"type": "string", "description": "逻辑规则编号（如 L1）"},
+				"assertions": body{
+					"type":     "array",
+					"minItems": 1,
+					"maxItems": engine.MaxCardAssertions,
+					"items": body{
+						"type": "object",
+						"properties": body{
+							"kind":        body{"type": "string", "enum": []string{engine.AssertionRowsMatch, engine.AssertionRowsExclude, engine.AssertionCovers, engine.AssertionTotal}},
+							"datasetId":   body{"type": "string", "description": "适用的数据集（d1…）；留空表示规则适用的全部数据集"},
+							"description": body{"type": "string", "description": "用业务语言说明这条断言检查什么"},
+							"conditions":  body{"type": "array", "items": mcpFieldConditionSchema()},
+							"match":       body{"type": "string", "enum": []string{"all", "any"}},
+							"resultField": body{"type": "string", "description": "total：加工结果中的字段"},
+							"sourceField": body{"type": "string", "description": "total：源数据集中用于独立重算求和的字段"},
+							"metric":      body{"type": "string", "enum": []string{"sum", "count"}},
+							"divideBy":    body{"type": "number", "exclusiveMinimum": 0, "description": "total 求和：源合计先除以该数再与结果合计比较，用于单位换算（源为元、结果为万元时填 10000）；单位相同时不填"},
+						},
+						"required": []string{"kind", "description"},
+					},
+				},
+			},
+			"required": []string{"ruleRef", "assertions"},
+		},
+	}
+}
+
+// processStepGuide 说明各类步骤与表达式的写法。
+const processStepGuide = "步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）、window（partitionBy + orderBy + windows：分区内名次、累计和、前后行取值、占比、分区合计，保留全部行）、compare_period（period + mode + partitionBy + fields：按期间格式自动找上一期或上年同期，生成基期值与变化率；先保留两期数据，比较后再筛选本期）、pivot（groupBy + field + 一个 metric：把字段取值变为列）。aggregate 与 pivot 的指标还支持 ratio_of_sums（denominator + scale）：分组整体比率 = sum(分子)/sum(分母)*scale，比率类指标汇总时用它，不要对各行比率求和或取平均。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})、is_null(x)/is_not_null(x)（为空/非空时为 1，否则为 0）；null 表示空值（如 if({目标} == 0, null, {实际} / {目标})）；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。"
+
+// processStepSchema 是一个加工步骤的参数结构，加工设计与组合算子共用。
 func processStepSchema() body {
 	return body{
 		"type": "object",
@@ -290,28 +302,6 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 			},
 		},
 		{
-			Name:        "process_dataset",
-			Description: "按润色后的计算、过滤与展示规则，对指定数据集（d1… 或已有加工结果集 p1…）按顺序执行声明式加工步骤，由服务端确定性计算并保存为新的加工结果集（p1、p2…）。每一行都保留与原始数据集行号的映射（_src），每一步记录输入/输出行数，便于核对加工是否正确。步骤类型：filter（conditions + match all/any）、derive（field + expr 算术表达式，或 field + cases/default 分类）、aggregate（groupBy + metrics）、sort（orderBy）、select（fields）、limit（count）、join（with + on，按键把另一个数据集的字段带入每一行，两侧来源行都记入血缘；可用于收入与利润两表合并、按父产业编码关联父节点等）、window（partitionBy + orderBy + windows：分区内名次、累计和、前后行取值、占比、分区合计，保留全部行）、compare_period（period + mode + partitionBy + fields：按期间格式自动找上一期或上年同期，生成基期值与变化率；先保留两期数据，比较后再筛选本期）、pivot（groupBy + field + 一个 metric：把字段取值变为列）。aggregate 与 pivot 的指标还支持 ratio_of_sums（denominator + scale）：分组整体比率 = sum(分子)/sum(分母)*scale，比率类指标汇总时用它，不要对各行比率求和或取平均。每一步用 ruleRef 标注所实现的逻辑规则编号（如 L1）。表达式中用 {字段} 引用字段、{param:参数编码} 引用本次参数值，支持 + - * / ( )、比较 > >= < <= == !=（成立为 1，否则为 0；字段与带引号的文本只能用 == / != 比较，如 {首亏判定} == \"年内首次亏损\"）、and/or/not、if(条件,a,b)、round(x,n)、abs(x)、pct(a,b)、growth(a,b)、min(…)、max(…)、range_min(i,j,v1,…,vn)/range_max(…)（取第 i 至 j 个值中的最小/最大，范围为空时结果为空）、days_between({开始},{结束})、hours_between({开始},{结束})、is_null(x)/is_not_null(x)（为空/非空时为 1，否则为 0）；null 表示空值（如 if({目标} == 0, null, {实际} / {目标})）；任一操作数为空或除以 0 时结果为空。filter 条件与 cases 的 when 除 field+op+value 外，也可写 {\"expr\": \"abs({当月利润}) > abs({同期利润})\"}。",
-			InputSchema: body{
-				"type": "object",
-				"properties": body{
-					"dataset":  body{"type": "string", "description": "输入数据集标识：授权数据集 d1…，或已有加工结果集 p1…。只加工一个数据集时填写"},
-					"datasets": processBatchSchema(),
-					"name":     body{"type": "string", "description": "加工结果集的业务名称，例如「本月已结案工单」"},
-					"replaces": body{"type": "string", "description": "修正已有加工结果集时填写被替换的编号（如 p1）；被替换的结果集不再参与核验"},
-					"steps": body{
-						"type":        "array",
-						"minItems":    1,
-						"maxItems":    mcpProcessMaxSteps,
-						"description": "按顺序执行的加工步骤",
-						"items":       processStepSchema(),
-					},
-					"limit": body{"type": "integer", "minimum": 1, "maximum": mcpQueryMaxLimit, "description": "返回预览的行数（默认 50；数据集较多时默认 5，够核对即可，不必调大）；完整结果已保存，可用 query_dataset 分页读取"},
-				},
-				"required": []string{"steps"},
-			},
-		},
-		{
 			Name:        "compute",
 			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。请把需要的数字一次列全，一次可提交 100 项，后面的项可以引用前面的结果，不要逐个调用。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
 			InputSchema: body{
@@ -332,64 +322,6 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 					},
 				},
 				"required": []string{"items"},
-			},
-		},
-		{
-			Name:        "verify_processing",
-			Description: "核验当前加工是否正确（由平台确定性检查，不依赖模型判断）：每条计算、过滤、展示规则是否已由加工步骤（ruleRef）实现或已说明无需加工、ruleRef 是否有效、规则断言是否通过（断言在加工结果背后的原始数据行上检查，含条件符合、排除、完整纳入与独立重算合计），并提示结果为空或派生字段大量为空等异常。提交结论时平台会自动执行同样的核验，未通过将被退回。对确实无需加工的规则，在 waivers 中说明理由；category 为 calculation 的规则与 basis=field 的指标必须算出结果，豁免无效。",
-			InputSchema: body{
-				"type": "object",
-				"properties": body{
-					"waivers": body{
-						"type":        "array",
-						"description": "无需加工的规则（L1…、展示规则 S1…）及理由（例如该规则只约束结论表述，不涉及数据加工）。计算规则（category=calculation）与指标需求 M1… 至少要在一个数据集上实现，只能对其余数据集填写 datasetId 说明",
-						"items": body{
-							"type": "object",
-							"properties": body{
-								"ruleRef":   body{"type": "string"},
-								"datasetId": body{"type": "string", "description": "规则在哪个数据集上无需加工（d1…）；留空表示该规则在所有适用数据集上都无需加工。已实现的数据集上断言仍会核对"},
-								"reason":    body{"type": "string"},
-							},
-							"required": []string{"ruleRef", "reason"},
-						},
-					},
-					"context": body{
-						"type":                 "object",
-						"description":          "表述核对所需的上下文取值（见 get_unit_context 中 polishedRules.statementContext），由你分析数据层级后填写，例如 {\"产业名称\": \"制冷\"}",
-						"additionalProperties": body{"type": "string"},
-					},
-				},
-			},
-		},
-		{
-			Name:        "declare_assertions",
-			Description: "仅用于 assertionSource 为 none（润色未生成断言）的逻辑规则：在加工该规则之前，先把规则要求写成可检查的断言，加工后平台按断言核对。已加工过的规则不能再声明。断言类型：rows_match（参与结果的每一行源数据都满足 conditions）、rows_exclude（参与结果的源数据都不满足 conditions）、covers（输入中满足 conditions 的源数据行都被纳入结果，不适用于取前 N）、total（结果字段 resultField 的合计 = 输入中满足 conditions 的源数据按 sourceField 求和，或 metric=count 时为行数；结果与源数据单位不同时用 divideBy 换算，如元→万元填 10000）。conditions 使用源数据集字段，取值可用 {param:编码}（核对时替换为本次参数值）与 {ctx:名称}（替换为 verify_processing/提交时 context 中提供的值）。",
-			InputSchema: body{
-				"type": "object",
-				"properties": body{
-					"ruleRef": body{"type": "string", "description": "逻辑规则编号（如 L1）"},
-					"assertions": body{
-						"type":     "array",
-						"minItems": 1,
-						"maxItems": engine.MaxCardAssertions,
-						"items": body{
-							"type": "object",
-							"properties": body{
-								"kind":        body{"type": "string", "enum": []string{engine.AssertionRowsMatch, engine.AssertionRowsExclude, engine.AssertionCovers, engine.AssertionTotal}},
-								"datasetId":   body{"type": "string", "description": "适用的数据集（d1…）；留空表示规则适用的全部数据集"},
-								"description": body{"type": "string", "description": "用业务语言说明这条断言检查什么"},
-								"conditions":  body{"type": "array", "items": mcpFieldConditionSchema()},
-								"match":       body{"type": "string", "enum": []string{"all", "any"}},
-								"resultField": body{"type": "string", "description": "total：加工结果中的字段"},
-								"sourceField": body{"type": "string", "description": "total：源数据集中用于独立重算求和的字段"},
-								"metric":      body{"type": "string", "enum": []string{"sum", "count"}},
-								"divideBy":    body{"type": "number", "exclusiveMinimum": 0, "description": "total 求和：源合计先除以该数再与结果合计比较，用于单位换算（源为元、结果为万元时填 10000）；单位相同时不填"},
-							},
-							"required": []string{"kind", "description"},
-						},
-					},
-				},
-				"required": []string{"ruleRef", "assertions"},
 			},
 		},
 		{
@@ -437,12 +369,11 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "submit_unit_conclusion",
-			Description: "verify_processing 返回 verifiedBrief 且与任务一致时，按其 submit 参数引用经核对的终表简报，不必重复查询、计算和手写表格。其他情况自行撰写。" + conclusionEvidenceGuide + "提交结构化分析单元结论：首次提交须给出 title、sections、references；被退回后只用 edits 提交要改的部分。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
+			Description: "依据已算好的结果撰写并提交单元结论。" + conclusionEvidenceGuide + "提交结构化分析单元结论：首次提交须给出 title、sections、references；被退回后只用 edits 提交要改的部分。designMarkdown 是对结论排版、思路与内容的设计，不改变规则定义的数据加工；结论须用查数结果自行撰写，不能原样复述设计思路；板块须严格遵守 structureRequirement：设计思路写明要哪些内容时只输出这些，多出或缺少板块会被退回；只给出方向时由你组织；样式规则负责视觉样式与重点强调。正文、标题与表格单元格均支持安全白名单行内 HTML（如 <span class=\"badge critical\">高危</span>、<span style=\"color:#d93025;font-weight:bold\">77.77%</span>、<strong>重点</strong>、<em>斜体</em>），统一使用简体中文输出。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
-					"verifiedResult": body{"type": "string", "description": "仅在 verify_processing 已给出 verifiedBrief 时可用，引用本次有效的结果集 id。"},
-					"title":          body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
+					"title": body{"type": "string", "description": "简体中文结论标题（可含安全行内 HTML 样式）"},
 					"sections": body{
 						"type":        "array",
 						"description": "按 structureRequirement 组织的板块列表；items、columns 与 rows 单元格支持安全白名单行内 HTML",
@@ -500,31 +431,11 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 	}
 }
 
+// call 按工具名称执行一次调用。
 func (h *ruleConfigMCPHandler) call(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
-	return h.countServed(name, h.dispatch(ctx, name, rawArgs))
-}
-
-// dispatch 按工具名称执行一次调用。
-func (h *ruleConfigMCPHandler) dispatch(ctx context.Context, name string, rawArgs json.RawMessage) mcpToolResult {
-	if h.planLocks(name) {
-		return mcpToolError(body{"error": "加工方案已通过核验并采用，本次会话不再加工：请直接使用已有结果，另需汇总或换算时用 query_dataset 与 compute。"})
-	}
-	if h.writing() && !compiledTool(name) && !(h.batched && name == "get_group_findings") {
-		return mcpToolError(body{"error": "数据已加工完成，本次不提供 " + name})
-	}
 	switch name {
 	case "get_unit_context":
 		return h.getUnitContext()
-	case "process_dataset":
-		return h.processDatasets(rawArgs)
-	case "search_operators":
-		return h.searchOperators(rawArgs)
-	case "request_operator":
-		return h.requestOperator(ctx, rawArgs)
-	case "declare_assertions":
-		return h.declareAssertions(rawArgs)
-	case "verify_processing":
-		return h.verifyProcessing(rawArgs)
 	case "compute":
 		return h.compute(rawArgs)
 	case "query_dataset":
@@ -545,7 +456,7 @@ func (h *ruleConfigMCPHandler) dispatch(ctx context.Context, name string, rawArg
 
 // getUnitContext 返回单元上下文，过大时分层返回。
 func (h *ruleConfigMCPHandler) getUnitContext() mcpToolResult {
-	return mcpToolOK(h.withPlanResults(h.unitContext()))
+	return mcpToolOK(h.writingContext(h.unitContext()))
 }
 
 // unitContext 组装单元上下文的完整内容。
@@ -558,13 +469,13 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 	polished := h.effectivePolishedRules()
 	datasets := make([]body, 0, len(job.inputs))
 	keyed := false
-	for _, ds := range h.stageInputs() {
+	for _, ds := range h.job.inputs {
 		cols := make([]body, 0, len(ds.Columns))
 		for _, c := range ds.Columns {
 			cols = append(cols, columnContext(c))
 		}
 		sampleCount := min(len(ds.Rows), mcpContextSampleRowLimit)
-		if job.compiled || h.stage == unitStageBatch {
+		if job.compiled {
 			sampleCount = min(len(ds.Rows), compiledContextRowLimit)
 		}
 		samples := make([]body, 0, sampleCount)
@@ -620,10 +531,10 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 		payload["datasetMentionsNotice"] = "datasetMentions 是润色时核对过的数据集写法：设计思路或规则文字中的 text 指 datasets 列出的全部数据集，直接按此取数，不要另行猜测。规则适用哪些数据集仍以 datasetRules 为准。"
 	}
 	if keyed {
-		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。process_dataset 返回的 uniqueKeys 是结果集可用的唯一键。"
+		payload["uniqueKeyNotice"] = "uniqueKey 是平台在编排前锁定的唯一键：fields 合起来只对应一行，source=none 表示没有。join 的 on 必须包含对方的唯一键，compare_period 的 partitionBy 加 period 必须包含当前数据的唯一键；本次数据没有重复不代表以后不会重复。缺少的字段优先加入关联键，或按规则 filter 到单一取值；规则允许合并这些维度时才先 aggregate。"
 	}
 	if len(job.params) > 0 {
-		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在 process_dataset / query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
+		payload["parameterNotice"] = "parameters 是本次请求生效的参数值（source=input 为调用方传入，default 为参数默认值）。规则提到的“当前产业”“分析月份”等以此为准：在加工步骤与 query_dataset 的条件值中写 \"{param:编码}\"，在表达式与 compute 中写 {param:编码}；日期类参数可用 {param:编码.year}、{param:编码.month}、{param:编码.day} 取年、月、日，{param:编码.prev_month}、{param:编码.prev_year} 取上一个月、去年同期（格式与参数值相同），环比、同比与「上月有本月无」类规则用它筛选基期。"
 	}
 	if len(job.missing) > 0 {
 		payload["missingDatasetNotice"] = "本次未纳入的数据集：" + strings.Join(job.missing, "、") + "。结论只依据已纳入的数据集，不要推测缺失数据；涉及这些数据时在相关正文中简短说明缺口即可。"
@@ -633,7 +544,7 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 			payload["customOperatorPaging"] = fmt.Sprintf("共有 %d 个可用算子，这里只列出与规则最相关的 %d 个；没有合适的请用 search_operators 按处理方式检索。", total, len(cards))
 		}
 		payload["customOperators"] = cards
-		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。看 category 与 description 判断用途，看 parameters 判断当前数据是否有需要的字段（type 为 field 的参数填字段名称），看 output 判断结果是否就是规则要的；都符合时把 step 写入 process_dataset 的 steps，并将 args 换成当前数据集与规则的取值。算子接收当前全部行并返回新的全部行。composite 为 true 的是把多个步骤封装好的组合算子：一条或相邻几条规则的整体要求与它的 description、output 一致时优先调用它，一步完成，ruleRef 写它实现的全部规则编号，不要再用内置步骤重写；其余自订算子只在内置步骤无法表达时使用。"
+		payload["customOperatorNotice"] = "customOperators 是已发布的自订算子。看 category 与 description 判断用途，看 parameters 判断当前数据是否有需要的字段（type 为 field 的参数填字段名称），看 output 判断结果是否就是规则要的；都符合时把 step 写入设计的 steps，并将 args 换成当前数据集与规则的取值。算子接收当前全部行并返回新的全部行。composite 为 true 的是把多个步骤封装好的组合算子：一条或相邻几条规则的整体要求与它的 description、output 一致时优先调用它，一步完成，ruleRef 写它实现的全部规则编号，不要再用内置步骤重写；其余自订算子只在内置步骤无法表达时使用。"
 	}
 	if job.compiled {
 		payload["dataStage"] = "compiled"
@@ -649,10 +560,7 @@ func (h *ruleConfigMCPHandler) unitContext() body {
 		payload["expectedSections"] = expectedSections
 		payload["sectionRequirements"] = sectionSpecs
 	}
-	if h.job.orchestrating && h.job.design == "" && h.stage == unitStageSingle {
-		payload["deliveryNotice"] = "完成加工后先 verify_processing。如果返回 verifiedBrief 且已覆盖要求，直接按其 submit 调用 submit_unit_conclusion。比较、并列、合计和终表由平台按相同证据编排，不要重复编写。"
-	}
-	return h.resumeContext(h.repairContext(h.incrementalContext(h.stageContext(payload))))
+	return payload
 }
 
 // ruleOptimization returns the rules this run applies: the polish result
@@ -678,18 +586,16 @@ func (h *ruleConfigMCPHandler) datasetRules() []body {
 		}
 	}
 	// 只影响结论样式的规则不进入加工链路，同样注明适用的数据集。
-	if h.stage != unitStageGroup {
-		for i, card := range h.ruleOptimization().StyleCards {
-			ref := "S" + strconv.Itoa(i+1)
-			if listed[ref] {
-				continue
-			}
-			for _, id := range h.cardDatasets(card) {
-				rules[id] = append(rules[id], ref)
-			}
+	for i, card := range h.ruleOptimization().StyleCards {
+		ref := "S" + strconv.Itoa(i+1)
+		if listed[ref] {
+			continue
+		}
+		for _, id := range h.cardDatasets(card) {
+			rules[id] = append(rules[id], ref)
 		}
 	}
-	inputs := h.stageInputs()
+	inputs := h.job.inputs
 	out := make([]body, 0, len(inputs))
 	for _, in := range inputs {
 		out = append(out, body{"id": in.ID, "name": in.Name, "rules": append([]string{}, rules[in.ID]...)})
@@ -803,8 +709,8 @@ func (h *ruleConfigMCPHandler) logicCardRefs() []logicCardRef {
 
 // effectivePolishedRules is the polishedRules payload of get_unit_context.
 // Each card gets a stable id (L1, L2… for logic, S1, S2… for style) that
-// process_dataset steps cite as ruleRef; logic cards also list the assertions
-// verify_processing will check. A group stage sees only the logic cards it
+// processing steps cite as ruleRef; logic cards also list the assertions
+// the platform will check. A group stage sees only the logic cards it
 // is responsible for and no style cards (style is applied by the merge stage).
 func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 	opt := h.ruleOptimization()
@@ -832,7 +738,7 @@ func (h *ruleConfigMCPHandler) effectivePolishedRules() body {
 // logicCardEntries returns the full get_unit_context entry of every logic
 // card this stage works on (all of them outside group stages).
 func (h *ruleConfigMCPHandler) logicCardEntries() []body {
-	refs := h.scopedCardRefs()
+	refs := h.logicCardRefs()
 	out := make([]body, 0, len(refs))
 	for _, ref := range refs {
 		out = append(out, h.logicCardEntry(ref))
@@ -856,7 +762,7 @@ func (h *ruleConfigMCPHandler) logicCardEntry(ref logicCardRef) body {
 		}
 		entry["assertions"] = checks
 		entry["assertionSource"] = ref.AssertionSource
-	} else if h.reviewedWithoutChecks(ref) || h.datasets != nil && ref.AssertionSource == "polish" {
+	} else if h.reviewedWithoutChecks(ref) {
 		entry["assertionSource"] = "reviewed"
 	} else {
 		entry["assertionSource"] = "none"
@@ -929,17 +835,10 @@ func (h *ruleConfigMCPHandler) renderAliases() map[string][]string {
 // sees none; one split by datasets sees the display rules of its datasets,
 // which belong in the processing it does.
 func (h *ruleConfigMCPHandler) styleCardEntries() []body {
-	if h.stage == unitStageGroup && h.datasets == nil {
-		return []body{}
-	}
 	opt := h.ruleOptimization()
 	out := make([]body, 0, len(opt.StyleCards))
 	for i, card := range opt.StyleCards {
-		ids := h.ownDatasets(h.cardDatasets(card))
-		if h.datasets != nil && (card.Category != engine.CardDisplay || len(ids) == 0) {
-			continue
-		}
-		entry := h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, ids)
+		entry := h.scopedEntry(body{"id": "S" + strconv.Itoa(i+1), "title": card.Title, "instruction": card.Instruction}, h.cardDatasets(card))
 		h.cardKind(entry, card)
 		out = append(out, entry)
 	}
@@ -982,12 +881,12 @@ func (h *ruleConfigMCPHandler) resolveDataset(selector string) (conclusionDatase
 	return conclusionDatasetInput{}, false
 }
 
-// processDataset runs process_dataset: it executes the declared steps on an
+// processDataset executes the declared steps on an
 // authorized or processed dataset and stores the result as the next p-id.
 func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolResult {
 	var args mcpProcessDatasetArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return mcpToolError(body{"error": "invalid process_dataset arguments: " + err.Error()})
+		return mcpToolError(body{"error": "invalid processing arguments: " + err.Error()})
 	}
 	// 在保留原参数表达式的阶段阻止将样本分母冻结进可发布链路。只退回当前加工步骤。
 	if h.job.orchestrating && frozenShare(args.Steps, h.job.unitTexts()) {
@@ -997,7 +896,7 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if problem := constantRatio(args.Steps); problem != "" {
 		return mcpToolError(body{"error": problem})
 	}
-	limit := h.previewLimit()
+	limit := mcpProcessDefaultLimit
 	if args.Limit != nil {
 		if *args.Limit < 1 || *args.Limit > mcpQueryMaxLimit {
 			return mcpToolError(body{"error": fmt.Sprintf("limit must be between 1 and %d", mcpQueryMaxLimit)})
@@ -1024,26 +923,16 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	if key != "" {
 		unlock := h.reuse.lockCall(key)
 		defer unlock()
-		if prior := h.previous(key, strings.TrimSpace(args.Replaces)); prior != nil {
+		if prior := h.previous(key); prior != nil {
 			return h.processResponse(prior, limit, nil, true)
 		}
 	}
 	if err := substituteParamSteps(args.Steps, h.job.params); err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
-	// Quota and replacement rules are checked before the (possibly costly)
-	// processing and again, atomically, when the result is stored: group
-	// stages run concurrently and share the processed datasets.
 	h.mu.Lock()
-	replaced, quotaErr := h.processQuota(args.Replaces)
 	count := len(h.processed)
 	h.mu.Unlock()
-	if quotaErr != "" {
-		return mcpToolError(body{"error": quotaErr})
-	}
-	if replaced != nil {
-		args.Replaces = replaced.ID
-	}
 	if err := h.job.scripts.bind(args.Steps); err != nil {
 		return mcpToolError(body{"error": err.Error()})
 	}
@@ -1074,30 +963,15 @@ func (h *ruleConfigMCPHandler) processDataset(rawArgs json.RawMessage) mcpToolRe
 	result.Call = slices.Clone(rawArgs)
 	result.Metamorphic = metamorphicCheck(input, args, h.resolveDataset, result)
 	h.mu.Lock()
-	replaced, quotaErr = h.processQuota(args.Replaces)
-	if quotaErr != "" {
-		h.mu.Unlock()
-		return mcpToolError(body{"error": quotaErr})
-	}
 	result.ID = nextProcessedID(len(h.processed))
 	h.processed = append(h.processed, result)
-	h.offered = ""
-	if h.owners == nil {
-		h.owners = map[string]int{}
-	}
-	h.owners[result.ID] = h.group
-	var lost []string
-	if replaced != nil {
-		lost = h.supersede(replaced, result)
-	}
 	h.mu.Unlock()
-	return h.processResponse(result, limit, composed, false, lost...)
+	return h.processResponse(result, limit, composed, false)
 }
 
-// processResponse 复用结果时仍按本次查询行数返回，并重新检查当前规则的不变量与警告。lost 是取代旧结果后失去实现的规则。
-func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit int, composed []string, reused bool, lost ...string) mcpToolResult {
+// processResponse 复用结果时仍按本次查询行数返回，并重新检查当前规则的不变量与警告。
+func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit int, composed []string, reused bool) mcpToolResult {
 	resp := processedDatasetResponse(result, limit)
-	h.compactResult(resp)
 	if notice := emptyJoinNotice(result); notice != "" {
 		resp["emptyJoin"] = notice
 	}
@@ -1106,9 +980,6 @@ func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit i
 		resp["notice"] = "这些步骤与 " + result.ID + " 完全相同，平台直接沿用该结果，没有新建结果集。若核验未通过，请按失败说明改变步骤，不要重复提交相同的加工。"
 	}
 
-	if len(lost) > 0 {
-		resp["lostRules"] = lostRulesNotice(result.Replaces, result.ID, lost)
-	}
 	if keys := keyContext(result.keys); keys != nil {
 		resp["uniqueKeys"] = keys
 	}
@@ -1123,12 +994,12 @@ func (h *ruleConfigMCPHandler) processResponse(result *processedDataset, limit i
 	}
 	// Invariants are checked on every processed dataset as it is made, so
 	// the agent sees a double count or a summed rate at once instead of at
-	// verify_processing or submission (where they are checked again).
+	// verification (where they are checked again).
 	if issues := h.immediateInvariants(result); issues != nil {
 		resp["invariants"] = issues
 	}
 	if len(result.Metamorphic) > 0 {
-		resp["metamorphic"] = body{"notice": "蜕变测试：把输入换序、加入无关行或整体缩放后重新加工，结果不符合应有的关系。请确认并修正（用 replaces 替换该结果集）。", "findings": result.Metamorphic}
+		resp["metamorphic"] = body{"notice": "蜕变测试：把输入换序、加入无关行或整体缩放后重新加工，结果不符合应有的关系。请确认并修正该步骤。", "findings": result.Metamorphic}
 	}
 	return mcpToolOK(resp)
 }
@@ -1146,7 +1017,7 @@ func (h *ruleConfigMCPHandler) immediateInvariants(p *processedDataset) body {
 	if len(report.Failures) == 0 && len(report.Warnings) == 0 {
 		return nil
 	}
-	out := body{"notice": "通用不变量检查发现问题：failures 必须修正（用 process_dataset 重新加工并以 replaces 指明被替换的结果集），否则核验与提交会被退回；warnings 请确认是否符合规则。"}
+	out := body{"notice": "通用不变量检查发现问题：failures 必须修正；warnings 请确认是否符合规则。"}
 	if len(report.Failures) > 0 {
 		out["failures"] = report.Failures
 	}
@@ -1192,6 +1063,10 @@ func (h *ruleConfigMCPHandler) processedSummaries() []processedDatasetSummary {
 			summary.Call = p.Call
 		}
 		out = append(out, summary)
+	}
+	// 设计已写明哪些结果交付使用，不再推断多余的输出。
+	if h.design != nil {
+		return out
 	}
 	// 留下完整的原始执行记录。前缀只在预览摘要标记为已替换，避免单独发布和再次重放它。
 	replaced := limitPrefixes(out)
@@ -1283,15 +1158,9 @@ func metricRef(i int) string { return "M" + strconv.Itoa(i+1) }
 
 // metricEntries 是上下文中的指标需求：名称、说明、口径来源与适用数据集（d1…）。按规则分组时不处理，按数据集分组时只列本组的。
 func (h *ruleConfigMCPHandler) metricEntries() []body {
-	if h.stage == unitStageGroup && h.datasets == nil {
-		return nil
-	}
 	var out []body
 	for i, m := range h.ruleOptimization().Metrics {
-		ids := h.ownDatasets(h.cardDatasets(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}}))
-		if h.datasets != nil && len(ids) == 0 {
-			continue
-		}
+		ids := h.cardDatasets(engine.RuleCard{RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: m.DatasetIDs}})
 		entry := body{"id": metricRef(i), "name": m.Name, "instruction": m.Instruction, "basis": m.Basis}
 		if m.Note != "" {
 			entry["note"] = m.Note
@@ -1308,16 +1177,13 @@ func (h *ruleConfigMCPHandler) metricEntries() []body {
 // （排序、取前几项、字段与精度，编号 S1…）与设计思路要求的指标（编号 M1…）。分组阶段不处理样式卡片，由汇总阶段补齐。
 // 未标类别的旧润色与原始草稿无法区分展示与渲染，样式卡片仍只在结论中落实。
 func (h *ruleConfigMCPHandler) chainCardRefs() []logicCardRef {
-	refs := h.scopedCardRefs()
-	if h.stage == unitStageGroup && h.datasets == nil {
-		return refs
-	}
+	refs := h.logicCardRefs()
 	for i, card := range h.ruleOptimization().StyleCards {
 		if card.Category == engine.CardDisplay {
 			refs = append(refs, logicCardRef{ID: "S" + strconv.Itoa(i+1), Card: card, Datasets: h.cardDatasets(card)})
 		}
 	}
-	return h.limitDatasets(append(refs, h.metricCardRefs()...))
+	return append(refs, h.metricCardRefs()...)
 }
 
 // runVerification checks the current processing against the rules that belong
@@ -1345,25 +1211,17 @@ func (h *ruleConfigMCPHandler) runVerification() verificationReport {
 			a.Conditions = conds
 		}
 	}
-	processed := h.stageProcessed()
 	h.mu.Lock()
+	processed := slices.Clone(h.processed)
 	waivers := maps.Clone(h.waivers)
 	h.mu.Unlock()
-	report := verifyProcessing(cards, h.stageInputs(), processed, waivers)
+	report := verifyProcessing(cards, h.job.inputs, processed, waivers)
 	for _, issue := range h.pinnedIssues("") {
-		if !slices.ContainsFunc(processed, func(p *processedDataset) bool { return p.ID == issue.Dataset }) {
-			continue // 其他分组的结果由该分组修正
-		}
 		report.fail(issue.Code, issue.RuleRef, issue.Dataset, "", issue.Message)
 		report.Status = verificationFailed
 	}
 	h.reportCalculationGaps(&report)
-	return h.scopeVerification(report)
-}
-
-type mcpVerifyProcessingArgs struct {
-	Waivers []processingWaiver `json:"waivers,omitempty"`
-	Context map[string]any     `json:"context,omitempty"`
+	return report
 }
 
 // recordContext stores statement context values the agent supplied.
@@ -1396,58 +1254,6 @@ func (h *ruleConfigMCPHandler) statementScope() *statementScope {
 	return sc
 }
 
-// verifyProcessing records waivers and returns the verification report, so
-// the agent can fix its processing before submitting.
-func (h *ruleConfigMCPHandler) verifyProcessing(rawArgs json.RawMessage) mcpToolResult {
-	var args mcpVerifyProcessingArgs
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return mcpToolError(body{"error": "invalid verify_processing arguments: " + err.Error()})
-		}
-	}
-	h.recordContext(args.Context)
-	notes, problem := h.recordWaivers(args.Waivers)
-	if problem != "" {
-		return mcpToolError(body{"error": problem})
-	}
-	report := h.runVerification()
-	if report.Status != verificationFailed {
-		h.verifyStalled(nil) // 已通过，重新计数
-	}
-	out := body{"status": report.Status, "failures": report.Failures, "warnings": report.Warnings, "rules": report.Rules}
-	if len(notes) > 0 {
-		out["waiverNotes"] = notes
-	}
-	switch report.Status {
-	case verificationFailed:
-		out["hint"] = "存在未通过项：请按失败说明修正加工（process_dataset 的 replaces 指明被替换的结果集），再次调用 verify_processing 直到通过后再提交结论。"
-		// 缺少计算的结论不能交付，继续重复时也不能建议直接提交。
-		if h.verifyStalled(report.Failures) && len(h.stageGaps(&report)) == 0 {
-			out["stalled"] = true
-			out["hint"] = "相同的未通过项已连续出现，继续重做不会有新的结果。请保留最符合规则原文的加工，撤下为通过核验而另建的结果，直接提交结论；平台会标注未通过的核对项，由规则作者确认口径。"
-		}
-	case verificationWarnings:
-		out["hint"] = "请核对提示，修正实际问题后再提交。不能为了消除提示而删掉展示列、拆开同一张表或反复执行相同加工。若按规则截取后无法核对全量合计，保留范围说明；只供查证的全量数字用 query_dataset 查询。"
-	default:
-		out["hint"] = "核验通过，可以基于加工结果撰写并提交结论。"
-	}
-	if report.Status != verificationFailed {
-		if plans := h.batchOffer(); plans != nil && !h.writeWhole {
-			out["batchWriting"] = h.batchOfferNotice(plans)
-			if report.Status == verificationPassed {
-				out["hint"] = "核验通过。结果表较多，请按 batchWriting 的说明结束本次会话，不要撰写结论。"
-			}
-		}
-	}
-	if report.Status == verificationPassed && h.stage == unitStageSingle && h.job.orchestrating && h.job.design == "" {
-		if proposal := h.briefOffer(); proposal != nil {
-			out["verifiedBrief"] = proposal
-			out["hint"] = "对照业务要求检查下方 verifiedBrief。已完整覆盖时仅用其 submit 提交，平台会复验原始数据和简报，无需重新计算或手写。"
-		}
-	}
-	return mcpToolOK(out)
-}
-
 type mcpDeclareAssertionsArgs struct {
 	RuleRef    string                 `json:"ruleRef"`
 	Assertions []engine.RuleAssertion `json:"assertions"`
@@ -1475,7 +1281,7 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	}
 	ruleRef := strings.TrimSpace(args.RuleRef)
 	var card *logicCardRef
-	for _, c := range h.scopedCardRefs() {
+	for _, c := range h.logicCardRefs() {
 		if c.ID == ruleRef {
 			card = &c
 			break
@@ -1492,10 +1298,8 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	case len(args.Assertions) == 0 || len(args.Assertions) > engine.MaxCardAssertions:
 		return mcpToolError(body{"error": fmt.Sprintf("assertions must contain 1 to %d entries", engine.MaxCardAssertions)})
 	}
-	// 按数据集分组时，其他分组可能已对同一条规则加工，只核对本组的结果。
-	built := h.stageProcessed()
 	h.mu.Lock()
-	for _, p := range built {
+	for _, p := range h.processed {
 		if slices.ContainsFunc(p.Steps, func(s processedStepLog) bool { return slices.Contains(ruleRefs(s.RuleRef), ruleRef) }) {
 			h.mu.Unlock()
 			return mcpToolError(body{"error": fmt.Sprintf("%s 已在 %s 中加工；断言须在加工该规则之前声明", ruleRef, p.ID)})
@@ -1581,25 +1385,9 @@ func (h *ruleConfigMCPHandler) declareAssertions(rawArgs json.RawMessage) mcpToo
 	if h.declared == nil {
 		h.declared = map[string][]engine.RuleAssertion{}
 	}
-	if h.datasets == nil {
-		h.declared[ruleRef] = accepted
-	} else {
-		// 各数据集分组分别声明：保留其他分组的断言，本组的逐个指明数据集，互不影响。
-		kept := slices.DeleteFunc(slices.Clone(h.declared[ruleRef]), func(a engine.RuleAssertion) bool { return h.datasets[a.DatasetID] })
-		for _, a := range accepted {
-			a.ID = fmt.Sprintf("g%d%s", h.group, a.ID)
-			targets := []string{a.DatasetID}
-			if a.DatasetID == "" {
-				targets = card.Datasets
-			}
-			for _, a.DatasetID = range targets {
-				kept = append(kept, a)
-			}
-		}
-		h.declared[ruleRef] = kept
-	}
+	h.declared[ruleRef] = accepted
 	h.mu.Unlock()
-	out := body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，加工完成后 verify_processing 与结论提交都会按这些断言核对。"}
+	out := body{"ruleRef": ruleRef, "accepted": len(accepted), "hint": "断言已登记，执行设计时会按这些断言核对。"}
 	if len(scoped) > 0 {
 		out["scoped"] = scoped
 	}
@@ -1800,7 +1588,7 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	maps.Copy(h.computed, added)
 	for _, r := range results {
 		id := r["id"].(string)
-		h.owners[id] = h.group
+		h.owners[id] = h.batch
 		h.computedLabels[id] = r["label"].(string)
 	}
 	h.recorded = append(h.recorded, entries...)
@@ -1873,24 +1661,6 @@ func (h *ruleConfigMCPHandler) queryDataset(rawArgs json.RawMessage) mcpToolResu
 // submitUnitConclusion 先校验单元结论的表格，再解析可识别的证据引用并执行内容核对。
 // 缺失的列或错位的行不能在补空值后被当成一份有效结论，即使是最后一次提交。
 func (h *ruleConfigMCPHandler) submitUnitConclusion(ctx context.Context, rawArgs json.RawMessage) mcpToolResult {
-	// 引用已核验终表只用于省去重复撰写。正文已经写好时按正文核对，不因多带了这个字段而整份退回。
-	var binding struct {
-		VerifiedResult string            `json:"verifiedResult"`
-		Sections       []json.RawMessage `json:"sections"`
-	}
-	if json.Unmarshal(rawArgs, &binding) == nil && binding.VerifiedResult != "" && len(binding.Sections) == 0 {
-		return h.submitBrief(ctx, binding.VerifiedResult)
-	}
-	// 结果表较多时，加工会话的提交只表示加工完成，结论由后续会话分批撰写。
-	if !h.writeWhole {
-		if result, handled := h.handOff(ctx, rawArgs); handled {
-			return result
-		}
-	}
-	// 加工内容过多时，本次会话到此结束，由新会话接着加工。
-	if result, handled := h.takeOver(rawArgs); handled {
-		return result
-	}
 	return submitWithEdits(rawArgs, true, h.draft, func(args json.RawMessage) mcpToolResult { return h.submitFullConclusion(ctx, args) })
 }
 
@@ -1949,58 +1719,41 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	if h.stage == unitStageBatch {
 		return h.acceptBatch(report, final)
 	}
-	if h.stage != unitStageGroup {
-		opt := h.ruleOptimization()
-		if reason := conditionalBadgeIssue(report, &opt, h.renderAliases()); reason != "" {
-			return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
-		}
+	opt := h.ruleOptimization()
+	if reason := conditionalBadgeIssue(report, &opt, h.renderAliases()); reason != "" {
+		return mcpToolError(body{"accepted": false, "errors": []string{reason}, "feedback": reason})
 	}
-	if feedback := h.calculationGate(ctx, final); feedback != "" {
+	// 章节须与设计思路一致。
+	h.mu.Lock()
+	feedback := applyDesignRule(report, h.job.design, h.designRejections, final)
+	if feedback != "" {
+		h.designRejections++
+	}
+	h.mu.Unlock()
+	if feedback != "" {
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
-	// 章节须与设计思路一致；分组阶段只提交发现，由汇总阶段撰写结论时核对。
-	if h.stage != unitStageGroup {
-		h.mu.Lock()
-		feedback := applyDesignRule(report, h.job.design, h.designRejections, final)
-		if feedback != "" {
-			h.designRejections++
-		}
-		h.mu.Unlock()
-		if feedback != "" {
-			return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
-		}
-	}
-	// Gate: the processing behind the conclusion must pass verification, and
-	// the conclusion must say what the rules require of each object
-	// (statement assertions). A failing run is sent back to fix it; after the
-	// gate's retries the conclusion is delivered but marked unverified.
+	// 加工已在设计阶段核验并采用，撰写会话不能改动它；这里只就结论表述退回，加工中没有通过的核对项随结论标明。
 	verification := h.runVerification()
-	results, stFailures, stWarnings := checkConclusionStatements(h.scopedCardRefs(), h.statementScope(), report)
-	// 样式渲染规则：结论表格中按条件应标注的单元格须带对应样式（分组阶段不落实样式，不核对）。
-	if h.stage != unitStageGroup {
-		for _, issue := range checkConclusionRenders(report, renderSetsFor(h.ruleOptimization(), ""), h.renderAliases()) {
-			stFailures = append(stFailures, verificationIssue{Code: renderStyleCode, RuleRef: issue.Ref, Message: issue.Message})
-		}
+	results, stFailures, stWarnings := checkConclusionStatements(h.logicCardRefs(), h.statementScope(), report)
+	// 样式渲染规则：结论表格中按条件应标注的单元格须带对应样式。
+	for _, issue := range checkConclusionRenders(report, renderSetsFor(h.ruleOptimization(), ""), h.renderAliases()) {
+		stFailures = append(stFailures, verificationIssue{Code: renderStyleCode, RuleRef: issue.Ref, Message: issue.Message})
 	}
 	// 叙述不能把规则明确截去的对象重新写回榜单，优先退回撰写环节修正。
-	if h.stage != unitStageGroup && h.job.orchestrating {
+	if h.job.orchestrating {
 		if reason := h.limitedOutputProblem(report); reason != "" {
 			stFailures = append(stFailures, verificationIssue{Code: "OUTSIDE_LIMIT", Message: reason})
 		}
 	}
 	verification.addStatementResults(results, stFailures, stWarnings)
-	// A group stage drafts the findings of its own rules; the merge stage
-	// writes (and the full gate checks) the unit conclusion.
-	if h.stage == unitStageGroup {
-		return h.acceptGroupFinding(report, verification)
-	}
 	h.mu.Lock()
-	if verification.Status == verificationFailed && !final && allowGateRejection(h.gateRejections, h.gateLastFailures, len(verification.Failures)) {
+	if len(stFailures) > 0 && !final && allowGateRejection(h.gateRejections, h.gateLastFailures, len(stFailures)) {
 		h.gateRejections++
-		h.gateLastFailures = len(verification.Failures)
+		h.gateLastFailures = len(stFailures)
 		h.mu.Unlock()
-		h.logGate(ctx, "rejected", verification.Failures)
-		feedback := verification.gateFeedback()
+		h.logGate(ctx, "rejected", stFailures)
+		feedback := verificationReport{Failures: stFailures}.gateFeedback()
 		return mcpToolError(body{"accepted": false, "errors": []string{feedback}, "feedback": feedback})
 	}
 	verification.GateRejections = h.gateRejections
@@ -2070,10 +1823,7 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 	returned := *report
 	report.NumberCheck = numbers
 	report.Recompute = recomputed
-	report.ProcessedDatasets = h.processedSummaries()
-	report.ChainInputs = h.chainInputs()
-	report.ChainKeys = h.chainKeys()
-	report.ChainOperators = h.usedScripts()
+	h.attachChain(report)
 	report.Verification = &verification
 	h.mu.Lock()
 	h.accepted = report
@@ -2082,6 +1832,15 @@ func (h *ruleConfigMCPHandler) submitFullConclusion(ctx context.Context, rawArgs
 		"accepted":   true,
 		"conclusion": &returned,
 	})
+}
+
+// attachChain 把加工设计、结果与重放所需的信息附到结论上，供预览、发布与下一次沿用。
+func (h *ruleConfigMCPHandler) attachChain(report *topicConclusionReport) {
+	report.ProcessedDatasets = h.processedSummaries()
+	report.ChainInputs = h.chainInputs()
+	report.ChainKeys = h.chainKeys()
+	report.ChainOperators = h.usedScripts()
+	report.Design = h.design
 }
 
 // mcpFieldConditionSchema is a field + op + value condition, as rule
@@ -2099,7 +1858,7 @@ func mcpFieldConditionSchema() body {
 }
 
 // mcpConditionSchema is the JSON schema of one filter condition, shared by
-// process_dataset filter steps, derive cases and query_dataset filters.
+// filter steps, derive cases and query_dataset filters.
 func mcpConditionSchema() body {
 	return body{
 		"type": "object",

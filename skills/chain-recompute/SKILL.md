@@ -1,6 +1,6 @@
 ---
 name: chain-recompute
-description: Independently rebuild a Rule Hub unit's processing chain from the rule text and authorized datasets alone using MCP tools (get_unit_context, process_dataset, query_dataset, submit_recompute), so the platform can compare its results with the main agent's chain before release. Never sees the main agent's steps or results and writes no conclusion.
+description: Independently rebuild a Rule Hub unit's processing chain from the rule text and authorized datasets alone using MCP tools (get_unit_context, get_unit_context_part, query_dataset, run_processing_plan, submit_recompute), so the platform can compare its results with the main agent's chain before release. Never sees the main agent's steps or results and writes no conclusion.
 ---
 
 # 独立重算技能（Chain Recompute）
@@ -9,10 +9,11 @@ description: Independently rebuild a Rule Hub unit's processing chain from the r
 
 ## 一、工作流程
 
-1. 调用 `get_unit_context`，只看 `polishedRules.logicCards`（L1、L2…，内容就是作者写的规则草稿原文）、`datasets` 与 `parameters`。`designMarkdown`、`expectedSections` 等与撰写有关的内容全部忽略。
+1. 调用 `get_unit_context`，只看 `polishedRules.logicCards`（L1、L2…，内容就是作者写的规则草稿原文）、`datasetClasses` 与 `parameters`。`datasetClasses` 把字段、唯一键与适用规则都相同的数据集归为一类（`k1`、`k2`…），每类只需一套步骤。`designMarkdown`、`expectedSections` 等与撰写有关的内容全部忽略。
 2. 需要弄清取值、层级或单位时用 `query_dataset` 查看，次数尽量少。
-3. 用 `process_dataset` 落实每条逻辑规则，步骤的 `ruleRef` 标注规则编号。步骤相同的多个数据集用 `datasets` 一次提交，只写一套 `steps`，不同的字段名写成 `[[名称]]` 并在各项 `vars` 中填写；其余相互独立的加工在同一轮一起调用。
-4. 全部规则落实后调用 `submit_recompute` 结束。退回时按反馈修正加工（用 `replaces` 替换有误的结果集）后再提交。不撰写结论。
+3. 用 `run_processing_plan` 一次交出全部步骤（`recipes`）：每套步骤有唯一的 `name`，`datasets` 填类编号，`input` 与 `join` 的 `with` 填另一套步骤的名称，每一步用 `ruleRef` 标注规则编号。类之间只是字段名不同时写成 `[[名称]]`，在 `vars` 中按类填写。平台套用到全部数据集并核验。
+4. 按返回的 `errors`、`failures` 与 `missing` 修正：只重交要改的步骤，沿用原名称即取代，多余的用 `remove` 删去。
+5. `status` 为 `passed` 后调用 `submit_recompute` 结束。不撰写结论，也不需要说明输出的用途。
 
 ## 二、编排要求
 

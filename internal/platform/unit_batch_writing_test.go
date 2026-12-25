@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"rulehub/internal/design"
+	"rulehub/internal/engine"
 )
 
 // batchJob 是 n 个数据集各有一条汇总规则、并已全部加工的单元。
@@ -29,7 +32,7 @@ func draftOf(heading string, items ...string) body {
 }
 
 // tablesIn 按批列出结果表编号。
-func tablesIn(plans []unitGroupPlan) string {
+func tablesIn(plans []unitBatchPlan) string {
 	var out []string
 	for _, p := range plans {
 		out = append(out, strings.Join(p.Tables, ","))
@@ -49,7 +52,7 @@ func TestPlanBatches(t *testing.T) {
 	related := batchHandler(t, 13)
 	related.job.optimization.LogicCards[4].Instruction = "与主题13表关联后汇总"
 	plans := related.planBatches()
-	if i := slices.IndexFunc(plans, func(p unitGroupPlan) bool { return slices.Contains(p.Tables, "p5") }); i < 0 || !slices.Contains(plans[i].Tables, "p13") {
+	if i := slices.IndexFunc(plans, func(p unitBatchPlan) bool { return slices.Contains(p.Tables, "p5") }); i < 0 || !slices.Contains(plans[i].Tables, "p13") {
 		t.Fatalf("related tables were separated: %s", tablesIn(plans))
 	}
 	// 一条规则比较全部数据集时无法放在同一批，仍须照常分批。
@@ -79,45 +82,59 @@ func TestPlanBatches(t *testing.T) {
 	}
 }
 
-// TestHandOff: 加工通过后，提交即转入分批；加工未完成、表不多、时间不足或最后一次提交时按普通提交处理。
-func TestHandOff(t *testing.T) {
-	h := batchHandler(t, 13)
-	offer, _ := verify(t, h, `{}`)["batchWriting"].(body)
-	if offer == nil || offer["batches"] != 3 {
-		t.Fatalf("verify should offer batches: %+v", offer)
+// TestWritingBatches: 表不多、批数过多或时间不足时由一个会话撰写；已发布的链路不受批数限制。
+func TestWritingBatches(t *testing.T) {
+	if got := len(batchHandler(t, 13).writingBatches()); got != 3 {
+		t.Fatalf("batches = %d", got)
 	}
-	out := okBody(t, callTool(t, h, "submit_unit_conclusion", offer["submit"]))
-	if out["accepted"] != true || len(h.handedOver()) != 3 || h.acceptedReport() != nil {
-		t.Fatalf("hand-off = %+v", out)
-	}
-
-	small := batchHandler(t, 12)
-	if verify(t, small, `{}`)["batchWriting"] != nil {
+	if batchHandler(t, 12).writingBatches() != nil {
 		t.Fatal("twelve tables need no batches")
 	}
-
-	unfinished := newRuleConfigMCPHandler(variedJob(13))
-	if res := callTool(t, unfinished, "submit_unit_conclusion", offer["submit"]); !res.IsError || unfinished.handedOver() != nil {
-		t.Fatal("missing calculations must be sent back, not handed off")
-	}
-
 	late := batchHandler(t, 13)
 	late.unitDeadline = time.Now().Add(time.Minute)
-	if late.batchOffer() != nil {
+	if late.writingBatches() != nil {
 		t.Fatal("no time for batches")
 	}
-	final := batchHandler(t, 13)
-	if _, handled := final.handOff(context.Background(), json.RawMessage(`{"platformFinalSubmission":true}`)); handled {
-		t.Fatal("a final submission is delivered as written")
+	many := batchHandler(t, batchesMost*batchTables+1)
+	if many.writingBatches() != nil {
+		t.Fatal("too many batches take longer than one session")
+	}
+	many.job.compiled = true
+	if len(many.writingBatches()) <= batchesMost {
+		t.Fatal("released chains keep every batch")
+	}
+}
+
+// TestResultsAttached: 有加工设计且每张表的行都能附给撰写者时，表再多也由一个会话撰写；有长表或总量过大时仍分批。
+func TestResultsAttached(t *testing.T) {
+	small := batchHandler(t, 13)
+	small.design = &design.Design{}
+	for _, p := range small.processed {
+		small.design.Outputs = append(small.design.Outputs, design.Output{From: recipeOf(p.Name)})
+	}
+	if len(small.resultTables()) != 13 || small.writingBatches() != nil {
+		t.Fatalf("attached rows need no batches: %d tables", len(small.resultTables()))
+	}
+	rows := small.processed[0].Rows
+	small.processed[0].Rows = slices.Repeat(rows, writingShortRows)
+	if len(small.writingBatches()) < 2 {
+		t.Fatal("a long table is not attached")
+	}
+	small.processed[0].Rows = rows
+	for _, p := range small.processed {
+		p.Rows = []map[string]any{{"说明": strings.Repeat("长", writingContextRunes/20)}}
+	}
+	if len(small.writingBatches()) < 2 {
+		t.Fatal("results over the budget are not attached")
 	}
 }
 
 // TestBatchStage: 一批只看到本批的表与前面各批的摘要，不能加工；数字没有出处时只退回本批，次数用尽后保存并注明。
 func TestBatchStage(t *testing.T) {
 	h := batchHandler(t, 13)
-	h.groupPlans = h.planBatches()
-	first, second := h.batchView(h.groupPlans[0]), h.batchView(h.groupPlans[1])
-	if res := callTool(t, first, "process_dataset", body{}); !res.IsError {
+	h.batchPlans = h.planBatches()
+	first, second := h.batchView(h.batchPlans[0]), h.batchView(h.batchPlans[1])
+	if res := callTool(t, first, "run_processing_plan", body{}); !res.IsError {
 		t.Fatal("a batch must not process data")
 	}
 	for _, tool := range first.tools() {
@@ -148,7 +165,7 @@ func TestBatchStage(t *testing.T) {
 		t.Fatalf("findings = %+v", h.sortedFindings())
 	}
 
-	last := h.batchFinalView()
+	last := h.stageView(unitStageMerge)
 	ctx = okBody(t, last.getUnitContext())
 	findings := ctx["groupFindings"].([]body)
 	if len(findings) != 2 || findings[0]["sections"] == nil || ctx["processedDatasets"].([]body)[0]["rows"] != nil || ctx["structureRequirement"] == nil {
@@ -165,7 +182,7 @@ func TestRunBatchedWriting(t *testing.T) {
 	finalFails := false
 	var order []string
 	run := func(ctx context.Context, stage *ruleConfigMCPHandler, label string, _ []string) (*topicConclusionReport, error) {
-		if stage.batched {
+		if stage.stage == unitStageMerge {
 			order = append(order, "final")
 			if conclusionRelayFromContext(ctx) == nil {
 				t.Error("the final stage streams to the caller")
@@ -178,14 +195,14 @@ func TestRunBatchedWriting(t *testing.T) {
 			}
 			return &topicConclusionReport{Title: "完整"}, nil
 		}
-		order = append(order, fmt.Sprint(stage.group))
+		order = append(order, fmt.Sprint(stage.batch))
 		if conclusionRelayFromContext(ctx) != nil {
 			t.Error("a batch must not stream to the caller")
 		}
-		if stage.group == 2 {
+		if stage.batch == 2 {
 			return nil, invalidPiOutput()
 		}
-		first := (stage.group-1)*batchTables + 1
+		first := (stage.batch-1)*batchTables + 1
 		okBody(t, callTool(t, stage, "submit_unit_conclusion", draftOf(label, fmt.Sprintf("主题%d表 2026-01 合计 %d", first, first))))
 		return nil, nil
 	}
@@ -211,7 +228,7 @@ func TestCompiledFinalFailure(t *testing.T) {
 	job.compiled, job.orchestrating = true, false
 	h := newRuleConfigMCPHandler(job)
 	run := func(_ context.Context, stage *ruleConfigMCPHandler, label string, _ []string) (*topicConclusionReport, error) {
-		if stage.batched {
+		if stage.stage == unitStageMerge {
 			return nil, invalidPiOutput()
 		}
 		okBody(t, callTool(t, stage, "submit_unit_conclusion", draftOf(label, "已列出各表")))
@@ -228,17 +245,53 @@ func TestCompiledBatches(t *testing.T) {
 	job := variedJob(13)
 	job.compiled, job.orchestrating = true, false
 	h := newRuleConfigMCPHandler(job)
-	h.groupPlans = h.planBatches()
-	if got := tablesIn(h.groupPlans); got != "d1,d2,d3,d4,d5|d6,d7,d8,d9,d10|d11,d12,d13" {
+	h.batchPlans = h.planBatches()
+	if got := tablesIn(h.batchPlans); got != "d1,d2,d3,d4,d5|d6,d7,d8,d9,d10|d11,d12,d13" {
 		t.Fatalf("plans = %s", got)
 	}
-	datasets := okBody(t, h.batchView(h.groupPlans[2]).getUnitContext())["datasets"].([]body)
+	datasets := okBody(t, h.batchView(h.batchPlans[2]).getUnitContext())["datasets"].([]body)
 	if len(datasets) != 3 || datasets[0]["id"] != "d11" || len(datasets[0]["sampleRows"].([]body)) != 3 {
 		t.Fatalf("datasets = %+v", datasets)
 	}
-	for _, ds := range okBody(t, h.batchFinalView().getUnitContext())["datasets"].([]body) {
+	for _, ds := range okBody(t, h.stageView(unitStageMerge).getUnitContext())["datasets"].([]body) {
 		if ds["sampleRows"] != nil {
 			t.Fatalf("the final stage reads findings, not rows: %+v", ds)
+		}
+	}
+}
+
+// variedJob 构造 n 个数据集、每个各有一条专属汇总规则的单元：字段名、规则都不同。
+func variedJob(n int) *unitAnalysisJob {
+	job := &unitAnalysisJob{title: "多主题分析", design: "## 概览\n逐个说明各数据集的合计。", orchestrating: true, fullRows: true, ids: map[string]string{}}
+	opt := &engine.RuleOptimization{}
+	for i := 1; i <= n; i++ {
+		id, scope := fmt.Sprintf("d%d", i), fmt.Sprintf("s%d", i)
+		job.ids[scope] = id
+		job.inputs = append(job.inputs, conclusionDatasetInput{ID: id, Dataset: scope, Name: fmt.Sprintf("主题%d表", i),
+			Columns: []engine.Column{{Field: "月份", Label: "月份", Type: "string"}, {Field: "金额", Label: "金额", Type: "decimal"}},
+			Rows:    []body{{"月份": "2026-01", "金额": json.Number(fmt.Sprint(i))}, {"月份": "2026-02", "金额": json.Number(fmt.Sprint(i * 10))}, {"月份": "2026-02", "金额": json.Number("5")}}})
+		opt.LogicCards = append(opt.LogicCards, engine.RuleCard{Title: fmt.Sprintf("规则%d", i), Category: engine.CardCalculation, Instruction: fmt.Sprintf("按月份汇总第 %d 类金额", i),
+			RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{scope}}})
+	}
+	job.optimization = opt
+	return job
+}
+
+// monthly 是一次按月汇总，标注规则 ref。
+func monthly(dataset, ref string) string {
+	return fmt.Sprintf(`{"dataset":%q,"name":"%s逐月","steps":[{"op":"aggregate","ruleRef":%q,"groupBy":["月份"],"metrics":[{"alias":"合计","op":"sum","field":"金额"}]}]}`, dataset, dataset, ref)
+}
+
+// TestDatasetCountIsTraceable: 结论可以写明实际的数据集数量；数量不符，或同一数字用在别处时仍须有出处。
+func TestDatasetCountIsTraceable(t *testing.T) {
+	ledger := &numberLedger{datasets: 12}
+	for text, want := range map[string]string{
+		"共 12 个主题数据集": numberCheckPassed, "12个数据集均已计算": numberCheckPassed,
+		"共 13 个数据集": numberCheckUnmatched, "12 个产品下降": numberCheckUnmatched, "12 万个数据集": numberCheckUnmatched,
+	} {
+		report := &topicConclusionReport{Title: text}
+		if got := checkConclusionNumbers(report, ledger, numberCheckEnforce); got.Status != want {
+			t.Errorf("%s: %s, want %s", text, got.Status, want)
 		}
 	}
 }

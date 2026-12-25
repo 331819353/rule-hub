@@ -844,7 +844,7 @@ export function RuleConfigurationFlow({ base, config, change, readOnly, savedCon
   const report = previewHistory?.data.unitConclusion
   // 预览操作与内容：独立使用时放进「效果预览」卡片，共用时挂到外层效果预览面板。
   const previewActions = <>
-        {canPreview && <ChainButton items={report?.processedDatasets ?? []} verification={report?.verification} rules={optimization ? chainRules(optimization) : undefined} datasetNames={datasetNames} running={previewRunning} />}
+        {canPreview && <ChainButton items={report?.processedDatasets ?? []} verification={report?.verification} rules={optimization ? chainRules(optimization) : undefined} datasetNames={datasetNames} design={previewHistory?.data.processingDesign} title={report?.title?.replace(/<[^>]+>/g, '') || '分析单元'} running={previewRunning} />}
         {!readOnly && canPreview && <Button primary={!previewHistory} className="compact-button" busy={previewRunning}
           disabled={!previewInput || previewRunning || !datasets.some(dataset => dataset.tableId)}
           tooltip={draftsEdited || stalePolish || draftRevision === 0 ? draftRevision === 0 ? '创建分析单元后可编排' : '草稿正在自动保存，保存后可编排' : !complete ? active.length ? '请先补全已启用的规则草稿' : '请先填写规则草稿，或在设计思路中写明需要的指标' : needsPolish ? '请先生成润色，整理设计思路要求的指标' : undefined}

@@ -43,7 +43,7 @@ SKILLS = {
 
 # 已迁移到 DeerFlow 的 MCP 技能及未给出预算时的默认运行时长（毫秒），与 pi 一致。
 MCP_SKILLS = {"rule-configuration": 175_000, "analysis-topic": 330_000, "recompute": 140_000, "arbitration": 85_000, "rule-polish": 240_000, "operator-authoring": 200_000, "operator-composition": 200_000, "rule-review": 150_000, "output-plan": 40_000,
-              "chain-recompute": 110_000, "processing-plan": 360_000, "claim-check": 50_000, "conclusion-revision": 60_000}
+              "chain-recompute": 110_000, "processing-plan": 540_000, "claim-check": 50_000, "conclusion-revision": 60_000}
 
 SSE_TYPE = "text/event-stream"
 NDJSON_TYPE = "application/x-ndjson"

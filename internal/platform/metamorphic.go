@@ -17,7 +17,7 @@ package platform
 //	              7 (sums, averages, extremes) or stay unchanged (counts,
 //	              ratios, keys).
 //
-// Findings are returned with the process_dataset response and reported as
+// Findings are returned with the processing response and reported as
 // verification warnings (METAMORPHIC_*).
 
 import (

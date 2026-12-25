@@ -201,7 +201,8 @@ func TestQueryResultsAndSupersededDatasetsInLedger(t *testing.T) {
 	}
 	// Once replaced, the wrong result is no longer a source. (200 is also the
 	// total of the new p2「金额合计」column, so only p1 must be gone.)
-	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p1", Steps: correctSteps()})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
+	h.processed[0].SupersededBy = "p2"
 	if e, ok := find("200"); ok && strings.Contains(e.label, "p1") {
 		t.Fatalf("superseded p1 must leave the ledger, still found %+v", e)
 	}

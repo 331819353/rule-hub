@@ -1,3 +1,4 @@
+import { downloadText } from './download'
 import { Download, GitBranch } from 'lucide-react'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { APIError, admin, collect, formatTime, resources, type JsonObject, type Resource, type ResourceType, type Version } from './api'
@@ -16,15 +17,9 @@ type SwitchPlan = {
 type DraftBackup = { id: string; draftRevision: number; baseVersion: number; createdAt: string }
 type SwitchResponse = { resource: Resource; affected: number; draftBackedUp: boolean; notices?: ReleaseImpact[] }
 
+/** 导出一份草稿备份。 */
 function downloadDraft(code: string, draftRevision: number, data: unknown) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `${code}-draft-${draftRevision}.json`
-  document.body.append(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  downloadText(`${code}-draft-${draftRevision}.json`, JSON.stringify(data, null, 2), 'application/json')
 }
 
 function unitVersionLabel(version: Version) {

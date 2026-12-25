@@ -53,7 +53,7 @@ function ChainViewer({ entry, link, onClose }: { entry: ChainEntry; link: Center
     <ErrorNotice error={history.error} retry={history.reload} />
     <ErrorNotice error={detail.error} retry={detail.reload} />
     {detail.loading && !shown && <Loading />}
-    {shown && <ChainFlowDiagram flow={shown.flow} />}
+    {shown && <ChainFlowDiagram flow={shown.flow} title={entry.name || entry.code} />}
   </dialog>
 }
 

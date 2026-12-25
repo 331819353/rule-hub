@@ -56,8 +56,6 @@ type Server struct {
 	apiTester    *apiconnection.Tester
 	credentials  connectionCredentials
 	rulePolisher *rulePolisher
-	// stepwiseProcessing 为真时不使用加工方案，数据集再多也逐步加工（RULEHUB_PROCESSING_PLAN=off）。
-	stepwiseProcessing bool
 	// deerflow 是 DeerFlow 智能体服务，与 pi 同契约；已迁移的技能经由它执行。
 	deerflow             *agentClient
 	mcp                  mcpRegistry

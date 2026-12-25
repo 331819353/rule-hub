@@ -219,6 +219,7 @@ func requestTargets(charts []resultChartSpec, scope []int, request cardRequest) 
 func chooseCardTypes(charts []resultChartSpec, designs map[string]string, topicDesign string, plan *outputPlan) []string {
 	for i := range charts {
 		charts[i].setType(autoCardType(charts[i]))
+		charts[i].applyUse()
 	}
 	if plan != nil {
 		if notes, ok := plan.chooseCards(charts); ok {
@@ -263,6 +264,7 @@ func chooseCardTypes(charts []resultChartSpec, designs map[string]string, topicD
 	resolve(topicDesign, all)
 	for _, m := range append(general, specific...) {
 		for _, i := range m.targets {
+			charts[i].spare = charts[i].spare && (m.request.deny || !m.named)
 			charts[i].request(m.request, m.named)
 		}
 	}

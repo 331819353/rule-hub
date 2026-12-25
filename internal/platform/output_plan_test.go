@@ -281,8 +281,11 @@ func TestPreviewOutputPlan(t *testing.T) {
 	}
 	var runs atomic.Int32
 	var broken atomic.Bool
+	// together 在两次预览都登记之后关闭，保证它们确实同时进行。
+	together := make(chan struct{})
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		runs.Add(1)
+		<-together
 		var req unifiedAgentRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if broken.Load() || req.Skill != mcpOutputPlanDomain {
@@ -331,6 +334,7 @@ func TestPreviewOutputPlan(t *testing.T) {
 
 	var wg sync.WaitGroup
 	waits := []func() *outputPlan{prepare(planDesign), prepare(planDesign)}
+	close(together)
 	for _, wait := range waits {
 		wg.Go(func() {
 			if plan := wait(); plan == nil || len(plan.Charts) != 3 || !slices.Equal(plan.Sections[1].Units, []string{"cost"}) {

@@ -242,7 +242,7 @@ func TestRuleConfigHandlerProcessQueryAndCiteProcessedRows(t *testing.T) {
 		Steps:   []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}},
 		Limit:   intPtr(2),
 	})
-	res := h.call(ctx, "process_dataset", raw)
+	res := h.processDataset(raw)
 	if res.IsError {
 		t.Fatalf("process_dataset failed: %+v", res.StructuredContent)
 	}
@@ -259,7 +259,7 @@ func TestRuleConfigHandlerProcessQueryAndCiteProcessedRows(t *testing.T) {
 	}
 
 	// Unknown dataset errors list the processed datasets too.
-	bad := h.call(ctx, "process_dataset", json.RawMessage(`{"dataset":"p9","steps":[{"op":"limit","count":1}]}`))
+	bad := h.processDataset(json.RawMessage(`{"dataset":"p9","steps":[{"op":"limit","count":1}]}`))
 	if !bad.IsError || !strings.Contains(bad.StructuredContent.(body)["error"].(string), "p1 (已结案工单)") {
 		t.Fatalf("expected unknown dataset error listing p1, got %+v", bad.StructuredContent)
 	}

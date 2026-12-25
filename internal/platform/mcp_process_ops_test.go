@@ -1,7 +1,6 @@
 package platform
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -171,7 +170,7 @@ func TestInvariantsCatchRatesInNewOperatorsImmediately(t *testing.T) {
 	raw, _ := json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{
 		{Op: "window", PartitionBy: []string{"CHANNEL"}, OrderBy: []mcpDatasetOrder{{Field: "WEEK"}}, Windows: []mcpWindowFunc{{Alias: "累计转化率", Fn: "cumsum", Field: "CVR"}}},
 	}})
-	res := h.call(context.Background(), "process_dataset", raw)
+	res := h.processDataset(raw)
 	if res.IsError {
 		t.Fatalf("%+v", res.StructuredContent)
 	}
@@ -183,13 +182,13 @@ func TestInvariantsCatchRatesInNewOperatorsImmediately(t *testing.T) {
 	raw, _ = json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{
 		{Op: "pivot", GroupBy: []string{"CHANNEL"}, Field: "WEEK", Metrics: []mcpDatasetMetric{{Op: "sum", Field: "CVR"}}},
 	}})
-	if inv, _ := h.call(context.Background(), "process_dataset", raw).StructuredContent.(body)["invariants"].(body); inv == nil {
+	if inv, _ := h.processDataset(raw).StructuredContent.(body)["invariants"].(body); inv == nil {
 		t.Fatal("pivot sum of a rate not flagged")
 	}
 	raw, _ = json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{
 		{Op: "aggregate", GroupBy: []string{"CHANNEL"}, Metrics: []mcpDatasetMetric{{Alias: "转化率", Op: "ratio_of_sums", Field: "PAYUSERS", Denominator: "VISITORS", Scale: 100}}},
 	}})
-	if inv := h.call(context.Background(), "process_dataset", raw).StructuredContent.(body)["invariants"]; inv != nil {
+	if inv := h.processDataset(raw).StructuredContent.(body)["invariants"]; inv != nil {
 		t.Fatalf("ratio_of_sums flagged: %+v", inv)
 	}
 }

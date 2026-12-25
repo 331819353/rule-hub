@@ -532,7 +532,7 @@ func (h *ruleConfigMCPHandler) boundUnitBrief(ctx context.Context, original *top
 	if conditionalBadgeIssue(report, &opt, h.renderAliases()) != "" || len(checkConclusionRenders(report, renderSetsFor(opt, ""), h.renderAliases())) > 0 {
 		return nil
 	}
-	results, failures, warnings := checkConclusionStatements(h.scopedCardRefs(), h.statementScope(), report)
+	results, failures, warnings := checkConclusionStatements(h.logicCardRefs(), h.statementScope(), report)
 	if len(failures) > 0 {
 		return nil
 	}
@@ -545,6 +545,7 @@ func (h *ruleConfigMCPHandler) boundUnitBrief(ctx context.Context, original *top
 	report.Verification = &verification
 	report.ProcessedDatasets, report.ChainInputs, report.ChainOperators = original.ProcessedDatasets, original.ChainInputs, original.ChainOperators
 	report.ChainKeys = original.ChainKeys
+	report.Design = original.Design
 	report.Recompute, report.ChainRecompute, report.Unverified = original.Recompute, original.ChainRecompute, original.Unverified
 	if original.NumberCheck != nil {
 		report.NumberCheck.Rejections = original.NumberCheck.Rejections
@@ -605,47 +606,34 @@ func (h *ruleConfigMCPHandler) briefOffer() body {
 	if len(data) != len(h.processed) || selected.SupersededBy != "" {
 		return nil
 	}
-	h.offered = selected.ID
 	return body{"columns": b.block.Columns, "rows": len(b.block.Rows), "scope": b.scope,
 		"submit": body{"title": h.job.title, "sections": []any{}, "references": []any{}, "verifiedResult": selected.ID}}
 }
 
-// submitBrief 只接受已核验的本次终表。签收前重新查活动标识、权限内数据、规则与上下文，
-// 用真实行生成结论和引用，保留独立重算。客户端提供的任意正文和引用均不参与这条路径。
-func (h *ruleConfigMCPHandler) submitBrief(ctx context.Context, id string) mcpToolResult {
-	reject := func() mcpToolResult {
-		return mcpToolError(body{"accepted": false, "feedback": "这份结果不能直接引用（加工结果已更新，或规则需要自行撰写）。请去掉 verifiedResult，填写完整的 title 与 sections 后重新提交；已算出的数字可以直接使用，不必重新加工。"})
-	}
-	if !h.job.orchestrating || h.stage != unitStageSingle || h.job.design != "" || h.recomputeMode != "" && h.recomputeMode != recomputeOff {
-		return reject()
+// directBrief 在没有设计思路、结果只有一张终表时由平台直接成稿，不启动撰写会话；不适用时返回 nil。
+// 签收前重新核对权限内数据、规则与上下文，用真实行生成结论和引用。
+func (h *ruleConfigMCPHandler) directBrief(ctx context.Context) *topicConclusionReport {
+	if !h.job.orchestrating || h.stage != unitStageSingle || h.job.design != "" || h.recomputeMode != "" && h.recomputeMode != recomputeOff || h.briefOffer() == nil {
+		return nil
 	}
 	h.mu.Lock()
-	allowed := id == h.offered && h.offered != "" && len(h.waivers) == 0
+	waived := len(h.waivers) > 0
 	h.mu.Unlock()
-	if !allowed {
-		return reject()
-	}
 	v := h.runVerification()
-	if v.Status != verificationPassed {
-		return reject()
+	if waived || v.Status != verificationPassed {
+		return nil
 	}
-	original := &topicConclusionReport{Verification: &v, ProcessedDatasets: h.processedSummaries(), ChainInputs: h.chainInputs(), ChainKeys: h.chainKeys(), ChainOperators: h.usedScripts()}
+	original := &topicConclusionReport{Verification: &v}
+	h.attachChain(original)
 	if unsupportedCalculation(h.job.optimization, original) != "" {
-		return reject()
+		return nil
 	}
 	report := h.boundUnitBrief(ctx, original)
 	if report == nil || applyDesignRule(report, h.job.design, 0, false) != "" {
-		return reject()
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.offered != id || h.accepted != nil {
-		return reject()
+		return nil
 	}
 	report.bound = true
-	report.Verification.GateRejections = h.gateRejections
-	report.NumberCheck.Rejections = h.numberRejections
-	h.accepted = report
+	report.Method = "unit-analysis"
 	slog.InfoContext(ctx, "verified brief accepted", "title", h.job.title)
-	return mcpToolOK(body{"accepted": true, "conclusion": body{"title": report.Title, "sections": report.Sections, "evidence": report.Evidence}})
+	return report
 }

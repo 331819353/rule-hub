@@ -245,7 +245,7 @@ func TestSubmitGateRejectsWrongStatements(t *testing.T) {
 		t.Fatalf("context lacks statements: %+v", polished)
 	}
 	// The rule only constrains wording here: waive processing.
-	if r := h.call(ctx, "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":"只约束结论表述"}],"context":{"产业名称":"制冷"}}`)); r.IsError {
+	if r := verifyCall(h, json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":"只约束结论表述"}],"context":{"产业名称":"制冷"}}`)); r.IsError {
 		t.Fatalf("verify failed: %+v", r.StructuredContent)
 	}
 

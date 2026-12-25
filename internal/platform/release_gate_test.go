@@ -13,7 +13,7 @@ import (
 	"rulehub/internal/engine"
 )
 
-// TestWordingFeedback 写法问题不能说成加工问题，否则智能体会反复重做正确的加工。
+// TestWordingFeedback 退回撰写者的说明只谈表述；没有通过的加工核验单独列为未完全验证的原因。
 func TestWordingFeedback(t *testing.T) {
 	wording := verificationIssue{Code: ruleWordingCode, Message: "没有写明"}
 	processing := verificationIssue{Code: "ASSERTION_FAILED", Message: "合计不符"}
@@ -23,8 +23,8 @@ func TestWordingFeedback(t *testing.T) {
 		reasons  []string
 	}{
 		{[]verificationIssue{wording, {Code: renderStyleCode}}, "结论表述与规则不符", []string{"2 处表述没有按规则写明"}},
-		{[]verificationIssue{processing}, "加工核验未通过，结论暂不交付", []string{"加工核验未通过（1 项失败）"}},
-		{[]verificationIssue{processing, wording}, "均有未通过项", []string{"加工核验未通过（1 项失败）", "1 处表述没有按规则写明"}},
+		{[]verificationIssue{processing}, "合计不符", []string{"加工核验未通过（1 项失败）"}},
+		{[]verificationIssue{processing, wording}, "没有写明", []string{"加工核验未通过（1 项失败）", "1 处表述没有按规则写明"}},
 	} {
 		report := verificationReport{Status: verificationFailed, Failures: tc.failures}
 		if got := report.gateFeedback(); !strings.HasPrefix(got, tc.want) && !strings.Contains(got, tc.want) {

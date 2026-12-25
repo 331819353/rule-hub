@@ -177,7 +177,7 @@ async def other_skills() -> None:
         elif skill == "rule-review":
             assert "只依据规则文字与字段字典" in system, system
         elif skill == "processing-plan":
-            assert "用 run_processing_plan 一次交出覆盖全部类与规则的方案" in system and "不撰写结论" in system, system
+            assert "先想清楚要交付哪些输出、各用在哪些图形与结论中" in system and "不撰写结论" in system, system
         elif skill == "output-plan":
             assert "只做规划，不撰写结论" in system, system
         elif skill == "rule-polish":
@@ -494,14 +494,15 @@ async def progress_limits() -> None:
     assert failure.reason == "stalled" and len(model.seen) == 9, (failure, len(model.seen))
     assert said(model.seen[-1], "已连续多轮没有得到新的结果且尚未提交") and not said(model.seen[6], "尚未提交"), len(model.seen)
 
-    # 提供加工工具却一直只查询：先提示开始加工；加工过就不再提示。
-    tools = ("get_unit_context", "query_dataset", "process_dataset", "submit_unit_conclusion")
-    model = ScriptedModel(script=[*queries[:7], submit], seen=[])
-    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
-    assert said(model.seen[-1], "还没有任何加工结果") and not said(model.seen[3], "还没有任何加工结果"), len(model.seen)
-    model = ScriptedModel(script=[{"calls": [("process_dataset", {"x": "1"})]}, *queries[:7], submit], seen=[])
-    await run_mcp_skill(request(), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
-    assert not said(model.seen[-1], "还没有任何加工结果")
+    # 设计加工时一直只查询：提示立即交出设计；交出过（即使有误）就不再提示。
+    tools = ("get_unit_context", "query_dataset", "run_processing_plan", "submit_processing_plan")
+    done = {"calls": [("submit_processing_plan", CONCLUSION)]}
+    model = ScriptedModel(script=[*queries[:7], done], seen=[])
+    await run_mcp_skill(request("processing-plan"), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
+    assert said(model.seen[-1], "还没有交出加工设计") and not said(model.seen[4], "还没有交出加工设计"), len(model.seen)
+    model = ScriptedModel(script=[{"calls": [("run_processing_plan", {"x": "1"})]}, *queries[:7], done], seen=[])
+    await run_mcp_skill(request("processing-plan"), "x", RunEvents(), model=model, transport=httpx.MockTransport(NewRowsMcp(reject_first_submit=False, tools=tools).handler))
+    assert not said(model.seen[-1], "还没有交出加工设计")
 
     # 提示后立即提交：标记为最后机会，平台据此交付而不是再次退回。
     model, mcp = ScriptedModel(script=[*queries[:7], submit], seen=[]), FakeMcp(reject_first_submit=False)
@@ -625,7 +626,7 @@ class RejectingMcp(FakeMcp):
         body = json.loads(req.content)
         response = super().handler(req)
         params = body.get("params") or {}
-        if body["method"] != "tools/call" or params["name"] != "process_dataset" or "error" not in params["arguments"]:
+        if body["method"] != "tools/call" or params["name"] != "run_processing_plan" or "error" not in params["arguments"]:
             return response
         result = {"content": [{"type": "text", "text": params["arguments"]["error"]}], "isError": True}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
@@ -633,11 +634,11 @@ class RejectingMcp(FakeMcp):
 
 async def repeated_errors() -> None:
     """重复报错的熔断：先提示换做法再停止；改写后得到新错误、换新调用成功或及时提交时照常进行。"""
-    tools = ("get_unit_context", "process_dataset", "submit_recompute")
+    tools = ("get_unit_context", "run_processing_plan", "submit_recompute")
     submit = {"calls": [("submit_recompute", CONCLUSION)]}
 
     def process(error: str, name: str = "") -> tuple[str, dict[str, Any]]:
-        return "process_dataset", {"error": error, "name": name}
+        return "run_processing_plan", {"error": error, "name": name}
 
     def fake() -> RejectingMcp:
         return RejectingMcp(reject_first_submit=False, tools=tools)
@@ -657,7 +658,7 @@ async def repeated_errors() -> None:
 
     # 编排预览同样适用，早于「连续 8 轮没有新结果」停止。
     model = ScriptedModel(script=[{"calls": [process("too long")]} for _ in range(24)], seen=[])
-    preview = RejectingMcp(tools=("get_unit_context", "process_dataset", "submit_unit_conclusion"))
+    preview = RejectingMcp(tools=("get_unit_context", "run_processing_plan", "submit_unit_conclusion"))
     failure = await failure_of(request(), model, preview)
     assert failure.reason == "stalled" and len(model.seen) == 5, (failure, len(model.seen))
 
@@ -666,7 +667,7 @@ async def repeated_errors() -> None:
     assert len(model.seen) == 11 and not said(model.seen[-1], "得到的都是同样的错误")
     # 期间有新的成功调用，重新计数。
     failing = [{"calls": [process("too long")]}] * 3
-    await finishes([*failing, {"calls": [("process_dataset", {"x": "改写"})]}, *failing, submit])
+    await finishes([*failing, {"calls": [("run_processing_plan", {"x": "改写"})]}, *failing, submit])
     # 提示后提交，照常交付。
     model, mcp = await finishes([*failing, submit])
     assert mcp.calls[-1][0] == "submit_recompute" and said(model.seen[-1], "得到的都是同样的错误")
@@ -691,24 +692,12 @@ def soft_context_limit() -> None:
 
 
 def repeated_calls() -> None:
-    """重复识别：同一结果第二次被沿用起终止；不同结果各自计数；参数与结果都相同的其他调用第二次起提示。"""
-    tools = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "process_dataset", "submit_unit_conclusion")]
+    """重复识别：参数与结果都相同的调用第二次起提示。"""
+    tools = [McpTool(name=n, description=n, input_schema={}) for n in ("get_unit_context", "run_processing_plan", "submit_unit_conclusion")]
     run = RunState(request(), RunEvents(), None, tools)
-    assert run.reuse_stop({"dataset": "p1"}) == "" and run.reuse_stop(None) == ""
-    assert run.reuse_stop({"dataset": "p1", "reused": True}) == ""
-    assert run.reuse_stop({"dataset": "p2", "reused": True}) == ""
-    assert "p1" in run.reuse_stop({"dataset": "p1", "reused": True})
-    # 提示停止后再次重交、且整轮没有新内容，立即停止；同一轮另有新内容时不停止。
-    assert run.reuse_stop({"dataset": "p1", "reused": True})
-    run.turn_fresh = True
-    run.settle_turn()
-    assert not run.looped
-    assert run.reuse_stop({"dataset": "p1", "reused": True})
-    run.settle_turn()
-    assert run.looped
-    assert run.repeat_notice("verify_processing", {}, False, "a") == ""
-    assert run.repeat_notice("verify_processing", {}, False, "b") == ""
-    assert "第 2 次" in run.repeat_notice("verify_processing", {}, False, "b")
+    assert run.repeat_notice("run_processing_plan", {}, False, "a") == ""
+    assert run.repeat_notice("run_processing_plan", {}, False, "b") == ""
+    assert "第 2 次" in run.repeat_notice("run_processing_plan", {}, False, "b")
     run.record("compute", "缺少出处")
     assert run.trace == ["compute✗缺少出处"]
 
@@ -818,8 +807,8 @@ async def thinking_turns() -> None:
         assert await flags("rule-configuration", script, FakeMcp(), feedback=mcp_run.REPAIR_FEEDBACK["retry_timeout"]) == [False] * 3
 
         # 首次报错按说明改写即可，不思考；同样的错误再次出现才思考。
-        tools = ("get_unit_context", "process_dataset", "submit_recompute")
-        failing, done = [("process_dataset", {"error": "too long"})], [("submit_recompute", CONCLUSION)]
+        tools = ("get_unit_context", "run_processing_plan", "submit_recompute")
+        failing, done = [("run_processing_plan", {"error": "too long"})], [("submit_recompute", CONCLUSION)]
         mcp = RejectingMcp(reject_first_submit=False, tools=tools)
         assert await flags("chain-recompute", [failing, failing, done], mcp) == [True, False, True]
 

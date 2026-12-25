@@ -44,7 +44,7 @@ type conclusionClaim struct {
 	Text  string `json:"text"`
 	Quote string `json:"quote"`
 	Kind  string `json:"kind"`
-	// Dataset 与 Steps 给出核对所用的行：Steps 写法与 process_dataset 相同，用于筛选范围、派生单价或重新汇总。
+	// Dataset 与 Steps 给出核对所用的行：Steps 写法与加工步骤相同，用于筛选范围、派生单价或重新汇总。
 	Dataset string           `json:"dataset,omitempty"`
 	Steps   []mcpProcessStep `json:"steps,omitempty"`
 	// Subject 定位对象所在的一行；Measure 是比较的字段。

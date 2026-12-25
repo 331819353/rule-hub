@@ -199,7 +199,7 @@ func recomputeGateHandler(t *testing.T, mode string, run recomputeRunner) *ruleC
 	h.recomputeMode = mode
 	h.recomputeRun = run
 	waive, _ := json.Marshal(body{"waivers": []body{{"ruleRef": "L1", "reason": "测试只核对重算闸门"}}})
-	if res := h.call(context.Background(), "verify_processing", waive); res.IsError {
+	if res := verifyCall(h, waive); res.IsError {
 		t.Fatalf("verify_processing: %+v", res)
 	}
 	return h

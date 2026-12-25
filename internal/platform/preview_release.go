@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -26,7 +27,9 @@ type previewChain struct {
 	Keys map[string]datasetKey `json:"keys,omitempty"`
 	// Operators 封存步骤调用的脚本算子，之后停用或发布新版本都不影响已发布的链路。
 	Operators []engine.CustomOperator `json:"operators,omitempty"`
-	At        time.Time               `json:"at"`
+	// Design 是这条链路对应的加工设计：输出、用途与图形安排。早于加工设计发布的链路没有。
+	Design *design.Design `json:"design,omitempty"`
+	At     time.Time      `json:"at"`
 }
 
 // previewCall 是一次加工调用：结果集编号（p1…）与提交时的原始参数，参数占位符在重放时按当次请求取值。
@@ -63,7 +66,24 @@ func chainDigest(raw json.RawMessage) string {
 		}
 		fields["ruleOptimization"], _ = json.Marshal(polish)
 	}
+	// 图形安排随加工设计一起编排，设计思路中对图形类型的要求改动后须重新编排；没有这类要求时摘要不变。
+	if requests := cardRequests(analysisText(raw)); len(requests) > 0 {
+		texts := make([]string, len(requests))
+		for i, r := range requests {
+			texts[i] = r.text
+		}
+		fields["chartRequests"], _ = json.Marshal(texts)
+	}
 	return jsonFingerprint(fields)
+}
+
+// analysisText 从单元配置读取设计思路，无法解析时为空。
+func analysisText(raw json.RawMessage) string {
+	cfg, err := engine.DecodeConfig(raw)
+	if err != nil {
+		return ""
+	}
+	return rulePreviewAnalysis(cfg, raw)
 }
 
 // freezePreviewChain 从预览报告取出在用结果集及其上游的加工调用；没有记录调用（旧预览或没有加工）时返回 nil。
@@ -99,7 +119,7 @@ func freezePreviewChain(report topicConclusionReport, at time.Time) *previewChai
 	if len(needed) == 0 || len(report.ChainInputs) == 0 {
 		return nil
 	}
-	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, Keys: report.ChainKeys, Operators: report.ChainOperators, At: at}
+	chain := &previewChain{Format: previewChainFormat, Inputs: report.ChainInputs, Keys: report.ChainKeys, Operators: report.ChainOperators, Design: report.Design, At: at}
 	for _, p := range report.ProcessedDatasets {
 		if needed[p.ID] {
 			chain.Calls = append(chain.Calls, previewCall{ID: p.ID, Args: p.Call})
@@ -197,7 +217,7 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 		if err := job.scripts.bind(args.Steps); err != nil {
 			return nil, replayFailure(i, args, input.Name, err)
 		}
-		args.Replaces, args.ctx = "", job.ctx
+		args.ctx = job.ctx
 		result, err := executeProcessPlan(call.ID, input, args, h.resolveDataset, &h.reuse)
 		if err != nil {
 			return nil, replayFailure(i, args, input.Name, err)
@@ -205,6 +225,7 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 		result.overall = overallValues(input, args, result)
 		h.processed = append(h.processed, result)
 	}
+	assignRoles(h.processed, chain.Design)
 	return h.processed, nil
 }
 
@@ -318,6 +339,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	unit.Report = report
 	unit.design = rulePreviewAnalysis(in.cfg, v.Config)
 	unit.material = replayedMaterial(in.unit.Title, unit.design, effective, processed, job.params)
+	markOutputs(unit.material.inputs, chain.Design)
 	if slices.Contains(in.topic.Compiled.Written, in.unit.Code) {
 		// 撰写和直接展示共用正式输出索引，避免取前几名之前的全量表重新进入结论。
 		selected := make([]detailOutput, 0, len(finals))

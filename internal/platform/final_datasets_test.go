@@ -135,8 +135,8 @@ func TestThresholdBaseIsIntermediate(t *testing.T) {
 	}{"占比底表": {base("", "sum"), true},
 		"附带辅助指标": {strings.Replace(base("", "sum"), `"alias":"收入合计"}]`, `"alias":"收入合计"},{"op":"count","alias":"行数"}]`, 1), true}, "另有规则要求全部": {base("L9", "sum"), false}, "口径不同": {base("", "avg"), false}} {
 		h := scopedRulesHandler(t)
-		h.process(t, c.full, "")
-		h.process(t, kept, "")
+		h.process(t, c.full)
+		h.process(t, kept)
 		if got := intermediateIDs([]processedDatasetSummary{h.processed[0].summary(0), h.processed[1].summary(0)}); got["p1"] != c.skip || got["p2"] {
 			t.Errorf("%s：%v", name, got)
 		}

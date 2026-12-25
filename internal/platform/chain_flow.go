@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -54,6 +55,59 @@ type chainFlow struct {
 	Names    map[string]string  `json:"names"`
 	Rules    []chainFlowRule    `json:"rules,omitempty"`
 	Note     string             `json:"note,omitempty"`
+	// Design 是加工设计：各份输出的粒度、字段与用途。早于加工设计发布的链路没有。
+	Design *chainFlowDesign `json:"design,omitempty"`
+}
+
+// chainFlowDesign 是页面展示的加工设计。YAML 是完整设计的文字形式，供查看与导出，平台不读取它。
+type chainFlowDesign struct {
+	Outputs []chainFlowOutput `json:"outputs"`
+	Unmet   []design.Gap      `json:"unmet,omitempty"`
+	YAML    string            `json:"yaml"`
+}
+
+// chainFlowOutput 是一份输出：来自哪套步骤、一行代表什么、有哪些字段，以及用在哪些图形与结论问题上。
+type chainFlowOutput struct {
+	From    string           `json:"from"`
+	Grain   []string         `json:"grain"`
+	Fields  []string         `json:"fields"`
+	Charts  []chainFlowChart `json:"charts"`
+	Focuses []string         `json:"focuses"`
+}
+
+// chainFlowChart 是一张图：Card 为图形类型的中文名称，没有指定类型时为空，由平台按数据选择。
+type chainFlowChart struct {
+	Intent string `json:"intent"`
+	Card   string `json:"card,omitempty"`
+}
+
+// designView 整理一份加工设计供页面使用；没有设计或无法输出时返回 nil。
+func designView(d *design.Design) *chainFlowDesign {
+	if d == nil {
+		return nil
+	}
+	text, err := d.YAML()
+	if err != nil {
+		return nil
+	}
+	view := &chainFlowDesign{Outputs: []chainFlowOutput{}, Unmet: d.Unmet, YAML: text}
+	for _, o := range d.Outputs {
+		out := chainFlowOutput{From: o.From, Grain: append([]string{}, o.Grain...), Fields: append([]string{}, o.Fields...), Charts: []chainFlowChart{}, Focuses: []string{}}
+		for _, use := range o.UsedBy {
+			switch use.Type {
+			case design.UseChart:
+				chart := chainFlowChart{Intent: use.Intent}
+				if use.Card != "" {
+					chart.Card = cardTypeName(use.Card)
+				}
+				out.Charts = append(out.Charts, chart)
+			case design.UseConclusion:
+				out.Focuses = append(out.Focuses, use.Focus)
+			}
+		}
+		view.Outputs = append(view.Outputs, out)
+	}
+	return view
 }
 
 // chainFlow 还原链路版本 c 的流程，名称取自它所依据的单元版本。
@@ -87,6 +141,7 @@ func (s *Server) chainFlow(rq *request, o *object, c *operatorChain) chainFlow {
 	case p.Chain != nil:
 		flow.addCalls(p.Chain, dict)
 		flow.addRules(publishedEffectRules(cfg))
+		flow.Design = designView(p.Chain.Design)
 	case len(p.Measures) > 0:
 		for i, m := range p.Measures {
 			flow.addMeasure(fmt.Sprintf("m%d", i+1), m, dict)

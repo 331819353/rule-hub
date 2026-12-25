@@ -18,12 +18,13 @@ func previewedUnit(t *testing.T) (previewHistoryRecord, json.RawMessage) {
 	for _, args := range []string{
 		`{"dataset":"d1","name":"任务","steps":[{"op":"filter","ruleRef":"L1","conditions":[{"field":"OP","op":"eq","value":"{param:op}"}]}]}`,
 		`{"dataset":"p1","name":"写错的汇总","steps":[{"op":"limit","count":1}]}`,
-		`{"dataset":"p1","name":"各代次任务数","replaces":"p2","steps":[{"op":"aggregate","groupBy":["GEN"],"metrics":[{"op":"count","alias":"任务数"}]}]}`,
+		`{"dataset":"p1","name":"各代次任务数","steps":[{"op":"aggregate","groupBy":["GEN"],"metrics":[{"op":"count","alias":"任务数"}]}]}`,
 	} {
-		if res := h.call(t.Context(), "process_dataset", json.RawMessage(args)); res.IsError {
+		if res := h.processDataset(json.RawMessage(args)); res.IsError {
 			t.Fatal(res.StructuredContent)
 		}
 	}
+	h.processed[1].SupersededBy = "p3" // 旧预览中被替换的结果
 	report := topicConclusionReport{Title: "<strong>结论</strong>", Sections: []topicConclusionBlock{{Heading: "a"}}, ProcessedDatasets: h.processedSummaries(), ChainInputs: h.chainInputs(), Unverified: []string{"一项提示"}}
 	raw, err := json.Marshal(body{"unitConclusion": report})
 	if err != nil {

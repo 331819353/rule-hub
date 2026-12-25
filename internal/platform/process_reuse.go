@@ -60,61 +60,21 @@ func (h *ruleConfigMCPHandler) requestKey(input conclusionDatasetInput, args mcp
 		}
 		steps[i].Note = ""
 	}
-	return jsonFingerprint([]any{h.group, input.ID, steps})
+	return jsonFingerprint([]any{input.ID, args.Name, steps})
 }
 
-// previous 找到可直接交回的活动结果。replaces 指向另一份有效结果时，由已有的相同结果取代它：
-// 撤下多余的输出不需要把同样的步骤再算一遍，也不会因此多出一份重复结果。
-// 取代仍须通过归属检查；已有结果依赖对方、对方仍被其他有效结果使用，或取代后会丢失规则时，按普通路径执行并给出提醒。
-func (h *ruleConfigMCPHandler) previous(key, replaces string) *processedDataset {
+// previous 找到步骤与名称都相同的已有结果；没有时返回 nil。
+func (h *ruleConfigMCPHandler) previous(key string) *processedDataset {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, p := range h.processed {
-		if p.requestKey != key || h.owners[p.ID] != h.group || p.SupersededBy != "" {
-			continue
+		if p.requestKey == key {
+			h.reuse.callHits.Add(1)
+			return p
 		}
-		if replaces != "" && !strings.EqualFold(replaces, p.ID) && !strings.EqualFold(replaces, p.Replaces) {
-			old, problem := h.processQuota(replaces)
-			if problem != "" || old == nil || old.SupersededBy != "" || h.inUse(old.ID) || len(h.lostRules(old, p)) > 0 {
-				return nil
-			}
-			old.SupersededBy = p.ID
-			h.offered = ""
-		}
-		h.reuse.callHits.Add(1)
-		return p
 	}
 	return nil
 }
-
-// inUse 判断是否有未被替换的结果集以 id 为输入或关联来源。调用方须持有 h.mu。
-func (h *ruleConfigMCPHandler) inUse(id string) bool {
-	return slices.ContainsFunc(h.processed, func(p *processedDataset) bool {
-		return p.SupersededBy == "" && p.ID != id && slices.Contains(p.summary(0).upstream(), id)
-	})
-}
-
-// verifyStalled 记录连续出现相同未通过项的次数。两次核验之间没有改善，说明继续重做同样的加工不会通过，
-// 可能是规则之间口径不一致；此时提示智能体提交并由平台标注，把问题交给作者，而不是耗尽轮次后整段重跑。
-func (h *ruleConfigMCPHandler) verifyStalled(failures []verificationIssue) bool {
-	var keys []string
-	for _, f := range failures {
-		keys = append(keys, strings.Join([]string{f.Code, f.RuleRef, f.Assertion}, "|"))
-	}
-	slices.Sort(keys)
-	key := strings.Join(slices.Compact(keys), "\n")
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if key == "" || key != h.verifyFailures {
-		h.verifyFailures, h.verifyRepeats = key, 0
-		return false
-	}
-	h.verifyRepeats++
-	return h.verifyRepeats >= maxVerifyRepeats
-}
-
-// maxVerifyRepeats 是相同未通过项再次出现几次后停止要求重做。
-const maxVerifyRepeats = 2
 
 // aggregateSlot 保存第一次成功的聚合结果。按指标位置重命名，不改变旧行或血缘。
 type aggregateSlot struct {

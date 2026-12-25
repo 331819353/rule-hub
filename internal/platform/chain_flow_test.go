@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -63,5 +64,22 @@ func TestChainFlow(t *testing.T) {
 	if right.Source != "人数" || main.Source != "订单" || main.Steps[2].Detail["with"] != right.ID || main.Output != "单位 元，保留 2 位小数" ||
 		strings.Join(titles, "|") != "按字段分组 城市|求和 金额|比值|排序 从大到小" {
 		t.Fatalf("%+v", legacy)
+	}
+}
+
+// TestDesignView: 页面看到的用途与图形名称来自设计，YAML 含完整步骤；早于加工设计的链路没有这部分。
+func TestDesignView(t *testing.T) {
+	if designView(nil) != nil {
+		t.Fatal("no design, no view")
+	}
+	view := designView(&design.Design{Unit: "经营", Recipes: []design.Recipe{{Name: "月度", Steps: json.RawMessage(`[{"op":"sort"}]`)}},
+		Outputs: []design.Output{{From: "月度", Grain: []string{"月份"}, Fields: []string{"月份", "收入"}, UsedBy: []design.Use{
+			{Type: design.UseChart, Intent: "收入走势", Card: "line"}, {Type: design.UseChart, Intent: "各月对比"}, {Type: design.UseConclusion, Focus: "收入是否增长"}}}}})
+	if view == nil || !strings.Contains(view.YAML, "op: sort") {
+		t.Fatalf("view = %+v", view)
+	}
+	out := view.Outputs[0]
+	if len(out.Charts) != 2 || out.Charts[0].Card != "折线图" || out.Charts[1].Card != "" || len(out.Focuses) != 1 {
+		t.Fatalf("output = %+v", out)
 	}
 }

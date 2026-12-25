@@ -264,6 +264,16 @@ func limitPrefixes(items []processedDatasetSummary) map[string]string {
 // 按规则排好顺序的结果集供人阅读，即使又被另一条规则引用（如再拆解未达标的对象）也是最终输出；
 // 使用它的结果集只是重新排列或取字段时除外，那是同一份结果的整理。
 func intermediateIDs(items []processedDatasetSummary) map[string]bool {
+	// 有加工设计时以设计列出的输出为准，不从步骤推断。
+	if slices.ContainsFunc(items, func(p processedDatasetSummary) bool { return p.Role != "" }) {
+		out := map[string]bool{}
+		for _, p := range items {
+			if p.SupersededBy == "" && p.Role == roleIntermediate {
+				out[p.ID] = true
+			}
+		}
+		return out
+	}
 	// rules 落实了规则；outputs 还按规则产出了内容（汇总、计算、排序、取字段）。只按规则筛选的明细是后续统计的
 	// 取数范围，被使用后仍按中间结果处理。
 	known, rules, outputs, ranked := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}

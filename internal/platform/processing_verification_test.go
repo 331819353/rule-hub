@@ -45,7 +45,7 @@ func verificationJob(card engine.RuleCard) *unitAnalysisJob {
 func process(t *testing.T, h *ruleConfigMCPHandler, args mcpProcessDatasetArgs) body {
 	t.Helper()
 	raw, _ := json.Marshal(args)
-	res := h.call(context.Background(), "process_dataset", raw)
+	res := h.processDataset(raw)
 	if res.IsError {
 		t.Fatalf("process_dataset failed: %+v", res.StructuredContent)
 	}
@@ -54,7 +54,7 @@ func process(t *testing.T, h *ruleConfigMCPHandler, args mcpProcessDatasetArgs) 
 
 func verify(t *testing.T, h *ruleConfigMCPHandler, raw string) body {
 	t.Helper()
-	res := h.call(context.Background(), "verify_processing", json.RawMessage(raw))
+	res := verifyCall(h, json.RawMessage(raw))
 	if res.IsError {
 		t.Fatalf("verify_processing failed: %+v", res.StructuredContent)
 	}
@@ -165,14 +165,12 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 		t.Fatalf("want unknown ref and a2 failures, got %v", codes)
 	}
 
-	// Replacing both datasets with correct processing clears every failure.
-	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p1", Steps: []mcpProcessStep{{Op: "sort", OrderBy: []mcpDatasetOrder{{Field: "amount"}}}}})
-	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Replaces: "p2", Steps: correctSteps()})
+	// Correct processing on its own clears every failure.
+	h.processed = nil
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "sort", OrderBy: []mcpDatasetOrder{{Field: "amount"}}}}})
+	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: correctSteps()})
 	if report := verify(t, h, `{}`); report["status"] != verificationPassed {
 		t.Fatalf("want passed after replacement, got %v %v", report["status"], failureCodes(report))
-	}
-	if h.processed[1].SupersededBy != "p4" {
-		t.Fatalf("p2 should be superseded by p4, got %q", h.processed[1].SupersededBy)
 	}
 
 	// A limited result is still checked for completeness against the rows kept
@@ -192,7 +190,7 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 
 	// A waiver with a reason clears an unimplemented rule.
 	h3 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
-	if res := h3.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":""}]}`)); !res.IsError {
+	if res := verifyCall(h3, json.RawMessage(`{"waivers":[{"ruleRef":"L1","reason":""}]}`)); !res.IsError {
 		t.Fatal("waiver without reason must be rejected")
 	}
 	if report := verify(t, h3, `{"waivers":[{"ruleRef":"L1","reason":"仅约束结论表述"}]}`); report["status"] != verificationPassed {
@@ -209,7 +207,7 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 	// A dataset-scoped waiver on a dataset the rule does not apply to is ignored with a note
 	// instead of an error: the author intent (this rule does not apply there) already holds,
 	// and rejecting it made the agent retry the same waiver until the run stalled.
-	res := h4.call(context.Background(), "verify_processing", json.RawMessage(`{"waivers":[{"ruleRef":"L1","datasetId":"d9","reason":"x"}]}`))
+	res := verifyCall(h4, json.RawMessage(`{"waivers":[{"ruleRef":"L1","datasetId":"d9","reason":"x"}]}`))
 	if res.IsError {
 		t.Fatalf("waiver outside the rule's scope should be ignored, got %+v", res.Content)
 	}
@@ -218,26 +216,20 @@ func TestVerifyProcessingUnifiedChecksWaiversAndReplacement(t *testing.T) {
 	}
 }
 
-func TestSubmitGateRejectsThenMarksUnverified(t *testing.T) {
+func TestSubmitMarksUnverifiedProcessing(t *testing.T) {
 	submit := func(h *ruleConfigMCPHandler) mcpToolResult {
 		return h.call(context.Background(), "submit_unit_conclusion", json.RawMessage(`{
 			"title":"结案情况","sections":[{"heading":"概况","layout":"bullets","items":["已结案"]}],"references":[]}`))
 	}
 
-	// Failing processing is held back twice, then delivered as unverified.
+	// 加工已在设计阶段定稿，撰写会话无法修正：核对项没有通过时不退回，随结论标明。
 	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
 	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}})
-	for i := 0; i < processingGateMaxRejects; i++ {
-		res := submit(h)
-		if !res.IsError || !strings.Contains(res.StructuredContent.(body)["feedback"].(string), "加工核验未通过") {
-			t.Fatalf("submission %d should be held back: %+v", i+1, res.StructuredContent)
-		}
-	}
 	if res := submit(h); res.IsError {
-		t.Fatalf("third submission should be delivered: %+v", res.StructuredContent)
+		t.Fatalf("processing cannot be repaired while writing: %+v", res.StructuredContent)
 	}
-	if v := h.acceptedReport().Verification; v == nil || v.Status != verificationUnverified || v.GateRejections != 2 {
-		t.Fatalf("want unverified report after 2 rejections, got %+v", v)
+	if v := h.acceptedReport().Verification; v == nil || v.Status != verificationUnverified || v.GateRejections != 0 {
+		t.Fatalf("want an unverified report, got %+v", v)
 	}
 
 	// Correct processing is accepted at once and the agent's copy omits the report.
@@ -267,11 +259,11 @@ func TestDeclareAssertionsFallback(t *testing.T) {
 		t.Fatalf("want assertionSource none, got %+v", cards[0])
 	}
 
-	bad := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"x","conditions":[{"field":"nope","op":"eq","value":1}]}]}`))
+	bad := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"x","conditions":[{"field":"nope","op":"eq","value":1}]}]}`))
 	if !bad.IsError {
 		t.Fatal("assertion on an unknown field must be rejected")
 	}
-	ok := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含已结案","conditions":[{"field":"状态","op":"eq","value":"closed"}]}]}`))
+	ok := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含已结案","conditions":[{"field":"状态","op":"eq","value":"closed"}]}]}`))
 	if ok.IsError {
 		t.Fatalf("declare_assertions failed: %+v", ok.StructuredContent)
 	}
@@ -285,14 +277,14 @@ func TestDeclareAssertionsFallback(t *testing.T) {
 	}
 
 	// Once the rule is processed, assertions can no longer be declared.
-	late := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`))
+	late := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`))
 	if !late.IsError || !strings.Contains(late.StructuredContent.(body)["error"].(string), "之前声明") {
 		t.Fatalf("late declaration must be rejected: %+v", late.StructuredContent)
 	}
 
 	// Cards with polisher assertions do not accept agent ones.
 	h2 := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
-	if res := h2.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`)); !res.IsError {
+	if res := h2.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"covers","description":"全部纳入"}]}`)); !res.IsError {
 		t.Fatal("cards with polisher assertions must reject declarations")
 	}
 }
@@ -336,7 +328,7 @@ func TestAssertionConditionsResolveParameters(t *testing.T) {
 	job.params = []unitParameter{{Code: "state", Name: "状态", Value: "clo"}}
 	h := newRuleConfigMCPHandler(job)
 	ctx := context.Background()
-	if r := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含参数指定的状态","conditions":[{"field":"状态","op":"eq","value":"{param:state}{ctx:后缀}"}]}]}`)); r.IsError {
+	if r := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"rows_match","description":"只含参数指定的状态","conditions":[{"field":"状态","op":"eq","value":"{param:state}{ctx:后缀}"}]}]}`)); r.IsError {
 		t.Fatalf("declare_assertions failed: %+v", r.StructuredContent)
 	}
 	process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: []mcpProcessStep{{Op: "filter", RuleRef: "L1", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}})
@@ -349,24 +341,6 @@ func TestAssertionConditionsResolveParameters(t *testing.T) {
 	// The declared assertion itself keeps its reference for later runs.
 	if h.declared["L1"][0].Conditions[0].Value != "{param:state}{ctx:后缀}" {
 		t.Fatalf("declared assertion was mutated: %+v", h.declared["L1"])
-	}
-}
-
-// TestProcessCapCountsActiveSets: replaced result sets stop counting toward
-// the cap, so a correction with replaces always goes through.
-func TestProcessCapCountsActiveSets(t *testing.T) {
-	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
-	step := []mcpProcessStep{{Op: "filter", Conditions: []mcpDatasetFilter{{Field: "status", Op: "eq", Value: "closed"}}}}
-	for range mcpProcessMaxDatasets {
-		process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Steps: step})
-	}
-	raw, _ := json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: step})
-	if r := h.call(context.Background(), "process_dataset", raw); !r.IsError {
-		t.Fatal("cap not enforced for a new result set")
-	}
-	raw, _ = json.Marshal(mcpProcessDatasetArgs{Dataset: "d1", Steps: step, Replaces: "p3"})
-	if r := h.call(context.Background(), "process_dataset", raw); r.IsError {
-		t.Fatalf("correction blocked by the cap: %+v", r.StructuredContent)
 	}
 }
 
@@ -486,7 +460,7 @@ func TestDeclareAssertionsRejectsContradictoryTotalScope(t *testing.T) {
 		{"kind":"rows_exclude","description":"排除华北","conditions":[{"field":"region","op":"eq","value":"华北"}]},
 		{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount","conditions":[{"field":"status","op":"eq","value":"closed"}]}
 	]}`
-	res := h.call(context.Background(), "declare_assertions", json.RawMessage(contradictory))
+	res := h.designCall(context.Background(), "declare_assertions", json.RawMessage(contradictory))
 	if !res.IsError || !strings.Contains(res.StructuredContent.(body)["error"].(string), "自相矛盾") {
 		t.Fatalf("expected self-contradiction error, got %+v", res.StructuredContent)
 	}
@@ -495,7 +469,7 @@ func TestDeclareAssertionsRejectsContradictoryTotalScope(t *testing.T) {
 		{"kind":"rows_exclude","description":"排除华北","conditions":[{"field":"region","op":"eq","value":"华北"}]},
 		{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount","conditions":[{"field":"status","op":"eq","value":"closed"},{"field":"region","op":"ne","value":"华北"}]}
 	]}`
-	if ok := h.call(context.Background(), "declare_assertions", json.RawMessage(consistent)); ok.IsError {
+	if ok := h.designCall(context.Background(), "declare_assertions", json.RawMessage(consistent)); ok.IsError {
 		t.Fatalf("expected consistent assertions to succeed, got %+v", ok.StructuredContent)
 	}
 }
@@ -590,7 +564,7 @@ func TestDeclareAssertionsScopesToTheDatasetHoldingItsFields(t *testing.T) {
 	job.ids["targets"] = "d2"
 	h := newRuleConfigMCPHandler(job)
 	ctx := context.Background()
-	res := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount"}]}`))
+	res := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"金额合计","resultField":"金额合计","sourceField":"amount"}]}`))
 	if res.IsError {
 		t.Fatalf("assertion over d1's field must be scoped to d1, got %+v", res.StructuredContent)
 	}
@@ -601,7 +575,7 @@ func TestDeclareAssertionsScopesToTheDatasetHoldingItsFields(t *testing.T) {
 		t.Fatalf("assertion scoped to %q, want d1", got)
 	}
 	h = newRuleConfigMCPHandler(job)
-	if res := h.call(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"x","resultField":"x","sourceField":"nope"}]}`)); !res.IsError {
+	if res := h.designCall(ctx, "declare_assertions", json.RawMessage(`{"ruleRef":"L1","assertions":[{"kind":"total","description":"x","resultField":"x","sourceField":"nope"}]}`)); !res.IsError {
 		t.Fatal("an assertion no dataset can check must be refused")
 	}
 }

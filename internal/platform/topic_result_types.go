@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"rulehub/internal/design"
 	"rulehub/internal/engine"
 )
 
@@ -145,6 +146,9 @@ type resultChartSpec struct {
 	MergedDatasets []string `json:"mergedDatasets,omitempty"`
 	// HTML 是可直接嵌入的完整卡片，见 chart_card.go。
 	HTML string `json:"html,omitempty"`
+	// use 是加工设计中这张图的用途；spare 表示单元设计了图形而没有安排这一张，只在主题点名时使用。
+	use   *design.Use
+	spare bool
 }
 
 // typedResult 生成平台内预览的数据或图形卡片，数据只带预览上限内的行。
@@ -229,6 +233,13 @@ var (
 // resultCharts 为各单元的最终结果生成图形卡片。中间结果会与最终结果重复，不绘制。每个有数据的结果至少有一张图；
 // 卡片类型按数据选择，单元与主题（design）的设计思路可以指定；plan 为空时直接从文字中识别。notes 说明没有数据的结果、没有中文名称的字段与未能满足的要求。
 func resultCharts(units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) ([]resultChartSpec, []string) {
+	charts, notes := candidateCharts(units, names, design, plan)
+	return slices.DeleteFunc(charts, func(c resultChartSpec) bool { return c.spare }), notes
+}
+
+// candidateCharts 列出全部可用的卡片，含单元设计没有安排的（spare），供主题规划时选用。
+// 有加工设计的单元按设计的图形用途绘制；设计完全没有安排图形时，与没有设计的旧链路一样按数据自动绘制。
+func candidateCharts(units []topicUnitConclusion, names chartNames, design string, plan *outputPlan) ([]resultChartSpec, []string) {
 	charts := []resultChartSpec{}
 	var notes, missing []string
 	named, unnamedOf := make([][]conclusionDatasetInput, len(units)), make([][]string, len(units))
@@ -240,9 +251,18 @@ func resultCharts(units []topicUnitConclusion, names chartNames, design string, 
 	shareTotalUnits(named)
 	for i, unit := range units {
 		unnamed := unnamedOf[i]
+		planned := slices.ContainsFunc(named[i], func(in conclusionDatasetInput) bool { return in.output != nil && len(in.output.Charts()) > 0 })
 		for _, in := range named[i] {
-			made := datasetCharts(in)
-			if len(made) == 0 {
+			var made []resultChartSpec
+			if in.output != nil && len(in.output.Charts()) > 0 {
+				made = designedCharts(in, in.output.Charts())
+			} else {
+				made = datasetCharts(in.outputColumns())
+				for n := range made {
+					made[n].spare = planned
+				}
+			}
+			if len(made) == 0 && (!planned || in.output != nil && len(in.output.Charts()) > 0) {
 				notes = append(notes, "「"+strings.TrimPrefix(unit.Unit+" · "+in.Name, " · ")+"」本次没有数据，未生成图形卡片")
 			}
 			var unitCharts []resultChartSpec
@@ -264,7 +284,9 @@ func resultCharts(units []topicUnitConclusion, names chartNames, design string, 
 				}
 				unitCharts = append(unitCharts, c)
 			}
-			titleCharts(in, unitCharts)
+			if !slices.ContainsFunc(unitCharts, func(c resultChartSpec) bool { return c.use != nil }) {
+				titleCharts(in, unitCharts)
+			}
 			charts = append(charts, unitCharts...)
 		}
 	}
@@ -272,7 +294,10 @@ func resultCharts(units []topicUnitConclusion, names chartNames, design string, 
 	distinctTitles(charts)
 	designs := map[string]string{}
 	for _, unit := range units {
-		designs[unit.SectionCode] = unit.design
+		// 有加工设计的单元，图形要求已在设计时逐项落实，不再从文字中识别。
+		if unit.material == nil || !slices.ContainsFunc(unit.material.inputs, func(in conclusionDatasetInput) bool { return in.output != nil }) {
+			designs[unit.SectionCode] = unit.design
+		}
 	}
 	notes = append(notes, chooseCardTypes(charts, designs, design, plan)...)
 	if blank := missingUnits(charts); len(blank) > 0 {
@@ -308,6 +333,7 @@ func (s *Server) withUnitCharts(rq *request, config json.RawMessage, result body
 		return result
 	}
 	inputs := summaryInputs(report.ProcessedDatasets)
+	markOutputs(inputs, report.Design)
 	if len(inputs) == 0 {
 		inputs = reportTables(report)
 	}
@@ -321,6 +347,12 @@ func (s *Server) withUnitCharts(rq *request, config json.RawMessage, result body
 	}
 	out := maps.Clone(result)
 	charts, notes := resultCharts(units, s.chartNames(rq, tables, units), "", nil)
+	if report.Design != nil {
+		out["processingDesign"] = designView(report.Design)
+		for _, gap := range report.Design.Unmet {
+			notes = append(notes, "设计思路要求「"+truncateRunes(gap.Basis, 40)+"」："+gap.Reason)
+		}
+	}
 	out["charts"] = withCards(charts)
 	if len(notes) > 0 {
 		out["chartNotes"] = notes

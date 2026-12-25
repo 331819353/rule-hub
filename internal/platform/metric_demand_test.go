@@ -57,7 +57,7 @@ func TestMetricDemandsJoinPreviewChain(t *testing.T) {
 	}
 	run := func(steps string) []verificationIssue {
 		t.Helper()
-		if res := h.call(t.Context(), "process_dataset", json.RawMessage(`{"dataset":"d1","steps":[`+steps+`]}`)); res.IsError {
+		if res := h.processDataset(json.RawMessage(`{"dataset":"d1","steps":[` + steps + `]}`)); res.IsError {
 			t.Fatal(res.StructuredContent)
 		}
 		return h.runVerification().Failures
