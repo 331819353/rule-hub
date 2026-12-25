@@ -379,7 +379,7 @@ func processCustom(rows []processedRow, columns []engine.Column, step mcpProcess
 		out, cols, detail, err := processComposite(rows, columns, step.call, nil)
 		var at compositeError
 		if errors.As(err, &at) {
-			err = fmt.Errorf("组合算子「%s」%w", d.Name, err)
+			err = namedCompositeError(d.Name, err)
 		}
 		return out, cols, detail, err
 	}

@@ -403,6 +403,11 @@ func (e compositeError) Error() string {
 	return fmt.Sprintf("第 %d 步「%s」：%s", e.index, e.name, text)
 }
 
+// namedCompositeError 在内部步骤的报错前写明是哪个组合算子。
+func namedCompositeError(name string, err error) error {
+	return fmt.Errorf("组合算子「%s」%w", name, err)
+}
+
 // processComposite 依次执行组合算子的各步骤。入参已由 bind 核对；observe 非空时在每一步后调用。
 func processComposite(rows []processedRow, columns []engine.Column, call *scriptCall, observe func(compositeTrace) error) ([]processedRow, []engine.Column, body, error) {
 	d := call.definition

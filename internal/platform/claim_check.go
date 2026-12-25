@@ -149,7 +149,7 @@ func (h *ruleConfigMCPHandler) claimRows(c conclusionClaim, extra ...mcpProcessS
 	if err := substituteParamSteps(steps, h.job.params); err != nil {
 		return in, err
 	}
-	out, err := executeMCPProcessWith("", in, mcpProcessDatasetArgs{Dataset: c.Dataset, Steps: steps}, h.resolveDataset)
+	out, err := executeMCPProcessWith("", in, mcpProcessDatasetArgs{Dataset: c.Dataset, Steps: steps, ctx: h.job.ctx}, h.resolveDataset)
 	if err != nil {
 		return in, err
 	}

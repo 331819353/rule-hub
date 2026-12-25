@@ -197,7 +197,7 @@ func replayPreviewChain(job *unitAnalysisJob, chain *previewChain) ([]*processed
 		if err := job.scripts.bind(args.Steps); err != nil {
 			return nil, replayFailure(i, args, input.Name, err)
 		}
-		args.Replaces = ""
+		args.Replaces, args.ctx = "", job.ctx
 		result, err := executeProcessPlan(call.ID, input, args, h.resolveDataset, &h.reuse)
 		if err != nil {
 			return nil, replayFailure(i, args, input.Name, err)
@@ -272,7 +272,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 		return unit, nil, blockedPlan("无法读取已发布的算子链路，请重新发布该分析单元")
 	}
 	unit.run.Steps = len(chain.Calls)
-	job := &unitAnalysisJob{title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params), scripts: s.sealedScripts(rq.r.Context(), chain.Operators)}
+	job := &unitAnalysisJob{ctx: rq.r.Context(), title: in.unit.Title, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params), scripts: s.sealedScripts(rq.r.Context(), chain.Operators)}
 	byScope := map[string]string{}
 	for id, scope := range chain.Inputs {
 		byScope[scope] = id

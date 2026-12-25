@@ -186,7 +186,7 @@ func (s *Server) startChainRecompute(ctx context.Context, job *unitAnalysisJob) 
 	h := &chainRecomputeHandler{inner: newRuleConfigMCPHandler(next)}
 	h.inner.independent = true
 	runCtx, cancel := context.WithCancel(ctx)
-	h.stop = cancel
+	h.stop, next.ctx = cancel, runCtx
 	done := make(chan error, 1)
 	runner := &conclusionReviewer{s: s, meta: job.meta, title: job.title}
 	go func() {

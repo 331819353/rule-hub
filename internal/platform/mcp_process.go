@@ -2,6 +2,7 @@ package platform
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 
 	"fmt"
@@ -108,6 +109,8 @@ type mcpProcessDatasetArgs struct {
 	Replaces string           `json:"replaces,omitempty"`
 	Steps    []mcpProcessStep `json:"steps"`
 	Limit    *int             `json:"limit,omitempty"`
+	// ctx 由服务端设置，任务取消时停止等待引擎；为空时不受取消影响。
+	ctx context.Context
 }
 
 // processedStepLog records what one step did, for the agent's own checks and
@@ -356,7 +359,8 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		source = input.lineageSource
 		sourceName = input.lineageSourceName
 	}
-	rows := make([]processedRow, len(input.Rows))
+	state := &processState{input: input.ID, source: source, names: map[string]string{}, keys: input.keys}
+	state.rows = make([]processedRow, len(input.Rows))
 	inputSource := make([]int, 0, len(input.Rows))
 	for i, r := range input.Rows {
 		var src []int
@@ -365,72 +369,23 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		} else {
 			src = []int{i + 1}
 		}
-		rows[i] = processedRow{data: r, src: src}
+		state.rows[i] = processedRow{data: r, src: src}
 		if i < len(input.joinedLineage) {
-			rows[i].joined = input.joinedLineage[i]
+			state.rows[i].joined = input.joinedLineage[i]
 		}
 		inputSource = append(inputSource, src...)
 	}
-	joinedNames := map[string]string{}
 	for ds, name := range input.joinedNames {
-		joinedNames[ds] = name
+		state.names[ds] = name
 	}
 	inputSource = uniqueSortedInts(inputSource)
-	columns := slices.Clone(input.Columns)
-
-	logs := make([]processedStepLog, 0, len(args.Steps))
-	cut := limitTracker{}
-	ties := tieTracker{}
-	keys := input.keys
-	grouped := slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
-	var beforeGroupFilter []int
-	for i, step := range args.Steps {
-		op := strings.ToLower(strings.TrimSpace(step.Op))
-		log := processedStepLog{
-			Index:     i + 1,
-			Op:        op,
-			RuleRef:   strings.TrimSpace(step.RuleRef),
-			Note:      clipBytes(strings.TrimSpace(step.Note), 400),
-			InputRows: len(rows),
-		}
-		var (
-			detail body
-			err    error
-		)
-		// A failed step returns no columns; keep the step's input columns
-		// so an error can list the fields that were available.
-		stepColumns := columns
-		step.Op = op
-		entering := rows
-		if op == "aggregate" && reuse != nil {
-			slot := reuse.aggregate(input.ID, args.Steps[:i], step, len(rows))
-			rows, columns, detail, err = aggregateWithSlot(rows, columns, step, reuse, slot)
-		} else {
-			rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, source, joinedNames)
-		}
-		if err == nil {
-			err = keys.apply(op, detail, resolve, stepColumns)
-		}
-		if err == nil {
-			cut.observe(op, entering, detail)
-			ties.observe(op, entering, detail, step.Count)
-			grouped = grouped || op == "aggregate"
-			if op == "filter" && grouped && beforeGroupFilter == nil && len(rows) < len(entering) {
-				beforeGroupFilter = lineageUnion(entering)
-			}
-		}
-		if err != nil {
-			// A wrong field name is the commonest mistake once a result set
-			// has been narrowed by select/aggregate; name what the step sees.
-			if strings.Contains(err.Error(), "unknown field") {
-				return nil, &processStepError{index: i + 1, op: op, err: err, hint: fmt.Sprintf("; fields available at this step (input %s): %s", input.ID, columnFieldList(stepColumns, 40))}
-			}
-			return nil, &processStepError{index: i + 1, op: op, err: err}
-		}
-		log.OutputRows = len(rows)
-		log.Detail = detail
-		logs = append(logs, log)
+	state.columns = slices.Clone(input.Columns)
+	state.logs = make([]processedStepLog, 0, len(args.Steps))
+	state.grouped = slices.ContainsFunc(input.lineage, func(src []int) bool { return len(src) > 1 })
+	if err := state.run(args, resolve, reuse); err != nil {
+		return nil, err
 	}
+	rows, columns, logs, keys := state.rows, state.columns, state.logs, state.keys
 
 	name := strings.TrimSpace(args.Name)
 	if name == "" {
@@ -451,9 +406,9 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		Rows:              make([]body, len(rows)),
 		Lineage:           make([][]int, len(rows)),
 		InputSource:       inputSource,
-		BeforeLimit:       cut.rows(),
-		BeforeGroupFilter: beforeGroupFilter,
-		LimitTie:          ties.found,
+		BeforeLimit:       state.cut.rows(),
+		BeforeGroupFilter: state.beforeGroupFilter,
+		LimitTie:          state.ties.found,
 		keys:              keys,
 		Replaces:          strings.TrimSpace(args.Replaces),
 	}
@@ -471,9 +426,77 @@ func executeProcessPlan(id string, input conclusionDatasetInput, args mcpProcess
 		for i, r := range rows {
 			out.JoinedLineage[i] = r.joined
 		}
-		out.JoinedNames = joinedNames
+		out.JoinedNames = state.names
 	}
 	return out, nil
+}
+
+// processState 是一次加工执行到某一步时的状态。现有引擎逐步更新它，DataFusion 每次更新一段。
+type processState struct {
+	input, source string
+	rows          []processedRow
+	columns       []engine.Column
+	logs          []processedStepLog
+	cut           limitTracker
+	ties          tieTracker
+	keys          keyTracker
+	grouped       bool
+	// beforeGroupFilter 见 processedDataset.BeforeGroupFilter。
+	beforeGroupFilter []int
+	// names 是关联来源的名称。
+	names map[string]string
+}
+
+// startLog 建立一个步骤的执行记录。
+func (st *processState) startLog(i int, step mcpProcessStep, op string) processedStepLog {
+	return processedStepLog{Index: i + 1, Op: op, RuleRef: strings.TrimSpace(step.RuleRef), Note: clipBytes(strings.TrimSpace(step.Note), 400), InputRows: len(st.rows)}
+}
+
+// step 用现有引擎执行第 i 个步骤。steps 为全部步骤。
+func (st *processState) step(steps []mcpProcessStep, i int, resolve mcpProcessResolver, reuse *processReuse) error {
+	step := steps[i]
+	op := strings.ToLower(strings.TrimSpace(step.Op))
+	log := st.startLog(i, step, op)
+	var (
+		detail body
+		err    error
+	)
+	// A failed step returns no columns; keep the step's input columns
+	// so an error can list the fields that were available.
+	stepColumns := st.columns
+	step.Op = op
+	entering := st.rows
+	rows, columns := st.rows, st.columns
+	if op == "aggregate" && reuse != nil {
+		slot := reuse.aggregate(st.input, steps[:i], step, len(rows))
+		rows, columns, detail, err = aggregateWithSlot(rows, columns, step, reuse, slot)
+	} else {
+		rows, columns, detail, err = runProcessStep(rows, columns, step, resolve, st.source, st.names)
+	}
+	if err == nil {
+		err = st.keys.apply(op, detail, resolve, stepColumns)
+	}
+	if err == nil {
+		st.cut.observe(op, entering, detail)
+		st.ties.observe(op, entering, detail, step.Count)
+		st.grouped = st.grouped || op == "aggregate"
+		if op == "filter" && st.grouped && st.beforeGroupFilter == nil && len(rows) < len(entering) {
+			st.beforeGroupFilter = lineageUnion(entering)
+		}
+	}
+	if err != nil {
+		// A wrong field name is the commonest mistake once a result set
+		// has been narrowed by select/aggregate; name what the step sees.
+		if strings.Contains(err.Error(), "unknown field") {
+			return &processStepError{index: i + 1, op: op, err: err, hint: fmt.Sprintf("; fields available at this step (input %s): %s", st.input, columnFieldList(stepColumns, 40))}
+		}
+		return &processStepError{index: i + 1, op: op, err: err}
+	}
+	st.rows, st.columns = rows, columns
+	log.OutputRows = len(rows)
+	log.Detail = detail
+	st.logs = append(st.logs, log)
+	return nil
 }
 
 // limitTie 是一次「取前 N」在截取处遇到的并列。
@@ -1337,17 +1360,6 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		k := keyOf(r, rightKeys)
 		index[k] = append(index[k], i)
 	}
-	conflict := func(hits []int) error {
-		first := right.Rows[hits[0]]
-		for _, j := range hits[1:] {
-			if diff := joinConflict(first, right.Rows[j], fields); len(diff) > 0 {
-				return fmt.Errorf("%s「%s」中 %s 对应第 %d 行与第 %d 行，且「%s」取值不同，无法确定取哪一行。%s。请把区分字段加入关联键，或先筛选、汇总",
-					right.ID, right.Name, describeKey(first, rightKeys), hits[0]+1, j+1, columnLabels(right.Columns, diff[:min(len(diff), 6)]),
-					distinguishingHint(right, rightKeys, first, right.Rows[j]))
-			}
-		}
-		return nil
-	}
 	checked := map[string]bool{}
 
 	out := make([]processedRow, 0, len(rows))
@@ -1357,7 +1369,7 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		hits := index[k]
 		hit := len(hits) > 0
 		if len(hits) > 1 && !checked[k] {
-			if err := conflict(hits); err != nil {
+			if err := duplicateKeyError(right, rightKeys, fields, hits); err != nil {
 				return nil, nil, nil, err
 			}
 			checked[k] = true
@@ -1366,7 +1378,7 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 			continue
 		}
 		data := cloneBody(r.data)
-		row := processedRow{data: data, src: r.src, joined: mergeJoined(nil, r.joined)}
+		row := joinedRow(processedRow{data: data, src: r.src, joined: r.joined}, right, hits, rightSource, mainSource)
 		if !hit {
 			for _, f := range fields {
 				data[outField[f]] = nil
@@ -1377,25 +1389,6 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		matched++
 		for _, f := range fields {
 			data[outField[f]] = right.Rows[hits[0]][f]
-		}
-		var rsrc []int
-		for _, j := range hits {
-			if right.lineage != nil {
-				rsrc = append(rsrc, right.lineage[j]...)
-			} else {
-				rsrc = append(rsrc, j+1)
-			}
-		}
-		rsrc = uniqueSortedInts(rsrc)
-		if rightSource == mainSource {
-			row.src = uniqueSortedInts(append(slices.Clone(r.src), rsrc...))
-		} else {
-			row.joined = mergeJoined(row.joined, map[string][]int{rightSource: rsrc})
-		}
-		for _, j := range hits {
-			if j < len(right.joinedLineage) {
-				row.joined = mergeJoined(row.joined, right.joinedLineage[j])
-			}
 		}
 		out = append(out, row)
 	}
@@ -1416,6 +1409,47 @@ func processJoin(rows []processedRow, columns []engine.Column, step mcpProcessSt
 		"matchedRows":   matched,
 		"unmatchedRows": len(rows) - matched,
 	}, nil
+}
+
+// duplicateKeyError 检查关联数据中同键的各行，带入的字段取值不同时返回原因。
+func duplicateKeyError(right conclusionDatasetInput, keys, fields []string, hits []int) error {
+	first := right.Rows[hits[0]]
+	for _, j := range hits[1:] {
+		if diff := joinConflict(first, right.Rows[j], fields); len(diff) > 0 {
+			return fmt.Errorf("%s「%s」中 %s 对应第 %d 行与第 %d 行，且「%s」取值不同，无法确定取哪一行。%s。请把区分字段加入关联键，或先筛选、汇总",
+				right.ID, right.Name, describeKey(first, keys), hits[0]+1, j+1, columnLabels(right.Columns, diff[:min(len(diff), 6)]),
+				distinguishingHint(right, keys, first, right.Rows[j]))
+		}
+	}
+	return nil
+}
+
+// joinedRow 把关联所取各行的来源并入 row。同一来源的行并入主血缘，其他来源按数据集分开记录。
+func joinedRow(row processedRow, right conclusionDatasetInput, hits []int, rightSource, mainSource string) processedRow {
+	row.joined = mergeJoined(nil, row.joined)
+	if len(hits) == 0 {
+		return row
+	}
+	var rsrc []int
+	for _, j := range hits {
+		if right.lineage != nil {
+			rsrc = append(rsrc, right.lineage[j]...)
+		} else {
+			rsrc = append(rsrc, j+1)
+		}
+	}
+	rsrc = uniqueSortedInts(rsrc)
+	if rightSource == mainSource {
+		row.src = uniqueSortedInts(append(slices.Clone(row.src), rsrc...))
+	} else {
+		row.joined = mergeJoined(row.joined, map[string][]int{rightSource: rsrc})
+	}
+	for _, j := range hits {
+		if j < len(right.joinedLineage) {
+			row.joined = mergeJoined(row.joined, right.joinedLineage[j])
+		}
+	}
+	return row
 }
 
 // describeKey renders a key for error messages, e.g. 产业=BU0102.

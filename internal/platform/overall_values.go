@@ -57,7 +57,7 @@ func overallValues(input conclusionDatasetInput, args mcpProcessDatasetArgs, p *
 			slices.ContainsFunc(steps[:last], func(s mcpProcessStep) bool { return op(s) != "filter" && op(s) != "derive" && op(s) != "select" }) {
 			return nil
 		}
-		total, err := executeMCPProcess("", input, mcpProcessDatasetArgs{Dataset: args.Dataset, Steps: steps})
+		total, err := executeMCPProcess("", input, mcpProcessDatasetArgs{Dataset: args.Dataset, Steps: steps, ctx: args.ctx})
 		if err != nil || len(total.Rows) != 1 {
 			return nil
 		}

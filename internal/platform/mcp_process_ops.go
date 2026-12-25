@@ -27,9 +27,10 @@ import (
 
 // Limits of the analytical operators.
 const (
-	mcpWindowMaxFuncs   = 10 // functions in one window step
-	mcpPivotMaxColumns  = 60 // distinct pivot values (output columns)
-	mcpCompareMaxFields = 10 // value fields of one compare_period step
+	mcpWindowMaxFuncs   = 10    // functions in one window step
+	mcpPivotMaxColumns  = 60    // distinct pivot values (output columns)
+	mcpCompareMaxFields = 10    // value fields of one compare_period step
+	emptyPivot          = "（空）" // 行转列字段为空时的列名
 )
 
 // mcpWindowFunc is one function of a window step:
@@ -439,8 +440,7 @@ func processComparePeriod(rows []processedRow, columns []engine.Column, step mcp
 	for i, r := range rows {
 		k := rowKey(r.data, keys) + "\x01" + strings.TrimSpace(cellText(r.data[period]))
 		if _, dup := index[k]; dup {
-			return nil, nil, nil, fmt.Errorf("第 %d 行与第 %d 行的分组字段与期间相同（%s），无法确定以哪一行为准。请先 aggregate，或把区分字段加入 partitionBy", index[k]+1, i+1,
-				describeKey(r.data, append(slices.Clone(keys), period)))
+			return nil, nil, nil, duplicatePeriodError(index[k]+1, i+1, r.data, append(slices.Clone(keys), period))
 		}
 		index[k] = i
 	}
@@ -477,7 +477,7 @@ func processComparePeriod(rows []processedRow, columns []engine.Column, step mcp
 		out[i] = processedRow{data: data, src: r.src, joined: r.joined}
 	}
 	if unparsed == len(rows) && len(rows) > 0 {
-		return nil, nil, nil, fmt.Errorf("period field %q: no value is a recognized period (YYYY, YYYY-MM, YYYYMM, YYYY年MM月, YYYY-Www, YYYYQn, YYYY-MM-DD)", period)
+		return nil, nil, nil, unknownPeriodError(period)
 	}
 	newCols := slices.Clone(columns)
 	for _, v := range values {
@@ -682,7 +682,7 @@ func processPivot(rows []processedRow, columns []engine.Column, step mcpProcessS
 		}
 		pv := strings.TrimSpace(cellText(r.data[pivotField]))
 		if pv == "" {
-			pv = "（空）"
+			pv = emptyPivot
 		}
 		if !seenValue[pv] {
 			seenValue[pv] = true

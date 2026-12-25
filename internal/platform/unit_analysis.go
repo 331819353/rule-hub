@@ -130,6 +130,8 @@ type unitAnalysisJob struct {
 	orchestrating bool
 	// scripts 是可在加工步骤中调用的脚本算子，没有可用算子时为 nil。
 	scripts *scriptSet
+	// ctx 是本次任务的上下文，加工步骤据此停止等待引擎。
+	ctx context.Context
 	// semantic 提供算子的语义相似度，没有配置向量模型时为 nil。
 	semantic func([]engine.CustomOperator, string) map[string]float64
 	// develop 开发编排中缺少的算子，只在编排预览中提供。
@@ -212,6 +214,7 @@ func (job *unitAnalysisJob) isComplete() bool {
 // "rule-configuration" skill and a freshly minted scoped MCP execution token
 // bound to /internal/v1/mcp/rule-config.
 func (s *Server) runUnitAnalysis(ctx context.Context, job *unitAnalysisJob) (*topicConclusionReport, error) {
+	job.ctx = ctx
 	report, err := s.runUnitAnalysisStages(ctx, job)
 	if err == nil && report != nil {
 		// A conclusion that did not pass every check is still delivered, but
