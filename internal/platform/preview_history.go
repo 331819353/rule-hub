@@ -237,7 +237,7 @@ func (s *Server) getRulePreviewHistory(rq *request, kind, code string) (any, int
 		if json.Unmarshal(raw, &report) == nil && report != nil {
 			reason := previewCalculationIssue(obj.Config, report)
 			if cfg, e := engine.DecodeConfig(obj.Config); e == nil && reason == "" {
-				reason = savedUnitIssue(report, s.optimizationDatasetFields(rq, cfg))
+				reason = savedUnitIssue(report, s.checkedUnitFields(rq, cfg, rulePreviewAnalysis(cfg, obj.Config)))
 			}
 			if reason != "" {
 				rec.Result = body{"unitConclusion": nil, "conclusionError": reason, "conclusionCode": "CALCULATION_INCOMPLETE", "datasets": rec.Result["datasets"]}

@@ -659,7 +659,12 @@ func (h *ruleConfigMCPHandler) checkNumbersAndOwners(report *topicConclusionRepo
 func (h *ruleConfigMCPHandler) checkNumbersWithEvidence(report *topicConclusionReport, mode string, values []ledgerEntry) *numberCheckReport {
 	ledger := h.numberLedger()
 	ledger.entries = append(ledger.entries, values...)
-	ledger.prove = figureProver(h.deliverableInputs())
+	inputs := h.deliverableInputs()
+	ledger.prove = figureProver(inputs)
+	ledger.markComputed(inputs)
+	// 先改正可以唯一确定的单位与格式，核对记录与交付文字保持一致。
+	ledger.style = amountStyleOf(h.job.amountTexts())
+	tidyAmounts(report, ledger, ledger.style)
 	check := checkConclusionNumbers(report, ledger, mode)
 	index := h.attributionIndex()
 	for _, f := range append(checkAttribution(report, ledger, index), h.checkTrendClaims(report, index)...) {

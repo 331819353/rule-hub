@@ -145,6 +145,8 @@ type unitAnalysisJob struct {
 	folded []foldedDataset
 	// scopeNotes 记录本次按规则文字口径重绑数据集的过程，供日志与单元上下文说明（见 rule_measure_scope.go）。
 	scopeNotes []string
+	// amountRules 是各单元对金额写法的要求，仅主题综合使用。
+	amountRules []string
 }
 
 // statedText 返回设计思路与规则的原文，以及本次参数。业务人员已写明的因素和说法可以在结论中沿用，不要求数据再次证明。
@@ -605,6 +607,8 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 	if err := rulePreviewStep(ctx, "executing", "read", fmt.Sprintf("正在读取 %d 个数据集的全量授权数据。", len(datasets))); err != nil {
 		return nil, 0, err
 	}
+	// 规则写明的实际单位优先于登记单位，与上线后的重放一致。
+	statements := unitStatements(design, input.Drafts.Logic, input.Drafts.Style, opt)
 	job := &unitAnalysisJob{
 		title:        cfg.Name,
 		design:       design,
@@ -676,7 +680,7 @@ func (s *Server) analyzeUnitPreview(rq *request, kind string, scene *object, cfg
 			dsPartial := datasetPartial{DatasetID: ds.DatasetID, Name: name, partialRead: *partial}
 			job.missing = append(job.missing, dsPartial.note())
 		}
-		job.add(scene.Code, cfg.Name, scope, name, sample.withUnits(rq.tenant))
+		job.add(scene.Code, cfg.Name, scope, name, sample.withStatedUnits(rq.tenant, ds.DatasetID, statements))
 		if err := job.lockKey(ds.UniqueKey, sample.table); err != nil {
 			return nil, 0, invalid(err.Error(), fmt.Sprintf("/config/datasets/%d/uniqueKey", i))
 		}

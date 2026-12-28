@@ -341,6 +341,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 		}
 		unitDesign := rulePreviewAnalysis(scene, rule.Config)
 		opt := publishedEffectRules(scene)
+		statements := configUnitStatements(scene, unitDesign)
 		job := &unitAnalysisJob{
 			title:        entry.Title,
 			design:       unitDesign,
@@ -391,7 +392,7 @@ func (s *Server) queryRuleResults(rq *request, caller *caller, service *object, 
 			}
 			proofs = append(proofs, proof)
 			sourceRows += len(sample.Rows)
-			job.add(entry.Code, entry.Title, rulePreviewScope(scene, ds.dataset.DatasetID), ds.name, sample.withUnits(rq.tenant))
+			job.add(entry.Code, entry.Title, rulePreviewScope(scene, ds.dataset.DatasetID), ds.name, sample.withStatedUnits(rq.tenant, ds.dataset.DatasetID, statements))
 		}
 
 		for _, failure := range failures {

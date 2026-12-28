@@ -59,9 +59,9 @@ func compiledWritingJob(title, design string, opt engine.RuleOptimization, metri
 		add(in)
 	}
 	for _, d := range tables {
-		in := conclusionDatasetInput{Name: d.Label, Dataset: d.Dataset, Partial: d.Table.Truncated(), total: d.Table.Total}
+		in := conclusionDatasetInput{Name: d.Label, Dataset: d.Dataset, Partial: d.Table.Truncated(), total: d.Table.Total, scope: d.scope, selection: d.selection}
 		for _, c := range d.Table.Columns {
-			in.Columns = append(in.Columns, engine.Column{Field: c.ID, Label: cmp.Or(c.Name, c.ID), Type: c.Type})
+			in.Columns = append(in.Columns, engine.Column{Field: c.ID, Label: cmp.Or(c.Name, c.ID), Type: c.Type, Unit: d.units[c.ID]})
 		}
 		for _, cells := range d.Table.Rows {
 			row := body{}
@@ -93,12 +93,15 @@ const compiledNotice = "本单元的数据已按发布时核对过的算子链�
 // compiledLedgerText 把算子链结果中以文本给出的数字（如「1.60 亿」「95.2%」）登记进数字台账。
 func compiledLedgerText(l *numberLedger, inputs []conclusionDatasetInput) {
 	for _, in := range inputs {
+		marks := columnMarks(in.Rows, in.Columns)
 		for i, row := range in.Rows {
 			for field, v := range row {
 				if text, ok := v.(string); ok {
 					l.addText(text, ledgerContext, fmt.Sprintf("%s「%s」第 %d 行「%s」", in.ID, in.Name, i+1, field))
 				} else {
+					before := len(l.entries)
 					l.addValue(v, ledgerContext, fmt.Sprintf("%s「%s」第 %d 行「%s」", in.ID, in.Name, i+1, field))
+					l.mark(before, marks[field])
 				}
 			}
 		}

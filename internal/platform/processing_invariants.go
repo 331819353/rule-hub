@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"math/big"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,6 +23,8 @@ import (
 //	                        units (元, 万元, 亿元) or an amount and a percentage
 //	RATE_AVERAGED (warning) a rate was averaged without weights
 //	LIMIT_WITHOUT_SORT (warning) top-N taken without sorting first
+//	GROWTH_IMPLAUSIBLE (warning) a growth rate beyond ±1000%, usually a base
+//	                        period in another unit or the wrong column
 //
 // Joins need no check here: processJoin already refuses keys that match
 // several rows, so a join cannot multiply rows.
@@ -35,6 +38,7 @@ const (
 	invariantRateAvg    = "RATE_AVERAGED"
 	invariantLimitSort  = "LIMIT_WITHOUT_SORT"
 	invariantShareFull  = "SHARE_ALWAYS_FULL"
+	invariantGrowth     = "GROWTH_IMPLAUSIBLE"
 )
 
 // parentFieldPattern recognizes the parent column of a hierarchy table by its
@@ -76,6 +80,7 @@ func checkProcessingInvariants(p *processedDataset, src conclusionDatasetInput, 
 			}
 		case "derive":
 			checkDeriveUnits(p, step, columns, report)
+			checkGrowthRange(p, step, report)
 		}
 	}
 	checkConstantShares(p, report)
@@ -171,6 +176,30 @@ func checkDeriveUnits(p *processedDataset, step processedStepLog, columns []engi
 	}
 	if len(seen) > 1 {
 		report.fail(invariantUnitMixed, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 步表达式「%s」对不同单位的字段做加减（%s），请先换算到同一单位。", p.ID, step.Index, expr, strings.Join(seen, "、")))
+	}
+}
+
+// growthColumn 匹配同比、环比等增幅列。
+var growthColumn = regexp.MustCompile(`同比|环比|增幅|增速|增长率|变动率`)
+
+// growthLimit 是增幅的合理上限（百分数）。超过时多为同期取错列，或两期单位不同而登记单位相同，平台无法从元数据发现。
+const growthLimit = 1000
+
+// checkGrowthRange 提示幅度异常的增幅，请智能体核对同期取数与单位。基数很小时确实可能出现，因此只提示不阻止。
+func checkGrowthRange(p *processedDataset, step processedStepLog, report *verificationReport) {
+	field, _ := step.Detail["field"].(string)
+	expr, _ := step.Detail["expr"].(string)
+	if expr == "" || !growthColumn.MatchString(field) {
+		return
+	}
+	for i, row := range p.Rows {
+		v, ok := parseMCPRat(row[field])
+		if !ok || new(big.Rat).Abs(v).Cmp(big.NewRat(growthLimit, 1)) < 0 {
+			continue
+		}
+		report.warn(invariantGrowth, step.RuleRef, p.ID, "", fmt.Sprintf("%s 第 %d 行「%s」为 %s，超过 ±%d%%。请核对同期取的是否为同一指标、同一期间，以及两期的金额单位是否一致；确认无误时在结论中说明基数很小。",
+			p.ID, i+1, field, v.FloatString(1), growthLimit))
+		return
 	}
 }
 

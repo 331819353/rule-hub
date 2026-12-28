@@ -1436,9 +1436,15 @@ func (h *ruleConfigMCPHandler) recordQuery(ds conclusionDatasetInput, res body) 
 			l.addValue(v, ledgerQuery, prefix+" "+key)
 		}
 	}
+	counts := len(l.entries)
 	if rows, ok := res["rows"].([]body); ok {
 		// 比值列的形态按数据集全部行判断，查询只返回部分行时也不会误判。
 		l.addColumnRows(rows, ds.Rows, ds.Columns, ledgerQuery, prefix)
+		// 汇总结果按别名返回，单位随指标说明给出。
+		if units := queryUnits(res); len(units) > 0 {
+			l.entries = l.entries[:counts]
+			l.addColumnRows(rows, ds.Rows, append(slices.Clone(ds.Columns), units...), ledgerQuery, prefix)
+		}
 	}
 	h.mu.Lock()
 	// 每次查询至多返回 mcpQueryMaxLimit 行，总量受会话轮数限制；智能体亲眼看到的数字不能丢弃。

@@ -152,7 +152,9 @@ func (l *numberLedger) addOverall(in conclusionDatasetInput, kind, prefix string
 	}
 	for _, c := range in.Columns {
 		if v := in.overall[c.Field]; v != nil {
+			before := len(l.entries)
 			l.add(v, kind, fmt.Sprintf("%s整体「%s」", prefix, name(c)))
+			l.mark(before, columnMarks(in.Rows, []engine.Column{c})[c.Field])
 		}
 		for i, v := range shares[c.Field] {
 			l.add(v, kind, fmt.Sprintf("%s第 %d 行「%s」占合计的百分比", prefix, i+1, name(c)))

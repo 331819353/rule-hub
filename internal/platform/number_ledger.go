@@ -67,6 +67,44 @@ type ledgerEntry struct {
 	cell bool
 	// fraction 表示该单元格是以小数存放的比值（毛利率 0.26 表示 26%），写成百分数时须乘 100。
 	fraction bool
+	// percent 表示该单元格是以百分数存放的比率（毛利率 26 表示 26%）。
+	percent bool
+	// money 是所在列的金额单位折合多少元，0 表示不是金额或单位未知；monetary 表示列名是金额。
+	money    int64
+	monetary bool
+	// plain 表示取自确定不是金额的数值列（数量、比率等）。
+	plain bool
+	// quoted 表示取自单元结论的文字，其单位可能有误，不能证明另一处的单位正确。
+	quoted bool
+}
+
+// columnMark 是一列数值登记到台账时附带的单位信息。
+type columnMark struct {
+	fraction, percent, monetary, plain bool
+	money                              int64
+}
+
+// columnMarks 按列定义与取值形态得出各列的单位信息。
+func columnMarks(shape []body, columns []engine.Column) map[string]columnMark {
+	fractions := fractionColumns(shape, columns)
+	out := make(map[string]columnMark, len(columns))
+	for _, c := range columns {
+		name := c.Field + " " + c.Label
+		ratio := ratioColumnPattern.MatchString(name) || ratePattern.MatchString(name) || percentMarkPattern.MatchString(c.Unit)
+		m := columnMark{fraction: fractions[c.Field], money: moneyMagnitude(c.Unit), monetary: !ratio && monetaryName.MatchString(name)}
+		m.percent = ratio && !m.fraction && m.money == 0
+		m.plain = m.money == 0 && !m.monetary
+		out[c.Field] = m
+	}
+	return out
+}
+
+// mark 为 from 之后登记的条目附上单位信息。
+func (l *numberLedger) mark(from int, m columnMark) {
+	for i := from; i < len(l.entries); i++ {
+		e := &l.entries[i]
+		e.fraction, e.percent, e.money, e.monetary, e.plain = m.fraction, m.percent, m.money, m.monetary, m.plain
+	}
 }
 
 // numberLedger holds every number a conclusion may cite. Matching compares
@@ -74,12 +112,17 @@ type ledgerEntry struct {
 type numberLedger struct {
 	entries []ledgerEntry
 	sealed  bool
+	// amounts 收录单位已知的金额，取值折合为元，封存时生成；magnitude 是这些金额共同的单位，不一致时为 0。
+	amounts   *numberLedger
+	magnitude int64
 	// dropped 是因台账已满而没有登记的数字个数。不为 0 时正确的数字也可能找不到出处，须写入日志。
 	dropped int
 	// datasets 是单元实际纳入的数据集数量，只用于核对「12 个数据集」这种写法，不作为其他数字的出处。
 	datasets int
 	// prove 在台账中找不到数字时，按句中点名的对象与运算用语验算，返回依据说明；见 derived_figures.go。
 	prove func(text string, n displayedNumber) string
+	// style 是作者对金额写法的要求，用于给出正确写法。
+	style amountStyle
 }
 
 // add records one exact value.
@@ -123,11 +166,11 @@ func (l *numberLedger) addColumnRows(rows, shape []body, columns []engine.Column
 	for _, c := range columns {
 		labels[c.Field] = c.Label
 	}
-	l.addMarkedRows(rows, labels, fractionColumns(shape, columns), kind, prefix)
+	l.addMarkedRows(rows, labels, columnMarks(shape, columns), kind, prefix)
 }
 
-// addMarkedRows 登记各行的数值单元格；fraction 中的列登记为比值，供百分数核对识别漏乘 100。
-func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, fraction map[string]bool, kind, prefix string) {
+// addMarkedRows 登记各行的数值单元格；marks 是各列的单位信息，供核对百分数与金额单位。
+func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, marks map[string]columnMark, kind, prefix string) {
 	for i, row := range rows {
 		for field, v := range row {
 			if field == "_src" || field == "_row" {
@@ -141,7 +184,7 @@ func (l *numberLedger) addMarkedRows(rows []body, labels map[string]string, frac
 			l.addValue(v, kind, fmt.Sprintf("%s 第 %d 行「%s」", prefix, i+1, name))
 			if len(l.entries) > before {
 				l.entries[before].cell = true
-				l.entries[before].fraction = fraction[field]
+				l.mark(before, marks[field])
 			}
 		}
 	}
@@ -291,7 +334,9 @@ func (l *numberLedger) addColumnTotals(rows []body, columns []engine.Column, kin
 		if col.Label != "" {
 			name = col.Label
 		}
+		before := len(l.entries)
 		l.add(total, kind, fmt.Sprintf("%s列「%s」合计", prefix, name))
+		l.mark(before, columnMarks(rows, []engine.Column{col})[col.Field])
 	}
 }
 
@@ -344,6 +389,27 @@ func (l *numberLedger) seal() {
 		return ledgerKindRank[a.kind] - ledgerKindRank[b.kind]
 	})
 	l.sealed = true
+	l.amounts, l.magnitude = &numberLedger{sealed: true}, 0
+	mixed := false
+	for _, e := range l.entries {
+		if e.money == 0 {
+			continue
+		}
+		mixed = mixed || l.magnitude != 0 && l.magnitude != e.money
+		l.magnitude = e.money
+		e.abs *= float64(e.money)
+		l.amounts.entries = append(l.amounts.entries, e)
+	}
+	if mixed {
+		l.magnitude = 0
+	}
+	slices.SortStableFunc(l.amounts.entries, func(a, b ledgerEntry) int { return cmpFloat(a.abs, b.abs) })
+}
+
+// lowerBound 返回第一个不小于 lo 的条目位置。
+func lowerBound(entries []ledgerEntry, lo float64) int {
+	i, _ := slices.BinarySearchFunc(entries, lo, func(e ledgerEntry, t float64) int { return cmpFloat(e.abs, t) })
+	return i
 }
 
 // find returns the most preferred entry whose value lies in [lo, hi].
@@ -370,7 +436,15 @@ func (l *numberLedger) find(lo, hi float64) (ledgerEntry, bool) {
 }
 
 // match finds the ledger source of a displayed number, if any.
+// 写成金额的数字先按折合为元的取值匹配：-1.2亿 对应以万元存放的 -11719。
 func (l *numberLedger) match(n displayedNumber) (ledgerEntry, bool) {
+	if n.amount() {
+		l.seal()
+		center, half := n.total()
+		if e, ok := l.amounts.find(center-half, center+half); ok {
+			return e, true
+		}
+	}
 	for _, c := range n.candidates() {
 		if e, ok := l.find(c.center-c.half, c.center+c.half); ok {
 			return e, true
@@ -389,6 +463,10 @@ type displayedNumber struct {
 	scale    float64 // unit multiplier: 1, or 1e3/1e4/1e6/1e7/1e8/1e12
 	start    int     // rune offset in the text
 	end      int
+	yuan     bool // 单位以「元」结尾，如 867.8万元、1,200元
+	counted  bool // 单位后面是量词，如 3万台
+	// base 是验算时所用数据的金额单位折合多少元；不为 0 时只按该单位折算，不再接受未换算的数字。
+	base float64
 }
 
 type numberCandidate struct{ center, half float64 }
@@ -406,6 +484,10 @@ func (n displayedNumber) candidates() []numberCandidate {
 		half = 0
 	}
 	half += 1e-12 * math.Max(1, n.value) // float64 slack only, far below any display unit
+	if n.base > 0 {
+		center, wide := n.total()
+		return []numberCandidate{{center / n.base, wide / n.base}}
+	}
 	out := []numberCandidate{{n.value, half}}
 	switch {
 	case n.percent:
@@ -530,6 +612,11 @@ func extractNumbersWith(text string, skipSmall, keepLabelled bool) []displayedNu
 			}
 		}
 		n.text = string(runes[start:end]) + suffix
+		if !n.percent && !n.permille && suffix != "个百分点" {
+			after := strings.TrimSpace(strings.TrimPrefix(rest, suffix))
+			n.yuan = strings.HasPrefix(after, "元")
+			n.counted = !n.yuan && suffix != "" && countedNoun.MatchString(after)
+		}
 		if skipSmall && decimals == 0 && suffix == "" && value <= 10 {
 			continue
 		}
@@ -619,6 +706,10 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				if n.scale == 1 && !n.percent {
 					if scale := headerUnitScale(header); scale > 1 {
 						n.scale = scale
+						n.yuan = n.yuan || strings.Contains(headerUnitPattern.FindString(header), "元")
+						n.counted = !n.yuan && countedHeader.MatchString(header)
+					} else if yuanHeader.MatchString(header) {
+						n.yuan = true
 					}
 				}
 			}
@@ -635,12 +726,32 @@ func checkConclusionNumbers(report *topicConclusionReport, ledger *numberLedger,
 				}
 				continue
 			}
+			// 数字取自结果而单位写错（867.8 万元写成 867.8亿）：列为不符并给出正确写法。
+			conflict, _, wrong := ledger.amountConflict(n)
+			if wrong && ledger.prove != nil && !isCell && ledger.magnitude > 0 {
+				scaled := n
+				scaled.base = float64(ledger.magnitude)
+				wrong = ledger.prove(text, scaled) == ""
+			}
+			if wrong {
+				check.Matched++
+				check.Status = numberCheckUnmatched
+				finding.Source = amountConflictNote(n, conflict, ledger.style)
+				if len(check.Misattributed) < numberCheckMaxFindings {
+					check.Misattributed = append(check.Misattributed, finding)
+				}
+				continue
+			}
 			source := ""
 			if ledger.countsDatasets(runes, n) {
 				source = "本单元数据集数量"
 			} else if e, ok := ledger.match(n); ok {
 				source = e.label
 			} else if ledger.prove != nil && !isCell {
+				// 金额单位已知时按该单位验算推算值，单位写错的差额、合计不能通过。
+				if n.amount() && ledger.magnitude > 0 {
+					n.base = float64(ledger.magnitude)
+				}
 				source = ledger.prove(text, n)
 			}
 			if source != "" {
@@ -684,6 +795,9 @@ func rankColumn(header string) bool { return rankColumnPattern.MatchString(heade
 // headerUnitPattern finds the magnitude unit a header states at its end,
 // bracketed or not: 「销售额（万元）」「客流 (万人次)」「营收亿元」.
 var headerUnitPattern = regexp.MustCompile(`(万亿|千万|百万|亿|万|千)\s*(元|人次|人|件|个|台|户|笔|吨|次|辆|套|单)?\s*[)）]?\s*$`)
+
+// countedHeader 匹配表头末尾带量词的单位，如「客流（万人次）」。
+var countedHeader = regexp.MustCompile(`(?:人次|人|件|个|台|户|笔|吨|次|辆|套|单)\s*[)）]?\s*$`)
 
 // headerUnitScales maps the units headerUnitPattern finds to multipliers.
 var headerUnitScales = map[string]float64{"万亿": 1e12, "千万": 1e7, "百万": 1e6, "亿": 1e8, "万": 1e4, "千": 1e3}

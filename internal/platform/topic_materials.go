@@ -58,6 +58,7 @@ func newTopicMaterials(title, design string, units []topicUnitConclusion) (*rule
 		if unit.material == nil {
 			continue
 		}
+		job.amountRules = append(job.amountRules, unit.material.amountTexts()...)
 		// 规则中的阈值在主题仍是有效依据，但截取、过滤前的中间表只供页面追踪，不能被重新列入结论。
 		for _, text := range unit.material.requirements {
 			ledger.addText(text, ledgerRule, "单元「"+unit.Unit+"」的规则")
@@ -87,7 +88,11 @@ func newTopicMaterials(title, design string, units []topicUnitConclusion) (*rule
 		}
 		if unit.Report != nil {
 			for _, text := range conclusionTexts(unit.Report) {
+				before := len(ledger.entries)
 				ledger.addText(text[1], ledgerContext, "单元「"+unit.Unit+"」的结论")
+				for k := before; k < len(ledger.entries); k++ {
+					ledger.entries[k].quoted = true
+				}
 			}
 		}
 	}

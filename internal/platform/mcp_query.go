@@ -207,7 +207,7 @@ func runMCPDatasetQuery(ds conclusionDatasetInput, args mcpQueryDatasetArgs) (bo
 	cols := make([]body, 0, len(ds.Columns))
 	for _, c := range ds.Columns {
 		if len(selectedCols) == 0 || slices.Contains(selectedCols, c.Field) {
-			cols = append(cols, body{"field": c.Field, "label": c.Label, "type": c.Type})
+			cols = append(cols, columnContext(c))
 		}
 	}
 	return body{
@@ -331,6 +331,10 @@ func executeMCPAggregateQuery(ds conclusionDatasetInput, q mcpQueryPlan, args mc
 		entry := body{"alias": m.alias, "op": m.op}
 		if m.field != "" {
 			entry["field"] = m.field
+			// 汇总沿用来源列的单位，计数除外；查询结果与数据集给出的单位一致。
+			if unit, err := summedUnit(ds.Columns, m.op, m.field, ""); err == nil && unit != "" {
+				entry["unit"] = unit
+			}
 		}
 		metricMeta = append(metricMeta, entry)
 	}

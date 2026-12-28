@@ -154,7 +154,7 @@ func (s *Server) previewReleaseState(rq *request, o *object) (previewRelease, *p
 		raw, _ := json.Marshal(record.Result["unitConclusion"])
 		var report topicConclusionReport
 		if err == nil && json.Unmarshal(raw, &report) == nil {
-			if reason := savedUnitIssue(&report, s.optimizationDatasetFields(rq, cfg)); reason != "" {
+			if reason := savedUnitIssue(&report, s.checkedUnitFields(rq, cfg, rulePreviewAnalysis(cfg, o.Config))); reason != "" {
 				return previewRelease{Reason: reason}, nil, nil
 			}
 		}
@@ -238,8 +238,12 @@ func replayedOutputs(processed []*processedDataset) (all []detailOutput, finals 
 	intermediate := intermediateIDs(summaries)
 	for i, p := range processed {
 		table := engine.DetailTable{Metric: i, Total: len(p.Rows)}
+		units := map[string]string{}
 		for _, c := range p.Columns {
 			table.Columns = append(table.Columns, engine.RelColumn{ID: c.Field, Name: cmp.Or(c.Label, c.Field), Type: c.Type})
+			if c.Unit != "" {
+				units[c.Field] = c.Unit
+			}
 		}
 		for _, row := range p.Rows[:min(len(p.Rows), engine.DetailRowLimit)] {
 			cells := make([]any, len(p.Columns))
@@ -248,7 +252,7 @@ func replayedOutputs(processed []*processedDataset) (all []detailOutput, finals 
 			}
 			table.Rows = append(table.Rows, cells)
 		}
-		all = append(all, detailOutput{Label: cmp.Or(p.Name, "加工结果"), Table: table, Dataset: p.Dataset})
+		all = append(all, detailOutput{Label: cmp.Or(p.Name, "加工结果"), Table: table, Dataset: p.Dataset, units: units, scope: p.scope, selection: p.selection})
 		if !intermediate[p.ID] {
 			finals = append(finals, i)
 		}
@@ -278,7 +282,7 @@ func replayFacts(section, id string, d detailOutput) []engine.VerifiedFact {
 			}
 			text := detailCell(row[j])
 			if _, numeric := new(big.Rat).SetString(text); numeric {
-				facts = append(facts, fact(fmt.Sprintf("%d/%d", i, j), name, name+" · "+c.Name, text, ""))
+				facts = append(facts, fact(fmt.Sprintf("%d/%d", i, j), name, name+" · "+c.Name, text, d.units[c.ID]))
 			}
 		}
 	}
@@ -298,6 +302,8 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 	for id, scope := range chain.Inputs {
 		byScope[scope] = id
 	}
+	// 规则写明的实际单位优先于登记单位，与效果预览一致。
+	statements := configUnitStatements(in.cfg, rulePreviewAnalysis(in.cfg, v.Config))
 	var markers []effectSample
 	for i, ds := range sceneDatasets(in.cfg) {
 		scope := rulePreviewScope(in.cfg, ds.DatasetID)
@@ -313,7 +319,7 @@ func (s *Server) replayUnit(rq *request, v *version, in compiledRequest, unit to
 			return unit, nil, denied()
 		}
 		unit.run.SourceRows += len(sample.Rows)
-		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample.withUnits(rq.tenant))
+		job.add(in.unit.Code, in.unit.Title, scope, effectDatasetName(ds, sample.table.Name, i), sample.withStatedUnits(rq.tenant, ds.DatasetID, statements))
 		job.inputs[len(job.inputs)-1].ID = id
 		job.ids[scope] = id
 		markers = append(markers, effectSample{table: sample.table, access: sample.access, scope: effectCardScope(sample.table, sample.access), sourceScope: sample.sourceScope})

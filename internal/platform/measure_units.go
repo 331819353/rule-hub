@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
 	"slices"
@@ -10,7 +11,7 @@ import (
 )
 
 // measurementNotice 将单位和复用约束同步传达给加工、独立重算与结论撰写。
-const measurementNotice = "每列的 unit 是源数据实际单位。求和、平均、最大值和最小值保留该单位，目标单位与来源相同不可再缩放。按业务要求生成最短可重放链路，不要为了说明文字重复加工或另做未要求的派生列。用已有结果查询即可。"
+const measurementNotice = "每列的 unit 是源数据实际单位，规则写明实际单位的已按规则更正；接口中另有单位列或登记说明与 unit 不同时，以 unit 为准。金额按 unit 带出单位，换算为万或亿时须按 unit 折算（万元折亿除以 10000）。求和、平均、最大值和最小值保留该单位，目标单位与来源相同不可再缩放。按业务要求生成最短可重放链路，不要为了说明文字重复加工或另做未要求的派生列。用已有结果查询即可。"
 
 // assetColumns 限于本版本实际授权投影，按稳定字段编号附上登记单位，不从同名表或其他版本猜测。
 func assetColumns(columns []engine.Column, asset *businessAsset) []engine.Column {
@@ -136,9 +137,77 @@ func unitExpression(node mcpExprNode, cols []engine.Column) (string, *big.Rat) {
 	return "", nil
 }
 
+// mixedUnits 拒绝把单位不同的金额直接相加、相减、相除或计算同比：本期为万元、同期为元时，结果会差一万倍。
+// 表达式中已写出相应换算倍数的不受限制。
+func mixedUnits(node mcpExprNode, cols []engine.Column, alias string) error {
+	var literals []mcpExprNumber
+	exprLiterals(node, &literals)
+	var visit func(mcpExprNode) error
+	compare := func(left, right mcpExprNode) error {
+		a, ka := unitExpression(left, cols)
+		b, kb := unitExpression(right, cols)
+		if ka == nil || kb == nil || ka.Sign() == 0 || kb.Sign() == 0 || moneyMagnitude(a) == 0 || moneyMagnitude(b) == 0 {
+			return nil
+		}
+		// 每个数值折合多少元：来源单位除以表达式已乘的倍数。
+		x := new(big.Rat).Quo(big.NewRat(moneyMagnitude(a), 1), ka)
+		y := new(big.Rat).Quo(big.NewRat(moneyMagnitude(b), 1), kb)
+		if x.Cmp(y) == 0 {
+			return nil
+		}
+		ratio := new(big.Rat).Quo(x, y)
+		inverse := new(big.Rat).Inv(ratio)
+		if a != b && slices.ContainsFunc(literals, func(n mcpExprNumber) bool { return n.value.Cmp(ratio) == 0 || n.value.Cmp(inverse) == 0 }) {
+			return nil
+		}
+		// 同一单位乘以一般系数（折扣、权重）不是换算。
+		if a == b {
+			return nil
+		}
+		return fmt.Errorf("「%s」把单位为%s与%s的金额直接计算，结果会相差 %s 倍。请先换算到同一单位", alias, a, b, largerRatio(ratio, inverse).RatString())
+	}
+	visit = func(node mcpExprNode) error {
+		switch n := node.(type) {
+		case mcpExprNegate:
+			return visit(n.inner)
+		case mcpExprBinary:
+			if n.op == '+' || n.op == '-' || n.op == '/' {
+				if err := compare(n.left, n.right); err != nil {
+					return err
+				}
+			}
+			return cmp.Or(visit(n.left), visit(n.right))
+		case mcpExprCall:
+			if (n.name == "pct" || n.name == "growth") && len(n.args) == 2 {
+				if err := compare(n.args[0], n.args[1]); err != nil {
+					return err
+				}
+			}
+			for _, arg := range n.args {
+				if err := visit(arg); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return visit(node)
+}
+
+// largerRatio 返回两个互为倒数的倍数中较大的一个。
+func largerRatio(a, b *big.Rat) *big.Rat {
+	if a.Cmp(b) >= 0 {
+		return a
+	}
+	return b
+}
+
 // derivedUnit 比较表达式的实际倍数与来源、目标单位的比值，阻止重复缩放和反向换算。
 // 折扣、权重等一般系数不冒充单位转换，只有明确量级的缩放才应用这项检查。
 func derivedUnit(node mcpExprNode, cols []engine.Column, alias string) (string, error) {
+	if err := mixedUnits(node, cols, alias); err != nil {
+		return "", err
+	}
 	u, k := unitExpression(node, cols)
 	if k == nil || moneyMagnitude(u) == 0 {
 		return "", nil

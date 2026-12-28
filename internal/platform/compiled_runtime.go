@@ -53,6 +53,9 @@ type detailOutput struct {
 	Table engine.DetailTable
 	// Dataset 是明细来源的数据集，用于选取适用的样式渲染规则。
 	Dataset string
+	// units 是各列的金额等单位；scope 与 selection 说明取数条件与入选对象。撰写时须与预览看到的一致。
+	units            map[string]string
+	scope, selection string
 }
 
 // naturalGroupOrder 让没有指定结果顺序的分组指标按分组值的自然顺序输出：数值按大小（2 在 10 之前），其余按文本。
@@ -743,8 +746,24 @@ func detailSection(d detailOutput, sets []renderRuleSet) topicConclusionBlock {
 	} else {
 		heading = fmt.Sprintf("%s（%d 条）", d.Label, d.Table.Total)
 	}
-	rows := renderDetailRows(d.Table.Columns, t["rows"].([][]string), d.Table.Rows, sets)
-	return topicConclusionBlock{Heading: heading, Layout: "table", Columns: t["columns"].([]string), Rows: rows, markup: markupCells}
+	columns, texts := t["columns"].([]string), t["rows"].([][]string)
+	// 金额列在表头注明单位，取值使用千分位；样式条件仍按原值判断。
+	for j, c := range d.Table.Columns {
+		unit := d.units[c.ID]
+		if moneyMagnitude(unit) == 0 {
+			continue
+		}
+		if namedMoneyUnit(columns[j]) == "" {
+			columns[j] += "（" + unit + "）"
+		}
+		for _, row := range texts {
+			if v, ok := new(big.Rat).SetString(row[j]); ok {
+				row[j] = briefNumber(v, -1)
+			}
+		}
+	}
+	rows := renderDetailRows(d.Table.Columns, texts, d.Table.Rows, sets)
+	return topicConclusionBlock{Heading: heading, Layout: "table", Columns: columns, Rows: rows, markup: markupCells}
 }
 
 // countUnit 纯单元按当前组织和字段范围读取，单元结论仅交付已确认的笔数；没有规则可加工，
@@ -754,6 +773,7 @@ func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclu
 	report := &topicConclusionReport{Title: unit.Unit, Method: "compiled"}
 	unit.design = in.cfg.AnalysisMarkdown
 	unit.material = &unitAnalysisJob{title: unit.Unit, params: resolveUnitParameters(in.cfg, rq.tenant.ParameterAssets, in.params)}
+	statements := configUnitStatements(in.cfg, unit.design)
 	var markers []effectSample
 	for i, ds := range sceneDatasets(in.cfg) {
 		sample, ok, err := s.compiledDataset(rq, in, ds)
@@ -764,7 +784,7 @@ func (s *Server) countUnit(rq *request, in compiledRequest, unit topicUnitConclu
 			continue
 		}
 		name := effectDatasetName(ds, sample.table.Name, i)
-		unit.material.add(in.unit.Code, unit.Unit, rulePreviewScope(in.cfg, ds.DatasetID), name, sample.withUnits(rq.tenant))
+		unit.material.add(in.unit.Code, unit.Unit, rulePreviewScope(in.cfg, ds.DatasetID), name, sample.withStatedUnits(rq.tenant, ds.DatasetID, statements))
 		count := fmt.Sprint(len(sample.Rows))
 		id := in.unit.Code + "/" + ds.DatasetID + "/rows"
 		f := engine.VerifiedFact{ID: id, Section: in.unit.Code, Block: "count", Object: ds.DatasetID, Metric: "rows", Definition: name + "授权记录数", DecisionValue: count, DisplayValue: count + " 条", Unit: " 条", Evidence: []string{ds.DatasetID + "/" + id}, Complete: true}
