@@ -375,7 +375,7 @@ X-CSRF-Token: <session-token>
 3. 同意试算后调用 `/rule-verify`。核对返回的 `rows`，不一致或来源缺失时退回修改。候选有效期为 30 分钟，服务端不保存试算原始行。
 4. 最终确认后将 `ruleReview.digest` 和 `verifiedDigest` 原样送入 `/publish`。缺少有效试算返回 `409 COMPILATION_STALE`。幂等重试保持原请求正文与键。只有已发布版本才可供正式主题引用。版本接口只给出计算包摘要，不返回查询语句。
 
-**主题配置** 的结论生成方式统一为深度分析（`executionMode: "deep"`）。草稿中旧的 `direct`、`template`、`synthesis` 及 `executionBudget`、`executionUSD` 仍可提交，但校验、预览与发布时一律按深度分析处理。主题的 `/validate` 返回 `units`（各章节的链路状态）。执行计划 `compiledTopicPlan`（`format: "topic-plan/v2"`）在发布 Release 时由服务端生成，并锁定章节版本。每次请求先取得各单元结论（`written` 为按单元设计思路撰写的单元数）与经规则加工后的数据集合，再由智能体按主题设计思路综合；主题结论的 `method` 为 `topic-analysis`。数字逐个核对，未通过、超时或智能体不可用时改为交付各单元结论（`method: "compiled"`，首节为说明）。已发布的 `topic-plan/v1` 版本保留发布时的方式，重新发布后采用新方式。单章节查询直接交付本章结果。只选一个数据集时不得读取其他数据集，无法构成完整指标时拒绝执行。
+**主题配置** 的结论生成方式统一为深度分析（`executionMode: "deep"`）。草稿中旧的 `direct`、`template`、`synthesis` 及 `executionBudget`、`executionUSD` 仍可提交，但校验、预览与发布时一律按深度分析处理。主题的 `/validate` 返回 `units`（各章节的链路状态）。单元设计用明确句式写了执行门槛（如「仅当 rowParamOrg = BU09263 时执行」），且两个单元按同一参数互斥时，互斥的单元都须设置执行条件 `when`，否则 `/validate` 与 `/publish` 返回 422 `INVALID_CONFIGURATION`，`field` 指向缺少条件的单元，发行管理中同样列为待处理问题；设计只写「入参」而单元绑定了多个文本参数时，依据参数默认值、已设置的执行条件或设计中点名参数写出的编码确定所指参数，不能唯一确定时只在 `warnings` 中提示。读不出明确门槛的不拦截。单元设计写死的编码与参数默认值不一致时，两个接口返回 `warnings`（字符串数组），不影响发布。效果预览的 `notices` 会列出没有绑定某个入参、因而没有按它筛选的数据集。执行计划 `compiledTopicPlan`（`format: "topic-plan/v2"`）在发布 Release 时由服务端生成，并锁定章节版本。每次请求先取得各单元结论（`written` 为按单元设计思路撰写的单元数）与经规则加工后的数据集合，再由智能体按主题设计思路综合；主题结论的 `method` 为 `topic-analysis`。数字逐个核对，未通过、超时或智能体不可用时改为交付各单元结论（`method: "compiled"`，首节为说明）。已发布的 `topic-plan/v1` 版本保留发布时的方式，重新发布后采用新方式。单章节查询直接交付本章结果。只选一个数据集时不得读取其他数据集，无法构成完整指标时拒绝执行。
 
 发布引用草稿的规则时，服务端核验分析单元当前草稿修订的发布记录。未发布时返回 `422 INVALID_CONFIGURATION`，`details.reason` 为 `ANALYSIS_UNIT_DRAFT_UNPUBLISHED`，并给出单元编码及草稿修订。校验通过后，`/validate` 的 `dependencies` 给出具体单元版本。确认发布可传 `expectedAnalysisUnitVersion` 复核该版本，版本变更时返回 `409 VERSION_CONFLICT`。规则发布快照固定引用通过校验的版本，规则草稿仍可继续引用单元草稿。
 
@@ -476,7 +476,7 @@ X-CSRF-Token: <session-token>
 | `name`、`description` | 名称和描述 |
 | `designMarkdown` | 可选的设计思路，最多 256 KiB 的 UTF-8 Markdown。留空时，主题结论按后台默认的经营情况综合分析思路合成；填写后只使用作者的设计思路。设计思路是给 Agent 的综合分析指引，不是要原样输出的内容：主题结论由 Agent 依据各单元结论与证据自行撰写，板块数量、标题与版式也由 Agent 组织，与设计原文高度重合的结论会被拒收。仅当设计明确声明展示标题（如 `## 展示标题` 下列出标题、`## 输出标题：经营概况` 或 `展示标题：经营概况`）时，主题结论需包含这些板块并保持顺序 |
 | `designAttachments[]` | 可选的附件列表，每项包含服务端分配的 `attachmentId`、文件名 `name` 和字节数 `size` |
-| `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览和发布按单元编码自动解析当前已发布规则，规则所绑定的单元版本不匹配时拒绝执行。发布快照固定实际单元版本和只读的 `boundRule: {code,version}`，无已发布规则时省略后者。预览及发布均保留数组顺序 |
+| `sections[]` | 有序单元引用，每项包含 `sectionCode`、`title`、`sceneCode` 和 `sceneVersion`。草稿中的 `sceneVersion: 0` 表示最新发布，正整数表示指定版本。草稿预览和发布按单元编码自动解析当前已发布规则，规则所绑定的单元版本不匹配时拒绝执行。发布快照固定实际单元版本和只读的 `boundRule: {code,version}`，无已发布规则时省略后者。预览及发布均保留数组顺序 可选 `when: {parameter,op,values}` 是执行条件：检索参数 `parameter` 的取值属于（`op: "in"`，默认）或不属于（`op: "not_in"`）`values` 时才执行；参数省略时按该单元取数实际使用的默认值判断，次序为：各数据集绑定共同声明的默认值、单元链路封存的默认值、参数库默认值；都没有时视为不属于任何取值。未命中的单元不取数、不撰写，也不进入主题结论、数据与图形卡片，预览与上线一致。全部未命中时返回 422 `NO_APPLICABLE_SECTION`，`sectionCode` 指定了未命中的章节时返回 422 `SECTION_NOT_APPLICABLE`。设置了执行条件的主题不冻结输出计划。 |
 | `searchParameters[]` | 发布快照记录解析后的检索参数及绑定。已有手工参数继续使用原配置，字段包含 `name`、`description`、`type`、`required` 和 `bindings`。日期可指定 `inputFormat`，默认 `YYYYMMDD` |
 | `unifiedSearchParameters[]` | 兼容已有的显式参数选择 `{parameterId,required,inputFormat?}`。统一参数以资产 ID 关联所引用单元版本的绑定，以资产编码作为请求键。显式选中的参数在所有引用单元均无绑定时，主题校验返回错误 |
 | `outputs` | 已停用，仅为读取历史草稿保留。输出类型在发布 Release 时选择 |
