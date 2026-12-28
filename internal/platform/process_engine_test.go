@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"math/rand"
 	"os"
 	"reflect"
@@ -808,6 +809,63 @@ func TestProcessEngineLimits(t *testing.T) {
 				t.Error(name, limit, reports)
 			}
 		}
+	}
+}
+
+// TestProcessEngineLongSums 核对长连加的取值与耗时。转换逐层套叠时引擎排计划的耗时随项数成倍增长，
+// 十五项约需四十秒，因此限定 10 秒内完成。38 与 39 位分别由 128 位和 256 位整数承载，须在交界处保持精确。
+func TestProcessEngineLongSums(t *testing.T) {
+	socket := processSocket(t)
+	t.Setenv("RULEHUB_DATAFUSION_TIMEOUT_SECONDS", "10")
+	big38 := strings.Repeat("9", 38)
+	input := conclusionDatasetInput{ID: "d1", Name: "明细", Columns: processColumns("金额", "目标", "大额"), Rows: []body{
+		{"金额": "12.34", "目标": "5", "大额": big38}, {"金额": "-0.07", "目标": "3", "大额": "-" + big38}, {"金额": nil, "目标": "1", "大额": "1"}}}
+	repeat := func(n int, sep string, term func(int) string) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = term(i + 1)
+		}
+		return strings.Join(parts, sep)
+	}
+	steps := func(expr string) string { return `{"op":"derive","field":"新列","expr":"` + expr + `"}` }
+	chain := steps("{金额}")
+	for i := range 14 {
+		from := "新列"
+		if i > 0 {
+			from = fmt.Sprintf("累%d", i-1)
+		}
+		chain += fmt.Sprintf(`,{"op":"derive","field":"累%d","expr":"{%s}+{目标}"}`, i, from)
+	}
+	for _, c := range []struct {
+		name, steps, field string
+		want               []any
+	}{
+		{"加权求和", steps(repeat(40, "+", func(i int) string { return fmt.Sprintf("{金额}*%d", i) })), "新列", []any{"10118.8", "-57.4", nil}},
+		{"连加连减", steps("{金额}-" + repeat(40, "-", func(int) string { return "{目标}" })), "新列", []any{"-187.66", "-120.07", nil}},
+		{"带括号的项", steps(repeat(30, "+", func(i int) string { return fmt.Sprintf("({金额}-{目标}*%d)", i) })), "新列", []any{"-1954.8", "-1397.1", nil}},
+		{"比率相加", steps(repeat(10, "+", func(int) string { return "{金额}/{目标}" })), "新列", []any{"24.68", "-0.233333", nil}},
+		{"跨步骤累加", chain, "累13", []any{"82.34", "41.93", nil}},
+		{"位数交界", steps("{大额}+{大额}-{大额}+{大额}"), "新列", []any{"1" + strings.Repeat("9", 37) + "8", "-1" + strings.Repeat("9", 37) + "8", "2"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, err, reports := processOnce(t, socket, input, mcpProcessDatasetArgs{Dataset: "d1", Steps: processSteps(t, c.steps)}, nil)
+			if err != nil {
+				t.Fatal(err, reports)
+			}
+			for i, want := range c.want {
+				got := out.Rows[i][c.field]
+				if want == nil {
+					if got != nil {
+						t.Errorf("第 %d 行应为空，实际 %v", i+1, got)
+					}
+					continue
+				}
+				x, _ := new(big.Rat).SetString(want.(string))
+				if y, ok := new(big.Rat).SetString(fmt.Sprint(got)); !ok || x.Cmp(y) != 0 {
+					t.Errorf("第 %d 行应为 %v，实际 %v", i+1, want, got)
+				}
+			}
+		})
 	}
 }
 

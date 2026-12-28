@@ -88,6 +88,7 @@ func Scale(den *big.Int) (int, bool) {
 }
 
 // Multiply 计算两个定点数的乘积。结果超过 38 位时在 256 位上相乘。空串表示乘以 1。
+// 乘积的小数位等于两者之和，与返回的位数一致，不再套一层转换，原因见 Add。
 func Multiply(a string, an Digits, b string, bn Digits) (string, Digits, error) {
 	if b == "" {
 		return a, an, nil
@@ -102,7 +103,7 @@ func Multiply(a string, an Digits, b string, bn Digits) (string, Digits, error) 
 	if n.I+n.S > 38 {
 		a, b = "CAST("+a+" AS "+an.Wide()+")", "CAST("+b+" AS "+bn.Wide()+")"
 	}
-	return Cast("("+a+" * "+b+")", n), n, nil
+	return "(" + a + " * " + b + ")", n, nil
 }
 
 // Align 把两个数值化为可直接比较的形式。带分母时交叉相乘，分母恒为正，不改变大小关系。
@@ -164,20 +165,25 @@ func (a Number) Abs() Number {
 	return a
 }
 
-// Add 计算加减，op 为 + 或 -。
+// Add 计算加减，op 为 + 或 -。两边先交叉相乘为同一分母，再各转换到能容纳结果的位数。
+//
+// 相加本身是精确运算，小数位不变，因此结果不再套一层转换，实际类型的整数位可能比 N 宽一位。
+// DataFusion 排实体计划的耗时随「转换直接套转换」的层数成倍增长，套上之后十几项连加就要数十秒。
 func (a Number) Add(op string, b Number) (out Number, err error) {
-	x, y, err := Align(a, b)
+	x, xn, err := Multiply(a.SQL, a.N, b.Den, b.D)
 	if err != nil {
 		return out, err
 	}
-	_, xn, _ := Multiply(a.SQL, a.N, b.Den, b.D)
-	_, yn, _ := Multiply(b.SQL, b.N, a.Den, a.D)
+	y, yn, err := Multiply(b.SQL, b.N, a.Den, a.D)
+	if err != nil {
+		return out, err
+	}
 	out.N = xn.Union(yn)
 	out.N.I++
 	if !out.N.Fits() {
 		return out, No("加减结果超过 %d 位", MaxDigits)
 	}
-	out.SQL = Cast("("+Cast(x, out.N)+" "+op+" "+Cast(y, out.N)+")", out.N)
+	out.SQL = "(" + Cast(x, out.N) + " " + op + " " + Cast(y, out.N) + ")"
 	out.Den, out.D, err = Multiply(a.Den, a.D, b.Den, b.D)
 	return out, err
 }

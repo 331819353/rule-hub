@@ -439,6 +439,38 @@ func TestDataFusionRandomChains(t *testing.T) {
 	}
 }
 
+// TestDataFusionLongSums 核对数据集查询中长连加的取值，并限定在 10 秒内完成。原因见 datafusion.Number.Add。
+func TestDataFusionLongSums(t *testing.T) {
+	socket := dfSocket(t)
+	t.Setenv("RULEHUB_DATAFUSION_TIMEOUT_SECONDS", "10")
+	parts := make([]string, 16)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("金额 * %d", i+1)
+	}
+	q := dfPlan("d", dfStep("derive", "总分", strings.Join(parts, " + ")), dfStep("orderBy", "编号"), dfStep("select", "总分"))
+	start := time.Now()
+	got, err, report := dfExecute(t, DataFusionOptions{Socket: socket}, StreamLimits{}, q, dfData(), nil)
+	if err != nil || report.Reason != "" || len(got.Rows) != len(dfData()) {
+		t.Fatal(err, report)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Error("耗时过长", took)
+	}
+	for i, row := range dfData() {
+		if row[3] == nil {
+			if got.Rows[i][0] != nil {
+				t.Errorf("第 %d 行应为空，实际 %v", i+1, got.Rows[i][0])
+			}
+			continue
+		}
+		want, _ := new(big.Rat).SetString(row[3].(string))
+		want.Mul(want, big.NewRat(136, 1))
+		if n, ok := got.Rows[i][0].(*big.Rat); !ok || n.Cmp(want) != 0 {
+			t.Errorf("第 %d 行应为 %v，实际 %v", i+1, want.RatString(), got.Rows[i][0])
+		}
+	}
+}
+
 // TestDataFusionCancel 取消任务时立即停止，并把取消错误交给调用方。
 func TestDataFusionCancel(t *testing.T) {
 	dir, err := os.MkdirTemp("", "df")
