@@ -20,10 +20,7 @@ import (
 // TestSourceAPIOptions 确认数据请求与连接测试可独立配置，默认使用同一地址，描述中不回显查询值。
 func TestSourceAPIOptions(t *testing.T) {
 	const base = "https://api.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	cfg, err := tester.Validate(Config{BaseURL: base, Options: Options{ResultPath: "orders", NextCursorPath: " page.next ", CursorParameter: " after "}})
 	if err != nil {
 		t.Fatal(err)
@@ -69,25 +66,22 @@ func (transport apiTestTransport) RoundTrip(req *http.Request) (*http.Response, 
 // TestSourceAPIFailure 在生成结果结构时保留原始状态码。非重试类错误不能按每个候选路径反复请求。
 func TestSourceAPIFailure(t *testing.T) {
 	const base = "https://api.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	calls := 0
 	tester.client.Transport = apiTestTransport(func(req *http.Request) (*http.Response, error) {
 		calls++
 		return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
 	})
 	cfg := Config{BaseURL: base}
-	_, err = tester.DiscoverResult(t.Context(), cfg, Credentials{}, ResultEndpoint{})
+	_, err := tester.DiscoverResult(t.Context(), cfg, Credentials{}, ResultEndpoint{})
 	if code, ok := ResponseStatusCode(err); !ok || code != http.StatusUnauthorized || calls != 1 {
 		t.Fatalf("unexpected error or request count: %v, %d", err, calls)
 	}
-	cfg.BaseURL += "/unauthorized"
+	cfg.BaseURL = "http://api.example.invalid/v1"
 	_, err = tester.DiscoverResult(t.Context(), cfg, Credentials{}, ResultEndpoint{})
 	var validation *ValidationError
 	if !errors.As(err, &validation) || validation.Field != "/baseUrl" || calls != 1 {
-		t.Fatal("discovery bypassed the configured endpoint restriction")
+		t.Fatal("discovery bypassed address validation")
 	}
 }
 
@@ -103,10 +97,7 @@ func TestSourceAPIWithSharedPostgres(t *testing.T) {
 	}
 	defer db.Close()
 	const base = "https://api.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	cfg, err := tester.Validate(Config{BaseURL: base, AuthType: "standard", AuthPrefix: "Bearer",
 		Options: Options{ResultPath: "orders", NextCursorPath: "page.next", CursorParameter: "after"}})
 	if err != nil {
@@ -307,10 +298,7 @@ func TestSourceAPIMultipleRecordPaths(t *testing.T) {
 		t.Fatal("existing project example tables are required", err)
 	}
 	const base = "https://records.example.invalid"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	tester.client.Transport = apiTestTransport(func(req *http.Request) (*http.Response, error) {
 		q := req.URL.Query()
 		if len(q) != 4 || q.Get("areas") != "east,west" || len(q["areas"]) != 1 || q.Get("ids") != `[1,2]` ||

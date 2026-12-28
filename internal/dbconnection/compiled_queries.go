@@ -17,7 +17,7 @@ func CompileAggregation(kind string, r ResultTable, t engine.Table, in engine.Me
 	if in.Derive != nil || in.SplitMonthInput != "" {
 		return "", nil, ErrUnsupported
 	}
-	if !SharedSchema(kind, r.Schema) {
+	if !BusinessConnector(kind) || !ValidIdentifier(r.Schema) {
 		return "", nil, ErrUnsupported
 	}
 	quote := mysqlIdentifier
@@ -98,7 +98,7 @@ func rollupCell(v any) string {
 func (target ResultTarget) ReadRollups(ctx context.Context, password string, r ResultTable, t engine.Table, blocks []engine.QueryBlock) (map[string][]engine.Rollup, error) {
 	cfg := target.config
 	// SQL 数据集没有可冻结的物理表，不参与下推汇总。
-	if !SharedBusinessTarget(cfg) || r.Query != nil {
+	if !BusinessConnector(cfg.ConnectorType) || r.Query != nil {
 		return nil, ErrUnsupported
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

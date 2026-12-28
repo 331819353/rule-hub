@@ -27,10 +27,7 @@ func TestOperatorLargeScan(t *testing.T) {
 	}
 	defer db.Close()
 	const base = "https://api.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	sizes := []int{49999, 50000, 50001, 100000}
 	if os.Getenv("RULEHUB_LARGE_SCAN") == "1" {
 		sizes = append(sizes, 1_000_000, 5_000_000, 10_000_000)
@@ -193,10 +190,7 @@ func TestOperatorBrokenPages(t *testing.T) {
 		{"changedSnapshot", ErrSnapshotChanged}, {"changedCount", ErrTotalChanged}, {"duplicate", ErrInvalidPagination}, {"empty", ErrInvalidPagination}, {"tooMany", ErrInvalidPagination}, {"missingFinal", ErrTotalChanged}, {"repeatedCursor", ErrInvalidPagination}, {"quota", ErrResultLimit}, {"retry", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tester, e := NewRestrictedTester(false, base)
-			if e != nil {
-				t.Fatal(e)
-			}
+			tester := NewTester(false)
 			paging := Pagination{Mode: "offset", Key: "id", SizeKey: "limit", Size: 2, Strict: true, Total: "total", Snapshot: "snapshot"}
 			cfg := Config{BaseURL: base, RecordsPath: "records", Options: Options{Pagination: paging, CursorParameter: "after"}}
 			if test.name == "tooMany" {
@@ -282,10 +276,7 @@ func TestOperatorMetricPages(t *testing.T) {
 	defer db.Close()
 	const base = "https://api.example.invalid/v1"
 	const data = `with d as (select n id,(n-1)%1002+1 obj, ((n-1)/1002)%13+1 m, (n-1)/13026+1 k from generate_series(1,52104) n), sales as (select id,obj,m,to_char(date '2025-01-01'+(m-1)*interval '1 month','YYYY-MM') period,obj*m*k amount from d) `
-	tester, e := NewRestrictedTester(false, base)
-	if e != nil {
-		t.Fatal(e)
-	}
+	tester := NewTester(false)
 	cfg := Config{BaseURL: base, RecordsPath: "records", Options: Options{CursorParameter: "offset", Pagination: Pagination{Mode: "offset", Total: "total", Key: "id", Immutable: true, Strict: true, SizeKey: "size", Size: 499}}}
 	tester.client.Transport = apiTestTransport(func(req *http.Request) (*http.Response, error) {
 		pos, _ := strconv.Atoi(req.URL.Query().Get("offset"))
@@ -375,10 +366,7 @@ func TestOperatorSnapshotScope(t *testing.T) {
 	}
 	defer db.Close()
 	const base = "https://api.example.invalid/v1"
-	tester, e := NewRestrictedTester(false, base)
-	if e != nil {
-		t.Fatal(e)
-	}
+	tester := NewTester(false)
 	cfg := Config{BaseURL: base, RecordsPath: "records", Options: Options{CursorParameter: "offset", Pagination: Pagination{Mode: "offset", Total: "total", SizeKey: "size", Size: 512, Snapshot: "snapshot", Strict: true}}}
 	epoch := 1
 	tester.client.Transport = apiTestTransport(func(req *http.Request) (*http.Response, error) {

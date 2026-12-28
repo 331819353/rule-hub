@@ -69,7 +69,7 @@ func NewResultTarget(cfg Config) (ResultTarget, error) {
 	if err != nil {
 		return ResultTarget{}, err
 	}
-	if !SharedBusinessTarget(cfg) {
+	if !BusinessConnector(cfg.ConnectorType) {
 		return ResultTarget{}, ErrUnsupported
 	}
 	return ResultTarget{config: cfg}, nil

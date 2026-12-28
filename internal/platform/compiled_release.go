@@ -151,7 +151,7 @@ func (d chainDictionary) designInput(rq *request, cfg engine.Config, review *rul
 func canPushRollup(cfg engine.Config, b registeredTable, g grant, src sourceRegistration) bool {
 	return b.Asset == nil && b.Registration != nil && b.Registration.API == nil && len(b.Registration.Organizations) == 0 && b.Table.OrganizationFieldID == "" && len(g.Organizations) == 0 &&
 		cfg.DataScope.FixedFilter == nil && len(cfg.Parameters()) == 0 && len(cfg.UnifiedParameterBindings) == 0 && len(cfg.DerivedFields) == 0 && len(cfg.LogicRules) == 0 && len(cfg.StyleRules) == 0 &&
-		src.Connection != nil && dbconnection.SharedBusinessTarget(*src.Connection)
+		src.Connection != nil && dbconnection.BusinessConnector(src.Connection.ConnectorType)
 }
 
 // buildBlocks 将相同的聚合输入合并。每个块准确记录来源规则与数据集对应关系，避免重复读表。

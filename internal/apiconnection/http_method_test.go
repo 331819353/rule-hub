@@ -40,10 +40,7 @@ func TestSourceAPIHTTPMethods(t *testing.T) {
 // TestSourceAPISend 验证测试与正式读共用方法、请求体和查询参数，且失败的 POST 不会自动重放。
 func TestSourceAPISend(t *testing.T) {
 	const base = "https://reports.example.invalid/api"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	cfg := Config{BaseURL: base, Method: "post", AuthType: "standard", AuthPrefix: "Bearer", Options: Options{ResultPath: "orders"}}
 	cred := Credentials{RequestBody: `{"amount":12345678901234567890}`, QueryParams: "region=private", Token: "sample"}
 	if desc := tester.DescribeTestRequest(cfg, cred); desc != "POST "+base+"/orders（含 JSON 请求体）（带固定查询参数 region）" {
@@ -77,13 +74,10 @@ func TestSourceAPISend(t *testing.T) {
 	}
 }
 
-// TestSourceAPIBaseURL 区分经授权的 HTTP 应答和网络失败，不转发业务信息或跟随重定向。
+// TestSourceAPIBaseURL 区分 HTTP 应答和网络失败，不转发业务信息或跟随重定向。
 func TestSourceAPIBaseURL(t *testing.T) {
 	const base = "https://reports.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	calls, status := 0, 0
 	var transportErr error
 	tester.client.Transport = apiTestTransport(func(r *http.Request) (*http.Response, error) {
@@ -99,12 +93,12 @@ func TestSourceAPIBaseURL(t *testing.T) {
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://other.example.invalid/"}}, Body: http.NoBody}, nil
 	})
-	for _, input := range []string{base + "?key=value", base + "/other", "http://reports.example.invalid/v1", ""} {
+	for _, input := range []string{base + "?key=value", "http://reports.example.invalid/v1", ""} {
 		_, err := tester.CheckBaseURL(t.Context(), input)
 		assertField(t, err, "/baseUrl")
 	}
 	if calls != 0 {
-		t.Fatal("unapproved destination contacted")
+		t.Fatal("invalid destination contacted")
 	}
 	for _, status = range []int{204, 302, 401, 403, 404, 405, 503} {
 		calls = 0

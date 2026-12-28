@@ -12,13 +12,10 @@ import (
 	"rulehub/internal/engine"
 )
 
-// TestAPIEnableAfterEdit 停用时只保存修改。启用时若基址不再获准，不能继续使用旧端点或丢失待验证状态。
+// TestAPIEnableAfterEdit 停用时只保存修改。启用时若基址未通过校验，不能继续使用旧端点或丢失待验证状态。
 func TestAPIEnableAfterEdit(t *testing.T) {
-	const base = "https://reports.example.invalid"
-	tester, err := apiconnection.NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	const base = "http://127.0.0.1/reports"
+	tester := apiconnection.NewTester(true)
 	s := &Server{apiTester: tester}
 	cfg, err := tester.Validate(apiconnection.Config{BaseURL: base, RecordsPath: "rows"})
 	if err != nil {
@@ -39,10 +36,8 @@ func TestAPIEnableAfterEdit(t *testing.T) {
 	if !pending.PendingRefresh || !pending.FollowsSource || pending.API.Path != "" || !tenant.Sources[src.ID].Disabled {
 		t.Fatal("disabled edit did not preserve the old mapping for validation")
 	}
-	s.apiTester, err = apiconnection.NewRestrictedTester(false, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 企业入口要求 HTTPS，校验在发出请求前失败。
+	s.apiTester = apiconnection.NewTester(false)
 	rq.r = httptest.NewRequest("POST", "/", nil)
 	if _, _, err := s.sources(rq, []string{"sources", src.ID, "enable"}); err == nil || asProblem(err).Field != "/baseUrl" ||
 		!tenant.Sources[src.ID].Disabled || !reflect.DeepEqual(tenant.ResultRegistrations[entry.Table.ID], pending) {
@@ -120,14 +115,11 @@ func TestAPIRefreshKeepsRegistration(t *testing.T) {
 	}
 }
 
-// TestAPIUnauthorizedRefresh 不触碰凭据或上游，确认已有登记不能遮盖未授权错误，仍可查看历史元数据。
-func TestAPIUnauthorizedRefresh(t *testing.T) {
-	tester, err := apiconnection.NewRestrictedTester(true, "https://allowed.example.invalid")
-	if err != nil {
-		t.Fatal(err)
-	}
+// TestAPIInvalidRefresh 不触碰凭据或上游，确认已有登记不能遮盖地址校验错误，仍可查看历史元数据。
+func TestAPIInvalidRefresh(t *testing.T) {
+	tester := apiconnection.NewTester(false)
 	s := &Server{apiTester: tester}
-	src := sourceRegistration{ID: "src", Name: "报表", OwnerID: "owner", API: &apiconnection.Config{BaseURL: "https://blocked.example.invalid"}}
+	src := sourceRegistration{ID: "src", Name: "报表", OwnerID: "owner", API: &apiconnection.Config{BaseURL: "http://blocked.example.invalid"}}
 	entry := reinferEntry()
 	entry.Table.SourceID = src.ID
 	tenant := &tenantState{Sources: map[string]sourceRegistration{src.ID: src}, ResultRegistrations: map[string]resultRegistration{entry.Table.ID: entry}}
@@ -135,8 +127,8 @@ func TestAPIUnauthorizedRefresh(t *testing.T) {
 		w: httptest.NewRecorder(), r: httptest.NewRequest("POST", "/", strings.NewReader(`{"refresh":true}`))}
 	rq.r.Header.Set("Content-Type", "application/json")
 	settings := sourceConnection{API: src.API}
-	if summary := s.sourceSummary(rq, src, settings); summary["apiAuthorized"] != false || slices.Contains(summary["capabilities"].([]string), "source.registerResults") {
-		t.Fatal("unapproved source advertised as usable")
+	if summary := s.sourceSummary(rq, src, settings); slices.Contains(summary["capabilities"].([]string), "source.registerResults") {
+		t.Fatal("invalid source advertised as usable")
 	}
 	if _, _, err := s.ensureSourceDatasets(rq, src, settings); err == nil || asProblem(err).Field != "/baseUrl" {
 		t.Fatalf("cached dataset masked a failed refresh: %v", err)
@@ -209,10 +201,7 @@ func TestAPIRequestFields(t *testing.T) {
 	if err != nil || settings.API.Method != "POST" || credentials.RequestBody != *input.RequestBody {
 		t.Fatal("request method or JSON lost")
 	}
-	tester, err := apiconnection.NewRestrictedTester(false, base)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(false)
 	s := &Server{apiTester: tester}
 	src := sourceRegistration{OwnerID: "owner", API: settings.API, RequestBodyConfigured: true}
 	rq := &request{account: session{user: "owner"}, ownerMode: true, tenant: &tenantState{}}
@@ -250,20 +239,17 @@ func TestAPIRequestFields(t *testing.T) {
 	}
 }
 
-// TestAPIRequestProbePermissions 确认探测仅接受独立基址。无管理权限、空授权和混入凭据时均不得发出请求。
+// TestAPIRequestProbePermissions 确认探测仅接受独立基址。无管理权限、地址不合要求和混入凭据时均不得发出请求。
 func TestAPIRequestProbePermissions(t *testing.T) {
-	tester, err := apiconnection.NewRestrictedTester(true, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(false)
 	s := &Server{apiTester: tester}
 	for _, tc := range []struct {
 		owner              bool
 		input, code, field string
 	}{
 		{false, "{}", "FORBIDDEN", ""},
-		{true, `{"baseUrl":"https://unapproved.invalid"}`, "INVALID_REQUEST", "/baseUrl"},
-		{true, `{"baseUrl":"https://unapproved.invalid","token":"private"}`, "INVALID_REQUEST", ""},
+		{true, `{"baseUrl":"http://unapproved.invalid"}`, "INVALID_REQUEST", "/baseUrl"},
+		{true, `{"baseUrl":"http://unapproved.invalid","token":"private"}`, "INVALID_REQUEST", ""},
 	} {
 		rq := &request{tenant: &tenantState{}, ownerMode: tc.owner, w: httptest.NewRecorder(),
 			r: httptest.NewRequest("POST", "/", strings.NewReader(tc.input))}

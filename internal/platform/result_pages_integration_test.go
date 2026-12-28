@@ -114,10 +114,7 @@ func TestDataServicePages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tester, err := apiconnection.NewRestrictedTester(true, os.Getenv("RULEHUB_HTTP_API_BASES"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(true)
 	s, err := New(ctx, db, tester, secret, nil, nil)
 	if err != nil {
 		t.Fatal(err)

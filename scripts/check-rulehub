@@ -45,9 +45,9 @@ if [ ! -S "$socket" ]; then
 fi
 export RULEHUB_DATAFUSION_SOCKET="$socket" RULEHUB_TEST_DATAFUSION_SOCKET="$socket"
 # 覆盖连接校验、入参、推断、权限和错误传播。旧版监听 HTTP 端口的用例仍不执行。
-go test -count=1 ./internal/apiconnection -run '^Test(RestrictedAPI|SourceAPI|Normalize|HaierIAMConfiguration|RejectUnsafe|PublicAPI|Fixed|SelectedInputs|ResolveQuery|QueryInputs|ConfiguredQuery|DeclaredInputs|BindingsMust|InferColumns|ChooseSortKey|FlattenedRecords|CollectSampleValues)'
+go test -count=1 ./internal/apiconnection -run '^Test(APIAddress|SourceAPI|Normalize|HaierIAMConfiguration|RejectUnsafe|PublicAPI|Fixed|SelectedInputs|ResolveQuery|QueryInputs|ConfiguredQuery|DeclaredInputs|BindingsMust|InferColumns|ChooseSortKey|FlattenedRecords|CollectSampleValues)'
 go test -count=1 ./internal/datafusion
-go test -count=1 ./cmd/rulehub ./internal/sharedservices ./internal/engine ./internal/dbconnection ./internal/platform -skip '^Test(ConnectionErrorsDoNotExposeCredentials|OracleProbeRespectsCancellation|ConfiguredRemoteDatabase|UpstreamStatusesMap|FetchAPIResult|PartialScan|CompleteReadStillFailsOnALaterPage|FieldTypeValidationNamesTheFailingField)'
+go test -count=1 ./cmd/rulehub ./internal/sharedservices ./internal/engine ./internal/dbconnection ./internal/platform -skip '^Test(UpstreamStatusesMap|FetchAPIResult|PartialScan|CompleteReadStillFailsOnALaterPage|FieldTypeValidationNamesTheFailingField)'
 # 只构建受版本管理的包，output/ 等本机留存目录里的历史 Go 文件不参与。
 # 容器内仓库目录的所有者与当前用户不同，Git 拒绝读取版本信息；这里只检查能否编译，不需要写入版本。
 go build -buildvcs=false ./cmd/... ./internal/...

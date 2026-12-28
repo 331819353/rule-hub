@@ -53,7 +53,7 @@ func TestRemoteMySQLRequiresVerifiedTLS(t *testing.T) {
 }
 
 func TestConnectionErrorsDoNotExposeCredentials(t *testing.T) {
-	for _, connector := range []string{"postgresql", "mysql", "starrocks", "oracle"} {
+	for _, connector := range []string{"mysql", "starrocks", "oracle"} {
 		t.Run(connector, func(t *testing.T) {
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
@@ -197,8 +197,9 @@ func TestOracleProbeRespectsCancellation(t *testing.T) {
 	}
 }
 
+// TestConfiguredRemoteDatabase 确认任意远程地址都能进入连接测试与目录读取，不受部署白名单限制。上下文已取消，不发起连接。
 func TestConfiguredRemoteDatabase(t *testing.T) {
-	for _, connector := range []string{"postgresql", "oracle", "mysql", "starrocks"} {
+	for _, connector := range []string{"oracle", "mysql", "starrocks"} {
 		t.Run(connector, func(t *testing.T) {
 			cfg := Config{ConnectorType: connector, Host: "warehouse.example", Port: 16400, Database: "results", Username: "reader"}
 			target, err := NewResultTarget(cfg)

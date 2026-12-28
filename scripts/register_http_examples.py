@@ -55,7 +55,7 @@ def check_example(client, base, config):
     code = config["code"]
     path = f"{base}/sources/{code}"
     saved = client.admin("GET", path)
-    require(saved["apiAuthorized"] and saved["status"] == "active" and
+    require(saved["status"] == "active" and
             saved["requestBodyConfigured"] == ("requestBody" in config) and
             all(saved.get(k) == config[k] for k in ("connectorType", "method", "authType", "baseUrl", "recordsPath")),
             code + " source settings")
@@ -73,13 +73,13 @@ def check_example(client, base, config):
 
 
 def main():
-    """先检查本地管理员、基址授权、共享表和保留编码，全部通过后才按需新增，不删除任何对象。"""
+    """先检查本地管理员、共享表和保留编码，全部通过后才按需新增，不删除任何对象。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="register missing examples")
     args = parser.parse_args()
     client = Client("http://127.0.0.1:18080")
     session = client.login()
-    require(session["httpApiEnabled"] and not session["haierIAMConfigured"] and session["user"]["role"] == "admin"
+    require(not session["haierIAMConfigured"] and session["user"]["role"] == "admin"
             and session["contentScope"] == "tenant_support_a", "local Rule Hub test profile")
     base = "/records/" + session["contentScope"]
     collection = base + "/sources"

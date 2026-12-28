@@ -47,7 +47,7 @@ var (
 // TokenEndpoint 描述动态令牌的获取方式。令牌请求内容（client_secret、账号密码等）
 // 属于凭据，保存在 Credentials.Token 中加密存储，不出现在本结构里。
 type TokenEndpoint struct {
-	// URL 为令牌接口的完整地址，须与 Base URL 同源，或本身已列入授权基址。
+	// URL 为令牌接口的完整地址，可以与 Base URL 不同源。
 	URL string `json:"url,omitempty"`
 	// Method 为 POST（默认）或 GET。GET 时令牌请求内容作为查询串发送。
 	Method string `json:"method,omitempty"`
@@ -224,23 +224,6 @@ func validateAuthCredentials(cfg Config, credentials Credentials) error {
 	return nil
 }
 
-// tokenEndpointAllowed 要求令牌接口与 Base URL 同源，或本身就是已授权的基址，
-// 避免令牌请求中的密钥被发往未经授权的主机。
-func (p *Tester) tokenEndpointAllowed(cfg Config) bool {
-	address, err := url.Parse(cfg.TokenEndpoint.URL)
-	if err != nil {
-		return false
-	}
-	base, err := url.Parse(cfg.BaseURL)
-	if err != nil {
-		return false
-	}
-	if address.Scheme == base.Scheme && address.Host == base.Host {
-		return true
-	}
-	return p.approved == nil || p.approved[address.String()]
-}
-
 // cachedToken 是一次令牌请求的结果：请求头令牌或需转发的 Cookie。
 type cachedToken struct {
 	value   string
@@ -289,9 +272,6 @@ func (p *Tester) accessToken(ctx context.Context, cfg Config, credentials Creden
 // requestToken 请求令牌接口。只跟随响应中的令牌字段或 Set-Cookie，不跟随重定向。
 func (p *Tester) requestToken(ctx context.Context, cfg Config, credentials Credentials) (cachedToken, error) {
 	endpoint := cfg.TokenEndpoint
-	if !p.tokenEndpointAllowed(cfg) {
-		return cachedToken{}, invalid("/tokenEndpoint/url", "令牌接口须与 Base URL 同源，或已列入授权基址")
-	}
 	target, err := url.Parse(endpoint.URL)
 	if err != nil {
 		return cachedToken{}, ErrConnectionFailed

@@ -94,7 +94,7 @@ func Check(ctx context.Context, cfg Config, password string) error {
 	if err != nil {
 		return err
 	}
-	if !SharedBusinessTarget(cfg) {
+	if !BusinessConnector(cfg.ConnectorType) {
 		return ErrUnsupported
 	}
 	if len(password) == 0 || len(password) > 4096 || strings.ContainsRune(password, 0) {
@@ -274,12 +274,12 @@ func mysqlOptions(cfg Config, password string) *mysql.Config {
 	options.Net, options.Addr = "tcp", networkAddress(cfg.Host, cfg.Port)
 	options.DBName, options.User, options.Passwd = cfg.Database, cfg.Username, password
 	options.TLS = verifiedTLS(cfg.Host)
-	// 共用 StarRocks 的 MySQL 协议端口不启用 TLS。仅对白名单内的实例放行，须经本机或专用网络访问。
-	if SharedBusinessTarget(cfg) && cfg.ConnectorType == "starrocks" {
+	// 共用 StarRocks 的 MySQL 协议端口不启用 TLS。仅对已识别的共用实例放行，其他远程地址仍须通过 TLS 校验。
+	if trustedInstance(cfg) && cfg.ConnectorType == "starrocks" {
 		options.TLS = nil
 	}
 	// 共用 MySQL 使用自动签发的无域名证书。使用预先核对的服务端证书指纹替代域名验证。
-	if SharedBusinessTarget(cfg) && cfg.ConnectorType == "mysql" && !isLoopback(cfg.Host) {
+	if trustedInstance(cfg) && cfg.ConnectorType == "mysql" && !isLoopback(cfg.Host) {
 		pin := os.Getenv("RULEHUB_MYSQL_CERT_SHA256")
 		if len(pin) == 64 {
 			options.TLS = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {

@@ -1,6 +1,6 @@
 import { Database } from 'lucide-react'
 import { type ComponentProps, type ReactNode, lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
-import { admin, arrayValue, collect, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type Source, type SourceTable } from './api'
+import { admin, arrayValue, isAPITable, objectValue, textValue, withBase, type JsonObject, type QueryInputFormat, type SourceTable } from './api'
 import { DesignMarkdown } from './DesignMarkdown'
 import { businessQueryInputs, inputFormatHint, queryInputLabel } from './FixedQueryInputs'
 import { type ParameterAsset, unitParameterBindings } from './parameterAssetConfig'
@@ -328,9 +328,8 @@ function DatasetAPIInputFilters({ base, dataset, table, assets, localParameters,
  * 候选为目录中全部已生效的业务数据集（跨来源），选中后由数据集自身带出所属来源；
  * 当前已绑定的物理标识或旧修订仍保留在候选中，供历史配置继续运行。
  */
-function DatasetTargetField({ dataset, knownSources, tables, table, readOnly, patch }: {
+function DatasetTargetField({ dataset, tables, table, readOnly, patch }: {
   dataset: SceneDataset
-  knownSources: Source[]
   tables: SourceTable[]
   table?: SourceTable
   readOnly: boolean
@@ -343,7 +342,6 @@ function DatasetTargetField({ dataset, knownSources, tables, table, readOnly, pa
   const term = search.trim().toLowerCase()
   const visible = choices.filter(item => item.tableId === dataset.tableId ||
     [item.name, item.assetCode, item.sourceName].some(value => value?.toLowerCase().includes(term)))
-  const source = knownSources.find(item => item.sourceId === dataset.sourceId)
   /** 按数据集标识找到目录条目，同时写入其所属来源，保持 sourceId 与 tableId 一致。 */
   function choose(tableId: string) {
     const picked = choices.find(item => item.tableId === tableId)
@@ -359,7 +357,6 @@ function DatasetTargetField({ dataset, knownSources, tables, table, readOnly, pa
       </option>)}
     </Select>
     {!readOnly && !choices.length && <Guidance>暂无可用数据集。请先在数据集目录建立定义。</Guidance>}
-    {source?.apiAuthorized === false && <Guidance tone="warning">接口尚未获准访问。</Guidance>}
   </>
 }
 
@@ -372,11 +369,6 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
   loadFieldValues?: DatasetValueLoader
 }) {
   const tables = tableResult.data ?? []
-  const allSources = useLoad(
-    signal => base && csrf ? collect<Source>(base + '/sources', signal) : Promise.resolve([] as Source[]),
-    `${base}/all-active-sources/${Boolean(csrf)}`,
-  )
-  const activeSources = useMemo(() => (allSources.data ?? []).filter(s => s.status !== 'disabled'), [allSources.data])
   const datasets = sceneDatasets(config, tables)
   const localParameters = arrayValue<SceneLocalParameter>(config.localParameters)
   const legacyTable = textValue(objectValue(config.dataScope).tableId)
@@ -441,7 +433,6 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
     <div className="fields">
       {tableResult.loading && !tables.length && <Loading label="正在读取可用数据集" />}
       <ErrorNotice error={tableResult.error} retry={tableResult.reload} />
-      <ErrorNotice error={allSources.error} retry={allSources.reload} />
       {!readOnly && <dialog className="dialog dialog-panes" ref={picker} aria-labelledby={pickerTitle}>
         <DialogHeading id={pickerTitle}>批量添加数据集</DialogHeading>
         <div className="fields dialog-body">
@@ -502,7 +493,7 @@ export function SceneDatasets({ config, change, readOnly, tableResult, assets, b
             onChange={event => patch({ name: event.target.value.trim() ? event.target.value : undefined })} />
           {misleading && <Guidance tone="warning">别名与另一个数据集「{alias}」同名，实际引用的是「{table.name}」。{!readOnly && <> <Button className="compact-button" onClick={() => patch({ name: undefined })}>改用原名称</Button></>}</Guidance>}
           <DatasetTargetField dataset={dataset}
-            knownSources={activeSources} tables={tables} table={table} readOnly={readOnly} patch={patchTarget} />
+            tables={tables} table={table} readOnly={readOnly} patch={patchTarget} />
           {missing.length > 0 && <ErrorNotice error={new Error('当前数据集缺少筛选条件引用的字段，请更新筛选条件。')} />}
           {!!table?.fields?.length && <DatasetUniqueKey label={name} fields={table.fields} value={dataset.uniqueKey ?? []} readOnly={readOnly}
             change={uniqueKey => patch({ uniqueKey: uniqueKey.length ? uniqueKey : undefined })} />}

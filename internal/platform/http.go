@@ -353,7 +353,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.tasksInFlight.end()
 	}
-	// 本机演示只接入显式授权的数据库查询接口，不恢复旧的内置样例。
+	// 本机演示只在测试登录构建中接入固定的数据库查询接口，不恢复旧的内置样例。
 	if fixtureLoginEnabled && strings.HasPrefix(r.URL.Path, httpDemoPrefix) {
 		s.serveHTTPDemo(rq)
 		return
@@ -567,7 +567,6 @@ func (s *Server) adminRequest(rq *request) (any, int, error) {
 		}
 		value := s.sessionView(account)
 		value["haierIAMConfigured"] = s.haierIAM != nil
-		value["httpApiEnabled"] = s.apiTester.HasEndpoints()
 		return value, 200, nil
 	case "/auth/logout":
 		if rq.r.Method != http.MethodPost {

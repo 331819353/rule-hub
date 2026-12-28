@@ -1,5 +1,5 @@
 import { Activity, Cable, ChevronRight, Power, Settings2, Table2, Database, Layers3, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { createContext, Fragment, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { FixedQueryInputs, businessQueryInputs, inputFormatLabels, parseFixedQuery, queryInputLabel } from './FixedQueryInputs'
 import { APIError, admin, adminPath, collect, ensureSourceDatasets, formatTime, listSourceDatasets, permitted, recordPath, type BaseURLCheck, type OracleProtocol, type QueryInputFormats, type Source, type SourceAuthType, type SourceAuthIn, type BodyFormat, type TokenEndpoint, type SourceConnectionTest, type SourceMethod, type SourceTable } from './api'
 import { OwnerTransfer } from './WorkspaceAdmin'
@@ -10,10 +10,7 @@ import { PagingFields, pagingSummary, type PagingDraft } from './PagingFields'
 import { inspectAPIRequest } from './apiSourceDraft'
 import { databases, type DatabaseConnector } from './sourceDraft'
 
-const HttpApiEnabled = createContext(false)
-
 type Props = {
-  httpApiEnabled: boolean
   base: string
   root: string
   sourceId?: string
@@ -96,13 +93,8 @@ function SourceTestError({ error, haierIAMConfigured }: { error: unknown; haierI
   </>
 }
 
-/** 统一为列表弹窗、独立创建页与编辑页提供服务端授权状态，仅服务端决定能否访问目标。 */
-export function Sources(props: Props) {
-  return <HttpApiEnabled.Provider value={props.httpApiEnabled}><SourceRoute {...props} /></HttpApiEnabled.Provider>
-}
-
 /** 按当前资源路径选择数据源页面。 */
-function SourceRoute(props: Props) {
+export function Sources(props: Props) {
   if (props.sourceId === 'new') {
     return permitted(props.capabilities, 'source.create') ? <SourceCreate {...props} /> : <>
       <PageHead title="新增数据源" breadcrumb={props.link(props.root + '/sources', '数据源')} />
@@ -201,7 +193,6 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
   const canTest = permitted(allowed, 'source.test')
   const { testing, error, test, clearError } = useSourceTest(path, csrf, check => onUpdate({ ...source, lastTest: check }))
   const api = source.connectorType === 'api'
-  const blocked = api && source.apiAuthorized === false
 
   return <tr hidden={hidden}>
     <th scope="row" className="management-description"><div className="item-name"><span className="item-icon" data-connector={source.connectorType} aria-hidden="true">{api ? <Cable size={17} /> : <Database size={17} />}</span><div>
@@ -210,7 +201,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
     <td data-label="类型"><div className="field-legend"><Badge>{connectorName(source.connectorType)}</Badge>
       {api && <span className="api-method" data-method={source.method}>{source.method ?? 'GET'}</span>}</div></td>
     <td data-label="连接地址" className="source-address"><code>{connectionAddress(source)}</code>{source.database && <small className="subline">{source.database}</small>}</td>
-    <td data-label="启用状态"><Status status={sourceStatus(source)} />{blocked && <small className="subline">基址未授权</small>}</td>
+    <td data-label="启用状态"><Status status={sourceStatus(source)} /></td>
     <td data-label="最近测试" className="source-last-test"><div aria-live="polite"><Status status={testing ? 'testing' : source.lastTest?.status} />
       {!testing && source.lastTest?.testedAt && <small className="subline management-date">{formatTime(source.lastTest.testedAt)}</small>}
       {!testing && !error && source.lastTest?.message && <small className="subline source-test-error">{source.lastTest.message}</small>}
@@ -220,7 +211,7 @@ function SourceRow({ source, base, root, csrf, haierIAMConfigured, link, hidden,
       {!!error && <div className="source-test-error"><SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} /></div>}
     </td>
     {hasActions && <td className="row-actions"><div className="actions management-table-actions">
-      {canTest && <Button className="compact-button" busy={testing} disabled={blocked} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
+      {canTest && <Button className="compact-button" busy={testing} aria-label={'测试连接 ' + source.name + '（' + source.sourceId + '）'}
         onClick={() => { onTestStart(); void test() }}>{!testing && <Cable size={16} aria-hidden="true" />}{testing ? '测试中…' : '测试'}</Button>}
       {permitted(allowed, 'source.edit') && <EditSource source={source} base={base} csrf={csrf} canTest={canTest} haierIAMConfigured={haierIAMConfigured} disabled={testing} compact
         onSavedTest={check => { clearError(); onUpdate({ ...source, lastTest: check }) }}
@@ -272,19 +263,17 @@ type ConnectionFieldProps = {
   readOnly: boolean
 }
 
-/** 新连接只提供本机已配置的业务实例。切换类型时清空凭据，避免带入上一实例的密码。 */
-function sharedDatabaseFields(connectorType: DatabaseConnector) {
-  const oracle = connectorType === 'oracle'
+/** 新连接只预填类型的默认端口，地址与账号由用户填写。切换类型时清空凭据，避免带入上一实例的密码。 */
+function blankDatabaseFields(connectorType: DatabaseConnector) {
   return {
-    connectorType, host: 'mock-' + connectorType, port: databases[connectorType].port,
-    database: oracle ? 'FREEPDB1' : 'mock_data', username: oracle ? 'MOCK_APP' : 'mock_app',
-    schema: oracle ? 'MOCK_APP' : '', oracleProtocol: (oracle ? 'tcp' : '') as OracleProtocol, password: '',
+    connectorType, host: '', port: databases[connectorType].port, database: '', username: '', schema: '',
+    oracleProtocol: (connectorType === 'oracle' ? 'tcp' : '') as OracleProtocol, password: '',
   }
 }
 
-/** 编辑保留已登记的连接信息，新增从共用 Oracle 开始。 */
+/** 编辑保留已登记的连接信息，新增默认选择 Oracle。 */
 function initialFields(source?: Source): ConnectionFields {
-  const defaults = sharedDatabaseFields('oracle')
+  const defaults = blankDatabaseFields('oracle')
   return {
     code: source?.sourceId ?? '',
     name: source?.name ?? '',
@@ -402,12 +391,10 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
   const name = fields.name.trim()
   const nameTooLong = Array.from(name).length > 100
   const api = fields.connectorType === 'api'
-  const endpointsEnabled = useContext(HttpApiEnabled)
   const initial = initialFields(source)
   const address = apiAddress(fields)
   const savedPath = source ? sourceHref(base, source.sourceId) : undefined
   const baseChanged = !!source && address.baseUrl !== initial.baseUrl
-  const lockedApi = api && (!endpointsEnabled || !baseChanged && source?.apiAuthorized === false)
   const request = inspectAPIRequest(address.baseUrl, fields)
   // 保留服务端返回的 URL 编码，避免编辑其他参数时把 %26、%2B 或 %23 还原成分隔符。
   const savedQuery = useLoad(signal => source?.connectorType === 'api' && source.queryParamsConfigured && savedPath
@@ -441,9 +428,9 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
     : !!fields.host.trim() && !!fields.database.trim() && !!fields.username.trim() && validPort(fields.port)
   const sourcesPath = base + '/sources'
   const savedTestPath = savedPath && !connectionChanged && !secretsChanged && headers.valid ? savedPath + '/test' : undefined
-  const readyToTest = !lockedApi && !baseFailed && (!!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret)))
+  const readyToTest = !baseFailed && (!!savedTestPath || (ready && !secretTooLong && (!secretRequired || !!secret)))
   const writeConnection = !source || settingsChanged || secretsChanged
-  const canSave = !lockedApi && !baseFailed && !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
+  const canSave = !baseFailed && !!name && !nameTooLong && !codeInvalid && (writeConnection || name !== source?.name)
     && (!api || headers.valid) && (!writeConnection || ready && !secretTooLong && (!secretRequired || !!secret))
   const fieldPath = error instanceof APIError ? error.body.field : undefined
 
@@ -543,7 +530,7 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
             const reset = { ...initialFields(), code: fields.code, name: fields.name, queryParams: undefined }
             change(connectorType === 'api'
               ? { ...reset, connectorType, host: '', database: '', username: '', schema: '', port: '', oracleProtocol: '' }
-              : { ...reset, ...sharedDatabaseFields(connectorType as DatabaseConnector) })
+              : { ...reset, ...blankDatabaseFields(connectorType as DatabaseConnector) })
           }}>
           {fields.connectorType !== 'api' && !Object.hasOwn(databases, fields.connectorType) && <option value={fields.connectorType}>{connectorName(fields.connectorType)}</option>}
           {/* 类型数量少，直接平铺类型值，不再分组。 */}
@@ -560,11 +547,10 @@ function ConnectionForm({ source, base, csrf, canTest, haierIAMConfigured, onSav
       </section>
       <section className="fields connection-settings">
       <h3>{api ? '请求与认证' : '连接与凭据'}</h3>
-      {lockedApi && <Guidance tone="warning"><p role="status">{endpointsEnabled ? '此接口基址尚未授权。' : 'HTTP API 暂未开通外部端点。'}可填写并预览请求配置。请联系管理员授权不含查询参数的完整 Base URL 后再测试或保存。</p></Guidance>}
       {api
         ? <APIConnectionFields {...fieldProps} source={source} baseChanged={baseChanged} validHeaders={headers.valid} haierIAMConfigured={haierIAMConfigured}
             probe={canTest && fields.authType !== 'haier_iam' && <BaseURLProbe key={address.baseUrl}
-              base={base} csrf={csrf} baseUrl={address.baseUrl} disabled={readOnly || lockedApi || !!request.issues.baseUrl}
+              base={base} csrf={csrf} baseUrl={address.baseUrl} disabled={readOnly || !!request.issues.baseUrl}
               onFailure={setBaseFailed}
               onBusy={busy => busy ? begin('probe') : finish()} />}
             request={request} queryInvalid={!!draftQuery.error} savedQueryText={queryText}
@@ -646,7 +632,7 @@ function BaseURLProbe({ base, csrf, baseUrl, disabled, onBusy, onFailure }: {
   const controller = useRef<AbortController | null>(null)
   useEffect(() => () => controller.current?.abort(), [])
 
-  /** 仅提交基址。未授权、网络失败和收到非 2xx 应答使用不同提示，均不写入最近业务测试。 */
+  /** 仅提交基址。地址无效、网络失败和收到非 2xx 应答使用不同提示，均不写入最近业务测试。 */
   async function verify() {
     if (busy || disabled || !baseUrl) return
     const task = new AbortController()
@@ -886,7 +872,7 @@ function APIConnectionFields({ fields, change, fieldPath, readOnly, source, prob
             </Select>
             <TextInput label="令牌接口地址" name="tokenUrl" type="url" required value={tokenEndpoint.url ?? ''} readOnly={readOnly} spellCheck={false}
               placeholder="https://api.example.com/oauth/token" aria-invalid={fieldPath?.startsWith('/tokenEndpoint/url')}
-              hint="须与 Base URL 同源，或由管理员单独授权。"
+              hint="可使用与 Base URL 不同的地址。企业环境须使用 HTTPS。"
               onChange={event => changeToken({ url: event.target.value })} />
           </div>
           <div className="field-grid management-pair">
@@ -1174,7 +1160,6 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
   const [updated, setUpdated] = useState<Source>()
   const source = updated ?? result.data
   const allowed = source ? sourcePermissions(source, capabilities) : []
-  const blocked = source?.connectorType === 'api' && source.apiAuthorized === false
   const { testing, error, test, clearError } = useSourceTest(path, csrf, check => {
     if (source) setUpdated({ ...source, lastTest: check, datasetMessage: undefined, datasetNotes: undefined })
     if (check.status !== 'failed') setFeedback((check.generatedTableId
@@ -1198,7 +1183,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
             clearError()
             setFeedback('连接配置已保存。')
           }} />}
-        {permitted(allowed, 'source.test') && <Button primary busy={testing} disabled={blocked} onClick={() => {
+        {permitted(allowed, 'source.test') && <Button primary busy={testing} onClick={() => {
           setFeedback('')
           void test()
         }}>{!testing && <Cable size={17} aria-hidden="true" />}{testing ? '正在测试…' : '测试连接'}</Button>}
@@ -1213,7 +1198,6 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
       </>} />
     <SourceTestError error={error} haierIAMConfigured={haierIAMConfigured} />
     {feedback && <Success>{feedback}</Success>}
-    {blocked && <Guidance tone="warning">此基址尚未授权。当前显示已保存的连接与字段，测试、同步和取数需先授权。</Guidance>}
     <GenerateNotes notes={source?.datasetNotes ?? source?.lastTest?.generateNotes} />
     {result.loading && <Loading />}
     <ErrorNotice error={result.error} retry={result.reload} />
@@ -1229,7 +1213,7 @@ function SourceDetail({ base, root, sourceId, csrf, capabilities, haierIAMConfig
           ]} />
           {source.connectorType === 'api' && source.authType !== 'haier_iam' && source.baseUrl && permitted(allowed, 'source.test') &&
             <div className="api-saved-probe"><BaseURLProbe key={source.baseUrl} base={base} csrf={csrf} baseUrl={source.baseUrl}
-              disabled={blocked || testing} /></div>}
+              disabled={testing} /></div>}
           {source.lastTest?.message && <Guidance tone={source.lastTest.status === 'failed' ? 'warning' : 'info'}>{source.lastTest.message}</Guidance>}
         </div>
       </Card>
@@ -1259,7 +1243,7 @@ function SourceDatasetsCard({ base, root, csrf, source, link }: {
   const [loadingSchemaKey, setLoadingSchemaKey] = useState('')
   const api = source.connectorType === 'api'
   const disabled = source.status === 'disabled'
-  const canSync = api && !disabled && source.authType !== 'haier_iam' && source.apiAuthorized !== false
+  const canSync = api && !disabled && source.authType !== 'haier_iam'
   // 同一数据源刷新时保留表格与筛选框，直到新目录完整返回。首次进入仍显示加载提示。
   const datasets = useLoad(
     signal => disabled ? Promise.resolve([] as SourceTable[]) : listSourceDatasets(base, source.sourceId, '', signal),

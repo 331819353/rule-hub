@@ -63,7 +63,7 @@ func (target ResultTarget) runPilot(ctx context.Context, password, profile, peri
 	tables := OraclePilotTables(profile)
 	_, hasRevenue := bindings["revenue"]
 	revenueOnly := frozen != nil && len(bindings) == 1 && hasRevenue && tables["revenue"] != ""
-	if !SharedBusinessTarget(target.config) || target.config.ConnectorType != "oracle" || len(tables) == 0 || !revenueOnly && len(bindings) != len(tables) {
+	if target.config.ConnectorType != "oracle" || len(tables) == 0 || !revenueOnly && len(bindings) != len(tables) {
 		return nil, ErrUnsupported
 	}
 	blocks, err := compileOraclePilot(profile, period)
@@ -94,7 +94,7 @@ func (target ResultTarget) runPilot(ctx context.Context, password, profile, peri
 	err = withOracleResult(ctx, target.config, password, func(q oracleQuery) error {
 		for ds, name := range tables {
 			b := bindings[ds]
-			if !SharedSchema("oracle", b.Relation.Schema) || b.Relation.Table != name || b.Table.OrganizationFieldID != "" || len(b.Table.Fields) != len(b.Relation.Columns) {
+			if !target.config.OwnsSchema(b.Relation.Schema) || b.Relation.Table != name || b.Table.OrganizationFieldID != "" || len(b.Table.Fields) != len(b.Relation.Columns) {
 				return ErrResultTableChanged
 			}
 			if b.Relation.Query != nil {

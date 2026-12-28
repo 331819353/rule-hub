@@ -17,7 +17,6 @@ services:
         condition: service_healthy
     environment:
       RULEHUB_LOCAL_MODE: "1"
-      RULEHUB_HTTP_API_BASES: ${RULEHUB_HTTP_API_BASES:-}
       RULEHUB_PLAN_USD_PER_MILLION: ${RULEHUB_PLAN_USD_PER_MILLION:-}
       RULEHUB_PUBLIC_ORIGIN: ${RULEHUB_PUBLIC_ORIGIN:-}
       RULEHUB_TRUSTED_PROXIES: ${RULEHUB_TRUSTED_PROXIES:-}
@@ -34,7 +33,7 @@ services:
       RULEHUB_RECOMPUTE: "off"
       RULEHUB_HOST: 0.0.0.0
       RULEHUB_MYSQL_CERT_SHA256: ${RULEHUB_MYSQL_CERT_SHA256:-}
-      # 业务实例的可选目标，每种来源三项同时填写才生效，密码仍在数据源中单独登记。
+      # 共用业务实例的可选标识，只用于 StarRocks 免 TLS 与 MySQL 证书指纹核对，不限制数据源可填写的地址。
       RULEHUB_ORACLE_HOST: ${RULEHUB_ORACLE_HOST:-}
       RULEHUB_ORACLE_USER: ${RULEHUB_ORACLE_USER:-}
       RULEHUB_ORACLE_SCHEMA: ${RULEHUB_ORACLE_SCHEMA:-}

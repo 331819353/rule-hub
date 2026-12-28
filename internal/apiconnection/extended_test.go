@@ -140,16 +140,6 @@ func TestAuthenticationVariants(t *testing.T) {
 	if rows := readAll(t, tester, session, Credentials{Token: `{"username":"alice"}`}, session.ResultEndpoint()); len(rows) != 1 {
 		t.Fatalf("cookie session rows = %d", len(rows))
 	}
-
-	foreign := oauth
-	foreign.TokenEndpoint.URL = "https://idp.example.com/token"
-	restricted, err := NewRestrictedTester(true, base.BaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := restricted.Validate(foreign); err == nil {
-		t.Fatal("token endpoint on another origin must be approved explicitly")
-	}
 }
 
 // TestResponseFormats 覆盖 CSV、NDJSON、SSE、多条与单条 XML（含 SOAP 命名空间）的记录转换与位置识别。

@@ -2,11 +2,15 @@
 
 ## 当前本机部署边界
 
-Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。HTTP API 连接器默认可见。后端在验证、保存、测试和取数前检查 `RULEHUB_HTTP_API_BASES`。仅可加入明确授权的完整基址，多个基址以逗号分隔，不含查询串或凭据。
+Go 服务使用 `RULEHUB_DB_SCHEMA` 指定的项目 Schema 下的 `rulehub_compilation_candidates` 和 `rulehub_plan_calls` 保存限时候选与角色用量。已有历史版本保持原样。HTTP API 连接器默认可用。
 
 MySQL 的共享容器证书没有主机名。在项目 `.env` 中配置 `RULEHUB_MYSQL_CERT_SHA256` 供 Go 核对，外部证书更换后同步更新指纹并重新部署应用。StarRocks 在本机专用网络中使用既有 MySQL 协议端口，不启用 TLS。编制和可选主题模式复用 Go 规则润色模型设置。可用 `RULEHUB_PLAN_USD_PER_MILLION` 配置 JSON 格式的 `input`、`output` 单价。未配置时记录令牌、调用次数和延迟，无法启用金额上限。
 
-业务数据源默认只接受原有的 `mock-*` 实例。使用其他实例时，在 `.env` 中为每种来源同时设置三项：`RULEHUB_MYSQL_HOST`、`_USER`、`_DATABASE`，`RULEHUB_STARROCKS_HOST`、`_USER`、`_DATABASE`，或 `RULEHUB_ORACLE_HOST`、`_USER`、`_SCHEMA`。端口固定为 3306、9030 和 1521，Oracle 服务名固定为 `FREEPDB1`。登记的主机、账号和业务空间须与配置完全相符，缺项或指向系统库、系统 Schema 时配置不生效。`RULEHUB_REDIS_DB` 填写项目分配到的逻辑库编号，范围为 0 至 255。
+业务数据源不设部署白名单。Oracle、MySQL 和 StarRocks 的主机、端口、服务名或库名、账号及 Schema，以及 HTTP API 的 Base URL 和令牌接口地址，都由有数据源管理权限的用户在「数据源管理」填写。旧变量 `RULEHUB_HTTP_API_BASES` 已停用，可从 `.env` 删除。需要限制出站访问时，请在网络或防火墙层配置。
+
+远程 MySQL、StarRocks 和使用 TCPS 的 Oracle 须通过服务器证书与主机名校验，企业入口下的 HTTP API 须使用 HTTPS。只有共用实例使用专用传输设置：StarRocks 免 TLS，MySQL 按证书指纹核对。原有 `mock-*` 实例默认适用。其他共用实例须在 `.env` 中为每种来源同时设置三项：`RULEHUB_MYSQL_HOST`、`_USER`、`_DATABASE`，`RULEHUB_STARROCKS_HOST`、`_USER`、`_DATABASE`，或 `RULEHUB_ORACLE_HOST`、`_USER`、`_SCHEMA`。端口为 3306、9030 和 1521，Oracle 服务名为 `FREEPDB1`，且数据源的主机、账号和业务空间与配置完全相符。缺项或指向系统库、系统 Schema 时配置不生效，该地址按普通远程地址连接。
+
+`RULEHUB_REDIS_DB` 填写项目分配到的逻辑库编号，范围为 0 至 255。
 
 本文说明 Rule Hub 的本地容器编排、环境变量配置、单机容器生产拓扑、发布检查及备份恢复流程。系统组件边界见[项目架构文档](project-architecture.md)，验收回归见[测试文档](test-plan.md)。
 
@@ -141,11 +145,7 @@ python3 scripts/check_freshness.py freshness.json
 
 ## 本机 HTTP API 示例
 
-四个示例使用当前 Rule Hub 的本机测试登录构建、现有应用端口及共享 PostgreSQL 17。正式构建不开放示例路由。每个地址单独授权，保留其他已批准项目，不放行整个回环服务。项目 `.env` 中这四项的配置如下。
-
-```dotenv
-RULEHUB_HTTP_API_BASES=http://127.0.0.1:8080/api/v1/local-demo/stores,http://127.0.0.1:8080/api/v1/local-demo/orders,http://127.0.0.1:8080/api/v1/local-demo/store-sales,http://127.0.0.1:8080/api/v1/local-demo/product-ranking
-```
+四个示例使用当前 Rule Hub 的本机测试登录构建、现有应用端口及共享 PostgreSQL 17。正式构建不开放示例路由。无需另外配置地址。
 
 仅在已获授权的本机示例环境执行下列命令。先确认 SBHui 已挂载、`mock-redis` 健康、远端 PostgreSQL 可连接，现有项目使用 `dev` 的 `rulehub` Schema。脚本会检查实例身份，种子表只补缺失的主键。应用启动不自动导入或登记示例。
 

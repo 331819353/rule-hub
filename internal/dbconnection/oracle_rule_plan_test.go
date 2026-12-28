@@ -53,7 +53,7 @@ func TestOraclePilotReadOnly(t *testing.T) {
 	}
 	cfg := sharedTestConfig("oracle")
 	password := os.Getenv("RULEHUB_ORACLE_PASSWORD")
-	if !SharedBusinessTarget(cfg) || password == "" {
+	if !trustedInstance(cfg) || password == "" {
 		t.Fatal("missing shared Oracle settings")
 	}
 	ctx, stop := context.WithTimeout(t.Context(), 25*time.Second)

@@ -18,7 +18,7 @@ type BaseURLCheck struct {
 	Message    string `json:"message,omitempty"`
 }
 
-// CheckBaseURL 先校验精确授权，再用相同的网络和 TLS 策略向基址发送一次 HEAD。
+// CheckBaseURL 先校验地址格式与协议，再用相同的网络和 TLS 策略向基址发送一次 HEAD。
 // 探测不携带凭据、查询串或业务正文，也不跟随重定向。任何 HTTP 应答都能证明服务器可达。
 func (p *Tester) CheckBaseURL(ctx context.Context, baseURL string) (BaseURLCheck, error) {
 	cfg, err := p.Validate(Config{BaseURL: baseURL})

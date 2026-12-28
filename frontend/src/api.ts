@@ -176,7 +176,6 @@ export type Session = {
   csrfToken: string
   capabilities: string[]
   haierIAMConfigured?: boolean
-  httpApiEnabled?: boolean
 }
 
 /** 只声明取数位置和完整性验证方法。快照和游标值仅在本次扫描中存在。 */
@@ -226,7 +225,6 @@ export type Source = {
   queryParamsConfigured?: boolean
   queryInputs?: string[]
   queryInputFormats?: QueryInputFormats
-  apiAuthorized?: boolean
   datasetMessage?: string
   datasetNotes?: string[]
   options?: { testPath?: string; resultPath?: string; nextCursorPath?: string; cursorParameter?: string; pagination?: Pagination }

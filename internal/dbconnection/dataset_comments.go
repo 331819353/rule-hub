@@ -17,7 +17,7 @@ type DatasetComments struct {
 func (target ResultTarget) DatasetComments(ctx context.Context, password string, relation Relation) (DatasetComments, error) {
 	cfg := target.config
 	out := DatasetComments{Columns: map[string]string{}}
-	if !SharedBusinessTarget(cfg) || !ValidIdentifier(relation.Table) {
+	if !BusinessConnector(cfg.ConnectorType) || !ValidIdentifier(relation.Table) {
 		return out, ErrResultTableNotFound
 	}
 	if mysqlProtocol(cfg.ConnectorType) && relation.Schema == cfg.Database {

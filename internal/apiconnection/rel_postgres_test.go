@@ -34,10 +34,7 @@ func TestOperatorRelationSQL(t *testing.T) {
 	}
 	with := strings.Replace(`WITH d AS (SELECT n id, CASE WHEN n%5=0 THEN NULL ELSE n%3 END g, CASE WHEN n%4=0 THEN NULL ELSE (n%5)*1.25 END v FROM generate_series(1,%d) n) `, "%d", strconv.Itoa(rows), 1)
 	const url = "https://api.example.invalid/v1"
-	tester, err := NewRestrictedTester(false, url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := NewTester(false)
 	cfg, err := tester.Validate(Config{BaseURL: url, Options: Options{ResultPath: "records", NextCursorPath: "next", CursorParameter: "after"}})
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,6 @@
 # 接口文档
 
-> 本机可使用共用 Oracle、MySQL 和 StarRocks。HTTP API 基址须经部署端逐项授权。四个本机示例从共享 PostgreSQL 的项目 Schema 查询模拟数据。
+> 业务数据源支持 Oracle、MySQL、StarRocks 和 HTTP API，地址由有数据源管理权限的用户填写，不设部署白名单。四个本机示例从共享 PostgreSQL 的项目 Schema 查询模拟数据。
 
 本文约定 Rule Hub 的管理端、对外结论服务、双域内部 MCP Server（JSON-RPC 2.0 over HTTP）以及 DeerFlow 智能体服务的接口契约。架构全景见[项目架构](project-architecture.md)，部署配置见[部署文档](deployment-guide.md)。
 
@@ -217,7 +217,7 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 请求头模式发送 Bearer 令牌时，设置 `authHeader` 为 `Authorization`，`authPrefix` 为 `Bearer`。通过 `X-API-Key` 发送 API Key 时，设置 `authHeader` 为 `X-API-Key`，`authPrefix` 为空字符串。
 
-`POST /sources/test-base-url` 只接受不含查询串的 `{"baseUrl":"https://api.example.com/v1"}`。后端校验完整基址授权后，发送一次无凭据的 HEAD 请求，最长等待 8 秒，不跟随重定向。返回 `reachable`、`elapsedMs`、`message` 和有响应时的 `httpStatus`。收到 HTTP 401、404、405 或 5xx 也表示网络可达，界面会提示具体原因。未授权时返回 400，且不会发出上游请求。验证基址不会改写上次连接测试或登记数据。创建连接、更换启用中连接的基址以及重新启用时均检查可达性。海尔 IAM 使用独立的账号信息验证。
+`POST /sources/test-base-url` 只接受不含查询串的 `{"baseUrl":"https://api.example.com/v1"}`。后端校验地址格式与协议后，发送一次无凭据的 HEAD 请求，最长等待 8 秒，不跟随重定向。返回 `reachable`、`elapsedMs`、`message` 和有响应时的 `httpStatus`。收到 HTTP 401、404、405 或 5xx 也表示网络可达，界面会提示具体原因。地址不合要求时返回 400，且不会发出上游请求。验证基址不会改写上次连接测试或登记数据。创建连接、更换启用中连接的基址以及重新启用时均检查可达性。海尔 IAM 使用独立的账号信息验证。
 
 普通 API 的 `method` 仅允许 GET 和 POST，旧连接沿用 GET。POST 仅用于只读查询，测试、字段同步和每页取数均使用配置的方法。可选的 `requestBody` 是 JSON 文本字符串，支持对象或数组，最大 64 KiB。平台默认使用 `application/json`，留空时不发送正文。正文随凭据加密保存，管理接口仅返回 `requestBodyConfigured`。同一基址的 POST 连接省略正文时保留现有值，传空字符串可移除。切换为 GET 或更换基址会清除原正文。固定查询参数、可控参数及分页参数始终通过 URL 传递。海尔 IAM 仅支持 GET。
 
@@ -246,7 +246,7 @@ Oracle 新建或临时测试时省略 `oracleProtocol`，默认对远程地址�
 
 接口数据源的数据集以 `connectorType` 为 `api` 标识，只接受 `apiInput` 形式的统一参数关联、`datasets[].apiInputFilters` 入参过滤和 `datasets[].apiInputParams` 可控参数绑定。平台在读取上游前赋值，不会对返回记录再做本地筛选，因此这类数据集不支持筛选条件：分析单元的 `datasets[].filter`、旧版 `dataScope.fixedFilter` 以及字段关联均返回配置错误。数据库数据源的数据集可以同时使用筛选条件和字段关联。
 
-`options.resultPath` 是授权 Base URL 下的相对取数路径，留空时读取基址。自动登记与后续取数共用该路径。分页接口同时填写 `options.nextCursorPath`（例如 `page.next`）与 `options.cursorParameter`（例如 `after`），末页游标返回空字符串或 null。留空 `recordsPath` 时从首个响应识别常用数组路径，后续页固定使用同一路径。根数组不能同时配置游标。手工登记保留各自的路径、游标和字段范围。海尔 IAM 仅用于当前用户连接测试。
+`options.resultPath` 是 Base URL 下的相对取数路径，留空时读取基址。自动登记与后续取数共用该路径。分页接口同时填写 `options.nextCursorPath`（例如 `page.next`）与 `options.cursorParameter`（例如 `after`），末页游标返回空字符串或 null。留空 `recordsPath` 时从首个响应识别常用数组路径，后续页固定使用同一路径。根数组不能同时配置游标。手工登记保留各自的路径、游标和字段范围。海尔 IAM 仅用于当前用户连接测试。
 
 普通接口成功登记结果后，平台按物理结果自动建立一个基础数据集，沿用来源负责人的可用字段和授权。升级时用已登记字段补建缺失的基础数据集，不访问上游。已有一份或多份基础定义时全部保留，不再补建。停用或还没有可用字段的接口在启用或同步成功后补建。新增可见字段时，系统维护的基础集生成同编码的新修订，原有修订和人工定义继续保留。
 
@@ -274,7 +274,7 @@ API 测试默认向取数地址发出所选的 GET 或 POST 请求。若另填 `
 | --- | --- |
 | `GET /result-table-registrations/catalog?sourceId=…` | 使用该连接的已保存凭据列举可读取的数据库表。加上 `schema` 与 `table` 可校验指定表并取得列类型和排序键 |
 | `GET /result-table-registrations/discover?sourceId=…` | 调用接口一次并返回推断出的 `recordsPath`、字段清单（含推断类型与来源声明的可空性，仅供参考、不限制读取）、`sortKey` 及 `sortKeyReason`。不写入登记，供界面预览 |
-| `GET /sources/{sourceId}/datasets` | 接口来源列出已登记的结果与可用参数，含记录路径 `recordsPath`、额外路径标志 `additionalRecords` 及可见基础集的最新修订 `baseDatasetIds`。刷新列表不请求上游。连接管理者可在数据源详情通过 `apiAuthorized` 查看本连接的授权状态 |
+| `GET /sources/{sourceId}/datasets` | 接口来源列出已登记的结果与可用参数，含记录路径 `recordsPath`、额外路径标志 `additionalRecords` 及可见基础集的最新修订 `baseDatasetIds`。刷新列表不请求上游 |
 | `POST /sources/{sourceId}/datasets/ensure` | 没有登记时识别接口结果，缺少基础数据集时自动补建。已有主路径时可传 `{"recordsPath":"data.items","name":"订单明细"}` 添加另一组记录，名称选填，重复路径返回 409。传 `{"refresh":true}` 时逐一读取已登记端点，全部通过后再更新。自动生成的数据集可增加新字段，保留原标识、别名、类型和排序键。空响应、未授权、游标错误或字段类型不符时保留原登记并返回错误 |
 | `POST /sources/{sourceId}/test` | 接口连接测试通过后自动生成结果表，响应中的 `generatedTableId` 为新建登记；生成失败时 `generateMessage` 说明原因且不影响测试结果本身。生成成功时 `generateNotes[]` 列出未登记的字段及原因、展开登记的嵌套字段，以及建议填写业务名称的少值文本字段。已有登记时不重复生成 |
 | `POST /result-table-registrations/auto` | 只需 `sourceId`，可选 `name`、`organizationColumn`、`organizationIds`、`isolated`。平台读取真实响应后自动推断记录路径、字段类型、来源声明的可空性（不构成约束）和稳定排序键并完成登记。记录路径在同一份响应中按常见包装（`$.rows`、`$.data.list` 等）依次识别；排序键优先取标识类、无空值且每行唯一的字段，再取其他每行唯一的字段（含可空字段，空值参与唯一性判断），单字段不唯一时自动组合，若仍无唯一组合则退化并在 `sortKeyReason` 说明。以带引号文本返回的数值、`YYYY-MM-DD` 日期和带分隔符的时间戳按内容推断为数值、日期和时间戳，字段名表明是编码、带前导零或超过 15 位的数字保持文本。对象字段展开一层，登记为 `customer.region` 这样的点分字段，别名转为 `customerRegion`；若响应本身已有同名点分键，以原键为准。数组和更深层的对象不登记，响应的 `discoveryNotes[]` 和 `GET …/discover` 的 `excludedFields[]` 说明原因。取值不超过 20 个且平均每个至少出现两次的文本字段记录样本取值 `sampleValues`，只供规则润色参考，不作为字段枚举，也不限制取值。默认按租户独占登记 |
@@ -290,7 +290,7 @@ API 测试默认向取数地址发出所选的 GET 或 POST 请求。若另填 `
 
 统一参数的按值映射通过 `GET /result-tables/{tableId}/values?fieldId=…&limit=100&offset=0` 读取结果表的实际去重值。管理台自动沿 `nextOffset` 读到末页并逐行显示。分页响应为 `{values,nextOffset?}`，`limit` 为 1 到 100，末页省略 `nextOffset`。字段须同时具有可用和读取权限，取值按当前组织授权读取，并包括实际出现的 `null` 和空字符串。超出安全整数范围的值以文本返回，供识别源数据。
 
-登记、发布和查数校验字段类型及稳定键。数据库查数会将可安全执行的转换和组织授权绑定到 SQL。API 读取获准来源，平台按登记字段类型、当前组织权限和同一套筛选规则处理响应。
+登记、发布和查数校验字段类型及稳定键。数据库查数会将可安全执行的转换和组织授权绑定到 SQL。API 读取已保存的来源，平台按登记字段类型、当前组织权限和同一套筛选规则处理响应。
 
 HTTP API 按连接配置发起 GET 或 POST 查询，使用已保存的免鉴权或请求头鉴权连接。`api.path` 相对来源 Base URL，留空读取 Base URL。固定查询参数随每页请求发送。分页游标与固定参数同名时，首个请求使用配置值，后续请求用上游返回的游标替换该键。`api.recordsPath` 继承来源的记录路径，根数组用 `$`。字段定义是 `api.columns:[{columnName,type,nullable}]`，字段名对应每条记录的顶层键。类型支持 `string`、`integer`、`decimal`、`boolean`、`date` 和 `timestamp`。日期使用 `YYYY-MM-DD`。时间戳可使用带偏移的 RFC 3339 或常见的本地日期时间，无偏移时按 `Asia/Shanghai` 解释。小数可以使用 JSON 数字或十进制字符串。字段值一律允许为空：记录缺省该键或返回 `null` 时一律读作空值，`nullable` 仅作记录、不限制读取。`api.sortKeyColumnNames` 按顺序指定业务排序字段，平台在读取时补充行身份并保留重复记录，键字段允许为空，空键值排在所有值之后；组织字段为空或非文本的记录不属于任何获准范围，直接跳过。
 

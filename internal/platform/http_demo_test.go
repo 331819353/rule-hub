@@ -25,19 +25,15 @@ func demoRequest(s *Server, method, path, payload string) *httptest.ResponseReco
 	return w
 }
 
-// TestHTTPDemoScope 正式构建和未授权路径始终不可见。授权的本机接口在查库前拒绝错误请求。
+// TestHTTPDemoScope 正式构建、企业入口和未知路径始终不可见。本机接口在查库前拒绝错误请求。
 func TestHTTPDemoScope(t *testing.T) {
-	prefix := "http://127.0.0.1:8080" + httpDemoPrefix
-	tester, err := apiconnection.NewRestrictedTester(true, prefix+"orders,"+prefix+"store-sales,"+prefix+"product-ranking")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(true)
 	s := &Server{apiTester: tester}
 	for _, tc := range []struct {
 		method, path, payload string
 		status                int
 	}{
-		{"HEAD", "stores", "", 404},
+		{"HEAD", "stores", "", 204},
 		{"HEAD", "orders", "", 204},
 		{"HEAD", "orders/other", "", 404},
 		{"GET", "orders?after=-1", "", 400},
@@ -55,6 +51,9 @@ func TestHTTPDemoScope(t *testing.T) {
 			t.Fatalf("%s %s: got %d, want %d", tc.method, tc.path, got, want)
 		}
 	}
+	if got := demoRequest(&Server{apiTester: apiconnection.NewTester(false)}, "HEAD", "orders", "").Code; got != 404 {
+		t.Fatalf("demo visible outside local mode: %d", got)
+	}
 }
 
 // TestHTTPDemoRead 仅在已显式装载演示表的共享库上执行。用独立 SQL 核对四种读法，不持久化测试对象。
@@ -63,11 +62,7 @@ func TestHTTPDemoRead(t *testing.T) {
 		t.Skip("requires the local demo tables and testlogin build")
 	}
 	db := testSharedPostgres(t, "")
-	prefix := "http://127.0.0.1:8080" + httpDemoPrefix
-	tester, err := apiconnection.NewRestrictedTester(true, prefix+"stores,"+prefix+"orders,"+prefix+"store-sales")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tester := apiconnection.NewTester(true)
 	s := &Server{apiTester: tester, store: store{db}}
 	var stores, orders, completed int
 	var total float64

@@ -61,10 +61,7 @@ func run() error {
 	if cache != nil {
 		defer cache.Close()
 	}
-	httpConnector, err := apiconnection.NewRestrictedTester(os.Getenv("RULEHUB_LOCAL_MODE") == "1", os.Getenv("RULEHUB_HTTP_API_BASES"))
-	if err != nil {
-		return err
-	}
+	httpConnector := apiconnection.NewTester(os.Getenv("RULEHUB_LOCAL_MODE") == "1")
 	api, err := platform.New(initCtx, db, httpConnector, connectionKey, iam, cache)
 	if err != nil {
 		return err

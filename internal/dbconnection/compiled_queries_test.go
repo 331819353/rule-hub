@@ -32,7 +32,7 @@ func TestAggregationBinding(t *testing.T) {
 	}
 }
 
-// TestSharedMeasureDialects 仅连接白名单内的现有共享实例，核对四类行业边界及两种数据库间按键对齐。
+// TestSharedMeasureDialects 仅连接部署配置指定的共享实例，核对四类行业边界及两种数据库间按键对齐。
 func TestSharedMeasureDialects(t *testing.T) {
 	if os.Getenv("RULEHUB_VERIFY_DIALECTS") != "1" {
 		t.Skip("requires shared metrics tables")

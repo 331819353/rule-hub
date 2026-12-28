@@ -130,9 +130,6 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 		"connectorType": settings.connectorType(), "credentialConfigured": settings.API == nil || (!userAuthorization && registration.TokenConfigured)}
 	if settings.API != nil && rq.canManageSource(registration) {
 		cfg := settings.API
-		// 只报告本连接能否使用，不列出部署端另外授权的地址。
-		_, validationErr := s.apiTester.Validate(*cfg)
-		result["apiAuthorized"] = validationErr == nil
 		result["baseUrl"], result["authType"] = cfg.BaseURL, cfg.AuthType
 		result["method"] = cfg.RequestMethod()
 		result["requestBodyConfigured"] = registration.RequestBodyConfigured
@@ -180,9 +177,15 @@ func (s *Server) sourceSummary(rq *request, registration sourceRegistration, set
 	}
 	if rq.canManageSource(registration) && sourceWritePermission(rq) == nil {
 		caps = append(caps, "source.edit", "source.enable", "source.disable")
-		_, configErr := dbconnection.Normalize(settings.Config)
-		if !registration.Disabled && (registration.Connection != nil && configErr == nil ||
-			settings.API != nil && settings.API.AuthType != "haier_iam" && result["apiAuthorized"] == true) {
+		// 配置不符合当前协议要求时（例如企业入口下的 HTTP 地址），不提供登记结果的入口。
+		var configErr error
+		if settings.API != nil {
+			_, configErr = s.apiTester.Validate(*settings.API)
+		} else {
+			_, configErr = dbconnection.Normalize(settings.Config)
+		}
+		if !registration.Disabled && configErr == nil && (registration.Connection != nil ||
+			settings.API != nil && settings.API.AuthType != "haier_iam") {
 			caps = append(caps, "source.registerResults")
 		}
 		caps = append(caps, "source.delete")
@@ -480,8 +483,6 @@ func (s *Server) createSource(rq *request) (any, int, error) {
 		if _, err := s.apiTester.Validate(*settings.API); err != nil {
 			return nil, 0, apiValidationProblem(err)
 		}
-	} else if !dbconnection.SharedBusinessTarget(settings.Config) {
-		return nil, 0, invalid("请使用已配置的 Oracle、MySQL 或 StarRocks 实例", "/connectorType")
 	}
 	sourceID := "src_" + randomToken()[:16]
 	if customCode := strings.TrimSpace(fieldValue(input.Code, "")); customCode != "" {
@@ -582,9 +583,10 @@ func (p sourceInput) databaseSettings(settings dbconnection.Config) (dbconnectio
 	}
 	settings.Schema = fieldValue(p.Schema, settings.Schema)
 	settings.OracleProtocol = fieldValue(p.OracleProtocol, settings.OracleProtocol)
+	// 地址、账号、服务名和 Schema 由用户填写，不设部署白名单，只核对格式与数据库类型。
 	normalized, err := connectionSettings(settings)
-	if err == nil && !dbconnection.SharedBusinessTarget(normalized) {
-		return settings, invalid("连接地址或账号不属于允许的业务实例", "/host")
+	if err == nil && !dbconnection.BusinessConnector(normalized.ConnectorType) {
+		return settings, invalid("业务数据源请选择 Oracle、MySQL 或 StarRocks", "/connectorType")
 	}
 	return normalized, err
 }

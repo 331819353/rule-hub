@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
-/** 空名单和部分授权环境都应阻止未获准的请求。固定参数与凭据不能进入基址验证。 */
-test('HTTP API 请求方式、分页、基址授权和凭据清理', async ({ page, baseURL }) => {
+/** 接口地址不设白名单。固定参数与凭据不能进入基址验证。 */
+test('HTTP API 请求方式、分页、基址验证和凭据清理', async ({ page, baseURL }) => {
   if (!baseURL || !['localhost', '127.0.0.1'].includes(new URL(baseURL).hostname)) throw new Error('请指定本机验收实例')
   const login = await page.request.get('/api/v1/admin/auth/login?account=primary&returnTo=%2Fapi%2Fv1%2Fadmin%2Fsession')
   const { data } = await login.json()
@@ -80,25 +80,22 @@ test('HTTP API 请求方式、分页、基址授权和凭据清理', async ({ pa
   await tabs.getByRole('button', { name: /鉴权/ }).click()
   await expect(page.locator('select[name="authType"]')).toBeVisible()
   const probe = page.getByRole('button', { name: '验证 Base URL' })
-  if (data.httpApiEnabled) {
-    const rejected = page.waitForResponse('**/sources/test-base-url')
-    await probe.click()
-    const response = await rejected
-    expect(response.status()).toBe(400)
-    expect(response.request().postDataJSON()).toEqual({baseUrl: 'https://example.invalid/v1'})
-    await expect(page.getByText(/基址尚未授权/)).toBeVisible()
-  } else {
-    await expect(page.getByText(/HTTP API 暂未开通外部端点/)).toBeVisible()
-    await expect(probe).toBeDisabled()
-  }
-  await expect(page.getByRole('button', { name: '测试连接' })).toBeDisabled()
-  await expect(page.getByRole('button', { name: '新增数据源', exact: true })).toBeDisabled()
+  // 不设基址白名单：探测直接访问所填地址，仅因域名无法解析而失败，且只提交基址。
+  const probed = page.waitForResponse('**/sources/test-base-url')
+  await probe.click()
+  const response = await probed
+  expect(response.status()).toBe(200)
+  expect(response.request().postDataJSON()).toEqual({baseUrl: 'https://example.invalid/v1'})
+  await expect(page.getByText('基址不可达')).toBeVisible()
+  await expect(page.getByText(/尚未授权|暂未开通/)).toHaveCount(0)
   await protocol.selectOption('mysql')
-  await expect(page.locator('input[name="host"]')).toHaveValue('mock-mysql')
+  await expect(page.locator('input[name="host"]')).toHaveValue('')
   await protocol.selectOption('api')
   await expect(method).toHaveValue('GET')
   await method.selectOption('POST')
   await expect(payload).toHaveValue('')
+  // 更换类型后页签回到查询参数，先切到鉴权。
+  await tabs.getByRole('button', { name: /鉴权/ }).click()
   await page.locator('select[name="authType"]').selectOption('haier_iam')
   await expect(method).toHaveValue('GET')
   await expect(method).toBeDisabled()

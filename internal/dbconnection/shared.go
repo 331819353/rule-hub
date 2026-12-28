@@ -6,10 +6,10 @@ import (
 	"strings"
 )
 
-// sharedPorts 限定三种业务来源及其固定端口，其他类型和端口一律拒绝。
+// sharedPorts 列出三种业务来源，以及共用实例使用的端口。端口只用于识别共用实例，不限制其他连接。
 var sharedPorts = map[string]int{"oracle": 1521, "mysql": 3306, "starrocks": 9030}
 
-// systemSpaces 列出不得用作业务空间的系统库与系统 Schema。目标可能使用管理员账号，配置误填时须在连接前拒绝。
+// systemSpaces 列出不得在部署配置中指定的系统库与系统 Schema，误填时该项配置不生效。
 var systemSpaces = []string{"SYS", "SYSTEM", "INFORMATION_SCHEMA", "MYSQL", "PERFORMANCE_SCHEMA", "_STATISTICS_"}
 
 // sharedTarget 描述部署配置指定的业务实例。space 是 MySQL、StarRocks 的库名或 Oracle 的 Schema。
@@ -18,7 +18,7 @@ type sharedTarget struct {
 }
 
 // configuredTarget 读取 RULEHUB_<类型>_HOST、_USER 和 _DATABASE（Oracle 为 _SCHEMA）。
-// 三项须同时填写且不指向系统空间，否则视为未配置，只保留原有的共用实例。
+// 三项须同时填写且不指向系统空间，否则视为未配置，该实例按普通远程地址连接。
 func configuredTarget(kind string) (sharedTarget, bool) {
 	prefix, space := "RULEHUB_"+strings.ToUpper(kind)+"_", "DATABASE"
 	if kind == "oracle" {
@@ -35,10 +35,10 @@ func configuredTarget(kind string) (sharedTarget, bool) {
 	return t, ok
 }
 
-// SharedBusinessTarget 在连接测试和所有结果查询之前核对业务实例。
-// PostgreSQL 仅供应用配置使用。业务数据只允许来自原有的三个共用实例，或部署配置为该类型指定的一个实例。
-// 后者的主机、账号和业务空间必须全部相符，Oracle 须显式选择 Schema，避免管理员账号落到自己的 Schema。
-func SharedBusinessTarget(c Config) bool {
+// trustedInstance 识别可使用专用传输设置的实例：原有的三个共用实例，或部署配置为该类型指定的一个实例。
+// 结果只决定 StarRocks 免 TLS 与 MySQL 证书指纹核对是否适用，不限制可以连接的地址、账号、库或服务名。
+// 其他远程地址照常连接，并校验服务器证书与主机名。
+func trustedInstance(c Config) bool {
 	port := sharedPorts[c.ConnectorType]
 	if port == 0 || c.Port != port || c.ConnectorType == "oracle" && !strings.EqualFold(c.Database, "FREEPDB1") {
 		return false
@@ -55,15 +55,19 @@ func SharedBusinessTarget(c Config) bool {
 		configured && c.Username == t.user && c.Database == t.space
 }
 
-// SharedSchema 核对登记表所属的库或 Schema，只接受原有共用空间或部署配置的业务空间。
-// 这里不验证连接归属，读取时仍按当前连接的空间重新核对表定义。
-func SharedSchema(kind, schema string) bool {
-	t, configured := configuredTarget(kind)
-	switch kind {
-	case "oracle":
-		return schema == "MOCK_APP" || configured && `"`+schema+`"` == t.space
-	case "mysql", "starrocks":
-		return schema == "mock_data" || configured && schema == t.space
+// BusinessConnector 判断该类型能否作为业务数据源。PostgreSQL 仅供平台自身存储使用。
+// 这里只核对类型，业务数据源的地址由有管理权限的用户填写，不设部署白名单。
+func BusinessConnector(kind string) bool { return sharedPorts[kind] != 0 }
+
+// OwnsSchema 判断登记表是否位于连接的当前空间。试点模板用不带 Schema 的表名查询，
+// 登记的 Schema 与会话当前 Schema 不同时会读到另一张同名表，必须拒绝。
+func (c Config) OwnsSchema(schema string) bool {
+	if c.ConnectorType != "oracle" {
+		return schema != "" && schema == c.Database
 	}
-	return false
+	current := c.Schema
+	if current == "" {
+		current = c.Username
+	}
+	return schema != "" && oracleSchemaIdentifier(current) == `"`+schema+`"`
 }

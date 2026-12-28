@@ -414,7 +414,7 @@ func normalizedHost(host string) string {
 
 // isContainerHostGateway 识别容器运行时提供的宿主机网关名称。
 // 本机容器部署时，宿主机上的服务只能经由该名称访问，因此与环回地址一样允许使用 HTTP；
-// 仍须列入 RULEHUB_HTTP_API_BASES，且企业入口（非本机模式）下 Validate 依旧要求 HTTPS。
+// 企业入口（非本机模式）下 Validate 依旧要求 HTTPS。
 func isContainerHostGateway(host string) bool {
 	return host == "host.containers.internal" || host == "host.docker.internal"
 }
@@ -469,29 +469,8 @@ func validRecordsPath(path string) bool {
 	return true
 }
 
-// NewRestrictedTester 保留 HTTP API 完整连接能力，只有部署端明确指定的基址可以发出请求。
-// 空名单不授权任何端点，错误配置直接阻止启动，不接受通配模式。
-func NewRestrictedTester(localMode bool, bases string) (*Tester, error) {
-	p := NewTester(localMode)
-	p.approved = make(map[string]bool)
-	for _, entry := range strings.Split(bases, ",") {
-		if strings.TrimSpace(entry) == "" {
-			continue
-		}
-		base, err := parseBaseURL(strings.TrimSpace(entry))
-		if err != nil || strings.Contains(base.Host, "*") {
-			return nil, errors.New("invalid RULEHUB_HTTP_API_BASES")
-		}
-		p.approved[base.String()] = true
-	}
-	return p, nil
-}
-
-// HasEndpoints 仅暴露是否存在可用基址，避免把地址或凭据交给无关用户。
-func (p *Tester) HasEndpoints() bool { return p != nil && (p.approved == nil || len(p.approved) > 0) }
-
+// Tester 向用户填写的接口地址发出请求。地址不设部署白名单，只校验协议、地址格式和请求路径。
 type Tester struct {
-	approved  map[string]bool
 	client    *http.Client
 	localMode bool
 	// tokens 缓存动态令牌，只存在于进程内存。
@@ -543,19 +522,14 @@ func (p *Tester) Validate(cfg Config) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if p == nil || p.approved != nil && !p.approved[cfg.BaseURL] {
-		return Config{}, invalid("/baseUrl", "此 HTTP API 基址尚未授权，未发出请求。请联系管理员开通。")
+	if p == nil {
+		return Config{}, ErrConnectionFailed
 	}
 	if !p.localMode && cfg.AuthType != "haier_iam" && strings.HasPrefix(cfg.BaseURL, "http://") {
 		return Config{}, invalid("/baseUrl", "企业入口下的 API 连接须使用 HTTPS")
 	}
-	if cfg.AuthType == "token" {
-		if !p.tokenEndpointAllowed(cfg) {
-			return Config{}, invalid("/tokenEndpoint/url", "令牌接口须与 Base URL 同源，或已列入授权基址")
-		}
-		if !p.localMode && strings.HasPrefix(cfg.TokenEndpoint.URL, "http://") {
-			return Config{}, invalid("/tokenEndpoint/url", "企业入口下的令牌接口须使用 HTTPS")
-		}
+	if cfg.AuthType == "token" && !p.localMode && strings.HasPrefix(cfg.TokenEndpoint.URL, "http://") {
+		return Config{}, invalid("/tokenEndpoint/url", "企业入口下的令牌接口须使用 HTTPS")
 	}
 	return cfg, nil
 }
@@ -784,18 +758,14 @@ func withinBase(baseURL string, target *url.URL) bool {
 	return target.Path == base.Path || strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/")
 }
 
-// checkTarget 在发送前再次校验基址及相对路径，覆盖连接测试、接口发现、分页、重定向与正式查询。
+// checkTarget 在发送前核对目标仍在所填基址之下，覆盖连接测试、接口发现、分页、重定向与正式查询。
+// 这样上游返回的地址不能把凭据带往其他主机或路径。
 func (p *Tester) checkTarget(cfg Config, target *url.URL) error {
-	if p != nil && p.approved == nil {
-		return nil
-	}
 	checked, err := p.Validate(cfg)
 	if err != nil {
 		return err
 	}
-	base, err := url.Parse(checked.BaseURL)
-	if err != nil || target == nil || target.User != nil || target.Scheme != base.Scheme || target.Host != base.Host || !validURLPath(target.Path) ||
-		target.Path != base.Path && !strings.HasPrefix(target.Path, strings.TrimSuffix(base.Path, "/")+"/") {
+	if target == nil || !withinBase(checked.BaseURL, target) {
 		return ErrConnectionFailed
 	}
 	return nil

@@ -299,7 +299,7 @@ function App() {
     if (page?.area === '算子中心') return <Studio {...center} page={currentKey} title={page.label} key={studioVisit}/>
     if (currentKey === 'service-versions') return <ReleaseCenter {...center} key={currentKey}/>
     // 数据源管理与数据集目录各自独立，经侧栏进入，页内不再放互相跳转的标签页。
-    if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} httpApiEnabled={session!.httpApiEnabled === true} haierIAMConfigured={session!.haierIAMConfigured === true}
+    if (currentKey === 'sources' || currentKey === 'result-tables') return <Sources {...common} haierIAMConfigured={session!.haierIAMConfigured === true}
       sourceId={currentKey === 'sources' ? detail : undefined} key={base + '/' + (detail || '')} />
     if (currentKey === 'parameter-assets') return <ParameterAssets base={base} csrf={session!.csrfToken}
       canManage={permitted(capabilities, 'parameter.manage')} canTransfer={session!.user.role === 'admin'} key={base} />

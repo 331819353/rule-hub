@@ -82,11 +82,8 @@ func TestEditAPIInputWithoutLegacyDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 仅校验编辑逻辑，不发请求。显式授权这两个测试基址以便进入参数检查。
-	tester, err := apiconnection.NewRestrictedTester(false, "https://reports.example,https://other.example")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 仅校验编辑逻辑，不发请求。地址不设白名单，校验通过后进入参数检查。
+	tester := apiconnection.NewTester(false)
 	s := &Server{apiTester: tester}
 	rq := &request{tenant: &tenantState{}}
 	for _, tc := range []struct {
@@ -154,5 +151,26 @@ func TestSceneReferencesToTable(t *testing.T) {
 	}
 	if got := sceneReferencesToTable(scenes, "tbl_unused"); len(got) != 0 {
 		t.Errorf("unused table references = %v, want none", got)
+	}
+}
+
+// TestDatabaseAddressUnrestricted 防止部署白名单被重新加入：主机、端口、服务名、账号和 Schema 都由用户填写。
+// 数据库类型仍只接受三种业务来源。测试不发起连接。
+func TestDatabaseAddressUnrestricted(t *testing.T) {
+	for _, kind := range []string{"oracle", "mysql", "starrocks"} {
+		input := sourceInput{ConnectorType: new(kind), Host: new("scan.db.example.invalid"), Port: new(15210), Database: new("edwsrv"),
+			Username: new("DM_READER"), Password: new("fixture")}
+		settings, _, _, err := input.newConnection()
+		if err != nil || settings.Host != "scan.db.example.invalid" || settings.Port != 15210 || settings.Database != "edwsrv" {
+			t.Fatal(kind, settings.Config, err)
+		}
+		previous := dbconnection.Config{ConnectorType: kind, Host: "mock-" + kind, Port: 1521, Database: "FREEPDB1", Username: "MOCK_APP"}
+		if edited, err := input.databaseSettings(previous); err != nil || edited.Host != "scan.db.example.invalid" {
+			t.Fatal("edit rejected", kind, err)
+		}
+	}
+	input := sourceInput{ConnectorType: new("postgresql"), Host: new("db.example.invalid"), Port: new(5432), Database: new("app"), Username: new("app"), Password: new("fixture")}
+	if _, _, _, err := input.newConnection(); err == nil || asProblem(err).Field != "/connectorType" {
+		t.Fatal("platform database type accepted as a business source", err)
 	}
 }
