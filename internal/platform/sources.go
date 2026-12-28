@@ -868,6 +868,8 @@ func connectionFailureMessage(settings dbconnection.Config, err error) string {
 		return "数据库拒绝了凭据，请核对用户名、密码及账号状态"
 	case errors.Is(err, dbconnection.ErrServiceUnavailable):
 		return "数据库服务名不可用，请核对服务名，并确认实例已注册到监听器"
+	case errors.Is(err, dbconnection.ErrRedirectRejected):
+		return "数据库监听器要求转到另一个节点，但该节点地址不在允许范围内。节点须为内网 IP，端口须与数据源一致，请联系数据库管理员核对监听器配置"
 	case errors.Is(err, dbconnection.ErrInvalidServiceName):
 		return "Oracle 服务名格式无效，仅可包含字母、数字及 . _$#-"
 	case errors.Is(err, dbconnection.ErrInvalidOracleProtocol):
@@ -877,7 +879,7 @@ func connectionFailureMessage(settings dbconnection.Config, err error) string {
 	case errors.Is(err, dbconnection.ErrInvalidConfig):
 		return "连接配置格式无效，请核对主机、端口、服务名与用户名"
 	}
-	return "无法登录数据库，请核对连接配置和凭据"
+	return "数据库连接失败，未能识别具体原因。请核对连接配置，并请管理员查看服务日志中的错误代码"
 }
 
 type resultTable struct {

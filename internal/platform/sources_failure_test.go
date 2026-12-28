@@ -22,11 +22,12 @@ func TestConnectionFailureMessageNamesActionableCauses(t *testing.T) {
 		{"tls", dbconnection.ErrTLSHandshake, "TCPS", "凭据"},
 		{"credentials", dbconnection.ErrCredentialsRejected, "用户名、密码", ""},
 		{"service", dbconnection.ErrServiceUnavailable, "服务名", ""},
+		{"redirect", dbconnection.ErrRedirectRejected, "转到另一个节点", "凭据"},
 		{"invalid service", dbconnection.ErrInvalidServiceName, "服务名格式无效", ""},
 		{"invalid protocol", dbconnection.ErrInvalidOracleProtocol, "TCP 或 TCPS", ""},
 		{"invalid schema", dbconnection.ErrInvalidSchema, "模式名", ""},
 		{"invalid config", dbconnection.ErrInvalidConfig, "连接配置格式无效", ""},
-		{"unknown", errors.New("boom"), "无法登录数据库", ""},
+		{"unknown", errors.New("boom"), "未能识别具体原因", "凭据"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Wrapped errors must still be recognized, as dbconnection wraps the cause.

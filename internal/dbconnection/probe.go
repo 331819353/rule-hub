@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +40,14 @@ var (
 	ErrCredentialsRejected = errors.New("database credentials rejected")
 	// ErrServiceUnavailable reports an unknown service name or closed database.
 	ErrServiceUnavailable = errors.New("database service is unavailable")
+	// ErrRedirectRejected reports an Oracle listener redirect outside the allowed range.
+	// It wraps ErrConnectionFailed so callers that only know the generic failure still match.
+	ErrRedirectRejected = fmt.Errorf("%w: listener redirect rejected", ErrConnectionFailed)
 )
+
+// databaseErrorCode finds the vendor error number, the only part of a driver
+// message that is safe to log: the text may quote usernames or credentials.
+var databaseErrorCode = regexp.MustCompile(`\b(?:ORA|TNS)-\d{5}\b|\bError \d{4}\b`)
 
 type Config struct {
 	ConnectorType  string `json:"connectorType"`
@@ -120,7 +129,34 @@ func Check(ctx context.Context, cfg Config, password string) error {
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()) {
 		return context.DeadlineExceeded
 	}
-	return classifyFailure(cfg, err)
+	failure := classifyFailure(cfg, err)
+	logFailure(ctx, cfg, err, failure)
+	return failure
+}
+
+// logFailure records why a connection check failed. The user only sees a general
+// message for unrecognized causes, so operators need the reason, the vendor error
+// code and the Go error type. Driver text, username and password are never logged.
+func logFailure(ctx context.Context, cfg Config, cause, failure error) {
+	reason := "unrecognized"
+	attributes := []any{"connector", cfg.ConnectorType, "host", cfg.Host, "port", cfg.Port}
+	switch {
+	case errors.Is(failure, ErrRedirectRejected):
+		reason = "redirect_rejected"
+		// This error is built by oracleDialer and holds only the refused address.
+		attributes = append(attributes, "detail", failure.Error())
+	case errors.Is(failure, ErrListenerUnreachable):
+		reason = "listener_unreachable"
+	case errors.Is(failure, ErrTLSHandshake):
+		reason = "tls_handshake"
+	case errors.Is(failure, ErrCredentialsRejected):
+		reason = "credentials_rejected"
+	case errors.Is(failure, ErrServiceUnavailable):
+		reason = "service_unavailable"
+	}
+	attributes = append(attributes, "reason", reason,
+		"code", databaseErrorCode.FindString(cause.Error()), "error_type", fmt.Sprintf("%T", cause))
+	slog.WarnContext(ctx, "database connection check failed", attributes...)
 }
 
 // classifyFailure distinguishes the failure causes operators can act on.
@@ -129,7 +165,8 @@ func Check(ctx context.Context, cfg Config, password string) error {
 // Unrecognized errors keep reporting ErrConnectionFailed so callers' wording stays stable.
 func classifyFailure(settings Config, err error) error {
 	if errors.Is(err, ErrListenerUnreachable) || errors.Is(err, ErrTLSHandshake) ||
-		errors.Is(err, ErrCredentialsRejected) || errors.Is(err, ErrServiceUnavailable) {
+		errors.Is(err, ErrCredentialsRejected) || errors.Is(err, ErrServiceUnavailable) ||
+		errors.Is(err, ErrRedirectRejected) {
 		return err
 	}
 	// A refused or unreachable listener surfaces as a dial error.

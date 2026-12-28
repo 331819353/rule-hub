@@ -2,6 +2,7 @@ package dbconnection
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -91,6 +92,15 @@ func oracleRedirectAllowed(original, redirect netip.Addr) bool {
 	return redirect == original
 }
 
+// remoteAddress returns the peer IP of an established socket, or the zero
+// address when it is not a TCP peer, which oracleRedirectAllowed then refuses.
+func remoteAddress(socket net.Conn) netip.Addr {
+	if peer, ok := socket.RemoteAddr().(*net.TCPAddr); ok {
+		return peer.AddrPort().Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
 // boundOracleSocket keeps the newest socket tied to the probe lifetime, so the
 // driver's internal background queries cannot outlive the connection.
 func boundOracleSocket(ctx context.Context, socket net.Conn, dialErr error, cleanup *func()) (net.Conn, error) {
@@ -109,37 +119,36 @@ func boundOracleSocket(ctx context.Context, socket net.Conn, dialErr error, clea
 }
 
 // oracleDialer connects the configured listener and the redirect targets its
-// SCAN address hands out. Every address is authorized before the socket opens.
+// SCAN address hands out. Every redirect is authorized before its socket opens.
+//
+// Redirects are judged against the address the listener was actually reached at.
+// An IP literal is known up front; for a hostname it is taken from the first
+// established socket, so a SCAN name follows the same range rules as its IPs.
+// Rejections return ErrRedirectRejected with the refused target for diagnosis.
 func oracleDialer(cfg Config, ctx context.Context, cleanup *func()) func(context.Context, string, string) (net.Conn, error) {
 	address := networkAddress(cfg.Host, cfg.Port)
 	var original netip.Addr
 	if parsed, err := netip.ParseAddr(cfg.Host); err == nil {
 		original = parsed.Unmap()
 	}
-	// Hostnames cannot be authorized ahead of lookup, so only the configured
-	// listener is reachable unless the target is an IP literal.
-	hostname := !original.IsValid()
 	dialer := net.Dialer{}
 	attempts := 0
 	return func(_ context.Context, network, target string) (net.Conn, error) {
-		if network != "tcp" || attempts >= oracleRedirectLimit {
+		if network != "tcp" {
 			return nil, ErrConnectionFailed
 		}
-		redirected := false
-		if hostname {
-			// A hostname target authorizes only the address the driver resolved.
-			redirected = attempts > 0
-		} else {
-			redirected = target != address
+		if attempts >= oracleRedirectLimit {
+			return nil, fmt.Errorf("%w: more than %d connections", ErrRedirectRejected, oracleRedirectLimit)
 		}
-		if redirected {
+		if target != address {
 			host, port, err := net.SplitHostPort(target)
 			if err != nil || port != strconv.Itoa(cfg.Port) {
-				return nil, ErrConnectionFailed
+				return nil, fmt.Errorf("%w: %s", ErrRedirectRejected, target)
 			}
+			// A redirect to a hostname fails here: it cannot be authorized before lookup.
 			peer, err := netip.ParseAddr(host)
 			if err != nil || !oracleRedirectAllowed(original, peer) {
-				return nil, ErrConnectionFailed
+				return nil, fmt.Errorf("%w: %s", ErrRedirectRejected, target)
 			}
 		}
 		attempts++
@@ -150,9 +159,15 @@ func oracleDialer(cfg Config, ctx context.Context, cleanup *func()) func(context
 			if err != nil && ctx.Err() == nil {
 				socket, err = dialer.DialContext(ctx, network, networkAddress("::1", cfg.Port))
 			}
+			if err == nil {
+				original = remoteAddress(socket)
+			}
 			return boundOracleSocket(ctx, socket, err, cleanup)
 		}
 		socket, err := dialer.DialContext(ctx, network, target)
+		if err == nil && !original.IsValid() {
+			original = remoteAddress(socket)
+		}
 		return boundOracleSocket(ctx, socket, err, cleanup)
 	}
 }

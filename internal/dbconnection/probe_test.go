@@ -1,12 +1,18 @@
 package dbconnection
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -342,5 +348,102 @@ func TestClassifyFailureTreatsTCPSHandshakeEOFAsTLS(t *testing.T) {
 	loopback := Config{ConnectorType: "oracle", Host: "127.0.0.1"}
 	if got := classifyFailure(loopback, io.EOF); !errors.Is(got, ErrConnectionFailed) {
 		t.Fatalf("loopback EOF was classified as %v", got)
+	}
+}
+
+// fakeOracleListener 在回环地址上模拟 SCAN 监听器：第一次连接回复重定向到 redirectHost，
+// 之后的连接回复 ORA-12514，表示驱动已到达重定向后的节点。只收发 Oracle Net 握手报文，不是数据库。
+func fakeOracleListener(t *testing.T, redirectHost string) (port int, connections *atomic.Int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	port = listener.Addr().(*net.TCPAddr).Port
+	connections = new(atomic.Int32)
+	// packet 组装 Oracle Net 报文：长度、校验和、类型、标志、报文头校验和，再接正文。
+	packet := func(kind byte, body []byte) []byte {
+		head := binary.BigEndian.AppendUint16(nil, uint16(8+len(body)))
+		return append(append(head, 0, 0, kind, 0, 0, 0), body...)
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			refusal := "(DESCRIPTION=(ERR=12514))"
+			reply := packet(4, append([]byte{0, 0, 0, byte(len(refusal))}, refusal...))
+			if connections.Add(1) == 1 {
+				address := fmt.Sprintf("(ADDRESS=(PROTOCOL=TCP)(HOST=%s)(PORT=%d))", redirectHost, port)
+				reply = packet(5, append(binary.BigEndian.AppendUint16(nil, uint16(len(address))), address...))
+			}
+			_, _ = conn.Read(make([]byte, 4096))
+			_, _ = conn.Write(reply)
+			// 等客户端先关闭，避免未读数据使系统重置连接而丢失回复。
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			_, _ = io.Copy(io.Discard, conn)
+			conn.Close()
+		}
+	}()
+	return port, connections
+}
+
+// TestOracleHostnameFollowsRedirect 防止主机名数据源再次拒绝 SCAN 监听器的重定向。
+func TestOracleHostnameFollowsRedirect(t *testing.T) {
+	port, connections := fakeOracleListener(t, "127.0.0.1")
+	cfg := Config{ConnectorType: "oracle", Host: "localhost", Port: port, Database: "edwsrv", Username: "reader", OracleProtocol: "tcp"}
+	// 第二个节点回复服务名不存在，收到这个原因说明重定向已被跟随。
+	if err := Check(t.Context(), cfg, "fixture"); !errors.Is(err, ErrServiceUnavailable) {
+		t.Fatalf("redirect was not followed: %v", err)
+	}
+	if got := connections.Load(); got != 2 {
+		t.Fatalf("listener saw %d connections, want 2", got)
+	}
+}
+
+// TestOracleRejectedRedirectIsExplained 核对越界或无法预先核实的重定向仍被拒绝，且有独立原因。
+func TestOracleRejectedRedirectIsExplained(t *testing.T) {
+	for _, redirect := range []string{"10.249.240.22", "169.254.169.254", "node.example.invalid"} {
+		t.Run(redirect, func(t *testing.T) {
+			port, connections := fakeOracleListener(t, redirect)
+			cfg := Config{ConnectorType: "oracle", Host: "localhost", Port: port, Database: "edwsrv", Username: "reader", OracleProtocol: "tcp"}
+			err := Check(t.Context(), cfg, "fixture")
+			if !errors.Is(err, ErrRedirectRejected) || !strings.Contains(err.Error(), redirect) {
+				t.Fatalf("got %v, want a rejected redirect naming the target", err)
+			}
+			if got := connections.Load(); got != 1 {
+				t.Fatalf("listener saw %d connections, want 1", got)
+			}
+		})
+	}
+}
+
+// TestConnectionFailureLog 核对日志保留原因类别和错误代码，但不含用户名、密码及驱动原文。
+func TestConnectionFailureLog(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	cfg := Config{ConnectorType: "oracle", Host: "scan.example.invalid", Port: 1521, Username: "confidential-user"}
+	for _, tc := range []struct {
+		cause string
+		want  []string
+	}{
+		{"ORA-01017: logon denied for confidential-user/secret-password", []string{"reason=credentials_rejected", "code=ORA-01017"}},
+		{"ORA-00604: failure near secret-password", []string{"reason=unrecognized", "code=ORA-00604"}},
+	} {
+		output.Reset()
+		cause := errors.New(tc.cause)
+		logFailure(t.Context(), cfg, cause, classifyFailure(cfg, cause))
+		for _, want := range append(tc.want, "host=scan.example.invalid") {
+			if !strings.Contains(output.String(), want) {
+				t.Errorf("log %q does not contain %q", output.String(), want)
+			}
+		}
+		if strings.Contains(output.String(), "confidential-user") || strings.Contains(output.String(), "secret-password") {
+			t.Errorf("log exposes credentials: %q", output.String())
+		}
 	}
 }

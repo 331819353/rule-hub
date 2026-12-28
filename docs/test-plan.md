@@ -93,7 +93,7 @@
 
 ### HTTP API 数据源回归
 
-- `scripts/check-rulehub` 覆盖地址与协议校验、查询串编码、可控参数、字段推断、同步失败保护及编制依赖。`TestDatabaseAddressUnrestricted`、`TestBusinessAddressUnrestricted` 和 `TestAPIAddressUnrestricted` 防止地址白名单被重新加入。API 数据源不走数据库聚合下推。记录路径、游标或数据集单独引用的参数资产改变后，需要重新核对试算。
+- `scripts/check-rulehub` 覆盖地址与协议校验、查询串编码、可控参数、字段推断、同步失败保护及编制依赖。`TestDatabaseAddressUnrestricted`、`TestBusinessAddressUnrestricted` 和 `TestAPIAddressUnrestricted` 防止地址白名单被重新加入。`TestOracleHostnameFollowsRedirect` 用本机回环上的模拟监听器核对主机名数据源可跟随 SCAN 重定向，`TestOracleRejectedRedirectIsExplained` 核对越界重定向的提示，`TestConnectionFailureLog` 核对日志不含用户名和密码。API 数据源不走数据库聚合下推。记录路径、游标或数据集单独引用的参数资产改变后，需要重新核对试算。
 - 确认 `RULEHUB_DB_*` 指向现有共享 PostgreSQL 和项目 Schema 后，可运行 `RULEHUB_VERIFY_PGVECTOR=1 go test -count=1 ./internal/apiconnection -run '^TestSourceAPIWithSharedPostgres$'`。测试按请求游标执行只读序列查询，检查三页的鉴权、嵌套参数、重复键、字段映射、预览和完整读取，并确认第二页失败时不能完成登记。整个过程不监听 HTTP 端口，不访问外部接口，不写表。
 - 运行 `RULEHUB_E2E_BROWSER_CHANNEL=chrome RULEHUB_E2E_BASE_URL=http://127.0.0.1:18080 npm run test:e2e --prefix frontend -- --grep 'HTTP API'`。验证完整地址粘贴、GET 和 POST 切换、JSON 正文校验、不设基址白名单、分页、请求预览、窄屏及凭据清理。已登记本机示例时另查 HTTP 204 与 401、保存凭据试连及不覆盖原配置的草稿试连。
 - [本机 HTTP 示例](deployment-guide.md#本机-http-api-示例)导入后，运行 `RULEHUB_VERIFY_PGVECTOR=1 RULEHUB_VERIFY_HTTP_DEMO=1 go test -tags rulehub_testlogin ./internal/platform -run '^TestHTTPDemo'`。在共用 PostgreSQL 对照订单、门店、已完成金额、排行。运行 `python3 -B scripts/register_http_examples.py` 核对已登记的四个来源。
