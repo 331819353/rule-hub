@@ -1,10 +1,11 @@
-import { Braces, FilePenLine, Save, SquareTerminal, Table2, Wand2 } from 'lucide-react'
-import { useRef, useState, type KeyboardEvent } from 'react'
+import { Braces, FilePenLine, Plus, Save, SquareTerminal, Table2, Trash2, Wand2 } from 'lucide-react'
+import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import { admin, listSourceDatasets, type Field, type SourceTable } from './api'
 import type { CenterProps } from './Centers'
-import { DatasetPreview, trialValue, type TrialParameters } from './DatasetPreview'
+import { DatasetPreview, TrialInput, trialValue, type TrialParameters } from './DatasetPreview'
 import { formatParameterValue, parameterShapes, parameterTypes, type ParameterAsset, type ParameterType } from './parameterAssetConfig'
-import { Badge, Button, Card, ConfirmAction, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, useLoad } from './ui'
+import { addConditions, buildConditions, operatorsFor, parameterNames, removableParameters, removeCondition, sqlOperators, suggestName, validName, type SQLOperator } from './sqlFilter'
+import { Badge, Button, Card, ConfirmAction, DialogHeading, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, useLoad } from './ui'
 
 /** 语句中的一个 :参数名。parameterId 表示已关联统一参数，由分析主题对外提供取值。 */
 export type SQLParameter = {name: string; label?: string; type: ParameterType; shape?: ''|'list'; default?: unknown; parameterId?: string; assetDefault?: unknown}
@@ -57,11 +58,84 @@ export function SQLParameters({parameters}: {parameters: SQLParameter[]}) {
 }
 
 /**
+ * 选择输出字段与条件，生成带参数的语句。解析成功后才写回表单；失败时原因显示在窗口中，原语句保持不变。
+ */
+function AddParameter({columns,connector,used,blocked,add}: {
+  columns: DraftColumn[]; connector: string; used: string[]; blocked?: string
+  add: (conditions: string[], parameters: EditingParameter[]) => Promise<void>
+}) {
+  const titleId = useId()
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [open,setOpen] = useState(false)
+  const [columnId,setColumnId] = useState('')
+  const [operator,setOperator] = useState<SQLOperator>('eq')
+  const [name,setName] = useState('')
+  const [values,setValues] = useState(['',''])
+  const [pending,setPending] = useState(false)
+  const [error,setError] = useState<unknown>()
+  const column = columns.find(c=>c.id===columnId)
+  const type = (column && Object.hasOwn(parameterTypes,column.type) ? column.type : 'string') as ParameterType
+  const names = parameterNames(operator,name.trim())
+  const repeated = names.find(n=>used.some(v=>v.toLowerCase()===n.toLowerCase()))
+  const nameProblem = !name.trim() ? '' : !validName(name.trim()) ? '参数名须以英文字母开头，只能包含字母、数字和下划线。'
+    : repeated ? '参数名 '+repeated+' 已在语句中使用，请换一个名称。' : ''
+
+  /** 换字段后条件、参数名与默认值重新开始，避免类型不符。 */
+  function pick(id: string) {
+    const next = columns.find(c=>c.id===id)
+    setColumnId(id); setOperator('eq'); setValues(['','']); setError(undefined)
+    setName(next ? suggestName(next.columnName,used) : '')
+  }
+  async function submit() {
+    if (!column || pending) return
+    setPending(true); setError(undefined)
+    try {
+      const parameters = names.map((n,i): EditingParameter=>({name:n,type,shape:operator==='in'?'list':'',text:values[i],
+        label:column.name+(operator==='between' ? ['起始值','结束值'][i] : '')}))
+      // 先核对默认值，填写有误时不请求数据库。
+      parameters.forEach(definition)
+      await add(buildConditions(connector,column.columnName,operator,name.trim()),parameters)
+      dialog.current?.close()
+    } catch (e) { setError(e) }
+    finally { setPending(false) }
+  }
+
+  return <>
+    <Button disabled={!!blocked} tooltip={blocked} aria-haspopup="dialog" onClick={()=>{pick('');setOpen(true);dialog.current?.showModal()}}>
+      <Plus size={16} aria-hidden/>添加参数</Button>
+    <dialog className="dialog management-form-dialog" ref={dialog} aria-labelledby={titleId} onCancel={e=>{if (pending) e.preventDefault()}} onClose={()=>setOpen(false)}>
+      <DialogHeading id={titleId} icon={Braces} pending={pending}>添加参数</DialogHeading>
+      {open && <div className="hub-stack">
+        <div className="hub-grid">
+          <Select label="筛选字段" required value={columnId} disabled={pending} onChange={e=>pick(e.target.value)}
+            hint="只能按输出字段筛选。要按未输出的字段筛选，例如汇总前的月份，请在语句中写 :参数名。">
+            <option value="">选择输出字段</option>
+            {columns.map(c=><option key={c.id} value={c.id}>{c.name===c.columnName ? c.name : c.name+' · '+c.columnName}</option>)}</Select>
+          <Select label="条件" required value={operator} disabled={!column||pending} onChange={e=>{setOperator(e.target.value as SQLOperator);setValues(['','']);setError(undefined)}}>
+            {operatorsFor(type).map(k=><option key={k} value={k}>{sqlOperators[k]}</option>)}</Select>
+          <TextInput label="参数名" required maxLength={60} value={name} disabled={!column||pending} aria-invalid={!!nameProblem||undefined}
+            hint="分析主题按此名称传入取值。已有同名统一参数时自动关联，并采用它的类型和默认值。" onChange={e=>{setName(e.target.value);setError(undefined)}}/>
+          {names.map((_,i)=><TrialInput key={operator+i} parameter={{type,shape:operator==='in'?'list':undefined}} disabled={!column||pending}
+            label={operator==='between' ? ['默认起始值','默认结束值'][i] : '默认值'} value={values[i]}
+            change={value=>{setValues(list=>list.map((v,k)=>k===i?value:v));setError(undefined)}}/>)}
+        </div>
+        {nameProblem && <Guidance tone="warning">{nameProblem}</Guidance>}
+        {column && !nameProblem && !!name.trim() && <Guidance>语句会加上条件：<code>{buildConditions(connector,column.columnName,operator,name.trim()).join(' AND ')}</code></Guidance>}
+        {/* 出错时滚动到提示处，矮窗口中也不会被底部按钮遮住。 */}
+        {!!error && <div className="sql-parameter-error" ref={node=>node?.scrollIntoView({block:'nearest'})}><ErrorNotice error={error}/></div>}
+      </div>}
+      <div className="dialog-actions"><Button disabled={pending} onClick={()=>dialog.current?.close()}>取消</Button>
+        <Button primary busy={pending} disabled={!column||!name.trim()||!!nameProblem} onClick={()=>void submit()}>添加</Button></div>
+    </dialog>
+  </>
+}
+
+/**
  * SQL 数据集的编写表单：编辑语句 → 解析字段 → 定义参数与输出字段 → 预览 → 保存。
  * 语句改动后须重新解析，避免用旧字段保存新语句。已填写的参数与字段资料按名称保留。
  */
-export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old,setBusy}: CenterProps & {
-  source: string; old?: SavedSQL & {table: SourceTable}; setBusy: (busy: boolean) => void
+export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,connector,old,setBusy}: CenterProps & {
+  source: string; connector: string; old?: SavedSQL & {table: SourceTable}; setBusy: (busy: boolean) => void
 }) {
   const [text,setText] = useState(old?.sql.text||'')
   const [parsed,setParsed] = useState(old?.sql.text)
@@ -101,31 +175,62 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old
   try { sealed = parameters.map(definition) } catch (e) { parameterError = (e as Error).message }
   const noDefault = parameters.filter(p=>!p.parameterId && !p.text.trim())
 
-  /** 解析语句。服务端按参数名合并统一参数，返回顺序与语句中首次出现的顺序一致。 */
+  /** 请求解析。填写有误的默认值不随请求提交，由表单另行提示。 */
+  function describe(nextText: string, list: EditingParameter[]) {
+    const current = list.map(p=>{
+      try { return definition(p) } catch { return definition({...p,text:''}) }
+    })
+    return admin<SQLDraft>(base+'/datasets/sql-draft',{method:'POST',csrf,body:{sourceId:source,text:nextText,parameters:current}})
+  }
+  /** 采用服务端识别的参数，保留已填写的默认值。返回顺序与语句中首次出现的顺序一致。 */
+  function acceptParameters(draft: SQLDraft, list: EditingParameter[]) {
+    setParameters(draft.parameters.map(p=>{
+      const previous = list.find(v=>v.name===p.name)
+      return {...p,text:p.parameterId ? '' : previous?.text ?? defaultText(p)}
+    }))
+  }
+  /** 采用识别出的输出字段。已填写的资料保留；名称仍是原列名时，改用注释中的业务名称并补齐空白的单位与说明。 */
+  function acceptColumns(draft: SQLDraft, nextText: string) {
+    const known = new Map(columns.map(c=>[c.id,c]))
+    setColumns(draft.fields.map(f=>{
+      const previous = known.get(f.id)
+      if (!previous) return f
+      return previous.name===previous.columnName ? {...f,unit:previous.unit||f.unit,description:previous.description||f.description}
+        : {...f,name:previous.name,unit:previous.unit,description:previous.description}
+    }))
+    setExcluded(set=>new Set([...set].filter(id=>draft.fields.some(f=>f.id===id))))
+    setProfile(p=>({...p,name:p.name||draft.name,category:p.category||draft.category,tags:p.tags||draft.tags}))
+    setParsed(nextText)
+    setDirty(true)
+  }
+
+  /** 解析编辑框中的语句。数据库拒绝执行时仍列出参数，便于先改正类型。 */
   async function parse() {
     setParsing(true); setBusy(true); setError(undefined); setParseError(undefined); setRejected(undefined)
     try {
-      const current = parameters.map(p=>{
-        try { return definition(p) } catch { return definition({...p,text:''}) }
-      })
-      const draft = await admin<SQLDraft>(base+'/datasets/sql-draft',{method:'POST',csrf,body:{sourceId:source,text,parameters:current}})
-      setParameters(draft.parameters.map(p=>{
-        const previous = parameters.find(v=>v.name===p.name)
-        return {...p,text:p.parameterId ? '' : previous?.text ?? defaultText(p)}
-      }))
+      const draft = await describe(text,parameters)
+      acceptParameters(draft,parameters)
       if (draft.error) { setRejected(draft.error); setParsed(undefined); return }
-      const known = new Map(columns.map(c=>[c.id,c]))
-      setColumns(draft.fields.map(f=>{
-        const previous = known.get(f.id)
-        return previous ? {...f,name:previous.name,unit:previous.unit,description:previous.description} : f
-      }))
-      setExcluded(set=>new Set([...set].filter(id=>draft.fields.some(f=>f.id===id))))
-      setProfile(p=>({...p,name:p.name||draft.name,category:p.category||draft.category,tags:p.tags||draft.tags}))
-      setParsed(text)
-      setDirty(true)
+      acceptColumns(draft,text)
     } catch (e) { setParseError(e) }
     finally { setParsing(false); setBusy(false) }
   }
+
+  /** 加入页面生成的条件。新语句解析成功后才替换编辑框内容。 */
+  async function addParameter(conditions: string[], added: EditingParameter[]) {
+    const next = addConditions(text,conditions)
+    const list = [...parameters,...added]
+    const draft = await describe(next,list)
+    if (draft.error) throw new Error(draft.error)
+    setText(next); acceptParameters(draft,list); acceptColumns(draft,next); setError(undefined)
+  }
+  /** 移除页面生成的条件。输出字段不受影响，已解析的语句无需重新解析。 */
+  function dropParameter(name: string) {
+    const next = removeCondition(text,name)
+    if (!stale) setParsed(next)
+    setText(next); setParameters(list=>list.filter(p=>p.name!==name)); changed()
+  }
+  const removable = removableParameters(text)
 
   /** 把未关联的参数登记到参数库，之后分析主题即可传入取值。 */
   async function publish(p: EditingParameter) {
@@ -187,9 +292,11 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old
         <ErrorNotice error={parseError}/>
       </div>
     </Card>
-    {!!parameters.length && <Card className="sql-parameters" icon={Braces} title="对外参数" subtitle={'语句参数 '+parameters.length}
-      help="参数由语句中的 :参数名 自动识别。设为对外参数后，调用分析主题时可以传入取值；仅内部使用的参数始终采用默认值，因此必须填写默认值。">
-      <TableScroll label="对外参数"><table className="centered-table"><thead><tr><th>参数</th><th>说明</th><th>类型</th><th>取值</th><th>默认值</th><th>对外提供</th></tr></thead><tbody>
+    <Card className="sql-parameters" icon={Braces} title="对外参数" subtitle={'语句参数 '+parameters.length}
+      actions={<AddParameter columns={columns} connector={connector} used={parameters.map(p=>p.name)} add={addParameter}
+        blocked={parsing ? '正在解析字段' : stale||!columns.length ? '请先解析字段，再选择要筛选的字段' : undefined}/>}
+      help="参数由语句中的 :参数名 自动识别，也可以点击「添加参数」按输出字段生成。设为对外参数后，调用分析主题时可以传入取值；仅内部使用的参数始终采用默认值，因此必须填写默认值。">
+      {parameters.length ? <TableScroll label="对外参数"><table className="centered-table"><thead><tr><th>参数</th><th>说明</th><th>类型</th><th>取值</th><th>默认值</th><th>对外提供</th></tr></thead><tbody>
         {parameters.map(p=>{
           const linked = !!p.parameterId
           return <tr key={p.name}><td><code>{p.name}</code></td>
@@ -203,13 +310,14 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old
                 <option value="">请选择</option><option value="true">是</option><option value="false">否</option></select>
               : <input className="hub-cell" aria-label={p.name+' 默认值'} type={p.shape ? 'text' : p.type==='date' ? 'date' : p.type==='timestamp' ? 'datetime-local' : 'text'} step={p.type==='timestamp'?1:undefined}
                 placeholder={p.shape ? '多个值用逗号分隔' : undefined} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}/>}</td>
-            <td>{linked ? <Badge tone="primary">可传入</Badge>
+            <td><div className="sql-parameter-actions">{linked ? <Badge tone="primary">可传入</Badge>
               : <ConfirmAction title={'将 '+p.name+' 设为对外参数？'} description={'会在「统一参数」中新建参数 '+p.name+'，类型为'+typeName(p)+'，之后可在分析主题中传入取值。'}
-                confirmLabel="设为对外参数" pendingLabel="正在创建" action={()=>publish(p)}>设为对外</ConfirmAction>}</td></tr>
+                confirmLabel="设为对外参数" pendingLabel="正在创建" action={()=>publish(p)}>设为对外</ConfirmAction>}
+              {removable.has(p.name) && <Button className="icon-button" aria-label={'移除参数 '+p.name} title="移除参数及其条件" disabled={parsing} onClick={()=>dropParameter(p.name)}><Trash2 size={16} aria-hidden/></Button>}</div></td></tr>
         })}
-      </tbody></table></TableScroll>
+      </tbody></table></TableScroll> : <p className="muted">语句还没有参数。解析字段后点击「添加参数」选择要筛选的字段，或在语句中写 <code>:参数名</code>（例如 <code>WHERE region = :region</code>）再重新解析。</p>}
       {parameterError && <Guidance tone="warning">{parameterError}</Guidance>}
-    </Card>}
+    </Card>
     {!!columns.length && <>
       <Card icon={FilePenLine} title="业务定义"><div className="hub-grid">
         <TextInput label="数据集名称" required maxLength={40} value={profile.name} onChange={e=>{setProfile({...profile,name:e.target.value});changed()}}/>
@@ -243,7 +351,7 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old
       <DatasetPreview base={base} csrf={csrf} body={{spec}} fields={output} parameters={trial} statement disabled={incomplete}/>
       <ErrorNotice error={error}/>
     </>}
-    {!columns.length && !parsing && <Empty>填写语句后点击「解析字段」，即可设置参数和输出字段。</Empty>}
+    {!columns.length && !parsing && <Empty>填写语句后点击「解析字段」，即可设置输出字段。</Empty>}
     <div className="actions dataset-submit">{link(root+'/datasets','取消')}
       <Button busy={saving} primary disabled={!!blocked||!columns.length} tooltip={blocked} onClick={save}><Save size={16} aria-hidden/>{old?'保存修改':'创建数据集'}</Button>
     </div>

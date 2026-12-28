@@ -435,7 +435,7 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
         <ErrorNotice error={error}/>
         </div>
       </Card>
-      {statement && database && <SQLDatasetForm key={source} {...props} source={source} old={old?.sql ? {...old,sql:old.sql} : undefined}
+      {statement && database && <SQLDatasetForm key={source} {...props} source={source} connector={database.connectorType} old={old?.sql ? {...old,sql:old.sql} : undefined}
         setDirty={value=>{setEdited(value);setDirty(value)}} setBusy={setBusy}/>}
       {id && draft.loading && <Loading label={filtered ? undefined : '正在自动补齐业务名称和字段说明，通常需要数十秒'}/>}
       {id && <ErrorNotice error={draft.error} retry={draft.reload}/>}

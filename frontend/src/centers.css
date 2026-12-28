@@ -306,9 +306,11 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .sql-parameters :is(th, td) { padding-inline: 8px; }
 .sql-parameters :is(th, td):first-child { padding-inline-start: 16px; }
 .sql-parameters .hub-cell { min-width: 0; }
-.sql-parameters td:nth-child(2) { min-width: 120px; }
+.sql-parameters td:nth-child(2) { min-width: 104px; }
 .sql-parameters td:nth-child(3), .sql-parameters td:nth-child(4) { min-width: 96px; }
-.sql-parameters td:nth-child(5) { min-width: 150px; }
+.sql-parameters td:nth-child(5) { min-width: 128px; }
+.sql-parameter-actions { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.sql-parameter-error { scroll-margin-block: 96px; }
 .dataset-methods { grid-template-columns: repeat(auto-fit,minmax(min(100%,216px),1fr)); }
 /* 数据集加工步骤：左侧数据集清单，右侧每种用途一张卡片；同一行的卡片等高，窄容器改为上下排列。 */
 .dataset-flow-layout { display: grid; grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr); gap: var(--space-4); align-items: start; }

@@ -85,6 +85,43 @@ func TestSharedSQLDatasets(t *testing.T) {
 			}
 			t.Logf("aggregate %+v %v", described.Columns, rows)
 
+			// 页面按输出字段添加参数时，把原语句放进子查询再追加条件，写法见 frontend/src/sqlFilter.ts。
+			mark := "`"
+			if kind == "oracle" {
+				mark = `"`
+			}
+			column := func(name string) string {
+				if kind == "oracle" {
+					name = strings.ToUpper(name)
+				}
+				return "rulehub_filter." + mark + name + mark
+			}
+			data := "select 'east shop' as region, 10 as amt" + from + " union all select 'east shop', 5" + from + " union all select 'west', 7" + from
+			for name, inner := range map[string]string{
+				"union": data,
+				"group": "select region, sum(amt) as amt from (" + data + ") g group by region",
+				"with":  "with w as (" + data + ") select region, amt from w -- 末尾注释",
+			} {
+				_, _, rows, err := run("SELECT * FROM (\n"+inner+"\n) rulehub_filter\nWHERE "+column("region")+" IN (:region)\n  AND INSTR("+column("region")+", :word) > 0\n  AND "+
+					column("region")+" <> :skip\n  AND "+column("amt")+" >= :amt_start\n  AND "+column("amt")+" <= :amt_end", map[string]SQLValue{
+					"region": {Type: "string", List: true, Values: []any{"east shop", "west"}}, "word": {Type: "string", Values: []any{"shop"}}, "skip": {Type: "string", Values: []any{"west"}},
+					"amt_start": {Type: "decimal", Values: []any{"10"}}, "amt_end": {Type: "integer", Values: []any{int64(20)}}})
+				if err != nil || len(rows) != 1 || rows[0]["region"] != "east shop" {
+					t.Fatal("generated filter", name, rows, err)
+				}
+			}
+
+			// 业务名称取自真实表的列注释，经过子查询与汇总后仍能找到。
+			commented := map[string][3]string{
+				"mysql":     {"p_rulehub__local.rulehub_cap_budget", "budget_wan", "收入预算(万元)"},
+				"starrocks": {"rulehub_v3_comment_check", "sales_amt", "销售额(元)"},
+				"oracle":    {"rulehub_v3_rt_store_sales", "SALES_AMT", "销售额(元)"},
+			}[kind]
+			comments, err := target.SQLColumnComments(ctx, password, "select x.total from (select sum("+commented[1]+") as total from "+commented[0]+") x", []string{"total"})
+			if err != nil || comments["total"] != commented[2] {
+				t.Fatal("comments", comments, err)
+			}
+
 			// 连接停在另一个业务空间时，写明库名或 Schema 仍可读取，未限定的名称则找不到。
 			if other := os.Getenv("RULEHUB_VERIFY_OTHER_SPACE"); other != "" {
 				home := target.config.Database

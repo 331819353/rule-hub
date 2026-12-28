@@ -47,7 +47,9 @@ type SQLText struct {
 	kind   string
 	tokens []sqlToken
 	tables []sqlTable
-	params []string
+	// tableEnds 是各表名最后一个词的位置，与 tables 一一对应，用来找到其后的别名。
+	tableEnds []int
+	params    []string
 }
 
 // Parameters 按首次出现的顺序列出语句引用的参数名。
@@ -558,9 +560,9 @@ func (q *SQLText) readTable(i int, stack []*sqlFrame) (int, error) {
 		if strings.EqualFold(name, "dual") || slices.ContainsFunc(stack, func(f *sqlFrame) bool { return slices.Contains(f.visible, name) }) {
 			return last, nil
 		}
-		q.tables = append(q.tables, sqlTable{name: parts[0]})
+		q.tables, q.tableEnds = append(q.tables, sqlTable{name: parts[0]}), append(q.tableEnds, last)
 	case 2:
-		q.tables = append(q.tables, sqlTable{schema: parts[0], name: parts[1]})
+		q.tables, q.tableEnds = append(q.tables, sqlTable{schema: parts[0], name: parts[1]}), append(q.tableEnds, last)
 	default:
 		return 0, sqlErrorf("表名“%s”的层级过多", strings.Join(parts, "."))
 	}

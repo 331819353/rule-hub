@@ -1,10 +1,12 @@
 package platform
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -479,12 +481,61 @@ func (s *Server) sqlDraft(rq *request) (any, int, error) {
 		}
 		return nil, 0, err
 	}
-	fields := []sqlDraftField{}
-	for _, f := range sqlMetadata(def.SourceID, name, described).Fields {
-		fields = append(fields, sqlDraftField{assetField: assetField{ID: f.ID, Name: f.Alias, Unit: draftFieldUnit(f, name, "")}, ColumnName: f.ColumnName, Type: f.Type})
-	}
-	reply["fields"] = fields
+	metadata := sqlMetadata(def.SourceID, name, described)
+	reply["fields"] = sqlDraftFields(metadata.Fields, name, s.sqlComments(rq, &def, metadata.Fields))
 	return reply, http.StatusOK, nil
+}
+
+// sqlDraftFields 为输出列填写业务名称、单位与说明。语句中已写成中文的列名照用，其余优先采用来源列的注释，
+// 没有可用注释时保留列名。名称在同一数据集内不重复。
+func sqlDraftFields(columns []engine.Field, title string, comments map[string]string) []sqlDraftField {
+	fields := make([]sqlDraftField, len(columns))
+	used := map[string]bool{"__rowKey": true}
+	names := make([]chartName, len(columns))
+	for i, f := range columns {
+		if comment := comments[f.ColumnName]; !hasHan(f.ColumnName) {
+			names[i], _ = commentName(comment)
+		}
+		if names[i].Name == "" {
+			used[f.Alias] = true
+		}
+	}
+	for i, f := range columns {
+		comment := comments[f.ColumnName]
+		item := assetField{ID: f.ID, Name: f.Alias}
+		if names[i].Name != "" {
+			item.Name = draftIdentifier(names[i].Name, 80, used)
+		}
+		if f.Type == "integer" || f.Type == "decimal" {
+			item.Unit = names[i].Unit
+		}
+		item.Unit = cmp.Or(item.Unit, draftFieldUnit(f, title, comment))
+		// 注释比名称多出的口径说明保留在说明中。
+		if comment != "" && comment != names[i].Name {
+			item.Description = string([]rune(comment)[:min(len([]rune(comment)), 200)])
+		}
+		fields[i] = sqlDraftField{assetField: item, ColumnName: f.ColumnName, Type: f.Type}
+	}
+	return fields
+}
+
+// sqlComments 读取输出列来源的注释。注释只用于预填名称，读取失败时沿用列名，不影响解析结果。
+func (s *Server) sqlComments(rq *request, def *sqlDefinition, columns []engine.Field) map[string]string {
+	target, password, err := s.localResultCredentials(rq, def.SourceID)
+	if err == nil {
+		ctx, cancel := context.WithTimeout(rq.r.Context(), commentBudget)
+		defer cancel()
+		outputs := make([]string, len(columns))
+		for i, f := range columns {
+			outputs[i] = f.ColumnName
+		}
+		var comments map[string]string
+		if comments, err = target.SQLColumnComments(ctx, password, def.Text, outputs); err == nil {
+			return comments
+		}
+	}
+	slog.Warn("sql column comments unavailable", "request_id", rq.id, "source", def.SourceID, "error", err)
+	return nil
 }
 
 // guessParameterType 只按常见命名给出初始类型，作者可以修改。

@@ -169,3 +169,15 @@ func TestSQLDatasetPermissions(t *testing.T) {
 		t.Fatal("failed saves left registrations")
 	}
 }
+
+// TestSQLDraftFields 核对解析后预填的业务名称：优先取注释，已写中文的列名照用，重名时加序号。
+func TestSQLDraftFields(t *testing.T) {
+	columns := []engine.Field{{ID: "1", Alias: "region", ColumnName: "region", Type: "string"}, {ID: "2", Alias: "amt", ColumnName: "amt", Type: "decimal"},
+		{ID: "3", Alias: "门店", ColumnName: "门店", Type: "string"}, {ID: "4", Alias: "area", ColumnName: "area", Type: "string"}, {ID: "5", Alias: "raw", ColumnName: "raw", Type: "string"}}
+	got := sqlDraftFields(columns, "查询", map[string]string{"region": "区域", "amt": "销售额(万元)，不含税", "门店": "门店编号", "area": "区域", "raw": "raw code"})
+	for i, want := range []assetField{{Name: "区域"}, {Name: "销售额", Unit: "万元", Description: "销售额(万元)，不含税"}, {Name: "门店", Description: "门店编号"}, {Name: "区域_2", Description: "区域"}, {Name: "raw", Description: "raw code"}} {
+		if g := got[i]; g.Name != want.Name || g.Unit != want.Unit || i != 3 && g.Description != want.Description {
+			t.Errorf("%s: %+v，应为 %+v", columns[i].ColumnName, g, want)
+		}
+	}
+}
