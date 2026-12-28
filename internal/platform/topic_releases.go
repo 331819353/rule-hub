@@ -108,6 +108,16 @@ func (s *Server) releaseCandidate(rq *request, o *object, types []string) (relea
 		}
 		out.Units = append(out.Units, unit)
 	}
+	if kind == subjectTopic {
+		check, err := topic.checkUnitGates(rq.tenant)
+		if err != nil && asProblem(err).Status >= 500 {
+			return out, err
+		}
+		// 引用或参数本身的问题由下面的编制步骤给出，这里只补充互斥单元的问题。
+		if check.conflict != "" {
+			out.Problems = append(out.Problems, check.conflict)
+		}
+	}
 	out.Assets = s.releaseAssets(rq, out.Units)
 	if len(out.Problems) > 0 {
 		return out, nil

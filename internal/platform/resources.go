@@ -616,6 +616,13 @@ func (s *Server) resources(rq *request, parts []string) (any, int, error) {
 			if err != nil {
 				return nil, 0, err
 			}
+			check, err := topic.releaseCheck(rq.tenant)
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(check.warnings) > 0 {
+				response["warnings"] = check.warnings
+			}
 			response["dependencies"] = references(kind, raw)
 			units := body{}
 			for _, section := range topic.Sections {
@@ -892,6 +899,7 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 	}
+	var warnings []string
 	if kind == "topics" {
 		// 主题发布只产生内部版本并跟随单元与链路的最新版本，对外提供须另行发布 Release。
 		topic, err := configDecode[topicConfig](o.Config)
@@ -899,6 +907,11 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 			return nil, 0, err
 		}
 		topic.followLatest()
+		check, err := topic.releaseCheck(rq.tenant)
+		if err != nil {
+			return nil, 0, err
+		}
+		warnings = check.warnings
 		if publishedConfig, err = topic.publishedConfig(rq.tenant); err != nil {
 			return nil, 0, err
 		}
@@ -926,6 +939,9 @@ func (s *Server) publish(rq *request, kind string, o *object) (any, int, error) 
 	response := body{"version": number, "currentVersion": number}
 	if notices := releaseNotices(affected); len(notices) > 0 {
 		response["notices"] = notices
+	}
+	if len(warnings) > 0 {
+		response["warnings"] = warnings
 	}
 	o.Versions[number] = next
 	o.CurrentVersion = &number

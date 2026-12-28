@@ -525,6 +525,14 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 	if notices == nil {
 		notices = []string{}
 	}
+	scoped := make([]unboundUnit, len(resolvedList))
+	for i, item := range resolvedList {
+		scoped[i] = unboundUnit{item.unit, item.cfg}
+	}
+	notices = append(notices, topic.unboundNotices(scoped, func(ds engine.Dataset, index int) string {
+		table, _ := s.resolveTable(rq.tenant, ds.TableID)
+		return effectDatasetName(ds, table.Table.Name, index)
+	})...)
 	completeInputs := true
 	unitOutcomes := make([]topicUnitConclusion, 0, len(resolvedList))
 	for _, item := range resolvedList {

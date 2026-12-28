@@ -248,7 +248,7 @@ function useReleaseRefresh(base: string, active: boolean, refresh: () => void) {
 
 /** 据以发布的效果预览。ready 为假时 reason 说明需要先做什么；notes 只作提示，不影响发布。 */
 type PreviewRelease = { ready: boolean; reason?: string; generatedAt?: string; title?: string; outputs?: { name: string; rows: number; steps: number }[]; notes?: string[] }
-type Validation = { units?: Record<string, ChainState>; preview?: PreviewRelease; issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
+type Validation = { warnings?: string[]; units?: Record<string, ChainState>; preview?: PreviewRelease; issues?: Issue[]; dependencies?: JsonObject[] | JsonObject }
 type PublishAttempt = { key: string; body: { draftRevision: number; expectedCurrentVersion: number | null; changeNote: string } }
 
 export function ResourceEditor(props: EditorProps) {
@@ -928,6 +928,7 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
         readOnly={submitting || !!publishError && !!attempt.current} onChange={event => setChangeNote(event.target.value)} />
       {busy === 'validate' && <Loading label="正在校验配置…" />}
       {validation && <Success>{validation.preview?.ready ? '配置校验通过。算子链路有变化时会同时发布新的链路版本。' : '配置校验通过。'}</Success>}
+      {!!validation?.warnings?.length && <Guidance tone="warning">可以发布，但请先确认：{validation.warnings.join('')}</Guidance>}
       {validation?.preview && !validation.preview.ready && <Guidance tone="warning">单元可以发布，但不会产生新的链路版本：{validation.preview.reason}发布后请重新编排，结论通过核验后会自动发布对应的链路。</Guidance>}
       {validation && isScene && !validation.preview && textValue(saved.config?.analysisMarkdown).trim() !== '' &&
         <Guidance tone="warning">设计思路中没有已整理、可计算的指标，发布后只展示授权记录数。需要计算指标时，请返回规则配置生成润色。</Guidance>}
