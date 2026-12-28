@@ -28,6 +28,8 @@ type section struct {
 	Scene         string `json:"sceneCode"`
 	Version       int    `json:"sceneVersion"`
 	FollowCurrent bool   `json:"followCurrent,omitempty"`
+	// When 是执行条件，为空时每次都执行，见 topic_branches.go。
+	When *sectionCondition `json:"when,omitempty"`
 }
 type topicConfig struct {
 	ExecutionUSD            float64                   `json:"executionUSD,omitempty"`
@@ -45,6 +47,8 @@ type topicConfig struct {
 	AutomaticSearch         *topicAutomaticSearch     `json:"automaticSearch,omitempty"`
 	DatasetInputsResolved   bool                      `json:"datasetInputsResolved,omitempty"`
 	Outputs                 *topicOutputs             `json:"outputs,omitempty"`
+	// branch 是按本次入参选定的分支，只在一次执行内有效。
+	branch *topicBranch
 }
 type ruleBinding struct {
 	SectionCode   string   `json:"sectionCode,omitempty"`
@@ -1120,6 +1124,9 @@ func (s *Server) validate(rq *request, kind string, raw json.RawMessage) error {
 			return err
 		}
 		if err := cfg.resolveUnifiedSearch(rq.tenant); err != nil {
+			return err
+		}
+		if err := cfg.checkConditions(); err != nil {
 			return err
 		}
 		if len(cfg.SearchParameters) != 0 || cfg.AutomaticSearch != nil {

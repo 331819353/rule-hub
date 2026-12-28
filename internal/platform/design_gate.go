@@ -81,12 +81,24 @@ type designRule struct {
 	Count int
 	// Cited 为真时没有列出标题，但写明了内容或格式：每个章节须引用设计思路中各自对应的原文。
 	Cited bool
+	// Branch 为真时主题按入参分支：Titles 是各分支板块的全集，只要求输出命中分支的部分。
+	Branch bool
 }
 
 // designRuleOf 解析设计思路的章节约束；零值表示不限制。
 func designRuleOf(design string) designRule {
+	design, note := splitBranchDesign(design)
 	if strings.TrimSpace(design) == "" {
 		return designRule{}
+	}
+	if note != "" {
+		// 板块数针对的是完整报告或某个分支，命中的分支不同时不适用。
+		rule := designRuleOf(design)
+		if rule.Count > 0 {
+			return designRule{Branch: true}
+		}
+		rule.Branch = true
+		return rule
 	}
 	if titles := extractDesignSections(design); len(titles) > 0 {
 		if declaresTitles(design) || limitingWords.MatchString(design) {
@@ -121,6 +133,8 @@ func declaresTitles(design string) bool {
 func (r designRule) instruction() string {
 	basis := "提交时在每个 section 的 designBasis 填写"
 	switch {
+	case len(r.Titles) > 0 && r.Branch:
+		return fmt.Sprintf("设计思路列出了各分支的全部板块：「%s」。本次只输出命中分支对应的板块并保持顺序，其他分支的板块不得出现，也不得增加任何其他板块。%s它对应的标题原文。", strings.Join(r.Titles, "」→「"), basis)
 	case len(r.Titles) > 0:
 		return fmt.Sprintf("作者限定了全部输出板块：「%s」。只输出这 %d 个板块并保持顺序，不得增加明细、风险、建议等任何其他板块，也不得合并或省略；没有数据的板块保留并注明暂缺。%s它对应的标题原文。", strings.Join(r.Titles, "」→「"), len(r.Titles), basis)
 	case r.Count > 0:
@@ -181,7 +195,7 @@ func (r designRule) problems(design string, sections []topicConclusionBlock) []s
 			}
 		}
 		for i, title := range r.Titles {
-			if !slices.Contains(matched, i) {
+			if !r.Branch && !slices.Contains(matched, i) {
 				out = append(out, "缺少板块「"+title+"」")
 			}
 		}

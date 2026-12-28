@@ -5,7 +5,7 @@ import { OverviewFields, ServiceFields, published, type PublishedResource } from
 import { configFieldLabels } from './configLabels'
 import { TopicOverview, TopicUnitConfiguration } from './TopicFields'
 import { ChainBadges, OperatorChains } from './OperatorChains'
-import { topicDraftSearchConfig } from './topicPreviewSearch'
+import { topicDraftSearchConfig, topicPreviewDefinitions } from './topicPreviewSearch'
 import { StructuredRules } from './StructuredRules'
 import { SceneDatasets, repairSceneDatasetBindings, sceneDatasets } from './SceneFields'
 import { SceneParameters } from './SceneParameters'
@@ -782,7 +782,8 @@ function EditorBody({ type, initial, path, exists, base, root, tab, csrf, capabi
   </Card>
   const topicEditor = <>
     <div hidden={selectedTab !== 'overview'}>{overview}</div>
-    {configuringUnits && <TopicUnitConfiguration {...shared} result={unitVersions} base={base} />}
+    {configuringUnits && <TopicUnitConfiguration {...shared} result={unitVersions} base={base}
+      parameters={topicPreviewDefinitions(config, parameterAssets.data ?? [], unitVersions.data ?? []).definitions} />}
   </>
   const unitVersionKey = isTopic ? JSON.stringify(arrayValue<JsonObject>(config.sections)
     .map(unit => topicUnitVersion(unitVersions.data ?? [], unit)?.version)) : ''

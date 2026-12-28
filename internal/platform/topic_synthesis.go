@@ -225,6 +225,10 @@ func (s *Server) synthesizeTopicFromUnits(ctx context.Context, meta mcpSessionMe
 		return err
 	})
 	handler.plan, _ = ctx.Value(outputPlanKeyCtx{}).(*outputPlan)
+	// 计划按全部单元编排；分支由文字判断时不能要求写出每个计划板块。
+	if undeclaredBranch(topicDesign) {
+		handler.plan = nil
+	}
 	handler.data, handler.owners = newTopicMaterials(title, topicDesign, units)
 	handler.reviewing = handler.data != nil
 	// 已有全部正式结果时按行绑定默认分析；涉及自定设计或不完整来源，继续由综合智能体撰写及复核。

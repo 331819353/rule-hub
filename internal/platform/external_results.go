@@ -90,6 +90,10 @@ func (s *Server) planConclusion(rq *request, caller *caller, cfg serviceConfig, 
 	for name := range input.Params {
 		explicit[name] = true
 	}
+	// 未命中的章节不取数、不执行，也不进入综合。
+	if topic, err = topic.forParams(branchInput{params, explicit, rq.tenant.ParameterAssets}, input.SectionCode); err != nil {
+		return nil, err
+	}
 
 	resolved := []reference{subjectReference(cfg.Topic, topicVersion.Version)}
 	planned := make([]plannedConclusionSection, 0, len(topic.Sections))

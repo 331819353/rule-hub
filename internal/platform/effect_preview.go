@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -480,6 +481,11 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		}
 	}
 
+	// 只执行本次入参命中的单元，与上线调用使用同一个判断。
+	if topic, err = topic.forParams(branchInput{params, explicitParams, rq.tenant.ParameterAssets}, ""); err != nil {
+		return nil, 0, err
+	}
+
 	type resolvedTopicUnit struct {
 		unit       section
 		version    *version
@@ -515,7 +521,10 @@ func (s *Server) topicEffectPreview(rq *request, code string) (any, int, error) 
 		return nil, 0, err
 	}
 	samples := []effectSample{}
-	notices := []string{}
+	notices := topic.branchNotices(s.authoredTopicDesign(ctx, rq.tenant.ID, code, topic))
+	if notices == nil {
+		notices = []string{}
+	}
 	completeInputs := true
 	unitOutcomes := make([]topicUnitConclusion, 0, len(resolvedList))
 	for _, item := range resolvedList {
@@ -731,7 +740,14 @@ func (s *Server) recheckTopicEffectAccess(rq *request, code string, input topicE
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(current.Sections, topic.Sections) {
+	if topic.branch != nil {
+		in := topic.branch.input
+		in.assets = rq.tenant.ParameterAssets
+		if current, err = current.forParams(in, ""); err != nil {
+			return err
+		}
+	}
+	if !reflect.DeepEqual(current.Sections, topic.Sections) {
 		return issue(409, "VERSION_CONFLICT", "分析单元版本已更新，请刷新预览", "")
 	}
 	for i, unit := range current.Sections {

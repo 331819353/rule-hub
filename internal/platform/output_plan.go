@@ -573,9 +573,9 @@ func (h *outputPlanHandler) call(_ context.Context, name string, rawArgs json.Ra
 }
 
 // outputPlanKey 标识一份计划的全部依据：设计思路、各单元的版本配置与链路。任何一项变化都会重新规划。
-// 主题没有深度分析计划，或主题与单元都没有设计思路时返回空，不需要规划。
+// 主题按入参分支时各分支的内容不同，一份计划不能通用。主题没有深度分析计划，或主题与单元都没有设计思路时返回空，不需要规划。
 func outputPlanKey(t *tenantState, topic topicConfig, design string) string {
-	if topic.Compiled == nil || topic.Compiled.Format != topicPlanDeep {
+	if topic.Compiled == nil || topic.Compiled.Format != topicPlanDeep || topic.conditional() {
 		return ""
 	}
 	inputs := []any{outputPlanFormat, design}
@@ -656,6 +656,8 @@ func (s *Server) freezeOutputPlan(rq *request, code string, raw json.RawMessage)
 // 调用返回的函数等待结果。规划失败时返回 nil 并照常交付。names 只在需要规划时取用，为 nil 时只读取已保存的计划。
 func (s *Server) previewOutputPlan(ctx context.Context, rq *request, topic topicConfig, design string, units []topicUnitConclusion, meta mcpSessionMeta, names func() chartNames) func() *outputPlan {
 	none := func() *outputPlan { return nil }
+	// 计划在各次入参之间共用，不受本次分支说明影响。
+	design, _ = splitBranchDesign(design)
 	if plan := topic.frozenOutputPlan(); plan != nil {
 		return func() *outputPlan { return plan }
 	}

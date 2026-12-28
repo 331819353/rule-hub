@@ -44,6 +44,10 @@ func topicConfigShape(raw json.RawMessage) error {
 		if unit.Version < 0 {
 			return invalid("分析单元版本无效", "/config/sections")
 		}
+		// 编辑中的草稿可以暂时没有填完，只拒绝无法识别的写法；是否完整在校验与发布时核对。
+		if unit.When != nil && (len(unit.When.Values) > conditionMaxValues || unit.When.Op != "" && unit.When.Op != conditionIn && unit.When.Op != conditionNotIn) {
+			return invalid("分析单元的执行条件无效", "/config/sections")
+		}
 	}
 	if cfg.Outputs != nil && slices.ContainsFunc(cfg.Outputs.Types, func(kind string) bool { return !slices.Contains(resultTypes, kind) }) {
 		return invalid("输出类型仅支持结论、数据与图形卡片", "/config/outputs/types")
@@ -232,6 +236,11 @@ func isTextDesignAttachment(name string) bool {
 // attachments (.md/.markdown/.txt) uploaded on the topic so the agent sees the
 // complete design specification.
 func (s *Server) effectiveTopicDesign(ctx context.Context, tenantID, topicCode string, topic topicConfig) string {
+	return topic.branchDesign(s.authoredTopicDesign(ctx, tenantID, topicCode, topic))
+}
+
+// authoredTopicDesign 是作者写明的设计思路，不含本次入参的分支说明。
+func (s *Server) authoredTopicDesign(ctx context.Context, tenantID, topicCode string, topic topicConfig) string {
 	base := strings.TrimSpace(topic.DesignMarkdown)
 	if len(topic.DesignAttachments) == 0 || s == nil || s.store.db == nil || tenantID == "" || topicCode == "" {
 		return base

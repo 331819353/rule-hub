@@ -156,7 +156,12 @@ func (h *analysisTopicMCPHandler) coverageFeedback(sections []topicConclusionBlo
 	}
 	problems := clippedContent(sections)
 	var names []string
-	for _, i := range omittedUnits(report, units) {
+	omitted := omittedUnits(report, units)
+	// 分支只写在设计思路中时，没有写到的单元可能属于其他分支，不能要求补写。
+	if undeclaredBranch(h.topicDesign) {
+		omitted = nil
+	}
+	for _, i := range omitted {
 		names = append(names, fmt.Sprintf("「%s」（u%d）", units[i].Unit, i+1))
 	}
 	if len(names) > 0 {
@@ -180,7 +185,7 @@ func (report *topicConclusionReport) restoreOmittedUnits(ctx context.Context, de
 	if len(omitted) == 0 {
 		return
 	}
-	limited := designRuleOf(design).limitsOutput()
+	limited := designRuleOf(design).limitsOutput() || undeclaredBranch(design)
 	for _, i := range omitted {
 		unit := units[i]
 		if limited {

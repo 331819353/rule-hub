@@ -5,6 +5,7 @@ import type { PublishedResource } from './ConfigFields'
 import { ChainBadges } from './OperatorChains'
 import { DesignMarkdown } from './DesignMarkdown'
 import { RuleSummary } from './RuleSummary'
+import { TopicUnitCondition, unitConditionIncomplete } from './TopicUnitCondition'
 import { TopicConclusion, type TopicConclusionReport } from './TopicConclusion'
 import { newTopicSection, publishedTopicUnits, topicSectionUnitCode, topicUnitName, topicUnitReleases, topicUnitVersion, type UnitVersions } from './topicUnits'
 import { DialogHeading, Badge, Button, Card, Empty, ErrorNotice, FormValidityContext, Guidance, Loading, OrderButtons, RemoveButton, SearchInput, TextArea, TextInput, useLoad } from './ui'
@@ -137,8 +138,10 @@ function unitRuleSummary(unit: PublishedResource) {
   return `按规则计算：逻辑规则 ${logic} 条 · 样式规则 ${style} 条` + (metrics ? ` · 设计思路指标 ${metrics} 项` : '')
 }
 
-export function TopicUnitConfiguration({ config, change, readOnly, result, base }: EditProps & {
+export function TopicUnitConfiguration({ config, change, readOnly, result, base, parameters }: EditProps & {
   result: UnitVersions
+  /** 主题的检索参数，供单元执行条件选择。 */
+  parameters: JsonObject[]
   base?: string
 }) {
   const versions = result.data ?? []
@@ -157,10 +160,11 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
     const c = sectionCodes[idx]
     return !c || !/^[A-Za-z0-9_-]+$/.test(c) || sectionCodes.indexOf(c) !== idx
   })
+  const invalid = invalidSectionCode || sections.some(unitConditionIncomplete)
   useEffect(() => {
-    reportValidity(validityId, invalidSectionCode)
+    reportValidity(validityId, invalid)
     return () => reportValidity(validityId, false)
-  }, [invalidSectionCode, reportValidity, validityId])
+  }, [invalid, reportValidity, validityId])
 
   // 以本主题当前表单里的单元编码去重，改标题、章节编码或引用版本都不影响判断。
   // 先排除已添加项，再执行搜索和选择，移除章节后对应单元立即恢复可选。
@@ -267,6 +271,8 @@ export function TopicUnitConfiguration({ config, change, readOnly, result, base 
                 hint={duplicateCode ? '章节编码在当前主题内重复，请修改。' : patternBad ? '仅限字母、数字、下划线与连字符。' : '已自动生成，一般无需修改。外部系统通过接口只查询这一章节时使用（参数 sectionCode）。'}
                 onChange={event => updateSection(index, { sectionCode: event.target.value })} />
             </div>
+            <TopicUnitCondition name={name} section={section} parameters={parameters} readOnly={readOnly}
+              change={when => updateSection(index, { when })} />
             {latest?.chain?.state === 'stale' && <Guidance tone="warning">单元已更新到 v{latest.version}，算子链路还没有跟上，目前使用 v{latest.chain.unitVersion} 与链路 v{latest.chain.version}。请在该单元重新编排并发布链路。</Guidance>}
             {latest?.chain?.state === 'missing' && <Guidance tone="warning">该单元还没有算子链路，请先在单元中编排并发布链路。</Guidance>}
             {unit && <p className="muted">{unitRuleSummary(unit)}</p>}
