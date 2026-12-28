@@ -86,7 +86,7 @@ func TestSharedSQLDatasets(t *testing.T) {
 			}
 			t.Logf("aggregate %+v %v", described.Columns, rows)
 
-			// 页面按输出字段添加参数时，把原语句放进子查询再追加条件，写法见 frontend/src/sqlFilter.ts。
+			// 早期页面把条件直接写进语句，已保存的这类语句仍须能执行。
 			mark := "`"
 			if kind == "oracle" {
 				mark = `"`
@@ -115,14 +115,23 @@ func TestSharedSQLDatasets(t *testing.T) {
 			// 可选条件、多字段关键字与多值命中。标识列依次为逗号、顿号、JSON 数组写法，第四行只含名称相近的值。
 			factories := "select 'F1' as code, '冰箱,空调' as category, '青岛园区' as park, 'one' as nick" + from + " union all select 'F2', '洗衣机、 冰箱', '合肥', '青岛二厂'" + from +
 				" union all select 'F3', '[\"空调\", \"厨电\"]', '重庆', null" + from + " union all select 'F4', '冰箱冷柜', null, 'four'" + from
-			wrapped := "SELECT * FROM (\n" + factories + "\n) rulehub_filter\nWHERE 1 = 1\n  [[AND " + column("code") + " = :code]]\n  [[AND (INSTR(" + column("park") + ", :keyword) > 0 OR INSTR(" +
-				column("nick") + ", :keyword) > 0)]]\n  [[AND HAS_ANY(" + column("category") + ", :category)]]"
+			fold := func(name string) string {
+				if kind == "oracle" {
+					return strings.ToUpper(name)
+				}
+				return name
+			}
+			wrapped, err := FilteredSQL(kind, factories, []SQLFilter{{"code", "eq", []string{fold("code")}}, {"keyword", "contains", []string{fold("park"), fold("nick")}},
+				{"category", "any", []string{fold("category")}}, {"skip", "ne", []string{fold("code")}}, {"codes", "in", []string{fold("code")}}, {"low", "ge", []string{fold("code")}}, {"high", "le", []string{fold("code")}}})
+			if err != nil {
+				t.Fatal(err)
+			}
 			text := func(values ...any) SQLValue { return SQLValue{Type: "string", List: true, Values: values} }
 			for _, c := range []struct {
 				want   string
 				params map[string]SQLValue
 			}{
-				{"F1 F2 F3 F4", nil}, {"F1 F2", map[string]SQLValue{"keyword": text("青岛")}}, {"F1 F2", map[string]SQLValue{"category": text("冰箱")}},
+				{"F1 F2 F3 F4", nil}, {"F2 F3", map[string]SQLValue{"low": text("F2"), "high": text("F3")}}, {"F1", map[string]SQLValue{"codes": text("F1", "F4"), "skip": text("F4")}}, {"F1 F2", map[string]SQLValue{"keyword": text("青岛")}}, {"F1 F2", map[string]SQLValue{"category": text("冰箱")}},
 				{"F1 F2 F3", map[string]SQLValue{"category": text("洗衣机", "空调")}}, {"F2", map[string]SQLValue{"code": text("F2"), "keyword": text("青岛"), "category": text("冰箱", "厨电")}}, {"", map[string]SQLValue{"category": text("箱")}},
 			} {
 				_, _, rows, err := run(wrapped, c.params)

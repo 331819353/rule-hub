@@ -306,9 +306,14 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .sql-parameters :is(th, td) { padding-inline: 8px; }
 .sql-parameters :is(th, td):first-child { padding-inline-start: 16px; }
 .sql-parameters .hub-cell { min-width: 0; }
-.sql-parameters td:nth-child(2) { min-width: 104px; }
-.sql-parameters td:nth-child(3), .sql-parameters td:nth-child(4) { min-width: 96px; }
-.sql-parameters td:nth-child(5) { min-width: 128px; }
+.sql-written td:nth-child(2) { min-width: 104px; }
+.sql-written td:nth-child(3), .sql-written td:nth-child(4) { min-width: 96px; }
+.sql-filters td:nth-child(3), .sql-filters td:nth-child(4) { min-width: 120px; }
+/* 匹配多个字段时换行显示，避免遮住相邻单元格或把操作按钮挤出可见范围。 */
+.sql-filter-rule { min-width: 140px; max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
+/* 窗口从居中的表格内打开时，仍按表单左对齐。 */
+.sql-filter-dialog { white-space: normal; }
+.sql-written td:nth-child(5) { min-width: 128px; }
 .sql-parameter-actions { display: flex; align-items: center; justify-content: center; gap: 8px; }
 .sql-parameter-fields { margin: 0; padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--radius-control); min-width: 0; }
 .sql-parameter-fields > div { display: flex; flex-wrap: wrap; gap: 8px 16px; max-block-size: 160px; overflow-y: auto; }

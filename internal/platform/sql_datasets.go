@@ -25,6 +25,10 @@ type sqlDefinition struct {
 	SourceID   string         `json:"sourceId"`
 	Text       string         `json:"text"`
 	Parameters []sqlParameter `json:"parameters"`
+	// Filters 是独立定义的过滤参数，执行时套在语句外层，不改写 Text。
+	Filters []dbconnection.SQLFilter `json:"filters,omitempty"`
+	// statement 是套用过滤参数后实际执行的语句，由 compile 生成，不保存在定义中。
+	statement string
 }
 
 // sqlParameter 定义语句中的一个 :参数名。关联统一参数后由分析主题对外提供取值，
@@ -209,6 +213,39 @@ func parseSQLDefinition(source sourceRegistration, text string) (*dbconnection.S
 	return parsed, nil
 }
 
+// compile 检查原语句并套用过滤参数。plain 是原语句，full 是实际执行的语句，参数以后者为准。
+func (d *sqlDefinition) compile(source sourceRegistration) (plain, full *dbconnection.SQLText, err error) {
+	if plain, err = parseSQLDefinition(source, d.Text); err != nil {
+		return nil, nil, err
+	}
+	if d.statement, err = dbconnection.FilteredSQL(source.Connection.ConnectorType, d.Text, d.Filters); err != nil {
+		return nil, nil, sqlProblem(context.Background(), err)
+	}
+	full, err = parseSQLDefinition(source, d.statement)
+	return plain, full, err
+}
+
+// filterProblem 在执行失败时确认过滤参数使用的字段是否仍在原语句的输出中，给出比数据库报错更明确的说明。
+func (s *Server) filterProblem(rq *request, def *sqlDefinition, values map[string]any, cause error) error {
+	if len(def.Filters) == 0 || asProblem(cause).Field != "/sql/text" {
+		return cause
+	}
+	plain := *def
+	plain.statement = def.Text
+	described, err := s.describeSQL(rq, &plain, values)
+	if err != nil {
+		return err
+	}
+	for _, f := range def.Filters {
+		for _, name := range f.Columns {
+			if !slices.ContainsFunc(described.Columns, func(c dbconnection.ResultColumn) bool { return c.Name == name }) {
+				return invalid("过滤参数 "+f.Name+" 使用的字段“"+name+"”已不在语句输出中，请修改或移除该过滤参数", "/sql/text")
+			}
+		}
+	}
+	return cause
+}
+
 // canLinkParameter 判断当前账号能否在语句中使用统一参数。
 // 自己负责的数据集已经关联的参数可以继续使用，他人移交或代为关联后仍能修订。
 func (rq *request) canLinkParameter(p parameterAsset) bool {
@@ -305,7 +342,7 @@ func (s *Server) describeSQL(rq *request, def *sqlDefinition, values map[string]
 	if err != nil {
 		return dbconnection.ResultTable{}, err
 	}
-	bound := bindSQLRelation(dbconnection.ResultTable{Query: &dbconnection.SQLQuery{Text: def.Text}}, arguments)
+	bound := bindSQLRelation(dbconnection.ResultTable{Query: &dbconnection.SQLQuery{Text: cmp.Or(def.statement, def.Text)}}, arguments)
 	// 只延长响应写入时限。预览和保存在识别结构后还要继续使用请求上下文，不能在这里替换或取消它。
 	_ = http.NewResponseController(rq.w).SetWriteDeadline(time.Now().Add(sqlDescribeTimeout + time.Minute))
 	ctx, stop := context.WithTimeout(rq.r.Context(), sqlDescribeTimeout)
@@ -343,7 +380,7 @@ func (s *Server) prepareSQLAsset(rq *request, spec assetSpec, previous string, p
 	}
 	def := *spec.SQL
 	def.Text = strings.TrimSpace(def.Text)
-	parsed, err := parseSQLDefinition(source, def.Text)
+	_, parsed, err := def.compile(source)
 	if err != nil {
 		return nil, err
 	}
@@ -353,10 +390,10 @@ func (s *Server) prepareSQLAsset(rq *request, spec assetSpec, previous string, p
 	}
 	described, err := s.describeSQL(rq, &def, previewParams)
 	if err != nil {
-		return nil, err
+		return nil, s.filterProblem(rq, &def, previewParams, err)
 	}
 	// 登记只保存语句，本次试算值不能进入目录。
-	described.Query = &dbconnection.SQLQuery{Text: def.Text}
+	described.Query = &dbconnection.SQLQuery{Text: def.statement}
 	table := sqlMetadata(def.SourceID, spec.Name, described)
 	for _, f := range spec.Fields {
 		if !slices.ContainsFunc(table.Fields, func(v engine.Field) bool { return v.ID == f.ID }) {
@@ -482,7 +519,7 @@ func (s *Server) sqlDraft(rq *request) (any, int, error) {
 		return nil, 0, err
 	}
 	def.Text = strings.TrimSpace(def.Text)
-	parsed, err := parseSQLDefinition(source, def.Text)
+	plain, parsed, err := def.compile(source)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -505,7 +542,7 @@ func (s *Server) sqlDraft(rq *request) (any, int, error) {
 		}
 		parameters = append(parameters, p)
 	}
-	code, name := rq.tenant.sqlIdentity(parsed)
+	code, name := rq.tenant.sqlIdentity(plain)
 	sourceName := strings.TrimSpace(source.Name)
 	reply := body{"parameters": parameters, "fields": []sqlDraftField{}, "code": code, "name": name, "category": draftCategory(name, sourceName),
 		"tags": "SQL 数据集 " + strings.ToUpper(source.Connection.ConnectorType)}
@@ -524,6 +561,7 @@ func (s *Server) sqlDraft(rq *request) (any, int, error) {
 	}
 	described, err := s.describeSQL(rq, &def, nil)
 	if err != nil {
+		err = s.filterProblem(rq, &def, nil, err)
 		if p := asProblem(err); p.Field == "/sql/text" || strings.HasPrefix(p.Field, "params.") {
 			reply["error"] = p.Message
 			return reply, http.StatusOK, nil

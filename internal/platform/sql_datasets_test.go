@@ -213,3 +213,21 @@ func TestSQLOptionalParameters(t *testing.T) {
 		t.Fatal(report, err)
 	}
 }
+
+// TestSQLFilterDefinition 过滤参数独立保存：原语句不变，参数由过滤定义给出且可以不传，与语句参数重名时拒绝。
+func TestSQLFilterDefinition(t *testing.T) {
+	_, rq := sqlTestRequest()
+	def := sqlDefinition{SourceID: "db", Text: "select store, park from t where d >= :start", Filters: []dbconnection.SQLFilter{{Name: "keyword", Operator: "contains", Columns: []string{"store", "park"}}}}
+	plain, full, err := def.compile(rq.tenant.Sources["db"])
+	if err != nil || len(plain.Parameters()) != 1 || len(full.Parameters()) != 2 || !full.OptionalParameter("keyword") || def.Text != "select store, park from t where d >= :start" || !strings.Contains(def.statement, def.Text) {
+		t.Fatal(def, err)
+	}
+	raw, _ := json.Marshal(def)
+	if strings.Contains(string(raw), "rulehub_filter") || !strings.Contains(string(raw), `"filters"`) {
+		t.Fatal(string(raw))
+	}
+	def.Filters[0].Name = "start"
+	if _, _, err = def.compile(rq.tenant.Sources["db"]); asProblem(err).Field != "/sql/text" {
+		t.Fatal(err)
+	}
+}

@@ -435,7 +435,7 @@ function DatasetForm(props: CenterProps & {entries: Entry[]}) {
         <ErrorNotice error={error}/>
         </div>
       </Card>
-      {statement && database && <SQLDatasetForm key={source} {...props} source={source} connector={database.connectorType} old={old?.sql ? {...old,sql:old.sql} : undefined}
+      {statement && database && <SQLDatasetForm key={source} {...props} source={source} old={old?.sql ? {...old,sql:old.sql} : undefined}
         setDirty={value=>{setEdited(value);setDirty(value)}} setBusy={setBusy}/>}
       {id && draft.loading && <Loading label={filtered ? undefined : '正在自动补齐业务名称和字段说明，通常需要数十秒'}/>}
       {id && <ErrorNotice error={draft.error} retry={draft.reload}/>}
@@ -526,7 +526,7 @@ export function DatasetCatalog(props: CenterProps) {
         actions={editable && link(href+'?edit='+id,'编辑')}><TableScroll label="数据字段"><table className="business-fields-table"><thead><tr><th>业务字段</th><th>标识</th><th>类型</th><th>单位</th><th>说明</th></tr></thead><tbody>
         {a.fields.map((f,i)=><tr key={f.id}><td>{f.name}</td><td>{f.id}</td><td>{a.table.fields?.[i]?.type}</td><td>{f.unit||'—'}</td><td>{f.description||'—'}</td></tr>)}
       </tbody></table></TableScroll></Card>
-      {a.sql && <SQLParameters parameters={a.sql.parameters}/>}
+      {a.sql && <SQLParameters parameters={a.sql.parameters} filters={a.sql.filters}/>}
       <DatasetPreview key={id} statement={!!a.sql} base={base} csrf={csrf} body={{id}} fields={a.table.fields||[]} parameters={current.previewParameters} external={a.externalExcluded}
         queryInputs={isAPITable(a.table)?current.queryInputs||[]:undefined} queryInputFormats={current.queryInputFormats}
         unavailable={!current.available}
