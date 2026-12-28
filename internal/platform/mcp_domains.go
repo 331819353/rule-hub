@@ -303,7 +303,7 @@ func (h *ruleConfigMCPHandler) baseTools() []mcpToolDefinition {
 		},
 		{
 			Name:        "compute",
-			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。请把需要的数字一次列全，一次可提交 100 项，后面的项可以引用前面的结果，不要逐个调用。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
+			Description: "精确计算派生数字（占比、差额、增速、均值、单位换算等），由服务端用有理数计算，避免心算误差。只计算结论会写到的数字，集中提交，不要逐个调用；每次最多 100 项，超过时只计算前 100 项，其余请接着提交。后面的项可以引用前面的结果。表达式支持 + - * / ( )、round(x,n)、abs(x)、pct(a,b)=a/b*100、growth(a,b)=(a-b)/b*100；数字须原样取自本次加工结果集、查询结果、加工结果集或源数据的整列合计（比率、均值、编码等列除外），或之前的计算结果（以 {c1} 引用），只有 0–12 的整数与 10 的整数次幂可直接书写；有数字找不到出处时，一次报错会列出全部，整批修正后重新提交。结果编号为 c1、c2…，会登记为结论数字的合法出处。",
 			InputSchema: body{
 				"type": "object",
 				"properties": body{
@@ -1541,18 +1541,48 @@ type mcpComputeArgs struct {
 	Items []mcpComputeItem `json:"items"`
 }
 
+// computePendingLabels 是超量提示中最多列出的未计算项名称数，避免提示过长。
+const computePendingLabels = 30
+
+// computeOverflowHint 说明超出单次上限、尚未计算的项，请模型只补交这些项。rest 为空时返回空文本。
+// 整批退回时，模型常把只超出一两项的同一批内容反复重交，直到因没有进展被停止；
+// 因此照算前 computeMaxItems 项，并逐一列出剩余项的名称。
+func computeOverflowHint(rest []mcpComputeItem) string {
+	if len(rest) == 0 {
+		return ""
+	}
+	labels := make([]string, 0, computePendingLabels)
+	for _, item := range rest[:min(len(rest), computePendingLabels)] {
+		labels = append(labels, "「"+clipBytes(strings.TrimSpace(item.Label), 200)+"」")
+	}
+	more := ""
+	if len(rest) > computePendingLabels {
+		more = "等"
+	}
+	return fmt.Sprintf("本次收到 %d 项，每次最多 %d 项：前 %d 项已计算并保存，不要重交；其余 %d 项没有计算：%s%s。结论会写到的，请只把这些项再提交一次；用不到的直接略过。",
+		computeMaxItems+len(rest), computeMaxItems, computeMaxItems, len(rest), strings.Join(labels, "、"), more)
+}
+
 // compute evaluates derived figures (shares, differences, growth rates,
 // averages, unit conversions) exactly with big.Rat. Every literal must be a
 // number from the ledger (or a small integer / power of ten), and earlier
 // results are referenced as {c1}; results join the ledger, so the figures a
-// conclusion derives are traceable too. The call is all-or-nothing.
+// conclusion derives are traceable too. An error saves nothing; a call over
+// computeMaxItems computes the first computeMaxItems and names the rest.
 func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	var args mcpComputeArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return mcpToolError(body{"error": "invalid compute arguments: " + err.Error()})
 	}
-	if len(args.Items) == 0 || len(args.Items) > computeMaxItems {
-		return mcpToolError(body{"error": fmt.Sprintf("items must contain 1 to %d expressions", computeMaxItems)})
+	if len(args.Items) == 0 {
+		return mcpToolError(body{"error": "items 为空，没有收到任何计算项。请按 {\"items\":[{\"label\":\"…\",\"expr\":\"…\"}]} 提交至少 1 项；没有需要计算的数字时不必调用 compute"})
+	}
+	// 超过单次上限时只处理前面的项，其余在结果中列出名称，由模型补交。
+	overflow := ""
+	if n := len(args.Items); n > computeMaxItems {
+		slog.Warn("compute call truncated", "request_id", h.job.requestID, "title", h.job.title, "items", n, "limit", computeMaxItems)
+		overflow = computeOverflowHint(args.Items[computeMaxItems:])
+		args.Items = args.Items[:computeMaxItems]
 	}
 	ledger := h.numberLedger()
 	// The whole call runs under the lock: group stages compute concurrently,
@@ -1567,6 +1597,7 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 	}
 	next := len(h.computed)
 	if msg := h.computeQuota(len(args.Items)); msg != "" {
+		slog.Warn("compute quota reached", "request_id", h.job.requestID, "title", h.job.title, "items", len(args.Items), "limit", computeMaxResults)
 		return mcpToolError(body{"error": msg})
 	}
 	if problems := computeLiteralProblems(args.Items, values, next, h.job.params, ledger); len(problems) > 0 {
@@ -1619,7 +1650,7 @@ func (h *ruleConfigMCPHandler) compute(rawArgs json.RawMessage) mcpToolResult {
 		h.computedLabels[id] = r["label"].(string)
 	}
 	h.recorded = append(h.recorded, entries...)
-	return mcpToolOK(body{"results": results, "hint": "结论中可按展示精度四舍五入使用这些结果；后续计算以 {c1} 形式引用。"})
+	return mcpToolOK(body{"results": results, "hint": overflow + "结论中可按展示精度四舍五入使用这些结果；后续计算以 {c1} 形式引用。"})
 }
 
 // computeLiteralProblems checks the literals of every item before anything is

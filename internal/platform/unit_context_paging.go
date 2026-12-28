@@ -79,7 +79,11 @@ func (h *ruleConfigMCPHandler) computeQuota(n int) string {
 		if h.stage == unitStageMerge {
 			hint = "；各批的计算结果（见 get_group_findings 的 computed）已在台账中，可直接以 {c…} 引用，不必重算"
 		}
-		return fmt.Sprintf("compute supports at most %d results per execution stage (this stage has %d)%s", computeMaxResults, own, hint)
+		next := "本阶段不能再新增计算，请直接用已有结果撰写并提交，没有算出的数字不要写"
+		if left := computeMaxResults - own; left > 0 {
+			next = fmt.Sprintf("最多还能新增 %d 项，请只保留结论必须写到的数字，其余直接用已有结果", left)
+		}
+		return fmt.Sprintf("每个阶段最多保存 %d 项计算结果，本阶段已有 %d 项，这次提交的 %d 项放不下，一项都没有保存。%s。不要原样重交%s", computeMaxResults, own, n, next, hint)
 	}
 	return ""
 }

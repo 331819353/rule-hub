@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -112,6 +113,47 @@ func TestComputeRequiresLedgerOperandsAndChainsResults(t *testing.T) {
 	}
 	if res := call(`{"items":[{"label":"","expr":"150"}]}`); !res.IsError {
 		t.Fatal("label is required")
+	}
+}
+
+// TestComputeOverflowKeepsFirstItems 核对单次项数超限时照算前 100 项，并列出其余项的名称；补交后全部算出。
+func TestComputeOverflowKeepsFirstItems(t *testing.T) {
+	h := newRuleConfigMCPHandler(verificationJob(closedTicketCard()))
+	items := make([]body, 140)
+	for i := range items {
+		items[i] = body{"label": fmt.Sprintf("数字%d", i+1), "expr": "1 + 1"}
+	}
+	// 第 2 项引用同一次调用中的第 1 项，截断后编号仍须对应。
+	items[1]["expr"] = "{c1} * 3"
+
+	if res := callTool(t, h, "compute", body{"items": items[:0]}); !res.IsError || !strings.Contains(fmt.Sprint(res.StructuredContent), "没有收到任何计算项") {
+		t.Fatalf("空清单的说明：%+v", res.StructuredContent)
+	}
+	// 恰好 100 项不提示超量。
+	res := okBody(t, callTool(t, newRuleConfigMCPHandler(verificationJob(closedTicketCard())), "compute", body{"items": items[:100]}))
+	if strings.Contains(res["hint"].(string), "没有计算") {
+		t.Fatalf("未超量不应提示：%v", res["hint"])
+	}
+	// 只超出 2 项：保留前 100 项，点名剩余 2 项。
+	res = okBody(t, callTool(t, h, "compute", body{"items": items[:102]}))
+	hint := res["hint"].(string)
+	for _, want := range []string{"收到 102 项", "其余 2 项没有计算", "「数字101」、「数字102」。"} {
+		if !strings.Contains(hint, want) {
+			t.Errorf("提示应包含“%s”，实际：%s", want, hint)
+		}
+	}
+	if got := res["results"].([]body); len(got) != 100 || got[1]["value"] != "6" || len(h.computed) != 100 {
+		t.Fatalf("应保存前 100 项，实际返回 %d 项、保存 %d 项", len(got), len(h.computed))
+	}
+	// 补交剩余项，编号接续。
+	res = okBody(t, callTool(t, h, "compute", body{"items": items[100:102]}))
+	if got := res["results"].([]body); len(got) != 2 || got[0]["id"] != "c101" || strings.Contains(res["hint"].(string), "没有计算") {
+		t.Fatalf("补交结果：%+v", res)
+	}
+	// 超出很多时名称只列一部分。
+	hint = okBody(t, callTool(t, h, "compute", body{"items": items}))["hint"].(string)
+	if !strings.Contains(hint, "其余 40 项没有计算") || !strings.Contains(hint, "「数字130」等。") || strings.Contains(hint, "数字131") {
+		t.Errorf("名称应有上限：%s", hint)
 	}
 }
 

@@ -256,11 +256,19 @@ func TestConcurrentBatchComputeKeepsIDsAndValuesApart(t *testing.T) {
 	}
 	for {
 		if r := callTool(t, g1, "compute", body{"items": items}); r.IsError {
-			if !strings.Contains(fmt.Sprint(r.StructuredContent), "per execution stage") {
+			// 这一组已有 22 项，四次之后为 422 项，退回说明须给出剩余的名额。
+			if text := fmt.Sprint(r.StructuredContent); !strings.Contains(text, "本阶段已有 422 项") || !strings.Contains(text, "最多还能新增 78 项") {
 				t.Fatalf("unexpected error: %+v", r.StructuredContent)
 			}
 			break
 		}
+	}
+	// 名额用满后改为要求直接提交。
+	if r := callTool(t, g1, "compute", body{"items": items[:78]}); r.IsError {
+		t.Fatalf("剩余名额应可用完：%+v", r.StructuredContent)
+	}
+	if r := callTool(t, g1, "compute", body{"items": items[:1]}); !r.IsError || !strings.Contains(fmt.Sprint(r.StructuredContent), "不能再新增计算") {
+		t.Fatalf("名额用满后的说明：%+v", r.StructuredContent)
 	}
 	if r := callTool(t, g2, "compute", body{"items": items}); r.IsError {
 		t.Fatalf("group 2 should still have its own quota: %+v", r.StructuredContent)

@@ -709,7 +709,7 @@ class RuleHubRunMiddleware(AgentMiddleware):
         if not steer and run.repeat_error_turns == REPEAT_ERROR_WARNING:
             run.log("同样的错误连续出现，提示换一种做法。", "repairing")
             steer = ("最近几轮的调用得到的都是同样的错误，再次提交不会有不同结果，继续重复将终止运行。请先对照错误说明找出被拒绝的那一步，"
-                     "改写后再调用：过长的计算拆成多个步骤并引用中间字段，需要文字结果时用 cases + default，或换用其他算子。"
+                     "改写后再调用：一次提交的项数超过上限时，删去结论不会写到的项，其余分成几次提交；过长的计算拆成多个步骤并引用中间字段，需要文字结果时用 cases + default，或换用其他算子。"
                      f"其余已完成的内容不要重做；确实无法实现的部分先放下，完成其他部分后调用 {run.submit_tool}。")
         thinking = run.plan_thinking()
         run.log(f"第 {run.turns} 轮：已向模型发出请求，{'本轮先思考，' if thinking else ''}等待回复。")

@@ -656,6 +656,8 @@ async def repeated_errors() -> None:
         assert failure.reason == "stalled" and len(model.seen) == 5, (failure, len(model.seen))
         assert said(model.seen[3], "得到的都是同样的错误") and not said(model.seen[2], "得到的都是同样的错误")
 
+        assert said(model.seen[3], "分成几次提交") and not said(model.seen[2], "分成几次提交")
+
     # 编排预览同样适用，早于「连续 8 轮没有新结果」停止。
     model = ScriptedModel(script=[{"calls": [process("too long")]} for _ in range(24)], seen=[])
     preview = RejectingMcp(tools=("get_unit_context", "run_processing_plan", "submit_unit_conclusion"))
