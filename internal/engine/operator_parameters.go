@@ -16,6 +16,8 @@ type ChainParam struct {
 	ID           string          `json:"parameterId,omitempty"`
 	Default      json.RawMessage `json:"default,omitempty"`
 	AssetDefault json.RawMessage `json:"assetDefault,omitempty"`
+	// Optional 只用于 SQL 数据集：参数位于可选条件中，没有取值时去掉该条件，不视为必填。
+	Optional bool `json:"optional,omitempty"`
 }
 
 // ChainInput 将来源的业务查询位置与一个固定值或参数引用绑定。格式和码表均在编译时封存。

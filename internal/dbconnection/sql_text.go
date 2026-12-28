@@ -50,14 +50,19 @@ type SQLText struct {
 	// tableEnds 是各表名最后一个词的位置，与 tables 一一对应，用来找到其后的别名。
 	tableEnds []int
 	params    []string
+	// blocks 是用 [[AND …]] 标出的可选条件，缺少其中任一参数时整段去掉。
+	blocks []sqlBlock
 }
 
 // Parameters 按首次出现的顺序列出语句引用的参数名。
 func (q *SQLText) Parameters() []string { return slices.Clone(q.params) }
 
-// ListParameter 判断参数是否单独写在 IN (:名称) 中，供首次识别时默认按清单取值。
+// ListParameter 判断参数是否单独写在 IN (:名称) 或 HAS_ANY(字段, :名称) 中，供首次识别时默认按清单取值。
 func (q *SQLText) ListParameter(name string) bool {
 	for i, t := range q.tokens {
+		if at, _, ok := q.hasAny(i); ok && q.tokens[at].name == name {
+			return true
+		}
 		if t.kind == sqlParam && t.name == name && i >= 2 && q.punct(i-1, "(") && q.word(i-2, "IN") && q.punct(i+1, ")") {
 			return true
 		}
@@ -95,22 +100,31 @@ func ParseSQL(kind, text string) (*SQLText, error) {
 	for len(tokens) > 0 && tokens[len(tokens)-1].text == ";" && tokens[len(tokens)-1].kind == sqlPunct {
 		tokens = tokens[:len(tokens)-1]
 	}
-	q := &SQLText{kind: kind, tokens: tokens}
-	for _, t := range tokens {
+	tokens, blocks, err := optionalBlocks(tokens)
+	if err != nil {
+		return nil, err
+	}
+	q := &SQLText{kind: kind, tokens: tokens, blocks: blocks}
+	if err := q.check(); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// check 收集参数与表，并执行全部静态检查。去掉可选条件后的语句也须重新经过这里才能执行。
+func (q *SQLText) check() error {
+	for _, t := range q.tokens {
 		if t.kind == sqlPunct && t.text == ";" {
-			return nil, sqlErrorf("只能填写一条查询语句")
+			return sqlErrorf("只能填写一条查询语句")
 		}
 		if t.kind == sqlParam && !slices.Contains(q.params, t.name) {
 			q.params = append(q.params, t.name)
 		}
 	}
 	if err := q.checkCalls(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := q.collectTables(); err != nil {
-		return nil, err
-	}
-	return q, nil
+	return q.collectTables()
 }
 
 // scanSQL 按方言切分语句。字符串、引号标识符和注释的边界必须与数据库一致，
@@ -350,6 +364,12 @@ func (q *SQLText) checkCalls() error {
 			case q.word(i, "FOR") && q.word(i+1, "UPDATE", "SHARE"), q.word(i, "LOCK") && q.word(i+1, "IN"):
 				return sqlErrorf("查询不能锁定数据，请去掉 FOR UPDATE 等锁定子句")
 			}
+		}
+		if q.word(i, hasAnyCall) && !qualified && q.punct(i+1, "(") {
+			if _, _, ok := q.hasAny(i); !ok {
+				return sqlErrorf("HAS_ANY 须写作 HAS_ANY(字段名, :参数名)")
+			}
+			continue
 		}
 		if q.punct(i+1, "(") {
 			// Oracle 的外连接标记 (+) 紧跟在列名之后，不是函数调用。

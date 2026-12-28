@@ -22,7 +22,9 @@ type chainExecution struct {
 }
 
 // chainRequired 无默认值的引用为必填。调用方显式提供 null 或无效值时始终拒绝。
-func chainRequired(p *engine.ChainParam) bool { return len(p.Default) == 0 && len(p.AssetDefault) == 0 }
+func chainRequired(p *engine.ChainParam) bool {
+	return !p.Optional && len(p.Default) == 0 && len(p.AssetDefault) == 0
+}
 
 // decodeChainValue 保持固定值、默认值和十进制上游参数的原始 JSON 精度。
 func decodeChainValue(raw json.RawMessage) (any, error) {

@@ -6,7 +6,7 @@ import { makeParams } from './Preview'
 import { parameterTypes, type ParameterType } from './parameterAssetConfig'
 import { Button, Card, DateInput, Empty, ErrorNotice, numericColumn, Select, TableScroll, TextInput } from './ui'
 
-export type TrialParameter = {type: string; shape?: string; required?: boolean}
+export type TrialParameter = {type: string; shape?: string; required?: boolean; /** 不传时不筛选。 */ optional?: boolean}
 export type TrialParameters = Record<string, TrialParameter>
 /** 预览条件。多值运算符（等于任一、包含任一关键词等）的取值放在 values，其余放在 value。 */
 type TrialFilter = {id: string; value: string; operator: string; values?: string[]}
@@ -137,7 +137,7 @@ export function TrialOverrides({parameters, values, change}: {
   if (!Object.keys(parameters).length) return null
   return <div className="hub-grid">
     {Object.entries(parameters).map(([code,p])=><TrialInput key={code} parameter={p}
-      label={'试算参数 '+code+(p.required?'':'（留空用默认值）')} value={Object.hasOwn(values,code)?values[code]:''}
+      label={'试算参数 '+code+(p.required?'':p.optional?'（留空不筛选）':'（留空用默认值）')} value={Object.hasOwn(values,code)?values[code]:''}
       change={value=>change({...values,[code]:value})}/>)}
   </div>
 }

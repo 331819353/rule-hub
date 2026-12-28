@@ -125,6 +125,8 @@ type previewParameter struct {
 	Type     string `json:"type"`
 	Shape    string `json:"shape,omitempty"`
 	Required bool   `json:"required,omitempty"`
+	// Optional 表示不传时不筛选，页面据此与“使用默认值”区分。
+	Optional bool `json:"optional,omitempty"`
 }
 
 // previewParameters 为表单和入参校验共用一份声明，覆盖上游过滤与加工链中的参数。
@@ -137,7 +139,7 @@ func (t *tenantState) previewParameters(ids []string, measures ...engine.Measure
 	}
 	for _, u := range uses {
 		p := u.Param
-		allowed[p.Name] = previewParameter{Type: p.Type, Shape: p.Shape, Required: chainRequired(p) || allowed[p.Name].Required}
+		allowed[p.Name] = previewParameter{Type: p.Type, Shape: p.Shape, Required: chainRequired(p) || allowed[p.Name].Required, Optional: skipped(p, nil)}
 	}
 	var visit func(*engine.Condition, *businessAsset)
 	visit = func(c *engine.Condition, parent *businessAsset) {

@@ -48,9 +48,24 @@ func (s sqlSource) from() string { return "(" + s.text + "\n) rulehub_query" }
 func (q *SQLText) compile(values map[string]SQLValue) (sqlSource, error) {
 	var b strings.Builder
 	var out sqlSource
-	for i, t := range q.tokens {
+	for i := 0; i < len(q.tokens); i++ {
+		t := q.tokens[i]
 		if i > 0 && q.separated(i) {
 			b.WriteByte(' ')
+		}
+		if at, end, ok := q.hasAny(i); ok {
+			value, given := values[q.tokens[at].name]
+			if !given {
+				return out, sqlErrorf("参数 %s 缺少取值", q.tokens[at].name)
+			}
+			text, args, err := q.expandAny(i+2, at-1, value, len(out.args)+1)
+			if err != nil {
+				return out, err
+			}
+			b.WriteString(text)
+			out.args = append(out.args, args...)
+			i = end
+			continue
 		}
 		if t.kind != sqlParam {
 			b.WriteString(t.text)
@@ -171,6 +186,10 @@ func (q *SQLText) bind(kind string, value any, index int) (string, any, error) {
 func prepareSQL(cfg Config, query SQLQuery) (*SQLText, sqlSource, error) {
 	parsed, err := ParseSQL(cfg.ConnectorType, query.Text)
 	if err != nil {
+		return nil, sqlSource{}, err
+	}
+	// 后续的表与权限检查针对实际执行的语句，因此返回去掉可选条件后的结果。
+	if parsed, err = parsed.reduce(query.Params); err != nil {
 		return nil, sqlSource{}, err
 	}
 	source, err := parsed.compile(query.Params)

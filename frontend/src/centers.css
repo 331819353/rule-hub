@@ -310,6 +310,9 @@ tr[aria-selected=true] > td { background: var(--info-bg); }
 .sql-parameters td:nth-child(3), .sql-parameters td:nth-child(4) { min-width: 96px; }
 .sql-parameters td:nth-child(5) { min-width: 128px; }
 .sql-parameter-actions { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.sql-parameter-fields { margin: 0; padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--radius-control); min-width: 0; }
+.sql-parameter-fields > div { display: flex; flex-wrap: wrap; gap: 8px 16px; max-block-size: 160px; overflow-y: auto; }
+.sql-parameter-fields label { display: inline-flex; align-items: center; gap: 6px; }
 .sql-parameter-error { scroll-margin-block: 96px; }
 .dataset-methods { grid-template-columns: repeat(auto-fit,minmax(min(100%,216px),1fr)); }
 /* 数据集加工步骤：左侧数据集清单，右侧每种用途一张卡片；同一行的卡片等高，窄容器改为上下排列。 */

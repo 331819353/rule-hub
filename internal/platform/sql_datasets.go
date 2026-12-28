@@ -38,11 +38,35 @@ type sqlParameter struct {
 	ParameterID string          `json:"parameterId,omitempty"`
 	// AssetDefault 是保存时统一参数的默认值，由服务端写入。之后修改参数库不影响已保存的修订。
 	AssetDefault json.RawMessage `json:"assetDefault,omitempty"`
+	// Optional 由服务端按语句判定：参数只出现在 [[AND …]] 可选条件中，不传且没有默认值时不筛选。
+	Optional bool `json:"optional,omitempty"`
 }
 
 // chainParam 转为算子链使用的参数引用，校验、默认值与对外契约沿用同一套逻辑。
 func (p sqlParameter) chainParam() *engine.ChainParam {
-	return &engine.ChainParam{Name: p.Name, Type: p.Type, Shape: p.Shape, ID: p.ParameterID, Default: p.Default, AssetDefault: p.AssetDefault}
+	return &engine.ChainParam{Name: p.Name, Type: p.Type, Shape: p.Shape, ID: p.ParameterID, Default: p.Default, AssetDefault: p.AssetDefault, Optional: p.Optional}
+}
+
+// skipped 判断可选参数本次是否不参与筛选：没有取值也没有默认值，或明确传入空文本、空清单。
+func skipped(p *engine.ChainParam, values map[string]any) bool {
+	if !p.Optional {
+		return false
+	}
+	raw, given := values[p.Name]
+	if !given {
+		return len(p.Default) == 0 && len(p.AssetDefault) == 0
+	}
+	switch v := raw.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []any:
+		return len(v) == 0
+	case []string:
+		return len(v) == 0
+	}
+	return false
 }
 
 // uses 列出语句引用的参数，供血缘、必填检查和对外契约统一收集。
@@ -63,6 +87,16 @@ func (d *sqlDefinition) arguments(values map[string]any, sample bool) (map[strin
 	out := map[string]any{}
 	for _, item := range d.Parameters {
 		p := item.chainParam()
+		if skipped(p, values) {
+			if !sample {
+				continue
+			}
+			// 识别结构时补上样例，让数据库一并核对可选条件的写法。
+			values = maps.Clone(values)
+			delete(values, p.Name)
+			p.Optional = false
+			x.values = values
+		}
 		if _, given := values[p.Name]; sample && !given && chainRequired(p) {
 			var raw any = sampleParam(p)
 			if p.Shape == "list" {
@@ -129,6 +163,10 @@ func (t *tenantState) checkSQLParams(values map[string]any, ids ...string) ([]bo
 	x := &chainExecution{values: values}
 	var report []body
 	for _, u := range t.sqlUses(ids...) {
+		if skipped(u.Param, values) {
+			report = append(report, body{"name": u.Param.Name, "type": u.Param.Type, "method": u.Method, "dataset": u.Dataset, "path": "", "defaulted": false, "skipped": true, "required": false})
+			continue
+		}
 		if _, err := x.get(u.Param); err != nil {
 			return nil, err
 		}
@@ -229,7 +267,7 @@ func (rq *request) sealSQLParameters(names []string, defined []sqlParameter, tri
 		}
 		if len(p.Default) == 0 || string(p.Default) == "null" {
 			p.Default = nil
-			if _, given := trial[name]; !given {
+			if _, given := trial[name]; !given && !p.Optional {
 				return nil, invalid("参数 "+name+" 未关联统一参数，请设置默认值", "/sql/parameters")
 			}
 			out = append(out, p)
@@ -246,6 +284,15 @@ func (rq *request) sealSQLParameters(names []string, defined []sqlParameter, tri
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// markOptional 按语句重新判定各参数是否可选，不采用调用方提交的标记。
+func markOptional(parsed *dbconnection.SQLText, parameters []sqlParameter) []sqlParameter {
+	out := slices.Clone(parameters)
+	for i := range out {
+		out[i].Optional = parsed.OptionalParameter(out[i].Name)
+	}
+	return out
 }
 
 // describeSQL 执行一次不返回数据的查询，取得输出列。只在来源权限和参数定义已核对后调用。
@@ -300,6 +347,7 @@ func (s *Server) prepareSQLAsset(rq *request, spec assetSpec, previous string, p
 	if err != nil {
 		return nil, err
 	}
+	def.Parameters = markOptional(parsed, def.Parameters)
 	if def.Parameters, err = rq.sealSQLParameters(parsed.Parameters(), def.Parameters, previewParams); err != nil {
 		return nil, err
 	}
@@ -447,6 +495,7 @@ func (s *Server) sqlDraft(rq *request) (any, int, error) {
 		if i := slices.IndexFunc(def.Parameters, func(v sqlParameter) bool { return v.Name == name }); i >= 0 {
 			p.sqlParameter = def.Parameters[i]
 		}
+		p.Optional = parsed.OptionalParameter(name)
 		// 同名统一参数自动关联，类型与取值形式以参数库为准。
 		if asset, ok := rq.matchParameter(name); ok {
 			p.Matched, p.ParameterID, p.Label = true, asset.ID, asset.Name

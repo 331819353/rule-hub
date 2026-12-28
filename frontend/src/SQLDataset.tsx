@@ -8,7 +8,7 @@ import { addConditions, buildConditions, operatorsFor, parameterNames, removable
 import { Badge, Button, Card, ConfirmAction, DialogHeading, Empty, ErrorNotice, Guidance, Loading, Select, TableScroll, TextInput, useLoad } from './ui'
 
 /** 语句中的一个 :参数名。parameterId 表示已关联统一参数，由分析主题对外提供取值。 */
-export type SQLParameter = {name: string; label?: string; type: ParameterType; shape?: ''|'list'; default?: unknown; parameterId?: string; assetDefault?: unknown}
+export type SQLParameter = {name: string; label?: string; type: ParameterType; shape?: ''|'list'; default?: unknown; parameterId?: string; assetDefault?: unknown; /** 只出现在 [[AND …]] 中，不传时不筛选。由服务端判定。 */ optional?: boolean}
 export type SQLDefinition = {sourceId: string; text: string; parameters: SQLParameter[]}
 type Column = {id: string; name: string; unit?: string; description?: string}
 type Profile = {name: string; category?: string; tags?: string; description?: string}
@@ -41,6 +41,9 @@ function typeName(p: SQLParameter) {
   return parameterTypes[p.type]+(p.shape==='list' ? ' · '+parameterShapes.list : '')
 }
 
+/** 没有默认值时的说明，可选参数不传即不筛选。 */
+function emptyDefault(p: SQLParameter) { return p.optional ? '不传时不筛选' : '无，须传入' }
+
 /** 详情页只读展示语句参数，区分由外部传入和只在内部使用。 */
 export function SQLParameters({parameters}: {parameters: SQLParameter[]}) {
   const external = parameters.filter(p=>p.parameterId)
@@ -50,7 +53,7 @@ export function SQLParameters({parameters}: {parameters: SQLParameter[]}) {
       {parameters.map(p=>{
         const value = p.parameterId ? p.assetDefault : p.default
         return <tr key={p.name}><td><code>{p.name}</code></td><td>{p.label||'—'}</td><td>{typeName(p)}</td>
-          <td>{value==null ? '无，须传入' : formatParameterValue(value,p.shape)}</td>
+          <td>{value==null ? emptyDefault(p) : formatParameterValue(value,p.shape)}</td>
           <td><Badge tone={p.parameterId?'primary':'neutral'}>{p.parameterId?'可传入':'仅内部使用'}</Badge></td></tr>
       })}
     </tbody></table></TableScroll> : <p className="muted">语句没有使用参数。</p>}
@@ -62,46 +65,62 @@ export function SQLParameters({parameters}: {parameters: SQLParameter[]}) {
  */
 function AddParameter({columns,connector,used,blocked,add}: {
   columns: DraftColumn[]; connector: string; used: string[]; blocked?: string
-  add: (conditions: string[], parameters: EditingParameter[]) => Promise<void>
+  add: (conditions: string[], parameters: EditingParameter[], optional: boolean) => Promise<void>
 }) {
   const titleId = useId()
   const dialog = useRef<HTMLDialogElement>(null)
   const [open,setOpen] = useState(false)
   const [columnId,setColumnId] = useState('')
   const [operator,setOperator] = useState<SQLOperator>('eq')
+  const [others,setOthers] = useState<string[]>([])
+  const [optional,setOptional] = useState(true)
   const [name,setName] = useState('')
   const [values,setValues] = useState(['',''])
   const [pending,setPending] = useState(false)
   const [error,setError] = useState<unknown>()
   const column = columns.find(c=>c.id===columnId)
   const type = (column && Object.hasOwn(parameterTypes,column.type) ? column.type : 'string') as ParameterType
+  const list = operator==='in' || operator==='any'
   const names = parameterNames(operator,name.trim())
   const repeated = names.find(n=>used.some(v=>v.toLowerCase()===n.toLowerCase()))
   const nameProblem = !name.trim() ? '' : !validName(name.trim()) ? '参数名须以英文字母开头，只能包含字母、数字和下划线。'
     : repeated ? '参数名 '+repeated+' 已在语句中使用，请换一个名称。' : ''
 
+  const texts = columns.filter(c=>c.type==='string' && c.id!==columnId)
+  /** 参与匹配的全部字段，只有文字包含可以同时选择多个。 */
+  const targets = column ? [column,...(operator==='contains' ? texts.filter(c=>others.includes(c.id)) : [])] : []
+  const conditions = column ? buildConditions(connector,targets.map(c=>c.columnName),operator,name.trim()) : []
+
+  /** 增减同时匹配的字段。参数名仍是自动给出的名称时，多字段改用 keyword。 */
+  function match(id: string, checked: boolean) {
+    const next = checked ? [...others,id] : others.filter(v=>v!==id)
+    const single = suggestName(column!.columnName,used), keyword = suggestName('keyword',used)
+    if (name===single && next.length) setName(keyword)
+    else if (name===keyword && !next.length) setName(single)
+    setOthers(next); setError(undefined)
+  }
   /** 换字段后条件、参数名与默认值重新开始，避免类型不符。 */
   function pick(id: string) {
     const next = columns.find(c=>c.id===id)
-    setColumnId(id); setOperator('eq'); setValues(['','']); setError(undefined)
+    setColumnId(id); setOperator('eq'); setOthers([]); setValues(['','']); setError(undefined)
     setName(next ? suggestName(next.columnName,used) : '')
   }
   async function submit() {
     if (!column || pending) return
     setPending(true); setError(undefined)
     try {
-      const parameters = names.map((n,i): EditingParameter=>({name:n,type,shape:operator==='in'?'list':'',text:values[i],
-        label:column.name+(operator==='between' ? ['起始值','结束值'][i] : '')}))
+      const parameters = names.map((n,i): EditingParameter=>({name:n,type,shape:list?'list':'',text:optional?'':values[i],
+        label:targets.map(c=>c.name).join('、').slice(0,190)+(operator==='between' ? ['起始值','结束值'][i] : '')}))
       // 先核对默认值，填写有误时不请求数据库。
       parameters.forEach(definition)
-      await add(buildConditions(connector,column.columnName,operator,name.trim()),parameters)
+      await add(conditions,parameters,optional)
       dialog.current?.close()
     } catch (e) { setError(e) }
     finally { setPending(false) }
   }
 
   return <>
-    <Button disabled={!!blocked} tooltip={blocked} aria-haspopup="dialog" onClick={()=>{pick('');setOpen(true);dialog.current?.showModal()}}>
+    <Button disabled={!!blocked} tooltip={blocked} aria-haspopup="dialog" onClick={()=>{pick('');setOptional(true);setOpen(true);dialog.current?.showModal()}}>
       <Plus size={16} aria-hidden/>添加参数</Button>
     <dialog className="dialog management-form-dialog" ref={dialog} aria-labelledby={titleId} onCancel={e=>{if (pending) e.preventDefault()}} onClose={()=>setOpen(false)}>
       <DialogHeading id={titleId} icon={Braces} pending={pending}>添加参数</DialogHeading>
@@ -111,16 +130,21 @@ function AddParameter({columns,connector,used,blocked,add}: {
             hint="只能按输出字段筛选。要按未输出的字段筛选，例如汇总前的月份，请在语句中写 :参数名。">
             <option value="">选择输出字段</option>
             {columns.map(c=><option key={c.id} value={c.id}>{c.name===c.columnName ? c.name : c.name+' · '+c.columnName}</option>)}</Select>
-          <Select label="条件" required value={operator} disabled={!column||pending} onChange={e=>{setOperator(e.target.value as SQLOperator);setValues(['','']);setError(undefined)}}>
+          <Select label="条件" required value={operator} disabled={!column||pending} hint="“属于任一”用于一格只有一个值的字段；“多值字段命中任一”用于一格写了多个值的字段，例如“冰箱,洗衣机”，按完整的值比对。“包含文字”可同时匹配多个字段。"
+            onChange={e=>{setOperator(e.target.value as SQLOperator);setOthers([]);setValues(['','']);setError(undefined)}}>
             {operatorsFor(type).map(k=><option key={k} value={k}>{sqlOperators[k]}</option>)}</Select>
           <TextInput label="参数名" required maxLength={60} value={name} disabled={!column||pending} aria-invalid={!!nameProblem||undefined}
             hint="分析主题按此名称传入取值。已有同名统一参数时自动关联，并采用它的类型和默认值。" onChange={e=>{setName(e.target.value);setError(undefined)}}/>
-          {names.map((_,i)=><TrialInput key={operator+i} parameter={{type,shape:operator==='in'?'list':undefined}} disabled={!column||pending}
+          <Select label="没有传入时" value={optional?'skip':'default'} disabled={!column||pending} hint="不筛选：没有传入或传入空值时，不加这个条件。关联的统一参数设有默认值时，没有传入会采用该默认值。"
+            onChange={e=>{setOptional(e.target.value==='skip');setError(undefined)}}><option value="skip">不筛选</option><option value="default">使用默认值</option></Select>
+          {!optional && names.map((_,i)=><TrialInput key={operator+i} parameter={{type,shape:list?'list':undefined}} disabled={!column||pending}
             label={operator==='between' ? ['默认起始值','默认结束值'][i] : '默认值'} value={values[i]}
             change={value=>{setValues(list=>list.map((v,k)=>k===i?value:v));setError(undefined)}}/>)}
         </div>
+        {operator==='contains' && !!texts.length && <fieldset className="sql-parameter-fields" disabled={pending}><legend>同时匹配这些字段（任一包含即命中）</legend>
+          <div>{texts.map(c=><label key={c.id}><input type="checkbox" checked={others.includes(c.id)} onChange={e=>match(c.id,e.target.checked)}/>{c.name}</label>)}</div></fieldset>}
         {nameProblem && <Guidance tone="warning">{nameProblem}</Guidance>}
-        {column && !nameProblem && !!name.trim() && <Guidance>语句会加上条件：<code>{buildConditions(connector,column.columnName,operator,name.trim()).join(' AND ')}</code></Guidance>}
+        {column && !nameProblem && !!name.trim() && <Guidance>语句会加上条件：<code>{conditions.join(' AND ')}</code></Guidance>}
         {/* 出错时滚动到提示处，矮窗口中也不会被底部按钮遮住。 */}
         {!!error && <div className="sql-parameter-error" ref={node=>node?.scrollIntoView({block:'nearest'})}><ErrorNotice error={error}/></div>}
       </div>}
@@ -173,7 +197,7 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
   let sealed: SQLParameter[] = []
   let parameterError = ''
   try { sealed = parameters.map(definition) } catch (e) { parameterError = (e as Error).message }
-  const noDefault = parameters.filter(p=>!p.parameterId && !p.text.trim())
+  const noDefault = parameters.filter(p=>!p.parameterId && !p.optional && !p.text.trim())
 
   /** 请求解析。填写有误的默认值不随请求提交，由表单另行提示。 */
   function describe(nextText: string, list: EditingParameter[]) {
@@ -217,8 +241,8 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
   }
 
   /** 加入页面生成的条件。新语句解析成功后才替换编辑框内容。 */
-  async function addParameter(conditions: string[], added: EditingParameter[]) {
-    const next = addConditions(text,conditions)
+  async function addParameter(conditions: string[], added: EditingParameter[], optional: boolean) {
+    const next = addConditions(text,conditions,optional)
     const list = [...parameters,...added]
     const draft = await describe(next,list)
     if (draft.error) throw new Error(draft.error)
@@ -258,7 +282,8 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
     fields:kept.map(({id,name,unit,description})=>({id,name,unit,description})),sql:{sourceId:source,text,parameters:sealed}}
   const output: Field[] = kept.map(c=>({fieldId:c.id,alias:c.name,columnName:c.columnName,type:c.type}))
   const trial: TrialParameters = Object.fromEntries(parameters.map(p=>[p.name,{type:p.type,shape:p.shape||undefined,
-    required:p.parameterId ? p.assetDefault==null : !p.text.trim()}]))
+    required:!p.optional && (p.parameterId ? p.assetDefault==null : !p.text.trim()),
+    optional:p.optional && (p.parameterId ? p.assetDefault==null : !p.text.trim())}]))
   const incomplete = stale || !kept.length || invalidNames || !!parameterError
   const blocked = incomplete ? (stale ? '语句已修改，请重新解析字段' : '请先完成字段与参数设置')
     : noDefault.length ? '请为参数 '+noDefault.map(p=>p.name).join('、')+' 设置默认值，或设为对外参数' : !profile.name.trim() ? '请填写数据集名称' : undefined
@@ -275,7 +300,7 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
 
   const relations = tables.data||[]
   return <>
-    <Card icon={SquareTerminal} title="SQL 语句" help="只能填写一条 SELECT 查询。读取其他库或 Schema 的表时写作 库名.表名，数据源账号须有读取权限。用 :参数名 声明参数，例如 where region in (:region)。取数时会按字段重新排序，语句末尾的 ORDER BY 只在配合 LIMIT 时起作用。"
+    <Card icon={SquareTerminal} title="SQL 语句" help="只能填写一条 SELECT 查询。读取其他库或 Schema 的表时写作 库名.表名，数据源账号须有读取权限。用 :参数名 声明参数，例如 where region in (:region)。不传时要跳过的条件写作 [[AND region = :region]]，前面须已有 WHERE 条件，例如 WHERE 1 = 1。一格写了多个值的字段可用 HAS_ANY(category, :category) 匹配任一值。取数时会按字段重新排序，语句末尾的 ORDER BY 只在配合 LIMIT 时起作用。"
       actions={<><Select label="插入表名" value="" disabled={!relations.length} onChange={e=>insert(e.target.value)}>
           <option value="">{tables.loading?'正在读取':relations.length?'选择表或视图':'没有可选的表'}</option>
           {relations.filter(t=>t.table).map(t=><option key={(t.schema||'')+'.'+t.table} value={t.table}>{t.table}</option>)}</Select>
@@ -295,7 +320,7 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
     <Card className="sql-parameters" icon={Braces} title="对外参数" subtitle={'语句参数 '+parameters.length}
       actions={<AddParameter columns={columns} connector={connector} used={parameters.map(p=>p.name)} add={addParameter}
         blocked={parsing ? '正在解析字段' : stale||!columns.length ? '请先解析字段，再选择要筛选的字段' : undefined}/>}
-      help="参数由语句中的 :参数名 自动识别，也可以点击「添加参数」按输出字段生成。设为对外参数后，调用分析主题时可以传入取值；仅内部使用的参数始终采用默认值，因此必须填写默认值。">
+      help="参数由语句中的 :参数名 自动识别，也可以点击「添加参数」按输出字段生成。设为对外参数后，调用分析主题时可以传入取值；仅内部使用的参数始终采用默认值，因此必须填写默认值；不传时不筛选的参数可以留空。">
       {parameters.length ? <TableScroll label="对外参数"><table className="centered-table"><thead><tr><th>参数</th><th>说明</th><th>类型</th><th>取值</th><th>默认值</th><th>对外提供</th></tr></thead><tbody>
         {parameters.map(p=>{
           const linked = !!p.parameterId
@@ -305,11 +330,11 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,con
               {Object.entries(parameterTypes).map(([k,n])=><option key={k} value={k}>{n}</option>)}</select></td>
             <td><select className="hub-cell" aria-label={p.name+' 取值'} disabled={linked} value={p.shape||''} onChange={e=>patchParameter(p.name,{shape:e.target.value as ''|'list',text:''})}>
               <option value="">{parameterShapes.scalar}</option><option value="list">{parameterShapes.list}</option></select></td>
-            <td>{linked ? <span className="muted">{p.assetDefault==null ? '无，须传入' : formatParameterValue(p.assetDefault,p.shape)}</span>
+            <td>{linked ? <span className="muted">{p.assetDefault==null ? emptyDefault(p) : formatParameterValue(p.assetDefault,p.shape)}</span>
               : p.type==='boolean' && !p.shape ? <select className="hub-cell" aria-label={p.name+' 默认值'} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}>
                 <option value="">请选择</option><option value="true">是</option><option value="false">否</option></select>
               : <input className="hub-cell" aria-label={p.name+' 默认值'} type={p.shape ? 'text' : p.type==='date' ? 'date' : p.type==='timestamp' ? 'datetime-local' : 'text'} step={p.type==='timestamp'?1:undefined}
-                placeholder={p.shape ? '多个值用逗号分隔' : undefined} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}/>}</td>
+                placeholder={p.optional ? '不传时不筛选' : p.shape ? '多个值用逗号分隔' : undefined} value={p.text} onChange={e=>patchParameter(p.name,{text:e.target.value})}/>}</td>
             <td><div className="sql-parameter-actions">{linked ? <Badge tone="primary">可传入</Badge>
               : <ConfirmAction title={'将 '+p.name+' 设为对外参数？'} description={'会在「统一参数」中新建参数 '+p.name+'，类型为'+typeName(p)+'，之后可在分析主题中传入取值。'}
                 confirmLabel="设为对外参数" pendingLabel="正在创建" action={()=>publish(p)}>设为对外</ConfirmAction>}

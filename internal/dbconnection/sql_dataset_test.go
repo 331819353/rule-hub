@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +109,30 @@ func TestSharedSQLDatasets(t *testing.T) {
 					"amt_start": {Type: "decimal", Values: []any{"10"}}, "amt_end": {Type: "integer", Values: []any{int64(20)}}})
 				if err != nil || len(rows) != 1 || rows[0]["region"] != "east shop" {
 					t.Fatal("generated filter", name, rows, err)
+				}
+			}
+
+			// 可选条件、多字段关键字与多值命中。标识列依次为逗号、顿号、JSON 数组写法，第四行只含名称相近的值。
+			factories := "select 'F1' as code, '冰箱,空调' as category, '青岛园区' as park, 'one' as nick" + from + " union all select 'F2', '洗衣机、 冰箱', '合肥', '青岛二厂'" + from +
+				" union all select 'F3', '[\"空调\", \"厨电\"]', '重庆', null" + from + " union all select 'F4', '冰箱冷柜', null, 'four'" + from
+			wrapped := "SELECT * FROM (\n" + factories + "\n) rulehub_filter\nWHERE 1 = 1\n  [[AND " + column("code") + " = :code]]\n  [[AND (INSTR(" + column("park") + ", :keyword) > 0 OR INSTR(" +
+				column("nick") + ", :keyword) > 0)]]\n  [[AND HAS_ANY(" + column("category") + ", :category)]]"
+			text := func(values ...any) SQLValue { return SQLValue{Type: "string", List: true, Values: values} }
+			for _, c := range []struct {
+				want   string
+				params map[string]SQLValue
+			}{
+				{"F1 F2 F3 F4", nil}, {"F1 F2", map[string]SQLValue{"keyword": text("青岛")}}, {"F1 F2", map[string]SQLValue{"category": text("冰箱")}},
+				{"F1 F2 F3", map[string]SQLValue{"category": text("洗衣机", "空调")}}, {"F2", map[string]SQLValue{"code": text("F2"), "keyword": text("青岛"), "category": text("冰箱", "厨电")}}, {"", map[string]SQLValue{"category": text("箱")}},
+			} {
+				_, _, rows, err := run(wrapped, c.params)
+				codes := []string{}
+				for _, row := range rows {
+					codes = append(codes, rowText(row["code"]))
+				}
+				slices.Sort(codes)
+				if err != nil || strings.Join(codes, " ") != c.want {
+					t.Fatal("optional filter", c, codes, err)
 				}
 			}
 

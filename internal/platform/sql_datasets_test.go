@@ -181,3 +181,35 @@ func TestSQLDraftFields(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLOptionalParameters 可选参数没有默认值也能保存；不传、传空文本或空清单时不参与绑定，识别结构时用样例补齐。
+func TestSQLOptionalParameters(t *testing.T) {
+	_, rq := sqlTestRequest()
+	parsed, err := dbconnection.ParseSQL("mysql", "select a from t where b = :top [[and has_any(c, :brand)]] [[and instr(d, :keyword) > 0]]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defined := markOptional(parsed, []sqlParameter{{Name: "top", Type: "integer", Default: json.RawMessage(`1`), Optional: true}, {Name: "brand", Type: "string", Shape: "list"}, {Name: "keyword", Type: "string", Default: json.RawMessage(`"x"`)}})
+	sealed, err := rq.sealSQLParameters(parsed.Parameters(), defined, nil)
+	if err != nil || sealed[0].Optional || !sealed[1].Optional {
+		t.Fatal(sealed, err)
+	}
+	def := &sqlDefinition{Parameters: sealed}
+	for _, c := range []struct {
+		values map[string]any
+		sample bool
+		want   int
+	}{{nil, false, 2}, {map[string]any{"brand": "海尔,卡萨帝"}, false, 3}, {map[string]any{"brand": []any{}, "keyword": ""}, false, 1}, {map[string]any{"brand": "", "keyword": " "}, true, 3}} {
+		got, err := def.arguments(c.values, c.sample)
+		if err != nil || len(got) != c.want {
+			t.Error(c, got, err)
+		}
+	}
+	rq.tenant.Datasets = map[string]*businessAsset{"d": {assetSpec: assetSpec{SQL: def}}}
+	if p := rq.tenant.previewParameters([]string{"d"}); p["brand"].Required || !p["brand"].Optional || p["keyword"].Optional {
+		t.Fatal(p)
+	}
+	if report, err := rq.tenant.checkSQLParams(nil, "d"); err != nil || len(report) != 3 {
+		t.Fatal(report, err)
+	}
+}
