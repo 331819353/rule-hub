@@ -49,4 +49,5 @@ go test -count=1 ./internal/apiconnection -run '^Test(RestrictedAPI|SourceAPI|No
 go test -count=1 ./internal/datafusion
 go test -count=1 ./cmd/rulehub ./internal/sharedservices ./internal/engine ./internal/dbconnection ./internal/platform -skip '^Test(ConnectionErrorsDoNotExposeCredentials|OracleProbeRespectsCancellation|ConfiguredRemoteDatabase|UpstreamStatusesMap|FetchAPIResult|PartialScan|CompleteReadStillFailsOnALaterPage|FieldTypeValidationNamesTheFailingField)'
 # 只构建受版本管理的包，output/ 等本机留存目录里的历史 Go 文件不参与。
-go build ./cmd/... ./internal/...
+# 容器内仓库目录的所有者与当前用户不同，Git 拒绝读取版本信息；这里只检查能否编译，不需要写入版本。
+go build -buildvcs=false ./cmd/... ./internal/...
