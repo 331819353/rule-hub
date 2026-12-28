@@ -9,7 +9,7 @@ import (
 // sharedPorts 列出三种业务来源，以及共用实例使用的端口。端口只用于识别共用实例，不限制其他连接。
 var sharedPorts = map[string]int{"oracle": 1521, "mysql": 3306, "starrocks": 9030}
 
-// systemSpaces 列出不得在部署配置中指定的系统库与系统 Schema，误填时该项配置不生效。
+// systemSpaces 列出系统库与系统 Schema。部署配置误填时该项不生效，SQL 数据集也不能读取其中的表。
 var systemSpaces = []string{"SYS", "SYSTEM", "INFORMATION_SCHEMA", "MYSQL", "PERFORMANCE_SCHEMA", "_STATISTICS_"}
 
 // sharedTarget 描述部署配置指定的业务实例。space 是 MySQL、StarRocks 的库名或 Oracle 的 Schema。

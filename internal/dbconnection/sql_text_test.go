@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestParseSQLTables 核对语句读取的表与参数。漏掉任何一张表都会让跨库检查失效。
+// TestParseSQLTables 核对语句读取的表与参数。漏掉任何一张表都会让系统表检查失效。
 func TestParseSQLTables(t *testing.T) {
 	cases := []struct {
 		kind, text string
@@ -72,9 +72,13 @@ func TestParseSQLRejects(t *testing.T) {
 	if _, err := ParseSQL("postgresql", "select 1"); err == nil {
 		t.Error("unsupported connector")
 	}
-	q, err := ParseSQL("mysql", "select * from other.t")
-	if err != nil || q.checkSpace("mine") == nil || q.checkSpace("other") != nil {
-		t.Error("space", err)
+	// 其他业务库可以读取，系统库在任何方言、任何大小写与引号写法下都拒绝。
+	for text, allowed := range map[string]bool{"select * from other.t": true, "select * from mine.t": true,
+		"select * from mysql.user": false, "select * from `MySQL`.user": false, "select 1 from t join mysql.user u on 1=1": false} {
+		q, err := ParseSQL("mysql", text)
+		if err != nil || (q.checkSpaces("mine") == nil) != allowed {
+			t.Error("space", text, err)
+		}
 	}
 }
 

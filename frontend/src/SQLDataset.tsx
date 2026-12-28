@@ -170,7 +170,7 @@ export function SQLDatasetForm({base,root,csrf,navigate,setDirty,link,source,old
 
   const relations = tables.data||[]
   return <>
-    <Card icon={SquareTerminal} title="SQL 语句" help="只能填写一条 SELECT 查询，只能读取当前连接的库。用 :参数名 声明参数，例如 where region in (:region)。取数时会按字段重新排序，语句末尾的 ORDER BY 只在配合 LIMIT 时起作用。"
+    <Card icon={SquareTerminal} title="SQL 语句" help="只能填写一条 SELECT 查询。读取其他库或 Schema 的表时写作 库名.表名，数据源账号须有读取权限。用 :参数名 声明参数，例如 where region in (:region)。取数时会按字段重新排序，语句末尾的 ORDER BY 只在配合 LIMIT 时起作用。"
       actions={<><Select label="插入表名" value="" disabled={!relations.length} onChange={e=>insert(e.target.value)}>
           <option value="">{tables.loading?'正在读取':relations.length?'选择表或视图':'没有可选的表'}</option>
           {relations.filter(t=>t.table).map(t=><option key={(t.schema||'')+'.'+t.table} value={t.table}>{t.table}</option>)}</Select>

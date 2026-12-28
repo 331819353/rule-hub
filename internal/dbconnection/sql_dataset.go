@@ -254,7 +254,7 @@ func sqlResult(registered ResultTable, names []string, column func(i int) (kind,
 func describeMySQLQuery(ctx context.Context, q mysqlQueryer, cfg Config, registered ResultTable) (ResultTable, sqlSource, error) {
 	parsed, source, err := prepareSQL(cfg, *registered.Query)
 	if err == nil {
-		err = parsed.checkSpace(cfg.Database)
+		err = parsed.checkSpaces(cfg.Database)
 	}
 	if err != nil {
 		return ResultTable{}, source, err
@@ -292,8 +292,9 @@ func mysqlQueryType(t *sql.ColumnType) (string, string) {
 	return mysqlResultType(native, ""), native
 }
 
-// describeOracleQuery 先确认语句读取的表都在当前 Schema，再读取输出结构。
-// 未限定的名称可能经公共同义词指向系统视图，因此必须逐一核对而不能只看是否加了限定。
+// describeOracleQuery 先逐一确认语句读取的表，再读取输出结构。未限定的名称必须在当前 Schema 中，
+// 否则可能经公共同义词指向系统视图；写明 Schema 的名称可指向账号有权读取的其他业务 Schema，
+// Oracle 自带的 Schema 以数据字典的 oracle_maintained 标记识别并拒绝。
 func describeOracleQuery(query oracleQuery, describe oracleDescribe, cfg Config, registered ResultTable) (ResultTable, sqlSource, error) {
 	parsed, source, err := prepareSQL(cfg, *registered.Query)
 	if err != nil {
@@ -306,20 +307,28 @@ func describeOracleQuery(query oracleQuery, describe oracleDescribe, cfg Config,
 	}); err != nil {
 		return ResultTable{}, source, err
 	}
-	if err = parsed.checkSpace(schema); err != nil {
+	if err = parsed.checkSpaces(schema); err != nil {
 		return ResultTable{}, source, err
 	}
 	for _, table := range parsed.tables {
-		found := false
+		owner, found := table.schema, false
+		if owner == "" {
+			owner = schema
+		}
 		if err = query(`SELECT object_id FROM all_objects WHERE owner = :1 AND object_name = :2
-			AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') FETCH FIRST 1 ROWS ONLY`, []any{schema, table.name}, func([]driver.Value) error {
+			AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
+			AND (owner = `+oracleCurrentSchema+` OR owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N'))
+			FETCH FIRST 1 ROWS ONLY`, []any{owner, table.name}, func([]driver.Value) error {
 			found = true
 			return nil
 		}); err != nil {
 			return ResultTable{}, source, err
 		}
 		if !found {
-			return ResultTable{}, source, sqlErrorf("当前连接的 Schema 中没有表或视图“%s”", table.name)
+			if owner != schema {
+				return ResultTable{}, source, sqlErrorf("没有找到表或视图“%s.%s”，请核对名称，并确认数据源账号有读取权限", owner, table.name)
+			}
+			return ResultTable{}, source, sqlErrorf("当前连接的 Schema 中没有表或视图“%s”，其他 Schema 的表请写作 SCHEMA.表名", table.name)
 		}
 	}
 	types, err := describe("SELECT * FROM "+source.from()+" WHERE 1=0", source.args)

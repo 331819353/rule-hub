@@ -73,7 +73,7 @@ func (q *SQLText) Tables() []string {
 }
 
 // ParseSQL 解析一条只读查询并收集它读取的表。数据源可能使用权限较大的账号，因此在只读事务之外，
-// 还要在送往数据库前拒绝多语句、写入、锁、外部文件访问，以及跨库和系统对象的引用。
+// 还要在送往数据库前拒绝多语句、写入、锁、外部文件访问，以及系统对象的引用。
 // 无法确认含义的写法一律拒绝，不做猜测。
 func ParseSQL(kind, text string) (*SQLText, error) {
 	if sharedPorts[kind] == 0 {
@@ -567,11 +567,12 @@ func (q *SQLText) readTable(i int, stack []*sqlFrame) (int, error) {
 	return last, nil
 }
 
-// checkSpace 拒绝读取当前连接空间以外的表。space 是当前库名或 Schema。
-func (q *SQLText) checkSpace(space string) error {
+// checkSpaces 拒绝用库名或 Schema 限定的系统表。其他业务库与 Schema 不作限制，能否读取由数据库对连接账号的授权决定。
+// space 是当前库名或 Schema，限定名与它相同时等同于未限定。
+func (q *SQLText) checkSpaces(space string) error {
 	for _, t := range q.tables {
-		if t.schema != "" && t.schema != space {
-			return sqlErrorf("只能查询当前连接的库，不能读取“%s.%s”", t.schema, t.name)
+		if t.schema != "" && t.schema != space && slices.Contains(systemSpaces, strings.ToUpper(t.schema)) {
+			return sqlErrorf("不能读取系统库或系统 Schema 中的“%s.%s”", t.schema, t.name)
 		}
 	}
 	return nil

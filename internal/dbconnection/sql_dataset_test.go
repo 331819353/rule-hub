@@ -85,6 +85,29 @@ func TestSharedSQLDatasets(t *testing.T) {
 			}
 			t.Logf("aggregate %+v %v", described.Columns, rows)
 
+			// 连接停在另一个业务空间时，写明库名或 Schema 仍可读取，未限定的名称则找不到。
+			if other := os.Getenv("RULEHUB_VERIFY_OTHER_SPACE"); other != "" {
+				home := target.config.Database
+				moved := target
+				if kind == "oracle" {
+					home, moved.config.Schema = strings.Trim(target.config.Schema, `"`), other
+				} else {
+					moved.config.Database = other
+					// 共用实例的传输设置按库名识别，部署配置须与连接的库一致。
+					t.Setenv("RULEHUB_"+strings.ToUpper(kind)+"_DATABASE", other)
+				}
+				got, err := moved.DescribeSQL(ctx, password, SQLQuery{Text: "select count(*) as total from " + home + "." + table})
+				if err != nil || len(got.Columns) != 1 {
+					t.Error("other space", got.Columns, err)
+				}
+				if _, err := moved.DescribeSQL(ctx, password, SQLQuery{Text: "select count(*) as total from " + table}); err == nil {
+					t.Error("unqualified name resolved outside the current space")
+				}
+				if kind != "oracle" {
+					t.Setenv("RULEHUB_"+strings.ToUpper(kind)+"_DATABASE", home)
+				}
+			}
+
 			// 作者能看到的问题必须是可读说明，不能带出账号或地址。
 			bad := map[string]string{
 				"unknown column": "select missing_column from " + table,
@@ -92,10 +115,12 @@ func TestSharedSQLDatasets(t *testing.T) {
 				"duplicate":      "select 1 as a, 2 as a" + from,
 				"no alias":       "select count(*) from " + table,
 				"foreign space":  "select * from other_space." + table,
+				"system space":   "select 1 as a from mysql.user",
 				"missing value":  "select :absent as a" + from,
 			}
 			if kind == "oracle" {
 				bad["public synonym"] = "select username from all_users"
+				bad["system space"] = "select 1 as a from audsys.aud$unified"
 			}
 			for name, text := range bad {
 				_, _, _, err := run(text, nil)
