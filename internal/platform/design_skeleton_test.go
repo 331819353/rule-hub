@@ -2,6 +2,7 @@ package platform
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -124,10 +125,18 @@ func TestSkeletonGateOnSubmission(t *testing.T) {
 	if raw, _ := json.Marshal(conclusionPayloadFromReport(report)); strings.Contains(string(raw), "missingLines") || strings.Contains(string(raw), "没有海外区域数据") {
 		t.Fatal("the reasons must stay internal:", string(raw))
 	}
-	// 把原因写进正文同样退回；作者自己要求注明时保留。
-	h = handler()
+	// 以数据不足为由写进正文的说明由平台删去，该行仍须另行说明原因；其他写法照旧退回；作者自己要求注明时保留。
 	excuse := []string{two[0], "—海外：缺少区域字段，无法计算增量（O3）", two[1]}
 	rest := []body{noData(2), noData(3), noData(5), noData(6)}
+	h = handler()
+	if out, ok := submit(h, excuse, false, noData(2), noData(5), noData(6)); ok || !strings.Contains(out, "第 3 行") {
+		t.Fatal("a removed excuse does not explain its line:", out)
+	}
+	if out, ok := submit(h, excuse, false, rest...); !ok || strings.Contains(fmt.Sprint(h.acceptedReport().Sections), "缺少区域字段") || len(h.acceptedReport().MissingLines) != 4 {
+		t.Fatal(out)
+	}
+	h = handler()
+	excuse[1] = "—海外：增量暂无（O3）"
 	if out, ok := submit(h, excuse, false, rest...); ok || !strings.Contains(out, "请从正文删去") || !strings.Contains(out, "「（O3）」是设计思路的括注") {
 		t.Fatal(out)
 	}
