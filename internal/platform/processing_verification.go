@@ -512,17 +512,18 @@ func splitCoverage(a engine.RuleAssertion, src conclusionDatasetInput, p *proces
 		}
 		reached, together := rowsOf(merged), maps.Clone(own)
 		var names []string
+		// 合并的结果自己也可能直接读取其中一份（先汇总五个区域，再关联其余构成）。
+		if rows, ok := ownRows(merged, src); ok && merged.Source == p.Source && !overlap(rows, own) && len(rows) > 0 {
+			maps.Copy(together, rows)
+			names = append(names, merged.ID)
+		}
 		for id := range parts {
 			part := byID[id]
 			if id == p.ID || part == nil || part.Source != p.Source {
 				continue
 			}
 			rows := rowsOf(part)
-			overlaps := false
-			for r := range rows {
-				overlaps = overlaps || own[r]
-			}
-			if overlaps || len(rows) == 0 {
+			if overlap(rows, own) || len(rows) == 0 {
 				continue
 			}
 			maps.Copy(together, rows)
@@ -543,6 +544,16 @@ func splitCoverage(a engine.RuleAssertion, src conclusionDatasetInput, p *proces
 		}
 	}
 	return ""
+}
+
+// overlap 判断两组源行是否有共同的行。
+func overlap(a, b map[int]bool) bool {
+	for r := range a {
+		if b[r] {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamOf 返回结果直接或间接用到的加工结果编号：步骤的输入，以及关联进来的结果。

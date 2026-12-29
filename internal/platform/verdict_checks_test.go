@@ -497,3 +497,31 @@ func TestGrowthAmountIsNotRate(t *testing.T) {
 		}
 	}
 }
+
+// TestRowsJoinedAfterSum 先汇总下级、再关联上级行的结果没有重复计数，分开的各份也没有漏行；真正把上级与下级相加、
+// 或下级漏取时仍须报出。
+func TestRowsJoinedAfterSum(t *testing.T) {
+	processSocket(t)
+	src := conclusionDatasetInput{ID: "d1", Dataset: "d1", Name: "海外利润", Columns: []engine.Column{{Field: "编码", Type: "string"}, {Field: "上级编码", Label: "parentId", Type: "string"}, {Field: "名称", Type: "string"}, {Field: "增量", Type: "decimal"}},
+		Rows: []body{{"编码": "C01", "上级编码": nil, "名称": "海外", "增量": json.Number("11000")}, {"编码": "C0101", "上级编码": "C01", "名称": "欧白", "增量": json.Number("2000")}, {"编码": "C0102", "上级编码": "C01", "名称": "GEA", "增量": json.Number("2500")}}}
+	card := engine.RuleCard{Title: "利润拆分", Instruction: "海外利润增量拆分", RuleDatasetScope: engine.RuleDatasetScope{DatasetIDs: []string{"d1"}},
+		Assertions: []engine.RuleAssertion{{ID: "a1", Kind: engine.AssertionCovers, DatasetID: "d1", Description: "全部行纳入"}}}
+	sum := func(filter string) string {
+		return filter + `{"op":"aggregate","ruleRef":"L1","groupBy":[],"metrics":[{"op":"sum","field":"增量","alias":"区域增量"}]},{"op":"derive","ruleRef":"L1","field":"键","expr":"1"},{"op":"join","ruleRef":"L1","with":"p1","on":[{"left":"键"}],"fields":["根行增量"]}`
+	}
+	root := `{"op":"filter","ruleRef":"L1","conditions":[{"field":"编码","op":"eq","value":"C01"}]},{"op":"aggregate","ruleRef":"L1","groupBy":[],"metrics":[{"op":"max","field":"增量","alias":"根行增量"}]},{"op":"derive","ruleRef":"L1","field":"键","expr":"1"}`
+	for name, tc := range map[string]struct{ second, code string }{
+		"分开汇总后关联": {sum(`{"op":"filter","ruleRef":"L1","conditions":[{"field":"名称","op":"in","value":["欧白","GEA"]}]},`), ""},
+		"上级与下级相加": {sum(""), invariantHierarchy},
+		"下级漏了一个":  {sum(`{"op":"filter","ruleRef":"L1","conditions":[{"field":"名称","op":"eq","value":"欧白"}]},`), "ASSERTION_FAILED"},
+	} {
+		opt := engine.RuleOptimization{LogicCards: []engine.RuleCard{card}}
+		h := newRuleConfigMCPHandler(&unitAnalysisJob{title: "单元", optimization: &opt, inputs: []conclusionDatasetInput{src}, ids: map[string]string{"d1": "d1"}})
+		process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Name: "根行", Steps: processSteps(t, root)})
+		process(t, h, mcpProcessDatasetArgs{Dataset: "d1", Name: "拆分", Steps: processSteps(t, tc.second)})
+		raw, _ := json.Marshal(h.runVerification().Failures)
+		if tc.code == "" && string(raw) != "null" && string(raw) != "[]" || !strings.Contains(string(raw), tc.code) {
+			t.Errorf("%s: %s", name, raw)
+		}
+	}
+}

@@ -296,6 +296,7 @@ type summedMetric struct {
 // summedMetrics 列出 p 的求和、平均与计数指标。规则常要求把上级与下级分成不同的项（「其中海外小V贡献、并购区贡献」），
 // 做法是先写「if(是并购区, 金额, 0)」再各自求和；一次汇总虽然读到了上级和下级，每一项却只计入其中一方，并不重复。
 // 因此按步骤在源行上重算被汇总的字段：求和时为 0 或为空、平均与计数时为空的行，不算计入。
+// 汇总之前已被筛去、汇总之后才关联进来的行同样不算计入：血缘包含它们，但它们没有参与求和。
 // 重算不了的（字段来自关联、窗口或上一份结果）视为计入，仍按原有方式提示，不放过真正的重复。
 func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetric {
 	rows := make([]body, len(src.Rows))
@@ -310,8 +311,17 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 	}
 	var out []summedMetric
 	aggregated := false
+	columns := append(slices.Clone(src.Columns), p.Columns...)
+	kept := make([]bool, len(rows))
+	for i := range kept {
+		kept[i] = true
+	}
 	for _, step := range expandSteps(p.Steps) {
 		switch step.Op {
+		case "filter":
+			if !aggregated {
+				filterOnRows(step, columns, rows, known, kept)
+			}
 		case "derive":
 			field, _ := step.Detail["field"].(string)
 			known[field] = !aggregated && deriveOnRows(step, append(slices.Clone(src.Columns), p.Columns...), rows, known)
@@ -329,7 +339,7 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 					// 后面的步骤可能改写同名字段，先记下此时的取值。
 					used := make([]bool, len(rows))
 					for i, row := range rows {
-						used[i] = !isMCPNull(row[field])
+						used[i] = kept[i] && !isMCPNull(row[field])
 						if v, ok := parseMCPRat(row[field]); op == "sum" && ok && v.Sign() == 0 {
 							used[i] = false
 						}
@@ -341,7 +351,7 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 			// 汇总之后的字段不再与源行一一对应。
 			aggregated = true
 			clear(known)
-		case "filter", "sort", "select", "limit":
+		case "sort", "select", "limit":
 		default:
 			// 关联与窗口带入的字段无法在源行上重算，同名时以它们为准。
 			for _, c := range p.Columns {
@@ -352,6 +362,93 @@ func summedMetrics(p *processedDataset, src conclusionDatasetInput) []summedMetr
 		}
 	}
 	return out
+}
+
+// filterOnRows 在源行上重算一个筛选步骤，把被筛去的行在 kept 中记为 false，返回是否能够重算。
+// 条件引用了无法重算的字段时不改动 kept，相当于仍然保留。
+func filterOnRows(step processedStepLog, columns []engine.Column, rows []body, known map[string]bool, kept []bool) bool {
+	described, _ := step.Detail["conditions"].([]body)
+	match, _ := step.Detail["match"].(string)
+	filters := make([]mcpDatasetFilter, len(described))
+	for i, d := range described {
+		filters[i].Field, _ = d["field"].(string)
+		filters[i].Op, _ = d["op"].(string)
+		filters[i].Expr, _ = d["expr"].(string)
+		filters[i].Value = d["value"]
+	}
+	conds, err := compileFilterConditions(columns, nil, filters)
+	if err != nil || len(conds) == 0 {
+		return false
+	}
+	for _, c := range conds {
+		usable := c.ref == "" || known[c.ref]
+		if c.expr == nil {
+			usable = usable && known[c.field]
+		} else {
+			walkExpr(c.expr, func(n mcpExprNode) {
+				switch x := n.(type) {
+				case mcpExprField:
+					usable = usable && known[x.field]
+				case mcpExprTextCompare:
+					usable = usable && known[x.field]
+				}
+			})
+		}
+		if !usable {
+			return false
+		}
+	}
+	for i, row := range rows {
+		kept[i] = kept[i] && matchConditions(row, conds, match == "any")
+	}
+	return true
+}
+
+// ownRows 返回 p 直接从数据集读取、经自身筛选后留下的源行，不含之后关联进来的行。
+// 从其他结果接续，或筛选条件无法在源行上重算时返回 false。
+func ownRows(p *processedDataset, src conclusionDatasetInput) (map[int]bool, bool) {
+	if p.Input != "" && p.Input != p.Source {
+		return nil, false
+	}
+	columns, known := append(slices.Clone(src.Columns), p.Columns...), map[string]bool{}
+	for _, c := range src.Columns {
+		known[c.Field] = true
+	}
+	rows, kept := make([]body, len(src.Rows)), make([]bool, len(src.Rows))
+	for i, r := range src.Rows {
+		rows[i], kept[i] = maps.Clone(r), true
+	}
+	for _, step := range expandSteps(p.Steps) {
+		switch step.Op {
+		case "derive":
+			field, _ := step.Detail["field"].(string)
+			known[field] = deriveOnRows(step, columns, rows, known)
+		case "filter":
+			if !filterOnRows(step, columns, rows, known, kept) {
+				return nil, false
+			}
+		case "sort", "select":
+		case "window":
+			// 窗口不增减行，但新列无法重算。
+			windows, _ := step.Detail["windows"].([]body)
+			for _, w := range windows {
+				alias, _ := w["alias"].(string)
+				known[alias] = false
+			}
+		case "aggregate", "join":
+			// 汇总之后不再读取新的源行；关联只从另一份结果带入字段。
+			out := map[int]bool{}
+			for i, ok := range kept {
+				if ok {
+					out[i+1] = true
+				}
+			}
+			return out, true
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 // deriveOnRows 在源行上重算一个派生步骤并写回，返回是否能够重算。引用了未知字段、条件或取值无法判断时返回 false。
